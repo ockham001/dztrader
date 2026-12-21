@@ -62,6 +62,14 @@ public:
     /// 获取某进程配置 (未注册返回 nullopt)
     std::optional<nlohmann::json> get_process_config(const std::string& name) const;
 
+    /// 获取全部进程配置镜像（dztraderd.process_config 映射；镜像未就绪/非对象返回 nullopt）
+    /// 用于 GET /api/strategies（契约 rest §2.14）读取全量策略条目。
+    std::optional<nlohmann::json> get_all_process_configs() const;
+
+    /// 获取某进程状态的原始 JSON（process_status 镜像域；无条目返回 nullopt）。
+    /// 用于读取状态字段（含 master 权威的可选 restart_pending，契约 rest §2.14 / process）。
+    std::optional<nlohmann::json> get_status_json(const std::string& name) const;
+
     /// 获取指定进程的 config (RTN_MD_CONFIG 帧填充)
     std::optional<nlohmann::json> get_config(const std::string& name) const;
 

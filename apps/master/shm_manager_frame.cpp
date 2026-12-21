@@ -3,10 +3,12 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
 #include <dztrader/core/encoding.h>
+#include <dztrader/core/exception.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/data_type.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/shm/frame_view.h>
 
@@ -14,6 +16,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +40,53 @@ platform::ProcessEvent process_event_of(platform::ProcessAction action, bool ok)
             return ok ? ProcessEvent::RemoveSucceeded : ProcessEvent::RemoveFailed;
     }
     return ok ? ProcessEvent::StartSucceeded : ProcessEvent::StartFailed;  // unreachable
+}
+
+/// 注册请求的 request_id 解析：仅接受正整数（契约 process，类型 int）。
+std::optional<int64_t> positive_request_id(const nlohmann::json& v) {
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<uint64_t>();
+        if (u > 0 && u <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            return static_cast<int64_t>(u);
+        }
+        return std::nullopt;
+    }
+    if (v.is_number_integer()) {
+        const auto i = v.get<int64_t>();
+        return i > 0 ? std::optional<int64_t>(i) : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// 由校验器产出的全量策略配置构造 registry 条目（name/category/exe/... 字段齐全）。
+ProcessEntry strategy_entry_from_full(const std::string& name, const nlohmann::json& full) {
+    ProcessEntry entry;
+    entry.name = name;
+    entry.category = Category::Strategy;
+    entry.exe = full.at("exe").get<std::string>();
+    entry.work_dir = full.at("work_dir").get<std::string>();
+    entry.start_dir = entry.work_dir;
+    entry.kind = full.at("kind").get<std::string>();
+    entry.md_source = full.at("md_source").get<std::string>();
+    entry.enabled = full.at("enabled").get<bool>();
+    entry.args = full.at("args").get<std::vector<std::string>>();
+    for (auto it = full.at("env").begin(); it != full.at("env").end(); ++it) {
+        entry.env[it.key()] = it.value().get<std::string>();
+    }
+    entry.restart = full.at("restart").get<platform::RestartPolicy>();
+    if (full.contains("python")) {
+        entry.python = full["python"].get<std::string>();
+    }
+    if (full.contains("config_path")) {
+        entry.config_path = full["config_path"].get<std::string>();
+    }
+    if (full.contains("readme_path")) {
+        entry.readme_path = full["readme_path"].get<std::string>();
+    }
+    if (full.contains("logs_dir")) {
+        entry.logs_dir = full["logs_dir"].get<std::string>();
+    }
+    return entry;
 }
 
 }  // namespace
@@ -70,6 +120,11 @@ void ShmManager::handle_frame(const std::byte* frame) {
             }
             case DZ_FRAME_SET_PROCESS_CONFIG: {
                 handle_set_process_config(view);
+                return;
+            }
+            case DZ_FRAME_REQUEST_STRATEGY_REGISTER: {
+                // 策略注册：无 instance_id，第一层处理（契约 process）
+                handle_strategy_register(view);
                 return;
             }
             case DZ_FRAME_REQUEST_MD_READER_REGISTER: {
@@ -532,6 +587,98 @@ void ShmManager::handle_set_process_config(const shm::FrameView& view) {
         // store 强保证：内部不变，推 118 为回滚旧值
     }
     process_config_store_->rtn_process_config();  // 成功推新值 / 失败推旧值（契约 process）
+}
+
+void ShmManager::handle_strategy_register(const shm::FrameView& view) {
+    nlohmann::json payload;
+    try {
+        payload = shm::decode_ext_json<nlohmann::json>(view);
+    } catch (const std::exception& e) {
+        // 非法 JSON：无法关联 request_id，仅记日志（不推帧）
+        SPDLOG_ERROR("strategy register decode failed | error=\"{}\"", e.what());
+        return;
+    }
+    if (!payload.is_object()) {
+        SPDLOG_ERROR("strategy register rejected | reason=payload_not_object");
+        return;
+    }
+    const std::optional<int64_t> request_id =
+        payload.contains("request_id") ? positive_request_id(payload["request_id"]) : std::nullopt;
+    if (!request_id) {
+        // request_id 缺失/非正整数：无法配对响应，仅记日志（不推帧）
+        SPDLOG_ERROR("strategy register rejected | reason=invalid_request_id");
+        return;
+    }
+    const auto reply_failure = [this, request_id = *request_id](const std::string& code,
+                                                                const std::string& error) {
+        nlohmann::json resp = {
+            {"request_id", request_id}, {"ok", false}, {"code", code}, {"error", error}};
+        platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_REGISTER, resp);
+    };
+    // request_id 合法后，任何失败只回 RTN_STRATEGY_REGISTER 失败结果，无副作用
+    const nlohmann::json strategy =
+        payload.contains("strategy") ? payload["strategy"] : nlohmann::json();
+    const auto result =
+        platform::validate_strategy_register_entry(strategy, strategy_entry_context());
+    if (!result.ok()) {
+        const std::string code = result.code.value_or("invalid_strategy_entry");
+        SPDLOG_WARN(
+            "strategy register validation failed | request_id={} name={} code={} error=\"{}\"",
+            *request_id, result.name, code, result.error);
+        reply_failure(code, result.error);
+        return;
+    }
+    const std::string& name = result.name;
+    if ((supervisor_ && supervisor_->find_registry_entry(name) != nullptr) ||
+        (process_config_store_ && process_config_store_->find(name) != nullptr)) {
+        SPDLOG_WARN("strategy register rejected, already exists | request_id={} name={}",
+                    *request_id, name);
+        reply_failure("strategy_exists", "strategy already exists: " + name);
+        return;
+    }
+    if (!supervisor_ || !process_config_store_) {
+        SPDLOG_ERROR("strategy register unavailable | request_id={} name={} supervisor={} store={}",
+                     *request_id, name, static_cast<bool>(supervisor_),
+                     static_cast<bool>(process_config_store_));
+        reply_failure("config_persist_failed", "strategy registration unavailable");
+        return;
+    }
+    const ProcessEntry entry = strategy_entry_from_full(name, result.full_config);
+    try {
+        // 先注册 registry：persist_process_config 依赖 registry 条目判定 category=Strategy
+        supervisor_->register_strategy(entry);
+    } catch (const Exception& e) {
+        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        SPDLOG_ERROR("strategy registry register failed | request_id={} name={} error=\"{}\"",
+                     *request_id, name, e.what());
+        reply_failure(
+            duplicate ? "strategy_exists" : "config_persist_failed",
+            duplicate ? "strategy already exists: " + name : "strategy registration failed");
+        return;
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("strategy registry register failed | request_id={} name={} error=\"{}\"",
+                     *request_id, name, e.what());
+        reply_failure("config_persist_failed", "strategy registration failed");
+        return;
+    }
+    try {
+        // store 注册：持久化写 dztraderd.json strategy 数组 + apply 更新 registry + 镜像
+        process_config_store_->register_process(name, result.full_config);
+    } catch (const std::exception& e) {
+        // 回滚 registry（store 强保证镜像/文件未改），避免 ghost 条目
+        supervisor_->unregister_entry(name);
+        SPDLOG_ERROR("strategy persist failed | request_id={} name={} error=\"{}\"", *request_id,
+                     name, e.what());
+        reply_failure("config_persist_failed", "failed to persist strategy config");
+        return;
+    }
+    // 成功帧顺序固定：RTN_PROCESS_CONFIG 全量 → RTN_PROCESS_STATUS → RTN_STRATEGY_REGISTER
+    process_config_store_->rtn_process_config();
+    supervisor_->send_process_status(name, ChildState::Stopped, 0, "", std::nullopt);
+    nlohmann::json resp = {{"request_id", *request_id}, {"ok", true}};
+    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_REGISTER, resp);
+    SPDLOG_INFO("strategy registered | request_id={} name={} md_source={}", *request_id, name,
+                entry.md_source);
 }
 
 void ShmManager::send_shutdown(std::string_view target) {

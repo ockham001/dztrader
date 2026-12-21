@@ -1801,12 +1801,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **契约先行标注**（待实现符号；实现落地后移除对应标注）：
 
-<!-- pending-symbol: strategy_not_found (#1006) -->
-<!-- pending-symbol: strategy_exists (#1006) -->
-<!-- pending-symbol: immutable_field (#1006) -->
-<!-- pending-symbol: strategy_register_result (#1006) -->
-<!-- pending-symbol: config_persist_failed (#1006) -->
-<!-- pending-symbol: restart_pending (#1007) -->
 <!-- pending-symbol: invalid_file_kind (#1008) -->
 <!-- pending-symbol: file_not_registered (#1008) -->
 <!-- pending-symbol: file_forbidden (#1008) -->

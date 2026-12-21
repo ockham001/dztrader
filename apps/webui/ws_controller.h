@@ -79,6 +79,13 @@ public:
         td_recent_provider_ = std::move(provider);
     }
 
+    /// 向指定用户名的全部已连接 WS 连接定向发送一条控制消息
+    /// （`{"type": type, "payload": payload}`，契约 webui-ws §2.3）：同用户多连接都收到、
+    /// 不发给其他用户、不广播；单连接异常 catch + WARN，不影响其他连接。
+    void send_to_user(const std::string& username,
+                      const std::string& type,
+                      const nlohmann::json& payload);
+
 private:
     WebuiConfig cfg_;
     std::shared_ptr<Repository> repo_;

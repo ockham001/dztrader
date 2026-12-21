@@ -99,6 +99,10 @@ ShmManager::ShmManager(const ShmGlobalConfig& shm_global,
         },
         [this](const std::string& name, const nlohmann::json& full) {
             apply_process_config(name, full);
+        },
+        [this](const nlohmann::json& merged, const nlohmann::json& patch) {
+            return platform::validate_strategy_patch_business(merged, patch,
+                                                              strategy_entry_context());
         });
 }
 
@@ -356,6 +360,18 @@ void ShmManager::set_supervisor(ProcessSupervisor* supervisor) {
     if (supervisor_ && process_config_store_) {
         process_config_store_->load(build_initial_config_map());
     }
+}
+
+platform::StrategyEntryContext ShmManager::strategy_entry_context() const {
+    return platform::StrategyEntryContext{
+        .md_source_registered =
+            [this](const std::string& source) {
+                const auto* entry =
+                    supervisor_ ? supervisor_->find_registry_entry(source) : nullptr;
+                return entry != nullptr && entry->category == Category::GatewayMd;
+            },
+        .configs_dir = dztrader::paths::configs(),
+    };
 }
 
 std::optional<uint64_t> ShmManager::read_md_page_size(const std::string& source_name) {

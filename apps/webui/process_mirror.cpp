@@ -109,6 +109,24 @@ std::optional<nlohmann::json> ProcessMirror::get_process_config(const std::strin
     return cit.value();
 }
 
+std::optional<nlohmann::json> ProcessMirror::get_all_process_configs() const {
+    auto j = mirror_.instance(std::string(kMasterInstance));
+    auto it = j.find("process_config");
+    if (it == j.end() || !it.value().is_object()) {
+        return std::nullopt;
+    }
+    return it.value();
+}
+
+std::optional<nlohmann::json> ProcessMirror::get_status_json(const std::string& name) const {
+    auto j = mirror_.instance(name);
+    auto it = j.find("process_status");
+    if (it == j.end()) {
+        return std::nullopt;
+    }
+    return it.value();
+}
+
 std::optional<nlohmann::json> ProcessMirror::get_config(const std::string& name) const {
     auto j = mirror_.instance(name);
     auto it = j.find("md_config");

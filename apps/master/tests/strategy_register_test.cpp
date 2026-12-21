@@ -1,0 +1,812 @@
+// 策略注册帧（#1006 / 契约 process）master 侧端到端测试：
+// REQUEST_STRATEGY_REGISTER 成功/失败族、帧顺序与持久化、SET_PROCESS_CONFIG 策略业务校验。
+#include "io_context_wait.h"
+#include "test_util.h"
+
+#include "orphan_guard.h"
+#include "process_registry.h"
+#include "process_supervisor.h"
+#include "shm_manager.h"
+#include "test_temp_dir.h"
+
+#include <dztrader/core/core_data_type.h>
+#include <dztrader/core/core_struct.h>
+#include <dztrader/core/env.h>
+#include <dztrader/core/path.h>
+#include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/process.h>
+#include <dztrader/shm/channel_meta.h>
+#include <dztrader/shm/frame_codec.h>
+#include <dztrader/shm/frame_view.h>
+#include <dztrader/shm/reader.h>
+#include <dztrader/shm/writer.h>
+
+#include <gtest/gtest.h>
+#include <boost/asio/io_context.hpp>
+#include <nlohmann/json.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dztrader::master {
+namespace {
+
+ShmGlobalConfig make_default_shm_global() { return {.meta_file_size = 1 * 1024 * 1024}; }
+
+nlohmann::json gateway_section(const std::string& display_name) {
+    return nlohmann::json{
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}},
+        {"display_name", display_name},
+    };
+}
+
+/// 无 instance_id 的 ext 帧类型（与 shm_manager_test.cpp 的 drain_all 口径一致）。
+bool frame_has_instance_id(DzFrameType type) {
+    switch (type) {
+        case DZ_FRAME_PRELOAD_EVENT_SHM:
+        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
+        case DZ_FRAME_SET_EVENT_SHM_CONFIG:
+        case DZ_FRAME_RTN_EVENT_SHM_CONFIG:
+        case DZ_FRAME_QUERY_FULL_SNAPSHOT:
+        case DZ_FRAME_NOTIFY_UI:
+        case DZ_FRAME_REQUEST_PROCESS_CONTROL:
+        case DZ_FRAME_RTN_PROCESS_STATUS:
+        case DZ_FRAME_SET_PROCESS_CONFIG:
+        case DZ_FRAME_RTN_PROCESS_CONFIG:
+        case DZ_FRAME_REQUEST_STRATEGY_REGISTER:
+        case DZ_FRAME_RTN_STRATEGY_REGISTER:
+            return false;
+        default:
+            return true;
+    }
+}
+
+std::string read_file_bytes(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+/// 策略注册端到端 fixture：真实 ShmManager + ProcessSupervisor + registry（不 spawn 子进程）。
+/// suite 名刻意用 StrategyRegister（不带 Test 后缀）：匹配门禁 --test-name
+/// '^(StrategyRegister|ConfigTest|ProcessConfigStoreTest)\.'。
+class StrategyRegister : public ::testing::Test {
+protected:
+    struct FrameBatch {
+        std::vector<DzFrameType> order;
+        std::map<DzFrameType, std::vector<nlohmann::json>> frames;
+    };
+
+    static void write_file(const std::filesystem::path& path,
+                           const std::string& content,
+                           bool executable) {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs << content;
+        ofs.close();
+        if (executable) {
+            std::filesystem::permissions(path,
+                                         std::filesystem::perms::owner_exec |
+                                             std::filesystem::perms::group_exec |
+                                             std::filesystem::perms::others_exec,
+                                         std::filesystem::perm_options::add);
+        }
+    }
+
+    void SetUp() override {
+        tmp_dir_ = dztrader::test::unique_temp_dir("dz_stg_register_test");
+        std::filesystem::remove_all(tmp_dir_);
+        std::filesystem::create_directories(tmp_dir_);
+        orig_home_ = dztrader::env::get("DZTRADER_HOME");
+        dztrader::env::set("DZTRADER_HOME", tmp_dir_.string());
+        dztrader::paths::reset_for_test();
+
+        // 入口/解释器文件：可执行 native、只读 native（不可执行）、可读 .py、显式 python
+        strategies_dir_ = tmp_dir_ / "strategies";
+        bin_dir_ = tmp_dir_ / "bin";
+        std::filesystem::create_directories(strategies_dir_);
+        std::filesystem::create_directories(bin_dir_);
+        write_file(strategies_dir_ / "stg_demo", "#!/bin/sh\n", true);
+        write_file(strategies_dir_ / "stg_demo2", "#!/bin/sh\n", true);
+        write_file(strategies_dir_ / "stg_py.py", "print('hi')\n", false);
+        write_file(strategies_dir_ / "plain_bin", "not executable\n", false);
+        write_file(bin_dir_ / "python3", "#!/bin/sh\n", true);
+        write_file(bin_dir_ / "python3.12", "#!/bin/sh\n", true);
+        write_file(bin_dir_ / "python_noexec", "not executable\n", false);
+
+        // dztraderd.json：md section 注册 dzmd_ctp / dzmd_ctp2；td section 注册 dztd_ctp
+        // （用于验证 md_source 必须是 GatewayMd 类别）
+        cfg_path_ = tmp_dir_ / "dztraderd.json";
+        nlohmann::json initial = {
+            {"log", nlohmann::json::object()},
+            {"master", nlohmann::json::object()},
+            {"shm",
+             {{"meta_file_size", 1048576},
+              {"event",
+               {{"page_size_mb", 1},
+                {"preload_points", nlohmann::json::object()},
+                {"check_interval_min", 5},
+                {"check_pages", 1},
+                {"check_bytes", 0}}}}},
+            {"md",
+             {{"dzmd_ctp", gateway_section("CTP行情")},
+              {"dzmd_ctp2", gateway_section("CTP行情2")}}},
+            {"td", {{"dztd_ctp", gateway_section("CTP交易")}}},
+        };
+        std::ofstream(cfg_path_) << initial.dump(2);
+        registry_.load(cfg_path_);
+        shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+        supervisor_ =
+            std::make_unique<ProcessSupervisor>(ioc_, registry_, *shm_mgr_, orphan_guard_);
+        shm_mgr_->set_supervisor(supervisor_.get());
+    }
+
+    void TearDown() override {
+        if (supervisor_) {
+            supervisor_->force_terminate_all();
+        }
+        shm_mgr_.reset();
+        supervisor_.reset();
+        if (orig_home_) {
+            dztrader::env::set("DZTRADER_HOME", *orig_home_);
+        } else {
+            dztrader::env::unset("DZTRADER_HOME");
+        }
+        dztrader::paths::reset_for_test();
+        std::filesystem::remove_all(tmp_dir_);
+    }
+
+    shm::Reader create_reader() {
+        return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                   "stg_reg_reader_" + std::to_string(seq_++));
+    }
+
+    shm::MultiWriter create_writer() {
+        auto meta =
+            shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
+        return shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)),
+                                        "stg_reg_writer_" + std::to_string(seq_++));
+    }
+
+    FrameBatch drain_all(shm::Reader& reader) {
+        FrameBatch batch;
+        for (int i = 0; i < 128; ++i) {
+            const auto* frame = reader.next_frame();
+            if (!frame) {
+                break;
+            }
+            shm::FrameView view(frame);
+            // 跳过本测试自己注入的请求帧（reader 与请求 writer 同通道可见回环帧）
+            if (view.type() == DZ_FRAME_REQUEST_STRATEGY_REGISTER ||
+                view.type() == DZ_FRAME_SET_PROCESS_CONFIG) {
+                continue;
+            }
+            batch.order.push_back(view.type());
+            const bool has_inst = frame_has_instance_id(view.type());
+            const auto* data = reinterpret_cast<const char*>(has_inst ? view.ext_inst_payload()
+                                                                      : view.ext_payload());
+            const auto size = has_inst ? view.ext_inst_payload_size() : view.ext_payload_size();
+            if (size == 0) {
+                batch.frames[view.type()].emplace_back();
+                continue;
+            }
+            batch.frames[view.type()].push_back(nlohmann::json::parse(data, data + size));
+        }
+        return batch;
+    }
+
+    void drain_events() {
+        for (int i = 0; i < 10; ++i) {
+            shm_mgr_->drain_event_channel();
+        }
+    }
+
+    FrameBatch send_register_json(const nlohmann::json& payload) {
+        auto reader = create_reader();
+        auto writer = create_writer();
+        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_REQUEST_STRATEGY_REGISTER, payload));
+        drain_events();
+        return drain_all(reader);
+    }
+
+    FrameBatch send_register_raw(const std::string& raw) {
+        auto reader = create_reader();
+        auto writer = create_writer();
+        EXPECT_TRUE(writer.write_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER,
+                                           reinterpret_cast<const std::byte*>(raw.data()),
+                                           static_cast<uint32_t>(raw.size())));
+        writer.notify_subscribers();
+        drain_events();
+        return drain_all(reader);
+    }
+
+    FrameBatch send_set_process_config(const std::string& target, const nlohmann::json& patch) {
+        auto reader = create_reader();
+        auto writer = create_writer();
+        platform::SetProcessConfigReq req{.target = target, .config = patch};
+        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_SET_PROCESS_CONFIG, req));
+        drain_events();
+        return drain_all(reader);
+    }
+
+    nlohmann::json read_config_json() const {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json j;
+        ifs >> j;
+        return j;
+    }
+
+    nlohmann::json native_registration(const std::string& name, int64_t request_id) const {
+        return nlohmann::json{
+            {"request_id", request_id},
+            {"strategy",
+             {{"name", name},
+              {"exe", (strategies_dir_ / "stg_demo").string()},
+              {"md_source", "dzmd_ctp"},
+              {"config_path", (strategies_dir_ / "stg_demo.d" / "config.json").string()},
+              {"readme_path", (strategies_dir_ / "stg_demo.d" / "README.md").string()},
+              {"logs_dir", (strategies_dir_ / "stg_demo.d" / "logs").string()}}},
+        };
+    }
+
+    nlohmann::json python_registration(const std::string& name, int64_t request_id) const {
+        return nlohmann::json{
+            {"request_id", request_id},
+            {"strategy",
+             {{"name", name},
+              {"exe", (strategies_dir_ / "stg_py.py").string()},
+              {"python", (bin_dir_ / "python3").string()},
+              {"md_source", "dzmd_ctp"},
+              {"args", nlohmann::json::array({"--x"})},
+              {"env", {{"K", "V"}}},
+              {"restart", {{"enabled", true}, {"max_attempts", 2}, {"backoff_sec", 3}}}}},
+        };
+    }
+
+    /// 注册成功并排空其配置/状态/结果帧（供 SET 用例准备策略条目）。
+    void register_python_strategy(const std::string& name, int64_t request_id) {
+        const auto batch = send_register_json(python_registration(name, request_id));
+        auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+        ASSERT_NE(it, batch.frames.end());
+        ASSERT_EQ(it->second.back().value("ok", false), true);
+    }
+
+    /// 失败族公共断言：仅回一条 RTN_STRATEGY_REGISTER ok=false + code；无配置/状态帧；
+    /// dztraderd.json 字节不变；registry/store 无新条目（strategy_name 非空时检查）。
+    void expect_register_failure(const nlohmann::json& payload,
+                                 const std::string& expected_code,
+                                 const std::string& strategy_name = "") {
+        const std::string file_before = read_file_bytes(cfg_path_);
+        const size_t registry_before = supervisor_->registry_entries().size();
+        const auto batch = send_register_json(payload);
+        ASSERT_EQ(batch.frames.size(), 1u)
+            << "failure must reply exactly one frame, got order=" << batch.order.size();
+        const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+        ASSERT_NE(it, batch.frames.end());
+        ASSERT_EQ(it->second.size(), 1u);
+        const auto& resp = it->second.back();
+        EXPECT_EQ(resp.value("request_id", static_cast<int64_t>(0)),
+                  payload.value("request_id", static_cast<int64_t>(0)));
+        EXPECT_EQ(resp.value("ok", true), false);
+        EXPECT_EQ(resp.value("code", std::string()), expected_code);
+        ASSERT_TRUE(resp.contains("error"));
+        ASSERT_TRUE(resp["error"].is_string());
+        EXPECT_FALSE(resp["error"].get<std::string>().empty());
+        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+        EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+        EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
+        if (!strategy_name.empty()) {
+            EXPECT_EQ(supervisor_->find_registry_entry(strategy_name), nullptr);
+            EXPECT_EQ(shm_mgr_->process_config_store().find(strategy_name), nullptr);
+            EXPECT_EQ(supervisor_->find_child(strategy_name), nullptr);
+        }
+    }
+
+    std::filesystem::path tmp_dir_;
+    std::filesystem::path cfg_path_;
+    std::filesystem::path strategies_dir_;
+    std::filesystem::path bin_dir_;
+    std::optional<std::string> orig_home_;
+    boost::asio::io_context ioc_;
+    ProcessRegistry registry_;
+    OrphanGuard orphan_guard_;
+    std::unique_ptr<ProcessSupervisor> supervisor_;
+    std::unique_ptr<ShmManager> shm_mgr_;
+    uint32_t seq_ = 0;
+};
+
+// 成功注册：全量帧顺序、默认补齐、registry/store/磁盘、不启动进程
+TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
+    const auto payload = native_registration("stg_demo", 42);
+    const auto batch = send_register_json(payload);
+    ASSERT_EQ(batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS,
+                                        DZ_FRAME_RTN_STRATEGY_REGISTER}));
+
+    const std::string exe_str = (strategies_dir_ / "stg_demo").string();
+    const std::string work_dir_str = strategies_dir_.string();
+    const std::string config_path_str = (strategies_dir_ / "stg_demo.d" / "config.json").string();
+    const std::string readme_path_str = (strategies_dir_ / "stg_demo.d" / "README.md").string();
+    const std::string logs_dir_str = (strategies_dir_ / "stg_demo.d" / "logs").string();
+    const nlohmann::json default_restart = {
+        {"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}};
+
+    // 帧 1: RTN_PROCESS_CONFIG 全量含新条目，字段补齐/可选字段正确、无 display_name/name
+    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, batch.frames.end());
+    const auto& map = cit->second.back();
+    ASSERT_TRUE(map.contains("stg_demo"));
+    const auto& cfg = map["stg_demo"];
+    EXPECT_EQ(cfg["category"], "strategy");
+    EXPECT_EQ(cfg["exe"], exe_str);
+    EXPECT_EQ(cfg["kind"], "native");
+    EXPECT_EQ(cfg["work_dir"], work_dir_str);
+    EXPECT_EQ(cfg["md_source"], "dzmd_ctp");
+    EXPECT_EQ(cfg["enabled"], false);
+    EXPECT_EQ(cfg["args"], nlohmann::json::array());
+    EXPECT_EQ(cfg["env"], nlohmann::json::object());
+    EXPECT_EQ(cfg["restart"], default_restart);
+    EXPECT_EQ(cfg["config_path"], config_path_str);
+    EXPECT_EQ(cfg["readme_path"], readme_path_str);
+    EXPECT_EQ(cfg["logs_dir"], logs_dir_str);
+    EXPECT_FALSE(cfg.contains("display_name"));
+    EXPECT_FALSE(cfg.contains("name"));
+    EXPECT_FALSE(cfg.contains("python"));
+    // 既有 md/td 条目仍在全量 map 中
+    EXPECT_TRUE(map.contains("dzmd_ctp"));
+    EXPECT_TRUE(map.contains("dzmd_ctp2"));
+    EXPECT_TRUE(map.contains("dztd_ctp"));
+
+    // 帧 2: RTN_PROCESS_STATUS（Stopped/pid=0/无 event/display_name 空）
+    const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_NE(sit, batch.frames.end());
+    const auto& status = sit->second.back();
+    EXPECT_EQ(status["name"], "stg_demo");
+    EXPECT_EQ(status["state"], "Stopped");
+    EXPECT_EQ(status["pid"], 0);
+    EXPECT_FALSE(status.contains("event"));
+    EXPECT_TRUE(!status.contains("display_name") || status["display_name"] == "") << status.dump();
+    EXPECT_TRUE(!status.contains("message") || status["message"] == "");
+
+    // 帧 3: RTN_STRATEGY_REGISTER 成功，ok=true 不得带 code/error
+    const auto rit = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(rit, batch.frames.end());
+    const auto& resp = rit->second.back();
+    EXPECT_EQ(resp["request_id"], 42);
+    EXPECT_EQ(resp["ok"], true);
+    EXPECT_FALSE(resp.contains("code"));
+    EXPECT_FALSE(resp.contains("error"));
+
+    // registry 条目
+    const auto* reg = supervisor_->find_registry_entry("stg_demo");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_TRUE(reg->category == Category::Strategy);
+    EXPECT_EQ(reg->exe, std::filesystem::path(exe_str));
+    EXPECT_EQ(reg->kind, "native");
+    EXPECT_EQ(reg->work_dir, std::filesystem::path(work_dir_str));
+    EXPECT_EQ(reg->start_dir, std::filesystem::path(work_dir_str));
+    EXPECT_EQ(reg->md_source, "dzmd_ctp");
+    EXPECT_FALSE(reg->enabled);
+    EXPECT_TRUE(reg->args.empty());
+    EXPECT_TRUE(reg->env.empty());
+    EXPECT_FALSE(reg->restart.enabled);
+    EXPECT_EQ(reg->restart.max_attempts, 0);
+    EXPECT_EQ(reg->restart.backoff_sec, 5);
+    EXPECT_EQ(reg->config_path, config_path_str);
+    EXPECT_EQ(reg->readme_path, readme_path_str);
+    EXPECT_EQ(reg->logs_dir, logs_dir_str);
+    EXPECT_TRUE(reg->python.empty());
+    EXPECT_TRUE(reg->display_name.empty());
+
+    // store 镜像条目
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_demo");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ(mirror->dump(), cfg.dump());
+    EXPECT_EQ(shm_mgr_->display_name_of("stg_demo"), "");
+
+    // dztraderd.json strategy 数组条目：全量字段、无 display_name、无 start_dir
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("name", std::string()) != "stg_demo") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item.value("category", std::string()), "strategy");
+        EXPECT_EQ(item.value("exe", std::string()), exe_str);
+        EXPECT_EQ(item.value("kind", std::string()), "native");
+        EXPECT_EQ(item.value("work_dir", std::string()), work_dir_str);
+        EXPECT_EQ(item.value("md_source", std::string()), "dzmd_ctp");
+        EXPECT_EQ(item.value("enabled", true), false);
+        EXPECT_EQ(item.at("args"), nlohmann::json::array());
+        EXPECT_EQ(item.at("env"), nlohmann::json::object());
+        EXPECT_EQ(item.at("restart"), default_restart);
+        EXPECT_EQ(item.value("config_path", std::string()), config_path_str);
+        EXPECT_EQ(item.value("readme_path", std::string()), readme_path_str);
+        EXPECT_EQ(item.value("logs_dir", std::string()), logs_dir_str);
+        EXPECT_FALSE(item.contains("display_name"));
+        EXPECT_FALSE(item.contains("start_dir"));
+    }
+    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+    // 不得误写 md/td 段
+    EXPECT_FALSE(disk["md"].contains("stg_demo"));
+    EXPECT_FALSE(disk["td"].contains("stg_demo"));
+    // 注册成功不启动进程
+    EXPECT_EQ(supervisor_->find_child("stg_demo"), nullptr);
+}
+
+// 成功注册（python 策略）：kind=python、显式 python 与 args/env/restart 持久化
+TEST_F(StrategyRegister, RegistersPythonStrategyWithExplicitInterpreter) {
+    const auto batch = send_register_json(python_registration("stg_py", 43));
+    ASSERT_EQ(batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS,
+                                        DZ_FRAME_RTN_STRATEGY_REGISTER}));
+    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, batch.frames.end());
+    const auto& cfg = cit->second.back().at("stg_py");
+    EXPECT_EQ(cfg["kind"], "python");
+    EXPECT_EQ(cfg["python"], (bin_dir_ / "python3").string());
+    EXPECT_EQ(cfg["args"], nlohmann::json::array({"--x"}));
+    EXPECT_EQ(cfg["env"], nlohmann::json::object({{"K", "V"}}));
+    EXPECT_EQ(cfg["restart"],
+              nlohmann::json({{"enabled", true}, {"max_attempts", 2}, {"backoff_sec", 3}}));
+    EXPECT_EQ(cfg["enabled"], false);
+    EXPECT_EQ(cfg["work_dir"], strategies_dir_.string());
+    EXPECT_FALSE(cfg.contains("display_name"));
+    const auto rit = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(rit, batch.frames.end());
+    EXPECT_EQ(rit->second.back()["ok"], true);
+    EXPECT_EQ(rit->second.back()["request_id"], 43);
+
+    const auto* reg = supervisor_->find_registry_entry("stg_py");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->kind, "python");
+    EXPECT_EQ(reg->python, (bin_dir_ / "python3").string());
+    EXPECT_EQ(reg->md_source, "dzmd_ctp");
+    EXPECT_EQ(reg->args, (std::vector<std::string>({"--x"})));
+    EXPECT_EQ(reg->env.at("K"), "V");
+    EXPECT_TRUE(reg->restart.enabled);
+    EXPECT_EQ(reg->restart.max_attempts, 2);
+    EXPECT_EQ(reg->restart.backoff_sec, 3);
+    ASSERT_NE(shm_mgr_->process_config_store().find("stg_py"), nullptr);
+
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("name", std::string()) != "stg_py") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item.value("kind", std::string()), "python");
+        EXPECT_EQ(item.value("python", std::string()), (bin_dir_ / "python3").string());
+    }
+    EXPECT_TRUE(found);
+}
+
+// 重名：已存在同名策略 -> strategy_exists；配置/镜像/文件不变
+TEST_F(StrategyRegister, DuplicateNameRejectedAsStrategyExists) {
+    register_python_strategy("stg_py", 50);
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const size_t registry_before = supervisor_->registry_entries().size();
+    const nlohmann::json payload = python_registration("stg_py", 51);
+    const auto batch = send_register_json(payload);
+    ASSERT_EQ(batch.frames.size(), 1u);
+    const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(it, batch.frames.end());
+    const auto& resp = it->second.back();
+    EXPECT_EQ(resp["request_id"], 51);
+    EXPECT_EQ(resp["ok"], false);
+    EXPECT_EQ(resp["code"], "strategy_exists");
+    EXPECT_TRUE(resp.contains("error") && resp["error"].is_string());
+    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+    EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+    EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
+    // 原条目保持不变
+    const auto* reg = supervisor_->find_registry_entry("stg_py");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->python, (bin_dir_ / "python3").string());
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    EXPECT_EQ(disk["strategy"].size(), 1u);
+}
+
+// 非法策略 ID -> invalid_strategy_id
+TEST_F(StrategyRegister, InvalidStrategyIdRejected) {
+    auto payload = native_registration("bad/name", 60);
+    expect_register_failure(payload, "invalid_strategy_id");
+    payload = native_registration("..", 61);
+    expect_register_failure(payload, "invalid_strategy_id");
+    payload = native_registration("", 62);
+    expect_register_failure(payload, "invalid_strategy_id");
+    payload = native_registration(std::string(64, 'a'), 63);
+    expect_register_failure(payload, "invalid_strategy_id");
+}
+
+// 缺字段 / 禁用字段 / strategy 非对象 -> invalid_strategy_entry
+TEST_F(StrategyRegister, InvalidStrategyEntryRejected) {
+    // 缺 name / exe / md_source
+    {
+        auto payload = native_registration("stg_missing", 70);
+        payload["strategy"].erase("name");
+        expect_register_failure(payload, "invalid_strategy_entry");
+    }
+    {
+        auto payload = native_registration("stg_missing", 71);
+        payload["strategy"].erase("exe");
+        expect_register_failure(payload, "invalid_strategy_entry", "stg_missing");
+    }
+    {
+        auto payload = native_registration("stg_missing", 72);
+        payload["strategy"].erase("md_source");
+        expect_register_failure(payload, "invalid_strategy_entry", "stg_missing");
+    }
+    // 携带 category / enabled / display_name
+    for (const char* field : {"category", "enabled", "display_name"}) {
+        auto payload = native_registration("stg_prohibited", 73);
+        if (std::string(field) == "category") {
+            payload["strategy"][field] = "strategy";
+        } else if (std::string(field) == "enabled") {
+            payload["strategy"][field] = true;
+        } else {
+            payload["strategy"][field] = "显示名";
+        }
+        expect_register_failure(payload, "invalid_strategy_entry", "stg_prohibited");
+    }
+    // strategy 非对象 / 缺失
+    expect_register_failure(nlohmann::json{{"request_id", 74}, {"strategy", "not-an-object"}},
+                            "invalid_strategy_entry");
+    expect_register_failure(nlohmann::json{{"request_id", 75}}, "invalid_strategy_entry");
+}
+
+// 入口不存在 / 不可执行 / kind 与扩展名不一致 -> entry_not_executable
+TEST_F(StrategyRegister, EntryNotExecutableRejected) {
+    {
+        auto payload = native_registration("stg_missing_exe", 80);
+        payload["strategy"]["exe"] = (strategies_dir_ / "does_not_exist").string();
+        expect_register_failure(payload, "entry_not_executable", "stg_missing_exe");
+    }
+    {
+        auto payload = native_registration("stg_noexec", 81);
+        payload["strategy"]["exe"] = (strategies_dir_ / "plain_bin").string();
+        expect_register_failure(payload, "entry_not_executable", "stg_noexec");
+    }
+    {
+        auto payload = native_registration("stg_kind_mismatch", 82);
+        payload["strategy"].erase("config_path");
+        payload["strategy"].erase("readme_path");
+        payload["strategy"].erase("logs_dir");
+        payload["strategy"]["kind"] = "python";
+        expect_register_failure(payload, "entry_not_executable", "stg_kind_mismatch");
+    }
+    {
+        // .py 入口声明 kind=native 同样不一致
+        auto payload = python_registration("stg_kind_mismatch2", 83);
+        payload["strategy"].erase("python");
+        payload["strategy"]["kind"] = "native";
+        expect_register_failure(payload, "entry_not_executable", "stg_kind_mismatch2");
+    }
+}
+
+// md_source 未注册 / 非 GatewayMd 类别 -> md_source_not_registered
+TEST_F(StrategyRegister, MdSourceNotRegisteredRejected) {
+    {
+        auto payload = native_registration("stg_bad_md", 90);
+        payload["strategy"]["md_source"] = "dzmd_unknown";
+        expect_register_failure(payload, "md_source_not_registered", "stg_bad_md");
+    }
+    {
+        // td 进程已注册但不是行情源（category != GatewayMd）
+        auto payload = native_registration("stg_td_md", 91);
+        payload["strategy"]["md_source"] = "dztd_ctp";
+        expect_register_failure(payload, "md_source_not_registered", "stg_td_md");
+    }
+}
+
+// 显式 python 不存在/不可执行 -> python_not_executable
+TEST_F(StrategyRegister, PythonNotExecutableRejected) {
+    {
+        auto payload = python_registration("stg_bad_py", 100);
+        payload["strategy"]["python"] = (bin_dir_ / "python_missing").string();
+        expect_register_failure(payload, "python_not_executable", "stg_bad_py");
+    }
+    {
+        auto payload = python_registration("stg_bad_py", 101);
+        payload["strategy"]["python"] = (bin_dir_ / "python_noexec").string();
+        expect_register_failure(payload, "python_not_executable", "stg_bad_py");
+    }
+    {
+        // 显式 python 仅 kind=python 可出现
+        auto payload = native_registration("stg_native_py", 102);
+        payload["strategy"]["python"] = (bin_dir_ / "python3").string();
+        expect_register_failure(payload, "invalid_strategy_entry", "stg_native_py");
+    }
+}
+
+// config_path/readme_path/logs_dir 指向入口文件/系统配置/系统配置目录
+TEST_F(StrategyRegister, OptionalPathsValidationRejected) {
+    const std::string entry_path = (strategies_dir_ / "stg_demo").string();
+    const std::string sys_config = (dztrader::paths::configs() / "dztraderd.json").string();
+    const std::string sys_config_dir = (dztrader::paths::configs() / "sub").string();
+    int64_t rid = 110;
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        for (const std::string& target : {entry_path, sys_config, sys_config_dir}) {
+            auto payload = native_registration("stg_bad_path", rid++);
+            payload["strategy"][field] = target;
+            expect_register_failure(payload, "invalid_strategy_entry", "stg_bad_path");
+        }
+    }
+}
+
+// 信封非法（非法 JSON/非对象/request_id 缺失或非正整数）：不崩、不推帧、无副作用
+TEST_F(StrategyRegister, MalformedEnvelopeRejectedWithoutFrame) {
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const size_t registry_before = supervisor_->registry_entries().size();
+    const std::vector<std::string> raw_cases = {
+        "{not json",
+        "[]",
+        "null",
+        R"({"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"request_id":0,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"request_id":-1,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"request_id":"42","strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"request_id":true,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"request_id":1.5,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+    };
+    for (const auto& raw : raw_cases) {
+        const auto batch = send_register_raw(raw);
+        EXPECT_TRUE(batch.frames.empty()) << "raw payload must not push a frame: " << raw;
+    }
+    EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+    EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
+    EXPECT_EQ(supervisor_->find_registry_entry("stg_demo"), nullptr);
+    EXPECT_EQ(shm_mgr_->process_config_store().find("stg_demo"), nullptr);
+}
+
+// 持久化失败：回 config_persist_failed；registry 回滚、store/文件不变、无配置/状态帧
+TEST_F(StrategyRegister, PersistFailureRollsBackAndRepliesConfigPersistFailed) {
+    // 让原子写的临时路径 dztraderd.json.tmp 成为目录，触发 write 失败
+    const auto blocker = std::filesystem::path(cfg_path_.string() + ".tmp");
+    std::filesystem::create_directories(blocker);
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const size_t registry_before = supervisor_->registry_entries().size();
+
+    const auto batch = send_register_json(native_registration("stg_fail", 130));
+    ASSERT_EQ(batch.frames.size(), 1u) << "persist failure must only reply result frame";
+    const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(it, batch.frames.end());
+    const auto& resp = it->second.back();
+    EXPECT_EQ(resp["request_id"], 130);
+    EXPECT_EQ(resp["ok"], false);
+    EXPECT_EQ(resp["code"], "config_persist_failed");
+    EXPECT_TRUE(resp.contains("error") && resp["error"].is_string());
+    EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+    EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
+    EXPECT_EQ(supervisor_->find_registry_entry("stg_fail"), nullptr);  // registry 已回滚
+    EXPECT_EQ(shm_mgr_->process_config_store().find("stg_fail"), nullptr);
+    EXPECT_EQ(supervisor_->find_child("stg_fail"), nullptr);
+
+    // 移除阻塞后重试成功，证明回滚无残留 ghost 条目
+    std::filesystem::remove_all(blocker);
+    const auto retry = send_register_json(native_registration("stg_fail", 131));
+    const auto rit = retry.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(rit, retry.frames.end());
+    EXPECT_EQ(rit->second.back()["ok"], true);
+    ASSERT_NE(supervisor_->find_registry_entry("stg_fail"), nullptr);
+}
+
+// SET_PROCESS_CONFIG 策略业务校验失败：回旧 RTN_PROCESS_CONFIG + NOTIFY_UI（四件套），
+// 镜像/持久化/状态均不变
+TEST_F(StrategyRegister, SetProcessConfigRejectsInvalidStrategyBusinessFields) {
+    register_python_strategy("stg_py", 140);
+    const auto* mirror_before_opt = shm_mgr_->process_config_store().find("stg_py");
+    ASSERT_NE(mirror_before_opt, nullptr);
+    const std::string mirror_before = mirror_before_opt->dump();
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const auto* reg_before = supervisor_->find_registry_entry("stg_py");
+    ASSERT_NE(reg_before, nullptr);
+    const std::string md_before = reg_before->md_source;
+    const std::string py_before = reg_before->python;
+
+    const std::vector<nlohmann::json> bad_patches = {
+        nlohmann::json{{"md_source", "dzmd_unknown"}},
+        nlohmann::json{{"python", (bin_dir_ / "python_noexec").string()}},
+        nlohmann::json{{"config_path", (dztrader::paths::configs() / "webui.json").string()}},
+    };
+    for (const auto& patch : bad_patches) {
+        const auto batch = send_set_process_config("stg_py", patch);
+        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end())
+            << patch.dump();
+        const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        ASSERT_NE(cit, batch.frames.end()) << patch.dump();
+        ASSERT_TRUE(cit->second.back().contains("stg_py")) << patch.dump();
+        EXPECT_EQ(cit->second.back()["stg_py"].dump(), mirror_before) << patch.dump();
+        const auto nit = batch.frames.find(DZ_FRAME_NOTIFY_UI);
+        ASSERT_NE(nit, batch.frames.end()) << patch.dump();
+        EXPECT_EQ(nit->second.back()["level"], "error") << patch.dump();
+        const std::string message = nit->second.back().value("message", std::string());
+        EXPECT_FALSE(message.empty());
+        EXPECT_EQ(message.find(" | "), std::string::npos);
+        // 镜像/文件/registry/子进程状态均不变
+        const auto* mirror_after = shm_mgr_->process_config_store().find("stg_py");
+        ASSERT_NE(mirror_after, nullptr);
+        EXPECT_EQ(mirror_after->dump(), mirror_before) << patch.dump();
+        EXPECT_EQ(read_file_bytes(cfg_path_), file_before) << patch.dump();
+        const auto* reg_after = supervisor_->find_registry_entry("stg_py");
+        ASSERT_NE(reg_after, nullptr);
+        EXPECT_EQ(reg_after->md_source, md_before);
+        EXPECT_EQ(reg_after->python, py_before);
+        EXPECT_FALSE(reg_after->enabled);
+        EXPECT_EQ(supervisor_->find_child("stg_py"), nullptr);
+    }
+}
+
+// SET_PROCESS_CONFIG 合法修改策略字段：args/md_source/python/config_path 生效并持久化
+TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
+    register_python_strategy("stg_py", 150);
+    const std::string new_config_path = (strategies_dir_ / "stg_py.d" / "config.json").string();
+    const nlohmann::json patch = {
+        {"args", nlohmann::json::array({"--fast", "--verbose"})},
+        {"md_source", "dzmd_ctp2"},
+        {"python", (bin_dir_ / "python3.12").string()},
+        {"config_path", new_config_path},
+    };
+    const auto batch = send_set_process_config("stg_py", patch);
+    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end());
+    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, batch.frames.end());
+    const auto& full = cit->second.back().at("stg_py");
+    EXPECT_EQ(full["args"], nlohmann::json::array({"--fast", "--verbose"}));
+    EXPECT_EQ(full["md_source"], "dzmd_ctp2");
+    EXPECT_EQ(full["python"], (bin_dir_ / "python3.12").string());
+    EXPECT_EQ(full["config_path"], new_config_path);
+    // 身份字段与 enabled 不变
+    EXPECT_EQ(full["category"], "strategy");
+    EXPECT_EQ(full["exe"], (strategies_dir_ / "stg_py.py").string());
+    EXPECT_EQ(full["kind"], "python");
+    EXPECT_EQ(full["enabled"], false);
+    EXPECT_FALSE(full.contains("display_name"));
+
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_py");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ(mirror->dump(), full.dump());
+    const auto* reg = supervisor_->find_registry_entry("stg_py");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->args, (std::vector<std::string>({"--fast", "--verbose"})));
+    EXPECT_EQ(reg->md_source, "dzmd_ctp2");
+    EXPECT_EQ(reg->python, (bin_dir_ / "python3.12").string());
+    EXPECT_EQ(reg->config_path, new_config_path);
+    EXPECT_FALSE(reg->enabled);
+    EXPECT_EQ(supervisor_->find_child("stg_py"), nullptr);
+
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("name", std::string()) != "stg_py") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item.at("args"), nlohmann::json::array({"--fast", "--verbose"}));
+        EXPECT_EQ(item.value("md_source", std::string()), "dzmd_ctp2");
+        EXPECT_EQ(item.value("python", std::string()), (bin_dir_ / "python3.12").string());
+        EXPECT_EQ(item.value("config_path", std::string()), new_config_path);
+        EXPECT_EQ(item.value("enabled", true), false);
+        EXPECT_FALSE(item.contains("display_name"));
+    }
+    EXPECT_TRUE(found);
+}
+
+}  // namespace
+}  // namespace dztrader::master

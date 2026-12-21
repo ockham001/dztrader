@@ -258,16 +258,43 @@ bool ShmWriter::write_process_control(platform::ProcessAction action,
     return ok;
 }
 
-void ShmWriter::write_set_process_config(const std::string& target, const nlohmann::json& config) {
+bool ShmWriter::write_set_process_config(const std::string& target, const nlohmann::json& config) {
     if (!event_writer_ || target.empty()) {
-        return;
+        return false;
     }
     try {
         const platform::SetProcessConfigReq req{.target = target, .config = config};
-        platform::write_ext_json(*event_writer_, DZ_FRAME_SET_PROCESS_CONFIG, req);
-        spdlog::info("set process config written | target={}", target);
+        const bool ok = platform::write_ext_json(*event_writer_, DZ_FRAME_SET_PROCESS_CONFIG, req);
+        if (ok) {
+            spdlog::info("set process config written | target={}", target);
+        } else {
+            spdlog::warn("write set process config failed | target={}", target);
+        }
+        return ok;
     } catch (const std::exception& e) {
-        spdlog::warn("write set process config failed | error=\"{}\"", e.what());
+        spdlog::warn("write set process config failed | target={} error=\"{}\"", target, e.what());
+        return false;
+    }
+}
+
+bool ShmWriter::write_strategy_register_req(int64_t request_id, const nlohmann::json& strategy) {
+    if (!event_writer_) {
+        return false;
+    }
+    try {
+        const bool ok = platform::write_ext_json(
+            *event_writer_, DZ_FRAME_REQUEST_STRATEGY_REGISTER,
+            nlohmann::json{{"request_id", request_id}, {"strategy", strategy}});
+        if (ok) {
+            spdlog::info("strategy register request written | request_id={}", request_id);
+        } else {
+            spdlog::error("write strategy register request failed | request_id={}", request_id);
+        }
+        return ok;
+    } catch (const std::exception& e) {
+        spdlog::error("write strategy register request failed | request_id={} error=\"{}\"",
+                      request_id, e.what());
+        return false;
     }
 }
 

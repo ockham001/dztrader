@@ -1,0 +1,275 @@
+#include "strategy_controller.h"
+
+#include <drogon/HttpRequest.h>
+#include <drogon/HttpResponse.h>
+#include <dztrader/core/path.h>
+#include <dztrader/platform/strategy_register.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <exception>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dztrader::webui {
+namespace {
+
+std::string string_field(const nlohmann::json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+/// 预校验 code → 契约 rest §2.14 错误表的人类可读 error 文本。
+std::string strategy_error_message(const std::string& code) {
+    if (code == "invalid_strategy_id") {
+        return "invalid strategy id";
+    }
+    if (code == "invalid_strategy_entry") {
+        return "invalid strategy entry";
+    }
+    if (code == "entry_not_executable") {
+        return "entry not executable";
+    }
+    if (code == "md_source_not_registered") {
+        return "md source not registered";
+    }
+    if (code == "python_not_executable") {
+        return "python not executable";
+    }
+    return "invalid strategy entry";
+}
+
+/// 组装 GET /api/strategies 的单个 item：配置字段（不含 display_name）+ 实时状态字段。
+nlohmann::json strategy_item_json(const std::string& name,
+                                  const nlohmann::json& config,
+                                  const ProcessMirror* mirror) {
+    nlohmann::json item = nlohmann::json::object();
+    item["category"] = "strategy";
+    item["name"] = name;
+    item["exe"] = string_field(config, "exe");
+    item["kind"] = string_field(config, "kind");
+    item["md_source"] = string_field(config, "md_source");
+    item["work_dir"] = string_field(config, "work_dir");
+
+    const auto args_it = config.find("args");
+    item["args"] = args_it != config.end() ? *args_it : nlohmann::json::array();
+    const auto env_it = config.find("env");
+    item["env"] = env_it != config.end() ? *env_it : nlohmann::json::object();
+    const auto restart_it = config.find("restart");
+    item["restart"] =
+        restart_it != config.end()
+            ? *restart_it
+            : nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}};
+    const auto enabled_it = config.find("enabled");
+    item["enabled"] =
+        (enabled_it != config.end() && enabled_it->is_boolean()) ? enabled_it->get<bool>() : false;
+    for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
+        const auto it = config.find(field);
+        if (it != config.end() && !it->is_null()) {
+            item[field] = *it;
+        }
+    }
+
+    // 实时状态：取 process_status 镜像；无条目时默认 Stopped / pid=0 /
+    // restart_pending=false / message=""（契约 rest §2.14）。
+    item["state"] = "Stopped";
+    item["pid"] = 0;
+    item["restart_pending"] = false;
+    item["message"] = "";
+    if (mirror != nullptr) {
+        if (const auto status = mirror->get_status_json(name);
+            status.has_value() && status->is_object()) {
+            if (status->contains("state") && (*status)["state"].is_string()) {
+                item["state"] = (*status)["state"].get<std::string>();
+            }
+            if (status->contains("pid") && (*status)["pid"].is_number_integer()) {
+                item["pid"] = (*status)["pid"];
+            }
+            if (status->contains("restart_pending") && (*status)["restart_pending"].is_boolean()) {
+                item["restart_pending"] = (*status)["restart_pending"].get<bool>();
+            }
+            if (status->contains("message") && (*status)["message"].is_string()) {
+                item["message"] = (*status)["message"].get<std::string>();
+            }
+        }
+    }
+    return item;
+}
+
+}  // namespace
+
+StrategyCtrl::StrategyCtrl(std::shared_ptr<Repository> repo,
+                           std::shared_ptr<ShmWriter> shm_writer,
+                           std::shared_ptr<ProcessMirror> process_mirror,
+                           StrategyDomainService& strategy_domain)
+    : ControllerBase(std::move(repo)),
+      shm_writer_(std::move(shm_writer)),
+      process_mirror_(std::move(process_mirror)),
+      strategy_domain_(strategy_domain) {}
+
+// ---------------------------------------------------------------------------
+// GET /api/strategies（任意已认证用户；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::list(const drogon::HttpRequestPtr& req,
+                        std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    (void)req;  // 认证由 JWT advice 处理；本端点不要求 admin
+    std::vector<std::pair<std::string, nlohmann::json>> entries;
+    if (process_mirror_) {
+        if (const auto configs = process_mirror_->get_all_process_configs();
+            configs.has_value() && configs->is_object()) {
+            for (auto it = configs->begin(); it != configs->end(); ++it) {
+                const auto& cfg = it.value();
+                if (!cfg.is_object()) {
+                    continue;
+                }
+                const auto category = cfg.find("category");
+                if (category == cfg.end() || !category->is_string() ||
+                    category->get<std::string>() != "strategy") {
+                    continue;  // 仅策略条目（category=="strategy"）
+                }
+                entries.emplace_back(it.key(), cfg);
+            }
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& [name, config] : entries) {
+        items.push_back(strategy_item_json(name, config, process_mirror_.get()));
+    }
+    callback(json_response(drogon::k200OK, nlohmann::json{{"items", std::move(items)}}));
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/strategies（admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::create(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
+        return;
+    }
+    if (!body.is_object()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+
+    // 镜像预检（md_source 已注册 = process_config 存在、非策略条目、名称以 dzmd_ 开头）；
+    // 业务规则唯一真相源 = platform::validate_strategy_register_entry。
+    platform::StrategyEntryContext ctx;
+    ctx.configs_dir = dztrader::paths::configs();
+    ctx.md_source_registered = [mirror = process_mirror_](const std::string& source) {
+        if (!source.starts_with("dzmd_") || !mirror) {
+            return false;
+        }
+        const auto config = mirror->get_process_config(source);
+        if (!config.has_value() || !config->is_object()) {
+            return false;
+        }
+        const auto category = config->find("category");
+        if (category != config->end() && category->is_string() &&
+            category->get<std::string>() == "strategy") {
+            return false;
+        }
+        return true;
+    };
+    const platform::StrategyEntryValidation validation =
+        platform::validate_strategy_register_entry(body, ctx);
+    if (!validation.ok()) {
+        const std::string code = validation.code.value_or("invalid_strategy_entry");
+        SPDLOG_WARN("strategy register rejected | code={} error=\"{}\"", code, validation.error);
+        callback(error_with_code(drogon::k400BadRequest, strategy_error_message(code), code));
+        return;
+    }
+    if (process_mirror_ && process_mirror_->get_process_config(validation.name).has_value()) {
+        callback(error_with_code(drogon::k409Conflict, "strategy exists", "strategy_exists"));
+        return;
+    }
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        SPDLOG_WARN("strategy register rejected | reason=writer_not_ready name={}",
+                    validation.name);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+
+    std::string user_id;
+    if (req->getAttributes()->find("user_id")) {
+        user_id = req->getAttributes()->get<std::string>("user_id");
+    }
+    const int64_t request_id = strategy_domain_.create_request(user_id);
+    if (!shm_writer_->write_strategy_register_req(request_id, body)) {
+        strategy_domain_.cancel_request(request_id);  // 写帧失败不残留 pending
+        SPDLOG_ERROR("strategy register write failed | request_id={} name={}", request_id,
+                     validation.name);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO("strategy register requested | request_id={} name={} user={}", request_id,
+                validation.name, user_id);
+    callback(json_response(drogon::k202Accepted, nlohmann::json{{"request_id", request_id}}));
+}
+
+// ---------------------------------------------------------------------------
+// PATCH /api/strategies/{id}（admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::patch(const drogon::HttpRequestPtr& req,
+                         std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                         const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    bool target_is_strategy = false;
+    if (process_mirror_) {
+        if (const auto config = process_mirror_->get_process_config(id);
+            config.has_value() && config->is_object()) {
+            const auto category = config->find("category");
+            target_is_strategy = category != config->end() && category->is_string() &&
+                                 category->get<std::string>() == "strategy";
+        }
+    }
+    if (!target_is_strategy) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
+        return;
+    }
+    if (!body.is_object()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    for (const char* field : {"name", "exe", "kind", "enabled", "category", "display_name"}) {
+        if (body.contains(field)) {
+            callback(error_with_code(drogon::k400BadRequest, "immutable field", "immutable_field"));
+            return;
+        }
+    }
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        SPDLOG_WARN("strategy patch rejected | reason=writer_not_ready strategy={}", id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+    // 其余 patch 格式/业务校验由 master 四件套处理（webui 不预检）；200 仅表示已写通道。
+    if (!shm_writer_->write_set_process_config(id, body)) {
+        SPDLOG_ERROR("strategy patch write failed | strategy={}", id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO("strategy patch dispatched | strategy={}", id);
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
+}
+
+}  // namespace dztrader::webui

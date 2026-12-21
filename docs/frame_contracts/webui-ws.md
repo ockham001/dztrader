@@ -315,7 +315,3 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 <!-- pending-symbol: subscribe_strategy_output_ack (#1012) -->
 <!-- pending-symbol: unsubscribe_strategy_output_ack (#1012) -->
 <!-- pending-symbol: strategy_removed (#1012) -->
-<!-- pending-symbol: restart_pending (#1007) -->
-<!-- pending-symbol: strategy_register_result (#1006) -->
-<!-- pending-symbol: strategy_exists (#1006) -->
-<!-- pending-symbol: config_persist_failed (#1006) -->

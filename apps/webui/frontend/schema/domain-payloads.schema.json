@@ -23,6 +23,7 @@
         "pid": { "type": "integer", "description": "进程 PID，未运行时为 0" },
         "display_name": { "type": "string", "description": "用户可读显示名；缺省为空串" },
         "message": { "type": "string", "description": "状态说明/失败原因；缺省为空串" },
+        "restart_pending": { "type": "boolean", "description": "是否处于退避等待自动重启期间（master 权威，契约 process RTN_PROCESS_STATUS / 契约 webui-ws §2.2）；缺省/false = 不在等待重启" },
         "event": {
           "description": "操作结果事件；缺失或 null 均为自发状态变化（契约 webui-ws §2.2）",
           "anyOf": [{ "$ref": "#/$defs/ProcessEvent" }, { "type": "null" }]
@@ -1210,6 +1211,17 @@
         "requested": { "type": "integer", "description": "成功写入 TD_REFRESH_REQ 帧的在线（Ready）账户数；在线集合为空时为 0" },
         "skipped": { "type": "integer", "description": "已配置（账户注册表，契约 rest §2.9.9）但当前不在线的账户数；注册表不可用时为 0（不猜测）。跳过是正常路径，不是失败" },
         "failed": { "type": "integer", "description": "仅在部分写帧失败时出现：在线账户中写帧失败的个数（其余帧照常写入，仍回 200 = 部分生效）；故不列 required" }
+      }
+    },
+    "StrategyRegisterResult": {
+      "type": "object",
+      "required": ["request_id", "ok"],
+      "description": "策略注册结果（契约 webui-ws §2.3 / 契约 rest §2.14）：按 request_id 关联 POST /api/strategies；ok=true 时 code/error 缺失；失败时 code 为 snake_case 机器码，error 为人类可读说明",
+      "properties": {
+        "request_id": { "type": "integer", "description": "POST /api/strategies 返回的请求 ID" },
+        "ok": { "type": "boolean", "description": "是否注册成功" },
+        "code": { "type": "string", "description": "失败时 snake_case 机器码；成功时缺失" },
+        "error": { "type": "string", "description": "失败时人类可读消息；成功时缺失" }
       }
     }
   }

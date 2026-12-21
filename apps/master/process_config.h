@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 
 namespace dztrader::master {
@@ -23,10 +24,20 @@ public:
     /// @param full 该进程的全量 ProcessConfig JSON（null = 删除）
     using PersistFn = std::function<void(const std::string& name, const nlohmann::json& full)>;
 
+    /// 策略条目 SET_PROCESS_CONFIG 的业务校验回调（ShmManager 注入）。
+    /// merged 为合并后的全量配置，patch 为本次增量请求；返回错误消息或 nullopt。
+    /// 仅在 target 当前为策略条目（category=="strategy"）时调用。
+    using StrategyPatchValidator = std::function<std::optional<std::string>(
+        const nlohmann::json& merged, const nlohmann::json& patch)>;
+
     /// @param event_writer 共享内存写入器（发 RTN_PROCESS_CONFIG）
     /// @param persist_fn   持久化回调（ShmManager 注入：写/删 dztraderd.json 对应段）
     /// @param apply_fn     应用回调（ShmManager 注入：更新 ProcessEntry 内存）
-    ProcessConfigStore(shm::MultiWriter& event_writer, PersistFn persist_fn, PersistFn apply_fn);
+    /// @param strategy_validator 策略业务校验回调（可空；为空跳过业务校验，兼容既有调用点）
+    ProcessConfigStore(shm::MultiWriter& event_writer,
+                       PersistFn persist_fn,
+                       PersistFn apply_fn,
+                       StrategyPatchValidator strategy_validator = {});
 
     // 禁拷贝/移动：持有引用成员, 绑定后终身不变（与 LogConfig/ShmConfigBase 一致）
     ProcessConfigStore(const ProcessConfigStore&) = delete;
@@ -43,7 +54,8 @@ public:
 
     /// 接收处理 SET_PROCESS_CONFIG 的 config patch（增量角色）。
     /// 流程：target 存在性检查 → validate_process_config_patch(patch, 当前全量配置)
-    ///       → apply_process_config_patch（副本）→ persist_fn → apply_fn → 更新镜像。
+    ///       → apply_process_config_patch（副本）→ 策略条目业务校验（注入回调）
+    ///       → persist_fn → apply_fn → 更新镜像。
     /// 失败：target 未注册（契约 process）或校验失败或回调失败 → 抛 std::runtime_error，
     ///       内部镜像不变（强保证）。
     /// 注意：persist_fn 成功而 apply_fn 失败时 dztraderd.json 已写入但镜像未更新
@@ -77,6 +89,7 @@ private:
     shm::MultiWriter& event_writer_;
     PersistFn persist_fn_;
     PersistFn apply_fn_;
+    StrategyPatchValidator strategy_validator_;
 };
 
 }  // namespace dztrader::master

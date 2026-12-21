@@ -16,6 +16,7 @@
 #include <dztrader/platform/notify_ui.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/shm_config.h>
+#include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -292,6 +293,13 @@ private:
     void handle_process_stop(const platform::ProcessControlReq& req);
     void handle_process_remove(const platform::ProcessControlReq& req);
     void handle_set_process_config(const shm::FrameView& view);
+    /// DZ_FRAME_REQUEST_STRATEGY_REGISTER 处理（无 instance_id，第一层）。
+    /// 校验策略条目、重名检查、registry+store 注册、按序推配置/状态/结果帧；
+    /// 失败只回 RTN_STRATEGY_REGISTER ok=false，无其他副作用。
+    void handle_strategy_register(const shm::FrameView& view);
+
+    /// 策略条目校验上下文（md_source 查询经 supervisor registry；configs_dir=系统配置目录）
+    [[nodiscard]] platform::StrategyEntryContext strategy_entry_context() const;
 
     // ===== 账户状态镜像 (契约 account-status: master 兜底职责) =====
     void handle_account_status(const std::byte* frame);

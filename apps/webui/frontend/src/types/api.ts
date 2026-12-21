@@ -606,6 +606,77 @@ export interface FlushResult {
 // 进程状态/事件/状态载荷由契约单源生成（schema/domain-payloads.schema.json → src/types/generated.ts），
 // 此处仅转发，勿手写重复定义（避免与生成物同名冲突）
 export type { ProcessState, ProcessEvent, ProcessStatusPayload } from './generated'
+// 策略注册结果（契约 webui-ws §2.3 / 契约 rest §2.14）：WS strategy_register_result 载荷
+export type { StrategyRegisterResult } from './generated'
+
+// ===== 策略管理（契约 rest §2.14）=====
+/** 策略条目入口类型：native = 原生二进制，python = .py 脚本（缺省按 exe 扩展名推断） */
+export type StrategyKind = 'native' | 'python'
+
+/** 自动重启策略（契约 process ProcessConfig：三个子字段缺一不可） */
+export interface StrategyRestartPolicy {
+  enabled: boolean
+  max_attempts: number
+  backoff_sec: number
+}
+
+/**
+ * `GET /api/strategies` 列表条目：ProcessConfig 策略字段 + 实时状态字段
+ * （契约 rest §2.14；列表含全部已注册策略，含 enabled=false）。
+ */
+export interface StrategyItem {
+  name: string
+  category: 'strategy' | string
+  exe: string
+  kind: string
+  md_source: string
+  work_dir: string
+  args: string[]
+  env: Record<string, string | null>
+  restart: StrategyRestartPolicy
+  enabled: boolean
+  python?: string
+  config_path?: string
+  readme_path?: string
+  logs_dir?: string
+  state: string
+  pid: number
+  restart_pending: boolean
+  message: string
+}
+
+/** `POST /api/strategies` 请求体（契约 rest §2.14：不接受 enabled/category/display_name） */
+export interface StrategyCreateBody {
+  name: string
+  exe: string
+  kind?: StrategyKind
+  md_source: string
+  work_dir?: string
+  args?: string[]
+  env?: Record<string, string | null>
+  restart?: StrategyRestartPolicy
+  python?: string
+  config_path?: string
+  readme_path?: string
+  logs_dir?: string
+}
+
+/**
+ * `PATCH /api/strategies/{id}` 增量 patch（RFC 7386 / 契约 rest §2.14）：
+ * 只允许可改字段；不可改字段 name/exe/kind/enabled/category/display_name 一律不下发。
+ * 可选路径与 python 传空串表示清除。
+ */
+export interface StrategyPatchBody {
+  args?: string[]
+  env?: Record<string, string | null>
+  restart?: StrategyRestartPolicy
+  md_source?: string
+  work_dir?: string
+  python?: string
+  config_path?: string
+  readme_path?: string
+  logs_dir?: string
+}
 
 // MdConfigPayload / MdRtnConfigPayload / MdRtnStatusPayload 已由契约单源（generated）提供，见文件顶部转发
 

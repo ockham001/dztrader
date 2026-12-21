@@ -17,6 +17,8 @@ export interface ProcessStatusPayload {
     display_name?: string
     /** 状态说明/失败原因；缺省为空串 */
     message?: string
+    /** 是否处于退避等待自动重启期间（master 权威，契约 process RTN_PROCESS_STATUS / 契约 webui-ws §2.2）；缺省/false = 不在等待重启 */
+    restart_pending?: boolean
     /** 操作结果事件；缺失或 null 均为自发状态变化（契约 webui-ws §2.2） */
     event?: ProcessEvent | null
 }
@@ -1192,4 +1194,16 @@ export interface TdRefreshAllResponse {
     skipped: number
     /** 仅在部分写帧失败时出现：在线账户中写帧失败的个数（其余帧照常写入，仍回 200 = 部分生效）；故不列 required */
     failed?: number
+}
+
+// 策略注册结果（契约 webui-ws §2.3 / 契约 rest §2.14）：按 request_id 关联 POST /api/strategies；ok=true 时 code/error 缺失；失败时 code 为 snake_case 机器码，error 为人类可读说明
+export interface StrategyRegisterResult {
+    /** POST /api/strategies 返回的请求 ID */
+    request_id: number
+    /** 是否注册成功 */
+    ok: boolean
+    /** 失败时 snake_case 机器码；成功时缺失 */
+    code?: string
+    /** 失败时人类可读消息；成功时缺失 */
+    error?: string
 }

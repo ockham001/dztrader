@@ -484,5 +484,56 @@ TEST_F(ProcessConfigStoreTest, SetProcessConfigNonStrategyRejectsStrategyFields)
     EXPECT_EQ((*store_->find("dzmd_ctp")).dump(), initial.dump());
 }
 
+// 注入的策略业务校验回调：仅策略条目调用；失败抛异常且无回调/镜像不变；通过后正常持久化
+TEST_F(ProcessConfigStoreTest, SetProcessConfigStrategyInvokesInjectedBusinessValidator) {
+    int calls = 0;
+    bool reject = true;
+    store_.reset();
+    store_.emplace(
+        *writer_,
+        [this](const std::string& name, const nlohmann::json& full) {
+            persist_calls_.push_back({name, full});
+        },
+        [this](const std::string& name, const nlohmann::json& full) {
+            apply_calls_.push_back({name, full});
+        },
+        [&calls, &reject](const nlohmann::json& merged,
+                          const nlohmann::json&) -> std::optional<std::string> {
+            ++calls;
+            if (reject) {
+                return "md source not registered: " + merged.value("md_source", std::string());
+            }
+            return std::nullopt;
+        });
+    const nlohmann::json strategy = make_strategy_cfg();
+    store_->load({{"alpha", strategy}, {"dzmd_ctp", make_full_cfg("CTP行情")}});
+
+    // 业务校验失败：抛 runtime_error，persist/apply 未调用，镜像不变
+    EXPECT_THROW(store_->set_process_config("alpha", nlohmann::json{{"md_source", "dzmd_bad"}}),
+                 std::runtime_error);
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ((*store_->find("alpha"))["md_source"], "dzmd_ctp");
+
+    // 非策略条目不调用策略业务校验回调
+    EXPECT_NO_THROW(
+        store_->set_process_config("dzmd_ctp", nlohmann::json{{"display_name", "新名"}}));
+    EXPECT_EQ(calls, 1);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    persist_calls_.clear();
+    apply_calls_.clear();
+
+    // 校验通过：合并后的全量值进入 persist/apply 与镜像
+    reject = false;
+    EXPECT_NO_THROW(
+        store_->set_process_config("alpha", nlohmann::json{{"md_source", "dzmd_other"}}));
+    EXPECT_EQ(calls, 2);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    ASSERT_EQ(apply_calls_.size(), 1u);
+    EXPECT_EQ(persist_calls_[0].full["md_source"], "dzmd_other");
+    EXPECT_EQ((*store_->find("alpha"))["md_source"], "dzmd_other");
+}
+
 }  // namespace
 }  // namespace dztrader::master
