@@ -9,6 +9,8 @@
  *
  * 单实例：打开另一策略即覆盖目标，标题与历史面板随之切换；关闭清空目标（面板卸载）。
  * 仅管理员可见：非管理员即使被直接写入 `targetStrategyId` 也不渲染、不发起历史请求。
+ * 输入随策略状态（#1013）：从策略 store 取当前策略条目，把
+ * `state` / `enabled` / `restart_pending` 传给面板决定输入区可用性（缺失传 null → 面板禁用）。
  */
 import { computed } from 'vue'
 import FloatingWindow from '@/components/shared/FloatingWindow.vue'
@@ -19,9 +21,11 @@ import {
   useStrategyConsole,
 } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
+import { useStrategiesStore } from '@/stores/strategies'
 
 const auth = useAuthStore()
 const strategyConsole = useStrategyConsole()
+const strategiesStore = useStrategiesStore()
 
 const isAdmin = computed(() => auth.isAdmin)
 /** 打开态 = 管理员且目标非空；非管理员防御性不展示 */
@@ -31,6 +35,12 @@ const strategyId = computed(() => (isAdmin.value ? strategyConsole.targetStrateg
 /** role="dialog" 的可访问名来源：必须显示策略 ID */
 const title = computed(() => (
   strategyId.value ? `策略控制台 · ${strategyId.value}` : '策略控制台'
+))
+/** 当前策略实时状态条目（缺失 = 状态未知，面板输入区禁用并显示原因） */
+const strategy = computed(() => (
+  strategyId.value
+    ? strategiesStore.strategies.find(s => s.name === strategyId.value) ?? null
+    : null
 ))
 
 function onUpdateOpen(value: boolean): void {
@@ -46,6 +56,6 @@ function onUpdateOpen(value: boolean): void {
     :storage-scope="STRATEGY_CONSOLE_STORAGE_SCOPE"
     @update:open="onUpdateOpen"
   >
-    <StrategyConsolePanel v-if="strategyId" :strategy-id="strategyId" />
+    <StrategyConsolePanel v-if="strategyId" :strategy-id="strategyId" :strategy="strategy" />
   </FloatingWindow>
 </template>

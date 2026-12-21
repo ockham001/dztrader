@@ -25,8 +25,12 @@
 #include <drogon/WebSocketConnection.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
+#include <dztrader/data_type.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_io.h>
+#include <dztrader/shm/channel_meta.h>
+#include <dztrader/shm/reader.h>
+#include <dztrader/shm/writer.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <trantor/net/InetAddress.h>
@@ -62,6 +66,89 @@ namespace {
 
 using test::ReadyShmFixture;
 
+struct RawInstFrame {
+    bool found = false;
+    std::string instance_id;
+    std::string payload;
+};
+
+/// 排空 reader，返回第一个指定类型的 ext_inst 帧原始字节（UI_INPUT payload 是 raw bytes，
+/// 不能经 ReadyShmFixture::capture_inst_frame 按 JSON 解析）。
+RawInstFrame capture_raw_inst_frame(ReadyShmFixture& shm, DzFrameType type) {
+    RawInstFrame out;
+    while (const auto* raw = shm.reader->next_frame()) {
+        const shm::FrameView view(raw);
+        if (view.type() != type) {
+            continue;
+        }
+        out.found = true;
+        out.instance_id = view.ext_inst_id();
+        const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
+        out.payload.assign(data, view.ext_inst_payload_size());
+        break;
+    }
+    return out;
+}
+
+/// 2 MiB 页事件通道 fixture：1 MiB content + 帧头超出 ReadyShmFixture 的固定 1 MiB 页，
+/// 故 1 MiB 边界用例自建足够页大小的通道（不改共享 fixture 语义）。
+struct LargePageShmFixture {
+    static constexpr uint64_t MB = 1024ull * 1024;
+    std::string channel_name;
+    std::filesystem::path shm_dir;
+    std::shared_ptr<shm::ChannelMeta> meta;
+    std::shared_ptr<shm::MultiWriter> writer;
+    std::optional<shm::Reader> reader;
+
+    explicit LargePageShmFixture(const std::string& prefix = "dz_test_webui_console_input_large") {
+        channel_name = prefix + "_" + test::unique_suffix();
+        shm_dir = std::filesystem::temp_directory_path() / channel_name;
+        std::filesystem::remove_all(shm_dir);
+        std::filesystem::create_directories(shm_dir);
+        const shm::ChannelConfig cfg{.channel_name = channel_name,
+                                     .shm_dir = shm_dir,
+                                     .meta_file_size = 4 * MB,
+                                     .page_size = 2 * MB,
+                                     .lock_memory = false,
+                                     .prefetch_memory = false};
+        meta = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
+        writer = std::make_shared<shm::MultiWriter>(shm::MultiWriter::create(meta, "test_writer"));
+        reader = shm::Reader::create(meta, "test_reader");
+    }
+    ~LargePageShmFixture() {
+        reader.reset();
+        writer.reset();
+        meta.reset();
+        shm::test::cleanup_channel(channel_name, shm_dir);
+    }
+    LargePageShmFixture(const LargePageShmFixture&) = delete;
+    LargePageShmFixture& operator=(const LargePageShmFixture&) = delete;
+
+    RawInstFrame capture_ui_input() {
+        RawInstFrame out;
+        while (const auto* raw = reader->next_frame()) {
+            const shm::FrameView view(raw);
+            if (view.type() != DZ_FRAME_UI_INPUT) {
+                continue;
+            }
+            out.found = true;
+            out.instance_id = view.ext_inst_id();
+            const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
+            out.payload.assign(data, view.ext_inst_payload_size());
+            break;
+        }
+        return out;
+    }
+
+    bool has_any_frame() {
+        while (const auto* raw = reader->next_frame()) {
+            (void)raw;
+            return true;
+        }
+        return false;
+    }
+};
+
 class StrategyControllerTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
@@ -74,6 +161,8 @@ protected:
     std::shared_ptr<StrategyCtrl> ctrl_;
     nlohmann::json primed_configs_ = nlohmann::json::object();
     std::filesystem::path strategy_db_path_;
+    /// 控制台输入回显 spy：(strategy_id, content)
+    std::vector<std::pair<std::string, std::string>> input_echoes_;
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_strategy_controller_test");
@@ -105,9 +194,12 @@ protected:
     }
 
     void rebuild_ctrl() {
-        ctrl_ =
-            std::make_shared<StrategyCtrl>(repo_, shm_writer_, process_mirror_, *strategy_domain_,
-                                           [this]() { return strategy_db_path_.string(); });
+        ctrl_ = std::make_shared<StrategyCtrl>(
+            repo_, shm_writer_, process_mirror_, *strategy_domain_,
+            [this]() { return strategy_db_path_.string(); },
+            [this](const std::string& strategy_id, const std::string& content) {
+                input_echoes_.emplace_back(strategy_id, content);
+            });
     }
 
     void use_ready_shm(ReadyShmFixture& shm) {
@@ -318,6 +410,12 @@ protected:
                                             const std::string& before_id = "",
                                             const std::string& limit = "") {
         return invoke(&StrategyCtrl::console_io, console_io_req(true, before_id, limit), id);
+    }
+
+    drogon::HttpResponsePtr call_console_input(const std::string& id,
+                                               const std::string& body,
+                                               bool admin = true) {
+        return invoke(&StrategyCtrl::console_input, admin ? admin_req(body) : user_req(body), id);
     }
 
     static nlohmann::json expect_console_io_available(const drogon::HttpResponsePtr& resp) {
@@ -2626,6 +2724,185 @@ TEST_F(StrategyControllerTest, PutConsoleConfigWriteFailureReturns503WithoutCode
         invoke(&StrategyCtrl::put_console_config, admin_req(console_config_payload().dump())),
         drogon::k503ServiceUnavailable, "shm write failed");
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+}
+
+// ============================================================================
+// POST /api/strategies/{id}/console/input（admin；契约 rest §2.14「控制台输入」）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, ConsoleInputAsNonAdminReturns403BeforeTargetAndBody) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    // 非 admin：即便目标不存在 / body 非法，也先回 403 admin_required
+    auto unknown = call_console_input("stg_missing", "{bad", /*admin=*/false);
+    expect_code(unknown, drogon::k403Forbidden, "admin required", "admin_required");
+    auto valid = call_console_input("stg_demo", R"({"content":"x"})", /*admin=*/false);
+    expect_code(valid, drogon::k403Forbidden, "admin required", "admin_required");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(input_echoes_.empty());
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputUnknownOrNonStrategyReturns404BeforeBody) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // 目标不存在 / 非策略：即使 body 非法也先回 404 strategy_not_found
+    auto missing = call_console_input("stg_missing", "{bad");
+    expect_code(missing, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    auto non_strategy = call_console_input("dzmd_ctp", "{bad");
+    expect_code(non_strategy, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(input_echoes_.empty());
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputInvalidJsonAndInvalidBodyReturn400) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // body 校验先于状态校验：即使状态条目缺失（按 Stopped），非法 JSON 仍回 400 invalid_json
+    auto invalid_json = call_console_input("stg_demo", "{bad");
+    expect_code(invalid_json, drogon::k400BadRequest, "invalid json", "invalid_json");
+
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+    for (const auto& body :
+         std::vector<std::string>{"[]", "{}", R"({"content":123})", R"({"content":null})",
+                                  R"({"content":["a"]})", R"({"content":true})"}) {
+        auto resp = call_console_input("stg_demo", body);
+        expect_code(resp, drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(input_echoes_.empty());
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputNotRunningStatesReturn409WithoutFrameOrEcho) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    const std::string body = R"({"content":"hello"})";
+
+    // 缺 status 条目（按 Stopped）
+    auto no_status = call_console_input("stg_demo", body);
+    expect_code(no_status, drogon::k409Conflict, "strategy not running", "strategy_not_running");
+    // status 条目缺 state 字段 / state 非字符串（按 Stopped）
+    set_status_json("stg_demo", nlohmann::json::object());
+    auto no_state = call_console_input("stg_demo", body);
+    expect_code(no_state, drogon::k409Conflict, "strategy not running", "strategy_not_running");
+    set_status_json("stg_demo", nlohmann::json{{"state", 123}});
+    auto non_string_state = call_console_input("stg_demo", body);
+    expect_code(non_string_state, drogon::k409Conflict, "strategy not running",
+                "strategy_not_running");
+    // 四种非 Running 枚举状态
+    for (const char* state : {"Starting", "Stopping", "Stopped", "Crashed"}) {
+        set_status_json("stg_demo", nlohmann::json{{"state", state}});
+        auto resp = call_console_input("stg_demo", body);
+        expect_code(resp, drogon::k409Conflict, "strategy not running", "strategy_not_running");
+    }
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(input_echoes_.empty());
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputRunningWritesRawUiInputFrameAndEchoes) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    // 多行 + 内嵌 NUL + 多字节 UTF-8：必须按 content 原样字节写入，不按换行拆分、不按 C 串截断
+    std::string content = "first line\nsecond line";
+    content.push_back('\0');
+    content += " tail \xE4\xBD\xA0\xE5\xA5\xBD";
+    auto resp = call_console_input("stg_demo", nlohmann::json{{"content", content}}.dump());
+    ASSERT_NE(resp.get(), nullptr);
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    ASSERT_TRUE(frame.found);
+    EXPECT_EQ(frame.instance_id, "stg_demo");
+    EXPECT_EQ(frame.payload.size(), content.size());
+    EXPECT_EQ(frame.payload, content);
+
+    ASSERT_EQ(input_echoes_.size(), 1u);
+    EXPECT_EQ(input_echoes_[0].first, "stg_demo");
+    EXPECT_EQ(input_echoes_[0].second, content);
+}
+
+TEST_F(StrategyControllerTest,
+       ConsoleInputOneMiBBoundaryAcceptsExactAndRejectsOverLimitWithoutTruncation) {
+    // ReadyShmFixture 固定 1 MiB 页，1 MiB content + 帧头写不进单页 → 用 2 MiB 页通道
+    LargePageShmFixture shm;
+    shm_writer_ = std::make_shared<ShmWriter>(shm.writer);
+    rebuild_ctrl();
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    // 恰好 1 MiB：受理、帧 payload 原样字节、回调收到完整内容
+    const std::string exactly(1024 * 1024, 'a');
+    auto ok_resp = call_console_input("stg_demo", nlohmann::json{{"content", exactly}}.dump());
+    ASSERT_NE(ok_resp.get(), nullptr);
+    ASSERT_EQ(ok_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(ok_resp), (nlohmann::json{{"ok", true}}));
+    const auto frame = shm.capture_ui_input();
+    ASSERT_TRUE(frame.found);
+    EXPECT_EQ(frame.instance_id, "stg_demo");
+    EXPECT_EQ(frame.payload.size(), exactly.size());
+    EXPECT_EQ(frame.payload, exactly);
+    ASSERT_EQ(input_echoes_.size(), 1u);
+    EXPECT_EQ(input_echoes_[0].first, "stg_demo");
+    EXPECT_EQ(input_echoes_[0].second, exactly);
+
+    // 1 MiB + 1：400 input_too_long，不写帧、不回显、不截断
+    const std::string too_long(1024 * 1024 + 1, 'b');
+    auto long_resp = call_console_input("stg_demo", nlohmann::json{{"content", too_long}}.dump());
+    expect_code(long_resp, drogon::k400BadRequest, "input too long", "input_too_long");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_EQ(input_echoes_.size(), 1u);
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputWriterNotReadyReturns503WithoutCodeAndNoEcho) {
+    // 默认 writer 未就绪（无 dzevent 通道）
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    auto resp = call_console_input("stg_demo", R"({"content":"hello"})");
+    expect_no_code(resp, drogon::k503ServiceUnavailable, "shm writer not available");
+    EXPECT_TRUE(input_echoes_.empty());
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputWriteFailureReturns503WithoutCodeAndNoEcho) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    ASSERT_TRUE(shm.block_next_write_page().has_value());
+    auto resp = call_console_input("stg_demo", R"({"content":"hello"})");
+    expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
+    // 写失败不回显、不留 UI_INPUT 帧（fixture 的页填充帧除外）
+    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    EXPECT_FALSE(frame.found);
+    EXPECT_TRUE(input_echoes_.empty());
 }
 
 }  // namespace

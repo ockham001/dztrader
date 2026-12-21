@@ -56,6 +56,7 @@ vi.mock('@/composables/wsClient', async () => {
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
     consoleIo: vi.fn(),
+    consoleInput: vi.fn(),
     list: vi.fn(),
     create: vi.fn(),
     patch: vi.fn(),

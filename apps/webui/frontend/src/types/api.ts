@@ -765,6 +765,15 @@ export type StrategyConsoleIoResponse =
   | StrategyConsoleIoAvailableResponse
   | StrategyConsoleIoUnavailableResponse
 
+// ===== 策略控制台输入（#1013，契约 rest §2.14「控制台输入」）=====
+/**
+ * `POST /api/strategies/{id}/console/input` 请求体（admin）：
+ * `content` 原样发送（不 trim、不按换行拆分、不截断）；超单页上限 1 MiB → 400 `input_too_long`。
+ */
+export interface StrategyConsoleInputBody {
+  content: string
+}
+
 // MdConfigPayload / MdRtnConfigPayload / MdRtnStatusPayload 已由契约单源（generated）提供，见文件顶部转发
 
 // ===== 系统设置 =====

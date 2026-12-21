@@ -1,7 +1,8 @@
 import { api } from './client'
 import type {
   StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyConsoleConfig, StrategyCreateBody,
-  StrategyFileKind, StrategyFileResponse, StrategyItem, StrategyConsoleIoResponse,
+  StrategyFileKind, StrategyFileResponse, StrategyItem, StrategyConsoleInputBody,
+  StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
 } from '@/types/api'
 
@@ -31,6 +32,7 @@ export interface StrategyControlResponse {
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
 // - GET    /api/strategies/{id}/logs/content?name=<file>               admin：读取指定 *.log 内容
+// - POST   /api/strategies/{id}/console/input                          admin：向 Running 策略发输入（#1013）
 // - GET    /api/strategy-console/config          任意已认证：读取保留配置镜像（未就绪 503）
 // - PUT    /api/strategy-console/config          admin：全量四字段设置；生效信号 = WS strategy_console_config
 export const strategiesApi = {
@@ -92,6 +94,18 @@ export const strategiesApi = {
     const suffix = query ? `?${query}` : ''
     return api.get<StrategyConsoleIoResponse>(
       `/api/strategies/${encodeURIComponent(id)}/console/io${suffix}`,
+    )
+  },
+  /**
+   * 策略控制台输入（#1013，契约 rest §2.14「控制台输入」）：
+   * admin，body `{content}` 原样发送；200 `{"ok":true}` 仅表示已写事件通道并触发回显，
+   * 回显走 WS `strategy_output`（`direction:"in"`，仅订阅连接）；仅 `state=Running` 受理，
+   * 否则 409 `strategy_not_running`；超单页上限 400 `input_too_long`（不截断）。
+   */
+  consoleInput: (id: string, content: string) => {
+    const body: StrategyConsoleInputBody = { content }
+    return api.post<StrategyControlResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/console/input`, body,
     )
   },
 }

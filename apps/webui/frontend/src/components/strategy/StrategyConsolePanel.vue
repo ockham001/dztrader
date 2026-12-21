@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 策略控制台面板（#1010 历史回看 + #1012 实时输出订阅，契约 rest §2.14 / §4；
+ * 策略控制台面板（#1010 历史回看 + #1012 实时输出订阅 + #1013 输入区，契约 rest §2.14 / §4；
  * 契约 webui-ws §2.3 / §3 / §5 第 24 条 / §6）。
  *
  * - 历史回看（#1010）：游标分页 + 加载 / 空 / 降级 / 错误 / 分页失败 + 截断提示；只按策略 ID
@@ -12,15 +12,24 @@
  *   按「方向 + 内容 + 时间窗」对历史行做边界去重（一行只消一条），再按最新在前拼接：
  *   实时（接收逆序）+ 历史（服务端最新在前）；历史首屏到达前收到的实时条目保留到历史到达。
  * - 行渲染：方向标签（「输入」/「输出」文本，不只靠颜色）+ UTC 毫秒时间戳格式化 +
- *   完整原文 `<pre>`（保留空白 / 换行，不截断、不使用 v-html）。
+ *   完整原文 `<pre>`（保留空白 / 换行，不截断、不使用 v-html）；行按方向带背景色与提示符
+ *   强调色（文本标签仍是主指示，颜色只是辅助）。
  * - 分页：`next_cursor !== null` 显示「加载更多」，以 `before_id=next_cursor` 追加到列表尾部；
  *   失败保留已有数据并显示可重试错误。
- * - 输入框（#1013）不在此实现。
+ * - 控制台输入（#1013）：仅管理员面板内渲染；仅 `state=Running && enabled=true` 可用，否则
+ *   textarea / 发送按钮禁用并展示可见中文原因（aria-describedby 关联）。发送经
+ *   `POST /api/strategies/{id}/console/input`，content 原样发送（不 trim、不按换行拆分、不做
+ *   命令解析）；Enter 在 textarea 内换行，Ctrl/Cmd+Enter 或按钮提交。发送后不乐观追加行：
+ *   回显只来自 WS `strategy_output`（direction="in"，内容匹配当前待回显内容）；回显可先于
+ *   HTTP 200 到达。HTTP 成功清空输入并等待回显（10s 超时提示、不自动重发）；HTTP 失败保留
+ *   输入并展示错误；切换策略 / 卸载清理状态与定时器、忽略旧请求响应。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
 import { formatDateTime } from '@/composables/format'
 import {
+  strategyConsoleInputDisabledReason,
+  strategyConsoleInputErrorText,
   strategyConsoleIoErrorText,
   strategyConsoleIoReasonText,
   strategyOutputUnsubscribedReasonText,
@@ -30,18 +39,22 @@ import {
   onStrategyOutput,
   onStrategyOutputUnsubscribed,
 } from '@/composables/strategyConsoleLive'
+import { useFieldId } from '@/composables/useFieldId'
 import { useWebSocket } from '@/composables/wsClient'
 import { useAuthStore } from '@/stores/auth'
-import type { StrategyConsoleIoItem } from '@/types/api'
+import type { StrategyConsoleIoItem, StrategyItem } from '@/types/api'
 import type { StrategyOutputDirection, StrategyOutputPayload } from '@/types/generated'
 
 const props = defineProps<{
   strategyId: string
+  /** 当前策略状态（可选）：缺省视为状态未知 → 输入区禁用并显示可见原因 */
+  strategy?: Pick<StrategyItem, 'state' | 'enabled' | 'restart_pending'> | null
 }>()
 
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.isAdmin)
 const ws = useWebSocket()
+const fieldId = useFieldId()
 
 type Phase = 'idle' | 'loading' | 'ready' | 'degraded' | 'error'
 
@@ -79,6 +92,31 @@ let subscribedStrategyId: string | null = null
 // 会话序号：切换策略 / 重置 / 卸载时自增，晚到的旧响应一律丢弃
 let sessionToken = 0
 
+// 控制台输入（#1013）
+const CONSOLE_INPUT_ECHO_TIMEOUT_MS = 10_000
+const inputFieldId = fieldId('console-input')
+const inputReasonId = fieldId('console-input-reason')
+const inputText = ref('')
+const inputSubmitting = ref(false)
+const awaitingEcho = ref(false)
+const inputError = ref('')
+const echoTimedOut = ref(false)
+/** 当前等待回显的输入内容与请求序号（同一时刻至多一笔待回显） */
+let pendingEchoContent: string | null = null
+let pendingEchoRequestId = 0
+/** 输入请求序号：切换策略 / 卸载 / 重置时自增，晚到的旧请求响应一律丢弃 */
+let inputSeq = 0
+let echoTimer: ReturnType<typeof setTimeout> | null = null
+
+const inputDisabledReason = computed(() => strategyConsoleInputDisabledReason(props.strategy))
+const inputEnabled = computed(() => inputDisabledReason.value === '' && isAdmin.value)
+const inputControlsDisabled = computed(
+  () => !inputEnabled.value || inputSubmitting.value || awaitingEcho.value,
+)
+const inputSendDisabled = computed(
+  () => inputControlsDisabled.value || inputText.value.length === 0,
+)
+
 function resetState(): void {
   items.value = []
   nextCursor.value = null
@@ -92,6 +130,86 @@ function resetLiveState(): void {
   liveEntries.value = []
   liveNotice.value = ''
   liveSubscribed.value = false
+}
+
+function clearEchoTimer(): void {
+  if (echoTimer !== null) {
+    clearTimeout(echoTimer)
+    echoTimer = null
+  }
+}
+
+/** 清空输入区全部状态并递增请求序号（旧请求响应据此丢弃） */
+function resetInputState(): void {
+  inputSeq += 1
+  clearEchoTimer()
+  pendingEchoContent = null
+  pendingEchoRequestId = 0
+  inputText.value = ''
+  inputSubmitting.value = false
+  awaitingEcho.value = false
+  inputError.value = ''
+  echoTimedOut.value = false
+}
+
+/**
+ * 发送控制台输入（契约 rest §2.14「控制台输入」）：
+ * - 不乐观追加行：回显只来自 WS `strategy_output`（direction="in"）；
+ * - 发请求前先记下待回显内容与请求序号：回显若先于 HTTP 200 到达也能清掉等待；
+ * - HTTP 200 清空输入；回显未到则启动 10s 超时定时器并显示等待提示（不自动重发）；
+ * - HTTP 失败保留输入并展示错误（超时只说结果未确认，不说已失败）。
+ */
+async function sendInput(): Promise<void> {
+  if (
+    !inputEnabled.value
+    || inputSubmitting.value
+    || awaitingEcho.value
+    || inputText.value.length === 0
+  ) return
+  const strategyId = props.strategyId
+  const contentToSend = inputText.value
+  const requestId = ++inputSeq
+  inputSubmitting.value = true
+  inputError.value = ''
+  echoTimedOut.value = false
+  clearEchoTimer()
+  pendingEchoContent = contentToSend
+  pendingEchoRequestId = requestId
+  try {
+    await strategiesApi.consoleInput(strategyId, contentToSend)
+    if (requestId !== inputSeq || strategyId !== props.strategyId) return
+    inputSubmitting.value = false
+    inputText.value = ''
+    // 回显若已先到（pendingEchoContent 已被清空）则直接结束，不进入等待态
+    if (pendingEchoContent !== null && pendingEchoRequestId === requestId) {
+      awaitingEcho.value = true
+      echoTimer = setTimeout(() => {
+        echoTimer = null
+        if (requestId !== inputSeq || strategyId !== props.strategyId) return
+        if (pendingEchoContent === null || pendingEchoRequestId !== requestId) return
+        pendingEchoContent = null
+        pendingEchoRequestId = 0
+        awaitingEcho.value = false
+        echoTimedOut.value = true
+      }, CONSOLE_INPUT_ECHO_TIMEOUT_MS)
+    }
+  } catch (error: unknown) {
+    if (requestId !== inputSeq || strategyId !== props.strategyId) return
+    inputSubmitting.value = false
+    awaitingEcho.value = false
+    clearEchoTimer()
+    pendingEchoContent = null
+    pendingEchoRequestId = 0
+    inputError.value = strategyConsoleInputErrorText(error)
+  }
+}
+
+/** textarea 内 Enter 换行不提交；Ctrl/Cmd+Enter 发送 */
+function onInputKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter') return
+  if (!event.ctrlKey && !event.metaKey) return
+  event.preventDefault()
+  void sendInput()
 }
 
 /** 本连接仍有策略输出订阅时发退订（切换旧目标 / 关闭 / 卸载 / 失去管理员资格） */
@@ -174,6 +292,18 @@ function retryLoadMore(): void {
 const offStrategyOutput = onStrategyOutput((payload) => {
   if (!liveSubscribed.value) return
   if (payload.strategy_id !== props.strategyId) return
+  // 回显匹配（仅当前策略、当前订阅态、direction="in" 且内容等于待回显内容）：清等待态；
+  // 仍照常推入 liveEntries，行由 rows 去重 / 展示（不额外追加、不重复显示）
+  if (
+    payload.direction === 'in'
+    && pendingEchoContent !== null
+    && payload.content === pendingEchoContent
+  ) {
+    clearEchoTimer()
+    pendingEchoContent = null
+    pendingEchoRequestId = 0
+    awaitingEcho.value = false
+  }
   liveSeq += 1
   liveEntries.value.push({ seq: liveSeq, message: payload })
 })
@@ -192,6 +322,7 @@ const offStrategyOutputUnsubscribed = onStrategyOutputUnsubscribed((payload) => 
 watch(
   [() => props.strategyId, isAdmin],
   () => {
+    resetInputState()
     if (!isAdmin.value || !props.strategyId) {
       unsubscribeStrategyOutputIfNeeded()
       resetLiveState()
@@ -264,6 +395,10 @@ const rows = computed<DisplayRow[]>(() => {
 
 onBeforeUnmount(() => {
   sessionToken += 1
+  inputSeq += 1
+  clearEchoTimer()
+  pendingEchoContent = null
+  pendingEchoRequestId = 0
   if (subscribedStrategyId !== null) {
     ws.unsubscribeStrategyOutput()
     subscribedStrategyId = null
@@ -283,6 +418,12 @@ function directionClass(direction: string): string {
   return direction === 'in'
     ? 'strategy-console__direction--in'
     : 'strategy-console__direction--out'
+}
+
+function itemClass(direction: string): string {
+  return direction === 'in'
+    ? 'strategy-console__item--in'
+    : 'strategy-console__item--out'
 }
 
 function formatTimestamp(ts: number): string {
@@ -368,7 +509,7 @@ function formatTimestamp(ts: number): string {
           <li
             v-for="row in rows"
             :key="row.key"
-            class="strategy-console__item"
+            :class="['strategy-console__item', itemClass(row.direction)]"
             data-test="strategy-console-item"
             :data-direction="row.direction"
             :data-item-id="row.id ?? undefined"
@@ -424,6 +565,70 @@ function formatTimestamp(ts: number): string {
         </button>
       </div>
     </template>
+
+    <form
+      class="strategy-console__input-form"
+      data-test="strategy-console-input-form"
+      @submit.prevent="sendInput"
+    >
+      <label class="strategy-console__input-label" :for="inputFieldId" data-test="strategy-console-input-label">
+        控制台输入
+      </label>
+      <textarea
+        :id="inputFieldId"
+        v-model="inputText"
+        class="strategy-console__textarea"
+        data-test="strategy-console-input"
+        rows="3"
+        placeholder="Enter 换行，Ctrl/Cmd+Enter 发送"
+        :disabled="inputControlsDisabled"
+        :aria-describedby="inputDisabledReason ? inputReasonId : undefined"
+        @keydown="onInputKeydown"
+      />
+      <p
+        v-if="inputDisabledReason"
+        :id="inputReasonId"
+        class="strategy-console__input-reason"
+        role="status"
+        data-test="strategy-console-input-disabled-reason"
+      >
+        {{ inputDisabledReason }}
+      </p>
+      <div
+        v-if="inputError"
+        class="ds-alert ds-alert--danger strategy-console__alert"
+        role="alert"
+        data-test="strategy-console-input-error"
+      >
+        <span>{{ inputError }}</span>
+      </div>
+      <p
+        v-if="awaitingEcho"
+        class="strategy-console__hint"
+        role="status"
+        data-test="strategy-console-input-waiting"
+      >
+        已发送，等待回显…
+      </p>
+      <p
+        v-if="echoTimedOut"
+        class="strategy-console__hint"
+        role="status"
+        data-test="strategy-console-input-echo-timeout"
+      >
+        已发送，但未在 10 秒内收到回显，请稍后查看历史或重连后再试
+      </p>
+      <div class="strategy-console__input-actions">
+        <button
+          type="submit"
+          class="ds-btn ds-btn--primary ds-btn--sm"
+          data-test="strategy-console-input-send"
+          :disabled="inputSendDisabled"
+        >
+          发送
+        </button>
+      </div>
+    </form>
   </div>
 </template>
 
@@ -496,6 +701,22 @@ function formatTimestamp(ts: number): string {
   border-bottom: none;
 }
 
+.strategy-console__item--in {
+  background: var(--status-primary-surface-l1);
+}
+
+.strategy-console__item--out {
+  background: var(--status-success-surface-l1);
+}
+
+.strategy-console__item--in .strategy-console__prompt {
+  color: var(--status-primary-on-surface);
+}
+
+.strategy-console__item--out .strategy-console__prompt {
+  color: var(--status-success-on-surface);
+}
+
 .strategy-console__meta {
   display: flex;
   align-items: center;
@@ -558,5 +779,65 @@ function formatTimestamp(ts: number): string {
 .strategy-console__more {
   display: flex;
   justify-content: center;
+}
+
+.strategy-console__input-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-6);
+  padding: var(--spacer-8) var(--spacer-10);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-md);
+  background: var(--bg-base-secondary);
+}
+
+.strategy-console__input-label {
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.strategy-console__textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  padding: var(--spacer-6) var(--spacer-8);
+  border: 1px solid var(--border-neutral-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base-secondary);
+  color: var(--text-default);
+  font-family: var(--code-terminal-font-family);
+  font-size: var(--code-terminal-font-size);
+  line-height: var(--code-terminal-line-height);
+  resize: vertical;
+}
+
+.strategy-console__textarea:focus-visible {
+  outline: var(--border-width-focus) solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.strategy-console__textarea:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.strategy-console__input-reason {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-console__hint {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-console__input-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

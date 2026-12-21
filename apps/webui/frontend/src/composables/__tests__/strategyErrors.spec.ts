@@ -6,6 +6,8 @@ import {
   strategyConfigSaveErrorText,
   strategyConsoleConfigLoadErrorText,
   strategyConsoleConfigSaveErrorText,
+  strategyConsoleInputDisabledReason,
+  strategyConsoleInputErrorText,
   strategyConsoleIoErrorText,
   strategyConsoleIoReasonText,
   strategyOutputUnsubscribedReasonText,
@@ -296,5 +298,101 @@ describe('strategyOutputUnsubscribedReasonText（#1012，契约 webui-ws §2.3 s
     const unknown = strategyOutputUnsubscribedReasonText('brand_new_reason')
     expect(unknown).toBe('实时输出已停止')
     expect(unknown).not.toContain('brand_new_reason')
+  })
+})
+
+describe('strategyConsoleInputErrorText（#1013，契约 rest §2.14「控制台输入」/ 错误表）', () => {
+  it('API_CODE_TEXT 补 input_too_long / strategy_not_running（中文可读，不展示机器码原文）', () => {
+    const tooLong = strategyApiErrorText(new ApiError(400, {
+      error: 'input too long', code: 'input_too_long',
+    }))
+    expect(tooLong).toBe('输入内容超过单页上限（1 MiB），未发送')
+    expect(tooLong).not.toContain('input_too_long')
+    const notRunning = strategyApiErrorText(new ApiError(409, {
+      error: 'strategy not running', code: 'strategy_not_running',
+    }))
+    expect(notRunning).toBe('策略未在运行，无法发送输入')
+    expect(notRunning).not.toContain('strategy_not_running')
+  })
+
+  it('超时单列：结果未确认（不说已失败、不承诺自动重试）；其余复用 strategyApiErrorText 口径', () => {
+    const timeout = strategyConsoleInputErrorText(new ApiTimeoutError(10_000))
+    expect(timeout).toBe('发送超时，输入是否送达未确认，请查看回显或历史确认')
+    expect(timeout).not.toContain('已失败')
+    expect(timeout).not.toContain('自动重试')
+    expect(timeout).not.toContain('timed out')
+    expect(strategyConsoleInputErrorText(new ApiError(409, {
+      error: 'strategy not running', code: 'strategy_not_running',
+    }))).toBe('策略未在运行，无法发送输入')
+    expect(strategyConsoleInputErrorText(new ApiError(400, {
+      error: 'input too long', code: 'input_too_long',
+    }))).toBe('输入内容超过单页上限（1 MiB），未发送')
+    expect(strategyConsoleInputErrorText(new ApiError(403, {
+      error: 'admin required', code: 'admin_required',
+    }))).toBe('仅管理员可执行该操作')
+    expect(strategyConsoleInputErrorText(new ApiError(503, {
+      error: 'shm writer not available',
+    }))).toBe('请求未到达主进程，请重试')
+    expect(strategyConsoleInputErrorText(new Error('network down'))).toBe('network down')
+    expect(strategyConsoleInputErrorText(null)).toBe('请求失败，请重试')
+  })
+})
+
+describe('strategyConsoleInputDisabledReason（#1013，契约 rest §4 / §2.14「控制台输入」）', () => {
+  it('Running + enabled=true → 可用（空串）；Running + enabled=false 给出明确禁用原因', () => {
+    expect(strategyConsoleInputDisabledReason({
+      state: 'Running', enabled: true, restart_pending: false,
+    })).toBe('')
+    const disabled = strategyConsoleInputDisabledReason({
+      state: 'Running', enabled: false, restart_pending: false,
+    })
+    expect(disabled).toBe('策略未启用（enabled=false），暂不可发送输入')
+    expect(disabled.length).toBeGreaterThan(0)
+  })
+
+  it('状态缺失（null / undefined）→ 明确原因，不静默禁用', () => {
+    expect(strategyConsoleInputDisabledReason(null)).toBe('未获取到策略状态，暂不可发送输入')
+    expect(strategyConsoleInputDisabledReason(undefined)).toBe('未获取到策略状态，暂不可发送输入')
+  })
+
+  it('非 Running 状态复用 strategyStateDisplay 文本拼出可见中文原因（含 restart_pending / unknown）', () => {
+    const table: Array<{
+      strategy: { state: string; enabled: boolean; restart_pending: boolean }
+      expected: string
+    }> = [
+      {
+        strategy: { state: 'Stopped', enabled: false, restart_pending: false },
+        expected: '策略当前已停止，无法发送输入',
+      },
+      {
+        strategy: { state: 'Stopped', enabled: true, restart_pending: false },
+        expected: '策略当前已退出，无法发送输入',
+      },
+      {
+        strategy: { state: 'Crashed', enabled: true, restart_pending: false },
+        expected: '策略当前已崩溃，无法发送输入',
+      },
+      {
+        strategy: { state: 'Crashed', enabled: true, restart_pending: true },
+        expected: '策略当前等待重启（重启中），无法发送输入',
+      },
+      {
+        strategy: { state: 'Starting', enabled: true, restart_pending: false },
+        expected: '策略当前启动中（等待行情源），无法发送输入',
+      },
+      {
+        strategy: { state: 'Stopping', enabled: true, restart_pending: false },
+        expected: '策略当前停止中，无法发送输入',
+      },
+      {
+        strategy: { state: 'BrandNewState', enabled: true, restart_pending: false },
+        expected: '策略当前未知（BrandNewState），无法发送输入',
+      },
+    ]
+    for (const { strategy, expected } of table) {
+      const reason = strategyConsoleInputDisabledReason(strategy)
+      expect(reason).toBe(expected)
+      expect(reason.length).toBeGreaterThan(0)
+    }
   })
 })

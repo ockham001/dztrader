@@ -1,10 +1,12 @@
 #include "shm_writer.h"
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/data_type.h>  // DZ_FRAME_UI_INPUT
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/sysmon.h>  // SYSMON_INSTANCE_NAME（契约 sysmon §5 的固定实例名）
 #include <magic_enum/magic_enum.hpp>
 #include <spdlog/spdlog.h>
+#include <limits>
 
 namespace dztrader::webui {
 
@@ -55,6 +57,27 @@ bool ShmWriter::write_md_disconnect(const std::string& source) {
         return false;
     }
     return platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_REQUEST_MD_DISCONNECT, source);
+}
+
+bool ShmWriter::write_ui_input(const std::string& strategy_id, const std::string& content) {
+    if (!event_writer_ || strategy_id.empty()) {
+        return false;
+    }
+    if (content.size() > std::numeric_limits<uint32_t>::max()) {
+        spdlog::error("write ui input failed | strategy={} reason=payload_too_large bytes={}",
+                      strategy_id, content.size());
+        return false;
+    }
+    // 契约 strategy DZ_FRAME_UI_INPUT：定向帧（instance_id=策略 ID），payload 为 raw bytes
+    const auto* data = reinterpret_cast<const std::byte*>(content.data());
+    const bool ok = platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_UI_INPUT, strategy_id,
+                                                 data, static_cast<uint32_t>(content.size()));
+    if (ok) {
+        spdlog::debug("ui input written | strategy={} bytes={}", strategy_id, content.size());
+    } else {
+        spdlog::error("write ui input failed | strategy={} bytes={}", strategy_id, content.size());
+    }
+    return ok;
 }
 
 bool ShmWriter::write_td_connect(const std::string& gateway, const std::string& account_id) {

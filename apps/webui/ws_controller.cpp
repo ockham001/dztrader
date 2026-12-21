@@ -345,6 +345,14 @@ void WsController::forward_strategy_output(const std::string& strategy_id,
     strategy_output_.publish_output(strategy_id, ts, content);
 }
 
+void WsController::forward_strategy_input_echo(const std::string& strategy_id,
+                                               const std::string& content) {
+    const int64_t ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    strategy_output_.publish_input_echo(strategy_id, ts, content);
+}
+
 void WsController::on_rtn_process_config(const nlohmann::json& payload) {
     strategy_output_.on_process_config_updated(payload);
 }

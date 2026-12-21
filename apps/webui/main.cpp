@@ -321,8 +321,14 @@ int main(int argc, char* argv[]) {
         [ws_ctrl](const std::string& user_id, const nlohmann::json& payload) {
             ws_ctrl->send_to_user(user_id, "strategy_register_result", payload);
         });
+    // 控制台输入回显（契约 rest §2.14「控制台输入」/ webui-ws §2.3）：写 UI_INPUT 帧成功后
+    // 经 ws_ctrl 向订阅该策略的连接定向发送 strategy_output{direction:"in"}。
     drogon::app().registerController(std::make_shared<dztrader::webui::StrategyCtrl>(
-        repo, shm_writer, process_mirror, *strategy_domain));
+        repo, shm_writer, process_mirror, *strategy_domain,
+        dztrader::webui::StrategyIoQueryService::DbPathProvider{},
+        [ws_ctrl](const std::string& strategy_id, const std::string& content) {
+            ws_ctrl->forward_strategy_input_echo(strategy_id, content);
+        }));
 
     // 注册 /api/login 控制器
     // 共享 WebuiConfig 持有者: SettingsCtrl 热生效 token_ttl_sec 时 LoginCtrl 同步可见

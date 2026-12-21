@@ -126,10 +126,25 @@ void StrategyOutputSubscriptionManager::drop(const void* conn_key) {
 int StrategyOutputSubscriptionManager::publish_output(const std::string& strategy_id,
                                                       int64_t ts,
                                                       const std::string& content) {
-    const nlohmann::json msg = {
-        {"type", "strategy_output"},
-        {"payload",
-         {{"strategy_id", strategy_id}, {"direction", "out"}, {"ts", ts}, {"content", content}}}};
+    return publish(strategy_id, "out", ts, content);
+}
+
+int StrategyOutputSubscriptionManager::publish_input_echo(const std::string& strategy_id,
+                                                          int64_t ts,
+                                                          const std::string& content) {
+    return publish(strategy_id, "in", ts, content);
+}
+
+int StrategyOutputSubscriptionManager::publish(const std::string& strategy_id,
+                                               const char* direction,
+                                               int64_t ts,
+                                               const std::string& content) {
+    const nlohmann::json msg = {{"type", "strategy_output"},
+                                {"payload",
+                                 {{"strategy_id", strategy_id},
+                                  {"direction", direction},
+                                  {"ts", ts},
+                                  {"content", content}}}};
     const std::string serialized =
         msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 

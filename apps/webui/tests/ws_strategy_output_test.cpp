@@ -10,15 +10,23 @@
  *   instance_id）返回 nullopt；
  * - WsController 集成（FakeConnection + JWT）：admin 订阅 ack 与转发、非 admin/非法目标
  *   error、切换与连接关闭停止推送、on_rtn_process_config 触发 strategy_removed。
+ * - 控制台输入回显（#1013）：publish_input_echo 定向与失败计数共用、
+ *   forward_strategy_input_echo 的 ts / direction="in"，以及 REST 输入 → UI_INPUT 帧 →
+ *   订阅管理员连接回显的端到端用例。
  */
 
 #include "ws_controller.h"
 #include "ws_strategy_output.h"
 #include "fake_ws_connection.h"
+#include "ready_shm_fixture.h"
+#include "strategy_controller.h"
+#include "strategy_domain_service.h"
 
 #include <drogon/HttpRequest.h>
 #include <drogon/WebSocketConnection.h>
 #include <dztrader/core/core_data_type.h>
+#include <dztrader/data_type.h>
+#include <dztrader/platform/process.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/struct.h>
 #include <gtest/gtest.h>
@@ -243,6 +251,82 @@ TEST_F(StrategyOutputSubscriptionTest, PublishDeliversOnlyToSubscribersOfSameStr
     EXPECT_EQ(parse_json(b1.sent[0])["payload"]["content"], "line-b");
     EXPECT_EQ(a1.sent.size(), 1u);  // 未收到 stg_b 输出
     EXPECT_EQ(mgr_.publish_output("stg_other", 123456791, "nobody"), 0);
+}
+
+TEST_F(StrategyOutputSubscriptionTest, PublishInputEchoDeliversOnlyToSubscribersOfSameStrategy) {
+    Sink a1;
+    Sink a2;
+    Sink b1;
+    Sink none;
+    int key_a1 = 0;
+    int key_a2 = 0;
+    int key_b1 = 0;
+    int key_none = 0;
+    ASSERT_TRUE(mgr_.handle_subscribe(&key_a1, "stg_a", 1, true, true, a1.fn()));
+    ASSERT_TRUE(mgr_.handle_subscribe(&key_a2, "stg_a", 2, true, true, a2.fn()));
+    ASSERT_TRUE(mgr_.handle_subscribe(&key_b1, "stg_b", 3, true, true, b1.fn()));
+    // 未订阅连接（被拒的非 admin）也零输出
+    ASSERT_FALSE(mgr_.handle_subscribe(&key_none, "stg_a", 4, false, true, none.fn()));
+    a1.clear();
+    a2.clear();
+    b1.clear();
+    none.clear();
+
+    EXPECT_EQ(mgr_.publish_input_echo("stg_a", 123456789, "typed line"), 2);
+    ASSERT_EQ(a1.sent.size(), 1u);
+    ASSERT_EQ(a2.sent.size(), 1u);
+    EXPECT_TRUE(b1.sent.empty());
+    EXPECT_TRUE(none.sent.empty());
+    EXPECT_TRUE(none.attempts.empty());
+
+    const auto msg = parse_json(a1.sent[0]);
+    EXPECT_EQ(msg["type"], "strategy_output");
+    EXPECT_EQ(msg["payload"]["strategy_id"], "stg_a");
+    EXPECT_EQ(msg["payload"]["direction"], "in");
+    EXPECT_EQ(msg["payload"]["ts"], 123456789);
+    EXPECT_EQ(msg["payload"]["content"], "typed line");
+    EXPECT_FALSE(msg.contains("seq"));
+    EXPECT_EQ(parse_json(a2.sent[0]), msg);
+
+    // direction 不影响订阅口径：publish_output 仍只发同策略订阅连接，direction="out"
+    a1.clear();
+    a2.clear();
+    b1.clear();
+    EXPECT_EQ(mgr_.publish_output("stg_a", 123456790, "line-a"), 2);
+    ASSERT_EQ(a1.sent.size(), 1u);
+    ASSERT_EQ(a2.sent.size(), 1u);
+    EXPECT_EQ(parse_json(a1.sent[0])["payload"]["direction"], "out");
+    EXPECT_EQ(parse_json(a1.sent[0])["payload"]["content"], "line-a");
+    EXPECT_TRUE(b1.sent.empty());
+    EXPECT_EQ(mgr_.publish_input_echo("stg_other", 123456791, "nobody"), 0);
+}
+
+TEST_F(StrategyOutputSubscriptionTest, PublishInputEchoSharesFailureCountWithOutput) {
+    Sink sink;
+    int key = 0;
+    ASSERT_TRUE(mgr_.handle_subscribe(&key, "stg_a", 0, true, true, sink.fn()));
+    sink.clear();
+    sink.fail = true;
+
+    // out 两次失败累计 2 次；in 再失败一次即触发同一退订阈值（失败计数共用）
+    EXPECT_EQ(mgr_.publish_output("stg_a", 1000, "out-1"), 0);
+    EXPECT_EQ(mgr_.publish_output("stg_a", 1001, "out-2"), 0);
+    EXPECT_TRUE(mgr_.has_subscriptions());
+    EXPECT_EQ(sink.attempts.size(), 2u);
+    EXPECT_EQ(mgr_.publish_input_echo("stg_a", 1002, "in-1"), 0);
+    ASSERT_EQ(sink.attempts.size(), 4u);  // 2 次 out + 1 次 in + 1 次退订通知
+    EXPECT_EQ(parse_json(sink.attempts[1])["payload"]["direction"], "out");
+    EXPECT_EQ(parse_json(sink.attempts[2])["payload"]["direction"], "in");
+    const auto notice = parse_json(sink.attempts[3]);
+    EXPECT_EQ(notice["type"], "strategy_output_unsubscribed");
+    EXPECT_EQ(notice["payload"]["strategy_id"], "stg_a");
+    EXPECT_EQ(notice["payload"]["reason"], "send failures");
+    EXPECT_FALSE(mgr_.has_subscriptions());
+
+    // 退订后 in / out 都不再尝试发送
+    EXPECT_EQ(mgr_.publish_input_echo("stg_a", 1003, "in-2"), 0);
+    EXPECT_EQ(mgr_.publish_output("stg_a", 1004, "out-3"), 0);
+    EXPECT_EQ(sink.attempts.size(), 4u);
 }
 
 TEST_F(StrategyOutputSubscriptionTest, ResubscribeReplacesOldStrategyWithoutUnsubscribeNotice) {
@@ -539,7 +623,7 @@ class StrategyOutputControllerTest : public ::testing::Test {
 protected:
     std::shared_ptr<Repository> repo_;
     std::unique_ptr<MirrorStore> mirror_;
-    std::unique_ptr<ProcessMirror> process_mirror_;
+    std::shared_ptr<ProcessMirror> process_mirror_;
     std::unique_ptr<MdControlDomainService> md_control_;
     std::unique_ptr<TdAccountRegistry> td_registry_;
     std::unique_ptr<TdControlDomainService> td_control_;
@@ -551,7 +635,7 @@ protected:
         repo_->create_user("admin", "Admin", "admin@test.com", "Password!1234", "admin");
         repo_->create_user("plain", "Plain", "plain@test.com", "Password!1234", "user");
         mirror_ = std::make_unique<MirrorStore>();
-        process_mirror_ = std::make_unique<ProcessMirror>();
+        process_mirror_ = std::make_shared<ProcessMirror>();
         md_control_ = std::make_unique<MdControlDomainService>(*process_mirror_, nullptr);
         td_registry_ = std::make_unique<TdAccountRegistry>(
             std::make_unique<RepositoryTdAccountRegistryStore>(*repo_));
@@ -790,6 +874,155 @@ TEST_F(StrategyOutputControllerTest, ProcessConfigRemovalPushesStrategyRemoved) 
     const auto out = find_sent(*b, "strategy_output");
     ASSERT_TRUE(out.has_value());
     EXPECT_EQ((*out)["payload"]["content"].get<std::string>(), "still subscribed");
+}
+
+TEST_F(StrategyOutputControllerTest, ForwardInputEchoTsWithinRangeAndOnlyToSubscribedConnections) {
+    auto admin_a = connect("admin");
+    auto admin_b = connect("admin");
+    auto plain = connect("plain");
+    admin_a->sent.clear();
+    admin_b->sent.clear();
+    plain->sent.clear();
+
+    send_msg(admin_a, subscribe_msg("stg_a", 81));
+    ASSERT_TRUE(find_sent(*admin_a, "subscribe_strategy_output_ack").has_value());
+    admin_a->sent.clear();
+    admin_b->sent.clear();
+
+    const int64_t before = epoch_ms_now();
+    controller_->forward_strategy_input_echo("stg_a", "echo line");
+    const int64_t after = epoch_ms_now();
+
+    const auto in = find_sent(*admin_a, "strategy_output");
+    ASSERT_TRUE(in.has_value());
+    EXPECT_EQ((*in)["payload"]["strategy_id"].get<std::string>(), "stg_a");
+    EXPECT_EQ((*in)["payload"]["direction"].get<std::string>(), "in");
+    EXPECT_EQ((*in)["payload"]["content"].get<std::string>(), "echo line");
+    const int64_t ts = (*in)["payload"]["ts"].get<int64_t>();
+    EXPECT_GE(ts, before);
+    EXPECT_LE(ts, after);
+    EXPECT_EQ(count_type(admin_a->sent, "strategy_output"), 1);
+    EXPECT_FALSE(find_sent(*admin_b, "strategy_output").has_value());
+    EXPECT_FALSE(find_sent(*plain, "strategy_output").has_value());
+}
+
+TEST_F(StrategyOutputControllerTest, ConsoleInputEchoEndToEndToSubscribedAdminsOnly) {
+    // 策略镜像状态 Running（ProcessMirror::update_status 写入 process_status 镜像）
+    platform::ProcessStatus running;
+    running.name = "stg_a";
+    running.state = platform::ChildState::Running;
+    process_mirror_->update_status("stg_a", running);
+
+    test::ReadyShmFixture shm("dz_test_webui_console_input_e2e");
+    auto writer = std::make_shared<ShmWriter>(shm.writer);
+    StrategyDomainService strategy_domain([](const std::string&, const nlohmann::json&) {});
+    StrategyCtrl strategy_ctrl(repo_, writer, process_mirror_, strategy_domain,
+                               StrategyIoQueryService::DbPathProvider{},
+                               [this](const std::string& strategy_id, const std::string& content) {
+                                   controller_->forward_strategy_input_echo(strategy_id, content);
+                               });
+
+    auto admin_a = connect("admin");
+    auto admin_b = connect("admin");
+    auto admin_unsubscribed = connect("admin");
+    auto plain = connect("plain");
+    send_msg(admin_a, subscribe_msg("stg_a", 101));
+    send_msg(admin_b, subscribe_msg("stg_a", 102));
+    ASSERT_TRUE(find_sent(*admin_a, "subscribe_strategy_output_ack").has_value());
+    ASSERT_TRUE(find_sent(*admin_b, "subscribe_strategy_output_ack").has_value());
+    // 非 admin 无法建立订阅（error，不建订阅）
+    send_msg(plain, subscribe_msg("stg_a", 103));
+    ASSERT_TRUE(find_sent(*plain, "error").has_value());
+    admin_a->sent.clear();
+    admin_b->sent.clear();
+    admin_unsubscribed->sent.clear();
+    plain->sent.clear();
+
+    const std::string content = "first line\nsecond line \xE4\xBD\xA0\xE5\xA5\xBD";
+    auto post_input = [&strategy_ctrl](const std::string& id, const std::string& text) {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        req->setBody(nlohmann::json{{"content", text}}.dump());
+        drogon::HttpResponsePtr resp;
+        strategy_ctrl.console_input(
+            req, [&resp](const drogon::HttpResponsePtr& r) { resp = r; }, id);
+        return resp;
+    };
+
+    const int64_t before = epoch_ms_now();
+    auto resp = post_input("stg_a", content);
+    const int64_t after = epoch_ms_now();
+    ASSERT_NE(resp.get(), nullptr);
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(nlohmann::json::parse(resp->getBody()), (nlohmann::json{{"ok", true}}));
+
+    // UI_INPUT 帧确实写入：instance_id=策略 ID，payload=content 原样字节（含换行 / UTF-8）
+    bool frame_found = false;
+    std::string frame_strategy_id;
+    std::string frame_content;
+    while (const auto* raw = shm.reader->next_frame()) {
+        const shm::FrameView view(raw);
+        if (view.type() != DZ_FRAME_UI_INPUT) {
+            continue;
+        }
+        frame_found = true;
+        frame_strategy_id = view.ext_inst_id();
+        const auto* payload = reinterpret_cast<const char*>(view.ext_inst_payload());
+        frame_content.assign(payload, view.ext_inst_payload_size());
+    }
+    ASSERT_TRUE(frame_found);
+    EXPECT_EQ(frame_strategy_id, "stg_a");
+    EXPECT_EQ(frame_content, content);
+
+    // 两个已订阅 admin 连接（含发送者本身）各收到恰好一条 direction="in" 回显
+    for (auto* conn : {admin_a.get(), admin_b.get()}) {
+        ASSERT_EQ(count_type(conn->sent, "strategy_output"), 1);
+        const auto echo = find_sent(*conn, "strategy_output");
+        ASSERT_TRUE(echo.has_value());
+        EXPECT_EQ((*echo)["payload"]["strategy_id"].get<std::string>(), "stg_a");
+        EXPECT_EQ((*echo)["payload"]["direction"].get<std::string>(), "in");
+        EXPECT_EQ((*echo)["payload"]["content"].get<std::string>(), content);
+        const int64_t ts = (*echo)["payload"]["ts"].get<int64_t>();
+        EXPECT_GE(ts, before);
+        EXPECT_LE(ts, after);
+    }
+    // 未订阅 admin 与非 admin 连接零输出
+    EXPECT_TRUE(admin_unsubscribed->sent.empty());
+    EXPECT_TRUE(plain->sent.empty());
+
+    // 非 Running → 409 strategy_not_running：不写帧、不回显
+    platform::ProcessStatus stopped = running;
+    stopped.state = platform::ChildState::Stopped;
+    process_mirror_->update_status("stg_a", stopped);
+    for (auto* conn : {admin_a.get(), admin_b.get(), admin_unsubscribed.get(), plain.get()}) {
+        conn->sent.clear();
+    }
+    auto not_running = post_input("stg_a", "blocked");
+    ASSERT_NE(not_running.get(), nullptr);
+    ASSERT_EQ(not_running->getStatusCode(), drogon::k409Conflict);
+    const auto not_running_body = nlohmann::json::parse(not_running->getBody());
+    EXPECT_EQ(not_running_body.value("error", std::string()), "strategy not running");
+    EXPECT_EQ(not_running_body.value("code", std::string()), "strategy_not_running");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(admin_a->sent.empty());
+    EXPECT_TRUE(admin_b->sent.empty());
+    EXPECT_TRUE(admin_unsubscribed->sent.empty());
+    EXPECT_TRUE(plain->sent.empty());
+
+    // 超长（1 MiB + 1）→ 400 input_too_long：不写帧、不回显、不截断
+    process_mirror_->update_status("stg_a", running);
+    const std::string too_long(1024 * 1024 + 1, 'x');
+    auto too_long_resp = post_input("stg_a", too_long);
+    ASSERT_NE(too_long_resp.get(), nullptr);
+    ASSERT_EQ(too_long_resp->getStatusCode(), drogon::k400BadRequest);
+    const auto too_long_body = nlohmann::json::parse(too_long_resp->getBody());
+    EXPECT_EQ(too_long_body.value("error", std::string()), "input too long");
+    EXPECT_EQ(too_long_body.value("code", std::string()), "input_too_long");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_TRUE(admin_a->sent.empty());
+    EXPECT_TRUE(admin_b->sent.empty());
+    EXPECT_TRUE(admin_unsubscribed->sent.empty());
+    EXPECT_TRUE(plain->sent.empty());
 }
 
 }  // namespace

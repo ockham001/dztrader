@@ -2,6 +2,7 @@
 // 机器码（snake_case）一律转成可读中文，不把机器码当唯一文案展示；
 // 503 表示请求未到达主进程（可直接重试）。
 import { ApiError, ApiTimeoutError } from '@/api/client'
+import { strategyStateDisplay } from '@/composables/strategyState'
 import type { StrategyItem, StrategyRegisterResult } from '@/types/api'
 
 const REGISTER_CODE_TEXT: Record<string, string> = {
@@ -34,6 +35,8 @@ const API_CODE_TEXT: Record<string, string> = {
   invalid_config_syntax: '配置语法错误',
   unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
   invalid_console_config: '保留配置非法（四项均须为正整数）',
+  input_too_long: '输入内容超过单页上限（1 MiB），未发送',
+  strategy_not_running: '策略未在运行，无法发送输入',
 }
 
 /** 注册失败结果（WS strategy_register_result 或后端错误码）→ 可读中文 */
@@ -192,4 +195,40 @@ export function strategyConsoleConfigLoadErrorText(error: unknown): string {
 export function strategyConsoleConfigSaveErrorText(error: unknown): string {
   if (error instanceof ApiTimeoutError) return '保存请求超时，请刷新保留配置确认是否已生效'
   return strategyApiErrorText(error)
+}
+
+// ===== 策略控制台输入（#1013，契约 rest §2.14「控制台输入」/ §4）=====
+/**
+ * 控制台输入（POST /api/strategies/{id}/console/input）失败 → 可读中文：
+ * - 超时单列：写端点超时 = 结果未确认（输入是否已送达未知），文案不得说已失败、不得自动重试；
+ * - 403 admin_required / 409 strategy_not_running / 400 input_too_long / 503 等复用统一映射。
+ */
+export function strategyConsoleInputErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) {
+    return '发送超时，输入是否送达未确认，请查看回显或历史确认'
+  }
+  return strategyApiErrorText(error)
+}
+
+/**
+ * 控制台输入禁用原因（契约 rest §4 / §2.14「控制台输入」）：
+ * - 仅 `state=Running && enabled=true` 可用（返回 ''）；
+ * - 策略状态缺失 → 明确原因（不静默禁用）；
+ * - 非 Running（含 status 映射）复用 `strategyStateDisplay` 的文本标签，不另抄映射表；
+ * - 禁用原因必须是可见中文，不得只靠颜色或只给机器码。
+ */
+export function strategyConsoleInputDisabledReason(
+  strategy: Pick<StrategyItem, 'enabled' | 'state' | 'restart_pending'> | null | undefined,
+): string {
+  if (!strategy) return '未获取到策略状态，暂不可发送输入'
+  if (strategy.state === 'Running') {
+    if (strategy.enabled === true) return ''
+    return '策略未启用（enabled=false），暂不可发送输入'
+  }
+  const stateText = strategyStateDisplay(
+    strategy.state,
+    strategy.enabled === true,
+    strategy.restart_pending === true,
+  ).text
+  return `策略当前${stateText}，无法发送输入`
 }

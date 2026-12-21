@@ -70,12 +70,25 @@ public:
     /// @return 发送成功的连接数（可观测/测试用）
     int publish_output(const std::string& strategy_id, int64_t ts, const std::string& content);
 
+    /// 向恰好订阅 strategy_id 的所有连接发送控制台输入回显 strategy_output
+    /// （direction="in"，契约 webui-ws §2.3）：与 publish_output 共用订阅集合、失败计数与
+    /// 连续失败自动退订口径（同一连接连续 3 次失败即退订，不因 direction 分离计数）。
+    /// @return 发送成功的连接数（可观测/测试用）
+    int publish_input_echo(const std::string& strategy_id, int64_t ts, const std::string& content);
+
     /// RTN_PROCESS_CONFIG 全量映射到达：payload 非对象直接忽略；订阅策略不在 full_map
     /// 或条目非策略（判据复用 platform::is_strategy_process_config）→ 尽力发送
     /// strategy_output_unsubscribed{reason:"strategy_removed"} 并清除该订阅；其余保持。
     void on_process_config_updated(const nlohmann::json& full_map);
 
 private:
+    /// publish_output / publish_input_echo 共用实现（仅 direction 不同）：只发订阅该策略的
+    /// 连接，其他连接零输出；发送成功重置 fail_count，连续 kMaxSendFailures 次失败自动退订。
+    int publish(const std::string& strategy_id,
+                const char* direction,
+                int64_t ts,
+                const std::string& content);
+
     struct Subscription {
         std::string strategy_id;
         int fail_count = 0;
