@@ -1,5 +1,6 @@
 // 策略注册帧（#1006 / 契约 process）master 侧端到端测试：
 // REQUEST_STRATEGY_REGISTER 成功/失败族、帧顺序与持久化、SET_PROCESS_CONFIG 策略业务校验。
+#include "frame_test_support.h"
 #include "orphan_guard.h"
 #include "process_registry.h"
 #include "process_supervisor.h"
@@ -44,29 +45,6 @@ nlohmann::json gateway_section(const std::string& display_name) {
         {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}},
         {"display_name", display_name},
     };
-}
-
-/// 无 instance_id 的 ext 帧类型（与 shm_manager_test.cpp 的 drain_all 口径一致）。
-bool frame_has_instance_id(DzFrameType type) {
-    switch (type) {
-        case DZ_FRAME_PRELOAD_EVENT_SHM:
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
-        case DZ_FRAME_SET_EVENT_SHM_CONFIG:
-        case DZ_FRAME_RTN_EVENT_SHM_CONFIG:
-        case DZ_FRAME_QUERY_FULL_SNAPSHOT:
-        case DZ_FRAME_NOTIFY_UI:
-        case DZ_FRAME_REQUEST_PROCESS_CONTROL:
-        case DZ_FRAME_RTN_PROCESS_STATUS:
-        case DZ_FRAME_SET_PROCESS_CONFIG:
-        case DZ_FRAME_RTN_PROCESS_CONFIG:
-        case DZ_FRAME_REQUEST_STRATEGY_REGISTER:
-        case DZ_FRAME_RTN_STRATEGY_REGISTER:
-        case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG:
-        case DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
-            return false;
-        default:
-            return true;
-    }
 }
 
 std::string read_file_bytes(const std::filesystem::path& p) {
@@ -196,7 +174,7 @@ protected:
                 continue;
             }
             batch.order.push_back(view.type());
-            const bool has_inst = frame_has_instance_id(view.type());
+            const bool has_inst = dztrader::test::frame_has_instance_id(view.type());
             const auto* data = reinterpret_cast<const char*>(has_inst ? view.ext_inst_payload()
                                                                       : view.ext_payload());
             const auto size = has_inst ? view.ext_inst_payload_size() : view.ext_payload_size();

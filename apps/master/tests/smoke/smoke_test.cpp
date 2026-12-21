@@ -19,6 +19,7 @@
 
 #include "child_process.h"
 #include "config.h"
+#include "tests/frame_test_support.h"
 #include "tests/td_config_fixture.h"
 
 #include <dztrader/core/core_data_type.h>
@@ -182,28 +183,6 @@ bool process_alive(uint32_t pid) {
     }
     return true;
 #endif
-}
-
-/// 帧是否含 instance_id (与 ProcessControlFrameTest drain 逻辑一致,
-/// 00-general §3: 无中央映射表, 接收方按注册约定解析)
-bool frame_has_inst(DzFrameType t) {
-    switch (t) {
-        case DZ_FRAME_PRELOAD_EVENT_SHM:
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
-        case DZ_FRAME_SET_EVENT_SHM_CONFIG:
-        case DZ_FRAME_RTN_EVENT_SHM_CONFIG:
-        case DZ_FRAME_QUERY_FULL_SNAPSHOT:
-        case DZ_FRAME_NOTIFY_UI:
-        case DZ_FRAME_REQUEST_PROCESS_CONTROL:
-        case DZ_FRAME_RTN_PROCESS_STATUS:
-        case DZ_FRAME_SET_PROCESS_CONFIG:
-        case DZ_FRAME_RTN_PROCESS_CONFIG:
-        case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG:
-        case DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
-            return false;
-        default:
-            return true;
-    }
 }
 
 /// basic 帧 (定长结构体 payload 紧跟 DzFrameHeader, 无 ext 头): 无法按 JSON 解析。
@@ -643,7 +622,7 @@ protected:
                 }
             } else if (frame_is_basic_struct(df.type)) {
                 summary += " basic";
-            } else if (frame_has_inst(df.type)) {
+            } else if (dztrader::test::frame_has_instance_id(df.type)) {
                 df.instance_id = std::string(view.ext_inst_id());
                 summary += " inst=" + df.instance_id;
                 const auto size = view.ext_inst_payload_size();

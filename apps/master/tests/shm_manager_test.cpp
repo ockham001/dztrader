@@ -1,3 +1,4 @@
+#include "frame_test_support.h"
 #include "io_context_wait.h"
 #include "test_util.h"
 
@@ -779,18 +780,7 @@ protected:
             if (order != nullptr) {
                 order->push_back(view.type());
             }
-            const bool has_inst =
-                (view.type() != DZ_FRAME_PRELOAD_EVENT_SHM &&
-                 view.type() != DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER &&
-                 view.type() != DZ_FRAME_SET_EVENT_SHM_CONFIG &&
-                 view.type() != DZ_FRAME_RTN_EVENT_SHM_CONFIG &&
-                 view.type() != DZ_FRAME_QUERY_FULL_SNAPSHOT && view.type() != DZ_FRAME_NOTIFY_UI &&
-                 view.type() != DZ_FRAME_REQUEST_PROCESS_CONTROL &&
-                 view.type() != DZ_FRAME_RTN_PROCESS_STATUS &&
-                 view.type() != DZ_FRAME_SET_PROCESS_CONFIG &&
-                 view.type() != DZ_FRAME_RTN_PROCESS_CONFIG &&
-                 view.type() != DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG &&
-                 view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+            const bool has_inst = dztrader::test::frame_has_instance_id(view.type());
             const auto* data = reinterpret_cast<const char*>(has_inst ? view.ext_inst_payload()
                                                                       : view.ext_payload());
             const auto size = has_inst ? view.ext_inst_payload_size() : view.ext_payload_size();
