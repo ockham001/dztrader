@@ -468,7 +468,8 @@
   font-size: var(--body-xs-font-size);
 }
 
-.dashboard-pos-truncated {
+.dashboard-pos-truncated,
+.dashboard-strategy-denied {
   flex-shrink: 0;
   margin: var(--spacer-4) var(--spacer-8) 0;
   padding: var(--spacer-4) var(--spacer-8);
@@ -738,17 +739,8 @@
 /* 行尾不参与压缩的标签（原内联 flexShrink:0） */
 .dashboard-panel__tag--fixed { flex-shrink: 0; }
 
-/* 策略面板无权限提示（#1007）：非管理员激活行时的可见提示，与面板内其它提示条同形 */
-.dashboard-strategy-denied {
-  flex-shrink: 0;
-  margin: var(--spacer-4) var(--spacer-8) 0;
-  padding: var(--spacer-4) var(--spacer-8);
-  border: 1px solid var(--status-alert-surface-l2);
-  border-radius: var(--radius-8);
-  background: var(--status-alert-surface-l1);
-  color: var(--status-alert-default);
-  font-size: var(--body-xs-font-size);
-}
+/* 策略面板无权限提示（#1007）：非管理员激活行时的可见提示，复用 .dashboard-pos-truncated
+   同形提示条声明（见上方组合选择器） */
 
 /* 单元格文字色修饰（原内联 color:--text-secondary / --text-tertiary） */
 /* 特异性必须 ≥ `.ds-table td`（0,1,1），否则会被组件库的 td 颜色规则压回去 —— 原内联

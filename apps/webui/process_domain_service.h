@@ -48,9 +48,7 @@ public:
                 {"message", status.message},
                 {"display_name", status.display_name},
                 {"event", status.event ? nlohmann::json(*status.event) : nlohmann::json()}};
-            if (status.restart_pending) {
-                msg["restart_pending"] = true;
-            }
+            platform::write_restart_pending_if_active(msg, status.restart_pending);
             ws_.broadcast("process_status", "", msg);
             SPDLOG_INFO("process_status pushed | name={} state={} event={}", status.name,
                         magic_enum::enum_name(status.state),

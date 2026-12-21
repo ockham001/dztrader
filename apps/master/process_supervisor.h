@@ -50,7 +50,9 @@ public:
                       int single_stop_timeout_sec = 3,
                       int md_ready_timeout_sec = 5);
 
-    /// 并行启动所有已注册的进程。
+    /// 启动配置中的子进程（契约 process 启动编排）：非策略条目按配置直接启动；
+    /// 策略条目仅 `enabled=true` 时由第三趟 md-ready 编排启动，被 `enabled=false`
+    /// 跳过的策略推 `Stopped`（事件缺失）供前端镜像有状态。
     void start_all();
 
     /// 关闭所有子进程：逆序分批定向 SHUTDOWN → 批超时强制终止 →
@@ -132,7 +134,9 @@ public:
 
     /// 发送 RTN_PROCESS_STATUS 帧 DZ_FRAME_RTN_PROCESS_STATUS, 无 instance_id)。
     /// event 缺省 = 自发状态变化 (契约 process); 操作响应由 handle_process_control 显式传 event。
-    /// display_name 从 store 读取 (契约 process, store 为配置真相源)
+    /// display_name 从 store 读取 (契约 process, store 为配置真相源)。
+    /// restart_pending 为 master 权威：仅等待退避自动重启期间传 true，其余保持
+    /// false（序列化时省略）。
     void send_process_status(const std::string& name,
                              ChildState state,
                              int pid,
@@ -180,10 +184,12 @@ private:
     bool launch_child(const ProcessEntry& entry);
 
     /// 运行期动态启动入口 (PROCESS_CONTROL start / 晚到 STARTED 补启动):
-    /// - Strategy: 绑定源 ready 则 pre-register reader + launch_child;
-    ///   源不存在或未 ready 则进 pending (反馈"等待行情源")。
+    /// - Strategy: 仅 enabled=true 才启动（disabled 跳过且不进入 pending）；
+    ///   绑定源 ready 则 pre-register reader + launch_child；源不存在或未 ready 则进 pending。
+    ///   pending 的 Starting 状态由调用方推送（帧入口 handle_process_start 统一推
+    ///   Starting+StartSucceeded；启动编排超时由 wait_for_md_ready_and_start_strategies 推）。
     /// - 其他类别: 直接 launch_child。
-    /// 返回 true = 已 spawn (成功); false = 未 spawn (失败/pending/已在运行)。
+    /// 返回 true = 已 spawn (成功); false = 未 spawn (失败/pending/已在运行/disabled)。
     bool launch_registered_process(const ProcessEntry& entry);
     void on_child_exit(std::shared_ptr<ChildProcess> child,
                        boost::system::error_code ec,

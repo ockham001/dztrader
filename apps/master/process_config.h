@@ -97,6 +97,16 @@ public:
     [[nodiscard]] const nlohmann::json* find(const std::string& name) const;
 
 private:
+    /// 增量 patch 校验并在副本上合并（契约 process SET / Start 携带 config 同规则）：
+    /// validate_process_config_patch → apply_process_config_patch → 策略条目业务校验。
+    /// 失败抛 std::runtime_error；不触碰持久化与镜像。
+    [[nodiscard]] nlohmann::json merge_patch(const std::string& target,
+                                             const nlohmann::json& current,
+                                             const nlohmann::json& patch) const;
+
+    /// 持久化 → 应用 → 更新镜像（既有副作用顺序；失败由调用方处理）。
+    void commit_config(const std::string& target, nlohmann::json merged);
+
     std::map<std::string, nlohmann::json> cfg_map_;  ///< 全量镜像（始终全量）
     shm::MultiWriter& event_writer_;
     PersistFn persist_fn_;

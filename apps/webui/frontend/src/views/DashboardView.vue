@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, type Ref } from 'vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
 import Icon from '@/components/shared/Icon.vue'
 import { processStateText, processStateColor } from '@/composables/useProcessState'
-import { strategyStateDisplay } from '@/composables/strategyState'
+import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { formatSignedVolume, positionDetailTexts } from '@/composables/tdPositionView'
 import { TD_POSITION_DETAIL_COLUMNS, type TdPositionGroup } from '@/composables/tdPositionView'
@@ -53,7 +53,7 @@ const fundsStore = useTdTradingAccountsStore()
 const tdAccountsStore = useTdAccountsStore()
 const authStore = useAuthStore()
 const strategiesStore = useStrategiesStore()
-/** 策略控制台入口接缝（#1007；浮窗本体 / 历史 / 订阅由 #1010 接管本状态） */
+/** 策略控制台入口接缝（#1007；浮窗宿主 / 历史由 #1010 接管本状态，实时订阅由 #1012 落地） */
 const strategyConsole = useStrategyConsole()
 /** 下单板控制器：打开状态与预填走模块单例（浮窗本体挂在 App.vue 顶层、壳层之外，#552/#554） */
 const ticket = useOrderTicket()
@@ -573,11 +573,7 @@ function strategyDisplay(item: StrategyItem) {
 }
 
 function strategyTagClass(item: StrategyItem): string {
-  const tone = strategyDisplay(item).tone
-  if (tone === 'success') return 'ds-tag--success'
-  if (tone === 'warning') return 'ds-tag--warning'
-  if (tone === 'danger') return 'ds-tag--danger'
-  return ''
+  return strategyStateTagClass(strategyDisplay(item).tone)
 }
 
 /** 非管理员激活策略行时的可见无权限提示（不得静默无反应 / 不得打开控制台） */

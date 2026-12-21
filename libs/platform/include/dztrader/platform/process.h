@@ -189,6 +189,15 @@ inline void from_json(const nlohmann::json& j, ProcessControlReq& req) {
     }
 }
 
+/// 契约 process：`restart_pending` 仅在退避等待自动重启期间为 true，其余缺省/false
+/// （false 省略该键）。RTN_PROCESS_STATUS 序列化与 dzweb WS `process_status` 载荷共用
+/// 这一条发射规则，不得各自判断。
+inline void write_restart_pending_if_active(nlohmann::json& j, bool restart_pending) {
+    if (restart_pending) {
+        j["restart_pending"] = true;
+    }
+}
+
 inline void to_json(nlohmann::json& j, const ProcessStatus& st) {
     j = nlohmann::json{{"name", st.name}, {"state", st.state}, {"pid", st.pid}};
     if (!st.display_name.empty()) {
@@ -200,10 +209,7 @@ inline void to_json(nlohmann::json& j, const ProcessStatus& st) {
     if (st.event) {
         j["event"] = *st.event;
     }
-    // 契约 process：仅等待重启期间为 true，其余缺省/false（false 省略）
-    if (st.restart_pending) {
-        j["restart_pending"] = true;
-    }
+    write_restart_pending_if_active(j, st.restart_pending);
 }
 
 inline void from_json(const nlohmann::json& j, ProcessStatus& st) {

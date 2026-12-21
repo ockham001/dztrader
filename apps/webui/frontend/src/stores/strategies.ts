@@ -587,12 +587,6 @@ export const useStrategiesStore = defineStore('strategies', () => {
     { deep: true },
   )
 
-  function clearActionFeedback(id: string): void {
-    const next = { ...actionFeedback.value }
-    delete next[id]
-    actionFeedback.value = next
-  }
-
   return {
     items,
     loading,
@@ -619,6 +613,5 @@ export const useStrategiesStore = defineStore('strategies', () => {
     startStrategy,
     stopStrategy,
     removeStrategy,
-    clearActionFeedback,
   }
 })

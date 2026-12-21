@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { ApiError } from '@/api/client'
+import { ApiError, ApiTimeoutError } from '@/api/client'
 import {
   strategyApiErrorText,
   strategyLoadErrorText,
@@ -32,6 +32,10 @@ describe('strategyApiErrorText（契约 rest §2.14 错误表）', () => {
   it('503 → 请求未到达主进程，请重试', () => {
     expect(strategyApiErrorText(new ApiError(503, { error: 'shm writer not available' })))
       .toBe('请求未到达主进程，请重试')
+  })
+
+  it('请求超时（ApiTimeoutError）→ 可读超时提示', () => {
+    expect(strategyApiErrorText(new ApiTimeoutError(10_000))).toBe('请求超时，请刷新列表确认结果')
   })
 
   it('已知 code 映射为可读中文（PATCH / POST 错误表）', () => {

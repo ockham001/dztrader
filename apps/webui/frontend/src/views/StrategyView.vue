@@ -15,7 +15,7 @@
 import { computed, onMounted, ref } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import { useFieldId } from '@/composables/useFieldId'
-import { strategyStateDisplay } from '@/composables/strategyState'
+import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useAuthStore } from '@/stores/auth'
 import { useStrategiesStore } from '@/stores/strategies'
 import type {
@@ -41,11 +41,7 @@ function stateDisplay(item: StrategyItem) {
 }
 
 function stateTagClass(item: StrategyItem): string {
-  const tone = stateDisplay(item).tone
-  if (tone === 'success') return 'ds-tag--success'
-  if (tone === 'warning') return 'ds-tag--warning'
-  if (tone === 'danger') return 'ds-tag--danger'
-  return ''
+  return strategyStateTagClass(stateDisplay(item).tone)
 }
 
 function kindText(item: StrategyItem): string {

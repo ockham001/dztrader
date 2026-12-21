@@ -38,6 +38,37 @@ void ProcessConfigStore::load(const nlohmann::json& initial_map) {
     }
 }
 
+// 增量 patch 校验 + 副本合并（唯一规则入口：SET_PROCESS_CONFIG 与 Start 携带 config
+// 共用，含策略业务校验；失败抛异常且镜像/持久化均不变）。
+nlohmann::json ProcessConfigStore::merge_patch(const std::string& target,
+                                               const nlohmann::json& current,
+                                               const nlohmann::json& patch) const {
+    // 增量角色校验（契约 process: SET / Start 携带的 config 同规则）
+    // 以当前条目全量配置判策略/非策略字段规则（category=="strategy" 唯一判据）
+    if (auto err = validate_process_config_patch(patch, current)) {
+        throw std::runtime_error("invalid process config patch | target=" + target +
+                                 " error=" + *err);
+    }
+    // 在副本上合并（抛异常时镜像不变, 强保证）
+    nlohmann::json merged = apply_process_config_patch(current, patch);
+    // 策略条目业务校验（md_source 已注册 / 显式 python 可执行 / 可选路径合法；
+    // 由 ShmManager 注入 platform::validate_strategy_patch_business）。
+    if (platform::is_strategy_process_config(current) && strategy_validator_) {
+        if (auto err = strategy_validator_(merged, patch)) {
+            throw std::runtime_error("strategy config validation failed | target=" + target +
+                                     " error=" + *err);
+        }
+    }
+    return merged;
+}
+
+void ProcessConfigStore::commit_config(const std::string& target, nlohmann::json merged) {
+    // 先持久化后应用（副作用窗口见头文件注释）
+    persist_fn_(target, merged);
+    apply_fn_(target, merged);
+    cfg_map_[target] = std::move(merged);
+}
+
 void ProcessConfigStore::set_process_config(const std::string& target,
                                             const nlohmann::json& patch) {
     // 契约 process: target 不存在时校验失败
@@ -45,27 +76,7 @@ void ProcessConfigStore::set_process_config(const std::string& target,
     if (it == cfg_map_.end()) {
         throw std::runtime_error("target not registered | target=" + target);
     }
-    // 增量角色校验（契约 process: SET / Start 携带的 config 同规则）
-    // 以当前条目全量配置判策略/非策略字段规则（category=="strategy" 唯一判据）
-    if (auto err = validate_process_config_patch(patch, it->second)) {
-        throw std::runtime_error("invalid process config patch | target=" + target +
-                                 " error=" + *err);
-    }
-    // 在副本上合并（抛异常时镜像不变, 强保证）
-    nlohmann::json merged = apply_process_config_patch(it->second, patch);
-    // 策略条目业务校验（md_source 已注册 / 显式 python 可执行 / 可选路径合法；
-    // 由 ShmManager 注入 platform::validate_strategy_patch_business）。SET 与 Start
-    // 携带 config 共用本入口，失败时镜像/持久化均不变。
-    if (platform::is_strategy_process_config(it->second) && strategy_validator_) {
-        if (auto err = strategy_validator_(merged, patch)) {
-            throw std::runtime_error("strategy config validation failed | target=" + target +
-                                     " error=" + *err);
-        }
-    }
-    // 先持久化后应用（副作用窗口见头文件注释）
-    persist_fn_(target, merged);
-    apply_fn_(target, merged);
-    cfg_map_[target] = std::move(merged);
+    commit_config(target, merge_patch(target, it->second, patch));
 }
 
 void ProcessConfigStore::register_process(const std::string& name,
@@ -93,29 +104,11 @@ void ProcessConfigStore::set_strategy_enabled(const std::string& target,
     if (!platform::is_strategy_process_config(it->second)) {
         throw std::runtime_error("target is not a strategy entry | target=" + target);
     }
-    // 在副本上合并（抛异常时镜像不变, 强保证）
-    nlohmann::json merged = it->second;
-    if (patch) {
-        if (auto err = validate_process_config_patch(*patch, it->second)) {
-            throw std::runtime_error("invalid process config patch | target=" + target +
-                                     " error=" + *err);
-        }
-        merged = apply_process_config_patch(it->second, *patch);
-        // 策略条目业务校验（与 set_process_config 同规则：md_source 已注册 /
-        // 显式 python 可执行 / 可选路径合法）；失败时镜像/持久化均不变
-        if (strategy_validator_) {
-            if (auto err = strategy_validator_(merged, *patch)) {
-                throw std::runtime_error("strategy config validation failed | target=" + target +
-                                         " error=" + *err);
-            }
-        }
-    }
+    // 在副本上合并（抛异常时镜像不变, 强保证）；与 SET_PROCESS_CONFIG 共用 merge_patch
+    nlohmann::json merged = patch ? merge_patch(target, it->second, *patch) : it->second;
     // 配置与 enabled 一起生效/一起失败（契约 process：Start 携带 config 时语义）
     merged["enabled"] = enabled;
-    // 先持久化后应用（副作用窗口见头文件注释）
-    persist_fn_(target, merged);
-    apply_fn_(target, merged);
-    cfg_map_[target] = std::move(merged);
+    commit_config(target, std::move(merged));
 }
 
 void ProcessConfigStore::remove(const std::string& name) {

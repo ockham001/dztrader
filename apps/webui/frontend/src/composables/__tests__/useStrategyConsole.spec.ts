@@ -7,7 +7,7 @@ import {
   useStrategyConsole,
 } from '../useStrategyConsole'
 
-// 策略控制台入口接缝（#1007）：模块级单例状态；浮窗本体 / 历史 / 订阅由 #1010 接管。
+// 策略控制台入口接缝（#1007）：模块级单例状态；浮窗宿主 / 历史由 #1010 接管，订阅由 #1012 落地。
 describe('useStrategyConsole（#1007 入口状态）', () => {
   beforeEach(() => {
     resetStrategyConsoleForTest()
