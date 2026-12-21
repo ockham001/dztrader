@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import ToastContainer from '@/components/shared/ToastContainer.vue'
 import AppShell from '@/components/layout/AppShell.vue'
 import FloatingWindowHost from '@/components/layout/FloatingWindowHost.vue'
+import StrategyConsoleHost from '@/components/layout/StrategyConsoleHost.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useSystemStore } from '@/stores/system'
 import { useNotifyStore } from '@/stores/notify'
@@ -114,6 +115,9 @@ onUnmounted(() => {
        浮窗不重建、内容不丢。它自身 Teleport 到 body（脱离壳层溢出/层叠上下文）。
        层级 600（layout.css 登记）：高于侧栏/顶栏/下拉，低于模态遮罩与 toast。 -->
   <FloatingWindowHost />
+  <!-- 策略控制台独立宿主（#1010）：与下单板浮窗同层挂载、跨路由常驻；独立状态/位置记忆 scope，
+       不与下单板共用 useFloatingWindow / useOrderTicket 单例。 -->
+  <StrategyConsoleHost />
   <!-- 契约 notify-ui 前端义务（ADR 0060 决策 3）: popup=true 必须**常驻**呈现，
        但不得以全屏遮罩等阻断操作的形态。由 ToastContainer 渲染为右下角常驻卡片。 -->
   <ToastContainer />

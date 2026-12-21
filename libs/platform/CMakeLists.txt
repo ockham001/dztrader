@@ -24,11 +24,18 @@ target_sources(dzplatform_headers PRIVATE ${PLATFORM_SOURCES})
 target_include_directories(dzplatform_headers PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+# Conan 的 sqlite3 recipe 不传递 include dir（与 dzmarketstore / apps/webui 同一处理）：
+# 策略库（strategy.db）建库门面与只读查询直接使用 sqlite3 C API，消费方（master / dzweb /
+# 测试）也要拿到 sqlite3.h。
+find_package(SQLite3 REQUIRED)
+find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
+target_include_directories(dzplatform_headers PUBLIC ${SQLITE3_INCLUDE_DIR})
 target_link_libraries(dzplatform_headers PUBLIC
     dzcore dzlog dzshm
     strategy_api_headers
     nlohmann_json::nlohmann_json magic_enum::magic_enum
     spdlog::spdlog
+    SQLite::SQLite3
 )
 if(WIN32)
     # sysmon 的 Windows 负载代理走 PDH（\System\Processor Queue Length，契约 sysmon §2.7）；
@@ -36,6 +43,7 @@ if(WIN32)
     # 每网卡累计计数器走 GetIfTable2 / FreeMibTable（iphlpapi，契约 sysmon §2.4）；
     # 时间同步服务检测走 OpenSCManagerW / QueryServiceStatusEx（advapi32，契约 sysmon §2.9）。
     target_link_libraries(dzplatform_headers PUBLIC pdh psapi iphlpapi advapi32)
+    target_compile_definitions(dzplatform_headers PUBLIC _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # ============================================================

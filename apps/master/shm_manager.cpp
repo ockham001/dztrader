@@ -13,12 +13,14 @@
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
+#include <chrono>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <memory>
 
 #include "process_supervisor.h"
+#include "strategy_io_writer.h"
 
 namespace dztrader::master {
 
@@ -362,6 +364,8 @@ void ShmManager::set_supervisor(ProcessSupervisor* supervisor) {
     }
 }
 
+void ShmManager::set_strategy_io_writer(StrategyIoWriter* writer) { strategy_io_writer_ = writer; }
+
 platform::StrategyEntryContext ShmManager::strategy_entry_context() const {
     return platform::StrategyEntryContext{
         .md_source_registered =
@@ -415,6 +419,24 @@ std::optional<uint64_t> ShmManager::read_md_page_size(const std::string& source_
 }
 
 void ShmManager::release_all() {
+    // 契约 strategy「停机与重启缺口」/ ADR 0090 决策 9：优雅停机先做最后一轮事件通道
+    // 排空并把剩余策略 I/O 入队，再限时 flush 写队列（停写线程/关库），最后才停事件线程/
+    // 取消定时器/释放 SHM。仅在注入了策略库写线程时执行；未注入保持原有行为不变。
+    if (strategy_io_writer_ != nullptr) {
+        try {
+            drain_event_channel();
+        } catch (const std::exception& e) {
+            SPDLOG_WARN("strategy io final drain failed | error=\"{}\"", e.what());
+        }
+        try {
+            if (!strategy_io_writer_->flush_and_stop(std::chrono::milliseconds(5000))) {
+                SPDLOG_WARN("strategy io flush timed out during shutdown | timeout_ms=5000");
+            }
+        } catch (const std::exception& e) {
+            SPDLOG_WARN("strategy io flush failed during shutdown | error=\"{}\"", e.what());
+        }
+    }
+
     // 先停止 event_thread_，避免线程在释放 reader/writer 后还访问它们
     stop_event_thread();
 

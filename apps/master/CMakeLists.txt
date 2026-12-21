@@ -16,6 +16,8 @@ add_library(dztraderd_obj OBJECT
     process_config.cpp
     trade_db.cpp
     market_db.cpp
+    strategy_db.cpp
+    strategy_io_writer.cpp
 )
 target_include_directories(dztraderd_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dztraderd_obj

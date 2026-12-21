@@ -727,6 +727,41 @@ export interface StrategyLogContentResponse {
   truncated: boolean
 }
 
+// ===== 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）=====
+/** I/O 历史方向：in = 策略输入，out = 策略输出 */
+export type StrategyConsoleIoDirection = 'in' | 'out'
+
+/** 单条策略 I/O 历史记录（`id` 单调递增；`ts` 为 UTC epoch 毫秒；`content` 为完整原文） */
+export interface StrategyConsoleIoItem {
+  id: number
+  strategy_id: string
+  direction: StrategyConsoleIoDirection
+  ts: number
+  content: string
+}
+
+/** 策略库降级原因（契约 rest §2.14；与 §2.9.8 五码同口径） */
+export type StrategyConsoleIoDegradedReason =
+  'not_found' | 'schema_mismatch' | 'open_failed' | 'busy' | 'query_failed'
+
+/** 可用响应：`items` 按 `id` 倒序（最新在前），`next_cursor` 为下一页 `before_id` 或 null */
+export interface StrategyConsoleIoAvailableResponse {
+  available: true
+  items: StrategyConsoleIoItem[]
+  next_cursor: string | null
+}
+
+/** 降级空态响应（策略库缺失 / 版本不符 / 损坏 / 读失败；不重建库、不返回 5xx） */
+export interface StrategyConsoleIoUnavailableResponse {
+  available: false
+  reason: StrategyConsoleIoDegradedReason
+}
+
+/** `GET /api/strategies/{id}/console/io` 响应联合（契约 rest §2.14） */
+export type StrategyConsoleIoResponse =
+  | StrategyConsoleIoAvailableResponse
+  | StrategyConsoleIoUnavailableResponse
+
 // MdConfigPayload / MdRtnConfigPayload / MdRtnStatusPayload 已由契约单源（generated）提供，见文件顶部转发
 
 // ===== 系统设置 =====

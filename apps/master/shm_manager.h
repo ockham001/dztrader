@@ -42,6 +42,7 @@
 namespace dztrader::master {
 
 class ProcessSupervisor;  // 前向声明, 避免 .h 循环 include
+class StrategyIoWriter;   // 前向声明, 避免 .h 循环 include
 
 /// md 通道运行态类别 (生命周期状态机, 契约 shm):
 /// - Running: 行情进程运行中, meta 句柄持有, ready 由 NOTIFY_MD_STARTED 置位
@@ -140,6 +141,11 @@ public:
 
     /// 释放所有映射（master 关闭时调用）。
     void release_all();
+
+    /// 注入策略 I/O 写线程（master 启动期建库成功后调用；可空 = 策略库降级启动，
+    /// 收到 OUTPUT_UI / UI_INPUT 帧时安全忽略）。release_all 在已注入时先做最终排空
+    /// 并限时 flush 写队列，再停事件线程/释放 SHM（契约 strategy「停机与重启缺口」）。
+    void set_strategy_io_writer(StrategyIoWriter* writer);
 
     // ===== 周期任务与事件监听 =====
     /// 启动周期任务：60s PageCleaner 清理 + event channel 信号量监听线程。
@@ -297,6 +303,9 @@ private:
     /// 校验策略条目、重名检查、registry+store 注册、按序推配置/状态/结果帧；
     /// 失败只回 RTN_STRATEGY_REGISTER ok=false，无其他副作用。
     void handle_strategy_register(const shm::FrameView& view);
+    /// DZ_FRAME_OUTPUT_UI / DZ_FRAME_UI_INPUT 处理（第一层，按扩展头 data_size 取载荷；
+    /// 校验边界后整段 UTF-8 清洗并纯内存入队，不在此线程执行 SQLite）。
+    void handle_strategy_io_frame(const shm::FrameView& view);
 
     /// 策略条目校验上下文（md_source 查询经 supervisor registry；configs_dir=系统配置目录）
     [[nodiscard]] platform::StrategyEntryContext strategy_entry_context() const;
@@ -321,6 +330,9 @@ private:
 
     /// ProcessSupervisor 指针 (set_supervisor 注入, 可空)
     ProcessSupervisor* supervisor_ = nullptr;
+
+    /// 策略 I/O 写线程指针 (set_strategy_io_writer 注入, 可空; 不持有所有权)
+    StrategyIoWriter* strategy_io_writer_ = nullptr;
 
     /// 进程名 (与 exe stem 一致, 替代硬编码 "dztraderd")
     std::string name_;

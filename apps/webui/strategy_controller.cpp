@@ -126,11 +126,13 @@ nlohmann::json strategy_item_json(const std::string& name,
 StrategyCtrl::StrategyCtrl(std::shared_ptr<Repository> repo,
                            std::shared_ptr<ShmWriter> shm_writer,
                            std::shared_ptr<ProcessMirror> process_mirror,
-                           StrategyDomainService& strategy_domain)
+                           StrategyDomainService& strategy_domain,
+                           StrategyIoQueryService::DbPathProvider strategy_db_path)
     : ControllerBase(std::move(repo)),
       shm_writer_(std::move(shm_writer)),
       process_mirror_(std::move(process_mirror)),
-      strategy_domain_(strategy_domain) {}
+      strategy_domain_(strategy_domain),
+      strategy_io_query_(std::move(strategy_db_path)) {}
 
 // ---------------------------------------------------------------------------
 // GET /api/strategies（任意已认证用户；契约 rest §2.14）
@@ -596,6 +598,34 @@ void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,
     }
     callback(json_response(
         drogon::k200OK, nlohmann::json{{"content", read.content}, {"truncated", read.truncated}}));
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/strategies/{id}/console/io（admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::console_io(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                              const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    if (!is_strategy_target(process_mirror_.get(), id)) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto parsed =
+        parse_strategy_io_query(req->getParameter("before_id"), req->getParameter("limit"));
+    if (!parsed.query.has_value()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const auto outcome = strategy_io_query_.query(id, *parsed.query);
+    if (outcome.availability != platform::StrategyIoAvailability::Ok) {
+        SPDLOG_DEBUG("strategy console io degraded | strategy={} reason={}", id,
+                     platform::strategy_io_reason_text(outcome.availability));
+    }
+    callback(json_response(drogon::k200OK, outcome.body));
 }
 
 }  // namespace dztrader::webui

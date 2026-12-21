@@ -8,6 +8,7 @@
 #include <dztrader/data_type.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/strategy_io.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/shm/frame_view.h>
@@ -15,6 +16,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -22,6 +24,7 @@
 #include <string_view>
 
 #include "process_supervisor.h"
+#include "strategy_io_writer.h"
 
 namespace dztrader::master {
 
@@ -127,6 +130,13 @@ void ShmManager::handle_frame(const std::byte* frame) {
                 handle_strategy_register(view);
                 return;
             }
+            case DZ_FRAME_OUTPUT_UI:
+            case DZ_FRAME_UI_INPUT: {
+                // 策略 I/O：含 instance_id (= 策略 ID) 帧，第一层处理（契约 strategy）。
+                // 只做纯内存入队，SQLite 由独立写线程执行。
+                handle_strategy_io_frame(view);
+                return;
+            }
             case DZ_FRAME_REQUEST_MD_READER_REGISTER: {
                 // 消费方为 master: instance_id = 目标行情通道名 (非 name_), 必须在第一层处理
                 handle_md_reader_register(view);
@@ -204,6 +214,52 @@ void ShmManager::handle_frame(const std::byte* frame) {
     } catch (...) {
         SPDLOG_ERROR("handle_frame unexpected non-std exception");
     }
+}
+
+void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
+    constexpr std::size_t kMinSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    const uint32_t frame_size = view.frame_size();
+    if (frame_size < kMinSize) {
+        SPDLOG_WARN("strategy io frame dropped | reason=frame_too_short frame_size={}", frame_size);
+        return;
+    }
+    const auto& ext = view.ext_inst_header();
+    const std::size_t max_data_size = static_cast<std::size_t>(frame_size) - kMinSize;
+    if (static_cast<std::size_t>(ext.data_size) > max_data_size) {
+        SPDLOG_WARN(
+            "strategy io frame dropped | reason=payload_out_of_frame frame_size={} data_size={}",
+            frame_size, ext.data_size);
+        return;
+    }
+    std::size_t instance_id_len = 0;
+    while (instance_id_len < sizeof(DzInstanceId) && ext.instance_id[instance_id_len] != '\0') {
+        ++instance_id_len;
+    }
+    if (instance_id_len == sizeof(DzInstanceId)) {
+        SPDLOG_WARN("strategy io frame dropped | reason=instance_id_not_terminated frame_size={}",
+                    frame_size);
+        return;
+    }
+    if (instance_id_len == 0) {
+        SPDLOG_WARN("strategy io frame dropped | reason=empty_instance_id frame_size={}",
+                    frame_size);
+        return;
+    }
+    if (strategy_io_writer_ == nullptr) {
+        // 策略库降级启动（未注入写线程）：安全忽略策略 I/O 帧
+        return;
+    }
+
+    platform::StrategyIoRecord record;
+    record.strategy_id.assign(ext.instance_id, instance_id_len);
+    record.direction = view.type() == DZ_FRAME_OUTPUT_UI ? "out" : "in";
+    record.ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+    const auto* payload = reinterpret_cast<const char*>(view.ext_inst_payload());
+    record.content = platform::sanitize_utf8_replace(
+        std::string_view(payload, static_cast<std::size_t>(ext.data_size)));
+    strategy_io_writer_->enqueue(std::move(record));
 }
 
 void ShmManager::handle_account_status(const std::byte* frame) {

@@ -15,6 +15,7 @@
 #include "repository.h"
 #include "shm_writer.h"
 #include "strategy_domain_service.h"
+#include "strategy_io_query.h"
 
 namespace dztrader::webui {
 
@@ -38,13 +39,17 @@ namespace dztrader::webui {
 /// - `PUT /api/strategies/{id}/config`（admin）：按进程镜像权威字段判定可编辑条件
 ///   （409 `restart_pending` / `strategy_running`）、etag 乐观并发（409 `etag_mismatch`）、
 ///   大小 / 格式 / 语法校验（413 / 400）后原子写（issue #1009）。
-/// 其余子端点（console / 控制台配置）由 #1010–#1013 实现。
+/// - `GET /api/strategies/{id}/console/io?before_id=&limit=`（admin）：按 id 游标分页读取
+///   策略库 `strategy_io` 历史（最新在前）；库缺失 / 版本不符 / 损坏 / 等锁 / 查询失败按
+///   契约 rest §2.9.8 五码返回 200 降级空态（不重建库、不返回 5xx；issue #1010）。
+/// 其余子端点（控制台输入 / 控制台配置）由 #1011–#1013 实现。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
     StrategyCtrl(std::shared_ptr<Repository> repo,
                  std::shared_ptr<ShmWriter> shm_writer,
                  std::shared_ptr<ProcessMirror> process_mirror,
-                 StrategyDomainService& strategy_domain);
+                 StrategyDomainService& strategy_domain,
+                 StrategyIoQueryService::DbPathProvider strategy_db_path = {});
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(StrategyCtrl::list, "/api/strategies", drogon::Get);
@@ -57,6 +62,7 @@ public:
     ADD_METHOD_TO(StrategyCtrl::save_config, "/api/strategies/{1}/config", drogon::Put);
     ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
     METHOD_LIST_END
 
     void list(const drogon::HttpRequestPtr& req,
@@ -87,6 +93,9 @@ public:
     void read_log_content(const drogon::HttpRequestPtr& req,
                           std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                           const std::string& id);
+    void console_io(const drogon::HttpRequestPtr& req,
+                    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                    const std::string& id);
 
 private:
     /// 启动 / 停止 / 移除共用流程（契约 rest §2.14）：先 admin 403，再策略类别 404，
@@ -99,6 +108,7 @@ private:
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<ProcessMirror> process_mirror_;
     StrategyDomainService& strategy_domain_;
+    StrategyIoQueryService strategy_io_query_;
 };
 
 }  // namespace dztrader::webui

@@ -72,6 +72,14 @@ const std::filesystem::path& platform_db();
 const std::filesystem::path& market_db();
 
 /**
+ * @brief 策略库文件 (db/strategy.db; 主进程唯一写者、dzweb 只读查询; ADR 0090 决策 4)
+ *
+ * 与 `trade_db()` / `platform_db()` / `market_db()` 同级的独立库文件。主进程启动期
+ * 先于 SHM 与子进程建库/重建；dzweb 只读查询且不重建。
+ */
+const std::filesystem::path& strategy_db();
+
+/**
  * @brief 清空全部路径缓存（仅测试使用）
  *
  * 测试 fixture 在修改 `DZTRADER_HOME` 后调用一次，使后续 `paths::*`

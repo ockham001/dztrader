@@ -4,6 +4,8 @@ import {
   strategyApiErrorText,
   strategyConfigDisabledReason,
   strategyConfigSaveErrorText,
+  strategyConsoleIoErrorText,
+  strategyConsoleIoReasonText,
   strategyLoadErrorText,
   strategyRegisterCodeText,
   strategyRegisterResultText,
@@ -216,5 +218,35 @@ describe('strategyConfigDisabledReason（#1009，契约 rest §4 / §2.14 错误
       expect(reason).toBe(expected)
       expect(reason.length).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('strategyConsoleIoReasonText / strategyConsoleIoErrorText（#1010，契约 rest §2.14「控制台历史」）', () => {
+  it('降级原因五码映射为可读中文，未知码 / 空值有中文兜底', () => {
+    expect(strategyConsoleIoReasonText('not_found')).toBe('策略库不存在或尚未建立')
+    expect(strategyConsoleIoReasonText('schema_mismatch')).toBe('策略库版本不匹配')
+    expect(strategyConsoleIoReasonText('open_failed')).toBe('策略库打开失败')
+    expect(strategyConsoleIoReasonText('busy')).toBe('策略库繁忙，请稍后重试')
+    expect(strategyConsoleIoReasonText('query_failed')).toBe('策略历史查询失败')
+    expect(strategyConsoleIoReasonText('brand_new')).toBe('控制台历史暂不可用（brand_new）')
+    expect(strategyConsoleIoReasonText(null)).toBe('控制台历史暂不可用')
+    expect(strategyConsoleIoReasonText(undefined)).toBe('控制台历史暂不可用')
+  })
+
+  it('请求错误：超时单列，其余复用 strategyApiErrorText 口径', () => {
+    expect(strategyConsoleIoErrorText(new ApiTimeoutError(10_000))).toBe('请求超时，请稍后重试')
+    expect(strategyConsoleIoErrorText(new ApiError(404, {
+      error: 'strategy not found', code: 'strategy_not_found',
+    }))).toBe('策略不存在或已被移除')
+    expect(strategyConsoleIoErrorText(new ApiError(403, {
+      error: 'admin required', code: 'admin_required',
+    }))).toBe('仅管理员可执行该操作')
+    expect(strategyConsoleIoErrorText(new ApiError(400, {
+      error: 'bad request', code: 'invalid_body',
+    }))).toBe('请求参数非法')
+    expect(strategyConsoleIoErrorText(new ApiError(503, {
+      error: 'shm writer not available',
+    }))).toBe('请求未到达主进程，请重试')
+    expect(strategyConsoleIoErrorText(new Error('network down'))).toBe('network down')
   })
 })

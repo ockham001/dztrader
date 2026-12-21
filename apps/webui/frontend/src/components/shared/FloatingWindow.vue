@@ -30,6 +30,7 @@ import { useBreakpoint } from '@/composables/useBreakpoint'
 import { useDrag } from '@/composables/useDrag'
 import {
   FLOATING_WINDOW_DEFAULT_SIZE,
+  FLOATING_WINDOW_STORAGE_PREFIX,
   defaultPosition,
   initialPosition,
   rememberPosition,
@@ -61,6 +62,11 @@ const props = withDefaults(defineProps<{
    * 不传 = 通用默认尺寸（#552）；下单板这类内容密度高的调用方可以传更紧凑的尺寸。
    */
   size?: Size // eslint-disable-line vue/require-default-prop -- 可选：不传即通用默认尺寸
+  /**
+   * 位置记忆的 localStorage 前缀（#1010）：多个浮窗共用本组件时传独立 scope，
+   * 否则会互相覆盖同一份 `dzfloating:<tier>` 记忆。不传 = 默认 `dzfloating`（既有行为）。
+   */
+  storageScope?: string // eslint-disable-line vue/require-default-prop -- 可选：不传即通用前缀
 }>(), {})
 
 const emit = defineEmits<{
@@ -79,6 +85,12 @@ const draggable = computed(() => form.value !== 'bottom-sheet')
 
 /** 浮窗自身尺寸：调用方可覆盖（#554 下单板用紧凑尺寸）；手机由面板高度驱动 */
 const selfSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_SIZE)
+
+/** 位置记忆前缀：调用方传独立 scope 时隔离读写，缺省保持 `dzfloating` 不变 */
+const positionStorageScope = computed<string | undefined>(() => {
+  const scope = typeof props.storageScope === 'string' ? props.storageScope.trim() : ''
+  return scope || FLOATING_WINDOW_STORAGE_PREFIX
+})
 
 /** 当前左上角（视口坐标）。null = 还没定位（首帧），由 `ensurePosition` 补上 */
 const pos = ref<Point | null>(null)
@@ -102,7 +114,9 @@ function normalize(point: Point): Point {
 /** 首次定位：记忆位置优先，否则默认位置；再按当前形态收敛一次 */
 function ensurePosition(): void {
   if (pos.value === null) {
-    pos.value = normalize(initialPosition(tier.value, selfSize.value, viewport.value))
+    pos.value = normalize(
+      initialPosition(tier.value, selfSize.value, viewport.value, positionStorageScope.value),
+    )
     return
   }
   pos.value = normalize(pos.value)
@@ -243,7 +257,7 @@ const drag = useDrag({
     const finalPoint = normalize(pos.value)
     pos.value = finalPoint
     if (draggable.value) {
-      rememberPosition(tier.value, finalPoint)
+      rememberPosition(tier.value, finalPoint, positionStorageScope.value)
     }
   },
 }, draggable)
@@ -316,7 +330,7 @@ function onHandleKeydown(event: KeyboardEvent): void {
   const rect: Rect = { ...next, ...selfSize.value }
   const clamped = clampToViewport(rect, viewport.value)
   pos.value = { x: clamped.x, y: clamped.y }
-  rememberPosition(tier.value, pos.value)
+  rememberPosition(tier.value, pos.value, positionStorageScope.value)
 }
 
 /** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
@@ -327,7 +341,7 @@ function resetPosition(): void {
   pos.value = normalize(fallback)
   if (draggable.value && pos.value) {
     // 把默认位置也写回记忆：用户显式重置过，下次打开就该在这里
-    rememberPosition(tier.value, pos.value)
+    rememberPosition(tier.value, pos.value, positionStorageScope.value)
   }
 }
 

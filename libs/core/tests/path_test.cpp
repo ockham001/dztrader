@@ -191,14 +191,16 @@ TEST_F(PathsTest, AllSubDirsExist) {
 }
 
 // ---------------------------------------------------------------------------
-// 数据库文件路径：三个库同级 sibling（ADR 0073 分库）
+// 数据库文件路径：四个库同级 sibling（ADR 0073 分库 / ADR 0090 策略库）
 // ---------------------------------------------------------------------------
 
 TEST_F(PathsTest, DbFilesAreDbDirSiblings) {
     EXPECT_EQ(paths::trade_db(), paths::db() / "trade.db");
     EXPECT_EQ(paths::platform_db(), paths::db() / "platform.db");
     EXPECT_EQ(paths::market_db(), paths::db() / "market.db");
-    // 三个库同级：任何一个都不在另一个之下（分库的物理边界）
+    EXPECT_EQ(paths::strategy_db(), paths::db() / "strategy.db");
+    // 四个库同级：任何一个都不在另一个之下（分库的物理边界）
     EXPECT_EQ(paths::market_db().parent_path(), paths::trade_db().parent_path());
     EXPECT_EQ(paths::market_db().parent_path(), paths::platform_db().parent_path());
+    EXPECT_EQ(paths::strategy_db().parent_path(), paths::market_db().parent_path());
 }

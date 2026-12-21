@@ -75,9 +75,9 @@ master 是唯一发起方（周期 `check_interval_min` tick / `preload_points` 
   [dzsysmon.md](dzsysmon.md) 的「历史查询」节——查询语义由 schema 形状决定，属共享模块，
   不是 dzweb 的私有逻辑。
 
-## 数据库（四库并列）
+## 数据库（五库并列）
 
-dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[ADR 0073](../adr/0073-market-db-split-and-version-policy.md)）：
+dzweb 与五个本地 SQLite 库打交道，各有明确职责与故障域（[ADR 0073](../adr/0073-market-db-split-and-version-policy.md)、[ADR 0090](../adr/0090-strategy-management-and-strategy-library.md)）：
 
 | 库 | 文件 | dzweb 的角色 | 建库方 |
 |---|---|---|---|
@@ -85,6 +85,7 @@ dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[AD
 | 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金/结算单/转账流水六表） | master 启动期 |
 | 行情库 | `db/market.db` | **只读 + 可删行**（取 `price_tick`；数据浏览器整表浏览 #698、admin 按主键删行 #700，ADR 0078）；第三方导入的批量写由 `dzdp_*` 子进程执行（#819–#821，ADR 0082），dzweb 不直写 | master 启动期 |
 | 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
+| 策略库 | `db/strategy.db` | **只读**（策略控制台历史 `strategy_io`，`GET /api/strategies/{id}/console/io`）；不建库、不重建 | master 启动期 |
 
 ### 平台库（platform.db）建库
 
@@ -444,6 +445,14 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **路径边界**：只接受策略条目登记的路径（前端只传策略 ID 与 kind，不传路径）；登记原始串含 `..` 成分 → 403；规范化（解析符号链接，含悬空链接链）后落在系统配置目录 `dztraderd.json` / `webui.json` / `paths::configs()` 内 → 403（即使旧配置已登记或缺文件）；`config` / `readme` / 日志目标指向入口文件本身 → 403；日志目标规范化后越出 `logs_dir`（含符号链接逃逸）→ 403。安全读取用 `open`+`fstat`（Windows `_wopen`+`_fstat64`）确认已打开句柄是普通文件且 POSIX 的 dev/ino 与打开前一致（目标未被替换）。
 - **前端**：`StrategyView.vue` 管理员行操作「查看内容」打开 `components/strategy/StrategyContentViewer.vue`（`Modal` 内标签页：源码 / 配置 / 简介 / 日志；只展示已登记入口——未登记 `config_path` / `readme_path` / `logs_dir` 不显示对应标签页，源码恒显示）。配置标签页：可编辑条件满足时挂载懒加载的 CodeMirror 6 编辑器（`components/strategy/StrategyConfigEditor.vue`，`defineAsyncComponent` 动态 import）编辑并保存（带当前 etag；保存成功展示常驻状态并更新 etag）；不可编辑时保留只读 `<pre>` 与可见禁用原因（运行中 / 启动中 / 停止中 / 挂起重启 / 期望运行但已停止）；保存失败按 `code` 分类展示 409（`strategy_running` / `restart_pending` 原因、`etag_mismatch` 提示重新加载并提供重新加载按钮）与 400 `invalid_config_syntax` 的 `line` / `column` / 原因、`unsupported_config_format`、`config_too_large`。简介经 `composables/markdown.ts` 的 `markdown-it`（`html: false`、链接协议白名单 http/https/mailto 与相对链接、外链 `target="_blank" rel="noopener noreferrer"`、禁用 image 规则）渲染，`SafeMarkdown.vue` 通过 `ref` + `watchEffect` 写入已消毒 HTML，模板无 `v-html`（未改 eslint 豁免）；配置编辑器同样不使用 `v-html`。日志列表 / 点击内容 / 手动刷新（无定时轮询与实时 tail）；截断显示「内容过大，仅显示前 1 MiB」；已登记 `logs_dir` 但后端回 404 `file_not_registered`（如镜像过期）时显示「未登记日志目录」空态。错误码中文映射在 `strategyErrors.ts`。
 - **测试**：`apps/webui/tests/strategy_controller_test.cpp`（三条只读端点预检顺序、登记路径 / `..` / 符号链接 / 系统配置 / 入口文件拒绝、1 MiB 截断与 config 413、etag 稳定与变化、日志列表排序与过滤、POSIX 符号链接逃逸；配置保存的 409 code / etag / 格式语法 / 大小 / 原子写）；`apps/webui/tests/strategy_config_test.cpp`（校验器、可编辑判定、原子写纯函数）；前端 Vitest（`StrategyView.spec.ts`、`components/strategy/__tests__`、`composables/__tests__/markdown.spec.ts`、`strategyErrors.spec.ts`，含非管理员入口不可见、配置编辑 / 禁用原因 / 冲突重载 / 语法错误展示、Markdown 原始 HTML 转义与危险协议拒绝、手动刷新与截断提示）。
+
+## 策略控制台历史只读（#1010，契约 rest §2.14）
+
+- **端点**：`GET /api/strategies/{id}/console/io?before_id=&limit=`（仅 admin）。预检顺序：admin 403 `admin_required` → 策略目标（`category=="strategy"`）404 `strategy_not_found` → 参数 400 `invalid_body`。`before_id` 可选正整数（纯 ASCII 十进制数字、int64 内；空串等价缺省最新页）；`limit` 可选默认 200、允许 1–1000；非纯数字、符号、空白、小数、溢出或越界一律 400。
+- **查询与响应**：每次请求经 `apps/webui/strategy_io_query.{h,cpp}` 调 `platform::query_strategy_io` 只读查询 `$DZTRADER_HOME/db/strategy.db`（`busy_timeout=200ms`、**不建库、不重建**）；按 `id DESC` 游标分页（条件恒为 `id < before_id`，清理造成的 id 空洞天然容忍，禁止 OFFSET 深翻页）；`next_cursor` 为下一页 `before_id` 的十进制整数字符串（= 本页最小 id），没有更多时为 `null`；items 字段 `id` / `strategy_id` / `direction`（`in`/`out`）/ `ts`（UTC epoch 毫秒）/ `content`（完整原文、不截断，可含内嵌 NUL）。策略库缺失 / 版本不符（`user_version != 1`）/ 损坏 / 等锁 / 查询失败 → 200 `{"available":false,"reason":<not_found|schema_mismatch|open_failed|busy|query_failed>}`（仅两键、不返回 5xx、不重建库）；只按策略 ID 过滤，不返回其它策略行。
+- **实现**：`apps/webui/strategy_io_query.{h,cpp}`（参数解析纯函数、降级/可用信封组装、`StrategyIoQueryService` 注入 DB 路径提供者）+ `strategy_controller.{h,cpp}`（路由与预检）；schema / UTF-8 清洗 / 只读查询与 master 同源，位于 `libs/platform/include/dztrader/platform/strategy_io.h`。`StrategyCtrl` 构造新增可选 `DbPathProvider` 默认参数（`main.cpp` 四参调用不变，默认 `paths::strategy_db()`）。
+- **前端**：控制台只读浮窗（本票不含实时输出与输入，留给 #1012/#1013）。`useStrategyConsole` 持有独立状态（`targetStrategyId` / `isOpen` / 单实例切换 / 关闭清空；不读写 `useFloatingWindow` / `useOrderTicket` 单例）；入口为策略页管理员行操作「控制台」按钮（非管理员不渲染）与仪表盘既有策略行入口；`App.vue` 在 `FloatingWindowHost` 同层、`AppShell` 之外挂载独立宿主 `components/layout/StrategyConsoleHost.vue`，复用独立 `FloatingWindow` 实例（标题 `策略控制台 · <策略 ID>`、关闭清空目标、非管理员不展示/不请求），位置记忆经 `FloatingWindow` 可选 `storageScope`（`dzstrategyconsole`）与下单板 `dzfloating` 隔离。`components/strategy/StrategyConsolePanel.vue` 按策略 ID 加载首页（`limit=200`）、切换策略重置并丢弃旧响应，覆盖加载/空态/降级五码/错误+重试、完整 `<pre>` 原文、方向「输入」/「输出」文本标签、`ts` 格式化为本地时间、`role="log"` / `aria-label` 可访问性、「加载更多」按 `before_id=next_cursor` 追加、末页隐藏、分页失败保留已有数据并可重试，以及可见截断提示「单条输出可能已在策略 SDK 写侧按单页上限截断」。错误/降级文案在 `strategyErrors.ts`。
+- **测试**：`apps/webui/tests/strategy_controller_test.cpp`（控制台历史 11 例：权限 / 目标 / 参数预检顺序、缺省与边界 limit、倒序字段与完整内容 / 内嵌 NUL、游标分页 + id 空洞逐页无重无漏、只按策略 ID 过滤、五码降级含不建库 / 不重建 / 仅两键）；`apps/webui/tests/strategy_io_query_test.cpp`（参数解析 / 信封 / 路径注入）；前端 Vitest（`StrategyConsolePanel.spec.ts`、`StrategyConsoleHost.spec.ts`、`StrategyView.spec.ts`、`useStrategyConsole.spec.ts`、`FloatingWindow.spec.ts`、`strategies.spec.ts`、`strategyErrors.spec.ts`、`AppNotifyPopup.spec.ts`）。
 
 ## 监听与暴露面（#201）
 

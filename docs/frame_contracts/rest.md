@@ -1801,8 +1801,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **契约先行标注**（待实现符号；实现落地后移除对应标注）：
 
-<!-- pending-symbol: strategy_io (#1010) -->
-<!-- pending-symbol: before_id (#1010) -->
 <!-- pending-symbol: strategy_console (#1011) -->
 <!-- pending-symbol: max_rows_per_strategy (#1011) -->
 <!-- pending-symbol: max_age_days (#1011) -->
