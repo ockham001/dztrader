@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -17,7 +18,8 @@ namespace dztrader::webui {
 /// 返回值约定分两组：
 ///   - bool 返回的 write_* (write_md_connect / write_md_disconnect / write_td_connect /
 ///     write_td_disconnect / write_process_control / write_td_modify_config /
-///     write_set_process_config / write_strategy_register_req)：true = 已写入并唤醒事件通道
+///     write_set_process_config / write_strategy_register_req / write_ui_input)：
+///     true = 已写入并唤醒事件通道
 ///     (契约 rest §1)，调用方必须检查返回值，false 时映射 503
 ///   - void 返回的 write_* (write_query_all / write_md_set_config / write_set_auto_login /
 ///     write_set_md_shm_config)：fire-and-forget，写入失败由内部 catch 记日志，真正失败由
@@ -36,6 +38,18 @@ public:
     bool write_md_connect(const std::string& source);
     /// 写入 md_disconnect 控制帧。返回 true = 已写入事件通道
     bool write_md_disconnect(const std::string& source);
+
+    /// 写 `DZ_FRAME_UI_INPUT` 帧（契约 strategy DZ_FRAME_UI_INPUT / rest §2.14「控制台输入」）：
+    /// ext_inst 帧，`instance_id`=策略 ID，payload=content 原样字节（`data_size=content.size()`），
+    /// 内容不解析、不按换行拆分、不截断。
+    /// 返回 true = 已写入并唤醒事件通道（调用方映射 503，写失败不回显）
+    bool write_ui_input(const std::string& strategy_id, const std::string& content);
+
+    /// 控制台输入（`DZ_FRAME_UI_INPUT`）单页可写 payload 上限（契约 strategy「页大小约束与
+    /// 单页截断」/ rest §2.14「控制台输入」）：就绪 writer 按 `event_writer_->page_size()` 经
+    /// `io::strategy_io_max_payload` 计算（`min(1 MiB, 页大小 − 帧头开销)`）；未就绪返回硬上限
+    /// `io::kStrategyIoPayloadHardCap`（供 REST 在 writer 未就绪前判 400 `input_too_long`）。
+    std::size_t max_ui_input_payload() const;
 
     /// 发送 REQUEST_PROCESS_CONTROL 帧 DZ_FRAME_REQUEST_PROCESS_CONTROL, 无 instance_id)
     /// action: platform::ProcessAction 枚举 (Start/Stop/Remove)

@@ -92,6 +92,11 @@ public:
     /// 只发给订阅该策略的连接（strategy_output，direction="out"）。
     void forward_strategy_output(const std::string& strategy_id, const std::string& content);
 
+    /// 回显一条已受理的控制台输入（契约 rest §2.14「控制台输入」/ webui-ws §2.3）：
+    /// ts 取当前 UTC epoch 毫秒（dzweb 接受输入的时刻），只发给订阅该策略的连接
+    /// （strategy_output，direction="in"），非订阅连接零输出。
+    void forward_strategy_input_echo(const std::string& strategy_id, const std::string& content);
+
     /// RTN_PROCESS_CONFIG 全量映射到达：策略被移除/条目非策略时向订阅连接推送
     /// strategy_output_unsubscribed{reason:"strategy_removed"} 并清除订阅。
     void on_rtn_process_config(const nlohmann::json& payload);

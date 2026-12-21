@@ -18,6 +18,7 @@ import type {
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
     consoleIo: vi.fn(),
+    consoleInput: vi.fn(),
   },
 }))
 

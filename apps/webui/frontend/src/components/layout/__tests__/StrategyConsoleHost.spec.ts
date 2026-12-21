@@ -19,6 +19,7 @@ import { resetFloatingWindowForTest, useFloatingWindow } from '@/composables/use
 import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
+import { useProcessStore } from '@/stores/process'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
 import type { WsConnectionState } from '@/composables/wsClient'
 
@@ -55,6 +56,8 @@ vi.mock('@/composables/wsClient', async () => {
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
     consoleIo: vi.fn(),
+    consoleInput: vi.fn(),
+    list: vi.fn(),
   },
 }))
 
@@ -306,5 +309,49 @@ describe('StrategyConsoleHost · 权限（#1010，契约 rest §2.14）', () => 
     expect(document.querySelector('[data-test="strategy-console-panel"]')).toBeNull()
     expect(strategiesApi.consoleIo).not.toHaveBeenCalled()
     expect(wsMocks.subscribeStrategyOutput).not.toHaveBeenCalled()
+  })
+})
+
+describe('StrategyConsoleHost · 输入随策略状态（#1013，契约 rest §2.14 / §4）', () => {
+  it('宿主把 store 中当前策略状态传给面板：Running+enabled=true 可输入；状态缺失/非 Running 时禁用并显示可见原因', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
+    const processStore = useProcessStore()
+    processStore.configs = {
+      stg_alpha: { category: 'strategy', name: 'stg_alpha', enabled: true },
+    }
+    processStore.configsInitialized = true
+    processStore.statuses = {
+      stg_alpha: { name: 'stg_alpha', state: 'Running', pid: 42, restart_pending: false, message: '' },
+    }
+    openStrategyConsole('stg_alpha')
+    mountHost()
+    await nextTick()
+    await flushPromises()
+
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-test="strategy-console-input"]')
+    expect(textarea).not.toBeNull()
+    expect(textarea!.disabled).toBe(false)
+    expect(document.querySelector('[data-test="strategy-console-input-disabled-reason"]')).toBeNull()
+
+    // 状态镜像变化（Running → Crashed）实时反映到输入禁用原因
+    processStore.statuses['stg_alpha'] = {
+      name: 'stg_alpha', state: 'Crashed', pid: 0, restart_pending: false, message: '',
+    }
+    await nextTick()
+    const crashedReason = document.querySelector('[data-test="strategy-console-input-disabled-reason"]')
+    expect(crashedReason).not.toBeNull()
+    expect(crashedReason!.textContent!.trim()).toBe('策略当前已崩溃，无法发送输入')
+    expect(document.querySelector<HTMLTextAreaElement>('[data-test="strategy-console-input"]')!.disabled)
+      .toBe(true)
+
+    // 目标策略不在 store（状态缺失）→ 面板禁用并显示可见原因
+    openStrategyConsole('stg_missing')
+    await nextTick()
+    await flushPromises()
+    const missingReason = document.querySelector('[data-test="strategy-console-input-disabled-reason"]')
+    expect(missingReason).not.toBeNull()
+    expect(missingReason!.textContent!.trim()).toBe('未获取到策略状态，暂不可发送输入')
+    expect(document.querySelector<HTMLTextAreaElement>('[data-test="strategy-console-input"]')!.disabled)
+      .toBe(true)
   })
 })

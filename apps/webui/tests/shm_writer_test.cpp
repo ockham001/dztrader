@@ -148,6 +148,39 @@ TEST_F(WebuiShmWriterTest, WriteMdDisconnect) {
     EXPECT_EQ(view->ext_inst_payload_size(), 0u);
 }
 
+TEST_F(WebuiShmWriterTest, WriteUiInputWritesExtInstFrameWithRawPayload) {
+    // content 含换行、内嵌 NUL 与 UTF-8：payload 必须是 raw bytes，按 data_size 原样截取，
+    // 不得按 C 字符串 / 换行拆分或 JSON 编码。
+    std::string content = "first line\nsecond line";
+    content.push_back('\0');
+    content += "\xE4\xBD\xA0\xE5\xA5\xBD";  // UTF-8 "你好"
+    ASSERT_TRUE(shm_writer_->write_ui_input("stg_demo", content));
+
+    auto view = next_frame_view(DZ_FRAME_UI_INPUT);
+    ASSERT_TRUE(view.has_value());
+    EXPECT_STREQ(view->ext_inst_id(), "stg_demo");
+    EXPECT_EQ(view->ext_inst_header().data_size, static_cast<uint32_t>(content.size()));
+    EXPECT_EQ(view->ext_inst_payload_size(), content.size());
+    const auto* payload = reinterpret_cast<const char*>(view->ext_inst_payload());
+    EXPECT_EQ(std::string(payload, view->ext_inst_payload_size()), content);
+    // ext_inst 帧布局：帧头 + 72B ext_inst 头 + 8 字节对齐 payload
+    EXPECT_EQ(static_cast<std::size_t>(view->frame_size()),
+              sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader) +
+                  ((content.size() + 7) & ~std::size_t{7}));
+}
+
+TEST_F(WebuiShmWriterTest, WriteUiInputNullWriterReturnsFalse) {
+    ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
+    EXPECT_FALSE(writer.is_ready());
+    EXPECT_FALSE(writer.write_ui_input("stg_demo", "hello"));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
+}
+
+TEST_F(WebuiShmWriterTest, WriteUiInputEmptyStrategyIdReturnsFalseAndWritesNothing) {
+    EXPECT_FALSE(shm_writer_->write_ui_input("", "hello"));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
+}
+
 TEST_F(WebuiShmWriterTest, WriteProcessControl) {
     ASSERT_TRUE(shm_writer_->write_process_control(platform::ProcessAction::Start, "dzmd_ctp",
                                                    nlohmann::json{{"display_name", "CTP"}}));

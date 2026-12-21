@@ -47,14 +47,21 @@ namespace dztrader::webui {
 /// - `PUT /api/strategy-console/config`（admin）：校验全量四字段正整数后写
 ///   `SET_STRATEGY_CONSOLE_CONFIG`（无 instance_id），返回 200 `{"ok":true}`
 ///   （仅表示已写通道；生效信号 = WS `strategy_console_config`；issue #1011）。
-/// 其余子端点（控制台输入）由 #1013 实现；WS 实时输出与订阅属 #1012。
+/// - `POST /api/strategies/{id}/console/input`（admin）：admin 403 → 目标 404 →
+///   请求体 400（`invalid_json` / `invalid_body`）→ 状态非 `Running` 409
+///   `strategy_not_running` → 超过单页上限 1 MiB 400 `input_too_long`（不截断）→
+///   写 `UI_INPUT`（instance_id=策略 ID，payload=content 原样字节）→ 调用注入的回显回调 →
+///   200 `{"ok":true}`；writer 未就绪 / 写失败回 503 且不回显（issue #1013）。
+/// WS 实时输出与订阅属 #1012。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
-    StrategyCtrl(std::shared_ptr<Repository> repo,
-                 std::shared_ptr<ShmWriter> shm_writer,
-                 std::shared_ptr<ProcessMirror> process_mirror,
-                 StrategyDomainService& strategy_domain,
-                 StrategyIoQueryService::DbPathProvider strategy_db_path = {});
+    StrategyCtrl(
+        std::shared_ptr<Repository> repo,
+        std::shared_ptr<ShmWriter> shm_writer,
+        std::shared_ptr<ProcessMirror> process_mirror,
+        StrategyDomainService& strategy_domain,
+        StrategyIoQueryService::DbPathProvider strategy_db_path = {},
+        std::function<void(const std::string&, const std::string&)> strategy_input_echo = {});
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(StrategyCtrl::list, "/api/strategies", drogon::Get);
@@ -68,6 +75,7 @@ public:
     ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::console_input, "/api/strategies/{1}/console/input", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::get_console_config, "/api/strategy-console/config", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::put_console_config, "/api/strategy-console/config", drogon::Put);
     METHOD_LIST_END
@@ -103,6 +111,9 @@ public:
     void console_io(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                     const std::string& id);
+    void console_input(const drogon::HttpRequestPtr& req,
+                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                       const std::string& id);
     void get_console_config(const drogon::HttpRequestPtr& req,
                             std::function<void(const drogon::HttpResponsePtr&)>&& callback);
     void put_console_config(const drogon::HttpRequestPtr& req,
@@ -120,6 +131,9 @@ private:
     std::shared_ptr<ProcessMirror> process_mirror_;
     StrategyDomainService& strategy_domain_;
     StrategyIoQueryService strategy_io_query_;
+    /// 控制台输入写帧成功后的回显回调（strategy_id, content）；生产装配为
+    /// ws_ctrl->forward_strategy_input_echo，默认空（测试可不注入）。
+    std::function<void(const std::string&, const std::string&)> strategy_input_echo_;
 };
 
 }  // namespace dztrader::webui
