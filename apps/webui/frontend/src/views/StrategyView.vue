@@ -5,7 +5,7 @@
  * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 /
  * 启动/停止/移除（#1007）+ 注册等待/成功/失败 + 非管理员只读。文件/日志/简介（#1008）与
  * 配置在线编辑（#1009）经「查看内容」打开的 StrategyContentViewer 提供；
- * 控制台（#1010–#1013）不在本页实现。
+ * 控制台浮窗（#1010–#1013）由独立宿主 StrategyConsoleHost 提供；本页只提供管理员入口。
  *
  * 数据源：store 的 `strategies`（REST GET /api/strategies 首次/刷新 + process_config /
  * process_status 实时镜像合并）。注册 pending 只由匹配当前 request_id 的 WS
@@ -18,6 +18,7 @@ import Modal from '@/components/shared/Modal.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
+import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
 import { useStrategiesStore } from '@/stores/strategies'
 import type {
@@ -30,6 +31,7 @@ import type {
 const auth = useAuthStore()
 const store = useStrategiesStore()
 const fieldId = useFieldId()
+const strategyConsole = useStrategyConsole()
 
 const isAdmin = computed(() => auth.isAdmin)
 const strategies = computed(() => store.strategies)
@@ -445,6 +447,12 @@ function closeContentModal(): void {
   contentOpen.value = false
   contentTargetName.value = null
 }
+
+// ===== 策略控制台入口（#1010，契约 rest §2.14：仅管理员）=====
+function openConsole(item: StrategyItem): void {
+  if (!isAdmin.value) return
+  strategyConsole.openStrategyConsole(item.name)
+}
 </script>
 
 <template>
@@ -602,6 +610,14 @@ function closeContentModal(): void {
                 @click="openContentModal(item)"
               >
                 查看内容
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm"
+                data-test="strategy-console-btn"
+                @click="openConsole(item)"
+              >
+                控制台
               </button>
               <span
                 v-if="store.editFeedback[item.name]"

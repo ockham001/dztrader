@@ -1,8 +1,8 @@
 import { api } from './client'
 import type {
   StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyCreateBody, StrategyFileKind,
-  StrategyFileResponse, StrategyItem, StrategyLogContentResponse, StrategyLogsResponse,
-  StrategyPatchBody,
+  StrategyFileResponse, StrategyItem, StrategyConsoleIoResponse, StrategyLogContentResponse,
+  StrategyLogsResponse, StrategyPatchBody,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -60,4 +60,25 @@ export const strategiesApi = {
     api.get<StrategyLogContentResponse>(
       `/api/strategies/${encodeURIComponent(id)}/logs/content?name=${encodeURIComponent(name)}`,
     ),
+  /**
+   * 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）：
+   * 游标分页（`before_id` 为上一页 `next_cursor`），`limit` 默认 200（允许 1–1000）。
+   */
+  consoleIo: (
+    id: string,
+    opts?: { beforeId?: string | number; limit?: number },
+  ): Promise<StrategyConsoleIoResponse> => {
+    const params = new URLSearchParams()
+    if (opts?.beforeId !== undefined && opts.beforeId !== '') {
+      params.set('before_id', String(opts.beforeId))
+    }
+    if (opts?.limit !== undefined) {
+      params.set('limit', String(opts.limit))
+    }
+    const query = params.toString()
+    const suffix = query ? `?${query}` : ''
+    return api.get<StrategyConsoleIoResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/console/io${suffix}`,
+    )
+  },
 }

@@ -35,6 +35,7 @@ add_library(dzweb_obj OBJECT
     market_source_query.cpp
     market_source_ops.cpp
     strategy_controller.cpp
+    strategy_io_query.cpp
     strategy_files.cpp
     strategy_config.cpp
     strategy_domain_service.cpp

@@ -8,6 +8,8 @@
 #include "process_registry.h"
 #include "process_supervisor.h"
 #include "shm_manager.h"
+#include "strategy_db.h"
+#include "strategy_io_writer.h"
 #include "trade_db.h"
 #include "spdlog/common.h"
 
@@ -17,6 +19,7 @@
 #include <dztrader/log/log.h>
 #include <dztrader/marketstore/market_db.h>
 #include <dztrader/platform/log_config.h>
+#include <dztrader/platform/strategy_io.h>
 #include <dztrader/shm/page_cleaner.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
@@ -223,6 +226,49 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // 6.7 策略库地基（ADR 0090 决策 4 / 契约 strategy「策略 I/O 持久化与订阅」）：
+    //     启动期先于 SHM 与子进程建库/重建 strategy.db；主进程是唯一写者（dzweb 只读）。
+    //     失败只记 ERROR 并降级启动（不创建写线程，ShmManager 收到策略 I/O 帧安全忽略）。
+    //     writer 在 shm_mgr 之前声明、之后析构，保证释放顺序先于 writer 析构。
+    std::unique_ptr<dztrader::master::StrategyIoWriter> strategy_io_writer;
+    {
+        const dztrader::master::StrategyDbStartupResult strategy_db =
+            dztrader::master::initialize_strategy_db();
+        if (!strategy_db.ok) {
+            SPDLOG_ERROR("strategy db init failed, console history degraded | path={} error=\"{}\"",
+                         dztrader::paths::strategy_db().string(), strategy_db.error);
+        } else {
+            switch (strategy_db.report.status) {
+                case dztrader::platform::StrategyDbInitReport::Status::Created:
+                    SPDLOG_INFO("strategy db created | path={} schema_version={}",
+                                dztrader::paths::strategy_db().string(),
+                                dztrader::platform::kStrategySchemaVersion);
+                    break;
+                case dztrader::platform::StrategyDbInitReport::Status::Existing:
+                    SPDLOG_INFO("strategy db ready | path={} schema_version={}",
+                                dztrader::paths::strategy_db().string(),
+                                dztrader::platform::kStrategySchemaVersion);
+                    break;
+                case dztrader::platform::StrategyDbInitReport::Status::Rebuilt:
+                    // 旧版本/损坏库：改名保留 + 新建（不删除旧文件，ERROR 可查，ADR 0090 决策 4）
+                    SPDLOG_ERROR(
+                        "strategy db rebuilt | path={} previous_version={} reason={} backup={}",
+                        dztrader::paths::strategy_db().string(),
+                        strategy_db.report.previous_version, strategy_db.report.rebuild_reason,
+                        strategy_db.report.backup_path);
+                    break;
+            }
+            try {
+                strategy_io_writer = std::make_unique<dztrader::master::StrategyIoWriter>(
+                    dztrader::paths::strategy_db());
+            } catch (const std::exception& e) {
+                SPDLOG_ERROR(
+                    "strategy io writer start failed, console history disabled | error=\"{}\"",
+                    e.what());
+            }
+        }
+    }
+
     // 7. ShmManager：创建事件通道 + md 通道 (构造即初始化, 失败抛异常)
     //    log_config_ 在 ShmManager 构造体内从 cfg_path 的 "log" section 自行加载
     std::unique_ptr<dztrader::master::ShmManager> shm_mgr;
@@ -235,6 +281,9 @@ int main(int argc, char* argv[]) {
     } catch (const std::exception& e) {
         SPDLOG_CRITICAL("shm manager init failed | error=\"{}\"", e.what());
         return 1;
+    }
+    if (strategy_io_writer) {
+        shm_mgr->set_strategy_io_writer(strategy_io_writer.get());
     }
 
     // 8. 创建 io_context 和 ProcessSupervisor

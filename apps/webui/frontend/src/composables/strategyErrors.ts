@@ -131,3 +131,27 @@ export function strategyLoadErrorText(error: unknown): string {
   if (error instanceof ApiError && error.status === 403) return '无权限查看策略列表'
   return '加载策略列表失败，请重试'
 }
+
+// ===== 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）=====
+const CONSOLE_IO_REASON_TEXT: Record<string, string> = {
+  not_found: '策略库不存在或尚未建立',
+  schema_mismatch: '策略库版本不匹配',
+  open_failed: '策略库打开失败',
+  busy: '策略库繁忙，请稍后重试',
+  query_failed: '策略历史查询失败',
+}
+
+/** 控制台历史降级原因（available:false 的 reason）→ 可读中文（不得只显示机器码） */
+export function strategyConsoleIoReasonText(reason: string | null | undefined): string {
+  if (!reason) return '控制台历史暂不可用'
+  return CONSOLE_IO_REASON_TEXT[reason] ?? `控制台历史暂不可用（${reason}）`
+}
+
+/**
+ * 控制台历史请求失败 → 可读中文：超时单列，其余复用 `strategyApiErrorText` 口径
+ * （404 strategy_not_found / 403 admin_required / 400 invalid_body 等统一映射）。
+ */
+export function strategyConsoleIoErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '请求超时，请稍后重试'
+  return strategyApiErrorText(error)
+}

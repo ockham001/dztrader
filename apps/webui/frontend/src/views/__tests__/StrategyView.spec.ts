@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
@@ -14,6 +14,7 @@ import {
   STRATEGY_STOP_FAILED_TEXT,
   useStrategiesStore,
 } from '@/stores/strategies'
+import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import StrategyView from '../StrategyView.vue'
 import type { StrategyItem } from '@/types/api'
 
@@ -983,6 +984,46 @@ describe('StrategyView · 动作失败事件立即清 pending 并展示 role="al
     expect(row(w, 'stg_rem').text()).not.toContain('策略已移除')
     expect(store.pendingActions['stg_rem']).toBeUndefined()
     expect(store.actionFeedback['stg_rem'].phase).toBe('failed')
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 策略控制台入口（#1010，契约 rest §2.14：仅管理员）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    resetStrategyConsoleForTest()
+  })
+
+  afterEach(() => {
+    resetStrategyConsoleForTest()
+  })
+
+  it('管理员每行看到「控制台」按钮，点击后 targetStrategyId 为对应策略 ID（不改既有列表请求）', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+
+    const buttons = w.findAll('[data-test="strategy-console-btn"]')
+    expect(buttons).toHaveLength(3)
+    expect(buttons.map(b => b.text().trim())).toEqual(['控制台', '控制台', '控制台'])
+
+    await row(w, 'stg_beta').find('[data-test="strategy-console-btn"]').trigger('click')
+    expect(useStrategyConsole().targetStrategyId.value).toBe('stg_beta')
+    expect(useStrategyConsole().isOpen.value).toBe(true)
+
+    await row(w, 'stg_disabled').find('[data-test="strategy-console-btn"]').trigger('click')
+    expect(useStrategyConsole().targetStrategyId.value).toBe('stg_disabled')
+    expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('非管理员不渲染控制台按钮，不写控制台目标状态', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(false)
+
+    expect(w.find('[data-test="strategy-console-btn"]').exists()).toBe(false)
+    expect(w.findAll('button').map(b => b.text().trim())).not.toContain('控制台')
+    expect(useStrategyConsole().targetStrategyId.value).toBeNull()
     w.unmount()
   })
 })

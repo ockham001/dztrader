@@ -24,6 +24,7 @@
 
 - 单进程停止：主进程定向发送停止请求，等待退出，超时强制终止。对策略条目，`Stop` 被受理即置 `enabled=false` 并持久化、从等待行情源集合移除、取消挂起重启定时器（帧顺序与状态语义见《帧契约：process》「期望运行态（enabled）」）；运行中的进程进入 `Stopping` 后由退出推 `Stopped`/`Crashed`，等待重启的 `Crashed` 策略被 Stop 时取消定时器并保持 `Crashed`、`restart_pending=false`。
 - 整体关闭：**逆序停止**（依赖方先停、被依赖方后停）——策略 → 交易网关 → 行情进程 → 内部进程 → dzweb（UI 例外：最后关闭，可展示关闭进度）；逐批停止、等退出、超时强制终止后进入下一批。内部进程放在行情网关之后、UI 之前：监控进程要活到能记录其他进程的退出过程，但无需活过 UI。
+- 策略 I/O 收尾顺序（ADR 0090 决策 9 / 《帧契约：strategy》「停机与重启缺口」）：全部子进程停止后，主进程先做最后一轮事件通道排空并把剩余策略 I/O 入队，再限时 flush 写队列并停写线程/关闭策略库，最后才停事件监听线程、取消定时器并释放 SHM（`ShmManager::release_all` 在已注入策略 I/O 写线程时按此顺序执行；未注入时保持原释放顺序）。
 - 全部子进程退出（含强制终止收尾）后，主进程自身才退出。
 - 广播式全员关闭帧不采用，整体关闭一律走逆序编排。
 
@@ -110,6 +111,15 @@
 page_size 可改的充要条件：无运行中绑定策略（读者列表中的策略 reader 均已释放或策略已退出），且行情进程未运行（非正常运行中、非崩溃重启过程中）。凡不满足者均不可改：行情进程正常运行中，或有运行中绑定策略（其 reader 仍映射旧 page_size 页文件）。
 
 page_size 仅人工经配置文件修改（SET 帧完全跳过该字段，无程序化修改入口）。master 在 `MdChannelState` 保存每个通道最近一次 page_size；md 启动时若配置 page_size 与 `last_page_size` 不一致且无运行中绑定策略，则释放旧 meta 后重新 `open_or_create`，由通道内建机制重置：自动清空全部页文件、写位置归零、按新值重建。tombstone 复用场景的 page_size 比较必须使用 `last_page_size`，不能只重读 `<source>.json`（Remove 后文件缺失，默认值会误判为变更并触发意外重置）。
+
+## 策略库与策略 I/O（strategy.db，ADR 0090 决策 4/9）
+
+- **归属与路径**：`$DZTRADER_HOME/db/strategy.db`（`paths::strategy_db()`），主进程唯一写者、dzweb 只读查询，不与其它库 `ATTACH`；共享 schema / UTF-8 清洗 / 只读查询接口在 `libs/platform/include/dztrader/platform/strategy_io.h`（`kStrategySchemaVersion = 1`、`ensure_strategy_db`、`sanitize_utf8_replace`、`query_strategy_io`）。
+- **启动期建库/迁移**：master 在行情库初始化之后、ShmManager 与子进程启动之前调用 `initialize_strategy_db()`（失败不抛异常、记 ERROR 并降级启动）。`ensure_strategy_db` 首次建库设置 WAL 与写端 `busy_timeout=15000`，建立 `strategy_io(id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_id TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('in','out')), ts INTEGER NOT NULL, content TEXT NOT NULL)`、`idx_strategy_io_sid_id(strategy_id, id)`、`idx_strategy_io_ts(ts)` 与 `PRAGMA user_version=1`；版本一致且表存在时幂等启动零写入；版本不符、明确损坏或 version=1 但缺表时连同 `-wal` / `-shm` 改名保留（`<path>.old-<timestamp>[-N]`）后新建（历史丢失为 ADR 0090 已接受语义），目录/锁/打开失败等可重试错误不改名、不建库。建库失败时不创建写线程，收到策略 I/O 帧安全忽略。
+- **事件通道消费**：`ShmManager::handle_frame` 第一层在 `instance_id == name_` 网关判定之前处理 `DZ_FRAME_OUTPUT_UI` / `DZ_FRAME_UI_INPUT`：按扩展头 `data_size` 取 payload（不使用 `strlen`），校验 `frame_size` / `data_size` 与 `instance_id`（64 字节内 NUL 终止且非空），畸形帧 WARN 丢弃；`direction` 分别为 `out` / `in`，`strategy_id` = `instance_id`，`ts` = 主进程收到帧的 UTC epoch 毫秒，`content` 保留完整原文（不截断，最大到 SDK 单页上限约 1 MiB），非法 UTF-8 字节经 `sanitize_utf8_replace` 替换为 U+FFFD 后入队。io_context 线程只做纯内存入队，**不执行 SQLite**。
+- **背景写线程与有界队列**：`StrategyIoWriter` 独立后台线程消费写死容量 4096 的有界队列（`enqueue` 满则丢最旧、累计 `dropped_count`、首次立即并每 5s 至多一条限频 WARN），批次最多 128 条短事务（`BEGIN IMMEDIATE` + prepared INSERT + `COMMIT`，失败 rollback 并限频 ERROR）；写线程自己打开 SQLite 写连接（`busy_timeout=15000`），构造与 `enqueue` 不触碰 SQLite；`flush_and_stop(timeout)` 停收、限时排空队列与在途批次后停线程/关库（超时返回 false 并中止剩余队列）。
+- **降级与只读侧**：策略库不可用不阻塞主进程启动；dzweb 经 `query_strategy_io` 只读打开（`busy_timeout=200ms`）并在缺失/版本不符/损坏/等锁/查询失败时返回五码降级（不建库、不改名重建），见 [dzweb](dzweb.md)「策略控制台历史只读」。
+- **后续票范围**：保留上限/清理定时器/策略控制台保留配置段与帧属 #1011；WS 实时输出与订阅属 #1012；控制台输入属 #1013。
 
 ## 设计原则
 

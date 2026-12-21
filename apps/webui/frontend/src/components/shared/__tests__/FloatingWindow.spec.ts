@@ -5,6 +5,7 @@ import FloatingWindow from '../FloatingWindow.vue'
 import Modal from '../Modal.vue'
 import { overlayStackDepth, resetOverlayStackForTest } from '@/composables/overlayStack'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
+import { defaultPosition, positionKeyFor } from '@/composables/floatingWindow'
 
 // 非模态浮窗组件（#552）：三端形态、拖动（pointer capture）、Esc 顶层语义、非模态三定义。
 //
@@ -725,5 +726,91 @@ describe('FloatingWindow 位置记忆（#552 AC：关闭再打开，位置恢复
     const left = parseFloat(pane(wrapper).style.left || '0')
     // 900 宽下贴右吸附：900 - 420 - 8 = 472
     expect(left).toBe(900 - 420 - 8)
+  })
+})
+
+describe('FloatingWindow 位置记忆 scope 隔离（#1010）', () => {
+  const SCOPED = 'dzstrategyconsole'
+  const ALL_TIERS = ['base', 'sm', 'md', 'lg', 'xl'] as const
+
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    for (const tier of ALL_TIERS) {
+      localStorage.removeItem(positionKeyFor(tier, SCOPED))
+    }
+  })
+
+  function mountScoped(storageScope?: string): VueWrapper {
+    return mount(FloatingWindow, {
+      props: storageScope === undefined
+        ? { open: true, title: '浮窗' }
+        : { open: true, title: '浮窗', storageScope },
+      slots: { default: '<div class="slot-content">内容</div>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+  }
+
+  it('storageScope 位置写入独立键，不与默认 dzfloating 互相覆盖', async () => {
+    // 控制台浮窗：拖到新位置，只写 dzstrategyconsole:<tier>
+    const scoped = mountScoped(SCOPED)
+    await nextTick()
+    const scopedHandle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(scopedHandle, 'pointerdown', { pointerId: 61, clientX: 800, clientY: 200 })
+    pointer(window, 'pointermove', { pointerId: 61, clientX: 650, clientY: 260 })
+    pointer(window, 'pointerup', { pointerId: 61 })
+    await nextTick()
+
+    const scopedLeft = pane(scoped).style.left
+    const scopedTop = pane(scoped).style.top
+    const defaultPoint = defaultPosition({ width: 420, height: 520 }, { width: 1280, height: 800 })
+    expect(parseFloat(scopedLeft)).not.toBeCloseTo(defaultPoint.x)
+    expect(localStorage.getItem(positionKeyFor('xl', SCOPED))).not.toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBeNull()
+    scoped.unmount()
+
+    // 默认浮窗（下单板）：读不到控制台 scope 的记忆，仍落在默认位置
+    const plain = mountScoped()
+    await nextTick()
+    expect(parseFloat(pane(plain).style.left)).toBeCloseTo(defaultPoint.x)
+    expect(parseFloat(pane(plain).style.top)).toBeCloseTo(defaultPoint.y)
+
+    // 默认浮窗拖动写入 dzfloating，不改写控制台 scope 的记录
+    const scopedRawBefore = localStorage.getItem(positionKeyFor('xl', SCOPED))
+    const plainHandle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(plainHandle, 'pointerdown', { pointerId: 63, clientX: 600, clientY: 200 })
+    pointer(window, 'pointermove', { pointerId: 63, clientX: 900, clientY: 320 })
+    pointer(window, 'pointerup', { pointerId: 63 })
+    await nextTick()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).not.toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', SCOPED))).toBe(scopedRawBefore)
+    plain.unmount()
+
+    // 控制台浮窗重新打开：恢复自己 scope 保存的位置
+    const scopedAgain = mountScoped(SCOPED)
+    await nextTick()
+    expect(pane(scopedAgain).style.left).toBe(scopedLeft)
+    expect(pane(scopedAgain).style.top).toBe(scopedTop)
+    scopedAgain.unmount()
+  })
+
+  it('键盘微调与重置位置同样按 storageScope 写入，不触碰默认前缀', async () => {
+    const scoped = mountScoped(SCOPED)
+    await nextTick()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    handle.focus()
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    await nextTick()
+    expect(localStorage.getItem(positionKeyFor('xl', SCOPED))).not.toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBeNull()
+
+    document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!.click()
+    await nextTick()
+    expect(localStorage.getItem(positionKeyFor('xl', SCOPED))).not.toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBeNull()
+    scoped.unmount()
   })
 })

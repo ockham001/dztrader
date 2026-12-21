@@ -25,9 +25,12 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
 #include <dztrader/platform/process.h>
+#include <dztrader/platform/strategy_io.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <trantor/net/InetAddress.h>
+
+#include <sqlite3.h>
 
 #include <chrono>
 #include <algorithm>
@@ -41,6 +44,7 @@
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -69,6 +73,7 @@ protected:
     std::unique_ptr<StrategyDomainService> strategy_domain_;
     std::shared_ptr<StrategyCtrl> ctrl_;
     nlohmann::json primed_configs_ = nlohmann::json::object();
+    std::filesystem::path strategy_db_path_;
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_strategy_controller_test");
@@ -84,6 +89,7 @@ protected:
             [this](const std::string& user_id, const nlohmann::json& payload) {
                 sent_.emplace_back(user_id, payload);
             });
+        strategy_db_path_ = dir_ / "strategy.db";
         rebuild_ctrl();
     }
 
@@ -100,7 +106,8 @@ protected:
 
     void rebuild_ctrl() {
         ctrl_ =
-            std::make_shared<StrategyCtrl>(repo_, shm_writer_, process_mirror_, *strategy_domain_);
+            std::make_shared<StrategyCtrl>(repo_, shm_writer_, process_mirror_, *strategy_domain_,
+                                           [this]() { return strategy_db_path_.string(); });
     }
 
     void use_ready_shm(ReadyShmFixture& shm) {
@@ -232,6 +239,116 @@ protected:
 
     void set_status_json(const std::string& name, const nlohmann::json& status) {
         mirror_store_->update(name, "process_status", status);
+    }
+
+    // ===== 控制台历史（strategy.db，issue #1010）夹具 =====
+
+    struct StrategyIoSeed {
+        std::string strategy_id;
+        std::string direction = "out";
+        int64_t ts = 1700000000000;
+        std::string content;
+    };
+
+    /// 用 platform::ensure_strategy_db 建真 schema 策略库（WAL、user_version=1、索引）。
+    void create_strategy_db() {
+        std::filesystem::create_directories(strategy_db_path_.parent_path());
+        ASSERT_NO_THROW(platform::ensure_strategy_db(strategy_db_path_));
+    }
+
+    /// 对指定 sqlite 文件执行任意 SQL（建降级夹具 / 制造 id 空洞用）。
+    void exec_sql(const std::filesystem::path& db_path, const std::string& sql) {
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(db_path.string().c_str(), &db), SQLITE_OK);
+        char* error = nullptr;
+        const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &error);
+        if (rc != SQLITE_OK) {
+            ADD_FAILURE() << "sql failed: " << (error != nullptr ? error : "unknown")
+                          << " sql=" << sql;
+        }
+        sqlite3_free(error);
+        ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+
+    /// 直接经 sqlite3 绑定写入行（显式长度保留内嵌 NUL / UTF-8 真实字节；单事务提速）。
+    void insert_strategy_io_rows(const std::vector<StrategyIoSeed>& rows,
+                                 std::vector<int64_t>* ids) {
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(strategy_db_path_.string().c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql =
+            "INSERT INTO strategy_io(strategy_id, direction, ts, content) VALUES(?, ?, ?, ?)";
+        ASSERT_EQ(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+        for (const auto& row : rows) {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            sqlite3_bind_text(stmt, 1, row.strategy_id.data(),
+                              static_cast<int>(row.strategy_id.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, row.direction.data(), static_cast<int>(row.direction.size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 3, row.ts);
+            sqlite3_bind_text(stmt, 4, row.content.data(), static_cast<int>(row.content.size()),
+                              SQLITE_TRANSIENT);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE) << sqlite3_errmsg(db);
+            if (ids != nullptr) {
+                ids->push_back(sqlite3_last_insert_rowid(db));
+            }
+        }
+        sqlite3_finalize(stmt);
+        ASSERT_EQ(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+        ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+
+    /// 控制台历史请求：非空 query 参数才设置（空 = 缺省，走 getParameter 语义）。
+    drogon::HttpRequestPtr console_io_req(bool admin,
+                                          const std::string& before_id = "",
+                                          const std::string& limit = "") {
+        auto req = admin ? admin_req() : user_req();
+        if (!before_id.empty()) {
+            req->setParameter("before_id", before_id);
+        }
+        if (!limit.empty()) {
+            req->setParameter("limit", limit);
+        }
+        return req;
+    }
+
+    drogon::HttpResponsePtr call_console_io(const std::string& id,
+                                            const std::string& before_id = "",
+                                            const std::string& limit = "") {
+        return invoke(&StrategyCtrl::console_io, console_io_req(true, before_id, limit), id);
+    }
+
+    static nlohmann::json expect_console_io_available(const drogon::HttpResponsePtr& resp) {
+        EXPECT_NE(resp.get(), nullptr);
+        if (resp == nullptr) {
+            return nlohmann::json();
+        }
+        EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+        auto body = parse_body(resp);
+        EXPECT_TRUE(body.is_object());
+        EXPECT_EQ(body.size(), 3u);
+        EXPECT_EQ(body.value("available", false), true);
+        EXPECT_TRUE(body.contains("items"));
+        EXPECT_TRUE(body.contains("next_cursor"));
+        EXPECT_TRUE(body.at("items").is_array());
+        return body;
+    }
+
+    static void expect_console_io_degraded(const drogon::HttpResponsePtr& resp,
+                                           const std::string& reason) {
+        ASSERT_NE(resp.get(), nullptr);
+        ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+        const auto body = parse_body(resp);
+        ASSERT_TRUE(body.is_object());
+        EXPECT_EQ(body.size(), 2u);
+        EXPECT_TRUE(body.contains("available"));
+        EXPECT_TRUE(body.contains("reason"));
+        EXPECT_FALSE(body.contains("items"));
+        EXPECT_FALSE(body.contains("next_cursor"));
+        EXPECT_EQ(body.value("available", true), false);
+        EXPECT_EQ(body.value("reason", std::string()), reason);
     }
 };
 
@@ -2092,6 +2209,304 @@ TEST_F(StrategyControllerTest, SaveConfigSizeLimitsAndExactOneMiBAccepted) {
                 drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
     EXPECT_EQ(read_disk_bytes(big.string()).size(), kLimit + 1);
     EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"app.json", "big.json"}));
+}
+
+// ============================================================================
+// GET /api/strategies/{id}/console/io（admin；契约 rest §2.14「控制台历史」，#1010）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, ConsoleIoNonAdminForbiddenBeforeTargetAndParams) {
+    // 非 admin + 未知目标 + 非法参数：403 admin_required 先于 404 与 400。
+    auto resp = invoke(&StrategyCtrl::console_io, console_io_req(false, "1", "0"),
+                       std::string("stg_missing"));
+    expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
+
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    create_strategy_db();
+    auto existing =
+        invoke(&StrategyCtrl::console_io, console_io_req(false), std::string("stg_demo"));
+    expect_code(existing, drogon::k403Forbidden, "admin required", "admin_required");
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoUnknownOrNonStrategyTargetNotFoundBeforeParams) {
+    prime_process_config("dzmd_ctp", non_strategy_entry());
+    // 未知 id + 非法 limit：404 strategy_not_found 先于参数校验。
+    auto missing = invoke(&StrategyCtrl::console_io, console_io_req(true, "1", "0"),
+                          std::string("stg_missing"));
+    expect_code(missing, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    // 已注册但非策略条目同样 404（不读策略库）。
+    auto non_strategy =
+        invoke(&StrategyCtrl::console_io, console_io_req(true, "1", "0"), std::string("dzmd_ctp"));
+    expect_code(non_strategy, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_));
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoRejectsInvalidBeforeIdAndLimit) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    for (const char* bad : {"abc", "0", "-1", "+1", "1.5", " 1", "1 ", "9223372036854775808"}) {
+        auto resp = call_console_io("stg_demo", bad, "");
+        expect_code(resp, drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    for (const char* bad :
+         {"abc", "0", "1001", "-1", "+1", "1.5", " 10", "10 ", "100000000000000000000"}) {
+        auto resp = call_console_io("stg_demo", "", bad);
+        expect_code(resp, drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    // 参数校验在查询之前：全程不得创建策略库。
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_));
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoMissingDbDegradedNotFoundWithoutCreatingFile) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    ASSERT_FALSE(std::filesystem::exists(strategy_db_path_));
+
+    auto resp = call_console_io("stg_demo");
+    expect_console_io_degraded(resp, "not_found");
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_));
+
+    // 合法 before_id / limit 在库缺失时同样返回降级空态，不重建库。
+    auto with_params = call_console_io("stg_demo", "100", "10");
+    expect_console_io_degraded(with_params, "not_found");
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_));
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoReturnsDescendingItemsWithFullFieldsAndContent) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    create_strategy_db();
+
+    std::string long_content = "开始 🚀 ";
+    long_content.push_back('\0');
+    long_content += "after-nul ";
+    long_content += std::string(131072, 'x');
+    long_content += " 结束";
+    std::vector<StrategyIoSeed> rows = {
+        {"stg_demo", "in", 1700000000100, "hello input"},
+        {"stg_demo", "out", 1700000000200, long_content},
+        {"stg_other", "out", 1700000000300, "other strategy"},
+        {"stg_demo", "out", 1700000000400, "latest"},
+    };
+    std::vector<int64_t> ids;
+    insert_strategy_io_rows(rows, &ids);
+    ASSERT_EQ(ids.size(), 4u);
+
+    auto resp = call_console_io("stg_demo");
+    auto body = expect_console_io_available(resp);
+    const auto& items = body.at("items");
+    ASSERT_EQ(items.size(), 3u);
+    // 倒序（最新在前）；仅按策略 ID 过滤（其他策略行不出现）。
+    EXPECT_EQ(items[0].at("id").get<int64_t>(), ids[3]);
+    EXPECT_EQ(items[1].at("id").get<int64_t>(), ids[1]);
+    EXPECT_EQ(items[2].at("id").get<int64_t>(), ids[0]);
+    for (const auto& item : items) {
+        EXPECT_EQ(item.at("strategy_id").get<std::string>(), "stg_demo");
+        EXPECT_NE(item.at("id").get<int64_t>(), ids[2]);
+    }
+    EXPECT_EQ(items[0].at("direction").get<std::string>(), "out");
+    EXPECT_EQ(items[0].at("ts").get<int64_t>(), 1700000000400);
+    EXPECT_EQ(items[0].at("content").get<std::string>(), "latest");
+    EXPECT_EQ(items[1].at("direction").get<std::string>(), "out");
+    EXPECT_EQ(items[1].at("ts").get<int64_t>(), 1700000000200);
+    // 完整原文：长文本 + 内嵌 NUL + UTF-8 真实字节逐字节相等（不截断）。
+    EXPECT_EQ(items[1].at("content").get<std::string>().size(), long_content.size());
+    EXPECT_EQ(items[1].at("content").get<std::string>(), long_content);
+    EXPECT_EQ(items[2].at("direction").get<std::string>(), "in");
+    EXPECT_EQ(items[2].at("ts").get<int64_t>(), 1700000000100);
+    EXPECT_EQ(items[2].at("content").get<std::string>(), "hello input");
+    EXPECT_TRUE(body.at("next_cursor").is_null());
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoDefaultLimitIs200AndBoundariesWork) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    create_strategy_db();
+    std::vector<StrategyIoSeed> rows;
+    rows.reserve(205);
+    for (int i = 0; i < 205; ++i) {
+        rows.push_back(
+            StrategyIoSeed{"stg_demo", "out", 1700000000000 + i, "row " + std::to_string(i)});
+    }
+    std::vector<int64_t> ids;
+    insert_strategy_io_rows(rows, &ids);
+    ASSERT_EQ(ids.size(), 205u);
+
+    // limit 缺省 = 200；最新在前（before_id 缺省 = 最新页）；还有更旧行 → next_cursor
+    // = 本页最小 id。
+    auto default_resp = call_console_io("stg_demo");
+    auto default_body = expect_console_io_available(default_resp);
+    const auto& default_items = default_body.at("items");
+    ASSERT_EQ(default_items.size(), 200u);
+    EXPECT_EQ(default_items.front().at("id").get<int64_t>(), ids.back());
+    EXPECT_EQ(default_items.back().at("id").get<int64_t>(), ids[5]);
+    ASSERT_TRUE(default_body.at("next_cursor").is_string());
+    EXPECT_EQ(default_body.at("next_cursor").get<std::string>(), std::to_string(ids[5]));
+
+    // limit=1 下界：只回最新一条，next_cursor 为该条 id。
+    auto one_resp = call_console_io("stg_demo", "", "1");
+    auto one_body = expect_console_io_available(one_resp);
+    ASSERT_EQ(one_body.at("items").size(), 1u);
+    EXPECT_EQ(one_body.at("items")[0].at("id").get<int64_t>(), ids.back());
+    ASSERT_TRUE(one_body.at("next_cursor").is_string());
+    EXPECT_EQ(one_body.at("next_cursor").get<std::string>(), std::to_string(ids.back()));
+
+    // limit=1000 上界：全量 205 条；无更多 → next_cursor null。
+    auto max_resp = call_console_io("stg_demo", "", "1000");
+    auto max_body = expect_console_io_available(max_resp);
+    ASSERT_EQ(max_body.at("items").size(), 205u);
+    EXPECT_EQ(max_body.at("items").front().at("id").get<int64_t>(), ids.back());
+    EXPECT_EQ(max_body.at("items").back().at("id").get<int64_t>(), ids.front());
+    EXPECT_TRUE(max_body.at("next_cursor").is_null());
+
+    // before_id 严格小于：before_id = 最大 id 时最新一条被排除。
+    auto before_resp = call_console_io("stg_demo", std::to_string(ids.back()), "1000");
+    auto before_body = expect_console_io_available(before_resp);
+    ASSERT_EQ(before_body.at("items").size(), 204u);
+    EXPECT_EQ(before_body.at("items").front().at("id").get<int64_t>(), ids[ids.size() - 2]);
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoPaginatesWithCursorAndToleratesIdGaps) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    create_strategy_db();
+
+    std::vector<StrategyIoSeed> rows;
+    for (int i = 0; i < 23; ++i) {
+        rows.push_back(StrategyIoSeed{"stg_demo", i % 2 == 0 ? "out" : "in", 1700000000000 + i,
+                                      "row " + std::to_string(i)});
+    }
+    for (int i = 0; i < 3; ++i) {
+        rows.push_back(
+            StrategyIoSeed{"stg_other", "out", 1700000000000 + i, "other " + std::to_string(i)});
+    }
+    std::vector<int64_t> ids;
+    insert_strategy_io_rows(rows, &ids);
+    ASSERT_EQ(ids.size(), 26u);
+
+    // 删除中间若干行制造 id 空洞（ids[3] / ids[10] / ids[11] / ids[17]）。
+    const std::vector<size_t> deleted_indices = {3, 10, 11, 17};
+    std::string delete_ids;
+    std::vector<int64_t> remaining;
+    for (size_t i = 0; i < 23; ++i) {
+        if (std::find(deleted_indices.begin(), deleted_indices.end(), i) != deleted_indices.end()) {
+            delete_ids += (delete_ids.empty() ? "" : ",") + std::to_string(ids[i]);
+        } else {
+            remaining.push_back(ids[i]);
+        }
+    }
+    exec_sql(strategy_db_path_, "DELETE FROM strategy_io WHERE id IN (" + delete_ids + ")");
+    ASSERT_EQ(remaining.size(), 19u);
+
+    // 逐页按 next_cursor 翻完（limit=4）：无重复、无遗漏、倒序、末页 next_cursor=null。
+    std::vector<int64_t> collected;
+    std::string before_id;
+    int pages = 0;
+    while (true) {
+        auto resp = call_console_io("stg_demo", before_id, "4");
+        auto body = expect_console_io_available(resp);
+        const auto& items = body.at("items");
+        EXPECT_LE(items.size(), 4u);
+        for (const auto& item : items) {
+            EXPECT_EQ(item.at("strategy_id").get<std::string>(), "stg_demo");
+            collected.push_back(item.at("id").get<int64_t>());
+        }
+        ++pages;
+        if (body.at("next_cursor").is_null()) {
+            break;
+        }
+        ASSERT_TRUE(body.at("next_cursor").is_string());
+        const std::string cursor = body.at("next_cursor").get<std::string>();
+        ASSERT_FALSE(cursor.empty());
+        for (const char ch : cursor) {
+            EXPECT_GE(ch, '0');
+            EXPECT_LE(ch, '9');
+        }
+        ASSERT_FALSE(items.empty());
+        EXPECT_EQ(cursor, std::to_string(items.back().at("id").get<int64_t>()));
+        ASSERT_LT(pages, 20);
+        before_id = cursor;
+    }
+    EXPECT_EQ(pages, 5);
+    const std::vector<int64_t> expected_desc(remaining.rbegin(), remaining.rend());
+    EXPECT_EQ(collected, expected_desc);
+    auto sorted = collected;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    EXPECT_EQ(sorted.size(), collected.size());
+
+    // before_id 指向空洞 / 已存在行 / 超出最大值 / 1：条件恒为 id < before_id。
+    for (const int64_t before : {ids[10], ids[18], ids[22], ids[22] + 1000, int64_t{1}}) {
+        auto resp = call_console_io("stg_demo", std::to_string(before), "1000");
+        auto body = expect_console_io_available(resp);
+        std::vector<int64_t> expected_ids;
+        for (auto it = remaining.rbegin(); it != remaining.rend(); ++it) {
+            if (*it < before) {
+                expected_ids.push_back(*it);
+            }
+        }
+        std::vector<int64_t> actual_ids;
+        for (const auto& item : body.at("items")) {
+            actual_ids.push_back(item.at("id").get<int64_t>());
+        }
+        EXPECT_EQ(actual_ids, expected_ids) << "before_id=" << before;
+        EXPECT_TRUE(body.at("next_cursor").is_null()) << "before_id=" << before;
+    }
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoSchemaMismatchDegradesWithoutRebuild) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    // 有效 SQLite 库但 user_version=2（版本不符）。
+    exec_sql(strategy_db_path_,
+             "CREATE TABLE strategy_io(id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_id TEXT, "
+             "direction TEXT, ts INTEGER, content TEXT); PRAGMA user_version = 2;");
+    const std::string original = read_disk_bytes(strategy_db_path_.string());
+
+    auto resp = call_console_io("stg_demo");
+    expect_console_io_degraded(resp, "schema_mismatch");
+    // 不重建：库文件字节不变、无改名保留备份、无伴生残留。
+    EXPECT_EQ(read_disk_bytes(strategy_db_path_.string()), original);
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_.string() + "-wal"));
+    EXPECT_FALSE(std::filesystem::exists(strategy_db_path_.string() + "-shm"));
+    for (const auto& name : list_dir_names(dir_)) {
+        EXPECT_EQ(name.find("strategy.db.old"), std::string::npos) << name;
+    }
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoCorruptFileDegradesOpenFailedWithoutRebuild) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    {
+        std::ofstream ofs(strategy_db_path_, std::ios::binary | std::ios::trunc);
+        ofs << "this is not a sqlite database file";
+    }
+    const std::string original = read_disk_bytes(strategy_db_path_.string());
+
+    auto resp = call_console_io("stg_demo");
+    expect_console_io_degraded(resp, "open_failed");
+    EXPECT_EQ(read_disk_bytes(strategy_db_path_.string()), original);
+    for (const auto& name : list_dir_names(dir_)) {
+        EXPECT_EQ(name.find("strategy.db.old"), std::string::npos) << name;
+    }
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoMissingTableDegradesQueryFailed) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    // user_version=1 但缺 strategy_io 表：版本相符后查询失败 → query_failed。
+    exec_sql(strategy_db_path_, "PRAGMA user_version = 1;");
+    auto resp = call_console_io("stg_demo");
+    expect_console_io_degraded(resp, "query_failed");
+}
+
+TEST_F(StrategyControllerTest, ConsoleIoBusyDegradesBusy) {
+    prime_strategy_with("stg_demo", make_file("stg_demo", true));
+    create_strategy_db();
+    // 转成 rollback journal 并写入一行（WAL 下读者与写者可并发，无法构造 200ms 等锁）。
+    exec_sql(strategy_db_path_,
+             "PRAGMA journal_mode = DELETE; INSERT INTO strategy_io(strategy_id, direction, ts, "
+             "content) VALUES('stg_demo', 'out', 1700000000000, 'row');");
+    sqlite3* blocker = nullptr;
+    ASSERT_EQ(sqlite3_open(strategy_db_path_.string().c_str(), &blocker), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(blocker, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+    auto resp = call_console_io("stg_demo");
+    // 先释放排他锁再做断言，避免断言中止把锁留在文件上。
+    ASSERT_EQ(sqlite3_exec(blocker, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(blocker);
+    expect_console_io_degraded(resp, "busy");
 }
 
 }  // namespace

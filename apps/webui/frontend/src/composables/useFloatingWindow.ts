@@ -35,7 +35,7 @@ import {
 export { defaultPosition }
 
 /** localStorage 键前缀。改它会静默丢掉所有用户位置，因此只在语义变化时改。 */
-const FLOATING_WINDOW_STORAGE_PREFIX = 'dzfloating'
+export const FLOATING_WINDOW_STORAGE_PREFIX = 'dzfloating'
 
 /** 浮窗的默认尺寸（桌面/平板形态；手机是底部面板，尺寸由 CSS 与停靠态决定） */
 export const FLOATING_WINDOW_DEFAULT_SIZE: Size = { width: 420, height: 520 }
@@ -57,11 +57,19 @@ function toggleWindow(): void {
   else openWindow()
 }
 
+/** 解析位置记忆前缀：空 / 纯空白回退默认前缀（调用方可传独立 scope 隔离多个浮窗） */
+function storagePrefixFor(storageScope?: string): string {
+  const trimmed = typeof storageScope === 'string' ? storageScope.trim() : ''
+  return trimmed || FLOATING_WINDOW_STORAGE_PREFIX
+}
+
 /** 读出某个档位的记忆位置；无记录 / 脏数据返回 null */
-function readStoredPosition(tier: FloatingTier): Point | null {
+function readStoredPosition(tier: FloatingTier, storageScope?: string): Point | null {
   if (typeof localStorage === 'undefined') return null
   try {
-    return parseStoredPosition(localStorage.getItem(positionKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX)))
+    return parseStoredPosition(
+      localStorage.getItem(positionKeyFor(tier, storagePrefixFor(storageScope))),
+    )
   } catch {
     // localStorage 被禁用（隐私模式 / 跨域策略）时不能因此打不开浮窗
     return null
@@ -69,10 +77,13 @@ function readStoredPosition(tier: FloatingTier): Point | null {
 }
 
 /** 写入某个档位的记忆位置（写失败静默——位置记忆是增强，不是功能前提） */
-function writeStoredPosition(tier: FloatingTier, point: Point): void {
+function writeStoredPosition(tier: FloatingTier, point: Point, storageScope?: string): void {
   if (typeof localStorage === 'undefined') return
   try {
-    localStorage.setItem(positionKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX), serializePosition(point))
+    localStorage.setItem(
+      positionKeyFor(tier, storagePrefixFor(storageScope)),
+      serializePosition(point),
+    )
   } catch {
     /* 隐私模式 / 配额满：忽略，本会话内位置仍在内存里 */
   }
@@ -84,8 +95,13 @@ function writeStoredPosition(tier: FloatingTier, point: Point): void {
  * 调用方传入当前尺寸与视口，因为「默认位置」依赖二者（居中偏上）；记忆位置则由
  * `clampToViewport` 在应用时兜住（窗口变小后旧位置可能越界）。
  */
-export function initialPosition(tier: FloatingTier, size: Size, viewport: Size): Point {
-  return readStoredPosition(tier) ?? defaultPosition(size, viewport)
+export function initialPosition(
+  tier: FloatingTier,
+  size: Size,
+  viewport: Size,
+  storageScope?: string,
+): Point {
+  return readStoredPosition(tier, storageScope) ?? defaultPosition(size, viewport)
 }
 
 /**
@@ -94,8 +110,8 @@ export function initialPosition(tier: FloatingTier, size: Size, viewport: Size):
  * 只落 localStorage、不在模块里另存一份：浮窗的当前位置是**组件**的本地状态（拖动是逐帧的），
  * 这里再存一份必然与组件那份漂移；模块级只该持有「跨实例存活」的东西（打开状态、记忆位置）。
  */
-export function rememberPosition(tier: FloatingTier, point: Point): void {
-  writeStoredPosition(tier, point)
+export function rememberPosition(tier: FloatingTier, point: Point, storageScope?: string): void {
+  writeStoredPosition(tier, point, storageScope)
 }
 
 export function useFloatingWindow() {

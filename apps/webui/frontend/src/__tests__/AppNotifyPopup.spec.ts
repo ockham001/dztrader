@@ -38,6 +38,8 @@ const stubs = {
   // #552：浮窗宿主与本 spec 的通知语义无关；且它内部用 useBreakpoint（需 matchMedia 桩），
   // 与本文件既有的「壳层/容器一律 stub」口径一致。
   FloatingWindowHost: { template: '<div class="floating-host-stub" />' },
+  // #1010：策略控制台独立宿主同理（内部同样使用 FloatingWindow / matchMedia / Teleport）。
+  StrategyConsoleHost: { template: '<div class="strategy-console-host-stub" />' },
   ChangePasswordModal: { props: ['open', 'forced'], template: '<div class="chpwd-stub" />' },
   Icon: { props: ['name', 'size'], template: '<span class="icon" />' },
   RouterView: { template: '<div class="route-stub" />' },
@@ -142,5 +144,22 @@ describe('#552 浮窗宿主挂载位置（壳层之外 → 跨路由常驻）', 
     wrapper = mount(App, { global: { stubs }, attachTo: document.body })
     await flushPromises()
     expect(wrapper.find('.floating-host-stub').exists()).toBe(true)
+  })
+
+  it('源码护栏：StrategyConsoleHost 不写在 <AppShell> 的默认 slot 里', () => {
+    const source = readFileSync(join(__dirname, '..', 'App.vue'), 'utf8')
+    const shellOpen = source.indexOf('<AppShell')
+    const shellClose = source.indexOf('</AppShell>')
+    const hostAt = source.indexOf('<StrategyConsoleHost')
+    expect(shellOpen).toBeGreaterThan(-1)
+    expect(shellClose).toBeGreaterThan(shellOpen)
+    expect(hostAt).toBeGreaterThan(-1)
+    expect(hostAt > shellClose || hostAt < shellOpen).toBe(true)
+  })
+
+  it('控制台宿主已挂载：App 渲染时渲染 stub（需 matchMedia 桩的组件已被 stub）', async () => {
+    wrapper = mount(App, { global: { stubs }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('.strategy-console-host-stub').exists()).toBe(true)
   })
 })
