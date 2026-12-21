@@ -7,6 +7,7 @@
 #include "shm_manager.h"
 #include "strategy_io_writer.h"
 #include "strategy_io_test_support.h"
+#include "unreadable_file_guard.h"
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
@@ -17,6 +18,7 @@
 #include <dztrader/shm/writer.h>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -133,6 +135,57 @@ protected:
     std::unique_ptr<ShmManager> mgr_;
     std::shared_ptr<BlockingGate> gate_;
 };
+
+shm::Reader create_reader(const std::string& name) {
+    return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), name);
+}
+
+std::vector<nlohmann::json> collect_no_instance_json_frames(shm::Reader& reader, DzFrameType type) {
+    std::vector<nlohmann::json> frames;
+    while (const auto* frame = reader.next_frame()) {
+        shm::FrameView view(frame);
+        if (view.type() != type) {
+            continue;
+        }
+        const auto* data = reinterpret_cast<const char*>(view.ext_payload());
+        frames.push_back(nlohmann::json::parse(data, data + view.ext_payload_size()));
+    }
+    return frames;
+}
+
+struct CapturedConsoleFrame {
+    DzFrameType type;
+    nlohmann::json payload;
+};
+
+std::vector<CapturedConsoleFrame> collect_console_frames(shm::Reader& reader) {
+    std::vector<CapturedConsoleFrame> frames;
+    while (const auto* frame = reader.next_frame()) {
+        shm::FrameView view(frame);
+        const DzFrameType type = view.type();
+        if (type != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG && type != DZ_FRAME_NOTIFY_UI) {
+            continue;
+        }
+        const auto* data = reinterpret_cast<const char*>(view.ext_payload());
+        frames.push_back({type, nlohmann::json::parse(data, data + view.ext_payload_size())});
+    }
+    return frames;
+}
+
+void write_set_console_config(shm::MultiWriter& writer, const nlohmann::json& payload) {
+    ASSERT_TRUE(platform::write_ext_json(writer, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, payload));
+}
+
+void write_raw_set_console_config(shm::MultiWriter& writer, std::string_view raw) {
+    ASSERT_TRUE(platform::write_ext_raw(writer, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG,
+                                        reinterpret_cast<const std::byte*>(raw.data()),
+                                        static_cast<uint32_t>(raw.size())));
+}
+
+const nlohmann::json kDefaultConsoleJson = {{"max_rows_per_strategy", 5000},
+                                            {"max_age_days", 30},
+                                            {"max_total_rows", 100000},
+                                            {"cleanup_interval_sec", 3600}};
 
 TEST_F(StrategyIoPipelineTest, OutputAndInputFramesPersistDirectionStrategyIdAndTimestamp) {
     writer_ = std::make_unique<StrategyIoWriter>(db_path_);
@@ -311,6 +364,267 @@ TEST_F(StrategyIoPipelineTest, ShmManagerWithoutWriterIgnoresStrategyIoFrames) {
     const StrategyIoQueryResult result = query("stg_alpha");
     ASSERT_EQ(result.availability, StrategyIoAvailability::Ok);
     EXPECT_TRUE(result.items.empty());
+}
+
+TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigAppliesPersistsAndNextCleanupUsesNewValue) {
+    writer_ = std::make_unique<StrategyIoWriter>(db_path_);
+    create_shm_manager();
+    auto producer = create_writer("console_set_producer");
+
+    // 先落 5 条近期记录（保留配置随后 SET 为每策略 2 条）
+    const int64_t now = now_epoch_ms();
+    for (int index = 0; index < 5; ++index) {
+        writer_->enqueue(platform::StrategyIoRecord{.strategy_id = "stg_alpha",
+                                                    .direction = "out",
+                                                    .ts = now,
+                                                    .content = "row" + std::to_string(index + 1)});
+    }
+    ASSERT_TRUE(wait_until([this]() { return writer_->written_count() == 5; }));
+
+    shm::Reader reader = create_reader("console_set_rtn_reader");
+    const nlohmann::json updated = {{"max_rows_per_strategy", 2},
+                                    {"max_age_days", 30},
+                                    {"max_total_rows", 100000},
+                                    {"cleanup_interval_sec", 120}};
+    write_set_console_config(producer, updated);
+    mgr_->drain_event_channel();
+
+    const auto rtns = collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(rtns.size(), 1u);
+    EXPECT_EQ(rtns[0], updated);
+
+    // 持久化到 dztraderd.json 的 strategy_console 段且保留其它 section
+    {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json data;
+        ifs >> data;
+        ASSERT_TRUE(data.contains("strategy_console"));
+        EXPECT_EQ(data["strategy_console"], updated);
+        EXPECT_TRUE(data.contains("log"));
+        EXPECT_TRUE(data.contains("shm"));
+    }
+
+    // SET 后下一轮清理采用新值（每策略最多 2 条 → 5 条删最旧 3 条）
+    ASSERT_TRUE(mgr_->run_strategy_cleanup_once());
+    ASSERT_TRUE(wait_until([this]() { return writer_->cleanup_run_count() == 1; }));
+    const platform::StrategyIoCleanupStats stats = writer_->last_cleanup_stats();
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_per_strategy, 3);
+
+    const StrategyIoQueryResult remaining = query("stg_alpha");
+    ASSERT_EQ(remaining.availability, StrategyIoAvailability::Ok);
+    ASSERT_EQ(remaining.items.size(), 2u);
+    EXPECT_EQ(remaining.items[0].content, "row5");
+    EXPECT_EQ(remaining.items[1].content, "row4");
+}
+
+TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigClampsCleanupIntervalBelowMinimum) {
+    create_shm_manager();
+    auto producer = create_writer("console_clamp_producer");
+    shm::Reader reader = create_reader("console_clamp_reader");
+    const nlohmann::json requested = {{"max_rows_per_strategy", 10},
+                                      {"max_age_days", 7},
+                                      {"max_total_rows", 1000},
+                                      {"cleanup_interval_sec", 5}};
+    const nlohmann::json effective = {{"max_rows_per_strategy", 10},
+                                      {"max_age_days", 7},
+                                      {"max_total_rows", 1000},
+                                      {"cleanup_interval_sec", 60}};
+
+    write_set_console_config(producer, requested);
+    mgr_->drain_event_channel();
+
+    const auto rtns = collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(rtns.size(), 1u);
+    EXPECT_EQ(rtns[0], effective);  // RTN 回全量生效值（含钳制后的 60）
+    {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json data;
+        ifs >> data;
+        ASSERT_TRUE(data.contains("strategy_console"));
+        EXPECT_EQ(data["strategy_console"], effective);  // 持久化钳制后的值
+    }
+
+    shm::Reader snapshot_reader = create_reader("console_clamp_snapshot_reader");
+    mgr_->report_full_snapshot();
+    const auto snapshot_rtns =
+        collect_no_instance_json_frames(snapshot_reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(snapshot_rtns.size(), 1u);
+    EXPECT_EQ(snapshot_rtns[0], effective);
+}
+
+TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigRejectsInvalidPayloadsKeepingOldValue) {
+    create_shm_manager();  // 缺 writer 也不影响配置帧处理
+    auto producer = create_writer("console_invalid_producer");
+
+    const nlohmann::json valid = kDefaultConsoleJson;
+    std::vector<std::pair<std::string, nlohmann::json>> invalid;
+    invalid.emplace_back("missing_field", nlohmann::json{{"max_rows_per_strategy", 10},
+                                                         {"max_age_days", 7},
+                                                         {"max_total_rows", 1000}});
+    invalid.emplace_back("non_integer", nlohmann::json{{"max_rows_per_strategy", "10"},
+                                                       {"max_age_days", 7},
+                                                       {"max_total_rows", 1000},
+                                                       {"cleanup_interval_sec", 60}});
+    invalid.emplace_back("float_value", nlohmann::json{{"max_rows_per_strategy", 10.5},
+                                                       {"max_age_days", 7},
+                                                       {"max_total_rows", 1000},
+                                                       {"cleanup_interval_sec", 60}});
+    invalid.emplace_back("zero_value", nlohmann::json{{"max_rows_per_strategy", 0},
+                                                      {"max_age_days", 7},
+                                                      {"max_total_rows", 1000},
+                                                      {"cleanup_interval_sec", 60}});
+    invalid.emplace_back("negative_value", nlohmann::json{{"max_rows_per_strategy", 10},
+                                                          {"max_age_days", -1},
+                                                          {"max_total_rows", 1000},
+                                                          {"cleanup_interval_sec", 60}});
+    invalid.emplace_back("non_object", nlohmann::json::array({"x"}));
+
+    for (const auto& [label, payload] : invalid) {
+        shm::Reader reader = create_reader("invalid_console_" + label);
+        write_set_console_config(producer, payload);
+        mgr_->drain_event_channel();
+        const auto frames = collect_console_frames(reader);
+        int rtn_count = 0;
+        int notify_count = 0;
+        for (const auto& captured : frames) {
+            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+                EXPECT_EQ(captured.payload, valid) << label;
+                ++rtn_count;
+            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+                EXPECT_EQ(captured.payload["level"], "error") << label;
+                ++notify_count;
+            }
+        }
+        EXPECT_EQ(rtn_count, 1) << label;
+        EXPECT_EQ(notify_count, 1) << label;
+    }
+
+    // 非法 JSON 文本也拒绝并回旧值
+    {
+        shm::Reader reader = create_reader("invalid_console_json");
+        write_raw_set_console_config(producer, "{not json");
+        mgr_->drain_event_channel();
+        const auto frames = collect_console_frames(reader);
+        int rtn_count = 0;
+        int notify_count = 0;
+        for (const auto& captured : frames) {
+            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+                EXPECT_EQ(captured.payload, valid);
+                ++rtn_count;
+            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+                EXPECT_EQ(captured.payload["level"], "error");
+                ++notify_count;
+            }
+        }
+        EXPECT_EQ(rtn_count, 1);
+        EXPECT_EQ(notify_count, 1);
+    }
+
+    // 配置文件仍是缺段自愈写回的四字段默认值
+    {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json data;
+        ifs >> data;
+        EXPECT_EQ(data["strategy_console"], valid);
+    }
+}
+
+TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigPersistFailureKeepsOldValue) {
+    create_shm_manager();
+    auto producer = create_writer("console_persist_fail_producer");
+
+    const nlohmann::json updated = {{"max_rows_per_strategy", 2},
+                                    {"max_age_days", 3},
+                                    {"max_total_rows", 100},
+                                    {"cleanup_interval_sec", 120}};
+    shm::Reader reader = create_reader("persist_fail_reader");
+    std::string before;
+    {
+        std::ifstream ifs(cfg_path_, std::ios::binary);
+        before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    bool keeps_original = false;
+    {
+        dztrader::test::UnreadableFileGuard guard(cfg_path_);
+        ASSERT_TRUE(guard.active());
+        keeps_original = guard.keeps_original_file();
+        write_set_console_config(producer, updated);
+        mgr_->drain_event_channel();
+        const auto frames = collect_console_frames(reader);
+        int rtn_count = 0;
+        int notify_count = 0;
+        for (const auto& captured : frames) {
+            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+                EXPECT_EQ(captured.payload, kDefaultConsoleJson);
+                ++rtn_count;
+            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+                EXPECT_EQ(captured.payload["level"], "error");
+                ++notify_count;
+            }
+        }
+        EXPECT_EQ(rtn_count, 1);
+        EXPECT_EQ(notify_count, 1);
+    }
+    if (keeps_original) {
+        std::ifstream ifs(cfg_path_, std::ios::binary);
+        const std::string after{std::istreambuf_iterator<char>(ifs),
+                                std::istreambuf_iterator<char>()};
+        EXPECT_EQ(after, before);
+    }
+    // 内存生效值仍是旧值：快照推送回默认值（而非被拒绝的 updated）
+    shm::Reader snapshot_reader = create_reader("persist_fail_snapshot_reader");
+    mgr_->report_full_snapshot();
+    const auto snapshot_rtns =
+        collect_no_instance_json_frames(snapshot_reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(snapshot_rtns.size(), 1u);
+    EXPECT_EQ(snapshot_rtns[0], kDefaultConsoleJson);
+}
+
+TEST_F(StrategyIoPipelineTest, FullSnapshotPushesStrategyConsoleConfigOncePerCall) {
+    create_shm_manager();
+    auto producer = create_writer("snapshot_console_producer");
+
+    // 启动初始化完成路径（main 调 report_full_snapshot）恰好一条
+    {
+        shm::Reader reader = create_reader("snapshot_startup_reader");
+        mgr_->report_full_snapshot();
+        const auto rtns =
+            collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+        ASSERT_EQ(rtns.size(), 1u);
+        EXPECT_EQ(rtns[0], kDefaultConsoleJson);
+    }
+
+    // QUERY_FULL_SNAPSHOT 帧路径恰好一条
+    {
+        shm::Reader reader = create_reader("snapshot_query_reader");
+        ASSERT_TRUE(platform::write_ext_raw(producer, DZ_FRAME_QUERY_FULL_SNAPSHOT));
+        mgr_->drain_event_channel();
+        const auto rtns =
+            collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+        ASSERT_EQ(rtns.size(), 1u);
+        EXPECT_EQ(rtns[0], kDefaultConsoleJson);
+    }
+}
+
+TEST_F(StrategyIoPipelineTest, ReleaseAllCancelsCleanupTimerAndStopsWriter) {
+    writer_ = std::make_unique<StrategyIoWriter>(db_path_);
+    create_shm_manager();
+    boost::asio::io_context ioc;
+    mgr_->start_strategy_cleanup(ioc);
+    EXPECT_TRUE(mgr_->strategy_cleanup_timer_active());
+    // 进入排空前投递一条清理请求，释放流程必须先 flush、取消定时器、再停写线程；
+    // 停机后写线程已停止（writer 的 flush_and_stop 幂等返回 true），不再执行新清理。
+    EXPECT_TRUE(mgr_->run_strategy_cleanup_once());
+    mgr_->release_all();
+    EXPECT_FALSE(mgr_->strategy_cleanup_timer_active());  // 停机先 cancel 清理定时器
+    EXPECT_TRUE(writer_->flush_and_stop(5000ms));
+    EXPECT_TRUE(writer_->stopped());  // 停写线程/关闭策略库已完成
+    const std::uint64_t runs_before = writer_->cleanup_run_count();
+    writer_->request_cleanup(platform::StrategyConsoleConfig{.max_age_days = 1});
+    EXPECT_EQ(writer_->cleanup_run_count(), runs_before);  // 停机后维护命令不再执行
+    EXPECT_NO_THROW(ioc.poll());
+    mgr_.reset();
 }
 
 }  // namespace

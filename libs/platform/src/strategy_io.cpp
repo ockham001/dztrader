@@ -9,15 +9,19 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace dztrader::platform {
 
@@ -293,6 +297,393 @@ std::string column_text_bytes(sqlite3_stmt* stmt, int column) {
 
 bool is_continuation(unsigned char byte) { return (byte & 0xC0) == 0x80; }
 
+// ===== 清理维护辅助（不抛异常；错误写入 error 字符串）=====
+
+using BindDeleteFn = std::function<bool(sqlite3_stmt*, std::string&)>;
+
+/// 执行无结果 SQL，失败时把 sqlite 错误写入 error（不抛异常）。
+bool exec_quiet(sqlite3* db, const char* sql, std::string& error) {
+    char* message = nullptr;
+    if (sqlite3_exec(db, sql, nullptr, nullptr, &message) != SQLITE_OK) {
+        error = message != nullptr ? message : sqlite3_errmsg(db);
+        sqlite3_free(message);
+        return false;
+    }
+    return true;
+}
+
+/// 尽力回滚（不覆盖原始错误）。
+void rollback_quiet(sqlite3* db) {
+    char* message = nullptr;
+    (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, &message);
+    sqlite3_free(message);
+}
+
+/// 读取单值 PRAGMA 整数（如 freelist_count / page_count / busy_timeout）。
+bool query_pragma_int(sqlite3* db, const char* sql, int64_t& value, std::string& error) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        error = sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    const int step_rc = sqlite3_step(stmt);
+    if (step_rc != SQLITE_ROW) {
+        error = sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    value = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return true;
+}
+
+/// 单批删除：BEGIN IMMEDIATE → DELETE → COMMIT（失败 ROLLBACK）。
+/// 成功时 deleted 为实际删除行数；返回 false 时 error 非空。
+bool delete_batch_in_transaction(
+    sqlite3* db, const char* sql, const BindDeleteFn& bind, int64_t& deleted, std::string& error) {
+    if (!exec_quiet(db, "BEGIN IMMEDIATE", error)) {
+        return false;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        error = sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        rollback_quiet(db);
+        return false;
+    }
+    std::string bind_error;
+    if (!bind(stmt, bind_error)) {
+        error = bind_error.empty() ? sqlite3_errmsg(db) : bind_error;
+        sqlite3_finalize(stmt);
+        rollback_quiet(db);
+        return false;
+    }
+    const int step_rc = sqlite3_step(stmt);
+    if (step_rc != SQLITE_DONE) {
+        error = sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        rollback_quiet(db);
+        return false;
+    }
+    sqlite3_finalize(stmt);
+    const int changes = sqlite3_changes(db);
+    if (!exec_quiet(db, "COMMIT", error)) {
+        rollback_quiet(db);
+        return false;
+    }
+    deleted = changes > 0 ? static_cast<int64_t>(changes) : 0;
+    return true;
+}
+
+struct BusyTimeoutGuard {
+    sqlite3* db = nullptr;
+    int previous_ms = 0;
+    bool active = false;
+
+    ~BusyTimeoutGuard() {
+        if (active && db != nullptr) {
+            sqlite3_busy_timeout(db, previous_ms);
+        }
+    }
+};
+
+StrategyIoCleanupStats cleanup_strategy_io_impl(sqlite3* db,
+                                                const StrategyConsoleConfig& config,
+                                                int64_t now_ms,
+                                                const StrategyIoCleanupOptions& options) {
+    StrategyIoCleanupStats stats;
+    const int batch_size =
+        options.batch_size > 0 ? options.batch_size : kStrategyIoCleanupBatchSize;
+
+    auto abort_requested = [&options]() {
+        if (!options.should_abort) {
+            return false;
+        }
+        try {
+            return options.should_abort();
+        } catch (...) {
+            return true;
+        }
+    };
+    auto set_error = [&stats](const std::string& message) {
+        if (stats.error.empty()) {
+            stats.error = message;
+        }
+    };
+
+    // 1. 按 ts 删超龄行（idx_strategy_io_ts）。
+    const int64_t age_cutoff = now_ms - static_cast<int64_t>(config.max_age_days) * 86400000LL;
+    for (;;) {
+        if (abort_requested()) {
+            stats.aborted = true;
+            return stats;
+        }
+        int64_t deleted = 0;
+        std::string error;
+        const bool ok = delete_batch_in_transaction(
+            db, kStrategyIoDeleteAgedSql,
+            [age_cutoff, batch_size](sqlite3_stmt* stmt, std::string& bind_error) {
+                if (sqlite3_bind_int64(stmt, 1, age_cutoff) != SQLITE_OK ||
+                    sqlite3_bind_int(stmt, 2, batch_size) != SQLITE_OK) {
+                    bind_error = sqlite3_errmsg(sqlite3_db_handle(stmt));
+                    return false;
+                }
+                return true;
+            },
+            deleted, error);
+        if (!ok) {
+            set_error(error);
+            return stats;
+        }
+        stats.deleted_age += deleted;
+        if (deleted < batch_size) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+
+    // 2. 每策略超 max_rows_per_strategy 删最旧（idx_strategy_io_sid_id）。
+    std::vector<std::string> over_strategies;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        constexpr char kOverStrategiesSql[] =
+            "SELECT strategy_id FROM strategy_io GROUP BY strategy_id "
+            "HAVING COUNT(*) > ? ORDER BY strategy_id";
+        if (sqlite3_prepare_v2(db, kOverStrategiesSql, -1, &stmt, nullptr) != SQLITE_OK) {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return stats;
+        }
+        if (sqlite3_bind_int(stmt, 1, config.max_rows_per_strategy) != SQLITE_OK) {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return stats;
+        }
+        int step_rc = SQLITE_ROW;
+        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            over_strategies.push_back(column_text_bytes(stmt, 0));
+        }
+        if (step_rc != SQLITE_DONE) {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return stats;
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    for (const std::string& strategy_id : over_strategies) {
+        int64_t count = 0;
+        {
+            sqlite3_stmt* stmt = nullptr;
+            constexpr char kCountByStrategySql[] =
+                "SELECT COUNT(*) FROM strategy_io WHERE strategy_id = ?";
+            if (sqlite3_prepare_v2(db, kCountByStrategySql, -1, &stmt, nullptr) != SQLITE_OK) {
+                set_error(sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                return stats;
+            }
+            if (sqlite3_bind_text(stmt, 1, strategy_id.data(), static_cast<int>(strategy_id.size()),
+                                  SQLITE_TRANSIENT) != SQLITE_OK) {
+                set_error(sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                return stats;
+            }
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                count = sqlite3_column_int64(stmt, 0);
+            } else {
+                set_error(sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                return stats;
+            }
+            sqlite3_finalize(stmt);
+        }
+        if (count <= config.max_rows_per_strategy) {
+            continue;
+        }
+        int64_t remaining = count - config.max_rows_per_strategy;
+        while (remaining > 0) {
+            if (abort_requested()) {
+                stats.aborted = true;
+                return stats;
+            }
+            const int limit = static_cast<int>(std::min<int64_t>(batch_size, remaining));
+            int64_t deleted = 0;
+            std::string error;
+            const bool ok = delete_batch_in_transaction(
+                db, kStrategyIoDeleteStrategyOverflowSql,
+                [&strategy_id, limit](sqlite3_stmt* stmt, std::string& bind_error) {
+                    if (sqlite3_bind_text(stmt, 1, strategy_id.data(),
+                                          static_cast<int>(strategy_id.size()),
+                                          SQLITE_TRANSIENT) != SQLITE_OK ||
+                        sqlite3_bind_int(stmt, 2, limit) != SQLITE_OK) {
+                        bind_error = sqlite3_errmsg(sqlite3_db_handle(stmt));
+                        return false;
+                    }
+                    return true;
+                },
+                deleted, error);
+            if (!ok) {
+                set_error(error);
+                return stats;
+            }
+            stats.deleted_per_strategy += deleted;
+            remaining -= deleted;
+            if (deleted < limit) {
+                break;
+            }
+            if (remaining > 0) {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    // 3. 总量超 max_total_rows 删最旧（idx_strategy_io_ts，按 ts,id 升序）。
+    int64_t total_count = 0;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM strategy_io", -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return stats;
+        }
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            total_count = sqlite3_column_int64(stmt, 0);
+        } else {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return stats;
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (total_count > config.max_total_rows) {
+        int64_t remaining = total_count - config.max_total_rows;
+        while (remaining > 0) {
+            if (abort_requested()) {
+                stats.aborted = true;
+                return stats;
+            }
+            const int limit = static_cast<int>(std::min<int64_t>(batch_size, remaining));
+            int64_t deleted = 0;
+            std::string error;
+            const bool ok = delete_batch_in_transaction(
+                db, kStrategyIoDeleteTotalOverflowSql,
+                [limit](sqlite3_stmt* stmt, std::string& bind_error) {
+                    if (sqlite3_bind_int(stmt, 1, limit) != SQLITE_OK) {
+                        bind_error = sqlite3_errmsg(sqlite3_db_handle(stmt));
+                        return false;
+                    }
+                    return true;
+                },
+                deleted, error);
+            if (!ok) {
+                set_error(error);
+                return stats;
+            }
+            stats.deleted_total += deleted;
+            remaining -= deleted;
+            if (deleted < limit) {
+                break;
+            }
+            if (remaining > 0) {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    // 4. 维护：freelist 占比高时尽力 VACUUM（捕获 BUSY/LOCKED、临时降低 busy_timeout），
+    //    随后 best-effort wal_checkpoint(TRUNCATE)，最后恢复 busy_timeout。
+    bool should_vacuum = false;
+    {
+        std::string pragma_error;
+        int64_t freelist = 0;
+        int64_t page_count = 0;
+        if (!query_pragma_int(db, "PRAGMA freelist_count", freelist, pragma_error) ||
+            !query_pragma_int(db, "PRAGMA page_count", page_count, pragma_error)) {
+            set_error(pragma_error);
+        } else if (freelist > 0 && page_count > 0 &&
+                   freelist * 100 >= page_count * kStrategyVacuumFreelistPercent) {
+            should_vacuum = true;
+        }
+    }
+
+    BusyTimeoutGuard timeout_guard;
+    {
+        std::string timeout_error;
+        int64_t previous_timeout = kStrategyWriteBusyTimeoutMs;
+        if (query_pragma_int(db, "PRAGMA busy_timeout", previous_timeout, timeout_error)) {
+            timeout_guard.db = db;
+            timeout_guard.previous_ms = static_cast<int>(previous_timeout);
+            timeout_guard.active = true;
+        } else {
+            timeout_guard.db = db;
+            timeout_guard.previous_ms = kStrategyWriteBusyTimeoutMs;
+            timeout_guard.active = true;
+        }
+        if (sqlite3_busy_timeout(db, kStrategyMaintenanceBusyTimeoutMs) != SQLITE_OK) {
+            set_error(sqlite3_errmsg(db));
+        }
+
+        if (should_vacuum) {
+            if (options.before_vacuum) {
+                try {
+                    options.before_vacuum();
+                } catch (...) {
+                    // 测试接缝回调异常不影响清理结果
+                }
+            }
+            stats.vacuum_attempted = true;
+            char* message = nullptr;
+            const int rc = sqlite3_exec(db, "VACUUM", nullptr, nullptr, &message);
+            if (rc == SQLITE_OK) {
+                stats.vacuum_performed = true;
+            } else {
+                const int code = db != nullptr ? sqlite3_extended_errcode(db) : rc;
+                const int primary = primary_code(code);
+                if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) {
+                    stats.vacuum_busy = true;
+                } else {
+                    set_error(std::format("vacuum failed | code={} error=\"{}\"", code,
+                                          message != nullptr ? message : sqlite3_errmsg(db)));
+                }
+            }
+            sqlite3_free(message);
+        }
+
+        stats.checkpoint_attempted = true;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "PRAGMA wal_checkpoint(TRUNCATE)", -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+            set_error(sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+        } else {
+            const int step_rc = sqlite3_step(stmt);
+            if (step_rc == SQLITE_ROW) {
+                if (sqlite3_column_int(stmt, 0) == 0) {
+                    stats.checkpoint_performed = true;
+                } else {
+                    stats.checkpoint_busy = true;
+                }
+            } else if (step_rc == SQLITE_DONE) {
+                stats.checkpoint_performed = true;
+            } else {
+                const int code = sqlite3_extended_errcode(db);
+                const int primary = primary_code(code);
+                if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) {
+                    stats.checkpoint_busy = true;
+                } else {
+                    set_error(std::format("wal checkpoint failed | code={} error=\"{}\"", code,
+                                          sqlite3_errmsg(db)));
+                }
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    return stats;
+}
+
 }  // namespace
 
 std::string quarantine_strategy_db(const std::filesystem::path& path) {
@@ -449,6 +840,28 @@ const char* strategy_io_reason_text(StrategyIoAvailability availability) {
             return "query_failed";
     }
     return nullptr;
+}
+
+StrategyIoCleanupStats cleanup_strategy_io(sqlite3* db,
+                                           const StrategyConsoleConfig& config,
+                                           int64_t now_ms,
+                                           const StrategyIoCleanupOptions& options) {
+    if (db == nullptr) {
+        StrategyIoCleanupStats stats;
+        stats.error = "strategy db handle is null";
+        return stats;
+    }
+    try {
+        return cleanup_strategy_io_impl(db, config, now_ms, options);
+    } catch (const std::exception& e) {
+        StrategyIoCleanupStats stats;
+        stats.error = e.what();
+        return stats;
+    } catch (...) {
+        StrategyIoCleanupStats stats;
+        stats.error = "unknown exception";
+        return stats;
+    }
 }
 
 StrategyIoQueryResult query_strategy_io(const std::filesystem::path& path,

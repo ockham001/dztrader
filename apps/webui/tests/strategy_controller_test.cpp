@@ -40,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <regex>
 #include <stdexcept>
@@ -2507,6 +2508,154 @@ TEST_F(StrategyControllerTest, ConsoleIoBusyDegradesBusy) {
     ASSERT_EQ(sqlite3_exec(blocker, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
     sqlite3_close(blocker);
     expect_console_io_degraded(resp, "busy");
+}
+
+// ============================================================================
+// GET/PUT /api/strategy-console/config（契约 rest §2.14，issue #1011）
+// ============================================================================
+
+namespace {
+
+nlohmann::json console_config_payload() {
+    return nlohmann::json{{"max_rows_per_strategy", 5000},
+                          {"max_age_days", 30},
+                          {"max_total_rows", 100000},
+                          {"cleanup_interval_sec", 3600}};
+}
+
+}  // namespace
+
+TEST_F(StrategyControllerTest, GetConsoleConfigAuthenticatedUsersReadMirror) {
+    const auto payload = console_config_payload();
+    process_mirror_->update_console_config(payload);
+
+    // 任意已认证用户可读（非 admin 不要求 admin；JWT 认证由 advice 处理）
+    auto user_resp = invoke(&StrategyCtrl::get_console_config, user_req());
+    ASSERT_NE(user_resp.get(), nullptr);
+    EXPECT_EQ(user_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(user_resp), payload);
+
+    auto admin_resp = invoke(&StrategyCtrl::get_console_config, admin_req());
+    EXPECT_EQ(admin_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(admin_resp), payload);
+
+    // handler 不做角色/属性判断（认证由 JWT advice 处理，与 list 同口径）
+    auto no_attr = invoke(&StrategyCtrl::get_console_config, drogon::HttpRequest::newHttpRequest());
+    EXPECT_EQ(no_attr->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(no_attr), payload);
+}
+
+TEST_F(StrategyControllerTest, GetConsoleConfigMirrorNotReadyReturns503WithoutCode) {
+    expect_no_code(invoke(&StrategyCtrl::get_console_config, user_req()),
+                   drogon::k503ServiceUnavailable, "strategy console config not available");
+
+    // 非对象镜像内容同样按未就绪处理（防御性：不把脏数据当四字段对象返回）
+    mirror_store_->update("dztraderd", "strategy_console_config", nlohmann::json::array({1, 2}));
+    expect_no_code(invoke(&StrategyCtrl::get_console_config, admin_req()),
+                   drogon::k503ServiceUnavailable, "strategy console config not available");
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigNonAdminReturns403BeforeBodyAndNoFrame) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+
+    // 非 admin 先于 body 解析：非法 JSON 与合法 body 都回 403 admin_required
+    expect_code(invoke(&StrategyCtrl::put_console_config, user_req("{bad")), drogon::k403Forbidden,
+                "admin required", "admin_required");
+    expect_code(
+        invoke(&StrategyCtrl::put_console_config, user_req(console_config_payload().dump())),
+        drogon::k403Forbidden, "admin required", "admin_required");
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigInvalidJsonAndNonObjectReturn400) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+
+    expect_code(invoke(&StrategyCtrl::put_console_config, admin_req("{not json")),
+                drogon::k400BadRequest, "invalid json", "invalid_json");
+    for (const char* raw : {"[1, 2]", "\"text\"", "42", "null", "true"}) {
+        expect_code(invoke(&StrategyCtrl::put_console_config, admin_req(raw)),
+                    drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigInvalidFieldsReturn400InvalidConsoleConfig) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const auto base = console_config_payload();
+    const std::vector<const char*> fields = {"max_rows_per_strategy", "max_age_days",
+                                             "max_total_rows", "cleanup_interval_sec"};
+
+    std::vector<nlohmann::json> bad_bodies;
+    for (const char* key : fields) {
+        auto missing = base;
+        missing.erase(key);
+        bad_bodies.push_back(std::move(missing));
+        for (const nlohmann::json& bad_value :
+             {nlohmann::json(0), nlohmann::json(-1), nlohmann::json("5000"), nlohmann::json(5000.5),
+              nlohmann::json(true), nlohmann::json(false), nlohmann::json(nullptr),
+              nlohmann::json(static_cast<int64_t>(std::numeric_limits<int>::max()) + 1),
+              nlohmann::json(std::numeric_limits<int64_t>::max())}) {
+            auto bad = base;
+            bad[key] = bad_value;
+            bad_bodies.push_back(std::move(bad));
+        }
+    }
+
+    for (const auto& body : bad_bodies) {
+        expect_code(invoke(&StrategyCtrl::put_console_config, admin_req(body.dump())),
+                    drogon::k400BadRequest, "invalid console config", "invalid_console_config");
+    }
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigSuccessWritesFrameAndReturnsOk) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    // 边界值：dzweb 不钳制 cleanup_interval_sec（由 master 钳为 60 后生效）
+    const nlohmann::json payload = {{"max_rows_per_strategy", 1},
+                                    {"max_age_days", 2},
+                                    {"max_total_rows", 3},
+                                    {"cleanup_interval_sec", 5}};
+    auto resp = invoke(&StrategyCtrl::put_console_config, admin_req(payload.dump()));
+    ASSERT_NE(resp.get(), nullptr);
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    auto cap = shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_TRUE(cap.found) << "PUT must write SET_STRATEGY_CONSOLE_CONFIG";
+    EXPECT_EQ(cap.payload, payload);  // 四字段精确
+    EXPECT_EQ(cap.payload.size(), 4u);
+    EXPECT_FALSE(cap.payload.contains("instance_id"));
+
+    // 额外字段不进入帧 payload（全量四字段对象发出）
+    auto with_extra = payload;
+    with_extra["unknown"] = 99;
+    auto resp2 = invoke(&StrategyCtrl::put_console_config, admin_req(with_extra.dump()));
+    ASSERT_EQ(resp2->getStatusCode(), drogon::k200OK);
+    auto cap2 = shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_TRUE(cap2.found);
+    EXPECT_EQ(cap2.payload, payload);
+    EXPECT_EQ(cap2.payload.size(), 4u);
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigWriterNotReadyReturns503WithoutCode) {
+    // 未注入就绪 writer → 503（无 code），不写帧
+    expect_no_code(
+        invoke(&StrategyCtrl::put_console_config, admin_req(console_config_payload().dump())),
+        drogon::k503ServiceUnavailable, "shm writer not available");
+}
+
+TEST_F(StrategyControllerTest, PutConsoleConfigWriteFailureReturns503WithoutCode) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    ASSERT_TRUE(shm.block_next_write_page().has_value());
+    expect_no_code(
+        invoke(&StrategyCtrl::put_console_config, admin_req(console_config_payload().dump())),
+        drogon::k503ServiceUnavailable, "shm write failed");
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
 }
 
 }  // namespace

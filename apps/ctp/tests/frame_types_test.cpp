@@ -108,3 +108,15 @@ TEST(FrameTypes, StrategyRegisterClusterIsContiguousInSystemSegment) {
     EXPECT_EQ(DZ_FRAME_REQUEST_STRATEGY_REGISTER, DZ_FRAME_QUERY_SYSMON_CLOCK + 1);
     EXPECT_EQ(DZ_FRAME_RTN_STRATEGY_REGISTER, DZ_FRAME_REQUEST_STRATEGY_REGISTER + 1);
 }
+
+// ── 策略控制台配置帧: UI 帧段内连续分配（契约 process；总则 §3 段内追加规则） ──
+
+TEST(FrameTypes, StrategyConsoleConfigClusterIsContiguousInUiSegment) {
+    constexpr DzFrameType kUiSegmentBegin = 32;
+    constexpr DzFrameType kUiSegmentEnd = 63;
+    EXPECT_GE(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, kUiSegmentBegin);
+    EXPECT_LE(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, kUiSegmentEnd);
+    // #1011：段尾追加 SET/RTN 策略控制台配置帧（请求 → 响应连号），禁止插空档。
+    EXPECT_EQ(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_OUTPUT_UI + 1);
+    EXPECT_EQ(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG + 1);
+}

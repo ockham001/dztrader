@@ -16,10 +16,13 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct sqlite3;
 
 namespace dztrader::platform {
 
@@ -36,6 +39,105 @@ inline constexpr int kStrategyReadBusyTimeoutMs = 200;
 /// 策略 I/O 写端批量 INSERT 的唯一 SQL 文本（列清单与占位符；master 写线程共用）。
 inline constexpr char kStrategyIoInsertSql[] =
     "INSERT INTO strategy_io (strategy_id, direction, ts, content) VALUES (?, ?, ?, ?)";
+
+/// 清理间隔下限（秒）：`cleanup_interval_sec` 校验 >0，低于此值时钳为此值后生效并持久化
+/// （契约 process「strategy_console 配置段」/ ADR 0090 决策 5）。
+inline constexpr int kMinCleanupIntervalSec = 60;
+
+/// 策略控制台保留配置（`dztraderd.json` 的 `strategy_console` 段；契约 process
+/// 「strategy_console 配置段」/ ADR 0090 决策 5）。四字段均为正整数且全量出现。
+struct StrategyConsoleConfig {
+    /// 每策略最多保留的行数（默认）。
+    static constexpr int kDefaultMaxRowsPerStrategy = 5000;
+    /// 最长保留天数（默认）。
+    static constexpr int kDefaultMaxAgeDays = 30;
+    /// 全部策略合计最多保留的行数（默认）。
+    static constexpr int kDefaultMaxTotalRows = 100000;
+    /// 后台清理维护任务触发间隔秒数（默认）。
+    static constexpr int kDefaultCleanupIntervalSec = 3600;
+    /// 清理间隔下限（与命名空间常量同源）。
+    static constexpr int kMinCleanupIntervalSec = dztrader::platform::kMinCleanupIntervalSec;
+
+    int max_rows_per_strategy = kDefaultMaxRowsPerStrategy;
+    int max_age_days = kDefaultMaxAgeDays;
+    int max_total_rows = kDefaultMaxTotalRows;
+    int cleanup_interval_sec = kDefaultCleanupIntervalSec;
+
+    bool operator==(const StrategyConsoleConfig&) const = default;
+};
+
+/// 清理每批最多删除行数与单批事务上限（每批 `LIMIT` 件、短事务、批间让出）。
+inline constexpr int kStrategyIoCleanupBatchSize = 256;
+/// 清理后触发 VACUUM 的 freelist 页占比阈值（百分比，`freelist_count * 100 >= page_count * 25`）。
+inline constexpr int kStrategyVacuumFreelistPercent = 25;
+/// VACUUM / wal_checkpoint 前临时降低的 busy_timeout（毫秒），避免维护任务长时间阻塞只读，
+/// 完成后恢复原值。
+inline constexpr int kStrategyMaintenanceBusyTimeoutMs = 200;
+
+/// 清理 SQL 单源（平台测试以 `EXPLAIN QUERY PLAN` 断言索引命中）：
+/// - 超龄：`WHERE ts <?` 走 `idx_strategy_io_ts`；
+/// - 每策略超限：`WHERE strategy_id=? ORDER BY id ASC` 走 `idx_strategy_io_sid_id`；
+/// - 总量超限：`ORDER BY ts, id` 走 `idx_strategy_io_ts`。
+/// 三条 SQL 都只操作 `strategy_io` 表，不触碰其它表 / 未来备份表。
+inline constexpr char kStrategyIoDeleteAgedSql[] =
+    "DELETE FROM strategy_io WHERE id IN "
+    "(SELECT id FROM strategy_io WHERE ts < ? ORDER BY ts LIMIT ?)";
+inline constexpr char kStrategyIoDeleteStrategyOverflowSql[] =
+    "DELETE FROM strategy_io WHERE id IN "
+    "(SELECT id FROM strategy_io WHERE strategy_id = ? ORDER BY id ASC LIMIT ?)";
+inline constexpr char kStrategyIoDeleteTotalOverflowSql[] =
+    "DELETE FROM strategy_io WHERE id IN "
+    "(SELECT id FROM strategy_io ORDER BY ts ASC, id ASC LIMIT ?)";
+
+/// 清理中止回调：返回 true 时在批间提前结束（停机 / 超时）。
+using StrategyIoCleanupAbortFn = std::function<bool()>;
+
+/// 清理维护选项（写线程注入中止回调；测试可注入相位接缝验证 BUSY 捕获）。
+struct StrategyIoCleanupOptions {
+    int batch_size = kStrategyIoCleanupBatchSize;
+    StrategyIoCleanupAbortFn should_abort;
+    /// 测试接缝：VACUUM 执行前调用（可在回调内持有写锁验证 BUSY 被捕获且不抛异常）。
+    std::function<void()> before_vacuum;
+};
+
+/// 一轮清理统计（可观测：各阶段删除数、VACUUM / checkpoint 结果、中止与首条错误）。
+struct StrategyIoCleanupStats {
+    int64_t deleted_age = 0;            ///< 按 ts 删超龄行数
+    int64_t deleted_per_strategy = 0;   ///< 每策略超 max_rows_per_strategy 删除行数
+    int64_t deleted_total = 0;          ///< 总量超 max_total_rows 删除行数
+    bool aborted = false;               ///< 中止回调要求提前结束
+    bool vacuum_attempted = false;      ///< 满足 freelist 占比条件并尝试过 VACUUM
+    bool vacuum_performed = false;      ///< VACUUM 成功
+    bool vacuum_busy = false;           ///< VACUUM 因 BUSY/LOCKED 放弃（尽力而为，不记为错误）
+    bool checkpoint_attempted = false;  ///< 执行过 PRAGMA wal_checkpoint(TRUNCATE)
+    bool checkpoint_performed = false;  ///< checkpoint 完整完成（busy=0）
+    bool checkpoint_busy = false;       ///< checkpoint 部分完成 / BUSY
+    std::string error;                  ///< 首条错误（空 = 无错误；不抛异常）
+};
+
+/// 对已打开的写连接执行一轮策略 I/O 清理（不抛异常，失败记入 `stats.error`）。
+///
+/// 执行顺序（契约 strategy「策略 I/O 持久化与订阅」/ ADR 0090 决策 5）：
+/// 1. 按 `ts` 删超龄行（`ts < now_ms - max_age_days * 86400000`）；
+/// 2. 每策略超 `max_rows_per_strategy` 删最旧（按 `id` 升序，利用 `idx_strategy_io_sid_id`）；
+/// 3. 总量超 `max_total_rows` 删最旧（按 `ts, id` 升序，利用 `idx_strategy_io_ts`）。
+/// 每批最多 `options.batch_size` 行、每批一个短事务（`BEGIN IMMEDIATE`…`COMMIT/ROLLBACK`）、
+/// 批间 `std::this_thread::yield()` 并检查 `options.should_abort` 可提前结束。
+/// 清理只删 `strategy_io` 表。
+///
+/// 清理完成后（未中止）：先在维护阶段把 busy_timeout 临时降为
+/// kStrategyMaintenanceBusyTimeoutMs（200ms，结束后恢复）；`freelist_count > 0` 且占比
+/// >= 25% 时尽力 `VACUUM`（BUSY/LOCKED 记 `vacuum_busy`，不抛异常），随后执行
+/// `PRAGMA wal_checkpoint(TRUNCATE)`（best-effort）。
+///
+/// @param db 已打开的 SQLite 写连接（由调用方保证线程归属与连接有效）
+/// @param config 生效的保留配置
+/// @param now_ms 当前 UTC epoch 毫秒（超龄阈值基准）
+/// @param options 批次大小与中止/相位回调
+StrategyIoCleanupStats cleanup_strategy_io(sqlite3* db,
+                                           const StrategyConsoleConfig& config,
+                                           int64_t now_ms,
+                                           const StrategyIoCleanupOptions& options = {});
 
 /// 策略库建库/重建结果（master 记录 INFO / ERROR 日志用）。
 struct StrategyDbInitReport {

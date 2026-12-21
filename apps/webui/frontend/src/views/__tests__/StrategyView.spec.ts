@@ -30,6 +30,8 @@ vi.mock('@/api/strategies', () => ({
     saveConfig: vi.fn(),
     logs: vi.fn(),
     logContent: vi.fn(),
+    consoleConfig: vi.fn(),
+    updateConsoleConfig: vi.fn(),
   },
 }))
 
@@ -1024,6 +1026,62 @@ describe('StrategyView · 策略控制台入口（#1010，契约 rest §2.14：�
     expect(w.find('[data-test="strategy-console-btn"]').exists()).toBe(false)
     expect(w.findAll('button').map(b => b.text().trim())).not.toContain('控制台')
     expect(useStrategyConsole().targetStrategyId.value).toBeNull()
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 保留设置入口（#1011，契约 rest §2.14：登录可见只读 / 仅 admin 可改）', () => {
+  const CONFIG = {
+    max_rows_per_strategy: 5000,
+    max_age_days: 30,
+    max_total_rows: 100000,
+    cleanup_interval_sec: 3600,
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.consoleConfig).mockResolvedValue({ ...CONFIG })
+  })
+
+  it('普通用户可见「保留设置」入口，打开后只读展示四字段生效值、无编辑表单与保存按钮', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(false)
+
+    const btn = w.find('[data-test="strategy-console-settings-btn"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toBe('保留设置')
+    // 打开前不挂载设置内容
+    expect(w.find('[data-test="console-config-settings"]').exists()).toBe(false)
+
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(w.find('[data-test="console-config-settings"]').exists()).toBe(true)
+    expect(w.find('[data-test="console-config-readonly-note"]').exists()).toBe(true)
+    expect(w.find('[data-test="console-config-form"]').exists()).toBe(false)
+    expect(w.find('[data-test="console-config-save-btn"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="console-config-effective-value"]').map(v => v.text()))
+      .toEqual(['5000', '30', '100000', '3600'])
+    expect(strategiesApi.consoleConfig).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('管理员打开同一入口看到可编辑表单与保存按钮，四字段输入均存在', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+
+    const btn = w.find('[data-test="strategy-console-settings-btn"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(w.find('[data-test="console-config-form"]').exists()).toBe(true)
+    expect(w.find('[data-test="console-config-readonly-note"]').exists()).toBe(false)
+    expect(w.find('[data-test="console-config-save-btn"]').exists()).toBe(true)
+    for (const field of ['max_rows_per_strategy', 'max_age_days', 'max_total_rows', 'cleanup_interval_sec']) {
+      expect(w.find(`[data-test="console-config-input-${field}"]`).exists()).toBe(true)
+    }
     w.unmount()
   })
 })

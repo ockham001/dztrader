@@ -27,6 +27,7 @@
 #include "mirror_store.h"
 #include "process_mirror.h"
 #include "repository.h"
+#include "strategy_console_domain_service.h"
 #include "td_account_registry.h"
 #include "td_control_domain_service.h"
 
@@ -217,6 +218,50 @@ TEST_F(WsControllerTdRecentTest, RoutesTdConnectToControlService) {
     EXPECT_EQ((*error)["seq"].get<uint64_t>(), 7U);
     EXPECT_EQ((*error)["payload"]["message"].get<std::string>(), "account registry unavailable");
     EXPECT_FALSE(find_sent(*fake, "td_connect_ack").has_value());
+}
+
+TEST_F(WsControllerTdRecentTest, SnapshotIncludesStrategyConsoleConfigDomain) {
+    // 领域服务写入共享 mirror_ 的 dztraderd.strategy_console_config 域
+    ProcessMirror shared_pm(*mirror_);
+    StrategyConsoleDomainService domain(shared_pm, *controller_);
+    const nlohmann::json config = {{"max_rows_per_strategy", 5000},
+                                   {"max_age_days", 30},
+                                   {"max_total_rows", 100000},
+                                   {"cleanup_interval_sec", 3600}};
+    domain.on_rtn_strategy_console_config(config);
+
+    auto fake = std::make_shared<FakeConnection>();
+    controller_->handleNewConnection(authenticated_request(), fake);
+
+    const auto snapshot = find_sent(*fake, "snapshot");
+    ASSERT_TRUE(snapshot.has_value());
+    ASSERT_TRUE(snapshot->contains("data"));
+    const auto& data = (*snapshot)["data"];
+    ASSERT_TRUE(data.contains("dztraderd"));
+    ASSERT_TRUE(data["dztraderd"].contains("strategy_console_config"));
+    EXPECT_EQ(data["dztraderd"]["strategy_console_config"], config);
+    EXPECT_EQ(data["dztraderd"]["strategy_console_config"].size(), 4u);
+}
+
+TEST_F(WsControllerTdRecentTest, StrategyConsoleConfigBroadcastsToAllWithoutInstanceId) {
+    ProcessMirror shared_pm(*mirror_);
+    StrategyConsoleDomainService domain(shared_pm, *controller_);
+    const nlohmann::json config = {{"max_rows_per_strategy", 5000},
+                                   {"max_age_days", 30},
+                                   {"max_total_rows", 100000},
+                                   {"cleanup_interval_sec", 3600}};
+    auto fake = std::make_shared<FakeConnection>();
+    controller_->handleNewConnection(authenticated_request(), fake);
+    fake->sent.clear();  // 丢弃建连时的 snapshot 等
+
+    domain.on_rtn_strategy_console_config(config);
+
+    const auto msg = find_sent(*fake, "strategy_console_config");
+    ASSERT_TRUE(msg.has_value()) << "RTN must broadcast strategy_console_config";
+    EXPECT_FALSE(msg->contains("instance_id"));
+    EXPECT_TRUE(msg->contains("data"));
+    EXPECT_EQ((*msg)["data"], config);
+    EXPECT_EQ((*msg)["data"].size(), 4u);
 }
 
 TEST_F(WsControllerTdRecentTest, RoutesTdDisconnectToControlService) {

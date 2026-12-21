@@ -150,8 +150,5 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 
 本契约随策略帧实现演进；修改必须执行 general §11.3 变更 checklist。
 
-<!-- pending-symbol: strategy_console (#1011) -->
-<!-- pending-symbol: max_rows_per_strategy (#1011) -->
-<!-- pending-symbol: max_total_rows (#1011) -->
 <!-- pending-symbol: subscribe_strategy_output (#1012) -->
 <!-- pending-symbol: strategy_output (#1012) -->

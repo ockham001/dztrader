@@ -788,7 +788,9 @@ protected:
                  view.type() != DZ_FRAME_REQUEST_PROCESS_CONTROL &&
                  view.type() != DZ_FRAME_RTN_PROCESS_STATUS &&
                  view.type() != DZ_FRAME_SET_PROCESS_CONFIG &&
-                 view.type() != DZ_FRAME_RTN_PROCESS_CONFIG);
+                 view.type() != DZ_FRAME_RTN_PROCESS_CONFIG &&
+                 view.type() != DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG &&
+                 view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
             const auto* data = reinterpret_cast<const char*>(has_inst ? view.ext_inst_payload()
                                                                       : view.ext_payload());
             const auto size = has_inst ? view.ext_inst_payload_size() : view.ext_payload_size();
@@ -2428,6 +2430,104 @@ TEST_F(ShmManagerTest, QueryWithEmptyAccountGetsNoFallback) {
 
     // master 静默: 无任何 DZ_FRAME_ACCOUNT_STATUS 帧产出
     EXPECT_TRUE(collect_account_status_frames(reader).empty());
+}
+
+// ===== strategy_console 段启动加载 / 自愈 / RTN（#1011）=====
+
+TEST_F(ShmManagerTest, StrategyConsoleConfigMissingSectionSelfHealsAndSnapshotReports) {
+    ShmManager mgr(make_default_shm_global(), cfg_path_);
+
+    // 段缺失 → 默认值并原子写回四字段（保留其它 section）
+    nlohmann::json data;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> data;
+    }
+    ASSERT_TRUE(data.contains("strategy_console"));
+    ASSERT_TRUE(data["strategy_console"].is_object());
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 5000);
+    EXPECT_EQ(data["strategy_console"]["max_age_days"], 30);
+    EXPECT_EQ(data["strategy_console"]["max_total_rows"], 100000);
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 3600);
+    EXPECT_FALSE(data["strategy_console"].contains("flush_interval_ms"));
+    EXPECT_TRUE(data.contains("log"));
+    EXPECT_TRUE(data.contains("master"));
+    EXPECT_TRUE(data.contains("shm"));
+
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "console_start");
+    mgr.report_full_snapshot();
+    int count = 0;
+    nlohmann::json last;
+    while (const auto* frame = reader.next_frame()) {
+        shm::FrameView view(frame);
+        if (view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+            continue;
+        }
+        const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+        last = nlohmann::json::parse(payload, payload + view.ext_payload_size());
+        ++count;
+    }
+    EXPECT_EQ(count, 1);
+    EXPECT_EQ(last, (nlohmann::json{{"max_rows_per_strategy", 5000},
+                                    {"max_age_days", 30},
+                                    {"max_total_rows", 100000},
+                                    {"cleanup_interval_sec", 3600}}));
+}
+
+TEST_F(ShmManagerTest, StrategyConsoleConfigInvalidSectionSelfHealsDefaultsOnStartup) {
+    nlohmann::json cfg = {{"log", nlohmann::json::object()},
+                          {"master", nlohmann::json::object()},
+                          {"strategy_console",
+                           {{"max_rows_per_strategy", 0},
+                            {"max_age_days", 7},
+                            {"max_total_rows", "bad"},
+                            {"cleanup_interval_sec", -5}}},
+                          {"shm",
+                           {{"meta_file_size", 1 * 1024 * 1024},
+                            {"event",
+                             {{"page_size_mb", 1},
+                              {"preload_points", nlohmann::json::object()},
+                              {"check_interval_min", 5},
+                              {"check_pages", 1},
+                              {"check_bytes", 0}}}}}};
+    std::ofstream(cfg_path_) << cfg.dump(2);
+
+    ShmManager mgr(make_default_shm_global(), cfg_path_);
+
+    // 非法段 → WARN + 默认值生效并写回（自愈），不阻塞启动
+    nlohmann::json data;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> data;
+    }
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 5000);
+    EXPECT_EQ(data["strategy_console"]["max_age_days"], 30);
+    EXPECT_EQ(data["strategy_console"]["max_total_rows"], 100000);
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 3600);
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+
+    // 内存生效值也是默认值（快照 RTN 回全量默认值）
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "console_bad");
+    mgr.report_full_snapshot();
+    int count = 0;
+    nlohmann::json last;
+    while (const auto* frame = reader.next_frame()) {
+        shm::FrameView view(frame);
+        if (view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+            continue;
+        }
+        const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+        last = nlohmann::json::parse(payload, payload + view.ext_payload_size());
+        ++count;
+    }
+    EXPECT_EQ(count, 1);
+    EXPECT_EQ(last, (nlohmann::json{{"max_rows_per_strategy", 5000},
+                                    {"max_age_days", 30},
+                                    {"max_total_rows", 100000},
+                                    {"cleanup_interval_sec", 3600}}));
 }
 
 }  // namespace

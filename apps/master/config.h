@@ -8,6 +8,7 @@
 
 #include <dztrader/core/json_section.h>
 #include <dztrader/platform/process.h>
+#include <dztrader/platform/strategy_io.h>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -112,6 +113,33 @@ struct Config {
 /// 解析 dztraderd.json 并返回 Config。
 /// 文件不存在或 JSON 解析失败抛 std::runtime_error。
 Config parse_master_json(const std::filesystem::path& config_path);
+
+/// strategy_console 全量四字段配置解析结果（启动加载与 SET 帧共用同一校验器）。
+struct StrategyConsoleConfigParseResult {
+    bool ok = false;
+    platform::StrategyConsoleConfig config;
+    bool clamped = false;                    ///< cleanup_interval_sec 低于 60 被钳为 60
+    int requested_cleanup_interval_sec = 0;  ///< 钳制前请求值（仅 ok 且 clamped 时有意义）
+    std::string error;                       ///< ok=false 时的失败原因（小写英文）
+};
+
+/// 解析并校验 strategy_console 配置对象（四字段全量必填、均为正整数；
+/// cleanup_interval_sec 低于 kMinCleanupIntervalSec 时钳为 60）。
+/// 契约 process「strategy_console 配置段」与 DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG。
+StrategyConsoleConfigParseResult parse_strategy_console_config(const nlohmann::json& payload);
+
+/// 生效配置 → 全量四字段 JSON 对象（DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG payload）。
+nlohmann::json strategy_console_config_json(const platform::StrategyConsoleConfig& config);
+
+/// 原子持久化 strategy_console 段（只写四字段，保留其它 section；失败抛 std::runtime_error）。
+void save_strategy_console_config(const std::filesystem::path& config_path,
+                                  const platform::StrategyConsoleConfig& config);
+
+/// 启动期加载 strategy_console 段：段缺失 → 默认值并写回四字段；段存在但非法
+/// （缺字段/非整数/≤0）→ 记 WARN、以默认值生效并写回（自愈）；合法但需钳制或含多余字段
+/// → 以规范化四字段写回。写回失败只记 WARN，不阻塞启动。
+platform::StrategyConsoleConfig load_strategy_console_config(
+    const std::filesystem::path& config_path);
 
 /// 生成默认 dztraderd.json 配置文件。
 /// 文件已存在时不覆盖。失败抛 std::runtime_error。

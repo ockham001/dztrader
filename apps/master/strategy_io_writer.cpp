@@ -42,20 +42,7 @@ StrategyIoWriter::StrategyIoWriter(std::filesystem::path db_path,
     thread_ = std::thread([this]() { writer_loop(); });
 }
 
-StrategyIoWriter::~StrategyIoWriter() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        accepting_ = false;
-        stop_requested_ = true;
-        if (flush_failed_) {
-            abort_requested_ = true;
-        }
-    }
-    cv_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-}
+StrategyIoWriter::~StrategyIoWriter() { stop(); }
 
 void StrategyIoWriter::enqueue(platform::StrategyIoRecord record) {
     bool should_warn = false;
@@ -83,6 +70,17 @@ void StrategyIoWriter::enqueue(platform::StrategyIoRecord record) {
     if (should_warn) {
         log_drop_warning(dropped_total);
     }
+}
+
+void StrategyIoWriter::request_cleanup(const platform::StrategyConsoleConfig& config) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!accepting_ || flush_called_ || stop_called_) {
+            return;  // 已进入停机/排空：忽略维护命令
+        }
+        pending_cleanup_ = config;  // 单槽，最新配置覆盖
+    }
+    cv_.notify_all();
 }
 
 void StrategyIoWriter::log_drop_warning(std::uint64_t dropped_total) {
@@ -219,28 +217,93 @@ bool StrategyIoWriter::commit_batch(const std::vector<platform::StrategyIoRecord
     return true;
 }
 
+void StrategyIoWriter::run_cleanup(const platform::StrategyConsoleConfig& config) {
+    platform::StrategyIoCleanupStats stats;
+    try {
+        std::string error;
+        if (!ensure_db_open(error)) {
+            stats.error = error.empty() ? "strategy db open failed" : error;
+        } else {
+            platform::StrategyIoCleanupOptions options;
+            options.should_abort = [this]() {
+                return cleanup_abort_.load(std::memory_order_acquire);
+            };
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count();
+            stats = platform::cleanup_strategy_io(db_, config, now_ms, options);
+        }
+    } catch (const std::exception& e) {
+        stats.error = e.what();
+    } catch (...) {
+        stats.error = "unknown exception";
+    }
+    std::uint64_t run = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++cleanup_run_count_;
+        run = cleanup_run_count_;
+        last_cleanup_stats_ = stats;
+        cleanup_in_flight_ = false;
+    }
+    if (!stats.error.empty()) {
+        SPDLOG_ERROR(
+            "strategy io cleanup failed | run={} deleted_age={} deleted_per_strategy={} "
+            "deleted_total={} error=\"{}\"",
+            run, stats.deleted_age, stats.deleted_per_strategy, stats.deleted_total, stats.error);
+    } else {
+        SPDLOG_INFO(
+            "strategy io cleanup completed | run={} deleted_age={} deleted_per_strategy={} "
+            "deleted_total={} vacuum_attempted={} vacuum_performed={} vacuum_busy={} "
+            "checkpoint_performed={} checkpoint_busy={} aborted={}",
+            run, stats.deleted_age, stats.deleted_per_strategy, stats.deleted_total,
+            stats.vacuum_attempted, stats.vacuum_performed, stats.vacuum_busy,
+            stats.checkpoint_performed, stats.checkpoint_busy, stats.aborted);
+    }
+    cv_.notify_all();
+}
+
 void StrategyIoWriter::writer_loop() {
     for (;;) {
         std::vector<platform::StrategyIoRecord> batch;
+        std::optional<platform::StrategyConsoleConfig> cleanup_config;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock,
-                     [this]() { return !queue_.empty() || stop_requested_ || abort_requested_; });
+            cv_.wait(lock, [this]() {
+                return !queue_.empty() || pending_cleanup_.has_value() || stop_requested_ ||
+                       abort_requested_;
+            });
             if (abort_requested_) {
                 queue_.clear();
+                pending_cleanup_.reset();
                 break;
             }
-            if (queue_.empty()) {
-                // stop_requested_ 且队列已排空：正常退出
+            if (!queue_.empty()) {
+                // 写优先：先落已入队记录，再执行清理（避免清理先于先入队数据）
+                const std::size_t take = std::min(queue_.size(), batch_size_);
+                batch.reserve(take);
+                for (std::size_t index = 0; index < take; ++index) {
+                    batch.push_back(std::move(queue_.front()));
+                    queue_.pop_front();
+                }
+                batch_in_flight_ = true;
+            } else if (pending_cleanup_.has_value() && !stop_requested_) {
+                cleanup_config = pending_cleanup_;
+                pending_cleanup_.reset();
+                cleanup_abort_.store(false, std::memory_order_release);
+                cleanup_in_flight_ = true;
+            } else {
+                // stop_requested_ 且队列已排空 / 无待执行清理：正常退出
+                pending_cleanup_.reset();
                 break;
             }
-            const std::size_t take = std::min(queue_.size(), batch_size_);
-            batch.reserve(take);
-            for (std::size_t index = 0; index < take; ++index) {
-                batch.push_back(std::move(queue_.front()));
-                queue_.pop_front();
+        }
+
+        if (batch.empty()) {
+            if (cleanup_config.has_value()) {
+                run_cleanup(*cleanup_config);
             }
-            batch_in_flight_ = true;
+            continue;
         }
 
         std::string error;
@@ -278,43 +341,102 @@ void StrategyIoWriter::writer_loop() {
     cv_.notify_all();
 }
 
-bool StrategyIoWriter::flush_and_stop(std::chrono::milliseconds timeout) {
+bool StrategyIoWriter::flush(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (stop_called_) {
-        // 重复调用（幂等）：等待写线程退出后 join，返回首次调用的排空结果。
-        const bool done = exited_ || cv_.wait_for(lock, timeout, [this]() { return exited_; });
-        if (done && thread_.joinable()) {
-            lock.unlock();
-            thread_.join();
-        }
-        return !flush_failed_;
+    const auto drained_pred = [this]() {
+        return queue_.empty() && !batch_in_flight_ && !cleanup_in_flight_ &&
+               !pending_cleanup_.has_value();
+    };
+    if (flush_called_) {
+        const bool drained = drained_pred() || cv_.wait_for(lock, timeout, drained_pred);
+        return !flush_failed_ && drained;
     }
 
-    stop_called_ = true;
+    flush_called_ = true;
     accepting_ = false;
-    stop_requested_ = true;
+    cleanup_abort_.store(true, std::memory_order_release);
+    pending_cleanup_.reset();
     cv_.notify_all();
 
-    const bool drained =
-        cv_.wait_for(lock, timeout, [this]() { return queue_.empty() && !batch_in_flight_; });
+    const bool drained = drained_pred() || cv_.wait_for(lock, timeout, drained_pred);
     if (!drained) {
-        // 超时：让写线程中止剩余队列；在途提交结束后线程自行退出/关库（析构会 join）。
+        // 超时：让写线程中止剩余队列；在途提交结束后线程自行退出/关库（stop/析构 join）。
         abort_requested_ = true;
         flush_failed_ = true;
         queue_.clear();
+        pending_cleanup_.reset();
         cv_.notify_all();
-        if (exited_ && thread_.joinable()) {
+        return false;
+    }
+    return true;
+}
+
+void StrategyIoWriter::stop() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        accepting_ = false;
+        stop_requested_ = true;
+        stop_called_ = true;
+        cleanup_abort_.store(true, std::memory_order_release);
+        pending_cleanup_.reset();
+        if (flush_failed_) {
+            abort_requested_ = true;
+        }
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+bool StrategyIoWriter::flush_and_stop(std::chrono::milliseconds timeout) {
+    const bool drained = flush(timeout);
+    if (!drained) {
+        // 保留既有超时语义：本次调用不 join 在途提交（线程在提交结束后自行退出），
+        // 重复调用/析构再 join；同时请求写线程在清空队列后退出。
+        std::unique_lock<std::mutex> lock(mutex_);
+        stop_called_ = true;
+        stop_requested_ = true;
+        accepting_ = false;
+        cleanup_abort_.store(true, std::memory_order_release);
+        pending_cleanup_.reset();
+        if (flush_failed_) {
+            abort_requested_ = true;
+        }
+        const bool exited = exited_;
+        if (exited && thread_.joinable()) {
             lock.unlock();
             thread_.join();
         }
         return false;
     }
+    stop();
+    return !flush_failed_;
+}
 
-    lock.unlock();
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-    return true;
+std::uint64_t StrategyIoWriter::cleanup_run_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cleanup_run_count_;
+}
+
+platform::StrategyIoCleanupStats StrategyIoWriter::last_cleanup_stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_cleanup_stats_;
+}
+
+bool StrategyIoWriter::cleanup_in_flight() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cleanup_in_flight_;
+}
+
+bool StrategyIoWriter::flush_requested() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flush_called_ || stop_called_;
+}
+
+bool StrategyIoWriter::stopped() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stop_called_ && exited_;
 }
 
 std::uint64_t StrategyIoWriter::dropped_count() const {

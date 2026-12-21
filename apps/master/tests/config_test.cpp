@@ -1586,5 +1586,165 @@ TEST_F(ConfigTest, SaveJsonSectionCorruptJsonBacksUpAndStartsEmpty) {
     EXPECT_EQ(read_file_bytes(*backup), corrupt);
 }
 
+// ===== strategy_console 配置段（#1011）=====
+
+TEST_F(ConfigTest, StrategyConsoleConfigLoadsValidAndClampsInterval) {
+    write_json(R"({
+        "log": {"level": "debug"},
+        "strategy_console": {
+            "max_rows_per_strategy": 123,
+            "max_age_days": 7,
+            "max_total_rows": 4567,
+            "cleanup_interval_sec": 10
+        }
+    })");
+    const platform::StrategyConsoleConfig config = load_strategy_console_config(config_path_);
+    EXPECT_EQ(config.max_rows_per_strategy, 123);
+    EXPECT_EQ(config.max_age_days, 7);
+    EXPECT_EQ(config.max_total_rows, 4567);
+    EXPECT_EQ(config.cleanup_interval_sec, 60);  // 10 钳为 60 后生效
+
+    const auto data = read_json();
+    EXPECT_EQ(data["log"]["level"], "debug");
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 60);
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 123);
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+}
+
+TEST_F(ConfigTest, StrategyConsoleConfigMissingSectionSelfHealsDefaults) {
+    write_json(R"({
+        "log": {"level": "info"},
+        "master": {"single_stop_timeout_sec": 9}
+    })");
+    const platform::StrategyConsoleConfig config = load_strategy_console_config(config_path_);
+    EXPECT_EQ(config.max_rows_per_strategy, 5000);
+    EXPECT_EQ(config.max_age_days, 30);
+    EXPECT_EQ(config.max_total_rows, 100000);
+    EXPECT_EQ(config.cleanup_interval_sec, 3600);
+
+    const auto data = read_json();
+    ASSERT_TRUE(data.contains("strategy_console"));
+    ASSERT_TRUE(data["strategy_console"].is_object());
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 5000);
+    EXPECT_EQ(data["strategy_console"]["max_age_days"], 30);
+    EXPECT_EQ(data["strategy_console"]["max_total_rows"], 100000);
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 3600);
+    EXPECT_FALSE(data["strategy_console"].contains("flush_interval_ms"));
+    // 其它 section 保留
+    EXPECT_EQ(data["log"]["level"], "info");
+    EXPECT_EQ(data["master"]["single_stop_timeout_sec"], 9);
+}
+
+TEST_F(ConfigTest, StrategyConsoleConfigInvalidSectionSelfHealsDefaults) {
+    const std::vector<std::string> invalid_sections = {
+        R"({"max_rows_per_strategy": 100, "max_age_days": 7, "max_total_rows": 1000})",
+        R"({"max_rows_per_strategy": "100", "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 60})",
+        R"({"max_rows_per_strategy": 100.5, "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 60})",
+        R"({"max_rows_per_strategy": 0, "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 60})",
+        R"({"max_rows_per_strategy": 100, "max_age_days": -1, "max_total_rows": 1000, "cleanup_interval_sec": 60})",
+        R"({"max_rows_per_strategy": 100, "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 0})",
+        R"({"max_rows_per_strategy": true, "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 60})",
+        R"({"max_rows_per_strategy": 100, "max_age_days": 7, "max_total_rows": 1000, "cleanup_interval_sec": 2147483648})",
+        R"([])",
+    };
+    for (const std::string& section : invalid_sections) {
+        write_json(R"({"log": {"level": "info"}, "strategy_console": )" + section + "}");
+        const platform::StrategyConsoleConfig config = load_strategy_console_config(config_path_);
+        EXPECT_EQ(config.max_rows_per_strategy, 5000) << section;
+        EXPECT_EQ(config.max_age_days, 30) << section;
+        EXPECT_EQ(config.max_total_rows, 100000) << section;
+        EXPECT_EQ(config.cleanup_interval_sec, 3600) << section;
+
+        const auto data = read_json();
+        EXPECT_EQ(data["log"]["level"], "info") << section;
+        EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 5000) << section;
+        EXPECT_EQ(data["strategy_console"]["max_age_days"], 30) << section;
+        EXPECT_EQ(data["strategy_console"]["max_total_rows"], 100000) << section;
+        EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 3600) << section;
+        EXPECT_EQ(data["strategy_console"].size(), 4u) << section;
+    }
+}
+
+TEST_F(ConfigTest, StrategyConsoleConfigParseRejectsInvalidPayloads) {
+    const nlohmann::json valid = {{"max_rows_per_strategy", 5000},
+                                  {"max_age_days", 30},
+                                  {"max_total_rows", 100000},
+                                  {"cleanup_interval_sec", 3600}};
+    const auto ok = parse_strategy_console_config(valid);
+    ASSERT_TRUE(ok.ok);
+    EXPECT_FALSE(ok.clamped);
+    EXPECT_EQ(ok.config, platform::StrategyConsoleConfig{});
+
+    for (const char* key :
+         {"max_rows_per_strategy", "max_age_days", "max_total_rows", "cleanup_interval_sec"}) {
+        nlohmann::json missing = valid;
+        missing.erase(key);
+        EXPECT_FALSE(parse_strategy_console_config(missing).ok) << key;
+
+        for (const nlohmann::json& bad :
+             {nlohmann::json("5"), nlohmann::json(5.5), nlohmann::json(true), nlohmann::json(0),
+              nlohmann::json(-3), nlohmann::json(nullptr)}) {
+            nlohmann::json invalid = valid;
+            invalid[key] = bad;
+            const auto result = parse_strategy_console_config(invalid);
+            EXPECT_FALSE(result.ok) << key << "=" << bad.dump();
+        }
+    }
+    EXPECT_FALSE(parse_strategy_console_config(nlohmann::json::array()).ok);
+    EXPECT_FALSE(parse_strategy_console_config(nlohmann::json("x")).ok);
+
+    nlohmann::json low = valid;
+    low["cleanup_interval_sec"] = 10;
+    const auto clamped = parse_strategy_console_config(low);
+    ASSERT_TRUE(clamped.ok);
+    EXPECT_TRUE(clamped.clamped);
+    EXPECT_EQ(clamped.requested_cleanup_interval_sec, 10);
+    EXPECT_EQ(clamped.config.cleanup_interval_sec, 60);
+}
+
+TEST_F(ConfigTest, StrategyConsoleConfigSaveWritesOnlyFourFieldsAndPreservesOthers) {
+    write_json(R"({
+        "log": {"level": "debug"},
+        "strategy_console": {
+            "max_rows_per_strategy": 1,
+            "max_age_days": 1,
+            "max_total_rows": 1,
+            "cleanup_interval_sec": 1,
+            "flush_interval_ms": 500
+        }
+    })");
+    platform::StrategyConsoleConfig config;
+    config.max_rows_per_strategy = 42;
+    config.max_age_days = 3;
+    config.max_total_rows = 999;
+    config.cleanup_interval_sec = 120;
+    save_strategy_console_config(config_path_, config);
+
+    const auto data = read_json();
+    EXPECT_EQ(data["log"]["level"], "debug");
+    ASSERT_TRUE(data["strategy_console"].is_object());
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+    EXPECT_FALSE(data["strategy_console"].contains("flush_interval_ms"));
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 42);
+    EXPECT_EQ(data["strategy_console"]["max_age_days"], 3);
+    EXPECT_EQ(data["strategy_console"]["max_total_rows"], 999);
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 120);
+}
+
+TEST_F(ConfigTest, DefaultConfigIncludesStrategyConsoleDefaults) {
+    auto path = tmp_dir_ / "default_strategy_console.json";
+    generate_default_config(path);
+    const auto data = read_json(path);
+    ASSERT_TRUE(data.contains("strategy_console"));
+    ASSERT_TRUE(data["strategy_console"].is_object());
+    EXPECT_EQ(data["strategy_console"].size(), 4u);
+    EXPECT_EQ(data["strategy_console"]["max_rows_per_strategy"], 5000);
+    EXPECT_EQ(data["strategy_console"]["max_age_days"], 30);
+    EXPECT_EQ(data["strategy_console"]["max_total_rows"], 100000);
+    EXPECT_EQ(data["strategy_console"]["cleanup_interval_sec"], 3600);
+    EXPECT_FALSE(data["strategy_console"].contains("flush_interval_ms"));
+}
+
 }  // namespace
 }  // namespace dztrader::master

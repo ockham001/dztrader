@@ -57,6 +57,13 @@ public:
     /// 返回 true = 已写入事件通道 (不表示注册成功; 结果 = 异步 RTN_STRATEGY_REGISTER)
     bool write_strategy_register_req(int64_t request_id, const nlohmann::json& strategy);
 
+    /// 发送 SET_STRATEGY_CONSOLE_CONFIG 帧 DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, 无 instance_id
+    /// (契约 process / rest §2.14): payload 为全量四字段对象
+    /// `{max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec}`。
+    /// 返回 true = 已写入事件通道 (不表示已生效; 生效信号 = RTN_STRATEGY_CONSOLE_CONFIG
+    /// → WS strategy_console_config)
+    bool write_set_strategy_console_config(const nlohmann::json& payload);
+
     /// 写 QUERY_FULL_SNAPSHOT 帧 (无 instance_id; master 响应配置+进程状态, 子进程响应各自配置)
     void write_query_all();
 

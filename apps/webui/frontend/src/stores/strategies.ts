@@ -6,10 +6,13 @@ import {
   strategyLoadErrorText,
   strategyRegisterResultText,
   strategyApiErrorText,
+  strategyConsoleConfigLoadErrorText,
+  strategyConsoleConfigSaveErrorText,
 } from '@/composables/strategyErrors'
 import { useProcessStore } from '@/stores/process'
 import type {
   ProcessStatusPayload,
+  StrategyConsoleConfig,
   StrategyCreateBody,
   StrategyItem,
   StrategyPatchBody,
@@ -56,6 +59,54 @@ export interface StrategyActionFeedback {
   phase: StrategyActionPhase
   action: StrategyAction
   message: string
+}
+
+// ===== 策略控制台保留配置（#1011，契约 rest §2.14 / 契约 webui-ws §2.2）=====
+export type ConsoleConfigFeedbackPhase = 'submitting' | 'pending' | 'success' | 'failed'
+
+export interface ConsoleConfigFeedback {
+  phase: ConsoleConfigFeedbackPhase
+  message: string
+}
+
+/** 保留配置保存等待 WS 生效信号的超时兜底（契约 webui-ws §5 第 1 条） */
+export const STRATEGY_CONSOLE_CONFIG_TIMEOUT_MS = 10_000
+/** 主进程对 cleanup_interval_sec 的最小钳制值（契约 process「strategy_console 配置段」） */
+export const STRATEGY_CONSOLE_CONFIG_MIN_INTERVAL_SEC = 60
+export const STRATEGY_CONSOLE_CONFIG_PENDING_TEXT = '已提交，等待主进程生效…'
+export const STRATEGY_CONSOLE_CONFIG_SUCCESS_TEXT = '保存成功，保留配置已生效'
+export const STRATEGY_CONSOLE_CONFIG_CLAMPED_TEXT = '保存成功，保留配置已生效（清理间隔按最小 60 秒钳制）'
+export const STRATEGY_CONSOLE_CONFIG_FAILED_TEXT = '保存失败，已保留原配置（主进程拒绝非法值或持久化失败，请查看消息中心通知）'
+export const STRATEGY_CONSOLE_CONFIG_TIMEOUT_TEXT = '等待保留配置生效超时，请查看消息中心通知或稍后刷新'
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+/** 保留配置形状校验（全量四字段且均为正整数；非法载荷防御性忽略，不写不清 pending） */
+function isStrategyConsoleConfig(value: unknown): value is StrategyConsoleConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const v = value as Record<string, unknown>
+  return isPositiveInteger(v.max_rows_per_strategy)
+    && isPositiveInteger(v.max_age_days)
+    && isPositiveInteger(v.max_total_rows)
+    && isPositiveInteger(v.cleanup_interval_sec)
+}
+
+function sameConsoleConfig(a: StrategyConsoleConfig, b: StrategyConsoleConfig): boolean {
+  return a.max_rows_per_strategy === b.max_rows_per_strategy
+    && a.max_age_days === b.max_age_days
+    && a.max_total_rows === b.max_total_rows
+    && a.cleanup_interval_sec === b.cleanup_interval_sec
+}
+
+/** 提交值是否被主进程钳制后生效（仅 cleanup_interval_sec < 60 → 60，其余三字段一致） */
+function isClampedConsoleConfig(submitted: StrategyConsoleConfig, effective: StrategyConsoleConfig): boolean {
+  return submitted.cleanup_interval_sec < STRATEGY_CONSOLE_CONFIG_MIN_INTERVAL_SEC
+    && effective.cleanup_interval_sec === STRATEGY_CONSOLE_CONFIG_MIN_INTERVAL_SEC
+    && submitted.max_rows_per_strategy === effective.max_rows_per_strategy
+    && submitted.max_age_days === effective.max_age_days
+    && submitted.max_total_rows === effective.max_total_rows
 }
 
 const ACTION_LABEL: Record<StrategyAction, string> = {
@@ -587,6 +638,140 @@ export const useStrategiesStore = defineStore('strategies', () => {
     { deep: true },
   )
 
+  // ===== 策略控制台保留配置（#1011，契约 rest §2.14 / 契约 webui-ws §2.2）=====
+  // 镜像：WS strategy_console_config（含 snapshot 域 dztraderd.strategy_console_config）
+  // 全量覆盖「后到覆盖先到」；GET /api/strategy-console/config 只作首屏/手动刷新基线，
+  // 不替代镜像，也不清除保存 pending（pending 唯一清除信号是 WS 消息）。
+  const consoleConfig = ref<StrategyConsoleConfig | null>(null)
+  const consoleConfigLoading = ref(false)
+  const consoleConfigLoadError = ref<string | null>(null)
+  const consoleConfigSubmitting = ref(false)
+  const consoleConfigPending = ref(false)
+  const consoleConfigFeedback = ref<ConsoleConfigFeedback | null>(null)
+  /** 已提交但尚未被 WS 镜像确认的保留配置（用于到达时比较生效值） */
+  const pendingConsoleConfig = ref<StrategyConsoleConfig | null>(null)
+  /** WS 镜像到达计数：用于识别「WS 先于 PUT HTTP 响应到达」的竞态并即时对账 */
+  let consoleConfigArrival = 0
+  let consoleConfigTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearConsoleConfigTimer(): void {
+    if (consoleConfigTimer !== null) {
+      clearTimeout(consoleConfigTimer)
+      consoleConfigTimer = null
+    }
+  }
+
+  /**
+   * 按当前生效值结算保存 pending：与提交值一致 → 成功；仅清理间隔被钳制到 60 → 成功并说明；
+   * 其余不一致（主进程拒绝非法值/持久化失败后回推旧值）→ 失败并保留原配置。
+   */
+  function settleConsoleConfigPending(effective: StrategyConsoleConfig): void {
+    const submitted = pendingConsoleConfig.value
+    clearConsoleConfigTimer()
+    consoleConfigPending.value = false
+    pendingConsoleConfig.value = null
+    if (submitted && sameConsoleConfig(submitted, effective)) {
+      consoleConfigFeedback.value = { phase: 'success', message: STRATEGY_CONSOLE_CONFIG_SUCCESS_TEXT }
+    } else if (submitted && isClampedConsoleConfig(submitted, effective)) {
+      consoleConfigFeedback.value = { phase: 'success', message: STRATEGY_CONSOLE_CONFIG_CLAMPED_TEXT }
+    } else {
+      consoleConfigFeedback.value = { phase: 'failed', message: STRATEGY_CONSOLE_CONFIG_FAILED_TEXT }
+    }
+  }
+
+  /**
+   * WS `strategy_console_config`（及 snapshot 同域）唯一写入点：
+   * - 形状非法（非对象/缺字段/非正整数）→ 防御性忽略，不写镜像、不清 pending；
+   * - 合法 → 全量覆盖镜像（后到覆盖先到），并作为保存 pending 的唯一生效信号结算。
+   */
+  function applyConsoleConfig(payload: unknown): boolean {
+    if (!isStrategyConsoleConfig(payload)) return false
+    const next: StrategyConsoleConfig = {
+      max_rows_per_strategy: payload.max_rows_per_strategy,
+      max_age_days: payload.max_age_days,
+      max_total_rows: payload.max_total_rows,
+      cleanup_interval_sec: payload.cleanup_interval_sec,
+    }
+    consoleConfig.value = next
+    consoleConfigLoadError.value = null
+    consoleConfigArrival += 1
+    if (consoleConfigPending.value) settleConsoleConfigPending(next)
+    return true
+  }
+
+  /**
+   * 读取 `GET /api/strategy-console/config` 镜像（任意已认证）：仅作首屏/刷新基线；
+   * 失败（503 镜像未就绪 / 超时 / 其他）只写 loadError，绝不用 0 或默认值伪造数据，
+   * 已有 WS 镜像时保留原镜像。
+   */
+  async function loadConsoleConfig(): Promise<void> {
+    if (consoleConfigLoading.value) return
+    const arrivalsBefore = consoleConfigArrival
+    consoleConfigLoading.value = true
+    consoleConfigLoadError.value = null
+    try {
+      const resp = await strategiesApi.consoleConfig()
+      // 请求在途期间已有 WS 镜像到达：WS 推送更新，丢弃过期的 GET 基线（不回写旧值/旧错误）
+      if (consoleConfigArrival !== arrivalsBefore) return
+      if (isStrategyConsoleConfig(resp)) {
+        consoleConfig.value = {
+          max_rows_per_strategy: resp.max_rows_per_strategy,
+          max_age_days: resp.max_age_days,
+          max_total_rows: resp.max_total_rows,
+          cleanup_interval_sec: resp.cleanup_interval_sec,
+        }
+      } else {
+        consoleConfigLoadError.value = '保留配置响应格式无效'
+      }
+    } catch (e: unknown) {
+      if (consoleConfigArrival !== arrivalsBefore) return
+      consoleConfigLoadError.value = strategyConsoleConfigLoadErrorText(e)
+    } finally {
+      consoleConfigLoading.value = false
+    }
+  }
+
+  /**
+   * 保存保留配置（`PUT /api/strategy-console/config`，admin）：
+   * HTTP 200 只表示已写事件通道 → 进入 pending；以 WS `strategy_console_config` 为生效信号
+   * 清除 pending 并判定成功/失败；超时兜底转失败态；HTTP 失败立即清并展示可读原因。
+   */
+  async function saveConsoleConfig(
+    body: StrategyConsoleConfig,
+  ): Promise<{ ok: boolean; message?: string }> {
+    if (consoleConfigPending.value || consoleConfigSubmitting.value) {
+      return { ok: false, message: '正在保存保留配置，请稍候' }
+    }
+    const arrivalsBefore = consoleConfigArrival
+    consoleConfigSubmitting.value = true
+    consoleConfigFeedback.value = { phase: 'submitting', message: '正在提交保留配置…' }
+    try {
+      await strategiesApi.updateConsoleConfig(body)
+      pendingConsoleConfig.value = { ...body }
+      clearConsoleConfigTimer()
+      consoleConfigPending.value = true
+      consoleConfigFeedback.value = { phase: 'pending', message: STRATEGY_CONSOLE_CONFIG_PENDING_TEXT }
+      consoleConfigTimer = setTimeout(() => {
+        consoleConfigTimer = null
+        if (!consoleConfigPending.value) return
+        consoleConfigPending.value = false
+        pendingConsoleConfig.value = null
+        consoleConfigFeedback.value = { phase: 'failed', message: STRATEGY_CONSOLE_CONFIG_TIMEOUT_TEXT }
+      }, STRATEGY_CONSOLE_CONFIG_TIMEOUT_MS)
+      // WS 帧可能先于 PUT HTTP 响应到达：若等待 HTTP 期间已有 WS 到达，按当前镜像即时对账
+      if (consoleConfigArrival > arrivalsBefore && consoleConfig.value) {
+        settleConsoleConfigPending(consoleConfig.value)
+      }
+      return { ok: true }
+    } catch (e: unknown) {
+      const message = strategyConsoleConfigSaveErrorText(e)
+      consoleConfigFeedback.value = { phase: 'failed', message }
+      return { ok: false, message }
+    } finally {
+      consoleConfigSubmitting.value = false
+    }
+  }
+
   return {
     items,
     loading,
@@ -613,5 +798,14 @@ export const useStrategiesStore = defineStore('strategies', () => {
     startStrategy,
     stopStrategy,
     removeStrategy,
+    consoleConfig,
+    consoleConfigLoading,
+    consoleConfigLoadError,
+    consoleConfigSubmitting,
+    consoleConfigPending,
+    consoleConfigFeedback,
+    loadConsoleConfig,
+    saveConsoleConfig,
+    applyConsoleConfig,
   }
 })

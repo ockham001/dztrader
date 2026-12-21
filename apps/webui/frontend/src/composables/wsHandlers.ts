@@ -209,6 +209,13 @@ registerHandler('snapshot', (payload) => {
         case 'process_config':
           processStore.applyProcessConfig(value as Record<string, unknown>)
           break
+        case 'strategy_console_config':
+          // 契约 webui-ws §2.1: 策略控制台保留配置镜像域，固定挂 dztraderd；
+          // 快照分发复用增量帧 apply（全量覆盖 + 结算保存 pending，非法载荷忽略）。
+          if (instanceId === 'dztraderd') {
+            useStrategiesStore().applyConsoleConfig(value)
+          }
+          break
         case 'md_config':
           mdConfigStore.applyMdConfig({ source: instanceId, config: value as MdConfigPayload })
           break
@@ -299,6 +306,13 @@ registerHandler('strategy_register_result', (payload) => {
   // POST /api/strategies 的 pending；只有匹配当前等待 request_id 的结果才清除等待态
   // （ok=true 刷新列表；ok=false 展示失败原因；未知/不匹配忽略）
   useStrategiesStore().applyRegisterResult(payload)
+})
+
+registerHandler('strategy_console_config', (payload) => {
+  // 契约 webui-ws §2.1/§2.2 / 契约 rest §2.14：策略控制台保留配置镜像域（全量四字段、
+  // 整体覆盖、后到覆盖先到；进 snapshot、不进 td_recent、广播给所有连接）。
+  // 唯一写入点 strategies store；到达即清保存 pending 并按生效值判定成功/失败。
+  useStrategiesStore().applyConsoleConfig(payload)
 })
 
 registerHandler('md_rtn_status', (payload) => {

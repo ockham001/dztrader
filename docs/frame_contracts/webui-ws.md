@@ -303,11 +303,6 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 ---
 
 <!-- #1004 计划符号（契约先行；符号落实现后删除对应标记） -->
-<!-- pending-symbol: strategy_console_config (#1011) -->
-<!-- pending-symbol: max_rows_per_strategy (#1011) -->
-<!-- pending-symbol: max_age_days (#1011) -->
-<!-- pending-symbol: max_total_rows (#1011) -->
-<!-- pending-symbol: cleanup_interval_sec (#1011) -->
 <!-- pending-symbol: strategy_output (#1012) -->
 <!-- pending-symbol: strategy_output_unsubscribed (#1012) -->
 <!-- pending-symbol: subscribe_strategy_output (#1012) -->

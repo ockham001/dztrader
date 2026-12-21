@@ -125,6 +125,11 @@ void ShmManager::handle_frame(const std::byte* frame) {
                 handle_set_process_config(view);
                 return;
             }
+            case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG: {
+                // 策略控制台保留配置：无 instance_id，第一层处理（契约 process）
+                handle_set_strategy_console_config(view);
+                return;
+            }
             case DZ_FRAME_REQUEST_STRATEGY_REGISTER: {
                 // 策略注册：无 instance_id，第一层处理（契约 process）
                 handle_strategy_register(view);
@@ -739,6 +744,56 @@ void ShmManager::handle_set_process_config(const shm::FrameView& view) {
     process_config_store_->rtn_process_config();  // 成功推新值 / 失败推旧值（契约 process）
 }
 
+void ShmManager::handle_set_strategy_console_config(const shm::FrameView& view) {
+    nlohmann::json payload;
+    try {
+        payload = shm::decode_ext_json<nlohmann::json>(view);
+    } catch (const std::exception& e) {
+        // 非法 JSON：四件套处理（日志 + NOTIFY_UI + 回全量旧值；配置不变）
+        SPDLOG_ERROR("set strategy console config decode failed | error=\"{}\"", e.what());
+        notify_ui_.error("策略控制台配置更新失败，已保留原有配置");
+        report_strategy_console_config();
+        return;
+    }
+    if (!payload.is_object()) {
+        SPDLOG_ERROR("set strategy console config rejected | reason=payload_not_object");
+        notify_ui_.error("策略控制台配置更新失败，已保留原有配置");
+        report_strategy_console_config();
+        return;
+    }
+    const StrategyConsoleConfigParseResult parsed = parse_strategy_console_config(payload);
+    if (!parsed.ok) {
+        SPDLOG_ERROR("set strategy console config rejected | reason=invalid_config error=\"{}\"",
+                     parsed.error);
+        notify_ui_.error("策略控制台配置更新失败，已保留原有配置");
+        report_strategy_console_config();
+        return;
+    }
+    try {
+        save_strategy_console_config(config_path_, parsed.config);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("set strategy console config persist failed | error=\"{}\"", e.what());
+        notify_ui_.error("策略控制台配置保存失败，已保留原有配置");
+        report_strategy_console_config();
+        return;
+    }
+    // 持久化成功后才更新内存生效值：新间隔立即用于下一次定时触发（下一轮清理）。
+    strategy_console_config_ = parsed.config;
+    reschedule_strategy_cleanup();
+    if (parsed.clamped) {
+        SPDLOG_INFO("strategy console config updated, interval clamped | requested={} clamped={}",
+                    parsed.requested_cleanup_interval_sec,
+                    strategy_console_config_.cleanup_interval_sec);
+    } else {
+        SPDLOG_INFO(
+            "strategy console config updated | max_rows_per_strategy={} max_age_days={} "
+            "max_total_rows={} cleanup_interval_sec={}",
+            strategy_console_config_.max_rows_per_strategy, strategy_console_config_.max_age_days,
+            strategy_console_config_.max_total_rows, strategy_console_config_.cleanup_interval_sec);
+    }
+    report_strategy_console_config();
+}
+
 void ShmManager::handle_strategy_register(const shm::FrameView& view) {
     nlohmann::json payload;
     try {
@@ -843,9 +898,16 @@ void ShmManager::report_log_config() { log_config_.rtn_log_config(event_writer_)
 
 void ShmManager::report_shm_config() { event_shm_config_.rtn_shm_config(); }
 
+void ShmManager::report_strategy_console_config() {
+    // 无 instance_id 帧，全量四字段（契约 process DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG）
+    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG,
+                             strategy_console_config_json(strategy_console_config_));
+}
+
 void ShmManager::report_full_snapshot() {
     report_log_config();
     report_shm_config();
+    report_strategy_console_config();
     // 进程配置全量（118，契约 process）
     if (process_config_store_) {
         process_config_store_->rtn_process_config();

@@ -7,7 +7,7 @@ import type {
   SysmonSnapshotPayload, SysmonConfigPayload,
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordUpdateRsp, TdTransferRsp, TdBankBalanceRsp,
-  StrategyRegisterResult,
+  StrategyRegisterResult, StrategyConsoleConfig,
 } from './generated'
 
 // 服务端 → 客户端每类消息的 data 载荷类型（判别联合核心）
@@ -64,6 +64,9 @@ export interface WsDataByType {
   td_bank_balance_rsp: TdBankBalanceRsp
   // 契约 webui-ws §2.3 / 契约 rest §2.14：策略注册结果（按 request_id 关联 POST /api/strategies）
   strategy_register_result: StrategyRegisterResult
+  // 契约 webui-ws §2.1/§2.2 / 契约 rest §2.14：策略控制台保留配置镜像域（全量四字段、整体覆盖，
+  // 后到覆盖先到；进 snapshot、不进 td_recent、广播给所有连接；保存 pending 的唯一清除信号）
+  strategy_console_config: StrategyConsoleConfig
   // 契约 webui-ws §2.4 控制消息 ACK（payload 键）
   md_connect_ack: { source: string; ok: boolean }
   md_disconnect_ack: { source: string; ok: boolean }
