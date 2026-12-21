@@ -15,6 +15,10 @@
 # 前端命令链只在这里写一份——两处各写一份，迟早只改一处（与 #289「denylist 只定义一处」
 # 同一条理由）。
 #
+# 与 build / test 互斥（#1027）：五件套前取 `.cache/build.lock`（label=frontend，复用
+# scripts/build-lock.sh），脚本退出即释放——避免与全量 C++ build 抢 CPU 导致
+# DataView.spec.ts 的 5 s 绝对超时假红（flaky-tests 同文件两行同族登记：#850 / #1006）。
+#
 # 用法:
 #   ./scripts/frontend-check.sh           # 五件套全跑（需要 node_modules）
 #
@@ -68,6 +72,13 @@ if [ -z "${npm_config_cache:-}" ]; then
         echo "    note: ~/.npm is not writable; npm_config_cache=$npm_config_cache"
     fi
 fi
+
+# 与 build.sh / test.sh 共用同一把构建锁（.cache/build.lock，#1027）：叶子脚本自己取锁
+# （见 build-lock.sh 注释：父进程持锁后再调叶子脚本会父子互等死锁），退出自动释放。
+# 取锁失败是环境问题（无 flock / 无法建锁），按本脚本的退出码语义归 2。
+# shellcheck source=scripts/build-lock.sh
+. "$ROOT/scripts/build-lock.sh"
+dz_acquire_build_lock "$ROOT" "frontend" || exit 2
 
 cd "$FE" || exit 2
 

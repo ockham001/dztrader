@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# build-lock.sh — 被 build.sh / test.sh source（不直接执行）
+# build-lock.sh — 被 build.sh / test.sh / frontend-check.sh source（不直接执行）
 #
 # 为什么需要：ninja 不锁构建树。两个并发 ninja 写同一棵树会交错写 .ninja_deps /
 # .ninja_log，产出损坏或半旧的 .o（实测同一台机器上出现过：同一时刻 137 条边并发，
 # 而 ninja 默认 jobs = nproc+2 = 10；1267 条 ninja log 记录里 385 条 start 时间倒退）。
 #
-# 锁的归属：**只有叶子脚本**（build.sh / test.sh）加锁。
+# 锁的归属：**只有叶子脚本**（build.sh / test.sh / frontend-check.sh）加锁。
 # `gate.sh` 曾经持锁后再调叶子脚本 —— 那会自锁：两次打开同一个文件得到不同的
 # open file description，flock 互斥，子进程永远等父进程持有的锁。故 gate.sh 已移除锁。
 # `run-dev.sh` 不自己加锁，它调用 build.sh（加锁一次），锁在 build.sh 退出时释放。

@@ -7,7 +7,8 @@
 # 2) 输出落盘 + 失败打关键行：agent 不需要读几 MB 日志；
 # 3) ccache 需要 CCACHE_DIR（见 scripts/ccache-env.sh），否则新 worktree 构建直接失败。
 #
-# 并发串行**不在这里**：build.sh / test.sh 自己取 `.cache/build.lock`（见 scripts/build-lock.sh）。
+# 并发串行**不在这里**：build.sh / test.sh / frontend-check.sh 自己取 `.cache/build.lock`
+# （见 scripts/build-lock.sh；前端五件套自 #1027 起同锁串行）。
 # 早期版本 gate.sh 持锁后再调叶子脚本，父子进程各持一个 open file description 会互相等待
 # —— 死锁（#168 审查发现）。所以「谁真正操作构建树，谁加锁」，gate.sh 只做日志与退出码。
 #
@@ -54,8 +55,9 @@
 #     rc=3 -> `gate: SKIPPED` 映射（#864，假叶子脚本）与 `scripts/smoke-ui.sh --selftest`
 #     （它覆盖 SKIP/STRICT/rc 透传契约，随本步进入 CI），以及 closing 聚合子命令用例
 #     （#875：三步全绿 / 首败即停 / 参数拒绝 / 未跑槽位写 rc=1）。
-#   - preflight 不取构建锁（只读检查 + 前端 lint），其前端阶段与构建里的 npm 安装
-#     可能重叠 —— 由 preflight.sh 自身的 npm 门控脚本处理。
+#   - preflight 自己不取构建锁（只读检查），但它的前端阶段调用 frontend-check.sh，自
+#     #1027 起同样取 `.cache/build.lock`（label=frontend）与 build / test 串行；其余只读
+#     检查仍可与 build 重叠。构建期的 npm 安装由 CMake 的 npm 门控脚本处理。
 #   - **preflight 的部分运行不写放行槽位（#633 C7）**：`gate.sh preflight --only <step>` /
 #     `--from <step>` 只跑匹配的步骤（for local iteration），此时**不写**
 #     `.cache/gate/last-status-preflight`（也不写兼容视图 `last-status`），只打印说明并
