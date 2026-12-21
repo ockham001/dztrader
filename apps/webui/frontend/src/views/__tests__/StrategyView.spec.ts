@@ -63,6 +63,7 @@ function baseList(): StrategyItem[] {
     makeItem('stg_beta', {
       enabled: true, state: 'Running', pid: 4321, message: 'running ok',
       logs_dir: '/data/logs', config_path: '/data/cfg.json',
+      readme_path: '/data/README.md',
     }),
     makeItem('stg_disabled', { enabled: false, state: 'Stopped', pid: 0 }),
   ]
@@ -799,6 +800,26 @@ describe('StrategyView · 查看内容（#1008，契约 rest §2.14 / §4）', (
     expect(w.find('[data-test="strategy-source-content"]').text()).toContain('print("hi")')
     expect(w.findAll('[role="tabpanel"]')).toHaveLength(1)
     expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('无任何可选路径的策略打开内容查看器仅显示源码标签，不请求配置/简介/日志', async () => {
+    vi.mocked(strategiesApi.file).mockResolvedValue({ content: 'source only\n', truncated: false })
+    const w = await mountView(true)
+    await row(w, 'stg_disabled').find('[data-test="strategy-content-btn"]').trigger('click')
+    await flushPromises()
+    const tabs = w.findAll('[role="tab"]')
+    expect(tabs).toHaveLength(1)
+    expect(tabs.map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-logs"]').exists()).toBe(false)
+    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_disabled', 'entry_source')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+    expect(strategiesApi.logContent).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-source-content"]').text()).toBe('source only')
     w.unmount()
   })
 

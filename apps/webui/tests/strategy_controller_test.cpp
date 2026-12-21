@@ -1488,6 +1488,45 @@ TEST_F(StrategyControllerTest, ReadLogContentSuccessAndOneMiBTruncation) {
     EXPECT_EQ(std::memcmp(content.data(), over_log.data(), kLimit), 0);
 }
 
+TEST_F(StrategyControllerTest, ListAndReadLogsResolveRelativeLogsDirAgainstWorkDirAndExeParent) {
+    // 带 work_dir：相对 logs_dir 按 work_dir 解析
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "exe");
+    make_file_with_content("work/logs/app.log", "work log content\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}, {"logs_dir", "logs"}});
+    auto resp = invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    ASSERT_EQ(body.at("items").size(), 1u);
+    EXPECT_EQ(body.at("items")[0].at("name").get<std::string>(), "app.log");
+    auto req = admin_req();
+    req->setParameter("name", "app.log");
+    resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto content_body = parse_body(resp);
+    EXPECT_EQ(content_body.at("content").get<std::string>(), "work log content\n");
+    EXPECT_FALSE(content_body.at("truncated").get<bool>());
+
+    // 缺 work_dir：相对 logs_dir 按 exe 父目录解析
+    const auto work2 = dir_ / "work2";
+    const std::string exe2 = make_file_with_content("work2/stg_demo2", "exe");
+    make_file_with_content("work2/logs/fallback.log", "fallback content\n");
+    auto entry = strategy_entry(exe2, false);
+    entry.erase("work_dir");
+    entry["logs_dir"] = "logs";
+    prime_process_config("stg_demo2", entry);
+    resp = invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo2"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body2 = parse_body(resp);
+    ASSERT_EQ(body2.at("items").size(), 1u);
+    EXPECT_EQ(body2.at("items")[0].at("name").get<std::string>(), "fallback.log");
+    req = admin_req();
+    req->setParameter("name", "fallback.log");
+    resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo2"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp).at("content").get<std::string>(), "fallback content\n");
+}
+
 TEST_F(StrategyControllerTest, ReadLogContentInvalidNamesReturn400InvalidLogName) {
     const std::string exe = make_file("stg_demo", true);
     const auto logs = dir_ / "logs";

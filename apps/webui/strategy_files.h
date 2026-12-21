@@ -16,6 +16,9 @@ namespace dztrader::webui {
 /// 策略只读文件单次读取上限：1 MiB（契约 rest §2.14）。
 inline constexpr std::size_t kStrategyFileReadLimit = 1024 * 1024;
 
+/// 读取 JSON 对象字符串字段；缺失 / null / 非字符串返回空串（文件读取与控制器共用单一实现）。
+std::string strategy_json_string(const nlohmann::json& obj, const char* key);
+
 /// `GET /api/strategies/{id}/file?kind=...` 的文件类别。
 enum class StrategyFileKind { EntrySource, Config, Readme };
 
@@ -35,17 +38,16 @@ struct StrategyPathResult {
 /// - `entry_source` = `exe`；`config` = `config_path`；`readme` = `readme_path`；
 /// - `config_path` / `readme_path` 相对路径按 `work_dir` 解析（缺 `work_dir` 用 `exe` 父目录）；
 /// - 字段缺失 / null / 空串 → `NotRegistered`；
-/// - 登记原始串含 `..` 路径成分 → `Forbidden`（即使规范化后不越界）；
-/// - 规范化（解析符号链接）后落在系统配置目录 `configs_dir` 内或等于该目录 → `Forbidden`；
-/// - `config` / `readme` 规范化后等于入口文件 `exe`（规范化后）→ `Forbidden`；
+/// - 边界判定（原始串 `..` 成分、规范化后系统配置目录内 / 系统配置文件、`config` / `readme`
+///   等于入口文件）统一委托 `platform::validate_strategy_path_field`（唯一真相源）→ `Forbidden`；
 ///   `entry_source` 允许读 `exe` 自身，但 `exe` 落在系统配置目录仍 `Forbidden`。
 StrategyPathResult resolve_strategy_file_path(const nlohmann::json& config,
                                               StrategyFileKind kind,
                                               const std::filesystem::path& configs_dir);
 
 /// 解析并校验登记 `logs_dir`（相对路径按 `work_dir` / `exe` 父目录解析）：
-/// 缺失 / null / 空串 → `NotRegistered`；原始串含 `..` 成分、规范化后落在系统配置目录
-/// 或等于入口文件 → `Forbidden`。
+/// 缺失 / null / 空串 → `NotRegistered`；边界判定（`..` 成分 / 系统配置目录 / 入口文件）
+/// 统一委托 `platform::validate_strategy_path_field`（唯一真相源）→ `Forbidden`。
 StrategyPathResult resolve_strategy_logs_dir_path(const nlohmann::json& config,
                                                   const std::filesystem::path& configs_dir);
 
@@ -53,22 +55,8 @@ StrategyPathResult resolve_strategy_logs_dir_path(const nlohmann::json& config,
 /// 以 `.log` 结尾。
 bool is_valid_strategy_log_name(const std::string& name);
 
-/// 路径规范化（解析绝对路径与符号链接；悬空符号链接按链接目标解析）。
-std::filesystem::path normalize_strategy_boundary_path(const std::filesystem::path& path);
-
-/// 规范化路径是否等于或位于 `parent` 之下（两者先规范化）。
-bool strategy_path_within(const std::filesystem::path& child, const std::filesystem::path& parent);
-
-/// 规范化路径是否命中系统配置（`dztraderd.json` / `webui.json` 或 `configs_dir` 目录内任意
-/// 路径，含目录自身）。
-bool is_system_config_path(const std::filesystem::path& normalized_path,
-                           const std::filesystem::path& configs_dir);
-
-/// 规范化后两路径是否相同。
-bool same_normalized_strategy_path(const std::filesystem::path& lhs,
-                                   const std::filesystem::path& rhs);
-
-/// 日志目标是否仍位于 `logs_dir` 内（规范化后；含符号链接逃逸判定，等于目录本身返回 false）。
+/// 日志目标是否仍位于 `logs_dir` 内（薄封装：调用 platform 的 `normalize_strategy_path` +
+/// `path_within`；规范化后等于目录本身或越出返回 false，含符号链接逃逸判定）。
 bool strategy_log_target_within_dir(const std::filesystem::path& target,
                                     const std::filesystem::path& logs_dir);
 
@@ -104,15 +92,12 @@ std::string derive_strategy_file_etag(std::uint64_t size,
 struct StrategyLogEntry {
     std::string name;
     std::uintmax_t size = 0;
-    std::string mtime;
+    std::string mtime;  ///< 与 `/api/logs/files` 同口径（`LogService::format_file_time`）
 };
 
 /// 列出 `logs_dir` 直接子项中的 `*.log` 普通文件（`symlink_status` 排除符号链接），
 /// 按 `name` 升序；目录不存在 / 不可读时返回空列表。
 std::vector<StrategyLogEntry> list_strategy_logs(const std::filesystem::path& normalized_logs_dir);
-
-/// 与 `/api/logs/files` 同口径的 mtime 格式化（ISO 8601 `%Y-%m-%dT%T`）；失败返回空串。
-std::string format_strategy_mtime(const std::filesystem::path& path);
 
 }  // namespace dztrader::webui
 

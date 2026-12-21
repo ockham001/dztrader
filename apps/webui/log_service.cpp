@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <fstream>
 #include <regex>
 
@@ -29,6 +30,12 @@ int level_severity(const std::string& level) {
 
 LogService::LogService(std::filesystem::path log_dir)
     : log_dir_(std::move(log_dir)) {}
+
+std::string LogService::format_file_time(std::filesystem::file_time_type ftime) {
+    const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+    return std::format("{:%Y-%m-%dT%T}", sctp);
+}
 
 std::string LogService::extract_logger(const std::string& filename) {
     // Strip .log suffix
@@ -92,10 +99,7 @@ std::vector<LogFileInfo> LogService::list_files(const std::string& logger_filter
 
         // Format mtime as ISO 8601
         auto ftime = entry.last_write_time(ec);
-        auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-            ftime - std::filesystem::file_time_type::clock::now() +
-            std::chrono::system_clock::now());
-        info.mtime = std::format("{:%Y-%m-%dT%T}", sctp);
+        info.mtime = format_file_time(ftime);
 
         files.push_back(std::move(info));
     }

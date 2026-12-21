@@ -1,6 +1,7 @@
 // 策略只读内容查看器（#1008，契约 rest §2.14 / §4）：
-// 四个标签页（源码 / 配置 / 简介 / 日志）、按需加载与缓存、只读配置、安全 Markdown、
-// 日志列表与内容、手动刷新、截断提示、错误映射、空态、切换策略重置与竞态防护。
+// 按策略条目的已登记字段显示对应标签页（源码恒显示；配置 / 简介 / 日志仅已登记时显示）、
+// 按需加载与缓存、只读配置、安全 Markdown、日志列表与内容、手动刷新、截断提示、错误映射、
+// 空态、切换策略重置与竞态防护。
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -112,6 +113,101 @@ describe('StrategyContentViewer（#1008）', () => {
     expect(pre.element.tagName).toBe('PRE')
     expect(pre.text()).toContain('fn main() {}')
     expect(w.find('[data-test="strategy-truncated-note"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('仅 exe（config_path / readme_path / logs_dir 均未登记）：只显示源码 1 个 tab，不发对应请求', async () => {
+    const w = mountViewer(true, makeStrategy('stg_min', {
+      config_path: undefined,
+      readme_path: undefined,
+      logs_dir: undefined,
+    }))
+    await flushPromises()
+    const tabs = w.findAll('[role="tab"]')
+    expect(tabs).toHaveLength(1)
+    expect(tabs.map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-logs"]').exists()).toBe(false)
+    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_min', 'entry_source')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_min', 'config')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_min', 'readme')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+    expect(strategiesApi.logContent).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-source-content"]').text()).toBe('fn main() {}')
+    w.unmount()
+  })
+
+  it('空白字符串视为未登记：只有源码 tab，配置/简介/日志不渲染', async () => {
+    const w = mountViewer(true, makeStrategy('stg_blank', {
+      config_path: '   ',
+      readme_path: '',
+      logs_dir: undefined,
+    }))
+    await flushPromises()
+    expect(w.findAll('[role="tab"]').map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-logs"]').exists()).toBe(false)
+    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_blank', 'entry_source')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('只登记 logs_dir：显示源码 + 日志 2 个 tab，配置/简介不渲染且不发对应请求', async () => {
+    vi.mocked(strategiesApi.logs).mockResolvedValue({
+      items: [{ name: 'a.log', size: 12, mtime: '2026-12-21T00:00:00Z' }],
+    })
+    const w = mountViewer(true, makeStrategy('stg_logs', {
+      config_path: undefined,
+      readme_path: undefined,
+      logs_dir: '/data/logs',
+    }))
+    await flushPromises()
+    expect(w.findAll('[role="tab"]').map(t => t.text().trim())).toEqual(['源码', '日志'])
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
+    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_logs', 'entry_source')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_logs', 'config')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_logs', 'readme')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+
+    await w.find('[data-test="strategy-tab-logs"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.logs).toHaveBeenCalledWith('stg_logs')
+    expect(w.findAll('[data-test="strategy-log-item"]')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('键盘导航（Arrow / Home / End）只遍历可见标签', async () => {
+    vi.mocked(strategiesApi.logs).mockResolvedValue({ items: [] })
+    const w = mountViewer(true, makeStrategy('stg_logs', {
+      config_path: undefined,
+      readme_path: undefined,
+      logs_dir: '/data/logs',
+    }))
+    await flushPromises()
+    expect(w.findAll('[role="tab"]').map(t => t.text().trim())).toEqual(['源码', '日志'])
+    const tablist = w.find('[role="tablist"]')
+
+    await tablist.trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(w.find('[data-test="strategy-tab-logs"]').attributes('aria-selected')).toBe('true')
+    expect(strategiesApi.logs).toHaveBeenCalledWith('stg_logs')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_logs', 'config')
+
+    await tablist.trigger('keydown', { key: 'End' })
+    await flushPromises()
+    expect(w.find('[data-test="strategy-tab-logs"]').attributes('aria-selected')).toBe('true')
+
+    await tablist.trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -254,7 +350,7 @@ describe('StrategyContentViewer（#1008）', () => {
     w.unmount()
   })
 
-  it('简介未登记 readme_path（404 file_not_registered）显示可读错误', async () => {
+  it('简介已登记但 API 返回 404 file_not_registered（镜像过期兜底）显示可读错误', async () => {
     vi.mocked(strategiesApi.file).mockImplementation(async (id, kind) => {
       if (kind === 'readme') {
         throw new ApiError(404, { error: 'file not registered', code: 'file_not_registered' })
@@ -327,7 +423,7 @@ describe('StrategyContentViewer（#1008）', () => {
     w.unmount()
   })
 
-  it('日志空态与 logs_dir 未登记（404 file_not_registered）空态不崩', async () => {
+  it('日志空态与 logs_dir 已登记但 API 返回 404 file_not_registered（镜像过期兜底）空态不崩', async () => {
     vi.mocked(strategiesApi.logs).mockResolvedValueOnce({ items: [] })
     const w = mountViewer()
     await flushPromises()
@@ -476,6 +572,58 @@ describe('StrategyContentViewer（#1008）', () => {
     expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
     expect(w.find('[data-test="strategy-panel-entry_source"]').exists()).toBe(true)
     expect(w.find('[data-test="strategy-source-content"]').text()).toBe('SOURCE_B_REOPEN')
+    w.unmount()
+  })
+
+  it('切换策略（全部登记 → 仅 exe）：可见 tabs 收缩、activeTab 回落源码且不发未登记入口请求', async () => {
+    const w = mountViewer(true, makeStrategy('stg_full'))
+    await flushPromises()
+    expect(w.findAll('[role="tab"]')).toHaveLength(4)
+    await w.find('[data-test="strategy-tab-config"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="strategy-tab-config"]').attributes('aria-selected')).toBe('true')
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_full', 'config')
+
+    await w.setProps({
+      strategy: makeStrategy('stg_min', {
+        config_path: undefined,
+        readme_path: undefined,
+        logs_dir: undefined,
+      }),
+    })
+    await flushPromises()
+    expect(w.findAll('[role="tab"]').map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
+    expect(w.find('[data-test="strategy-panel-entry_source"]').exists()).toBe(true)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_min', 'entry_source')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_min', 'config')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_min', 'readme')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('同一策略登记字段收缩时 activeTab 不在可见集合：回落源码，不崩也不发未登记请求', async () => {
+    const w = mountViewer(true, makeStrategy('stg_same'))
+    await flushPromises()
+    await w.find('[data-test="strategy-tab-readme"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_same', 'readme')
+    expect(w.find('[data-test="strategy-tab-readme"]').attributes('aria-selected')).toBe('true')
+
+    await w.setProps({
+      strategy: makeStrategy('stg_same', {
+        config_path: undefined,
+        readme_path: undefined,
+        logs_dir: undefined,
+      }),
+    })
+    await flushPromises()
+    expect(w.findAll('[role="tab"]').map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
+    expect(w.find('[data-test="strategy-panel-entry_source"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-source-content"]').text()).toBe('fn main() {}')
+    expect(strategiesApi.file).not.toHaveBeenCalledWith('stg_same', 'config')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
     w.unmount()
   })
 

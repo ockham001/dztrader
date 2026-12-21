@@ -1,8 +1,11 @@
 #include "strategy_files.h"
 
+#include "log_service.h"
+
+#include <dztrader/platform/strategy_register.h>
+
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -24,93 +27,57 @@
 namespace dztrader::webui {
 namespace {
 
-/// 从策略条目读取字符串字段；缺失 / null / 非字符串都视为空串。
-std::string config_string_field(const nlohmann::json& config, const char* key) {
-    const auto it = config.find(key);
-    return it != config.end() && it->is_string() ? it->get<std::string>() : std::string();
+/// 有效工作目录：登记 work_dir；缺失时回退 exe 父目录（契约 rest §2.14，兼容旧配置）。
+std::filesystem::path effective_work_dir(const nlohmann::json& config) {
+    const std::string work_dir = strategy_json_string(config, "work_dir");
+    if (!work_dir.empty()) {
+        return std::filesystem::path(work_dir);
+    }
+    const std::string exe = strategy_json_string(config, "exe");
+    if (!exe.empty()) {
+        return std::filesystem::path(exe).parent_path();
+    }
+    return {};
 }
 
-/// 登记路径原始串是否含 `..` 路径成分（按平台路径分隔符解析，即使规范化后不越界也拒绝）。
-bool has_parent_reference_component(const std::string& raw) {
-    if (raw.empty()) {
-        return false;
-    }
-    for (const auto& component : std::filesystem::path(raw)) {
-        if (component == "..") {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// 相对路径按 work_dir 解析；缺 work_dir 时用 exe 父目录（契约 rest §2.14）。
+/// 相对路径按有效工作目录解析（绝对路径原样返回）。
 std::filesystem::path resolve_against_work_dir(const nlohmann::json& config,
                                                const std::string& raw) {
     const std::filesystem::path raw_path(raw);
     if (raw_path.is_absolute()) {
         return raw_path;
     }
-    const std::string work_dir = config_string_field(config, "work_dir");
-    if (!work_dir.empty()) {
-        return std::filesystem::path(work_dir) / raw_path;
+    const auto work_dir = effective_work_dir(config);
+    if (work_dir.empty()) {
+        return raw_path;
     }
-    const std::string exe = config_string_field(config, "exe");
-    if (!exe.empty()) {
-        return std::filesystem::path(exe).parent_path() / raw_path;
-    }
-    return raw_path;
+    return work_dir / raw_path;
 }
 
-/// 规范化入口文件路径（空 exe 返回空路径）。
-std::filesystem::path normalized_exe_path(const nlohmann::json& config) {
-    const std::string exe = config_string_field(config, "exe");
-    if (exe.empty()) {
-        return {};
-    }
-    return normalize_strategy_boundary_path(std::filesystem::path(exe));
-}
-
-/// 判断规范化目标是否命中系统配置目录 / 系统配置文件。
-bool forbidden_system_config(const std::filesystem::path& normalized,
-                             const std::filesystem::path& configs_dir) {
-    if (configs_dir.empty()) {
-        return false;
-    }
-    const auto configs_norm = normalize_strategy_boundary_path(configs_dir);
-    for (const char* sys_name : {"dztraderd.json", "webui.json"}) {
-        if (normalized == normalize_strategy_boundary_path(configs_norm / sys_name)) {
-            return true;
-        }
-    }
-    return strategy_path_within(normalized, configs_norm);
-}
-
-/// 解析登记字段并完成 `..` / 系统配置 / 入口文件边界校验（`is_entry` 表示 entry_source）。
+/// 解析登记文件字段并完成边界校验（`..` / 系统配置 / 入口文件统一委托 platform）。
 StrategyPathResult resolve_file_field(const nlohmann::json& config,
                                       const char* field,
                                       bool is_entry,
                                       const std::filesystem::path& configs_dir) {
-    const std::string raw = config_string_field(config, field);
+    const std::string raw = strategy_json_string(config, field);
     if (raw.empty()) {
         return {StrategyPathStatus::NotRegistered, {}};
     }
-    if (has_parent_reference_component(raw)) {
+    // entry_source 读 exe 自身：不传 exe_path（避免“指向入口文件”判定），但仍校验系统配置。
+    const std::filesystem::path effective_dir =
+        is_entry ? std::filesystem::path() : effective_work_dir(config);
+    const std::filesystem::path exe_path =
+        is_entry ? std::filesystem::path()
+                 : std::filesystem::path(strategy_json_string(config, "exe"));
+    if (platform::validate_strategy_path_field(field, raw, effective_dir, exe_path, configs_dir)
+            .has_value()) {
         return {StrategyPathStatus::Forbidden, {}};
     }
     const std::filesystem::path resolved =
         is_entry ? std::filesystem::path(raw) : resolve_against_work_dir(config, raw);
-    const auto normalized = normalize_strategy_boundary_path(resolved);
+    const auto normalized = platform::normalize_strategy_path(resolved);
     if (normalized.empty()) {
         return {StrategyPathStatus::NotRegistered, {}};
-    }
-    if (forbidden_system_config(normalized, configs_dir)) {
-        return {StrategyPathStatus::Forbidden, {}};
-    }
-    if (!is_entry) {
-        const auto exe_norm = normalized_exe_path(config);
-        if (!exe_norm.empty() && normalized == exe_norm) {
-            return {StrategyPathStatus::Forbidden, {}};
-        }
     }
     return {StrategyPathStatus::Ok, normalized};
 }
@@ -127,6 +94,11 @@ std::uint64_t fnv1a_64(std::string_view content, std::uint64_t seed = 1469598103
 
 }  // namespace
 
+std::string strategy_json_string(const nlohmann::json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 std::optional<StrategyFileKind> parse_strategy_file_kind(const std::string& kind) {
     if (kind == "entry_source") {
         return StrategyFileKind::EntrySource;
@@ -140,92 +112,17 @@ std::optional<StrategyFileKind> parse_strategy_file_kind(const std::string& kind
     return std::nullopt;
 }
 
-std::filesystem::path normalize_strategy_boundary_path(const std::filesystem::path& path) {
-    if (path.empty()) {
-        return {};
-    }
-    std::error_code ec;
-    std::filesystem::path current = path;
-    if (!current.is_absolute()) {
-        const auto abs = std::filesystem::absolute(current, ec);
-        if (!ec) {
-            current = abs;
-        }
-    }
-    current = current.lexically_normal();
-
-    // 先沿符号链接链跟踪最终成分（含指向不存在目标的悬空链接），再交给 weakly_canonical
-    // 解析中间已存在的符号链接成分。
-    for (int depth = 0; depth < 40; ++depth) {
-        std::error_code sec;
-        const auto status = std::filesystem::symlink_status(current, sec);
-        if (sec || status.type() != std::filesystem::file_type::symlink) {
-            break;
-        }
-        const auto target = std::filesystem::read_symlink(current, sec);
-        if (sec) {
-            break;
-        }
-        if (target.is_absolute()) {
-            current = target.lexically_normal();
-        } else {
-            current = (current.parent_path() / target).lexically_normal();
-        }
-    }
-
-    std::error_code cec;
-    const auto canon = std::filesystem::weakly_canonical(current, cec);
-    if (!cec) {
-        return canon;
-    }
-    return current.lexically_normal();
-}
-
-bool strategy_path_within(const std::filesystem::path& child, const std::filesystem::path& parent) {
-    if (child.empty() || parent.empty()) {
-        return false;
-    }
-    const auto c = normalize_strategy_boundary_path(child);
-    const auto p = normalize_strategy_boundary_path(parent);
-    if (c.empty() || p.empty()) {
-        return false;
-    }
-    auto ci = c.begin();
-    for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci) {
-        if (ci == c.end() || *ci != *pi) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool is_system_config_path(const std::filesystem::path& normalized_path,
-                           const std::filesystem::path& configs_dir) {
-    if (normalized_path.empty() || configs_dir.empty()) {
-        return false;
-    }
-    return forbidden_system_config(normalize_strategy_boundary_path(normalized_path), configs_dir);
-}
-
-bool same_normalized_strategy_path(const std::filesystem::path& lhs,
-                                   const std::filesystem::path& rhs) {
-    if (lhs.empty() || rhs.empty()) {
-        return false;
-    }
-    return normalize_strategy_boundary_path(lhs) == normalize_strategy_boundary_path(rhs);
-}
-
 bool strategy_log_target_within_dir(const std::filesystem::path& target,
                                     const std::filesystem::path& logs_dir) {
     if (target.empty() || logs_dir.empty()) {
         return false;
     }
-    const auto target_norm = normalize_strategy_boundary_path(target);
-    const auto dir_norm = normalize_strategy_boundary_path(logs_dir);
-    if (target_norm == dir_norm) {
+    const auto target_norm = platform::normalize_strategy_path(target);
+    const auto dir_norm = platform::normalize_strategy_path(logs_dir);
+    if (target_norm.empty() || dir_norm.empty() || target_norm == dir_norm) {
         return false;
     }
-    return strategy_path_within(target_norm, dir_norm);
+    return platform::path_within(target_norm, dir_norm);
 }
 
 StrategyPathResult resolve_strategy_file_path(const nlohmann::json& config,
@@ -244,23 +141,22 @@ StrategyPathResult resolve_strategy_file_path(const nlohmann::json& config,
 
 StrategyPathResult resolve_strategy_logs_dir_path(const nlohmann::json& config,
                                                   const std::filesystem::path& configs_dir) {
-    const std::string raw = config_string_field(config, "logs_dir");
+    const std::string raw = strategy_json_string(config, "logs_dir");
     if (raw.empty()) {
         return {StrategyPathStatus::NotRegistered, {}};
     }
-    if (has_parent_reference_component(raw)) {
+    const auto work_dir = effective_work_dir(config);
+    const std::filesystem::path exe_path(strategy_json_string(config, "exe"));
+    if (platform::validate_strategy_path_field("logs_dir", raw, work_dir, exe_path, configs_dir)
+            .has_value()) {
         return {StrategyPathStatus::Forbidden, {}};
     }
-    const auto normalized = normalize_strategy_boundary_path(resolve_against_work_dir(config, raw));
+    const std::filesystem::path raw_path(raw);
+    const std::filesystem::path resolved =
+        raw_path.is_absolute() ? raw_path : (work_dir.empty() ? raw_path : work_dir / raw_path);
+    const auto normalized = platform::normalize_strategy_path(resolved);
     if (normalized.empty()) {
         return {StrategyPathStatus::NotRegistered, {}};
-    }
-    if (forbidden_system_config(normalized, configs_dir)) {
-        return {StrategyPathStatus::Forbidden, {}};
-    }
-    const auto exe_norm = normalized_exe_path(config);
-    if (!exe_norm.empty() && normalized == exe_norm) {
-        return {StrategyPathStatus::Forbidden, {}};
     }
     return {StrategyPathStatus::Ok, normalized};
 }
@@ -402,17 +298,6 @@ StrategyFileReadResult read_strategy_file(const std::filesystem::path& normalize
     return result;
 }
 
-std::string format_strategy_mtime(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto ftime = std::filesystem::last_write_time(path, ec);
-    if (ec) {
-        return {};
-    }
-    const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-    return std::format("{:%Y-%m-%dT%T}", sctp);
-}
-
 std::vector<StrategyLogEntry> list_strategy_logs(const std::filesystem::path& normalized_logs_dir) {
     std::vector<StrategyLogEntry> entries;
     if (normalized_logs_dir.empty()) {
@@ -436,11 +321,12 @@ std::vector<StrategyLogEntry> list_strategy_logs(const std::filesystem::path& no
         if (fec) {
             continue;
         }
-        const std::string mtime = format_strategy_mtime(entry.path());
-        if (mtime.empty()) {
+        std::error_code tec;
+        const auto ftime = std::filesystem::last_write_time(entry.path(), tec);
+        if (tec) {
             continue;
         }
-        entries.push_back(StrategyLogEntry{name, size, mtime});
+        entries.push_back(StrategyLogEntry{name, size, LogService::format_file_time(ftime)});
     }
     std::sort(entries.begin(), entries.end(),
               [](const StrategyLogEntry& lhs, const StrategyLogEntry& rhs) {

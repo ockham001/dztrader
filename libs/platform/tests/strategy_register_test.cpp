@@ -268,12 +268,86 @@ TEST_F(StrategyRegisterValidationTest, OptionalPathsMustNotPointToConfigOrEntry)
     EXPECT_EQ(r.code, "invalid_strategy_entry");
 
     e = minimal_entry();
-    e["config_path"] = "config.json";  // 相对 work_dir，合法
-    e["readme_path"] = "../README.md";
+    e["config_path"] = "config.json";  // 相对 work_dir，不含 .. 成分，合法
+    e["readme_path"] = "docs/README.md";
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_TRUE(r.ok()) << r.error;
     EXPECT_EQ(r.full_config.at("config_path").get<std::string>(), "config.json");
+
+    // 含 .. 成分的登记路径即使规范化后不越界也拒绝
+    e["readme_path"] = "docs/../README.md";
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
 }
+
+TEST_F(StrategyRegisterValidationTest, PathFieldRejectsParentReferenceAndForbiddenTargets) {
+    const auto work = base_ / "strat";
+    const auto configs = base_ / "configs";
+
+    EXPECT_TRUE(has_parent_reference_component(std::filesystem::path("sub/../config.json")));
+    EXPECT_TRUE(has_parent_reference_component(std::filesystem::path("../config.json")));
+    EXPECT_FALSE(has_parent_reference_component(std::filesystem::path("sub/..config.json")));
+    EXPECT_FALSE(has_parent_reference_component(std::filesystem::path("config.json")));
+    EXPECT_FALSE(has_parent_reference_component(std::filesystem::path()));
+
+    // `..` 路径成分即使规范化后仍在 work_dir 内也拒绝
+    const auto err =
+        validate_strategy_path_field("config_path", "sub/../config.json", work, exe_, configs);
+    EXPECT_TRUE(err.has_value());
+    if (err.has_value()) {
+        EXPECT_NE(err->find("parent directory references"), std::string::npos);
+    }
+    EXPECT_FALSE(validate_strategy_path_field("config_path", "config.json", work, exe_, configs)
+                     .has_value());
+
+    // 入口文件 / 系统配置文件 / 系统配置目录内任意路径（含目录自身与不存在文件）拒绝
+    for (const auto& p : {exe_, configs / "dztraderd.json", configs / "webui.json",
+                          configs / "nested" / "other.json", configs}) {
+        EXPECT_TRUE(validate_strategy_path_field("config_path", p.string(), work, exe_, configs)
+                        .has_value())
+            << p.string();
+    }
+    // 相对路径规范化后落入系统配置目录
+    EXPECT_TRUE(validate_strategy_path_field("config_path", "configs/nested/other.json", base_,
+                                             exe_, configs)
+                    .has_value());
+
+    // 系统配置判定 helper（含目录自身 / 不存在文件 / 空 configs_dir）
+    EXPECT_TRUE(
+        is_system_config_path(normalize_strategy_path(configs / "dztraderd.json"), configs));
+    EXPECT_TRUE(is_system_config_path(normalize_strategy_path(configs / "webui.json"), configs));
+    EXPECT_TRUE(
+        is_system_config_path(normalize_strategy_path(configs / "nested" / "other.json"), configs));
+    EXPECT_TRUE(is_system_config_path(normalize_strategy_path(configs), configs));
+    EXPECT_FALSE(is_system_config_path(normalize_strategy_path(work / "config.json"), configs));
+    EXPECT_FALSE(is_system_config_path(normalize_strategy_path(configs), {}));
+
+#if !defined(_WIN32)
+    // 悬空符号链接指向系统配置文件：规范化后必须命中禁止目标
+    const auto sys_link = work / "sys_link.json";
+    std::filesystem::create_symlink(configs / "webui.json", sys_link);
+    EXPECT_TRUE(validate_strategy_path_field("config_path", "sys_link.json", work, exe_, configs)
+                    .has_value());
+#endif
+}
+
+#if !defined(_WIN32)
+TEST_F(StrategyRegisterValidationTest, NormalizeResolvesDanglingSymlinkAndPathWithinDetectsEscape) {
+    const auto work = base_ / "strat";
+    const auto outside = base_ / "outside";
+    std::filesystem::create_directories(outside);
+    const auto target = outside / "missing_target";
+    const auto link = work / "dangling_link";
+    std::filesystem::create_symlink(target, link);
+    ASSERT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(link)));
+
+    const auto norm = normalize_strategy_path(link);
+    EXPECT_EQ(norm, normalize_strategy_path(target));
+    EXPECT_TRUE(path_within(norm, outside));
+    EXPECT_FALSE(path_within(link, work));
+    EXPECT_TRUE(path_within(work / "config.json", work));
+}
+#endif
 
 TEST_F(StrategyRegisterValidationTest, ArgsEnvRestartShapeValidated) {
     auto e = minimal_entry();

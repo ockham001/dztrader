@@ -20,11 +20,6 @@
 namespace dztrader::webui {
 namespace {
 
-std::string string_field(const nlohmann::json& obj, const char* key) {
-    const auto it = obj.find(key);
-    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string();
-}
-
 /// 预校验 code → 契约 rest §2.14 错误表的人类可读 error 文本。
 std::string strategy_error_message(const std::string& code) {
     if (code == "invalid_strategy_id") {
@@ -75,10 +70,10 @@ nlohmann::json strategy_item_json(const std::string& name,
     nlohmann::json item = nlohmann::json::object();
     item["category"] = "strategy";
     item["name"] = name;
-    item["exe"] = string_field(config, "exe");
-    item["kind"] = string_field(config, "kind");
-    item["md_source"] = string_field(config, "md_source");
-    item["work_dir"] = string_field(config, "work_dir");
+    item["exe"] = strategy_json_string(config, "exe");
+    item["kind"] = strategy_json_string(config, "kind");
+    item["md_source"] = strategy_json_string(config, "md_source");
+    item["work_dir"] = strategy_json_string(config, "work_dir");
 
     const auto args_it = config.find("args");
     item["args"] = args_it != config.end() ? *args_it : nlohmann::json::array();
@@ -447,14 +442,15 @@ void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,
         return;
     }
     const auto target_raw = logs_dir.path / std::filesystem::path(name);
-    const auto target_norm = normalize_strategy_boundary_path(target_raw);
+    const auto target_norm = platform::normalize_strategy_path(target_raw);
+    const auto dir_norm = platform::normalize_strategy_path(logs_dir.path);
     const auto configs = dztrader::paths::configs();
-    bool forbidden = !strategy_log_target_within_dir(target_norm, logs_dir.path) ||
-                     is_system_config_path(target_norm, configs);
+    bool forbidden = target_norm == dir_norm || !platform::path_within(target_norm, dir_norm) ||
+                     platform::is_system_config_path(target_norm, configs);
     if (!forbidden) {
-        const std::string exe = string_field(*config, "exe");
-        forbidden =
-            !exe.empty() && same_normalized_strategy_path(target_norm, std::filesystem::path(exe));
+        const std::string exe = strategy_json_string(*config, "exe");
+        forbidden = !exe.empty() &&
+                    target_norm == platform::normalize_strategy_path(std::filesystem::path(exe));
     }
     if (forbidden) {
         callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));

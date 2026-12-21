@@ -29,10 +29,12 @@ namespace dztrader::webui {
 /// - `POST /api/strategies/{id}/start|stop` 与 `DELETE /api/strategies/{id}`（admin）：
 ///   限定策略类别后写 `REQUEST_PROCESS_CONTROL`（Start/Stop/Remove，target=策略 ID），
 ///   返回 200 `{"ok":true}`（仅表示已写通道）。
-/// - `GET /api/strategies/{id}/file?kind=entry_source|config|readme`（admin）：只读登记路径，
+/// - `GET /api/strategies/{id}/file?kind=entry_source|config|readme`（admin）：只读登记路径
+///   （`..` / 系统配置 / 入口文件边界判定复用 `platform::validate_strategy_path_field`），
 ///   1 MiB 上限（config 超限 413）、config 带 etag（issue #1008）。
 /// - `GET /api/strategies/{id}/logs` 与 `GET /api/strategies/{id}/logs/content?name=<file>`
-///   （admin）：列出 / 读取登记 `logs_dir` 下的 `*.log` 普通文件（issue #1008）。
+///   （admin）：列出 / 读取登记 `logs_dir` 下的 `*.log` 普通文件；目标越界 / 系统配置 /
+///   入口文件保护同文件读取（issue #1008）。
 /// 其余子端点（config 保存 / console）由 #1009–#1013 实现。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:

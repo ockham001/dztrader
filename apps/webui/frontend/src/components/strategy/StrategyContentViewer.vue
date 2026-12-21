@@ -2,14 +2,17 @@
 /**
  * 策略只读内容查看器（#1008，契约 rest §2.14 / §4）。
  *
- * 四个标签页按需加载：
+ * 按策略条目的已登记字段展示标签页（契约 rest §4：只展示已登记入口，未登记不显示对应入口）：
+ * - 源码（entry_source）恒显示；配置 / 简介 / 日志仅当 config_path / readme_path / logs_dir
+ *   为非空字符串时显示（缺失 / 空串 / 纯空白视为未登记，不渲染标签也不发请求）；
  * - 源码 / 配置 / 简介：GET /api/strategies/{id}/file?kind=...，各自缓存；
  *   配置只读展示（无编辑控件，编辑在 #1009 独立实现）；简介经 SafeMarkdown 安全渲染。
  * - 日志：GET .../logs 列表 + GET .../logs/content?name=...，仅手动刷新，不做轮询 / 实时 tail；
- *   logs_dir 未登记（404 file_not_registered）显示空态「未登记日志目录」。
+ *   已登记字段但 API 返回 404 file_not_registered（镜像过期兜底）时显示「未登记日志目录」空态。
  *
- * 打开默认第一个标签「源码」；切换策略 / 重新打开时重置全部状态与缓存，并用 sessionToken /
- * logContentSeq 丢弃过期响应，防快速切换时旧策略内容串台。
+ * 打开默认第一个标签「源码」；切换策略 / 重新打开时重置全部状态与缓存；当前 activeTab
+ * 不在可见集合（登记字段收缩等）时回落「源码」；sessionToken / logContentSeq 丢弃过期响应，
+ * 防快速切换时旧策略内容串台。
  */
 import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
@@ -31,12 +34,28 @@ const emit = defineEmits<{
   close: []
 }>()
 
-const tabs: ReadonlyArray<{ key: TabKey; label: string }> = [
+const allTabs: ReadonlyArray<{ key: TabKey; label: string }> = [
   { key: 'entry_source', label: '源码' },
   { key: 'config', label: '配置' },
   { key: 'readme', label: '简介' },
   { key: 'logs', label: '日志' },
 ]
+
+/** 登记路径判定：仅非空字符串算已登记（缺失 / 空串 / 纯空白均视为未登记）。 */
+function hasRegisteredPath(value: string | undefined): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isTabVisible(tab: TabKey, strategy: StrategyItem | null): boolean {
+  if (tab === 'entry_source') return true
+  if (!strategy) return false
+  if (tab === 'config') return hasRegisteredPath(strategy.config_path)
+  if (tab === 'readme') return hasRegisteredPath(strategy.readme_path)
+  return hasRegisteredPath(strategy.logs_dir)
+}
+
+/** 可见标签页：只展示已登记入口对应标签（源码恒显示）。 */
+const visibleTabs = computed(() => allTabs.filter(tab => isTabVisible(tab.key, props.strategy)))
 
 const uid = useId()
 function tabId(key: TabKey): string { return `${uid}-tab-${key}` }
@@ -133,6 +152,7 @@ async function loadFileTab(kind: StrategyFileKind): Promise<void> {
   if (state.status === 'loading' || state.status === 'ready') return
   const strategy = props.strategy
   if (!props.open || !strategy) return
+  if (!isTabVisible(kind, strategy)) return
   const token = sessionToken
   state.status = 'loading'
   state.content = ''
@@ -156,6 +176,7 @@ async function loadLogsList(force = false): Promise<void> {
   if (logsState.status === 'ready' && !force) return
   const strategy = props.strategy
   if (!props.open || !strategy) return
+  if (!isTabVisible('logs', strategy)) return
   const token = sessionToken
   logsState.status = 'loading'
   logsState.error = ''
@@ -183,6 +204,7 @@ async function loadLogsList(force = false): Promise<void> {
 async function fetchLogContent(name: string): Promise<void> {
   const strategy = props.strategy
   if (!props.open || !strategy) return
+  if (!isTabVisible('logs', strategy)) return
   const token = sessionToken
   const seq = ++logContentSeq
   selectedLogName.value = name
@@ -205,6 +227,7 @@ async function fetchLogContent(name: string): Promise<void> {
 }
 
 function selectTab(tab: TabKey): void {
+  if (!visibleTabs.value.some(t => t.key === tab)) return
   activeTab.value = tab
   if (!props.open || !props.strategy) return
   if (tab === 'logs') {
@@ -234,6 +257,8 @@ async function refreshLogs(): Promise<void> {
 
 // 标签页键盘导航（WAI-ARIA tabs：方向键 / Home / End + roving tabindex）。
 function onTabListKeydown(e: KeyboardEvent): void {
+  const tabs = visibleTabs.value
+  if (tabs.length === 0) return
   const currentIndex = tabs.findIndex(t => t.key === activeTab.value)
   if (currentIndex < 0) return
   let nextIndex = currentIndex
@@ -261,6 +286,18 @@ watch(
   },
   { immediate: true },
 )
+
+// 登记字段变化使当前 activeTab 不在可见集合时，回落恒显示的「源码」并按需补载（缓存已就绪则 no-op）。
+watch(
+  () => visibleTabs.value.map(t => t.key).join(','),
+  () => {
+    if (visibleTabs.value.some(t => t.key === activeTab.value)) return
+    activeTab.value = 'entry_source'
+    if (props.open && props.strategy) {
+      void loadFileTab('entry_source')
+    }
+  },
+)
 </script>
 
 <template>
@@ -275,7 +312,7 @@ watch(
         @keydown="onTabListKeydown"
       >
         <button
-          v-for="tab in tabs"
+          v-for="tab in visibleTabs"
           :id="tabId(tab.key)"
           :key="tab.key"
           type="button"
