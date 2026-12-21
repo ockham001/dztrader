@@ -8,6 +8,7 @@ import { notifyOrderTicketReport } from './useOrderTicket'
 import { notifyTdPasswordUpdate } from './tdPasswordUpdate'
 import { notifyTdTransferRsp, notifyTdTransferRtn } from './tdTransfer'
 import { notifyTdBankBalanceRsp } from './tdBankBalance'
+import { notifyStrategyOutput, notifyStrategyOutputUnsubscribed } from './strategyConsoleLive'
 import { useUserManagementStore } from '@/stores/userManagement'
 import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
@@ -313,6 +314,17 @@ registerHandler('strategy_console_config', (payload) => {
   // 整体覆盖、后到覆盖先到；进 snapshot、不进 td_recent、广播给所有连接）。
   // 唯一写入点 strategies store；到达即清保存 pending 并按生效值判定成功/失败。
   useStrategiesStore().applyConsoleConfig(payload)
+})
+
+// 契约 webui-ws §2.3 / §5 第 24 条 / 契约 rest §2.14：策略控制台实时输出按连接定向发送，
+// 不是镜像域；经模块级 hub 转发给打开该策略控制台的面板（面板按 strategy_id 与订阅态过滤）。
+// ack（subscribe/unsubscribe_strategy_output_ack，§2.4）仅表示受理，不注册 handler。
+registerHandler('strategy_output', (payload) => {
+  notifyStrategyOutput(payload)
+})
+
+registerHandler('strategy_output_unsubscribed', (payload) => {
+  notifyStrategyOutputUnsubscribed(payload)
 })
 
 registerHandler('md_rtn_status', (payload) => {

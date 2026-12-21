@@ -8,6 +8,7 @@ import {
   strategyConsoleConfigSaveErrorText,
   strategyConsoleIoErrorText,
   strategyConsoleIoReasonText,
+  strategyOutputUnsubscribedReasonText,
   strategyLoadErrorText,
   strategyRegisterCodeText,
   strategyRegisterResultText,
@@ -280,5 +281,20 @@ describe('strategyConsoleConfig*ErrorText（#1011，契约 rest §2.14「策略�
     expect(strategyConsoleConfigSaveErrorText(new ApiError(400, {
       error: 'invalid console config', code: 'invalid_console_config',
     }))).not.toContain('invalid_console_config')
+  })
+})
+
+describe('strategyOutputUnsubscribedReasonText（#1012，契约 webui-ws §2.3 strategy_output_unsubscribed）', () => {
+  it('send failures / strategy_removed 映射为中文；空值与未知原因给中文兜底且不含机器码', () => {
+    expect(strategyOutputUnsubscribedReasonText('send failures'))
+      .toBe('实时输出推送连续发送失败，已停止订阅')
+    expect(strategyOutputUnsubscribedReasonText('strategy_removed'))
+      .toBe('策略已被移除，实时输出已停止')
+    expect(strategyOutputUnsubscribedReasonText('')).toBe('实时输出已停止')
+    expect(strategyOutputUnsubscribedReasonText(null)).toBe('实时输出已停止')
+    expect(strategyOutputUnsubscribedReasonText(undefined)).toBe('实时输出已停止')
+    const unknown = strategyOutputUnsubscribedReasonText('brand_new_reason')
+    expect(unknown).toBe('实时输出已停止')
+    expect(unknown).not.toContain('brand_new_reason')
   })
 })

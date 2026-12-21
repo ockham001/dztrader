@@ -157,6 +157,21 @@ export function strategyConsoleIoErrorText(error: unknown): string {
   return strategyApiErrorText(error)
 }
 
+// ===== 策略控制台实时输出（#1012，契约 webui-ws §2.3 strategy_output_unsubscribed）=====
+const STRATEGY_OUTPUT_UNSUBSCRIBED_REASON_TEXT: Record<string, string> = {
+  'send failures': '实时输出推送连续发送失败，已停止订阅',
+  strategy_removed: '策略已被移除，实时输出已停止',
+}
+
+/**
+ * 服务端主动退订策略输出原因（`strategy_output_unsubscribed.reason`）→ 可读中文；
+ * 空 / 未知原因走兜底文案，不得只展示机器码原文。
+ */
+export function strategyOutputUnsubscribedReasonText(reason: string | null | undefined): string {
+  if (!reason) return '实时输出已停止'
+  return STRATEGY_OUTPUT_UNSUBSCRIBED_REASON_TEXT[reason] ?? '实时输出已停止'
+}
+
 // ===== 策略控制台保留配置（#1011，契约 rest §2.14「策略控制台保留配置」）=====
 /**
  * 保留配置读取（GET /api/strategy-console/config）失败 → 可读中文：

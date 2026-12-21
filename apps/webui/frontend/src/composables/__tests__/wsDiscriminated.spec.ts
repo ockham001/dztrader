@@ -7,12 +7,14 @@ import type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
   TdBankBalanceRsp, StrategyRegisterResult, StrategyConsoleConfig,
+  StrategyOutputPayload, StrategyOutputUnsubscribedPayload,
+  SubscribeStrategyOutputAck, UnsubscribeStrategyOutputAck,
 } from '@/types/generated'
 
 // 判别联合编译期保障：WsDataByType 的 type→payload 映射必须与契约单源（generated）一致。
 // 若 schema/契约增改字段后未同步，或某键与 generated 类型漂移，本套断言在 type-check 阶段即失败。
 describe('WsDataByType 判别联合（契约单源一致性）', () => {
-  it('type 全集 = 契约 webui-ws §2 S2C 清单（领域消息 + 控制消息 + 7 个 ack）', () => {
+  it('type 全集 = 契约 webui-ws §2 S2C 清单（领域消息 + 控制消息 + 9 个 ack）', () => {
     // 清单真源：docs/frame_contracts/webui-ws.md §2.2 / §2.3 / §2.4
     type ContractS2CTypes =
       | 'snapshot'
@@ -42,6 +44,8 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       | 'td_bank_balance_rsp'
       | 'strategy_register_result'
       | 'strategy_console_config'
+      | 'strategy_output'
+      | 'strategy_output_unsubscribed'
       | 'log_line'
       | 'log_tail_unsubscribed'
       | 'data_changed'
@@ -54,6 +58,8 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       | 'td_disconnect_ack'
       | 'subscribe_log_ack'
       | 'unsubscribe_log_ack'
+      | 'subscribe_strategy_output_ack'
+      | 'unsubscribe_strategy_output_ack'
       | 'query_md_subscriptions_ack'
     expectTypeOf<WsServerMessageType>().toEqualTypeOf<ContractS2CTypes>()
   })
@@ -129,6 +135,12 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
     }>()
   })
 
+  it('strategy_output / strategy_output_unsubscribed 与 generated 同源（契约 webui-ws §2.3 / rest §2.14）', () => {
+    expectTypeOf<WsDataByType['strategy_output']>().toEqualTypeOf<StrategyOutputPayload>()
+    expectTypeOf<WsDataByType['strategy_output_unsubscribed']>()
+      .toEqualTypeOf<StrategyOutputUnsubscribedPayload>()
+  })
+
   it('md_rtn_status / auto_login 与 generated 同源', () => {
     expectTypeOf<WsDataByType['md_rtn_status']>().toEqualTypeOf<MdRtnStatusPayload>()
     expectTypeOf<WsDataByType['auto_login']>().toEqualTypeOf<AutoLoginPayload>()
@@ -160,6 +172,12 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       .toEqualTypeOf<{ account_id: string; ok: boolean }>()
     expectTypeOf<WsDataByType['subscribe_log_ack']>().toEqualTypeOf<{ file: string }>()
     expectTypeOf<WsDataByType['unsubscribe_log_ack']>().toEqualTypeOf<Record<string, never>>()
+    // 契约 webui-ws §2.4 / §3：策略输出订阅 ack（sub/unsub）
+    expectTypeOf<WsDataByType['subscribe_strategy_output_ack']>()
+      .toEqualTypeOf<SubscribeStrategyOutputAck>()
+    expectTypeOf<WsDataByType['unsubscribe_strategy_output_ack']>()
+      .toEqualTypeOf<UnsubscribeStrategyOutputAck>()
+    expectTypeOf<UnsubscribeStrategyOutputAck>().toEqualTypeOf<Record<string, never>>()
     expectTypeOf<WsDataByType['query_md_subscriptions_ack']>()
       .toEqualTypeOf<{ source: string; ok: boolean }>()
   })

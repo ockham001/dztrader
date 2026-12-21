@@ -275,6 +275,21 @@ export function unsubscribeLog(): void {
   send({ type: 'unsubscribe_log', seq: seqCounter })
 }
 
+/**
+ * 策略控制台实时输出订阅（契约 webui-ws §3 / §2.3，仅 admin）：
+ * 单连接同时至多订阅一个策略，重复发送即替换旧目标（切换不推退订通知）。
+ * 订阅成功仅回 ack（表示已受理），实时数据由 `strategy_output` 推送。
+ */
+export function subscribeStrategyOutput(strategyId: string): void {
+  seqCounter++
+  send({ type: 'subscribe_strategy_output', seq: seqCounter, payload: { strategy_id: strategyId } })
+}
+
+export function unsubscribeStrategyOutput(): void {
+  seqCounter++
+  send({ type: 'unsubscribe_strategy_output', seq: seqCounter })
+}
+
 export function useWebSocket(): {
   connectionState: Readonly<Ref<WsConnectionState>>
   lastError: Readonly<Ref<string | null>>
@@ -286,6 +301,8 @@ export function useWebSocket(): {
   tdDisconnect: typeof tdDisconnect
   subscribeLog: typeof subscribeLog
   unsubscribeLog: typeof unsubscribeLog
+  subscribeStrategyOutput: typeof subscribeStrategyOutput
+  unsubscribeStrategyOutput: typeof unsubscribeStrategyOutput
 } {
   return {
     connectionState: readonly(connectionState),
@@ -298,5 +315,7 @@ export function useWebSocket(): {
     tdDisconnect,
     subscribeLog,
     unsubscribeLog,
+    subscribeStrategyOutput,
+    unsubscribeStrategyOutput,
   }
 }

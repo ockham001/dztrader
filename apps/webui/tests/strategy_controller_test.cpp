@@ -13,6 +13,7 @@
 
 #include "strategy_controller.h"
 
+#include "fake_ws_connection.h"
 #include "ready_shm_fixture.h"
 #include "strategy_domain_service.h"
 #include "strategy_files.h"
@@ -32,7 +33,6 @@
 
 #include <sqlite3.h>
 
-#include <chrono>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -43,7 +43,6 @@
 #include <limits>
 #include <memory>
 #include <regex>
-#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -977,36 +976,7 @@ TEST_F(StrategyControllerTest, RemoveSuccessReturns200AndWritesRemoveFrame) {
 // WsController::send_to_user（契约 webui-ws §2.3 strategy_register_result 定向发送）
 // ============================================================================
 
-/// 假 WS 连接：记录 send 文本；throw_on_send=true 时抛异常（测试单连接失败隔离）。
-class FakeConnection : public drogon::WebSocketConnection {
-public:
-    std::vector<std::string> sent;
-    bool throw_on_send = false;
-
-    void send(const char* msg, uint64_t len, drogon::WebSocketMessageType) override {
-        if (throw_on_send) {
-            throw std::runtime_error("fake send failure");
-        }
-        sent.emplace_back(msg, static_cast<size_t>(len));
-    }
-    void send(std::string_view msg, drogon::WebSocketMessageType) override {
-        if (throw_on_send) {
-            throw std::runtime_error("fake send failure");
-        }
-        sent.emplace_back(msg);
-    }
-    void sendJson(const Json::Value&, drogon::WebSocketMessageType) override {}
-    const trantor::InetAddress& localAddr() const override { return address_; }
-    const trantor::InetAddress& peerAddr() const override { return address_; }
-    bool connected() const override { return true; }
-    bool disconnected() const override { return false; }
-    void shutdown(drogon::CloseCode, const std::string&) override {}
-    void forceClose() override {}
-    void setPingMessage(const std::string&, const std::chrono::duration<double>&) override {}
-    void disablePing() override {}
-
-    trantor::InetAddress address_;
-};
+using FakeConnection = dztrader::test::FakeWebSocketConnection;
 
 class StrategyControllerWsSendTest : public ::testing::Test {
 protected:
@@ -1033,7 +1003,7 @@ protected:
         cfg_.jwt_secret = "test_secret_strategy_send_to_user";
         cfg_.admin_password_is_default = false;
         controller_ = std::make_shared<WsController>(cfg_, repo_, nullptr, nullptr, *mirror_,
-                                                     *md_control_, *td_control_);
+                                                     *md_control_, *td_control_, *process_mirror_);
     }
 
     void TearDown() override {

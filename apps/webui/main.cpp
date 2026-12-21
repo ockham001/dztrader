@@ -15,6 +15,7 @@
 #include "system_info.h"
 #include "auth_controller.h"
 #include "ws_controller.h"
+#include "ws_strategy_output.h"
 #include "event_monitor.h"
 #include "frame_router.h"
 #include "shm_writer.h"
@@ -309,7 +310,8 @@ int main(int argc, char* argv[]) {
     auto td_control_domain = std::make_shared<dztrader::webui::TdControlDomainService>(
         *td_account_registry, *process_mirror, shm_writer.get());
     auto ws_ctrl = std::make_shared<dztrader::webui::WsController>(
-        cfg, repo, event_writer, self_log, *mirror_store, *md_control_domain, *td_control_domain);
+        cfg, repo, event_writer, self_log, *mirror_store, *md_control_domain, *td_control_domain,
+        *process_mirror);
     drogon::app().registerController(ws_ctrl);
 
     // 策略注册结果领域服务（契约 process RTN_STRATEGY_REGISTER / rest §2.14 / webui-ws §2.3）：
@@ -684,6 +686,9 @@ int main(int argc, char* argv[]) {
         [process_domain, td_account_registry, td_account_mirror_cleanup, ws_ctrl](
             const std::string&, const nlohmann::json& p) {
             process_domain->on_rtn_process_config(p);
+            // 策略被移除/条目非策略：向订阅该策略的连接推 strategy_output_unsubscribed
+            // {reason:"strategy_removed"} 并清除订阅（契约 webui-ws §2.3/§3）
+            ws_ctrl->on_rtn_process_config(p);
             // 网关被移除时清掉该网关的账户注册表条目（内存 + platform.db，契约 td-config §5）。
             // 全量进程配置帧的条目消失 = 进程已移除（契约 process），只对 `dztd_*` 生效——
             // 注册表只装交易网关的账户，别的进程名不该影响它。
@@ -783,6 +788,21 @@ int main(int argc, char* argv[]) {
         [strategy_console_domain](const std::string&, const nlohmann::json& p) {
             strategy_console_domain->on_rtn_strategy_console_config(p);
         });
+    // 策略输出帧（契约 strategy DZ_FRAME_OUTPUT_UI / webui-ws §2.3/§3）：register_raw handler
+    // 在监听线程同步执行（FrameView 仅此有效）——校验并拷贝 strategy_id/content 后经
+    // router.poster() 投递到 IO 线程（getIOLoop(0)，与 WS/REST 同线程串行），再定向转发给
+    // 订阅该策略的连接；严禁捕获 FrameView 引用（投递后 SHM 写入位置移动、指针失效）。
+    const auto output_ui_poster = router.poster();
+    router.register_raw(DZ_FRAME_OUTPUT_UI,
+                        [poster = output_ui_poster, ws_ctrl](const dztrader::shm::FrameView& v) {
+                            auto frame = dztrader::webui::parse_output_ui_frame(v);
+                            if (!frame.has_value()) {
+                                return;
+                            }
+                            poster([ws_ctrl, frame = std::move(*frame)]() {
+                                ws_ctrl->forward_strategy_output(frame.strategy_id, frame.content);
+                            });
+                        });
 
     // 启动事件通道监听线程（替代原 50ms 轮询的 event channel 部分）
     // EventMonitor 由 main 持有并直调（Task 8 去掉 WsController 委托链），构造见帧路由注册处

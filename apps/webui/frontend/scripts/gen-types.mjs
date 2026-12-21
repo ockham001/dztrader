@@ -42,6 +42,13 @@ for (const [name, def] of Object.entries(schema.$defs ?? {})) {
     lines.push('')
   } else if (def.type === 'object') {
     if (def.description) lines.push(`// ${def.description}`)
+    // 空载荷对象（如 unsubscribe_strategy_output_ack{}）生成 Record<string, never>：
+    // 空 interface 会触发 @typescript-eslint/no-empty-object-type，且与 unsubscribe_log_ack 口径一致。
+    if (Object.keys(def.properties ?? {}).length === 0) {
+      lines.push(`export type ${name} = Record<string, never>`)
+      lines.push('')
+      continue
+    }
     lines.push(`export interface ${name} {`)
     const props = def.properties ?? {}
     const required = new Set(def.required ?? [])

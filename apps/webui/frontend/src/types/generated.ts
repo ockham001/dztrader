@@ -1219,3 +1219,36 @@ export interface StrategyConsoleConfig {
     /** 后台清理周期秒数（正整数；默认 3600；主进程校验 >0 且低于 60 钳为 60 后生效） */
     cleanup_interval_sec: number
 }
+
+// 策略输出方向（契约 webui-ws §2.3 strategy_output：in = dzweb 接受控制台输入的回显，out = OUTPUT_UI 转发）
+export type StrategyOutputDirection = 'in' | 'out'
+
+// 策略控制台实时输出（契约 webui-ws §2.3 strategy_output / 契约 rest §2.14）：按连接定向发送、只发订阅该策略的连接，不是镜像域、不进 snapshot / td_recent、不广播
+export interface StrategyOutputPayload {
+    /** 订阅的策略 ID（与订阅目标一致） */
+    strategy_id: string
+    direction: StrategyOutputDirection
+    /** UTC epoch 毫秒：out 取 dzweb 收到并转发 OUTPUT_UI 的时刻，in 取 dzweb 接受输入的时刻；与策略库落库 ts（主进程收帧时刻）可能毫秒级不同、不要求相等 */
+    ts: number
+    /** 完整原文（可能已在 SDK 写侧按单页上限截断，最大约 1 MiB；非法 UTF-8 字节已替换为 U+FFFD） */
+    content: string
+}
+
+// 服务端主动退订策略输出的原因（契约 webui-ws §2.3 strategy_output_unsubscribed：send failures = 连续发送失败，沿用 log tail 连续失败 3 次口径；strategy_removed = 策略被移除等）
+export type StrategyOutputUnsubscribedReason = 'send failures' | 'strategy_removed'
+
+// 服务端主动退订策略输出通知（契约 webui-ws §2.3 strategy_output_unsubscribed）：发送后清除该连接对应的策略输出订阅
+export interface StrategyOutputUnsubscribedPayload {
+    /** 被退订的策略 ID */
+    strategy_id: string
+    reason: StrategyOutputUnsubscribedReason
+}
+
+// subscribe_strategy_output 控制消息 ACK（契约 webui-ws §2.4）：仅表示 dzweb 已受理（已替换本连接旧订阅并写入事件通道），不代表已有数据
+export interface SubscribeStrategyOutputAck {
+    /** 原样回填的订阅策略 ID */
+    strategy_id: string
+}
+
+// unsubscribe_strategy_output 控制消息 ACK（契约 webui-ws §2.4）：空载荷，仅表示已清除本连接的策略输出订阅
+export type UnsubscribeStrategyOutputAck = Record<string, never>

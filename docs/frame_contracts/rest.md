@@ -1802,8 +1802,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **契约先行标注**（待实现符号；实现落地后移除对应标注）：
 
-<!-- pending-symbol: subscribe_strategy_output (#1012) -->
-<!-- pending-symbol: strategy_output (#1012) -->
 <!-- pending-symbol: input_too_long (#1013) -->
 <!-- pending-symbol: strategy_not_running (#1013) -->
 

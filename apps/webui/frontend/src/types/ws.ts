@@ -8,6 +8,8 @@ import type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordUpdateRsp, TdTransferRsp, TdBankBalanceRsp,
   StrategyRegisterResult, StrategyConsoleConfig,
+  StrategyOutputPayload, StrategyOutputUnsubscribedPayload,
+  SubscribeStrategyOutputAck, UnsubscribeStrategyOutputAck,
 } from './generated'
 
 // 服务端 → 客户端每类消息的 data 载荷类型（判别联合核心）
@@ -67,6 +69,11 @@ export interface WsDataByType {
   // 契约 webui-ws §2.1/§2.2 / 契约 rest §2.14：策略控制台保留配置镜像域（全量四字段、整体覆盖，
   // 后到覆盖先到；进 snapshot、不进 td_recent、广播给所有连接；保存 pending 的唯一清除信号）
   strategy_console_config: StrategyConsoleConfig
+  // 契约 webui-ws §2.3 / 契约 rest §2.14：策略控制台实时输出（按连接定向发送、只发订阅该策略的
+  // 连接；不是镜像域，不进 snapshot / td_recent、不广播；无 id，历史行 id 仅 REST 行字段）
+  strategy_output: StrategyOutputPayload
+  // 契约 webui-ws §2.3：服务端主动退订策略输出（发送失败 / 策略被移除），发送后该连接订阅已清除
+  strategy_output_unsubscribed: StrategyOutputUnsubscribedPayload
   // 契约 webui-ws §2.4 控制消息 ACK（payload 键）
   md_connect_ack: { source: string; ok: boolean }
   md_disconnect_ack: { source: string; ok: boolean }
@@ -76,6 +83,8 @@ export interface WsDataByType {
   td_disconnect_ack: { account_id: string; ok: boolean }
   subscribe_log_ack: { file: string }
   unsubscribe_log_ack: Record<string, never>
+  subscribe_strategy_output_ack: SubscribeStrategyOutputAck
+  unsubscribe_strategy_output_ack: UnsubscribeStrategyOutputAck
   query_md_subscriptions_ack: { source: string; ok: boolean }
 }
 
@@ -99,6 +108,8 @@ export type WsServerMessage<T extends WsServerMessageType = WsServerMessageType>
 // 客户端 → 服务端
 export type WsClientMessageType = 'ping' | 'md_connect' | 'md_disconnect'
   | 'td_connect' | 'td_disconnect'
-  | 'subscribe_log' | 'unsubscribe_log' | 'query_md_subscriptions'
+  | 'subscribe_log' | 'unsubscribe_log'
+  | 'subscribe_strategy_output' | 'unsubscribe_strategy_output'
+  | 'query_md_subscriptions'
 
 export interface WsClientMessage { type: WsClientMessageType; seq?: number; payload?: Record<string, unknown> }
