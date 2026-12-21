@@ -4,8 +4,9 @@
 # 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5s，见下方 #988 段）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
 #   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
-#     （只判 staged 的 TU；找不到 build/**/compile_commands.json 时打印一次提示后跳过，
-#      不阻断——全新 clone 没有构建树，见下方 #711 段）
+#     （只判 staged 的 TU；找不到编译数据库时打印一次提示后跳过，不阻断——全新 clone
+#      没有构建树，见下方 #711 段；自动发现取根副本与 build/*/*/*/compile_commands.json
+#      中 mtime 最新的一份，见 scripts/check_include_hygiene.py 的 find_compile_commands()）
 #   - apps/、libs/ 或 strategies/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
 #   - docs/、根文档，或代码扫描根（apps/、libs/、strategies/、scripts/、cmake/、.github/
 #     与根构建/配置文件 CMakeLists.txt / CMakePresets.json / conanfile.py / package.json，

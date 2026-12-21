@@ -77,8 +77,11 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
 ## 前提与降级
 
   - 需要 `compile_commands.json`（`CMakeLists.txt` 已开 `CMAKE_EXPORT_COMPILE_COMMANDS`，
-    `setup` 后落在 `build/<plat>/<arch>/<cfg>/`，并软链到项目根）。**自动探测不到时打印
-    `SKIP` 并 exit 0，不判红**——CI 的 `linux` / `linux-pr` job 把 `Repo preflight (C 段)`
+    `setup` 后落在 `build/<plat>/<arch>/<cfg>/`，并拷一份到项目根给 clangd）。自动模式在
+    根副本与 `build/*/*/*/compile_commands.json` 候选中取 mtime 最新的一份（同 mtime 时
+    build 树 DB 优先），根副本陈旧不会遮蔽 build 树 DB 的新 TU（#1038）。
+    **自动探测不到时打印 `SKIP` 并 exit 0，不判红**——CI 的 `linux` / `linux-pr` job 把
+    `Repo preflight (C 段)`
     排在 `Setup (conan install + cmake configure)` **之前**，全新 checkout 两者都没有
     （均 gitignore），判红会让每张 PR 直接红。口径与同文件的 `check_build_info()` 一致
     （「CI 与本地都可能没有 install/……用 `|| true` 而不是 `|| return`」）。
@@ -133,7 +136,8 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
     「只判了 4/5 个文件」会显示成通过，而这正是本检查存在的理由（#698 的收尾才发现）。
   - 路径不在磁盘上（staged 删除 / 改名）→ 同样 exit 2。
   自动探测不到编译数据库时仍是 **SKIP + exit 0**（与全仓模式同口径，见上），因为
-  pre-commit 在全新 clone 上找不到 `build/**/compile_commands.json` 时不能拦提交。
+  pre-commit 在全新 clone 上找不到任何编译数据库候选（根副本与 `build/*/*/*/` 都缺）时
+  不能拦提交。
 
 `--files` 与 `--update-baseline` 互斥（exit 2）：在子集上写基线会把子集外的存量条目
 全部删掉，「只许收缩」的子集断言反而会放行——那等于静默废掉其余文件的基线。
@@ -317,18 +321,37 @@ def find_compile_commands(root: Path, explicit: str | None) -> Path | None:
       - 显式 `--compile-commands` 给了却不存在 → EnvError（用户明确要求了，不能忽略）；
       - 自动探测不到 → None（调用方按「跳过」处理，并打印为什么跳过）；
       - 探测到 → 路径。
+
+    自动探测的候选有两类（#1038）：
+      - `build/*/*/*/compile_commands.json`：CMake configure 的直接产物；
+      - 仓库根 `compile_commands.json`：给 clangd 用的便利副本（`setup.sh` 与完整构建的
+        `copy_compile_commands` ALL 目标会刷新它；只 configure 或 `--target` 局部构建则
+        不会，此时它可能落后于 build 树 DB）。
+
+    多个候选并存时取 **mtime 最新**的一份（mtime 相同则 build 树 DB 优先）：若固定优先
+    根副本，只在 build 树 DB 里出现的新 TU 会因不在所选 DB 里而被全仓扫描静默跳过——
+    #1009 的局部 preflight 就因此报过假绿。只选一份、不合并多个候选：Release / Debug /
+    Asan 的 `-D` / `-O` 编译参数互不兼容，合并会把别的 config 的参数混进同一判定。
+    显式 `--compile-commands` 严格按给定路径，不参与这套自动选择。
     """
     if explicit:
         path = Path(explicit).resolve()
         if not path.is_file():
             raise EnvError(f"compile_commands.json not found | path={path}")
         return path
-    candidates = [root / "compile_commands.json"]
-    candidates += sorted(root.glob("build/*/*/*/compile_commands.json"))
-    for path in candidates:
-        if path.is_file():
-            return path.resolve()
-    return None
+    root_copy = root / "compile_commands.json"
+    candidates = [root_copy] if root_copy.is_file() else []
+    candidates += [p for p in sorted(root.glob("build/*/*/*/compile_commands.json"))
+                   if p.is_file()]
+    if not candidates:
+        return None
+
+    def rank(path: Path) -> tuple[int, int, str]:
+        # mtime 相同（粗粒度时间戳 / 同刻拷贝）时 build 树 DB 胜出：它才是 CMake 的直接
+        # 产物，根副本只是派生拷贝。路径字典序兜底保证选择确定性。
+        return (path.stat().st_mtime_ns, int(path != root_copy), path.as_posix())
+
+    return max(candidates, key=rank).resolve()
 
 
 def compiler_argv(entry: dict) -> list[str]:
@@ -722,7 +745,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default=str(DEFAULT_ROOT),
                         help="仓库根（默认脚本上一级）")
     parser.add_argument("--compile-commands", default=None,
-                        help="compile_commands.json 路径（默认自动在 build/*/*/*/ 下找）")
+                        help="compile_commands.json 路径（默认在根副本与 "
+                             "build/*/*/*/compile_commands.json 中取 mtime 最新的一份）")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4),
                         help="并发度（默认 CPU 数，上限 8）")
     parser.add_argument("--files", nargs="+", default=None, metavar="PATH",
