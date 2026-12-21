@@ -102,12 +102,13 @@ TEST_F(StrategyIoWriterTest, EnqueueReturnsImmediatelyWhileSinkBlocked) {
     });
     const bool returned_while_sink_blocked =
         wait_until([&enqueued]() { return enqueued.load(std::memory_order_acquire); });
+    // 释放闸门前断言：sink 仍阻塞时入队已完成、无丢弃且写线程尚未落库
+    EXPECT_EQ(writer.dropped_count(), 0u);
+    EXPECT_EQ(writer.written_count(), 0u);
     // 先释放闸门再 join，避免阻塞实现下测试线程永久挂死
     gate->release_now();
     producer.join();
     EXPECT_TRUE(returned_while_sink_blocked);
-    EXPECT_EQ(writer.dropped_count(), 0u);
-    EXPECT_EQ(writer.written_count(), 0u);
 
     EXPECT_TRUE(writer.flush_and_stop(5000ms));
     EXPECT_EQ(writer.written_count(), 9u);
