@@ -13,7 +13,7 @@
 抄窄 → 200+ 条候选、抽检即误报。本文件把结论钉成用例，防止后续「顺手简化」把
 二段闸门拆回单段：
 
-## 锁七件事
+## 锁八件事
 
 1. **真孤儿必报**：include 了、正文零命中、删掉仍编得过 → 报（`test_true_orphan_reported`）。
 2. **真使用不报**：删掉就编不过 → 不报（`test_used_include_not_reported`）。
@@ -670,7 +670,8 @@ class MissingCompileCommandsTest(unittest.TestCase):
 class CompileDatabaseDiscoveryTest(unittest.TestCase):
     """自动发现编译数据库（#1038）：陈旧根副本不得遮蔽 build 树 DB 的新 TU。
 
-    根副本只在 `setup` 时拷贝一次；之后新增 C++ 源文件并重新 configure/构建，只更新
+    根副本由 `setup` 拷贝、完整构建时由 CMake 的 ALL 目标刷新；但只 configure 或
+    `--target` 局部构建（不触发 ALL 目标）后，新增 C++ 源文件的 configure 只更新
     `build/*/*/*/compile_commands.json`，根副本保持陈旧。旧实现在候选顺序里固定优先
     根副本 → 新 TU 不在所选 DB 里，被全仓扫描静默跳过（#1009 的局部 preflight 因此
     报 `include-hygiene: OK` 的假绿）。
@@ -678,7 +679,8 @@ class CompileDatabaseDiscoveryTest(unittest.TestCase):
     本组锁三件事：
       1. 根副本陈旧（缺新 TU）、build 树 DB 含新 TU 时，自动模式全仓检查判定新 TU 的
          孤儿 include（exit 1），而不是静默 OK。
-      2. 多个候选并存时取 mtime 最新的一份（含多个 build 树 DB 的场景）。
+      2. 多个候选并存时取 mtime 最新的一份（含多个 build 树 DB 的场景）；mtime 相同时
+         build 树 DB 优先（不被陈旧根副本遮蔽）。
       3. 显式 `--compile-commands` 仍严格按指定路径；`--files --allow-missing-files`
          的 hook 口径不退化（新 TU 在最新 DB 里要被判，不在任何 DB 里仍 note + SKIP）。
     """
@@ -763,6 +765,15 @@ class CompileDatabaseDiscoveryTest(unittest.TestCase):
         self._stamp(root_db, 1_600_000_050)
         self._stamp(release_db, 1_600_000_100)
 
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("new.cpp: orphan include <chrono>", result.stdout)
+
+    def test_equal_mtime_prefers_build_tree_db_over_root_copy(self) -> None:
+        """mtime 相同（粗粒度时间戳 / 同刻拷贝）时 build 树 DB 优先，仍判到新 TU。"""
+        root_db, build_db, _new = self._stale_root_fresh_build()
+        self._stamp(root_db, 1_600_000_000)
+        self._stamp(build_db, 1_600_000_000)
         result = self.run_checker()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("new.cpp: orphan include <chrono>", result.stdout)

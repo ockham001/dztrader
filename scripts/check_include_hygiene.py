@@ -80,8 +80,8 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
     `setup` 后落在 `build/<plat>/<arch>/<cfg>/`，并拷一份到项目根给 clangd）。自动模式在
     根副本与 `build/*/*/*/compile_commands.json` 候选中取 mtime 最新的一份（同 mtime 时
     build 树 DB 优先），根副本陈旧不会遮蔽 build 树 DB 的新 TU（#1038）。
-    **自动探测不到时打印
-    `SKIP` 并 exit 0，不判红**——CI 的 `linux` / `linux-pr` job 把 `Repo preflight (C 段)`
+    **自动探测不到时打印 `SKIP` 并 exit 0，不判红**——CI 的 `linux` / `linux-pr` job 把
+    `Repo preflight (C 段)`
     排在 `Setup (conan install + cmake configure)` **之前**，全新 checkout 两者都没有
     （均 gitignore），判红会让每张 PR 直接红。口径与同文件的 `check_build_info()` 一致
     （「CI 与本地都可能没有 install/……用 `|| true` 而不是 `|| return`」）。
@@ -136,7 +136,8 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
     「只判了 4/5 个文件」会显示成通过，而这正是本检查存在的理由（#698 的收尾才发现）。
   - 路径不在磁盘上（staged 删除 / 改名）→ 同样 exit 2。
   自动探测不到编译数据库时仍是 **SKIP + exit 0**（与全仓模式同口径，见上），因为
-  pre-commit 在全新 clone 上找不到 `build/**/compile_commands.json` 时不能拦提交。
+  pre-commit 在全新 clone 上找不到任何编译数据库候选（根副本与 `build/*/*/*/` 都缺）时
+  不能拦提交。
 
 `--files` 与 `--update-baseline` 互斥（exit 2）：在子集上写基线会把子集外的存量条目
 全部删掉，「只许收缩」的子集断言反而会放行——那等于静默废掉其余文件的基线。
@@ -323,8 +324,9 @@ def find_compile_commands(root: Path, explicit: str | None) -> Path | None:
 
     自动探测的候选有两类（#1038）：
       - `build/*/*/*/compile_commands.json`：CMake configure 的直接产物；
-      - 仓库根 `compile_commands.json`：`setup.sh` 在 configure 后拷给 clangd 的便利副本，
-        之后新增 C++ 源文件并重新 configure/构建**不会**刷新它。
+      - 仓库根 `compile_commands.json`：给 clangd 用的便利副本（`setup.sh` 与完整构建的
+        `copy_compile_commands` ALL 目标会刷新它；只 configure 或 `--target` 局部构建则
+        不会，此时它可能落后于 build 树 DB）。
 
     多个候选并存时取 **mtime 最新**的一份（mtime 相同则 build 树 DB 优先）：若固定优先
     根副本，只在 build 树 DB 里出现的新 TU 会因不在所选 DB 里而被全仓扫描静默跳过——
