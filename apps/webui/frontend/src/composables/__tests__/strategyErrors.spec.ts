@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import {
   strategyApiErrorText,
+  strategyConfigSaveErrorText,
   strategyLoadErrorText,
   strategyRegisterCodeText,
   strategyRegisterResultText,
@@ -76,6 +77,21 @@ describe('strategyApiErrorText（契约 rest §2.14 错误表）', () => {
     expect(strategyApiErrorText(new Error('network down'))).toBe('network down')
     expect(strategyApiErrorText(null)).toBe('请求失败，请重试')
   })
+
+  it('配置保存错误码映射为可读中文（#1009，契约 rest §2.14 错误表）', () => {
+    expect(strategyApiErrorText(new ApiError(409, { error: 'strategy running', code: 'strategy_running' })))
+      .toBe('策略运行中，停止后才能编辑配置')
+    expect(strategyApiErrorText(new ApiError(409, { error: 'restart pending', code: 'restart_pending' })))
+      .toBe('策略崩溃后挂起重启中，暂不可编辑配置')
+    expect(strategyApiErrorText(new ApiError(409, { error: 'etag mismatch', code: 'etag_mismatch' })))
+      .toBe('配置已被其他会话修改，请重新加载后再保存')
+    expect(strategyApiErrorText(new ApiError(400, {
+      error: 'invalid config syntax', code: 'invalid_config_syntax',
+    }))).toBe('配置语法错误')
+    expect(strategyApiErrorText(new ApiError(400, {
+      error: 'unsupported config format', code: 'unsupported_config_format',
+    }))).toBe('不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）')
+  })
 })
 
 describe('strategyLoadErrorText', () => {
@@ -83,5 +99,60 @@ describe('strategyLoadErrorText', () => {
     expect(strategyLoadErrorText(new ApiError(403, { error: 'admin required' }))).toBe('无权限查看策略列表')
     expect(strategyLoadErrorText(new ApiError(500, { error: 'boom' }))).toBe('加载策略列表失败，请重试')
     expect(strategyLoadErrorText(new Error('x'))).toBe('加载策略列表失败，请重试')
+  })
+})
+
+describe('strategyConfigSaveErrorText（#1009，契约 rest §2.14「配置保存」/ 错误表）', () => {
+  it('语法错误：拼接 1 起始行 / 列与后端可读原因', () => {
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: 'unexpected token }', code: 'invalid_config_syntax', line: 3, column: 5,
+    }))).toBe('语法错误：第 3 行第 5 列 — unexpected token }')
+  })
+
+  it('语法错误缺 line / column 仍展示原因；仅有行号时展示行号；缺原因时回落通用语法错误', () => {
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: 'bad yaml', code: 'invalid_config_syntax',
+    }))).toBe('语法错误：bad yaml')
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: 'bad json', code: 'invalid_config_syntax', line: 2,
+    }))).toBe('语法错误：第 2 行 — bad json')
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: 'bad ini', code: 'invalid_config_syntax', column: 7,
+    }))).toBe('语法错误：第 7 列 — bad ini')
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: '', code: 'invalid_config_syntax', line: 4, column: 2,
+    }))).toBe('语法错误：第 4 行第 2 列')
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: '', code: 'invalid_config_syntax',
+    }))).toBe('配置语法错误')
+  })
+
+  it('409 三类冲突与格式 / 大小错误分类文案', () => {
+    expect(strategyConfigSaveErrorText(new ApiError(409, {
+      error: 'etag mismatch', code: 'etag_mismatch',
+    }))).toBe('配置已被其他会话修改，请重新加载后再保存')
+    expect(strategyConfigSaveErrorText(new ApiError(409, {
+      error: 'strategy running', code: 'strategy_running',
+    }))).toBe('策略运行中，停止后才能编辑配置')
+    expect(strategyConfigSaveErrorText(new ApiError(409, {
+      error: 'restart pending', code: 'restart_pending',
+    }))).toBe('策略崩溃后挂起重启中，暂不可编辑配置')
+    expect(strategyConfigSaveErrorText(new ApiError(400, {
+      error: 'unsupported config format', code: 'unsupported_config_format',
+    }))).toBe('不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）')
+    expect(strategyConfigSaveErrorText(new ApiError(413, {
+      error: 'config too large', code: 'config_too_large',
+    }))).toBe('配置文件过大（超过 1 MiB）')
+  })
+
+  it('非语法类错误回落 strategyApiErrorText：503 / 未知 code / 超时 / 非 ApiError', () => {
+    expect(strategyConfigSaveErrorText(new ApiError(503, { error: 'shm writer not available' })))
+      .toBe('请求未到达主进程，请重试')
+    expect(strategyConfigSaveErrorText(new ApiError(409, { error: 'other readable', code: 'brand_new' })))
+      .toBe('other readable')
+    expect(strategyConfigSaveErrorText(new ApiTimeoutError(10_000)))
+      .toBe('请求超时，请刷新配置确认是否已保存')
+    expect(strategyConfigSaveErrorText(new Error('network down'))).toBe('network down')
+    expect(strategyConfigSaveErrorText(null)).toBe('请求失败，请重试')
   })
 })

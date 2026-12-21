@@ -1,7 +1,8 @@
 import { api } from './client'
 import type {
-  StrategyCreateBody, StrategyFileKind, StrategyFileResponse, StrategyItem,
-  StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
+  StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyCreateBody, StrategyFileKind,
+  StrategyFileResponse, StrategyItem, StrategyLogContentResponse, StrategyLogsResponse,
+  StrategyPatchBody,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -27,6 +28,7 @@ export interface StrategyControlResponse {
 // - POST   /api/strategies/{id}/start、POST .../stop、DELETE /api/strategies/{id}
 //          admin：200 {ok:true} 只表示已写事件通道，生效以 WS process_config / process_status 镜像为准
 // - GET    /api/strategies/{id}/file?kind=entry_source|config|readme    admin：只读查看登记文件
+// - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
 // - GET    /api/strategies/{id}/logs/content?name=<file>               admin：读取指定 *.log 内容
 export const strategiesApi = {
@@ -47,6 +49,10 @@ export const strategiesApi = {
   file: (id: string, kind: StrategyFileKind) =>
     api.get<StrategyFileResponse>(
       `/api/strategies/${encodeURIComponent(id)}/file?kind=${encodeURIComponent(kind)}`,
+    ),
+  saveConfig: (id: string, body: StrategyConfigSaveBody) =>
+    api.put<StrategyConfigSaveResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/config`, body,
     ),
   logs: (id: string) =>
     api.get<StrategyLogsResponse>(`/api/strategies/${encodeURIComponent(id)}/logs`),

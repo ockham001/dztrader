@@ -36,6 +36,7 @@ add_library(dzweb_obj OBJECT
     market_source_ops.cpp
     strategy_controller.cpp
     strategy_files.cpp
+    strategy_config.cpp
     strategy_domain_service.cpp
     log_service.cpp
     log_controller.cpp
@@ -84,6 +85,7 @@ target_link_libraries(dzweb_obj PUBLIC
     dzlog
     dzplatform_headers
     toml11::toml11
+    yaml-cpp::yaml-cpp
     OpenSSL::Crypto
     SQLite::SQLite3
     spdlog::spdlog

@@ -3,8 +3,9 @@
  * 策略管理页（#1006，契约 rest §2.14 / §4）：替换原 `/strategy` 占位页。
  *
  * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 /
- * 启动/停止/移除（#1007）+ 注册等待/成功/失败 + 非管理员只读。文件/日志/简介（#1008）、
- * 配置在线编辑（#1009）、控制台（#1010–#1013）不在本页实现。
+ * 启动/停止/移除（#1007）+ 注册等待/成功/失败 + 非管理员只读。文件/日志/简介（#1008）与
+ * 配置在线编辑（#1009）经「查看内容」打开的 StrategyContentViewer 提供；
+ * 控制台（#1010–#1013）不在本页实现。
  *
  * 数据源：store 的 `strategies`（REST GET /api/strategies 首次/刷新 + process_config /
  * process_status 实时镜像合并）。注册 pending 只由匹配当前 request_id 的 WS
@@ -424,19 +425,25 @@ async function submitEdit(): Promise<void> {
   editOpen.value = false
 }
 
-// ===== 只读查看内容（#1008，契约 rest §2.14）=====
+// ===== 查看内容 / 在线编辑配置（#1008 / #1009，契约 rest §2.14）=====
 const contentOpen = ref(false)
-const contentTarget = ref<StrategyItem | null>(null)
+// 按 name 从实时列表派生：策略状态（state / enabled / restart_pending）变化时查看器同步跟随，
+// 配置编辑器的可编辑判定与禁用原因随之更新。
+const contentTargetName = ref<string | null>(null)
+const contentTarget = computed<StrategyItem | null>(() => {
+  if (!contentTargetName.value) return null
+  return strategies.value.find(item => item.name === contentTargetName.value) ?? null
+})
 
 function openContentModal(item: StrategyItem): void {
   if (!isAdmin.value) return
-  contentTarget.value = item
+  contentTargetName.value = item.name
   contentOpen.value = true
 }
 
 function closeContentModal(): void {
   contentOpen.value = false
-  contentTarget.value = null
+  contentTargetName.value = null
 }
 </script>
 
