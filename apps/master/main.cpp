@@ -302,6 +302,8 @@ int main(int argc, char* argv[]) {
     // 启动 shm 周期任务 (60s PageCleaner + event channel 信号量监听 + event 通道维护任务)
     shm_mgr->start_periodic_tasks(ioc);
     shm_mgr->start_event_shm_maintenance(ioc);
+    // 策略 I/O 清理维护定时器（低频维护，只向写线程投递清理命令；未注入写线程时不启动）
+    shm_mgr->start_strategy_cleanup(ioc);
 
     // 9. 并行启动所有子进程（单个失败不阻止其他进程）
     supervisor.start_all();

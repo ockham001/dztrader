@@ -298,6 +298,21 @@ bool ShmWriter::write_strategy_register_req(int64_t request_id, const nlohmann::
     }
 }
 
+bool ShmWriter::write_set_strategy_console_config(const nlohmann::json& payload) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 无 instance_id 帧: platform::write_ext_json 内部不抛异常, 返回 bool 标识写入结果
+    const bool ok =
+        platform::write_ext_json(*event_writer_, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, payload);
+    if (ok) {
+        spdlog::info("set strategy console config written");
+    } else {
+        spdlog::error("write set strategy console config failed");
+    }
+    return ok;
+}
+
 void ShmWriter::write_query_all() {
     if (!event_writer_) {
         return;

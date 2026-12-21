@@ -70,6 +70,14 @@ public:
     /// 用于读取状态字段（含 master 权威的可选 restart_pending，契约 rest §2.14 / process）。
     std::optional<nlohmann::json> get_status_json(const std::string& name) const;
 
+    /// 整体覆盖策略控制台保留配置镜像（dztraderd.strategy_console_config；
+    /// RTN_STRATEGY_CONSOLE_CONFIG 全量四字段对象，后到覆盖先到，契约 process）。
+    void update_console_config(const nlohmann::json& config);
+
+    /// 获取策略控制台保留配置镜像（dztraderd.strategy_console_config；镜像未就绪 /
+    /// 非对象返回 nullopt）。用于 GET /api/strategy-console/config（契约 rest §2.14）。
+    std::optional<nlohmann::json> get_console_config() const;
+
     /// 获取指定进程的 config (RTN_MD_CONFIG 帧填充)
     std::optional<nlohmann::json> get_config(const std::string& name) const;
 

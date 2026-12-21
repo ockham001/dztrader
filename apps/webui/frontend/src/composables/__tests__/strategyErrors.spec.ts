@@ -4,6 +4,8 @@ import {
   strategyApiErrorText,
   strategyConfigDisabledReason,
   strategyConfigSaveErrorText,
+  strategyConsoleConfigLoadErrorText,
+  strategyConsoleConfigSaveErrorText,
   strategyConsoleIoErrorText,
   strategyConsoleIoReasonText,
   strategyLoadErrorText,
@@ -248,5 +250,35 @@ describe('strategyConsoleIoReasonText / strategyConsoleIoErrorText（#1010，契
       error: 'shm writer not available',
     }))).toBe('请求未到达主进程，请重试')
     expect(strategyConsoleIoErrorText(new Error('network down'))).toBe('network down')
+  })
+})
+
+describe('strategyConsoleConfig*ErrorText（#1011，契约 rest §2.14「策略控制台保留配置」）', () => {
+  it('读取失败：503 镜像未就绪给固定可重试文案；超时单列；其余复用统一映射', () => {
+    expect(strategyConsoleConfigLoadErrorText(new ApiError(503, {
+      error: 'strategy console config not available',
+    }))).toBe('保留配置尚未就绪，请稍后重试')
+    expect(strategyConsoleConfigLoadErrorText(new ApiTimeoutError(10_000)))
+      .toBe('读取保留配置超时，请重试')
+    expect(strategyConsoleConfigLoadErrorText(new ApiError(401, { error: 'unauthorized' })))
+      .toBe('unauthorized')
+  })
+
+  it('保存失败：invalid_console_config / admin_required / 503 / 超时均给中文可读文案', () => {
+    expect(strategyConsoleConfigSaveErrorText(new ApiError(400, {
+      error: 'invalid console config', code: 'invalid_console_config',
+    }))).toBe('保留配置非法（四项均须为正整数）')
+    expect(strategyConsoleConfigSaveErrorText(new ApiError(403, {
+      error: 'admin required', code: 'admin_required',
+    }))).toBe('仅管理员可执行该操作')
+    expect(strategyConsoleConfigSaveErrorText(new ApiError(503, {
+      error: 'shm writer not available',
+    }))).toBe('请求未到达主进程，请重试')
+    expect(strategyConsoleConfigSaveErrorText(new ApiTimeoutError(10_000)))
+      .toBe('保存请求超时，请刷新保留配置确认是否已生效')
+    // 不把机器码当唯一文案
+    expect(strategyConsoleConfigSaveErrorText(new ApiError(400, {
+      error: 'invalid console config', code: 'invalid_console_config',
+    }))).not.toContain('invalid_console_config')
   })
 })

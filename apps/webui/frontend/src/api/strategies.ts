@@ -1,8 +1,8 @@
 import { api } from './client'
 import type {
-  StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyCreateBody, StrategyFileKind,
-  StrategyFileResponse, StrategyItem, StrategyConsoleIoResponse, StrategyLogContentResponse,
-  StrategyLogsResponse, StrategyPatchBody,
+  StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyConsoleConfig, StrategyCreateBody,
+  StrategyFileKind, StrategyFileResponse, StrategyItem, StrategyConsoleIoResponse,
+  StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -31,6 +31,8 @@ export interface StrategyControlResponse {
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
 // - GET    /api/strategies/{id}/logs/content?name=<file>               admin：读取指定 *.log 内容
+// - GET    /api/strategy-console/config          任意已认证：读取保留配置镜像（未就绪 503）
+// - PUT    /api/strategy-console/config          admin：全量四字段设置；生效信号 = WS strategy_console_config
 export const strategiesApi = {
   list: async (): Promise<StrategyItem[]> => {
     const resp = await api.get<StrategyListResponse>('/api/strategies')
@@ -60,6 +62,17 @@ export const strategiesApi = {
     api.get<StrategyLogContentResponse>(
       `/api/strategies/${encodeURIComponent(id)}/logs/content?name=${encodeURIComponent(name)}`,
     ),
+  /**
+   * 策略控制台保留配置（#1011，契约 rest §2.14「策略控制台保留配置」）：
+   * - GET /api/strategy-console/config：任意已认证，读取镜像全量四字段对象；
+   *   镜像未就绪时后端回 503 `{"error":"strategy console config not available"}`（无 code）；
+   * - PUT /api/strategy-console/config：admin，全量四字段对象；200 `{"ok":true}` 仅表示已写
+   *   事件通道，生效信号 = WS `strategy_console_config`（契约 webui-ws §2.2）。
+   */
+  consoleConfig: () =>
+    api.get<StrategyConsoleConfig>('/api/strategy-console/config'),
+  updateConsoleConfig: (body: StrategyConsoleConfig) =>
+    api.put<StrategyControlResponse>('/api/strategy-console/config', body),
   /**
    * 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）：
    * 游标分页（`before_id` 为上一页 `next_cursor`），`limit` 默认 200（允许 1–1000）。

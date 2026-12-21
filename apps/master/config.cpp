@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace dztrader::master {
@@ -206,6 +208,36 @@ ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
     return entry;
 }
 
+/// 解析 strategy_console 的单个正整数必填字段（JSON 整数且 >0、<= INT_MAX）。
+std::optional<int> parse_positive_int_field(const nlohmann::json& obj,
+                                            const char* key,
+                                            std::string& error) {
+    if (!obj.contains(key)) {
+        error = std::format("missing field: {}", key);
+        return std::nullopt;
+    }
+    const auto& value = obj[key];
+    if (!value.is_number_integer()) {
+        error = std::format("field must be a positive integer: {}", key);
+        return std::nullopt;
+    }
+    const int max_int = (std::numeric_limits<int>::max)();
+    if (value.is_number_unsigned()) {
+        const auto unsigned_value = value.get<uint64_t>();
+        if (unsigned_value == 0 || unsigned_value > static_cast<uint64_t>(max_int)) {
+            error = std::format("field out of positive int range: {}", key);
+            return std::nullopt;
+        }
+        return static_cast<int>(unsigned_value);
+    }
+    const auto signed_value = value.get<int64_t>();
+    if (signed_value <= 0 || signed_value > static_cast<int64_t>(max_int)) {
+        error = std::format("field out of positive int range: {}", key);
+        return std::nullopt;
+    }
+    return static_cast<int>(signed_value);
+}
+
 }  // namespace
 
 const char* category_str(Category cat) {
@@ -321,6 +353,132 @@ Config parse_master_json(const std::filesystem::path& config_path) {
     }
 
     return cfg;
+}
+
+StrategyConsoleConfigParseResult parse_strategy_console_config(const nlohmann::json& payload) {
+    StrategyConsoleConfigParseResult result;
+    if (!payload.is_object()) {
+        result.error = "payload must be a JSON object";
+        return result;
+    }
+    std::string error;
+    const auto max_rows = parse_positive_int_field(payload, "max_rows_per_strategy", error);
+    if (!max_rows) {
+        result.error = error;
+        return result;
+    }
+    const auto max_age = parse_positive_int_field(payload, "max_age_days", error);
+    if (!max_age) {
+        result.error = error;
+        return result;
+    }
+    const auto max_total = parse_positive_int_field(payload, "max_total_rows", error);
+    if (!max_total) {
+        result.error = error;
+        return result;
+    }
+    const auto interval = parse_positive_int_field(payload, "cleanup_interval_sec", error);
+    if (!interval) {
+        result.error = error;
+        return result;
+    }
+
+    platform::StrategyConsoleConfig config;
+    config.max_rows_per_strategy = *max_rows;
+    config.max_age_days = *max_age;
+    config.max_total_rows = *max_total;
+    config.cleanup_interval_sec = *interval;
+    result.requested_cleanup_interval_sec = *interval;
+    if (config.cleanup_interval_sec < platform::kMinCleanupIntervalSec) {
+        config.cleanup_interval_sec = platform::kMinCleanupIntervalSec;
+        result.clamped = true;
+    }
+    result.config = config;
+    result.ok = true;
+    return result;
+}
+
+nlohmann::json strategy_console_config_json(const platform::StrategyConsoleConfig& config) {
+    return nlohmann::json{{"max_rows_per_strategy", config.max_rows_per_strategy},
+                          {"max_age_days", config.max_age_days},
+                          {"max_total_rows", config.max_total_rows},
+                          {"cleanup_interval_sec", config.cleanup_interval_sec}};
+}
+
+void save_strategy_console_config(const std::filesystem::path& config_path,
+                                  const platform::StrategyConsoleConfig& config) {
+    // 整段替换为规范化四字段（不保留段内多余字段如历史 flush_interval_ms），
+    // 保留文件内其它 section；原子 tmp+rename 落盘（ADR 0077）。
+    dztrader::core::save_json_section<nlohmann::json>(config_path, "strategy_console",
+                                                      strategy_console_config_json(config));
+}
+
+platform::StrategyConsoleConfig load_strategy_console_config(
+    const std::filesystem::path& config_path) {
+    const platform::StrategyConsoleConfig defaults{};
+    if (!std::filesystem::exists(config_path)) {
+        return defaults;
+    }
+    nlohmann::json full;
+    {
+        std::ifstream ifs(config_path);
+        if (!ifs) {
+            SPDLOG_WARN("strategy console config unreadable, using defaults | path={}",
+                        config_path.string());
+            return defaults;
+        }
+        try {
+            ifs >> full;
+        } catch (const std::exception& e) {
+            SPDLOG_WARN(
+                "strategy console config parse failed, using defaults | path={} error=\"{}\"",
+                config_path.string(), e.what());
+            return defaults;
+        }
+    }
+    if (!full.is_object()) {
+        SPDLOG_WARN("strategy console config root not object, using defaults | path={}",
+                    config_path.string());
+        return defaults;
+    }
+
+    platform::StrategyConsoleConfig effective = defaults;
+    bool needs_write = false;
+    if (!full.contains("strategy_console")) {
+        SPDLOG_INFO("strategy console config missing, writing defaults | path={}",
+                    config_path.string());
+        needs_write = true;
+    } else {
+        const auto parsed = parse_strategy_console_config(full["strategy_console"]);
+        if (!parsed.ok) {
+            SPDLOG_WARN("strategy console config invalid, using defaults | path={} error=\"{}\"",
+                        config_path.string(), parsed.error);
+            needs_write = true;
+        } else {
+            effective = parsed.config;
+            if (parsed.clamped) {
+                SPDLOG_WARN(
+                    "strategy console cleanup_interval_sec clamped | path={} requested={} "
+                    "clamped={}",
+                    config_path.string(), parsed.requested_cleanup_interval_sec,
+                    effective.cleanup_interval_sec);
+                needs_write = true;
+            }
+            if (full["strategy_console"] != strategy_console_config_json(effective)) {
+                needs_write = true;
+            }
+        }
+    }
+    if (needs_write) {
+        try {
+            save_strategy_console_config(config_path, effective);
+        } catch (const std::exception& e) {
+            // 自愈写回失败不阻塞启动：内存以生效值运行，仅告警（与 LogConfig 一致）
+            SPDLOG_WARN("strategy console config repair save failed | path={} error=\"{}\"",
+                        config_path.string(), e.what());
+        }
+    }
+    return effective;
 }
 
 void write_gateway_section(const std::filesystem::path& config_path,
@@ -543,10 +701,15 @@ void generate_default_config(const std::filesystem::path& json_path) {
         {"args", nlohmann::json::array()},
         {"restart", {{"enabled", true}, {"max_attempts", 5}, {"backoff_sec", 5}}}};
 
+    // strategy_console section: 策略库保留配置四字段默认值（契约 process）。
+    const nlohmann::json strategy_console =
+        strategy_console_config_json(platform::StrategyConsoleConfig{});
+
     nlohmann::json full = {{"log", {{"level", "info"}, {"flush_on", "warning"}}},
                            {"master", {{"single_stop_timeout_sec", 3}}},
                            {"webui", webui},
                            {"internal", internal},
+                           {"strategy_console", strategy_console},
                            {"shm", {{"meta_file_size", 1 * 1024 * 1024}, {"event", shm_event}}}};
 
     // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件——

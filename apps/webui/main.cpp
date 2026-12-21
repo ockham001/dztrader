@@ -26,6 +26,7 @@
 #include "security_controller.h"
 #include "market_source_controller.h"
 #include "strategy_controller.h"
+#include "strategy_console_domain_service.h"
 #include "strategy_domain_service.h"
 #include "process_controller.h"
 #include "process_mirror.h"
@@ -432,6 +433,10 @@ int main(int argc, char* argv[]) {
         std::make_shared<dztrader::webui::ControlDomainService>(exe_stem, event_writer.get());
     auto process_domain =
         std::make_shared<dztrader::webui::ProcessDomainService>(*process_mirror, *ws_ctrl);
+    // 策略控制台保留配置领域服务（契约 process / webui-ws §2.1/§2.2）：
+    // RTN_STRATEGY_CONSOLE_CONFIG → 镜像 dztraderd.strategy_console_config + WS 广播
+    auto strategy_console_domain =
+        std::make_shared<dztrader::webui::StrategyConsoleDomainService>(*process_mirror, *ws_ctrl);
     auto md_config_domain =
         std::make_shared<dztrader::webui::MdConfigDomainService>(*repo, *process_mirror, *ws_ctrl);
     auto md_status_domain =
@@ -770,6 +775,13 @@ int main(int argc, char* argv[]) {
         DZ_FRAME_RTN_STRATEGY_REGISTER, false,
         [strategy_domain](const std::string&, const nlohmann::json& p) {
             strategy_domain->on_rtn_strategy_register(p);
+        });
+    // 策略控制台保留配置（契约 process / webui-ws §2.1/§2.2）：无 instance_id JSON ext 帧，
+    // 全量四字段对象整体覆盖镜像域 dztraderd.strategy_console_config 并广播所有连接。
+    router.register_json<nlohmann::json>(
+        DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, false,
+        [strategy_console_domain](const std::string&, const nlohmann::json& p) {
+            strategy_console_domain->on_rtn_strategy_console_config(p);
         });
 
     // 启动事件通道监听线程（替代原 50ms 轮询的 event channel 部分）

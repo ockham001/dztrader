@@ -1207,3 +1207,15 @@ export interface StrategyRegisterResult {
     /** 失败时人类可读消息；成功时缺失 */
     error?: string
 }
+
+// 策略控制台保留配置（契约 process「strategy_console 配置段」/ 契约 webui-ws §2.1/§2.2 / 契约 rest §2.14）：WS strategy_console_config 镜像载荷、snapshot 域 dztraderd.strategy_console_config、GET/PUT /api/strategy-console/config 响应/请求体全量四字段对象；四字段均为正整数
+export interface StrategyConsoleConfig {
+    /** 每策略保留的最大 I/O 历史条数（正整数；默认 5000），超出删最旧 */
+    max_rows_per_strategy: number
+    /** I/O 历史最大保留天数（正整数；默认 30），超龄按 ts 删除 */
+    max_age_days: number
+    /** 全部策略保留的最大 I/O 历史总数（正整数；默认 100000），超出按最旧优先删除 */
+    max_total_rows: number
+    /** 后台清理周期秒数（正整数；默认 3600；主进程校验 >0 且低于 60 钳为 60 后生效） */
+    cleanup_interval_sec: number
+}

@@ -33,6 +33,7 @@ const API_CODE_TEXT: Record<string, string> = {
   etag_mismatch: '配置已被其他会话修改，请重新加载后再保存',
   invalid_config_syntax: '配置语法错误',
   unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
+  invalid_console_config: '保留配置非法（四项均须为正整数）',
 }
 
 /** 注册失败结果（WS strategy_register_result 或后端错误码）→ 可读中文 */
@@ -153,5 +154,27 @@ export function strategyConsoleIoReasonText(reason: string | null | undefined): 
  */
 export function strategyConsoleIoErrorText(error: unknown): string {
   if (error instanceof ApiTimeoutError) return '请求超时，请稍后重试'
+  return strategyApiErrorText(error)
+}
+
+// ===== 策略控制台保留配置（#1011，契约 rest §2.14「策略控制台保留配置」）=====
+/**
+ * 保留配置读取（GET /api/strategy-console/config）失败 → 可读中文：
+ * 503 = 镜像未就绪（契约 §2.8 先例，无 code），给固定可重试文案；
+ * 超时单列；其余复用 `strategyApiErrorText` 口径。
+ */
+export function strategyConsoleConfigLoadErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '读取保留配置超时，请重试'
+  if (error instanceof ApiError && error.status === 503) return '保留配置尚未就绪，请稍后重试'
+  return strategyApiErrorText(error)
+}
+
+/**
+ * 保留配置保存（PUT /api/strategy-console/config）失败 → 可读中文：
+ * 400 invalid_console_config / 403 admin_required / 503 等统一映射；
+ * 超时单列（请求结果不明，提示刷新确认）。
+ */
+export function strategyConsoleConfigSaveErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '保存请求超时，请刷新保留配置确认是否已生效'
   return strategyApiErrorText(error)
 }

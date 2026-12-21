@@ -8,6 +8,7 @@ constexpr std::string_view DOMAIN_MD_CONFIG = "md_config";
 constexpr std::string_view DOMAIN_MD_STATUS = "md_status";
 constexpr std::string_view DOMAIN_PROCESS_CONFIG = "process_config";
 constexpr std::string_view DOMAIN_AUTO_LOGIN = "auto_login";
+constexpr std::string_view DOMAIN_STRATEGY_CONSOLE_CONFIG = "strategy_console_config";
 }  // namespace
 
 namespace dztrader::webui {
@@ -122,6 +123,19 @@ std::optional<nlohmann::json> ProcessMirror::get_status_json(const std::string& 
     auto j = mirror_.instance(name);
     auto it = j.find("process_status");
     if (it == j.end()) {
+        return std::nullopt;
+    }
+    return it.value();
+}
+
+void ProcessMirror::update_console_config(const nlohmann::json& config) {
+    mirror_.update(std::string(kMasterInstance), DOMAIN_STRATEGY_CONSOLE_CONFIG, config);
+}
+
+std::optional<nlohmann::json> ProcessMirror::get_console_config() const {
+    auto j = mirror_.instance(std::string(kMasterInstance));
+    auto it = j.find(std::string(DOMAIN_STRATEGY_CONSOLE_CONFIG));
+    if (it == j.end() || !it.value().is_object()) {
         return std::nullopt;
     }
     return it.value();

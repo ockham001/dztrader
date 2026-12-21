@@ -91,6 +91,10 @@ ShmManager::ShmManager(const ShmGlobalConfig& shm_global,
     // 加载 event 通道 SHM 配置 (从 dztraderd.json "shm"."event" 子段, 失败用默认值自愈)
     event_shm_config_.load();
 
+    // 加载策略控制台保留配置 (从 dztraderd.json "strategy_console" 段):
+    // 段缺失/非法 → 默认值生效并写回四字段自愈, 不阻塞启动
+    strategy_console_config_ = load_strategy_console_config(config_path_);
+
     // 进程配置存储: 注入 persist/apply 回调。初始镜像 load 不在此执行——
     // build_initial_config_map/persist/apply 均经 supervisor_ 访问 registry,
     // supervisor 由 set_supervisor 在构造后注入, 故 load 移到 set_supervisor 中。
@@ -366,6 +370,48 @@ void ShmManager::set_supervisor(ProcessSupervisor* supervisor) {
 
 void ShmManager::set_strategy_io_writer(StrategyIoWriter* writer) { strategy_io_writer_ = writer; }
 
+void ShmManager::start_strategy_cleanup(boost::asio::io_context& ioc) {
+    ioc_ = &ioc;
+    if (strategy_io_writer_ == nullptr) {
+        SPDLOG_INFO("strategy cleanup timer not started, strategy io writer not set");
+        return;
+    }
+    if (strategy_cleanup_timer_) {
+        SPDLOG_INFO("strategy cleanup timer already started");
+        return;
+    }
+    strategy_cleanup_timer_ = std::make_unique<boost::asio::steady_timer>(ioc);
+    reschedule_strategy_cleanup();
+    SPDLOG_INFO("strategy cleanup started | interval_sec={}",
+                strategy_console_config_.cleanup_interval_sec);
+}
+
+void ShmManager::reschedule_strategy_cleanup() {
+    if (!strategy_cleanup_timer_ || ioc_ == nullptr) {
+        return;
+    }
+    // 新间隔立即用于下一次触发: expires_after 取消旧等待(回调收到 operation_aborted),
+    // 再以当前生效间隔启动新的等待。
+    strategy_cleanup_timer_->expires_after(
+        std::chrono::seconds(strategy_console_config_.cleanup_interval_sec));
+    strategy_cleanup_timer_->async_wait([this](const boost::system::error_code& ec) {
+        if (ec) {
+            return;  // 定时器被取消（停机/重排）
+        }
+        run_strategy_cleanup_once();
+        reschedule_strategy_cleanup();
+    });
+}
+
+bool ShmManager::run_strategy_cleanup_once() {
+    if (strategy_io_writer_ == nullptr) {
+        return false;
+    }
+    // 只投递命令到写线程（单槽最新配置覆盖），不在 io_context 线程执行 SQLite。
+    strategy_io_writer_->request_cleanup(strategy_console_config_);
+    return true;
+}
+
 platform::StrategyEntryContext ShmManager::strategy_entry_context() const {
     return platform::StrategyEntryContext{
         .md_source_registered =
@@ -429,11 +475,22 @@ void ShmManager::release_all() {
             SPDLOG_WARN("strategy io final drain failed | error=\"{}\"", e.what());
         }
         try {
-            if (!strategy_io_writer_->flush_and_stop(std::chrono::milliseconds(5000))) {
+            if (!strategy_io_writer_->flush(std::chrono::milliseconds(5000))) {
                 SPDLOG_WARN("strategy io flush timed out during shutdown | timeout_ms=5000");
             }
         } catch (const std::exception& e) {
             SPDLOG_WARN("strategy io flush failed during shutdown | error=\"{}\"", e.what());
+        }
+        // 契约 process 停机顺序：最终排空 → 写队列 flush → 取消清理定时器 →
+        // 停止写线程/关闭策略库 → 停事件线程/取消 SHM 定时器 → 释放 SHM。
+        if (strategy_cleanup_timer_) {
+            strategy_cleanup_timer_->cancel();
+            strategy_cleanup_timer_.reset();
+        }
+        try {
+            strategy_io_writer_->stop();
+        } catch (const std::exception& e) {
+            SPDLOG_WARN("strategy io writer stop failed during shutdown | error=\"{}\"", e.what());
         }
     }
 

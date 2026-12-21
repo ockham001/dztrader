@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { ApiError } from '../client'
 import { strategiesApi } from '../strategies'
 
 // 策略启停 / 移除端点（#1007）与控制台历史端点（#1010；契约 rest §2.14）：
@@ -60,5 +61,75 @@ describe('strategiesApi 启停 / 移除端点（契约 rest §2.14）', () => {
     await strategiesApi.consoleIo('stg_demo', { beforeId: 456 })
     expect(fetchMock.mock.calls[2][0])
       .toBe('/api/strategies/stg_demo/console/io?before_id=456')
+  })
+})
+
+// 策略控制台保留配置端点（#1011，契约 rest §2.14「策略控制台保留配置」）：
+// GET 任意已认证读镜像（未就绪 503 无 code）；PUT admin 写全量四字段（200 {"ok":true}
+// 仅表示已写事件通道，生效信号是 WS strategy_console_config）。
+describe('strategiesApi 保留配置端点（#1011，契约 rest §2.14）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  const CONFIG = {
+    max_rows_per_strategy: 5000,
+    max_age_days: 30,
+    max_total_rows: 100000,
+    cleanup_interval_sec: 3600,
+  }
+
+  function stubStatus(status: number, body: unknown): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('consoleConfig 打 GET /api/strategy-console/config 并返回全量四字段', async () => {
+    const fetchMock = stubStatus(200, CONFIG)
+    await expect(strategiesApi.consoleConfig()).resolves.toEqual(CONFIG)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategy-console/config')
+    expect(((fetchMock.mock.calls[0][1] as RequestInit).method ?? 'GET')).toBe('GET')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).body).toBeUndefined()
+  })
+
+  it('updateConsoleConfig 打 PUT /api/strategy-console/config，body 为全量四字段 JSON', async () => {
+    const fetchMock = stubStatus(200, { ok: true })
+    const next = { ...CONFIG, max_age_days: 7, cleanup_interval_sec: 60 }
+    await expect(strategiesApi.updateConsoleConfig(next)).resolves.toEqual({ ok: true })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategy-console/config')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(init.body as string)).toEqual(next)
+  })
+
+  it('consoleConfig 镜像未就绪 503 → 抛 ApiError(503)，body 无 code', async () => {
+    stubStatus(503, { error: 'strategy console config not available' })
+    const err = await strategiesApi.consoleConfig().catch(e => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(503)
+    expect((err as ApiError).body).toEqual({ error: 'strategy console config not available' })
+    expect((err as ApiError).body?.code).toBeUndefined()
+  })
+
+  it('updateConsoleConfig 非法配置 400 → 抛 ApiError 带 invalid_console_config', async () => {
+    const fetchMock = stubStatus(400, { error: 'invalid console config', code: 'invalid_console_config' })
+    const err = await strategiesApi.updateConsoleConfig({ ...CONFIG, max_age_days: 0 }).catch(e => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(400)
+    expect((err as ApiError).body?.code).toBe('invalid_console_config')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('PUT')
+  })
+
+  it('updateConsoleConfig 非 admin 403 → 抛 ApiError 带 admin_required', async () => {
+    stubStatus(403, { error: 'admin required', code: 'admin_required' })
+    const err = await strategiesApi.updateConsoleConfig(CONFIG).catch(e => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(403)
+    expect((err as ApiError).body?.code).toBe('admin_required')
   })
 })

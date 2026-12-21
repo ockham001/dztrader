@@ -16,6 +16,7 @@
 #include <dztrader/platform/notify_ui.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/shm_config.h>
+#include <dztrader/platform/strategy_io.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
@@ -144,8 +145,18 @@ public:
 
     /// 注入策略 I/O 写线程（master 启动期建库成功后调用；可空 = 策略库降级启动，
     /// 收到 OUTPUT_UI / UI_INPUT 帧时安全忽略）。release_all 在已注入时先做最终排空
-    /// 并限时 flush 写队列，再停事件线程/释放 SHM（契约 strategy「停机与重启缺口」）。
+    /// 并限时 flush 写队列，再取消清理定时器、停止写线程/关闭策略库，最后停事件线程/
+    /// 释放 SHM（契约 strategy「停机与重启缺口」）。
     void set_strategy_io_writer(StrategyIoWriter* writer);
+
+    /// 启动策略 I/O 清理维护定时器（低频维护，只向写线程投递清理命令；必须在
+    /// io_context::run() 之前调用）。间隔使用当前生效的 cleanup_interval_sec；
+    /// 未注入写线程时不启动（策略库降级启动保持既有行为）。
+    void start_strategy_cleanup(boost::asio::io_context& ioc);
+
+    /// 立即以当前生效配置向写线程投递一轮清理（定时器与测试触发共用；不执行 SQLite）。
+    /// @return true = 已投递；false = 未注入写线程
+    bool run_strategy_cleanup_once();
 
     // ===== 周期任务与事件监听 =====
     /// 启动周期任务：60s PageCleaner 清理 + event channel 信号量监听线程。
@@ -199,7 +210,11 @@ public:
     /// 推送当前 SHM 配置 (RTN_EVENT_SHM_CONFIG, 推送完整 EventShmConfig)
     void report_shm_config();
 
-    /// 上报完整快照: 推送 master 自己的配置 (RTN_LOG_CONFIG + RTN_EVENT_SHM_CONFIG)
+    /// 推送当前策略控制台保留配置 (RTN_STRATEGY_CONSOLE_CONFIG, 无 instance_id)
+    void report_strategy_console_config();
+
+    /// 上报完整快照: 推送 master 自己的配置 (RTN_LOG_CONFIG + RTN_EVENT_SHM_CONFIG
+    /// + RTN_STRATEGY_CONSOLE_CONFIG)
     /// + 遍历 supervisor_ 推送所有子进程的 ProcessStatus。
     /// 由 main.cpp 启动时和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发。
     /// 与 mdctp 的 report_full_snapshot() 形成命名一致性。
@@ -306,6 +321,13 @@ private:
     /// DZ_FRAME_OUTPUT_UI / DZ_FRAME_UI_INPUT 处理（第一层，按扩展头 data_size 取载荷；
     /// 校验边界后整段 UTF-8 清洗并纯内存入队，不在此线程执行 SQLite）。
     void handle_strategy_io_frame(const shm::FrameView& view);
+    /// DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG 处理（无 instance_id，第一层）：
+    /// 校验全量四字段 → 原子持久化 → 更新内存 + 重排清理定时器 → 回全量新值；
+    /// 非法/持久化失败 → 旧值保留 + 日志 + NOTIFY_UI 错误 + 回全量旧值。
+    void handle_set_strategy_console_config(const shm::FrameView& view);
+
+    /// 按当前生效 cleanup_interval_sec 重排清理定时器（SET 成功后立即生效于下一次触发）。
+    void reschedule_strategy_cleanup();
 
     /// 策略条目校验上下文（md_source 查询经 supervisor registry；configs_dir=系统配置目录）
     [[nodiscard]] platform::StrategyEntryContext strategy_entry_context() const;
@@ -363,6 +385,9 @@ private:
     /// RTN 无 instance_id (契约 shm：事件通道帧头无 instance_id)
     dztrader::platform::EventShmConfig event_shm_config_;
 
+    /// 策略控制台保留配置 (启动期加载/自愈; SET_STRATEGY_CONSOLE_CONFIG 更新; RTN 与清理使用)
+    dztrader::platform::StrategyConsoleConfig strategy_console_config_;
+
     // ===== 进程配置存储 (依赖 event_writer_/config_path_/supervisor_, 必须在其后声明) =====
     /// 进程配置存储 (SET_PROCESS_CONFIG/RTN 处理 + dztraderd.json 持久化, 构造体内 emplace)
     std::optional<ProcessConfigStore> process_config_store_;
@@ -390,6 +415,10 @@ private:
 
     /// preload_points 检查定时器 (每分钟触发, 检查是否匹配 HH:MM)
     std::unique_ptr<boost::asio::steady_timer> preload_points_timer_;
+
+    /// 策略 I/O 清理维护定时器 (周期: strategy_console_config_.cleanup_interval_sec,
+    /// 只向写线程投递清理命令; 停机时在 flush 之后、停止写线程之前取消)
+    std::unique_ptr<boost::asio::steady_timer> strategy_cleanup_timer_;
 
     // ===== 事件监听线程 =====
     // event channel 信号量监听（事件驱动，非轮询）

@@ -9,10 +9,12 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -147,6 +149,55 @@ int64_t insert_record(const std::filesystem::path& path,
     const int64_t id = step_rc == SQLITE_DONE ? sqlite3_last_insert_rowid(db.handle()) : -1;
     sqlite3_finalize(stmt);
     return id;
+}
+
+int64_t insert_row(sqlite3* db,
+                   const std::string& strategy_id,
+                   const std::string& direction,
+                   int64_t ts,
+                   const std::string& content) {
+    if (db == nullptr) {
+        return -1;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "INSERT INTO strategy_io(strategy_id,direction,ts,content) VALUES(?,?,?,?)";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        ADD_FAILURE() << "insert prepare failed: " << sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, strategy_id.data(), static_cast<int>(strategy_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, direction.data(), static_cast<int>(direction.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, ts);
+    sqlite3_bind_text(stmt, 4, content.data(), static_cast<int>(content.size()), SQLITE_TRANSIENT);
+    const int step_rc = sqlite3_step(stmt);
+    EXPECT_EQ(step_rc, SQLITE_DONE) << sqlite3_errmsg(db);
+    const int64_t id = step_rc == SQLITE_DONE ? sqlite3_last_insert_rowid(db) : -1;
+    sqlite3_finalize(stmt);
+    return id;
+}
+
+std::vector<std::string> select_column_texts(sqlite3* db, const char* sql) {
+    std::vector<std::string> values;
+    if (db == nullptr) {
+        return values;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        ADD_FAILURE() << "select prepare failed: " << sqlite3_errmsg(db) << " sql=" << sql;
+        sqlite3_finalize(stmt);
+        return values;
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const int bytes = sqlite3_column_bytes(stmt, 0);
+        values.emplace_back(text != nullptr ? std::string(text, static_cast<std::size_t>(bytes))
+                                            : std::string{});
+    }
+    sqlite3_finalize(stmt);
+    return values;
 }
 
 class StrategyIoTest : public ::testing::Test {
@@ -571,6 +622,336 @@ TEST_F(StrategyIoTest, ReasonTextMapsAllAvailabilityCodes) {
     EXPECT_STREQ(strategy_io_reason_text(StrategyIoAvailability::OpenFailed), "open_failed");
     EXPECT_STREQ(strategy_io_reason_text(StrategyIoAvailability::Busy), "busy");
     EXPECT_STREQ(strategy_io_reason_text(StrategyIoAvailability::QueryFailed), "query_failed");
+}
+
+// ===== strategy_console 保留配置 + cleanup_strategy_io =====
+
+TEST(StrategyConsoleConfigTest, DefaultsAndMinimumIntervalConstant) {
+    const StrategyConsoleConfig config;
+    EXPECT_EQ(config.max_rows_per_strategy, 5000);
+    EXPECT_EQ(config.max_age_days, 30);
+    EXPECT_EQ(config.max_total_rows, 100000);
+    EXPECT_EQ(config.cleanup_interval_sec, 3600);
+    EXPECT_EQ(kMinCleanupIntervalSec, 60);
+    EXPECT_EQ(StrategyConsoleConfig::kMinCleanupIntervalSec, 60);
+    EXPECT_EQ(kStrategyIoCleanupBatchSize, 256);
+    EXPECT_EQ(kStrategyVacuumFreelistPercent, 25);
+}
+
+TEST_F(StrategyIoTest, CleanupDeletesAgedThenPerStrategyThenTotalOldest) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+    ASSERT_TRUE(db.exec("PRAGMA busy_timeout=15000;"));
+
+    constexpr int64_t kNow = 1'000'000'000'000LL;
+    constexpr int64_t kDayMs = 86'400'000LL;
+    const int64_t cutoff = kNow - kDayMs;
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", cutoff - 10, "a_old"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_b", "in", cutoff - 5, "b_old"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", cutoff + 100, "a1"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", cutoff + 200, "a2"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", cutoff + 300, "a3"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_b", "out", cutoff + 150, "b1"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_b", "out", cutoff + 250, "b2"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_c", "in", cutoff + 50, "c1"), 0);
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 1;
+    config.max_rows_per_strategy = 2;
+    config.max_total_rows = 3;
+    config.cleanup_interval_sec = 60;
+
+    const StrategyIoCleanupStats stats =
+        cleanup_strategy_io(db.handle(), config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(stats.error, "");
+    EXPECT_FALSE(stats.aborted);
+    EXPECT_EQ(stats.deleted_age, 2);
+    EXPECT_EQ(stats.deleted_per_strategy, 1);
+    EXPECT_EQ(stats.deleted_total, 2);
+
+    // 剩余：a2(ts=cutoff+200) / b2(cutoff+250) / a3(cutoff+300)，最旧优先删
+    const auto remaining =
+        select_column_texts(db.handle(), "SELECT content FROM strategy_io ORDER BY ts ASC, id ASC");
+    EXPECT_EQ(remaining, (std::vector<std::string>{"a2", "b2", "a3"}));
+}
+
+TEST_F(StrategyIoTest, CleanupPerStrategyDeletesOldestByIdAscending) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+
+    constexpr int64_t kNow = 2'000'000'000'000LL;
+    // id 顺序与 ts 顺序故意不一致：单策略超限按 id 升序删最旧
+    ASSERT_GT(insert_row(db.handle(), "stg_x", "out", kNow - 300, "x1"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_x", "out", kNow - 500, "x2"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_x", "out", kNow - 400, "x3"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_x", "out", kNow - 100, "x4"), 0);
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 30;
+    config.max_rows_per_strategy = 2;
+    config.max_total_rows = 100;
+
+    const StrategyIoCleanupStats stats =
+        cleanup_strategy_io(db.handle(), config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_age, 0);
+    EXPECT_EQ(stats.deleted_per_strategy, 2);
+    EXPECT_EQ(stats.deleted_total, 0);
+
+    const auto remaining =
+        select_column_texts(db.handle(), "SELECT content FROM strategy_io ORDER BY id ASC");
+    EXPECT_EQ(remaining, (std::vector<std::string>{"x3", "x4"}));
+}
+
+TEST_F(StrategyIoTest, CleanupTotalOverflowDeletesOldestByTsThenId) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+
+    constexpr int64_t kNow = 3'000'000'000'000LL;
+    ASSERT_GT(insert_row(db.handle(), "stg_1", "out", kNow - 1000, "r1"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_2", "out", kNow - 2000, "r2"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_3", "out", kNow - 1000, "r3"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_4", "out", kNow - 2000, "r4"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_5", "out", kNow - 500, "r5"), 0);
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 30;
+    config.max_rows_per_strategy = 10;
+    config.max_total_rows = 3;
+
+    const StrategyIoCleanupStats stats =
+        cleanup_strategy_io(db.handle(), config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_age, 0);
+    EXPECT_EQ(stats.deleted_per_strategy, 0);
+    EXPECT_EQ(stats.deleted_total, 2);
+
+    const auto remaining =
+        select_column_texts(db.handle(), "SELECT content FROM strategy_io ORDER BY ts ASC, id ASC");
+    // 删 ts 最小的 r2/r4（ts 相同按 id 升序）；保留 r1/r3/r5
+    EXPECT_EQ(remaining, (std::vector<std::string>{"r1", "r3", "r5"}));
+}
+
+TEST_F(StrategyIoTest, CleanupBatchUsesLimitCommitsPerBatchAndAbortsBetweenBatches) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+
+    constexpr int64_t kNow = 4'000'000'000'000LL;
+    for (int index = 1; index <= 10; ++index) {
+        ASSERT_GT(insert_row(db.handle(), "stg_big", "out", kNow - 1000 + index,
+                             "row" + std::to_string(index)),
+                  0);
+    }
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 30;
+    config.max_rows_per_strategy = 4;  // 超限 6 行
+    config.max_total_rows = 100;
+    StrategyIoCleanupOptions options;
+    options.batch_size = 3;
+    int abort_calls = 0;
+    options.should_abort = [&abort_calls]() {
+        ++abort_calls;
+        // 超龄阶段调用 1 次；单策略第 1 批（调用 2）执行、第 2 批前（调用 3）中止
+        return abort_calls >= 3;
+    };
+
+    const StrategyIoCleanupStats stats = cleanup_strategy_io(db.handle(), config, kNow, options);
+    EXPECT_EQ(stats.error, "");
+    EXPECT_TRUE(stats.aborted);
+    EXPECT_EQ(stats.deleted_age, 0);
+    EXPECT_EQ(stats.deleted_per_strategy, 3);  // 仅首批 LIMIT=3 已提交
+    EXPECT_EQ(stats.deleted_total, 0);
+    EXPECT_FALSE(stats.vacuum_attempted);
+    EXPECT_FALSE(stats.checkpoint_attempted);
+
+    // 批间中止后已提交的批可被其它连接看到（短事务逐批提交），剩余 7 行
+    SqliteDb observer(path, SQLITE_OPEN_READONLY);
+    ASSERT_NE(observer.handle(), nullptr);
+    EXPECT_EQ(observer.scalar_int("SELECT COUNT(*) FROM strategy_io"), 7);
+    const auto remaining =
+        select_column_texts(observer.handle(), "SELECT content FROM strategy_io ORDER BY id ASC");
+    EXPECT_EQ(remaining.front(), "row4");  // 最旧 id 1..3 已删
+}
+
+TEST_F(StrategyIoTest, CleanupOnlyDeletesStrategyIoTablesAndLeavesBackupTables) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+    ASSERT_TRUE(
+        db.exec("CREATE TABLE strategy_io_backup (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "strategy_id TEXT NOT NULL, direction TEXT NOT NULL, ts INTEGER NOT NULL, "
+                "content TEXT NOT NULL);"
+                "INSERT INTO strategy_io_backup(strategy_id,direction,ts,content) "
+                "VALUES('stg_a','out',1,'keep-backup');"));
+
+    constexpr int64_t kNow = 5'000'000'000'000LL;
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", kNow - 2 * 86'400'000LL, "aged"), 0);
+    ASSERT_GT(insert_row(db.handle(), "stg_a", "out", kNow - 100, "fresh"), 0);
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 1;
+    const StrategyIoCleanupStats stats =
+        cleanup_strategy_io(db.handle(), config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_age, 1);
+
+    EXPECT_EQ(db.scalar_int("SELECT COUNT(*) FROM strategy_io"), 1);
+    EXPECT_EQ(db.scalar_int("SELECT COUNT(*) FROM strategy_io_backup"), 1);
+    EXPECT_EQ(db.scalar_text("SELECT content FROM strategy_io_backup"), "keep-backup");
+}
+
+TEST_F(StrategyIoTest, CleanupVacuumOnlyWhenFreelistRatioHighAndRestoresBusyTimeout) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+    ASSERT_EQ(sqlite3_busy_timeout(db.handle(), 9999), SQLITE_OK);
+
+    constexpr int64_t kNow = 6'000'000'000'000LL;
+    const std::string payload(3000, 'z');
+
+    // 低占比：少量行不删，无 freelist → 不尝试 VACUUM
+    for (int index = 0; index < 3; ++index) {
+        ASSERT_GT(insert_row(db.handle(), "stg_small", "out", kNow - 100, payload), 0);
+    }
+    StrategyConsoleConfig config;
+    config.max_age_days = 30;
+    const StrategyIoCleanupStats low =
+        cleanup_strategy_io(db.handle(), config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(low.error, "");
+    EXPECT_FALSE(low.vacuum_attempted);
+    EXPECT_FALSE(low.vacuum_performed);
+    EXPECT_TRUE(low.checkpoint_attempted);
+    EXPECT_TRUE(low.checkpoint_performed);
+    EXPECT_EQ(db.scalar_int("PRAGMA busy_timeout"), 9999);
+
+    // 高占比：大量大行全部超龄删除 → freelist 占比 >= 25% → 尝试并完成 VACUUM
+    for (int index = 0; index < 120; ++index) {
+        ASSERT_GT(insert_row(db.handle(), "stg_big", "out", kNow - 2 * 86'400'000LL, payload), 0);
+    }
+    StrategyConsoleConfig vacuum_config;
+    vacuum_config.max_age_days = 1;
+    const StrategyIoCleanupStats high =
+        cleanup_strategy_io(db.handle(), vacuum_config, kNow, StrategyIoCleanupOptions{});
+    EXPECT_EQ(high.error, "");
+    EXPECT_EQ(high.deleted_age, 120);
+    EXPECT_TRUE(high.vacuum_attempted);
+    EXPECT_TRUE(high.vacuum_performed);
+    EXPECT_FALSE(high.vacuum_busy);
+    EXPECT_TRUE(high.checkpoint_attempted);
+    EXPECT_TRUE(high.checkpoint_performed);
+    EXPECT_EQ(db.scalar_int("SELECT COUNT(*) FROM strategy_io"), 3);
+    EXPECT_EQ(db.scalar_int("PRAGMA freelist_count"), 0);
+    EXPECT_EQ(db.scalar_int("PRAGMA busy_timeout"), 9999);
+}
+
+TEST_F(StrategyIoTest, CleanupVacuumBusyIsCaughtAndDoesNotThrow) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+    ASSERT_EQ(sqlite3_busy_timeout(db.handle(), 7777), SQLITE_OK);
+
+    constexpr int64_t kNow = 7'000'000'000'000LL;
+    const std::string payload(3000, 'y');
+    for (int index = 0; index < 80; ++index) {
+        ASSERT_GT(insert_row(db.handle(), "stg_lock", "out", kNow - 2 * 86'400'000LL, payload), 0);
+    }
+
+    std::unique_ptr<SqliteDb> blocker;
+    StrategyIoCleanupOptions options;
+    options.before_vacuum = [&blocker, &path]() {
+        blocker = std::make_unique<SqliteDb>(path, SQLITE_OPEN_READWRITE);
+        ASSERT_NE(blocker->handle(), nullptr);
+        ASSERT_TRUE(blocker->exec("BEGIN IMMEDIATE;"));
+    };
+
+    StrategyConsoleConfig config;
+    config.max_age_days = 1;
+    StrategyIoCleanupStats stats;
+    ASSERT_NO_THROW(stats = cleanup_strategy_io(db.handle(), config, kNow, options));
+    EXPECT_TRUE(stats.vacuum_attempted);
+    EXPECT_FALSE(stats.vacuum_performed);
+    EXPECT_TRUE(stats.vacuum_busy);
+    // checkpoint 因写锁 BUSY 属 best-effort，不记为错误
+    EXPECT_TRUE(stats.checkpoint_attempted);
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_age, 80);
+
+    if (blocker) {
+        EXPECT_TRUE(blocker->exec("ROLLBACK;"));
+    }
+    EXPECT_EQ(db.scalar_int("PRAGMA busy_timeout"), 7777);
+}
+
+TEST_F(StrategyIoTest, CleanupDeleteSqlUsesTsAndSidIndexes) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    SqliteDb db(path, SQLITE_OPEN_READWRITE);
+    ASSERT_NE(db.handle(), nullptr);
+
+    auto plan_for = [&db](const char* prefix, const char* sql, auto&& bind) {
+        const std::string full = std::string("EXPLAIN QUERY PLAN ") + sql;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db.handle(), full.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            ADD_FAILURE() << "explain prepare failed: " << sqlite3_errmsg(db.handle());
+            sqlite3_finalize(stmt);
+            return std::vector<std::string>{};
+        }
+        bind(stmt);
+        std::vector<std::string> details;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            details.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)));
+        }
+        sqlite3_finalize(stmt);
+        EXPECT_FALSE(details.empty()) << prefix;
+        return details;
+    };
+
+    const auto aged_plan = plan_for("aged", kStrategyIoDeleteAgedSql, [](sqlite3_stmt* stmt) {
+        sqlite3_bind_int64(stmt, 1, 100);
+        sqlite3_bind_int(stmt, 2, 256);
+    });
+    ASSERT_FALSE(aged_plan.empty());
+    EXPECT_NE(std::find_if(aged_plan.begin(), aged_plan.end(),
+                           [](const std::string& line) {
+                               return line.find("idx_strategy_io_ts") != std::string::npos;
+                           }),
+              aged_plan.end())
+        << aged_plan.front();
+
+    const auto sid_plan =
+        plan_for("sid", kStrategyIoDeleteStrategyOverflowSql, [](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, "stg_a", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(stmt, 2, 256);
+        });
+    ASSERT_FALSE(sid_plan.empty());
+    EXPECT_NE(std::find_if(sid_plan.begin(), sid_plan.end(),
+                           [](const std::string& line) {
+                               return line.find("idx_strategy_io_sid_id") != std::string::npos;
+                           }),
+              sid_plan.end())
+        << sid_plan.front();
+
+    const auto total_plan = plan_for("total", kStrategyIoDeleteTotalOverflowSql,
+                                     [](sqlite3_stmt* stmt) { sqlite3_bind_int(stmt, 1, 256); });
+    ASSERT_FALSE(total_plan.empty());
+    EXPECT_NE(std::find_if(total_plan.begin(), total_plan.end(),
+                           [](const std::string& line) {
+                               return line.find("idx_strategy_io_ts") != std::string::npos;
+                           }),
+              total_plan.end())
+        << total_plan.front();
 }
 
 // ===== sanitize_utf8_replace：Unicode §3.9 最大合法子部分 =====

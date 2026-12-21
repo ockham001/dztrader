@@ -42,7 +42,12 @@ namespace dztrader::webui {
 /// - `GET /api/strategies/{id}/console/io?before_id=&limit=`（admin）：按 id 游标分页读取
 ///   策略库 `strategy_io` 历史（最新在前）；库缺失 / 版本不符 / 损坏 / 等锁 / 查询失败按
 ///   契约 rest §2.9.8 五码返回 200 降级空态（不重建库、不返回 5xx；issue #1010）。
-/// 其余子端点（控制台输入 / 控制台配置）由 #1011–#1013 实现。
+/// - `GET /api/strategy-console/config`（任意已认证用户）：读镜像
+///   `dztraderd.strategy_console_config` 返回全量四字段对象；镜像未就绪回 503（无 code）。
+/// - `PUT /api/strategy-console/config`（admin）：校验全量四字段正整数后写
+///   `SET_STRATEGY_CONSOLE_CONFIG`（无 instance_id），返回 200 `{"ok":true}`
+///   （仅表示已写通道；生效信号 = WS `strategy_console_config`；issue #1011）。
+/// 其余子端点（控制台输入）由 #1012–#1013 实现。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
     StrategyCtrl(std::shared_ptr<Repository> repo,
@@ -63,6 +68,8 @@ public:
     ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::get_console_config, "/api/strategy-console/config", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::put_console_config, "/api/strategy-console/config", drogon::Put);
     METHOD_LIST_END
 
     void list(const drogon::HttpRequestPtr& req,
@@ -96,6 +103,10 @@ public:
     void console_io(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                     const std::string& id);
+    void get_console_config(const drogon::HttpRequestPtr& req,
+                            std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+    void put_console_config(const drogon::HttpRequestPtr& req,
+                            std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
 private:
     /// 启动 / 停止 / 移除共用流程（契约 rest §2.14）：先 admin 403，再策略类别 404，

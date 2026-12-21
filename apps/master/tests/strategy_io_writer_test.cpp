@@ -10,6 +10,7 @@
 #include <dztrader/platform/strategy_io.h>
 
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 #include <chrono>
 #include <cstdint>
@@ -42,6 +43,50 @@ StrategyIoRecord make_record(std::string strategy_id,
     record.ts = ts;
     record.content = std::move(content);
     return record;
+}
+
+int64_t now_epoch_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+void seed_strategy_rows(const std::filesystem::path& path,
+                        const std::string& strategy_id,
+                        int count,
+                        int64_t base_ts,
+                        const std::string& content_prefix) {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+              SQLITE_OK);
+    char* error = nullptr;
+    ASSERT_EQ(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, &error), SQLITE_OK)
+        << (error != nullptr ? error : "");
+    sqlite3_free(error);
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db,
+                                 "INSERT INTO strategy_io(strategy_id,direction,ts,content) "
+                                 "VALUES(?,?,?,?)",
+                                 -1, &stmt, nullptr),
+              SQLITE_OK)
+        << sqlite3_errmsg(db);
+    for (int index = 0; index < count; ++index) {
+        const std::string content = content_prefix + std::to_string(index + 1);
+        sqlite3_bind_text(stmt, 1, strategy_id.data(), static_cast<int>(strategy_id.size()),
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, "out", 3, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 3, base_ts + index);
+        sqlite3_bind_text(stmt, 4, content.data(), static_cast<int>(content.size()),
+                          SQLITE_TRANSIENT);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE) << sqlite3_errmsg(db);
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+    }
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(sqlite3_exec(db, "COMMIT", nullptr, nullptr, &error), SQLITE_OK)
+        << (error != nullptr ? error : "");
+    sqlite3_free(error);
+    sqlite3_close(db);
 }
 
 class StrategyIoWriterTest : public ::testing::Test {
@@ -359,6 +404,133 @@ TEST_F(StrategyIoWriterTest, RealSqliteRollsBackFailedBatchAndRecovers) {
     EXPECT_EQ(good.items[0].direction, "out");
     EXPECT_EQ(good.items[0].ts, 42);
     EXPECT_EQ(good.items[0].content, "accepted");
+}
+
+// ===== 清理维护任务：单槽最新配置、写线程执行、flush 中止结算 =====
+
+TEST_F(StrategyIoWriterTest, RequestCleanupRunsOnWriterConnectionWithLatestConfig) {
+    ASSERT_EQ(platform::ensure_strategy_db(db_path_).status,
+              platform::StrategyDbInitReport::Status::Created);
+    const int64_t now = now_epoch_ms();
+    seed_strategy_rows(db_path_, "stg_a", 5, now - 1000, "a");
+
+    auto gate = std::make_shared<BlockingGate>();
+    StrategyIoWriter writer(db_path_, 8, 5s, 1, [gate](const std::vector<StrategyIoRecord>&) {
+        gate->wait();
+        return true;
+    });
+    writer.enqueue(make_record("stg_other", "out", now, "other"));
+    ASSERT_TRUE(gate->wait_entered());
+
+    platform::StrategyConsoleConfig wide;  // max_rows_per_strategy=5000：不删
+    platform::StrategyConsoleConfig narrow;
+    narrow.max_rows_per_strategy = 2;  // 5 → 2 删 3 条最旧
+    writer.request_cleanup(wide);
+    writer.request_cleanup(narrow);  // 单槽最新覆盖
+    gate->release_now();
+
+    ASSERT_TRUE(wait_until([&writer]() { return writer.cleanup_run_count() == 1; }));
+    const platform::StrategyIoCleanupStats stats = writer.last_cleanup_stats();
+    EXPECT_EQ(stats.error, "");
+    EXPECT_FALSE(stats.aborted);
+    EXPECT_EQ(stats.deleted_age, 0);
+    EXPECT_EQ(stats.deleted_per_strategy, 3);
+    EXPECT_EQ(stats.deleted_total, 0);
+
+    const platform::StrategyIoQueryResult remaining =
+        platform::query_strategy_io(db_path_, "stg_a", std::nullopt, 10);
+    ASSERT_EQ(remaining.availability, platform::StrategyIoAvailability::Ok);
+    ASSERT_EQ(remaining.items.size(), 2u);
+    EXPECT_EQ(remaining.items[0].content, "a5");
+    EXPECT_EQ(remaining.items[1].content, "a4");
+    EXPECT_TRUE(writer.flush_and_stop(5000ms));
+}
+
+TEST_F(StrategyIoWriterTest, FlushSignalsInFlightCleanupToAbortAndWaits) {
+    ASSERT_EQ(platform::ensure_strategy_db(db_path_).status,
+              platform::StrategyDbInitReport::Status::Created);
+    const int64_t now = now_epoch_ms();
+    seed_strategy_rows(db_path_, "stg_old", 1000, now - 2 * 86400000LL, "o");
+
+    // 外部连接持写锁：清理首批 BEGIN IMMEDIATE 阻塞，稳定处于 in-flight 等待态
+    sqlite3* blocker = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(db_path_.string().c_str(), &blocker, SQLITE_OPEN_READWRITE, nullptr),
+              SQLITE_OK);
+    char* error = nullptr;
+    ASSERT_EQ(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nullptr, nullptr, &error), SQLITE_OK)
+        << (error != nullptr ? error : "");
+    sqlite3_free(error);
+
+    StrategyIoWriter writer(db_path_);
+    platform::StrategyConsoleConfig config;
+    config.max_age_days = 1;
+    writer.request_cleanup(config);
+    // 让写线程取走命令、重置 abort 标志并阻塞在 SQLite 写锁上
+    std::this_thread::sleep_for(300ms);
+
+    std::atomic<bool> flushed{false};
+    std::thread flusher([&writer, &flushed]() { flushed.store(writer.flush(5000ms)); });
+    // flush 先置 cleanup_abort_ 再等待；给 unsettle 留出设置标志时间后释放写锁
+    std::this_thread::sleep_for(200ms);
+    ASSERT_EQ(sqlite3_exec(blocker, "ROLLBACK", nullptr, nullptr, &error), SQLITE_OK)
+        << (error != nullptr ? error : "");
+    sqlite3_free(error);
+    sqlite3_close(blocker);
+    flusher.join();
+    EXPECT_TRUE(flushed.load());
+
+    ASSERT_TRUE(wait_until([&writer]() { return writer.cleanup_run_count() == 1; }));
+    const platform::StrategyIoCleanupStats stats = writer.last_cleanup_stats();
+    EXPECT_TRUE(stats.aborted);
+    EXPECT_EQ(stats.error, "");
+    EXPECT_EQ(stats.deleted_age, 256);  // 首批提交后批间中止
+    EXPECT_EQ(writer.cleanup_run_count(), 1u);
+    writer.stop();
+
+    const platform::StrategyIoQueryResult remaining =
+        platform::query_strategy_io(db_path_, "stg_old", std::nullopt, 10);
+    ASSERT_EQ(remaining.availability, platform::StrategyIoAvailability::Ok);
+    EXPECT_EQ(remaining.items.size(), 10u);  // 查询 limit=10，实际剩余 744 行
+    sqlite3* verify = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(db_path_.string().c_str(), &verify, SQLITE_OPEN_READONLY, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(verify, "SELECT COUNT(*) FROM strategy_io", -1, &stmt, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int(stmt, 0), 744);
+    sqlite3_finalize(stmt);
+    sqlite3_close(verify);
+}
+
+TEST_F(StrategyIoWriterTest, FlushDropsPendingCleanupWithoutRunningIt) {
+    ASSERT_EQ(platform::ensure_strategy_db(db_path_).status,
+              platform::StrategyDbInitReport::Status::Created);
+    auto gate = std::make_shared<BlockingGate>();
+    StrategyIoWriter writer(db_path_, 8, 5s, 1, [gate](const std::vector<StrategyIoRecord>&) {
+        gate->wait();
+        return true;
+    });
+    writer.enqueue(make_record("stg_a", "out", 1, "blocker"));
+    ASSERT_TRUE(gate->wait_entered());
+    writer.request_cleanup(platform::StrategyConsoleConfig{});
+    EXPECT_FALSE(writer.flush(50ms));  // 在途批阻塞 → 超时；未开始的清理请求被丢弃
+
+    gate->release_now();
+    writer.stop();
+    EXPECT_EQ(writer.cleanup_run_count(), 0u);
+    EXPECT_EQ(writer.written_count(), 1u);
+}
+
+TEST_F(StrategyIoWriterTest, RequestCleanupOnMissingDbRecordsErrorWithoutCrash) {
+    ASSERT_FALSE(std::filesystem::exists(db_path_));
+    StrategyIoWriter writer(db_path_);
+    writer.request_cleanup(platform::StrategyConsoleConfig{});
+    ASSERT_TRUE(wait_until([&writer]() { return writer.cleanup_run_count() == 1; }));
+    const platform::StrategyIoCleanupStats stats = writer.last_cleanup_stats();
+    EXPECT_FALSE(stats.error.empty());
+    EXPECT_TRUE(writer.flush_and_stop(5000ms));
+    EXPECT_FALSE(std::filesystem::exists(db_path_));
 }
 
 }  // namespace

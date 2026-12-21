@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -119,6 +120,37 @@ nlohmann::json strategy_item_json(const std::string& name,
         }
     }
     return item;
+}
+
+/// 策略控制台保留配置四字段（契约 rest §2.14 / 契约 process「strategy_console 配置段」）：
+/// 全部必填且为正整数；bool / float / string / null / ≤0 / 缺字段均非法。
+constexpr const char* kConsoleConfigFields[] = {"max_rows_per_strategy", "max_age_days",
+                                                "max_total_rows", "cleanup_interval_sec"};
+
+/// 从 PUT /api/strategy-console/config 请求体提取全量四字段对象。
+/// 仅提取四字段（忽略额外键）；任一字段缺失、非整数或 ≤0 返回 false。
+bool extract_console_config(const nlohmann::json& body, nlohmann::json& out) {
+    out = nlohmann::json::object();
+    for (const char* key : kConsoleConfigFields) {
+        const auto it = body.find(key);
+        if (it == body.end() || !it->is_number_integer()) {
+            return false;
+        }
+        if (it->is_number_unsigned()) {
+            const auto value = it->get<uint64_t>();
+            if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            out[key] = static_cast<int64_t>(value);
+        } else {
+            const auto value = it->get<int64_t>();
+            if (value <= 0) {
+                return false;
+            }
+            out[key] = value;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -626,6 +658,71 @@ void StrategyCtrl::console_io(const drogon::HttpRequestPtr& req,
                      platform::strategy_io_reason_text(outcome.availability));
     }
     callback(json_response(drogon::k200OK, outcome.body));
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/strategy-console/config（任意已认证用户；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::get_console_config(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    (void)req;  // 认证由 JWT advice 处理；本端点不要求 admin
+    std::optional<nlohmann::json> config;
+    if (process_mirror_) {
+        config = process_mirror_->get_console_config();
+    }
+    if (!config.has_value()) {
+        // 镜像未就绪（§2.8 先例：503，无 code）
+        callback(error_response(drogon::k503ServiceUnavailable,
+                                "strategy console config not available"));
+        return;
+    }
+    callback(json_response(drogon::k200OK, *config));
+}
+
+// ---------------------------------------------------------------------------
+// PUT /api/strategy-console/config（admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::put_console_config(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
+        return;
+    }
+    if (!body.is_object()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    nlohmann::json payload;
+    if (!extract_console_config(body, payload)) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid console config",
+                                 "invalid_console_config"));
+        return;
+    }
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        SPDLOG_WARN("strategy console config rejected | reason=writer_not_ready");
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+    if (!shm_writer_->write_set_strategy_console_config(payload)) {
+        SPDLOG_ERROR("strategy console config write failed");
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO(
+        "strategy console config written | max_rows_per_strategy={} max_age_days={} "
+        "max_total_rows={} cleanup_interval_sec={}",
+        payload["max_rows_per_strategy"].get<int64_t>(), payload["max_age_days"].get<int64_t>(),
+        payload["max_total_rows"].get<int64_t>(), payload["cleanup_interval_sec"].get<int64_t>());
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
 }
 
 }  // namespace dztrader::webui

@@ -6,14 +6,18 @@
  *   （io_context 线程只调它）；队列容量固定，溢出丢最旧、累计计数并限频 WARN。
  * - 独立后台写线程消费队列、自己打开 SQLite 写连接（`busy_timeout=15000`），批量短事务
  *   写入；失败 rollback + 限频 ERROR，不崩。
- * - `flush_and_stop(timeout)` 停止接收新入队，等待队列排空且当前批次写完，再停线程/关库；
- *   超时返回 false 并让写线程中止剩余队列。
+ * - `request_cleanup(config)` 只投递清理维护命令（单槽、最新配置覆盖），写线程在自己的
+ *   SQLite 连接上执行 `platform::cleanup_strategy_io`（不在 io_context 线程执行 SQLite）。
+ * - `flush(timeout)` 停止接收新入队并等待队列排空 / 无在途批 / 无在途清理，同时通知
+ *   在途清理提前中止；`stop()` 停线程/关库；`flush_and_stop(timeout)` 保留为组合入口，
+ *   超时返回 false 并中止剩余队列（不在本次调用 join 在途提交）。
  */
 #ifndef DZTRADER_MASTER_STRATEGY_IO_WRITER_H_
 #define DZTRADER_MASTER_STRATEGY_IO_WRITER_H_
 
 #include <dztrader/platform/strategy_io.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -22,6 +26,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,6 +73,23 @@ public:
     /// 纯内存入队（不执行 SQLite、不阻塞）。停止接收后调用被忽略；队列满时丢最旧。
     void enqueue(platform::StrategyIoRecord record);
 
+    /// 投递一轮清理维护任务（纯内存；单槽，最新配置覆盖未执行的旧请求）。
+    /// `flush`/`stop` 之后调用被忽略。
+    void request_cleanup(const platform::StrategyConsoleConfig& config);
+
+    /**
+     * 停止接收新入队并等待队列排空、无在途写批次、无在途清理（不停止线程/不关库）。
+     * 同时通知在途清理提前中止并丢弃尚未开始的清理请求。
+     *
+     * @param timeout 等待队列/在途批/在途清理完成的上限
+     * @return true = 队列与在途工作全部完成；false = 超时（剩余队列中止丢弃）
+     */
+    bool flush(std::chrono::milliseconds timeout);
+
+    /// 停止写线程并关闭策略库（应在 flush 之后调用；未 flush 时排空剩余队列后退出）。
+    /// 幂等；若 flush 已超时失败则中止剩余队列；join 在途提交（最坏受 busy_timeout 约束）。
+    void stop();
+
     /**
      * 停止接收新入队并排空队列，然后停写线程/关库。
      *
@@ -76,6 +98,11 @@ public:
      *         线程中止丢弃，线程在在途提交结束后退出；析构仍会 join）
      */
     bool flush_and_stop(std::chrono::milliseconds timeout);
+
+    /// 已完成的清理轮数（含打开库失败/错误的轮次）。
+    [[nodiscard]] std::uint64_t cleanup_run_count() const;
+    /// 最近一轮清理统计（未运行过为默认值；清理在写线程执行）。
+    [[nodiscard]] platform::StrategyIoCleanupStats last_cleanup_stats() const;
 
     [[nodiscard]] std::uint64_t dropped_count() const;
     [[nodiscard]] std::uint64_t drop_warn_count() const;
@@ -90,6 +117,7 @@ public:
 
 private:
     void writer_loop();
+    void run_cleanup(const platform::StrategyConsoleConfig& config);
     bool commit_batch(const std::vector<platform::StrategyIoRecord>& batch, std::string& error);
     bool ensure_db_open(std::string& error);
     void close_db() noexcept;
@@ -110,15 +138,20 @@ private:
     bool stop_requested_ = false;
     bool abort_requested_ = false;
     bool batch_in_flight_ = false;
+    bool cleanup_in_flight_ = false;
     bool exited_ = false;
+    bool flush_called_ = false;
     bool stop_called_ = false;
     bool flush_failed_ = false;
+    std::optional<platform::StrategyConsoleConfig> pending_cleanup_;
 
     std::uint64_t dropped_count_ = 0;
     std::uint64_t drop_warn_count_ = 0;
     std::uint64_t write_error_count_ = 0;
     std::uint64_t write_error_log_count_ = 0;
     std::uint64_t written_count_ = 0;
+    std::uint64_t cleanup_run_count_ = 0;
+    platform::StrategyIoCleanupStats last_cleanup_stats_;
     std::chrono::steady_clock::time_point last_drop_warn_{};
     std::chrono::steady_clock::time_point last_write_error_log_{};
     bool has_drop_warn_ = false;
@@ -126,6 +159,7 @@ private:
 
     /// SQLite 连接只在写线程打开/使用/关闭；构造与 enqueue 不触碰。
     sqlite3* db_ = nullptr;
+    std::atomic<bool> cleanup_abort_{false};
     std::thread thread_;
 };
 

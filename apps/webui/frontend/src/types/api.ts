@@ -608,6 +608,9 @@ export interface FlushResult {
 export type { ProcessState, ProcessEvent, ProcessStatusPayload } from './generated'
 // 策略注册结果（契约 webui-ws §2.3 / 契约 rest §2.14）：WS strategy_register_result 载荷
 export type { StrategyRegisterResult } from './generated'
+// 策略控制台保留配置（契约 process「strategy_console 配置段」/ 契约 webui-ws §2.1/§2.2 /
+// 契约 rest §2.14）：WS strategy_console_config 镜像载荷与 GET/PUT /api/strategy-console/config 同形
+export type { StrategyConsoleConfig } from './generated'
 
 // ===== 策略管理（契约 rest §2.14）=====
 /** 策略条目入口类型：native = 原生二进制，python = .py 脚本（缺省按 exe 扩展名推断） */

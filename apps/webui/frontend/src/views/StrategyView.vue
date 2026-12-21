@@ -16,6 +16,7 @@
 import { computed, onMounted, ref } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
+import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
@@ -453,6 +454,17 @@ function openConsole(item: StrategyItem): void {
   if (!isAdmin.value) return
   strategyConsole.openStrategyConsole(item.name)
 }
+
+// ===== 保留设置入口（#1011，契约 rest §2.14：登录用户可打开只读，仅 admin 可改）=====
+const consoleSettingsOpen = ref(false)
+
+function openConsoleSettings(): void {
+  consoleSettingsOpen.value = true
+}
+
+function closeConsoleSettings(): void {
+  consoleSettingsOpen.value = false
+}
 </script>
 
 <template>
@@ -476,6 +488,14 @@ function openConsole(item: StrategyItem): void {
           @click="store.load()"
         >
           {{ store.loading ? '刷新中…' : '刷新' }}
+        </button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--sm"
+          data-test="strategy-console-settings-btn"
+          @click="openConsoleSettings"
+        >
+          保留设置
         </button>
         <button
           v-if="isAdmin"
@@ -1111,6 +1131,15 @@ function openConsole(item: StrategyItem): void {
           确认移除
         </button>
       </template>
+    </Modal>
+
+    <!-- ===== 策略控制台保留设置 Modal（#1011：登录用户只读可见，仅 admin 可改）===== -->
+    <Modal
+      :open="consoleSettingsOpen"
+      title="策略控制台保留设置"
+      @close="closeConsoleSettings"
+    >
+      <StrategyConsoleSettings />
     </Modal>
 
     <!-- ===== 策略只读内容查看 Modal（#1008）===== -->
