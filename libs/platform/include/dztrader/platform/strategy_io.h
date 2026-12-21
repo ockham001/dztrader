@@ -125,9 +125,10 @@ struct StrategyIoCleanupStats {
 /// 批间 `std::this_thread::yield()` 并检查 `options.should_abort` 可提前结束。
 /// 清理只删 `strategy_io` 表。
 ///
-/// 清理完成后（未中止）：`freelist_count > 0` 且占比 >= 25% 时先临时降低 busy_timeout
-/// 再尽力 `VACUUM`（BUSY/LOCKED 记 `vacuum_busy`，不抛异常），随后执行
-/// `PRAGMA wal_checkpoint(TRUNCATE)`（best-effort），最后恢复 busy_timeout。
+/// 清理完成后（未中止）：先在维护阶段把 busy_timeout 临时降为
+/// kStrategyMaintenanceBusyTimeoutMs（200ms，结束后恢复）；`freelist_count > 0` 且占比
+/// >= 25% 时尽力 `VACUUM`（BUSY/LOCKED 记 `vacuum_busy`，不抛异常），随后执行
+/// `PRAGMA wal_checkpoint(TRUNCATE)`（best-effort）。
 ///
 /// @param db 已打开的 SQLite 写连接（由调用方保证线程归属与连接有效）
 /// @param config 生效的保留配置

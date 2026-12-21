@@ -40,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <regex>
 #include <stdexcept>
@@ -2594,7 +2595,9 @@ TEST_F(StrategyControllerTest, PutConsoleConfigInvalidFieldsReturn400InvalidCons
         bad_bodies.push_back(std::move(missing));
         for (const nlohmann::json& bad_value :
              {nlohmann::json(0), nlohmann::json(-1), nlohmann::json("5000"), nlohmann::json(5000.5),
-              nlohmann::json(true), nlohmann::json(false), nlohmann::json(nullptr)}) {
+              nlohmann::json(true), nlohmann::json(false), nlohmann::json(nullptr),
+              nlohmann::json(static_cast<int64_t>(std::numeric_limits<int>::max()) + 1),
+              nlohmann::json(std::numeric_limits<int64_t>::max())}) {
             auto bad = base;
             bad[key] = bad_value;
             bad_bodies.push_back(std::move(bad));

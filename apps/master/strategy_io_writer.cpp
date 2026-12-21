@@ -424,6 +424,21 @@ platform::StrategyIoCleanupStats StrategyIoWriter::last_cleanup_stats() const {
     return last_cleanup_stats_;
 }
 
+bool StrategyIoWriter::cleanup_in_flight() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cleanup_in_flight_;
+}
+
+bool StrategyIoWriter::flush_requested() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flush_called_ || stop_called_;
+}
+
+bool StrategyIoWriter::stopped() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stop_called_ && exited_;
+}
+
 std::uint64_t StrategyIoWriter::dropped_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return dropped_count_;

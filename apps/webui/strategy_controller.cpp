@@ -128,7 +128,8 @@ constexpr const char* kConsoleConfigFields[] = {"max_rows_per_strategy", "max_ag
                                                 "max_total_rows", "cleanup_interval_sec"};
 
 /// 从 PUT /api/strategy-console/config 请求体提取全量四字段对象。
-/// 仅提取四字段（忽略额外键）；任一字段缺失、非整数或 ≤0 返回 false。
+/// 仅提取四字段（忽略额外键）；任一字段缺失、非整数、≤0 或超 INT_MAX 返回 false
+/// （与 master 四字段 int 上限一致，避免明显非法值先 200 再经 WS 异步拒绝）。
 bool extract_console_config(const nlohmann::json& body, nlohmann::json& out) {
     out = nlohmann::json::object();
     for (const char* key : kConsoleConfigFields) {
@@ -138,13 +139,13 @@ bool extract_console_config(const nlohmann::json& body, nlohmann::json& out) {
         }
         if (it->is_number_unsigned()) {
             const auto value = it->get<uint64_t>();
-            if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
                 return false;
             }
             out[key] = static_cast<int64_t>(value);
         } else {
             const auto value = it->get<int64_t>();
-            if (value <= 0) {
+            if (value <= 0 || value > std::numeric_limits<int>::max()) {
                 return false;
             }
             out[key] = value;

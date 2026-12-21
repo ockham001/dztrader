@@ -466,8 +466,9 @@ std::optional<uint64_t> ShmManager::read_md_page_size(const std::string& source_
 
 void ShmManager::release_all() {
     // 契约 strategy「停机与重启缺口」/ ADR 0090 决策 9：优雅停机先做最后一轮事件通道
-    // 排空并把剩余策略 I/O 入队，再限时 flush 写队列（停写线程/关库），最后才停事件线程/
-    // 取消定时器/释放 SHM。仅在注入了策略库写线程时执行；未注入保持原有行为不变。
+    // 排空并把剩余策略 I/O 入队，再限时 flush 写队列，随后取消清理定时器、停写线程/关库，
+    // 最后才停事件线程/取消 SHM 定时器/释放 SHM。仅在注入了策略库写线程时执行；未注入
+    // 保持原有行为不变。
     if (strategy_io_writer_ != nullptr) {
         try {
             drain_event_channel();

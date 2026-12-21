@@ -103,6 +103,12 @@ public:
     [[nodiscard]] std::uint64_t cleanup_run_count() const;
     /// 最近一轮清理统计（未运行过为默认值；清理在写线程执行）。
     [[nodiscard]] platform::StrategyIoCleanupStats last_cleanup_stats() const;
+    /// 清理维护是否在写线程执行中（进入清理至结算之间；可观测状态）。
+    [[nodiscard]] bool cleanup_in_flight() const;
+    /// 是否已进入 flush/停机（与清理中止标志置位同一临界区；可观测状态）。
+    [[nodiscard]] bool flush_requested() const;
+    /// 写线程是否已停止并退出（stop 完成后为 true；可观测状态）。
+    [[nodiscard]] bool stopped() const;
 
     [[nodiscard]] std::uint64_t dropped_count() const;
     [[nodiscard]] std::uint64_t drop_warn_count() const;

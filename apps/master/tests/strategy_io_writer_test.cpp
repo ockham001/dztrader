@@ -465,18 +465,19 @@ TEST_F(StrategyIoWriterTest, FlushSignalsInFlightCleanupToAbortAndWaits) {
     platform::StrategyConsoleConfig config;
     config.max_age_days = 1;
     writer.request_cleanup(config);
-    // 让写线程取走命令、重置 abort 标志并阻塞在 SQLite 写锁上
-    std::this_thread::sleep_for(300ms);
+    // 等写线程取走命令、重置 abort 标志并阻塞在 SQLite 写锁上（可观测状态，不 sleep 固定时长）
+    ASSERT_TRUE(wait_until([&writer]() { return writer.cleanup_in_flight(); }));
 
     std::atomic<bool> flushed{false};
     std::thread flusher([&writer, &flushed]() { flushed.store(writer.flush(5000ms)); });
-    // flush 先置 cleanup_abort_ 再等待；给 unsettle 留出设置标志时间后释放写锁
-    std::this_thread::sleep_for(200ms);
+    // flush 在同一临界区置 flush_called_ 与 cleanup_abort_；观察到后释放写锁
+    const bool flush_started = wait_until([&writer]() { return writer.flush_requested(); });
     ASSERT_EQ(sqlite3_exec(blocker, "ROLLBACK", nullptr, nullptr, &error), SQLITE_OK)
         << (error != nullptr ? error : "");
     sqlite3_free(error);
     sqlite3_close(blocker);
     flusher.join();
+    EXPECT_TRUE(flush_started);
     EXPECT_TRUE(flushed.load());
 
     ASSERT_TRUE(wait_until([&writer]() { return writer.cleanup_run_count() == 1; }));

@@ -418,6 +418,41 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigAppliesPersistsAndNextCle
     EXPECT_EQ(remaining.items[1].content, "row4");
 }
 
+TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigClampsCleanupIntervalBelowMinimum) {
+    create_shm_manager();
+    auto producer = create_writer("console_clamp_producer");
+    shm::Reader reader = create_reader("console_clamp_reader");
+    const nlohmann::json requested = {{"max_rows_per_strategy", 10},
+                                      {"max_age_days", 7},
+                                      {"max_total_rows", 1000},
+                                      {"cleanup_interval_sec", 5}};
+    const nlohmann::json effective = {{"max_rows_per_strategy", 10},
+                                      {"max_age_days", 7},
+                                      {"max_total_rows", 1000},
+                                      {"cleanup_interval_sec", 60}};
+
+    write_set_console_config(producer, requested);
+    mgr_->drain_event_channel();
+
+    const auto rtns = collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(rtns.size(), 1u);
+    EXPECT_EQ(rtns[0], effective);  // RTN 回全量生效值（含钳制后的 60）
+    {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json data;
+        ifs >> data;
+        ASSERT_TRUE(data.contains("strategy_console"));
+        EXPECT_EQ(data["strategy_console"], effective);  // 持久化钳制后的值
+    }
+
+    shm::Reader snapshot_reader = create_reader("console_clamp_snapshot_reader");
+    mgr_->report_full_snapshot();
+    const auto snapshot_rtns =
+        collect_no_instance_json_frames(snapshot_reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    ASSERT_EQ(snapshot_rtns.size(), 1u);
+    EXPECT_EQ(snapshot_rtns[0], effective);
+}
+
 TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigRejectsInvalidPayloadsKeepingOldValue) {
     create_shm_manager();  // 缺 writer 也不影响配置帧处理
     auto producer = create_writer("console_invalid_producer");
@@ -577,11 +612,17 @@ TEST_F(StrategyIoPipelineTest, ReleaseAllCancelsCleanupTimerAndStopsWriter) {
     create_shm_manager();
     boost::asio::io_context ioc;
     mgr_->start_strategy_cleanup(ioc);
+    EXPECT_TRUE(mgr_->strategy_cleanup_timer_active());
     // 进入排空前投递一条清理请求，释放流程必须先 flush、取消定时器、再停写线程；
     // 停机后写线程已停止（writer 的 flush_and_stop 幂等返回 true），不再执行新清理。
     EXPECT_TRUE(mgr_->run_strategy_cleanup_once());
     mgr_->release_all();
+    EXPECT_FALSE(mgr_->strategy_cleanup_timer_active());  // 停机先 cancel 清理定时器
     EXPECT_TRUE(writer_->flush_and_stop(5000ms));
+    EXPECT_TRUE(writer_->stopped());  // 停写线程/关闭策略库已完成
+    const std::uint64_t runs_before = writer_->cleanup_run_count();
+    writer_->request_cleanup(platform::StrategyConsoleConfig{.max_age_days = 1});
+    EXPECT_EQ(writer_->cleanup_run_count(), runs_before);  // 停机后维护命令不再执行
     EXPECT_NO_THROW(ioc.poll());
     mgr_.reset();
 }

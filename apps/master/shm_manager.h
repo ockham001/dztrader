@@ -158,6 +158,11 @@ public:
     /// @return true = 已投递；false = 未注入写线程
     bool run_strategy_cleanup_once();
 
+    /// 清理维护定时器当前是否处于已启动状态（停机 cancel+reset 后为 false）。
+    [[nodiscard]] bool strategy_cleanup_timer_active() const {
+        return strategy_cleanup_timer_ != nullptr;
+    }
+
     // ===== 周期任务与事件监听 =====
     /// 启动周期任务：60s PageCleaner 清理 + event channel 信号量监听线程。
     /// 必须在 io_context::run() 之前调用。

@@ -47,7 +47,7 @@ namespace dztrader::webui {
 /// - `PUT /api/strategy-console/config`（admin）：校验全量四字段正整数后写
 ///   `SET_STRATEGY_CONSOLE_CONFIG`（无 instance_id），返回 200 `{"ok":true}`
 ///   （仅表示已写通道；生效信号 = WS `strategy_console_config`；issue #1011）。
-/// 其余子端点（控制台输入）由 #1012–#1013 实现。
+/// 其余子端点（控制台输入）由 #1013 实现；WS 实时输出与订阅属 #1012。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
     StrategyCtrl(std::shared_ptr<Repository> repo,
