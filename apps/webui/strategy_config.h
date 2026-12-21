@@ -48,16 +48,15 @@ std::optional<std::string> strategy_config_edit_block_code(bool enabled,
 
 /// 原子写结果（契约 rest §2.14）。
 struct StrategyAtomicWriteResult {
-    bool ok = false;   ///< 写入并 rename 成功
-    std::string etag;  ///< 成功时为落盘内容的新 etag（与后续读取派生结果一致）
+    bool ok = false;   ///< 共享原语落盘成功且写后读回 Ok
+    std::string etag;  ///< 成功时为落盘内容的新 etag（与 GET 读取派生结果一致）
 };
 
-/// 原子覆盖写策略配置文件（同目录临时文件 + fsync / `_commit` + rename）：
-/// - 写全部字节后刷盘，再 rename 覆盖 `normalized_path`；
-/// - POSIX 保留原文件权限位（stat 失败回退 0644）；
-/// - 成功时按写入内容的 fstat（mtime/size）与内容派生新 etag，后续
-///   `read_strategy_file(..., Config)` 读回必须得到同一 etag；
-/// - 任一步失败清理临时文件并返回 `ok == false`，不破坏原文件。
+/// 原子覆盖写策略配置文件（复用 `dztrader::io::save_text_atomic`，ADR 0077）：
+/// - 共享原语用同目录临时文件 + 三步流状态检查 + rename，**不做 fsync**、不创建父目录、
+///   不备份损坏文件；失败清理临时文件且不破坏原文件，异常折算为 `ok == false`；
+/// - 成功后读回 `read_strategy_file(..., Config)`，返回与 GET 读取同口径派生的新 etag
+///   （fstat mtime/size + 内容），后续读取必须得到同一 etag。
 StrategyAtomicWriteResult write_strategy_config_atomic(const std::filesystem::path& normalized_path,
                                                        std::string_view content);
 

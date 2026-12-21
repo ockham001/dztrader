@@ -2,33 +2,18 @@
 
 #include "strategy_files.h"
 
+#include <dztrader/io/atomic_file.h>
+
 #include <nlohmann/json.hpp>
 #include <toml.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cerrno>
 #include <cstddef>
-#include <cstdint>
-#include <format>
-#include <limits>
-#include <random>
+#include <exception>
 #include <string>
-#include <system_error>
+#include <string_view>
 #include <utility>
-
-#if defined(_WIN32)
-#include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#else
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
 
 namespace dztrader::webui {
 namespace {
@@ -362,15 +347,6 @@ StrategyConfigValidateResult validate_txt_content(std::string_view content) {
     return {};
 }
 
-/// 同目录临时文件名随机后缀（进程内计数器 + 随机数，降低碰撞概率）。
-std::string temp_file_token() {
-    static std::atomic<std::uint64_t> counter{0};
-    static thread_local std::mt19937_64 rng(std::random_device{}());
-    const std::uint64_t random = rng();
-    const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
-    return std::format("{:016x}{:08x}", random, static_cast<std::uint32_t>(seq));
-}
-
 }  // namespace
 
 StrategyConfigValidateResult validate_strategy_config_content(
@@ -419,130 +395,22 @@ StrategyAtomicWriteResult write_strategy_config_atomic(const std::filesystem::pa
     if (normalized_path.empty()) {
         return result;
     }
-    const std::string filename = normalized_path.filename().string();
-    if (filename.empty()) {
+    // 落盘原语复用 ADR 0077 的共享实现（同目录临时文件 + 三步流状态检查 + rename，不做
+    // 额外持久化刷新；失败时清理临时文件且不破坏原文件）；异常统一折算为 ok=false。
+    try {
+        dztrader::io::save_text_atomic(normalized_path, content);
+    } catch (const std::exception&) {
         return result;
     }
-    const std::filesystem::path directory = normalized_path.has_parent_path()
-                                                ? normalized_path.parent_path()
-                                                : std::filesystem::path(".");
-
-#if !defined(_WIN32)
-    // POSIX 保留原文件权限位；stat 失败（或目标不是普通文件）回退 0644。
-    mode_t file_mode = static_cast<mode_t>(0644);
-    struct stat pre_stat{};
-    if (::stat(normalized_path.c_str(), &pre_stat) == 0) {
-        file_mode = static_cast<mode_t>(pre_stat.st_mode & 07777);
-    }
-#endif
-
-    std::filesystem::path temp_path;
-    int fd = -1;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        temp_path = directory / (filename + ".tmp." + temp_file_token());
-#if defined(_WIN32)
-        fd = ::_wopen(temp_path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
-                      _S_IREAD | _S_IWRITE);
-#else
-        fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-#endif
-        if (fd >= 0) {
-            break;
-        }
-#if !defined(_WIN32)
-        if (errno != EEXIST) {
-            break;
-        }
-#endif
-    }
-    if (fd < 0) {
-        return result;
-    }
-
-    auto fail = [&]() {
-        if (fd >= 0) {
-#if defined(_WIN32)
-            ::_close(fd);
-#else
-            ::close(fd);
-#endif
-            fd = -1;
-        }
-        std::error_code ec;
-        std::filesystem::remove(temp_path, ec);
-        return StrategyAtomicWriteResult{};
-    };
-
-#if !defined(_WIN32)
-    if (::fchmod(fd, file_mode) != 0) {
-        return fail();
-    }
-#endif
-
-    std::size_t written = 0;
-    while (written < content.size()) {
-        const std::size_t remaining = content.size() - written;
-#if defined(_WIN32)
-        const unsigned int chunk = static_cast<unsigned int>(
-            (std::min)(remaining, static_cast<std::size_t>((std::numeric_limits<int>::max)())));
-        const int n = ::_write(fd, content.data() + written, chunk);
-#else
-        const ssize_t n = ::write(fd, content.data() + written, remaining);
-#endif
-        if (n < 0) {
-#if !defined(_WIN32)
-            if (errno == EINTR) {
-                continue;
-            }
-#endif
-            return fail();
-        }
-        if (n == 0) {
-            return fail();
-        }
-        written += static_cast<std::size_t>(n);
-    }
-
-#if defined(_WIN32)
-    if (::_commit(fd) != 0) {
-        return fail();
-    }
-    struct _stat64 file_stat{};
-    if (::_fstat64(fd, &file_stat) != 0) {
-        return fail();
-    }
-    const std::int64_t mtime_sec = static_cast<std::int64_t>(file_stat.st_mtime);
-    const std::int64_t mtime_nsec = 0;
-    const int close_rc = ::_close(fd);
-#else
-    if (::fsync(fd) != 0) {
-        return fail();
-    }
-    struct stat file_stat{};
-    if (::fstat(fd, &file_stat) != 0) {
-        return fail();
-    }
-    const std::int64_t mtime_sec = static_cast<std::int64_t>(file_stat.st_mtim.tv_sec);
-    const std::int64_t mtime_nsec = static_cast<std::int64_t>(file_stat.st_mtim.tv_nsec);
-    const int close_rc = ::close(fd);
-#endif
-    fd = -1;
-    if (close_rc != 0) {
-        std::error_code ec;
-        std::filesystem::remove(temp_path, ec);
-        return result;
-    }
-
-    std::error_code rename_ec;
-    std::filesystem::rename(temp_path, normalized_path, rename_ec);
-    if (rename_ec) {
-        std::error_code ec;
-        std::filesystem::remove(temp_path, ec);
+    // 写后读回用与 GET `kind=config` 同口径的 `read_strategy_file` 派生 etag（fstat
+    // mtime/size + 内容）：内容已通过校验且 rename 已完成，读回应为 Ok，从而保证响应
+    // etag 与后续 GET 读取一致。
+    const auto read = read_strategy_file(normalized_path, StrategyFileKind::Config);
+    if (read.status != StrategyFileReadStatus::Ok) {
         return result;
     }
     result.ok = true;
-    result.etag = derive_strategy_file_etag(static_cast<std::uint64_t>(content.size()), mtime_sec,
-                                            mtime_nsec, content);
+    result.etag = read.etag;
     return result;
 }
 

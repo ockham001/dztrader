@@ -437,7 +437,7 @@ Linux 默认 `DZ_WITH_MYSQL=ON`（根 `CMakeLists.txt`）；关掉它时 mysql �
 
 `conanfile.py` 的选项变更（如增删 spdlog）需要 `--build=<pkg>` 重新编译对应依赖，否则会复用旧包。
 
-**ConanCenter 上本项目依赖只有 Release 二进制**（zlib / openssl / boost / spdlog / drogon / gtest / sqlitecpp / trantor / jsoncpp / c-ares / yaml-cpp 逐个核实）。切到 Debug 或 RelWithDebInfo 会让 14 个依赖从头源码编译（Release 基线只要 5 个）。这是「只保留一个日常档」的关键原因。
+**ConanCenter 上本项目依赖只有 Release 二进制**（zlib / openssl / boost / spdlog / drogon / gtest / sqlitecpp / trantor / jsoncpp / c-ares 逐个核实；#1009 新增的 `yaml-cpp/0.9.0` 同样只有 Release 二进制）。切到 Debug 或 RelWithDebInfo 会让依赖从头源码编译（Release 基线只要少量；「14 个 / 5 个」是 ADR 0037 落地时 #169 的实测口径，依赖增删后以 `conanfile.py` 实际清单为准，新依赖会使其增加）。这是「只保留一个日常档」的关键原因。
 
 ---
 

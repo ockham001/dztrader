@@ -3,8 +3,8 @@
  * @brief 策略配置校验 / 可编辑判定 / 原子写纯函数测试（契约 rest §2.14，issue #1009）。
  *
  * 覆盖：JSON / TOML / INI / YAML / TXT 语法与行列定位、空内容与 1 MiB 边界、
- * XML / 未知扩展名拒绝、`edit_block_code` 条件表、原子写内容 / etag / 无临时残留 /
- * POSIX 权限保留 / 失败不破坏原文件。
+ * XML / 未知扩展名拒绝、`edit_block_code` 条件表、原子写（复用共享原语）内容 / etag /
+ * 无临时残留 / 失败不破坏原文件。
  */
 
 #include "strategy_config.h"
@@ -319,18 +319,6 @@ TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
     EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
 }
 
-#if !defined(_WIN32)
-TEST_F(StrategyConfigTest, AtomicWritePreservesPosixPermissions) {
-    const auto path = dir_ / "cfg.json";
-    write_file_bytes(path, "{}");
-    const auto before = std::filesystem::status(path).permissions();
-    const auto result = write_strategy_config_atomic(path, R"({"changed": true})");
-    ASSERT_TRUE(result.ok);
-    EXPECT_EQ(std::filesystem::status(path).permissions(), before);
-    EXPECT_EQ(read_file_bytes(path), R"({"changed": true})");
-}
-#endif
-
 TEST_F(StrategyConfigTest, AtomicWriteFailureLeavesNoTempAndDoesNotCorruptTarget) {
     // 不存在的父目录：失败且不创建目录。
     const auto missing = dir_ / "no_such_dir" / "cfg.json";
@@ -339,7 +327,8 @@ TEST_F(StrategyConfigTest, AtomicWriteFailureLeavesNoTempAndDoesNotCorruptTarget
     EXPECT_TRUE(missing_result.etag.empty());
     EXPECT_FALSE(std::filesystem::exists(dir_ / "no_such_dir"));
 
-    // 目标是目录：rename 失败；目录仍在，原目录内文件完好，无临时残留。
+    // 目标是目录：共享原语先把内容写入 `<path>.tmp`，再 rename 覆盖目录失败并清理
+    // `<path>.tmp`；目录仍在，原目录内文件完好，无临时残留。
     const auto target_dir = dir_ / "target_dir";
     std::filesystem::create_directories(target_dir);
     write_file_bytes(target_dir / "inner.txt", "inner");

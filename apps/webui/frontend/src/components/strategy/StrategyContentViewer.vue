@@ -22,7 +22,11 @@ import SafeMarkdown from '@/components/strategy/SafeMarkdown.vue'
 import { ConfigEditorError, ConfigEditorLoading } from '@/components/strategy/StrategyConfigEditorFallbacks'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
-import { strategyApiErrorText, strategyConfigSaveErrorText } from '@/composables/strategyErrors'
+import {
+  strategyApiErrorText,
+  strategyConfigDisabledReason,
+  strategyConfigSaveErrorText,
+} from '@/composables/strategyErrors'
 import { formatBytes } from '@/composables/format'
 import type { StrategyFileKind, StrategyItem, StrategyLogItem } from '@/types/api'
 
@@ -140,19 +144,6 @@ function isConfigEditable(strategy: StrategyItem | null): boolean {
   if (!strategy) return false
   return (strategy.enabled === false && strategy.state === 'Stopped')
     || (strategy.state === 'Crashed' && strategy.restart_pending === false)
-}
-
-/** 不可编辑时的可见原因（契约 rest §4 / §2.14 错误表口径） */
-function strategyConfigDisabledReason(strategy: StrategyItem | null): string {
-  if (!strategy) return '当前状态不可编辑配置'
-  if (strategy.restart_pending === true) return '策略崩溃后挂起重启中，暂不可编辑配置'
-  if (strategy.state === 'Running') return '策略运行中，停止后才能编辑配置'
-  if (strategy.state === 'Starting') return '策略启动中，暂不可编辑配置'
-  if (strategy.state === 'Stopping') return '策略停止中，暂不可编辑配置'
-  if (strategy.enabled === true && strategy.state === 'Stopped') {
-    return '策略期望运行但当前已停止，暂不可编辑配置'
-  }
-  return '当前状态不可编辑配置'
 }
 
 const configEditable = computed(() => isConfigEditable(props.strategy))

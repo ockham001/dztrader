@@ -2,7 +2,7 @@
 // 机器码（snake_case）一律转成可读中文，不把机器码当唯一文案展示；
 // 503 表示请求未到达主进程（可直接重试）。
 import { ApiError, ApiTimeoutError } from '@/api/client'
-import type { StrategyRegisterResult } from '@/types/api'
+import type { StrategyItem, StrategyRegisterResult } from '@/types/api'
 
 const REGISTER_CODE_TEXT: Record<string, string> = {
   invalid_strategy_id: '策略 ID 非法',
@@ -105,6 +105,25 @@ export function strategyConfigSaveErrorText(error: unknown): string {
     if (code === 'invalid_config_syntax') return configSyntaxErrorText(error.body)
   }
   return strategyApiErrorText(error)
+}
+
+/**
+ * 配置不可编辑原因（契约 rest §4 / §2.14 错误表口径）：
+ * Running / 挂起重启复用 API_CODE_TEXT 的 409 code 文案，与保存被拒文案单源；
+ * Starting / Stopping / enabled=true+Stopped / 兜底文案也只在此定义一次。
+ */
+export function strategyConfigDisabledReason(
+  strategy: Pick<StrategyItem, 'enabled' | 'state' | 'restart_pending'> | null,
+): string {
+  if (!strategy) return '当前状态不可编辑配置'
+  if (strategy.restart_pending === true) return API_CODE_TEXT.restart_pending
+  if (strategy.state === 'Running') return API_CODE_TEXT.strategy_running
+  if (strategy.state === 'Starting') return '策略启动中，暂不可编辑配置'
+  if (strategy.state === 'Stopping') return '策略停止中，暂不可编辑配置'
+  if (strategy.enabled === true && strategy.state === 'Stopped') {
+    return '策略期望运行但当前已停止，暂不可编辑配置'
+  }
+  return '当前状态不可编辑配置'
 }
 
 /** 策略列表加载失败文案 */

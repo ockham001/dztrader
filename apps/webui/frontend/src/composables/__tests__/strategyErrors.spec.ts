@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import {
   strategyApiErrorText,
+  strategyConfigDisabledReason,
   strategyConfigSaveErrorText,
   strategyLoadErrorText,
   strategyRegisterCodeText,
@@ -154,5 +155,66 @@ describe('strategyConfigSaveErrorText（#1009，契约 rest §2.14「配置保�
       .toBe('请求超时，请刷新配置确认是否已保存')
     expect(strategyConfigSaveErrorText(new Error('network down'))).toBe('network down')
     expect(strategyConfigSaveErrorText(null)).toBe('请求失败，请重试')
+  })
+})
+
+describe('strategyConfigDisabledReason（#1009，契约 rest §4 / §2.14 错误表口径单源）', () => {
+  it('Running / 挂起重启复用 API_CODE_TEXT 同文案（与保存被拒文案一致且非空）', () => {
+    const running = strategyConfigDisabledReason({
+      enabled: false, state: 'Running', restart_pending: false,
+    })
+    expect(running).toBe(strategyApiErrorText(
+      new ApiError(409, { error: 'strategy running', code: 'strategy_running' }),
+    ))
+    expect(running).toBe('策略运行中，停止后才能编辑配置')
+    expect(running.length).toBeGreaterThan(0)
+
+    const pending = strategyConfigDisabledReason({
+      enabled: true, state: 'Crashed', restart_pending: true,
+    })
+    expect(pending).toBe(strategyApiErrorText(
+      new ApiError(409, { error: 'restart pending', code: 'restart_pending' }),
+    ))
+    expect(pending).toBe('策略崩溃后挂起重启中，暂不可编辑配置')
+    expect(pending.length).toBeGreaterThan(0)
+  })
+
+  it('条件表：Starting / Stopping / enabled=true+Stopped / 可编辑状态 / null 分支正确且非空', () => {
+    const table: Array<{
+      strategy: { enabled: boolean; state: string; restart_pending: boolean } | null
+      expected: string
+    }> = [
+      {
+        strategy: { enabled: true, state: 'Starting', restart_pending: false },
+        expected: '策略启动中，暂不可编辑配置',
+      },
+      {
+        strategy: { enabled: true, state: 'Stopping', restart_pending: false },
+        expected: '策略停止中，暂不可编辑配置',
+      },
+      {
+        strategy: { enabled: true, state: 'Stopped', restart_pending: false },
+        expected: '策略期望运行但当前已停止，暂不可编辑配置',
+      },
+      {
+        strategy: { enabled: false, state: 'Crashed', restart_pending: true },
+        expected: '策略崩溃后挂起重启中，暂不可编辑配置',
+      },
+      // 可编辑状态（helper 仅用于不可编辑展示，此时落兜底文案）
+      {
+        strategy: { enabled: false, state: 'Stopped', restart_pending: false },
+        expected: '当前状态不可编辑配置',
+      },
+      {
+        strategy: { enabled: true, state: 'Crashed', restart_pending: false },
+        expected: '当前状态不可编辑配置',
+      },
+      { strategy: null, expected: '当前状态不可编辑配置' },
+    ]
+    for (const { strategy, expected } of table) {
+      const reason = strategyConfigDisabledReason(strategy)
+      expect(reason).toBe(expected)
+      expect(reason.length).toBeGreaterThan(0)
+    }
   })
 })
