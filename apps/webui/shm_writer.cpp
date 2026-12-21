@@ -2,6 +2,7 @@
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/writer.h>
 #include <dztrader/data_type.h>  // DZ_FRAME_UI_INPUT
+#include <dztrader/io/strategy_io_limit.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/sysmon.h>  // SYSMON_INSTANCE_NAME（契约 sysmon §5 的固定实例名）
 #include <magic_enum/magic_enum.hpp>
@@ -78,6 +79,14 @@ bool ShmWriter::write_ui_input(const std::string& strategy_id, const std::string
         spdlog::error("write ui input failed | strategy={} bytes={}", strategy_id, content.size());
     }
     return ok;
+}
+
+std::size_t ShmWriter::max_ui_input_payload() const {
+    if (!event_writer_) {
+        // 未就绪：无法读取页大小，回退单页硬上限（与契约 rest §2.14 的 1 MiB 口径一致）
+        return static_cast<std::size_t>(io::kStrategyIoPayloadHardCap);
+    }
+    return static_cast<std::size_t>(io::strategy_io_max_payload(event_writer_->page_size()));
 }
 
 bool ShmWriter::write_td_connect(const std::string& gateway, const std::string& account_id) {

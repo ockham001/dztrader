@@ -39,6 +39,8 @@
 namespace dztrader::test {
 
 /// 真 SHM 通道 fixture：写入端由被测代码持有（ShmWriter 等），本类只负责建通道/读帧/清理。
+/// @param channel_prefix 通道名前缀（按 pid + 随机 + 实例序号唯一化）
+/// @param page_size 事件通道单页字节数（默认 1 MiB；页感知上限用例可传更大页，如 2 MiB）
 struct ReadyShmFixture {
     std::string channel_name;
     std::filesystem::path shm_dir;
@@ -47,7 +49,8 @@ struct ReadyShmFixture {
     std::optional<shm::Reader> reader;
     static constexpr uint64_t MB = 1024ull * 1024;
 
-    explicit ReadyShmFixture(const std::string& channel_prefix = "dz_test_webui_ready_shm") {
+    explicit ReadyShmFixture(const std::string& channel_prefix = "dz_test_webui_ready_shm",
+                             uint64_t page_size = 1 * MB) {
         static std::atomic<uint64_t> instance_seq{0};
         channel_name = channel_prefix + "_" + unique_suffix() + "_" +
                        std::to_string(instance_seq.fetch_add(1, std::memory_order_relaxed));
@@ -57,7 +60,7 @@ struct ReadyShmFixture {
         const shm::ChannelConfig cfg{.channel_name = channel_name,
                                      .shm_dir = shm_dir,
                                      .meta_file_size = 4 * MB,
-                                     .page_size = 1 * MB,
+                                     .page_size = page_size,
                                      .lock_memory = false,
                                      .prefetch_memory = false};
         meta = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));

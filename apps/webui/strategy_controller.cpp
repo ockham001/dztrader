@@ -6,6 +6,7 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <dztrader/core/path.h>
+#include <dztrader/io/strategy_io_limit.h>
 #include <dztrader/platform/strategy_register.h>
 #include <magic_enum/magic_enum.hpp>
 #include <spdlog/spdlog.h>
@@ -61,6 +62,20 @@ bool is_strategy_target(const ProcessMirror* mirror, const std::string& id) {
     return strategy_target_config(mirror, id).has_value();
 }
 
+/// 目标进程实时 state（契约 rest §2.14）：status 缺失 / 非对象 / state 缺失或非字符串
+/// 一律按 "Stopped"；strategy_item_json / save_config / console_input 三处共用。
+std::string strategy_status_state(const ProcessMirror* mirror, const std::string& id) {
+    if (mirror != nullptr) {
+        if (const auto status = mirror->get_status_json(id);
+            status.has_value() && status->is_object()) {
+            if (const auto it = status->find("state"); it != status->end() && it->is_string()) {
+                return it->get<std::string>();
+            }
+        }
+    }
+    return "Stopped";
+}
+
 /// 组装 GET /api/strategies 的单个 item：配置字段（不含 display_name）+ 实时状态字段。
 nlohmann::json strategy_item_json(const std::string& name,
                                   const nlohmann::json& config,
@@ -94,16 +109,13 @@ nlohmann::json strategy_item_json(const std::string& name,
 
     // 实时状态：取 process_status 镜像；无条目时默认 Stopped / pid=0 /
     // restart_pending=false / message=""（契约 rest §2.14）。
-    item["state"] = "Stopped";
+    item["state"] = strategy_status_state(mirror, name);
     item["pid"] = 0;
     item["restart_pending"] = false;
     item["message"] = "";
     if (mirror != nullptr) {
         if (const auto status = mirror->get_status_json(name);
             status.has_value() && status->is_object()) {
-            if (status->contains("state") && (*status)["state"].is_string()) {
-                item["state"] = (*status)["state"].get<std::string>();
-            }
             if (status->contains("pid") && (*status)["pid"].is_number_integer()) {
                 item["pid"] = (*status)["pid"];
             }
@@ -122,10 +134,6 @@ nlohmann::json strategy_item_json(const std::string& name,
 /// 全部必填且为正整数；bool / float / string / null / ≤0 / 缺字段均非法。
 constexpr const char* kConsoleConfigFields[] = {"max_rows_per_strategy", "max_age_days",
                                                 "max_total_rows", "cleanup_interval_sec"};
-
-/// 控制台输入单页上限（契约 rest §2.14「控制台输入」：超过 1 MiB → 400 input_too_long，
-/// 不静默截断；与事件通道页大小口径一致）。
-constexpr std::size_t kConsoleInputLimit = 1024 * 1024;
 
 /// 从 PUT /api/strategy-console/config 请求体提取全量四字段对象。
 /// 仅提取四字段（忽略额外键）；任一字段缺失、非整数、≤0 或超 INT_MAX 返回 false
@@ -518,14 +526,11 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
     if (const auto it = config->find("enabled"); it != config->end() && it->is_boolean()) {
         enabled = it->get<bool>();
     }
-    std::string state = "Stopped";
+    const std::string state = strategy_status_state(process_mirror_.get(), id);
     bool restart_pending = false;
     if (process_mirror_) {
         if (const auto status = process_mirror_->get_status_json(id);
             status.has_value() && status->is_object()) {
-            if (const auto it = status->find("state"); it != status->end() && it->is_string()) {
-                state = it->get<std::string>();
-            }
             if (const auto it = status->find("restart_pending");
                 it != status->end() && it->is_boolean()) {
                 restart_pending = it->get<bool>();
@@ -697,21 +702,17 @@ void StrategyCtrl::console_input(const drogon::HttpRequestPtr& req,
     const std::string content = content_it->get<std::string>();
 
     // 仅 state=Running 受理；status 缺失 / 非对象 / state 缺失或非字符串按 "Stopped"。
-    std::string state = "Stopped";
-    if (process_mirror_) {
-        if (const auto status = process_mirror_->get_status_json(id);
-            status.has_value() && status->is_object()) {
-            if (const auto it = status->find("state"); it != status->end() && it->is_string()) {
-                state = it->get<std::string>();
-            }
-        }
-    }
-    if (state != "Running") {
+    if (strategy_status_state(process_mirror_.get(), id) != "Running") {
         callback(
             error_with_code(drogon::k409Conflict, "strategy not running", "strategy_not_running"));
         return;
     }
-    if (content.size() > kConsoleInputLimit) {
+    // 单页上限（契约 strategy「页大小约束与单页截断」/ rest §2.14「控制台输入」）：
+    // 就绪 writer 按事件通道页大小计算；shm_writer_ 为空时回退硬上限。超限 400 不截断。
+    const std::size_t max_input_payload =
+        shm_writer_ ? shm_writer_->max_ui_input_payload()
+                    : static_cast<std::size_t>(io::kStrategyIoPayloadHardCap);
+    if (content.size() > max_input_payload) {
         callback(error_with_code(drogon::k400BadRequest, "input too long", "input_too_long"));
         return;
     }

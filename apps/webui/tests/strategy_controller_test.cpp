@@ -28,9 +28,7 @@
 #include <dztrader/data_type.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_io.h>
-#include <dztrader/shm/channel_meta.h>
-#include <dztrader/shm/reader.h>
-#include <dztrader/shm/writer.h>
+#include <dztrader/shm/frame_view.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <trantor/net/InetAddress.h>
@@ -89,65 +87,6 @@ RawInstFrame capture_raw_inst_frame(ReadyShmFixture& shm, DzFrameType type) {
     }
     return out;
 }
-
-/// 2 MiB 页事件通道 fixture：1 MiB content + 帧头超出 ReadyShmFixture 的固定 1 MiB 页，
-/// 故 1 MiB 边界用例自建足够页大小的通道（不改共享 fixture 语义）。
-struct LargePageShmFixture {
-    static constexpr uint64_t MB = 1024ull * 1024;
-    std::string channel_name;
-    std::filesystem::path shm_dir;
-    std::shared_ptr<shm::ChannelMeta> meta;
-    std::shared_ptr<shm::MultiWriter> writer;
-    std::optional<shm::Reader> reader;
-
-    explicit LargePageShmFixture(const std::string& prefix = "dz_test_webui_console_input_large") {
-        channel_name = prefix + "_" + test::unique_suffix();
-        shm_dir = std::filesystem::temp_directory_path() / channel_name;
-        std::filesystem::remove_all(shm_dir);
-        std::filesystem::create_directories(shm_dir);
-        const shm::ChannelConfig cfg{.channel_name = channel_name,
-                                     .shm_dir = shm_dir,
-                                     .meta_file_size = 4 * MB,
-                                     .page_size = 2 * MB,
-                                     .lock_memory = false,
-                                     .prefetch_memory = false};
-        meta = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
-        writer = std::make_shared<shm::MultiWriter>(shm::MultiWriter::create(meta, "test_writer"));
-        reader = shm::Reader::create(meta, "test_reader");
-    }
-    ~LargePageShmFixture() {
-        reader.reset();
-        writer.reset();
-        meta.reset();
-        shm::test::cleanup_channel(channel_name, shm_dir);
-    }
-    LargePageShmFixture(const LargePageShmFixture&) = delete;
-    LargePageShmFixture& operator=(const LargePageShmFixture&) = delete;
-
-    RawInstFrame capture_ui_input() {
-        RawInstFrame out;
-        while (const auto* raw = reader->next_frame()) {
-            const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_UI_INPUT) {
-                continue;
-            }
-            out.found = true;
-            out.instance_id = view.ext_inst_id();
-            const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
-            out.payload.assign(data, view.ext_inst_payload_size());
-            break;
-        }
-        return out;
-    }
-
-    bool has_any_frame() {
-        while (const auto* raw = reader->next_frame()) {
-            (void)raw;
-            return true;
-        }
-        return false;
-    }
-};
 
 class StrategyControllerTest : public ::testing::Test {
 protected:
@@ -2844,10 +2783,9 @@ TEST_F(StrategyControllerTest, ConsoleInputRunningWritesRawUiInputFrameAndEchoes
 
 TEST_F(StrategyControllerTest,
        ConsoleInputOneMiBBoundaryAcceptsExactAndRejectsOverLimitWithoutTruncation) {
-    // ReadyShmFixture 固定 1 MiB 页，1 MiB content + 帧头写不进单页 → 用 2 MiB 页通道
-    LargePageShmFixture shm;
-    shm_writer_ = std::make_shared<ShmWriter>(shm.writer);
-    rebuild_ctrl();
+    // 2 MiB 页通道：单页上限钳到 1 MiB 硬上限，1 MiB content + 帧头可写
+    ReadyShmFixture shm("dz_test_webui_console_input_2mb_page", 2 * ReadyShmFixture::MB);
+    use_ready_shm(shm);
     const std::string exe = make_file("stg_demo", true);
     prime_md_source();
     prime_process_config("stg_demo", strategy_entry(exe, false));
@@ -2859,7 +2797,7 @@ TEST_F(StrategyControllerTest,
     ASSERT_NE(ok_resp.get(), nullptr);
     ASSERT_EQ(ok_resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(ok_resp), (nlohmann::json{{"ok", true}}));
-    const auto frame = shm.capture_ui_input();
+    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.instance_id, "stg_demo");
     EXPECT_EQ(frame.payload.size(), exactly.size());
@@ -2870,6 +2808,38 @@ TEST_F(StrategyControllerTest,
 
     // 1 MiB + 1：400 input_too_long，不写帧、不回显、不截断
     const std::string too_long(1024 * 1024 + 1, 'b');
+    auto long_resp = call_console_input("stg_demo", nlohmann::json{{"content", too_long}}.dump());
+    expect_code(long_resp, drogon::k400BadRequest, "input too long", "input_too_long");
+    EXPECT_FALSE(shm.has_any_frame());
+    EXPECT_EQ(input_echoes_.size(), 1u);
+}
+
+TEST_F(StrategyControllerTest, ConsoleInputOneMBPageCapIsPageAwareAndExactBoundaryAccepted) {
+    // 1 MB 页通道：单页上限 = (1 MB − 80) & ~7 = 1048496；恰好 cap 可写整页，cap+1 被拒。
+    ReadyShmFixture shm("dz_test_webui_console_input_1mb_page", 1 * ReadyShmFixture::MB);
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}});
+
+    constexpr std::size_t kCap = 1048496;  // (1024*1024 - 80) & ~7
+    const std::string exactly(kCap, 'c');
+    auto ok_resp = call_console_input("stg_demo", nlohmann::json{{"content", exactly}}.dump());
+    ASSERT_NE(ok_resp.get(), nullptr);
+    ASSERT_EQ(ok_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(ok_resp), (nlohmann::json{{"ok", true}}));
+    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    ASSERT_TRUE(frame.found);
+    EXPECT_EQ(frame.instance_id, "stg_demo");
+    EXPECT_EQ(frame.payload.size(), exactly.size());
+    EXPECT_EQ(frame.payload, exactly);
+    ASSERT_EQ(input_echoes_.size(), 1u);
+    EXPECT_EQ(input_echoes_[0].first, "stg_demo");
+    EXPECT_EQ(input_echoes_[0].second, exactly);
+
+    // cap + 1：400 input_too_long，不写帧、不回显、不截断
+    const std::string too_long(kCap + 1, 'd');
     auto long_resp = call_console_input("stg_demo", nlohmann::json{{"content", too_long}}.dump());
     expect_code(long_resp, drogon::k400BadRequest, "input too long", "input_too_long");
     EXPECT_FALSE(shm.has_any_frame());
