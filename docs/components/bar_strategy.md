@@ -29,7 +29,7 @@
 ## 2. 角色与进程模型
 
 - 一个策略 = 一个可执行文件 `stg_<id>` = 一个进程 = 一个逻辑账户；实体账户 0..N 个挂在进程内（既有「一个策略一个进程」不变量不变）。
-- 一个进程只有一种用户策略类型 `Strategy`（B）；框架管理器 `BarStrategyManager<Strategy>`（A）对引擎而言是唯一的策略对象，入口 `run_bar_strategy<Strategy>()`（无参数：配置路径由 `dz_strategy_home()` + exe stem 推导，§7）内部以 A 调用既有 `run_strategy`。**入口形态**：无参（v1 没有任何运行期覆盖项，配置路径由 exe 目录唯一确定）；部署目录只读时的覆盖需求归 §14 第 15 条，落地时再加参数。
+- 一个进程只有一种用户策略类型 `Strategy`（B）；框架管理器 `BarStrategyManager<Strategy>`（A）对引擎而言是唯一的策略对象，入口 `run_bar_strategy<Strategy>()`（无参数：配置路径由 `dz_strategy_home()` + `dz_strategy_id()` 推导，§7）内部以 A 调用既有 `run_strategy`。**入口形态**：无参（v1 不新增运行期覆盖项）；`dz_strategy_home()` / `dz_strategy_id()` 优先读主进程注入的 `DZTRADER_STRATEGY_HOME` / `DZTRADER_STRATEGY_ID`，缺省回落 exe 目录 / exe stem，部署目录只读时的覆盖需求由该环境变量注入解决（§14 第 15 条）。
 - **代码落点**：公开入口 `dztrader/bar_strategy.h`（`run_bar_strategy<Strategy>()` + `BarStrategy` concept）；管理器 `dztrader/bar_strategy/manager.h`（A 的引擎回调、tick 分发、事件适配器、`BarEventSink` / `InstrumentNode`）；品种上下文 `dztrader/bar_strategy/context.h`（`InstrumentContext` / `InstrumentInit` / `PriceArrays`）；虚拟台账 `dztrader/bar_strategy/position.h`（`PositionState` / `InstrumentSpec` / `apply_intent`）；挂靠缩放 `dztrader/bar_strategy/scaling.h`（`AttachedAccount` / `ScalingConfig` / `logical_position`）；执行原语 `dztrader/bar_strategy/execution.h`（`TickSnapshot` / `resolve_order_price` / `order_volume`）；命令文法 `dztrader/bar_strategy/command.h`；参数仓 `dztrader/bar_strategy/params.h`（§9）；三个内部依赖缝 `dztrader/bar_strategy/dependencies.h`（`FrameworkDependencies` / `HistoryBarLoader` / `InstrumentMetadataLoader`；§5.3/§5.5）。**A 不实现** `on_trade_report` / `on_order_report` / `on_position_info` / `on_trading_account`（v1 回报全部忽略，引擎按编译期探测跳过）。
 - A 实现引擎侧回调（`on_start` / `on_tick` / `on_schedule` / `on_ui_input` / `on_stop` 等）：`on_start` 里取得 `DzContext*`、读取并校验配置（含挂靠账户表）、注册 A 内部的每日 18:00 回卷定时器（§4.4）；`on_tick` 里把 tick 转交该品种的 builder（bar 边界由 ADR 0031 组件负责，§5.4）并分发实例；`on_ui_input` 里解析 `instrument *` / `account *` / `param *` / `status` / `quit` 命令；`on_schedule` 里只处理自己的定时器 ID，不转发给 B。**成交/委托/持仓/资金回报 v1 全部忽略**（不建成交台账、不跟踪委托；逻辑账只由 B 的交易意图推进）。
 - A 为配置里的每个品种创建一个 B 实例（`instruments` 列表）；品种可按 `instrument add/del` 动态增删；进程故障域独立。
@@ -757,7 +757,7 @@ scale_min_one：目标非零时至少 1 手（默认关）
 
 **路径与命名**：
 
-- 文件：`$dz_strategy_home()/<strategy_id>.json`；`dz_strategy_home()` 为策略可执行文件目录（SDK 既有接口），`strategy_id` = exe stem。
+- 文件：`$dz_strategy_home()/<strategy_id>.json`；`dz_strategy_home()` 优先取主进程注入的 `DZTRADER_STRATEGY_HOME`（带尾分隔符），缺省回落策略可执行文件目录；`strategy_id` 优先取 `DZTRADER_STRATEGY_ID`（策略 ID），缺省回落 exe stem（既有 C++ 策略不设环境变量时行为不变，契约 strategy）。
 - 为什么带 `strategy_id` 前缀：部署时同一目录可能放多个策略可执行文件，前缀保证配置不冲突。
 - **调试/Release 不区分文件**：配置是数据不是构建产物；Debug/Release 的 exe 目录天然不同，已自动隔离。
 - **回测预留**：`<strategy_id>.backtest.json`（可选，覆盖合并到基础配置）；v1 不实现，不建模式子目录。
@@ -786,7 +786,7 @@ scale_min_one：目标非零时至少 1 手（默认关）
 - `warmup.bars` 按 JSON 整数解析（int64，拒绝负数/小数）；`warmup.from` 解析为本地日期。
 - 所有“自动值”也走同一套校验（例如某周期的 `R_auto` 越界 → 报错并提示显式配置，不静默越界）。
 - **不合法一律报错退出，不静默修正**（与现有配置纪律一致）；错误信息给出字段名、当前值与合法区间（区间类错误）或期望形态/原因（类型、必填、重复、互斥、未知键），多词值按日志格式加双引号。
-- 配置可写性：部署目录只读时的覆盖方式待部署需求确认（§14）。
+- 配置可写性：主进程为策略子进程注入 `DZTRADER_STRATEGY_HOME`（取策略条目 `work_dir`，缺省入口目录，带尾分隔符），部署目录只读时在策略条目登记可写 `work_dir` 即可（§14 第 15 条）。
 
 **分层校验与写回口径**：
 
@@ -1159,7 +1159,7 @@ status | quit
 12. 撤单/委托管理/算法下单（A 的后续执行层；从回报流自建订单簿，不需要 ctx→A 反向指针；若需 A 代理下单另立 ADR）。
 13. 参数元数据与寻优。
 14. 品种加载次线程化（预留：数据与上下文可整块移交线程，无 ThreadLocal 隐藏状态）。
-15. 配置目录可写性：若部署目录只读，需要 `DZTRADER_STRATEGY_HOME` 类覆盖；待部署需求确认。
+15. 配置目录可写性：**已由主进程注入 `DZTRADER_STRATEGY_HOME` 解决**（取策略条目 `work_dir`，缺省入口目录，带尾分隔符；SDK `DzContext()` 优先读该环境变量，缺省回落 exe 目录）；部署目录只读时在策略条目登记可写 `work_dir` 即可。
 16. UI_INPUT/OUTPUT_UI 字符串命令协议与 dzweb 入口（#9/#6）：框架侧解析/执行/字符串结果**已落地**（§7/§8）；wire 格式、权限、请求关联、结果展示归 #9/#6，框架只做到“测试帧可驱动”。
 17. Tier 1 记账口径：**已定稿**（§6.1：盈亏乘 `volume_multiple`、极值在 bar 收盘前更新并在平仓后归零、`entries` 按开仓段计数、`bars_since_*` 边界、`current_contracts` 非负）；实现按此落测试 oracle。
 18. td AUTO 开平解析（issue #82）：v1 直接发 AUTO，td 未修复前实盘单被拒属**已知限制**（框架逻辑账照常推进，实盘/逻辑偏差由操作员一键同步处理）；#82 是实盘联调前置，不阻塞框架开发与合并。实现 td 侧时需新 ADR supersede [ADR 0008](../adr/0008-td-position-model.md) 决策 5。
@@ -1171,4 +1171,4 @@ status | quit
 24. 委托/拒单可见性：v1 不跟踪 `ORDER_REPORT`、不撤单；td 拒单只能从 td 日志排查。后续算法/委托管理层（§13 架构级后置）再接管。
 25. 账户存在性/在线校验：`account add` 目前只校验字符串与 `scale`；ACCOUNT_STATUS 广播可用于提示“账户未配置/离线”，但属后置增强，避免拼错账户静默丢单。
 26. 性能基准进 CI 的方式：**已落地**——五个 report-only 基准、`perf` 标签与 `workflow_dispatch` 的 `run_perf=true` 手动入口；基线见 §10 与 [build-appendix「性能基准」](../agents/build-appendix.md#性能基准)。稳定后再把 `bench_tick_update` / `bench_bar_close_dual_ma` 升为 p99 门禁（取 CI runner 上的多次中位数）；tick→bar 组件级的 `bench_bar_tick_intraday` / `bench_bar_tick_daily` 仍未排期（`bar_perf_bench` 已覆盖日内容四条路径，日线 builder 基准未建）。
-27. **入口参数化**：v1 入口为无参形态（无运行期覆盖项）；需要覆盖配置路径时再加参数，见 §2 入口 bullet 与本节第 15 条。
+27. **入口参数化**：v1 入口保持无参形态；路径覆盖经 `DZTRADER_STRATEGY_HOME` 环境变量（主进程注入），不新增入口参数，见 §2 入口 bullet 与本节第 15 条。

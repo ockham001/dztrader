@@ -228,9 +228,10 @@ DZ_API bool dz_schedule_cancel(DzContext* ctx, DzTimerId timer_id);
 DZ_API bool dz_schedule_cancel_all(DzContext* ctx);
 
 /**
- * @brief 获取策略可执行文件所在目录路径
+ * @brief 获取策略目录路径
  *
- * 路径以 / 或 \ 结尾。
+ * 优先取主进程注入的 `DZTRADER_STRATEGY_HOME`，缺省回落策略可执行文件目录
+ * （契约 strategy 身份边界）。路径以 / 或 \ 结尾。
  *
  * @return 目录路径字符串
  */
@@ -239,6 +240,7 @@ DZ_API const char* dz_strategy_home(DzContext* ctx);
 /**
  * @brief 获取策略ID
  *
+ * 优先取主进程注入的 `DZTRADER_STRATEGY_ID`，缺省回落策略可执行文件 stem。
  * 策略ID全局唯一，用于 IPC 命名、配置、日志、展示。
  *
  * @return 策略ID字符串

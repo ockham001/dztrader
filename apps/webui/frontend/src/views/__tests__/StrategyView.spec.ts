@@ -226,6 +226,23 @@ describe('StrategyView · 列表、状态与权限（#1006，契约 rest §2.14 
     w.unmount()
   })
 
+  it('Python 策略启动失败原因（python interpreter not found）在状态说明可见', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_py', {
+        kind: 'python',
+        python: '/usr/bin/python3',
+        enabled: true,
+        state: 'Crashed',
+        pid: 0,
+        message: 'python interpreter not found | strategy=stg_py',
+      }),
+    ])
+    const w = await mountView(true)
+    expect(row(w, 'stg_py').find('[data-test="strategy-message"]').text())
+      .toBe('python interpreter not found | strategy=stg_py')
+    w.unmount()
+  })
+
   it('非管理员只读：不渲染添加/编辑按钮，显示只读说明，列表仍可见', async () => {
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
     const w = await mountView(false)

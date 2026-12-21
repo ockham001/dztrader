@@ -532,7 +532,13 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             }
         }
         // spawn 失败：配置保留（契约 process；118 已推新值）
-        const std::string err = std::format("start_process returned false | target={}", req.target);
+        // 失败原因取 launch_child 已记录到 crash_state 的具体 message（如
+        // python interpreter not found / spawn child failed），无记录再退回通用文案。
+        std::string err = std::format("start_process returned false | target={}", req.target);
+        if (const auto crash = supervisor_->crash_state(req.target);
+            crash && !crash->message.empty()) {
+            err = crash->message;
+        }
         SPDLOG_WARN("{}", err);
         // 与下面 catch 分支是同一件事（启动没成），措辞保持一致（复审 finding：同一文件里
         // 「未能启动」/「启动失败」两种说法并存）。

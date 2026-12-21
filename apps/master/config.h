@@ -75,11 +75,17 @@ struct MasterConfig {
     uint64_t cleanup_max_page_count = 200;
     uint64_t cleanup_max_page_age_hours = 24;
 
+    /// Python 解释器路径（可选）: 策略条目未显式给出 `python` 且未设置 DZTRADER_PYTHON 时
+    /// 使用（契约 process：显式 `python` → DZTRADER_PYTHON → [master].python_executable
+    /// → PATH 探测 `python3`/`python`）。空串 = 未配置。
+    std::string python_executable;
+
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(MasterConfig,
                                                 single_stop_timeout_sec,
                                                 md_ready_timeout_sec,
                                                 cleanup_max_page_count,
-                                                cleanup_max_page_age_hours)
+                                                cleanup_max_page_age_hours,
+                                                python_executable)
 
     /// 从 JSON 文件的 "master" section 加载
     static MasterConfig load(const std::filesystem::path& path,

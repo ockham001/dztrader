@@ -10,7 +10,7 @@
 static volatile bool g_running = true;
 
 // 测试可观测性: 设置 DZ_TEST_ARGV_DUMP 后, 每次启动把 argv[1..] 追加一行到该文件。
-// 用于验证 master 自动重启时统一追加的恢复参数 (--recover) 确实传给子进程。
+// 用于验证 master 自动重启时非策略进程仍追加恢复参数 (--recover)、策略进程不追加。
 static void dump_argv_if_requested(int argc, char* argv[]) {
     const char* dump_path = std::getenv("DZ_TEST_ARGV_DUMP");
     if (dump_path == nullptr || dump_path[0] == '\0') {
@@ -24,8 +24,28 @@ static void dump_argv_if_requested(int argc, char* argv[]) {
     ofs << '\n';
 }
 
+// 测试可观测性: 设置 DZ_TEST_ENV_DUMP 后, 每次启动把关键策略环境变量与 cwd 追加一行
+// 到该文件 (| 分隔)。用于验证 master 注入的 DZTRADER_STRATEGY_ID / HOME / RECOVER
+// 以及 Python 策略子进程的工作目录。
+static void dump_env_if_requested() {
+    const char* dump_path = std::getenv("DZ_TEST_ENV_DUMP");
+    if (dump_path == nullptr || dump_path[0] == '\0') {
+        return;
+    }
+    auto value = [](const char* key) {
+        const char* v = std::getenv(key);
+        return v == nullptr ? std::string("<unset>") : std::string(v);
+    };
+    std::ofstream ofs(dump_path, std::ios::app);
+    ofs << "id=" << value("DZTRADER_STRATEGY_ID") << "|home=" << value("DZTRADER_STRATEGY_HOME")
+        << "|recover=" << value("DZTRADER_STRATEGY_RECOVER")
+        << "|md_source=" << value("DZTRADER_MD_SOURCE")
+        << "|cwd=" << std::filesystem::current_path().string() << '\n';
+}
+
 int main(int argc, char* argv[]) {
     dump_argv_if_requested(argc, argv);
+    dump_env_if_requested();
 
     std::string name = (argc > 1) ? argv[1] : "worker";
     int runtime = 0;
