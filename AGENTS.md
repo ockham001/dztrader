@@ -64,7 +64,7 @@
 
 - **`clean` 会删掉 `build/` 与 `install/` 以及 `.dztrader_dev/`**，下次需重新 `setup`
 - `run-dev.sh` 与 `run-dev.ps1` **都有** stop 能力（`--stop` / `-Stop`）
-- 同一 worktree 的 build/test 共用一把锁；看到 `waiting for build lock` 是正常的串行等待
+- 同一 worktree 的 build/test 与前端五件套（`frontend-check.sh`，含 `gate frontend` 与 `preflight` 前端阶段）共用一把锁；看到 `waiting for build lock` 是正常的串行等待
 
 **`build/` 是中间产物，禁止直接运行。** 运行、部署、打包一律从 `install/<plat>/<arch>/Release/` 取（唯一产物源）。Debug 产物永不部署，`run-dev` 在 Debug 下会打印 `=== DEBUG BUILD - 仅本地调试，禁止部署生产 ===`。
 
