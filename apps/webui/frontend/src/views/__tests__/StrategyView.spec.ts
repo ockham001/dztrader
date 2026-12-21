@@ -25,6 +25,9 @@ vi.mock('@/api/strategies', () => ({
     start: vi.fn(),
     stop: vi.fn(),
     remove: vi.fn(),
+    file: vi.fn(),
+    logs: vi.fn(),
+    logContent: vi.fn(),
   },
 }))
 
@@ -60,6 +63,7 @@ function baseList(): StrategyItem[] {
     makeItem('stg_beta', {
       enabled: true, state: 'Running', pid: 4321, message: 'running ok',
       logs_dir: '/data/logs', config_path: '/data/cfg.json',
+      readme_path: '/data/README.md',
     }),
     makeItem('stg_disabled', { enabled: false, state: 'Stopped', pid: 0 }),
   ]
@@ -566,6 +570,7 @@ describe('StrategyView · 启停与移除（#1007，契约 rest §2.14 / §4）'
       expect(row(w, name).find('[data-test="strategy-stop-btn"]').exists()).toBe(true)
       expect(row(w, name).find('[data-test="strategy-remove-btn"]').exists()).toBe(true)
       expect(row(w, name).find('[data-test="strategy-edit-btn"]').exists()).toBe(true)
+      expect(row(w, name).find('[data-test="strategy-content-btn"]').exists()).toBe(true)
     }
 
     // Running：已运行不重复启动；可停止 / 移除
@@ -597,12 +602,12 @@ describe('StrategyView · 启停与移除（#1007，契约 rest §2.14 / §4）'
     expect(w2.findAll('[data-test="strategy-row"]')).toHaveLength(7)
     for (const hook of [
       'strategy-add-btn', 'strategy-start-btn', 'strategy-stop-btn',
-      'strategy-remove-btn', 'strategy-edit-btn',
+      'strategy-remove-btn', 'strategy-edit-btn', 'strategy-content-btn',
     ]) {
       expect(w2.find(`[data-test="${hook}"]`).exists()).toBe(false)
     }
     const buttonTexts = w2.findAll('button').map(b => b.text().trim())
-    for (const text of ['添加策略', '启动', '停止', '移除', '编辑元数据']) {
+    for (const text of ['添加策略', '启动', '停止', '移除', '编辑元数据', '查看内容']) {
       expect(buttonTexts).not.toContain(text)
     }
     expect(w2.find('.modal-stub').exists()).toBe(false)
@@ -765,6 +770,88 @@ describe('StrategyView · 启停与移除（#1007，契约 rest §2.14 / §4）'
     expect(useStrategiesStore().actionFeedback['stg_rem']).toEqual({
       phase: 'effective', action: 'remove', message: '策略已移除',
     })
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 查看内容（#1008，契约 rest §2.14 / §4）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+  })
+
+  it('管理员行操作提供「查看内容」入口；打开后默认源码标签并出现四个标签页', async () => {
+    vi.mocked(strategiesApi.file).mockResolvedValue({ content: 'print("hi")\n', truncated: false })
+    const w = await mountView(true)
+    const btn = row(w, 'stg_beta').find('[data-test="strategy-content-btn"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.attributes('type')).toBe('button')
+    expect(btn.text()).toBe('查看内容')
+    expect(strategiesApi.file).not.toHaveBeenCalled()
+
+    await btn.trigger('click')
+    await flushPromises()
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_beta', 'entry_source')
+    const tabs = w.findAll('[role="tab"]')
+    expect(tabs).toHaveLength(4)
+    expect(tabs.map(t => t.text().trim())).toEqual(['源码', '配置', '简介', '日志'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
+    expect(w.find('[data-test="strategy-source-content"]').text()).toContain('print("hi")')
+    expect(w.findAll('[role="tabpanel"]')).toHaveLength(1)
+    expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('无任何可选路径的策略打开内容查看器仅显示源码标签，不请求配置/简介/日志', async () => {
+    vi.mocked(strategiesApi.file).mockResolvedValue({ content: 'source only\n', truncated: false })
+    const w = await mountView(true)
+    await row(w, 'stg_disabled').find('[data-test="strategy-content-btn"]').trigger('click')
+    await flushPromises()
+    const tabs = w.findAll('[role="tab"]')
+    expect(tabs).toHaveLength(1)
+    expect(tabs.map(t => t.text().trim())).toEqual(['源码'])
+    expect(w.find('[data-test="strategy-tab-entry_source"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-tab-logs"]').exists()).toBe(false)
+    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_disabled', 'entry_source')
+    expect(strategiesApi.logs).not.toHaveBeenCalled()
+    expect(strategiesApi.logContent).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-source-content"]').text()).toBe('source only')
+    w.unmount()
+  })
+
+  it('点击配置标签触发 file(name, config)；点击日志标签触发 logs(name)', async () => {
+    vi.mocked(strategiesApi.file).mockImplementation(async (_id, kind) => ({
+      content: kind === 'config' ? '{"a":1}' : 'entry',
+      truncated: false,
+    }))
+    vi.mocked(strategiesApi.logs).mockResolvedValue({
+      items: [{ name: 'a.log', size: 12, mtime: '2026-12-21T00:00:00Z' }],
+    })
+    const w = await mountView(true)
+    await row(w, 'stg_beta').find('[data-test="strategy-content-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="strategy-tab-config"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.file).toHaveBeenCalledWith('stg_beta', 'config')
+    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"a":1}')
+    await w.find('[data-test="strategy-tab-logs"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.logs).toHaveBeenCalledWith('stg_beta')
+    expect(w.findAll('[data-test="strategy-log-item"]')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('非管理员不渲染「查看内容」入口与内容查看器（四个标签页不可见）', async () => {
+    const w = await mountView(false)
+    expect(w.find('[data-test="strategy-content-btn"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(false)
+    expect(w.findAll('[role="tab"]')).toHaveLength(0)
+    expect(w.findAll('button').map(b => b.text().trim())).not.toContain('查看内容')
+    expect(strategiesApi.file).not.toHaveBeenCalled()
     w.unmount()
   })
 })

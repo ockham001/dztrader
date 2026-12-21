@@ -74,21 +74,61 @@ inline bool is_strategy_exe_ready(const std::filesystem::path& exe, const std::s
     return is_executable_file(exe);
 }
 
-/// 路径规范化（解析绝对路径与符号链接/.. 成分），不抛异常。
-inline std::filesystem::path normalize_strategy_path(const std::filesystem::path& p) {
-    std::error_code ec;
-    std::filesystem::path abs = p;
-    if (!abs.is_absolute()) {
-        abs = std::filesystem::absolute(abs, ec);
-        if (ec) {
-            return p.lexically_normal();
+/// 路径原始串是否含 `..` 路径成分（按平台路径分隔符解析；即使规范化后不越界也返回 true）。
+inline bool has_parent_reference_component(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return false;
+    }
+    for (const auto& component : path) {
+        if (component == "..") {
+            return true;
         }
     }
-    std::filesystem::path canon = std::filesystem::weakly_canonical(abs, ec);
-    if (ec) {
-        return abs.lexically_normal();
+    return false;
+}
+
+/// 路径规范化（解析绝对路径与符号链接/.. 成分），不抛异常。
+/// 最终成分沿符号链接链跟踪（含指向不存在目标的悬空链接，最多 40 跳），再 weakly_canonical
+/// 解析中间已存在的符号链接成分。
+inline std::filesystem::path normalize_strategy_path(const std::filesystem::path& p) {
+    if (p.empty()) {
+        return {};
     }
-    return canon;
+    std::error_code ec;
+    std::filesystem::path current = p;
+    if (!current.is_absolute()) {
+        const auto abs = std::filesystem::absolute(current, ec);
+        if (ec) {
+            return current.lexically_normal();
+        }
+        current = abs;
+    }
+    current = current.lexically_normal();
+
+    // 先沿符号链接链跟踪最终成分（含悬空链接），再交给 weakly_canonical 解析中间成分。
+    for (int depth = 0; depth < 40; ++depth) {
+        std::error_code sec;
+        const auto status = std::filesystem::symlink_status(current, sec);
+        if (sec || status.type() != std::filesystem::file_type::symlink) {
+            break;
+        }
+        const auto target = std::filesystem::read_symlink(current, sec);
+        if (sec) {
+            break;
+        }
+        if (target.is_absolute()) {
+            current = target.lexically_normal();
+        } else {
+            current = (current.parent_path() / target).lexically_normal();
+        }
+    }
+
+    std::error_code cec;
+    const auto canon = std::filesystem::weakly_canonical(current, cec);
+    if (!cec) {
+        return canon;
+    }
+    return current.lexically_normal();
 }
 
 /// child 是否等于或位于 parent 之下（两者先规范化）。
@@ -107,16 +147,38 @@ inline bool path_within(const std::filesystem::path& child, const std::filesyste
     return true;
 }
 
+/// 规范化路径是否命中系统配置（`dztraderd.json` / `webui.json` 或系统配置目录内任意路径，
+/// 含目录自身）。`configs_dir` 为空时返回 false。
+inline bool is_system_config_path(const std::filesystem::path& normalized_path,
+                                  const std::filesystem::path& configs_dir) {
+    if (normalized_path.empty() || configs_dir.empty()) {
+        return false;
+    }
+    const auto norm = normalize_strategy_path(normalized_path);
+    const auto configs_norm = normalize_strategy_path(configs_dir);
+    for (const char* sys_name : {"dztraderd.json", "webui.json"}) {
+        if (norm == normalize_strategy_path(configs_norm / sys_name)) {
+            return true;
+        }
+    }
+    return path_within(norm, configs_norm);
+}
+
 /// 校验策略可选路径字段（config_path/readme_path/logs_dir，契约 process）：
-/// 规范化后不得指向入口文件、系统配置文件（dztraderd.json / webui.json）或系统配置目录。
-/// 相对路径按 work_dir 解析。返回错误消息或 nullopt。
+/// 原始串不得含 `..` 路径成分；规范化后不得指向入口文件、系统配置文件
+/// （dztraderd.json / webui.json）或系统配置目录。相对路径按 work_dir 解析。
+/// 返回错误消息或 nullopt。
 inline std::optional<std::string> validate_strategy_path_field(
     const std::string& field,
     const std::string& value,
     const std::filesystem::path& work_dir,
     const std::filesystem::path& exe_path,
     const std::filesystem::path& configs_dir) {
-    std::filesystem::path p(value);
+    const std::filesystem::path raw(value);
+    if (has_parent_reference_component(raw)) {
+        return field + " must not contain parent directory references";
+    }
+    std::filesystem::path p = raw;
     if (!p.is_absolute()) {
         p = work_dir / p;
     }
@@ -124,16 +186,8 @@ inline std::optional<std::string> validate_strategy_path_field(
     if (!exe_path.empty() && norm == normalize_strategy_path(exe_path)) {
         return field + " must not point to the entry file";
     }
-    if (!configs_dir.empty()) {
-        const auto configs_norm = normalize_strategy_path(configs_dir);
-        for (const char* sys_name : {"dztraderd.json", "webui.json"}) {
-            if (norm == normalize_strategy_path(configs_norm / sys_name)) {
-                return field + " must not point to system config";
-            }
-        }
-        if (path_within(norm, configs_norm)) {
-            return field + " must not point to system config dir";
-        }
+    if (is_system_config_path(norm, configs_dir)) {
+        return field + " must not point to system config";
     }
     return std::nullopt;
 }

@@ -29,7 +29,13 @@ namespace dztrader::webui {
 /// - `POST /api/strategies/{id}/start|stop` 与 `DELETE /api/strategies/{id}`（admin）：
 ///   限定策略类别后写 `REQUEST_PROCESS_CONTROL`（Start/Stop/Remove，target=策略 ID），
 ///   返回 200 `{"ok":true}`（仅表示已写通道）。
-/// 其余子端点（file/config/logs/console）由 #1008–#1013 实现。
+/// - `GET /api/strategies/{id}/file?kind=entry_source|config|readme`（admin）：只读登记路径
+///   （`..` / 系统配置 / 入口文件边界判定复用 `platform::validate_strategy_path_field`），
+///   1 MiB 上限（config 超限 413）、config 带 etag（issue #1008）。
+/// - `GET /api/strategies/{id}/logs` 与 `GET /api/strategies/{id}/logs/content?name=<file>`
+///   （admin）：列出 / 读取登记 `logs_dir` 下的 `*.log` 普通文件；目标越界 / 系统配置 /
+///   入口文件保护同文件读取（issue #1008）。
+/// 其余子端点（config 保存 / console）由 #1009–#1013 实现。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
     StrategyCtrl(std::shared_ptr<Repository> repo,
@@ -44,6 +50,9 @@ public:
     ADD_METHOD_TO(StrategyCtrl::start, "/api/strategies/{1}/start", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::stop, "/api/strategies/{1}/stop", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::remove, "/api/strategies/{1}", drogon::Delete);
+    ADD_METHOD_TO(StrategyCtrl::read_file, "/api/strategies/{1}/file", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
     METHOD_LIST_END
 
     void list(const drogon::HttpRequestPtr& req,
@@ -62,6 +71,15 @@ public:
     void remove(const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                 const std::string& id);
+    void read_file(const drogon::HttpRequestPtr& req,
+                   std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                   const std::string& id);
+    void list_logs(const drogon::HttpRequestPtr& req,
+                   std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                   const std::string& id);
+    void read_log_content(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                          const std::string& id);
 
 private:
     /// 启动 / 停止 / 移除共用流程（契约 rest §2.14）：先 admin 403，再策略类别 404，

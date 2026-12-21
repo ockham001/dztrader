@@ -678,6 +678,37 @@ export interface StrategyPatchBody {
   logs_dir?: string
 }
 
+/** `GET /api/strategies/{id}/file?kind=...` 的只读文件类别（契约 rest §2.14） */
+export type StrategyFileKind = 'entry_source' | 'config' | 'readme'
+
+/**
+ * `GET /api/strategies/{id}/file?kind=...` 响应（契约 rest §2.14）：
+ * 单次读取上限 1 MiB，超限截断并 `truncated=true`；`kind=config` 带 `etag`（超出返回 413 不截断）。
+ */
+export interface StrategyFileResponse {
+  content: string
+  truncated: boolean
+  etag?: string
+}
+
+/** `GET /api/strategies/{id}/logs` 列表项（`mtime` 与 `/api/logs/files` 同口径） */
+export interface StrategyLogItem {
+  name: string
+  size: number
+  mtime: string
+}
+
+/** `GET /api/strategies/{id}/logs` 响应（按 `name` 升序；无 `.log` 文件时 `items` 为空数组） */
+export interface StrategyLogsResponse {
+  items: StrategyLogItem[]
+}
+
+/** `GET /api/strategies/{id}/logs/content?name=...` 响应（超 1 MiB 截断并 `truncated=true`） */
+export interface StrategyLogContentResponse {
+  content: string
+  truncated: boolean
+}
+
 // MdConfigPayload / MdRtnConfigPayload / MdRtnStatusPayload 已由契约单源（generated）提供，见文件顶部转发
 
 // ===== 系统设置 =====

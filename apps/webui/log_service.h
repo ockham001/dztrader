@@ -129,6 +129,10 @@ public:
     /// → "dztraderd"
     static std::string extract_logger(const std::string& filename);
 
+    /// Format a file timestamp as ISO 8601 (`%Y-%m-%dT%T`), same口径 as `/api/logs/files`.
+    /// 策略日志列表（`StrategyLogEntry.mtime`）与 `list_files` 共用本实现。
+    static std::string format_file_time(std::filesystem::file_time_type ftime);
+
 private:
     std::filesystem::path log_dir_;
 
