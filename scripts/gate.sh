@@ -1022,9 +1022,10 @@ run_and_report_frontend() {
         tail -n "$ok_tail" "$LOG"
         echo "gate: OK frontend (log: .cache/gate/$(basename "$LOG"))"
     elif [ "$rc" -eq 2 ]; then
-        # rc=2 是**环境不满足**（缺 npm / 缺 node_modules / node_modules 是符号链接），
-        # 与 "1 = 检查失败" 是两回事：前者要装依赖，后者要改代码。压平成 FAILED 会让读者
-        # 去翻代码，而真正要做的是 `npm ci`。`frontend-check.sh` 的头部定义了这三个码。
+        # rc=2 是**环境不满足**（缺 npm / 缺 node_modules / node_modules 是符号链接 /
+        # 取不到构建锁（缺 flock 或锁文件不可写）），与 "1 = 检查失败" 是两回事：前者要先
+        # 修环境（装依赖 / 补 flock / 清锁文件），后者要改代码。压平成 FAILED 会让读者去
+        # 翻代码。`frontend-check.sh` 的头部定义了这三个码。
         echo "gate: UNAVAILABLE frontend rc=$rc (environment not met, not a code failure)" >&2
         tail -n 15 "$LOG" >&2
         echo "gate: UNAVAILABLE frontend rc=$rc (log: .cache/gate/$(basename "$LOG"))" >&2
@@ -1302,7 +1303,9 @@ case "$CMD" in
         exit "$rc"
         ;;
     preflight)
-        # preflight.sh 不加锁：它只做只读检查 + 前端 lint，不与 ninja 争构建树。
+        # preflight.sh 自身不取构建锁：它只做只读检查，不与 ninja 争构建树；但它的前端
+        # 阶段调用 frontend-check.sh，自 #1027 起经该叶子脚本取 `.cache/build.lock`
+        # （label=frontend）与 build / test 串行——gate.sh 仍不持锁，避免父子互等死锁。
         #
         # **部分运行不落槽（#633 C7）**：`--only` / `--from` 是本地迭代用的步骤选择，
         # 只跑了 1–2 步。pre-push 的 gate_status.py 把 preflight 槽当作纯文档/脚本票的

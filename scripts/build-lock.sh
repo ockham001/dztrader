@@ -23,7 +23,7 @@ dz_acquire_build_lock() {
     local lock_file="$lock_dir/build.lock"
 
     if ! command -v flock >/dev/null 2>&1; then
-        echo "error: flock not found (util-linux); cannot serialize build/test" >&2
+        echo "error: flock not found (util-linux); cannot serialize build/test/frontend" >&2
         return 1
     fi
 
@@ -39,7 +39,7 @@ dz_acquire_build_lock() {
     fi
 
     if ! flock -n 9; then
-        echo "waiting for build lock | label=$label holder=\"another build/test in this worktree\"" >&2
+        echo "waiting for build lock | label=$label holder=\"another build/test/frontend in this worktree\"" >&2
         if ! flock 9; then
             echo "error: failed to acquire build lock | path=$lock_file" >&2
             return 1

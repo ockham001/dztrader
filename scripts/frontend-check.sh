@@ -22,7 +22,8 @@
 # 用法:
 #   ./scripts/frontend-check.sh           # 五件套全跑（需要 node_modules）
 #
-# 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺 npm / 缺 node_modules / node_modules 是符号链接）
+# 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺 npm / 缺 node_modules / node_modules 是符号链接 /
+#        取不到构建锁：缺 flock 或锁文件不可写）
 #
 # 环境变量:
 #   npm_config_cache   ~/.npm 不可写时由调用方或本脚本回退到 <repo>/.cache/npm

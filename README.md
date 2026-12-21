@@ -298,7 +298,8 @@ glibc 版本需 ≥ 构建机（或同等）。
 
 ### 构建时报 "waiting for build lock"
 
-同一 worktree 里已有 build/test 在跑（可能是 AI 的会话）。等它结束即可 ——
+同一 worktree 里已有 build/test 或前端五件套（`gate frontend`、`preflight` 前端阶段）在跑
+（可能是 AI 的会话）。等它结束即可 ——
 这是特性不是故障：两个 ninja 写同一棵构建树会产出不可信的结果。
 不同 worktree 各有各的锁，互不影响。
 
