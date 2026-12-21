@@ -33,6 +33,10 @@ inline constexpr int kStrategyWriteBusyTimeoutMs = 15000;
 /// dzweb 只读连接等锁上限（契约 strategy / ADR 0090 决策 4）。
 inline constexpr int kStrategyReadBusyTimeoutMs = 200;
 
+/// 策略 I/O 写端批量 INSERT 的唯一 SQL 文本（列清单与占位符；master 写线程共用）。
+inline constexpr char kStrategyIoInsertSql[] =
+    "INSERT INTO strategy_io (strategy_id, direction, ts, content) VALUES (?, ?, ?, ?)";
+
 /// 策略库建库/重建结果（master 记录 INFO / ERROR 日志用）。
 struct StrategyDbInitReport {
     enum class Status : uint8_t {

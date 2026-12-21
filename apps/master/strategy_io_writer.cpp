@@ -30,12 +30,15 @@ StrategyIoWriter::StrategyIoWriter(std::filesystem::path db_path,
                                    std::size_t queue_capacity,
                                    std::chrono::milliseconds log_interval,
                                    std::size_t batch_size,
-                                   StrategyIoBatchCommit batch_commit)
+                                   StrategyIoBatchCommit batch_commit,
+                                   StrategyIoClock clock)
     : db_path_(std::move(db_path)),
       queue_capacity_(queue_capacity > 0 ? queue_capacity : kDefaultQueueCapacity),
       log_interval_(log_interval),
       batch_size_(batch_size > 0 ? batch_size : kDefaultBatchSize),
-      batch_commit_(std::move(batch_commit)) {
+      batch_commit_(std::move(batch_commit)),
+      clock_(clock ? std::move(clock)
+                   : StrategyIoClock([] { return std::chrono::steady_clock::now(); })) {
     thread_ = std::thread([this]() { writer_loop(); });
 }
 
@@ -65,7 +68,7 @@ void StrategyIoWriter::enqueue(platform::StrategyIoRecord record) {
         if (queue_.size() >= queue_capacity_) {
             queue_.pop_front();
             ++dropped_count_;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = clock_();
             if (!has_drop_warn_ || now - last_drop_warn_ >= log_interval_) {
                 last_drop_warn_ = now;
                 has_drop_warn_ = true;
@@ -94,7 +97,7 @@ void StrategyIoWriter::record_write_failure(const std::string& error) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++write_error_count_;
         total_failed = write_error_count_;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = clock_();
         if (!has_write_error_log_ || now - last_write_error_log_ >= log_interval_) {
             last_write_error_log_ = now;
             has_write_error_log_ = true;
@@ -158,9 +161,7 @@ bool StrategyIoWriter::commit_batch(const std::vector<platform::StrategyIoRecord
         return false;
     }
     sqlite3_stmt* stmt = nullptr;
-    const char* insert_sql =
-        "INSERT INTO strategy_io (strategy_id, direction, ts, content) VALUES (?, ?, ?, ?)";
-    if (sqlite3_prepare_v2(db_, insert_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, platform::kStrategyIoInsertSql, -1, &stmt, nullptr) != SQLITE_OK) {
         error = sqlite3_errmsg(db_);
         sqlite3_finalize(stmt);
         rollback();

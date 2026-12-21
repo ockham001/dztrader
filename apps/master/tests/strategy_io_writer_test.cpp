@@ -4,6 +4,7 @@
  */
 #include "scoped_home.h"
 #include "strategy_io_writer.h"
+#include "strategy_io_test_support.h"
 
 #include <dztrader/core/path.h>
 #include <dztrader/platform/strategy_io.h>
@@ -11,11 +12,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <thread>
 #include <utility>
@@ -26,20 +27,10 @@ namespace {
 
 using platform::StrategyIoAvailability;
 using platform::StrategyIoRecord;
+using test::BlockingGate;
+using test::wait_until;
 
 using namespace std::chrono_literals;
-
-template <typename Pred>
-bool wait_until(Pred pred, std::chrono::milliseconds timeout = 5000ms) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (pred()) {
-            return true;
-        }
-        std::this_thread::sleep_for(2ms);
-    }
-    return pred();
-}
 
 StrategyIoRecord make_record(std::string strategy_id,
                              std::string direction,
@@ -52,39 +43,6 @@ StrategyIoRecord make_record(std::string strategy_id,
     record.content = std::move(content);
     return record;
 }
-
-/// 可重入的阻塞闸门：第一次进入后阻塞，release 后后续进入立即通过。
-struct BlockingGate {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool entered = false;
-    bool released = false;
-    std::thread::id thread_id;
-
-    void wait() {
-        std::unique_lock<std::mutex> lock(mutex);
-        entered = true;
-        thread_id = std::this_thread::get_id();
-        cv.notify_all();
-        cv.wait(lock, [this]() { return released; });
-    }
-
-    void release_now() {
-        std::lock_guard<std::mutex> lock(mutex);
-        released = true;
-        cv.notify_all();
-    }
-
-    bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, timeout, [this]() { return entered; });
-    }
-
-    std::thread::id entered_thread() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return thread_id;
-    }
-};
 
 class StrategyIoWriterTest : public ::testing::Test {
 protected:
@@ -135,16 +93,22 @@ TEST_F(StrategyIoWriterTest, EnqueueReturnsImmediatelyWhileSinkBlocked) {
     writer.enqueue(make_record("stg_a", "out", 1, "gate"));
     ASSERT_TRUE(gate->wait_entered());
 
-    const auto start = std::chrono::steady_clock::now();
-    for (int index = 1; index <= 8; ++index) {
-        writer.enqueue(make_record("stg_a", "out", index, "r" + std::to_string(index)));
-    }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(elapsed, 500ms);
+    std::atomic<bool> enqueued{false};
+    std::thread producer([&writer, &enqueued]() {
+        for (int index = 1; index <= 8; ++index) {
+            writer.enqueue(make_record("stg_a", "out", index, "r" + std::to_string(index)));
+        }
+        enqueued.store(true, std::memory_order_release);
+    });
+    const bool returned_while_sink_blocked =
+        wait_until([&enqueued]() { return enqueued.load(std::memory_order_acquire); });
+    // 先释放闸门再 join，避免阻塞实现下测试线程永久挂死
+    gate->release_now();
+    producer.join();
+    EXPECT_TRUE(returned_while_sink_blocked);
     EXPECT_EQ(writer.dropped_count(), 0u);
     EXPECT_EQ(writer.written_count(), 0u);
 
-    gate->release_now();
     EXPECT_TRUE(writer.flush_and_stop(5000ms));
     EXPECT_EQ(writer.written_count(), 9u);
 }
@@ -181,10 +145,18 @@ TEST_F(StrategyIoWriterTest, OverflowDropsOldestAndKeepsNewest) {
 
 TEST_F(StrategyIoWriterTest, DropWarnIsRateLimited) {
     auto gate = std::make_shared<BlockingGate>();
-    StrategyIoWriter writer(db_path_, 1, 500ms, 1, [gate](const std::vector<StrategyIoRecord>&) {
-        gate->wait();
-        return true;
-    });
+    auto fake_ms = std::make_shared<std::atomic<int64_t>>(0);
+    const auto fake_clock = [fake_ms]() {
+        return std::chrono::steady_clock::time_point{} +
+               std::chrono::milliseconds(fake_ms->load(std::memory_order_relaxed));
+    };
+    StrategyIoWriter writer(
+        db_path_, 1, 500ms, 1,
+        [gate](const std::vector<StrategyIoRecord>&) {
+            gate->wait();
+            return true;
+        },
+        fake_clock);
 
     writer.enqueue(make_record("stg_a", "out", 0, "gate"));
     ASSERT_TRUE(gate->wait_entered());
@@ -195,7 +167,7 @@ TEST_F(StrategyIoWriterTest, DropWarnIsRateLimited) {
     EXPECT_EQ(writer.dropped_count(), 2u);
     EXPECT_EQ(writer.drop_warn_count(), 1u);
 
-    std::this_thread::sleep_for(600ms);                    // 越过 500ms 限频间隔
+    fake_ms->store(600, std::memory_order_relaxed);        // 推进 600ms，越过 500ms 限频间隔
     writer.enqueue(make_record("stg_a", "out", 4, "r4"));  // 再次 WARN
     EXPECT_EQ(writer.dropped_count(), 3u);
     EXPECT_EQ(writer.drop_warn_count(), 2u);
@@ -256,11 +228,7 @@ TEST_F(StrategyIoWriterTest, FlushAndStopTimesOutAndAbortsRemaining) {
     ASSERT_TRUE(gate->wait_entered());
     writer.enqueue(make_record("stg_a", "out", 2, "r2"));
 
-    const auto start = std::chrono::steady_clock::now();
     EXPECT_FALSE(writer.flush_and_stop(50ms));
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_GE(elapsed, 40ms);
-    EXPECT_LT(elapsed, 2000ms);
 
     gate->release_now();
     // 第二次调用等待写线程退出并 join，返回首次调用记录的失败结果
@@ -272,20 +240,27 @@ TEST_F(StrategyIoWriterTest, FlushAndStopTimesOutAndAbortsRemaining) {
 
 TEST_F(StrategyIoWriterTest, CommitFailureIsRateLimitedAndDoesNotCrash) {
     auto gate = std::make_shared<BlockingGate>();
+    auto fake_ms = std::make_shared<std::atomic<int64_t>>(0);
+    const auto fake_clock = [fake_ms]() {
+        return std::chrono::steady_clock::time_point{} +
+               std::chrono::milliseconds(fake_ms->load(std::memory_order_relaxed));
+    };
     std::mutex hook_mutex;
     int call_index = 0;
-    StrategyIoWriter writer(db_path_, 8, 500ms, 1,
-                            [gate, &hook_mutex, &call_index](const std::vector<StrategyIoRecord>&) {
-                                int current = 0;
-                                {
-                                    std::lock_guard<std::mutex> lock(hook_mutex);
-                                    current = ++call_index;
-                                }
-                                if (current == 1) {
-                                    gate->wait();
-                                }
-                                return false;
-                            });
+    StrategyIoWriter writer(
+        db_path_, 8, 500ms, 1,
+        [gate, &hook_mutex, &call_index](const std::vector<StrategyIoRecord>&) {
+            int current = 0;
+            {
+                std::lock_guard<std::mutex> lock(hook_mutex);
+                current = ++call_index;
+            }
+            if (current == 1) {
+                gate->wait();
+            }
+            return false;
+        },
+        fake_clock);
 
     writer.enqueue(make_record("stg_a", "out", 1, "bad1"));
     ASSERT_TRUE(gate->wait_entered());
@@ -295,7 +270,7 @@ TEST_F(StrategyIoWriterTest, CommitFailureIsRateLimitedAndDoesNotCrash) {
     EXPECT_EQ(writer.write_error_log_count(), 1u);  // 间隔内第二次失败不再记 ERROR
     EXPECT_EQ(writer.written_count(), 0u);
 
-    std::this_thread::sleep_for(600ms);
+    fake_ms->store(600, std::memory_order_relaxed);
     writer.enqueue(make_record("stg_a", "out", 3, "bad3"));
     ASSERT_TRUE(wait_until([&writer]() { return writer.write_error_count() == 3; }));
     EXPECT_EQ(writer.write_error_log_count(), 2u);

@@ -6,6 +6,7 @@
 #include "scoped_home.h"
 #include "shm_manager.h"
 #include "strategy_io_writer.h"
+#include "strategy_io_test_support.h"
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
@@ -18,14 +19,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,19 +37,9 @@ namespace {
 
 using platform::StrategyIoAvailability;
 using platform::StrategyIoQueryResult;
+using test::BlockingGate;
+using test::wait_until;
 using namespace std::chrono_literals;
-
-template <typename Pred>
-bool wait_until(Pred pred, std::chrono::milliseconds timeout = 5000ms) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (pred()) {
-            return true;
-        }
-        std::this_thread::sleep_for(2ms);
-    }
-    return pred();
-}
 
 int64_t now_epoch_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -58,38 +48,6 @@ int64_t now_epoch_ms() {
 }
 
 ShmGlobalConfig make_default_shm_global() { return {.meta_file_size = 1 * 1024 * 1024}; }
-
-struct BlockingGate {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool entered = false;
-    bool released = false;
-    std::thread::id thread_id;
-
-    void wait() {
-        std::unique_lock<std::mutex> lock(mutex);
-        entered = true;
-        thread_id = std::this_thread::get_id();
-        cv.notify_all();
-        cv.wait(lock, [this]() { return released; });
-    }
-
-    void release_now() {
-        std::lock_guard<std::mutex> lock(mutex);
-        released = true;
-        cv.notify_all();
-    }
-
-    bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, timeout, [this]() { return entered; });
-    }
-
-    std::thread::id entered_thread() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return thread_id;
-    }
-};
 
 class StrategyIoPipelineTest : public ::testing::Test {
 protected:
@@ -294,19 +252,26 @@ TEST_F(StrategyIoPipelineTest, HandleFrameDoesNotBlockWhenWriterSinkIsBlocked) {
     create_shm_manager();
     auto producer = create_writer("blocking_producer");
 
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_block", "payload");
-    const auto start = std::chrono::steady_clock::now();
-    EXPECT_NO_THROW(mgr_->drain_event_channel());
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(elapsed, 500ms);  // io_context 线程只入队，写线程阻塞不影响 handle_frame
-
+    // 先让写线程卡在 sink 闸门上，再验证 handle_frame 的入队不被它阻塞
+    writer_->enqueue(platform::StrategyIoRecord{
+        .strategy_id = "stg_gate", .direction = "out", .ts = 1, .content = "gate"});
     ASSERT_TRUE(gate_->wait_entered());
+    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_block", "payload");
+    std::atomic<bool> drained{false};
+    std::thread drainer([this, &drained]() {
+        mgr_->drain_event_channel();
+        drained.store(true, std::memory_order_release);
+    });
+    const bool drained_while_sink_blocked =
+        wait_until([&drained]() { return drained.load(std::memory_order_acquire); });
+    // 先释放闸门再 join，避免阻塞实现下测试线程永久挂死
+    gate_->release_now();
+    drainer.join();
+    EXPECT_TRUE(drained_while_sink_blocked);
     EXPECT_NE(gate_->entered_thread(), std::this_thread::get_id());
-    EXPECT_EQ(writer_->written_count(), 0u);
     EXPECT_EQ(writer_->write_error_count(), 0u);
 
-    gate_->release_now();
-    ASSERT_TRUE(wait_until([this]() { return writer_->written_count() == 1; }));
+    ASSERT_TRUE(wait_until([this]() { return writer_->written_count() == 2; }));
 }
 
 TEST_F(StrategyIoPipelineTest, ReleaseAllDrainsFinalEventsFlushesWriterAndKeepsLastBatch) {

@@ -72,12 +72,12 @@ beforeEach(() => {
 })
 
 describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
-  it('加载中展示可见文案；响应到达后切换为列表并调用 consoleIo(limit=200)', async () => {
+  it('加载中展示可见文案；响应到达后切换为列表（首屏省略 limit，沿用服务端默认 200）', async () => {
     const pending = deferred<StrategyConsoleIoResponse>()
     vi.mocked(strategiesApi.consoleIo).mockReturnValueOnce(pending.promise)
     const w = mountPanel()
 
-    expect(strategiesApi.consoleIo).toHaveBeenCalledWith('stg_demo', { limit: 200 })
+    expect(strategiesApi.consoleIo).toHaveBeenCalledWith('stg_demo')
     const loading = w.find('[data-test="strategy-console-loading"]')
     expect(loading.exists()).toBe(true)
     expect(loading.attributes('role')).toBe('status')
@@ -185,7 +185,7 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
     await flushPromises()
 
     expect(strategiesApi.consoleIo).toHaveBeenCalledTimes(2)
-    expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo', { limit: 200 })
+    expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo')
     expect(w.find('[data-test="strategy-console-error"]').exists()).toBe(false)
     expect(w.findAll('[data-test="strategy-console-item"]')).toHaveLength(1)
     w.unmount()
@@ -220,10 +220,7 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
     expect(firstButton.exists()).toBe(true)
     expect(firstButton.text()).toBe('加载更多')
     await firstButton.trigger('click')
-    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(2, 'stg_demo', {
-      beforeId: '4',
-      limit: 200,
-    })
+    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(2, 'stg_demo', { beforeId: '4' })
     const loadingButton = w.find('[data-test="strategy-console-load-more"]')
     expect(loadingButton.attributes('disabled')).toBeDefined()
     expect(loadingButton.text()).toBe('加载中…')
@@ -235,10 +232,7 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
 
     await w.find('[data-test="strategy-console-load-more"]').trigger('click')
     await flushPromises()
-    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(3, 'stg_demo', {
-      beforeId: '2',
-      limit: 200,
-    })
+    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(3, 'stg_demo', { beforeId: '2' })
     expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
       .toEqual(['5', '4', '3', '2', '1'])
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)
@@ -265,10 +259,7 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
     await w.find('[data-test="strategy-console-load-more-retry"]').trigger('click')
     await flushPromises()
     expect(strategiesApi.consoleIo).toHaveBeenCalledTimes(3)
-    expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo', {
-      beforeId: '2',
-      limit: 200,
-    })
+    expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo', { beforeId: '2' })
     expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
       .toEqual(['2', '1'])
     expect(w.find('[data-test="strategy-console-load-more-error"]').exists()).toBe(false)
@@ -307,7 +298,7 @@ describe('StrategyConsolePanel · 切换策略与竞态防护（#1010）', () =>
     expect(w.find('[data-test="strategy-console-content"]').text()).toBe('from-a')
 
     await w.setProps({ strategyId: 'stg_b' })
-    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(2, 'stg_b', { limit: 200 })
+    expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(2, 'stg_b')
     // 切换后立即重置：旧列表消失、进入加载态
     expect(w.findAll('[data-test="strategy-console-item"]')).toHaveLength(0)
     expect(w.find('[data-test="strategy-console-loading"]').exists()).toBe(true)

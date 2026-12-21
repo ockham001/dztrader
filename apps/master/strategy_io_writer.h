@@ -33,6 +33,8 @@ namespace dztrader::master {
 /// 测试注入接缝：替代真实 SQLite 批量提交（返回 false = 该批写入失败）。
 using StrategyIoBatchCommit =
     std::function<bool(const std::vector<platform::StrategyIoRecord>& records)>;
+/// 测试注入接缝：限频 WARN / ERROR 使用的单调时钟（空 = `steady_clock::now()`）。
+using StrategyIoClock = std::function<std::chrono::steady_clock::time_point()>;
 
 class StrategyIoWriter {
 public:
@@ -49,12 +51,14 @@ public:
      * @param log_interval 溢出 WARN / 写失败 ERROR 的最小间隔
      * @param batch_size 每批最多记录数（<=0 回退默认）
      * @param batch_commit 测试接缝；空 = 真实 SQLite 写入
+     * @param clock 测试接缝；空 = `std::chrono::steady_clock::now()`
      */
     explicit StrategyIoWriter(std::filesystem::path db_path,
                               std::size_t queue_capacity = kDefaultQueueCapacity,
                               std::chrono::milliseconds log_interval = kDefaultLogInterval,
                               std::size_t batch_size = kDefaultBatchSize,
-                              StrategyIoBatchCommit batch_commit = {});
+                              StrategyIoBatchCommit batch_commit = {},
+                              StrategyIoClock clock = {});
 
     ~StrategyIoWriter();
 
@@ -97,6 +101,7 @@ private:
     const std::chrono::milliseconds log_interval_;
     const std::size_t batch_size_;
     const StrategyIoBatchCommit batch_commit_;
+    const StrategyIoClock clock_;
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;

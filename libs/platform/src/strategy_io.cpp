@@ -470,7 +470,10 @@ StrategyIoQueryResult query_strategy_io(const std::filesystem::path& path,
         }
         std::error_code ec;
         const bool exists = std::filesystem::exists(path, ec);
-        if (ec || !exists) {
+        if (ec) {
+            return degrade(StrategyIoAvailability::OpenFailed);
+        }
+        if (!exists) {
             return degrade(StrategyIoAvailability::NotFound);
         }
         const bool regular = std::filesystem::is_regular_file(path, ec);
@@ -523,8 +526,8 @@ StrategyIoQueryResult query_strategy_io(const std::filesystem::path& path,
             return result;
         }
 
-        std::string sql =
-            "SELECT id,strategy_id,direction,ts,content FROM strategy_io WHERE strategy_id=?";
+        std::string sql = std::format(
+            "SELECT id,strategy_id,direction,ts,content FROM {} WHERE strategy_id=?", kTableName);
         if (before_id.has_value()) {
             sql += " AND id<?";
         }

@@ -330,6 +330,38 @@ TEST_F(StrategyIoTest, EnsureDirectoryPathFailsWithoutRenamingOrCreatingDb) {
     }
 }
 
+TEST_F(StrategyIoTest, EnsureLockedDbThrowsRetryableWithoutRenamingOrRebuilding) {
+    const auto path = db_path();
+    ASSERT_EQ(ensure_strategy_db(path).status, Status::Created);
+    {
+        SqliteDb lock_db(path, SQLITE_OPEN_READWRITE);
+        ASSERT_NE(lock_db.handle(), nullptr);
+        // 切回 rollback journal 后用排他事务挡住只读探测（WAL 下写锁不挡读者）
+        ASSERT_TRUE(lock_db.exec("PRAGMA journal_mode=DELETE"));
+        const std::string bytes_before = read_file_bytes(path);
+        ASSERT_TRUE(lock_db.exec("BEGIN EXCLUSIVE"));
+
+        try {
+            (void)ensure_strategy_db(path);
+            FAIL() << "exclusive lock must fail retryably";
+        } catch (const std::runtime_error& e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find(path.string()), std::string::npos) << message;
+            EXPECT_NE(message.find("retryable"), std::string::npos) << message;
+        }
+
+        ASSERT_TRUE(lock_db.exec("ROLLBACK"));
+        EXPECT_EQ(read_file_bytes(path), bytes_before);
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+        EXPECT_EQ(entry.path().filename().string().find(".old-"), std::string::npos)
+            << entry.path().string();
+    }
+    SqliteDb after(path, SQLITE_OPEN_READONLY);
+    ASSERT_NE(after.handle(), nullptr);
+    EXPECT_EQ(after.user_version(), kStrategySchemaVersion);
+}
+
 // ===== query_strategy_io：五码降级与只读不重建 =====
 
 TEST_F(StrategyIoTest, QueryNotFoundDoesNotCreateDbOrParent) {

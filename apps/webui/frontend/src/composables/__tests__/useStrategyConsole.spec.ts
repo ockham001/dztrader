@@ -70,6 +70,11 @@ describe('useStrategyConsole 独立状态（#1010）', () => {
     expect(c.isOpen.value).toBe(false)
     expect(isOpen.value).toBe(false)
 
+    // 关闭态传入空 id：保持关闭且不写入无效目标
+    openStrategyConsole('')
+    expect(targetStrategyId.value).toBeNull()
+    expect(c.isOpen.value).toBe(false)
+
     openStrategyConsole('stg_alpha')
     expect(c.isOpen.value).toBe(true)
     expect(isOpen.value).toBe(true)

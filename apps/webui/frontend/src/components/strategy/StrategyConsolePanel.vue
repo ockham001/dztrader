@@ -5,7 +5,7 @@
  * 本票范围：只读历史回看（游标分页 + 加载 / 空 / 降级 / 错误 / 分页失败 + 截断提示）；
  * 实时输出订阅（#1012）与输入框（#1013）不在此实现。
  *
- * - 打开 / 切换策略时重置并以 `limit=200` 拉第一页；用 `sessionToken` 丢弃过期响应
+ * - 打开 / 切换策略时重置并拉第一页（省略 `limit`，沿用服务端默认 200）；用 `sessionToken` 丢弃过期响应
  *   （切换策略 / 卸载后旧响应不得覆盖新状态）。
  * - 只按策略 ID 查询（`GET /api/strategies/{id}/console/io`）；非管理员不发起请求。
  * - 行渲染：方向标签（「输入」/「输出」文本，不只靠颜色）+ UTC 毫秒时间戳格式化 +
@@ -26,9 +26,6 @@ import type { StrategyConsoleIoItem } from '@/types/api'
 const props = defineProps<{
   strategyId: string
 }>()
-
-/** 与后端默认页大小一致（契约 rest §2.14：缺省 200，允许 1–1000） */
-const PAGE_LIMIT = 200
 
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.isAdmin)
@@ -71,7 +68,7 @@ async function loadFirstPage(): Promise<void> {
   resetState()
   phase.value = 'loading'
   try {
-    const resp = await strategiesApi.consoleIo(strategyId, { limit: PAGE_LIMIT })
+    const resp = await strategiesApi.consoleIo(strategyId)
     if (!isCurrent(token, strategyId)) return
     if (!resp.available) {
       degradedReasonText.value = strategyConsoleIoReasonText(resp.reason)
@@ -97,10 +94,7 @@ async function loadMore(): Promise<void> {
   loadingMore.value = true
   loadMoreError.value = ''
   try {
-    const resp = await strategiesApi.consoleIo(strategyId, {
-      beforeId: cursor,
-      limit: PAGE_LIMIT,
-    })
+    const resp = await strategiesApi.consoleIo(strategyId, { beforeId: cursor })
     if (!isCurrent(token, strategyId)) return
     if (!resp.available) {
       // 既有数据保留；把降级原因作为分页错误展示，允许重试
