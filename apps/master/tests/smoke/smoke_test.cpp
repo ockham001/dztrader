@@ -198,6 +198,8 @@ bool frame_has_inst(DzFrameType t) {
         case DZ_FRAME_RTN_PROCESS_STATUS:
         case DZ_FRAME_SET_PROCESS_CONFIG:
         case DZ_FRAME_RTN_PROCESS_CONFIG:
+        case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG:
+        case DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
             return false;
         default:
             return true;
