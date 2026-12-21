@@ -1559,33 +1559,39 @@ TEST_F(ProcessSupervisorTest, SpawnFailureSnapshotReportsCrashed) {
 // Python 解释器解析顺序（契约 process ProcessConfig.python）：
 // 显式 python → DZTRADER_PYTHON → [master].python_executable → PATH 探测 python3/python。
 TEST_F(ProcessSupervisorTest, ResolvePythonInterpreterPriorityOrderAndPathFallback) {
-    const auto make_exec = [this](const std::string& name) {
-        const auto path = tmp_dir_ / name;
-        std::ofstream(path) << "#!/bin/sh\n";
+#if defined(_WIN32)
+    constexpr const char* kExeSuffix = ".exe";
+#else
+    constexpr const char* kExeSuffix = "";
+#endif
+#if !defined(_WIN32)
+    const auto all_exec = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                          std::filesystem::perms::others_exec;
+#endif
+    const auto make_exec = [&](const std::filesystem::path& path) {
+        std::filesystem::copy_file(worker_exe_, path,
+                                   std::filesystem::copy_options::overwrite_existing);
+#if !defined(_WIN32)
+        std::filesystem::permissions(path, all_exec, std::filesystem::perm_options::add);
+#endif
         return path;
     };
-    const auto explicit_path = make_exec("explicit_python");
-    const auto env_path = make_exec("env_python");
-    const auto configured_path = make_exec("configured_python");
+    const auto explicit_path = make_exec(tmp_dir_ / "explicit_python");
+    const auto env_path = make_exec(tmp_dir_ / "env_python");
+    const auto configured_path = make_exec(tmp_dir_ / "configured_python");
     const auto path_python3_dir = tmp_dir_ / "path_python3";
     const auto path_python_dir = tmp_dir_ / "path_python";
     const auto path_empty_dir = tmp_dir_ / "path_empty";
     std::filesystem::create_directories(path_python3_dir);
     std::filesystem::create_directories(path_python_dir);
     std::filesystem::create_directories(path_empty_dir);
-    const auto python3_exe = path_python3_dir / "python3";
-    const auto python_exe = path_python_dir / "python";
-    std::ofstream(python3_exe) << "#!/bin/sh\n";
-    std::ofstream(python_exe) << "#!/bin/sh\n";
+    const auto python3_exe = make_exec(path_python3_dir / ("python3" + std::string(kExeSuffix)));
+    const auto python_exe = make_exec(path_python_dir / ("python" + std::string(kExeSuffix)));
 #if !defined(_WIN32)
-    const auto all_exec = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
-                          std::filesystem::perms::others_exec;
-    for (const auto& path : {explicit_path, env_path, configured_path, python3_exe, python_exe}) {
-        std::filesystem::permissions(path, all_exec, std::filesystem::perm_options::add);
-    }
-#else
-    (void)python3_exe;
-    (void)python_exe;
+    // 存在但不可执行（POSIX X_OK 失败）：高优先候选跳过并继续下一档
+    const auto non_exec_path = tmp_dir_ / "non_exec_python";
+    std::ofstream(non_exec_path) << "#!/bin/sh\n";
+    std::filesystem::permissions(non_exec_path, all_exec, std::filesystem::perm_options::remove);
 #endif
 
     ScopedEnvOverride path_guard("PATH", path_python3_dir.string());
@@ -1597,6 +1603,15 @@ TEST_F(ProcessSupervisorTest, ResolvePythonInterpreterPriorityOrderAndPathFallba
         // 不可用的高优先候选记日志后继续下一档
         EXPECT_EQ(resolve_python_interpreter((tmp_dir_ / "missing_python").string(), ""),
                   env_path.string());
+#if !defined(_WIN32)
+        EXPECT_EQ(resolve_python_interpreter(non_exec_path.string(), ""), env_path.string());
+#endif
+    }
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::string{});
+        EXPECT_EQ(resolve_python_interpreter("", configured_path.string()),
+                  configured_path.string());
+        EXPECT_EQ(resolve_python_interpreter("", ""), python3_exe.string());
     }
     {
         ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);

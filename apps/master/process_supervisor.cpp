@@ -64,7 +64,7 @@ std::optional<std::string> resolve_python_interpreter(const std::string& explici
         if (platform::is_executable_file(std::filesystem::path(candidate))) {
             return candidate;
         }
-        SPDLOG_WARN("python interpreter candidate skipped | candidate=\"{}\" reason=not executable",
+        SPDLOG_WARN("python interpreter candidate skipped | candidate=\"{}\" reason=not_executable",
                     candidate);
     }
     for (const char* name : {"python3", "python"}) {

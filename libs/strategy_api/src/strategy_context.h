@@ -558,7 +558,7 @@ private:
     }
 
     /// 策略身份（契约 strategy 身份边界）：主进程注入 DZTRADER_STRATEGY_ID 时优先使用，
-    /// 缺省回落可执行文件名（既有 C++ 策略行为不变）。
+    /// 缺省回落可执行文件 stem（既有 C++ 策略行为不变）。
     static std::string default_strategy_id() {
         auto value = dztrader::env::get("DZTRADER_STRATEGY_ID");
         if (value && !value->empty()) {

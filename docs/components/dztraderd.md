@@ -62,7 +62,7 @@
 
 ### 进程身份（instance_id）
 
-- 每进程一个、全局唯一：二进制 C++ 程序为可执行文件名；Python 程序为 .py 入口文件名。策略条目的身份以策略 ID 为准（默认取入口文件名 stem）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件名 / 可执行文件目录。
+- 每进程一个、全局唯一：二进制 C++ 程序为可执行文件名；Python 程序为 .py 入口文件名。策略条目的身份以策略 ID 为准（默认取入口文件名 stem）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。
 - 非策略进程直接以进程名标识，不加前缀。
 - 策略进程加前缀 `stg.`，加前缀后全局唯一。
 
