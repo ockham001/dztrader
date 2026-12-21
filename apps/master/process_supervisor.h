@@ -50,7 +50,9 @@ public:
                       int single_stop_timeout_sec = 3,
                       int md_ready_timeout_sec = 5);
 
-    /// 并行启动所有已注册的进程。
+    /// 启动配置中的子进程（契约 process 启动编排）：非策略条目按配置直接启动；
+    /// 策略条目仅 `enabled=true` 时由第三趟 md-ready 编排启动，被 `enabled=false`
+    /// 跳过的策略推 `Stopped`（事件缺失）供前端镜像有状态。
     void start_all();
 
     /// 关闭所有子进程：逆序分批定向 SHUTDOWN → 批超时强制终止 →
@@ -74,8 +76,25 @@ public:
 
     /// 取消指定进程挂起的自动重启（移除/显式停止时调用，进程不运行路径）。
     /// cancel + erase restart_timers_[name] + 清 restart_counts_；幂等（无挂起定时器为 no-op）。
+    /// 同时清除该进程最近一次无 child 的崩溃记录（停止/移除后状态回到 Stopped/消失）。
     /// 整体关闭期间的取消已由 shutdown() 全量执行，本方法面向单进程操作。
     void cancel_pending_restart(const std::string& name);
+
+    /// 最近一次无 child 的崩溃状态（供 QUERY_FULL_SNAPSHOT 快照与 Stop 语义使用）。
+    /// 启动成功（Running）/正常退出 Stopped/remove 后清除；未记录返回 nullopt。
+    struct CrashState {
+        std::string message;
+        bool restart_pending = false;
+    };
+    [[nodiscard]] std::optional<CrashState> crash_state(const std::string& name) const;
+
+    /// 策略 Stop 路径（无 child 且处于崩溃态）：取消挂起的重启定时器并把崩溃记录
+    /// 更新为“保持 Crashed 且不再将重启”（message 如 exit_code=<n>, restart cancelled）。
+    /// 无崩溃记录返回 nullopt（调用方按 pending/已停止处理）。
+    std::optional<CrashState> cancel_pending_restart_for_stop(const std::string& name);
+
+    /// 策略 Stop/Remove 路径：把策略从等待行情源的 pending 集合中移除。
+    void remove_pending_strategy(const std::string& name);
 
     /// 查询
     std::shared_ptr<ChildProcess> find_child(std::string_view name);
@@ -115,12 +134,15 @@ public:
 
     /// 发送 RTN_PROCESS_STATUS 帧 DZ_FRAME_RTN_PROCESS_STATUS, 无 instance_id)。
     /// event 缺省 = 自发状态变化 (契约 process); 操作响应由 handle_process_control 显式传 event。
-    /// display_name 从 store 读取 (契约 process, store 为配置真相源)
+    /// display_name 从 store 读取 (契约 process, store 为配置真相源)。
+    /// restart_pending 为 master 权威：仅等待退避自动重启期间传 true，其余保持
+    /// false（序列化时省略）。
     void send_process_status(const std::string& name,
                              ChildState state,
                              int pid,
                              const std::string& message = "",
-                             std::optional<platform::ProcessEvent> event = std::nullopt);
+                             std::optional<platform::ProcessEvent> event = std::nullopt,
+                             bool restart_pending = false);
 
     /// 标记某个 source 进入 remove 流程（在 PROCESS_CONTROL "remove" 分支调用）
     /// on_child_exit 会通过 consume_remove_pending 检查并触发 remove_gateway_section
@@ -162,10 +184,12 @@ private:
     bool launch_child(const ProcessEntry& entry);
 
     /// 运行期动态启动入口 (PROCESS_CONTROL start / 晚到 STARTED 补启动):
-    /// - Strategy: 绑定源 ready 则 pre-register reader + launch_child;
-    ///   源不存在或未 ready 则进 pending (反馈"等待行情源")。
+    /// - Strategy: 仅 enabled=true 才启动（disabled 跳过且不进入 pending）；
+    ///   绑定源 ready 则 pre-register reader + launch_child；源不存在或未 ready 则进 pending。
+    ///   pending 的 Starting 状态由调用方推送（帧入口 handle_process_start 统一推
+    ///   Starting+StartSucceeded；启动编排超时由 wait_for_md_ready_and_start_strategies 推）。
     /// - 其他类别: 直接 launch_child。
-    /// 返回 true = 已 spawn (成功); false = 未 spawn (失败/pending/已在运行)。
+    /// 返回 true = 已 spawn (成功); false = 未 spawn (失败/pending/已在运行/disabled)。
     bool launch_registered_process(const ProcessEntry& entry);
     void on_child_exit(std::shared_ptr<ChildProcess> child,
                        boost::system::error_code ec,
@@ -205,6 +229,13 @@ private:
 
     /// 每个进程的重启尝试计数
     std::unordered_map<std::string, int> restart_counts_;
+
+    /// 无 child 的最近一次崩溃信息（快照/Stop 语义用）
+    struct CrashRecord {
+        int exit_code = 0;
+        CrashState state;
+    };
+    std::unordered_map<std::string, CrashRecord> crash_records_;
 
     /// 退避定时器（重启调度用）
     std::unordered_map<std::string, std::unique_ptr<boost::asio::steady_timer>> restart_timers_;

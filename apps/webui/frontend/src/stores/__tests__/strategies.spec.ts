@@ -5,7 +5,16 @@ import { flushPromises } from '@vue/test-utils'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { useProcessStore } from '@/stores/process'
-import { useStrategiesStore } from '../strategies'
+import {
+  STRATEGY_ACTION_TIMEOUT_MS,
+  STRATEGY_REMOVE_FAILED_TEXT,
+  STRATEGY_REMOVE_TIMEOUT_TEXT,
+  STRATEGY_START_FAILED_TEXT,
+  STRATEGY_START_TIMEOUT_TEXT,
+  STRATEGY_STOP_FAILED_TEXT,
+  STRATEGY_STOP_TIMEOUT_TEXT,
+  useStrategiesStore,
+} from '../strategies'
 import type { StrategyItem } from '@/types/api'
 
 vi.mock('@/api/strategies', () => ({
@@ -13,6 +22,9 @@ vi.mock('@/api/strategies', () => ({
     list: vi.fn(),
     create: vi.fn(),
     patch: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+    remove: vi.fn(),
   },
 }))
 
@@ -432,5 +444,376 @@ describe('useStrategiesStore · 编辑元数据与生效信号（契约 rest §2
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('useStrategiesStore · 启动 / 停止 / 移除动作（契约 rest §2.14 / webui-ws §5 第 1 条）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue([])
+  })
+
+  it('Start：HTTP 200 只进入已提交等待态；process_config enabled=true 且状态进入 Starting/Running 才清除 pending', async () => {
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+
+    const result = await store.startStrategy('stg_demo')
+    expect(result).toEqual({ ok: true })
+    expect(strategiesApi.start).toHaveBeenCalledWith('stg_demo')
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'submitted', action: 'start', message: '已提交，等待启动生效',
+    })
+    expect(store.pendingActions['stg_demo']).toBe('start')
+
+    // 只有 config enabled=true、状态尚未进入 Starting/Running：仍不算生效
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBe('start')
+    expect(store.actionFeedback['stg_demo'].phase).toBe('submitted')
+
+    // 对应状态帧到达 → 生效并清除 pending
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Starting', pid: 0 })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'effective', action: 'start', message: '策略已启动',
+    })
+  })
+
+  it('Start 对已 enabled=true 的已退出策略：不得因旧镜像立即判生效，须等状态帧进入 Starting/Running', async () => {
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Stopped', pid: 0 })
+    await nextTick()
+
+    await store.startStrategy('stg_demo')
+    // config 镜像本来就是 enabled=true，但状态仍是 Stopped：不得判生效
+    expect(store.pendingActions['stg_demo']).toBe('start')
+    expect(store.actionFeedback['stg_demo'].phase).toBe('submitted')
+
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Running', pid: 321 })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo'].phase).toBe('effective')
+  })
+
+  it('Stop：HTTP 200 不算生效；以 process_config 镜像 enabled=false 为清除信号', async () => {
+    vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Running', pid: 12 })
+    await nextTick()
+
+    const result = await store.stopStrategy('stg_demo')
+    expect(result).toEqual({ ok: true })
+    expect(strategiesApi.stop).toHaveBeenCalledWith('stg_demo')
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'submitted', action: 'stop', message: '已提交，等待停止生效',
+    })
+    expect(store.pendingActions['stg_demo']).toBe('stop')
+
+    // 旧镜像（enabled=true）到达：保持等待态
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBe('stop')
+    expect(store.actionFeedback['stg_demo'].phase).toBe('submitted')
+
+    // process_config 镜像 enabled=false → 生效
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: false }) })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'effective', action: 'stop', message: '策略已停止',
+    })
+  })
+
+  it('Remove：HTTP 200 不算完成；以 process_config 条目消失（从 strategies 列表消失）为权威信号', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo'), item('stg_keep', { enabled: true, state: 'Running' })])
+    vi.mocked(strategiesApi.remove).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    await store.load()
+    process.applyProcessConfig({
+      stg_demo: strategyConfig(),
+      stg_keep: strategyConfig({ enabled: true }),
+    })
+    await nextTick()
+
+    const result = await store.removeStrategy('stg_demo')
+    expect(result).toEqual({ ok: true })
+    expect(strategiesApi.remove).toHaveBeenCalledWith('stg_demo')
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'submitted', action: 'remove', message: '已提交，等待移除完成',
+    })
+    expect(store.pendingActions['stg_demo']).toBe('remove')
+
+    // 全量镜像仍含该条目：未完成
+    process.applyProcessConfig({
+      stg_demo: strategyConfig(),
+      stg_keep: strategyConfig({ enabled: true }),
+    })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBe('remove')
+
+    // 条目从 process_config 消失 → 完成且列表同步移除
+    process.applyProcessConfig({ stg_keep: strategyConfig({ enabled: true }) })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'effective', action: 'remove', message: '策略已移除',
+    })
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_keep'])
+  })
+
+  it('超时兜底：三种动作超时清 pending 并给可见提示；迟到镜像不再改判生效', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+      vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+      vi.mocked(strategiesApi.remove).mockResolvedValue({ ok: true })
+      const store = useStrategiesStore()
+      const process = useProcessStore()
+
+      await store.startStrategy('stg_a')
+      await store.stopStrategy('stg_b')
+      await store.removeStrategy('stg_c')
+      vi.advanceTimersByTime(STRATEGY_ACTION_TIMEOUT_MS - 1)
+      expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop', stg_c: 'remove' })
+
+      vi.advanceTimersByTime(1)
+      expect(store.pendingActions).toEqual({})
+      expect(store.actionFeedback['stg_a']).toEqual({
+        phase: 'failed', action: 'start', message: STRATEGY_START_TIMEOUT_TEXT,
+      })
+      expect(store.actionFeedback['stg_b']).toEqual({
+        phase: 'failed', action: 'stop', message: STRATEGY_STOP_TIMEOUT_TEXT,
+      })
+      expect(store.actionFeedback['stg_c']).toEqual({
+        phase: 'failed', action: 'remove', message: STRATEGY_REMOVE_TIMEOUT_TEXT,
+      })
+      for (const text of [STRATEGY_START_TIMEOUT_TEXT, STRATEGY_STOP_TIMEOUT_TEXT, STRATEGY_REMOVE_TIMEOUT_TEXT]) {
+        expect(text).toContain('超时')
+      }
+
+      // 迟到镜像：pending 已清，不再把超时提示改回「生效」
+      process.applyProcessConfig({ stg_b: strategyConfig({ enabled: false }) })
+      await nextTick()
+      expect(store.actionFeedback['stg_b'].phase).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('HTTP 错误（403 admin_required / 404 strategy_not_found / 503）立即清 pending 并展示可读原因', async () => {
+    const store = useStrategiesStore()
+
+    vi.mocked(strategiesApi.start).mockRejectedValueOnce(
+      new ApiError(403, { error: 'admin required', code: 'admin_required' }),
+    )
+    const r1 = await store.startStrategy('stg_a')
+    expect(r1).toEqual({ ok: false, message: '仅管理员可执行该操作' })
+    expect(store.pendingActions['stg_a']).toBeUndefined()
+    expect(store.actionSubmitting['stg_a']).toBe(false)
+    expect(store.actionFeedback['stg_a']).toEqual({
+      phase: 'failed', action: 'start', message: '仅管理员可执行该操作',
+    })
+    expect(store.actionFeedback['stg_a'].message).not.toContain('admin_required')
+
+    vi.mocked(strategiesApi.stop).mockRejectedValueOnce(
+      new ApiError(404, { error: 'strategy not found', code: 'strategy_not_found' }),
+    )
+    const r2 = await store.stopStrategy('stg_b')
+    expect(r2).toEqual({ ok: false, message: '策略不存在或已被移除' })
+    expect(store.pendingActions['stg_b']).toBeUndefined()
+    expect(store.actionFeedback['stg_b']).toEqual({
+      phase: 'failed', action: 'stop', message: '策略不存在或已被移除',
+    })
+    expect(store.actionFeedback['stg_b'].message).not.toContain('strategy_not_found')
+
+    vi.mocked(strategiesApi.remove).mockRejectedValueOnce(
+      new ApiError(503, { error: 'shm writer not available' }),
+    )
+    const r3 = await store.removeStrategy('stg_c')
+    expect(r3).toEqual({ ok: false, message: '请求未到达主进程，请重试' })
+    expect(store.pendingActions['stg_c']).toBeUndefined()
+    expect(store.actionFeedback['stg_c']).toEqual({
+      phase: 'failed', action: 'remove', message: '请求未到达主进程，请重试',
+    })
+  })
+
+  it('per-strategy 防重入：提交中与等待生效期间拒绝重复/并发动作', async () => {
+    let resolveStart!: (value: { ok: true }) => void
+    vi.mocked(strategiesApi.start).mockReturnValue(new Promise((r) => { resolveStart = r }))
+    const store = useStrategiesStore()
+
+    const first = store.startStrategy('stg_demo')
+    expect(store.actionSubmitting['stg_demo']).toBe(true)
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'submitting', action: 'start', message: '正在提交启动请求…',
+    })
+    const dup = await store.startStrategy('stg_demo')
+    expect(dup).toEqual({ ok: false, message: '已有操作正在处理，请稍候' })
+    expect(strategiesApi.start).toHaveBeenCalledTimes(1)
+
+    resolveStart({ ok: true })
+    await expect(first).resolves.toEqual({ ok: true })
+    expect(store.actionSubmitting['stg_demo']).toBe(false)
+    expect(store.pendingActions['stg_demo']).toBe('start')
+
+    // 等待生效期间，其它动作也拒绝，防止并发控制
+    const stopWhilePending = await store.stopStrategy('stg_demo')
+    expect(stopWhilePending.ok).toBe(false)
+    expect(strategiesApi.stop).not.toHaveBeenCalled()
+  })
+})
+
+describe('useStrategiesStore · 动作 event 对账（契约 webui-ws §5 第 1 条）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue([])
+  })
+
+  it('StartFailed：新到达的 process_status 事件立即清 pending 并置可读失败反馈（不等超时、不回显日志行）', async () => {
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: false }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Stopped', pid: 0 })
+    await nextTick()
+
+    await store.startStrategy('stg_demo')
+    expect(store.pendingActions['stg_demo']).toBe('start')
+    expect(store.actionFeedback['stg_demo'].phase).toBe('submitted')
+
+    process.applyProcessStatus({
+      name: 'stg_demo', state: 'Crashed', pid: 0, event: 'StartFailed', message: 'exit_code=1 spawn failed',
+    })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'failed', action: 'start', message: STRATEGY_START_FAILED_TEXT,
+    })
+    expect(store.actionFeedback['stg_demo'].message).toBe('启动失败，请查看状态说明或消息中心')
+    expect(store.actionFeedback['stg_demo'].message).not.toContain('exit_code')
+    expect(store.actionFeedback['stg_demo'].message).not.toContain('StartFailed')
+  })
+
+  it('StartSucceeded：新到达的成功事件清 pending 并置生效反馈（即使 config/state 信号未齐）', async () => {
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Stopped', pid: 0 })
+    await nextTick()
+
+    await store.startStrategy('stg_demo')
+    expect(store.pendingActions['stg_demo']).toBe('start')
+    expect(store.actionFeedback['stg_demo'].phase).toBe('submitted')
+
+    // state 仍是 Stopped（不满足 Starting/Running 的回退信号），仅靠新事件 StartSucceeded 清除
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Stopped', pid: 0, event: 'StartSucceeded' })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'effective', action: 'start', message: '策略已启动',
+    })
+  })
+
+  it('StopFailed：新到达的失败事件立即清 pending + 失败反馈（不当作已停止）', async () => {
+    vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Running', pid: 12 })
+    await nextTick()
+
+    await store.stopStrategy('stg_demo')
+    expect(store.pendingActions['stg_demo']).toBe('stop')
+
+    process.applyProcessStatus({
+      name: 'stg_demo', state: 'Running', pid: 12, event: 'StopFailed', message: 'stop rejected',
+    })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'failed', action: 'stop', message: STRATEGY_STOP_FAILED_TEXT,
+    })
+    expect(store.actionFeedback['stg_demo'].message).toBe('停止失败，请查看状态说明或消息中心')
+    expect(store.actionFeedback['stg_demo'].message).not.toContain('StopFailed')
+  })
+
+  it('RemoveFailed：新到达的失败事件立即清 pending + 失败反馈；配置条目仍在，不能当移除成功', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo', { enabled: true, state: 'Running', pid: 7 })])
+    vi.mocked(strategiesApi.remove).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    await store.load()
+    process.applyProcessConfig({ stg_demo: strategyConfig({ enabled: true }) })
+    process.applyProcessStatus({ name: 'stg_demo', state: 'Running', pid: 7 })
+    await nextTick()
+
+    await store.removeStrategy('stg_demo')
+    expect(store.pendingActions['stg_demo']).toBe('remove')
+
+    process.applyProcessStatus({
+      name: 'stg_demo', state: 'Running', pid: 7, event: 'RemoveFailed', message: 'remove rejected',
+    })
+    await nextTick()
+    expect(store.pendingActions['stg_demo']).toBeUndefined()
+    expect(store.actionFeedback['stg_demo']).toEqual({
+      phase: 'failed', action: 'remove', message: STRATEGY_REMOVE_FAILED_TEXT,
+    })
+    expect(store.actionFeedback['stg_demo'].message).toBe('移除失败，请查看策略状态说明或消息中心')
+    expect(store.actionFeedback['stg_demo'].message).not.toContain('RemoveFailed')
+    // 条目仍在：策略列表仍包含它，且反馈不是 effective
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_demo'])
+    expect(store.actionFeedback['stg_demo'].phase).not.toBe('effective')
+  })
+
+  it('陈旧 event 不误清：发起动作前的旧 event（同一 status 对象未更新）与无关策略的新 event 都不触发', async () => {
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+
+    // 镜像里已存在旧的 StartFailed / StopFailed（发起新动作时它们就是基线）
+    process.applyProcessConfig({
+      stg_a: strategyConfig({ enabled: false }),
+      stg_b: strategyConfig({ enabled: true }),
+    })
+    process.applyProcessStatus({ name: 'stg_a', state: 'Crashed', pid: 0, event: 'StartFailed', message: 'old' })
+    process.applyProcessStatus({ name: 'stg_b', state: 'Running', pid: 1, event: 'StopFailed', message: 'old' })
+    await nextTick()
+
+    await store.startStrategy('stg_a')
+    await store.stopStrategy('stg_b')
+    expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop' })
+
+    // 无关策略的新状态带 event：不得误清 stg_a / stg_b
+    process.applyProcessStatus({ name: 'other', state: 'Running', pid: 2, event: 'StartFailed' })
+    await nextTick()
+    expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop' })
+    expect(store.actionFeedback['stg_a'].phase).toBe('submitted')
+    expect(store.actionFeedback['stg_b'].phase).toBe('submitted')
+
+    // process_config 变化触发对账：旧 status 对象仍是同一引用 → 旧 event 不误清
+    process.applyProcessConfig({
+      stg_a: strategyConfig({ enabled: false }),
+      stg_b: strategyConfig({ enabled: true }),
+      other: strategyConfig({ enabled: false }),
+    })
+    await nextTick()
+    expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop' })
+
+    // 其它策略的同步状态变化同样不误清
+    process.applyProcessStatus({ name: 'other', state: 'Running', pid: 3 })
+    await nextTick()
+    expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop' })
   })
 })

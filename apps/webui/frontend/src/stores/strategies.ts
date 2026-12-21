@@ -33,12 +33,51 @@ export type RegisterPhase = 'idle' | 'waiting' | 'success' | 'failed'
 /** 注册结果 / 配置生效等待超时（契约 webui-ws §5 第 1 条：所有请求必须有超时兜底） */
 export const STRATEGY_REGISTER_TIMEOUT_MS = 10_000
 export const STRATEGY_PATCH_TIMEOUT_MS = 10_000
+export const STRATEGY_ACTION_TIMEOUT_MS = 10_000
 export const STRATEGY_REGISTER_TIMEOUT_TEXT = '未收到主进程注册结果（超时），请刷新列表确认后重试'
 export const STRATEGY_PATCH_TIMEOUT_TEXT = '等待配置生效超时，请查看消息中心通知或稍后刷新'
+export const STRATEGY_START_TIMEOUT_TEXT = '等待策略启动生效超时，请查看消息中心通知或稍后刷新'
+export const STRATEGY_STOP_TIMEOUT_TEXT = '等待策略停止生效超时，请查看消息中心通知或稍后刷新'
+export const STRATEGY_REMOVE_TIMEOUT_TEXT = '等待策略移除完成超时，请查看消息中心通知或稍后刷新'
+export const STRATEGY_START_FAILED_TEXT = '启动失败，请查看状态说明或消息中心'
+export const STRATEGY_STOP_FAILED_TEXT = '停止失败，请查看状态说明或消息中心'
+export const STRATEGY_REMOVE_FAILED_TEXT = '移除失败，请查看策略状态说明或消息中心'
 
 export interface EditFeedback {
   phase: 'submitted' | 'effective' | 'failed'
   message: string
+}
+
+export type StrategyAction = 'start' | 'stop' | 'remove'
+
+export type StrategyActionPhase = 'submitting' | 'submitted' | 'effective' | 'failed'
+
+export interface StrategyActionFeedback {
+  phase: StrategyActionPhase
+  action: StrategyAction
+  message: string
+}
+
+const ACTION_LABEL: Record<StrategyAction, string> = {
+  start: '启动',
+  stop: '停止',
+  remove: '移除',
+}
+
+function actionSubmittedText(action: StrategyAction): string {
+  if (action === 'remove') return '已提交，等待移除完成'
+  return `已提交，等待${ACTION_LABEL[action]}生效`
+}
+
+function actionEffectiveText(action: StrategyAction): string {
+  if (action === 'remove') return '策略已移除'
+  return `策略已${ACTION_LABEL[action]}`
+}
+
+function actionTimeoutText(action: StrategyAction): string {
+  if (action === 'remove') return STRATEGY_REMOVE_TIMEOUT_TEXT
+  if (action === 'start') return STRATEGY_START_TIMEOUT_TEXT
+  return STRATEGY_STOP_TIMEOUT_TEXT
 }
 
 function normalizeArgs(value: unknown): string[] {
@@ -375,6 +414,179 @@ export const useStrategiesStore = defineStore('strategies', () => {
     editFeedback.value = next
   }
 
+  // ===== 启动 / 停止 / 移除（POST start、POST stop、DELETE）=====
+  // HTTP 200 只表示已写事件通道，不得当作生效：
+  // - Start pending 清除信号：process_config 镜像 enabled=true 且 process_status 进入
+  //   Starting / Running（契约 process：帧顺序先 config 后 status）；或该策略新到达的
+  //   process_status 事件 StartSucceeded（成功）/ StartFailed（立即失败反馈）
+  // - Stop pending 清除信号：process_config 镜像 enabled=false
+  //   （另：新到达的 StopFailed 立即清 pending 并置失败反馈）
+  // - Remove pending 清除信号：process_config 全量镜像中条目消失（即从 strategies 列表消失）；
+  //   另：新到达的 RemoveFailed 立即清 pending 并置失败反馈（条目仍在，不当移除成功）
+  // 事件只认「相对发起动作时基线已更新」的 process_status 对象（防陈旧 event 误清）。
+  // 超时兜底清 pending 并给可见提示；HTTP 失败（403/404/503）立即清 pending 并展示可读原因。
+  const actionSubmitting = ref<Record<string, boolean>>({})
+  const actionFeedback = ref<Record<string, StrategyActionFeedback>>({})
+  /** strategy id → 已提交但尚未被 WS 镜像确认的启停/移除动作 */
+  const pendingActions = ref<Record<string, StrategyAction>>({})
+  /** 每个策略等待动作生效的超时定时器（超时兜底；生效 / 超时 / 失败后清除） */
+  const actionTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * 发起动作时该策略的 process_status 对象基线。
+   * 只有 `processStore.statuses[id]` 相对它是**新对象**（applyProcessStatus 覆盖写入）时，
+   * 才把其中的 event 当作本次动作的响应；同一对象未更新 / 无关策略状态变化不误清。
+   */
+  const actionBaselines = new Map<string, ProcessStatusPayload | undefined>()
+
+  function clearActionTimer(id: string): void {
+    const timer = actionTimers.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      actionTimers.delete(id)
+    }
+  }
+
+  function setActionFeedback(
+    id: string,
+    action: StrategyAction,
+    phase: StrategyActionPhase,
+    message: string,
+  ): void {
+    actionFeedback.value = {
+      ...actionFeedback.value,
+      [id]: { phase, action, message },
+    }
+  }
+
+  function finishActionEffective(id: string, action: StrategyAction): void {
+    clearActionPending(id)
+    setActionFeedback(id, action, 'effective', actionEffectiveText(action))
+  }
+
+  function finishActionFailed(id: string, action: StrategyAction, message: string): void {
+    clearActionPending(id)
+    setActionFeedback(id, action, 'failed', message)
+  }
+
+  function clearActionPending(id: string): void {
+    const nextPending = { ...pendingActions.value }
+    delete nextPending[id]
+    pendingActions.value = nextPending
+    actionBaselines.delete(id)
+    clearActionTimer(id)
+  }
+
+  async function runAction(
+    id: string,
+    action: StrategyAction,
+    request: () => Promise<unknown>,
+  ): Promise<{ ok: boolean; message?: string }> {
+    if (actionSubmitting.value[id] || pendingActions.value[id]) {
+      return { ok: false, message: '已有操作正在处理，请稍候' }
+    }
+    // 在写事件通道之前记下当前 status 对象：随后到达的 process_status 才是本次动作的响应
+    const baselineStatus = processStore.statuses[id]
+    actionSubmitting.value = { ...actionSubmitting.value, [id]: true }
+    setActionFeedback(id, action, 'submitting', `正在提交${ACTION_LABEL[action]}请求…`)
+    try {
+      await request()
+      pendingActions.value = { ...pendingActions.value, [id]: action }
+      actionBaselines.set(id, baselineStatus)
+      setActionFeedback(id, action, 'submitted', actionSubmittedText(action))
+      clearActionTimer(id)
+      actionTimers.set(
+        id,
+        setTimeout(() => {
+          actionTimers.delete(id)
+          if (pendingActions.value[id] !== action) return
+          finishActionFailed(id, action, actionTimeoutText(action))
+        }, STRATEGY_ACTION_TIMEOUT_MS),
+      )
+      // 帧可能先于 HTTP 响应到达：挂上 pending 后立即对账一次
+      reconcileActionPending()
+      return { ok: true }
+    } catch (e: unknown) {
+      const message = strategyApiErrorText(e)
+      if (pendingActions.value[id] === action) {
+        clearActionPending(id)
+      } else {
+        clearActionTimer(id)
+      }
+      setActionFeedback(id, action, 'failed', message)
+      return { ok: false, message }
+    } finally {
+      actionSubmitting.value = { ...actionSubmitting.value, [id]: false }
+    }
+  }
+
+  function startStrategy(id: string): Promise<{ ok: boolean; message?: string }> {
+    return runAction(id, 'start', () => strategiesApi.start(id))
+  }
+
+  function stopStrategy(id: string): Promise<{ ok: boolean; message?: string }> {
+    return runAction(id, 'stop', () => strategiesApi.stop(id))
+  }
+
+  function removeStrategy(id: string): Promise<{ ok: boolean; message?: string }> {
+    return runAction(id, 'remove', () => strategiesApi.remove(id))
+  }
+
+  /**
+   * 用 WS 镜像对账 pending 动作（进程状态/配置镜像变化时调用）：
+   * 1. 新到达的 process_status（相对发起动作时基线已更新）带 event：
+   *    StartSucceeded → 生效；StartFailed / StopFailed / RemoveFailed → 立即失败并清 pending；
+   * 2. 镜像出现配置/状态生效信号（Start: enabled=true + Starting/Running；Stop: enabled=false；
+   *    Remove: process_config 条目消失）→ 生效并清 pending。
+   */
+  function reconcileActionPending(): void {
+    for (const [id, action] of Object.entries(pendingActions.value)) {
+      if (pendingActions.value[id] !== action) continue
+      const cfg = processStore.configs[id]
+      const status = processStore.statuses[id]
+      const statusChanged = status !== undefined && status !== actionBaselines.get(id)
+      if (statusChanged) {
+        const event = status.event
+        if (action === 'start' && event === 'StartFailed') {
+          finishActionFailed(id, action, STRATEGY_START_FAILED_TEXT)
+          continue
+        }
+        if (action === 'start' && event === 'StartSucceeded') {
+          finishActionEffective(id, action)
+          continue
+        }
+        if (action === 'stop' && event === 'StopFailed') {
+          finishActionFailed(id, action, STRATEGY_STOP_FAILED_TEXT)
+          continue
+        }
+        if (action === 'remove' && event === 'RemoveFailed') {
+          finishActionFailed(id, action, STRATEGY_REMOVE_FAILED_TEXT)
+          continue
+        }
+      }
+      let effective = false
+      if (action === 'start') {
+        effective = cfg?.enabled === true
+          && (status?.state === 'Starting' || status?.state === 'Running')
+      } else if (action === 'stop') {
+        effective = cfg?.enabled === false
+      } else if (action === 'remove') {
+        effective = processStore.configsInitialized && !(id in processStore.configs)
+      }
+      if (effective) finishActionEffective(id, action)
+    }
+  }
+
+  // process_config 每次全量替换 ref；process_status 是对象属性写入，需要 deep watch。
+  watch(
+    () => processStore.configs,
+    () => reconcileActionPending(),
+  )
+  watch(
+    () => processStore.statuses,
+    () => reconcileActionPending(),
+    { deep: true },
+  )
+
   return {
     items,
     loading,
@@ -395,5 +607,11 @@ export const useStrategiesStore = defineStore('strategies', () => {
     pendingEdits,
     patchStrategy,
     clearEditFeedback,
+    actionSubmitting,
+    actionFeedback,
+    pendingActions,
+    startStrategy,
+    stopStrategy,
+    removeStrategy,
   }
 })

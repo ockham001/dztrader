@@ -21,6 +21,14 @@ export interface StrategyStateDisplay {
   tone: StrategyStateTone
 }
 
+/** 语义等级 → `ds-tag` 修饰类（中性返回空串）：两个视图唯一共用，避免重复映射。 */
+export function strategyStateTagClass(tone: StrategyStateTone): string {
+  if (tone === 'success') return 'ds-tag--success'
+  if (tone === 'warning') return 'ds-tag--warning'
+  if (tone === 'danger') return 'ds-tag--danger'
+  return ''
+}
+
 export function strategyStateDisplay(
   state: string | null | undefined,
   enabled: boolean,

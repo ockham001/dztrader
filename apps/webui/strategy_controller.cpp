@@ -4,6 +4,7 @@
 #include <drogon/HttpResponse.h>
 #include <dztrader/core/path.h>
 #include <dztrader/platform/strategy_register.h>
+#include <magic_enum/magic_enum.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -38,6 +39,20 @@ std::string strategy_error_message(const std::string& code) {
         return "python not executable";
     }
     return "invalid strategy entry";
+}
+
+/// 目标是否为进程镜像中已注册的策略条目（category=="strategy" 唯一判据）。
+bool is_strategy_target(const ProcessMirror* mirror, const std::string& id) {
+    if (mirror == nullptr) {
+        return false;
+    }
+    const auto config = mirror->get_process_config(id);
+    if (!config.has_value() || !config->is_object()) {
+        return false;
+    }
+    const auto category = config->find("category");
+    return category != config->end() && category->is_string() &&
+           category->get<std::string>() == "strategy";
 }
 
 /// 组装 GET /api/strategies 的单个 item：配置字段（不含 display_name）+ 实时状态字段。
@@ -227,16 +242,7 @@ void StrategyCtrl::patch(const drogon::HttpRequestPtr& req,
         callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
         return;
     }
-    bool target_is_strategy = false;
-    if (process_mirror_) {
-        if (const auto config = process_mirror_->get_process_config(id);
-            config.has_value() && config->is_object()) {
-            const auto category = config->find("category");
-            target_is_strategy = category != config->end() && category->is_string() &&
-                                 category->get<std::string>() == "strategy";
-        }
-    }
-    if (!target_is_strategy) {
+    if (!is_strategy_target(process_mirror_.get(), id)) {
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
@@ -269,6 +275,59 @@ void StrategyCtrl::patch(const drogon::HttpRequestPtr& req,
         return;
     }
     SPDLOG_INFO("strategy patch dispatched | strategy={}", id);
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/strategies/{id}/start|stop、DELETE /api/strategies/{id}
+// （admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::start(const drogon::HttpRequestPtr& req,
+                         std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                         const std::string& id) {
+    dispatch_process_control(req, std::move(callback), id, platform::ProcessAction::Start);
+}
+
+void StrategyCtrl::stop(const drogon::HttpRequestPtr& req,
+                        std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                        const std::string& id) {
+    dispatch_process_control(req, std::move(callback), id, platform::ProcessAction::Stop);
+}
+
+void StrategyCtrl::remove(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                          const std::string& id) {
+    dispatch_process_control(req, std::move(callback), id, platform::ProcessAction::Remove);
+}
+
+void StrategyCtrl::dispatch_process_control(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id,
+    platform::ProcessAction action) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 限定策略类别：目标不存在或非策略条目（如网关 / 内部进程）一律 404。
+    if (!is_strategy_target(process_mirror_.get(), id)) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        SPDLOG_WARN("strategy control rejected | reason=writer_not_ready strategy={}", id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+    if (!shm_writer_->write_process_control(action, id)) {
+        SPDLOG_ERROR("strategy control write failed | action={} strategy={}",
+                     magic_enum::enum_name(action), id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    // 200 仅表示已写事件通道；结果由 RTN_PROCESS_STATUS / RTN_PROCESS_CONFIG 推送。
+    SPDLOG_INFO("strategy control dispatched | action={} strategy={}",
+                magic_enum::enum_name(action), id);
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
 }
 

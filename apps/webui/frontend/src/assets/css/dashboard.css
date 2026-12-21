@@ -64,7 +64,7 @@
   flex: 1;
   display: grid;
   grid-template-columns: minmax(300px, var(--dashboard-left-fr)) var(--spacer-6) minmax(200px, var(--dashboard-right-fr));
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   padding: var(--spacer-6);
   column-gap: var(--spacer-0);
@@ -388,9 +388,6 @@
 .msg-level-icon--warning { background: var(--status-alert-default); }
 .msg-level-icon--error { background: var(--status-error-default); }
 
-/* ===== 策略列 ===== */
-.strategy-col { color: var(--text-tertiary); }
-
 /* ===== 持仓面板（#249 真实数据）=====
    面板与委托/成交列表不同：它不占满整页，而是嵌在仪表盘左栏的锁高面板里，
    因此筛选浮层、降级条、空态行都必须是**紧凑**形态（按面板内可用宽度而不是页宽）。 */
@@ -471,7 +468,8 @@
   font-size: var(--body-xs-font-size);
 }
 
-.dashboard-pos-truncated {
+.dashboard-pos-truncated,
+.dashboard-strategy-denied {
   flex-shrink: 0;
   margin: var(--spacer-4) var(--spacer-8) 0;
   padding: var(--spacer-4) var(--spacer-8);
@@ -584,6 +582,11 @@
   font-size: var(--body-sm-font-size);
   font-weight: var(--font-weight-strong);
   color: var(--text-default);
+}
+/* 面板标题旁的常驻附注（#1007：持仓面板「当前无策略归属数据」等可见说明） */
+.dashboard-panel__note {
+  color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
 }
 
 /* 面板头右侧控制区（原内联 display:flex / align-items:center / gap:spacer-12 / fontSize:body-xs） */
@@ -736,6 +739,9 @@
 /* 行尾不参与压缩的标签（原内联 flexShrink:0） */
 .dashboard-panel__tag--fixed { flex-shrink: 0; }
 
+/* 策略面板无权限提示（#1007）：非管理员激活行时的可见提示，复用 .dashboard-pos-truncated
+   同形提示条声明（见上方组合选择器） */
+
 /* 单元格文字色修饰（原内联 color:--text-secondary / --text-tertiary） */
 /* 特异性必须 ≥ `.ds-table td`（0,1,1），否则会被组件库的 td 颜色规则压回去 —— 原内联
    天然胜出，改类名后必须显式补前缀（#346 实测：不补则颜色回落到 --text-secondary）。 */
@@ -799,33 +805,6 @@
 .splitter-v:hover, .splitter-h:hover,
 .splitter-v.active, .splitter-h.active {
   background: var(--bg-brand);
-}
-
-/* ===== 演示数据横幅（issue #200）=====
-   仪表盘是整页锁高的监控页（见文件头 P5-T4 规范），横幅必须单行紧凑，
-   且跨满 grid 两列、始终在首屏可见——不得折叠、不得进滚动区。 */
-.dashboard-demo-banner {
-  grid-column: 1 / -1;
-  align-items: center;
-  gap: var(--spacer-8);
-  padding: var(--spacer-6) var(--spacer-12);
-  border-radius: var(--radius-8);
-  background: var(--status-warning-surface-l1);
-  border-color: var(--status-warning-surface-l2);
-}
-.dashboard-demo-banner .ds-alert__icon {
-  margin-top: 0;
-  color: var(--status-warning-default);
-}
-.dashboard-demo-banner__text {
-  min-width: 0;
-  color: var(--text-secondary);
-  font-size: var(--body-sm-font-size);
-  line-height: var(--body-sm-line-height);
-}
-.dashboard-demo-banner__text strong {
-  color: var(--text-default);
-  font-weight: var(--font-weight-strong);
 }
 
 /* ===== 响应式布局 — 窄屏 + 矮屏 ===== */

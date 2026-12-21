@@ -120,6 +120,13 @@ void ProcessSupervisor::start_all() {
             start_one(entry);
         }
     }
+    // 被 enabled=false 跳过的策略推一条 Stopped（无 event），保证前端镜像有状态
+    // （契约 process「期望运行态（enabled）」启动路径检查）
+    for (const auto& entry : entries) {
+        if (entry.category == Category::Strategy && !entry.enabled && !find_child(entry.name)) {
+            send_process_status(entry.name, ChildState::Stopped, 0);
+        }
+    }
     wait_for_md_ready_and_start_strategies();
 }
 
@@ -212,7 +219,7 @@ void ProcessSupervisor::wait_for_md_ready_and_start_strategies() {
     {
         std::unordered_set<std::string> seen;
         for (const auto& e : registry_.entries()) {
-            if (e.category == Category::Strategy && !e.md_source.empty() &&
+            if (e.category == Category::Strategy && e.enabled && !e.md_source.empty() &&
                 seen.insert(e.md_source).second) {
                 referenced_sources.push_back(e.md_source);
             }
@@ -221,7 +228,8 @@ void ProcessSupervisor::wait_for_md_ready_and_start_strategies() {
     if (referenced_sources.empty()) {
         // 无绑定 md 的策略 (空 md_source, 测试/手工构造): 直接启动
         for (const auto& e : registry_.entries()) {
-            if (e.category == Category::Strategy && e.md_source.empty() && !find_child(e.name)) {
+            if (e.category == Category::Strategy && e.enabled && e.md_source.empty() &&
+                !find_child(e.name)) {
                 (void)launch_child(e);
             }
         }
@@ -263,7 +271,8 @@ void ProcessSupervisor::wait_for_md_ready_and_start_strategies() {
 
     // 无绑定 md 的策略 (空 md_source, 测试/手工构造): 直接启动 (与空源分支同语义)
     for (const auto& e : registry_.entries()) {
-        if (e.category == Category::Strategy && e.md_source.empty() && !find_child(e.name)) {
+        if (e.category == Category::Strategy && e.enabled && e.md_source.empty() &&
+            !find_child(e.name)) {
             (void)launch_child(e);
         }
     }
@@ -279,8 +288,13 @@ void ProcessSupervisor::wait_for_md_ready_and_start_strategies() {
             if (find_child(name)) {
                 continue;  // 已在运行 (晚到 STARTED 已启动)
             }
+            const auto* entry = registry_.find(name);
+            if (!entry || !entry->enabled) {
+                continue;  // enabled=false 跳过且不加入 pending
+            }
             auto& list = pending_strategies_[source];
             if (std::find(list.begin(), list.end(), name) == list.end()) {
+                cancel_pending_restart(name);
                 list.push_back(name);
                 send_process_status(name, ChildState::Starting, 0,
                                     "waiting for md source " + source);
@@ -298,7 +312,7 @@ void ProcessSupervisor::start_strategies_for_source(const std::string& source) {
             continue;  // 已在运行
         }
         const auto* entry = registry_.find(name);
-        if (!entry) {
+        if (!entry || !entry->enabled) {
             continue;
         }
         try {
@@ -325,7 +339,7 @@ void ProcessSupervisor::on_md_channel_ready(const std::string& source) {
     pending_strategies_.erase(it);
     for (const auto& name : pending_names) {
         const auto* entry = registry_.find(name);
-        if (!entry) {
+        if (!entry || !entry->enabled) {
             continue;
         }
         try {
@@ -365,6 +379,9 @@ void ProcessSupervisor::shutdown() {
     }
     restart_timers_.clear();
     restart_counts_.clear();
+    for (auto& [name, record] : crash_records_) {
+        record.state.restart_pending = false;
+    }
     // 取消 md ready watchdog + 清空 pending (整体关闭后不再补启动, master 重启后重新编排)
     for (auto& [source, timer] : md_ready_timers_) {
         if (timer) timer->cancel();
@@ -525,6 +542,7 @@ bool ProcessSupervisor::start_process(std::string_view name) {
         std::string err = std::format("process exe not found | name={}", name);
         SPDLOG_ERROR("{}", err);
         send_process_status(std::string(name), ChildState::Crashed, 0, err);
+        crash_records_[std::string(name)] = CrashRecord{0, CrashState{err, false}};
         // 正文纯 prose（review-checklist §2.6）：同一个 err 仍按日志形态进 status/日志。
         notify_ui_.error(notify_text_exe_not_found(name));
         restart_counts_.erase(std::string(name));
@@ -534,6 +552,12 @@ bool ProcessSupervisor::start_process(std::string_view name) {
 }
 
 bool ProcessSupervisor::launch_registered_process(const ProcessEntry& entry) {
+    // 策略条目只启动 enabled=true 的（契约 process「期望运行态（enabled）」）；
+    // enabled=false 跳过且不加入 pending。
+    if (entry.category == Category::Strategy && !entry.enabled) {
+        SPDLOG_INFO("strategy disabled, skip launch | strategy={}", entry.name);
+        return false;
+    }
     // 策略: 绑定源未 ready 则进 pending (契约 4.6 运行期策略动态启动)。
     // 空 md_source 属测试/手工构造的免 md 策略 (生产配置解析保证非空), 直接启动。
     if (entry.category == Category::Strategy && !entry.md_source.empty()) {
@@ -543,12 +567,12 @@ bool ProcessSupervisor::launch_registered_process(const ProcessEntry& entry) {
             state && state->status == MdChannelStatus::Running && state->ready && state->meta;
         if (!source_ready) {
             // 绑定源不存在或未 ready: 加入 pending, 反馈"等待行情源"
+            // 进入新的启动等待前取消残留的挂起重启定时器/崩溃记录（避免定时器绕过 pending 复活）
+            cancel_pending_restart(entry.name);
             auto& list = pending_strategies_[source];
             if (std::find(list.begin(), list.end(), entry.name) == list.end()) {
                 list.push_back(entry.name);
             }
-            const std::string msg = "waiting for md source " + source;
-            send_process_status(entry.name, ChildState::Starting, 0, msg);
             SPDLOG_INFO("strategy pending (md not ready) | strategy={} source={}", entry.name,
                         source);
             return false;
@@ -592,6 +616,49 @@ void ProcessSupervisor::cancel_pending_restart(const std::string& name) {
         SPDLOG_INFO("pending restart cancelled | name={}", name);
     }
     restart_counts_.erase(name);
+    crash_records_.erase(name);
+}
+
+std::optional<ProcessSupervisor::CrashState> ProcessSupervisor::crash_state(
+    const std::string& name) const {
+    auto it = crash_records_.find(name);
+    if (it == crash_records_.end()) {
+        return std::nullopt;
+    }
+    return it->second.state;
+}
+
+std::optional<ProcessSupervisor::CrashState> ProcessSupervisor::cancel_pending_restart_for_stop(
+    const std::string& name) {
+    if (auto it = restart_timers_.find(name); it != restart_timers_.end()) {
+        it->second->cancel();
+        restart_timers_.erase(it);
+        SPDLOG_INFO("pending restart cancelled by stop | name={}", name);
+    }
+    restart_counts_.erase(name);
+    auto it = crash_records_.find(name);
+    if (it == crash_records_.end()) {
+        return std::nullopt;
+    }
+    if (it->second.state.restart_pending) {
+        // 保持 Crashed，但不再声称“将重启”（契约 process「停止路径」）
+        it->second.state.restart_pending = false;
+        it->second.state.message =
+            std::format("exit_code={}, restart cancelled", it->second.exit_code);
+    }
+    return it->second.state;
+}
+
+void ProcessSupervisor::remove_pending_strategy(const std::string& name) {
+    for (auto it = pending_strategies_.begin(); it != pending_strategies_.end();) {
+        auto& names = it->second;
+        names.erase(std::remove(names.begin(), names.end(), name), names.end());
+        if (names.empty()) {
+            it = pending_strategies_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void ProcessSupervisor::stop_single_child(std::shared_ptr<ChildProcess> child) {
@@ -709,7 +776,8 @@ void ProcessSupervisor::send_process_status(const std::string& name,
                                             ChildState state,
                                             int pid,
                                             const std::string& message,
-                                            std::optional<platform::ProcessEvent> event) {
+                                            std::optional<platform::ProcessEvent> event,
+                                            bool restart_pending) {
     platform::ProcessStatus status;
     status.name = name;
     // ChildState 已为 platform:: 类型 (child_process.h alias), 直接赋值
@@ -727,6 +795,7 @@ void ProcessSupervisor::send_process_status(const std::string& name,
         status.display_name = shm_mgr_.display_name_of(name);
     }
     status.event = event;
+    status.restart_pending = restart_pending;
     shm_mgr_.write_process_status(status);
 }
 
@@ -748,6 +817,8 @@ void ProcessSupervisor::notify_removed_for_inactive(const std::string& name, Cat
     // (shm_manager 调用 supervisor, supervisor 调用 shm_mgr_ 完成具体操作), 并新增失败路径 D 的
     // notify_ui 反馈
     SPDLOG_INFO("remove: child not running, finalize immediately | name={}", name);
+    // 清 pending 策略条目（等待行情源集合）——移除后不得再被晚到 STARTED 拉起
+    remove_pending_strategy(name);
     // 取消挂起的退避重启定时器: 否则崩溃退避窗口内的 Remove 会被定时器"复活"
     // (launch_child 重建通道 + spawn 已删源), 违反"remove 不重启"契约
     cancel_pending_restart(name);
@@ -826,6 +897,7 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
             std::string err_msg = std::format("process exe not found | name={}", entry.name);
             SPDLOG_ERROR("{}", err_msg);
             send_process_status(entry.name, ChildState::Crashed, 0, err_msg);
+            crash_records_[entry.name] = CrashRecord{0, CrashState{err_msg, false}};
             // 正文纯 prose（review-checklist §2.6）：err_msg 仍按日志形态进 status/日志。
             notify_ui_.error(notify_text_exe_not_found(entry.name));
             restart_counts_.erase(entry.name);
@@ -869,6 +941,7 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
                                           dztrader::to_utf8_from_system(ec.message()));
         SPDLOG_ERROR("{}", err_msg);
         send_process_status(entry.name, ChildState::Crashed, 0, err_msg);
+        crash_records_[entry.name] = CrashRecord{0, CrashState{err_msg, false}};
         notify_ui_.error(std::format("进程 {} 启动失败，请检查可执行文件与启动参数", entry.name));
         // I1 修复: spawn 失败时不安排 restart 定时器
         // (避免持续重试已知无法启动的进程, 浪费资源并产生噪声日志;
@@ -886,6 +959,7 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
         SPDLOG_INFO("cancelled pending restart timer for {} (manual start)", entry.name);
     }
     restart_counts_.erase(entry.name);
+    crash_records_.erase(entry.name);
 
     // 注册到 OrphanGuard (用 entry_to_launch.exe, 含扫描后的路径)
     orphan_guard_.register_child(child->pid(), entry.name, entry_to_launch.exe);
@@ -936,9 +1010,6 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
     //   8. 推送状态增量 (Stopped/Crashed) 让前端移除卡片
     // 顺序: 先删配置 (步骤 6), 再清理订阅者 (步骤 7), 最后推状态 (步骤 8) - 严格遵守契约
     // 每个步骤独立 try-catch: 单步骤失败不阻塞其他步骤 (失败路径 D)
-    ChildState exit_state = (exit_code == 0) ? ChildState::Stopped : ChildState::Crashed;
-    std::string exit_msg = (exit_code != 0) ? std::format("exit_code={}", exit_code) : "";
-
     try {
         // 从 OrphanGuard 注销
         orphan_guard_.unregister_child(pid);
@@ -1015,11 +1086,74 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
             SPDLOG_ERROR("failed to remove md reader | name={} error=\"{}\"", name, e.what());
         }
 
-        // 步骤 8: 推送 PROCESS_STATUS: stopped (exit_code==0) 或 crashed
-        // 覆盖所有退出路径 (shutting_down/正常退出/重启禁用/达上限), 故统一在最后推
+        // 步骤 8: 先计算重启决策，再推 PROCESS_STATUS（契约 RestartPolicy：
+        // 崩溃退出且 restart.enabled=true 时先计算重启决策，再推 Crashed；
+        // Crashed 的 message 含退出码与重启信息，restart_pending 为 master 权威）。
+        ChildState exit_state = (exit_code == 0) ? ChildState::Stopped : ChildState::Crashed;
+        std::string exit_msg;
+        bool will_restart = false;
+        int restart_count = 0;
+        ProcessEntry restart_entry;
+        if (exit_code != 0) {
+            if (shutting_down_) {
+                exit_msg = std::format("exit_code={}, not restarting (shutting down)", exit_code);
+            } else if (is_remove_flow) {
+                exit_msg =
+                    std::format("exit_code={}, not restarting (removal in progress)", exit_code);
+            } else {
+                // 检查重启策略（从 registry 取最新配置：SET 变更对后续崩溃处理立即生效）
+                // 策略条目必须 enabled=true 才允许自动重启（契约 process「期望运行态」）
+                const auto* latest_entry = registry_.find(name);
+                if (latest_entry == nullptr) {
+                    // 条目消失（已移除/未注册）: 不重启
+                    exit_msg =
+                        std::format("exit_code={}, not restarting (entry removed)", exit_code);
+                    SPDLOG_INFO("child crashed, entry no longer registered | name={} exit_code={}",
+                                name, exit_code);
+                    restart_counts_.erase(name);
+                } else {
+                    const ProcessEntry& effective = *latest_entry;
+                    const auto& policy = effective.restart;
+                    if (child->entry().category == Category::Strategy && !effective.enabled) {
+                        exit_msg = std::format("exit_code={}, not restarting (strategy disabled)",
+                                               exit_code);
+                        SPDLOG_INFO("child crashed, strategy disabled | name={} exit_code={}", name,
+                                    exit_code);
+                        restart_counts_.erase(name);
+                    } else if (!policy.enabled) {
+                        exit_msg = std::format("exit_code={}, restart disabled", exit_code);
+                        SPDLOG_WARN("child crashed, restart disabled | name={} exit_code={}", name,
+                                    exit_code);
+                        restart_counts_.erase(name);
+                    } else {
+                        const int count = ++restart_counts_[name];
+                        if (count > policy.max_attempts) {
+                            exit_msg =
+                                std::format("exit_code={}, restart attempts exhausted (max={})",
+                                            exit_code, policy.max_attempts);
+                            SPDLOG_ERROR(
+                                "max restart attempts reached | name={} exit_code={} count={}",
+                                name, exit_code, count);
+                            restart_counts_.erase(name);
+                        } else {
+                            exit_msg = std::format("exit_code={}, will restart (attempt {}/{})",
+                                                   exit_code, count, policy.max_attempts);
+                            will_restart = true;
+                            restart_count = count;
+                            restart_entry = effective;
+                        }
+                    }
+                }
+            }
+            // 记录无 child 的最近一次崩溃信息（快照/Stop 语义用）
+            crash_records_[name] = CrashRecord{exit_code, CrashState{exit_msg, will_restart}};
+        } else {
+            crash_records_.erase(name);
+        }
         // 独立 try-catch: 步骤 7 失败不应阻塞状态推送
         try {
-            send_process_status(name, exit_state, static_cast<int>(pid), exit_msg);
+            send_process_status(name, exit_state, static_cast<int>(pid), exit_msg, std::nullopt,
+                                will_restart);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("failed to send process status | name={} pid={} error=\"{}\"", name, pid,
                          e.what());
@@ -1100,6 +1234,7 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
             SPDLOG_INFO("child exited on remove flow, not restarting | name={} exit_code={}", name,
                         exit_code);
             restart_counts_.erase(name);
+            crash_records_.erase(name);
             return;
         }
 
@@ -1110,26 +1245,10 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
             return;
         }
 
-        // 检查重启策略（从 registry 取最新配置：SET 变更对后续崩溃处理立即生效，契约 process）
-        const auto* latest_entry = registry_.find(name);
-        const ProcessEntry& effective = latest_entry ? *latest_entry : child->entry();
-        const auto& policy = effective.restart;
-        if (!policy.enabled) {
-            SPDLOG_WARN("child crashed, restart disabled | name={} exit_code={}", name, exit_code);
-            restart_counts_.erase(name);
-            return;
+        // 退避重启（决策已在上方推 Crashed 前计算）
+        if (will_restart) {
+            schedule_restart(name, restart_entry, restart_count);
         }
-
-        int count = ++restart_counts_[name];
-        if (count > policy.max_attempts) {
-            SPDLOG_ERROR("max restart attempts reached | name={} exit_code={} count={}", name,
-                         exit_code, count);
-            restart_counts_.erase(name);
-            return;
-        }
-
-        // 退避重启
-        schedule_restart(name, effective, count);
     } catch (const std::exception& e) {
         SPDLOG_CRITICAL("on_child_exit error | name={} pid={} error=\"{}\"", name, pid, e.what());
     }
@@ -1165,6 +1284,34 @@ void ProcessSupervisor::schedule_restart(const std::string& name,
         restart_timers_.erase(name);
         if (shutting_down_) {
             SPDLOG_INFO("not restarting during shutdown | name={}", name);
+            return;
+        }
+        // 定时器触发时再查一次 registry 当前条目（契约 process「期望运行态」/
+        // RestartPolicy）：条目消失或策略 enabled=false 则忽略并清计数，不 spawn
+        const auto* latest = registry_.find(name);
+        if (latest == nullptr) {
+            SPDLOG_INFO("restart skipped, entry no longer registered | name={}", name);
+            restart_counts_.erase(name);
+            crash_records_.erase(name);
+            return;
+        }
+        if (latest->category == Category::Strategy && !latest->enabled) {
+            SPDLOG_INFO("restart skipped, strategy disabled | name={}", name);
+            restart_counts_.erase(name);
+            auto cit = crash_records_.find(name);
+            if (cit != crash_records_.end()) {
+                cit->second.state.restart_pending = false;
+                if (cit->second.exit_code != 0) {
+                    cit->second.state.message = std::format(
+                        "exit_code={}, not restarting (strategy disabled)", cit->second.exit_code);
+                }
+                try {
+                    send_process_status(name, ChildState::Crashed, 0, cit->second.state.message);
+                } catch (const std::exception& e) {
+                    SPDLOG_ERROR("failed to send process status | name={} error=\"{}\"", name,
+                                 e.what());
+                }
+            }
             return;
         }
 

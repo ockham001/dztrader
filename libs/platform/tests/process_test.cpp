@@ -183,6 +183,7 @@ TEST(ProcessTest, ProcessStatusSerializes) {
     st.display_name = "CTP行情";
     st.message = "ok";
     st.event = ProcessEvent::StartSucceeded;
+    st.restart_pending = true;
     nlohmann::json j = st;
     EXPECT_EQ(j["name"], "dzmd_ctp");
     EXPECT_EQ(j["state"], "Running");
@@ -190,6 +191,7 @@ TEST(ProcessTest, ProcessStatusSerializes) {
     EXPECT_EQ(j["display_name"], "CTP行情");
     EXPECT_EQ(j["message"], "ok");
     EXPECT_EQ(j["event"], "StartSucceeded");
+    EXPECT_EQ(j["restart_pending"], true);
 }
 
 TEST(ProcessTest, ProcessStatusOmitsEmptyAndNullopt) {
@@ -199,6 +201,7 @@ TEST(ProcessTest, ProcessStatusOmitsEmptyAndNullopt) {
     EXPECT_FALSE(j.contains("display_name"));
     EXPECT_FALSE(j.contains("message"));
     EXPECT_FALSE(j.contains("event"));
+    EXPECT_FALSE(j.contains("restart_pending"));
 }
 
 TEST(ProcessTest, ProcessStatusDefaultsOnMissing) {
@@ -207,6 +210,7 @@ TEST(ProcessTest, ProcessStatusDefaultsOnMissing) {
     EXPECT_EQ(st.display_name, "");
     EXPECT_EQ(st.message, "");
     EXPECT_FALSE(st.event.has_value());
+    EXPECT_FALSE(st.restart_pending);
 }
 
 TEST(ProcessTest, ProcessStatusNullEventMeansSpontaneous) {
@@ -217,11 +221,13 @@ TEST(ProcessTest, ProcessStatusNullEventMeansSpontaneous) {
 TEST(ProcessTest, ProcessStatusRoundTrip) {
     ProcessStatus st{.name = "dzmd_ctp", .state = ChildState::Crashed, .pid = 999};
     st.event = ProcessEvent::StartFailed;
+    st.restart_pending = true;
     auto loaded = nlohmann::json(st).get<ProcessStatus>();
     EXPECT_EQ(loaded.name, "dzmd_ctp");
     EXPECT_EQ(loaded.state, ChildState::Crashed);
     EXPECT_EQ(loaded.pid, 999);
     EXPECT_EQ(loaded.event.value(), ProcessEvent::StartFailed);
+    EXPECT_TRUE(loaded.restart_pending);
 }
 
 // --- SetProcessConfigReq（契约 process，payload 命名见设计文档）---

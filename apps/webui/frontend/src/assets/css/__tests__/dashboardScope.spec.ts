@@ -23,7 +23,7 @@ import { createStyleRuleBody } from '../../../components/trading/__tests__/style
 const DASHBOARD_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'dashboard.css')
 const SOURCE = readFileSync(DASHBOARD_CSS, 'utf8')
 
-/** 仪表盘作用域前缀：本文件里 `dashboard-panel` / `dashboard-demo-banner` 等 */
+/** 仪表盘作用域前缀：本文件里 `dashboard-panel` / `dashboard-panel__msg-meta` 等 */
 const DASHBOARD_SCOPE = /\.dashboard-[a-z0-9-]+/
 /** 组件库类前缀：components.css 定义的 `.ds-*` 命名空间 */
 const COMPONENT_CLASS = /\.ds-[a-z0-9-]+/
@@ -134,7 +134,7 @@ describe('作用域谓词的反向自证（防止恒绿）', () => {
     const root = postcss.parse(`
       .dashboard-panel .ds-table { width: 100%; }
       .dashboard-panel .ds-table thead th { text-transform: none; }
-      .dashboard-demo-banner .ds-alert__icon { margin-top: 0; }
+      .dashboard-panel__hd .ds-alert__icon { margin-top: 0; }
       .order-status-icon { color: var(--status-success-default); }
     `)
     expect(unscopedComponentSelectors(root)).toEqual([])

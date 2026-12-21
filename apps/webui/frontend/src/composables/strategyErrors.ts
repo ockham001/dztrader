@@ -1,7 +1,7 @@
 // 策略管理错误文案映射（契约 rest §2.14 错误表 / 契约 webui-ws §2.3）：
 // 机器码（snake_case）一律转成可读中文，不把机器码当唯一文案展示；
 // 503 表示请求未到达主进程（可直接重试）。
-import { ApiError } from '@/api/client'
+import { ApiError, ApiTimeoutError } from '@/api/client'
 import type { StrategyRegisterResult } from '@/types/api'
 
 const REGISTER_CODE_TEXT: Record<string, string> = {
@@ -46,6 +46,7 @@ export function strategyRegisterResultText(
  * 503 = 请求未到达主进程（无 code），给固定可重试文案。
  */
 export function strategyApiErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '请求超时，请刷新列表确认结果'
   if (error instanceof ApiError) {
     if (error.status === 503) return '请求未到达主进程，请重试'
     const code = typeof error.body?.code === 'string' ? error.body.code : undefined

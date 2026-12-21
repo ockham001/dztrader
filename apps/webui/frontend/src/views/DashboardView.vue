@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onUnmounted, type Ref } from 'vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
 import Icon from '@/components/shared/Icon.vue'
 import { processStateText, processStateColor } from '@/composables/useProcessState'
+import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
+import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { formatSignedVolume, positionDetailTexts } from '@/composables/tdPositionView'
 import { TD_POSITION_DETAIL_COLUMNS, type TdPositionGroup } from '@/composables/tdPositionView'
 import {
@@ -37,17 +39,22 @@ import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
+import { useStrategiesStore } from '@/stores/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useNotifyStore, type NotifyItem } from '@/stores/notify'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import { notifyMetaText } from '@/composables/notifyMeta'
 import type { TdOrderRow } from '@/types/generated'
+import type { StrategyItem } from '@/types/api'
 
 const marketSourcesStore = useMarketSourcesStore()
 const positionsStore = useTdPositionsStore()
 const fundsStore = useTdTradingAccountsStore()
 const tdAccountsStore = useTdAccountsStore()
 const authStore = useAuthStore()
+const strategiesStore = useStrategiesStore()
+/** 策略控制台入口接缝（#1007；浮窗宿主 / 历史由 #1010 接管本状态，实时订阅由 #1012 落地） */
+const strategyConsole = useStrategyConsole()
 /** 下单板控制器：打开状态与预填走模块单例（浮窗本体挂在 App.vue 顶层、壳层之外，#552/#554） */
 const ticket = useOrderTicket()
 /**
@@ -75,28 +82,14 @@ function marketProcessStateText(state: string | null): string {
   return processStateText(state)
 }
 
-// === Types ===
-interface StrategyRow {
-  name: string
-  id: string
-  lang: string
-  running: boolean
-}
-
 // === 持仓面板：真实数据（#249，契约 rest §2.9.4 / 契约 webui-ws §2.5/§5）===
 // 面板接的是 `stores/tdPositions`（REST 基线 + WS 绝对态增量 + 降级退避）。
 // 一行 = (account_id, instrument_id)（用户确认口径）：契约行是 (account, instrument,
 // direction) 三元组，面板按合约分组，默认显示轧差后的账户净仓，多/空明细进可展开详情列。
 //
-// 策略列（策略净仓 / 逐策略净仓 / 持仓差值）**保留列位置显示「—」**：策略维度的持仓归属
-// 尚未建立（策略侧记账只在策略进程内，契约 strategy §「策略逻辑持仓」），不能拿账户净仓
-// 冒充策略净仓。列位置保留是为了布局稳定 + 让读者看到「这里将来会有数据」。
-
-/**
- * 策略名列表（**演示数据**的一部分）：策略维度持仓归属尚未建立，这些列只保留位置显示「—」。
- * 与账户/委托/策略/消息面板同属 issue #200 的演示数据块。
- */
-const strategyNames = ['长线', '中线', '短线1号', '短线2号', '多因子一号']
+// 策略列（策略净仓 / 持仓差值）**保留列位置显示「—」**：当前无策略归属数据
+// （策略侧记账只在策略进程内，契约 strategy §「策略逻辑持仓」），不能拿账户净仓
+// 冒充策略净仓；面板头给出可见说明。逐策略动态列已随 #1007 删除。
 
 /** 详情列（多总/多今/多昨/多冻结/多均价 × 空方）默认隐藏，勾选后展开 */
 const showPositionDetail = ref(false)
@@ -223,12 +216,12 @@ function selectAllPositionAccounts(): void {
 
 /**
  * 空态行的 colspan：固定列（合约/差值/净仓/策略净仓/账户）+ 操作列（仅 admin）+
- * 策略列 + 详情列。「操作」列是 #554 加的（持仓行内「下单」入口）。
+ * 详情列。「操作」列是 #554 加的（持仓行内「下单」入口）；#1007 删除逐策略动态列。
  * #792 删除了「数据日期」列（固定列 6 → 5）；colspan 必须与表头逐列一致，否则空态
  * 单元格会挤进相邻列。
  */
 const positionColumnCount = computed(
-  () => 5 + (isAdmin.value ? 1 : 0) + strategyNames.length
+  () => 5 + (isAdmin.value ? 1 : 0)
     + (showPositionDetail.value ? positionDetailColumns.length : 0),
 )
 
@@ -567,13 +560,33 @@ const orderEmptySlotText = computed<string>(() =>
     : orderEmptyText.value,
 )
 
-const strategyList: StrategyRow[] = [
-  { name: '长线', id: 'ocm_001', lang: 'C/C++', running: true },
-  { name: '中线', id: 'ocm_015', lang: 'Python', running: true },
-  { name: '短线1号', id: 'ddb_nb', lang: 'C/C++', running: true },
-  { name: '短线2号', id: 'ocm_013', lang: 'Python', running: false },
-  { name: '多因子一号', id: 'ocm_101', lang: 'Python', running: true },
-]
+// === 策略面板：真实数据（#1007，契约 rest §2.14 / §4）===
+// 数据源 = useStrategiesStore()：REST 基线 + process_config / process_status 实时镜像合并。
+// 只展示 enabled === true 的策略；面板只读（启停 / 移除仅在策略页）；双击或 Enter 打开
+// 策略控制台入口（管理员写入口状态，非管理员给可见无权限提示）。
+const visibleStrategies = computed<StrategyItem[]>(() =>
+  strategiesStore.strategies.filter(item => item.enabled === true),
+)
+
+function strategyDisplay(item: StrategyItem) {
+  return strategyStateDisplay(item.state, item.enabled, item.restart_pending)
+}
+
+function strategyTagClass(item: StrategyItem): string {
+  return strategyStateTagClass(strategyDisplay(item).tone)
+}
+
+/** 非管理员激活策略行时的可见无权限提示（不得静默无反应 / 不得打开控制台） */
+const strategyConsoleDeniedText = ref<string | null>(null)
+
+function openStrategyEntry(id: string): void {
+  if (isAdmin.value) {
+    strategyConsoleDeniedText.value = null
+    strategyConsole.openStrategyConsole(id)
+    return
+  }
+  strategyConsoleDeniedText.value = '无权限打开策略控制台（仅管理员可用）'
+}
 
 // === 消息面板：真实通知（契约 notify-ui / rest §2.6，ADR 0060）===
 // 数据源 = useNotifyStore()：REST 历史基线（App.vue 登录后拉一次）+ WS `notify_ui` 增量。
@@ -617,12 +630,16 @@ const notifyRows = computed(() => notifyStore.recent)
 const ordersAggregate = computed(
   () => `${orderRows.value.filter(o => o.icon === 'pending').length}/${orderRows.value.length} 笔`,
 )
-const strategyAggregate = computed(
-  () => `${strategyList.filter(s => s.running).length}/${strategyList.length}`,
-)
-const strategyFooter = computed(
-  () => `总计: ${strategyList.length} 已加载, ${strategyList.filter(s => !s.running).length} 已停止`,
-)
+const strategyAggregate = computed(() => {
+  const total = visibleStrategies.value.length
+  const running = visibleStrategies.value.filter(s => s.state === 'Running').length
+  return `${running}/${total}`
+})
+const strategyFooter = computed(() => {
+  const total = visibleStrategies.value.length
+  const running = visibleStrategies.value.filter(s => s.state === 'Running').length
+  return `总计: ${total} 应运行, ${running} 运行中, ${total - running} 未运行`
+})
 
 // === Splitter state (flex-grow values) ===
 const leftFlex = ref(1)
@@ -764,6 +781,7 @@ onMounted(() => {
   void fundsStore.init()
   void ordersStore.init()
   void tdAccountsStore.init()
+  if (!strategiesStore.loaded) void strategiesStore.load()
 })
 
 onUnmounted(() => {
@@ -781,23 +799,6 @@ onUnmounted(() => {
     class="dashboard-content"
     :style="{ '--dashboard-left-fr': `${leftFlex}fr`, '--dashboard-right-fr': `${rightFlex}fr` }"
     >
-      <!-- 演示数据横幅（issue #200）：首屏永久可见，与是否滚动 / 展开无关。
-           只剩「策略」面板尚未接入真实链路（issue #6），横幅是读者第一眼就应看到的
-           事实声明，不得改为可关闭 banner 或仅靠图注。
-           已接入真实链路、因此不在横幅内的：行情、持仓（#249）、资金（#250）、
-           委托（#523）、消息（ADR 0060）。
-           仪表盘锁一屏高度，故压成单行紧凑条。 -->
-      <div
-        class="ds-alert ds-alert--warning dashboard-demo-banner"
-        data-test="dashboard-demo-banner"
-        role="status"
-      >
-        <span class="ds-alert__icon"><Icon name="Tips" :size="16" /></span>
-        <span class="dashboard-demo-banner__text">
-          <strong>演示数据</strong>：仅「策略」面板尚未接入真实链路，内容为虚构；「行情」「持仓」「资金」「委托」「消息」为实时数据。
-        </span>
-      </div>
-
       <!-- Left Panel -->
       <div ref="leftPanelEl" class="dashboard-left-panel">
 
@@ -806,6 +807,7 @@ onUnmounted(() => {
           <div class="dashboard-panel__hd">
             <span class="dashboard-panel__title">
               <span class="dashboard-panel__title-text">持仓</span>
+              <span class="dashboard-panel__note" data-test="position-strategy-note">当前无策略归属数据</span>
             </span>
             <div class="dashboard-panel__tools">
               <div class="dashboard-pos-filter">
@@ -912,7 +914,6 @@ onUnmounted(() => {
                   <th>账户净仓</th>
                   <th>策略净仓</th>
                   <th>账户</th>
-                  <th v-for="name in strategyNames" :key="name" class="strategy-col">{{ name }}</th>
                   <template v-if="showPositionDetail">
                     <th v-for="name in positionDetailColumns" :key="name" class="position-detail-col">{{ name }}</th>
                   </template>
@@ -937,18 +938,17 @@ onUnmounted(() => {
                   @keydown.enter.self="openPositionOrderTicket(group)"
                 >
                   <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">{{ group.instrument_id }}</td>
-                  <!-- 策略维度持仓归属尚未建立（策略记账在策略进程内）：保留列位置显示占位，
+                  <!-- 当前无策略归属数据（策略记账在策略进程内）：保留列位置显示占位，
                        不拿账户净仓冒充策略净仓（契约 strategy §「策略逻辑持仓」）。 -->
-                  <td class="cell-num cell-muted" title="策略维度持仓归属尚未建立">—</td>
+                  <td class="cell-num cell-muted" title="当前无策略归属数据">—</td>
                   <td
                     class="cell-num"
                     :class="netVolumeCellClass(group)"
                     :title="netVolumeTitle(group)"
                     data-test="position-row-net"
                   >{{ netVolumeDisplay(group) }}</td>
-                  <td class="cell-num cell-muted" title="策略维度持仓归属尚未建立">—</td>
+                  <td class="cell-num cell-muted" title="当前无策略归属数据">—</td>
                   <td class="cell-text cell-text--secondary" :title="group.account_id">{{ tdAccountsStore.displayName(group.account_id) }}</td>
-                  <td v-for="name in strategyNames" :key="name" class="cell-num strategy-col" title="策略维度持仓归属尚未建立">—</td>
                   <template v-if="showPositionDetail">
                     <td
                       v-for="(text, index) in positionDetailTexts(group)"
@@ -1290,28 +1290,79 @@ onUnmounted(() => {
         <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 拖拽把手，键盘等效交互走后续票 -->
         <div class="splitter-h market-strategy-splitter" @mousedown="startMarketDrag"></div>
 
-        <!-- Strategy List -->
+        <!-- Strategy List（#1007：真实数据，只展示 enabled=true；只读；双击/Enter 打开控制台入口） -->
         <div class="dashboard-panel dashboard-panel--strategy" :style="{ '--dashboard-panel-flex': `${strategyFlex} 1 0%` }">
           <div class="dashboard-panel__hd">
             <span class="dashboard-panel__title">
               <span class="dashboard-panel__title-text">策略</span>
-              <span class="ds-tag ds-tag--warning dashboard-panel__tag" data-test="dashboard-demo-tag">演示</span>
             </span>
-            <span data-test="strategy-aggregate" class="dashboard-panel__aggregate" title="正常运行策略/总策略数">{{ strategyAggregate }}</span>
+            <span data-test="strategy-aggregate" class="dashboard-panel__aggregate" title="运行中策略/应运行策略数">{{ strategyAggregate }}</span>
           </div>
+          <div
+            v-if="strategyConsoleDeniedText"
+            class="dashboard-strategy-denied"
+            role="alert"
+            data-test="strategy-console-denied"
+          >{{ strategyConsoleDeniedText }}</div>
           <div class="auto-scroll">
             <div
-              v-for="(strat, idx) in strategyList" :key="strat.id"
-              class="dashboard-panel__row"
-              :class="{ 'dashboard-panel__row--divided-bottom': idx < strategyList.length - 1 }"
+              v-if="strategiesStore.error"
+              class="dashboard-pos-error"
+              role="alert"
+              data-test="strategy-error"
             >
-              <div class="dashboard-panel__row-body">
-                <div class="dashboard-panel__row-title">{{ strat.name }}</div>
-                <div class="dashboard-panel__row-sub">{{ strat.id }} · {{ strat.lang }}</div>
-              </div>
-              <span class="ds-tag dashboard-panel__tag dashboard-panel__tag--fixed" :class="strat.running ? 'ds-tag--success' : 'ds-tag--danger'">{{ strat.running ? '运行中' : '已停止' }}</span>
+              {{ strategiesStore.error }}
             </div>
-            <div class="dashboard-panel__footer" data-test="strategy-footer">{{ strategyFooter }}</div>
+            <div
+              v-else-if="strategiesStore.loading && !strategiesStore.loaded"
+              class="dashboard-panel__row"
+              role="status"
+              data-test="strategy-loading"
+            >
+              正在加载策略…
+            </div>
+            <template v-else>
+              <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 提供；非管理员激活给可见无权限提示 -->
+              <div
+                v-for="(strat, idx) in visibleStrategies"
+                :key="strat.name"
+                class="dashboard-panel__row"
+                :class="{ 'dashboard-panel__row--divided-bottom': idx < visibleStrategies.length - 1 }"
+                tabindex="0"
+                :title="isAdmin ? '双击或按 Enter 打开策略控制台' : '双击或按 Enter；仅管理员可打开策略控制台'"
+                data-test="strategy-row"
+                :data-strategy-name="strat.name"
+                @dblclick="openStrategyEntry(strat.name)"
+                @keydown.enter.self="openStrategyEntry(strat.name)"
+              >
+                <div class="dashboard-panel__row-body">
+                  <div class="dashboard-panel__row-title" data-test="strategy-row-title">{{ strat.name }}</div>
+                  <div
+                    v-if="strat.state === 'Crashed' && strat.message"
+                    class="dashboard-panel__row-sub"
+                    data-test="strategy-crash-message"
+                  >{{ strat.message }}</div>
+                </div>
+                <span
+                  class="ds-tag dashboard-panel__tag dashboard-panel__tag--fixed"
+                  :class="strategyTagClass(strat)"
+                  data-test="strategy-state"
+                  :data-state-key="strategyDisplay(strat).key"
+                >{{ strategyDisplay(strat).text }}</span>
+              </div>
+              <div
+                v-if="visibleStrategies.length === 0"
+                class="dashboard-panel__row"
+                data-test="strategy-empty"
+              >
+                <span class="dashboard-panel__tag--muted">暂无应运行策略</span>
+              </div>
+            </template>
+            <div
+              v-if="!strategiesStore.error && visibleStrategies.length > 0"
+              class="dashboard-panel__footer"
+              data-test="strategy-footer"
+            >{{ strategyFooter }}</div>
           </div>
         </div>
 

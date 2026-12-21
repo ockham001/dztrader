@@ -1459,7 +1459,13 @@ TEST_F(ProcessControlFrameTest, StartRunningPushesStartSucceeded) {
                                                        : worker_exe.parent_path();
     entry.restart = default_restart_policy(Category::Strategy);
     entry.restart.enabled = false;  // 测试场景禁用重启
+    entry.md_source = "dzmd_ctp";
     registry_.register_strategy(entry);
+    // 重建 store/supervisor 栈，使 store 初始镜像含该策略（Start 策略路径经 store 写 enabled）
+    rebuild_manager_stack();
+    // md 源就绪（运行期策略在源 ready 时直接 spawn）
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
 
     auto reader = create_reader("start_running_reader");
     auto writer = create_writer("fake_ui");
@@ -2004,6 +2010,7 @@ TEST_F(ProcessControlFrameTest, PageSizeChangeRejectedWithRunningBoundStrategy) 
     entry.restart = default_restart_policy(Category::Strategy);
     entry.restart.enabled = false;
     entry.md_source = "dzmd_ctp";
+    entry.enabled = true;
     registry_.register_strategy(entry);
 
     // 建通道 (page_size 默认 1024MB) + 宣告就绪 + 启动策略
