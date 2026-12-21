@@ -400,6 +400,82 @@ TEST(ProcessDomainServiceTest, RegisteredProcessMirrored) {
     EXPECT_EQ(ws.messages.size(), 1u);
 }
 
+TEST(ProcessDomainServiceTest, RestartPendingTrueMirroredAndBroadcastOnCrashed) {
+    MirrorStore mirror;
+    FakeBroadcaster ws;
+    ProcessMirror pm(mirror);
+    pm.update_process_configs(nlohmann::json{
+        {"stg_demo", nlohmann::json{{"category", "strategy"},
+                                    {"args", nlohmann::json::array()},
+                                    {"env", nlohmann::json::object()},
+                                    {"restart", nlohmann::json{{"enabled", true},
+                                                               {"max_attempts", 3},
+                                                               {"backoff_sec", 5}}}}}});
+    ProcessDomainService svc(pm, ws);
+
+    const nlohmann::json payload = {{"name", "stg_demo"},
+                                    {"state", "Crashed"},
+                                    {"pid", 0},
+                                    {"message", "exit_code=1, will restart (attempt 1/3)"},
+                                    {"restart_pending", true}};
+    svc.on_rtn_process_status(payload);
+
+    // 镜像：Crashed + restart_pending 保留（mark_stale 只清 md_config/md_status/progress，
+    // process_status 保留），供 GET /api/strategies 读取。
+    const auto status = pm.get_status_json("stg_demo");
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ((*status)["state"], "Crashed");
+    ASSERT_TRUE(status->contains("restart_pending"));
+    EXPECT_TRUE((*status)["restart_pending"].get<bool>());
+    const auto parsed = pm.get_status("stg_demo");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->restart_pending);
+
+    // 广播 payload：既有字段保留，追加 restart_pending: true
+    ASSERT_EQ(ws.messages.size(), 1u);
+    EXPECT_EQ(ws.messages[0].type, "process_status");
+    EXPECT_EQ(ws.messages[0].instance_id, "");
+    const auto& data = ws.messages[0].data;
+    EXPECT_EQ(data.at("name").get<std::string>(), "stg_demo");
+    EXPECT_EQ(data.at("state").get<std::string>(), "Crashed");
+    EXPECT_EQ(data.at("pid").get<int>(), 0);
+    EXPECT_EQ(data.at("message").get<std::string>(), "exit_code=1, will restart (attempt 1/3)");
+    EXPECT_TRUE(data.contains("display_name"));
+    EXPECT_TRUE(data.contains("event"));
+    EXPECT_TRUE(data.at("event").is_null());
+    ASSERT_TRUE(data.contains("restart_pending"));
+    EXPECT_TRUE(data.at("restart_pending").get<bool>());
+}
+
+TEST(ProcessDomainServiceTest, RestartPendingFalseOrAbsentOmittedFromBroadcast) {
+    MirrorStore mirror;
+    FakeBroadcaster ws;
+    ProcessMirror pm(mirror);
+    pm.update_process_configs(nlohmann::json{
+        {"dzmd_ctp", nlohmann::json{{"args", nlohmann::json::array()},
+                                    {"env", nlohmann::json::object()},
+                                    {"restart", nlohmann::json{{"enabled", false},
+                                                               {"max_attempts", 0},
+                                                               {"backoff_sec", 5}}}}}});
+    ProcessDomainService svc(pm, ws);
+
+    // 缺省（无键）与显式 false 均不得在广播 payload 输出 restart_pending 键
+    svc.on_rtn_process_status(
+        nlohmann::json{{"name", "dzmd_ctp"}, {"state", "Running"}, {"pid", 123}});
+    svc.on_rtn_process_status(nlohmann::json{
+        {"name", "dzmd_ctp"}, {"state", "Crashed"}, {"pid", 0}, {"restart_pending", false}});
+    ASSERT_EQ(ws.messages.size(), 2u);
+    EXPECT_FALSE(ws.messages[0].data.contains("restart_pending"));
+    EXPECT_FALSE(ws.messages[1].data.contains("restart_pending"));
+    EXPECT_EQ(ws.messages[1].data.at("state").get<std::string>(), "Crashed");
+
+    // 镜像同样走 to_json 口径（false 省略键）；Crashed 状态仍保留
+    const auto status = pm.get_status_json("dzmd_ctp");
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ((*status)["state"], "Crashed");
+    EXPECT_FALSE(status->contains("restart_pending"));
+}
+
 TEST(ProcessDomainServiceTest, ProcessConfigFullOverwrite) {
     MirrorStore mirror;
     FakeBroadcaster ws;

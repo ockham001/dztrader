@@ -12,11 +12,16 @@ import { useProcessStore } from '@/stores/process'
 import { useAuthStore } from '@/stores/auth'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
+import { strategiesApi } from '@/api/strategies'
 import { tdOrderStatusText } from '@/composables/tdOrderView'
+import { strategyStateDisplay } from '@/composables/strategyState'
 import { useOrderTicket, resetOrderTicketForTest } from '@/composables/useOrderTicket'
+import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import DashboardView from '../DashboardView.vue'
-import type { TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse } from '@/types/api'
+import type {
+  StrategyItem, TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse,
+} from '@/types/api'
 import type { TdOrderRow } from '@/types/generated'
 
 // Dashboard 引用真实 StatusIndicator 与真实持仓/资金 store；断言页面展示的内容，
@@ -24,10 +29,21 @@ import type { TdOrderRow } from '@/types/generated'
 //
 // #249：持仓面板已接**真实数据**（REST 基线 + WS 绝对态增量）；
 // #250：账户演示面板改为「资金」面板并接真实数据（REST 基线 + WS 绝对态增量）；
-// 委托 / 策略两个面板仍是演示数据，必须继续永久可见地标注。
+// #523：委托面板接真实委托；#1007：策略面板接真实策略数据（演示数据 / 横幅 / 标签已移除）。
 // 消息面板已随 ADR 0060 接入真实通知链路（REST 历史基线 + WS notify_ui 增量）。
 vi.mock('@/api/marketSources', () => ({
   marketSourcesApi: { list: vi.fn() },
+}))
+
+vi.mock('@/api/strategies', () => ({
+  strategiesApi: {
+    list: vi.fn(),
+    create: vi.fn(),
+    patch: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+    remove: vi.fn(),
+  },
 }))
 
 vi.mock('@/api/td', () => ({
@@ -170,6 +186,27 @@ function orderListResponse(items: TdOrderRow[], overrides: Record<string, unknow
   }
 }
 
+/** 策略列表条目（契约 rest §2.14；只填断言用到的字段，其余给默认值） */
+function strategyItem(name: string, overrides: Partial<StrategyItem> = {}): StrategyItem {
+  return {
+    name,
+    category: 'strategy',
+    exe: `/data/${name}`,
+    kind: 'native',
+    md_source: 'dzmd_ctp',
+    work_dir: '/data',
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 0 },
+    enabled: true,
+    state: 'Running',
+    pid: 1234,
+    restart_pending: false,
+    message: '',
+    ...overrides,
+  }
+}
+
 /** 挂载仪表盘并等待持仓/资金基线到达 */
 async function mountDashboard() {
   const wrapper = mount(DashboardView, { attachTo: document.body })
@@ -253,6 +290,7 @@ describe('DashboardView', () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([]))
     vi.mocked(tdApi.listAccounts).mockResolvedValue({ available: true, accounts: [] })
+    vi.mocked(strategiesApi.list).mockResolvedValue([])
     // #509 资金状态列读 tdAccounts 行镜像：网关进程按 Running 造镜像，账户才有「会话」
     // （进程没跑时状态列一律「未启动」，与真实页面一致）
     useProcessStore().applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 1 })
@@ -272,6 +310,7 @@ describe('DashboardView', () => {
     // 会泄漏到下一条用例
     resetOrderTicketForTest()
     resetFloatingWindowForTest()
+    resetStrategyConsoleForTest()
   })
 
   it('无行情源时展示在线/总数 0/0', async () => {
@@ -392,45 +431,169 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('策略列保留列位置但值显示「—」（策略维度持仓归属尚未建立）', async () => {
+  it('持仓策略列保留占位并说明当前无策略归属数据；逐策略动态列已移除', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', volume: 2 }),
     ]))
     const w = await mountDashboard()
 
-    // 策略净仓 / 持仓差值 / 逐策略列：表头仍在（列位置保留）
+    // 策略净仓 / 持仓差值：列位置保留
     expect(w.text()).toContain('策略净仓')
     expect(w.text()).toContain('持仓差值')
-    expect(w.text()).toContain('长线')
+    // 面板可见位置（不只是 hover title）给出明确说明
+    const note = w.get('.dashboard-panel--position [data-test="position-strategy-note"]')
+    expect(note.text()).toBe('当前无策略归属数据')
+    // 旧演示 strategyNames 动态列已移除
+    for (const name of ['长线', '中线', '短线1号', '短线2号', '多因子一号']) {
+      expect(w.get('.dashboard-panel--position').text()).not.toContain(name)
+    }
     // 值显示占位而不是账户净仓的拷贝
-    const cells = w.findAll('td').map(td => td.text())
-    const placeholders = cells.filter(text => text === '—')
-    // 持仓差值 + 策略净仓 + 5 个策略列 = 7 个占位单元格
-    expect(placeholders.length).toBe(7)
+    const placeholders = w.findAll('.dashboard-panel--position td')
+      .filter(item => item.text() === '—')
+    // 持仓差值 + 策略净仓 = 2 个占位单元格（不再有 5 个逐策略列）
+    expect(placeholders).toHaveLength(2)
+    for (const cell of placeholders) {
+      expect(cell.attributes('title')).toBe('当前无策略归属数据')
+    }
+    // 表头：合约 / 持仓差值 / 账户净仓 / 策略净仓 / 账户 / 操作(admin) = 6
+    expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
 
     w.unmount()
   })
 
-  it('只剩「策略」一个演示面板（演示标签 1 个）', async () => {
+  it('演示横幅 / 演示标签 / 演示策略假数据已移除；无 enabled=true 策略时展示可读空态', async () => {
     const w = await mountDashboard()
-    const tags = w.findAll('[data-test="dashboard-demo-tag"]')
-    // 持仓 #249 / 资金 #250 / 委托 #523 / 消息 ADR 0060 均已接真实链路，只剩策略
-    expect(tags).toHaveLength(1)
-    expect(tags[0].text()).toBe('演示')
+    expect(w.find('[data-test="dashboard-demo-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="dashboard-demo-tag"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('演示数据')
+    for (const stale of ['长线', '中线', '短线1号', '短线2号', '多因子一号', 'ocm_001', 'ddb_nb']) {
+      expect(w.text()).not.toContain(stale)
+    }
+    expect(w.get('[data-test="strategy-empty"]').text()).toBe('暂无应运行策略')
+    expect(w.get('[data-test="strategy-aggregate"]').text()).toBe('0/0')
+    expect(w.find('[data-test="strategy-footer"]').exists()).toBe(false)
     w.unmount()
   })
 
-  it('横幅只点名策略，已接真实链路的面板不在其中', async () => {
+  it('策略面板接真实数据：只显示 enabled=true、标题为策略 ID、状态文本标签、崩溃原因可见、只读无启停按钮', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      strategyItem('stg_run', { enabled: true, state: 'Running', message: 'running ok' }),
+      strategyItem('stg_crashed', {
+        enabled: true, state: 'Crashed', restart_pending: false, message: 'exit_code=1, restart exhausted',
+      }),
+      strategyItem('stg_restart', {
+        enabled: true, state: 'Crashed', restart_pending: true, message: 'exit_code=2, will restart',
+      }),
+      strategyItem('stg_starting', { enabled: true, state: 'Starting' }),
+      strategyItem('stg_exited', { enabled: true, state: 'Stopped' }),
+      strategyItem('stg_off', { enabled: false, state: 'Stopped' }),
+    ])
     const w = await mountDashboard()
-    const banner = w.get('[data-test="dashboard-demo-banner"]')
-    const text = banner.text()
-    expect(text).toContain('演示数据')
-    expect(text).toContain('「策略」')
-    // 委托 / 消息 / 持仓 / 资金 均已接入真实链路，不得出现在「尚未接入」的列举里
-    expect(text).not.toContain('委托 / 策略')
-    expect(text).not.toContain('账户')
-    expect(text).toContain('「行情」「持仓」「资金」「委托」「消息」为实时数据')
+    const panel = w.get('.dashboard-panel--strategy')
+
+    // enabled=false 一律不显示；其余 5 行可见
+    expect(panel.findAll('[data-test="strategy-row"]')).toHaveLength(5)
+    expect(w.find('[data-strategy-name="stg_off"]').exists()).toBe(false)
+    expect(w.find('[data-strategy-name="stg_run"]').exists()).toBe(true)
+
+    // 标题显示策略 ID（不是演示名 / 语言）
+    expect(w.get('[data-strategy-name="stg_run"] [data-test="strategy-row-title"]').text()).toBe('stg_run')
+    expect(panel.text()).not.toContain('C/C++')
+    expect(panel.text()).not.toContain('Python')
+
+    // 状态用 strategyStateDisplay 的文本标签（颜色只是辅助）
+    const expectedStates: Array<[string, string, string]> = [
+      ['stg_run', strategyStateDisplay('Running', true, false).text, 'running'],
+      ['stg_crashed', strategyStateDisplay('Crashed', true, false).text, 'crashed'],
+      ['stg_restart', strategyStateDisplay('Crashed', true, true).text, 'restarting'],
+      ['stg_starting', strategyStateDisplay('Starting', true, false).text, 'starting'],
+      ['stg_exited', strategyStateDisplay('Stopped', true, false).text, 'exited'],
+    ]
+    for (const [name, text, key] of expectedStates) {
+      const tag = w.get(`[data-strategy-name="${name}"] [data-test="strategy-state"]`)
+      expect(tag.text()).toBe(text)
+      expect(tag.text().length).toBeGreaterThan(0)
+      expect(tag.attributes('data-state-key')).toBe(key)
+      expect(tag.classes()).toContain('ds-tag')
+    }
+    expect(w.get('[data-strategy-name="stg_crashed"] [data-test="strategy-state"]').text()).toBe('已崩溃')
+    expect(w.get('[data-strategy-name="stg_restart"] [data-test="strategy-state"]').text()).toBe('等待重启（重启中）')
+    expect(w.get('[data-strategy-name="stg_crashed"] [data-test="strategy-state"]').classes())
+      .toContain('ds-tag--danger')
+
+    // 崩溃原因（item.message）可见；非 Crashed 行不渲染崩溃原因
+    expect(w.get('[data-strategy-name="stg_crashed"] [data-test="strategy-crash-message"]').text())
+      .toBe('exit_code=1, restart exhausted')
+    expect(w.get('[data-strategy-name="stg_restart"] [data-test="strategy-crash-message"]').text())
+      .toBe('exit_code=2, will restart')
+    expect(w.find('[data-strategy-name="stg_run"] [data-test="strategy-crash-message"]').exists()).toBe(false)
+
+    // 面板只读：无启动/停止/移除按钮
+    expect(panel.findAll('button')).toHaveLength(0)
+    for (const hook of ['strategy-start-btn', 'strategy-stop-btn', 'strategy-remove-btn']) {
+      expect(panel.find(`[data-test="${hook}"]`).exists()).toBe(false)
+    }
+    expect(w.get('[data-test="strategy-aggregate"]').text()).toBe('1/5')
+    expect(w.get('[data-test="strategy-footer"]').text()).toBe('总计: 5 应运行, 1 运行中, 4 未运行')
     w.unmount()
+  })
+
+  it('策略行可键盘聚焦：管理员双击与 Enter 调用控制台入口；非管理员看到可见无权限提示且未打开', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([strategyItem('stg_run')])
+    const w = await mountDashboard()
+    const rowEl = w.get('[data-test="strategy-row"]')
+    expect(rowEl.attributes('tabindex')).toBe('0')
+
+    await rowEl.trigger('dblclick')
+    expect(useStrategyConsole().targetStrategyId.value).toBe('stg_run')
+
+    resetStrategyConsoleForTest()
+    await rowEl.trigger('keydown', { key: 'Enter' })
+    expect(useStrategyConsole().targetStrategyId.value).toBe('stg_run')
+    w.unmount()
+
+    // 非管理员：可见无权限提示，不打开控制台，不得静默无反应
+    resetStrategyConsoleForTest()
+    useAuthStore().user = {
+      id: 2,
+      username: 'bob',
+      display_name: 'Bob',
+      email: 'bob@example.com',
+      role: 'user',
+      status: 'online',
+      created_at: '2026-08-01',
+    }
+    const w2 = await mountDashboard()
+    const row2 = w2.get('[data-test="strategy-row"]')
+    expect(row2.attributes('tabindex')).toBe('0')
+
+    await row2.trigger('dblclick')
+    expect(useStrategyConsole().targetStrategyId.value).toBeNull()
+    const denied = w2.get('[data-test="strategy-console-denied"]')
+    expect(denied.text()).toBe('无权限打开策略控制台（仅管理员可用）')
+    expect(['status', 'alert']).toContain(denied.attributes('role'))
+
+    await row2.trigger('keydown', { key: 'Enter' })
+    expect(useStrategyConsole().targetStrategyId.value).toBeNull()
+    expect(w2.find('[data-test="strategy-console-denied"]').exists()).toBe(true)
+    w2.unmount()
+  })
+
+  it('策略面板加载中 / 加载失败态有可读文案', async () => {
+    vi.mocked(strategiesApi.list).mockImplementation(() => new Promise<StrategyItem[]>(() => {}))
+    const w = await mountDashboard()
+    const loading = w.get('[data-test="strategy-loading"]')
+    expect(loading.text()).toBe('正在加载策略…')
+    expect(loading.attributes('role')).toBe('status')
+    w.unmount()
+
+    vi.mocked(strategiesApi.list).mockRejectedValue(new Error('boom'))
+    const w2 = await mountDashboard()
+    const err = w2.get('[data-test="strategy-error"]')
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toContain('加载策略列表失败，请重试')
+    expect(w2.find('[data-test="strategy-row"]').exists()).toBe(false)
+    w2.unmount()
   })
 
   it('available:false 时展示统一降级提示，不显示 0 冒充数据', async () => {
@@ -490,12 +653,13 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('空态单元格 colspan 与去日期后的列数一致（资金 10 / 持仓 = 固定 5 + 操作 1 + 策略 5）', async () => {
+  it('空态单元格 colspan 与列数一致（资金 10 / 持仓 = 固定 5 + 操作 1，逐策略动态列已移除）', async () => {
     const w = await mountDashboard()
 
     expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('10')
-    // 持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）+ 策略列 5 = 11
-    expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('11')
+    // 持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）= 6
+    expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('6')
+    expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
     w.unmount()
   })
 
@@ -629,7 +793,12 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('聚合数与展示行自洽（委托/持仓/资金来自真实基线，策略仍是演示行）', async () => {
+  it('聚合数与展示行自洽（全部面板来自真实数据；策略只计 enabled=true）', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      strategyItem('stg_run', { enabled: true, state: 'Running' }),
+      strategyItem('stg_crashed', { enabled: true, state: 'Crashed' }),
+      strategyItem('stg_off', { enabled: false, state: 'Stopped' }),
+    ])
     const w = await mountDashboard()
     // 持仓：空基线 → 0/0（不再是写死的演示行数）
     expect(w.get('[data-test="position-aggregate"]').text()).toBe('0/0')
@@ -637,9 +806,10 @@ describe('DashboardView', () => {
     expect(w.get('[data-test="fund-aggregate"]').text()).toBe('0/0')
     // 委托：空基线 → 0/0（#523 起接真实数据，不再是写死的 2/7）
     expect(w.get('[data-test="orders-aggregate"]').text()).toBe('0/0 笔')
-    // 策略：5 个策略中 4 个运行中（旧值 5/5 与「1 已停止」矛盾）
-    expect(w.get('[data-test="strategy-aggregate"]').text()).toBe('4/5')
-    expect(w.get('[data-test="strategy-footer"]').text()).toBe('总计: 5 已加载, 1 已停止')
+    // 策略：只显示 enabled=true（2 个），运行中 1 个 → 1/2；enabled=false 不显示也不计入
+    expect(w.get('[data-test="strategy-aggregate"]').text()).toBe('1/2')
+    expect(w.get('[data-test="strategy-footer"]').text()).toBe('总计: 2 应运行, 1 运行中, 1 未运行')
+    expect(w.find('[data-strategy-name="stg_off"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -767,7 +937,7 @@ describe('DashboardView', () => {
     const w = await mountDashboard()
     expect(w.find('[data-test="orders-empty"]').exists()).toBe(true)
     expect(w.find('[data-test="orders-empty"]').text()).toContain('暂无委托')
-    // 演示标签已移除（只剩策略那一个）
+    // 演示标签已全部移除（#1007 起策略面板也已接真实数据）
     const orderPanel = w.get('.dashboard-panel--orders')
     expect(orderPanel.find('[data-test="dashboard-demo-tag"]').exists()).toBe(false)
     w.unmount()

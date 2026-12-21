@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -689,6 +690,142 @@ TEST_F(StrategyControllerTest, PatchWriteFailureReturns503WithoutCode) {
         invoke(&StrategyCtrl::patch, admin_req(R"({"args":["--x"]})"), std::string("stg_demo"));
     expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+}
+
+// ============================================================================
+// POST /api/strategies/{id}/start|stop、DELETE /api/strategies/{id}
+// （admin；契约 rest §2.14）
+// ============================================================================
+
+namespace {
+
+using StrategyControlHandler =
+    void (StrategyCtrl::*)(const drogon::HttpRequestPtr&,
+                           std::function<void(const drogon::HttpResponsePtr&)>&&,
+                           const std::string&);
+
+const std::vector<StrategyControlHandler> kStrategyControlHandlers = {
+    &StrategyCtrl::start, &StrategyCtrl::stop, &StrategyCtrl::remove};
+
+}  // namespace
+
+TEST_F(StrategyControllerTest, ControlAsNonAdminReturns403AdminRequiredBeforeTarget) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // 先判 admin 再判目标：有效策略、网关条目、不存在目标在非 admin 下一律 403。
+    for (const auto handler : kStrategyControlHandlers) {
+        for (const char* target : {"stg_demo", "dzmd_ctp", "stg_missing"}) {
+            auto resp = invoke(handler, user_req(), std::string(target));
+            expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
+        }
+    }
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+}
+
+TEST_F(StrategyControllerTest, ControlUnknownOrNonStrategyReturns404StrategyNotFound) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    for (const auto handler : kStrategyControlHandlers) {
+        auto missing = invoke(handler, admin_req(), std::string("stg_missing"));
+        expect_code(missing, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto gateway = invoke(handler, admin_req(), std::string("dzmd_ctp"));
+        expect_code(gateway, drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    }
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+}
+
+TEST_F(StrategyControllerTest, ControlWriterNotReadyReturns503WithoutCode) {
+    // 默认 fixture 的 writer 未就绪（无 dzevent 通道）。
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    for (const auto handler : kStrategyControlHandlers) {
+        auto resp = invoke(handler, admin_req(), std::string("stg_demo"));
+        expect_no_code(resp, drogon::k503ServiceUnavailable, "shm writer not available");
+    }
+}
+
+TEST_F(StrategyControllerTest, ControlWriteFailureReturns503WithoutCode) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // writer 就绪但下一页面被目录阻塞 → 写帧失败 → 503（无 code），重复尝试仍失败。
+    ASSERT_TRUE(shm.block_next_write_page().has_value());
+    for (const auto handler : kStrategyControlHandlers) {
+        auto resp = invoke(handler, admin_req(), std::string("stg_demo"));
+        expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
+    }
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+}
+
+TEST_F(StrategyControllerTest, StartSuccessReturns200AndWritesStartFrame) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    auto resp = invoke(&StrategyCtrl::start, admin_req(), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    ASSERT_TRUE(cap.found) << "start must write REQUEST_PROCESS_CONTROL";
+    EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Start");
+    EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
+    EXPECT_FALSE(cap.payload.contains("config"));
+    EXPECT_FALSE(cap.payload.contains("instance_id"));
+}
+
+TEST_F(StrategyControllerTest, StopSuccessReturns200AndWritesStopFrame) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, true));
+
+    auto resp = invoke(&StrategyCtrl::stop, admin_req(), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    ASSERT_TRUE(cap.found) << "stop must write REQUEST_PROCESS_CONTROL";
+    EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Stop");
+    EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
+    EXPECT_FALSE(cap.payload.contains("config"));
+    EXPECT_FALSE(cap.payload.contains("instance_id"));
+}
+
+TEST_F(StrategyControllerTest, RemoveSuccessReturns200AndWritesRemoveFrame) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // DELETE 不解析请求体（契约 rest §2.14）：非法 JSON body 也照常写 Remove 帧。
+    auto resp = invoke(&StrategyCtrl::remove, admin_req("{not json"), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    ASSERT_TRUE(cap.found) << "remove must write REQUEST_PROCESS_CONTROL";
+    EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Remove");
+    EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
+    EXPECT_FALSE(cap.payload.contains("config"));
+    EXPECT_FALSE(cap.payload.contains("instance_id"));
 }
 
 // ============================================================================

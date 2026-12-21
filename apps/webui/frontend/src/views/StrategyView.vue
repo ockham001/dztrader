@@ -2,14 +2,15 @@
 /**
  * 策略管理页（#1006，契约 rest §2.14 / §4）：替换原 `/strategy` 占位页。
  *
- * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 +
- * 注册等待/成功/失败 + 非管理员只读。启停/移除（#1007）、文件/日志/简介（#1008）、
+ * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 /
+ * 启动/停止/移除（#1007）+ 注册等待/成功/失败 + 非管理员只读。文件/日志/简介（#1008）、
  * 配置在线编辑（#1009）、控制台（#1010–#1013）不在本页实现。
  *
  * 数据源：store 的 `strategies`（REST GET /api/strategies 首次/刷新 + process_config /
  * process_status 实时镜像合并）。注册 pending 只由匹配当前 request_id 的 WS
  * `strategy_register_result` 清除；PATCH 200 只显示「已提交，等待配置生效」，
- * 生效信号是 process_config 全量镜像。
+ * 生效信号是 process_config 全量镜像。启停/移除的 HTTP 200 只表示已写事件通道，
+ * pending 清除与生效反馈以 WS 镜像为准（契约 rest §2.14）。
  */
 import { computed, onMounted, ref } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
@@ -55,6 +56,70 @@ function kindText(item: StrategyItem): string {
 
 function pidText(pid: number): string {
   return pid > 0 ? String(pid) : '—'
+}
+
+// ===== 启停 / 移除（#1007）=====
+function actionBusy(item: StrategyItem): boolean {
+  return !!store.actionSubmitting[item.name] || !!store.pendingActions[item.name]
+}
+
+/**
+ * 启动可用性：运行/启动/停止中、等待重启时不提供并发启动；
+ * 其余（已停止 / 已退出 / 崩溃且不挂起重启）可启动。
+ */
+function canStart(item: StrategyItem): boolean {
+  if (actionBusy(item)) return false
+  if (item.state === 'Running' || item.state === 'Starting' || item.state === 'Stopping') return false
+  if (item.state === 'Crashed' && item.restart_pending) return false
+  return true
+}
+
+/** 停止可用性：enabled=true 才需要停止（含等待行情源中可取消、挂起重启可取消）；停止中禁用 */
+function canStop(item: StrategyItem): boolean {
+  if (actionBusy(item)) return false
+  if (!item.enabled) return false
+  return item.state !== 'Stopping'
+}
+
+/** 移除可用性：无在途动作即可（契约允许移除运行中的策略：停进程后只删配置条目） */
+function canRemove(item: StrategyItem): boolean {
+  return !actionBusy(item)
+}
+
+async function runStart(item: StrategyItem): Promise<void> {
+  if (!isAdmin.value || !canStart(item)) return
+  await store.startStrategy(item.name)
+}
+
+async function runStop(item: StrategyItem): Promise<void> {
+  if (!isAdmin.value || !canStop(item)) return
+  await store.stopStrategy(item.name)
+}
+
+const removeOpen = ref(false)
+const removeTarget = ref<StrategyItem | null>(null)
+
+function requestRemove(item: StrategyItem): void {
+  if (!isAdmin.value || !canRemove(item)) return
+  removeTarget.value = item
+  removeOpen.value = true
+}
+
+function closeRemoveModal(): void {
+  removeOpen.value = false
+  removeTarget.value = null
+}
+
+async function confirmRemove(): Promise<void> {
+  const item = removeTarget.value
+  if (!item || !isAdmin.value) return
+  if (!canRemove(item)) {
+    closeRemoveModal()
+    return
+  }
+  removeOpen.value = false
+  removeTarget.value = null
+  await store.removeStrategy(item.name)
 }
 
 // ===== 表单字段状态 =====
@@ -367,7 +432,7 @@ async function submitEdit(): Promise<void> {
   <div class="strategy-view">
     <div class="page-header strategy-view__header">
       <h1 class="strategy-view__title">策略管理</h1>
-      <p class="strategy-view__subtitle">已注册策略列表与运行状态；添加策略与编辑元数据仅管理员可用</p>
+      <p class="strategy-view__subtitle">已注册策略列表与运行状态；添加、编辑、启停与移除仅管理员可用</p>
     </div>
 
     <div class="strategy-view__toolbar">
@@ -479,6 +544,33 @@ async function submitEdit(): Promise<void> {
               <button
                 type="button"
                 class="ds-btn ds-btn--secondary ds-btn--sm"
+                data-test="strategy-start-btn"
+                :disabled="!canStart(item)"
+                @click="runStart(item)"
+              >
+                启动
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm"
+                data-test="strategy-stop-btn"
+                :disabled="!canStop(item)"
+                @click="runStop(item)"
+              >
+                停止
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--danger-subtle ds-btn--sm"
+                data-test="strategy-remove-btn"
+                :disabled="!canRemove(item)"
+                @click="requestRemove(item)"
+              >
+                移除
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm"
                 data-test="strategy-edit-btn"
                 @click="openEditModal(item)"
               >
@@ -493,6 +585,25 @@ async function submitEdit(): Promise<void> {
               >
                 {{ store.editFeedback[item.name].message }}
               </span>
+              <template v-if="store.actionFeedback[item.name]">
+                <span
+                  v-if="store.actionFeedback[item.name].phase !== 'failed'"
+                  class="strategy-view__feedback"
+                  :class="{ 'strategy-view__feedback--effective': store.actionFeedback[item.name].phase === 'effective' }"
+                  role="status"
+                  data-test="strategy-action-feedback"
+                >
+                  {{ store.actionFeedback[item.name].message }}
+                </span>
+                <span
+                  v-else
+                  class="strategy-view__feedback strategy-view__feedback--failed"
+                  role="alert"
+                  data-test="strategy-action-error"
+                >
+                  {{ store.actionFeedback[item.name].message }}
+                </span>
+              </template>
             </td>
           </tr>
         </tbody>
@@ -929,6 +1040,35 @@ async function submitEdit(): Promise<void> {
         </button>
       </template>
     </Modal>
+
+    <!-- ===== 移除策略确认 Modal（#1007）===== -->
+    <Modal :open="removeOpen" title="移除策略" @close="closeRemoveModal">
+      <div v-if="removeTarget" class="strategy-form">
+        <p class="strategy-form__readonly-note" data-test="strategy-remove-confirm-text">
+          确定移除策略 <strong>{{ removeTarget.name }}</strong> 吗？
+          将停止运行中的进程并只删除配置条目，不删除磁盘文件。
+        </p>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary"
+          data-test="remove-cancel-btn"
+          @click="closeRemoveModal"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--danger"
+          data-test="remove-confirm-btn"
+          :disabled="removeTarget ? !canRemove(removeTarget) : true"
+          @click="confirmRemove"
+        >
+          确认移除
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>
 
@@ -1020,6 +1160,10 @@ async function submitEdit(): Promise<void> {
 
 .strategy-view__feedback--effective {
   color: var(--status-success-default);
+}
+
+.strategy-view__feedback--failed {
+  color: var(--status-error-default);
 }
 
 .strategy-form {

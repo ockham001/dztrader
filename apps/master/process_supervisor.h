@@ -74,8 +74,25 @@ public:
 
     /// 取消指定进程挂起的自动重启（移除/显式停止时调用，进程不运行路径）。
     /// cancel + erase restart_timers_[name] + 清 restart_counts_；幂等（无挂起定时器为 no-op）。
+    /// 同时清除该进程最近一次无 child 的崩溃记录（停止/移除后状态回到 Stopped/消失）。
     /// 整体关闭期间的取消已由 shutdown() 全量执行，本方法面向单进程操作。
     void cancel_pending_restart(const std::string& name);
+
+    /// 最近一次无 child 的崩溃状态（供 QUERY_FULL_SNAPSHOT 快照与 Stop 语义使用）。
+    /// 启动成功（Running）/正常退出 Stopped/remove 后清除；未记录返回 nullopt。
+    struct CrashState {
+        std::string message;
+        bool restart_pending = false;
+    };
+    [[nodiscard]] std::optional<CrashState> crash_state(const std::string& name) const;
+
+    /// 策略 Stop 路径（无 child 且处于崩溃态）：取消挂起的重启定时器并把崩溃记录
+    /// 更新为“保持 Crashed 且不再将重启”（message 如 exit_code=<n>, restart cancelled）。
+    /// 无崩溃记录返回 nullopt（调用方按 pending/已停止处理）。
+    std::optional<CrashState> cancel_pending_restart_for_stop(const std::string& name);
+
+    /// 策略 Stop/Remove 路径：把策略从等待行情源的 pending 集合中移除。
+    void remove_pending_strategy(const std::string& name);
 
     /// 查询
     std::shared_ptr<ChildProcess> find_child(std::string_view name);
@@ -120,7 +137,8 @@ public:
                              ChildState state,
                              int pid,
                              const std::string& message = "",
-                             std::optional<platform::ProcessEvent> event = std::nullopt);
+                             std::optional<platform::ProcessEvent> event = std::nullopt,
+                             bool restart_pending = false);
 
     /// 标记某个 source 进入 remove 流程（在 PROCESS_CONTROL "remove" 分支调用）
     /// on_child_exit 会通过 consume_remove_pending 检查并触发 remove_gateway_section
@@ -205,6 +223,13 @@ private:
 
     /// 每个进程的重启尝试计数
     std::unordered_map<std::string, int> restart_counts_;
+
+    /// 无 child 的最近一次崩溃信息（快照/Stop 语义用）
+    struct CrashRecord {
+        int exit_code = 0;
+        CrashState state;
+    };
+    std::unordered_map<std::string, CrashRecord> crash_records_;
 
     /// 退避定时器（重启调度用）
     std::unordered_map<std::string, std::unique_ptr<boost::asio::steady_timer>> restart_timers_;

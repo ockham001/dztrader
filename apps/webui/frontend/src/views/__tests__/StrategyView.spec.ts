@@ -6,7 +6,14 @@ import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
-import { useStrategiesStore } from '@/stores/strategies'
+import {
+  STRATEGY_ACTION_TIMEOUT_MS,
+  STRATEGY_REMOVE_FAILED_TEXT,
+  STRATEGY_START_FAILED_TEXT,
+  STRATEGY_START_TIMEOUT_TEXT,
+  STRATEGY_STOP_FAILED_TEXT,
+  useStrategiesStore,
+} from '@/stores/strategies'
 import StrategyView from '../StrategyView.vue'
 import type { StrategyItem } from '@/types/api'
 
@@ -15,6 +22,9 @@ vi.mock('@/api/strategies', () => ({
     list: vi.fn(),
     create: vi.fn(),
     patch: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+    remove: vi.fn(),
   },
 }))
 
@@ -524,6 +534,314 @@ describe('StrategyView · 管理员编辑元数据（PATCH + process_config 生�
     err = w.find('[data-test="strategy-edit-error"]')
     expect(err.text()).toContain('args')
     expect(strategiesApi.patch).not.toHaveBeenCalled()
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 启停与移除（#1007，契约 rest §2.14 / §4）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+  })
+
+  it('管理员操作列提供启动/停止/移除并与编辑元数据并存；按状态门禁；非管理员不渲染任何写操作按钮', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('s_running', { enabled: true, state: 'Running', pid: 11 }),
+      makeItem('s_starting', { enabled: true, state: 'Starting', pid: 0 }),
+      makeItem('s_stopping', { enabled: true, state: 'Stopping', pid: 12 }),
+      makeItem('s_restarting', { enabled: true, state: 'Crashed', restart_pending: true, pid: 0 }),
+      makeItem('s_crashed', { enabled: true, state: 'Crashed', restart_pending: false, pid: 0 }),
+      makeItem('s_exited', { enabled: true, state: 'Stopped', pid: 0 }),
+      makeItem('s_stopped', { enabled: false, state: 'Stopped', pid: 0 }),
+    ])
+    const w = await mountView(true)
+    const disabled = (name: string, hook: string) =>
+      row(w, name).find(`[data-test="${hook}"]`).attributes('disabled') !== undefined
+
+    for (const name of [
+      's_running', 's_starting', 's_stopping', 's_restarting', 's_crashed', 's_exited', 's_stopped',
+    ]) {
+      expect(row(w, name).find('[data-test="strategy-start-btn"]').exists()).toBe(true)
+      expect(row(w, name).find('[data-test="strategy-stop-btn"]').exists()).toBe(true)
+      expect(row(w, name).find('[data-test="strategy-remove-btn"]').exists()).toBe(true)
+      expect(row(w, name).find('[data-test="strategy-edit-btn"]').exists()).toBe(true)
+    }
+
+    // Running：已运行不重复启动；可停止 / 移除
+    expect(disabled('s_running', 'strategy-start-btn')).toBe(true)
+    expect(disabled('s_running', 'strategy-stop-btn')).toBe(false)
+    expect(disabled('s_running', 'strategy-remove-btn')).toBe(false)
+    // Starting：启动中避免并发启动；可停止（契约 process：等待行情源可被 Stop 取消）
+    expect(disabled('s_starting', 'strategy-start-btn')).toBe(true)
+    expect(disabled('s_starting', 'strategy-stop-btn')).toBe(false)
+    // Stopping：停止中避免并发启停
+    expect(disabled('s_stopping', 'strategy-start-btn')).toBe(true)
+    expect(disabled('s_stopping', 'strategy-stop-btn')).toBe(true)
+    // Crashed + restart_pending：等待重启中不并发启动；Stop 可取消挂起重启
+    expect(disabled('s_restarting', 'strategy-start-btn')).toBe(true)
+    expect(disabled('s_restarting', 'strategy-stop-btn')).toBe(false)
+    // Crashed + !restart_pending：可启动恢复（不以删除重加代替恢复）；可停止
+    expect(disabled('s_crashed', 'strategy-start-btn')).toBe(false)
+    expect(disabled('s_crashed', 'strategy-stop-btn')).toBe(false)
+    // Stopped + enabled=true（已退出）：可启动 / 可停止
+    expect(disabled('s_exited', 'strategy-start-btn')).toBe(false)
+    expect(disabled('s_exited', 'strategy-stop-btn')).toBe(false)
+    // Stopped + enabled=false（已停止）：可启动；无需停止
+    expect(disabled('s_stopped', 'strategy-start-btn')).toBe(false)
+    expect(disabled('s_stopped', 'strategy-stop-btn')).toBe(true)
+    w.unmount()
+
+    // 非管理员：不渲染任何写操作按钮（添加 / 启停 / 移除 / 编辑元数据）
+    const w2 = await mountView(false)
+    expect(w2.findAll('[data-test="strategy-row"]')).toHaveLength(7)
+    for (const hook of [
+      'strategy-add-btn', 'strategy-start-btn', 'strategy-stop-btn',
+      'strategy-remove-btn', 'strategy-edit-btn',
+    ]) {
+      expect(w2.find(`[data-test="${hook}"]`).exists()).toBe(false)
+    }
+    const buttonTexts = w2.findAll('button').map(b => b.text().trim())
+    for (const text of ['添加策略', '启动', '停止', '移除', '编辑元数据']) {
+      expect(buttonTexts).not.toContain(text)
+    }
+    expect(w2.find('.modal-stub').exists()).toBe(false)
+    w2.unmount()
+  })
+
+  it('启动：调用 API，提交中禁用防重入并展示 role="status" 反馈；200 不等于生效，镜像确认后才显示已生效', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_off', { enabled: false, state: 'Stopped', pid: 0 }),
+    ])
+    let resolveStart!: (value: { ok: true }) => void
+    vi.mocked(strategiesApi.start).mockReturnValue(new Promise((r) => { resolveStart = r }))
+    const w = await mountView(true)
+
+    await row(w, 'stg_off').find('[data-test="strategy-start-btn"]').trigger('click')
+    expect(strategiesApi.start).toHaveBeenCalledWith('stg_off')
+    // 提交中：操作按钮全部禁用（防重入/并发），role="status" 显示提交中
+    expect(row(w, 'stg_off').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeDefined()
+    expect(row(w, 'stg_off').find('[data-test="strategy-stop-btn"]').attributes('disabled')).toBeDefined()
+    expect(row(w, 'stg_off').find('[data-test="strategy-remove-btn"]').attributes('disabled')).toBeDefined()
+    const submitting = row(w, 'stg_off').find('[data-test="strategy-action-feedback"]')
+    expect(submitting.attributes('role')).toBe('status')
+    expect(submitting.text()).toBe('正在提交启动请求…')
+
+    resolveStart({ ok: true })
+    await flushPromises()
+    const submitted = row(w, 'stg_off').find('[data-test="strategy-action-feedback"]')
+    expect(submitted.attributes('role')).toBe('status')
+    expect(submitted.text()).toBe('已提交，等待启动生效')
+    // HTTP 200 只表示已写通道：不得显示已生效
+    expect(row(w, 'stg_off').text()).not.toContain('策略已启动')
+    expect(row(w, 'stg_off').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeDefined()
+
+    // process_config enabled=true + process_status Starting → 生效信号
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_off: configFor('stg_off', { enabled: true }) })
+    await nextTick()
+    expect(row(w, 'stg_off').find('[data-test="strategy-action-feedback"]').text()).toBe('已提交，等待启动生效')
+    process.applyProcessStatus({ name: 'stg_off', state: 'Starting', pid: 0 })
+    await nextTick()
+    expect(row(w, 'stg_off').find('[data-test="strategy-action-feedback"]').text()).toBe('策略已启动')
+    expect(row(w, 'stg_off').find('[data-test="strategy-state"]').text()).toBe('启动中（等待行情源）')
+    expect(row(w, 'stg_off').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeDefined()
+    w.unmount()
+  })
+
+  it('停止：调用 API 并等待 process_config enabled=false；期间并发动作被禁用，生效后显示已停止', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_on', { enabled: true, state: 'Running', pid: 42 }),
+    ])
+    vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    const stopBtn = row(w, 'stg_on').find('[data-test="strategy-stop-btn"]')
+    expect(stopBtn.attributes('disabled')).toBeUndefined()
+
+    await stopBtn.trigger('click')
+    await flushPromises()
+    expect(strategiesApi.stop).toHaveBeenCalledWith('stg_on')
+    expect(row(w, 'stg_on').find('[data-test="strategy-action-feedback"]').text()).toBe('已提交，等待停止生效')
+    expect(row(w, 'stg_on').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeDefined()
+    expect(row(w, 'stg_on').find('[data-test="strategy-stop-btn"]').attributes('disabled')).toBeDefined()
+
+    const process = useProcessStore()
+    process.applyProcessConfig({ stg_on: configFor('stg_on', { enabled: false }) })
+    process.applyProcessStatus({ name: 'stg_on', state: 'Stopping', pid: 42 })
+    await nextTick()
+    expect(row(w, 'stg_on').find('[data-test="strategy-action-feedback"]').text()).toBe('策略已停止')
+    expect(row(w, 'stg_on').find('[data-test="strategy-state"]').text()).toBe('停止中')
+    w.unmount()
+  })
+
+  it('动作失败：role="alert" 展示可读错误（403 admin_required / 503），解除禁用且不显示已生效', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_off', { enabled: false, state: 'Stopped', pid: 0 }),
+    ])
+    vi.mocked(strategiesApi.start)
+      .mockRejectedValueOnce(new ApiError(403, { error: 'admin required', code: 'admin_required' }))
+      .mockRejectedValueOnce(new ApiError(503, { error: 'shm writer not available' }))
+    const w = await mountView(true)
+
+    await row(w, 'stg_off').find('[data-test="strategy-start-btn"]').trigger('click')
+    await flushPromises()
+    let err = row(w, 'stg_off').find('[data-test="strategy-action-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe('仅管理员可执行该操作')
+    expect(err.text()).not.toContain('admin_required')
+    expect(row(w, 'stg_off').text()).not.toContain('策略已启动')
+    expect(row(w, 'stg_off').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeUndefined()
+
+    await row(w, 'stg_off').find('[data-test="strategy-start-btn"]').trigger('click')
+    await flushPromises()
+    err = row(w, 'stg_off').find('[data-test="strategy-action-error"]')
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe('请求未到达主进程，请重试')
+    w.unmount()
+  })
+
+  it('等待生效超时：清 pending 并展示 role="alert" 可见提示，动作可重试', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(strategiesApi.list).mockResolvedValue([
+        makeItem('stg_off', { enabled: false, state: 'Stopped', pid: 0 }),
+      ])
+      vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+      const w = await mountView(true)
+      await row(w, 'stg_off').find('[data-test="strategy-start-btn"]').trigger('click')
+      await flushPromises()
+      expect(row(w, 'stg_off').find('[data-test="strategy-action-feedback"]').text()).toBe('已提交，等待启动生效')
+
+      await vi.advanceTimersByTimeAsync(STRATEGY_ACTION_TIMEOUT_MS)
+      await nextTick()
+
+      const err = row(w, 'stg_off').find('[data-test="strategy-action-error"]')
+      expect(err.exists()).toBe(true)
+      expect(err.attributes('role')).toBe('alert')
+      expect(err.text()).toBe(STRATEGY_START_TIMEOUT_TEXT)
+      expect(err.text()).toContain('超时')
+      expect(row(w, 'stg_off').find('[data-test="strategy-start-btn"]').attributes('disabled')).toBeUndefined()
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('移除：先弹 Modal 二次确认并写明影响范围；取消不发请求；确认后调用 DELETE，条目从镜像消失为完成信号', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_rem', { enabled: true, state: 'Running', pid: 9 }),
+    ])
+    vi.mocked(strategiesApi.remove).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+
+    await row(w, 'stg_rem').find('[data-test="strategy-remove-btn"]').trigger('click')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+    const confirmText = w.find('[data-test="strategy-remove-confirm-text"]').text()
+    expect(confirmText).toContain('stg_rem')
+    expect(confirmText).toContain('停止运行中的进程并只删除配置条目，不删除磁盘文件')
+    expect(strategiesApi.remove).not.toHaveBeenCalled()
+
+    // 取消：关闭确认框，不发 DELETE
+    await w.find('[data-test="remove-cancel-btn"]').trigger('click')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    expect(strategiesApi.remove).not.toHaveBeenCalled()
+
+    // 再次打开并确认
+    await row(w, 'stg_rem').find('[data-test="strategy-remove-btn"]').trigger('click')
+    await nextTick()
+    await w.find('[data-test="remove-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.remove).toHaveBeenCalledWith('stg_rem')
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    expect(row(w, 'stg_rem').find('[data-test="strategy-action-feedback"]').text()).toBe('已提交，等待移除完成')
+
+    // process_config 条目消失（状态权威信号）→ 行消失且 store 反馈生效
+    useProcessStore().applyProcessConfig({})
+    await nextTick()
+    expect(w.find('[data-strategy-name="stg_rem"]').exists()).toBe(false)
+    expect(useStrategiesStore().actionFeedback['stg_rem']).toEqual({
+      phase: 'effective', action: 'remove', message: '策略已移除',
+    })
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 动作失败事件立即清 pending 并展示 role="alert"（#1007，webui-ws §5 第 1 条）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('StartFailed / StopFailed / RemoveFailed 立即清 pending 并展示可读失败反馈（不当作生效）', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_start', { enabled: false, state: 'Stopped', pid: 0 }),
+      makeItem('stg_stop', { enabled: true, state: 'Running', pid: 11 }),
+      makeItem('stg_rem', { enabled: true, state: 'Running', pid: 12 }),
+    ])
+    vi.mocked(strategiesApi.start).mockResolvedValue({ ok: true })
+    vi.mocked(strategiesApi.stop).mockResolvedValue({ ok: true })
+    vi.mocked(strategiesApi.remove).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    const process = useProcessStore()
+    const store = useStrategiesStore()
+
+    // StartFailed：立即清 pending + 失败反馈，不显示已启动
+    await row(w, 'stg_start').find('[data-test="strategy-start-btn"]').trigger('click')
+    await flushPromises()
+    expect(row(w, 'stg_start').find('[data-test="strategy-action-feedback"]').text())
+      .toBe('已提交，等待启动生效')
+    process.applyProcessStatus({
+      name: 'stg_start', state: 'Crashed', pid: 0, event: 'StartFailed', message: 'spawn failed',
+    })
+    await nextTick()
+    let err = row(w, 'stg_start').find('[data-test="strategy-action-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe(STRATEGY_START_FAILED_TEXT)
+    expect(err.text()).not.toContain('spawn failed')
+    expect(row(w, 'stg_start').text()).not.toContain('策略已启动')
+    expect(store.pendingActions['stg_start']).toBeUndefined()
+    expect(row(w, 'stg_start').find('[data-test="strategy-start-btn"]').attributes('disabled'))
+      .toBeUndefined()
+
+    // StopFailed：立即清 pending + 失败反馈，不显示已停止
+    await row(w, 'stg_stop').find('[data-test="strategy-stop-btn"]').trigger('click')
+    await flushPromises()
+    expect(row(w, 'stg_stop').find('[data-test="strategy-action-feedback"]').text())
+      .toBe('已提交，等待停止生效')
+    process.applyProcessStatus({
+      name: 'stg_stop', state: 'Running', pid: 11, event: 'StopFailed', message: 'stop failed',
+    })
+    await nextTick()
+    err = row(w, 'stg_stop').find('[data-test="strategy-action-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe(STRATEGY_STOP_FAILED_TEXT)
+    expect(row(w, 'stg_stop').text()).not.toContain('策略已停止')
+    expect(store.pendingActions['stg_stop']).toBeUndefined()
+
+    // RemoveFailed：立即清 pending + 失败反馈；条目仍在，不当移除成功
+    await row(w, 'stg_rem').find('[data-test="strategy-remove-btn"]').trigger('click')
+    await nextTick()
+    await w.find('[data-test="remove-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(row(w, 'stg_rem').find('[data-test="strategy-action-feedback"]').text())
+      .toBe('已提交，等待移除完成')
+    process.applyProcessStatus({
+      name: 'stg_rem', state: 'Running', pid: 12, event: 'RemoveFailed', message: 'remove failed',
+    })
+    await nextTick()
+    err = row(w, 'stg_rem').find('[data-test="strategy-action-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe(STRATEGY_REMOVE_FAILED_TEXT)
+    expect(w.find('[data-strategy-name="stg_rem"]').exists()).toBe(true)
+    expect(row(w, 'stg_rem').text()).not.toContain('策略已移除')
+    expect(store.pendingActions['stg_rem']).toBeUndefined()
+    expect(store.actionFeedback['stg_rem'].phase).toBe('failed')
     w.unmount()
   })
 })

@@ -72,6 +72,18 @@ public:
     /// 本方法不发 RTN。
     void register_process(const std::string& name, const nlohmann::json& full_config);
 
+    /// 策略条目的期望运行态（enabled）写入入口（Start/Stop 被受理时调用，契约 process
+    /// 「期望运行态（enabled）」）。
+    /// 流程：target 存在性检查 → 策略类别检查 → patch（可选）validate_process_config_patch
+    ///       → 合并 → 策略业务校验（注入回调）→ merged["enabled"]=enabled
+    ///       → persist_fn → apply_fn → 更新镜像。
+    /// patch 为 nullopt 表示不带增量配置（仅写 enabled）。
+    /// 目标不存在 / 非策略条目 / 校验失败 / 回调失败：抛 std::runtime_error，
+    /// 内部镜像不变（强保证）。本方法不发 RTN，也不做 NOTIFY_UI——由调用者处理。
+    void set_strategy_enabled(const std::string& target,
+                              bool enabled,
+                              const std::optional<nlohmann::json>& patch = std::nullopt);
+
     /// 删除进程条目（Remove 流程用）：persist_fn(name, null) + apply_fn(name, null) + 镜像删除。
     /// 目标不存在：抛 std::runtime_error（调用方按 RemoveFailed 处理）。
     /// 本方法不发 RTN。

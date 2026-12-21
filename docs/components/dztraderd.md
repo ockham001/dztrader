@@ -8,21 +8,21 @@
 
 ### 启动顺序
 
-- 三趟启动：**第一趟全部行情进程**（同时创建各行情通道元数据，并为每个 md 挂 ready watchdog），**第二趟其余非策略子进程**（交易网关、内部进程、dzweb 等，立即启动，不等待 md ready），**第三趟同步有界等待被策略引用的 md ready**，逐源启动绑定策略（spawn 前预注册读者 `stg.<name>` 并注入 `DZTRADER_MD_SOURCE`）。
-- 等待超时（`master.md_ready_timeout_sec`，默认 5s）后仍未 ready 的源，其绑定策略**不 spawn**，进入 **pending**（状态 `Starting` + message "waiting for md source <name>"），等待晚到 `NOTIFY_MD_STARTED` 补启动。
+- 三趟启动：**第一趟全部行情进程**（同时创建各行情通道元数据，并为每个 md 挂 ready watchdog），**第二趟其余非策略子进程**（交易网关、内部进程、dzweb 等，立即启动，不等待 md ready），**第三趟同步有界等待被策略引用的 md ready**，逐源启动绑定策略（spawn 前预注册读者 `stg.<name>` 并注入 `DZTRADER_MD_SOURCE`）。策略条目只在期望运行态 `enabled=true` 时启动；`enabled=false` 的策略跳过启动（不进入 pending），仍推 `Stopped` 或由 `QUERY_FULL_SNAPSHOT` 快照覆盖其状态。
+- 等待超时（`master.md_ready_timeout_sec`，默认 5s）后仍未 ready 的源，其绑定（且 `enabled=true`）的策略**不 spawn**，进入 **pending**（状态 `Starting` + message "waiting for md source <name>"），等待晚到 `NOTIFY_MD_STARTED` 补启动；pending 策略被 Stop 即从 pending 集合移除并推 `Stopped`。
 - md 就绪等待期间：master 同步 drain event channel 处理 `NOTIFY_MD_STARTED`（`start_all` 在 `ioc.run()` 之前执行，不能依赖 asio 异步）。
-- 非策略子进程（交易网关、dzweb、内部进程）的拉起由配置决定；内部进程条目配置在 `dztraderd.json` 的 `internal` 段（map，形制同 `md`/`td`），与网关共用拉起、监护、崩溃退避重启与有序关闭语义，`dzsysmon` 是首个内部进程。策略进程的存在性由配置决定，**是否拉起由行情源就绪状态决定**，策略配置的 `md_source` 必填（校验非空、长度 ≤63、无路径/控制字符），源缺失时策略 pending 而非配置错误。
+- 非策略子进程（交易网关、dzweb、内部进程）的拉起由配置决定；内部进程条目配置在 `dztraderd.json` 的 `internal` 段（map，形制同 `md`/`td`），与网关共用拉起、监护、崩溃退避重启与有序关闭语义，`dzsysmon` 是首个内部进程。策略进程的存在性由配置决定，**是否拉起由期望运行态 `enabled` 与行情源就绪状态共同决定**（`Start` 受理置 `enabled=true` 并持久化、`Stop` 受理置 `enabled=false` 并持久化；详见《帧契约：process》「期望运行态（enabled）」），策略配置的 `md_source` 必填（校验非空、长度 ≤63、无路径/控制字符），源缺失时策略 pending 而非配置错误。
 - **md ready watchdog（契约 4.5）**：每次 spawn md 进程后启动就绪定时器，收到对应 `NOTIFY_MD_STARTED` 时取消；超时按"是否存在运行中绑定策略"区分——存在则判定该次 md 启动失败，terminate 并走 restart policy；不存在则不杀 md、策略保持 pending、记录 ERROR、等待晚到 STARTED。
 
 ### 崩溃检测与自动重启
 
 - **检测**：事件驱动——子进程退出回调触发，无轮询。
-- **重启**：全部子进程（含策略）统一按各自重启策略（启用开关、最大次数、退避间隔，按进程可配）自动重启；整体关闭期间抑制自动重启。
+- **重启**：全部子进程（含策略）统一按各自重启策略（启用开关、最大次数、退避间隔，按进程可配）自动重启；策略条目触发自动重启前还须检查 `enabled=true`，`enabled=false` 时取消/忽略挂起重启定时器；整体关闭期间抑制自动重启。`Crashed`（`message` 含退出码与重启信息）、正常退出（exit 0）与自动重启都不改变 `enabled`；等待退避重启期间 `RTN_PROCESS_STATUS` 的 `restart_pending=true`（仅此期间为 true，其余缺省/false）。
 - **清理时机**：检测到行情进程崩溃立即标记通道 `Stopped`（保留读者列表与元数据句柄，不关闭通道，策略 reader 保持打开）、代发 `NOTIFY_MD_STOPPED`、上报告警，随后再走重启，不做"保留现场等重启"。
 
 ### 停止与整体关闭
 
-- 单进程停止：主进程定向发送停止请求，等待退出，超时强制终止。
+- 单进程停止：主进程定向发送停止请求，等待退出，超时强制终止。对策略条目，`Stop` 被受理即置 `enabled=false` 并持久化、从等待行情源集合移除、取消挂起重启定时器（帧顺序与状态语义见《帧契约：process》「期望运行态（enabled）」）；运行中的进程进入 `Stopping` 后由退出推 `Stopped`/`Crashed`，等待重启的 `Crashed` 策略被 Stop 时取消定时器并保持 `Crashed`、`restart_pending=false`。
 - 整体关闭：**逆序停止**（依赖方先停、被依赖方后停）——策略 → 交易网关 → 行情进程 → 内部进程 → dzweb（UI 例外：最后关闭，可展示关闭进度）；逐批停止、等退出、超时强制终止后进入下一批。内部进程放在行情网关之后、UI 之前：监控进程要活到能记录其他进程的退出过程，但无需活过 UI。
 - 全部子进程退出（含强制终止收尾）后，主进程自身才退出。
 - 广播式全员关闭帧不采用，整体关闭一律走逆序编排。

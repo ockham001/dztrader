@@ -189,7 +189,8 @@ protected:
             shm::FrameView view(frame);
             // 跳过本测试自己注入的请求帧（reader 与请求 writer 同通道可见回环帧）
             if (view.type() == DZ_FRAME_REQUEST_STRATEGY_REGISTER ||
-                view.type() == DZ_FRAME_SET_PROCESS_CONFIG) {
+                view.type() == DZ_FRAME_SET_PROCESS_CONFIG ||
+                view.type() == DZ_FRAME_REQUEST_PROCESS_CONTROL) {
                 continue;
             }
             batch.order.push_back(view.type());
@@ -236,6 +237,18 @@ protected:
         auto writer = create_writer();
         platform::SetProcessConfigReq req{.target = target, .config = patch};
         EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_SET_PROCESS_CONFIG, req));
+        drain_events();
+        return drain_all(reader);
+    }
+
+    FrameBatch send_process_control(platform::ProcessAction action,
+                                    const std::string& target,
+                                    std::optional<nlohmann::json> config = std::nullopt) {
+        auto reader = create_reader();
+        auto writer = create_writer();
+        platform::ProcessControlReq req{
+            .action = action, .target = target, .config = std::move(config)};
+        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_REQUEST_PROCESS_CONTROL, req));
         drain_events();
         return drain_all(reader);
     }
@@ -824,6 +837,264 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
         EXPECT_FALSE(item.contains("display_name"));
     }
     EXPECT_TRUE(found);
+}
+
+// 策略 Start/Stop 期望运行态持久化与帧顺序：
+// 注册后 enabled=false；Start（md 未就绪 -> pending）[:,CONFIG, STATUS(Starting+StartSucceeded)]；
+// 已 enabled=true 再 Start 仍推 CONFIG + 状态帧；Stop -> CONFIG(enabled=false) +
+// Stopped+StopSucceeded， pending 清空；随后 md ready 不再 spawn、不再推 Running。
+TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
+    const auto reg_batch = send_register_json(native_registration("stg_life", 200));
+    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    const auto initial_disk = read_config_json();
+    ASSERT_TRUE(initial_disk.contains("strategy") && initial_disk["strategy"].is_array());
+    bool initial_found = false;
+    for (const auto& item : initial_disk["strategy"]) {
+        if (item.value("name", "") == "stg_life") {
+            initial_found = true;
+            EXPECT_EQ(item.value("enabled", true), false);
+        }
+    }
+    EXPECT_TRUE(initial_found);
+    ASSERT_NE(supervisor_->find_registry_entry("stg_life"), nullptr);
+    EXPECT_FALSE(supervisor_->find_registry_entry("stg_life")->enabled);
+    const auto* initial_mirror = shm_mgr_->process_config_store().find("stg_life");
+    ASSERT_NE(initial_mirror, nullptr);
+    EXPECT_EQ((*initial_mirror)["enabled"], false);
+
+    // Start（md 未就绪 -> pending）：帧序 [CONFIG, STATUS]，config enabled=true，
+    // status Starting+StartSucceeded
+    auto start_batch = send_process_control(platform::ProcessAction::Start, "stg_life");
+    ASSERT_EQ(start_batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    const auto& start_cfg = start_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back();
+    ASSERT_TRUE(start_cfg.contains("stg_life"));
+    EXPECT_EQ(start_cfg["stg_life"]["enabled"], true);
+    const auto& start_st = start_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    EXPECT_EQ(start_st["name"], "stg_life");
+    EXPECT_EQ(start_st["state"], "Starting");
+    EXPECT_EQ(start_st["event"], "StartSucceeded");
+    EXPECT_FALSE(start_st.contains("restart_pending"));
+    EXPECT_EQ(supervisor_->find_child("stg_life"), nullptr);
+    std::string pending_msg;
+    EXPECT_TRUE(supervisor_->is_pending_strategy("stg_life", pending_msg));
+    EXPECT_NE(pending_msg.find("dzmd_ctp"), std::string::npos);
+
+    auto disk_after_start = read_config_json();
+    bool disk_enabled = false;
+    for (const auto& item : disk_after_start["strategy"]) {
+        if (item.value("name", "") == "stg_life") {
+            disk_enabled = item.value("enabled", false);
+        }
+    }
+    EXPECT_TRUE(disk_enabled);
+    ASSERT_NE(supervisor_->find_registry_entry("stg_life"), nullptr);
+    EXPECT_TRUE(supervisor_->find_registry_entry("stg_life")->enabled);
+    const auto* mirror_after_start = shm_mgr_->process_config_store().find("stg_life");
+    ASSERT_NE(mirror_after_start, nullptr);
+    EXPECT_EQ((*mirror_after_start)["enabled"], true);
+
+    // 已 enabled=true 再 Start：仍按受理推 CONFIG + 状态帧（Starting+StartSucceeded）
+    auto again_batch = send_process_control(platform::ProcessAction::Start, "stg_life");
+    ASSERT_EQ(again_batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(again_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
+              true);
+    const auto& again_st = again_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    EXPECT_EQ(again_st["state"], "Starting");
+    EXPECT_EQ(again_st["event"], "StartSucceeded");
+
+    // Stop pending：CONFIG(enabled=false) + STATUS(Stopped+StopSucceeded)，pending 清空
+    auto stop_batch = send_process_control(platform::ProcessAction::Stop, "stg_life");
+    ASSERT_EQ(stop_batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(stop_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
+              false);
+    const auto& stop_st = stop_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    EXPECT_EQ(stop_st["name"], "stg_life");
+    EXPECT_EQ(stop_st["state"], "Stopped");
+    EXPECT_EQ(stop_st["event"], "StopSucceeded");
+    EXPECT_FALSE(stop_st.contains("restart_pending"));
+    EXPECT_FALSE(supervisor_->is_pending_strategy("stg_life", pending_msg));
+    EXPECT_EQ(supervisor_->find_child("stg_life"), nullptr);
+    auto disk_after_stop = read_config_json();
+    bool disk_disabled = false;
+    for (const auto& item : disk_after_stop["strategy"]) {
+        if (item.value("name", "") == "stg_life") {
+            disk_disabled = !item.value("enabled", true);
+        }
+    }
+    EXPECT_TRUE(disk_disabled);
+    EXPECT_FALSE(supervisor_->find_registry_entry("stg_life")->enabled);
+    const auto* mirror_after_stop = shm_mgr_->process_config_store().find("stg_life");
+    ASSERT_NE(mirror_after_stop, nullptr);
+    EXPECT_EQ((*mirror_after_stop)["enabled"], false);
+
+    // 随后触发 md ready（NOTIFY_MD_STARTED）：pending 已清，不再 spawn、不再推 Running
+    auto ready_reader = create_reader();
+    auto ready_writer = create_writer();
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    platform::write_ext_inst_raw(ready_writer, DZ_FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
+    ready_writer.notify_subscribers();
+    drain_events();
+    auto ready_batch = drain_all(ready_reader);
+    EXPECT_EQ(ready_batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), ready_batch.frames.end());
+    EXPECT_EQ(supervisor_->find_child("stg_life"), nullptr);
+}
+
+// Start 携带非法 config：配置与 enabled=true 一起失败（旧 CONFIG + StartFailed，不启动）
+TEST_F(StrategyRegister, StrategyStartInvalidConfigKeepsEnabledAndRepliesOldConfig) {
+    const auto reg_batch = send_register_json(native_registration("stg_cfg", 210));
+    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const auto* mirror_before_opt = shm_mgr_->process_config_store().find("stg_cfg");
+    ASSERT_NE(mirror_before_opt, nullptr);
+    const std::string mirror_before = mirror_before_opt->dump();
+
+    const std::vector<nlohmann::json> bad_patches = {
+        nlohmann::json{{"restart", nullptr}},
+        nlohmann::json{{"md_source", "dzmd_unknown"}},
+        nlohmann::json{{"enabled", true}},
+    };
+    for (const auto& patch : bad_patches) {
+        const auto batch = send_process_control(platform::ProcessAction::Start, "stg_cfg", patch);
+        const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        ASSERT_NE(cit, batch.frames.end()) << patch.dump();
+        ASSERT_TRUE(cit->second.back().contains("stg_cfg"));
+        EXPECT_EQ(cit->second.back()["stg_cfg"].dump(), mirror_before) << patch.dump();
+        EXPECT_EQ(cit->second.back()["stg_cfg"]["enabled"], false) << patch.dump();
+        const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        ASSERT_NE(sit, batch.frames.end()) << patch.dump();
+        const auto& st = sit->second.back();
+        EXPECT_EQ(st["name"], "stg_cfg") << patch.dump();
+        EXPECT_EQ(st["state"], "Crashed") << patch.dump();
+        EXPECT_EQ(st["event"], "StartFailed") << patch.dump();
+        ASSERT_NE(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end()) << patch.dump();
+        // 帧序：CONFIG 先于 STATUS
+        const auto cfg_pos =
+            std::find(batch.order.begin(), batch.order.end(), DZ_FRAME_RTN_PROCESS_CONFIG);
+        const auto st_pos =
+            std::find(batch.order.begin(), batch.order.end(), DZ_FRAME_RTN_PROCESS_STATUS);
+        ASSERT_NE(cfg_pos, batch.order.end());
+        ASSERT_NE(st_pos, batch.order.end());
+        EXPECT_LT(cfg_pos, st_pos) << patch.dump();
+        // enabled 不变、磁盘/镜像/registry 不变、未启动
+        EXPECT_EQ(read_file_bytes(cfg_path_), file_before) << patch.dump();
+        ASSERT_NE(supervisor_->find_registry_entry("stg_cfg"), nullptr);
+        EXPECT_FALSE(supervisor_->find_registry_entry("stg_cfg")->enabled) << patch.dump();
+        const auto* mirror_after = shm_mgr_->process_config_store().find("stg_cfg");
+        ASSERT_NE(mirror_after, nullptr);
+        EXPECT_EQ(mirror_after->dump(), mirror_before) << patch.dump();
+        EXPECT_EQ(supervisor_->find_child("stg_cfg"), nullptr) << patch.dump();
+        std::string msg;
+        EXPECT_FALSE(supervisor_->is_pending_strategy("stg_cfg", msg)) << patch.dump();
+    }
+}
+
+// Start 携带合法 config：配置与 enabled=true 一起生效（CONFIG 含 patch 后全量 + enabled=true）
+TEST_F(StrategyRegister, StrategyStartWithConfigAppliesConfigAndEnabledTogether) {
+    const auto reg_batch = send_register_json(native_registration("stg_cfg2", 220));
+    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    const auto batch = send_process_control(
+        platform::ProcessAction::Start, "stg_cfg2",
+        nlohmann::json{{"args", nlohmann::json::array({"--fast", "--verbose"})}});
+    ASSERT_EQ(batch.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    const auto& full = batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back().at("stg_cfg2");
+    EXPECT_EQ(full["args"], nlohmann::json::array({"--fast", "--verbose"}));
+    EXPECT_EQ(full["enabled"], true);
+    EXPECT_EQ(full["category"], "strategy");
+    EXPECT_EQ(full["md_source"], "dzmd_ctp");
+    const auto& st = batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    EXPECT_EQ(st["state"], "Starting");
+    EXPECT_EQ(st["event"], "StartSucceeded");
+    const auto* reg = supervisor_->find_registry_entry("stg_cfg2");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_TRUE(reg->enabled);
+    EXPECT_EQ(reg->args, (std::vector<std::string>({"--fast", "--verbose"})));
+    auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("name", "") != "stg_cfg2") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item["args"], nlohmann::json::array({"--fast", "--verbose"}));
+        EXPECT_EQ(item.value("enabled", false), true);
+    }
+    EXPECT_TRUE(found);
+
+    // 清理：Stop 清 pending
+    const auto stop = send_process_control(platform::ProcessAction::Stop, "stg_cfg2");
+    ASSERT_EQ(stop.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(stop.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_cfg2"]["enabled"], false);
+}
+
+// Stop 目标不存在 -> StopFailed（不改 enabled、不推 CONFIG）；
+// Stop 持久化失败 -> 旧 CONFIG + StopFailed，enabled/pending/磁盘不变
+TEST_F(StrategyRegister, StrategyStopFailureKeepsEnabledAndRepliesFailed) {
+    const auto reg_batch = send_register_json(native_registration("stg_stop", 230));
+    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+
+    // 未注册目标 Stop：StopFailed + NOTIFY_UI，无 CONFIG 帧
+    {
+        const auto batch = send_process_control(platform::ProcessAction::Stop, "no_such_stg");
+        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+        const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        ASSERT_NE(sit, batch.frames.end());
+        const auto& st = sit->second.back();
+        EXPECT_EQ(st["name"], "no_such_stg");
+        EXPECT_EQ(st["event"], "StopFailed");
+        ASSERT_NE(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end());
+        EXPECT_EQ(batch.frames.at(DZ_FRAME_NOTIFY_UI).back()["level"], "error");
+    }
+
+    // 先合法 Start -> enabled=true 且进入 pending
+    const auto start = send_process_control(platform::ProcessAction::Start, "stg_stop");
+    ASSERT_EQ(start.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(start.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"], true);
+    ASSERT_NE(supervisor_->find_registry_entry("stg_stop"), nullptr);
+    EXPECT_TRUE(supervisor_->find_registry_entry("stg_stop")->enabled);
+    std::string pending_msg;
+    ASSERT_TRUE(supervisor_->is_pending_strategy("stg_stop", pending_msg));
+
+    // 阻塞持久化（dztraderd.json.tmp 变目录）-> Stop 被拒：旧 CONFIG + StopFailed
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const auto blocker = std::filesystem::path(cfg_path_.string() + ".tmp");
+    std::filesystem::create_directories(blocker);
+    const auto failed = send_process_control(platform::ProcessAction::Stop, "stg_stop");
+    const auto cit = failed.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, failed.frames.end());
+    EXPECT_EQ(cit->second.back()["stg_stop"]["enabled"], true);  // 旧值
+    const auto sit = failed.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_NE(sit, failed.frames.end());
+    const auto& st = sit->second.back();
+    EXPECT_EQ(st["name"], "stg_stop");
+    EXPECT_EQ(st["event"], "StopFailed");
+    ASSERT_NE(failed.frames.find(DZ_FRAME_NOTIFY_UI), failed.frames.end());
+    EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+    ASSERT_NE(supervisor_->find_registry_entry("stg_stop"), nullptr);
+    EXPECT_TRUE(supervisor_->find_registry_entry("stg_stop")->enabled);
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_stop");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ((*mirror)["enabled"], true);
+    EXPECT_TRUE(supervisor_->is_pending_strategy("stg_stop", pending_msg));
+    EXPECT_EQ(supervisor_->find_child("stg_stop"), nullptr);
+
+    // 移除阻塞后重试 Stop 成功：CONFIG(enabled=false) + Stopped+StopSucceeded
+    std::filesystem::remove_all(blocker);
+    const auto ok = send_process_control(platform::ProcessAction::Stop, "stg_stop");
+    ASSERT_EQ(ok.order,
+              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(ok.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"], false);
+    const auto& ok_st = ok.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    EXPECT_EQ(ok_st["state"], "Stopped");
+    EXPECT_EQ(ok_st["event"], "StopSucceeded");
+    EXPECT_FALSE(supervisor_->is_pending_strategy("stg_stop", pending_msg));
+    EXPECT_FALSE(supervisor_->find_registry_entry("stg_stop")->enabled);
 }
 
 }  // namespace

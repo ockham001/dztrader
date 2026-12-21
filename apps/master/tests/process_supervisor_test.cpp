@@ -12,9 +12,12 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
 #include <dztrader/log/log.h>
+#include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/process.h>
+#include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
+#include <dztrader/shm/writer.h>
 
 #include <gtest/gtest.h>
 #include <boost/asio/io_context.hpp>
@@ -88,6 +91,7 @@ protected:
                                                             : worker_exe_.parent_path();
         entry.restart = default_restart_policy(Category::Strategy);
         entry.restart.enabled = false;  // 测试场景禁用重启
+        entry.enabled = true;           // 默认期望运行态：可被 start_all / start_process 拉起
         return entry;
     }
 
@@ -123,6 +127,7 @@ protected:
         DzFrameType type{};
         std::string target;  ///< SHUTDOWN 的 instance_id; RTN 的 payload.name
         platform::ProcessStatus status{};
+        nlohmann::json payload{};  ///< RTN_PROCESS_CONFIG 的全量配置 map
     };
 
     shm::Reader make_event_reader(const std::string& reader_name) {
@@ -167,9 +172,80 @@ protected:
                                    .get<platform::ProcessStatus>();
                 frame.target = frame.status.name;
                 frames.push_back(std::move(frame));
+            } else if (view.type() == DZ_FRAME_RTN_PROCESS_CONFIG) {
+                if (view.ext_payload_size() == 0) {
+                    continue;
+                }
+                const auto* data = reinterpret_cast<const char*>(view.ext_payload());
+                ProcessFrame frame;
+                frame.type = view.type();
+                frame.payload = nlohmann::json::parse(data, data + view.ext_payload_size());
+                frames.push_back(std::move(frame));
             }
         }
         return frames;
+    }
+
+    shm::MultiWriter make_event_writer(const std::string& writer_name) {
+        auto meta =
+            shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
+        return shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)),
+                                        writer_name);
+    }
+
+    nlohmann::json read_config_json() const {
+        std::ifstream ifs(cfg_path_);
+        nlohmann::json j;
+        ifs >> j;
+        return j;
+    }
+
+    static bool disk_strategy_enabled(const nlohmann::json& cfg,
+                                      const std::string& name,
+                                      bool expected) {
+        if (!cfg.contains("strategy") || !cfg["strategy"].is_array()) {
+            return false;
+        }
+        for (const auto& item : cfg["strategy"]) {
+            if (item.value("name", std::string()) == name) {
+                return item.value("enabled", !expected) == expected;
+            }
+        }
+        return false;
+    }
+
+    /// 模拟 dzweb 写 REQUEST_PROCESS_CONTROL 帧 + notify。
+    static void send_process_control(shm::MultiWriter& w,
+                                     platform::ProcessAction action,
+                                     const std::string& target,
+                                     std::optional<nlohmann::json> config = std::nullopt) {
+        platform::ProcessControlReq req{
+            .action = action, .target = target, .config = std::move(config)};
+        platform::write_ext_json(w, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+        w.notify_subscribers();
+    }
+
+    static void send_query_full_snapshot(shm::MultiWriter& w) {
+        (void)w.write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0);
+        w.notify_subscribers();
+    }
+
+    static bool has_config_enabled(const std::vector<ProcessFrame>& frames,
+                                   const std::string& name,
+                                   bool enabled) {
+        return std::any_of(frames.begin(), frames.end(), [&](const ProcessFrame& frame) {
+            return frame.type == DZ_FRAME_RTN_PROCESS_CONFIG && frame.payload.contains(name) &&
+                   frame.payload[name].value("enabled", !enabled) == enabled;
+        });
+    }
+
+    static int frame_index(const std::vector<ProcessFrame>& frames, DzFrameType type) {
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (frames[i].type == type) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
     }
 
     static bool has_status(const std::vector<ProcessFrame>& frames,
@@ -504,6 +580,25 @@ TEST_F(ProcessSupervisorTest, MaxRestartAttemptsStopsRetryLoop) {
     EXPECT_TRUE(supervisor.children().empty());
     EXPECT_TRUE(has_status(observed, "stg_crash", ChildState::Crashed));
 
+    // 契约 RestartPolicy / RTN_PROCESS_STATUS：Crashed 的 message 含退出码与重启信息，
+    // restart_pending 仅等待重启期间为 true，达上限后为 false
+    std::vector<ProcessFrame> crashed_frames;
+    for (const auto& frame : observed) {
+        if (frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
+            frame.status.state == ChildState::Crashed) {
+            crashed_frames.push_back(frame);
+        }
+    }
+    ASSERT_EQ(crashed_frames.size(), 2u);
+    EXPECT_NE(crashed_frames[0].status.message.find("exit_code=7"), std::string::npos);
+    EXPECT_NE(crashed_frames[0].status.message.find("will restart (attempt 1/1)"),
+              std::string::npos);
+    EXPECT_TRUE(crashed_frames[0].status.restart_pending);
+    EXPECT_NE(crashed_frames[1].status.message.find("exit_code=7"), std::string::npos);
+    EXPECT_NE(crashed_frames[1].status.message.find("restart attempts exhausted (max=1)"),
+              std::string::npos);
+    EXPECT_FALSE(crashed_frames[1].status.restart_pending);
+
     orphan_guard_.cleanup();
 }
 
@@ -805,6 +900,7 @@ TEST_F(ProcessSupervisorTest, StrategyStartPendingWhenMdNotReady) {
     entry.restart = default_restart_policy(Category::Strategy);
     entry.restart.enabled = false;
     entry.md_source = "missing_md";
+    entry.enabled = true;
     registry_.register_strategy(entry);
 
     shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
@@ -834,6 +930,7 @@ TEST_F(ProcessSupervisorTest, OnMdChannelReadyStartsPendingStrategies) {
         entry.restart = default_restart_policy(Category::Strategy);
         entry.restart.enabled = false;
         entry.md_source = "dzmd_ctp";
+        entry.enabled = true;
         registry_.register_strategy(entry);
     }
 
@@ -881,6 +978,7 @@ TEST_F(ProcessSupervisorTest, StrategyReaderPreRegisteredOnMdChannel) {
     entry.restart = default_restart_policy(Category::Strategy);
     entry.restart.enabled = false;
     entry.md_source = "dzmd_ctp";
+    entry.enabled = true;
     registry_.register_strategy(entry);
 
     shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
@@ -907,6 +1005,500 @@ TEST_F(ProcessSupervisorTest, StrategyReaderPreRegisteredOnMdChannel) {
     supervisor.shutdown();
     (void)wait_for_io(std::chrono::milliseconds(15000),
                       [&] { return supervisor.children().empty(); });
+    orphan_guard_.cleanup();
+}
+
+// ── enabled 生命周期 / restart_pending / 快照一致性（#1007，契约 process）──
+
+// start_all 只拉起 enabled=true 的策略；被跳过的策略推 Stopped，快照也覆盖其状态
+TEST_F(ProcessSupervisorTest, StartAllSkipsDisabledStrategiesAndSnapshotCoversStatus) {
+    auto entry = make_strategy_entry("stg_off", {"longrun", "60"});
+    entry.md_source = "dzmd_ctp";
+    entry.enabled = false;
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    orphan_guard_.startup();
+    auto reader = make_event_reader("stg_off_probe");
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto writer = make_event_writer("stg_off_writer");
+
+    supervisor.start_all();
+    EXPECT_TRUE(supervisor.children().empty());
+    auto frames = drain_process_frames(reader);
+    const bool saw_stopped = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
+               f.status.state == ChildState::Stopped && !f.status.event.has_value();
+    });
+    EXPECT_TRUE(saw_stopped) << "disabled strategy must be reported Stopped on start_all";
+
+    // 全量快照也须覆盖：config enabled=false + Stopped（event 缺失）
+    send_query_full_snapshot(writer);
+    shm_mgr_->drain_event_channel();
+    auto snap = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(snap, "stg_off", false));
+    const bool snap_stopped = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
+               f.status.state == ChildState::Stopped && !f.status.event.has_value();
+    });
+    EXPECT_TRUE(snap_stopped);
+
+    orphan_guard_.cleanup();
+}
+
+// Start/Stop 运行中策略：enabled 持久化 + 帧序（先 CONFIG 后 STATUS）+ 禁用后不自动重启
+TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrder) {
+    auto entry = make_strategy_entry("stg_life", {"longrun", "60"});
+    entry.md_source = "dzmd_ctp";
+    entry.enabled = false;  // 初始 disabled；Start 受理后置 true
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("stg_life_probe");
+    auto writer = make_event_writer("stg_life_writer");
+
+    // 第一次 Start：CONFIG(enabled=true) 先于 STATUS(Running + StartSucceeded)
+    send_process_control(writer, platform::ProcessAction::Start, "stg_life");
+    shm_mgr_->drain_event_channel();
+    auto start_frames = drain_process_frames(reader);
+    ASSERT_FALSE(start_frames.empty());
+    EXPECT_EQ(start_frames.front().type, DZ_FRAME_RTN_PROCESS_CONFIG);
+    EXPECT_TRUE(has_config_enabled(start_frames, "stg_life", true));
+    const int start_cfg_idx = frame_index(start_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
+    const int start_st_idx = frame_index(start_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_GE(start_cfg_idx, 0);
+    ASSERT_GE(start_st_idx, 0);
+    EXPECT_LT(start_cfg_idx, start_st_idx);
+    ASSERT_FALSE(supervisor.children().empty());
+    const int pid = static_cast<int>(supervisor.children()[0]->pid());
+    auto last_status = [](const std::vector<ProcessFrame>& frames, const std::string& name) {
+        const ProcessFrame* last = nullptr;
+        for (const auto& f : frames) {
+            if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == name) {
+                last = &f;
+            }
+        }
+        return last;
+    };
+    const auto* st = last_status(start_frames, "stg_life");
+    ASSERT_NE(st, nullptr);
+    EXPECT_EQ(st->status.state, ChildState::Running);
+    EXPECT_EQ(st->status.event, platform::ProcessEvent::StartSucceeded);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "stg_life", true));
+    ASSERT_NE(supervisor.find_registry_entry("stg_life"), nullptr);
+    EXPECT_TRUE(supervisor.find_registry_entry("stg_life")->enabled);
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_life");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ((*mirror)["enabled"], true);
+
+    // 已 enabled=true 且 Running 时再次 Start：仍按受理推 CONFIG + 状态帧（幂等 StartSucceeded）
+    send_process_control(writer, platform::ProcessAction::Start, "stg_life");
+    shm_mgr_->drain_event_channel();
+    auto again_frames = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(again_frames, "stg_life", true));
+    EXPECT_LT(frame_index(again_frames, DZ_FRAME_RTN_PROCESS_CONFIG),
+              frame_index(again_frames, DZ_FRAME_RTN_PROCESS_STATUS));
+    const auto* st2 = last_status(again_frames, "stg_life");
+    ASSERT_NE(st2, nullptr);
+    EXPECT_EQ(st2->status.state, ChildState::Running);
+    EXPECT_EQ(st2->status.event, platform::ProcessEvent::StartSucceeded);
+    EXPECT_EQ(supervisor.children().size(), 1u);
+    EXPECT_EQ(static_cast<int>(supervisor.children()[0]->pid()), pid);
+
+    // Stop：CONFIG(enabled=false) 先于 STATUS(Stopping + StopSucceeded)
+    send_process_control(writer, platform::ProcessAction::Stop, "stg_life");
+    shm_mgr_->drain_event_channel();
+    auto stop_frames = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(stop_frames, "stg_life", false));
+    const int stop_cfg_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
+    const int stop_st_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_GE(stop_cfg_idx, 0);
+    ASSERT_GE(stop_st_idx, 0);
+    EXPECT_LT(stop_cfg_idx, stop_st_idx);
+    const auto* st3 = last_status(stop_frames, "stg_life");
+    ASSERT_NE(st3, nullptr);
+    EXPECT_EQ(st3->status.state, ChildState::Stopping);
+    EXPECT_EQ(st3->status.event, platform::ProcessEvent::StopSucceeded);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "stg_life", false));
+    ASSERT_NE(supervisor.find_registry_entry("stg_life"), nullptr);
+    EXPECT_FALSE(supervisor.find_registry_entry("stg_life")->enabled);
+
+    // worker 不读事件通道 -> 1s 超时强杀退出，Crashed 不重启（enabled=false 闸门）
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(10000),
+                            [&] { return supervisor.children().empty(); }));
+    auto after = drain_process_frames(reader);
+    const bool saw_disabled_crash =
+        std::any_of(after.begin(), after.end(), [](const ProcessFrame& f) {
+            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_life" &&
+                   f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+                   f.status.message.find("exit_code=") != std::string::npos &&
+                   f.status.message.find("strategy disabled") != std::string::npos;
+        });
+    EXPECT_TRUE(saw_disabled_crash) << "Stop then crash must not restart while enabled=false";
+    EXPECT_FALSE(supervisor.find_registry_entry("stg_life")->enabled);
+
+    orphan_guard_.cleanup();
+}
+
+// 崩溃等待重启：Crashed + restart_pending=true；等待期间 Stop 取消定时器、保持 Crashed、
+// enabled=false、restart_pending=false，驱动超过退避仍无第二次 spawn；快照一致
+TEST_F(ProcessSupervisorTest, CrashRestartPendingAndStopCancelsPendingRestart) {
+    const auto marker = tmp_dir_ / "stop_pending_crash.marker";
+    auto entry = make_restart_entry("stg_crash", {"crash_once", marker.string(), "7"},
+                                    /*max_attempts=*/3, /*backoff_sec=*/3);
+    entry.md_source = "dzmd_ctp";
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("crash_stop_probe");
+    auto writer = make_event_writer("crash_stop_writer");
+
+    supervisor.start_all();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
+                            [&] { return supervisor.children().empty(); }));
+    auto crash_frames = drain_process_frames(reader);
+    const bool saw_will_restart =
+        std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
+            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+                   f.status.state == ChildState::Crashed && f.status.restart_pending &&
+                   f.status.message.find("exit_code=7") != std::string::npos &&
+                   f.status.message.find("will restart (attempt 1/3)") != std::string::npos;
+        });
+    EXPECT_TRUE(saw_will_restart);
+
+    // 等待重启期间快照：Crashed + restart_pending=true（仅挂起定时器期间）
+    send_query_full_snapshot(writer);
+    shm_mgr_->drain_event_channel();
+    auto snap = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(snap, "stg_crash", true));
+    const bool snap_waiting = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+               f.status.state == ChildState::Crashed && f.status.restart_pending &&
+               f.status.message.find("will restart") != std::string::npos &&
+               !f.status.event.has_value();
+    });
+    EXPECT_TRUE(snap_waiting);
+
+    // 等待期间 Stop：先 CONFIG(enabled=false) 再 STATUS(Crashed + StopSucceeded)
+    send_process_control(writer, platform::ProcessAction::Stop, "stg_crash");
+    shm_mgr_->drain_event_channel();
+    auto stop_frames = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(stop_frames, "stg_crash", false));
+    const int cfg_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
+    const int st_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_GE(cfg_idx, 0);
+    ASSERT_GE(st_idx, 0);
+    EXPECT_LT(cfg_idx, st_idx);
+    const ProcessFrame* stop_st = nullptr;
+    for (const auto& f : stop_frames) {
+        if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash") {
+            stop_st = &f;
+        }
+    }
+    ASSERT_NE(stop_st, nullptr);
+    EXPECT_EQ(stop_st->status.state, ChildState::Crashed);
+    EXPECT_EQ(stop_st->status.event, platform::ProcessEvent::StopSucceeded);
+    EXPECT_FALSE(stop_st->status.restart_pending);
+    EXPECT_NE(stop_st->status.message.find("exit_code=7"), std::string::npos);
+    EXPECT_NE(stop_st->status.message.find("restart cancelled"), std::string::npos);
+    EXPECT_EQ(stop_st->status.message.find("will restart"), std::string::npos);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "stg_crash", false));
+    ASSERT_NE(supervisor.find_registry_entry("stg_crash"), nullptr);
+    EXPECT_FALSE(supervisor.find_registry_entry("stg_crash")->enabled);
+
+    // 驱动超过退避（3s）：无第二次 spawn、无 Running
+    ioc_.restart();
+    ioc_.run_for(std::chrono::seconds(5));
+    EXPECT_TRUE(supervisor.children().empty());
+    auto after = drain_process_frames(reader);
+    EXPECT_FALSE(has_status(after, "stg_crash", ChildState::Running));
+
+    // Stop 后快照：Crashed、restart_pending=false、enabled=false
+    send_query_full_snapshot(writer);
+    shm_mgr_->drain_event_channel();
+    auto snap2 = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(snap2, "stg_crash", false));
+    const bool snap_after_stop = std::any_of(snap2.begin(), snap2.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+               f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+               f.status.message.find("restart cancelled") != std::string::npos;
+    });
+    EXPECT_TRUE(snap_after_stop);
+
+    orphan_guard_.cleanup();
+}
+
+// 自动重启成功不改 enabled：重启成功推 Running（restart_pending=false、event 缺失），
+// 不发配置帧、enabled 保持 true（磁盘/registry/mirror 一致）
+TEST_F(ProcessSupervisorTest, RestartSuccessKeepsEnabledTrue) {
+    const auto marker = tmp_dir_ / "restart_enabled.marker";
+    auto entry = make_restart_entry("stg_crash", {"crash_once", marker.string(), "7"},
+                                    /*max_attempts=*/2, /*backoff_sec=*/1);
+    entry.md_source = "dzmd_ctp";
+    entry.enabled = false;  // 初始 disabled；Start 受理后置 enabled=true 并持久化
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("restart_enabled_probe");
+    auto writer = make_event_writer("restart_enabled_writer");
+
+    send_process_control(writer, platform::ProcessAction::Start, "stg_crash");
+    shm_mgr_->drain_event_channel();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    const int first_pid = static_cast<int>(supervisor.children()[0]->pid());
+    ASSERT_NE(first_pid, 0);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "stg_crash", true));
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
+                            [&] { return supervisor.children().empty(); }));
+    auto crash_frames = drain_process_frames(reader);
+    EXPECT_TRUE(std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+               f.status.state == ChildState::Crashed && f.status.restart_pending;
+    }));
+
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(4000), [&] {
+        auto child = supervisor.find_child("stg_crash");
+        return child && child->state() == ChildState::Running &&
+               static_cast<int>(child->pid()) != first_pid;
+    }));
+    auto restart_frames = drain_process_frames(reader);
+    const bool saw_running =
+        std::any_of(restart_frames.begin(), restart_frames.end(), [](const ProcessFrame& f) {
+            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+                   f.status.state == ChildState::Running && !f.status.restart_pending &&
+                   !f.status.event.has_value();
+        });
+    EXPECT_TRUE(saw_running);
+    EXPECT_FALSE(has_config_enabled(restart_frames, "stg_crash", false));
+    EXPECT_FALSE(has_config_enabled(restart_frames, "stg_crash", true));
+    ASSERT_NE(supervisor.find_registry_entry("stg_crash"), nullptr);
+    EXPECT_TRUE(supervisor.find_registry_entry("stg_crash")->enabled);
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_crash");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ((*mirror)["enabled"], true);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "stg_crash", true));
+
+    supervisor.shutdown();
+    EXPECT_TRUE(wait_for_io(std::chrono::milliseconds(15000),
+                            [&] { return supervisor.children().empty(); }));
+    orphan_guard_.cleanup();
+}
+
+// 正常退出（exit 0）不重启、不改 enabled；状态为 Stopped（event 缺失）
+TEST_F(ProcessSupervisorTest, NormalExitKeepsEnabledTrue) {
+    auto entry = make_strategy_entry("quick", {"quick", "1"});
+    entry.md_source = "dzmd_ctp";
+    entry.restart.enabled = true;
+    entry.restart.max_attempts = 2;
+    entry.restart.backoff_sec = 1;
+    entry.enabled = false;  // 初始 disabled；Start 受理后置 enabled=true 并持久化
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("normal_exit_enabled_probe");
+    auto writer = make_event_writer("normal_exit_enabled_writer");
+
+    send_process_control(writer, platform::ProcessAction::Start, "quick");
+    shm_mgr_->drain_event_channel();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "quick", true));
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(6000),
+                            [&] { return supervisor.children().empty(); }));
+    auto frames = drain_process_frames(reader);
+    const bool saw_stopped = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "quick" &&
+               f.status.state == ChildState::Stopped && !f.status.event.has_value();
+    });
+    EXPECT_TRUE(saw_stopped);
+    EXPECT_FALSE(has_status(frames, "quick", ChildState::Crashed));
+
+    // 越过退避窗口：不得重启
+    ioc_.restart();
+    ioc_.run_for(std::chrono::seconds(2));
+    EXPECT_TRUE(supervisor.children().empty());
+    auto after = drain_process_frames(reader);
+    EXPECT_EQ(std::count_if(after.begin(), after.end(),
+                            [](const ProcessFrame& f) {
+                                return f.type == DZ_FRAME_RTN_PROCESS_STATUS &&
+                                       f.status.name == "quick" &&
+                                       f.status.state == ChildState::Running;
+                            }),
+              0);
+    ASSERT_NE(supervisor.find_registry_entry("quick"), nullptr);
+    EXPECT_TRUE(supervisor.find_registry_entry("quick")->enabled);
+    const auto* mirror = shm_mgr_->process_config_store().find("quick");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ((*mirror)["enabled"], true);
+    EXPECT_TRUE(disk_strategy_enabled(read_config_json(), "quick", true));
+
+    orphan_guard_.cleanup();
+}
+
+// 运行中策略 enabled 被改 false 后崩溃：Crashed 含退出码与 strategy disabled，不自动重启
+TEST_F(ProcessSupervisorTest, CrashWithStrategyDisabledDoesNotRestart) {
+    const auto marker = tmp_dir_ / "disabled_crash.marker";
+    auto entry = make_restart_entry("stg_dis", {"crash_once", marker.string(), "7"},
+                                    /*max_attempts=*/3, /*backoff_sec=*/2);
+    entry.md_source = "dzmd_ctp";
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("disabled_crash_probe");
+
+    supervisor.start_all();
+    ASSERT_NE(supervisor.find_child("stg_dis"), nullptr);
+    // 退出回调尚未驱动前，用 update_entry_config 把运行中策略 enabled 改 false
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_dis");
+    ASSERT_NE(mirror, nullptr);
+    nlohmann::json full = *mirror;
+    full["enabled"] = false;
+    supervisor.update_entry_config("stg_dis", full);
+
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
+                            [&] { return supervisor.children().empty(); }));
+    auto frames = drain_process_frames(reader);
+    const bool saw_disabled_crash =
+        std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
+            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_dis" &&
+                   f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+                   f.status.message.find("exit_code=7") != std::string::npos &&
+                   f.status.message.find("strategy disabled") != std::string::npos &&
+                   f.status.message.find("will restart") == std::string::npos;
+        });
+    EXPECT_TRUE(saw_disabled_crash);
+
+    ioc_.restart();
+    ioc_.run_for(std::chrono::seconds(4));
+    EXPECT_TRUE(supervisor.children().empty());
+    auto after = drain_process_frames(reader);
+    EXPECT_FALSE(has_status(after, "stg_dis", ChildState::Running));
+
+    orphan_guard_.cleanup();
+}
+
+// 挂起重启定时器触发时再查 registry：失败前 enabled 改 false -> 忽略、清计数、不 spawn
+TEST_F(ProcessSupervisorTest, RestartTimerRechecksDisabledBeforeSpawn) {
+    const auto marker = tmp_dir_ / "timer_disabled.marker";
+    auto entry = make_restart_entry("stg_timer", {"crash_once", marker.string(), "7"},
+                                    /*max_attempts=*/3, /*backoff_sec=*/2);
+    entry.md_source = "dzmd_ctp";
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("timer_disabled_probe");
+    auto writer = make_event_writer("timer_disabled_writer");
+
+    supervisor.start_all();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
+                            [&] { return supervisor.children().empty(); }));
+    auto crash_frames = drain_process_frames(reader);
+    const bool saw_waiting =
+        std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
+            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+                   f.status.state == ChildState::Crashed && f.status.restart_pending;
+        });
+    ASSERT_TRUE(saw_waiting);
+
+    const auto* mirror = shm_mgr_->process_config_store().find("stg_timer");
+    ASSERT_NE(mirror, nullptr);
+    nlohmann::json full = *mirror;
+    full["enabled"] = false;
+    supervisor.update_entry_config("stg_timer", full);
+
+    // 驱动 io_context 越过 2s 退避：定时器触发时查 registry 发现 enabled=false -> 不 spawn
+    ioc_.restart();
+    ioc_.run_for(std::chrono::seconds(4));
+    EXPECT_TRUE(supervisor.children().empty());
+    auto after = drain_process_frames(reader);
+    EXPECT_FALSE(has_status(after, "stg_timer", ChildState::Running));
+    const bool saw_skipped = std::any_of(after.begin(), after.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+               f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+               f.status.message.find("strategy disabled") != std::string::npos;
+    });
+    EXPECT_TRUE(saw_skipped);
+
+    // 快照不再声称等待重启
+    send_query_full_snapshot(writer);
+    shm_mgr_->drain_event_channel();
+    auto snap = drain_process_frames(reader);
+    const bool snap_not_waiting = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+               f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+               f.status.message.find("strategy disabled") != std::string::npos;
+    });
+    EXPECT_TRUE(snap_not_waiting);
+
+    orphan_guard_.cleanup();
+}
+
+// spawn 失败（无 child 的 Crashed）在快照中报告 Crashed + message + restart_pending=false
+TEST_F(ProcessSupervisorTest, SpawnFailureSnapshotReportsCrashed) {
+    auto entry = make_strategy_entry("stg_bad", {"longrun", "60"});
+    entry.md_source = "dzmd_ctp";
+    entry.enabled = true;
+    entry.exe = tmp_dir_ / "no_such_worker";
+    entry.start_dir = tmp_dir_;
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_, 1);
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("spawn_fail_snap_probe");
+    auto writer = make_event_writer("spawn_fail_snap_writer");
+
+    supervisor.start_all();
+    EXPECT_TRUE(supervisor.children().empty());
+    (void)drain_process_frames(reader);
+
+    send_query_full_snapshot(writer);
+    shm_mgr_->drain_event_channel();
+    auto snap = drain_process_frames(reader);
+    EXPECT_TRUE(has_config_enabled(snap, "stg_bad", true));
+    const bool snap_spawn_failed = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
+        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_bad" &&
+               f.status.state == ChildState::Crashed && !f.status.restart_pending &&
+               f.status.message.find("spawn child failed") != std::string::npos &&
+               !f.status.event.has_value();
+    });
+    EXPECT_TRUE(snap_spawn_failed);
+
     orphan_guard_.cleanup();
 }
 

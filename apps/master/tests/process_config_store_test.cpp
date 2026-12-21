@@ -535,5 +535,164 @@ TEST_F(ProcessConfigStoreTest, SetProcessConfigStrategyInvokesInjectedBusinessVa
     EXPECT_EQ((*store_->find("alpha"))["md_source"], "dzmd_other");
 }
 
+// set_strategy_enabled：无 patch 仅写 enabled（persist/apply 收到全量新值，镜像同步），
+// 其它字段保持不变
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledWritesEnabledAndKeepsOtherFields) {
+    const nlohmann::json initial = make_strategy_cfg();
+    store_->load({{"alpha", initial}, {"dzmd_ctp", make_full_cfg("CTP行情")}});
+    EXPECT_NO_THROW(store_->set_strategy_enabled("alpha", true));
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    ASSERT_EQ(apply_calls_.size(), 1u);
+    EXPECT_EQ(persist_calls_[0].name, "alpha");
+    EXPECT_EQ(apply_calls_[0].name, "alpha");
+    nlohmann::json expected = initial;
+    expected["enabled"] = true;
+    EXPECT_EQ(persist_calls_[0].full.dump(), expected.dump());
+    EXPECT_EQ(apply_calls_[0].full.dump(), expected.dump());
+    const auto* mirror = store_->find("alpha");
+    ASSERT_NE(mirror, nullptr);
+    EXPECT_EQ(mirror->dump(), expected.dump());
+    EXPECT_EQ((*mirror)["enabled"], true);
+
+    // false 亦走同一路径与会话全量持久化
+    persist_calls_.clear();
+    apply_calls_.clear();
+    EXPECT_NO_THROW(store_->set_strategy_enabled("alpha", false));
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    EXPECT_EQ(persist_calls_[0].full["enabled"], false);
+    EXPECT_EQ((*store_->find("alpha"))["enabled"], false);
+    // 非策略条目未被触碰
+    EXPECT_EQ((*store_->find("dzmd_ctp"))["display_name"], "CTP行情");
+}
+
+// set_strategy_enabled 携带 patch：patch 与 enabled 一起合并/持久化/应用
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledWithPatchMergesAtomically) {
+    store_->load({{"alpha", make_strategy_cfg()}});
+    const nlohmann::json patch = {{"args", {"--fast"}}, {"md_source", "dzmd_other"}};
+    EXPECT_NO_THROW(store_->set_strategy_enabled("alpha", true, patch));
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    const auto& full = persist_calls_[0].full;
+    EXPECT_EQ(full["args"], nlohmann::json::array({"--fast"}));
+    EXPECT_EQ(full["md_source"], "dzmd_other");
+    EXPECT_EQ(full["enabled"], true);
+    EXPECT_EQ(full["category"], "strategy");
+    EXPECT_EQ(full["exe"], "/opt/strategies/alpha");
+    EXPECT_EQ(store_->find("alpha")->dump(), full.dump());
+}
+
+// set_strategy_enabled：目标不存在 / 非策略条目 -> 抛异常且无回调/镜像不变
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledRejectsUnknownAndNonStrategyTarget) {
+    const nlohmann::json strategy = make_strategy_cfg();
+    const nlohmann::json gateway = make_full_cfg("CTP行情");
+    store_->load({{"alpha", strategy}, {"dzmd_ctp", gateway}});
+    EXPECT_THROW(store_->set_strategy_enabled("not_exist", true), std::runtime_error);
+    EXPECT_THROW(store_->set_strategy_enabled("dzmd_ctp", true), std::runtime_error);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ(store_->find("alpha")->dump(), strategy.dump());
+    EXPECT_EQ(store_->find("dzmd_ctp")->dump(), gateway.dump());
+}
+
+// set_strategy_enabled：patch 校验失败 / enabled 出现在 patch（不可改字段）-> 无副作用
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledRejectsInvalidPatch) {
+    const nlohmann::json initial = make_strategy_cfg();
+    store_->load({{"alpha", initial}});
+    EXPECT_THROW(store_->set_strategy_enabled("alpha", true, nlohmann::json{{"restart", nullptr}}),
+                 std::runtime_error);
+    EXPECT_THROW(store_->set_strategy_enabled("alpha", true, nlohmann::json{{"enabled", true}}),
+                 std::runtime_error);
+    EXPECT_THROW(store_->set_strategy_enabled("alpha", true, nlohmann::json{{"exe", "/x"}}),
+                 std::runtime_error);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ(store_->find("alpha")->dump(), initial.dump());
+}
+
+// set_strategy_enabled：注入的业务校验失败 -> 抛异常、persist/apply 未调用、镜像不变
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledInvokesInjectedBusinessValidator) {
+    int calls = 0;
+    bool reject = true;
+    store_.reset();
+    store_.emplace(
+        *writer_,
+        [this](const std::string& name, const nlohmann::json& full) {
+            persist_calls_.push_back({name, full});
+        },
+        [this](const std::string& name, const nlohmann::json& full) {
+            apply_calls_.push_back({name, full});
+        },
+        [&calls, &reject](const nlohmann::json& merged,
+                          const nlohmann::json&) -> std::optional<std::string> {
+            ++calls;
+            if (reject) {
+                return "md source not registered: " + merged.value("md_source", std::string());
+            }
+            return std::nullopt;
+        });
+    const nlohmann::json strategy = make_strategy_cfg();
+    store_->load({{"alpha", strategy}});
+    EXPECT_THROW(
+        store_->set_strategy_enabled("alpha", true, nlohmann::json{{"md_source", "dzmd_bad"}}),
+        std::runtime_error);
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ(store_->find("alpha")->dump(), strategy.dump());
+
+    reject = false;
+    EXPECT_NO_THROW(
+        store_->set_strategy_enabled("alpha", true, nlohmann::json{{"md_source", "dzmd_ok"}}));
+    EXPECT_EQ(calls, 2);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    EXPECT_EQ(persist_calls_[0].full["md_source"], "dzmd_ok");
+    EXPECT_EQ(persist_calls_[0].full["enabled"], true);
+    // 无 patch 不触发业务校验（无 patch 字段可校验）
+    persist_calls_.clear();
+    EXPECT_NO_THROW(store_->set_strategy_enabled("alpha", false));
+    EXPECT_EQ(calls, 2);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    EXPECT_EQ(persist_calls_[0].full["enabled"], false);
+}
+
+// set_strategy_enabled：持久化失败 / apply 失败 -> 镜像不变（强保证）
+TEST_F(ProcessConfigStoreTest, SetStrategyEnabledCallbackFailureKeepsMirror) {
+    const nlohmann::json initial = make_strategy_cfg();
+    // persist 失败
+    store_.reset();
+    store_.emplace(
+        *writer_,
+        [this](const std::string& name, const nlohmann::json& full) {
+            persist_calls_.push_back({name, full});
+            throw std::runtime_error("disk full");
+        },
+        [this](const std::string& name, const nlohmann::json& full) {
+            apply_calls_.push_back({name, full});
+        });
+    store_->load({{"alpha", initial}});
+    EXPECT_THROW(store_->set_strategy_enabled("alpha", true), std::runtime_error);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ(store_->find("alpha")->dump(), initial.dump());
+
+    // apply 失败
+    persist_calls_.clear();
+    apply_calls_.clear();
+    store_.reset();
+    store_.emplace(
+        *writer_,
+        [this](const std::string& name, const nlohmann::json& full) {
+            persist_calls_.push_back({name, full});
+        },
+        [this](const std::string& name, const nlohmann::json& full) {
+            apply_calls_.push_back({name, full});
+            throw std::runtime_error("apply failed");
+        });
+    store_->load({{"alpha", initial}});
+    EXPECT_THROW(store_->set_strategy_enabled("alpha", true), std::runtime_error);
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    ASSERT_EQ(apply_calls_.size(), 1u);
+    EXPECT_EQ(store_->find("alpha")->dump(), initial.dump());
+}
+
 }  // namespace
 }  // namespace dztrader::master

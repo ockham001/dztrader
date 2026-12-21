@@ -390,9 +390,29 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             return;
         }
     }
-    // 2. 携带 config：先应用（等价 SET），帧顺序：先 DZ_FRAME_RTN_PROCESS_CONFIG 后
-    // DZ_FRAME_RTN_PROCESS_STATUS（契约 process）
-    if (req.config) {
+    const auto* registered_entry = supervisor_->find_registry_entry(req.target);
+    const bool is_strategy =
+        registered_entry != nullptr && registered_entry->category == Category::Strategy;
+    if (is_strategy) {
+        // 策略条目（契约 process「期望运行态（enabled）」）：Start 被受理 -> 配置 patch（若有）
+        // 与 enabled=true 一起持久化并应用（失败强保证不变、不启动）；随后推全量配置帧，
+        // 再推状态帧（帧顺序固定：先 RTN_PROCESS_CONFIG 后 RTN_PROCESS_STATUS）。
+        try {
+            process_config_store_->set_strategy_enabled(req.target, true, req.config);
+        } catch (const std::exception& e) {
+            const std::string err = std::format(
+                "start config apply failed | target={} error=\"{}\"", req.target, e.what());
+            SPDLOG_ERROR("{}", err);
+            notify_ui_.error(std::format("进程 {} 的配置未能应用，启动已取消", req.target));
+            process_config_store_->rtn_process_config();  // 回滚旧值（enabled 保持不变）
+            supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
+                                             platform::ProcessEvent::StartFailed);
+            return;  // 不启动（契约 process）
+        }
+        process_config_store_->rtn_process_config();  // 全量新值（enabled=true）
+    } else if (req.config) {
+        // 2. 携带 config：先应用（等价 SET），帧顺序：先 DZ_FRAME_RTN_PROCESS_CONFIG 后
+        // DZ_FRAME_RTN_PROCESS_STATUS（契约 process）
         try {
             process_config_store_->set_process_config(req.target, *req.config);
         } catch (const std::exception& e) {
@@ -469,12 +489,83 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
 }
 
 void ShmManager::handle_process_stop(const platform::ProcessControlReq& req) {
-    if (!supervisor_->find_registry_entry(req.target)) {
+    const auto* entry = supervisor_->find_registry_entry(req.target);
+    if (!entry) {
         const std::string err = std::format("target not registered | target={}", req.target);
         SPDLOG_WARN("{}", err);
         notify_ui_.error(std::format("未注册的进程 {} 无法停止", req.target));
         supervisor_->send_process_status(req.target, ChildState::Stopped, 0, err,
                                          platform::ProcessEvent::StopFailed);
+        return;
+    }
+    if (entry->category == Category::Strategy) {
+        // 策略条目（契约 process「期望运行态（enabled）」）：Stop 被受理 -> enabled=false
+        // 持久化并推配置帧（先于状态帧）；持久化失败 -> enabled 不变 + 旧配置帧 + StopFailed。
+        try {
+            process_config_store_->set_strategy_enabled(req.target, false);
+        } catch (const std::exception& e) {
+            const std::string err = std::format("stop config apply failed | target={} error=\"{}\"",
+                                                req.target, e.what());
+            SPDLOG_ERROR("{}", err);
+            notify_ui_.error(std::format("进程 {} 停止失败，请查看日志了解原因", req.target));
+            process_config_store_->rtn_process_config();  // 旧值（enabled 保持不变）
+            auto child = supervisor_->find_child(req.target);
+            ChildState state = ChildState::Stopped;
+            std::string msg = err;
+            int pid = 0;
+            bool restart_pending = false;
+            if (child) {
+                state = child->state();
+                msg = err;
+                pid = static_cast<int>(child->pid());
+            } else {
+                std::string pending_msg;
+                if (supervisor_->is_pending_strategy(req.target, pending_msg)) {
+                    state = ChildState::Starting;
+                    msg = pending_msg;
+                } else if (auto crash = supervisor_->crash_state(req.target)) {
+                    state = ChildState::Crashed;
+                    msg = crash->message;
+                    restart_pending = crash->restart_pending;
+                }
+            }
+            supervisor_->send_process_status(req.target, state, pid, msg,
+                                             platform::ProcessEvent::StopFailed, restart_pending);
+            return;
+        }
+        process_config_store_->rtn_process_config();  // 全量新值（enabled=false）
+        supervisor_->remove_pending_strategy(req.target);
+        auto child = supervisor_->find_child(req.target);
+        if (!child) {
+            // 无 child：清 pending（等待行情源）与挂起重启定时器/崩溃记录
+            auto crash = supervisor_->cancel_pending_restart_for_stop(req.target);
+            if (crash) {
+                // 等待重启的 Crashed：取消定时器、restart_pending=false、状态保持 Crashed
+                supervisor_->send_process_status(req.target, ChildState::Crashed, 0, crash->message,
+                                                 platform::ProcessEvent::StopSucceeded, false);
+            } else {
+                // pending（等待行情源）或已 Stopped：移除 pending 后推 Stopped
+                supervisor_->send_process_status(req.target, ChildState::Stopped, 0, "",
+                                                 platform::ProcessEvent::StopSucceeded);
+            }
+            return;
+        }
+        try {
+            // 成功受理的 Stop 同时取消挂起重启（若有）与计数
+            supervisor_->cancel_pending_restart(req.target);
+            supervisor_->stop_process(req.target);
+            auto after = supervisor_->find_child(req.target);
+            supervisor_->send_process_status(req.target, ChildState::Stopping,
+                                             after ? static_cast<int>(after->pid()) : 0, "",
+                                             platform::ProcessEvent::StopSucceeded);
+        } catch (const std::exception& e) {
+            const std::string err =
+                std::format("stop failed | target={} error=\"{}\"", req.target, e.what());
+            SPDLOG_ERROR("{}", err);
+            notify_ui_.error(std::format("进程 {} 停止失败，请查看日志了解原因", req.target));
+            supervisor_->send_process_status(req.target, ChildState::Stopping, 0, err,
+                                             platform::ProcessEvent::StopFailed);
+        }
         return;
     }
     // 幂等：无 child（未运行）→ 直接成功（契约 process）
@@ -533,6 +624,9 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
         return;
     }
     process_config_store_->rtn_process_config();
+    // 清除策略 pending 与挂起重启定时器/崩溃记录，避免移除后遗留定时器把已移除进程复活
+    supervisor_->remove_pending_strategy(req.target);
+    supervisor_->cancel_pending_restart(req.target);
     // 停止/兜底（防御性 catch：异常时仍回 RemoveFailed，契约 process）
     try {
         supervisor_->mark_remove_pending(req.target);
@@ -704,12 +798,23 @@ void ShmManager::report_full_snapshot() {
     if (supervisor_) {
         for (const auto& entry : supervisor_->registry_entries()) {
             auto child = supervisor_->find_child(entry.name);
-            // pending 策略: 保持 Starting + message (契约 4.4 快照一致性,
+            // pending 策略: 仅 enabled=true 时保持 Starting + message (契约 4.4 快照一致性,
             // 不能因 find_child 为 null 回退成 Stopped)
             std::string pending_msg;
-            if (!child && supervisor_->is_pending_strategy(entry.name, pending_msg)) {
+            if (!child && entry.category == Category::Strategy && entry.enabled &&
+                supervisor_->is_pending_strategy(entry.name, pending_msg)) {
                 supervisor_->send_process_status(entry.name, ChildState::Starting, 0, pending_msg);
                 continue;
+            }
+            if (!child) {
+                // 无 child 且最近一次为崩溃/等待重启（含达上限、enabled=false、spawn 失败）:
+                // 推 Crashed + 对应 message + restart_pending（仅挂起定时器期间 true）
+                if (auto crash = supervisor_->crash_state(entry.name)) {
+                    supervisor_->send_process_status(entry.name, ChildState::Crashed, 0,
+                                                     crash->message, std::nullopt,
+                                                     crash->restart_pending);
+                    continue;
+                }
             }
             supervisor_->send_process_status(entry.name,
                                              child ? child->state() : ChildState::Stopped,

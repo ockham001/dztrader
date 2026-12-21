@@ -858,7 +858,8 @@ protected:
                   {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}}},
                 {"strategy", nlohmann::json::array({{{"name", "stg_demo"},
                                                      {"exe", strategy_exe.string()},
-                                                     {"md_source", "dzmd_ctp"}}})},
+                                                     {"md_source", "dzmd_ctp"},
+                                                     {"enabled", true}}})},
             };
             std::ofstream ofs(home_ / "configs" / "dztraderd.json");
             ofs << cfg.dump();
