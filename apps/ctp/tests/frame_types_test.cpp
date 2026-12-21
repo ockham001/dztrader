@@ -96,3 +96,15 @@ TEST(FrameTypes, SysmonClusterIsContiguousInSystemSegment) {
     // #300：手动时钟查询动作帧追加在段尾（形态 3、无 RTN，契约 sysmon §1.1）
     EXPECT_EQ(DZ_FRAME_QUERY_SYSMON_CLOCK, DZ_FRAME_RTN_SYSMON_CONFIG + 1);
 }
+
+// ── 策略注册帧: 系统帧段内连续分配（契约 process；总则 §3 段内追加规则） ──
+
+TEST(FrameTypes, StrategyRegisterClusterIsContiguousInSystemSegment) {
+    constexpr DzFrameType kSystemSegmentBegin = 0;
+    constexpr DzFrameType kSystemSegmentEnd = 31;
+    EXPECT_GE(DZ_FRAME_REQUEST_STRATEGY_REGISTER, kSystemSegmentBegin);
+    EXPECT_LE(DZ_FRAME_RTN_STRATEGY_REGISTER, kSystemSegmentEnd);
+    // #1006：段尾追加 29/30（请求 → 响应连号），禁止插空档。
+    EXPECT_EQ(DZ_FRAME_REQUEST_STRATEGY_REGISTER, DZ_FRAME_QUERY_SYSMON_CLOCK + 1);
+    EXPECT_EQ(DZ_FRAME_RTN_STRATEGY_REGISTER, DZ_FRAME_REQUEST_STRATEGY_REGISTER + 1);
+}

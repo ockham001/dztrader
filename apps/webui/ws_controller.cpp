@@ -292,6 +292,29 @@ void WsController::broadcast_to_all(const std::string& msg) {
     }
 }
 
+void WsController::send_to_user(const std::string& username,
+                                const std::string& type,
+                                const nlohmann::json& payload) {
+    if (username.empty()) {
+        return;
+    }
+    const std::string msg = nlohmann::json{{"type", type}, {"payload", payload}}.dump(
+        -1, ' ', false, nlohmann::json::error_handler_t::replace);
+    for (const auto& [conn, sess] : sessions_) {
+        if (sess.user_id != username) {
+            continue;  // 只发给目标用户的连接，不广播给其他用户
+        }
+        try {
+            conn->send(msg);
+        } catch (const std::exception& e) {
+            // 单连接失败不阻断其他连接（同 broadcast_to_all 口径）
+            SPDLOG_WARN("send_to_user failed | user={} error=\"{}\"", username, e.what());
+        } catch (...) {
+            SPDLOG_WARN("send_to_user failed | user={} reason=unknown_exception", username);
+        }
+    }
+}
+
 void WsController::broadcast_frame(const std::string& type,
                                    const std::string& instance_id,
                                    const nlohmann::json& data) {

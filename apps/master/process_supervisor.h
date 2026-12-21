@@ -97,6 +97,10 @@ public:
     /// 已存在同名条目抛 Exception(DZ_EC_ALREADY_EXISTS)。
     void register_gateway(ProcessEntry entry);
 
+    /// 动态注册策略条目（转发 ProcessRegistry::register_strategy）。
+    /// 已存在同名条目抛 Exception(DZ_EC_ALREADY_EXISTS)。
+    void register_strategy(ProcessEntry entry);
+
     /// 更新 registry 中某条目的 display_name (用于 PROCESS_CONTROL start 时
     /// 将 dzweb 透传的 display_name 注入 registry, 供后续 send_process_status 查询)。
     /// 内部调用 ProcessRegistry::update_display_name。未找到条目时无操作。

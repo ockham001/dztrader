@@ -460,15 +460,6 @@
 - 接收方必须在收到后发起退出流程；master 在 `Stopping` 等待超时后强制终止（见 RTN_PROCESS_STATUS 约束）
 
 <!-- #1004 计划符号（契约先行；符号落实现后删除对应标记） -->
-<!-- pending-symbol: invalid_strategy_id (#1006) -->
-<!-- pending-symbol: strategy_exists (#1006) -->
-<!-- pending-symbol: invalid_strategy_entry (#1006) -->
-<!-- pending-symbol: entry_not_executable (#1006) -->
-<!-- pending-symbol: md_source_not_registered (#1006) -->
-<!-- pending-symbol: python_not_executable (#1006) -->
-<!-- pending-symbol: config_persist_failed (#1006) -->
-<!-- pending-symbol: strategy_register_result (#1006) -->
-<!-- pending-symbol: restart_pending (#1007) -->
 <!-- pending-symbol: strategy_console (#1011) -->
 <!-- pending-symbol: strategy_console_config (#1011) -->
 <!-- pending-symbol: max_rows_per_strategy (#1011) -->

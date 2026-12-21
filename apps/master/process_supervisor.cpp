@@ -684,6 +684,10 @@ void ProcessSupervisor::register_gateway(ProcessEntry entry) {
     registry_.register_gateway(std::move(entry));
 }
 
+void ProcessSupervisor::register_strategy(ProcessEntry entry) {
+    registry_.register_strategy(std::move(entry));
+}
+
 void ProcessSupervisor::update_display_name(std::string_view name,
                                             const std::string& display_name) {
     if (registry_.update_display_name(name, display_name)) {

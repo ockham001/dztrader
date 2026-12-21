@@ -25,6 +25,8 @@
 #include "user_controller.h"
 #include "security_controller.h"
 #include "market_source_controller.h"
+#include "strategy_controller.h"
+#include "strategy_domain_service.h"
 #include "process_controller.h"
 #include "process_mirror.h"
 #include "process_runner.h"
@@ -302,6 +304,16 @@ int main(int argc, char* argv[]) {
     auto ws_ctrl = std::make_shared<dztrader::webui::WsController>(
         cfg, repo, event_writer, self_log, *mirror_store, *md_control_domain, *td_control_domain);
     drogon::app().registerController(ws_ctrl);
+
+    // 策略注册结果领域服务（契约 process RTN_STRATEGY_REGISTER / rest §2.14 / webui-ws §2.3）：
+    // request_id → 发起 POST /api/strategies 的用户映射；结果经 ws_ctrl->send_to_user 定向
+    // 发送 strategy_register_result（同用户多连接都收到、不广播）。必须在 ws_ctrl 之后构造。
+    auto strategy_domain = std::make_shared<dztrader::webui::StrategyDomainService>(
+        [ws_ctrl](const std::string& user_id, const nlohmann::json& payload) {
+            ws_ctrl->send_to_user(user_id, "strategy_register_result", payload);
+        });
+    drogon::app().registerController(std::make_shared<dztrader::webui::StrategyCtrl>(
+        repo, shm_writer, process_mirror, *strategy_domain));
 
     // 注册 /api/login 控制器
     // 共享 WebuiConfig 持有者: SettingsCtrl 热生效 token_ttl_sec 时 LoginCtrl 同步可见
@@ -745,6 +757,13 @@ int main(int argc, char* argv[]) {
         DZ_FRAME_TD_RTN_STATUS, true,
         [td_status_domain](const std::string& s, const nlohmann::json& p) {
             td_status_domain->on_rtn_td_status(s, p);
+        });
+    // 策略注册结果（契约 process RTN_STRATEGY_REGISTER / rest §2.14 / webui-ws §2.3）：
+    // 无 instance_id JSON ext 帧；按 request_id 定向发给发起注册的用户（不广播）。
+    router.register_json<nlohmann::json>(
+        DZ_FRAME_RTN_STRATEGY_REGISTER, false,
+        [strategy_domain](const std::string&, const nlohmann::json& p) {
+            strategy_domain->on_rtn_strategy_register(p);
         });
 
     // 启动事件通道监听线程（替代原 50ms 轮询的 event channel 部分）

@@ -38,11 +38,12 @@ export interface NavItem {
 
 // 顺序即 Sidebar 展示顺序（对齐原 NAV_ITEMS 顺序；vue-router 按 path 匹配，字面路径顺序无关）
 // 404 兜底必须保持最后
-// 占位页路由（strategy）统一带 `wip: true`：它是尚未实现的一块功能，
+// 占位页路由统一带 `wip: true`：它是尚未实现的一块功能，
 // 导航项必须与 PlaceholderView 的「功能开发中」一致。
 // /trading（#251）已交付真实账户配置页，不再是占位页 → 不带 wip。
 // /data（#698）已交付数据浏览器页（DataView）→ 不带 wip。
 // /risk（#587）已交付合规风控页（统计 / 阈值预警 / 暂停 / 批量撤单）→ 不带 wip。
+// /strategy（#1006）已交付真实策略管理页（StrategyView）→ 不带 wip。
 // /settlement 已删除（#737）：历史交易数据改由 /trading-data 的交易日选择器直查，
 // ADR 0043 留下的「结算页」占位不再需要（ADR 0079 决策 6）。
 export const appRoutes: RouteRecordRaw[] = [
@@ -52,7 +53,8 @@ export const appRoutes: RouteRecordRaw[] = [
   { path: '/trading', name: 'trading', component: () => import('@/views/TradingAccountsView.vue'), meta: { title: '交易账户', icon: 'profile' } },
   // 交易数据（#246 委托 / #248 成交；#737 起为历史交易日直查）：两个 tab 均已交付，不带 wip
   { path: '/trading-data', name: 'trading-data', component: () => import('@/views/TradingDataView.vue'), meta: { title: '交易数据', icon: 'Bar-list' } },
-  { path: '/strategy', name: 'strategy', component: () => import('@/views/PlaceholderView.vue'), meta: { title: '策略管理', icon: 'automation', wip: true } },
+  // 策略管理（#1006）：真实列表 / 状态 / 管理员注册与编辑元数据页，已交付 → 不带 wip
+  { path: '/strategy', name: 'strategy', component: () => import('@/views/StrategyView.vue'), meta: { title: '策略管理', icon: 'automation' } },
   { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '日志', icon: 'figma' } },
   // 数据管理（#698）：schema 驱动的只读数据浏览器（Dropdown 选表 + 行号映射虚拟滚动），已交付 → 不带 wip
   { path: '/data', name: 'data', component: () => import('@/views/DataView.vue'), meta: { title: '数据管理', icon: 'storage' } },

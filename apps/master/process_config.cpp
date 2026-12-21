@@ -15,10 +15,12 @@ using dztrader::platform::validate_process_config_patch;
 
 ProcessConfigStore::ProcessConfigStore(shm::MultiWriter& event_writer,
                                        PersistFn persist_fn,
-                                       PersistFn apply_fn)
+                                       PersistFn apply_fn,
+                                       StrategyPatchValidator strategy_validator)
     : event_writer_(event_writer),
       persist_fn_(std::move(persist_fn)),
-      apply_fn_(std::move(apply_fn)) {}
+      apply_fn_(std::move(apply_fn)),
+      strategy_validator_(std::move(strategy_validator)) {}
 
 void ProcessConfigStore::load(const nlohmann::json& initial_map) {
     if (!initial_map.is_object()) {
@@ -51,6 +53,15 @@ void ProcessConfigStore::set_process_config(const std::string& target,
     }
     // 在副本上合并（抛异常时镜像不变, 强保证）
     nlohmann::json merged = apply_process_config_patch(it->second, patch);
+    // 策略条目业务校验（md_source 已注册 / 显式 python 可执行 / 可选路径合法；
+    // 由 ShmManager 注入 platform::validate_strategy_patch_business）。SET 与 Start
+    // 携带 config 共用本入口，失败时镜像/持久化均不变。
+    if (platform::is_strategy_process_config(it->second) && strategy_validator_) {
+        if (auto err = strategy_validator_(merged, patch)) {
+            throw std::runtime_error("strategy config validation failed | target=" + target +
+                                     " error=" + *err);
+        }
+    }
     // 先持久化后应用（副作用窗口见头文件注释）
     persist_fn_(target, merged);
     apply_fn_(target, merged);

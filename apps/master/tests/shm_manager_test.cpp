@@ -970,6 +970,13 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyPersistsToStrategySect
 
 // 策略条目 SET_PROCESS_CONFIG：可改字段更新镜像/registry/持久化；状态帧 display_name 为空
 TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatusDisplayName) {
+    // #1006：修改 md_source 也校验已注册行情源（契约 process「策略字段细则」）；
+    // 本用例把 alpha 切到 dzmd_other，先在 registry 登记该行情源（GatewayMd）。
+    ProcessEntry other_md;
+    other_md.name = "dzmd_other";
+    other_md.category = Category::GatewayMd;
+    other_md.restart = default_restart_policy(Category::GatewayMd);
+    registry_.register_gateway(other_md);
     register_full_strategy();
     const auto* initial = shm_mgr_->process_config_store().find("alpha");
     ASSERT_NE(initial, nullptr);

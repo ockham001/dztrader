@@ -16,11 +16,12 @@ namespace dztrader::webui {
 /// 封装 SHM 事件通道写入，提供业务语义化接口
 /// 返回值约定分两组：
 ///   - bool 返回的 write_* (write_md_connect / write_md_disconnect / write_td_connect /
-///     write_td_disconnect / write_process_control / write_td_modify_config)：true = 已写入
-///     事件通道 (契约 rest §1)，调用方必须检查返回值，false 时映射 503
-///   - void 返回的 write_* (write_set_process_config / write_query_all / write_md_set_config /
-///     write_set_auto_login / write_set_md_shm_config)：fire-and-forget，写入失败由内部
-///     catch 记日志，真正失败由 RTN_* 异步推送纠正 (guard 前置拦截 is_ready 保证就绪性)
+///     write_td_disconnect / write_process_control / write_td_modify_config /
+///     write_set_process_config / write_strategy_register_req)：true = 已写入并唤醒事件通道
+///     (契约 rest §1)，调用方必须检查返回值，false 时映射 503
+///   - void 返回的 write_* (write_query_all / write_md_set_config / write_set_auto_login /
+///     write_set_md_shm_config)：fire-and-forget，写入失败由内部 catch 记日志，真正失败由
+///     RTN_* 异步推送纠正 (guard 前置拦截 is_ready 保证就绪性)
 class ShmWriter {
 public:
     /// 按 shm_dir 打开事件通道并自建 writer（测试/独立使用；通道不存在时降级）
@@ -46,9 +47,15 @@ public:
                                std::optional<nlohmann::json> config = std::nullopt);
 
     /// 发送 SET_PROCESS_CONFIG 帧 DZ_FRAME_SET_PROCESS_CONFIG, 无 instance_id)
-    /// target: 进程名 (如 "dzmd_ctp")
+    /// target: 进程名 (如 "dzmd_ctp") 或策略 ID
     /// config: 配置 patch (RFC 7386 语义: 出现字段覆盖, 缺失字段保留)
-    void write_set_process_config(const std::string& target, const nlohmann::json& config);
+    /// 返回 true = 已写入并唤醒事件通道 (不表示已生效; 生效信号 = RTN_PROCESS_CONFIG)
+    bool write_set_process_config(const std::string& target, const nlohmann::json& config);
+
+    /// 发送 REQUEST_STRATEGY_REGISTER 帧 DZ_FRAME_REQUEST_STRATEGY_REGISTER, 无 instance_id
+    /// (契约 process / rest §2.14): payload `{"request_id": id, "strategy": <原始策略条目对象>}`
+    /// 返回 true = 已写入事件通道 (不表示注册成功; 结果 = 异步 RTN_STRATEGY_REGISTER)
+    bool write_strategy_register_req(int64_t request_id, const nlohmann::json& strategy);
 
     /// 写 QUERY_FULL_SNAPSHOT 帧 (无 instance_id; master 响应配置+进程状态, 子进程响应各自配置)
     void write_query_all();

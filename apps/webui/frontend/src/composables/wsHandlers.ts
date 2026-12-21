@@ -17,6 +17,7 @@ import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useSettingsStore } from '@/stores/settings'
+import { useStrategiesStore } from '@/stores/strategies'
 import { useSysmonStore } from '@/stores/sysmon'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
@@ -291,6 +292,13 @@ registerHandler('process_config', (payload) => {
   // P4 Task 3: process_config 帧接入镜像（P1 后端已推、前端此前未消费）
   // 全量映射 { [进程名]: config, ... }，整体覆盖（覆盖天然含删除，契约 process）
   useProcessStore().applyProcessConfig((payload ?? {}) as Record<string, unknown>)
+})
+
+registerHandler('strategy_register_result', (payload) => {
+  // 契约 webui-ws §2.3 / 契约 rest §2.14：策略注册结果按 request_id 关联
+  // POST /api/strategies 的 pending；只有匹配当前等待 request_id 的结果才清除等待态
+  // （ok=true 刷新列表；ok=false 展示失败原因；未知/不匹配忽略）
+  useStrategiesStore().applyRegisterResult(payload)
 })
 
 registerHandler('md_rtn_status', (payload) => {
