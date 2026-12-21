@@ -67,9 +67,10 @@ Linux 的 GCC/clang 门禁（含 Release `-Werror`）**复现不了**下列 MSVC
 ## clangd / compile_commands.json
 
 - `CMAKE_EXPORT_COMPILE_COMMANDS=ON`，Ninja 在 binaryDir 生成
-- `setup` 脚本把它拷到**项目根**
+- `setup` 脚本把它拷到**项目根**（clangd 用；**只在 setup 时拷一次**，之后新增 C++ 源文件并重新 configure/构建只更新 build 树里的原件，根副本不会自动刷新——要让 clangd 看到新 TU 需重跑 `setup` 或手工 `cp`）
 - `.clangd` 显式 `CompilationDatabase: .`，避免误命中 `build/<plat>/x86_64/<config>/` 下的原始文件
 - **根目录的 `compile_commands.json` 属于"最后跑 configure 的那个 config"** —— 切档都会覆盖它。日常只有 Release 一个档
+- **门禁 `include hygiene` 的自动发现不依赖根副本是最新**（#1038）：`scripts/check_include_hygiene.py` 的自动模式（preflight 与 pre-commit 的 `--files` 都走它）把根副本与 `build/*/*/*/compile_commands.json` 一起作为候选，取 mtime 最新的一份（同 mtime 时 build 树 DB 优先；只选一份、不跨 config 合并），因此陈旧根副本不会遮蔽 build 树 DB 的新 TU。显式 `--compile-commands` 仍严格按给定路径；两者都不存在时（如 CI 在 setup 前跑 preflight）仍打印 `SKIP` 并 exit 0
 - `.vscode/settings.json` 设 `clangd.arguments: []`，覆盖全局可能存在的过时 `--compile-commands-dir`
 
 ---

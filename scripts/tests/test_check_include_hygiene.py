@@ -27,6 +27,9 @@
 6. **基线只许收缩**：把新违规写进基线必须**被拒绝**（`test_baseline_update_refuses_new_violation`）
    ——否则「往基线里塞一条」就能静默废掉检查，那正是票面点名要防的退化。
 7. **不写工作区**：跑完源文件字节不变（`test_scan_does_not_touch_sources`）。
+8. **自动发现取最新编译数据库**（#1038）：根副本陈旧但 build 树 DB 含新 TU 时，新 TU 的
+   孤儿 include 必须被判到；显式 `--compile-commands` 仍严格按给定路径
+   （`CompileDatabaseDiscoveryTest`）。
 
 覆盖集合的边界也锁住：不在 `CANONICAL` 里的头（如 `<vector>`）一律不判定
 （`test_uncovered_header_ignored`）。
@@ -661,6 +664,136 @@ class MissingCompileCommandsTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("compile_commands.json not found", result.stderr)
+
+
+@unittest.skipIf(COMPILER is None, "no C++ compiler available")
+class CompileDatabaseDiscoveryTest(unittest.TestCase):
+    """自动发现编译数据库（#1038）：陈旧根副本不得遮蔽 build 树 DB 的新 TU。
+
+    根副本只在 `setup` 时拷贝一次；之后新增 C++ 源文件并重新 configure/构建，只更新
+    `build/*/*/*/compile_commands.json`，根副本保持陈旧。旧实现在候选顺序里固定优先
+    根副本 → 新 TU 不在所选 DB 里，被全仓扫描静默跳过（#1009 的局部 preflight 因此
+    报 `include-hygiene: OK` 的假绿）。
+
+    本组锁三件事：
+      1. 根副本陈旧（缺新 TU）、build 树 DB 含新 TU 时，自动模式全仓检查判定新 TU 的
+         孤儿 include（exit 1），而不是静默 OK。
+      2. 多个候选并存时取 mtime 最新的一份（含多个 build 树 DB 的场景）。
+      3. 显式 `--compile-commands` 仍严格按指定路径；`--files --allow-missing-files`
+         的 hook 口径不退化（新 TU 在最新 DB 里要被判，不在任何 DB 里仍 note + SKIP）。
+    """
+
+    OLD_CLEAN = (
+        "#include <chrono>\n"
+        "long long tick() { return std::chrono::steady_clock::now()"
+        ".time_since_epoch().count(); }\n"
+    )
+    NEW_ORPHAN = "#include <chrono>\nint answer() { return 42; }\n"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ih-discovery-")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_tu(self, name: str, text: str) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def _write_db(self, rel: str, sources: list[Path]) -> Path:
+        entries = [{
+            "directory": str(self.root),
+            "file": str(source),
+            "command": f"{COMPILER} -std=c++20 -c {source} -o {source.stem}.o",
+        } for source in sources]
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries))
+        return path
+
+    @staticmethod
+    def _stamp(path: Path, seconds: int) -> None:
+        os.utime(path, (seconds, seconds))
+
+    def run_checker(self, *extra: str) -> subprocess.CompletedProcess:
+        argv = [sys.executable, str(CHECKER), "--root", str(self.root),
+                "--jobs", "1", *extra]
+        return subprocess.run(argv, capture_output=True, text=True,
+                              cwd=str(self.root), timeout=300)
+
+    def _stale_root_fresh_build(self) -> tuple[Path, Path, Path]:
+        """夹具：根 DB 陈旧（只有 old.cpp）、build 树 DB 含新 TU（new.cpp 孤儿）。"""
+        old = self._write_tu("old.cpp", self.OLD_CLEAN)
+        new = self._write_tu("new.cpp", self.NEW_ORPHAN)
+        root_db = self._write_db("compile_commands.json", [old])
+        build_db = self._write_db(
+            "build/linux/x86_64/Release/compile_commands.json", [old, new])
+        self._stamp(root_db, 1_600_000_000)
+        self._stamp(build_db, 1_600_000_100)
+        return root_db, build_db, new
+
+    def test_stale_root_copy_does_not_shadow_new_tu_in_build_db(self) -> None:
+        """#1038 核心回归：根副本陈旧但 build DB 含新 TU → 新 TU 的孤儿必须判红。
+
+        反向验证：旧实现固定返回根副本 → 本夹具 exit 0 + `include-hygiene: OK`（假绿）；
+        改为取 mtime 最新候选（build DB 更新）后 exit 1 并报出新 TU 的孤儿 include。
+        """
+        self._stale_root_fresh_build()
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("new.cpp: orphan include <chrono>", result.stdout)
+        self.assertIn("new_violations=1", result.stderr)
+        self.assertNotIn("old.cpp: orphan", result.stdout)
+
+    def test_newest_candidate_wins_across_multiple_build_tree_dbs(self) -> None:
+        """多个候选并存时取 mtime 最新的一份（不是固定根副本、也不是字典序首项）。"""
+        old = self._write_tu("old.cpp", self.OLD_CLEAN)
+        new = self._write_tu("new.cpp", self.NEW_ORPHAN)
+        # Debug 字典序在 Release 前且陈旧（缺 new.cpp）；Release 最新且含 new.cpp；
+        # 根副本夹在中间、同样陈旧 → 只有按 mtime 取最新才会命中 Release。
+        debug_db = self._write_db(
+            "build/linux/x86_64/Debug/compile_commands.json", [old])
+        release_db = self._write_db(
+            "build/linux/x86_64/Release/compile_commands.json", [old, new])
+        root_db = self._write_db("compile_commands.json", [old])
+        self._stamp(debug_db, 1_600_000_000)
+        self._stamp(root_db, 1_600_000_050)
+        self._stamp(release_db, 1_600_000_100)
+
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("new.cpp: orphan include <chrono>", result.stdout)
+
+    def test_explicit_compile_commands_is_still_strict_path(self) -> None:
+        """显式 `--compile-commands` 仍严格按给定路径：指定陈旧根副本时不改选 build DB。"""
+        root_db, _build_db, _new = self._stale_root_fresh_build()
+        result = self.run_checker("--compile-commands", str(root_db))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("include-hygiene: OK", result.stdout)
+        self.assertNotIn("new.cpp", result.stdout)
+
+    def test_files_allow_missing_uses_newest_db_without_degrading_hook_contract(
+            self) -> None:
+        """hook 口径不退化：新 TU 在最新 DB 里要被判；不在任何 DB 里仍 note + SKIP。"""
+        _root_db, _build_db, new = self._stale_root_fresh_build()
+        old = self.root / "old.cpp"
+
+        judged = self.run_checker(
+            "--allow-missing-files", "--files", str(new))
+        self.assertEqual(judged.returncode, 1, judged.stdout + judged.stderr)
+        self.assertIn("orphan include <chrono>", judged.stdout)
+        self.assertNotIn("not judged", judged.stderr)
+
+        ghost = self._write_tu("ghost.cpp", self.NEW_ORPHAN)
+        skipped = self.run_checker(
+            "--allow-missing-files", "--files", str(ghost), str(old))
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertIn("not judged (absent from compile database)", skipped.stderr)
+        self.assertIn("ghost.cpp", skipped.stderr)
+        self.assertIn("include-hygiene: OK files=1", skipped.stdout)
 
 
 class SelftestTest(unittest.TestCase):
