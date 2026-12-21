@@ -1,5 +1,6 @@
 #include "ws_strategy_output.h"
 
+#include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_io.h>
 #include <spdlog/spdlog.h>
 
@@ -7,8 +8,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include "process_mirror.h"
 
 namespace dztrader::webui {
 
@@ -195,7 +194,8 @@ void StrategyOutputSubscriptionManager::on_process_config_updated(const nlohmann
         }
         Subscription& sub = it->second;
         const auto entry = full_map.find(sub.strategy_id);
-        const bool still_strategy = entry != full_map.end() && is_strategy_process_config(*entry);
+        const bool still_strategy =
+            entry != full_map.end() && platform::is_strategy_process_config(*entry);
         if (still_strategy) {
             continue;  // 策略仍在，保持订阅
         }

@@ -71,7 +71,7 @@ public:
     int publish_output(const std::string& strategy_id, int64_t ts, const std::string& content);
 
     /// RTN_PROCESS_CONFIG 全量映射到达：payload 非对象直接忽略；订阅策略不在 full_map
-    /// 或条目非策略（共享判据 is_strategy_process_config）→ 尽力发送
+    /// 或条目非策略（判据复用 platform::is_strategy_process_config）→ 尽力发送
     /// strategy_output_unsubscribed{reason:"strategy_removed"} 并清除该订阅；其余保持。
     void on_process_config_updated(const nlohmann::json& full_map);
 

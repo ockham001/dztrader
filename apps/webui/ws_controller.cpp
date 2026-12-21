@@ -9,6 +9,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
 #include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/process.h>
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -279,7 +280,7 @@ void WsController::handle_control_message(const drogon::WebSocketConnectionPtr& 
         bool exists = false;
         if (!strategy_id.empty()) {
             const auto config = process_mirror_.get_process_config(strategy_id);
-            exists = config.has_value() && is_strategy_process_config(*config);
+            exists = config.has_value() && platform::is_strategy_process_config(*config);
         }
         // 校验/订阅替换/ack/error 均由 StrategyOutputSubscriptionManager 统一处理（可单测）
         strategy_output_.handle_subscribe(conn.get(), strategy_id, seq, is_admin, exists,

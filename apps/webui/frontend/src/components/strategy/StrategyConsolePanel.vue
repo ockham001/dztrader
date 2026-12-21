@@ -209,7 +209,8 @@ watch(
 )
 
 // 契约 webui-ws §6：重连成功（旧连接的订阅不延续）后，控制台仍打开则重新订阅并重拉历史。
-// prev 守卫：首连不重复订阅（立即 watch 已处理打开/切换）。
+// 触发点取 connectionState 变为 connected：服务端握手先推 snapshot 再处理 C2S 订阅，与本连接
+// 重订阅/重拉历史的可观察结果等价；prev 守卫避免首连重复（立即 watch 已处理打开/切换）。
 watch(
   () => ws.connectionState.value,
   (state, prev) => {

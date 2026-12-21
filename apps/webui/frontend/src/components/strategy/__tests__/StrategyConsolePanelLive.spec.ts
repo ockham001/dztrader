@@ -9,7 +9,10 @@ import type { Ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { strategiesApi } from '@/api/strategies'
 import { formatDateTime } from '@/composables/format'
-import { resetStrategyConsoleLiveForTest } from '@/composables/strategyConsoleLive'
+import {
+  resetStrategyConsoleLiveForTest,
+  strategyConsoleLiveListenerCountForTest,
+} from '@/composables/strategyConsoleLive'
 import { useAuthStore } from '@/stores/auth'
 import type { WsConnectionState } from '@/composables/wsClient'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
@@ -248,12 +251,14 @@ describe('StrategyConsolePanel · 实时订阅生命周期（#1012，契约 webu
     const w = mountPanel('stg_x')
     await settle()
     expect(wsMocks.unsubscribeStrategyOutput).not.toHaveBeenCalled()
+    expect(strategyConsoleLiveListenerCountForTest()).toEqual({ output: 1, unsubscribed: 1 })
 
     unmountPanel(w)
     await nextTick()
 
     expect(wsMocks.unsubscribeStrategyOutput).toHaveBeenCalledTimes(1)
-    // 卸载后 hub 监听已取消：后续消息分发不抛错、不新增订阅
+    // 卸载后 hub 监听已取消（可观测计数归零）：后续消息分发不抛错、不新增订阅
+    expect(strategyConsoleLiveListenerCountForTest()).toEqual({ output: 0, unsubscribed: 0 })
     expect(() => dispatch('strategy_output', live())).not.toThrow()
     expect(wsMocks.subscribeStrategyOutput).toHaveBeenCalledTimes(1)
   })
@@ -358,6 +363,10 @@ describe('StrategyConsolePanel · 边界去重与历史合并（#1012，契约 w
     dispatch('strategy_output', live({
       strategy_id: 'stg_x', direction: 'out', ts: T + 30, content: 'boundary',
     }))
+    // 非重复的实时条目：用于证明实时条目确实保留到历史首屏到达（不只验证去重）
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: T + 40, content: 'fresh-live',
+    }))
     await nextTick()
     expect(w.find('[data-test="strategy-console-loading"]').exists()).toBe(true)
 
@@ -367,9 +376,12 @@ describe('StrategyConsolePanel · 边界去重与历史合并（#1012，契约 w
     await settle()
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
-    expect(rows).toHaveLength(1)
-    expect(rows[0].attributes('data-item-id')).toBe('5')
-    expect(rows[0].text()).toContain('boundary')
+    expect(rows).toHaveLength(2)
+    // 实时条目保留（最新在前）+ 历史行去重后保留
+    expect(rows[0].attributes('data-live')).toBe('true')
+    expect(rows[0].text()).toContain('fresh-live')
+    expect(rows[1].attributes('data-item-id')).toBe('5')
+    expect(rows[1].text()).toContain('boundary')
   })
 
   it('历史一行只消一条实时；方向不同的同内容实时行不被误吞', async () => {

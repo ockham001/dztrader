@@ -19,17 +19,6 @@ ProcessMirror::ProcessMirror()
 ProcessMirror::ProcessMirror(MirrorStore& mirror)
     : mirror_(mirror) {}
 
-bool is_strategy_process_config(const nlohmann::json& config) {
-    if (!config.is_object()) {
-        return false;
-    }
-    const auto category = config.find("category");
-    if (category == config.end() || !category->is_string()) {
-        return false;
-    }
-    return category->get<std::string>() == "strategy";
-}
-
 void ProcessMirror::update_status(const std::string& name, const platform::ProcessStatus& status) {
     nlohmann::json j;
     to_json(j, status);

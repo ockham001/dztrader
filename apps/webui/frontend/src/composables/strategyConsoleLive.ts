@@ -88,6 +88,11 @@ export function resetStrategyConsoleLiveForTest(): void {
   unsubscribedListeners.clear()
 }
 
+/** 测试专用：当前监听器数量（验证组件挂载/卸载成对增删，防止漏退订） */
+export function strategyConsoleLiveListenerCountForTest(): { output: number; unsubscribed: number } {
+  return { output: outputListeners.size, unsubscribed: unsubscribedListeners.size }
+}
+
 /** 订阅边界重叠窗口（毫秒）：容忍历史落库 ts（主进程收帧）与实时转发 ts（dzweb）的毫秒级差异 */
 export const STRATEGY_CONSOLE_OVERLAP_WINDOW_MS = 5000
 

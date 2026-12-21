@@ -49,7 +49,7 @@ std::optional<nlohmann::json> strategy_target_config(const ProcessMirror* mirror
         return std::nullopt;
     }
     const auto config = mirror->get_process_config(id);
-    if (!config.has_value() || !is_strategy_process_config(*config)) {
+    if (!config.has_value() || !platform::is_strategy_process_config(*config)) {
         return std::nullopt;
     }
     return config;

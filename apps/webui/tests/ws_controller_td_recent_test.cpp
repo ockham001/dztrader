@@ -9,6 +9,7 @@
  */
 
 #include "ws_controller.h"
+#include "fake_ws_connection.h"
 #include "test_temp_dir.h"
 
 #include <drogon/HttpRequest.h>
@@ -34,30 +35,7 @@
 namespace dztrader::webui {
 namespace {
 
-/// 假 WS 连接：按顺序记录 send 的文本消息；其余接口无需实现语义。
-class FakeConnection : public drogon::WebSocketConnection {
-public:
-    std::vector<std::string> sent;
-
-    void send(const char* msg, uint64_t len, drogon::WebSocketMessageType) override {
-        sent.emplace_back(msg, static_cast<size_t>(len));
-    }
-    void send(std::string_view msg, drogon::WebSocketMessageType) override {
-        sent.emplace_back(msg);
-    }
-    void sendJson(const Json::Value&, drogon::WebSocketMessageType) override {}
-    const trantor::InetAddress& localAddr() const override { return address_; }
-    const trantor::InetAddress& peerAddr() const override { return address_; }
-    bool connected() const override { return true; }
-    bool disconnected() const override { return false; }
-    void shutdown(drogon::CloseCode, const std::string&) override { closed = true; }
-    void forceClose() override { closed = true; }
-    void setPingMessage(const std::string&, const std::chrono::duration<double>&) override {}
-    void disablePing() override {}
-
-    bool closed = false;
-    trantor::InetAddress address_;
-};
+using FakeConnection = dztrader::test::FakeWebSocketConnection;
 
 class WsControllerTdRecentTest : public ::testing::Test {
 protected:
