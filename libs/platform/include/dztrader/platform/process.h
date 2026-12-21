@@ -98,6 +98,7 @@ struct ProcessStatus {
     std::string display_name;           ///< 缺省空串；仅用于展示，不回写配置镜像
     std::string message;                ///< 缺省空串
     std::optional<ProcessEvent> event;  ///< 缺失 = 自发状态变化
+    bool restart_pending = false;       ///< 是否处于退避等待自动重启期间（master 权威）
 };
 
 /// SET_PROCESS_CONFIG payload（契约 process；payload 命名由设计文档补充）
@@ -199,6 +200,10 @@ inline void to_json(nlohmann::json& j, const ProcessStatus& st) {
     if (st.event) {
         j["event"] = *st.event;
     }
+    // 契约 process：仅等待重启期间为 true，其余缺省/false（false 省略）
+    if (st.restart_pending) {
+        j["restart_pending"] = true;
+    }
 }
 
 inline void from_json(const nlohmann::json& j, ProcessStatus& st) {
@@ -207,6 +212,7 @@ inline void from_json(const nlohmann::json& j, ProcessStatus& st) {
     j.at("pid").get_to(st.pid);
     st.display_name = j.value("display_name", std::string());
     st.message = j.value("message", std::string());
+    st.restart_pending = j.value("restart_pending", false);
     if (j.contains("event") && !j["event"].is_null()) {
         st.event = j["event"].get<ProcessEvent>();
     } else {
