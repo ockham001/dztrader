@@ -1789,7 +1789,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 确定失败 | 400 | `{"error":"invalid config syntax","code":"invalid_config_syntax"}` | 配置语法校验失败（可附 `line` / `column`，1 起始）；不落盘 |
 | 确定失败 | 400 | `{"error":"unsupported config format","code":"unsupported_config_format"}` | `config_path` 为 XML 或未支持扩展名（支持 `.json` / `.toml` / `.ini` / `.yaml` / `.yml` / `.txt`） |
 | 确定失败 | 413 | `{"error":"config too large","code":"config_too_large"}` | 保存内容超过 1 MiB，或 `kind=config` 读取超过 1 MiB（不得截断后编辑） |
-| 写盘失败 | 500 | `{"error":"config write failed"}` | `PUT /api/strategies/{id}/config` 写盘 IO 失败（原子写失败，非客户端输入错误；**无 `code`**；可能仍保留旧文件） |
+| 写盘失败 | 500 | `{"error":"config write failed"}` | `PUT /api/strategies/{id}/config` 写盘 IO 失败或写后读回 etag 失败（非客户端输入错误；**无 `code`**；原子写失败时旧文件保持原样，写后读回失败时新内容已落盘） |
 | 确定失败 | 400 | `{"error":"invalid log name","code":"invalid_log_name"}` | 日志名不是 `*.log` 单文件名（含路径分隔符 / `..` / 其它后缀） |
 | 确定失败 | 404 | `{"error":"log not found","code":"log_not_found"}` | 登记 `logs_dir` 下不存在该 `.log` 普通文件 |
 | 确定失败 | 404 | `{"error":"file not found","code":"file_not_found"}` | 登记的入口源码 / 配置 / 简介路径在磁盘上不存在或不可读（含保存时配置目标不可读） |
