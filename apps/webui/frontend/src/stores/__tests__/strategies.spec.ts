@@ -288,6 +288,39 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     expect(store.registerPhase).toBe('idle')
     expect(store.registerError).toBeNull()
   })
+
+  it('等待结果超时兜底：超时进入失败态并解锁重试；超时后迟到的 WS 结果忽略', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 70 })
+      const store = useStrategiesStore()
+      await store.registerStrategy({
+        name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp',
+      })
+      expect(store.registerPhase).toBe('waiting')
+      vi.advanceTimersByTime(9999)
+      expect(store.registerPhase).toBe('waiting')
+      vi.advanceTimersByTime(1)
+      expect(store.registerPhase).toBe('failed')
+      expect(store.registerError).toContain('超时')
+      expect(store.pendingRegisters).toEqual({})
+      expect(store.activeRequestId).toBeNull()
+      // 超时后迟到结果：request_id 已移出 pending → 忽略，不误报成功
+      expect(store.applyRegisterResult({ request_id: 70, ok: true })).toBe(false)
+      expect(store.registerPhase).toBe('failed')
+      // 解锁后可重试
+      vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 71 })
+      const retry = await store.registerStrategy({
+        name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp',
+      })
+      expect(retry).toEqual({ ok: true, requestId: 71 })
+      expect(store.registerPhase).toBe('waiting')
+      store.applyRegisterResult({ request_id: 71, ok: false, code: 'strategy_exists' })
+      expect(store.registerPhase).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('useStrategiesStore · 编辑元数据与生效信号（契约 rest §2.14 PATCH）', () => {
@@ -378,5 +411,26 @@ describe('useStrategiesStore · 编辑元数据与生效信号（契约 rest §2
     resolvePatch({ ok: true })
     await expect(first).resolves.toEqual({ ok: true })
     expect(store.editSubmitting['stg_demo']).toBe(false)
+  })
+
+  it('等待配置生效超时兜底：超时清 pending 并显示可见提示；迟到镜像不再改判为已生效', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+      const store = useStrategiesStore()
+      const process = useProcessStore()
+      await store.patchStrategy('stg_demo', { md_source: 'dzmd_xtp' })
+      expect(store.editFeedback['stg_demo'].phase).toBe('submitted')
+      vi.advanceTimersByTime(10000)
+      expect(store.pendingEdits['stg_demo']).toBeUndefined()
+      expect(store.editFeedback['stg_demo'].phase).toBe('failed')
+      expect(store.editFeedback['stg_demo'].message).toContain('超时')
+      // 迟到镜像：pending 已清，不再把超时提示改回「配置已生效」
+      process.applyProcessConfig({ stg_demo: strategyConfig({ md_source: 'dzmd_xtp' }) })
+      await nextTick()
+      expect(store.editFeedback['stg_demo'].phase).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -1,8 +1,5 @@
 // 策略注册帧（#1006 / 契约 process）master 侧端到端测试：
 // REQUEST_STRATEGY_REGISTER 成功/失败族、帧顺序与持久化、SET_PROCESS_CONFIG 策略业务校验。
-#include "io_context_wait.h"
-#include "test_util.h"
-
 #include "orphan_guard.h"
 #include "process_registry.h"
 #include "process_supervisor.h"
@@ -91,6 +88,7 @@ protected:
         std::ofstream ofs(path, std::ios::binary);
         ofs << content;
         ofs.close();
+#if !defined(_WIN32)
         if (executable) {
             std::filesystem::permissions(path,
                                          std::filesystem::perms::owner_exec |
@@ -98,6 +96,9 @@ protected:
                                              std::filesystem::perms::others_exec,
                                          std::filesystem::perm_options::add);
         }
+#else
+        (void)executable;  // Windows 无 POSIX 可执行位（见 platform/strategy_register.h）
+#endif
     }
 
     void SetUp() override {
@@ -120,6 +121,9 @@ protected:
         write_file(bin_dir_ / "python3", "#!/bin/sh\n", true);
         write_file(bin_dir_ / "python3.12", "#!/bin/sh\n", true);
         write_file(bin_dir_ / "python_noexec", "not executable\n", false);
+        // 非普通文件（目录）负例：跨平台「不可执行」（Windows 无 X_OK 位，普通文件即视为可执行）。
+        std::filesystem::create_directories(strategies_dir_ / "noexec_exe_dir");
+        std::filesystem::create_directories(bin_dir_ / "python_noexec_dir");
 
         // dztraderd.json：md section 注册 dzmd_ctp / dzmd_ctp2；td section 注册 dztd_ctp
         // （用于验证 md_source 必须是 GatewayMd 类别）
@@ -578,9 +582,16 @@ TEST_F(StrategyRegister, EntryNotExecutableRejected) {
     }
     {
         auto payload = native_registration("stg_noexec", 81);
-        payload["strategy"]["exe"] = (strategies_dir_ / "plain_bin").string();
+        payload["strategy"]["exe"] = (strategies_dir_ / "noexec_exe_dir").string();
         expect_register_failure(payload, "entry_not_executable", "stg_noexec");
     }
+#if !defined(_WIN32)
+    {
+        auto payload = native_registration("stg_noexec_perm", 811);
+        payload["strategy"]["exe"] = (strategies_dir_ / "plain_bin").string();
+        expect_register_failure(payload, "entry_not_executable", "stg_noexec_perm");
+    }
+#endif
     {
         auto payload = native_registration("stg_kind_mismatch", 82);
         payload["strategy"].erase("config_path");
@@ -622,9 +633,16 @@ TEST_F(StrategyRegister, PythonNotExecutableRejected) {
     }
     {
         auto payload = python_registration("stg_bad_py", 101);
-        payload["strategy"]["python"] = (bin_dir_ / "python_noexec").string();
+        payload["strategy"]["python"] = (bin_dir_ / "python_noexec_dir").string();
         expect_register_failure(payload, "python_not_executable", "stg_bad_py");
     }
+#if !defined(_WIN32)
+    {
+        auto payload = python_registration("stg_bad_py_perm", 103);
+        payload["strategy"]["python"] = (bin_dir_ / "python_noexec").string();
+        expect_register_failure(payload, "python_not_executable", "stg_bad_py_perm");
+    }
+#endif
     {
         // 显式 python 仅 kind=python 可出现
         auto payload = native_registration("stg_native_py", 102);
@@ -720,7 +738,7 @@ TEST_F(StrategyRegister, SetProcessConfigRejectsInvalidStrategyBusinessFields) {
 
     const std::vector<nlohmann::json> bad_patches = {
         nlohmann::json{{"md_source", "dzmd_unknown"}},
-        nlohmann::json{{"python", (bin_dir_ / "python_noexec").string()}},
+        nlohmann::json{{"python", (bin_dir_ / "python_noexec_dir").string()}},
         nlohmann::json{{"config_path", (dztrader::paths::configs() / "webui.json").string()}},
     };
     for (const auto& patch : bad_patches) {

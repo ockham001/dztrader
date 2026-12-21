@@ -30,8 +30,14 @@ import type {
 
 export type RegisterPhase = 'idle' | 'waiting' | 'success' | 'failed'
 
+/** 注册结果 / 配置生效等待超时（契约 webui-ws §5 第 1 条：所有请求必须有超时兜底） */
+export const STRATEGY_REGISTER_TIMEOUT_MS = 10_000
+export const STRATEGY_PATCH_TIMEOUT_MS = 10_000
+export const STRATEGY_REGISTER_TIMEOUT_TEXT = '未收到主进程注册结果（超时），请刷新列表确认后重试'
+export const STRATEGY_PATCH_TIMEOUT_TEXT = '等待配置生效超时，请查看消息中心通知或稍后刷新'
+
 export interface EditFeedback {
-  phase: 'submitted' | 'effective'
+  phase: 'submitted' | 'effective' | 'failed'
   message: string
 }
 
@@ -203,6 +209,15 @@ export const useStrategiesStore = defineStore('strategies', () => {
   const pendingRegisters = ref<Record<number, string>>({})
   /** 当前界面等待的 request_id（只有与它匹配的 WS 结果才清除等待态） */
   const activeRequestId = ref<number | null>(null)
+  /** 当前等待的注册结果超时定时器（超时兜底；结果到达 / 超时后清除） */
+  let registerTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearRegisterTimer(): void {
+    if (registerTimer !== null) {
+      clearTimeout(registerTimer)
+      registerTimer = null
+    }
+  }
 
   async function registerStrategy(
     body: StrategyCreateBody,
@@ -223,6 +238,17 @@ export const useStrategiesStore = defineStore('strategies', () => {
       pendingRegisters.value = { ...pendingRegisters.value, [requestId]: body.name }
       activeRequestId.value = requestId
       registerPhase.value = 'waiting'
+      clearRegisterTimer()
+      registerTimer = setTimeout(() => {
+        registerTimer = null
+        if (activeRequestId.value !== requestId || registerPhase.value !== 'waiting') return
+        const nextPending = { ...pendingRegisters.value }
+        delete nextPending[requestId]
+        pendingRegisters.value = nextPending
+        activeRequestId.value = null
+        registerPhase.value = 'failed'
+        registerError.value = STRATEGY_REGISTER_TIMEOUT_TEXT
+      }, STRATEGY_REGISTER_TIMEOUT_MS)
       return { ok: true, requestId }
     } catch (e: unknown) {
       const message = strategyApiErrorText(e)
@@ -249,6 +275,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
     delete next[requestId]
     pendingRegisters.value = next
     if (activeRequestId.value !== requestId) return false
+    clearRegisterTimer()
     activeRequestId.value = null
     if (payload.ok === true) {
       registerPhase.value = 'success'
@@ -264,6 +291,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
   /** 重置终态（成功/失败）反馈；等待态只能由匹配的 WS 结果清除，不在此重置 */
   function resetRegisterState(): void {
     if (registerPhase.value === 'waiting') return
+    clearRegisterTimer()
     registerPhase.value = 'idle'
     registerError.value = null
     activeRequestId.value = null
@@ -274,6 +302,16 @@ export const useStrategiesStore = defineStore('strategies', () => {
   const editFeedback = ref<Record<string, EditFeedback>>({})
   /** strategy id → 已提交但尚未在 process_config 镜像中生效的 patch */
   const pendingEdits = ref<Record<string, StrategyPatchBody>>({})
+  /** 每个策略等待配置生效的超时定时器（超时兜底；生效 / 超时 / 失败后清除） */
+  const editTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  function clearEditTimer(id: string): void {
+    const timer = editTimers.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      editTimers.delete(id)
+    }
+  }
 
   async function patchStrategy(
     id: string,
@@ -288,6 +326,21 @@ export const useStrategiesStore = defineStore('strategies', () => {
         ...editFeedback.value,
         [id]: { phase: 'submitted', message: '已提交，等待配置生效' },
       }
+      clearEditTimer(id)
+      editTimers.set(
+        id,
+        setTimeout(() => {
+          editTimers.delete(id)
+          if (!pendingEdits.value[id]) return
+          const nextPending = { ...pendingEdits.value }
+          delete nextPending[id]
+          pendingEdits.value = nextPending
+          editFeedback.value = {
+            ...editFeedback.value,
+            [id]: { phase: 'failed', message: STRATEGY_PATCH_TIMEOUT_TEXT },
+          }
+        }, STRATEGY_PATCH_TIMEOUT_MS),
+      )
       return { ok: true }
     } catch (e: unknown) {
       return { ok: false, message: strategyApiErrorText(e) }
@@ -307,6 +360,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
         const nextPending = { ...pendingEdits.value }
         delete nextPending[id]
         pendingEdits.value = nextPending
+        clearEditTimer(id)
         editFeedback.value = {
           ...editFeedback.value,
           [id]: { phase: 'effective', message: '配置已生效' },

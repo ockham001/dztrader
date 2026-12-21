@@ -45,7 +45,8 @@ inline bool is_regular_file_path(const std::filesystem::path& p) {
     return !p.empty() && std::filesystem::is_regular_file(p, ec) && !ec;
 }
 
-/// 是否存在的可执行普通文件（POSIX 检查 X_OK；Windows 仅检查普通文件存在）。
+/// 是否存在的可执行普通文件（POSIX 检查 X_OK；Windows 无 POSIX 可执行位，沿用
+/// data_import_service.cpp 的 executable_ready 口径：普通文件存在即视为可执行）。
 inline bool is_executable_file(const std::filesystem::path& p) {
     if (!is_regular_file_path(p)) {
         return false;
@@ -261,11 +262,8 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
                 args = raw[field];
             } else if (std::string(field) == "env") {
                 env = raw[field];
-                for (auto it = env.begin(); it != env.end(); ++it) {
-                    if (!it.value().is_string()) {
-                        return detail::strategy_entry_error(
-                            "invalid_strategy_entry", "env value must be a string: " + it.key());
-                    }
+                if (auto err = detail::validate_env_values_string(env)) {
+                    return detail::strategy_entry_error("invalid_strategy_entry", *err);
                 }
             } else {
                 restart = raw[field];
@@ -346,13 +344,18 @@ inline std::optional<std::string> validate_strategy_patch_business(
     }
     const std::filesystem::path exe_path(merged.value("exe", std::string()));
     const std::filesystem::path work_dir(merged.value("work_dir", std::string()));
+    // work_dir 改变会让既有相对路径改基准，需对合并后的全部路径字段重跑边界校验；
+    // 仅改路径字段时只校验本次出现的字段。
+    const bool work_dir_changed = patch.contains("work_dir");
     for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
-        if (!patch.contains(field)) {
+        const bool in_patch = patch.contains(field);
+        if (!work_dir_changed && !in_patch) {
             continue;
         }
-        const std::string value = patch[field].get<std::string>();
+        const std::string value =
+            in_patch ? patch[field].get<std::string>() : merged.value(field, std::string());
         if (value.empty()) {
-            continue;  // 空串 = 清除，无路径可校验
+            continue;  // 缺省/空串 = 清除，无路径可校验
         }
         if (auto err =
                 validate_strategy_path_field(field, value, work_dir, exe_path, ctx.configs_dir)) {

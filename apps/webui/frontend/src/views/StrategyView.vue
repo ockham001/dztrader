@@ -132,7 +132,7 @@ function parseArgsField(raw: string): ParseResult<string[]> {
   return { ok: true, value: parsed.value as string[] }
 }
 
-function parseEnvField(raw: string): ParseResult<Record<string, string | null>> {
+function parseEnvField(raw: string, allowNull = false): ParseResult<Record<string, string | null>> {
   const parsed = parseJsonText(raw, 'env')
   if (!parsed.ok) return parsed
   const value = parsed.value
@@ -142,8 +142,8 @@ function parseEnvField(raw: string): ParseResult<Record<string, string | null>> 
   const out: Record<string, string | null> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (typeof v === 'string') out[k] = v
-    else if (v === null) out[k] = null
-    else return { ok: false, error: `env 的值必须是字符串或 null（key=${k}）` }
+    else if (v === null && allowNull) out[k] = null
+    else return { ok: false, error: `env 的值必须是字符串（key=${k}）` }
   }
   return { ok: true, value: out }
 }
@@ -320,7 +320,8 @@ function buildPatch(item: StrategyItem, form: StrategyFormState): ParseResult<St
     patch.args = r.value
   }
   if (form.env.trim() !== initial.env.trim()) {
-    const r = parseEnvField(form.env)
+    // 编辑路径允许 null：增量语义下 null 表示删除该 key（契约 process RFC 7386）。
+    const r = parseEnvField(form.env, true)
     if (!r.ok) return r
     const initialEnv = item.env ?? {}
     const envPatch: Record<string, string | null> = {}
@@ -602,7 +603,7 @@ async function submitEdit(): Promise<void> {
               :aria-describedby="fieldId('add-env-hint')"
             ></textarea>
             <p :id="fieldId('add-env-hint')" class="strategy-form__hint">
-              JSON 对象，值可为字符串或 null（null 表示删除该变量）；留空使用空对象
+              JSON 对象，值须为字符串（如 {"KEY":"value"}）；留空使用空对象
             </p>
           </div>
         </div>

@@ -363,6 +363,14 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(err.text()).toContain('env 必须是 JSON 对象')
     expect(strategiesApi.create).not.toHaveBeenCalled()
 
+    // 注册（全量角色）env 值只允许字符串：null 是 PATCH 增量删除语义，不得经添加表单提交
+    await control(w, '环境变量').setValue('{"KEY":null}')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    err = w.find('[data-test="strategy-form-error"]')
+    expect(err.text()).toContain('env 的值必须是字符串')
+    expect(strategiesApi.create).not.toHaveBeenCalled()
+
     await control(w, '环境变量').setValue('')
     await control(w, '重启策略').setValue('{"enabled":true,"max_attempts":1}')
     await w.find('[data-test="add-submit"]').trigger('click')

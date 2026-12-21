@@ -158,6 +158,7 @@ protected:
         std::ofstream ofs(path, std::ios::binary);
         ofs << "#!/bin/sh\n";
         ofs.close();
+#if !defined(_WIN32)
         if (executable) {
             std::filesystem::permissions(path,
                                          std::filesystem::perms::owner_exec |
@@ -165,6 +166,9 @@ protected:
                                              std::filesystem::perms::others_exec,
                                          std::filesystem::perm_options::add);
         }
+#else
+        (void)executable;  // Windows 无 POSIX 可执行位（见 platform/strategy_register.h）
+#endif
         return path.string();
     }
 
@@ -449,7 +453,9 @@ TEST_F(StrategyControllerTest, CreatePythonNotExecutableReturns400) {
     use_ready_shm(shm);
     prime_md_source();
     const std::string py = make_file("stg_py.py", false);
-    const std::string bad_python = make_file("python_noexec", false);
+    // 非普通文件（目录）：跨平台「不可执行」（Windows 无 X_OK 位，普通文件即视为可执行）。
+    const std::string bad_python = (dir_ / "python_noexec_dir").string();
+    std::filesystem::create_directories(bad_python);
     const std::string missing_python = (dir_ / "python_missing").string();
 
     for (const std::string& python : {bad_python, missing_python}) {

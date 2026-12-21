@@ -1,6 +1,7 @@
 // 策略注册条目业务校验（#1006 / 契约 process）：策略 ID、条目形状、入口与解释器、
 // md_source 已注册、可选路径边界，以及 SET_PROCESS_CONFIG 策略业务校验。
 #include <dztrader/platform/strategy_register.h>
+#include "test_temp_dir.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -8,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <chrono>
 
 namespace dztrader::test {
 
@@ -19,12 +19,7 @@ namespace {
 class StrategyRegisterValidationTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        const auto base =
-            std::filesystem::temp_directory_path() /
-            ("dz_strategy_register_test_" +
-             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        base_ = base;
-        std::filesystem::remove_all(base_);
+        base_ = dztrader::test::unique_temp_dir("dz_strategy_register_test");
         std::filesystem::create_directories(base_ / "configs");
         std::filesystem::create_directories(base_ / "strat");
         exe_ = base_ / "strat" / "stg_demo";
@@ -46,6 +41,7 @@ protected:
         std::ofstream ofs(path, std::ios::binary);
         ofs << content;
         ofs.close();
+#if !defined(_WIN32)
         if (executable) {
             std::filesystem::permissions(path,
                                          std::filesystem::perms::owner_exec |
@@ -53,6 +49,9 @@ protected:
                                              std::filesystem::perms::others_exec,
                                          std::filesystem::perm_options::add);
         }
+#else
+        (void)executable;  // Windows 无 POSIX 可执行位（见 strategy_register.h 口径）
+#endif
     }
 
     StrategyEntryContext ctx(bool md_registered = true) const {
@@ -163,12 +162,23 @@ TEST_F(StrategyRegisterValidationTest, RejectsEntryNotExecutableAndKindMismatch)
     auto r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "entry_not_executable");
 
+    // 非普通文件（目录）在所有平台都会被拒。
+    const auto not_a_file = base_ / "strat" / "not_a_file";
+    std::filesystem::create_directories(not_a_file);
+    e = minimal_entry();
+    e["exe"] = not_a_file.string();
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "entry_not_executable");
+
+#if !defined(_WIN32)
+    // POSIX：普通文件但无 X_OK 位同样被拒。
     auto non_exec = base_ / "strat" / "plain_bin";
     write_file(non_exec, "x", false);
     e = minimal_entry();
     e["exe"] = non_exec.string();
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "entry_not_executable");
+#endif
 
     e = minimal_entry();
     e["name"] = "stg_py";
@@ -211,9 +221,18 @@ TEST_F(StrategyRegisterValidationTest, PythonStrategyAndExplicitInterpreter) {
     r = validate_strategy_register_entry(bad_py, ctx());
     EXPECT_EQ(r.code, "python_not_executable");
 
-    bad_py["python"] = (base_ / "strat" / "plain_bin");
+    bad_py["python"] = (base_ / "strat" / "not_a_file");
+    std::filesystem::create_directories(base_ / "strat" / "not_a_file");
     r = validate_strategy_register_entry(bad_py, ctx());
     EXPECT_EQ(r.code, "python_not_executable");
+
+#if !defined(_WIN32)
+    auto noexec_py = base_ / "strat" / "python_plain_bin";
+    write_file(noexec_py, "x", false);
+    bad_py["python"] = noexec_py.string();
+    r = validate_strategy_register_entry(bad_py, ctx());
+    EXPECT_EQ(r.code, "python_not_executable");
+#endif
 
     // python 仅 kind=python 合法。
     auto native_with_python = minimal_entry();
@@ -312,6 +331,18 @@ TEST_F(StrategyRegisterValidationTest, PatchBusinessValidationSharesRules) {
         ctx());
     EXPECT_TRUE(r.has_value());
     r = validate_strategy_patch_business(current, nlohmann::json{{"config_path", ""}}, ctx());
+    EXPECT_FALSE(r.has_value());
+
+    // 单独改 work_dir：既有相对路径改基准后落入系统配置目录 → 拒绝；仍合法 → 通过。
+    nlohmann::json merged_rel = current;
+    merged_rel["config_path"] = "sub/config.json";
+    merged_rel["work_dir"] = (base_ / "configs").string();
+    r = validate_strategy_patch_business(
+        merged_rel, nlohmann::json{{"work_dir", (base_ / "configs").string()}}, ctx());
+    EXPECT_TRUE(r.has_value());
+    merged_rel["work_dir"] = (base_ / "strat").string();
+    r = validate_strategy_patch_business(
+        merged_rel, nlohmann::json{{"work_dir", (base_ / "strat").string()}}, ctx());
     EXPECT_FALSE(r.has_value());
 }
 
