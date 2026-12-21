@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
+import type { Ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import StrategyConsoleHost from '../StrategyConsoleHost.vue'
 import {
@@ -19,6 +20,37 @@ import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
+import type { WsConnectionState } from '@/composables/wsClient'
+
+// 可控 WS 客户端：spy subscribe/unsubscribe + 可控 connectionState（参考 LogViewerTab.spec）
+const wsMocks = vi.hoisted(() => ({
+  subscribeStrategyOutput: vi.fn(),
+  unsubscribeStrategyOutput: vi.fn(),
+  state: {} as { ref?: Ref<WsConnectionState> },
+}))
+
+vi.mock('@/composables/wsClient', async () => {
+  const { ref, readonly } = await import('vue')
+  wsMocks.state.ref = ref<WsConnectionState>('connected')
+  return {
+    useWebSocket: () => ({
+      connectionState: readonly(wsMocks.state.ref!),
+      lastError: readonly(ref(null)),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      mdConnect: vi.fn(),
+      mdDisconnect: vi.fn(),
+      tdConnect: vi.fn(),
+      tdDisconnect: vi.fn(),
+      subscribeLog: vi.fn(),
+      unsubscribeLog: vi.fn(),
+      subscribeStrategyOutput: wsMocks.subscribeStrategyOutput,
+      unsubscribeStrategyOutput: wsMocks.unsubscribeStrategyOutput,
+    }),
+    registerHandler: vi.fn(),
+    unregisterHandler: vi.fn(),
+  }
+})
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -65,6 +97,7 @@ let wrappers: VueWrapper[] = []
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
+  wsMocks.state.ref!.value = 'connected'
   localStorage.clear()
   vi.stubGlobal('matchMedia', (query: string) => ({
     media: query,
@@ -133,6 +166,7 @@ describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
     expect(dialog!.querySelector('.ds-floating-window__title')!.textContent).toContain('stg_alpha')
     expect(document.querySelector('[data-test="strategy-console-panel"]')).not.toBeNull()
     expect(strategiesApi.consoleIo).toHaveBeenCalledWith('stg_alpha')
+    expect(wsMocks.subscribeStrategyOutput).toHaveBeenCalledWith('stg_alpha')
     expect(document.querySelector('[data-test="strategy-console-content"]')!.textContent).toBe('buy')
   })
 
@@ -152,6 +186,8 @@ describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
     expect(useStrategyConsole().isOpen.value).toBe(false)
     expect(document.querySelector('[data-test="floating-window"]')).toBeNull()
     expect(document.querySelector('[data-test="strategy-console-panel"]')).toBeNull()
+    // 关闭浮窗=控制台卸载 → 退订策略输出
+    expect(wsMocks.unsubscribeStrategyOutput).toHaveBeenCalledTimes(1)
   })
 
   it('切换另一策略：标题与历史内容切换，并请求对应策略历史', async () => {
@@ -182,6 +218,11 @@ describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
     expect(strategiesApi.consoleIo).toHaveBeenCalledWith('stg_alpha')
     expect(strategiesApi.consoleIo).toHaveBeenCalledWith('stg_beta')
     expect(strategiesApi.consoleIo).toHaveBeenCalledTimes(2)
+    // 切换策略：先退订旧目标再订阅新目标
+    expect(wsMocks.subscribeStrategyOutput.mock.calls.map(c => c[0])).toEqual(['stg_alpha', 'stg_beta'])
+    expect(wsMocks.unsubscribeStrategyOutput).toHaveBeenCalledTimes(1)
+    expect(wsMocks.unsubscribeStrategyOutput.mock.invocationCallOrder[0]!)
+      .toBeLessThan(wsMocks.subscribeStrategyOutput.mock.invocationCallOrder[1]!)
   })
 })
 
@@ -264,5 +305,6 @@ describe('StrategyConsoleHost · 权限（#1010，契约 rest §2.14）', () => 
     expect(document.querySelector('[data-test="floating-window"]')).toBeNull()
     expect(document.querySelector('[data-test="strategy-console-panel"]')).toBeNull()
     expect(strategiesApi.consoleIo).not.toHaveBeenCalled()
+    expect(wsMocks.subscribeStrategyOutput).not.toHaveBeenCalled()
   })
 })

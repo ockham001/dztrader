@@ -82,7 +82,7 @@ protected:
         cfg_.jwt_secret = "test_secret_for_td_recent_hook";
         cfg_.admin_password_is_default = false;
         controller_ = std::make_shared<WsController>(cfg_, repo_, nullptr, nullptr, *mirror_,
-                                                     *md_control_, *td_control_);
+                                                     *md_control_, *td_control_, *process_mirror_);
     }
 
     void TearDown() override {

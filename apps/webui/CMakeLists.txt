@@ -26,6 +26,7 @@ add_library(dzweb_obj OBJECT
     auth_controller.cpp
     ws_controller.cpp
     ws_log_tail.cpp
+    ws_strategy_output.cpp
     db_init.cpp
     repository.cpp
     shm_writer.cpp

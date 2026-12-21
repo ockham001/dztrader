@@ -12,6 +12,7 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <chrono>
 #include <vector>
 
 namespace dztrader::webui {
@@ -39,14 +40,16 @@ WsController::WsController(WebuiConfig cfg,
                            std::shared_ptr<dztrader::platform::LogConfig> self_log,
                            MirrorStore& mirror,
                            MdControlDomainService& md_control,
-                           TdControlDomainService& td_control)
+                           TdControlDomainService& td_control,
+                           ProcessMirror& process_mirror)
     : cfg_(std::move(cfg)),
       repo_(std::move(repo)),
       event_writer_(std::move(event_writer)),
       self_log_(std::move(self_log)),
       mirror_(mirror),
       md_control_(md_control),
-      td_control_(td_control) {
+      td_control_(td_control),
+      process_mirror_(process_mirror) {
     // webui 自身 log_config 镜像初值已移入 main 装配（mirror_store->update），
     // 保证 API-only 模式(无 SHM)下前端连接快照也能看到 webui 自身级别
     // （契约 log：dzweb 自身纳入镜像）。
@@ -179,6 +182,7 @@ void WsController::handleConnectionClosed(const drogon::WebSocketConnectionPtr& 
     }
     sessions_.erase(conn);
     log_tail_.drop(conn.get());
+    strategy_output_.drop(conn.get());
     stop_log_tail_timer_if_idle();  // 无订阅时关闭轮询
     SPDLOG_INFO("ws closed");
 
@@ -266,6 +270,23 @@ void WsController::handle_control_message(const drogon::WebSocketConnectionPtr& 
         const uint64_t seq = msg.value("seq", static_cast<uint64_t>(0));
         log_tail_.handle_unsubscribe(conn.get(), seq, make_send_fn(conn));
         stop_log_tail_timer_if_idle();  // 无订阅时关闭轮询
+    } else if (type == "subscribe_strategy_output") {
+        const auto sit = sessions_.find(conn);
+        const bool is_admin = sit != sessions_.end() && sit->second.is_admin;
+        const std::string strategy_id = payload.value("strategy_id", "");
+        const uint64_t seq = msg.value("seq", static_cast<uint64_t>(0));
+        // 目标必须在进程配置镜像中且为策略条目（category=="strategy" 共享判据）
+        bool exists = false;
+        if (!strategy_id.empty()) {
+            const auto config = process_mirror_.get_process_config(strategy_id);
+            exists = config.has_value() && is_strategy_process_config(*config);
+        }
+        // 校验/订阅替换/ack/error 均由 StrategyOutputSubscriptionManager 统一处理（可单测）
+        strategy_output_.handle_subscribe(conn.get(), strategy_id, seq, is_admin, exists,
+                                          make_send_fn(conn));
+    } else if (type == "unsubscribe_strategy_output") {
+        const uint64_t seq = msg.value("seq", static_cast<uint64_t>(0));
+        strategy_output_.handle_unsubscribe(conn.get(), seq, make_send_fn(conn));
     } else {
         const nlohmann::json err = {{"type", "error"},
                                     {"seq", msg.value("seq", 0)},
@@ -313,6 +334,18 @@ void WsController::send_to_user(const std::string& username,
             SPDLOG_WARN("send_to_user failed | user={} reason=unknown_exception", username);
         }
     }
+}
+
+void WsController::forward_strategy_output(const std::string& strategy_id,
+                                           const std::string& content) {
+    const int64_t ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    strategy_output_.publish_output(strategy_id, ts, content);
+}
+
+void WsController::on_rtn_process_config(const nlohmann::json& payload) {
+    strategy_output_.on_process_config_updated(payload);
 }
 
 void WsController::broadcast_frame(const std::string& type,

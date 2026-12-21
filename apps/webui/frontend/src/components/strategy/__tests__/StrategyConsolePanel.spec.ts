@@ -124,8 +124,8 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
     const log = w.find('[data-test="strategy-console-log"]')
     expect(log.exists()).toBe(true)
     expect(log.attributes('role')).toBe('log')
-    expect(log.attributes('aria-live')).toBe('off')
-    expect(log.attributes('aria-label')).toContain('stg_demo')
+    expect(log.attributes('aria-live')).toBe('polite')
+    expect(log.attributes('aria-label')).toBe('策略控制台 · stg_demo')
     expect(log.attributes('tabindex')).toBe('0')
     // next_cursor=null 时不显示加载更多
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)

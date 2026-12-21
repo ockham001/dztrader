@@ -18,6 +18,7 @@
 #include "md_control_domain_service.h"
 #include "td_control_domain_service.h"
 #include "ws_log_tail.h"
+#include "ws_strategy_output.h"
 
 namespace dztrader::webui {
 
@@ -34,7 +35,8 @@ public:
                  std::shared_ptr<dztrader::platform::LogConfig> self_log,
                  MirrorStore& mirror,
                  MdControlDomainService& md_control,
-                 TdControlDomainService& td_control);
+                 TdControlDomainService& td_control,
+                 ProcessMirror& process_mirror);
     ~WsController() = default;
 
     // 禁止拷贝/移动（引用成员）
@@ -86,6 +88,14 @@ public:
                       const std::string& type,
                       const nlohmann::json& payload);
 
+    /// 转发一条策略输出（DZ_FRAME_OUTPUT_UI，契约 webui-ws §2.3）：ts 取当前 UTC epoch 毫秒，
+    /// 只发给订阅该策略的连接（strategy_output，direction="out"）。
+    void forward_strategy_output(const std::string& strategy_id, const std::string& content);
+
+    /// RTN_PROCESS_CONFIG 全量映射到达：策略被移除/条目非策略时向订阅连接推送
+    /// strategy_output_unsubscribed{reason:"strategy_removed"} 并清除订阅。
+    void on_rtn_process_config(const nlohmann::json& payload);
+
 private:
     WebuiConfig cfg_;
     std::shared_ptr<Repository> repo_;
@@ -105,6 +115,9 @@ private:
     /// 账户级寻址：payload account_id → 注册表解析网关）
     TdControlDomainService& td_control_;
 
+    /// 进程配置镜像（校验 subscribe_strategy_output 目标是否为镜像中的策略条目）
+    ProcessMirror& process_mirror_;
+
     /// 单连接会话状态（日志 tail 订阅由 LogTailManager 按连接身份维护）
     struct Session {
         std::string user_id;
@@ -114,6 +127,9 @@ private:
 
     /// 日志 tail 订阅/轮询状态机（不依赖 drogon 连接对象，可单测）
     LogTailManager log_tail_;
+
+    /// 策略输出订阅状态机（不依赖 drogon 连接对象，可单测）
+    StrategyOutputSubscriptionManager strategy_output_;
 
     /// 日志 tail 惰性定时器（用户裁决：接受 tail 期间 500ms 轮询；无订阅时关闭）
     static constexpr double kLogTailIntervalSec = 0.5;

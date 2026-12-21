@@ -10,6 +10,10 @@
 
 namespace dztrader::webui {
 
+/// 策略条目判据（单一实现）：config 为对象且 category == "strategy"（契约 process）。
+/// 供 StrategyOutputSubscriptionManager / StrategyCtrl 等共用，避免多处重复定义。
+bool is_strategy_process_config(const nlohmann::json& config);
+
 /// 进程镜像:在 dzweb 内存中维护所有子进程的状态和详情快照
 /// 启动序列通过 QUERY_ALL 触发 master 和子进程上报, WsController 收到
 /// RTN_PROCESS_STATUS / RTN_PROCESS_CONFIG / RTN_MD_CONFIG / RTN_MD_STATUS 帧时调用 update_*

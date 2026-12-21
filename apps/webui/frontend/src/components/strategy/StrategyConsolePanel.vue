@@ -1,17 +1,21 @@
 <script setup lang="ts">
 /**
- * 策略控制台只读历史面板（#1010，契约 rest §2.14「控制台历史」/ §4）。
+ * 策略控制台面板（#1010 历史回看 + #1012 实时输出订阅，契约 rest §2.14 / §4；
+ * 契约 webui-ws §2.3 / §3 / §5 第 24 条 / §6）。
  *
- * 本票范围：只读历史回看（游标分页 + 加载 / 空 / 降级 / 错误 / 分页失败 + 截断提示）；
- * 实时输出订阅（#1012）与输入框（#1013）不在此实现。
- *
- * - 打开 / 切换策略时重置并拉第一页（省略 `limit`，沿用服务端默认 200）；用 `sessionToken` 丢弃过期响应
- *   （切换策略 / 卸载后旧响应不得覆盖新状态）。
- * - 只按策略 ID 查询（`GET /api/strategies/{id}/console/io`）；非管理员不发起请求。
+ * - 历史回看（#1010）：游标分页 + 加载 / 空 / 降级 / 错误 / 分页失败 + 截断提示；只按策略 ID
+ *   查询（`GET /api/strategies/{id}/console/io`）；非管理员不发起请求。
+ * - 实时输出（#1012）：打开 / 切换策略先退订旧目标再订阅新目标（单连接至多一个策略订阅），
+ *   订阅先于/同时于加载历史；关闭 / 卸载退订；重连（重新 connected）后重新订阅并重拉历史。
+ *   收到 `strategy_output_unsubscribed` 清除订阅态并按 reason 展示中文提示（不销毁历史）。
+ * - 合并：实时条目经模块级 hub 接收（仅当前策略、仅订阅态），展示行 computed 先对实时条目
+ *   按「方向 + 内容 + 时间窗」对历史行做边界去重（一行只消一条），再按最新在前拼接：
+ *   实时（接收逆序）+ 历史（服务端最新在前）；历史首屏到达前收到的实时条目保留到历史到达。
  * - 行渲染：方向标签（「输入」/「输出」文本，不只靠颜色）+ UTC 毫秒时间戳格式化 +
  *   完整原文 `<pre>`（保留空白 / 换行，不截断、不使用 v-html）。
  * - 分页：`next_cursor !== null` 显示「加载更多」，以 `before_id=next_cursor` 追加到列表尾部；
  *   失败保留已有数据并显示可重试错误。
+ * - 输入框（#1013）不在此实现。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
@@ -19,9 +23,17 @@ import { formatDateTime } from '@/composables/format'
 import {
   strategyConsoleIoErrorText,
   strategyConsoleIoReasonText,
+  strategyOutputUnsubscribedReasonText,
 } from '@/composables/strategyErrors'
+import {
+  findBoundaryDuplicateHistoryId,
+  onStrategyOutput,
+  onStrategyOutputUnsubscribed,
+} from '@/composables/strategyConsoleLive'
+import { useWebSocket } from '@/composables/wsClient'
 import { useAuthStore } from '@/stores/auth'
 import type { StrategyConsoleIoItem } from '@/types/api'
+import type { StrategyOutputDirection, StrategyOutputPayload } from '@/types/generated'
 
 const props = defineProps<{
   strategyId: string
@@ -29,8 +41,24 @@ const props = defineProps<{
 
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.isAdmin)
+const ws = useWebSocket()
 
 type Phase = 'idle' | 'loading' | 'ready' | 'degraded' | 'error'
+
+interface LiveEntry {
+  seq: number
+  message: StrategyOutputPayload
+}
+
+interface DisplayRow {
+  key: string
+  direction: StrategyOutputDirection
+  ts: number
+  content: string
+  /** 仅历史行有 id；实时行无 id（契约 webui-ws §5 第 24 条） */
+  id: number | null
+  live: boolean
+}
 
 const phase = ref<Phase>('idle')
 const items = ref<StrategyConsoleIoItem[]>([])
@@ -39,6 +67,14 @@ const degradedReasonText = ref('')
 const errorText = ref('')
 const loadingMore = ref(false)
 const loadMoreError = ref('')
+
+// 实时输出状态（#1012）
+const liveEntries = ref<LiveEntry[]>([])
+const liveSubscribed = ref(false)
+const liveNotice = ref('')
+let liveSeq = 0
+// 当前已向服务端建立的订阅目标；null = 未订阅（切换 / 关闭 / 收到服务端退订后清空）
+let subscribedStrategyId: string | null = null
 
 // 会话序号：切换策略 / 重置 / 卸载时自增，晚到的旧响应一律丢弃
 let sessionToken = 0
@@ -50,6 +86,21 @@ function resetState(): void {
   errorText.value = ''
   loadingMore.value = false
   loadMoreError.value = ''
+}
+
+function resetLiveState(): void {
+  liveEntries.value = []
+  liveNotice.value = ''
+  liveSubscribed.value = false
+}
+
+/** 本连接仍有策略输出订阅时发退订（切换旧目标 / 关闭 / 卸载 / 失去管理员资格） */
+function unsubscribeStrategyOutputIfNeeded(): void {
+  if (subscribedStrategyId !== null) {
+    ws.unsubscribeStrategyOutput()
+    subscribedStrategyId = null
+  }
+  liveSubscribed.value = false
 }
 
 function isCurrent(token: number, strategyId: string): boolean {
@@ -118,16 +169,107 @@ function retryLoadMore(): void {
   void loadMore()
 }
 
+// 策略输出经模块级 hub 进入面板（wsHandlers → strategyConsoleLive → 本组件）；仅当前策略且
+// 订阅态有效时追加，按接收顺序保存（展示 computed 负责边界去重与最新在前排序）。
+const offStrategyOutput = onStrategyOutput((payload) => {
+  if (!liveSubscribed.value) return
+  if (payload.strategy_id !== props.strategyId) return
+  liveSeq += 1
+  liveEntries.value.push({ seq: liveSeq, message: payload })
+})
+
+const offStrategyOutputUnsubscribed = onStrategyOutputUnsubscribed((payload) => {
+  if (payload.strategy_id !== props.strategyId) return
+  // 服务端已清除本连接的该策略订阅（发送失败 / 策略被移除）：本地同步清订阅态并提示，
+  // 历史列表保留；后续同策略的迟到实时消息不再渲染。
+  subscribedStrategyId = null
+  liveSubscribed.value = false
+  liveNotice.value = `策略 ${payload.strategy_id} 实时输出已停止：${strategyOutputUnsubscribedReasonText(payload.reason)}`
+})
+
+// 契约 webui-ws §5 第 24 条：单实例生命周期——非 admin 或空目标退订并清空；管理员打开 / 切换
+// 策略先退订旧目标，再订阅新目标并加载历史（订阅先于/同时于加载）。
 watch(
   [() => props.strategyId, isAdmin],
   () => {
+    if (!isAdmin.value || !props.strategyId) {
+      unsubscribeStrategyOutputIfNeeded()
+      resetLiveState()
+      void loadFirstPage()
+      return
+    }
+    unsubscribeStrategyOutputIfNeeded()
+    resetLiveState()
+    ws.subscribeStrategyOutput(props.strategyId)
+    subscribedStrategyId = props.strategyId
+    liveSubscribed.value = true
     void loadFirstPage()
   },
   { immediate: true },
 )
 
+// 契约 webui-ws §6：重连成功（旧连接的订阅不延续）后，控制台仍打开则重新订阅并重拉历史。
+// prev 守卫：首连不重复订阅（立即 watch 已处理打开/切换）。
+watch(
+  () => ws.connectionState.value,
+  (state, prev) => {
+    if (state === 'connected' && prev && prev !== 'connected' && isAdmin.value && props.strategyId) {
+      ws.subscribeStrategyOutput(props.strategyId)
+      subscribedStrategyId = props.strategyId
+      liveSubscribed.value = true
+      liveNotice.value = ''
+      void loadFirstPage()
+    }
+  },
+)
+
+// 展示行：先对全部实时条目按接收顺序做边界去重（同方向 + 同内容 + 时间窗内对未认领的历史行
+// 匹配，命中则跳过该实时行），再拼接实时（逆序 → 最新在前）+ 历史（服务端最新在前）。
+const rows = computed<DisplayRow[]>(() => {
+  const historyItems = items.value
+  const claimed = new Set<number>()
+  const liveKept: LiveEntry[] = []
+  for (const entry of liveEntries.value) {
+    const duplicateId = findBoundaryDuplicateHistoryId(historyItems, entry.message, claimed)
+    if (duplicateId !== null) {
+      claimed.add(duplicateId)
+      continue
+    }
+    liveKept.push(entry)
+  }
+  const result: DisplayRow[] = []
+  for (const entry of liveKept.reverse()) {
+    result.push({
+      key: `l-${entry.seq}`,
+      direction: entry.message.direction,
+      ts: entry.message.ts,
+      content: entry.message.content,
+      id: null,
+      live: true,
+    })
+  }
+  for (const row of historyItems) {
+    result.push({
+      key: `h-${row.id}`,
+      direction: row.direction,
+      ts: row.ts,
+      content: row.content,
+      id: row.id,
+      live: false,
+    })
+  }
+  return result
+})
+
 onBeforeUnmount(() => {
   sessionToken += 1
+  if (subscribedStrategyId !== null) {
+    ws.unsubscribeStrategyOutput()
+    subscribedStrategyId = null
+  }
+  liveSubscribed.value = false
+  offStrategyOutput()
+  offStrategyOutputUnsubscribed()
 })
 
 function directionLabel(direction: string): string {
@@ -152,6 +294,15 @@ function formatTimestamp(ts: number): string {
     <p class="strategy-console__truncated-note" data-test="strategy-console-truncated-note">
       单条输出可能已在策略 SDK 写侧按单页上限截断
     </p>
+
+    <div
+      v-if="liveNotice"
+      class="ds-alert ds-alert--warning strategy-console__alert"
+      role="status"
+      data-test="strategy-console-live-unsubscribed"
+    >
+      <span>{{ liveNotice }}</span>
+    </div>
 
     <div
       v-if="phase === 'loading'"
@@ -200,13 +351,13 @@ function formatTimestamp(ts: number): string {
       <div
         class="strategy-console__log"
         role="log"
-        aria-live="off"
-        :aria-label="`策略控制台历史 · ${strategyId}`"
+        aria-live="polite"
+        :aria-label="`策略控制台 · ${strategyId}`"
         tabindex="0"
         data-test="strategy-console-log"
       >
         <p
-          v-if="items.length === 0"
+          v-if="rows.length === 0"
           class="strategy-console__state"
           data-test="strategy-console-empty"
         >
@@ -214,12 +365,13 @@ function formatTimestamp(ts: number): string {
         </p>
         <ol v-else class="strategy-console__list">
           <li
-            v-for="row in items"
-            :key="row.id"
+            v-for="row in rows"
+            :key="row.key"
             class="strategy-console__item"
             data-test="strategy-console-item"
             :data-direction="row.direction"
-            :data-item-id="row.id"
+            :data-item-id="row.id ?? undefined"
+            :data-live="row.live ? 'true' : undefined"
           >
             <div class="strategy-console__meta">
               <span

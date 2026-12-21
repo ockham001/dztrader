@@ -34,6 +34,11 @@ import {
   useStrategiesStore,
 } from '@/stores/strategies'
 import type { StrategyConsoleConfig } from '@/types/api'
+import {
+  onStrategyOutput,
+  onStrategyOutputUnsubscribed,
+  resetStrategyConsoleLiveForTest,
+} from '@/composables/strategyConsoleLive'
 
 function dispatch(type: string, payload: unknown, instanceId?: string): void {
   const handler = registered.get(type)
@@ -247,5 +252,46 @@ describe('wsHandlers · strategy_console_config（#1011，契约 webui-ws §2.1/
     expect(store.consoleConfigFeedback).toEqual({
       phase: 'success', message: STRATEGY_CONSOLE_CONFIG_SUCCESS_TEXT,
     })
+  })
+})
+
+describe('wsHandlers · strategy_output / strategy_output_unsubscribed（#1012，契约 webui-ws §2.3）', () => {
+  it('注册两个实时控制消息 handler；ack 不注册 handler（仅表示受理，契约 §2.4）', () => {
+    expect(registered.has('strategy_output')).toBe(true)
+    expect(registered.has('strategy_output_unsubscribed')).toBe(true)
+    expect(registered.has('subscribe_strategy_output_ack')).toBe(false)
+    expect(registered.has('unsubscribe_strategy_output_ack')).toBe(false)
+  })
+
+  it('分发经模块级 hub 转发归一后的载荷；非法载荷丢弃', () => {
+    const onOutput = vi.fn()
+    const onUnsubscribed = vi.fn()
+    const offOutput = onStrategyOutput(onOutput)
+    const offUnsubscribed = onStrategyOutputUnsubscribed(onUnsubscribed)
+    try {
+      dispatch('strategy_output', {
+        strategy_id: 'stg_x', direction: 'out', ts: 1700000000123, content: 'hello',
+      })
+      dispatch('strategy_output', { strategy_id: 'stg_x', direction: 'bad', ts: 1, content: 'x' })
+      dispatch('strategy_output_unsubscribed', { strategy_id: 'stg_x', reason: 'send failures' })
+      dispatch('strategy_output_unsubscribed', { strategy_id: 'stg_x', reason: 'brand_new_reason' })
+      dispatch('strategy_output_unsubscribed', { strategy_id: '', reason: 'send failures' })
+
+      expect(onOutput).toHaveBeenCalledTimes(1)
+      expect(onOutput).toHaveBeenCalledWith({
+        strategy_id: 'stg_x', direction: 'out', ts: 1700000000123, content: 'hello',
+      })
+      expect(onUnsubscribed).toHaveBeenCalledTimes(2)
+      expect(onUnsubscribed).toHaveBeenNthCalledWith(1, {
+        strategy_id: 'stg_x', reason: 'send failures',
+      })
+      expect(onUnsubscribed).toHaveBeenNthCalledWith(2, {
+        strategy_id: 'stg_x', reason: 'brand_new_reason',
+      })
+    } finally {
+      offOutput()
+      offUnsubscribed()
+      resetStrategyConsoleLiveForTest()
+    }
   })
 })

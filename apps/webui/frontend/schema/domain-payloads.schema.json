@@ -1234,6 +1234,54 @@
         "max_total_rows": { "type": "integer", "description": "全部策略保留的最大 I/O 历史总数（正整数；默认 100000），超出按最旧优先删除" },
         "cleanup_interval_sec": { "type": "integer", "description": "后台清理周期秒数（正整数；默认 3600；主进程校验 >0 且低于 60 钳为 60 后生效）" }
       }
+    },
+    "StrategyOutputDirection": {
+      "type": "string",
+      "enum": ["in", "out"],
+      "description": "策略输出方向（契约 webui-ws §2.3 strategy_output：in = dzweb 接受控制台输入的回显，out = OUTPUT_UI 转发）"
+    },
+    "StrategyOutputPayload": {
+      "type": "object",
+      "required": ["strategy_id", "direction", "ts", "content"],
+      "additionalProperties": false,
+      "description": "策略控制台实时输出（契约 webui-ws §2.3 strategy_output / 契约 rest §2.14）：按连接定向发送、只发订阅该策略的连接，不是镜像域、不进 snapshot / td_recent、不广播",
+      "properties": {
+        "strategy_id": { "type": "string", "description": "订阅的策略 ID（与订阅目标一致）" },
+        "direction": { "$ref": "#/$defs/StrategyOutputDirection" },
+        "ts": { "type": "integer", "description": "UTC epoch 毫秒：out 取 dzweb 收到并转发 OUTPUT_UI 的时刻，in 取 dzweb 接受输入的时刻；与策略库落库 ts（主进程收帧时刻）可能毫秒级不同、不要求相等" },
+        "content": { "type": "string", "description": "完整原文（可能已在 SDK 写侧按单页上限截断，最大约 1 MiB；非法 UTF-8 字节已替换为 U+FFFD）" }
+      }
+    },
+    "StrategyOutputUnsubscribedReason": {
+      "type": "string",
+      "enum": ["send failures", "strategy_removed"],
+      "description": "服务端主动退订策略输出的原因（契约 webui-ws §2.3 strategy_output_unsubscribed：send failures = 连续发送失败，沿用 log tail 连续失败 3 次口径；strategy_removed = 策略被移除等）"
+    },
+    "StrategyOutputUnsubscribedPayload": {
+      "type": "object",
+      "required": ["strategy_id", "reason"],
+      "additionalProperties": false,
+      "description": "服务端主动退订策略输出通知（契约 webui-ws §2.3 strategy_output_unsubscribed）：发送后清除该连接对应的策略输出订阅",
+      "properties": {
+        "strategy_id": { "type": "string", "description": "被退订的策略 ID" },
+        "reason": { "$ref": "#/$defs/StrategyOutputUnsubscribedReason" }
+      }
+    },
+    "SubscribeStrategyOutputAck": {
+      "type": "object",
+      "required": ["strategy_id"],
+      "additionalProperties": false,
+      "description": "subscribe_strategy_output 控制消息 ACK（契约 webui-ws §2.4）：仅表示 dzweb 已受理（已替换本连接旧订阅并写入事件通道），不代表已有数据",
+      "properties": {
+        "strategy_id": { "type": "string", "description": "原样回填的订阅策略 ID" }
+      }
+    },
+    "UnsubscribeStrategyOutputAck": {
+      "type": "object",
+      "required": [],
+      "additionalProperties": false,
+      "description": "unsubscribe_strategy_output 控制消息 ACK（契约 webui-ws §2.4）：空载荷，仅表示已清除本连接的策略输出订阅",
+      "properties": {}
     }
   }
 }

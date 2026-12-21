@@ -121,7 +121,7 @@ page_size 仅人工经配置文件修改（SET 帧完全跳过该字段，无程
 - **保留配置与配置帧**：`dztraderd.json` 的 `strategy_console` 段（`max_rows_per_strategy` 默认 5000 / `max_age_days` 默认 30 / `max_total_rows` 默认 100000 / `cleanup_interval_sec` 默认 3600，校验 >0、低于 60 钳为 60 后生效并持久化）由 `ShmManager` 构造期经 `apps/master/config.{h,cpp}` 的 `load_strategy_console_config` 加载：段缺失或非法（缺字段/非整数/≤0）→ 记 WARN、默认值生效并原子写回四字段自愈（保留其它 section）；不引入 `flush_interval_ms`，SET/持久化只写规范四字段（额外字段被剥离）。`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`（无 `instance_id`，第一层处理）校验通过并持久化后更新内存生效值、按新 `cleanup_interval_sec` 重排清理定时器，回全量新值 `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（含钳制后的值）；非法或持久化失败 → 旧值保留 + 日志 + `NOTIFY_UI` 错误 + 回全量旧值。启动初始化完成与 `QUERY_FULL_SNAPSHOT`（`report_full_snapshot`）各推一条 `RTN_STRATEGY_CONSOLE_CONFIG`。
 - **清理维护任务**：io_context 上的低频 `strategy_cleanup_timer_` 按当前 `cleanup_interval_sec` 触发（新配置立即用于下一次触发；不是数据轮询、不在 io_context 线程执行 SQLite），只向写线程投递清理命令，由写线程在其 SQLite 连接上执行 `platform::cleanup_strategy_io`：按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 按 `id` 升序删最旧（`idx_strategy_io_sid_id`）→ 总量超 `max_total_rows` 按 `ts,id` 升序删最旧（`idx_strategy_io_ts`）；每批最多 256 行、每批一个短事务（`BEGIN IMMEDIATE`…`COMMIT/ROLLBACK`）、批间让出并检查中止；只删 `strategy_io` 表，不触碰其它/未来备份表。清理后先在维护阶段把 `busy_timeout` 临时降为 200ms（结束后恢复）；`freelist_count > 0` 且占比 ≥25% 时尽力 `VACUUM`（捕获 BUSY/LOCKED 不抛异常），随后执行 `PRAGMA wal_checkpoint(TRUNCATE)`（best-effort）；统计写入 `StrategyIoCleanupStats` 并记 INFO/ERROR。
 - **降级与只读侧**：策略库不可用不阻塞主进程启动；dzweb 经 `query_strategy_io` 只读打开（`busy_timeout=200ms`）并在缺失/版本不符/损坏/等锁/查询失败时返回五码降级（不建库、不改名重建），见 [dzweb](dzweb.md)「策略控制台历史只读」。
-- **后续票范围**：WS 实时输出与订阅属 #1012；控制台输入属 #1013。
+- **后续票范围**：控制台输入属 #1013；dzweb 侧 WS 实时输出订阅已由 #1012 落地（见 [dzweb](dzweb.md)「策略控制台实时输出订阅（#1012）」）。
 
 ## 设计原则
 

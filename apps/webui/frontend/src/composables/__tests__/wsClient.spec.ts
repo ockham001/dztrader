@@ -324,6 +324,27 @@ describe('wsClient 连接生命周期与消息协议', () => {
     expect(ws.sent).toHaveLength(0)
   })
 
+  it('C2S 策略输出订阅报文：type/seq/payload（subscribe 带 strategy_id，unsubscribe 无 payload）', async () => {
+    const {
+      connect, subscribeStrategyOutput, unsubscribeStrategyOutput, useWebSocket,
+    } = await loadClient()
+    const client = useWebSocket()
+    expect(typeof client.subscribeStrategyOutput).toBe('function')
+    expect(typeof client.unsubscribeStrategyOutput).toBe('function')
+
+    connect()
+    const ws = FakeWebSocket.instances[0]!
+    ws.simulateOpen()
+
+    subscribeStrategyOutput('stg_x')
+    unsubscribeStrategyOutput()
+
+    expect(ws.sent.map(raw => JSON.parse(raw))).toEqual([
+      { type: 'subscribe_strategy_output', seq: 1, payload: { strategy_id: 'stg_x' } },
+      { type: 'unsubscribe_strategy_output', seq: 2 },
+    ])
+  })
+
   it('blob 消息解析失败不产生未处理拒绝', async () => {
     const { connect } = await loadClient()
     connect()
