@@ -251,6 +251,12 @@ int main(int argc, char* argv[]) {
     // 数据竞争。 本重构 LogCtrl 直调 self_log_ + 写 mirror_ 依赖此串行化（HTTP 与 WS 回调同在 IO
     // 线程）
     drogon::app().setThreadNum(1);
+    // 策略配置在线编辑（#1009，契约 rest §2.14）：单次配置内容上限 1 MiB，但保存请求体是
+    // JSON 字符串（转义最坏可到 2 倍）。drogon 默认 client_max_body_size = 1 MiB 会在进入
+    // handler 前就回 413，使合法的 1 MiB 配置保存被拒，且超限时拿不到 413 `config_too_large`
+    // 的 JSON 错误体。放到 4 MiB：覆盖 1 MiB 内容 + JSON 转义开销，超限内容由 handler
+    // 返回带 code 的 413。
+    drogon::app().setClientMaxBodySize(4 * 1024 * 1024);
     // 暴露面告警（#201）：管理面无 TLS、JWT 存 localStorage，监听非回环地址即在对端明文可达。
     // 仅告警，不改变监听行为/退出码/健康检查；默认值 0.0.0.0 由维护者决定，保持不动。
     if (!dztrader::webui::is_loopback_listen(cfg.server_listen)) {

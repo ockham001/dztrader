@@ -6,16 +6,19 @@
  * `dzmd_*`）与策略 SDK 都用这一个实现，取代此前各自复制的 8 份「写 tmp → 检查 →
  * rename」序列。语义变更按公开面流程走（ADR 0020 决策 2）。
  *
- * 三个入口：
+ * 四个入口：
  *
- *   - {@link save_json_atomic}：同目录 `<path>.tmp` → 写全 → 三步流状态检查 → `rename`
- *     原子替换 → 失败清理 tmp、**旧文件保持原样**。**不创建父目录**、**不备份损坏
- *     文件**——这两项是调用方的策略差异（缺失自愈 vs 严格拒绝），不在此处定夺。
+ *   - {@link save_text_atomic}：字节 / 文本落盘原语——同目录 `<path>.tmp` → 写全 →
+ *     三步流状态检查 → `rename` 原子替换 → 失败清理 tmp、**旧文件保持原样**。
+ *     **不创建父目录**、**不备份损坏文件**——这两项是调用方的策略差异（缺失自愈 vs
+ *     严格拒绝），不在此处定夺。
+ *   - {@link save_json_atomic}：在 `save_text_atomic` 之上做 `dump(2)` 序列化
+ *     （2 空格缩进、不追加结尾换行），落盘语义完全委托前者。
  *   - {@link try_backup_corrupt_file}：把损坏文件改名为 `<path>.corrupt.<秒级时间戳>`，
  *     尽力而为（失败不抛，由调用方决定记日志还是忽略）。
  *   - {@link read_json_object}：读 + 解析 + 根必须是 object。
  *
- * 为什么这三件事要共用：它们是「怎么把字节安全落到磁盘」的实现细节，与「写哪个
+ * 为什么这些事要共用：它们是「怎么把字节安全落到磁盘」的实现细节，与「写哪个
  * section / 整文件替换还是补丁」是两件事。此前 8 处各抄一遍，导致 `dump(2)` 的字节
  * 格式、三步检查、`.corrupt` 命名规则都可能各自漂移（ADR 0077 Context 有清单）。
  *
@@ -143,31 +146,29 @@ inline void write_file_contents(const std::filesystem::path& tmp_path, std::stri
 }  // namespace atomic_file_internal
 
 /**
- * @brief 原子写 JSON 文件（2 空格缩进、不追加结尾换行）
+ * @brief 原子写任意文本 / 字节到文件（同目录 `<path>.tmp` + rename）
  *
- * 流程：同目录 `<path>.tmp` → 写满并显式 close（检查流状态）→ `std::filesystem::rename`
- * 原子替换。失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**
+ * 流程：同目录 `<path>.tmp` → 写满并显式 close（三步流状态检查，见
+ * {@link atomic_file_internal::write_file_contents}）→ `std::filesystem::rename` 原子
+ * 替换。失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**
  * （缺失配置的父目录创建由调用方的缺失自愈逻辑负责）、**不备份损坏文件**
- * （是否备份由调用方按自己的策略决定，见 {@link try_backup_corrupt_file}）。
+ * （是否备份由调用方按自己的策略决定，见 {@link try_backup_corrupt_file}）、
+ * **不做 fsync**（持久性保证见文件头「落盘保证」与 ADR 0076 / ADR 0077）。
  *
- * 字节格式 `dump(2)` 在此收口：2 空格缩进、不追加结尾换行。此前 8 处各写一次，是
- * 格式漂移的隐患（ADR 0077）。
+ * 内容逐字节写入，不做换行 / 编码转换（`std::ios::binary`）。
  *
- * @param path     目标文件路径
- * @param document 要写入的 JSON（整份 document 或调用方组装好的 section 对象）
+ * @param path 目标文件路径
+ * @param text 要写入的文本 / 字节（UTF-8 或任意二进制均由调用方保证语义）
  * @throw std::runtime_error 打开 / 写入 / close / rename 失败
  */
-inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::json& document) {
+inline void save_text_atomic(const std::filesystem::path& path, std::string_view text) {
     using namespace atomic_file_internal;
 
     std::filesystem::path tmp_path = path;
     tmp_path += std::string(TMP_SUFFIX);
 
-    // 先序列化再落盘：dump 失败（含非法 UTF-8）不会留下半截临时文件
-    const std::string text = document.dump(2);
-
     try {
-        atomic_file_internal::write_file_contents(tmp_path, text);
+        write_file_contents(tmp_path, text);
     } catch (...) {
         remove_temp_file_best_effort(tmp_path);
         throw;
@@ -181,6 +182,26 @@ inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::
                                  " to=" + quoted_path(path) +
                                  " error=" + quote_value(rename_error.message()));
     }
+}
+
+/**
+ * @brief 原子写 JSON 文件（2 空格缩进、不追加结尾换行）
+ *
+ * 先 `dump(2)` 序列化，再委托 {@link save_text_atomic} 落盘（同目录临时文件 + 三步流
+ * 状态检查 + `rename`；失败清理 tmp、旧文件保持原样、不创建父目录、不备份损坏文件）。
+ * 先序列化再落盘保证 `dump` 失败（含非法 UTF-8）不会留下半截临时文件。
+ *
+ * 字节格式 `dump(2)` 在此收口：2 空格缩进、不追加结尾换行。此前 8 处各写一次，是
+ * 格式漂移的隐患（ADR 0077）。
+ *
+ * @param path     目标文件路径
+ * @param document 要写入的 JSON（整份 document 或调用方组装好的 section 对象）
+ * @throw std::runtime_error 打开 / 写入 / close / rename 失败
+ */
+inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::json& document) {
+    // 先序列化再落盘：dump 失败（含非法 UTF-8）不会留下半截临时文件
+    const std::string text = document.dump(2);
+    save_text_atomic(path, text);
 }
 
 /**

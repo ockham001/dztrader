@@ -26,8 +26,25 @@ vi.mock('@/api/strategies', () => ({
     stop: vi.fn(),
     remove: vi.fn(),
     file: vi.fn(),
+    saveConfig: vi.fn(),
     logs: vi.fn(),
     logContent: vi.fn(),
+  },
+}))
+
+// 查看器内的配置编辑器用 textarea 替身（CodeMirror 真实挂载由 StrategyConfigEditor.spec.ts 覆盖）。
+vi.mock('@/components/strategy/StrategyConfigEditor.vue', () => ({
+  __esModule: true,
+  default: {
+    name: 'StrategyConfigEditor',
+    props: ['modelValue', 'disabled', 'format', 'ariaLabel'],
+    emits: ['update:modelValue'],
+    template: '<textarea '
+      + 'data-test="strategy-config-editor" '
+      + ':value="modelValue" '
+      + ':disabled="disabled" '
+      + ':data-format="format" '
+      + '@input="$emit(\'update:modelValue\', $event.target.value)" />',
   },
 }))
 
@@ -852,6 +869,43 @@ describe('StrategyView · 查看内容（#1008，契约 rest §2.14 / §4）', (
     expect(w.findAll('[role="tab"]')).toHaveLength(0)
     expect(w.findAll('button').map(b => b.text().trim())).not.toContain('查看内容')
     expect(strategiesApi.file).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('内容查看器跟随实时策略状态（#1009）：同一策略状态变化后配置 tab 的禁用原因 / 可编辑态同步更新', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_live_cfg', {
+        enabled: true, state: 'Running', pid: 10, config_path: '/data/live.json',
+      }),
+    ])
+    vi.mocked(strategiesApi.file).mockImplementation(async (_id, kind) => (
+      kind === 'config'
+        ? { content: '{"live":1}\n', truncated: false, etag: 'etag-live-1' }
+        : { content: 'src', truncated: false }
+    ))
+    const w = await mountView(true)
+    await row(w, 'stg_live_cfg').find('[data-test="strategy-content-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="strategy-tab-config"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"live":1}')
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').text())
+      .toBe('策略运行中，停止后才能编辑配置')
+    expect(w.find('[data-test="strategy-config-editor"]').exists()).toBe(false)
+
+    // 同一策略（name 不变）实时状态变为可编辑：列表刷新后查看器按 name 派生拿到新对象
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_live_cfg', {
+        enabled: false, state: 'Stopped', pid: 0, config_path: '/data/live.json',
+      }),
+    ])
+    await w.find('[data-test="strategy-refresh-btn"]').trigger('click')
+    await flushPromises()
+    const editor = w.find('[data-test="strategy-config-editor"]')
+    expect(editor.exists()).toBe(true)
+    expect((editor.element as HTMLTextAreaElement).value).toBe('{"live":1}\n')
+    expect(w.find('[data-test="strategy-config-save-btn"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
     w.unmount()
   })
 })

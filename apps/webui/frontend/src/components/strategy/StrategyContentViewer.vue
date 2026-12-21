@@ -1,12 +1,14 @@
 <script setup lang="ts">
 /**
- * 策略只读内容查看器（#1008，契约 rest §2.14 / §4）。
+ * 策略内容查看器（#1008 只读查看 + #1009 配置在线编辑，契约 rest §2.14 / §4）。
  *
  * 按策略条目的已登记字段展示标签页（契约 rest §4：只展示已登记入口，未登记不显示对应入口）：
  * - 源码（entry_source）恒显示；配置 / 简介 / 日志仅当 config_path / readme_path / logs_dir
  *   为非空字符串时显示（缺失 / 空串 / 纯空白视为未登记，不渲染标签也不发请求）；
  * - 源码 / 配置 / 简介：GET /api/strategies/{id}/file?kind=...，各自缓存；
- *   配置只读展示（无编辑控件，编辑在 #1009 独立实现）；简介经 SafeMarkdown 安全渲染。
+ *   配置：仅按后端可编辑条件（enabled=false && state=Stopped 或 state=Crashed &&
+ *   !restart_pending）开放 CodeMirror 编辑器与保存（PUT .../config，内容 + etag），
+ *   其余状态只读展示并说明禁用原因；409 / 语法错误按 code 分类展示；简介经 SafeMarkdown 安全渲染。
  * - 日志：GET .../logs 列表 + GET .../logs/content?name=...，仅手动刷新，不做轮询 / 实时 tail；
  *   已登记字段但 API 返回 404 file_not_registered（镜像过期兜底）时显示「未登记日志目录」空态。
  *
@@ -14,14 +16,27 @@
  * 不在可见集合（登记字段收缩等）时回落「源码」；sessionToken / logContentSeq 丢弃过期响应，
  * 防快速切换时旧策略内容串台。
  */
-import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, reactive, ref, useId, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import SafeMarkdown from '@/components/strategy/SafeMarkdown.vue'
+import { ConfigEditorError, ConfigEditorLoading } from '@/components/strategy/StrategyConfigEditorFallbacks'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
-import { strategyApiErrorText } from '@/composables/strategyErrors'
+import {
+  strategyApiErrorText,
+  strategyConfigDisabledReason,
+  strategyConfigSaveErrorText,
+} from '@/composables/strategyErrors'
 import { formatBytes } from '@/composables/format'
 import type { StrategyFileKind, StrategyItem, StrategyLogItem } from '@/types/api'
+
+// 配置编辑器懒加载（#1009）：CodeMirror 6 只在本组件被拉取时才进入 chunk，不进路由主 bundle。
+const StrategyConfigEditor = defineAsyncComponent({
+  loader: () => import('@/components/strategy/StrategyConfigEditor.vue'),
+  loadingComponent: ConfigEditorLoading,
+  errorComponent: ConfigEditorError,
+  delay: 0,
+})
 
 type TabKey = StrategyFileKind | 'logs'
 
@@ -65,6 +80,7 @@ interface TextTabState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   content: string
   truncated: boolean
+  etag: string
   error: string
 }
 
@@ -84,7 +100,7 @@ interface LogContentState {
 }
 
 function emptyTextTab(): TextTabState {
-  return { status: 'idle', content: '', truncated: false, error: '' }
+  return { status: 'idle', content: '', truncated: false, etag: '', error: '' }
 }
 
 const activeTab = ref<TabKey>('entry_source')
@@ -111,10 +127,52 @@ const modalTitle = computed(() => (
   props.strategy ? `查看内容 · ${props.strategy.name}` : '查看内容'
 ))
 
+// ===== 配置在线编辑（#1009，契约 rest §2.14「配置保存」/ §4）=====
+const configDraft = ref('')
+const configEtag = ref('')
+const configBaseline = ref('')
+const configSaveError = ref('')
+const configSaveErrorCode = ref('')
+const configSaveSuccess = ref('')
+const configSaving = ref(false)
+const configReloading = ref(false)
+// 进入配置 tab 时可编辑 → 挂载编辑器；此后策略变不可编辑只转只读（保留草稿 / etag）。
+const configEditorMounted = ref(false)
+
+/** 配置可编辑条件（契约 rest §4 / §2.14）：仅 Stopped 且 enabled=false，或 Crashed 且未挂起重启 */
+function isConfigEditable(strategy: StrategyItem | null): boolean {
+  if (!strategy) return false
+  return (strategy.enabled === false && strategy.state === 'Stopped')
+    || (strategy.state === 'Crashed' && strategy.restart_pending === false)
+}
+
+const configEditable = computed(() => isConfigEditable(props.strategy))
+const configDisabledReason = computed(() => strategyConfigDisabledReason(props.strategy))
+const configFormat = computed(() => (
+  typeof props.strategy?.config_path === 'string' ? props.strategy.config_path : ''
+))
+
+function apiErrorCode(error: unknown): string {
+  return error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : ''
+}
+
+function resetConfigEditing(): void {
+  configDraft.value = ''
+  configEtag.value = ''
+  configBaseline.value = ''
+  configSaveError.value = ''
+  configSaveErrorCode.value = ''
+  configSaveSuccess.value = ''
+  configSaving.value = false
+  configReloading.value = false
+  configEditorMounted.value = false
+}
+
 function resetTextTab(state: TextTabState): void {
   state.status = 'idle'
   state.content = ''
   state.truncated = false
+  state.etag = ''
   state.error = ''
 }
 
@@ -132,6 +190,7 @@ function resetAll(): void {
   sessionToken += 1
   logContentSeq += 1
   activeTab.value = 'entry_source'
+  resetConfigEditing()
   resetTextTab(fileStates.entry_source)
   resetTextTab(fileStates.config)
   resetTextTab(fileStates.readme)
@@ -157,17 +216,102 @@ async function loadFileTab(kind: StrategyFileKind): Promise<void> {
   state.status = 'loading'
   state.content = ''
   state.truncated = false
+  state.etag = ''
   state.error = ''
+  if (kind === 'config') {
+    configDraft.value = ''
+    configBaseline.value = ''
+    configEtag.value = ''
+    configSaveError.value = ''
+    configSaveErrorCode.value = ''
+    configSaveSuccess.value = ''
+    configReloading.value = false
+  }
   try {
     const resp = await strategiesApi.file(strategy.name, kind)
     if (token !== sessionToken) return
     state.content = typeof resp?.content === 'string' ? resp.content : ''
     state.truncated = resp?.truncated === true
+    state.etag = typeof resp?.etag === 'string' ? resp.etag : ''
     state.status = 'ready'
+    if (kind === 'config') {
+      configDraft.value = state.content
+      configBaseline.value = state.content
+      configEtag.value = state.etag
+      configSaveError.value = ''
+      configSaveErrorCode.value = ''
+      configSaveSuccess.value = ''
+    }
   } catch (e: unknown) {
     if (token !== sessionToken) return
     state.error = strategyApiErrorText(e)
     state.status = 'error'
+  }
+}
+
+/** 保存配置：PUT /api/strategies/{id}/config（内容 + 当前 etag）；200 后更新 etag / baseline。 */
+async function saveConfig(): Promise<void> {
+  const strategy = props.strategy
+  if (!props.open || !strategy || !configEditable.value || configSaving.value) return
+  if (fileStates.config.status !== 'ready') return
+  const token = sessionToken
+  configSaving.value = true
+  configSaveError.value = ''
+  configSaveErrorCode.value = ''
+  configSaveSuccess.value = ''
+  try {
+    const resp = await strategiesApi.saveConfig(strategy.name, {
+      content: configDraft.value,
+      etag: configEtag.value,
+    })
+    if (token !== sessionToken) return
+    const nextEtag = typeof resp?.etag === 'string' ? resp.etag : ''
+    configEtag.value = nextEtag
+    fileStates.config.etag = nextEtag
+    configBaseline.value = configDraft.value
+    fileStates.config.content = configDraft.value
+    configSaveSuccess.value = '配置已保存'
+  } catch (e: unknown) {
+    if (token !== sessionToken) return
+    configSaveSuccess.value = ''
+    configSaveError.value = strategyConfigSaveErrorText(e)
+    configSaveErrorCode.value = apiErrorCode(e)
+  } finally {
+    if (token === sessionToken) configSaving.value = false
+  }
+}
+
+/** etag 冲突后重新加载：重新 GET config，覆盖编辑器内容与 etag，清错误 / 成功态。 */
+async function reloadConfig(): Promise<void> {
+  const strategy = props.strategy
+  if (!props.open || !strategy || !isTabVisible('config', strategy)) return
+  if (configReloading.value) return
+  const token = sessionToken
+  configReloading.value = true
+  configSaveSuccess.value = ''
+  try {
+    const resp = await strategiesApi.file(strategy.name, 'config')
+    if (token !== sessionToken) return
+    const content = typeof resp?.content === 'string' ? resp.content : ''
+    const etag = typeof resp?.etag === 'string' ? resp.etag : ''
+    fileStates.config.content = content
+    fileStates.config.truncated = resp?.truncated === true
+    fileStates.config.etag = etag
+    fileStates.config.error = ''
+    fileStates.config.status = 'ready'
+    configDraft.value = content
+    configBaseline.value = content
+    configEtag.value = etag
+    configSaveError.value = ''
+    configSaveErrorCode.value = ''
+    configSaveSuccess.value = ''
+  } catch (e: unknown) {
+    if (token !== sessionToken) return
+    configSaveSuccess.value = ''
+    configSaveError.value = strategyConfigSaveErrorText(e)
+    configSaveErrorCode.value = apiErrorCode(e)
+  } finally {
+    if (token === sessionToken) configReloading.value = false
   }
 }
 
@@ -276,8 +420,17 @@ function onTabListKeydown(e: KeyboardEvent): void {
   })
 }
 
+// 配置已加载且可编辑 → 挂载编辑器；此后策略实时变为不可编辑只转只读（保留草稿 / etag）。
 watch(
-  () => [props.open, props.strategy?.name] as const,
+  [() => fileStates.config.status, configEditable],
+  ([status, editable]) => {
+    if (status === 'ready' && editable) configEditorMounted.value = true
+  },
+  { immediate: true },
+)
+
+watch(
+  [() => props.open, () => props.strategy?.name],
   ([open]) => {
     resetAll()
     if (open && props.strategy) {
@@ -379,7 +532,7 @@ watch(
           </template>
         </template>
 
-        <!-- ===== 配置（只读） ===== -->
+        <!-- ===== 配置（可编辑条件满足时可在线编辑；否则只读 + 禁用原因） ===== -->
         <template v-else-if="activeTab === 'config'">
           <div
             v-if="fileStates.config.status === 'loading'"
@@ -406,21 +559,91 @@ watch(
             </button>
           </div>
           <template v-else-if="fileStates.config.status === 'ready'">
-            <p class="strategy-content-viewer__hint" data-test="strategy-config-readonly">
-              只读查看（配置修改不在本视图提供）
-            </p>
-            <p
-              v-if="fileStates.config.truncated"
-              class="strategy-content-viewer__note"
-              role="status"
-              data-test="strategy-truncated-note"
-            >
-              内容过大，仅显示前 1 MiB
-            </p>
-            <pre
-              class="strategy-content-viewer__pre"
-              data-test="strategy-config-content"
-            >{{ fileStates.config.content }}</pre>
+            <!-- 已挂载编辑器（初始可编辑或由可编辑转为不可编辑）：保留草稿，只切换只读 -->
+            <template v-if="configEditorMounted || configEditable">
+              <div class="strategy-content-viewer__config-toolbar">
+                <button
+                  v-if="configEditable"
+                  type="button"
+                  class="ds-btn ds-btn--primary ds-btn--sm"
+                  data-test="strategy-config-save-btn"
+                  :disabled="configSaving"
+                  @click="saveConfig"
+                >
+                  {{ configSaving ? '保存中…' : '保存' }}
+                </button>
+                <p
+                  v-if="!configEditable"
+                  class="strategy-content-viewer__hint"
+                  data-test="strategy-config-readonly"
+                >
+                  只读查看（当前状态不可编辑配置）
+                </p>
+              </div>
+              <p
+                v-if="!configEditable"
+                class="strategy-content-viewer__config-reason"
+                data-test="strategy-config-disabled-reason"
+              >
+                {{ configDisabledReason }}
+              </p>
+              <div
+                v-if="configSaveError"
+                class="ds-alert ds-alert--danger strategy-content-viewer__alert"
+                role="alert"
+                data-test="strategy-config-save-error"
+              >
+                <span>{{ configSaveError }}</span>
+                <button
+                  v-if="configSaveErrorCode === 'etag_mismatch'"
+                  type="button"
+                  class="ds-btn ds-btn--secondary ds-btn--sm"
+                  data-test="strategy-config-reload-btn"
+                  :disabled="configReloading"
+                  @click="reloadConfig"
+                >
+                  {{ configReloading ? '重新加载中…' : '重新加载' }}
+                </button>
+              </div>
+              <div
+                v-if="configSaveSuccess"
+                class="ds-alert ds-alert--success"
+                role="status"
+                data-test="strategy-config-save-success"
+              >
+                {{ configSaveSuccess }}
+              </div>
+              <StrategyConfigEditor
+                v-model="configDraft"
+                :disabled="!configEditable"
+                :format="configFormat"
+                aria-label="策略配置编辑器"
+              />
+            </template>
+            <!-- 初始即不可编辑：不挂载编辑器，只读展示原内容 + 禁用原因 -->
+            <template v-else>
+              <p class="strategy-content-viewer__hint" data-test="strategy-config-readonly">
+                只读查看（配置修改不可用）
+              </p>
+              <p
+                class="strategy-content-viewer__config-reason"
+                data-test="strategy-config-disabled-reason"
+              >
+                {{ configDisabledReason }}
+              </p>
+              <p
+                v-if="fileStates.config.truncated"
+                class="strategy-content-viewer__note"
+                role="status"
+                data-test="strategy-truncated-note"
+              >
+                内容过大，仅显示前 1 MiB
+              </p>
+              <pre
+                class="strategy-content-viewer__pre"
+                data-test="strategy-config-content"
+              >{{ fileStates.config.content }}</pre>
+            </template>
           </template>
         </template>
 
@@ -672,6 +895,20 @@ watch(
 .strategy-content-viewer__hint {
   margin: 0 0 var(--spacer-8);
   color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-content-viewer__config-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  margin-bottom: var(--spacer-8);
+}
+
+.strategy-content-viewer__config-reason {
+  margin: 0 0 var(--spacer-8);
+  color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }

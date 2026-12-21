@@ -161,6 +161,8 @@ find_package(magic_enum CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 # Unicode NFC 规范化（`account_name` 唯一性判定，ADR 0056 决策 4；实现在 libs/core）
 find_package(utf8proc CONFIG REQUIRED)
+# 策略配置在线编辑的 YAML 语法校验（#1009，契约 rest §2.14；实现在 apps/webui）
+find_package(yaml-cpp CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 
 # ============================================================

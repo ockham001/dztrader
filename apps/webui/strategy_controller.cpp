@@ -1,5 +1,6 @@
 #include "strategy_controller.h"
 
+#include "strategy_config.h"
 #include "strategy_files.h"
 
 #include <drogon/HttpRequest.h>
@@ -411,6 +412,138 @@ void StrategyCtrl::list_logs(const drogon::HttpRequestPtr& req,
             nlohmann::json{{"name", entry.name}, {"size", entry.size}, {"mtime", entry.mtime}});
     }
     callback(json_response(drogon::k200OK, nlohmann::json{{"items", std::move(items)}}));
+}
+
+// ---------------------------------------------------------------------------
+// PUT /api/strategies/{id}/config（admin；契约 rest §2.14）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                               const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
+        return;
+    }
+    if (!body.is_object()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const auto content_it = body.find("content");
+    const auto etag_it = body.find("etag");
+    if (content_it == body.end() || !content_it->is_string() || etag_it == body.end() ||
+        !etag_it->is_string()) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const std::string content = content_it->get<std::string>();
+    const std::string etag = etag_it->get<std::string>();
+
+    const auto resolved =
+        resolve_strategy_file_path(*config, StrategyFileKind::Config, dztrader::paths::configs());
+    if (resolved.status == StrategyPathStatus::NotRegistered) {
+        callback(
+            error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
+        return;
+    }
+    if (resolved.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+
+    const auto existing = read_strategy_file(resolved.path, StrategyFileKind::Config);
+    if (existing.status == StrategyFileReadStatus::TooLarge) {
+        callback(error_with_code(drogon::k413RequestEntityTooLarge, "config too large",
+                                 "config_too_large"));
+        return;
+    }
+    if (existing.status != StrategyFileReadStatus::Ok) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+
+    // 可编辑条件仅按后端权威字段：config 的 enabled + 进程镜像 status 的 state /
+    // restart_pending（缺条目 / 非 string / 非 boolean 时按默认 Stopped / false）。
+    bool enabled = false;
+    if (const auto it = config->find("enabled"); it != config->end() && it->is_boolean()) {
+        enabled = it->get<bool>();
+    }
+    std::string state = "Stopped";
+    bool restart_pending = false;
+    if (process_mirror_) {
+        if (const auto status = process_mirror_->get_status_json(id);
+            status.has_value() && status->is_object()) {
+            if (const auto it = status->find("state"); it != status->end() && it->is_string()) {
+                state = it->get<std::string>();
+            }
+            if (const auto it = status->find("restart_pending");
+                it != status->end() && it->is_boolean()) {
+                restart_pending = it->get<bool>();
+            }
+        }
+    }
+    if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
+        if (*block == "restart_pending") {
+            callback(error_with_code(drogon::k409Conflict, "restart pending", "restart_pending"));
+        } else {
+            callback(error_with_code(drogon::k409Conflict, "strategy running", "strategy_running"));
+        }
+        return;
+    }
+
+    if (etag != existing.etag) {
+        callback(error_with_code(drogon::k409Conflict, "etag mismatch", "etag_mismatch"));
+        return;
+    }
+
+    const auto validation = validate_strategy_config_content(resolved.path, content);
+    if (validation.status == StrategyConfigValidateStatus::TooLarge) {
+        callback(error_with_code(drogon::k413RequestEntityTooLarge, "config too large",
+                                 "config_too_large"));
+        return;
+    }
+    if (validation.status == StrategyConfigValidateStatus::UnsupportedFormat) {
+        callback(error_with_code(drogon::k400BadRequest, "unsupported config format",
+                                 "unsupported_config_format"));
+        return;
+    }
+    if (validation.status == StrategyConfigValidateStatus::InvalidSyntax) {
+        nlohmann::json error = nlohmann::json::object();
+        error["error"] =
+            validation.error.empty() ? std::string("invalid config syntax") : validation.error;
+        error["code"] = "invalid_config_syntax";
+        if (validation.line.has_value()) {
+            error["line"] = *validation.line;
+        }
+        if (validation.column.has_value()) {
+            error["column"] = *validation.column;
+        }
+        callback(json_response(drogon::k400BadRequest, error));
+        return;
+    }
+
+    const auto written = write_strategy_config_atomic(resolved.path, content);
+    if (!written.ok) {
+        SPDLOG_ERROR("strategy config write failed | strategy={} path=\"{}\"", id,
+                     resolved.path.string());
+        callback(error_response(drogon::k500InternalServerError, "config write failed"));
+        return;
+    }
+    SPDLOG_INFO("strategy config saved | strategy={} size={} etag={}", id, content.size(),
+                written.etag);
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"etag", written.etag}}));
 }
 
 void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,

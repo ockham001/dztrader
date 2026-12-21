@@ -2,7 +2,7 @@
 // 机器码（snake_case）一律转成可读中文，不把机器码当唯一文案展示；
 // 503 表示请求未到达主进程（可直接重试）。
 import { ApiError, ApiTimeoutError } from '@/api/client'
-import type { StrategyRegisterResult } from '@/types/api'
+import type { StrategyItem, StrategyRegisterResult } from '@/types/api'
 
 const REGISTER_CODE_TEXT: Record<string, string> = {
   invalid_strategy_id: '策略 ID 非法',
@@ -28,6 +28,11 @@ const API_CODE_TEXT: Record<string, string> = {
   invalid_log_name: '日志文件名非法',
   log_not_found: '日志文件不存在',
   config_too_large: '配置文件过大（超过 1 MiB）',
+  strategy_running: '策略运行中，停止后才能编辑配置',
+  restart_pending: '策略崩溃后挂起重启中，暂不可编辑配置',
+  etag_mismatch: '配置已被其他会话修改，请重新加载后再保存',
+  invalid_config_syntax: '配置语法错误',
+  unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
 }
 
 /** 注册失败结果（WS strategy_register_result 或后端错误码）→ 可读中文 */
@@ -65,6 +70,60 @@ export function strategyApiErrorText(error: unknown): string {
   }
   if (error instanceof Error && error.message) return error.message
   return '请求失败，请重试'
+}
+
+/** 行 / 列（契约 rest §2.14：1 起始）；缺失或非正数返回 null */
+function configErrorPosition(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return null
+  return Math.trunc(value)
+}
+
+/** 语法错误合成文案：行 / 列（可选）+ 后端可读原因（error 文本） */
+function configSyntaxErrorText(body: ApiError['body']): string {
+  const reason = typeof body?.error === 'string' ? body.error.trim() : ''
+  const line = configErrorPosition(body?.line)
+  const column = configErrorPosition(body?.column)
+  let location = ''
+  if (line !== null && column !== null) location = `第 ${line} 行第 ${column} 列`
+  else if (line !== null) location = `第 ${line} 行`
+  else if (column !== null) location = `第 ${column} 列`
+  if (location) return reason ? `语法错误：${location} — ${reason}` : `语法错误：${location}`
+  if (reason) return `语法错误：${reason}`
+  return API_CODE_TEXT.invalid_config_syntax
+}
+
+/**
+ * 策略配置保存（PUT /api/strategies/{id}/config，契约 rest §2.14「配置保存」/ 错误表）失败文案：
+ * - 409 按 code 区分：strategy_running / restart_pending / etag_mismatch；
+ * - 400 invalid_config_syntax：尽量展示后端 line / column（1 起始）与可读原因；
+ * - 413 config_too_large、400 unsupported_config_format 与其余码走 strategyApiErrorText。
+ */
+export function strategyConfigSaveErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '请求超时，请刷新配置确认是否已保存'
+  if (error instanceof ApiError) {
+    const code = typeof error.body?.code === 'string' ? error.body.code : undefined
+    if (code === 'invalid_config_syntax') return configSyntaxErrorText(error.body)
+  }
+  return strategyApiErrorText(error)
+}
+
+/**
+ * 配置不可编辑原因（契约 rest §4 / §2.14 错误表口径）：
+ * Running / 挂起重启复用 API_CODE_TEXT 的 409 code 文案，与保存被拒文案单源；
+ * Starting / Stopping / enabled=true+Stopped / 兜底文案也只在此定义一次。
+ */
+export function strategyConfigDisabledReason(
+  strategy: Pick<StrategyItem, 'enabled' | 'state' | 'restart_pending'> | null,
+): string {
+  if (!strategy) return '当前状态不可编辑配置'
+  if (strategy.restart_pending === true) return API_CODE_TEXT.restart_pending
+  if (strategy.state === 'Running') return API_CODE_TEXT.strategy_running
+  if (strategy.state === 'Starting') return '策略启动中，暂不可编辑配置'
+  if (strategy.state === 'Stopping') return '策略停止中，暂不可编辑配置'
+  if (strategy.enabled === true && strategy.state === 'Stopped') {
+    return '策略期望运行但当前已停止，暂不可编辑配置'
+  }
+  return '当前状态不可编辑配置'
 }
 
 /** 策略列表加载失败文案 */

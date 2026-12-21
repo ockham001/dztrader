@@ -101,6 +101,8 @@ class DztraderConan(ConanFile):
         # Unicode NFC 规范化（account_name 唯一性判定，ADR 0056 决策 4）。单文件 MIT C 库：
         # 仓内无 ICU，Boost.Locale 的 normalize 只在 ICU backend 下生效（本仓 Boost 未启用）。
         self.requires("utf8proc/2.9.0")
+        # 策略配置在线编辑的 YAML 语法校验（#1009，契约 rest §2.14）。
+        self.requires("yaml-cpp/0.9.0")
 
     def generate(self):
         CMakeToolchain(self).generate()

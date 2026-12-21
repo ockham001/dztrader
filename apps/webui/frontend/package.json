@@ -16,6 +16,10 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/lang-yaml": "^6.1.4",
+    "@codemirror/state": "^6.7.6",
+    "codemirror": "^6.0.2",
     "echarts": "^5.6.0",
     "markdown-it": "^15.1.1",
     "pinia": "^2.2.0",

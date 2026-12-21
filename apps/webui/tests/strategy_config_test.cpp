@@ -1,0 +1,344 @@
+/**
+ * @file strategy_config_test.cpp
+ * @brief 策略配置校验 / 可编辑判定 / 原子写纯函数测试（契约 rest §2.14，issue #1009）。
+ *
+ * 覆盖：JSON / TOML / INI / YAML / TXT 语法与行列定位、空内容与 1 MiB 边界、
+ * XML / 未知扩展名拒绝、`edit_block_code` 条件表、原子写（复用共享原语）内容 / etag /
+ * 无临时残留 / 失败不破坏原文件。
+ */
+
+#include "strategy_config.h"
+
+#include "strategy_files.h"
+#include "test_temp_dir.h"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace dztrader::webui {
+namespace {
+
+constexpr std::size_t kLimit = kStrategyFileReadLimit;
+
+class StrategyConfigTest : public ::testing::Test {
+protected:
+    std::filesystem::path dir_;
+
+    void SetUp() override {
+        dir_ = dztrader::test::unique_temp_dir("dz_webui_strategy_config_test");
+        std::filesystem::create_directories(dir_);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+
+    static std::string read_file_bytes(const std::filesystem::path& path) {
+        std::ifstream ifs(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+
+    static void write_file_bytes(const std::filesystem::path& path, std::string_view content) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    static std::vector<std::string> directory_names(const std::filesystem::path& path) {
+        std::vector<std::string> names;
+        for (const auto& entry : std::filesystem::directory_iterator(path)) {
+            names.push_back(entry.path().filename().string());
+        }
+        return names;
+    }
+
+    static void expect_ok(const StrategyConfigValidateResult& result) {
+        EXPECT_EQ(result.status, StrategyConfigValidateStatus::Ok);
+        EXPECT_FALSE(result.line.has_value());
+        EXPECT_FALSE(result.column.has_value());
+        EXPECT_TRUE(result.error.empty());
+    }
+
+    static void expect_syntax_error(const StrategyConfigValidateResult& result,
+                                    int expected_line,
+                                    int expected_column) {
+        EXPECT_EQ(result.status, StrategyConfigValidateStatus::InvalidSyntax);
+        ASSERT_TRUE(result.line.has_value());
+        ASSERT_TRUE(result.column.has_value());
+        EXPECT_EQ(*result.line, expected_line);
+        EXPECT_EQ(*result.column, expected_column);
+        ASSERT_FALSE(result.error.empty());
+        EXPECT_GE(static_cast<unsigned char>(result.error.front()), 'a');
+        EXPECT_LE(static_cast<unsigned char>(result.error.front()), 'z');
+        EXPECT_NE(result.error.back(), '.');
+    }
+};
+
+// ============================================================================
+// JSON
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateJsonContent) {
+    expect_ok(validate_strategy_config_content("cfg.json", R"({"a": 1, "b": [true, null]})"));
+
+    // 空内容按 JSON 语法错误拒绝（line 1, column 1）。
+    expect_syntax_error(validate_strategy_config_content("cfg.json", ""), 1, 1);
+
+    // 换行定位：第三行行首的 `}` 非法。
+    expect_syntax_error(validate_strategy_config_content("cfg.json", "{\n  \"a\": \n}"), 3, 1);
+
+    const auto trailing = validate_strategy_config_content("cfg.json", "{\"a\": 1,}");
+    EXPECT_EQ(trailing.status, StrategyConfigValidateStatus::InvalidSyntax);
+    ASSERT_TRUE(trailing.line.has_value());
+    EXPECT_EQ(*trailing.line, 1);
+    ASSERT_FALSE(trailing.error.empty());
+}
+
+// ============================================================================
+// TOML
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateTomlContent) {
+    expect_ok(validate_strategy_config_content("cfg.toml", ""));
+    expect_ok(validate_strategy_config_content("cfg.toml", "key = \"value\"\n[table]\nnum = 42\n"));
+
+    // `key =` 缺值：错误定位在等号后（line 1, column 6）。
+    expect_syntax_error(validate_strategy_config_content("cfg.toml", "key ="), 1, 6);
+
+    // 未闭合表头 `[bad`：期望 `]` 的位置（line 1, column 5）。
+    expect_syntax_error(validate_strategy_config_content("cfg.toml", "[bad\nkey = 1"), 1, 5);
+}
+
+// ============================================================================
+// INI（轻量自写规则）
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateIniContentAcceptsValidForms) {
+    expect_ok(validate_strategy_config_content("cfg.ini", ""));
+    expect_ok(validate_strategy_config_content("cfg.ini", "\n   \n\t\n"));
+    expect_ok(validate_strategy_config_content(
+        "cfg.ini", "; comment\n  # indented comment\n[server]\nhost: 127.0.0.1\nport = 8080\n"));
+    // value 任意：分隔符后的内容原样接受，`=`/`:` 均可作分隔符。
+    expect_ok(validate_strategy_config_content("cfg.ini", "key = a=b:c\nother: x = y\n"));
+    // CRLF 行尾。
+    expect_ok(validate_strategy_config_content("cfg.ini", "[s]\r\nkey = value\r\n"));
+}
+
+TEST_F(StrategyConfigTest, ValidateIniContentReportsLineColumn) {
+    // 未闭合节头：行首 `[`（line 1, column 1）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "[section\nkey = value"), 1, 1);
+    // 空节名：`]` 位置（line 1, column 2）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "[]"), 1, 2);
+    // 节头同行闭合后有多余内容：多余字符起始（line 1, column 5）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "[a] trailing"), 1, 5);
+    // 节名内出现 `[`（line 1, column 3）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "[a[b]"), 1, 3);
+    // 缺分隔符：行首（line 1, column 1）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "key"), 1, 1);
+    // 空 key：分隔符位置（line 1, column 3）。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "  = value"), 1, 3);
+    // 第二行错误。
+    expect_syntax_error(validate_strategy_config_content("cfg.ini", "key = value\n[bad"), 2, 1);
+}
+
+// ============================================================================
+// YAML
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateYamlContent) {
+    for (const char* path : {"cfg.yaml", "cfg.yml"}) {
+        expect_ok(validate_strategy_config_content(path, ""));
+        expect_ok(validate_strategy_config_content(path, "key: value\nlist:\n  - 1\n  - 2\n"));
+    }
+
+    // 未闭合 flow sequence：yaml-cpp mark 为 0 起始，对外转 1 起始（mark line=1,col=0 → 2,1）。
+    expect_syntax_error(validate_strategy_config_content("cfg.yaml", "key: [1, 2\n"), 2, 1);
+
+    // 缩进缺失导致非法 map value：mark line=1,col=3 → 1 起始 2,4。
+    expect_syntax_error(validate_strategy_config_content("cfg.yml", "a: b\n  c: d\n"), 2, 4);
+}
+
+// ============================================================================
+// TXT（严格 UTF-8 + 非二进制）
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateTxtContentAcceptsUtf8AndWhitespaceControls) {
+    expect_ok(validate_strategy_config_content("cfg.txt", ""));
+    expect_ok(validate_strategy_config_content("cfg.txt", "hello\tworld\n\r\f"));
+    // 合法多字节 UTF-8（中文 3 字节 / emoji 4 字节）。
+    expect_ok(validate_strategy_config_content("cfg.txt", "策略配置 ok \xF0\x9F\x98\x80"));
+}
+
+TEST_F(StrategyConfigTest, ValidateTxtContentRejectsInvalidUtf8) {
+    // 孤立续字节。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("\x80", 1)), 1, 1);
+    // 截断的两字节序列。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("\xC3", 1)), 1, 1);
+    // 过长编码（overlong `C0 AF`）。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("\xC0\xAF", 2)), 1,
+                        1);
+    // 代理区（U+D800 编码为 `ED A0 80`）。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("\xED\xA0\x80", 3)),
+                        1, 1);
+    // 超出 U+10FFFF（`F4 90 80 80`）。
+    expect_syntax_error(
+        validate_strategy_config_content("cfg.txt", std::string("\xF4\x90\x80\x80", 4)), 1, 1);
+
+    // 第二行行首的非法字节。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("ok\n\xC3\x28", 4)),
+                        2, 1);
+}
+
+TEST_F(StrategyConfigTest, ValidateTxtContentRejectsNulAndBinaryControls) {
+    // NUL（line 1, column 2）。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("a\0b", 3)), 1, 2);
+    // 未豁免的 C0 控制字节 0x01（line 1, column 4）。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("a\tb\x01", 4)), 1,
+                        4);
+    // 豁免的 \t \n \r \f 已在合法用例覆盖；其余 C0（0x1F）拒绝。
+    expect_syntax_error(validate_strategy_config_content("cfg.txt", std::string("x\x1F", 2)), 1, 2);
+}
+
+// ============================================================================
+// 扩展名 / 大小边界
+// ============================================================================
+
+TEST_F(StrategyConfigTest, ValidateUnsupportedFormatsAndCaseInsensitiveExtensions) {
+    for (const char* path : {"cfg.xml", "cfg.conf", "cfg", "cfg.json.bak", "cfg.ini.txt2"}) {
+        const auto result = validate_strategy_config_content(path, "content");
+        EXPECT_EQ(result.status, StrategyConfigValidateStatus::UnsupportedFormat) << path;
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_FALSE(result.line.has_value());
+        EXPECT_FALSE(result.column.has_value());
+    }
+    // 扩展名按小写匹配。
+    expect_ok(validate_strategy_config_content("cfg.JSON", R"({"a": 1})"));
+    expect_ok(validate_strategy_config_content("cfg.TOML", "a = 1\n"));
+    expect_ok(validate_strategy_config_content("cfg.YAML", "a: 1\n"));
+    expect_ok(validate_strategy_config_content("cfg.TXT", "plain text"));
+}
+
+TEST_F(StrategyConfigTest, ValidateSizeLimitTakesPrecedenceOverFormatAndSyntax) {
+    // 超过 1 MiB：即使扩展名不支持 / 内容语法错误，也先报 TooLarge。
+    const std::string over(kLimit + 1, ' ');
+    EXPECT_EQ(validate_strategy_config_content("cfg.xml", over).status,
+              StrategyConfigValidateStatus::TooLarge);
+    EXPECT_EQ(validate_strategy_config_content("cfg.json", over).status,
+              StrategyConfigValidateStatus::TooLarge);
+    EXPECT_EQ(validate_strategy_config_content("cfg.txt", std::string(kLimit + 1, 'a')).status,
+              StrategyConfigValidateStatus::TooLarge);
+
+    // 恰好 1 MiB 的合法 JSON（trailing whitespace 合法）通过。
+    std::string exact = R"({"a":1})";
+    exact.append(kLimit - exact.size(), ' ');
+    ASSERT_EQ(exact.size(), kLimit);
+    expect_ok(validate_strategy_config_content("cfg.json", exact));
+
+    // 恰好 1 MiB 的 TXT 通过。
+    expect_ok(validate_strategy_config_content("cfg.txt", std::string(kLimit, 'a')));
+}
+
+// ============================================================================
+// 可编辑条件判定
+// ============================================================================
+
+TEST_F(StrategyConfigTest, EditBlockCodeTable) {
+    struct Case {
+        bool enabled;
+        const char* state;
+        bool restart_pending;
+        const char* expected;  // nullptr = allowed
+    };
+    const std::vector<Case> cases = {
+        {false, "Stopped", false, nullptr},
+        {true, "Stopped", false, "strategy_running"},
+        {false, "Running", false, "strategy_running"},
+        {false, "Starting", false, "strategy_running"},
+        {false, "Stopping", false, "strategy_running"},
+        {false, "Crashed", false, nullptr},
+        {true, "Crashed", false, nullptr},
+        {false, "Crashed", true, "restart_pending"},
+        {false, "Running", true, "restart_pending"},
+        {false, "Stopped", true, "restart_pending"},
+        {true, "Stopped", true, "restart_pending"},
+        {false, "", false, "strategy_running"},
+        {false, "Unknown", false, "strategy_running"},
+    };
+    for (const auto& c : cases) {
+        const auto actual = strategy_config_edit_block_code(c.enabled, c.state, c.restart_pending);
+        if (c.expected == nullptr) {
+            EXPECT_FALSE(actual.has_value()) << c.state;
+        } else {
+            ASSERT_TRUE(actual.has_value()) << c.state;
+            EXPECT_EQ(*actual, c.expected) << c.state;
+        }
+    }
+}
+
+// ============================================================================
+// 原子写
+// ============================================================================
+
+TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, R"({"old": true})");
+
+    const std::string first = R"({"new": 1})";
+    const auto result = write_strategy_config_atomic(path, first);
+    ASSERT_TRUE(result.ok);
+    EXPECT_FALSE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(path), first);
+    const auto read = read_strategy_file(path, StrategyFileKind::Config);
+    ASSERT_EQ(read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(read.etag, result.etag);
+    // 同目录无残留临时文件。
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+
+    // 再次写入不同内容：etag 变化且仍与读回一致。
+    const std::string second = R"({"new": 2, "more": true})";
+    const auto result2 = write_strategy_config_atomic(path, second);
+    ASSERT_TRUE(result2.ok);
+    EXPECT_NE(result2.etag, result.etag);
+    EXPECT_EQ(read_file_bytes(path), second);
+    EXPECT_EQ(read_strategy_file(path, StrategyFileKind::Config).etag, result2.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+
+    // 空内容同样可写，读回 etag 一致。
+    const auto empty = write_strategy_config_atomic(path, "");
+    ASSERT_TRUE(empty.ok);
+    EXPECT_EQ(read_file_bytes(path), "");
+    EXPECT_EQ(read_strategy_file(path, StrategyFileKind::Config).etag, empty.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+}
+
+TEST_F(StrategyConfigTest, AtomicWriteFailureLeavesNoTempAndDoesNotCorruptTarget) {
+    // 不存在的父目录：失败且不创建目录。
+    const auto missing = dir_ / "no_such_dir" / "cfg.json";
+    const auto missing_result = write_strategy_config_atomic(missing, "content");
+    EXPECT_FALSE(missing_result.ok);
+    EXPECT_TRUE(missing_result.etag.empty());
+    EXPECT_FALSE(std::filesystem::exists(dir_ / "no_such_dir"));
+
+    // 目标是目录：共享原语先把内容写入 `<path>.tmp`，再 rename 覆盖目录失败并清理
+    // `<path>.tmp`；目录仍在，原目录内文件完好，无临时残留。
+    const auto target_dir = dir_ / "target_dir";
+    std::filesystem::create_directories(target_dir);
+    write_file_bytes(target_dir / "inner.txt", "inner");
+    const auto dir_result = write_strategy_config_atomic(target_dir, "content");
+    EXPECT_FALSE(dir_result.ok);
+    EXPECT_TRUE(std::filesystem::is_directory(target_dir));
+    EXPECT_EQ(read_file_bytes(target_dir / "inner.txt"), "inner");
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"target_dir"});
+    EXPECT_EQ(directory_names(target_dir), std::vector<std::string>{"inner.txt"});
+}
+
+}  // namespace
+}  // namespace dztrader::webui

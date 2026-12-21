@@ -35,7 +35,10 @@ namespace dztrader::webui {
 /// - `GET /api/strategies/{id}/logs` 与 `GET /api/strategies/{id}/logs/content?name=<file>`
 ///   （admin）：列出 / 读取登记 `logs_dir` 下的 `*.log` 普通文件；目标越界 / 系统配置 /
 ///   入口文件保护同文件读取（issue #1008）。
-/// 其余子端点（config 保存 / console）由 #1009–#1013 实现。
+/// - `PUT /api/strategies/{id}/config`（admin）：按进程镜像权威字段判定可编辑条件
+///   （409 `restart_pending` / `strategy_running`）、etag 乐观并发（409 `etag_mismatch`）、
+///   大小 / 格式 / 语法校验（413 / 400）后原子写（issue #1009）。
+/// 其余子端点（console / 控制台配置）由 #1010–#1013 实现。
 class StrategyCtrl : public drogon::HttpController<StrategyCtrl, false>, public ControllerBase {
 public:
     StrategyCtrl(std::shared_ptr<Repository> repo,
@@ -51,6 +54,7 @@ public:
     ADD_METHOD_TO(StrategyCtrl::stop, "/api/strategies/{1}/stop", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::remove, "/api/strategies/{1}", drogon::Delete);
     ADD_METHOD_TO(StrategyCtrl::read_file, "/api/strategies/{1}/file", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::save_config, "/api/strategies/{1}/config", drogon::Put);
     ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
     METHOD_LIST_END
@@ -74,6 +78,9 @@ public:
     void read_file(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                    const std::string& id);
+    void save_config(const drogon::HttpRequestPtr& req,
+                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                     const std::string& id);
     void list_logs(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                    const std::string& id);

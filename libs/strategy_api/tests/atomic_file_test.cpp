@@ -6,7 +6,7 @@
  * 集成测试更完整——`bar_strategy_config_file_test.cpp` 只覆盖到调用方关心的路径，
  * 这里的断言直接打在原语契约上。
  *
- * 原子写的三条保证逐条验：
+ * 原子写的三条保证逐条验（`save_text_atomic` 直接契约 + `save_json_atomic` 经委托）：
  *   1. 正常写：2 空格缩进、不追加结尾换行、可读回、无 tmp 残留；
  *   2. 失败时旧文件逐字节不变、tmp 被清理（tmp 被目录占住 / 父目录缺失 / 目标是目录
  *      / 写入阶段 ENOSPC 四条路径，最后一条覆盖 flush 与显式 close 两段检查）；
@@ -157,6 +157,31 @@ TEST_F(AtomicFileTest, SaveReplacesExistingFile) {
     EXPECT_EQ(regular_files(root_).size(), std::size_t{1});
 }
 
+// save_text_atomic：字节 / 文本落盘原语，内容逐字节保留（多行、无结尾换行、引号 /
+// 等号 / UTF-8）、覆盖已有文件、无 .tmp 残留、目录只有目标文件。
+TEST_F(AtomicFileTest, SaveTextAtomicPreservesBytesAndReplacesExistingFile) {
+    const fs::path path = path_in_root("cfg.ini");
+    const std::string first = "[server]\nkey = a=b:c\nname = \"quoted\"\n中文 = 值";
+    ASSERT_NE(first.back(), '\n');
+
+    dztrader::io::save_text_atomic(path, first);
+
+    ASSERT_TRUE(fs::exists(path));
+    EXPECT_EQ(read_text(path), first);
+    EXPECT_FALSE(fs::exists(temp_path_of(path)));
+    ASSERT_EQ(regular_files(root_).size(), std::size_t{1});
+    EXPECT_EQ(regular_files(root_).front(), path);
+
+    // 覆盖已有文件：旧内容不残留，仍无 tmp 残留。
+    const std::string second = "line1\nline2 = \"x\"\n\nno trailing newline";
+    dztrader::io::save_text_atomic(path, second);
+    EXPECT_EQ(read_text(path), second);
+    EXPECT_FALSE(contains(read_text(path), "server"));
+    EXPECT_FALSE(fs::exists(temp_path_of(path)));
+    ASSERT_EQ(regular_files(root_).size(), std::size_t{1});
+    EXPECT_EQ(regular_files(root_).front(), path);
+}
+
 // ============================================================
 // 原子写：失败路径（旧文件必须逐字节不变、tmp 必须清理）
 // ============================================================
@@ -181,6 +206,27 @@ TEST_F(AtomicFileTest, SaveFailureKeepsOldFileWhenTempPathBlocked) {
     EXPECT_EQ(regular_files(root_).front(), path);
 }
 
+// save_text_atomic 打开阶段失败：tmp 位置被目录占住。
+TEST_F(AtomicFileTest, SaveTextAtomicFailureKeepsOldFileWhenTempPathBlocked) {
+    const fs::path path = path_in_root("cfg.ini");
+    const std::string original = "[old]\nkey = value\n";
+    write_text(path, original);
+    const fs::path temp = temp_path_of(path);
+    ASSERT_TRUE(fs::create_directory(temp));
+
+    const std::string message = capture_exception<std::runtime_error>(
+        [&] { dztrader::io::save_text_atomic(path, "new content"); });
+
+    EXPECT_TRUE(contains(message, "config write failed")) << message;
+    EXPECT_TRUE(contains(message, temp.string())) << message;
+    EXPECT_TRUE(contains(message, "reason=")) << message;
+    EXPECT_EQ(read_text(path), original);
+    // tmp 位置是目录：清理不得替用户删目录，只清理原语自己创建的普通文件。
+    EXPECT_TRUE(fs::is_directory(temp));
+    ASSERT_EQ(regular_files(root_).size(), std::size_t{1});
+    EXPECT_EQ(regular_files(root_).front(), path);
+}
+
 // 打开阶段失败：父目录不存在（本原语不创建父目录）。
 TEST_F(AtomicFileTest, SaveFailureWhenParentDirectoryMissing) {
     const fs::path path = root_ / "missing" / "cfg.json";
@@ -189,6 +235,19 @@ TEST_F(AtomicFileTest, SaveFailureWhenParentDirectoryMissing) {
         [&] { dztrader::io::save_json_atomic(path, sample_document()); });
 
     EXPECT_TRUE(contains(message, "config write failed")) << message;
+    EXPECT_FALSE(fs::exists(path));
+    EXPECT_FALSE(fs::exists(root_ / "missing"));
+}
+
+// save_text_atomic 打开阶段失败：父目录不存在（本原语不创建父目录）。
+TEST_F(AtomicFileTest, SaveTextAtomicFailureWhenParentDirectoryMissing) {
+    const fs::path path = root_ / "missing" / "cfg.txt";
+
+    const std::string message = capture_exception<std::runtime_error>(
+        [&] { dztrader::io::save_text_atomic(path, "new content"); });
+
+    EXPECT_TRUE(contains(message, "config write failed")) << message;
+    EXPECT_TRUE(contains(message, temp_path_of(path).string())) << message;
     EXPECT_FALSE(fs::exists(path));
     EXPECT_FALSE(fs::exists(root_ / "missing"));
 }

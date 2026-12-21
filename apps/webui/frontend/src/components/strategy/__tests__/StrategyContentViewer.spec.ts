@@ -1,7 +1,7 @@
-// 策略只读内容查看器（#1008，契约 rest §2.14 / §4）：
+// 策略内容查看器（#1008 只读查看 + #1009 配置在线编辑，契约 rest §2.14 / §4）：
 // 按策略条目的已登记字段显示对应标签页（源码恒显示；配置 / 简介 / 日志仅已登记时显示）、
-// 按需加载与缓存、只读配置、安全 Markdown、日志列表与内容、手动刷新、截断提示、错误映射、
-// 空态、切换策略重置与竞态防护。
+// 按需加载与缓存、只读配置与可编辑配置（禁用原因 / 保存 / 冲突重载 / 语法错误）、
+// 安全 Markdown、日志列表与内容、手动刷新、截断提示、错误映射、空态、切换策略重置与竞态防护。
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -11,6 +11,7 @@ import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import StrategyContentViewer from '../StrategyContentViewer.vue'
 import type {
+  StrategyConfigSaveResponse,
   StrategyFileKind,
   StrategyFileResponse,
   StrategyItem,
@@ -21,8 +22,26 @@ import type {
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
     file: vi.fn(),
+    saveConfig: vi.fn(),
     logs: vi.fn(),
     logContent: vi.fn(),
+  },
+}))
+
+// 查看器流程测试用 textarea 替身（CodeMirror 真实挂载由 StrategyConfigEditor.spec.ts 覆盖）。
+vi.mock('@/components/strategy/StrategyConfigEditor.vue', () => ({
+  __esModule: true,
+  default: {
+    name: 'StrategyConfigEditor',
+    props: ['modelValue', 'disabled', 'format', 'ariaLabel'],
+    emits: ['update:modelValue'],
+    template: '<textarea '
+      + 'data-test="strategy-config-editor" '
+      + ':value="modelValue" '
+      + ':disabled="disabled" '
+      + ':data-format="format" '
+      + ':aria-label="ariaLabel" '
+      + '@input="$emit(\'update:modelValue\', $event.target.value)" />',
   },
 }))
 
@@ -65,7 +84,9 @@ function defaultFileMock(id: string, kind: StrategyFileKind): Promise<StrategyFi
     : kind === 'config'
       ? '{"x":1}\n'
       : '# 简介\n\n**粗体**\n'
-  return Promise.resolve({ content, truncated: false })
+  const resp: StrategyFileResponse = { content, truncated: false }
+  if (kind === 'config') resp.etag = 'etag-1'
+  return Promise.resolve(resp)
 }
 
 function mountViewer(open = true, strategy: StrategyItem | null = makeStrategy('stg_demo')) {
@@ -235,7 +256,9 @@ describe('StrategyContentViewer（#1008）', () => {
     await w.find('[data-test="strategy-tab-config"]').trigger('click')
     await flushPromises()
     expect(strategiesApi.file).toHaveBeenCalledWith('stg_demo', 'config')
-    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"x":1}')
+    // 默认策略 enabled=false + Stopped → 可编辑：配置 tab 挂载编辑器
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"x":1}\n')
     expect(w.find('[role="tabpanel"]').attributes('data-test')).toBe('strategy-panel-config')
 
     await w.find('[data-test="strategy-tab-readme"]').trigger('click')
@@ -259,7 +282,7 @@ describe('StrategyContentViewer（#1008）', () => {
     w.unmount()
   })
 
-  it('配置页只读：仅 <pre>，无可编辑控件；config_too_large / 403 映射可读并可重试', async () => {
+  it('配置加载失败映射可读并可重试（config_too_large / 403）', async () => {
     vi.mocked(strategiesApi.file).mockImplementation(async (id, kind) => {
       if (kind === 'config') {
         throw new ApiError(413, { error: 'config too large', code: 'config_too_large' })
@@ -283,12 +306,13 @@ describe('StrategyContentViewer（#1008）', () => {
     await flushPromises()
     const panel = w.find('[role="tabpanel"]')
     expect(panel.attributes('data-test')).toBe('strategy-panel-config')
-    const pre = panel.find('[data-test="strategy-config-content"]')
-    expect(pre.element.tagName).toBe('PRE')
-    expect(pre.text()).toBe('{"readonly":true}')
-    expect(panel.findAll('input, textarea, select, [contenteditable]')).toHaveLength(0)
-    expect(panel.findAll('button')).toHaveLength(0)
-    expect(panel.text()).toContain('只读')
+    // 默认策略 enabled=false + Stopped → 可编辑：重试成功后挂载编辑器与保存按钮
+    const editor = panel.find('[data-test="strategy-config-editor"]')
+    expect(editor.exists()).toBe(true)
+    expect((editor.element as HTMLTextAreaElement).value).toBe('{"readonly":true}')
+    expect(panel.find('[data-test="strategy-config-content"]').exists()).toBe(false)
+    expect(panel.find('[data-test="strategy-config-save-btn"]').exists()).toBe(true)
+    expect(panel.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -650,6 +674,336 @@ describe('StrategyContentViewer（#1008）', () => {
   })
 })
 
+describe('StrategyContentViewer · 配置在线编辑（#1009，契约 rest §2.14 / §4）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.file).mockImplementation(defaultFileMock)
+  })
+
+  async function openConfig(w: ReturnType<typeof mountViewer>): Promise<void> {
+    await flushPromises()
+    await w.find('[data-test="strategy-tab-config"]').trigger('click')
+    await flushPromises()
+  }
+
+  it('可编辑条件：enabled=false+Stopped 与 Crashed+restart_pending=false 挂载编辑器；其余状态只读并显示禁用原因', async () => {
+    for (const overrides of [
+      { enabled: false, state: 'Stopped' },
+      { enabled: true, state: 'Crashed', restart_pending: false },
+    ] as Partial<StrategyItem>[]) {
+      const w = mountViewer(true, makeStrategy('stg_ed', overrides))
+      await openConfig(w)
+      const panel = w.find('[role="tabpanel"]')
+      const editor = panel.find('[data-test="strategy-config-editor"]')
+      expect(editor.exists()).toBe(true)
+      expect(editor.attributes('data-format')).toBe('/data/stg_ed/config.json')
+      expect((editor.element as HTMLTextAreaElement).value).toBe('{"x":1}\n')
+      expect(panel.find('[data-test="strategy-config-save-btn"]').exists()).toBe(true)
+      expect(panel.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
+      expect(panel.find('[data-test="strategy-config-content"]').exists()).toBe(false)
+      w.unmount()
+    }
+
+    const nonEditable: Array<{ overrides: Partial<StrategyItem>; reason: string }> = [
+      { overrides: { enabled: true, state: 'Running' }, reason: '策略运行中，停止后才能编辑配置' },
+      { overrides: { enabled: true, state: 'Starting' }, reason: '策略启动中，暂不可编辑配置' },
+      { overrides: { enabled: true, state: 'Stopping' }, reason: '策略停止中，暂不可编辑配置' },
+      { overrides: { enabled: true, state: 'Stopped' }, reason: '策略期望运行但当前已停止，暂不可编辑配置' },
+      {
+        overrides: { enabled: true, state: 'Crashed', restart_pending: true },
+        reason: '策略崩溃后挂起重启中，暂不可编辑配置',
+      },
+    ]
+    for (const { overrides, reason } of nonEditable) {
+      const w = mountViewer(true, makeStrategy('stg_ro', overrides))
+      await openConfig(w)
+      const panel = w.find('[role="tabpanel"]')
+      const pre = panel.find('[data-test="strategy-config-content"]')
+      expect(pre.element.tagName).toBe('PRE')
+      expect(pre.text()).toBe('{"x":1}')
+      expect(panel.find('[data-test="strategy-config-readonly"]').text()).toContain('只读')
+      expect(panel.find('[data-test="strategy-config-disabled-reason"]').text()).toBe(reason)
+      expect(panel.find('[data-test="strategy-config-editor"]').exists()).toBe(false)
+      expect(panel.find('[data-test="strategy-config-save-btn"]').exists()).toBe(false)
+      w.unmount()
+    }
+  })
+
+  it('保存成功：PUT 携带 content/etag，连点防重入；更新 etag 与常驻成功提示，第二次保存带新 etag', async () => {
+    let resolveSave!: (value: StrategyConfigSaveResponse) => void
+    vi.mocked(strategiesApi.saveConfig)
+      .mockReturnValueOnce(new Promise<StrategyConfigSaveResponse>((resolve) => { resolveSave = resolve }))
+      .mockResolvedValueOnce({ ok: true, etag: 'etag-3' })
+    const w = mountViewer()
+    await openConfig(w)
+    const editor = w.find('[data-test="strategy-config-editor"]')
+    await editor.setValue('{"x":2}\n')
+    const saveBtn = w.find('[data-test="strategy-config-save-btn"]')
+    expect(saveBtn.attributes('type')).toBe('button')
+    await saveBtn.trigger('click')
+    expect(saveBtn.attributes('disabled')).toBeDefined()
+    expect(saveBtn.text()).toBe('保存中…')
+    expect(strategiesApi.saveConfig).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_demo', {
+      content: '{"x":2}\n', etag: 'etag-1',
+    })
+    await saveBtn.trigger('click')
+    expect(strategiesApi.saveConfig).toHaveBeenCalledTimes(1)
+
+    resolveSave({ ok: true, etag: 'etag-2' })
+    await flushPromises()
+    expect(saveBtn.attributes('disabled')).toBeUndefined()
+    expect(saveBtn.text()).toBe('保存')
+    const success = w.find('[data-test="strategy-config-save-success"]')
+    expect(success.exists()).toBe(true)
+    expect(success.attributes('role')).toBe('status')
+    expect(success.text()).toBe('配置已保存')
+    expect(w.find('[data-test="strategy-config-save-error"]').exists()).toBe(false)
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"x":2}\n')
+
+    await editor.setValue('{"x":3}\n')
+    await saveBtn.trigger('click')
+    await flushPromises()
+    expect(strategiesApi.saveConfig).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_demo', {
+      content: '{"x":3}\n', etag: 'etag-2',
+    })
+    expect(w.find('[data-test="strategy-config-save-success"]').text()).toBe('配置已保存')
+    w.unmount()
+  })
+
+  it('保存失败分类：409 运行中 / 挂起重启、语法错误行列与原因、格式不支持、文件过大均展示可读文案并保留草稿', async () => {
+    const cases: Array<{ label: string; error: ApiError; expected: string }> = [
+      {
+        label: 'strategy_running',
+        error: new ApiError(409, { error: 'strategy running', code: 'strategy_running' }),
+        expected: '策略运行中，停止后才能编辑配置',
+      },
+      {
+        label: 'restart_pending',
+        error: new ApiError(409, { error: 'restart pending', code: 'restart_pending' }),
+        expected: '策略崩溃后挂起重启中，暂不可编辑配置',
+      },
+      {
+        label: 'invalid_config_syntax',
+        error: new ApiError(400, {
+          error: 'unexpected token }', code: 'invalid_config_syntax', line: 3, column: 5,
+        }),
+        expected: '语法错误：第 3 行第 5 列 — unexpected token }',
+      },
+      {
+        label: 'unsupported_config_format',
+        error: new ApiError(400, { error: 'unsupported config format', code: 'unsupported_config_format' }),
+        expected: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
+      },
+      {
+        label: 'config_too_large',
+        error: new ApiError(413, { error: 'config too large', code: 'config_too_large' }),
+        expected: '配置文件过大（超过 1 MiB）',
+      },
+    ]
+    for (const c of cases) {
+      vi.mocked(strategiesApi.saveConfig).mockRejectedValueOnce(c.error)
+      const w = mountViewer()
+      await openConfig(w)
+      await w.find('[data-test="strategy-config-editor"]').setValue('{"draft":1}\n')
+      await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+      await flushPromises()
+      const err = w.find('[data-test="strategy-config-save-error"]')
+      expect(err.exists(), c.label).toBe(true)
+      expect(err.attributes('role')).toBe('alert')
+      expect(err.text()).toBe(c.expected)
+      expect(err.text()).not.toContain(c.label)
+      expect(w.find('[data-test="strategy-config-reload-btn"]').exists()).toBe(false)
+      expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+      expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+        .toBe('{"draft":1}\n')
+      w.unmount()
+    }
+  })
+
+  it('409 etag_mismatch：展示冲突提示与重新加载按钮；重新加载覆盖内容 / etag 并清错误，再保存带新 etag', async () => {
+    const w = mountViewer()
+    await openConfig(w)
+    const editor = w.find('[data-test="strategy-config-editor"]')
+    await editor.setValue('{"stale":true}\n')
+    vi.mocked(strategiesApi.saveConfig).mockRejectedValueOnce(
+      new ApiError(409, { error: 'etag mismatch', code: 'etag_mismatch' }),
+    )
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    const err = w.find('[data-test="strategy-config-save-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toContain('配置已被其他会话修改，请重新加载后再保存')
+    expect(err.text()).not.toContain('etag_mismatch')
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"stale":true}\n')
+    const reloadBtn = w.find('[data-test="strategy-config-reload-btn"]')
+    expect(reloadBtn.exists()).toBe(true)
+    expect(reloadBtn.text()).toBe('重新加载')
+
+    vi.mocked(strategiesApi.file).mockResolvedValueOnce({
+      content: '{"fresh":true}\n', truncated: false, etag: 'etag-fresh',
+    })
+    await reloadBtn.trigger('click')
+    await flushPromises()
+    expect(strategiesApi.file).toHaveBeenLastCalledWith('stg_demo', 'config')
+    expect(strategiesApi.file).toHaveBeenCalledTimes(3)
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"fresh":true}\n')
+    expect(w.find('[data-test="strategy-config-save-error"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-reload-btn"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+
+    vi.mocked(strategiesApi.saveConfig).mockResolvedValueOnce({ ok: true, etag: 'etag-after' })
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_demo', {
+      content: '{"fresh":true}\n', etag: 'etag-fresh',
+    })
+    w.unmount()
+  })
+
+  it('切换策略 / 关闭重开：重置草稿、etag、保存错误与成功态，并用新策略的 etag 保存', async () => {
+    vi.mocked(strategiesApi.file).mockImplementation(async (id, kind) => {
+      if (kind === 'config') {
+        const content = id === 'stg_a' ? '{"a":1}\n' : '{"b":1}\n'
+        return { content, truncated: false, etag: id === 'stg_a' ? 'etag-a1' : 'etag-b1' }
+      }
+      return { content: `source-${id}`, truncated: false }
+    })
+    vi.mocked(strategiesApi.saveConfig).mockResolvedValueOnce({ ok: true, etag: 'etag-a2' })
+    const w = mountViewer(true, makeStrategy('stg_a'))
+    await openConfig(w)
+    await w.find('[data-test="strategy-config-editor"]').setValue('{"a":"dirty"}\n')
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(true)
+
+    await w.setProps({ strategy: makeStrategy('stg_b') })
+    await flushPromises()
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+    await openConfig(w)
+    const editorB = w.find('[data-test="strategy-config-editor"]')
+    expect((editorB.element as HTMLTextAreaElement).value).toBe('{"b":1}\n')
+    expect(w.find('[data-test="strategy-config-save-error"]').exists()).toBe(false)
+    vi.mocked(strategiesApi.saveConfig).mockResolvedValueOnce({ ok: true, etag: 'etag-b2' })
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_b', {
+      content: '{"b":1}\n', etag: 'etag-b1',
+    })
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(true)
+
+    // 未保存草稿 + 成功态在关闭重开后重置，并重新拉取配置
+    await editorB.setValue('{"b":"unsaved"}\n')
+    await w.setProps({ open: false })
+    await flushPromises()
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+    vi.mocked(strategiesApi.file).mockImplementation(async (id, kind) => {
+      if (kind === 'config') return { content: '{"b":2}\n', truncated: false, etag: 'etag-b3' }
+      return { content: `source-${id}`, truncated: false }
+    })
+    await w.setProps({ open: true })
+    await flushPromises()
+    await openConfig(w)
+    const reopened = w.find('[data-test="strategy-config-editor"]')
+    expect((reopened.element as HTMLTextAreaElement).value).toBe('{"b":2}\n')
+    expect(w.find('[data-test="strategy-config-save-success"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-save-error"]').exists()).toBe(false)
+    vi.mocked(strategiesApi.saveConfig).mockResolvedValueOnce({ ok: true, etag: 'etag-b4' })
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_b', {
+      content: '{"b":2}\n', etag: 'etag-b3',
+    })
+    w.unmount()
+  })
+
+  it('策略实时变为不可编辑：编辑器转只读、显示禁用原因、隐藏保存按钮并保留草稿 / etag；重新可编辑保留草稿', async () => {
+    const w = mountViewer(true, makeStrategy('stg_live'))
+    await openConfig(w)
+    await w.find('[data-test="strategy-config-editor"]').setValue('{"draft":1}\n')
+
+    await w.setProps({ strategy: makeStrategy('stg_live', { enabled: true, state: 'Running' }) })
+    await flushPromises()
+    const disabledEditor = w.find('[data-test="strategy-config-editor"]')
+    expect(disabledEditor.exists()).toBe(true)
+    expect(disabledEditor.attributes('disabled')).toBeDefined()
+    expect((disabledEditor.element as HTMLTextAreaElement).value).toBe('{"draft":1}\n')
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').text())
+      .toBe('策略运行中，停止后才能编辑配置')
+    expect(w.find('[data-test="strategy-config-readonly"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-config-save-btn"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-content"]').exists()).toBe(false)
+
+    await w.setProps({ strategy: makeStrategy('stg_live', { enabled: false, state: 'Stopped' }) })
+    await flushPromises()
+    const enabledEditor = w.find('[data-test="strategy-config-editor"]')
+    expect(enabledEditor.attributes('disabled')).toBeUndefined()
+    expect((enabledEditor.element as HTMLTextAreaElement).value).toBe('{"draft":1}\n')
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
+    vi.mocked(strategiesApi.saveConfig).mockResolvedValueOnce({ ok: true, etag: 'etag-2' })
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.saveConfig).toHaveBeenLastCalledWith('stg_live', {
+      content: '{"draft":1}\n', etag: 'etag-1',
+    })
+    w.unmount()
+  })
+
+  it('初始不可编辑仅只读；策略变为可编辑后挂载编辑器并保留载入内容', async () => {
+    const w = mountViewer(true, makeStrategy('stg_init_ro', { enabled: true, state: 'Running' }))
+    await openConfig(w)
+    expect(w.find('[data-test="strategy-config-editor"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"x":1}')
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').text())
+      .toBe('策略运行中，停止后才能编辑配置')
+
+    await w.setProps({ strategy: makeStrategy('stg_init_ro', { enabled: false, state: 'Stopped' }) })
+    await flushPromises()
+    const editor = w.find('[data-test="strategy-config-editor"]')
+    expect(editor.exists()).toBe(true)
+    expect((editor.element as HTMLTextAreaElement).value).toBe('{"x":1}\n')
+    expect(w.find('[data-test="strategy-config-content"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-config-save-btn"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('重新加载的过期响应在切换策略后不覆盖新策略配置', async () => {
+    let resolveReload!: (value: StrategyFileResponse) => void
+    const w = mountViewer(true, makeStrategy('stg_a'))
+    await openConfig(w)
+    vi.mocked(strategiesApi.saveConfig).mockRejectedValueOnce(
+      new ApiError(409, { error: 'etag mismatch', code: 'etag_mismatch' }),
+    )
+    await w.find('[data-test="strategy-config-save-btn"]').trigger('click')
+    await flushPromises()
+    vi.mocked(strategiesApi.file).mockReturnValueOnce(
+      new Promise<StrategyFileResponse>((resolve) => { resolveReload = resolve }),
+    )
+    await w.find('[data-test="strategy-config-reload-btn"]').trigger('click')
+    expect(w.find('[data-test="strategy-config-reload-btn"]').attributes('disabled')).toBeDefined()
+
+    await w.setProps({ strategy: makeStrategy('stg_b') })
+    await flushPromises()
+    await openConfig(w)
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"x":1}\n')
+
+    resolveReload({ content: '{"stale":true}\n', truncated: false, etag: 'etag-stale' })
+    await flushPromises()
+    expect((w.find('[data-test="strategy-config-editor"]').element as HTMLTextAreaElement).value)
+      .toBe('{"x":1}\n')
+    expect(w.find('[data-test="strategy-config-save-error"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
 describe('StrategyContentViewer · 静态约束（#1008）', () => {
   const here = dirname(fileURLToPath(import.meta.url))
   const strategyDir = resolve(here, '..')
@@ -673,5 +1027,18 @@ describe('StrategyContentViewer · 静态约束（#1008）', () => {
     const source = readFileSync(join(strategyDir, 'StrategyContentViewer.vue'), 'utf8')
     expect(source).not.toMatch(/\bsetInterval\b/)
     expect(source).not.toMatch(/\bsetTimeout\b/)
+  })
+
+  it('配置编辑器懒加载（#1009）：defineAsyncComponent 动态 import，加载中 / 加载失败有可见文本', () => {
+    const source = readFileSync(join(strategyDir, 'StrategyContentViewer.vue'), 'utf8')
+    expect(source).toMatch(/defineAsyncComponent\(/)
+    expect(source).toMatch(/import\(['"]@\/components\/strategy\/StrategyConfigEditor\.vue['"]\)/)
+    const fallbackSource = readFileSync(join(strategyDir, 'StrategyConfigEditorFallbacks.ts'), 'utf8')
+    expect(source).toContain('StrategyConfigEditorFallbacks')
+    expect(fallbackSource).toContain('正在加载配置编辑器')
+    expect(fallbackSource).toContain('配置编辑器加载失败')
+    const editorSource = readFileSync(join(strategyDir, 'StrategyConfigEditor.vue'), 'utf8')
+    expect(editorSource).not.toMatch(/\bv-html\s*=/)
+    expect(editorSource).toContain("from 'codemirror'")
   })
 })

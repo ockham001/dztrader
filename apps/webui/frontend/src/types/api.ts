@@ -691,6 +691,24 @@ export interface StrategyFileResponse {
   etag?: string
 }
 
+/**
+ * `PUT /api/strategies/{id}/config` 请求体（契约 rest §2.14「配置保存」）：
+ * 保存内容 + 最近一次读取 / 保存响应返回的 `etag`（乐观并发）。
+ */
+export interface StrategyConfigSaveBody {
+  content: string
+  etag: string
+}
+
+/**
+ * `PUT /api/strategies/{id}/config` 响应（契约 rest §2.14「配置保存」）：
+ * 200 `{"ok":true, "etag": <新 etag>}`；后续保存必须携带新 etag。
+ */
+export interface StrategyConfigSaveResponse {
+  ok: true
+  etag: string
+}
+
 /** `GET /api/strategies/{id}/logs` 列表项（`mtime` 与 `/api/logs/files` 同口径） */
 export interface StrategyLogItem {
   name: string
