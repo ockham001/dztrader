@@ -2,9 +2,13 @@
 # wait-ci.sh — 静默等待 GitHub CI，只在状态变化时输出（**等 CI 的唯一入口**，#618）
 #
 # 避免 gh run watch 每次刷新把整棵 job 树刷进上下文；失败时只打印失败项和链接。
-# **本仓 CI 的触发条件**：ci.yml 只在 `pull_request` 与 push 到 `main` 时运行；
-# feature 分支只 push 不开 PR 时**永远不会有 run**——`--sha` 会在 180s 内报错退出，
-# 而不是像以前那样空等到 60 分钟总超时。
+# **本仓 CI 的触发条件**：ci.yml 的**验证** run 只在 `pull_request` 与 push 到 `main` 时
+# 运行；另有每日 schedule 与手动 workflow_dispatch 触发的缓存预热 run（通常只跑 cache
+# warm，验证 job 全 skipped；workflow_dispatch 的 run_perf=true 额外跑 report-only perf）。
+# 本脚本按 commit/branch 自动解析 run 时**只认验证事件
+# push / pull_request**，排除 schedule / workflow_dispatch 预热 run（#1055；显式
+# `--run <id>` 直传 run id 不受此限）。feature 分支只 push 不开 PR 时**永远不会有验证
+# run**——`--sha` 会在 180s 内报错退出，而不是像以前那样空等到 60 分钟总超时。
 #
 # 用法:
 #   ./scripts/wait-ci.sh <pr-number>          # 等 PR checks（推荐；closeout §4）
@@ -21,6 +25,11 @@
 #                                             # ——用 merge commit 查一次 main 的 ci.yml
 #                                             # run，**只回执、不等待**，查不到降级成
 #                                             # 明确提示，exit 0 语义不变（下面详述）
+#                                             # 回执只认 main 的验证事件（push /
+#                                             # pull_request，通常只有 push；#1055）：
+#                                             # schedule / workflow_dispatch 预热 run 不算
+#                                             # 本票 main run，只有它们时按「无 main
+#                                             # run」降级（#894 的 docs-only 口径）
 #                                             # 仍在跑时只提示之后用 `--status --sha`
 #                                             # 复核 / 交 Lead，不引导 `--run` 等待；
 #                                             # docs-only merge 无 run 时提示属预期，
@@ -34,9 +43,13 @@
 #                                             # 退回旧行为：CI 绿即 exit 0，不查合并态
 #                                             # （等价 WAIT_CI_AWAIT_MERGE=0；只想确认 CI 绿、
 #                                             # PR 之后手工处理时用）
-#   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的 ci.yml run（无 run 时 ~180s 失败）
-#   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run（唯一允许等非 ci.yml workflow 的入口）
-#   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的 ci.yml run（main 合并后用）
+#   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的验证 ci.yml run（只认 push /
+#                                             # pull_request，排除 schedule / workflow_dispatch
+#                                             # 预热；无验证 run 时 ~180s 失败）
+#   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run（直传 run id，不受事件过滤限制；
+#                                             # 唯一允许等非 ci.yml workflow 的入口）
+#   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的验证 ci.yml run（main 合并后用；
+#                                             # 同上只认 push / pull_request，排除预热 run）
 #   以上均可加 --interval <seconds>（默认 60）、--fail-on-cancel（把 cancelled 当失败）
 #
 #   ./scripts/wait-ci.sh --pr <n> --new-run   # **push 竞态**：只等「目标 head commit 的 ci.yml
@@ -70,6 +83,16 @@
 #                                             # 当前 step（in_progress）/ 失败 step。
 #                                             # 失败 job 附 ./scripts/ci-log.sh 提示。
 #                                             # **不要再手写 `gh api runs/<id>/jobs` 轮询**。
+#   ./scripts/wait-ci.sh --status --sha <commit-sha>
+#                                             # 单次快照：该 commit 的验证 run（push /
+#                                             # pull_request，排除 schedule / workflow_dispatch
+#                                             # 预热 run）。只有预热 run 时按「无本票 main
+#                                             # run」返回 exit 2 并说明（#1055）
+#   ./scripts/wait-ci.sh --status --branch <branch>
+#                                             # 单次快照：该分支最新的验证 run（同上只认
+#                                             # push / pull_request；`--branch main` 的
+#                                             # 「最新 main run」同样排除预热 run，且不
+#                                             # 代表某一张票，#928 / #1055）
 #   ./scripts/wait-ci.sh <pr> --jobs          # 等待模式下的 --jobs：失败时才打印逐 job 明细
 #
 # 为什么需要 --status（复盘 #158-#161 → #192）：等待期间在会话里 `sleep N` 再查 gh 是纯浪费
@@ -301,7 +324,8 @@ case "${1:-}/${2:-}" in
     run/list)
         case ",$json_fields," in
             # main run 回执（#894）：PR MERGED 后按 merge commit 查一次 main 的 ci.yml run。
-            # 字段集带 url 是这条查询的签名（其它 run list 调用只要 databaseId/headSha/status）。
+            # 字段集带 url 是这条查询的签名（其它 run list 调用取 databaseId / event /
+            # status / conclusion 等，不再带 url）。
             *",url,"*)
                 # FAKE_GH_RUNLIST_ERR 模拟取数失败（gh 报错 + 非 0）：只对回执这条查询生效，
                 # 免得把 --new-run / --rerun-failed 的 runlist 夹具一起打红。
@@ -451,6 +475,13 @@ selftest_wait_ci() {
         fi
         return 0
     }
+    # 字面断言（#1055）：假 gh 不执行 jq，主回执查询的 `--jq` 曾在删 `.[0]` 后仍对数组
+    # 取字段（`[.[] | select(...)] | [...]`）而离线全绿；用固定串钉住扁平化的 `.[] | select`。
+    _want_call_literal() {
+        grep -q -F -- "$1" "$tmp/gh-calls" 2>/dev/null ||
+            _fail "fake gh call missing (literal): $1"
+        return 0
+    }
     # 调用时序断言（#710）：`--rerun-job` 的核心不变量是「先等 run 结束、再 rerun」，
     # 而 _want_call 只看累积日志、断不了顺序。gh-calls 是逐次追加的文本，行号即时间序。
     _want_call_before() { # <first-pattern> <later-pattern>
@@ -580,7 +611,7 @@ EOF
     : >"$tmp/empty"
     _resp runlist 001 <"$tmp/empty"
     _resp runlist 002 <"$tmp/empty"
-    printf '999\n' >"$tmp/rid999"
+    printf '999\tpull_request\n' >"$tmp/rid999"
     _resp runlist 003 <"$tmp/rid999"
     _resp runview 001 <<'EOF'
 in_progress		Linux (GCC Release)=in_progress
@@ -605,7 +636,7 @@ EOF
     : >"$tmp/empty2"
     _resp runlist 001 <"$tmp/empty2"
     _resp runlist 002 <"$tmp/empty2"
-    printf '777\n' >"$tmp/rid777"
+    printf '777\tpull_request\n' >"$tmp/rid777"
     _resp runlist 003 <"$tmp/rid777"
     _resp runview 001 <<'EOF'
 completed	success	Linux (GCC Release)=success
@@ -629,7 +660,7 @@ EOF
     : >"$tmp/empty4"
     _resp runlist 001 <"$tmp/empty4"
     _resp runlist 002 <"$tmp/empty4"
-    printf '778\n' >"$tmp/rid778"
+    printf '778\tpull_request\n' >"$tmp/rid778"
     _resp runlist 003 <"$tmp/rid778"
     _resp runview 001 <<'EOF'
 completed	success	Linux (GCC Release)=success
@@ -900,7 +931,7 @@ MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
     _resp mainrun 001 <<'EOF'
-49318317223	completed	failure	https://github.com/o/r/actions/runs/49318317223
+49318317223	push	completed	failure	https://github.com/o/r/actions/runs/49318317223
 EOF
     _wrun --pr 886
     unset FAKE_GH_MERGE_COMMIT
@@ -909,6 +940,7 @@ EOF
     _want_out "main run 49318317223 completed/failure https://github.com/o/r/actions/runs/49318317223"
     _want_call "pr view 886 --json mergeCommit"
     _want_call "run list --commit 762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1 --workflow ci.yml --branch main"
+    _want_call_literal '--jq .[] | select(.headSha =='
     _want_no_call "pr merge"
     _end
 
@@ -924,7 +956,7 @@ MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
     _resp mainrun 001 <<'EOF'
-49320000099	in_progress	-	https://github.com/o/r/actions/runs/49320000099
+49320000099	push	in_progress	-	https://github.com/o/r/actions/runs/49320000099
 EOF
     _wrun --pr 886
     unset FAKE_GH_MERGE_COMMIT
@@ -952,7 +984,7 @@ MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
     _resp mainrun 001 <<'EOF'
--	-	-	-
+-	-	-	-	-
 EOF
     _wrun --pr 886
     unset FAKE_GH_MERGE_COMMIT
@@ -1007,7 +1039,7 @@ MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
     _resp mainrun 001 <<'EOF'
-49318317223	completed	failure	https://github.com/o/r/actions/runs/49318317223
+49318317223	push	completed	failure	https://github.com/o/r/actions/runs/49318317223
 EOF
     _wrun --pr 886 --json
     unset FAKE_GH_MERGE_COMMIT
@@ -1026,7 +1058,7 @@ MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
     _resp mainrun 001 <<'EOF'
--	-	-	-
+-	-	-	-	-
 EOF
     _wrun --pr 886 --json
     unset FAKE_GH_MERGE_COMMIT
@@ -1055,6 +1087,192 @@ EOF
     _want_out "the PR is NOT merged"
     _want_no_call "mergeCommit"
     _want_no_call "run list --commit"
+    _end
+
+    # ===== #1055：验证事件过滤（只认 push / pull_request，排除 schedule / workflow_dispatch）=====
+    #
+    # ci.yml 的每日 schedule 与 workflow_dispatch 缓存预热 run 会挂在 main 的 head 上；
+    # 不过滤 event 时 --status --sha 会把它们当本票 main run（#1048 实测 run 50920769347）。
+    # 夹具直接给出 gh `@tsv` 之后的候选行（假 gh 不执行 jq）：同一 sha 的新 schedule 行
+    # 在前、更早的 push 行在后，验证 bash 侧过滤确实挑 push 而不是 `.[0]`。
+
+    _begin "--status --sha picks the push run over a newer schedule run (#1055)"
+    _resp runlist 001 <<'EOF'
+777	schedule
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure
+EOF
+    _wrun --status --sha 9e0426c1
+    _want_rc 1
+    _want_out "wait-ci: run 666 conclusion=failure"
+    _want_call "run view 666 --json status,conclusion"
+    _want_no_call "run view 777"
+    _end
+
+    _begin "--status --sha with only schedule/workflow_dispatch runs returns 2 (#1055)"
+    _resp runlist 001 <<'EOF'
+777	schedule
+888	workflow_dispatch
+EOF
+    _wrun --status --sha 9e0426c1
+    _want_rc 2
+    _want_out "no verification run (push/pull_request) found for sha 9e0426c1"
+    _want_out "schedule/workflow_dispatch cache-warm runs are ignored"
+    _want_no_call "run view"
+    _end
+
+    _begin "--status --sha still accepts a pull_request run (PR head usage)"
+    _resp runlist 001 <<'EOF'
+555	pull_request
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --sha 9e0426c1
+    _want_rc 0
+    _want_out "wait-ci: run 555 success"
+    _end
+
+    _begin "--status --branch picks the newest verification run and ignores schedule (#1055)"
+    _resp runlist 001 <<'EOF'
+900	schedule
+901	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --branch main
+    _want_rc 0
+    _want_out "wait-ci: run 901 success"
+    _want_no_call "run view 900"
+    _end
+
+    _begin "--status --branch with only a warm run returns 2 (#1055)"
+    _resp runlist 001 <<'EOF'
+900	schedule
+EOF
+    _wrun --status --branch main
+    _want_rc 2
+    _want_out "no verification run (push/pull_request) found for branch main"
+    _want_no_call "run view"
+    _end
+
+    _begin "--status --new-run ignores schedule runs for the head commit (#1055)"
+    export FAKE_GIT_REMOTE_SHA="ccc333ccc333ccc333ccc333ccc333ccc333ccc3"
+    _resp runlist 001 <<'EOF'
+900	schedule
+901	pull_request
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --new-run --branch fix/issue-618-x
+    _want_rc 0
+    _want_out "wait-ci: run 901 success"
+    _want_no_call "run view 900"
+    _end
+
+    _begin "--sha wait ignores schedule runs and waits on the push run (#1055)"
+    _resp runlist 001 <<'EOF'
+777	schedule
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --sha 9e0426c1
+    _want_rc 0
+    _want_out "found run 666 for deadbeef"
+    _want_no_call "run view 777"
+    _end
+
+    _begin "--branch wait ignores schedule runs (#1055)"
+    _resp runlist 001 <<'EOF'
+900	completed	schedule
+901	completed	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --branch main
+    _want_rc 0
+    _want_out "found run 901 for branch main"
+    _want_no_call "run view 900"
+    _end
+
+    _begin "--pr merge receipt ignores a newer schedule run and reports the push run (#1055)"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-22T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+900	schedule	completed	success	https://github.com/o/r/actions/runs/900
+800	push	completed	failure	https://github.com/o/r/actions/runs/800
+EOF
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out "main run 800 completed/failure https://github.com/o/r/actions/runs/800"
+    _want_no_out "main run 900"
+    _end
+
+    _begin "--pr merge receipt treats only schedule/workflow_dispatch runs as no main run (#1055)"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-22T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+900	schedule	completed	success	https://github.com/o/r/actions/runs/900
+901	workflow_dispatch	completed	success	https://github.com/o/r/actions/runs/901
+EOF
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out "no main run found for merge commit 762715dafb0f"
+    _want_no_out "main run 900"
+    _want_no_out "main run 901"
+    _end
+
+    _begin "--rerun-failed ignores a schedule failure and picks the push failure (#1055)"
+    _resp runlist 001 <<'EOF'
+900	schedule	completed	failure
+800	push	completed	failure
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (ctp-master)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 0
+    _want_out "waiting for run 800 to finish before rerunning failed jobs..."
+    _want_call "run rerun 800 --failed"
+    _want_no_call "run rerun 900"
+    _want_no_call "run view 900"
+    _end
+
+    _begin "--evidence <pr> ignores schedule runs when resolving the PR run (#1055)"
+    _resp runlist 001 <<'EOF'
+900	schedule
+777	pull_request
+EOF
+    _resp runevidence 001 <<'EOF'
+META	completed	success	0123456789abcdef	https://github.com/o/r/actions/runs/777	1	2026-12-08T10:00:00Z	CI	777
+JOB	Linux (GCC Release)	147651768098	completed	success	2026-12-08T10:00:10Z	2026-12-08T10:19:41Z	1171	-	yes
+EOF
+    _wrun --evidence 718
+    _want_rc 0
+    _want_out "run 777 attempt 1"
+    _want_no_call "run view 900"
     _end
 
     # ===== #710：--evidence / --rerun-job（flake 取证唯一入口）===============
@@ -1132,7 +1350,7 @@ EOF
     # 位置参数自动判别：3 位 = PR（取 head commit 的 run），11 位 = run id
     _begin "--evidence <pr> resolves the run of the PR head commit"
     _resp runlist 001 <<'EOF'
-999888
+999888	pull_request
 EOF
     _resp runevidence 001 <<'EOF'
 META	completed	success	0123456789abcdef	https://github.com/o/r/actions/runs/999888	1	2026-12-08T10:00:00Z	CI	999888
@@ -1163,7 +1381,7 @@ EOF
     # 用 _want_call_before 钉「先等后 rerun」，_want_call_count 钉住了两轮轮询。
     _begin "--rerun-job waits for the run to finish before rerunning (AC2)"
     _resp runlist 001 <<'EOF'
-999
+999	pull_request
 EOF
     _resp runview 001 <<'EOF'
 in_progress		Windows (ctp-master)=in_progress
@@ -1203,7 +1421,7 @@ EOF
     # 刚等到的 attempt 2 的 id（222），复用第一轮 id（111）会被 GitHub 拒。
     _begin "--rerun-job --times 2 reruns with the fresh attempt's job id each time"
     _resp runlist 001 <<'EOF'
-999
+999	pull_request
 EOF
     _resp runview 001 <<'EOF'
 completed	success	Windows (ctp-master)=success
@@ -1230,7 +1448,7 @@ EOF
 
     _begin "--rerun-job reports the red rerun and exits 1"
     _resp runlist 001 <<'EOF'
-999
+999	pull_request
 EOF
     _resp runview 001 <<'EOF'
 completed	success	Windows (ctp-master)=success
@@ -1257,7 +1475,7 @@ EOF
     # 且把 gh 的原文透出，不能静默当成功。
     _begin "--rerun-job surfaces the rerun rejection"
     _resp runlist 001 <<'EOF'
-999
+999	pull_request
 EOF
     _resp runview 001 <<'EOF'
 completed	success	Windows (ctp-master)=success
@@ -1276,7 +1494,7 @@ EOF
 
     _begin "--rerun-job fails fast on an unknown job name"
     _resp runlist 001 <<'EOF'
-999
+999	pull_request
 EOF
     _resp runview 001 <<'EOF'
 completed	success	Linux (webui)=success
@@ -1317,7 +1535,7 @@ EOF
     # exit 2 `cannot resolve a run`；现在应选中 999，先等它结束，再只重跑失败 job。
     _begin "--rerun-failed resolves an in-progress run with a failed job (#939 AC1)"
     _resp runlist 001 <<'EOF'
-999	in_progress
+999	pull_request	in_progress	-
 EOF
     _resp runfailed 001 <<'EOF'
 1
@@ -1348,7 +1566,7 @@ EOF
     # 「不误选已绿 run」：最新 run 全绿 → 不解析（exit 2），错误给 --run <id> / --sha <head>。
     _begin "--rerun-failed skips green runs and hints --run/--sha (#939 AC2)"
     _resp runlist 001 <<'EOF'
-888	completed	success
+888	pull_request	completed	success
 EOF
     _wrun --rerun-failed --pr 937
     _want_rc 2
@@ -1362,7 +1580,7 @@ EOF
     # 「无失败 job」：in_progress 但还没有 failed job → 不解析（没有可重跑对象），同样给 hints。
     _begin "--rerun-failed skips an in-progress run with no failed job yet (#939 AC2)"
     _resp runlist 001 <<'EOF'
-777	in_progress
+777	pull_request	in_progress	-
 EOF
     _resp runfailed 001 <<'EOF'
 0
@@ -1379,8 +1597,8 @@ EOF
     # 探测 run 失败（gh 返回非数字/空）：跳过该候选继续看下一个（不能误把它当失败 run）。
     _begin "--rerun-failed skips a candidate when the failed-job probe fails"
     _resp runlist 001 <<'EOF'
-777	in_progress
-666	completed	failure
+777	pull_request	in_progress	-
+666	pull_request	completed	failure
 EOF
     _resp runfailed 001 <<'EOF'
 not-a-number
@@ -1403,8 +1621,8 @@ EOF
     # 最新 run 已绿、但更早有一个失败 run：仍选失败 run（不误选已绿 run）。
     _begin "--rerun-failed picks the older failed run over a newer green run"
     _resp runlist 001 <<'EOF'
-888	completed	success
-777	completed	failure
+888	pull_request	completed	success
+777	pull_request	completed	failure
 EOF
     _resp runview 001 <<'EOF'
 completed	failure	Windows (ctp-master)=failure
@@ -1814,6 +2032,45 @@ fetch_pr_checks() {
         --jq '.[] | [.name,.bucket,.link] | @tsv' 2>/dev/null)" || PR_CHECKS_RC=$?
 }
 
+# ---- 验证事件过滤（#1055）----------------------------------------------------
+#
+# ci.yml 除验证事件 pull_request / push-to-main 之外，还有每日 schedule 与手动
+# workflow_dispatch 触发的「缓存预热」run（通常只跑 Windows cache warm，验证 job 全
+# skipped；run 50920769347 实测只有 cache warm；workflow_dispatch 的 run_perf=true 还会
+# 额外跑 report-only perf）。按 commit/branch 解析 ci.yml run 时若不过滤 event，预热 run 会
+# 冒充本票 main run：docs-only 合并后 `--status --sha` 误报绿（#1048 实测 run
+# 50920769347）；若 main push run 红而更晚的 schedule run 绿，`.[0]` 还会掩盖失败
+# （issue #1055 指出的风险）。
+#
+# 统一口径：按 commit/branch 自动解析 run 的地方只认验证事件 push / pull_request
+# （pull_request 保留 PR head 的 --status --sha / --new-run / --pr 用法）；schedule、
+# workflow_dispatch 及其它事件一律忽略。显式 `--run <id>`（含 --evidence /
+# --rerun-job 的 --run）直传 run id 不受此限——调用者点名看那个 run 就照看。
+#
+# 过滤放在 gh `--jq` 输出之后、bash 侧用 is_verification_event 判断：假 gh 夹具不执行
+# jq（#618 惯例），让 jq 把 event 列带出来、bash 统一挑验证事件，selftest 才能用「同一
+# commit 同时有 push 与 schedule 行」的夹具验证选中结果，而不是只在命令参数上断言。
+is_verification_event() { # <event>
+    case "$1" in
+        push|pull_request) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 从 "<databaseId>\t<event>" 行里取第一条验证事件的 run id（没有则输出空串）。
+# 调用它的查询用 `--jq` 输出两列（第一列 databaseId、第二列 event）；main_run_for_commit /
+# wait_branch / _newest_failed_run 需要更多列，由各自的循环调用 is_verification_event 过滤。
+first_verification_run_id() {
+    local rid event
+    while IFS=$'\t' read -r rid event; do
+        [ -n "$rid" ] || continue
+        is_verification_event "$event" || continue
+        printf '%s\n' "$rid"
+        return 0
+    done
+    return 0
+}
+
 # ---- PR 合并态（#633 C3）：CI 绿 ≠ 已合并 --------------------------------------
 #
 # 取证（#632）：CI 16:47:53 绿、auto-merge 07:37 已 armed、mergeStateStatus=CLEAN，
@@ -1876,6 +2133,8 @@ print_pr_merge_state() { # <pr>
 #   * merge commit 没有 run（Actions 还没建出来，或 ci.yml 没在这条 push 上跑——
 #     docs-only merge 命中 ci.yml push 侧 paths-ignore 时本就没有 main run）
 #     → 打印 no main run found + 说明 docs-only 可能无 run、`--branch main` 不代表本票
+#   * 只有 schedule / workflow_dispatch 缓存预热 run（main 回执只认 push /
+#     pull_request 验证事件，#1055）→ 同样按「没有 run」处理
 #   * 这两种都与「回执是红」区分开：红是结论，取不到只是没拿到信息。
 #
 # 为什么按 commit 而不是 `--branch main`：squash 合并后 main 的 head 就是 merge commit；
@@ -1887,19 +2146,28 @@ resolve_pr_merge_commit() { # <pr>：输出 merge commit sha，读不到输出�
 }
 
 # 按 commit 查 main 的 ci.yml run：输出 "databaseId\tstatus\tconclusion\turl"，
-# 没有 run 时四个字段都是 "-"；取数失败原样返回非 0。ci.yml 过滤与 wait_run_for_sha
-# 同一口径（#618：同一 commit 上还有 docs / pr-body 等 workflow，不过滤会拿到错的 run）。
+# 没有验证 run 时四个字段都是 "-"；取数失败原样返回非 0。ci.yml + 验证事件过滤与
+# wait_run_for_sha 同一口径（#618：同一 commit 上还有 docs / pr-body 等 workflow；
+# #1055：schedule / workflow_dispatch 缓存预热 run 不算 main run）。
 #
 # **每个字段都必须有 "-" 占位、不允许空字段**（#894 双轴审 BLOCKING）：没有匹配时 gh 的
 # `@tsv` 会输出 `\t\t-\t-`，而 bash 的 `IFS=$'\t' read` 按「IFS 空白」规则吃掉前导制表符，
 # 空首列会被静默并到下一列（实测 `\t\t-\t-` 读成 id="-"、status="-"）——判据 `[ -z "$id" ]`
 # 于是永不命中，人类回执打成 `main run - -/ `、`--json` 还会输出 `"id":-` 这种非法 JSON。
 main_run_for_commit() { # <commit-sha>
-    local sha="$1"
-    "$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --branch main --limit 10 \
-        --json databaseId,headSha,status,conclusion,url \
-        --jq "[.[] | select(.headSha == \"$sha\")] | .[0] | [(.databaseId // \"-\"), (.status // \"-\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
-        2>/dev/null
+    local sha="$1" listing rid event status conclusion url
+    listing="$("$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --branch main --limit 10 \
+        --json databaseId,headSha,event,status,conclusion,url \
+        --jq ".[] | select(.headSha == \"$sha\") | [(.databaseId // \"-\"), (.event // \"-\"), (.status // \"-\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
+        2>/dev/null)" || return $?
+    while IFS=$'\t' read -r rid event status conclusion url; do
+        [ -n "$rid" ] || continue
+        is_verification_event "$event" || continue
+        printf '%s\t%s\t%s\t%s\n' "$rid" "$status" "$conclusion" "$url"
+        return 0
+    done <<<"$listing"
+    printf '-\t-\t-\t-\n'
+    return 0
 }
 
 # PR MERGED 后打印 main run 回执。**恒定返回 0**（回执是附加信息，读不到不改结论）；
@@ -1934,7 +2202,7 @@ print_main_run_receipt() { # <pr>
             printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":null}\n' \
                 "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
         else
-            printf 'wait-ci: no main run found for merge commit %s (ci.yml on main; Actions may not have created it yet, or a docs-only merge has no main run at all)\n' "${sha:0:12}"
+            printf 'wait-ci: no main run found for merge commit %s (ci.yml on main; only push/pull_request verification runs count, schedule/workflow_dispatch cache-warm runs are ignored; Actions may not have created it yet, or a docs-only merge has no main run at all)\n' "${sha:0:12}"
             printf 'hint: a docs-only merge may have no run for this commit (expected); ./scripts/wait-ci.sh --status --branch main returns the latest main run, which does not represent this ticket\n'
         fi
         return 0
@@ -2226,21 +2494,23 @@ wait_sha() {
     wait_run_for_sha "$full_sha"
 }
 
-# 等某个**完整 commit sha** 的 run 出现并出结论（wait_sha / --new-run 共用）。
+# 等某个**完整 commit sha** 的验证 run（push / pull_request）出现并出结论
+# （wait_sha / --new-run 共用；schedule / workflow_dispatch 预热 run 不算，#1055）。
 wait_run_for_sha() {
     local full_sha="$1"
     local announced=0 waited=0
     while :; do
-        local rid=""
-        rid="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
-            --json databaseId,headSha --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+        local listing rid=""
+        listing="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
+            --json databaseId,event --jq '.[] | [.databaseId, (.event // "-")] | @tsv' 2>/dev/null || true)"
+        rid="$(first_verification_run_id <<<"$listing")"
         if [ -n "$rid" ]; then
             echo "wait-ci: found run $rid for $full_sha"
             wait_run "$rid"
             return
         fi
         if [ "$announced" -eq 0 ]; then
-            echo "wait-ci: no run for $full_sha yet; waiting up to ${APPEAR_TIMEOUT}s for one to appear..." >&2
+            echo "wait-ci: no verification run for $full_sha yet (schedule/workflow_dispatch ignored); waiting up to ${APPEAR_TIMEOUT}s for one to appear..." >&2
             announced=1
         fi
         await_appear_or_die "$waited" "commit $full_sha"
@@ -2295,18 +2565,29 @@ wait_branch() {
     local branch="$1"
     local announced=0 waited=0
     while :; do
-        local rid=""
-        # 优先取仍在跑的 run（被取代的旧 run 用 cancelled 表示），没有则取最新一个。
-        rid="$("$GH_BIN" run list --branch "$branch" --workflow "$CI_WORKFLOW" --limit 20 \
-            --json databaseId,status \
-            --jq '([.[] | select(.status != "completed")][0].databaseId) // (.[0].databaseId) // empty' 2>/dev/null || true)"
+        local rid="" listing rrid rstatus revent any=""
+        # 优先取仍在跑的验证 run（被取代的旧 run 用 cancelled 表示），没有则取最新一个；
+        # 只看验证事件（push / pull_request），排除 schedule / workflow_dispatch 预热 run。
+        listing="$("$GH_BIN" run list --branch "$branch" --workflow "$CI_WORKFLOW" --limit 20 \
+            --json databaseId,status,event \
+            --jq '.[] | [.databaseId, (.status // "-"), (.event // "-")] | @tsv' 2>/dev/null || true)"
+        while IFS=$'\t' read -r rrid rstatus revent; do
+            [ -n "$rrid" ] || continue
+            is_verification_event "$revent" || continue
+            [ -n "$any" ] || any="$rrid"
+            if [ "$rstatus" != "completed" ]; then
+                rid="$rrid"
+                break
+            fi
+        done <<<"$listing"
+        [ -n "$rid" ] || rid="$any"
         if [ -n "$rid" ]; then
             echo "wait-ci: found run $rid for branch $branch"
             wait_run "$rid"
             return
         fi
         if [ "$announced" -eq 0 ]; then
-            echo "wait-ci: no run for branch $branch yet; waiting up to ${APPEAR_TIMEOUT}s for one to appear..." >&2
+            echo "wait-ci: no verification run for branch $branch yet (schedule/workflow_dispatch ignored); waiting up to ${APPEAR_TIMEOUT}s for one to appear..." >&2
             announced=1
         fi
         await_appear_or_die "$waited" "branch $branch"
@@ -2375,15 +2656,16 @@ _run_has_failed_job() {
 # 在给定筛选条件下找出**最新的可重跑 run**（失败类 conclusion，或仍 in_progress 且已有
 # failed job；#939）；没有则输出空串。同样只认 ci.yml（#618 审查）：同一 commit 的 Docs
 # run 可能失败/更新，混进来会导致 `--rerun-failed` 重跑错 workflow、或等到错 run 上给出
-# 错误结论。
+# 错误结论；也排除 schedule / workflow_dispatch 预热 run（#1055，与全局验证事件口径一致）。
 _newest_failed_run() {
-    local listing rid status conclusion
+    local listing rid event status conclusion
     listing="$("$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
-        --json databaseId,conclusion,status \
-        --jq '.[] | [.databaseId, .status, (.conclusion // "")] | @tsv' 2>/dev/null || true)"
+        --json databaseId,event,conclusion,status \
+        --jq '.[] | [.databaseId, (.event // "-"), .status, ((.conclusion // "") | if . == "" then "-" else . end)] | @tsv' 2>/dev/null || true)"
     [ -n "$listing" ] || return 0
-    while IFS=$'\t' read -r rid status conclusion; do
+    while IFS=$'\t' read -r rid event status conclusion; do
         [ -n "$rid" ] || continue
+        is_verification_event "$event" || continue
         case "$conclusion" in
             failure|cancelled|timed_out)
                 printf '%s\n' "$rid"
@@ -2458,13 +2740,15 @@ rerun_failed() {
 #     attempt 真执行过。没有这一列，attempt 2/3 的表会被误读成「全部 job 又跑了一遍」。
 #   * jobs[] 的数组顺序跨 attempt 不一致，输出按 databaseId 升序，保证产物可复现。
 
-# 解析「当前 run」（与 --rerun-failed 的 _newest_failed_run 相对：这里要**最新** run，
-# 不管绿红——取证与重跑已绿 job 都要它）。
+# 解析「当前 run」（与 --rerun-failed 的 _newest_failed_run 相对：这里要**最新**验证 run，
+# 不管绿红——取证与重跑已绿 job 都要它；schedule / workflow_dispatch 预热 run 不算，#1055）。
 _current_run() {
     # 不吞 gh 的 stderr（#710 审查）：取数失败时让 gh 的根因直接出现在 stderr，
     # 与调用方的 "cannot resolve a run" 并列（#621 先例：只报 cannot read 会把根因藏住）。
-    "$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
-        --json databaseId --jq '.[0].databaseId // empty' || true
+    local listing
+    listing="$("$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
+        --json databaseId,event --jq '.[] | [.databaseId, (.event // "-")] | @tsv' || true)"
+    first_verification_run_id <<<"$listing"
 }
 
 resolve_current_run() {
@@ -2824,16 +3108,17 @@ status_run() {
 # --status --new-run：只认目标 head commit 的 run。没有就明确报 2（不猜上一个 commit
 # 的旧 run——那正是 #618 要解决的误判）。
 status_head_run() {
-    local sha rid
+    local sha rid listing
     sha="$(resolve_head_sha)"
     if [ -z "$sha" ]; then
         echo "wait-ci: cannot resolve the head commit of $MODE $TARGET" >&2
         return 2
     fi
-    rid="$("$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --limit 10 \
-        --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+    listing="$("$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --limit 10 \
+        --json databaseId,event --jq '.[] | [.databaseId, (.event // "-")] | @tsv' 2>/dev/null || true)"
+    rid="$(first_verification_run_id <<<"$listing")"
     if [ -z "$rid" ]; then
-        echo "wait-ci: no run for head $sha yet (Actions has not created it; use wait mode to wait for it)"
+        echo "wait-ci: no run for head $sha yet (only push/pull_request verification runs count; schedule/workflow_dispatch are ignored; use wait mode to wait for it)"
         return 2
     fi
     status_run "$rid"
@@ -2846,17 +3131,18 @@ status_once() {
             return $?
             ;;
         sha)
-            local full_sha rid
+            local full_sha rid listing
             # 与 wait_sha 一致：短 sha 先解析成完整 commit，否则 gh 返回空。
             full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${TARGET}^{commit}" 2>/dev/null || true)"
             if [ -z "$full_sha" ]; then
                 echo "wait-ci: cannot resolve commit: $TARGET" >&2
                 return 2
             fi
-            rid="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
-                --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            listing="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
+                --json databaseId,event --jq '.[] | [.databaseId, (.event // "-")] | @tsv' 2>/dev/null || true)"
+            rid="$(first_verification_run_id <<<"$listing")"
             if [ -z "$rid" ]; then
-                echo "wait-ci: no run found for sha $TARGET"
+                echo "wait-ci: no verification run (push/pull_request) found for sha $TARGET; schedule/workflow_dispatch cache-warm runs are ignored"
                 return 2
             fi
             status_run "$rid"
@@ -2867,11 +3153,12 @@ status_once() {
                 status_head_run
                 return $?
             fi
-            local rid
-            rid="$("$GH_BIN" run list --branch "$TARGET" --workflow "$CI_WORKFLOW" --limit 1 \
-                --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            local rid listing
+            listing="$("$GH_BIN" run list --branch "$TARGET" --workflow "$CI_WORKFLOW" --limit 20 \
+                --json databaseId,event --jq '.[] | [.databaseId, (.event // "-")] | @tsv' 2>/dev/null || true)"
+            rid="$(first_verification_run_id <<<"$listing")"
             if [ -z "$rid" ]; then
-                echo "wait-ci: no run found for branch $TARGET"
+                echo "wait-ci: no verification run (push/pull_request) found for branch $TARGET; schedule/workflow_dispatch cache-warm runs are ignored"
                 return 2
             fi
             status_run "$rid"
