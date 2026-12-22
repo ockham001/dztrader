@@ -50,7 +50,8 @@ namespace dztrader::webui {
 inline constexpr int kDataBrowserDefaultLimit = 200;
 inline constexpr int kDataBrowserMaxLimit = 1000;
 
-/// 过滤运算符（契约 rest §2.11.3 的全部 11 个 token；按列类型裁剪在 `execute` 做）。
+/// 过滤运算符（契约 rest §2.11.3 的全部 11 个 token；普通列按列类型、日期列按列 `format`
+/// 裁剪在 `execute` 做）。
 enum class DataBrowserFilterOp : std::uint8_t {
     Contains,  ///< text：LIKE `%value%`
     Eq,        ///< text：LIKE `value`；integer / real：`=`

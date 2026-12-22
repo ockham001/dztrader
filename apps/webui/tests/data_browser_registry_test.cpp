@@ -1,7 +1,7 @@
 /**
  * @file data_browser_registry_test.cpp
  * @brief 可浏览表注册表（契约 rest §2.11.2）：四表顺序 / 中文标签 / deletable /
- *        empty_hint / 列元数据（列序、类型映射、业务键标记）。
+ *        empty_hint / 列元数据（列序、类型映射、业务键标记、仅 5 个日期列带 format 声明）。
  *
  * **oracle 独立性**（单元测试判据 §1.3）：本文件的期望值全部按契约 §2.11.2 与库实际列形状
  * **逐字硬编码**，不从被测实现（`marketstore` 的 `dbschema` 声明）反推。实现读声明、测试钉

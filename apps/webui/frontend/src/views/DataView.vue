@@ -908,7 +908,8 @@ onBeforeUnmount(() => {
                 ></span></span>
             </div>
 
-            <!-- 过滤行（#699）：每列一个运算符下拉 + 值输入框；与表头/数据行共用
+            <!-- 过滤行（#699 / #1074）：普通列一个运算符下拉 + 值输入框，日期列按列元数据
+                 `format` 渲染起始 / 结束两输入（无下拉）；与表头/数据行共用
                  `.data-view__cell` 保证列对齐（不另写一套列宽），行高不动 36px / 表头 32px -->
             <div class="data-view__filters" data-test="data-filter-row">
               <div class="data-view__select-cell" aria-hidden="true"></div>

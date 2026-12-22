@@ -1,9 +1,10 @@
 /**
  * @file data_browser_query_test.cpp
  * @brief 数据浏览器行查询（契约 rest §2.11.1 / §2.11.3）：offset/limit/sort/dir/filters
- *        参数校验、文本与数值运算符过滤（LIKE 字面量转义 / 数值比较 / between）、多列 AND、
- *        排序与业务键 tie-break、total 与 items 同源、count + 分页、类型映射、降级、
- *        深翻页护栏与单查询超时。
+ *        参数校验、文本与数值运算符过滤（LIKE 字面量转义 / 数值比较 / between）、
+ *        日期列 ge / le / between（date 文本序、datetime UTC 日界、按被筛列排除 NA 哨兵）、
+ *        多列 AND、排序与业务键 tie-break、total 与 items 同源、count + 分页、类型映射、
+ *        降级、深翻页护栏与单查询超时。
  *
  * 库一律用**真 schema** 建库（`td_market_db_fixture.h` 的 `ensure_market_db`，不手抄 DDL）；
  * 行数据用夹具写入。深翻页护栏与 5 s 超时用可注入阈值触发（生产量级今天永不触发）。
