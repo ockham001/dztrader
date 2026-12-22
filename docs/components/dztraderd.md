@@ -64,7 +64,7 @@
 
 ### 进程身份（instance_id）
 
-- 每进程一个、全局唯一：非策略进程直接以进程名标识（可执行文件名），不加前缀；策略条目以**策略 ID** 为身份（条目 `name` 显式给出、必填；命名约定取入口文件名 stem，`.py` 入口取脚本 stem；v1 主进程不自动派生，WebUI 添加表单仅按入口路径预填候选、可手工覆盖）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。
+- 每进程一个、全局唯一：非策略进程直接以进程名标识（可执行文件名），不加前缀；策略条目以**策略 ID** 为身份（**由入口 `exe` 文件名派生**：basename 去掉末尾 `.exe`/`.py`（大小写不敏感）；1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.` 且 `.` 分段、每段以字母或数字开头结尾；保留大小写但按 ASCII 小写查重；排除 Windows 设备名与系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，`stg.` 开头允许）；规则单一真相源见契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER`）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。策略配置 `dztraderd.json` 的 `strategy` 数组条目不存 `name` / `kind`（加载时从 `exe` 派生；出现旧字段即拒绝加载），`process_config` 镜像仍以派生策略 ID 为 key 并携带派生 `kind`。
 - 策略帧的帧头 `instance_id`、payload 内嵌 `strategy_id` 与展示层一律使用**裸策略 ID**；`stg.<策略 ID>` 仅作内部实例身份（订阅者 / 信号量 / reader），不是帧头发送者身份（契约 general「身份边界」/ strategy）。
 
 ### 订阅者管理

@@ -130,24 +130,39 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   在 dzweb 声明一次；**列元数据不抄写**，直接取
   `marketstore::instruments_schema()` 与 `marketstore::trading_session_schemas()` 的
   `dbschema::ColumnSchema` 声明（列序 = 声明序，含平台内部列），
-  主键标记用 `dbschema::business_key_columns()`。不用 `PRAGMA table_info` 反射——前端零硬编码表名与列清单。
+  主键标记用 `dbschema::business_key_columns()`；可浏览表注册表另行补充日期列的 `format` 声明
+  （`instruments.list_date` / `last_trade_date` 为 `date`，`instruments.updated_at` 与
+  `trading_sessions.created_at` / `updated_at` 为 `datetime`）。
+  不用 `PRAGMA table_info` 反射——前端零硬编码表名与列清单。
   为此 `dzweb_obj` **PRIVATE** 链接 `dzmarketstore`（只取声明与类型，不调用建库门面）。
 - **两个 GET 端点**（`GET /api/data-browser/tables`、`GET /api/data-browser/tables/{table}/rows`）：
   任意已认证用户（认证在 JWT advice 层）。行查询每请求独立只读连接，复用
   `td_read_db.{h,cpp}` 的 `TdReadConnection::open_market`（200 ms busy 档 + `user_version` 校验 +
   `not_found` / `schema_mismatch` / `open_failed` / `busy` 原因码），库不可用回 200
   `{"available":false,"reason":...}`，与「表为空」（`available:true,total:0`）严格区分。
-- **OFFSET 深翻页是本节例外**（契约 rest §2.11.1）：行号由前端滚动条映射 `total` 行号，
-  允许 `LIMIT/OFFSET`；深翻页护栏（`total > 100,000 && 100,000 ≤ offset < total` → 400
+- **OFFSET 深翻页是本节例外**（契约 rest §2.11.1）：桌面宽窗用行号随机定位（滚动条映射 `total` 行号），
+  窄屏（`max-width: 1024px` 或 `max-height: 600px`）用 offset 顺序分页，两者都允许 `LIMIT/OFFSET`；
+  深翻页护栏（`total > 100,000 && 100,000 ≤ offset < total` → 400
   `deep_offset_forbidden`）与 5 s 查询中止（504 `query_timeout`）已就位，今天量级永不触发。
 - **过滤与排序**（#699，契约 rest §2.11.3）：行查询支持 `sort` / `dir` 服务端排序（`ORDER BY`
   `<sort 列或业务键> <dir>`，末尾**恒追加**业务键升序 tie-break，分页无重复无遗漏）与 `filters`
   （URL 编码 JSON 数组，多列条件按 AND 叠加、同一列最多一条；缺省或空数组 = 无过滤）。运算符按
   列类型裁剪：文本列 6 个 `contains` / `eq` / `ne` / `begins` / `ends` / `is_null`（SQLite `LIKE`
   语义、ASCII 大小写不敏感，用户输入的 `%` / `_` 按字面量转义）；数值列 7 个 `eq` / `ne` / `gt` /
-  `ge` / `lt` / `le` / `between`（闭区间）。`COUNT(*)` 与分页**共用同一 WHERE**，`total` 与 items
+  `ge` / `lt` / `le` / `between`（闭区间）；声明了 `format` 的日期列仅 3 个 `ge` / `le` / `between`
+  （value 为 `YYYY-MM-DD`，`date` 按文本序比较，`datetime` 按 UTC 日界展开为 `T00:00:00Z` /
+  `T23:59:59Z`，`between` 为闭区间；带任一日期边界时排除 `list_date` 的 `1900-01-01` 与
+  `last_trade_date` 的 `9999-12-31` NA 哨兵行）。`COUNT(*)` 与分页**共用同一 WHERE**，`total` 与 items
   同源；非法列名、运算符与列类型不符、value 类型不符 → 400 `{"error":"bad request"}`（无 code）。
   排序/过滤变更时仍由 5 s 中止回 504 `query_timeout`，前端提示「排序太慢，请先加过滤」。
+- **日期筛选与窄屏顺序加载（设计定稿）**：日期列由前端按列元数据 `format` 渲染「起始 / 结束」两行输入
+  （不再有运算符下拉）：两端空=无日期条件、单端空=只看一端（`ge` / `le`）、两端都有=`between`；
+  `updated_at` 等 `datetime` 列输入按 UTC 日界（终点含全天）并提示 UTC；起始 > 结束前端阻止、后端
+  400 兜底。窄屏（与布局同条件 `max-width: 1024px` 或 `max-height: 600px`）改为顺序分页：首屏
+  `offset=0`，随后以已加载行数为 `offset` 追加下一页（每页 `limit=200`）；页面级滚动，距底约一屏
+  自动加载，底部显式「加载更多」按钮（加载中禁用、失败可重试、全部加载完显示「已全部加载」），
+  显示「已加载 X / 共 N 行」，过滤 / 排序 / 删除后重置回第一页；加载更多不清空已选行。桌面宽窗保留
+  随机定位虚拟滚动。
 - **删除行**（#700，契约 rest §2.11.4）：`POST /api/data-browser/tables/{table}/rows/delete`（POST 动作端点，
   不逐行发请求），body `{"rows":[{业务键列: 值}, ...]}`。**仅 admin**（非 admin → 403
   `{"error":"admin required","code":"admin_required"}`；读端点权限不变），行标识由后端从表声明的
@@ -445,7 +460,7 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **注册结果 WS**：`RTN_STRATEGY_REGISTER` 经 `apps/webui/strategy_domain_service.{h,cpp}` 按 `request_id` 关联发起 `POST /api/strategies` 的用户，由 `WsController::send_to_user` 定向发 `strategy_register_result {request_id, ok, code?, error?}`（发给该用户全部已连接 WS，同用户多连接都收到；不广播、不写镜像、不进 `snapshot`）；`ok=true` 时 `code`/`error` 缺失，成功后的配置/状态刷新由先到的 `process_config` / `process_status` 全量推送完成；`ok=false` 的 `code` 取契约 process 失败码（含 `config_persist_failed`）。
 - **镜像预检保守偏差**：dzweb 的 `POST` 预检以镜像中名称以 `dzmd_` 开头的非策略条目判定 `md_source` 已注册；权威校验在 master（`strategy_entry_context()`），非 `dzmd_` 前缀的自定义行情源名会在预检被拒（已知保守偏差，见 #1006 issue 评论）。
 - **实现**：`apps/webui/strategy_controller.{h,cpp}`（list/create/patch/dispatch_process_control；`is_strategy_target` 限定策略类别、`strategy_status_state` 统一缺省 `Stopped`）；`apps/webui/strategy_domain_service.{h,cpp}`（request_id→user_id 映射）；`apps/webui/shm_writer.{h,cpp}`（`write_strategy_register_req` / `write_process_control` / `write_set_process_config`）；`apps/webui/main.cpp` 注册 `RTN_STRATEGY_REGISTER` 帧路由（`on_rtn_strategy_register`）。前端：`stores/strategies.ts` 镜像与 pending 结算（仅匹配 `request_id` 的 WS 结果清除 pending；PATCH 200 显示「已提交，等待配置生效」）、`views/StrategyView.vue`（列表/添加/编辑元数据/启停/移除，非管理员只读）、`views/DashboardView.vue`（#1007：策略面板只展示 `enabled=true` 条目、只读、显示崩溃原因、双击/Enter 打开控制台入口，移除演示数据与 `strategyNames`）、`composables/wsHandlers.ts` 注册 `strategy_register_result`。
-- **添加表单预填（#1063）**：`StrategyView.vue` 在 `exe` 已填且操作员未手工修改策略 ID 时，按入口文件名去扩展名（`.exe`/`.py`）预填 `name` 候选；手工修改后不再覆盖；空 / 超长名称仍由既有客户端校验与后端 400（`invalid_strategy_id`）拒绝，不伪造成功。推导纯函数在 `apps/webui/frontend/src/composables/strategyIdFromExe.ts`。
+- **策略 ID 派生与添加 / 编辑表单（设计定稿）**：策略 ID 与 `kind` 由入口 `exe` 文件名派生（规则见契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER`；`.py` 大小写不敏感 → python，其余 native），`dztraderd.json` 的 `strategy` 数组与 `POST /api/strategies` / `REQUEST_STRATEGY_REGISTER.strategy` 均不再接受 `name` / `kind`（出现即 `invalid_strategy_entry`）；旧配置出现这两个字段即拒绝加载，不留兼容层。表单无策略 ID / 类型输入（编辑弹窗只读展示派生值）；`strategyIdFromExe.ts` 预填实现退役。Python 解释器仅 `.py` 显示；行情源为已注册 `dzmd_*` 下拉（运行中 / 未运行状态、未运行可选并警告、编辑保留未注册旧值并警告）；重启策略为标准控件（复选框「崩溃后自动重启」+ 最大重启次数（开启时 ≥1，默认 3）+ 退避基数秒（默认 5），提交显式三字段）；`args` / `env` 保持 JSON 文本域。
 - **测试**：`apps/webui/tests/strategy_controller_test.cpp`（策略列表排序与字段过滤、注册 202/预检/409/写帧失败、PATCH 不可改字段、start/stop/remove 权限与 503 两态）；前端 Vitest（`StrategyView.spec.ts`、`wsHandlersStrategyRegister.spec.ts`、`strategies.spec.ts`、`DashboardView.spec.ts`）。
 
 ## 策略文件、日志与简介只读、配置在线编辑（#1008 / #1009，契约 rest §2.14）

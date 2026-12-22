@@ -58,3 +58,13 @@ Accepted（2026-12-20，设计会话 #1003 收敛 + #1004 契约落盘；用户�
 > 上一段 Amend（#1015）的「前端不自动派生」表述由本段更新；既存段保持原文不改（Accepted ADR 不可变，见 `docs/agents/domain.md`「本仓 ADR 规则」）。
 
 `name` 仍显式必填、主进程不自动派生且校验不变。WebUI 策略页添加表单在操作员填写 `exe` 且未手工修改策略 ID 时，按入口文件名去扩展名（`.exe`/`.py` 同样处理）预填候选策略 ID；用户手工修改后不再覆盖。`strategy.md` §身份边界、`GLOSSARY.md`「策略」与 `dztraderd.md` 已同步该表述。
+
+## Amend（2026-12-22，设计定稿）：策略 ID 由入口文件名派生，收紧命名并去手工填写
+
+> 本段更新 #1015 / #1063 两段 Amend 的口径（既存段保持原文不改，Accepted ADR 不可变）。此前「`name` 显式必填、主进程不自动派生、表单预填可改」全部由本段取代。
+
+- **单一来源与去填写**：策略 ID 与 kind 统一由策略条目的入口文件名（`exe` 的 basename）派生。取 basename 去掉末尾 `.exe` 或 `.py`（大小写不敏感；其它扩展名保留）得策略 ID；kind 按同一扩展名判定（`.py` → python，其余 native）。`dztraderd.json` 的 `strategy` 数组条目不再存 `name` / `kind`（master 加载时派生；旧配置出现这两个字段即拒绝加载），`POST /api/strategies` 与 `REQUEST_STRATEGY_REGISTER.strategy` 不再接受 `name` / `kind`（出现即 `invalid_strategy_entry`），WebUI 添加/编辑表单不再提供策略 ID 与类型输入（编辑弹窗只读展示派生值）；`process_config` 镜像仍以派生策略 ID 为 key，并携带派生 `kind` 供列表显示。不留旧接口兼容层。
+- **命名规则（Windows/Linux/macOS 保守交集 + 项目约束）**：1–63 字节（`DzStrategyId` / 帧头 `instance_id` `char[64]` 硬上限）；仅 ASCII 字母、数字、`_`、`-`、`.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头/结尾与连续 `..`；原样保留大小写（允许驼峰），唯一性与保留名校验按 ASCII 小写比较（`Foo` 与 `foo` 不能共存）；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）。`stg.` 开头允许（内部实例 ID 仍按 `stg.<策略 ID>` 构造）。
+- **系统保留名集中管理**：平台层维护一张保留名/前缀表，当前条目为 `dztraderd`、`dzweb`、`dzsysmon` 与 `dzmd_`、`dztd_` 前缀；策略 ID 不得等于或命中（大小写不敏感）。表只维护一份，被策略 ID 校验、exe 扫描器前缀与账户 ID 的进程名保留判断共用；将来新增内部进程或网关前缀只改这张表，并由遍历全表的测试保证策略 ID 校验自动生效。本次只收紧策略 ID，网关进程名规则不动。
+- **其余表单与校验拍板**：行情源改为已注册 `dzmd_*` 下拉（未运行可选并警告；编辑保留未注册旧值并警告；登记/修改仍拒未注册源，仅配置层允许暂时不存在的源并等待）；Python 解释器仅 `.py` 策略显示；重启策略改为自动重启复选框 + 最大次数（开启时 ≥1，默认 3）+ 退避基数秒（默认 5；第 N 次等待 N × 基数，最少 1 秒），始终显式提交三字段；`args`/`env` 保持 JSON 文本域。
+- **为什么不用另外的方案**：不让用户填写策略 ID——入口文件名才是二进制/脚本的真实身份来源，手工 ID 会与自身身份冲突；不在配置/请求中保留 `name`/`kind`——会重新制造两处可冲突的真相源；不禁止大写而仅靠文件系统——`orders.strategy_id`、事件 `instance_id`、策略库与配置 key 都是大小写敏感的，必须由平台做大小写不敏感查重；不把系统保留名散落在各校验器——新增系统进程/前缀时必漏一处。契约与术语同步见 `strategy.md` §身份边界、`process.md` §ProcessConfig / `DZ_FRAME_REQUEST_STRATEGY_REGISTER`、`rest.md` §2.14 / §4、`GLOSSARY.md`「策略」「策略条目」与 `docs/components/dztraderd.md` / `dzweb.md`。

@@ -1175,7 +1175,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.11.1 OFFSET 深翻页例外与边界
 
-**例外**：本页行查询是**按结果集行号随机定位**——无过滤无排序时行号即表行序（默认按业务键升序），有过滤 / 排序时是结果集内的行序。前端滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段。因此本节端点**允许 OFFSET 深翻页**（`LIMIT/OFFSET`），作用域**仅限本节**：
+**例外**：本页行查询同时服务两种前端形态——桌面宽窗的**按结果集行号随机定位**（无过滤无排序时行号即表行序，默认按业务键升序；有过滤 / 排序时是结果集内的行序；滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段）与窄屏的**顺序分页加载**（`offset` 从 0 按 `limit` 递增追加，见 §4）。两者都使用 `LIMIT/OFFSET`，因此本节端点**允许 OFFSET 深翻页**，作用域**仅限本节**：
 
 - 只允许 `market.db` 的上述四张表；
 - 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行；第三方导入补历史合约后会继续增长，见 §2.12），其余三张是编译期种子（93 / 343 / 153 行）；3 万行档实测（WAL、2 MB cache、每请求新连接）`LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
@@ -1219,10 +1219,13 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | tables[].columns | array\<object\> | 列元数据，顺序 = `TableSchema` 声明序；含平台内部列（与 DB Browser 可见列一致），前端不得过滤或重排 |
 | tables[].columns[].name | string | 列名 |
 | tables[].columns[].type | string | `text` / `integer` / `real`（列声明类型） |
+| tables[].columns[].format | string | 可选；日期列声明：`date`（值 `YYYY-MM-DD`）或 `datetime`（值 UTC ISO8601 `YYYY-MM-DDTHH:MM:SSZ`）；缺省 = 普通列（无日期语义）。当前声明：`instruments.list_date` / `instruments.last_trade_date` 为 `date`（NA 哨兵分别为 `1900-01-01` / `9999-12-31`），`instruments.updated_at` 与 `trading_sessions.created_at` / `trading_sessions.updated_at` 为 `datetime` |
 | tables[].columns[].primary_key | bool | 是否主键列（`business_key_columns()`；删除的行标识由它推导） |
 | tables[].columns[].not_null | bool | 是否 `NOT NULL`（仅供前端提示，不参与请求构造） |
 
 **列元数据来源**：`dbschema::TableSchema` / `ColumnSchema` 的编译期声明（`instruments_schema()` 与 `trading_session_schemas()`），**不用 `PRAGMA table_info` 运行时反射，前端不硬编码表名与列清单**。新增可浏览表 = 注册表加一条，不改前端。
+
+**日期格式声明**：`format` 由可浏览表注册表补充声明（底层 `ColumnSchema` 仍是 `text`）；前端按 `format` 渲染日期起止控件，不得按列名或表名硬编码日期列。
 
 **展示文案来源**：`label` / `empty_hint` 与 `deletable` 一样只由注册表声明（dzweb 侧 `DataBrowserTable`），前端按字段渲染、**不得按表名硬编码任何文案**；可选字段缺省即不展示该文案（新增可浏览表默认无空态说明）。删除语义不再通过本端点下发（§2.11.5）。
 
@@ -1240,16 +1243,19 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | dir | string | asc | `asc` / `desc`，仅在给出 `sort` 时生效 |
 | filters | string | 空 | URL 编码的 JSON 数组（见下）；缺省或空数组 = 无过滤 |
 
-**过滤（filters）**：JSON 数组，元素 `{"column": 列名, "op": 运算符, "value": 值}`，多列条件**叠加为 AND**。同一列最多一个条件（重复 → 400）。运算符按列类型裁剪：
+**过滤（filters）**：JSON 数组，元素 `{"column": 列名, "op": 运算符, "value": 值}`，多列条件**叠加为 AND**。同一列最多一个条件（重复 → 400）。运算符按列类型与列 `format` 裁剪：
 
 | 列类型 | 运算符 | value |
 |---|---|---|
-| text | contains / eq / ne / begins / ends / is_null | 字符串；is_null 省略 value |
+| text（无日期格式） | contains / eq / ne / begins / ends / is_null | 字符串；is_null 省略 value |
+| date / datetime（`format` 声明，DB 类型为 text） | ge / le / between | `YYYY-MM-DD` 字符串；between 为 `[low, high]` 两元素数组，闭区间且 low ≤ high |
 | integer / real | eq / ne / gt / ge / lt / le / between | JSON number；between 为 `[low, high]` 两元素数组，闭区间且 low ≤ high |
 
-- 文本匹配按 **SQLite `LIKE` 语义**（ASCII 大小写不敏感）；用户输入中的 `%` / `_` 按字面量匹配（后端负责转义），不做通配符解释。
-- 数值条件 value 必须是 JSON number（字符串 / null / 对象 → 400）；文本条件必须是 JSON string。
-- 未知列名、未知运算符、运算符与列类型不符、between 只给一端或 low > high、非文本列传 is_null → 400 `{"error":"bad request"}`（无 `code`，与 §2.9.2 的参数错误同口径）。
+- 文本列（无日期格式）匹配按 **SQLite `LIKE` 语义**（ASCII 大小写不敏感）；用户输入中的 `%` / `_` 按字面量匹配（后端负责转义），不做通配符解释。
+- 数值条件 value 必须是 JSON number（字符串 / null / 对象 → 400）；文本 / 日期条件必须是 JSON string。
+- **日期条件语义**：`date` 按 `YYYY-MM-DD` 文本字典序比较（`ge` → `>=`、`le` → `<=`、`between` → 闭区间）；`datetime` 的 value 仍是 `YYYY-MM-DD`，按 UTC 日界解释——`ge` 比较 `value + "T00:00:00Z"`、`le` 比较 `value + "T23:59:59Z"`、`between` 的 low / high 分别取 `T00:00:00Z` / `T23:59:59Z`（终值含当天全天）。日期值必须是合法日历日；日期值非法或 low > high → 400 `bad request`。
+- **NA 哨兵**：`list_date` 的 `1900-01-01`、`last_trade_date` 的 `9999-12-31` 是「无日期」哨兵；带任一日期边界（`ge` / `le` / `between`）筛选时不命中这些哨兵行；无日期条件时照常返回。
+- 未知列名、未知运算符、运算符与列类型不符（含日期列使用范围外运算符）、between 只给一端或 low > high、日期列 / 非文本列传 is_null → 400 `{"error":"bad request"}`（无 `code`，与 §2.9.2 的参数错误同口径）。
 - NULL 按 SQL 三值逻辑：值比较运算符（eq / ne / gt / …）**不匹配** NULL 行；文本列用 is_null 显式筛 NULL。
 
 **响应**：200
@@ -1267,7 +1273,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | available | bool | true = 行情库可读；false = 降级（此时响应只有 available 与 reason 两个键） |
-| total | int | 当前过滤条件下的总行数（与 offset / limit 无关；前端据此算滚动条比例）；与 items 同源 |
+| total | int | 当前过滤条件下的总行数（与 offset / limit 无关；桌面据此算滚动条比例，窄屏据此显示「已加载 X / 共 N 行」）；与 items 同源 |
 | items | array\<object\> | 当前页行：键 = 列名，值按列类型映射（text → string、integer → JSON integer、real → JSON number、NULL → null）；空数组 = 无数据 |
 
 - 排序：`ORDER BY <sort 列或业务键> <dir>`，**末尾恒追加业务键升序作为稳定 tie-break**，保证同一查询的分页无重复、无遗漏。文本排序按 SQLite 默认（二进制）序。
@@ -1652,7 +1658,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ### 2.14 策略与策略控制台
 
-策略是可管理的独立对象：策略 ID 唯一并直接用于展示与帧身份（不写 `display_name`），术语见 `GLOSSARY.md`；策略条目字段、期望运行态 `enabled` 与生命周期语义见契约 process。本节定义 REST 入口、响应形状、校验与错误表；WS 消息语义见契约 webui-ws，真相源归属见 §3，前端义务（含状态文案映射）见 §4。
+策略是可管理的独立对象：策略 ID 唯一并直接用于展示与帧身份（不写 `display_name`），**由入口文件名派生**（规则以契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界为唯一真相源），术语见 `GLOSSARY.md`；策略条目字段、期望运行态 `enabled` 与生命周期语义见契约 process。本节定义 REST 入口、响应形状、校验与错误表；WS 消息语义见契约 webui-ws，真相源归属见 §3，前端义务（含状态文案映射）见 §4。
 
 **权限**：策略列表与状态（`GET /api/strategies`）对所有登录用户开放（读）；策略内容（入口源码、配置、简介、日志、控制台历史与实时输出）与输入、订阅、保留配置写操作全部仅 admin（服务端校验，非前端隐藏）；写操作仅 admin；`GET /api/strategy-console/config` 登录用户可读。非 admin 访问本节 admin 端点回 403 `{"error":"admin required","code":"admin_required"}`（§1）。所有带 `{id}` 的路径端点限定策略类别：目标不存在或不是策略条目（如网关 / 内部进程条目）一律 404 `{"error":"strategy not found","code":"strategy_not_found"}`。
 
@@ -1678,15 +1684,15 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 数据源 = 进程 `process_config` / `process_status` 镜像（不新建真相源）；响应不含任何文件内容（入口源码、配置、简介、日志分别走本节专门端点）。
 - 200 `{"items":[...]}`，按 `name` 升序；列表含全部已注册策略（含 `enabled=false`）。
 - item = ProcessConfig 策略字段 + 实时状态字段：
-  - 配置字段：`category`（恒为 `"strategy"`）/ `name` / `exe` / `kind` / `md_source` / `work_dir` / `args` / `env` / `restart` / `enabled`；可选 `python` / `config_path` / `readme_path` / `logs_dir`。
+  - 配置字段：`category`（恒为 `"strategy"`）/ `name`（派生策略 ID）/ `exe` / `kind`（派生）/ `md_source` / `work_dir` / `args` / `env` / `restart` / `enabled`；可选 `python` / `config_path` / `readme_path` / `logs_dir`。
   - 状态字段：`state` / `pid` / `restart_pending` / `message`（取 `process_status` 镜像；`restart_pending` 为 master 权威值）。
 - 不出现 `display_name`（策略条目不以展示名区分，策略 ID 即身份）。
 
 **注册策略**（`POST /api/strategies`，admin）：
 
 - 请求体为 JSON 对象；非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`。
-- 接受策略条目字段：`name` / `exe` / `kind` / `work_dir` / `args` / `env` / `restart` / `md_source` + 可选 `python` / `config_path` / `readme_path` / `logs_dir`（字段语义与缺省见契约 process）。**不接受** `enabled` / `category` / `display_name`，出现即 → 400 `invalid_strategy_entry`。
-- 预校验明显非法输入（失败时不写帧）：`name` 非法（空、含路径分隔符、超长、含不允许字符）→ 400 `invalid_strategy_id`；条目字段缺失 / 形状非法 → 400 `invalid_strategy_entry`；`exe` 不存在 / 不可执行或 `kind` 与扩展名不匹配 → 400 `entry_not_executable`；`md_source` 未注册 → 400 `md_source_not_registered`；显式 `python` 不存在 / 不可执行 → 400 `python_not_executable`；重名（对镜像预检）→ 409 `strategy_exists`。
+- 接受策略条目字段：`exe` / `work_dir` / `args` / `env` / `restart` / `md_source` + 可选 `python` / `config_path` / `readme_path` / `logs_dir`（字段语义与缺省见契约 process）。**不接受** `name` / `kind` / `enabled` / `category` / `display_name`（策略 ID 与 `kind` 由 `exe` 派生），出现即 → 400 `invalid_strategy_entry`。
+- 预校验明显非法输入（失败时不写帧）：由 `exe` 文件名派生的策略 ID 非法（空、超长、非法字符/结构、Windows 设备名、系统保留名/前缀）→ 400 `invalid_strategy_id`；条目字段缺失 / 形状非法、出现 `name` / `kind` → 400 `invalid_strategy_entry`；`exe` 不存在 / 不可执行 → 400 `entry_not_executable`；`md_source` 未注册 → 400 `md_source_not_registered`；显式 `python` 不存在 / 不可执行 → 400 `python_not_executable`；重名（对镜像预检，按 ASCII 小写比较）→ 409 `strategy_exists`。
 - 通过则生成正整数 `request_id`、写 `REQUEST_STRATEGY_REGISTER`，返回 **202** `{"request_id": <int>}`。校验权威在 master（镜像预检可能过期，并发注册在 master 侧拒绝）：最终结果经 `RTN_STRATEGY_REGISTER` 转 WS `strategy_register_result {request_id, ok, code?, error?}`（发给发起 `POST /api/strategies` 的用户的已连接 WS 连接，同用户多连接都收到；按 `request_id` 关联，契约 webui-ws）；失败时 `code` 取 `invalid_strategy_id` / `strategy_exists` / `invalid_strategy_entry` / `entry_not_executable` / `md_source_not_registered` / `python_not_executable` / `config_persist_failed`（见契约 process）；成功时同时以 `process_config` / `process_status` 全量推送完成界面刷新（不得把 202 当作注册成功）。
 - 写事件通道失败 → 503（无 `code`），请求未到主进程。
 
@@ -1773,12 +1779,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 确定失败 | 400 | `{"error":"invalid json","code":"invalid_json"}` | 写端点请求体不是合法 JSON |
 | 确定失败 | 400 | `{"error":"bad request","code":"invalid_body"}` | 请求体非对象、字段缺失 / 类型错，或 `console/io` 的 `before_id` / `limit` 越界 / 非整数 |
 | 确定失败 | 404 | `{"error":"strategy not found","code":"strategy_not_found"}` | `{id}` 不存在或不是策略条目（所有 `{id}` 端点） |
-| 确定失败 | 400 | `{"error":"invalid strategy id","code":"invalid_strategy_id"}` | `POST /api/strategies` 的 `name` 非法（空 / 含路径分隔符 / 超长 / 不允许字符） |
-| 确定失败 | 400 | `{"error":"invalid strategy entry","code":"invalid_strategy_entry"}` | `POST /api/strategies` 条目字段缺失 / 形状非法，或出现 `enabled` / `category` / `display_name` |
-| 确定失败 | 400 | `{"error":"entry not executable","code":"entry_not_executable"}` | `exe` 不存在 / 不可执行，或 `kind` 与扩展名不匹配 |
+| 确定失败 | 400 | `{"error":"invalid strategy id","code":"invalid_strategy_id"}` | `POST /api/strategies` 中由 `exe` 文件名派生的策略 ID 非法（空 / 超长 / 非法字符或结构 / Windows 设备名 / 系统保留名或前缀） |
+| 确定失败 | 400 | `{"error":"invalid strategy entry","code":"invalid_strategy_entry"}` | `POST /api/strategies` 条目字段缺失 / 形状非法，或出现 `name` / `kind` / `enabled` / `category` / `display_name` |
+| 确定失败 | 400 | `{"error":"entry not executable","code":"entry_not_executable"}` | `exe` 不存在 / 不可执行 |
 | 确定失败 | 400 | `{"error":"md source not registered","code":"md_source_not_registered"}` | `md_source` 不是已注册行情源 |
 | 确定失败 | 400 | `{"error":"python not executable","code":"python_not_executable"}` | 显式 `python` 不存在 / 不可执行 |
-| 冲突 | 409 | `{"error":"strategy exists","code":"strategy_exists"}` | `POST /api/strategies` 重名（对镜像预检；最终以 master 结果为准） |
+| 冲突 | 409 | `{"error":"strategy exists","code":"strategy_exists"}` | `POST /api/strategies` 与已注册策略按 ASCII 小写比较重名（对镜像预检；最终以 master 结果为准） |
 | 确定失败 | 400 | `{"error":"immutable field","code":"immutable_field"}` | `PATCH /api/strategies/{id}` 出现不可改字段 `name` / `exe` / `kind` / `enabled` / `category` / `display_name` |
 | 确定失败 | 400 | `{"error":"invalid file kind","code":"invalid_file_kind"}` | `GET .../file` 的 `kind` 不是 entry_source / config / readme 三值之一 |
 | 确定失败 | 404 | `{"error":"file not registered","code":"file_not_registered"}` | 未登记对应的 `config_path` / `readme_path` / `logs_dir` / 入口路径 |
@@ -1855,6 +1861,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
 - **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除确认框只展示中性通用提示（**不得**声称「删除后不可撤销」——对 `instruments` 两种来源都不严格成立：td 行会被写回、导入的退市行要重新导入才恢复），不得按表名硬编码逐表语义文案。
+- **数据浏览器日期筛选与窄屏加载**（§2.11）：列元数据 `format` 为 `date` / `datetime` 的列，过滤行渲染「起始 / 结束」两个输入框而不是运算符下拉 + 单值；两端空 = 无日期条件，只填起始 = `ge`，只填结束 = `le`，两端都填 = `between`（起始 > 结束前端阻止提交，后端仍 400 兜底）；输入格式 `YYYY-MM-DD`；`datetime` 列按 UTC 日界解释（结束含当天全天）并在输入提示 / 占位中注明 UTC，不按本地时区换算。窄屏（与布局同条件：`max-width: 1024px` 或 `max-height: 600px`）使用顺序分页：首屏 `offset=0`，随后以已加载行数作为 `offset` 请求下一页并追加（每页沿用 `limit=200`）；页面级滚动，距底部约一屏时自动触发下一页，底部保留显式「加载更多」按钮（加载中禁用、失败可重试、全部加载完显示「已全部加载」）；显示「已加载 X / 共 N 行」；过滤 / 排序 / 删除后重置回第一页；加载更多保留已选行（查询变化仍清空选择）。桌面宽窗保留既有随机定位虚拟滚动。
 - 删除入口仅 admin 可用；删除失败必须按 `code` 展示真错误（尤其 500 delete_failed 的「结果未确认」，不得说成已删除），**不得**当作降级静默吞掉、不得自动重试；删除成功后前端自行刷新当前查询（本页删除不广播 `data_changed`）。
 - **数据管理子页·第三方导入**（路由 `/data/import`，§2.12）：
   - 提供商凭据页（`/data/providers`）与导入页（`/data/import`）**仅 admin 可见**（服务端仍兜底 403）；token 只展示脱敏值 `"****"`，提交时未修改则回传占位符——不得把占位符当真实值写出，也不得在日志 / 页面展示明文。
@@ -1873,10 +1880,11 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **复制当前结果**（#853）：把当前查看器里的行复制为**制表符分隔**文本（粘贴即得一张表），复用前端既有剪贴板与 TSV 转义实现，不新写一套；成功不弹 toast（「已复制」是纯操作回执），失败必须可见。**不提供 CSV 导出**，也不做单行展开详情（会破坏定高虚拟滚动）。
 - **策略页与策略控制台**（§2.14）：
   - **策略页**（替换占位页）：数据来自 `GET /api/strategies`（首次 / 刷新）+ `process_config` / `process_status` 实时镜像；列表含全部策略（含 `enabled=false`）；管理员操作：添加、修改元数据、启动、停止、移除、查看文件 / 日志 / 简介、打开控制台；非管理员只读列表与状态，内容入口与写操作隐藏或禁用并说明原因；添加表单提交后以 202 `request_id` 对应 WS `strategy_register_result` 清除 pending；Python 策略标注「Python SDK 未就绪」；状态展示以文本标签而非颜色单独指示，映射表由后端权威字段推导：`Running` → 运行中；`Starting` → 启动中（等待行情源）；`Stopping` → 停止中；`Crashed && restart_pending` → 等待重启（重启中）；`Crashed && !restart_pending` → 已崩溃；`Stopped && enabled=true` → 已退出；`Stopped && enabled=false` → 已停止。**同一事实的展示映射只在本节定义**，其它契约引用本节。
+  - **添加 / 编辑策略表单**：策略 ID 与「类型」不作为输入项（编辑弹窗只读展示后端派生值；添加表单只显示「由入口文件名自动解析」说明）；前端不得自行生成/覆盖策略 ID（原 `strategyIdFromExe` 预填实现随本设计删除）；入口为 `.py`（大小写不敏感）才显示「Python 解释器」，原生策略不渲染该字段且切换后值清空/忽略，留空表示自动解析；行情源为已注册 `dzmd_*` 下拉（显示运行中 / 未运行；已登记但未运行可选并提示「已登记但未运行，启动后将等待其就绪」；编辑时当前未注册的旧值仍以带警告的选项显示，不得静默丢失；不提供自由文本输入；登记 / 修改仍由后端校验 `md_source_not_registered`，仅手改配置允许暂时不存在的源并进入等待态）；重启策略使用标准控件：复选框「崩溃后自动重启」+ 数字「最大重启次数」（开启时 ≥1，默认 3；按契约 `enabled=true && max_attempts=0` 等价于不重启）+ 数字「退避基数（秒）」（默认 5，第 N 次等待 N × 基数秒，最少 1 秒）；关闭时数字框禁用但保留值；提交始终显式携带完整 `{enabled, max_attempts, backoff_sec}`；`args` / `env` 保持 JSON 文本域。
   - **配置编辑**：仅按后端可编辑条件（`enabled=false && state=Stopped` 或 `state=Crashed && !restart_pending`）开放编辑，运行中 / 挂起重启时禁编辑并说明原因；保存带 `etag`；按 `code` 分类展示 409（`strategy_running` / `restart_pending` / `etag_mismatch`），`etag_mismatch` 提示重新加载；语法错误展示 `line` / `column` / 原因；支持 JSON / TOML / INI / YAML / TXT，XML 拒绝；只展示已登记入口（`config_path` / `readme_path` / `logs_dir`），未登记不显示对应入口。
   - **简介与日志**：简介以 Markdown 安全渲染（`html:false`、禁止裸 `v-html`）；日志只来自登记 `logs_dir` 的 `*.log`，列表 + 内容 + 手动刷新，不做实时 tail，截断时提示。
   - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 且 `enabled=true` 可用（`state != Running` 或 `enabled=false` 时禁用并显示可见原因）；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（最新在前），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按方向与内容前端去重（历史行有 `id`，实时消息无 `id`）；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。
-  - **仪表盘**：策略面板只用真实数据、只展示 `enabled=true` 的策略、崩溃显示原因；只读不启停；双击或 Enter 打开控制台（非管理员提示无权限）；移除演示数据 / 演示横幅 / 演示标签与 `strategyNames` 绑定；持仓面板「策略」列保留占位并明确说明当前无策略归属数据；策略标题显示策略 ID。
+  - **仪表盘**：策略面板只用真实数据、只展示 `enabled=true` 的策略、崩溃显示原因；只读不启停；双击或 Enter 打开控制台（非管理员提示无权限）；移除演示数据 / 演示横幅 / 演示标签与 `strategyNames` 绑定；持仓面板「策略」列保留占位并明确说明当前无策略归属数据；策略标题显示策略 ID。**禁选**：除「消息」面板外，仪表盘所有面板（持仓 / 资金 / 委托 / 行情 / 策略，含非表格行）禁用文本选择；消息面板保留可复制；表单控件不受影响。**行操作列与触屏**：持仓 / 委托表的 `操作` 列在精细指针桌面隐藏（双击 / Enter 打开：持仓=下单板预填，委托=撤单对话框），在触摸主指针（`pointer: coarse`：手机 / 平板）显示显式行内操作按钮，**不以长按作为唯一入口**；资金面板的 `操作` 列（刷新）保留。
   - **保留配置设置**（登录用户可读、仅 admin 可改）：读 `GET /api/strategy-console/config`，保存以 WS `strategy_console_config` 清除 pending / 为生效信号；非法值被主进程拒绝时展示失败原因（`NOTIFY_UI` / 错误）并保持旧值。
   - **异常处理**：503 表示请求未到主进程（可直接重试）；409 按 `code` 分类；策略库降级 `available:false` 展示统一降级提示、不得用空数组冒充无历史、不重建库。
-- 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。
+- 为保护 dzweb 单 IO 线程：桌面拖拽滚动条**松手才发**行查询（拖拽期间不打请求）；窄屏顺序加载只在触底 / 点击「加载更多」时单次触发下一页请求，不因连续滚动重复发请求；过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。

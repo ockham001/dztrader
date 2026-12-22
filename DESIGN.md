@@ -410,6 +410,14 @@ The floating window's first content (#554): a form for the rare **operational ma
 - **Focus:** Border thickens to 2px and steps to `--border-neutral-l3`. The ground does not change — the field stays the same color while focused, so typing does not flash.
 - **Error / Disabled:** Error swaps the border to status-error. Disabled drops to paper-secondary ground with ink-disabled text.
 
+### Strategy management form
+
+The add / edit strategy dialog does not ask for **策略 ID** or **类型**: both are derived server-side from the entry filename (see contract process). The edit dialog shows them read-only. The form keeps 入口路径, 工作目录, 启动参数, 环境变量, 可选路径 fields, with these rules:
+
+- **Python 解释器** is rendered only when the derived kind is python (`.py`, case-insensitive); it is absent for native entries and the value is cleared/ignored if the path changes to native. Blank means automatic resolution.
+- **行情源** is a dropdown over registered `dzmd_*` sources, not free text. A registered-but-stopped source is selectable and carries an inline warning that starting the strategy will wait for it to become ready; an edit dialog keeps an unregistered legacy value as a warned option so opening it cannot silently drop the value. The backend still rejects unregistered sources on registration/update.
+- **重启策略** uses standard controls instead of a JSON textarea: a 崩溃后自动重启 checkbox, a 最大重启次数 number input (at least 1 while enabled; default 3), and a 退避基数（秒） number input (default 5; wait for attempt N is N × base, minimum 1 s). The form always submits the explicit `{enabled, max_attempts, backoff_sec}` triple. `args` / `env` stay JSON text areas — they are free-form.
+
 ### Switches
 
 The binary write control for "this group is on or off" (`SyncSwitch`). It is a checkbox in the accessibility tree, skinned as a track and thumb; `role="switch"` is deliberately **not** added, because it would need a second `aria-checked` source that can drift from `:checked` (#379).
@@ -437,12 +445,16 @@ The system's most-used custom component: a single inline chip that renders one o
 
 Dense by default: 15px cells, 13px headers in ink-tertiary (uppercase outside the dashboard; the dashboard's in-panel headers drop the uppercase and step down to 11px), hairline row separators, first column promoted to ink-strongest. Numeric columns right-align with tabular figures in the mono face. Panel tables compress vertical cell padding to 6px, which lands body rows at 35px (22px line-height + 12px padding + 1px rule); the panel header row is a fixed 28px. A status table that shows 8 rows without scrolling beats one that shows 5 comfortably.
 
+**Dashboard text selection.** Every dashboard panel except 消息 disables text selection (`user-select: none` on its cells and text rows, including the non-table 行情 / 策略 rows); only the 消息 panel keeps selectable, copyable text. Form controls keep normal text editing. This supersedes the earlier allowance for copying dashboard cells (#347).
+
+**Data browser: date ranges and narrow-screen loading.** Columns whose metadata declares `format: date|datetime` get two stacked fields (起始 / 结束) instead of an operator + value pair; an empty end means no bound, both ends form an inclusive closed range (`>=` / `<=`), and a `datetime` end includes the whole UTC day; NA sentinel dates are excluded whenever any bound is set. Narrow screens (`max-width: 1024px` or `max-height: 600px`, the same condition that gives scrolling to the document) switch the virtual list from random row-number positioning to sequential page loading: page-level scrolling, auto-load near the bottom, plus an explicit 加载更多 button with loaded/total count and an end-of-list state.
+
 #### Row activation (double-click / Enter)
 
-Order rows open the cancel dialog (#556). Four rules, and the third is what keeps the first two honest:
+Position rows open the order ticket prefilled; order rows open the cancel dialog (#556). Four rules, and the third is what keeps the first two honest:
 
 - **One meaning per table.** Double-click on an order row opens the cancel dialog; double-click on a **trade** row does nothing. A trade is a settled fact — the only thing double-clicking it could mean is cancelling the original order, which is exactly the kind of guess that produces the wrong action. The trade row is therefore not focusable and carries no inline action: if there is no action, there must be no affordance suggesting one.
-- **Double-click is never the only path.** A row is not a control, so `tabindex="0"` + Enter mirrors the double-click, and an inline `撤单` button in an `操作` column makes the action discoverable to someone who has not tried double-clicking. The column exists only where the action does (admin), and header and rows derive from one column list so they cannot drift.
+- **Double-click is never the only path — but the path depends on the input modality.** On a fine-pointer desktop the 持仓 and 委托 tables hide the `操作` column; double-click opens the action and `tabindex="0"` + Enter mirrors it for keyboard users, with the row `title` naming the shortcut. On touch-primary devices (`@media (pointer: coarse)`: phone / tablet) those rows keep an explicit inline action button in the `操作` column (admin only, one column list for header and rows) because double-click is not a reliable touch gesture and **long-press is not used as a row-action affordance** — it is undiscoverable and collides with OS callout / context menus. The 资金 table keeps its `操作` column (refresh) on every device; strategy and market rows keep their existing double-click / Enter console entry.
 - **The row is clickable even when the action is not available.** Rows that cannot be cancelled still open the dialog, which explains *why* — settled, cancelled, rejected, unknown status, or an order this platform never placed. A disabled button explains nothing; a row that silently does nothing is worse.
 - **Focus ring on rows is inset** (`outline-offset: -2px`), not the global outer ring: rows sit inside `overflow: hidden` scroll containers, so an outer ring is clipped into an open bracket. The ring's colour and width still come from the single global `:focus-visible` rule — only the offset is redeclared. Both rows are pinned in the inset-exception registry in `assets/css/__tests__/focusRing.spec.ts`.
 
