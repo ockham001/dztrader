@@ -92,3 +92,13 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) Decision 2 的「两
 **仍然存在的重复（不在本 ADR 承诺面内）**：`apps/master/config.cpp` 的 `generate_default_config` 与 `apps/webui/config.cpp` 的同名函数仍是裸 `std::ofstream + dump(2)`（无 close 检查、非原子写）。它们的语义是「文件不存在时创建默认配置」，与「原子替换已有文件」不同，且都在 `create_directories` + 存在性守卫之后。是否纳入共享原语属下一次决策。
 
 **可观测行为变化**：各处的失败 prose 从 `open failed | ...` / `write failed | ...` / `close failed | ...` 统一为 `config write failed | path=... reason=...`。全仓测试与调用方均未依赖旧 prose（`git grep 'open failed\|write failed\|close failed'` 在 apps/libs 无命中），故无兼容影响。
+
+## Amend（#1009，2026-12-21）：新增 `save_text_atomic` 文本/字节落盘原语（公开入口 3 → 4）
+
+> Decision 1 的「提供三件事」与入口清单是 #680 当时的范围决策，**保留原文不改**（唯一例外是失效链接与错别字；见 `docs/agents/domain.md`「本仓 ADR 规则」）。本段记录 #1009 完成后的公开面。
+
+**公开入口现状（4 个）**：`save_text_atomic(path, std::string_view)`（#1009 新增；同目录 `<path>.tmp` → 写全 → 三步流状态检查 → `rename` 原子替换 → 失败清理 tmp、旧文件保持原样；不创建父目录、不备份损坏文件、不做 fsync）、`save_json_atomic`（先 `dump(2)` 再委托 `save_text_atomic`）、`try_backup_corrupt_file`（#682 已修订为返回 `std::error_code`）、`read_json_object`。`TMP_SUFFIX` 仍为公开常量。新增/扩展测试在 `libs/strategy_api/tests/atomic_file_test.cpp`。
+
+**对 ADR 0077 的影响**：`save_json_atomic` / `read_json_object` 语义与 ADR 0076「不做 fsync」结论不变；只是把「临时文件 + 三步检查 + rename」抽成可写任意字节的 `save_text_atomic`，供 `apps/webui/strategy_config.cpp` 等非 JSON 配置保存复用。未引入 fsync、未保留权限位、未创建父目录、未备份损坏文件。
+
+**为什么不用另一个方案**：不改 Decision 1 正文（Accepted 不可变，且 `scripts/check_adr_immutable.py` 按 base 逐段比对，改正文会红）；也不把 `save_text_atomic` 藏进私有实现（它已在公开头并成为 #1009 配置保存的唯一落盘原语，且 `save_json_atomic` 委托它，必须作为公开面记录）；拒绝让各调用方各自实现（会重新制造 `rename` / 三步检查的复制品，违反 ADR 0077 收敛方向）。

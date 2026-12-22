@@ -47,7 +47,9 @@
 
 **asio 主线程**（io_context 单线程）：承载全部逻辑。
 
-**信号量监听线程**（唯一额外线程）：阻塞等待 event 通道信号量，被唤醒后仅向主线程投递「排空通道」任务，随即继续等待；自身不读取、不解析、不处理任何数据。
+**信号量监听线程**：阻塞等待 event 通道信号量，被唤醒后仅向主线程投递「排空通道」任务，随即继续等待；自身不读取、不解析、不处理任何数据。
+
+**策略 I/O 写线程**（`StrategyIoWriter`，策略库建库成功时启动）：独立后台线程消费有界队列、批量写 `strategy.db` 并执行低频清理维护任务；SQLite 不在 io_context 线程执行（见「策略库与策略 I/O」）。
 
 ## SHM 通道
 
@@ -62,9 +64,8 @@
 
 ### 进程身份（instance_id）
 
-- 每进程一个、全局唯一：二进制 C++ 程序为可执行文件名；Python 程序为 .py 入口文件名。策略条目的身份以策略 ID 为准（默认取入口文件名 stem）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。
-- 非策略进程直接以进程名标识，不加前缀。
-- 策略进程加前缀 `stg.`，加前缀后全局唯一。
+- 每进程一个、全局唯一：非策略进程直接以进程名标识（可执行文件名），不加前缀；策略条目以**策略 ID** 为身份（条目 `name` 显式给出、必填；命名约定取入口文件名 stem，`.py` 入口取脚本 stem；v1 不自动派生）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。
+- 策略帧的帧头 `instance_id`、payload 内嵌 `strategy_id` 与展示层一律使用**裸策略 ID**；`stg.<策略 ID>` 仅作内部实例身份（订阅者 / 信号量 / reader），不是帧头发送者身份（契约 general「身份边界」/ strategy）。
 
 ### 订阅者管理
 
@@ -116,10 +117,10 @@ page_size 仅人工经配置文件修改（SET 帧完全跳过该字段，无程
 ## 策略库与策略 I/O（strategy.db，ADR 0090 决策 4/9）
 
 - **归属与路径**：`$DZTRADER_HOME/db/strategy.db`（`paths::strategy_db()`），主进程唯一写者、dzweb 只读查询，不与其它库 `ATTACH`；共享 schema / UTF-8 清洗 / 只读查询接口在 `libs/platform/include/dztrader/platform/strategy_io.h`（`kStrategySchemaVersion = 1`、`ensure_strategy_db`、`sanitize_utf8_replace`、`query_strategy_io`）。
-- **启动期建库/迁移**：master 在行情库初始化之后、ShmManager 与子进程启动之前调用 `initialize_strategy_db()`（失败不抛异常、记 ERROR 并降级启动）。`ensure_strategy_db` 首次建库设置 WAL 与写端 `busy_timeout=15000`，建立 `strategy_io(id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_id TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('in','out')), ts INTEGER NOT NULL, content TEXT NOT NULL)`、`idx_strategy_io_sid_id(strategy_id, id)`、`idx_strategy_io_ts(ts)` 与 `PRAGMA user_version=1`；版本一致且表存在时幂等启动零写入；版本不符、明确损坏或 version=1 但缺表时连同 `-wal` / `-shm` 改名保留（`<path>.old-<timestamp>[-N]`）后新建（历史丢失为 ADR 0090 已接受语义），目录/锁/打开失败等可重试错误不改名、不建库。建库失败时不创建写线程，收到策略 I/O 帧安全忽略。
+- **启动期建库/版本校验与损坏重建**：master 在行情库初始化之后、ShmManager 与子进程启动之前调用 `initialize_strategy_db()`（失败不抛异常、记 ERROR 并降级启动）。`ensure_strategy_db` 首次建库设置 WAL 与写端 `busy_timeout=15000`，建立 `strategy_io(id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_id TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('in','out')), ts INTEGER NOT NULL, content TEXT NOT NULL)`、`idx_strategy_io_sid_id(strategy_id, id)`、`idx_strategy_io_ts(ts)` 与 `PRAGMA user_version=1`；schema 无迁移链（只增不改）；版本一致且表存在时幂等启动零写入；版本不符、明确损坏或 version=1 但缺表时连同 `-wal` / `-shm` 改名保留（`<path>.old-<timestamp>[-N]`）后新建（历史丢失为 ADR 0090 已接受语义），目录/锁/打开失败等可重试错误不改名、不建库。建库失败时不创建写线程，收到策略 I/O 帧安全忽略。
 - **事件通道消费**：`ShmManager::handle_frame` 第一层在 `instance_id == name_` 网关判定之前处理 `DZ_FRAME_OUTPUT_UI` / `DZ_FRAME_UI_INPUT`：按扩展头 `data_size` 取 payload（不使用 `strlen`），校验 `frame_size` / `data_size` 与 `instance_id`（64 字节内 NUL 终止且非空），畸形帧 WARN 丢弃；`direction` 分别为 `out` / `in`，`strategy_id` = `instance_id`，`ts` = 主进程收到帧的 UTC epoch 毫秒，`content` 保留完整原文（不截断，最大到 SDK 单页上限约 1 MiB），非法 UTF-8 字节经 `sanitize_utf8_replace` 替换为 U+FFFD 后入队。io_context 线程只做纯内存入队，**不执行 SQLite**。
 - **背景写线程与有界队列**：`StrategyIoWriter` 独立后台线程消费写死容量 4096 的有界队列（`enqueue` 满则丢最旧、累计 `dropped_count`、首次立即并每 5s 至多一条限频 WARN），批次最多 128 条短事务（`BEGIN IMMEDIATE` + prepared INSERT + `COMMIT`，失败 rollback 并限频 ERROR）；写线程自己打开 SQLite 写连接（`busy_timeout=15000`），构造与 `enqueue` 不触碰 SQLite。`request_cleanup(config)` 投递单槽最新配置的清理命令；`flush(timeout)` 停收并等待队列排空/无在途批/无在途清理（同时通知在途清理中止），`stop()` 停线程/关库，`flush_and_stop(timeout)` 保留为组合入口（超时返回 false 并中止剩余队列）。
-- **保留配置与配置帧**：`dztraderd.json` 的 `strategy_console` 段（`max_rows_per_strategy` 默认 5000 / `max_age_days` 默认 30 / `max_total_rows` 默认 100000 / `cleanup_interval_sec` 默认 3600，校验 >0、低于 60 钳为 60 后生效并持久化）由 `ShmManager` 构造期经 `apps/master/config.{h,cpp}` 的 `load_strategy_console_config` 加载：段缺失或非法（缺字段/非整数/≤0）→ 记 WARN、默认值生效并原子写回四字段自愈（保留其它 section）；不引入 `flush_interval_ms`，SET/持久化只写规范四字段（额外字段被剥离）。`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`（无 `instance_id`，第一层处理）校验通过并持久化后更新内存生效值、按新 `cleanup_interval_sec` 重排清理定时器，回全量新值 `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（含钳制后的值）；非法或持久化失败 → 旧值保留 + 日志 + `NOTIFY_UI` 错误 + 回全量旧值。启动初始化完成与 `QUERY_FULL_SNAPSHOT`（`report_full_snapshot`）各推一条 `RTN_STRATEGY_CONSOLE_CONFIG`。
+- **保留配置与配置帧**：`dztraderd.json` 的 `strategy_console` 段（`max_rows_per_strategy` 默认 5000 / `max_age_days` 默认 30 / `max_total_rows` 默认 100000 / `cleanup_interval_sec` 默认 3600，校验 >0、低于 60 钳为 60 后生效并持久化）由 `ShmManager` 构造期经 `apps/master/config.{h,cpp}` 的 `load_strategy_console_config` 加载：段缺失 → 记 INFO、默认值生效并原子写回四字段自愈（保留其它 section）；段存在但非法（缺字段/非整数/≤0）或 `cleanup_interval_sec` 需钳制/字段被归一 → 记 WARN（钳制时）、生效值写回自愈；整文件不可读/解析失败/根非 object → 记 WARN、使用默认值但**不写回**（避免覆盖损坏文件），自愈写回失败也只告警不阻塞启动。不引入 `flush_interval_ms`，SET/持久化只写规范四字段（额外字段被剥离）。`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`（无 `instance_id`，第一层处理）校验通过并持久化后更新内存生效值、按新 `cleanup_interval_sec` 重排清理定时器，回全量新值 `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（含钳制后的值）；非法或持久化失败 → 旧值保留 + 日志 + `NOTIFY_UI` 错误 + 回全量旧值。启动初始化完成与 `QUERY_FULL_SNAPSHOT`（`report_full_snapshot`）各推一条 `RTN_STRATEGY_CONSOLE_CONFIG`。
 - **清理维护任务**：io_context 上的低频 `strategy_cleanup_timer_` 按当前 `cleanup_interval_sec` 触发（新配置立即用于下一次触发；不是数据轮询、不在 io_context 线程执行 SQLite），只向写线程投递清理命令，由写线程在其 SQLite 连接上执行 `platform::cleanup_strategy_io`：按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 按 `id` 升序删最旧（`idx_strategy_io_sid_id`）→ 总量超 `max_total_rows` 按 `ts,id` 升序删最旧（`idx_strategy_io_ts`）；每批最多 256 行、每批一个短事务（`BEGIN IMMEDIATE`…`COMMIT/ROLLBACK`）、批间让出并检查中止；只删 `strategy_io` 表，不触碰其它/未来备份表。清理后先在维护阶段把 `busy_timeout` 临时降为 200ms（结束后恢复）；`freelist_count > 0` 且占比 ≥25% 时尽力 `VACUUM`（捕获 BUSY/LOCKED 不抛异常），随后执行 `PRAGMA wal_checkpoint(TRUNCATE)`（best-effort）；统计写入 `StrategyIoCleanupStats` 并记 INFO/ERROR。
 - **降级与只读侧**：策略库不可用不阻塞主进程启动；dzweb 经 `query_strategy_io` 只读打开（`busy_timeout=200ms`）并在缺失/版本不符/损坏/等锁/查询失败时返回五码降级（不建库、不改名重建），见 [dzweb](dzweb.md)「策略控制台历史只读」。
 - **dzweb 侧控制台**：控制台输入与回显、WS 实时输出订阅均由 dzweb 实现（见 [dzweb](dzweb.md)「策略控制台输入与回显（#1013）」「策略控制台实时输出订阅（#1012）」）。

@@ -3,7 +3,9 @@
  * @brief 集成冒烟测试: master + dzmd_ctp + dztd_ctp + dzweb + stg_demo 真实进程组合验证。
  *
  * 流程: 临时 DZTRADER_HOME -> spawn 真实 dztraderd.exe -> master 拉起行情/交易网关 + dzweb +
- * 常驻策略 stg_demo -> 事件通道帧回路断言 + dzweb /health HTTP 探测 + 策略 UI 帧 E2E
+ * 策略注册帧 E2E (#1015 S4: REQUEST_STRATEGY_REGISTER 注册 stg_demo -> Start ->
+ * UI_INPUT/OUTPUT_UI 断言 -> strategy.db 落库可查 -> Stop) -> 事件通道帧回路断言 +
+ * dzweb /health HTTP 探测 + 策略 UI 帧 E2E
  * (等 Running -> 写 UI_INPUT -> 读 OUTPUT_UI 断言 -> PROCESS_CONTROL 停止 -> Stopped)
  * -> 定向 SHUTDOWN (md/td/webui) -> 各进程 Stopped -> 终止 master -> 清理。
  *
@@ -34,6 +36,7 @@
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
 #include <dztrader/marketstore/market_db.h>
+#include <dztrader/platform/strategy_io.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
 #include <gtest/gtest.h>
@@ -56,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -592,11 +596,11 @@ protected:
                 summary += " inst=" + df.instance_id + " ui_input=" + df.text;
             } else if (df.type == DZ_FRAME_OUTPUT_UI) {
                 // 策略上行文本帧 (契约 strategy: 变长 UTF-8 文本, 无固定 schema, 不是 JSON):
-                // 只收 instance_id == 裸策略名的帧 (身份边界断言), 拷出累积供 UI E2E 断言
+                // 只收 instance_id 属于已知策略的帧 (身份边界断言), 拷出累积供 UI E2E 断言
                 df.instance_id = std::string(view.ext_inst_id());
                 const auto size = view.ext_inst_payload_size();
                 df.text.assign(reinterpret_cast<const char*>(view.ext_inst_payload()), size);
-                if (df.instance_id != "stg_demo") {
+                if (!expected_ui_instances_.contains(df.instance_id)) {
                     ++unexpected_ui_instance_count_;
                     summary += " unexpected_ui_instance=" + df.instance_id;
                 } else {
@@ -753,7 +757,9 @@ protected:
     /// 策略 OUTPUT_UI 帧与拆行后的文本 (UI E2E 断言用)
     std::vector<std::string> ui_frames_;
     std::vector<std::string> ui_lines_;
-    /// instance_id != stg_demo 的 OUTPUT_UI 帧数 (身份边界回归)
+    /// 允许出现 OUTPUT_UI 的策略 ID 集合 (身份边界回归; 默认 stg_demo)
+    std::set<std::string> expected_ui_instances_{"stg_demo"};
+    /// instance_id 不在 expected_ui_instances_ 内的 OUTPUT_UI 帧数 (身份边界回归)
     std::size_t unexpected_ui_instance_count_ = 0;
     /// 契约 account-status: 排空中捕获的 DZ_FRAME_ACCOUNT_STATUS 账户状态帧 payload (帧指针会失效,
     /// 拷出)
@@ -764,6 +770,9 @@ protected:
 
 class SmokeTest : public SmokeFixtureBase {
 protected:
+    /// stg_demo 可执行路径 (注册帧 1a 的入口; 初始 dztraderd.json 的 strategy 数组为空)
+    std::filesystem::path strategy_exe_;
+
     void SetUp() override {
         // 冲突检测 (NamedSemaphore 机器全局): 开发机跑着 dev 栈时 Skip 不误报;
         // CI 设 DZ_SMOKE_STRICT=1, 冲突即失败 (防止冒烟被静默跳过造成假绿)
@@ -788,7 +797,8 @@ protected:
         // 测试 exe 在 <out>/tests/, master/网关/策略 exe 在 <out>/
         out_dir_ = this_process::exe_dir().parent_path();
 
-        // 最小 dztraderd.json: 注册 dzmd_ctp + dztd_ctp + dzweb + 常驻策略 stg_demo
+        // 最小 dztraderd.json: 注册 dzmd_ctp + dztd_ctp + dzweb (strategy 数组留空,
+        // stg_demo 由 1a 的 REQUEST_STRATEGY_REGISTER 帧动态注册, 契约 process)
         // (网关段模板与 ProcessControlFrameTest 一致; td/webui 段见 config.cpp parse_master_json)
         // 不写 configs/dzmd_ctp.json: 顺带回归"配置缺失自愈"路径 (历史崩溃 bug, td 侧
         // TdConfig::load 对缺失文件走 exists 短路, 冒烟由 md 覆盖共享模式即可)。
@@ -802,13 +812,13 @@ protected:
         // 约束: 后续断言**不得**假设 dzmd_ctp.json 仍缺失 —— 材料化会在 md 启动后创建它。
         // td 侧则必须显式关闭 (见下方 dztd_ctp.json): 其默认排程在 08:45 / 20:45 会走到
         // no_frontends 拒绝并**无条件**发 NOTIFY_UI 错误通知, 与"从不连接"的前提表述冲突。
-        // 策略: exe 名即策略ID (stg_demo), 必须与 strategy[].name 一致; 常驻策略不传 args
-        // (不再有 CLI 模式), md_source 必填且 ready 后 master 才拉起策略
+        // 策略: exe 名即策略ID (stg_demo), 必须在注册帧中登记 name/exe/md_source;
+        // 常驻策略不传 args (不再有 CLI 模式), md_source 必填且 ready 后 master 才拉起策略
         {
-            const auto strategy_exe = out_dir_ /
-                                      "stg_demo"
+            strategy_exe_ = out_dir_ /
+                            "stg_demo"
 #ifdef _WIN32
-                                      ".exe"
+                            ".exe"
 #endif
                 ;
             nlohmann::json cfg = {
@@ -837,10 +847,7 @@ protected:
                 {"webui",
                  {{"args", nlohmann::json::array()},
                   {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}}},
-                {"strategy", nlohmann::json::array({{{"name", "stg_demo"},
-                                                     {"exe", strategy_exe.string()},
-                                                     {"md_source", "dzmd_ctp"},
-                                                     {"enabled", true}}})},
+                {"strategy", nlohmann::json::array()},
             };
             std::ofstream ofs(home_ / "configs" / "dztraderd.json");
             ofs << cfg.dump();
@@ -961,6 +968,17 @@ protected:
         return ok;
     }
 
+    /// 写 REQUEST_PROCESS_CONTROL (Start/Stop/Remove; config 缺省 nullopt).
+    bool send_process_control(platform::ProcessAction action, std::string_view target) {
+        platform::ProcessControlReq req{
+            .action = action, .target = std::string(target), .config = std::nullopt};
+        const bool ok = platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+        if (ok) {
+            writer_->notify_subscribers();
+        }
+        return ok;
+    }
+
     /// OUTPUT_UI 已收文本行中是否存在 "prefix 开头且含 needle" 的行 (只断言稳定锚点)
     bool saw_ui_line(std::string_view prefix, std::string_view needle) const {
         for (const auto& line : ui_lines_) {
@@ -1023,6 +1041,82 @@ protected:
             return any ? std::optional<int64_t>(value) : std::nullopt;
         }
         return std::nullopt;
+    }
+
+    /// 策略库落库断言 (#1015 S4 / 契约 strategy「策略 I/O 持久化与订阅」):
+    /// `paths::strategy_db()` 指向临时 home 的 `db/strategy.db` 且已由 master 启动期建库
+    /// (`user_version == kStrategySchemaVersion`, `journal_mode=wal`, `strategy_io` 表与
+    /// 两个索引齐全); 指定策略已有 `direction=in content="info"` 与
+    /// `direction=out` 含 `[info] ` + `strategy=<id>` 的记录, strategy_id 正确、ts 为正整数。
+    /// 返回空串 = 通过，否则为失败描述 (便于 wait_until 轮询与 ASSERT 输出)。
+    std::string check_strategy_io_db(std::string_view strategy_id) {
+        const std::filesystem::path db_path = paths::strategy_db();
+        const std::filesystem::path expected = home_ / "db" / "strategy.db";
+        if (db_path != expected) {
+            return "paths::strategy_db() = " + db_path.string() + " != " + expected.string();
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(db_path, ec) || ec) {
+            return "strategy db missing: " + db_path.string();
+        }
+        try {
+            SQLite::Database db(db_path.string(), SQLite::OPEN_READONLY);
+            const std::string mode = db.execAndGet("PRAGMA journal_mode").getString();
+            if (mode != "wal") {
+                return "journal mode " + mode + " != wal";
+            }
+            const int version = db.execAndGet("PRAGMA user_version").getInt();
+            if (version != platform::kStrategySchemaVersion) {
+                return "schema version " + std::to_string(version) +
+                       " != " + std::to_string(platform::kStrategySchemaVersion);
+            }
+            for (const char* object :
+                 {"strategy_io", "idx_strategy_io_sid_id", "idx_strategy_io_ts"}) {
+                SQLite::Statement stmt(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = ?");
+                stmt.bind(1, std::string(object));
+                stmt.executeStep();
+                if (stmt.getColumn(0).getInt() != 1) {
+                    return std::string("missing strategy db object: ") + object;
+                }
+            }
+            const std::string sid(strategy_id);
+            const std::string out_anchor = "strategy=" + sid;
+            SQLite::Statement stmt(
+                db,
+                "SELECT id, strategy_id, direction, ts, content FROM strategy_io "
+                "WHERE strategy_id = ? ORDER BY id");
+            stmt.bind(1, sid);
+            bool saw_in_info = false;
+            bool saw_out_info = false;
+            while (stmt.executeStep()) {
+                const std::string row_sid = stmt.getColumn(1).getString();
+                const std::string direction = stmt.getColumn(2).getString();
+                const int64_t ts = stmt.getColumn(3).getInt64();
+                const std::string content = stmt.getColumn(4).getString();
+                if (row_sid != sid) {
+                    return "unexpected strategy_id row: " + row_sid;
+                }
+                if (ts <= 0) {
+                    return "non-positive strategy_io ts: " + std::to_string(ts);
+                }
+                if (direction == "in" && content == "info") {
+                    saw_in_info = true;
+                }
+                if (direction == "out" && content.find("[info] ") != std::string::npos &&
+                    content.find(out_anchor) != std::string::npos) {
+                    saw_out_info = true;
+                }
+            }
+            if (!saw_in_info) {
+                return "strategy db missing direction=in content=info row";
+            }
+            if (!saw_out_info) {
+                return "strategy db missing direction=out [info] row for " + sid;
+            }
+        } catch (const std::exception& e) {
+            return std::string("strategy db read failed: ") + e.what();
+        }
+        return {};
     }
 
     /// AC1-1 建库断言: 库文件存在、`PRAGMA user_version == kTdSchemaVersion`、
@@ -1254,8 +1348,106 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         wait_until([&] { return saw_running("dzweb"); }, 20000, send_query_snapshot);
     ASSERT_TRUE(webui_running) << "dzweb did not report Running within 20s";
 
-    // 1b. 策略生命周期 + UI 帧 E2E: master 按 strategy 段拉起常驻 stg_demo
-    //     (md 源 ready 后才启动) -> 等 Running -> 写 UI_INPUT / 读 OUTPUT_UI 断言 ->
+    // 1a. 策略注册帧 E2E (#1015 S4 / 契约 process「DZ_FRAME_REQUEST_STRATEGY_REGISTER」):
+    //     初始 dztraderd.json 无策略条目; 经事件通道写注册请求 (只带必填
+    //     name/exe/md_source, kind/work_dir/args/env/restart 由 master 缺省补齐) ->
+    //     master 校验并单写者原子写入配置, 固定帧序: RTN_PROCESS_CONFIG 全量 ->
+    //     RTN_PROCESS_STATUS(Stopped,pid=0,无 event) -> RTN_STRATEGY_REGISTER
+    //     (request_id 原样回带, ok=true, 无 code/error)。
+    (void)drain_available(*reader_);  // 清掉之前的快照残帧, 保证帧序断言只含本次注册
+    std::vector<DzFrameType> register_frame_order;
+    bool saw_register_config_frame = false;
+    bool saw_register_status_frame = false;
+    bool saw_register_result_frame = false;
+    bool register_config_ok = false;
+    bool register_status_ok = false;
+    bool register_result_ok = false;
+    const auto drain_register = [&] {
+        for (auto& f : drain_available(*reader_)) {
+            if (f.type == DZ_FRAME_RTN_PROCESS_CONFIG && f.has_payload && f.payload.is_object() &&
+                f.payload.contains("stg_demo") && !saw_register_config_frame) {
+                saw_register_config_frame = true;
+                const auto& entry = f.payload["stg_demo"];
+                register_config_ok =
+                    entry.is_object() && entry.value("category", "") == "strategy" &&
+                    entry.value("exe", "") == strategy_exe_.string() &&
+                    entry.value("kind", "") == "native" &&
+                    entry.value("md_source", "") == "dzmd_ctp" && entry.contains("enabled") &&
+                    entry["enabled"] == false && entry.contains("work_dir") &&
+                    entry.value("work_dir", "") == strategy_exe_.parent_path().string() &&
+                    entry.contains("args") && entry["args"].is_array() && entry.contains("env") &&
+                    entry["env"].is_object() && entry.contains("restart") &&
+                    entry["restart"].is_object() && !entry.contains("display_name");
+                register_frame_order.push_back(f.type);
+            } else if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.has_payload &&
+                       f.payload.value("name", "") == "stg_demo" && !saw_register_status_frame) {
+                saw_register_status_frame = true;
+                register_status_ok = f.payload.value("state", "") == "Stopped" &&
+                                     f.payload.value("pid", -1) == 0 &&
+                                     !f.payload.contains("event");
+                register_frame_order.push_back(f.type);
+            } else if (f.type == DZ_FRAME_RTN_STRATEGY_REGISTER && !saw_register_result_frame) {
+                saw_register_result_frame = true;
+                register_result_ok = f.has_payload && f.payload.value("request_id", 0) == 1 &&
+                                     f.payload.value("ok", false) && !f.payload.contains("code") &&
+                                     !f.payload.contains("error");
+                register_frame_order.push_back(f.type);
+            }
+        }
+    };
+    const nlohmann::json register_payload = {
+        {"request_id", 1},
+        {"strategy",
+         {{"name", "stg_demo"}, {"exe", strategy_exe_.string()}, {"md_source", "dzmd_ctp"}}}};
+    ASSERT_TRUE(
+        platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_STRATEGY_REGISTER, register_payload))
+        << "write REQUEST_STRATEGY_REGISTER failed";
+    ASSERT_TRUE(wait_until(
+        [&] {
+            drain_register();
+            return register_result_ok;
+        },
+        10000, [] {}))
+        << "no RTN_STRATEGY_REGISTER(ok) within 10s";
+    EXPECT_TRUE(register_config_ok) << "RTN_PROCESS_CONFIG full entry for stg_demo malformed";
+    EXPECT_TRUE(register_status_ok)
+        << "RTN_PROCESS_STATUS for registered strategy must be Stopped/pid=0/event-less";
+    ASSERT_EQ(register_frame_order.size(), 3U)
+        << "unexpected registration frame count (expected config -> status -> result)";
+    EXPECT_EQ(register_frame_order[0], DZ_FRAME_RTN_PROCESS_CONFIG);
+    EXPECT_EQ(register_frame_order[1], DZ_FRAME_RTN_PROCESS_STATUS);
+    EXPECT_EQ(register_frame_order[2], DZ_FRAME_RTN_STRATEGY_REGISTER);
+    {
+        std::ifstream ifs(home_ / "configs" / "dztraderd.json");
+        nlohmann::json persisted;
+        ASSERT_TRUE(static_cast<bool>(ifs)) << "dztraderd.json missing after register";
+        ifs >> persisted;
+        bool found = false;
+        if (persisted.contains("strategy") && persisted["strategy"].is_array()) {
+            for (const auto& entry : persisted["strategy"]) {
+                if (entry.value("name", "") != "stg_demo") {
+                    continue;
+                }
+                found = true;
+                EXPECT_EQ(entry.value("category", ""), "strategy");
+                EXPECT_EQ(entry.value("exe", ""), strategy_exe_.string());
+                EXPECT_EQ(entry.value("md_source", ""), "dzmd_ctp");
+                EXPECT_EQ(entry.value("kind", ""), "native");
+                EXPECT_TRUE(entry.contains("enabled"));
+                EXPECT_FALSE(entry.value("enabled", true));
+                EXPECT_FALSE(entry.contains("display_name"));
+            }
+        }
+        ASSERT_TRUE(found) << "persisted dztraderd.json strategy entry stg_demo missing";
+    }
+
+    // 1a-2. 启动策略: REQUEST_PROCESS_CONTROL Start (target=stg_demo; config 缺省)
+    //       -> 契约 process: 受理即 enabled=true 并持久化; 随后等 Running (1b)。
+    ASSERT_TRUE(send_process_control(platform::ProcessAction::Start, "stg_demo"))
+        << "write REQUEST_PROCESS_CONTROL(Start stg_demo) failed";
+
+    // 1b. 策略生命周期 + UI 帧 E2E: 1a 注册并在 md 源 ready 后 Start 的常驻 stg_demo
+    //     -> 等 Running -> 写 UI_INPUT / 读 OUTPUT_UI 断言 -> 落库可查 ->
     //     PROCESS_CONTROL 停止 -> Stopped 且无 Crashed。策略不再解析 argv/退出码,
     //     旧 CLI 断言已删除。
     bool saw_strategy_crashed = false;
@@ -1310,6 +1502,11 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     }
     ASSERT_TRUE(info_ok) << "stg_demo did not answer info within 30s";
     EXPECT_TRUE(saw_ui_line("[info] ", "md_source=dzmd_ctp")) << "info missing md_source";
+
+    // 1b-2b. 策略库落库 E2E (#1015 S4): master 在 io_context 解析 UI_INPUT / OUTPUT_UI
+    //        入队, 独立写线程落 strategy.db; 等待 info 输入与 [info] 输出记录可查。
+    ASSERT_TRUE(wait_until([&] { return check_strategy_io_db("stg_demo").empty(); }, 10000, [] {}))
+        << "strategy db assertion failed: " << check_strategy_io_db("stg_demo");
 
     // 1b-3. md 命令: 多合约增量订阅 + list 回显
     ASSERT_TRUE(send_ui_input("md add IF2606 IF2609")) << "write UI_INPUT(md add) failed";
@@ -1382,13 +1579,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
 
     // 1b-8. PROCESS_CONTROL 停止策略: master 发 SHUTDOWN -> 策略 on_stop 输出 [stop] 且
     //       exit 0 -> master 推 Stopped (不能是 Crashed)
-    auto send_stop_strategy = [&] {
-        platform::ProcessControlReq req{
-            .action = platform::ProcessAction::Stop, .target = "stg_demo", .config = std::nullopt};
-        platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
-        writer_->notify_subscribers();
-    };
-    send_stop_strategy();
+    ASSERT_TRUE(send_process_control(platform::ProcessAction::Stop, "stg_demo"))
+        << "write REQUEST_PROCESS_CONTROL(Stop stg_demo) failed";
     const bool strategy_stopped =
         wait_until([&] { return drain_strategy_state("Stopped"); }, 15000, send_query_snapshot);
     ASSERT_TRUE(strategy_stopped) << "stg_demo did not reach Stopped within 15s after Stop";
@@ -1403,6 +1595,27 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         << "stg_demo did not output [stop] on shutdown";
     EXPECT_EQ(unexpected_ui_instance_count_, 0U)
         << "OUTPUT_UI frame with instance_id != stg_demo observed (identity boundary)";
+    // 1b-9. Stop 受理即 enabled=false 并持久化 (契约 process 期望运行态),
+    //       策略条目保留在 dztraderd.json (Stop 只停进程, 不删条目)。
+    {
+        std::ifstream ifs(home_ / "configs" / "dztraderd.json");
+        nlohmann::json persisted;
+        ASSERT_TRUE(static_cast<bool>(ifs)) << "dztraderd.json missing after Stop";
+        ifs >> persisted;
+        bool found = false;
+        if (persisted.contains("strategy") && persisted["strategy"].is_array()) {
+            for (const auto& entry : persisted["strategy"]) {
+                if (entry.value("name", "") != "stg_demo") {
+                    continue;
+                }
+                found = true;
+                EXPECT_TRUE(entry.contains("enabled"));
+                EXPECT_FALSE(entry.value("enabled", true));
+            }
+        }
+        EXPECT_TRUE(found) << "strategy entry removed by Stop (must keep config)";
+        EXPECT_EQ(check_strategy_io_db("stg_demo"), "") << "strategy db records lost after Stop";
+    }
 
     // 2. 帧回路: SET_LOG_CONFIG 空 patch -> RTN_LOG_CONFIG (契约 log 回环, 配置缺失自愈路径)
     auto send_set_log_config = [&] {
@@ -1473,6 +1686,45 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until([&] { return login(); }, 10000, [] {}))
         << "POST /api/login did not return 200 with token within 10s";
     ASSERT_FALSE(auth_token_.empty());
+
+    // ── 3d-2. 策略库可经 dzweb 只读查询 (#1015 S4 / 契约 rest §2.14 控制台历史) ──
+    // dzweb 只读连接查询 strategy.db (不重建); 游标分页最新在前, 行字段齐全。
+    {
+        const auto io = api_get_json("/api/strategies/stg_demo/console/io?limit=200");
+        ASSERT_TRUE(io.has_value()) << "GET /api/strategies/stg_demo/console/io failed";
+        ASSERT_TRUE(io->value("available", false))
+            << "console io unavailable | body=" << io->dump();
+        ASSERT_TRUE(io->contains("items") && (*io)["items"].is_array())
+            << "console io missing items array | body=" << io->dump();
+        bool saw_in = false;
+        bool saw_out = false;
+        int64_t prev_id = std::numeric_limits<int64_t>::max();
+        for (const auto& row : (*io)["items"]) {
+            ASSERT_TRUE(row.is_object()) << "console io row not object: " << row.dump();
+            ASSERT_TRUE(row.contains("id") && row["id"].is_number_integer())
+                << "console io row missing integer id: " << row.dump();
+            const int64_t row_id = row["id"].get<int64_t>();
+            EXPECT_LT(row_id, prev_id) << "console io items not ordered by id descending";
+            prev_id = row_id;
+            EXPECT_EQ(row.value("strategy_id", ""), "stg_demo");
+            EXPECT_TRUE(row.contains("ts") && row["ts"].is_number_integer() &&
+                        row["ts"].get<int64_t>() > 0)
+                << "console io row invalid ts: " << row.dump();
+            const std::string direction = row.value("direction", "");
+            const std::string content = row.value("content", "");
+            ASSERT_TRUE(direction == "in" || direction == "out")
+                << "console io row invalid direction: " << row.dump();
+            if (direction == "in" && content == "info") {
+                saw_in = true;
+            }
+            if (direction == "out" && content.find("[info] ") != std::string::npos &&
+                content.find("strategy=stg_demo") != std::string::npos) {
+                saw_out = true;
+            }
+        }
+        EXPECT_TRUE(saw_in) << "console io missing direction=in content=info row";
+        EXPECT_TRUE(saw_out) << "console io missing direction=out [info] row";
+    }
 
     // ── 3e. AC1-3 REST 交易数据 (Bearer token) ───────────────────────────
     // 契约 rest §2.9.2 信封: available/trading_day/online_accounts/items/next_cursor。

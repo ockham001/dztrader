@@ -46,3 +46,9 @@ Accepted（2026-12-20，设计会话 #1003 收敛 + #1004 契约落盘；用户�
 - 正面：策略成为可显式注册、启停、观察、编辑与回看的对象；`enabled` 使「应运行」与「实际状态」可区分；统一 `category` 判据消除前缀嗅探；策略库单写者与只读 dzweb 使归属清晰；订阅制把策略内容权限收紧为 admin；契约先行使 #1005–#1015 各实现票有唯一真相源。
 - 负面：新增两个独立后台组件（策略库写线程、清理定时器）与主进程停机排空/flush 时序，停机路径更复杂；策略条目字段扩展使 `dztraderd.json` 旧配置 v1 不兼容（需按新 schema 登记）；崩溃窗口 I/O 缺口不可回补；`strategy.db` 损坏/版本不符改名重建会丢历史。
 - 后续：契约与术语由 #1004 提交；`StrategyIoStore`/写线程/清理、策略注册与策略控制台配置帧落头文件、REST/WS、权限、Python 启动与身份注入、smoke 闭环由 #1005–#1015 落地；实现票同步 `docs/components/dztraderd.md`（策略库表与清理、Python 环境变量契约）等组件文档。
+
+## Amend（#1015，2026-12-22）：策略 ID 由条目 `name` 显式给出
+
+> Decision 1 的「默认取入口文件名去扩展名」保留原文不改（Accepted ADR 不可变，见 `docs/agents/domain.md`「本仓 ADR 规则」）。本段澄清实际口径。
+
+策略 ID 由注册请求与策略条目的 `name` 显式给出（`name` 必填；缺失按 `invalid_strategy_entry` 拒绝，`process.md` §REQUEST_STRATEGY_REGISTER 与 `rest.md` §2.14 同口径）。Decision 1 的「默认取入口文件名去扩展名（`xxx`/`xxx.exe`/`xxx.py` → `xxx`）」是添加时的命名约定，v1 主进程与前端不自动派生；`strategy.md` §身份边界与 `GLOSSARY.md`「策略」已同步该表述。
