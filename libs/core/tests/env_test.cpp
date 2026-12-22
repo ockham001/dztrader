@@ -142,21 +142,14 @@ TEST(EnvTest, HomeDirNeverEmpty) { EXPECT_FALSE(env::home_dir().empty()); }
 
 // ---------------------------------------------------------------------------
 // env::get — 空值环境变量（回归测试）
-// Linux 上环境变量可以设置为空字符串，get() 应返回 optional("") 而非 nullopt
-// Windows 不支持空值环境变量，此测试仅在 Linux 上验证
+// 设置空字符串后 get() 应返回 optional("") 而非 nullopt；Windows 上不得因
+// boost 空串转型（size_as_utf8）抛异常。
 // ---------------------------------------------------------------------------
 
 TEST(EnvTest, GetEmptyValueVar) {
-#ifndef _WIN32
-    // Linux: 设置空值环境变量
     env::set("DZTRADER_TEST_EMPTY_VAR", "");
     auto val = env::get("DZTRADER_TEST_EMPTY_VAR");
-    // 空值环境变量存在，应返回 has_value() == true，值为空字符串
     EXPECT_TRUE(val.has_value());
     EXPECT_TRUE(val->empty());
     env::unset("DZTRADER_TEST_EMPTY_VAR");
-#else
-    // Windows 不支持空值环境变量，跳过
-    GTEST_SKIP() << "Windows does not support empty-value env vars";
-#endif
 }

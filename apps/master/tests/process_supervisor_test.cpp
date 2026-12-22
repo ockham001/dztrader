@@ -1611,18 +1611,33 @@ TEST_F(ProcessSupervisorTest, ResolvePythonInterpreterPriorityOrderAndPathFallba
         ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::string{});
         EXPECT_EQ(resolve_python_interpreter("", configured_path.string()),
                   configured_path.string());
-        EXPECT_EQ(resolve_python_interpreter("", ""), python3_exe.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python3_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python3_exe.string() << " error=\""
+            << ec.message() << "\"";
     }
     {
         ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
         EXPECT_EQ(resolve_python_interpreter("", configured_path.string()),
                   configured_path.string());
-        EXPECT_EQ(resolve_python_interpreter("", ""), python3_exe.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python3_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python3_exe.string() << " error=\""
+            << ec.message() << "\"";
     }
     {
         ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
         ScopedEnvOverride path_guard2("PATH", path_python_dir.string());
-        EXPECT_EQ(resolve_python_interpreter("", ""), python_exe.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python_exe.string() << " error=\""
+            << ec.message() << "\"";
     }
     {
         ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
