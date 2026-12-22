@@ -20,12 +20,13 @@ check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
 
 3. **禁止固定名内核对象**（#1086）：`NamedSemaphore <var>("literal")`、
    `NamedSemaphore::remove("literal")` 这类以纯字面量直接构造/删除的固定名命名信号量。
-   命名信号量是机器全局内核命名空间的一部分（POSIX `sem_unlink` / Windows 全局名），
-   `gtest_discover_tests` 把每个 TEST 注册成独立 ctest 进程，`ctest -j` 并发时兄弟用例的
-   `TearDown` 会 `sem_unlink` 同名对象，使后续 `sem_open` 创建初值 0 的新对象、旧对象上的
-   `notify` 收不到——`wait_for` 必超时（#886 / #1073：`SubscriberListTest` 固定 reader 名）。
-   名字须由本进程唯一的 `channel_name_` 派生（如 `channel_name_ + ".sync1"`）或进程唯一
-   后缀；字符串拼接/变量不报。单个例外行内豁免：命中行或紧邻上一行写
+   命名信号量是跨进程共享的内核命名对象（POSIX 机器全局、`sem_unlink` 生效；Windows
+   会话级命名对象、`remove` 当前为 no-op）。`gtest_discover_tests` 把每个 TEST 注册成独立
+   ctest 进程，Linux `ctest -j` 并发时兄弟用例的 `TearDown` 会 `sem_unlink` 同名对象，使
+   后续 `sem_open` 创建初值 0 的新对象、旧对象上的 `notify` 收不到——`wait_for` 必超时
+   （#886 / #1073：`SubscriberListTest` 固定 reader 名）。名字须由本进程唯一的
+   `channel_name_` 派生（如 `channel_name_ + ".sync1"`）或进程唯一后缀；字符串拼接/变量
+   不报。单个例外行内豁免：命中行或紧邻上一行写
    `// NOLINT(fixed-kernel-name): <理由>`。
 
 用法:
@@ -99,13 +100,13 @@ FIXED_CHANNEL_RE = re.compile(
 
 # 固定名内核对象（#1086）：`(dztrader::shm::)NamedSemaphore <var>("literal")` /
 # `NamedSemaphore{"literal"}` / `NamedSemaphore::remove("literal")` / 临时对象
-# `NamedSemaphore("literal")`。字面量必须是完整实参（后面紧跟 `)` / `}`）；
-# `"stg." + strategy_id` 这类拼接与变量实参是运行期唯一，不在此列。
+# `NamedSemaphore("literal")`。字面量必须是完整实参（后面紧跟 `)` / `}`，允许相邻
+# 字面量拼接 `"sub_" "notify"`）；`"stg." + strategy_id` 这类运行期拼接与变量实参不在此列。
 FIXED_KERNEL_RE = re.compile(
     r'(?:\b[A-Za-z_]\w*::)*\bNamedSemaphore\s*'
     r'(?:::\s*remove\s*)?'
     r'(?:[A-Za-z_]\w*\s*)?'
-    r'[({]\s*"([^"]*)"\s*[)}]')
+    r'[({]\s*"([^"]*)"(?:\s*"[^"]*")*\s*[)}]')
 
 
 def strip_comments(line: str) -> str:
@@ -170,6 +171,8 @@ def check_fixed_kernel_names(path: Path,
     变量名、`"stg." + id` 拼接都是运行期唯一，不在此列。
     """
     found: list[tuple[int, str, str]] = []
+    # 与固定路径检查同理用「当前行 + 后续 2 行」窗口覆盖 clang-format 折行；
+    # 命中时报告窗口起点行号。
     for idx, raw in enumerate(lines):
         stripped = raw.strip()
         if stripped.startswith(("*", "//")):
@@ -177,13 +180,15 @@ def check_fixed_kernel_names(path: Path,
         line = strip_comments(raw)
         if "NamedSemaphore" not in line:
             continue
+        window = line + " " + " ".join(strip_comments(x) for x in lines[idx + 1:idx + 3])
         # 行内豁免：本行或上一行带 NOLINT 标记
         near = raw + (lines[idx - 1] if idx > 0 else "")
         if KERNEL_NOLINT_MARKER in near:
             continue
-        match = FIXED_KERNEL_RE.search(line)
+        match = FIXED_KERNEL_RE.search(window)
         if match:
-            found.append((idx + 1, match.group(1), stripped))
+            name = "".join(re.findall(r'"([^"]*)"', match.group(0)))
+            found.append((idx + 1, name, stripped))
     return found
 
 
@@ -277,7 +282,11 @@ def selftest() -> int:
         ("花括号构造", 'NamedSemaphore sem{"sub_sync_1"};', True),
         ("remove 字面量", 'NamedSemaphore::remove("sub_sync_1");', True),
         ("临时对象", 'auto s = NamedSemaphore("sub_sync_1");', True),
+        ("折行构造", 'NamedSemaphore sem(\n"sub_sync_1");', True),
+        ("折行 remove", 'NamedSemaphore::remove(\n"sub_sync_1");', True),
+        ("相邻字面量拼接", 'NamedSemaphore sem("sub_" "notify");', True),
         ("channel 前缀派生", 'NamedSemaphore sem(channel_name_ + ".sync1");', False),
+        ("折行变量实参", 'NamedSemaphore sem(\nchannel_name_ + ".sync1");', False),
         ("变量实参", 'NamedSemaphore sem(notify_name);', False),
         ("字面量拼接", 'NamedSemaphore sem("stg." + strategy_id_);', False),
         ("行内 NOLINT",
