@@ -1794,6 +1794,139 @@ describe('DashboardView', () => {
     })
   })
 
+  // ===== #1076：仪表盘禁选与行操作矩阵 =====
+  //
+  // 禁选作用域绑定 `.dashboard-panel:not(.dashboard-panel--messages)`：六个面板根都带
+  // `.dashboard-panel` 与各自修饰类；消息面板是唯一例外。行操作矩阵的显隐由 CSS 媒体查询
+  // 承担（dashboardScope.spec.ts 断言规则文本），这里断言模板侧的钩子与既有路径不被改动。
+  describe('#1076 仪表盘禁选与行操作矩阵', () => {
+    function setRole(role: 'admin' | 'user'): void {
+      useAuthStore().user = {
+        id: 1,
+        username: role,
+        display_name: role,
+        email: `${role}@x.com`,
+        role,
+        status: 'online',
+        created_at: '2026-08-01',
+      }
+    }
+
+    it('六个面板根都带 .dashboard-panel 与各自修饰类（绑定禁选作用域）', async () => {
+      const w = await mountDashboard()
+      expect(w.findAll('.dashboard-panel')).toHaveLength(6)
+      for (const modifier of [
+        'dashboard-panel--position',
+        'dashboard-panel--fund',
+        'dashboard-panel--orders',
+        'dashboard-panel--market',
+        'dashboard-panel--strategy',
+        'dashboard-panel--messages',
+      ]) {
+        const panel = w.get(`.dashboard-panel.${modifier}`)
+        expect(panel.classes()).toContain('dashboard-panel')
+        expect(panel.classes()).toContain(modifier)
+      }
+      // 命中禁选作用域的恰是除消息面板外的五个面板；消息面板保持可选择 / 可复制
+      expect(w.findAll('.dashboard-panel:not(.dashboard-panel--messages)')).toHaveLength(5)
+      w.unmount()
+    })
+
+    it('admin：持仓 / 委托操作列表头与数据单元格同带 .dashboard-panel__op-col；资金操作列无钩子', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
+      const w = await mountDashboard()
+
+      const positionPanel = w.get('.dashboard-panel--position')
+      const positionOpHeaders = positionPanel.findAll('thead th.dashboard-panel__op-col')
+      expect(positionOpHeaders).toHaveLength(1)
+      expect(positionOpHeaders[0].text()).toBe('操作')
+      const positionOpCell = positionPanel.get('[data-test="position-row"] td.dashboard-panel__op-col')
+      expect(positionOpCell.find('[data-test="position-order-entry"]').exists()).toBe(true)
+
+      const ordersPanel = w.get('.dashboard-panel--orders')
+      const ordersOpHeaders = ordersPanel.findAll('thead th.dashboard-panel__op-col')
+      expect(ordersOpHeaders).toHaveLength(1)
+      expect(ordersOpHeaders[0].text()).toBe('操作')
+      const ordersOpCell = ordersPanel.get('[data-test="dashboard-order-row"] td.dashboard-panel__op-col')
+      expect(ordersOpCell.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
+
+      // 资金面板「操作」列（逐账户刷新）不加钩子，所有设备保留
+      const fundPanel = w.get('.dashboard-panel--fund')
+      expect(fundPanel.findAll('.dashboard-panel__op-col')).toHaveLength(0)
+      const fundOpHeaders = fundPanel.findAll('thead th').filter(th => th.text() === '操作')
+      expect(fundOpHeaders).toHaveLength(1)
+      const refreshCell = w.get('[data-test="fund-refresh"]').element.closest('td')
+      expect(refreshCell?.classList.contains('dashboard-panel__op-col')).toBe(false)
+      w.unmount()
+    })
+
+    it('非 admin：持仓 / 委托操作列不渲染（无钩子、无行内按钮），资金操作列仍渲染', async () => {
+      setRole('user')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
+      const w = await mountDashboard()
+
+      expect(w.findAll('.dashboard-panel__op-col')).toHaveLength(0)
+      expect(w.find('[data-test="position-order-entry"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+      expect(w.find('[data-test="fund-refresh"]').exists()).toBe(true)
+      w.unmount()
+    })
+
+    it('既有行激活路径保持：持仓 / 委托行 title 提示与 tabindex 不变', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      const w = await mountDashboard()
+
+      const positionRow = w.get('[data-test="position-row"]')
+      expect(positionRow.attributes('title')).toBe('双击或按 Enter 打开下单板（预填平仓单）')
+      expect(positionRow.attributes('tabindex')).toBe('0')
+      expect(positionRow.find('td.dashboard-panel__op-col').exists()).toBe(true)
+
+      const orderRow = w.get('[data-test="dashboard-order-row"]')
+      expect(orderRow.attributes('title')).toContain('双击或按 Enter 撤单')
+      expect(orderRow.attributes('tabindex')).toBe('0')
+      expect(orderRow.find('td.dashboard-panel__op-col').exists()).toBe(true)
+      w.unmount()
+    })
+
+    it('既有可发现按钮属性保持；委托终态行操作单元格存在但无按钮（#788）', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 42, status: 'NotTraded' }),
+        order({ order_id: 43, status: 'AllTraded', volume_traded: 10, sort_key: '002' }),
+      ]))
+      const w = await mountDashboard()
+
+      const positionEntry = w.get('[data-test="position-order-entry"]')
+      expect(positionEntry.element.tagName).toBe('BUTTON')
+      expect(positionEntry.attributes('aria-label')).toContain('rb2601')
+      expect(positionEntry.attributes('aria-label')).toContain('下单')
+      expect(positionEntry.attributes('title')).toBe('打开下单板（预填平仓单）')
+
+      const rows = w.findAll('[data-test="dashboard-order-row"]')
+      expect(rows).toHaveLength(2)
+      const openRow = rows.find(row => row.findAll('[data-test="dashboard-order-cancel-entry"]').length === 1)
+      const terminalRow = rows.find(row => row.findAll('[data-test="dashboard-order-cancel-entry"]').length === 0)
+      expect(openRow).toBeDefined()
+      expect(terminalRow).toBeDefined()
+
+      const cancelEntry = openRow!.get('[data-test="dashboard-order-cancel-entry"]')
+      expect(cancelEntry.element.tagName).toBe('BUTTON')
+      expect(cancelEntry.attributes('aria-label')).toContain('撤单')
+      expect(cancelEntry.attributes('aria-label')).toContain('rb2601')
+      expect(cancelEntry.attributes('title')).toBe('打开撤单对话框')
+
+      // 终态行仍渲染操作单元格（admin 的 td.dashboard-panel__op-col），但格内无按钮
+      expect(terminalRow!.find('td.dashboard-panel__op-col').exists()).toBe(true)
+      expect(terminalRow!.find('td.dashboard-panel__op-col button').exists()).toBe(false)
+      w.unmount()
+    })
+  })
+
   // ---- #845：消息面板元信息行补账户身份（父 spec #842「通知的账户身份」）----
   // 面板口径的相对时间文案依赖 `Date.now()`（如「3 分钟前」），断言只钉段落顺序与账户段取舍。
   describe('#845 消息面板元信息行', () => {
