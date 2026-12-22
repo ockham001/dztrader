@@ -10,7 +10,7 @@ import postcss, { type Rule } from 'postcss'
 //
 // 元素计数（按 class 词的 `<label>` 元素数，各文件逐一核对；不要凭 grep 行数——
 // 一行一个元素，但 `v-for` 会在运行时展开成多个）：
-//   `.ds-check` 16 个 label（logs 2 / marketSources 1 / sysmon 4 / trading 5 / views 4）
+//   `.ds-check` 18 个 label（logs 2 / marketSources 1 / sysmon 4 / trading 5 / views 6）
 //   `.ds-radio` 1 个 label（BrokerCard）
 //   `.ds-switch` 运行时 4 个：`<SyncSwitch>` 3 处调用 + LogViewerTab 手写 1
 //
@@ -346,10 +346,10 @@ describe('#379 焦点环的 DOM 前提：视觉块是 input 的紧邻下一兄�
         }
       }
     }
-    // 扫描计数：三处控件的 label 合计 19 个（.ds-check 16 + .ds-radio 1 + .ds-switch 2，
+    // 扫描计数：三处控件的 label 合计 21 个（.ds-check 18 + .ds-radio 1 + .ds-switch 2，
     // 其中 .ds-switch 的 2 个是 SyncSwitch 组件自身与 LogViewerTab 的手写副本）。
     // 数字变小时先确认是调用点被删了，而不是扫描逻辑写坏。
-    expect(labels, '没有扫到任何控件 label，扫描逻辑已失效').toBeGreaterThanOrEqual(19)
+    expect(labels, '没有扫到任何控件 label，扫描逻辑已失效').toBeGreaterThanOrEqual(21)
     expect(violations).toEqual([])
   })
 })

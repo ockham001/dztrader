@@ -16,8 +16,8 @@ import {
 } from '@/stores/strategies'
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import StrategyView from '../StrategyView.vue'
-import type { StrategyItem, StrategyProcessConfig } from '@/types/api'
-import { strategyConfig } from '@/test-utils/processConfig'
+import type { ProcessConfig, StrategyItem, StrategyProcessConfig } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -92,6 +92,46 @@ function baseList(): StrategyItem[] {
 
 function configFor(name: string, overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
   return strategyConfig({ exe: `/data/${name}`, ...overrides })
+}
+
+const BASE_RESTART = { enabled: false, max_attempts: 0, backoff_sec: 0 }
+
+/**
+ * 构建与 baseList 对齐的 process_config 全量镜像（#1073）：含已注册行情源 dzmd_ctp / dzmd_xtp
+ * 与三个基础策略条目，供「行情源下拉」与列表合并共用（applyProcessConfig 后策略列表以镜像为准）。
+ */
+function buildProcessConfigs(
+  mdSources: string[] = ['dzmd_ctp', 'dzmd_xtp'],
+): Record<string, ProcessConfig> {
+  const configs: Record<string, ProcessConfig> = {}
+  for (const name of mdSources) configs[name] = nonStrategyConfig()
+  configs.custom_alpha = configFor('custom_alpha', {
+    kind: 'python',
+    python: '/usr/bin/python3',
+    logs_dir: '/data/custom_alpha/logs',
+    restart: { ...BASE_RESTART },
+  })
+  configs.stg_beta = configFor('stg_beta', {
+    enabled: true,
+    logs_dir: '/data/logs',
+    config_path: '/data/cfg.json',
+    readme_path: '/data/README.md',
+    restart: { ...BASE_RESTART },
+  })
+  configs.stg_disabled = configFor('stg_disabled', {
+    enabled: false,
+    restart: { ...BASE_RESTART },
+  })
+  return configs
+}
+
+/** 用 applyProcessConfig / applyProcessStatus 种子 process 镜像（可附带运行态） */
+function seedProcessMirror(statuses: Record<string, 'Running' | 'Stopped'> = {}): void {
+  const process = useProcessStore()
+  process.applyProcessConfig(buildProcessConfigs())
+  for (const [name, state] of Object.entries(statuses)) {
+    process.applyProcessStatus({ name, state, pid: state === 'Running' ? 100 : 0 })
+  }
 }
 
 function setUser(admin: boolean): void {
@@ -283,6 +323,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     setActivePinia(createPinia())
     vi.clearAllMocks()
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    seedProcessMirror()
   })
 
   async function fillAddForm(w: VueWrapper): Promise<void> {
@@ -291,7 +332,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     await control(w, '工作目录').setValue('/data')
     await control(w, '启动参数').setValue('["--fast"]')
     await control(w, '环境变量').setValue('{"KEY":"v"}')
-    await control(w, '重启策略').setValue('{"enabled":true,"max_attempts":3,"backoff_sec":5}')
+    await control(w, '崩溃后自动重启').setValue(true)
     await control(w, '配置文件路径').setValue('/data/stg_new/config.json')
   }
 
@@ -336,6 +377,12 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
     expect(w.find('[data-test="register-success"]').text()).toBe('策略注册成功')
     expect(strategiesApi.list).toHaveBeenCalledTimes(2)
+    // 契约 rest §2.14：成功后同时以 process_config 全量推送完成界面刷新
+    useProcessStore().applyProcessConfig({
+      ...buildProcessConfigs(),
+      stg_new: configFor('stg_new'),
+    })
+    await nextTick()
     expect(w.find('[data-strategy-name="stg_new"]').exists()).toBe(true)
     w.unmount()
   })
@@ -376,7 +423,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     w.unmount()
   })
 
-  it('客户端 JSON 校验失败给 role="alert" 可见错误且不发注册请求', async () => {
+  it('客户端校验失败（args/env JSON 与重启策略数字控件）给 role="alert" 可见错误且不发注册请求', async () => {
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
     await control(w, '入口路径 *').setValue('/data/bad')
@@ -408,10 +455,11 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(strategiesApi.create).not.toHaveBeenCalled()
 
     await control(w, '环境变量').setValue('')
-    await control(w, '重启策略').setValue('{"enabled":true,"max_attempts":1}')
+    await control(w, '崩溃后自动重启').setValue(true)
+    await control(w, '最大重启次数').setValue('0')
     await w.find('[data-test="add-submit"]').trigger('click')
     await flushPromises()
-    expect(w.find('[data-test="strategy-form-error"]').text()).toContain('restart')
+    expect(w.find('[data-test="strategy-form-error"]').text()).toContain('最大重启次数')
     expect(strategiesApi.create).not.toHaveBeenCalled()
     w.unmount()
   })
@@ -454,6 +502,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
       exe: '/data/stg_py.py',
       md_source: 'dzmd_ctp',
       python: '/usr/bin/python3',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
     })
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
     w.unmount()
@@ -465,6 +514,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     setActivePinia(createPinia())
     vi.clearAllMocks()
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    seedProcessMirror()
   })
 
   async function openAdd(w: VueWrapper): Promise<void> {
@@ -483,7 +533,10 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect(labels).toContain('入口路径 *')
     expect(labels).toContain('行情源 *')
     // 类型选择与策略 ID 输入框已移除；也不显示派生 ID 预览
-    expect(modal.findAll('select')).toHaveLength(0)
+    const mdSource = control(w, '行情源 *')
+    expect(mdSource.element.tagName).toBe('SELECT')
+    expect(mdSource.classes()).toContain('ds-select')
+    expect(modal.findAll('select')).toHaveLength(1)
     expect(modal.find('input[placeholder="例如：stg_demo"]').exists()).toBe(false)
     expect(modal.text()).not.toContain('策略 ID *')
 
@@ -505,7 +558,12 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     await flushPromises()
 
     const body = vi.mocked(strategiesApi.create).mock.calls[0][0]
-    expect(body).toEqual({ exe: '/data/stg_new', md_source: 'dzmd_ctp', work_dir: '/data' })
+    expect(body).toEqual({
+      exe: '/data/stg_new',
+      md_source: 'dzmd_ctp',
+      work_dir: '/data',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
     expect(body).not.toHaveProperty('name')
     expect(body).not.toHaveProperty('kind')
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
@@ -556,7 +614,11 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     await w.find('[data-test="add-submit"]').trigger('click')
     await flushPromises()
 
-    expect(strategiesApi.create).toHaveBeenCalledWith({ exe: '/data/con', md_source: 'dzmd_ctp' })
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/con',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
     const err = w.find('[data-test="strategy-form-error"]')
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toBe('策略 ID 非法')
@@ -585,6 +647,7 @@ describe('StrategyView · 管理员编辑元数据（PATCH + process_config 生�
     setActivePinia(createPinia())
     vi.clearAllMocks()
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    seedProcessMirror()
   })
 
   it('不可改字段只读禁用；只提交变化字段（空串表达清除）；200 显示等待生效，process_config 后才显示已生效', async () => {
@@ -1199,6 +1262,479 @@ describe('StrategyView · 保留设置入口（#1011，契约 rest §2.14：登�
     for (const field of ['max_rows_per_strategy', 'max_age_days', 'max_total_rows', 'cleanup_interval_sec']) {
       expect(w.find(`[data-test="console-config-input-${field}"]`).exists()).toBe(true)
     }
+    w.unmount()
+  })
+})
+
+describe('StrategyView · 策略表单标准化（#1073，契约 rest §2.14 / DESIGN Strategy management form）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    seedProcessMirror()
+  })
+
+  async function openAdd(w: VueWrapper): Promise<void> {
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+  }
+
+  function labelExists(w: VueWrapper, text: string): boolean {
+    return w.findAll('label').some(l => l.text().trim() === text)
+  }
+
+  // ===== Python 解释器条件显示 =====
+
+  it('添加表单：入口非 .py 不渲染 Python 解释器；小写 .py 出现且可留空，留空提交不含 python', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 301 })
+    const w = await mountView(true)
+    await openAdd(w)
+
+    expect(labelExists(w, 'Python 解释器')).toBe(false)
+    await control(w, '入口路径 *').setValue('/data/stg_native')
+    expect(labelExists(w, 'Python 解释器')).toBe(false)
+
+    await control(w, '入口路径 *').setValue('/data/stg_blank.py')
+    expect(labelExists(w, 'Python 解释器')).toBe(true)
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/stg_blank.py',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
+    expect(vi.mocked(strategiesApi.create).mock.calls[0][0]).not.toHaveProperty('python')
+    w.unmount()
+  })
+
+  it('添加表单：大写 .PY 同样渲染 Python 解释器，显式填写时提交携带 python', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 302 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/UPPER.PY')
+    expect(labelExists(w, 'Python 解释器')).toBe(true)
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await control(w, 'Python 解释器').setValue('/usr/bin/python3')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/UPPER.PY',
+      md_source: 'dzmd_ctp',
+      python: '/usr/bin/python3',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
+    w.unmount()
+  })
+
+  it('添加表单：入口从 .py 切回原生后 Python 字段消失，已填解释器不提交', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 303 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_script.py')
+    await control(w, 'Python 解释器').setValue('/usr/bin/python3')
+    expect(labelExists(w, 'Python 解释器')).toBe(true)
+
+    await control(w, '入口路径 *').setValue('/data/stg_native')
+    expect(labelExists(w, 'Python 解释器')).toBe(false)
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+
+    const body = vi.mocked(strategiesApi.create).mock.calls[0][0]
+    expect(body).toEqual({
+      exe: '/data/stg_native',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
+    expect(body).not.toHaveProperty('python')
+    w.unmount()
+  })
+
+  it('编辑弹窗：Python 条目回填解释器；原生条目不渲染该字段；PATCH 不带未改字段', async () => {
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    await row(w, 'custom_alpha').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    const pyInput = control(w, 'Python 解释器')
+    expect((pyInput.element as HTMLInputElement).value).toBe('/usr/bin/python3')
+    await control(w, '工作目录').setValue('/data/other')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenCalledWith('custom_alpha', { work_dir: '/data/other' })
+    const payload = vi.mocked(strategiesApi.patch).mock.calls[0][1]
+    expect(payload).not.toHaveProperty('python')
+    expect(payload).not.toHaveProperty('name')
+    w.unmount()
+
+    const w2 = await mountView(true)
+    await row(w2, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    expect(labelExists(w2, 'Python 解释器')).toBe(false)
+    await control(w2, '工作目录').setValue('/data/other')
+    await w2.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenLastCalledWith('stg_beta', { work_dir: '/data/other' })
+    expect(vi.mocked(strategiesApi.patch).mock.calls[1][1]).not.toHaveProperty('python')
+    w2.unmount()
+  })
+
+  // ===== 行情源下拉 =====
+
+  it('添加表单：行情源为标准下拉，选项来自已注册 dzmd_*（运行中/未运行、按名升序），非 dzmd_* 与策略条目不出现', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      ...buildProcessConfigs(),
+      dztraderd: nonStrategyConfig(),
+      dztd_ctp: nonStrategyConfig(),
+      dzmd_nostatus: nonStrategyConfig(),
+      dzmd_strategy_entry: strategyConfig({ exe: '/data/dzmd_strategy_entry' }),
+    })
+    process.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 101 })
+    process.applyProcessStatus({ name: 'dzmd_xtp', state: 'Stopped', pid: 0 })
+
+    const w = await mountView(true)
+    await openAdd(w)
+    const select = control(w, '行情源 *')
+    expect(select.element.tagName).toBe('SELECT')
+    expect(select.classes()).toContain('ds-select')
+    expect(select.findAll('option').map(o => o.text())).toEqual([
+      '请选择已注册行情源',
+      'dzmd_ctp（运行中）',
+      'dzmd_nostatus（未运行）',
+      'dzmd_xtp（未运行）',
+    ])
+    expect(select.findAll('option').map(o => o.attributes('value'))).toEqual([
+      '', 'dzmd_ctp', 'dzmd_nostatus', 'dzmd_xtp',
+    ])
+    expect(select.find('option').attributes('disabled')).toBeDefined()
+    expect((select.element as HTMLSelectElement).value).toBe('')
+    // 不提供自由文本输入（原文本输入框已移除）
+    expect(w.find('.modal-stub input[placeholder="已注册行情源名，如 dzmd_ctp"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('添加表单：选中已登记未运行源显示等待警告、运行中源不警告；提交携带所选 md_source', async () => {
+    const process = useProcessStore()
+    process.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 101 })
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 304 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_warn')
+    expect(w.find('[data-test="add-md-source-warning"]').exists()).toBe(false)
+
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    expect(w.find('[data-test="add-md-source-warning"]').exists()).toBe(false)
+
+    await control(w, '行情源 *').setValue('dzmd_xtp')
+    const warning = w.find('[data-test="add-md-source-warning"]')
+    expect(warning.exists()).toBe(true)
+    expect(warning.attributes('role')).toBe('status')
+    expect(warning.text()).toBe('已登记但未运行，启动策略后将等待其就绪')
+
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/stg_warn',
+      md_source: 'dzmd_xtp',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
+    w.unmount()
+  })
+
+  it('添加表单：无已注册行情源时展示空提示且无自由文本入口，未选择源不能提交', async () => {
+    useProcessStore().applyProcessConfig({})
+    const w = await mountView(true)
+    await openAdd(w)
+    expect(w.find('[data-test="add-md-source-empty"]').exists()).toBe(true)
+    const select = control(w, '行情源 *')
+    expect(select.element.tagName).toBe('SELECT')
+    expect(select.findAll('option')).toHaveLength(1)
+    await control(w, '入口路径 *').setValue('/data/stg_none')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    const err = w.find('[data-test="strategy-form-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.text()).toContain('行情源')
+    expect(strategiesApi.create).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('添加表单：process_config 镜像尚未初始化时显示加载提示，不误报暂无已注册行情源', async () => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+    await openAdd(w)
+    expect(w.find('[data-test="add-md-source-loading"]').exists()).toBe(true)
+    expect(w.find('[data-test="add-md-source-empty"]').exists()).toBe(false)
+    const select = control(w, '行情源 *')
+    expect(select.findAll('option')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('编辑弹窗：未注册旧值以带警告的选项保留，不改则 PATCH 不含 md_source，改选已注册源则携带新值且旧选项仍可选回', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      dzmd_ctp: nonStrategyConfig(),
+      stg_legacy: configFor('stg_legacy', {
+        md_source: 'dzmd_legacy',
+        restart: { ...BASE_RESTART },
+      }),
+    })
+    process.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 101 })
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('stg_legacy', { md_source: 'dzmd_legacy' }),
+    ])
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+
+    await row(w, 'stg_legacy').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    const select = control(w, '行情源 *')
+    expect(select.element.tagName).toBe('SELECT')
+    expect((select.element as HTMLSelectElement).value).toBe('dzmd_legacy')
+    expect(select.findAll('option').map(o => o.text())).toEqual([
+      'dzmd_legacy（未注册）',
+      'dzmd_ctp（运行中）',
+    ])
+    const legacyWarning = w.find('[data-test="edit-md-source-warning"]')
+    expect(legacyWarning.exists()).toBe(true)
+    expect(legacyWarning.attributes('role')).toBe('status')
+    expect(legacyWarning.text()).toContain('未注册')
+    expect(legacyWarning.text()).toContain('启动策略前请改选已注册行情源')
+
+    // 不改行情源：PATCH 不含 md_source（增量语义；未注册旧值不静默丢失）
+    await control(w, '工作目录').setValue('/data/other')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenCalledWith('stg_legacy', { work_dir: '/data/other' })
+    expect(vi.mocked(strategiesApi.patch).mock.calls[0][1]).not.toHaveProperty('md_source')
+
+    // 改选已注册源：PATCH 携带新 md_source；未注册旧值仍留在选项里可选回
+    await row(w, 'stg_legacy').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    const select2 = control(w, '行情源 *')
+    await select2.setValue('dzmd_ctp')
+    const legacyOption = select2.findAll('option').find(o => o.attributes('value') === 'dzmd_legacy')
+    expect(legacyOption, '编辑弹窗应保留未注册旧值选项').toBeTruthy()
+    expect(legacyOption!.attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-test="edit-md-source-warning"]').exists()).toBe(false)
+    // 旧值仍可选回（带未注册警告），再切回已注册源提交
+    await select2.setValue('dzmd_legacy')
+    expect((select2.element as HTMLSelectElement).value).toBe('dzmd_legacy')
+    expect(w.find('[data-test="edit-md-source-warning"]').text()).toContain('未注册')
+    await select2.setValue('dzmd_ctp')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenLastCalledWith('stg_legacy', { md_source: 'dzmd_ctp' })
+    w.unmount()
+  })
+
+  it('编辑弹窗：当前值已注册则直接选中；选中未运行源显示等待警告并可提交', async () => {
+    const process = useProcessStore()
+    process.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 101 })
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    await row(w, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    const select = control(w, '行情源 *')
+    expect(select.element.tagName).toBe('SELECT')
+    expect((select.element as HTMLSelectElement).value).toBe('dzmd_ctp')
+    expect(w.find('[data-test="edit-md-source-warning"]').exists()).toBe(false)
+    await select.setValue('dzmd_xtp')
+    const warning = w.find('[data-test="edit-md-source-warning"]')
+    expect(warning.exists()).toBe(true)
+    expect(warning.text()).toBe('已登记但未运行，启动策略后将等待其就绪')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenCalledWith('stg_beta', { md_source: 'dzmd_xtp' })
+    w.unmount()
+  })
+
+  // ===== 重启策略标准控件 =====
+
+  it('添加表单：重启策略为复选框 + 两个数字框，默认关闭 / 3 / 5；关闭时数字框禁用；提交始终携带完整 triple', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 305 })
+    const w = await mountView(true)
+    await openAdd(w)
+
+    const enabled = control(w, '崩溃后自动重启')
+    expect(enabled.element.tagName).toBe('INPUT')
+    expect((enabled.element as HTMLInputElement).type).toBe('checkbox')
+    expect((enabled.element as HTMLInputElement).checked).toBe(false)
+    const max = control(w, '最大重启次数')
+    const backoff = control(w, '退避基数（秒）')
+    expect((max.element as HTMLInputElement).type).toBe('number')
+    expect((max.element as HTMLInputElement).value).toBe('3')
+    expect((backoff.element as HTMLInputElement).type).toBe('number')
+    expect((backoff.element as HTMLInputElement).value).toBe('5')
+    expect(max.attributes('disabled')).toBeDefined()
+    expect(backoff.attributes('disabled')).toBeDefined()
+    expect(max.attributes('min')).toBe('0')
+
+    await control(w, '入口路径 *').setValue('/data/stg_restart')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/stg_restart',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: false, max_attempts: 3, backoff_sec: 5 },
+    })
+    w.unmount()
+  })
+
+  it('添加表单：开启后数字框可编辑，关闭后禁用但保留输入值；提交始终携带完整 triple', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 306 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '崩溃后自动重启').setValue(true)
+    expect(control(w, '最大重启次数').attributes('disabled')).toBeUndefined()
+    expect(control(w, '最大重启次数').attributes('min')).toBe('1')
+    expect(control(w, '退避基数（秒）').attributes('disabled')).toBeUndefined()
+    await control(w, '最大重启次数').setValue('4')
+    await control(w, '退避基数（秒）').setValue('2')
+
+    await control(w, '崩溃后自动重启').setValue(false)
+    const max = control(w, '最大重启次数')
+    const backoff = control(w, '退避基数（秒）')
+    expect(max.attributes('disabled')).toBeDefined()
+    expect(max.attributes('min')).toBe('0')
+    expect(backoff.attributes('disabled')).toBeDefined()
+    expect((max.element as HTMLInputElement).value).toBe('4')
+    expect((backoff.element as HTMLInputElement).value).toBe('2')
+
+    await control(w, '入口路径 *').setValue('/data/stg_restart')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/stg_restart',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: false, max_attempts: 4, backoff_sec: 2 },
+    })
+    w.unmount()
+  })
+
+  it('添加表单：开启时最大次数须为 ≥1 整数、退避基数须为 ≥0 整数（空串/0/小数/负数被阻止；退避 0 允许）', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 307 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_restart')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await control(w, '崩溃后自动重启').setValue(true)
+
+    for (const bad of ['0', '', '1.5', '-1']) {
+      await control(w, '最大重启次数').setValue(bad)
+      await w.find('[data-test="add-submit"]').trigger('click')
+      await flushPromises()
+      const err = w.find('[data-test="strategy-form-error"]')
+      expect(err.exists(), `max_attempts=${bad} 应被阻止`).toBe(true)
+      expect(err.attributes('role')).toBe('alert')
+      expect(err.text(), `max_attempts=${bad} 错误文案`).toContain('最大重启次数')
+      expect(strategiesApi.create, `max_attempts=${bad} 不应发请求`).not.toHaveBeenCalled()
+    }
+
+    await control(w, '最大重启次数').setValue('2')
+    for (const bad of ['', '2.5', '-3']) {
+      await control(w, '退避基数（秒）').setValue(bad)
+      await w.find('[data-test="add-submit"]').trigger('click')
+      await flushPromises()
+      const err = w.find('[data-test="strategy-form-error"]')
+      expect(err.text(), `backoff_sec=${bad} 错误文案`).toContain('退避基数')
+      expect(strategiesApi.create).not.toHaveBeenCalled()
+    }
+
+    await control(w, '退避基数（秒）').setValue('0')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      exe: '/data/stg_restart',
+      md_source: 'dzmd_ctp',
+      restart: { enabled: true, max_attempts: 2, backoff_sec: 0 },
+    })
+    w.unmount()
+  })
+
+  it('编辑弹窗：按条目实际 triple 回填；关闭时禁用但保留值；不改不带 restart，改动携带完整 triple；开启+0 被阻止', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      ...buildProcessConfigs(),
+      stg_beta: configFor('stg_beta', {
+        enabled: true,
+        logs_dir: '/data/logs',
+        config_path: '/data/cfg.json',
+        readme_path: '/data/README.md',
+        restart: { enabled: true, max_attempts: 4, backoff_sec: 7 },
+      }),
+    })
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    await row(w, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+
+    expect((control(w, '崩溃后自动重启').element as HTMLInputElement).checked).toBe(true)
+    const max = control(w, '最大重启次数')
+    const backoff = control(w, '退避基数（秒）')
+    expect((max.element as HTMLInputElement).value).toBe('4')
+    expect((backoff.element as HTMLInputElement).value).toBe('7')
+    expect(max.attributes('disabled')).toBeUndefined()
+    expect(backoff.attributes('disabled')).toBeUndefined()
+
+    // 只改工作目录：PATCH 不带 restart
+    await control(w, '工作目录').setValue('/data/other')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenCalledWith('stg_beta', { work_dir: '/data/other' })
+    expect(vi.mocked(strategiesApi.patch).mock.calls[0][1]).not.toHaveProperty('restart')
+
+    // 关闭自动重启：数字框禁用但保留值；提交完整 triple
+    await row(w, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    await control(w, '崩溃后自动重启').setValue(false)
+    expect(control(w, '最大重启次数').attributes('disabled')).toBeDefined()
+    expect((control(w, '最大重启次数').element as HTMLInputElement).value).toBe('4')
+    expect((control(w, '退避基数（秒）').element as HTMLInputElement).value).toBe('7')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.patch).toHaveBeenLastCalledWith('stg_beta', {
+      restart: { enabled: false, max_attempts: 4, backoff_sec: 7 },
+    })
+
+    // 开启且最大次数为 0：被阻止且不发 PATCH
+    await row(w, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    await control(w, '最大重启次数').setValue('0')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    const err = w.find('[data-test="strategy-edit-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toContain('最大重启次数')
+    expect(strategiesApi.patch).toHaveBeenCalledTimes(2)
+    w.unmount()
+  })
+
+  it('编辑弹窗：既有 enabled=true 且 max_attempts=0 的条目改其他字段不被阻塞，不改则不带 restart', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      ...buildProcessConfigs(),
+      stg_beta: configFor('stg_beta', {
+        enabled: true,
+        restart: { enabled: true, max_attempts: 0, backoff_sec: 5 },
+      }),
+    })
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
+    const w = await mountView(true)
+    await row(w, 'stg_beta').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+    await control(w, '工作目录').setValue('/data/other')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="strategy-edit-error"]').exists()).toBe(false)
+    expect(strategiesApi.patch).toHaveBeenCalledWith('stg_beta', { work_dir: '/data/other' })
+    expect(vi.mocked(strategiesApi.patch).mock.calls[0][1]).not.toHaveProperty('restart')
     w.unmount()
   })
 })
