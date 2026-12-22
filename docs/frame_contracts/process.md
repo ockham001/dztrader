@@ -358,7 +358,7 @@
 **约束**：
 
 - 只负责添加策略条目；启停与移除复用 `REQUEST_PROCESS_CONTROL`（`target` = 策略 ID）。注册成功不启动进程：新条目 `enabled=false`、状态 `Stopped`、`pid=0`
-- **策略 ID（`name`）派生规则**：取 `exe` basename 去掉末尾 `.exe`/`.py`（大小写不敏感；其它扩展名保留）；1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头/结尾与连续 `..`；原样保留大小写，全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一平台登记表；`stg.` 开头允许）。派生 ID 非法 → `invalid_strategy_id`；已存在忽略 ASCII 大小写同名策略 → `strategy_exists`（失败不改配置）。`kind` 由同一扩展名派生（`.py` 大小写不敏感 → python，其余 native）；`strategy` 中出现 `name` 或 `kind` 字段 → `invalid_strategy_entry`
+- **策略 ID（`name`）派生规则**：取 `exe` basename 去掉末尾 `.exe`/`.py`（大小写不敏感；其它扩展名保留）；1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头/结尾与连续 `..`；原样保留大小写，全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一平台登记表；`stg.` 开头允许）。派生 ID 非法 → `invalid_strategy_id`；已存在忽略 ASCII 大小写同名策略 → `strategy_exists`（失败不改配置）。`kind` 由同一扩展名派生（`.py` 大小写不敏感 → python，其余 native）；`strategy` 中出现 `name` 或 `kind` 字段 → `invalid_strategy_entry`；`dztraderd.json` 加载时 `strategy` 条目出现 `name` / `kind` 即拒绝加载（不留兼容层）
 - **条目校验**（失败不改配置，回失败结果）：
   - 必填项（`exe`/`md_source`）缺失、类型/取值非法、含 `name`/`kind`/`category`/`enabled`/`display_name` → `invalid_strategy_entry`；`kind` 由扩展名派生（`.py` 大小写不敏感 → `python`，其余 `native`），`work_dir` 缺省为入口所在目录，`args`/`env`/`restart` 按既有默认补齐
   - `exe` 不存在或不可执行 → `entry_not_executable`

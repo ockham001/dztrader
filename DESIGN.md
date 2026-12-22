@@ -416,7 +416,7 @@ The add / edit strategy dialog does not ask for **策略 ID** or **类型**: bot
 
 - **Python 解释器** is rendered only when the derived kind is python (`.py`, case-insensitive); it is absent for native entries and the value is cleared/ignored if the path changes to native. Blank means automatic resolution.
 - **行情源** is a dropdown over registered `dzmd_*` sources, not free text. A registered-but-stopped source is selectable and carries an inline warning that starting the strategy will wait for it to become ready; an edit dialog keeps an unregistered legacy value as a warned option so opening it cannot silently drop the value. The backend still rejects unregistered sources on registration/update.
-- **重启策略** uses standard controls instead of a JSON textarea: a 崩溃后自动重启 checkbox, a 最大重启次数 number input (at least 1 while enabled; default 3), and a 退避基数（秒） number input (default 5; wait for attempt N is N × base, minimum 1 s). The form always submits the explicit `{enabled, max_attempts, backoff_sec}` triple. `args` / `env` stay JSON text areas — they are free-form.
+- **重启策略** uses standard controls instead of a JSON textarea: a 崩溃后自动重启 checkbox (off by default), a 最大重启次数 number input (at least 1 while enabled; default 3), and a 退避基数（秒） number input (default 5; wait for attempt N is N × base, minimum 1 s). The form always submits the explicit `{enabled, max_attempts, backoff_sec}` triple. `args` / `env` stay JSON text areas — they are free-form.
 
 ### Switches
 
@@ -447,7 +447,7 @@ Dense by default: 15px cells, 13px headers in ink-tertiary (uppercase outside th
 
 **Dashboard text selection.** Every dashboard panel except 消息 disables text selection (`user-select: none` on its cells and text rows, including the non-table 行情 / 策略 rows); only the 消息 panel keeps selectable, copyable text. Form controls keep normal text editing. This supersedes the earlier allowance for copying dashboard cells (#347).
 
-**Data browser: date ranges and narrow-screen loading.** Columns whose metadata declares `format: date|datetime` get two stacked fields (起始 / 结束) instead of an operator + value pair; an empty end means no bound, both ends form an inclusive closed range (`>=` / `<=`), and a `datetime` end includes the whole UTC day; NA sentinel dates are excluded whenever any bound is set. Narrow screens (`max-width: 1024px` or `max-height: 600px`, the same condition that gives scrolling to the document) switch the virtual list from random row-number positioning to sequential page loading: page-level scrolling, auto-load near the bottom, plus an explicit 加载更多 button with loaded/total count and an end-of-list state.
+**Data browser: date ranges and narrow-screen loading.** Columns whose metadata declares `format: date|datetime` get two stacked fields (起始 / 结束) instead of an operator + value pair; an empty end means no bound, both ends form an inclusive closed range (`>=` / `<=`), and a `datetime` end includes the whole UTC day; NA sentinel dates are excluded whenever any bound is set on that column. Narrow screens (`max-width: 1024px` or `max-height: 600px`, the same condition that gives scrolling to the document) switch the virtual list from random row-number positioning to sequential page loading: page-level scrolling, auto-load near the bottom, plus an explicit 加载更多 button with loaded/total count and an end-of-list state.
 
 #### Row activation (double-click / Enter)
 

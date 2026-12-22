@@ -288,7 +288,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 - `account_name`（通用层，dzweb 权威校验；td 侧也自检同一份配置内不重复）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符（ASCII < 0x20 与 `\t\r\n` 非法）；比较前 NFC 规范化、之后字节精确比较（大小写敏感）；与 `account_id` 展平判定唯一。
 - **`trading_paused`**：`bool` 类型（`SetTradingPaused` 的 `paused` 同）；非 bool 按「内容非法」拒绝，不静默转 `false`——把「配了非 bool」静默当成「恢复交易」会在应急时反向执行。
 - **`sync_instruments`**：`bool` 类型；非 bool 按「内容非法」拒绝，不静默转 `false`——静默转 `false` 会让「配了落库」的账户悄悄停止更新合约表，而该字段存在的理由正是区分「谁负责写合约表」。
-- `account_id` **不得等于任何已注册进程名**（`dztraderd` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）：账户级帧的 `instance_id` 就是 `account_id`，与进程级 `instance_id` 共用同一个镜像顶层键空间，同名会让两类实例的 `progress` 域互相覆盖。
+- `account_id` **不得等于任何已注册进程名**（`dztraderd` / `dzweb` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）：账户级帧的 `instance_id` 就是 `account_id`，与进程级 `instance_id` 共用同一个镜像顶层键空间，同名会让两类实例的 `progress` 域互相覆盖。
 - `frontends` 元素：`address` 非空才注册；无任何 `enabled` 且地址非空的前置时连接请求被拒（WARN + NOTIFY_UI）。
 - **合规监测阈值（§2.2 的 `compliance_thresholds`）**：三个 int 字段均 ≥ 0（负值按「内容非法」拒绝，不静默归 0）。
 - **交易规则（§2.3.1）**：层内阈值 ≥ 0 且 `max_order_value` 有限（非 NaN/inf——非有限值在比较里恒假，等于「配置看着生效却没拦住任何东西」）；`auto_sequence` 元素名只接受 `Open` / `CloseToday` / `CloseYesterday`（未知名字**拒绝**，不得静默丢弃：丢弃会让「配了平今」变成「没配」，而默认顺序方向与它相反），长度 ≤ 3；`product_id` / `instrument_id` 非空、ASCII 可见字符 `0x21`–`0x7E`、分别 ≤ 40 / 80 字节；空条目（每个字段都是「继承」）与「没配」等价，**网关写入时自动删除**（配置 op 的 `rules: null` 或逐字段清空都会删条目），回报里不得出现空条目；文件里手写空条目按「内容非法」致命退出（§6，不静默当作没配）。
