@@ -72,7 +72,7 @@
 
 ### ProcessConfig
 
-进程配置条目（`process_config` 镜像值）。`name` 是 map key / 作用域标识，不是 value 内字段；策略 ID 即策略条目的 `name`。字段分公共字段与策略专用字段：
+进程配置条目（`process_config` 镜像值）。`name` 是 map key / 作用域标识，不是 value 内字段；策略 ID 即策略条目的 `name`，**由入口 `exe` 文件名派生**（规则见 `DZ_FRAME_REQUEST_STRATEGY_REGISTER`）。字段分公共字段与策略专用字段：
 
 | 字段 | 类型 | 适用 | 全量必填 | 增量语义 |
 |------|------|------|------|------|
@@ -81,8 +81,8 @@
 | `restart` | object | 全部 | 是 | 出现则整体覆盖（非递归合并）：`enabled`/`max_attempts`/`backoff_sec` 三个子字段必须全部出现，缺失任一 = 校验失败；`restart.enabled` 是自动重启开关，区别于策略条目的期望运行态 `enabled` |
 | `display_name` | string | 仅非策略条目 | 否 | 出现则覆盖，空串=清空显示名；缺失时前端回退到进程名；策略条目出现即校验失败 |
 | `category` | string | 仅策略条目 | 是（恒为 `"strategy"`） | 不可修改（出现即校验失败）；策略条目的唯一判据 |
-| `exe` | string | 仅策略条目 | 是 | 不可修改（出现即校验失败）；入口绝对路径（原生二进制或 `.py`） |
-| `kind` | string | 仅策略条目 | 是（解析值） | 不可修改（出现即校验失败）；`"native"` / `"python"`，缺省按入口扩展名推断（`.py` → `python`，其余 `native`） |
+| `exe` | string | 仅策略条目 | 是 | 不可修改（出现即校验失败）；入口绝对路径（原生二进制或 `.py`）；策略 ID 由它的文件名派生 |
+| `kind` | string | 仅策略条目 | 是（派生值） | 不可修改（出现即校验失败）；`"native"` / `"python"`，**由入口扩展名派生**（`.py` 大小写不敏感 → `python`，其余 `native`）；不是可填写字段 |
 | `work_dir` | string | 仅策略条目 | 是（解析值） | 出现则覆盖；缺省为入口所在目录；`config_path`/`readme_path`/`logs_dir` 相对路径的基准 |
 | `md_source` | string | 仅策略条目 | 是 | 出现则覆盖；必须是已注册行情源名 |
 | `enabled` | bool | 仅策略条目 | 是（缺省 `false`） | 不可修改（出现即校验失败）；期望运行态，只由 Start/Stop 修改，见「期望运行态（enabled）」 |
@@ -97,10 +97,10 @@
   - 前端以 `category == "strategy"` 作为策略条目的**唯一判据**，不按进程名前缀或字段嗅探。
 - **增量角色（`SET_PROCESS_CONFIG` / `REQUEST_PROCESS_CONTROL` 携带的 config）**：RFC 7386 语义，字段缺失=不修改。
   - 非策略条目可改 `args`/`env`/`restart`/`display_name`；出现任何策略专用字段 = 校验失败。
-  - 策略条目可改 `args`/`env`/`restart`/`md_source`/`work_dir`/`python`/`config_path`/`readme_path`/`logs_dir`；**不可改**（出现即校验失败）：`category`/`exe`/`kind`/`enabled`；`name`（策略 ID，作用域标识）不是可改字段；`display_name` 对策略条目拒绝。
+  - 策略条目可改 `args`/`env`/`restart`/`md_source`/`work_dir`/`python`/`config_path`/`readme_path`/`logs_dir`；**不可改**（出现即校验失败）：`category`/`exe`/`kind`（派生）/`enabled`；`name`（策略 ID，作用域标识）不是可改字段；`display_name` 对策略条目拒绝。
   - 策略条目的可选字段 `python`/`config_path`/`readme_path`/`logs_dir` 以空串赋值表示清除该字段（从条目移除，界面不再展示对应入口）；字段缺失仍为不修改。
 - **策略字段细则**：
-  - `exe`：入口绝对路径；`kind` 必须与扩展名一致（`.py` ↔ `python`，其余 ↔ `native`），不一致校验失败；入口不可热改，改入口须移除后重新注册。
+  - `exe`：入口绝对路径；**策略 ID 与 `kind` 均由它派生**（ID 规则见 `DZ_FRAME_REQUEST_STRATEGY_REGISTER`；`.py`（大小写不敏感）↔ `python`，其余 ↔ `native`）；入口与派生 ID/kind 不可热改，改入口须移除后重新注册。
   - `work_dir`：缺省为入口所在目录；`config_path`/`readme_path`/`logs_dir` 允许位于入口目录之外，相对路径相对 `work_dir` 解析；三者缺省时界面不展示对应入口（文件/日志读取不提供入口）。`logs_dir` 下仅 `*.log` 文件可作为日志读取；路径字段不得指向系统配置、系统配置目录或入口文件。
   - `md_source`：必须是已注册行情源名（登记与修改均校验）。
   - `python`：仅 `.py` 策略（`kind=python`）可出现。解释器解析顺序：显式 `python` → `DZTRADER_PYTHON` → `[master].python_executable` → PATH 探测 `python3`/`python`；显式值必须存在且可执行（否则登记/修改被拒）；未探测到解释器时允许登记，启动失败（`StartFailed`，`message` 含 `python interpreter not found`）。
@@ -347,10 +347,10 @@
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `request_id` | int | 是 | 正整数；由 dzweb 生成用于关联请求与结果；响应帧原样回带 |
-| `strategy` | object | 是 | 完整策略条目（字段见 ProcessConfig）：必填 `name`（策略 ID）、`exe`、`md_source`；`kind`/`work_dir`/`args`/`env`/`restart` 按缺省或既有默认补齐；可选 `python`/`config_path`/`readme_path`/`logs_dir`；不得含 `category`/`enabled`/`display_name`（`category` 与 `enabled=false` 由 master 在注册成功时写入） |
+| `strategy` | object | 是 | 完整策略条目（字段见 ProcessConfig）：必填 `exe`、`md_source`；`work_dir`/`args`/`env`/`restart` 按缺省或既有默认补齐；可选 `python`/`config_path`/`readme_path`/`logs_dir`；**不得含 `name`、`kind`**（策略 ID 与 kind 由 master 从 `exe` 派生）及 `category`/`enabled`/`display_name`（`category` 与 `enabled=false` 由 master 在注册成功时写入） |
 
 ```json
-{"request_id": 42, "strategy": {"name": "stg_demo", "exe": "/data/strategies/stg_demo", "kind": "native", "work_dir": "/data/strategies", "args": [], "env": {}, "restart": {"enabled": true, "max_attempts": 3, "backoff_sec": 5}, "md_source": "dzmd_ctp", "config_path": "/data/strategies/stg_demo/config.json", "readme_path": "/data/strategies/stg_demo/README.md", "logs_dir": "/data/strategies/stg_demo/logs"}}
+{"request_id": 42, "strategy": {"exe": "/data/strategies/stg_demo", "work_dir": "/data/strategies", "args": [], "env": {}, "restart": {"enabled": true, "max_attempts": 3, "backoff_sec": 5}, "md_source": "dzmd_ctp", "config_path": "/data/strategies/stg_demo/config.json", "readme_path": "/data/strategies/stg_demo/README.md", "logs_dir": "/data/strategies/stg_demo/logs"}}
 ```
 
 **时序**：前端提交触发 → 必回 `RTN_STRATEGY_REGISTER`（总则 §7 兜底适用）
@@ -358,14 +358,14 @@
 **约束**：
 
 - 只负责添加策略条目；启停与移除复用 `REQUEST_PROCESS_CONTROL`（`target` = 策略 ID）。注册成功不启动进程：新条目 `enabled=false`、状态 `Stopped`、`pid=0`
-- **策略 ID（`name`）**：非空、全局唯一、不含路径分隔符、≤63 字节、符合允许字符集；非法 → `invalid_strategy_id`；已存在同名策略 → `strategy_exists`（失败不改配置）
+- **策略 ID（`name`）派生规则**：取 `exe` basename 去掉末尾 `.exe`/`.py`（大小写不敏感；其它扩展名保留）；1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头/结尾与连续 `..`；原样保留大小写，全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一平台登记表；`stg.` 开头允许）。派生 ID 非法 → `invalid_strategy_id`；已存在忽略 ASCII 大小写同名策略 → `strategy_exists`（失败不改配置）。`kind` 由同一扩展名派生（`.py` 大小写不敏感 → python，其余 native）；`strategy` 中出现 `name` 或 `kind` 字段 → `invalid_strategy_entry`；`dztraderd.json` 加载时 `strategy` 条目出现 `name` / `kind` 即拒绝加载（不留兼容层）
 - **条目校验**（失败不改配置，回失败结果）：
-  - 必填项（`name`/`exe`/`md_source`）缺失、类型/取值非法、含 `category`/`enabled`/`display_name` → `invalid_strategy_entry`；`kind` 缺省按扩展名推断（`.py` → `python`，其余 `native`），`work_dir` 缺省为入口所在目录，`args`/`env`/`restart` 按既有默认补齐
-  - `exe` 不存在或不可执行，或 `kind` 与扩展名不一致 → `entry_not_executable`
+  - 必填项（`exe`/`md_source`）缺失、类型/取值非法、含 `name`/`kind`/`category`/`enabled`/`display_name` → `invalid_strategy_entry`；`kind` 由扩展名派生（`.py` 大小写不敏感 → `python`，其余 `native`），`work_dir` 缺省为入口所在目录，`args`/`env`/`restart` 按既有默认补齐
+  - `exe` 不存在或不可执行 → `entry_not_executable`
   - `md_source` 未注册为行情源 → `md_source_not_registered`
   - 显式 `python` 仅 `.py` 策略允许给出；不存在或不可执行 → `python_not_executable`；未探测到解释器时允许登记（启动失败报 `python interpreter not found`，见 ProcessConfig）
   - `config_path`/`readme_path`/`logs_dir` 非法（含指向系统配置、系统配置目录或入口文件）→ `invalid_strategy_entry`
-- **成功**：单写者原子写入 `dztraderd.json`（`strategy` 数组条目，`category="strategy"`、`enabled=false`）、注册 registry 与 process config store、推 `RTN_PROCESS_CONFIG` 全量，再推一条 `RTN_PROCESS_STATUS`（`Stopped`、`pid=0`、无 `event`），然后回 `RTN_STRATEGY_REGISTER` 成功结果；帧顺序固定为配置帧 → 状态帧 → 结果帧
+- **成功**：单写者原子写入 `dztraderd.json`（`strategy` 数组条目，`category="strategy"`、`enabled=false`，**不写 `name`/`kind`**；加载时从 `exe` 派生）、注册 registry 与 process config store、推 `RTN_PROCESS_CONFIG` 全量，再推一条 `RTN_PROCESS_STATUS`（`Stopped`、`pid=0`、无 `event`），然后回 `RTN_STRATEGY_REGISTER` 成功结果；帧顺序固定为配置帧 → 状态帧 → 结果帧
 - **失败**：不写配置、不注册 registry/process config store、不推配置/状态帧，只回失败结果；持久化失败 → `config_persist_failed`（同样不改配置）
 
 ---
