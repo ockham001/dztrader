@@ -20,7 +20,7 @@
  * I/O 单页上限受帧头开销与页大小约束，高于它的 `UI_INPUT` 帧会被 shm Writer 拒绝，因此
  * 控制台输入必须在写帧前按本头上限预检。两者同为 1 MiB 是巧合，不要合并。
  *
- * 跨平台：纯标准库 + `dztrader/struct.h`（帧头布局），无平台分支。
+ * 跨平台：纯标准库 + `dztrader/io/ext_inst_frame.h`（帧头布局与开销单源），无平台分支。
  */
 #ifndef DZTRADER_IO_STRATEGY_IO_LIMIT_H_
 #define DZTRADER_IO_STRATEGY_IO_LIMIT_H_
@@ -28,7 +28,7 @@
 #include <algorithm>
 #include <cstdint>
 
-#include <dztrader/struct.h>
+#include <dztrader/io/ext_inst_frame.h>
 
 namespace dztrader::io {
 
@@ -36,8 +36,7 @@ namespace dztrader::io {
 inline constexpr uint64_t kStrategyIoPayloadHardCap = 1024 * 1024;
 
 /// 帧头开销：`DzFrameHeader`(8) + `DzExtInstFrameHeader`(72) = 80
-inline constexpr uint64_t kStrategyIoFrameOverhead =
-    sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+inline constexpr uint64_t kStrategyIoFrameOverhead = kExtInstFrameOverhead;
 
 /**
  * @brief 给定页大小时策略 I/O 变长帧（`UI_INPUT` / `OUTPUT_UI`）的最大可写 payload 字节数

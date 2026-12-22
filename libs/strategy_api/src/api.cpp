@@ -22,6 +22,7 @@
 #include <dztrader/core/last_error.h>
 #include <dztrader/core/random.h>
 #include <dztrader/date_time/date_time.h>
+#include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/core/core_struct.h>
@@ -763,43 +764,37 @@ const void* pop_own_replay_frame(DzContext* ctx) {
 /// NOTIFY_MD_STARTED 自动补订阅 (定义见 write_subscribe_req 之后)
 void on_md_started_internal(DzContext* ctx, const std::byte* frame);
 
-/// 有界 C 字符串长度: 最多扫 max 字节, 未找到 NUL 返回 max
-std::size_t bounded_cstr_len(const char* s, std::size_t max) noexcept {
-    std::size_t len = 0;
-    while (len < max && s[len] != '\0') {
-        ++len;
-    }
-    return len;
-}
-
 /// 变长 ext_inst 帧防御: 校验帧长可容纳 ext 头、data_size 不越帧尾、instance_id 有终止符。
+/// 边界/instance_id 判定复用公开头 dztrader/io/ext_inst_frame.h（与 master / dzweb /
+/// 策略引擎同一实现）；本函数只保留 SDK 侧诊断文案与布尔返回语义。
 /// 返回 false 表示坏帧 (已诊断), 调用方直接丢弃。
 bool valid_ext_inst_frame(const std::byte* frame, const char* what) noexcept {
-    constexpr std::size_t kMinSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    const auto check = io::check_ext_inst_frame(frame, false);
     const shm::FrameView view(frame);
-    if (view.frame_size() < kMinSize) {
-        std::cerr << std::format("frame dropped | reason=frame_too_short frame={} frame_size={}",
-                                 what, view.frame_size())
-                  << '\n';
-        return false;
-    }
-    const auto& ext = view.ext_inst_header();
-    const std::size_t max_data_size = static_cast<std::size_t>(view.frame_size()) - kMinSize;
-    if (ext.data_size > max_data_size) {
-        std::cerr << std::format(
-                         "frame dropped | reason=payload_out_of_frame frame={} frame_size={} "
-                         "data_size={}",
-                         what, view.frame_size(), ext.data_size)
-                  << '\n';
-        return false;
-    }
-    if (bounded_cstr_len(ext.instance_id, sizeof(DzInstanceId)) == sizeof(DzInstanceId)) {
-        std::cerr << std::format(
-                         "frame dropped | reason=instance_id_not_terminated frame={} "
-                         "frame_size={}",
-                         what, view.frame_size())
-                  << '\n';
-        return false;
+    switch (check.status) {
+        case io::ExtInstFrameStatus::FrameTooShort:
+            std::cerr << std::format(
+                             "frame dropped | reason=frame_too_short frame={} frame_size={}", what,
+                             view.frame_size())
+                      << '\n';
+            return false;
+        case io::ExtInstFrameStatus::PayloadOutOfFrame:
+            std::cerr << std::format(
+                             "frame dropped | reason=payload_out_of_frame frame={} frame_size={} "
+                             "data_size={}",
+                             what, view.frame_size(), check.data_size)
+                      << '\n';
+            return false;
+        case io::ExtInstFrameStatus::InstanceIdNotTerminated:
+            std::cerr << std::format(
+                             "frame dropped | reason=instance_id_not_terminated frame={} "
+                             "frame_size={}",
+                             what, view.frame_size())
+                      << '\n';
+            return false;
+        case io::ExtInstFrameStatus::InstanceIdEmpty:
+        case io::ExtInstFrameStatus::Ok:
+            break;  // require_non_empty_instance_id=false：空 instance_id 不判坏帧
     }
     return true;
 }

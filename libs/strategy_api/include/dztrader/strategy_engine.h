@@ -66,6 +66,7 @@
 #include <dztrader/api.h>
 #include <dztrader/data_type.h>
 #include <dztrader/error.h>
+#include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/strategy_base.h>
 #include <dztrader/struct.h>
 
@@ -183,15 +184,6 @@ bool payload_size_matches(const std::byte* frame) noexcept {
 
 /* ── 防御与诊断辅助 ── */
 
-/// 有界 C 字符串长度: 最多扫 max 字节, 未找到 NUL 返回 max (调用方按"无终止符"处理)
-inline size_t bounded_strlen(const char* s, size_t max) noexcept {
-    size_t len = 0;
-    while (len < max && s[len] != '\0') {
-        ++len;
-    }
-    return len;
-}
-
 /// 已知帧 payload 尺寸不符诊断: 写端布局偏离 = 版本/布局错配, 必须可观测。
 /// 进程内只报一次: tick 频率下逐帧诊断会刷屏并拖慢事件循环 (布局错配也不会中途自愈)。
 inline void diag_payload_size_mismatch(const std::byte* frame,
@@ -302,42 +294,42 @@ void dispatch_struct_event(StrategyT& strategy,
 }
 
 /// 变长 UI_INPUT 帧分发: 边界校验 (帧长/data_size/instance_id 终止符) + 异常边界。
-/// 注意: SDK 分发层 (api.cpp valid_ext_inst_frame) 已先做同样校验并丢弃坏帧,
-/// 这里是引擎侧的 defense-in-depth (两层独立实现, 用户已确认该设计);
-/// 因此公开路径下本函数的诊断分支不可达, 但直接调用 handle_event 时仍需自保。
+/// 校验口径统一由公开头 dztrader/io/ext_inst_frame.h 提供；SDK 分发层
+/// (api.cpp valid_ext_inst_frame) 已先调用并丢弃坏帧，这里是引擎侧的 defense-in-depth
+/// (两层各自执行校验，共享同一判定实现)；公开路径下本函数的诊断分支不可达，
+/// 但直接调用 handle_event 时仍需自保。
 template <typename StrategyT>
 void dispatch_ui_input(StrategyT& strategy, const std::byte* frame) noexcept {
-    constexpr size_t kMinSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
-    const DzFrameHeader& hdr = frame_header(frame);
-    if (hdr.frame_size < kMinSize) [[unlikely]] {
-        std::cerr << std::format("ui input frame dropped | reason=frame_too_short frame_size={}",
-                                 hdr.frame_size)
-                  << '\n';
-        return;
+    const auto check = io::check_ext_inst_frame(frame, false);
+    const uint32_t frame_size = frame_header(frame).frame_size;
+    switch (check.status) {
+        case io::ExtInstFrameStatus::FrameTooShort:
+            std::cerr << std::format(
+                             "ui input frame dropped | reason=frame_too_short frame_size={}",
+                             frame_size)
+                      << '\n';
+            return;
+        case io::ExtInstFrameStatus::PayloadOutOfFrame:
+            std::cerr << std::format(
+                             "ui input frame dropped | reason=payload_out_of_frame frame_size={} "
+                             "data_size={}",
+                             frame_size, check.data_size)
+                      << '\n';
+            return;
+        case io::ExtInstFrameStatus::InstanceIdNotTerminated:
+            std::cerr << std::format(
+                             "ui input frame dropped | reason=instance_id_not_terminated "
+                             "frame_size={}",
+                             frame_size)
+                      << '\n';
+            return;
+        case io::ExtInstFrameStatus::InstanceIdEmpty:
+        case io::ExtInstFrameStatus::Ok:
+            break;  // require_non_empty_instance_id=false：InstanceIdEmpty 不可能出现
     }
-    const auto& ext =
-        *std::launder(reinterpret_cast<const DzExtInstFrameHeader*>(frame + sizeof(DzFrameHeader)));
-    const size_t max_data_size = static_cast<size_t>(hdr.frame_size) - kMinSize;
-    if (ext.data_size > max_data_size) [[unlikely]] {
-        std::cerr << std::format(
-                         "ui input frame dropped | reason=payload_out_of_frame frame_size={} "
-                         "data_size={}",
-                         hdr.frame_size, ext.data_size)
-                  << '\n';
-        return;
-    }
-    const size_t instance_id_len = bounded_strlen(ext.instance_id, sizeof(DzInstanceId));
-    if (instance_id_len == sizeof(DzInstanceId)) [[unlikely]] {
-        std::cerr << std::format(
-                         "ui input frame dropped | reason=instance_id_not_terminated "
-                         "frame_size={}",
-                         hdr.frame_size)
-                  << '\n';
-        return;
-    }
-    const auto* data = reinterpret_cast<const char*>(frame + kMinSize);
+    const auto* data = reinterpret_cast<const char*>(check.payload);
     try {
-        strategy.on_ui_input(std::string_view(data, ext.data_size));
+        strategy.on_ui_input(std::string_view(data, check.data_size));
     } catch (const std::exception& e) {
         report_callback_error(strategy, "on_ui_input", e);
     } catch (...) {

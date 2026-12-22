@@ -54,6 +54,7 @@
 #include <dztrader/date_time/time.h>
 #include <dztrader/error.h>
 #include <dztrader/io/atomic_file.h>
+#include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/io/strategy_io_limit.h>
 #include <dztrader/json.h>
 #include <dztrader/series.h>
