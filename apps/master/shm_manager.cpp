@@ -558,9 +558,11 @@ void ShmManager::persist_process_config(const std::string& name, const nlohmann:
         write_webui_section(config_path_, args, restart, display_name);
     } else if (category == Category::Strategy) {
         // 策略条目持久化到 strategy section (数组): 以 full 全量字段为基础
-        // (含 exe/kind/work_dir/md_source/enabled/可选路径); 策略永不写 display_name
+        // (含 exe/kind/work_dir/md_source/enabled/可选路径); name/kind 由 exe 派生不落盘,
+        // 策略永不写 display_name
         nlohmann::json strategy_entry = full;
-        strategy_entry["name"] = name;
+        strategy_entry.erase("name");
+        strategy_entry.erase("kind");
         strategy_entry.erase("display_name");
         write_strategy_section(config_path_, strategy_entry);
     } else {

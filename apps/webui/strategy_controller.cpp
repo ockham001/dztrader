@@ -83,8 +83,14 @@ nlohmann::json strategy_item_json(const std::string& name,
     nlohmann::json item = nlohmann::json::object();
     item["category"] = "strategy";
     item["name"] = name;
-    item["exe"] = strategy_json_string(config, "exe");
-    item["kind"] = strategy_json_string(config, "kind");
+    const std::string exe = strategy_json_string(config, "exe");
+    item["exe"] = exe;
+    // kind 为派生值（契约 rest §2.14）：优先取镜像配置，缺失/非字符串/空时由 exe 兜底派生。
+    std::string kind = strategy_json_string(config, "kind");
+    if (kind.empty()) {
+        kind = platform::infer_strategy_kind(exe);
+    }
+    item["kind"] = kind;
     item["md_source"] = strategy_json_string(config, "md_source");
     item["work_dir"] = strategy_json_string(config, "work_dir");
 
@@ -259,9 +265,19 @@ void StrategyCtrl::create(const drogon::HttpRequestPtr& req,
         callback(error_with_code(drogon::k400BadRequest, strategy_error_message(code), code));
         return;
     }
-    if (process_mirror_ && process_mirror_->get_process_config(validation.name).has_value()) {
-        callback(error_with_code(drogon::k409Conflict, "strategy exists", "strategy_exists"));
-        return;
+    // 重名预检按 ASCII 小写比较（策略 ID 与进程实例共用键空间），对镜像全量条目的 key 查重。
+    if (process_mirror_) {
+        const std::string lookup = platform::strategy_id_lookup_key(validation.name);
+        if (const auto configs = process_mirror_->get_all_process_configs();
+            configs.has_value() && configs->is_object()) {
+            for (auto it = configs->begin(); it != configs->end(); ++it) {
+                if (platform::strategy_id_lookup_key(it.key()) == lookup) {
+                    callback(error_with_code(drogon::k409Conflict, "strategy exists",
+                                             "strategy_exists"));
+                    return;
+                }
+            }
+        }
     }
     if (!shm_writer_ || !shm_writer_->is_ready()) {
         SPDLOG_WARN("strategy register rejected | reason=writer_not_ready name={}",

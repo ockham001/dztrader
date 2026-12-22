@@ -19,6 +19,7 @@
 #include <drogon/HttpResponse.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/platform/process.h>
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
@@ -367,13 +368,46 @@ TEST_F(TdAccountControllerTest, CreateRejectsNonAsciiAccountId) {
 
 TEST_F(TdAccountControllerTest, CreateRejectsAccountIdEqualToProcessName) {
     // AC4：账户级帧的 instance_id 就是 account_id，与进程级共用镜像键空间（general §5）。
+    // 保留进程名判定来自平台唯一登记表且按 ASCII 大小写不敏感（共享 predicate）。
     prime_gateway("dztd_ctp");
     prime_gateway("dzmd_ctp");
     prime_gateway("dzweb");  // dzweb 也是进程配置条目（master 拉起）
-    for (const char* process : {"dztd_ctp", "dzmd_ctp", "dzweb", "dztraderd"}) {
+    for (const char* process : {"dztd_ctp", "dzmd_ctp", "dzweb", "dztraderd", "DZWEB", "DzSysMon",
+                                "DZTRADERD", "DZTD_CTP"}) {
         auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", process)));
         expect_error(resp, drogon::k400BadRequest, "invalid_account_id");
     }
+}
+
+TEST_F(TdAccountControllerTest, CreateRejectsEveryReservedProcessNameEntryCaseInsensitively) {
+    // 遍历保留名登记表：每个条目（精确名 + 前缀 + 后缀）及其大写变体都被账户 ID 预检拒绝；
+    // 新增表项自动被覆盖。`stg.` 不在保留名表内（策略 ID 允许），仍由账户字符集拒绝。
+    prime_gateway("dztd_ctp");
+    bool saw_entry = false;
+    for (const auto& entry : dztrader::platform::kReservedProcessNames) {
+        saw_entry = true;
+        const std::string base(entry.name);
+        std::vector<std::string> names{base};
+        if (entry.match == dztrader::platform::ReservedNameMatch::Prefix) {
+            names.push_back(base + "future");
+        }
+        for (const std::string& name : names) {
+            std::string upper = name;
+            for (char& c : upper) {
+                if (c >= 'a' && c <= 'z') {
+                    c = static_cast<char>(c - 'a' + 'A');
+                }
+            }
+            for (const std::string& candidate : {name, upper}) {
+                auto resp =
+                    invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", candidate)));
+                EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << candidate;
+                EXPECT_EQ(parse_body(resp).at("code").get<std::string>(), "invalid_account_id")
+                    << candidate;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_entry);
 }
 
 TEST_F(TdAccountControllerTest, CreateRejectsAccountIdInReservedProcessNamespace) {
@@ -382,7 +416,8 @@ TEST_F(TdAccountControllerTest, CreateRejectsAccountIdInReservedProcessNamespace
     // `stg_` 前缀预留已移除（#1005）：策略判据是 process_config 的 category=="strategy"，
     // 已注册策略名由镜像命中，不再按名字前缀判定。
     prime_gateway("dztd_ctp");
-    for (const char* reserved : {"dztd_xtp", "dzmd_future", "stg.demo"}) {
+    for (const char* reserved :
+         {"dztd_xtp", "dzmd_future", "stg.demo", "DZTD_XTP", "Dzmd_Future"}) {
         auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", reserved)));
         expect_error(resp, drogon::k400BadRequest, "invalid_account_id");
     }

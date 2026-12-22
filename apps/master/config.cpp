@@ -5,6 +5,8 @@
 #include <dztrader/core/json_section.h>
 #include <dztrader/error.h>
 #include <dztrader/io/atomic_file.h>
+#include <dztrader/platform/strategy_identity.h>
+#include <dztrader/platform/strategy_register.h>
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
 
@@ -14,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace dztrader::master {
 
@@ -103,27 +106,38 @@ ProcessEntry parse_gateway_entry(const std::string& name, Category cat, const nl
 /// 解析并校验策略的 md_source 字段 (契约: 必填非空, 长度 ≤63, 不含 / \ 控制字符;
 /// 允许指向当前不存在的 md 源)。校验失败抛 std::runtime_error (配置错误)。
 /// 格式规则唯一真相源为 platform::validate_md_source_string（与 SET/全量校验共用）。
-std::string parse_strategy_md_source(const nlohmann::json& val) {
-    const std::string name = val.value("name", "?");
+std::string parse_strategy_md_source(const nlohmann::json& val, std::string_view label) {
     if (!val.contains("md_source") || !val["md_source"].is_string()) {
-        throw std::runtime_error(
-            std::format("strategy md_source is required and must be a string | strategy={}", name));
+        throw std::runtime_error(std::format(
+            "strategy md_source is required and must be a string | strategy={}", label));
     }
     const std::string md_source = val["md_source"].get<std::string>();
     if (auto err = platform::validate_md_source_string(md_source)) {
-        throw std::runtime_error(std::format("strategy {} | strategy={}", *err, name));
+        throw std::runtime_error(std::format("strategy {} | strategy={}", *err, label));
     }
     return md_source;
 }
 
 /// 解析 strategy section 单个条目（v1 新 schema，契约 process）。
-/// 只做 schema/kind/格式校验；exe 存在且可执行、md_source 已注册、显式 python 存在且
+/// 策略 ID 与 kind 由 exe 派生；旧配置出现 name/kind 即拒绝加载（无兼容层）。
+/// 只做 schema/派生/格式校验；exe 存在且可执行、md_source 已注册、显式 python 存在且
 /// 可执行属登记/修改路径的业务校验（#1006）。
 ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
+    if (val.contains("name")) {
+        throw std::runtime_error("strategy entry must not contain name, derived from exe");
+    }
+    if (val.contains("kind")) {
+        throw std::runtime_error("strategy entry must not contain kind, derived from exe");
+    }
     ProcessEntry entry;
-    entry.name = val.at("name").get<std::string>();
     entry.category = Category::Strategy;
     entry.exe = resolve_exe(val.at("exe").get<std::string>());
+    entry.name = platform::derive_strategy_id_from_exe(entry.exe.string());
+    if (auto err = platform::validate_strategy_id(entry.name)) {
+        throw std::runtime_error(
+            std::format("invalid strategy id | strategy={} error=\"{}\"", entry.name, *err));
+    }
+    entry.kind = platform::infer_strategy_kind(entry.exe.string());
     if (val.contains("category")) {
         if (!val["category"].is_string() || val["category"].get<std::string>() != "strategy") {
             throw std::runtime_error(
@@ -133,24 +147,6 @@ ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
     if (val.contains("display_name")) {
         throw std::runtime_error(std::format(
             "display_name is not allowed for strategy entries | strategy={}", entry.name));
-    }
-    if (val.contains("kind")) {
-        if (!val["kind"].is_string()) {
-            throw std::runtime_error(
-                std::format("strategy kind must be a string | strategy={}", entry.name));
-        }
-        const std::string kind = val["kind"].get<std::string>();
-        if (kind != "native" && kind != "python") {
-            throw std::runtime_error(
-                std::format("invalid strategy kind | strategy={}", entry.name));
-        }
-        if (!platform::strategy_kind_matches_exe(entry.exe.string(), kind)) {
-            throw std::runtime_error(std::format(
-                "strategy kind does not match exe extension | strategy={}", entry.name));
-        }
-        entry.kind = kind;
-    } else {
-        entry.kind = platform::infer_strategy_kind(entry.exe.string());
     }
     std::filesystem::path work_dir;
     if (val.contains("work_dir")) {
@@ -170,7 +166,7 @@ ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
     entry.args = parse_args(val);
     entry.env = parse_env(val);
     entry.restart = parse_restart(val, Category::Strategy);
-    entry.md_source = parse_strategy_md_source(val);
+    entry.md_source = parse_strategy_md_source(val, entry.name);
     if (val.contains("enabled")) {
         if (!val["enabled"].is_boolean()) {
             throw std::runtime_error(
@@ -347,8 +343,14 @@ Config parse_master_json(const std::filesystem::path& config_path) {
 
     // strategy section (数组)
     if (data.contains("strategy") && data["strategy"].is_array()) {
+        std::unordered_set<std::string> strategy_lookup_keys;
         for (const auto& val : data["strategy"]) {
-            cfg.entries.push_back(parse_strategy_entry(val));
+            ProcessEntry entry = parse_strategy_entry(val);
+            if (!strategy_lookup_keys.insert(platform::strategy_id_lookup_key(entry.name)).second) {
+                throw std::runtime_error(std::format(
+                    "duplicate strategy id (case-insensitive) | strategy={}", entry.name));
+            }
+            cfg.entries.push_back(std::move(entry));
         }
     }
 
@@ -585,11 +587,12 @@ void remove_webui_section(const std::filesystem::path& config_path) {
 
 void write_strategy_section(const std::filesystem::path& config_path,
                             const nlohmann::json& strategy_entry) {
-    // strategy section 为数组, 按 name 匹配替换; 不存在则追加。
+    // strategy section 为数组, 按 exe 派生的策略 ID（ASCII 大小写不敏感）匹配替换;
+    // 不存在则追加。条目落盘不写 name/kind（加载时从 exe 派生）。
     // 以新条目覆盖已知策略字段；新条目未携带的可选字段（python/config_path/readme_path/
     // logs_dir）从旧条目清除（SET 空串=清除的落盘语义，避免重启后旧值复活），并清除
-    // 策略永不写/已废弃的 display_name/start_dir；旧条目中其余未声明字段保留。
-    // 生产调用方（persist_process_config）传全量策略条目；部分字段更新仅作兼容。
+    // 策略永不写/已废弃/派生字段 display_name/start_dir/name/kind；旧条目中其余未声明
+    // 字段保留。生产调用方（persist_process_config）传全量策略条目；部分字段更新仅作兼容。
     nlohmann::json strategy_arr = nlohmann::json::array();
     if (std::filesystem::exists(config_path)) {
         std::ifstream ifs(config_path);
@@ -606,41 +609,61 @@ void write_strategy_section(const std::filesystem::path& config_path,
         }
     }
 
-    const std::string name = strategy_entry.value("name", "");
+    if (!strategy_entry.is_object() || !strategy_entry.contains("exe") ||
+        !strategy_entry["exe"].is_string()) {
+        throw std::runtime_error("strategy entry requires exe to derive id");
+    }
+    const std::string derived_id =
+        platform::derive_strategy_id_from_exe(strategy_entry["exe"].get<std::string>());
+    if (auto err = platform::validate_strategy_id(derived_id)) {
+        throw std::runtime_error(
+            std::format("invalid strategy id | strategy={} error=\"{}\"", derived_id, *err));
+    }
+    const std::string lookup_key = platform::strategy_id_lookup_key(derived_id);
+    nlohmann::json incoming = strategy_entry;
+    for (const char* field : {"name", "kind", "display_name", "start_dir"}) {
+        incoming.erase(field);
+    }
     constexpr const char* kOptionalFields[] = {"python", "config_path", "readme_path", "logs_dir"};
     bool replaced = false;
     for (auto& item : strategy_arr) {
-        if (item.value("name", "") == name) {
-            // merged = 旧条目 + 新条目覆盖; 保留旧条目中本次未提供的必填字段
-            nlohmann::json merged = item;
-            for (auto it = strategy_entry.begin(); it != strategy_entry.end(); ++it) {
-                merged[it.key()] = it.value();
-            }
-            // 策略条目永不写 display_name（策略只有策略 ID，契约 process）
-            merged.erase("display_name");
-            merged.erase("start_dir");  // v1 schema 无 start_dir（由 work_dir 承载）
-            for (const char* field : kOptionalFields) {
-                if (!strategy_entry.contains(field)) {
-                    merged.erase(field);  // 全量条目缺省即清除（SET 空串=清除）
-                }
-            }
-            item = std::move(merged);
-            replaced = true;
-            break;
+        if (!item.is_object() || !item.contains("exe") || !item["exe"].is_string()) {
+            continue;
         }
+        const std::string item_id =
+            platform::derive_strategy_id_from_exe(item["exe"].get<std::string>());
+        if (item_id.empty() || platform::strategy_id_lookup_key(item_id) != lookup_key) {
+            continue;
+        }
+        // merged = 旧条目 + 新条目覆盖; 保留旧条目中本次未提供的必填字段
+        nlohmann::json merged = item;
+        for (auto it = incoming.begin(); it != incoming.end(); ++it) {
+            merged[it.key()] = it.value();
+        }
+        // 策略条目不写 display_name/name/kind/start_dir（派生或已废弃，契约 process）
+        merged.erase("display_name");
+        merged.erase("name");
+        merged.erase("kind");
+        merged.erase("start_dir");  // v1 schema 无 start_dir（由 work_dir 承载）
+        for (const char* field : kOptionalFields) {
+            if (!incoming.contains(field)) {
+                merged.erase(field);  // 全量条目缺省即清除（SET 空串=清除）
+            }
+        }
+        item = std::move(merged);
+        replaced = true;
+        break;
     }
     if (!replaced) {
-        nlohmann::json entry = strategy_entry;
-        entry.erase("display_name");
-        entry.erase("start_dir");
-        strategy_arr.push_back(std::move(entry));
+        strategy_arr.push_back(std::move(incoming));
     }
 
     dztrader::core::save_json_section<nlohmann::json>(config_path, "strategy", strategy_arr);
 }
 
 void remove_strategy_section(const std::filesystem::path& config_path, const std::string& name) {
-    // load-modify-save: 读 strategy 数组 -> 移除匹配条目 -> 原子写回
+    // load-modify-save: 读 strategy 数组 -> 按条目 exe 派生 ID（ASCII 大小写不敏感）
+    // 移除匹配条目 -> 原子写回；不按 name 字段匹配。
     if (!std::filesystem::exists(config_path)) return;
     nlohmann::json strategy_arr = nlohmann::json::array();
     {
@@ -662,8 +685,13 @@ void remove_strategy_section(const std::filesystem::path& config_path, const std
 
     bool removed = false;
     nlohmann::json result = nlohmann::json::array();
+    const std::string lookup_key = platform::strategy_id_lookup_key(name);
     for (auto& item : strategy_arr) {
-        if (item.value("name", "") == name) {
+        std::string item_id;
+        if (item.is_object() && item.contains("exe") && item["exe"].is_string()) {
+            item_id = platform::derive_strategy_id_from_exe(item["exe"].get<std::string>());
+        }
+        if (!item_id.empty() && platform::strategy_id_lookup_key(item_id) == lookup_key) {
             removed = true;
             continue;
         }

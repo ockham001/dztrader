@@ -69,7 +69,7 @@ TEST_F(ProcessRegistryTest, StrategyFromConfig) {
     write_json(R"({
         "master": {},
         "strategy": [
-            {"name": "test_strat", "exe": "/path/to/strat", "md_source": "dzmd_ctp"}
+            {"exe": "/path/to/test_strat", "md_source": "dzmd_ctp"}
         ]
     })");
 
@@ -168,7 +168,7 @@ TEST_F(ProcessRegistryTest, UpdateEntryAppliesFullConfig) {
         "master": {},
         "md": {"dzmd_ctp": {"args": [], "display_name": "旧名"}},
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha.py", "md_source": "dzmd_ctp"}
+            {"exe": "/path/to/alpha.py", "md_source": "dzmd_ctp"}
         ]
     })");
     ProcessRegistry registry;

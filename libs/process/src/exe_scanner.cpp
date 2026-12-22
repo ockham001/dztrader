@@ -1,4 +1,5 @@
 #include <dztrader/process/exe_scanner.h>
+#include <dztrader/process/reserved_process_names.h>
 #include <dztrader/core/encoding.h>
 
 #include <spdlog/spdlog.h>
@@ -37,38 +38,17 @@ bool is_executable(const std::filesystem::path& p) {
 #endif
 }
 
-/// 解析可执行文件名, 识别进程类别
+/// 解析可执行文件名, 识别进程类别：分类规则与保留名表统一在
+/// `reserved_process_names.h`（唯一登记表），本处只负责剥离可执行扩展名。
 /// "dzmd_ctp" -> ("dzmd_ctp", GatewayMd)
 /// "dztd_ctp" -> ("dztd_ctp", GatewayTd)
 /// "dzweb"    -> ("dzweb",    WebUI)
 /// "dzsysmon" -> ("dzsysmon", Internal)
-/// 退化检查: dzmd_/dztd_ 后必须非空 (stem.size() > 5)
-/// 内部进程只做精确匹配, 不引入 dz* 通配 (避免误认测试辅助可执行文件)
+/// 退化检查 / 精确匹配 / 大小写敏感语义见 classify_reserved_process_stem。
 bool parse_gateway_binary(const std::string& filename, std::string& name, ProcessKind& kind) {
     // Windows 上剥离扩展名
-    std::string stem = std::filesystem::path(filename).stem().string();
-
-    if (stem.size() > 5 && stem.starts_with("dzmd_")) {
-        name = stem;
-        kind = ProcessKind::GatewayMd;
-        return true;
-    }
-    if (stem.size() > 5 && stem.starts_with("dztd_")) {
-        name = stem;
-        kind = ProcessKind::GatewayTd;
-        return true;
-    }
-    if (stem == "dzweb") {
-        name = stem;
-        kind = ProcessKind::WebUI;
-        return true;
-    }
-    if (stem == "dzsysmon") {
-        name = stem;
-        kind = ProcessKind::Internal;
-        return true;
-    }
-    return false;
+    const std::string stem = std::filesystem::path(filename).stem().string();
+    return classify_reserved_process_stem(stem, name, kind);
 }
 
 }  // namespace

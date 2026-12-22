@@ -31,7 +31,7 @@ find_package(SQLite3 REQUIRED)
 find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
 target_include_directories(dzplatform_headers PUBLIC ${SQLITE3_INCLUDE_DIR})
 target_link_libraries(dzplatform_headers PUBLIC
-    dzcore dzlog dzshm
+    dzcore dzlog dzshm dzprocess
     strategy_api_headers
     nlohmann_json::nlohmann_json magic_enum::magic_enum
     spdlog::spdlog

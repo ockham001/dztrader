@@ -208,18 +208,23 @@ TEST_F(ConfigTest, ParseMasterJsonWrongFieldTypeThrows) {
     EXPECT_THROW(parse_master_json(config_path_), nlohmann::json::type_error);
 }
 
-TEST_F(ConfigTest, ParseStrategyMissingNameThrows) {
+// 缺 exe 抛 json::out_of_range；策略 ID 由 exe 派生，配置条目不再写 name
+TEST_F(ConfigTest, ParseStrategyMissingExeThrows) {
     write_json(R"({
-        "strategy": [{"exe": "/path/to/alpha", "md_source": "dzmd_ctp"}]
+        "strategy": [{"md_source": "dzmd_ctp"}]
     })");
     EXPECT_THROW(parse_master_json(config_path_), nlohmann::json::out_of_range);
 }
 
-TEST_F(ConfigTest, ParseStrategyMissingExeThrows) {
+// 无 name 字段的 strategy 条目正常加载（ID/kind 由 exe 派生）
+TEST_F(ConfigTest, ParseStrategyDerivesIdentityFromExe) {
     write_json(R"({
-        "strategy": [{"name": "alpha", "md_source": "dzmd_ctp"}]
+        "strategy": [{"exe": "/path/to/Alpha.PY", "md_source": "dzmd_ctp"}]
     })");
-    EXPECT_THROW(parse_master_json(config_path_), nlohmann::json::out_of_range);
+    auto cfg = parse_master_json(config_path_);
+    ASSERT_EQ(cfg.entries.size(), 1u);
+    EXPECT_EQ(cfg.entries[0].name, "Alpha");
+    EXPECT_EQ(cfg.entries[0].kind, "python");
 }
 
 // ---- F1: remove_gateway_section 删除指定网关段 ----
@@ -432,10 +437,9 @@ TEST_F(ConfigTest, WriteSectionsPreserveOtherTopLevelSections) {
     const platform::RestartPolicy policy{.enabled = true, .max_attempts = 5, .backoff_sec = 5};
     write_gateway_section(config_path_, Category::GatewayMd, "dzmd_ctp2", {"--arg"}, policy);
     write_webui_section(config_path_, {"--name", "dzweb"}, policy);
-    write_strategy_section(config_path_, {{"name", "alpha"},
-                                          {"exe", "/path/to/alpha"},
-                                          {"md_source", "dzmd_ctp"},
-                                          {"args", nlohmann::json::array()}});
+    write_strategy_section(
+        config_path_,
+        {{"exe", "/path/to/alpha"}, {"md_source", "dzmd_ctp"}, {"args", nlohmann::json::array()}});
 
     const auto data = read_json();
     EXPECT_EQ(data["log"]["level"], "debug");
@@ -559,13 +563,11 @@ TEST_F(ConfigTest, ParseStrategyEntries) {
     const auto absolute_exe = dztrader::test::unique_temp_dir("dz_config_abs") / "my_strategy";
     const nlohmann::json config = {
         {"master", nlohmann::json::object()},
-        {"strategy", nlohmann::json::array({{{"name", "my_strategy"},
-                                             {"exe", absolute_exe.string()},
-                                             {"md_source", "dzmd_ctp"},
-                                             {"args", {"--config", "strategy.toml"}}},
-                                            {{"name", "relative_strategy"},
-                                             {"exe", "strategies/rel_strategy"},
-                                             {"md_source", "dzmd_ctp"}}})}};
+        {"strategy",
+         nlohmann::json::array({{{"exe", absolute_exe.string()},
+                                 {"md_source", "dzmd_ctp"},
+                                 {"args", {"--config", "strategy.toml"}}},
+                                {{"exe", "strategies/rel_strategy"}, {"md_source", "dzmd_ctp"}}})}};
     write_json(config.dump());
     const ScopedEnvOverride home_override("DZTRADER_HOME", tmp_dir_.string());
     auto cfg = parse_master_json(config_path_);
@@ -583,7 +585,7 @@ TEST_F(ConfigTest, ParseStrategyEntries) {
 
     // 相对 exe: 拼 DZTRADER_HOME; start_dir 默认取解析后 exe 的父目录
     const auto& rel = cfg.entries[1];
-    EXPECT_EQ(rel.name, "relative_strategy");
+    EXPECT_EQ(rel.name, "rel_strategy");
     EXPECT_EQ(rel.exe, tmp_dir_ / "strategies" / "rel_strategy");
     EXPECT_EQ(rel.start_dir, tmp_dir_ / "strategies");
 }
@@ -595,10 +597,8 @@ TEST_F(ConfigTest, ParseStrategyExplicitFields) {
     const nlohmann::json config = {
         {"strategy",
          nlohmann::json::array(
-             {{{"name", "alpha"},
-               {"category", "strategy"},
+             {{{"category", "strategy"},
                {"exe", exe.string()},
-               {"kind", "python"},
                {"work_dir", work_dir.string()},
                {"md_source", "dzmd_ctp"},
                {"enabled", true},
@@ -640,18 +640,17 @@ TEST_F(ConfigTest, ParseStrategyDefaults) {
     const auto py_exe = tmp_dir_ / "strategies" / "beta.py";
     const nlohmann::json config = {
         {"strategy",
-         nlohmann::json::array(
-             {{{"name", "alpha"},
-               {"exe", native_exe.string()},
-               {"md_source", "dzmd_ctp"},
-               {"config_path", ""},
-               {"readme_path", ""},
-               {"logs_dir", ""}},
-              {{"name", "beta"}, {"exe", py_exe.string()}, {"md_source", "dzmd_ctp"}}})}};
+         nlohmann::json::array({{{"exe", native_exe.string()},
+                                 {"md_source", "dzmd_ctp"},
+                                 {"config_path", ""},
+                                 {"readme_path", ""},
+                                 {"logs_dir", ""}},
+                                {{"exe", py_exe.string()}, {"md_source", "dzmd_ctp"}}})}};
     write_json(config.dump());
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 2u);
     const auto& native = cfg.entries[0];
+    EXPECT_EQ(native.name, "alpha");
     EXPECT_EQ(native.kind, "native");
     EXPECT_EQ(native.work_dir, native_exe.parent_path());
     EXPECT_EQ(native.start_dir, native_exe.parent_path());
@@ -662,6 +661,7 @@ TEST_F(ConfigTest, ParseStrategyDefaults) {
     EXPECT_TRUE(native.logs_dir.empty());
 
     const auto& py = cfg.entries[1];
+    EXPECT_EQ(py.name, "beta");
     EXPECT_EQ(py.kind, "python");
     EXPECT_EQ(py.work_dir, py_exe.parent_path());
     EXPECT_FALSE(py.enabled);
@@ -670,16 +670,15 @@ TEST_F(ConfigTest, ParseStrategyDefaults) {
 
 // 旧字段兼容：work_dir 缺省且旧 start_dir 非空时沿用 start_dir；work_dir 出现时优先
 TEST_F(ConfigTest, ParseStrategyWorkDirWithLegacyStartDir) {
-    const auto exe = tmp_dir_ / "strategies" / "alpha";
+    const auto legacy_exe = tmp_dir_ / "strategies" / "legacy";
+    const auto explicit_exe = tmp_dir_ / "strategies" / "explicit";
     const auto legacy_dir = tmp_dir_ / "legacy_work";
     const auto explicit_dir = tmp_dir_ / "explicit_work";
     const nlohmann::json config = {
-        {"strategy", nlohmann::json::array({{{"name", "legacy"},
-                                             {"exe", exe.string()},
+        {"strategy", nlohmann::json::array({{{"exe", legacy_exe.string()},
                                              {"start_dir", legacy_dir.string()},
                                              {"md_source", "dzmd_ctp"}},
-                                            {{"name", "explicit"},
-                                             {"exe", exe.string()},
+                                            {{"exe", explicit_exe.string()},
                                              {"start_dir", legacy_dir.string()},
                                              {"work_dir", explicit_dir.string()},
                                              {"md_source", "dzmd_ctp"}}})}};
@@ -692,49 +691,107 @@ TEST_F(ConfigTest, ParseStrategyWorkDirWithLegacyStartDir) {
     EXPECT_EQ(cfg.entries[1].start_dir, explicit_dir);
 }
 
-// 策略 kind 与 exe 扩展名必须一致；非法 kind 拒绝
-TEST_F(ConfigTest, ParseStrategyKindMustMatchExe) {
+// 旧配置条目出现 name 或 kind 即拒绝加载（无兼容层）
+TEST_F(ConfigTest, ParseStrategyRejectsNameAndKindFields) {
     const auto native_exe = tmp_dir_ / "strategies" / "alpha";
     const auto py_exe = tmp_dir_ / "strategies" / "beta.py";
-    const auto make_cfg = [&](const std::filesystem::path& exe, const nlohmann::json& kind) {
-        nlohmann::json item = {
-            {"name", "alpha"}, {"exe", exe.string()}, {"kind", kind}, {"md_source", "dzmd_ctp"}};
+    const auto make_cfg = [&](const std::filesystem::path& exe, const nlohmann::json& extra) {
+        nlohmann::json item = {{"exe", exe.string()}, {"md_source", "dzmd_ctp"}};
+        item.update(extra);
         return nlohmann::json{{"strategy", nlohmann::json::array({item})}};
     };
-    write_json(make_cfg(native_exe, "python").dump());
-    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(py_exe, "native").dump());
-    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(native_exe, "ruby").dump());
-    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(native_exe, 7).dump());
-    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(py_exe, "python").dump());
+    for (const nlohmann::json& value : {nlohmann::json("alpha"), nlohmann::json(7)}) {
+        write_json(make_cfg(native_exe, nlohmann::json{{"name", value}}).dump());
+        EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
+    }
+    for (const nlohmann::json& value : {nlohmann::json("native"), nlohmann::json("python"),
+                                        nlohmann::json("ruby"), nlohmann::json(7)}) {
+        write_json(make_cfg(py_exe, nlohmann::json{{"kind", value}}).dump());
+        EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
+    }
+    write_json(make_cfg(py_exe, nlohmann::json::object()).dump());
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_EQ(cfg.entries[0].kind, "python");
+}
+
+// 派生策略 ID 非法（空/设备名/点分段/超长/保留名为负例）→ 拒绝加载
+TEST_F(ConfigTest, ParseStrategyRejectsInvalidDerivedId) {
+    const auto make_cfg = [&](const std::filesystem::path& exe) {
+        return nlohmann::json{{"strategy", nlohmann::json::array({{{"exe", exe.string()},
+                                                                   {"md_source", "dzmd_ctp"}}})}};
+    };
+    const auto strategies = tmp_dir_ / "strategies";
+    for (const std::filesystem::path& exe :
+         {strategies / "con", strategies / "a..b", strategies / ".exe", strategies / "DZMD_foo",
+          strategies / std::string(64, 'a')}) {
+        write_json(make_cfg(exe).dump());
+        EXPECT_THROW(parse_master_json(config_path_), std::runtime_error) << exe.string();
+    }
+}
+
+// 其它扩展名保留（alpha.txt → name alpha.txt, kind native）；.PY 大小写不敏感 → python
+TEST_F(ConfigTest, ParseStrategyExeExtensionDerivation) {
+    const auto strategies = tmp_dir_ / "strategies";
+    const auto txt_exe = strategies / "alpha.txt";
+    const auto py_exe = strategies / "Alpha.PY";
+    const auto upper_exe = strategies / "Beta.EXE";
+    const nlohmann::json config = {
+        {"strategy",
+         nlohmann::json::array({{{"exe", txt_exe.string()}, {"md_source", "dzmd_ctp"}},
+                                {{"exe", py_exe.string()}, {"md_source", "dzmd_ctp"}},
+                                {{"exe", upper_exe.string()}, {"md_source", "dzmd_ctp"}}})}};
+    write_json(config.dump());
+    auto cfg = parse_master_json(config_path_);
+    ASSERT_EQ(cfg.entries.size(), 3u);
+    EXPECT_EQ(cfg.entries[0].name, "alpha.txt");
+    EXPECT_EQ(cfg.entries[0].kind, "native");
+    EXPECT_EQ(cfg.entries[1].name, "Alpha");
+    EXPECT_EQ(cfg.entries[1].kind, "python");
+    EXPECT_EQ(cfg.entries[2].name, "Beta");
+    EXPECT_EQ(cfg.entries[2].kind, "native");
+}
+
+// 忽略 ASCII 大小写重名（Alpha 与 alpha）→ 拒绝加载
+TEST_F(ConfigTest, ParseStrategyRejectsDuplicateIdCaseInsensitive) {
+    const auto strategies = tmp_dir_ / "strategies";
+    const nlohmann::json config = {
+        {"strategy",
+         nlohmann::json::array(
+             {{{"exe", (strategies / "Alpha").string()}, {"md_source", "dzmd_ctp"}},
+              {{"exe", (strategies / "alpha.exe").string()}, {"md_source", "dzmd_ctp"}}})}};
+    write_json(config.dump());
+    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
+}
+
+// 策略 ID 允许点分段与 stg. 前缀
+TEST_F(ConfigTest, ParseStrategyAllowsDottedAndPrefixedId) {
+    const auto strategies = tmp_dir_ / "strategies";
+    const nlohmann::json config = {
+        {"strategy", nlohmann::json::array({{{"exe", (strategies / "stg.demo-v2").string()},
+                                             {"md_source", "dzmd_ctp"}}})}};
+    write_json(config.dump());
+    auto cfg = parse_master_json(config_path_);
+    ASSERT_EQ(cfg.entries.size(), 1u);
+    EXPECT_EQ(cfg.entries[0].name, "stg.demo-v2");
 }
 
 // python 字段仅 kind=python 可出现，且必须非空 string
 TEST_F(ConfigTest, ParseStrategyPythonRestrictions) {
     const auto native_exe = tmp_dir_ / "strategies" / "alpha";
     const auto py_exe = tmp_dir_ / "strategies" / "beta.py";
-    const auto make_cfg = [&](const std::filesystem::path& exe, const std::string& kind,
-                              const nlohmann::json& python) {
-        nlohmann::json item = {{"name", "alpha"},
-                               {"exe", exe.string()},
-                               {"kind", kind},
-                               {"md_source", "dzmd_ctp"},
-                               {"python", python}};
+    const auto make_cfg = [&](const std::filesystem::path& exe, const nlohmann::json& python) {
+        nlohmann::json item = {
+            {"exe", exe.string()}, {"md_source", "dzmd_ctp"}, {"python", python}};
         return nlohmann::json{{"strategy", nlohmann::json::array({item})}};
     };
-    write_json(make_cfg(native_exe, "native", "/usr/bin/python3").dump());
+    write_json(make_cfg(native_exe, "/usr/bin/python3").dump());
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(py_exe, "python", "").dump());
+    write_json(make_cfg(py_exe, "").dump());
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(py_exe, "python", 7).dump());
+    write_json(make_cfg(py_exe, 7).dump());
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
-    write_json(make_cfg(py_exe, "python", "/usr/bin/python3").dump());
+    write_json(make_cfg(py_exe, "/usr/bin/python3").dump());
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_EQ(cfg.entries[0].python, "/usr/bin/python3");
@@ -744,7 +801,7 @@ TEST_F(ConfigTest, ParseStrategyPythonRestrictions) {
 TEST_F(ConfigTest, ParseStrategyRejectsDisplayNameCategoryEnabledAndWorkDir) {
     const auto exe = tmp_dir_ / "strategies" / "alpha";
     const auto make_cfg = [&](const nlohmann::json& extra) {
-        nlohmann::json item = {{"name", "alpha"}, {"exe", exe.string()}, {"md_source", "dzmd_ctp"}};
+        nlohmann::json item = {{"exe", exe.string()}, {"md_source", "dzmd_ctp"}};
         item.update(extra);
         return nlohmann::json{{"strategy", nlohmann::json::array({item})}};
     };
@@ -805,7 +862,6 @@ TEST_F(ConfigTest, ParseStrategyWithMdSource) {
     write_json(R"({
         "strategy": [
             {
-                "name": "alpha",
                 "exe": "/path/to/alpha",
                 "md_source": "dzmd_ctp"
             }
@@ -820,7 +876,7 @@ TEST_F(ConfigTest, ParseStrategyWithMdSource) {
 TEST_F(ConfigTest, ParseStrategyMissingMdSourceThrows) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha"}
+            {"exe": "/path/to/alpha"}
         ]
     })");
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
@@ -830,7 +886,7 @@ TEST_F(ConfigTest, ParseStrategyMissingMdSourceThrows) {
 TEST_F(ConfigTest, ParseStrategyEmptyMdSourceThrows) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha", "md_source": ""}
+            {"exe": "/path/to/alpha", "md_source": ""}
         ]
     })");
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
@@ -840,7 +896,7 @@ TEST_F(ConfigTest, ParseStrategyEmptyMdSourceThrows) {
 TEST_F(ConfigTest, ParseStrategyMdSourceInvalidCharThrows) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha", "md_source": "a/b"}
+            {"exe": "/path/to/alpha", "md_source": "a/b"}
         ]
     })");
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
@@ -850,7 +906,7 @@ TEST_F(ConfigTest, ParseStrategyMdSourceInvalidCharThrows) {
 TEST_F(ConfigTest, ParseStrategyMdSourceTooLongThrows) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha",
+            {"exe": "/path/to/alpha",
              "md_source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
         ]
     })");
@@ -881,7 +937,6 @@ TEST_F(ConfigTest, ParseWebuiWithMdSourceThrows) {
 TEST_F(ConfigTest, WriteStrategySectionCreatesEntry) {
     write_json(R"({"master": {}})");
     nlohmann::json entry = {
-        {"name", "alpha"},
         {"exe", "/path/to/alpha"},
         {"args", nlohmann::json::array()},
         {"md_source", "dzmd_ctp"},
@@ -891,19 +946,23 @@ TEST_F(ConfigTest, WriteStrategySectionCreatesEntry) {
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_EQ(cfg.entries[0].name, "alpha");
     EXPECT_EQ(cfg.entries[0].md_source, "dzmd_ctp");
+    const auto data = read_json();
+    ASSERT_EQ(data["strategy"].size(), 1u);
+    EXPECT_FALSE(data["strategy"][0].contains("name"));
+    EXPECT_FALSE(data["strategy"][0].contains("kind"));
 }
 
-// write_strategy_section 部分字段更新（兼容路径）保留旧必填字段 md_source/exe；
+// write_strategy_section 更新条目带 exe 但省略 md_source 时保留旧必填字段 md_source；
 // 生产持久化传全量条目，未携带的可选字段按清除处理（见下方用例）
 TEST_F(ConfigTest, WriteStrategySectionPreservesMdSourceOnUpdate) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/alpha", "md_source": "dzmd_ctp", "args": ["old"]}
+            {"exe": "/path/to/alpha", "md_source": "dzmd_ctp", "args": ["old"]}
         ]
     })");
-    // 部分条目仅提供 args/restart（兼容路径，非生产持久化）
+    // 兼容路径：仅提供 exe/args/restart（非生产持久化；生产路径恒带全量 exe）
     nlohmann::json entry = {
-        {"name", "alpha"},
+        {"exe", "/path/to/alpha"},
         {"args", nlohmann::json::array({"new_arg"})},
         {"restart", {{"enabled", true}, {"max_attempts", 5}, {"backoff_sec", 5}}},
     };
@@ -916,18 +975,30 @@ TEST_F(ConfigTest, WriteStrategySectionPreservesMdSourceOnUpdate) {
     EXPECT_EQ(cfg.entries[0].args, std::vector<std::string>({"new_arg"}));
 }
 
+// write_strategy_section 输入缺 exe 或派生 ID 非法 → 抛 std::runtime_error
+TEST_F(ConfigTest, WriteStrategySectionRequiresValidDerivedId) {
+    write_json(R"({"master": {}})");
+    EXPECT_THROW(write_strategy_section(config_path_, {{"md_source", "dzmd_ctp"}}),
+                 std::runtime_error);
+    EXPECT_THROW(write_strategy_section(config_path_, {{"exe", "/x/con"}}), std::runtime_error);
+    EXPECT_THROW(write_strategy_section(config_path_, {{"exe", "/x/a..b"}}), std::runtime_error);
+    // 非法输入不得落盘
+    const auto data = read_json();
+    EXPECT_FALSE(data.contains("strategy"));
+}
+
 // write_strategy_section 持久化全量策略字段；旧条目 display_name 合并后必须清除
 TEST_F(ConfigTest, WriteStrategySectionPersistsAllFieldsAndDropsDisplayName) {
     const auto exe = tmp_dir_ / "strategies" / "alpha.py";
     const auto work_dir = tmp_dir_ / "strategies" / "alpha";
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/path/to/old_alpha", "md_source": "dzmd_ctp",
-             "display_name": "旧显示名", "args": ["old"]}
+            {"name": "alpha", "kind": "native", "exe": "/path/to/ALPHA.exe",
+             "md_source": "dzmd_ctp", "display_name": "旧显示名", "start_dir": "/legacy",
+             "args": ["old"]}
         ]
     })");
     const nlohmann::json entry = {
-        {"name", "alpha"},
         {"category", "strategy"},
         {"exe", exe.string()},
         {"kind", "python"},
@@ -947,32 +1018,29 @@ TEST_F(ConfigTest, WriteStrategySectionPersistsAllFieldsAndDropsDisplayName) {
 
     const auto data = read_json();
     ASSERT_TRUE(data.contains("strategy"));
-    bool found = false;
-    for (const auto& item : data["strategy"]) {
-        if (item.value("name", "") != "alpha") {
-            continue;
-        }
-        found = true;
-        EXPECT_FALSE(item.contains("display_name"));
-        EXPECT_EQ(item["category"], "strategy");
-        EXPECT_EQ(item["exe"], exe.string());
-        EXPECT_EQ(item["kind"], "python");
-        EXPECT_EQ(item["work_dir"], work_dir.string());
-        EXPECT_EQ(item["md_source"], "dzmd_other");
-        EXPECT_EQ(item["enabled"], true);
-        EXPECT_EQ(item["python"], "/usr/bin/python3");
-        EXPECT_EQ(item["config_path"], "config.json");
-        EXPECT_EQ(item["readme_path"], "README.md");
-        EXPECT_EQ(item["logs_dir"], "logs");
-        EXPECT_EQ(item["args"], nlohmann::json::array({"--x"}));
-        EXPECT_EQ(item["env"]["K"], "V");
-        EXPECT_EQ(item["restart"]["max_attempts"], 3);
+    ASSERT_TRUE(data["strategy"].is_array());
+    ASSERT_EQ(data["strategy"].size(), 1u);
+    const auto& item = data["strategy"][0];
+    for (const char* field : {"name", "kind", "display_name", "start_dir"}) {
+        EXPECT_FALSE(item.contains(field)) << field;
     }
-    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+    EXPECT_EQ(item["category"], "strategy");
+    EXPECT_EQ(item["exe"], exe.string());
+    EXPECT_EQ(item["work_dir"], work_dir.string());
+    EXPECT_EQ(item["md_source"], "dzmd_other");
+    EXPECT_EQ(item["enabled"], true);
+    EXPECT_EQ(item["python"], "/usr/bin/python3");
+    EXPECT_EQ(item["config_path"], "config.json");
+    EXPECT_EQ(item["readme_path"], "README.md");
+    EXPECT_EQ(item["logs_dir"], "logs");
+    EXPECT_EQ(item["args"], nlohmann::json::array({"--x"}));
+    EXPECT_EQ(item["env"]["K"], "V");
+    EXPECT_EQ(item["restart"]["max_attempts"], 3);
 
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     const auto& s = cfg.entries[0];
+    EXPECT_EQ(s.name, "alpha");
     EXPECT_TRUE(s.display_name.empty());
     EXPECT_EQ(s.exe, exe);
     EXPECT_EQ(s.kind, "python");
@@ -991,7 +1059,6 @@ TEST_F(ConfigTest, WriteStrategySectionNewEntryDropsDisplayName) {
     write_json(R"({"master": {}})");
     const auto exe = tmp_dir_ / "strategies" / "beta";
     const nlohmann::json entry = {
-        {"name", "beta"},
         {"exe", exe.string()},
         {"md_source", "dzmd_ctp"},
         {"args", nlohmann::json::array()},
@@ -1002,6 +1069,8 @@ TEST_F(ConfigTest, WriteStrategySectionNewEntryDropsDisplayName) {
     ASSERT_TRUE(data.contains("strategy") && data["strategy"].is_array());
     ASSERT_EQ(data["strategy"].size(), 1u);
     EXPECT_FALSE(data["strategy"][0].contains("display_name"));
+    EXPECT_FALSE(data["strategy"][0].contains("name"));
+    EXPECT_FALSE(data["strategy"][0].contains("kind"));
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_TRUE(cfg.entries[0].display_name.empty());
@@ -1019,7 +1088,6 @@ TEST_F(ConfigTest, WriteStrategySectionClearsAbsentOptionalFieldsAndLegacyKeys) 
         ]
     })");
     const nlohmann::json full = {
-        {"name", "alpha"},
         {"category", "strategy"},
         {"exe", "/path/to/alpha.py"},
         {"kind", "python"},
@@ -1036,8 +1104,8 @@ TEST_F(ConfigTest, WriteStrategySectionClearsAbsentOptionalFieldsAndLegacyKeys) 
     ASSERT_TRUE(data.contains("strategy") && data["strategy"].is_array());
     ASSERT_EQ(data["strategy"].size(), 1u);
     const auto& item = data["strategy"][0];
-    for (const char* field :
-         {"python", "config_path", "readme_path", "logs_dir", "display_name", "start_dir"}) {
+    for (const char* field : {"python", "config_path", "readme_path", "logs_dir", "display_name",
+                              "start_dir", "name", "kind"}) {
         EXPECT_FALSE(item.contains(field)) << field;
     }
 
@@ -1056,23 +1124,43 @@ TEST_F(ConfigTest, WriteStrategySectionClearsAbsentOptionalFieldsAndLegacyKeys) 
 TEST_F(ConfigTest, RemoveStrategySectionDeletesEntry) {
     write_json(R"({
         "strategy": [
-            {"name": "alpha", "exe": "/a", "md_source": "dzmd_ctp"},
-            {"name": "beta", "exe": "/b", "md_source": "dzmd_ctp"}
+            {"exe": "/x/ALPHA", "md_source": "dzmd_ctp"},
+            {"exe": "/x/beta", "md_source": "dzmd_ctp"}
         ]
     })");
+    // 按 exe 派生 ID 做 ASCII 大小写不敏感匹配（ALPHA 命中 alpha）
     remove_strategy_section(config_path_, "alpha");
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_EQ(cfg.entries[0].name, "beta");
+    const auto data = read_json();
+    ASSERT_TRUE(data["strategy"].is_array());
+    ASSERT_EQ(data["strategy"].size(), 1u);
+    EXPECT_FALSE(data["strategy"][0].contains("name"));
+    EXPECT_FALSE(data["strategy"][0].contains("kind"));
 }
 
 // remove_strategy_section 目标不存在: 无操作不抛
 TEST_F(ConfigTest, RemoveStrategySectionIdempotent) {
-    write_json(R"({"strategy": [{"name": "alpha", "exe": "/a", "md_source": "dzmd_ctp"}]})");
+    write_json(R"({"strategy": [{"exe": "/x/alpha", "md_source": "dzmd_ctp"}]})");
     EXPECT_NO_THROW(remove_strategy_section(config_path_, "nonexistent"));
     auto cfg = parse_master_json(config_path_);
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_EQ(cfg.entries[0].name, "alpha");
+}
+
+// remove_strategy_section 不按 name 字段匹配（只按 exe 派生 ID）
+TEST_F(ConfigTest, RemoveStrategySectionIgnoresNameField) {
+    write_json(R"({
+        "strategy": [{"name": "alpha", "exe": "/x/beta", "md_source": "dzmd_ctp"}]
+    })");
+    remove_strategy_section(config_path_, "alpha");
+    const auto data = read_json();
+    ASSERT_TRUE(data["strategy"].is_array());
+    EXPECT_EQ(data["strategy"].size(), 1u);
+    remove_strategy_section(config_path_, "beta");
+    const auto after = read_json();
+    EXPECT_TRUE(after["strategy"].empty());
 }
 
 // ---- MasterConfig.md_ready_timeout_sec ----
@@ -1125,7 +1213,6 @@ TEST_F(ConfigTest, ParseStrategyWithRestart) {
     write_json(R"({
         "strategy": [
             {
-                "name": "auto_restart_strat",
                 "exe": "/path/to/strat",
                 "md_source": "dzmd_ctp",
                 "restart": {"enabled": true, "max_attempts": 3, "backoff_sec": 10}
@@ -1136,6 +1223,7 @@ TEST_F(ConfigTest, ParseStrategyWithRestart) {
     ASSERT_EQ(cfg.entries.size(), 1u);
 
     const auto& s = cfg.entries[0];
+    EXPECT_EQ(s.name, "strat");
     EXPECT_TRUE(s.restart.enabled);
     EXPECT_EQ(s.restart.max_attempts, 3);
     EXPECT_EQ(s.restart.backoff_sec, 10);

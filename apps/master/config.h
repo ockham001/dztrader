@@ -171,14 +171,16 @@ void write_webui_section(const std::filesystem::path& config_path,
                          const std::string& display_name = "");
 
 /// 向 dztraderd.json 写入/更新单个 strategy 条目（strategy section 为数组,
-/// 按 name 匹配替换; 不存在则追加）。旧条目未提供的字段保留、新字段覆盖;
-/// 策略条目不写 display_name（合并结果与新增条目均清除该字段）。
+/// 按 exe 派生的策略 ID（ASCII 大小写不敏感）匹配替换; 不存在则追加）。
+/// 旧条目未提供的字段保留、新字段覆盖; 条目不写 name/kind/display_name/start_dir
+/// （name 与 kind 由 exe 派生，合并结果与新增条目均清除这些字段）。
 /// 由 ProcessConfigStore 策略条目的 persist 回调调用, 保证编辑 args/env 时
 /// 不把该条目或 md_source 写丢 (此前误写 md.<name> 段, BUG 修复)。
 void write_strategy_section(const std::filesystem::path& config_path,
                             const nlohmann::json& strategy_entry);
 
-/// 从 dztraderd.json 的 strategy section 删除指定 name 的策略条目（不存在则无操作）。
+/// 从 dztraderd.json 的 strategy section 删除指定策略 ID 的条目（按条目 exe 派生 ID
+/// ASCII 大小写不敏感匹配；不存在则无操作）。
 void remove_strategy_section(const std::filesystem::path& config_path, const std::string& name);
 
 /// 从 dztraderd.json 删除 [md.<name>] / [td.<name>] / [internal.<name>] 段

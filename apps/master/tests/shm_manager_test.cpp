@@ -594,9 +594,7 @@ TEST_F(ShmManagerTest, InitialConfigMirrorIncludesStrategyFields) {
             {"display_name", "CTP行情"}}}}},
         {"strategy",
          nlohmann::json::array(
-             {{{"name", "alpha"},
-               {"exe", exe.string()},
-               {"kind", "python"},
+             {{{"exe", exe.string()},
                {"work_dir", work_dir.string()},
                {"md_source", "dzmd_ctp"},
                {"enabled", true},
@@ -943,17 +941,18 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyPersistsToStrategySect
     ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
     bool found = false;
     for (const auto& item : cfg["strategy"]) {
-        if (item.value("name", "") == "stg_persist") {
-            found = true;
-            EXPECT_EQ(item.value("md_source", ""), "dzmd_ctp");
-            EXPECT_EQ(item["args"], nlohmann::json::array({"--x"}));
-            EXPECT_EQ(item.value("category", ""), "strategy");
-            EXPECT_EQ(item.value("exe", ""), (tmp_dir_ / "strategies" / "stg_persist").string());
-            EXPECT_EQ(item.value("kind", ""), "native");  // entry.kind 为空按 exe 扩展名推断
-            EXPECT_EQ(item.value("work_dir", ""), (tmp_dir_ / "strategies").string());
-            EXPECT_EQ(item.value("enabled", true), false);
-            EXPECT_FALSE(item.contains("display_name"));
+        if (item.value("exe", "") != (tmp_dir_ / "strategies" / "stg_persist").string()) {
+            continue;
         }
+        found = true;
+        EXPECT_EQ(item.value("md_source", ""), "dzmd_ctp");
+        EXPECT_EQ(item["args"], nlohmann::json::array({"--x"}));
+        EXPECT_EQ(item.value("category", ""), "strategy");
+        EXPECT_EQ(item.value("work_dir", ""), (tmp_dir_ / "strategies").string());
+        EXPECT_EQ(item.value("enabled", true), false);
+        EXPECT_FALSE(item.contains("display_name"));
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found) << "strategy entry missing from strategy section";
     // 不得误写 md.stg_persist 段
@@ -1037,7 +1036,7 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatus
     ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
     bool found = false;
     for (const auto& item : cfg["strategy"]) {
-        if (item.value("name", "") != "alpha") {
+        if (item.value("exe", "") != (tmp_dir_ / "strategies" / "alpha").string()) {
             continue;
         }
         found = true;
@@ -1048,6 +1047,8 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatus
         EXPECT_EQ(item.value("logs_dir", ""), "/opt/alpha/logs");
         EXPECT_EQ(item["args"], nlohmann::json::array({"--fast"}));
         EXPECT_FALSE(item.contains("display_name"));
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found) << "strategy entry missing from strategy section";
 
@@ -1119,13 +1120,15 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyClearsOptionalFieldsOnDi
     ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
     bool found = false;
     for (const auto& item : cfg["strategy"]) {
-        if (item.value("name", "") != "beta") {
+        if (item.value("exe", "") != (tmp_dir_ / "strategies" / "beta.py").string()) {
             continue;
         }
         found = true;
         for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
             EXPECT_FALSE(item.contains(field)) << field;
         }
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found) << "strategy entry missing from strategy section";
 

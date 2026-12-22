@@ -2,11 +2,13 @@
 #define DZTRADER_PLATFORM_STRATEGY_REGISTER_H_
 
 #include <dztrader/platform/process.h>
+#include <dztrader/process/reserved_process_names.h>
 
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #if !defined(_WIN32)
@@ -15,26 +17,70 @@
 
 namespace dztrader::platform {
 
-/// 策略 ID 校验（契约 process：非空、不含路径分隔符、≤63 字节、符合允许字符集）。
-/// 允许字符集为 ASCII 字母/数字/下划线/点/连字符；"." 与 ".." 保留拒绝。
+/// 策略 ID 校验（契约 process：1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`；`.` 为分段符，
+/// 每段非空、首尾必须是字母或数字、中间可含 `[A-Za-z0-9_-]`（禁止 `.` 开头/结尾与连续
+/// `..`、禁止 `_`/`-` 作段首尾）；原样保留大小写；第一段不得是 Windows 设备名
+/// （con/prn/aux/nul/com1–com9/lpt1–lpt9，ASCII 大小写不敏感）；不得等于或命中系统保留
+/// 进程名/前缀（单一登记表，ASCII 大小写不敏感）；`stg.` 开头允许。
 /// 单一真相源：master 注册/修改校验与 dzweb REST 预校验共用。
 /// 返回错误消息或 nullopt。
-inline std::optional<std::string> validate_strategy_id(const std::string& id) {
+inline std::optional<std::string> validate_strategy_id(std::string_view id) {
     if (id.empty()) {
         return "strategy id must not be empty";
     }
     if (id.size() > 63) {
         return "strategy id too long (max 63)";
     }
-    if (id == "." || id == "..") {
-        return "strategy id is reserved";
-    }
-    for (const unsigned char c : id) {
-        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                             (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+    const auto is_ascii_alnum = [](char c) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        return (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9');
+    };
+    for (const char c : id) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        const bool allowed = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                             (uc >= '0' && uc <= '9') || uc == '_' || uc == '.' || uc == '-';
         if (!allowed) {
             return "strategy id contains invalid character";
         }
+    }
+    // 点分段：每段非空、首尾为字母或数字（`_`/`-` 只能出现在段中）。
+    bool in_segment = false;
+    bool expect_alnum = true;
+    char last_char = '\0';
+    for (const char c : id) {
+        if (c == '.') {
+            if (!in_segment || !is_ascii_alnum(last_char)) {
+                return "strategy id segments must start and end with a letter or digit";
+            }
+            in_segment = false;
+            expect_alnum = true;
+            last_char = '\0';
+            continue;
+        }
+        if (expect_alnum && !is_ascii_alnum(c)) {
+            return "strategy id segments must start and end with a letter or digit";
+        }
+        expect_alnum = false;
+        in_segment = true;
+        last_char = c;
+    }
+    if (!in_segment || !is_ascii_alnum(last_char)) {
+        return "strategy id segments must start and end with a letter or digit";
+    }
+    // 第一段不得是 Windows 设备名（ASCII 大小写不敏感；带分段如 CON.x 同样拒绝）。
+    const std::string_view first_segment = id.substr(0, id.find('.'));
+    static constexpr std::string_view kWindowsDeviceNames[] = {
+        "con",  "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    };
+    for (const std::string_view device : kWindowsDeviceNames) {
+        if (dztrader::process::ascii_iequals(first_segment, device)) {
+            return "strategy id must not be a Windows device name";
+        }
+    }
+    // 系统保留进程名/前缀（单一登记表；ASCII 大小写不敏感）。
+    if (is_reserved_process_name(id)) {
+        return "strategy id is reserved";
     }
     return std::nullopt;
 }
@@ -221,30 +267,21 @@ inline StrategyEntryValidation strategy_entry_error(const char* code, std::strin
 }  // namespace detail
 
 /// 校验并补齐策略注册条目（契约 process `REQUEST_STRATEGY_REGISTER` / 契约 rest §2.14 POST）。
-/// 校验顺序：条目形状 → 策略 ID（格式）→ 禁止字段 → 必填字段/类型 → kind 与扩展名 →
-/// work_dir/args/env/restart 形状 → 入口存在且可执行 → md_source 已注册 → 显式 python →
-/// 可选路径合法性。重名检查由调用方按 `result.name` 完成（master registry / dzweb 镜像）。
-/// 返回的 `full_config` 为可交给 validate_process_config_full/register_process 的全量条目。
+/// 校验顺序：条目形状 → 禁止字段（name/kind/category/enabled/display_name）→ exe 形状
+/// （含绝对路径）→ 派生 ID 校验 → md_source → work_dir/args/env/restart 形状 →
+/// 入口存在且可执行 → md_source 已注册 → 显式 python → 可选路径合法性。重名检查由调用方
+/// 按 `result.name` 完成（master registry / dzweb 镜像）。
+/// 策略 ID 与 kind 均由 `exe` 派生（不读取载荷中的手工字段）；返回的 `full_config` 为可交给
+/// validate_process_config_full/register_process 的全量条目（含派生 kind，不含 name）。
 inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::json& raw,
                                                                 const StrategyEntryContext& ctx) {
     if (!raw.is_object()) {
         return detail::strategy_entry_error("invalid_strategy_entry",
                                             "strategy entry must be a JSON object");
     }
-    // 策略 ID：缺失/非字符串属字段形状错误；空串/超长/非法字符属 ID 非法。
-    if (!raw.contains("name")) {
-        return detail::strategy_entry_error("invalid_strategy_entry",
-                                            "missing required field: name");
-    }
-    if (!raw["name"].is_string()) {
-        return detail::strategy_entry_error("invalid_strategy_entry", "name must be a string");
-    }
-    const std::string name = raw["name"].get<std::string>();
-    if (auto err = validate_strategy_id(name)) {
-        return detail::strategy_entry_error("invalid_strategy_id", *err);
-    }
-    // 策略条目不得携带由 master 写入/不可由注册设置的字段（契约 process）。
-    for (const char* field : {"category", "enabled", "display_name"}) {
+    // 策略 ID 与 kind 由入口文件名派生，不得由注册载荷设置；category/enabled/display_name
+    // 由 master 写入，同样不可由注册设置（契约 process）。
+    for (const char* field : {"name", "kind", "category", "enabled", "display_name"}) {
         if (raw.contains(field)) {
             return detail::strategy_entry_error(
                 "invalid_strategy_entry", std::string(field) + " is not accepted for registration");
@@ -263,6 +300,12 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
         return detail::strategy_entry_error("invalid_strategy_entry",
                                             "exe must be an absolute path");
     }
+    // 策略 ID 与 kind 同源：均由 exe basename 的末尾扩展名派生。
+    const std::string name = derive_strategy_id_from_exe(exe);
+    if (auto err = validate_strategy_id(name)) {
+        return detail::strategy_entry_error("invalid_strategy_id", *err);
+    }
+    const std::string kind = infer_strategy_kind(exe);
     if (!raw.contains("md_source")) {
         return detail::strategy_entry_error("invalid_strategy_entry",
                                             "missing required field: md_source");
@@ -273,24 +316,6 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
     const std::string md_source = raw["md_source"].get<std::string>();
     if (auto err = validate_md_source_string(md_source)) {
         return detail::strategy_entry_error("invalid_strategy_entry", *err);
-    }
-    // kind：缺省按扩展名推断；非法取值/类型属条目非法，与扩展名不一致属入口不可执行。
-    std::string kind;
-    if (raw.contains("kind")) {
-        if (!raw["kind"].is_string()) {
-            return detail::strategy_entry_error("invalid_strategy_entry", "kind must be a string");
-        }
-        kind = raw["kind"].get<std::string>();
-        if (kind != "native" && kind != "python") {
-            return detail::strategy_entry_error("invalid_strategy_entry",
-                                                "kind must be native or python");
-        }
-    } else {
-        kind = infer_strategy_kind(exe);
-    }
-    if (!strategy_kind_matches_exe(exe, kind)) {
-        return detail::strategy_entry_error("entry_not_executable",
-                                            "kind does not match exe extension");
     }
     // work_dir：缺省为入口所在目录。
     std::filesystem::path work_dir = std::filesystem::path(exe).parent_path();

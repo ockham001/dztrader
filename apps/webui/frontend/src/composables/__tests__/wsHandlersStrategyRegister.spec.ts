@@ -41,7 +41,7 @@ describe('wsHandlers · strategy_register_result（#1006）', () => {
     expect(registered.has('strategy_register_result')).toBe(true)
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 101 })
     const store = useStrategiesStore()
-    await store.registerStrategy({ name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp' })
+    await store.registerStrategy({ exe: '/data/stg_demo', md_source: 'dzmd_ctp' })
     expect(store.registerPhase).toBe('waiting')
 
     // 未知 request_id 忽略
@@ -56,7 +56,7 @@ describe('wsHandlers · strategy_register_result（#1006）', () => {
   it('ok=false 经 handler 写入失败态与可读原因', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 102 })
     const store = useStrategiesStore()
-    await store.registerStrategy({ name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp' })
+    await store.registerStrategy({ exe: '/data/stg_demo', md_source: 'dzmd_ctp' })
     dispatch('strategy_register_result', {
       request_id: 102, ok: false, code: 'md_source_not_registered', error: '',
     })

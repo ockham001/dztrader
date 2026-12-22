@@ -2,6 +2,7 @@
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/platform/account_identity.h>
+#include <dztrader/platform/strategy_register.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
@@ -47,21 +48,23 @@ drogon::HttpResponsePtr TdAccountCtrl::check_gateway_ready(const std::string& ga
 bool TdAccountCtrl::is_registered_process_name(const std::string& name) const {
     // 契约 td-config §7 / general §5：账户级帧的 `instance_id` 就是 `account_id`，与进程级
     // `instance_id` 共用 MirrorStore 的一维键空间——同名会让 `progress` 域互相覆盖。
-    // `dztraderd`（master）与 `dzweb` / `dzsysmon` 不在自己的 process_config 里（或 API-only
-    // 模式下进程配置尚空），但它们的实例 key 恒存在/将存在于镜像，因此按名字显式占位；
-    // 其余已注册进程（动态注册的网关/策略）查进程配置镜像。
-    if (name == kMasterInstance || name == "dzweb" || name == "dzsysmon") {
+    // 系统保留进程名/前缀（`dztraderd` / `dzweb` / `dzsysmon` / `dzmd_` / `dztd_`）来自平台
+    // 唯一登记表（libs/process `reserved_process_names.h`），按 ASCII 大小写不敏感判定：
+    // 它们不在自己的 process_config 里（或 API-only 模式下进程配置尚空），但实例 key
+    // 恒存在/将存在于镜像，因此按名字占位；其余已注册进程（动态注册的网关/策略）查进程
+    // 配置镜像。
+    if (dztrader::platform::is_reserved_process_name(name)) {
         return true;
     }
     if (process_mirror_ && process_mirror_->get_process_config(name).has_value()) {
         return true;
     }
-    // 进程命名空间按**形态**预留（契约 td-config §7 的 `dzmd_*` / `dztd_*` / `stg.*`）：
-    // 网关可动态注册（master 的 Start 会扫描 App Root 注册新网关），今天的空闲名字明天
-    // 可能就是进程名，而两类 instance_id 共用同一个镜像键空间。策略判据是 process_config
-    // 的 `category=="strategy"` 而非前缀（已注册策略名由上方镜像查询命中），故 `stg_` 前缀
-    // 预留已移除；`stg.` 仅作内部通道身份命名空间（`.` 已被字符集禁止）。
-    return name.starts_with("dztd_") || name.starts_with("dzmd_") || name.starts_with("stg.");
+    // 进程命名空间按**形态**预留（契约 td-config §7 的 `stg.*`）：网关前缀（`dzmd_*` /
+    // `dztd_*`）已由上方保留名表覆盖（可动态注册，空闲名字明天可能被占用）；策略判据是
+    // process_config 的 `category=="strategy"` 而非名字前缀（已注册策略名由上方镜像查询
+    // 命中）。`stg.` 不在系统保留名表里（策略 ID 允许 `stg.` 开头），仅作内部通道身份
+    // 命名空间，因此在账户 ID 侧单独保留。
+    return name.starts_with("stg.");
 }
 
 drogon::HttpResponsePtr TdAccountCtrl::check_account_id(const std::string& account_id) const {

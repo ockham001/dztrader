@@ -119,11 +119,11 @@ private:
     drogon::HttpResponsePtr check_gateway_ready(const std::string& gateway) const;
 
     /// `account_id` 是否落入进程命名空间（契约 td-config §7 / general §5：账户级与进程级
-    /// `instance_id` 共用镜像键空间）。三种命中：`dztraderd`/`dzweb`/`dzsysmon` 恒占位（不出现
-    /// 在自己的进程配置里）；已注册进程查进程配置镜像；`dzmd_*`/`dztd_*`/`stg.*` 前缀
-    /// 按形态预留（网关可动态注册，空闲名字明天可能被占用）。策略判据是 process_config
-    /// 的 `category=="strategy"` 而非名字前缀，已注册策略名由镜像命中；`stg_` 前缀预留已移除，
-    /// `stg.` 仅作内部通道身份命名空间（`.` 已被字符集禁止）。
+    /// `instance_id` 共用镜像键空间）。命中判定：系统保留进程名/前缀（`dztraderd`/`dzweb`/
+    /// `dzsysmon`/`dzmd_`/`dztd_`，来自平台单一登记表，ASCII 大小写不敏感）；已注册进程查
+    /// 进程配置镜像；`stg.*` 前缀按形态预留（内部通道身份命名空间，`stg.` 不在系统保留名
+    /// 表里——策略 ID 允许 `stg.` 开头，`.` 已被账户 ID 字符集禁止）。策略判据是
+    /// process_config 的 `category=="strategy"` 而非名字前缀，已注册策略名由镜像命中。
     bool is_registered_process_name(const std::string& name) const;
 
     /// 预检 4：`account_id` 通用层校验（非空 / ≤31 字节 / ASCII 可见字符集（禁 `:`、`/`、
