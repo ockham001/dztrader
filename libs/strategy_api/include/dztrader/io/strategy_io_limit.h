@@ -28,7 +28,7 @@
 #include <algorithm>
 #include <cstdint>
 
-#include <dztrader/struct.h>
+#include <dztrader/io/ext_inst_frame.h>
 
 namespace dztrader::io {
 
@@ -36,8 +36,7 @@ namespace dztrader::io {
 inline constexpr uint64_t kStrategyIoPayloadHardCap = 1024 * 1024;
 
 /// 帧头开销：`DzFrameHeader`(8) + `DzExtInstFrameHeader`(72) = 80
-inline constexpr uint64_t kStrategyIoFrameOverhead =
-    sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+inline constexpr uint64_t kStrategyIoFrameOverhead = kExtInstFrameOverhead;
 
 /**
  * @brief 给定页大小时策略 I/O 变长帧（`UI_INPUT` / `OUTPUT_UI`）的最大可写 payload 字节数

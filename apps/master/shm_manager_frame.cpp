@@ -6,6 +6,7 @@
 #include <dztrader/core/exception.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/data_type.h>
+#include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/strategy_io.h>
@@ -222,33 +223,32 @@ void ShmManager::handle_frame(const std::byte* frame) {
 }
 
 void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
-    constexpr std::size_t kMinSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    // 帧布局首字段为 DzFrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
+    const auto check =
+        io::check_ext_inst_frame(reinterpret_cast<const std::byte*>(&view.header()), true);
     const uint32_t frame_size = view.frame_size();
-    if (frame_size < kMinSize) {
-        SPDLOG_WARN("strategy io frame dropped | reason=frame_too_short frame_size={}", frame_size);
-        return;
-    }
-    const auto& ext = view.ext_inst_header();
-    const std::size_t max_data_size = static_cast<std::size_t>(frame_size) - kMinSize;
-    if (static_cast<std::size_t>(ext.data_size) > max_data_size) {
-        SPDLOG_WARN(
-            "strategy io frame dropped | reason=payload_out_of_frame frame_size={} data_size={}",
-            frame_size, ext.data_size);
-        return;
-    }
-    std::size_t instance_id_len = 0;
-    while (instance_id_len < sizeof(DzInstanceId) && ext.instance_id[instance_id_len] != '\0') {
-        ++instance_id_len;
-    }
-    if (instance_id_len == sizeof(DzInstanceId)) {
-        SPDLOG_WARN("strategy io frame dropped | reason=instance_id_not_terminated frame_size={}",
-                    frame_size);
-        return;
-    }
-    if (instance_id_len == 0) {
-        SPDLOG_WARN("strategy io frame dropped | reason=empty_instance_id frame_size={}",
-                    frame_size);
-        return;
+    switch (check.status) {
+        case io::ExtInstFrameStatus::FrameTooShort:
+            SPDLOG_WARN("strategy io frame dropped | reason=frame_too_short frame_size={}",
+                        frame_size);
+            return;
+        case io::ExtInstFrameStatus::PayloadOutOfFrame:
+            SPDLOG_WARN(
+                "strategy io frame dropped | reason=payload_out_of_frame frame_size={} "
+                "data_size={}",
+                frame_size, check.data_size);
+            return;
+        case io::ExtInstFrameStatus::InstanceIdNotTerminated:
+            SPDLOG_WARN(
+                "strategy io frame dropped | reason=instance_id_not_terminated frame_size={}",
+                frame_size);
+            return;
+        case io::ExtInstFrameStatus::InstanceIdEmpty:
+            SPDLOG_WARN("strategy io frame dropped | reason=empty_instance_id frame_size={}",
+                        frame_size);
+            return;
+        case io::ExtInstFrameStatus::Ok:
+            break;
     }
     if (strategy_io_writer_ == nullptr) {
         // 策略库降级启动（未注入写线程）：安全忽略策略 I/O 帧
@@ -256,14 +256,13 @@ void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
     }
 
     platform::StrategyIoRecord record;
-    record.strategy_id.assign(ext.instance_id, instance_id_len);
+    record.strategy_id.assign(check.instance_id, check.instance_id_length);
     record.direction = view.type() == DZ_FRAME_OUTPUT_UI ? "out" : "in";
     record.ts = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch())
                     .count();
-    const auto* payload = reinterpret_cast<const char*>(view.ext_inst_payload());
-    record.content = platform::sanitize_utf8_replace(
-        std::string_view(payload, static_cast<std::size_t>(ext.data_size)));
+    const auto* payload = reinterpret_cast<const char*>(check.payload);
+    record.content = platform::sanitize_utf8_replace(std::string_view(payload, check.data_size));
     strategy_io_writer_->enqueue(std::move(record));
 }
 

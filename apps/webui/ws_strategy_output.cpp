@@ -1,5 +1,6 @@
 #include "ws_strategy_output.h"
 
+#include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_io.h>
 #include <spdlog/spdlog.h>
@@ -35,42 +36,39 @@ nlohmann::json build_unsubscribed(const std::string& strategy_id, const char* re
 }  // namespace
 
 std::optional<StrategyOutputFrame> parse_output_ui_frame(const shm::FrameView& view) {
-    constexpr std::size_t kMinSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    // 帧布局首字段为 DzFrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
+    const auto check =
+        io::check_ext_inst_frame(reinterpret_cast<const std::byte*>(&view.header()), true);
     const uint32_t frame_size = view.frame_size();
-    if (frame_size < kMinSize) {
-        SPDLOG_WARN("output ui frame dropped | reason=frame_too_short frame_size={}", frame_size);
-        return std::nullopt;
-    }
-    const auto& ext = view.ext_inst_header();
-    const std::size_t max_data_size = static_cast<std::size_t>(frame_size) - kMinSize;
-    if (static_cast<std::size_t>(ext.data_size) > max_data_size) {
-        SPDLOG_WARN(
-            "output ui frame dropped | reason=payload_out_of_frame frame_size={} data_size={}",
-            frame_size, ext.data_size);
-        return std::nullopt;
-    }
-    std::size_t instance_id_len = 0;
-    while (instance_id_len < sizeof(DzInstanceId) && ext.instance_id[instance_id_len] != '\0') {
-        ++instance_id_len;
-    }
-    if (instance_id_len == sizeof(DzInstanceId)) {
-        SPDLOG_WARN(
-            "output ui frame dropped | reason=instance_id_not_terminated frame_size={} "
-            "data_size={}",
-            frame_size, ext.data_size);
-        return std::nullopt;
-    }
-    if (instance_id_len == 0) {
-        SPDLOG_WARN("output ui frame dropped | reason=empty_instance_id frame_size={} data_size={}",
-                    frame_size, ext.data_size);
-        return std::nullopt;
+    switch (check.status) {
+        case io::ExtInstFrameStatus::FrameTooShort:
+            SPDLOG_WARN("output ui frame dropped | reason=frame_too_short frame_size={}",
+                        frame_size);
+            return std::nullopt;
+        case io::ExtInstFrameStatus::PayloadOutOfFrame:
+            SPDLOG_WARN(
+                "output ui frame dropped | reason=payload_out_of_frame frame_size={} data_size={}",
+                frame_size, check.data_size);
+            return std::nullopt;
+        case io::ExtInstFrameStatus::InstanceIdNotTerminated:
+            SPDLOG_WARN(
+                "output ui frame dropped | reason=instance_id_not_terminated frame_size={} "
+                "data_size={}",
+                frame_size, check.data_size);
+            return std::nullopt;
+        case io::ExtInstFrameStatus::InstanceIdEmpty:
+            SPDLOG_WARN(
+                "output ui frame dropped | reason=empty_instance_id frame_size={} data_size={}",
+                frame_size, check.data_size);
+            return std::nullopt;
+        case io::ExtInstFrameStatus::Ok:
+            break;
     }
 
     StrategyOutputFrame frame;
-    frame.strategy_id.assign(ext.instance_id, instance_id_len);
-    const auto* payload = reinterpret_cast<const char*>(view.ext_inst_payload());
-    frame.content = platform::sanitize_utf8_replace(
-        std::string_view(payload, static_cast<std::size_t>(ext.data_size)));
+    frame.strategy_id.assign(check.instance_id, check.instance_id_length);
+    const auto* payload = reinterpret_cast<const char*>(check.payload);
+    frame.content = platform::sanitize_utf8_replace(std::string_view(payload, check.data_size));
     return frame;
 }
 
