@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 import tempfile
@@ -185,6 +186,95 @@ class ValidateIssueBodyTest(unittest.TestCase):
                                       capture_output=True, text=True, cwd=str(REPO_ROOT))
             self.assertEqual(rejected.returncode, 1, rejected.stderr)
             self.assertIn("拍板记录", rejected.stderr)
+
+
+class ClosingPromisePrecheckTest(unittest.TestCase):
+    """#1054：收尾期（--closing）预检指向本票的悬空承诺，开工检查行为不变。"""
+
+    ISSUE_JSON = (
+        '{"number":999,"title":"feat: fixture","state":"OPEN",'
+        '"body":"## 验收标准\\n\\n- [x] 第一条\\n\\n## 拍板记录\\n\\n- **合并授权**：auto\\n",'
+        '"labels":[]}'
+    )
+    HISTORICAL = (
+        "**后续票范围**：控制台输入与回显已由 #1013 落地、"
+        "dzweb 侧 WS 实时输出订阅已由 #1012 落地"
+    )
+
+    def test_pure_function_hits_and_misses(self) -> None:
+        self.assertEqual(
+            check_ledger.closing_promise_lines(1013, [self.HISTORICAL]),
+            [(1, self.HISTORICAL)],
+        )
+        self.assertEqual(
+            check_ledger.closing_promise_lines(
+                1013, ["正文一行", "待 #1013 落地"]),
+            [(2, "待 #1013 落地")],
+        )
+        for line in (
+            "控制台输入与回显已由 #1013 落地（现状描述）",
+            "dzweb 侧 WS 实时输出订阅已由 #1012 落地",
+        ):
+            self.assertEqual(check_ledger.closing_promise_lines(1013, [line]), [])
+        # 承诺语气指向别的票：不是本票收尾的 blocking
+        self.assertEqual(check_ledger.closing_promise_lines(1013, ["后续票 #1012 提供订阅"]), [])
+
+    def _run_cli(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PATH"] = str(repo / "bin") + os.pathsep + env.get("PATH", "")
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True, text=True, cwd=str(repo), env=env,
+        )
+
+    def test_closing_flag_gates_doc_scan(self) -> None:
+        # 旧行为（不加 --closing）：--issue <n> 只做 R4/R6，docs 里有指向本票的承诺也 PASS。
+        # 新行为（--closing）：同一份 docs 直接报 error 并给出 文件:行号 与原文。
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "bin").mkdir()
+            gh = repo / "bin" / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "issue" ] && [ "${2:-}" = "view" ]; then\n'
+                f"  printf '%s\\n' '{self.ISSUE_JSON}'\n"
+                "  exit 0\n"
+                "fi\n"
+                'echo "unexpected gh invocation: $*" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            doc = repo / "docs" / "components" / "demo.md"
+            doc.parent.mkdir(parents=True)
+            doc.write_text(self.HISTORICAL.replace("#1013", "#999") + "\n", encoding="utf-8")
+
+            baseline = self._run_cli(repo, "--issue", "999", "--strict")
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            self.assertNotIn("收尾期悬空承诺", baseline.stdout,
+                             "不加 --closing 时不应扫描 docs（开工检查行为不变）")
+
+            closing = self._run_cli(repo, "--issue", "999", "--strict", "--closing")
+            self.assertEqual(closing.returncode, 1, closing.stdout + closing.stderr)
+            self.assertIn("收尾期悬空承诺（指向 #999）: 1", closing.stdout)
+            self.assertIn("docs/components/demo.md:1", closing.stdout)
+            self.assertIn(self.HISTORICAL.replace("#1013", "#999"), closing.stdout)
+            self.assertIn("已交付 / 现状描述", closing.stdout)
+
+            # 现状描述（无承诺语气）在 --closing 下不误报
+            doc.write_text("控制台输入与回显已由 #999 落地（现状描述）\n", encoding="utf-8")
+            clean = self._run_cli(repo, "--issue", "999", "--strict", "--closing")
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertIn("收尾期悬空承诺（指向 #999）: 0", clean.stdout)
+
+    def test_closing_requires_issue(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--closing"],
+            capture_output=True, text=True, cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--closing requires --issue", result.stderr)
 
 
 if __name__ == "__main__":
