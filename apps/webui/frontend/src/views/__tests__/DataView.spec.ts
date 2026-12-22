@@ -13,11 +13,13 @@ import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
-import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
+import type { DataBrowserColumn, DataBrowserRow, DataBrowserTable } from '@/types/dataBrowser'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
 import { createStyleRuleBody } from '../../components/trading/__tests__/styleRuleBody'
 // 页面级夹具（RouterLink 替身 / flush / 登录）与两个子页 spec 共用一份（#846）。
 import { RouterLinkStub, flushAsync, loginAs } from './dataPageTestHelpers'
+// #1075 窄屏顺序加载：可编程视口桩（matchMedia 宽高条件 + setSize）与 IntersectionObserver 桩。
+import { installIntersectionObserver, installViewport } from '@/test-utils/viewportStub'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
 //
@@ -35,6 +37,10 @@ vi.mock('vue-virtual-scroller', async () => {
       items: { type: Array, default: () => [] },
       itemSize: { type: Number, default: 0 },
       keyField: { type: [String, Function], default: 'id' },
+      // #1075：窄屏顺序加载复用同一个 RecycleScroller（page-mode + 页面滚动根）；
+      // 既有桌面用例不传这两个 prop，默认值与真实组件一致（false / undefined）。
+      pageMode: { type: Boolean, default: false },
+      scrollParent: { type: Object, default: undefined },
     },
     emits: ['scroll'],
     setup(props, { slots, emit, expose }) {
@@ -86,6 +92,12 @@ const INSTRUMENTS: DataBrowserTable = {
 /** DataView.vue 源码：样式断言用（scoped style 在 jsdom 里不注入，只能读源文件） */
 const dataViewSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), '..', 'DataView.vue'),
+  'utf8',
+)
+
+/** 布局样式表源码：#1075 顺序加载条件与 dashboard.css 的 `@media` 条件对齐断言用 */
+const dashboardCssSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'assets', 'css', 'dashboard.css'),
   'utf8',
 )
 
@@ -1890,5 +1902,660 @@ describe('DataView（#1074 日期列起止范围筛选）', () => {
     expect(datesRule).toContain('flex-direction: column')
     const inputRule = styleRuleBody('.data-view__filter-dates .data-view__filter-input')
     expect(inputRule).toContain('flex: 0 0 auto')
+  })
+})
+
+// ===== #1075：窄屏 / 矮屏顺序加载（契约 rest §2.11 / §2.11.1 / §4）=====
+// 条件与布局同条件：`(max-width: 1024px)` 或 `(max-height: 600px)` 命中顺序模式；
+// 首屏 offset=0、下一页 offset=已加载行数、limit 仍 200；页面级滚动 + 触底自动 + 按钮。
+// 桌面宽窗保留随机定位虚拟滚动（不回归）。
+describe('DataView（#1075 窄屏顺序加载）', () => {
+  type RowsResult = Awaited<ReturnType<typeof dataBrowserApi.rows>>
+
+  let io: ReturnType<typeof installIntersectionObserver>
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubRowsByTable()
+    io = installIntersectionObserver()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  /** 当前 RecycleScroller 组件（属性断言：pageMode / scrollParent / items） */
+  function scrollerOf(wrapper: VueWrapper) {
+    return wrapper.findComponent({ name: 'RecycleScroller' })
+  }
+
+  /** 点击底部「加载更多」并等待渲染（按钮不存在时给清晰的断言失败，而不是空指针） */
+  async function clickLoadMore(wrapper: VueWrapper): Promise<void> {
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.exists(), '缺少「加载更多」按钮').toBe(true)
+    await button.trigger('click')
+    await flushAsync()
+  }
+
+  /** 第 offset 行的分页 mock（total 固定，items 按 offset/limit 切片） */
+  function pageRows(offset: number, count: number, prefix = 'row'): DataBrowserRow[] {
+    return Array.from({ length: count }, (_, i) => ({
+      instrument_id: `${prefix}-${offset + i}`,
+      contract_size: offset + i,
+    }))
+  }
+
+  it('窄屏条件命中：pageMode + 页面滚动根、首屏 offset=0/limit=200、只渲染已加载前缀（无骨架）与计数', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+
+    expect(wrapper.classes()).toContain('data-view--sequential')
+    const scroller = scrollerOf(wrapper)
+    expect(scroller.props('pageMode')).toBe(true)
+    expect(scroller.props('scrollParent')).toBe(window)
+    expect(scroller.props('items')).toHaveLength(PAGE_SIZE)
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(PAGE_SIZE)
+    expect(wrapper.find('[data-test="data-skeleton"]').exists()).toBe(false)
+    expect(rowsMock).toHaveBeenCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.text()).toBe('加载更多')
+    expect(button.attributes('disabled')).toBeUndefined()
+    // #1075 审查收敛：触底提前量取约一屏 px（不用相对 root 宽度的百分比 rootMargin）
+    const margins = io.observedOptions().map(options => options.rootMargin)
+    expect(margins.length).toBeGreaterThan(0)
+    expect(margins.every(margin => (
+      margin === `0px 0px ${Math.round(window.innerHeight)}px 0px`
+    ))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('条件边界：1024 宽 / 600 高命中顺序模式；1025 宽 / 900 高保持桌面', async () => {
+    const cases = [
+      { width: 1024, height: 768, sequential: true },
+      { width: 1400, height: 600, sequential: true },
+      { width: 1025, height: 900, sequential: false },
+      { width: 1400, height: 900, sequential: false },
+    ] as const
+    for (const { width, height, sequential } of cases) {
+      installViewport(width, height)
+      const wrapper = await mountLoadedView()
+      const label = `${width}x${height}`
+      const scroller = scrollerOf(wrapper)
+      expect(scroller.props('pageMode'), label).toBe(sequential)
+      expect(wrapper.classes().includes('data-view--sequential'), label).toBe(sequential)
+      if (sequential) {
+        expect(scroller.props('items'), label).toHaveLength(PAGE_SIZE)
+        expect(wrapper.find('[data-test="data-load-more-foot"]').exists(), label).toBe(true)
+      } else {
+        expect(scroller.props('items'), label).toHaveLength(1000)
+        expect(wrapper.find('[data-test="data-load-more-foot"]').exists(), label).toBe(false)
+      }
+      wrapper.unmount()
+    }
+  })
+
+  it('动态切换：窄→宽恢复桌面随机定位（拖拽停顿 150ms 发 offset 请求）；宽→窄回到顺序模式', async () => {
+    const viewport = installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(true)
+
+    // 条件解除（宽 / 高都足够）：回到桌面形态，items 恢复 total 长度的行槽
+    viewport.setSize(1400, 900)
+    await flushAsync()
+    expect(wrapper.classes()).not.toContain('data-view--sequential')
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(false)
+    expect(scrollerOf(wrapper).props('items')).toHaveLength(1000)
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(false)
+
+    // 桌面随机定位：拖动滚动条停顿 150ms 才按行号发请求（桌面既有行为不回归）
+    vi.useFakeTimers()
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    ;(scroller.element as HTMLElement).scrollTop = 600 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(149)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 600,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-row-index="600"]').text()).toContain('row-600')
+
+    // 再次命中窄屏条件：进入顺序模式（已加载前缀保留为 200 行）
+    viewport.setSize(375, 768)
+    await flushAsync()
+    expect(wrapper.classes()).toContain('data-view--sequential')
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(true)
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    wrapper.unmount()
+  })
+
+  it('宽屏（1440×900）保持桌面：拖拽期间零请求、停顿 150ms 才按行号请求（不回归）', async () => {
+    installViewport(1440, 900)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(false)
+    expect(scrollerOf(wrapper).props('items')).toHaveLength(1000)
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(false)
+
+    vi.useFakeTimers()
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    ;(scroller.element as HTMLElement).scrollTop = 600 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(149)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 600,
+      limit: PAGE_SIZE,
+    })
+    wrapper.unmount()
+  })
+
+  it('顺序模式忽略 RecycleScroller 的 scroll 事件（不因组件滚动触发行号随机定位请求）', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    ;(scroller.element as HTMLElement).scrollTop = 600 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(200)
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('点击「加载更多」：下一页 offset=200/limit=200 追加渲染，计数更新且保留已选行', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+
+    await toggleRow(wrapper, 0)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+
+    await clickLoadMore(wrapper)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(400)
+    const row200 = wrapper.find('[data-row-index="200"]')
+    expect(row200.exists()).toBe(true)
+    expect(row200.text()).toContain('row-200')
+    expect(row200.find('[data-test="data-skeleton"]').exists()).toBe(false)
+    expect(wrapper.find('[data-row-index="399"]').text()).toContain('row-399')
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+
+    // 加载更多保留已选行：计数仍 1、第 0 行仍勾选、新行未选中
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+    const row0Box = wrapper.find('[data-row-index="0"] [data-test="data-row-select"]')
+    expect((row0Box.element as HTMLInputElement).checked).toBe(true)
+    const row200Box = wrapper.find('[data-row-index="200"] [data-test="data-row-select"]')
+    expect(row200Box.exists()).toBe(true)
+    expect((row200Box.element as HTMLInputElement).checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('触底自动加载：IntersectionObserver 命中触发下一页；pending 期间连续触发 / 点击只发一次', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    const pending = deferred<RowsResult>()
+    rowsMock.mockReturnValueOnce(pending.promise)
+
+    io.trigger(true)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+    const button = (): ReturnType<VueWrapper['find']> =>
+      wrapper.find('[data-test="data-load-more"]')
+    expect(button().attributes('disabled')).toBeDefined()
+    expect(button().text()).toBe('加载中…')
+
+    // pending 期间：重复触底 + 点击按钮均不得重复发请求
+    io.trigger(true)
+    io.trigger(true)
+    await button().trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    pending.resolve({
+      available: true,
+      total: 1000,
+      items: pageRows(200, PAGE_SIZE),
+    })
+    await flushAsync()
+    expect(button().text()).toBe('加载更多')
+    expect(button().attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(400)
+
+    // 解析后再触底：下一页 offset = 已加载行数 400
+    io.trigger(true)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 400,
+      limit: PAGE_SIZE,
+    })
+    wrapper.unmount()
+  })
+
+  it('「加载更多」按钮 pending：禁用并显示「加载中…」，完成后恢复「加载更多」', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const pending = deferred<RowsResult>()
+    rowsMock.mockReturnValueOnce(pending.promise)
+    const button = (): ReturnType<VueWrapper['find']> =>
+      wrapper.find('[data-test="data-load-more"]')
+    expect(button().text()).toBe('加载更多')
+    expect(button().attributes('disabled')).toBeUndefined()
+
+    await button().trigger('click')
+    await flushAsync()
+    expect(button().attributes('disabled')).toBeDefined()
+    expect(button().text()).toBe('加载中…')
+
+    pending.resolve({
+      available: true,
+      total: 1000,
+      items: pageRows(200, PAGE_SIZE),
+    })
+    await flushAsync()
+    expect(button().attributes('disabled')).toBeUndefined()
+    expect(button().text()).toBe('加载更多')
+    wrapper.unmount()
+  })
+
+  it('加载更多失败：显示行错误、按钮恢复可重试，重试仍从 offset=200 续拉', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    rowsMock.mockRejectedValueOnce(new Error('network'))
+
+    await clickLoadMore(wrapper)
+    expect(wrapper.find('[data-test="data-rows-error"]').text()).toBe('行数据加载失败')
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.text()).toBe('加载更多')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+
+    await button.trigger('click')
+    await flushAsync()
+    expect(wrapper.find('[data-test="data-rows-error"]').exists()).toBe(false)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+    wrapper.unmount()
+  })
+
+  it('全部加载完（total=250）：显示「已全部加载」并禁用，不再发请求', async () => {
+    installViewport(375)
+    stubSmallRows(250)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 250 行')
+
+    await clickLoadMore(wrapper)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 250 / 共 250 行')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(250)
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.text()).toBe('已全部加载')
+    expect(button.attributes('disabled')).toBeDefined()
+
+    // 触底也不得再发请求（已全部加载）
+    io.trigger(true)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('过滤 / 排序变化：重置回第一页（offset=0）、清空选择、计数回到 200', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    await clickLoadMore(wrapper)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+    await toggleRow(wrapper, 0)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+
+    const filterInput = wrapper.find('[data-test="data-filter-input-instrument_id"]')
+    await filterInput.setValue('row')
+    await filterInput.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'row' }],
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(200)
+
+    // 排序变化同样归零并清选择
+    await toggleRow(wrapper, 0)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+    await wrapper.find('[data-test="data-sort-contract_size"]').trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'contract_size',
+      dir: 'asc',
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'row' }],
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    wrapper.unmount()
+  })
+
+  it('顺序模式删除：确认后从 offset=0 重拉第一页（不用深锚点）、清空选择、计数回到 200', async () => {
+    loginAs('admin')
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    await clickLoadMore(wrapper)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+    await toggleRow(wrapper, 0)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+
+    // 桌面形态的深位置锚点：若顺序模式误传 deleteAnchorIndex，刷新会请求 offset 30
+    ;(wrapper.find('.recycle-scroller-stub').element as HTMLElement).scrollTop = 30 * 36
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledWith('instruments', [{ instrument_id: 'row-0' }])
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-test="data-delete-result"]').text()).toBe('已删除 1 行')
+    wrapper.unmount()
+  })
+
+  it('过期响应丢弃：加载更多 pending 时过滤，新查询完成后旧响应不覆盖已加载前缀与计数', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const pending = deferred<RowsResult>()
+    rowsMock.mockReturnValueOnce(pending.promise)
+
+    const loadMore = wrapper.find('[data-test="data-load-more"]')
+    expect(loadMore.exists(), '缺少「加载更多」按钮').toBe(true)
+    await loadMore.trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+
+    // 新查询（过滤）：mock 切换为带独特标记的新结果集
+    rowsMock.mockImplementation(async ({ offset = 0, limit = PAGE_SIZE }) => ({
+      available: true,
+      total: 1000,
+      items: pageRows(offset, Math.max(0, Math.min(limit, 1000 - offset)), 'new'),
+    }))
+    const filterInput = wrapper.find('[data-test="data-filter-input-instrument_id"]')
+    await filterInput.setValue('rb')
+    await filterInput.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('new-0')
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+
+    // 旧的「加载更多」仍在飞但新查询已完成：按钮可用，新查询下一页可继续加载
+    // （不在飞标志把点击静默吞掉；旧请求只能按请求序号丢弃）
+    await clickLoadMore(wrapper)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    expect(wrapper.find('[data-row-index="200"]').text()).toContain('new-200')
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+
+    // 旧的加载更多响应（独特 old- 标记）迟到：必须被丢弃，不得覆盖 / 追加
+    pending.resolve({
+      available: true,
+      total: 1000,
+      items: pageRows(200, PAGE_SIZE, 'old'),
+    })
+    await flushAsync()
+    expect(wrapper.text()).not.toContain('old-')
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('new-0')
+    expect(wrapper.find('[data-row-index="199"]').text()).toContain('new-199')
+    expect(wrapper.find('[data-row-index="200"]').text()).toContain('new-200')
+    expect(wrapper.find('[data-row-index="399"]').text()).toContain('new-399')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(400)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+    const buttonAfter = wrapper.find('[data-test="data-load-more"]')
+    expect(buttonAfter.text()).toBe('加载更多')
+    expect(buttonAfter.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('进入顺序模式且无已加载前缀（桌面深位置删除后缩窄视口）：自动补拉 offset=0 第一页', async () => {
+    loginAs('admin')
+    const viewport = installViewport(1440, 900)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+
+    // 桌面随机定位到深位置（删除前锚点 = 500 行）。用真实定时器等 150 ms 防抖：
+    // fake timers 推进会挂高新渲染 DOM 的 Vue invoker.attached，切换回真实时间后
+    // 其事件时间戳更早会被 Vue 忽略（测试时序问题，不是实现缺陷）。
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    ;(scroller.element as HTMLElement).scrollTop = 500 * 36
+    await scroller.trigger('scroll')
+    await new Promise(resolve => setTimeout(resolve, 160))
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 500,
+      limit: PAGE_SIZE,
+    })
+
+    // 桌面删除：refreshAfterDelete(500) 重置行窗口后只加载 [500, 700)，已加载前缀为 0
+    await toggleRow(wrapper, 500)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 500,
+      limit: PAGE_SIZE,
+    })
+    expect(rowsMock.mock.calls.filter(([query]) => query.offset === 0).length).toBe(1)
+
+    // 缩窄视口：没有已加载前缀 → 进入顺序模式时自动补拉第一页
+    viewport.setSize(375, 768)
+    await flushAsync()
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(true)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('row-0')
+    wrapper.unmount()
+  })
+
+  it('加载更多期间 total 变小：保留旧已加载前缀并夹紧计数（已加载 150 / 共 150 行）', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    // offset=200 已越过新 total=150（契约：offset >= total 回空 items，不是错误）
+    rowsMock.mockResolvedValueOnce({ available: true, total: 150, items: [] })
+
+    await clickLoadMore(wrapper)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 150 / 共 150 行')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(150)
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('row-0')
+    expect(wrapper.find('[data-row-index="149"]').text()).toContain('row-149')
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.text()).toBe('已全部加载')
+    expect(button.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('顺序加载条件与 dashboard.css 布局 @media 同条件对齐（同一字面量，改一处即红）', () => {
+    const match = /const SEQUENTIAL_MEDIA_QUERY = '([^']+)'/.exec(dataViewSource)
+    expect(match, 'DataView.vue 缺少 SEQUENTIAL_MEDIA_QUERY 常量').not.toBeNull()
+    const mediaQuery = match![1]
+    expect(mediaQuery).toBe('(max-width: 1024px), (max-height: 600px)')
+    expect(dashboardCssSource).toContain(`@media ${mediaQuery}`)
+  })
+
+  it('降级（窄屏 available:false）：显示降级提示、无行、无 load-more footer、不显示 0 行', async () => {
+    installViewport(375)
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: false, reason: 'not_found' })
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.classes()).toContain('data-view--sequential')
+    const degraded = wrapper.find('[data-test="data-degraded"]')
+    expect(degraded.exists()).toBe(true)
+    expect(degraded.text()).toContain('行情库不可用')
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-total"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-loaded-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('共 0 行')
+    wrapper.unmount()
+  })
+
+  it('空表（窄屏 available:true,total=0）：显示空态、无 load-more footer、不显示计数', async () => {
+    installViewport(375)
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 0, items: [] })
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.classes()).toContain('data-view--sequential')
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-empty-hint"]').text()).toContain('sync_instruments')
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-loaded-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('首屏错误（窄屏）：rowsError 可见，仍可点「加载更多」从第一页重试', async () => {
+    installViewport(375)
+    vi.mocked(dataBrowserApi.rows).mockRejectedValueOnce(new Error('network'))
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+
+    expect(wrapper.classes()).toContain('data-view--sequential')
+    expect(wrapper.find('[data-test="data-rows-error"]').text()).toBe('行数据加载失败')
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-loaded-count"]').exists()).toBe(false)
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.exists()).toBe(true)
+    expect(button.text()).toBe('加载更多')
+    expect(button.attributes('disabled')).toBeUndefined()
+
+    await button.trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-rows-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('无 IntersectionObserver 时跳过自动触发，按钮仍可加载下一页', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(true)
+    expect(wrapper.find('[data-test="data-load-more-foot"]').exists()).toBe(true)
+    await clickLoadMore(wrapper)
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+    wrapper.unmount()
+  })
+
+  it('顺序模式样式规则：内容随已加载行撑开、页面滚动、无内层竖向滚动与裁切', () => {
+    expect(styleRuleBody('.data-view--sequential')).toContain('overflow-y: visible')
+
+    const tableRule = styleRuleBody('.data-view--sequential .data-view__table')
+    expect(tableRule).toContain('flex: none')
+    expect(tableRule).toContain('overflow: visible')
+
+    const scrollRule = styleRuleBody('.data-view--sequential .data-view__scroll')
+    expect(scrollRule).toContain('flex: none')
+    expect(scrollRule).toContain('overflow-y: visible')
+
+    expect(styleRuleBody('.data-view--sequential .data-view__grid')).toContain('height: auto')
+
+    const bodyRule = styleRuleBody('.data-view--sequential .data-view__body')
+    expect(bodyRule).toContain('flex: none')
+    expect(bodyRule).toContain('overflow: visible')
+
+    expect(styleRuleBody('.data-view--sequential .data-view__scroller')).toContain('height: auto')
   })
 })

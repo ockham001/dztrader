@@ -85,6 +85,14 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   /** 已加载窗口 `[loadedStart, loadedEnd)`：命中的位置不重复请求（保护 dzweb 单 IO 线程） */
   const loadedStart = ref(-1)
   const loadedEnd = ref(-1)
+  /**
+   * 顺序加载的已加载连续前缀行数（#1075 / 契约 rest §2.11.1 + §4）：从 0 起，
+   * 下一页 `offset` = 该值（桌面随机定位不消费它，但 `applyRows(0, …)` 仍会推进前缀，
+   * 因此宽→窄切换时已加载前缀可直接展示）。
+   */
+  const sequentialLoaded = ref(0)
+  /** 行查询进行中（窄屏「加载更多」按钮据此禁用 / 显示「加载中…」） */
+  const rowsLoading = ref(false)
 
   // ===== 查询条件（#699 / 契约 rest §2.11.3）=====
   /** 服务端排序；`null` = 后端业务键升序（默认序，不是「未排序」的同义词） */
@@ -162,6 +170,8 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     rowsError.value = ''
     loadedStart.value = -1
     loadedEnd.value = -1
+    sequentialLoaded.value = 0
+    rowsLoading.value = false
     // 结果集已经变了（切表/过滤/排序/删除后刷新）：已选行身份不再有对应行，必须清空
     // （契约 rest §4；#700 拍板「选择在切表/过滤/排序变化/删除成功后清空」）。
     // deleteError 刻意不清：500/超时后的自动刷新若把错误文案清掉，用户就看不到
@@ -174,23 +184,45 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     const nextTotal = Math.max(0, Math.floor(response.total))
     total.value = nextTotal
 
-    const next = rows.value.length === nextTotal
-      ? rows.value.slice()
-      : Array.from({ length: nextTotal }, (_, index) => ({ index, row: null }))
+    // #1075：total 变化重建行槽数组时保留已有已加载行（把旧数组里 row !== null 的槽复制到
+    // 同 index 再覆写本次 items），避免窄屏并发 total 变化丢失已加载前缀。该保留对桌面
+    // 形态同样生效：外部改库导致 total 变化时旧前缀行会暂留到下一次滚动请求覆写 / 刷新，
+    // 而不是全部退化为骨架——窄屏前缀不丢失的必要代价（#1075 实现审查已记录该桌面侧影响）。
+    const previous = rows.value
+    let next: DataBrowserRowSlot[]
+    if (previous.length === nextTotal) {
+      next = previous.slice()
+    } else {
+      next = Array.from({ length: nextTotal }, (_, index) => {
+        const slot = previous[index]
+        return slot !== undefined && slot.row !== null ? { index, row: slot.row } : { index, row: null }
+      })
+    }
 
-    const clampedStart = nextTotal === 0
-      ? 0
-      : Math.max(0, Math.min(Math.floor(offset), nextTotal - 1))
+    const start = Math.max(0, Math.floor(offset))
+    const clampedStart = nextTotal === 0 ? 0 : Math.max(0, Math.min(start, nextTotal - 1))
+    let placed = 0
     for (let i = 0; i < response.items.length; i++) {
       const target = clampedStart + i
       if (target >= nextTotal) break
       next[target] = { index: target, row: response.items[i] }
+      placed += 1
     }
     rows.value = next
     loadedStart.value = nextTotal === 0 ? -1 : clampedStart
     loadedEnd.value = nextTotal === 0
       ? -1
       : Math.min(nextTotal, clampedStart + response.items.length)
+
+    // #1075：顺序加载前缀只在与已加载前缀相邻（或更早）的请求上推进；更深的随机定位请求
+    // 只把前缀 clamp 到新的 total。空表 / total 归零时前缀清零。
+    if (nextTotal === 0) {
+      sequentialLoaded.value = 0
+    } else if (start <= sequentialLoaded.value) {
+      sequentialLoaded.value = Math.min(nextTotal, Math.max(sequentialLoaded.value, start + placed))
+    } else {
+      sequentialLoaded.value = Math.min(sequentialLoaded.value, nextTotal)
+    }
   }
 
   /** 降级响应：只保留「行情库不可读」这一事实，清掉行与总行数（不得用 0 冒充） */
@@ -201,6 +233,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     rows.value = []
     loadedStart.value = -1
     loadedEnd.value = -1
+    sequentialLoaded.value = 0
   }
 
   /**
@@ -244,9 +277,11 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
 
     const seq = ++requestSeq
     rowsError.value = ''
+    rowsLoading.value = true
     try {
       const response = await dataBrowserApi.rows(buildRowsQuery(table, start))
       if (seq !== requestSeq) return  // 过期响应：已有更新的查询，丢弃
+      rowsLoading.value = false
       if (!response.available) {
         applyDegraded(response.reason)
         return
@@ -256,12 +291,30 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
       applyRows(start, response)
     } catch (error) {
       if (seq !== requestSeq) return
+      rowsLoading.value = false
       // 504 = 服务端 5 s 中止（契约 rest §2.11.3）：文案必须指向「先加过滤」；
       // 其余错误（400 参数非法 / 500 / 网络 / 超时）沿用原文案。
       rowsError.value = error instanceof ApiError && error.status === 504
         ? DATA_BROWSER_TIMEOUT_TEXT
         : '行数据加载失败'
     }
+  }
+
+  /**
+   * 顺序加载下一页（#1075 / 契约 rest §2.11.1 + §4）：`offset` = 已加载行数、`limit` 仍为
+   * `DATA_BROWSER_PAGE_SIZE`，响应追加进同一行数组。
+   *
+   * - 守卫只看 `rowsLoading`：它在 `loadRows` 内、第一次 `await` 之前同步置位（本函数同步
+   *   调用 `loadRows`，中间无交错），连续触底 / 连点按钮 / 按钮与触底并发都只发一次请求；
+   *   查询变化时 `resetRows()` 复位它并由 `requestSeq` 丢弃在飞响应，不再维护第二个在飞标志；
+   * - 已加载完全部行（`sequentialLoaded >= total`）直接返回（不发越界请求）；
+   * - 失败由 `loadRows` 写 `rowsError` 并在最新请求 settle 后复位 `rowsLoading`，按钮自动
+   *   恢复可重试。
+   */
+  async function loadNextPage(): Promise<void> {
+    if (rowsLoading.value) return
+    if (total.value !== null && sequentialLoaded.value >= total.value) return
+    await loadRows(sequentialLoaded.value)
   }
 
   /**
@@ -501,13 +554,14 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     tables, tablesLoading, tablesError, selectedTableName,
     rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,
+    sequentialLoaded, rowsLoading,
     sort, filters,
     selectedRowKeys, deletePending, deleteError, deleteResultText, scrollToRow,
     // computed
     selectedTable, columns, primaryKeyColumns, isEmpty, isDegraded, degradedText, emptyHintText,
     selectedCount,
     // actions
-    init, selectTable, loadRows,
+    init, selectTable, loadRows, loadNextPage,
     setSort, setFilter, removeFilter, setFilters, clearFilters,
     toggleRowSelection, isRowSelected, clearSelection, clearDeleteError, deleteSelectedRows,
   }

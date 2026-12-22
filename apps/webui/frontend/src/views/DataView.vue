@@ -78,8 +78,21 @@
  * - 起始 > 结束 / 非法日历日 / 坏格式前端阻止提交（不发请求、保留上一次已提交过滤；
  *   后端 400 兜底）；`datetime` 列输入处提示 UTC 日界，发送值原样 `YYYY-MM-DD`（不做
  *   本地时区换算）。
+ *
+ * #1075 增补（窄屏顺序加载；契约 rest §2.11 / §2.11.1 / §4）：
+ * - 窄屏 / 矮屏条件与布局同条件 `(max-width: 1024px), (max-height: 600px)`（dashboard.css）；
+ *   命中走顺序分页（首屏 `offset=0`，下一页 `offset=已加载行数`、`limit` 仍 200 追加渲染），
+ *   解除后恢复桌面按结果集行号的随机定位虚拟滚动；
+ * - 复用同一个 RecycleScroller：顺序模式 `page-mode` + 显式 `scroll-parent=window`
+ *   （`.data-view__scroll` 的 `overflow-x: auto` 会被自动滚动父级探测误判），渲染
+ *   `store.rows.slice(0, sequentialLoaded)`（只有已加载行、无骨架）；桌面形态不变；
+ * - 页面级滚动：顺序模式内容随已加载行撑开页面（不出现内层竖向滚动条、不被裁切），
+ *   距底约一屏的哨兵自动触发下一页，底部保留显式「加载更多」按钮（加载中禁用、失败可重试、
+ *   全部加载完「已全部加载」）并显示「已加载 X / 共 N 行」；无 IntersectionObserver 时按钮兜底；
+ * - 过滤 / 排序 / 删除后重置回第一页并清空选择（窄屏删除锚点传 0）；加载更多保留已选行；
+ *   连续滚动 / 点击由 store 守卫去重，过期响应仍按请求序号丢弃。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import DataSubNav from '@/components/data/DataSubNav.vue'
@@ -110,6 +123,11 @@ import type {
 
 /** 行高固定 36px：RecycleScroller 用它算可视窗口，滚动条总高 = total × 行高 */
 const ROW_HEIGHT = 36
+/**
+ * 顺序加载条件：与 assets/css/dashboard.css 的布局重排条件逐字一致（契约 rest §2.11 / §4）。
+ * CSS 与行为分支各写一次是跨语言不可避免的重复；同条件对齐由 DataView.spec 读两边源码断言守护。
+ */
+const SEQUENTIAL_MEDIA_QUERY = '(max-width: 1024px), (max-height: 600px)'
 /** 滚动停顿多久算「松手」：期间不发请求（契约 rest §4） */
 const SCROLL_IDLE_MS = 150
 /** 过滤输入防抖：契约 rest §4「过滤输入回车或防抖 300 ms 后才发请求」 */
@@ -175,6 +193,22 @@ const auth = useAuthStore()
  * （写操作成功不弹 toast，ADR 0080 决策 4；文案的唯一真相源在 store 的 `resultText`）。
  */
 const importStore = useDataImportStore()
+
+/**
+ * #1075 窄屏 / 矮屏顺序加载判定（契约 rest §2.11 / §4）：响应 `matchMedia` 的 `matches`，
+ * 监听 `change`——命中切顺序模式，解除恢复桌面随机定位。jsdom 没有 `window.matchMedia`：
+ * 能力守卫下视为桌面，保证既有桌面用例不改也能跑。
+ */
+const sequentialMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  ? window.matchMedia(SEQUENTIAL_MEDIA_QUERY)
+  : null
+const isSequential = ref<boolean>(sequentialMediaQuery?.matches ?? false)
+
+function handleSequentialMediaChange(event: MediaQueryListEvent): void {
+  isSequential.value = event.matches
+}
+
+sequentialMediaQuery?.addEventListener('change', handleSequentialMediaChange)
 
 /**
  * 列宽（#734 / #793 共用实现）：默认自适应 + 拖拽覆盖 + 「页面 + 列名」localStorage 持久化。
@@ -401,6 +435,9 @@ function handleGridScroll(event: Event): void {
 
 /** 滚动事件（拖拽/滚轮都会来）：只重置 150ms 计时器，**停顿后**才发一次请求 */
 function handleScroll(event: Event): void {
+  // #1075：顺序模式走页面级滚动 + 触底自动 /「加载更多」按钮，组件 scroll 事件不得触发
+  // 行号随机定位请求（否则 stub / 组件滚动会多发一次无关查询）。
+  if (isSequential.value) return
   const element = (event.target ?? event.currentTarget) as HTMLElement | null
   if (!element) return
   const offset = offsetAtScrollTop(element.scrollTop)
@@ -420,6 +457,100 @@ function currentAnchorIndex(): number {
   if (element) return offsetAtScrollTop(element.scrollTop)
   return lastOffset.value
 }
+
+// ===== 窄屏顺序加载（#1075 / 契约 rest §2.11 / §2.11.1 / §4）=====
+
+/** 顺序模式渲染的行：只含已加载连续前缀（无全量行槽 / 无骨架；追加渲染由 slice 扩展） */
+const sequentialRowSlots = computed(() => store.rows.slice(0, store.sequentialLoaded))
+
+/**
+ * 顺序模式（`page-mode`）的页面级滚动根：显式绑定 `window`。
+ *
+ * 不传会让 vue-virtual-scroller 自动向上探测「可滚动祖先」——`.data-view__scroll` 的
+ * `overflow-x: auto` 会让它误判为内层滚动容器，页面滚动就触发不了下一页。
+ */
+const pageScrollParent = typeof window !== 'undefined' ? window : undefined
+
+/** 顺序模式是否已加载完全部行（按钮「已全部加载」+ 禁用） */
+const allRowsLoaded = computed<boolean>(
+  () => store.total !== null && store.sequentialLoaded >= store.total,
+)
+/** 「加载更多」按钮禁用：请求进行中或已全部加载（失败后 rowsLoading 复位自动恢复可重试） */
+const loadMoreDisabled = computed<boolean>(() => store.rowsLoading || allRowsLoaded.value)
+/** 「加载更多」按钮文案：全部加载完 / 加载中 / 可加载 */
+const loadMoreLabel = computed<string>(() => {
+  if (allRowsLoaded.value) return '已全部加载'
+  if (store.rowsLoading) return '加载中…'
+  return '加载更多'
+})
+
+/** 触底哨兵（footer 内）：进入视口时自动加载下一页；无 IntersectionObserver 时按钮兜底 */
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
+
+/** 顺序模式请求下一页（触底自动 / 按钮共用入口；非顺序模式不生效） */
+function requestNextPage(): void {
+  if (!isSequential.value) return
+  void store.loadNextPage()
+}
+
+function disconnectLoadMoreObserver(): void {
+  if (loadMoreObserver !== null) {
+    loadMoreObserver.disconnect()
+    loadMoreObserver = null
+  }
+}
+
+/**
+ * 触底提前量 ≈ 一屏（契约 rest §4「距底部约一屏」）：按视口高度取 px。
+ * 不用百分比 `rootMargin`——IntersectionObserver 规范的百分比相对 root 宽度解析，
+ * 竖屏约半屏、矮宽屏约两屏，不等于一屏。
+ */
+function oneScreenRootMargin(): string {
+  const height = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+    ? Math.round(window.innerHeight)
+    : 0
+  return `0px 0px ${height}px 0px`
+}
+
+/** 仅顺序模式创建触底观察者（距底部约一屏触发）；哨兵缺失 / 无 IO 时跳过 */
+function setupLoadMoreObserver(): void {
+  disconnectLoadMoreObserver()
+  if (!isSequential.value) return
+  if (typeof IntersectionObserver === 'undefined') return
+  if (loadMoreSentinel.value === null) return
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some(entry => entry.isIntersecting)) requestNextPage()
+    },
+    { root: null, rootMargin: oneScreenRootMargin() },
+  )
+  loadMoreObserver.observe(loadMoreSentinel.value)
+}
+
+/** 窄屏切换：进入顺序模式时清待发滚动请求并重建观察者；解除时断开观察者回桌面定位 */
+watch(isSequential, (sequential) => {
+  cancelScrollIdle()
+  if (!sequential) {
+    disconnectLoadMoreObserver()
+    return
+  }
+  // 进入顺序模式却还没有已加载前缀（如桌面深位置 / 删除后缩窄视口）：补拉第一页
+  if (store.sequentialLoaded === 0 && store.total !== null && store.total > 0) {
+    requestNextPage()
+  }
+  void nextTick(() => setupLoadMoreObserver())
+})
+
+/** 哨兵出现 / 消失（加载态、空态、无匹配行、切模式）时同步观察者 */
+watch(loadMoreSentinel, (element) => {
+  if (!isSequential.value) return
+  if (element === null) {
+    disconnectLoadMoreObserver()
+    return
+  }
+  setupLoadMoreObserver()
+})
 
 // ===== 行选择与删除（#700 / 契约 rest §2.11.4 + §4）=====
 
@@ -465,7 +596,8 @@ function closeDeleteDialog(): void {
  */
 async function confirmDelete(): Promise<void> {
   if (store.deletePending) return
-  await store.deleteSelectedRows(deleteAnchorIndex.value)
+  // #1075：顺序模式下删除后重置回第一页（anchor=0）；桌面保留既有删除前锚点行号
+  await store.deleteSelectedRows(isSequential.value ? 0 : deleteAnchorIndex.value)
   deleteDialogOpen.value = false
 }
 
@@ -682,16 +814,28 @@ function formatCell(value: DataBrowserRow[string] | undefined): string {
   return value === null || value === undefined ? 'NULL' : String(value)
 }
 
-onMounted(() => { void store.init() })
+onMounted(() => {
+  void store.init()
+  // 窄屏首帧即可能已有哨兵（初始表格分支），挂载后同步一次观察者
+  void nextTick(() => setupLoadMoreObserver())
+})
 onBeforeUnmount(() => {
   cancelScrollIdle()
   cancelAllFilterTimers()
+  disconnectLoadMoreObserver()
+  sequentialMediaQuery?.removeEventListener('change', handleSequentialMediaChange)
   disposeColumnWidths()
 })
 </script>
 
 <template>
-  <div class="data-view" :class="{ 'data-view--resizing': isColumnResizing }">
+  <div
+    class="data-view"
+    :class="{
+      'data-view--resizing': isColumnResizing,
+      'data-view--sequential': isSequential,
+    }"
+  >
     <div class="page-header data-view__header">
       <div class="data-view__heading">
         <h1 class="data-view__title">数据管理</h1>
@@ -1010,13 +1154,18 @@ onBeforeUnmount(() => {
 
             <!-- 数据区：竖向滚动仍由 RecycleScroller 承担（#734 不碰虚拟滚动与 item-size） -->
             <div v-if="!hasNoMatchingRows" class="data-view__body">
-              <!-- items 长度 = total：总高映射数据库行号；未加载项由默认插槽渲染骨架 -->
+              <!-- 桌面：items 长度 = total，总高映射数据库行号；未加载项由默认插槽渲染骨架。
+                   #1075 顺序模式：同一 RecycleScroller 复用 page-mode，items 只含已加载前缀（无骨架），
+                   显式 scroll-parent=window 走页面级滚动（避免 .data-view__scroll 的横滚容器
+                   被自动滚动父级探测误判） -->
               <RecycleScroller
                 ref="scrollerRef"
                 class="data-view__scroller"
-                :items="store.rows"
+                :items="isSequential ? sequentialRowSlots : store.rows"
                 :item-size="ROW_HEIGHT"
                 key-field="index"
+                :page-mode="isSequential"
+                :scroll-parent="isSequential ? pageScrollParent : undefined"
                 @scroll="handleScroll"
               >
                 <template #default="{ item }">
@@ -1049,6 +1198,34 @@ onBeforeUnmount(() => {
               </RecycleScroller>
             </div>
           </div>
+        </div>
+
+        <!-- #1075 窄屏顺序加载 footer：计数 + 显式「加载更多」（加载中禁用 / 失败可重试 /
+             全部加载完「已全部加载」）+ 触底哨兵（距底约一屏自动加载下一页）。
+             降级 / 空表不走表格分支；有过滤且 0 行（无匹配行）不渲染本 footer -->
+        <div
+          v-if="isSequential && !hasNoMatchingRows"
+          class="data-view__load-more"
+          data-test="data-load-more-foot"
+        >
+          <span
+            v-if="store.total !== null"
+            class="data-view__loaded-count"
+            data-test="data-loaded-count"
+          >已加载 {{ store.sequentialLoaded }} / 共 {{ store.total }} 行</span>
+          <button
+            class="ds-btn ds-btn--secondary ds-btn--sm"
+            type="button"
+            data-test="data-load-more"
+            :disabled="loadMoreDisabled"
+            @click="requestNextPage"
+          >{{ loadMoreLabel }}</button>
+          <!-- 触底哨兵：aria-hidden，仅作 IntersectionObserver 观察目标（无 IO 时按钮兜底） -->
+          <div
+            ref="loadMoreSentinel"
+            class="data-view__load-more-sentinel"
+            aria-hidden="true"
+          ></div>
         </div>
 
         <!-- 有过滤且 0 行：不是「表为空」——保留表头/过滤行，提示调整条件而不是整页空态。
@@ -1572,5 +1749,59 @@ onBeforeUnmount(() => {
   height: var(--spacer-10);
   border-radius: var(--radius-4);
   background: var(--bg-overlay-l2);
+}
+
+/* #1075 窄屏顺序加载（page-mode）：内容随已加载行撑开页面（页面级滚动），不出现内层
+   竖向滚动条、不被 flex:1 / overflow:hidden 裁切；横向滚动容器与冻结首列的既有规则不变。 */
+.data-view--sequential {
+  overflow-y: visible;
+}
+
+.data-view--sequential .data-view__table {
+  flex: none;
+  overflow: visible;
+}
+
+.data-view--sequential .data-view__scroll {
+  flex: none;
+  overflow-y: visible;
+}
+
+.data-view--sequential .data-view__grid {
+  height: auto;
+}
+
+.data-view--sequential .data-view__body {
+  flex: none;
+  overflow: visible;
+}
+
+.data-view--sequential .data-view__scroller {
+  height: auto;
+}
+
+/* 顺序加载 footer（#1075）：已加载计数 + 「加载更多」按钮 + 触底哨兵 */
+.data-view__load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border-top: 1px solid var(--border-neutral-l1);
+  background: var(--bg-base-secondary);
+}
+
+.data-view__loaded-count {
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.data-view__load-more-sentinel {
+  width: 100%;
+  height: 1px;
 }
 </style>
