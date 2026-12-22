@@ -1594,7 +1594,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     EXPECT_TRUE(saw_ui_line("[stop] ", "reason=shutdown"))
         << "stg_demo did not output [stop] on shutdown";
     EXPECT_EQ(unexpected_ui_instance_count_, 0U)
-        << "OUTPUT_UI frame with instance_id != stg_demo observed (identity boundary)";
+        << "OUTPUT_UI frame with instance_id outside expected_ui_instances_ observed "
+           "(identity boundary)";
     // 1b-9. Stop 受理即 enabled=false 并持久化 (契约 process 期望运行态),
     //       策略条目保留在 dztraderd.json (Stop 只停进程, 不删条目)。
     {

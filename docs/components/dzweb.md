@@ -429,7 +429,7 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **测试**：端点 / 预检顺序 / guard / available 扫描单测在 `apps/webui/tests/td_gateway_controller_test.cpp`；跨进程 E2E 在 `apps/master/tests/smoke/smoke_test.cpp` 的 `SmokeTdLifecycleTest`（动态 start → `process_config` 条目 + Running → 加账户 `RTN_TD_CONFIG` 与注册表可见 → 带账户 DELETE 回 409 → 删账户 → DELETE 移除 → master 重启不再拉起）。
 - **已知边界**：移除 guard 基于注册表**投影**判定，预检通过与 `Remove` 下发之间的并发 `AddAccount` 仍可能让账户复活（契约 rest §2.10「投影窗口」，ADR 0045 同源已知限制）；接口有账户且 exe 丢失时无法从 UI 删除（需修复部署或手工改配置）。
 
-## 策略管理（#1006 / #1007，契约 rest §2.14 / webui-ws §2.2）
+## 策略管理（#1006 / #1007，契约 rest §2.14 / webui-ws §2.2 / §2.3）
 
 策略页数据源为 `process_config` / `process_status` 镜像（不新建真相源）；策略判据唯一为条目 `category=="strategy"`（`platform::is_strategy_process_config`）。列表与状态对登录用户开放，写操作与内容读取仅 admin。
 

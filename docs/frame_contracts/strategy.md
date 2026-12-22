@@ -134,7 +134,7 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 
 **策略 I/O** 是策略控制台中用户输入与策略输出的持久化记录（不是日志）：`UI_INPUT` 每条输入与 `OUTPUT_UI` 每条输出各为一条记录，字段 = 策略 ID、方向（`in`/`out`）、UTC 毫秒时间戳（主进程收到帧的时刻）、完整原文（最大到 SDK 单页上限约 1 MiB，不截断、不设字节上限；非法 UTF-8 字节落库前替换为 U+FFFD）。
 
-**归属与路径**：主进程是策略库 `strategy.db`（`$DZTRADER_HOME/db/strategy.db`）的唯一写者，dzweb 只读查询；master 启动期先于 SHM 与子进程建库/迁移，损坏或版本不符时连同 `-wal`/`-shm` 改名保留后新建、不阻塞启动；dzweb 探测到库缺失/版本不符/损坏时返回降级空态、不重建（契约 rest §2.14）；不与其它库 `ATTACH`。首期表 `strategy_io`（决策与 schema 见 ADR 0090）。
+**归属与路径**：主进程是策略库 `strategy.db`（`$DZTRADER_HOME/db/strategy.db`）的唯一写者，dzweb 只读查询；master 启动期先于 SHM 与子进程建库/版本校验（schema 无迁移链），损坏或版本不符时连同 `-wal`/`-shm` 改名保留后新建、不阻塞启动；dzweb 探测到库缺失/版本不符/损坏时返回降级空态、不重建（契约 rest §2.14）；不与其它库 `ATTACH`。首期表 `strategy_io`（决策与 schema 见 ADR 0090）。
 
 **写入路径**：主进程在 io_context 线程解析 `UI_INPUT`/`OUTPUT_UI` 后只做纯内存入队（不执行 SQLite）；独立后台写线程消费有界队列（容量写死），溢出丢最旧、累计丢弃计数并限频 WARN，绝不阻塞 io_context；批量短事务写入。
 

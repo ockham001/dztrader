@@ -21,7 +21,7 @@
 5. **B 无 `Date`/`Time`/报价查询**（§12、§14 第 22 条）：时间只能靠 `ctx.bar_index()` 计数或 Tier 1 的进出场日期/时间；`Q_BidPrice`/`Q_AskPrice` 等报价查询不提供。
 6. **无撤单/委托管理/算法下单**（§6、§13、§14 第 12/24 条）：v1 不跟踪 `ORDER_REPORT`、不撤单、不确认成交，td 拒单只能从 td 日志排查。
 7. **逻辑账不感知成交与账户实际持仓**（§6/§6.2）：交易意图即时虚拟成交（TB 虚拟账户口径），成交/委托/持仓/资金回报全部忽略；实际与逻辑的偏差由操作员一键同步处理（平台/WebUI 能力，v1 未实现）。
-8. **运行期命令的框架侧边界**（§8）：框架侧 `UI_INPUT`/`OUTPUT_UI` 字符串协议的解析与执行已落地；主进程落库、dzweb 控制台入口、权限、请求关联、历史/实时/输入回显与展示已由 #1010–#1013 落地（契约 strategy / rest §2.14 / webui-ws），框架不管理 wire 传输与持久化。
+8. **运行期命令的框架侧边界**（§8）：框架侧 `UI_INPUT`/`OUTPUT_UI` 字符串协议的解析与执行已落地；主进程落库、dzweb 控制台入口、权限、历史/实时/输入回显与展示已由 #1010–#1013 落地（契约 strategy / rest §2.14 / webui-ws；注册结果的 `request_id` 关联见 #1006 / 契约 webui-ws `strategy_register_result`），框架不管理 wire 传输与持久化。
 9. **多品种 + 大 `max_lookback` 的 18:00 回卷超出预算**（实测与偏差分析见 §4.4「实测」/§10）：单品种（v1 常态）无问题；「50 品种 × `max_lookback=1440`」预算场景实测超出 §4.4 估算与 0.2ms 停顿上限。多品种部署前按实际配置复测，必要时限制单进程品种数 / `max_lookback` 或走 §10 备选 B「镜像环形」升级路径。
 
 **竞价窗口内事件**：B 契约已包含竞价相位（[ADR 0032](../adr/0032-auction-window-strategy-events.md)）——Open 竞价窗口内正常触发三事件、`ctx.is_auction()` 标识相位；框架侧已实现并**已接入生产路径**：交易小节/竞价窗口表来自行情库 `market.db`（§5.5），生产入口即按真实竞价窗口生效；仅数据源不可用降级到退化表时竞价 tick 才按普通 tick 处理、`ctx.is_auction()` 恒 false。
@@ -917,7 +917,7 @@ status | quit
 ```
 
 - **字符串协议**：`UI_INPUT`/`OUTPUT_UI` 的 payload 都是 UTF-8 文本；命令是空白分隔的 token 行（命令名 + 参数），不引入 JSON/引号语法；参数只接受平台标识/数字/日期（不含空白）；`sync`/`nosync`/`market` 为小写关键字。解析失败、未知命令、参数个数/取值错误 → 单行错误字符串（形态 `invalid command | reason=…`），内存不变；成功 → 结果字符串。解析结果恰有「命令」或「错误」之一。
-- 结果输出：正常结果与错误行写 `OUTPUT_UI`（字符串），关键错误同时 `dz_notify_ui`；dzweb 的入口、权限、请求关联、落库与展示由平台侧控制台（#1010–#1013）提供，框架只负责解析与执行命令。
+- 结果输出：正常结果与错误行写 `OUTPUT_UI`（字符串），关键错误同时 `dz_notify_ui`；dzweb 的入口、权限、落库与展示由平台侧控制台（#1010–#1013）提供，框架只负责解析与执行命令。
 - 增删改账户命令默认 **nosync**；`instrument del` 同样支持 `[sync|nosync] [market]`（默认 nosync）；`sync` 按 §6.2 发同步/平仓单；`market` 只对同步单生效（默认对手价）。命令语义见 §6.2 与 ADR 0028/0030。
 - 命令成功后 A 写回配置（原子）；失败则内存不变、返回错误行。`param set` 成功后通过 `on_params_update` 通知策略重读。
 - 命令与配置中的账户标识只是平台账户 id 字符串；账户的登录/凭据/交易接口归属属于平台（td 配置），框架不管理。
@@ -926,7 +926,7 @@ status | quit
 
 ## 8. 动态管理
 
-> **代码落点**：入口只有一个——`BarStrategyManager::on_ui_input` 接 `DZ_FRAME_UI_INPUT`，文法解析在 `dztrader/bar_strategy/command.h`（`command_internal::parse_command` / `CommandKind` / `Command`，纯函数、只依赖标准库），命令实现在 `bar_strategy/manager.h`（`execute_command` 分派到 12 个 `run_instrument_*` / `run_account_*` / `run_param_*` / `run_status` / `run_quit` 实现）。执行原语复用既有 ctx 出口：`bar_strategy/execution.h` 的 `resolve_sync_price()`（对手价 / 最新价回退 / 市价）与 `TickSnapshot` 的 `last_price` / `bid_price` / `ask_price`；`bar_strategy/context.h` 的 `submit_sync_order()` / `submit_sync_close_orders()` / `publish_zero_all_accounts()` / `publish_account_wildcard_zero()` / `logical_position_for()` / `logical_position_with_scale()`——同步单仍走**唯一**的 `submit_order` 出口（限价路径照常 tick 对齐 + 涨跌停夹取），清零上报仍走**唯一**的 `publish_position` 出口。**没有帧号、帧结构、导出符号变化**。命令的 wire 入口、权限、请求关联、落库与展示归平台侧控制台（#1010–#1013），框架只负责解析与执行。
+> **代码落点**：入口只有一个——`BarStrategyManager::on_ui_input` 接 `DZ_FRAME_UI_INPUT`，文法解析在 `dztrader/bar_strategy/command.h`（`command_internal::parse_command` / `CommandKind` / `Command`，纯函数、只依赖标准库），命令实现在 `bar_strategy/manager.h`（`execute_command` 分派到 12 个 `run_instrument_*` / `run_account_*` / `run_param_*` / `run_status` / `run_quit` 实现）。执行原语复用既有 ctx 出口：`bar_strategy/execution.h` 的 `resolve_sync_price()`（对手价 / 最新价回退 / 市价）与 `TickSnapshot` 的 `last_price` / `bid_price` / `ask_price`；`bar_strategy/context.h` 的 `submit_sync_order()` / `submit_sync_close_orders()` / `publish_zero_all_accounts()` / `publish_account_wildcard_zero()` / `logical_position_for()` / `logical_position_with_scale()`——同步单仍走**唯一**的 `submit_order` 出口（限价路径照常 tick 对齐 + 涨跌停夹取），清零上报仍走**唯一**的 `publish_position` 出口。**没有帧号、帧结构、导出符号变化**。命令的 wire 入口、权限、落库与展示归平台侧控制台（#1010–#1013），框架只负责解析与执行。
 
 - **启动**：读配置并校验（`period_sec`/`instruments`/`accounts`/`max_scale`/取整策略）→ 立即 `dz_subscribe` 全部品种（§5.3 步骤 1）→ 查合约元数据（每品种一次；`Missing`/`Invalid` 只跳过该品种）→ 对每个品种建 `InstrumentNode`（ctx 注入 `DzContext*`/账户表只读指针/`ParamStore*`，价格数组按 `buffer_bars` 一次分配、B 于 `on_init` 创建用户序列，此时 `bar_index == -1`、窗口为空）→ 逐品种加载历史（`dz_db_query_bar`）并静默填窗 + 回放（§5.3；回放期虚拟成交）→ 排空缓冲 tick 续接 live → 全部完成后一次性上报各账户逻辑持仓 → 进入 live。历史不可用（归档域未实现）时按冷启动：静默填窗从 live 开始，逻辑持仓为 0。
 - **instrument add `<id>`**：查合约元数据（必需字段缺失则该命令失败、进程继续）→ 订阅该品种（`dz_subscribe`，追加）→ 建 `InstrumentNode`（`on_init`）→ 该品种自己的锚点 = 本次加载历史的最早一根；有历史则静默填窗 + 回放，无历史则冷启动静默填窗 → 补报该品种各账户逻辑持仓 → 进入 live。
@@ -1161,7 +1161,7 @@ status | quit
 13. 参数元数据与寻优。
 14. 品种加载次线程化（预留：数据与上下文可整块移交线程，无 ThreadLocal 隐藏状态）。
 15. 配置目录可写性：**已由主进程注入 `DZTRADER_STRATEGY_HOME` 解决**（取策略条目 `work_dir`，缺省入口目录，带尾分隔符；SDK `DzContext()` 优先读该环境变量，缺省回落 exe 目录）；部署目录只读时在策略条目登记可写 `work_dir` 即可。
-16. UI_INPUT/OUTPUT_UI 字符串命令协议与 dzweb 控制台入口：框架侧解析/执行/字符串结果**已落地**（§7/§8）；主进程落库、dzweb 入口/权限/请求关联/实时订阅/输入回显/结果展示已由 #1010–#1013 落地（契约 strategy / rest §2.14 / webui-ws），本项关闭。
+16. UI_INPUT/OUTPUT_UI 字符串命令协议与 dzweb 控制台入口：框架侧解析/执行/字符串结果**已落地**（§7/§8）；主进程落库、dzweb 入口/权限/实时订阅/输入回显/结果展示已由 #1010–#1013 落地（契约 strategy / rest §2.14 / webui-ws）；请求关联仅注册结果的 `request_id`（#1006 / `strategy_register_result`，契约 webui-ws）。本项关闭。
 17. Tier 1 记账口径：**已定稿**（§6.1：盈亏乘 `volume_multiple`、极值在 bar 收盘前更新并在平仓后归零、`entries` 按开仓段计数、`bars_since_*` 边界、`current_contracts` 非负）；实现按此落测试 oracle。
 18. td AUTO 开平解析（issue #82）：v1 直接发 AUTO，td 未修复前实盘单被拒属**已知限制**（框架逻辑账照常推进，实盘/逻辑偏差由操作员一键同步处理）；#82 是实盘联调前置，不阻塞框架开发与合并。实现 td 侧时需新 ADR supersede [ADR 0008](../adr/0008-td-position-model.md) 决策 5。
 19. 回放续仓：**机制已落地**，但默认历史源仍指向归档域 stub（#4），因此 v1 生产路径实际恒冷启动；归档域接上后自动启用。回放深度不足以覆盖持仓周期时恢复不完整；需要明确操作员流程（先一键同步/清仓再启动）。
