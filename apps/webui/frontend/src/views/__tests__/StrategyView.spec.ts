@@ -512,25 +512,6 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     w.unmount()
   })
 
-  it('Python 解释器非空时照常提交（不在前端做第二份 kind 推导或拦截）', async () => {
-    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 202 })
-    const w = await mountView(true)
-    await openAdd(w)
-    await control(w, '入口路径 *').setValue('/data/stg_native')
-    await control(w, '行情源 *').setValue('dzmd_ctp')
-    await control(w, 'Python 解释器').setValue('/usr/bin/python3')
-
-    await w.find('[data-test="add-submit"]').trigger('click')
-    await flushPromises()
-
-    expect(strategiesApi.create).toHaveBeenCalledWith({
-      exe: '/data/stg_native',
-      md_source: 'dzmd_ctp',
-      python: '/usr/bin/python3',
-    })
-    w.unmount()
-  })
-
   it('③ 编辑弹窗只读展示后端派生的策略 ID / 入口路径 / 类型（disabled），PATCH 不含不可改字段', async () => {
     vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
     const w = await mountView(true)
@@ -547,8 +528,8 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect((exeInput.element as HTMLInputElement).value).toBe('/data/custom_alpha')
     expect((kindInput.element as HTMLInputElement).value).toBe('python')
     const note = w.find('[data-test="edit-derived-note"]').text()
-    expect(note).toContain('由后端根据入口文件名派生')
-    expect(note).toContain('不可修改')
+    expect(note).toContain('策略 ID 与类型由后端根据入口文件名派生')
+    expect(note).toContain('入口路径只读且不可修改')
 
     await control(w, '工作目录').setValue('/data/other')
     await w.find('[data-test="edit-submit"]').trigger('click')

@@ -61,7 +61,7 @@ bool TdAccountCtrl::is_registered_process_name(const std::string& name) const {
     }
     // 进程命名空间按**形态**预留（契约 td-config §7 的 `stg.*`）：网关前缀（`dzmd_*` /
     // `dztd_*`）已由上方保留名表覆盖（可动态注册，空闲名字明天可能被占用）；策略判据是
-    // process_config 的 `category=="strategy"` 而非名字前缀（已注册策略名由上方镜像查询
+    // process_config 的 `category=="strategy"` 而非名字前缀（已注册策略 ID 由上方镜像查询
     // 命中）。`stg.` 不在系统保留名表里（策略 ID 允许 `stg.` 开头），仅作内部通道身份
     // 命名空间，因此在账户 ID 侧单独保留。
     return name.starts_with("stg.");

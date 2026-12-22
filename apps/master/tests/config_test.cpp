@@ -764,6 +764,18 @@ TEST_F(ConfigTest, ParseStrategyRejectsDuplicateIdCaseInsensitive) {
     EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
 }
 
+// 策略 ID 与其它进程共用镜像键空间：与非策略进程名 ASCII 大小写冲突 → 拒绝加载
+TEST_F(ConfigTest, ParseStrategyRejectsNonStrategyProcessNameConflictCaseInsensitive) {
+    const auto strategies = tmp_dir_ / "strategies";
+    const nlohmann::json config = {
+        {"md", {{"dzmd_ctp", nlohmann::json::object()}}},
+        {"internal", {{"Alpha", nlohmann::json::object()}}},
+        {"strategy", nlohmann::json::array(
+                         {{{"exe", (strategies / "alpha").string()}, {"md_source", "dzmd_ctp"}}})}};
+    write_json(config.dump());
+    EXPECT_THROW(parse_master_json(config_path_), std::runtime_error);
+}
+
 // 策略 ID 允许点分段与 stg. 前缀
 TEST_F(ConfigTest, ParseStrategyAllowsDottedAndPrefixedId) {
     const auto strategies = tmp_dir_ / "strategies";

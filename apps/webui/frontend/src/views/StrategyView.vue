@@ -878,7 +878,7 @@ function closeConsoleSettings(): void {
     <Modal :open="editOpen" :title="`编辑元数据: ${editTarget?.name ?? ''}`" @close="closeEditModal">
       <div v-if="editTarget" class="strategy-form">
         <p class="strategy-form__readonly-note" data-test="edit-derived-note">
-          策略 ID、入口路径与类型由后端根据入口文件名派生，只读且不可修改；仅提交发生变化的可改字段
+          策略 ID 与类型由后端根据入口文件名派生；入口路径只读且不可修改；仅提交发生变化的可改字段
         </p>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-name')">策略 ID</label>

@@ -82,10 +82,12 @@ nlohmann::json strategy_item_json(const std::string& name,
                                   const ProcessMirror* mirror) {
     nlohmann::json item = nlohmann::json::object();
     item["category"] = "strategy";
+    // name 即 process_config 镜像 key（master 只写入由 exe 派生的策略 ID，契约 rest §2.14）。
     item["name"] = name;
     const std::string exe = strategy_json_string(config, "exe");
     item["exe"] = exe;
-    // kind 为派生值（契约 rest §2.14）：优先取镜像配置，缺失/非字符串/空时由 exe 兜底派生。
+    // kind 为派生值（契约 rest §2.14）：镜像配置是 master 写入的权威值（携带派生 kind）；
+    // 镜像缺失/非字符串/空时由 exe 兜底派生，避免输出空 kind。
     std::string kind = strategy_json_string(config, "kind");
     if (kind.empty()) {
         kind = platform::infer_strategy_kind(exe);

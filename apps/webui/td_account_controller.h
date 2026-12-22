@@ -123,7 +123,7 @@ private:
     /// `dzsysmon`/`dzmd_`/`dztd_`，来自平台单一登记表，ASCII 大小写不敏感）；已注册进程查
     /// 进程配置镜像；`stg.*` 前缀按形态预留（内部通道身份命名空间，`stg.` 不在系统保留名
     /// 表里——策略 ID 允许 `stg.` 开头，`.` 已被账户 ID 字符集禁止）。策略判据是
-    /// process_config 的 `category=="strategy"` 而非名字前缀，已注册策略名由镜像命中。
+    /// process_config 的 `category=="strategy"` 而非名字前缀，已注册策略 ID 由镜像命中。
     bool is_registered_process_name(const std::string& name) const;
 
     /// 预检 4：`account_id` 通用层校验（非空 / ≤31 字节 / ASCII 可见字符集（禁 `:`、`/`、

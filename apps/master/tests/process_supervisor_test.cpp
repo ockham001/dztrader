@@ -139,7 +139,7 @@ protected:
         ProcessEntry entry;
         entry.name = name;
         entry.category = Category::Strategy;
-        // 策略身份由入口 exe basename 派生：为每个策略名准备同名入口（指向 test_worker），
+        // 策略身份由入口 exe basename 派生：为每个策略 ID 准备同名入口（指向 test_worker），
         // 避免多个策略共享 worker_exe_ 导致持久化策略 ID 冲突。
         const auto bin_dir = tmp_dir_ / "strategy_bins";
         std::filesystem::create_directories(bin_dir);

@@ -46,10 +46,8 @@ inline constexpr ReservedProcessName kReservedProcessNames[] = {
     {"dztd_", ReservedNameMatch::Prefix, ProcessKind::GatewayTd},
 };
 
-/// ASCII 大小写工具（保留名匹配与策略身份规则共用同一份实现，避免 ASCII 大小写口径漂移）。
-/// 仅 A–Z → a–z，不触碰非 ASCII 字节。
-
-/// ASCII 单字符小写。
+/// ASCII 单字符小写（仅 A–Z → a–z，不触碰非 ASCII 字节；保留名匹配与策略身份规则共用
+/// 同一份实现，避免 ASCII 大小写口径漂移）。
 inline constexpr char ascii_lower_char(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }

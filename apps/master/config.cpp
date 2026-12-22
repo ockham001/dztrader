@@ -343,12 +343,17 @@ Config parse_master_json(const std::filesystem::path& config_path) {
 
     // strategy section (数组)
     if (data.contains("strategy") && data["strategy"].is_array()) {
-        std::unordered_set<std::string> strategy_lookup_keys;
+        // 查重口径与注册/REST 预检一致：与全部已加载进程名及策略之间按 ASCII 小写比较。
+        std::unordered_set<std::string> lookup_keys;
+        for (const auto& existing : cfg.entries) {
+            lookup_keys.insert(platform::strategy_id_lookup_key(existing.name));
+        }
         for (const auto& val : data["strategy"]) {
             ProcessEntry entry = parse_strategy_entry(val);
-            if (!strategy_lookup_keys.insert(platform::strategy_id_lookup_key(entry.name)).second) {
+            if (!lookup_keys.insert(platform::strategy_id_lookup_key(entry.name)).second) {
                 throw std::runtime_error(std::format(
-                    "duplicate strategy id (case-insensitive) | strategy={}", entry.name));
+                    "strategy id conflicts with existing process (case-insensitive) | strategy={}",
+                    entry.name));
             }
             cfg.entries.push_back(std::move(entry));
         }

@@ -840,7 +840,7 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
     }
     const std::string& name = result.name;
     // 重名检查按 ASCII 大小写不敏感：遍历 registry 全部条目（含非策略条目，防止镜像键
-    // 冲突），store 精确兜底。命中即拒绝且不改配置/registry/文件。
+    // 冲突；registry 与 process_config_store 同步维护）。命中即拒绝且不改配置/registry/文件。
     const std::string lookup_key = platform::strategy_id_lookup_key(name);
     bool duplicate = false;
     if (supervisor_) {
@@ -850,9 +850,6 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
                 break;
             }
         }
-    }
-    if (!duplicate && process_config_store_ && process_config_store_->find(name) != nullptr) {
-        duplicate = true;
     }
     if (duplicate) {
         SPDLOG_WARN("strategy register rejected, already exists | request_id={} name={}",

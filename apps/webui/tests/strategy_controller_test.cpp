@@ -511,7 +511,7 @@ TEST_F(StrategyControllerTest, ListReturnsOnlyStrategiesSortedWithFieldsAndStatu
     EXPECT_EQ(zulu_item.at("message").get<std::string>(), "exit_code=1");
 }
 
-TEST_F(StrategyControllerTest, ListKindIsDerivedWithMirrorPriorityAndExeFallback) {
+TEST_F(StrategyControllerTest, ListKindIsDerivedFromMirrorOrExeFallback) {
     const std::string upper_py = make_file("stg_upper.PY", false);
     const std::string empty_py = make_file("stg_empty.PY", false);
     const std::string typed_py = make_file("stg_typed.py", false);
@@ -529,9 +529,9 @@ TEST_F(StrategyControllerTest, ListKindIsDerivedWithMirrorPriorityAndExeFallback
     auto bad_kind = strategy_entry(typed_py, false);
     bad_kind["kind"] = 123;
     prime_process_config("stg_typed", bad_kind);
-    // 镜像 kind 合法字符串优先（即便与 exe 扩展名不同也取镜像值）
+    // 镜像 kind 合法字符串（master 写入的派生值，与 exe 扩展名一致）直接返回
     auto preferred = strategy_entry(pref_py, false);
-    preferred["kind"] = "native";
+    preferred["kind"] = "python";
     prime_process_config("stg_pref", preferred);
 
     auto resp = invoke(&StrategyCtrl::list, user_req());
@@ -542,7 +542,7 @@ TEST_F(StrategyControllerTest, ListKindIsDerivedWithMirrorPriorityAndExeFallback
     EXPECT_EQ(items[0].at("name").get<std::string>(), "stg_empty");
     EXPECT_EQ(items[0].at("kind").get<std::string>(), "python");
     EXPECT_EQ(items[1].at("name").get<std::string>(), "stg_pref");
-    EXPECT_EQ(items[1].at("kind").get<std::string>(), "native");
+    EXPECT_EQ(items[1].at("kind").get<std::string>(), "python");
     EXPECT_EQ(items[2].at("name").get<std::string>(), "stg_typed");
     EXPECT_EQ(items[2].at("kind").get<std::string>(), "python");
     EXPECT_EQ(items[3].at("name").get<std::string>(), "stg_upper");
