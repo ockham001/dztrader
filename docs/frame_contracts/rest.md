@@ -1693,7 +1693,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 **修改元数据**（`PATCH /api/strategies/{id}`，admin）：
 
 - 目标必须为已注册策略（否则 404 `strategy_not_found`）；请求体为 JSON 对象，非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`。
-- body 为 ProcessConfig 增量 patch（RFC 7386；语义与契约 process 的 `SET_PROCESS_CONFIG` 同源）。仅接受 `args` / `env` / `restart` / `md_source` / `work_dir` / `python` / `config_path` / `readme_path` / `logs_dir`；出现 `name` / `exe` / `kind` / `enabled` / `category` / `display_name` 任一 → 400 `immutable_field`。
+- body 为 ProcessConfig 增量 patch（RFC 7386；语义与契约 process 的 `SET_PROCESS_CONFIG` 同源；可选字段 `python`/`config_path`/`readme_path`/`logs_dir` 空串=清除）。仅接受 `args` / `env` / `restart` / `md_source` / `work_dir` / `python` / `config_path` / `readme_path` / `logs_dir`；出现 `name` / `exe` / `kind` / `enabled` / `category` / `display_name` 任一 → 400 `immutable_field`。
 - 通过则写 `SET_PROCESS_CONFIG`（target=策略 ID），返回 200 `{"ok":true}`——**仅表示已写事件通道，不代表已生效**；生效以 WS `process_config` 全量为准。
 - 主进程侧校验失败 / 持久化失败按总则 §8 四件套（旧值回推 + `NOTIFY_UI`；失败语义见契约 process 的 `SET_PROCESS_CONFIG`），不以 HTTP 4xx 回传；客户端不得用 200 判定成功。
 - 写事件通道失败 → 503（无 `code`）。
@@ -1755,7 +1755,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 **控制台输入**（`POST /api/strategies/{id}/console/input`，admin）：
 
 - 请求体 `{"content": <string>}`；非法 JSON → 400 `invalid_json`；非对象、缺 `content` 或 `content` 非 string → 400 `invalid_body`。
-- 目标必须为已注册策略（否则 404 `strategy_not_found`）；仅 `state=Running` 受理，否则 409 `strategy_not_running`；`content` 超过单页上限 1 MiB → 400 `input_too_long`（**不静默截断**）。
+- 目标必须为已注册策略（否则 404 `strategy_not_found`）；仅 `state=Running` 受理，否则 409 `strategy_not_running`；`content` 超过单页上限（按契约 strategy「页大小约束与单页截断」的页感知公式；默认事件通道页下为 1 MiB）→ 400 `input_too_long`（**不静默截断**）。
 - 通过则写 `UI_INPUT`（帧头 `instance_id`=策略 ID，payload=content），返回 200 `{"ok":true}`；dzweb 在接受输入时向订阅该策略的连接回显 WS `strategy_output`（`direction="in"`，仅订阅连接，契约 webui-ws），非订阅连接不收到。
 - 写通道失败 → 503（无 `code`）且不回显。
 
@@ -1793,14 +1793,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 确定失败 | 400 | `{"error":"invalid log name","code":"invalid_log_name"}` | 日志名不是 `*.log` 单文件名（含路径分隔符 / `..` / 其它后缀） |
 | 确定失败 | 404 | `{"error":"log not found","code":"log_not_found"}` | 登记 `logs_dir` 下不存在该 `.log` 普通文件 |
 | 确定失败 | 404 | `{"error":"file not found","code":"file_not_found"}` | 登记的入口源码 / 配置 / 简介路径在磁盘上不存在或不可读（含保存时配置目标不可读） |
-| 确定失败 | 400 | `{"error":"input too long","code":"input_too_long"}` | 控制台输入 `content` 超过单页上限 1 MiB（不静默截断） |
+| 确定失败 | 400 | `{"error":"input too long","code":"input_too_long"}` | 控制台输入 `content` 超过单页上限（按契约 strategy 页感知公式；默认事件通道页下为 1 MiB；不静默截断） |
 | 状态保护 | 409 | `{"error":"strategy not running","code":"strategy_not_running"}` | 控制台输入时策略 `state != Running` |
 | 确定失败 | 400 | `{"error":"invalid console config","code":"invalid_console_config"}` | 保留配置缺字段 / 非正整数 / 类型错误 |
 | 基础设施不可用 | 503 | `{"error":"shm writer not available"}` / `{"error":"shm write failed"}` | 写事件通道不可用或写入失败（本节写端点）；**无 `code`**，可重试 |
 | 读降级（非错误） | 200 | `{"available":false,"reason":<code>}` | 策略库缺失 / 版本不符 / 损坏 / 打开或查询失败；`reason` 取 §2.9.8 五码（not_found / schema_mismatch / open_failed / busy / query_failed）；不重建库、不返回 5xx |
 | 镜像未就绪 | 503 | `{"error":"strategy console config not available"}` | `GET /api/strategy-console/config` 读镜像时镜像尚未就绪（§2.8 先例，**无 `code`**） |
-
-**契约先行标注**（待实现符号；实现落地后移除对应标注）：
 
 ---
 

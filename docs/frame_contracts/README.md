@@ -49,7 +49,7 @@
 ## 范围与遗留
 
 - 本目录覆盖事件通道的低频控制/配置/通知帧。
-- 策略帧契约已收录（见 [strategy](strategy.md)）；`OUTPUT_UI` 已有消费方（dzweb 控制台订阅转发 + 主进程持久化策略 I/O 到策略库，契约 strategy / 契约 rest §2.14），`SET_LOGICAL_POSITION` 的 dzweb 消费与 WS/REST 映射仍未接线；策略管理 REST/WS 已按契约登记（未实现部分由 general §11.3 checklist 跟踪）。
+- 策略帧契约已收录（见 [strategy](strategy.md)）；`OUTPUT_UI` 已有消费方（dzweb 控制台订阅转发 + 主进程持久化策略 I/O 到策略库，契约 strategy / 契约 rest §2.14），`SET_LOGICAL_POSITION` 的 dzweb 消费与 WS/REST 映射仍未接线；策略管理 REST/WS 已按契约登记并落地（#1006–#1013），本波待实现符号标注已随各票清理，仅余 general 的 planned_widget 标注（#246）。
 - **未覆盖**（后续独立契约）：交易帧的其余部分——生命周期通知 `DZ_FRAME_NOTIFY_TD_STARTED`/`DZ_FRAME_NOTIFY_TD_STOPPED`（进程级）与 `DZ_FRAME_NOTIFY_TD_CONNECTED`/`DZ_FRAME_NOTIFY_TD_DISCONNECTED`（账户级，`instance_id` = 账户 ID）（其余交易帧均已收录：委托见 td-order、账户登录状态见 account-status、TD 推送见 td-data-sync、配置见 td-config、连接控制见 td-connection、状态见 td-status、风控拒绝见 td-risk-reject、出入金与改密见 td-account-ops、交易数据刷新见 td-refresh）；行情/交易数据帧（`TICK`）、`SYS_SCHED`（帧已移除，见 general §10）。
 
 ## 变更流程

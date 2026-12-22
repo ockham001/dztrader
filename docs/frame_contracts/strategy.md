@@ -6,7 +6,7 @@
 - `SET_LOGICAL_POSITION`：**basic 帧**（仅 `DzFrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为策略 ID。
 - `SCHEDULE`：策略定时器触发帧（`dz_schedule_*`），**仅 SDK 本地合成、不写共享内存**，经 `dz_next_event` 返回；basic 布局 `DzFrameHeader` + `DzScheduleEvent{timer_id}`（16 字节），指针有效期至下一次 `dz_next_event`/`dz_release`。
 
-**身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：全局唯一、不含路径分隔符、≤63 字节，默认取策略条目 `exe` 文件名去扩展名（契约 process）。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口。C++ 策略不设置环境变量时 SDK 仍按可执行文件名（= 默认策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
+**身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：由注册请求与策略条目的 `name` 显式给出（必填，契约 process）；全局唯一、不含路径分隔符、≤63 字节；添加时的命名约定取入口文件名去扩展名（`xxx`/`xxx.exe`/`xxx.py` → `xxx`），v1 主进程与前端不自动派生 ID。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口。C++ 策略不设置环境变量时 SDK 仍按可执行文件名（= 默认策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
 
 **页大小约束与单页截断**：本契约两个变长帧（`UI_INPUT`/`OUTPUT_UI`）的总大小（帧头+扩展头+payload）不得超过通道单页大小；`OUTPUT_UI` 侧由策略 SDK 写侧（`dz_output_ui`）按 `min(1MB, 页大小−帧头开销)` 截断 payload，超出部分丢弃；`UI_INPUT` 侧 UI 投递方须遵循同一单页上限（超上限单条输入由 REST 拒绝，不静默截断，契约 rest §2.14）。读端一律按扩展头 `data_size` 取 payload 长度，不得用 `strlen` 等遇零截断方式。
 
@@ -134,7 +134,7 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 
 **策略 I/O** 是策略控制台中用户输入与策略输出的持久化记录（不是日志）：`UI_INPUT` 每条输入与 `OUTPUT_UI` 每条输出各为一条记录，字段 = 策略 ID、方向（`in`/`out`）、UTC 毫秒时间戳（主进程收到帧的时刻）、完整原文（最大到 SDK 单页上限约 1 MiB，不截断、不设字节上限；非法 UTF-8 字节落库前替换为 U+FFFD）。
 
-**归属与路径**：主进程是策略库 `strategy.db`（`$DZTRADER_HOME/db/strategy.db`）的唯一写者，dzweb 只读查询；master 启动期先于 SHM 与子进程建库/迁移，损坏或版本不符时连同 `-wal`/`-shm` 改名保留后新建、不阻塞启动；dzweb 探测到库缺失/版本不符/损坏时返回降级空态、不重建（契约 rest §2.14）；不与其它库 `ATTACH`。首期表 `strategy_io`（决策与 schema 见 ADR 0090）。
+**归属与路径**：主进程是策略库 `strategy.db`（`$DZTRADER_HOME/db/strategy.db`）的唯一写者，dzweb 只读查询；master 启动期先于 SHM 与子进程建库/版本校验（schema 无迁移链），损坏或版本不符时连同 `-wal`/`-shm` 改名保留后新建、不阻塞启动；dzweb 探测到库缺失/版本不符/损坏时返回降级空态、不重建（契约 rest §2.14）；不与其它库 `ATTACH`。首期表 `strategy_io`（决策与 schema 见 ADR 0090）。
 
 **写入路径**：主进程在 io_context 线程解析 `UI_INPUT`/`OUTPUT_UI` 后只做纯内存入队（不执行 SQLite）；独立后台写线程消费有界队列（容量写死），溢出丢最旧、累计丢弃计数并限频 WARN，绝不阻塞 io_context；批量短事务写入。
 

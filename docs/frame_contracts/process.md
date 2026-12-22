@@ -98,6 +98,7 @@
 - **增量角色（`SET_PROCESS_CONFIG` / `REQUEST_PROCESS_CONTROL` 携带的 config）**：RFC 7386 语义，字段缺失=不修改。
   - 非策略条目可改 `args`/`env`/`restart`/`display_name`；出现任何策略专用字段 = 校验失败。
   - 策略条目可改 `args`/`env`/`restart`/`md_source`/`work_dir`/`python`/`config_path`/`readme_path`/`logs_dir`；**不可改**（出现即校验失败）：`category`/`exe`/`kind`/`enabled`；`name`（策略 ID，作用域标识）不是可改字段；`display_name` 对策略条目拒绝。
+  - 策略条目的可选字段 `python`/`config_path`/`readme_path`/`logs_dir` 以空串赋值表示清除该字段（从条目移除，界面不再展示对应入口）；字段缺失仍为不修改。
 - **策略字段细则**：
   - `exe`：入口绝对路径；`kind` 必须与扩展名一致（`.py` ↔ `python`，其余 ↔ `native`），不一致校验失败；入口不可热改，改入口须移除后重新注册。
   - `work_dir`：缺省为入口所在目录；`config_path`/`readme_path`/`logs_dir` 允许位于入口目录之外，相对路径相对 `work_dir` 解析；三者缺省时界面不展示对应入口（文件/日志读取不提供入口）。`logs_dir` 下仅 `*.log` 文件可作为日志读取；路径字段不得指向系统配置、系统配置目录或入口文件。
