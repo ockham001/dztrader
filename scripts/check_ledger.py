@@ -105,8 +105,8 @@ SELFTEST_NO_MATCH = [
 ]
 
 # #1054 收尾期悬空承诺预检：命中「承诺语气 + 本票号」才报错——与全仓模式共用 PROMISE_RES。
-# 命中行取自 #1013 关单后实际报红的那一行（docs/components/dztraderd.md:124）；现状描述
-# 不含「后续票 / 待 / 由 #N 提供」类承诺语气，不得误报。
+# 命中行取自 #1013 关单后实际报红的那一行（f2c9efc5:docs/components/dztraderd.md:124，已由
+# #1049 清理）；现状描述不含「后续票 / 待 / 由 #N 提供」类承诺语气，不得误报。
 SELFTEST_CLOSING_HITS = [
     ("**后续票范围**：控制台输入与回显已由 #1013 落地、dzweb 侧 WS 实时输出订阅已由 #1012 落地",
      1013),
@@ -646,18 +646,16 @@ def dangling_promises() -> list[tuple[str, int, int, str]]:
     return findings
 
 
-def closing_promise_findings(
-    number: int, paths: list[str] | None = None
-) -> list[tuple[str, int, str]]:
+def closing_promise_findings(number: int) -> list[tuple[str, int, str]]:
     """收尾期悬空承诺预检（#1054）：活跃文档里仍以承诺语气指向本票 #number 的行。
 
     与全仓模式的 dangling_promises() 共用 PROMISE_RES / promise_refs()，区别只在查询对象：
     全仓模式查「被引用的票是否已关闭」，收尾模式查「是否仍指向本票」——收尾时本票还是
-    OPEN，gh 状态判不出来，只能按票号匹配。纯本地读取、不联网；paths 缺省走 doc_files()
-    （已跟踪 + 未跟踪的非 ignore `.md`，含尚未提交的新文档）。
+    OPEN，gh 状态判不出来，只能按票号匹配。纯本地读取、不联网；文档清单走 doc_files()
+    （已跟踪 + 未跟踪且未被 ignore 的 `.md`，含尚未提交的新文档）。
     """
     findings: list[tuple[str, int, str]] = []
-    for rel in (doc_files() if paths is None else paths):
+    for rel in doc_files():
         try:
             lines = Path(rel).read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -679,11 +677,11 @@ def single_issue_report(
 ) -> int:
     """票级台账（#617）：R4 三态 + R6 未勾 AC 计数，判据与全仓模式共用同一组纯函数。
 
-    单票模式**只判 R4 / R6**（与全仓模式的筛选差别不改变判据本身）；合并授权由
+    单票模式默认只判 R4 / R6（与全仓模式的筛选差别不改变判据本身）；合并授权由
     `--authorization` 单独输出，供 closeout 决定 arm 与否——两个面分开，是因为
     「台账是否完整」与「授权是什么」在 closeout 里是两个步骤。
-    `closing=True`（--closing，收尾期，#1054）追加悬空承诺预检：只改收尾这一步的判定，
-    不加开关时行为与开工检查完全一致（docs 可以写「后续票 #n」）。
+    `closing=True`（--closing，收尾期，#1054）追加悬空承诺预检；不加该开关时行为与
+    开工检查完全一致（docs 可以写「后续票 #n」）。
     """
     issue = fetch_issue(number)
     body = issue.get("body") or ""
@@ -749,7 +747,8 @@ def main() -> int:
     parser.add_argument("--ac-window-days", type=int, default=7,
                         help="R6 只检查最近 N 天内关闭的票（默认 7；0 = 只查今天）")
     parser.add_argument("--issue", type=int, metavar="N",
-                        help="只检查这一张票（R4/R6，判据与全仓模式一致；#617）")
+                        help="只检查这一张票（默认 R4/R6；--closing 追加收尾期悬空承诺预检；"
+                             "#617/#1054）")
     parser.add_argument("--closing", action="store_true",
                         help="与 --issue 连用：收尾期悬空承诺预检，命中指向本票的承诺语气即报"
                              " error（#1054）")
@@ -758,7 +757,8 @@ def main() -> int:
     parser.add_argument("--validate-body", metavar="FILE",
                         help="校验将用于 gh issue create 的正文（R4 + 至少一条 AC；#617）")
     parser.add_argument("--selftest", action="store_true",
-                        help="只跑纯函数自测（承诺正则 / R4 三态 / 授权 / 正文 / R6；不联网）")
+                        help="只跑纯函数自测（承诺正则 / 收尾悬空承诺 / R4 三态 / 授权 / "
+                             "正文 / R6；不联网）")
     args = parser.parse_args()
 
     if args.selftest:
