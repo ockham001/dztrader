@@ -3,8 +3,9 @@
 #
 # 避免 gh run watch 每次刷新把整棵 job 树刷进上下文；失败时只打印失败项和链接。
 # **本仓 CI 的触发条件**：ci.yml 的**验证** run 只在 `pull_request` 与 push 到 `main` 时
-# 运行；另有每日 schedule 与手动 workflow_dispatch 触发的缓存预热 run（只跑 cache warm，
-# 验证 job 全 skipped）。本脚本按 commit/branch 自动解析 run 时**只认验证事件
+# 运行；另有每日 schedule 与手动 workflow_dispatch 触发的缓存预热 run（通常只跑 cache
+# warm，验证 job 全 skipped；workflow_dispatch 的 run_perf=true 额外跑 report-only perf）。
+# 本脚本按 commit/branch 自动解析 run 时**只认验证事件
 # push / pull_request**，排除 schedule / workflow_dispatch 预热 run（#1055；显式
 # `--run <id>` 直传 run id 不受此限）。feature 分支只 push 不开 PR 时**永远不会有验证
 # run**——`--sha` 会在 180s 内报错退出，而不是像以前那样空等到 60 分钟总超时。
@@ -323,7 +324,8 @@ case "${1:-}/${2:-}" in
     run/list)
         case ",$json_fields," in
             # main run 回执（#894）：PR MERGED 后按 merge commit 查一次 main 的 ci.yml run。
-            # 字段集带 url 是这条查询的签名（其它 run list 调用只要 databaseId/headSha/status）。
+            # 字段集带 url 是这条查询的签名（其它 run list 调用取 databaseId / event /
+            # status / conclusion 等，不再带 url）。
             *",url,"*)
                 # FAKE_GH_RUNLIST_ERR 模拟取数失败（gh 报错 + 非 0）：只对回执这条查询生效，
                 # 免得把 --new-run / --rerun-failed 的 runlist 夹具一起打红。
@@ -471,6 +473,13 @@ selftest_wait_ci() {
         if [ -f "$tmp/gh-calls" ] && grep -q -- "$1" "$tmp/gh-calls"; then
             _fail "fake gh must not be called with: $1"
         fi
+        return 0
+    }
+    # 字面断言（#1055）：假 gh 不执行 jq，主回执查询的 `--jq` 曾在删 `.[0]` 后仍对数组
+    # 取字段（`[.[] | select(...)] | [...]`）而离线全绿；用固定串钉住扁平化的 `.[] | select`。
+    _want_call_literal() {
+        grep -q -F -- "$1" "$tmp/gh-calls" 2>/dev/null ||
+            _fail "fake gh call missing (literal): $1"
         return 0
     }
     # 调用时序断言（#710）：`--rerun-job` 的核心不变量是「先等 run 结束、再 rerun」，
@@ -931,6 +940,7 @@ EOF
     _want_out "main run 49318317223 completed/failure https://github.com/o/r/actions/runs/49318317223"
     _want_call "pr view 886 --json mergeCommit"
     _want_call "run list --commit 762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1 --workflow ci.yml --branch main"
+    _want_call_literal '--jq .[] | select(.headSha =='
     _want_no_call "pr merge"
     _end
 
@@ -2025,10 +2035,12 @@ fetch_pr_checks() {
 # ---- 验证事件过滤（#1055）----------------------------------------------------
 #
 # ci.yml 除验证事件 pull_request / push-to-main 之外，还有每日 schedule 与手动
-# workflow_dispatch 触发的「缓存预热」run（只跑 Windows cache warm，验证 job 全 skipped；
-# run 50920769347 实测）。按 commit/branch 解析 ci.yml run 时若不过滤 event，预热 run 会
-# 冒充本票 main run：docs-only 合并后 `--status --sha` 误报绿；main push run 红而更晚的
-# schedule run 绿时，`.[0]` 还会掩盖失败（#1048 实测）。
+# workflow_dispatch 触发的「缓存预热」run（通常只跑 Windows cache warm，验证 job 全
+# skipped；run 50920769347 实测只有 cache warm；workflow_dispatch 的 run_perf=true 还会
+# 额外跑 report-only perf）。按 commit/branch 解析 ci.yml run 时若不过滤 event，预热 run 会
+# 冒充本票 main run：docs-only 合并后 `--status --sha` 误报绿（#1048 实测 run
+# 50920769347）；若 main push run 红而更晚的 schedule run 绿，`.[0]` 还会掩盖失败
+# （issue #1055 指出的风险）。
 #
 # 统一口径：按 commit/branch 自动解析 run 的地方只认验证事件 push / pull_request
 # （pull_request 保留 PR head 的 --status --sha / --new-run / --pr 用法）；schedule、
@@ -2046,7 +2058,8 @@ is_verification_event() { # <event>
 }
 
 # 从 "<databaseId>\t<event>" 行里取第一条验证事件的 run id（没有则输出空串）。
-# 各调用点的 `--jq` 统一输出两列（第一列 databaseId、第二列 event）。
+# 调用它的查询用 `--jq` 输出两列（第一列 databaseId、第二列 event）；main_run_for_commit /
+# wait_branch / _newest_failed_run 需要更多列，由各自的循环调用 is_verification_event 过滤。
 first_verification_run_id() {
     local rid event
     while IFS=$'\t' read -r rid event; do
@@ -2145,7 +2158,7 @@ main_run_for_commit() { # <commit-sha>
     local sha="$1" listing rid event status conclusion url
     listing="$("$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --branch main --limit 10 \
         --json databaseId,headSha,event,status,conclusion,url \
-        --jq "[.[] | select(.headSha == \"$sha\")] | [(.databaseId // \"-\"), (.event // \"-\"), (.status // \"-\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
+        --jq ".[] | select(.headSha == \"$sha\") | [(.databaseId // \"-\"), (.event // \"-\"), (.status // \"-\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
         2>/dev/null)" || return $?
     while IFS=$'\t' read -r rid event status conclusion url; do
         [ -n "$rid" ] || continue
