@@ -13,14 +13,16 @@
  * 生效信号是 process_config 全量镜像。启停/移除的 HTTP 200 只表示已写事件通道，
  * pending 清除与生效反馈以 WS 镜像为准（契约 rest §2.14）。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import { useFieldId } from '@/composables/useFieldId'
+import { isStrategyConfig } from '@/composables/processNaming'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
+import { useProcessStore } from '@/stores/process'
 import { useStrategiesStore } from '@/stores/strategies'
 import type {
   StrategyCreateBody,
@@ -31,6 +33,7 @@ import type {
 
 const auth = useAuthStore()
 const store = useStrategiesStore()
+const processStore = useProcessStore()
 const fieldId = useFieldId()
 const strategyConsole = useStrategyConsole()
 
@@ -130,12 +133,17 @@ interface StrategyFormState {
   work_dir: string
   args: string
   env: string
-  restart: string
+  restart_enabled: boolean
+  restart_max_attempts: number | string
+  restart_backoff_sec: number | string
   python: string
   config_path: string
   readme_path: string
   logs_dir: string
 }
+
+const DEFAULT_RESTART_MAX_ATTEMPTS = 3
+const DEFAULT_RESTART_BACKOFF_SEC = 5
 
 function emptyForm(): StrategyFormState {
   return {
@@ -144,7 +152,9 @@ function emptyForm(): StrategyFormState {
     work_dir: '',
     args: '',
     env: '',
-    restart: '',
+    restart_enabled: false,
+    restart_max_attempts: DEFAULT_RESTART_MAX_ATTEMPTS,
+    restart_backoff_sec: DEFAULT_RESTART_BACKOFF_SEC,
     python: '',
     config_path: '',
     readme_path: '',
@@ -159,16 +169,41 @@ function formFromItem(item: StrategyItem): StrategyFormState {
     work_dir: item.work_dir ?? '',
     args: JSON.stringify(item.args ?? [], null, 2),
     env: JSON.stringify(item.env ?? {}, null, 2),
-    restart: JSON.stringify(
-      item.restart ?? { enabled: false, max_attempts: 0, backoff_sec: 0 },
-      null,
-      2,
-    ),
+    restart_enabled: item.restart?.enabled ?? false,
+    restart_max_attempts: item.restart?.max_attempts ?? DEFAULT_RESTART_MAX_ATTEMPTS,
+    restart_backoff_sec: item.restart?.backoff_sec ?? DEFAULT_RESTART_BACKOFF_SEC,
     python: item.python ?? '',
     config_path: item.config_path ?? '',
     readme_path: item.readme_path ?? '',
     logs_dir: item.logs_dir ?? '',
   }
+}
+
+// ===== 已注册行情源下拉（契约 rest §2.14 / DESIGN Strategy management form）=====
+interface MdSourceOption {
+  name: string
+  running: boolean
+}
+
+const MD_SOURCE_WAIT_WARNING = '已登记但未运行，启动策略后将等待其就绪'
+
+/**
+ * 已注册行情源 = process_config 镜像中以 `dzmd_` 开头且非策略条目的条目（与后端
+ * md_source_registered 预检同口径），按 name 升序；仅 state=Running 视为运行中。
+ */
+const mdSourceOptions = computed<MdSourceOption[]>(() => {
+  const options: MdSourceOption[] = []
+  for (const [name, config] of Object.entries(processStore.configs)) {
+    if (!name.startsWith('dzmd_') || isStrategyConfig(config)) continue
+    options.push({ name, running: processStore.statuses[name]?.state === 'Running' })
+  }
+  options.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return options
+})
+
+// ===== Python 解释器条件显示（仅入口扩展名 .py，大小写不敏感）=====
+function isPythonEntryPath(exe: string): boolean {
+  return exe.trim().toLowerCase().endsWith('.py')
 }
 
 // ===== JSON 文本域校验（提交前客户端校验形状；失败不发请求）=====
@@ -208,29 +243,33 @@ function parseEnvField(raw: string, allowNull = false): ParseResult<Record<strin
   return { ok: true, value: out }
 }
 
-function parseRestartField(raw: string): ParseResult<StrategyRestartPolicy> {
-  const parsed = parseJsonText(raw, 'restart')
-  if (!parsed.ok) return parsed
-  const value = parsed.value
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return { ok: false, error: 'restart 必须是 JSON 对象' }
+/** 非负整数解析：数字输入框清空得到空串、小数/负数/非数字一律视为非法（不把空串当 0） */
+function parseNonNegativeInt(raw: number | string): number | null {
+  const text = typeof raw === 'number' ? String(raw) : raw.trim()
+  if (!/^\d+$/.test(text)) return null
+  const value = Number(text)
+  return Number.isSafeInteger(value) ? value : null
+}
+
+/** 重启策略标准控件校验：两数字框始终为非负整数；开启自动重启时 max_attempts 必须 ≥ 1 */
+function parseRestartFields(form: StrategyFormState): ParseResult<StrategyRestartPolicy> {
+  const maxAttempts = parseNonNegativeInt(form.restart_max_attempts)
+  if (maxAttempts === null) {
+    return { ok: false, error: '最大重启次数必须是非负整数' }
   }
-  const o = value as Record<string, unknown>
-  if (typeof o.enabled !== 'boolean') {
-    return { ok: false, error: 'restart.enabled 必须是布尔值' }
+  const backoffSec = parseNonNegativeInt(form.restart_backoff_sec)
+  if (backoffSec === null) {
+    return { ok: false, error: '退避基数（秒）必须是非负整数' }
   }
-  if (typeof o.max_attempts !== 'number' || !Number.isInteger(o.max_attempts) || o.max_attempts < 0) {
-    return { ok: false, error: 'restart.max_attempts 必须是非负整数' }
-  }
-  if (typeof o.backoff_sec !== 'number' || !Number.isInteger(o.backoff_sec) || o.backoff_sec < 0) {
-    return { ok: false, error: 'restart.backoff_sec 必须是非负整数' }
+  if (form.restart_enabled && maxAttempts < 1) {
+    return { ok: false, error: '开启自动重启时最大重启次数必须至少为 1' }
   }
   return {
     ok: true,
     value: {
-      enabled: o.enabled,
-      max_attempts: o.max_attempts,
-      backoff_sec: o.backoff_sec,
+      enabled: form.restart_enabled,
+      max_attempts: maxAttempts,
+      backoff_sec: backoffSec,
     },
   }
 }
@@ -239,6 +278,19 @@ function parseRestartField(raw: string): ParseResult<StrategyRestartPolicy> {
 const addOpen = ref(false)
 const addForm = ref<StrategyFormState>(emptyForm())
 const addFormError = ref<string | null>(null)
+
+const addIsPython = computed(() => isPythonEntryPath(addForm.value.exe))
+// 入口从 .py 切回原生时清空已填解释器（提交时也会按扩展名忽略）
+watch(addIsPython, (isPython) => {
+  if (!isPython) addForm.value.python = ''
+})
+
+const addMdSourceWarning = computed(() => {
+  const src = addForm.value.md_source
+  if (!src) return ''
+  const option = mdSourceOptions.value.find(o => o.name === src)
+  return option && !option.running ? MD_SOURCE_WAIT_WARNING : ''
+})
 
 const addWaiting = computed(() => store.registerPhase === 'waiting')
 const addSuccess = computed(() => store.registerPhase === 'success')
@@ -269,8 +321,8 @@ function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBod
   const exe = form.exe.trim()
   if (!exe) return { ok: false, error: '请填写入口路径' }
   const mdSource = form.md_source.trim()
-  if (!mdSource) return { ok: false, error: '请填写行情源' }
-  const python = form.python.trim()
+  if (!mdSource) return { ok: false, error: '请选择已注册行情源' }
+  const python = isPythonEntryPath(exe) ? form.python.trim() : ''
   const body: StrategyCreateBody = { exe, md_source: mdSource }
   const workDir = form.work_dir.trim()
   if (workDir) body.work_dir = workDir
@@ -297,11 +349,10 @@ function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBod
     }
     body.env = env
   }
-  if (form.restart.trim()) {
-    const r = parseRestartField(form.restart)
-    if (!r.ok) return r
-    body.restart = r.value
-  }
+  // 提交始终显式携带完整 restart 三元组（即使关闭自动重启也带保留值）
+  const restart = parseRestartFields(form)
+  if (!restart.ok) return restart
+  body.restart = restart.value
   return { ok: true, value: body }
 }
 
@@ -331,6 +382,36 @@ const editLocked = computed(() => {
   const id = editTarget.value?.name
   return !!id && !!store.editSubmitting[id]
 })
+
+// 编辑弹窗：当前值若不在已注册列表，保留为带「（未注册）」标注的选项（即使切换后也可选回）
+const editLegacyMdSource = computed(() => {
+  const src = editTarget.value?.md_source ?? ''
+  if (!src) return ''
+  return mdSourceOptions.value.some(o => o.name === src) ? '' : src
+})
+
+const editMdSourceOptions = computed<Array<MdSourceOption & { legacy: boolean }>>(() => {
+  const options = mdSourceOptions.value.map(o => ({ ...o, legacy: false }))
+  if (editLegacyMdSource.value && !options.some(o => o.name === editLegacyMdSource.value)) {
+    options.unshift({ name: editLegacyMdSource.value, running: false, legacy: true })
+  }
+  return options
+})
+
+const editMdSourceWarning = computed(() => {
+  const src = editForm.value.md_source
+  if (!src) return ''
+  if (editLegacyMdSource.value && src === editLegacyMdSource.value) {
+    return `当前行情源 ${src} 未注册：保留当前值不修改则不变更；启动策略前请改选已注册行情源`
+  }
+  const option = mdSourceOptions.value.find(o => o.name === src)
+  return option && !option.running ? MD_SOURCE_WAIT_WARNING : ''
+})
+
+function editMdSourceOptionText(option: MdSourceOption & { legacy: boolean }): string {
+  const state = option.legacy ? '未注册' : option.running ? '运行中' : '未运行'
+  return `${option.name}（${state}）`
+}
 
 function openEditModal(item: StrategyItem): void {
   if (!isAdmin.value) return
@@ -389,8 +470,12 @@ function buildPatch(item: StrategyItem, form: StrategyFormState): ParseResult<St
     }
     if (Object.keys(envPatch).length > 0) patch.env = envPatch
   }
-  if (form.restart.trim() !== initial.restart.trim()) {
-    const r = parseRestartField(form.restart)
+  // 重启策略仅在三元组变化时校验并整体覆盖下发（未改动的旧条目不被无关字段编辑阻塞）
+  const restartChanged = form.restart_enabled !== initial.restart_enabled
+    || String(form.restart_max_attempts).trim() !== String(initial.restart_max_attempts)
+    || String(form.restart_backoff_sec).trim() !== String(initial.restart_backoff_sec)
+  if (restartChanged) {
+    const r = parseRestartFields(form)
     if (!r.ok) return r
     patch.restart = r.value
   }
@@ -685,15 +770,33 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-md-source')">行情源 *</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-md-source')"
-                v-model="addForm.md_source"
-                type="text"
-                placeholder="已注册行情源名，如 dzmd_ctp"
-                :disabled="addLocked"
-              />
-            </div>
+            <select
+              :id="fieldId('add-md-source')"
+              v-model="addForm.md_source"
+              class="ds-select"
+              :disabled="addLocked"
+              data-test="add-md-source-select"
+            >
+              <option value="" disabled>请选择已注册行情源</option>
+              <option v-for="option in mdSourceOptions" :key="option.name" :value="option.name">
+                {{ option.name }}（{{ option.running ? '运行中' : '未运行' }}）
+              </option>
+            </select>
+            <p
+              v-if="mdSourceOptions.length === 0"
+              class="strategy-form__hint"
+              data-test="add-md-source-empty"
+            >
+              暂无已注册行情源，请先在行情源管理页添加
+            </p>
+            <p
+              v-if="addMdSourceWarning"
+              class="strategy-form__hint strategy-form__hint--warning"
+              role="status"
+              data-test="add-md-source-warning"
+            >
+              {{ addMdSourceWarning }}
+            </p>
           </div>
         </div>
         <div class="strategy-form__row">
@@ -745,23 +848,62 @@ function closeConsoleSettings(): void {
           </div>
         </div>
         <div class="strategy-form__row">
-          <label class="strategy-form__label" :for="fieldId('add-restart')">重启策略</label>
+          <span class="strategy-form__label">重启策略</span>
           <div class="strategy-form__control">
-            <textarea
-              :id="fieldId('add-restart')"
-              v-model="addForm.restart"
-              class="ds-textarea"
-              rows="2"
-              placeholder="JSON 对象，如 {'enabled':true,'max_attempts':3,'backoff_sec':5}"
-              :disabled="addLocked"
-              :aria-describedby="fieldId('add-restart-hint')"
-            ></textarea>
-            <p :id="fieldId('add-restart-hint')" class="strategy-form__hint">
-              JSON 对象，必须含 enabled（布尔）、max_attempts、backoff_sec（非负整数）；留空使用默认
+            <label class="ds-check" :for="fieldId('add-restart-enabled')">
+              <input
+                :id="fieldId('add-restart-enabled')"
+                v-model="addForm.restart_enabled"
+                type="checkbox"
+                :disabled="addLocked"
+                data-test="add-restart-enabled"
+              />
+              <span class="ds-check__box"></span>
+              <span>崩溃后自动重启</span>
+            </label>
+          </div>
+        </div>
+        <div class="strategy-form__row">
+          <label class="strategy-form__label" :for="fieldId('add-restart-max-attempts')">最大重启次数</label>
+          <div class="strategy-form__control">
+            <div class="ds-input">
+              <input
+                :id="fieldId('add-restart-max-attempts')"
+                v-model="addForm.restart_max_attempts"
+                type="number"
+                :min="addForm.restart_enabled ? 1 : 0"
+                step="1"
+                :disabled="addLocked || !addForm.restart_enabled"
+                data-test="add-restart-max-attempts"
+                :aria-describedby="fieldId('add-restart-max-attempts-hint')"
+              />
+            </div>
+            <p :id="fieldId('add-restart-max-attempts-hint')" class="strategy-form__hint">
+              开启时至少 1 次；关闭时禁用但保留当前输入值
             </p>
           </div>
         </div>
         <div class="strategy-form__row">
+          <label class="strategy-form__label" :for="fieldId('add-restart-backoff-sec')">退避基数（秒）</label>
+          <div class="strategy-form__control">
+            <div class="ds-input">
+              <input
+                :id="fieldId('add-restart-backoff-sec')"
+                v-model="addForm.restart_backoff_sec"
+                type="number"
+                min="0"
+                step="1"
+                :disabled="addLocked || !addForm.restart_enabled"
+                data-test="add-restart-backoff-sec"
+                :aria-describedby="fieldId('add-restart-backoff-sec-hint')"
+              />
+            </div>
+            <p :id="fieldId('add-restart-backoff-sec-hint')" class="strategy-form__hint">
+              第 N 次等待 N × 基数秒，最少 1 秒；须为非负整数
+            </p>
+          </div>
+        </div>
+        <div v-if="addIsPython" class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-python')">Python 解释器</label>
           <div class="strategy-form__control">
             <div class="ds-input">
@@ -769,8 +911,9 @@ function closeConsoleSettings(): void {
                 :id="fieldId('add-python')"
                 v-model="addForm.python"
                 type="text"
-                placeholder="仅 Python 策略可填；留空表示不显式指定"
+                placeholder="留空表示自动解析"
                 :disabled="addLocked"
+                data-test="add-python"
               />
             </div>
           </div>
@@ -907,14 +1050,29 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-md-source')">行情源 *</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-md-source')"
-                v-model="editForm.md_source"
-                type="text"
-                :disabled="editLocked"
-              />
-            </div>
+            <select
+              :id="fieldId('edit-md-source')"
+              v-model="editForm.md_source"
+              class="ds-select"
+              :disabled="editLocked"
+              data-test="edit-md-source-select"
+            >
+              <option
+                v-for="option in editMdSourceOptions"
+                :key="option.name"
+                :value="option.name"
+              >
+                {{ editMdSourceOptionText(option) }}
+              </option>
+            </select>
+            <p
+              v-if="editMdSourceWarning"
+              class="strategy-form__hint strategy-form__hint--warning"
+              role="status"
+              data-test="edit-md-source-warning"
+            >
+              {{ editMdSourceWarning }}
+            </p>
           </div>
         </div>
         <div class="strategy-form__row">
@@ -963,22 +1121,62 @@ function closeConsoleSettings(): void {
           </div>
         </div>
         <div class="strategy-form__row">
-          <label class="strategy-form__label" :for="fieldId('edit-restart')">重启策略</label>
+          <span class="strategy-form__label">重启策略</span>
           <div class="strategy-form__control">
-            <textarea
-              :id="fieldId('edit-restart')"
-              v-model="editForm.restart"
-              class="ds-textarea"
-              rows="2"
-              :disabled="editLocked"
-              :aria-describedby="fieldId('edit-restart-hint')"
-            ></textarea>
-            <p :id="fieldId('edit-restart-hint')" class="strategy-form__hint">
-              JSON 对象，必须含 enabled（布尔）、max_attempts、backoff_sec（非负整数）；修改后整体覆盖
+            <label class="ds-check" :for="fieldId('edit-restart-enabled')">
+              <input
+                :id="fieldId('edit-restart-enabled')"
+                v-model="editForm.restart_enabled"
+                type="checkbox"
+                :disabled="editLocked"
+                data-test="edit-restart-enabled"
+              />
+              <span class="ds-check__box"></span>
+              <span>崩溃后自动重启</span>
+            </label>
+          </div>
+        </div>
+        <div class="strategy-form__row">
+          <label class="strategy-form__label" :for="fieldId('edit-restart-max-attempts')">最大重启次数</label>
+          <div class="strategy-form__control">
+            <div class="ds-input">
+              <input
+                :id="fieldId('edit-restart-max-attempts')"
+                v-model="editForm.restart_max_attempts"
+                type="number"
+                :min="editForm.restart_enabled ? 1 : 0"
+                step="1"
+                :disabled="editLocked || !editForm.restart_enabled"
+                data-test="edit-restart-max-attempts"
+                :aria-describedby="fieldId('edit-restart-max-attempts-hint')"
+              />
+            </div>
+            <p :id="fieldId('edit-restart-max-attempts-hint')" class="strategy-form__hint">
+              开启时至少 1 次；关闭时禁用但保留当前输入值
             </p>
           </div>
         </div>
         <div class="strategy-form__row">
+          <label class="strategy-form__label" :for="fieldId('edit-restart-backoff-sec')">退避基数（秒）</label>
+          <div class="strategy-form__control">
+            <div class="ds-input">
+              <input
+                :id="fieldId('edit-restart-backoff-sec')"
+                v-model="editForm.restart_backoff_sec"
+                type="number"
+                min="0"
+                step="1"
+                :disabled="editLocked || !editForm.restart_enabled"
+                data-test="edit-restart-backoff-sec"
+                :aria-describedby="fieldId('edit-restart-backoff-sec-hint')"
+              />
+            </div>
+            <p :id="fieldId('edit-restart-backoff-sec-hint')" class="strategy-form__hint">
+              第 N 次等待 N × 基数秒，最少 1 秒；须为非负整数
+            </p>
+          </div>
+        </div>
+        <div v-if="editTarget.kind === 'python'" class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-python')">Python 解释器</label>
           <div class="strategy-form__control">
             <div class="ds-input">
@@ -987,9 +1185,10 @@ function closeConsoleSettings(): void {
                 v-model="editForm.python"
                 type="text"
                 :disabled="editLocked"
+                data-test="edit-python"
               />
             </div>
-            <p class="strategy-form__hint">仅 Python 策略可填；留空表示清除显式解释器</p>
+            <p class="strategy-form__hint">留空表示清除显式解释器（自动解析）</p>
           </div>
         </div>
         <div class="strategy-form__row">
@@ -1241,6 +1440,10 @@ function closeConsoleSettings(): void {
   color: var(--text-tertiary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
+}
+
+.strategy-form__hint--warning {
+  color: var(--status-warning-on-surface);
 }
 
 .strategy-form__status {
