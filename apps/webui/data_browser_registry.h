@@ -22,6 +22,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,12 +41,34 @@ struct DataBrowserTable {
     const dbschema::TableSchema* schema = nullptr;  ///< 列元数据声明（marketstore 单源）
 };
 
+/// 日期列格式（契约 rest §2.11.2 的 `format` 字段）：`date` = 值 `YYYY-MM-DD`、
+/// `datetime` = 值 UTC ISO8601 `YYYY-MM-DDTHH:MM:SSZ`。缺省 = 普通列（JSON 不带 `format` 键）。
+enum class DataBrowserDateFormat : std::uint8_t {
+    Date,
+    Datetime,
+};
+
+/// 日期列的注册表声明（契约 rest §2.11.2 `format` + §2.11.3 NA 哨兵）：
+/// 唯一一份声明表同时服务表清单端点的列 JSON（`format` 键）与行查询
+/// （运算符裁剪 / 比较语义 / 哨兵排除），不得在两处各自枚举日期列。
+struct DataBrowserColumnFormat {
+    DataBrowserDateFormat format = DataBrowserDateFormat::Date;  ///< date / datetime
+    /// 该列的 NA 哨兵值（仅 `instruments.list_date` / `instruments.last_trade_date` 有；
+    /// datetime 列与普通列为空）。值来自 marketstore 的按列具名函数。
+    std::optional<std::string> na_sentinel;
+};
+
 /// 可浏览表注册表，顺序固定为契约声明的注册序（§2.11.2）：
 /// `instruments` → `trading_sessions` → `trading_session_segments` → `auction_windows`。
 [[nodiscard]] std::span<const DataBrowserTable> browsable_tables();
 
 /// 按真实表名查注册项；`nullptr` = 不在注册表（行查询回 400 `invalid_table`）。
 [[nodiscard]] const DataBrowserTable* find_browsable_table(std::string_view name);
+
+/// 按表名 + 列名查日期列声明；`nullopt` = 普通列（表清单不带 `format` 键，行查询按
+/// 底层 `ColumnType` 裁剪运算符）。表 / 列不在注册表或该列未声明日期格式时同一结果。
+[[nodiscard]] std::optional<DataBrowserColumnFormat> data_browser_column_format(
+    std::string_view table, std::string_view column);
 
 /// 双引号限定 SQL 标识符（表名 / 列名只来自注册表与 `dbschema` 声明，白名单，无内部引号）。
 ///

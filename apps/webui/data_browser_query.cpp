@@ -16,6 +16,7 @@
 #include <utility>
 
 #include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/instruments.h>
 
 namespace dztrader::webui {
 
@@ -253,7 +254,8 @@ const dbschema::ColumnSchema* find_column(const dbschema::TableSchema& schema,
     return nullptr;
 }
 
-/// 运算符与列类型是否匹配（契约 rest §2.11.3 的裁剪表：文本 6 个、数值 7 个，eq/ne 共用）。
+/// 运算符与列类型是否匹配（契约 rest §2.11.3 的裁剪表：普通文本 6 个、数值 7 个，eq/ne 共用）。
+/// 日期列（注册表声明 `format` 的列）不走本函数，由 `build_date_filter_condition` 单独裁剪。
 bool filter_op_matches_column(DataBrowserFilterOp op, dbschema::ColumnType type) {
     const bool text_column = type == dbschema::ColumnType::Text;
     switch (op) {
@@ -363,6 +365,86 @@ bool build_filter_condition(const dbschema::ColumnSchema& column,
             return false;  // filter_op_matches_column 已裁剪，防御性兜底
     }
     bindings.push_back(SqlBinding::from_number(filter.value));
+    return true;
+}
+
+/// 日期列单值校验：必须是 JSON string 且是合法日历日 `YYYY-MM-DD`（`2026-02-30` 等拒绝）。
+bool parse_date_value(const nlohmann::json& value, std::string& text) {
+    if (!value.is_string()) {
+        return false;
+    }
+    text = value.get<std::string>();
+    return marketstore::instrument_parse_date_text(text).has_value();
+}
+
+/// 构造日期列条件（契约 rest §2.11.3）：日期列只接受 ge / le / between；value 为合法日历日
+/// `YYYY-MM-DD`，between 为 `[low, high]` 两元素字符串数组且 low ≤ high；`date` 按文本字典序
+/// 比较、`datetime` 按 UTC 日界展开（ge / low → `T00:00:00Z`，le / high → `T23:59:59Z`）；
+/// 带任一边界时排除**该列**的 NA 哨兵（无哨兵的列不追加）。
+/// @return false = 条件不合法（运算符 / value 形态 / 日历日 / low > high）→ 400
+bool build_date_filter_condition(const dbschema::ColumnSchema& column,
+                                 const DataBrowserColumnFormat& format,
+                                 const DataBrowserFilter& filter,
+                                 std::string& condition,
+                                 std::vector<SqlBinding>& bindings) {
+    const bool is_datetime = format.format == DataBrowserDateFormat::Datetime;
+    const auto day_start_text = [is_datetime](const std::string& date_text) {
+        return is_datetime ? date_text + "T00:00:00Z" : date_text;
+    };
+    const auto day_end_text = [is_datetime](const std::string& date_text) {
+        return is_datetime ? date_text + "T23:59:59Z" : date_text;
+    };
+    const std::string identifier = quoted_identifier(column.name);
+    switch (filter.op) {
+        case DataBrowserFilterOp::Ge: {
+            std::string value;
+            if (!parse_date_value(filter.value, value)) {
+                return false;
+            }
+            condition += identifier + " >= ?";
+            bindings.push_back(SqlBinding::from_text(day_start_text(value)));
+            break;
+        }
+        case DataBrowserFilterOp::Le: {
+            std::string value;
+            if (!parse_date_value(filter.value, value)) {
+                return false;
+            }
+            condition += identifier + " <= ?";
+            bindings.push_back(SqlBinding::from_text(day_end_text(value)));
+            break;
+        }
+        case DataBrowserFilterOp::Between: {
+            if (!filter.value.is_array() || filter.value.size() != 2) {
+                return false;
+            }
+            std::string low;
+            std::string high;
+            if (!parse_date_value(filter.value[0], low) ||
+                !parse_date_value(filter.value[1], high)) {
+                return false;
+            }
+            // 合法 `YYYY-MM-DD` 是定宽文本：字典序即时间序，可直接判 low ≤ high。
+            if (low > high) {
+                return false;
+            }
+            condition += identifier + " BETWEEN ? AND ?";
+            bindings.push_back(SqlBinding::from_text(day_start_text(low)));
+            bindings.push_back(SqlBinding::from_text(day_end_text(high)));
+            break;
+        }
+        default:
+            // 契约 rest §2.11.3：日期列只接受 ge / le / between；其余运算符
+            // （is_null / eq / ne / contains / begins / ends / gt / lt）均 400。
+            return false;
+    }
+    if (format.na_sentinel.has_value()) {
+        // 契约 rest §2.11.3 NA 哨兵：**被筛日期列**带任一边界时排除该列哨兵；无日期条件不触发。
+        condition += " AND ";
+        condition += identifier;
+        condition += " <> ?";
+        bindings.push_back(SqlBinding::from_text(*format.na_sentinel));
+    }
     return true;
 }
 
@@ -509,7 +591,14 @@ DataBrowserQueryResult DataBrowserQuery::execute(const std::string& table,
             return bad_request_result(registered->name);
         }
         std::string condition;
-        if (!build_filter_condition(*column, filter, condition, bindings)) {
+        // 先按列 `format` 分流（日期语义优先于底层 `ColumnType` = text）；普通列走既有类型裁剪。
+        const std::optional<DataBrowserColumnFormat> column_format =
+            data_browser_column_format(registered->name, filter.column);
+        const bool built =
+            column_format.has_value()
+                ? build_date_filter_condition(*column, *column_format, filter, condition, bindings)
+                : build_filter_condition(*column, filter, condition, bindings);
+        if (!built) {
             return bad_request_result(registered->name);
         }
         if (!where_sql.empty()) {

@@ -5,7 +5,9 @@
 #include <string>
 #include <utility>
 
+#include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/instrument_schema.h>
+#include <dztrader/marketstore/trading_sessions.h>
 #include <dztrader/marketstore/trading_session_schema.h>
 
 namespace dztrader::webui {
@@ -15,6 +17,59 @@ namespace {
 using dbschema::ColumnSchema;
 using dbschema::ColumnType;
 using dbschema::TableSchema;
+
+/// NA 哨兵的取值来源（哨兵值只经 marketstore 按列具名函数取得，不写日期字面量）。
+enum class NaSentinelSource : std::uint8_t {
+    None,
+    ListDate,
+    LastTradeDate,
+};
+
+/// 日期列声明的**唯一一份**（契约 rest §2.11.2 / §2.11.3）：表 + 列 → 格式 + 哨兵来源。
+/// 表清单 JSON 的 `format` 键与行查询的日期语义都从这里读取，不得在别处再枚举一次。
+struct DateColumnDeclaration {
+    std::string_view table;
+    std::string_view column;
+    DataBrowserDateFormat format = DataBrowserDateFormat::Date;
+    NaSentinelSource sentinel = NaSentinelSource::None;
+};
+
+constexpr std::array<DateColumnDeclaration, 5> kDateColumns = {{
+    {marketstore::kInstrumentsTable, "list_date", DataBrowserDateFormat::Date,
+     NaSentinelSource::ListDate},
+    {marketstore::kInstrumentsTable, "last_trade_date", DataBrowserDateFormat::Date,
+     NaSentinelSource::LastTradeDate},
+    {marketstore::kInstrumentsTable, "updated_at", DataBrowserDateFormat::Datetime,
+     NaSentinelSource::None},
+    {marketstore::kTradingSessionsTable, "created_at", DataBrowserDateFormat::Datetime,
+     NaSentinelSource::None},
+    {marketstore::kTradingSessionsTable, "updated_at", DataBrowserDateFormat::Datetime,
+     NaSentinelSource::None},
+}};
+
+/// 按列的哨兵来源取哨兵文本（`days = 0` = NA，由 marketstore 的按列具名函数决定哨兵值）。
+std::optional<std::string> na_sentinel_text(NaSentinelSource source) {
+    switch (source) {
+        case NaSentinelSource::ListDate:
+            return marketstore::instrument_format_list_date_text(0);
+        case NaSentinelSource::LastTradeDate:
+            return marketstore::instrument_format_last_trade_date_text(0);
+        case NaSentinelSource::None:
+            break;
+    }
+    return std::nullopt;
+}
+
+/// 契约 rest §2.11.2 的 `format` 值（`date` / `datetime`）。
+std::string_view date_format_token(DataBrowserDateFormat format) {
+    switch (format) {
+        case DataBrowserDateFormat::Date:
+            return "date";
+        case DataBrowserDateFormat::Datetime:
+            return "datetime";
+    }
+    return {};
+}
 
 /// 四张可浏览表的注册项（顺序 = 契约 rest §2.11.2 的注册序）。
 ///
@@ -73,6 +128,19 @@ const DataBrowserTable* find_browsable_table(std::string_view name) {
     return nullptr;
 }
 
+std::optional<DataBrowserColumnFormat> data_browser_column_format(std::string_view table,
+                                                                  std::string_view column) {
+    for (const DateColumnDeclaration& declaration : kDateColumns) {
+        if (declaration.table == table && declaration.column == column) {
+            DataBrowserColumnFormat result;
+            result.format = declaration.format;
+            result.na_sentinel = na_sentinel_text(declaration.sentinel);
+            return result;
+        }
+    }
+    return std::nullopt;
+}
+
 std::string quoted_identifier(std::string_view identifier) {
     std::string quoted;
     quoted.reserve(identifier.size() + 2);
@@ -106,12 +174,19 @@ nlohmann::json data_browser_tables_body() {
         nlohmann::json columns = nlohmann::json::array();
         for (const ColumnSchema& column : schema.columns) {
             // 列元数据全部来自 dbschema 声明（含 platform_internal 列）：不反射、不抄清单。
-            columns.push_back(nlohmann::json{
+            nlohmann::json column_json{
                 {"name", std::string(column.name)},
                 {"type", std::string(data_browser_column_type(column.type))},
                 {"primary_key", is_business_key_column(schema, column.name)},
                 {"not_null", column.not_null},
-            });
+            };
+            // 契约 rest §2.11.2：仅日期列声明下发 `format`；普通列不带该键。
+            const std::optional<DataBrowserColumnFormat> format =
+                data_browser_column_format(table.name, column.name);
+            if (format.has_value()) {
+                column_json["format"] = std::string(date_format_token(format->format));
+            }
+            columns.push_back(std::move(column_json));
         }
         nlohmann::json entry = {
             {"name", std::string(table.name)},

@@ -84,6 +84,17 @@ protected:
         ASSERT_TRUE(error.empty()) << error;
     }
 
+    /// 改写一行的日期列（覆盖夹具默认哨兵 / 当前时间）。
+    void set_instrument_dates(const std::string& instrument_id,
+                              const std::string& list_date,
+                              const std::string& last_trade_date,
+                              const std::string& updated_at) {
+        const std::string sql = "UPDATE instruments SET list_date = '" + list_date +
+                                "', last_trade_date = '" + last_trade_date + "', updated_at = '" +
+                                updated_at + "' WHERE instrument_id = '" + instrument_id + "'";
+        ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, sql).empty());
+    }
+
     /// 换一条注入了自定义阈值/超时的查询（深翻页护栏与 5 s 中止的 handler 级覆盖）。
     void use_query(DataBrowserQueryLimits limits) {
         query_ = std::make_shared<DataBrowserQuery>([this]() { return market_db_path_; },
@@ -212,6 +223,35 @@ TEST_F(DataBrowserControllerTest, TablesReturnsFourTablesWithoutAvailableField) 
     }
 }
 
+TEST_F(DataBrowserControllerTest, TablesDeclaresDateFormatOnlyForFiveColumns) {
+    const auto resp = invoke_tables();
+    ASSERT_NE(resp, nullptr);
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    std::size_t formatted_columns = 0;
+    std::map<std::string, std::string> formats;
+    for (const auto& table : body["tables"]) {
+        const std::string table_name = table.value("name", "");
+        for (const auto& column : table["columns"]) {
+            if (!column.contains("format")) {
+                continue;
+            }
+            ++formatted_columns;
+            ASSERT_TRUE(column["format"].is_string()) << table_name;
+            formats[table_name + "." + column.value("name", "")] =
+                column["format"].get<std::string>();
+        }
+    }
+    // 契约 rest §2.11.2：仅 5 个声明列带 format，其余列不带该键。
+    EXPECT_EQ(formatted_columns, 5U) << nlohmann::json(formats).dump();
+    const std::map<std::string, std::string> expected = {
+        {"instruments.list_date", "date"},           {"instruments.last_trade_date", "date"},
+        {"instruments.updated_at", "datetime"},      {"trading_sessions.created_at", "datetime"},
+        {"trading_sessions.updated_at", "datetime"},
+    };
+    EXPECT_EQ(formats, expected);
+}
+
 // ===== GET /api/data-browser/tables/{table}/rows（契约 rest §2.11.3） =====
 
 TEST_F(DataBrowserControllerTest, RowsReturnsEnvelopeWithTotalAndItems) {
@@ -280,6 +320,119 @@ TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidParameters) {
         // 参数错误不带 code（契约 rest §2.11.3）。
         EXPECT_FALSE(body.contains("code"));
     }
+}
+
+TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidDateFilters) {
+    create_db();
+    const std::vector<std::map<std::string, std::string>> bad_queries = {
+        // 日期列只接受 ge / le / between；is_null / eq 等其余运算符 400。
+        {{"filters", R"([{"column":"list_date","op":"eq","value":"2026-01-01"}])"}},
+        {{"filters", R"([{"column":"list_date","op":"is_null"}])"}},
+        {{"filters", R"([{"column":"list_date","op":"gt","value":"2026-01-01"}])"}},
+        {{"filters", R"([{"column":"last_trade_date","op":"ne","value":"2026-01-01"}])"}},
+        // 值类型 / 合法日历日 / between 形状与区间。
+        {{"filters", R"([{"column":"list_date","op":"ge","value":20260101}])"}},
+        {{"filters", R"([{"column":"list_date","op":"ge","value":"2026-02-30"}])"}},
+        {{"filters", R"([{"column":"list_date","op":"le","value":"2026-1-1"}])"}},
+        {{"filters", R"([{"column":"list_date","op":"between","value":["2026-01-01"]}])"}},
+        {{"filters",
+          R"([{"column":"list_date","op":"between","value":["2026-02-01","2026-01-01"]}])"}},
+        {{"filters", R"([{"column":"list_date","op":"between","value":[20260101,20260201]}])"}},
+        // datetime 列同样裁剪（updated_at / created_at）。
+        {{"filters", R"([{"column":"updated_at","op":"lt","value":"2026-01-01"}])"}},
+        {{"filters", R"([{"column":"updated_at","op":"le","value":"2026-02-30"}])"}},
+    };
+    for (const auto& query : bad_queries) {
+        const auto resp = invoke_rows("instruments", query);
+        ASSERT_NE(resp, nullptr) << nlohmann::json(query).dump();
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << nlohmann::json(query).dump();
+        const auto body = body_of(resp);
+        EXPECT_EQ(body.value("error", ""), "bad request");
+        // 参数错误不带 code（契约 rest §2.11.3）。
+        EXPECT_FALSE(body.contains("code"));
+    }
+    // trading_sessions 的 datetime 列同样 400 兜底。
+    for (const char* filters :
+         {R"([{"column":"created_at","op":"eq","value":"2026-01-01"}])",
+          R"([{"column":"updated_at","op":"ge","value":"2026-02-30"}])",
+          R"([{"column":"created_at","op":"between","value":["2026-02-01","2026-01-01"]}])"}) {
+        const auto resp = invoke_rows("trading_sessions", {{"filters", filters}});
+        ASSERT_NE(resp, nullptr) << filters;
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << filters;
+        const auto body = body_of(resp);
+        EXPECT_EQ(body.value("error", ""), "bad request") << filters;
+        EXPECT_FALSE(body.contains("code")) << filters;
+    }
+}
+
+TEST_F(DataBrowserControllerTest, RowsAcceptsDateRangeFilters) {
+    create_db();
+    insert_instrument("inst0001");
+    insert_instrument("inst0002");
+    insert_instrument("inst0003");
+    // inst0003 保留夹具默认双哨兵 list_date=1900-01-01 / last_trade_date=9999-12-31。
+    set_instrument_dates("inst0001", "2026-01-01", "2026-01-15", "2026-01-10T23:59:59Z");
+    set_instrument_dates("inst0002", "2026-02-01", "2026-02-15", "2026-01-11T00:00:00Z");
+
+    // date 列 le：哨兵行 inst0003 被排除；闭区间 / 排序与分页沿用既有语义。
+    const auto resp = invoke_rows(
+        "instruments", {{"filters", R"([{"column":"list_date","op":"le","value":"2026-02-01"}])"},
+                        {"sort", "list_date"},
+                        {"dir", "desc"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body.value("available", false));
+    EXPECT_EQ(body["total"].get<std::int64_t>(), 2);
+    ASSERT_EQ(body["items"].size(), 2U);
+    EXPECT_EQ(body["items"][0]["instrument_id"], "inst0002");
+    EXPECT_EQ(body["items"][1]["instrument_id"], "inst0001");
+
+    // between 闭区间。
+    const auto between = invoke_rows(
+        "instruments",
+        {{"filters",
+          R"([{"column":"list_date","op":"between","value":["2026-01-01","2026-01-31"]}])"}});
+    ASSERT_NE(between, nullptr);
+    EXPECT_EQ(between->getStatusCode(), drogon::k200OK);
+    const auto between_body = body_of(between);
+    EXPECT_EQ(between_body["total"].get<std::int64_t>(), 1);
+    ASSERT_EQ(between_body["items"].size(), 1U);
+    EXPECT_EQ(between_body["items"][0]["instrument_id"], "inst0001");
+}
+
+TEST_F(DataBrowserControllerTest, RowsAcceptsDatetimeRangeFilters) {
+    create_db();
+    insert_instrument("inst0001");
+    insert_instrument("inst0002");
+    insert_instrument("inst0003");
+    set_instrument_dates("inst0001", "2026-01-01", "2026-01-15", "2026-01-10T23:59:59Z");
+    set_instrument_dates("inst0002", "2026-02-01", "2026-02-15", "2026-01-11T00:00:00Z");
+    set_instrument_dates("inst0003", "2026-03-01", "2026-03-15", "2026-01-12T00:00:00Z");
+
+    // le 2026-01-10 展开为 <= T23:59:59Z：含当天最后一秒，次日 00:00:00 不命中。
+    const auto le =
+        invoke_rows("instruments",
+                    {{"filters", R"([{"column":"updated_at","op":"le","value":"2026-01-10"}])"}});
+    ASSERT_NE(le, nullptr);
+    EXPECT_EQ(le->getStatusCode(), drogon::k200OK);
+    const auto le_body = body_of(le);
+    EXPECT_EQ(le_body["total"].get<std::int64_t>(), 1);
+    ASSERT_EQ(le_body["items"].size(), 1U);
+    EXPECT_EQ(le_body["items"][0]["instrument_id"], "inst0001");
+
+    // between 跨日闭区间：inst0001 / inst0002 命中。
+    const auto between = invoke_rows(
+        "instruments",
+        {{"filters",
+          R"([{"column":"updated_at","op":"between","value":["2026-01-10","2026-01-11"]}])"}});
+    ASSERT_NE(between, nullptr);
+    EXPECT_EQ(between->getStatusCode(), drogon::k200OK);
+    const auto between_body = body_of(between);
+    EXPECT_EQ(between_body["total"].get<std::int64_t>(), 2);
+    ASSERT_EQ(between_body["items"].size(), 2U);
+    EXPECT_EQ(between_body["items"][0]["instrument_id"], "inst0001");
+    EXPECT_EQ(between_body["items"][1]["instrument_id"], "inst0002");
 }
 
 TEST_F(DataBrowserControllerTest, RowsAcceptsSortAndFilters) {

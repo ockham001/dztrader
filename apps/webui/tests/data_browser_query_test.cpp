@@ -213,6 +213,48 @@ protected:
         insert_instrument("inst0004", "SHFE", /*contract_size=*/3.0);
     }
 
+    /// 造一行合约并写入指定日期列（覆盖夹具默认哨兵 / 建库当前时间）。
+    void insert_instrument_with_dates(const std::string& instrument_id,
+                                      const std::string& list_date,
+                                      const std::string& last_trade_date,
+                                      const std::string& updated_at = "2026-01-01T00:00:00Z") {
+        insert_instrument(instrument_id);
+        const std::string sql = "UPDATE instruments SET list_date = '" + list_date +
+                                "', last_trade_date = '" + last_trade_date + "', updated_at = '" +
+                                updated_at + "' WHERE instrument_id = '" + instrument_id + "'";
+        const std::string error = dztrader::test::exec_sql(market_db_path_, sql);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
+    /// 日期过滤夹具（list_date / last_trade_date）：
+    /// did0001 (2026-01-01 / 2026-01-15)
+    /// did0002 (2026-02-01 / 2026-02-15)
+    /// did0003 (2026-03-01 / 2026-03-15)
+    /// did0004 (1900-01-01 / 9999-12-31) 双哨兵
+    /// did0005 (2026-02-01 / 9999-12-31) 只有 last_trade_date 是哨兵
+    /// did0006 (1900-01-01 / 2026-02-15) 只有 list_date 是哨兵
+    void seed_date_fixture() {
+        create_db();
+        insert_instrument_with_dates("did0001", "2026-01-01", "2026-01-15");
+        insert_instrument_with_dates("did0002", "2026-02-01", "2026-02-15");
+        insert_instrument_with_dates("did0003", "2026-03-01", "2026-03-15");
+        insert_instrument_with_dates("did0004", "1900-01-01", "9999-12-31");
+        insert_instrument_with_dates("did0005", "2026-02-01", "9999-12-31");
+        insert_instrument_with_dates("did0006", "1900-01-01", "2026-02-15");
+    }
+
+    /// 往小节主表插入一行（指定 created_at / updated_at；该表无共享插入夹具）。
+    void insert_trading_session_with_times(const std::string& key,
+                                           const std::string& created_at,
+                                           const std::string& updated_at) {
+        const std::string sql =
+            "INSERT INTO trading_sessions (key, key_type, exchange_id, created_at, updated_at)"
+            " VALUES ('" +
+            key + "', 'product', 'SHFE', '" + created_at + "', '" + updated_at + "')";
+        const std::string error = dztrader::test::exec_sql(market_db_path_, sql);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
     /// 往小节段表写一行（整型列过滤用；该表无共享插入夹具）。
     void insert_segment(const std::string& key, int seq, int begin_sec, int end_sec) {
         const std::string sql =
@@ -921,6 +963,275 @@ TEST_F(DataBrowserQueryTest, InvalidTableTakesPriorityOverBadParameters) {
 TEST_F(DataBrowserQueryTest, BadRequestIsDecidedBeforeOpeningDatabase) {
     // 不建库：参数语义错误仍是 400（不是降级 200）——semantic 校验只读 schema 声明。
     expect_bad_request(make_query().execute("instruments", parsed({{"sort", "unknown_column"}})));
+}
+
+// ===== 日期列过滤（契约 rest §2.11.2 format / §2.11.3 日期条件与 NA 哨兵） =====
+
+TEST_F(DataBrowserQueryTest, DateColumnGeLeAndBetweenUseTextOrder) {
+    seed_date_fixture();
+    const DataBrowserQuery query = make_query();
+    const auto ids = [&query](const std::string& filters_json) {
+        const DataBrowserQueryResult result =
+            query.execute("instruments", parsed_filters(filters_json));
+        expect_available(result);
+        return item_ids(result);
+    };
+    // ge：list_date 文本字典序 >= 2026-02-01；并按列排除 1900-01-01 哨兵。
+    EXPECT_EQ(ids(R"([{"column":"list_date","op":"ge","value":"2026-02-01"}])"),
+              (std::vector<std::string>{"did0002", "did0003", "did0005"}));
+    // le：哨兵 1900-01-01 本会命中，规则要求排除（只剩真实日期行）。
+    EXPECT_EQ(ids(R"([{"column":"list_date","op":"le","value":"2026-02-01"}])"),
+              (std::vector<std::string>{"did0001", "did0002", "did0005"}));
+    // between 闭区间：两端都取到，且 low == high 也命中。
+    EXPECT_EQ(ids(R"([{"column":"list_date","op":"between","value":["2026-02-01","2026-03-01"]}])"),
+              (std::vector<std::string>{"did0002", "did0003", "did0005"}));
+    EXPECT_EQ(ids(R"([{"column":"list_date","op":"between","value":["2026-02-01","2026-02-01"]}])"),
+              (std::vector<std::string>{"did0002", "did0005"}));
+    // last_trade_date：按列排除 9999-12-31 哨兵（不排除 list_date 哨兵）。
+    EXPECT_EQ(ids(R"([{"column":"last_trade_date","op":"ge","value":"2026-02-15"}])"),
+              (std::vector<std::string>{"did0002", "did0003", "did0006"}));
+    EXPECT_EQ(ids(R"([{"column":"last_trade_date","op":"le","value":"2026-02-15"}])"),
+              (std::vector<std::string>{"did0001", "did0002", "did0006"}));
+    EXPECT_EQ(
+        ids(R"([{"column":"last_trade_date","op":"between","value":["2026-01-15","2026-02-15"]}])"),
+        (std::vector<std::string>{"did0001", "did0002", "did0006"}));
+}
+
+TEST_F(DataBrowserQueryTest, DateSentinelExclusionIsPerFilteredColumn) {
+    seed_date_fixture();
+    const DataBrowserQuery query = make_query();
+    // 两列同时筛：各自排除自己的哨兵。
+    // did0005 的 last_trade_date=9999-12-31 哨兵被排除、did0006 的 list_date=1900-01-01
+    // 哨兵被排除。
+    const DataBrowserQueryResult result = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"list_date","op":"le","value":"2026-02-01"},)"
+                       R"({"column":"last_trade_date","op":"ge","value":"2026-02-15"}])"));
+    expect_available(result);
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"did0002"}));
+}
+
+TEST_F(DataBrowserQueryTest, DateSentinelsRemainWithoutDateFilter) {
+    seed_date_fixture();
+    const DataBrowserQuery query = make_query();
+    // 无日期条件：哨兵行照常返回（6 行全在）。
+    const DataBrowserQueryResult all = query.execute("instruments", {});
+    expect_available(all);
+    EXPECT_EQ(all.body["total"].get<std::int64_t>(), 6);
+    // 非日期条件不触发哨兵排除：双哨兵行 did0004 仍可返回。
+    const DataBrowserQueryResult text_filter = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"eq","value":"did0004"}])"));
+    expect_available(text_filter);
+    EXPECT_EQ(item_ids(text_filter), (std::vector<std::string>{"did0004"}));
+    // 筛 list_date 时，last_trade_date 为哨兵的 did0005 照常返回（只排被筛列的哨兵）。
+    const DataBrowserQueryResult list_only =
+        query.execute("instruments",
+                      parsed_filters(R"([{"column":"list_date","op":"ge","value":"2026-02-01"}])"));
+    expect_available(list_only);
+    EXPECT_EQ(item_ids(list_only), (std::vector<std::string>{"did0002", "did0003", "did0005"}));
+}
+
+TEST_F(DataBrowserQueryTest, DatetimeColumnExpandsDateToUtcDayBounds) {
+    create_db();
+    // updated_at 是 datetime 列：value 仍是 YYYY-MM-DD，按 UTC 日界展开
+    // （ge 比较 T00:00:00Z、le 比较 T23:59:59Z、between 两端各自展开）。
+    insert_instrument_with_dates("dtd0001", "1900-01-01", "9999-12-31", "2026-01-10T00:00:00Z");
+    insert_instrument_with_dates("dtd0002", "1900-01-01", "9999-12-31", "2026-01-10T23:59:59Z");
+    insert_instrument_with_dates("dtd0003", "1900-01-01", "9999-12-31", "2026-01-11T00:00:00Z");
+    insert_instrument_with_dates("dtd0004", "1900-01-01", "9999-12-31", "2026-01-09T23:59:59Z");
+    const DataBrowserQuery query = make_query();
+    const auto ids = [&query](const std::string& filters_json) {
+        const DataBrowserQueryResult result =
+            query.execute("instruments", parsed_filters(filters_json));
+        expect_available(result);
+        return item_ids(result);
+    };
+    // ge：含当天 00:00:00 整点边界行。
+    EXPECT_EQ(ids(R"([{"column":"updated_at","op":"ge","value":"2026-01-10"}])"),
+              (std::vector<std::string>{"dtd0001", "dtd0002", "dtd0003"}));
+    // le：含当天 23:59:59 整秒边界行（终点含当天全天）。
+    EXPECT_EQ(ids(R"([{"column":"updated_at","op":"le","value":"2026-01-10"}])"),
+              (std::vector<std::string>{"dtd0001", "dtd0002", "dtd0004"}));
+    // between 同日 = UTC 全天；前一日 23:59:59 与次日 00:00:00 都不命中。
+    EXPECT_EQ(
+        ids(R"([{"column":"updated_at","op":"between","value":["2026-01-10","2026-01-10"]}])"),
+        (std::vector<std::string>{"dtd0001", "dtd0002"}));
+    // between 跨日闭区间含次日 00:00:00 边界行。
+    EXPECT_EQ(
+        ids(R"([{"column":"updated_at","op":"between","value":["2026-01-10","2026-01-11"]}])"),
+        (std::vector<std::string>{"dtd0001", "dtd0002", "dtd0003"}));
+    // 无日期条件时，list_date / last_trade_date 为哨兵的 4 行照常返回。
+    const DataBrowserQueryResult all = query.execute("instruments", {});
+    expect_available(all);
+    EXPECT_EQ(all.body["total"].get<std::int64_t>(), 4);
+}
+
+TEST_F(DataBrowserQueryTest, TradingSessionDatetimeColumnsFilterOnUtcDayBounds) {
+    create_db();
+    // 种子行的 created_at / updated_at 是建库当前时间：清掉后只留下面 3 行 2001 样本。
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, "DELETE FROM trading_sessions").empty());
+    insert_trading_session_with_times("zzz_dt_a", "2001-01-10T00:00:00Z", "2001-01-10T23:59:59Z");
+    insert_trading_session_with_times("zzz_dt_b", "2001-01-10T23:59:59Z", "2001-01-11T00:00:00Z");
+    insert_trading_session_with_times("zzz_dt_c", "2001-01-11T00:00:00Z", "2001-01-09T23:59:59Z");
+    const DataBrowserQuery query = make_query();
+    const auto keys = [&query](const std::string& filters_json) {
+        const DataBrowserQueryResult result =
+            query.execute("trading_sessions", parsed_filters(filters_json));
+        expect_available(result);
+        std::vector<std::string> values;
+        for (const auto& item : result.body["items"]) {
+            values.push_back(item["key"].get<std::string>());
+        }
+        return values;
+    };
+    // created_at（datetime）：ge / le / between 的 UTC 日界。
+    EXPECT_EQ(keys(R"([{"column":"created_at","op":"ge","value":"2001-01-10"}])"),
+              (std::vector<std::string>{"zzz_dt_a", "zzz_dt_b", "zzz_dt_c"}));
+    EXPECT_EQ(keys(R"([{"column":"created_at","op":"le","value":"2001-01-10"}])"),
+              (std::vector<std::string>{"zzz_dt_a", "zzz_dt_b"}));
+    EXPECT_EQ(
+        keys(R"([{"column":"created_at","op":"between","value":["2001-01-10","2001-01-10"]}])"),
+        (std::vector<std::string>{"zzz_dt_a", "zzz_dt_b"}));
+    // updated_at（datetime）：同一套日界展开，与 created_at 各自独立。
+    EXPECT_EQ(keys(R"([{"column":"updated_at","op":"ge","value":"2001-01-10"}])"),
+              (std::vector<std::string>{"zzz_dt_a", "zzz_dt_b"}));
+    EXPECT_EQ(keys(R"([{"column":"updated_at","op":"le","value":"2001-01-10"}])"),
+              (std::vector<std::string>{"zzz_dt_a", "zzz_dt_c"}));
+    EXPECT_EQ(
+        keys(R"([{"column":"updated_at","op":"between","value":["2001-01-10","2001-01-10"]}])"),
+        (std::vector<std::string>{"zzz_dt_a"}));
+}
+
+TEST_F(DataBrowserQueryTest, DateFilterCombinesWithSortAndPagination) {
+    seed_date_fixture();
+    const DataBrowserQuery query = make_query();
+    const std::string filter = R"([{"column":"list_date","op":"ge","value":"2026-01-01"}])";
+    // ge 排除哨兵：命中 did0001 / did0002 / did0003 / did0005，total 与 items 同源。
+    const DataBrowserQueryResult all =
+        query.execute("instruments", parsed({{"filters", filter}, {"limit", "1000"}}));
+    expect_available(all);
+    EXPECT_EQ(all.body["total"].get<std::int64_t>(), 4);
+    EXPECT_EQ(item_ids(all),
+              (std::vector<std::string>{"did0001", "did0002", "did0003", "did0005"}));
+    // 日期列排序 + 业务键升序 tie-break（list_date 同值的 did0002 先于 did0005）。
+    const DataBrowserQueryResult sorted = query.execute(
+        "instruments", parsed({{"filters", filter}, {"sort", "list_date"}, {"dir", "desc"}}));
+    expect_available(sorted);
+    EXPECT_EQ(sorted.body["total"].get<std::int64_t>(), 4);
+    EXPECT_EQ(item_ids(sorted),
+              (std::vector<std::string>{"did0003", "did0002", "did0005", "did0001"}));
+    // 分页：每页 total 恒为过滤后总数，拼接 = 排序后全量（无重复、无遗漏）。
+    const auto page = [&query, &filter](int offset, int limit) {
+        const DataBrowserQueryResult result =
+            query.execute("instruments", parsed({{"filters", filter},
+                                                 {"sort", "list_date"},
+                                                 {"dir", "desc"},
+                                                 {"offset", std::to_string(offset)},
+                                                 {"limit", std::to_string(limit)}}));
+        expect_available(result);
+        EXPECT_EQ(result.body["total"].get<std::int64_t>(), 4) << offset;
+        return item_ids(result);
+    };
+    const std::vector<std::string> first = page(0, 2);
+    const std::vector<std::string> second = page(2, 2);
+    EXPECT_EQ(first, (std::vector<std::string>{"did0003", "did0002"}));
+    EXPECT_EQ(second, (std::vector<std::string>{"did0005", "did0001"}));
+    std::vector<std::string> concatenated = first;
+    concatenated.insert(concatenated.end(), second.begin(), second.end());
+    EXPECT_EQ(concatenated, item_ids(sorted));
+}
+
+TEST_F(DataBrowserQueryTest, BadRequestForDateFormatOperatorRestrictions) {
+    create_db();
+    const DataBrowserQuery query = make_query();
+    const std::vector<std::pair<std::string, std::vector<std::string>>> columns = {
+        {"instruments", {"list_date", "last_trade_date", "updated_at"}},
+        {"trading_sessions", {"created_at", "updated_at"}},
+    };
+    for (const auto& [table, names] : columns) {
+        for (const std::string& column : names) {
+            // 日期列只接受 ge / le / between：其余运算符（含 gt / lt）一律 400。
+            for (const char* op : {"eq", "ne", "contains", "begins", "ends", "gt", "lt"}) {
+                const std::string filters = "[{\"column\":\"" + column + "\",\"op\":\"" + op +
+                                            "\",\"value\":\"2026-01-01\"}]";
+                expect_bad_request(query.execute(table, parsed_filters(filters)));
+            }
+            // is_null 在日期列（含 text 底层类型）同样 400；带 value 也 400。
+            expect_bad_request(query.execute(
+                table, parsed_filters("[{\"column\":\"" + column + "\",\"op\":\"is_null\"}]")));
+            expect_bad_request(
+                query.execute(table, parsed_filters("[{\"column\":\"" + column +
+                                                    "\",\"op\":\"is_null\",\"value\":\"x\"}]")));
+        }
+    }
+}
+
+TEST_F(DataBrowserQueryTest, BadRequestForInvalidDateValuesAndRanges) {
+    create_db();
+    const DataBrowserQuery query = make_query();
+    const std::vector<std::string> bad_filters = {
+        // 非法日历日（2026-02-30 / 04-31 / 13 月 / 00 月）与坏形状。
+        R"([{"column":"list_date","op":"ge","value":"2026-02-30"}])",
+        R"([{"column":"list_date","op":"le","value":"2026-04-31"}])",
+        R"([{"column":"list_date","op":"ge","value":"2026-13-01"}])",
+        R"([{"column":"list_date","op":"ge","value":"2026-00-10"}])",
+        R"([{"column":"list_date","op":"ge","value":"2026-1-1"}])",
+        R"([{"column":"list_date","op":"ge","value":"2026/01/01"}])",
+        R"([{"column":"list_date","op":"ge","value":"20260101"}])",
+        R"([{"column":"list_date","op":"ge","value":"2026-01-01T00:00:00Z"}])",
+        R"([{"column":"list_date","op":"ge","value":""}])",
+        // 值类型不是 JSON string / 缺 value。
+        R"([{"column":"list_date","op":"ge","value":20260101}])",
+        R"([{"column":"list_date","op":"le","value":null}])",
+        R"([{"column":"list_date","op":"le","value":["2026-01-01"]}])",
+        R"([{"column":"list_date","op":"ge","value":true}])",
+        R"([{"column":"list_date","op":"ge"}])",
+        // between 形状 / 元素类型 / 日期合法性与 low <= high。
+        R"([{"column":"list_date","op":"between","value":"2026-01-01"}])",
+        R"([{"column":"list_date","op":"between","value":["2026-01-01"]}])",
+        R"([{"column":"list_date","op":"between","value":["2026-01-01","2026-02-01","2026-03-01"]}])",
+        R"([{"column":"list_date","op":"between","value":[20260101,20260201]}])",
+        R"([{"column":"list_date","op":"between","value":["2026-01-01",20260201]}])",
+        R"([{"column":"list_date","op":"between","value":[null,"2026-02-01"]}])",
+        R"([{"column":"list_date","op":"between","value":["2026-02-30","2026-03-01"]}])",
+        R"([{"column":"list_date","op":"between","value":["2026-01-01","2026-02-30"]}])",
+        R"([{"column":"list_date","op":"between","value":["2026-02-01","2026-01-01"]}])",
+        // datetime 列同样校验 value（YYYY-MM-DD；非法日历日 / 坏形状 / low > high）。
+        R"([{"column":"updated_at","op":"ge","value":"2026-02-30"}])",
+        R"([{"column":"updated_at","op":"le","value":"2026-01-01T00:00:00Z"}])",
+        R"([{"column":"updated_at","op":"ge","value":20260101}])",
+        R"([{"column":"updated_at","op":"between","value":["2026-02-01","2026-01-01"]}])",
+        R"([{"column":"updated_at","op":"between","value":["2026-01-01"]}])",
+    };
+    for (const auto& filters : bad_filters) {
+        expect_bad_request(query.execute("instruments", parsed_filters(filters)));
+    }
+    // trading_sessions.created_at / updated_at 同样：非法日历日 / low > high → 400。
+    expect_bad_request(query.execute(
+        "trading_sessions",
+        parsed_filters(R"([{"column":"created_at","op":"ge","value":"2026-02-30"}])")));
+    expect_bad_request(query.execute(
+        "trading_sessions",
+        parsed_filters(
+            R"([{"column":"updated_at","op":"between","value":["2026-02-01","2026-01-01"]}])")));
+    expect_bad_request(query.execute(
+        "trading_sessions",
+        parsed_filters(R"([{"column":"updated_at","op":"le","value":"2026-02-30"}])")));
+}
+
+TEST_F(DataBrowserQueryTest, DateBadRequestIsDecidedBeforeOpeningDatabase) {
+    // 不建库：日期列的语义错误仍是 400（不是降级 200）——校验只读 schema + 日期声明。
+    const DataBrowserQuery query = make_query();
+    expect_bad_request(query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"list_date","op":"eq","value":"2026-01-01"}])")));
+    expect_bad_request(query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"list_date","op":"ge","value":"2026-02-30"}])")));
+    expect_bad_request(query.execute(
+        "trading_sessions", parsed_filters(R"([{"column":"created_at","op":"is_null"}])")));
 }
 
 }  // namespace

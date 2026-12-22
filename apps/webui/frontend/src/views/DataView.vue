@@ -19,7 +19,8 @@
  * #699 增补（契约 rest §2.11.3 + §4）：
  * - **表头可点**：三态循环 none→asc→desc→none（第三次回默认业务键升序），▲/▼ 由 store
  *   的排序状态派生；表头高度仍是 32px（不因交互改样式）。
- * - **过滤行**：每列一个运算符下拉 + 值输入框。运算符按列类型裁剪（text 6 种 / 数值 7 种，
+ * - **过滤行**：普通列一个运算符下拉 + 值输入框；日期列按列元数据 `format` 改为「起始 /
+ *   结束」两输入（#1074，见文末增补）。运算符按列类型裁剪（text 6 种 / 数值 7 种，
  *   token 与契约一致、下拉文案中文）；`is_null` 无输入框，`between` 两个输入框。
  *   过滤行与表头/数据行**共用 `.data-view__cell` flex 布局类**保证列对齐，数据行高仍 36px。
  * - **触发时机**（契约 rest §4）：输入**回车立即**发请求，否则**防抖 300 ms**；连续输入
@@ -69,6 +70,14 @@
  * #852 增补（导入向导整页化）：向导完成后回本页，本次批次结果以**常驻行内文本**呈现
  * （`stores/dataImport` 跨路由承载，文案唯一真相源是 store 的 `resultText`；不弹 toast，
  * ADR 0080 决策 4——结果已在消息中心通知里留档）。
+ *
+ * #1074 增补（日期列起止范围筛选；契约 rest §2.11.2 / §2.11.3 / §4）：
+ * - 日期列**只由列元数据 `format`**（`date` / `datetime`）识别，不按列名 / 表名硬编码；
+ * - 过滤行不渲染运算符下拉，改为「起始 / 结束」上下两行 `YYYY-MM-DD` 输入框；两端空 =
+ *   无日期条件、单起始 = `ge`、单结束 = `le`、两端 = `between`（闭区间）；
+ * - 起始 > 结束 / 非法日历日 / 坏格式前端阻止提交（不发请求、保留上一次已提交过滤；
+ *   后端 400 兜底）；`datetime` 列输入处提示 UTC 日界，发送值原样 `YYYY-MM-DD`（不做
+ *   本地时区换算）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
@@ -84,15 +93,17 @@ import {
   useTableColumnWidths,
 } from '@/composables/dataBrowserColumnWidths'
 import type { TableColumnWidthSpec } from '@/composables/dataBrowserColumnWidths'
+import { isValidTradingDay } from '@/composables/importWizard'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useDataImportStore } from '@/stores/dataImport'
 import type {
-  DataBrowserBetweenValue,
   DataBrowserColumn,
+  DataBrowserDateBetweenValue,
   DataBrowserFilter,
   DataBrowserFilterOp,
   DataBrowserFilterValue,
+  DataBrowserNumericBetweenValue,
   DataBrowserRow,
   DataBrowserRowKey,
 } from '@/types/dataBrowser'
@@ -280,8 +291,8 @@ const scrollerRef = ref<unknown>(null)
 
 function defaultFilterInput(column: DataBrowserColumn): ColumnFilterInput {
   return {
-    // 默认运算符：文本「包含」、数值「等于」（都是最常用的一项）
-    op: column.type === 'text' ? 'contains' : 'eq',
+    // 默认运算符：文本「包含」、数值「等于」、日期「起始（ge）」（日期控件不渲染运算符下拉）
+    op: isDateColumn(column) ? 'ge' : column.type === 'text' ? 'contains' : 'eq',
     value: '',
     low: '',
     high: '',
@@ -293,6 +304,17 @@ function inputFromFilter(column: DataBrowserColumn, filter: DataBrowserFilter): 
   const input = defaultFilterInput(column)
   input.op = filter.op
   if (filter.op === 'is_null' || filter.value === undefined) return input
+  if (isDateColumn(column)) {
+    // 日期控件用 low / high 作「起始 / 结束」：按 op 回填，否则 ge / le 会丢值或落错框
+    if (Array.isArray(filter.value)) {
+      input.low = String(filter.value[0])
+      input.high = String(filter.value[1])
+      return input
+    }
+    if (filter.op === 'ge') input.low = String(filter.value)
+    else if (filter.op === 'le') input.high = String(filter.value)
+    return input
+  }
   if (Array.isArray(filter.value)) {
     input.low = String(filter.value[0])
     input.high = String(filter.value[1])
@@ -484,6 +506,22 @@ function handleSort(column: DataBrowserColumn): void {
 
 // ===== 过滤行（#699：按列类型裁剪运算符 + 300ms 防抖/回车立即）=====
 
+/** 日期列判定：只看列元数据 `format`（契约 rest §2.11.2 / §4；不按列名 / 表名硬编码） */
+function isDateColumn(column: DataBrowserColumn): boolean {
+  return column.format === 'date' || column.format === 'datetime'
+}
+
+/** 日期输入框占位：`datetime` 列注明 UTC（按 UTC 日界解释，结束含当天全天） */
+function dateFilterPlaceholder(column: DataBrowserColumn): string {
+  return column.format === 'datetime' ? 'YYYY-MM-DD（UTC）' : 'YYYY-MM-DD'
+}
+
+/** 日期输入框可访问名称：含列名与「起始 / 结束」；`datetime` 列注明 UTC */
+function dateFilterLabel(column: DataBrowserColumn, bound: '起始' | '结束'): string {
+  const suffix = column.format === 'datetime' ? '（UTC）' : ''
+  return `${column.name} ${bound}日期${suffix}`
+}
+
 /** 某列可用的运算符集合：text 6 种 / integer+real 7 种（契约 rest §2.11.3） */
 function operatorOptions(column: DataBrowserColumn): readonly FilterOperatorOption[] {
   return column.type === 'text' ? TEXT_FILTER_OPERATORS : NUMERIC_FILTER_OPERATORS
@@ -526,12 +564,37 @@ function parseNumeric(raw: string): number | null {
 }
 
 /**
+ * 日期列草稿 → 过滤动作（契约 rest §2.11.3 / §4；null = 不合法，前端阻止提交）：
+ * - 两端空 = 无日期条件（remove）；
+ * - 只填起始 = `ge`，只填结束 = `le`，两端都填 = `between` 闭区间（`[start, end]`）；
+ * - 非空值必须是合法日历日 `YYYY-MM-DD`（复用导入向导的单一校验实现）；起始 > 结束
+ *   （合法日期按字典序 = 时间序）或非法 / 不完整格式 → null。后端 400 仍是权威兜底。
+ *   `datetime` 的 value 仍是 `YYYY-MM-DD`：UTC 日界展开由后端负责，前端不做时区换算。
+ */
+function resolveDateFilterAction(input: ColumnFilterInput): FilterAction | null {
+  const start = input.low.trim()
+  const end = input.high.trim()
+  if (start === '' && end === '') return { kind: 'remove' }
+  if (start !== '' && !isValidTradingDay(start)) return null
+  if (end !== '' && !isValidTradingDay(end)) return null
+  if (start !== '' && end !== '') {
+    if (start > end) return null
+    const range: DataBrowserDateBetweenValue = [start, end]
+    return { kind: 'set', op: 'between', value: range }
+  }
+  if (start !== '') return { kind: 'set', op: 'ge', value: start }
+  return { kind: 'set', op: 'le', value: end }
+}
+
+/**
  * 把单列草稿判成一个过滤动作（null = 输入不合法/不完整，前端兜底不发请求）：
  * - text：空串 = 该列无过滤（remove），否则按当前运算符；
+ * - 日期列：见 {@link resolveDateFilterAction}；
  * - 数值单值：空串 = 无过滤，非数字 = 不发请求；
  * - between：两端都空 = 无过滤，只填一端/非数字 = 不发请求，两端都是数字才生效。
  */
 function resolveFilterAction(column: DataBrowserColumn, input: ColumnFilterInput): FilterAction | null {
+  if (isDateColumn(column)) return resolveDateFilterAction(input)
   if (input.op === 'is_null') return { kind: 'set', op: 'is_null' }
   if (column.type === 'text') {
     return input.value === ''
@@ -545,7 +608,7 @@ function resolveFilterAction(column: DataBrowserColumn, input: ColumnFilterInput
     if (low === null || high === null) return null
     // 闭区间要求 low ≤ high（契约 rest §2.11.3）：前端兜底不发注定 400 的请求
     if (low > high) return null
-    const range: DataBrowserBetweenValue = [low, high]
+    const range: DataBrowserNumericBetweenValue = [low, high]
     return { kind: 'set', op: 'between', value: range }
   }
   if (input.value.trim() === '') return { kind: 'remove' }
@@ -856,57 +919,91 @@ onBeforeUnmount(() => {
                 :class="{ 'data-view__cell--num': isNumericColumn(column) }"
                 :style="columnWidthStyle(columnWidthSpec(column))"
               >
-                <select
-                  class="data-view__filter-select"
-                  :data-test="`data-filter-op-${column.name}`"
-                  :value="filterInputFor(column).op"
-                  :aria-label="`${column.name} 过滤运算符`"
-                  @change="handleOperatorChange(column, $event)"
-                >
-                  <option
-                    v-for="operator in operatorOptions(column)"
-                    :key="operator.value"
-                    :value="operator.value"
-                  >{{ operator.label }}</option>
-                </select>
+                <!-- 日期列（#1074 / 契约 rest §4）：不渲染运算符下拉，起始 / 结束上下两行；
+                     格式 YYYY-MM-DD；datetime 列在输入处提示 UTC 日界（不做本地时区换算） -->
+                <template v-if="isDateColumn(column)">
+                  <span class="data-view__filter-dates">
+                    <input
+                      class="data-view__filter-input"
+                      type="text"
+                      :placeholder="dateFilterPlaceholder(column)"
+                      :data-test="`data-filter-date-start-${column.name}`"
+                      :aria-label="dateFilterLabel(column, '起始')"
+                      :value="filterInputFor(column).low"
+                      @input="handleFilterFieldInput(column, 'low', $event)"
+                      @keydown.enter.prevent="handleFilterCommitNow(column)"
+                    >
+                    <input
+                      class="data-view__filter-input"
+                      type="text"
+                      :placeholder="dateFilterPlaceholder(column)"
+                      :data-test="`data-filter-date-end-${column.name}`"
+                      :aria-label="dateFilterLabel(column, '结束')"
+                      :value="filterInputFor(column).high"
+                      @input="handleFilterFieldInput(column, 'high', $event)"
+                      @keydown.enter.prevent="handleFilterCommitNow(column)"
+                    >
+                  </span>
+                  <span
+                    v-if="column.format === 'datetime'"
+                    class="data-view__filter-hint"
+                    :data-test="`data-filter-date-hint-${column.name}`"
+                  >按 UTC 日界（结束含当天全天）</span>
+                </template>
 
-                <!-- between：两个输入框；is_null 不渲染输入框（契约 rest §2.11.3） -->
-                <span v-if="filterInputFor(column).op === 'between'" class="data-view__filter-range">
+                <template v-else>
+                  <select
+                    class="data-view__filter-select"
+                    :data-test="`data-filter-op-${column.name}`"
+                    :value="filterInputFor(column).op"
+                    :aria-label="`${column.name} 过滤运算符`"
+                    @change="handleOperatorChange(column, $event)"
+                  >
+                    <option
+                      v-for="operator in operatorOptions(column)"
+                      :key="operator.value"
+                      :value="operator.value"
+                    >{{ operator.label }}</option>
+                  </select>
+
+                  <!-- between：两个输入框；is_null 不渲染输入框（契约 rest §2.11.3） -->
+                  <span v-if="filterInputFor(column).op === 'between'" class="data-view__filter-range">
+                    <input
+                      class="data-view__filter-input"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="下限"
+                      :data-test="`data-filter-low-${column.name}`"
+                      :aria-label="`${column.name} 过滤下限`"
+                      :value="filterInputFor(column).low"
+                      @input="handleFilterFieldInput(column, 'low', $event)"
+                      @keydown.enter.prevent="handleFilterCommitNow(column)"
+                    >
+                    <input
+                      class="data-view__filter-input"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="上限"
+                      :data-test="`data-filter-high-${column.name}`"
+                      :aria-label="`${column.name} 过滤上限`"
+                      :value="filterInputFor(column).high"
+                      @input="handleFilterFieldInput(column, 'high', $event)"
+                      @keydown.enter.prevent="handleFilterCommitNow(column)"
+                    >
+                  </span>
                   <input
+                    v-else-if="filterInputFor(column).op !== 'is_null'"
                     class="data-view__filter-input"
                     type="text"
-                    inputmode="decimal"
-                    placeholder="下限"
-                    :data-test="`data-filter-low-${column.name}`"
-                    :aria-label="`${column.name} 过滤下限`"
-                    :value="filterInputFor(column).low"
-                    @input="handleFilterFieldInput(column, 'low', $event)"
+                    :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
+                    placeholder="过滤"
+                    :data-test="`data-filter-input-${column.name}`"
+                    :aria-label="`${column.name} 过滤值`"
+                    :value="filterInputFor(column).value"
+                    @input="handleFilterFieldInput(column, 'value', $event)"
                     @keydown.enter.prevent="handleFilterCommitNow(column)"
                   >
-                  <input
-                    class="data-view__filter-input"
-                    type="text"
-                    inputmode="decimal"
-                    placeholder="上限"
-                    :data-test="`data-filter-high-${column.name}`"
-                    :aria-label="`${column.name} 过滤上限`"
-                    :value="filterInputFor(column).high"
-                    @input="handleFilterFieldInput(column, 'high', $event)"
-                    @keydown.enter.prevent="handleFilterCommitNow(column)"
-                  >
-                </span>
-                <input
-                  v-else-if="filterInputFor(column).op !== 'is_null'"
-                  class="data-view__filter-input"
-                  type="text"
-                  :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
-                  placeholder="过滤"
-                  :data-test="`data-filter-input-${column.name}`"
-                  :aria-label="`${column.name} 过滤值`"
-                  :value="filterInputFor(column).value"
-                  @input="handleFilterFieldInput(column, 'value', $event)"
-                  @keydown.enter.prevent="handleFilterCommitNow(column)"
-                >
+                </template>
               </div>
             </div>
 
@@ -1372,6 +1469,25 @@ onBeforeUnmount(() => {
 .data-view__filter-range {
   display: flex;
   gap: var(--spacer-4);
+}
+
+/* 日期列（#1074）：起始 / 结束上下两行；输入外观沿用 .data-view__filter-input。
+   `flex: 0 0 auto` 覆盖横向 between 用的 `flex: 1 1 0`——列向 flex 下 basis:0 会把 24px 高压成 0。 */
+.data-view__filter-dates {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-4);
+}
+
+.data-view__filter-dates .data-view__filter-input {
+  flex: 0 0 auto;
+}
+
+/* datetime 列的 UTC 提示（契约 rest §4）：小字 tertiary 色，不抢输入框主层级 */
+.data-view__filter-hint {
+  color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
 }
 
 .data-view__filter-select {

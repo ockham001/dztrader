@@ -12,12 +12,22 @@
 /** 列声明类型（契约 rest §2.11.2：`text` / `integer` / `real`） */
 export type DataBrowserColumnType = 'text' | 'integer' | 'real'
 
+/**
+ * 日期列格式声明（契约 rest §2.11.2 / §4）：`date` = 值 `YYYY-MM-DD`；
+ * `datetime` = 值 UTC ISO8601 `YYYY-MM-DDTHH:MM:SSZ`；缺省 = 普通列（无日期语义）。
+ *
+ * 前端**按此字段**决定过滤行是否渲染日期起止控件，不得按列名 / 表名硬编码日期列。
+ */
+export type DataBrowserDateFormat = 'date' | 'datetime'
+
 /** 列元数据（顺序 = `dbschema::TableSchema` 声明序，前端不得过滤或重排） */
 export interface DataBrowserColumn {
   /** 列名（与 DB Browser 可见列一致，含平台内部列） */
   name: string
   /** 列声明类型；用于数值列右对齐等展示细节 */
   type: DataBrowserColumnType
+  /** 可选：日期列格式声明（`date` / `datetime`）；缺省 = 普通列 */
+  format?: DataBrowserDateFormat
   /** 是否主键列（`business_key_columns()`；删除的行标识由它推导，本票只展示标记） */
   primary_key: boolean
   /** 是否 `NOT NULL`（仅供前端提示，不参与请求构造） */
@@ -85,8 +95,19 @@ export type DataBrowserNumericFilterOp = 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le'
 /** 运算符全集（按列类型裁剪后才是某列可用的子集） */
 export type DataBrowserFilterOp = DataBrowserTextFilterOp | DataBrowserNumericFilterOp
 
-/** `between` 的闭区间两端（JSON number 数组，low ≤ high 由后端权威校验） */
-export type DataBrowserBetweenValue = [low: number, high: number]
+/** 数值列 `between` 的闭区间两端（JSON number 数组，low ≤ high 由后端权威校验） */
+export type DataBrowserNumericBetweenValue = [low: number, high: number]
+
+/**
+ * 日期列 `between` 的闭区间两端（`YYYY-MM-DD` 字符串数组，low ≤ high 前端兜底 + 后端权威校验）。
+ * 闭区间且终点含当天全天（`datetime` 按 UTC 日界展开）。
+ */
+export type DataBrowserDateBetweenValue = [low: string, high: string]
+
+/** `between` 的闭区间两端：数值 `[number, number]` 或日期 `[string, string]` */
+export type DataBrowserBetweenValue =
+  | DataBrowserNumericBetweenValue
+  | DataBrowserDateBetweenValue
 
 /** 过滤条件的值：文本 string / 数值 number / between 两端；`is_null` 不带 value */
 export type DataBrowserFilterValue = string | number | DataBrowserBetweenValue

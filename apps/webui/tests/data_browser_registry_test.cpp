@@ -14,18 +14,20 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace dztrader::webui {
 namespace {
 
-/// 一列的契约期望（契约 rest §2.11.2 `columns[]` 四个字段）。
+/// 一列的契约期望（契约 rest §2.11.2 `columns[]` 字段；`format` 缺省 = 普通列，不带该键）。
 struct ExpectedColumn {
     std::string name;
     std::string type;
     bool primary_key = false;
     bool not_null = false;
+    std::string format = {};
 };
 
 /// 一张表的契约期望（顺序 = 注册序；列序 = 声明序 = DB Browser 可见列序）。
@@ -50,12 +52,12 @@ std::vector<ExpectedTable> expected_tables() {
              {"contract_size", "real", false, true},
              {"step_size", "real", false, true},
              {"price_tick", "real", false, true},
-             {"list_date", "text", false, true},
-             {"last_trade_date", "text", false, true},
+             {"list_date", "text", false, true, "date"},
+             {"last_trade_date", "text", false, true, "date"},
              {"option_type", "text", false, false},
              {"option_strike", "real", false, false},
              {"underlying_id", "text", false, false},
-             {"updated_at", "text", false, true},
+             {"updated_at", "text", false, true, "datetime"},
              // 平台内部列（`gateway`：ADR 0071 新增并须标 platform_internal）：与 DB
              // Browser 可见列一致，前端不得过滤
              {"gateway", "text", false, true},
@@ -66,8 +68,8 @@ std::vector<ExpectedTable> expected_tables() {
              {"key", "text", true, true},
              {"key_type", "text", false, true},
              {"exchange_id", "text", false, false},
-             {"created_at", "text", false, true},
-             {"updated_at", "text", false, true},
+             {"created_at", "text", false, true, "datetime"},
+             {"updated_at", "text", false, true, "datetime"},
          }},
         {"trading_session_segments",
          "小节时段",
@@ -188,8 +190,40 @@ TEST(DataBrowserRegistryTest, TablesBodyCarriesRegisteredTablesAndColumnMetadata
                 << expected[t].name << want.name;
             EXPECT_EQ(column.value("not_null", false), want.not_null)
                 << expected[t].name << want.name;
+            // 契约 rest §2.11.2：format 仅日期列下发（date / datetime）；缺省 = 普通列，不带该键。
+            if (want.format.empty()) {
+                EXPECT_FALSE(column.contains("format")) << expected[t].name << want.name;
+            } else {
+                ASSERT_TRUE(column.contains("format")) << expected[t].name << want.name;
+                EXPECT_EQ(column.value("format", ""), want.format) << expected[t].name << want.name;
+            }
         }
     }
+}
+
+TEST(DataBrowserRegistryTest, TablesBodyDeclaresFormatOnlyForFiveDateColumns) {
+    const nlohmann::json body = data_browser_tables_body();
+    std::size_t formatted_columns = 0;
+    std::map<std::string, std::string> formats;
+    for (const nlohmann::json& entry : body["tables"]) {
+        const std::string table = entry.value("name", "");
+        for (const nlohmann::json& column : entry["columns"]) {
+            if (!column.contains("format")) {
+                continue;
+            }
+            ++formatted_columns;
+            ASSERT_TRUE(column["format"].is_string()) << table << "." << column.value("name", "");
+            formats[table + "." + column.value("name", "")] = column["format"].get<std::string>();
+        }
+    }
+    // 契约 rest §2.11.2：仅这 5 列声明 format，其余列一个都不带（前端不按列名/表名硬编码）。
+    EXPECT_EQ(formatted_columns, 5U) << nlohmann::json(formats).dump();
+    const std::map<std::string, std::string> expected = {
+        {"instruments.list_date", "date"},           {"instruments.last_trade_date", "date"},
+        {"instruments.updated_at", "datetime"},      {"trading_sessions.created_at", "datetime"},
+        {"trading_sessions.updated_at", "datetime"},
+    };
+    EXPECT_EQ(formats, expected);
 }
 
 }  // namespace
