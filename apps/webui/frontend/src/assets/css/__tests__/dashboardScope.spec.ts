@@ -37,6 +37,8 @@ const MESSAGE_PANEL_EXCLUSION = /:not\(\.dashboard-panel--messages\)/
 const OP_COL = '.dashboard-panel__op-col'
 const POSITION_OP_COL = `.dashboard-panel--position ${OP_COL}`
 const ORDERS_OP_COL = `.dashboard-panel--orders ${OP_COL}`
+/** 表单控件恢复选择器（#1076：dashboard.css 里唯一允许对非消息面板声明 user-select: text 的选择器） */
+const FORM_CONTROL_TEXT_SELECTOR = '.dashboard-panel:not(.dashboard-panel--messages) :is(input, textarea, select, [contenteditable])'
 
 /** 返回引用了组件库类却没有仪表盘作用域前缀的选择器（去重、保持出现顺序） */
 function unscopedComponentSelectors(root: Root): string[] {
@@ -96,8 +98,14 @@ function unexcludedSelectionNoneSelectors(root: Root): string[] {
   return offenders
 }
 
-/** 返回仍放开 `.ds-table` 正文单元格文本选择（#347 旧口径）的选择器 */
-function tableCellTextSelectionSelectors(root: Root): string[] {
+/**
+ * 返回放开文本选择（`user-select: text`）却不是表单控件恢复规则的选择器。
+ *
+ * 白名单：表单控件恢复选择器 + 消息面板自身内的选择器（消息面板保持可选择 / 可复制）。
+ * 其余任何 `text`（尤其是 `.ds-table` / `.dashboard-panel__table` 的单元格）一律违规——
+ * 只看 `.ds-table td` 会漏掉更高特异性的表格选择器（Standards 审查 finding 1）。
+ */
+function unexpectedTextSelectionSelectors(root: Root): string[] {
   const offenders: string[] = []
   root.walkRules((rule) => {
     let allowsText = false
@@ -107,7 +115,8 @@ function tableCellTextSelectionSelectors(root: Root): string[] {
     if (!allowsText) return
     for (const selector of rule.selectors) {
       const trimmed = selector.trim()
-      if (!/\.ds-table\b/.test(trimmed) || !/\btd\b/.test(trimmed)) continue
+      if (trimmed === FORM_CONTROL_TEXT_SELECTOR) continue
+      if (MESSAGE_PANEL_MODIFIER.test(trimmed) && !MESSAGE_PANEL_EXCLUSION.test(trimmed)) continue
       const line = rule.source?.start?.line ?? '?'
       offenders.push(`line ${line}: ${trimmed.replace(/\s+/g, ' ')}`)
     }
@@ -149,15 +158,20 @@ function topLevelDisplaySelectors(root: Root, value: string): string[] {
   return found
 }
 
-/** 返回 `(pointer: coarse)` 之外任何 `@media` 块里包含操作列钩子的选择器 */
+/** 返回 `(pointer: coarse)` 之外任何 `@media` 块里包含操作列钩子、或对资金面板设 display:none 的选择器 */
 function opColInNonCoarseMediaSelectors(root: Root): string[] {
   const offenders: string[] = []
   root.walkAtRules('media', (at) => {
     if (/pointer:\s*coarse/.test(at.params)) return
     at.walkRules((rule) => {
+      let hidesFund = false
+      rule.walkDecls('display', (decl) => {
+        if (decl.value.trim() !== 'none') return
+        if (rule.selectors.some(selector => selector.includes('.dashboard-panel--fund'))) hidesFund = true
+      })
       for (const selector of rule.selectors) {
         const trimmed = selector.trim()
-        if (!trimmed.includes(OP_COL)) continue
+        if (!trimmed.includes(OP_COL) && !(hidesFund && trimmed.includes('.dashboard-panel--fund'))) continue
         offenders.push(`@media ${at.params}: ${trimmed.replace(/\s+/g, ' ')}`)
       }
     })
@@ -234,14 +248,14 @@ describe('#1076 仪表盘禁选与行操作矩阵（CSS 规则文本）', () => 
   })
 
   it('表单控件恢复：输入框 / 文本域 / 下拉 / 可编辑区声明 user-select: text（含 -webkit-）', () => {
-    const rule = styleRuleBody('.dashboard-panel:not(.dashboard-panel--messages) :is(input, textarea, select, [contenteditable])')
+    const rule = styleRuleBody(FORM_CONTROL_TEXT_SELECTOR)
     expect(rule).toContain('user-select: text')
     expect(rule).toContain('-webkit-user-select: text')
   })
 
-  it('旧 #347「正文单元格放开」已撤：无 .ds-table ... td 声明 user-select: text', () => {
-    const offenders = tableCellTextSelectionSelectors(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))
-    expect(offenders, `dashboard.css 仍放开表格正文单元格选择：\n${offenders.join('\n')}`).toEqual([])
+  it('user-select: text 只允许出现在表单控件恢复（与消息面板）规则上，旧 #347 表格放开已撤', () => {
+    const offenders = unexpectedTextSelectionSelectors(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))
+    expect(offenders, `dashboard.css 在表单控件 / 消息面板之外放开文本选择：\n${offenders.join('\n')}`).toEqual([])
   })
 
   it('禁选不外溢：所有 user-select 声明所在规则的每个选择器都带 .dashboard-* 作用域', () => {
@@ -249,12 +263,14 @@ describe('#1076 仪表盘禁选与行操作矩阵（CSS 规则文本）', () => 
     expect(offenders, `dashboard.css 的 user-select 规则未收进仪表盘作用域：\n${offenders.join('\n')}`).toEqual([])
   })
 
-  it('操作列基础规则：顶层隐藏持仓 / 委托操作列，资金面板不在其中', () => {
+  it('操作列基础规则：顶层隐藏持仓 / 委托操作列，且资金面板不被顶层 display:none 隐藏', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    const hiddenOpCol = topLevelDisplaySelectors(root, 'none')
-      .filter(selector => selector.includes(OP_COL))
+    const topLevelNone = topLevelDisplaySelectors(root, 'none')
+    const hiddenOpCol = topLevelNone.filter(selector => selector.includes(OP_COL))
     expect(hiddenOpCol.slice().sort()).toEqual([ORDERS_OP_COL, POSITION_OP_COL])
-    expect(hiddenOpCol.some(selector => selector.includes('.dashboard-panel--fund'))).toBe(false)
+    // 不能只按 op-col 过滤：任何对资金面板的顶层 display:none 都会隐藏其「操作」列（所有设备保留）
+    const fundHidden = topLevelNone.filter(selector => selector.includes('.dashboard-panel--fund'))
+    expect(fundHidden, `资金面板被顶层 display:none 隐藏：\n${fundHidden.join('\n')}`).toEqual([])
   })
 
   it('@media (pointer: coarse) 显示两个操作列（display: table-cell），且其它媒体块不碰操作列', () => {
@@ -371,20 +387,23 @@ describe('作用域谓词的反向自证（防止恒绿）', () => {
     expect(unexcludedSelectionNoneSelectors(good)).toEqual([])
   })
 
-  it('#1076 谓词②：放开表格正文单元格选择的违规样例被判红、合规样例被判绿', () => {
+  it('#1076 谓词②：表单控件 / 消息面板之外放开文本选择的违规样例被判红、合规样例被判绿', () => {
     const bad = postcss.parse(`
       .dashboard-panel .ds-table td { user-select: text; -webkit-user-select: text; }
+      .dashboard-panel .dashboard-panel__table td { user-select: text; }
       .dashboard-panel .ds-table th { user-select: none; }
     `)
-    const offenders = tableCellTextSelectionSelectors(bad)
-    expect(offenders).toHaveLength(1)
+    const offenders = unexpectedTextSelectionSelectors(bad)
+    expect(offenders).toHaveLength(2)
     expect(offenders[0]).toContain('.dashboard-panel .ds-table td')
+    expect(offenders[1]).toContain('.dashboard-panel .dashboard-panel__table td')
 
     const good = postcss.parse(`
       .dashboard-panel:not(.dashboard-panel--messages) :is(input, textarea, select, [contenteditable]) { user-select: text; }
+      .dashboard-panel--messages .dashboard-panel__msg-text { user-select: text; }
       .dashboard-panel .ds-table td { user-select: none; }
     `)
-    expect(tableCellTextSelectionSelectors(good)).toEqual([])
+    expect(unexpectedTextSelectionSelectors(good)).toEqual([])
   })
 
   it('#1076 谓词③：user-select 未带仪表盘作用域的违规样例被判红、合规样例被判绿', () => {
@@ -414,14 +433,18 @@ describe('作用域谓词的反向自证（防止恒绿）', () => {
       @media (max-height: 600px) {
         .dashboard-panel--position .dashboard-panel__op-col { display: none; }
       }
+      @media (max-width: 767.98px) {
+        .dashboard-panel--fund th:last-child { display: none; }
+      }
       @media (pointer: coarse) {
         .dashboard-panel--orders .dashboard-panel__op-col { display: table-cell; }
       }
     `)
     const offenders = opColInNonCoarseMediaSelectors(badMedia)
-    expect(offenders).toHaveLength(2)
+    expect(offenders).toHaveLength(3)
     expect(offenders[0]).toContain('@media (max-width: 767.98px)')
     expect(offenders[1]).toContain('@media (max-height: 600px)')
+    expect(offenders[2]).toContain('.dashboard-panel--fund th:last-child')
 
     const goodMedia = postcss.parse(`
       @media (pointer: coarse) {
