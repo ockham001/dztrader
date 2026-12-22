@@ -182,10 +182,10 @@ Debug 的定位是「仅本地、按需」：不进门禁、不进 CI、可能�
 | `cancel <账户> <订单ID>` / `account [账户]` | 发送撤单请求 / 查询账户登录状态 |
 | `quit` | 策略自主退出（exit 0），`on_stop` 输出 `[stop]` 收尾行 |
 
-运行前提：master（`dztraderd`）已启动且 `DZTRADER_HOME` 一致；在 `dztraderd.json` 的 `strategy` 段注册（`name` 必须与可执行文件名一致，`md_source` 必填、无 `args`）：
+运行前提：master（`dztraderd`）已启动且 `DZTRADER_HOME` 一致；在 `dztraderd.json` 的 `strategy` 段注册（策略 ID 与 `kind` 由入口 `exe` 文件名派生，不写 `name`/`kind`；`md_source` 必填、无 `args`）：
 
 ```json
-{"name": "stg_demo", "exe": "<绝对路径>/stg_demo", "md_source": "dzmd_ctp"}
+{"exe": "<绝对路径>/stg_demo", "md_source": "dzmd_ctp"}
 ```
 
 示例策略本体（`stg_demo.cpp` + `stg_demo_strategy.*`）只 include 策略 SDK 公开头文件、链接**自包含动态库** `dztrader`（Linux `libdztrader.so` / Windows `dztrader.dll`；带 SONAME 版本化，见 ADR 0038），不定义静态链接宏 `DZ_API_COMPILE_STATIC`、不接触任何第三方库，也不依赖网关/WebUI 内部库；运行时动态库与策略可执行位于同一目录（Linux `$ORIGIN` rpath，Windows 加载器搜索 exe 所在目录）。UI 输入/输出的端到端验证见 `strategies/demo/tests/stg_demo_test.cpp`（帧边界进程内测试，测试侧额外链接内部库作探针）与冒烟测试。

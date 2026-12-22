@@ -96,7 +96,14 @@ protected:
         std::filesystem::create_directories(bin_dir_);
         write_file(strategies_dir_ / "stg_demo", "#!/bin/sh\n", true);
         write_file(strategies_dir_ / "stg_demo2", "#!/bin/sh\n", true);
+        write_file(strategies_dir_ / "Stg_Demo", "#!/bin/sh\n", true);
+        for (const char* name : {"stg_life", "stg_cfg", "stg_cfg2", "stg_stop", "stg_fail",
+                                 "stg_bad_md", "stg_td_md", "stg_native_py", "stg_bad_path"}) {
+            write_file(strategies_dir_ / name, "#!/bin/sh\n", true);
+        }
         write_file(strategies_dir_ / "stg_py.py", "print('hi')\n", false);
+        write_file(strategies_dir_ / "stg_bad_py.py", "print('hi')\n", false);
+        write_file(strategies_dir_ / "stg_bad_py_perm.py", "print('hi')\n", false);
         write_file(strategies_dir_ / "plain_bin", "not executable\n", false);
         write_file(bin_dir_ / "python3", "#!/bin/sh\n", true);
         write_file(bin_dir_ / "python3.12", "#!/bin/sh\n", true);
@@ -244,12 +251,11 @@ protected:
         return nlohmann::json{
             {"request_id", request_id},
             {"strategy",
-             {{"name", name},
-              {"exe", (strategies_dir_ / "stg_demo").string()},
+             {{"exe", (strategies_dir_ / name).string()},
               {"md_source", "dzmd_ctp"},
-              {"config_path", (strategies_dir_ / "stg_demo.d" / "config.json").string()},
-              {"readme_path", (strategies_dir_ / "stg_demo.d" / "README.md").string()},
-              {"logs_dir", (strategies_dir_ / "stg_demo.d" / "logs").string()}}},
+              {"config_path", (strategies_dir_ / (name + ".d") / "config.json").string()},
+              {"readme_path", (strategies_dir_ / (name + ".d") / "README.md").string()},
+              {"logs_dir", (strategies_dir_ / (name + ".d") / "logs").string()}}},
         };
     }
 
@@ -257,8 +263,7 @@ protected:
         return nlohmann::json{
             {"request_id", request_id},
             {"strategy",
-             {{"name", name},
-              {"exe", (strategies_dir_ / "stg_py.py").string()},
+             {{"exe", (strategies_dir_ / (name + ".py")).string()},
               {"python", (bin_dir_ / "python3").string()},
               {"md_source", "dzmd_ctp"},
               {"args", nlohmann::json::array({"--x"})},
@@ -381,6 +386,8 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
     EXPECT_EQ(resp["ok"], true);
     EXPECT_FALSE(resp.contains("code"));
     EXPECT_FALSE(resp.contains("error"));
+    EXPECT_FALSE(resp.contains("name"));
+    EXPECT_FALSE(resp.contains("kind"));
 
     // registry 条目
     const auto* reg = supervisor_->find_registry_entry("stg_demo");
@@ -414,13 +421,12 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
     ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
     bool found = false;
     for (const auto& item : disk["strategy"]) {
-        if (item.value("name", std::string()) != "stg_demo") {
+        if (item.value("exe", std::string()) != exe_str) {
             continue;
         }
         found = true;
         EXPECT_EQ(item.value("category", std::string()), "strategy");
         EXPECT_EQ(item.value("exe", std::string()), exe_str);
-        EXPECT_EQ(item.value("kind", std::string()), "native");
         EXPECT_EQ(item.value("work_dir", std::string()), work_dir_str);
         EXPECT_EQ(item.value("md_source", std::string()), "dzmd_ctp");
         EXPECT_EQ(item.value("enabled", true), false);
@@ -432,6 +438,8 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
         EXPECT_EQ(item.value("logs_dir", std::string()), logs_dir_str);
         EXPECT_FALSE(item.contains("display_name"));
         EXPECT_FALSE(item.contains("start_dir"));
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found) << "strategy entry missing from strategy section";
     // 不得误写 md/td 段
@@ -480,12 +488,13 @@ TEST_F(StrategyRegister, RegistersPythonStrategyWithExplicitInterpreter) {
     ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
     bool found = false;
     for (const auto& item : disk["strategy"]) {
-        if (item.value("name", std::string()) != "stg_py") {
+        if (item.value("exe", std::string()) != (strategies_dir_ / "stg_py.py").string()) {
             continue;
         }
         found = true;
-        EXPECT_EQ(item.value("kind", std::string()), "python");
         EXPECT_EQ(item.value("python", std::string()), (bin_dir_ / "python3").string());
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found);
 }
@@ -518,26 +527,50 @@ TEST_F(StrategyRegister, DuplicateNameRejectedAsStrategyExists) {
     EXPECT_EQ(disk["strategy"].size(), 1u);
 }
 
-// 非法策略 ID -> invalid_strategy_id
+// 忽略 ASCII 大小写重名 -> strategy_exists（先注册 Stg_Demo，再请求 stg_demo）；无副作用
+TEST_F(StrategyRegister, DuplicateNameCaseInsensitiveRejectedAsStrategyExists) {
+    const auto first = send_register_json(native_registration("Stg_Demo", 52));
+    const auto fit = first.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(fit, first.frames.end());
+    EXPECT_EQ(fit->second.back()["ok"], true);
+    ASSERT_NE(supervisor_->find_registry_entry("Stg_Demo"), nullptr);
+    const std::string file_before = read_file_bytes(cfg_path_);
+    const size_t registry_before = supervisor_->registry_entries().size();
+
+    const auto second = send_register_json(native_registration("stg_demo", 53));
+    ASSERT_EQ(second.frames.size(), 1u);
+    const auto it = second.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(it, second.frames.end());
+    const auto& resp = it->second.back();
+    EXPECT_EQ(resp["request_id"], 53);
+    EXPECT_EQ(resp["ok"], false);
+    EXPECT_EQ(resp["code"], "strategy_exists");
+    EXPECT_EQ(second.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), second.frames.end());
+    EXPECT_EQ(second.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), second.frames.end());
+    EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
+    EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
+    EXPECT_EQ(supervisor_->find_registry_entry("stg_demo"), nullptr);
+    EXPECT_EQ(shm_mgr_->process_config_store().find("stg_demo"), nullptr);
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    EXPECT_EQ(disk["strategy"].size(), 1u);
+}
+
+// 非法派生策略 ID -> invalid_strategy_id（exe 文件名派生）
 TEST_F(StrategyRegister, InvalidStrategyIdRejected) {
-    auto payload = native_registration("bad/name", 60);
-    expect_register_failure(payload, "invalid_strategy_id");
-    payload = native_registration("..", 61);
-    expect_register_failure(payload, "invalid_strategy_id");
-    payload = native_registration("", 62);
-    expect_register_failure(payload, "invalid_strategy_id");
-    payload = native_registration(std::string(64, 'a'), 63);
-    expect_register_failure(payload, "invalid_strategy_id");
+    int64_t request_id = 60;
+    for (const std::filesystem::path& bad_exe :
+         {strategies_dir_ / "con", strategies_dir_ / "a..b", strategies_dir_ / ".exe",
+          strategies_dir_ / std::string(64, 'a'), strategies_dir_ / "DZMD_foo"}) {
+        auto payload = native_registration("stg_demo", request_id++);
+        payload["strategy"]["exe"] = bad_exe.string();
+        expect_register_failure(payload, "invalid_strategy_id");
+    }
 }
 
 // 缺字段 / 禁用字段 / strategy 非对象 -> invalid_strategy_entry
 TEST_F(StrategyRegister, InvalidStrategyEntryRejected) {
-    // 缺 name / exe / md_source
-    {
-        auto payload = native_registration("stg_missing", 70);
-        payload["strategy"].erase("name");
-        expect_register_failure(payload, "invalid_strategy_entry");
-    }
+    // 缺 exe / md_source
     {
         auto payload = native_registration("stg_missing", 71);
         payload["strategy"].erase("exe");
@@ -548,10 +581,14 @@ TEST_F(StrategyRegister, InvalidStrategyEntryRejected) {
         payload["strategy"].erase("md_source");
         expect_register_failure(payload, "invalid_strategy_entry", "stg_missing");
     }
-    // 携带 category / enabled / display_name
-    for (const char* field : {"category", "enabled", "display_name"}) {
+    // 携带 name / kind / category / enabled / display_name
+    for (const char* field : {"name", "kind", "category", "enabled", "display_name"}) {
         auto payload = native_registration("stg_prohibited", 73);
-        if (std::string(field) == "category") {
+        if (std::string(field) == "name") {
+            payload["strategy"][field] = "stg_prohibited";
+        } else if (std::string(field) == "kind") {
+            payload["strategy"][field] = "native";
+        } else if (std::string(field) == "category") {
             payload["strategy"][field] = "strategy";
         } else if (std::string(field) == "enabled") {
             payload["strategy"][field] = true;
@@ -566,39 +603,31 @@ TEST_F(StrategyRegister, InvalidStrategyEntryRejected) {
     expect_register_failure(nlohmann::json{{"request_id", 75}}, "invalid_strategy_entry");
 }
 
-// 入口不存在 / 不可执行 / kind 与扩展名不一致 -> entry_not_executable
+// 入口不存在 / 不可执行 -> entry_not_executable
 TEST_F(StrategyRegister, EntryNotExecutableRejected) {
     {
+        // 入口文件不存在（derived ID = stg_missing_exe）
         auto payload = native_registration("stg_missing_exe", 80);
-        payload["strategy"]["exe"] = (strategies_dir_ / "does_not_exist").string();
         expect_register_failure(payload, "entry_not_executable", "stg_missing_exe");
     }
     {
         auto payload = native_registration("stg_noexec", 81);
         payload["strategy"]["exe"] = (strategies_dir_ / "noexec_exe_dir").string();
-        expect_register_failure(payload, "entry_not_executable", "stg_noexec");
+        expect_register_failure(payload, "entry_not_executable", "noexec_exe_dir");
     }
 #if !defined(_WIN32)
     {
         auto payload = native_registration("stg_noexec_perm", 811);
         payload["strategy"]["exe"] = (strategies_dir_ / "plain_bin").string();
-        expect_register_failure(payload, "entry_not_executable", "stg_noexec_perm");
+        expect_register_failure(payload, "entry_not_executable", "plain_bin");
     }
 #endif
     {
-        auto payload = native_registration("stg_kind_mismatch", 82);
-        payload["strategy"].erase("config_path");
-        payload["strategy"].erase("readme_path");
-        payload["strategy"].erase("logs_dir");
-        payload["strategy"]["kind"] = "python";
-        expect_register_failure(payload, "entry_not_executable", "stg_kind_mismatch");
-    }
-    {
-        // .py 入口声明 kind=native 同样不一致
-        auto payload = python_registration("stg_kind_mismatch2", 83);
+        // .py 入口不可读（不存在路径）→ entry_not_executable
+        auto payload = python_registration("stg_bad_py", 82);
         payload["strategy"].erase("python");
-        payload["strategy"]["kind"] = "native";
-        expect_register_failure(payload, "entry_not_executable", "stg_kind_mismatch2");
+        payload["strategy"]["exe"] = (strategies_dir_ / "does_not_exist.py").string();
+        expect_register_failure(payload, "entry_not_executable", "does_not_exist");
     }
 }
 
@@ -646,7 +675,7 @@ TEST_F(StrategyRegister, PythonNotExecutableRejected) {
 
 // config_path/readme_path/logs_dir 指向入口文件/系统配置/系统配置目录
 TEST_F(StrategyRegister, OptionalPathsValidationRejected) {
-    const std::string entry_path = (strategies_dir_ / "stg_demo").string();
+    const std::string entry_path = (strategies_dir_ / "stg_bad_path").string();
     const std::string sys_config = (dztrader::paths::configs() / "dztraderd.json").string();
     const std::string sys_config_dir = (dztrader::paths::configs() / "sub").string();
     int64_t rid = 110;
@@ -667,12 +696,12 @@ TEST_F(StrategyRegister, MalformedEnvelopeRejectedWithoutFrame) {
         "{not json",
         "[]",
         "null",
-        R"({"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
-        R"({"request_id":0,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
-        R"({"request_id":-1,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
-        R"({"request_id":"42","strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
-        R"({"request_id":true,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
-        R"({"request_id":1.5,"strategy":{"name":"stg_demo","exe":"/x","md_source":"dzmd_ctp"}})",
+        R"({"strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
+        R"({"request_id":0,"strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
+        R"({"request_id":-1,"strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
+        R"({"request_id":"42","strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
+        R"({"request_id":true,"strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
+        R"({"request_id":1.5,"strategy":{"exe":"/x/stg_demo","md_source":"dzmd_ctp"}})",
     };
     for (const auto& raw : raw_cases) {
         const auto batch = send_register_raw(raw);
@@ -805,7 +834,7 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
     ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
     bool found = false;
     for (const auto& item : disk["strategy"]) {
-        if (item.value("name", std::string()) != "stg_py") {
+        if (item.value("exe", std::string()) != (strategies_dir_ / "stg_py.py").string()) {
             continue;
         }
         found = true;
@@ -815,6 +844,8 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
         EXPECT_EQ(item.value("config_path", std::string()), new_config_path);
         EXPECT_EQ(item.value("enabled", true), false);
         EXPECT_FALSE(item.contains("display_name"));
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found);
 }
@@ -830,9 +861,11 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     ASSERT_TRUE(initial_disk.contains("strategy") && initial_disk["strategy"].is_array());
     bool initial_found = false;
     for (const auto& item : initial_disk["strategy"]) {
-        if (item.value("name", "") == "stg_life") {
+        if (item.value("exe", std::string()) == (strategies_dir_ / "stg_life").string()) {
             initial_found = true;
             EXPECT_EQ(item.value("enabled", true), false);
+            EXPECT_FALSE(item.contains("name"));
+            EXPECT_FALSE(item.contains("kind"));
         }
     }
     EXPECT_TRUE(initial_found);
@@ -863,7 +896,7 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     auto disk_after_start = read_config_json();
     bool disk_enabled = false;
     for (const auto& item : disk_after_start["strategy"]) {
-        if (item.value("name", "") == "stg_life") {
+        if (item.value("exe", std::string()) == (strategies_dir_ / "stg_life").string()) {
             disk_enabled = item.value("enabled", false);
         }
     }
@@ -900,7 +933,7 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     auto disk_after_stop = read_config_json();
     bool disk_disabled = false;
     for (const auto& item : disk_after_stop["strategy"]) {
-        if (item.value("name", "") == "stg_life") {
+        if (item.value("exe", std::string()) == (strategies_dir_ / "stg_life").string()) {
             disk_disabled = !item.value("enabled", true);
         }
     }
@@ -996,12 +1029,14 @@ TEST_F(StrategyRegister, StrategyStartWithConfigAppliesConfigAndEnabledTogether)
     ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
     bool found = false;
     for (const auto& item : disk["strategy"]) {
-        if (item.value("name", "") != "stg_cfg2") {
+        if (item.value("exe", std::string()) != (strategies_dir_ / "stg_cfg2").string()) {
             continue;
         }
         found = true;
         EXPECT_EQ(item["args"], nlohmann::json::array({"--fast", "--verbose"}));
         EXPECT_EQ(item.value("enabled", false), true);
+        EXPECT_FALSE(item.contains("name"));
+        EXPECT_FALSE(item.contains("kind"));
     }
     EXPECT_TRUE(found);
 

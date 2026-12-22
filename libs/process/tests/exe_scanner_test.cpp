@@ -10,6 +10,7 @@
 
 #include <dztrader/core/this_process.h>
 #include <dztrader/process/exe_scanner.h>
+#include <dztrader/process/reserved_process_names.h>
 
 #include <gtest/gtest.h>
 
@@ -97,6 +98,45 @@ protected:
 TEST_F(ExeScannerTest, EmptyDirectoryReturnsEmpty) {
     auto result = scan_all_exes(tmp_root_);
     EXPECT_TRUE(result.empty());
+}
+
+// 保留名登记表语义与扫描器分类 helper 一致（表是唯一字面真相源）：
+// 精确条目精确匹配、前缀条目要求后非空（原 stem.size() > 5）、大小写敏感、dztraderd 不扫描。
+TEST(ExeScannerReservedNamesTest, ClassifyFollowsTableSemantics) {
+    bool saw_entry = false;
+    for (const auto& entry : kReservedProcessNames) {
+        saw_entry = true;
+        std::string name;
+        ProcessKind kind{};
+        const std::string base(entry.name);
+        if (entry.kind == ProcessKind::Unknown) {
+            // dztraderd：表中有条目，但扫描器不识别。
+            EXPECT_FALSE(classify_reserved_process_stem(base, name, kind)) << base;
+            EXPECT_FALSE(classify_reserved_process_stem(base + "x", name, kind)) << base;
+            continue;
+        }
+        if (entry.match == ReservedNameMatch::Prefix) {
+            EXPECT_FALSE(classify_reserved_process_stem(base, name, kind)) << base;
+            const std::string with_suffix = base + "demo";
+            EXPECT_TRUE(classify_reserved_process_stem(with_suffix, name, kind)) << with_suffix;
+            EXPECT_EQ(name, with_suffix);
+            EXPECT_EQ(kind, entry.kind);
+        } else {
+            EXPECT_TRUE(classify_reserved_process_stem(base, name, kind)) << base;
+            EXPECT_EQ(name, base);
+            EXPECT_EQ(kind, entry.kind);
+            EXPECT_FALSE(classify_reserved_process_stem(base + "x", name, kind)) << base;
+        }
+        // 扫描器大小写敏感：大写变体不识别。
+        std::string upper = base;
+        for (char& c : upper) {
+            if (c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - 'a' + 'A');
+            }
+        }
+        EXPECT_FALSE(classify_reserved_process_stem(upper, name, kind)) << upper;
+    }
+    EXPECT_TRUE(saw_entry);
 }
 
 TEST_F(ExeScannerTest, ScanNonexistentRootReturnsEmpty) {
@@ -203,6 +243,16 @@ TEST_F(ExeScannerTest, RejectsExecutableNonPrefixFiles) {
 
     auto result = scan_all_exes(tmp_root_);
     EXPECT_EQ(result.size(), 0u);
+}
+
+TEST_F(ExeScannerTest, RejectsUppercaseReservedNames) {
+    // 扫描器分类保持大小写敏感（保留名表不改变既有扫描语义）。
+    make_test_exe(tmp_root_, "DZWEB");
+    make_test_exe(tmp_root_, "DZMD_CTP");
+    make_test_exe(tmp_root_, "DzSysMon");
+
+    auto result = scan_all_exes(tmp_root_);
+    EXPECT_TRUE(result.empty());
 }
 
 TEST_F(ExeScannerTest, SkipsNonExecFiles) {

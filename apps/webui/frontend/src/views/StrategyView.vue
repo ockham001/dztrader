@@ -13,12 +13,11 @@
  * 生效信号是 process_config 全量镜像。启停/移除的 HTTP 200 只表示已写事件通道，
  * pending 清除与生效反馈以 WS 镜像为准（契约 rest §2.14）。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import { useFieldId } from '@/composables/useFieldId'
-import { strategyIdFromExe } from '@/composables/strategyIdFromExe'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
@@ -126,9 +125,7 @@ async function confirmRemove(): Promise<void> {
 
 // ===== 表单字段状态 =====
 interface StrategyFormState {
-  name: string
   exe: string
-  kind: string
   md_source: string
   work_dir: string
   args: string
@@ -142,9 +139,7 @@ interface StrategyFormState {
 
 function emptyForm(): StrategyFormState {
   return {
-    name: '',
     exe: '',
-    kind: '',
     md_source: '',
     work_dir: '',
     args: '',
@@ -159,9 +154,7 @@ function emptyForm(): StrategyFormState {
 
 function formFromItem(item: StrategyItem): StrategyFormState {
   return {
-    name: item.name,
     exe: item.exe,
-    kind: item.kind || 'native',
     md_source: item.md_source,
     work_dir: item.work_dir ?? '',
     args: JSON.stringify(item.args ?? [], null, 2),
@@ -246,19 +239,6 @@ function parseRestartField(raw: string): ParseResult<StrategyRestartPolicy> {
 const addOpen = ref(false)
 const addForm = ref<StrategyFormState>(emptyForm())
 const addFormError = ref<string | null>(null)
-/** 本会话操作员是否手工改过策略 ID；改过后入口路径变化不再覆盖 */
-const addNameManual = ref(false)
-
-// #1063：入口路径变化时，若策略 ID 仍为自动预填态，按入口文件名去扩展名预填。
-// 仅前端 UX：提交仍显式携带 name，主进程校验不因此放宽。
-watch(() => addForm.value.exe, (exe) => {
-  if (addNameManual.value) return
-  addForm.value.name = strategyIdFromExe(exe)
-})
-
-function onAddNameInput(): void {
-  addNameManual.value = true
-}
 
 const addWaiting = computed(() => store.registerPhase === 'waiting')
 const addSuccess = computed(() => store.registerPhase === 'success')
@@ -275,7 +255,6 @@ const addSubmitLabel = computed(() => {
 function openAddModal(): void {
   if (!isAdmin.value) return
   store.resetRegisterState()
-  addNameManual.value = false
   addForm.value = emptyForm()
   addFormError.value = null
   addOpen.value = true
@@ -287,23 +266,12 @@ function closeAddModal(): void {
 }
 
 function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBody> {
-  const name = form.name.trim()
-  if (!name) return { ok: false, error: '请填写策略 ID' }
-  if (name.includes('/') || name.includes('\\')) {
-    return { ok: false, error: '策略 ID 不能包含路径分隔符' }
-  }
   const exe = form.exe.trim()
   if (!exe) return { ok: false, error: '请填写入口路径' }
   const mdSource = form.md_source.trim()
   if (!mdSource) return { ok: false, error: '请填写行情源' }
-  const kind: 'native' | 'python' = form.kind === 'python' || form.kind === 'native'
-    ? form.kind
-    : (exe.toLowerCase().endsWith('.py') ? 'python' : 'native')
   const python = form.python.trim()
-  if (python && kind !== 'python') {
-    return { ok: false, error: '仅 Python 策略可填写 Python 解释器' }
-  }
-  const body: StrategyCreateBody = { name, exe, kind, md_source: mdSource }
+  const body: StrategyCreateBody = { exe, md_source: mdSource }
   const workDir = form.work_dir.trim()
   if (workDir) body.work_dir = workDir
   if (python) body.python = python
@@ -697,21 +665,9 @@ function closeConsoleSettings(): void {
     <!-- ===== 添加策略 Modal ===== -->
     <Modal :open="addOpen" title="添加策略" @close="closeAddModal">
       <div class="strategy-form">
-        <div class="strategy-form__row">
-          <label class="strategy-form__label" :for="fieldId('add-name')">策略 ID *</label>
-          <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-name')"
-                v-model="addForm.name"
-                type="text"
-                placeholder="例如：stg_demo"
-                :disabled="addLocked"
-                @input="onAddNameInput"
-              />
-            </div>
-          </div>
-        </div>
+        <p class="strategy-form__readonly-note" data-test="add-derived-note">
+          策略 ID 与类型由入口文件名自动解析
+        </p>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-exe')">入口路径 *</label>
           <div class="strategy-form__control">
@@ -724,21 +680,6 @@ function closeConsoleSettings(): void {
                 :disabled="addLocked"
               />
             </div>
-          </div>
-        </div>
-        <div class="strategy-form__row">
-          <label class="strategy-form__label" :for="fieldId('add-kind')">类型</label>
-          <div class="strategy-form__control">
-            <select
-              :id="fieldId('add-kind')"
-              v-model="addForm.kind"
-              class="ds-select"
-              :disabled="addLocked"
-            >
-              <option value="">自动（按入口扩展名推断）</option>
-              <option value="native">原生（native）</option>
-              <option value="python">Python（python）</option>
-            </select>
           </div>
         </div>
         <div class="strategy-form__row">
@@ -936,14 +877,14 @@ function closeConsoleSettings(): void {
     <!-- ===== 编辑元数据 Modal ===== -->
     <Modal :open="editOpen" :title="`编辑元数据: ${editTarget?.name ?? ''}`" @close="closeEditModal">
       <div v-if="editTarget" class="strategy-form">
-        <p class="strategy-form__readonly-note">
-          name / exe / kind 为不可修改字段（只读）；仅提交发生变化的可改字段
+        <p class="strategy-form__readonly-note" data-test="edit-derived-note">
+          策略 ID 与类型由后端根据入口文件名派生；入口路径只读且不可修改；仅提交发生变化的可改字段
         </p>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-name')">策略 ID</label>
           <div class="strategy-form__control">
             <div class="ds-input is-disabled">
-              <input :id="fieldId('edit-name')" :value="editForm.name" type="text" disabled />
+              <input :id="fieldId('edit-name')" :value="editTarget.name" type="text" disabled />
             </div>
           </div>
         </div>
@@ -951,7 +892,7 @@ function closeConsoleSettings(): void {
           <label class="strategy-form__label" :for="fieldId('edit-exe')">入口路径</label>
           <div class="strategy-form__control">
             <div class="ds-input is-disabled">
-              <input :id="fieldId('edit-exe')" :value="editForm.exe" type="text" disabled />
+              <input :id="fieldId('edit-exe')" :value="editTarget.exe" type="text" disabled />
             </div>
           </div>
         </div>
@@ -959,7 +900,7 @@ function closeConsoleSettings(): void {
           <label class="strategy-form__label" :for="fieldId('edit-kind')">类型</label>
           <div class="strategy-form__control">
             <div class="ds-input is-disabled">
-              <input :id="fieldId('edit-kind')" :value="editForm.kind" type="text" disabled />
+              <input :id="fieldId('edit-kind')" :value="editTarget.kind" type="text" disabled />
             </div>
           </div>
         </div>

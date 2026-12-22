@@ -21,10 +21,12 @@ namespace dztrader::webui {
 
 /// 策略管理 REST（契约 rest §2.14，issue #1006）：
 /// - `GET /api/strategies`（任意已认证用户）：读 `process_config` / `process_status` 镜像，
-///   返回 200 `{"items":[...]}`（按 `name` 升序、仅 `category=="strategy"` 条目、含实时状态）；
-/// - `POST /api/strategies`（admin）：预校验后分配 request_id、写 `REQUEST_STRATEGY_REGISTER`，
-///   返回 202 `{"request_id": <int>}`（结果经 `RTN_STRATEGY_REGISTER` → WS
-///   `strategy_register_result` 发给发起用户）；
+///   返回 200 `{"items":[...]}`（按 `name` 升序、仅 `category=="strategy"` 条目、含实时状态；
+///   `name` / `kind` 为派生值）；
+/// - `POST /api/strategies`（admin）：预校验（不接受 `name`/`kind`，策略 ID 与 kind 由 `exe`
+///   派生；重名预检按 ASCII 小写比较）后分配 request_id、写 `REQUEST_STRATEGY_REGISTER`
+///   （帧 payload 不含 `name`/`kind`），返回 202 `{"request_id": <int>}`（结果经
+///   `RTN_STRATEGY_REGISTER` → WS `strategy_register_result` 发给发起用户）；
 /// - `PATCH /api/strategies/{id}`（admin）：拒绝不可改字段后写 `SET_PROCESS_CONFIG`
 ///   （target=策略 ID，config=patch），返回 200 `{"ok":true}`（仅表示已写通道）。
 /// - `POST /api/strategies/{id}/start|stop` 与 `DELETE /api/strategies/{id}`（admin）：

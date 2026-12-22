@@ -172,12 +172,12 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 42 })
     const store = useStrategiesStore()
     const result = await store.registerStrategy({
-      name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp',
+      exe: '/data/stg_demo', md_source: 'dzmd_ctp',
     })
     expect(result).toEqual({ ok: true, requestId: 42 })
     expect(store.registerPhase).toBe('waiting')
     expect(store.activeRequestId).toBe(42)
-    expect(store.pendingRegisters).toEqual({ 42: 'stg_demo' })
+    expect(store.pendingRegisters).toEqual({ 42: true })
 
     // 未知 / 不匹配 request_id 忽略（等待态不清除、不刷新列表）
     expect(store.applyRegisterResult({ request_id: 999, ok: true })).toBe(false)
@@ -193,7 +193,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo')])
     const store = useStrategiesStore()
     await store.registerStrategy({
-      name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp',
+      exe: '/data/stg_demo', md_source: 'dzmd_ctp',
     })
 
     expect(store.applyRegisterResult({ request_id: 42, ok: true })).toBe(true)
@@ -209,7 +209,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 43 })
     const store = useStrategiesStore()
     await store.registerStrategy({
-      name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp',
+      exe: '/data/stg_demo', md_source: 'dzmd_ctp',
     })
     expect(store.applyRegisterResult({ request_id: 43, ok: false, code: 'strategy_exists', error: '' })).toBe(true)
     expect(store.registerPhase).toBe('failed')
@@ -219,7 +219,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     // 再次提交 = 重试（旧失败态被替换为新的等待态）
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 44 })
     const retry = await store.registerStrategy({
-      name: 'stg_demo', exe: '/data/stg_demo', kind: 'native', md_source: 'dzmd_ctp',
+      exe: '/data/stg_demo', md_source: 'dzmd_ctp',
     })
     expect(retry).toEqual({ ok: true, requestId: 44 })
     expect(store.registerPhase).toBe('waiting')
@@ -234,15 +234,15 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 42 })
     const store = useStrategiesStore()
     await store.registerStrategy({
-      name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp',
+      exe: '/data/a', md_source: 'dzmd_ctp',
     })
     // 模拟另一个窗口/请求也处于 pending，但当前界面等待的仍是 42
-    store.pendingRegisters = { 42: 'stg_a', 43: 'stg_b' }
+    store.pendingRegisters = { 42: true, 43: true }
 
     expect(store.applyRegisterResult({ request_id: 43, ok: true })).toBe(false)
     expect(store.registerPhase).toBe('waiting')
     expect(store.activeRequestId).toBe(42)
-    expect(store.pendingRegisters).toEqual({ 42: 'stg_a' })
+    expect(store.pendingRegisters).toEqual({ 42: true })
     expect(strategiesApi.list).not.toHaveBeenCalled()
 
     expect(store.applyRegisterResult({ request_id: 42, ok: true })).toBe(true)
@@ -252,8 +252,8 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
   it('等待期间拒绝重复提交；create 失败返回可读错误（4xx 映射 / 503 固定文案）', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValueOnce({ request_id: 50 })
     const store = useStrategiesStore()
-    await store.registerStrategy({ name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp' })
-    const dup = await store.registerStrategy({ name: 'stg_b', exe: '/data/b', kind: 'native', md_source: 'dzmd_ctp' })
+    await store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
+    const dup = await store.registerStrategy({ exe: '/data/b', md_source: 'dzmd_ctp' })
     expect(dup.ok).toBe(false)
     expect(strategiesApi.create).toHaveBeenCalledTimes(1)
 
@@ -264,19 +264,19 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.create).mockRejectedValueOnce(new ApiError(400, {
       error: 'strategy already exists', code: 'strategy_exists',
     }))
-    const r1 = await store.registerStrategy({ name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp' })
+    const r1 = await store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
     expect(r1).toEqual({ ok: false, message: '已存在同名策略' })
     expect(store.registerPhase).not.toBe('waiting')
 
     vi.mocked(strategiesApi.create).mockRejectedValueOnce(new ApiError(503, { error: 'shm writer not available' }))
-    const r2 = await store.registerStrategy({ name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp' })
+    const r2 = await store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
     expect(r2).toEqual({ ok: false, message: '请求未到达主进程，请重试' })
   })
 
   it('resetRegisterState 不重置等待态（只有匹配的 WS 结果才能清除）', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 60 })
     const store = useStrategiesStore()
-    await store.registerStrategy({ name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp' })
+    await store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
     store.resetRegisterState()
     expect(store.registerPhase).toBe('waiting')
     expect(store.applyRegisterResult({ request_id: 60, ok: false, code: 'invalid_strategy_entry' })).toBe(true)
@@ -293,7 +293,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
       vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 70 })
       const store = useStrategiesStore()
       await store.registerStrategy({
-        name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp',
+        exe: '/data/a', md_source: 'dzmd_ctp',
       })
       expect(store.registerPhase).toBe('waiting')
       vi.advanceTimersByTime(9999)
@@ -309,7 +309,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
       // 解锁后可重试
       vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 71 })
       const retry = await store.registerStrategy({
-        name: 'stg_a', exe: '/data/a', kind: 'native', md_source: 'dzmd_ctp',
+        exe: '/data/a', md_source: 'dzmd_ctp',
       })
       expect(retry).toEqual({ ok: true, requestId: 71 })
       expect(store.registerPhase).toBe('waiting')

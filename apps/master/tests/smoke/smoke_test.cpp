@@ -812,7 +812,7 @@ protected:
         // 约束: 后续断言**不得**假设 dzmd_ctp.json 仍缺失 —— 材料化会在 md 启动后创建它。
         // td 侧则必须显式关闭 (见下方 dztd_ctp.json): 其默认排程在 08:45 / 20:45 会走到
         // no_frontends 拒绝并**无条件**发 NOTIFY_UI 错误通知, 与"从不连接"的前提表述冲突。
-        // 策略: exe 名即策略ID (stg_demo), 必须在注册帧中登记 name/exe/md_source;
+        // 策略: exe 名即策略ID (stg_demo), 注册帧只登记 exe/md_source (ID/kind 由 exe 派生);
         // 常驻策略不传 args (不再有 CLI 模式), md_source 必填且 ready 后 master 才拉起策略
         {
             strategy_exe_ = out_dir_ /
@@ -1350,7 +1350,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
 
     // 1a. 策略注册帧 E2E (#1015 S4 / 契约 process「DZ_FRAME_REQUEST_STRATEGY_REGISTER」):
     //     初始 dztraderd.json 无策略条目; 经事件通道写注册请求 (只带必填
-    //     name/exe/md_source, kind/work_dir/args/env/restart 由 master 缺省补齐) ->
+    //     exe/md_source, ID/kind 与 work_dir/args/env/restart 由 master 派生/缺省补齐) ->
     //     master 校验并单写者原子写入配置, 固定帧序: RTN_PROCESS_CONFIG 全量 ->
     //     RTN_PROCESS_STATUS(Stopped,pid=0,无 event) -> RTN_STRATEGY_REGISTER
     //     (request_id 原样回带, ok=true, 无 code/error)。
@@ -1397,8 +1397,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     };
     const nlohmann::json register_payload = {
         {"request_id", 1},
-        {"strategy",
-         {{"name", "stg_demo"}, {"exe", strategy_exe_.string()}, {"md_source", "dzmd_ctp"}}}};
+        {"strategy", {{"exe", strategy_exe_.string()}, {"md_source", "dzmd_ctp"}}}};
     ASSERT_TRUE(
         platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_STRATEGY_REGISTER, register_payload))
         << "write REQUEST_STRATEGY_REGISTER failed";
@@ -1425,17 +1424,18 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         bool found = false;
         if (persisted.contains("strategy") && persisted["strategy"].is_array()) {
             for (const auto& entry : persisted["strategy"]) {
-                if (entry.value("name", "") != "stg_demo") {
+                if (entry.value("exe", "") != strategy_exe_.string()) {
                     continue;
                 }
                 found = true;
                 EXPECT_EQ(entry.value("category", ""), "strategy");
                 EXPECT_EQ(entry.value("exe", ""), strategy_exe_.string());
                 EXPECT_EQ(entry.value("md_source", ""), "dzmd_ctp");
-                EXPECT_EQ(entry.value("kind", ""), "native");
                 EXPECT_TRUE(entry.contains("enabled"));
                 EXPECT_FALSE(entry.value("enabled", true));
                 EXPECT_FALSE(entry.contains("display_name"));
+                EXPECT_FALSE(entry.contains("name"));
+                EXPECT_FALSE(entry.contains("kind"));
             }
         }
         ASSERT_TRUE(found) << "persisted dztraderd.json strategy entry stg_demo missing";
@@ -1606,12 +1606,14 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         bool found = false;
         if (persisted.contains("strategy") && persisted["strategy"].is_array()) {
             for (const auto& entry : persisted["strategy"]) {
-                if (entry.value("name", "") != "stg_demo") {
+                if (entry.value("exe", "") != strategy_exe_.string()) {
                     continue;
                 }
                 found = true;
                 EXPECT_TRUE(entry.contains("enabled"));
                 EXPECT_FALSE(entry.value("enabled", true));
+                EXPECT_FALSE(entry.contains("name"));
+                EXPECT_FALSE(entry.contains("kind"));
             }
         }
         EXPECT_TRUE(found) << "strategy entry removed by Stop (must keep config)";

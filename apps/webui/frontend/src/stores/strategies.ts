@@ -257,8 +257,8 @@ export const useStrategiesStore = defineStore('strategies', () => {
   const registerSubmitting = ref(false)
   const registerPhase = ref<RegisterPhase>('idle')
   const registerError = ref<string | null>(null)
-  /** request_id → 策略名（全部尚未收到结果的注册请求） */
-  const pendingRegisters = ref<Record<number, string>>({})
+  /** request_id → 尚未收到结果的注册请求（仅跟踪 request_id；策略 ID 由后端派生） */
+  const pendingRegisters = ref<Record<number, true>>({})
   /** 当前界面等待的 request_id（只有与它匹配的 WS 结果才清除等待态） */
   const activeRequestId = ref<number | null>(null)
   /** 当前等待的注册结果超时定时器（超时兜底；结果到达 / 超时后清除） */
@@ -287,7 +287,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
         registerError.value = message
         return { ok: false, message }
       }
-      pendingRegisters.value = { ...pendingRegisters.value, [requestId]: body.name }
+      pendingRegisters.value = { ...pendingRegisters.value, [requestId]: true }
       activeRequestId.value = requestId
       registerPhase.value = 'waiting'
       clearRegisterTimer()

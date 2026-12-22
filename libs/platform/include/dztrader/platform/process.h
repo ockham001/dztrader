@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <dztrader/core/json_enum.h>
+#include <dztrader/platform/strategy_identity.h>
 
 namespace dztrader::platform {
 
@@ -406,15 +407,8 @@ inline bool is_strategy_process_config(const nlohmann::json& cfg) {
            cfg["category"].get<std::string>() == "strategy";
 }
 
-/// 策略入口类型推断（契约 process）：`.py` → python，其余 → native。
-inline std::string infer_strategy_kind(const std::string& exe) {
-    return std::filesystem::path(exe).extension() == ".py" ? "python" : "native";
-}
-
-/// kind 与入口扩展名是否一致（契约 process）：`.py` ↔ python，其余 ↔ native。
-inline bool strategy_kind_matches_exe(const std::string& exe, const std::string& kind) {
-    return kind == infer_strategy_kind(exe);
-}
+/// 策略入口类型推断 / kind 与扩展名一致性 / 策略 ID 派生与查重键见
+/// `platform/strategy_identity.h`（本头文件已包含，调用方无需改动 include）。
 
 /// 注：策略字段的业务存在性校验（exe 绝对路径存在且可执行、md_source 已注册、
 /// 显式 python 存在且可执行）属于登记/修改路径（#1006），本层与 config.cpp 解析只做

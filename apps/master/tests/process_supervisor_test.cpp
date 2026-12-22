@@ -139,8 +139,28 @@ protected:
         ProcessEntry entry;
         entry.name = name;
         entry.category = Category::Strategy;
-        entry.exe = worker_exe_;
+        // 策略身份由入口 exe basename 派生：为每个策略 ID 准备同名入口（指向 test_worker），
+        // 避免多个策略共享 worker_exe_ 导致持久化策略 ID 冲突。
+        const auto bin_dir = tmp_dir_ / "strategy_bins";
+        std::filesystem::create_directories(bin_dir);
+        const auto strategy_exe = bin_dir / (name + worker_exe_.extension().string());
+        if (!std::filesystem::exists(strategy_exe)) {
+#if defined(_WIN32)
+            std::filesystem::copy_file(worker_exe_, strategy_exe,
+                                       std::filesystem::copy_options::overwrite_existing);
+#else
+            std::error_code ec;
+            std::filesystem::create_symlink(worker_exe_, strategy_exe, ec);
+            if (ec) {
+                std::filesystem::copy_file(worker_exe_, strategy_exe,
+                                           std::filesystem::copy_options::overwrite_existing);
+            }
+#endif
+        }
+        entry.exe = strategy_exe;
         entry.args = args;
+        entry.work_dir = worker_exe_.parent_path().empty() ? std::filesystem::current_path()
+                                                           : worker_exe_.parent_path();
         entry.start_dir = worker_exe_.parent_path().empty() ? std::filesystem::current_path()
                                                             : worker_exe_.parent_path();
         entry.restart = default_restart_policy(Category::Strategy);
@@ -261,7 +281,17 @@ protected:
             return false;
         }
         for (const auto& item : cfg["strategy"]) {
-            if (item.value("name", std::string()) == name) {
+            if (!item.is_object() || !item.contains("exe") || !item["exe"].is_string()) {
+                continue;
+            }
+            const std::string derived =
+                platform::derive_strategy_id_from_exe(item["exe"].get<std::string>());
+            if (platform::strategy_id_lookup_key(derived) ==
+                platform::strategy_id_lookup_key(name)) {
+                // 落盘条目不得再出现 name/kind（由 exe 派生）
+                if (item.contains("name") || item.contains("kind")) {
+                    return false;
+                }
                 return item.value("enabled", !expected) == expected;
             }
         }

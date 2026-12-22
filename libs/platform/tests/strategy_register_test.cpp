@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace dztrader::test {
 
@@ -64,8 +65,7 @@ protected:
     }
 
     nlohmann::json minimal_entry() const {
-        return nlohmann::json{
-            {"name", "stg_demo"}, {"exe", exe_.string()}, {"md_source", "dzmd_ctp"}};
+        return nlohmann::json{{"exe", exe_.string()}, {"md_source", "dzmd_ctp"}};
     }
 
     std::filesystem::path base_;
@@ -73,6 +73,33 @@ protected:
     std::filesystem::path py_;
     std::filesystem::path interpreter_;
 };
+
+/// ASCII 大写（仅 a–z → A–Z）。
+std::string ascii_upper(std::string text) {
+    for (char& c : text) {
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+    }
+    return text;
+}
+
+/// 交替大小写变体（用于验证保留名/设备名判定对混合大小写同样生效）。
+std::string alternating_case(const std::string& text) {
+    std::string result = text;
+    bool upper = true;
+    for (char& c : result) {
+        if (c >= 'a' && c <= 'z' && upper) {
+            c = static_cast<char>(c - 'a' + 'A');
+        } else if (c >= 'A' && c <= 'Z' && !upper) {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c != '_' && c != '.' && c != '-') {
+            upper = !upper;
+        }
+    }
+    return result;
+}
 
 }  // namespace
 
@@ -90,6 +117,126 @@ TEST(StrategyIdTest, AcceptsAllowedCharsetAndRejectsInvalid) {
     EXPECT_TRUE(validate_strategy_id("中文").has_value());
 }
 
+TEST(StrategyIdTest, DerivesIdFromExeBasenameAndSuffix) {
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/Foo.PY"), "Foo");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.EXE"), "foo");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.txt"), "foo.txt");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.py.exe"), "foo.py");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.exe.py"), "foo.exe");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/.exe"), "");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/.py"), "");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/Alpha"), "Alpha");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/sub.dir/StgCamel.Py"), "StgCamel");
+    EXPECT_EQ(derive_strategy_id_from_exe("foo.EXE"), "foo");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.py.bak"), "foo.py.bak");
+    EXPECT_EQ(derive_strategy_id_from_exe("/x/foo.exe."), "foo.exe.");
+}
+
+TEST(StrategyIdTest, KindUsesSameSuffixRuleAsIdDerivation) {
+    EXPECT_EQ(infer_strategy_kind("/x/a.py"), "python");
+    EXPECT_EQ(infer_strategy_kind("/x/a.PY"), "python");
+    EXPECT_EQ(infer_strategy_kind("/x/a.Py"), "python");
+    EXPECT_EQ(infer_strategy_kind("/x/a.py.exe"), "native");
+    EXPECT_EQ(infer_strategy_kind("/x/a.exe.py"), "python");
+    EXPECT_EQ(infer_strategy_kind("/x/a"), "native");
+    EXPECT_EQ(infer_strategy_kind("/x/a.txt"), "native");
+    EXPECT_EQ(infer_strategy_kind("/x/a.PY.BAK"), "native");
+    EXPECT_TRUE(strategy_kind_matches_exe("/x/a.PY", "python"));
+    EXPECT_FALSE(strategy_kind_matches_exe("/x/a.PY", "native"));
+    EXPECT_TRUE(strategy_kind_matches_exe("/x/a.EXE", "native"));
+    EXPECT_FALSE(strategy_kind_matches_exe("/x/a.EXE", "python"));
+}
+
+TEST(StrategyIdTest, LookupKeyIsAsciiLower) {
+    EXPECT_EQ(strategy_id_lookup_key("Stg_Demo-2.X"), "stg_demo-2.x");
+    EXPECT_EQ(strategy_id_lookup_key("ABC"), "abc");
+    EXPECT_EQ(strategy_id_lookup_key("123-_.x"), "123-_.x");
+    EXPECT_EQ(strategy_id_lookup_key(""), "");
+    EXPECT_EQ(strategy_id_lookup_key("A\xC3\x89"
+                                     "B"),
+              "a\xC3\x89"
+              "b");
+}
+
+TEST(StrategyIdTest, SegmentShapeRules) {
+    for (const char* allowed :
+         {"a", "A", "a1", "1a", "1", "stg_demo", "stg.demo-2", "a.b.c", "a-b_c.d_e-f", "a--b",
+          "a-_b", "foo_-bar", "stg.Foo_Bar-2", "stg.stg.demo-2"}) {
+        EXPECT_FALSE(validate_strategy_id(allowed).has_value()) << allowed;
+    }
+    const std::string max_ok = std::string(31, 'a') + "." + std::string(31, 'a');
+    ASSERT_EQ(max_ok.size(), 63u);
+    EXPECT_FALSE(validate_strategy_id(max_ok).has_value());
+    const std::string too_long = max_ok + "a";
+    EXPECT_TRUE(validate_strategy_id(too_long).has_value());
+
+    for (const char* rejected :
+         {".",        "..",       "...",      ".foo", "foo.", "foo..bar", "foo.-bar",
+          "foo-.bar", "foo._bar", "foo_.bar", "-foo", "_foo", "foo-",     "foo_",
+          "a-.b",     "a.-b",     "a._b",     "a_.b", "a..b", "a.b."}) {
+        EXPECT_TRUE(validate_strategy_id(rejected).has_value()) << rejected;
+    }
+    for (const char* rejected : {"bad/path", "bad\\path", "bad name", "bad@name", "bad+name",
+                                 "bad:name", "a\tb", "\x7f", "caf\xC3\xA9"}) {
+        EXPECT_TRUE(validate_strategy_id(rejected).has_value()) << rejected;
+    }
+}
+
+TEST(StrategyIdTest, RejectsWindowsDeviceNamesInFirstSegment) {
+    std::vector<std::string> devices = {"con", "prn", "aux", "nul"};
+    for (int i = 1; i <= 9; ++i) {
+        devices.push_back("com" + std::to_string(i));
+        devices.push_back("lpt" + std::to_string(i));
+    }
+    for (const auto& device : devices) {
+        for (const std::string& candidate :
+             {device, ascii_upper(device), alternating_case(device), device + ".x",
+              ascii_upper(device) + ".X", device + ".sub.name", alternating_case(device) + ".y"}) {
+            EXPECT_TRUE(validate_strategy_id(candidate).has_value()) << candidate;
+        }
+    }
+    for (const char* allowed : {"console", "conx", "con1", "com0", "com10", "lpt0", "lpt10", "prn2",
+                                "stg.con", "xxx.con", "CONN"}) {
+        EXPECT_FALSE(validate_strategy_id(allowed).has_value()) << allowed;
+    }
+}
+
+TEST(StrategyIdTest, EveryReservedProcessNameEntryIsRejectedAndPredicateHolds) {
+    bool saw_entry = false;
+    for (const auto& entry : kReservedProcessNames) {
+        saw_entry = true;
+        const std::string base(entry.name);
+        std::vector<std::string> forms;
+        if (entry.match == ReservedNameMatch::Prefix) {
+            // 前缀条目的裸前缀与「前缀 + 后缀」均是保留名。
+            forms = {base, base + "demo"};
+        } else {
+            forms = {base};
+        }
+        for (const auto& form : forms) {
+            for (const std::string& candidate :
+                 {form, ascii_upper(form), dztrader::process::ascii_lower(form),
+                  alternating_case(form)}) {
+                EXPECT_TRUE(is_reserved_process_name(candidate)) << candidate;
+                EXPECT_TRUE(validate_strategy_id(candidate).has_value()) << candidate;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_entry);
+
+    // 精确条目加后缀不属保留名；`stg.` 开头允许；非保留名合法。
+    for (const char* allowed : {"dzweb2", "dzsysmonx", "dztraderdx", "stg.foo", "STG.foo"}) {
+        EXPECT_FALSE(is_reserved_process_name(allowed)) << allowed;
+        EXPECT_FALSE(validate_strategy_id(allowed).has_value()) << allowed;
+    }
+    for (const char* rejected : {"dzmd_demo", "DZMD_demo", "dztd_demo", "DzTd_Demo"}) {
+        EXPECT_TRUE(is_reserved_process_name(rejected)) << rejected;
+        EXPECT_TRUE(validate_strategy_id(rejected).has_value()) << rejected;
+    }
+    for (const char* not_reserved : {"", "dzmd", "dztd", "alpha", "DZTRADER"}) {
+        EXPECT_FALSE(is_reserved_process_name(not_reserved)) << not_reserved;
+    }
+}
 TEST_F(StrategyRegisterValidationTest, MinimalEntryFilledWithDefaults) {
     const auto r = validate_strategy_register_entry(minimal_entry(), ctx());
     ASSERT_TRUE(r.ok()) << r.error;
@@ -109,24 +256,38 @@ TEST_F(StrategyRegisterValidationTest, MinimalEntryFilledWithDefaults) {
     EXPECT_EQ(full.at("restart").at("max_attempts").get<int>(), 0);
     EXPECT_EQ(full.at("restart").at("backoff_sec").get<int>(), 5);
     EXPECT_FALSE(full.contains("display_name"));
+    EXPECT_FALSE(full.contains("name"));
     EXPECT_FALSE(full.contains("python"));
     EXPECT_FALSE(full.contains("config_path"));
 }
 
 TEST_F(StrategyRegisterValidationTest, RejectsMissingOrProhibitedFields) {
-    auto missing_name = minimal_entry();
-    missing_name.erase("name");
-    auto r = validate_strategy_register_entry(missing_name, ctx());
-    EXPECT_EQ(r.code, "invalid_strategy_entry");
-
-    auto non_string_name = minimal_entry();
-    non_string_name["name"] = 7;
-    r = validate_strategy_register_entry(non_string_name, ctx());
-    EXPECT_EQ(r.code, "invalid_strategy_entry");
+    // 注册载荷不得含 name/kind（由 exe 派生）及 master 写入字段（契约 process）。
+    for (const char* field : {"name", "kind", "category", "enabled", "display_name"}) {
+        auto e = minimal_entry();
+        e[field] = field == std::string("enabled") ? nlohmann::json(false) : nlohmann::json("x");
+        const auto r = validate_strategy_register_entry(e, ctx());
+        EXPECT_EQ(r.code, "invalid_strategy_entry") << field;
+    }
 
     auto missing_exe = minimal_entry();
     missing_exe.erase("exe");
-    r = validate_strategy_register_entry(missing_exe, ctx());
+    auto r = validate_strategy_register_entry(missing_exe, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
+
+    auto non_string_exe = minimal_entry();
+    non_string_exe["exe"] = 7;
+    r = validate_strategy_register_entry(non_string_exe, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
+
+    auto empty_exe = minimal_entry();
+    empty_exe["exe"] = "";
+    r = validate_strategy_register_entry(empty_exe, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
+
+    auto relative_exe = minimal_entry();
+    relative_exe["exe"] = "strat/stg_demo";
+    r = validate_strategy_register_entry(relative_exe, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_entry");
 
     auto missing_md = minimal_entry();
@@ -134,29 +295,41 @@ TEST_F(StrategyRegisterValidationTest, RejectsMissingOrProhibitedFields) {
     r = validate_strategy_register_entry(missing_md, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_entry");
 
-    for (const char* field : {"category", "enabled", "display_name"}) {
-        auto e = minimal_entry();
-        e[field] =
-            field == std::string("enabled") ? nlohmann::json(false) : nlohmann::json("strategy");
-        r = validate_strategy_register_entry(e, ctx());
-        EXPECT_EQ(r.code, "invalid_strategy_entry") << field;
-    }
+    auto non_string_md = minimal_entry();
+    non_string_md["md_source"] = 7;
+    r = validate_strategy_register_entry(non_string_md, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
 }
 
 TEST_F(StrategyRegisterValidationTest, RejectsInvalidStrategyId) {
+    // 派生 ID 非法 → invalid_strategy_id（先于入口存在性检查，路径无需真实存在）。
     auto e = minimal_entry();
-    e["name"] = "bad/id";
+    e["exe"] = (base_ / "strat" / "bad id").string();
     auto r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_id");
-    e["name"] = "";
+
+    e["exe"] = (base_ / "strat" / std::string(64, 'a')).string();
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_id");
-    e["name"] = std::string(64, 'a');
+
+    e["exe"] = (base_ / "con").string();  // Windows 设备名（首段）
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_id");
+
+    e["exe"] = (base_ / "DZWEB").string();  // 系统保留进程名（大小写不敏感）
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_id");
+
+    e["exe"] = (base_ / "dzmd_demo").string();  // 系统保留前缀
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_id");
+
+    e["exe"] = (base_ / ".exe").string();  // 剥离 .exe 后 ID 为空串
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_id");
 }
 
-TEST_F(StrategyRegisterValidationTest, RejectsEntryNotExecutableAndKindMismatch) {
+TEST_F(StrategyRegisterValidationTest, RejectsEntryNotExecutableAndManualNameKind) {
     auto e = minimal_entry();
     e["exe"] = (base_ / "strat" / "missing").string();
     auto r = validate_strategy_register_entry(e, ctx());
@@ -180,13 +353,19 @@ TEST_F(StrategyRegisterValidationTest, RejectsEntryNotExecutableAndKindMismatch)
     EXPECT_EQ(r.code, "entry_not_executable");
 #endif
 
+    // 手工 name/kind 不再读取：出现即 invalid_strategy_entry（不再有 kind-mismatch 分支）。
     e = minimal_entry();
-    e["name"] = "stg_py";
     e["exe"] = py_.string();
     e["kind"] = "native";
     r = validate_strategy_register_entry(e, ctx());
-    EXPECT_EQ(r.code, "entry_not_executable");
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
 
+    e.erase("kind");
+    e["name"] = "stg_py";
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
+
+    e.erase("name");
     e["kind"] = "bogus";
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_entry");
@@ -196,26 +375,68 @@ TEST_F(StrategyRegisterValidationTest, RejectsEntryNotExecutableAndKindMismatch)
     EXPECT_EQ(r.code, "invalid_strategy_entry");
 }
 
+TEST_F(StrategyRegisterValidationTest, DerivesNameAndKindFromExeSuffix) {
+    // 非 .exe/.py 扩展名保留在 ID 上；kind 为 native。
+    const auto txt = base_ / "strat" / "alpha.txt";
+    write_file(txt, "x", true);
+    auto e = minimal_entry();
+    e["exe"] = txt.string();
+    auto r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.name, "alpha.txt");
+    EXPECT_EQ(r.full_config.at("kind").get<std::string>(), "native");
+    EXPECT_FALSE(r.full_config.contains("name"));
+
+    // .PY 大小写不敏感剥离：Alpha.PY → name Alpha，kind python。
+    const auto py_upper = base_ / "strat" / "Alpha.PY";
+    write_file(py_upper, "print('hi')\n", false);
+    e = minimal_entry();
+    e["exe"] = py_upper.string();
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.name, "Alpha");
+    EXPECT_EQ(r.full_config.at("kind").get<std::string>(), "python");
+    EXPECT_FALSE(r.full_config.contains("name"));
+
+    // 驼峰原样保留；.EXE 大小写不敏感剥离。
+    const auto camel = base_ / "strat" / "StgCamel.EXE";
+    write_file(camel, "x", true);
+    e = minimal_entry();
+    e["exe"] = camel.string();
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.name, "StgCamel");
+    EXPECT_EQ(r.full_config.at("kind").get<std::string>(), "native");
+
+    // foo.py.exe → name foo.py、kind native（kind 与 ID 同源判定末尾后缀）。
+    const auto py_exe = base_ / "strat" / "foo.py.exe";
+    write_file(py_exe, "x", true);
+    e = minimal_entry();
+    e["exe"] = py_exe.string();
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.name, "foo.py");
+    EXPECT_EQ(r.full_config.at("kind").get<std::string>(), "native");
+}
+
 TEST_F(StrategyRegisterValidationTest, PythonStrategyAndExplicitInterpreter) {
     auto e = minimal_entry();
-    e["name"] = "stg_py";
     e["exe"] = py_.string();
     e["python"] = interpreter_.string();
     auto r = validate_strategy_register_entry(e, ctx());
     ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.name, "stg_py");
     EXPECT_EQ(r.full_config.at("kind").get<std::string>(), "python");
     EXPECT_EQ(r.full_config.at("python").get<std::string>(), interpreter_.string());
 
     // 未探测到解释器时允许登记（不提供 python）。
     auto no_python = minimal_entry();
-    no_python["name"] = "stg_py";
     no_python["exe"] = py_.string();
     r = validate_strategy_register_entry(no_python, ctx());
     EXPECT_TRUE(r.ok()) << r.error;
 
     // 显式 python 不存在/不可执行 -> python_not_executable。
     auto bad_py = minimal_entry();
-    bad_py["name"] = "stg_py";
     bad_py["exe"] = py_.string();
     bad_py["python"] = (base_ / "python_missing").string();
     r = validate_strategy_register_entry(bad_py, ctx());

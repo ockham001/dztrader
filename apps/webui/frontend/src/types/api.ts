@@ -3,7 +3,7 @@
 import type { BrokerFrontend, BrokerEntry, LogLine, MdConfigPayload, MdRtnConfigPayload, MdRtnStatusPayload } from './generated'
 export type { BrokerFrontend, BrokerEntry, LogLine, MdConfigPayload, MdRtnConfigPayload, MdRtnStatusPayload }
 import type {
-  ProcessState, StrategyKind, ProcessRestartPolicy, StrategyProcessConfig,
+  ProcessState, ProcessRestartPolicy, StrategyProcessConfig,
 } from './generated'
 // 交易数据行/信封（契约 rest §2.9.2/§2.9.3/§2.9.8）：委托 + 成交行与两组响应信封同为生成物，
 // 前端不得手写重复类型。
@@ -640,11 +640,12 @@ export interface StrategyItem extends StrategyProcessConfig {
   message: string
 }
 
-/** `POST /api/strategies` 请求体（契约 rest §2.14：不接受 enabled/category/display_name） */
+/**
+ * `POST /api/strategies` 请求体（契约 rest §2.14：策略 ID 与 kind 由 exe 派生，
+ * 不接受 name / kind / enabled / category / display_name）。
+ */
 export interface StrategyCreateBody {
-  name: string
   exe: string
-  kind?: StrategyKind
   md_source: string
   work_dir?: string
   args?: string[]

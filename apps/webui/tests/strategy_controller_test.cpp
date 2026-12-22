@@ -231,7 +231,7 @@ protected:
         auto entry = non_strategy_entry();
         entry["category"] = "strategy";
         entry["exe"] = exe;
-        entry["kind"] = std::filesystem::path(exe).extension() == ".py" ? "python" : "native";
+        entry["kind"] = platform::infer_strategy_kind(exe);
         entry["work_dir"] = std::filesystem::path(exe).parent_path().string();
         entry["md_source"] = md_source;
         entry["enabled"] = enabled;
@@ -511,6 +511,44 @@ TEST_F(StrategyControllerTest, ListReturnsOnlyStrategiesSortedWithFieldsAndStatu
     EXPECT_EQ(zulu_item.at("message").get<std::string>(), "exit_code=1");
 }
 
+TEST_F(StrategyControllerTest, ListKindIsDerivedFromMirrorOrExeFallback) {
+    const std::string upper_py = make_file("stg_upper.PY", false);
+    const std::string empty_py = make_file("stg_empty.PY", false);
+    const std::string typed_py = make_file("stg_typed.py", false);
+    const std::string pref_py = make_file("stg_pref.PY", false);
+
+    // 镜像缺 kind 字段 → 由 exe 派生（.PY 大小写不敏感 → python）
+    auto no_kind = strategy_entry(upper_py, false);
+    no_kind.erase("kind");
+    prime_process_config("stg_upper", no_kind);
+    // 镜像 kind 为空串 → 兜底派生
+    auto empty_kind = strategy_entry(empty_py, false);
+    empty_kind["kind"] = "";
+    prime_process_config("stg_empty", empty_kind);
+    // 镜像 kind 非字符串 → 兜底派生
+    auto bad_kind = strategy_entry(typed_py, false);
+    bad_kind["kind"] = 123;
+    prime_process_config("stg_typed", bad_kind);
+    // 镜像 kind 合法字符串（master 写入的派生值，与 exe 扩展名一致）直接返回
+    auto preferred = strategy_entry(pref_py, false);
+    preferred["kind"] = "python";
+    prime_process_config("stg_pref", preferred);
+
+    auto resp = invoke(&StrategyCtrl::list, user_req());
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto items = parse_body(resp).at("items");
+    ASSERT_TRUE(items.is_array());
+    ASSERT_EQ(items.size(), 4u);
+    EXPECT_EQ(items[0].at("name").get<std::string>(), "stg_empty");
+    EXPECT_EQ(items[0].at("kind").get<std::string>(), "python");
+    EXPECT_EQ(items[1].at("name").get<std::string>(), "stg_pref");
+    EXPECT_EQ(items[1].at("kind").get<std::string>(), "python");
+    EXPECT_EQ(items[2].at("name").get<std::string>(), "stg_typed");
+    EXPECT_EQ(items[2].at("kind").get<std::string>(), "python");
+    EXPECT_EQ(items[3].at("name").get<std::string>(), "stg_upper");
+    EXPECT_EQ(items[3].at("kind").get<std::string>(), "python");
+}
+
 // ============================================================================
 // POST /api/strategies（admin；契约 rest §2.14）
 // ============================================================================
@@ -521,10 +559,8 @@ TEST_F(StrategyControllerTest, CreateAsNonAdminReturns403AdminRequired) {
     prime_md_source();
     const std::string exe = make_file("stg_demo", true);
 
-    auto resp = invoke(
-        &StrategyCtrl::create,
-        user_req(
-            nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
+    auto resp = invoke(&StrategyCtrl::create,
+                       user_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
     expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
@@ -551,13 +587,15 @@ TEST_F(StrategyControllerTest, CreateInvalidStrategyIdReturns400) {
     ReadyShmFixture shm;
     use_ready_shm(shm);
     prime_md_source();
-    const std::string exe = make_file("stg_demo", true);
-
-    auto resp = invoke(
-        &StrategyCtrl::create,
-        admin_req(
-            nlohmann::json{{"name", "bad/id"}, {"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
-    expect_code(resp, drogon::k400BadRequest, "invalid strategy id", "invalid_strategy_id");
+    // 派生 ID 非法：非法字符（空格）、系统保留名、段尾非法、超长 64 字节。
+    for (const std::string& name :
+         {std::string("bad id"), std::string("dzweb"), std::string("stg_"), std::string(64, 'a')}) {
+        const std::string exe = make_file(name, true);
+        auto resp =
+            invoke(&StrategyCtrl::create,
+                   admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
+        expect_code(resp, drogon::k400BadRequest, "invalid strategy id", "invalid_strategy_id");
+    }
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
@@ -569,15 +607,22 @@ TEST_F(StrategyControllerTest, CreateInvalidStrategyEntryReturns400) {
 
     // 缺必填字段
     auto missing_exe =
-        invoke(&StrategyCtrl::create,
-               admin_req(nlohmann::json{{"name", "stg_demo"}, {"md_source", "dzmd_ctp"}}.dump()));
+        invoke(&StrategyCtrl::create, admin_req(nlohmann::json{{"md_source", "dzmd_ctp"}}.dump()));
     expect_code(missing_exe, drogon::k400BadRequest, "invalid strategy entry",
                 "invalid_strategy_entry");
 
-    // 禁止字段 category / enabled / display_name
-    for (const char* field : {"category", "enabled", "display_name"}) {
-        auto body = nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", "dzmd_ctp"}};
-        body[field] = field == std::string("enabled") ? nlohmann::json(true) : nlohmann::json("x");
+    // 禁止字段：name / kind / category / enabled / display_name（由 exe 派生，不得手工设置）
+    for (const char* field : {"name", "kind", "category", "enabled", "display_name"}) {
+        auto body = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}};
+        if (field == std::string("name")) {
+            body[field] = "stg_demo";
+        } else if (field == std::string("kind")) {
+            body[field] = "python";
+        } else if (field == std::string("enabled")) {
+            body[field] = true;
+        } else {
+            body[field] = "x";
+        }
         auto resp = invoke(&StrategyCtrl::create, admin_req(body.dump()));
         expect_code(resp, drogon::k400BadRequest, "invalid strategy entry",
                     "invalid_strategy_entry");
@@ -589,23 +634,16 @@ TEST_F(StrategyControllerTest, CreateEntryNotExecutableReturns400) {
     ReadyShmFixture shm;
     use_ready_shm(shm);
     prime_md_source();
-    const std::string exe = make_file("stg_demo", true);
     const std::string missing = (dir_ / "stg_missing_exe").string();
+    const std::string directory = (dir_ / "stg_dir_exe").string();
+    std::filesystem::create_directories(directory);
 
-    auto not_found = invoke(
-        &StrategyCtrl::create,
-        admin_req(nlohmann::json{{"name", "stg_demo"}, {"exe", missing}, {"md_source", "dzmd_ctp"}}
-                      .dump()));
-    expect_code(not_found, drogon::k400BadRequest, "entry not executable", "entry_not_executable");
-
-    // kind 与扩展名不匹配
-    auto kind_mismatch = invoke(
-        &StrategyCtrl::create,
-        admin_req(nlohmann::json{
-            {"name", "stg_demo"}, {"exe", exe}, {"kind", "python"}, {"md_source", "dzmd_ctp"}}
-                      .dump()));
-    expect_code(kind_mismatch, drogon::k400BadRequest, "entry not executable",
-                "entry_not_executable");
+    for (const std::string& exe : {missing, directory}) {
+        auto resp =
+            invoke(&StrategyCtrl::create,
+                   admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
+        expect_code(resp, drogon::k400BadRequest, "entry not executable", "entry_not_executable");
+    }
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
@@ -620,10 +658,9 @@ TEST_F(StrategyControllerTest, CreateMdSourceNotRegisteredReturns400) {
     prime_process_config("dzmd_strategy", strategy_entry(exe, false));
 
     for (const char* md_source : {"dzmd_missing", "plain_source", "dzmd_strategy"}) {
-        auto resp = invoke(
-            &StrategyCtrl::create,
-            admin_req(nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", md_source}}
-                          .dump()));
+        auto resp =
+            invoke(&StrategyCtrl::create,
+                   admin_req(nlohmann::json{{"exe", exe}, {"md_source", md_source}}.dump()));
         expect_code(resp, drogon::k400BadRequest, "md source not registered",
                     "md_source_not_registered");
     }
@@ -643,9 +680,8 @@ TEST_F(StrategyControllerTest, CreatePythonNotExecutableReturns400) {
     for (const std::string& python : {bad_python, missing_python}) {
         auto resp = invoke(
             &StrategyCtrl::create,
-            admin_req(nlohmann::json{
-                {"name", "stg_py"}, {"exe", py}, {"md_source", "dzmd_ctp"}, {"python", python}}
-                          .dump()));
+            admin_req(
+                nlohmann::json{{"exe", py}, {"md_source", "dzmd_ctp"}, {"python", python}}.dump()));
         expect_code(resp, drogon::k400BadRequest, "python not executable", "python_not_executable");
     }
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
@@ -658,10 +694,22 @@ TEST_F(StrategyControllerTest, CreateDuplicateReturns409StrategyExists) {
     const std::string exe = make_file("stg_demo", true);
     prime_process_config("stg_demo", strategy_entry(exe, false));
 
-    auto resp = invoke(
-        &StrategyCtrl::create,
-        admin_req(
-            nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
+    auto resp = invoke(&StrategyCtrl::create,
+                       admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
+    expect_code(resp, drogon::k409Conflict, "strategy exists", "strategy_exists");
+    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+}
+
+TEST_F(StrategyControllerTest, CreateDuplicateIgnoresAsciiCaseReturns409StrategyExists) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    prime_md_source();
+    const std::string exe = make_file("stg_demo", true);
+    // 镜像已有不同大小写的同名策略键（Stg_Demo），POST 派生 stg_demo → ASCII 小写比较命中。
+    prime_process_config("Stg_Demo", strategy_entry(make_file("Stg_Demo", true), false));
+
+    auto resp = invoke(&StrategyCtrl::create,
+                       admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
     expect_code(resp, drogon::k409Conflict, "strategy exists", "strategy_exists");
     EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
@@ -672,7 +720,6 @@ TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
     prime_md_source();
     const std::string exe = make_file("stg_demo", true);
     const nlohmann::json body = {
-        {"name", "stg_demo"},
         {"exe", exe},
         {"md_source", "dzmd_ctp"},
         {"args", nlohmann::json::array({"--mode", "test"})},
@@ -691,8 +738,11 @@ TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
 
     auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER);
     ASSERT_TRUE(cap.found) << "POST must write REQUEST_STRATEGY_REGISTER";
+    ASSERT_EQ(cap.payload.size(), 2u);
     EXPECT_EQ(cap.payload.at("request_id").get<int64_t>(), request_id);
-    EXPECT_EQ(cap.payload.at("strategy"), body);  // strategy = 原始条目对象（原样）
+    EXPECT_EQ(cap.payload.at("strategy"), body);  // strategy = 原始条目对象（原样，不含 name/kind）
+    EXPECT_FALSE(cap.payload.at("strategy").contains("name"));
+    EXPECT_FALSE(cap.payload.at("strategy").contains("kind"));
     EXPECT_FALSE(cap.payload.contains("instance_id"));
 
     // 结果链路：request_id 已登记到发起用户（admin），伪 RTN 只投递 admin
@@ -706,8 +756,7 @@ TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
 TEST_F(StrategyControllerTest, CreateWriterNotReadyReturns503WithoutCodeAndNoPending) {
     prime_md_source();
     const std::string exe = make_file("stg_demo", true);
-    const std::string raw =
-        nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", "dzmd_ctp"}}.dump();
+    const std::string raw = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump();
 
     // 未注入就绪 writer → 503（无 code），未分配 request_id、不写帧
     auto resp = invoke(&StrategyCtrl::create, admin_req(raw));
@@ -728,8 +777,7 @@ TEST_F(StrategyControllerTest, CreateWriteFailureReturns503AndCancelsPending) {
     use_ready_shm(shm);
     prime_md_source();
     const std::string exe = make_file("stg_demo", true);
-    const std::string raw =
-        nlohmann::json{{"name", "stg_demo"}, {"exe", exe}, {"md_source", "dzmd_ctp"}}.dump();
+    const std::string raw = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump();
 
     // writer 就绪但下一页面被目录阻塞 → 写帧失败 → 503（无 code），取消 pending
     ASSERT_TRUE(shm.block_next_write_page().has_value());

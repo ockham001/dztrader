@@ -286,9 +286,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
   })
 
   async function fillAddForm(w: VueWrapper): Promise<void> {
-    await control(w, '策略 ID *').setValue('stg_new')
     await control(w, '入口路径 *').setValue('/data/stg_new')
-    await control(w, '类型').setValue('native')
     await control(w, '行情源 *').setValue('dzmd_ctp')
     await control(w, '工作目录').setValue('/data')
     await control(w, '启动参数').setValue('["--fast"]')
@@ -308,9 +306,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     await flushPromises()
 
     expect(strategiesApi.create).toHaveBeenCalledWith({
-      name: 'stg_new',
       exe: '/data/stg_new',
-      kind: 'native',
       md_source: 'dzmd_ctp',
       work_dir: '/data',
       args: ['--fast'],
@@ -383,7 +379,6 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
   it('客户端 JSON 校验失败给 role="alert" 可见错误且不发注册请求', async () => {
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
-    await control(w, '策略 ID *').setValue('stg_bad')
     await control(w, '入口路径 *').setValue('/data/bad')
     await control(w, '行情源 *').setValue('dzmd_ctp')
 
@@ -427,7 +422,6 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
       .mockRejectedValueOnce(new ApiError(503, { error: 'shm writer not available' }))
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
-    await control(w, '策略 ID *').setValue('stg_dup')
     await control(w, '入口路径 *').setValue('/data/dup')
     await control(w, '行情源 *').setValue('dzmd_ctp')
 
@@ -447,21 +441,17 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     w.unmount()
   })
 
-  it('kind 缺省按入口扩展名推断（.py → python，其余 native）', async () => {
+  it('Python 解释器非空时照常放入请求体，不再由前端下发 kind（类型由后端按入口文件名派生）', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 91 })
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
-    await control(w, '策略 ID *').setValue('stg_py')
     await control(w, '入口路径 *').setValue('/data/stg_py.py')
     await control(w, '行情源 *').setValue('dzmd_ctp')
     await control(w, 'Python 解释器').setValue('/usr/bin/python3')
-    // kind 保持「自动」（默认空值）
     await w.find('[data-test="add-submit"]').trigger('click')
     await flushPromises()
     expect(strategiesApi.create).toHaveBeenCalledWith({
-      name: 'stg_py',
       exe: '/data/stg_py.py',
-      kind: 'python',
       md_source: 'dzmd_ctp',
       python: '/usr/bin/python3',
     })
@@ -470,7 +460,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
   })
 })
 
-describe('StrategyView · 添加表单按入口文件名预填策略 ID（#1063）', () => {
+describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 rest §2.14 / §4）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
@@ -481,117 +471,111 @@ describe('StrategyView · 添加表单按入口文件名预填策略 ID（#1063�
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
   }
 
-  function inputValue(w: VueWrapper, label: string): string {
-    return (control(w, label).element as HTMLInputElement).value
-  }
-
-  it('入口路径为 .py / .exe / 无扩展名时按文件名去扩展名预填；未手工修改时随入口路径更新', async () => {
-    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 101 })
+  it('① 添加表单无策略 ID / 类型输入，显示「由入口文件名自动解析」说明', async () => {
     const w = await mountView(true)
     await openAdd(w)
 
-    expect(inputValue(w, '策略 ID *')).toBe('')
-    await control(w, '入口路径 *').setValue('/data/foo.py')
-    expect(inputValue(w, '策略 ID *')).toBe('foo')
-    await control(w, '入口路径 *').setValue('/data/bar.exe')
-    expect(inputValue(w, '策略 ID *')).toBe('bar')
-    await control(w, '入口路径 *').setValue('/data/baz')
-    expect(inputValue(w, '策略 ID *')).toBe('baz')
+    const modal = w.find('.modal-stub')
+    expect(modal.exists()).toBe(true)
+    const labels = modal.findAll('label').map(l => l.text().trim())
+    expect(labels).not.toContain('策略 ID *')
+    expect(labels).not.toContain('类型')
+    expect(labels).toContain('入口路径 *')
+    expect(labels).toContain('行情源 *')
+    // 类型选择与策略 ID 输入框已移除；也不显示派生 ID 预览
+    expect(modal.findAll('select')).toHaveLength(0)
+    expect(modal.find('input[placeholder="例如：stg_demo"]').exists()).toBe(false)
+    expect(modal.text()).not.toContain('策略 ID *')
 
+    const note = modal.find('[data-test="add-derived-note"]')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toBe('策略 ID 与类型由入口文件名自动解析')
+    w.unmount()
+  })
+
+  it('② 添加提交体不含 name / kind（由后端按入口文件名派生策略 ID 与类型）', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 201 })
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_new')
     await control(w, '行情源 *').setValue('dzmd_ctp')
+    await control(w, '工作目录').setValue('/data')
+
     await w.find('[data-test="add-submit"]').trigger('click')
     await flushPromises()
-    expect(strategiesApi.create).toHaveBeenCalledWith({
-      name: 'baz',
-      exe: '/data/baz',
-      kind: 'native',
-      md_source: 'dzmd_ctp',
-    })
+
+    const body = vi.mocked(strategiesApi.create).mock.calls[0][0]
+    expect(body).toEqual({ exe: '/data/stg_new', md_source: 'dzmd_ctp', work_dir: '/data' })
+    expect(body).not.toHaveProperty('name')
+    expect(body).not.toHaveProperty('kind')
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
     w.unmount()
   })
 
-  it('用户手工修改 name 后不被入口路径覆盖；先手填 name 再填入口也不覆盖', async () => {
+  it('③ 编辑弹窗只读展示后端派生的策略 ID / 入口路径 / 类型（disabled），PATCH 不含不可改字段', async () => {
+    vi.mocked(strategiesApi.patch).mockResolvedValue({ ok: true })
     const w = await mountView(true)
-    await openAdd(w)
+    await row(w, 'custom_alpha').find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
 
-    await control(w, '入口路径 *').setValue('/data/foo.py')
-    expect(inputValue(w, '策略 ID *')).toBe('foo')
-    await control(w, '策略 ID *').setValue('custom_id')
-    await control(w, '入口路径 *').setValue('/data/bar.exe')
-    expect(inputValue(w, '策略 ID *')).toBe('custom_id')
+    const nameInput = control(w, '策略 ID')
+    const exeInput = control(w, '入口路径')
+    const kindInput = control(w, '类型')
+    expect(nameInput.attributes('disabled')).toBeDefined()
+    expect(exeInput.attributes('disabled')).toBeDefined()
+    expect(kindInput.attributes('disabled')).toBeDefined()
+    expect((nameInput.element as HTMLInputElement).value).toBe('custom_alpha')
+    expect((exeInput.element as HTMLInputElement).value).toBe('/data/custom_alpha')
+    expect((kindInput.element as HTMLInputElement).value).toBe('python')
+    const note = w.find('[data-test="edit-derived-note"]').text()
+    expect(note).toContain('策略 ID 与类型由后端根据入口文件名派生')
+    expect(note).toContain('入口路径只读且不可修改')
 
-    // 重新打开表单是新的会话：手工标记与旧预填均重置
-    await w.find('[data-test="add-cancel"]').trigger('click')
-    await openAdd(w)
-    expect(inputValue(w, '策略 ID *')).toBe('')
-    await control(w, '策略 ID *').setValue('typed_first')
-    await control(w, '入口路径 *').setValue('/data/foo.py')
-    expect(inputValue(w, '策略 ID *')).toBe('typed_first')
+    await control(w, '工作目录').setValue('/data/other')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(strategiesApi.patch).toHaveBeenCalledWith('custom_alpha', { work_dir: '/data/other' })
+    const payload = vi.mocked(strategiesApi.patch).mock.calls[0][1]
+    for (const key of ['name', 'exe', 'kind', 'enabled', 'category', 'display_name']) {
+      expect(payload).not.toHaveProperty(key)
+    }
     w.unmount()
   })
 
-  it('手工清空 name 后修改入口也不覆盖空值', async () => {
-    const w = await mountView(true)
-    await openAdd(w)
-    await control(w, '入口路径 *').setValue('/data/foo.py')
-    expect(inputValue(w, '策略 ID *')).toBe('foo')
-    await control(w, '策略 ID *').setValue('')
-    expect(inputValue(w, '策略 ID *')).toBe('')
-    await control(w, '入口路径 *').setValue('/data/bar.py')
-    expect(inputValue(w, '策略 ID *')).toBe('')
-    w.unmount()
-  })
-
-  it('重开表单重置手工标记：上次手改过 name，重开后直接填入口仍按文件名预填', async () => {
-    const w = await mountView(true)
-    await openAdd(w)
-    await control(w, '入口路径 *').setValue('/data/foo.py')
-    await control(w, '策略 ID *').setValue('custom_id')
-    await control(w, '入口路径 *').setValue('/data/bar.exe')
-    expect(inputValue(w, '策略 ID *')).toBe('custom_id')
-
-    await w.find('[data-test="add-cancel"]').trigger('click')
-    await openAdd(w)
-    expect(inputValue(w, '策略 ID *')).toBe('')
-    await control(w, '入口路径 *').setValue('/data/reset.py')
-    expect(inputValue(w, '策略 ID *')).toBe('reset')
-    w.unmount()
-  })
-
-  it('空 / 超长名称仍由既有校验与后端 400 处理，前端不伪造成功', async () => {
+  it('④ 后端 invalid_strategy_id 展示中文「策略 ID 非法」且不显示等待/成功', async () => {
     vi.mocked(strategiesApi.create).mockRejectedValueOnce(
       new ApiError(400, { error: 'invalid strategy id', code: 'invalid_strategy_id' }),
     )
     const w = await mountView(true)
     await openAdd(w)
 
-    // 入口路径没有文件名 → 预填为空 → 既有客户端校验拦截，不发请求
-    await control(w, '入口路径 *').setValue('/data/')
+    // Windows 设备名由后端判定：前端照常提交（不做第二份校验）
+    await control(w, '入口路径 *').setValue('/data/con')
     await control(w, '行情源 *').setValue('dzmd_ctp')
     await w.find('[data-test="add-submit"]').trigger('click')
     await flushPromises()
-    expect(w.find('[data-test="strategy-form-error"]').text()).toBe('请填写策略 ID')
-    expect(strategiesApi.create).not.toHaveBeenCalled()
 
-    // 超长入口文件名不截断：仍按推导值提交，后端 400 拒绝后展示可读错误且不显示等待/成功
-    const longName = 'a'.repeat(64)
-    await control(w, '入口路径 *').setValue(`/data/${longName}.py`)
-    expect(inputValue(w, '策略 ID *')).toBe(longName)
-    await w.find('[data-test="add-submit"]').trigger('click')
-    await flushPromises()
-    expect(strategiesApi.create).toHaveBeenCalledWith({
-      name: longName,
-      exe: `/data/${longName}.py`,
-      kind: 'python',
-      md_source: 'dzmd_ctp',
-    })
+    expect(strategiesApi.create).toHaveBeenCalledWith({ exe: '/data/con', md_source: 'dzmd_ctp' })
     const err = w.find('[data-test="strategy-form-error"]')
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toBe('策略 ID 非法')
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
     expect(w.find('[data-test="register-success"]').exists()).toBe(false)
     expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('⑤ 列表仍显示策略 ID / 类型列与「Python SDK 未就绪」标记', async () => {
+    const w = await mountView(true)
+    expect(w.findAll('[data-test="strategy-table"] th').map(t => t.text()))
+      .toEqual(['策略 ID', '类型', '状态', 'PID', '状态说明', '操作'])
+    expect(row(w, 'custom_alpha').find('[data-test="strategy-name"]').text()).toBe('custom_alpha')
+    expect(row(w, 'custom_alpha').find('[data-test="strategy-kind"]').text()).toBe('Python')
+    expect(row(w, 'custom_alpha').find('[data-test="strategy-python-not-ready"]').text())
+      .toBe('Python SDK 未就绪')
+    expect(row(w, 'stg_beta').find('[data-test="strategy-kind"]').text()).toBe('原生')
+    expect(row(w, 'stg_beta').find('[data-test="strategy-python-not-ready"]').exists()).toBe(false)
     w.unmount()
   })
 })
