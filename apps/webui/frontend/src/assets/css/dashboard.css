@@ -161,19 +161,17 @@
    规则都会改写全站表格（#347）。以下规则一律用 .dashboard-panel 作用域，
    非仪表盘视图（用户管理/交易账户/日志/行情源）回到 components.css 的默认样式。 */
 
-/* 禁止文本选择 — 仅限制面板内，且正文单元格放开（见下条） */
-.dashboard-panel .ds-table,
-.dashboard-panel .ds-table thead,
-.dashboard-panel .ds-table tbody,
-.dashboard-panel .ds-table th {
+/* 禁止文本选择 — 仪表盘面板根统一禁选（#1076，取代 #347 的「正文单元格放开」）。
+   仅 `.dashboard-*` 作用域：面板根继承覆盖表格单元格与行情 / 策略等非表格行；
+   「消息」面板例外（`.dashboard-panel--messages`），保持可选择 / 可复制。
+   依据 DESIGN.md「Dashboard text selection」与 rest.md §4 前端义务。 */
+.dashboard-panel:not(.dashboard-panel--messages) {
   user-select: none;
   -webkit-user-select: none;
 }
-/* 正文单元格允许选择：面板内的账户号/合约代码同样需要能被复制去核对。
-   注意 #347 AC2/AC3 的验收对象（用户管理/交易账户表）不在面板内 —— 它们收作用域后
-   已不命中本文件任何规则，回到 components.css 默认的 `user-select: auto`；这里放开的是
-   **面板内**正文。表头仍不可选，避免拖选列时误选。 */
-.dashboard-panel .ds-table td {
+/* 表单控件恢复可编辑 / 可选择：输入框、文本域、下拉、可编辑区不受面板根禁选影响。
+   按钮 / 复选框沿用设计系统全局 `.ds-btn` / `.ds-check` 的既有 user-select:none 口径，不另覆盖。 */
+.dashboard-panel:not(.dashboard-panel--messages) :is(input, textarea, select, [contenteditable]) {
   user-select: text;
   -webkit-user-select: text;
 }
@@ -337,6 +335,22 @@
 .dashboard-panel .ds-table .dashboard-order-cancel {
   height: 20px;
   padding: 0 var(--spacer-6);
+}
+
+/* ===== 行操作列指针矩阵（#1076）=====
+   精细指针桌面隐藏持仓 / 委托表的「操作」列：行双击 / Enter、`tabindex`+Enter 与行 title
+   提示已提供操作路径；触摸主指针（手机 / 平板）显示显式行内按钮（admin 口径的同一列清单）。
+   资金面板的「操作」列（逐账户刷新）不在此规则内，所有设备保留。
+   指针能力只用 CSS 媒体查询判断，不用屏宽 JS 分支；长按不作为行操作手势。 */
+.dashboard-panel--position .dashboard-panel__op-col,
+.dashboard-panel--orders .dashboard-panel__op-col {
+  display: none;
+}
+@media (pointer: coarse) {
+  .dashboard-panel--position .dashboard-panel__op-col,
+  .dashboard-panel--orders .dashboard-panel__op-col {
+    display: table-cell;
+  }
 }
 
 /* 委托行可聚焦（键盘 Enter 撤单，与「交易数据」页委托 tab 同一语义）：
@@ -608,10 +622,9 @@
   color: var(--status-success-default);
   cursor: default;
 }
-/* 委托笔数/手数聚合（原内联另加 cursor:pointer / user-select:none，可点击切换） */
+/* 委托笔数/手数聚合（原内联另加 cursor:pointer，可点击切换；禁选已由面板根 #1076 继承覆盖） */
 .dashboard-panel__aggregate--clickable {
   cursor: pointer;
-  user-select: none;
 }
 
 /* 面板头里的紧凑复选框（原内联覆盖 .ds-check 的 min-height / 字号 / 颜色） */

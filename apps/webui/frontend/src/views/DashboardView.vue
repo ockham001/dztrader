@@ -918,8 +918,10 @@ onUnmounted(() => {
                     <th v-for="name in positionDetailColumns" :key="name" class="position-detail-col">{{ name }}</th>
                   </template>
                   <!-- 行内「下单」入口：双击不可键盘化（#549 user story 18），除 tabindex+Enter 外
-                       另给一个可被发现的按钮路径（票面「行内另有可发现的『下单』入口」） -->
-                  <th v-if="isAdmin">操作</th>
+                       另给一个可被发现的按钮路径（票面「行内另有可发现的『下单』入口」）。
+                       #1076：整列（表头 + 数据单元格）加 `dashboard-panel__op-col` 钩子——精细指针
+                       桌面由 CSS 隐藏，触摸主指针显示。 -->
+                  <th v-if="isAdmin" class="dashboard-panel__op-col">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -956,7 +958,7 @@ onUnmounted(() => {
                       class="cell-num position-detail-col"
                     >{{ text }}</td>
                   </template>
-                  <td v-if="isAdmin" class="cell-center">
+                  <td v-if="isAdmin" class="cell-center dashboard-panel__op-col">
                     <button
                       type="button"
                       class="ds-btn ds-btn--ghost ds-btn--sm"
@@ -1181,8 +1183,9 @@ onUnmounted(() => {
                     <th>状态</th>
                     <!-- 行内「撤单」入口（仅 admin，且仅非终态行）：双击不可键盘化，因此除 tabindex+Enter
                          外另给一个可被发现的操作列（票面「行内另有可发现的『撤单』入口」）。终态行的这一格
-                         留空（#788：这四个状态已无可执行动作，给入口等于开一个无事可做的窗口）。 -->
-                    <th v-if="canCancel">操作</th>
+                         留空（#788：这四个状态已无可执行动作，给入口等于开一个无事可做的窗口）。
+                         #1076：整列加 `dashboard-panel__op-col` 钩子，精细指针桌面隐藏、触摸主指针显示。 -->
+                    <th v-if="canCancel" class="dashboard-panel__op-col">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1218,7 +1221,7 @@ onUnmounted(() => {
                       <span v-if="ord.tagClass" class="ds-tag dashboard-panel__tag" :class="ord.tagClass">{{ ord.tagText }}</span>
                       <span v-else class="ds-tag dashboard-panel__tag dashboard-panel__tag--muted">{{ ord.tagText }}</span>
                     </td>
-                    <td v-if="canCancel" class="cell-center">
+                    <td v-if="canCancel" class="cell-center dashboard-panel__op-col">
                       <button
                         v-if="ord.openable"
                         type="button"
