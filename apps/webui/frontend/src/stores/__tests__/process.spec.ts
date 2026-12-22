@@ -4,7 +4,7 @@ import { useProcessStore } from '../process'
 import { marketSourcePending, __resetForTests } from '@/composables/marketSourcePending'
 import { useToastStore } from '@/stores/toast'
 import { marketSourcesApi } from '@/api/marketSources'
-import type { NonStrategyProcessConfig } from '@/types/api'
+import { nonStrategyConfig } from '@/test-utils/processConfig'
 
 // Mock API module（process store 的 start/stop/removeSource 走 marketSourcesApi）
 vi.mock('@/api/marketSources', () => ({
@@ -14,15 +14,6 @@ vi.mock('@/api/marketSources', () => ({
     remove: vi.fn(),
   },
 }))
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
 
 // 行情源领域共享 pending（marketSourcePending）+ timers，每个用例前重置；
 // 超时路径会调用 useToastStore，需要 active pinia

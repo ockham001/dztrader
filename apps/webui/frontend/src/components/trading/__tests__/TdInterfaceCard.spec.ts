@@ -13,6 +13,7 @@ import { useProgressStore } from '@/stores/progress'
 import { useToastStore } from '@/stores/toast'
 import { tdApi } from '@/api/td'
 import { tdGatewaysApi } from '@/api/tdGateways'
+import { nonStrategyConfig } from '@/test-utils/processConfig'
 import type { ProcessState, TdStatusPayload } from '@/types/api'
 
 type TdAccountsStoreView = ReturnType<typeof useTdAccountsStore>
@@ -101,12 +102,7 @@ async function prepare(options: PrepareOptions = {}): Promise<TdAccountsStoreVie
   const running = options.running ?? true
   const process = useProcessStore()
   process.applyProcessConfig({
-    dztd_ctp: {
-      args: [],
-      env: {},
-      restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-      display_name: 'CTP 交易接口',
-    },
+    dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }),
   })
   process.applyProcessStatus({
     name: 'dztd_ctp',

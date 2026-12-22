@@ -23,8 +23,8 @@ import {
   useOrderTicket,
 } from '@/composables/useOrderTicket'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 import type {
-  NonStrategyProcessConfig,
   TdOrderRow,
   TdOrdersResponse,
   TdPlaceOrderBody,
@@ -32,7 +32,6 @@ import type {
   TdPositionRow,
   TdPositionsResponse,
   TdStatusPayload,
-  StrategyProcessConfig,
 } from '@/types/api'
 
 // 下单板组件（#554，用户 8080 验收后的紧凑形态）：字段完整性、账户下拉（就绪可选 + 未就绪
@@ -131,30 +130,6 @@ const ordersResponse: TdOrdersResponse = {
 function runGateway(): void {
   useProcessStore().statuses = {
     dztd_ctp: { name: 'dztd_ctp', state: 'Running', pid: 100 },
-  }
-}
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
-
-function strategyConfig(overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
-  return {
-    category: 'strategy',
-    exe: '/data/stg_demo',
-    kind: 'native',
-    work_dir: '/data',
-    md_source: 'dzmd_ctp',
-    enabled: false,
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
   }
 }
 

@@ -26,8 +26,8 @@ import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { TD_ACCOUNT_ERROR_TEXT } from '@/composables/tdAccountErrors'
+import { nonStrategyConfig } from '@/test-utils/processConfig'
 import type {
-  NonStrategyProcessConfig,
   TdAccountsDegradedResponse,
   TdAccountsListResponse,
   TdConfigAccountList,
@@ -38,15 +38,6 @@ import type {
   TdTradeRow,
   TdTradingAccountRow,
 } from '@/types/api'
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
 
 vi.mock('@/api/td', () => ({
   tdApi: {

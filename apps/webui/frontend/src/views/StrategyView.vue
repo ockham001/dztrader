@@ -306,10 +306,11 @@ function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBod
   if (form.env.trim()) {
     const r = parseEnvField(form.env)
     if (!r.ok) return r
-    // 注册（全量角色）env 值只允许字符串：null 仅用于 PATCH 增量删除
     const env: Record<string, string> = {}
     for (const [k, v] of Object.entries(r.value)) {
-      if (v !== null) env[k] = v
+      // 注册（全量角色）env 值只允许字符串：null 仅用于 PATCH 增量删除
+      if (v === null) return { ok: false, error: `env 的值必须是字符串（key=${k}）` }
+      env[k] = v
     }
     body.env = env
   }

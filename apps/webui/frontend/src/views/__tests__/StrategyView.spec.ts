@@ -17,6 +17,7 @@ import {
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import StrategyView from '../StrategyView.vue'
 import type { StrategyItem, StrategyProcessConfig } from '@/types/api'
+import { strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -90,18 +91,7 @@ function baseList(): StrategyItem[] {
 }
 
 function configFor(name: string, overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
-  return {
-    category: 'strategy',
-    exe: `/data/${name}`,
-    kind: 'native',
-    md_source: 'dzmd_ctp',
-    work_dir: '/data',
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 0 },
-    enabled: false,
-    ...overrides,
-  }
+  return strategyConfig({ exe: `/data/${name}`, ...overrides })
 }
 
 function setUser(admin: boolean): void {

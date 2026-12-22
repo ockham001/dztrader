@@ -7,7 +7,8 @@ import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import { tdApi } from '@/api/td'
 import { tdGatewaysApi } from '@/api/tdGateways'
-import type { NonStrategyProcessConfig, ProcessState } from '@/types/api'
+import type { ProcessState } from '@/types/api'
+import { nonStrategyConfig } from '@/test-utils/processConfig'
 import TradingAccountsView from '../TradingAccountsView.vue'
 
 vi.mock('@/api/td', () => ({
@@ -65,15 +66,6 @@ function loginAsUser(): void {
   useAuthStore().user = {
     id: 2, username: 'bob', display_name: 'Bob', email: 'b@x.com',
     role: 'user', status: 'online', created_at: '2026-08-01',
-  }
-}
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
   }
 }
 

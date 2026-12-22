@@ -15,7 +15,8 @@ import {
   STRATEGY_STOP_TIMEOUT_TEXT,
   useStrategiesStore,
 } from '../strategies'
-import type { StrategyCategory, StrategyProcessConfig, StrategyItem } from '@/types/api'
+import type { StrategyCategory, StrategyItem } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -44,21 +45,6 @@ function item(name: string, overrides: Partial<StrategyItem> = {}): StrategyItem
     pid: 0,
     restart_pending: false,
     message: '',
-    ...overrides,
-  }
-}
-
-function strategyConfig(overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
-  return {
-    category: 'strategy',
-    exe: '/data/stg_demo',
-    kind: 'native',
-    md_source: 'dzmd_ctp',
-    work_dir: '/data',
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 0 },
-    enabled: false,
     ...overrides,
   }
 }
@@ -134,7 +120,7 @@ describe('useStrategiesStore · 列表加载与实时镜像合并（契约 rest 
 
     process.applyProcessConfig({
       // 非策略进程（合法非策略配置，不含 category）不进入策略列表
-      dzmd_ctp: { args: [], env: {}, restart: { enabled: false, max_attempts: 0, backoff_sec: 5 } },
+      dzmd_ctp: nonStrategyConfig(),
       stg_demo: strategyConfig({
         enabled: true,
         args: ['--fast'],

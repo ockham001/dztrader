@@ -17,6 +17,7 @@ import {
   makeSysmonSnapshot,
 } from '@/test-utils/sysmonSnapshot'
 import type { ProcessConfig, ProcessState } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/sysmon', () => ({
   sysmonApi: { getSnapshot: vi.fn(), getConfig: vi.fn() },
@@ -513,28 +514,6 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
    * 初始化后会忽略未注册进程的 status，故必须同时维护 configs。默认把 `stg_demo` 当策略示例。
    */
   const DEFAULT_STRATEGY_NAMES = ['stg_demo']
-
-  function strategyConfig(): ProcessConfig {
-    return {
-      category: 'strategy',
-      exe: '/data/stg_demo',
-      kind: 'native',
-      work_dir: '/data',
-      md_source: 'dzmd_ctp',
-      enabled: false,
-      args: [],
-      env: {},
-      restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    }
-  }
-
-  function nonStrategyConfig(): ProcessConfig {
-    return {
-      args: [],
-      env: {},
-      restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    }
-  }
 
   function applyStatuses(
     entries: Array<{ name: string; state: ProcessState }>,

@@ -6,38 +6,12 @@ import { useSystemStore } from '@/stores/system'
 import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import * as logsApi from '@/api/logs'
-import type {
-  LogFile, LogStats, LogAggregate, TimelineBucket,
-  NonStrategyProcessConfig, StrategyProcessConfig,
-} from '@/types/api'
+import type { LogFile, LogStats, LogAggregate, TimelineBucket } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 const mkFile = (i: number): LogFile => ({
   name: `f${i}.log`, logger: 'dztraderd', size: 1, mtime: '', path: `/logs/f${i}.log`,
 })
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
-
-function strategyConfig(overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
-  return {
-    category: 'strategy',
-    exe: '/data/stg_demo',
-    kind: 'native',
-    work_dir: '/data',
-    md_source: 'dzmd_ctp',
-    enabled: false,
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
 
 // Mock the API module
 vi.mock('@/api/logs', () => ({

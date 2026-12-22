@@ -23,9 +23,8 @@ import {
 } from '../orderTicket'
 import { ACCOUNT_ID_MAX_BYTES } from '../byteLength'
 import type { OrderTicketDraft } from '../orderTicket'
-import type {
-  NonStrategyProcessConfig, StrategyProcessConfig, TdOrderRow, TdPositionRow,
-} from '@/types/api'
+import type { TdOrderRow, TdPositionRow } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 // 下单板纯函数层（#554）：预填四条规则、字段校验、账户可用性、动作摘要、候选/交易所推断、
 // 提交/回报文案。全部断言**输入 → 输出**，不碰组件与网络。
@@ -74,30 +73,6 @@ function order(overrides: Partial<TdOrderRow> = {}): TdOrderRow {
     avg_price_decimals: 1,
     seq: orderId,
     sort_key: `k-${String(orderId).padStart(6, '0')}`,
-    ...overrides,
-  }
-}
-
-function strategyConfig(overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
-  return {
-    category: 'strategy',
-    exe: '/data/stg_demo',
-    kind: 'native',
-    work_dir: '/data',
-    md_source: 'dzmd_ctp',
-    enabled: false,
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
-    ...overrides,
-  }
-}
-
-function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
-  return {
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
     ...overrides,
   }
 }
