@@ -6,7 +6,7 @@
  * 测试线程内运行 dztrader::run_strategy(demo), 再用独立 writer 写 UI_INPUT /
  * TICK / 回报帧, 用独立 probe reader 读 OUTPUT_UI; 阻塞在 dz_wait 的策略线程
  * 由定向信号量唤醒 (测试进程不是 master, 事件通道订阅者列表为空,
- * writer.notify_subscribers() 唤不醒策略, 故直连 "stg.<策略名>" 信号量)。
+ * writer.notify_subscribers() 唤不醒策略, 故直连 "stg.<策略 ID>" 信号量)。
  *
  * 不测内部函数/私有状态: 断言只落在 OUTPUT_UI 文本行与进程退出码上。
  *
@@ -295,7 +295,7 @@ protected:
             const dztrader::shm::FrameView view(frame);
             if (view.type() == DZ_FRAME_REQUEST_MD_SUBSCRIBE) {
                 // 策略写出的订阅/退订请求帧 (行情订阅帧边界): 解码留作订阅/退订断言;
-                // 帧头 instance_id 应为绑定的行情源名, payload.instance_id 应为 stg.<策略名>
+                // 帧头 instance_id 应为绑定的行情源名, payload.instance_id 应为 stg.<策略 ID>
                 try {
                     CapturedSubscribe captured;
                     captured.frame_instance_id = std::string(view.ext_inst_id());
@@ -354,7 +354,7 @@ protected:
         return false;
     }
 
-    /// 订阅帧身份边界: 帧头 instance_id = 绑定行情源名, payload.instance_id = stg.<策略名>
+    /// 订阅帧身份边界: 帧头 instance_id = 绑定行情源名, payload.instance_id = stg.<策略 ID>
     bool subscribe_identity_all_valid() const {
         for (const auto& captured : subscribe_reqs_) {
             if (captured.frame_instance_id != "test_md" ||
@@ -604,7 +604,7 @@ protected:
     std::vector<std::string> output_lines_;
     /// 策略写出的行情订阅/退订请求帧 (帧头来源 + 解码 payload)
     std::vector<CapturedSubscribe> subscribe_reqs_;
-    /// instance_id != 本策略名的 OUTPUT_UI 帧数 (身份边界回归断言)
+    /// instance_id != 本策略 ID 的 OUTPUT_UI 帧数 (身份边界回归断言)
     std::size_t unexpected_ui_instance_count_ = 0;
 };
 
@@ -627,7 +627,7 @@ TEST_F(StgDemoTest, ReadyBannerAndInfoExposeIdentity) {
     send_command("info");
     ASSERT_TRUE(wait_until([&] { return count_lines("[info] ", "strategy=") >= 1; }))
         << dump_output();
-    // 只认最新一条 info 行, 且 strategy 值必须是本策略名
+    // 只认最新一条 info 行, 且 strategy 值必须是本策略 ID
     EXPECT_TRUE(last_line_contains("[info] ", "strategy=" + strategy_id_)) << dump_output();
     EXPECT_TRUE(last_line_contains("[info] ", "md_source=test_md")) << dump_output();
     EXPECT_TRUE(last_line_contains("[info] ", "home=")) << dump_output();

@@ -347,7 +347,7 @@ DZ_API bool dz_query_account_status(DzContext* ctx, const char* account_id);
 /**
  * @brief 向 UI 消息中心投递通知消息
  *
- * 策略名自动关联（取自 ctx），无需传参。
+ * 策略 ID 自动关联（取自 ctx），无需传参。
  *
  * @param level    消息级别（DZ_NOTIFY_INFO / DZ_NOTIFY_WARN / DZ_NOTIFY_ERROR）
  * @param message  消息内容（UTF-8，策略自行组织）
@@ -366,7 +366,7 @@ DZ_API bool dz_notify_ui(DzContext* ctx, DzNotifyLevel level, const char* messag
  * 典型场景：策略主动向 UI 输出运行状态/自定义数据；也可作为对 UI 输入
  * （UI_INPUT）的响应。
  *
- * 策略名自动关联（取自 ctx），无需传参。
+ * 策略 ID 自动关联（取自 ctx），无需传参。
  *
  * @param data  输出数据（UTF-8 文本或 JSON，策略自行组织格式）
  * 数据超过单页可写上限时按字节截断；上限 = min(1MB, 通道页大小 - 帧头开销)，

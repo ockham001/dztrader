@@ -86,7 +86,7 @@ const CANDIDATES_LIMIT = 1000
  * 不做可见文案，改为 `title`（鼠标悬浮）+ `aria-describedby` 指向的视觉隐藏文案（键盘/
  * 读屏）：信息仍可发现，但不占版面。
  */
-const STRATEGY_SIDE_EFFECT_HINT = '以某个策略名下单，会让该策略进程收到这笔它没下的委托回报'
+const STRATEGY_SIDE_EFFECT_HINT = '以某个策略 ID 下单，会让该策略进程收到这笔它没下的委托回报'
 
 /** 行情梯的说明（用户明确「有些数据我们没接入，暂时用占位表示」） */
 const QUOTES_PLACEHOLDER_HINT = '本系统未接入行情数据，以下为占位'

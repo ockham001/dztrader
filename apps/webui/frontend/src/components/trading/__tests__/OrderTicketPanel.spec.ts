@@ -390,7 +390,7 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
   it('策略标识的副作用提示保留在 title（用户验收要求去掉常驻小字）', async () => {
     const wrapper = await mountPanel()
     expect(wrapper.get('[data-test="order-ticket-strategy"]').element.parentElement!.getAttribute('title'))
-      .toContain('会让该策略进程收到这笔它没下的委托回报')
+      .toContain('以某个策略 ID 下单，会让该策略进程收到这笔它没下的委托回报')
   })
 
   it('提示对键盘/读屏可达：aria-describedby 指向视觉隐藏文案，不只靠 title', async () => {
@@ -398,7 +398,7 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
     const strategy = wrapper.get('[data-test="order-ticket-strategy"]')
     const describedBy = strategy.attributes('aria-describedby')!
     expect(describedBy).toBeTruthy()
-    expect(wrapper.get(`#${describedBy}`).text()).toContain('会让该策略进程收到这笔它没下的委托回报')
+    expect(wrapper.get(`#${describedBy}`).text()).toContain('以某个策略 ID 下单，会让该策略进程收到这笔它没下的委托回报')
 
     const quotes = wrapper.get('[data-test="order-ticket-quotes"]')
     const quotesHintId = quotes.attributes('aria-describedby')!

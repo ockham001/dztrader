@@ -46,7 +46,7 @@ TEST(LiveFrameBuildTest, OrderReqMapsEveryFieldFromInput) {
     // 固定限价 + 开仓: 与 td 网关对 DZ_PRICE_LIMIT 的映射一致（挂远价单验证撤单/回报）
     EXPECT_EQ(req.price_type, DZ_PRICE_LIMIT);
     EXPECT_EQ(req.position_effect, DZ_POSITION_EFFECT_OPEN);
-    // 策略标识用平台保留值: 不是任何策略名, 不参与策略过滤（ADR 0041 决策 3）
+    // 策略标识用平台保留值: 不是任何策略 ID, 不参与策略过滤（ADR 0041 决策 3）
     EXPECT_STREQ(req.strategy_id, DZ_STRATEGY_ID_MANUAL);
     // 备注必须清零（它是唯一会进日志/落库的自由文本字段）。
     // 不逐字节断言 reserved: 结构体是值初始化 `DzOrderReq{}` 构造的，那本来就全零——

@@ -27,7 +27,7 @@
  *      8 字节对齐且无 padding，字段表冻结即布局冻结）；
  *   7. 保留策略标识（`data_type.h` 的 `DZ_STRATEGY_ID_*`）：取值与 `/` 前缀冻结——它们出现在
  *      `ORDER_REPORT`/`TRADE_REPORT` 的 `strategy_id` 上，值变化会让外部单/手工单/同步单
- *      与策略名的区分语义漂移（契约 td-order）。
+ *      与策略 ID 的区分语义漂移（契约 td-order）。
  *
  * 实现方式是**纯文本扫描**（repo_root 定位与 `public_header_coverage_test.cpp` 同款）：
  * 不依赖 git、不依赖 nm/readelf/dumpbin 等外部工具——Windows CI 也要跑，且这些工具看到的
@@ -1278,7 +1278,7 @@ TEST(PublicSurfaceInvariants, FramePayloadStructsAreFrozen) {
  * @brief 保留策略标识取值冻结（契约 td-order）
  *
  * 非策略单用 `DzStrategyId` 保留值表达：外部单 `/external`、平台手工单 `/manual`、
- * 一键同步单 `/sync`。保留值以 `/` 开头，策略名不允许以 `/` 开头，二者天然不冲突；
+ * 一键同步单 `/sync`。保留值以 `/` 开头，策略 ID 不允许以 `/` 开头，二者天然不冲突；
  * 策略 SDK 按 `strategy_id` == 本策略裸名过滤，这些值一律拦截、不投递给任何策略。
  * 取值变化会让跨层来源标识语义漂移，因此随公开面一起冻结。
  */

@@ -109,7 +109,7 @@ protected:
         writer.notify_subscribers();
     }
 
-    /// 订阅者身份 = stg.<裸策略名> (契约 md-subscription: 订阅者身份在 payload instance_id)。
+    /// 订阅者身份 = stg.<裸策略 ID> (契约 md-subscription: 订阅者身份在 payload instance_id)。
     std::string expected_subscriber_id() const {
         return std::string(dztrader::STRATEGY_PREFIX) + "." + dz_strategy_id(ctx_);
     }

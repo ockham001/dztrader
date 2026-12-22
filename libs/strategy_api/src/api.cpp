@@ -818,7 +818,7 @@ bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
             }
             return admit_trade_report(ctx, shm::FrameView(frame).payload<DzTradeReport>());
         case DZ_FRAME_UI_INPUT:
-            // 定向帧: 仅 instance_id == 裸策略名 的属于本策略
+            // 定向帧: 仅 instance_id == 裸策略 ID 的属于本策略
             if (!valid_ext_inst_frame(frame, "ui_input")) {
                 return false;
             }

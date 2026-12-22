@@ -98,7 +98,7 @@ public:
     /// - Stopped/Tombstone 且 page_size 与 last_page_size 一致: 复用既有 meta 与
     ///   readers 表 (不清空, 契约 4.3);
     /// - Stopped/Tombstone 且 page_size 变更: 存在运行中绑定策略则抛异常拒绝
-    ///   (契约 4.8, 错误信息列出策略名); 否则释放旧 meta 后 open_or_create 重置
+    ///   (契约 4.8, 错误信息列出策略 ID); 否则释放旧 meta 后 open_or_create 重置
     ///   页文件 + clear_readers (全量 clear 时机 2);
     /// - 本进程首次打开 (冷启动): clear_readers 清除上次运行残留 (时机 1)。
     /// page_size 按优先级: read_md_page_size(source_name) -> kDefaultMdPageSize

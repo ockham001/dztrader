@@ -266,7 +266,7 @@ private:
     /// 与 single_stop_timers_ 一样在 io_context 线程中串行访问, 无需加锁
     std::unordered_set<std::string> remove_pending_;
 
-    /// 未就绪 (md 未 ready) 的策略: source -> 策略名列表。
+    /// 未就绪 (md 未 ready) 的策略: source -> 策略 ID 列表。
     /// 启动编排超时后与运行期动态启动 (绑定源未就绪) 时加入;
     /// on_md_channel_ready 收到晚到 STARTED 后启动全部并清空。
     std::unordered_map<std::string, std::vector<std::string>> pending_strategies_;
@@ -296,7 +296,7 @@ private:
     /// 绑定策略进 pending (Starting + message)。
     void wait_for_md_ready_and_start_strategies();
 
-    /// 查询绑定某 source 的全部策略名 (来自 registry, 含未启动项)
+    /// 查询绑定某 source 的全部策略 ID (来自 registry, 含未启动项)
     std::vector<std::string> strategies_bound_to(const std::string& source) const;
 
     /// 被强制终止 (force kill) 的子进程名称集合

@@ -847,8 +847,8 @@ TEST_F(StrategyEngineTest, UserInputFrameDirectedToOwnStrategyDispatched) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             // UI_INPUT 变长 ext_inst 帧: instance_id + data_size + UTF-8 payload
-            // (契约 strategy: UI→策略, SDK 按 instance_id == 裸策略名 定向过滤,
-            //  写法同 dz_output_ui 的写端, instance_id 须为本策略名才放行)
+            // (契约 strategy: UI→策略, SDK 按 instance_id == 裸策略 ID 定向过滤,
+            //  写法同 dz_output_ui 的写端, instance_id 须为本策略 ID 才放行)
             const char* payload = R"({"action":"pause","reason":"manual"})";
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
