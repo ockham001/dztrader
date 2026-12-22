@@ -7,6 +7,68 @@ export type ProcessState = 'Starting' | 'Running' | 'Stopping' | 'Stopped' | 'Cr
 // 进程操作结果事件（契约 process）
 export type ProcessEvent = 'StartSucceeded' | 'StartFailed' | 'StopSucceeded' | 'StopFailed' | 'RemoveSucceeded' | 'RemoveFailed'
 
+// 策略条目判别值（契约 process ProcessConfig）：category == "strategy" 是策略条目的唯一判据；非策略条目不出现该字段
+export type StrategyCategory = 'strategy'
+
+// 策略入口类型（契约 process ProcessConfig）：native = 原生二进制，python = .py 脚本
+export type StrategyKind = 'native' | 'python'
+
+// 子进程自动重启策略（契约 process ProcessConfig.restart / RestartPolicy）：三子字段缺一不可；restart.enabled 是自动重启开关，区别于策略条目的期望运行态 enabled
+export interface ProcessRestartPolicy {
+    /** 是否启用自动重启（enabled=false 时 max_attempts 忽略） */
+    enabled: boolean
+    /** 最大重启次数（>= 0） */
+    max_attempts: number
+    /** 重启退避间隔（秒，>= 0；实际退避 = backoff_sec × 连续崩溃次数，最小 1s） */
+    backoff_sec: number
+}
+
+// 策略进程配置条目（契约 process ProcessConfig 全量角色 / 契约 rest §2.14）：category 恒为 "strategy" 且是策略条目的唯一判据；策略字段 work_dir/kind/enabled 为解析值；可选 python/config_path/readme_path/logs_dir；策略条目不写 display_name
+export interface StrategyProcessConfig {
+    /** 策略条目唯一判据，恒为 "strategy" */
+    category: StrategyCategory
+    /** 策略入口绝对路径（原生二进制或 .py） */
+    exe: string
+    /** 入口类型（全量载荷为解析值；缺省按 exe 扩展名推断） */
+    kind: StrategyKind
+    /** 策略工作目录（全量载荷为解析值；缺省为入口所在目录；config_path/readme_path/logs_dir 相对路径的基准） */
+    work_dir: string
+    /** 绑定的已注册行情源名 */
+    md_source: string
+    /** 期望运行态（全量载荷为解析值，缺省 false）；只由 Start/Stop 修改 */
+    enabled: boolean
+    /** 启动参数 */
+    args: string[]
+    /** 环境变量；全量角色 value 均为字符串 */
+    env: Record<string, string>
+    restart: ProcessRestartPolicy
+    /** 仅 kind=python 可出现的显式解释器路径；缺省按 DZTRADER_PYTHON → master.python_executable → PATH 探测解析 */
+    python?: string
+    /** 可选显式配置路径；缺省即未登记（界面不展示对应入口） */
+    config_path?: string
+    /** 可选显式简介路径；缺省即未登记（界面不展示对应入口） */
+    readme_path?: string
+    /** 可选显式日志目录；缺省即未登记（界面不展示对应入口） */
+    logs_dir?: string
+}
+
+// 非策略进程配置条目（契约 process ProcessConfig 全量角色）：args/env/restart 必须出现，display_name 可缺失；不得出现任何策略专用字段（category/exe/kind/work_dir/md_source/enabled/python/config_path/readme_path/logs_dir）
+export interface NonStrategyProcessConfig {
+    /** 启动参数 */
+    args: string[]
+    /** 环境变量；全量角色 value 均为字符串 */
+    env: Record<string, string>
+    restart: ProcessRestartPolicy
+    /** 用户可读显示名；缺失时前端回退到进程名；空串=未设置 */
+    display_name?: string
+}
+
+// process_config 载荷条目（契约 process ProcessConfig 全量角色）：按 category == "strategy" 判别为策略条目或非策略条目
+export type ProcessConfig = StrategyProcessConfig | NonStrategyProcessConfig
+
+// WS process_config 载荷（契约 webui-ws §2.1/§2.2 / 契约 process RTN_PROCESS_CONFIG）：key = 进程名（策略条目为策略 ID），value = ProcessConfig 全量角色；全量映射整体覆盖（覆盖天然含删除，条目消失=进程已移除）
+export type ProcessConfigPayload = Record<string, ProcessConfig>
+
 export interface ProcessStatusPayload {
     /** 进程名 */
     name: string

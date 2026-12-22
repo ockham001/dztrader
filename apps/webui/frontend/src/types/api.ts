@@ -2,6 +2,9 @@
 // LogContent 等内部引用）并转发对外；勿在此手写重复定义（避免与生成物同名冲突）
 import type { BrokerFrontend, BrokerEntry, LogLine, MdConfigPayload, MdRtnConfigPayload, MdRtnStatusPayload } from './generated'
 export type { BrokerFrontend, BrokerEntry, LogLine, MdConfigPayload, MdRtnConfigPayload, MdRtnStatusPayload }
+import type {
+  ProcessState, StrategyKind, ProcessRestartPolicy, StrategyProcessConfig,
+} from './generated'
 // 交易数据行/信封（契约 rest §2.9.2/§2.9.3/§2.9.8）：委托 + 成交行与两组响应信封同为生成物，
 // 前端不得手写重复类型。
 import type {
@@ -605,7 +608,11 @@ export interface FlushResult {
 // ===== Process Control =====
 // 进程状态/事件/状态载荷由契约单源生成（schema/domain-payloads.schema.json → src/types/generated.ts），
 // 此处仅转发，勿手写重复定义（避免与生成物同名冲突）
-export type { ProcessState, ProcessEvent, ProcessStatusPayload } from './generated'
+export type {
+  ProcessState, ProcessEvent, ProcessStatusPayload,
+  ProcessRestartPolicy, StrategyCategory, StrategyKind,
+  StrategyProcessConfig, NonStrategyProcessConfig, ProcessConfig, ProcessConfigPayload,
+} from './generated'
 // 策略注册结果（契约 webui-ws §2.3 / 契约 rest §2.14）：WS strategy_register_result 载荷
 export type { StrategyRegisterResult } from './generated'
 // 策略控制台保留配置（契约 process「strategy_console 配置段」/ 契约 webui-ws §2.1/§2.2 /
@@ -613,36 +620,21 @@ export type { StrategyRegisterResult } from './generated'
 export type { StrategyConsoleConfig } from './generated'
 
 // ===== 策略管理（契约 rest §2.14）=====
-/** 策略条目入口类型：native = 原生二进制，python = .py 脚本（缺省按 exe 扩展名推断） */
-export type StrategyKind = 'native' | 'python'
-
-/** 自动重启策略（契约 process ProcessConfig：三个子字段缺一不可） */
-export interface StrategyRestartPolicy {
-  enabled: boolean
-  max_attempts: number
-  backoff_sec: number
-}
+/**
+ * 自动重启策略别名（契约 process ProcessConfig.restart）：生成类型 ProcessRestartPolicy，
+ * 三个子字段缺一不可（enabled / max_attempts / backoff_sec）。
+ */
+export type StrategyRestartPolicy = ProcessRestartPolicy
 
 /**
  * `GET /api/strategies` 列表条目：ProcessConfig 策略字段 + 实时状态字段
  * （契约 rest §2.14；列表含全部已注册策略，含 enabled=false）。
+ * 配置字段直接继承生成的 StrategyProcessConfig（category / kind / restart 等与契约单源一致），
+ * 状态字段取 process_status 镜像。
  */
-export interface StrategyItem {
+export interface StrategyItem extends StrategyProcessConfig {
   name: string
-  category: 'strategy' | string
-  exe: string
-  kind: string
-  md_source: string
-  work_dir: string
-  args: string[]
-  env: Record<string, string | null>
-  restart: StrategyRestartPolicy
-  enabled: boolean
-  python?: string
-  config_path?: string
-  readme_path?: string
-  logs_dir?: string
-  state: string
+  state: ProcessState
   pid: number
   restart_pending: boolean
   message: string
@@ -656,7 +648,7 @@ export interface StrategyCreateBody {
   md_source: string
   work_dir?: string
   args?: string[]
-  env?: Record<string, string | null>
+  env?: Record<string, string>
   restart?: StrategyRestartPolicy
   python?: string
   config_path?: string

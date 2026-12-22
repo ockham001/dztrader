@@ -1,11 +1,12 @@
 // ===== 快照镜像（dzweb MirrorStore 全量）=====
 // snapshot 帧 data 结构: Record<instance_id, Partial<DomainPayloads>>
 // P3 Task 1: 建立领域载荷骨架
-// 载荷细化为 unknown 是终态（设计 §5.5 实现偏差：判别联合预留至交易数据扩展前实现）
+// process_config 已收敛到生成类型（#1062）；其余未迁移域暂为 unknown（设计 §5.5 实现偏差）。
 
-// LogConfigPayload / AutoLoginPayload / NotifyUiPayload 由契约单源生成（schema → generated.ts），禁止手写
-import type { LogConfigPayload, AutoLoginPayload, AutoLoginSchedule, NotifyUiPayload, ShmConfigView, SysmonSnapshotPayload, SysmonConfigPayload, TdConfigPayload, TdStatusPayload } from './generated'
-export type { AutoLoginPayload, AutoLoginSchedule, LogConfigPayload, NotifyUiPayload, ShmConfigView, SysmonSnapshotPayload, SysmonConfigPayload, TdConfigPayload, TdStatusPayload }
+// LogConfigPayload / AutoLoginPayload / NotifyUiPayload / ProcessConfigPayload 等由契约单源生成
+// （schema → generated.ts），禁止手写
+import type { LogConfigPayload, AutoLoginPayload, AutoLoginSchedule, NotifyUiPayload, ShmConfigView, SysmonSnapshotPayload, SysmonConfigPayload, TdConfigPayload, TdStatusPayload, ProcessConfigPayload } from './generated'
+export type { AutoLoginPayload, AutoLoginSchedule, LogConfigPayload, NotifyUiPayload, ShmConfigView, SysmonSnapshotPayload, SysmonConfigPayload, TdConfigPayload, TdStatusPayload, ProcessConfigPayload }
 
 export interface ProgressPayload { min: number; max: number; current: number; desc?: string }
 
@@ -14,7 +15,7 @@ export interface ProgressPayload { min: number; max: number; current: number; de
 export interface DomainPayloads {
   log_config?: LogConfigPayload
   process_status?: import('./api').ProcessStatusPayload
-  process_config?: unknown        // P1 后端 process_config 全量帧镜像（unknown 为终态，见文件头说明）
+  process_config?: ProcessConfigPayload  // 契约 process / 契约 webui-ws §2.1：process_config 全量帧镜像（key = 进程名 / 策略 ID）
   md_config?: unknown          // 脱敏 MdConfig（unknown 为终态，见文件头说明）
   md_status?: unknown
   md_shm_config?: unknown

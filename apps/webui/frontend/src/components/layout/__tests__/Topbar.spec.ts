@@ -16,7 +16,8 @@ import {
   makeSysmonConfig,
   makeSysmonSnapshot,
 } from '@/test-utils/sysmonSnapshot'
-import type { ProcessState } from '@/types/api'
+import type { ProcessConfig, ProcessState } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/sysmon', () => ({
   sysmonApi: { getSnapshot: vi.fn(), getConfig: vi.fn() },
@@ -509,7 +510,7 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
   /**
    * 模拟 WS process_status 帧到达（与 wsHandlers 一样走 store 的 applyProcessStatus）。
    * 同步把本次条目合并进 process_config 镜像：策略条目由 `category == "strategy"` 判定
-   * （契约 process ProcessConfig，#1005），其余条目给空配置；process store 在 configs
+   * （契约 process ProcessConfig，#1005），其余条目给合法非策略配置；process store 在 configs
    * 初始化后会忽略未注册进程的 status，故必须同时维护 configs。默认把 `stg_demo` 当策略示例。
    */
   const DEFAULT_STRATEGY_NAMES = ['stg_demo']
@@ -519,10 +520,10 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     strategyNames: readonly string[] = DEFAULT_STRATEGY_NAMES,
   ): void {
     const store = useProcessStore()
-    const configs: Record<string, Record<string, unknown>> = { ...store.configs }
+    const configs: Record<string, ProcessConfig> = { ...store.configs }
     for (const entry of entries) {
       if (configs[entry.name] === undefined) {
-        configs[entry.name] = strategyNames.includes(entry.name) ? { category: 'strategy' } : {}
+        configs[entry.name] = strategyNames.includes(entry.name) ? strategyConfig() : nonStrategyConfig()
       }
     }
     store.applyProcessConfig(configs)
@@ -606,7 +607,7 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     const wrapper = await mountTopbar()
     applyStatuses([
       { name: 'dztd_ctp', state: 'Running' },
-      // stg_demo 按 helper 默认配置为 { category: 'strategy' }
+      // stg_demo 按 helper 默认为策略条目配置（category == 'strategy'）
       { name: 'stg_demo', state: 'Stopped' },
     ])
     await wrapper.vm.$nextTick()

@@ -23,6 +23,7 @@ import {
   useOrderTicket,
 } from '@/composables/useOrderTicket'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 import type {
   TdOrderRow,
   TdOrdersResponse,
@@ -364,9 +365,9 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
   it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {
     const process = useProcessStore()
     process.applyProcessConfig({
-      dztd_ctp: {},
-      stg_demo: { category: 'strategy' },
-      stg_stopped: { category: 'strategy' },
+      dztd_ctp: nonStrategyConfig(),
+      stg_demo: strategyConfig(),
+      stg_stopped: strategyConfig(),
     })
     process.statuses = {
       ...process.statuses,

@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { marketSourcesApi } from '@/api/marketSources'
 import type { StartMarketSourceBody } from '@/api/marketSources'
-import type { ProcessStatusPayload } from '@/types/api'
+import type { ProcessConfig, ProcessConfigPayload, ProcessStatusPayload } from '@/types/api'
 import { marketSourcePending } from '@/composables/marketSourcePending'
 import { createOperationRunner } from '@/composables/useOperation'
 
@@ -24,7 +24,7 @@ const PROCESS_OP_TIMEOUT_MS = 30_000
 
 export const useProcessStore = defineStore('process', () => {
   const statuses = ref<Record<string, ProcessStatusPayload>>({})
-  const configs = ref<Record<string, Record<string, unknown>>>({})
+  const configs = ref<Record<string, ProcessConfig>>({})
   // process_config 全量镜像是否已初始化（首次 applyProcessConfig 后为 true）。
   // 用于区分"启动初期 configs 尚空（放行，防顺序竞态）"与
   // "全部进程已移除后的空 map（过滤已移除进程的晚到 status）"。
@@ -108,12 +108,12 @@ export const useProcessStore = defineStore('process', () => {
 
   // process_config 帧：全量覆盖本地配置镜像（覆盖天然含删除——契约 process）
   // 防御：非对象 / 数组 payload 忽略（不写不抛）
-  function applyProcessConfig(payload: Record<string, unknown>): void {
+  function applyProcessConfig(payload: ProcessConfigPayload): void {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
-    const next: Record<string, Record<string, unknown>> = {}
+    const next: Record<string, ProcessConfig> = {}
     for (const [name, cfg] of Object.entries(payload)) {
       if (cfg && typeof cfg === 'object') {
-        next[name] = cfg as Record<string, unknown>
+        next[name] = cfg
       }
     }
     configs.value = next

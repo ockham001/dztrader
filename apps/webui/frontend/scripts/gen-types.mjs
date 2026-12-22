@@ -40,8 +40,23 @@ for (const [name, def] of Object.entries(schema.$defs ?? {})) {
     if (def.description) lines.push(`// ${def.description}`)
     lines.push(`export type ${name} = ${def.enum.map(v => `'${v}'`).join(' | ')}`)
     lines.push('')
+  } else if (Array.isArray(def.anyOf)) {
+    // 顶层 union（如 ProcessConfig = StrategyProcessConfig | NonStrategyProcessConfig）
+    if (def.description) lines.push(`// ${def.description}`)
+    lines.push(`export type ${name} = ${def.anyOf.map(tsType).join(' | ')}`)
+    lines.push('')
   } else if (def.type === 'object') {
     if (def.description) lines.push(`// ${def.description}`)
+    // 顶层 map（如 ProcessConfigPayload = Record<string, ProcessConfig>）：
+    // 无 properties 且有 additionalProperties 时生成 Record<string, ...>，不按空载荷处理。
+    if (Object.keys(def.properties ?? {}).length === 0 && def.additionalProperties !== undefined) {
+      const valueType = typeof def.additionalProperties === 'boolean'
+        ? (def.additionalProperties ? 'unknown' : 'never')
+        : tsType(def.additionalProperties)
+      lines.push(`export type ${name} = Record<string, ${valueType}>`)
+      lines.push('')
+      continue
+    }
     // 空载荷对象（如 unsubscribe_strategy_output_ack{}）生成 Record<string, never>：
     // 空 interface 会触发 @typescript-eslint/no-empty-object-type，且与 unsubscribe_log_ack 口径一致。
     if (Object.keys(def.properties ?? {}).length === 0) {

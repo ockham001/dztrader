@@ -15,7 +15,8 @@ import {
   STRATEGY_STOP_TIMEOUT_TEXT,
   useStrategiesStore,
 } from '../strategies'
-import type { StrategyItem } from '@/types/api'
+import type { StrategyCategory, StrategyItem } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -48,21 +49,6 @@ function item(name: string, overrides: Partial<StrategyItem> = {}): StrategyItem
   }
 }
 
-function strategyConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    category: 'strategy',
-    exe: '/data/stg_demo',
-    kind: 'native',
-    md_source: 'dzmd_ctp',
-    work_dir: '/data',
-    args: [],
-    env: {},
-    restart: { enabled: false, max_attempts: 0, backoff_sec: 0 },
-    enabled: false,
-    ...overrides,
-  }
-}
-
 describe('useStrategiesStore · 列表加载与实时镜像合并（契约 rest §2.14）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -73,7 +59,7 @@ describe('useStrategiesStore · 列表加载与实时镜像合并（契约 rest 
     vi.mocked(strategiesApi.list).mockResolvedValue([
       item('z_strategy', { enabled: false }),
       // 非策略条目（即使名字像 stg_ 前缀）不入列表
-      item('stg_like_md', { category: 'md' }),
+      item('stg_like_md', { category: 'md' as unknown as StrategyCategory }),
       item('a_strategy', { enabled: true, state: 'Running', pid: 1234 }),
     ])
     const store = useStrategiesStore()
@@ -133,8 +119,8 @@ describe('useStrategiesStore · 列表加载与实时镜像合并（契约 rest 
     await store.load()
 
     process.applyProcessConfig({
-      // 非策略进程不进入策略列表
-      dzmd_ctp: { category: 'md', args: [] },
+      // 非策略进程（合法非策略配置，不含 category）不进入策略列表
+      dzmd_ctp: nonStrategyConfig(),
       stg_demo: strategyConfig({
         enabled: true,
         args: ['--fast'],

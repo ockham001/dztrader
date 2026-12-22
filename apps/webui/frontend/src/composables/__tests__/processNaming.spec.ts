@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { isStrategyConfig, processCategory } from '../processNaming'
+import { strategyConfig } from '@/test-utils/processConfig'
 
 describe('processCategory', () => {
   it('按进程名前缀/精确名归类（契约总则 §5 命名规则）', () => {
@@ -14,9 +15,9 @@ describe('processCategory', () => {
     // stg_demo 只是策略 ID 示例：没有 config/category 时不是策略
     expect(processCategory('stg_demo')).toBe('unknown')
     expect(processCategory('stg_demo', { display_name: 'demo' })).toBe('unknown')
-    expect(processCategory('stg_demo', { category: 'strategy' })).toBe('strategy')
+    expect(processCategory('stg_demo', strategyConfig())).toBe('strategy')
     // 任意非 stg_ 名的策略 ID 也按 category 判为策略
-    expect(processCategory('alpha', { category: 'strategy' })).toBe('strategy')
+    expect(processCategory('alpha', strategyConfig({ exe: '/data/alpha' }))).toBe('strategy')
   })
 
   it('非策略 config 不改变既有命名归类：网关/内部进程不被误判为策略', () => {
@@ -26,8 +27,10 @@ describe('processCategory', () => {
     expect(processCategory('dztraderd', undefined)).toBe('master')
   })
 
-  it('isStrategyConfig 只认对象上的 category === "strategy"', () => {
-    expect(isStrategyConfig({ category: 'strategy' })).toBe(true)
+  it('isStrategyConfig 只认 category === "strategy" 且策略必填字段形状完整', () => {
+    expect(isStrategyConfig(strategyConfig())).toBe(true)
+    // 仅带 category 的残缺条目不是契约策略条目（不把畸形帧收窄成 StrategyProcessConfig）
+    expect(isStrategyConfig({ category: 'strategy' })).toBe(false)
     expect(isStrategyConfig({ category: 'other' })).toBe(false)
     expect(isStrategyConfig({})).toBe(false)
     expect(isStrategyConfig(null)).toBe(false)

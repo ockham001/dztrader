@@ -7,6 +7,7 @@ import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import * as logsApi from '@/api/logs'
 import type { LogFile, LogStats, LogAggregate, TimelineBucket } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 const mkFile = (i: number): LogFile => ({
   name: `f${i}.log`, logger: 'dztraderd', size: 1, mtime: '', path: `/logs/f${i}.log`,
@@ -239,13 +240,13 @@ describe('useLogsStore', () => {
       const system = useSystemStore()
       system.processName = 'dzweb'
       useProcessStore().applyProcessConfig({
-        dztraderd: {},
-        dzmd_ctp: {},
-        dzmd_ctp_2: {},
-        dztd_ctp: {},
-        dzsysmon: {},
-        dzweb: {},
-        stg_demo: { category: 'strategy' },
+        dztraderd: nonStrategyConfig(),
+        dzmd_ctp: nonStrategyConfig(),
+        dzmd_ctp_2: nonStrategyConfig(),
+        dztd_ctp: nonStrategyConfig(),
+        dzsysmon: nonStrategyConfig(),
+        dzweb: nonStrategyConfig(),
+        stg_demo: strategyConfig(),
       })
       const store = useLogsStore()
       store.applySnapshot({
@@ -299,14 +300,14 @@ describe('useLogsStore', () => {
     })
 
     it('日志页策略推导以 process_config category 为判据：非 stg_ 策略 ID 也识别为「策略」', () => {
-      useProcessStore().applyProcessConfig({ alpha: { category: 'strategy' } })
+      useProcessStore().applyProcessConfig({ alpha: strategyConfig({ exe: '/data/alpha' }) })
       const store = useLogsStore()
       store.applySnapshot({ alpha: { log_config: { level: 'info' } } })
       expect(store.processes[0]).toEqual({ name: 'alpha', type: '策略', level: 'info' })
     })
 
     it('stg_demo 无 category（或仅非策略 config）在日志页为「未知」', () => {
-      useProcessStore().applyProcessConfig({ stg_demo: { display_name: 'demo' } })
+      useProcessStore().applyProcessConfig({ stg_demo: nonStrategyConfig({ display_name: 'demo' }) })
       const store = useLogsStore()
       store.applySnapshot({ stg_demo: { log_config: { level: 'info' } } })
       expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '未知', level: 'info' })
@@ -319,7 +320,7 @@ describe('useLogsStore', () => {
       expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '未知', level: 'info' })
 
       // process_config 晚于日志快照到达：既有列表重算 type，无需刷新/重连
-      useProcessStore().applyProcessConfig({ stg_demo: { category: 'strategy' } })
+      useProcessStore().applyProcessConfig({ stg_demo: strategyConfig() })
       await nextTick()
       expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '策略', level: 'info' })
       // 增量推送只更新 level，不得把类型改坏
@@ -329,9 +330,9 @@ describe('useLogsStore', () => {
 
     it('非策略条目（dzmd_ctp / dztd_ctp / dzsysmon）仍按命名归类且不被误判为策略', () => {
       useProcessStore().applyProcessConfig({
-        dzmd_ctp: { display_name: 'CTP 行情' },
-        dztd_ctp: {},
-        dzsysmon: {},
+        dzmd_ctp: nonStrategyConfig({ display_name: 'CTP 行情' }),
+        dztd_ctp: nonStrategyConfig(),
+        dzsysmon: nonStrategyConfig(),
       })
       const store = useLogsStore()
       store.applySnapshot({

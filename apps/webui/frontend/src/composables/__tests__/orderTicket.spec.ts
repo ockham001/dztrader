@@ -24,6 +24,7 @@ import {
 import { ACCOUNT_ID_MAX_BYTES } from '../byteLength'
 import type { OrderTicketDraft } from '../orderTicket'
 import type { TdOrderRow, TdPositionRow } from '@/types/api'
+import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 // 下单板纯函数层（#554）：预填四条规则、字段校验、账户可用性、动作摘要、候选/交易所推断、
 // 提交/回报文案。全部断言**输入 → 输出**，不碰组件与网络。
@@ -402,13 +403,13 @@ describe('orderTicketStrategyCandidates（运行中策略候选）', () => {
         dzmd_ctp: { name: 'dzmd_ctp', state: 'Running' },
       },
       {
-        stg_demo: { category: 'strategy' },
-        stg_alpha: { category: 'strategy' },
-        stg_stopped: { category: 'strategy' },
-        alpha: { category: 'strategy' },
-        dztraderd: {},
-        dztd_ctp: { display_name: 'CTP 交易接口' },
-        dzmd_ctp: {},
+        stg_demo: strategyConfig(),
+        stg_alpha: strategyConfig(),
+        stg_stopped: strategyConfig(),
+        alpha: strategyConfig(),
+        dztraderd: nonStrategyConfig(),
+        dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }),
+        dzmd_ctp: nonStrategyConfig(),
       },
     )
     expect(candidates).toEqual(['alpha', 'stg_alpha', 'stg_demo'])
@@ -422,7 +423,9 @@ describe('orderTicketStrategyCandidates（运行中策略候选）', () => {
         other: { name: 'other', state: 'Running' },
       },
       {
-        stg_demo: { display_name: 'demo' },
+        // 合法非策略配置（不含 category）不入选
+        stg_demo: nonStrategyConfig({ display_name: 'demo' }),
+        // 刻意构造非契约 category 值，验证防御性过滤
         other: { category: 'other' },
       },
     )

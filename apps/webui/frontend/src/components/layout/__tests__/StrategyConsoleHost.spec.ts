@@ -20,6 +20,7 @@ import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
+import { strategyConfig } from '@/test-utils/processConfig'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
 import type { WsConnectionState } from '@/composables/wsClient'
 
@@ -317,7 +318,7 @@ describe('StrategyConsoleHost · 输入随策略状态（#1013，契约 rest §2
     vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
     const processStore = useProcessStore()
     processStore.configs = {
-      stg_alpha: { category: 'strategy', name: 'stg_alpha', enabled: true },
+      stg_alpha: strategyConfig({ exe: '/data/stg_alpha', enabled: true }),
     }
     processStore.configsInitialized = true
     processStore.statuses = {

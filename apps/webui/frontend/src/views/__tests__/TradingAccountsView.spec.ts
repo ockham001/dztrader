@@ -8,6 +8,7 @@ import { useToastStore } from '@/stores/toast'
 import { tdApi } from '@/api/td'
 import { tdGatewaysApi } from '@/api/tdGateways'
 import type { ProcessState } from '@/types/api'
+import { nonStrategyConfig } from '@/test-utils/processConfig'
 import TradingAccountsView from '../TradingAccountsView.vue'
 
 vi.mock('@/api/td', () => ({
@@ -77,7 +78,7 @@ function registerGateway(
   const process = useProcessStore()
   process.applyProcessConfig({
     ...process.configs,
-    [name]: { exe: `${name}.exe`, display_name: options.displayName ?? name },
+    [name]: nonStrategyConfig({ display_name: options.displayName ?? name }),
   })
   process.applyProcessStatus({
     name,
