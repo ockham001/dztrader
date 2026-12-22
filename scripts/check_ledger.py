@@ -9,7 +9,8 @@
    是历史主力，但 #731 / #763 / #786 用的是 `spec: ...`——只认前者会让最近三波的母票
    静默漏点名（#786 就是 #793 收尾交接人工发现的，2026-12-12 retro 取证）。
 2. **悬空承诺**：活跃文档里出现「后续票 / 待实现 / 由 #N 提供 …」类承诺，但该 issue 已关闭
-   ——文档仍在承诺一件已关票的事。
+   ——文档仍在承诺一件已关票的事。收尾期（`--issue <n> --closing`）在关单**前**就预检
+   指向本票的同类承诺语气（#1054），见下。
 3. **needs-triage 超期**：open 且带 `needs-triage`、创建超过 `--days` 天（默认 3，warning 级）。
 4. **ready-for-agent 缺拍板记录**：open 且带 `ready-for-agent` 的票正文没有 `## 拍板记录`
    段、或该段为空（warning 级；`--strict` 升 error）。口径见
@@ -27,6 +28,11 @@
   --issue <n>       只检查这一张票：R4 拍板记录三态 + R6 未勾 AC 计数，判据与全仓模式
                     完全相同（同一组纯函数），但不做标签/状态过滤——它就是「这张票自己的
                     台账」。`--strict` 下有 R4/R6 问题时退出 1。
+  --closing         与 --issue 连用：收尾期悬空承诺预检（#1054）。复用 `PROMISE_RES` 扫
+                    活跃文档，命中「承诺语气 + 本票 #n」即报 error（文件:行号与原文），
+                    提示提交前改为「已交付 / 现状描述」。closeout 第 1 步调用；不加该
+                    开关时 `--issue <n>` 行为不变（开工检查仍只做 R4/R6，docs 允许写
+                    「后续票 #n」）。
   --authorization   与 --issue 连用：把 `## 拍板记录` 里的合并授权解析成 `auto` / `manual`
                     打到 stdout，供 closeout 决定是否 arm auto-merge。缺失/无法识别时
                     打印补救文案并退出 1。识别口径：显式 `合并授权：auto|manual`，或
@@ -42,6 +48,7 @@
   python3 scripts/check_ledger.py --days 7     # needs-triage 超期阈值
   python3 scripts/check_ledger.py --ac-window-days 14   # R6 关闭票回溯窗口
   python3 scripts/check_ledger.py --issue 617 --strict  # 票级台账（R4/R6）
+  python3 scripts/check_ledger.py --issue 617 --closing --strict  # 收尾期悬空承诺预检
   python3 scripts/check_ledger.py --issue 617 --authorization   # 输出 auto / manual
   python3 scripts/check_ledger.py --validate-body .cache/body.md  # 开票前正文校验
   python3 scripts/check_ledger.py --selftest   # 只跑纯函数自测（不联网）
@@ -95,6 +102,22 @@ SELFTEST_NO_MATCH = [
     "由 #123 落地（已完成）",
     "#103 关闭为 not planned",
     "历史实现 #103 已完成",
+]
+
+# #1054 收尾期悬空承诺预检：命中「承诺语气 + 本票号」才报错——与全仓模式共用 PROMISE_RES。
+# 命中行取自 #1013 关单后实际报红的那一行（docs/components/dztraderd.md:124）；现状描述
+# 不含「后续票 / 待 / 由 #N 提供」类承诺语气，不得误报。
+SELFTEST_CLOSING_HITS = [
+    ("**后续票范围**：控制台输入与回显已由 #1013 落地、dzweb 侧 WS 实时输出订阅已由 #1012 落地",
+     1013),
+    ("后续票 #103 提供映射", 103),
+    ("由 issue #103 提供", 103),
+    ("待 #103 落地", 103),
+]
+SELFTEST_CLOSING_MISSES = [
+    ("控制台输入与回显已由 #1013 落地（现状描述）", 1013),
+    ("由 #123 落地（已完成）", 123),
+    ("后续票 #103 提供映射", 1013),  # 承诺指向别的票，不是本票
 ]
 
 # spec 母票标题判据（2026-12-12 retro #786）：`[spec]` 是历史主力，`spec:` / `spec：`
@@ -344,6 +367,15 @@ def promise_refs(line: str) -> set[int]:
     return refs
 
 
+def closing_promise_lines(number: int, lines: list[str]) -> list[tuple[int, str]]:
+    """纯函数（不联网）：返回 lines 里「承诺语气 + #number」的 (行号, 原文)。"""
+    return [
+        (lineno, line.strip())
+        for lineno, line in enumerate(lines, 1)
+        if number in promise_refs(line)
+    ]
+
+
 def decision_ledger_state(body: str) -> str:
     """R4 判定（纯函数，不联网）：返回 'ok' / 'missing' / 'empty'。
 
@@ -576,6 +608,14 @@ def selftest() -> None:
         if actual != expected:
             raise SystemExit(
                 f"selftest failed: expected spec-mother={expected} for {title!r}, got {actual}")
+    for line, number in SELFTEST_CLOSING_HITS:
+        if not closing_promise_lines(number, [line]):
+            raise SystemExit(
+                f"selftest failed: expected closing promise hit for #{number}: {line}")
+    for line, number in SELFTEST_CLOSING_MISSES:
+        if closing_promise_lines(number, [line]):
+            raise SystemExit(
+                f"selftest failed: unexpected closing promise hit for #{number}: {line}")
     print(f"selftest OK: {len(SELFTEST_MATCH)} match / {len(SELFTEST_NO_MATCH)} non-match cases")
     print(f"selftest OK: spec 母票标题 {len(SELFTEST_SPEC_TITLES)} 用例"
           f"（`[spec]` / `spec:` / `spec：` / 排除 `[spec-NN]`）")
@@ -587,6 +627,8 @@ def selftest() -> None:
           f"（auto / manual / missing / unrecognized）")
     print(f"selftest OK: 开票正文校验 {len(SELFTEST_BODY_OK)} 通过 / "
           f"{len(SELFTEST_BODY_BAD)} 拒绝用例")
+    print(f"selftest OK: 收尾悬空承诺 {len(SELFTEST_CLOSING_HITS)} 命中 / "
+          f"{len(SELFTEST_CLOSING_MISSES)} 不命中用例")
 
 
 def dangling_promises() -> list[tuple[str, int, int, str]]:
@@ -604,6 +646,27 @@ def dangling_promises() -> list[tuple[str, int, int, str]]:
     return findings
 
 
+def closing_promise_findings(
+    number: int, paths: list[str] | None = None
+) -> list[tuple[str, int, str]]:
+    """收尾期悬空承诺预检（#1054）：活跃文档里仍以承诺语气指向本票 #number 的行。
+
+    与全仓模式的 dangling_promises() 共用 PROMISE_RES / promise_refs()，区别只在查询对象：
+    全仓模式查「被引用的票是否已关闭」，收尾模式查「是否仍指向本票」——收尾时本票还是
+    OPEN，gh 状态判不出来，只能按票号匹配。纯本地读取、不联网；paths 缺省走 doc_files()
+    （已跟踪 + 未跟踪的非 ignore `.md`，含尚未提交的新文档）。
+    """
+    findings: list[tuple[str, int, str]] = []
+    for rel in (doc_files() if paths is None else paths):
+        try:
+            lines = Path(rel).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for lineno, line in closing_promise_lines(number, lines):
+            findings.append((rel, lineno, line))
+    return findings
+
+
 LEDGER_STATE_TEXT = {
     "ok": "ok",
     "missing": "无「## 拍板记录」段",
@@ -611,12 +674,16 @@ LEDGER_STATE_TEXT = {
 }
 
 
-def single_issue_report(number: int, strict: bool, authorization_only: bool) -> int:
+def single_issue_report(
+    number: int, strict: bool, authorization_only: bool, closing: bool = False
+) -> int:
     """票级台账（#617）：R4 三态 + R6 未勾 AC 计数，判据与全仓模式共用同一组纯函数。
 
     单票模式**只判 R4 / R6**（与全仓模式的筛选差别不改变判据本身）；合并授权由
     `--authorization` 单独输出，供 closeout 决定 arm 与否——两个面分开，是因为
     「台账是否完整」与「授权是什么」在 closeout 里是两个步骤。
+    `closing=True`（--closing，收尾期，#1054）追加悬空承诺预检：只改收尾这一步的判定，
+    不加开关时行为与开工检查完全一致（docs 可以写「后续票 #n」）。
     """
     issue = fetch_issue(number)
     body = issue.get("body") or ""
@@ -634,7 +701,11 @@ def single_issue_report(number: int, strict: bool, authorization_only: bool) -> 
     print(f"== 票级台账 #{number}：{issue.get('title', '')}（{issue.get('state', '')}）==")
     print(f"R4 拍板记录: {LEDGER_STATE_TEXT[ledger]}")
     print(f"R6 未勾 AC: {unticked}")
-    if ledger == "ok" and unticked == 0:
+    closing_hits: list[tuple[str, int, str]] = []
+    if closing:
+        closing_hits = closing_promise_findings(number)
+        print(f"收尾期悬空承诺（指向 #{number}）: {len(closing_hits)}")
+    if ledger == "ok" and unticked == 0 and not closing_hits:
         print("== 结果：PASS ==")
         return 0
     print("\n== 结果：FAIL（closeout 会在这里拒绝，不 push / 不建 PR）==")
@@ -644,6 +715,12 @@ def single_issue_report(number: int, strict: bool, authorization_only: bool) -> 
     if unticked:
         print("提示：关闭票前逐条勾选 AC（`- [x]`）；确实需人工/真机验证的项标 `- [ ] ⏳`，"
               "R6 会跳过它（ticket-closeout §6）")
+    if closing_hits:
+        print(f"error: 悬空承诺——活跃文档仍以承诺语气指向即将关闭的 #{number}"
+              f"（{len(closing_hits)} 处）；提交前改为「已交付 / 现状描述」：")
+        for rel, lineno, line in closing_hits:
+            print(f"  - {rel}:{lineno}：{line}")
+        print("提示：全仓模式会在关闭后把这类句子判成悬空承诺；收尾前先改文档再提交。")
     if strict:
         return 1
     return 0
@@ -673,6 +750,9 @@ def main() -> int:
                         help="R6 只检查最近 N 天内关闭的票（默认 7；0 = 只查今天）")
     parser.add_argument("--issue", type=int, metavar="N",
                         help="只检查这一张票（R4/R6，判据与全仓模式一致；#617）")
+    parser.add_argument("--closing", action="store_true",
+                        help="与 --issue 连用：收尾期悬空承诺预检，命中指向本票的承诺语气即报"
+                             " error（#1054）")
     parser.add_argument("--authorization", action="store_true",
                         help="与 --issue 连用：输出该票的合并授权 auto / manual（closeout 用）")
     parser.add_argument("--validate-body", metavar="FILE",
@@ -690,10 +770,12 @@ def main() -> int:
 
     if args.authorization and args.issue is None:
         parser.error("--authorization requires --issue <n>")
+    if args.closing and args.issue is None:
+        parser.error("--closing requires --issue <n>")
 
     if args.issue is not None:
         chdir_repo_root()
-        return single_issue_report(args.issue, args.strict, args.authorization)
+        return single_issue_report(args.issue, args.strict, args.authorization, args.closing)
 
     chdir_repo_root()
     owner, name = repo_owner_name()

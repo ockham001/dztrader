@@ -7,8 +7,10 @@
 # `gh pr merge --auto`；9 次裸 `gh pr create`；review marker 手工写、冻结时机不一致。
 #
 # 串行步骤（任一步失败立即中止，后续不执行；失败项给补救文案）：
-#   [1/6] 票级台账：python3 scripts/check_ledger.py --issue <n> --strict
-#         （R4 拍板记录三态 + R6 未勾 AC；判据与全仓台账同一组纯函数）
+#   [1/6] 票级台账：python3 scripts/check_ledger.py --issue <n> --strict --closing
+#         （R4 拍板记录三态 + R6 未勾 AC + 收尾期悬空承诺预检（#1054）：活跃文档仍以
+#          承诺语气指向本票即拒绝——与全仓台账共用 PROMISE_RES；不加 --closing 的
+#          `--issue <n>` 开工检查不变）
 #   [2/6] 合并授权：python3 scripts/check_ledger.py --issue <n> --authorization
 #         → auto / manual。无法识别即拒绝（补救：写 `- **合并授权**：auto|manual`）
 #   [3/6] 前置：当前分支必须匹配 `<type>/issue-<n>-<slug>`；工作区必须干净（--dry-run 只提示）；
@@ -648,6 +650,31 @@ FAKE_GIT
     _se_case "缺 --pr-body-file 且无 PR → 参数错误且不 push" 2 0 0 0 999
     _se_case "--help → 0" 0 0 0 0 --help
 
+    # ---- 收尾期悬空承诺预检（#1054）：指向本票的承诺语气 → 拒绝；现状描述不误报 ----
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER=""
+    _se_write_markers
+    mkdir -p "$repo/docs/components"
+    printf '%s\n' '控制台输入与回显已由 #999 落地（现状描述）' \
+        >"$repo/docs/components/selftest-closing.md"
+    _se_case "收尾期悬空承诺：现状描述不误报（--dry-run）" 0 0 0 0 --dry-run "${PR_ARGS[@]}"
+    printf '%s\n' '**后续票范围**：控制台输入与回显已由 #999 落地' \
+        >"$repo/docs/components/selftest-closing.md"
+    _se_case "收尾期悬空承诺指向本票 → 不 push 不 merge" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q "selftest-closing.md:1" "$tmp/out" && grep -q "已由 #999 落地" "$tmp/out"; then
+        echo "selftest ok [悬空承诺拒绝输出文件:行号与原文]"
+    else
+        echo "selftest FAIL [悬空承诺拒绝必须输出文件:行号与原文]: $(tail -10 "$tmp/out")" >&2
+        fails=$((fails + 1))
+    fi
+    if grep -q "已交付 / 现状描述" "$tmp/err"; then
+        echo "selftest ok [悬空承诺拒绝带「已交付 / 现状描述」补救文案]"
+    else
+        echo "selftest FAIL [悬空承诺拒绝必须带补救文案]: $(tail -10 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    rm -rf "$repo/docs"
+
     [ "$fails" -eq 0 ] || {
         echo "selftest FAILED: $fails case(s)" >&2
         return 1
@@ -808,12 +835,13 @@ trap cleanup EXIT
 echo "closeout: issue=#$ISSUE branch=$BRANCH head=${HEAD_SHA:0:12} dry-run=$DRY_RUN"
 
 # ---------------------------------------------------------------------------
-# [1/6] 票级台账（R4 + R6）——失败不进入后序步骤
+# [1/6] 票级台账（R4 + R6 + 收尾期悬空承诺预检）——失败不进入后序步骤
 # ---------------------------------------------------------------------------
-echo "[1/6] 票级台账（R4 拍板记录 / R6 AC 勾选）"
-if ! "$PY" "$LEDGER_CHECK" --issue "$ISSUE" --strict; then
+echo "[1/6] 票级台账（R4 拍板记录 / R6 AC 勾选 / 收尾期悬空承诺预检）"
+if ! "$PY" "$LEDGER_CHECK" --issue "$ISSUE" --strict --closing; then
     refuse "step 1/6 (ledger)" \
         "补「## 拍板记录」（含 - **合并授权**：auto|manual）与勾选 AC 后重跑。" \
+        "若报告悬空承诺：提交前把指向 #$ISSUE 的「后续票 / 待实现 / 由 #N 提供 …」改为「已交付 / 现状描述」后重跑。" \
         "R4 口径见 docs/agents/triage-labels.md「拍板闭环」；R6 见 ticket-closeout §6。" \
         "nothing was pushed, no PR was created"
 fi

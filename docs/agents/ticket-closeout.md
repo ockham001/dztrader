@@ -139,7 +139,7 @@
 
 `closeout.sh` 串行做（任一步失败立即中止、非 0 退出，后续不执行）：
 
-1. **票级台账** `check_ledger.py --issue <n> --strict`（R4 拍板记录三态 / R6 未勾 AC）——失败打印补救文案，**不 push、不建 PR**；
+1. **票级台账** `check_ledger.py --issue <n> --strict --closing`（R4 拍板记录三态 / R6 未勾 AC / 收尾期悬空承诺预检 #1054：活跃文档里仍以承诺语气指向本票 #n 的行，如「后续票……已由 #n 落地」——失败打印补救文案并提示提交前改为「已交付 / 现状描述」，**不 push、不建 PR**；不加 `--closing` 的 `--issue <n>` 开工检查不变，仍只做 R4/R6）；
 2. **合并授权** `check_ledger.py --issue <n> --authorization` → `auto` / `manual`（缺或无法识别即拒绝，补救见 §开工前置）；
 3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净、**PR 标题/正文守卫先跑**（前缀 / 长度按 squash 形态折算后 ≤72、见 §6 / 无 closing keyword；复用已有 PR 时按 gh 上的实际标题同样校验；失败**不 push**）、查已有 PR（可重入）；
 4. **验证标记**：`--review-axes` 在最终 HEAD 写两个轴的 marker；不给该参数则要求双轴标记已在 HEAD（§1 第 15 条）；
@@ -252,7 +252,7 @@ Refs: <contract/component/docs 路径>
 
 ### 关闭前勾选验收标准（R6）
 
-**收尾（push）前**（也是 `gh issue close` 之前），回正文把已确认达成的 AC 逐条勾成 `- [x]`。**这条现在是机器前置**（#617）：`closeout.sh` 第 1 步跑 `check_ledger.py --issue <n> --strict`，正文仍有未勾 AC 时**直接拒绝（exit 1）、不 push 不建 PR**——所以勾 AC 发生在收尾（push 前），不是关票前才补。若某项 AC 的证据只能合并后取得（CI main run / PR MERGED 状态），收尾时保持 `- [ ] ⏳`，合并后只补勾这类 CI/合并证据项（[orchestration.md](orchestration.md) §3 step 7–8）；其余有证据项在 closeout 前一次性勾完。
+**收尾（push）前**（也是 `gh issue close` 之前），回正文把已确认达成的 AC 逐条勾成 `- [x]`。**这条现在是机器前置**（#617）：`closeout.sh` 第 1 步跑 `check_ledger.py --issue <n> --strict --closing`，正文仍有未勾 AC 时**直接拒绝（exit 1）、不 push 不建 PR**——所以勾 AC 发生在收尾（push 前），不是关票前才补。同一步的 `--closing` 收尾期悬空承诺预检（#1054）还会扫活跃文档：仍以承诺语气（`后续票 / 待实现 / 由 #N 提供 …`）指向本票 #n 的行同样直接拒绝，并给出 `文件:行号` 与原文，提交前改为「已交付 / 现状描述」。若某项 AC 的证据只能合并后取得（CI main run / PR MERGED 状态），收尾时保持 `- [ ] ⏳`，合并后只补勾这类 CI/合并证据项（[orchestration.md](orchestration.md) §3 step 7–8）；其余有证据项在 closeout 前一次性勾完。
 
 关闭评论证明的是「交付 / 验证 / 审查做过」，但**正文的复选框是 spec 收口审计时判断
 「每条验收标准是否确认达成」的唯一机器可读信号**。评论写得再详细，24 条 `- [ ]` 挂在那里，
