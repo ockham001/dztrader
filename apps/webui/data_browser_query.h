@@ -16,10 +16,15 @@
  *   的唯一实现（§2.9 与 §2.11 共用，不允许第三份）。
  *
  * 本票（#699）实现契约 §2.11.3 的**完整参数面**：`offset` / `limit` 之外增加
- * `sort` / `dir`（服务端排序）与 `filters`（文本 6 运算符 / 数值 7 运算符，多列 AND）。
+ * `sort` / `dir`（服务端排序）与 `filters`（文本 6 运算符 / 数值 7 运算符 /
+ * 日期列 ge / le / between，多列 AND）。
  * `parse` 只做**语法**校验（返回 `nullopt` = 400 `{"error":"bad request"}`）；依赖 schema
- * 的**语义**校验（列名 / 运算符与列类型 / value 类型）在 `execute` 里回
+ * 的**语义**校验（列名 / 运算符与列类型或日期格式 / value 类型）在 `execute` 里回
  * `DataBrowserQueryStatus::BadRequest`（同一 400 正文，无 code）。
+ * 日期列（注册表 `format` 声明）只接受 ge / le / between；value 为合法日历日 `YYYY-MM-DD`，
+ * between 为 `[low, high]` 两元素字符串数组（闭区间且 low ≤ high）；date 按文本字典序比较，
+ * datetime 按 UTC 日界展开（ge / low → `T00:00:00Z`、le / high → `T23:59:59Z`），带任一边界时
+ * 排除该列的 NA 哨兵。语义校验在打开行情库之前完成（400 优先于降级）。
  * 默认排序 = `business_key_columns()` 声明序升序（分页稳定、无重复无遗漏）。
  *
  * SQL 的表名 / 列名只取自注册表与 `dbschema` 声明（白名单），标识符一律双引号；表名不来自
@@ -45,7 +50,8 @@ namespace dztrader::webui {
 inline constexpr int kDataBrowserDefaultLimit = 200;
 inline constexpr int kDataBrowserMaxLimit = 1000;
 
-/// 过滤运算符（契约 rest §2.11.3 的全部 11 个 token；按列类型裁剪在 `execute` 做）。
+/// 过滤运算符（契约 rest §2.11.3 的全部 11 个 token；普通列按列类型、日期列按列 `format`
+/// 裁剪在 `execute` 做）。
 enum class DataBrowserFilterOp : std::uint8_t {
     Contains,  ///< text：LIKE `%value%`
     Eq,        ///< text：LIKE `value`；integer / real：`=`
@@ -54,10 +60,10 @@ enum class DataBrowserFilterOp : std::uint8_t {
     Ends,      ///< text：LIKE `%value`
     IsNull,    ///< text：`IS NULL`（不带 value）
     Gt,        ///< integer / real：`>`
-    Ge,        ///< integer / real：`>=`
+    Ge,        ///< integer / real：`>=`；date / datetime：按日界展开的 `>=`
     Lt,        ///< integer / real：`<`
-    Le,        ///< integer / real：`<=`
-    Between,   ///< integer / real：`BETWEEN value[0] AND value[1]`（闭区间，low ≤ high）
+    Le,        ///< integer / real：`<=`；date / datetime：按日界展开的 `<=`
+    Between,   ///< integer / real / 日期列：`BETWEEN value[0] AND value[1]`（闭区间，low ≤ high）
 };
 
 /// 一条过滤条件（契约 rest §2.11.3：`{"column": 列名, "op": 运算符, "value": 值}`）。

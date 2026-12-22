@@ -1458,3 +1458,437 @@ describe('DataView（#852 导入结果常驻行）', () => {
     wrapper.unmount()
   })
 })
+
+// ===== #1074：日期列起止范围筛选（契约 rest §2.11.3 / §2.11.2 / §4）=====
+// 日期列识别只看列元数据 format：alpha_code 的列名不带日期语义却声明 format:'date'，
+// list_date 的列名带日期语义却没有 format——两者都必须按元数据而非列名处理。
+const DATE_LEDGER: DataBrowserTable = {
+  name: 'date_ledger',
+  label: '日期样本',
+  deletable: true,
+  columns: [
+    { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
+    { name: 'alpha_code', type: 'text', primary_key: false, not_null: true, format: 'date' },
+    { name: 'beta_stamp', type: 'text', primary_key: false, not_null: true, format: 'datetime' },
+    { name: 'list_date', type: 'text', primary_key: false, not_null: true },
+    { name: 'contract_size', type: 'real', primary_key: false, not_null: true },
+  ],
+}
+
+/** 日期样本表行查询 mock：默认 200 行（深位置滚动 / 选择用例需要） */
+function stubDateRows(total = 200): void {
+  vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ offset = 0, limit = PAGE_SIZE }) => ({
+    available: true,
+    total,
+    items: Array.from(
+      { length: Math.max(0, Math.min(limit, total - offset)) },
+      (_, i) => ({
+        instrument_id: `row-${offset + i}`,
+        alpha_code: '2026-01-01',
+        beta_stamp: '2026-01-01T00:00:00Z',
+        list_date: '2026-01-01',
+        contract_size: offset + i,
+      }),
+    ),
+  }))
+}
+
+describe('DataView（#1074 日期列起止范围筛选）', () => {
+  /** format:'date' 列（列名 alpha_code 不含日期语义）的起始 / 结束输入框 */
+  const DATE_START = '[data-test="data-filter-date-start-alpha_code"]'
+  const DATE_END = '[data-test="data-filter-date-end-alpha_code"]'
+  /** format:'datetime' 列（beta_stamp）的起始 / 结束输入框 */
+  const DATETIME_START = '[data-test="data-filter-date-start-beta_stamp"]'
+  const DATETIME_END = '[data-test="data-filter-date-end-beta_stamp"]'
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [DATE_LEDGER] })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubDateRows()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('按 format 渲染：日期列无运算符下拉，只有起始/结束两输入；无 format 的列保持下拉 + 单值', async () => {
+    const wrapper = await mountLoadedView()
+
+    // 无 format 的列（即使列名叫 list_date）保持原有运算符下拉 + 单值输入
+    expect(wrapper.find('[data-test="data-filter-op-list_date"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-filter-input-list_date"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-filter-op-contract_size"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-filter-input-contract_size"]').exists()).toBe(true)
+
+    // format:'date' 的列：无下拉、无单值输入，只有起始/结束两框
+    expect(wrapper.find('[data-test="data-filter-op-alpha_code"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-filter-input-alpha_code"]').exists()).toBe(false)
+    const start = wrapper.find(DATE_START)
+    const end = wrapper.find(DATE_END)
+    expect(start.exists()).toBe(true)
+    expect(end.exists()).toBe(true)
+    expect(start.attributes('placeholder')).toBe('YYYY-MM-DD')
+    expect(end.attributes('placeholder')).toBe('YYYY-MM-DD')
+    expect(start.attributes('aria-label')).toContain('alpha_code')
+    expect(start.attributes('aria-label')).toContain('起始')
+    expect(end.attributes('aria-label')).toContain('alpha_code')
+    expect(end.attributes('aria-label')).toContain('结束')
+
+    // format:'datetime' 的列同样只有两输入框
+    expect(wrapper.find('[data-test="data-filter-op-beta_stamp"]').exists()).toBe(false)
+    expect(wrapper.find(DATETIME_START).exists()).toBe(true)
+    expect(wrapper.find(DATETIME_END).exists()).toBe(true)
+
+    // 两框在同一列向容器内，起始在结束之前（上下两行，不是横向）
+    const datesContainer = start.element.closest('.data-view__filter-dates')
+    expect(datesContainer).not.toBeNull()
+    expect(end.element.closest('.data-view__filter-dates')).toBe(datesContainer)
+    expect(datesContainer!.contains(start.element)).toBe(true)
+    expect(datesContainer!.contains(end.element)).toBe(true)
+    const orderedInputs = wrapper
+      .findAll('.data-view__filter-dates input')
+      .map(input => input.attributes('data-test'))
+    expect(orderedInputs.indexOf('data-filter-date-start-alpha_code'))
+      .toBeLessThan(orderedInputs.indexOf('data-filter-date-end-alpha_code'))
+    wrapper.unmount()
+  })
+
+  it('状态映射 + 防抖 300ms：空/空不发日期条件、单起始 ge、两端 between、单结束 le（均 offset 0）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    vi.useFakeTimers()
+    const start = wrapper.find(DATE_START)
+    const end = wrapper.find(DATE_END)
+
+    // 只填起始：停顿未满 300ms 不发请求
+    await start.setValue('2026-01-01')
+    await vi.advanceTimersByTimeAsync(299)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'ge', value: '2026-01-01' }],
+    })
+
+    // 两端都填：between 闭区间（字符串数组，值原样 YYYY-MM-DD）
+    await end.setValue('2026-01-31')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'between', value: ['2026-01-01', '2026-01-31'] }],
+    })
+
+    // 清掉起始、只留结束：le
+    await start.setValue('')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(4)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'le', value: '2026-01-31' }],
+    })
+
+    // 两端都空：无日期条件（filters 不发）
+    await end.setValue('')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(5)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(useDataBrowserStore().filters).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('日期框回车立即提交（不等防抖 300ms，且不再补发一次）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    const start = wrapper.find(DATE_START)
+    await start.setValue('2026-02-01')
+    await start.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'ge', value: '2026-02-01' }],
+    })
+
+    // 回车已清掉该列防抖计时器：300ms 后不得再补一次
+    await vi.advanceTimersByTimeAsync(400)
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('起始 > 结束 / 非法日历日 / 坏格式：前端阻止提交，不发请求并保留上一次已提交过滤', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const store = useDataBrowserStore()
+    vi.useFakeTimers()
+    const start = wrapper.find(DATE_START)
+    const end = wrapper.find(DATE_END)
+
+    await start.setValue('2026-01-10')
+    await start.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(store.filters).toEqual([{ column: 'alpha_code', op: 'ge', value: '2026-01-10' }])
+
+    // 起始（2026-01-10）> 结束（2026-01-05）：阻止提交
+    await end.setValue('2026-01-05')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    // 非法日历日 2026-02-30：阻止提交
+    await end.setValue('2026-02-30')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    // 坏格式 2026/01/05：阻止提交
+    await end.setValue('2026/01/05')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    // 不完整格式 2026-1-5：阻止提交
+    await end.setValue('2026-1-5')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    // 上一次已提交的过滤保留在 store（不是「未提交却清掉旧条件」）
+    expect(store.filters).toEqual([{ column: 'alpha_code', op: 'ge', value: '2026-01-10' }])
+
+    // 改成合法结束且 ≥ 起始：between 生效
+    await end.setValue('2026-01-20')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'between', value: ['2026-01-10', '2026-01-20'] }],
+    })
+    wrapper.unmount()
+  })
+
+  it('datetime 列显示 UTC 提示（可见 hint + placeholder + aria），发送原样 YYYY-MM-DD 不做时区换算', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    const hint = wrapper.find('[data-test="data-filter-date-hint-beta_stamp"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('UTC')
+    expect(hint.text()).toContain('日界')
+
+    const dtStart = wrapper.find(DATETIME_START)
+    const dtEnd = wrapper.find(DATETIME_END)
+    expect(dtStart.exists()).toBe(true)
+    expect(dtEnd.exists()).toBe(true)
+    expect(dtStart.attributes('placeholder')).toContain('UTC')
+    expect(dtEnd.attributes('placeholder')).toContain('UTC')
+    expect(dtStart.attributes('aria-label')).toContain('UTC')
+    expect(dtEnd.attributes('aria-label')).toContain('UTC')
+
+    // date 列没有 UTC 提示（只有 datetime 需要按 UTC 日界解释）
+    expect(wrapper.find('[data-test="data-filter-date-hint-alpha_code"]').exists()).toBe(false)
+    expect(wrapper.find(DATE_START).attributes('placeholder')).toBe('YYYY-MM-DD')
+
+    await dtStart.setValue('2026-03-08')
+    await dtStart.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'beta_stamp', op: 'ge', value: '2026-03-08' }],
+    })
+
+    await dtEnd.setValue('2026-03-09')
+    await dtEnd.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'beta_stamp', op: 'between', value: ['2026-03-08', '2026-03-09'] }],
+    })
+    wrapper.unmount()
+  })
+
+  it('视图重挂载：store.filters 的 between / le / ge 分别回填到起始/结束输入框（不丢值）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const store = useDataBrowserStore()
+    vi.useFakeTimers()
+
+    await wrapper.find(DATE_START).setValue('2026-01-01')
+    await wrapper.find(DATE_END).setValue('2026-01-31')
+    await wrapper.find(DATE_END).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(store.filters).toEqual([
+      { column: 'alpha_code', op: 'between', value: ['2026-01-01', '2026-01-31'] },
+    ])
+    wrapper.unmount()
+
+    // between 回填
+    const betweenView = await mountLoadedView()
+    expect((betweenView.find(DATE_START).element as HTMLInputElement).value).toBe('2026-01-01')
+    expect((betweenView.find(DATE_END).element as HTMLInputElement).value).toBe('2026-01-31')
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'between', value: ['2026-01-01', '2026-01-31'] }],
+    })
+
+    // 清掉起始 → 只剩结束 = le；重挂载后结束值回填在结束框（不是起始框）
+    await betweenView.find(DATE_START).setValue('')
+    await betweenView.find(DATE_START).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(store.filters).toEqual([{ column: 'alpha_code', op: 'le', value: '2026-01-31' }])
+    betweenView.unmount()
+
+    const leView = await mountLoadedView()
+    expect((leView.find(DATE_START).element as HTMLInputElement).value).toBe('')
+    expect((leView.find(DATE_END).element as HTMLInputElement).value).toBe('2026-01-31')
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'le', value: '2026-01-31' }],
+    })
+
+    // 清掉结束 → 只剩起始 = ge；重挂载后起始值回填在起始框
+    await leView.find(DATE_END).setValue('')
+    await leView.find(DATE_END).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    await leView.find(DATE_START).setValue('2026-05-05')
+    await leView.find(DATE_START).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(store.filters).toEqual([{ column: 'alpha_code', op: 'ge', value: '2026-05-05' }])
+    leView.unmount()
+
+    const geView = await mountLoadedView()
+    expect((geView.find(DATE_START).element as HTMLInputElement).value).toBe('2026-05-05')
+    expect((geView.find(DATE_END).element as HTMLInputElement).value).toBe('')
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'ge', value: '2026-05-05' }],
+    })
+    geView.unmount()
+  })
+
+  it('日期过滤/排序变化重置第一页并清空选择（offset 0 + 已选 0 行 + 视口回顶）', async () => {
+    loginAs('admin')
+    // 总量 > 单页 200 才能滚到第 20 行触发深位置请求（首屏只加载 0–199）
+    stubDateRows(1000)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 深位置滚动（150ms 后加载第 20 行起的一段）并选中第 20 行
+    ;(scroller.element as HTMLElement).scrollTop = 20 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 20,
+      limit: PAGE_SIZE,
+    })
+    await toggleRow(wrapper, 20)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+
+    // 日期过滤 → offset 0、清空选择、视口回顶
+    await wrapper.find(DATE_START).setValue('2026-01-01')
+    await wrapper.find(DATE_START).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'ge', value: '2026-01-01' }],
+    })
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    expect((scroller.element as HTMLElement).scrollTop).toBe(0)
+
+    // 选择一行后点击日期列头排序：保留日期过滤、offset 0、清空选择
+    await toggleRow(wrapper, 0)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+    await wrapper.find('[data-test="data-sort-alpha_code"]').trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'alpha_code',
+      dir: 'asc',
+      filters: [{ column: 'alpha_code', op: 'ge', value: '2026-01-01' }],
+    })
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    wrapper.unmount()
+  })
+
+  it('一键清空过滤：日期两框一起清空，请求不再带 filters', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    await wrapper.find(DATE_START).setValue('2026-01-01')
+    await wrapper.find(DATE_END).setValue('2026-01-31')
+    await wrapper.find(DATE_END).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'alpha_code', op: 'between', value: ['2026-01-01', '2026-01-31'] }],
+    })
+
+    await wrapper.find('[data-test="data-clear-filters"]').trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'date_ledger',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect((wrapper.find(DATE_START).element as HTMLInputElement).value).toBe('')
+    expect((wrapper.find(DATE_END).element as HTMLInputElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('日期两框上下排列（列向 flex，输入框高度不被 flex-basis 压扁）', () => {
+    const datesRule = styleRuleBody('.data-view__filter-dates')
+    expect(datesRule).toContain('display: flex')
+    expect(datesRule).toContain('flex-direction: column')
+    const inputRule = styleRuleBody('.data-view__filter-dates .data-view__filter-input')
+    expect(inputRule).toContain('flex: 0 0 auto')
+  })
+})
