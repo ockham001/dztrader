@@ -13,11 +13,12 @@
  * 生效信号是 process_config 全量镜像。启停/移除的 HTTP 200 只表示已写事件通道，
  * pending 清除与生效反馈以 WS 镜像为准（契约 rest §2.14）。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import { useFieldId } from '@/composables/useFieldId'
+import { strategyIdFromExe } from '@/composables/strategyIdFromExe'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
@@ -245,6 +246,19 @@ function parseRestartField(raw: string): ParseResult<StrategyRestartPolicy> {
 const addOpen = ref(false)
 const addForm = ref<StrategyFormState>(emptyForm())
 const addFormError = ref<string | null>(null)
+/** 本会话操作员是否手工改过策略 ID；改过后入口路径变化不再覆盖 */
+const addNameManual = ref(false)
+
+// #1063：入口路径变化时，若策略 ID 仍为自动预填态，按入口文件名去扩展名预填。
+// 仅前端 UX：提交仍显式携带 name，主进程校验不因此放宽。
+watch(() => addForm.value.exe, (exe) => {
+  if (addNameManual.value) return
+  addForm.value.name = strategyIdFromExe(exe)
+})
+
+function onAddNameInput(): void {
+  addNameManual.value = true
+}
 
 const addWaiting = computed(() => store.registerPhase === 'waiting')
 const addSuccess = computed(() => store.registerPhase === 'success')
@@ -261,6 +275,7 @@ const addSubmitLabel = computed(() => {
 function openAddModal(): void {
   if (!isAdmin.value) return
   store.resetRegisterState()
+  addNameManual.value = false
   addForm.value = emptyForm()
   addFormError.value = null
   addOpen.value = true
@@ -692,6 +707,7 @@ function closeConsoleSettings(): void {
                 type="text"
                 placeholder="例如：stg_demo"
                 :disabled="addLocked"
+                @input="onAddNameInput"
               />
             </div>
           </div>

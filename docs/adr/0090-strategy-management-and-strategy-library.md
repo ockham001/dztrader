@@ -52,3 +52,9 @@ Accepted（2026-12-20，设计会话 #1003 收敛 + #1004 契约落盘；用户�
 > Decision 1 的「默认取入口文件名去扩展名」保留原文不改（Accepted ADR 不可变，见 `docs/agents/domain.md`「本仓 ADR 规则」）。本段澄清实际口径。
 
 策略 ID 由注册请求与策略条目的 `name` 显式给出（`name` 必填；缺失按 `invalid_strategy_entry` 拒绝，`process.md` §REQUEST_STRATEGY_REGISTER 与 `rest.md` §2.14 同口径）。Decision 1 的「默认取入口文件名去扩展名（`xxx`/`xxx.exe`/`xxx.py` → `xxx`）」是添加时的命名约定，v1 主进程与前端不自动派生；`strategy.md` §身份边界与 `GLOSSARY.md`「策略」已同步该表述。
+
+## Amend（#1063，2026-12-22）：WebUI 添加表单按入口文件名预填策略 ID
+
+> 上一段 Amend（#1015）的「前端不自动派生」表述由本段更新；既存段保持原文不改（Accepted ADR 不可变，见 `docs/agents/domain.md`「本仓 ADR 规则」）。
+
+`name` 仍显式必填、主进程不自动派生且校验不变。WebUI 策略页添加表单在操作员填写 `exe` 且未手工修改策略 ID 时，按入口文件名去扩展名（`.exe`/`.py` 同样处理）预填候选策略 ID；用户手工修改后不再覆盖。`strategy.md` §身份边界、`GLOSSARY.md`「策略」与 `dztraderd.md` 已同步该表述。

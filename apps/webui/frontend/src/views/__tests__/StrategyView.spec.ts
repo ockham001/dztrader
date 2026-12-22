@@ -470,6 +470,132 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
   })
 })
 
+describe('StrategyView · 添加表单按入口文件名预填策略 ID（#1063）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+  })
+
+  async function openAdd(w: VueWrapper): Promise<void> {
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+  }
+
+  function inputValue(w: VueWrapper, label: string): string {
+    return (control(w, label).element as HTMLInputElement).value
+  }
+
+  it('入口路径为 .py / .exe / 无扩展名时按文件名去扩展名预填；未手工修改时随入口路径更新', async () => {
+    vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 101 })
+    const w = await mountView(true)
+    await openAdd(w)
+
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    expect(inputValue(w, '策略 ID *')).toBe('foo')
+    await control(w, '入口路径 *').setValue('/data/bar.exe')
+    expect(inputValue(w, '策略 ID *')).toBe('bar')
+    await control(w, '入口路径 *').setValue('/data/baz')
+    expect(inputValue(w, '策略 ID *')).toBe('baz')
+
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      name: 'baz',
+      exe: '/data/baz',
+      kind: 'native',
+      md_source: 'dzmd_ctp',
+    })
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('用户手工修改 name 后不被入口路径覆盖；先手填 name 再填入口也不覆盖', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    expect(inputValue(w, '策略 ID *')).toBe('foo')
+    await control(w, '策略 ID *').setValue('custom_id')
+    await control(w, '入口路径 *').setValue('/data/bar.exe')
+    expect(inputValue(w, '策略 ID *')).toBe('custom_id')
+
+    // 重新打开表单是新的会话：手工标记与旧预填均重置
+    await w.find('[data-test="add-cancel"]').trigger('click')
+    await openAdd(w)
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    await control(w, '策略 ID *').setValue('typed_first')
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    expect(inputValue(w, '策略 ID *')).toBe('typed_first')
+    w.unmount()
+  })
+
+  it('手工清空 name 后修改入口也不覆盖空值', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    expect(inputValue(w, '策略 ID *')).toBe('foo')
+    await control(w, '策略 ID *').setValue('')
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    await control(w, '入口路径 *').setValue('/data/bar.py')
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    w.unmount()
+  })
+
+  it('重开表单重置手工标记：上次手改过 name，重开后直接填入口仍按文件名预填', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    await control(w, '策略 ID *').setValue('custom_id')
+    await control(w, '入口路径 *').setValue('/data/bar.exe')
+    expect(inputValue(w, '策略 ID *')).toBe('custom_id')
+
+    await w.find('[data-test="add-cancel"]').trigger('click')
+    await openAdd(w)
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    await control(w, '入口路径 *').setValue('/data/reset.py')
+    expect(inputValue(w, '策略 ID *')).toBe('reset')
+    w.unmount()
+  })
+
+  it('空 / 超长名称仍由既有校验与后端 400 处理，前端不伪造成功', async () => {
+    vi.mocked(strategiesApi.create).mockRejectedValueOnce(
+      new ApiError(400, { error: 'invalid strategy id', code: 'invalid_strategy_id' }),
+    )
+    const w = await mountView(true)
+    await openAdd(w)
+
+    // 入口路径没有文件名 → 预填为空 → 既有客户端校验拦截，不发请求
+    await control(w, '入口路径 *').setValue('/data/')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="strategy-form-error"]').text()).toBe('请填写策略 ID')
+    expect(strategiesApi.create).not.toHaveBeenCalled()
+
+    // 超长入口文件名不截断：仍按推导值提交，后端 400 拒绝后展示可读错误且不显示等待/成功
+    const longName = 'a'.repeat(64)
+    await control(w, '入口路径 *').setValue(`/data/${longName}.py`)
+    expect(inputValue(w, '策略 ID *')).toBe(longName)
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledWith({
+      name: longName,
+      exe: `/data/${longName}.py`,
+      kind: 'python',
+      md_source: 'dzmd_ctp',
+    })
+    const err = w.find('[data-test="strategy-form-error"]')
+    expect(err.attributes('role')).toBe('alert')
+    expect(err.text()).toBe('策略 ID 非法')
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
+    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
+    expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeUndefined()
+    w.unmount()
+  })
+})
+
 describe('StrategyView · 管理员编辑元数据（PATCH + process_config 生效信号）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
