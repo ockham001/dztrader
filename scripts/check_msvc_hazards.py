@@ -84,7 +84,9 @@ R9 local variable hides an outer local in the same function (MSVC C4456)
     text. Declarations inside lambda bodies, local classes, function-try-blocks,
     structured bindings and multi-declarator statements after the first name are
     deliberately skipped (a miss, not a false positive); preprocessor lines are
-    blanked, so a declaration split across #if branches is not modelled. A simple
+    blanked, so a declaration split across #if branches is not modelled, and an
+    unmatched `{` (e.g. #if/#else each opening one) makes the enclosing region
+    scan skip the rest of that region (also a miss, not a false positive). A simple
     statement whose only tokens look like `Type name` / `a * b` / `a && b` is read
     as a declaration (the grammar cannot be resolved from text without a symbol
     table); headers of if/for/while/switch require an initializer, so `if (a && b)`
