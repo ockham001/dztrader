@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-check_test_portability.py — 测试源码跨平台路径 lint
+check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
 
-扫描 apps/、libs/ 与 strategies/ 下的测试文件，两条独立检查：
+扫描 apps/、libs/ 与 strategies/ 下的测试文件，三条独立检查：
 
 1. **禁止写死 POSIX 绝对路径**："/home/..."  "/Users/..."  "/root/..."
    这类字面量在 Linux 上能通过，在 Windows 上会被解析到当前盘符
@@ -17,6 +17,16 @@ check_test_portability.py — 测试源码跨平台路径 lint
    产生与改动无关的偶发失败（实测 `DbConfigTest.StructuralViolationsThrowAndKeepFile`）。
    应改用 `libs/core/tests/test_temp_dir.h` 的 `dztrader::test::unique_temp_dir()`
    / `unique_temp_path()`（进程唯一：pid + 随机数）。
+
+3. **禁止固定名内核对象**（#1086）：`NamedSemaphore <var>("literal")`、
+   `NamedSemaphore::remove("literal")` 这类以纯字面量直接构造/删除的固定名命名信号量。
+   命名信号量是机器全局内核命名空间的一部分（POSIX `sem_unlink` / Windows 全局名），
+   `gtest_discover_tests` 把每个 TEST 注册成独立 ctest 进程，`ctest -j` 并发时兄弟用例的
+   `TearDown` 会 `sem_unlink` 同名对象，使后续 `sem_open` 创建初值 0 的新对象、旧对象上的
+   `notify` 收不到——`wait_for` 必超时（#886 / #1073：`SubscriberListTest` 固定 reader 名）。
+   名字须由本进程唯一的 `channel_name_` 派生（如 `channel_name_ + ".sync1"`）或进程唯一
+   后缀；字符串拼接/变量不报。单个例外行内豁免：命中行或紧邻上一行写
+   `// NOLINT(fixed-kernel-name): <理由>`。
 
 用法:
   python scripts/check_test_portability.py
@@ -39,8 +49,10 @@ EXCLUDED_PARTS = {"build", "node_modules", ".git"}
 
 # 单个例外用**行内豁免**表达，不用整文件白名单：白名单会顺带豁免该文件后来新增的
 # 真实固定名，而且唯一化实现本身其实并不产生匹配（它拼变量，不写字面量）。
-# 用法：在命中行或紧邻上一行写 `// NOLINT(temp-dir-unique): <理由>`
+# 用法：在命中行或紧邻上一行写 `// NOLINT(temp-dir-unique): <理由>`（固定路径/通道名）
+# 或 `// NOLINT(fixed-kernel-name): <理由>`（固定名 NamedSemaphore，见 #1086）。
 NOLINT_MARKER = "NOLINT(temp-dir-unique)"
+KERNEL_NOLINT_MARKER = "NOLINT(fixed-kernel-name)"
 
 
 def is_test_file(path: Path) -> bool:
@@ -83,6 +95,17 @@ FIXED_TEMP_RE = re.compile(
 # 后面不跟 `+` 拼接即为固定名。通道名进内核/文件命名空间，并行用例会互踩。
 FIXED_CHANNEL_RE = re.compile(
     r'channel_name_?\s*=\s*"([A-Za-z0-9_.\-]+)"\s*[,;}A-Za-z)]')
+
+
+# 固定名内核对象（#1086）：`(dztrader::shm::)NamedSemaphore <var>("literal")` /
+# `NamedSemaphore{"literal"}` / `NamedSemaphore::remove("literal")` / 临时对象
+# `NamedSemaphore("literal")`。字面量必须是完整实参（后面紧跟 `)` / `}`）；
+# `"stg." + strategy_id` 这类拼接与变量实参是运行期唯一，不在此列。
+FIXED_KERNEL_RE = re.compile(
+    r'(?:\b[A-Za-z_]\w*::)*\bNamedSemaphore\s*'
+    r'(?:::\s*remove\s*)?'
+    r'(?:[A-Za-z_]\w*\s*)?'
+    r'[({]\s*"([^"]*)"\s*[)}]')
 
 
 def strip_comments(line: str) -> str:
@@ -130,10 +153,35 @@ def check_fixed_temp_paths(root: Path, path: Path,
             continue
         window = line + "".join(strip_comments(x) for x in lines[idx + 1:idx + 3])
         # 行内豁免：本行或上一行带 NOLINT 标记
-        near = line + (lines[idx - 1] if idx > 0 else "")
+        near = raw + (lines[idx - 1] if idx > 0 else "")
         if NOLINT_MARKER in near:
             continue
         match = FIXED_TEMP_RE.search(window) or FIXED_CHANNEL_RE.search(line)
+        if match:
+            found.append((idx + 1, match.group(1), stripped))
+    return found
+
+
+def check_fixed_kernel_names(path: Path,
+                             lines: list[str]) -> list[tuple[int, str, str]]:
+    """固定名内核对象（#1086）：字面量直接构成 NamedSemaphore 实参即违规。
+
+    判定依据是「字面量是构造/remove 的完整实参」——`channel_name_ + ".x"`、
+    变量名、`"stg." + id` 拼接都是运行期唯一，不在此列。
+    """
+    found: list[tuple[int, str, str]] = []
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith(("*", "//")):
+            continue  # 注释块里的说明文字
+        line = strip_comments(raw)
+        if "NamedSemaphore" not in line:
+            continue
+        # 行内豁免：本行或上一行带 NOLINT 标记
+        near = raw + (lines[idx - 1] if idx > 0 else "")
+        if KERNEL_NOLINT_MARKER in near:
+            continue
+        match = FIXED_KERNEL_RE.search(line)
         if match:
             found.append((idx + 1, match.group(1), stripped))
     return found
@@ -151,6 +199,7 @@ def main() -> int:
 
     violations: list[tuple[Path, int, str]] = []
     fixed_temp: list[tuple[Path, int, str, str]] = []
+    fixed_kernel: list[tuple[Path, int, str, str]] = []
     scanned = 0
     for path in sorted(set(iter_test_files(root))):
         scanned += 1
@@ -164,6 +213,8 @@ def main() -> int:
                 violations.append((path, lineno, line.strip()))
         for lineno, name, line in check_fixed_temp_paths(root, path, lines):
             fixed_temp.append((path, lineno, name, line))
+        for lineno, name, line in check_fixed_kernel_names(path, lines):
+            fixed_kernel.append((path, lineno, name, line))
 
     failed = False
     if violations:
@@ -183,22 +234,32 @@ def main() -> int:
               f"in {scanned} test files; see libs/core/tests/test_temp_dir.h (#136)")
         failed = True
 
+    if fixed_kernel:
+        for path, lineno, name, line in fixed_kernel:
+            rel = path.relative_to(root)
+            print(f"{rel}:{lineno}: fixed-name kernel object \"{name}\" collides under "
+                  f"ctest -j (derive from channel_name_ / process-unique suffix): {line}")
+        print(f"FAILED: {len(fixed_kernel)} fixed-name kernel object violation(s) "
+              f"in {scanned} test files; see #1086 (NamedSemaphore literal name)")
+        failed = True
+
     if failed:
         return 1
 
     print(f"OK: {scanned} test files scanned, no hardcoded POSIX home paths, "
-          f"no fixed-name temp paths")
+          f"no fixed-name temp paths, no fixed-name kernel objects")
     return 0
 
 
 def selftest() -> int:
-    """检查器自测：确认三种已知绕过形态都被拦住，且唯一化写法不误报。
+    """检查器自测：确认已知绕过形态都被拦住，且唯一化写法不误报。
 
     存在的理由（#136）：这些形态曾被逐行匹配漏掉——多级路径正是本票要修的原始 bug
     形状，`temp_directory_path(ec)` 是合法重载，折行是 clang-format ColumnLimit=100
     的常规产物。没有自测的话，正则被"简化"回逐行匹配也没人会发现。
+    #1086 追加固定名 `NamedSemaphore` 字面量规则的正/负例。
     """
-    cases = [
+    temp_cases = [
         # (说明, 代码, 是否应报)
         ("单行固定名", 'auto a = std::filesystem::temp_directory_path() / "dz_x";', True),
         ("ec 重载", 'auto b = std::filesystem::temp_directory_path(ec) / "dz_x";', True),
@@ -209,8 +270,24 @@ def selftest() -> int:
         ("变量（唯一）", 'auto f = std::filesystem::temp_directory_path() / channel_name;', False),
         ("行内注释", 'int z = 0;  // temp_directory_path() / "dz_x";', False),
     ]
+    kernel_cases = [
+        # (说明, 代码, 是否应报)
+        ("固定 NamedSemaphore", 'NamedSemaphore sem("sub_sync_1");', True),
+        ("限定名 NamedSemaphore", 'dztrader::shm::NamedSemaphore sem("sub_sync_1");', True),
+        ("花括号构造", 'NamedSemaphore sem{"sub_sync_1"};', True),
+        ("remove 字面量", 'NamedSemaphore::remove("sub_sync_1");', True),
+        ("临时对象", 'auto s = NamedSemaphore("sub_sync_1");', True),
+        ("channel 前缀派生", 'NamedSemaphore sem(channel_name_ + ".sync1");', False),
+        ("变量实参", 'NamedSemaphore sem(notify_name);', False),
+        ("字面量拼接", 'NamedSemaphore sem("stg." + strategy_id_);', False),
+        ("行内 NOLINT",
+         'NamedSemaphore sem("sub_sync_1");  // NOLINT(fixed-kernel-name): fixture', False),
+        ("上一行 NOLINT",
+         '// NOLINT(fixed-kernel-name): fixture\nNamedSemaphore sem("sub_sync_1");', False),
+        ("注释", '// NamedSemaphore sem("sub_sync_1");', False),
+    ]
     failures = 0
-    for label, code, should_flag in cases:
+    for label, code, should_flag in temp_cases:
         lines = code.split("\n")
         # 单行用例补一个前导空行，避免命中"上一行 NOLINT"分支
         hits = check_fixed_temp_paths(Path("."), Path("probe_test.cpp"), [""] + lines)
@@ -218,9 +295,17 @@ def selftest() -> int:
         if flagged != should_flag:
             print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
             failures += 1
+    for label, code, should_flag in kernel_cases:
+        lines = code.split("\n")
+        hits = check_fixed_kernel_names(Path("probe_test.cpp"), [""] + lines)
+        flagged = bool(hits)
+        if flagged != should_flag:
+            print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
+            failures += 1
     if failures:
         return 1
-    print(f"selftest OK: {len(cases)} cases (3 bypass forms caught, 3 unique forms allowed)")
+    print(f"selftest OK: {len(temp_cases)} temp-path cases + "
+          f"{len(kernel_cases)} kernel-object cases")
     return 0
 
 

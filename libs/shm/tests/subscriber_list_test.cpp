@@ -22,9 +22,11 @@ protected:
     [[nodiscard]] std::string channel_prefix() const override { return "dz_test_sublist"; }
 
     void TearDown() override {
-        cleanup_channel(channel_name_, shm_dir_,
-                        {"sub_sync_1", "sub_sync_2", "sub_notify_test", "sub_first", "sub_second",
-                         "sub_old", "sub_new", channel_name_ + ".late", channel_name_ + ".move"});
+        cleanup_channel(
+            channel_name_, shm_dir_,
+            {channel_name_ + ".sync1", channel_name_ + ".sync2", channel_name_ + ".notify",
+             channel_name_ + ".first", channel_name_ + ".second", channel_name_ + ".old",
+             channel_name_ + ".new", channel_name_ + ".late", channel_name_ + ".move"});
     }
 
     ChannelConfig make_config() {
@@ -41,15 +43,17 @@ protected:
 
 TEST_F(SubscriberListTest, SyncFromChannelMetaNotifiesRegisteredReaders) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    (void)meta->add_reader("sub_sync_1", /*pid=*/0);
-    (void)meta->add_reader("sub_sync_2", /*pid=*/0);
+    const auto sync1_name = channel_name_ + ".sync1";
+    const auto sync2_name = channel_name_ + ".sync2";
+    (void)meta->add_reader(sync1_name, /*pid=*/0);
+    (void)meta->add_reader(sync2_name, /*pid=*/0);
 
     SubscriberList list;
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
     list.notify_all();
 
-    NamedSemaphore sem1("sub_sync_1");
-    NamedSemaphore sem2("sub_sync_2");
+    NamedSemaphore sem1(sync1_name);
+    NamedSemaphore sem2(sync2_name);
     EXPECT_TRUE(sem1.wait_for(1000));
     EXPECT_TRUE(sem2.wait_for(1000));
 }
@@ -73,12 +77,13 @@ TEST_F(SubscriberListTest, SyncFromChannelMetaEmptyThenPicksUpLateReader) {
 
 TEST_F(SubscriberListTest, NotifyAllWakesSubscribers) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    (void)meta->add_reader("sub_notify_test", /*pid=*/0);
+    const auto notify_name = channel_name_ + ".notify";
+    (void)meta->add_reader(notify_name, /*pid=*/0);
 
     SubscriberList list;
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
 
-    NamedSemaphore sem("sub_notify_test");
+    NamedSemaphore sem(notify_name);
     std::atomic<bool> woke{false};
     std::thread waiter([&] { woke.store(sem.wait_for(5000)); });
 
@@ -105,21 +110,23 @@ TEST_F(SubscriberListTest, MoveConstructionPreservesSubscribers) {
 
 TEST_F(SubscriberListTest, ReSyncUpdatesSubscribers) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    (void)meta->add_reader("sub_first", /*pid=*/0);
+    const auto first_name = channel_name_ + ".first";
+    const auto second_name = channel_name_ + ".second";
+    (void)meta->add_reader(first_name, /*pid=*/0);
 
     SubscriberList list;
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
 
-    (void)meta->add_reader("sub_second", /*pid=*/0);
+    (void)meta->add_reader(second_name, /*pid=*/0);
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
 
     list.notify_all();
-    NamedSemaphore first("sub_first");
-    NamedSemaphore second("sub_second");
+    NamedSemaphore first(first_name);
+    NamedSemaphore second(second_name);
     EXPECT_TRUE(first.wait_for(1000));
     EXPECT_TRUE(second.wait_for(1000));
 
-    meta->remove_reader("sub_first");
+    meta->remove_reader(first_name);
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
     list.notify_all();
     EXPECT_FALSE(first.wait_for(0));
@@ -128,18 +135,20 @@ TEST_F(SubscriberListTest, ReSyncUpdatesSubscribers) {
 
 TEST_F(SubscriberListTest, SyncAfterClearPicksUpNewSubscribers) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    (void)meta->add_reader("sub_old", /*pid=*/0);
+    const auto old_name = channel_name_ + ".old";
+    const auto new_name = channel_name_ + ".new";
+    (void)meta->add_reader(old_name, /*pid=*/0);
 
     SubscriberList list;
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
 
     meta->clear_readers();
-    (void)meta->add_reader("sub_new", /*pid=*/0);
+    (void)meta->add_reader(new_name, /*pid=*/0);
     ASSERT_TRUE(list.sync_from_channel_meta(*meta));
 
     list.notify_all();
-    NamedSemaphore old_sem("sub_old");
-    NamedSemaphore new_sem("sub_new");
+    NamedSemaphore old_sem(old_name);
+    NamedSemaphore new_sem(new_name);
     EXPECT_FALSE(old_sem.wait_for(0));
     EXPECT_TRUE(new_sem.wait_for(1000));
 }
