@@ -543,6 +543,22 @@ describe('StrategyView · 添加表单按入口文件名预填策略 ID（#1063�
     w.unmount()
   })
 
+  it('重开表单重置手工标记：上次手改过 name，重开后直接填入口仍按文件名预填', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/foo.py')
+    await control(w, '策略 ID *').setValue('custom_id')
+    await control(w, '入口路径 *').setValue('/data/bar.exe')
+    expect(inputValue(w, '策略 ID *')).toBe('custom_id')
+
+    await w.find('[data-test="add-cancel"]').trigger('click')
+    await openAdd(w)
+    expect(inputValue(w, '策略 ID *')).toBe('')
+    await control(w, '入口路径 *').setValue('/data/reset.py')
+    expect(inputValue(w, '策略 ID *')).toBe('reset')
+    w.unmount()
+  })
+
   it('空 / 超长名称仍由既有校验与后端 400 处理，前端不伪造成功', async () => {
     vi.mocked(strategiesApi.create).mockRejectedValueOnce(
       new ApiError(400, { error: 'invalid strategy id', code: 'invalid_strategy_id' }),
