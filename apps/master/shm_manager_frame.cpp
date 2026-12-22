@@ -842,16 +842,16 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
     // 重名检查按 ASCII 大小写不敏感：遍历 registry 全部条目（含非策略条目，防止镜像键
     // 冲突；registry 与 process_config_store 同步维护）。命中即拒绝且不改配置/registry/文件。
     const std::string lookup_key = platform::strategy_id_lookup_key(name);
-    bool duplicate = false;
+    bool name_taken = false;
     if (supervisor_) {
         for (const auto& existing : supervisor_->registry_entries()) {
             if (platform::strategy_id_lookup_key(existing.name) == lookup_key) {
-                duplicate = true;
+                name_taken = true;
                 break;
             }
         }
     }
-    if (duplicate) {
+    if (name_taken) {
         SPDLOG_WARN("strategy register rejected, already exists | request_id={} name={}",
                     *request_id, name);
         reply_failure("strategy_exists", "strategy already exists: " + name);
