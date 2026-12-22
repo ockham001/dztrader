@@ -27,6 +27,7 @@ import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { TD_ACCOUNT_ERROR_TEXT } from '@/composables/tdAccountErrors'
 import type {
+  NonStrategyProcessConfig,
   TdAccountsDegradedResponse,
   TdAccountsListResponse,
   TdConfigAccountList,
@@ -37,6 +38,15 @@ import type {
   TdTradeRow,
   TdTradingAccountRow,
 } from '@/types/api'
+
+function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
+  return {
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+    ...overrides,
+  }
+}
 
 vi.mock('@/api/td', () => ({
   tdApi: {
@@ -122,7 +132,7 @@ function statusPayload(overrides: Partial<TdStatusPayload> = {}): TdStatusPayloa
 /** 让 process_config 镜像登记网关（页面下拉与 Running 判定的来源） */
 function registerGateway(name: string, running = true): void {
   const process = useProcessStore()
-  process.applyProcessConfig({ [name]: { exe: `${name}.exe` } })
+  process.applyProcessConfig({ [name]: nonStrategyConfig() })
   process.applyProcessStatus({
     name,
     state: running ? 'Running' : 'Stopped',
@@ -1516,8 +1526,8 @@ describe('useTdAccountsStore · 交易接口卡片派生（#439 / ADR 0053 / 契
   it('按 process 镜像派生卡片：display_name / 进程状态 / 账户分组 / 排序', async () => {
     const process = useProcessStore()
     process.applyProcessConfig({
-      dztd_ctp: { exe: 'dztd_ctp.exe', display_name: 'CTP 交易接口' },
-      dztd_xtp: { exe: 'dztd_xtp.exe', display_name: 'XTP 交易接口' },
+      dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }),
+      dztd_xtp: nonStrategyConfig({ display_name: 'XTP 交易接口' }),
     })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 100 })
     process.applyProcessStatus({ name: 'dztd_xtp', state: 'Crashed', pid: 0 })
@@ -1551,7 +1561,7 @@ describe('useTdAccountsStore · 交易接口卡片派生（#439 / ADR 0053 / 契
 
   it('接口可零账户：账户注册表为空也照样出卡片（ADR 0053 决策 2）', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: 'CTP 交易接口' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }) })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 100 })
     vi.mocked(tdApi.listAccounts).mockResolvedValue({ available: true, accounts: [] } satisfies TdAccountsListResponse)
     const store = useTdAccountsStore()
@@ -1564,7 +1574,7 @@ describe('useTdAccountsStore · 交易接口卡片派生（#439 / ADR 0053 / 契
 
   it('display_name：配置镜像优先于状态帧；两者都缺失回退进程名（契约 process）', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: '配置显示名' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig({ display_name: '配置显示名' }) })
     process.applyProcessStatus({
       name: 'dztd_ctp', state: 'Running', pid: 1, display_name: '状态帧显示名',
     })
@@ -1590,14 +1600,14 @@ describe('useTdAccountsStore · 交易接口卡片派生（#439 / ADR 0053 / 契
     // 竞态窗口内用状态帧的 display_name 兜底展示，避免闪一下进程名
     expect(store.interfaces[0].displayName).toBe('CTP 交易接口')
     // 配置帧到达后显示名以配置为准
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: '配置显示名' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig({ display_name: '配置显示名' }) })
     await nextTick()
     expect(store.interfaces[0].displayName).toBe('配置显示名')
   })
 
   it('display_name 两个镜像都缺失时回退进程名（契约 process）', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig() })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 1 })
     vi.mocked(tdApi.listAccounts).mockResolvedValue({ available: true, accounts: [] } satisfies TdAccountsListResponse)
     const store = useTdAccountsStore()
@@ -1651,7 +1661,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
     // HTTP 200 不清 pending（契约 rest §2.10：生效信号是 WS 进程镜像）
     expect(store.gatewayStartPending('dztd_ctp')).toBe(true)
 
-    useProcessStore().applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: 'CTP 交易接口' } })
+    useProcessStore().applyProcessConfig({ dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }) })
     await nextTick()
 
     expect(store.gatewayStartPending('dztd_ctp')).toBe(false)
@@ -1660,7 +1670,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
 
   it('恢复接口 = start 无 body；pending 由 process_status 到 Running 清除', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig() })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Crashed', pid: 0 })
     vi.mocked(tdGatewaysApi.start).mockResolvedValue({ ok: true })
     const store = useTdAccountsStore()
@@ -1672,7 +1682,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
     expect(store.gatewayStartPending('dztd_ctp')).toBe(true)
 
     // 无关配置帧（该接口仍在配置中）不得提前清掉在途 start：只认 未注册 → 已注册 的迁移
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: '改名' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig({ display_name: '改名' }) })
     await nextTick()
     expect(store.gatewayStartPending('dztd_ctp')).toBe(true)
 
@@ -1685,7 +1695,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
 
   it('start 失败事件（StartFailed）清 pending（失败反馈由 NOTIFY_UI 承载，不额外抛错）', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig() })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Crashed', pid: 0 })
     vi.mocked(tdGatewaysApi.start).mockResolvedValue({ ok: true })
     const store = useTdAccountsStore()
@@ -1703,7 +1713,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
 
   it('移除接口 = DELETE；pending 由 process_config 条目消失（权威信号）清除', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig() })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 100 })
     vi.mocked(tdGatewaysApi.remove).mockResolvedValue({ ok: true })
     const store = useTdAccountsStore()
@@ -1716,7 +1726,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
 
     // 条目仍在配置里时，任何配置帧都不算「移除完成」（只认 已注册 → 未注册 的迁移）
     process.applyProcessConfig({
-      dztd_ctp: { exe: 'dztd_ctp.exe' }, dztd_xtp: { exe: 'dztd_xtp.exe' },
+      dztd_ctp: nonStrategyConfig(), dztd_xtp: nonStrategyConfig(),
     })
     await nextTick()
     expect(store.gatewayRemovePending('dztd_ctp')).toBe(true)
@@ -1731,7 +1741,7 @@ describe('useTdAccountsStore · 交易接口生命周期（契约 rest §2.10 / 
 
   it('RemoveFailed 也清 pending（不留 30s 悬挂）', async () => {
     const process = useProcessStore()
-    process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe' } })
+    process.applyProcessConfig({ dztd_ctp: nonStrategyConfig() })
     process.applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 100 })
     vi.mocked(tdGatewaysApi.remove).mockResolvedValue({ ok: true })
     const store = useTdAccountsStore()

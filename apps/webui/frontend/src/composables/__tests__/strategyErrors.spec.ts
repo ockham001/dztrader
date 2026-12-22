@@ -15,6 +15,7 @@ import {
   strategyRegisterCodeText,
   strategyRegisterResultText,
 } from '../strategyErrors'
+import type { ProcessState } from '@/types/generated'
 
 describe('strategyRegisterCodeText / strategyRegisterResultText（契约 webui-ws §2.3）', () => {
   it('注册失败码映射为中文可读文案', () => {
@@ -188,7 +189,7 @@ describe('strategyConfigDisabledReason（#1009，契约 rest §4 / §2.14 错误
 
   it('条件表：Starting / Stopping / enabled=true+Stopped / 可编辑状态 / null 分支正确且非空', () => {
     const table: Array<{
-      strategy: { enabled: boolean; state: string; restart_pending: boolean } | null
+      strategy: { enabled: boolean; state: ProcessState; restart_pending: boolean } | null
       expected: string
     }> = [
       {
@@ -357,7 +358,7 @@ describe('strategyConsoleInputDisabledReason（#1013，契约 rest §4 / §2.14�
 
   it('非 Running 状态复用 strategyStateDisplay 文本拼出可见中文原因（含 restart_pending / unknown）', () => {
     const table: Array<{
-      strategy: { state: string; enabled: boolean; restart_pending: boolean }
+      strategy: { state: ProcessState; enabled: boolean; restart_pending: boolean }
       expected: string
     }> = [
       {
@@ -385,7 +386,8 @@ describe('strategyConsoleInputDisabledReason（#1013，契约 rest §4 / §2.14�
         expected: '策略当前停止中，无法发送输入',
       },
       {
-        strategy: { state: 'BrandNewState', enabled: true, restart_pending: false },
+        // 刻意构造未知状态值，保留「未知状态兜底文案」语义
+        strategy: { state: 'BrandNewState' as unknown as ProcessState, enabled: true, restart_pending: false },
         expected: '策略当前未知（BrandNewState），无法发送输入',
       },
     ]

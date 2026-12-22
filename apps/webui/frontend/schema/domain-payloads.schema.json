@@ -14,6 +14,72 @@
       "enum": ["StartSucceeded", "StartFailed", "StopSucceeded", "StopFailed", "RemoveSucceeded", "RemoveFailed"],
       "description": "进程操作结果事件（契约 process）"
     },
+    "StrategyCategory": {
+      "type": "string",
+      "enum": ["strategy"],
+      "description": "策略条目判别值（契约 process ProcessConfig）：category == \"strategy\" 是策略条目的唯一判据；非策略条目不出现该字段"
+    },
+    "StrategyKind": {
+      "type": "string",
+      "enum": ["native", "python"],
+      "description": "策略入口类型（契约 process ProcessConfig）：native = 原生二进制，python = .py 脚本"
+    },
+    "ProcessRestartPolicy": {
+      "type": "object",
+      "required": ["enabled", "max_attempts", "backoff_sec"],
+      "additionalProperties": false,
+      "description": "子进程自动重启策略（契约 process ProcessConfig.restart / RestartPolicy）：三子字段缺一不可；restart.enabled 是自动重启开关，区别于策略条目的期望运行态 enabled",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "是否启用自动重启（enabled=false 时 max_attempts 忽略）" },
+        "max_attempts": { "type": "integer", "minimum": 0, "description": "最大重启次数（>= 0）" },
+        "backoff_sec": { "type": "integer", "minimum": 0, "description": "重启退避间隔（秒，>= 0；实际退避 = backoff_sec × 连续崩溃次数，最小 1s）" }
+      }
+    },
+    "StrategyProcessConfig": {
+      "type": "object",
+      "required": ["category", "exe", "kind", "work_dir", "md_source", "enabled", "args", "env", "restart"],
+      "additionalProperties": false,
+      "description": "策略进程配置条目（契约 process ProcessConfig 全量角色 / 契约 rest §2.14）：category 恒为 \"strategy\" 且是策略条目的唯一判据；策略字段 work_dir/kind/enabled 为解析值；可选 python/config_path/readme_path/logs_dir；策略条目不写 display_name",
+      "properties": {
+        "category": { "$ref": "#/$defs/StrategyCategory", "description": "策略条目唯一判据，恒为 \"strategy\"" },
+        "exe": { "type": "string", "description": "策略入口绝对路径（原生二进制或 .py）" },
+        "kind": { "$ref": "#/$defs/StrategyKind", "description": "入口类型（全量载荷为解析值；缺省按 exe 扩展名推断）" },
+        "work_dir": { "type": "string", "description": "策略工作目录（全量载荷为解析值；缺省为入口所在目录；config_path/readme_path/logs_dir 相对路径的基准）" },
+        "md_source": { "type": "string", "description": "绑定的已注册行情源名" },
+        "enabled": { "type": "boolean", "description": "期望运行态（全量载荷为解析值，缺省 false）；只由 Start/Stop 修改" },
+        "args": { "type": "array", "items": { "type": "string" }, "description": "启动参数" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "环境变量；全量角色 value 均为字符串" },
+        "restart": { "$ref": "#/$defs/ProcessRestartPolicy" },
+        "python": { "type": "string", "description": "仅 kind=python 可出现的显式解释器路径；缺省按 DZTRADER_PYTHON → master.python_executable → PATH 探测解析" },
+        "config_path": { "type": "string", "description": "可选显式配置路径；缺省即未登记（界面不展示对应入口）" },
+        "readme_path": { "type": "string", "description": "可选显式简介路径；缺省即未登记（界面不展示对应入口）" },
+        "logs_dir": { "type": "string", "description": "可选显式日志目录；缺省即未登记（界面不展示对应入口）" }
+      }
+    },
+    "NonStrategyProcessConfig": {
+      "type": "object",
+      "required": ["args", "env", "restart"],
+      "additionalProperties": false,
+      "description": "非策略进程配置条目（契约 process ProcessConfig 全量角色）：args/env/restart 必须出现，display_name 可缺失；不得出现任何策略专用字段（category/exe/kind/work_dir/md_source/enabled/python/config_path/readme_path/logs_dir）",
+      "properties": {
+        "args": { "type": "array", "items": { "type": "string" }, "description": "启动参数" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "环境变量；全量角色 value 均为字符串" },
+        "restart": { "$ref": "#/$defs/ProcessRestartPolicy" },
+        "display_name": { "type": "string", "description": "用户可读显示名；缺失时前端回退到进程名；空串=未设置" }
+      }
+    },
+    "ProcessConfig": {
+      "description": "process_config 载荷条目（契约 process ProcessConfig 全量角色）：按 category == \"strategy\" 判别为策略条目或非策略条目",
+      "anyOf": [
+        { "$ref": "#/$defs/StrategyProcessConfig" },
+        { "$ref": "#/$defs/NonStrategyProcessConfig" }
+      ]
+    },
+    "ProcessConfigPayload": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/ProcessConfig" },
+      "description": "WS process_config 载荷（契约 webui-ws §2.1/§2.2 / 契约 process RTN_PROCESS_CONFIG）：key = 进程名（策略条目为策略 ID），value = ProcessConfig 全量角色；全量映射整体覆盖（覆盖天然含删除，条目消失=进程已移除）"
+    },
     "ProcessStatusPayload": {
       "type": "object",
       "required": ["name", "state", "pid"],

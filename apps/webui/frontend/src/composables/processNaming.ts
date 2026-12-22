@@ -9,10 +9,12 @@
 // 内部通道身份，不是进程名判据，`stg_demo` 只是策略 ID 示例。策略 ID 即
 // process_config 条目的 name。dzweb 可重命名部署、无法用名字模式判定，
 // 故不在本函数返回类别，由调用方按 system.isSelf 单独判定。
+import type { StrategyProcessConfig } from '@/types/generated'
+
 export type ProcessCategory = 'master' | 'md' | 'td' | 'sysmon' | 'strategy' | 'unknown'
 
 /** 策略条目的唯一判据：process_config 条目 `category == "strategy"`（契约 process ProcessConfig） */
-export function isStrategyConfig(config: unknown): boolean {
+export function isStrategyConfig(config: unknown): config is StrategyProcessConfig {
   return typeof config === 'object' && config !== null && !Array.isArray(config)
     && (config as { category?: unknown }).category === 'strategy'
 }

@@ -28,7 +28,9 @@ import { useTdStatsStore } from '@/stores/tdStats'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useToastStore } from '@/stores/toast'
-import type { ProcessStatusPayload, MdConfigPayload, TdConfigPayload, TdStatusPayload } from '@/types/api'
+import type {
+  ProcessConfigPayload, ProcessStatusPayload, MdConfigPayload, TdConfigPayload, TdStatusPayload,
+} from '@/types/api'
 
 // 契约 webui-ws §2.3 `log_tail_unsubscribed.reason` 的两个取值（发送方真相源：
 // apps/webui/ws_log_tail.h 的 kReasonSelfLog / kReasonSendFailures）。
@@ -208,7 +210,7 @@ registerHandler('snapshot', (payload) => {
           processStore.applyProcessStatus(value as ProcessStatusPayload)
           break
         case 'process_config':
-          processStore.applyProcessConfig(value as Record<string, unknown>)
+          processStore.applyProcessConfig(value as ProcessConfigPayload)
           break
         case 'strategy_console_config':
           // 契约 webui-ws §2.1: 策略控制台保留配置镜像域，固定挂 dztraderd；
@@ -299,7 +301,7 @@ registerHandler('process_status', (payload) => {
 registerHandler('process_config', (payload) => {
   // P4 Task 3: process_config 帧接入镜像（P1 后端已推、前端此前未消费）
   // 全量映射 { [进程名]: config, ... }，整体覆盖（覆盖天然含删除，契约 process）
-  useProcessStore().applyProcessConfig((payload ?? {}) as Record<string, unknown>)
+  useProcessStore().applyProcessConfig(payload ?? {})
 })
 
 registerHandler('strategy_register_result', (payload) => {

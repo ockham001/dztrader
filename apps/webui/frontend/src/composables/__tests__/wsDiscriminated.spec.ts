@@ -9,6 +9,8 @@ import type {
   TdBankBalanceRsp, StrategyRegisterResult, StrategyConsoleConfig,
   StrategyOutputPayload, StrategyOutputUnsubscribedPayload,
   SubscribeStrategyOutputAck, UnsubscribeStrategyOutputAck,
+  ProcessConfigPayload, ProcessConfig, StrategyProcessConfig, NonStrategyProcessConfig,
+  ProcessRestartPolicy, StrategyCategory, StrategyKind,
 } from '@/types/generated'
 
 // 判别联合编译期保障：WsDataByType 的 type→payload 映射必须与契约单源（generated）一致。
@@ -66,6 +68,68 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
 
   it('process_status → ProcessStatusPayload（含契约 event 字段）', () => {
     expectTypeOf<WsDataByType['process_status']>().toEqualTypeOf<ProcessStatusPayload>()
+  })
+
+  it('process_config → ProcessConfigPayload（策略/非策略条目契约形状）', () => {
+    expectTypeOf<WsDataByType['process_config']>().toEqualTypeOf<ProcessConfigPayload>()
+    expectTypeOf<ProcessConfigPayload>().toEqualTypeOf<Record<string, ProcessConfig>>()
+    expectTypeOf<ProcessConfig>().toEqualTypeOf<StrategyProcessConfig | NonStrategyProcessConfig>()
+
+    // 策略条目：category / kind 判别值与 required 字段（契约 process ProcessConfig）
+    expectTypeOf<StrategyCategory>().toEqualTypeOf<'strategy'>()
+    expectTypeOf<StrategyKind>().toEqualTypeOf<'native' | 'python'>()
+    expectTypeOf<StrategyProcessConfig['category']>().toEqualTypeOf<StrategyCategory>()
+    expectTypeOf<StrategyProcessConfig['kind']>().toEqualTypeOf<StrategyKind>()
+    expectTypeOf<StrategyProcessConfig['exe']>().toEqualTypeOf<string>()
+    expectTypeOf<StrategyProcessConfig['work_dir']>().toEqualTypeOf<string>()
+    expectTypeOf<StrategyProcessConfig['md_source']>().toEqualTypeOf<string>()
+    expectTypeOf<StrategyProcessConfig['enabled']>().toEqualTypeOf<boolean>()
+    expectTypeOf<StrategyProcessConfig['args']>().toEqualTypeOf<string[]>()
+    expectTypeOf<StrategyProcessConfig['env']>().toEqualTypeOf<Record<string, string>>()
+    expectTypeOf<StrategyProcessConfig['restart']>().toEqualTypeOf<ProcessRestartPolicy>()
+    expectTypeOf<ProcessRestartPolicy>().toEqualTypeOf<{
+      enabled: boolean
+      max_attempts: number
+      backoff_sec: number
+    }>()
+    // 可选字段：缺省即未登记
+    expectTypeOf<StrategyProcessConfig['python']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<StrategyProcessConfig['config_path']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<StrategyProcessConfig['readme_path']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<StrategyProcessConfig['logs_dir']>().toEqualTypeOf<string | undefined>()
+    // 策略条目不得出现 display_name
+    expectTypeOf<'display_name' extends keyof StrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+
+    // 非策略条目：required args / env / restart，可选 display_name
+    expectTypeOf<NonStrategyProcessConfig['args']>().toEqualTypeOf<string[]>()
+    expectTypeOf<NonStrategyProcessConfig['env']>().toEqualTypeOf<Record<string, string>>()
+    expectTypeOf<NonStrategyProcessConfig['restart']>().toEqualTypeOf<ProcessRestartPolicy>()
+    expectTypeOf<NonStrategyProcessConfig['display_name']>().toEqualTypeOf<string | undefined>()
+    // 非策略条目不得出现任何策略专用字段
+    expectTypeOf<'category' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'exe' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'kind' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'work_dir' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'md_source' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'enabled' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'python' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'config_path' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'readme_path' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+    expectTypeOf<'logs_dir' extends keyof NonStrategyProcessConfig ? true : false>()
+      .toEqualTypeOf<false>()
+
+    expectTypeOf<WsServerMessage<'process_config'>['data']>()
+      .toEqualTypeOf<ProcessConfigPayload | undefined>()
   })
 
   it('progress → ProgressStatus（min/max/current 必填）', () => {
@@ -148,7 +212,6 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
 
   it('其余契约键逐个锚定（未迁移域显式声明为 unknown）', () => {
     expectTypeOf<WsDataByType['snapshot']>().toBeUnknown()
-    expectTypeOf<WsDataByType['process_config']>().toEqualTypeOf<Record<string, unknown>>()
     expectTypeOf<WsDataByType['md_rtn_subscriptions']>().toBeUnknown()
     expectTypeOf<WsDataByType['log_line']>().toEqualTypeOf<{ file?: string; line?: LogLine }>()
     expectTypeOf<WsDataByType['log_tail_unsubscribed']>().toBeUnknown()

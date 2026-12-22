@@ -16,7 +16,7 @@ import {
 } from '@/stores/strategies'
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import StrategyView from '../StrategyView.vue'
-import type { StrategyItem } from '@/types/api'
+import type { StrategyItem, StrategyProcessConfig } from '@/types/api'
 
 vi.mock('@/api/strategies', () => ({
   strategiesApi: {
@@ -89,7 +89,7 @@ function baseList(): StrategyItem[] {
   ]
 }
 
-function configFor(name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function configFor(name: string, overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
   return {
     category: 'strategy',
     exe: `/data/${name}`,

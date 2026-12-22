@@ -11,13 +11,13 @@ import {
 } from '@/composables/strategyErrors'
 import { useProcessStore } from '@/stores/process'
 import type {
+  StrategyProcessConfig,
   ProcessStatusPayload,
   StrategyConsoleConfig,
   StrategyCreateBody,
   StrategyItem,
   StrategyPatchBody,
   StrategyRegisterResult,
-  StrategyRestartPolicy,
 } from '@/types/api'
 
 // 策略管理领域（#1006，契约 rest §2.14 / §4、契约 webui-ws §2.3）：
@@ -131,37 +131,6 @@ function actionTimeoutText(action: StrategyAction): string {
   return STRATEGY_STOP_TIMEOUT_TEXT
 }
 
-function normalizeArgs(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
-}
-
-function normalizeEnv(value: unknown): Record<string, string | null> {
-  const out: Record<string, string | null> = {}
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return out
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof v === 'string') out[k] = v
-    else if (v === null) out[k] = null
-  }
-  return out
-}
-
-function normalizeRestart(value: unknown): StrategyRestartPolicy {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const o = value as Record<string, unknown>
-    return {
-      enabled: o.enabled === true,
-      max_attempts: typeof o.max_attempts === 'number' ? o.max_attempts : 0,
-      backoff_sec: typeof o.backoff_sec === 'number' ? o.backoff_sec : 0,
-    }
-  }
-  return { enabled: false, max_attempts: 0, backoff_sec: 0 }
-}
-
-function optionalString(value: unknown, fallback?: string): string | undefined {
-  if (typeof value === 'string') return value
-  return fallback
-}
-
 /**
  * 把 REST 快照条目与（可选的）process_config 配置、process_status 状态合并成列表条目。
  * 覆盖顺序：REST 快照 ← process_config（配置权威）← process_status（状态权威）。
@@ -169,27 +138,26 @@ function optionalString(value: unknown, fallback?: string): string | undefined {
 function buildStrategyItem(
   name: string,
   base: Partial<StrategyItem>,
-  config: Record<string, unknown> | undefined,
+  config: StrategyProcessConfig | undefined,
   status: ProcessStatusPayload | undefined,
 ): StrategyItem {
-  const cfg = config ?? {}
   // process_config 全量镜像在场时，可选字段缺省即「未登记」（不得回落到 REST 旧快照的残留值）
   const hasConfig = config !== undefined
   return {
     name,
-    category: typeof cfg.category === 'string' ? cfg.category : (base.category ?? 'strategy'),
-    exe: typeof cfg.exe === 'string' ? cfg.exe : (base.exe ?? ''),
-    kind: typeof cfg.kind === 'string' ? cfg.kind : (base.kind ?? 'native'),
-    md_source: typeof cfg.md_source === 'string' ? cfg.md_source : (base.md_source ?? ''),
-    work_dir: typeof cfg.work_dir === 'string' ? cfg.work_dir : (base.work_dir ?? ''),
-    args: cfg.args !== undefined ? normalizeArgs(cfg.args) : (base.args ?? []),
-    env: cfg.env !== undefined ? normalizeEnv(cfg.env) : (base.env ?? {}),
-    restart: cfg.restart !== undefined ? normalizeRestart(cfg.restart) : (base.restart ?? normalizeRestart(undefined)),
-    enabled: typeof cfg.enabled === 'boolean' ? cfg.enabled : (base.enabled ?? false),
-    python: hasConfig ? optionalString(cfg.python, undefined) : base.python,
-    config_path: hasConfig ? optionalString(cfg.config_path, undefined) : base.config_path,
-    readme_path: hasConfig ? optionalString(cfg.readme_path, undefined) : base.readme_path,
-    logs_dir: hasConfig ? optionalString(cfg.logs_dir, undefined) : base.logs_dir,
+    category: config?.category ?? base.category ?? 'strategy',
+    exe: config?.exe ?? base.exe ?? '',
+    kind: config?.kind ?? base.kind ?? 'native',
+    md_source: config?.md_source ?? base.md_source ?? '',
+    work_dir: config?.work_dir ?? base.work_dir ?? '',
+    args: config ? config.args : (base.args ?? []),
+    env: config ? config.env : (base.env ?? {}),
+    restart: config ? config.restart : (base.restart ?? { enabled: false, max_attempts: 0, backoff_sec: 0 }),
+    enabled: config?.enabled ?? base.enabled ?? false,
+    python: hasConfig ? config.python : base.python,
+    config_path: hasConfig ? config.config_path : base.config_path,
+    readme_path: hasConfig ? config.readme_path : base.readme_path,
+    logs_dir: hasConfig ? config.logs_dir : base.logs_dir,
     state: status?.state ?? base.state ?? 'Stopped',
     pid: typeof status?.pid === 'number' ? status.pid : (base.pid ?? 0),
     restart_pending: typeof status?.restart_pending === 'boolean'
@@ -200,25 +168,22 @@ function buildStrategyItem(
 }
 
 /** PATCH 的每个字段是否已在 process_config 镜像中体现（生效信号） */
-function patchApplied(config: Record<string, unknown>, patch: StrategyPatchBody): boolean {
+function patchApplied(config: StrategyProcessConfig, patch: StrategyPatchBody): boolean {
   for (const key of ['md_source', 'work_dir', 'python', 'config_path', 'readme_path', 'logs_dir'] as const) {
     if (!(key in patch)) continue
     const expected = patch[key] ?? ''
-    const actual = typeof config[key] === 'string' ? config[key] : ''
+    const actual = config[key] ?? ''
     if (actual !== expected) return false
   }
   if (patch.args !== undefined) {
-    if (!Array.isArray(config.args)) return false
-    const actual = config.args as unknown[]
+    const actual = config.args
     if (actual.length !== patch.args.length) return false
     for (let i = 0; i < patch.args.length; i++) {
       if (actual[i] !== patch.args[i]) return false
     }
   }
   if (patch.env !== undefined) {
-    const env = config.env && typeof config.env === 'object' && !Array.isArray(config.env)
-      ? config.env as Record<string, unknown>
-      : {}
+    const env = config.env
     for (const [k, v] of Object.entries(patch.env)) {
       if (v === null) {
         if (k in env) return false
@@ -228,10 +193,7 @@ function patchApplied(config: Record<string, unknown>, patch: StrategyPatchBody)
     }
   }
   if (patch.restart !== undefined) {
-    const r = config.restart && typeof config.restart === 'object' && !Array.isArray(config.restart)
-      ? config.restart as Record<string, unknown>
-      : null
-    if (!r) return false
+    const r = config.restart
     if (r.enabled !== patch.restart.enabled
       || r.max_attempts !== patch.restart.max_attempts
       || r.backoff_sec !== patch.restart.backoff_sec) return false
@@ -445,8 +407,8 @@ export const useStrategiesStore = defineStore('strategies', () => {
     (configs) => {
       for (const [id, patch] of Object.entries(pendingEdits.value)) {
         const cfg = configs[id]
-        if (!cfg) continue
-        if (!patchApplied(cfg as Record<string, unknown>, patch)) continue
+        if (!cfg || !isStrategyConfig(cfg)) continue
+        if (!patchApplied(cfg, patch)) continue
         const nextPending = { ...pendingEdits.value }
         delete nextPending[id]
         pendingEdits.value = nextPending
@@ -593,6 +555,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
     for (const [id, action] of Object.entries(pendingActions.value)) {
       if (pendingActions.value[id] !== action) continue
       const cfg = processStore.configs[id]
+      const strategyCfg = cfg && isStrategyConfig(cfg) ? cfg : undefined
       const status = processStore.statuses[id]
       const statusChanged = status !== undefined && status !== actionBaselines.get(id)
       if (statusChanged) {
@@ -616,10 +579,10 @@ export const useStrategiesStore = defineStore('strategies', () => {
       }
       let effective = false
       if (action === 'start') {
-        effective = cfg?.enabled === true
+        effective = strategyCfg?.enabled === true
           && (status?.state === 'Starting' || status?.state === 'Running')
       } else if (action === 'stop') {
-        effective = cfg?.enabled === false
+        effective = strategyCfg?.enabled === false
       } else if (action === 'remove') {
         effective = processStore.configsInitialized && !(id in processStore.configs)
       }

@@ -661,7 +661,8 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 覆盖）；`process_status` 的 `display_name` 只作顺序竞态窗口的兜底展示，不回写配置镜像。
    */
   function gatewayDisplayName(name: string): string {
-    const configName = processStore.configs[name]?.['display_name']
+    const cfg = processStore.configs[name]
+    const configName = cfg && 'display_name' in cfg ? cfg.display_name : undefined
     if (typeof configName === 'string' && configName !== '') return configName
     const statusName = processStore.statuses[name]?.display_name
     if (typeof statusName === 'string' && statusName !== '') return statusName

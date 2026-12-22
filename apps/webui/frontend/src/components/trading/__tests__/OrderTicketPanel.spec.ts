@@ -24,6 +24,7 @@ import {
 } from '@/composables/useOrderTicket'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import type {
+  NonStrategyProcessConfig,
   TdOrderRow,
   TdOrdersResponse,
   TdPlaceOrderBody,
@@ -31,6 +32,7 @@ import type {
   TdPositionRow,
   TdPositionsResponse,
   TdStatusPayload,
+  StrategyProcessConfig,
 } from '@/types/api'
 
 // 下单板组件（#554，用户 8080 验收后的紧凑形态）：字段完整性、账户下拉（就绪可选 + 未就绪
@@ -129,6 +131,30 @@ const ordersResponse: TdOrdersResponse = {
 function runGateway(): void {
   useProcessStore().statuses = {
     dztd_ctp: { name: 'dztd_ctp', state: 'Running', pid: 100 },
+  }
+}
+
+function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
+  return {
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+    ...overrides,
+  }
+}
+
+function strategyConfig(overrides: Partial<StrategyProcessConfig> = {}): StrategyProcessConfig {
+  return {
+    category: 'strategy',
+    exe: '/data/stg_demo',
+    kind: 'native',
+    work_dir: '/data',
+    md_source: 'dzmd_ctp',
+    enabled: false,
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+    ...overrides,
   }
 }
 
@@ -364,9 +390,9 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
   it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {
     const process = useProcessStore()
     process.applyProcessConfig({
-      dztd_ctp: {},
-      stg_demo: { category: 'strategy' },
-      stg_stopped: { category: 'strategy' },
+      dztd_ctp: nonStrategyConfig(),
+      stg_demo: strategyConfig(),
+      stg_stopped: strategyConfig(),
     })
     process.statuses = {
       ...process.statuses,

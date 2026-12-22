@@ -4,6 +4,7 @@ import { useProcessStore } from '../process'
 import { marketSourcePending, __resetForTests } from '@/composables/marketSourcePending'
 import { useToastStore } from '@/stores/toast'
 import { marketSourcesApi } from '@/api/marketSources'
+import type { NonStrategyProcessConfig } from '@/types/api'
 
 // Mock API module（process store 的 start/stop/removeSource 走 marketSourcesApi）
 vi.mock('@/api/marketSources', () => ({
@@ -13,6 +14,15 @@ vi.mock('@/api/marketSources', () => ({
     remove: vi.fn(),
   },
 }))
+
+function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
+  return {
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+    ...overrides,
+  }
+}
 
 // 行情源领域共享 pending（marketSourcePending）+ timers，每个用例前重置；
 // 超时路径会调用 useToastStore，需要 active pinia
@@ -61,7 +71,7 @@ describe('useProcessStore', () => {
     // 契约 process: 已移除进程（configs 有条目且不含该进程）的晚到 status 忽略（不重建镜像）
     it('configs 非空且不含该进程时忽略（已移除进程不重建镜像）', () => {
       const store = useProcessStore()
-      store.applyProcessConfig({ dzmd_ctp: { a: 1 } })
+      store.applyProcessConfig({ dzmd_ctp: nonStrategyConfig() })
       store.applyProcessStatus({ name: 'dzmd_removed', state: 'Stopped', pid: 0 })
       expect(store.statuses['dzmd_removed']).toBeUndefined()
     })
@@ -78,18 +88,25 @@ describe('useProcessStore', () => {
     it('全量覆盖写入（key = 进程名）', () => {
       const store = useProcessStore()
       store.applyProcessConfig({
-        dzmd_ctp: { restart: { enabled: true, max_attempts: 5 } },
-        dzmd_other: { restart: { enabled: false } },
+        dzmd_ctp: nonStrategyConfig({ restart: { enabled: true, max_attempts: 5, backoff_sec: 0 } }),
+        dzmd_other: nonStrategyConfig({ restart: { enabled: false, max_attempts: 0, backoff_sec: 5 } }),
       })
-      expect(store.configs['dzmd_ctp']).toEqual({ restart: { enabled: true, max_attempts: 5 } })
-      expect(store.configs['dzmd_other']).toEqual({ restart: { enabled: false } })
+      expect(store.configs['dzmd_ctp']).toEqual(nonStrategyConfig({
+        restart: { enabled: true, max_attempts: 5, backoff_sec: 0 },
+      }))
+      expect(store.configs['dzmd_other']).toEqual(nonStrategyConfig({
+        restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+      }))
     })
 
     it('覆盖天然含删除：后到全量不含的条目消失（契约 process: 条目消失 = 进程已移除）', () => {
       const store = useProcessStore()
-      store.applyProcessConfig({ dzmd_ctp: { a: 1 }, dzmd_other: { b: 2 } })
-      store.applyProcessConfig({ dzmd_ctp: { a: 2 } })
-      expect(store.configs['dzmd_ctp']).toEqual({ a: 2 })
+      store.applyProcessConfig({
+        dzmd_ctp: nonStrategyConfig({ args: ['--v1'] }),
+        dzmd_other: nonStrategyConfig({ args: ['--other'] }),
+      })
+      store.applyProcessConfig({ dzmd_ctp: nonStrategyConfig({ args: ['--v2'] }) })
+      expect(store.configs['dzmd_ctp']).toEqual(nonStrategyConfig({ args: ['--v2'] }))
       expect(store.configs['dzmd_other']).toBeUndefined()
       expect(Object.keys(store.configs)).toEqual(['dzmd_ctp'])
     })
@@ -107,11 +124,14 @@ describe('useProcessStore', () => {
     // 前端聚合（顶栏服务徽章 #199）会把已删除进程的旧状态继续当作现状
     it('全量覆盖时同步清理已移除进程的状态镜像', () => {
       const store = useProcessStore()
-      store.applyProcessConfig({ dzmd_ctp: { a: 1 }, dzmd_other: { b: 2 } })
+      store.applyProcessConfig({
+        dzmd_ctp: nonStrategyConfig(),
+        dzmd_other: nonStrategyConfig({ display_name: 'other' }),
+      })
       store.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 1 })
       store.applyProcessStatus({ name: 'dzmd_other', state: 'Running', pid: 2 })
 
-      store.applyProcessConfig({ dzmd_ctp: { a: 2 } })
+      store.applyProcessConfig({ dzmd_ctp: nonStrategyConfig({ args: ['--changed'] }) })
 
       expect(store.statuses['dzmd_other']).toBeUndefined()
       expect(store.statuses['dzmd_ctp'].state).toBe('Running')  // 仍注册的进程状态保留
@@ -119,7 +139,7 @@ describe('useProcessStore', () => {
 
     it('全量覆盖为空时清空全部状态镜像（全部进程已移除）', () => {
       const store = useProcessStore()
-      store.applyProcessConfig({ dzmd_ctp: { a: 1 } })
+      store.applyProcessConfig({ dzmd_ctp: nonStrategyConfig() })
       store.applyProcessStatus({ name: 'dzmd_ctp', state: 'Running', pid: 1 })
 
       store.applyProcessConfig({})
@@ -342,7 +362,7 @@ describe('useProcessStore', () => {
     it('已移除进程的 RemoveSucceeded 清 pending 但不重建镜像', async () => {
       vi.mocked(marketSourcesApi.remove).mockResolvedValue({ ok: true, id: 1 })
       const store = useProcessStore()
-      store.applyProcessConfig({ dzmd_ctp: { a: 1 } })
+      store.applyProcessConfig({ dzmd_ctp: nonStrategyConfig() })
       await store.removeSource(1, 'dzmd_ctp')
       expect(marketSourcePending.pending['source:1:remove']).toBe(true)
       // 模拟 Remove 帧序：先 118（条目消失）再 116（RemoveSucceeded）

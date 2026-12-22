@@ -100,7 +100,14 @@ interface PrepareOptions {
 async function prepare(options: PrepareOptions = {}): Promise<TdAccountsStoreView> {
   const running = options.running ?? true
   const process = useProcessStore()
-  process.applyProcessConfig({ dztd_ctp: { exe: 'dztd_ctp.exe', display_name: 'CTP 交易接口' } })
+  process.applyProcessConfig({
+    dztd_ctp: {
+      args: [],
+      env: {},
+      restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+      display_name: 'CTP 交易接口',
+    },
+  })
   process.applyProcessStatus({
     name: 'dztd_ctp',
     state: options.state ?? (running ? 'Running' : 'Stopped'),

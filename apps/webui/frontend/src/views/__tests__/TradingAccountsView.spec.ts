@@ -7,7 +7,7 @@ import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import { tdApi } from '@/api/td'
 import { tdGatewaysApi } from '@/api/tdGateways'
-import type { ProcessState } from '@/types/api'
+import type { NonStrategyProcessConfig, ProcessState } from '@/types/api'
 import TradingAccountsView from '../TradingAccountsView.vue'
 
 vi.mock('@/api/td', () => ({
@@ -68,6 +68,15 @@ function loginAsUser(): void {
   }
 }
 
+function nonStrategyConfig(overrides: Partial<NonStrategyProcessConfig> = {}): NonStrategyProcessConfig {
+  return {
+    args: [],
+    env: {},
+    restart: { enabled: false, max_attempts: 0, backoff_sec: 5 },
+    ...overrides,
+  }
+}
+
 /** 登记一个 dztd_* 进程（卡片来源 = process 镜像） */
 function registerGateway(
   name: string,
@@ -77,7 +86,7 @@ function registerGateway(
   const process = useProcessStore()
   process.applyProcessConfig({
     ...process.configs,
-    [name]: { exe: `${name}.exe`, display_name: options.displayName ?? name },
+    [name]: nonStrategyConfig({ display_name: options.displayName ?? name }),
   })
   process.applyProcessStatus({
     name,

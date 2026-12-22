@@ -2,7 +2,7 @@
 // 自 composables/useWebSocket.ts 的 ServerMessage 迁入并扩展（P3 Task 1）
 // 判别联合：data 类型经 WsDataByType 按 type 映射；真源 = 契约单源（schema → types/generated.ts）。
 import type {
-  ProcessStatusPayload, ProgressStatus, LogConfigPayload, AutoLoginPayload, NotifyUiPayload,
+  ProcessStatusPayload, ProcessConfigPayload, ProgressStatus, LogConfigPayload, AutoLoginPayload, NotifyUiPayload,
   MdRtnConfigPayload, MdRtnStatusPayload, ShmConfigView, LogLine,
   SysmonSnapshotPayload, SysmonConfigPayload,
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
@@ -19,7 +19,7 @@ import type {
 export interface WsDataByType {
   snapshot: unknown                              // 结构特殊：Record<instance_id, Partial<DomainPayloads>>（镜像）
   process_status: ProcessStatusPayload
-  process_config: Record<string, unknown>
+  process_config: ProcessConfigPayload
   md_rtn_config: MdRtnConfigPayload
   md_rtn_status: MdRtnStatusPayload
   md_rtn_subscriptions: unknown                  // 待迁（契约 md-subscription）
