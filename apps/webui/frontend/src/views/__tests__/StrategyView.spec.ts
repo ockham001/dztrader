@@ -1460,6 +1460,19 @@ describe('StrategyView · 策略表单标准化（#1073，契约 rest §2.14 / D
     w.unmount()
   })
 
+  it('添加表单：process_config 镜像尚未初始化时显示加载提示，不误报暂无已注册行情源', async () => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+    await openAdd(w)
+    expect(w.find('[data-test="add-md-source-loading"]').exists()).toBe(true)
+    expect(w.find('[data-test="add-md-source-empty"]').exists()).toBe(false)
+    const select = control(w, '行情源 *')
+    expect(select.findAll('option')).toHaveLength(1)
+    w.unmount()
+  })
+
   it('编辑弹窗：未注册旧值以带警告的选项保留，不改则 PATCH 不含 md_source，改选已注册源则携带新值且旧选项仍可选回', async () => {
     const process = useProcessStore()
     process.applyProcessConfig({
@@ -1503,8 +1516,15 @@ describe('StrategyView · 策略表单标准化（#1073，契约 rest §2.14 / D
     await nextTick()
     const select2 = control(w, '行情源 *')
     await select2.setValue('dzmd_ctp')
-    expect(select2.findAll('option').map(o => o.attributes('value'))).toContain('dzmd_legacy')
+    const legacyOption = select2.findAll('option').find(o => o.attributes('value') === 'dzmd_legacy')
+    expect(legacyOption, '编辑弹窗应保留未注册旧值选项').toBeTruthy()
+    expect(legacyOption!.attributes('disabled')).toBeUndefined()
     expect(w.find('[data-test="edit-md-source-warning"]').exists()).toBe(false)
+    // 旧值仍可选回（带未注册警告），再切回已注册源提交
+    await select2.setValue('dzmd_legacy')
+    expect((select2.element as HTMLSelectElement).value).toBe('dzmd_legacy')
+    expect(w.find('[data-test="edit-md-source-warning"]').text()).toContain('未注册')
+    await select2.setValue('dzmd_ctp')
     await w.find('[data-test="edit-submit"]').trigger('click')
     await flushPromises()
     expect(strategiesApi.patch).toHaveBeenLastCalledWith('stg_legacy', { md_source: 'dzmd_ctp' })

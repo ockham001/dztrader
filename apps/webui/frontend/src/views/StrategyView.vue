@@ -200,6 +200,8 @@ const mdSourceOptions = computed<MdSourceOption[]>(() => {
   options.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   return options
 })
+// process_config 快照尚未到达时不得把「尚未加载」误报成「暂无已注册行情源」或「未注册旧值」
+const mdSourcesReady = computed(() => processStore.configsInitialized)
 
 // ===== Python 解释器条件显示（仅入口扩展名 .py，大小写不敏感）=====
 function isPythonEntryPath(exe: string): boolean {
@@ -400,7 +402,7 @@ const editMdSourceOptions = computed<Array<MdSourceOption & { legacy: boolean }>
 
 const editMdSourceWarning = computed(() => {
   const src = editForm.value.md_source
-  if (!src) return ''
+  if (!src || !mdSourcesReady.value) return ''
   if (editLegacyMdSource.value && src === editLegacyMdSource.value) {
     return `当前行情源 ${src} 未注册：保留当前值不修改则不变更；启动策略前请改选已注册行情源`
   }
@@ -409,7 +411,9 @@ const editMdSourceWarning = computed(() => {
 })
 
 function editMdSourceOptionText(option: MdSourceOption & { legacy: boolean }): string {
-  const state = option.legacy ? '未注册' : option.running ? '运行中' : '未运行'
+  const state = !mdSourcesReady.value
+    ? '加载中'
+    : option.legacy ? '未注册' : option.running ? '运行中' : '未运行'
   return `${option.name}（${state}）`
 }
 
@@ -783,7 +787,15 @@ function closeConsoleSettings(): void {
               </option>
             </select>
             <p
-              v-if="mdSourceOptions.length === 0"
+              v-if="!mdSourcesReady"
+              class="strategy-form__hint"
+              role="status"
+              data-test="add-md-source-loading"
+            >
+              正在加载已注册行情源…
+            </p>
+            <p
+              v-else-if="mdSourceOptions.length === 0"
               class="strategy-form__hint"
               data-test="add-md-source-empty"
             >
