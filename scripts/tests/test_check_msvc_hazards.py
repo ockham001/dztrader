@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""tests for scripts/check_msvc_hazards.py 的 R8（#874）与 R6（#908）
+"""tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
-显式丢弃则退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；这一层补的是参数接线、
-输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」这类真实故障）。
+显式丢弃则退出 0；R9 则在真实文件输入下报 `文件:行号: R9:`（同一函数内层块局部变量
+遮蔽外层局部），修复后形态退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
+这一层补的是参数接线、输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」
+这类真实故障）。
 
 selftest 的用例数在这里钉住：内置自测一旦因提前 return 只跑一半，`--selftest` 仍可能
 exit 0，但断言数会变——这是「自测退化」的机械信号（同 scripts/tests/test_ci_gate.py 钉
@@ -26,7 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 10
+EXPECTED_SELFTEST_CASES = 20
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -125,6 +127,42 @@ class MsvcHazardR8Test(unittest.TestCase):
             result = run_checker(str(decl), str(call))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
+
+
+class MsvcHazardR9Test(unittest.TestCase):
+    PRE_1072 = (
+        "void handle_strategy_register() {\n"
+        "    bool duplicate = false;\n"
+        "    try {\n"
+        "        register_strategy();\n"
+        "    } catch (const Exception& e) {\n"
+        "        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;\n"
+        "        (void)duplicate;\n"
+        "    }\n"
+        "}\n"
+    )
+    POST_1072 = PRE_1072.replace("bool duplicate = false;", "bool name_taken = false;")
+
+    def _run_cpp(self, content: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r9_") as tmp:
+            path = Path(tmp) / "shm_manager_frame.cpp"
+            path.write_text(content, encoding="utf-8")
+            return run_checker(path.name, cwd=Path(tmp))
+
+    def test_nested_block_local_shadowing_is_reported(self):
+        result = self._run_cpp(self.PRE_1072)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("shm_manager_frame.cpp:6: R9:", result.stdout)
+        self.assertIn("duplicate", result.stdout)
+        self.assertIn("C4456", result.stdout)
+        self.assertIn("C2220", result.stdout)
+        self.assertIn("rename", result.stdout)
+
+    def test_renamed_outer_local_is_clean(self):
+        result = self._run_cpp(self.POST_1072)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R9:", result.stdout)
 
 
 if __name__ == "__main__":

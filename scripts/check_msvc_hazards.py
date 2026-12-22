@@ -65,14 +65,42 @@ R8 [[nodiscard]] return value discarded by a throw-expectation macro
     unqualified calls match by name, so two same-named functions in different namespaces
     could theoretically be confused.
 
+R9 local variable hides an outer local in the same function (MSVC C4456)
+    MSVC /W4 reports `declaration of 'x' hides previous local declaration` when a
+    local variable declared in a nested block (if / for / while / switch / try /
+    catch / ...) has the same name as an outer local declared earlier in the same
+    function; Release /WX turns it into C2220. Linux GCC only reports this under
+    -Wshadow, which the normal gate does not enable (#1072: run 51093760533,
+    `handle_strategy_register` in apps/master/shm_manager_frame.cpp declared an
+    outer `bool duplicate` and a catch-block `const bool duplicate`, ~13 min of
+    merge delay plus a fix commit). R9 is scoped to locals of one function: a
+    function parameter, class member, namespace/global name or a sibling block is
+    not an outer local for this rule (C4457/C4458/C4459 stay out of scope).
+    The fix is to rename one of the two locals.
+    Known approximations -- zero false positives on the current tree, but this is
+    not a type-aware parser: a function body is recognised from its head
+    (parenthesised parameter list with only trailing qualifiers / trailing return /
+    constructor-initializer list) and declarations are recognised from statement
+    text. Declarations inside lambda bodies, local classes, function-try-blocks,
+    structured bindings and multi-declarator statements after the first name are
+    deliberately skipped (a miss, not a false positive); preprocessor lines are
+    blanked, so a declaration split across #if branches is not modelled, and an
+    unmatched `{` (e.g. #if/#else each opening one) makes the enclosing region
+    scan skip the rest of that region (also a miss, not a false positive). A simple
+    statement whose only tokens look like `Type name` / `a * b` / `a && b` is read
+    as a declaration (the grammar cannot be resolved from text without a symbol
+    table); headers of if/for/while/switch require an initializer, so `if (a && b)`
+    is not misread.
+
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
-   --selftest  run the in-memory R8 fixtures (no workspace writes, no git needed)
+   --selftest  run the in-memory R8/R9 fixtures (no workspace writes, no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
 and every tracked CMakeLists.txt (R7 needs the target graph, not single files).
 Exit 1 on any violation, 0 when clean.
 """
 
 import argparse
+import bisect
 import os
 import re
 import subprocess
@@ -725,6 +753,695 @@ def check_discarded_nodiscard(text, nodiscard_index):
     return errors
 
 
+# ---------------------------------------------------------------------------
+# R9: a local variable in a nested block hides an outer local of the same function.
+# ---------------------------------------------------------------------------
+_R9_CPP_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx")
+_R9_KEYWORDS = frozenset((
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool",
+    "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class",
+    "compl", "concept", "const", "consteval", "constexpr", "constinit", "const_cast",
+    "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete",
+    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern",
+    "false", "float", "for", "friend", "goto", "if", "inline", "int", "long",
+    "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
+    "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast",
+    "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
+    "static_cast", "struct", "switch", "template", "this", "thread_local", "throw",
+    "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "override",
+    "final",
+))
+_R9_TYPE_KEYWORDS = frozenset((
+    "void", "bool", "char", "char8_t", "char16_t", "char32_t", "wchar_t", "short",
+    "int", "long", "float", "double", "signed", "unsigned", "auto",
+))
+_R9_LEADING_QUALIFIERS = frozenset((
+    "static", "extern", "thread_local", "inline", "constexpr", "consteval",
+    "constinit", "register", "typename", "mutable",
+))
+_R9_CV_QUALIFIERS = frozenset(("const", "volatile"))
+_R9_NO_DECL_STATEMENT_STARTS = frozenset((
+    "return", "break", "continue", "goto", "throw", "delete", "new", "using",
+    "typedef", "static_assert", "asm", "co_return", "co_yield", "co_await",
+    "namespace", "template", "class", "struct", "union", "enum", "friend",
+    "operator", "public", "private", "protected", "sizeof", "typeid",
+    "static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "noexcept",
+    "alignof", "true", "false", "nullptr", "this",
+))
+_R9_TOKEN_RE = re.compile(
+    r'(?P<space>\s+)'
+    r'|(?P<ident>[A-Za-z_]\w*)'
+    r"|(?P<number>[0-9][A-Za-z0-9_.']*)"
+    r'|(?P<op>::|->|&&|\|\||==|!=|<=|>=|\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|\.\.\.)'
+    r'|(?P<punct>.)',
+    re.S)
+
+
+def _r9_is_ident(value):
+    return bool(value) and (value[0].isalpha() or value[0] == "_") and all(
+        ch.isalnum() or ch == "_" for ch in value)
+
+
+def _r9_tokenize(view):
+    """Split the sanitized view into (token, offset) pairs (whitespace dropped)."""
+    tokens = []
+    for match in _R9_TOKEN_RE.finditer(view):
+        if match.lastgroup == "space":
+            continue
+        tokens.append((match.group(0), match.start()))
+    return tokens
+
+
+def _r9_match_brackets(tokens):
+    """Map opening bracket token index -> closing index (and back), best effort."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    match = {}
+    stack = []
+    for idx, (value, _) in enumerate(tokens):
+        if value in pairs:
+            stack.append((value, idx))
+        elif value in (")", "]", "}"):
+            if stack and pairs[stack[-1][0]] == value:
+                _, open_idx = stack.pop()
+                match[open_idx] = idx
+                match[idx] = open_idx
+            else:
+                # Mismatched bracket: drop the pending opens so later pairs are not
+                # attributed across the malformed region (conservative).
+                stack.clear()
+    return match
+
+
+def _r9_blank_preprocessor(view):
+    """Blank preprocessor lines (including backslash continuations), keeping newlines."""
+    lines = view.split("\n")
+    out = []
+    continued = False
+    for line in lines:
+        is_directive = continued or line.lstrip().startswith("#")
+        if is_directive:
+            continued = line.rstrip().endswith("\\")
+            out.append(" " * len(line))
+        else:
+            continued = False
+            out.append(line)
+    return "\n".join(out)
+
+
+def _r9_skip_attributes(tokens, i):
+    """Skip one or more leading ``[[...]]`` attribute groups; None when unbalanced."""
+    n = len(tokens)
+    while i + 1 < n and tokens[i][0] == "[" and tokens[i + 1][0] == "[":
+        depth = 0
+        j = i
+        while j < n:
+            value = tokens[j][0]
+            if value == "[":
+                depth += 1
+            elif value == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n:
+            return None
+        i = j + 1
+    return i
+
+
+def _r9_skip_paren(tokens, open_index):
+    """Return the index after the balanced ``(...)`` starting at open_index."""
+    depth = 0
+    for j in range(open_index, len(tokens)):
+        value = tokens[j][0]
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        elif value == ";":
+            return None
+    return None
+
+
+def _r9_skip_angle(tokens, open_index):
+    """Return the index after a balanced template-argument list; None on failure."""
+    angle = 0
+    nest = 0
+    for j in range(open_index, len(tokens)):
+        value = tokens[j][0]
+        if value in ("(", "[", "{"):
+            nest += 1
+        elif value in (")", "]", "}"):
+            if nest > 0:
+                nest -= 1
+        elif nest == 0:
+            if value == "<":
+                angle += 1
+            elif value == ">":
+                angle -= 1
+                if angle == 0:
+                    return j + 1
+            elif value == ";":
+                return None
+    return None
+
+
+def _r9_declarator_name(tokens, require_init=False):
+    """Return (name, offset) of the first declarator, or None.
+
+    Conservative by design: only a storage/qualifier prefix, a builtin or qualified
+    (optionally templated) type, optional pointer/reference/cv modifiers and a simple
+    declarator name are accepted. Function pointers, structured bindings, elaborated
+    class/enum types and later comma-separated declarators are skipped (misses, not
+    false positives). ``require_init`` restricts to declarations with an initializer
+    and is used for if/while/switch/for headers, where ``a && b`` would otherwise be
+    indistinguishable from ``Foo&& b``.
+    """
+    n = len(tokens)
+    if not n:
+        return None
+    i = 0
+    while True:
+        after = _r9_skip_attributes(tokens, i)
+        if after is None:
+            return None
+        i = after
+        if i < n and (tokens[i][0] in _R9_LEADING_QUALIFIERS
+                      or tokens[i][0] in _R9_CV_QUALIFIERS):
+            i += 1
+            continue
+        if i + 1 < n and tokens[i][0] == "alignas" and tokens[i + 1][0] == "(":
+            after = _r9_skip_paren(tokens, i + 1)
+            if after is None:
+                return None
+            i = after
+            continue
+        break
+    if i >= n:
+        return None
+    value = tokens[i][0]
+    if value == "decltype" and i + 1 < n and tokens[i + 1][0] == "(":
+        after = _r9_skip_paren(tokens, i + 1)
+        if after is None:
+            return None
+        i = after
+    elif value in _R9_TYPE_KEYWORDS:
+        while i < n and (tokens[i][0] in _R9_TYPE_KEYWORDS
+                         or tokens[i][0] in _R9_CV_QUALIFIERS):
+            i += 1
+    elif value == "::" or (_r9_is_ident(value) and value not in _R9_KEYWORDS):
+        if value == "::":
+            i += 1
+            if i >= n or not _r9_is_ident(tokens[i][0]) or tokens[i][0] in _R9_KEYWORDS:
+                return None
+        while True:
+            if i >= n or not _r9_is_ident(tokens[i][0]) or tokens[i][0] in _R9_KEYWORDS:
+                return None
+            i += 1
+            if i < n and tokens[i][0] == "<":
+                after = _r9_skip_angle(tokens, i)
+                if after is None:
+                    return None
+                i = after
+            if i < n and tokens[i][0] == "::":
+                i += 1
+                continue
+            break
+    else:
+        return None
+    while i < n:
+        after = _r9_skip_attributes(tokens, i)
+        if after is None:
+            return None
+        if after != i:
+            i = after
+            continue
+        value = tokens[i][0]
+        if value in ("*", "&", "&&") or value in _R9_CV_QUALIFIERS:
+            i += 1
+            continue
+        if i + 1 < n and tokens[i][0] == "alignas" and tokens[i + 1][0] == "(":
+            after = _r9_skip_paren(tokens, i + 1)
+            if after is None:
+                return None
+            i = after
+            continue
+        if (value.startswith("__") and i + 1 < n and tokens[i + 1][0] == "("):
+            after = _r9_skip_paren(tokens, i + 1)
+            if after is None:
+                return None
+            i = after
+            continue
+        break
+    if i >= n:
+        return None
+    name_token = tokens[i]
+    if not _r9_is_ident(name_token[0]) or name_token[0] in _R9_KEYWORDS:
+        return None
+    i += 1
+    if require_init:
+        if i >= n or tokens[i][0] not in ("=", "{"):
+            return None
+    elif i < n and tokens[i][0] not in ("=", ",", "(", "{", "[", ":", ";"):
+        return None
+    return name_token
+
+
+def _r9_split_top_level(tokens, delimiters):
+    """Split tokens at depth-0 delimiters (parentheses/brackets/braces tracked)."""
+    parts = []
+    current = []
+    depth = 0
+    for tok in tokens:
+        value = tok[0]
+        if value in ("(", "[", "{"):
+            depth += 1
+        elif value in (")", "]", "}"):
+            if depth > 0:
+                depth -= 1
+        elif depth == 0 and value in delimiters:
+            parts.append(current)
+            current = []
+            continue
+        current.append(tok)
+    parts.append(current)
+    return parts
+
+
+def _r9_header_declarations(inner, keyword):
+    """Return declarations introduced in an if/for/while/switch header."""
+    names = []
+    semicolon_parts = _r9_split_top_level(inner, {";"})
+    if len(semicolon_parts) >= 2:
+        found = _r9_declarator_name(semicolon_parts[0], require_init=True)
+        if found:
+            names.append(found)
+        return names
+    if keyword == "for":
+        colon_parts = _r9_split_top_level(inner, {":"})
+        if len(colon_parts) >= 2:
+            found = _r9_declarator_name(colon_parts[0], require_init=False)
+            if found:
+                names.append(found)
+        return names
+    found = _r9_declarator_name(inner, require_init=True)
+    if found:
+        names.append(found)
+    return names
+
+
+def _r9_head_has_assign(tokens, start, end, match):
+    """True when a '=' appears at top level in a declaration head (not template/params)."""
+    k = start
+    angle = 0
+    while k < end:
+        value = tokens[k][0]
+        if value == "operator":
+            k += 1
+            while k < end and tokens[k][0] != "(":
+                k += 1
+            continue
+        if value in ("(", "["):
+            close = match.get(k)
+            if close is not None and close < end:
+                k = close + 1
+                continue
+            k += 1
+            continue
+        if value == "<":
+            angle += 1
+        elif value == ">":
+            if angle > 0:
+                angle -= 1
+        elif value == "=" and angle == 0:
+            return True
+        k += 1
+    return False
+
+
+def _r9_valid_function_tail(tokens, start, end, match):
+    """Validate the tokens after the parameter list of a function definition."""
+    k = start
+    while k < end:
+        value = tokens[k][0]
+        if value in ("->", ":", "requires"):
+            return True  # trailing return type / ctor init list / requires-clause
+        if value in ("const", "volatile", "override", "final", "mutable", "noexcept",
+                     "throw", "&", "&&", "constexpr"):
+            k += 1
+            if value in ("noexcept", "throw") and k < end and tokens[k][0] == "(":
+                close = match.get(k)
+                if close is None or close >= end:
+                    return False
+                k = close + 1
+            continue
+        if value == "[" and k + 1 < end and tokens[k + 1][0] == "[":
+            depth = 0
+            j = k
+            while j < end:
+                if tokens[j][0] == "[":
+                    depth += 1
+                elif tokens[j][0] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= end:
+                return False
+            k = j + 1
+            continue
+        if value in ("__attribute__", "__declspec") and k + 1 < end \
+                and tokens[k + 1][0] == "(":
+            close = match.get(k + 1)
+            if close is None or close >= end:
+                return False
+            k = close + 1
+            continue
+        if _r9_is_ident(value) and value.isupper():
+            k += 1
+            continue
+        return False
+    return True
+
+
+def _r9_is_function_head(tokens, start, end, match):
+    if start >= end or _r9_head_has_assign(tokens, start, end, match):
+        return False
+    k = start
+    while k < end:
+        value = tokens[k][0]
+        if value == "[":
+            close = match.get(k)
+            if close is not None and close < end:
+                k = close + 1
+                continue
+            k += 1
+            continue
+        if value != "(":
+            k += 1
+            continue
+        close = match.get(k)
+        if close is None or close >= end:
+            return False
+        plausible = False
+        if k > start:
+            prev = tokens[k - 1][0]
+            if prev == "operator":
+                plausible = False
+            elif _r9_is_ident(prev):
+                plausible = prev not in _R9_KEYWORDS
+            elif prev in (")", "]", "}"):
+                plausible = False
+            launch = max(start, k - 4)
+            if not plausible and any(tokens[idx][0] == "operator"
+                                     for idx in range(launch, k)):
+                plausible = True
+        if plausible:
+            if _r9_valid_function_tail(tokens, close + 1, end, match):
+                return True
+        k = close + 1
+    return False
+
+
+def _r9_is_namespace_head(tokens, start, end):
+    values = [tok[0] for tok in tokens[start:end]]
+    if values and values[0] == "inline":
+        values = values[1:]
+    if not values or values[0] != "namespace":
+        return False
+    rest = values[1:]
+    if not rest:
+        return True
+    if len(rest) % 2 == 0:
+        return False
+    for idx, value in enumerate(rest):
+        if idx % 2 == 0:
+            if not _r9_is_ident(value) or value in _R9_KEYWORDS:
+                return False
+        elif value != "::":
+            return False
+    return True
+
+
+def _r9_is_class_head(tokens, start, end):
+    return any(tokens[idx][0] in ("class", "struct", "union", "enum")
+               for idx in range(start, end))
+
+
+def _r9_is_linkage_head(tokens, start, end):
+    values = [tok[0] for tok in tokens[start:end]]
+    return values == ["extern"]
+
+
+def _r9_scan_function(tokens, match, open_i, close_i, report, line_of):
+    """Walk one function body and report nested-block locals that hide outer locals."""
+
+    def declare(scope, name_token, outer_scopes):
+        name, offset = name_token
+        if name in scope:
+            return  # same-scope duplicate is a compile error, not C4456
+        line = line_of(offset)
+        for outer in reversed(outer_scopes):
+            if name in outer:
+                report(name, line, outer[name])
+                break
+        scope[name] = line
+
+    def skip_case_label(i, limit):
+        j = i + 1
+        depth = 0
+        while j < limit:
+            value = tokens[j][0]
+            if value in ("(", "[", "{"):
+                depth += 1
+            elif value in (")", "]", "}"):
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0 and value == ":":
+                return j + 1
+            elif depth == 0 and value == ";":
+                return j
+            j += 1
+        return limit
+
+    def statement_span(start, limit):
+        j = start
+        while j < limit:
+            value = tokens[j][0]
+            if value == ";":
+                return j, j + 1
+            if value in ("(", "[", "{"):
+                close = match.get(j)
+                if close is None or close >= limit:
+                    return j, j + 1
+                j = close + 1
+                continue
+            j += 1
+        return limit, limit
+
+    def parse_body(start, limit, outers):
+        if start >= limit:
+            return limit
+        if tokens[start][0] == "{":
+            close = match.get(start)
+            if close is None or close >= limit:
+                return limit
+            parse_block(start, close, outers)
+            return close + 1
+        body_scope = {}
+        return parse_stmt(start, limit, outers, body_scope)
+
+    def parse_catch(start, limit, outers):
+        j = start + 1
+        if j < limit and tokens[j][0] == "(":
+            close = match.get(j)
+            if close is None or close >= limit:
+                return start + 1
+            j = close + 1  # catch parameter is a parameter, never an R9 local
+        return parse_body(j, limit, outers)
+
+    def parse_if(start, limit, outers, scope):
+        j = start + 1
+        if j < limit and tokens[j][0] == "constexpr":
+            j += 1
+        if j >= limit or tokens[j][0] != "(":
+            return start + 1
+        close = match.get(j)
+        if close is None or close >= limit:
+            return start + 1
+        inner_outers = outers + [scope]
+        header_scope = {}
+        for name_token in _r9_header_declarations(tokens[j + 1:close], "if"):
+            declare(header_scope, name_token, inner_outers)
+        body_outers = inner_outers + [header_scope]
+        after = parse_body(close + 1, limit, body_outers)
+        if after < limit and tokens[after][0] == "else":
+            after = parse_body(after + 1, limit, body_outers)
+        return after
+
+    def parse_loop_header(start, limit, outers, scope, keyword):
+        j = start + 1
+        if j >= limit or tokens[j][0] != "(":
+            return start + 1
+        close = match.get(j)
+        if close is None or close >= limit:
+            return start + 1
+        inner_outers = outers + [scope]
+        header_scope = {}
+        for name_token in _r9_header_declarations(tokens[j + 1:close], keyword):
+            declare(header_scope, name_token, inner_outers)
+        return parse_body(close + 1, limit, inner_outers + [header_scope])
+
+    def parse_try(start, limit, outers, scope):
+        after = parse_body(start + 1, limit, outers + [scope])
+        while after < limit and tokens[after][0] == "catch":
+            after = parse_catch(after, limit, outers + [scope])
+        return after
+
+    def parse_do(start, limit, outers, scope):
+        after = parse_body(start + 1, limit, outers + [scope])
+        if after < limit and tokens[after][0] == "while":
+            j = after + 1
+            if j < limit and tokens[j][0] == "(":
+                close = match.get(j)
+                if close is not None and close < limit:
+                    j = close + 1
+            if j < limit and tokens[j][0] == ";":
+                j += 1
+            return j
+        return after
+
+    def parse_stmt(start, limit, outers, scope):
+        value = tokens[start][0]
+        if value == "if":
+            return parse_if(start, limit, outers, scope)
+        if value == "for":
+            return parse_loop_header(start, limit, outers, scope, "for")
+        if value == "while":
+            return parse_loop_header(start, limit, outers, scope, "while")
+        if value == "switch":
+            return parse_loop_header(start, limit, outers, scope, "switch")
+        if value == "try":
+            return parse_try(start, limit, outers, scope)
+        if value == "do":
+            return parse_do(start, limit, outers, scope)
+        if value == "else":
+            return parse_body(start + 1, limit, outers + [scope])
+        if value == "catch":
+            return parse_catch(start, limit, outers + [scope])
+        if value == "{":
+            close = match.get(start)
+            if close is None or close >= limit:
+                return limit
+            parse_block(start, close, outers + [scope])
+            return close + 1
+        end, after = statement_span(start, limit)
+        if value not in _R9_NO_DECL_STATEMENT_STARTS:
+            found = _r9_declarator_name(tokens[start:end], require_init=False)
+            if found:
+                declare(scope, found, outers)
+        return after
+
+    def parse_block(open_index, close_index, outers):
+        scope = {}
+        i = open_index + 1
+        while i < close_index:
+            value = tokens[i][0]
+            if value in (";", "}"):
+                i += 1
+                continue
+            if value in ("case", "default"):
+                after = skip_case_label(i, close_index)
+                i = after if after > i else i + 1
+                continue
+            if (_r9_is_ident(value) and i + 1 < close_index
+                    and tokens[i + 1][0] == ":"):
+                i += 2
+                continue
+            after = parse_stmt(i, close_index, outers, scope)
+            if after is None or after <= i:
+                break
+            i = after
+
+    parse_block(open_i, close_i, [])
+
+
+def check_shadowed_local(path, text):
+    """R9: report nested-block locals that hide an outer local of the same function."""
+    if not path.endswith(_R9_CPP_SUFFIXES):
+        return []
+    view = _r9_blank_preprocessor(_scan_view(text))
+    if "{" not in view:
+        return []
+    tokens = _r9_tokenize(view)
+    if not tokens:
+        return []
+    match = _r9_match_brackets(tokens)
+    line_starts = [0]
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def line_of(offset):
+        return bisect.bisect_right(line_starts, offset)
+
+    errors = []
+
+    def report(name, inner_line, outer_line):
+        errors.append(
+            (inner_line,
+             "R9: local '%s' hides previous local declaration of '%s' at line %d in "
+             "the same function -> MSVC C4456 under /W4 /WX (C2220); rename the inner "
+             "local (e.g. '%s_inner') or the outer one" % (name, name, outer_line, name)))
+
+    def scan_region(start, end, kind):
+        i = start
+        while i < end:
+            value = tokens[i][0]
+            if value in (";", "}"):
+                i += 1
+                continue
+            item_start = i
+            j = i
+            while j < end:
+                value = tokens[j][0]
+                if value == ";":
+                    i = j + 1
+                    break
+                if value == "{":
+                    close = match.get(j)
+                    if close is None or close >= end:
+                        i = end
+                        break
+                    if _r9_is_function_head(tokens, item_start, j, match):
+                        _r9_scan_function(tokens, match, j, close, report, line_of)
+                    elif _r9_is_namespace_head(tokens, item_start, j):
+                        scan_region(j + 1, close, "namespace")
+                    elif _r9_is_class_head(tokens, item_start, j):
+                        scan_region(j + 1, close, "class")
+                    elif _r9_is_linkage_head(tokens, item_start, j):
+                        scan_region(j + 1, close, "namespace")
+                    i = close + 1
+                    break
+                if value == "}":
+                    i = j
+                    break
+                if value in ("(", "["):
+                    close = match.get(j)
+                    if close is not None and close < end:
+                        j = close + 1
+                        continue
+                j += 1
+            else:
+                i = end
+
+    scan_region(0, len(tokens), "global")
+    return errors
+
+
 _SELFTEST_DECLS = """\
 #pragma once
 #include <optional>
@@ -761,7 +1478,7 @@ public:
 
 
 def run_selftest():
-    """Verify R8 against in-memory fixtures (never touches the worktree, needs no git)."""
+    """Verify R8 and R9 against in-memory fixtures (no worktree writes, no git needed)."""
     failures = 0
     cases = 0
 
@@ -910,6 +1627,177 @@ void used_value_is_not_discarded() {
 """
     run_case("chained_call_negative", used_value_neg, [])
 
+    def run_r9_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        errors = check_shadowed_local("fixture.cpp", body)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R9:"):
+                problems.append("message is not an R9 finding: %r" % message)
+            if "C4456" not in message or "/WX" not in message or "C2220" not in message:
+                problems.append("message lacks C4456 /WX C2220 context: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    pre_1072 = """\
+#include "fixture.h"
+
+void handle_strategy_register() {
+    bool duplicate = false;
+    if (duplicate) {
+        return;
+    }
+    try {
+        register_strategy();
+    } catch (const Exception& e) {
+        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        (void)duplicate;
+    }
+}
+"""
+    run_r9_case(
+        "r9_pre_1072_duplicate_catch",
+        pre_1072,
+        [line_of(pre_1072, "const bool duplicate = e.code()")],
+        expect_in_message=("R9:", "duplicate", "C4456", "/WX", "C2220", "rename"))
+
+    post_1072 = """\
+#include "fixture.h"
+
+void handle_strategy_register() {
+    bool name_taken = false;
+    try {
+        register_strategy();
+    } catch (const Exception& e) {
+        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        (void)duplicate;
+    }
+}
+"""
+    run_r9_case("r9_post_1072_name_taken_negative", post_1072, [])
+
+    sibling_blocks = """\
+void sibling_blocks() {
+    {
+        int temp = 1;
+        (void)temp;
+    }
+    {
+        int temp = 2;
+        (void)temp;
+    }
+}
+"""
+    run_r9_case("r9_sibling_blocks_negative", sibling_blocks, [])
+
+    nested_if = """\
+void nested_if() {
+    int count = 0;
+    if (count == 0) {
+        int count = 1;
+        (void)count;
+    }
+}
+"""
+    run_r9_case(
+        "r9_nested_if_shadow",
+        nested_if,
+        [line_of(nested_if, "int count = 1;")],
+        expect_in_message=("count",))
+
+    class_namespace = """\
+namespace sample {
+int shared = 0;
+}
+
+class Widget {
+public:
+    int count = 0;
+    void reset() {
+        int count = 1;
+        (void)count;
+    }
+};
+
+void function_local() {
+    int shared = 1;
+    (void)shared;
+}
+"""
+    # Class members and namespace/global names are not C4456 outer locals; this rule
+    # checks only locals of the same function (C4457/C4458/C4459 are out of scope).
+    run_r9_case("r9_class_member_and_namespace_negative", class_namespace, [])
+
+    parameter_negative = """\
+void with_parameter(int count) {
+    {
+        int count = 2;
+        (void)count;
+    }
+}
+"""
+    run_r9_case("r9_function_parameter_negative", parameter_negative, [])
+
+    same_scope_negative = """\
+void same_scope() {
+    int value = 1;
+    int value = 2;
+    (void)value;
+}
+"""
+    run_r9_case("r9_same_scope_duplicate_negative", same_scope_negative, [])
+
+    lambda_negative = """\
+void lambda_ignored() {
+    int value = 1;
+    auto f = [value]() {
+        int value = 2;
+        (void)value;
+    };
+    (void)f;
+}
+"""
+    # Lambda bodies are deliberately not scanned (conservative; documented in R9).
+    run_r9_case("r9_lambda_body_ignored_negative", lambda_negative, [])
+
+    expressions_negative = """\
+void calls_and_expressions() {
+    int value = 0;
+    consume(value);
+    value = 1;
+    value++;
+    if (value) {
+        consume(value);
+    }
+}
+"""
+    run_r9_case("r9_calls_and_expressions_negative", expressions_negative, [])
+
+    for_init = """\
+void loops() {
+    int i = 0;
+    for (int i = 0; i < 3; ++i) {
+        (void)i;
+    }
+}
+"""
+    run_r9_case(
+        "r9_for_init_shadow",
+        for_init,
+        [line_of(for_init, "for (int i = 0;")],
+        expect_in_message=("i",))
+
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
         return 1
@@ -931,14 +1819,15 @@ def check_file(path, nodiscard_index):
     errors += check_ctp_api_dll_next_to_tests(path, text)
     errors += check_output_name_collision(path, text)
     errors += check_discarded_nodiscard(text, nodiscard_index)
+    errors += check_shadowed_local(path, text)
     return sorted(set(errors))
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="check for Windows/MSVC-only build hazards (R1-R8)")
+        description="check for Windows/MSVC-only build hazards (R1-R9)")
     parser.add_argument("--selftest", action="store_true",
-                        help="run the in-memory R8 fixtures (worktree untouched)")
+                        help="run the in-memory R8/R9 fixtures (worktree untouched)")
     parser.add_argument("files", nargs="*",
                         help="files to scan (default: tracked sources)")
     args = parser.parse_args(argv)
