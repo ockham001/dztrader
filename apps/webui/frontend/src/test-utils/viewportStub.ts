@@ -137,11 +137,14 @@ export function installViewport(width: number, height = 768): ViewportController
 export interface IntersectionObserverController {
   /** 让所有已 observe 目标以 `isIntersecting` 触发一次回调（默认 true） */
   trigger(isIntersecting?: boolean): void
+  /** 仍在观察中的观察者构造参数（含 rootMargin；供断言「约一屏」取 px 等） */
+  observedOptions(): IntersectionObserverInit[]
 }
 
 interface FakeObserverRecord {
   callback: IntersectionObserverCallback
   observed: Set<Element>
+  options: IntersectionObserverInit
 }
 
 /**
@@ -162,7 +165,7 @@ export function installIntersectionObserver(): IntersectionObserverController {
     private readonly record: FakeObserverRecord
 
     constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
-      this.record = { callback, observed: new Set() }
+      this.record = { callback, observed: new Set(), options: options ?? {} }
       observers.add(this.record)
       this.root = options?.root ?? null
       this.rootMargin = options?.rootMargin ?? '0px'
@@ -203,6 +206,9 @@ export function installIntersectionObserver(): IntersectionObserverController {
         }))
         record.callback(entries, {} as IntersectionObserver)
       }
+    },
+    observedOptions(): IntersectionObserverInit[] {
+      return [...observers].map(record => record.options)
     },
   }
 }

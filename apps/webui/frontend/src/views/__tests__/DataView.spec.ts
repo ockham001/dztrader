@@ -95,6 +95,12 @@ const dataViewSource = readFileSync(
   'utf8',
 )
 
+/** 布局样式表源码：#1075 顺序加载条件与 dashboard.css 的 `@media` 条件对齐断言用 */
+const dashboardCssSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'assets', 'css', 'dashboard.css'),
+  'utf8',
+)
+
 /**
  * 取 DataView.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配）。
  *
@@ -1967,6 +1973,12 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     const button = wrapper.find('[data-test="data-load-more"]')
     expect(button.text()).toBe('加载更多')
     expect(button.attributes('disabled')).toBeUndefined()
+    // #1075 审查收敛：触底提前量取约一屏 px（不用相对 root 宽度的百分比 rootMargin）
+    const margins = io.observedOptions().map(options => options.rootMargin)
+    expect(margins.length).toBeGreaterThan(0)
+    expect(margins.every(margin => (
+      margin === `0px 0px ${Math.round(window.innerHeight)}px 0px`
+    ))).toBe(true)
     wrapper.unmount()
   })
 
@@ -2345,6 +2357,18 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     expect(wrapper.find('[data-row-index="0"]').text()).toContain('new-0')
     expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
 
+    // 旧的「加载更多」仍在飞但新查询已完成：按钮可用，新查询下一页可继续加载
+    // （不在飞标志把点击静默吞掉；旧请求只能按请求序号丢弃）
+    await clickLoadMore(wrapper)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 200,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    expect(wrapper.find('[data-row-index="200"]').text()).toContain('new-200')
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
+
     // 旧的加载更多响应（独特 old- 标记）迟到：必须被丢弃，不得覆盖 / 追加
     pending.resolve({
       available: true,
@@ -2355,13 +2379,87 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     expect(wrapper.text()).not.toContain('old-')
     expect(wrapper.find('[data-row-index="0"]').text()).toContain('new-0')
     expect(wrapper.find('[data-row-index="199"]').text()).toContain('new-199')
-    expect(wrapper.find('[data-row-index="200"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(200)
-    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-row-index="200"]').text()).toContain('new-200')
+    expect(wrapper.find('[data-row-index="399"]').text()).toContain('new-399')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(400)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 400 / 共 1000 行')
     const buttonAfter = wrapper.find('[data-test="data-load-more"]')
     expect(buttonAfter.text()).toBe('加载更多')
     expect(buttonAfter.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
+  })
+
+  it('进入顺序模式且无已加载前缀（桌面深位置删除后缩窄视口）：自动补拉 offset=0 第一页', async () => {
+    loginAs('admin')
+    const viewport = installViewport(1440, 900)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+
+    // 桌面随机定位到深位置（删除前锚点 = 500 行）。用真实定时器等 150 ms 防抖：
+    // fake timers 推进会挂高新渲染 DOM 的 Vue invoker.attached，切换回真实时间后
+    // 其事件时间戳更早会被 Vue 忽略（测试时序问题，不是实现缺陷）。
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    ;(scroller.element as HTMLElement).scrollTop = 500 * 36
+    await scroller.trigger('scroll')
+    await new Promise(resolve => setTimeout(resolve, 160))
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 500,
+      limit: PAGE_SIZE,
+    })
+
+    // 桌面删除：refreshAfterDelete(500) 重置行窗口后只加载 [500, 700)，已加载前缀为 0
+    await toggleRow(wrapper, 500)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 500,
+      limit: PAGE_SIZE,
+    })
+    expect(rowsMock.mock.calls.filter(([query]) => query.offset === 0).length).toBe(1)
+
+    // 缩窄视口：没有已加载前缀 → 进入顺序模式时自动补拉第一页
+    viewport.setSize(375, 768)
+    await flushAsync()
+    expect(scrollerOf(wrapper).props('pageMode')).toBe(true)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 200 / 共 1000 行')
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('row-0')
+    wrapper.unmount()
+  })
+
+  it('加载更多期间 total 变小：保留旧已加载前缀并夹紧计数（已加载 150 / 共 150 行）', async () => {
+    installViewport(375)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    // offset=200 已越过新 total=150（契约：offset >= total 回空 items，不是错误）
+    rowsMock.mockResolvedValueOnce({ available: true, total: 150, items: [] })
+
+    await clickLoadMore(wrapper)
+    expect(wrapper.find('[data-test="data-loaded-count"]').text()).toBe('已加载 150 / 共 150 行')
+    expect(wrapper.findAll('[data-test="data-row"]')).toHaveLength(150)
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('row-0')
+    expect(wrapper.find('[data-row-index="149"]').text()).toContain('row-149')
+    const button = wrapper.find('[data-test="data-load-more"]')
+    expect(button.text()).toBe('已全部加载')
+    expect(button.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('顺序加载条件与 dashboard.css 布局 @media 同条件对齐（同一字面量，改一处即红）', () => {
+    const match = /const SEQUENTIAL_MEDIA_QUERY = '([^']+)'/.exec(dataViewSource)
+    expect(match, 'DataView.vue 缺少 SEQUENTIAL_MEDIA_QUERY 常量').not.toBeNull()
+    const mediaQuery = match![1]
+    expect(mediaQuery).toBe('(max-width: 1024px), (max-height: 600px)')
+    expect(dashboardCssSource).toContain(`@media ${mediaQuery}`)
   })
 
   it('降级（窄屏 available:false）：显示降级提示、无行、无 load-more footer、不显示 0 行', async () => {

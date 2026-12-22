@@ -93,8 +93,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   const sequentialLoaded = ref(0)
   /** 行查询进行中（窄屏「加载更多」按钮据此禁用 / 显示「加载中…」） */
   const rowsLoading = ref(false)
-  /** 顺序加载下一页进行中（连续触底 / 连点按钮只发一次请求） */
-  const loadingMore = ref(false)
 
   // ===== 查询条件（#699 / 契约 rest §2.11.3）=====
   /** 服务端排序；`null` = 后端业务键升序（默认序，不是「未排序」的同义词） */
@@ -187,7 +185,9 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     total.value = nextTotal
 
     // #1075：total 变化重建行槽数组时保留已有已加载行（把旧数组里 row !== null 的槽复制到
-    // 同 index 再覆写本次 items），避免窄屏并发 total 变化丢失已加载前缀。
+    // 同 index 再覆写本次 items），避免窄屏并发 total 变化丢失已加载前缀。该保留对桌面
+    // 形态同样生效：外部改库导致 total 变化时旧前缀行会暂留到下一次滚动请求覆写 / 刷新，
+    // 而不是全部退化为骨架——窄屏前缀不丢失的必要代价（#1075 实现审查已记录该桌面侧影响）。
     const previous = rows.value
     let next: DataBrowserRowSlot[]
     if (previous.length === nextTotal) {
@@ -304,21 +304,17 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
    * 顺序加载下一页（#1075 / 契约 rest §2.11.1 + §4）：`offset` = 已加载行数、`limit` 仍为
    * `DATA_BROWSER_PAGE_SIZE`，响应追加进同一行数组。
    *
-   * - 守卫在第一次 `await` 之前同步置 `loadingMore`：连续触底 / 连点按钮 / 按钮与触底并发
-   *   都只发一次请求；
+   * - 守卫只看 `rowsLoading`：它在 `loadRows` 内、第一次 `await` 之前同步置位（本函数同步
+   *   调用 `loadRows`，中间无交错），连续触底 / 连点按钮 / 按钮与触底并发都只发一次请求；
+   *   查询变化时 `resetRows()` 复位它并由 `requestSeq` 丢弃在飞响应，不再维护第二个在飞标志；
    * - 已加载完全部行（`sequentialLoaded >= total`）直接返回（不发越界请求）；
-   * - 失败由 `loadRows` 写 `rowsError`，`finally` 复位 `loadingMore`，而 `rowsLoading` 在
-   *   请求 settle 后已复位，因此按钮自动恢复可重试。
+   * - 失败由 `loadRows` 写 `rowsError` 并在最新请求 settle 后复位 `rowsLoading`，按钮自动
+   *   恢复可重试。
    */
   async function loadNextPage(): Promise<void> {
-    if (loadingMore.value || rowsLoading.value) return
+    if (rowsLoading.value) return
     if (total.value !== null && sequentialLoaded.value >= total.value) return
-    loadingMore.value = true
-    try {
-      await loadRows(sequentialLoaded.value)
-    } finally {
-      loadingMore.value = false
-    }
+    await loadRows(sequentialLoaded.value)
   }
 
   /**
@@ -558,7 +554,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     tables, tablesLoading, tablesError, selectedTableName,
     rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,
-    sequentialLoaded, rowsLoading, loadingMore,
+    sequentialLoaded, rowsLoading,
     sort, filters,
     selectedRowKeys, deletePending, deleteError, deleteResultText, scrollToRow,
     // computed

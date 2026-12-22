@@ -123,7 +123,10 @@ import type {
 
 /** 行高固定 36px：RecycleScroller 用它算可视窗口，滚动条总高 = total × 行高 */
 const ROW_HEIGHT = 36
-/** 顺序加载条件：与 assets/css/dashboard.css 的布局重排条件逐字一致（契约 rest §2.11 / §4） */
+/**
+ * 顺序加载条件：与 assets/css/dashboard.css 的布局重排条件逐字一致（契约 rest §2.11 / §4）。
+ * CSS 与行为分支各写一次是跨语言不可避免的重复；同条件对齐由 DataView.spec 读两边源码断言守护。
+ */
 const SEQUENTIAL_MEDIA_QUERY = '(max-width: 1024px), (max-height: 600px)'
 /** 滚动停顿多久算「松手」：期间不发请求（契约 rest §4） */
 const SCROLL_IDLE_MS = 150
@@ -498,6 +501,18 @@ function disconnectLoadMoreObserver(): void {
   }
 }
 
+/**
+ * 触底提前量 ≈ 一屏（契约 rest §4「距底部约一屏」）：按视口高度取 px。
+ * 不用百分比 `rootMargin`——IntersectionObserver 规范的百分比相对 root 宽度解析，
+ * 竖屏约半屏、矮宽屏约两屏，不等于一屏。
+ */
+function oneScreenRootMargin(): string {
+  const height = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+    ? Math.round(window.innerHeight)
+    : 0
+  return `0px 0px ${height}px 0px`
+}
+
 /** 仅顺序模式创建触底观察者（距底部约一屏触发）；哨兵缺失 / 无 IO 时跳过 */
 function setupLoadMoreObserver(): void {
   disconnectLoadMoreObserver()
@@ -508,7 +523,7 @@ function setupLoadMoreObserver(): void {
     (entries) => {
       if (entries.some(entry => entry.isIntersecting)) requestNextPage()
     },
-    { root: null, rootMargin: '0px 0px 100% 0px' },
+    { root: null, rootMargin: oneScreenRootMargin() },
   )
   loadMoreObserver.observe(loadMoreSentinel.value)
 }
