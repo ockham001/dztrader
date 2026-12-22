@@ -25,8 +25,9 @@
  *   int main() { return dztrader::run_bar_strategy<MyStrategy>(); }
  * @endcode
  *
- * 配置文件：`$dz_strategy_home()/<strategy_id>.json`（`dz_strategy_home()` = 可执行文件
- * 目录、`strategy_id` = exe stem）。缺失时框架生成最小默认配置、打印提示并以非 0 退出，
+ * 配置文件：`$dz_strategy_home()/<strategy_id>.json`（`dz_strategy_home()` 优先取主进程注入的
+ * `DZTRADER_STRATEGY_HOME`、缺省回落可执行文件目录；`strategy_id` 优先取
+ * `DZTRADER_STRATEGY_ID`、缺省回落 exe stem）。缺失时框架生成最小默认配置、打印提示并以非 0 退出，
  * 等作者编辑后重启；非法配置同样打印错误并非 0 退出，不静默继续（组件文档 §7）。
  *
  * 本头是 SDK 公开头：只依赖标准库与 SDK 公开头（含 `dztrader/json.h` 的 JSON 取用规则，

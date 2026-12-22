@@ -454,10 +454,10 @@ inline void validate_warmup_from(const std::string& text, Date today) {
  *
  * 纯路径拼接，便于单元测试与 #157 接线（`config_path(dz_strategy_home(ctx),
  * dz_strategy_id(ctx))`）。`strategy_home` 可带可不带结尾分隔符（SDK 契约带分隔符，
- * 这里两种都接受）；`strategy_id` 是策略可执行文件 stem，不得含路径分隔符。
+ * 这里两种都接受）；`strategy_id` 是策略 ID（缺省回落 exe stem），不得含路径分隔符。
  *
- * @param strategy_home 策略可执行文件目录
- * @param strategy_id   策略可执行文件 stem（配置文件名去掉 `.json`）
+ * @param strategy_home 策略目录（`dz_strategy_home()`；主进程注入或可执行文件目录）
+ * @param strategy_id   策略 ID（缺省 exe stem；配置文件名去掉 `.json`）
  * @return 配置文件路径
  * @throw std::invalid_argument `strategy_home` 为空 / `strategy_id` 为空或含路径分隔符
  */

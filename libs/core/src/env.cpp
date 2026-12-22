@@ -41,6 +41,12 @@ std::optional<std::string> get(std::string_view key) {
     if (ec) {
         return std::nullopt;
     }
+    // Windows 上空值环境变量经 boost value::string() 转换时，size=0 会让
+    // WideCharToMultiByte 报 ERROR_INVALID_PARAMETER（size_as_utf8 抛异常）；
+    // 空值应作为存在的空串返回，故先判空。
+    if (val.empty()) {
+        return std::string{};
+    }
     return val.string();
 }
 

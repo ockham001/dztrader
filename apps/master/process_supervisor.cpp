@@ -1,7 +1,9 @@
 #include "process_supervisor.h"
 
 #include <dztrader/core/encoding.h>
+#include <dztrader/core/env.h>
 #include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/strategy_register.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -45,6 +47,34 @@ std::string notify_text_config_remove_failed(std::string_view name) {
 
 }  // namespace
 
+std::optional<std::string> resolve_python_interpreter(const std::string& explicit_python,
+                                                      const std::string& configured_python) {
+    std::vector<std::string> candidates;
+    if (!explicit_python.empty()) {
+        candidates.push_back(explicit_python);
+    }
+    if (auto env_python = dztrader::env::get("DZTRADER_PYTHON");
+        env_python && !env_python->empty()) {
+        candidates.push_back(*env_python);
+    }
+    if (!configured_python.empty()) {
+        candidates.push_back(configured_python);
+    }
+    for (const auto& candidate : candidates) {
+        if (platform::is_executable_file(std::filesystem::path(candidate))) {
+            return candidate;
+        }
+        SPDLOG_WARN("python interpreter candidate skipped | candidate=\"{}\" reason=not_executable",
+                    candidate);
+    }
+    for (const char* name : {"python3", "python"}) {
+        if (auto found = dztrader::env::find_executable(name)) {
+            return found->string();
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<std::vector<std::string>> build_shutdown_batches(
     const std::vector<std::pair<std::string, Category>>& running) {
     // 逆序 = 启动依赖的反序: 依赖方先停, 被依赖方后停。
@@ -71,14 +101,16 @@ ProcessSupervisor::ProcessSupervisor(boost::asio::io_context& ioc,
                                      ShmManager& shm_mgr,
                                      OrphanGuard& orphan_guard,
                                      int single_stop_timeout_sec,
-                                     int md_ready_timeout_sec)
+                                     int md_ready_timeout_sec,
+                                     std::string python_executable)
     : ioc_(ioc),
       registry_(registry),
       shm_mgr_(shm_mgr),
       notify_ui_(shm_mgr.name(), shm_mgr.event_writer()),
       orphan_guard_(orphan_guard),
       single_stop_timeout_sec_(single_stop_timeout_sec),
-      md_ready_timeout_sec_(md_ready_timeout_sec) {}
+      md_ready_timeout_sec_(md_ready_timeout_sec),
+      python_executable_(std::move(python_executable)) {}
 
 void ProcessSupervisor::start_all() {
     const auto& entries = registry_.entries();
@@ -908,6 +940,55 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
         // args/restart/display_name 仍以 json 配置为准 (不覆盖)
     }
 
+    // 策略条目：work_dir 缺省为入口目录并作为子进程工作目录（契约 process），
+    // 同时注入身份环境变量（契约 strategy：DZTRADER_STRATEGY_ID 与
+    // DZTRADER_STRATEGY_HOME，后者带尾分隔符）。显式覆盖，避免继承 master 环境污染。
+    if (entry_to_launch.category == Category::Strategy) {
+        std::filesystem::path strategy_dir = entry_to_launch.work_dir.empty()
+                                                 ? entry_to_launch.exe.parent_path()
+                                                 : entry_to_launch.work_dir;
+        if (strategy_dir.empty()) {
+            strategy_dir = std::filesystem::current_path();
+        }
+        entry_to_launch.start_dir = strategy_dir;
+        constexpr char kPreferredSeparator =
+            static_cast<char>(std::filesystem::path::preferred_separator);
+        std::string home = strategy_dir.string();
+        if (home.back() != kPreferredSeparator) {
+            home.push_back(kPreferredSeparator);
+        }
+        entry_to_launch.env["DZTRADER_STRATEGY_ID"] = entry_to_launch.name;
+        entry_to_launch.env["DZTRADER_STRATEGY_HOME"] = std::move(home);
+    }
+
+    // kind=python：命令行转换为「解释器 + 入口脚本 + 参数」（契约 process
+    // ProcessConfig.python）。解释器未找到时不 spawn：状态 Crashed，message 含
+    // `python interpreter not found`（手动 Start 由 handle_process_start 转
+    // StartFailed 并保留该 message）。
+    if (entry_to_launch.category == Category::Strategy &&
+        (entry_to_launch.kind == "python" ||
+         (entry_to_launch.kind.empty() &&
+          platform::infer_strategy_kind(entry_to_launch.exe.string()) == "python"))) {
+        const auto interpreter =
+            resolve_python_interpreter(entry_to_launch.python, python_executable_);
+        if (!interpreter) {
+            const std::string err_msg =
+                std::format("python interpreter not found | strategy={}", entry_to_launch.name);
+            SPDLOG_ERROR("{}", err_msg);
+            send_process_status(entry_to_launch.name, ChildState::Crashed, 0, err_msg);
+            crash_records_[entry_to_launch.name] = CrashRecord{0, CrashState{err_msg, false}};
+            notify_ui_.error(std::format("进程 {} 找不到 Python 解释器，请检查解释器配置",
+                                         entry_to_launch.name));
+            restart_counts_.erase(entry_to_launch.name);
+            return false;
+        }
+        const std::string script = entry_to_launch.exe.string();
+        entry_to_launch.args.insert(entry_to_launch.args.begin(), script);
+        entry_to_launch.exe = *interpreter;
+        SPDLOG_INFO("python strategy launch converted | strategy={} interpreter={} script=\"{}\"",
+                    entry_to_launch.name, *interpreter, script);
+    }
+
     // 启动 md 进程前先创建/重建 md 通道 (含冷启动 clear_readers / page_size 分派;
     // 关闭期间人工修改的 page_size 经 open_or_create 自动重置生效)。
     // 可能抛异常, 由调用方 catch (start_one / handle_process_start / schedule_restart 均有 try)。
@@ -1268,9 +1349,15 @@ void ProcessSupervisor::schedule_restart(const std::string& name,
 
     // 按值捕获 entry 用于重启
     auto entry_copy = entry;
-    // 崩溃恢复: 统一追加 --recover (不按类别区分)。各进程按自身语义解释:
-    // 网关用于补登; 内部进程 (dzsysmon) 用于历史连续性, 其余进程忽略。
-    entry_copy.args.push_back("--recover");
+    if (entry.category == Category::Strategy) {
+        // 策略类自动重启: 注入恢复环境变量（契约 strategy），不向 args 追加 --recover
+        // （Python 脚本参数不被污染；策略可通过环境变量判断本次为崩溃恢复）。
+        entry_copy.env["DZTRADER_STRATEGY_RECOVER"] = "1";
+    } else {
+        // 非策略进程保持既有行为: 统一追加 --recover（网关用于补登; 内部进程
+        // dzsysmon 用于历史连续性, 其余进程忽略）。
+        entry_copy.args.push_back("--recover");
+    }
 
     timer->async_wait([this, name, entry_copy, restart_count](const boost::system::error_code& ec) {
         if (ec) {

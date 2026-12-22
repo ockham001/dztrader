@@ -1399,6 +1399,22 @@ TEST_F(ConfigTest, MasterConfigCleanupPolicyRoundTrip) {
     EXPECT_EQ(cfg.cleanup_max_page_age_hours, 0u);
 }
 
+// [master] python_executable: 缺省空串; 显式配置读回; save 保留该字段
+TEST_F(ConfigTest, MasterConfigPythonExecutableRoundTrip) {
+    write_json(R"({"master": {}})");
+    EXPECT_TRUE(MasterConfig::load(config_path_).python_executable.empty());
+
+    write_json(R"({"master": {"python_executable": "/opt/python3/bin/python3.12"}})");
+    auto cfg = MasterConfig::load(config_path_);
+    EXPECT_EQ(cfg.python_executable, "/opt/python3/bin/python3.12");
+
+    cfg.single_stop_timeout_sec = 9;
+    cfg.save(config_path_);
+    const auto saved = read_json();
+    EXPECT_EQ(saved["master"]["python_executable"], "/opt/python3/bin/python3.12");
+    EXPECT_EQ(saved["master"]["single_stop_timeout_sec"], 9);
+}
+
 // ---- ShmGlobalConfig (shm section, 仅 meta_file_size) ----
 
 TEST_F(ConfigTest, ShmGlobalConfigLoadDefault) {

@@ -126,6 +126,8 @@ set(SDK_API_TESTS
     bar_strategy_framework_test
     # 行情库交易小节 C API（#627/#650）：真实 market.db 临时库 + 临时 DZTRADER_HOME + 句柄
     trading_sessions_test
+    # 策略身份环境变量优先级（#1014）：DZTRADER_STRATEGY_ID/HOME 优先、缺省回落 exe stem/dir
+    strategy_identity_env_test
 )
 
 # 直接测 SDK 私有 DB 层（`dztrader/db/*` 头）的测试：只需链 dzsdkdb + dztdstore

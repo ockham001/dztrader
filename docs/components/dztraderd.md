@@ -9,6 +9,7 @@
 ### 启动顺序
 
 - 三趟启动：**第一趟全部行情进程**（同时创建各行情通道元数据，并为每个 md 挂 ready watchdog），**第二趟其余非策略子进程**（交易网关、内部进程、dzweb 等，立即启动，不等待 md ready），**第三趟同步有界等待被策略引用的 md ready**，逐源启动绑定策略（spawn 前预注册读者 `stg.<name>` 并注入 `DZTRADER_MD_SOURCE`）。策略条目只在期望运行态 `enabled=true` 时启动；`enabled=false` 的策略跳过启动（不进入 pending），仍推 `Stopped` 或由 `QUERY_FULL_SNAPSHOT` 快照覆盖其状态。
+- **策略启动转换与身份注入**：策略 spawn 时以 `work_dir`（缺省入口所在目录）作为子进程工作目录，并注入 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（`work_dir` 或入口目录，带尾分隔符）。`kind=python` 的策略把命令行转换为「解释器 + 入口脚本 + 参数」，解释器按 显式 `python` → `DZTRADER_PYTHON` → `[master].python_executable` → PATH 探测 `python3`/`python` 解析；未探测到时不 spawn，状态为 `Crashed`、`message` 含 `python interpreter not found`（手动 Start 回 `StartFailed` 并保留该 message）。
 - 等待超时（`master.md_ready_timeout_sec`，默认 5s）后仍未 ready 的源，其绑定（且 `enabled=true`）的策略**不 spawn**，进入 **pending**（状态 `Starting` + message "waiting for md source <name>"），等待晚到 `NOTIFY_MD_STARTED` 补启动；pending 策略被 Stop 即从 pending 集合移除并推 `Stopped`。
 - md 就绪等待期间：master 同步 drain event channel 处理 `NOTIFY_MD_STARTED`（`start_all` 在 `ioc.run()` 之前执行，不能依赖 asio 异步）。
 - 非策略子进程（交易网关、dzweb、内部进程）的拉起由配置决定；内部进程条目配置在 `dztraderd.json` 的 `internal` 段（map，形制同 `md`/`td`），与网关共用拉起、监护、崩溃退避重启与有序关闭语义，`dzsysmon` 是首个内部进程。策略进程的存在性由配置决定，**是否拉起由期望运行态 `enabled` 与行情源就绪状态共同决定**（`Start` 受理置 `enabled=true` 并持久化、`Stop` 受理置 `enabled=false` 并持久化；详见《帧契约：process》「期望运行态（enabled）」），策略配置的 `md_source` 必填（校验非空、长度 ≤63、无路径/控制字符），源缺失时策略 pending 而非配置错误。
@@ -17,7 +18,7 @@
 ### 崩溃检测与自动重启
 
 - **检测**：事件驱动——子进程退出回调触发，无轮询。
-- **重启**：全部子进程（含策略）统一按各自重启策略（启用开关、最大次数、退避间隔，按进程可配）自动重启；策略条目触发自动重启前还须检查 `enabled=true`，`enabled=false` 时取消/忽略挂起重启定时器；整体关闭期间抑制自动重启。`Crashed`（`message` 含退出码与重启信息）、正常退出（exit 0）与自动重启都不改变 `enabled`；等待退避重启期间 `RTN_PROCESS_STATUS` 的 `restart_pending=true`（仅此期间为 true，其余缺省/false）。
+- **重启**：全部子进程（含策略）统一按各自重启策略（启用开关、最大次数、退避间隔，按进程可配）自动重启；策略条目触发自动重启前还须检查 `enabled=true`，`enabled=false` 时取消/忽略挂起重启定时器；整体关闭期间抑制自动重启。自动重启时策略类子进程注入 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复（不向 args 追加 `--recover`），非策略进程维持既有 `--recover` 追加行为。`Crashed`（`message` 含退出码与重启信息）、正常退出（exit 0）与自动重启都不改变 `enabled`；等待退避重启期间 `RTN_PROCESS_STATUS` 的 `restart_pending=true`（仅此期间为 true，其余缺省/false）。
 - **清理时机**：检测到行情进程崩溃立即标记通道 `Stopped`（保留读者列表与元数据句柄，不关闭通道，策略 reader 保持打开）、代发 `NOTIFY_MD_STOPPED`、上报告警，随后再走重启，不做"保留现场等重启"。
 
 ### 停止与整体关闭
@@ -61,7 +62,7 @@
 
 ### 进程身份（instance_id）
 
-- 每进程一个、全局唯一：二进制 C++ 程序为可执行文件名；Python 程序为 .py 入口文件名。
+- 每进程一个、全局唯一：二进制 C++ 程序为可执行文件名；Python 程序为 .py 入口文件名。策略条目的身份以策略 ID 为准（默认取入口文件名 stem）：SDK 优先读主进程注入的 `DZTRADER_STRATEGY_ID` / `DZTRADER_STRATEGY_HOME`，缺省回落可执行文件 stem / 可执行文件目录。
 - 非策略进程直接以进程名标识，不加前缀。
 - 策略进程加前缀 `stg.`，加前缀后全局唯一。
 

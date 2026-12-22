@@ -39,6 +39,13 @@ namespace dztrader::master {
 std::vector<std::vector<std::string>> build_shutdown_batches(
     const std::vector<std::pair<std::string, Category>>& running);
 
+/// 解析策略 Python 解释器（契约 process ProcessConfig.python）：
+/// 显式 python → DZTRADER_PYTHON → [master].python_executable → PATH 探测
+/// python3/python。候选须为存在的可执行文件（不可用的候选记日志并继续下一档）；
+/// 全部未命中返回 nullopt（启动时按 `python interpreter not found` 失败）。
+[[nodiscard]] std::optional<std::string> resolve_python_interpreter(
+    const std::string& explicit_python, const std::string& configured_python);
+
 class ProcessSupervisor {
 public:
     using ShutdownCallback = std::function<void()>;
@@ -48,7 +55,8 @@ public:
                       ShmManager& shm_mgr,
                       OrphanGuard& orphan_guard,
                       int single_stop_timeout_sec = 3,
-                      int md_ready_timeout_sec = 5);
+                      int md_ready_timeout_sec = 5,
+                      std::string python_executable = "");
 
     /// 启动配置中的子进程（契约 process 启动编排）：非策略条目按配置直接启动；
     /// 策略条目仅 `enabled=true` 时由第三趟 md-ready 编排启动，被 `enabled=false`
@@ -308,6 +316,9 @@ private:
     /// md ready 等待超时秒数 (可配置, 由构造函数从 dztraderd.json [master].md_ready_timeout_sec
     /// 注入)
     int md_ready_timeout_sec_ = 5;
+
+    /// [master].python_executable（契约 process：策略 Python 解释器解析顺序第三档）。
+    std::string python_executable_;
 };
 
 }  // namespace dztrader::master

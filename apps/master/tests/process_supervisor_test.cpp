@@ -24,14 +24,68 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace dztrader::master {
 namespace {
+
+/// 测试内临时覆盖环境变量，析构时恢复原值（原本未设置则 unset）。
+class ScopedEnvOverride {
+public:
+    ScopedEnvOverride(std::string key, std::optional<std::string> value)
+        : key_(std::move(key)),
+          original_(dztrader::env::get(key_)) {
+        if (value) {
+            dztrader::env::set(key_, *value);
+        } else if (dztrader::env::get(key_)) {
+            dztrader::env::unset(key_);
+        }
+    }
+
+    ~ScopedEnvOverride() {
+        try {
+            if (original_) {
+                dztrader::env::set(key_, *original_);
+            } else if (dztrader::env::get(key_)) {
+                dztrader::env::unset(key_);
+            }
+        } catch (...) {
+        }
+    }
+
+    ScopedEnvOverride(const ScopedEnvOverride&) = delete;
+    ScopedEnvOverride& operator=(const ScopedEnvOverride&) = delete;
+
+private:
+    std::string key_;
+    std::optional<std::string> original_;
+};
+
+std::string with_trailing_separator(const std::filesystem::path& dir) {
+    std::string value = dir.string();
+    constexpr char kSep = static_cast<char>(std::filesystem::path::preferred_separator);
+    if (value.empty() || value.back() != kSep) {
+        value.push_back(kSep);
+    }
+    return value;
+}
+
+std::vector<std::string> read_lines(const std::filesystem::path& path) {
+    std::vector<std::string> lines;
+    std::ifstream ifs(path);
+    std::string line;
+    while (std::getline(ifs, line)) {
+        lines.push_back(line);
+    }
+    return lines;
+}
 
 class ProcessSupervisorTest : public ::testing::Test {
 protected:
@@ -434,7 +488,7 @@ TEST_F(ProcessSupervisorTest, RestartAfterCrashSpawnsNewChild) {
     orphan_guard_.cleanup();
 }
 
-// 内部进程重启与网关一致地收到恢复参数: --recover 追加机制不按类别区分
+// 内部进程重启与网关一致地收到恢复参数: 非策略进程仍追加 --recover
 TEST_F(ProcessSupervisorTest, InternalProcessRestartReceivesRecoverArg) {
     const auto marker = tmp_dir_ / "internal_crash_once.marker";
     const auto argv_log = tmp_dir_ / "internal_argv.log";
@@ -1498,6 +1552,295 @@ TEST_F(ProcessSupervisorTest, SpawnFailureSnapshotReportsCrashed) {
                !f.status.event.has_value();
     });
     EXPECT_TRUE(snap_spawn_failed);
+
+    orphan_guard_.cleanup();
+}
+
+// Python 解释器解析顺序（契约 process ProcessConfig.python）：
+// 显式 python → DZTRADER_PYTHON → [master].python_executable → PATH 探测 python3/python。
+TEST_F(ProcessSupervisorTest, ResolvePythonInterpreterPriorityOrderAndPathFallback) {
+#if defined(_WIN32)
+    constexpr const char* kExeSuffix = ".exe";
+#else
+    constexpr const char* kExeSuffix = "";
+#endif
+#if !defined(_WIN32)
+    const auto all_exec = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                          std::filesystem::perms::others_exec;
+#endif
+    const auto make_exec = [&](const std::filesystem::path& path) {
+        std::filesystem::copy_file(worker_exe_, path,
+                                   std::filesystem::copy_options::overwrite_existing);
+#if !defined(_WIN32)
+        std::filesystem::permissions(path, all_exec, std::filesystem::perm_options::add);
+#endif
+        return path;
+    };
+    const auto explicit_path = make_exec(tmp_dir_ / "explicit_python");
+    const auto env_path = make_exec(tmp_dir_ / "env_python");
+    const auto configured_path = make_exec(tmp_dir_ / "configured_python");
+    const auto path_python3_dir = tmp_dir_ / "path_python3";
+    const auto path_python_dir = tmp_dir_ / "path_python";
+    const auto path_empty_dir = tmp_dir_ / "path_empty";
+    std::filesystem::create_directories(path_python3_dir);
+    std::filesystem::create_directories(path_python_dir);
+    std::filesystem::create_directories(path_empty_dir);
+    const auto python3_exe = make_exec(path_python3_dir / ("python3" + std::string(kExeSuffix)));
+    const auto python_exe = make_exec(path_python_dir / ("python" + std::string(kExeSuffix)));
+#if !defined(_WIN32)
+    // 存在但不可执行（POSIX X_OK 失败）：高优先候选跳过并继续下一档
+    const auto non_exec_path = tmp_dir_ / "non_exec_python";
+    std::ofstream(non_exec_path) << "#!/bin/sh\n";
+    std::filesystem::permissions(non_exec_path, all_exec, std::filesystem::perm_options::remove);
+#endif
+
+    ScopedEnvOverride path_guard("PATH", path_python3_dir.string());
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", env_path.string());
+        EXPECT_EQ(resolve_python_interpreter(explicit_path.string(), configured_path.string()),
+                  explicit_path.string());
+        EXPECT_EQ(resolve_python_interpreter("", configured_path.string()), env_path.string());
+        // 不可用的高优先候选记日志后继续下一档
+        EXPECT_EQ(resolve_python_interpreter((tmp_dir_ / "missing_python").string(), ""),
+                  env_path.string());
+#if !defined(_WIN32)
+        EXPECT_EQ(resolve_python_interpreter(non_exec_path.string(), ""), env_path.string());
+#endif
+    }
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::string{});
+        EXPECT_EQ(resolve_python_interpreter("", configured_path.string()),
+                  configured_path.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python3_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python3_exe.string() << " error=\""
+            << ec.message() << "\"";
+    }
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
+        EXPECT_EQ(resolve_python_interpreter("", configured_path.string()),
+                  configured_path.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python3_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python3_exe.string() << " error=\""
+            << ec.message() << "\"";
+    }
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
+        ScopedEnvOverride path_guard2("PATH", path_python_dir.string());
+        const auto resolved = resolve_python_interpreter("", "");
+        ASSERT_TRUE(resolved.has_value());
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path(*resolved), python_exe, ec))
+            << "resolved=" << *resolved << " expected=" << python_exe.string() << " error=\""
+            << ec.message() << "\"";
+    }
+    {
+        ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
+        ScopedEnvOverride path_guard2("PATH", path_empty_dir.string());
+        EXPECT_FALSE(resolve_python_interpreter("", "").has_value());
+    }
+}
+
+// kind=python 启动转换：解释器 + 入口脚本 + 参数；work_dir 作为子进程 cwd；
+// 子进程收到 DZTRADER_STRATEGY_ID / DZTRADER_STRATEGY_HOME（带尾分隔符）。
+TEST_F(ProcessSupervisorTest, PythonStrategyLaunchesInterpreterScriptArgsAndWorkDir) {
+    const auto script = tmp_dir_ / "stg_py.py";
+    std::ofstream(script) << "print('hello')\n";
+    const auto work_dir = tmp_dir_ / "py_work";
+    std::filesystem::create_directories(work_dir);
+    const auto argv_log = tmp_dir_ / "py_argv.log";
+    const auto env_log = tmp_dir_ / "py_env.log";
+
+    auto entry = make_strategy_entry("stg_py", {"60"});
+    entry.kind = "python";
+    entry.exe = script;
+    entry.python = worker_exe_.string();
+    entry.work_dir = work_dir;
+    entry.start_dir = work_dir;
+    entry.env["DZ_TEST_ARGV_DUMP"] = argv_log.string();
+    entry.env["DZ_TEST_ENV_DUMP"] = env_log.string();
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_,
+                                 /*single_stop_timeout_sec=*/1);
+    supervisor.start_all();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    EXPECT_EQ(supervisor.children()[0]->entry().exe, worker_exe_);
+    ASSERT_EQ(supervisor.children()[0]->entry().args.size(), 2u);
+    EXPECT_EQ(supervisor.children()[0]->entry().args[0], script.string());
+    EXPECT_EQ(supervisor.children()[0]->entry().args[1], "60");
+
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000), [&] {
+        return !read_lines(argv_log).empty() && !read_lines(env_log).empty();
+    }));
+    const auto argv_lines = read_lines(argv_log);
+    const auto env_lines = read_lines(env_log);
+    ASSERT_FALSE(argv_lines.empty());
+    ASSERT_FALSE(env_lines.empty());
+    EXPECT_EQ(argv_lines[0], std::format("{} 60", script.string()));
+    EXPECT_NE(env_lines[0].find("id=stg_py"), std::string::npos) << env_lines[0];
+    EXPECT_NE(env_lines[0].find("home=" + with_trailing_separator(work_dir)), std::string::npos)
+        << env_lines[0];
+    EXPECT_NE(env_lines[0].find("cwd=" + work_dir.string()), std::string::npos) << env_lines[0];
+    EXPECT_NE(env_lines[0].find("recover=<unset>"), std::string::npos) << env_lines[0];
+
+    supervisor.shutdown();
+    EXPECT_TRUE(wait_for_io(std::chrono::milliseconds(10000),
+                            [&] { return supervisor.children().empty(); }));
+    orphan_guard_.cleanup();
+}
+
+// 解释器解析第三档 [master].python_executable 生效（无显式 python、无 DZTRADER_PYTHON、
+// PATH 不可用）；work_dir 缺省为入口目录并作为子进程 cwd + DZTRADER_STRATEGY_HOME。
+TEST_F(ProcessSupervisorTest, PythonStrategyUsesConfiguredInterpreterAndDefaultsWorkDirToEntryDir) {
+    ScopedEnvOverride path_guard("PATH", std::string{});
+    ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
+    const auto script = tmp_dir_ / "entry_dir_default.py";
+    std::ofstream(script) << "print('hi')\n";
+    const auto argv_log = tmp_dir_ / "default_work_argv.log";
+    const auto env_log = tmp_dir_ / "default_work_env.log";
+    auto entry = make_strategy_entry("stg_py_default", {"60"});
+    entry.kind = "python";
+    entry.exe = script;
+    entry.python.clear();
+    entry.work_dir.clear();
+    entry.start_dir.clear();
+    entry.env["DZ_TEST_ARGV_DUMP"] = argv_log.string();
+    entry.env["DZ_TEST_ENV_DUMP"] = env_log.string();
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_,
+                                 /*single_stop_timeout_sec=*/1, /*md_ready_timeout_sec=*/5,
+                                 /*python_executable=*/worker_exe_.string());
+    supervisor.start_all();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000), [&] {
+        return !read_lines(argv_log).empty() && !read_lines(env_log).empty();
+    }));
+    const auto argv_lines = read_lines(argv_log);
+    const auto env_lines = read_lines(env_log);
+    ASSERT_FALSE(argv_lines.empty());
+    ASSERT_FALSE(env_lines.empty());
+    EXPECT_EQ(argv_lines[0], std::format("{} 60", script.string()));
+    EXPECT_NE(env_lines[0].find("id=stg_py_default"), std::string::npos) << env_lines[0];
+    EXPECT_NE(env_lines[0].find("home=" + with_trailing_separator(script.parent_path())),
+              std::string::npos)
+        << env_lines[0];
+    EXPECT_NE(env_lines[0].find("cwd=" + script.parent_path().string()), std::string::npos)
+        << env_lines[0];
+
+    supervisor.shutdown();
+    EXPECT_TRUE(wait_for_io(std::chrono::milliseconds(10000),
+                            [&] { return supervisor.children().empty(); }));
+    orphan_guard_.cleanup();
+}
+
+// 策略自动重启：注入 DZTRADER_STRATEGY_RECOVER=1，不向 args 追加 --recover
+// （非策略进程保持 --recover 由 InternalProcessRestartReceivesRecoverArg 覆盖）。
+TEST_F(ProcessSupervisorTest, StrategyRestartInjectsRecoverEnvWithoutAppendingArg) {
+    ScopedEnvOverride recover_guard("DZTRADER_STRATEGY_RECOVER", std::nullopt);
+    const auto marker = tmp_dir_ / "strategy_recover_once.marker";
+    const auto argv_log = tmp_dir_ / "strategy_recover_argv.log";
+    const auto env_log = tmp_dir_ / "strategy_recover_env.log";
+    auto entry = make_restart_entry("stg_recover", {"crash_once", marker.string(), "7"});
+    entry.env["DZ_TEST_ARGV_DUMP"] = argv_log.string();
+    entry.env["DZ_TEST_ENV_DUMP"] = env_log.string();
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_,
+                                 /*single_stop_timeout_sec=*/1);
+    supervisor.start_all();
+    ASSERT_EQ(supervisor.children().size(), 1u);
+    const auto first_pid = static_cast<int>(supervisor.children()[0]->pid());
+    ASSERT_NE(first_pid, 0);
+
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
+                            [&] { return supervisor.children().empty(); }));
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(4000), [&] {
+        auto child = supervisor.find_child("stg_recover");
+        return child && child->state() == ChildState::Running &&
+               static_cast<int>(child->pid()) != first_pid;
+    }));
+    ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(3000), [&] {
+        return read_lines(argv_log).size() >= 2u && read_lines(env_log).size() >= 2u;
+    }));
+
+    const auto argv_lines = read_lines(argv_log);
+    const auto env_lines = read_lines(env_log);
+    ASSERT_GE(argv_lines.size(), 2u);
+    ASSERT_GE(env_lines.size(), 2u);
+    EXPECT_EQ(argv_lines[0].find("--recover"), std::string::npos);
+    EXPECT_EQ(argv_lines[1].find("--recover"), std::string::npos);
+    EXPECT_NE(env_lines[0].find("recover=<unset>"), std::string::npos) << env_lines[0];
+    EXPECT_NE(env_lines[1].find("recover=1"), std::string::npos) << env_lines[1];
+    EXPECT_NE(env_lines[1].find("id=stg_recover"), std::string::npos) << env_lines[1];
+    EXPECT_NE(env_lines[1].find("home=" + with_trailing_separator(worker_exe_.parent_path())),
+              std::string::npos)
+        << env_lines[1];
+
+    supervisor.shutdown();
+    EXPECT_TRUE(wait_for_io(std::chrono::milliseconds(10000),
+                            [&] { return supervisor.children().empty(); }));
+    orphan_guard_.cleanup();
+}
+
+// Python 解释器未找到：Start 帧回 Crashed + event=StartFailed，message 含
+// `python interpreter not found`（契约 process）。
+TEST_F(ProcessSupervisorTest, PythonStrategyMissingInterpreterStartFailedMessage) {
+    ScopedEnvOverride path_guard("PATH", std::string{});
+    ScopedEnvOverride py_guard("DZTRADER_PYTHON", std::nullopt);
+    const auto script = tmp_dir_ / "missing_interp.py";
+    std::ofstream(script) << "print('hi')\n";
+    const auto work_dir = tmp_dir_ / "missing_interp_work";
+    std::filesystem::create_directories(work_dir);
+
+    auto entry = make_strategy_entry("stg_no_python", {});
+    entry.kind = "python";
+    entry.exe = script;
+    entry.work_dir = work_dir;
+    entry.start_dir = work_dir;
+    entry.md_source = "dzmd_ctp";
+    entry.enabled = false;
+    entry.python.clear();
+    registry_.register_strategy(entry);
+
+    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+    shm_mgr_->create_md_channel("dzmd_ctp");
+    shm_mgr_->mark_md_channel_ready("dzmd_ctp");
+    orphan_guard_.startup();
+    ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_,
+                                 /*single_stop_timeout_sec=*/1,
+                                 /*md_ready_timeout_sec=*/5, /*python_executable=*/"");
+    shm_mgr_->set_supervisor(&supervisor);
+    auto reader = make_event_reader("py_missing_probe");
+    auto writer = make_event_writer("py_missing_writer");
+
+    send_process_control(writer, platform::ProcessAction::Start, "stg_no_python");
+    shm_mgr_->drain_event_channel();
+    auto frames = drain_process_frames(reader);
+    EXPECT_TRUE(supervisor.children().empty());
+    const bool failed = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& frame) {
+        return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_no_python" &&
+               frame.status.state == ChildState::Crashed &&
+               frame.status.event == platform::ProcessEvent::StartFailed &&
+               frame.status.message.find("python interpreter not found") != std::string::npos;
+    });
+    EXPECT_TRUE(failed);
+    EXPECT_FALSE(has_status(frames, "stg_no_python", ChildState::Running));
+    const auto crash = supervisor.crash_state("stg_no_python");
+    ASSERT_TRUE(crash.has_value());
+    EXPECT_NE(crash->message.find("python interpreter not found"), std::string::npos);
 
     orphan_guard_.cleanup();
 }

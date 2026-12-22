@@ -68,7 +68,8 @@ struct DzContext {
               const std::filesystem::path& chn_event_dir,
               const std::string& chn_order_id_name,
               const std::filesystem::path& chn_order_id_dir,
-              const std::filesystem::path& chn_md_dir)
+              const std::filesystem::path& chn_md_dir,
+              const std::optional<std::string>& home_override = std::nullopt)
         : sem{dztrader::strategy_identity(strategy_id)},
           md_reader{dztrader::shm::Reader::create(checked_md_source_name(md_source_name),
                                                   chn_md_dir,
@@ -82,7 +83,7 @@ struct DzContext {
         dztrader::copy_string(this->md_source_name, checked_md_source_name(md_source_name).c_str(),
                               true);
         dztrader::copy_string(this->strategy_id, strategy_id.c_str(), true);
-        strategy_home = dztrader::this_process::exe_dir().string();
+        strategy_home = home_override ? *home_override : dztrader::this_process::exe_dir().string();
         // api.h 契约: 策略目录以分隔符结尾, 便于调用方直接拼接文件名。
         // path::preferred_separator 在 Windows 是 wchar_t; 显式收窄为 char 表达意图,
         // 不依赖编译器对常量折叠的告警抑制 (GCC 侧本就是 char)。
@@ -94,13 +95,14 @@ struct DzContext {
     }
 
     DzContext()
-        : DzContext(dztrader::this_process::exe_stem(),
+        : DzContext(default_strategy_id(),
                     default_md_source(),
                     dztrader::CHANNEL_NAME_EVENT,
                     dztrader::paths::shm(),
                     dztrader::CHANNEL_NAME_ORDER_ID,
                     dztrader::paths::shm(),
-                    dztrader::paths::shm()) {}
+                    dztrader::paths::shm(),
+                    default_strategy_home()) {}
 
     // ── 第一热区：等待 + 行情 ────────────────────────────────
     dztrader::shm::NamedSemaphore sem;
@@ -553,6 +555,26 @@ private:
                                       "DZTRADER_MD_SOURCE is not set");
         }
         return *value;
+    }
+
+    /// 策略身份（契约 strategy 身份边界）：主进程注入 DZTRADER_STRATEGY_ID 时优先使用，
+    /// 缺省回落可执行文件 stem（既有 C++ 策略行为不变）。
+    static std::string default_strategy_id() {
+        auto value = dztrader::env::get("DZTRADER_STRATEGY_ID");
+        if (value && !value->empty()) {
+            return *value;
+        }
+        return dztrader::this_process::exe_stem();
+    }
+
+    /// 策略目录（契约 strategy 身份边界）：主进程注入 DZTRADER_STRATEGY_HOME 时优先使用，
+    /// 缺省回落可执行文件目录（尾分隔符由主构造器统一补齐）。
+    static std::optional<std::string> default_strategy_home() {
+        auto value = dztrader::env::get("DZTRADER_STRATEGY_HOME");
+        if (value && !value->empty()) {
+            return *value;
+        }
+        return std::nullopt;
     }
 };
 
