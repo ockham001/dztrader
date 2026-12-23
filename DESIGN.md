@@ -265,6 +265,13 @@ The dashboard is a three-zone grid — left column, a 6px drag gutter, right col
 
 Spacing is scale-free by design: the token names are pixel values (`--spacer-8` is 10px, `--spacer-16` is 18px), not t-shirt sizes. This looks wrong and is intentional — the values were inherited from a design tool export and renaming them would have silently re-bound hundreds of call sites.
 
+### Mobile Safari
+
+- **No focus zoom.** Under `pointer: coarse` every input, select, and textarea gets a font-size of at least 16px, so iOS Safari does not zoom the page when a field receives focus. The fix is the font floor, not disabling zoom.
+- **Taps mean taps.** Interactive controls carry `touch-action: manipulation`, so double-tapping a row or button does not trigger browser zoom.
+- **Viewport and safe areas.** The viewport meta includes `viewport-fit=cover`; full-screen overlays, modals, and drawers use `100dvh` (with a `100vh` fallback) and pad the top and bottom with `env(safe-area-inset-*)`. Pinch zoom stays available: `maximum-scale=1` and `user-scalable=no` are forbidden.
+- **390px pages fit.** At a 390px-wide viewport every page opens without page-level horizontal overflow. Wide tables scroll horizontally inside their panel or own scroll region and never widen the page.
+
 ## Elevation & Depth
 
 Overwhelmingly flat. Panels are separated from the page by a 1px hairline and by a tonal step in the paper scale, not by shadow. A dashboard panel does carry one nearly-invisible shadow (`0 1px 3px` at 6% ink) that reads as a crisp edge more than as lift.
@@ -349,11 +356,12 @@ Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
 
 ### Dialogs / Drawers
 
-- **Shape:** 12px radius, max-width 520px (form variant 560px) or 360px for the drawer; `max-height: calc(100vh - 48px)` with a scrolling body so the header and footer stay pinned.
+- **Shape:** 12px radius; max-width `min(520px, calc(100vw - 32px))` (form variant `min(560px, calc(100vw - 32px))`) or 360px for the drawer; max-height `calc(100dvh - 48px)` with a `100vh` fallback, plus safe-area padding, with a scrolling body so the header and footer stay pinned.
 - **Background:** `--bg-base-secondary` for dialogs, `--bg-base-default` for drawers — the drawer sits a step lighter than a dialog on purpose.
 - **Elevation:** the dialog shadow step (24px/64px ink at 14%, plus a 4px/16px contact shadow).
 - **Structure:** header and footer are separated by spacing only — neither gets a `border-bottom`/`border-top`, which is why the dialog reads as one surface rather than three stacked bands.
 - **Scrim:** `.modal-overlay` is a `color-mix()` tint of the page ground at 60% plus `backdrop-filter: blur(4px)`, so the page dissolves rather than simply dimming.
+- **Rendered at the viewport root:** every shared `Modal` dialog is teleported to `document.body`, escaping the sidebar or floating-window transform containing block so a phone never clips it. The overlay is `position: fixed; inset: 0` against the viewport, and the panel keeps `env(safe-area-inset-*)` padding inside the viewport bound. Focus trap, Esc closing only the topmost layer, and body scroll lock are unchanged.
 - **Modal by definition, and it shows:** `aria-modal="true"`, focus moves into the panel on open and returns to the trigger on close, Tab cycles inside the panel, `body` scrolling is locked, and Esc closes only the topmost modal. These five are the definition of a modal here — a floating layer that skips them is not a modal, it is the next section's component.
 
 ### Non-modal floating window
@@ -388,6 +396,7 @@ The floating window's first content (#554): a form for the rare **operational ma
 - **Candidates are pulled, not streamed.** Instrument suggestions and the exchange chip come from one `/positions` + `/orders` fetch when the panel opens; the panel never subscribes to trade pushes and never borrows a page-scoped store — a panel that outlives route changes must not inherit that lifecycle.
 - **Dropdowns are the design system's, not the OS's.** Account and open/close use `Dropdown` (`--bg-menu` popup), never a bare `<select>`: the native popup ignores the theme and reads as a different product. The quote-ladder values and the exchange code use the metric font with `tabular-nums`; the exchange chip reuses the `.ds-input` skin so it is exactly as tall as a field.
 - **Hints do not eat the panel.** The strategy side-effect warning and the "quotes are not live" note exist for screen readers and hover as `aria-describedby` text on visually-hidden spans plus `title`; nothing explanatory is printed on the ticket. The account reasons live inside the disabled dropdown items, where they are needed at the moment of choice.
+- **Text selection is off, editing is on.** The order-ticket panel root disables text selection (including `-webkit-user-select`), and non-input areas also suppress the long-press callout, so rapid clicks and double-clicks never paint a blue selection. `input`, `textarea`, `select`, and `[contenteditable]` restore `user-select: text` so fields remain editable and selectable. The rule is scoped to the order-ticket panel root and does not touch other floating windows or modals.
 
 
 ### Notifications (toasts)
@@ -429,17 +438,34 @@ The binary write control for "this group is on or off" (`SyncSwitch`). It is a c
 - **Disabled:** `cursor: not-allowed` plus 0.5 opacity on the whole label, and the `disabled` attribute on the `<input>` so assistive technology reports it. A read-only (non-admin) switch must carry a visible reason — a disabled switch with no explanation is the same defect as a disabled button with no explanation.
 - **Focus and touch:** the focus ring is drawn on `.ds-switch__track` (the 1×1 clipped input cannot show one) with the global ring tokens and a 2px offset — an *outer* ring, because the on-state green and the ink ring fall below 3:1. Under `pointer: coarse` the control keeps its visual size and gains a transparent 44×44 hit area; stretching the capsule with `min-height` would deform it.
 
+### Auto-login and schedule editors
+
+The TD auto-login panel and the MD market-source schedule editor share the same left-clustered grammar:
+
+- **Title row:** the title, its state, and the enable switch sit tightly together as one group — the switch is never pushed to the far edge of a wide panel.
+- **Custom session rows:** each row runs start time → end time → cross-midnight tag + delete button in order, with the delete button immediately following the times. The old `margin-left: auto` that pushed delete to the far right is gone.
+- **Width and feedback:** the block is width-capped so it does not stretch across a wide desktop, while keeping the existing hover row feedback and 44px touch hit areas.
+- **Own stores, shared grammar:** both editors keep binding their own stores; this is a layout rule, not a mandate to extract a cross-domain shared component.
+
 ### Navigation
 
 - **Style:** 32px min-height rows, 8px radius, 16px icon, 15px label, 12px gutter between icon and text. (The gutter is written as `var(--spacer-10)` in source — note that `--spacer-10` resolves to *12px*, not 10px; the token names are pixel values from a design-tool export and only some of them match their suffix.)
 - **States:** Rest is ink-secondary; active is overlay-l2 ground with ink-strongest text; hover is a lighter overlay. No left-edge indicator bar — the filled pill is the indicator.
 - **Collapsed:** Below `md` the sidebar becomes a drawer; on desktop it can collapse to a 56px rail showing icons only, with the brand text and labels hidden.
+- **Order:** in the primary navigation 「日志」 sits immediately before 「系统设置」; the rest of the primary order is unchanged.
 
 ### Status Indicator (signature)
 
 The system's most-used custom component: a single inline chip that renders one of five states (`idle` / `loading` / `done` / `failed` / `indeterminate`) from a `current`/`max` progress pair plus a caller-supplied `failed` flag. `failed` wins over the numeric mapping because a failed login chain stops at an intermediate `current` (ADR 0059) — only the caller knows that "still 3/10" means "authentication failed", not "still working". Colour encodes state, but the component always carries a text label — "已登录" / "登录中" / "未登录" / "未启动" / "失败" — so the state survives greyscale, colour-blindness, and a screenshot pasted into a chat. (In the loading and indeterminate states the badge text is hidden by CSS and the label moves to `.ds-status__progress-text`; the words are still on screen either way.) When the range is indeterminate it animates a bar back and forth rather than guessing a percentage. `mini` is a real compact mode (no vertical badge padding, 10px type, 48px bar) for dashboard panel rows and card headers.
 
 **Contrast (closed, #509):** the old `done` and `idle` badges painted `-status-*-default` text on a 12% `-surface-l1` ground of the same hue (2.74:1 and 3.34:1), and `idle` reused the error hue for a merely-resting state. The four-state palette is now: `idle` neutral (`--text-secondary` on `--bg-overlay-l1`), `loading` brand/primary fill, `done` and `failed` on the tag component's paired `-on-surface` step (~5.8:1). The contrast debt is therefore closed; new status-bearing components should still copy the tag's pairing rather than inventing their own.
+
+### Topbar service badges (MD / TD / STG)
+
+Three service badges in the topbar — MD, TD, and STG — share one four-state visual language: `normal` (success colour + check), `warn` (warning colour + triangle), `danger` (error colour + cross), and `unknown` (neutral colour + dash). Colour and icon carry the state; the badges no longer flash or pulse. The resource-metric badges (CPU / memory / clock) are unaffected.
+
+- **Process state stays instant, checks merge in.** The frontend keeps its immediate aggregation of process state (Running normal / Starting or Stopping warn / Stopped or Crashed danger / no matching process unknown). Once the first `system_alerts` payload arrives it merges the matching backend check: MD = process + `checks.md`, TD = process + `checks.td`, STG = process + `checks.stg`. Before the first payload arrives the backend checks do not participate. Merge priority is `danger > warn > unknown > normal`; a backend check that is unknown while the process is normal ends up unknown — unknown never passes as normal.
+- **The badge is the details entry.** Each of the three badges is a focusable, clickable control (keeping its existing `id` anchor and accessible name) and activates on click, Enter, Space, or touch. It opens one unified details panel (the shared `Modal` or an existing drawer) that lists, per service, process issues (process name, state, reason) and backend check issues (the Chinese text with source / account / instrument / expected / actual fields as available). A normal service says 正常; an unknown service explains why it is unknown. Esc closes the panel, and on close focus returns to the triggering badge.
 
 ### Tables
 
@@ -449,12 +475,24 @@ Dense by default: 15px cells, 13px headers in ink-tertiary (uppercase outside th
 
 **Data browser: date ranges and narrow-screen loading.** Columns whose metadata declares `format: date|datetime` get two stacked fields (起始 / 结束) instead of an operator + value pair; an empty end means no bound, both ends form an inclusive closed range (`>=` / `<=`), and a `datetime` end includes the whole UTC day; NA sentinel dates are excluded whenever any bound is set on that column. Narrow screens (`max-width: 1024px` or `max-height: 600px`, the same condition that gives scrolling to the document) switch the virtual list from random row-number positioning to sequential page loading: page-level scrolling, auto-load near the bottom, plus an explicit 加载更多 button with loaded/total count and an end-of-list state.
 
+#### Dashboard positions table width
+
+Only the dashboard positions table changes (the 委托 and 资金 tables keep their current sizing). Column widths follow the headers and cell values instead of stretching to the panel: the old `min-width: 100%` fill is removed. When the table is narrower than its panel the remaining space stays blank on the right — no filler spacer column is added. When it is wider, the table scrolls horizontally inside the panel with the first column kept sticky. There is no column-width drag, and the positions table does not join column customization.
+
+#### Dashboard column customization
+
+The 委托 and 资金 dashboard tables join the existing column-state composable and column-settings dialog with page ids `dashboard:orders` and `dashboard:funds`. Column order and visibility sync per user across devices; column widths stay local. Column definitions are data-driven and drive the header, data rows, and column widths from one source. 恢复默认 executes directly and relies on the existing toast for undo. Existing row interactions are preserved (order double-click/Enter cancel, status icons, the pending-cancel entry, the 资金 status column), and the positions table stays out of column customization this time. On `dashboard:orders` the `操作` column participates as an available column when it appears dynamically under `canCancel`; since the 资金 table drops its inline action column, its definitions are just the remaining columns.
+
+#### Dashboard funds header refresh
+
+The 资金 panel header carries a 「刷新全部在线账户」 button on the right. Clicking it walks every online (Ready), refreshable account in the dashboard account scope and calls the existing per-account refresh endpoint `POST /api/td/trading_accounts/{account_id}/refresh`, keeping each account's pending state and 3-second timeout semantics. Offline accounts are skipped; when no account is refreshable the button is disabled with a `title` explaining why. While any account is pending the header button shows a spinning wait state and ignores repeat clicks. Receipts and failure messages reuse the existing 资金 panel behaviour. The inline `操作` column and per-row refresh buttons are removed, and the empty state's `colspan` is adjusted to the remaining columns.
+
 #### Row activation (double-click / Enter)
 
 Position rows open the order ticket prefilled; order rows open the cancel dialog (#556). Four rules, and the third is what keeps the first two honest:
 
 - **One meaning per table.** Double-click on an order row opens the cancel dialog; double-click on a **trade** row does nothing. A trade is a settled fact — the only thing double-clicking it could mean is cancelling the original order, which is exactly the kind of guess that produces the wrong action. The trade row is therefore not focusable and carries no inline action: if there is no action, there must be no affordance suggesting one.
-- **Double-click is never the only path — but the path depends on the input modality.** On a fine-pointer desktop the 持仓 and 委托 tables hide the `操作` column; double-click opens the action and `tabindex="0"` + Enter mirrors it for keyboard users, with the row `title` naming the shortcut. On touch-primary devices (`@media (pointer: coarse)`: phone / tablet) those rows keep an explicit inline action button in the `操作` column (admin only, one column list for header and rows) because double-click is not a reliable touch gesture and **long-press is not used as a row-action affordance** — it is undiscoverable and collides with OS callout / context menus. The 资金 table keeps its `操作` column (refresh) on every device; strategy rows keep their existing double-click / Enter console entry (market rows carry no row action).
+- **Double-click is never the only path — but the path depends on the input modality.** On a fine-pointer desktop the 持仓 and 委托 tables hide the `操作` column; double-click opens the action and `tabindex="0"` + Enter mirrors it for keyboard users, with the row `title` naming the shortcut. On touch-primary devices (`@media (pointer: coarse)`: phone / tablet) those rows keep an explicit inline action button in the `操作` column (admin only, one column list for header and rows) because double-click is not a reliable touch gesture and **long-press is not used as a row-action affordance** — it is undiscoverable and collides with OS callout / context menus. The 资金 table has no `操作` column anymore — refreshing lives in the panel header's 「刷新全部在线账户」 control (see Dashboard funds header refresh); strategy rows keep their existing double-click / Enter console entry (market rows carry no row action).
 - **The row is clickable even when the action is not available.** Rows that cannot be cancelled still open the dialog, which explains *why* — settled, cancelled, rejected, unknown status, or an order this platform never placed. A disabled button explains nothing; a row that silently does nothing is worse.
 - **Focus ring on rows is inset** (`outline-offset: -2px`), not the global outer ring: rows sit inside `overflow: hidden` scroll containers, so an outer ring is clipped into an open bracket. The ring's colour and width still come from the single global `:focus-visible` rule — only the offset is redeclared. Both rows are pinned in the inset-exception registry in `assets/css/__tests__/focusRing.spec.ts`.
 

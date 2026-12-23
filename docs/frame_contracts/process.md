@@ -233,7 +233,7 @@
 
 1. `REQUEST_PROCESS_CONTROL` 的响应（带 `event`）
 2. 进程状态变化（`event` 缺失）
-3. `QUERY_FULL_SNAPSHOT` 响应：master 对每个注册进程各推一条（`event` 缺失），无顺序要求；未注册进程无推送（同响应另推 `RTN_PROCESS_CONFIG` 与一条 `RTN_STRATEGY_CONSOLE_CONFIG`）
+3. `QUERY_FULL_SNAPSHOT` 响应：master 对每个注册进程各推一条（`event` 缺失），无顺序要求；未注册进程无推送（同响应另推 `RTN_PROCESS_CONFIG`、一条 `RTN_STRATEGY_CONSOLE_CONFIG` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 4. `REQUEST_STRATEGY_REGISTER` 成功：为新策略条目推一条 `Stopped`、`pid=0`、`event` 缺失的状态（新条目 `enabled=false` 由配置帧携带，见 `REQUEST_STRATEGY_REGISTER`）
 
 **约束**：
@@ -323,8 +323,8 @@
 3. `REQUEST_PROCESS_CONTROL` 对策略条目 Start/Stop 被受理导致 `enabled` 变化后（见「期望运行态（enabled）」）
 4. `REQUEST_STRATEGY_REGISTER` 成功（注册新策略条目，全量新值）
 5. `REQUEST_PROCESS_CONTROL`（action=Remove）删除配置条目后（该条目消失）
-6. master 启动初始化完成后上报
-7. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_STATUS` 与 `RTN_STRATEGY_CONSOLE_CONFIG`）
+6. master 启动初始化完成后上报（`report_full_snapshot`；同轮另推 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》）
+7. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_STATUS`、`RTN_STRATEGY_CONSOLE_CONFIG` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 
 **约束**：
 
@@ -435,7 +435,7 @@
 
 1. `SET_STRATEGY_CONSOLE_CONFIG` 应用成功（回新值）或失败（回全量旧值）
 2. master 启动初始化完成后上报
-3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_CONFIG` 与 `RTN_PROCESS_STATUS`）
+3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_CONFIG`、`RTN_PROCESS_STATUS` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 
 **约束**：
 

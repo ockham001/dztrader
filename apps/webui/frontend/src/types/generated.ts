@@ -1314,3 +1314,65 @@ export interface SubscribeStrategyOutputAck {
 
 // unsubscribe_strategy_output 控制消息 ACK（契约 webui-ws §2.4）：空载荷，仅表示已清除本连接的策略输出订阅
 export type UnsubscribeStrategyOutputAck = Record<string, never>
+
+// 后台服务检查级别（契约 webui-ws §2.6 system_alerts）：normal 正常、warn 有告警项、unknown 数据不可用/未评估（不得冒充正常）
+export type SystemAlertsCheckLevel = 'normal' | 'warn' | 'unknown'
+
+// 后台检查问题项级别（契约 webui-ws §2.6 system_alerts）：只能 warn/unknown，不带 normal
+export type SystemAlertsIssueLevel = 'warn' | 'unknown'
+
+// 持仓匹配状态（契约 webui-ws §2.6）：position_diff == 0 即 matched；不可核对/无快照为 unknown
+export type SystemAlertsPositionStatus = 'matched' | 'mismatched' | 'unknown'
+
+// 后台检查问题项（契约 webui-ws §2.6 system_alerts）：逐条中文说明当前异常
+export interface SystemAlertsIssue {
+    /** 稳定 snake_case 机器标识，同一检查项跨评估稳定（用于去重与状态跃迁判定） */
+    key: string
+    level: SystemAlertsIssueLevel
+    /** 可读中文展示文本，含账户/合约/预期/实际等必要字段 */
+    text: string
+}
+
+// 单个服务的后台检查（契约 webui-ws §2.6 system_alerts）：level 为 issues 的聚合——任一 warn → warn；否则任一 unknown → unknown；否则 normal；issues 空数组与 level=normal 一致
+export interface SystemAlertsCheck {
+    level: SystemAlertsCheckLevel
+    /** 当前异常项列表；正常时为空数组 */
+    issues: SystemAlertsIssue[]
+}
+
+// 三项后台检查（契约 webui-ws §2.6 system_alerts）：md=行情登录窗口检查、td=交易登录窗口/账户就绪检查、stg=策略持仓匹配检查；三项始终全量出现，不省略
+export interface SystemAlertsChecks {
+    md: SystemAlertsCheck
+    td: SystemAlertsCheck
+    stg: SystemAlertsCheck
+}
+
+// 持仓匹配结果行（契约 webui-ws §2.6 system_alerts）：按 (account_id, instrument_id) 升序稳定输出；actual_net 为账户实际净仓（volume 含冻结、不扣 frozen_volume），不可判定/无快照时为 null；strategy_net 为 Σ L_i；position_diff = strategy_net − actual_net（正=需买、负=需卖、0 即匹配），status=unknown 或 actual_net=null 时为 null；unknown_direction=true 表示 Unknown 方向/无法拆分多空而保守判不匹配，缺省 false
+export interface SystemAlertsPosition {
+    /** 账户 ID */
+    account_id: string
+    /** 合约代码 */
+    instrument_id: string
+    /** 账户实际净仓（Σ Long.volume − Σ Short.volume；Net 行按行 volume 兼容计入；不可判定/无快照时为 null） */
+    actual_net: number | null
+    /** 策略净仓（Σ L_i，同一 (account_id, instrument_id) 上所有策略上报的净手数之和） */
+    strategy_net: number
+    /** 持仓差值（策略净仓 − 账户净仓；正=需买、负=需卖、0 即匹配；status=unknown 或 actual_net=null 时为 null） */
+    position_diff: number | null
+    status: SystemAlertsPositionStatus
+    /** Unknown 方向/无法拆分多空而保守判不匹配时为 true；缺省 false */
+    unknown_direction?: boolean
+}
+
+// system_alerts 载荷（契约 webui-ws §2.6）：dzweb 后台计算镜像域 system_alerts 固定挂载 dztraderd，WS 全量消息 system_alerts 与连接 snapshot 的 dztraderd.system_alerts 共用同一载荷；每次评估产生完整替换载荷（内容变化时更新镜像并广播，快照可恢复最近一份）；完整替换语义；无新增 REST 端点；前端只消费、不重算
+export interface SystemAlertsPayload {
+    /** 产生本载荷的评估时刻（Unix 毫秒） */
+    evaluated_at: number
+    /** 未评估、逻辑持仓未就绪或交易库不可读时为 false；true 表示已评估且交易库可读 */
+    positions_ready: boolean
+    /** positions_ready=false 时的降级原因码（snake_case）；ready=true 时省略 */
+    positions_reason?: string
+    checks: SystemAlertsChecks
+    /** 持仓匹配结果行，按 (account_id, instrument_id) 升序；positions_ready=false 时可为空数组，但不得被解读为全部匹配 */
+    positions: SystemAlertsPosition[]
+}

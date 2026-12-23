@@ -1,9 +1,10 @@
 # 帧契约：策略
 
-本文件覆盖 `DZ_FRAME_UI_INPUT`、`DZ_FRAME_OUTPUT_UI`、`DZ_FRAME_SET_LOGICAL_POSITION`、`DZ_FRAME_SCHEDULE` 四个帧，以及策略 SDK（`dz_next_event`）对平台帧的拦截/放行总则。其他帧总则见《帧契约：通用规则》；SDK 全量透传的 `DZ_FRAME_ACCOUNT_STATUS` 帧语义见《帧契约：账户登录状态》。
+本文件覆盖 `DZ_FRAME_UI_INPUT`、`DZ_FRAME_OUTPUT_UI`、`DZ_FRAME_SET_LOGICAL_POSITION`、`DZ_FRAME_RTN_LOGICAL_POSITIONS`、`DZ_FRAME_SCHEDULE` 五个帧，以及策略 SDK（`dz_next_event`）对平台帧的拦截/放行总则。其他帧总则见《帧契约：通用规则》；SDK 全量透传的 `DZ_FRAME_ACCOUNT_STATUS` 帧语义见《帧契约：账户登录状态》。
 
 - `UI_INPUT` / `OUTPUT_UI`：策略与 UI 之间的交互文本/数据帧，使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = **策略 ID**（裸策略 ID，如 `stg_demo`，见契约 process 的 `ProcessConfig` 策略条目；策略间唯一）。
 - `SET_LOGICAL_POSITION`：**basic 帧**（仅 `DzFrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为策略 ID。
+- `RTN_LOGICAL_POSITIONS`：**JSON ext 帧**（`DzExtFrameHeader`，无 `instance_id`），仅 master 写出；payload 为全量策略逻辑持仓镜像（策略逻辑持仓快照），见下。
 - `SCHEDULE`：策略定时器触发帧（`dz_schedule_*`），**仅 SDK 本地合成、不写共享内存**，经 `dz_next_event` 返回；basic 布局 `DzFrameHeader` + `DzScheduleEvent{timer_id}`（16 字节），指针有效期至下一次 `dz_next_event`/`dz_release`。
 
 **身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：**由策略条目的入口文件名（`exe` 的 basename 去掉末尾 `.exe`/`.py`，大小写不敏感；其它扩展名保留）派生**，规则以契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与平台校验为唯一真相源：1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`，`.` 为分段符（每段以字母或数字开头和结尾，禁止 `.` 开头/结尾与连续 `..`）；原样保留大小写（允许驼峰），全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一登记表，`stg.` 开头允许）。`kind` 同源按扩展名派生（`.py` 不区分大小写 → python，其余 native）。表单、API、帧与配置都不得填写或覆盖策略 ID / `kind`（`POST /api/strategies`、`REQUEST_STRATEGY_REGISTER.strategy`、`dztraderd.json` 均不接受 `name`/`kind`）。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口；策略 ID 本身允许以 `stg.` 开头，此时内部实例 ID 为 `stg.<策略 ID>`（如 `stg.stg.demo-2`）。C++ 策略不设置环境变量时 SDK 仍按可执行文件 stem（剥掉最后一个扩展名；对无扩展名或 `.exe` / `.py` 入口等于派生策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
@@ -52,16 +53,85 @@
 ## DZ_FRAME_SET_LOGICAL_POSITION
 
 **语义**：策略上报自身逻辑持仓（策略认为应持有的仓位），用于 UI 监控策略持仓与账户实际持仓的偏差，对应 `dz_set_logical_position`
-**数据流**：形态 4（总则 §4.2）——策略进程 → dzweb（basic 帧，策略身份在 payload `strategy_id`）；无前端入口；无 RTN
+**数据流**：形态 4（总则 §4.2）——策略进程 → 事件通道（basic 帧，策略身份在 payload `strategy_id`）；**master 与 dzweb 都直接消费原始帧**（事件通道广播对全部等待进程可见）：master 维护策略逻辑持仓镜像（唯一权威，供全量回帧），dzweb 把原始帧应用到本地逻辑持仓镜像（供后台持仓匹配评估）；无前端入口；无 RTN；master 不重播本帧增量
 **Payload**：struct `DzLogicalPosition`（真相源：`libs/core/include/dztrader/core/core_struct.h`，非 JSON；字段表不重复）
 
 **约束**：
 - basic 帧：仅 `DzFrameHeader` + struct payload，无扩展头；来源策略由 payload `strategy_id` 携带（总则 §5：帧头无 `instance_id` 的帧不得依赖帧头路由）
 - `strategy_id` = 策略 ID，与 `DzOrderReq.strategy_id`/`DzOrderReport.strategy_id`（TD 透传策略 ID）一致，供 dzweb 关联订单 ↔ 逻辑持仓
-- `account_id` / `instrument_id` 为空串表示通配（清空该维度全部逻辑持仓，`net_volume` 忽略固定为 0），语义与 SDK 侧 `dz_set_logical_position` 文档一致
-- 接收方（dzweb）当前未消费本帧，契约定义语义先行
+- `account_id` 为空串（或 NULL）表示该策略全部账户的逻辑持仓设为 0（`instrument_id` 忽略，`net_volume` 忽略固定为 0）；`account_id` 非空且 `instrument_id` 为空串表示该账户该策略全部品种清零；语义与 SDK 侧 `dz_set_logical_position` 文档一致
+- 接收方（master 与 dzweb）不依赖帧来源路由：帧头无 `instance_id`，策略身份由 payload `strategy_id` 携带；空/非法 `strategy_id` 的帧忽略
+- 消费方共用同一套逻辑持仓纯逻辑语义（绝对赋值/删除/通配清零/按策略清空，见下「策略逻辑持仓镜像与同步」）；master 不写出、不重播任何本帧增量帧
+- **策略开发义务**：策略启动后必须自行向平台全量上报每个合约的逻辑持仓（无持仓合约以 0 或通配清零）；平台不做周期心跳、不持久化策略逻辑持仓镜像、不改当前策略 SDK；master 重启会连带重启策略与 dzweb，重启后以策略新上报为准
 
-**镜像**：dzweb 未来按 `strategy_id` 维护逻辑持仓镜像（当前未实现）
+**镜像**：
+- master：按 `(strategy_id, account_id, instrument_id) → net_volume` 维护内存镜像（策略进程停止/崩溃/移除时清除该策略全部条目）
+- dzweb：按 `strategy_id` 维护本地逻辑持仓镜像（直收原始帧；启动同步屏障期间先缓冲，见下）；不直接进入 `MirrorStore` / WS 镜像，对外经 `system_alerts` 评估结果（契约 webui-ws §2.6）
+
+---
+
+## DZ_FRAME_RTN_LOGICAL_POSITIONS
+
+**语义**：master 推送**全量**策略逻辑持仓镜像（策略逻辑持仓快照），供 dzweb 在启动同步屏障中建立基线
+**段归属**：按总则 §3 段内追加规则归入 32–63 UI 段（同段内下一个空闲号；帧值只写在帧类型头文件）
+**数据流**：形态 4 变体（总则 §4.2）——master → 事件通道 → dzweb 事件监听；**进入 dzweb 本地逻辑持仓镜像（不是 MirrorStore 镜像域、无 WS 消息）**；无前端入口；无 RTN；仅 master 写出
+**帧头**：JSON ext 帧（`DzExtFrameHeader`，无 `instance_id`）；消费方不得依赖帧头来源路由（总则 §5）
+**Payload**：JSON
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `positions` | array\<object\> | 是 | 全量逻辑持仓条目；只含 `net_volume != 0` 的当前非零条目；镜像为空时为 `[]` |
+
+`positions[]` 条目：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `strategy_id` | string | 是 | 策略 ID |
+| `account_id` | string | 是 | 账户 ID（非空） |
+| `instrument_id` | string | 是 | 合约代码（非空） |
+| `net_volume` | int | 是 | 净手数（多正空负；非零） |
+
+```json
+{"positions": [{"strategy_id": "stg_demo", "account_id": "00001", "instrument_id": "rb2601", "net_volume": 2}]}
+{"positions": []}
+```
+
+**触发场景**：
+
+1. master 启动初始化完成（`report_full_snapshot()`）
+2. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）；同响应另推 `DZ_FRAME_RTN_PROCESS_STATUS`、`DZ_FRAME_RTN_PROCESS_CONFIG` 与 `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（契约 process）
+3. **不**随 `SET_LOGICAL_POSITION` 增量逐条写出（master 不重播）
+
+**约束**：
+
+- 全量替代：dzweb 收到后以载荷整体替换本地逻辑持仓镜像，不做增量合并
+- 条目按 `(strategy_id, account_id, instrument_id)` 升序稳定输出；不得包含 `net_volume == 0` 条目
+- `SET_LOGICAL_POSITION` 的帧号、struct 布局与通配清零语义保持不变；本帧是 master 镜像的只读全量回帧，不新增策略写端协议
+- 消费方对缺失/非法 `positions` 载荷丢弃并记日志，不破坏已有镜像（防御性）
+- 不做周期心跳、不做镜像持久化
+
+**镜像**：master 策略逻辑持仓镜像的全量导出；dzweb 收到后整体替换本地逻辑持仓镜像（见下节）
+
+---
+
+## 策略逻辑持仓镜像与同步
+
+**状态机（master 与 dzweb 共用语义，实现为同一平台纯逻辑模块）**：
+
+- 消费原始 `SET_LOGICAL_POSITION` 后按 `(strategy_id, account_id, instrument_id)` 更新：非空 `(account, instrument)` 绝对赋值（`net_volume == 0` 删除条目）；空 `account_id` 清除该策略全部条目；非空 `account_id` + 空 `instrument_id` 清除该策略该账户全部条目；通配时 `net_volume` 忽略
+- 空/非法 `strategy_id` 的帧忽略；策略进程停止/崩溃/移除时清除该策略全部条目（master 由进程生命周期直接清除；dzweb 依 `process_status` 镜像判定非 Running 或条目消失）
+- 按 `(account_id, instrument_id)` 聚合 `Σ L_i` 供持仓匹配评估使用（契约 webui-ws §2.6）
+
+**dzweb 启动全量同步屏障**：
+
+1. dzweb 启动后先进入同步态，并在事件监听就绪后继续发送既有 `QUERY_FULL_SNAPSHOT`
+2. 从启动到收到 `DZ_FRAME_RTN_LOGICAL_POSITIONS` 期间，收到的 `SET_LOGICAL_POSITION` 按到达顺序缓存（不直接应用）
+3. 收到全量帧后：用载荷整体替换本地镜像 → 按到达顺序重放缓存帧 → 退出同步态转为实时应用；之后到达的增量直接应用
+4. 同步完成后再次到达的全量帧幂等忽略（不重复替换/回滚）；若等待全量帧超时，按 5 秒重试 `QUERY_FULL_SNAPSHOT` 并保持缓冲
+5. 未完成同步前逻辑持仓镜像标记**未就绪**：STG 持仓检查为 `unknown`，不得据此宣称匹配或空持仓
+6. 同步完成后立即清除当前非 Running / 已移除策略的条目，之后按 `process_status` 镜像变化持续清理
+
+**策略开发义务**：策略启动后必须自行向平台上报每个合约的逻辑持仓（全量；无持仓合约以 0 或通配清零）。平台不做周期心跳、不持久化策略逻辑持仓镜像、不改当前策略 SDK；master 重启会连带重启策略与 dzweb，重启后以策略新上报为准。
 
 ---
 
