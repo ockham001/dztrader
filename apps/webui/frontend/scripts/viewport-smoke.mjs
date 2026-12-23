@@ -33,8 +33,8 @@
 //   - 需要**已登录**的会话：脚本不处理「默认口令强制改密」，请用改了密的 dev home 起栈
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { accessSync, constants, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -57,8 +57,11 @@ const HELP = `五档视口冒烟（#348 检查 3）——零依赖 CDP 客户端
   --pass <word>        配合 --user；也可用环境变量 DZ_SMOKE_PASS
   --cdp <url>          复用已开着的浏览器调试端点（如 http://127.0.0.1:9222），不自己启动 Chrome
   --chrome <path>      Chrome 可执行文件；也可用环境变量 CHROME_PATH
-                       都不给时探测系统安装位置（常见发行版路径与 Windows 的
-                       Chrome/Edge）；chrome-for-testing 之类自下载位置请显式指定
+                       都不给时先探 Playwright 缓存 Chromium（Linux
+                       $HOME/.cache/ms-playwright/chromium-*/chrome-linux/chrome；
+                       Windows %LOCALAPPDATA%/ms-playwright/chromium-*/chrome-win/chrome.exe），
+                       再探系统安装位置（常见发行版路径与 Windows 的 Chrome/Edge）；
+                       其它自下载位置（如 chrome-for-testing 非上述缓存布局）请显式指定
 
 视口（--viewport 可重复指定 name 或 name=宽x高）
   默认跑五档：desktop1600=1600x900、laptop1366=1366x768、tablet1024=1024x768、
@@ -222,32 +225,104 @@ function loadRoutes() {
   return routes
 }
 
-/** 探测 Chrome：--chrome / CHROME_PATH 优先，否则探通用的系统安装位置 */
+// 探测 Chrome 的候选位置。与 `scripts/smoke-ui.sh` 的 `CHROME_CANDIDATES` 必须是**同一份、
+// 同一顺序**（`scripts/smoke-ui.sh --selftest` 有漂移守卫）——改这里必须同步改 bash 侧。
+// 优先级：显式 --chrome / CHROME_PATH（最优先）> 本表顺序。Playwright 缓存排在系统路径之前是
+// 有意决定：`--selftest` 在假 HOME 下即使宿主装了系统 Chrome 也能确定性命中 Playwright。
+// Windows 路径统一用 / 分隔（Node 与 Git Bash 都接受），%LOCALAPPDATA% 与 $HOME 由
+// expandChromeCandidate() 展开。
+const CHROME_CANDIDATES = [
+  '$HOME/.cache/ms-playwright/chromium-*/chrome-linux/chrome',
+  '%LOCALAPPDATA%/ms-playwright/chromium-*/chrome-win/chrome.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/snap/bin/chromium',
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+]
+
+/**
+ * 展开单个 Chrome 候选模板（与 `scripts/smoke-ui.sh` 的 `find_chrome` 同语义）：
+ *   - `%LOCALAPPDATA%`：仅当 process.env.LOCALAPPDATA 非空时展开，`\` 归一成 `/`；
+ *   - `$HOME`：用 homedir()，`\` 归一成 `/`；
+ *   - 不含 `*` 返回 `[expanded]`；
+ *   - 含 `*` 只支持本表形态（一个目录段的 `chromium-*`）：在 parentDir 下 readdirSync 过滤
+ *     前后缀，按数字版本倒序（高版本优先）构造路径；
+ *   - 目录不存在 / 读失败 / 占位符缺值返回 `[]`。
+ */
+function expandChromeCandidate(template) {
+  let expanded = template
+  if (expanded.includes('%LOCALAPPDATA%')) {
+    const localAppData = process.env.LOCALAPPDATA
+    if (!localAppData) return []
+    expanded = expanded.replaceAll('%LOCALAPPDATA%', localAppData.replaceAll('\\', '/'))
+  }
+  if (expanded.includes('$HOME')) {
+    const home = homedir()
+    if (!home) return []
+    expanded = expanded.replaceAll('$HOME', home.replaceAll('\\', '/'))
+  }
+  if (!expanded.includes('*')) return [expanded]
+
+  // 本表只有「一个目录段 chromium-*」这种形态：用 * 前最后一个 / 与 * 后第一个 / 定位。
+  const star = expanded.indexOf('*')
+  const lastSlashBefore = expanded.lastIndexOf('/', star)
+  const nextSlashAfter = expanded.indexOf('/', star)
+  if (lastSlashBefore < 0 || nextSlashAfter < 0) return []
+  const parentDir = expanded.slice(0, lastSlashBefore)
+  const segment = expanded.slice(lastSlashBefore + 1, nextSlashAfter)
+  const starInSegment = segment.indexOf('*')
+  if (starInSegment < 0 || segment.indexOf('*', starInSegment + 1) >= 0) return []
+  const prefix = segment.slice(0, starInSegment)
+  const suffix = segment.slice(starInSegment + 1)
+  const rest = expanded.slice(nextSlashAfter + 1)
+  let entries
+  try {
+    entries = readdirSync(parentDir)
+  } catch {
+    return []
+  }
+  return entries
+    .filter((e) => e.startsWith(prefix) && e.endsWith(suffix) && e.length >= prefix.length + suffix.length)
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+    .map((e) => join(parentDir, e, rest))
+}
+
+/**
+ * 可执行文件判定：显式 --chrome 与自动候选共用。POSIX 下与 smoke-ui.sh 的 [ -x ] 对齐；
+ * Windows 没有 POSIX 可执行位（X_OK 不区分），沿用 existsSync 语义。
+ */
+function isExecutableFile(p) {
+  if (!existsSync(p)) return false
+  if (process.platform === 'win32') return true
+  try {
+    accessSync(p, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 探测 Chrome：--chrome / CHROME_PATH 优先，否则按 CHROME_CANDIDATES 顺序（Playwright 缓存 -> 系统安装位置） */
 function detectChrome(explicit) {
   if (explicit) {
-    if (!existsSync(explicit)) fail(`--chrome 指向的文件不存在: ${explicit}`)
+    if (!existsSync(explicit)) fail(`--chrome/CHROME_PATH 指向的文件不存在: ${explicit}`)
+    if (!isExecutableFile(explicit)) fail(`--chrome/CHROME_PATH 指向的文件不可执行: ${explicit}`)
     return explicit
   }
-  // 只列「发行版/官方安装器装在哪」这类通用位置，不写某个人的 home 路径。
-  // chrome-for-testing 这类自下载位置用 CHROME_PATH 或 --chrome 显式给。
-  const candidates = [
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/snap/bin/chromium',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  ]
-  const found = candidates.find((p) => existsSync(p))
-  if (!found) {
-    fail(
-      '找不到 Chrome/Chromium。用 --chrome <path> 指定，或设置 CHROME_PATH。\n' +
-        '（本仓未引入 playwright/puppeteer 依赖：脚本走原生 CDP）',
-    )
+  for (const template of CHROME_CANDIDATES) {
+    for (const candidate of expandChromeCandidate(template)) {
+      if (isExecutableFile(candidate)) return candidate
+    }
   }
-  return found
+  fail(
+    '找不到 Chrome/Chromium。已探测 Playwright 缓存（$HOME/.cache/ms-playwright、%LOCALAPPDATA%/ms-playwright）与系统安装位置；\n' +
+      '用 --chrome <path> 指定，或设置 CHROME_PATH。\n' +
+      '（本仓未引入 playwright/puppeteer 依赖：脚本走原生 CDP）',
+  )
 }
 
 // ---------------------------------------------------------------------------
