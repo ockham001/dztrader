@@ -332,9 +332,12 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 - `git worktree remove .agents/worktrees/<branch>` + `git branch -d <branch>`（worktree 实际产物路径见 AGENTS §五；历史路径 `.worktrees/` 若存在也要清）；确认 `.agents/worktrees/` 与 `.cache/` 无本票残留。**删分支前先 `git branch --list <branch>`**：`gh pr merge --delete-branch` 可能已经删掉本地分支（#416 实测 `git branch -d` 报 `not found`，白跑一步）。
 - **squash 合并的分支删不掉是常态，不是操作错了**（#424 AC7 / #541 实测）：squash 合并的 commit 不是 main 的祖先，`git branch -d` **必然**报 `not fully merged`；而 `git branch -D` 被 CC 安全网按 `git.branch-force-delete` **硬拦**（下面第 3 条的禁令同样覆盖它）。所以「确认已合并 → `-D`」这条老路径在 agent 侧**走不通**，别反复试。
-  **可行路径：先备份 ref，再删 head**——`update-ref` 是纯引用操作，不丢对象、可原样恢复，比 `-D` 更安全：
+  **可行路径：先备份 ref，再删 head**——`update-ref` 是纯引用操作，不丢对象、可原样恢复，比 `-D` 更安全。**删 head 前必须先离开待删分支**：`git update-ref -d refs/heads/<branch>` 只能在 HEAD 不在 `<branch>` 上时执行——若 HEAD 仍指向待删分支，删掉其 ref 后 HEAD 悬空、索引仍停在分支内容，下一条 `git switch` 会报 `local changes would be overwritten`（#1087 实测）。
 
   ```bash
+  # 0. 先离开待删分支并同步 main（否则删掉当前分支 ref 后 HEAD 悬空，下一条 switch 会报 local changes would be overwritten）
+  git switch main && git pull --ff-only
+
   # 1. 确认内容已在 main（三者任一即可，不留疑）
   gh pr view <PR#> --json state,mergeCommit -q '"\(.state) \(.mergeCommit.oid)"'   # PR 号取 closeout 输出；MERGED + merge commit
   git log main --oneline --grep='#<issue>'                                        # squash 提交在 main
@@ -343,7 +346,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
   # 2. 备份成 refs/backup/*（不会被 push、不污染 git branch，但对象不被 GC）
   git update-ref "refs/backup/<branch>" "$(git rev-parse refs/heads/<branch>)"
 
-  # 3. 删 head（可恢复）
+  # 3. 删 head（可恢复；仅当 HEAD 已不在 <branch> 上）
   git update-ref -d "refs/heads/<branch>"
 
   # 4. 确认全部清理后，连备份一起删（否则 refs/backup/* 会隐形占着对象）
