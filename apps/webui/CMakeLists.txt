@@ -17,6 +17,7 @@ add_library(dzweb_obj OBJECT
     msgpack_encoder.cpp
     config.cpp
     system_info.cpp
+    spa_fallback.cpp
     jwt.cpp
     password_policy.cpp
     session_guard.cpp
