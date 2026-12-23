@@ -870,6 +870,16 @@ void ProcessSupervisor::notify_removed_for_inactive(const std::string& name, Cat
         // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，具体错误留在日志。
         notify_ui_.error(notify_text_config_remove_failed(name));
     }
+    if (category == Category::Strategy) {
+        // 契约 strategy「策略逻辑持仓镜像与同步」: 子进程未运行的策略移除兜底路径
+        // (on_child_exit 不会触发) 同样清除该策略全部逻辑持仓条目; 独立 try-catch。
+        try {
+            shm_mgr_.clear_logical_positions(name);
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("failed to clear logical positions | name={} error=\"{}\"", name,
+                         e.what());
+        }
+    }
     // Remove 流程: 对 md 源标记 tombstone (契约 4.7: 不删文件、不清空 readers 表,
     // 保留 meta 供 PageCleaner 清理与同源重加复用)。不再 destroy_md_channel。
     if (category == Category::GatewayMd) {
@@ -1165,6 +1175,18 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
             shm_mgr_.remove_reader_from_all_md_channels(sub_name);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("failed to remove md reader | name={} error=\"{}\"", name, e.what());
+        }
+
+        // 策略逻辑持仓镜像清理（契约 strategy「策略逻辑持仓镜像与同步」）：策略进程停止/崩溃/移除
+        // 即清该策略全部条目；本步骤位于 shutting_down_ 早退之前，统一覆盖正常退出/崩溃/remove
+        // 三路径。独立 try-catch: 清理失败不阻塞后续状态推送与重启决策。
+        if (child->entry().category == Category::Strategy) {
+            try {
+                shm_mgr_.clear_logical_positions(name);
+            } catch (const std::exception& e) {
+                SPDLOG_ERROR("failed to clear logical positions | name={} error=\"{}\"", name,
+                             e.what());
+            }
         }
 
         // 步骤 8: 先计算重启决策，再推 PROCESS_STATUS（契约 RestartPolicy：

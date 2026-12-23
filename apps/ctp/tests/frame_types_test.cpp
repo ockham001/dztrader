@@ -120,3 +120,14 @@ TEST(FrameTypes, StrategyConsoleConfigClusterIsContiguousInUiSegment) {
     EXPECT_EQ(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_OUTPUT_UI + 1);
     EXPECT_EQ(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG + 1);
 }
+
+// ── 逻辑持仓全量回帧: UI 帧段尾连续分配（契约 strategy；总则 §3 段内追加规则） ──
+
+TEST(FrameTypes, LogicalPositionsRtnIsContiguousInUiSegment) {
+    constexpr DzFrameType kUiSegmentBegin = 32;
+    constexpr DzFrameType kUiSegmentEnd = 63;
+    EXPECT_GE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kUiSegmentBegin);
+    EXPECT_LE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kUiSegmentEnd);
+    // #1123：全量回帧追加在 UI 段尾（紧接策略控制台配置 RTN），禁止插空档。
+    EXPECT_EQ(DZ_FRAME_RTN_LOGICAL_POSITIONS, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG + 1);
+}

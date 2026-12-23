@@ -93,6 +93,15 @@ ProcessEntry strategy_entry_from_full(const std::string& name, const nlohmann::j
     return entry;
 }
 
+/// 定长 char 数组字段的有界读取: 以 NUL 或字段容量 cap 为界, 不越界读到相邻字段。
+std::string bounded_field(const char* data, std::size_t cap) {
+    const auto* end = static_cast<const char*>(std::memchr(data, '\0', cap));
+    if (end == nullptr) {
+        return std::string(data, cap);
+    }
+    return std::string(data, static_cast<std::size_t>(end - data));
+}
+
 }  // namespace
 
 void ShmManager::drain_event_channel() {
@@ -129,6 +138,12 @@ void ShmManager::handle_frame(const std::byte* frame) {
             case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG: {
                 // 策略控制台保留配置：无 instance_id，第一层处理（契约 process）
                 handle_set_strategy_console_config(view);
+                return;
+            }
+            case DZ_FRAME_SET_LOGICAL_POSITION: {
+                // 策略逻辑持仓（basic 帧，无 instance_id，策略身份在 payload strategy_id）：
+                // 仅更新 master 镜像，不写任何重播增量（契约 strategy）。
+                handle_logical_position_frame(frame);
                 return;
             }
             case DZ_FRAME_REQUEST_STRATEGY_REGISTER: {
@@ -264,6 +279,36 @@ void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
     const auto* payload = reinterpret_cast<const char*>(check.payload);
     record.content = platform::sanitize_utf8_replace(std::string_view(payload, check.data_size));
     strategy_io_writer_->enqueue(std::move(record));
+}
+
+void ShmManager::handle_logical_position_frame(const std::byte* frame) {
+    try {
+        const shm::FrameView view(frame);
+        constexpr auto kMin = sizeof(DzFrameHeader) + sizeof(DzLogicalPosition);
+        if (view.frame_size() < kMin) {
+            SPDLOG_WARN("logical position frame rejected | reason=short_payload frame_size={}",
+                        view.frame_size());
+            return;
+        }
+        DzLogicalPosition pos;
+        std::memcpy(&pos, &view.payload<DzLogicalPosition>(), sizeof(pos));
+        // 定长 char 数组字段有界读取（未以 NUL 结尾时取满容量，不越界读相邻字段）
+        const std::string account_id = bounded_field(pos.account_id, sizeof(pos.account_id));
+        const std::string instrument_id =
+            bounded_field(pos.instrument_id, sizeof(pos.instrument_id));
+        const std::string strategy_id = bounded_field(pos.strategy_id, sizeof(pos.strategy_id));
+        if (!logical_positions_.apply(strategy_id, account_id, instrument_id, pos.net_volume)) {
+            SPDLOG_WARN(
+                "logical position frame ignored | reason=invalid_strategy_id "
+                "strategy_id=\"{}\"",
+                strategy_id);
+            return;
+        }
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("handle logical position failed | error=\"{}\"", e.what());
+    } catch (...) {
+        SPDLOG_ERROR("handle logical position failed | error=\"unknown exception\"");
+    }
 }
 
 void ShmManager::handle_account_status(const std::byte* frame) {
@@ -920,10 +965,24 @@ void ShmManager::report_strategy_console_config() {
                              strategy_console_config_json(strategy_console_config_));
 }
 
+void ShmManager::report_logical_positions() {
+    // 无 instance_id 帧（JSON ext），全量非零条目（契约 strategy DZ_FRAME_RTN_LOGICAL_POSITIONS）
+    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_LOGICAL_POSITIONS,
+                             platform::logical_positions_to_json(logical_positions_.snapshot()));
+}
+
+void ShmManager::clear_logical_positions(std::string_view strategy_id) {
+    const auto removed = logical_positions_.clear_strategy(strategy_id);
+    if (removed > 0) {
+        SPDLOG_INFO("logical positions cleared | strategy_id={} entries={}", strategy_id, removed);
+    }
+}
+
 void ShmManager::report_full_snapshot() {
     report_log_config();
     report_shm_config();
     report_strategy_console_config();
+    report_logical_positions();
     // 进程配置全量（118，契约 process）
     if (process_config_store_) {
         process_config_store_->rtn_process_config();
@@ -954,10 +1013,10 @@ void ShmManager::report_full_snapshot() {
                                              child ? child->state() : ChildState::Stopped,
                                              child ? static_cast<int>(child->pid()) : 0);
         }
-        SPDLOG_INFO("full snapshot reported | configs + {} processes",
+        SPDLOG_INFO("full snapshot reported | configs + logical positions + {} processes",
                     supervisor_->registry_entries().size());
     } else {
-        SPDLOG_WARN("full snapshot reported, supervisor not set, configs only");
+        SPDLOG_WARN("full snapshot reported, supervisor not set, configs + logical positions only");
     }
 }
 

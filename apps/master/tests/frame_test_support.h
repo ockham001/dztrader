@@ -42,6 +42,7 @@ inline bool frame_has_instance_id(DzFrameType type) {
         case DZ_FRAME_RTN_STRATEGY_REGISTER:
         case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG:
         case DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
+        case DZ_FRAME_RTN_LOGICAL_POSITIONS:
             return false;
         default:
             return true;

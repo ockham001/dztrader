@@ -67,7 +67,7 @@ DZ_BEGIN_C_DECLS
 /** @brief 回传策略注册结果 (master→dzweb, 无 instance_id, 契约 process) */
 #define DZ_FRAME_RTN_STRATEGY_REGISTER ((DzFrameType)30)
 
-/* ── UI 帧（32-63）: 逻辑持仓、策略上行输出、策略控制台配置 ── */
+/* ── UI 帧（32-63）: 逻辑持仓（含全量回帧）、策略上行输出、策略控制台配置 ── */
 /** @brief 设置逻辑持仓 (策略→平台, 契约 strategy) */
 #define DZ_FRAME_SET_LOGICAL_POSITION ((DzFrameType)32)
 /** @brief 策略→UI 输出 (dz_output_ui 写入, 策略仅发送无需识别) */
@@ -76,6 +76,8 @@ DZ_BEGIN_C_DECLS
 #define DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG ((DzFrameType)34)
 /** @brief 推送当前生效的策略控制台保留配置 (master→dzweb, 无 instance_id, 契约 process) */
 #define DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG ((DzFrameType)35)
+/** @brief 推送全量策略逻辑持仓镜像 (master→dzweb, 无 instance_id, JSON ext 帧, 契约 strategy) */
+#define DZ_FRAME_RTN_LOGICAL_POSITIONS ((DzFrameType)36)
 
 /* ── 行情帧（64-95）: 行情配置/状态/连接/订阅、行情通道读者注册 ── */
 /** @brief 行情设置配置请求 (op-based, dzweb→md, 契约 md-config) */
