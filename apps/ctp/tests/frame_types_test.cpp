@@ -39,6 +39,10 @@ constexpr DzFrameType kSegmentMdLifecycleTradePushEnd = 1023;
 constexpr DzFrameType kSegmentStrategyBegin = 2000;
 constexpr DzFrameType kSegmentStrategyEnd = 2099;
 
+/// UI 帧段边界（同表 32–63 段），不是单个帧值；UI 段内帧测试共用。
+constexpr DzFrameType kSegmentUiBegin = 32;
+constexpr DzFrameType kSegmentUiEnd = 63;
+
 /// 策略可见帧清单（策略经 dz_next_event / dz_next_md 识别消费）。
 /// 增删策略可见帧属于对外契约变更, 必须显式改这里。
 constexpr DzFrameType kStrategyVisibleFrames[] = {
@@ -112,10 +116,8 @@ TEST(FrameTypes, StrategyRegisterClusterIsContiguousInSystemSegment) {
 // ── 策略控制台配置帧: UI 帧段内连续分配（契约 process；总则 §3 段内追加规则） ──
 
 TEST(FrameTypes, StrategyConsoleConfigClusterIsContiguousInUiSegment) {
-    constexpr DzFrameType kUiSegmentBegin = 32;
-    constexpr DzFrameType kUiSegmentEnd = 63;
-    EXPECT_GE(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, kUiSegmentBegin);
-    EXPECT_LE(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, kUiSegmentEnd);
+    EXPECT_GE(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, kSegmentUiBegin);
+    EXPECT_LE(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, kSegmentUiEnd);
     // #1011：段尾追加 SET/RTN 策略控制台配置帧（请求 → 响应连号），禁止插空档。
     EXPECT_EQ(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_OUTPUT_UI + 1);
     EXPECT_EQ(DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG + 1);
@@ -124,10 +126,8 @@ TEST(FrameTypes, StrategyConsoleConfigClusterIsContiguousInUiSegment) {
 // ── 逻辑持仓全量回帧: UI 帧段尾连续分配（契约 strategy；总则 §3 段内追加规则） ──
 
 TEST(FrameTypes, LogicalPositionsRtnIsContiguousInUiSegment) {
-    constexpr DzFrameType kUiSegmentBegin = 32;
-    constexpr DzFrameType kUiSegmentEnd = 63;
-    EXPECT_GE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kUiSegmentBegin);
-    EXPECT_LE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kUiSegmentEnd);
+    EXPECT_GE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kSegmentUiBegin);
+    EXPECT_LE(DZ_FRAME_RTN_LOGICAL_POSITIONS, kSegmentUiEnd);
     // #1123：全量回帧追加在 UI 段尾（紧接策略控制台配置 RTN），禁止插空档。
     EXPECT_EQ(DZ_FRAME_RTN_LOGICAL_POSITIONS, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG + 1);
 }

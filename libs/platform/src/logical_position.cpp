@@ -1,42 +1,20 @@
 #include <dztrader/platform/logical_position.h>
 
-#include <cmath>
-#include <cstdint>
-#include <limits>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_register.h>
 
 namespace dztrader::platform {
 
 namespace {
-
-/// 整数或整数值浮点均接受（帧契约总则 §6「值在目标类型范围内即可」，
-/// 口径同 process.h 的 detail::is_int_value）。
-bool is_integer_value(const nlohmann::json& value) {
-    if (value.is_number_integer()) {
-        return !value.is_number_unsigned() ||
-               value.get<uint64_t>() <=
-                   static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
-    }
-    if (value.is_number_float()) {
-        const double number = value.get<double>();
-        return std::isfinite(number) && number == std::floor(number) &&
-               number >= static_cast<double>((std::numeric_limits<int64_t>::min)()) &&
-               number < std::ldexp(1.0, 63);
-    }
-    return false;
-}
-
-int64_t to_integer_value(const nlohmann::json& value) {
-    return value.is_number_integer() ? value.get<int64_t>()
-                                     : static_cast<int64_t>(value.get<double>());
-}
 
 std::optional<std::vector<LogicalPositionEntry>> fail_parse(std::string* error,
                                                             std::string message) {
@@ -192,7 +170,8 @@ std::optional<std::vector<LogicalPositionEntry>> parse_logical_positions_json(
             return fail_parse(error, "missing required field: net_volume");
         }
         const auto& raw_volume = item.at("net_volume");
-        if (!is_integer_value(raw_volume)) {
+        // 复用 platform/process.h 的数值口径（总则 §6：整数值浮点亦接受）
+        if (!detail::is_int_value(raw_volume)) {
             return fail_parse(error, "net_volume must be an integer");
         }
         const std::string strategy_id = item.at("strategy_id").get<std::string>();
@@ -207,7 +186,7 @@ std::optional<std::vector<LogicalPositionEntry>> parse_logical_positions_json(
         if (instrument_id.empty()) {
             return fail_parse(error, "instrument_id must not be empty");
         }
-        const DzLargeVolume net_volume = to_integer_value(raw_volume);
+        const DzLargeVolume net_volume = detail::to_int64(raw_volume);
         if (net_volume == 0) {
             return fail_parse(error, "net_volume must not be zero");
         }

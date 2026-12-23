@@ -48,6 +48,10 @@ ShmGlobalConfig make_default_shm_global() { return {.meta_file_size = 1 * 1024 *
 
 /// 逻辑持仓端到端 fixture：真实 ShmManager + ProcessSupervisor + registry。
 /// suite 名刻意用 LogicalPosition：匹配门禁 --test-name '^LogicalPosition'。
+/// 与 ProcessSupervisorTest / StrategyRegister 的类内 fixture 同型但不抽共享头：那两处 fixture
+/// 内联在各自 .cpp 的匿名命名空间，收敛需同时改既有测试并登记共享头（超出本票最小改动面）；
+/// 本文件复用已登记的 frame_test_support.h / io_context_wait.h / test_temp_dir.h
+/// （unit-test-standard §5.2/§5.4）。后续再增同类 master 进程 fixture 时应上收共享头。
 class LogicalPosition : public ::testing::Test {
 protected:
     struct FrameScan {
@@ -222,8 +226,13 @@ protected:
             if (view.type() != DZ_FRAME_RTN_LOGICAL_POSITIONS) {
                 continue;
             }
-            EXPECT_FALSE(dztrader::test::frame_has_instance_id(view.type()))
-                << "DZ_FRAME_RTN_LOGICAL_POSITIONS must not carry instance_id";
+            // 写端布局：无 instance_id 的 JSON ext 帧（DzFrameHeader + DzExtFrameHeader +
+            // 8 字节对齐 payload），不是 72B 的 DzExtInstFrameHeader 布局；同时核 master
+            // 测试侧帧头分类登记为 false（frame_test_support.h）。
+            EXPECT_EQ(view.frame_size(),
+                      sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+                          static_cast<uint32_t>((view.ext_payload_size() + 7u) & ~7u));
+            EXPECT_FALSE(dztrader::test::frame_has_instance_id(view.type()));
             EXPECT_GT(view.ext_payload_size(), 0u);
             if (view.ext_payload_size() == 0) {
                 continue;
@@ -235,15 +244,11 @@ protected:
         return scan;
     }
 
-    std::vector<nlohmann::json> collect_logical_positions(shm::Reader& reader) {
-        return scan_frames(reader).logical_positions;
-    }
-
     static std::size_t count_frames(const std::vector<DzFrameType>& types, DzFrameType type) {
         return static_cast<std::size_t>(std::count(types.begin(), types.end(), type));
     }
 
-    /// 直接调 report_full_snapshot()：断言恰好一条帧 36，返回其 JSON。
+    /// 直接调 report_full_snapshot()：断言恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS，返回其 JSON。
     nlohmann::json report_snapshot_positions() {
         auto reader = create_reader();
         shm_mgr_->report_full_snapshot();
@@ -278,13 +283,15 @@ protected:
     uint32_t seq_ = 0;
 };
 
-// 1. 消费 + 镜像 + 排序 + 快照（QUERY 与直调一致）；增量不重播、快照响应无帧 32。
+// 1. 消费 + 镜像 + 排序 + 快照（QUERY 与直调一致）；增量不重播、快照响应无
+//    DZ_FRAME_SET_LOGICAL_POSITION。
 TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) {
     create_manager_stack();
     auto writer = create_writer();
 
     // 增量帧先写入通道（master 尚未消费），再建 reader：若 master 消费时写出任何
-    // 重播增量（帧 32）或全量帧（帧 36），reader 都会看到。
+    // 重播增量（DZ_FRAME_SET_LOGICAL_POSITION）或全量帧（DZ_FRAME_RTN_LOGICAL_POSITIONS），
+    // reader 都会看到。
     write_set_logical_position_frame(writer, "stg_b", "ACC1", "rb2601", 5);
     write_set_logical_position_frame(writer, "stg_a", "ACC1", "rb2601", 2);
     write_set_logical_position_frame(writer, "stg_a", "ACC1", "rb2601", 3);  // 同键更新
@@ -297,7 +304,8 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
     auto reader = create_reader();
     drain_events();
 
-    // 不重播：消费增量期间 reader 不得出现 32 或 36
+    // 不重播：消费增量期间 reader 不得出现 DZ_FRAME_SET_LOGICAL_POSITION 或
+    // DZ_FRAME_RTN_LOGICAL_POSITIONS
     const auto incremental = scan_frames(reader);
     EXPECT_EQ(count_frames(incremental.types, DZ_FRAME_SET_LOGICAL_POSITION), 0u);
     EXPECT_EQ(count_frames(incremental.types, DZ_FRAME_RTN_LOGICAL_POSITIONS), 0u);
@@ -309,7 +317,8 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
                                              position_entry("stg_b", "ACC1", "rb2601", 5),
                                              position_entry("stg_b", "ACC2", "rb2601", 7)})}};
 
-    // QUERY_FULL_SNAPSHOT 响应：恰好一条帧 36，精确等于期望（排序/非零/字段映射），无 32
+    // QUERY_FULL_SNAPSHOT 响应：恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS，
+    // 精确等于期望（排序/非零/字段映射），无 DZ_FRAME_SET_LOGICAL_POSITION
     write_query_full_snapshot(writer);
     const auto snapshot = scan_frames(reader);
     EXPECT_EQ(count_frames(snapshot.types, DZ_FRAME_SET_LOGICAL_POSITION), 0u);
@@ -320,8 +329,8 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
     EXPECT_EQ(report_snapshot_positions(), expected);
 }
 
-// 2. 空镜像：report_full_snapshot() 恰好一条帧 36 且为 {"positions":[]}（JSON ext 无
-// instance_id）。
+// 2. 空镜像：report_full_snapshot() 恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS 且为
+//    {"positions":[]}（JSON ext 无 instance_id）。
 TEST_F(LogicalPosition, EmptyMirrorSnapshotEmitsEmptyPositions) {
     create_manager_stack();
     const auto positions = report_snapshot_positions();

@@ -64,7 +64,7 @@
 
 ### 策略逻辑持仓镜像（契约 strategy）
 
-- **共享纯逻辑**：状态机与 JSON 全量载荷（序列化/解析）在 `libs/platform/include/dztrader/platform/logical_position.h`（`platform::LogicalPositionStore`），master 与 dzweb 共用同一套语义。
+- **共享纯逻辑**：状态机与 JSON 全量载荷（序列化/解析）在 `libs/platform/include/dztrader/platform/logical_position.h`（`platform::LogicalPositionStore`）；当前接入 master，dzweb 后续接入时按 ADR 0091 复用同一模块与语义。
 - **消费与镜像**：`ShmManager::handle_frame` 第一层（`instance_id` 网关判定之前）消费策略进程原始 `DZ_FRAME_SET_LOGICAL_POSITION` basic 帧：校验 `frame_size`（不足 `DzFrameHeader + DzLogicalPosition` 的帧 WARN 丢弃）、有界读取定长字段，经共享纯逻辑更新 `(strategy_id, account_id, instrument_id) → net_volume` 内存镜像；空/非法 `strategy_id`（`validate_strategy_id`）的帧忽略。非空 `(account, instrument)` 绝对赋值（`net_volume == 0` 删除条目）；空 `account_id` 清该策略全部条目；非空 `account_id` + 空 `instrument_id` 清该策略该账户全部条目（通配时 `net_volume` 忽略）。
 - **生命周期清空**：策略进程正常退出、崩溃或移除（运行中经 `on_child_exit`、未运行经 `notify_removed_for_inactive` 兜底）时由 `ProcessSupervisor` 清空该策略全部条目。
 - **全量回帧**：`report_full_snapshot()`（master 启动初始化完成与每次 `DZ_FRAME_QUERY_FULL_SNAPSHOT` 响应）写出 `DZ_FRAME_RTN_LOGICAL_POSITIONS`（JSON ext 帧、无 `instance_id`）：`{"positions":[{"strategy_id","account_id","instrument_id","net_volume"}]}`，仅非零条目、按 `(strategy_id, account_id, instrument_id)` 升序，空镜像为 `{"positions":[]}`。master **不写出/不重播**任何 `DZ_FRAME_SET_LOGICAL_POSITION` 增量帧，不做周期心跳、不持久化镜像。

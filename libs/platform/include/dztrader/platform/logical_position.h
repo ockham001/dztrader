@@ -4,7 +4,7 @@
 /**
  * @file logical_position.h
  * @brief 策略逻辑持仓镜像纯逻辑（契约 strategy「策略逻辑持仓镜像与同步」）：
- *        master 与 dzweb 共用的状态机 + 全量快照 JSON 序列化/解析。
+ *        master 接入的状态机 + 全量快照 JSON 序列化/解析；dzweb 后续接入时复用同一模块。
  *
  * 规则：非空 (strategy_id, account_id, instrument_id) 绝对赋值，net_volume == 0 删除条目；
  * account_id 为空清该策略全部条目；account_id 非空 + instrument_id 为空清该策略该账户全部条目；
@@ -45,8 +45,8 @@ struct LogicalPositionAggregate {
     DzLargeVolume net_volume = 0;
 };
 
-/// 策略逻辑持仓内存镜像（master 与 dzweb 共用的纯逻辑状态机，契约 strategy
-/// 「策略逻辑持仓镜像与同步」）。非线程安全（调用方单线程）；无 I/O、不持久化、不打日志。
+/// 策略逻辑持仓内存镜像（纯逻辑状态机，契约 strategy「策略逻辑持仓镜像与同步」）：
+/// master 当前接入，dzweb 后续接入复用。非线程安全（调用方单线程）；无 I/O、不持久化、不打日志。
 class LogicalPositionStore {
 public:
     // key 顺序 = (strategy_id, account_id, instrument_id)
@@ -70,7 +70,7 @@ public:
     /// 清空全部条目。
     void clear();
 
-    /// 用给定条目整体替换镜像（dzweb 收到全量帧后使用）：先在临时 map 校验并构造——
+    /// 用给定条目整体替换镜像（dzweb 后续收到全量帧时使用）：先在临时 map 校验并构造——
     /// 每条要求 strategy_id 非空且合法、account_id/instrument_id 非空、net_volume 非 0、
     /// (strategy, account, instrument) 键唯一；任一条非法或重复则返回 false 且原镜像不变。
     bool replace_all(const std::vector<LogicalPositionEntry>& entries);

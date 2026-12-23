@@ -122,7 +122,7 @@ void ShmManager::handle_frame(const std::byte* frame) {
         // 第一层: 无 instance_id 帧 (不做目标匹配)
         switch (view.type()) {
             case DZ_FRAME_QUERY_FULL_SNAPSHOT: {
-                // 全量刷新: 上报 master 自己的配置 + 推送所有进程状态
+                // 全量刷新: 上报 master 自己的配置与逻辑持仓 + 推送所有进程状态
                 // 子进程收到 QUERY_FULL_SNAPSHOT 后各自上报自己的配置 (RTN_*_CONFIG)
                 report_full_snapshot();
                 return;
