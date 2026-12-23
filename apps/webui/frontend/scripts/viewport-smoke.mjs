@@ -292,7 +292,7 @@ function expandChromeCandidate(template) {
 }
 
 /**
- * 可执行文件判定：显式 --chrome 与自动候选共用，与 smoke-ui.sh 的 [ -x ] 对齐。
+ * 可执行文件判定：显式 --chrome 与自动候选共用。POSIX 下与 smoke-ui.sh 的 [ -x ] 对齐；
  * Windows 没有 POSIX 可执行位（X_OK 不区分），沿用 existsSync 语义。
  */
 function isExecutableFile(p) {
@@ -309,8 +309,8 @@ function isExecutableFile(p) {
 /** 探测 Chrome：--chrome / CHROME_PATH 优先，否则按 CHROME_CANDIDATES 顺序（Playwright 缓存 -> 系统安装位置） */
 function detectChrome(explicit) {
   if (explicit) {
-    if (!existsSync(explicit)) fail(`--chrome 指向的文件不存在: ${explicit}`)
-    if (!isExecutableFile(explicit)) fail(`--chrome 指向的文件不可执行: ${explicit}`)
+    if (!existsSync(explicit)) fail(`--chrome/CHROME_PATH 指向的文件不存在: ${explicit}`)
+    if (!isExecutableFile(explicit)) fail(`--chrome/CHROME_PATH 指向的文件不可执行: ${explicit}`)
     return explicit
   }
   for (const template of CHROME_CANDIDATES) {

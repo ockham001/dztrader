@@ -42,8 +42,8 @@
 # 自测（`--selftest`）：用假 PATH（假 node）+ 假 HOME + 假 base URL 覆盖「缺 Chromium -> SKIP」、
 # 「栈不可达 -> SKIP」、「STRICT=1 同场景 -> 非 0」、「node 过旧 -> SKIP」、rc=0/1 透传，
 # 以及「假 HOME 下只命中 Playwright 缓存（不碰真浏览器/真 HOME）」与显式 --chrome/CHROME_PATH 优先级；
-# **不依赖真实浏览器、真实登录或真实栈**（#864 时本机只有 firefox、token 已过期；#1101 的
-# Playwright 缓存用例用假 HOME，不读宿主真实缓存）。
+# **不依赖真实浏览器、真实登录或真实栈**（#864 时系统安装路径无 Chrome/Chromium、只有 firefox，
+# token 已过期；#1101 的 Playwright 缓存用例用假 HOME，不读宿主真实缓存）。
 
 set -uo pipefail
 
@@ -316,20 +316,44 @@ SEL_FAKE_NODE
     fi
 
     # 13) 显式 --chrome 优先于 Playwright 缓存：同假 HOME 下必须命中 fake-chrome，
-    #     且输出里不能出现 ms-playwright（假 HOME 里的缓存只是诱饵）。
+    #     且输出里不能出现 ms-playwright（假 HOME 里的缓存只是诱饵）；同时断言转发给
+    #     viewport-smoke 的参数只有这一个 --chrome、没有自动追加第二个（否则 mjs 会以后者为准）。
+    args_file="$sel_tmp/args-explicit"
+    : >"$args_file"
     out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" env -u CHROME_PATH -u LOCALAPPDATA \
-        FAKE_NODE_RUN_RC=0 "${BASH:-bash}" "$SELF" \
+        FAKE_NODE_ARGS_FILE="$args_file" FAKE_NODE_RUN_RC=0 "${BASH:-bash}" "$SELF" \
         --chrome "$sel_tmp/fake-chrome" --token t 2>&1)"
     rc=$?
     sel_assert "explicit --chrome beats playwright cache" "$rc" 0 "$out" \
         "precondition chromium: ok \\($sel_tmp/fake-chrome\\)" 'ms-playwright'
+    if [ "$(grep -o -- '--chrome' "$args_file" | wc -l | tr -d ' ')" = "1" ] &&
+        grep -qF -- "--chrome $sel_tmp/fake-chrome" "$args_file" &&
+        ! grep -q 'ms-playwright' "$args_file"; then
+        printf 'selftest ok explicit --chrome forwarded once (no auto --chrome appended)\n'
+    else
+        printf 'selftest FAIL explicit --chrome forwarding: want exactly one --chrome <fake-chrome>; args: %s\n' \
+            "$(cat "$args_file")" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
 
-    # 14) CHROME_PATH 优先于 Playwright 缓存（同上，只是来源换成环境变量）。
+    # 14) CHROME_PATH 优先于 Playwright 缓存（同上，只是来源换成环境变量）；mjs 由继承的
+    #     CHROME_PATH 自己取显式路径，smoke-ui 不得再追加 --chrome（否则会盖掉环境变量）。
+    args_file="$sel_tmp/args-chrome-path"
+    : >"$args_file"
     out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" CHROME_PATH="$sel_tmp/fake-chrome" \
-        env -u LOCALAPPDATA FAKE_NODE_RUN_RC=0 "${BASH:-bash}" "$SELF" --token t 2>&1)"
+        env -u LOCALAPPDATA FAKE_NODE_ARGS_FILE="$args_file" FAKE_NODE_RUN_RC=0 \
+        "${BASH:-bash}" "$SELF" --token t 2>&1)"
     rc=$?
     sel_assert "CHROME_PATH beats playwright cache" "$rc" 0 "$out" \
         "precondition chromium: ok \\($sel_tmp/fake-chrome\\)" 'ms-playwright'
+    if [ "$(grep -c -- '--chrome' "$args_file" || true)" = "0" ] &&
+        ! grep -q 'ms-playwright' "$args_file"; then
+        printf 'selftest ok CHROME_PATH forwarded via env (no --chrome arg appended)\n'
+    else
+        printf 'selftest FAIL CHROME_PATH forwarding: must not append --chrome; args: %s\n' \
+            "$(cat "$args_file")" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
 
     # 15) 存在但不可执行的显式 --chrome -> 仍然 SKIP（MISSING），不能因为 Playwright 缓存
     #     可命中就把坏路径悄悄换掉。
@@ -343,6 +367,7 @@ SEL_FAKE_NODE
 
     # 16) find_chrome 单测（#1101）：直接调 helper，覆盖「空/不可执行自动候选 -> 无输出」、
     #     Windows %LOCALAPPDATA% 模板命中与反斜杠归一、以及 chromium 版本高者优先。
+    #     注：Windows 模板用例在 Linux 上验证展开/反斜杠归一，不声称覆盖 Windows 的 [ -x ] 语义。
     empty_home="$sel_tmp/pw_home_empty"
     mkdir -p "$empty_home/.cache/ms-playwright"
     out="$(HOME="$empty_home" find_chrome "$pw_template" 2>/dev/null || true)"
@@ -378,11 +403,26 @@ SEL_FAKE_NODE
         "$versions_home/.cache/ms-playwright/chromium-1148/chrome-linux/chrome"
 
     # 17) Chromium 候选表漂移守卫（#1101）：bash 侧的 CHROME_CANDIDATES=( 块与 mjs 侧的
-    #     const CHROME_CANDIDATES = [ 块必须是同一份单引号字面量、同一顺序。抽不到或不等都判失败。
+    #     const CHROME_CANDIDATES = [ 块必须是同一份候选、同一顺序。抽不到或不等都判失败。
+    #     归一化：剥行内注释、首尾空白、结尾逗号与单/双引号——单/双引号或无引号新增候选都会
+    #     进入比较（不会因引号形态漏判），注释里的引号也不会被误抽。
+    norm_chrome_candidates() {
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            line="${line%,}"
+            case "$line" in
+                \'*\') line="${line#\'}"; line="${line%\'}" ;;
+                \"*\") line="${line#\"}"; line="${line%\"}" ;;
+            esac
+            [ -n "$line" ] && printf '%s\n' "$line"
+        done
+    }
     leaf_candidates="$(awk '/^CHROME_CANDIDATES=\($/ { inside=1; next } inside && /^\)$/ { inside=0; next } inside { print }' "$SELF" |
-        grep -oE "'[^']*'" || true)"
+        norm_chrome_candidates || true)"
     mjs_candidates="$(awk '/^const CHROME_CANDIDATES = \[$/ { inside=1; next } inside && /^\]$/ { inside=0; next } inside { print }' "$UI_SCRIPT" |
-        grep -oE "'[^']*'" || true)"
+        norm_chrome_candidates || true)"
     if [ -z "$leaf_candidates" ] || [ -z "$mjs_candidates" ] || [ "$leaf_candidates" != "$mjs_candidates" ]; then
         printf 'selftest FAIL chrome candidate table drift:\n  smoke-ui.sh         = %s\n  viewport-smoke.mjs  = %s\n' \
             "${leaf_candidates:-<empty>}" "${mjs_candidates:-<empty>}" >&2
