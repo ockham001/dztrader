@@ -59,7 +59,7 @@
 **约束**：
 - basic 帧：仅 `DzFrameHeader` + struct payload，无扩展头；来源策略由 payload `strategy_id` 携带（总则 §5：帧头无 `instance_id` 的帧不得依赖帧头路由）
 - `strategy_id` = 策略 ID，与 `DzOrderReq.strategy_id`/`DzOrderReport.strategy_id`（TD 透传策略 ID）一致，供 dzweb 关联订单 ↔ 逻辑持仓
-- `account_id` 为空串（或 NULL）表示该策略全部账户的逻辑持仓设为 0（`instrument_id` 忽略，`net_volume` 忽略固定为 0）；`account_id` 非空且 `instrument_id` 为空串表示该账户该策略全部品种清零；语义与 SDK 侧 `dz_set_logical_position` 文档一致
+- `account_id` 为空串表示该策略全部账户的逻辑持仓设为 0（`instrument_id` 忽略，`net_volume` 忽略固定为 0）；`account_id` 非空且 `instrument_id` 为空串表示该账户该策略全部品种清零；语义与 SDK 侧 `dz_set_logical_position` 文档一致（该 C 入参传 NULL 等价于空串；本帧 payload 为定长数组字段，不存在 NULL）
 - 接收方（master 与 dzweb）不依赖帧来源路由：帧头无 `instance_id`，策略身份由 payload `strategy_id` 携带；空/非法 `strategy_id` 的帧忽略
 - 消费方共用同一套逻辑持仓纯逻辑语义（绝对赋值/删除/通配清零/按策略清空，见下「策略逻辑持仓镜像与同步」）；master 不写出、不重播任何本帧增量帧
 - **策略开发义务**：策略启动后必须自行向平台全量上报每个合约的逻辑持仓（无持仓合约以 0 或通配清零）；平台不做周期心跳、不持久化策略逻辑持仓镜像、不改当前策略 SDK；master 重启会连带重启策略与 dzweb，重启后以策略新上报为准
