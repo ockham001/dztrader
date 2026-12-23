@@ -1479,7 +1479,7 @@ protected:
                 report.net_volume = pos.net_volume;
                 reports_.push_back(std::move(report));
             } else if (view.type() == DZ_FRAME_OUTPUT_UI) {
-                // #162：OUTPUT_UI 是变长 ext_inst 帧（instance_id = 策略名，payload = UTF-8 文本）
+                // #162：OUTPUT_UI 是变长 ext_inst 帧（instance_id = 策略 ID，payload = UTF-8 文本）
                 const auto size = static_cast<std::size_t>(view.ext_inst_payload_size());
                 ui_outputs_.emplace_back(reinterpret_cast<const char*>(view.ext_inst_payload()),
                                          size);

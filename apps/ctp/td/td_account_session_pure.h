@@ -185,9 +185,9 @@ public:
     /// 只覆盖非空串 / 非 0 字段: CTP 早期回报可能缺字段, 空值不得擦掉已登记的有效值.
     void update_cancel_context(DzOrderId order_id, const CancelContext& from_report);
 
-    /// 登记 DzOrderId -> 裸策略名 (place_order 时记录, 回报回填 strategy_id 用)
+    /// 登记 DzOrderId -> 裸策略 ID (place_order 时记录, 回报回填 strategy_id 用)
     void insert_strategy(DzOrderId order_id, const std::string& strategy_id);
-    /// 按 DzOrderId 查策略名, 未登记返回 nullptr（外部单首条回报不登记策略；
+    /// 按 DzOrderId 查策略 ID, 未登记返回 nullptr（外部单首条回报不登记策略；
     /// 登录日装载恢复的行会带 `/external`）。
     const std::string* find_strategy(DzOrderId order_id) const;
     void erase_strategy(DzOrderId order_id);
@@ -266,7 +266,7 @@ private:
     /// 父单一槽装不下 N 条 leg: 单槽版本下 AUTO 拆 3 leg 只留得下最后一笔的定位,
     /// 撤单只能撤 1 个 leg（#583 修的就是它）。
     std::unordered_map<DzOrderId, std::vector<CancelContext>> id_to_ctx_;
-    /// DzOrderId -> 裸策略名 (回报回填 strategy_id; 未登记时无条目)
+    /// DzOrderId -> 裸策略 ID (回报回填 strategy_id; 未登记时无条目)
     std::unordered_map<DzOrderId, std::string> id_to_strategy_;
     /// DzOrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）
     std::unordered_map<DzOrderId, DzPositionEffect> id_to_parent_effect_;

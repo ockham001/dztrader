@@ -344,7 +344,7 @@ TEST(OrderRefMapTest, UniqueOrderRefFallbackRefusesWhenTwoSessionsDisagree) {
 }
 
 // ============================================================================
-// strategy_id 映射 (DzOrderId -> 裸策略名, 回报回填用)
+// strategy_id 映射 (DzOrderId -> 裸策略 ID, 回报回填用)
 // ============================================================================
 
 TEST(OrderRefMapTest, StrategyInsertAndFind) {

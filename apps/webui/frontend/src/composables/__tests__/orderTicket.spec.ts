@@ -301,7 +301,7 @@ describe('toPlaceOrderBody（草稿 → 契约请求体）', () => {
     })
   })
 
-  it('自定义策略标识原样提交（含不存在的策略名）', () => {
+  it('自定义策略标识原样提交（含不存在的策略 ID）', () => {
     const body = toPlaceOrderBody(draft({ strategy_id: 'stg_demo' }))
     expect(body.strategy_id).toBe('stg_demo')
     expect(toPlaceOrderBody(draft({ strategy_id: 'not-exist-strategy' })).strategy_id)

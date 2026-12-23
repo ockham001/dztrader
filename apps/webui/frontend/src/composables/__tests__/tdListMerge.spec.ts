@@ -55,7 +55,7 @@ describe('mergeTdRows · 归属字段（strategy_id）按 seq 大者胜参与合
     expect(merged[0].strategy_id).toBe('/external')
   })
 
-  it('新行 strategy_id 非空时正常覆盖（策略名改写要能生效）', () => {
+  it('新行 strategy_id 非空时正常覆盖（策略 ID 改写要能生效）', () => {
     const base = srow(1, '/manual', { seq: 10 })
     const incoming = srow(1, 'stg_demo', { seq: 20 })
     const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)

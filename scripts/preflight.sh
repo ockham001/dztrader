@@ -330,6 +330,7 @@ check_glossary_avoid_terms() {
     # GLOSSARY 避免词机械检查（#915）：#906 首轮 Standards 唯一 BLOCKING 是术语漂移
     # （17 处把 GLOSSARY.md 定义的「假 CTP 库」写成 `_避免_` 旧称）。检查器只机械
     # 拦截脚本 ENFORCED 显式词表里的高信号避免词，其余 `_避免_` 词仍靠人工核对；
+    # 另含代码路径限定词表 CODE_PATH_ENFORCED（#1081，仅 apps/ libs/ strategies/）；
     # 扫 tracked 文本文件，豁免 GLOSSARY.md 的 `_避免_` 行本身。
     # 先跑自测（命中报红 / 豁免 / 不误报 / 0 命中绿 / 排除项），再扫真实仓库。
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。

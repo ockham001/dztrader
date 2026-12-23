@@ -423,7 +423,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
             rpt.base.order_id = order_id_meta_.generate();
             // 外部单（映射未命中 = 不是本平台发出的单）：映射里没有策略归属，归属字段写
             // 保留值 `/external`（ADR 0041 决策 3）。委托与成交两条帧构造各写一次（成交侧见
-            // `on_rtn_trade`，判据是映射里没有策略名）；落库原样保存同一个值，所以 WS 增量
+            // `on_rtn_trade`，判据是映射里没有策略 ID）；落库原样保存同一个值，所以 WS 增量
             // 与 REST 基线看到的一致（#787）；后续回报命中上面的分支（映射只登记
             // order_ref -> order_id、不登记策略归属），父单聚合行沿用首条回报写下的归属。
             if (rpt.base.strategy_id[0] == '\0') {
@@ -438,7 +438,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
             // （单笔 / 批量），能力只看定位信息、不看来源。后续回报会命中上面分支，经
             // update_cancel_context 刷新定位。
             //
-            // 成交侧的判据不同（映射里查不到策略名，见 `on_rtn_trade`）：成交的 OrderRef
+            // 成交侧的判据不同（映射里查不到策略 ID，见 `on_rtn_trade`）：成交的 OrderRef
             // 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
             if (f.order.OrderRef[0] != '\0') {
                 order_ref_map_.insert_cancel_context(rpt.base.order_id, from_report);
@@ -602,8 +602,8 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
             copy_string(rpt.base.strategy_id, strategy->c_str(), true);
         }
 
-        // 归属（#787 / #789）：外部单判据 = 映射里查不到**策略名**（本地单在下单路径必登记
-        // 策略名；外部单只登记 order_ref -> order_id、没有策略条目。成交的 OrderRef 通常已由
+        // 归属（#787 / #789）：外部单判据 = 映射里查不到**策略 ID**（本地单在下单路径必登记
+        // 策略 ID；外部单只登记 order_ref -> order_id、没有策略条目。成交的 OrderRef 通常已由
         // 首条委托回报登记进映射，所以不能用「映射未命中」判外部）。外部单且归属为空 → 写
         // 保留值 `/external`（ADR 0041 决策 3）；落库原样保存该值，帧与库第一次就取同一个值。
         if (strategy == nullptr && rpt.base.strategy_id[0] == '\0') {

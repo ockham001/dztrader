@@ -833,7 +833,7 @@ TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMappi
         << "strategy_id must be back-filled from the mapping, not the external placeholder";
 
     // 本地单（策略单）的**帧侧**归属回填行为逐字不变（#787 AC4）：增量帧同样是回填后的
-    // 策略名，归一只对没有归属的外部单生效。
+    // 策略 ID，归一只对没有归属的外部单生效。
     int order_frames = 0;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());

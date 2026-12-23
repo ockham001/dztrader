@@ -955,7 +955,7 @@ protected:
         }
     }
 
-    /// 写 UI_INPUT 文本命令给策略 (定向帧, instance_id = 裸策略名)
+    /// 写 UI_INPUT 文本命令给策略 (定向帧, instance_id = 裸策略 ID)
     bool send_ui_input(std::string_view command, std::string_view strategy = "stg_demo") {
         writer_->refresh_subscribers();  // 防过期订阅者快照漏唤醒策略
         const std::string instance(strategy);

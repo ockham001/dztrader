@@ -1987,7 +1987,7 @@ TEST_F(ProcessControlFrameTest, DestroyMdChannelIdempotent) {
     EXPECT_FALSE(std::filesystem::exists(ch_dir));
 }
 
-// page_size 变更约束 (契约 4.8): 存在运行中绑定策略时拒绝启动 md (错误信息列出策略名);
+// page_size 变更约束 (契约 4.8): 存在运行中绑定策略时拒绝启动 md (错误信息列出策略 ID);
 // 无运行中策略时允许重置 (last_page_size 更新, readers 清空)。
 TEST_F(ProcessControlFrameTest, PageSizeChangeRejectedWithRunningBoundStrategy) {
     // 注册运行中绑定策略 (test_worker 为真实可 spawn 的进程)

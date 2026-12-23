@@ -7,7 +7,7 @@
  * STDOUT 仅保留 SDK 引擎自检与诊断行 (由 master 捕获进日志)。
  *
  * 运行前提: master 已启动且注入 DZTRADER_MD_SOURCE (绑定行情源 ready 后策略才启动),
- * 策略名 = 可执行文件名 stg_demo。
+ * 策略 ID = 可执行文件名 stg_demo。
  */
 #include <dztrader/strategy_engine.h>
 #include "stg_demo_strategy.h"

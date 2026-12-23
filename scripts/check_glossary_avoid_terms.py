@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_glossary_avoid_terms.py — GLOSSARY 避免词机械检查（#915）
+"""check_glossary_avoid_terms.py — GLOSSARY 避免词机械检查（#915 / #1081）
 
 ## 为什么需要
 
@@ -14,10 +14,27 @@
 出现即应改的高信号避免词；**词表增补是人工决定**，每条都对应 `GLOSSARY.md` 的词条
 （假 CTP 库 / 测试后端），维护时对照词条的 `_避免_` 行取舍，不在这里抄全量词表。
 
+## 词表与扫描面（#1081）
+
+- **全仓词表 `ENFORCED`**（`假 CTP 库` / `测试后端` 词条的 `_避免_` 旧称，4 词）：扫描全部
+  tracked 文本文件，口径同 #915，**未削弱**。
+- **代码路径限定词表 `CODE_PATH_ENFORCED`**（`策略名` -> `策略 ID`，来自 `GLOSSARY.md`
+  「策略」词条 `_避免_` 行）：**只扫代码路径** `apps/`、`libs/`、`strategies/` 下的
+  tracked 文本文件。选择限定扫描面而不是「全仓 + 文件级豁免」的理由：`GLOSSARY.md`
+  正文的「仓库内没有『策略名』一说」、`docs/frame_contracts/{general,strategy}.md` 的
+  同义否定性表述，以及不可变 ADR 0066 / 0090 的既有行都是合法且必须保留的（ADR 不允许
+  改）；限定到代码路径后它们天然不误报，也不引入静默绕过。`scripts/` 不在扫描面内
+  （检查器自身与自测夹具必然写出该词字面量，且本票没有 `scripts/` 存量的清理诉求）。
+- 匹配/输出/退出码口径不变：`file:line: <term> -> <建议词>`，任一命中 exit 1；0 命中
+  exit 0 并打印 `OK: <N> tracked text file(s) scanned, 0 avoided-term hits`。`<N>` 仍是
+  全部被扫描的 tracked 文本文件数（含不在代码路径、不参与代码路径词表扫描的文件）。
+
 ## 判定口径
 
 - 扫描面：`git ls-files -z` 列出的 tracked 文本文件（路径相对仓库根）。只扫版本控制内
   的文件，天然跳过 build/、install/、.cache/ 等运行产物。
+- 词表生效面：全仓词表对每个被扫描文件生效；代码路径限定词表只对
+  `apps/`、`libs/`、`strategies/` 前缀的文件生效（`CODE_PATH_PREFIXES`）。
 - 排除：`third_party/` 前缀（vendored 厂商源码/文档）；二进制文件（读 bytes 含 NUL 或
   UTF-8 解码失败即视为非文本跳过）；检查器自身（`CHECKER_REL_PATH`，与
   `scripts/check_docs_links.py` 的 `CHECKER_REL_PATH` 同形态——本脚本的 `ENFORCED`
@@ -38,6 +55,8 @@
 - 只匹配 `ENFORCED` 显式词表：`GLOSSARY.md` 「假 CTP 库」/「测试后端」词条 `_避免_`
   行里未进 `ENFORCED` 的词（如 `模拟柜台` / `模拟器` / `mock server`——其中 `模拟柜台`
   当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法）不拦，仍靠人工核对。
+- `CODE_PATH_ENFORCED` 的「策略名」只扫代码路径：`docs/`、`GLOSSARY.md`、`scripts/` 中
+  的合法否定性表述或引用不报；其它 `_避免_` 词同样不自动展开，仍靠人工核对。
 
 ## 用法
 
@@ -67,6 +86,8 @@ GLOSSARY_REL_PATH = "GLOSSARY.md"
 AVOID_LINE_PREFIX = "_避免_"
 # vendored 第三方目录：厂商文档/源码不在本仓术语口径的机械门禁范围。
 EXCLUDED_PREFIXES = ("third_party/",)
+# 代码路径限定词表的生效前缀（#1081）：只有这些路径参与额外词表扫描。
+CODE_PATH_PREFIXES = ("apps/", "libs/", "strategies/")
 
 # 显式高信号避免词表：term -> 建议词（GLOSSARY.md 词条 `**<建议词>**`）。
 # 增补是**人工决定**：先对照 GLOSSARY.md 词条（「假 CTP 库」/「测试后端」）的 `_避免_`
@@ -80,6 +101,13 @@ ENFORCED: dict[str, str] = {
     "mock 库": "假 CTP 库",
     "stub 库": "假 CTP 库",
     "假柜台": "测试后端",
+}
+
+# 代码路径限定词表（#1081）：term -> 建议词（GLOSSARY.md「策略」词条 `_避免_` 行的
+# 策略身份旧称）。只在 apps/ libs/ strategies/ 扫描；原因见模块 docstring「词表与扫描面」。
+# 不在这里展开其它 `_避免_` 词。
+CODE_PATH_ENFORCED: dict[str, str] = {
+    "策略名": "策略 ID",
 }
 
 
@@ -113,6 +141,11 @@ def is_excluded(rel: str) -> bool:
     return any(rel.startswith(prefix) for prefix in EXCLUDED_PREFIXES)
 
 
+def is_code_path(rel: str) -> bool:
+    """是否位于代码路径（决定 CODE_PATH_ENFORCED 词表是否生效）。"""
+    return any(rel.startswith(prefix) for prefix in CODE_PATH_PREFIXES)
+
+
 def read_text_or_none(path: Path) -> str | None:
     """读 UTF-8 文本；含 NUL 或解码失败的二进制文件返回 None（跳过）。"""
     try:
@@ -129,14 +162,18 @@ def read_text_or_none(path: Path) -> str | None:
 
 def scan_text(rel: str, text: str) -> list[Hit]:
     """按行扫描一个文本文件的避免词命中。"""
+    terms = dict(ENFORCED)
+    if is_code_path(rel):
+        terms.update(CODE_PATH_ENFORCED)
+    ordered_terms = sorted(terms)
     hits: list[Hit] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         # GLOSSARY.md 的 `_避免_` 行是官方禁用词清单，整行豁免；其它行照常扫描。
         if rel == GLOSSARY_REL_PATH and line.startswith(AVOID_LINE_PREFIX):
             continue
-        for term in sorted(ENFORCED):
+        for term in ordered_terms:
             if term in line:
-                hits.append(Hit(rel, lineno, term, ENFORCED[term]))
+                hits.append(Hit(rel, lineno, term, terms[term]))
     return hits
 
 
@@ -194,6 +231,8 @@ def selftest() -> int:
     ② GLOSSARY.md 的 `_避免_` 行豁免 ③ 非 `_避免_` 行在 GLOSSARY.md 仍报
     ④ 建议词与正常词/未收录同义词不误报 ⑤ 0 命中绿 ⑥ third_party/、二进制、
     解码失败与检查器自身被排除 ⑦ 非 GLOSSARY 文件里以 `_避免_` 开头的行不豁免。
+    ⑧ 代码路径 `apps/`/`libs/`/`strategies/` 命中「策略名」报红并输出 `策略 ID`
+    ⑨ 建议词「策略 ID」不误报 ⑩ `策略名` 在 docs/ADR/GLOSSARY/scripts 不报。
     失败项逐条打印后 exit 1。
     """
     failures: list[str] = []
@@ -318,6 +357,55 @@ def selftest() -> int:
         expected_stdout=["docs/other.md:1: 假库 -> 假 CTP 库"],
     )
 
+    # ⑧ 代码路径限定词表：apps/ libs/ strategies/ 下命中 `策略名` 报红，输出逐字
+    #    `file:line: 策略名 -> 策略 ID`，并按 file/line 稳定排序。
+    check(
+        "code-path 策略名 hits red with 策略 ID suggestion",
+        {
+            "apps/foo.cpp": "// 裸策略名\n",
+            "libs/bar.h": "// 策略名\n",
+            "strategies/demo/stg_demo.cpp": "// 本策略名\n",
+        },
+        expected_rc=1,
+        expected_stdout=[
+            "apps/foo.cpp:1: 策略名 -> 策略 ID",
+            "libs/bar.h:1: 策略名 -> 策略 ID",
+            "strategies/demo/stg_demo.cpp:1: 策略名 -> 策略 ID",
+        ],
+    )
+
+    # ⑨ 建议词「策略 ID」及由其衍生的表述不误报。
+    check(
+        "策略 ID suggestion term clean in code paths",
+        {
+            "apps/foo.cpp": "// 策略 ID / 裸策略 ID / stg.<策略 ID>\n",
+            "strategies/demo/stg_demo.cpp": "// 策略 ID 自动关联（取自 ctx）\n",
+        },
+        expected_rc=0,
+        expected_stdout=["OK: 2 tracked text file(s) scanned, 0 avoided-term hits"],
+    )
+
+    # ⑩ `策略名` 只在代码路径扫描：GLOSSARY.md 正文/_避免_行、不可变 ADR 既有行、
+    #    frame_contracts 否定性表述、其它 docs/ 与 scripts/ 不报；既有 4 词照旧全仓（① 覆盖）。
+    check(
+        "策略名 only scanned in code paths (docs/ADR/GLOSSARY/scripts exempt)",
+        {
+            GLOSSARY_REL_PATH: (
+                "仓库内没有「策略名」一说。\n"
+                "_避免_：策略名、display_name、算法、机器人、bot\n"
+            ),
+            "docs/adr/0066-webui-product-boundary-ops-manual-orders.md": "以运行中策略名下单\n",
+            "docs/adr/0090-strategy-management-and-strategy-library.md": "无「策略名」\n",
+            "docs/frame_contracts/general.md": "策略只有策略 ID，无「策略名」\n",
+            "docs/frame_contracts/strategy.md": "无「策略名」/display_name\n",
+            "docs/other.md": "策略名\n",
+            "scripts/helper.py": "# 策略名\n",
+            "third_party/vendor/x.h": "策略名\n",
+        },
+        expected_rc=0,
+        expected_stdout=["OK: 7 tracked text file(s) scanned, 0 avoided-term hits"],
+    )
+
     if failures:
         for failure in failures:
             print(f"selftest FAIL: {failure}")
@@ -326,7 +414,8 @@ def selftest() -> int:
         f"selftest OK: {case_count} cases (hits red / GLOSSARY _避免_ exemption / "
         "non-_避免_ line still reported / suggestions and normal words clean / "
         "zero-hit green / third_party+binary+self excluded / "
-        "non-GLOSSARY _避免_ line reported)"
+        "non-GLOSSARY _避免_ line reported / 策略名 code-path hits / "
+        "策略 ID suggestion clean / 策略名 docs+ADR+scripts scope exempt)"
     )
     return 0
 
