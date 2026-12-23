@@ -858,3 +858,68 @@ describe('useTableColumnState 远端注入（#859）', () => {
     expect(controller.state.value.order[1]).toBe('account')
   })
 })
+
+// ===== 响应式列集合（#1122：仪表盘「操作」列按 admin 条件动态出现 / 消失）=====
+
+describe('useTableColumnState 响应式列集合（#1122）', () => {
+  const ACTION_COLUMN: TestColumn = { key: 'action', label: '操作', kind: 'integer' }
+
+  function setupReactive(initial: readonly TestColumn[] = COLUMNS) {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const writeSpy = vi.spyOn(adapter, 'write')
+    const columns = ref<readonly TestColumn[]>(initial)
+    const scope = effectScope()
+    const controller = scope.run(() => useTableColumnState({
+      pageId: PAGE,
+      columns,
+      adapter,
+      isNarrow: () => false,
+    }))!
+    return { storage, adapter, writeSpy, columns, controller, scope }
+  }
+
+  it('新增可用列：追加到生效顺序末尾并默认可见，既有顺序与显隐不漂移，且不写存储', async () => {
+    const { controller, columns, writeSpy, scope } = setupReactive()
+    controller.setColumnVisible('time', false)
+    controller.moveColumnUp('price')
+    writeSpy.mockClear()
+
+    columns.value = [...COLUMNS, ACTION_COLUMN]
+    await nextTick()
+
+    expect(controller.state.value.order).toEqual(['date', 'time', 'account', 'price', 'accountId', 'action'])
+    expect(controller.state.value.visible).toEqual(['date', 'account', 'price', 'accountId', 'action'])
+    expect(writeSpy).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  it('可用列消失：从 order / visible / widths 三处丢弃，剩余列状态保持', async () => {
+    const { controller, columns, writeSpy, scope } = setupReactive()
+    const account = COLUMNS.find(column => column.key === 'account')!
+    controller.nudgeColumnWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), account)
+    expect(controller.state.value.widths.account).toBeGreaterThan(0)
+    writeSpy.mockClear()
+
+    columns.value = COLUMNS.filter(column => column.key !== 'account')
+    await nextTick()
+
+    expect(controller.state.value.order).toEqual(['date', 'time', 'accountId', 'price'])
+    expect(controller.state.value.visible).toEqual(['date', 'time', 'accountId', 'price'])
+    expect(controller.state.value.widths).toEqual({})
+    expect(writeSpy).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  it('恢复默认使用当前可用列集合（不是初始列数组）', async () => {
+    const { controller, columns, scope } = setupReactive()
+    columns.value = [...COLUMNS, ACTION_COLUMN]
+    await nextTick()
+
+    controller.restoreDefaults()
+    expect(controller.state.value.order).toEqual([
+      'date', 'time', 'account', 'accountId', 'price', 'action',
+    ])
+    scope.stop()
+  })
+})

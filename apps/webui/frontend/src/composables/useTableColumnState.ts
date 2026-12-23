@@ -37,9 +37,12 @@
  *   面板用同一个 `TdColumnSettingsDialog`，不需要任何新状态字段。
  * - #859：注入自定义 `TableColumnStateAdapter`（`read` / `write` 都是同步接口，保证首帧
  *   有本地兜底、不闪烁）；服务端状态到达后调 `hydrate(raw)` 套同一套规范化。
+ * - #1122：`columns` 可以是响应式来源（`MaybeRefOrGetter`）。仪表盘的「操作」列按 admin 条件
+ *   动态出现在可用列集合里；列集合变化时按同一套规范化规则收敛内存状态（新增列追加末尾并
+ *   默认可见、消失列从 order / visible / widths 丢弃），不把可用列集合变化当成用户改列。
  */
-import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
-import type { CSSProperties, ComputedRef, Ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref, toValue, watch } from 'vue'
+import type { CSSProperties, ComputedRef, MaybeRefOrGetter, Ref } from 'vue'
 import {
   COLUMN_WIDTH_STEP,
   autoColumnWidth,
@@ -215,6 +218,19 @@ export function defaultTableColumnState(columns: readonly TableColumnLike[]): Ta
   }
 }
 
+/** 两份列状态是否逐字段相同（列集合变化时避免无谓改写状态对象） */
+function sameTableColumnState(left: TableColumnState, right: TableColumnState): boolean {
+  if (left.version !== right.version) return false
+  if (left.order.length !== right.order.length
+    || left.order.some((key, index) => key !== right.order[index])) return false
+  if (left.visible.length !== right.visible.length
+    || left.visible.some((key, index) => key !== right.visible[index])) return false
+  const leftWidthKeys = Object.keys(left.widths)
+  const rightWidthKeys = Object.keys(right.widths)
+  return leftWidthKeys.length === rightWidthKeys.length
+    && leftWidthKeys.every(key => right.widths[key] === left.widths[key])
+}
+
 /**
  * 持久化值 → 当前列数组的**生效状态**（唯一的规范化入口，纯函数）。
  *
@@ -345,8 +361,13 @@ interface ResizeSession {
 export interface UseTableColumnStateOptions<T extends TableColumnLike> {
   /** 页面标识（页面 + tab）：持久化分条的第一级键，五个列定制 tab 互不串台 */
   pageId: string
-  /** 当前表的列数组（声明顺序 = 默认顺序；数组本身视为常量） */
-  columns: readonly T[]
+  /**
+   * 当前表的列数组（声明顺序 = 默认顺序）。
+   *
+   * 静态数组（#854 / #858 五张交易数据表）与响应式来源（#1122 仪表盘「操作」列按 admin 条件
+   * 动态出现）都接受：变化时按 `normalizeTableColumnState` 收敛内存状态，不落盘、不上行。
+   */
+  columns: MaybeRefOrGetter<readonly T[]>
   /** 持久化适配器（#859 注入点）；缺省 = localStorage */
   adapter?: TableColumnStateAdapter
   /** 是否窄屏（<md）；缺省 = 断点单源 `useBreakpoint().isMobile`（测试注入） */
@@ -403,10 +424,15 @@ export function useTableColumnState<T extends TableColumnLike>(
   const adapter = options.adapter ?? createTableColumnStateAdapter()
   const breakpoint = options.isNarrow === undefined ? useBreakpoint() : null
   const isNarrow = options.isNarrow ?? (() => breakpoint!.isMobile.value)
-  const columns = options.columns
-  const columnByKey = new Map(columns.map(column => [column.key, column]))
+  /** 当前可用列（静态数组时是同一个常量数组；响应式来源时随依赖变更） */
+  const columns = computed<readonly T[]>(() => toValue(options.columns))
+  const columnByKey = computed<ReadonlyMap<string, T>>(
+    () => new Map(columns.value.map(column => [column.key, column])),
+  )
 
-  const state = ref<TableColumnState>(normalizeTableColumnState(adapter.read(options.pageId), columns))
+  const state = ref<TableColumnState>(
+    normalizeTableColumnState(adapter.read(options.pageId), columns.value),
+  )
   const isColumnResizing = ref(false)
 
   let session: ResizeSession | null = null
@@ -432,7 +458,7 @@ export function useTableColumnState<T extends TableColumnLike>(
   }
 
   const orderedColumns = computed<readonly T[]>(() => {
-    const byKey = columnByKey
+    const byKey = columnByKey.value
     return state.value.order.flatMap(key => {
       const column = byKey.get(key)
       return column === undefined ? [] : [column]
@@ -444,7 +470,7 @@ export function useTableColumnState<T extends TableColumnLike>(
   const visibleSet = computed<ReadonlySet<string>>(() => new Set(state.value.visible))
 
   const narrowHiddenKeys = computed<readonly string[]>(() => (
-    columns.filter(column => column.hiddenBelow === 'md').map(column => column.key)
+    columns.value.filter(column => column.hiddenBelow === 'md').map(column => column.key)
   ))
 
   const visibleColumns = computed<readonly T[]>(() => (
@@ -468,7 +494,7 @@ export function useTableColumnState<T extends TableColumnLike>(
   }
 
   function cellStyle(key: string): CSSProperties {
-    const column = columnByKey.get(key)
+    const column = columnByKey.value.get(key)
     if (column === undefined) throw new Error(`unknown column: ${key}`)
     const order = visibleOrder.value.get(key)
     if (order === undefined) return { display: 'none' }
@@ -569,22 +595,32 @@ export function useTableColumnState<T extends TableColumnLike>(
 
   function restoreDefaults(): TableColumnState {
     const previous = state.value
-    commit(defaultTableColumnState(columns))
+    commit(defaultTableColumnState(columns.value))
     return previous
   }
 
   function applyState(next: TableColumnState): void {
-    commit(normalizeTableColumnState(next, columns))
+    commit(normalizeTableColumnState(next, columns.value))
   }
 
   function hydrate(raw: unknown): void {
     applyingRemote = true
     try {
-      commit(normalizeTableColumnState(raw, columns))
+      commit(normalizeTableColumnState(raw, columns.value))
     } finally {
       applyingRemote = false
     }
   }
+
+  // #1122：可用列集合是响应式来源时（如 admin 条件让「操作」列出现 / 消失），按同一套规范化
+  // 收敛内存状态：新增列追加到末尾并默认可见、消失列从 order / visible / widths 丢弃。
+  // 这是渲染层可用性变化，不是用户改列：不标记 userChangedColumns、不写存储、不上行
+  // （否则换角色就会把「操作」列的可见性当成用户偏好推到服务端）。
+  watch(columns, (next) => {
+    const reconciled = normalizeTableColumnState(state.value, next)
+    if (sameTableColumnState(reconciled, state.value)) return
+    state.value = reconciled
+  })
 
   // #859：订阅远端状态（适配器不提供 watch 时完全无行为，与 #858 一致）。
   // 用户已改过顺序 / 显隐时忽略远端；hydrate 是唯一注入出口。

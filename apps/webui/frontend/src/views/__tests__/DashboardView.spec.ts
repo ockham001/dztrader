@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { nextTick } from 'vue'
 import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useMarketSourcesStore } from '@/stores/marketSources'
@@ -14,11 +15,15 @@ import { useToastStore } from '@/stores/toast'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
 import { strategiesApi } from '@/api/strategies'
+import { userPreferencesApi } from '@/api/preferences'
 import { tdOrderStatusText } from '@/composables/tdOrderView'
 import { strategyStateDisplay } from '@/composables/strategyState'
 import { useOrderTicket, resetOrderTicketForTest } from '@/composables/useOrderTicket'
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
+import { TABLE_COLUMN_STATE_STORAGE_KEY, TABLE_COLUMN_STATE_VERSION } from '@/composables/useTableColumnState'
+import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH, COLUMN_WIDTH_STEP } from '@/composables/dataBrowserColumnWidths'
+import { installViewport } from '@/test-utils/viewportStub'
 import DashboardView from '../DashboardView.vue'
 import type {
   StrategyItem, TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse,
@@ -45,6 +50,12 @@ vi.mock('@/api/strategies', () => ({
     stop: vi.fn(),
     remove: vi.fn(),
   },
+}))
+
+// #1122：仪表盘委托 / 资金表接入 #859 跨设备同步适配器（顺序 / 显隐上行，列宽仅本地）。
+// 默认无登录用户（beforeEach 的 user_info 不含 id）→ 适配器不发请求；同步用例显式登录并预置远端投影。
+vi.mock('@/api/preferences', () => ({
+  userPreferencesApi: { get: vi.fn(), put: vi.fn() },
 }))
 
 vi.mock('@/api/td', () => ({
@@ -303,7 +314,25 @@ function setRole(role: 'admin' | 'user'): void {
 describe('DashboardView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    localStorage.clear()
     vi.resetAllMocks()
+    // #1122：列状态同步端点默认「无远端记录」（未登录用户不调用；登录用例覆盖为远端投影）
+    vi.mocked(userPreferencesApi.get).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+    vi.mocked(userPreferencesApi.put).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+    // 列状态默认走 useBreakpoint→matchMedia：jsdom 无实现，装可编程视口桩（宽屏）
+    installViewport(1024)
     vi.mocked(marketSourcesApi.list).mockResolvedValue([])
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([]))
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
@@ -330,11 +359,996 @@ describe('DashboardView', () => {
     resetOrderTicketForTest()
     resetFloatingWindowForTest()
     resetStrategyConsoleForTest()
+    vi.unstubAllGlobals()
+    localStorage.clear()
     // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
     const leaked = document.body.querySelector('[role="dialog"]')
     document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
     document.body.style.overflow = ''
     expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+  })
+
+  // ===== #1122：仪表盘委托 / 资金表列定制（父票 #1117；契约 rest §4「列定制」）=====
+  describe('#1122 仪表盘列定制（委托 / 资金两表）', () => {
+    /** 声明顺序（= 默认生效顺序）；「操作」列仅 admin 时进入可用列集合、追加末位 */
+    const ORDERS_KEYS = [
+      'contract', 'source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status',
+    ]
+    const ORDERS_KEYS_ADMIN = [...ORDERS_KEYS, 'action']
+    const ORDERS_LABELS = ['合约', '来源', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态']
+    const ORDERS_LABELS_ADMIN = [...ORDERS_LABELS, '操作']
+    const FUNDS_KEYS = [
+      'account', 'status', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+    ]
+    const FUNDS_LABELS = ['账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金']
+    /** 仪表盘两表没有导出：传入不含「导出」承诺的引导文案（L1 约定原文） */
+    const DASHBOARD_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
+
+    type Panel = 'orders' | 'funds'
+    type DashboardWrapper = Awaited<ReturnType<typeof mountDashboard>>
+
+    /** 当前生效顺序的表头 key（按 DOM 顺序读表头钩子） */
+    function headKeys(wrapper: DashboardWrapper, panel: Panel): string[] {
+      const prefix = `dashboard-${panel}-head-`
+      const panelClass = panel === 'funds' ? 'fund' : 'orders'
+      return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="${prefix}"]`)
+        .map(th => (th.attributes('data-test') ?? '').replace(prefix, ''))
+    }
+
+    /** 表头可见文本（resizer 无文本，应只有列标签本身） */
+    function headLabels(wrapper: DashboardWrapper, panel: Panel): string[] {
+      const panelClass = panel === 'funds' ? 'fund' : 'orders'
+      return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="dashboard-${panel}-head-"]`)
+        .map(th => th.text())
+    }
+
+    /** 数据行单元格 key（按 DOM 顺序） */
+    /** VTU 的 `get()`（存在但可能缺失时）返回 Omit<DOMWrapper,'exists'>，helper 统一收这个形 */
+    type RowWrapper = Omit<DOMWrapper<Element>, 'exists'>
+
+    function rowCellKeys(row: RowWrapper, panel: Panel): string[] {
+      const prefix = `dashboard-${panel}-cell-`
+      return row.findAll(`td[data-test^="${prefix}"]`)
+        .map(td => (td.attributes('data-test') ?? '').replace(prefix, ''))
+    }
+
+    /** 当前对话框行 key（生效顺序，含隐藏列） */
+    function dialogColumnKeys(): string[] {
+      return bodyDom().findAll('[data-test^="td-column-row-"]')
+        .map(row => (row.attributes('data-test') ?? '').replace('td-column-row-', ''))
+    }
+
+    /** 当前对话框行标签 */
+    function dialogColumnLabels(): string[] {
+      return bodyDom().findAll('[data-test^="td-column-row-"]')
+        .map(row => row.get('.td-columns__label').text().replace('窄屏下不显示', '').trim())
+    }
+
+    async function openSettings(wrapper: DashboardWrapper, panel: Panel): Promise<void> {
+      await wrapper.get(`[data-test="dashboard-${panel}-open-column-settings"]`).trigger('click')
+      await nextTick()
+    }
+
+    async function closeSettings(): Promise<void> {
+      await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+      await nextTick()
+    }
+
+    const stateMap = (suffix = ''): Record<string, Record<string, unknown>> =>
+      JSON.parse(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}${suffix}`) ?? '{}')
+
+    /** 挂载带两行委托（一挂单 / 一终态）+ 两行资金的仪表盘（两表列定制断言共用） */
+    async function mountWithRows(): Promise<DashboardWrapper> {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 42, instrument_id: 'rb2601', status: 'NotTraded', sort_key: '002' }),
+        order({ order_id: 43, instrument_id: 'ag2602', status: 'AllTraded', volume_traded: 10, sort_key: '001' }),
+      ]))
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+        account({ account_id: 'acc_b', seq: 11 }),
+      ]))
+      return mountDashboard()
+    }
+
+    /** 登录态（带 user.id → 列状态走按用户命名空间 + 跨设备同步；默认无 id = 纯本地） */
+    function loginAs(id: number, role: 'admin' | 'user' = 'admin'): void {
+      useAuthStore().user = {
+        id,
+        username: 'viewer',
+        display_name: 'Viewer',
+        email: '',
+        role,
+        status: 'online',
+        created_at: '2026-01-01T00:00:00Z',
+      }
+    }
+
+    function mockRemote(value: Record<string, unknown> | null): void {
+      vi.mocked(userPreferencesApi.get).mockResolvedValue({
+        ok: true,
+        key: 'table-column-state',
+        value,
+        version: TABLE_COLUMN_STATE_VERSION,
+        updated_at: value === null ? null : '2026-12-14T12:34:56Z',
+      })
+    }
+
+    function cell(row: RowWrapper, panel: Panel, key: string): RowWrapper {
+      return row.get(`[data-test="dashboard-${panel}-cell-${key}"]`)
+    }
+
+    function pxOf(el: RowWrapper): number {
+      return Number.parseFloat((el.element as HTMLElement).style.width)
+    }
+
+    it('两表工具条各有同型「列」入口：打开同一列设置对话框（标题 / 自定义 intro / 默认行序）', async () => {
+      const w = await mountDashboard()
+      const fundsButton = w.get('.dashboard-panel--fund .dashboard-panel__tools [data-test="dashboard-funds-open-column-settings"]')
+      const ordersButton = w.get('.dashboard-panel--orders .dashboard-panel__tools [data-test="dashboard-orders-open-column-settings"]')
+      for (const button of [fundsButton, ordersButton]) {
+        expect(button.text()).toBe('列')
+        expect(button.attributes('aria-label')).toBe('列设置：显示与顺序')
+      }
+
+      await openSettings(w, 'funds')
+      expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
+      expect(bodyDom().get('.td-columns__intro').text()).toBe(DASHBOARD_INTRO)
+      expect(bodyDom().get('.td-columns__intro').text()).not.toContain('导出')
+      expect(dialogColumnKeys()).toEqual(FUNDS_KEYS)
+      expect(dialogColumnLabels()).toEqual(FUNDS_LABELS)
+      await closeSettings()
+
+      await openSettings(w, 'orders')
+      expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
+      expect(bodyDom().get('.td-columns__intro').text()).toBe(DASHBOARD_INTRO)
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+      expect(dialogColumnLabels()).toEqual(ORDERS_LABELS_ADMIN)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('委托表数据驱动：表头 / 数据单元格按列定义渲染，列宽同源，列宽手柄满足无障碍语义', async () => {
+      const w = await mountWithRows()
+      const rows = w.findAll('[data-test="dashboard-order-row"]')
+      expect(rows).toHaveLength(2)
+      const row = rows[0]!
+
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(headLabels(w, 'orders')).toEqual(ORDERS_LABELS_ADMIN)
+      for (const orderRow of rows) {
+        expect(rowCellKeys(orderRow, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      }
+      expect(cell(row, 'orders', 'contract').text()).toContain('rb2601')
+      expect(cell(row, 'orders', 'contract').find('.order-status-icon').exists()).toBe(true)
+
+      const labels = new Map(ORDERS_KEYS_ADMIN.map((key, index) => [key, ORDERS_LABELS_ADMIN[index]!]))
+      for (const key of ORDERS_KEYS_ADMIN) {
+        const th = w.get(`[data-test="dashboard-orders-head-${key}"]`)
+        const label = labels.get(key)!
+        // th.text() 只有列标签（resizer 是空 span，不得把文本混进表头文案）
+        expect(th.text()).toBe(label)
+        expect(th.classes()).toContain('dashboard-panel__th')
+        const resizer = th.get(`[data-test="dashboard-orders-resize-${key}"]`)
+        expect(resizer.classes()).toContain('dashboard-panel__resizer')
+        expect(resizer.attributes('role')).toBe('separator')
+        expect(resizer.attributes('aria-orientation')).toBe('vertical')
+        expect(resizer.attributes('tabindex')).toBe('0')
+        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_MIN_WIDTH))
+        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_MAX_WIDTH))
+        // 表头宽度与 aria-valuenow 同源；数据行逐列同宽（DOM 顺序一致）
+        const thWidth = (th.element as HTMLElement).style.width
+        expect(thWidth).toMatch(/^\d+px$/)
+        expect(resizer.attributes('aria-valuenow')).toBe(String(Number.parseFloat(thWidth)))
+        for (const orderRow of rows) {
+          expect((cell(orderRow, 'orders', key).element as HTMLElement).style.width).toBe(thWidth)
+        }
+      }
+
+      // 首列 frozen 跟随当前第一个可见列：默认是合约列（表头 + 数据单元格）
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(row, 'orders', 'contract').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      for (const key of ORDERS_KEYS_ADMIN.slice(1)) {
+        expect(w.get(`[data-test="dashboard-orders-head-${key}"]`).classes()).not.toContain('frozen')
+        expect(cell(row, 'orders', key).classes()).not.toContain('frozen')
+      }
+      w.unmount()
+    })
+
+    it('资金表数据驱动：表头 / 数据单元格按列定义渲染（key、标签、列宽手柄、首列冻结）', async () => {
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+        account({ account_id: 'acc_b', seq: 11 }),
+      ]))
+      const w = await mountDashboard()
+      const rows = w.findAll('[data-test="fund-row"]')
+      expect(rows).toHaveLength(2)
+      const row = fundRow(w, 'acc_a')
+
+      expect(headKeys(w, 'funds')).toEqual(FUNDS_KEYS)
+      expect(headLabels(w, 'funds')).toEqual(FUNDS_LABELS)
+      for (const fundRowEl of rows) {
+        expect(rowCellKeys(fundRowEl, 'funds')).toEqual(FUNDS_KEYS)
+      }
+      expect(cell(row, 'funds', 'account').text()).toBe('acc_a')
+      // 状态列仍是既有 StatusIndicator（fund-status 钩子保留）
+      expect(cell(row, 'funds', 'status').find('[data-test="fund-status"]').exists()).toBe(true)
+
+      const labels = new Map(FUNDS_KEYS.map((key, index) => [key, FUNDS_LABELS[index]!]))
+      for (const key of FUNDS_KEYS) {
+        const th = w.get(`[data-test="dashboard-funds-head-${key}"]`)
+        const label = labels.get(key)!
+        expect(th.text()).toBe(label)
+        expect(th.classes()).toContain('dashboard-panel__th')
+        const resizer = th.get(`[data-test="dashboard-funds-resize-${key}"]`)
+        expect(resizer.attributes('role')).toBe('separator')
+        expect(resizer.attributes('aria-orientation')).toBe('vertical')
+        expect(resizer.attributes('tabindex')).toBe('0')
+        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_MIN_WIDTH))
+        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_MAX_WIDTH))
+        const thWidth = (th.element as HTMLElement).style.width
+        expect(thWidth).toMatch(/^\d+px$/)
+        expect(resizer.attributes('aria-valuenow')).toBe(String(Number.parseFloat(thWidth)))
+        for (const fundRowEl of rows) {
+          expect((cell(fundRowEl, 'funds', key).element as HTMLElement).style.width).toBe(thWidth)
+        }
+      }
+
+      expect(w.get('[data-test="dashboard-funds-head-account"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(row, 'funds', 'account').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      for (const key of FUNDS_KEYS.slice(1)) {
+        expect(w.get(`[data-test="dashboard-funds-head-${key}"]`).classes()).not.toContain('frozen')
+        expect(cell(row, 'funds', key).classes()).not.toContain('frozen')
+      }
+      w.unmount()
+    })
+
+    it('隐藏列真正不渲染（表头 / 数据行都没有该节点），对话框仍列出该列可勾回', async () => {
+      const w = await mountWithRows()
+      const row = w.get('[data-test="dashboard-order-row"]')
+
+      await openSettings(w, 'orders')
+      expect((bodyDom().get('[data-test="td-column-visible-price"]').element as HTMLInputElement).checked).toBe(true)
+      await bodyDom().get('[data-test="td-column-visible-price"]').trigger('change')
+      await nextTick()
+
+      // 不是 display:none：节点本身不渲染
+      expect(w.find('[data-test="dashboard-orders-head-price"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-orders-cell-price"]').exists()).toBe(false)
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN.filter(key => key !== 'price'))
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS_ADMIN.filter(key => key !== 'price'))
+      // 对话框仍列出该列，否则用户再也勾不回来
+      expect(bodyDom().find('[data-test="td-column-row-price"]').exists()).toBe(true)
+      expect((bodyDom().get('[data-test="td-column-visible-price"]').element as HTMLInputElement).checked).toBe(false)
+      expect(stateMap()['dashboard:orders']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: ORDERS_KEYS_ADMIN,
+      })
+      expect(stateMap()['dashboard:orders']!.visible).not.toContain('price')
+
+      // 勾回：表头与数据行立即恢复，DOM 顺序与生效顺序一致
+      await bodyDom().get('[data-test="td-column-visible-price"]').trigger('change')
+      await nextTick()
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      await closeSettings()
+
+      // 资金表：隐藏「状态」列后状态列不渲染（fund-status 钩子随之消失），可勾回
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-status"]').trigger('change')
+      await nextTick()
+      expect(w.find('[data-test="dashboard-funds-head-status"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-funds-cell-status"]').exists()).toBe(false)
+      expect(w.find('[data-test="fund-status"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="td-column-row-status"]').exists()).toBe(true)
+      await bodyDom().get('[data-test="td-column-visible-status"]').trigger('change')
+      await nextTick()
+      expect(w.find('[data-test="dashboard-funds-head-status"]').exists()).toBe(true)
+      expect(fundRow(w, 'acc_a').find('[data-test="fund-status"]').exists()).toBe(true)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('空态 colspan = 当前可见列数（委托 admin 10 / 非 admin 9；资金 9；隐藏列递减，勾回递增）', async () => {
+      const w = await mountDashboard()
+      expect(w.get('[data-test="orders-empty"]').text()).toContain('暂无委托')
+      expect(w.get('[data-test="fund-empty"]').text()).toBe('暂无资金数据')
+      expect(w.get('[data-test="orders-empty"]').attributes('colspan')).toBe('10')
+      expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('9')
+
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+      await nextTick()
+      expect(w.get('[data-test="orders-empty"]').attributes('colspan')).toBe('9')
+      await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+      await nextTick()
+      expect(w.get('[data-test="orders-empty"]').attributes('colspan')).toBe('10')
+      await closeSettings()
+
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-flow"]').trigger('change')
+      await nextTick()
+      expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('8')
+      await bodyDom().get('[data-test="td-column-visible-flow"]').trigger('change')
+      await nextTick()
+      expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('9')
+      await closeSettings()
+
+      // 非 admin：可用列集合少了「操作」；空态 colspan 跟随 9
+      useAuthStore().user!.role = 'user'
+      await nextTick()
+      expect(w.get('[data-test="orders-empty"]').attributes('colspan')).toBe('9')
+      w.unmount()
+    })
+
+    it('上移 / 下移：对话框 / 表头 / 数据行 DOM 顺序同步；首列 frozen 跟随当前第一个可见列', async () => {
+      const w = await mountWithRows()
+      const row = w.get('[data-test="dashboard-order-row"]')
+      await openSettings(w, 'orders')
+
+      // 价格上移一位（与已成/总互换）
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      const priceUp = [
+        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+      ]
+      expect(dialogColumnKeys()).toEqual(priceUp)
+      expect(headKeys(w, 'orders')).toEqual(priceUp)
+      expect(rowCellKeys(row, 'orders')).toEqual(priceUp)
+
+      // 下移回原位
+      await bodyDom().get('[data-test="td-column-down-price"]').trigger('click')
+      await nextTick()
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+
+      // 来源上移到首位：frozen frozen-last 从合约列转到来源列（表头 + 数据单元格同步）
+      await bodyDom().get('[data-test="td-column-up-source"]').trigger('click')
+      await nextTick()
+      const sourceFirst = [
+        'source', 'contract', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action',
+      ]
+      expect(headKeys(w, 'orders')).toEqual(sourceFirst)
+      expect(rowCellKeys(row, 'orders')).toEqual(sourceFirst)
+      expect(w.get('[data-test="dashboard-orders-head-source"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(row, 'orders', 'source').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes()).not.toContain('frozen')
+      expect(cell(row, 'orders', 'contract').classes()).not.toContain('frozen')
+
+      // 下移恢复：冻结回到合约列
+      await bodyDom().get('[data-test="td-column-down-source"]').trigger('click')
+      await nextTick()
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+
+      // 隐藏当前首列：frozen frozen-last 跟随到下一个第一个可见列（来源）
+      await bodyDom().get('[data-test="td-column-visible-contract"]').trigger('change')
+      await nextTick()
+      expect(headKeys(w, 'orders')[0]).toBe('source')
+      expect(w.get('[data-test="dashboard-orders-head-source"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(row, 'orders', 'source').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      await bodyDom().get('[data-test="td-column-visible-contract"]').trigger('change')
+      await nextTick()
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      await closeSettings()
+
+      // 资金表同样按生效顺序重排（状态上移到首位）
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await nextTick()
+      const fundsStatusFirst = [
+        'status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+      ]
+      expect(dialogColumnKeys()).toEqual(fundsStatusFirst)
+      expect(headKeys(w, 'funds')).toEqual(fundsStatusFirst)
+      const fundRowEl = fundRow(w, 'acc_a')
+      expect(rowCellKeys(fundRowEl, 'funds')).toEqual(fundsStatusFirst)
+      expect(w.get('[data-test="dashboard-funds-head-status"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(fundRowEl, 'funds', 'status').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('顺序与显隐持久化：重挂载后两表各自保持（dashboard:orders / dashboard:funds 分条）', async () => {
+      const w = await mountWithRows()
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      await closeSettings()
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-margin"]').trigger('change')
+      await nextTick()
+      await closeSettings()
+
+      const stored = stateMap()
+      expect(stored['dashboard:orders']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: [
+          'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+        ],
+      })
+      expect(stored['dashboard:orders']!.visible).not.toContain('time')
+      expect(stored['dashboard:funds']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: FUNDS_KEYS,
+      })
+      expect(stored['dashboard:funds']!.visible).not.toContain('margin')
+      w.unmount()
+
+      const refreshed = await mountWithRows()
+      expect(headKeys(refreshed, 'orders')).toEqual([
+        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'status', 'action',
+      ])
+      expect(refreshed.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
+      expect(headKeys(refreshed, 'funds')).toEqual(FUNDS_KEYS.filter(key => key !== 'margin'))
+      refreshed.unmount()
+    })
+
+    it('列宽：表头 / 数据单元格同源；ArrowRight / ArrowLeft 微调 ±16px 并持久化；重置列宽保留顺序与显隐', async () => {
+      const w = await mountWithRows()
+      const orderRows = w.findAll('[data-test="dashboard-order-row"]')
+      expect(orderRows).toHaveLength(2)
+      const startWidth = pxOf(w.get('[data-test="dashboard-orders-head-price"]'))
+      expect(startWidth).toBeGreaterThan(0)
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${startWidth}px`)
+      }
+      expect(w.get('[data-test="dashboard-orders-resize-price"]').attributes('aria-valuenow'))
+        .toBe(String(startWidth))
+
+      await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+      await nextTick()
+      const wider = startWidth + COLUMN_WIDTH_STEP
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(wider)
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${wider}px`)
+      }
+      expect(w.get('[data-test="dashboard-orders-resize-price"]').attributes('aria-valuenow')).toBe(String(wider))
+      expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: wider })
+
+      await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowLeft' })
+      await nextTick()
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(startWidth)
+      expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: startWidth })
+
+      // 再加宽 + 隐藏「时间」+ 价格上移：重置列宽只清宽度覆盖，顺序 / 显隐保留
+      await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+      await nextTick()
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      const movedOrder = [
+        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+      ]
+      const movedVisible = movedOrder.filter(key => key !== 'time')
+      expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeUndefined()
+      await bodyDom().get('[data-test="td-column-reset-widths"]').trigger('click')
+      await nextTick()
+
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(startWidth)
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${startWidth}px`)
+      }
+      expect(headKeys(w, 'orders')).toEqual(movedVisible)
+      expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
+      expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeDefined()
+      expect(stateMap()['dashboard:orders']).toMatchObject({
+        order: movedOrder,
+        visible: movedVisible,
+        widths: {},
+      })
+      await closeSettings()
+
+      // 资金表列宽独立持久化（不串到委托表）
+      const fundRows = w.findAll('[data-test="fund-row"]')
+      expect(fundRows).toHaveLength(2)
+      const balanceStart = pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))
+      await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('keydown', { key: 'ArrowRight' })
+      await nextTick()
+      expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(balanceStart + COLUMN_WIDTH_STEP)
+      for (const fundRowEl of fundRows) {
+        expect((cell(fundRowEl, 'funds', 'balance').element as HTMLElement).style.width)
+          .toBe(`${balanceStart + COLUMN_WIDTH_STEP}px`)
+      }
+      expect(stateMap()['dashboard:funds']!.widths).toEqual({ balance: balanceStart + COLUMN_WIDTH_STEP })
+      expect(stateMap()['dashboard:orders']!.widths).toEqual({})
+      w.unmount()
+    })
+
+    it('恢复默认：直接执行（仍只有 1 个对话框）+ toast 撤销可恢复顺序 / 显隐 / 列宽快照', async () => {
+      const w = await mountWithRows()
+      const orderRows = w.findAll('[data-test="dashboard-order-row"]')
+      expect(orderRows).toHaveLength(2)
+      const defaultPriceWidth = pxOf(w.get('[data-test="dashboard-orders-head-price"]'))
+
+      await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+      await nextTick()
+      const widerPriceWidth = defaultPriceWidth + COLUMN_WIDTH_STEP
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${widerPriceWidth}px`)
+      }
+
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      const previousOrder = [
+        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+      ]
+      const previousVisible = previousOrder.filter(key => key !== 'time')
+      expect(dialogColumnKeys()).toEqual(previousOrder)
+
+      await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
+      await nextTick()
+
+      // 直接执行：没有二次确认层（仍只有这一层对话框），状态已回默认
+      expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(true)
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(defaultPriceWidth)
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${defaultPriceWidth}px`)
+      }
+      expect(stateMap()['dashboard:orders']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: ORDERS_KEYS_ADMIN,
+        visible: ORDERS_KEYS_ADMIN,
+        widths: {},
+      })
+
+      // toast 回执 + 动作按钮「撤销」
+      const toast = useToastStore()
+      expect(toast.items).toHaveLength(1)
+      const item = toast.items[0]!
+      expect(item.message).toBe('已恢复默认列设置')
+      expect(item.action?.label).toBe('撤销')
+
+      // 撤销 = 恢复前完整状态原样写回（顺序 / 显隐 / 列宽同一份快照）
+      toast.runAction(item.id)
+      await nextTick()
+      expect(dialogColumnKeys()).toEqual(previousOrder)
+      expect(headKeys(w, 'orders')).toEqual(previousVisible)
+      expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(widerPriceWidth)
+      for (const orderRow of orderRows) {
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width).toBe(`${widerPriceWidth}px`)
+      }
+      expect(stateMap()['dashboard:orders']).toMatchObject({
+        order: previousOrder,
+        visible: previousVisible,
+        widths: { price: widerPriceWidth },
+      })
+      expect(toast.items).toHaveLength(0)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('资金表恢复默认 + 撤销：直接执行并回到恢复前的顺序 / 显隐 / 列宽', async () => {
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+      ]))
+      const w = await mountDashboard()
+      const defaultBalanceWidth = pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))
+      await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('keydown', { key: 'ArrowRight' })
+      await nextTick()
+      const widerBalanceWidth = defaultBalanceWidth + COLUMN_WIDTH_STEP
+      expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(widerBalanceWidth)
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-flow"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await nextTick()
+      const previousOrder = [
+        'status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+      ]
+      const previousVisible = previousOrder.filter(key => key !== 'flow')
+      expect(dialogColumnKeys()).toEqual(previousOrder)
+
+      await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
+      await nextTick()
+      expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
+      expect(dialogColumnKeys()).toEqual(FUNDS_KEYS)
+      expect(headKeys(w, 'funds')).toEqual(FUNDS_KEYS)
+      expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(defaultBalanceWidth)
+      expect(stateMap()['dashboard:funds']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: FUNDS_KEYS,
+        visible: FUNDS_KEYS,
+        widths: {},
+      })
+
+      const toast = useToastStore()
+      expect(toast.items).toHaveLength(1)
+      const item = toast.items[0]!
+      expect(item.message).toBe('已恢复默认列设置')
+      expect(item.action?.label).toBe('撤销')
+      toast.runAction(item.id)
+      await nextTick()
+      expect(dialogColumnKeys()).toEqual(previousOrder)
+      expect(headKeys(w, 'funds')).toEqual(previousVisible)
+      expect(w.find('[data-test="dashboard-funds-head-flow"]').exists()).toBe(false)
+      expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(widerBalanceWidth)
+      expect(stateMap()['dashboard:funds']).toMatchObject({
+        order: previousOrder,
+        visible: previousVisible,
+        widths: { balance: widerBalanceWidth },
+      })
+      expect(toast.items).toHaveLength(0)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('无登录用户：不发偏好 GET/PUT，写无后缀键；两表分条互不干扰且不碰 trading-data:*', async () => {
+      // 预置交易数据页四表之一的偏好条目：仪表盘挂载 / 操作不得改写它
+      const tradingState = {
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: ['date', 'time'],
+        visible: ['date'],
+        widths: { date: 240 },
+      }
+      localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+        'trading-data:orders': tradingState,
+      }))
+      const w = await mountWithRows()
+      await flushPromises()
+      expect(userPreferencesApi.get).not.toHaveBeenCalled()
+
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-source"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      await closeSettings()
+      const ordersEntry = stateMap()['dashboard:orders']
+      expect(ordersEntry).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: [
+          'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+        ],
+      })
+      expect(ordersEntry!.visible).not.toContain('source')
+      expect(stateMap()).not.toHaveProperty('dashboard:funds')
+
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-margin"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await nextTick()
+      await closeSettings()
+      await flushPromises()
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+      const map = stateMap()
+      // 两表各写各的条：funds 操作不影响已落盘的 orders 条，反之亦然
+      expect(map['trading-data:orders']).toEqual(tradingState)
+      expect(map['dashboard:orders']).toEqual(ordersEntry)
+      expect(map['dashboard:funds']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: ['status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow'],
+      })
+      expect(map['dashboard:funds']!.visible).not.toContain('margin')
+      // 整份键里只有两表各自的条 + 预置的 trading-data 条（既不新增也不改写交易数据页偏好）
+      expect(Object.keys(map).sort()).toEqual([
+        'dashboard:funds', 'dashboard:orders', 'trading-data:orders',
+      ])
+      // 无登录用户：不写按用户命名空间的键（无后缀键 = 唯一存储）
+      expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
+      w.unmount()
+    })
+
+    it('登录用户同步（委托表）：GET hydrate 应用远端顺序 / 显隐并保留本地列宽，回声不 PUT；修改只上行 order / visible', async () => {
+      loginAs(7)
+      const remoteOrder = [
+        'price', 'contract', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action',
+      ]
+      const remoteVisible = remoteOrder.filter(key => key !== 'time')
+      // 本地已有列宽覆盖（列宽仅本地：hydrate 合并远端顺序 / 显隐时不得清掉）
+      localStorage.setItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`, JSON.stringify({
+        'dashboard:orders': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ORDERS_KEYS_ADMIN,
+          visible: ORDERS_KEYS_ADMIN,
+          widths: { price: 142 },
+        },
+      }))
+      mockRemote({ 'dashboard:orders': { order: remoteOrder, visible: remoteVisible } })
+      const w = await mountWithRows()
+      await flushPromises()
+      await nextTick()
+
+      expect(userPreferencesApi.get).toHaveBeenCalled()
+      // 远端顺序 / 显隐生效（经 hydrate 同一套规范化）
+      expect(headKeys(w, 'orders')).toEqual(remoteVisible)
+      expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
+      expect(w.get('[data-test="dashboard-orders-head-price"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      // 本地列宽保留（远端只下发 order / visible）
+      expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(142)
+      expect((cell(w.get('[data-test="dashboard-order-row"]'), 'orders', 'price').element as HTMLElement).style.width)
+        .toBe('142px')
+      // hydrate 回声只写本地，不回写远端
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+      expect(stateMap(':7')['dashboard:orders']).toMatchObject({
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: remoteOrder,
+        visible: remoteVisible,
+        widths: { price: 142 },
+      })
+      expect(stateMap()['dashboard:orders']).toBeUndefined()
+
+      // 上移「合约」列：只上行 order / visible，不含 widths
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-up-contract"]').trigger('click')
+      await flushPromises()
+      const movedOrder = ['contract', 'price', ...remoteOrder.slice(2)]
+      const movedVisible = movedOrder.filter(key => remoteVisible.includes(key))
+      expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+      const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
+      expect(key).toBe('table-column-state')
+      expect(patch).toEqual({ 'dashboard:orders': { order: movedOrder, visible: movedVisible } })
+      expect(JSON.stringify(patch)).not.toContain('widths')
+      expect(stateMap(':7')['dashboard:orders']).toMatchObject({
+        order: movedOrder,
+        visible: movedVisible,
+        widths: { price: 142 },
+      })
+
+      // 仅列宽微调：只改本地，不上行（列宽仅本地）
+      vi.mocked(userPreferencesApi.put).mockClear()
+      await closeSettings()
+      await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+      await flushPromises()
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+      expect((stateMap(':7')['dashboard:orders']!.widths as Record<string, number>).price)
+        .toBe(142 + COLUMN_WIDTH_STEP)
+      w.unmount()
+    })
+
+    it('登录用户同步（资金表）：远端顺序 / 显隐生效，修改只上行 dashboard:funds 的 order / visible', async () => {
+      loginAs(7)
+      const remoteOrder = [
+        'balance', 'account', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+      ]
+      const remoteVisible = remoteOrder.filter(key => key !== 'flow')
+      mockRemote({ 'dashboard:funds': { order: remoteOrder, visible: remoteVisible } })
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+      ]))
+      const w = await mountDashboard()
+      await flushPromises()
+      await nextTick()
+
+      expect(headKeys(w, 'funds')).toEqual(remoteVisible)
+      expect(w.find('[data-test="dashboard-funds-head-flow"]').exists()).toBe(false)
+      // 委托表没有远端条目 → 仍为默认（两表互不串台）
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-frozen"]').trigger('change')
+      await flushPromises()
+      const movedVisible = remoteVisible.filter(key => key !== 'frozen')
+      expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+      const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
+      expect(key).toBe('table-column-state')
+      expect(patch).toEqual({ 'dashboard:funds': { order: remoteOrder, visible: movedVisible } })
+      expect(JSON.stringify(patch)).not.toContain('widths')
+      expect(stateMap(':7')['dashboard:orders']).toBeUndefined()
+      expect(stateMap(':7')['dashboard:funds']).toMatchObject({
+        order: remoteOrder,
+        visible: movedVisible,
+      })
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('非 admin 挂载：默认 9 列（无操作列），对话框 / 表头 / 数据行都没有 action', async () => {
+      useAuthStore().user!.role = 'user'
+      const w = await mountWithRows()
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS)
+      expect(headLabels(w, 'orders')).toEqual(ORDERS_LABELS)
+      const row = w.get('[data-test="dashboard-order-row"]')
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS)
+      expect(w.find('[data-test="dashboard-orders-head-action"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-orders-cell-action"]').exists()).toBe(false)
+      await openSettings(w, 'orders')
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS)
+      expect(dialogColumnLabels()).toEqual(ORDERS_LABELS)
+      expect(bodyDom().find('[data-test="td-column-row-action"]').exists()).toBe(false)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('admin / 非 admin 运行期切换：「操作」列随可用列集合动态出现 / 消失（对话框 / 表头 / 数据行）', async () => {
+      const w = await mountWithRows()
+      const row = w.get('[data-test="dashboard-order-row"]')
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(w.get('[data-test="dashboard-orders-head-action"]').classes()).toContain('dashboard-panel__op-col')
+      expect(cell(row, 'orders', 'action').classes()).toContain('dashboard-panel__op-col')
+      expect(cell(row, 'orders', 'action').find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
+      await openSettings(w, 'orders')
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+      expect(dialogColumnLabels()).toEqual(ORDERS_LABELS_ADMIN)
+      await closeSettings()
+
+      // admin → user：操作列从可用列集合与渲染中消失
+      useAuthStore().user!.role = 'user'
+      await nextTick()
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS)
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS)
+      expect(w.find('[data-test="dashboard-orders-head-action"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-orders-cell-action"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+      expect(w.findAll('.dashboard-panel--orders .dashboard-panel__op-col')).toHaveLength(0)
+      await openSettings(w, 'orders')
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS)
+      expect(bodyDom().find('[data-test="td-column-row-action"]').exists()).toBe(false)
+      await closeSettings()
+
+      // user → admin：操作列重新进入可用列集合（追加末位）并渲染
+      useAuthStore().user!.role = 'admin'
+      await nextTick()
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+      expect(w.find('[data-test="dashboard-orders-head-action"]').exists()).toBe(true)
+      expect(cell(row, 'orders', 'action').find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
+      await openSettings(w, 'orders')
+      expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('委托既有行为不回归：状态图标 / 仅挂单 / 聚合数 / 行 title，隐藏重排后双击与 Enter 撤单仍可用', async () => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 42, instrument_id: 'rb2601', status: 'NotTraded', sort_key: '002' }),
+        order({ order_id: 43, instrument_id: 'ag2602', status: 'AllTraded', volume_traded: 10, sort_key: '001' }),
+      ]))
+      const w = await mountDashboard()
+      const initialRows = w.findAll('[data-test="dashboard-order-row"]')
+      expect(initialRows).toHaveLength(2)
+      // sort_key 降序：42 在前（挂单），43 在后（终态）
+      expect(cell(initialRows[0]!, 'orders', 'contract').find('.order-status-icon--pending').exists()).toBe(true)
+      expect(cell(initialRows[1]!, 'orders', 'contract').find('.order-status-icon--filled').exists()).toBe(true)
+      expect(initialRows[0]!.attributes('title')).toBe('双击或按 Enter 撤单')
+      expect(initialRows[0]!.attributes('tabindex')).toBe('0')
+      expect(initialRows[1]!.attributes('title')).toBeUndefined()
+      expect(initialRows[1]!.attributes('tabindex')).toBeUndefined()
+      expect(w.get('[data-test="orders-aggregate"]').text()).toBe('1/2 笔')
+
+      // 仅挂单过滤仍生效：只剩挂单行，聚合数仍是全量口径
+      const pendingOnly = w.get('.dashboard-panel--orders .dashboard-panel__tools input[type="checkbox"]')
+      await pendingOnly.setValue(true)
+      expect(w.findAll('[data-test="dashboard-order-row"]')).toHaveLength(1)
+      expect(w.get('[data-test="orders-aggregate"]').text()).toBe('1/2 笔')
+      await pendingOnly.setValue(false)
+      expect(w.findAll('[data-test="dashboard-order-row"]')).toHaveLength(2)
+
+      // 隐藏「来源」+ 价格上移后：title / 操作入口保持，双击与 Enter 仍打开撤单对话框
+      await openSettings(w, 'orders')
+      await bodyDom().get('[data-test="td-column-visible-source"]').trigger('change')
+      await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+      await nextTick()
+      await closeSettings()
+
+      const pendingRow = w.findAll('[data-test="dashboard-order-row"]')[0]!
+      const terminalRow = w.findAll('[data-test="dashboard-order-row"]')[1]!
+      expect(pendingRow.attributes('title')).toBe('双击或按 Enter 撤单')
+      expect(pendingRow.attributes('tabindex')).toBe('0')
+      expect(cell(pendingRow, 'orders', 'action').find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
+      // 终态行仍无 title / tabindex / 撤单按钮（隐藏重排不改变可撤判定）
+      expect(terminalRow.attributes('title')).toBeUndefined()
+      expect(terminalRow.attributes('tabindex')).toBeUndefined()
+      expect(terminalRow.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+      await pendingRow.trigger('dblclick')
+      await flushPromises()
+      expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+      await bodyDom().get('[data-test="cancel-order-close"]').trigger('click')
+      await nextTick()
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
+
+      const enterRow = w.findAll('[data-test="dashboard-order-row"]')[0]!
+      await enterRow.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+      await bodyDom().get('[data-test="cancel-order-close"]').trigger('click')
+      await nextTick()
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
+      w.unmount()
+    })
+
+    it('资金既有行为不回归：状态列 / 账户展示名 / 离线行保持，data-test 单元格钩子与隐藏列联动', async () => {
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [
+          { account_id: 'acc_a', account_name: '主账户', gateway: 'dztd_ctp', enabled: true },
+          { account_id: 'acc_offline', account_name: '', gateway: 'dztd_ctp', enabled: true },
+        ],
+      })
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+        [
+          account({ account_id: 'acc_a' }),
+          account({ account_id: 'acc_offline', date: '20260807', seq: 11 }),
+        ],
+        { online_accounts: ['acc_a'] },
+      ))
+      applyTdAccountState('acc_a', 'Ready')
+      useProgressStore().applyProgress('acc_a', { min: 0, max: 10, current: 10 })
+      applyTdAccountState('acc_offline', 'Disconnected')
+      const w = await mountDashboard()
+
+      const online = fundRow(w, 'acc_a')
+      expect(cell(online, 'funds', 'account').text()).toBe('主账户')
+      expect(cell(online, 'funds', 'account').attributes('title')).toBe('acc_a')
+      const statusCell = cell(online, 'funds', 'status')
+      expect(statusCell.find('[data-test="fund-status"]').classes()).toContain('ds-status--done')
+      expect(statusCell.find('.ds-status__text').text()).toBe('已登录')
+      expect(online.classes()).not.toContain('dashboard-row--offline')
+      expect(fundRow(w, 'acc_offline').classes()).toContain('dashboard-row--offline')
+      // #1121 资金标题行批量刷新入口仍在（列定制不影响标题行）
+      expect(w.find('[data-test="fund-refresh-all"]').exists()).toBe(true)
+
+      // 隐藏状态列：状态列节点不渲染（行内不再有 fund-status），对话框仍可勾回
+      await openSettings(w, 'funds')
+      await bodyDom().get('[data-test="td-column-visible-status"]').trigger('change')
+      await nextTick()
+      expect(w.find('[data-test="dashboard-funds-head-status"]').exists()).toBe(false)
+      expect(w.find('[data-test="dashboard-funds-cell-status"]').exists()).toBe(false)
+      expect(w.find('[data-test="fund-status"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="td-column-row-status"]').exists()).toBe(true)
+      await bodyDom().get('[data-test="td-column-visible-status"]').trigger('change')
+      await nextTick()
+      expect(cell(fundRow(w, 'acc_a'), 'funds', 'status').find('[data-test="fund-status"]').exists()).toBe(true)
+      await closeSettings()
+      w.unmount()
+    })
+
+    it('持仓表未接入列定制：无列设置入口 / 无 resize 钩子 / 表头仍为 6（admin）与 5（非 admin）', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
+      const w = await mountDashboard()
+
+      // 全页只有委托 / 资金两表有「列」入口
+      const settingsButtons = w.findAll('[data-test$="open-column-settings"]')
+      expect(settingsButtons.map(button => button.attributes('data-test')).sort()).toEqual([
+        'dashboard-funds-open-column-settings',
+        'dashboard-orders-open-column-settings',
+      ])
+      for (const panel of ['position', 'market', 'strategy', 'messages']) {
+        const el = w.get(`.dashboard-panel--${panel}`)
+        expect(el.find('[data-test$="open-column-settings"]').exists()).toBe(false)
+        expect(el.find('.dashboard-panel__resizer').exists()).toBe(false)
+      }
+
+      const positionPanel = w.get('.dashboard-panel--position')
+      expect(positionPanel.findAll('thead th')).toHaveLength(6)
+      expect(positionPanel.findAll('thead th.dashboard-panel__th')).toHaveLength(0)
+      expect(positionPanel.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
+      expect(positionPanel.findAll('th.dashboard-panel__op-col')).toHaveLength(1)
+      w.unmount()
+
+      // 非 admin：持仓表头 5 列、无操作列；仍无列设置入口 / 手柄
+      useAuthStore().user!.role = 'user'
+      const w2 = await mountDashboard()
+      const positionPanel2 = w2.get('.dashboard-panel--position')
+      expect(positionPanel2.findAll('thead th')).toHaveLength(5)
+      expect(positionPanel2.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
+      expect(w2.findAll('[data-test$="open-column-settings"]')).toHaveLength(2)
+      w2.unmount()
+    })
   })
 
   it('无行情源时展示在线/总数 0/0', async () => {

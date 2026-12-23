@@ -1,6 +1,8 @@
 <script setup lang="ts">
 /**
- * 列设置对话框（#854）：委托表端到端打通的「列」入口面板，其余三张表由 #858 复用同一组件。
+ * 列设置对话框（#854）：委托表端到端打通的「列」入口面板；交易数据页其余表（#858 / #935）与
+ * 仪表盘委托 / 资金两表（#1122，页面标识 `dashboard:orders` / `dashboard:funds`）复用同一组件，
+ * 只换列数组与引导文案，不复制第二套实现。
  *
  * ## 为什么是对话框而不是浮层
  *
@@ -35,9 +37,15 @@ const props = withDefaults(defineProps<{
   narrowHiddenKeys?: readonly string[]
   /** 当前是否有列宽覆盖（决定「重置列宽」是否可点） */
   hasWidthOverrides?: boolean
+  /**
+   * 面板顶部引导文案。缺省 = 交易数据页口径（含「导出始终包含全部列」）。
+   * 仪表盘两表没有导出（#1122），传入不含导出承诺的文案，避免面板撒谎。
+   */
+  intro?: string
 }>(), {
   narrowHiddenKeys: () => [],
   hasWidthOverrides: false,
+  intro: '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效，导出始终包含全部列。',
 })
 
 const emit = defineEmits<{
@@ -63,9 +71,7 @@ function isNarrowHidden(key: string): boolean {
 
 <template>
   <Modal :open="open" title="列设置" @close="emit('close')">
-    <p class="td-columns__intro">
-      勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效，导出始终包含全部列。
-    </p>
+    <p class="td-columns__intro">{{ intro }}</p>
     <ul class="td-columns__list" data-test="td-column-settings-list">
       <li
         v-for="(column, index) in columns"
