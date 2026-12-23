@@ -351,6 +351,13 @@
   .dashboard-panel--orders .dashboard-panel__op-col {
     display: table-cell;
   }
+  /* #1122：委托表把「操作」列排到首位且触摸主指针下它实际显示为首列时，由操作列承担首列
+     吸附；紧随其后的备选冻结列（DashboardView 同时标了 frozen）解除吸附，避免两列叠在 left:0 */
+  .dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen,
+  .dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen {
+    position: static;
+    z-index: auto;
+  }
 }
 
 /* 委托行可聚焦（键盘 Enter 撤单，与「交易数据」页委托 tab 同一语义）：
@@ -913,4 +920,35 @@
    任一账户 pending 时标题按钮图标旋转（复用 ds-btn-spin 关键帧）。行内刷新入口已删除。 */
 .dashboard-fund-refresh-all[data-pending='true'] .icon {
   animation: ds-btn-spin 0.8s linear infinite;
+}
+
+/* ===== 仪表盘列定制（#1122；契约 rest §4「列定制」/ DESIGN「Dashboard column customization」）=====
+   委托 / 资金两表接入列状态机制：表头带 `dashboard-panel__th`（列宽手柄定位锚点）与
+   `dashboard-panel__resizer`（列宽拖拽 / 键盘微调手柄，形态同交易数据页）。持仓表不接入列定制；
+   本段不写任何持仓面板 / 持仓表的 resize 规则。非冻结表头用 relative 作绝对定位锚点；冻结首列
+   自身是 sticky（已形成定位包含块），不得被 relative 覆盖（否则首列不再吸左，压掉 #1121 规则）。 */
+.dashboard-panel .ds-table thead th.dashboard-panel__th {
+  position: relative;
+}
+/* 冻结首列（sticky）已形成定位包含块：重声明 sticky 压回上面的 relative（特异性更高） */
+.dashboard-panel .ds-table thead th.dashboard-panel__th.frozen {
+  position: sticky;
+}
+.dashboard-panel .dashboard-panel__resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  border-right: 1px solid transparent;
+}
+.dashboard-panel .dashboard-panel__resizer:hover,
+.dashboard-panel .dashboard-panel__resizer:focus-visible {
+  border-right-color: var(--border-neutral-l3);
+  background: var(--bg-overlay-l1);
+}
+/* 列设置入口（#1122）：面板头工具条里的紧凑按钮不可被长标题挤扁 */
+.dashboard-panel__column-settings {
+  flex-shrink: 0;
 }

@@ -477,7 +477,7 @@ Dense by default: 15px cells, 13px headers in ink-tertiary (uppercase outside th
 
 #### Dashboard positions table width
 
-Only the dashboard positions table changes (the 委托 and 资金 tables keep their current sizing). Column widths follow the headers and cell values instead of stretching to the panel: the old `min-width: 100%` fill is removed. When the table is narrower than its panel the remaining space stays blank on the right — no filler spacer column is added. When it is wider, the table scrolls horizontally inside the panel with the first column kept sticky. There is no column-width drag, and the positions table does not join column customization.
+Only the dashboard positions table changes its sizing in this rule (the 委托 and 资金 tables keep their current stretch sizing; their per-cell column widths come from column customization, see Dashboard column customization). Column widths follow the headers and cell values instead of stretching to the panel: the old `min-width: 100%` fill is removed. When the table is narrower than its panel the remaining space stays blank on the right — no filler spacer column is added. When it is wider, the table scrolls horizontally inside the panel with the first column kept sticky. There is no column-width drag, and the positions table does not join column customization.
 
 #### Dashboard column customization
 

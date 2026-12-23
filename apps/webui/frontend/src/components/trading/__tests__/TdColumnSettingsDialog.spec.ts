@@ -54,6 +54,22 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
     wrapper.unmount()
   })
 
+  it('默认引导文案保留交易数据页口径（含「导出始终包含全部列」）', () => {
+    const wrapper = mountDialog()
+    expect(bodyDom().get('.td-columns__intro').text())
+      .toBe('勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效，导出始终包含全部列。')
+    wrapper.unmount()
+  })
+
+  it('自定义 intro 生效（#1122 仪表盘两表没有导出，替换掉导出承诺）', () => {
+    const intro = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
+    const wrapper = mountDialog({ intro })
+    const rendered = bodyDom().get('.td-columns__intro').text()
+    expect(rendered).toBe(intro)
+    expect(rendered).not.toContain('导出')
+    wrapper.unmount()
+  })
+
   it('复选框勾选态 = 用户偏好可见集；切换只发事件（不自行改状态）', async () => {
     const wrapper = mountDialog({ visibleKeys: ['date', 'price'] })
     const dateBox = bodyDom().get('[data-test="td-column-visible-date"]')

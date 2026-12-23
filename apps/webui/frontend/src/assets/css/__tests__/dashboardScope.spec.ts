@@ -354,17 +354,26 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
       .toContain('padding: var(--spacer-0)')
   })
 
-  it('不提供表列宽拖拽（无 resize 句柄；表格规则不带 resize / col-resize 声明）', () => {
+  it('持仓表未接入列宽拖拽：resize / col-resize 仅属仪表盘通用列宽手柄（#1122），不落在持仓表', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    // 预置的 `.v-splitter-main, .h-splitter` 仅用于面板分隔条拖拽（cursor: col-resize），
-    // 不属表列宽拖拽；这里断言任何表格 / 表头规则都没有 resize / col-resize 声明。
+    // #1122：委托 / 资金表接入列定制后，`.dashboard-panel .dashboard-panel__resizer` 是列宽拖拽
+    // 句柄（cursor: col-resize）；#1121 的「持仓表不提供拖拽」仍成立——持仓面板与 `--content`
+    // 表不得出现 resize 句柄选择器 / 声明，通用句柄之外的表格规则也不得出现 resize 声明。
+    // 预置的 `.v-splitter-main, .h-splitter` 仅用于面板分隔条拖拽，不属表列宽拖拽。
+    const resizerSelector = /^\.dashboard-panel \.dashboard-panel__resizer(?::hover|:focus-visible)?$/
+    const unexpectedResizeSelectors: string[] = []
+    const positionResizeSelectors: string[] = []
     const tableResizeDecls: string[] = []
-    const resizeSelectors: string[] = []
     root.walkRules((rule) => {
-      for (const selector of rule.selectors) {
-        if (/resize/i.test(selector)) resizeSelectors.push(selector.trim())
+      const selectors = rule.selectors.map(selector => selector.trim())
+      for (const selector of selectors) {
+        if (!/resize/i.test(selector)) continue
+        if (!resizerSelector.test(selector)) unexpectedResizeSelectors.push(selector)
+        if (/dashboard-panel--position|dashboard-panel__table--content/.test(selector)) {
+          positionResizeSelectors.push(selector)
+        }
       }
-      const touchesTable = rule.selectors.some(selector => (
+      const touchesTable = selectors.some(selector => (
         /\.ds-table|dashboard-panel__table|(^|[\s>])thead([\s>]|$)|(^|[\s>])th([\s.:]|$)/.test(selector)
       ))
       if (!touchesTable) return
@@ -374,7 +383,9 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
         }
       })
     })
-    expect(resizeSelectors, `dashboard.css 出现列宽拖拽句柄选择器：\n${resizeSelectors.join('\n')}`)
+    expect(unexpectedResizeSelectors, `dashboard.css 出现非仪表盘通用列宽手柄的 resize 选择器：\n${unexpectedResizeSelectors.join('\n')}`)
+      .toEqual([])
+    expect(positionResizeSelectors, `持仓表出现列宽拖拽句柄：\n${positionResizeSelectors.join('\n')}`)
       .toEqual([])
     expect(tableResizeDecls, `表格规则出现列宽拖拽声明：\n${tableResizeDecls.join('\n')}`).toEqual([])
   })
@@ -383,6 +394,117 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
     const rule = styleRuleBody(".dashboard-fund-refresh-all[data-pending='true'] .icon")
     expect(rule).toContain('animation: ds-btn-spin')
     expect(SOURCE).not.toContain('.dashboard-fund-refresh[')
+  })
+})
+
+// #1122：仪表盘委托 / 资金表列定制（父 spec #1117）。仪表盘两表改为数据驱动 + 可选列宽
+// 微调后，表头单元格需要定位锚点（position: relative），列宽手柄样式收进 `.dashboard-panel`
+// 作用域（与交易数据页 `.td-order__resizer` 同构）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
+describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () => {
+  /** 按选择器找规则（处理逗号分隔的多选择器规则）并合并声明 */
+  function declarationsBySelector(selector: string): Map<string, string> {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const decls = new Map<string, string>()
+    let matched = 0
+    root.walkRules((rule) => {
+      if (!rule.selectors.some(item => item.trim() === selector)) return
+      matched += 1
+      rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
+    })
+    expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
+    return decls
+  }
+
+  it('表头单元格是列宽手柄的定位锚点：th.dashboard-panel__th position: relative；冻结首列仍 sticky + left: 0', () => {
+    // 契约选择器：表头锚点 position: relative（冻结首列需保持 sticky 定位包含块）
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th').get('position'))
+      .toBe('relative')
+    const frozen = declarationsBySelector('.dashboard-panel .ds-table th.frozen')
+    expect(frozen.get('position')).toBe('sticky')
+    expect(frozen.get('left')).toBe('0')
+    // 冻结表头带 dashboard-panel__th 时不得被锚点 relative 覆盖（否则首列不再吸左）
+    const frozenAnchor = declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th.frozen')
+    expect(frozenAnchor.get('position')).toBe('sticky')
+  })
+
+  it('列宽手柄绝对定位贴右边界：6px 热区 + col-resize 光标 + 透明右描边', () => {
+    const decls = declarationsBySelector('.dashboard-panel .dashboard-panel__resizer')
+    expect(decls.get('position')).toBe('absolute')
+    expect(decls.get('top')).toBe('0')
+    expect(decls.get('right')).toBe('0')
+    expect(decls.get('bottom')).toBe('0')
+    expect(decls.get('width')).toBe('6px')
+    expect(decls.get('cursor')).toBe('col-resize')
+    expect(decls.get('border-right')).toBe('1px solid transparent')
+  })
+
+  it('hover / focus-visible 给出可见反馈（变色）', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const selectors = [
+      '.dashboard-panel .dashboard-panel__resizer:hover',
+      '.dashboard-panel .dashboard-panel__resizer:focus-visible',
+    ]
+    const declarations = new Map(selectors.map(selector => [selector, [] as string[]]))
+    root.walkRules((rule) => {
+      for (const selector of rule.selectors.map(item => item.trim())) {
+        if (!declarations.has(selector)) continue
+        rule.walkDecls((decl) => {
+          declarations.get(selector)!.push(`${decl.prop}: ${decl.value.trim()}`)
+        })
+      }
+    })
+    const colorChange = /^(background|background-color|border-right-color|color|box-shadow|opacity)$/
+    for (const selector of selectors) {
+      const decls = declarations.get(selector)!
+      expect(decls.length, `dashboard.css 缺少 ${selector} 的样式声明`).toBeGreaterThan(0)
+      expect(
+        decls.some(decl => colorChange.test(decl.split(':')[0]!.trim())),
+        `${selector} 必须给出可见反馈（变色 / 描边 / 透明度），实际：${decls.join('; ')}`,
+      ).toBe(true)
+    }
+  })
+
+  it('列宽手柄 / 表头锚点规则收进 dashboard 作用域、0 处 !important，既有作用域谓词仍全绿', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const selectors: string[] = []
+    const unscoped: string[] = []
+    let important = 0
+    root.walkRules((rule) => {
+      if (!/dashboard-panel__resizer|dashboard-panel__th/.test(rule.selector)) return
+      for (const selector of rule.selectors) {
+        const trimmed = selector.trim()
+        selectors.push(trimmed)
+        if (!DASHBOARD_SCOPE.test(trimmed)) unscoped.push(trimmed)
+      }
+      rule.walkDecls((decl) => {
+        if (decl.important) important += 1
+      })
+    })
+    expect(selectors.length).toBeGreaterThan(0)
+    expect(unscoped, `列宽手柄 / 表头规则未带 dashboard 作用域：\n${unscoped.join('\n')}`).toEqual([])
+    expect(important, '列宽手柄 / 表头规则出现 !important').toBe(0)
+    expect(unscopedComponentSelectors(root)).toEqual([])
+    expect(importantDeclarations(root)).toEqual([])
+  })
+
+  it('操作列排首位 + 触摸主指针：仅 pointer: coarse 内解除备选冻结列吸附（由操作列承担吸左）', () => {
+    const block = mediaBlock('(pointer: coarse)')
+    const coarseRoot = postcss.parse(`@media (pointer: coarse) {${block}}`)
+    const unstickSelectors: string[] = []
+    coarseRoot.walkRules((rule) => {
+      let positionStatic = false
+      rule.walkDecls('position', (decl) => {
+        if (decl.value.trim() === 'static') positionStatic = true
+      })
+      if (!positionStatic) return
+      unstickSelectors.push(...rule.selectors.map(selector => selector.trim()))
+    })
+    expect(unstickSelectors).toEqual(expect.arrayContaining([
+      '.dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen',
+      '.dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen',
+    ]))
+    // 该解除只在 pointer: coarse 媒体块内；其它媒体块不碰操作列（既有守卫仍绿）
+    expect(opColInNonCoarseMediaSelectors(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))).toEqual([])
   })
 })
 
