@@ -24,7 +24,8 @@ import type { TdDegradedReason, TdRecentPayload, TdTradingAccountRow } from '@/t
  *   §5 第 13 条：不用假数据冒充）。
  * - 资金行集合已经就是仪表盘账户范围的账户集合，信封 `online_accounts` 是独立的 Ready
  *   集合（仅作离线判据的**兜底**——状态镜像未到达时回落；判据函数在 `composables/
- *   tdAccountSession`，刷新守卫与视图 `canRefreshFunds` 同源，#792/#801），不存在列表工厂
+ *   tdAccountSession`，刷新守卫与视图 `isAccountReady` / `fundRefreshableAccounts`
+ *   同源，#792/#801），不存在列表工厂
  *   那种「在线集合 vs 已返回账户全集」的筛选推导。
  *
  * 因此本文件是资金**更小的一份** store：REST 基线（单请求）+ WS 单行绝对态覆盖（同键
@@ -165,8 +166,9 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
    * 手动刷新单账户资金（契约 rest §2.9.11 / webui-ws §5 第 15 条）。
    *
    * - 离线（非 Ready）账户不得发起（REST 会 409）；返回值 false 表示未发起或失败。
-   *   可刷新判据与视图 `canRefreshFunds` **同源**：唯一判据函数 `isTdAccountReady`
+   *   可刷新判据与视图 `fundRefreshableAccounts` **同源**：唯一判据函数 `isTdAccountReady`
    *   （状态镜像优先、信封 `online_accounts` 只兜底，#792/#801），本处不另写一份。
+   *   #1121：仪表盘标题行「刷新全部在线账户」对在线账户逐个调用本函数（不调 `refresh_all`）。
    * - 成功只代表已写入事件通道：保持 pending，等**同账户新 seq** 清除（失败清 pending + 错误提示）。
    * - 3s 超时兜底提示「刷新超时，稍后自动更新」（与契约文案一致）。
    */

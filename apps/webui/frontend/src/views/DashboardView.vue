@@ -263,8 +263,8 @@ const fundSettlementUnconfirmedById = computed<Set<string>>(() => {
 })
 
 /**
- * 账户当前是否在线（Ready）——离线行弱化与资金刷新可点性的**唯一**判据（#792 / ADR 0079
- * Amend）。状态镜像优先（登出 / 断线经 WS 状态帧立即反映），缺失时回落各 store 的 REST
+ * 账户当前是否在线（Ready）——离线行弱化与资金标题行批量刷新可刷新账户的**唯一**判据
+ * （#792 / ADR 0079 Amend）。状态镜像优先（登出 / 断线经 WS 状态帧立即反映），缺失时回落各 store 的 REST
  * 信封 `online_accounts`（首屏 / 快照未到的降级路径）；推导在
  * `composables/tdAccountSession.isTdAccountReady`，视图不另写一份。
  */
@@ -273,8 +273,8 @@ function isAccountReady(accountId: string, envelopeOnlineAccounts: readonly stri
 }
 
 /**
- * 资金行 + 登录态 + 在线判据：模板一处取全（`cells[1]` = StatusIndicator；刷新按钮可点性
- * 与离线行弱化都读 `ready`）。`settlementUnconfirmed` 是本会话「结算单未确认」降级标记
+ * 资金行 + 登录态 + 在线判据：模板一处取全（`cells[1]` = StatusIndicator；标题行批量刷新
+ * 的可刷新账户判据与离线行弱化都读 `ready`）。`settlementUnconfirmed` 是本会话「结算单未确认」降级标记
  * （#790，契约 td-status §2.1/§2.4），与失败徽章独立——别把两者混成同一格结论。
  */
 const fundRowsView = computed(() => fundsStore.rows.map(row => ({
@@ -393,17 +393,37 @@ const positionUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('p
 const fundUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('fund'))
 
 /**
- * 该账户资金行是否可手动刷新（契约 webui-ws §5 第 15 条：离线行不得发起）。
- * #792：判据与离线行弱化同源（状态镜像优先、信封兜底），不能只看 REST 信封——否则刚登出
- * 的账户在下一帧基线到达前仍可点刷新，而 REST 会 409。
+ * 资金标题行批量刷新（#1121；契约 rest §2.9.11 / 契约 webui-ws §5 第 15 条）。
+ *
+ * 标题行「刷新全部在线账户」只对仪表盘账户范围内在线（Ready）的账户逐个调用**单账户**
+ * 刷新端点 `POST /api/td/trading_accounts/{account_id}/refresh`——**不调用 `refresh_all`**
+ * （批量端点只属于交易数据页资金 tab，且仅当前交易日可用）。离线账户跳过；每账户 pending
+ * 与 3 秒超时沿用 `tdTradingAccounts` store 的既有语义（同账户新 seq / 3s 超时 / 失败清除）。
+ * 任一账户 pending（含刷新后转离线的账户，直到同账户新 seq / 3s 超时 / 失败清除）时标题
+ * 按钮显示等待态并防重复触发。
  */
-function canRefreshFunds(accountId: string): boolean {
-  return isAccountReady(accountId, fundsStore.onlineAccounts)
-}
+const fundRefreshableAccounts = computed<string[]>(() => (
+  fundRowsView.value.filter(row => row.ready).map(row => row.account_id)
+))
 
-/** 点击行内刷新：fire-and-forget；pending 由 store 管理（同账户新 seq / 3s 超时清除） */
-async function onRefreshFunds(accountId: string): Promise<void> {
-  await fundsStore.refreshAccount(accountId)
+/** 任一账户刷新在途：标题按钮等待态与防重复触发的唯一判据 */
+const fundRefreshPending = computed<boolean>(() => (
+  Object.values(fundsStore.refreshPending).some(Boolean)
+))
+
+/** 标题按钮 title：pending 等待态 / 无可刷新账户 / 可刷新 */
+const fundRefreshAllTitle = computed<string>(() => (
+  fundRefreshPending.value
+    ? '刷新中…'
+    : (fundRefreshableAccounts.value.length === 0 ? '没有在线的可刷新账户' : '刷新全部在线账户资金')
+))
+
+/** 标题行批量刷新：逐账户 fire-and-forget；pending 由 store 管理（同账户新 seq / 3s 超时） */
+function onRefreshAllFunds(): void {
+  if (fundRefreshPending.value || fundRefreshableAccounts.value.length === 0) return
+  for (const accountId of fundRefreshableAccounts.value) {
+    void fundsStore.refreshAccount(accountId)
+  }
 }
 
 // === 委托面板：真实数据（#523；契约 rest §2.9.3 / webui-ws §2.5）===
@@ -906,7 +926,9 @@ onUnmounted(() => {
           </div>
           <div v-if="positionsStore.error" class="dashboard-pos-error" role="alert">{{ positionsStore.error }}</div>
           <div class="auto-scroll">
-            <table class="ds-table ds-table--dense dashboard-panel__table">
+            <!-- #1121：持仓表按内容定宽（`--content` 取消 min-width:100% 撑满；窄表右侧留空，
+                 宽表在 .auto-scroll 内横滚且首列 sticky 保持；资金 / 委托表尺寸行为不变）。 -->
+            <table class="ds-table ds-table--dense dashboard-panel__table dashboard-panel__table--content">
               <thead class="dashboard-panel__thead">
                 <tr>
                   <th class="frozen frozen-last">合约代码</th>
@@ -996,7 +1018,24 @@ onUnmounted(() => {
               <span class="dashboard-panel__title">
                 <span class="dashboard-panel__title-text">资金</span>
               </span>
-              <span data-test="fund-aggregate" class="dashboard-panel__aggregate" title="在线账户/全部账户">{{ fundAggregate }}</span>
+              <div class="dashboard-panel__tools">
+                <span data-test="fund-aggregate" class="dashboard-panel__aggregate" title="在线账户/全部账户">{{ fundAggregate }}</span>
+                <!-- 资金标题行批量刷新（#1121；契约 rest §2.9.11 / 契约 webui-ws §5 第 15 条）：
+                     对在线（Ready）账户逐个调单账户刷新端点（不调 refresh_all）；离线跳过，
+                     任一账户 pending 时禁用并显示等待态（data-pending 驱动图标旋转）。 -->
+                <button
+                  class="ds-btn ds-btn--ghost ds-btn--sm dashboard-fund-refresh-all"
+                  type="button"
+                  data-test="fund-refresh-all"
+                  :data-pending="fundRefreshPending ? 'true' : undefined"
+                  :disabled="fundRefreshableAccounts.length === 0 || fundRefreshPending"
+                  :title="fundRefreshAllTitle"
+                  @click="onRefreshAllFunds"
+                >
+                  <Icon name="Refresh" :size="14" />
+                  刷新全部在线账户
+                </button>
+              </div>
             </div>
             <!-- 降级提示条（契约 webui-ws §5 第 13 条：统一提示 + 自动退避重试，不用 0 冒充数据） -->
             <div
@@ -1033,7 +1072,6 @@ onUnmounted(() => {
                     <th>手续费</th>
                     <th>可取</th>
                     <th>出入金</th>
-                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1080,27 +1118,15 @@ onUnmounted(() => {
                     <td class="cell-num">{{ formatTdMoney(row.commission) }}</td>
                     <td class="cell-num">{{ formatTdMoney(row.withdraw_quota) }}</td>
                     <td class="cell-num">{{ formatDepositWithdraw(row.deposit, row.withdraw) }}</td>
-                    <td class="cell-center">
-                      <button
-                        class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm dashboard-fund-refresh"
-                        type="button"
-                        data-test="fund-refresh"
-                        :data-pending="fundsStore.refreshPending[row.account_id] ? 'true' : undefined"
-                        :disabled="!canRefreshFunds(row.account_id) || fundsStore.refreshPending[row.account_id]"
-                        :title="!canRefreshFunds(row.account_id) ? '账户未在线，不可刷新' : (fundsStore.refreshPending[row.account_id] ? '刷新中…' : '刷新该账户资金')"
-                        @click="onRefreshFunds(row.account_id)"
-                      >
-                        <Icon name="Refresh" :size="14" />
-                      </button>
-                    </td>
                   </tr>
                   <!-- 空态：状态互斥（#358）——降级 / 加载中 / 加载失败 / 资金未知 / 暂无资金数据。
                        原先分两条规则（`!loading` 一条 + 兜底一条），语义正确但文案来源两处；
                        统一由 tdPanelState 给出，与持仓面板同一判定逻辑（契约 webui-ws §5 第 13 条）。
-                       #792 删除了「数据日期」列（colspan 11 → 10），且本面板不再进入
-                       「无在线账户」态（离线账户有快照就照常显示行）。 -->
+                       #792 删除了「数据日期」列（colspan 11 → 10）；#1121 删除「操作」列与
+                       逐行刷新入口（colspan 10 → 9，刷新入口移到标题行「刷新全部在线账户」），
+                       且本面板不再进入「无在线账户」态（离线账户有快照就照常显示行）。 -->
                   <tr v-if="fundsStore.rows.length === 0">
-                    <td colspan="10" class="dashboard-fund-empty" data-test="fund-empty">{{ fundEmptyText }}</td>
+                    <td colspan="9" class="dashboard-fund-empty" data-test="fund-empty">{{ fundEmptyText }}</td>
                   </tr>
                 </tbody>
               </table>

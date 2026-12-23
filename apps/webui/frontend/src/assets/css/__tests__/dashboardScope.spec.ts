@@ -298,6 +298,88 @@ describe('#1076 仪表盘禁选与行操作矩阵（CSS 规则文本）', () => 
   })
 })
 
+// #1121：持仓表按内容定宽 + 资金标题行批量刷新（父 spec #1117；DESIGN.md「Dashboard positions
+// table width」「Dashboard funds header refresh」）。jsdom 无布局引擎，规则形态只能对
+// dashboard.css 做规则体 / 声明断言；模板 class 与交互行为在 DashboardView.spec.ts。
+describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规则文本）', () => {
+  /** 按选择器找规则（处理逗号分隔的多选择器规则，如冻结首列）并合并声明 */
+  function declarationsBySelector(selector: string): Map<string, string> {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const decls = new Map<string, string>()
+    let matched = 0
+    root.walkRules((rule) => {
+      if (!rule.selectors.some(item => item.trim() === selector)) return
+      matched += 1
+      rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
+    })
+    expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
+    return decls
+  }
+
+  it('持仓表修饰类取消撑满（min-width: 0）；资金 / 委托表尺寸规则保持不变', () => {
+    const content = styleRuleBody('.dashboard-panel__table--content')
+    expect(content).toContain('min-width: 0')
+    expect(content).not.toContain('min-width: 100%')
+
+    // 资金表基础规则仍为 min-width: 100%（不改动）
+    const base = styleRuleBody('.dashboard-panel__table')
+    expect(base).toContain('min-width: 100%')
+    expect(base).toContain('width: max-content')
+    // 委托表仍为 width: 100% 均分，且不带 --content
+    const stretch = styleRuleBody('.dashboard-panel__table--stretch')
+    expect(stretch).toContain('width: 100%')
+    expect(stretch).not.toContain('min-width: 0')
+  })
+
+  it('首列冻结仍在：th / td.frozen position: sticky + left: 0，表头 z-index 规则仍在', () => {
+    const th = declarationsBySelector('.dashboard-panel .ds-table th.frozen')
+    expect(th.get('position')).toBe('sticky')
+    expect(th.get('left')).toBe('0')
+    const td = declarationsBySelector('.dashboard-panel .ds-table td.frozen')
+    expect(td.get('position')).toBe('sticky')
+    expect(td.get('left')).toBe('0')
+    const theadFrozen = declarationsBySelector('.dashboard-panel .ds-table thead th.frozen')
+    expect(theadFrozen.get('z-index')).toBe('3')
+  })
+
+  it('横滚容器保持：.auto-scroll overflow: auto，持仓面板 auto-scroll 规则仍在', () => {
+    expect(styleRuleBody('.auto-scroll')).toContain('overflow: auto')
+    expect(styleRuleBody('.dashboard-panel--position .auto-scroll'))
+      .toContain('padding: var(--spacer-0)')
+  })
+
+  it('不提供表列宽拖拽（无 resize 句柄；表格规则不带 resize / col-resize 声明）', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    // 预置的 `.v-splitter-main, .h-splitter` 仅用于面板分隔条拖拽（cursor: col-resize），
+    // 不属表列宽拖拽；这里断言任何表格 / 表头规则都没有 resize / col-resize 声明。
+    const tableResizeDecls: string[] = []
+    const resizeSelectors: string[] = []
+    root.walkRules((rule) => {
+      for (const selector of rule.selectors) {
+        if (/resize/i.test(selector)) resizeSelectors.push(selector.trim())
+      }
+      const touchesTable = rule.selectors.some(selector => (
+        /\.ds-table|dashboard-panel__table|(^|[\s>])thead([\s>]|$)|(^|[\s>])th([\s.:]|$)/.test(selector)
+      ))
+      if (!touchesTable) return
+      rule.walkDecls((decl) => {
+        if (decl.prop === 'resize' || /col-resize|row-resize|resize/i.test(decl.value)) {
+          tableResizeDecls.push(`${rule.selector} { ${decl.prop}: ${decl.value} }`)
+        }
+      })
+    })
+    expect(resizeSelectors, `dashboard.css 出现列宽拖拽句柄选择器：\n${resizeSelectors.join('\n')}`)
+      .toEqual([])
+    expect(tableResizeDecls, `表格规则出现列宽拖拽声明：\n${tableResizeDecls.join('\n')}`).toEqual([])
+  })
+
+  it('资金标题行批量刷新：pending 旋转挂在标题按钮，旧行内刷新 .dashboard-fund-refresh[ 规则已移除', () => {
+    const rule = styleRuleBody(".dashboard-fund-refresh-all[data-pending='true'] .icon")
+    expect(rule).toContain('animation: ds-btn-spin')
+    expect(SOURCE).not.toContain('.dashboard-fund-refresh[')
+  })
+})
+
 describe('作用域谓词的反向自证（防止恒绿）', () => {
   it('违规样例被判红', () => {
     const root = postcss.parse(`
