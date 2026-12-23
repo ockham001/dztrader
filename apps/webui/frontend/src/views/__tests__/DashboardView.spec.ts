@@ -52,6 +52,8 @@ vi.mock('@/api/td', () => ({
     getPositions: vi.fn(),
     getTradingAccounts: vi.fn(),
     refreshTradingAccount: vi.fn(),
+    // 契约 rest §2.9.11：批量端点只属交易数据页；仪表盘标题行批量刷新只调单账户端点
+    refreshAllTradingAccounts: vi.fn(),
     // #523：仪表盘委托面板接真实委托（与「交易数据」页同一个 store）
     getOrders: vi.fn(),
     // 仪表盘挂载时重拉账户注册表（展示名来源之一，ADR 0056 决策 9）
@@ -283,6 +285,19 @@ function applyTdAccountState(accountId: string, state: TdState): void {
     last_error: null,
     ext: {},
   })
+}
+
+/** 切换当前登录角色（auth store 是唯一判定源，模块级共用避免多份逐字副本） */
+function setRole(role: 'admin' | 'user'): void {
+  useAuthStore().user = {
+    id: 1,
+    username: role,
+    display_name: role,
+    email: `${role}@x.com`,
+    role,
+    status: 'online',
+    created_at: '2026-08-01',
+  }
 }
 
 describe('DashboardView', () => {
@@ -1716,18 +1731,6 @@ describe('DashboardView', () => {
   // dashboardScope.spec.ts）；资金面板标题行「刷新全部在线账户」逐个调用单账户刷新端点
   // （契约 rest §2.9.11 / 契约 webui-ws §5 第 15 条），离线账户跳过、每账户 pending 沿用 store。
   describe('#1121 持仓表按内容定宽与资金标题行批量刷新', () => {
-    function setRole(role: 'admin' | 'user'): void {
-      useAuthStore().user = {
-        id: 1,
-        username: role,
-        display_name: role,
-        email: `${role}@x.com`,
-        role,
-        status: 'online',
-        created_at: '2026-08-01',
-      }
-    }
-
     /** 两在线 + 一离线：acc_a / acc_b Ready，acc_offline 断开（状态帧优先于信封） */
     function seedBatchAccounts(): void {
       vi.mocked(tdApi.listAccounts).mockResolvedValue({
@@ -1767,6 +1770,7 @@ describe('DashboardView', () => {
       expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_a')
       expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_b')
       expect(tdApi.refreshTradingAccount).not.toHaveBeenCalledWith('acc_offline')
+      expect(tdApi.refreshAllTradingAccounts).not.toHaveBeenCalled()
       const store = useTdTradingAccountsStore()
       expect(store.refreshPending.acc_a).toBe(true)
       expect(store.refreshPending.acc_b).toBe(true)
@@ -1923,18 +1927,6 @@ describe('DashboardView', () => {
   // `OrderTicketPanel.spec.ts` 覆盖，这里断言的是「入口把正确的草稿交给下单板」。
 
   describe('持仓行 → 下单板（#554）', () => {
-    function setRole(role: 'admin' | 'user'): void {
-      useAuthStore().user = {
-        id: 1,
-        username: role,
-        display_name: role,
-        email: `${role}@x.com`,
-        role,
-        status: 'online',
-        created_at: '2026-08-01',
-      }
-    }
-
     /** 期望的平仓预填草稿（与纯函数同口径，便于逐字段核对交接结果） */
     function prefillOf(
       instrumentId: string,
@@ -2028,18 +2020,6 @@ describe('DashboardView', () => {
   // `.dashboard-panel` 与各自修饰类；消息面板是唯一例外。行操作矩阵的显隐由 CSS 媒体查询
   // 承担（dashboardScope.spec.ts 断言规则文本），这里断言模板侧的钩子与既有路径不被改动。
   describe('#1076 仪表盘禁选与行操作矩阵', () => {
-    function setRole(role: 'admin' | 'user'): void {
-      useAuthStore().user = {
-        id: 1,
-        username: role,
-        display_name: role,
-        email: `${role}@x.com`,
-        role,
-        status: 'online',
-        created_at: '2026-08-01',
-      }
-    }
-
     it('六个面板根都带 .dashboard-panel 与各自修饰类（绑定禁选作用域）', async () => {
       const w = await mountDashboard()
       expect(w.findAll('.dashboard-panel')).toHaveLength(6)

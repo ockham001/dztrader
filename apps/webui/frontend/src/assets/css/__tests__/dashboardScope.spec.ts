@@ -316,10 +316,16 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
     return decls
   }
 
-  it('持仓表修饰类取消撑满（min-width: 0）；资金 / 委托表尺寸规则保持不变', () => {
-    const content = styleRuleBody('.dashboard-panel__table--content')
+  it('持仓表修饰类以更高特异性取消撑满（min-width: 0 + width: max-content）；资金 / 委托表尺寸规则保持不变', () => {
+    // 必须压过 `.dashboard-panel .ds-table { width: 100% }`（0,2,0）与 `.ds-table` 的
+    // min-width: 720px —— 通配的 (0,2,0) 规则会压过单类 `--table`，只写 min-width:0 时
+    // 表仍被 width:100% 撑满（#1121 第 1 轮 Standards finding 1）。故断言生效选择器同时
+    // 重声明 width: max-content 与 min-width: 0，并确认它压过的级联源仍在。
+    const content = styleRuleBody('.dashboard-panel .ds-table.dashboard-panel__table--content')
     expect(content).toContain('min-width: 0')
+    expect(content).toContain('width: max-content')
     expect(content).not.toContain('min-width: 100%')
+    expect(styleRuleBody('.dashboard-panel .ds-table')).toContain('width: 100%')
 
     // 资金表基础规则仍为 min-width: 100%（不改动）
     const base = styleRuleBody('.dashboard-panel__table')

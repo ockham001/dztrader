@@ -340,7 +340,7 @@
 /* ===== 行操作列指针矩阵（#1076）=====
    精细指针桌面隐藏持仓 / 委托表的「操作」列：行双击 / Enter、`tabindex`+Enter 与行 title
    提示已提供操作路径；触摸主指针（手机 / 平板）显示显式行内按钮（admin 口径的同一列清单）。
-   资金表已无操作列与行内刷新入口（#1076/#1121），刷新入口在资金面板标题行。
+   资金表已无操作列与行内刷新入口（#1121；#1076 时曾明确保留），刷新入口在资金面板标题行。
    指针能力只用 CSS 媒体查询判断，不用屏宽 JS 分支；长按不作为行操作手势。 */
 .dashboard-panel--position .dashboard-panel__op-col,
 .dashboard-panel--orders .dashboard-panel__op-col {
@@ -653,10 +653,14 @@
 }
 /* #1121：只给仪表盘持仓表追加的按内容定宽修饰类——取消 `.dashboard-panel__table` 的
    `min-width: 100%` 强制撑满（显式 `min-width: 0` 压过 `.ds-table` 自带的 720px 下限）。
-   整表窄于面板时右侧留空（不新增占位弹性列），宽于面板时在 `.auto-scroll` 内横向滚动且
-   首列 `.frozen` sticky 保持；不提供列宽拖拽。资金 / 委托表尺寸规则不变。 */
-.dashboard-panel__table--content {
+   选择器必须是 (0,3,0)：上方 `.dashboard-panel .ds-table { width: 100% }`（0,2,0）会压过
+   单类 `.dashboard-panel__table { width: max-content }`，所以这里同时重声明 `width`，
+   否则表仍被撑满、窄表右侧不留空。整表窄于面板时右侧留空（不新增占位弹性列），宽于面板
+   时在 `.auto-scroll` 内横向滚动且首列 `.frozen` sticky 保持；不提供列宽拖拽。
+   资金 / 委托表尺寸规则不变。 */
+.dashboard-panel .ds-table.dashboard-panel__table--content {
   min-width: 0;
+  width: max-content;
 }
 /* 委托表按容器宽度均分。原内联只给了 width:100%，**没有** min-width —— 所以 `.ds-table`
    自带的 min-width:720px 仍然生效，这里不得覆盖（否则窄屏列被压扁）。 */
