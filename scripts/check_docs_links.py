@@ -364,6 +364,14 @@ def check_active_doc_sections(files, root):
 TABLE_SEPARATOR_RE = re.compile(r"^\|\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$")
 
 
+def _strip_table_prefix(line):
+    """Strip surrounding whitespace and blockquote markers before table checks."""
+    stripped = line.strip()
+    while stripped.startswith(">"):
+        stripped = stripped[1:].strip()
+    return stripped
+
+
 def _unmasked_pipes(row):
     """Count table-cell separators, treating ``\\|`` inside cells as literal text."""
     count, i, n = 0, 0, len(row)
@@ -379,13 +387,20 @@ def _unmasked_pipes(row):
 
 
 def check_table_columns(files, root):
-    """Flag markdown table rows whose cell count disagrees with the header.
+    """Flag markdown tables with a broken shape.
 
     A literal pipe inside a cell splits the row and silently drops trailing
     columns: ``| :--- | ``sync|nosync`` |`` renders as four cells, not three.
     Caught by a human review in #216; nothing checked table shape while the
     same file already had path/symbol/section checks (#237). Fenced code is
     blanked first, so pipes in code blocks never count.
+
+    Each contiguous run of ``|`` rows is one table and its first row (the
+    header) must be followed immediately by a ``TABLE_SEPARATOR_RE`` row
+    (#1100). GFM ends a table at a blank line, so a trailing row after a blank
+    line would otherwise be read as a fresh header and pass silently (#1091:
+    the ``docs/agents/flaky-tests.md`` registration row split off by a blank
+    line). A block without a separator row is reported at its header line.
     """
     errors = []
     for rel in files:
@@ -398,17 +413,21 @@ def check_table_columns(files, root):
             lines = strip_code_fences(fh.read())
         expected, header_lineno = None, 0
         for lineno, line in enumerate(lines, 1):
-            # 引用块里的表格（`> | a | b |`）同样是表格：先剥掉前导 `>` 标记再判，
-            # 否则整类形态静默漏检（#237 review）。
-            stripped = line.strip()
-            while stripped.startswith(">"):
-                stripped = stripped[1:].strip()
+            # 引用块里的表格（`> | a | b |`）同样是表格：_strip_table_prefix 先剥掉
+            # 前导 `>` 标记再判，否则整类形态静默漏检（#237 review）。
+            stripped = _strip_table_prefix(line)
             if not stripped.startswith("|"):
-                expected = None  # table ended
+                expected = None  # table block ended
                 continue
             cells = _unmasked_pipes(stripped)
             if expected is None:
                 expected, header_lineno = cells, lineno
+                following = (_strip_table_prefix(lines[lineno])
+                             if lineno < len(lines) else "")
+                if not TABLE_SEPARATOR_RE.match(following):
+                    errors.append(
+                        f"{rel}:{lineno}: table header at line {lineno} is not "
+                        "followed by a separator row (blank line breaks the table?)")
                 continue
             if TABLE_SEPARATOR_RE.match(stripped):
                 continue  # |---|---| must match by construction; tolerate any width
@@ -1100,6 +1119,34 @@ def selftest():
                   table_errors)
             return 1
 
+        # 空行截断表格（#1100 / #1091）：GFM 下空行终止表格，表末行之后隔一个空行的
+        # 孤立 `| ... |` 行会被当成新表头。块首行后没有紧跟分隔行即报错并给行号；
+        # 空行后的完整新表仍是合法表格，不得误报。
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("\n".join([
+                "| 主题 | 平台 | 症状 |",
+                "|---|---|---|",
+                "| 表末行 | Linux | 已登记 |",
+                "",
+                "| 孤立行 | Linux | 被空行切开 |",
+                "",
+                "## 相关",
+                "",
+                "| 新表头 | 列 |",
+                "|---|---|",
+                "| 新数据 | 内容 |",
+                "",
+            ]))
+        truncated_errors = check_table_columns(["docs/components/sample.md"], tmp)
+        # 只有第 5 行的孤立块首行该报（后一行是空行）；第 9-11 行是空行后的完整新表。
+        expected_header_error = (
+            "docs/components/sample.md:5: table header at line 5 is not followed by a "
+            "separator row (blank line breaks the table?)")
+        if truncated_errors != [expected_header_error]:
+            print("selftest FAIL: expected only the blank-line-truncated header error at "
+                  "line 5, got:", truncated_errors)
+            return 1
+
         # 计划符号机制（#260 §5）：契约先行时契约里先写的名字代码里还不存在，契约文件可用
         # <!-- pending-symbol: name (#246) --> 显式标注。标注豁免「本文件」里该符号的缺失
         # 错误、汇总进待实现清单；未标注符号仍被抓到；围栏代码块内不解析。
@@ -1240,7 +1287,8 @@ def selftest():
           "untracked-but-present files; section check catches stale §N in active docs "
           "(including the '§N 第 M 条' hint for ordered-list items); "
           "source-comment check catches stale contract refs and ignores strings; "
-          "table check catches unescaped column-splitting pipes; pending-symbol check "
+          "table check catches unescaped column-splitting pipes and headers without a "
+          "separator row (blank line breaks the table?); pending-symbol check "
           "accepts planned contract symbols and rejects stale/malformed/misplaced markers")
     return 0
 
