@@ -264,7 +264,8 @@ export const useStrategiesStore = defineStore('strategies', () => {
   /**
    * WS 结果先于 HTTP 202 响应到达的竞态缓冲（#1077）：request_id → 结果。
    * 仅 POST 在途（`registerSubmitting`）时收录；拿到 request_id 后立即消费。
-   * 上限 8 条，防止无界增长（request_id 单调递增，旧条目不会被未来请求命中）。
+   * 上限 8 条防止无界增长；POST 失败 / resetRegisterState / 下次提交入口都会清空
+   * （dzweb 重启后 request_id 会重排，不能依赖「旧条目不会被未来请求命中」）。
    */
   const earlyRegisterResults = new Map<number, StrategyRegisterResult>()
   const MAX_EARLY_REGISTER_RESULTS = 8
@@ -286,6 +287,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
     }
     registerSubmitting.value = true
     registerError.value = null
+    earlyRegisterResults.clear()
     try {
       const resp = await strategiesApi.create(body)
       const requestId = resp?.request_id
@@ -297,7 +299,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
       pendingRegisters.value = { ...pendingRegisters.value, [requestId]: true }
       activeRequestId.value = requestId
       registerPhase.value = 'waiting'
-      // #1077：WS 广播可能先于 HTTP 202 响应体到达（本机实测 WS 早 ~1ms）；
+      // #1077：WS 广播可能先于 HTTP 202 响应体到达（同一事件通道往返，实测偶发）；
       // 若结果已在在途缓冲里，直接消费，避免误判「未收到主进程注册结果」超时。
       const early = earlyRegisterResults.get(requestId)
       if (early !== undefined) {
@@ -318,6 +320,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
       }, STRATEGY_REGISTER_TIMEOUT_MS)
       return { ok: true, requestId }
     } catch (e: unknown) {
+      earlyRegisterResults.clear()
       const message = strategyApiErrorText(e)
       registerError.value = message
       return { ok: false, message }
@@ -420,7 +423,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
           }
         }, STRATEGY_PATCH_TIMEOUT_MS),
       )
-      // #1077：process_config 全量镜像可能先于 PATCH 200 响应体到达（本机实测 WS 早 ~2ms）；
+      // #1077：process_config 全量镜像可能先于 PATCH 200 响应体到达（同一事件通道往返，实测偶发）；
       // 落 pending 后立即对当前镜像对一次账，避免已生效的修改被误判超时。
       reconcilePendingEdits()
       return { ok: true }

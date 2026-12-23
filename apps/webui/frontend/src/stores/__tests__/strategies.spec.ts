@@ -196,7 +196,7 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo')])
     const store = useStrategiesStore()
     const pending = store.registerStrategy({ exe: '/data/stg_demo', md_source: 'dzmd_ctp' })
-    // 本机实测：主进程广播的 WS 结果可比 HTTP 202 响应体早 ~1ms 到达浏览器
+    // WS 结果可能先于 HTTP 202 响应体到达浏览器（同一事件通道往返）
     expect(store.applyRegisterResult({ request_id: 42, ok: true })).toBe(false)
     expect(store.registerPhase).toBe('idle')
     resolveCreate({ request_id: 42 })
@@ -207,6 +207,59 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     expect(store.activeRequestId).toBeNull()
     await flushPromises()
     expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+  })
+
+  it('WS 早到的失败结果同样被消费（#1077）：进入失败态并给出可读原因', async () => {
+    let resolveCreate!: (v: { request_id: number }) => void
+    vi.mocked(strategiesApi.create).mockReturnValue(
+      new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    const store = useStrategiesStore()
+    const pending = store.registerStrategy({ exe: '/data/stg_demo', md_source: 'dzmd_ctp' })
+    expect(store.applyRegisterResult({
+      request_id: 42, ok: false, code: 'strategy_exists', error: '',
+    })).toBe(false)
+    resolveCreate({ request_id: 42 })
+    await expect(pending).resolves.toEqual({ ok: true, requestId: 42 })
+    expect(store.registerPhase).toBe('failed')
+    expect(store.registerError).toBe('已存在同名策略')
+    expect(store.pendingRegisters).toEqual({})
+    expect(strategiesApi.list).not.toHaveBeenCalled()
+  })
+
+  it('POST 失败清空在途缓冲（#1077）：dzweb 重启后 request_id 重排也不会误用旧结果', async () => {
+    let rejectCreate!: (e: unknown) => void
+    vi.mocked(strategiesApi.create).mockReturnValueOnce(
+      new Promise((_resolve, reject) => { rejectCreate = reject }),
+    )
+    const store = useStrategiesStore()
+    const first = store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
+    expect(store.applyRegisterResult({ request_id: 42, ok: true })).toBe(false)
+    rejectCreate(new ApiError(503, { error: 'shm writer not available' }))
+    await expect(first).resolves.toEqual({ ok: false, message: '请求未到达主进程，请重试' })
+
+    // 下一次请求即使 request_id 同号，也不得消费上一次失败请求的在途缓冲
+    vi.mocked(strategiesApi.create).mockResolvedValueOnce({ request_id: 42 })
+    const second = await store.registerStrategy({ exe: '/data/b', md_source: 'dzmd_ctp' })
+    expect(second).toEqual({ ok: true, requestId: 42 })
+    expect(store.registerPhase).toBe('waiting')
+    expect(store.pendingRegisters).toEqual({ 42: true })
+  })
+
+  it('在途缓冲上限 8 条（#1077）：超限淘汰最旧，最新结果仍可消费', async () => {
+    let resolveCreate!: (v: { request_id: number }) => void
+    vi.mocked(strategiesApi.create).mockReturnValue(
+      new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    const store = useStrategiesStore()
+    const pending = store.registerStrategy({ exe: '/data/a', md_source: 'dzmd_ctp' })
+    for (let id = 1; id <= 9; id += 1) {
+      expect(store.applyRegisterResult({ request_id: id, ok: true })).toBe(false)
+    }
+    // 第 1 条已被淘汰（只剩 2..9）；最新第 9 条仍被消费
+    resolveCreate({ request_id: 9 })
+    await expect(pending).resolves.toEqual({ ok: true, requestId: 9 })
+    expect(store.registerPhase).toBe('success')
   })
 
   it('匹配的 ok=true 结果清除等待态显示成功并刷新列表', async () => {
@@ -380,7 +433,7 @@ describe('useStrategiesStore · 编辑元数据与生效信号（契约 rest §2
     const store = useStrategiesStore()
     const process = useProcessStore()
     const pending = store.patchStrategy('stg_demo', { md_source: 'dzmd_xtp' })
-    // 本机实测：主进程广播的 process_config 可比 PATCH 200 响应体早 ~2ms 到达浏览器
+    // process_config 镜像可能先于 PATCH 200 响应体到达浏览器（同一事件通道往返）
     process.applyProcessConfig({ stg_demo: strategyConfig({ md_source: 'dzmd_xtp' }) })
     await nextTick()
     expect(store.editFeedback['stg_demo']).toBeUndefined()
