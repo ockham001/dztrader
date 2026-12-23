@@ -4,11 +4,12 @@
 # 用法:
 #   ./scripts/gate.sh smoke-ui [viewport-smoke.mjs 选项...]
 #   DZ_SMOKE_UI_STRICT=1 ./scripts/gate.sh smoke-ui    # 前置不满足 -> 失败（默认 SKIP）
-#   ./scripts/smoke-ui.sh --selftest                   # 自测（假 PATH / 假 base URL，不碰真浏览器）
+#   ./scripts/smoke-ui.sh --selftest                   # 自测（假 PATH / 假 HOME + 假 base URL，不碰真浏览器）
 #
 # 前置（**逐项打印，缺哪项写哪项**）:
 #   1. node >= 22（脚本用内置 WebSocket / fetch，无第三方依赖）
-#   2. Chromium：--chrome / CHROME_PATH / 系统通用安装位置；或 --cdp 复用已开浏览器
+#   2. Chromium：--chrome / CHROME_PATH / Playwright 缓存（~/.cache/ms-playwright、%LOCALAPPDATA%/ms-playwright）
+#      与系统通用安装位置；或 --cdp 复用已开浏览器
 #   3. 栈可达：--base（默认 http://127.0.0.1:8080）的 /health 返回 2xx
 #   4. 登录凭据：--token / DZ_SMOKE_TOKEN，或 --pass / DZ_SMOKE_PASS（--user 默认 admin）
 #
@@ -38,9 +39,11 @@
 # `scripts/preflight.sh` 的步骤清单、不进 `scripts/gate_status.py` 的 `REQUIRED_FOR_MODE`；
 # 落槽机制沿用现状（会像 smoke-live 一样写 `.cache/gate/last-status-smoke-ui`，但永不被读取）。
 #
-# 自测（`--selftest`）：用假 PATH（假 node）+ 假 base URL 覆盖「缺 Chromium -> SKIP」、
-# 「栈不可达 -> SKIP」、「STRICT=1 同场景 -> 非 0」、「node 过旧 -> SKIP」与 rc=0/1 透传，
-# **不依赖真实浏览器、真实登录或真实栈**（本机只有 firefox、token 已过期，见 issue #864）。
+# 自测（`--selftest`）：用假 PATH（假 node）+ 假 HOME + 假 base URL 覆盖「缺 Chromium -> SKIP」、
+# 「栈不可达 -> SKIP」、「STRICT=1 同场景 -> 非 0」、「node 过旧 -> SKIP」、rc=0/1 透传，
+# 以及「假 HOME 下只命中 Playwright 缓存（不碰真浏览器/真 HOME）」与显式 --chrome/CHROME_PATH 优先级；
+# **不依赖真实浏览器、真实登录或真实栈**（#864 时本机只有 firefox、token 已过期；#1101 的
+# Playwright 缓存用例用假 HOME，不读宿主真实缓存）。
 
 set -uo pipefail
 
@@ -55,17 +58,72 @@ EXIT_SKIP=3
 say() { printf 'smoke-ui: %s\n' "$*"; }
 
 # 探测 Chrome 的候选位置。与 `apps/webui/frontend/scripts/viewport-smoke.mjs` 的
-# `detectChrome()` 保持一致（#864）——两处漂移时的方向是安全的：这里少探到只会多一次
-# SKIP，而不是假绿；真跑起来后由 viewport-smoke 的 rc=2 兜底成 FAILED。
-# 只列 Linux 的通用安装位置：本脚本是 gate 层（bash），Windows 侧的 Chrome/Edge 路径由
-# viewport-smoke.mjs 自己处理。
+# `CHROME_CANDIDATES` 必须是**同一份、同一顺序**（#864 / #1101）——两处漂移时的方向是安全的：
+# 这里少探到只会多一次 SKIP，而不是假绿；真跑起来后由 viewport-smoke 的 rc=2 兜底成 FAILED。
+# --selftest 有漂移守卫（抽取两侧块里的单引号字面量按原顺序比对），改这里必须同步改 mjs。
+# 优先级：显式 --chrome / CHROME_PATH（最优先）> 本表顺序。Playwright 缓存排在系统路径之前是
+# 本票的有意决定：--selftest 在假 HOME 下即使宿主装了系统 Chrome 也能确定性命中 Playwright。
+# Windows 路径统一用 / 分隔（Node 与 Git Bash 都接受），%LOCALAPPDATA% 与 $HOME 由 find_chrome 展开。
 CHROME_CANDIDATES=(
-    /usr/bin/google-chrome
-    /usr/bin/google-chrome-stable
-    /usr/bin/chromium
-    /usr/bin/chromium-browser
-    /snap/bin/chromium
+    '$HOME/.cache/ms-playwright/chromium-*/chrome-linux/chrome'
+    '%LOCALAPPDATA%/ms-playwright/chromium-*/chrome-win/chrome.exe'
+    '/usr/bin/google-chrome'
+    '/usr/bin/google-chrome-stable'
+    '/usr/bin/chromium'
+    '/usr/bin/chromium-browser'
+    '/snap/bin/chromium'
+    'C:/Program Files/Google/Chrome/Application/chrome.exe'
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
 )
+
+# 展开单个候选模板：%LOCALAPPDATA% 要求变量非空（值里的 \ 归一成 /）；$HOME 要求 HOME 非空。
+# 占位符缺值 -> 返回 1（跳过该模板）。
+expand_chrome_template() {
+    local tpl="$1" out lad home_norm
+    out="$tpl"
+    if [[ "$out" == *'%LOCALAPPDATA%'* ]]; then
+        [ -n "${LOCALAPPDATA:-}" ] || return 1
+        lad="$(printf '%s' "$LOCALAPPDATA" | tr '\\' '/')"
+        out="${out//%LOCALAPPDATA%/"$lad"}"
+    fi
+    if [[ "$out" == *'$HOME'* ]]; then
+        [ -n "${HOME:-}" ] || return 1
+        home_norm="$(printf '%s' "$HOME" | tr '\\' '/')"
+        out="${out//\$HOME/"$home_norm"}"
+    fi
+    printf '%s\n' "$out"
+}
+
+# 找 Chrome：默认遍历 CHROME_CANDIDATES；也可传模板参数（--selftest 单测）。
+# 不含 * 的模板 [ -x ] 命中即输出；含 * 的用 compgen -G 展开后 sort -Vr（chromium 版本高者优先）
+# 逐个 [ -x ] 取第一个。无命中返回 1。
+find_chrome() {
+    local -a templates
+    if [ "$#" -gt 0 ]; then
+        templates=("$@")
+    else
+        templates=("${CHROME_CANDIDATES[@]}")
+    fi
+    local tpl expanded match
+    for tpl in "${templates[@]}"; do
+        expanded="$(expand_chrome_template "$tpl")" || continue
+        if [[ "$expanded" != *'*'* ]]; then
+            if [ -x "$expanded" ]; then
+                printf '%s\n' "$expanded"
+                return 0
+            fi
+            continue
+        fi
+        while IFS= read -r match; do
+            if [ -x "$match" ]; then
+                printf '%s\n' "$match"
+                return 0
+            fi
+        done < <(compgen -G "$expanded" 2>/dev/null | sort -Vr)
+    done
+    return 1
+}
 
 # viewport-smoke.mjs 的选项表（#864）。本脚本只**校验参数名**，取值一律原样透传。
 #
@@ -94,13 +152,26 @@ if [ "${1:-}" = "--selftest" ]; then
 case "${1:-}" in
     --version|-v) printf 'v%s\n' "${FAKE_NODE_VERSION:-22.11.0}" ;;
     -e|--eval) exit "${FAKE_NODE_HEALTH_RC:-0}" ;;
-    *) exit "${FAKE_NODE_RUN_RC:-0}" ;;
+    *)
+        if [ -n "${FAKE_NODE_ARGS_FILE:-}" ]; then
+            printf '%s\n' "$*" >>"${FAKE_NODE_ARGS_FILE}"
+        fi
+        exit "${FAKE_NODE_RUN_RC:-0}" ;;
 esac
 SEL_FAKE_NODE
     chmod +x "$sel_tmp/bin/node"
     # 假 Chromium：前置只判「可执行文件存在」，不启动它——所以一个空脚本就够。
     printf '#!/usr/bin/env bash\nexit 0\n' >"$sel_tmp/fake-chrome"
     chmod +x "$sel_tmp/fake-chrome"
+    # 假 HOME：只放 Playwright 缓存布局的假可执行文件，给「只命中 Playwright 缓存」的用例用
+    # （不碰宿主真实 HOME 里的 ~/.cache/ms-playwright，也不碰真浏览器）。
+    pw_home="$sel_tmp/pw_home"
+    pw_chrome="$pw_home/.cache/ms-playwright/chromium-1148/chrome-linux/chrome"
+    mkdir -p "$(dirname "$pw_chrome")"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$pw_chrome"
+    chmod +x "$pw_chrome"
+    pw_template='$HOME/.cache/ms-playwright/chromium-*/chrome-linux/chrome'
+    win_template='%LOCALAPPDATA%/ms-playwright/chromium-*/chrome-win/chrome.exe'
 
     sel_assert() {
         # $1=用例名 $2=实际 rc $3=期望 rc $4=输出 $5=必须出现的 ERE $6=必须不出现的 ERE（空=不查）
@@ -124,6 +195,17 @@ SEL_FAKE_NODE
             return
         fi
         printf 'selftest ok %s (rc=%s)\n' "$name" "$got_rc"
+    }
+
+    sel_assert_eq() {
+        # $1=用例名 $2=实际值 $3=期望值
+        local name="$1" got="$2" want="$3"
+        if [ "$got" = "$want" ]; then
+            printf 'selftest ok %s\n' "$name"
+            return
+        fi
+        printf 'selftest FAIL %s: got=%s want=%s\n' "$name" "$got" "$want" >&2
+        sel_fails=$((sel_fails + 1))
     }
 
     # 1) 缺 Chromium -> SKIP。`--chrome` 指向不存在的路径：任何机器（含装了 chromium 的 CI）
@@ -214,6 +296,102 @@ SEL_FAKE_NODE
         printf 'selftest ok option table matches viewport-smoke.mjs (%s)\n' "$(printf '%s' "$leaf_opts" | wc -w)"
     fi
 
+    # 12) Playwright 缓存自动命中（#1101）：假 HOME 下只放 Playwright 缓存 Chromium、清掉
+    #     CHROME_PATH，整脚本应判 ok 且把命中的路径以 --chrome 透传给 viewport-smoke。
+    args_file="$sel_tmp/args-pw"
+    : >"$args_file"
+    out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" env -u CHROME_PATH -u LOCALAPPDATA \
+        FAKE_NODE_ARGS_FILE="$args_file" FAKE_NODE_RUN_RC=0 \
+        "${BASH:-bash}" "$SELF" --token t 2>&1)"
+    rc=$?
+    sel_assert "playwright cache chromium -> ok" "$rc" 0 "$out" \
+        "precondition chromium: ok \\(.*ms-playwright/chromium-1148/chrome-linux/chrome\\)" \
+        'precondition chromium: MISSING'
+    if grep -qF -- "--chrome $pw_chrome" "$args_file"; then
+        printf 'selftest ok playwright auto-detect forwards --chrome to viewport-smoke\n'
+    else
+        printf 'selftest FAIL playwright auto-detect: fake node args lack --chrome %s\n--- args ---\n%s\n' \
+            "$pw_chrome" "$(cat "$args_file")" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # 13) 显式 --chrome 优先于 Playwright 缓存：同假 HOME 下必须命中 fake-chrome，
+    #     且输出里不能出现 ms-playwright（假 HOME 里的缓存只是诱饵）。
+    out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" env -u CHROME_PATH -u LOCALAPPDATA \
+        FAKE_NODE_RUN_RC=0 "${BASH:-bash}" "$SELF" \
+        --chrome "$sel_tmp/fake-chrome" --token t 2>&1)"
+    rc=$?
+    sel_assert "explicit --chrome beats playwright cache" "$rc" 0 "$out" \
+        "precondition chromium: ok \\($sel_tmp/fake-chrome\\)" 'ms-playwright'
+
+    # 14) CHROME_PATH 优先于 Playwright 缓存（同上，只是来源换成环境变量）。
+    out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" CHROME_PATH="$sel_tmp/fake-chrome" \
+        env -u LOCALAPPDATA FAKE_NODE_RUN_RC=0 "${BASH:-bash}" "$SELF" --token t 2>&1)"
+    rc=$?
+    sel_assert "CHROME_PATH beats playwright cache" "$rc" 0 "$out" \
+        "precondition chromium: ok \\($sel_tmp/fake-chrome\\)" 'ms-playwright'
+
+    # 15) 存在但不可执行的显式 --chrome -> 仍然 SKIP（MISSING），不能因为 Playwright 缓存
+    #     可命中就把坏路径悄悄换掉。
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$sel_tmp/fake-chrome-noexec"
+    chmod -x "$sel_tmp/fake-chrome-noexec"
+    out="$(PATH="$sel_tmp/bin:$PATH" HOME="$pw_home" env -u CHROME_PATH -u LOCALAPPDATA \
+        "${BASH:-bash}" "$SELF" --chrome "$sel_tmp/fake-chrome-noexec" --token t 2>&1)"
+    rc=$?
+    sel_assert "non-executable explicit --chrome -> SKIP" "$rc" "$EXIT_SKIP" "$out" \
+        'precondition chromium: MISSING' 'precondition chromium: ok'
+
+    # 16) find_chrome 单测（#1101）：直接调 helper，覆盖「空/不可执行自动候选 -> 无输出」、
+    #     Windows %LOCALAPPDATA% 模板命中与反斜杠归一、以及 chromium 版本高者优先。
+    empty_home="$sel_tmp/pw_home_empty"
+    mkdir -p "$empty_home/.cache/ms-playwright"
+    out="$(HOME="$empty_home" find_chrome "$pw_template" 2>/dev/null || true)"
+    sel_assert_eq "find_chrome: no playwright cache -> empty" "$out" ""
+
+    nonexec_home="$sel_tmp/pw_home_noexec"
+    nonexec_chrome="$nonexec_home/.cache/ms-playwright/chromium-1148/chrome-linux/chrome"
+    mkdir -p "$(dirname "$nonexec_chrome")"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$nonexec_chrome"
+    chmod -x "$nonexec_chrome"
+    out="$(HOME="$nonexec_home" find_chrome "$pw_template" 2>/dev/null || true)"
+    sel_assert_eq "find_chrome: non-executable playwright chrome -> empty" "$out" ""
+
+    win_root="$sel_tmp/localappdata"
+    win_chrome="$win_root/ms-playwright/chromium-1148/chrome-win/chrome.exe"
+    mkdir -p "$(dirname "$win_chrome")"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$win_chrome"
+    chmod +x "$win_chrome"
+    win_root_bs="$(printf '%s' "$win_root" | sed 's#/#\\#g')"
+    out="$(LOCALAPPDATA="$win_root_bs" find_chrome "$win_template" 2>/dev/null || true)"
+    sel_assert_eq "find_chrome: windows %LOCALAPPDATA% template -> path with / and backslash normalized" \
+        "$out" "$win_chrome"
+
+    versions_home="$sel_tmp/pw_home_versions"
+    for ver in 1100 1120 1148; do
+        vdir="$versions_home/.cache/ms-playwright/chromium-$ver/chrome-linux"
+        mkdir -p "$vdir"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"$vdir/chrome"
+        chmod +x "$vdir/chrome"
+    done
+    out="$(HOME="$versions_home" find_chrome "$pw_template" 2>/dev/null || true)"
+    sel_assert_eq "find_chrome: chromium version sort picks 1148 over 1120/1100" "$out" \
+        "$versions_home/.cache/ms-playwright/chromium-1148/chrome-linux/chrome"
+
+    # 17) Chromium 候选表漂移守卫（#1101）：bash 侧的 CHROME_CANDIDATES=( 块与 mjs 侧的
+    #     const CHROME_CANDIDATES = [ 块必须是同一份单引号字面量、同一顺序。抽不到或不等都判失败。
+    leaf_candidates="$(awk '/^CHROME_CANDIDATES=\($/ { inside=1; next } inside && /^\)$/ { inside=0; next } inside { print }' "$SELF" |
+        grep -oE "'[^']*'" || true)"
+    mjs_candidates="$(awk '/^const CHROME_CANDIDATES = \[$/ { inside=1; next } inside && /^\]$/ { inside=0; next } inside { print }' "$UI_SCRIPT" |
+        grep -oE "'[^']*'" || true)"
+    if [ -z "$leaf_candidates" ] || [ -z "$mjs_candidates" ] || [ "$leaf_candidates" != "$mjs_candidates" ]; then
+        printf 'selftest FAIL chrome candidate table drift:\n  smoke-ui.sh         = %s\n  viewport-smoke.mjs  = %s\n' \
+            "${leaf_candidates:-<empty>}" "${mjs_candidates:-<empty>}" >&2
+        sel_fails=$((sel_fails + 1))
+    else
+        printf 'selftest ok chrome candidate table matches viewport-smoke.mjs (%s)\n' \
+            "$(printf '%s\n' "$leaf_candidates" | wc -l | tr -d ' ')"
+    fi
+
     if [ "$sel_fails" -ne 0 ]; then
         printf 'selftest FAILED: %s case(s)\n' "$sel_fails" >&2
         exit "$EXIT_FAIL"
@@ -225,6 +403,7 @@ fi
 # ---- 参数：只读取前置相关的那几个；其余原样透传给 viewport-smoke.mjs ----------
 base="http://127.0.0.1:8080"
 chrome="${CHROME_PATH:-}"
+chrome_auto=0
 cdp=""
 token="${DZ_SMOKE_TOKEN:-}"
 smoke_user="${DZ_SMOKE_USER:-admin}"
@@ -320,17 +499,13 @@ elif [ -n "$chrome" ]; then
         missing+=("chromium")
     fi
 else
-    chrome_found=""
-    for candidate in "${CHROME_CANDIDATES[@]}"; do
-        if [ -x "$candidate" ]; then
-            chrome_found="$candidate"
-            break
-        fi
-    done
+    chrome_found="$(find_chrome || true)"
     if [ -n "$chrome_found" ]; then
         say "precondition chromium: ok ($chrome_found)"
+        chrome_auto=1
     else
         say "precondition chromium: MISSING (no Chrome/Chromium at the usual install paths;"
+        say "  probed Playwright cache (ms-playwright) and system install locations;"
         say "  pass --chrome <path>, set CHROME_PATH, or reuse a running browser with --cdp <url>)"
         missing+=("chromium")
     fi
@@ -377,7 +552,12 @@ if [ ! -f "$UI_SCRIPT" ]; then
     exit "$EXIT_ENV"
 fi
 say "preconditions ok; running viewport-smoke ($UI_SCRIPT)"
-"$node_bin" "$UI_SCRIPT" ${forward[@]+"${forward[@]}"}
+if [ "$chrome_auto" -eq 1 ]; then
+    # 自动探测命中：把路径显式传给 mjs（显式 --chrome / CHROME_PATH / --cdp 不追加）。
+    "$node_bin" "$UI_SCRIPT" ${forward[@]+"${forward[@]}"} --chrome "$chrome_found"
+else
+    "$node_bin" "$UI_SCRIPT" ${forward[@]+"${forward[@]}"}
+fi
 rc=$?
 # viewport-smoke 的退出码契约是 0/1/2（见其 --help）。其它码（含 3）若出现，映射成失败：
 # **SKIP 只允许由上面的前置自检产生**，不能让一个意外退出码被 gate 层读成「什么都没验」。
