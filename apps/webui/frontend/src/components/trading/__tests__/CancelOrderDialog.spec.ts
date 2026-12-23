@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import CancelOrderDialog from '../CancelOrderDialog.vue'
@@ -15,6 +15,9 @@ vi.mock('@/api/td', () => ({
   tdApi: { cancelOrder: vi.fn() },
 }))
 
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
 function mountDialog(order: TdOrderRow | null = makeTdOrderRow()) {
   return mount(CancelOrderDialog, {
     props: { order },
@@ -29,7 +32,11 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     resetOverlayStackForTest()
   })
   afterEach(() => {
+    // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+    const leaked = document.body.querySelector('[role="dialog"]')
+    document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
     document.body.style.overflow = ''
+    expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
   it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略、委托编号', () => {
@@ -45,7 +52,8 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
       strategy_id: 'stg_demo',
       order_id: 42,
     }))
-    const text = wrapper.text()
+    // Modal 已 Teleport 到 body（#1119）：对话框文本须从 body 下的对话框取
+    const text = bodyDom().get('[role="dialog"]').text()
 
     expect(text).toContain('rb2601')
     expect(text).toContain('acc_a')
@@ -68,7 +76,8 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     const wrapper = mountDialog(makeTdOrderRow({ account_id: 'acc_a' }))
     await nextTick()
 
-    const text = wrapper.text()
+    // Modal 已 Teleport 到 body（#1119）：对话框文本须从 body 下的对话框取
+    const text = bodyDom().get('[role="dialog"]').text()
     expect(text).toContain('主账户')
     expect(text).not.toContain('acc_a')
     wrapper.unmount()
@@ -78,12 +87,12 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     '%s：提供撤单按钮',
     (status) => {
       const wrapper = mountDialog(makeTdOrderRow({ status }))
-      const button = wrapper.find('[data-test="cancel-order-submit"]')
+      const button = bodyDom().find('[data-test="cancel-order-submit"]')
       expect(button.exists()).toBe(true)
       expect(button.text()).toContain('撤单')
       expect(button.attributes('disabled')).toBeUndefined()
       // 可撤时不显示不可撤原因（不是「有原因还有按钮」的自相矛盾界面）
-      expect(wrapper.find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )
@@ -96,8 +105,8 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     ['Unknown', '状态未知'],
   ] as const)('%s：不提供撤单按钮，并说明原因（「%s」）', (status, hint) => {
     const wrapper = mountDialog(makeTdOrderRow({ status, volume_traded: 3 }))
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    const blocked = wrapper.find('[data-test="cancel-order-blocked"]')
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    const blocked = bodyDom().find('[data-test="cancel-order-blocked"]')
     expect(blocked.exists()).toBe(true)
     expect(blocked.text()).toContain(hint)
     wrapper.unmount()
@@ -105,17 +114,17 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
 
   it('外部单与本地单一视同仁（#788）：挂单状态照常提供撤单按钮', () => {
     const wrapper = mountDialog(makeTdOrderRow({ status: 'NotTraded', strategy_id: '/external' }))
-    const submit = wrapper.find('[data-test="cancel-order-submit"]')
+    const submit = bodyDom().find('[data-test="cancel-order-submit"]')
     expect(submit.exists()).toBe(true)
     expect(submit.attributes('disabled')).toBeUndefined()
-    expect(wrapper.find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
   it('Unknown 的窗口照常渲染（#788）：不给提交按钮，但必须展示不可撤原因', () => {
     const wrapper = mountDialog(makeTdOrderRow({ status: 'Unknown' }))
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    const blocked = wrapper.find('[data-test="cancel-order-blocked"]')
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    const blocked = bodyDom().find('[data-test="cancel-order-blocked"]')
     expect(blocked.exists()).toBe(true)
     expect(blocked.text()).toContain('状态未知')
     // 「读不懂状态」≠「已结束」：窗口能开，原因要能读到（不是灰按钮）
@@ -125,8 +134,8 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
 
   it('order 为 null 时不渲染对话框（关闭态）', () => {
     const wrapper = mountDialog(null)
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })
@@ -139,14 +148,18 @@ describe('CancelOrderDialog · 提交与等待态', () => {
   })
   afterEach(() => {
     vi.useRealTimers()
+    // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+    const leaked = document.body.querySelector('[role="dialog"]')
+    document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
     document.body.style.overflow = ''
+    expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
   it('点击撤单发出请求（端点取 order.account_id，不是对话框自己猜的账户）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 42, account_id: 'acc_a' }))
 
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
 
     expect(tdApi.cancelOrder).toHaveBeenCalledWith(42, { account_id: 'acc_a' })
@@ -157,11 +170,11 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     vi.mocked(tdApi.cancelOrder).mockImplementation(() => new Promise<never>(() => {}))
     const wrapper = mountDialog()
 
-    const button = wrapper.find('[data-test="cancel-order-submit"]')
+    const button = bodyDom().find('[data-test="cancel-order-submit"]')
     await button.trigger('click')
     await nextTick()
 
-    const waiting = wrapper.find('[data-test="cancel-order-submit"]')
+    const waiting = bodyDom().find('[data-test="cancel-order-submit"]')
     expect(waiting.attributes('disabled')).toBeDefined()
     expect(waiting.text()).toContain('撤单中')
 
@@ -179,14 +192,14 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     })
     const wrapper = mountDialog()
 
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
 
-    const error = wrapper.find('[data-test="cancel-order-error"]')
+    const error = bodyDom().find('[data-test="cancel-order-error"]')
     expect(error.exists()).toBe(true)
     expect(error.text()).toContain('交易账户未就绪')
     // 退出等待态：按钮回到可点（失败不是「已发出」）
-    expect(wrapper.find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -198,18 +211,18 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     )
     const wrapper = mountDialog()
 
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
     await vi.advanceTimersByTimeAsync(10)
     await nextTick()
 
     // 请求失败（超时）→ submitting 复位 → 按钮恢复可点
-    const submit = wrapper.find('[data-test="cancel-order-submit"]')
+    const submit = bodyDom().find('[data-test="cancel-order-submit"]')
     expect(submit.attributes('disabled')).toBeUndefined()
-    expect(wrapper.find('[data-test="cancel-order-error"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-error"]').exists()).toBe(true)
     // **超时必须说「结果不明」，不能说「失败」**（#572 / 契约 webui-ws §5 第 18 条）：
     // 请求可能已被柜台受理，说成失败会让操作者再撤/再下一笔。
-    const text = wrapper.find('[data-test="cancel-order-error"]').text()
+    const text = bodyDom().find('[data-test="cancel-order-error"]').text()
     expect(text).toContain('账上状态不确定')
     expect(text).not.toContain('失败')
     wrapper.unmount()
@@ -220,16 +233,16 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 7 }))
 
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
 
     // 已发出、等回报：等待态持续（不是发完就完——撤单结果只能靠回报）
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
     await vi.advanceTimersByTimeAsync(ORDER_CANCEL_REPORT_TIMEOUT_MS)
     await nextTick()
 
-    const timeout = wrapper.find('[data-test="cancel-order-timeout"]')
+    const timeout = bodyDom().find('[data-test="cancel-order-timeout"]')
     expect(timeout.exists()).toBe(true)
     expect(timeout.text()).toContain('撤单未确认')
     // 不得说成失败（契约 webui-ws §5 第 18 条）
@@ -240,32 +253,32 @@ describe('CancelOrderDialog · 提交与等待态', () => {
   it('同 order_id 的回报转 Cancelled 时退出等待态（不轮询，只认推送）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded' }))
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
     // 推送到达：整行改为已撤（父组件通过 prop 更新，store 是唯一数据源）
     await wrapper.setProps({ order: makeTdOrderRow({ order_id: 7, status: 'Cancelled' }) })
     await nextTick()
 
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
     // 状态转已撤后不再提供撤单入口，且原因随之更新
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('已撤单')
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="cancel-order-blocked"]').text()).toContain('已撤单')
     wrapper.unmount()
   })
 
   it('同一 order_id 的中间状态回报不退出等待态（撤单还没生效）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded', seq: 1 }))
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
 
     // 同一笔单的另一种可撤状态（部分成交）：撤单仍在途，不能提前退出等待
     await wrapper.setProps({ order: makeTdOrderRow({ order_id: 7, status: 'PartTraded', volume_traded: 1, seq: 2 }) })
     await nextTick()
 
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -274,16 +287,16 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     async (status) => {
       vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
       const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded', seq: 1 }))
-      await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+      await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
       await flushPromises()
-      expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
+      expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
       await wrapper.setProps({
         order: makeTdOrderRow({ order_id: 7, status, volume_traded: 3, seq: 2 }),
       })
       await nextTick()
 
-      expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )
@@ -291,15 +304,15 @@ describe('CancelOrderDialog · 提交与等待态', () => {
   it('换单（父组件切到另一笔委托）时重置等待态，不会把上一笔的状态挂到新单上', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded' }))
-    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
     await wrapper.setProps({ order: makeTdOrderRow({ order_id: 8, status: 'NotTraded' }) })
     await nextTick()
 
-    expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
+    expect(bodyDom().find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -308,7 +321,7 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     await nextTick()
     expect(document.body.style.overflow).toBe('hidden')
 
-    await wrapper.find('[data-test="cancel-order-close"]').trigger('click')
+    await bodyDom().find('[data-test="cancel-order-close"]').trigger('click')
     await flushPromises()
     expect(wrapper.emitted('close')).toHaveLength(1)
 
@@ -317,7 +330,7 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     await nextTick()
 
     expect(document.body.style.overflow).toBe('')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
     wrapper.unmount()
     expect(overlayStackDepth()).toBe(0)

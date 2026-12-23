@@ -136,6 +136,55 @@
 body, main { margin: 0; }
 *, *::before, *::after { box-sizing: border-box; }
 
+/* ===== #1119 Mobile Safari：交互元素双击不缩放（touch-action: manipulation）=====
+   双击按钮/行/页签不应触发浏览器缩放（iOS 的 double-tap zoom）；`manipulation` 同时保留
+   滚动与单指手势。仅列可交互元素，**不含**浮动窗口拖动把手/底部面板拖动条——那两处
+   FloatingWindow.vue 用 `touch-action: none` 接管拖动（见其 scoped 样式），本表不得覆盖。
+   可聚焦行/卡片（dashboard 持仓/委托/策略行、数据浏览器与日志行等）由 `[tabindex="0"]`
+   覆盖；浮窗把手虽也有 tabindex=0，但 scoped `.ds-floating-window__handle.is-draggable`
+   是两类选择器（特异性 0,2,0）高于属性选择器（0,1,0），拖动时的 touch-action:none 仍胜出。 */
+a,
+button,
+input,
+select,
+textarea,
+label,
+summary,
+[contenteditable],
+[role="button"],
+[role="tab"],
+[role="menuitem"],
+[role="option"],
+[role="switch"],
+[role="radio"],
+[tabindex="0"],
+.ds-btn,
+.ds-tab,
+.ds-menu__item,
+.ds-dropdown__trigger,
+.ds-dropdown__item,
+.ds-datepicker__trigger,
+.ds-datepicker__day,
+.ds-datepicker__nav,
+.ds-pagination__item,
+.ds-link-btn,
+.ds-check,
+.ds-radio,
+.ds-switch,
+.ds-sync-select__trigger,
+.ds-sync-select__item,
+.theme-dropdown__item,
+.nav-link,
+.dashboard-panel__row,
+.dashboard-panel__aggregate--clickable,
+.dashboard-pos-filter__trigger,
+.dashboard-panel__link-btn,
+.td-orders__bubble,
+.td-order,
+.td-position {
+  touch-action: manipulation;
+}
+
 /* body 背景跟随主题变量，让移动端浏览器 UI（地址栏/状态栏）自动匹配深浅色 */
 body {
   background: var(--color-background);
@@ -150,12 +199,12 @@ body {
 .sidebar-panel {
   position: sticky;
   top: 0;
+  /* Dynamic viewport height（iPad Safari 地址栏）：前一行 100vh 是不支持 dvh 浏览器的回退；
+     #1119 起取消独立 @supports 块——移动媒体块的同选择器 height 会覆盖它，故改为每处
+     都按「100vh 回退 + 100dvh 覆盖」成对声明。 */
   height: 100vh;
+  height: 100dvh;
   z-index: 300;
-}
-/* Dynamic viewport height（iPad Safari 地址栏）：置于基础规则之后以覆盖 100vh */
-@supports (height: 100dvh) {
-  .sidebar-panel { height: 100dvh; }
 }
 
 /* ===== Icon mask + scrollbar utility ===== */
@@ -536,11 +585,14 @@ body {
     top: 0;
     left: 0;
     width: 260px;
+    /* #1119：100vh 回退 + 100dvh 覆盖（移动媒体里的 height 不能只写 100vh，否则会盖掉 dvh） */
     height: 100vh;
+    height: 100dvh;
     z-index: 150;
     transform: translateX(-100%);
     transition: transform 240ms cubic-bezier(.3,0,0,1);
-    /* 覆盖组件 inline 的 padding 以追加底部安全区（inline 在，需 !important） */
+    /* 覆盖组件 inline 的 padding 以追加顶部/底部安全区（inline 在，需 !important） */
+    padding-top: env(safe-area-inset-top, 0) !important;
     padding-bottom: calc(var(--spacer-16) + env(safe-area-inset-bottom, 0px)) !important;
   }
   .sidebar-panel.sidebar-mobile-open {
@@ -641,8 +693,10 @@ body {
   }
 }
 
-/* 手机形态（<md）：底部面板——横向通栏贴底，高度由组件按停靠态给。
-   不给 max-height：上拉全屏是预期行为（票面「可上拉全屏」）。 */
+/* 手机形态（<md）：底部面板——横向通栏贴底，高度由组件按停靠态给（上拉可到近全屏，
+   票面「可上拉全屏」；组件上限为视口 92%，不是固定高度）。
+   #1119 起加视口 max-height（100vh 回退 + 100dvh，减顶部安全区）兜住 iOS 地址栏收起前
+   组件读到的 innerHeight 超过可见视口；正常停靠与近全屏展开不受影响。 */
 @media (max-width: 767.98px) {
   .ds-floating-window--bottom-sheet {
     left: 0;
@@ -653,7 +707,11 @@ body {
     /* 底部面板只圆上面两角：贴底的两个角留直角，才读得出「从底部升起」 */
     border-bottom-left-radius: 0;
     border-bottom-right-radius: 0;
-    /* 底部安全区（iOS 主屏横条）：面板内容不贴到系统手势区 */
+    /* #1119：视口高度约束（100vh 回退 + 100dvh），避免地址栏收起前高度越界；顶部留出
+       刘海安全区，底部留出 iOS 主屏横条安全区（面板内容不贴到系统手势区） */
+    max-height: calc(100vh - env(safe-area-inset-top, 0));
+    max-height: calc(100dvh - env(safe-area-inset-top, 0));
+    padding-top: env(safe-area-inset-top, 0);
     padding-bottom: env(safe-area-inset-bottom, 0);
   }
 }

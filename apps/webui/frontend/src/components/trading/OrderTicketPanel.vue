@@ -564,10 +564,26 @@ function onFormKeydown(event: KeyboardEvent): void {
 /* 交易终端式逐行布局（#554 用户第二轮验收：参考截图的「左标签 + 右控件 + 右侧行情梯」）。
    三列：标签列宽自适应、控件列吃掉剩余宽度、行情列按内容收窄；行间距 spacer-6（6px），
    控件行高沿用 ds-input / Dropdown 的 32px。所有值走 token。 */
+/* #1119 下单板禁选（DESIGN.md「Order ticket → Text selection is off, editing is on」）：
+   仅在面板根禁用文本选择（含 -webkit- 前缀）并抑制非编辑区的长按调用菜单；规则以
+   `.order-ticket` 为根，不外溢到其它浮窗/模态。input/textarea/select/[contenteditable]
+   在下方恢复 user-select: text 与默认长按菜单，字段保持可选可编辑。 */
 .order-ticket {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-8);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.order-ticket input,
+.order-ticket textarea,
+.order-ticket select,
+.order-ticket [contenteditable] {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
 }
 
 .order-ticket__grid {

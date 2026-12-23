@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ImportWizardCard from '../ImportWizardCard.vue'
@@ -78,6 +78,8 @@ const wizardSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), '..', 'ImportWizardCard.vue'),
   'utf8',
 )
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
 const styleRuleBody = createStyleRuleBody(wizardSource, 'ImportWizardCard.vue')
 const mediaBlock = createMediaBlock(wizardSource, 'ImportWizardCard.vue')
 
@@ -213,6 +215,11 @@ describe('ImportWizardCard（#823 导入向导）', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+    const leaked = document.body.querySelector('[role="dialog"]')
+    document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+    document.body.style.overflow = ''
+    expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
   // ---- #852 整页形态：根容器 / 左侧竖向步骤条 / 页脚导航 / 响应式三档 ----
@@ -559,14 +566,14 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     await wrapper.get('[data-test="import-cancel-open"]').trigger('click')
     await settle()
 
-    const dialog = wrapper.get('[data-test="import-cancel-dialog"]')
+    const dialog = bodyDom().get('[data-test="import-cancel-dialog"]')
     expect(dialog.text()).toContain('不会改动数据库')
     expect(dialog.text()).toContain('合约表一行都不会变')
     expect(dialog.text()).toContain('新增 11 行')
     // 确认之前不发取消请求（用户还可反悔）
     expect(vi.mocked(dataImportApi.cancelBatch)).not.toHaveBeenCalled()
 
-    await wrapper.get('[data-test="import-cancel-confirm"]').trigger('click')
+    await bodyDom().get('[data-test="import-cancel-confirm"]').trigger('click')
     await settle()
 
     expect(vi.mocked(dataImportApi.cancelBatch)).toHaveBeenCalledWith(7)
@@ -953,11 +960,11 @@ describe('ImportWizardCard（#823 导入向导）', () => {
 
     await wrapper.get('[data-test="import-cancel-open"]').trigger('click')
     await settle()
-    await wrapper.get('[data-test="import-cancel-confirm"]').trigger('click')
+    await bodyDom().get('[data-test="import-cancel-confirm"]').trigger('click')
     await settle()
 
     expect(vi.mocked(dataImportApi.cancelBatch)).toHaveBeenCalledTimes(1)
-    const dialog = wrapper.get('[data-test="import-cancel-dialog"]')
+    const dialog = bodyDom().get('[data-test="import-cancel-dialog"]')
     expect(dialog.text()).toContain('不能取消')
     expect(wrapper.find('[data-test="import-cancelled"]').exists()).toBe(false)
     wrapper.unmount()

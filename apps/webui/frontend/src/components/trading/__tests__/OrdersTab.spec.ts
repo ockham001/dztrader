@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import OrdersTab from '../OrdersTab.vue'
 import {
@@ -167,10 +167,20 @@ function headerColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
 }
 
 /** 面板行当前的顺序（含隐藏列） */
-function dialogColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
-  return wrapper.findAll('[data-test^="td-column-row-"]')
+function dialogColumnKeys(): string[] {
+  return bodyDom().findAll('[data-test^="td-column-row-"]')
     .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
 }
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
+// 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+afterEach(() => {
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+})
 
 describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', () => {
   beforeEach(() => {
@@ -319,15 +329,15 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     expect(nameCell.attributes('aria-label')).toBe('查看账户 主账户 的账户 ID')
 
     // 点击 → 同一个详情弹窗展示名称 + 行内 account_id；不导出、不离开表格
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     await nameCell.trigger('click')
-    expect(wrapper.get('.ds-dialog__title').text()).toBe('账户详情')
-    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('主账户')
-    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    expect(bodyDom().get('.ds-dialog__title').text()).toBe('账户详情')
+    expect(bodyDom().get('[data-test="td-account-detail-name"]').text()).toBe('主账户')
+    expect(bodyDom().get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
 
     // 关闭后回到表格（弹窗由本 tab 持有，虚拟滚动行内不放模态）
-    await wrapper.get('.ds-dialog__close').trigger('click')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await bodyDom().get('.ds-dialog__close').trigger('click')
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -634,7 +644,7 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(rowEl.attributes('title')).toBeUndefined()
       await rowEl.trigger('dblclick')
       await nextTick()
-      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
       wrapper.unmount()
     } finally {
       localStorage.removeItem('user_info')
@@ -1101,17 +1111,17 @@ describe('OrdersTab（#854 列状态机制）', () => {
 
   it('工具条「列」按钮打开对话框：面板行 = 生效顺序的全部列（含隐藏列）', async () => {
     const wrapper = await mountLoaded()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
     await openColumnSettings(wrapper)
-    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
     // 面板共 15 行，行顺序 = 生效顺序（= 表头顺序）
-    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
-    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(15)
-    expect(dialogColumnKeys(wrapper)).toEqual(headerColumnKeys(wrapper))
+    expect(dialogColumnKeys()).toEqual(DEFAULT_KEYS)
+    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(15)
+    expect(dialogColumnKeys()).toEqual(headerColumnKeys(wrapper))
 
-    await wrapper.get('[data-test="td-column-settings-close"]').trigger('click')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1119,13 +1129,13 @@ describe('OrdersTab（#854 列状态机制）', () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
 
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
     await nextTick()
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
     const timeCell = wrapper.find('.stub-row .td-order__col--time').element as HTMLElement
     expect(timeCell.style.display).toBe('none')
     // 面板行仍在（含隐藏列），否则用户没有任何入口把它勾回来
-    expect(wrapper.find('[data-test="td-column-row-time"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-column-row-time"]').exists()).toBe(true)
     // 一次读写：顺序（含隐藏列）与显隐在同一个状态对象里
     expect(storedOrdersState()).toMatchObject({
       version: TABLE_COLUMN_STATE_VERSION,
@@ -1134,7 +1144,7 @@ describe('OrdersTab（#854 列状态机制）', () => {
     expect((storedOrdersState().visible as string[])).not.toContain('time')
 
     // 勾回：表头与数据行立即恢复
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
     await nextTick()
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(true)
     expect((wrapper.find('.stub-row .td-order__col--time').element as HTMLElement).style.display)
@@ -1146,9 +1156,9 @@ describe('OrdersTab（#854 列状态机制）', () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
 
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
-    expect(dialogColumnKeys(wrapper)).toEqual(PRICE_UP_KEYS)
+    expect(dialogColumnKeys()).toEqual(PRICE_UP_KEYS)
     expect(headerColumnKeys(wrapper)).toEqual(PRICE_UP_KEYS)
     // 数据行 DOM 不重排（逐列硬编码），视觉顺序靠 flex order：第 i 个硬编码单元格的 order
     // 必须等于它在生效顺序里的位置（+1 给行选择列让位）
@@ -1160,9 +1170,9 @@ describe('OrdersTab（#854 列状态机制）', () => {
     )
 
     // 下移回原位：三处一起回到默认顺序
-    await wrapper.get('[data-test="td-column-down-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-down-price"]').trigger('click')
     await nextTick()
-    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(dialogColumnKeys()).toEqual(DEFAULT_KEYS)
     expect(headerColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
     wrapper.unmount()
   })
@@ -1170,8 +1180,8 @@ describe('OrdersTab（#854 列状态机制）', () => {
   it('顺序与显隐持久化：重挂载后保持（同一个对象，一次读写）', async () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
     const visibleAfter = headerColumnKeys(wrapper)
     wrapper.unmount()
@@ -1181,7 +1191,7 @@ describe('OrdersTab（#854 列状态机制）', () => {
     expect(headerColumnKeys(refreshed)).toEqual(visibleAfter)
     expect(refreshed.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
     await openColumnSettings(refreshed)
-    expect(dialogColumnKeys(refreshed)).toEqual(PRICE_UP_KEYS)
+    expect(dialogColumnKeys()).toEqual(PRICE_UP_KEYS)
     // 旧列宽键不参与新状态（避免两套持久化并存）
     expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
     refreshed.unmount()
@@ -1195,8 +1205,8 @@ describe('OrdersTab（#854 列状态机制）', () => {
     await flushPromises()
 
     await openColumnSettings(wrapper)
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
 
     await wrapper.find('[data-test="td-export-start"]').trigger('click')
@@ -1216,17 +1226,17 @@ describe('OrdersTab（#854 列状态机制）', () => {
   it('恢复默认：直接执行（无二次确认）+ toast 撤销入口可回到恢复前状态', async () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
-    const previousKeys = dialogColumnKeys(wrapper)
+    const previousKeys = dialogColumnKeys()
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
 
-    await wrapper.get('[data-test="td-column-restore-defaults"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
     await nextTick()
     // 直接执行：面板仍只有这一层对话框（没有确认弹窗），状态已回默认
-    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
+    expect(dialogColumnKeys()).toEqual(DEFAULT_KEYS)
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(true)
     expect(storedOrdersState()).toMatchObject({ order: DEFAULT_KEYS, visible: DEFAULT_KEYS })
 
@@ -1240,7 +1250,7 @@ describe('OrdersTab（#854 列状态机制）', () => {
     // 撤销 = 恢复前状态原样写回（顺序 / 显隐 / 宽度都在同一份快照里）
     toast.runAction(item.id)
     await nextTick()
-    expect(dialogColumnKeys(wrapper)).toEqual(previousKeys)
+    expect(dialogColumnKeys()).toEqual(previousKeys)
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
     expect(toast.items).toHaveLength(0)
     wrapper.unmount()
@@ -1257,14 +1267,14 @@ describe('OrdersTab（#854 列状态机制）', () => {
     expect(dateHeaderWidth(wrapper.element)).toBe(startWidth + 60)
 
     await openColumnSettings(wrapper)
-    const resetButton = wrapper.get('[data-test="td-column-reset-widths"]')
+    const resetButton = bodyDom().get('[data-test="td-column-reset-widths"]')
     expect(resetButton.attributes('disabled')).toBeUndefined()
     await resetButton.trigger('click')
     await nextTick()
 
     expect(dateHeaderWidth(wrapper.element)).toBe(startWidth)
     // 按钮回到禁用态（没有覆盖可重置）
-    expect(wrapper.get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeDefined()
+    expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeDefined()
     expect(storedOrdersState()).toMatchObject({
       widths: {},
       order: DEFAULT_KEYS,
@@ -1336,7 +1346,7 @@ describe('OrdersTab（#859 列偏好跨设备同步）', () => {
 
     // 服务端有该页面条目 → 以服务端为准（经 hydrate → 同一套 normalize）
     await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
-    expect(dialogColumnKeys(wrapper)).toEqual(VIEW_ORDER)
+    expect(dialogColumnKeys()).toEqual(VIEW_ORDER)
     // 远端显隐生效：时间列不渲染，价格列仍在
     expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
     expect(wrapper.find('.td-orders__header .td-order__col--price').exists()).toBe(true)
@@ -1364,7 +1374,7 @@ describe('OrdersTab（#859 列偏好跨设备同步）', () => {
     await flushPromises()
 
     await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
-    await wrapper.get('[data-test="td-column-up-date"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-up-date"]').trigger('click')
     await flushPromises()
 
     // 价格 -> 日期互换后的顺序：date 前移到第一位
@@ -1400,7 +1410,7 @@ describe('OrdersTab（#859 列偏好跨设备同步）', () => {
 
     await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
     // 默认顺序里 date 已是首列（上移按钮禁用），用价格列上移制造一次真实写入
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await flushPromises()
 
     expect(userPreferencesApi.put).not.toHaveBeenCalled()

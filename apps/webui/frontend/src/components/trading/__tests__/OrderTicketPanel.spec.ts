@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
+import postcss, { type Root, type Rule } from 'postcss'
 import OrderTicketPanel from '../OrderTicketPanel.vue'
 import { ApiError } from '@/api/client'
 import { tdApi } from '@/api/td'
@@ -679,5 +680,110 @@ describe('候选来源不依赖页面级 store（#554 AC：不订阅交易推送
     expect(useTdPositionsStore().rows).toHaveLength(1)
     expect(wrapper.find(`#${listId}`).findAll('option').map(option => option.attributes('value')))
       .toEqual(['ag2701', 'cu2701', 'rb2701'])
+  })
+})
+
+// #1119 下单板禁选（DESIGN.md「Order ticket → Text selection is off, editing is on」）：
+// jsdom 不计算 scoped 样式，规则形态只能对 SFC 的 <style scoped> 做文本/AST 断言。
+// 锁五件事：
+//   1. 面板根 `.order-ticket` 禁用文本选择（含 -webkit-），并抑制非编辑区长按调用菜单；
+//   2. input / textarea / select / [contenteditable] 恢复 user-select: text 与默认 callout；
+//   3. 所有选择规则都必须以 `.order-ticket` 为根（不得写成全局裸规则波及其它浮窗/模态）；
+//   4. `-webkit-touch-callout: none` 只出现在面板根，编辑区恢复为 default；
+//   5. 反向自证：未收进 `.order-ticket` 的规则被判红。
+const ORDER_TICKET_SFC_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'OrderTicketPanel.vue')
+const orderTicketSfcSource = readFileSync(ORDER_TICKET_SFC_PATH, 'utf8')
+const orderTicketStyleSource = /<style\b[^>]*>([\s\S]*?)<\/style>/.exec(orderTicketSfcSource)?.[1] ?? ''
+const orderTicketStyleRoot = postcss.parse(orderTicketStyleSource, { from: ORDER_TICKET_SFC_PATH })
+
+function styleRulesWithSelector(root: Root, selector: string): Rule[] {
+  const out: Rule[] = []
+  root.walkRules((rule) => {
+    if ((rule.selectors ?? []).map((s) => s.trim()).includes(selector)) out.push(rule)
+  })
+  return out
+}
+
+function styleRuleDecl(rule: Rule, prop: string): string | undefined {
+  let value: string | undefined
+  rule.walkDecls((decl) => {
+    if (decl.prop.trim().toLowerCase() === prop) value = decl.value.trim()
+  })
+  return value
+}
+
+/** 声明了选择/长按相关属性（含 -webkit- 前缀）却未以 .order-ticket 为根的选择器 */
+function unrootedSelectionSelectors(root: Root): string[] {
+  const offenders: string[] = []
+  root.walkRules((rule) => {
+    let selectionRelated = false
+    rule.walkDecls(/^(-webkit-)?(?:user-select|touch-callout)$/, () => {
+      selectionRelated = true
+    })
+    if (!selectionRelated) return
+    for (const selector of rule.selectors ?? []) {
+      const trimmed = selector.trim()
+      if (!trimmed.startsWith('.order-ticket')) offenders.push(trimmed)
+    }
+  })
+  return offenders
+}
+
+describe('#1119 下单板禁选（仅 .order-ticket 作用域，编辑区可选中）', () => {
+  it('面板根禁用文本选择（含 -webkit-）并抑制非编辑区长按调用菜单', () => {
+    const rules = styleRulesWithSelector(orderTicketStyleRoot, '.order-ticket')
+    expect(rules.length, '缺少 .order-ticket 根规则').toBeGreaterThan(0)
+    const rootRule = rules[0]
+    expect(styleRuleDecl(rootRule, 'user-select')).toBe('none')
+    expect(styleRuleDecl(rootRule, '-webkit-user-select')).toBe('none')
+    expect(styleRuleDecl(rootRule, '-webkit-touch-callout')).toBe('none')
+  })
+
+  it('input / textarea / select / [contenteditable] 恢复 user-select: text 与默认长按菜单', () => {
+    for (const selector of [
+      '.order-ticket input',
+      '.order-ticket textarea',
+      '.order-ticket select',
+      '.order-ticket [contenteditable]',
+    ]) {
+      const rules = styleRulesWithSelector(orderTicketStyleRoot, selector)
+      expect(rules.length, `缺少恢复规则 ${selector}`).toBeGreaterThan(0)
+      const rule = rules[rules.length - 1]
+      expect(styleRuleDecl(rule, 'user-select'), `${selector} 未恢复 user-select: text`).toBe('text')
+      expect(styleRuleDecl(rule, '-webkit-user-select'), `${selector} 未恢复 -webkit-user-select: text`).toBe('text')
+      expect(styleRuleDecl(rule, '-webkit-touch-callout'), `${selector} 未恢复默认长按菜单`).toBe('default')
+    }
+  })
+
+  it('规则局限于 .order-ticket：不存在未收进面板根的 user-select / touch-callout 规则', () => {
+    const offenders = unrootedSelectionSelectors(orderTicketStyleRoot)
+    expect(offenders, `存在未收进 .order-ticket 的禁选/长按规则：\n${offenders.join('\n')}`).toEqual([])
+  })
+
+  it('长按调用菜单只在面板根抑制，编辑区恢复 default', () => {
+    const suppressing: string[] = []
+    orderTicketStyleRoot.walkRules((rule) => {
+      rule.walkDecls('-webkit-touch-callout', (decl) => {
+        if (decl.value.trim() === 'none') {
+          for (const selector of rule.selectors ?? []) suppressing.push(selector.trim())
+        }
+      })
+    })
+    expect(suppressing).toEqual(['.order-ticket'])
+  })
+
+  it('反向自证：未收进 .order-ticket 的禁选规则被判红，合规样例判绿', () => {
+    const bad = postcss.parse(`
+      .other-window { user-select: none; -webkit-user-select: none; }
+      input { -webkit-touch-callout: default; }
+      .order-ticket { -webkit-touch-callout: none; }
+    `)
+    expect(unrootedSelectionSelectors(bad)).toEqual(['.other-window', 'input'])
+
+    const good = postcss.parse(`
+      .order-ticket { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+      .order-ticket input, .order-ticket textarea { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
+    `)
+    expect(unrootedSelectionSelectors(good)).toEqual([])
   })
 })

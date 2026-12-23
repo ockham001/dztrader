@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import TdAccountTransferDialog from '../TdAccountTransferDialog.vue'
@@ -38,6 +38,9 @@ function loginAs(id: number, role: 'admin' | 'user' = 'admin'): void {
     created_at: '2026-08-01',
   }
 }
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
 
 function mountDialog(overrides: Partial<{
   open: boolean
@@ -93,38 +96,38 @@ interface FillOptions {
   toConfirm?: boolean
 }
 
-async function fill(w: VueWrapper, options: FillOptions = {}): Promise<void> {
+async function fill(options: FillOptions = {}): Promise<void> {
   if (options.direction === 'out') {
-    await w.find('[data-test="td-transfer-direction-out"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-direction-out"]').trigger('click')
   }
   if (options.custType === 1) {
-    await w.find('[data-test="td-transfer-cust-type-1"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-cust-type-1"]').trigger('click')
   }
-  await w.find('[data-test="td-transfer-amount"]').setValue(options.amount ?? DEFAULTS.amount)
-  await w.find('[data-test="td-transfer-bank-id"]').setValue(options.bankId ?? DEFAULTS.bankId)
-  await w.find('[data-test="td-transfer-bank-account"]')
+  await bodyDom().find('[data-test="td-transfer-amount"]').setValue(options.amount ?? DEFAULTS.amount)
+  await bodyDom().find('[data-test="td-transfer-bank-id"]').setValue(options.bankId ?? DEFAULTS.bankId)
+  await bodyDom().find('[data-test="td-transfer-bank-account"]')
     .setValue(options.bankAccount ?? DEFAULTS.bankAccount)
-  await w.find('[data-test="td-transfer-bank-password"]')
+  await bodyDom().find('[data-test="td-transfer-bank-password"]')
     .setValue(options.bankPassword ?? DEFAULTS.bankPassword)
-  await w.find('[data-test="td-transfer-future-password"]')
+  await bodyDom().find('[data-test="td-transfer-future-password"]')
     .setValue(options.futurePassword ?? DEFAULTS.futurePassword)
-  await w.find('[data-test="td-transfer-currency"]').setValue(options.currency ?? DEFAULTS.currency)
+  await bodyDom().find('[data-test="td-transfer-currency"]').setValue(options.currency ?? DEFAULTS.currency)
   if (options.toConfirm !== false) {
-    await w.find('[data-test="td-transfer-next"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
     await nextTick()
   }
 }
 
-async function submitToWaiting(w: VueWrapper, requestId = 42): Promise<void> {
+async function submitToWaiting(requestId = 42): Promise<void> {
   vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: requestId })
-  await w.find('[data-test="td-transfer-submit"]').trigger('click')
+  await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
   await flushPromises()
 }
 
-async function toWaiting(w: VueWrapper, requestId = 42): Promise<void> {
-  await fill(w)
-  await submitToWaiting(w, requestId)
-  expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+async function toWaiting(requestId = 42): Promise<void> {
+  await fill()
+  await submitToWaiting(requestId)
+  expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
 }
 
 function deferred<T>() {
@@ -151,38 +154,42 @@ afterEach(() => {
   vi.useRealTimers()
   wrapper?.unmount()
   wrapper = null
+  // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+  const leaked = document.body.querySelector('[role="dialog"]')
   document.body.innerHTML = ''
+  document.body.style.overflow = ''
   resetTdTransferForTest()
   resetOverlayStackForTest()
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
 })
 
 describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
   it('打开默认入金；label↔input 经 useFieldId 配对；客户类型默认个人；币种默认 CNY；密码字段 type=password', () => {
-    const w = mountDialog()
+    mountDialog()
 
-    expect(w.text()).toContain('交易账户出入金')
-    expect(w.find('[data-test="td-transfer-account"]').text()).toContain('主账户')
-    const inBtn = w.find('[data-test="td-transfer-direction-in"]')
-    const outBtn = w.find('[data-test="td-transfer-direction-out"]')
+    expect(bodyDom().text()).toContain('交易账户出入金')
+    expect(bodyDom().find('[data-test="td-transfer-account"]').text()).toContain('主账户')
+    const inBtn = bodyDom().find('[data-test="td-transfer-direction-in"]')
+    const outBtn = bodyDom().find('[data-test="td-transfer-direction-out"]')
     expect(inBtn.attributes('aria-pressed')).toBe('true')
     expect(outBtn.attributes('aria-pressed')).toBe('false')
     // 方向切换用中性选中态（不引入红涨绿跌色）
     expect(inBtn.classes()).toContain('ds-btn--primary')
     expect(outBtn.classes()).toContain('ds-btn--secondary')
     expect(outBtn.classes()).not.toContain('ds-btn--danger')
-    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('银行账户转入期货账户')
-    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('202001')
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('银行账户转入期货账户')
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('202001')
 
-    const amountInput = w.find('[data-test="td-transfer-amount"]')
+    const amountInput = bodyDom().find('[data-test="td-transfer-amount"]')
     expect(amountInput.attributes('inputmode')).toBe('decimal')
-    const bankPwd = w.find('[data-test="td-transfer-bank-password"]')
-    const futurePwd = w.find('[data-test="td-transfer-future-password"]')
+    const bankPwd = bodyDom().find('[data-test="td-transfer-bank-password"]')
+    const futurePwd = bodyDom().find('[data-test="td-transfer-future-password"]')
     expect(bankPwd.attributes('type')).toBe('password')
     expect(futurePwd.attributes('type')).toBe('password')
     expect(bankPwd.attributes('autocomplete')).toBe('off')
     expect(futurePwd.attributes('autocomplete')).toBe('off')
 
-    const labels = w.findAll('label')
+    const labels = bodyDom().findAll('label')
     expect(labels.map(label => label.text()))
       .toEqual(['金额', '银行代码', '银行账号', '银行密码', '资金密码', '币种'])
     const ids: string[] = []
@@ -190,22 +197,22 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
       const forId = label.attributes('for')
       expect(forId, 'label 缺少 for').toBeTruthy()
       ids.push(forId!)
-      const target = w.find(`[id="${forId}"]`)
+      const target = bodyDom().find(`[id="${forId}"]`)
       expect(target.exists(), `label for=${forId} 未关联控件`).toBe(true)
       expect(target.element.tagName).toBe('INPUT')
     }
     expect(new Set(ids).size).toBe(6)
 
-    expect(w.find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('false')
-    expect((w.find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('false')
+    expect((bodyDom().find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
 
-    const groups = w.findAll('[role="group"]')
+    const groups = bodyDom().findAll('[role="group"]')
     expect(groups).toHaveLength(2)
     const groupLabels = groups.map(group => {
       const labelledby = group.attributes('aria-labelledby')
       expect(labelledby).toBeTruthy()
-      const labelEl = w.find(`[id="${labelledby}"]`)
+      const labelEl = bodyDom().find(`[id="${labelledby}"]`)
       expect(labelEl.exists(), `aria-labelledby=${labelledby} 未指向元素`).toBe(true)
       return labelEl.text()
     })
@@ -214,27 +221,27 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
   })
 
   it('切换出金与客户类型：选中态与提示更新，表单值保留', async () => {
-    const w = mountDialog()
-    await fill(w, { toConfirm: false, amount: '88.5' })
+    mountDialog()
+    await fill({ toConfirm: false, amount: '88.5' })
 
-    await w.find('[data-test="td-transfer-direction-out"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-direction-out"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('false')
-    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('期货账户转出至银行账户')
-    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('202002')
-    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('88.5')
+    await bodyDom().find('[data-test="td-transfer-direction-out"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-direction-out"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('false')
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('期货账户转出至银行账户')
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('202002')
+    expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('88.5')
 
-    await w.find('[data-test="td-transfer-cust-type-1"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('false')
+    await bodyDom().find('[data-test="td-transfer-cust-type-1"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('false')
   })
 
   it('金额校验：空/0/负/三位小数/非数字在「下一步」本地拦下（role=alert），不发请求', async () => {
-    const w = mountDialog()
-    await fill(w, { amount: '', toConfirm: false })
-    await w.find('[data-test="td-transfer-next"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-error"]').attributes('role')).toBe('alert')
-    expect(w.find('[data-test="td-transfer-error"]').text()).toContain('请输入转账金额')
+    mountDialog()
+    await fill({ amount: '', toConfirm: false })
+    await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').attributes('role')).toBe('alert')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').text()).toContain('请输入转账金额')
 
     const cases: ReadonlyArray<{ amount: string; message: string }> = [
       { amount: '0', message: '金额必须大于 0' },
@@ -245,19 +252,19 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
       { amount: '1e3', message: '金额格式不正确' },
     ]
     for (const item of cases) {
-      await fill(w, { amount: item.amount, toConfirm: false })
-      await w.find('[data-test="td-transfer-next"]').trigger('click')
-      const error = w.find('[data-test="td-transfer-error"]')
+      await fill({ amount: item.amount, toConfirm: false })
+      await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
+      const error = bodyDom().find('[data-test="td-transfer-error"]')
       expect(error.exists()).toBe(true)
       expect(error.attributes('role')).toBe('alert')
       expect(error.text()).toContain(item.message)
-      expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="td-transfer-submit"]').exists()).toBe(false)
       expect(tdApi.submitTransfer).not.toHaveBeenCalled()
     }
   })
 
   it('必填校验：逐个缺失字段本地拦下，不发请求', async () => {
-    const w = mountDialog()
+    mountDialog()
     const cases: ReadonlyArray<{ options: FillOptions; message: string }> = [
       { options: { bankId: '' }, message: '请输入银行代码' },
       { options: { bankAccount: '' }, message: '请输入银行账号' },
@@ -266,18 +273,18 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
       { options: { currency: '' }, message: '请输入币种' },
     ]
     for (const item of cases) {
-      await fill(w, { ...item.options, toConfirm: false })
-      await w.find('[data-test="td-transfer-next"]').trigger('click')
-      const error = w.find('[data-test="td-transfer-error"]')
+      await fill({ ...item.options, toConfirm: false })
+      await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
+      const error = bodyDom().find('[data-test="td-transfer-error"]')
       expect(error.exists()).toBe(true)
       expect(error.text()).toContain(item.message)
-      expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="td-transfer-submit"]').exists()).toBe(false)
     }
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
   })
 
   it('协议字节上限（bank_id≤3 / bank_account≤40 / 密码≤40 / currency_id≤3）本地拦截；错误文案不含密码值', async () => {
-    const w = mountDialog()
+    mountDialog()
     const long = 'a'.repeat(41)
     const cases: ReadonlyArray<{ options: FillOptions; message: string }> = [
       { options: { bankId: 'abcd' }, message: '银行代码不能超过 3 字节' },
@@ -288,16 +295,16 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
       { options: { currency: 'USDD' }, message: '币种不能超过 3 字节' },
     ]
     for (const item of cases) {
-      await fill(w, { ...item.options, toConfirm: false })
-      await w.find('[data-test="td-transfer-next"]').trigger('click')
-      const error = w.find('[data-test="td-transfer-error"]')
+      await fill({ ...item.options, toConfirm: false })
+      await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
+      const error = bodyDom().find('[data-test="td-transfer-error"]')
       expect(error.exists()).toBe(true)
       expect(error.attributes('role')).toBe('alert')
       expect(error.text()).toContain(item.message)
       expect(error.text()).not.toContain(DEFAULTS.bankPassword)
       expect(error.text()).not.toContain(DEFAULTS.futurePassword)
       expect(error.text()).not.toContain(long)
-      expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+      expect(bodyDom().find('[data-test="td-transfer-submit"]').exists()).toBe(false)
     }
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
   })
@@ -305,10 +312,10 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
 
 describe('TdAccountTransferDialog · 二次确认与提交', () => {
   it('确认摘要含方向/金额/银行/客户类型/币种且不含密码；返回修改不请求；确认后调用 submitTransfer 并进入等待态', async () => {
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
 
-    const summary = w.find('[data-test="td-transfer-confirm-summary"]')
+    const summary = bodyDom().find('[data-test="td-transfer-confirm-summary"]')
     expect(summary.exists()).toBe(true)
     expect(summary.text()).toContain('入金')
     expect(summary.text()).toContain('1000')
@@ -316,22 +323,22 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
     expect(summary.text()).toContain('1')
     expect(summary.text()).toContain('6222020200112233')
     expect(summary.text()).toContain('个人')
-    expect(w.find('[data-test="td-transfer-confirm-impact"]').attributes('role')).toBe('status')
-    expect(w.find('[data-test="td-transfer-dialog"]').text()).not.toContain(DEFAULTS.bankPassword)
-    expect(w.find('[data-test="td-transfer-dialog"]').text()).not.toContain(DEFAULTS.futurePassword)
+    expect(bodyDom().find('[data-test="td-transfer-confirm-impact"]').attributes('role')).toBe('status')
+    expect(bodyDom().find('[data-test="td-transfer-dialog"]').text()).not.toContain(DEFAULTS.bankPassword)
+    expect(bodyDom().find('[data-test="td-transfer-dialog"]').text()).not.toContain(DEFAULTS.futurePassword)
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
 
     // 返回修改：保留输入、回到表单，不发请求
-    await w.find('[data-test="td-transfer-back"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-back"]').trigger('click')
     await nextTick()
-    expect(w.find('[data-test="td-transfer-next"]').exists()).toBe(true)
-    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('1000')
+    expect(bodyDom().find('[data-test="td-transfer-next"]').exists()).toBe(true)
+    expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('1000')
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
 
-    await w.find('[data-test="td-transfer-next"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
     await nextTick()
     vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: 42 })
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
@@ -345,19 +352,19 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
       currency_id: 'CNY',
       cust_type: 0,
     })
-    const waiting = w.find('[data-test="td-transfer-waiting"]')
+    const waiting = bodyDom().find('[data-test="td-transfer-waiting"]')
     expect(waiting.exists()).toBe(true)
     expect(waiting.attributes('role')).toBe('status')
     expect(waiting.text()).toContain('已提交，等待柜台/银行结果')
-    expect(w.text()).toContain('30 秒内未收到结果会提示')
+    expect(bodyDom().text()).toContain('30 秒内未收到结果会提示')
     // HTTP 200 不当作到账：不出现成功终态
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-dialog"]').text()).not.toContain('转账成功')
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-dialog"]').text()).not.toContain('转账成功')
   })
 
   it('出金 + 机构 + 自定义币种/金额：摘要与请求体同值（amount 为数字）', async () => {
-    const w = mountDialog()
-    await fill(w, {
+    mountDialog()
+    await fill({
       direction: 'out',
       custType: 1,
       currency: 'USD',
@@ -366,7 +373,7 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
       bankAccount: '6222000000000002',
     })
 
-    const summary = w.find('[data-test="td-transfer-confirm-summary"]')
+    const summary = bodyDom().find('[data-test="td-transfer-confirm-summary"]')
     expect(summary.text()).toContain('出金')
     expect(summary.text()).toContain('100.50')
     expect(summary.text()).toContain('USD')
@@ -374,7 +381,7 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
     expect(summary.text()).toContain('6222000000000002')
 
     vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: 51 })
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
     expect(tdApi.submitTransfer).toHaveBeenCalledWith('account_001', {
@@ -393,17 +400,17 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
     const pendingRequest = deferred<{ ok: true; request_id: number }>()
     vi.mocked(tdApi.submitTransfer).mockImplementation(() => pendingRequest.promise)
     const w = mountDialog()
-    await fill(w)
+    await fill()
 
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-submit"]').attributes('disabled')).toBeDefined()
-    expect(w.find('[data-test="td-transfer-submit"]').text()).toContain('提交中')
-    expect(w.find('[data-test="td-transfer-back"]').attributes('disabled')).toBeDefined()
-    expect(w.find('[data-test="td-transfer-dialog"]').attributes('aria-busy')).toBe('true')
-    expect(w.find('[data-test="td-transfer-dialog"]').attributes('data-step')).toBe('submitting')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-submit"]').attributes('disabled')).toBeDefined()
+    expect(bodyDom().find('[data-test="td-transfer-submit"]').text()).toContain('提交中')
+    expect(bodyDom().find('[data-test="td-transfer-back"]').attributes('disabled')).toBeDefined()
+    expect(bodyDom().find('[data-test="td-transfer-dialog"]').attributes('aria-busy')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-dialog"]').attributes('data-step')).toBe('submitting')
 
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
-    await w.find('.ds-dialog__close').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('.ds-dialog__close').trigger('click')
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await nextTick()
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
@@ -411,51 +418,52 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
 
     pendingRequest.resolve({ ok: true, request_id: 42 })
     await flushPromises()
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
   })
 
   it('HTTP 200 但 request_id 非法（0）：进入失败终态，不进入等待', async () => {
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: 0 })
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.exists()).toBe(true)
     expect(error.attributes('role')).toBe('alert')
     expect(error.text()).toContain('服务端未返回有效的请求编号')
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
   })
 })
 
 describe('TdAccountTransferDialog · WS 结果与终态', () => {
   it('RSP 失败立即失败并展示 error_msg（role=alert），清空密码字段、不自动关闭', async () => {
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
     notifyTdTransferRsp(transferRsp({ request_id: 42, error_id: 3, error_msg: 'CTP:银行密码错误' }))
     await nextTick()
 
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.exists()).toBe(true)
     expect(error.attributes('role')).toBe('alert')
     expect(error.text()).toBe('CTP:银行密码错误')
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
-    expect(w.findAll('input')).toHaveLength(0)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
+    expect(bodyDom().findAll('input')).toHaveLength(0)
     expect(w.emitted('close')).toBeUndefined()
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
   })
 
   it('RSP error_msg 为空用带错误码的中文兜底；error_msg 回显密码值时同样回落兜底', async () => {
     const w = mountDialog()
-    await toWaiting(w, 43)
+    await toWaiting(43)
     notifyTdTransferRsp(transferRsp({ request_id: 43, error_id: 1, error_msg: '' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-error"]').text()).toBe('转账失败（错误码 1）')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').text()).toBe('转账失败（错误码 1）')
+    w.unmount()
 
-    const w2 = mountDialog({ accountId: 'account_002' })
-    await toWaiting(w2, 44)
+    mountDialog({ accountId: 'account_002' })
+    await toWaiting(44)
     notifyTdTransferRsp(transferRsp({
       account_id: 'account_002',
       request_id: 44,
@@ -463,161 +471,163 @@ describe('TdAccountTransferDialog · WS 结果与终态', () => {
       error_msg: `rejected ${DEFAULTS.bankPassword} ${DEFAULTS.futurePassword}`,
     }))
     await nextTick()
-    const error = w2.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.text()).toBe('转账失败（错误码 2）')
-    expect(w2.text()).not.toContain(DEFAULTS.bankPassword)
-    expect(w2.text()).not.toContain(DEFAULTS.futurePassword)
+    expect(bodyDom().text()).not.toContain(DEFAULTS.bankPassword)
+    expect(bodyDom().text()).not.toContain(DEFAULTS.futurePassword)
   })
 
   it('RSP error_id==0 不当作成功：忽略且不解除超时', async () => {
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.useFakeTimers()
-    await submitToWaiting(w, 45)
+    await submitToWaiting(45)
 
     notifyTdTransferRsp(transferRsp({ request_id: 45, error_id: 0, error_msg: '' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
 
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
   })
 
   it('RTN 成功更新终态（role=status），清空密码字段、不自动关闭；错账户/错编号/0 不改状态，重复结果幂等', async () => {
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
 
     // 不匹配结果一律忽略
     notifyTdTransferRtn(transferRsp({ request_id: 42, account_id: 'account_999' }))
     notifyTdTransferRtn(transferRsp({ request_id: 43, account_id: 'account_001', error_id: 5, error_msg: 'wrong id' }))
     notifyTdTransferRsp(transferRsp({ request_id: 0, account_id: 'account_001', error_id: 5, error_msg: 'no id' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(false)
 
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    const result = w.find('[data-test="td-transfer-result"]')
+    const result = bodyDom().find('[data-test="td-transfer-result"]')
     expect(result.exists()).toBe(true)
     expect(result.attributes('role')).toBe('status')
     expect(result.text()).toContain('转账成功')
     expect(result.text()).toContain('入金')
     expect(result.text()).toContain('1000')
     expect(result.text()).toContain('CNY')
-    expect(w.findAll('input')).toHaveLength(0)
+    expect(bodyDom().findAll('input')).toHaveLength(0)
     expect(w.emitted('close')).toBeUndefined()
 
     // 终态后的重复/迟到失败结果不再改终态
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 5, error_msg: 'late failure' }))
     notifyTdTransferRsp(transferRsp({ request_id: 42, error_id: 5, error_msg: 'late rsp failure' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(false)
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
   })
 
   it('RTN 失败（error_id != 0）展示 error_msg 优先 / 空时错误码兜底', async () => {
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 3, error_msg: 'CTP:银行账户冻结' }))
     await nextTick()
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.attributes('role')).toBe('alert')
     expect(error.text()).toBe('CTP:银行账户冻结')
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    w.unmount()
 
-    const w2 = mountDialog({ accountId: 'account_002' })
-    await toWaiting(w2, 43)
+    mountDialog({ accountId: 'account_002' })
+    await toWaiting(43)
     notifyTdTransferRtn(transferRsp({
       account_id: 'account_002', request_id: 43, error_id: 5, error_msg: '   ',
     }))
     await nextTick()
-    expect(w2.find('[data-test="td-transfer-error"]').text()).toBe('转账失败（错误码 5）')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').text()).toBe('转账失败（错误码 5）')
   })
 
   it('RTN 被冲正（transfer_status="1"）：无论 error_id 是否为 0 均失败并标注「被冲正」', async () => {
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '1', error_msg: '' }))
     await nextTick()
-    const reversal = w.find('[data-test="td-transfer-error"]')
+    const reversal = bodyDom().find('[data-test="td-transfer-error"]')
     expect(reversal.attributes('role')).toBe('alert')
     expect(reversal.text()).toContain('被冲正')
     expect(reversal.text()).toContain('错误码 0')
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    w.unmount()
 
-    const w2 = mountDialog({ accountId: 'account_002' })
-    await toWaiting(w2, 43)
+    mountDialog({ accountId: 'account_002' })
+    await toWaiting(43)
     notifyTdTransferRtn(transferRsp({
       account_id: 'account_002', request_id: 43, error_id: 0, transfer_status: '1', error_msg: '银行冲正',
     }))
     await nextTick()
-    expect(w2.find('[data-test="td-transfer-error"]').text()).toBe('转账被冲正：银行冲正')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').text()).toBe('转账被冲正：银行冲正')
   })
 
   it('30 秒未收到 RTN：显示结果未确认、不自动重试不自动关闭；迟到匹配结果可更新终态一次，重复幂等', async () => {
     const w = mountDialog()
-    await fill(w)
+    await fill()
     vi.useFakeTimers()
-    await submitToWaiting(w, 42)
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    await submitToWaiting(42)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
 
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS - 1)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
 
     await vi.advanceTimersByTimeAsync(1)
     await nextTick()
-    const unconfirmed = w.find('[data-test="td-transfer-unconfirmed"]')
+    const unconfirmed = bodyDom().find('[data-test="td-transfer-unconfirmed"]')
     expect(unconfirmed.exists()).toBe(true)
     expect(unconfirmed.attributes('role')).toBe('status')
     expect(unconfirmed.text()).toContain('结果未确认')
     expect(unconfirmed.text()).toContain('30 秒内未收到柜台/银行转账结果')
     expect(unconfirmed.text()).toContain('请到转账流水/资金面板核对')
     expect(unconfirmed.text()).toContain('不会自动重试')
-    expect(w.find('.ds-dialog').exists()).toBe(true)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(true)
     expect(w.emitted('close')).toBeUndefined()
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
 
     // 迟到的匹配 RTN 仍可更新终态一次
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
 
     // 重复结果幂等：不再改终态、也不重发请求
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 3, error_msg: 'late failure' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(false)
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
   })
 
   it('未确认后迟到 RSP 失败仍可更新终态一次；之后重复结果不再改', async () => {
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.useFakeTimers()
-    await submitToWaiting(w, 42)
+    await submitToWaiting(42)
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
 
     notifyTdTransferRsp(transferRsp({ request_id: 42, error_id: 4, error_msg: 'late rsp failure' }))
     await nextTick()
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.exists()).toBe(true)
     expect(error.attributes('role')).toBe('alert')
     expect(error.text()).toBe('late rsp failure')
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
 
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
   })
 })
 
@@ -625,67 +635,67 @@ describe('TdAccountTransferDialog · 早到结果（WS 先于 HTTP 响应）', (
   it('早到 RTN 成功：HTTP 返回后立即收口为成功终态，不白等 30 秒', async () => {
     const pendingRequest = deferred<{ ok: true; request_id: number }>()
     vi.mocked(tdApi.submitTransfer).mockImplementation(() => pendingRequest.promise)
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.useFakeTimers()
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
 
     // HTTP 尚未返回：早到结果暂存，不直接改终态
     notifyTdTransferRtn(transferRsp({ request_id: 77, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-submit"]').attributes('disabled')).toBeDefined()
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-submit"]').attributes('disabled')).toBeDefined()
 
     pendingRequest.resolve({ ok: true, request_id: 77 })
     await flushPromises()
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
 
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(true)
   })
 
   it('早到 RSP 失败：HTTP 返回后立即失败终态', async () => {
     const pendingRequest = deferred<{ ok: true; request_id: number }>()
     vi.mocked(tdApi.submitTransfer).mockImplementation(() => pendingRequest.promise)
-    const w = mountDialog()
-    await fill(w)
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    mountDialog()
+    await fill()
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
 
     notifyTdTransferRsp(transferRsp({ request_id: 78, error_id: 2, error_msg: 'early bank reject' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(false)
 
     pendingRequest.resolve({ ok: true, request_id: 78 })
     await flushPromises()
     await nextTick()
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.exists()).toBe(true)
     expect(error.text()).toBe('early bank reject')
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
   })
 
   it('早到结果属于别的 request_id：HTTP 返回后不认领，仍进入等待并按超时收口', async () => {
     const pendingRequest = deferred<{ ok: true; request_id: number }>()
     vi.mocked(tdApi.submitTransfer).mockImplementation(() => pendingRequest.promise)
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.useFakeTimers()
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     notifyTdTransferRtn(transferRsp({ request_id: 77, error_id: 0, transfer_status: '0' }))
 
     pendingRequest.resolve({ ok: true, request_id: 79 })
     await flushPromises()
     await nextTick()
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
 
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(true)
   })
 })
 
@@ -707,37 +717,37 @@ describe('TdAccountTransferDialog · REST 预检失败与 HTTP 超时/网络错�
 
   it.each(REST_ERROR_CASES)('REST 预检失败 $status（$expected）：映射中文、不回显英文 error/机器码，退回表单可修正', async ({ status, body, expected }) => {
     vi.mocked(tdApi.submitTransfer).mockRejectedValue(new ApiError(status, body))
-    const w = mountDialog()
-    await fill(w)
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    mountDialog()
+    await fill()
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
-    const error = w.find('[data-test="td-transfer-error"]')
+    const error = bodyDom().find('[data-test="td-transfer-error"]')
     expect(error.exists()).toBe(true)
     expect(error.attributes('role')).toBe('alert')
     expect(error.text()).toContain(expected)
     expect(error.text()).not.toContain(body.error)
     if (body.code !== undefined) expect(error.text()).not.toContain(body.code)
-    expect(w.find('[data-test="td-transfer-next"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-next"]').exists()).toBe(true)
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
   })
 
   it('网络层失败（无响应）：按结果未确认处理而非失败；不自动重试、不关闭、不回显底层英文', async () => {
     vi.mocked(tdApi.submitTransfer).mockRejectedValue(new Error('Failed to fetch'))
     const w = mountDialog()
-    await fill(w)
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await fill()
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
-    const unconfirmed = w.find('[data-test="td-transfer-unconfirmed"]')
+    const unconfirmed = bodyDom().find('[data-test="td-transfer-unconfirmed"]')
     expect(unconfirmed.exists()).toBe(true)
     expect(unconfirmed.attributes('role')).toBe('status')
     expect(unconfirmed.text()).toContain('结果未确认')
     expect(unconfirmed.text()).toContain('请到转账流水/资金面板核对')
     expect(unconfirmed.text()).not.toContain('失败')
-    expect(w.text()).not.toContain('Failed to fetch')
-    expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-next"]').exists()).toBe(false)
+    expect(bodyDom().text()).not.toContain('Failed to fetch')
+    expect(bodyDom().find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-next"]').exists()).toBe(false)
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
     expect(w.emitted('close')).toBeUndefined()
   })
@@ -745,17 +755,17 @@ describe('TdAccountTransferDialog · REST 预检失败与 HTTP 超时/网络错�
   it('HTTP 超时（ApiTimeoutError）：只说结果未确认，不判失败、不自动重试', async () => {
     vi.mocked(tdApi.submitTransfer).mockRejectedValue(new ApiTimeoutError(10_000))
     const w = mountDialog()
-    await fill(w)
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await fill()
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
 
-    const unconfirmed = w.find('[data-test="td-transfer-unconfirmed"]')
+    const unconfirmed = bodyDom().find('[data-test="td-transfer-unconfirmed"]')
     expect(unconfirmed.exists()).toBe(true)
     expect(unconfirmed.attributes('role')).toBe('status')
     expect(unconfirmed.text()).toContain('超时')
     expect(unconfirmed.text()).toContain('结果未确认')
     expect(unconfirmed.text()).not.toContain('失败')
-    expect(w.find('[data-test="td-transfer-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-error"]').exists()).toBe(false)
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
     expect(w.emitted('close')).toBeUndefined()
   })
@@ -772,7 +782,7 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
     ]
     try {
       const w = mountDialog()
-      await toWaiting(w, 42)
+      await toWaiting(42)
 
       const stored = localStorage.getItem(STORAGE_KEY_USER1)
       expect(stored).not.toBeNull()
@@ -789,16 +799,16 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
         .toEqual(['bank_account', 'bank_id', 'currency_id', 'cust_type'])
       for (const secret of secrets) {
         expect(stored!).not.toContain(secret)
-        expect(w.text()).not.toContain(secret)
+        expect(bodyDom().text()).not.toContain(secret)
       }
       expect(sessionStorage.length).toBe(0)
 
       notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
       await nextTick()
-      const result = w.find('[data-test="td-transfer-result"]')
+      const result = bodyDom().find('[data-test="td-transfer-result"]')
       expect(result.exists()).toBe(true)
       expect(result.attributes('role')).toBe('status')
-      expect(w.findAll('input')).toHaveLength(0)
+      expect(bodyDom().findAll('input')).toHaveLength(0)
       for (const spy of consoleSpies) {
         for (const call of spy.mock.calls) {
           expect(JSON.stringify(call)).not.toContain(secrets[0])
@@ -807,21 +817,21 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
       }
 
       // 关闭 → 重开：非敏感四项回填、密码字段清空、结果不残留
-      await w.find('[data-test="td-transfer-close"]').trigger('click')
+      await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
       expect(w.emitted('close')).toBeTruthy()
       await w.setProps({ open: false })
       await w.setProps({ open: true })
       await nextTick()
-      expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-      expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('')
-      expect((w.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
-      expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+      expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+      expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('')
+      expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
+      expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
         .toBe('6222020200112233')
-      expect((w.find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
-      expect(w.find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
-      expect((w.find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
-      expect((w.find('[data-test="td-transfer-future-password"]').element as HTMLInputElement).value).toBe('')
-      expect(w.find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('true')
+      expect((bodyDom().find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
+      expect(bodyDom().find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
+      expect((bodyDom().find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
+      expect((bodyDom().find('[data-test="td-transfer-future-password"]').element as HTMLInputElement).value).toBe('')
+      expect(bodyDom().find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('true')
     } finally {
       for (const spy of consoleSpies) spy.mockRestore()
     }
@@ -829,12 +839,12 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
 
   it('关闭等待中弹窗：清定时器、取消订阅、密码清空；之后迟到匹配结果不改状态', async () => {
     const w = mountDialog()
-    await fill(w)
+    await fill()
     vi.useFakeTimers()
-    await submitToWaiting(w, 42)
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    await submitToWaiting(42)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
 
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     expect(w.emitted('close')).toBeTruthy()
     await w.setProps({ open: false })
     await nextTick()
@@ -844,22 +854,22 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
     await w.setProps({ open: true })
     await nextTick()
 
-    expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
-    expect((w.find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
-    expect((w.find('[data-test="td-transfer-future-password"]').element as HTMLInputElement).value).toBe('')
+    expect(bodyDom().find('[data-test="td-transfer-result"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(false)
+    expect((bodyDom().find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-future-password"]').element as HTMLInputElement).value).toBe('')
   })
 
   it('切换账户不串数据：各账户独立条目、回填对应四项；切回原账户恢复原值', async () => {
     const w = mountDialog()
     // 账户 1 提交成功
-    await fill(w, { bankAccount: '6222000000000001' })
+    await fill({ bankAccount: '6222000000000001' })
     vi.useFakeTimers()
-    await submitToWaiting(w, 42)
+    await submitToWaiting(42)
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     await w.setProps({ open: false })
     await nextTick()
 
@@ -867,25 +877,25 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
     await w.setProps({ accountId: 'account_002' })
     await w.setProps({ open: true })
     await nextTick()
-    expect((w.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('')
-    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value).toBe('')
-    expect((w.find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
-    expect(w.find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
+    expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
 
     // 账户 2 提交另一组非敏感值
-    await fill(w, {
+    await fill({
       bankId: '2',
       bankAccount: '6222000000000002',
       currency: 'USD',
       custType: 1,
       amount: '250',
     })
-    await submitToWaiting(w, 43)
+    await submitToWaiting(43)
     notifyTdTransferRtn(transferRsp({
       account_id: 'account_002', request_id: 43, error_id: 0, transfer_status: '0',
     }))
     await nextTick()
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     await w.setProps({ open: false })
     await nextTick()
 
@@ -906,48 +916,48 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
     // 重开账户 2：回填账户 2 的值
     await w.setProps({ open: true })
     await nextTick()
-    expect((w.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('2')
-    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+    expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('2')
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
       .toBe('6222000000000002')
-    expect((w.find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('USD')
-    expect(w.find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
-    expect((w.find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('USD')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
+    expect((bodyDom().find('[data-test="td-transfer-bank-password"]').element as HTMLInputElement).value).toBe('')
 
     // 开着弹窗切账户：重置并回填账户 1，不串账户 2
     await w.setProps({ accountId: 'account_001' })
     await nextTick()
-    expect((w.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
-    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+    expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
       .toBe('6222000000000001')
-    expect((w.find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
-    expect(w.find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
-    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-currency"]').element as HTMLInputElement).value).toBe('CNY')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-0"]').attributes('aria-pressed')).toBe('true')
+    expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('')
 
     await w.setProps({ accountId: 'account_002' })
     await nextTick()
-    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
       .toBe('6222000000000002')
-    expect(w.find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-cust-type-1"]').attributes('aria-pressed')).toBe('true')
   })
 
   it('用户隔离：换用户登录读不到上一用户的记忆，写入落到当前用户键', async () => {
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     await w.setProps({ open: false })
     w.unmount()
     wrapper = null
 
     loginAs(2)
-    const w2 = mountDialog()
+    mountDialog()
     // 用户 2 不读用户 1 的回填
-    expect((w2.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('')
-    expect((w2.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('')
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value).toBe('')
 
-    await fill(w2, { bankId: '9', bankAccount: '6222000000000009' })
-    await submitToWaiting(w2, 43)
+    await fill({ bankId: '9', bankAccount: '6222000000000009' })
+    await submitToWaiting(43)
     notifyTdTransferRtn(transferRsp({
       account_id: 'account_001', request_id: 43, error_id: 0, transfer_status: '0',
     }))
@@ -975,15 +985,15 @@ describe('TdAccountTransferDialog · 非敏感 localStorage 与密码安全', ()
   it('用户身份未知：回退无后缀键（不影响读写）', async () => {
     useAuthStore().user = null
     const w = mountDialog()
-    await toWaiting(w, 42)
+    await toWaiting(42)
     const stored = localStorage.getItem('dztrader:td-transfer-bank:v1')
     expect(stored).not.toBeNull()
     expect(JSON.parse(stored!)).toHaveProperty('account_001')
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     await w.setProps({ open: false })
     await w.setProps({ open: true })
     await nextTick()
-    expect((w.find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
+    expect((bodyDom().find('[data-test="td-transfer-bank-id"]').element as HTMLInputElement).value).toBe('1')
   })
 })
 
@@ -991,13 +1001,13 @@ describe('TdAccountTransferDialog · 无障碍', () => {
   it('Modal: role=dialog / aria-modal / aria-labelledby 指向标题；Esc 关闭最上层', async () => {
     const w = mountDialog()
     await nextTick()
-    const dialog = w.find('.ds-dialog')
+    const dialog = bodyDom().find('.ds-dialog')
     expect(dialog.exists()).toBe(true)
     expect(dialog.attributes('role')).toBe('dialog')
     expect(dialog.attributes('aria-modal')).toBe('true')
     const labelledby = dialog.attributes('aria-labelledby')
     expect(labelledby).toBeTruthy()
-    const title = w.find(`[id="${labelledby}"]`)
+    const title = bodyDom().find(`[id="${labelledby}"]`)
     expect(title.exists()).toBe(true)
     expect(title.text()).toBe('交易账户出入金')
 
@@ -1007,27 +1017,27 @@ describe('TdAccountTransferDialog · 无障碍', () => {
   })
 
   it('错误 role=alert；等待/成功/未确认 role=status', async () => {
-    const w = mountDialog()
-    await w.find('[data-test="td-transfer-next"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-error"]').attributes('role')).toBe('alert')
+    mountDialog()
+    await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-error"]').attributes('role')).toBe('alert')
 
-    await fill(w)
-    await submitToWaiting(w, 42)
-    expect(w.find('[data-test="td-transfer-waiting"]').attributes('role')).toBe('status')
+    await fill()
+    await submitToWaiting(42)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').attributes('role')).toBe('status')
 
     notifyTdTransferRtn(transferRsp({ request_id: 42, error_id: 0, transfer_status: '0' }))
     await nextTick()
-    expect(w.find('[data-test="td-transfer-result"]').attributes('role')).toBe('status')
+    expect(bodyDom().find('[data-test="td-transfer-result"]').attributes('role')).toBe('status')
   })
 
   it('未确认态 role=status', async () => {
-    const w = mountDialog()
-    await fill(w)
+    mountDialog()
+    await fill()
     vi.useFakeTimers()
-    await submitToWaiting(w, 42)
+    await submitToWaiting(42)
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
-    expect(w.find('[data-test="td-transfer-unconfirmed"]').attributes('role')).toBe('status')
+    expect(bodyDom().find('[data-test="td-transfer-unconfirmed"]').attributes('role')).toBe('status')
   })
 })
 
@@ -1070,11 +1080,11 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
 
   it('三项切换：默认入金；切到当日流水加载流水、不调用 submitTransfer、不显示表单与提交/取消按钮', async () => {
     vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([serialRow()]))
-    const w = mountDialog()
+    mountDialog()
 
-    const inBtn = w.find('[data-test="td-transfer-direction-in"]')
-    const outBtn = w.find('[data-test="td-transfer-direction-out"]')
-    const serialsBtn = w.find('[data-test="td-transfer-tab-serials"]')
+    const inBtn = bodyDom().find('[data-test="td-transfer-direction-in"]')
+    const outBtn = bodyDom().find('[data-test="td-transfer-direction-out"]')
+    const serialsBtn = bodyDom().find('[data-test="td-transfer-tab-serials"]')
     expect(inBtn.attributes('aria-pressed')).toBe('true')
     expect(outBtn.attributes('aria-pressed')).toBe('false')
     expect(serialsBtn.attributes('aria-pressed')).toBe('false')
@@ -1095,42 +1105,42 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
 
     // 流水面板可见；入金/出金表单与 footer 提交/取消逻辑隐藏，仅保留关闭
-    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(true)
-    expect(w.findAll('[data-test="td-transfer-serial-row"]')).toHaveLength(1)
-    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-direction-hint"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-next"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-cancel"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-close"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-serials"]').exists()).toBe(true)
+    expect(bodyDom().findAll('[data-test="td-transfer-serial-row"]')).toHaveLength(1)
+    expect(bodyDom().find('[data-test="td-transfer-amount"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-next"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-cancel"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-close"]').exists()).toBe(true)
   })
 
   it('切回入金/出金：保留表单状态与提示；既有出金提交与等待态行为不回归', async () => {
     vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([]))
-    const w = mountDialog()
-    await fill(w, { toConfirm: false, amount: '88.5', bankAccount: '6222000000000009' })
+    mountDialog()
+    await fill({ toConfirm: false, amount: '88.5', bankAccount: '6222000000000009' })
 
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
-    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-serials"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-amount"]').exists()).toBe(false)
 
     // 直接点「出金」：切回表单并保留已填值
-    await w.find('[data-test="td-transfer-direction-out"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-direction-out"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
-    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('202002')
-    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('88.5')
-    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+    await bodyDom().find('[data-test="td-transfer-direction-out"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-direction-out"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
+    expect(bodyDom().find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('202002')
+    expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('88.5')
+    expect((bodyDom().find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
       .toBe('6222000000000009')
 
     // 既有提交流程照常工作（确认 → 提交 → 等待态）
-    await w.find('[data-test="td-transfer-next"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-next"]').trigger('click')
     await nextTick()
-    expect(w.find('[data-test="td-transfer-confirm-summary"]').text()).toContain('出金')
+    expect(bodyDom().find('[data-test="td-transfer-confirm-summary"]').text()).toContain('出金')
     vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: 42 })
-    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-submit"]').trigger('click')
     await flushPromises()
     expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
     expect(tdApi.submitTransfer).toHaveBeenCalledWith('account_001', expect.objectContaining({
@@ -1138,23 +1148,23 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
       amount: 88.5,
       bank_account: '6222000000000009',
     }))
-    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
   })
 
   it('降级集成：available:false 展示降级文案、不显示行、不当作空；仍可关闭并回到默认入金', async () => {
     vi.mocked(tdApi.getTransfers).mockResolvedValue({ available: false, reason: 'schema_mismatch' })
     const w = mountDialog()
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
 
-    const degraded = w.find('[data-test="td-transfer-serials-degraded"]')
+    const degraded = bodyDom().find('[data-test="td-transfer-serials-degraded"]')
     expect(degraded.exists()).toBe(true)
     expect(degraded.text()).toContain('交易库版本与当前程序不符')
-    expect(w.find('[data-test="td-transfer-serials-empty"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-serials-error"]').exists()).toBe(false)
-    expect(w.find('[data-test="td-transfer-serial-row"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-serials-empty"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-serials-error"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-serial-row"]').exists()).toBe(false)
 
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     expect(w.emitted('close')).toBeTruthy()
     expect(tdApi.submitTransfer).not.toHaveBeenCalled()
   })
@@ -1162,23 +1172,23 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
   it('关闭并重新打开：回到默认入金（表单可见、流水卸载），再次切到当日流水会重新加载', async () => {
     vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([serialRow()]))
     const w = mountDialog()
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
     expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
 
-    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-close"]').trigger('click')
     await w.setProps({ open: false })
     await nextTick()
     await w.setProps({ open: true })
     await nextTick()
 
-    expect(w.find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
-    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(true)
-    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('true')
+    expect(bodyDom().find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
+    expect(bodyDom().find('[data-test="td-transfer-amount"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-transfer-serials"]').exists()).toBe(false)
     expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
 
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
     expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
     expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ accounts: ['account_001'] })
@@ -1186,14 +1196,14 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
 
   it('从当日流水切到出金再切回当日流水：再次挂载触发新的加载（表单值仍保留）', async () => {
     vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([]))
-    const w = mountDialog()
-    await fill(w, { toConfirm: false, amount: '66' })
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    mountDialog()
+    await fill({ toConfirm: false, amount: '66' })
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
-    await w.find('[data-test="td-transfer-direction-in"]').trigger('click')
-    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
-    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('66')
-    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await bodyDom().find('[data-test="td-transfer-direction-in"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect((bodyDom().find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('66')
+    await bodyDom().find('[data-test="td-transfer-tab-serials"]').trigger('click')
     await flushPromises()
     expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
   })

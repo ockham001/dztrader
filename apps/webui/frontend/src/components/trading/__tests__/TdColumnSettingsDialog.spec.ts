@@ -1,7 +1,17 @@
-import { describe, it, expect } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, it, expect, afterEach } from 'vitest'
+import { DOMWrapper, mount } from '@vue/test-utils'
 import TdColumnSettingsDialog from '../TdColumnSettingsDialog.vue'
 import type { TdListColumn } from '@/composables/tdListTab'
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
+afterEach(() => {
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  document.body.style.overflow = ''
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+})
 
 // 列设置对话框（#854）：面板内每行 = 复选框（显隐）+ 列名 +「上移 / 下移」。
 // 判定重点：
@@ -35,9 +45,9 @@ function mountDialog(overrides: Record<string, unknown> = {}) {
 describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
   it('打开时按生效顺序列出全部列（含被隐藏的列），标题为「列设置」', () => {
     const wrapper = mountDialog({ visibleKeys: ['date', 'time'] })
-    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
 
-    const rows = wrapper.findAll('[data-test^="td-column-row-"]')
+    const rows = bodyDom().findAll('[data-test^="td-column-row-"]')
     expect(rows).toHaveLength(COLUMNS.length)
     expect(rows.map(row => row.get('.td-columns__label').text().replace('窄屏下不显示', '').trim()))
       .toEqual(['日期', '时间', '账户名称', '账户 ID', '价格'])
@@ -46,8 +56,8 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
 
   it('复选框勾选态 = 用户偏好可见集；切换只发事件（不自行改状态）', async () => {
     const wrapper = mountDialog({ visibleKeys: ['date', 'price'] })
-    const dateBox = wrapper.get('[data-test="td-column-visible-date"]')
-    const timeBox = wrapper.get('[data-test="td-column-visible-time"]')
+    const dateBox = bodyDom().get('[data-test="td-column-visible-date"]')
+    const timeBox = bodyDom().get('[data-test="td-column-visible-time"]')
     expect((dateBox.element as HTMLInputElement).checked).toBe(true)
     expect((timeBox.element as HTMLInputElement).checked).toBe(false)
 
@@ -60,10 +70,10 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
 
   it('每行有可访问名的上移/下移按钮；首行禁用上移、末行禁用下移', async () => {
     const wrapper = mountDialog()
-    const upFirst = wrapper.get('[data-test="td-column-up-date"]')
-    const upLast = wrapper.get('[data-test="td-column-up-price"]')
-    const downFirst = wrapper.get('[data-test="td-column-down-date"]')
-    const downLast = wrapper.get('[data-test="td-column-down-price"]')
+    const upFirst = bodyDom().get('[data-test="td-column-up-date"]')
+    const upLast = bodyDom().get('[data-test="td-column-up-price"]')
+    const downFirst = bodyDom().get('[data-test="td-column-down-date"]')
+    const downLast = bodyDom().get('[data-test="td-column-down-price"]')
 
     expect(upFirst.attributes('aria-label')).toBe('上移 日期')
     expect(downFirst.attributes('aria-label')).toBe('下移 日期')
@@ -81,19 +91,19 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
 
   it('窄屏默认隐藏的列在行内有一句说明，其余行没有', () => {
     const wrapper = mountDialog()
-    expect(wrapper.get('[data-test="td-column-row-accountId"]').text()).toContain('窄屏下不显示')
-    expect(wrapper.get('[data-test="td-column-row-date"]').text()).not.toContain('窄屏下不显示')
+    expect(bodyDom().get('[data-test="td-column-row-accountId"]').text()).toContain('窄屏下不显示')
+    expect(bodyDom().get('[data-test="td-column-row-date"]').text()).not.toContain('窄屏下不显示')
     wrapper.unmount()
   })
 
   it('「重置列宽」在没有宽度覆盖时禁用，有覆盖时可点并发事件', async () => {
     const idle = mountDialog()
-    const idleButton = idle.get('[data-test="td-column-reset-widths"]')
+    const idleButton = bodyDom().get('[data-test="td-column-reset-widths"]')
     expect(idleButton.attributes('disabled')).toBeDefined()
     idle.unmount()
 
     const overridden = mountDialog({ hasWidthOverrides: true })
-    const button = overridden.get('[data-test="td-column-reset-widths"]')
+    const button = bodyDom().get('[data-test="td-column-reset-widths"]')
     expect(button.attributes('disabled')).toBeUndefined()
     await button.trigger('click')
     expect(overridden.emitted('reset-widths')).toHaveLength(1)
@@ -102,23 +112,23 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
 
   it('「恢复默认」直接执行（无二次确认对话框）并只发事件', async () => {
     const wrapper = mountDialog()
-    await wrapper.get('[data-test="td-column-restore-defaults"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
     expect(wrapper.emitted('restore-defaults')).toHaveLength(1)
     // 没有额外的确认层（对话框数量仍为 1）
-    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
     wrapper.unmount()
   })
 
   it('关闭：面板底部「关闭」与 Modal 的关闭按钮都发 close；open=false 时不渲染', async () => {
     const wrapper = mountDialog()
-    await wrapper.get('[data-test="td-column-settings-close"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
     expect(wrapper.emitted('close')).toHaveLength(1)
-    await wrapper.get('.ds-dialog__close').trigger('click')
+    await bodyDom().get('.ds-dialog__close').trigger('click')
     expect(wrapper.emitted('close')).toHaveLength(2)
     wrapper.unmount()
 
     const closed = mountDialog({ open: false })
-    expect(closed.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     closed.unmount()
   })
 })

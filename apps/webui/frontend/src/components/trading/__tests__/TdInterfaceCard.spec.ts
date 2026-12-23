@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TdInterfaceCard from '../TdInterfaceCard.vue'
@@ -744,6 +747,49 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
     expect(tdGatewaysApi.remove).not.toHaveBeenCalled()
     // 手机端以底部面板呈现（scoped 媒体查询挂在这个专属 class 上）
     expect(wrapper.find('.modal-stub').classes()).toContain('td-card__blocked-modal')
+  })
+
+  it('说明弹窗用真实 Modal（Teleport 到 body）：class 经 $attrs 透传到遮罩并挂在 body 下（#1119）', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const wrapper = mount(TdInterfaceCard, {
+      props: { tdInterface: store.interfaces[0] },
+      // 只 stub 与本用例无关的子组件；Modal 用真实实现（Teleport + 焦点陷阱 + 滚动锁）
+      global: { stubs: { Icon: stubs.Icon, Dropdown: stubs.Dropdown } },
+      attachTo: document.body,
+    })
+    try {
+      await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
+      await flushPromises()
+
+      const overlay = document.body.querySelector<HTMLElement>('.modal-overlay')
+      expect(overlay, '真实 Modal 未渲染到 document.body').not.toBeNull()
+      // Teleport 根不会自动继承 attrs：Modal 必须经 $attrs 把 class 绑回遮罩，
+      // 否则手机底部面板规则（.td-card__blocked-modal）静默失效
+      expect(overlay!.classList.contains('td-card__blocked-modal'), 'class 未落到遮罩上').toBe(true)
+      expect(overlay!.parentElement).toBe(document.body)
+      expect(overlay!.querySelector('[data-test="td-interface-remove-blocked"]')).not.toBeNull()
+      expect(overlay!.querySelector('[data-test="td-interface-remove-confirm"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      document.body.querySelectorAll('.modal-overlay').forEach(el => el.remove())
+    }
+  })
+
+  it('手机底部面板规则用 :global(.td-card__blocked-modal ...)：Teleport 后父 scoped id 命中不到遮罩', () => {
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'TdInterfaceCard.vue'),
+      'utf8',
+    )
+    for (const selector of [
+      ':global(.td-card__blocked-modal)',
+      ':global(.td-card__blocked-modal .ds-dialog)',
+      ':global(.td-card__blocked-modal .ds-dialog__foot)',
+    ]) {
+      expect(source, `缺少 ${selector}`).toContain(selector)
+    }
+    // 不能回到依赖父组件 scoped id 的 :deep(.ds-dialog) 写法（teleported 节点拿不到 data-v-*）
+    expect(source, '不得回到依赖父 scoped id 的 :deep(.ds-dialog) 规则')
+      .not.toMatch(/\.td-card__blocked-modal\s+:deep\(/)
   })
 
   it('说明弹窗内每条账户可跳转到卡片内对应账户行（滚动到视野 + 短暂高亮）', async () => {

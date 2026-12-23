@@ -31,6 +31,10 @@ let wrapper: VueWrapper | null = null
 afterEach(() => {
   wrapper?.unmount()
   wrapper = null
+  // 遮罩与对话框已 Teleport 到 body（#1119）：卸载后确认无残留并兜底清理，避免跨用例 DOM 泄漏
+  const leakedDialog = document.body.querySelector('.modal-overlay')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  expect(leakedDialog, '用例结束时 body 留有残留对话框').toBeNull()
   // 计数器是模块级单例：先记下是否泄漏（把泄漏变成一条明确失败），
   // 再**强制复位**——否则本用例中途失败留下的脏计数会让后续用例级联误判。
   const leaked = activeScrollLockCount()
@@ -114,7 +118,10 @@ describe('多个对话框并存时的 Esc 作用域（#206）', () => {
     await nextTick()
     vm.b = true
     await nextTick()
-    expect(w.findAll('[role="dialog"]')).toHaveLength(2)
+    // Modal Teleport 到 body（#1119）：对话框不在宿主 wrapper 内，须查 document.body
+    const dialogs = () =>
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="dialog"]'))
+    expect(dialogs()).toHaveLength(2)
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await nextTick()
@@ -122,16 +129,15 @@ describe('多个对话框并存时的 Esc 作用域（#206）', () => {
     // 只关最后打开的 B：A 的对话框仍在
     expect(vm.a).toBe(true)
     expect(vm.b).toBe(false)
-    const remaining = w.findAll('[role="dialog"]')
-    expect(remaining).toHaveLength(1)
+    expect(dialogs()).toHaveLength(1)
     // 剩下的是 A（标题已与面板关联，读得到名字）
-    expect(w.find('[role="dialog"]').attributes('aria-labelledby')).toBeTruthy()
-    expect(w.text()).toContain('A')
+    expect(dialogs()[0].getAttribute('aria-labelledby')).toBeTruthy()
+    expect(document.body.querySelector('.ds-dialog__title')?.textContent).toBe('A')
 
     // 再按一次 Esc 才关 A
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await nextTick()
     expect(vm.a).toBe(false)
-    expect(w.findAll('[role="dialog"]')).toHaveLength(0)
+    expect(dialogs()).toHaveLength(0)
   })
 })

@@ -84,6 +84,10 @@ let wrapper: VueWrapper | null = null
 afterEach(() => {
   wrapper?.unmount()
   wrapper = null
+  // Modal Teleport 到 body（#1119）：确认卸载后无残留并兜底清理，避免跨用例 DOM 泄漏
+  const leaked = document.body.querySelector('.modal-overlay')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   routerPush.mockClear()
   sessionStorage.clear()
 })
@@ -237,17 +241,20 @@ describe('Sidebar 用户菜单键盘可达（#206）', () => {
     await nextTick()
 
     // 前置：焦点确实进了弹窗（否则下面的还原断言无意义）
-    const dialog = real.find('[role="dialog"]')
-    expect(dialog.exists()).toBe(true)
-    expect(dialog.element.contains(document.activeElement)).toBe(true)
+    // Modal Teleport 到 body（#1119）：对话框不在 wrapper 内，须查 document.body
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog!.contains(document.activeElement)).toBe(true)
 
     // 关闭弹窗：点关闭按钮
-    await real.find('.ds-dialog__close').trigger('click')
+    const close = document.body.querySelector<HTMLElement>('.ds-dialog__close')
+    expect(close).not.toBeNull()
+    close!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     await nextTick()
     await nextTick()
 
-    expect(real.find('[role="dialog"]').exists()).toBe(false)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     // 关键断言：必须精确落在触发按钮，而不是只「不是 body」
     expect(document.activeElement).toBe(real.find('.user-section-btn').element)
   })
