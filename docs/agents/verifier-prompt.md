@@ -63,6 +63,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
+- 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
 
 **标准源清单（必须全部带上，缺一份就少一个判据）**——上游 `code-review` 要求 `CONTRIBUTING.md` / `CODING_STANDARDS.md` 一定在 Standards 轴的输入里，本仓对应的是这五份 + 本票触达的契约：
 - `AGENTS.md`（硬门禁 / 架构不变量 / 第四节代码约定）
@@ -120,6 +121,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
+- 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
 
 步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪些 AC / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
@@ -158,6 +160,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）
+- 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
 
 步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已确认哪几条 / 正在核什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
@@ -250,6 +253,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - **历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果；
 - **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**整读 / 按节字数的现取口径只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
+- 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）。
 
 硬纪律：
 - **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）；这一类 L2 的产出是报告本身。
