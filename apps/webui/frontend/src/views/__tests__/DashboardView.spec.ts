@@ -1024,10 +1024,28 @@ describe('DashboardView', () => {
     const rowEl = w.get('.dashboard-panel--orders tbody tr')
     expect(rowEl.attributes('tabindex')).toBe('0')
 
-    await rowEl.trigger('keydown', { key: 'Enter' })
+    // #1077：真实 Chromium 下 Modal 打开后焦点陷阱把焦点移到关闭按钮；不阻止 keydown 的
+    // 默认动作时，浏览器会把同一次 Enter 作用到新焦点按钮上，对话框闪开即关。
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    rowEl.element.dispatchEvent(event)
     await flushPromises()
 
+    expect(event.defaultPrevented).toBe(true)
     expect(w.find('[role="dialog"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('委托行 Enter 的 prevent 只作用于行自身（行内撤单按钮的默认动作不被阻止，#1077）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+    const w = await mountDashboard()
+
+    const entry = w.get('[data-test="dashboard-order-cancel-entry"]')
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    entry.element.dispatchEvent(event)
+    await flushPromises()
+
+    expect(event.defaultPrevented).toBe(false)
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
     w.unmount()
   })
 

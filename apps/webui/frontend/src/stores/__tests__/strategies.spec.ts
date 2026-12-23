@@ -188,6 +188,27 @@ describe('useStrategiesStore · 注册 pending 与 WS 结果（契约 rest §2.1
     expect(strategiesApi.list).not.toHaveBeenCalled()
   })
 
+  it('WS 结果先于 HTTP 202 响应到达时不丢结果（#1077）：在途暂存，202 到达后立即消费', async () => {
+    let resolveCreate!: (v: { request_id: number }) => void
+    vi.mocked(strategiesApi.create).mockReturnValue(
+      new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo')])
+    const store = useStrategiesStore()
+    const pending = store.registerStrategy({ exe: '/data/stg_demo', md_source: 'dzmd_ctp' })
+    // 本机实测：主进程广播的 WS 结果可比 HTTP 202 响应体早 ~1ms 到达浏览器
+    expect(store.applyRegisterResult({ request_id: 42, ok: true })).toBe(false)
+    expect(store.registerPhase).toBe('idle')
+    resolveCreate({ request_id: 42 })
+    await expect(pending).resolves.toEqual({ ok: true, requestId: 42 })
+    expect(store.registerPhase).toBe('success')
+    expect(store.registerError).toBeNull()
+    expect(store.pendingRegisters).toEqual({})
+    expect(store.activeRequestId).toBeNull()
+    await flushPromises()
+    expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+  })
+
   it('匹配的 ok=true 结果清除等待态显示成功并刷新列表', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 42 })
     vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_demo')])
@@ -349,6 +370,22 @@ describe('useStrategiesStore · 编辑元数据与生效信号（契约 rest §2
       stg_demo: strategyConfig({ md_source: 'dzmd_xtp', args: ['--fast'] }),
     })
     await nextTick()
+    expect(store.editFeedback['stg_demo']).toEqual({ phase: 'effective', message: '配置已生效' })
+    expect(store.pendingEdits['stg_demo']).toBeUndefined()
+  })
+
+  it('process_config 先于 PATCH 200 响应到达时立即判定已生效（#1077）', async () => {
+    let resolvePatch!: (v: { ok: true }) => void
+    vi.mocked(strategiesApi.patch).mockReturnValue(new Promise((r) => { resolvePatch = r }))
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+    const pending = store.patchStrategy('stg_demo', { md_source: 'dzmd_xtp' })
+    // 本机实测：主进程广播的 process_config 可比 PATCH 200 响应体早 ~2ms 到达浏览器
+    process.applyProcessConfig({ stg_demo: strategyConfig({ md_source: 'dzmd_xtp' }) })
+    await nextTick()
+    expect(store.editFeedback['stg_demo']).toBeUndefined()
+    resolvePatch({ ok: true })
+    await expect(pending).resolves.toEqual({ ok: true })
     expect(store.editFeedback['stg_demo']).toEqual({ phase: 'effective', message: '配置已生效' })
     expect(store.pendingEdits['stg_demo']).toBeUndefined()
   })

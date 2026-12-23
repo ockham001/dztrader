@@ -1194,7 +1194,9 @@ onUnmounted(() => {
                        useOrderCancelDialog 唯一持有（本面板是当前唯一入口）。
                        #788：终态行（AllTraded / Cancelled / Rejected / PartTradedCancelled）不给任何
                        入口——不渲染按钮、不加 tabindex/title，双击与 Enter 也不打开窗口；Unknown 等
-                       其余不可撤状态照常打开并说明原因。 -->
+                       其余不可撤状态照常打开并说明原因。
+                       #1077：Enter 用 `self.prevent`——Modal 打开后焦点陷阱把焦点移到关闭按钮，
+                       不阻止同一次 Enter 的默认动作会被浏览器作用到新焦点按钮上（对话框闪开即关）。 -->
                   <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「撤单」按钮共同提供（#549 user story 18） -->
                   <tr
                     v-for="ord in visibleOrderRows"
@@ -1204,7 +1206,7 @@ onUnmounted(() => {
                     :title="canCancel && ord.openable ? '双击或按 Enter 撤单' : undefined"
                     data-test="dashboard-order-row"
                     @dblclick="ord.openable && openCancelDialog(ord.orderId)"
-                    @keydown.enter.self="ord.openable && openCancelDialog(ord.orderId)"
+                    @keydown.enter.self.prevent="ord.openable && openCancelDialog(ord.orderId)"
                   >
                     <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">
                       <span class="order-status-icon" :class="`order-status-icon--${ord.icon}`">{{ ord.icon === 'filled' ? '✓' : ord.icon === 'cancelled' ? '✗' : ord.icon === 'rejected' ? '✗' : '◷' }}</span>
