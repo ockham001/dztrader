@@ -70,7 +70,8 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
 ## 退出码
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
-    2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），或 0 个有效变异（无结论）
+    2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），
+        或 JS 分支 0 个有效变异（无结论）
     3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
@@ -86,7 +87,7 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
   错误（把 `<script>` 抽成 `.ts` 再探，或人工探针）。支持 SFC 需要行号映射，另开票。
 - **0 个有效变异不给判别力结论**：所有候选都被语法闸跳过时（`syntax_checked == 0`），
   结果行改为「没有有效变异，本次不能判定测试判别力」，JS 分支以 exit 2 退出——不再打印
-  「全部变异被杀死」的假绿。
+  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）。
 - 只做**单点**变异，抓不到「两处同时改才暴露」的缺陷。
 - 算子覆盖面窄：抓不到「实现逻辑与需求反向但测试也反向」这类（#557 的 D2 就是：测试
   断言了文案里的 `0 手`，而 0 本身就是错的——变异救不了错的 oracle）。
@@ -1498,7 +1499,7 @@ def _js_pre_result_note(*, syntax_checked: int, syntax_unavailable: int,
 
 
 def run_js_probe(args: argparse.Namespace, src: Path) -> int:
-    """JS/TS 分支（#684 之前的行为，原样保留；SFC 在一切之前拒绝）。"""
+    """JS/TS 分支（#1087：SFC 在一切之前拒绝、0 有效变异 exit 2；其余同 #684 之前）。"""
     original_text = src.read_text(encoding="utf-8")
     # SFC 拒绝必须在 node_modules 检查与 baseline 之前（#1087）。
     sfc_reason = _sfc_unsupported_reason(src, original_text)
