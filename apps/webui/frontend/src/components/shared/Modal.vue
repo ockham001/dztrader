@@ -4,6 +4,12 @@ import Icon from './Icon.vue'
 import { useFocusTrap } from '@/composables/useFocusTrap'
 import { useScrollLock } from '@/composables/useScrollLock'
 
+// Modal 的模板根是 <Teleport>（不是元素），Vue 不会把调用方透传的 class / data-* 等 attrs
+// 合并到 Teleport 的 children 上。显式关掉自动继承并在遮罩上 v-bind="$attrs"，让
+// `<Modal class="...">` 与 Teleport 前一样落到 .modal-overlay（TdInterfaceCard 的
+// `.td-card__blocked-modal` 底部面板规则依赖这一点，#1119）。
+defineOptions({ inheritAttrs: false })
+
 const props = defineProps<{
   open: boolean
   title: string
@@ -52,7 +58,8 @@ onBeforeUnmount(() => {
   <!-- Teleport 到 body（#1119）：遮罩是 `position: fixed`，渲染在任何带 `transform` /
        `overflow` 的祖先（侧栏、浮窗、移动 Safari 容器）内时，该祖先会成为 fixed 的包含块
        并把对话框裁切（手机上「关于 DZTrader」等弹窗被裁掉）。挂到 body 后回到视口顶层坐标系，
-       同时不改变任何 class / DOM 结构 / aria 关联。 -->
+       保留原有 class / DOM 结构 / aria 关联；调用方透传的 class 等 attrs 经 $attrs 绑回遮罩
+       （Teleport 根不会自动继承 attrs；父组件的 scoped id 也不会传到 teleported 节点）。 -->
   <Teleport to="body">
     <!-- 遮罩点击关闭是鼠标便利路径，键盘等效路径是 Esc（handleKeydown）。
          role="presentation" 表明遮罩本身不是可交互元素，避免被读屏当成按钮（#206）。
@@ -60,6 +67,7 @@ onBeforeUnmount(() => {
          先改密再登出），此时 Esc 与遮罩点击都不生效——这是设计行为，不是键盘缺陷。 -->
     <div
       v-if="open"
+      v-bind="$attrs"
       class="modal-overlay is-open"
       role="presentation"
       @click="handleOverlayClick"

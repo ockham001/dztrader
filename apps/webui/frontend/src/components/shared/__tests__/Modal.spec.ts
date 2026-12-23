@@ -212,6 +212,23 @@ describe('Modal 统一 Teleport 到 body（#1119）', () => {
     expect(document.body.querySelector('.modal-overlay')).toBeNull()
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
   })
+
+  it('调用方透传的 class 仍落到遮罩上（Teleport 根不继承 attrs，经 $attrs 显式透传）', async () => {
+    wrapper = mount(Modal, {
+      props: { open: true, title: '带类弹窗' },
+      attrs: { class: 'caller-overlay-class' },
+      slots: { default: '<p>内容</p>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+    await nextTick()
+    const overlay = document.body.querySelector<HTMLElement>('.modal-overlay')
+    expect(overlay, '遮罩未渲染').not.toBeNull()
+    // 与 Teleport 前一致：`<Modal class="...">` 的 class 合并到 .modal-overlay（#1119；
+    // TdInterfaceCard 的手机底部面板规则依赖这一点）
+    expect(overlay!.classList.contains('caller-overlay-class')).toBe(true)
+    expect(overlay!.classList.contains('modal-overlay')).toBe(true)
+  })
 })
 
 /** 派发一个带默认行为的 keydown（jsdom 不会真的移动焦点，由组件自己拦截循环） */

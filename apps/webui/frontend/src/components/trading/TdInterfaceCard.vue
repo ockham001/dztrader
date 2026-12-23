@@ -1006,7 +1006,8 @@ function closeTransferDialog(): void {
 
     <!-- 说明弹窗（#849）：接口下仍有账户时写清原因与解决路径——是**说明**不是确认框，
          底部只有关闭动作，绝不出现「确认删除」这类会误导的按钮。
-         手机（<768）以底部面板呈现：见 scoped style 的 .td-card__blocked-modal 规则。 -->
+         手机（<768）以底部面板呈现：见 style 的 :global(.td-card__blocked-modal) 规则
+         （Modal 已 Teleport 到 body，父组件 scoped 选择器命中不到遮罩/对话框，#1119）。 -->
     <Modal
       :open="removeBlockedOpen"
       class="td-card__blocked-modal"
@@ -1369,13 +1370,16 @@ function closeTransferDialog(): void {
     padding: var(--spacer-16) var(--spacer-12);
   }
 
-  /* #849：说明弹窗在手机上以底部面板呈现（信息不依赖悬停） */
-  .td-card__blocked-modal {
+  /* #849：说明弹窗在手机上以底部面板呈现（信息不依赖悬停）。
+     #1119：Modal 统一 Teleport 到 body 后 overlay 不在本组件 DOM 子树、拿不到父组件
+     scoped id，`:deep(.ds-dialog)` 这类规则会静默失效——改用唯一 class
+     `.td-card__blocked-modal` 的 :global(...) 命中（class 由 Modal 的 $attrs 透传到 overlay）。 */
+  :global(.td-card__blocked-modal) {
     align-items: flex-end;
     padding: 0;
   }
 
-  .td-card__blocked-modal :deep(.ds-dialog) {
+  :global(.td-card__blocked-modal .ds-dialog) {
     max-width: 100%;
     max-height: 88vh;
     border-bottom-right-radius: var(--radius-0);
@@ -1383,7 +1387,7 @@ function closeTransferDialog(): void {
   }
 
   /* 面板贴到屏幕下缘：底部动作条留出 iOS 安全区（与 #852 向导底栏同口径） */
-  .td-card__blocked-modal :deep(.ds-dialog__foot) {
+  :global(.td-card__blocked-modal .ds-dialog__foot) {
     padding-bottom: calc(var(--spacer-12) + env(safe-area-inset-bottom, 0px));
   }
 }

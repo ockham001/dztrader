@@ -305,21 +305,20 @@ describe('#1119 touch-action：交互元素用 manipulation，不覆盖浮窗拖
       join(FRONTEND_ROOT, 'src', 'components', 'shared', 'FloatingWindow.vue'),
       'utf8',
     )
-    const noneCount = floatingSource.match(/touch-action:\s*none/g)?.length ?? 0
-    expect(noneCount, 'FloatingWindow 的把手/拖动条 touch-action: none 被删了').toBeGreaterThanOrEqual(2)
+    // 精确到两条规则体（不是只数出现次数）：把手 `.is-draggable` 与底部面板拖动条 `.sheet-grip`
+    expect(floatingSource, 'FloatingWindow 把手缺 touch-action: none')
+      .toMatch(/\.ds-floating-window__handle\.is-draggable\s*\{[^}]*touch-action:\s*none/)
+    expect(floatingSource, 'FloatingWindow 底部面板拖动条缺 touch-action: none')
+      .toMatch(/\.ds-floating-window__sheet-grip\s*\{[^}]*touch-action:\s*none/)
   })
 
-  it('可聚焦行/卡片（[tabindex="0"]）纳入 manipulation；浮窗把手二类规则特异性更高仍为 none', () => {
+  it('可聚焦行/卡片（[tabindex="0"]）纳入 manipulation', () => {
     // 持仓/委托/策略等可双击行、数据浏览器与日志行都是可聚焦元素（tabindex=0），
     // DESIGN「double-tapping a row or button does not trigger browser zoom」要求它们也命中。
     expect(manipulationSelectors(layoutRoot)).toContain('[tabindex="0"]')
-    const floatingSource = readFileSync(
-      join(FRONTEND_ROOT, 'src', 'components', 'shared', 'FloatingWindow.vue'),
-      'utf8',
-    )
-    // 把手是 `.ds-floating-window__handle.is-draggable`（0,2,0），高于 [tabindex="0"]（0,1,0）：
-    // 即使把手带 tabindex=0，拖动时仍由组件 scoped 的 touch-action:none 接管。
-    expect(floatingSource).toMatch(/\.ds-floating-window__handle\.is-draggable\s*\{[^}]*touch-action:\s*none/)
+    // 注：浮窗把手 `.ds-floating-window__handle.is-draggable`（0,2,0）高于 [tabindex="0"]
+    // （0,1,0）的特异性，即使把手带 tabindex=0 仍由 scoped 的 touch-action:none 接管；
+    // 两条 none 规则体的精确匹配见上一用例。
   })
 
   it('反向自证：缺关键选择器被点名，命中把手规则被点名', () => {
@@ -370,7 +369,6 @@ function hasSafeAreaPadding(rule: Rule): boolean {
 }
 
 const SAFE_AREA_TARGETS = [
-  { root: componentsRoot, selector: '.modal-overlay' },
   { root: componentsRoot, selector: '.ds-dialog' },
   { root: componentsRoot, selector: '.ds-drawer' },
 ] as const
@@ -415,7 +413,15 @@ describe('#1119 dvh 回退与安全区', () => {
     expect(sheetMaxHeight[1]).toContain('100dvh')
   })
 
-  it('遮罩/对话框/抽屉/移动侧栏/底部面板补齐上下安全区 padding', () => {
+  it('对话框/抽屉/移动侧栏/底部面板补齐上下安全区 padding；遮罩不重复加 env（避免双计）', () => {
+    // 安全区留白只由一层承担：遮罩保持 spacer-16 边距，env(safe-area-inset-*) 由面板/抽屉加
+    // （DESIGN：the panel keeps env(safe-area-inset-*) padding inside the viewport bound）。
+    const overlayRules = rulesWithSelector(componentsRoot, '.modal-overlay')
+    expect(overlayRules.length, '缺少 .modal-overlay 规则').toBeGreaterThan(0)
+    const overlayRule = overlayRules[overlayRules.length - 1]
+    expect(lastDecl(overlayRule, 'padding'), '.modal-overlay 应保持 var(--spacer-16)').toBe('var(--spacer-16)')
+    expect(hasSafeAreaPadding(overlayRule), '.modal-overlay 不得再叠加 env 安全区（会与 .ds-dialog 双计）').toBe(false)
+
     for (const { root, selector } of SAFE_AREA_TARGETS) {
       const rules = rulesWithSelector(root, selector)
       expect(rules.length, `${selector} 规则不存在`).toBeGreaterThan(0)
@@ -442,16 +448,15 @@ describe('#1119 dvh 回退与安全区', () => {
 // ── 5. Modal 几何与安全区 ────────────────────────────────────────────────────
 
 describe('#1119 Modal / Drawer 最大宽高与视口收敛', () => {
-  it('.modal-overlay 视口 fixed 铺满，padding 四边含安全区', () => {
+  it('.modal-overlay 视口 fixed 铺满（100vh→100dvh），padding 只留 spacer-16、安全区交给面板', () => {
     const rules = rulesWithSelector(componentsRoot, '.modal-overlay')
     expect(rules.length).toBeGreaterThan(0)
     const rule = rules[rules.length - 1]
     expect(lastDecl(rule, 'position')).toBe('fixed')
     expect(lastDecl(rule, 'inset')).toBe('0')
-    const padding = lastDecl(rule, 'padding') ?? ''
-    for (const edge of ['top', 'right', 'bottom', 'left']) {
-      expect(padding, `.modal-overlay padding 缺 safe-area-inset-${edge}`).toContain(`env(safe-area-inset-${edge}`)
-    }
+    expect(declValues(rule, 'height')).toEqual(['100vh', '100dvh'])
+    expect(lastDecl(rule, 'padding')).toBe('var(--spacer-16)')
+    expect(hasSafeAreaPadding(rule), '遮罩不应重复加 env 安全区').toBe(false)
   })
 
   it('.ds-dialog 最大宽 min(520px, calc(100vw - 32px))，最大高 calc(100dvh - 48px) 带 100vh 回退', () => {

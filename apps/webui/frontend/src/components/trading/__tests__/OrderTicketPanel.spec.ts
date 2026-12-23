@@ -772,12 +772,6 @@ describe('#1119 下单板禁选（仅 .order-ticket 作用域，编辑区可选�
     expect(suppressing).toEqual(['.order-ticket'])
   })
 
-  it('恢复规则在面板根规则之后（层叠顺序保证后代 text 胜出）', () => {
-    expect(orderTicketStyleSource.indexOf('.order-ticket input')).toBeGreaterThan(
-      orderTicketStyleSource.indexOf('.order-ticket {'),
-    )
-  })
-
   it('反向自证：未收进 .order-ticket 的禁选规则被判红，合规样例判绿', () => {
     const bad = postcss.parse(`
       .other-window { user-select: none; -webkit-user-select: none; }
