@@ -43,7 +43,7 @@
 
 ## 用法
 
-    # JS/TS（默认，行为与 #684 之前完全一致）
+    # JS/TS（默认）——只支持纯 .ts/.js/.tsx 模块；.vue/.svelte SFC 直接 exit 2
     python3 scripts/mutation_probe.py <源文件> --test <测试文件> [--max N] [--baseline]
 
     # C++（#684）
@@ -70,7 +70,8 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
 ## 退出码
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
-    2 = 参数/环境错误，或基线测试不绿
+    2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），
+        或 JS 分支 0 个有效变异（无结论）
     3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
@@ -80,6 +81,13 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
   算成「存活」会虚低。结果行会报出跳过数。要彻底消掉这类噪音需要 AST 级选点
   （用 `ts_syntax_check.mjs` 同一条路把候选位置也交给解析器），代价明显高于收益：
   它们已经不影响结论，只是让分母小幅波动。
+- **JS/TS 分支只支持纯 `.ts`/`.js`/`.tsx` 模块，不支持 `.vue`/`.svelte` SFC**：SFC 的
+  `<template>`/`<style>` 整块不是合法 TS；源文件是 SFC 后缀，或以 `<template`/`<script`/
+  `<style` 开头时，本脚本在 node_modules 检查与 baseline **之前**直接 exit 2 并给出明确
+  错误（把 `<script>` 抽成 `.ts` 再探，或人工探针）。支持 SFC 需要行号映射，另开票。
+- **0 个有效变异不给判别力结论**：所有候选都被语法闸跳过时（`syntax_checked == 0`），
+  结果行改为「没有有效变异，本次不能判定测试判别力」，JS 分支以 exit 2 退出——不再打印
+  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）。
 - 只做**单点**变异，抓不到「两处同时改才暴露」的缺陷。
 - 算子覆盖面窄：抓不到「实现逻辑与需求反向但测试也反向」这类（#557 的 D2 就是：测试
   断言了文案里的 `0 手`，而 0 本身就是错的——变异救不了错的 oracle）。
@@ -839,9 +847,10 @@ def report_results(*, survived: list[tuple[str, str, str, str]], killed: int,
     `skipped_note` 与 `pre_result_note` 的先后**有语义**：前者是分母说明（紧跟在空行后），
     后者是「读数不可信」的告警（靠近结果行）。JS 分支的历史输出就是这个顺序，#684 要求
     不改它，所以顺序由这两个参数表达而不是合并成一段。
-    `empty_survived_message` 控制「全部变异被杀死」那句的打印条件：JS 分支历史行为是
-    `survived` 为空就打（包括一个变异都没跑成的 0/0 情况），#684 明确要求不改 JS 行为，
-    所以这条差异由调用方传参决定，不在这里统一。
+    `empty_survived_message` 控制「全部变异被杀死」那句：只在 `killed > 0` 且该参数为真
+    时打印。`killed == 0` 且 `survived` 为空（total == 0）是**没有有效变异**的读数，
+    不能给判别力结论，改为打印明确的无结论提示（#1087：此前 JS 分支固定传 True，0/0
+    也打印「全部变异被杀死」，是假绿）。
     """
     total = killed + len(survived)
     print()
@@ -860,8 +869,10 @@ def report_results(*, survived: list[tuple[str, str, str, str]], killed: int,
         print("\n判读：逐个问「这处改错会导致什么用户可见的错误行为？」")
         print("  - 能答出来 → 补一条针对该行为的测试（不是补断言数量）")
         print("  - 答不出来（等价变异）→ 忽略，这是探针的正常噪音")
-    elif empty_survived_message:
+    elif killed > 0 and empty_survived_message:
         print("\n全部变异被杀死：这批测试对该模块的判定逻辑有判别力。")
+    elif total == 0:
+        print("\n没有有效变异，本次不能判定测试判别力。")
 
 
 def run_suite(test_file: str, timeout: int) -> bool:
@@ -1393,8 +1404,11 @@ def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="变异探针：改坏实现，看测试抓不抓得到",
-        epilog="C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
+        description="变异探针：改坏实现，看测试抓不抓得到（JS/TS 路径只支持纯 .ts/.js/.tsx "
+                    "模块，不支持 .vue/.svelte SFC，遇到 SFC 直接 exit 2）",
+        epilog="JS/TS 用法: mutation_probe.py <源文件(.ts/.js/.tsx)> --test <测试文件> "
+               "[--baseline]（SFC 不支持，直接 exit 2）\n"
+               "C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
                "[--build-dir build/linux/x86_64/Release]",
     )
     ap.add_argument("source", help="要变异的源文件（相对仓库根或绝对路径）")
@@ -1433,13 +1447,70 @@ def main() -> int:
     return run_js_probe(args, src)
 
 
+_SFC_UNSUPPORTED_HINT = (
+    " by mutation_probe.py; only pure .ts/.js/.tsx modules are supported — "
+    "extract the <script> block to a .ts file or run a manual probe"
+)
+
+
+def _sfc_unsupported_reason(src: Path, source: str) -> str | None:
+    """源文件是 SFC（Vue/Svelte 单文件组件）时返回拒绝原因，否则 None。
+
+    SFC 的 `<template>`/`<style>` 整块不是合法 TS：`_is_syntactically_valid` 会把整份
+    源码喂给 TS 解析器，于是每个候选都被判成语法非法并跳过，得到 0 个有效变异。这个
+    检测必须在 node_modules 检查与 baseline 之前做（#1087），否则既白跑一次测试、又会
+    在旧报告逻辑里打印「全部变异被杀死」的假绿。
+
+    覆盖两类输入：SFC 扩展名（`.vue`/`.svelte`），以及后缀不是 SFC 但内容以
+    `<template`/`<script`/`<style` 块开头的文件。
+    """
+    suffix = src.suffix.lower()
+    if suffix == ".vue":
+        return "Vue SFC not supported" + _SFC_UNSUPPORTED_HINT
+    if suffix == ".svelte":
+        return "Svelte SFC not supported" + _SFC_UNSUPPORTED_HINT
+    stripped = source.lstrip("\ufeff \t\r\n")
+    match = re.match(r"<(template|script|style)(?=[\s>/])", stripped)
+    if match:
+        return (f"SFC markup (leading <{match.group(1)}> block) not supported"
+                + _SFC_UNSUPPORTED_HINT)
+    return None
+
+
+def _js_pre_result_note(*, syntax_checked: int, syntax_unavailable: int,
+                        syntax_skipped: int) -> str | None:
+    """JS 分支结果行前的「读数是否可信」告警；两种原因必须分开说（#1087）。
+
+    - `syntax_unavailable > 0`：校验器不可用（无 node 或缺 typescript）。变异仍会跑，
+      但「被杀死」里混有编译失败，读数偏高——保留原文案。
+    - `syntax_checked == 0` 且 `syntax_skipped > 0`：校验器可用，但**全部候选**都被语法
+      闸跳过。原因是源文件不是纯 TS/JS 模块（例如 SFC 或别的非 TS 文本），不是环境
+      缺失；说成「无 node 或缺 typescript」会误导人白装依赖。
+    - 其余（有候选通过语法闸）返回 None。
+    """
+    if syntax_unavailable:
+        return ("⚠️ 语法校验不可用（无 node 或缺 typescript）：被杀死数可能虚高，"
+                "本次读数不区分「行为错」与「编译失败」。装上前端依赖再跑更可信。")
+    if syntax_checked == 0 and syntax_skipped > 0:
+        return ("⚠️ 全部候选都被语法闸跳过（源文件不是纯 TS/JS 模块，例如 Vue/Svelte SFC）："
+                "语法校验器本身可用，本次没有有效变异、结论不可得。"
+                "请提取纯 .ts/.js 模块后重跑。")
+    return None
+
+
 def run_js_probe(args: argparse.Namespace, src: Path) -> int:
-    """JS/TS 分支（#684 之前的行为，原样保留）。"""
+    """JS/TS 分支（#1087：SFC 在一切之前拒绝、0 有效变异 exit 2；其余同 #684 之前）。"""
+    original_text = src.read_text(encoding="utf-8")
+    # SFC 拒绝必须在 node_modules 检查与 baseline 之前（#1087）。
+    sfc_reason = _sfc_unsupported_reason(src, original_text)
+    if sfc_reason is not None:
+        print(f"error: {sfc_reason}", file=sys.stderr)
+        return 2
+
     if not (FE_DIR / "node_modules").is_dir():
         print(f"error: {FE_DIR}/node_modules missing; run npm ci there first", file=sys.stderr)
         return 3
 
-    original_text = src.read_text(encoding="utf-8")
     _RESTORE[str(src)] = original_text
     _install_restore_guards()
     mutations = find_mutations(original_text)
@@ -1465,6 +1536,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
 
     syntax_checked = 0
     syntax_skipped = 0
+    syntax_unavailable = 0
     for i, mut in enumerate(tried, start=1):
         original_lines = original_text.splitlines(keepends=True)
         mutated_lines = list(original_lines)
@@ -1482,6 +1554,8 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
             continue
         if verdict_syntax is True:
             syntax_checked += 1
+        else:
+            syntax_unavailable += 1
 
         src.write_text(mutated_text, encoding="utf-8")
         try:
@@ -1507,14 +1581,25 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
         skipped_note=(
             f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母"
             f"——那些不是行为变异）" if syntax_skipped else None),
-        # 校验器不可用（无 node / 缺 typescript）时**必须独立告警**：此时"被杀死"里
-        # 混有"编译失败"，读数偏高。不能只在有跳过项时才提——那会让「一个都没跳过」
-        # 与「根本没校验」看起来一样。位置紧邻结果行，与历史输出一致。
-        pre_result_note=None if syntax_checked else (
-            "⚠️ 语法校验不可用（无 node 或缺 typescript）：被杀死数可能虚高，"
-            "本次读数不区分「行为错」与「编译失败」。装上前端依赖再跑更可信。"),
-        empty_survived_message=True,
+        # 校验器不可用（无 node/缺 typescript）与「全部候选被语法闸跳过」是两种
+        # 不同原因，判定集中在 _js_pre_result_note（位置紧邻结果行，与历史一致）。
+        pre_result_note=_js_pre_result_note(
+            syntax_checked=syntax_checked,
+            syntax_unavailable=syntax_unavailable,
+            syntax_skipped=syntax_skipped,
+        ),
+        empty_survived_message=bool(killed),
     )
+    total = killed + len(survived)
+    if total == 0:
+        # 0 个有效变异 = 无结论（候选全被语法闸跳过，或一个都没试）。校验器可用却把
+        # 所有候选都判成语法非法时，根因是源文件不是纯 TS/JS 模块；以 exit 2 显式收口，
+        # 避免调用方把「0 存活」读成判别力。
+        print("error: no valid mutants — no candidate produced an effective result "
+              "(all tried candidates were skipped by the syntax gate, or none was tried); "
+              "the source is not a pure .ts/.js/.tsx module (extract its <script> block "
+              "or run a manual probe)", file=sys.stderr)
+        return 2
     print("\n注意：本探针**不**判定「测试够不够」，只列出哪些改动没人管。结论由人看。")
     return 0
 

@@ -19,6 +19,9 @@ node_modules，不适合进 preflight 的 unittest discovery）。
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -895,6 +898,221 @@ class GtestFailureParsingIsGranular(unittest.TestCase):
         )
         self.assertEqual(mutation_probe.parse_gtest_failures(out),
                          ["AtomicFileTest.SaveFailureWhenDeviceIsFull"])
+
+
+class ReportResultsNoEffectiveMutants(unittest.TestCase):
+    """#1087：0 个有效变异不能打印「全部变异被杀死」假绿；正常路径措辞不变。"""
+
+    def _report(self, **kwargs) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mutation_probe.report_results(**kwargs)
+        return out.getvalue()
+
+    def test_zero_killed_and_no_survived_is_inconclusive(self):
+        out = self._report(survived=[], killed=0, empty_survived_message=True)
+        self.assertIn("== 结果：0 个有效变异，0 被杀死，0 存活 / 0 ==", out)
+        self.assertIn("没有有效变异，本次不能判定测试判别力", out)
+        self.assertNotIn("全部变异被杀死", out)
+        self.assertNotIn("有判别力。", out)
+
+    def test_zero_effective_also_inconclusive_when_flag_false(self):
+        """C++ 侧传 `empty_survived_message=bool(killed)`；0 有效时同样不能给结论。"""
+        out = self._report(survived=[], killed=0, empty_survived_message=False)
+        self.assertIn("没有有效变异，本次不能判定测试判别力", out)
+        self.assertNotIn("全部变异被杀死", out)
+
+    def test_killed_positive_normal_path_keeps_discriminative_message(self):
+        out = self._report(survived=[], killed=3, empty_survived_message=True)
+        self.assertIn("== 结果：3 个有效变异，3 被杀死，0 存活 / 3 ==", out)
+        self.assertIn("全部变异被杀死：这批测试对该模块的判定逻辑有判别力。", out)
+        self.assertNotIn("没有有效变异", out)
+
+    def test_survived_details_unchanged(self):
+        out = self._report(
+            survived=[("L7", "cmp >->>=", "if (a > b) {", "if (a >= b) {")],
+            killed=2,
+            empty_survived_message=True,
+        )
+        self.assertIn("存活变异（这些改动**没有**任何测试变红", out)
+        self.assertIn("  L7 [cmp >->>=", out)
+        self.assertIn("     原： if (a > b) {", out)
+        self.assertIn("     改： if (a >= b) {", out)
+        self.assertNotIn("全部变异被杀死", out)
+        self.assertNotIn("没有有效变异", out)
+
+
+class JsPreResultNoteDistinguishesCauses(unittest.TestCase):
+    """#1087：校验器不可用 vs 全部候选被语法闸跳过，两种原因不能混用同一句。"""
+
+    def test_unavailable_checker_keeps_original_warning(self):
+        note = mutation_probe._js_pre_result_note(
+            syntax_checked=0, syntax_unavailable=15, syntax_skipped=0)
+        self.assertIsNotNone(note)
+        self.assertIn("语法校验不可用（无 node 或缺 typescript）", note)
+        self.assertIn("被杀死数可能虚高", note)
+
+    def test_all_candidates_skipped_by_syntax_gate(self):
+        note = mutation_probe._js_pre_result_note(
+            syntax_checked=0, syntax_unavailable=0, syntax_skipped=15)
+        self.assertIsNotNone(note)
+        self.assertIn("语法闸", note)
+        self.assertIn("不是纯 TS/JS 模块", note)
+        self.assertNotIn("无 node 或缺 typescript", note)
+        self.assertNotIn("语法校验不可用", note)
+        self.assertNotIn("全部变异被杀死", note)
+
+    def test_normal_and_partial_skip_have_no_note(self):
+        self.assertIsNone(mutation_probe._js_pre_result_note(
+            syntax_checked=15, syntax_unavailable=0, syntax_skipped=0))
+        self.assertIsNone(mutation_probe._js_pre_result_note(
+            syntax_checked=14, syntax_unavailable=0, syntax_skipped=1))
+
+    def test_unavailable_takes_precedence_if_both_seen(self):
+        note = mutation_probe._js_pre_result_note(
+            syntax_checked=0, syntax_unavailable=1, syntax_skipped=1)
+        self.assertIsNotNone(note)
+        self.assertIn("语法校验不可用（无 node 或缺 typescript）", note)
+
+
+class SfcSourcesAreRejected(unittest.TestCase):
+    """#1087：SFC 必须在 node_modules/baseline 之前 exit 2，且不能给判别力假绿。"""
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"), *argv],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+
+    def test_vue_file_rejected_before_baseline(self):
+        result = self._run([
+            "apps/webui/frontend/src/views/StrategyView.vue",
+            "--test", "src/views/__tests__/StrategyView.spec.ts",
+            "--baseline",
+        ])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("Vue SFC not supported", combined)
+        for forbidden in ("全部变异被杀死",
+                          "语法校验不可用（无 node 或缺 typescript）",
+                          "baseline:"):
+            self.assertNotIn(forbidden, combined)
+
+    def test_vue_rejected_before_node_modules_check(self):
+        """SFC 检测先于 node_modules 检查：CI 的 --c-only 不装前端依赖，不能先报环境错。"""
+        src = REPO_ROOT / "apps/webui/frontend/src/views/StrategyView.vue"
+        args = argparse.Namespace(
+            test="src/views/__tests__/StrategyView.spec.ts",
+            max=15, baseline=True, per_test_timeout=180,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        original_fe = mutation_probe.FE_DIR
+        mutation_probe.FE_DIR = REPO_ROOT / ".cache" / "no-such-frontend"
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = mutation_probe.run_js_probe(args, src)
+        finally:
+            mutation_probe.FE_DIR = original_fe
+        self.assertEqual(code, 2)
+        self.assertIn("Vue SFC not supported", err.getvalue())
+        self.assertNotIn("node_modules", err.getvalue())
+        self.assertNotIn("baseline:", out.getvalue())
+
+    def test_sfc_suffixes_are_rejected(self):
+        for name, label in (("StrategyView.vue", "Vue"), ("Page.svelte", "Svelte")):
+            with self.subTest(name=name):
+                reason = mutation_probe._sfc_unsupported_reason(
+                    REPO_ROOT / name, "const x = 1\n")
+                self.assertIsNotNone(reason)
+                self.assertIn(f"{label} SFC not supported", reason)
+                self.assertNotIn("全部变异被杀死", reason)
+                self.assertNotIn("无 node 或缺 typescript", reason)
+
+    def test_content_sniff_rejects_sfc_blocks_with_any_suffix(self):
+        for block in ('<template>\n<div/>\n</template>\n',
+                      '<script setup lang="ts">\nconst x = 1\n</script>\n',
+                      '<style scoped>\n.a {}\n</style>\n'):
+            with self.subTest(block=block.splitlines()[0]):
+                for prefix in ("", "\ufeff", " \n\t"):
+                    reason = mutation_probe._sfc_unsupported_reason(
+                        REPO_ROOT / "Component.ts", prefix + block)
+                    self.assertIsNotNone(reason)
+                    self.assertIn("not supported by mutation_probe.py", reason)
+                    self.assertNotIn("无 node 或缺 typescript", reason)
+
+    def test_pure_modules_are_not_rejected(self):
+        for name in ("logic.ts", "logic.js", "logic.tsx"):
+            with self.subTest(name=name):
+                self.assertIsNone(mutation_probe._sfc_unsupported_reason(
+                    REPO_ROOT / name,
+                    "export function f(x: boolean): boolean {\n  return !x\n}\n"))
+        # SFC 字样出现在字符串里、不是文件开头，不算 SFC
+        self.assertIsNone(mutation_probe._sfc_unsupported_reason(
+            REPO_ROOT / "logic.ts", "export const tag = '<template>'\n"))
+
+    def test_help_mentions_sfc_limit(self):
+        result = self._run(["--help"])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SFC", result.stdout)
+        self.assertIn(".vue", result.stdout)
+
+
+class JsZeroEffectiveMutants(unittest.TestCase):
+    """#1087：JS 分支 0 有效变异的退出码与告警分流（不跑 vitest / node）。"""
+
+    SOURCE = (
+        "export function f(x: number): boolean {\n"
+        "  if (x > 1) return true\n"
+        "  return x !== 0\n"
+        "}\n"
+    )
+
+    def _run_probe(self, *, verdict: bool | None, suite_green: bool):
+        cache_root = REPO_ROOT / ".cache"
+        cache_root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_root) as d:
+            root = Path(d)
+            (root / "node_modules").mkdir()
+            src = root / "logic.ts"
+            src.write_text(self.SOURCE, encoding="utf-8")
+            args = argparse.Namespace(test="dummy.spec.ts", max=15, baseline=False,
+                                      per_test_timeout=1)
+            old_fe = mutation_probe.FE_DIR
+            old_valid = mutation_probe._is_syntactically_valid
+            old_suite = mutation_probe.run_suite
+            mutation_probe.FE_DIR = root
+            mutation_probe._is_syntactically_valid = lambda _source: verdict
+            mutation_probe.run_suite = lambda _test_file, _timeout: suite_green
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = mutation_probe.run_js_probe(args, src)
+            finally:
+                mutation_probe.FE_DIR = old_fe
+                mutation_probe._is_syntactically_valid = old_valid
+                mutation_probe.run_suite = old_suite
+            return code, out.getvalue(), err.getvalue(), src.read_text(encoding="utf-8")
+
+    def test_all_skipped_by_syntax_gate_exits_2_with_no_conclusion(self):
+        code, out, err, after = self._run_probe(verdict=False, suite_green=True)
+        self.assertEqual(code, 2)
+        self.assertIn("没有有效变异，本次不能判定测试判别力", out)
+        self.assertNotIn("全部变异被杀死", out)
+        self.assertNotIn("有判别力。", out)
+        self.assertIn("语法闸", out)
+        self.assertNotIn("无 node 或缺 typescript", out)
+        self.assertIn("no valid mutants", err)
+        self.assertEqual(after, self.SOURCE, "跳过路径不应留下被改写的源文件")
+
+    def test_unavailable_checker_keeps_old_warning_and_exit_0(self):
+        """校验器不可用但变异真的跑了：保留旧告警与 exit 0，不误报成无结论。"""
+        code, out, err, after = self._run_probe(verdict=None, suite_green=True)
+        self.assertEqual(code, 0)
+        self.assertIn("语法校验不可用（无 node 或缺 typescript）", out)
+        self.assertIn("被杀死数可能虚高", out)
+        self.assertNotIn("没有有效变异", out)
+        self.assertNotIn("no valid mutants", err)
+        self.assertEqual(after, self.SOURCE, "还原守卫必须把源文件写回原文")
 
 
 if __name__ == "__main__":

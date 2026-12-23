@@ -72,7 +72,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 本票触及的 `docs/frame_contracts/<topic>.md`（用 `contract_slice.py` 按节取，不要整份读）
 
 **测试有没有判别力 → 跑一次变异探针**（本票新增 / 改动的**纯函数或判据常量**才需要，纯文档/配置改动直接跳过并写一句「不适用」）。「全绿」不等于测试能抓到错——#557 首版 2404 例全绿 + 三槽门禁全绿，6 轮审查仍挖出 8 个真缺陷，第 5 轮原话：*"Gates green — both defects are behavioral, not caught by the suite."* 用法：
-- JS / TS 侧：`python3 scripts/mutation_probe.py <源文件> --test <测试文件> --baseline`
+- JS / TS 侧：`python3 scripts/mutation_probe.py <源文件> --test <测试文件> --baseline`（只支持纯 `.ts` / `.js` / `.tsx` 模块，`.vue` / `.svelte` SFC 不支持——直接 exit 2，跳过并在报告说明）
 - C++ 侧：`python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake 测试 target> --baseline`
 - 判读口径、`--filter`、输出怎么读见 review-checklist 文档 §2.2（`python3 scripts/contract_slice.py docs/agents/review-checklist.md §2.2`）。
 - **它是探针不是门禁**：不设存活性阈值、不进 CI / preflight（原因见 [build-appendix](build-appendix.md)：存活变异里等价变异与真缺陷混在一起，判读靠人）。两条分支的工作区行为**不一样，别一律写「不碰工作区」**：
