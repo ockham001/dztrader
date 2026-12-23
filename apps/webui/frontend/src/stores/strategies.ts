@@ -261,6 +261,14 @@ export const useStrategiesStore = defineStore('strategies', () => {
   const pendingRegisters = ref<Record<number, true>>({})
   /** 当前界面等待的 request_id（只有与它匹配的 WS 结果才清除等待态） */
   const activeRequestId = ref<number | null>(null)
+  /**
+   * WS 结果先于 HTTP 202 响应到达的竞态缓冲（#1077）：request_id → 结果。
+   * 仅 POST 在途（`registerSubmitting`）时收录；拿到 request_id 后立即消费。
+   * 上限 8 条防止无界增长；POST 失败 / resetRegisterState / 下次提交入口都会清空
+   * （dzweb 重启后 request_id 会重排，不能依赖「旧条目不会被未来请求命中」）。
+   */
+  const earlyRegisterResults = new Map<number, StrategyRegisterResult>()
+  const MAX_EARLY_REGISTER_RESULTS = 8
   /** 当前等待的注册结果超时定时器（超时兜底；结果到达 / 超时后清除） */
   let registerTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -279,6 +287,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
     }
     registerSubmitting.value = true
     registerError.value = null
+    earlyRegisterResults.clear()
     try {
       const resp = await strategiesApi.create(body)
       const requestId = resp?.request_id
@@ -290,6 +299,14 @@ export const useStrategiesStore = defineStore('strategies', () => {
       pendingRegisters.value = { ...pendingRegisters.value, [requestId]: true }
       activeRequestId.value = requestId
       registerPhase.value = 'waiting'
+      // #1077：WS 广播可能先于 HTTP 202 响应体到达（同一事件通道往返，实测偶发）；
+      // 若结果已在在途缓冲里，直接消费，避免误判「未收到主进程注册结果」超时。
+      const early = earlyRegisterResults.get(requestId)
+      if (early !== undefined) {
+        earlyRegisterResults.delete(requestId)
+        applyRegisterResult(early)
+        return { ok: true, requestId }
+      }
       clearRegisterTimer()
       registerTimer = setTimeout(() => {
         registerTimer = null
@@ -303,6 +320,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
       }, STRATEGY_REGISTER_TIMEOUT_MS)
       return { ok: true, requestId }
     } catch (e: unknown) {
+      earlyRegisterResults.clear()
       const message = strategyApiErrorText(e)
       registerError.value = message
       return { ok: false, message }
@@ -322,7 +340,18 @@ export const useStrategiesStore = defineStore('strategies', () => {
     const requestId = payload.request_id
     if (typeof requestId !== 'number' || !Number.isInteger(requestId)) return false
     if (typeof payload.ok !== 'boolean') return false
-    if (!Object.prototype.hasOwnProperty.call(pendingRegisters.value, requestId)) return false
+    if (!Object.prototype.hasOwnProperty.call(pendingRegisters.value, requestId)) {
+      // #1077：POST 在途时 WS 结果可能先到（先于 HTTP 202 的 request_id 可知）；暂存待匹配。
+      if (registerSubmitting.value) {
+        earlyRegisterResults.set(requestId, payload)
+        while (earlyRegisterResults.size > MAX_EARLY_REGISTER_RESULTS) {
+          const oldest = earlyRegisterResults.keys().next().value
+          if (oldest === undefined) break
+          earlyRegisterResults.delete(oldest)
+        }
+      }
+      return false
+    }
     const next = { ...pendingRegisters.value }
     delete next[requestId]
     pendingRegisters.value = next
@@ -344,6 +373,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
   function resetRegisterState(): void {
     if (registerPhase.value === 'waiting') return
     clearRegisterTimer()
+    earlyRegisterResults.clear()
     registerPhase.value = 'idle'
     registerError.value = null
     activeRequestId.value = null
@@ -393,6 +423,9 @@ export const useStrategiesStore = defineStore('strategies', () => {
           }
         }, STRATEGY_PATCH_TIMEOUT_MS),
       )
+      // #1077：process_config 全量镜像可能先于 PATCH 200 响应体到达（同一事件通道往返，实测偶发）；
+      // 落 pending 后立即对当前镜像对一次账，避免已生效的修改被误判超时。
+      reconcilePendingEdits()
       return { ok: true }
     } catch (e: unknown) {
       return { ok: false, message: strategyApiErrorText(e) }
@@ -402,22 +435,27 @@ export const useStrategiesStore = defineStore('strategies', () => {
   }
 
   // 生效信号 = WS process_config 全量镜像出现对应期望值（不把 PATCH 200 当成功生效）
+  function reconcilePendingEdits(): void {
+    const configs = processStore.configs
+    for (const [id, patch] of Object.entries(pendingEdits.value)) {
+      const cfg = configs[id]
+      if (!cfg || !isStrategyConfig(cfg)) continue
+      if (!patchApplied(cfg, patch)) continue
+      const nextPending = { ...pendingEdits.value }
+      delete nextPending[id]
+      pendingEdits.value = nextPending
+      clearEditTimer(id)
+      editFeedback.value = {
+        ...editFeedback.value,
+        [id]: { phase: 'effective', message: '配置已生效' },
+      }
+    }
+  }
+
   watch(
     () => processStore.configs,
-    (configs) => {
-      for (const [id, patch] of Object.entries(pendingEdits.value)) {
-        const cfg = configs[id]
-        if (!cfg || !isStrategyConfig(cfg)) continue
-        if (!patchApplied(cfg, patch)) continue
-        const nextPending = { ...pendingEdits.value }
-        delete nextPending[id]
-        pendingEdits.value = nextPending
-        clearEditTimer(id)
-        editFeedback.value = {
-          ...editFeedback.value,
-          [id]: { phase: 'effective', message: '配置已生效' },
-        }
-      }
+    () => {
+      reconcilePendingEdits()
     },
   )
 
