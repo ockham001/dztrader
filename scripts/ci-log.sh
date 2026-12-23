@@ -22,7 +22,10 @@
 # `LastTestsFailed.log` → 其余文件扫描，failed-tests 段先输出；无证据日志的「no known
 # error pattern; last 60 lines」尾部排队到该 artifact 全部文件扫完后再统一打印，避免
 # 元数据尾部/通过日志尾部淹没失败名。失败用例抽取识别 `LastTestsFailed.log` 的
-# `<num>:<TestName>` 形态（ctest 写出的失败用例清单，一行一个，含 `259:...` 真实名）。
+# `<num>:<TestName>` 形态（ctest 写出的失败用例清单，一行一个，含 `259:...` 真实名；
+# 冒号后首字符不能是数字，避免 `16:14:17 ...` 时间行误抽）。同一失败用例同时出现在
+# `LastTest.log`（ctest 汇总 / gtest 段）与 `LastTestsFailed.log` 时，按归一用例名在
+# 该 artifact / job 日志内跨文件去重，stdout / `failed_tests.tsv` / `--json` 各只一条。
 # `CTestCostData.txt` 是 ctest 耗时元数据（*.txt 命中日志白名单），不再打印无模式尾部
 # （仍照常扫描、仍计入 scanned 计数；命中 ERROR_PATTERN 照常报）。#939 的 .stamp /
 # 0 字节 / 非日志跳过逻辑不变；job 日志 / --job 路径的即时尾部行为不变。
@@ -109,6 +112,10 @@ WORK=""
 # 排队（DEFER_TAILS=1），等该 artifact 全部文件扫完后再统一打印；job 日志保持即时。
 DEFER_TAILS=0
 DEFERRED_TAILS=()
+# #1094：artifact 内跨文件失败用例去重表（归一用例名 → 1）。同一用例常同时出现在
+# LastTest.log（ctest 汇总 / gtest 段）与 LastTestsFailed.log（`<num>:<Name>`）；每扫一个
+# artifact / 一个 job 日志前清空，避免 stdout / failed_tests.tsv / --json 重复。
+declare -A FAILED_TEST_KEYS=()
 
 usage() {
     sed -n '2,/^$/p' "$0"
@@ -189,7 +196,7 @@ note() {
 #   - gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）；
 #   - ctest 写出的 `LastTestsFailed.log` 每行 `<num>:<TestName>`（#1094，run
 #     51193299196 的 `259:TdApiAssemblyTest.Connect...`）：输出去缩进原行并保留
-#     `<num>:`。
+#     `<num>:`。冒号后首字符不能是数字，避免 `16:14:17 ...` 这类时间开头行被误抽。
 # 两件清洗：条目行首的缩进（job 日志里是 tab）要去掉，否则写进 `label\t条目` 的中间
 # 格式时列会错位；同一个用例在一份 gtest 日志里会出现三次（执行行 / 汇总列表 / ctest
 # 汇总/LastTestsFailed.log），按用例名去重（`<num>:` 形态去掉编号前缀作 key，与另外
@@ -219,7 +226,7 @@ extract_failed_tests() { # <file>
             sub(/ \([0-9]+ ms\)$/, "", key)
             if (!(key in seen)) { seen[key] = 1; print }
         }
-        /^[[:space:]]*[0-9]+:[^[:space:]]/ {
+        /^[[:space:]]*[0-9]+:[^0-9[:space:]]/ {
             sub(/^[[:space:]]+/, "")
             key = $0
             sub(/^[0-9]+:/, "", key)
@@ -227,6 +234,19 @@ extract_failed_tests() { # <file>
             next
         }
     ' | head -n "$MAX_FAILED_TESTS"
+}
+
+# 把 extract_failed_tests 输出的三种形态归一成用例名，用于跨文件去重（#1094）：
+# ctest 汇总 `259 - Name (Failed) fast` / gtest `[  FAILED  ] Name (12 ms)` /
+# LastTestsFailed.log `259:Name` 归一后都是 `Name`。
+failed_test_key() { # <extracted line>
+    printf '%s\n' "$1" | sed -E '
+        s/^\[  FAILED  \] //;
+        s/^[0-9]+ - //;
+        s/^[0-9]+://;
+        s/ \(Failed\).*$//;
+        s/ \([0-9]+ ms\)$//
+    '
 }
 
 # 错误模式自测（--selftest 的第一段）：把「必须命中」与「必须不命中」的样本行喂给
@@ -302,6 +322,7 @@ CASES
         '2026-12-03T16:14:17.2726168Z 	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast' \
         '2026-12-03T16:14:17.2726300Z 259 - TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi (Failed) fast' \
         '2026-12-03T16:14:17.2737128Z Errors while running CTest' \
+        '2026-12-03T16:14:17.2727000Z 16:14:17 waited for process' \
         '[  FAILED  ] FooTest.Bar (12 ms)' \
         '[  FAILED  ] 1 test, listed below:' \
         '[  FAILED  ] FooTest.Bar' >"$tmpfile"
@@ -334,6 +355,12 @@ CASES
     fi
     if [ "$(printf '%s\n' "$extracted" | grep -c 'TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi')" -ne 1 ]; then
         printf 'selftest FAIL: failed-test extraction did not dedupe LastTestsFailed.log against ctest summary\n' >&2
+        fails=$((fails + 1))
+    fi
+    # 冒号形态只认 `<num>:<TestName>`：时间开头行（norm_stream 剥掉 ISO 时间戳后形如
+    # `16:14:17 ...`）不能被误抽为失败用例（#1094 审查 finding）。
+    if printf '%s\n' "$extracted" | grep -q "16:14:17"; then
+        printf 'selftest FAIL: failed-test extraction treated a time-like line as <num>:<TestName>\n' >&2
         fails=$((fails + 1))
     fi
 
@@ -698,6 +725,42 @@ PY
     fi
     _end
 
+    # ---- 夹具 1d：同一失败用例同时出现在 LastTest.log 与 LastTestsFailed.log（#1094）----
+    # 首败即停后失败 artifact 的常态：LastTest.log 带 ctest 汇总段
+    # `255 - SubscriberListTest... (Failed) fast`，LastTestsFailed.log 带 `255:...`。两处
+    # 按归一用例名跨文件去重，stdout / --json 各只出现一次（#1094 审查 finding）。
+    _begin "same failed test in LastTest.log and LastTestsFailed.log is deduped (#1094)"
+    _f_run_state completed failure
+    _f_job 158118159410 "Linux (ctp-master)" failure "C++ Tests (shard)"
+    _f_artifact linux-last-test-log-ctp-master 44713
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/linux-last-test-log-ctp-master/LastTest.log"
+    printf '%s\n' '255:SubscriberListTest.SyncAfterClearPicksUpNewSubscribers' \
+        >"$FAKE_GH_ARTIFACTS/linux-last-test-log-ctp-master/LastTestsFailed.log"
+    _f_run 51193299196
+    _want_rc 1
+    _want_out "--- failed tests (artifact linux-last-test-log-ctp-master/LastTest.log) ---"
+    # 注：LastTest.log 的 ERROR_PATTERN matches 块也会回显同一行（上下文），所以按
+    # failed-tests 段里的精确整行计数，而不是按用例名做全文 grep。
+    if [ "$(grep -cx -- '255 - SubscriberListTest.SyncAfterClearPicksUpNewSubscribers (Failed) fast' "$tmp/out")" -ne 1 ]; then
+        _fail "failed test should be reported once across LastTest.log and LastTestsFailed.log"
+    fi
+    _want_no_out "artifact linux-last-test-log-ctp-master/LastTestsFailed.log"
+    _f_run 51193299196 --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["verdict"] == "failure_evidence", doc
+hits = [t for t in doc["failed_tests"] if "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers" in t]
+assert len(hits) == 1, doc["failed_tests"]
+PY
+    then
+        _fail "--json failed_tests not deduped across LastTest.log and LastTestsFailed.log"
+    fi
+    _end
+
     # ---- 夹具 2：被覆盖的小 artifact（206 B）+ 失败 job → 回退日志命中（AC1）---
     _begin "overwritten 206B artifact falls back to job log"
     _f_run_state completed failure
@@ -1044,18 +1107,31 @@ record_hint() {
 
 # ---- 日志扫描 ---------------------------------------------------------------
 
-# 打印失败用例段（agent 的第一落点）；同时写 JSON 用记录。有失败用例返回 0。
+# 打印失败用例段（agent 的第一落点）；同时写 JSON 用记录。有失败用例返回 0；跨文件
+# 重复用例（同一 artifact 内 LastTest.log 与 LastTestsFailed.log 同含一个失败用例）只
+# 输出/记录首次出现的条目，重复文件返回 1 但不影响 SCAN_FAILED（用于抑制无模式尾部）。
 print_failed_tests() { # <file> <label>
-    local file="$1" label="$2" tests line
+    local file="$1" label="$2" tests line key matched=0 out_line
+    local -a new_lines=()
     tests="$(extract_failed_tests "$file")"
     [ -n "$tests" ] || return 1
-    sayf -- '--- failed tests (%s) ---\n' "$label"
-    say "$tests"
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        matched=$((matched + 1))
+        key="$(failed_test_key "$line")"
+        if [ -n "${FAILED_TEST_KEYS[$key]:-}" ]; then
+            continue
+        fi
+        FAILED_TEST_KEYS[$key]=1
+        new_lines+=("$line")
         printf '%s\t%s\n' "$label" "$line" >>"$WORK/failed_tests.tsv"
-        SCAN_FAILED=$((SCAN_FAILED + 1))
     done <<<"$tests"
+    SCAN_FAILED=$matched
+    [ "${#new_lines[@]}" -gt 0 ] || return 1
+    sayf -- '--- failed tests (%s) ---\n' "$label"
+    for out_line in "${new_lines[@]}"; do
+        say "$out_line"
+    done
     return 0
 }
 
@@ -1175,6 +1251,7 @@ analyze_artifacts() {
         art_skipped=0
         art_matches=0
         art_failed=0
+        FAILED_TEST_KEYS=()
         DEFER_TAILS=1
         DEFERRED_TAILS=()
         while IFS= read -r f; do
@@ -1390,6 +1467,7 @@ scan_failed_job_logs() {
             continue
         fi
         out="$OUTDIR/job-${id}.log"
+        FAILED_TEST_KEYS=()
         scan_log "$out" "job $name"
         JOB_MATCHES=$((JOB_MATCHES + SCAN_MATCHES))
         JOB_FAILED=$((JOB_FAILED + SCAN_FAILED))
@@ -1549,6 +1627,7 @@ if [ -n "$JOB_ID" ]; then
         echo "error: cannot fetch logs for job $JOB_ID" >&2
         exit 2
     fi
+    FAILED_TEST_KEYS=()
     scan_log "$OUTDIR/job-${JOB_ID}.log" "job $JOB_NAME"
     JOB_MATCHES=$SCAN_MATCHES
     JOB_FAILED=$SCAN_FAILED

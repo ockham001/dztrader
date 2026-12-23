@@ -316,9 +316,7 @@ def case_test_test_dir(fake_dir: Path) -> CaseResult:
     """--test-dir（#608）：分片用，必须同时保留 --preset（label 过滤）。"""
     case = CaseResult("test: --test-dir passes dir + keeps --preset")
     # fake 环境里没有真构建树，先造出 CTestTestfile.cmake 让前置校验通过。
-    d = fake_dir / "build" / "linux" / "x86_64" / "Release" / "libs" / "core"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "CTestTestfile.cmake").write_text("# fake\n", encoding="utf-8")
+    d = _make_test_dir(fake_dir, "libs/core")
     result = _run("test.sh", ["--test-dir", str(d)], fake_dir)
     argv = _read_argv(fake_dir, "ctest")
     case.check(result.returncode == 0, f"rc={result.returncode} stderr={result.stderr!r}")
