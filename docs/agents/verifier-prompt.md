@@ -44,6 +44,7 @@
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效（AGENTS 开头的读文件规则同此口径；本波 L2 仍有 5 条 `sed -n` 直打契约、17 条打 >200 行 docs，全部出自「临场手写、没带本模板」的 prompt）；
 - **字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」；按符号/文件名找调用点也用 `git grep -n '<symbol>'`）——不扫 `.cache/` / `build/` 等版本控制外的东西；
 - bash 只用于 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令，见白名单）；
+- **历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果；
 - **全量 `git diff <base>...<HEAD>` 只跑一次**（禁止逐文件 `git diff <base> -- <file>`，会成倍放大调用数）；`git diff --stat` 允许一次（确认范围）；
 - **全量 diff 超过宿主单条输出上限（≈50KB）时被截断是正常的，不要用 `head` / `tail` 对同一 diff 反复切片**（本波 ff6c3483 就这样把「只跑一次」跑成 9 条，属被动违规）：先跑 `git diff --stat <base>...<HEAD>` 拿文件清单，再对**被截断的那几个文件**各 `git diff <base>...<HEAD> -- <file>` 或 `read` 一次；`git show <sha>:<path>` 只用于怀疑某个 blob 被截断时的一次兜底。
 
@@ -108,6 +109,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次；>50KB 被宿主截断时按 §1 的处置走，不要对同一 diff 反复切片）。
+**历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果。
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
 
@@ -145,6 +147,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；`git diff <fixbase>...<fixhead>` 只跑一次。
+**历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果。
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
 
@@ -198,6 +201,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；搜内容用 `grep` 工具（或一条 `git grep -n` 扫全仓）；
 - **字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」；按符号/文件名找调用点也用 `git grep -n '<symbol>'`）；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效；
+- **历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果；
 - **参考实现路径**（派发者填）：<照抄哪个文件的哪一段——如 `libs/x/y.cpp:42` 的写法 / 哪个测试是同类型的最佳样例>。**先读这一处，再动手**；不要通读整份大文件来「找感觉」。
 - 需要确认某处的现状时一条 `git grep -n '<字面串>'` 拿全，不要逐个文件翻。
 
@@ -243,6 +247,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 工具路由（本仓读取约定对子代理同样生效）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；**搜字面串用一条 `git grep -n '<pattern>'` 扫全仓**（不要 grep -rn 全仓——会扫到 build/ 与 .cache/，#253 实测单次 131.8s）；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--outline` 先看节号）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效，盘点结论会因为一个过期的行号整条作废；
+- **历史会话取证**：核对历史会话证据时以 `docs/agents/retro-evidence.md` 为准（磁盘路径 + `scripts/retro_extract.py` 用法见该文），**不要**调用 session_search——本仓稳定 30 s 超时、零结果；
 - **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**整读 / 按节字数的现取口径只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
 
