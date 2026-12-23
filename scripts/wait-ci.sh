@@ -466,6 +466,10 @@ selftest_wait_ci() {
         grep -q -- "$1" "$tmp/out" && _fail "stdout must not contain: $1"
         return 0
     }
+    _want_no_err() {
+        grep -q -- "$1" "$tmp/err" && _fail "stderr must not contain: $1"
+        return 0
+    }
     _want_call() {
         grep -q -- "$1" "$tmp/gh-calls" 2>/dev/null || _fail "fake gh call missing: $1"
     }
@@ -993,6 +997,9 @@ EOF
     _want_out "no main run found for merge commit 762715dafb0f"
     _want_out "docs-only merge may have no run for this commit"
     _want_out "wait-ci.sh --status --branch main returns the latest main run, which does not represent this ticket"
+    # #1109：`-` 前导格式串必须用 `printf --`；旧写法被 bash 内建 printf 当选项报
+    # `invalid option`（stdout 无四列占位行），而调用方降级文案不变——只看 stdout 抓不到。
+    _want_no_err "invalid option"
     _end
 
     # 取数失败（gh 非 0）与「查不到 run」是两种降级：前者说明 gh 读不到，后者说明 Actions
@@ -1064,6 +1071,8 @@ EOF
     unset FAKE_GH_MERGE_COMMIT
     _want_rc 0
     _want_out '"main_run":null'
+    # #1109：--json 的无 run 分支同样经过 main_run_for_commit，stderr 不得有 invalid option。
+    _want_no_err "invalid option"
     _end
 
     # 不产出回执的组合必须拒绝（否则调用方拿到的是「没有 JSON」而不是错误）。
@@ -2166,7 +2175,9 @@ main_run_for_commit() { # <commit-sha>
         printf '%s\t%s\t%s\t%s\n' "$rid" "$status" "$conclusion" "$url"
         return 0
     done <<<"$listing"
-    printf '-\t-\t-\t-\n'
+    # 格式串以 "-" 开头：`printf --` 结束选项解析，否则 bash 内建 printf 把 `-` 当选项
+    # 报 `invalid option`（stdout 无输出、四列 `-` 占位行丢失，#1109）。
+    printf -- '-\t-\t-\t-\n'
     return 0
 }
 
