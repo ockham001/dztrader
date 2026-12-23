@@ -20,6 +20,10 @@
 # 的测试。**必须同时保留 --preset**：只用 --test-dir 会绕过 test-base 的 label
 # 过滤，把 slow/perf 用例也发现出来（Windows 侧实测多 21 个，#597 同款陷阱）。
 # 可重复传入多个目录（一片可能覆盖多个模块），与 test.ps1 -TestDir 语义一致。
+# 多目录按顺序运行，**任一目录 ctest 非零即停止循环并 exit 1**（#1094，与 test.ps1
+# 首败即停对齐）：多次 ctest 共用 preset 根的 Testing/Temporary/，失败后继续跑后续
+# 目录会让通过目录的 LastTest.log 覆盖失败目录的（#1086 run 51193299196 实测：
+# apps/ctp 失败、apps/dp 通过日志覆盖），失败断言输出从 artifact 消失。
 #
 # --exclude（#608）：分片时要把集成冒烟剔出去（它 spawn 跨片 exe，由独立的
 # linux-smoke job 跑）。不能用 --test-name 表达「除 X 外全部」——ctest 走 POSIX
@@ -113,7 +117,8 @@ if [ "$LIST" -eq 1 ]; then
 fi
 
 # --test-dir（#608，#597 Windows 侧同款）：ctest 只接受**一个** --test-dir，故多目录
-# 要逐个跑；任一非零即失败（分片里某目录红就是整片红）。
+# 要逐个跑；任一非零即失败（分片里某目录红就是整片红），且失败后**不再跑后续目录**
+# （#1094：保留失败目录写出的根 Testing/Temporary/LastTest.log / LastTestsFailed.log）。
 # **必须保留 --preset**：它带来 test-base 的 label 过滤（见上方 usage 说明）。
 RUN_DIR_ARGS=()
 if [ ${#TEST_DIRS[@]} -gt 0 ]; then
@@ -175,19 +180,23 @@ export CTEST_PARALLEL_LEVEL
 
 echo "ctest ${CTEST_ARGS[*]} --output-on-failure (CTEST_PARALLEL_LEVEL=$CTEST_PARALLEL_LEVEL)"
 if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
-    # 多个 --test-dir：逐个跑，任一失败即整体失败（分片语义）。
+    # 多个 --test-dir：逐个跑，首败即停（#1094，分片语义，与 test.ps1 对齐）。
+    # 失败后继续跑后续目录会被覆盖根 Testing/Temporary/LastTest.log（后续通过目录的
+    # 日志覆盖失败目录），导致失败断言输出不在 artifact 里；停在这里把失败目录的
+    # LastTest.log / LastTestsFailed.log 留在上传路径内。
     # 注意 CTEST_ARGS 里已有 --preset，与 --test-dir 同时传是**有意**的（label 过滤）。
     # 用索引步进取每两个元素（--test-dir <path>）。
-    rc=0
     i=0
     while [ $i -lt ${#RUN_DIR_ARGS[@]} ]; do
         dir="${RUN_DIR_ARGS[$((i+1))]}"
         echo "=== ctest ${CTEST_ARGS[*]} --output-on-failure --test-dir $dir ==="
-        # 不能用 `if ! ctest; then rc=$?` —— 取反后 $? 恒为 0，失败会被吞掉。
-        # 先直接调用再判退出码。
-        ctest "${CTEST_ARGS[@]}" --output-on-failure --test-dir "$dir" || rc=1
+        # 不能用 `if ! ctest; then rc=$?; ...` —— 取反后 $? 恒为 0，失败会被吞掉。
+        # 先直接调用再判退出码；任一首败即停并整体 exit 1（后续目录不再调用）。
+        if ! ctest "${CTEST_ARGS[@]}" --output-on-failure --test-dir "$dir"; then
+            exit 1
+        fi
         i=$((i+2))
     done
-    exit "$rc"
+    exit 0
 fi
 ctest "${CTEST_ARGS[@]}" --output-on-failure
