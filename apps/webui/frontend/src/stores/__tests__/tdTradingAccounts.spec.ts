@@ -486,7 +486,7 @@ describe('useTdTradingAccountsStore · 手动刷新（契约 rest §2.9.11 / web
     expect(store.refreshPending.acc_b).toBeFalsy()
   })
 
-  it('状态镜像 Ready 优先于信封：信封未刷新也发起刷新（与视图 canRefreshFunds 同源，#792/#801）', async () => {
+  it('状态镜像 Ready 优先于信封：信封未刷新也发起刷新（与视图 isAccountReady / fundRefreshableAccounts 同源，#792/#801）', async () => {
     vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
     // 信封是状态帧之前投递的基线：Ready 集合尚未刷新、不含 acc_a
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(

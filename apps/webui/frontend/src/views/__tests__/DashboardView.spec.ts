@@ -10,6 +10,7 @@ import { useNotifyStore } from '@/stores/notify'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
 import { useAuthStore } from '@/stores/auth'
+import { useToastStore } from '@/stores/toast'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
 import { strategiesApi } from '@/api/strategies'
@@ -51,6 +52,8 @@ vi.mock('@/api/td', () => ({
     getPositions: vi.fn(),
     getTradingAccounts: vi.fn(),
     refreshTradingAccount: vi.fn(),
+    // 契约 rest §2.9.11：批量端点只属交易数据页；仪表盘标题行批量刷新只调单账户端点
+    refreshAllTradingAccounts: vi.fn(),
     // #523：仪表盘委托面板接真实委托（与「交易数据」页同一个 store）
     getOrders: vi.fn(),
     // 仪表盘挂载时重拉账户注册表（展示名来源之一，ADR 0056 决策 9）
@@ -282,6 +285,19 @@ function applyTdAccountState(accountId: string, state: TdState): void {
     last_error: null,
     ext: {},
   })
+}
+
+/** 切换当前登录角色（auth store 是唯一判定源，模块级共用避免多份逐字副本） */
+function setRole(role: 'admin' | 'user'): void {
+  useAuthStore().user = {
+    id: 1,
+    username: role,
+    display_name: role,
+    email: `${role}@x.com`,
+    role,
+    status: 'online',
+    created_at: '2026-08-01',
+  }
 }
 
 describe('DashboardView', () => {
@@ -661,13 +677,14 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('空态单元格 colspan 与列数一致（资金 10 / 持仓 = 固定 5 + 操作 1，逐策略动态列已移除）', async () => {
+  it('空态单元格 colspan 与列数一致（资金 9 / 持仓 = 固定 5 + 操作 1，逐策略动态列已移除）', async () => {
     const w = await mountDashboard()
 
-    expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('10')
-    // 持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）= 6
+    // 资金 9 列（#792 删数据日期；#1121 删操作列）；持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）= 6
+    expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('9')
     expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('6')
     expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
+    expect(w.get('.dashboard-panel--fund thead tr').findAll('th')).toHaveLength(9)
     w.unmount()
   })
 
@@ -1234,12 +1251,17 @@ describe('DashboardView', () => {
 
     const row = fundRow(w, 'acc_a')
     const cells = row.findAll('td').map(td => td.text())
-    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 操作（#792 删数据日期）
+    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金
+    // （#792 删数据日期；#1121 删操作列与行内刷新入口）
+    expect(w.get('.dashboard-panel--fund thead tr').findAll('th').map(th => th.text())).toEqual([
+      '账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金',
+    ])
     // 状态列 = StatusIndicator（#509）：徽章文案取自 `.ds-status__text`（单元格 text 会把
     // 隐藏的进度文案也算进来，不能直接断言整格 text）
     const status = row.findAll('td')[1].find('[data-test="fund-status"]')
     expect(status.classes()).toContain('ds-status--done')
     expect(status.find('.ds-status__text').text()).toBe('已登录')
+    expect(cells).toHaveLength(9)
     expect(cells.slice(2)).toEqual([
       '1,234,567.89',
       '850,000.00',
@@ -1248,7 +1270,6 @@ describe('DashboardView', () => {
       '12.50',
       '800,000.00',
       '入 +50,000.00 / 出 -1,234.50',
-      '',  // 操作列：刷新按钮无文本
     ])
 
     w.unmount()
@@ -1271,8 +1292,13 @@ describe('DashboardView', () => {
     const noData = fundRow(w, 'acc_offline').find('[data-test="fund-status"]')
     expect(noData.classes()).toContain('ds-status--idle')
     expect(noData.find('.ds-status__text').text()).toBe('未启动')
-    // 「在线/离线」这层词不再出现在界面上（它与登录态是同一件事的两种说法，#509）
-    expect(w.text()).not.toContain('在线')
+    // 「在线/离线」这层状态词不再出现在行 / 状态列（它与登录态是同一件事的两种说法，#509）；
+    // 标题行「刷新全部在线账户」是 #1121 的批量刷新入口文案（契约固定），不是行状态标记。
+    const fundPanel = w.get('.dashboard-panel--fund')
+    expect(fundPanel.get('[data-test="fund-refresh-all"]').text()).toContain('刷新全部在线账户')
+    const rowText = w.findAll('.dashboard-panel tbody td').map(cell => cell.text()).join(' ')
+    expect(rowText).not.toContain('在线')
+    expect(rowText).not.toContain('离线')
     expect(w.text()).not.toContain('离线')
     // #792：面板级日期标签与行内日期列已删除
     expect(w.find('[data-test="fund-date-label"]').exists()).toBe(false)
@@ -1357,12 +1383,14 @@ describe('DashboardView', () => {
 
     const row = fundRow(w, 'acc_offline')
     const cells = row.findAll('td').map(td => td.text())
-    // 状态列无行镜像 → 「未启动」（不是「离线」：那是刷新按钮的数据新鲜度语义）
+    // 状态列无行镜像 → 「未启动」（不是「离线」行状态词；离线只弱化行样式，#792）
     const status = row.findAll('td')[1].find('[data-test="fund-status"]')
     expect(status.find('.ds-status__text').text()).toBe('未启动')
-    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 操作（#792 删数据日期）
+    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金
+    // （#792 删数据日期；#1121 删操作列，逐行刷新入口移到标题行）
+    expect(cells).toHaveLength(9)
     expect(cells.slice(2)).toEqual([
-      '—', '—', '—', '—', '—', '—', '入 — / 出 —', '',
+      '—', '—', '—', '—', '—', '—', '入 — / 出 —',
     ])
     // title 说明「该账户无资金记录」
     expect(row.attributes('title')).toBe('该账户无资金记录')
@@ -1591,9 +1619,11 @@ describe('DashboardView', () => {
 
     // 聚合数 = 在线（Ready）行数 / 全部行数
     expect(w.get('[data-test="fund-aggregate"]').text()).toBe('1/2')
-    // 离线行不可发起资金刷新，在线行可（契约 webui-ws §5 第 15 条）
-    expect(fundRow(w, 'acc_b').find('[data-test="fund-refresh"]').attributes('disabled')).toBeDefined()
-    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').attributes('disabled')).toBeUndefined()
+    // 行内刷新入口已删除（#1121）：刷新入口在标题行，只对在线（Ready）账户发起（契约 webui-ws §5 第 15 条）
+    expect(w.find('[data-test="fund-refresh"]').exists()).toBe(false)
+    const refreshAll = w.get('[data-test="fund-refresh-all"]')
+    expect(refreshAll.attributes('disabled')).toBeUndefined()
+    expect(refreshAll.attributes('title')).toBe('刷新全部在线账户资金')
 
     w.unmount()
   })
@@ -1611,7 +1641,11 @@ describe('DashboardView', () => {
     const w = await mountDashboard()
 
     expect(fundRow(w, 'acc_a').classes()).toContain('dashboard-row--offline')
-    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').attributes('disabled')).toBeDefined()
+    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').exists()).toBe(false)
+    // 无 Ready 账户 → 标题行批量刷新禁用并给出原因
+    const refreshAll = w.get('[data-test="fund-refresh-all"]')
+    expect(refreshAll.attributes('disabled')).toBeDefined()
+    expect(refreshAll.attributes('title')).toBe('没有在线的可刷新账户')
     expect(w.get('[data-test="fund-aggregate"]').text()).toBe('0/1')
 
     w.unmount()
@@ -1691,27 +1725,199 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('资金行手动刷新：在线行可点并发起请求、pending 生效；离线行禁用（契约 webui-ws §5 第 15 条）', async () => {
-    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
-      [account(), account({ account_id: 'acc_offline' })],
-      { online_accounts: ['acc_a'] },
-    ))
-    vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+  // ===== #1121：持仓表按内容定宽 + 资金标题行批量刷新 =====
+  //
+  // 持仓表追加 `dashboard-panel__table--content`（取消 min-width:100% 撑满，规则文本见
+  // dashboardScope.spec.ts）；资金面板标题行「刷新全部在线账户」逐个调用单账户刷新端点
+  // （契约 rest §2.9.11 / 契约 webui-ws §5 第 15 条），离线账户跳过、每账户 pending 沿用 store。
+  describe('#1121 持仓表按内容定宽与资金标题行批量刷新', () => {
+    /** 两在线 + 一离线：acc_a / acc_b Ready，acc_offline 断开（状态帧优先于信封） */
+    function seedBatchAccounts(): void {
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [
+          { account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true },
+          { account_id: 'acc_b', account_name: '', gateway: 'dztd_ctp', enabled: true },
+          { account_id: 'acc_offline', account_name: '', gateway: 'dztd_ctp', enabled: true },
+        ],
+      })
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+        account({ account_id: 'acc_b' }),
+        account({ account_id: 'acc_offline' }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      applyTdAccountState('acc_a', 'Ready')
+      applyTdAccountState('acc_b', 'Ready')
+      applyTdAccountState('acc_offline', 'Disconnected')
+    }
 
-    const w = await mountDashboard()
-    const onlineButton = fundRow(w, 'acc_a').find('[data-test="fund-refresh"]')
-    const offlineButton = fundRow(w, 'acc_offline').find('[data-test="fund-refresh"]')
-    expect(onlineButton.attributes('disabled')).toBeUndefined()
-    expect(offlineButton.attributes('disabled')).toBeDefined()
-    expect(offlineButton.attributes('title')).toBe('账户未在线，不可刷新')
+    it('一次点击只对 Ready 账户各调一次单账户刷新端点（不调 refresh_all）；离线跳过、每账户独立 pending', async () => {
+      seedBatchAccounts()
+      vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+      const w = await mountDashboard()
 
-    await onlineButton.trigger('click')
-    await flushPromises()
-    expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_a')
-    // 成功请求保持 pending（清 pending 的唯一信号 = 同账户新 seq），按钮进入刷新中态。
-    expect(useTdTradingAccountsStore().refreshPending.acc_a).toBe(true)
-    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').attributes('data-pending')).toBe('true')
-    w.unmount()
+      const button = w.get('[data-test="fund-refresh-all"]')
+      expect(button.text()).toContain('刷新全部在线账户')
+      expect(button.attributes('disabled')).toBeUndefined()
+      expect(button.attributes('data-pending')).toBeUndefined()
+      expect(button.attributes('title')).toBe('刷新全部在线账户资金')
+
+      await button.trigger('click')
+      await flushPromises()
+
+      // 逐个调用单账户刷新端点（契约 rest §2.9.11 按账户入口），不调 refresh_all
+      expect(tdApi.refreshTradingAccount).toHaveBeenCalledTimes(2)
+      expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_a')
+      expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_b')
+      expect(tdApi.refreshTradingAccount).not.toHaveBeenCalledWith('acc_offline')
+      expect(tdApi.refreshAllTradingAccounts).not.toHaveBeenCalled()
+      const store = useTdTradingAccountsStore()
+      expect(store.refreshPending.acc_a).toBe(true)
+      expect(store.refreshPending.acc_b).toBe(true)
+      expect(store.refreshPending.acc_offline).toBeFalsy()
+      w.unmount()
+    })
+
+    it('pending 等待态与防重复：任一账户 pending 时标题按钮禁用 + 等待态；同账户新 seq 清完后恢复', async () => {
+      seedBatchAccounts()
+      vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+      const w = await mountDashboard()
+
+      await w.get('[data-test="fund-refresh-all"]').trigger('click')
+      await flushPromises()
+
+      let button = w.get('[data-test="fund-refresh-all"]')
+      expect(button.attributes('data-pending')).toBe('true')
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(button.attributes('title')).toBe('刷新中…')
+
+      // 等待态中再次点击不增加请求
+      await button.trigger('click')
+      await flushPromises()
+      expect(tdApi.refreshTradingAccount).toHaveBeenCalledTimes(2)
+
+      const store = useTdTradingAccountsStore()
+      // 只清掉一个账户仍保持 pending（任一账户在途即等待态）
+      store.applyTradingAccountEvent(account({ account_id: 'acc_a', seq: 11 }))
+      await w.vm.$nextTick()
+      button = w.get('[data-test="fund-refresh-all"]')
+      expect(button.attributes('data-pending')).toBe('true')
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(button.attributes('title')).toBe('刷新中…')
+
+      // 两个都清掉 → 恢复可用、无 data-pending、title 恢复
+      store.applyTradingAccountEvent(account({ account_id: 'acc_b', seq: 11 }))
+      await w.vm.$nextTick()
+      button = w.get('[data-test="fund-refresh-all"]')
+      expect(button.attributes('data-pending')).toBeUndefined()
+      expect(button.attributes('disabled')).toBeUndefined()
+      expect(button.attributes('title')).toBe('刷新全部在线账户资金')
+      w.unmount()
+    })
+
+    it('无可用账户（0 行 / 全离线）：标题按钮禁用并给 title，点击不发起任何请求', async () => {
+      // 空基线（0 行）
+      const w0 = await mountDashboard()
+      const button0 = w0.get('[data-test="fund-refresh-all"]')
+      expect(button0.attributes('disabled')).toBeDefined()
+      expect(button0.attributes('title')).toBe('没有在线的可刷新账户')
+      await button0.trigger('click')
+      await flushPromises()
+      expect(tdApi.refreshTradingAccount).not.toHaveBeenCalled()
+      w0.unmount()
+
+      // 全离线：账户行存在但无一 Ready
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [{ account_id: 'acc_offline', account_name: '', gateway: 'dztd_ctp', enabled: true }],
+      })
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+        [account({ account_id: 'acc_offline' })], { online_accounts: [] }))
+      applyTdAccountState('acc_offline', 'Disconnected')
+      const w1 = await mountDashboard()
+      const button1 = w1.get('[data-test="fund-refresh-all"]')
+      expect(button1.attributes('disabled')).toBeDefined()
+      expect(button1.attributes('title')).toBe('没有在线的可刷新账户')
+      await button1.trigger('click')
+      await flushPromises()
+      expect(tdApi.refreshTradingAccount).not.toHaveBeenCalled()
+      w1.unmount()
+    })
+
+    it('请求失败：pending 清零、按钮恢复可用，错误提示沿用既有 toast', async () => {
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [
+          { account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true },
+          { account_id: 'acc_b', account_name: '', gateway: 'dztd_ctp', enabled: true },
+        ],
+      })
+      vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+        account({ account_id: 'acc_a' }),
+        account({ account_id: 'acc_b' }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      applyTdAccountState('acc_a', 'Ready')
+      applyTdAccountState('acc_b', 'Ready')
+      vi.mocked(tdApi.refreshTradingAccount).mockRejectedValue(new Error('boom'))
+      const w = await mountDashboard()
+
+      await w.get('[data-test="fund-refresh-all"]').trigger('click')
+      await flushPromises()
+
+      const store = useTdTradingAccountsStore()
+      expect(store.refreshPending.acc_a).toBeFalsy()
+      expect(store.refreshPending.acc_b).toBeFalsy()
+      const button = w.get('[data-test="fund-refresh-all"]')
+      expect(button.attributes('disabled')).toBeUndefined()
+      expect(button.attributes('data-pending')).toBeUndefined()
+      expect(button.attributes('title')).toBe('刷新全部在线账户资金')
+      expect(useToastStore().items.some(item => item.message === 'boom')).toBe(true)
+      w.unmount()
+    })
+
+    it('持仓表带按内容定宽修饰类；资金 / 委托表尺寸类不变；表头无占位列与 resize 钩子', async () => {
+      const w = await mountDashboard()
+
+      const positionTable = w.get('.dashboard-panel--position table')
+      expect(positionTable.classes()).toContain('ds-table')
+      expect(positionTable.classes()).toContain('ds-table--dense')
+      expect(positionTable.classes()).toContain('dashboard-panel__table')
+      expect(positionTable.classes()).toContain('dashboard-panel__table--content')
+
+      const fundTable = w.get('.dashboard-panel--fund table')
+      expect(fundTable.classes()).toContain('dashboard-panel__table')
+      expect(fundTable.classes()).not.toContain('dashboard-panel__table--content')
+      expect(fundTable.classes()).not.toContain('dashboard-panel__table--stretch')
+
+      const orderTable = w.get('.dashboard-panel--orders table')
+      expect(orderTable.classes()).toContain('dashboard-panel__table--stretch')
+      expect(orderTable.classes()).not.toContain('dashboard-panel__table--content')
+
+      // admin 下持仓表头精确顺序（无占位 / 弹性列；#792 删数据日期，逐策略列已移除）
+      const headers = w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text())
+      expect(headers).toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户', '操作'])
+
+      // 不提供列宽拖拽：表头无按钮 / 输入框 / resize 钩子
+      for (const th of w.findAll('.dashboard-panel--position thead th')) {
+        expect(th.findAll('button, input, [class*="resize"]')).toHaveLength(0)
+      }
+      const positionPanel = w.get('.dashboard-panel--position')
+      expect(positionPanel.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
+      w.unmount()
+    })
+
+    it('非 admin：持仓表头为前 5 列、空态 colspan=5；资金标题行批量刷新仍渲染', async () => {
+      setRole('user')
+      const w = await mountDashboard()
+
+      const headers = w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text())
+      expect(headers).toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户'])
+      expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('5')
+      expect(w.find('[data-test="position-order-entry"]').exists()).toBe(false)
+      // 资金标题行批量刷新不按 admin 角色隐藏（契约 rest §2.9.11：任意已认证用户）
+      expect(w.find('[data-test="fund-refresh-all"]').exists()).toBe(true)
+      w.unmount()
+    })
   })
 
   // ===== 持仓行 → 下单板（#554）=====
@@ -1721,18 +1927,6 @@ describe('DashboardView', () => {
   // `OrderTicketPanel.spec.ts` 覆盖，这里断言的是「入口把正确的草稿交给下单板」。
 
   describe('持仓行 → 下单板（#554）', () => {
-    function setRole(role: 'admin' | 'user'): void {
-      useAuthStore().user = {
-        id: 1,
-        username: role,
-        display_name: role,
-        email: `${role}@x.com`,
-        role,
-        status: 'online',
-        created_at: '2026-08-01',
-      }
-    }
-
     /** 期望的平仓预填草稿（与纯函数同口径，便于逐字段核对交接结果） */
     function prefillOf(
       instrumentId: string,
@@ -1826,18 +2020,6 @@ describe('DashboardView', () => {
   // `.dashboard-panel` 与各自修饰类；消息面板是唯一例外。行操作矩阵的显隐由 CSS 媒体查询
   // 承担（dashboardScope.spec.ts 断言规则文本），这里断言模板侧的钩子与既有路径不被改动。
   describe('#1076 仪表盘禁选与行操作矩阵', () => {
-    function setRole(role: 'admin' | 'user'): void {
-      useAuthStore().user = {
-        id: 1,
-        username: role,
-        display_name: role,
-        email: `${role}@x.com`,
-        role,
-        status: 'online',
-        created_at: '2026-08-01',
-      }
-    }
-
     it('六个面板根都带 .dashboard-panel 与各自修饰类（绑定禁选作用域）', async () => {
       const w = await mountDashboard()
       expect(w.findAll('.dashboard-panel')).toHaveLength(6)
@@ -1858,7 +2040,7 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('admin：持仓 / 委托操作列表头与数据单元格同带 .dashboard-panel__op-col；资金操作列无钩子', async () => {
+    it('admin：持仓 / 委托操作列表头与数据单元格同带 .dashboard-panel__op-col；资金表无操作列与行内刷新入口（#1121）', async () => {
       vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
       vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
       vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
@@ -1878,17 +2060,18 @@ describe('DashboardView', () => {
       const ordersOpCell = ordersPanel.get('[data-test="dashboard-order-row"] td.dashboard-panel__op-col')
       expect(ordersOpCell.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
 
-      // 资金面板「操作」列（逐账户刷新）不加钩子，所有设备保留
+      // 资金表已无操作列与行内刷新入口（#1076/#1121）：刷新入口在面板标题行
       const fundPanel = w.get('.dashboard-panel--fund')
       expect(fundPanel.findAll('.dashboard-panel__op-col')).toHaveLength(0)
       const fundOpHeaders = fundPanel.findAll('thead th').filter(th => th.text() === '操作')
-      expect(fundOpHeaders).toHaveLength(1)
-      const refreshCell = w.get('[data-test="fund-refresh"]').element.closest('td')
-      expect(refreshCell?.classList.contains('dashboard-panel__op-col')).toBe(false)
+      expect(fundOpHeaders).toHaveLength(0)
+      expect(w.find('[data-test="fund-refresh"]').exists()).toBe(false)
+      const refreshAll = fundPanel.get('[data-test="fund-refresh-all"]')
+      expect(refreshAll.classes()).not.toContain('dashboard-panel__op-col')
       w.unmount()
     })
 
-    it('非 admin：持仓 / 委托操作列不渲染（无钩子、无行内按钮），资金操作列仍渲染', async () => {
+    it('非 admin：持仓 / 委托操作列不渲染（无钩子、无行内按钮），资金标题行批量刷新仍可用（#1121）', async () => {
       setRole('user')
       vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
       vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
@@ -1898,7 +2081,8 @@ describe('DashboardView', () => {
       expect(w.findAll('.dashboard-panel__op-col')).toHaveLength(0)
       expect(w.find('[data-test="position-order-entry"]').exists()).toBe(false)
       expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
-      expect(w.find('[data-test="fund-refresh"]').exists()).toBe(true)
+      expect(w.find('[data-test="fund-refresh"]').exists()).toBe(false)
+      expect(w.find('[data-test="fund-refresh-all"]').exists()).toBe(true)
       w.unmount()
     })
 
