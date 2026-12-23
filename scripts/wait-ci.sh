@@ -418,7 +418,19 @@ selftest_wait_ci() {
     mkdir -p "$tmp/bin" "$tmp/seq" "$tmp/state"
     printf '#!/usr/bin/env bash\n%b' "$FAKE_GH_BODY" >"$tmp/bin/gh"
     printf '#!/usr/bin/env bash\n%b' "$FAKE_GIT_BODY" >"$tmp/bin/git"
-    chmod +x "$tmp/bin/gh" "$tmp/bin/git"
+    # selftest 等待夹具（#1115）：生产等待循环的 `sleep "$INTERVAL"` 只决定轮询节奏，
+    # 用例断言的是轮询次数 / 调用顺序 / 状态转移，不是墙钟。生产端强制 INTERVAL /
+    # HEARTBEAT / MERGE_INTERVAL 为 >=1 的整数（非整数 exit 2），把旋钮压到亚秒不可行；
+    # 这里用 PATH 里的 fake sleep 立即返回，让用例不再逐次真实等待（38s → <10s）。
+    # 唯一依赖墙钟推进的「总超时」用例用 FAKE_SLEEP_REAL=1 走 `command -p sleep` 真实休眠。
+    cat >"$tmp/bin/sleep" <<'SLEEP_EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_SLEEP_REAL:-0}" = "1" ]; then
+    command -p sleep "$@"
+fi
+exit 0
+SLEEP_EOF
+    chmod +x "$tmp/bin/gh" "$tmp/bin/git" "$tmp/bin/sleep"
     export FAKE_GH_ARGS="$tmp/gh-calls"
     export FAKE_GIT_ARGS="$tmp/git-calls"
     export FAKE_GH_SEQ_DIR="$tmp/seq"
@@ -441,7 +453,8 @@ selftest_wait_ci() {
             export WAIT_CI_TIMEOUT="${SELFTEST_TIMEOUT:-12}"
             export WAIT_CI_HEARTBEAT="${SELFTEST_HEARTBEAT:-2}"
             # 合并等待间隔也要能被 selftest 压到 1s：默认 90s 会让「等一轮 → 重 arm」
-            # 的用例真的挂 3 分钟（#633 C3）。
+            # 的用例真的挂 3 分钟（#633 C3）。真实休眠由 $tmp/bin/sleep 夹具去掉（#1115），
+            # 这些常量保持最小合法整数，轮询次数不变。
             export WAIT_CI_MERGE_INTERVAL="${SELFTEST_MERGE_INTERVAL:-1}"
             "$SCRIPT" "$@"
         ) >"$tmp/out" 2>"$tmp/err"
@@ -718,7 +731,8 @@ EOF
     # ==== #633 C3：CI 绿 ≠ 已合并，--pr 的合并等待状态机 / --status 的 merge_state ====
     #
     # 夹具用「一次 pr checks 绿 + prview_merge 响应序列」模拟状态推进；合并轮询间隔被
-    # _wrun 压到 SELFTEST_MERGE_INTERVAL=1s，所以以下用例都在秒级完成。
+    # _wrun 压到 SELFTEST_MERGE_INTERVAL=1s，多轮等待由 fake sleep 立即返回（#1115），
+    # 所以以下用例都在亚秒级完成。
 
     # ---- C3-1：先 OPEN armed → 等一轮 → 重 arm → 后续 MERGED → exit 0 ----------
     _begin "PR merge: open+armed -> re-arm -> merged"
@@ -906,6 +920,7 @@ EOF
     # 必须以 exit 2 被超时打断，而不是一路走到「重 arm 后放弃」或无限等下去。
     # 超时阈值必须 < 2s：否则「等一轮→重 arm→再等→放弃」的路径会先于超时触发
     # （本函数第二轮就重 arm、第三轮放弃），用例会变成对机器速度的赌注。
+    # 本用例用 FAKE_SLEEP_REAL=1 关闭 fake sleep（#1115）：总超时靠墙钟推进，必须真实休眠。
     _begin "PR merge: wait respects the total timeout"
     _resp prchecks 001 <<'EOF'
 CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
@@ -913,7 +928,7 @@ EOF
     _resp prview_merge 001 <<'EOF'
 OPEN	yes	CLEAN	-
 EOF
-    SELFTEST_TIMEOUT=1 SELFTEST_MERGE_INTERVAL=1 _wrun --pr 632
+    FAKE_SLEEP_REAL=1 SELFTEST_TIMEOUT=1 SELFTEST_MERGE_INTERVAL=1 _wrun --pr 632
     _want_rc 2
     _want_err "timeout after"
     _end
