@@ -665,11 +665,13 @@ describe('StrategyContentViewer（#1008）', () => {
       attachTo: document.body,
     })
     await flushPromises()
-    const dialog = real.find('[role="dialog"]')
-    expect(dialog.exists()).toBe(true)
-    expect(dialog.text()).toContain('stg_real')
-    expect(real.find('[data-test="strategy-content-viewer"]').exists()).toBe(true)
+    // Modal Teleport 到 body（#1119）：对话框与其 slot 内容都不在 wrapper 内，须查 document.body
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog!.textContent).toContain('stg_real')
+    expect(document.body.querySelector('[data-test="strategy-content-viewer"]')).not.toBeNull()
     real.unmount()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     document.body.style.overflow = ''
   })
 })

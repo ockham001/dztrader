@@ -352,19 +352,19 @@ pre {
 /* ── Dialog ────────────────────────────────────────────────── */
 /* ===== Dialog / Modal ===== */
     .ds-backdrop { position: relative; background: var(--bg-overlay-l4); border: 1px solid var(--border-neutral-l1); padding: var(--spacer-32) var(--spacer-24); display: flex; align-items: center; justify-content: center; }
-    /* Modal 遮罩层：固定定位 + 居中，毛玻璃背景 */
-    .modal-overlay { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg-base-default) 60%, transparent); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: var(--spacer-16); z-index: 1000; }
-    .ds-dialog { background: var(--bg-base-secondary); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-12); width: 100%; max-width: 520px; max-height: calc(100vh - 48px); display: flex; flex-direction: column; overflow: hidden; color: var(--text-default); box-shadow: 0 24px 64px color-mix(in srgb, var(--text-default) 14%, transparent), 0 4px 16px color-mix(in srgb, var(--text-default) 8%, transparent); }
-    .ds-dialog--form { max-width: 560px; }
+    /* Modal 遮罩层：固定定位 + 居中，毛玻璃背景；四边安全区 padding 让遮罩内容避开刘海/主屏条 */
+    .modal-overlay { position: fixed; inset: 0; height: 100vh; height: 100dvh; background: color-mix(in srgb, var(--bg-base-default) 60%, transparent); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: calc(var(--spacer-16) + env(safe-area-inset-top, 0px)) calc(var(--spacer-16) + env(safe-area-inset-right, 0px)) calc(var(--spacer-16) + env(safe-area-inset-bottom, 0px)) calc(var(--spacer-16) + env(safe-area-inset-left, 0px)); z-index: 1000; }
+    .ds-dialog { background: var(--bg-base-secondary); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-12); width: 100%; max-width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); padding-top: env(safe-area-inset-top, 0); padding-bottom: env(safe-area-inset-bottom, 0); display: flex; flex-direction: column; overflow: hidden; color: var(--text-default); box-shadow: 0 24px 64px color-mix(in srgb, var(--text-default) 14%, transparent), 0 4px 16px color-mix(in srgb, var(--text-default) 8%, transparent); }
+    .ds-dialog--form { max-width: min(560px, calc(100vw - 32px)); }
     .ds-dialog__head { padding: var(--spacer-16) var(--spacer-20); display: flex; align-items: center; justify-content: space-between; border-bottom: 0; flex-shrink: 0; }
     .ds-dialog__title { font-size: var(--heading-sm-font-size); line-height: var(--heading-sm-line-height); font-weight: var(--heading-sm-font-weight); color: var(--text-default); }
     .ds-dialog__close { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: none; color: var(--icon-secondary); cursor: pointer; border-radius: var(--radius-8); }
     .ds-dialog__close:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
     .ds-dialog__body { padding: var(--spacer-16) var(--spacer-20); color: var(--text-secondary); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); overflow-y: auto; flex: 1; min-height: 0; }
     .ds-dialog__foot { padding: var(--spacer-12) var(--spacer-20); display: flex; justify-content: flex-end; gap: var(--spacer-8); border-top: 0; flex-shrink: 0; }
-    .ds-drawer { background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-12); width: 100%; max-width: 360px; display: flex; flex-direction: column; box-shadow: 0 24px 64px color-mix(in srgb, var(--text-default) 14%, transparent), 0 4px 16px color-mix(in srgb, var(--text-default) 8%, transparent); }
+    .ds-drawer { background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-12); width: 100%; max-width: min(360px, calc(100vw - 32px)); max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); padding-top: env(safe-area-inset-top, 0); padding-bottom: env(safe-area-inset-bottom, 0); display: flex; flex-direction: column; box-shadow: 0 24px 64px color-mix(in srgb, var(--text-default) 14%, transparent), 0 4px 16px color-mix(in srgb, var(--text-default) 8%, transparent); }
     .ds-drawer__head { padding: var(--spacer-16) var(--spacer-20); display: flex; justify-content: space-between; align-items: center; border-bottom: 0; }
-    .ds-drawer__body { padding: var(--spacer-16) var(--spacer-20); flex: 1; }
+    .ds-drawer__body { padding: var(--spacer-16) var(--spacer-20); flex: 1; min-height: 0; overflow-y: auto; }
     .dialog-form { display: grid; gap: var(--spacer-16); }
     .dialog-field { display: flex; flex-direction: row; align-items: center; gap: var(--spacer-12); }
     .dialog-field__label { color: var(--text-default); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); font-weight: var(--font-weight-medium); flex-shrink: 0; width: 80px; text-align: right; }
@@ -952,6 +952,31 @@ pre {
     .ds-tag--success { background: var(--status-success-surface-l1); color: var(--status-success-on-surface); }
     .ds-tag--warning { background: var(--status-warning-surface-l1); color: var(--status-warning-on-surface); }
     .ds-tag--danger { background: var(--status-error-surface-l1); color: var(--status-error-on-surface); }
+
+/* ═══ #1119 Mobile Safari：输入框字号地板（pointer: coarse）═══
+   iOS Safari 在聚焦 font-size <16px 的 input/select/textarea 时会自动放大页面（聚焦缩放）；
+   根治办法是字号地板，不是禁止缩放（maximum-scale / user-scalable 已被禁止）。
+   本块必须放在所有表单基础规则**之后**：`.ds-select` / `.ds-textarea` / `.dialog-form .ds-*`
+   的同名声明若在它后面出现会因层叠覆盖掉 16px；`.ds-input` 内层 input 是 `font: inherit`，
+   抬高包裹层字号即可继承。字号用 --font-size-16 token（不写 16px 字面量，dz/token-literal）。
+   **必须带 !important**：组件 scoped 规则的特异性高于元素选择器，实测 390px coarse 下
+   `.data-view__filter-select` / `.data-view__filter-input` 仍是 11px，另有登录框
+   `.login-field .ds-input` 15px、`.shm-num-input` / `.fe-address-input` 12px——不加会被
+   页面级规则压回 <16px（聚焦照样自动放大）。本块只在 pointer: coarse 生效，桌面密度不变。 */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea,
+  .ds-input,
+  .ds-input input,
+  .ds-select,
+  .ds-textarea,
+  .dialog-form .ds-input,
+  .dialog-form .ds-select,
+  .dialog-form .ds-textarea {
+    font-size: var(--font-size-16) !important;
+  }
+}
 
 /* ===== 减少动画（全局，原先在 dashboard.css 里） =====
    #349：dashboard.css 的验收要求是「0 处 !important」，而把「减少动画」做对**必须**

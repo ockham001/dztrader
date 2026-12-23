@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { enableAutoUnmount, mount, flushPromises, type DOMWrapper } from '@vue/test-utils'
+import { enableAutoUnmount, DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import MonitorView from '../MonitorView.vue'
 import { sysmonApi } from '@/api/sysmon'
@@ -28,6 +28,9 @@ const stubs = {
   Icon: { template: '<span class="icon" />' },
 }
 
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
 // #371：本页现在带一个 1 秒的数据龄定时器（停推时读数要自己走秒）。用例从不卸载 wrapper，
 // 未卸载的定时器会在后续用例的渲染 flush 里插入无主的更新，把「apply 之后 nextTick」的断言
 // 搅成偶发假红（实测 5 次里 2 次）。让 @vue/test-utils 在每条用例后统一卸载，定时器随
@@ -38,6 +41,11 @@ enableAutoUnmount(afterEach)
 // 不清 mockImplementation，残留的实现会让后续用例的历史视图真的去渲染 ECharts（jsdom 无布局）。
 afterEach(() => {
   vi.mocked(sysmonApi.getHistory).mockReset()
+  // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  document.body.style.overflow = ''
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
 })
 
 async function mountView() {
@@ -1572,14 +1580,14 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
     void router.push('/logs')
     await flushPromises()
 
-    expect(wrapper.find('.ds-dialog__title').text()).toBe('有未保存的改动')
-    const cancel = wrapper.find('[data-test="monitor-leave-cancel"]')
+    expect(bodyDom().find('.ds-dialog__title').text()).toBe('有未保存的改动')
+    const cancel = bodyDom().find('[data-test="monitor-leave-cancel"]')
     expect(cancel.exists()).toBe(true)
     await cancel.trigger('click')
     await flushPromises()
 
     expect(router.currentRoute.value.path).toBe('/monitor')
-    expect(wrapper.find('.ds-dialog').exists()).toBe(false)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(false)
     const input = wrapper.find('[data-test="sysmon-config-input-measure_interval_ms"]')
     expect((input.element as HTMLInputElement).value).toBe('2000')
   })
@@ -1595,7 +1603,7 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
     void router.push('/logs')
     await flushPromises()
 
-    await wrapper.find('[data-test="monitor-leave-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="monitor-leave-confirm"]').trigger('click')
     await flushPromises()
 
     expect(router.currentRoute.value.path).toBe('/logs')
@@ -1612,14 +1620,14 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
 
     void router.push('/logs')
     await flushPromises()
-    expect(wrapper.find('.ds-dialog').exists()).toBe(true)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(true)
 
     // Modal 的 @close 走 cancelLeave：遮罩点击 / Esc / header 关闭按钮都是「留下」
-    await wrapper.find('.ds-dialog__close').trigger('click')
+    await bodyDom().find('.ds-dialog__close').trigger('click')
     await flushPromises()
 
     expect(router.currentRoute.value.path).toBe('/monitor')
-    expect(wrapper.find('.ds-dialog').exists()).toBe(false)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(false)
     const input = wrapper.find('[data-test="sysmon-config-input-measure_interval_ms"]')
     expect((input.element as HTMLInputElement).value).toBe('2000')
   })
@@ -1639,7 +1647,7 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
     await flushPromises()
 
     expect(router.currentRoute.value.path).toBe('/logs')
-    expect(wrapper.find('.ds-dialog').exists()).toBe(false)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(false)
   })
 
   it('登出导航直接放行：会话已清除，不拦也不弹框', async () => {
@@ -1656,7 +1664,7 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
     await flushPromises()
 
     expect(router.currentRoute.value.name).toBe('login')
-    expect(wrapper.find('.ds-dialog').exists()).toBe(false)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(false)
   })
 
   it('配置镜像未到达（503 / WS 未推送）时离开：不弹框（空表单不得算成有改动）', async () => {
@@ -1688,13 +1696,13 @@ describe('MonitorView 配置草稿守卫（#322）', () => {
   it('无未保存改动时离开路由：不弹确认框，直接导航', async () => {
     vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot())
     vi.mocked(sysmonApi.getConfig).mockResolvedValue(makeSysmonConfig())
-    const { wrapper, router } = await mountWithRouter()
+    const { router } = await mountWithRouter()
 
     await router.push('/logs')
     await flushPromises()
 
     expect(router.currentRoute.value.path).toBe('/logs')
-    expect(wrapper.find('.ds-dialog').exists()).toBe(false)
+    expect(bodyDom().find('.ds-dialog').exists()).toBe(false)
   })
 })
 

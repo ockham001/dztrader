@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useProgressStore } from '@/stores/progress'
@@ -207,6 +207,9 @@ function strategyItem(name: string, overrides: Partial<StrategyItem> = {}): Stra
   }
 }
 
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
 /** 挂载仪表盘并等待持仓/资金基线到达 */
 async function mountDashboard() {
   const wrapper = mount(DashboardView, { attachTo: document.body })
@@ -311,6 +314,11 @@ describe('DashboardView', () => {
     resetOrderTicketForTest()
     resetFloatingWindowForTest()
     resetStrategyConsoleForTest()
+    // 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+    const leaked = document.body.querySelector('[role="dialog"]')
+    document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+    document.body.style.overflow = ''
+    expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
   it('无行情源时展示在线/总数 0/0', async () => {
@@ -1007,11 +1015,11 @@ describe('DashboardView', () => {
     await w.get('.dashboard-panel--orders tbody tr').trigger('dblclick')
     await flushPromises()
 
-    const dialog = w.find('[role="dialog"]')
+    const dialog = bodyDom().find('[role="dialog"]')
     expect(dialog.exists()).toBe(true)
     expect(dialog.text()).toContain('rb2601')
     expect(dialog.text()).toContain('42')
-    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(true)
     w.unmount()
   })
 
@@ -1031,7 +1039,7 @@ describe('DashboardView', () => {
     await flushPromises()
 
     expect(event.defaultPrevented).toBe(true)
-    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(true)
     w.unmount()
   })
 
@@ -1045,7 +1053,7 @@ describe('DashboardView', () => {
     await flushPromises()
 
     expect(event.defaultPrevented).toBe(false)
-    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -1059,7 +1067,7 @@ describe('DashboardView', () => {
 
     await entry.trigger('click')
     await flushPromises()
-    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(true)
     w.unmount()
   })
 
@@ -1078,11 +1086,11 @@ describe('DashboardView', () => {
 
       await rowEl.trigger('dblclick')
       await flushPromises()
-      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
       await rowEl.trigger('keydown', { key: 'Enter' })
       await flushPromises()
-      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
       w.unmount()
     },
   )
@@ -1102,10 +1110,10 @@ describe('DashboardView', () => {
     await rowEl.trigger('dblclick')
     await flushPromises()
 
-    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(true)
     // 不可撤：没有提交按钮，但必须有 blocked 原因（不是灰按钮/空窗口）
-    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    const blocked = w.find('[data-test="cancel-order-blocked"]')
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    const blocked = bodyDom().find('[data-test="cancel-order-blocked"]')
     expect(blocked.exists()).toBe(true)
     expect(blocked.text()).toContain('状态未知')
     expect(blocked.text()).toContain('不可撤单')
@@ -1123,8 +1131,8 @@ describe('DashboardView', () => {
     await entry.trigger('click')
     await flushPromises()
 
-    expect(w.find('[role="dialog"]').exists()).toBe(true)
-    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="cancel-order-submit"]').exists()).toBe(true)
     w.unmount()
   })
 
@@ -1149,11 +1157,11 @@ describe('DashboardView', () => {
     // 双击终态行不打开；双击可打开行才打开
     await rows[0].trigger('dblclick')
     await flushPromises()
-    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
     await rows[1].trigger('dblclick')
     await flushPromises()
-    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(true)
     w.unmount()
   })
 
@@ -1171,7 +1179,7 @@ describe('DashboardView', () => {
 
       await rowEl.trigger('dblclick')
       await flushPromises()
-      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
       w.unmount()
     } finally {
       localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))

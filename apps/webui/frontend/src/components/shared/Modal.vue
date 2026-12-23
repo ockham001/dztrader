@@ -49,36 +49,42 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 遮罩点击关闭是鼠标便利路径，键盘等效路径是 Esc（handleKeydown）。
-       role="presentation" 表明遮罩本身不是可交互元素，避免被读屏当成按钮（#206）。
-       例外：调用方可以在 @close 里拒绝关闭（如强制改密场景，契约 rest §1 要求必须
-       先改密再登出），此时 Esc 与遮罩点击都不生效——这是设计行为，不是键盘缺陷。 -->
-  <div
-    v-if="open"
-    class="modal-overlay is-open"
-    role="presentation"
-    @click="handleOverlayClick"
-  >
+  <!-- Teleport 到 body（#1119）：遮罩是 `position: fixed`，渲染在任何带 `transform` /
+       `overflow` 的祖先（侧栏、浮窗、移动 Safari 容器）内时，该祖先会成为 fixed 的包含块
+       并把对话框裁切（手机上「关于 DZTrader」等弹窗被裁掉）。挂到 body 后回到视口顶层坐标系，
+       同时不改变任何 class / DOM 结构 / aria 关联。 -->
+  <Teleport to="body">
+    <!-- 遮罩点击关闭是鼠标便利路径，键盘等效路径是 Esc（handleKeydown）。
+         role="presentation" 表明遮罩本身不是可交互元素，避免被读屏当成按钮（#206）。
+         例外：调用方可以在 @close 里拒绝关闭（如强制改密场景，契约 rest §1 要求必须
+         先改密再登出），此时 Esc 与遮罩点击都不生效——这是设计行为，不是键盘缺陷。 -->
     <div
-      ref="dialogEl"
-      class="ds-dialog"
-      role="dialog"
-      aria-modal="true"
-      :aria-labelledby="titleId"
-      tabindex="-1"
+      v-if="open"
+      class="modal-overlay is-open"
+      role="presentation"
+      @click="handleOverlayClick"
     >
-      <div class="ds-dialog__head">
-        <span :id="titleId" class="ds-dialog__title">{{ title }}</span>
-        <button type="button" class="ds-dialog__close" aria-label="关闭" @click="emit('close')">
-          <Icon name="Close" :size="16" />
-        </button>
-      </div>
-      <div class="ds-dialog__body">
-        <slot />
-      </div>
-      <div v-if="$slots.footer" class="ds-dialog__foot">
-        <slot name="footer" />
+      <div
+        ref="dialogEl"
+        class="ds-dialog"
+        role="dialog"
+        aria-modal="true"
+        :aria-labelledby="titleId"
+        tabindex="-1"
+      >
+        <div class="ds-dialog__head">
+          <span :id="titleId" class="ds-dialog__title">{{ title }}</span>
+          <button type="button" class="ds-dialog__close" aria-label="关闭" @click="emit('close')">
+            <Icon name="Close" :size="16" />
+          </button>
+        </div>
+        <div class="ds-dialog__body">
+          <slot />
+        </div>
+        <div v-if="$slots.footer" class="ds-dialog__foot">
+          <slot name="footer" />
+        </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>

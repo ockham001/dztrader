@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mount } from '@vue/test-utils'
+import { DOMWrapper, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
@@ -221,6 +221,17 @@ async function toggleRow(wrapper: VueWrapper, rowIndex: number): Promise<void> {
   await box.setValue(true)
   await flushAsync()
 }
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
+// 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+afterEach(() => {
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  document.body.style.overflow = ''
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+})
 
 /** 点击「删除所选」打开统一确认对话框（需已登录 admin 且已选行） */
 async function openDeleteDialog(wrapper: VueWrapper): Promise<void> {
@@ -946,12 +957,12 @@ describe('DataView（#698 数据管理页）', () => {
     await toggleRow(wrapper, 0)
     await openDeleteDialog(wrapper)
 
-    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="data-delete-single-key"]').text())
+    expect(bodyDom().find('[data-test="data-delete-dialog"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="data-delete-single-key"]').text())
       .toBe('instrument_id = row-0')
     // 破坏性操作每次都确认：不得出现「不再提示」入口
-    expect(wrapper.text()).not.toContain('不再提示')
-    expect(wrapper.find('[data-test="data-delete-dont-ask"]').exists()).toBe(false)
+    expect(bodyDom().get('[data-test="data-delete-dialog"]').text()).not.toContain('不再提示')
+    expect(bodyDom().find('[data-test="data-delete-dont-ask"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -963,12 +974,12 @@ describe('DataView（#698 数据管理页）', () => {
     for (const index of [0, 1, 2, 3, 4, 5]) await toggleRow(wrapper, index)
     await openDeleteDialog(wrapper)
 
-    expect(wrapper.find('[data-test="data-delete-batch-count"]').text()).toBe('6')
-    const preview = wrapper.findAll('[data-test="data-delete-preview-key"]')
+    expect(bodyDom().find('[data-test="data-delete-batch-count"]').text()).toBe('6')
+    const preview = bodyDom().findAll('[data-test="data-delete-preview-key"]')
       .map(node => node.text())
     expect(preview).toEqual(['row-0', 'row-1', 'row-2', 'row-3', 'row-4'])
-    expect(wrapper.find('[data-test="data-delete-more"]').text()).toBe('等 6 项')
-    expect(wrapper.text()).not.toContain('不再提示')
+    expect(bodyDom().find('[data-test="data-delete-more"]').text()).toBe('等 6 项')
+    expect(bodyDom().get('[data-test="data-delete-dialog"]').text()).not.toContain('不再提示')
     wrapper.unmount()
   })
 
@@ -982,7 +993,7 @@ describe('DataView（#698 数据管理页）', () => {
     await toggleRow(wrapper, 0)
     await toggleRow(wrapper, 1)
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
     // 单行/多选走同一条路径：一次批量请求，body 只含业务键列
@@ -991,7 +1002,7 @@ describe('DataView（#698 数据管理页）', () => {
       { instrument_id: 'row-0' },
       { instrument_id: 'row-1' },
     ])
-    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="data-delete-dialog"]').exists()).toBe(false)
     // 删除成功自行刷新当前查询（本页不广播 data_changed）
     expect(rowsMock.mock.calls.length).toBeGreaterThan(rowsCallsBefore)
     expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
@@ -1008,7 +1019,7 @@ describe('DataView（#698 数据管理页）', () => {
     vi.mocked(dataBrowserApi.rowsDelete).mockReturnValueOnce(pendingDelete.promise)
     await openDeleteDialog(wrapper)
     const confirm = (): ReturnType<VueWrapper['find']> =>
-      wrapper.find('[data-test="data-delete-confirm"]')
+      bodyDom().find('[data-test="data-delete-confirm"]')
 
     await confirm().trigger('click')
     await nextTick()
@@ -1018,7 +1029,7 @@ describe('DataView（#698 数据管理页）', () => {
 
     pendingDelete.resolve({ deleted: 1 })
     await flushAsync()
-    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="data-delete-dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1033,10 +1044,10 @@ describe('DataView（#698 数据管理页）', () => {
     )
 
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
-    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="data-delete-dialog"]').exists()).toBe(false)
     const banner = wrapper.find('[data-test="data-delete-error"]')
     expect(banner.exists()).toBe(true)
     expect(banner.text()).toContain('未确认')
@@ -1063,7 +1074,7 @@ describe('DataView（#698 数据管理页）', () => {
 
     await toggleRow(wrapper, 20)
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
     const calls = vi.mocked(dataBrowserApi.rows).mock.calls
@@ -1081,7 +1092,7 @@ describe('DataView（#698 数据管理页）', () => {
 
     await toggleRow(wrapper, 0)
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
     // 删除条数是用户要留存/核对的信息 → 常驻行内文本（不再走瞬态 toast）
@@ -1103,7 +1114,7 @@ describe('DataView（#698 数据管理页）', () => {
 
     await toggleRow(wrapper, 0)
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
     const result = wrapper.find('[data-test="data-delete-result"]')
@@ -1125,7 +1136,7 @@ describe('DataView（#698 数据管理页）', () => {
 
     await toggleRow(wrapper, 0)
     await openDeleteDialog(wrapper)
-    const note = wrapper.find('[data-test="data-delete-note"]')
+    const note = bodyDom().find('[data-test="data-delete-note"]')
     expect(note.exists()).toBe(true)
     // 中性通用提示：不声称「不可撤销」（对 instruments 不成立——td 下次同步会写回），
     // 也不承载任何逐表语义（原 data-delete-semantics 逐表渲染点已删除）
@@ -1134,7 +1145,7 @@ describe('DataView（#698 数据管理页）', () => {
     expect(note.text()).not.toContain('永久')
     expect(note.text()).not.toContain('td 下次全量同步')
     expect(note.text()).toContain('请确认')
-    expect(wrapper.find('[data-test="data-delete-semantics"]').exists()).toBe(false)
+    expect(bodyDom().find('[data-test="data-delete-semantics"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })
@@ -2304,7 +2315,7 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     // 桌面形态的深位置锚点：若顺序模式误传 deleteAnchorIndex，刷新会请求 offset 30
     ;(wrapper.find('.recycle-scroller-stub').element as HTMLElement).scrollTop = 30 * 36
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
 
     expect(dataBrowserApi.rowsDelete).toHaveBeenCalledWith('instruments', [{ instrument_id: 'row-0' }])
@@ -2413,7 +2424,7 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     await toggleRow(wrapper, 500)
     expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 1 行')
     await openDeleteDialog(wrapper)
-    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await bodyDom().find('[data-test="data-delete-confirm"]').trigger('click')
     await flushAsync()
     expect(rowsMock).toHaveBeenLastCalledWith({
       table: 'instruments',

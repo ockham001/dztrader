@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TransfersTab from '../TransfersTab.vue'
 import { registerHandler } from '@/composables/wsClient'
@@ -140,8 +140,8 @@ function headerColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
     .map(handle => (handle.attributes('data-test') ?? '').replace('td-transfers-resize-', ''))
 }
 
-function dialogColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
-  return wrapper.findAll('[data-test^="td-column-row-"]')
+function dialogColumnKeys(): string[] {
+  return bodyDom().findAll('[data-test^="td-column-row-"]')
     .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
 }
 
@@ -154,6 +154,16 @@ async function mountLoaded(): Promise<ReturnType<typeof mount>> {
   await flushPromises()
   return wrapper
 }
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
+// 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+afterEach(() => {
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+})
 
 describe('TransfersTab 历史直查渲染与交互（#935，契约 rest §2.9.20）', () => {
   beforeEach(() => {
@@ -280,8 +290,8 @@ describe('TransfersTab 历史直查渲染与交互（#935，契约 rest §2.9.20
     expect(nameCell.element.tagName).toBe('BUTTON')
     expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
     await nameCell.trigger('click')
-    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
-    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    expect(bodyDom().get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(bodyDom().get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
     wrapper.unmount()
   })
 
@@ -775,27 +785,27 @@ describe('TransfersTab · 列设置与列宽持久化', () => {
 
   it('列设置打开：面板行 = 生效顺序的全部列；取消勾选一列立即隐藏，写入 trading-data:transfers', async () => {
     const wrapper = await mountLoaded()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
     await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
-    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
-    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
-    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(13)
-    expect(dialogColumnKeys(wrapper)).toEqual(headerColumnKeys(wrapper))
+    expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
+    expect(dialogColumnKeys()).toEqual(DEFAULT_KEYS)
+    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(13)
+    expect(dialogColumnKeys()).toEqual(headerColumnKeys(wrapper))
 
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
     await nextTick()
     expect(wrapper.find('.td-transfers__header .td-transfer__col--time').exists()).toBe(false)
     const timeCell = wrapper.find('.stub-row .td-transfer__col--time').element as HTMLElement
     expect(timeCell.style.display).toBe('none')
-    expect(wrapper.find('[data-test="td-column-row-time"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-column-row-time"]').exists()).toBe(true)
     expect(storedTransfersState()).toMatchObject({
       version: TABLE_COLUMN_STATE_VERSION,
       order: DEFAULT_KEYS,
     })
     expect(storedTransfersState().visible as string[]).not.toContain('time')
 
-    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
     await nextTick()
     expect(wrapper.find('.td-transfers__header .td-transfer__col--time').exists()).toBe(true)
     wrapper.unmount()
@@ -804,14 +814,14 @@ describe('TransfersTab · 列设置与列宽持久化', () => {
   it('上移一列：表头顺序与面板顺序同步（隐藏列也参与排序）', async () => {
     const wrapper = await mountLoaded()
     await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
-    await wrapper.get('[data-test="td-column-up-amount"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-up-amount"]').trigger('click')
     await nextTick()
 
     const expected = [
       'time', 'account', 'accountId', 'amount', 'direction', 'status',
       'bankAccount', 'plateSerial', 'bankSerial', 'futureSerial', 'errorMsg', 'tradeCode', 'currency',
     ]
-    expect(dialogColumnKeys(wrapper)).toEqual(expected)
+    expect(dialogColumnKeys()).toEqual(expected)
     expect(headerColumnKeys(wrapper)).toEqual(expected)
     wrapper.unmount()
   })

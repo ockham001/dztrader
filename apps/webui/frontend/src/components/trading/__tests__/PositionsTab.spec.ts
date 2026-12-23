@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import PositionsTab from '../PositionsTab.vue'
 import OrdersTab from '../OrdersTab.vue'
@@ -133,8 +133,8 @@ function positionsHeaderOrders(wrapper: ReturnType<typeof mount>): string[] {
 }
 
 /** 面板行当前的顺序（含隐藏列） */
-function positionsDialogKeys(wrapper: ReturnType<typeof mount>): string[] {
-  return wrapper.findAll('[data-test^="td-column-row-"]')
+function positionsDialogKeys(): string[] {
+  return bodyDom().findAll('[data-test^="td-column-row-"]')
     .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
 }
 
@@ -189,6 +189,16 @@ function orderListResponse(items: TdOrderRow[], overrides: Record<string, unknow
     ...overrides,
   }
 }
+
+/** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
+const bodyDom = () => new DOMWrapper(document.body)
+
+// 用例结束确认 Teleport 到 body 的弹窗无残留并兜底清理，避免跨用例 DOM 泄漏（#1119）
+afterEach(() => {
+  const leaked = document.body.querySelector('[role="dialog"]')
+  document.body.querySelectorAll('.modal-overlay').forEach((el) => el.remove())
+  expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
+})
 
 describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）', () => {
   beforeEach(() => {
@@ -370,8 +380,8 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     expect(nameCell.element.tagName).toBe('BUTTON')
     expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
     await nameCell.trigger('click')
-    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
-    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    expect(bodyDom().get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(bodyDom().get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
     wrapper.unmount()
   })
 
@@ -811,17 +821,17 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
 
   it('工具条「列」按钮打开对话框：面板行 = 生效顺序的全部列（含隐藏列）', async () => {
     const wrapper = await mountLoaded()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
 
     await openColumnSettings(wrapper)
-    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
     // 面板共 11 行，行顺序 = 生效顺序（= 表头顺序）
-    expect(positionsDialogKeys(wrapper)).toEqual(DEFAULT_KEYS)
-    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(11)
-    expect(positionsDialogKeys(wrapper)).toEqual(positionsHeaderKeys(wrapper))
+    expect(positionsDialogKeys()).toEqual(DEFAULT_KEYS)
+    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(11)
+    expect(positionsDialogKeys()).toEqual(positionsHeaderKeys(wrapper))
 
-    await wrapper.get('[data-test="td-column-settings-close"]').trigger('click')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+    expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -829,7 +839,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
 
-    await wrapper.get('[data-test="td-column-visible-today"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-today"]').trigger('change')
     await nextTick()
     // 「今仓」与总持仓 / 昨仓 / 冻结共用 --volume 类（列不增删，只能按位置取行内第 2 个数量列）
     expect(wrapper.find('[data-test="td-positions-resize-today"]').exists()).toBe(false)
@@ -839,7 +849,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect((volumeCells[1]!.element as HTMLElement).style.display).toBe('none')
     expect((volumeCells[0]!.element as HTMLElement).style.display).not.toBe('none')
     // 面板行仍在（含隐藏列），否则用户没有任何入口把它勾回来
-    expect(wrapper.find('[data-test="td-column-row-today"]').exists()).toBe(true)
+    expect(bodyDom().find('[data-test="td-column-row-today"]').exists()).toBe(true)
     // 一次读写：顺序（含隐藏列）与显隐在同一个状态对象里
     expect(storedPositionsState()).toMatchObject({
       version: TABLE_COLUMN_STATE_VERSION,
@@ -848,7 +858,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect(storedPositionsState()!.visible).not.toContain('today')
 
     // 勾回：表头与数据行立即恢复
-    await wrapper.get('[data-test="td-column-visible-today"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-today"]').trigger('change')
     await nextTick()
     expect(wrapper.find('[data-test="td-positions-resize-today"]').exists()).toBe(true)
     expect((volumeCells[1]!.element as HTMLElement).style.display).not.toBe('none')
@@ -859,9 +869,9 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
 
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
-    expect(positionsDialogKeys(wrapper)).toEqual(PRICE_UP_KEYS)
+    expect(positionsDialogKeys()).toEqual(PRICE_UP_KEYS)
     expect(positionsHeaderKeys(wrapper)).toEqual(PRICE_UP_KEYS)
     // 数据行 DOM 不重排（逐列硬编码），视觉顺序靠 flex order：第 i 个硬编码单元格的 order
     // 必须等于它在生效顺序里的位置（+1 给行选择列让位）
@@ -873,9 +883,9 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     )
 
     // 下移回原位：三处一起回到默认顺序
-    await wrapper.get('[data-test="td-column-down-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-down-price"]').trigger('click')
     await nextTick()
-    expect(positionsDialogKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(positionsDialogKeys()).toEqual(DEFAULT_KEYS)
     expect(positionsHeaderKeys(wrapper)).toEqual(DEFAULT_KEYS)
     wrapper.unmount()
   })
@@ -887,8 +897,8 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     await flushPromises()
 
     await openColumnSettings(wrapper)
-    await wrapper.get('[data-test="td-column-visible-today"]').trigger('change')
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-today"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
 
     await wrapper.find('[data-test="td-export-start"]').trigger('click')
@@ -907,17 +917,17 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
   it('恢复默认：直接执行（无二次确认）+ toast 撤销入口可回到恢复前状态', async () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
-    await wrapper.get('[data-test="td-column-visible-today"]').trigger('change')
-    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-today"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
     await nextTick()
-    const previousKeys = positionsDialogKeys(wrapper)
+    const previousKeys = positionsDialogKeys()
     expect(wrapper.find('[data-test="td-positions-resize-today"]').exists()).toBe(false)
 
-    await wrapper.get('[data-test="td-column-restore-defaults"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
     await nextTick()
     // 直接执行：面板仍只有这一层对话框（没有确认弹窗），状态已回默认
-    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(positionsDialogKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
+    expect(positionsDialogKeys()).toEqual(DEFAULT_KEYS)
     expect(wrapper.find('[data-test="td-positions-resize-today"]').exists()).toBe(true)
     expect(storedPositionsState()).toMatchObject({ order: DEFAULT_KEYS, visible: DEFAULT_KEYS })
 
@@ -931,7 +941,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     // 撤销 = 恢复前状态原样写回（顺序 / 显隐 / 宽度都在同一份快照里）
     toast.runAction(item.id)
     await nextTick()
-    expect(positionsDialogKeys(wrapper)).toEqual(previousKeys)
+    expect(positionsDialogKeys()).toEqual(previousKeys)
     expect(wrapper.find('[data-test="td-positions-resize-today"]').exists()).toBe(false)
     expect(toast.items).toHaveLength(0)
     wrapper.unmount()
@@ -966,8 +976,8 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
 
     // 在**委托表**上操作：打开列设置 → 价格上移一位 + 取消勾选「时间」
     await orders.get('[data-test="td-open-column-settings"]').trigger('click')
-    await orders.get('[data-test="td-column-up-price"]').trigger('click')
-    await orders.get('[data-test="td-column-visible-time"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-time"]').trigger('change')
     await nextTick()
 
     const ordersState = stateMap()['trading-data:orders']!
@@ -989,7 +999,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
 
     // 反向：在**持仓表**隐藏「今仓」→ 写前重读只替换本页面，委托表的 order / visible 原样保留
     await positions.get('[data-test="td-open-column-settings"]').trigger('click')
-    await positions.get('[data-test="td-column-visible-today"]').trigger('change')
+    await bodyDom().get('[data-test="td-column-visible-today"]').trigger('change')
     await nextTick()
 
     expect(stateMap()['trading-data:orders']).toEqual(ordersState)
