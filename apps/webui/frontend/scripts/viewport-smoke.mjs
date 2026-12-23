@@ -437,6 +437,9 @@ async function launchChrome(chromePath, port) {
         '--disable-dev-shm-usage',
         '--disable-crash-reporter',
         '--disable-breakpad',
+        // 连续导航时 Chrome 的 BFCache 会让后续文档偶发卡在资源加载/load 事件；
+        // 视口扫描不做后退导航，显式关闭（与 Playwright 默认开关同款）。
+        '--disable-back-forward-cache',
         '--hide-scrollbars',
         '--no-first-run',
         '--no-default-browser-check',
@@ -445,9 +448,10 @@ async function launchChrome(chromePath, port) {
       ],
       {
         // 只捕获 stderr（启动失败时 Chrome 自己写的错误首行在其中）；stdout 仍丢弃。
-        // HOME / TMPDIR 指向可写临时目录，其余环境原样继承（PATH 等）。
+        // HOME / TMPDIR 指向可写临时目录（POSIX；Windows 的 TEMP/TMP 同样指向该目录），
+        // 其余环境原样继承（PATH 等）；Windows 侧另由显式 --user-data-dir 与崩溃报告开关兜底。
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: { ...process.env, HOME: homeDir, TMPDIR: tmpDir },
+        env: { ...process.env, HOME: homeDir, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir },
         detached: false,
       },
     )
