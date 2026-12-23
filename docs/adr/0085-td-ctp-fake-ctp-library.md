@@ -24,3 +24,12 @@ td-ctp 的 `AccountSession` 为了无柜台单测，在出站调用点加了 10 
 - 测试二进制不再依赖 `thosttraderapi_se` 动态库（Windows 也不再复制 DLL），且用例走真实出站调用点。
 - 假 CTP 库要随 CTP 头升级维护：新增纯虚方法时假类会编译失败，按生成脚本重生成 stub；若后续纳入 openctp TTS，需按其 133 个方法的头单独生成。
 - 假 CTP 库只验证我方对 CTP 的行为假设，不证明真实柜台、线程与流控语义；真机验证仍以 `smoke-live` 为入口。
+
+## Amend (#1117)：官方 CTP MD 纳入链接期假 CTP 库测试模式
+
+> 本段修订 Decision 5「md 不在试点内」的范围；既存段保持原文不改（Accepted ADR 不可变，见 `docs/agents/domain.md`「本仓 ADR 规则」）。原 Decision 5 其余内容（回退条件、既有官方 CTP td 试点结论）与其余 Decision 保持原文不改。
+
+- **范围**：官方 CTP 行情（`dzmd_ctp`，`apps/ctp/md/`）纳入同一**链接期假 CTP 库**测试模式；openctp TTS 的 MD 仍不在本次范围。
+- **假 `MdApi` 库**：以真实 `ThostFtdcMdApi.h` 为编译契约的测试专用静态库；手写实际使用的纯虚方法，其余纯虚方法由生成器生成 stub（`scripts/gen_fake_ctp_stubs.py --check` 扩展覆盖 MD 头），实现厂商头声明的静态 `CreateFtdcMdApi` / `GetApiVersion`（以头文件为准）并绑定测试后端。md 测试 target 不再链接 `thostmduserapi_se`，生产目标链接关系不变。
+- **生产最小工厂缝**：`MdApi` 增加最小可选工厂缝：空工厂走真实 `CThostFtdcMdApi::CreateFtdcMdApi(flow_dir)`，非空走测试 API；工厂返回 `nullptr` 按创建失败处理，**不回退真实库**。
+- **边界**：假 CTP 库只用于测试目标，只验证我方对 CTP 的行为假设，不证明真实柜台/线程/流控语义，真机仍走 `smoke-live`；改 `apps/ctp/md/` 仍受硬门禁（先列具体改动清单并取得用户确认 + md lock 标记）；实施票 #1129。

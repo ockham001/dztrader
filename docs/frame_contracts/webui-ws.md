@@ -54,6 +54,7 @@ domain 清单与挂载实例：
 | `process_config` | 固定 `dztraderd` | `{ [进程名]: config }` 全量映射；含策略条目（带 `category` 与策略专用字段，详见《帧契约：process》） | process |
 | `process_status` | 各进程 | `{ name, state, pid, ... }`（含策略条目状态；`restart_pending` 可选、master 权威，详见《帧契约：process》） | process |
 | `strategy_console_config` | 固定 `dztraderd` | 全量 `{ max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec }` | process / rest §2.14 |
+| `system_alerts` | 固定 `dztraderd` | 后台评估结果全量载荷（`evaluated_at` / `positions_ready` / `positions_reason?` / `checks{md,td,stg}` / `positions[]`，字段形状见 §2.6） | webui-ws §2.6 |
 | `auto_login` | 各行情进程 | `{ enabled, schedules }` | auto-login |
 | `progress` | 各进程（TD 账户级为**账户 ID**） | `{ min, max, current, desc }` | progress |
 | `md_config` | 各行情进程 | 脱敏行情配置 | md-config |
@@ -69,6 +70,7 @@ domain 清单与挂载实例：
 > - **快照不承诺完整性**：snapshot 始终是"建连时刻 dzweb 已知镜像"（总则 §7）；尚未上报的进程域由后续增量消息补齐。
 > - **快照与增量形状不同**：快照按 `instance_id`/`domain` 嵌套、domain 值为纯 payload；增量消息（§2.2-2.8）多数把 `source`/`name` 内嵌在 payload 中且 `instance_id` 为空。前端为快照与增量各自维护 apply 逻辑（见 §5）。
 > - **策略相关域**：`process_config` 域含策略条目（`category` 与策略专用字段），`process_status` 域含策略条目状态（`restart_pending` 为 master 权威的可选字段，详见《帧契约：process》）；`strategy_console_config` 为策略控制台配置镜像域（全量四字段、整体覆盖，对应 REST 映射见《帧契约：rest》§2.14），进 `snapshot`、不进 `td_recent`、广播给所有连接。
+> - **`system_alerts`** 是 dzweb **自算**镜像域（不是事件通道 RTN）：挂固定实例 `dztraderd`，进 `snapshot`、不进 `td_recent`、广播给所有连接；**不新增 REST 端点**；字段与语义见 §2.6。
 
 ### 2.2 领域消息（广播帧，`data` 键）
 
@@ -77,6 +79,7 @@ domain 清单与挂载实例：
 | `process_status` | `RTN_PROCESS_STATUS` | `{ name, state, pid, message, display_name, event, restart_pending? }`；`event` 恒出现，`null` = 自发状态变化；`state` PascalCase；`restart_pending` 可选 bool（master 权威：退避等待重启期间为 true，其余缺省/false）；策略条目的 `display_name` 为空；`state`/`message` 语义见《帧契约：process》。**形状注**：快照（§2.1）中该域值按帧层 RTN 序列化（`event` 缺失、空 `message`/`display_name` 省略），与增量消息的 `event:null` 形状不同；前端对缺失与 null 均按自发状态处理 | 空（`name` 在 payload 内） | process |
 | `process_config` | `RTN_PROCESS_CONFIG` | `{ [进程名]: config }` 全量映射，整体覆盖（条目消失 = 进程已移除）；策略条目含 `category` 与策略专用字段（`exe`/`kind`/`work_dir`/`md_source`/`enabled`/`python`/`config_path`/`readme_path`/`logs_dir`），非策略条目不含这些字段（详见《帧契约：process》） | 空 | process |
 | `strategy_console_config` | `RTN_STRATEGY_CONSOLE_CONFIG` | 全量 `{ max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec }`，整体覆盖（后到覆盖先到） | 空 | process / rest §2.14 |
+| `system_alerts` | dzweb 后台评估（非事件通道帧） | 全量评估结果载荷（§2.6：`evaluated_at` / `positions_ready` / `positions_reason?` / `checks{md,td,stg}` / `positions[]`），整体覆盖 | 空（镜像挂固定 `dztraderd`） | webui-ws §2.6 |
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
@@ -107,6 +110,7 @@ domain 清单与挂载实例：
 - `td_transfer_rsp` / `td_transfer_rtn` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）。
 - `td_bank_balance_rsp` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；银行余额查询结果不落库、不进消息中心、不触发资金刷新。
 - `strategy_console_config` 是**镜像域**：进 `snapshot`、不进 `td_recent`、广播给所有已连接客户端（后到覆盖先到）；载荷为全量四字段对象，对应 REST `GET/PUT /api/strategy-console/config`（《帧契约：rest》§2.14）。
+- `system_alerts` 是 dzweb **自算镜像域**（无事件通道帧、无对应 RTN）：挂固定实例 `dztraderd`，进 `snapshot`、不进 `td_recent`、内容变化时向所有已连接客户端广播全量载荷；**不新增 REST 端点**，前端不重算；字段、就绪与降级语义见 §2.6。
 - 策略输出与注册结果（`strategy_output` / `strategy_output_unsubscribed` / `strategy_register_result`，§2.3）是按连接定向发送的控制消息，**不是镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播。
 
 ### 2.3 控制消息（`payload` 键）
@@ -151,7 +155,7 @@ domain 清单与挂载实例：
 - **payload 即行对象**：消息载荷（`data`）= 契约 rest §2.9.3 与契约 rest §2.9.4 定义的同一行 schema（含 seq、price_decimals、sort_key 等派生字段）；`instance_id` 为空（account_id 在 payload 内）。
 - **转发与容量**：转发条件、在线账户过滤、Offline 清环与每账户补发容量见《帧契约：TD 数据同步》§8；dzweb 不维护记录镜像，前端记录基线由 REST 拉取（契约 rest §2.9）。
 - **合并**：前端按业务键去重、同键 seq 大者胜（§5）；委托/成交按 sort_key 降序插入，持仓/资金按业务键覆盖。
-- **手动刷新**：资金行刷新（契约 rest §2.9.11）**不产生新消息**——td 处理 `DZ_FRAME_TD_REFRESH_REQ` 后照常推 `TRADING_ACCOUNT` 帧；前端按同账户新 `seq` 清除该行 pending（§5）。
+- **手动刷新**：资金刷新（标题行「刷新全部在线账户」逐账户发起，契约 rest §2.9.11 / §5 第 15 条）**不产生新消息**——td 处理 `DZ_FRAME_TD_REFRESH_REQ` 后照常推 `TRADING_ACCOUNT` 帧；前端按同账户新 `seq` 清除该账户 pending（§5）。
 
 **td_recent（建连补发）**：
 
@@ -163,6 +167,50 @@ domain 清单与挂载实例：
 **恢复**：dzweb 重启后补发环为空——记录基线以 REST 为准，补发只是收敛窗口内的加速。断线重连时服务端重推 `snapshot` + td_recent，前端按 §6 重拉 REST 基线。
 
 **日切 / 在线集合变化**：dzweb 广播 `data_changed{scope:"td"}`（§2.3），前端清空并重拉基线（§5）。
+
+### 2.6 `system_alerts` 镜像域与载荷
+
+**语义**：dzweb 后台评估结果的全量载荷；镜像域 `system_alerts` 固定挂载实例 `dztraderd`，同名 WS 消息 `system_alerts`（`data` 为完整载荷）与连接 `snapshot` 的 `dztraderd.system_alerts` 共用同一形状；**不是事件通道帧、不新增 REST 端点、前端不重算**。
+
+**触发与更新**：
+
+- dzweb 后台按触发源 + **5 秒滑动去抖** + **30 秒周期兜底** 做全量评估（启动后尽快完成首轮），全部在 dzweb 计算；触发表、去抖/兜底与逻辑持仓镜像/启动同步屏障见《帧契约：策略》与 ADR 0091。
+- 每次全量评估产生**完整替换载荷**；相对最近一次已发布载荷（忽略 `evaluated_at`）内容发生变化时更新镜像并广播完整载荷（`snapshot` 与增量同形状）；无变化不重复广播，镜像保持最近一次已发布载荷，`snapshot` 可恢复该载荷。
+- 检查键 `md` / `td` / `stg` 从非异常（`normal` / `unknown` / 未见）变为 `warn` 时，经既有 `notify_ui` 写一条记录（`source=dzweb`、`level=warning`、`popup=false`、`timestamp` 为当前 Unix 秒、可读中文概述）；连续 `warn` 不重复写，恢复后再次进入 `warn` 可再写，`unknown` 跃迁不写，不弹 toast。
+- 重连由 `snapshot` 恢复最近一份；本域不进 `td_recent`，不新增 REST 基线。
+
+**载荷（`data` / `snapshot` 域值）**：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `evaluated_at` | int | 是 | 产生本载荷的全量评估时刻（Unix 毫秒） |
+| `positions_ready` | bool | 是 | 持仓评估数据是否就绪：未评估、逻辑持仓镜像未完成启动同步、或交易库不可读/查询失败时为 `false`；仅完整全量评估且交易库可读时为 `true`。`false` 时 `positions` 可为空数组，但**不得**被解读为全部匹配 |
+| `positions_reason` | string | 否 | `positions_ready=false` 时的降级原因码（短机器码，说明未评估 / 逻辑持仓未就绪 / 交易库不可读等原因）；`positions_ready=true` 时省略 |
+| `checks` | object | 是 | `{ md, td, stg }`，三项始终出现；每项 `{ level, issues }` |
+| `checks.{md,td,stg}.level` | string | 是 | `"normal"` \| `"warn"` \| `"unknown"`；由该检查的 `issues` 聚合：任一 `warn` → `warn`；否则任一 `unknown` → `unknown`；否则 `normal`。`unknown` 不得冒充 `normal` |
+| `checks.{md,td,stg}.issues` | array\<object\> | 是 | 检查项列表；每项 `{ key, level, text }`：`key` = 稳定 `snake_case` 机器标识；`level` ∈ `"warn"` \| `"unknown"`；`text` = 可读中文展示文本（含账户/合约/预期/实际等必要字段） |
+| `positions` | array\<object\> | 是 | 持仓匹配项列表，按 `(account_id, instrument_id)` 升序；`positions_ready=false` 时可为空数组 |
+
+`positions[]` 条目：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `account_id` | string | 是 | 账户 ID |
+| `instrument_id` | string | 是 | 合约代码 |
+| `actual_net` | int \| null | 是 | 账户实际净仓 = `Σ Long.volume − Σ Short.volume`（`volume` 含冻结、不扣 `frozen_volume`；`Net` 行按行 `volume` 兼容计入）；`Unknown` 方向等不可判定或无快照时为 `null` |
+| `strategy_net` | int | 是 | 策略净仓 = 同一 `(account_id, instrument_id)` 上所有策略上报 `net_volume` 之和（多正空负）；无策略上报为 0 |
+| `position_diff` | int \| null | 是 | 持仓差值 = `strategy_net − actual_net`（正 = 需买、负 = 需卖，0 即匹配、**无容差**）；`status="unknown"` 或 `actual_net=null` 时为 `null` |
+| `status` | string | 是 | `"matched"` \| `"mismatched"` \| `"unknown"`：`matched` = 可判定且 `position_diff == 0`；`mismatched` = 可判定且差值非 0，或 `unknown_direction=true`（保守不匹配）；`unknown` = 账户锚点日无任何持仓与资金记录（无快照）且涉及非零策略逻辑持仓，不冒充匹配 |
+| `unknown_direction` | bool | 否 | `Unknown` 方向/无法拆分多空而保守判不匹配时为 `true`；缺省 `false` |
+
+**口径与降级**：
+
+- **行纳入**：`(account_id, instrument_id)` 只要满足「账户存在任一 Long/Short/Unknown/Net 行 `volume > 0`」或「任一策略在该键 `net_volume != 0`」就纳入；锁仓（多空相等、净 0）且所有策略逻辑持仓 0 仍纳入、判 `matched`、不加锁仓标记；未挂策略账户的持仓纳入；仅策略逻辑非零（账户实际 0）作为合成行纳入、判 `mismatched`；账户范围 = 仪表盘账户范围（账户注册表 ∪ 各网关配置镜像 ∩ 已注册交易网关进程；含离线/未启用、排除已删除），按各账户锚点日取最后快照参与，**不标「最后快照」**。
+- **降级**：交易库不可读/查询失败、逻辑持仓镜像未完成同步或尚未评估 → `positions_ready=false`（可带 `positions_reason`）、`positions` 为空数组、`checks.stg.level="unknown"`（附原因 issue），**不得伪造 0 或匹配**。
+- **`checks.md` / `checks.td`（登录窗口检查）**：仅当对应网关 `auto_login.enabled=true` 且本地时间在任一 `[login_time, logout_time)` 会话区间（含跨午夜 `[login_time, 24:00) ∪ [00:00, logout_time)`）内才检查；从当前区间 `login_time` 起 60 秒宽限；宽限后仍未就绪、区间内掉线/未 Ready → `warn`；进入登录失败态立即 `warn`（不等宽限）；区间外或 `enabled=false` → 无告警；TD 只检查启用账户；无可用排程/状态镜像或尚未完成首轮评估 → `unknown`。
+- **`checks.stg`（持仓匹配检查）**：存在 `mismatched` 项 → `warn` 并输出逐项可读 `issues`（账户/合约/实际净仓/策略净仓/差值等）；全部已评估项匹配 → `normal`；存在 `unknown`、逻辑持仓未就绪或 `positions_ready=false` 且无 `warn` → `unknown`。
+
+**前端消费**：新增 `system_alerts` store 消费 `snapshot` 的 `dztraderd.system_alerts` 与 `system_alerts` 增量消息，**全量替换**（幂等）；重连由 `snapshot` 恢复；首条到达前后端检查不参与（保持既有进程状态聚合）。顶栏 MD/TD/STG 合并规则与仪表盘持仓表消费义务见 §5 第 25 条；`positions` 字段是仪表盘「策略净仓 / 持仓差值」列的**唯一**数据来源，不改 `/api/td/positions` 行 schema（契约 rest §2.9.4 / §4）。
 
 ---
 
@@ -226,7 +274,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - **功能降级**：列表返回 `available:false` 时展示统一降级提示（不白屏、不用 0 冒充数据），按退避重试；WS 事件照常合并，恢复后重拉基线。
     - **精度降级**：可用响应带可选字段 `market_reason`（行情库不可用）时，**列表照常渲染**（`available` 仍为 true），只额外展示一条**轻提示**说明「价格小数位按价格本身推断、可能有偏差」。**不得**把它渲染成降级/错误态、**不得**清空列表、**不得**进入退避重试（列表本身是好的，重试无意义）；交易库降级时不再叠加这条提示。
 14. **非契约范围**：有界窗口容量、虚拟滚动、批量刷新节流、新数据气泡等 UI 性能/交互设计见 ADR 0043 决策 7，由前端实现票落地，不属于本契约语义。
-15. **资金手动刷新**：资金面板按行刷新发 `POST /api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11）→ 该行设 pending；收到**同账户** `td_trading_account` 且 `seq` 前进后清除；超时兜底 3s 清除并提示「刷新超时，稍后自动更新」；离线（非 Ready）账户的行不得发起刷新。请求失败或基线重置时立即清除 pending（避免旋转图标悬挂，错误提示文案由前端决定）。
+15. **资金手动刷新**：资金面板标题行右侧提供「刷新全部在线账户」按钮；点击时对仪表盘账户范围内所有在线（Ready）且可刷新的账户逐个发 `POST /api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11 按账户端点）→ 每账户独立设 pending；收到**同账户** `td_trading_account` 且 `seq` 前进后清除该账户 pending；每账户超时兜底 3s 清除并提示「刷新超时，稍后自动更新」；离线（非 Ready）账户跳过、不发起刷新；无可刷新账户时标题按钮禁用并给 title；任一账户 pending 时标题按钮显示等待态且避免重复触发；请求失败或基线重置时立即清除对应 pending（避免旋转图标悬挂，错误提示文案由前端决定）。资金表行内 `操作` 列与逐行刷新按钮不再提供。
 16. **账户展示名解析**：`account_name` 不进四类交易推送帧、不进交易库（ADR 0056 决策 9），展示名由前端解析层统一映射——来源 = `GET /api/td/accounts`（注册表，含已禁用 / 离线账户；契约 rest §2.9.9）+ `td_rtn_config` 配置镜像（§2.2）；**配置镜像整值覆盖注册表（含空串 = 清空）**——改名只经该帧到达，注册表重拉要等 `data_changed{scope:"td"}`（账户集合变化才广播），以配置镜像为准才能「改名立刻生效」；渲染时按 `account_id` 现查，解析不到回落 `account_id`，不得因名字缺失 / 非法让任何列表失败。`account_name` 只用于展示与表单，不参与路由、筛选等任何业务判定（契约 td-config §8）。
 17. **手工下单 pending**：下单成功后以响应携带的 `order_id` 设 pending，清除信号 = 收到**同 `order_id`** 的 `td_order_report`（契约 rest §2.9.12）；超时兜底见第 1 条（建议 5s），超时只提示「委托回报未到，稍后在委托列表确认」，**不得**据此判定下单失败——请求已写入事件通道，柜台结果可能只是晚到。请求失败（HTTP 非 200）立即清除 pending 并按 `code` 分类提示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝；不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。与资金刷新的差别：**下单的后台动作会改变账目**，因此超时文案必须区分「未确认」与「失败」，不得显示成已失败。
 18. **手工撤单入口与 pending**：撤单入口只对**非终态**委托开放——四个终态 `AllTraded` / `Cancelled` / `Rejected` / `PartTradedCancelled`（终态集合见契约 rest §2.9.3；新终态同样不按「总数三种」硬编码，判据是终态集合本身）**不提供**入口：不渲染按钮、不给双击/Enter 动作、不设焦点与提示；`Unknown` **仍可打开**撤单窗口并说明「读不懂柜台状态」的原因（读不懂 ≠ 已结束），但 `Unknown` 不在可撤集合内、窗口内不给提交按钮；可撤集合 = `Submitting` / `NotTraded` / `PartTraded`。**窗口在不可撤时仍须展示原因**（不给灰按钮让人猜）。**入口与能力均不得按来源（`strategy_id`）设限**：外部单（`/external`）与其他委托同等可撤，能否撤只取决于 td 侧有没有它的撤单定位上下文（契约 rest §2.9.13「不可撤 / 未知委托编号」、契约 td-order「撤单定位语义」）；归属字段在帧构造时已归一（#787）：WS `td_order_report` 与 REST 基线同值，按第 8 条「同键覆盖」合并即可，合并层不存在按来源（`strategy_id`）的特判。撤单成功后以该 `order_id` 设 pending，清除信号 = 收到**同 `order_id`** 的 `td_order_report` 且该行**状态已离开可撤集合**（正常结局是 `Cancelled`；也可能先成交成 `AllTraded`、或转 `Rejected`／`Unknown`／`PartTradedCancelled`——这几种情形都意味着这一笔已无未成交余量可撤，继续等到超时只会给出误导性的「未确认」）。**只看状态转 `Cancelled` 是不够的**：撤单请求在途时被成交吃掉是真实存在的竞态，此时撤单我方已经无事可做（契约 rest §2.9.13；撤单无独立确认帧，契约 td-data-sync §7）；超时兜底见第 1 条，超时只提示「撤单未确认，稍后在委托列表确认」，**不得**判定撤单失败。柜台拒撤**不推 `td_order_report`**（只进消息中心，契约 td-data-sync §7），该路径的 pending 只能由超时清除——因此超时文案不得显示成撤单失败。请求失败（HTTP 非 200）立即清除 pending 并按 `code` 分类提示（同第 17 条）。
@@ -250,7 +298,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - 资金与持仓面板展示**仪表盘账户范围**（与交易账户页同源：账户注册表 ∪ 各网关配置镜像 ∩ 已注册交易网关进程）内的全部账户——不看账户启用状态、不看会话状态、不看网关进程是否 Running。委托 / 成交 / 统计维持在线口径（未登录即清空）。
     - **登出 / 断线 / 登录失败不清行**：该账户的资金 / 持仓行保留（展示各自最新快照），只有**删除账户（含从配置消失）**才移除。行是否是「当前在线」以账户细状态（`td_rtn_status` 的 `state === "Ready"`）为准，状态镜像缺失时回落该 REST 信封 `online_accounts`（首屏窗口）。
     - **离线行只用视觉弱化区分**（字体 / 颜色弱化，复用既有弱化色 token；允许新增行级弱化类），**不得新增状态文案或徽章**——状态列已经表达「未登录 / 失败 / 未启动」，再叠加一个离线标记是同一事实的两种说法。
-    - 资金行内刷新按钮只对**在线（Ready）**行可用（第 15 条），离线行禁用并给原因。
+    - 资金刷新入口在面板标题行（第 15 条）：只对**在线（Ready）**账户发起、离线账户跳过；无可刷新账户时标题按钮禁用并给 title；不再有行内刷新按钮与 `操作` 列。
     - 方向展示统一**红买绿卖**（`Long`→涨色 / `Short`→跌色，`Net` / `Unknown` 显示「净」/「未知」而非占位符），仪表盘与交易数据页共用同一方向色类语义；数据日期列 / 面板日期文案已移除，离线弱化是「这是旧快照」的唯一表达。
 
 21. **交易账户改密**（#931；契约 rest §2.9.18、契约 td-account-ops、契约 notify-ui）：
@@ -281,6 +329,11 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - **保留配置与状态推导**：`strategy_console_config` 是设置保存 pending 的清除信号与镜像全量覆盖来源（后到覆盖先到）；`process_status.restart_pending` 与 `process_config` 策略字段是前端状态推导的权威输入（展示态映射表见《帧契约：rest》§4）。
     - **快照/重连**：`snapshot` 含 `strategy_console_config` 与含策略条目的 `process_config`/`process_status`；重连成功按 §6 恢复控制台订阅与历史。
 
+25. **`system_alerts` 与顶栏 / 仪表盘**（#1117；§2.6；契约 strategy / rest §4）：
+    - **store 与恢复**：新增 `system_alerts` store，消费连接 `snapshot` 的 `dztraderd.system_alerts` 与 `system_alerts` 增量消息（同形状、全量替换、幂等）；重连由 `snapshot` 恢复；首条消息到达前保持既有仅进程状态行为，后端检查不参与。
+    - **前端不重算**：检查级别、持仓匹配与差值全部由 dzweb 后台评估；顶栏 MD/TD/STG 在进程状态即时聚合（Running 正常 / Starting·Stopping 警告 / Stopped·Crashed 故障 / 无匹配进程未知）基础上合并对应 `checks.{md,td,stg}`，合并优先级 `danger > warn > unknown > normal`；后端检查 `unknown` 而进程正常时最终为 `unknown`，绝不冒充正常；三枚徽章可点击/键盘/触摸打开统一明细面板，列出进程问题与后端检查 `issues`（中文文案），`normal`/`unknown` 有可读说明，支持 Esc 关闭并把焦点还原到触发徽章。
+    - **仪表盘持仓表**：`策略净仓` 显示 `strategy_net`、`持仓差值` 显示 `position_diff`，数据来源为 `system_alerts.positions`（不改 `/api/td/positions` 行 schema）；行集合 = 现有实际持仓分组行与 `system_alerts.positions` 的并集（仅策略逻辑非零时生成合成行，账户净仓为 0）；按 `(account_id, instrument_id)` 稳定排序；`positions_ready=false`、项 `status="unknown"` 或评估结果中缺失对应项时两列显示 `—`，不得显示 0 或宣称匹配；`positions` 中未包含的当前实际持仓行按未知显示；非 0 差值沿用既有涨跌色与预警图标，0 无标记，不新增锁仓标记。
+
 ---
 
 ## 6. 重连语义
@@ -288,6 +341,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 - 客户端退避重连：3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。重连参数为实现细节，非协议。
 - 重连成功（`onopen`）后：服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
 - 重连成功收到 `snapshot` 后：若策略控制台仍打开，须重拉最新历史页并重新发送 `subscribe_strategy_output`（旧连接的策略输出订阅不延续）；`strategy_console_config` 由快照全量补齐。
+- `system_alerts` 由 `snapshot` 的 `dztraderd.system_alerts` 全量恢复最近一份已发布载荷；该域没有 `td_recent` 式补发环，也不新增 REST 基线。
 - 镜像不被前端本地缓存：断连期间错过的增量消息由重连后的 `snapshot` 全量补齐。交易记录不在镜像中：断连期间错过的交易事件由 td_recent 补发 + REST 基线重拉收敛（补发有界，基线是权威）。
 
 ---

@@ -59,7 +59,7 @@
 | 值域 | 用途 |
 |------|------|
 | 0-31 | 填充、SHM 通道维护与预加载、日志、UI 通知、全量快照、进程控制/状态/配置、自动登录排程、进度、优雅关闭、策略注册 |
-| 32-63 | 逻辑持仓、策略上行输出、策略控制台配置 |
+| 32-63 | 逻辑持仓（含全量回帧）、策略上行输出、策略控制台配置 |
 | 64-95 | 行情数据推送、行情网关配置/状态/连接/订阅、行情通道读者注册 |
 | 1000-1023 | 行情源生命周期通知、交易推送（委托/成交/持仓/资金/账户登录状态） |
 | 1024-1123 | 交易控制（委托请求/连接/配置/状态）、账户查询、风控拒绝、出入金与改密 |
@@ -67,13 +67,15 @@
 
 策略管理新增帧（只写帧名、不写值）：策略注册帧 `DZ_FRAME_REQUEST_STRATEGY_REGISTER` / `DZ_FRAME_RTN_STRATEGY_REGISTER` 归 0-31 段，策略控制台配置帧 `DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG` 归 32-63 段；协议语义见《帧契约：process》。
 
+逻辑持仓全量回帧（只写帧名、不写值）：`DZ_FRAME_RTN_LOGICAL_POSITIONS` 归 32-63 段（同段内下一个空闲号），为 JSON ext 帧、无 `instance_id`、仅 master 写出；协议语义见《帧契约：策略》。
+
 **新帧分配规则**（帧名清单与热路径连号由 `frame_types_test` 锁定）：
 
 1. 新帧号取**同段内下一个空闲号**，追加在段尾；禁止插空档、禁止跨段散布同一接收域（接收方 `switch (frame_type)` 依赖段内稠密以生成单张跳转表）。
 2. **帧名是唯一引用方式**：帧的值只写在两个头文件里（`libs/strategy_api/include/dztrader/data_type.h` 策略可见帧、`libs/core/include/dztrader/core/core_data_type.h` 平台帧）；契约、注释、日志、测试一律写 `DZ_FRAME_*` 名，**禁止写值**。
 3. 无写端且无读端的帧**不保留号**：删除该行定义，号留给后续新帧（与"保留不复用"的旧约定相反，见 ADR）。
 
-**帧头类型登记（现状）**：代码中无 `frame_has_instance_id()` 中央映射表；各接收方注册帧监听时自行声明该帧是否含 `instance_id`。声明与写端布局不一致时，解码失败按坏帧处理（WARN 丢帧，不影响其他帧）。新增帧时写端与全部接收方必须一致登记。
+**帧头类型登记（现状）**：代码中无 `frame_has_instance_id()` 中央映射表；各接收方注册帧监听时自行声明该帧是否含 `instance_id`。声明与写端布局不一致时，解码失败按坏帧处理（WARN 丢帧，不影响其他帧）。新增帧时写端与全部接收方必须一致登记。`DZ_FRAME_RTN_LOGICAL_POSITIONS` 登记为**无 `instance_id`**（JSON ext 帧，`DzExtFrameHeader`；master 唯一写出、dzweb 消费）。
 
 ---
 
@@ -221,6 +223,7 @@
 
 - dzweb 为每个实例维护镜像（key = `instance_id`，无 `instance_id` 帧挂固定 `dztraderd`）；收到 RTN 更新对应 domain 并 WS 推送。
   - 例外：发送方为**唯一固定内部进程**的无 `instance_id` 帧，由对应契约声明固定挂载实例（如契约 sysmon 的快照帧固定挂 `dzsysmon`）。
+- dzweb **自算镜像域**（不由事件通道 RTN 写入，如评估结果域 `system_alerts` 挂固定 `dztraderd`）同样进镜像与 `snapshot`，字段与更新语义由对应契约（《帧契约：webui-ws》§2.6）定义；它不是 `QUERY_FULL_SNAPSHOT` 响应，也不是事件通道帧。
 - **键空间是共用的一维空间**：进程级（进程名）与账户级（账户 ID）条目在同一层，因此账户 ID 不得等于任何已注册进程名（§5）。
 - **账户级镜像的清理不由投递方路径承担**：账户级条目的 key 不含进程名，进程停止 / 崩溃 / 被移除时**不能**按进程名清（那是进程级清理路径）。dzweb 按**账户注册表**反查该网关的账户集，逐个清 `td_status` / `progress` 并广播；注册表降级时放弃清理（宁残留不猜）。账户从配置帧消失时同样清掉。
 - RTN 全量覆盖：前端直接整体覆盖本地镜像，覆盖天然含删除。
@@ -232,7 +235,7 @@
 ## 10. 本轮范围与遗留
 
 - 本目录当前覆盖事件通道的低频控制/配置/通知帧。
-- **已覆盖**：策略帧（`DZ_FRAME_UI_INPUT`/`DZ_FRAME_OUTPUT_UI`/`DZ_FRAME_SET_LOGICAL_POSITION`，见《帧契约：策略》；主进程持久化策略 I/O 与控制台订阅制）；策略注册与策略控制台配置帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER`/`DZ_FRAME_RTN_STRATEGY_REGISTER`/`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`/`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`，见《帧契约：进程》）；TD 数据同步（TD 推送 `DZ_FRAME_ORDER_REPORT`/`DZ_FRAME_TRADE_REPORT`/`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`DZ_FRAME_TD_REQ_MODIFY_CONFIG`/`DZ_FRAME_TD_RTN_CONFIG`/`DZ_FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`DZ_FRAME_TD_CONNECT`/`DZ_FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
+- **已覆盖**：策略帧（`DZ_FRAME_UI_INPUT`/`DZ_FRAME_OUTPUT_UI`/`DZ_FRAME_SET_LOGICAL_POSITION`/`DZ_FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》；主进程持久化策略 I/O 与控制台订阅制，master 策略逻辑持仓镜像与全量回帧）；策略注册与策略控制台配置帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER`/`DZ_FRAME_RTN_STRATEGY_REGISTER`/`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`/`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`，见《帧契约：进程》）；TD 数据同步（TD 推送 `DZ_FRAME_ORDER_REPORT`/`DZ_FRAME_TRADE_REPORT`/`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`DZ_FRAME_TD_REQ_MODIFY_CONFIG`/`DZ_FRAME_TD_RTN_CONFIG`/`DZ_FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`DZ_FRAME_TD_CONNECT`/`DZ_FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
 - **未覆盖**（后续独立契约，本目录暂不收录）：生命周期通知 `DZ_FRAME_NOTIFY_TD_STARTED`/`DZ_FRAME_NOTIFY_TD_STOPPED`（进程级）与 `DZ_FRAME_NOTIFY_TD_CONNECTED`/`DZ_FRAME_NOTIFY_TD_DISCONNECTED`（**账户级**，`instance_id` = 账户 ID，空 payload——写端见 `apps/ctp/td/td_api.cpp`，当前无消费者）；行情/交易数据帧（`TICK`，struct payload）。
 - `DZ_FRAME_SYS_SCHED`：该帧与其 payload（`DzSysSched`）已于 2026-08 随"系统调度域废弃"**从公开头移除**（此前无任何进程消费，md 已于 2026-07 移除处理），定义行一并删除、不再占号。策略侧定时需求由 `dz_schedule_*` 定时器接口承担（见《帧契约：策略》）。
 

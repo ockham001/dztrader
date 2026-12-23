@@ -7,6 +7,8 @@ import type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
   TdBankBalanceRsp, StrategyRegisterResult, StrategyConsoleConfig,
+  SystemAlertsPayload, SystemAlertsCheckLevel, SystemAlertsIssueLevel, SystemAlertsPositionStatus,
+  SystemAlertsIssue, SystemAlertsCheck, SystemAlertsChecks, SystemAlertsPosition,
   StrategyOutputPayload, StrategyOutputUnsubscribedPayload,
   SubscribeStrategyOutputAck, UnsubscribeStrategyOutputAck,
   ProcessConfigPayload, ProcessConfig, StrategyProcessConfig, NonStrategyProcessConfig,
@@ -46,6 +48,7 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       | 'td_bank_balance_rsp'
       | 'strategy_register_result'
       | 'strategy_console_config'
+      | 'system_alerts'
       | 'strategy_output'
       | 'strategy_output_unsubscribed'
       | 'log_line'
@@ -197,6 +200,41 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       max_total_rows: number
       cleanup_interval_sec: number
     }>()
+  })
+
+  it('system_alerts → SystemAlertsPayload（契约 webui-ws §2.6）', () => {
+    expectTypeOf<WsDataByType['system_alerts']>().toEqualTypeOf<SystemAlertsPayload>()
+
+    // 顶层字段（evaluated_at 毫秒 / positions_ready / 可选 positions_reason / checks / positions）
+    expectTypeOf<SystemAlertsPayload['evaluated_at']>().toEqualTypeOf<number>()
+    expectTypeOf<SystemAlertsPayload['positions_ready']>().toEqualTypeOf<boolean>()
+    expectTypeOf<SystemAlertsPayload['positions_reason']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<SystemAlertsPayload['checks']>().toEqualTypeOf<SystemAlertsChecks>()
+    expectTypeOf<SystemAlertsPayload['positions']>().toEqualTypeOf<SystemAlertsPosition[]>()
+
+    // checks.md/td/stg 始终三项全量出现
+    expectTypeOf<SystemAlertsChecks['md']>().toEqualTypeOf<SystemAlertsCheck>()
+    expectTypeOf<SystemAlertsChecks['td']>().toEqualTypeOf<SystemAlertsCheck>()
+    expectTypeOf<SystemAlertsChecks['stg']>().toEqualTypeOf<SystemAlertsCheck>()
+    expectTypeOf<SystemAlertsCheck['level']>().toEqualTypeOf<SystemAlertsCheckLevel>()
+    expectTypeOf<SystemAlertsCheck['issues']>().toEqualTypeOf<SystemAlertsIssue[]>()
+    expectTypeOf<SystemAlertsCheckLevel>().toEqualTypeOf<'normal' | 'warn' | 'unknown'>()
+
+    // issues 项 key/level/text；issue 级别只能 warn/unknown，不带 normal
+    expectTypeOf<SystemAlertsIssue['key']>().toEqualTypeOf<string>()
+    expectTypeOf<SystemAlertsIssue['level']>().toEqualTypeOf<SystemAlertsIssueLevel>()
+    expectTypeOf<SystemAlertsIssueLevel>().toEqualTypeOf<'warn' | 'unknown'>()
+    expectTypeOf<SystemAlertsIssue['text']>().toEqualTypeOf<string>()
+
+    // positions 行：可空实际净仓/差值 + 匹配状态 + 可选 unknown_direction
+    expectTypeOf<SystemAlertsPosition['account_id']>().toEqualTypeOf<string>()
+    expectTypeOf<SystemAlertsPosition['instrument_id']>().toEqualTypeOf<string>()
+    expectTypeOf<SystemAlertsPosition['actual_net']>().toEqualTypeOf<number | null>()
+    expectTypeOf<SystemAlertsPosition['strategy_net']>().toEqualTypeOf<number>()
+    expectTypeOf<SystemAlertsPosition['position_diff']>().toEqualTypeOf<number | null>()
+    expectTypeOf<SystemAlertsPosition['status']>().toEqualTypeOf<SystemAlertsPositionStatus>()
+    expectTypeOf<SystemAlertsPositionStatus>().toEqualTypeOf<'matched' | 'mismatched' | 'unknown'>()
+    expectTypeOf<SystemAlertsPosition['unknown_direction']>().toEqualTypeOf<boolean | undefined>()
   })
 
   it('strategy_output / strategy_output_unsubscribed 与 generated 同源（契约 webui-ws §2.3 / rest §2.14）', () => {

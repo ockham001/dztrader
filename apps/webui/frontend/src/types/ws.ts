@@ -8,6 +8,7 @@ import type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordUpdateRsp, TdTransferRsp, TdBankBalanceRsp,
   StrategyRegisterResult, StrategyConsoleConfig,
+  SystemAlertsPayload,
   StrategyOutputPayload, StrategyOutputUnsubscribedPayload,
   SubscribeStrategyOutputAck, UnsubscribeStrategyOutputAck,
 } from './generated'
@@ -69,6 +70,10 @@ export interface WsDataByType {
   // 契约 webui-ws §2.1/§2.2 / 契约 rest §2.14：策略控制台保留配置镜像域（全量四字段、整体覆盖，
   // 后到覆盖先到；进 snapshot、不进 td_recent、广播给所有连接；保存 pending 的唯一清除信号）
   strategy_console_config: StrategyConsoleConfig
+  // 契约 webui-ws §2.1/§2.2/§2.6：system_alerts 为固定挂载 dztraderd 的镜像域 + 同名 WS 全量消息
+  // （连接 snapshot 的 dztraderd.system_alerts 与增量共用同一载荷）；前端全量替换、不重算、
+  // 不进 td_recent；首条到达前后端检查不参与顶栏服务徽章合并
+  system_alerts: SystemAlertsPayload
   // 契约 webui-ws §2.3 / 契约 rest §2.14：策略控制台实时输出（按连接定向发送、只发订阅该策略的
   // 连接；不是镜像域，不进 snapshot / td_recent、不广播；无 id，历史行 id 仅 REST 行字段）
   strategy_output: StrategyOutputPayload

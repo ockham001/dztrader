@@ -18,7 +18,7 @@
 | [md-config](md-config.md) | 行情网关配置 | `SET/RTN_MD_CONFIG` | `libs/platform/.../ctp_md_config.h` |
 | [md-status](md-status.md) | 行情网关状态 | `RTN_MD_STATUS` | 发送方进程（CTP：`apps/ctp/md/md_state.h`） |
 | [account-status](account-status.md) | 账户登录状态 | `ACCOUNT_STATUS`/`TD_QUERY_ACCOUNT_STATUS` | `libs/strategy_api/include/dztrader/struct.h`、`libs/core/.../core_struct.h` |
-| [webui-ws](webui-ws.md) | WebSocket 协议（含策略管理/控制台消息） | frontend ↔ dzweb 的 WS 信封、消息全集、前端行为义务 | `apps/webui/ws_controller.*` |
+| [webui-ws](webui-ws.md) | WebSocket 协议（含策略管理/控制台消息、`system_alerts` 镜像域） | frontend ↔ dzweb 的 WS 信封、消息全集、前端行为义务 | `apps/webui/ws_controller.*` |
 | [rest](rest.md) | REST API（含策略管理与控制台端点） | frontend ↔ dzweb 的 REST 端点与帧联动 | `apps/webui/*_controller.h` |
 | [td-order](td-order.md) | 交易委托请求与撤单 | `TD_ORDER_REQ`/`TD_ORDER_CANCEL_REQ`（basic 帧）；`TD_BATCH_CANCEL_REQ`/`_RSP`（JSON ext 帧） | `libs/core/.../core_struct.h`、`libs/platform/.../td_batch_cancel.h` |
 | [td-data-sync](td-data-sync.md) | TD 数据同步 | `ORDER_REPORT`/`TRADE_REPORT`/`POSITION_INFO`/`TRADING_ACCOUNT`（账户级 seq/登录日装载/回补/重置/登录完成协议；dzweb 不保留记录镜像） | `libs/strategy_api/include/dztrader/struct.h` |
@@ -29,7 +29,7 @@
 | [td-refresh](td-refresh.md) | 交易数据刷新请求 | `TD_REFRESH_REQ` | 本契约（JSON schema） |
 | [td-risk-reject](td-risk-reject.md) | 风控拒绝通知 | `TD_RISK_REJECT` | `libs/platform/.../risk_reject.h` |
 | [instrument](instrument.md) | 合约信息 | （无帧，DB 查询） | `libs/marketstore/.../instruments.h` |
-| [strategy](strategy.md) | 策略帧、本地调度与策略 I/O 持久化/控制台 | `UI_INPUT`/`OUTPUT_UI`/`SET_LOGICAL_POSITION`/`SCHEDULE` | `libs/strategy_api/.../struct.h`、`libs/core/.../core_struct.h` |
+| [strategy](strategy.md) | 策略帧、策略逻辑持仓镜像与同步、本地调度与策略 I/O 持久化/控制台 | `UI_INPUT`/`OUTPUT_UI`/`SET_LOGICAL_POSITION`/`RTN_LOGICAL_POSITIONS`/`SCHEDULE` | `libs/strategy_api/.../struct.h`、`libs/core/.../core_struct.h` |
 
 ## 阅读顺序
 
@@ -49,7 +49,7 @@
 ## 范围与遗留
 
 - 本目录覆盖事件通道的低频控制/配置/通知帧。
-- 策略帧契约已收录（见 [strategy](strategy.md)）；`OUTPUT_UI` 已有消费方（dzweb 控制台订阅转发 + 主进程持久化策略 I/O 到策略库，契约 strategy / 契约 rest §2.14），`SET_LOGICAL_POSITION` 的 dzweb 消费与 WS/REST 映射仍未接线；策略管理 REST/WS 已按契约登记并落地（#1006–#1013），本波待实现符号标注已随各票清理，仅余 general 的 planned_widget 标注（#246）。
+- 策略帧契约已收录（见 [strategy](strategy.md)）；`OUTPUT_UI` 已有消费方（dzweb 控制台订阅转发 + 主进程持久化策略 I/O 到策略库，契约 strategy / 契约 rest §2.14）；`SET_LOGICAL_POSITION` 由 master 与 dzweb 直接消费（master 维护策略逻辑持仓镜像并经 `DZ_FRAME_RTN_LOGICAL_POSITIONS` 全量回帧，dzweb 直收原始帧 + 启动同步屏障），评估结果经 WS `system_alerts` 镜像域出口（契约 webui-ws §2.6）、无新增 REST 端点；策略管理 REST/WS 已按契约登记并落地（#1006–#1013），待实现符号标注仍仅余 general 的 planned_widget 标注（#246）。
 - **未覆盖**（后续独立契约）：交易帧的其余部分——生命周期通知 `DZ_FRAME_NOTIFY_TD_STARTED`/`DZ_FRAME_NOTIFY_TD_STOPPED`（进程级）与 `DZ_FRAME_NOTIFY_TD_CONNECTED`/`DZ_FRAME_NOTIFY_TD_DISCONNECTED`（账户级，`instance_id` = 账户 ID）（其余交易帧均已收录：委托见 td-order、账户登录状态见 account-status、TD 推送见 td-data-sync、配置见 td-config、连接控制见 td-connection、状态见 td-status、风控拒绝见 td-risk-reject、出入金与改密见 td-account-ops、交易数据刷新见 td-refresh）；行情/交易数据帧（`TICK`）、`SYS_SCHED`（帧已移除，见 general §10）。
 
 ## 变更流程
