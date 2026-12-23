@@ -209,7 +209,7 @@ usage() {
     sed -n '2,/^$/p' "$0"
 }
 
-# ---- 自测（--selftest）：假 gh + 假 git，不联网、不碰工作区（#618）-----------
+# ---- 自测（--selftest）：假 gh + 假 git + 假 sleep，不联网、不碰工作区（#618）---
 #
 # 存在理由：#618 要求新增 `--status --jobs`（job 级快照）与 `--new-run`（push 竞态）。
 # 这两条都是「状态机 + 时序」逻辑，靠真实 CI 验证一轮要 10+ 分钟；而错判代价很高——
@@ -421,7 +421,8 @@ selftest_wait_ci() {
     # selftest 等待夹具（#1115）：生产等待循环的 `sleep "$INTERVAL"` 只决定轮询节奏，
     # 用例断言的是轮询次数 / 调用顺序 / 状态转移，不是墙钟。生产端强制 INTERVAL /
     # HEARTBEAT / MERGE_INTERVAL 为 >=1 的整数（非整数 exit 2），把旋钮压到亚秒不可行；
-    # 这里用 PATH 里的 fake sleep 立即返回，让用例不再逐次真实等待（38s → <10s）。
+    # 这里用 PATH 里的 fake sleep 立即返回，让用例不再逐次真实等待（本机 2026-12-23 实测
+    # ~38s → ~9s；取证见 #1115 关闭评论与 preflight 步骤 15 日志）。
     # 唯一依赖墙钟推进的「总超时」用例用 FAKE_SLEEP_REAL=1 走 `command -p sleep` 真实休眠。
     cat >"$tmp/bin/sleep" <<'SLEEP_EOF'
 #!/usr/bin/env bash
@@ -732,7 +733,7 @@ EOF
     #
     # 夹具用「一次 pr checks 绿 + prview_merge 响应序列」模拟状态推进；合并轮询间隔被
     # _wrun 压到 SELFTEST_MERGE_INTERVAL=1s，多轮等待由 fake sleep 立即返回（#1115），
-    # 所以以下用例都在亚秒级完成。
+    # 所以以下用例都在亚秒级完成（C3-12 总超时用例除外，它保留真实休眠）。
 
     # ---- C3-1：先 OPEN armed → 等一轮 → 重 arm → 后续 MERGED → exit 0 ----------
     _begin "PR merge: open+armed -> re-arm -> merged"
@@ -1400,8 +1401,9 @@ EOF
     _end
 
     # ---- --rerun-job：AC2 核心——run 未结束时先等再 rerun --------------------
-    # 夹具：run 999 先 in_progress（wait_run 第一轮）→ 1s 后 completed success
-    # （第二轮）；之后才允许出现 run rerun。gh-calls 是逐次追加的文本，行号即时间序，
+    # 夹具：run 999 先 in_progress（wait_run 第一轮）→ 下一轮 completed success
+    # （第二轮；fake sleep 立即返回，#1115）；之后才允许出现 run rerun。
+    # gh-calls 是逐次追加的文本，行号即时间序，
     # 用 _want_call_before 钉「先等后 rerun」，_want_call_count 钉住了两轮轮询。
     _begin "--rerun-job waits for the run to finish before rerunning (AC2)"
     _resp runlist 001 <<'EOF'
