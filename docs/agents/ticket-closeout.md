@@ -412,7 +412,7 @@ AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，�
   栈在同一 shell / IPC 命名空间**（脚本自带该前置检查）。
 - **布局 / 响应式的本地验收走 gate 壳**（#864）：`./scripts/gate.sh smoke-ui` —— 前置缺项
   （node ≥ 22 / Chromium / 栈 / 凭据）时打 `gate: SKIPPED` + 退出码 0 并列出缺哪项，`DZ_SMOKE_UI_STRICT=1`
-  改为失败；不进 CI / preflight / 放行矩阵。规则本体见 [development-checklist](../development-checklist.md) 的 A10。**`gate: SKIPPED` ≠ 已检查**：它只说明前置缺项、什么都没验，报告写清缺项与后续票；未显式指定 `--chrome`/`CHROME_PATH` 时先探 Playwright 缓存 Chromium、再探系统安装位置，隔离验证栈的 `--chrome` recipe 见上一节「隔离验证栈 recipe」。
+  改为失败；不进 CI / preflight / 放行矩阵。规则本体见 [development-checklist](../development-checklist.md) 的 A10。**`gate: SKIPPED` ≠ 已检查**：它只说明前置缺项、什么都没验，报告写清缺项与后续票；未显式指定 `--chrome`/`CHROME_PATH` 时先探 Playwright 缓存 Chromium、再探系统安装位置，隔离验证栈的 `--chrome` recipe 见上一节「隔离验证栈 recipe」。**DSH 沙箱（`$HOME` 不可写）**：Chrome 的 crashpad handler 启动时要求可写 `HOME`，否则会以 `chrome_crashpad_handler: --database is required` 立即失败、CDP 端点永不监听；`viewport-smoke.mjs` 已自行处理——按 pid 在 `os.tmpdir()` 下建临时目录树作为可写 `HOME`/`TMPDIR`（与 profile 同生命周期回收）、显式传 `--disable-crash-reporter`/`--disable-breakpad`，并捕获 Chrome stderr 在启动超时/早退时带出首行与最近若干行，**无需手工设置 `HOME=`/`TMPDIR=`**（旧版手工重定向仅作背景）。
 - **改前先 `read`（纪律，不是机制）**：本宿主没有写守卫，不读直接改会静默成功——机制现状与代价只在 [AGENTS.md](../../AGENTS.md) 开头那一段维护，**本文不抄第二份**（将来守卫开关状态变化时只改那一处）。这里只留收尾侧的两条动作：**批量重写（python/sed）之后必须重读再改**；失配时**重新读取再改**，不要反复重试同一改动。
 - **全量 ctest rc=8 的两种形态要分开看（#516）**：`Subprocess aborted` 既可能是**真失败**（断言失败），也可能是**退出期 abort**——用例 gtest 输出已是 `[ OK ]` / `[ PASSED ]`，进程却在退出阶段 `terminate called after throwing ... std::bad_alloc` 之类崩掉。二者同为 rc=8，处置完全不同：前者要修代码，后者是退出期 UB（曾经的一次实例是 `test_temp_dir.h` 的 `atexit` 回调跑在静态 vector 析构之后）。判据命令（看用例是否已 PASSED 再看退出期输出）：
   ```bash

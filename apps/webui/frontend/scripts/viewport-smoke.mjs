@@ -33,7 +33,7 @@
 //   - 需要**已登录**的会话：脚本不处理「默认口令强制改密」，请用改了密的 dev home 起栈
 
 import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -147,12 +147,13 @@ function parseArgs(argv) {
 
 /**
  * 已启动的 Chrome 句柄。`fail()` 会直接 process.exit(2)，绕过 main 的 finally ——
- * 而 profile 目录里存着本次写入的 jwt_token（localStorage），必须在这里也能回收。
- * 所以把「回收」做成模块级的一次性动作，由 fail() / finally / 退出路径共同调用。
+ * 而 profile 目录里存着本次写入的 jwt_token（localStorage），临时目录树（profile / HOME /
+ * TMPDIR）也必须回收。所以把「回收」做成模块级的一次性动作，由 fail() / finally / 退出
+ * 路径共同调用。
  */
-const chromeState = { proc: null, profileDir: null, cleaned: false }
+const chromeState = { proc: null, tempRoot: null, cleaned: false }
 
-/** 关闭 Chrome 并删除它的 profile 目录（幂等） */
+/** 关闭 Chrome 并递归删除它的临时目录树（profile + HOME + TMPDIR；幂等） */
 function cleanupChrome() {
   if (chromeState.cleaned) return
   chromeState.cleaned = true
@@ -163,9 +164,9 @@ function cleanupChrome() {
       /* 已退出 */
     }
   }
-  if (chromeState.profileDir) {
+  if (chromeState.tempRoot) {
     try {
-      rmSync(chromeState.profileDir, { recursive: true, force: true })
+      rmSync(chromeState.tempRoot, { recursive: true, force: true })
     } catch {
       /* 删不掉也不该让脚本崩：调用方可能正要报错退出 */
     }
@@ -337,40 +338,170 @@ async function getJson(url, init) {
   return res.json()
 }
 
-/** 启动 headless Chrome，返回 { proc, endpoint, userDataDir }（profile 必须在退出时删掉） */
+/**
+ * Chrome stderr 采集（环形缓冲）：保留 Chrome 自身错误首行 + 最近若干行。
+ * 子进程 stderr 分块到达，一行可能跨 chunk / 跨 chunk 拼接，所以先攒在 pendingLine 里，
+ * 遇换行才成行；超长行截断到 maxLineChars，避免单个巨型 chunk 撑爆内存。
+ */
+function createStderrTail({ tailLines = 8, maxLineChars = 300 } = {}) {
+  let firstLine = null
+  let lineCount = 0
+  let pendingLine = ''
+  let pendingTruncated = false
+  const recent = [] // 最近 tailLines 行；超出容量就 shift 掉最旧一行（环形缓冲）
+
+  const recordLine = (raw) => {
+    const line = raw.replace(/\r+$/, '')
+    if (!line.trim()) return
+    lineCount += 1
+    if (firstLine === null) firstLine = line
+    recent.push({ seq: lineCount, text: line })
+    if (recent.length > tailLines) recent.shift()
+  }
+  const appendPiece = (piece) => {
+    if (!piece || pendingTruncated) return
+    pendingLine += piece
+    if (pendingLine.length > maxLineChars) {
+      pendingLine = pendingLine.slice(0, maxLineChars)
+      pendingTruncated = true
+    }
+  }
+  const flushPending = () => {
+    const line = pendingTruncated ? `${pendingLine}…` : pendingLine
+    pendingLine = ''
+    pendingTruncated = false
+    recordLine(line)
+  }
+  const feed = (chunk) => {
+    const text = typeof chunk === 'string' ? chunk : String(chunk)
+    let start = 0
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '\n') {
+        appendPiece(text.slice(start, i))
+        flushPending()
+        start = i + 1
+      }
+    }
+    if (start < text.length) appendPiece(text.slice(start))
+  }
+  const flush = () => {
+    if (pendingLine.length > 0 || pendingTruncated) flushPending()
+  }
+  /** 格式化成错误消息里的诊断段（缩进两空格）；无 stderr 时给等价说明 */
+  const format = () => {
+    flush()
+    if (firstLine === null) {
+      return '  Chrome stderr 无输出（未捕获到任何错误信息，无法从 stderr 判断失败原因）'
+    }
+    const lines = recent.map((entry) => entry.text)
+    const parts = []
+    if (!recent.some((entry) => entry.seq === 1)) parts.push(`  Chrome stderr 首行：${firstLine}`)
+    parts.push(`  Chrome stderr 最近 ${lines.length} 行（共捕获 ${lineCount} 行）：`)
+    for (const line of lines) parts.push(`    ${line}`)
+    return parts.join('\n')
+  }
+  return { feed, format }
+}
+
+/** 启动 headless Chrome，返回 { proc, endpoint, userDataDir }（临时目录树必须在退出时删掉） */
 async function launchChrome(chromePath, port) {
-  const userDataDir = join(tmpdir(), `dz-viewport-smoke-${process.pid}`)
-  const proc = spawn(
-    chromePath,
-    [
-      '--headless=new',
-      `--remote-debugging-port=${port}`,
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--hide-scrollbars',
-      '--no-first-run',
-      '--no-default-browser-check',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    { stdio: 'ignore', detached: false },
-  )
+  // DSH 沙箱（workspace-write）里 $HOME 不可写：Chrome 的 crashpad handler 启动时要求可写
+  // 数据库目录，默认 HOME 下会以 `chrome_crashpad_handler: --database is required` 立即退出，
+  // CDP 端点永不监听。这里按 pid 在 os.tmpdir() 下建一棵临时目录树，profile / HOME / TMPDIR
+  // 都放进去，与 profile 同生命周期，由 cleanupChrome() 一次递归回收（profile 里存着
+  // jwt_token，任何早退路径都不能泄漏）。同时显式关掉 crash reporter / breakpad。
+  const tempRoot = join(tmpdir(), `dz-viewport-smoke-${process.pid}`)
+  const profileDir = join(tempRoot, 'profile')
+  const homeDir = join(tempRoot, 'home')
+  const tmpDir = join(tempRoot, 'tmp')
+  chromeState.tempRoot = tempRoot
+  try {
+    rmSync(tempRoot, { recursive: true, force: true })
+    mkdirSync(profileDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(tmpDir, { recursive: true })
+  } catch (err) {
+    fail(`无法创建 Chrome 临时目录 ${tempRoot}：${err.message}`)
+  }
+
+  const stderrTail = createStderrTail()
+  let proc
+  try {
+    proc = spawn(
+      chromePath,
+      [
+        '--headless=new',
+        `--remote-debugging-port=${port}`,
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--disable-crash-reporter',
+        '--disable-breakpad',
+        '--hide-scrollbars',
+        '--no-first-run',
+        '--no-default-browser-check',
+        `--user-data-dir=${profileDir}`,
+        'about:blank',
+      ],
+      {
+        // 只捕获 stderr（启动失败时 Chrome 自己写的错误首行在其中）；stdout 仍丢弃。
+        // HOME / TMPDIR 指向可写临时目录，其余环境原样继承（PATH 等）。
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: { ...process.env, HOME: homeDir, TMPDIR: tmpDir },
+        detached: false,
+      },
+    )
+  } catch (err) {
+    fail(`无法启动 Chrome（${chromePath}）：${err.message}`)
+  }
+  chromeState.proc = proc
+  proc.stderr.setEncoding('utf8')
+  proc.stderr.on('data', (chunk) => stderrTail.feed(chunk))
+  proc.stderr.on('error', () => {
+    /* 读 stderr 失败不影响启动探测；真因仍在退出诊断里 */
+  })
+
+  // 早退 / spawn error 立即失败，不等 20s 超时。'close' 在 stderr 流排空后触发（能带出
+  // crashpad 首行）；若 'exit' 先到且孙进程还持有 stderr，最多再等 250ms 就报错。
+  let earlyExit = null
+  const earlyExitPromise = new Promise((resolve) => {
+    let settled = false
+    const settle = (info) => {
+      if (settled) return
+      settled = true
+      earlyExit = info
+      resolve(info)
+    }
+    proc.on('error', (err) => settle({ error: err }))
+    proc.on('close', (code, signal) => settle({ code, signal }))
+    proc.on('exit', (code, signal) => {
+      const timer = setTimeout(() => settle({ code, signal }), 250)
+      timer.unref?.()
+    })
+  })
+
   const endpoint = `http://127.0.0.1:${port}`
   const deadline = Date.now() + 20000
   while (Date.now() < deadline) {
+    if (earlyExit) break
     try {
       await getJson(`${endpoint}/json/version`)
-      chromeState.proc = proc
-      chromeState.profileDir = userDataDir
-      return { proc, endpoint, userDataDir }
+      return { proc, endpoint, userDataDir: profileDir }
     } catch {
-      await sleep(250)
+      await Promise.race([sleep(250), earlyExitPromise])
     }
   }
-  chromeState.proc = proc
-  chromeState.profileDir = userDataDir
-  fail(`Chrome 启动超时（20s），端点 ${endpoint} 不可达`)
+  if (!earlyExit && (proc.exitCode !== null || proc.signalCode !== null)) {
+    await Promise.race([earlyExitPromise, sleep(300)])
+  }
+  if (earlyExit?.error) {
+    fail(`Chrome 启动失败（spawn error）：${earlyExit.error.message}\n${stderrTail.format()}`)
+  }
+  if (earlyExit) {
+    const how = earlyExit.signal ? `signal ${earlyExit.signal}` : `退出码 ${earlyExit.code}`
+    fail(`Chrome 启动失败（进程提前退出，${how}），端点 ${endpoint} 不可达\n${stderrTail.format()}`)
+  }
+  fail(`Chrome 启动超时（20s），端点 ${endpoint} 不可达\n${stderrTail.format()}`)
 }
 
 /** 打开一个 CDP 会话，返回 { send, on, close } */
