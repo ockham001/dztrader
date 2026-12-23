@@ -13,6 +13,7 @@
 #include <sqlite3.h>
 #include "config.h"
 #include "system_info.h"
+#include "spa_fallback.h"
 #include "auth_controller.h"
 #include "ws_controller.h"
 #include "ws_strategy_output.h"
@@ -845,33 +846,11 @@ int main(int argc, char* argv[]) {
         SPDLOG_INFO("frontend dist not found | mode=api-only");
     }
 
-    // SPA fallback：未匹配的 GET 请求回退到 index.html（让 Vue Router 接管客户端路由）
-    // 必须在所有 API 路由注册之后注册
-    drogon::app().registerHandler(
-        "/{path}",
-        [frontend_dist](const drogon::HttpRequestPtr&,
-                        std::function<void(const drogon::HttpResponsePtr&)>&& callback,  // NOLINT
-                        const std::string& path) {
-            // 不要拦截 API 或 WebSocket 路由
-            if (path.starts_with("api/")) {
-                auto resp = drogon::HttpResponse::newHttpResponse();
-                resp->setStatusCode(drogon::k404NotFound);
-                resp->setBody(R"({"error":"not found"})");
-                resp->setContentTypeString("application/json");
-                callback(resp);
-                return;
-            }
-            auto index = frontend_dist / "index.html";
-            if (fs::exists(index)) {
-                callback(drogon::HttpResponse::newFileResponse(index.string()));
-            } else {
-                auto resp = drogon::HttpResponse::newHttpResponse();
-                resp->setStatusCode(drogon::k404NotFound);
-                resp->setBody("frontend not built");
-                callback(resp);
-            }
-        },
-        {drogon::Get});
+    // SPA fallback：仅在控制器路由与静态文件路由都未命中时由 drogon 调用，
+    // 任意段数的前端路由回退 index.html（#1106：drogon 的 /{path} 参数模式只匹配单段）。
+    // 已有静态文件仍由静态文件路由直接服务，API / 带扩展名资源 / 非 GET 由 fallback 返回 404。
+    // 控制器路由始终先于静态文件路由匹配，因此这里放在前端静态配置之后即可。
+    drogon::app().setDefaultHandler(dztrader::webui::make_spa_fallback_handler(frontend_dist));
 
     SPDLOG_INFO("webui starting | listen={}:{} shm_dir={}", cfg.server_listen, cfg.server_port,
                 shm_dir.string());
