@@ -16,8 +16,16 @@
 # artifact 扫描降噪（#939，run 49829904236 实测）：扫描前跳过 0 字节文件与 *.stamp（ctest
 # 的 LastTestRun 标记；该 run 的 artifact 有 1,395 / 1,610 个，逐个扫会各打一行 "no known
 # error pattern" 标题，单次输出 3,312 行 / 380 KB），只对日志类文件（LastTest.log / *.log /
-# *.txt）做「无模式命中」尾部输出，其余非日志文件只记计数。LastTest.log 优先扫描，
-# failed-tests 段仍最先输出。
+# *.txt）做「无模式命中」尾部输出，其余非日志文件只记计数。
+#
+# artifact 扫描顺序与失败段置顶（#1094，run 51193299196 实测）：按 `LastTest.log` →
+# `LastTestsFailed.log` → 其余文件扫描，failed-tests 段先输出；无证据日志的「no known
+# error pattern; last 60 lines」尾部排队到该 artifact 全部文件扫完后再统一打印，避免
+# 元数据尾部/通过日志尾部淹没失败名。失败用例抽取识别 `LastTestsFailed.log` 的
+# `<num>:<TestName>` 形态（ctest 写出的失败用例清单，一行一个，含 `259:...` 真实名）。
+# `CTestCostData.txt` 是 ctest 耗时元数据（*.txt 命中日志白名单），不再打印无模式尾部
+# （仍照常扫描、仍计入 scanned 计数；命中 ERROR_PATTERN 照常报）。#939 的 .stamp /
+# 0 字节 / 非日志跳过逻辑不变；job 日志 / --job 路径的即时尾部行为不变。
 #
 # 为什么（#618 复盘 / run 47146065653）：该 run 的 Windows `last-test-log-webui` /
 # `last-test-log-ctp-master` artifact 只有 **206 B**（170 B 的空壳 LastTest.log —— 它被
@@ -97,6 +105,10 @@ FALLBACK_JOB_LINES=()
 SCAN_MATCHES=0
 SCAN_FAILED=0
 WORK=""
+# #1094：artifact 扫描期间把无证据日志的「no known error pattern; last 60 lines」尾部
+# 排队（DEFER_TAILS=1），等该 artifact 全部文件扫完后再统一打印；job 日志保持即时。
+DEFER_TAILS=0
+DEFERRED_TAILS=()
 
 usage() {
     sed -n '2,/^$/p' "$0"
@@ -172,11 +184,16 @@ note() {
     printf '%s\n' "$*" >&2
 }
 
-# 抽 ctest/gtest 的失败用例名：ctest 汇总段（`The following tests FAILED:` 后的
-# `  196 - Foo.Bar (Failed) fast`）与 gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）。
+# 抽 ctest/gtest 的失败用例名，三种形态：
+#   - ctest 汇总段（`The following tests FAILED:` 后的 `  196 - Foo.Bar (Failed) fast`）；
+#   - gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）；
+#   - ctest 写出的 `LastTestsFailed.log` 每行 `<num>:<TestName>`（#1094，run
+#     51193299196 的 `259:TdApiAssemblyTest.Connect...`）：输出去缩进原行并保留
+#     `<num>:`。
 # 两件清洗：条目行首的缩进（job 日志里是 tab）要去掉，否则写进 `label\t条目` 的中间
 # 格式时列会错位；同一个用例在一份 gtest 日志里会出现三次（执行行 / 汇总列表 / ctest
-# 汇总），按用例名去重并丢掉 `[  FAILED  ] 1 test, listed below:` 这类汇总行。
+# 汇总/LastTestsFailed.log），按用例名去重（`<num>:` 形态去掉编号前缀作 key，与另外
+# 两种形态共享去重表）并丢掉 `[  FAILED  ] 1 test, listed below:` 这类汇总行。
 # 定义在 selftest 之前：--selftest 的抽取自测直接调用**本函数**（不是另写一份 awk 副本，
 # 否则抽取逻辑改坏时自测仍绿——#596 审查 W-3 的同型教训）。
 extract_failed_tests() { # <file>
@@ -201,6 +218,13 @@ extract_failed_tests() { # <file>
             sub(/^\[  FAILED  \] /, "", key)
             sub(/ \([0-9]+ ms\)$/, "", key)
             if (!(key in seen)) { seen[key] = 1; print }
+        }
+        /^[[:space:]]*[0-9]+:[^[:space:]]/ {
+            sub(/^[[:space:]]+/, "")
+            key = $0
+            sub(/^[0-9]+:/, "", key)
+            if (!(key in seen)) { seen[key] = 1; print }
+            next
         }
     ' | head -n "$MAX_FAILED_TESTS"
 }
@@ -273,8 +297,10 @@ CASES
     local extracted tmpfile
     tmpfile="$(mktemp)"
     printf '%s\n' \
+        '259:TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi' \
         '2026-12-03T16:14:17.2725466Z The following tests FAILED:' \
         '2026-12-03T16:14:17.2726168Z 	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast' \
+        '2026-12-03T16:14:17.2726300Z 259 - TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi (Failed) fast' \
         '2026-12-03T16:14:17.2737128Z Errors while running CTest' \
         '[  FAILED  ] FooTest.Bar (12 ms)' \
         '[  FAILED  ] 1 test, listed below:' \
@@ -299,6 +325,17 @@ CASES
         printf 'selftest FAIL: failed-test extraction did not dedupe FooTest.Bar\n' >&2
         fails=$((fails + 1))
     fi
+    # #1094：LastTestsFailed.log 的 `<num>:<TestName>` 形态（真实名，run 51193299196）。
+    # 去缩进后输出原行并保留 `<num>:`；上面同一用例也出现在 ctest 汇总段，按用例名去重
+    # （只应出现一次）。
+    if ! printf '%s\n' "$extracted" | grep -qx '259:TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi'; then
+        printf 'selftest FAIL: failed-test extraction missed/renamed the LastTestsFailed.log line\n' >&2
+        fails=$((fails + 1))
+    fi
+    if [ "$(printf '%s\n' "$extracted" | grep -c 'TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi')" -ne 1 ]; then
+        printf 'selftest FAIL: failed-test extraction did not dedupe LastTestsFailed.log against ctest summary\n' >&2
+        fails=$((fails + 1))
+    fi
 
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d pattern/extraction case(s) failed\n' "$fails" >&2
@@ -315,7 +352,10 @@ CASES
 # "no known error pattern" 后 exit 0，agent 只能手拉 14 MB Windows 日志。夹具照着该
 # run 的真实形态构造（含真实失败用例名），用假 gh 复现分支：
 #   正常 artifact 快路径 / 小 artifact 被覆盖后回退 / artifact 缺失回退 / 无证据 inconclusive /
-#   green run / 多失败 job 回退 / --json / --no-artifact / --job / run 未完成。
+#   green run / 多失败 job 回退 / --json / --no-artifact / --job / run 未完成；
+#   artifact 降噪（#939：.stamp 跳过、无模式尾部排在 failed-tests 之后）；
+#   #1086 形态（LastTest.log 只有通过日志 + CTestCostData.txt 累积 + LastTestsFailed.log
+#   一行 `<num>:<TestName>` → failed tests 置顶、无 CTestCostData 尾部、exit 1）。
 # 判据是**退出码 + stdout 关键行 + 是否调用日志端点**（快路径不得拉大日志）。不联网。
 FAKE_GH_BODY='
 {
@@ -560,8 +600,10 @@ EOF
     # ---- 夹具 1b：含大量 0 字节 .stamp 的 artifact（#939，run 49829904236 形态）------
     # last-test-log-ctp-master 解包 1,400 个文件、其中 1,395 个是 0 字节 .stamp；旧版逐个
     # scan_log 各打一行 "no known error pattern" 标题（单次输出 3,312 行 / 380 KB）。夹具造
-    # 30 个 .stamp + 一个非日志文件，断言：.stamp / 非日志文件不产生输出、输出有界、
-    # failed-tests 仍被抽出、仍走 artifact 快路径（不拉 job 日志）。
+    # 30 个 .stamp + 一个非日志文件 + 元数据日志（CTestCostData.txt）与计数日志
+    # （shard-count.txt），断言：.stamp / 非日志文件不产生输出、CTestCostData.txt 不再
+    # 打印无模式尾部（#1094）、非元数据日志的无模式尾部排在 failed-tests 段之后、输出
+    # 有界、failed-tests 仍被抽出、仍走 artifact 快路径（不拉 job 日志）。
     _begin "artifact with empty .stamp files skips them and stays bounded (#939)"
     _f_run_state completed failure
     _f_job 153538228965 "Windows (ctp-master)" failure "C++ Tests (shard)"
@@ -573,22 +615,87 @@ EOF
     done
     printf 'error C9999: non-log artifact files are counted, not scanned\n' \
         >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/notes.json"
-    # 排序在 LastTest.log 之前的元数据日志（*.txt）：仍可打印无模式尾部，但必须排在
-    # failed-tests 段之后（LastTest.log 优先扫描）。
+    # CTestCostData.txt 是 ctest 耗时元数据（#1094）：仍扫描/计数，但不再打印无模式
+    # 尾部；非元数据日志 shard-count.txt 的尾部（排队）必须排在 failed-tests 段之后。
     printf 'cost data line\n' >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/CTestCostData.txt"
+    printf 'shard count: 1498\n' >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/shard-count.txt"
     _f_run 47146065653
     _want_rc 1
     _want_out "--- failed tests (artifact last-test-log-ctp-master/LastTest.log) ---"
     _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
     _want_out_before "--- failed tests (artifact last-test-log-ctp-master/LastTest.log) ---" \
-        "--- artifact last-test-log-ctp-master/CTestCostData.txt: no known error pattern; last 60 lines ---"
+        "--- artifact last-test-log-ctp-master/shard-count.txt: no known error pattern; last 60 lines ---"
+    _want_no_out "artifact last-test-log-ctp-master/CTestCostData.txt: no known error pattern"
     _want_no_out ".stamp"
     _want_no_out "notes.json"
     _want_no_out "error C9999"
-    # 新实现 stdout 约 21 行；旧实现 30 个 .stamp 各 1 行标题即 >50 行，故 ≤30 有判别力。
+    # #1094：CTestCostData.txt 不再打尾部、30 个 .stamp 由 #939 跳过，新实现 stdout 约
+    # 10 行；旧版 30 个 .stamp 各 1 行标题即 >30 行、或 CTestCostData 60 行尾部，故 ≤30
+    # 仍拦得住 #939/#1094 回退。
     _want_max_lines 30
-    _want_err "scanned 2 log file(s), skipped 31 empty/.stamp/non-log file(s)"
+    _want_err "scanned 3 log file(s), skipped 31 empty/.stamp/non-log file(s)"
     _want_no_call "actions/jobs/153538228965/logs"
+    _end
+
+    # ---- 夹具 1c：#1086 形态（run 51193299196）-------------------------------------
+    # Linux ctp-master 分片：apps/ctp 失败、apps/dp 通过覆盖根 LastTest.log（只有通过
+    # 日志），失败用例名只在 LastTestsFailed.log（`259:TdApiAssemblyTest.Connect...`）；
+    # CTestCostData.txt 是三目录累积的耗时元数据。断言：artifact 计为失败证据、输出
+    # failed tests 并以 exit 1 收口；不出现 inconclusive / artifact has no known error
+    # pattern；CTestCostData.txt 不打尾部；failed-tests 段先于 LastTest.log 无模式尾部
+    # （队列）；不拉 714 KB job 日志；stdout 有界。
+    _begin "shard artifact with LastTestsFailed.log is failure evidence (#1086)"
+    _f_run_state completed failure
+    _f_job 158118159410 "Linux (ctp-master)" failure "C++ Tests (shard)"
+    _f_artifact linux-last-test-log-ctp-master 44713
+    {
+        printf 'Start testing: Dec 22 23:15 UTC\n'
+        printf '%s\n' '----------------------------------------------------------'
+        for _t in $(seq 1 10); do
+            printf '%d/120 Testing: BatchOptionsTest.Case%d\n' "$_t" "$_t"
+            printf '%d/120 Test: BatchOptionsTest.Case%d\n' "$_t" "$_t"
+            printf 'Command: "/home/runner/work/dztrader/dztrader/build/linux/x86_64/Release/tests/dzdp_gm_batch_options_test"\n'
+            printf 'Directory: /home/runner/work/dztrader/dztrader/build/linux/x86_64/Release/apps/dp\n'
+            printf 'Output:\n'
+            printf '%s\n' '----------------------------------------------------------'
+            printf '[ RUN      ] BatchOptionsTest.Case%d\n' "$_t"
+            printf '[       OK ] BatchOptionsTest.Case%d (0 ms)\n' "$_t"
+        done
+    } >"$FAKE_GH_ARTIFACTS/linux-last-test-log-ctp-master/LastTest.log"
+    for _t in $(seq 1 12); do
+        printf 'BatchOptionsTest.Case%d 1 0.0045385\n' "$_t"
+    done >"$FAKE_GH_ARTIFACTS/linux-last-test-log-ctp-master/CTestCostData.txt"
+    printf '%s\n' '259:TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi' \
+        >"$FAKE_GH_ARTIFACTS/linux-last-test-log-ctp-master/LastTestsFailed.log"
+    _f_run 51193299196
+    _want_rc 1
+    _want_out "--- failed tests (artifact linux-last-test-log-ctp-master/LastTestsFailed.log) ---"
+    _want_out "259:TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi"
+    _want_no_out "inconclusive artifact"
+    _want_no_out "artifact has no known error pattern"
+    _want_no_out "CTestCostData.txt: no known error pattern"
+    _want_out_before "--- failed tests (artifact linux-last-test-log-ctp-master/LastTestsFailed.log) ---" \
+        "--- artifact linux-last-test-log-ctp-master/LastTest.log: no known error pattern; last 60 lines ---"
+    _want_max_lines 80
+    _want_no_call "actions/jobs/158118159410/logs"
+    # --json：failed_tests 非空、verdict=failure_evidence、sources=[artifact]（语义不变）。
+    _f_run 51193299196 --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["verdict"] == "failure_evidence", doc
+assert doc["sources"] == ["artifact"], doc
+assert any(
+    "TdApiAssemblyTest.ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi" in t
+    for t in doc["failed_tests"]
+), json.dumps(doc, ensure_ascii=False)
+PY
+    then
+        _fail "--json output is not the expected JSON: $(head -c 300 "$tmp/jsonerr" | tr '\n' ' ')"
+    fi
     _end
 
     # ---- 夹具 2：被覆盖的小 artifact（206 B）+ 失败 job → 回退日志命中（AC1）---
@@ -952,18 +1059,38 @@ print_failed_tests() { # <file> <label>
     return 0
 }
 
+# 打印「无已知错误模式」的末尾 60 行（保留旧行为：无模式命中时 agent 仍需要一段可读的
+# 尾部去判断「是超时/被取消，还是日志截断」）。
+print_no_pattern_tail() { # <file> <label>
+    sayf -- '--- %s: no known error pattern; last 60 lines ---\n' "$2"
+    strip_showincludes <"$1" 2>/dev/null | norm_stream | tail -n 60 | say_stream
+}
+
 # 打印错误模式命中块（context 行）；没有命中的类别打末尾 60 行（保留旧行为：无模式
 # 命中时 agent 仍需要一段可读的尾部去判断「是超时/被取消，还是日志截断」）。
+# #1094：
+#   - CTestCostData.txt 是 ctest 耗时元数据，不打印无模式尾部（仍照常扫描、仍计入
+#     scanned 计数；命中 ERROR_PATTERN 照常报）。
+#   - artifact 扫描期间（DEFER_TAILS=1）把无模式尾部排队，等该 artifact 全部文件扫完
+#     （所有 failed-tests 段都已输出）后再统一打印；job 日志 / --job 仍是即时尾部。
 print_error_matches() { # <file> <label>
-    local file="$1" label="$2" block count=0 line
+    local file="$1" label="$2" block count=0 line suppress_tail=0
     block="$(strip_showincludes <"$file" 2>/dev/null |
         grep -n -B"$CONTEXT" -A"$CONTEXT" -E "$ERROR_PATTERN" | head -n 120 || true)"
     if [ -n "$block" ]; then
         sayf -- '--- %s matches (context +/-%s) ---\n' "$label" "$CONTEXT"
         say "$block"
     elif [ "$SCAN_FAILED" -eq 0 ]; then
-        sayf -- '--- %s: no known error pattern; last 60 lines ---\n' "$label"
-        strip_showincludes <"$file" 2>/dev/null | norm_stream | tail -n 60 | say_stream
+        case "${file##*/}" in
+            CTestCostData.txt) suppress_tail=1 ;;
+        esac
+        if [ "$suppress_tail" -eq 0 ]; then
+            if [ "$DEFER_TAILS" -eq 1 ]; then
+                DEFERRED_TAILS+=("$file"$'\t'"$label")
+            else
+                print_no_pattern_tail "$file" "$label"
+            fi
+        fi
     fi
     while IFS= read -r line; do
         [ -n "$line" ] || continue
@@ -990,7 +1117,8 @@ scan_log() { # <file> <label>
 }
 
 # artifact 文件是否要按日志扫描（#939）：空文件 / *.stamp（ctest LastTestRun 标记）跳过；
-# 只扫日志类文件（LastTest.log / *.log / *.txt），非日志文件只记计数、不读内容。
+# 只扫日志类文件（LastTest.log / LastTestsFailed.log / *.log / *.txt；LastTestsFailed.log
+# 由 `*.log` 覆盖），非日志文件只记计数、不读内容（#1094 保留该口径）。
 is_artifact_log_file() { # <file>
     case "${1##*/}" in
         LastTest.log|*.log|*.txt) ;;
@@ -1007,6 +1135,7 @@ is_artifact_log_file() { # <file>
 # `(^|-)前缀(-|$)`，把两种前缀都收进来（否则又退化成拉 14 MB 日志）。
 analyze_artifacts() {
     local meta names name bytes dir art_files art_scanned art_skipped art_matches art_failed f
+    local tail_entry tail_file tail_label
     meta="$("$GH_BIN" api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" \
         --jq '.artifacts[] | select(.expired == false) | "\(.name)\t\(.size_in_bytes)"' 2>/dev/null)" || {
         ARTIFACT_REASON="cannot list artifacts"
@@ -1046,6 +1175,8 @@ analyze_artifacts() {
         art_skipped=0
         art_matches=0
         art_failed=0
+        DEFER_TAILS=1
+        DEFERRED_TAILS=()
         while IFS= read -r f; do
             art_files=$((art_files + 1))
             # #939：0 字节文件与 *.stamp 在扫描前跳过（不再各打一行 "no known error pattern"
@@ -1059,11 +1190,25 @@ analyze_artifacts() {
             art_matches=$((art_matches + SCAN_MATCHES))
             art_failed=$((art_failed + SCAN_FAILED))
         done < <(
-            # #939：LastTest.log 优先扫描——failed-tests 段是 agent 第一落点，不能排到
-            # 元数据日志（CTestCostData.txt / shard-count.txt）的无模式尾部之后。
+            # #1094：扫描顺序 LastTest.log → LastTestsFailed.log → 其余文件。failed-tests
+            # 段是 agent 第一落点：失败目录的 LastTest.log（含断言输出）最先，
+            # LastTestsFailed.log（ctest 写出的失败用例名清单）紧随其后，最后才是其余
+            # 日志（含 CTestCostData.txt / shard-count.txt 等元数据/计数文件）。#939 的
+            # LastTest.log 优先规则保留并扩展为三段。
             find "$dir" -type f -name 'LastTest.log' | sort
-            find "$dir" -type f ! -name 'LastTest.log' | sort
+            find "$dir" -type f -name 'LastTestsFailed.log' | sort
+            find "$dir" -type f ! -name 'LastTest.log' ! -name 'LastTestsFailed.log' | sort
         )
+        DEFER_TAILS=0
+        # #1094：本 artifact 的无证据日志尾部在这里统一打印——所有 failed-tests 段已
+        # 输出完毕（延迟只影响打印时机，不改变 SCAN_MATCHES / SCAN_FAILED 的 per-file
+        # 重置与计数，也不影响 --json 的 failed_tests/matches）。
+        for tail_entry in "${DEFERRED_TAILS[@]:-}"; do
+            [ -n "$tail_entry" ] || continue
+            IFS=$'\t' read -r tail_file tail_label <<<"$tail_entry"
+            print_no_pattern_tail "$tail_file" "$tail_label"
+        done
+        DEFERRED_TAILS=()
         ARTIFACT_MATCHES=$((ARTIFACT_MATCHES + art_matches))
         ARTIFACT_FAILED=$((ARTIFACT_FAILED + art_failed))
         printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" "$art_files" "$art_matches" >>"$WORK/artifacts.tsv"
