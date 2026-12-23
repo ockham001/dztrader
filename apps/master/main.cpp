@@ -311,7 +311,8 @@ int main(int argc, char* argv[]) {
     supervisor.start_all();
 
     // 启动完成后推送完整快照 (与 mdctp 的 report_full_snapshot 对称):
-    // master 自己的 config + 所有子进程的 ProcessStatus (含刚拉起的 Starting 状态)
+    // master 自己的 config + 逻辑持仓全量 (DZ_FRAME_RTN_LOGICAL_POSITIONS)
+    // + 所有子进程的 ProcessStatus (含刚拉起的 Starting 状态)
     shm_mgr->report_full_snapshot();
 
     // 10. 注册信号处理（SIGINT, SIGTERM）

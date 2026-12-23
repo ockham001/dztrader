@@ -465,7 +465,7 @@ _避免_：倍数、权重、资金占比
 _避免_：真实持仓、虚拟持仓、账户持仓
 
 **策略逻辑持仓镜像**：
-master 维护的内存镜像，键 `(strategy_id, account_id, instrument_id) → net_volume`，不持久化、不周期心跳。来源为策略发出的原始 `DZ_FRAME_SET_LOGICAL_POSITION`（含空 `account_id` / 空 `instrument_id` 的通配清零）与策略进程非 Running / 被移除时的按策略清空；master 不重播增量，在 `DZ_FRAME_QUERY_FULL_SNAPSHOT` 响应与 master 启动时经 DZ_FRAME_RTN_LOGICAL_POSITIONS 全量回帧。dzweb 直接消费原始增量帧，并以启动全量同步屏障维护自己的镜像。**策略启动后必须自行向平台全量上报每个合约的逻辑持仓（含无持仓合约的清零），这是策略开发者的义务**；master 重启连带重启策略与 dzweb，重启后以策略新上报为准。
+master 维护的内存镜像，键 `(strategy_id, account_id, instrument_id) → net_volume`，不持久化、不周期心跳。来源为策略发出的原始 `DZ_FRAME_SET_LOGICAL_POSITION`（含空 `account_id` / 空 `instrument_id` 的通配清零）与策略进程非 Running / 被移除时的按策略清空；master 不重播增量，在 `DZ_FRAME_QUERY_FULL_SNAPSHOT` 响应与 master 启动时经 `DZ_FRAME_RTN_LOGICAL_POSITIONS` 全量回帧。dzweb 直接消费原始增量帧，并以启动全量同步屏障维护自己的镜像。**策略启动后必须自行向平台全量上报每个合约的逻辑持仓（含无持仓合约的清零），这是策略开发者的义务**；master 重启连带重启策略与 dzweb，重启后以策略新上报为准。
 _避免_：持仓缓存、策略持仓落库
 
 **账户逻辑持仓（L_i）**：

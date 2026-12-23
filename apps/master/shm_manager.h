@@ -13,6 +13,7 @@
 #include "process_config.h"
 
 #include <dztrader/platform/log_config.h>
+#include <dztrader/platform/logical_position.h>
 #include <dztrader/platform/notify_ui.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/shm_config.h>
@@ -218,8 +219,19 @@ public:
     /// 推送当前策略控制台保留配置 (RTN_STRATEGY_CONSOLE_CONFIG, 无 instance_id)
     void report_strategy_console_config();
 
+    /// 推送全量策略逻辑持仓镜像 (DZ_FRAME_RTN_LOGICAL_POSITIONS, 无 instance_id, JSON ext 帧,
+    /// 契约 strategy「策略逻辑持仓镜像与同步」): 仅非零条目, 按 (strategy_id, account_id,
+    /// instrument_id) 升序, 空镜像 {"positions":[]}。启动初始化与 QUERY_FULL_SNAPSHOT 响应
+    /// 经 report_full_snapshot() 调用; 不随 SET_LOGICAL_POSITION 增量逐条写出 (master 不重播)。
+    void report_logical_positions();
+
+    /// 清除指定策略的全部逻辑持仓镜像条目 (契约 strategy「策略逻辑持仓镜像与同步」:
+    /// 策略进程停止/崩溃/移除时清除该策略全部条目)。由 ProcessSupervisor 在子进程退出与
+    /// 未运行移除兜底路径调用; 无条目时为 no-op。
+    void clear_logical_positions(std::string_view strategy_id);
+
     /// 上报完整快照: 推送 master 自己的配置 (RTN_LOG_CONFIG + RTN_EVENT_SHM_CONFIG
-    /// + RTN_STRATEGY_CONSOLE_CONFIG)
+    /// + RTN_STRATEGY_CONSOLE_CONFIG + RTN_LOGICAL_POSITIONS)
     /// + 遍历 supervisor_ 推送所有子进程的 ProcessStatus。
     /// 由 main.cpp 启动时和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发。
     /// 与 mdctp 的 report_full_snapshot() 形成命名一致性。
@@ -340,10 +352,18 @@ private:
     // ===== 账户状态镜像 (契约 account-status: master 兜底职责) =====
     void handle_account_status(const std::byte* frame);
     void handle_query_account_status(const std::byte* frame);
+    /// DZ_FRAME_SET_LOGICAL_POSITION 处理 (basic 帧, 无 instance_id, 第一层):
+    /// 校验长度与 strategy_id, 按共享纯逻辑更新策略逻辑持仓镜像; 不写任何重播增量帧
+    /// (契约 strategy「策略逻辑持仓镜像与同步」)。
+    void handle_logical_position_frame(const std::byte* frame);
     /// DZ_FRAME_ACCOUNT_STATUS payload -> 独立缓冲 (帧指针在下一次 next_frame 后失效, 不外借)
     /// td 网关名 -> 该网关管理的账户集 (DZ_FRAME_ACCOUNT_STATUS 非空 gateway_name 帧喂入;
     /// gateway_name="" = 平台生成帧 (查询兜底/退出代推), 整帧不入镜像)
     std::unordered_map<std::string, std::set<std::string>> td_account_mirror_;
+
+    /// master 策略逻辑持仓镜像 (唯一权威, 供 DZ_FRAME_RTN_LOGICAL_POSITIONS 全量回帧;
+    /// 不持久化、无心跳; 策略进程停止/崩溃/移除时按策略清除全部条目)
+    platform::LogicalPositionStore logical_positions_;
 
     // ===== 配置状态 (声明在最前, 构造函数初始化列表先执行) =====
     /// 全局 meta 文件大小 (所有通道共用,启动后不变)
