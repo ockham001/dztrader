@@ -922,4 +922,41 @@ describe('useTableColumnState 响应式列集合（#1122）', () => {
     ])
     scope.stop()
   })
+
+  it('可用列集合变化不算「用户已改列」：之后远端到达仍可 hydrate', async () => {
+    const writeSpy = vi.fn()
+    let remote: ((raw: unknown) => void) | null = null
+    const adapter: TableColumnStateAdapter = {
+      read: () => null,
+      write: writeSpy,
+      watch: (_pageId, callback) => {
+        remote = callback
+        return () => { remote = null }
+      },
+    }
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const scope = effectScope()
+    const controller = scope.run(() => useTableColumnState({
+      pageId: PAGE, columns, adapter, isNarrow: () => false,
+    }))!
+
+    columns.value = [...COLUMNS, ACTION_COLUMN]
+    await nextTick()
+    expect(controller.state.value.order).toEqual([
+      'date', 'time', 'account', 'accountId', 'price', 'action',
+    ])
+    expect(writeSpy).not.toHaveBeenCalled()
+
+    remote!({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: ['price', 'date', 'time', 'account', 'accountId', 'action'],
+      visible: ['price', 'action'],
+      widths: {},
+    })
+    expect(controller.state.value.order).toEqual([
+      'price', 'date', 'time', 'account', 'accountId', 'action',
+    ])
+    expect(controller.visibleKeys.value).toEqual(['price', 'action'])
+    scope.stop()
+  })
 })

@@ -351,6 +351,13 @@
   .dashboard-panel--orders .dashboard-panel__op-col {
     display: table-cell;
   }
+  /* #1122：委托表把「操作」列排到首位且触摸主指针下它实际显示为首列时，由操作列承担首列
+     吸附；紧随其后的备选冻结列（DashboardView 同时标了 frozen）解除吸附，避免两列叠在 left:0 */
+  .dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen,
+  .dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen {
+    position: static;
+    z-index: auto;
+  }
 }
 
 /* 委托行可聚焦（键盘 Enter 撤单，与「交易数据」页委托 tab 同一语义）：

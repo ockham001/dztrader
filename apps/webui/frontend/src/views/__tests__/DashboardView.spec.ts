@@ -762,6 +762,44 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
+    it('操作列排到首位：实际渲染首列（下一列）仍冻结；下移回第二位后只有首列冻结', async () => {
+      const w = await mountWithRows()
+      const row = w.get('[data-test="dashboard-order-row"]')
+      await openSettings(w, 'orders')
+      for (let i = 0; i < ORDERS_KEYS.length; i += 1) {
+        await bodyDom().get('[data-test="td-column-up-action"]').trigger('click')
+      }
+      await nextTick()
+      const actionFirst = ['action', ...ORDERS_KEYS]
+      expect(headKeys(w, 'orders')).toEqual(actionFirst)
+      expect(rowCellKeys(row, 'orders')).toEqual(actionFirst)
+      // 操作列本身（粗指针下才是实际首列）与紧随其后的备选列同时标冻结；CSS 在 coarse 下
+      // 解除下一列的吸附（dashboardScope.spec 断言），fine pointer 下操作列隐藏、下一列吸左。
+      expect(w.get('[data-test="dashboard-orders-head-action"]').classes())
+        .toEqual(expect.arrayContaining(['dashboard-panel__op-col', 'frozen', 'frozen-last']))
+      expect(cell(row, 'orders', 'action').classes())
+        .toEqual(expect.arrayContaining(['dashboard-panel__op-col', 'frozen', 'frozen-last']))
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(cell(row, 'orders', 'contract').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      for (const key of ORDERS_KEYS.slice(1)) {
+        expect(w.get(`[data-test="dashboard-orders-head-${key}"]`).classes()).not.toContain('frozen')
+        expect(cell(row, 'orders', key).classes()).not.toContain('frozen')
+      }
+
+      // 操作列下移到第二位：冻结回到唯一首列 contract，操作列不再冻结
+      await bodyDom().get('[data-test="td-column-down-action"]').trigger('click')
+      await nextTick()
+      expect(headKeys(w, 'orders')).toEqual(['contract', 'action', ...ORDERS_KEYS.slice(1)])
+      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(w.get('[data-test="dashboard-orders-head-action"]').classes()).not.toContain('frozen')
+      expect(cell(row, 'orders', 'action').classes()).not.toContain('frozen')
+      await closeSettings()
+      w.unmount()
+    })
+
     it('顺序与显隐持久化：重挂载后两表各自保持（dashboard:orders / dashboard:funds 分条）', async () => {
       const w = await mountWithRows()
       await openSettings(w, 'orders')
@@ -993,17 +1031,42 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('无登录用户：不发偏好 GET/PUT，写无后缀键；两表分条互不干扰且不碰 trading-data:*', async () => {
-      // 预置交易数据页四表之一的偏好条目：仪表盘挂载 / 操作不得改写它
-      const tradingState = {
-        version: TABLE_COLUMN_STATE_VERSION,
-        order: ['date', 'time'],
-        visible: ['date'],
-        widths: { date: 240 },
+    it('无登录用户：不发偏好 GET/PUT，写无后缀键；两表分条互不干扰且不碰 trading-data:*（五表）', async () => {
+      // 预置交易数据页五表（委托 / 成交 / 持仓 / 资金 / 转账流水）的偏好条目：
+      // 仪表盘挂载 / 操作不得改写它们，也不得在任何一条里混入 dashboard:* 状态
+      const tradingEntries: Record<string, Record<string, unknown>> = {
+        'trading-data:orders': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['date', 'time'],
+          visible: ['date'],
+          widths: { date: 240 },
+        },
+        'trading-data:trades': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['date', 'time'],
+          visible: ['date', 'time'],
+          widths: { time: 120 },
+        },
+        'trading-data:positions': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['account', 'instrument'],
+          visible: ['account', 'instrument'],
+          widths: {},
+        },
+        'trading-data:funds': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['date', 'account'],
+          visible: ['account'],
+          widths: { account: 160 },
+        },
+        'trading-data:transfers': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['time', 'amount'],
+          visible: ['time'],
+          widths: {},
+        },
       }
-      localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
-        'trading-data:orders': tradingState,
-      }))
+      localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify(tradingEntries))
       const w = await mountWithRows()
       await flushPromises()
       expect(userPreferencesApi.get).not.toHaveBeenCalled()
@@ -1033,16 +1096,20 @@ describe('DashboardView', () => {
 
       const map = stateMap()
       // 两表各写各的条：funds 操作不影响已落盘的 orders 条，反之亦然
-      expect(map['trading-data:orders']).toEqual(tradingState)
+      for (const [pageId, expected] of Object.entries(tradingEntries)) {
+        expect(map[pageId], `仪表盘操作改写了 ${pageId}`).toEqual(expected)
+      }
       expect(map['dashboard:orders']).toEqual(ordersEntry)
       expect(map['dashboard:funds']).toMatchObject({
         version: TABLE_COLUMN_STATE_VERSION,
         order: ['status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow'],
       })
       expect(map['dashboard:funds']!.visible).not.toContain('margin')
-      // 整份键里只有两表各自的条 + 预置的 trading-data 条（既不新增也不改写交易数据页偏好）
+      // 整份键里只有两表各自的条 + 预置的五条 trading-data 条（既不新增也不改写交易数据页偏好）
       expect(Object.keys(map).sort()).toEqual([
-        'dashboard:funds', 'dashboard:orders', 'trading-data:orders',
+        'dashboard:funds', 'dashboard:orders',
+        'trading-data:funds', 'trading-data:orders', 'trading-data:positions',
+        'trading-data:trades', 'trading-data:transfers',
       ])
       // 无登录用户：不写按用户命名空间的键（无后缀键 = 唯一存储）
       expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()

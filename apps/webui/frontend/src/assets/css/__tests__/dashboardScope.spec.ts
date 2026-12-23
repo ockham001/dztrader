@@ -486,6 +486,26 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     expect(unscopedComponentSelectors(root)).toEqual([])
     expect(importantDeclarations(root)).toEqual([])
   })
+
+  it('操作列排首位 + 触摸主指针：仅 pointer: coarse 内解除备选冻结列吸附（由操作列承担吸左）', () => {
+    const block = mediaBlock('(pointer: coarse)')
+    const coarseRoot = postcss.parse(`@media (pointer: coarse) {${block}}`)
+    const unstickSelectors: string[] = []
+    coarseRoot.walkRules((rule) => {
+      let positionStatic = false
+      rule.walkDecls('position', (decl) => {
+        if (decl.value.trim() === 'static') positionStatic = true
+      })
+      if (!positionStatic) return
+      unstickSelectors.push(...rule.selectors.map(selector => selector.trim()))
+    })
+    expect(unstickSelectors).toEqual(expect.arrayContaining([
+      '.dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen',
+      '.dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen',
+    ]))
+    // 该解除只在 pointer: coarse 媒体块内；其它媒体块不碰操作列（既有守卫仍绿）
+    expect(opColInNonCoarseMediaSelectors(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))).toEqual([])
+  })
 })
 
 describe('作用域谓词的反向自证（防止恒绿）', () => {

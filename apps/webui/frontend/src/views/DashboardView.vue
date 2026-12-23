@@ -368,18 +368,39 @@ const fundEmptyColspan = computed(() => Math.max(1, visibleFundColumns.value.len
 const COLUMN_SETTINGS_ARIA_LABEL = '列设置：显示与顺序'
 const DASHBOARD_COLUMN_SETTINGS_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
 
-/** 表头类：首列冻结（跟随当前生效的第一个可见列）+ 列宽手柄锚点 + 列声明的表头类 */
-function columnHeadClasses(column: DashboardColumn, index: number): (string | false | undefined)[] {
+/**
+ * 当前列是否承担「首列冻结」（sticky left:0）：
+ *
+ * 委托表的「操作」列在精细指针桌面被 CSS 隐藏（#1076），只有 `(pointer: coarse)` 才
+ * 真正显示为首列。若用户把它排到首位（`canCancel` 的可用列），fine pointer 下实际渲染的
+ * 首列是紧随其后的列，因此首位是 `action` 时同时标记下一列；CSS 在 `(pointer: coarse)`
+ * 下解除下一列的吸附（两列同贴 left:0 会叠在一起），见 dashboard.css「行操作列指针矩阵」。
+ */
+function isFrozenColumn(index: number, columns: readonly DashboardColumn[]): boolean {
+  if (index === 0) return true
+  return index === 1 && columns[0]?.key === 'action'
+}
+
+/** 表头类：首列冻结（按实际渲染首列）+ 列宽手柄锚点 + 列声明的表头类 */
+function columnHeadClasses(
+  column: DashboardColumn,
+  index: number,
+  columns: readonly DashboardColumn[],
+): (string | false | undefined)[] {
   return [
-    index === 0 ? 'frozen frozen-last' : '',
+    isFrozenColumn(index, columns) ? 'frozen frozen-last' : '',
     'dashboard-panel__th',
     column.headerClassName,
   ]
 }
 
-/** 资金数据单元格类：首列冻结（跟随当前生效的第一个可见列）+ 列声明的单元格语义类 */
-function fundCellClasses(column: DashboardColumn, index: number): (string | false)[] {
-  return [index === 0 ? 'frozen frozen-last' : '', column.className]
+/** 资金数据单元格类：首列冻结 + 列声明的单元格语义类 */
+function fundCellClasses(
+  column: DashboardColumn,
+  index: number,
+  columns: readonly DashboardColumn[],
+): (string | false)[] {
+  return [isFrozenColumn(index, columns) ? 'frozen frozen-last' : '', column.className]
 }
 
 // === 交易面板空态状态机（#358，契约 webui-ws §5 第 13 条；#736 增「无在线账户」态）===
@@ -660,9 +681,14 @@ const { columnSettingsOpen: orderColumnSettingsOpen, restoreColumnDefaults: rest
 const orderEmptyColspan = computed(() => Math.max(1, visibleOrderColumns.value.length))
 
 /** 委托数据单元格类：首列冻结 + 列声明类 + 既有方向 / 均价的条件色类（不回归） */
-function orderCellClasses(ord: OrderPanelRow, column: DashboardColumn, index: number): (string | false | undefined)[] {
+function orderCellClasses(
+  ord: OrderPanelRow,
+  column: DashboardColumn,
+  index: number,
+  columns: readonly DashboardColumn[],
+): (string | false | undefined)[] {
   return [
-    index === 0 ? 'frozen frozen-last' : '',
+    isFrozenColumn(index, columns) ? 'frozen frozen-last' : '',
     column.className,
     column.key === 'direction' ? (tdDirectionColorClass(ord.direction) || 'cell-muted') : '',
     column.key === 'avgPrice' ? (ord.avgPrice === '—' ? 'cell-muted' : 'cell-inherit') : '',
@@ -1244,7 +1270,7 @@ onUnmounted(() => {
                     <th
                       v-for="(column, index) in visibleFundColumns"
                       :key="column.key"
-                      :class="columnHeadClasses(column, index)"
+                      :class="columnHeadClasses(column, index, visibleFundColumns)"
                       :style="fundColumnStyleOf(column)"
                       :data-test="`dashboard-funds-head-${column.key}`"
                     >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
@@ -1281,7 +1307,7 @@ onUnmounted(() => {
                     <td
                       v-for="(column, index) in visibleFundColumns"
                       :key="column.key"
-                      :class="fundCellClasses(column, index)"
+                      :class="fundCellClasses(column, index, visibleFundColumns)"
                       :style="fundCellStyle(column.key)"
                       :data-test="`dashboard-funds-cell-${column.key}`"
                       :title="column.key === 'account' ? row.account_id : undefined"
@@ -1432,7 +1458,7 @@ onUnmounted(() => {
                     <th
                       v-for="(column, index) in visibleOrderColumns"
                       :key="column.key"
-                      :class="columnHeadClasses(column, index)"
+                      :class="columnHeadClasses(column, index, visibleOrderColumns)"
                       :style="orderColumnStyleOf(column)"
                       :data-test="`dashboard-orders-head-${column.key}`"
                     >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
@@ -1477,7 +1503,7 @@ onUnmounted(() => {
                     <td
                       v-for="(column, index) in visibleOrderColumns"
                       :key="column.key"
-                      :class="orderCellClasses(ord, column, index)"
+                      :class="orderCellClasses(ord, column, index, visibleOrderColumns)"
                       :style="orderCellStyle(column.key)"
                       :data-test="`dashboard-orders-cell-${column.key}`"
                     >
