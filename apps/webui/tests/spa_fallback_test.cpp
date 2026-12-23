@@ -1,12 +1,10 @@
 #include <gtest/gtest.h>
-#include <dztrader/core/this_process.h>
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <system_error>
 #include "spa_fallback.h"
+#include "test_temp_dir.h"
 
 namespace {
 
@@ -23,20 +21,12 @@ protected:
     fs::path not_built_;
     SpaFallbackHandler handler_;
 
-    static fs::path unique_temp_dir(const std::string& tag) {
-        // ctest -j 下同二进制各用例是独立进程，pid + random 避免互相覆盖
-        std::random_device rd;
-        return fs::temp_directory_path() /
-               ("dz_webui_spa_fallback_test_" + tag + "_" +
-                std::to_string(static_cast<uint32_t>(dztrader::this_process::pid())) + "_" +
-                std::to_string(rd()));
-    }
-
     void SetUp() override {
-        dist_ = unique_temp_dir("dist");
+        // ctest -j 下同二进制各用例是独立进程，共享夹具按进程 pid + random 唯一化
+        dist_ = dztrader::test::unique_temp_dir("dz_webui_spa_fallback_test_dist");
         fs::create_directories(dist_);
         std::ofstream(dist_ / "index.html") << kIndexContent;
-        not_built_ = unique_temp_dir("not_built");
+        not_built_ = dztrader::test::unique_temp_dir("dz_webui_spa_fallback_test_not_built");
         fs::create_directories(not_built_);
         handler_ = make_spa_fallback_handler(dist_);
     }
