@@ -118,18 +118,21 @@ describe('路由 navItems 的 wip 标记（#207 C4）', () => {
 // （并同步改侧边栏），要么必须标 hideInNav；漏标会让下面的断言真的变红。
 const DATA_SUB_ROUTES = ['/data/providers', '/data/import'] as const
 
-/** 一级导航（侧边栏）的完整条目与顺序：本票不得改变它，新增一级页必须显式改这份清单 */
+/**
+ * 一级导航（侧边栏）的完整条目与顺序：新增一级页必须显式改这份清单。
+ * #1120 把「日志」移到「系统设置」之前，其余条目相对顺序不变。
+ */
 const PRIMARY_NAV_PATHS = [
   '/',
   '/market-sources',
   '/trading',
   '/trading-data',
   '/strategy',
-  '/logs',
   '/data',
   '/monitor',
   '/risk',
   '/user-management',
+  '/logs',
   '/settings',
 ]
 
@@ -156,8 +159,11 @@ describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
     expect(String(appRoutes.find(r => r.path === '/data')!.component)).toContain('DataView')
   })
 
-  it('一级导航现有条目与顺序不变（本票不调整侧边栏）', () => {
+  it('一级导航现有条目与顺序（#1120：「日志」紧邻「系统设置」之前）', () => {
+    // 全序 equality 已覆盖「其余条目相对顺序不变」；这里再单独核链接文案的相邻关系
     expect(navItems.map(item => item.route)).toEqual(PRIMARY_NAV_PATHS)
+    const labels = navItems.map(item => item.label)
+    expect(labels.indexOf('日志')).toBe(labels.indexOf('系统设置') - 1)
   })
 
   it('一级导航清单之外的路由（子页）必须标 hideInNav（防止将来漏标）', () => {

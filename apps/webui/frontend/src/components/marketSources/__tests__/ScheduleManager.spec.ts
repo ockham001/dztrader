@@ -2,11 +2,23 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { nextTick } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import ScheduleManager from '../ScheduleManager.vue'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { RESET_TO_DEFAULT } from '@/stores/marketSources'
 import { useToastStore } from '@/stores/toast'
 import { makeSource } from '@/composables/marketSourceView'
+import { createStyleRuleBody } from '../../trading/__tests__/styleRuleBody'
+
+// #1120：jsdom 没有布局引擎，左聚/最大宽度/hover 只能对 SFC 源码规则体做文本断言
+// （与 TdAutoLoginPanel.spec / 数据表同一范式，helper 见 styleRuleBody.ts）。
+const managerSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'ScheduleManager.vue'),
+  'utf8',
+)
+const styleRuleBody = createStyleRuleBody(managerSource, 'ScheduleManager.vue')
 
 // 最小 stub: Icon/Modal/TimePicker（Modal 模拟真实 v-if="open" 行为; TimePicker 为受控 input）
 const stubs = {
@@ -218,5 +230,61 @@ describe('ScheduleManager', () => {
     expect(w.findAll('.schedule-item')).toHaveLength(2)
     expect(w.find('[data-test="schedule-restore-notice"]').exists()).toBe(false)
     expect(useToastStore().items).toHaveLength(0)
+  })
+})
+
+describe('ScheduleManager 左聚布局（#1120）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  function sourceWithSchedules() {
+    return makeSource({
+      id: 1, source_type: 'CTP', source_name: 'dzmd_ctp', display_name: 'CTP',
+      schedules: [
+        { id: 0, source_id: 1, login_time: '08:45', logout_time: '15:30' },
+        { id: 0, source_id: 1, login_time: '20:45', logout_time: '02:30' },
+      ],
+    })
+  }
+
+  it('标题行/添加入口左聚：不再用 space-between / margin-left:auto 把按钮推到最右', () => {
+    const row = styleRuleBody('.card-section__row')
+    expect(row).toContain('justify-content: flex-start')
+    expect(row).not.toContain('space-between')
+    expect(managerSource).not.toMatch(/margin-left:\s*auto/)
+
+    const w = mount(ScheduleManager, { props: { source: sourceWithSchedules() }, global: { stubs } })
+    const rowEl = w.get('.card-section__row')
+    expect(rowEl.element.children).toHaveLength(1)
+    expect(rowEl.element.children[0].textContent).toContain('添加时段')
+  })
+
+  it('时段行顺序：登录时间 → 登出时间 → 跨午夜标签 → 删除按钮紧跟', () => {
+    const w = mount(ScheduleManager, { props: { source: sourceWithSchedules() }, global: { stubs } })
+    const items = w.findAll('.schedule-item')
+    expect(items).toHaveLength(2)
+    const classes = (i: number) => Array.from(items[i].element.children).map(el => el.className)
+    expect(classes(0)).toHaveLength(4)
+    expect(classes(0)[0]).toContain('schedule-item__login')
+    expect(classes(0)[1]).toContain('schedule-item__arrow')
+    expect(classes(0)[2]).toContain('schedule-item__logout')
+    expect(classes(0)[3]).toContain('schedule-item__remove')
+    expect(classes(1)).toHaveLength(5)
+    expect(classes(1)[3]).toContain('schedule-item__overnight')
+    expect(classes(1)[4]).toContain('schedule-item__remove')
+  })
+
+  it('宽屏区块设最大宽度，保留行 hover 与 coarse 44px 命中区所需类', () => {
+    expect(styleRuleBody('.card-section')).toContain('max-width: var(--auto-login-block-max-width)')
+    expect(styleRuleBody('.schedule-item')).toContain('min-height: 30px')
+    expect(styleRuleBody('.schedule-item')).not.toMatch(/(?<!min-)height: 30px/)
+    expect(styleRuleBody('.schedule-item:hover')).toContain('background: var(--bg-overlay-l1)')
+
+    const w = mount(ScheduleManager, { props: { source: sourceWithSchedules() }, global: { stubs } })
+    const remove = w.find('.schedule-item button.ds-btn--danger-icon')
+    expect(remove.classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--icon']))
+    const add = w.findAll('button').find(b => b.text() === '添加时段')!
+    expect(add.classes()).toEqual(expect.arrayContaining(['ds-btn--sm']))
   })
 })

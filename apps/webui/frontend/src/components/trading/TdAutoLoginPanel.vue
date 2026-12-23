@@ -236,19 +236,22 @@ async function toggleEnabled(next: boolean): Promise<void> {
 </template>
 
 <style scoped>
+/* #1120：左聚布局（DESIGN.md「Auto-login and schedule editors」）——宽屏下区块有最大宽度，
+   控件紧邻标题/时段行，不再被拉向两端 */
 .td-auto-login {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-6);
+  max-width: var(--auto-login-block-max-width);
 }
 
 .td-auto-login__hd {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: var(--spacer-8);
   /* #850：组级控件区与时段行分层——用分隔线交代「开关管整组、删除只管一行」，
-     而不是靠两个各自贴右的控件暗示层级。 */
+     而不是靠两个各自贴边的控件暗示层级。 */
   padding-bottom: var(--spacer-6);
   border-bottom: 1px solid var(--border-neutral-l1);
 }
@@ -337,10 +340,6 @@ async function toggleEnabled(next: boolean): Promise<void> {
 .td-auto-login__overnight {
   font-size: var(--font-size-10);
   color: var(--status-alert-default);
-}
-
-.td-auto-login__remove {
-  margin-left: auto;
 }
 
 .td-auto-login__add {
