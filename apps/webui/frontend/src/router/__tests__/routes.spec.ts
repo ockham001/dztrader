@@ -160,22 +160,8 @@ describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
   })
 
   it('一级导航现有条目与顺序（#1120：「日志」紧邻「系统设置」之前）', () => {
+    // 全序 equality 已覆盖「其余条目相对顺序不变」；这里再单独核链接文案的相邻关系
     expect(navItems.map(item => item.route)).toEqual(PRIMARY_NAV_PATHS)
-
-    const routes = navItems.map(item => item.route)
-    expect(routes.indexOf('/logs')).toBe(routes.indexOf('/settings') - 1)
-    expect(routes.filter(path => path !== '/logs')).toEqual([
-      '/',
-      '/market-sources',
-      '/trading',
-      '/trading-data',
-      '/strategy',
-      '/data',
-      '/monitor',
-      '/risk',
-      '/user-management',
-      '/settings',
-    ])
     const labels = navItems.map(item => item.label)
     expect(labels.indexOf('日志')).toBe(labels.indexOf('系统设置') - 1)
   })

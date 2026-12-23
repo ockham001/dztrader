@@ -236,12 +236,13 @@ async function toggleEnabled(next: boolean): Promise<void> {
 </template>
 
 <style scoped>
-/* #1120：左聚布局——宽屏下区块有最大宽度，控件紧邻标题/时段行，不再被拉向两端 */
+/* #1120：左聚布局（DESIGN.md「Auto-login and schedule editors」）——宽屏下区块有最大宽度，
+   控件紧邻标题/时段行，不再被拉向两端 */
 .td-auto-login {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-6);
-  max-width: 560px;
+  max-width: var(--auto-login-block-max-width);
 }
 
 .td-auto-login__hd {

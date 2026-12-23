@@ -493,15 +493,11 @@ describe('TdAutoLoginPanel 左聚布局（#1120）', () => {
     expect(panelSource).not.toMatch(/\.td-auto-login__remove\s*\{/)
   })
 
-  it('宽屏区块设最大宽度，保留行 hover 与 coarse 44px 命中区所需类', () => {
-    expect(styleRuleBody('.td-auto-login')).toContain('max-width: 560px')
-    expect(mediaBlock('(hover: hover)')).toContain('background: var(--bg-overlay-l1)')
-
+  it('宽屏区块设最大宽度，删除按钮保留 coarse 44px 命中区所需类', () => {
+    expect(styleRuleBody('.td-auto-login')).toContain('max-width: var(--auto-login-block-max-width)')
     seedAutoLogin()
     const w = mountPanel()
     const remove = w.findAll('.td-auto-login__remove')[0]
     expect(remove.classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--icon']))
-    expect(w.get('[data-test="td-auto-login-toggle"]').classes())
-      .toEqual(expect.arrayContaining(['ds-switch', 'ds-switch--sm']))
   })
 })

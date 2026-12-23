@@ -158,10 +158,10 @@ const scheduleAddPending = computed(() => {
 </template>
 
 <style scoped>
-/* Section */
+/* Section（#1120：左聚布局见 DESIGN.md「Auto-login and schedule editors」） */
 .card-section {
-  /* #1120：左聚布局——宽屏下区块有最大宽度，不整行拉伸到远端 */
-  max-width: 560px;
+  /* 宽屏下区块有最大宽度，不整行拉伸到远端（与 TD 自动登录面板共用同一上限 token） */
+  max-width: var(--auto-login-block-max-width);
   padding-bottom: var(--spacer-12);
   border-bottom: 1px solid var(--border-neutral-l1);
   margin-bottom: var(--spacer-12);
@@ -196,8 +196,8 @@ const scheduleAddPending = computed(() => {
   display: flex;
   align-items: center;
   gap: var(--spacer-10);
-  /* 同 TdAutoLoginPanel：min-height 而非固定 height，coarse 下删除按钮抬到 44px 时
-     行随按钮长高，避免固定行高让按钮上下溢出、相邻行命中区重叠 */
+  /* 左聚行规则：min-height 而非固定 height，coarse 下删除按钮抬到 44px 时行随按钮长高，
+     避免固定行高让按钮上下溢出、相邻行命中区重叠 */
   min-height: 30px;
   padding: 0 var(--spacer-4);
   border-radius: var(--radius-6);

@@ -276,7 +276,7 @@ describe('ScheduleManager 左聚布局（#1120）', () => {
   })
 
   it('宽屏区块设最大宽度，保留行 hover 与 coarse 44px 命中区所需类', () => {
-    expect(styleRuleBody('.card-section')).toContain('max-width: 560px')
+    expect(styleRuleBody('.card-section')).toContain('max-width: var(--auto-login-block-max-width)')
     expect(styleRuleBody('.schedule-item')).toContain('min-height: 30px')
     expect(styleRuleBody('.schedule-item')).not.toMatch(/(?<!min-)height: 30px/)
     expect(styleRuleBody('.schedule-item:hover')).toContain('background: var(--bg-overlay-l1)')

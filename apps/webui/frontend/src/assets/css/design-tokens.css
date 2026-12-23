@@ -451,6 +451,7 @@
   --font-size-28: 28px;
   --font-size-48: 48px;       /* #346：Sidebar「关于」标题字号（原模板内联 48px） */
   --form-label-col-width: 122px; /* 对话框 label 列宽（label 110px + 间距 12px） */
+  --auto-login-block-max-width: 560px; /* #1120：自动登录/排程左聚区块宽屏上限（TD 与 MD 两处共用） */
   --shadow-sm: 0 2px 8px rgb(0 0 0 / 8%);
   --shadow-lg: 0 8px 24px rgb(0 0 0 / 12%), 0 2px 8px rgb(0 0 0 / 8%);
   --shadow-xl: 0 12px 32px rgb(0 0 0 / 20%), 0 4px 12px rgb(0 0 0 / 12%);
