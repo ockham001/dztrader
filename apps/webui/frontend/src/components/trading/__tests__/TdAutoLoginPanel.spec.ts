@@ -448,3 +448,60 @@ describe('tdAccounts.applyAutoLogin 分流与守卫', () => {
     expect(store.autoLoginPending.has(GATEWAY)).toBe(false)
   })
 })
+
+describe('TdAutoLoginPanel 左聚布局（#1120）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAutoLoginPending.__resetForTests()
+  })
+
+  it('标题行：标题、状态文案与开关紧邻左聚，不再被推向两端', () => {
+    seedAutoLogin()
+    const w = mountPanel()
+    const header = w.get('.td-auto-login__hd')
+    const kids = Array.from(header.element.children)
+    expect(kids).toHaveLength(2)
+    expect(kids[0].classList.contains('td-auto-login__title')).toBe(true)
+    expect(kids[1].classList.contains('td-auto-login__control')).toBe(true)
+    expect(Array.from(kids[1].children).map(el => el.getAttribute('data-test'))).toEqual([
+      'td-auto-login-state',
+      'td-auto-login-toggle',
+    ])
+
+    const hd = styleRuleBody('.td-auto-login__hd')
+    expect(hd).toContain('justify-content: flex-start')
+    expect(hd).not.toContain('space-between')
+  })
+
+  it('时段行：时间 → 时间 → 跨午夜标签 → 删除按钮紧跟，删除不再被 margin-left:auto 推远', () => {
+    seedAutoLogin()
+    const w = mountPanel()
+    const items = w.findAll('.td-auto-login__item')
+    expect(items).toHaveLength(2)
+    const classes = (i: number) => Array.from(items[i].element.children).map(el => el.className)
+    expect(classes(0)).toHaveLength(4)
+    expect(classes(0)[0]).toContain('td-auto-login__time')
+    expect(classes(0)[1]).toContain('td-auto-login__arrow')
+    expect(classes(0)[2]).toContain('td-auto-login__time')
+    expect(classes(0)[3]).toContain('td-auto-login__remove')
+    expect(classes(1)).toHaveLength(5)
+    expect(classes(1)[3]).toContain('td-auto-login__overnight')
+    expect(classes(1)[4]).toContain('td-auto-login__remove')
+
+    expect(panelSource).not.toMatch(/margin-left:\s*auto/)
+    expect(panelSource).not.toMatch(/\.td-auto-login__remove\s*\{/)
+  })
+
+  it('宽屏区块设最大宽度，保留行 hover 与 coarse 44px 命中区所需类', () => {
+    expect(styleRuleBody('.td-auto-login')).toContain('max-width: 560px')
+    expect(mediaBlock('(hover: hover)')).toContain('background: var(--bg-overlay-l1)')
+
+    seedAutoLogin()
+    const w = mountPanel()
+    const remove = w.findAll('.td-auto-login__remove')[0]
+    expect(remove.classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--icon']))
+    expect(w.get('[data-test="td-auto-login-toggle"]').classes())
+      .toEqual(expect.arrayContaining(['ds-switch', 'ds-switch--sm']))
+  })
+})

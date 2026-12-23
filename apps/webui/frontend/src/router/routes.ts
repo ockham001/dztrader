@@ -55,7 +55,6 @@ export const appRoutes: RouteRecordRaw[] = [
   { path: '/trading-data', name: 'trading-data', component: () => import('@/views/TradingDataView.vue'), meta: { title: '交易数据', icon: 'Bar-list' } },
   // 策略管理（#1006）：真实列表 / 状态 / 管理员注册与编辑元数据页，已交付 → 不带 wip
   { path: '/strategy', name: 'strategy', component: () => import('@/views/StrategyView.vue'), meta: { title: '策略管理', icon: 'automation' } },
-  { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '日志', icon: 'figma' } },
   // 数据管理（#698）：schema 驱动的只读数据浏览器（Dropdown 选表 + 行号映射虚拟滚动），已交付 → 不带 wip
   { path: '/data', name: 'data', component: () => import('@/views/DataView.vue'), meta: { title: '数据管理', icon: 'storage' } },
   // 数据管理拆成「一页一件事」（#846 / ADR 0083）：凭据页与导入页是独立整页子路由，
@@ -66,6 +65,8 @@ export const appRoutes: RouteRecordRaw[] = [
   // 风控（#574/#587）：合规留证页——报撤单统计 / 重复报单 / 阈值设置与预警 / 暂停交易 / 批量撤单，已交付 → 不带 wip
   { path: '/risk', name: 'risk', component: () => import('@/views/RiskView.vue'), meta: { title: '风控', icon: 'context' } },
   { path: '/user-management', name: 'user-management', component: () => import('@/views/UserManagementView.vue'), meta: { title: '访问控制', icon: 'shield', requiresAdmin: true } },
+  // 日志（#1120）：紧邻「系统设置」之前，系统级低频页归组在侧栏底部
+  { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '日志', icon: 'figma' } },
   // 系统设置（#847）：对已登录用户开放——非管理员要能看到只读的「日志」页签；
   // 事件通道 / WebUI / 主进程是管理员配置面，由 SettingsView 按 isAdmin 隐藏（写端点服务端 403 兜底）
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '系统设置', icon: 'settings' } },

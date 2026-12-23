@@ -94,7 +94,7 @@ const scheduleAddPending = computed(() => {
 <template>
   <div class="card-section">
     <div class="card-section__row">
-      <button class="ds-btn ds-btn--tertiary ds-btn--sm card-section__row-end" type="button" :disabled="autoLoginBusy" @click="openScheduleModal(src.id)">
+      <button class="ds-btn ds-btn--tertiary ds-btn--sm" type="button" :disabled="autoLoginBusy" @click="openScheduleModal(src.id)">
         添加时段
       </button>
     </div>
@@ -160,6 +160,8 @@ const scheduleAddPending = computed(() => {
 <style scoped>
 /* Section */
 .card-section {
+  /* #1120：左聚布局——宽屏下区块有最大宽度，不整行拉伸到远端 */
+  max-width: 560px;
   padding-bottom: var(--spacer-12);
   border-bottom: 1px solid var(--border-neutral-l1);
   margin-bottom: var(--spacer-12);
@@ -168,7 +170,7 @@ const scheduleAddPending = computed(() => {
 .card-section__row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: var(--spacer-12);
   margin-bottom: var(--spacer-8);
 }
@@ -180,11 +182,7 @@ const scheduleAddPending = computed(() => {
   padding: var(--spacer-4) 0;
 }
 
-/* ── #346：模板静态内联样式归位（只搬运不改值）── */
-/* 行尾「添加时段」按钮（原内联 style="margin-left: auto"） */
-.card-section__row-end { margin-left: auto; }
-/* 行尾删除按钮（原内联 style="margin-left: auto"） */
-.schedule-item__remove { margin-left: auto; }
+/* ── #1120：添加入口与时段行删除按钮紧跟左侧内容，不再推到最右 ── */
 
 /* Schedule list */
 .schedule-list {
@@ -198,7 +196,9 @@ const scheduleAddPending = computed(() => {
   display: flex;
   align-items: center;
   gap: var(--spacer-10);
-  height: 30px;
+  /* 同 TdAutoLoginPanel：min-height 而非固定 height，coarse 下删除按钮抬到 44px 时
+     行随按钮长高，避免固定行高让按钮上下溢出、相邻行命中区重叠 */
+  min-height: 30px;
   padding: 0 var(--spacer-4);
   border-radius: var(--radius-6);
   transition: background 0.1s ease;
