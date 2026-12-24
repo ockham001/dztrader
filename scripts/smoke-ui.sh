@@ -132,7 +132,6 @@ find_chrome() {
 # 不能变成一次体面的「没验」）。表必须与 mjs 的 `parseArgs()` 同步，`--selftest` 里有
 # 漂移守卫做机械比对：mjs 加/删选项而这里没跟上会当场变红，不会静默走偏。
 ALLOWED_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --touch --settle --min-ratio --max-findings --json --keep-open --verbose -h --help "
-VALUE_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --touch --settle --min-ratio --max-findings "
 
 # ---------------------------------------------------------------------------
 # 自测：假 PATH + 假 base URL，不碰真实浏览器 / 真实登录 / 真实栈

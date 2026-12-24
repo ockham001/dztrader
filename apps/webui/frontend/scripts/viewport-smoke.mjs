@@ -617,8 +617,9 @@ async function navigate(client, url, timeoutMs = 20000) {
 
 /**
  * 在页面里跑的三项检查。写成独立函数再 toString() 注入，便于本地阅读与改。
- * 返回 { overflow, invisible, themeClass, docWidth, scrollWidth, findings }
- * 另记录 pointerCoarse（matchMedia('(pointer: coarse)') 结果，仅诊断字段，不参与断言）
+ * 返回 { themeClass, viewportWidth, clientWidth, scrollWidth, overflow, overflowEls,
+ *        invisible, totalInvisible, pointerCoarse }
+ * pointerCoarse（matchMedia('(pointer: coarse)')）仅诊断字段，不参与断言。
  */
 function pageAudit({ minRatio, maxFindings }) {
   const parseColor = (text) => {
