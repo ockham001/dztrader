@@ -16,6 +16,9 @@ inline constexpr std::string_view kMasterInstance = "dztraderd";
 /// 一份字符串就是「同一事实两处定义」，改一处漏一处会让清理静默失效。
 inline constexpr std::string_view kDomainTdStatus = "td_status";
 inline constexpr std::string_view kDomainProgress = "progress";
+/// dzweb 后台评估结果域（固定挂 `dztraderd`，契约 webui-ws §2.6；#1125 起由
+/// `SystemAlertsService` 写，进 snapshot、不进 td_recent）。
+inline constexpr std::string_view kDomainSystemAlerts = "system_alerts";
 
 /// 统一状态镜像：instance_id -> { domain -> payload }
 /// 契约模型（frame_contracts 各文件的"镜像"节）：dzweb 以 instance_id 为 key 维护各领域镜像，
