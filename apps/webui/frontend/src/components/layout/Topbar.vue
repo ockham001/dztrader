@@ -11,6 +11,7 @@ import { clockProbeAgeSec, resolveClockThresholds } from '@/composables/sysmonCl
 import { ntpBadgeModel, type NtpBadgeModel } from '@/composables/topbarNtp'
 import {
   resourceLevel,
+  resourceLevelClass,
   type ResourceLevel,
 } from '@/composables/useResourceLevel'
 import { useWebSocket } from '@/composables/wsClient'
@@ -185,7 +186,7 @@ const serviceBadges = computed<ServiceDetailModel[]>(() => {
   return TOPBAR_SERVICE_DEFINITIONS.map((def) => {
     const matched = statuses
       .filter(status => processCategory(status.name, processStore.configs[status.name]) === def.category)
-      .map(status => ({ name: status.name, state: status.state }))
+      .map(status => ({ name: status.name, state: status.state, message: status.message ?? null }))
     return buildServiceDetail(def, matched, statuses.length > 0, systemAlerts.payload)
   })
 })
@@ -252,7 +253,7 @@ function closeServiceDetail(): void {
           :key="badge.id"
           type="button"
           class="topbar__resource topbar__resource--svc"
-          :class="`topbar__resource--${badge.level}`"
+          :class="resourceLevelClass(badge.level)"
           :id="badge.id"
           :data-level="badge.level"
           :title="badge.title"

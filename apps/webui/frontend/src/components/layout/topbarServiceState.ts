@@ -41,17 +41,12 @@ export const TOPBAR_SERVICE_DEFINITIONS: readonly ServiceDefinitionView[] = [
   { id: 'resStg', label: 'STG', category: 'strategy', name: '策略', checkKey: 'stg' },
 ]
 
-/** 四态统一文案：normal 正常 / warn 警告 / danger 故障 / unknown 未知 */
-const LEVEL_TEXT: Record<ProcessLevel, string> = {
+/** 四态统一文案：normal 正常 / warn 警告 / danger 故障 / unknown 未知。
+ * 服务徽章（含进程行、后端检查与 issue）与明细面板共用这一份词表。 */
+export const LEVEL_TEXT: Record<ProcessLevel, string> = {
   normal: '正常',
   warn: '警告',
   danger: '故障',
-  unknown: '未知',
-}
-
-const CHECK_LEVEL_TEXT: Record<SystemAlertsCheckLevel, string> = {
-  normal: '正常',
-  warn: '警告',
   unknown: '未知',
 }
 
@@ -79,6 +74,8 @@ export function mergeServiceLevels(
 export interface ServiceProcessInput {
   name: string
   state: string | null
+  /** 镜像中的状态说明 / 失败原因（ProcessStatusPayload.message；缺省或空白视为无） */
+  message?: string | null
 }
 
 export interface ServiceProcessRow {
@@ -86,6 +83,8 @@ export interface ServiceProcessRow {
   stateText: string
   level: ProcessLevel
   levelText: string
+  /** 进程失败 / 状态原因（中文或后端原因串）；无说明时为 null */
+  reason: string | null
 }
 
 export interface ServiceDetailModel {
@@ -137,11 +136,15 @@ export function buildServiceDetail(
 ): ServiceDetailModel {
   const processRows: ServiceProcessRow[] = processes.map((proc) => {
     const level = processStateLevel(proc.state)
+    const reason = typeof proc.message === 'string' && proc.message.trim() !== ''
+      ? proc.message.trim()
+      : null
     return {
       name: proc.name,
       stateText: processStateText(proc.state),
       level,
       levelText: LEVEL_TEXT[level],
+      reason,
     }
   })
 
@@ -178,12 +181,14 @@ export function buildServiceDetail(
     const issuesText = checkIssues.length > 0
       ? `（${checkIssues.map((issue) => issue.text).join('；')}）`
       : ''
-    title += `；后端检查：${CHECK_LEVEL_TEXT[checkLevel]}${issuesText}`
+    title += `；后端检查：${LEVEL_TEXT[checkLevel]}${issuesText}`
   }
 
   const ariaLabel = `${def.name}（${def.label}）状态：${LEVEL_TEXT[level]}`
   const summaryText = level === 'normal'
-    ? '正常：进程状态与后端检查均无异常'
+    ? checkArrived
+      ? '正常：进程状态与后端检查均无异常'
+      : '进程状态正常（后端检查尚未到达，暂不参与合并）'
     : level === 'warn'
       ? '存在警告项，详见下方明细'
       : level === 'danger'
@@ -205,7 +210,7 @@ export function buildServiceDetail(
     processUnknownReason,
     checkArrived,
     checkLevel,
-    checkLevelText: checkLevel ? CHECK_LEVEL_TEXT[checkLevel] : '未到达',
+    checkLevelText: checkLevel ? LEVEL_TEXT[checkLevel] : '未到达',
     checkIssues,
     checkNormal,
     checkPendingReason,

@@ -81,4 +81,8 @@ describe('resourceLevelClass 等级 → CSS 修饰类（顶栏徽章的唯一映
   it('null（不可判读）走中性 unavailable 类，不得落到 normal', () => {
     expect(resourceLevelClass(null)).toBe('topbar__resource--unavailable')
   })
+
+  it('unknown（#1127 服务徽章四态之未知）走中性 unknown 类，不落到 normal / unavailable', () => {
+    expect(resourceLevelClass('unknown')).toBe('topbar__resource--unknown')
+  })
 })

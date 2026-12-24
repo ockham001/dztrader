@@ -17,9 +17,18 @@ import type {
 
 const CHECK_LEVELS: ReadonlySet<string> = new Set(['normal', 'warn', 'unknown'])
 const ISSUE_LEVELS: ReadonlySet<string> = new Set(['warn', 'unknown'])
+const POSITION_STATUSES: ReadonlySet<string> = new Set(['matched', 'mismatched', 'unknown'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isNullableFiniteNumber(value: unknown): boolean {
+  return value === null || isFiniteNumber(value)
 }
 
 function isValidIssue(value: unknown): value is SystemAlertsIssue {
@@ -45,13 +54,28 @@ function isValidChecks(value: unknown): value is SystemAlertsChecks {
   return isValidCheck(value.md) && isValidCheck(value.td) && isValidCheck(value.stg)
 }
 
+/** 契约 §2.6 positions[] 行字段（仪表盘消费前的形状守卫；null 仅允许在 actual_net / position_diff） */
+function isValidPosition(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (typeof value.account_id !== 'string' || typeof value.instrument_id !== 'string') return false
+  if (!isNullableFiniteNumber(value.actual_net)) return false
+  if (!isFiniteNumber(value.strategy_net)) return false
+  if (!isNullableFiniteNumber(value.position_diff)) return false
+  if (typeof value.status !== 'string' || !POSITION_STATUSES.has(value.status)) return false
+  if (value.unknown_direction !== undefined && typeof value.unknown_direction !== 'boolean') return false
+  return true
+}
+
 function isValidPayload(value: unknown): value is SystemAlertsPayload {
   if (!isRecord(value)) return false
-  if (typeof value.evaluated_at !== 'number' || !Number.isFinite(value.evaluated_at)) return false
+  if (!isFiniteNumber(value.evaluated_at)) return false
   if (typeof value.positions_ready !== 'boolean') return false
-  // positions_reason 可选：存在时必须是 string（positions_ready=true 时省略）
-  if (value.positions_reason !== undefined && typeof value.positions_reason !== 'string') return false
-  if (!Array.isArray(value.positions)) return false
+  // positions_reason 可选：存在时必须是 string，且仅 positions_ready=false 时出现（契约 §2.6）
+  if (value.positions_reason !== undefined) {
+    if (typeof value.positions_reason !== 'string') return false
+    if (value.positions_ready) return false
+  }
+  if (!Array.isArray(value.positions) || !value.positions.every(isValidPosition)) return false
   return isValidChecks(value.checks)
 }
 

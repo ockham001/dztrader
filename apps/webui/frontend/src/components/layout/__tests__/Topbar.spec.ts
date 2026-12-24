@@ -128,7 +128,7 @@ function serviceBadge(wrapper: VueWrapper, id: ServiceAnchor) {
 const DEFAULT_STRATEGY_NAMES = ['stg_demo']
 
 function applyStatuses(
-  entries: Array<{ name: string; state: ProcessState }>,
+  entries: Array<{ name: string; state: ProcessState; message?: string }>,
   strategyNames: readonly string[] = DEFAULT_STRATEGY_NAMES,
 ): void {
   const store = useProcessStore()
@@ -1035,7 +1035,7 @@ describe('Topbar 服务徽章四态、system_alerts 合并与明细面板（#112
     const wrapper = await mountTopbar()
     applyStatuses([
       { name: 'dzmd_ctp', state: 'Starting' },
-      { name: 'dzmd_xtp', state: 'Stopped' },
+      { name: 'dzmd_xtp', state: 'Stopped', message: 'exit_code=137' },
       { name: 'dztd_ctp', state: 'Running' },
       { name: 'stg_demo', state: 'Running' },
     ])
@@ -1065,6 +1065,7 @@ describe('Topbar 服务徽章四态、system_alerts 合并与明细面板（#112
     expect(text).toContain('启动中')
     expect(text).toContain('dzmd_xtp')
     expect(text).toContain('已停止')
+    expect(text).toContain('原因：exit_code=137')
     expect(text).toContain('行情源 A 登录窗口内尚未就绪')
     expect(text).toContain('行情源 B 状态镜像不可用')
     expect(text).not.toContain('交易接口问题不应出现在 MD 面板')
@@ -1077,6 +1078,8 @@ describe('Topbar 服务徽章四态、system_alerts 合并与明细面板（#112
     const processRows = [...document.body.querySelectorAll<HTMLElement>('[data-test="detail-process-row"]')]
     expect(processRows.map(row => row.dataset.process)).toEqual(['dzmd_ctp', 'dzmd_xtp'])
     expect(processRows.map(row => row.dataset.level)).toEqual(['warn', 'danger'])
+    expect(document.body.querySelector('[data-test="detail-process-message"]')?.textContent)
+      .toContain('原因：exit_code=137')
 
     const issueItems = [...document.body.querySelectorAll<HTMLElement>('[data-test="detail-check-issue"]')]
     expect(issueItems.map(item => item.dataset.issueKey)).toEqual(['md_issue_a', 'md_issue_b'])

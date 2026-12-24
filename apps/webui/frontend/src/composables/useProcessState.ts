@@ -13,8 +13,9 @@ export function processStateText(state: string | null): string {
   return map[state] || state
 }
 
-// 进程状态展示等级（顶栏服务徽章聚合用，#199）：unknown = 中性「未知」，
-// 不套状态色、也不得命中 layout.css 的 warn / danger 闪烁规则。
+// 进程状态展示等级（顶栏服务徽章聚合用，#199 / #1127）：unknown = 中性「未知」，
+// 走 layout.css 的 `--unknown` 中性类（统一四态之一）；warn / danger 只由颜色与图标表达，
+// 徽章不再使用闪烁动画（#1127 移除）。
 export type ProcessLevel = 'normal' | 'warn' | 'danger' | 'unknown'
 
 /**

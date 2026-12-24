@@ -11,7 +11,7 @@
  * Topbar 的 close 处理另做一次显式还原兜底。Teleport 与视口/安全区规则由 Modal 统一承担。
  */
 import Modal from '@/components/shared/Modal.vue'
-import type { ServiceDetailModel } from './topbarServiceState'
+import { LEVEL_TEXT, type ServiceDetailModel } from './topbarServiceState'
 
 const props = defineProps<{
   open: boolean
@@ -19,10 +19,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ close: [] }>()
-
-function issueLevelText(level: 'warn' | 'unknown'): string {
-  return level === 'warn' ? '警告' : '未知'
-}
 </script>
 
 <template>
@@ -72,6 +68,11 @@ function issueLevelText(level: 'warn' | 'unknown'): string {
                 class="topbar-detail__tag"
                 :class="`topbar-detail__tag--${row.level}`"
               >{{ row.levelText }}</span>
+              <span
+                v-if="row.reason"
+                class="topbar-detail__reason"
+                data-test="detail-process-message"
+              >原因：{{ row.reason }}</span>
             </li>
           </ul>
         </template>
@@ -121,7 +122,7 @@ function issueLevelText(level: 'warn' | 'unknown'): string {
                 <span
                   class="topbar-detail__tag"
                   :class="`topbar-detail__tag--${issue.level}`"
-                >{{ issueLevelText(issue.level) }}</span>
+                >{{ LEVEL_TEXT[issue.level] }}</span>
                 <span class="topbar-detail__issue-text">{{ issue.text }}</span>
               </li>
             </ul>
@@ -237,6 +238,13 @@ function issueLevelText(level: 'warn' | 'unknown'): string {
   word-break: break-word;
 }
 
+.topbar-detail__reason {
+  flex-basis: 100%;
+  min-width: 0;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
 .topbar-detail__note {
   margin: 0;
   color: var(--text-secondary);
@@ -258,11 +266,6 @@ function issueLevelText(level: 'warn' | 'unknown'): string {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   font-weight: var(--font-weight-medium);
-}
-
-.topbar-detail__tag--normal {
-  background: var(--status-success-surface-l1);
-  color: var(--status-success-on-surface);
 }
 
 .topbar-detail__tag--warn {

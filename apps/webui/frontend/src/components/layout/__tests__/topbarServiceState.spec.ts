@@ -108,11 +108,14 @@ describe('buildServiceDetail（#1127 徽章四态与明细模型）', () => {
     const detail = buildServiceDetail(MD, [{ name: 'dzmd_ctp', state: 'Running' }], true, null)
     expect(detail.level).toBe('normal')
     expect(detail.levelText).toBe('正常')
-    expect(detail.summaryText).toContain('正常')
+    // 首条 system_alerts 未到达：不得声称「后端检查无异常」，只说明进程正常
+    expect(detail.summaryText).toContain('进程状态正常')
+    expect(detail.summaryText).toContain('后端检查尚未到达')
+    expect(detail.summaryText).not.toContain('均无异常')
     expect(detail.title).toBe('行情源：dzmd_ctp 运行中')
     expect(detail.ariaLabel).toBe('行情源（MD）状态：正常')
     expect(detail.processRows).toEqual([
-      { name: 'dzmd_ctp', stateText: '运行中', level: 'normal', levelText: '正常' },
+      { name: 'dzmd_ctp', stateText: '运行中', level: 'normal', levelText: '正常', reason: null },
     ])
     expect(detail.processUnknownReason).toBeNull()
     expect(detail.checkPendingReason).not.toBeNull()
@@ -126,6 +129,7 @@ describe('buildServiceDetail（#1127 徽章四态与明细模型）', () => {
       payload({ md: check('normal') }),
     )
     expect(detail.level).toBe('normal')
+    expect(detail.summaryText).toBe('正常：进程状态与后端检查均无异常')
     expect(detail.title).toBe('行情源：dzmd_ctp 运行中；后端检查：正常')
     expect(detail.checkArrived).toBe(true)
     expect(detail.checkLevel).toBe('normal')
@@ -222,6 +226,20 @@ describe('buildServiceDetail（#1127 徽章四态与明细模型）', () => {
     expect(detail.processRows[0].stateText).toBe('未知')
     expect(detail.processRows[0].level).toBe('unknown')
     expect(detail.title).toBe('行情源：dzmd_x 未知')
+  })
+
+  it('进程状态说明 message 带入明细行作为原因（空白/缺失为 null）', () => {
+    const detail = buildServiceDetail(MD, [
+      { name: 'dzmd_ctp', state: 'Crashed', message: 'exit_code=9 signal=11' },
+      { name: 'dzmd_xtp', state: 'Running', message: '   ' },
+      { name: 'dzmd_third', state: 'Running' },
+    ], true, null)
+    expect(detail.level).toBe('danger')
+    expect(detail.processRows.map(row => row.reason)).toEqual([
+      'exit_code=9 signal=11',
+      null,
+      null,
+    ])
   })
 
   it('checks 键按服务隔离：TD 读 checks.td、STG 读 checks.stg，互不串用', () => {

@@ -442,7 +442,7 @@ body {
 .topbar__resource--svc:hover .res-label { color: var(--text-default); }
 /* 徽章在 `.topbar__resources`（overflow:hidden）里，外环会被裁成开口框；与顶栏两枚图标
    按钮同因：内缩到按钮内侧。背景 transparent，环压在顶栏底色上，无对比度代价。
-   这是全仓「刻意内缩」例外的第三处，focusRing.spec.ts 逐条 pin 住。 */
+   与 `.topbar__notify` / `.topbar__theme` 同属顶栏的刻意内缩例外，focusRing.spec.ts 逐条 pin 住。 */
 .topbar__resource--svc:focus-visible {
   outline-offset: calc(-1 * var(--spacer-2));
 }
@@ -482,7 +482,8 @@ body {
 /* 统一四态之未知态（#1127）：中性色 + 横线图标，不套任何状态色。 */
 .topbar__resource--unknown .res-value,
 .topbar__resource--unknown .res-icon { color: var(--text-tertiary); }
-/* 不可判读（快照未到 / 指标不可用 / 服务状态未知）：中性色，不得用状态色或 0 冒充数据。
+/* 资源指标不可判读（快照未到 / 指标不可用）：中性色，不得用状态色或 0 冒充数据；
+   服务徽章的未知态由上方 `--unknown` 承担（#1127 四态）。
    必须在**本文件**而不能留在 Topbar.vue 的 scoped 块里：`.res-value` / `.res-icon` 由子组件
    TopbarMetricBadge / 内联渲染，父组件的 scoped 规则按末选择器加父 scope 属性，够不到这些
    节点（静默失效，测试只断言 class 也抓不到）。 */
