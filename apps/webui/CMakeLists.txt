@@ -46,6 +46,8 @@ add_library(dzweb_obj OBJECT
     process_controller.cpp
     process_mirror.cpp
     logical_position_service.cpp
+    position_matching.cpp
+    position_matching_source.cpp
     system_alerts_checks.cpp
     system_alerts_service.cpp
     notify_controller.cpp
@@ -164,11 +166,12 @@ foreach(testfile ${WEBUI_TESTS})
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
-    if(testname MATCHES "^(td_|data_browser|data_import)")
-        # 契约 rest §2.9 / §2.11 / §2.12 的读写测试必须用**真 schema** 建库（tdstore /
-        # marketstore 单源声明）：手抄 DDL 会让 schema 漂移在测试里静默通过。data_browser_*
-        # 与 data_import_* 用例只用 marketstore 建行情库（不建 trade.db），与 td_* 共用同一
-        # 条件，保持「真 schema 建库」一处判定、不另立第二套链接规则。
+    if(testname MATCHES "^(td_|data_browser|data_import|position_matching|system_alerts_service)")
+        # 契约 rest §2.9 / §2.11 / §2.12 的读写测试与 #1126 持仓匹配/评估集成测试必须用
+        # **真 schema** 建库（tdstore / marketstore 单源声明）：手抄 DDL 会让 schema 漂移在
+        # 测试里静默通过。data_browser_* 与 data_import_* 用例只用 marketstore 建行情库
+        # （不建 trade.db），与 td_* 共用同一条件，保持「真 schema 建库」一处判定、不另立
+        # 第二套链接规则。
         target_link_libraries(dzweb_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # MSVC C4702（gtest + nlohmann::json）豁免已收敛到 cmake/DzTest.cmake 的

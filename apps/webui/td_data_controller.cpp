@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "td_history_query.h"
+#include "td_account_scope.h"
 #include "td_read_db.h"
 #include "td_session_guard.h"
 
@@ -498,17 +499,15 @@ std::vector<std::string> TdCtrl::dashboard_account_scope() const {
     // 投影 `prune_gateways_not_in(dztd_*)`（契约 td-config §5），端点读到的投影就是求交后的
     // 结果。两处各判一次「网关是否已注册」= 同一事实两份定义（AGENTS §三.4），且两份的来源
     // （进程配置全量 map vs 进程镜像条目）在启动窗口里会给出不同答案。
-    if (registry_ == nullptr || !registry_->available()) {
-        // 降级窗口：注册表不可信时空投影不能宣告「没有账户」（与交易账户页降级口径一致），
-        // 回退在线（Ready）集合。信封 online_accounts 与委托/成交/统计仍走在线口径。
-        return domain_->online_accounts();
-    }
-    // entries() 按 account_id 升序（契约 rest §2.9.9）→ 结果有序、无重复。
+    //
+    // 范围单点在 `td_account_scope.h` 的 `td_dashboard_account_scope`（后台评估的持仓匹配
+    // 同用一处）；注册表不可用时回退在线（Ready）集合（注册表不可信时空投影不能宣告
+    // 「没有账户」）。信封 online_accounts 与委托/成交/统计仍走在线口径。
     // 已知限制：启动窗口里注册表可能先从 platform.db 恢复出「已移除网关」的条目，首个
     // `RTN_PROCESS_CONFIG` 全量帧 prune 并广播 `data_changed{td}` 后收敛（ADR 0079 Amend）；
     // 该窗口内交易账户页仍在等进程配置快照（展示加载态），因此不出现「一页有账户、一页没有」
     // 的稳态分歧。
-    return registry_->account_ids();
+    return td_dashboard_account_scope(registry_.get(), domain_->online_accounts());
 }
 
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,

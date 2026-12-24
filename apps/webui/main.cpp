@@ -559,6 +559,7 @@ int main(int argc, char* argv[]) {
         notify_domain->on_notify_ui(payload);
     };
     system_alerts_options.online_accounts = [td_domain]() { return td_domain->online_accounts(); };
+    system_alerts_options.trade_db_path = trade_db_path_cb;
     auto system_alerts_service = std::make_shared<dztrader::webui::SystemAlertsService>(
         *mirror_store, *process_mirror, *td_account_registry, *logical_position_service, *ws_ctrl,
         std::move(system_alerts_options));

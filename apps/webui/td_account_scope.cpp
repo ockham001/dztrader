@@ -1,5 +1,7 @@
 #include "td_account_scope.h"
 
+#include "td_account_registry.h"
+
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 
@@ -24,6 +26,16 @@ std::string placeholders(size_t count) {
 }
 
 }  // namespace
+
+std::vector<std::string> td_dashboard_account_scope(
+    const TdAccountRegistry* registry, const std::vector<std::string>& online_accounts) {
+    if (registry == nullptr || !registry->available()) {
+        // 降级窗口：注册表不可信时空投影不能宣告「没有账户」；回退在线（Ready）集合。
+        return online_accounts;
+    }
+    // entries() 按 account_id 升序（契约 rest §2.9.9）→ 结果有序、无重复。
+    return registry->account_ids();
+}
 
 std::map<std::string, std::string> td_account_anchor_days(
     sqlite3* db, const std::vector<std::string>& account_ids, bool* ok) {
