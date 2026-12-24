@@ -1,6 +1,7 @@
 /**
  * @file dz_live_cli.cpp
- * @brief 实机验证用的帧注入工具（#561）：向事件通道写下单/撤单请求，或查一个合约的实时行情。
+ * @brief
+ * 实机验证用的帧注入工具（#561）：向事件通道写下单/撤单/账户就绪请求，或查一个合约的实时行情。
  *
  * **这是验证工具，不是生产进程。** 它绕过策略 SDK 的上下文/引擎，直接把契约帧写进 event
  * 通道——td 网关看到的东西与策略下单时**完全一样**（同帧类型、同 payload、同
@@ -11,6 +12,11 @@
  *   place  <account> <instrument> <price> <volume> [long|short]   写 TD_ORDER_REQ，打印 order_id
  *   cancel <account> <order_id>                                   写 TD_ORDER_CANCEL_REQ
  *   quote  <instrument>                                           查一个合约的最新价/涨跌停
+ *   account-ready <account> <YYYY-MM-DD> <gateway>                写 ACCOUNT_STATUS Ready 帧
+ *
+ * account-ready 面向隔离验证栈: 注入 ACCOUNT_STATUS Ready 帧，使 dzweb 的在线账户集合
+ * 包含该 (account, 交易日, gateway)。真实栈的 Ready 由 td 网关登录链推送；本命令不是
+ * 生产替代，也不改变生产路径。
  *
  * 前置:
  *   - `DZTRADER_HOME` 指向**正在运行的栈**（event 通道由 master 创建；open_only 失败即提示）
@@ -27,6 +33,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -35,9 +42,11 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
 #include <dztrader/core/path.h>
+#include <dztrader/date_time/date.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/struct.h>
 
 #include "tools/live_frame_build.h"
 
@@ -57,6 +66,12 @@ void usage() {
                  "  dz_live_cli cancel <account> <order_id>\n"
                  "  dz_live_cli quote  <instrument> [--md-user U --md-password P "
                  "--md-broker B --md-front tcp://host:port]\n"
+                 "  dz_live_cli account-ready <account> <YYYY-MM-DD> <gateway>\n"
+                 "\n"
+                 "account-ready (verify tool): injects an ACCOUNT_STATUS Ready frame into\n"
+                 "an isolated verify stack so dzweb sees the account online; on a real stack\n"
+                 "Ready is pushed by the td gateway login chain. It is not a production\n"
+                 "replacement and does not change the production path.\n"
                  "\n"
                  "env:\n"
                  "  DZTRADER_HOME   must point at the running stack home (required)\n"
@@ -160,6 +175,73 @@ int cmd_cancel(int argc, char** argv) {
     ew->writer.notify_subscribers();
     std::printf("cancel sent account=%s order_id=%lld\n", req.account_id,
                 static_cast<long long>(order_id));
+    return 0;
+}
+
+/// 严格解析 `YYYY-MM-DD`（恰好 10 字符）并校验真实日历日（含闰年 / 月末）；非法返回 nullopt。
+std::optional<dztrader::Date> parse_iso_date(const std::string& text) {
+    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
+        return std::nullopt;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (i == 4 || i == 7) {
+            continue;
+        }
+        const char c = text[static_cast<std::string::size_type>(i)];
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+    }
+    const int y =
+        (text[0] - '0') * 1000 + (text[1] - '0') * 100 + (text[2] - '0') * 10 + (text[3] - '0');
+    const int m = (text[5] - '0') * 10 + (text[6] - '0');
+    const int d = (text[8] - '0') * 10 + (text[9] - '0');
+    try {
+        return dztrader::Date::from_year_month_day(y, m, d);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
+int cmd_account_ready(int argc, char** argv) {
+    if (argc != 5) {
+        usage();
+        return kExitUsage;
+    }
+    const std::string account_id(argv[2]);
+    const std::string day(argv[3]);
+    const std::string gateway_name(argv[4]);
+    if (account_id.empty()) {
+        std::fprintf(stderr, "error: account_id must not be empty\n");
+        usage();
+        return kExitUsage;
+    }
+    if (gateway_name.empty()) {
+        std::fprintf(stderr, "error: gateway_name must not be empty\n");
+        usage();
+        return kExitUsage;
+    }
+    const auto date = parse_iso_date(day);
+    if (!date.has_value()) {
+        std::fprintf(stderr,
+                     "error: date must be YYYY-MM-DD and a valid calendar day, got \"%s\"\n",
+                     day.c_str());
+        usage();
+        return kExitUsage;
+    }
+    auto ew = open_event_writer();
+    if (!ew.has_value()) {
+        return kExitNoChannel;
+    }
+    const DzAccountStatus status = dztrader::ctp::live::build_account_ready(
+        account_id, static_cast<DzDate>(*date), gateway_name);
+    if (!ew->writer.write_frame(DZ_FRAME_ACCOUNT_STATUS, status)) {
+        std::fprintf(stderr, "error: write account-ready frame failed\n");
+        return kExitWriteFailed;
+    }
+    ew->writer.notify_subscribers();
+    std::printf("account_ready account=%s date=%s epoch=%d gateway=%s\n", status.account_id,
+                day.c_str(), static_cast<int>(status.date), status.gateway_name);
     return 0;
 }
 
@@ -315,6 +397,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "cancel") {
         return cmd_cancel(argc, argv);
+    }
+    if (cmd == "account-ready") {
+        return cmd_account_ready(argc, argv);
     }
     if (cmd == "quote") {
         return cmd_quote(argc, argv);

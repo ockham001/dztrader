@@ -6,10 +6,11 @@
  * 帧与策略 SDK 的 `dz_place_order` / `dz_cancel_order` 不同形，那它验证的就是另一条路径，
  * 结论对生产没有意义——而实机往返是分钟级，靠实机才发现不对太贵。
  *
- * 因此这里钉两件事：
+ * 因此这里钉三件事：
  * 1. 字段映射（账户/合约/价格/手数/方向/价格类型/开平）与 CLI 入参一致；
  * 2. 帧里**没有**意外字段（reserved 为零、备注为空），且策略标识用保留值 `/manual`
- *    ——验证动作由人触发，不属于任何策略（ADR 0041）。
+ *    ——验证动作由人触发，不属于任何策略（ADR 0041）；
+ * 3. account-ready 帧的字段映射与账户/网关卡定长数组的截断拷贝（#1135）。
  */
 
 #include "tools/live_frame_build.h"
@@ -20,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/data_type.h>
+#include <dztrader/struct.h>
 
 namespace dztrader::ctp::live {
 namespace {
@@ -86,6 +88,30 @@ TEST(LiveFrameBuildTest, CancelReqEmptyAccountStaysEmpty) {
     const auto req = build_cancel_req("", /*order_id=*/1);
     EXPECT_STREQ(req.account_id, "");
     EXPECT_EQ(req.order_id, 1);
+}
+
+TEST(LiveFrameBuildTest, AccountReadyMapsEveryFieldFromInput) {
+    // 期望值独立于被测实现: 20811 = 2026-12-24（距纪元天数）。gateway_name 用与
+    // account_id 不同的非空串，避免两个定长字段映射互换时仍通过。
+    constexpr DzDate kEpochDay = static_cast<DzDate>(20811);
+    const DzAccountStatus status = build_account_ready("116949", kEpochDay, "dztd_ctp");
+    EXPECT_STREQ(status.account_id, "116949");
+    EXPECT_STREQ(status.gateway_name, "dztd_ctp");
+    EXPECT_EQ(status.date, kEpochDay);
+    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
+}
+
+TEST(LiveFrameBuildTest, AccountReadyTruncatesOversizedIdentityFields) {
+    // 两个定长身份字段超出容量时按 copy_string(truncate=true) 截断并保证 NUL 结尾；
+    // date 原样落在 DzDate 字段（不经过任何日期换算）。
+    constexpr DzDate kEpochDay = static_cast<DzDate>(12345);
+    const std::string long_account(sizeof(DzAccountId) + 8, 'a');
+    const std::string long_gateway(sizeof(DzInstanceId) + 8, 'g');
+    const DzAccountStatus status = build_account_ready(long_account, kEpochDay, long_gateway);
+    EXPECT_EQ(std::string(status.account_id), std::string(sizeof(DzAccountId) - 1, 'a'));
+    EXPECT_EQ(std::string(status.gateway_name), std::string(sizeof(DzInstanceId) - 1, 'g'));
+    EXPECT_EQ(status.date, kEpochDay);
+    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
 }
 
 }  // namespace

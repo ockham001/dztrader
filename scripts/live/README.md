@@ -30,6 +30,22 @@ $B/dz_live_cli place 116949 IF2612 4000 1
 $B/dz_live_cli cancel 116949 <order_id>
 ```
 
+### 隔离验证栈：注入账户 Ready（`account-ready`）
+
+隔离验证栈默认 `auto_login.enabled=false`，td 网关不会登录真实柜台，dzweb 的在线账户集合为空
+（页面看不到持仓 / 委托 / 资金）。用 `account-ready` 写一条 `DZ_FRAME_ACCOUNT_STATUS`（state=Ready）帧，
+让 dzweb 的账户状态广播可见：
+
+```bash
+# 前提：./scripts/verify-stack.sh start 已起隔离栈（前台持有），并打印 home / run 路径
+B=build/linux/x86_64/Release
+DZTRADER_HOME=<isolated verify_home> $B/dz_live_cli account-ready <account_id> <YYYY-MM-DD> <gateway_name>
+```
+
+`<gateway_name>` 是 `dztraderd.json` 的 `td` 段里该账户所属的网关名（如 `dztd_ctp`）。
+**它只用于隔离验证栈的 UI 验收**：真实栈的 Ready 由 td 网关登录链在柜台登录成功后推送，不要用注入替代真实登录。
+`DZTRADER_HOME` 必须指向正在运行的隔离栈 home（与 `./scripts/verify-stack.sh start` 打印的 `home=` 一致）。
+
 ## 必须知道的三件事
 
 1. **交易时段**。休市时柜台回 `26:当前状态禁止此项操作`，看起来像代码坏了但不是。

@@ -11,6 +11,7 @@
 #   2. Chromium：--chrome / CHROME_PATH / Playwright 缓存（~/.cache/ms-playwright、%LOCALAPPDATA%/ms-playwright）
 #      与系统通用安装位置；或 --cdp 复用已开浏览器
 #   3. 栈可达：--base（默认 http://127.0.0.1:8080）的 /health 返回 2xx
+#      （无系统 Chrome / 想避开宿主 8080 时：./scripts/verify-stack.sh start，--help 看选项与清理）
 #   4. 登录凭据：--token / DZ_SMOKE_TOKEN，或 --pass / DZ_SMOKE_PASS（--user 默认 admin）
 #
 # 退出码: 0=通过；1=有 finding（STRICT 下前置不满足也是 1）；2=环境/参数错误；3=SKIP
@@ -42,6 +43,7 @@
 # 自测（`--selftest`）：用假 PATH（假 node）+ 假 HOME + 假 base URL 覆盖「缺 Chromium -> SKIP」、
 # 「栈不可达 -> SKIP」、「STRICT=1 同场景 -> 非 0」、「node 过旧 -> SKIP」、rc=0/1 透传，
 # 以及「假 HOME 下只命中 Playwright 缓存（不碰真浏览器/真 HOME）」与显式 --chrome/CHROME_PATH 优先级；
+# 缺栈 / 缺凭据的提示必须指向 ./scripts/verify-stack.sh（隔离验证栈入口，#1135）。
 # **不依赖真实浏览器、真实登录或真实栈**（#864 时系统安装路径无 Chrome/Chromium、只有 firefox，
 # token 已过期；#1101 的 Playwright 缓存用例用假 HOME，不读宿主真实缓存）。
 
@@ -221,6 +223,13 @@ SEL_FAKE_NODE
     rc=$?
     sel_assert "unreachable stack -> SKIP" "$rc" "$EXIT_SKIP" "$out" \
         'precondition stack: MISSING.*127\.0\.0\.1:9' 'precondition chromium: MISSING'
+    if printf '%s\n' "$out" | grep -qF -- 'verify-stack.sh'; then
+        printf 'selftest ok unreachable stack hint mentions verify-stack.sh\n'
+    else
+        printf 'selftest FAIL unreachable stack hint lacks verify-stack.sh\n--- output ---\n%s\n' \
+            "$out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
 
     # 3) STRICT=1：同一场景（栈不可达）必须变成非 0，且**不再**打 SKIP。
     out="$(PATH="$sel_tmp/bin:$PATH" FAKE_NODE_HEALTH_RC=1 DZ_SMOKE_UI_STRICT=1 \
@@ -272,6 +281,13 @@ SEL_FAKE_NODE
     rc=$?
     sel_assert "missing credentials -> SKIP" "$rc" "$EXIT_SKIP" "$out" \
         'precondition credentials: MISSING' 'precondition credentials: ok'
+    if printf '%s\n' "$out" | grep -qF -- 'verify-stack.sh'; then
+        printf 'selftest ok missing credentials hint mentions verify-stack.sh\n'
+    else
+        printf 'selftest FAIL missing credentials hint lacks verify-stack.sh\n--- output ---\n%s\n' \
+            "$out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
 
     # 10) 以 `-` 开头的**取值**是合法的（`--settle -1`）：不能把取值当未知选项拒掉。
     out="$(PATH="$sel_tmp/bin:$PATH" FAKE_NODE_RUN_RC=0 env -u DZ_SMOKE_TOKEN -u DZ_SMOKE_PASS \
@@ -580,6 +596,9 @@ elif "$node_bin" -e 'const s = AbortSignal.timeout(3000); fetch(process.argv[1],
 else
     say "precondition stack: MISSING (${base}/health unreachable;"
     say "  start it with: DZTRADER_HOME=<dir inside the project> ./scripts/run-dev.sh)"
+    say "  or use the isolated verification stack: ./scripts/verify-stack.sh start"
+    say "  (prints base_url/user/pass; ./scripts/verify-stack.sh --help for options and cleanup;"
+    say "  never touches port 8080)"
     missing+=("stack")
 fi
 
@@ -591,6 +610,8 @@ elif [ -n "$smoke_pass" ]; then
 else
     say "precondition credentials: MISSING (set DZ_SMOKE_TOKEN, or DZ_SMOKE_USER + DZ_SMOKE_PASS,"
     say "  or pass --token / --user / --pass)"
+    say "  isolated stack: ./scripts/verify-stack.sh status prints user/pass (start prints them);"
+    say "  pass them with --user / --pass"
     missing+=("credentials")
 fi
 
