@@ -17,6 +17,13 @@ import {
   makeSysmonSnapshot,
 } from '@/test-utils/sysmonSnapshot'
 import type { ProcessConfig, ProcessState } from '@/types/api'
+import type {
+  SystemAlertsCheck,
+  SystemAlertsCheckLevel,
+  SystemAlertsIssue,
+  SystemAlertsPayload,
+} from '@/types/generated'
+import { useSystemAlertsStore } from '@/stores/systemAlerts'
 import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 vi.mock('@/api/sysmon', () => ({
@@ -50,8 +57,12 @@ const stubs = {
 /** 已挂载的 wrapper：用例结束统一卸载（全局顶栏有 WS store 订阅，避免跨用例泄漏） */
 const mountedWrappers: VueWrapper[] = []
 
-async function mountTopbar(): Promise<VueWrapper> {
-  const wrapper = mount(Topbar, { global: { stubs } })
+async function mountTopbar(attach = false): Promise<VueWrapper> {
+  const wrapper = mount(Topbar, {
+    global: { stubs },
+    // 焦点还原用例需要真实挂到 document 上（jsdom 对游离元素 .focus() 是 no-op）
+    ...(attach ? { attachTo: document.body } : {}),
+  })
   mountedWrappers.push(wrapper)
   await flushPromises()
   return wrapper
@@ -64,6 +75,9 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const wrapper of mountedWrappers.splice(0)) wrapper.unmount()
+  // 明细面板经 Modal Teleport 到 body；卸载即应清空，残留会污染后续用例（#1119 口径）
+  for (const overlay of document.body.querySelectorAll('.modal-overlay')) overlay.remove()
+  document.body.innerHTML = ''
   vi.unstubAllGlobals()
 })
 
@@ -93,6 +107,105 @@ function iconUrlOf(wrapper: VueWrapper, id: 'resCpu' | 'resMem' | 'resNtp'): str
 /** 资源区直接子元素（顺序 = MD/TD/STG → 分隔线 → CPU/MEM/时钟偏差） */
 function resourceChildren(wrapper: VueWrapper) {
   return wrapper.findAll('#topbarResources > *')
+}
+
+// ===== 服务徽章（MD / TD / STG）断言助手 =====
+
+const SERVICE_ANCHORS = ['resMd', 'resTd', 'resStg'] as const
+type ServiceAnchor = typeof SERVICE_ANCHORS[number]
+const LEVEL_TEXT = { normal: '正常', warn: '警告', danger: '故障', unknown: '未知' } as const
+
+function serviceBadge(wrapper: VueWrapper, id: ServiceAnchor) {
+  return wrapper.find(`#${id}`)
+}
+
+/**
+ * 模拟 WS process_status 帧到达（与 wsHandlers 一样走 store 的 applyProcessStatus）。
+ * 同步把本次条目合并进 process_config 镜像：策略条目由 `category == "strategy"` 判定
+ * （契约 process ProcessConfig，#1005），其余条目给合法非策略配置；process store 在 configs
+ * 初始化后会忽略未注册进程的 status，故必须同时维护 configs。默认把 `stg_demo` 当策略示例。
+ */
+const DEFAULT_STRATEGY_NAMES = ['stg_demo']
+
+function applyStatuses(
+  entries: Array<{ name: string; state: ProcessState; message?: string }>,
+  strategyNames: readonly string[] = DEFAULT_STRATEGY_NAMES,
+): void {
+  const store = useProcessStore()
+  const configs: Record<string, ProcessConfig> = { ...store.configs }
+  for (const entry of entries) {
+    if (configs[entry.name] === undefined) {
+      configs[entry.name] = strategyNames.includes(entry.name) ? strategyConfig() : nonStrategyConfig()
+    }
+  }
+  store.applyProcessConfig(configs)
+  for (const entry of entries) {
+    store.applyProcessStatus({ ...entry, pid: entry.state === 'Running' ? 100 : 0 })
+  }
+}
+
+function expectLevel(badge: ReturnType<typeof serviceBadge>, level: keyof typeof LEVEL_TEXT): void {
+  expect(badge.attributes('data-level')).toBe(level)
+  expect(badge.classes()).toContain(`topbar__resource--${level}`)
+  expect(badge.attributes('aria-label')).toContain(LEVEL_TEXT[level])
+}
+
+function expectNeutralUnknown(badge: ReturnType<typeof serviceBadge>): void {
+  expect(badge.exists()).toBe(true)
+  expect(badge.classes()).toContain('topbar__resource--unknown')
+  expect(badge.classes()).not.toContain('topbar__resource--normal')
+  expect(badge.classes()).not.toContain('topbar__resource--warn')
+  expect(badge.classes()).not.toContain('topbar__resource--danger')
+  // 未知不是 unavailable 资源态，也不写 data-level 缺失：走统一四态的 unknown
+  expect(badge.classes()).not.toContain('topbar__resource--unavailable')
+  expect(badge.attributes('data-level')).toBe('unknown')
+  expect(badge.attributes('aria-label')).toContain('未知')
+  expect(badge.attributes('title')).toContain('未知')
+}
+
+/** 后端 system_alerts 载荷工厂（字段与契约 webui-ws §2.6 / 生成类型一致） */
+function checkOf(level: SystemAlertsCheckLevel = 'normal', issues: SystemAlertsIssue[] = []): SystemAlertsCheck {
+  return { level, issues }
+}
+
+function makeAlerts(overrides: {
+  md?: SystemAlertsCheck
+  td?: SystemAlertsCheck
+  stg?: SystemAlertsCheck
+  positions_ready?: boolean
+  positions_reason?: string
+} = {}): SystemAlertsPayload {
+  return {
+    evaluated_at: 1_767_000_000_000,
+    positions_ready: overrides.positions_ready ?? true,
+    ...(overrides.positions_reason === undefined ? {} : { positions_reason: overrides.positions_reason }),
+    checks: {
+      md: overrides.md ?? checkOf(),
+      td: overrides.td ?? checkOf(),
+      stg: overrides.stg ?? checkOf(),
+    },
+    positions: [],
+  }
+}
+
+function applyAlerts(payload: unknown): boolean {
+  return useSystemAlertsStore().applyPayload(payload)
+}
+
+function overlayEl(): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>('.modal-overlay')
+}
+
+function dialogEl(): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>('.ds-dialog')
+}
+
+function dialogText(): string {
+  return dialogEl()?.textContent ?? ''
+}
+
+function issue(key: string, level: 'warn' | 'unknown', text: string): SystemAlertsIssue {
+  return { key, level, text }
 }
 
 // ===== layout.css 断言助手（响应式不可见性只能从样式表断言）=====
@@ -130,6 +243,15 @@ function ruleBody(selector: string): string {
     if (rule.selectors.some(part => part.trim() === selector)) body += `${rule.toString()}\n`
   })
   return body
+}
+
+/** 匹配单个选择器（含逗号列表中的一项）的规则声明文本（用于四态颜色 / 焦点环断言） */
+function declarationsFor(selector: string): string {
+  let out = ''
+  CSS_ROOT.walkRules((rule) => {
+    if (rule.selectors.some(part => part.trim() === selector)) out += `${rule.toString()}\n`
+  })
+  return out
 }
 
 /** 某选择器在指定媒体块内的规则体（同一档位可能有多个块，取包含该选择器的那个） */
@@ -483,14 +605,23 @@ describe('Topbar 宽窄行为（纯 CSS：三枚徽章任何宽度都常驻，�
     const iconRule = CSS_ROOT.toString().match(/\.topbar__metric \.res-icon \{([^}]*)\}/)?.[1] ?? ''
     expect(iconRule).toContain('color: var(--text-secondary)')
     expect(iconRule).not.toContain('animation')
-    const warnIconRule = CSS_ROOT.toString().match(
-      /\.topbar__metric\.topbar__resource--warn \.res-icon,[\s\S]*?\{([^}]*)\}/,
-    )?.[1] ?? ''
-    expect(warnIconRule).toContain('animation: none')
     const ntpNormalRule = CSS_ROOT.toString().match(
       /\.topbar__metric--ntp\.topbar__resource--normal \.res-value \{([^}]*)\}/,
     )?.[1] ?? ''
     expect(ntpNormalRule).toContain('color: var(--status-success-on-surface)')
+    // #1127：统一四态后服务 / 指标徽章一律不闪烁——旧 blink keyframes 与所有徽章
+    // animation 声明都必须消失；连接状态点的 pulse-dot 是另一码事，保留。
+    expect(LAYOUT_CSS_SOURCE).not.toContain('@keyframes blink')
+    expect(LAYOUT_CSS_SOURCE).not.toContain('animation: blink')
+    const animatedBadgeSelectors: string[] = []
+    CSS_ROOT.walkRules((rule) => {
+      if (!rule.selectors.some(selectorPart => /topbar__(resource|metric)|\.res-(icon|value)/.test(selectorPart))) return
+      rule.walkDecls('animation', () => {
+        animatedBadgeSelectors.push(rule.selector)
+      })
+    })
+    expect(animatedBadgeSelectors).toEqual([])
+    expect(declarationsFor('.topbar__conn-dot')).toContain('animation: pulse-dot')
   })
 })
 
@@ -499,54 +630,6 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     // 资源快照与 #199 无关：固定给成功响应，避免 REST 失败噪声
     vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot())
   })
-
-  const SERVICE_ANCHORS = ['resMd', 'resTd', 'resStg'] as const
-  type ServiceAnchor = typeof SERVICE_ANCHORS[number]
-
-  function serviceBadge(wrapper: VueWrapper, id: ServiceAnchor) {
-    return wrapper.find(`#${id}`)
-  }
-
-  /**
-   * 模拟 WS process_status 帧到达（与 wsHandlers 一样走 store 的 applyProcessStatus）。
-   * 同步把本次条目合并进 process_config 镜像：策略条目由 `category == "strategy"` 判定
-   * （契约 process ProcessConfig，#1005），其余条目给合法非策略配置；process store 在 configs
-   * 初始化后会忽略未注册进程的 status，故必须同时维护 configs。默认把 `stg_demo` 当策略示例。
-   */
-  const DEFAULT_STRATEGY_NAMES = ['stg_demo']
-
-  function applyStatuses(
-    entries: Array<{ name: string; state: ProcessState }>,
-    strategyNames: readonly string[] = DEFAULT_STRATEGY_NAMES,
-  ): void {
-    const store = useProcessStore()
-    const configs: Record<string, ProcessConfig> = { ...store.configs }
-    for (const entry of entries) {
-      if (configs[entry.name] === undefined) {
-        configs[entry.name] = strategyNames.includes(entry.name) ? strategyConfig() : nonStrategyConfig()
-      }
-    }
-    store.applyProcessConfig(configs)
-    for (const entry of entries) {
-      store.applyProcessStatus({ ...entry, pid: entry.state === 'Running' ? 100 : 0 })
-    }
-  }
-
-  function expectLevel(badge: ReturnType<typeof serviceBadge>, level: string): void {
-    expect(badge.attributes('data-level')).toBe(level)
-    expect(badge.classes()).toContain(`topbar__resource--${level}`)
-  }
-
-  function expectNeutralUnknown(badge: ReturnType<typeof serviceBadge>): void {
-    expect(badge.exists()).toBe(true)
-    expect(badge.classes()).toContain('topbar__resource--unavailable')
-    expect(badge.classes()).not.toContain('topbar__resource--normal')
-    expect(badge.classes()).not.toContain('topbar__resource--warn')
-    expect(badge.classes()).not.toContain('topbar__resource--danger')
-    // 未知不是色标等级：不写 data-level（与资源徽章的「不可用」一致）
-    expect(badge.attributes('data-level')).toBeUndefined()
-    expect(badge.attributes('title')).toContain('未知')
-  }
 
   it('镜像未到达 / 无任何进程：MD / TD / STG 均为中性「未知」，不得默认绿', async () => {
     const wrapper = await mountTopbar()
@@ -684,17 +767,18 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     expectLevel(serviceBadge(wrapper, 'resMd'), 'danger')
   })
 
-  it('未知态不闪烁：只带中性类，不含 layout.css 挂 animation 的 warn / danger 类', async () => {
+  it('未知态走统一 unknown 类（中性色 + 横线），不命中任何状态色；启动中才走 warn', async () => {
     const wrapper = await mountTopbar()
 
     for (const id of SERVICE_ANCHORS) {
       const classes = serviceBadge(wrapper, id).classes()
       expect(classes).not.toContain('topbar__resource--warn')
       expect(classes).not.toContain('topbar__resource--danger')
-      expect(classes).toContain('topbar__resource--unavailable')
+      expect(classes).not.toContain('topbar__resource--unavailable')
+      expect(classes).toContain('topbar__resource--unknown')
     }
 
-    // 真实告警才允许命中闪烁规则（layout.css：.topbar__resource--warn/--danger .res-icon 才有 animation）
+    // 真实告警才命中 warn 状态类
     applyStatuses([{ name: 'dzmd_ctp', state: 'Starting' }])
     await wrapper.vm.$nextTick()
     expect(serviceBadge(wrapper, 'resMd').classes()).toContain('topbar__resource--warn')
@@ -720,6 +804,421 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
       expect(wrapper.findAll(`#${id}`)).toHaveLength(1)
     }
     expect(wrapper.findAll('.topbar__resource--svc')).toHaveLength(3)
+  })
+})
+
+// ===== #1127：统一四态、system_alerts 合并与明细面板 =====
+
+async function openServicePanel(wrapper: VueWrapper, id: ServiceAnchor): Promise<void> {
+  await serviceBadge(wrapper, id).trigger('click')
+  await flushPromises()
+}
+
+async function pressEscOnDocument(): Promise<void> {
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  await flushPromises()
+}
+
+describe('Topbar 服务徽章四态、system_alerts 合并与明细面板（#1127）', () => {
+  beforeEach(() => {
+    vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot())
+  })
+
+  it('四态使用统一 class / data-level / 图标 / 可访问名：normal 勾、warn 三角、danger 叉、unknown 横线', async () => {
+    const wrapper = await mountTopbar()
+    const md = serviceBadge(wrapper, 'resMd')
+    const mdIcon = () => md.find('.res-icon')
+    const mdIconHtml = () => mdIcon().html()
+
+    // 首条 system_alerts 到达前：Running 进程即 normal（既有行为），图标为对勾
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    await wrapper.vm.$nextTick()
+    expectLevel(md, 'normal')
+    expect(md.attributes('aria-label')).toBe('行情源（MD）状态：正常')
+    expect(mdIcon().attributes('data-icon-level')).toBe('normal')
+    expect(mdIconHtml()).toContain('points="20 6 9 17 4 12"')
+    expect(md.attributes('aria-haspopup')).toBe('dialog')
+    expect(md.attributes('aria-expanded')).toBe('false')
+
+    // warn：警告三角 + 后端 issue 中文文案
+    applyAlerts(makeAlerts({
+      md: checkOf('warn', [issue('md_window_not_ready', 'warn', '行情源登录窗口内尚未就绪')]),
+    }))
+    await wrapper.vm.$nextTick()
+    expectLevel(md, 'warn')
+    expect(md.attributes('aria-label')).toBe('行情源（MD）状态：警告')
+    expect(mdIcon().attributes('data-icon-level')).toBe('warn')
+    expect(mdIconHtml()).toContain('M10.29 3.86')
+    expect(md.attributes('title')).toContain('后端检查：警告')
+    expect(md.attributes('title')).toContain('行情源登录窗口内尚未就绪')
+
+    // danger：故障叉（即使后端检查回到 normal，进程故障仍为 danger）
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Stopped' }])
+    applyAlerts(makeAlerts({ md: checkOf('normal') }))
+    await wrapper.vm.$nextTick()
+    expectLevel(md, 'danger')
+    expect(md.attributes('aria-label')).toBe('行情源（MD）状态：故障')
+    expect(mdIcon().attributes('data-icon-level')).toBe('danger')
+    expect(mdIconHtml()).toContain('x1="15" y1="9"')
+
+    // unknown：进程正常 + 后端 unknown → 最终未知（中性横线），不冒充正常
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    applyAlerts(makeAlerts({
+      md: checkOf('unknown', [issue('md_window_unknown', 'unknown', '行情源登录窗口检查数据不可用')]),
+    }))
+    await wrapper.vm.$nextTick()
+    expectNeutralUnknown(md)
+    expect(md.attributes('aria-label')).toBe('行情源（MD）状态：未知')
+    expect(mdIcon().attributes('data-icon-level')).toBe('unknown')
+    expect(mdIconHtml()).toContain('x1="8" y1="12" x2="16" y2="12"')
+    expect(md.attributes('title')).toContain('后端检查：未知')
+    expect(md.attributes('title')).toContain('行情源登录窗口检查数据不可用')
+  })
+
+  it('layout.css：四态颜色规则齐备、无徽章闪烁动画、服务徽章为可点击 button 且焦点环内缩', () => {
+    expect(declarationsFor('.topbar__resource--normal .res-icon')).toContain('color: var(--status-success-default)')
+    expect(declarationsFor('.topbar__resource--warn .res-icon')).toContain('color: var(--status-alert-default)')
+    expect(declarationsFor('.topbar__resource--danger .res-icon')).toContain('color: var(--status-error-default)')
+    expect(declarationsFor('.topbar__resource--unknown .res-icon')).toContain('color: var(--text-tertiary)')
+    const svcRule = declarationsFor('.topbar__resource--svc')
+    expect(svcRule).toContain('cursor: pointer')
+    expect(svcRule).toContain('padding: var(--spacer-2)')
+    expect(declarationsFor('.topbar__resource--svc:focus-visible'))
+      .toContain('outline-offset: calc(-1 * var(--spacer-2))')
+    expect(LAYOUT_CSS_SOURCE).not.toContain('@keyframes blink')
+  })
+
+  it('首条 system_alerts 到达前仅按进程聚合；到达后 checks.{md,td,stg} 只合并到对应服务', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([
+      { name: 'dzmd_ctp', state: 'Running' },
+      { name: 'dztd_ctp', state: 'Running' },
+      { name: 'stg_demo', state: 'Running' },
+    ])
+    await wrapper.vm.$nextTick()
+    // 首条到达前：三枚都只按进程（normal），无后端检查说明
+    for (const id of SERVICE_ANCHORS) expectLevel(serviceBadge(wrapper, id), 'normal')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).not.toContain('后端检查')
+
+    applyAlerts(makeAlerts({
+      md: checkOf('warn', [issue('md_only', 'warn', '行情源窗口告警')]),
+      td: checkOf('normal'),
+      stg: checkOf('normal'),
+    }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'warn')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('行情源窗口告警')
+    expectLevel(serviceBadge(wrapper, 'resTd'), 'normal')
+    expectLevel(serviceBadge(wrapper, 'resStg'), 'normal')
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).toContain('后端检查：正常')
+
+    applyAlerts(makeAlerts({
+      md: checkOf('normal'),
+      td: checkOf('warn', [issue('td_only', 'warn', '交易接口登录窗口告警')]),
+      stg: checkOf('unknown', [issue('stg_only', 'unknown', '策略持仓检查不可用')]),
+    }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'normal')
+    expectLevel(serviceBadge(wrapper, 'resTd'), 'warn')
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).toContain('交易接口登录窗口告警')
+    expectNeutralUnknown(serviceBadge(wrapper, 'resStg'))
+    expect(serviceBadge(wrapper, 'resStg').attributes('title')).toContain('策略持仓检查不可用')
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).not.toContain('策略持仓检查不可用')
+  })
+
+  it('合并优先级 danger > warn > unknown > normal：检查 unknown 而进程正常时最终未知', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    applyAlerts(makeAlerts({
+      md: checkOf('unknown', [issue('md_unknown', 'unknown', '行情源检查不可用')]),
+    }))
+    await wrapper.vm.$nextTick()
+    // 进程 Running（normal）+ 后端 unknown → unknown，title 仍保留进程状态
+    expectNeutralUnknown(serviceBadge(wrapper, 'resMd'))
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('dzmd_ctp 运行中')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('后端检查：未知')
+
+    // 后端恢复 normal → 全量替换后回到 normal
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'normal')
+
+    // 进程 danger + 后端 warn → danger
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Stopped' }])
+    applyAlerts(makeAlerts({ md: checkOf('warn', [issue('md_warn', 'warn', '行情源窗口告警')]) }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'danger')
+
+    // 进程 warn（Starting）+ 后端 normal → warn
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Starting' }])
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'warn')
+
+    // 进程 normal + 后端 warn → warn
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    applyAlerts(makeAlerts({ md: checkOf('warn', [issue('md_warn2', 'warn', '行情源窗口告警 2')]) }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'warn')
+  })
+
+  it('无匹配进程（进程未知）与检查合并：warn 提升为警告，normal / unknown 保持未知', async () => {
+    const wrapper = await mountTopbar()
+    // 只有 MD 进程：TD 进程未知
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+
+    applyAlerts(makeAlerts({ td: checkOf('warn', [issue('td_window', 'warn', '交易接口窗口未就绪')]) }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resTd'), 'warn')
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).toContain('无对应进程')
+
+    applyAlerts(makeAlerts({ td: checkOf('normal') }))
+    await wrapper.vm.$nextTick()
+    expectNeutralUnknown(serviceBadge(wrapper, 'resTd'))
+    // 进程未知 + 后端正常仍是未知，不得冒充正常
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).toContain('后端检查：正常')
+
+    applyAlerts(makeAlerts({ td: checkOf('unknown', [issue('td_unknown', 'unknown', '交易接口检查不可用')]) }))
+    await wrapper.vm.$nextTick()
+    expectNeutralUnknown(serviceBadge(wrapper, 'resTd'))
+    expect(serviceBadge(wrapper, 'resTd').attributes('title')).toContain('交易接口检查不可用')
+  })
+
+  it('system_alerts 全量替换：新载荷覆盖旧 issues / 级别，恢复 normal 后不残留旧 issue', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    applyAlerts(makeAlerts({
+      md: checkOf('warn', [issue('md_old', 'warn', '旧告警不应残留')]),
+    }))
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'warn')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('旧告警不应残留')
+
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'normal')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('后端检查：正常')
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).not.toContain('旧告警不应残留')
+
+    applyAlerts(makeAlerts({
+      md: checkOf('unknown', [issue('md_new', 'unknown', '新未知原因')]),
+    }))
+    await wrapper.vm.$nextTick()
+    expectNeutralUnknown(serviceBadge(wrapper, 'resMd'))
+    expect(serviceBadge(wrapper, 'resMd').attributes('title')).toContain('新未知原因')
+  })
+
+  it('三枚徽章是聚焦 / 激活用的原生 button，保留既有 dom-id 与可访问名语义', async () => {
+    const wrapper = await mountTopbar()
+    const expected: Array<[ServiceAnchor, string, string]> = [
+      ['resMd', '行情源', 'MD'],
+      ['resTd', '交易接口', 'TD'],
+      ['resStg', '策略', 'STG'],
+    ]
+    for (const [id, name, label] of expected) {
+      const badge = serviceBadge(wrapper, id)
+      const el = badge.element as HTMLElement
+      expect(el.tagName).toBe('BUTTON')
+      expect(badge.attributes('type')).toBe('button')
+      expect(badge.attributes('aria-haspopup')).toBe('dialog')
+      expect(badge.attributes('aria-expanded')).toBe('false')
+      expect(badge.attributes('aria-label')).toContain(name)
+      expect(badge.attributes('aria-label')).toContain(label)
+      expect(badge.attributes('aria-label')).toContain('状态：未知')
+      expect(badge.attributes('title')).toBeTruthy()
+      // 图标对读屏隐藏，语义由按钮可访问名承担
+      expect(badge.find('.res-icon').attributes('aria-hidden')).toBe('true')
+    }
+  })
+
+  it('点击徽章打开 Teleport 到 body 的统一明细面板，按所选服务列出进程行与后端 issues 中文文案', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([
+      { name: 'dzmd_ctp', state: 'Starting' },
+      { name: 'dzmd_xtp', state: 'Stopped', message: 'exit_code=137' },
+      { name: 'dztd_ctp', state: 'Running' },
+      { name: 'stg_demo', state: 'Running' },
+    ])
+    applyAlerts(makeAlerts({
+      md: checkOf('warn', [
+        issue('md_issue_a', 'warn', '行情源 A 登录窗口内尚未就绪'),
+        issue('md_issue_b', 'unknown', '行情源 B 状态镜像不可用'),
+      ]),
+      td: checkOf('warn', [issue('td_issue', 'warn', '交易接口问题不应出现在 MD 面板')]),
+    }))
+    await wrapper.vm.$nextTick()
+
+    await openServicePanel(wrapper, 'resMd')
+
+    const overlay = overlayEl()
+    expect(overlay).not.toBeNull()
+    expect(overlay!.closest('.topbar')).toBeNull()
+    expect(overlay!.parentElement).toBe(document.body)
+    const dialog = dialogEl()
+    expect(dialog).not.toBeNull()
+    expect(dialog!.getAttribute('role')).toBe('dialog')
+    expect(dialog!.getAttribute('aria-modal')).toBe('true')
+
+    const text = dialogText()
+    expect(text).toContain('行情源（MD）状态明细')
+    expect(text).toContain('dzmd_ctp')
+    expect(text).toContain('启动中')
+    expect(text).toContain('dzmd_xtp')
+    expect(text).toContain('已停止')
+    expect(text).toContain('原因：exit_code=137')
+    expect(text).toContain('行情源 A 登录窗口内尚未就绪')
+    expect(text).toContain('行情源 B 状态镜像不可用')
+    expect(text).not.toContain('交易接口问题不应出现在 MD 面板')
+
+    const status = document.body.querySelector<HTMLElement>('[data-test="detail-status"]')
+    // 进程最差为 Stopped（danger），后端 warn 不降低等级 → 故障
+    expect(status?.getAttribute('data-level')).toBe('danger')
+    expect(status?.textContent).toContain('故障')
+
+    const processRows = [...document.body.querySelectorAll<HTMLElement>('[data-test="detail-process-row"]')]
+    expect(processRows.map(row => row.dataset.process)).toEqual(['dzmd_ctp', 'dzmd_xtp'])
+    expect(processRows.map(row => row.dataset.level)).toEqual(['warn', 'danger'])
+    expect(document.body.querySelector('[data-test="detail-process-message"]')?.textContent)
+      .toContain('原因：exit_code=137')
+
+    const issueItems = [...document.body.querySelectorAll<HTMLElement>('[data-test="detail-check-issue"]')]
+    expect(issueItems.map(item => item.dataset.issueKey)).toEqual(['md_issue_a', 'md_issue_b'])
+    expect(issueItems.map(item => item.dataset.issueLevel)).toEqual(['warn', 'unknown'])
+    expect(issueItems.map(item => item.textContent)).toEqual([
+      expect.stringContaining('行情源 A 登录窗口内尚未就绪'),
+      expect.stringContaining('行情源 B 状态镜像不可用'),
+    ])
+    expect(serviceBadge(wrapper, 'resMd').attributes('aria-expanded')).toBe('true')
+    expect(serviceBadge(wrapper, 'resTd').attributes('aria-expanded')).toBe('false')
+  })
+
+  it('明细面板随所选徽章切换：TD / STG 各自只展示自己的进程与检查 issues', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([
+      { name: 'dztd_ctp', state: 'Running' },
+      { name: 'stg_demo', state: 'Running' },
+    ])
+    applyAlerts(makeAlerts({
+      md: checkOf('warn', [issue('md_only', 'warn', 'MD 专属问题')]),
+      td: checkOf('warn', [issue('td_only', 'warn', 'TD 专属问题')]),
+      stg: checkOf('unknown', [issue('stg_only', 'unknown', 'STG 专属问题')]),
+    }))
+    await wrapper.vm.$nextTick()
+
+    await openServicePanel(wrapper, 'resTd')
+    expect(dialogText()).toContain('交易接口（TD）状态明细')
+    expect(dialogText()).toContain('dztd_ctp')
+    expect(dialogText()).toContain('运行中')
+    expect(dialogText()).toContain('TD 专属问题')
+    expect(dialogText()).not.toContain('MD 专属问题')
+    expect(dialogText()).not.toContain('STG 专属问题')
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+
+    await openServicePanel(wrapper, 'resStg')
+    expect(dialogText()).toContain('策略（STG）状态明细')
+    expect(dialogText()).toContain('stg_demo')
+    expect(dialogText()).toContain('STG 专属问题')
+    expect(dialogText()).not.toContain('TD 专属问题')
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+  })
+
+  it('明细面板：normal 说明「正常」，unknown 说明未知原因（等待镜像 / 无对应进程 / 后端未知 / 未到达）', async () => {
+    const wrapper = await mountTopbar()
+
+    // 1) 镜像未到 + 首条载荷未到
+    await openServicePanel(wrapper, 'resMd')
+    expect(document.body.querySelector('[data-test="detail-status"]')?.textContent).toContain('未知')
+    expect(document.body.querySelector('[data-test="detail-process-reason"]')?.textContent).toContain('等待进程状态镜像')
+    expect(document.body.querySelector('[data-test="detail-check-pending"]')?.textContent)
+      .toContain('尚未收到后端检查结果')
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+
+    // 2) 有进程镜像但该类别无进程；后端 unknown 且无 issue → 兜底说明
+    applyStatuses([{ name: 'dzweb', state: 'Running' }])
+    applyAlerts(makeAlerts({ md: checkOf('unknown') }))
+    await wrapper.vm.$nextTick()
+    await openServicePanel(wrapper, 'resMd')
+    expect(document.body.querySelector('[data-test="detail-process-reason"]')?.textContent).toContain('无对应进程')
+    expect(document.body.querySelector('[data-test="detail-check-unknown-reason"]')?.textContent)
+      .toContain('未提供原因说明')
+    expect(document.body.querySelector('[data-test="detail-status"]')?.textContent).toContain('未知')
+    await pressEscOnDocument()
+
+    // 3) 进程 Running + 后端 normal → 三处说明「正常」
+    applyStatuses([{ name: 'dzmd_ctp', state: 'Running' }])
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+    await openServicePanel(wrapper, 'resMd')
+    expect(document.body.querySelector('[data-test="detail-status"]')?.textContent).toContain('正常')
+    expect(document.body.querySelector('[data-test="detail-process-normal"]')?.textContent).toContain('正常')
+    expect(document.body.querySelector('[data-test="detail-check-normal"]')?.textContent).toContain('正常')
+    expect(document.body.querySelector('[data-test="detail-process-row"]')?.textContent).toContain('dzmd_ctp')
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+  })
+
+  it('键盘 Enter / Space 激活徽章；Esc 关闭并把焦点还原到触发徽章；关闭按钮同样还原', async () => {
+    const wrapper = await mountTopbar(true)
+    applyStatuses([
+      { name: 'dzmd_ctp', state: 'Running' },
+      { name: 'dztd_ctp', state: 'Running' },
+      { name: 'stg_demo', state: 'Running' },
+    ])
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+
+    const td = serviceBadge(wrapper, 'resTd')
+    ;(td.element as HTMLElement).focus()
+    expect(document.activeElement).toBe(td.element)
+
+    // Enter 打开
+    await td.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(overlayEl()).not.toBeNull()
+    expect(dialogText()).toContain('交易接口（TD）状态明细')
+    expect(td.attributes('aria-expanded')).toBe('true')
+    // 焦点进入对话框（焦点陷阱接管）
+    expect(dialogEl()!.contains(document.activeElement)).toBe(true)
+
+    // Esc 关闭并还原焦点到触发徽章
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+    expect(td.attributes('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(td.element)
+
+    // Space 打开；关闭按钮关闭同样还原焦点
+    await td.trigger('keydown', { key: ' ' })
+    await flushPromises()
+    expect(overlayEl()).not.toBeNull()
+    expect(dialogText()).toContain('交易接口（TD）状态明细')
+    document.body.querySelector<HTMLElement>('.ds-dialog__close')!.click()
+    await flushPromises()
+    expect(overlayEl()).toBeNull()
+    expect(document.activeElement).toBe(td.element)
+  })
+
+  it('点击 / 触摸路径同样可激活（原生 button 的 click）并把焦点还原到被点击的徽章', async () => {
+    const wrapper = await mountTopbar(true)
+    applyStatuses([{ name: 'stg_demo', state: 'Running' }])
+    applyAlerts(makeAlerts())
+    await wrapper.vm.$nextTick()
+    const stg = serviceBadge(wrapper, 'resStg')
+    // 原生 <button>：触摸 tap 由浏览器映射为 click（不额外接 touch 事件，避免与 click 双触发）
+    expect((stg.element as HTMLElement).tagName).toBe('BUTTON')
+    await stg.trigger('touchstart')
+    await stg.trigger('touchend')
+    await stg.trigger('click')
+    await flushPromises()
+    expect(overlayEl()).not.toBeNull()
+    expect(dialogText()).toContain('策略（STG）状态明细')
+    expect(stg.attributes('aria-expanded')).toBe('true')
+
+    await pressEscOnDocument()
+    expect(overlayEl()).toBeNull()
+    expect(document.activeElement).toBe(stg.element)
   })
 })
 

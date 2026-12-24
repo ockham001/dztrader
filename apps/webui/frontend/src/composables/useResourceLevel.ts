@@ -49,14 +49,15 @@ export function resourceLevel(ratio: number): ResourceLevel {
 const RESOURCE_LEVEL_RANK: Record<ResourceLevel, number> = { normal: 0, warn: 1, danger: 2 }
 
 /**
- * 展示等级 → CSS 修饰类（顶栏徽章的**唯一**等级类映射）。
+ * 展示等级 → CSS 修饰类（顶栏资源指标徽章与服务徽章共用的**唯一**等级类映射，含 #1127 四态）。
  *
  * 为什么放在本模块：等级类把「等级词表」与 `layout.css` 的着色规则绑在一起，分散在
  * 徽章组件 / 服务徽章两处各自拼字符串，改词表（例如新增 caution 档）
- * 就会漏改一处、静默少一个颜色。`null` = 不可判读（快照未到 / 指标不可用 / 状态未知），
- * 走中性 `--unavailable` 类，不得用 normal 冒充「一切正常」。
+ * 就会漏改一处、静默少一个颜色。`null` = 资源指标不可判读（快照未到 / 指标不可用），
+ * 走中性 `--unavailable` 类；`unknown` = 服务徽章四态的中性态（#1127：无匹配进程 /
+ * 后端检查未知），走中性 `--unknown` 类；两者都不得用 normal 冒充「一切正常」。
  */
-export function resourceLevelClass(level: ResourceLevel | null): string {
+export function resourceLevelClass(level: ResourceLevel | 'unknown' | null): string {
   return level === null ? 'topbar__resource--unavailable' : `topbar__resource--${level}`
 }
 

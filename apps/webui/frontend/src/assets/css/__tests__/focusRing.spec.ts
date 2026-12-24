@@ -196,11 +196,12 @@ describe('#332 全站 :focus-visible 环', () => {
     }
   })
 
-  it('刻意内缩的环逐条列出（贴视口顶的顶栏按钮 + 表格内容行），新增内缩会让本条红', () => {
-    // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。两类共四处：
-    // (1) 顶栏两枚图标按钮：28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px，外环 4px
-    //     净空里的上半圈会被 `.app-shell__workspace` 的 overflow 切掉，真机上是开口的「[」形。
-    //     内缩在这里无对比度代价（背景 transparent，环压在顶栏底色上）。
+  it('刻意内缩的环逐条列出（顶栏按钮 + 表格内容行），新增内缩会让本条红', () => {
+    // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。两类共五处：
+    // (1) 顶栏三处按钮（两枚图标按钮 + #1127 的 `.topbar__resource--svc` 服务徽章，共用选择器）：
+    //     贴视口顶 / 在 `.topbar__resources` 的 overflow:hidden 里，外环被裁成开口框，真机上是
+    //     开口的「[」形。内缩在这里无对比度代价（背景 transparent，环压在顶栏底色上；
+    //     服务徽章另有 2px padding，环不压标签与图标）。
     // (2) 两张表的内容行（#556 委托行）：行在 table / 虚拟滚动容器的 overflow: hidden 里，
     //     外环同样被裁成开口框。行的底色是表格底色，环压在页面底上（14.23–17.93:1 浅 /
     //     8.23–14.23:1 深），因此内缩同样无对比度代价——与「深色填充控件」那条红线的区别正在于此。
@@ -230,8 +231,9 @@ describe('#332 全站 :focus-visible 环', () => {
     // 1.18:1 那类问题的入口）。
     //
     // 分两类，理由不同：
-    // (a) **贴视口顶的图标按钮**（顶栏两枚）：28px 按钮居中在 32px 顶栏里，外环上半圈被
-    //     overflow 切掉；背景 transparent，内缩无对比度代价。
+    // (a) **顶栏按钮**（两枚图标按钮 + #1127 三枚服务徽章按钮）：贴视口顶 / 在
+    //     `.topbar__resources` 的 overflow:hidden 里，外环被裁成开口框；背景 transparent，
+    //     内缩无对比度代价（服务徽章带 2px padding，环不压标签与图标）。
     // (b) **表格内容行**（#556 的两处委托行）：行本身是内容而非控件，外环会被表格/虚拟滚动
     //     容器的 `overflow: hidden` 裁成开口框。与 (a) 的关键差别是：行的背景是表格底色
     //     （--bg-card / --bg-base-default），环压在**页面底**上（实测 14.23–17.93:1 浅 /
@@ -243,6 +245,7 @@ describe('#332 全站 :focus-visible 环', () => {
     // AppShellLandmarks.spec.ts 单独守着，不属本清单。
     expect(inset.sort()).toEqual([
       'assets/css/dashboard.css: .dashboard-panel .ds-table tbody tr[tabindex]:focus-visible',
+      'assets/css/layout.css: .topbar__resource--svc:focus-visible',
       'assets/css/layout.css: .topbar__theme:focus-visible',
       'components/layout/Topbar.vue: .topbar__notify:focus-visible',
       'components/trading/OrdersTab.vue: .td-order:focus-visible',
