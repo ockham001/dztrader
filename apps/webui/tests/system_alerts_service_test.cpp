@@ -1,12 +1,14 @@
 /**
  * @file system_alerts_service_test.cpp
- * @brief dzweb 后台评估服务单元测试（#1125，契约 webui-ws §2.6 / ADR 0091）。
+ * @brief dzweb 后台评估服务单元测试（#1125 / #1126，契约 webui-ws §2.6 / ADR 0091）。
  *
  * 覆盖：调度（启动首评 / 30 秒周期兜底 / 5 秒滑动去抖代数重置 / 无定时器与默认时钟降级）、
- * 载荷骨架（evaluated_at / positions_ready / positions_reason / checks 三项 / positions）、
- * 镜像更新与 WS 全量广播（内容变化才发布、忽略 evaluated_at）、检查级别跃迁通知
- * （非 warn → warn 一条、连续 warn 不重复、恢复后可再写、unknown 不写、无 notify 降级）、
- * MD/TD 输入收集与登录窗口检查、STG 骨架恒 unknown、触发帧集合与 FrameRouter 观察者。
+ * 载荷（evaluated_at / positions_ready / positions_reason / checks 三项 / positions）、
+ * 持仓匹配集成（真 schema trade.db 数据源、逻辑未就绪与交易库不可读降级、真实
+ * positions / checks.stg 输出、镜像更新与 WS 全量广播、内容不变不重播）、检查级别跃迁
+ * 通知（非 warn → warn 一条、连续 warn 不重复、恢复后可再写、unknown 不写、message 为
+ * 前缀 + 本轮 warn issues text 用「；」连接、无 notify 降级）、MD/TD 输入收集与登录窗口
+ * 检查、触发帧集合与 FrameRouter 观察者。
  */
 
 #include "system_alerts_service.h"
@@ -17,11 +19,15 @@
 #include "process_mirror.h"
 #include "system_alerts_checks.h"
 #include "td_account_registry.h"
+#include "td_position_row_writer.h"
+#include "test_temp_dir.h"
 #include "ws_broadcaster.h"
 
 #include <dztrader/core/core_data_type.h>
+#include <dztrader/platform/logical_position.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/struct.h>
+#include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -31,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -117,14 +124,28 @@ struct Harness {
     std::vector<nlohmann::json> notifications;
     std::vector<std::string> online_accounts;
     std::int64_t clock_ms = 0;
+    std::filesystem::path dir;
+    std::string trade_db_path;
     std::shared_ptr<SystemAlertsService> service;
 
     Harness()
         : process_mirror(mirror),
           logical_positions(process_mirror) {
         clock_ms = local_epoch_seconds(kTestYear, kTestMonth, kTestDay, 10, 0, 0) * 1000;
+        dir = dztrader::test::unique_temp_dir("dz_webui_system_alerts_service_test");
+        std::filesystem::create_directories(dir);
+        trade_db_path = (dir / "trade.db").string();
+        (void)dztrader::tdstore::ensure_trade_db(trade_db_path);
         service = make_service(/*with_timer=*/true, /*with_notify=*/true);
     }
+
+    ~Harness() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    Harness(const Harness&) = delete;
+    Harness& operator=(const Harness&) = delete;
 
     std::shared_ptr<SystemAlertsService> make_service(bool with_timer, bool with_notify) {
         SystemAlertsOptions options;
@@ -138,6 +159,7 @@ struct Harness {
             };
         }
         options.online_accounts = [this] { return online_accounts; };
+        options.trade_db_path = [this] { return trade_db_path; };
         return std::make_shared<SystemAlertsService>(mirror, process_mirror, td_accounts,
                                                      logical_positions, ws, std::move(options));
     }
@@ -146,6 +168,31 @@ struct Harness {
     void sync_logical_positions() {
         logical_positions.on_rtn_logical_positions(
             nlohmann::json{{"positions", nlohmann::json::array()}});
+    }
+
+    /// 写入一条策略逻辑持仓（同步完成后直接生效；绝对赋值）。
+    void apply_strategy_position(const std::string& strategy_id,
+                                 const std::string& account_id,
+                                 const std::string& instrument_id,
+                                 std::int64_t net_volume) {
+        logical_positions.on_set_logical_position(
+            platform::LogicalPositionEntry{.strategy_id = strategy_id,
+                                           .account_id = account_id,
+                                           .instrument_id = instrument_id,
+                                           .net_volume = net_volume});
+    }
+
+    /// 往测试交易库写一行持仓（真 schema；共享行夹具）。
+    void insert_position(dztrader::test::TdPositionRowSeed seed) {
+        const std::string error = dztrader::test::insert_td_position_row(trade_db_path, seed);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
+    /// 往测试交易库写一行资金（用于制造 trading_accounts-only 快照）。
+    void insert_account(dztrader::test::TdTradingAccountRowSeed seed) {
+        const std::string error =
+            dztrader::test::insert_td_trading_account_row(trade_db_path, seed);
+        ASSERT_TRUE(error.empty()) << error;
     }
 };
 
@@ -406,10 +453,13 @@ TEST(SystemAlertsServiceTest, TouchResetsDebounceAndOnlyLatestGenerationEvaluate
     EXPECT_EQ(h.service->evaluation_count(), 2u);
 }
 
-// ===== 载荷骨架与发布 =====
+// ===== 载荷、持仓匹配与发布 =====
 
-TEST(SystemAlertsServiceTest, PayloadSkeletonUsesClockAndStgSkeletonNotReady) {
+TEST(SystemAlertsServiceTest, PayloadNotReadyWhenLogicalPositionsNotSynced) {
     Harness h;
+    // 交易库里放真实持仓；逻辑持仓未就绪时不得查库或伪造匹配
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
     h.service->evaluate_now();
     ASSERT_TRUE(h.service->last_published().has_value());
     const auto& payload = *h.service->last_published();
@@ -438,13 +488,17 @@ TEST(SystemAlertsServiceTest, PayloadSkeletonUsesClockAndStgSkeletonNotReady) {
     }
     EXPECT_EQ(checks.at("stg").at("level").get<std::string>(), "unknown");
     EXPECT_TRUE(has_issue(checks.at("stg"), kStgIssueLogicalNotReady));
-    EXPECT_FALSE(has_issue(checks.at("stg"), kStgIssueMatchingUnavailable));
+    const auto* logical_issue = find_issue(checks.at("stg"), kStgIssueLogicalNotReady);
+    ASSERT_NE(logical_issue, nullptr);
+    EXPECT_NE(logical_issue->value("text", std::string()).find("逻辑持仓镜像尚未完成启动同步"),
+              std::string::npos);
+    EXPECT_FALSE(has_issue(checks.at("stg"), kStgIssueTradeDbUnavailable));
     // 无网关时 md/td 不得伪装正常（契约 webui-ws §2.6）
     EXPECT_EQ(checks.at("md").at("level").get<std::string>(), "unknown");
     EXPECT_EQ(checks.at("td").at("level").get<std::string>(), "unknown");
 }
 
-TEST(SystemAlertsServiceTest, PayloadSkeletonSwitchesReasonWhenLogicalPositionsReady) {
+TEST(SystemAlertsServiceTest, PayloadReadyOmitsReasonWhenLogicalSyncedAndDbReadable) {
     Harness h;
     h.service->evaluate_now();
     h.sync_logical_positions();
@@ -453,15 +507,156 @@ TEST(SystemAlertsServiceTest, PayloadSkeletonSwitchesReasonWhenLogicalPositionsR
 
     const auto& payload = *h.service->last_published();
     EXPECT_EQ(payload.at("evaluated_at").get<std::int64_t>(), h.clock_ms);
-    EXPECT_FALSE(payload.at("positions_ready").get<bool>());
-    EXPECT_EQ(payload.at("positions_reason").get<std::string>(),
-              kPositionsReasonMatchingUnavailable);
-    const auto& stg = payload.at("checks").at("stg");
-    EXPECT_EQ(stg.at("level").get<std::string>(), "unknown");
-    EXPECT_TRUE(has_issue(stg, kStgIssueMatchingUnavailable));
-    EXPECT_FALSE(has_issue(stg, kStgIssueLogicalNotReady));
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    EXPECT_FALSE(payload.contains("positions_reason"));
+    ASSERT_TRUE(payload.at("positions").is_array());
     EXPECT_TRUE(payload.at("positions").empty());
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "normal");
+    EXPECT_TRUE(stg.at("issues").empty());
+    EXPECT_FALSE(has_issue(stg, kStgIssueLogicalNotReady));
+    EXPECT_FALSE(has_issue(stg, kStgIssueTradeDbUnavailable));
     EXPECT_EQ(h.ws.messages.size(), 2u);
+}
+
+TEST(SystemAlertsServiceTest, ReadyEvaluationProducesRealPositionsAndStgNormal) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.sync_logical_positions();
+    h.apply_strategy_position("strat_a", "acc_a", "rb2601", 2);
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    EXPECT_FALSE(payload.contains("positions_reason"));
+    ASSERT_EQ(payload.at("positions").size(), 1u);
+    const auto& position = payload.at("positions")[0];
+    EXPECT_EQ(position.at("account_id").get<std::string>(), "acc_a");
+    EXPECT_EQ(position.at("instrument_id").get<std::string>(), "rb2601");
+    EXPECT_EQ(position.at("actual_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(position.at("strategy_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(position.at("position_diff").get<std::int64_t>(), 0);
+    EXPECT_EQ(position.at("status").get<std::string>(), "matched");
+    EXPECT_FALSE(position.contains("unknown_direction"));
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "normal");
+    EXPECT_TRUE(stg.at("issues").empty());
+}
+
+TEST(SystemAlertsServiceTest, RawOnlineAccountsFormScopeWhenRegistryUnavailable) {
+    Harness h;
+    // 注册表不可用（available()==false）→ 仪表盘账户范围回退在线（Ready）集合
+    h.online_accounts = {"acc_online"};
+    h.insert_position(
+        {.account_id = "acc_online", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.insert_position(
+        {.account_id = "acc_out_of_scope", .instrument_id = "rb2601", .direction = 1, .volume = 5});
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    ASSERT_EQ(payload.at("positions").size(), 1u);
+    EXPECT_EQ(payload.at("positions")[0].at("account_id").get<std::string>(), "acc_online");
+    EXPECT_EQ(payload.at("positions")[0].at("actual_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(payload.at("positions")[0].at("strategy_net").get<std::int64_t>(), 0);
+    EXPECT_EQ(payload.at("positions")[0].at("position_diff").get<std::int64_t>(), -2);
+    EXPECT_EQ(payload.at("positions")[0].at("status").get<std::string>(), "mismatched");
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "warn");
+    ASSERT_TRUE(has_issue(stg, "stg_position_mismatch_acc_online_rb2601"));
+    EXPECT_FALSE(issues_mention(stg, "acc_out_of_scope"));
+}
+
+TEST(SystemAlertsServiceTest, DisabledAndOfflineAccountsInRegistryScopeAreIncluded) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_enabled", true}, {"acc_disabled", false}});
+    h.insert_position(
+        {.account_id = "acc_disabled", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.sync_logical_positions();
+    h.apply_strategy_position("strat_a", "acc_disabled", "rb2601", 2);
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    ASSERT_EQ(payload.at("positions").size(), 1u);
+    EXPECT_EQ(payload.at("positions")[0].at("account_id").get<std::string>(), "acc_disabled");
+    EXPECT_EQ(payload.at("positions")[0].at("actual_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(payload.at("positions")[0].at("status").get<std::string>(), "matched");
+    EXPECT_EQ(payload.at("checks").at("stg").at("level").get<std::string>(), "normal");
+}
+
+TEST(SystemAlertsServiceTest, SnapshotOnlyAccountWithoutPositionsYieldsNormal) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.insert_account({.account_id = "acc_a", .date = "20261009", .seq = 1});
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    EXPECT_FALSE(payload.contains("positions_reason"));
+    EXPECT_TRUE(payload.at("positions").empty());
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "normal");
+    EXPECT_TRUE(stg.at("issues").empty());
+}
+
+TEST(SystemAlertsServiceTest, ReadyPositionsUpdateMirrorBroadcastAndUnchangedSkips) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    // 范围外（已删除）账户的实际行不参与：范围来自注册表
+    h.insert_position(
+        {.account_id = "acc_deleted", .instrument_id = "rb2601", .direction = 1, .volume = 9});
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.ws.messages.size(), 1u);
+    const auto& first_message = h.ws.messages[0];
+    EXPECT_EQ(first_message.type, "system_alerts");
+    EXPECT_TRUE(first_message.instance_id.empty());
+    EXPECT_TRUE(first_message.data.at("positions_ready").get<bool>());
+    ASSERT_EQ(first_message.data.at("positions").size(), 1u);
+    EXPECT_EQ(first_message.data.at("positions")[0].at("actual_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(first_message.data.at("positions")[0].at("status").get<std::string>(), "mismatched");
+    EXPECT_EQ(first_message.data.at("checks").at("stg").at("level").get<std::string>(), "warn");
+    EXPECT_EQ(h.mirror.instance(std::string(kMasterInstance)).at("system_alerts"),
+              first_message.data);
+    EXPECT_EQ(h.mirror.snapshot().at("dztraderd").at("system_alerts"), first_message.data);
+    const std::int64_t first_evaluated_at =
+        first_message.data.at("evaluated_at").get<std::int64_t>();
+
+    // 内容不变：不重复广播，镜像与 last_published 保持首份
+    h.clock_ms += 5000;
+    h.service->evaluate_now();
+    EXPECT_EQ(h.ws.messages.size(), 1u);
+    EXPECT_EQ(h.service->last_published()->at("evaluated_at").get<std::int64_t>(),
+              first_evaluated_at);
+    EXPECT_EQ(h.mirror.instance(std::string(kMasterInstance))
+                  .at("system_alerts")
+                  .at("evaluated_at")
+                  .get<std::int64_t>(),
+              first_evaluated_at);
+
+    // 持仓变化 → 内容变化：更新镜像并广播新载荷（snapshot 可恢复）
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2610", .direction = 1, .volume = 3});
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    ASSERT_EQ(h.ws.messages.size(), 2u);
+    const auto& second_message = h.ws.messages[1];
+    EXPECT_EQ(second_message.data.at("evaluated_at").get<std::int64_t>(), h.clock_ms);
+    ASSERT_EQ(second_message.data.at("positions").size(), 2u);
+    EXPECT_EQ(second_message.data.at("positions")[1].at("instrument_id").get<std::string>(),
+              "rb2610");
+    EXPECT_EQ(h.mirror.instance(std::string(kMasterInstance)).at("system_alerts"),
+              second_message.data);
+    EXPECT_EQ(h.mirror.snapshot().at("dztraderd").at("system_alerts"), second_message.data);
+    EXPECT_EQ(*h.service->last_published(), second_message.data);
 }
 
 TEST(SystemAlertsServiceTest, FirstEvaluationUpdatesMirrorAndBroadcastsOnce) {
@@ -670,28 +865,208 @@ TEST(SystemAlertsServiceTest, TdTransitionHandlesNormalUnknownWarnAndRecovery) {
         0u);
 }
 
-TEST(SystemAlertsServiceTest, StgSkeletonStaysUnknownAndNeverNotifies) {
+TEST(SystemAlertsServiceTest, StgWarnTransitionNotifiesOnceRepeatsAfterRecoveryAndJoinsTexts) {
     Harness h;
-    set_process_configs(h, {"dzmd_ctp", "dztd_ctp"});
-    h.mirror.update("dzmd_ctp", "auto_login", auto_login_config(false));
-    h.mirror.update("dztd_ctp", "auto_login", auto_login_config(false));
-
-    h.service->evaluate_now();
-    const auto& checks = h.service->last_published()->at("checks");
-    EXPECT_EQ(checks.at("md").at("level").get<std::string>(), "normal");
-    EXPECT_EQ(checks.at("td").at("level").get<std::string>(), "normal");
-    EXPECT_EQ(checks.at("stg").at("level").get<std::string>(), "unknown");
-    EXPECT_TRUE(h.notifications.empty());
-
-    // 逻辑持仓就绪后 stg 仍恒 unknown（骨架），也不写通知
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2610", .direction = -1, .volume = 1});
     h.sync_logical_positions();
-    h.clock_ms += 1000;
+
+    // 两处不匹配 → stg warn；首次进入 warn 写一条，message = 前缀 + warn texts 用「；」连接
     h.service->evaluate_now();
     const auto& stg = h.service->last_published()->at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "warn");
+    ASSERT_EQ(stg.at("issues").size(), 2u);
+    const auto& issue0 = stg.at("issues")[0];
+    const auto& issue1 = stg.at("issues")[1];
+    EXPECT_EQ(issue0.at("key").get<std::string>(), "stg_position_mismatch_acc_a_rb2601");
+    EXPECT_EQ(issue0.at("level").get<std::string>(), "warn");
+    EXPECT_NE(issue0.at("text").get<std::string>().find("实际净仓 2"), std::string::npos);
+    EXPECT_NE(issue0.at("text").get<std::string>().find("策略净仓 0"), std::string::npos);
+    EXPECT_NE(issue0.at("text").get<std::string>().find("差值 -2"), std::string::npos);
+    EXPECT_EQ(issue1.at("key").get<std::string>(), "stg_position_mismatch_acc_a_rb2610");
+    EXPECT_EQ(issue1.at("level").get<std::string>(), "warn");
+    EXPECT_NE(issue1.at("text").get<std::string>().find("实际净仓 -1"), std::string::npos);
+    const std::string expected_message = "策略持仓检查异常：" +
+                                         issue0.at("text").get<std::string>() + "；" +
+                                         issue1.at("text").get<std::string>();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
+    const auto& first = h.notifications[0];
+    EXPECT_EQ(first.value("source", std::string()), "dzweb");
+    EXPECT_EQ(first.value("level", std::string()), "warning");
+    EXPECT_FALSE(first.value("popup", true));
+    EXPECT_EQ(first.value("timestamp", std::int64_t{0}), h.clock_ms / 1000);
+    EXPECT_EQ(first.value("message", std::string()), expected_message);
+    EXPECT_FALSE(first.contains("account_id"));
+    EXPECT_FALSE(first.contains("count"));
+
+    // 连续 warn 但内容变化（新增第三条不匹配）：发布更新、通知不重复
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2602", .direction = 1, .volume = 1});
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(h.ws.messages.size(), 2u);
+    ASSERT_EQ(h.service->last_published()->at("checks").at("stg").at("issues").size(), 3u);
+    EXPECT_EQ(h.service->last_published()->at("checks").at("stg").at("level").get<std::string>(),
+              "warn");
+    EXPECT_EQ(h.notifications.size(), 1u);
+
+    // 恢复（策略净仓对齐实际净仓）：warn → normal 不写通知
+    h.apply_strategy_position("strat_a", "acc_a", "rb2601", 2);
+    h.apply_strategy_position("strat_a", "acc_a", "rb2610", -1);
+    h.apply_strategy_position("strat_a", "acc_a", "rb2602", 1);
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(h.ws.messages.size(), 3u);
+    const auto& normal_stg = h.service->last_published()->at("checks").at("stg");
+    EXPECT_EQ(normal_stg.at("level").get<std::string>(), "normal");
+    EXPECT_TRUE(normal_stg.at("issues").empty());
+    EXPECT_EQ(h.notifications.size(), 1u);
+
+    // normal → warn：恢复后再进入 warn 再写一条
+    h.apply_strategy_position("strat_a", "acc_a", "rb2601", 5);
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(h.ws.messages.size(), 4u);
+    const auto& warn_stg = h.service->last_published()->at("checks").at("stg");
+    EXPECT_EQ(warn_stg.at("level").get<std::string>(), "warn");
+    ASSERT_EQ(warn_stg.at("issues").size(), 1u);
+    EXPECT_EQ(warn_stg.at("issues")[0].at("key").get<std::string>(),
+              "stg_position_mismatch_acc_a_rb2601");
+    ASSERT_EQ(h.notifications.size(), 2u);
+    const auto& second = h.notifications[1];
+    EXPECT_EQ(second.value("source", std::string()), "dzweb");
+    EXPECT_EQ(second.value("level", std::string()), "warning");
+    EXPECT_FALSE(second.value("popup", true));
+    EXPECT_EQ(second.value("timestamp", std::int64_t{0}), h.clock_ms / 1000);
+    EXPECT_EQ(second.value("message", std::string()),
+              "策略持仓检查异常：" + warn_stg.at("issues")[0].at("text").get<std::string>());
+}
+
+TEST(SystemAlertsServiceTest, StgUnknownPositionDoesNotNotifyAndUnknownToWarnWritesOnce) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_no_snapshot", true}});
+    h.sync_logical_positions();
+    h.apply_strategy_position("strat_a", "acc_no_snapshot", "rb2601", 2);
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    ASSERT_EQ(payload.at("positions").size(), 1u);
+    const auto& position = payload.at("positions")[0];
+    EXPECT_TRUE(position.at("actual_net").is_null());
+    EXPECT_TRUE(position.at("position_diff").is_null());
+    EXPECT_EQ(position.at("strategy_net").get<std::int64_t>(), 2);
+    EXPECT_EQ(position.at("status").get<std::string>(), "unknown");
+    EXPECT_FALSE(position.contains("unknown_direction"));
+    const auto& stg = payload.at("checks").at("stg");
     EXPECT_EQ(stg.at("level").get<std::string>(), "unknown");
-    EXPECT_TRUE(has_issue(stg, kStgIssueMatchingUnavailable));
+    ASSERT_TRUE(has_issue(stg, "stg_position_unknown_acc_no_snapshot_rb2601"));
+    const auto* unknown_issue = find_issue(stg, "stg_position_unknown_acc_no_snapshot_rb2601");
+    ASSERT_NE(unknown_issue, nullptr);
+    EXPECT_EQ(unknown_issue->at("level").get<std::string>(), "unknown");
     EXPECT_TRUE(h.notifications.empty());
     EXPECT_FALSE(notification_mentions(h.notifications, "策略持仓检查异常"));
+
+    // unknown → warn：账户出现快照且不匹配，写一条通知
+    h.insert_position(
+        {.account_id = "acc_no_snapshot", .instrument_id = "rb2601", .direction = 1, .volume = 5});
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    const auto& warn_stg = h.service->last_published()->at("checks").at("stg");
+    EXPECT_EQ(warn_stg.at("level").get<std::string>(), "warn");
+    ASSERT_TRUE(has_issue(warn_stg, "stg_position_mismatch_acc_no_snapshot_rb2601"));
+    ASSERT_EQ(h.notifications.size(), 1u);
+    EXPECT_EQ(h.notifications[0].value("message", std::string()),
+              "策略持仓检查异常：" + warn_stg.at("issues")[0].at("text").get<std::string>());
+}
+
+TEST(SystemAlertsServiceTest, StgMixedWarnAndUnknownAggregatesWarnAndNotifiesWarnTextOnly) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}, {"acc_old", true}});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.sync_logical_positions();
+    h.apply_strategy_position("strat_a", "acc_old", "rb2602", 1);
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_TRUE(payload.at("positions_ready").get<bool>());
+    ASSERT_EQ(payload.at("positions").size(), 2u);
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "warn");
+    ASSERT_EQ(stg.at("issues").size(), 2u);
+    EXPECT_EQ(stg.at("issues")[0].at("key").get<std::string>(),
+              "stg_position_mismatch_acc_a_rb2601");
+    EXPECT_EQ(stg.at("issues")[0].at("level").get<std::string>(), "warn");
+    EXPECT_EQ(stg.at("issues")[1].at("key").get<std::string>(),
+              "stg_position_unknown_acc_old_rb2602");
+    EXPECT_EQ(stg.at("issues")[1].at("level").get<std::string>(), "unknown");
+    ASSERT_EQ(h.notifications.size(), 1u);
+    const std::string message = h.notifications[0].value("message", std::string());
+    EXPECT_EQ(message, "策略持仓检查异常：" + stg.at("issues")[0].at("text").get<std::string>());
+    EXPECT_EQ(message.find(stg.at("issues")[1].at("text").get<std::string>()), std::string::npos);
+}
+
+TEST(SystemAlertsServiceTest, StgUnknownWhenTradeDbUnavailableAndNeverFakesMatching) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.trade_db_path = (h.dir / "missing.db").string();
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_FALSE(payload.at("positions_ready").get<bool>());
+    EXPECT_EQ(payload.at("positions_reason").get<std::string>(),
+              kPositionsReasonTradeDbUnavailable);
+    ASSERT_TRUE(payload.at("positions").is_array());
+    EXPECT_TRUE(payload.at("positions").empty());
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "unknown");
+    ASSERT_TRUE(has_issue(stg, kStgIssueTradeDbUnavailable));
+    const auto* issue = find_issue(stg, kStgIssueTradeDbUnavailable);
+    ASSERT_NE(issue, nullptr);
+    EXPECT_EQ(issue->value("level", std::string()), "unknown");
+    EXPECT_NE(issue->value("text", std::string()).find("交易库不可读"), std::string::npos);
+    EXPECT_NE(issue->value("text", std::string()).find("交易库不存在"), std::string::npos);
+    EXPECT_FALSE(has_issue(stg, kStgIssueLogicalNotReady));
+    EXPECT_TRUE(h.notifications.empty());
+
+    // 路径未配置：同样降级为 trade_db_unavailable，文本写明具体原因
+    h.trade_db_path.clear();
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    const auto& empty_path_payload = *h.service->last_published();
+    EXPECT_FALSE(empty_path_payload.at("positions_ready").get<bool>());
+    EXPECT_EQ(empty_path_payload.at("positions_reason").get<std::string>(),
+              kPositionsReasonTradeDbUnavailable);
+    EXPECT_TRUE(empty_path_payload.at("positions").empty());
+    const auto& empty_path_stg = empty_path_payload.at("checks").at("stg");
+    EXPECT_EQ(empty_path_stg.at("level").get<std::string>(), "unknown");
+    const auto* empty_path_issue = find_issue(empty_path_stg, kStgIssueTradeDbUnavailable);
+    ASSERT_NE(empty_path_issue, nullptr);
+    EXPECT_NE(empty_path_issue->value("text", std::string()).find("交易库路径未配置"),
+              std::string::npos);
+    EXPECT_TRUE(h.notifications.empty());
+}
+
+TEST(SystemAlertsServiceTest, LogicalNotReadyTakesPriorityOverUnreadableTradeDb) {
+    Harness h;
+    h.trade_db_path = (h.dir / "missing.db").string();
+    h.service->evaluate_now();
+
+    const auto& payload = *h.service->last_published();
+    EXPECT_FALSE(payload.at("positions_ready").get<bool>());
+    EXPECT_EQ(payload.at("positions_reason").get<std::string>(), kPositionsReasonLogicalNotReady);
+    EXPECT_TRUE(payload.at("positions").empty());
+    const auto& stg = payload.at("checks").at("stg");
+    EXPECT_EQ(stg.at("level").get<std::string>(), "unknown");
+    EXPECT_TRUE(has_issue(stg, kStgIssueLogicalNotReady));
+    EXPECT_FALSE(has_issue(stg, kStgIssueTradeDbUnavailable));
+    EXPECT_TRUE(h.notifications.empty());
 }
 
 TEST(SystemAlertsServiceTest, MissingNotifySinkStillEvaluatesWithoutCrash) {

@@ -4,7 +4,8 @@
 /**
  * @file system_alerts_service.h
  * @brief dzweb 后台评估服务：`system_alerts` 镜像域 + WS 全量广播 + 评估调度 +
- *        登录窗口检查 + 状态跃迁消息中心（#1125，契约 webui-ws §2.6 / ADR 0091）。
+ *        登录窗口检查 + 持仓匹配 + 状态跃迁消息中心（#1125 / #1126，契约 webui-ws §2.6 /
+ *        ADR 0091）。
  *
  * 职责（全部在 dzweb 计算，前端只消费、不重算）：
  * - 维护固定实例 `dztraderd` 的 `system_alerts` 镜像域（进连接 `snapshot`）并广播同名 WS
@@ -16,9 +17,12 @@
  *   `positions_reason`/`checks.{md,td,stg}`/`positions`；相对最近一次已发布载荷（忽略
  *   `evaluated_at`）内容变化时才更新镜像并广播；无变化不重复广播，镜像保持最近一次已发布
  *   载荷（`snapshot` 可恢复）；
- * - 本票（#1125）只产出合法骨架：`positions_ready=false`、`positions=[]`、
- *   `checks.stg.level="unknown"`（附原因 issue）；持仓匹配口径与 `positions` 由 #1126 补齐
- *   （本服务预留 `LogicalPositionService` 就绪判据与 STG 检查位置）；
+ * - 持仓匹配（#1126）：逻辑持仓镜像未就绪 → `positions_ready=false`、`positions_reason=
+ *   logical_positions_not_ready`、`positions=[]`、STG unknown（不查交易库）；逻辑就绪但
+ *   交易库不可读/查询失败 → `positions_ready=false`、`positions_reason=trade_db_unavailable`、
+ *   `positions=[]`、STG unknown（不伪造 0 或匹配）；就绪且交易库可读 → 真实 `positions`
+ *   （纯口径见 `position_matching.h`）与 `checks.stg`（逐项 issues + 聚合级别），并省略
+ *   `positions_reason`；数据源只读交易库（`position_matching_source.h`，ADR 0043 不建镜像）；
  * - 状态跃迁：检查键 `md`/`td`/`stg` 的检查级别从非异常（`normal`/`unknown`/未见）变为
  *   `warn` 时，经既有 `notify_ui` 管线写一条（`source=dzweb`、`level=warning`、
  *   `popup=false`、当前 Unix 秒 `timestamp`、可读中文概述）；连续 `warn` 不重复，恢复后
@@ -55,14 +59,15 @@ inline constexpr int kSystemAlertsDebounceMs = 5000;
 /// 30 秒周期兜底：无触发时保证至少一次评估。
 inline constexpr int kSystemAlertsFallbackMs = 30000;
 /// `positions_ready=false` 原因码（短机器码，契约 webui-ws §2.6）：
-/// 逻辑持仓镜像未完成启动同步。
+/// 逻辑持仓镜像未完成启动同步（此时不查交易库）。
 inline constexpr const char* kPositionsReasonLogicalNotReady = "logical_positions_not_ready";
-/// `positions_ready=false` 原因码：逻辑持仓已就绪但持仓匹配尚未接入（#1125 骨架；
-/// #1126 接入后由真实匹配结果替换）。
-inline constexpr const char* kPositionsReasonMatchingUnavailable = "matching_unavailable";
-/// `checks.stg` 骨架 issue key（#1125 占位；#1126 接入后由真实匹配 issues 替换）。
+/// `positions_ready=false` 原因码：逻辑持仓已就绪但交易库不可读/查询失败（路径未配置 /
+/// 不存在 / schema 不符 / 打开失败 / 繁忙 / 查询失败）。
+inline constexpr const char* kPositionsReasonTradeDbUnavailable = "trade_db_unavailable";
+/// `checks.stg` 降级 issue key：逻辑持仓镜像未完成启动同步。
 inline constexpr const char* kStgIssueLogicalNotReady = "stg_logical_positions_not_ready";
-inline constexpr const char* kStgIssueMatchingUnavailable = "stg_matching_unavailable";
+/// `checks.stg` 降级 issue key：交易库不可读（文本含具体原因，不伪造匹配）。
+inline constexpr const char* kStgIssueTradeDbUnavailable = "stg_trade_db_unavailable";
 
 /// 后台评估服务可注入的时钟/定时器/通知/在线账户依赖（全部可空，测试注入假实现）。
 struct SystemAlertsOptions {
@@ -78,11 +83,15 @@ struct SystemAlertsOptions {
     using NotifySink = std::function<void(const nlohmann::json& payload)>;
     /// 在线（Ready）账户集合提供者（`TdDomainService::online_accounts()`）；空 = 无集合信号。
     using OnlineAccountsProvider = std::function<std::vector<std::string>()>;
+    /// 交易库绝对路径提供者（`main` 注入既有 `trade_db_path_cb`）；空或返回空串 =
+    /// 交易库路径未配置（降级 `trade_db_unavailable`）。
+    using TradeDbPathProvider = std::function<std::string()>;
 
     Clock clock;
     TimerScheduler timer;
     NotifySink notify;
     OnlineAccountsProvider online_accounts;
+    TradeDbPathProvider trade_db_path;
 };
 
 /// dzweb 后台评估服务（`system_alerts` 镜像/WS、调度、登录窗口检查、跃迁通知）。
@@ -91,9 +100,11 @@ public:
     /// @param mirror 共享镜像（写 `dztraderd.system_alerts`；读 `progress` / `td_status` 等）
     /// @param process_mirror 进程镜像视图（读 `auto_login` / `md_status` / `process_config`）
     /// @param td_accounts 账户注册表（TD 网关与启用账户集合）
-    /// @param logical_positions 策略逻辑持仓镜像（`ready()` 判 STG 降级；#1126 用其聚合值）
+    /// @param logical_positions 策略逻辑持仓镜像（`ready()` 判 STG 降级；`aggregate()`
+    ///        提供策略净仓聚合条目）
     /// @param ws 广播薄接口（WsController 实现；`system_alerts` 消息 `instance_id` 为空）
-    /// @param options 可注入时钟/定时器/通知/在线账户（见 {@link SystemAlertsOptions}）
+    /// @param options 可注入时钟/定时器/通知/在线账户/交易库路径（见
+    ///        {@link SystemAlertsOptions}）
     SystemAlertsService(MirrorStore& mirror,
                         ProcessMirror& process_mirror,
                         TdAccountRegistry& td_accounts,

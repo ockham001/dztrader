@@ -1,26 +1,33 @@
 /**
  * @file system_alerts_service.cpp
- * @brief dzweb 后台评估服务实现（#1125，契约 webui-ws §2.6 / ADR 0091）。
+ * @brief dzweb 后台评估服务实现（#1125 / #1126，契约 webui-ws §2.6 / ADR 0091）。
  *
  * 调度（5 秒滑动去抖 + 30 秒周期兜底 + 启动首评）、镜像/WS 全量发布、MD/TD 输入收集、
- * STG 骨架与检查级别跃迁通知。全部状态仅在 IO 线程访问（不加锁）；时钟/定时器/通知/在线
- * 账户集合由 `SystemAlertsOptions` 注入，测试用假实现。
+ * 持仓匹配（STG）与检查级别跃迁通知。全部状态仅在 IO 线程访问（不加锁）；时钟/定时器/
+ * 通知/在线账户集合/交易库路径由 `SystemAlertsOptions` 注入，测试用假实现。
  */
 
 #include "system_alerts_service.h"
 
 #include "frame_router.h"
 #include "logical_position_service.h"
+#include "position_matching.h"
+#include "position_matching_source.h"
 #include "process_mirror.h"
+#include "td_account_scope.h"
 #include "td_account_registry.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <initializer_list>
+#include <optional>
 #include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace dztrader::webui {
 namespace {
@@ -34,7 +41,7 @@ constexpr const char* kStgNotifyPrefix = "策略持仓检查异常：";
 
 constexpr const char* kStgTextLogicalNotReady =
     "逻辑持仓镜像尚未完成启动同步，策略持仓匹配暂不可用";
-constexpr const char* kStgTextMatchingUnavailable = "策略持仓匹配尚未接入，持仓评估结果暂不可用";
+constexpr const char* kStgTextTradeDbUnavailablePrefix = "交易库不可读，无法评估策略持仓匹配：";
 
 bool has_prefix(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
@@ -193,25 +200,53 @@ SystemAlertsService::Evaluation SystemAlertsService::build_evaluation(
     evaluation.md = evaluate_md_login_check(collect_md_inputs(), now_sec);
     evaluation.td = evaluate_td_login_check(collect_td_inputs(), now_sec);
 
-    // #1125 骨架：STG 检查恒 unknown（附原因 issue）；#1126 接入真实匹配后替换。
-    const bool positions_ready = logical_positions_.ready();
-    const char* positions_reason =
-        positions_ready ? kPositionsReasonMatchingUnavailable : kPositionsReasonLogicalNotReady;
-    const char* stg_issue_key =
-        positions_ready ? kStgIssueMatchingUnavailable : kStgIssueLogicalNotReady;
-    const char* stg_issue_text =
-        positions_ready ? kStgTextMatchingUnavailable : kStgTextLogicalNotReady;
-    evaluation.stg =
-        make_system_alert_check({SystemAlertIssue{stg_issue_key, "unknown", stg_issue_text}});
+    bool positions_ready = false;
+    std::optional<std::string> positions_reason;
+    nlohmann::json positions = nlohmann::json::array();
+    if (!logical_positions_.ready()) {
+        // 逻辑持仓镜像未完成启动同步：STG unknown，且不查交易库（契约 webui-ws §2.6）。
+        positions_reason = kPositionsReasonLogicalNotReady;
+        evaluation.stg = make_system_alert_check(
+            {SystemAlertIssue{kStgIssueLogicalNotReady, "unknown", kStgTextLogicalNotReady}});
+    } else {
+        std::vector<std::string> online_accounts;
+        if (options_.online_accounts) {
+            online_accounts = options_.online_accounts();
+        }
+        const std::vector<std::string> scope_accounts =
+            td_dashboard_account_scope(&td_accounts_, online_accounts);
+        const std::string trade_db_path =
+            options_.trade_db_path ? options_.trade_db_path() : std::string();
+        const PositionSourceResult source = read_position_snapshot(trade_db_path, scope_accounts);
+        if (!source.ok) {
+            // 交易库不可读/查询失败：不伪造 0 或匹配。
+            positions_reason = kPositionsReasonTradeDbUnavailable;
+            const std::string text =
+                std::format("{}{}", kStgTextTradeDbUnavailablePrefix, source.reason_text);
+            evaluation.stg = make_system_alert_check(
+                {SystemAlertIssue{kStgIssueTradeDbUnavailable, "unknown", text}});
+        } else {
+            positions_ready = true;
+            PositionMatchingResult matching =
+                evaluate_position_matching(source.rows, source.snapshot_accounts,
+                                           logical_positions_.aggregate(), scope_accounts);
+            evaluation.stg = std::move(matching.stg);
+            for (const auto& match : matching.positions) {
+                positions.push_back(position_match_to_json(match));
+            }
+        }
+    }
 
     evaluation.payload = nlohmann::json{{"evaluated_at", now_ms_value},
-                                        {"positions_ready", false},
-                                        {"positions_reason", positions_reason},
+                                        {"positions_ready", positions_ready},
                                         {"checks",
                                          {{"md", system_alert_check_to_json(evaluation.md)},
                                           {"td", system_alert_check_to_json(evaluation.td)},
                                           {"stg", system_alert_check_to_json(evaluation.stg)}}},
-                                        {"positions", nlohmann::json::array()}};
+                                        {"positions", std::move(positions)}};
+    if (positions_reason.has_value()) {
+        evaluation.payload["positions_reason"] = *positions_reason;
+    }
     return evaluation;
 }
 

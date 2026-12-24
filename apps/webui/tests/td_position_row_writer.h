@@ -32,6 +32,9 @@ struct TdPositionRowSeed {
     std::string instrument_id = "rb2601";
     std::string exchange_id = "SHFE";
     int direction = 1;  ///< DzDirection（1 = Long）
+    /// 方向文本覆盖：非空时按 TEXT 绑定（历史 / 手工方向行测试，如 `"Long"` / `"Unknown"` /
+    /// `"Bogus"`）；空时按 `direction` 整数绑定（TD 写入形态）。
+    std::string direction_text = {};
     int volume = 2;
     int frozen_volume = 0;
     int today_volume = 1;
@@ -98,7 +101,11 @@ struct TdTradingAccountRowSeed {
     sqlite3_bind_text(stmt, 2, seed.date.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, seed.instrument_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, seed.exchange_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 5, seed.direction);
+    if (!seed.direction_text.empty()) {
+        sqlite3_bind_text(stmt, 5, seed.direction_text.c_str(), -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_int(stmt, 5, seed.direction);
+    }
     sqlite3_bind_int(stmt, 6, seed.volume);
     sqlite3_bind_int(stmt, 7, seed.frozen_volume);
     sqlite3_bind_int(stmt, 8, seed.today_volume);
