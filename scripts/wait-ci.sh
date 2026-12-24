@@ -1800,7 +1800,7 @@ EOF
 
     # ===== #1153：远端-only 完整 40-hex sha（squash 合并后本地 main 尚未 pull）==========
     #
-    # 五个解析点统一走 resolve_sha_target：本地 git 能解析（短/长 sha）走本地；本地解析
+    # 四个解析点统一走 resolve_sha_target：本地 git 能解析（短/长 sha）走本地；本地解析
     # 不出的完整 40-hex 原样交 gh run list --commit（GitHub 侧解析，不自动 pull）并在
     # stderr 打一行回退提示；短 sha 本地无仍 rc=2 cannot resolve commit + 可操作 hint。
     # 夹具用假 git 的 FAKE_GIT_RESOLVE_MISSING=1 模拟「本地没有该 commit」。
@@ -1899,6 +1899,19 @@ EOF
     _want_no_call "run view"
     _end
 
+    _begin "--sha short sha not in local git gives cannot resolve commit and hint (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _wrun --sha 8a3a6ac4
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 2
+    _want_err "error: cannot resolve commit: 8a3a6ac4"
+    _want_err "a short sha must resolve in local git"
+    _want_err "git pull --ff-only"
+    _want_no_err "not in local git"
+    _want_no_call "run list"
+    _want_no_call "run view"
+    _end
+
     _begin "--status --sha local full 40-hex keeps local resolution and prints no fallback hint (#1153)"
     export FAKE_GIT_RESOLVE_SHA="8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
     _resp runlist 001 <<'EOF'
@@ -1930,6 +1943,23 @@ EOF
     _want_out "wait-ci: found run 666 for 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
     _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
     _want_no_call "run view 777"
+    _want_err "not in local git"
+    _end
+
+    _begin "--new-run --sha resolves a remote-only full 40-hex (no-op flag stays working) (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --new-run
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_out "wait-ci: found run 666 for 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_no_err "cannot resolve the head commit"
     _want_err "not in local git"
     _end
 
@@ -2857,8 +2887,9 @@ await_appear_or_die() {
     fi
 }
 
-# 统一 sha 目标解析（#1153）：五个调用点（wait_sha / status_once / resolve_head_sha /
-# resolve_run_id / resolve_current_run）共用，消除同一事实多处 rev-parse。
+# 统一 sha 目标解析（#1153）：四个调用点（wait_sha / status_once / resolve_run_id /
+# resolve_current_run）共用，消除同一事实多处 rev-parse（--new-run --sha 是 no-op，主分流
+# 直接走 wait_sha / status_once，不经 resolve_head_sha）。
 #   * 本地 git 能解析（短 sha / 完整 sha）→ 输出本地解析出的完整 sha（既有行为，无 stderr
 #     噪声）；
 #   * 本地解析不出、且输入是完整 40-hex（大小写十六进制，归一为小写）→ 原样输出，交给
@@ -2882,12 +2913,18 @@ resolve_sha_target() { # <target>
     return 0
 }
 
+# 短 sha / 非法 sha 本地解析不出时的可操作提示（wait_sha 与 status_once 共用，避免两处
+# 各写一份文案，改口径时漂移）。
+sha_resolve_hint() {
+    echo "hint: a short sha must resolve in local git; pass the full 40-hex sha (resolved on the GitHub side, no git pull needed) or run git pull --ff-only first" >&2
+}
+
 wait_sha() {
     local sha="$1"
     local full_sha
     if ! full_sha="$(resolve_sha_target "$sha")"; then
         echo "error: cannot resolve commit: $sha" >&2
-        echo "hint: a short sha must resolve in local git; pass the full 40-hex sha (resolved on the GitHub side, no git pull needed) or run git pull --ff-only first" >&2
+        sha_resolve_hint
         exit 2
     fi
     wait_run_for_sha "$full_sha"
@@ -2928,12 +2965,11 @@ wait_run_for_sha() {
 # 就出现在 head ref 上（PR 的 headRefOid / 远端分支 head），不等 Actions 生成 check。
 #   --pr     → PR headRefOid
 #   --branch → 远端 refs/heads/<b>（git ls-remote）；取不到时回退本地 HEAD（仅当前分支）
-#   --sha    → 本身已精确，--new-run 为 no-op（仍经 resolve_sha_target，本地未 pull 的
-#              完整 40-hex 走 GitHub 侧，#1153）
+#   --sha    → 本身已精确，--new-run 为 no-op：主分流直接走 wait_sha / status_once，不会进入
+#              本函数（#1153）
 resolve_head_sha() {
     local sha current
     case "$MODE" in
-        sha) resolve_sha_target "$TARGET" || true ;;
         pr) "$GH_BIN" pr view "$TARGET" --json headRefOid --jq '.headRefOid // empty' 2>/dev/null || true ;;
         branch)
             sha="$(git -C "$ROOT" ls-remote --heads origin "$TARGET" 2>/dev/null | awk 'NR==1 {print $1}')"
@@ -3536,7 +3572,7 @@ status_once() {
             # 的完整 40-hex 按 GitHub 侧解析；短 sha 本地无仍报错。
             if ! full_sha="$(resolve_sha_target "$TARGET")"; then
                 echo "wait-ci: cannot resolve commit: $TARGET" >&2
-                echo "hint: a short sha must resolve in local git; pass the full 40-hex sha (resolved on the GitHub side, no git pull needed) or run git pull --ff-only first" >&2
+                sha_resolve_hint
                 return 2
             fi
             listing="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
