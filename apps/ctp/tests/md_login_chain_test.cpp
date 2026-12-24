@@ -160,7 +160,8 @@ TEST_F(MdLoginChainTest, LoginRejectedEntersFailureStateAndRetrySucceeds) {
 
     // 登录失败态保留前置连接：再次 REQUEST_MD_CONNECT 直接重登并清空 last_error。
     ASSERT_TRUE(write_request_md_connect());
-    ASSERT_TRUE(drive_until([this] { return login_requests().size() == 2; }));
+    ASSERT_TRUE(wait_until(
+        [this] { return login_requests().size() == 2 && pending_callback_count() > 0; }));
     pump_all();
     ASSERT_TRUE(wait_until([this] { return is_logged_in(); }));
     const auto recovered = latest_md_status();
@@ -295,7 +296,7 @@ TEST_F(MdLoginChainTest, SyncLoginReturnCodeFailureKeepsConnectedAndRetries) {
 
     // 同步拒绝未推进状态：仍在 Connected，可直接再次发起登录。
     ASSERT_TRUE(write_request_md_connect());
-    ASSERT_TRUE(drive_until(
+    ASSERT_TRUE(wait_until(
         [this] { return login_requests().size() == 2 && pending_callback_count() > 0; }));
     pump_all();
     ASSERT_TRUE(wait_until([this] { return is_logged_in(); }));
@@ -322,7 +323,8 @@ TEST_F(MdLoginChainTest, FrontDisconnectedReconnectRelogsIn) {
     EXPECT_TRUE(has_notification("warning", "行情断开: network read failed", false));
 
     backend().inject_front_connected();
-    ASSERT_TRUE(drive_until([this] { return login_requests().size() == 2; }));
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(wait_until([this] { return login_requests().size() == 2; }));
     pump_all();
     ASSERT_TRUE(wait_until([this] { return is_logged_in(); }));
 }

@@ -566,38 +566,6 @@ protected:
         }
     }
 
-    /// 推进「回调泵 + 帧等待」直到谓词成立：每轮先判谓词，再交付当前可交付回调并收帧，
-    /// 仍未成立时在观察者信号量上有界等待（不 sleep）。
-    template <typename Predicate>
-    bool drive_until(Predicate&& predicate,
-                     std::chrono::milliseconds timeout = std::chrono::seconds(20)) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        for (;;) {
-            if (predicate()) {
-                return true;
-            }
-            drain_frames();
-            if (predicate()) {
-                return true;
-            }
-            while (!predicate() && pump_one()) {
-                drain_frames();
-            }
-            if (predicate()) {
-                return true;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                return false;
-            }
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            const auto slice =
-                static_cast<uint32_t>(remaining < 5 ? (remaining > 0 ? remaining : 1) : 5);
-            observer_sem_->wait_for(slice);
-        }
-    }
-
     /// 启动连接（真实 `REQUEST_MD_CONNECT` 帧）并等待假 API 完成 RegisterSpi / Init。
     bool connect_and_wait_api_ready(std::chrono::milliseconds timeout = std::chrono::seconds(20)) {
         if (!write_request_md_connect()) {
@@ -610,7 +578,12 @@ protected:
     bool inject_front_connected_and_wait_login_request(
         std::chrono::milliseconds timeout = std::chrono::seconds(20)) {
         backend().inject_front_connected();
-        return drive_until([this] { return login_requests().size() == 1; }, timeout);
+        // 只交付本次注入的连接回调；生产 ReqUserLogin 排入的登录响应留给用例显式泵，
+        // 避免等待过程误泵默认回调导致登录/超时用例竞态。
+        if (!pump_one()) {
+            return false;
+        }
+        return wait_until([this] { return login_requests().size() == 1; }, timeout);
     }
 
     /// 便捷流程：`REQUEST_MD_CONNECT` → 注入 `OnFrontConnected` → 泵登录成功响应 → 等待
