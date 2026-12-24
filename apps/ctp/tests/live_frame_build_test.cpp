@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/data_type.h>
+#include <dztrader/struct.h>
 
 namespace dztrader::ctp::live {
 namespace {
@@ -86,6 +87,29 @@ TEST(LiveFrameBuildTest, CancelReqEmptyAccountStaysEmpty) {
     const auto req = build_cancel_req("", /*order_id=*/1);
     EXPECT_STREQ(req.account_id, "");
     EXPECT_EQ(req.order_id, 1);
+}
+
+TEST(LiveFrameBuildTest, AccountReadyMapsEveryFieldFromInput) {
+    // 期望值独立于被测实现: 20811 = 2026-12-24（距纪元天数）。gateway_name 用与
+    // account_id 不同的非空串，避免两个定长字段映射互换时仍通过。
+    constexpr DzDate kEpochDay = static_cast<DzDate>(20811);
+    const DzAccountStatus status = build_account_ready("116949", kEpochDay, "dztd_ctp");
+    EXPECT_STREQ(status.account_id, "116949");
+    EXPECT_STREQ(status.gateway_name, "dztd_ctp");
+    EXPECT_EQ(std::string(status.gateway_name), "dztd_ctp");
+    EXPECT_NE(std::string(status.gateway_name), std::string(status.account_id));
+    EXPECT_EQ(status.date, kEpochDay);
+    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
+}
+
+TEST(LiveFrameBuildTest, AccountReadyCopiesArbitraryDateAndAccount) {
+    // 换一组入参: date 原样落在 DzDate 字段（不经过任何日期换算），state 恒 Ready。
+    constexpr DzDate kEpochDay = static_cast<DzDate>(12345);
+    const DzAccountStatus status = build_account_ready("acct-42", kEpochDay, "gw-west");
+    EXPECT_STREQ(status.account_id, "acct-42");
+    EXPECT_STREQ(status.gateway_name, "gw-west");
+    EXPECT_EQ(status.date, kEpochDay);
+    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
 }
 
 }  // namespace

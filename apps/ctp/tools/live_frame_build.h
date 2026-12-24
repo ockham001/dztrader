@@ -17,6 +17,7 @@
 
 #include <dztrader/core/core_struct.h>
 #include <dztrader/data_type.h>
+#include <dztrader/struct.h>
 
 namespace dztrader::ctp::live {
 
@@ -41,6 +42,18 @@ DzOrderReq build_order_req(const OrderInput& input, DzOrderId order_id);
 
 /// 构造 `DZ_FRAME_TD_ORDER_CANCEL_REQ` 的 payload（路由 account_id + 定位 order_id）。
 DzOrderCancelReq build_cancel_req(const std::string& account_id, DzOrderId order_id);
+
+/// 构造 `DZ_FRAME_ACCOUNT_STATUS` 的 payload（验证工具注入账户 Ready 用）。
+///
+/// 字段与 td 网关登录链的权威回报同形：身份 = account_id + gateway_name，date 为
+/// 交易日（距纪元天数），state 固定 `DZ_ACCOUNT_READY`。真实栈的 Ready 由 td 网关
+/// 登录链推送；这里只供隔离验证栈构造同形帧。
+/// @param account_id   账户标识（截断拷贝）
+/// @param date         交易日（距纪元天数）
+/// @param gateway_name 网关进程名（如 `dztd_ctp`；截断拷贝）
+DzAccountStatus build_account_ready(const std::string& account_id,
+                                    DzDate date,
+                                    const std::string& gateway_name);
 
 }  // namespace dztrader::ctp::live
 

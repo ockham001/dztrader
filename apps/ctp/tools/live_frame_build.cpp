@@ -29,4 +29,15 @@ DzOrderCancelReq build_cancel_req(const std::string& account_id, DzOrderId order
     return req;
 }
 
+DzAccountStatus build_account_ready(const std::string& account_id,
+                                    DzDate date,
+                                    const std::string& gateway_name) {
+    DzAccountStatus status{};
+    copy_string(status.account_id, account_id.c_str(), true);
+    copy_string(status.gateway_name, gateway_name.c_str(), true);
+    status.date = date;
+    status.state = DZ_ACCOUNT_READY;
+    return status;
+}
+
 }  // namespace dztrader::ctp::live
