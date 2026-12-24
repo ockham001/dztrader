@@ -36,13 +36,14 @@ R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列�
 
 标记只认行注释的该形态，`reason=` 不得为空（缺理由报错）。
 
-  R7 §5.4 的 FakeTraderApi 行（第一列反引号 token 归一化为
-      `apps/ctp/tests/fake_ctp/fake_trader_api.h` 的行）存在时，行内必须含且仅含一处
+  R7 §5.4 的 FakeTraderApi / FakeMdApi 行（第一列反引号 token 归一化为
+      `apps/ctp/tests/fake_ctp/fake_trader_api.h` / `fake_md_api.h` 的行）存在时，行内必须含且仅含一处
       machine-readable 计数注记，格式严格为 `handwritten=<N> pure_virtual=<M> req=<K>`
       （三个 key 用单个空格分隔；重复 key、格式不符或多份注记都报错）。解析函数复用
       `scripts/gen_fake_ctp_stubs.py` 的 `parse_vendor_pure_virtuals` /
-      `parse_handwritten_methods`，对照 `third_party/ctp/linux/ThostFtdcTraderApi.h` 与
-      `apps/ctp/tests/fake_ctp/fake_trader_api.h` 计算真实计数：
+      `parse_handwritten_methods`，对照 `third_party/ctp/linux/ThostFtdcTraderApi.h` /
+      `ThostFtdcMdApi.h` 与 `apps/ctp/tests/fake_ctp/fake_trader_api.h` / `fake_md_api.h`
+      计算真实计数：
       `pure_virtual` = 厂商纯虚方法数，`handwritten` = 手写 override 数，
       `req` = 手写 override 中名字以 `Req` 开头的数量。该行存在时，注记缺失 / 不匹配 /
       truth 解析失败（`StubGenError`、真头文件缺失或不可读）都报 error 并 exit 1；
@@ -61,7 +62,8 @@ R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列�
   python3 scripts/check_shared_test_headers.py --root <dir> --doc <path>  # 手工红绿验证
   python3 scripts/check_shared_test_headers.py --selftest         # 检查器自测（临时夹具）
 
-退出码: 0=绿, 1=有未登记的头、文档问题或 FakeTraderApi 计数漂移, 2=参数或环境错误
+退出码: 0=绿, 1=有未登记的头、文档问题或 FakeTraderApi / FakeMdApi 计数漂移,
+        2=参数或环境错误
 """
 
 from __future__ import annotations
@@ -130,12 +132,21 @@ INSERT_COLUMN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ROW_WRITER_EXEMPT_RE = re.compile(
     r"^\s*//\s*row-writer-exempt:\s*reason=(?P<reason>.+?)\s*$", re.MULTILINE)
 ROW_WRITER_EXEMPT_PREFIX_RE = re.compile(r"^\s*//\s*row-writer-exempt", re.MULTILINE)
-# R7：FakeTraderApi 在 §5.4 的计数注记必须与真厂商头 / 假头解析结果一致。
+# R7：FakeTraderApi / FakeMdApi 在 §5.4 的计数注记必须与真厂商头 / 假头解析结果一致。
 VENDOR_TRADER_API_REL = Path(gen_fake_ctp_stubs.DEFAULT_HEADER)
 VENDOR_TRADER_API_DISPLAY = VENDOR_TRADER_API_REL.as_posix()
 FAKE_TRADER_API_REL = (
     Path(gen_fake_ctp_stubs.DEFAULT_OUT_DIR) / gen_fake_ctp_stubs.HANDWRITTEN_HEADER_NAME)
 FAKE_TRADER_API_DISPLAY = FAKE_TRADER_API_REL.as_posix()
+VENDOR_MD_API_REL = Path(gen_fake_ctp_stubs.MD_PROFILE.vendor_header)
+FAKE_MD_API_REL = (
+    Path(gen_fake_ctp_stubs.MD_PROFILE.out_dir) / gen_fake_ctp_stubs.MD_PROFILE.handwritten_header)
+FAKE_COUNT_SOURCES = (
+    ("FakeTraderApi", VENDOR_TRADER_API_REL.as_posix(), FAKE_TRADER_API_REL.as_posix(),
+     gen_fake_ctp_stubs.TRADER_PROFILE),
+    ("FakeMdApi", VENDOR_MD_API_REL.as_posix(), FAKE_MD_API_REL.as_posix(),
+     gen_fake_ctp_stubs.MD_PROFILE),
+)
 COUNT_NOTE_FORMAT = "handwritten=<N> pure_virtual=<M> req=<K>"
 COUNT_NOTE_RE = re.compile(
     r"(?<![A-Za-z0-9_])handwritten=(\d+) pure_virtual=(\d+) req=(\d+)(?![A-Za-z0-9_])")
@@ -366,26 +377,27 @@ def parse_registered_rows(doc_text: str) -> list[tuple[int, str, set[str]]]:
     return rows
 
 
-def check_fake_trader_api_counts(
-    root: Path, doc_text: str, doc_label: str
+def _check_fake_api_counts_for_source(
+    root: Path, doc_text: str, doc_label: str, label: str, vendor_display: str,
+    fake_display: str, profile: gen_fake_ctp_stubs.StubProfile,
 ) -> list[str]:
-    """R7：校验 §5.4 FakeTraderApi 行的计数注记与头文件真实计数一致。"""
+    """R7：校验 §5.4 单个假 API 行的计数注记与头文件真实计数一致。"""
     matching = [
         (lineno, line)
         for lineno, line, paths in parse_registered_rows(doc_text)
-        if FAKE_TRADER_API_DISPLAY in paths
+        if fake_display in paths
     ]
     if not matching:
         return []
     if len(matching) > 1:
         line_numbers = ", ".join(str(lineno) for lineno, _ in matching)
         return [
-            f"{doc_label}:{matching[0][0]}: FakeTraderApi registered in multiple §5.4 "
+            f"{doc_label}:{matching[0][0]}: {label} registered in multiple §5.4 "
             f"rows (lines {line_numbers}); fix: keep one row with note "
             f"'{COUNT_NOTE_FORMAT}' and run python3 scripts/gen_fake_ctp_stubs.py --check"
         ]
     lineno, line = matching[0]
-    prefix = f"{doc_label}:{lineno}: FakeTraderApi count note"
+    prefix = f"{doc_label}:{lineno}: {label} count note"
 
     matches = COUNT_NOTE_RE.findall(line)
     if len(matches) > 1:
@@ -411,15 +423,15 @@ def check_fake_trader_api_counts(
         ]
     doc_handwritten, doc_pure_virtual, doc_req = (int(value) for value in matches[0])
 
-    vendor_path = root / VENDOR_TRADER_API_REL
-    fake_path = root / FAKE_TRADER_API_REL
+    vendor_path = root / vendor_display
+    fake_path = root / fake_display
     try:
-        vendor_methods = gen_fake_ctp_stubs.parse_vendor_pure_virtuals(vendor_path)
-        handwritten_methods = gen_fake_ctp_stubs.parse_handwritten_methods(fake_path)
+        vendor_methods = gen_fake_ctp_stubs.parse_vendor_pure_virtuals(vendor_path, profile)
+        handwritten_methods = gen_fake_ctp_stubs.parse_handwritten_methods(fake_path, profile)
     except (gen_fake_ctp_stubs.StubGenError, OSError) as exc:
         return [
             f"{prefix} truth parse failed: {exc}; fix: ensure "
-            f"{VENDOR_TRADER_API_DISPLAY} and {FAKE_TRADER_API_DISPLAY} are readable and "
+            f"{vendor_display} and {fake_display} are readable and "
             f"valid CTP headers, then verify with "
             f"python3 scripts/gen_fake_ctp_stubs.py --check"
         ]
@@ -439,6 +451,17 @@ def check_fake_trader_api_counts(
             f"python3 scripts/gen_fake_ctp_stubs.py --check"
         ]
     return []
+
+
+def check_fake_api_counts(
+    root: Path, doc_text: str, doc_label: str
+) -> list[str]:
+    """R7：校验 §5.4 假 API 行（Trader / MD）的计数注记与头文件真实计数一致。"""
+    errors: list[str] = []
+    for label, vendor_display, fake_display, profile in FAKE_COUNT_SOURCES:
+        errors.extend(_check_fake_api_counts_for_source(
+            root, doc_text, doc_label, label, vendor_display, fake_display, profile))
+    return errors
 
 
 def read_text(path: Path, what: str, root: Path) -> str:
@@ -615,7 +638,7 @@ def check(root: Path, doc: Path) -> Report:
 
     violations.sort(key=lambda violation: violation.header)
     literal_errors, table_errors = check_full_column_literals(root, registered)
-    count_errors = check_fake_trader_api_counts(root, doc_text, doc_label)
+    count_errors = check_fake_api_counts(root, doc_text, doc_label)
     return Report(headers=header_rels, shared=shared, violations=violations,
                   table_errors=table_errors, literal_errors=literal_errors,
                   count_errors=count_errors)
@@ -760,6 +783,52 @@ public:
 
 private:
     FakeCtpBackend& backend_;
+};
+
+}  // namespace dztrader::ctp::test
+
+#endif
+"""
+
+_R7_MD_VENDOR_HEADER_REL = VENDOR_MD_API_REL.as_posix()
+_R7_MD_FAKE_HEADER_REL = FAKE_MD_API_REL.as_posix()
+_R7_MD_VENDOR_HEADER = """\
+#ifndef FIXTURE_THOST_FTDCMDAPI_H_
+#define FIXTURE_THOST_FTDCMDAPI_H_
+
+class MD_API_EXPORT CThostFtdcMdApi
+{
+public:
+    static CThostFtdcMdApi *CreateFtdcMdApi(const char *pszFlowPath = "", const bool bIsUsingUdp=false, const bool bIsMulticast=false, bool bIsProductionMode=true);
+    static const char *GetApiVersion();
+    virtual void Release() = 0;
+    virtual int Join() = 0;
+    virtual int ReqUserLogin(CThostFtdcReqUserLoginField *pReqUserLoginField, int nRequestID) = 0;
+protected:
+    ~CThostFtdcMdApi(){};
+};
+
+#endif
+"""
+_R7_MD_FAKE_HEADER = """\
+#ifndef FIXTURE_FAKE_MD_API_H_
+#define FIXTURE_FAKE_MD_API_H_
+
+#include <ThostFtdcMdApi.h>
+
+namespace dztrader::ctp::test {
+
+class FakeMdApi final : public CThostFtdcMdApi {
+public:
+    explicit FakeMdApi(FakeMdBackend& backend);
+
+    void Release() override;
+    int ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) override;
+
+#include "fake_md_api_stubs.inc"
+
+private:
+    FakeMdBackend& backend_;
 };
 
 }  // namespace dztrader::ctp::test
@@ -1238,6 +1307,40 @@ def run_selftest() -> int:
             expected_violations=[],
             expected_shared=[_R7_FAKE_HEADER_REL],
             expected_count_substrings=["malformed", "handwritten=<N> pure_virtual=<M> req=<K>"],
+        )
+
+        # R7 覆盖 FakeMdApi 计数注记（真值来自 MD 厂商头 + fake_md_api.h 解析）。
+        md_r7_row = (f"| `{_R7_MD_FAKE_HEADER_REL}` | FakeMdApi test double "
+                     f"`handwritten=2 pure_virtual=3 req=1` |")
+        md_r7_headers = {
+            _R7_MD_VENDOR_HEADER_REL: _R7_MD_VENDOR_HEADER,
+            _R7_MD_FAKE_HEADER_REL: _R7_MD_FAKE_HEADER,
+        }
+        md_r7_cpps = {
+            "apps/ctp/tests/r7_md_a_test.cpp": _cpp('#include "fake_ctp/fake_md_api.h"'),
+            "apps/ctp/tests/r7_md_b_test.cpp": _cpp('#include "fake_ctp/fake_md_api.h"'),
+        }
+        run_case(
+            "r7_md_counts_green",
+            headers=md_r7_headers,
+            cpps=md_r7_cpps,
+            doc_text=_selftest_doc([md_r7_row]),
+            expected_violations=[],
+            expected_shared=[_R7_MD_FAKE_HEADER_REL],
+        )
+        md_drift_row = (f"| `{_R7_MD_FAKE_HEADER_REL}` | FakeMdApi test double "
+                        f"`handwritten=7 pure_virtual=3 req=1` |")
+        run_case(
+            "r7_md_counts_drift_red",
+            headers=md_r7_headers,
+            cpps=md_r7_cpps,
+            doc_text=_selftest_doc([md_drift_row]),
+            expected_violations=[],
+            expected_shared=[_R7_MD_FAKE_HEADER_REL],
+            expected_count_substrings=[
+                "FakeMdApi count note", "drift", "doc handwritten=7",
+                "actual handwritten=2", "gen_fake_ctp_stubs.py --check",
+            ],
         )
 
         # R7 与 parse_registered 共用 §5.4 表格解析：多 token 首列里的裸文件名按同行

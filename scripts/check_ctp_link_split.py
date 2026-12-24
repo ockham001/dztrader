@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_ctp_link_split.py — 同一目标不得同时链接真实 CTP 运行库与假 CTP 库（#906）
+"""check_ctp_link_split.py — 同一目标不得同时链接真实 CTP 运行库与假 CTP 库（#906 / #1129）
 
 ## 为什么需要
 
@@ -15,18 +15,25 @@ ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库�
 - Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已随 #906–#911 九个
   目标迁移而移除）。
 
+ADR 0085 Amend (#1117) 把官方 CTP 行情（`dzmd_ctp`）纳入同一模式：`dzmd_ctp_fake`
+替身 `CThostFtdcMdApi`，md 测试目标改链它、不再链真实 `thostmduserapi_se`
+（`dzmd_ctp_api`）。
+
 所以「同一目标不得混链」必须是机械检查，不靠人眼读 CMake。本脚本静态解析仓库内
 所有 `CMakeLists.txt` / `*.cmake` 的 `target_link_libraries(...)`，计算每个目标
-（含 INTERFACE 传递）的链接闭包，闭包里同时出现「真实 CTP 交易运行库」与「假 CTP 库」
-即判红。
+（含 INTERFACE 传递）的链接闭包，闭包里同时出现「真实 CTP 交易运行库」与「假 CTP
+交易库」，或同时出现「真实 CTP 行情运行库」与「假 CTP 行情库」即判红。
 
 ## 判定口径
 
 - 真实 CTP 交易运行库：目标名 `dztd_ctp_api` / `dztd_ctp_tts_api`，或链接 token 字面含
   `thosttraderapi_se`（如 `-l:thosttraderapi_se.so`、`thosttraderapi_se.lib`、带路径的
-  dll/lib/so）。行情库 `dzmd_ctp_api` / `thostmduserapi_se` 不属于本判定（假 CTP 库只替身
-  交易 API，md 不在 #906 试点内）。
-- 假 CTP 库：目标名 `dztd_ctp_fake`。
+  dll/lib/so）；对应假 CTP 交易库：目标名 `dztd_ctp_fake`。
+- 真实 CTP 行情运行库：目标名 `dzmd_ctp_api`，或链接 token 字面含 `thostmduserapi_se`
+  （如 `-l:thostmduserapi_se.so`、`thostmduserapi_se.lib`、带路径的 dll/lib/so）；对应
+  假 CTP 行情库：目标名 `dzmd_ctp_fake`。
+- 两对分别判定：真实交易 + 假交易、真实行情 + 假行情各自不得同时出现在同一目标的链接
+  闭包里（真实交易 + 真实行情并存是合法生产链接，不判红）。
 - 目标名里出现未展开变量（如 `dztd_ctp_${testname}`）且该调用直接链接了真实 CTP 运行库或假 CTP 库
   → 判红（fail-closed）：静态解析无法把它归到具体目标，要求改用字面目标名声明
   （#906 已把 CTP 链接面全部移出 foreach 条件，见 `apps/ctp/CMakeLists.txt`）。
@@ -64,12 +71,19 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# 假 CTP 库目标（#906，apps/ctp/CMakeLists.txt 定义；测试专用静态库）。
-FAKE_TARGETS = frozenset({"dztd_ctp_fake"})
-# 真实 CTP 交易运行库目标（官方 6.7.13 / openctp TTS 6.7.11；行情库不在本判定内）。
-REAL_TARGETS = frozenset({"dztd_ctp_api", "dztd_ctp_tts_api"})
+# 假 CTP 库目标（apps/ctp/CMakeLists.txt 定义；测试专用静态库）。
+FAKE_TRADER_TARGET = "dztd_ctp_fake"
+FAKE_MD_TARGET = "dzmd_ctp_fake"
+FAKE_TARGETS = frozenset({FAKE_TRADER_TARGET, FAKE_MD_TARGET})
+# 真实 CTP 交易运行库目标（官方 6.7.13 / openctp TTS 6.7.11）。
+REAL_TRADER_TARGETS = frozenset({"dztd_ctp_api", "dztd_ctp_tts_api"})
+# 真实 CTP 行情运行库目标（官方 6.7.13）。
+REAL_MD_TARGETS = frozenset({"dzmd_ctp_api"})
+REAL_TARGETS = REAL_TRADER_TARGETS | REAL_MD_TARGETS
 # 裸厂商库文件名片段：捕获字符串字面量形态的链接（如 `-l:thosttraderapi_se.so`）。
-REAL_RAW_MARKER = "thosttraderapi_se"
+REAL_TRADER_RAW_MARKER = "thosttraderapi_se"
+REAL_MD_RAW_MARKER = "thostmduserapi_se"
+REAL_RAW_MARKERS = (REAL_TRADER_RAW_MARKER, REAL_MD_RAW_MARKER)
 
 EXCLUDED_DIRS = frozenset({
     "build",
@@ -247,16 +261,22 @@ def parse_link_calls(path: str, rel: str, text: str) -> list[LinkCall]:
     return calls
 
 
-def classify(tokens: tuple[str, ...]) -> tuple[list[str], list[str]]:
-    """返回 (真实 CTP token 列表, 假 CTP token 列表)。"""
-    real: list[str] = []
-    fake: list[str] = []
+def classify(tokens: tuple[str, ...]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """返回 (真实交易, 假交易, 真实行情, 假行情) token 列表。"""
+    real_trader: list[str] = []
+    fake_trader: list[str] = []
+    real_md: list[str] = []
+    fake_md: list[str] = []
     for token in tokens:
-        if token in FAKE_TARGETS:
-            fake.append(token)
-        elif token in REAL_TARGETS or REAL_RAW_MARKER in token:
-            real.append(token)
-    return real, fake
+        if token == FAKE_TRADER_TARGET:
+            fake_trader.append(token)
+        elif token == FAKE_MD_TARGET:
+            fake_md.append(token)
+        elif token in REAL_TRADER_TARGETS or REAL_TRADER_RAW_MARKER in token:
+            real_trader.append(token)
+        elif token in REAL_MD_TARGETS or REAL_MD_RAW_MARKER in token:
+            real_md.append(token)
+    return real_trader, fake_trader, real_md, fake_md
 
 
 def iter_cmake_files(root: Path) -> list[Path]:
@@ -290,20 +310,21 @@ def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[
         except OSError as exc:
             raise RuntimeError(f"cannot read {rel}: {exc}") from exc
         for call in parse_link_calls(str(path), rel, text):
-            real, fake = classify(call.libraries)
+            real_trader, fake_trader, real_md, fake_md = classify(call.libraries)
             if call.target_is_dynamic:
-                if real or fake:
+                ctp_hits = real_trader + fake_trader + real_md + fake_md
+                if ctp_hits:
                     violations.append(Violation(
                         call.path, call.line, call.target,
-                        f"dynamic target name '{call.target}' links "
-                        f"{sorted(real + fake)}; CTP link targets must be literal target "
+                        f"dynamic target name '{call.target}' links {sorted(ctp_hits)}; "
+                        f"CTP link targets must be literal target "
                         f"names so the mixed-link check can attribute them"))
                 continue
             target_edges = edges.setdefault(call.target, set())
             for dep in call.libraries:
                 target_edges.add(dep)
                 sources.setdefault((call.target, dep), (call.path, call.line))
-            if real or fake:
+            if real_trader or fake_trader or real_md or fake_md:
                 ctp_call_lines.setdefault(call.target, []).append((call.path, call.line))
 
     def closure(target: str) -> set[str]:
@@ -330,7 +351,8 @@ def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[
         while queue:
             current = queue.pop(0)
             for dep in sorted(edges.get(current, ())):
-                is_ctp = dep in ctp_tokens or REAL_RAW_MARKER in dep
+                is_ctp = dep in ctp_tokens or any(
+                    marker in dep for marker in REAL_RAW_MARKERS)
                 if is_ctp and (current, dep) in sources:
                     return sources[(current, dep)]
                 if dep not in seen:
@@ -345,25 +367,40 @@ def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[
     targets_with_fake: set[str] = set()
     for target in sorted(edges):
         deps = closure(target)
-        real_hits: list[str] = []
-        fake_hits: list[str] = []
+        real_trader_hits: list[str] = []
+        fake_trader_hits: list[str] = []
+        real_md_hits: list[str] = []
+        fake_md_hits: list[str] = []
         for dep in sorted(deps):
-            if dep in FAKE_TARGETS:
-                fake_hits.append(dep)
-            elif dep in REAL_TARGETS or REAL_RAW_MARKER in dep:
-                real_hits.append(dep)
-        if real_hits:
+            if dep == FAKE_TRADER_TARGET:
+                fake_trader_hits.append(dep)
+            elif dep == FAKE_MD_TARGET:
+                fake_md_hits.append(dep)
+            elif dep in REAL_TRADER_TARGETS or REAL_TRADER_RAW_MARKER in dep:
+                real_trader_hits.append(dep)
+            elif dep in REAL_MD_TARGETS or REAL_MD_RAW_MARKER in dep:
+                real_md_hits.append(dep)
+        if real_trader_hits or real_md_hits:
             if target not in REAL_TARGETS:
                 targets_with_real.add(target)
-        if fake_hits:
+        if fake_trader_hits or fake_md_hits:
             if target not in FAKE_TARGETS:
                 targets_with_fake.add(target)
-        if real_hits and fake_hits:
+        trader_mix = bool(real_trader_hits and fake_trader_hits)
+        md_mix = bool(real_md_hits and fake_md_hits)
+        if trader_mix or md_mix:
             where_path, where_line = first_ctp_call_site(target)
+            details: list[str] = []
+            if trader_mix:
+                details.append(f"real CTP trader runtime {real_trader_hits} and fake CTP trader "
+                               f"library {fake_trader_hits}")
+            if md_mix:
+                details.append(f"real CTP MD runtime {real_md_hits} and fake CTP MD library "
+                               f"{fake_md_hits}")
             violations.append(Violation(
                 where_path, where_line, target,
-                f"target '{target}' links both real CTP runtime {real_hits} and fake CTP "
-                f"library {fake_hits}; a target must link at most one side (ADR 0085)"))
+                f"target '{target}' links " + " + ".join(details) +
+                "; a target must link at most one side per CTP library pair (ADR 0085)"))
 
     summary = [
         f"checked {len(edges)} target(s)",
@@ -393,6 +430,20 @@ add_executable(fake_only test.cpp)
 target_link_libraries(fake_only PRIVATE dztd_ctp_fake)
 add_executable(headers_only h.cpp)
 target_link_libraries(headers_only PRIVATE dztd_ctp_headers)
+""",
+        }, 0),
+        ("clean MD split", {
+            "CMakeLists.txt": """
+add_library(dzmd_ctp_headers INTERFACE)
+add_library(dzmd_ctp_fake STATIC fake_md.cpp)
+add_library(dzmd_ctp_api INTERFACE)
+target_link_libraries(dzmd_ctp_api INTERFACE dzmd_ctp_headers "-l:thostmduserapi_se.so")
+add_executable(real_md_only main.cpp)
+target_link_libraries(real_md_only PRIVATE dzmd_ctp_api)
+add_executable(fake_md_only test.cpp)
+target_link_libraries(fake_md_only PRIVATE dzmd_ctp_fake)
+add_executable(live_cli cli.cpp)
+target_link_libraries(live_cli PRIVATE dzmd_ctp_api dztd_ctp_api)
 """,
         }, 0),
         ("direct mix", {
@@ -518,6 +569,39 @@ add_executable(dztd_ctp_td_api_assembly_test test.cpp)
 target_link_libraries(dztd_ctp_td_api_assembly_test PRIVATE dztd_ctp_fake dztd_ctp_api)
 """,
         }, 1),
+        ("md direct mix", {
+            "CMakeLists.txt": """
+add_library(dzmd_ctp_api INTERFACE)
+add_library(dzmd_ctp_fake STATIC fake_md.cpp)
+add_executable(bad_md test.cpp)
+target_link_libraries(bad_md PRIVATE dzmd_ctp_fake dzmd_ctp_api)
+""",
+        }, 1),
+        ("md raw vendor lib + fake", {
+            "CMakeLists.txt": """
+add_library(dzmd_ctp_fake STATIC fake_md.cpp)
+add_executable(bad_md test.cpp)
+target_link_libraries(bad_md PRIVATE dzmd_ctp_fake "${CMAKE_SOURCE_DIR}/lib/thostmduserapi_se.so")
+""",
+        }, 1),
+        ("md transitive mix", {
+            "CMakeLists.txt": """
+add_library(dzmd_ctp_api INTERFACE)
+add_library(dzmd_ctp_fake STATIC fake_md.cpp)
+add_library(mid_md INTERFACE)
+target_link_libraries(mid_md INTERFACE dzmd_ctp_api)
+add_executable(bad_md test.cpp)
+target_link_libraries(bad_md PRIVATE dzmd_ctp_fake mid_md)
+""",
+        }, 1),
+        ("md gateway target mixed real and fake", {
+            "CMakeLists.txt": """
+add_library(dzmd_ctp_api INTERFACE)
+add_library(dzmd_ctp_fake STATIC fake_md.cpp)
+add_executable(dzmd_ctp_md_login_chain_test test.cpp)
+target_link_libraries(dzmd_ctp_md_login_chain_test PRIVATE dzmd_ctp_fake dzmd_ctp_api)
+""",
+        }, 1),
     ]
     expected_stderr_markers = {
         "two intermediates transitive": ("CMakeLists.txt:", "bad_mid"),
@@ -525,6 +609,11 @@ target_link_libraries(dztd_ctp_td_api_assembly_test PRIVATE dztd_ctp_fake dztd_c
             "CMakeLists.txt:", "dztd_ctp_td_position_lifecycle_test"),
         "assembly target mixed real and fake": (
             "CMakeLists.txt:", "dztd_ctp_td_api_assembly_test"),
+        "md direct mix": ("CMakeLists.txt:", "bad_md"),
+        "md raw vendor lib + fake": ("CMakeLists.txt:", "bad_md"),
+        "md transitive mix": ("CMakeLists.txt:", "bad_md"),
+        "md gateway target mixed real and fake": (
+            "CMakeLists.txt:", "dzmd_ctp_md_login_chain_test"),
     }
 
     failures: list[str] = []

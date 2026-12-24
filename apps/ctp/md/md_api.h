@@ -2,6 +2,7 @@
 #define DZTRADER_CTP_MD_API_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -70,6 +71,13 @@ const dztrader::platform::CtpBrokerEntry* find_current_broker_in(
 /// - 析构: 释放 api_ (RegisterSpi(nullptr) + Release), 等待 SPI 线程退出, drain 事件队列
 class MdApi {
 public:
+    /// CTP API 创建工厂（ADR 0085 Amend (#1117) / #1129）。
+    ///
+    /// 空 = 生产路径：`connect()` 调 `CThostFtdcMdApi::CreateFtdcMdApi(flow_dir)`。
+    /// 非空 = 测试装配缝：`connect()` 创建 API 时调用；返回 `nullptr` 按创建失败处理，
+    /// **不回退**真实库。
+    using MdApiFactory = std::function<CThostFtdcMdApi*()>;
+
     /// 构造 MdApi。
     /// @param name 网关名 (= exe_stem, 如 "dzmd_ctp")
     /// @param ch_md_shm_dir 行情数据通道 SHM 目录
@@ -78,13 +86,17 @@ public:
     /// @param flow_dir CTP 流文件目录
     /// @param reader_name 订阅者名 (与 master make_subscriber_name 一致)
     /// @param cfg_path dzmd_ctp.json 路径 (用于构造 log_config_, 加载 log section)
+    /// @param api_factory 可选 CTP API 工厂 (ADR 0085 Amend (#1117) / #1129；空 = 生产路径，
+    ///   connect() 调 CreateFtdcMdApi(flow_dir)；非空 = 测试路径，connect() 创建 API 时调用它；
+    ///   返回 nullptr 按创建失败处理，不回退真实库)
     MdApi(const std::string& name,
           const std::filesystem::path& ch_md_shm_dir,
           const std::shared_ptr<shm::ChannelMeta>& ch_event_meta,
           const SpscQueuePtr& event_queue,
           const std::filesystem::path& flow_dir,
           const std::string& reader_name,
-          const std::filesystem::path& cfg_path);
+          const std::filesystem::path& cfg_path,
+          MdApiFactory api_factory = nullptr);
 
     MdApi(const MdApi&) = delete;
     MdApi& operator=(const MdApi&) = delete;
@@ -104,6 +116,12 @@ public:
     /// 设置外部 shutdown 标志指针 (由 md_main.cpp 信号处理器置位)。
     /// 必须在 run() 前调用。
     void set_external_shutdown_flag(std::atomic<bool>* flag) { external_shutdown_flag_ = flag; }
+
+    /// 测试用：覆盖连接超时时长（默认 30s；仅测试夹具调用，生产默认与行为不变）。
+    void set_connect_timeout_for_test(std::chrono::seconds timeout) { connect_timeout_ = timeout; }
+
+    /// 测试用：覆盖登录超时时长（默认 10s；仅测试夹具调用，生产默认与行为不变）。
+    void set_login_timeout_for_test(std::chrono::seconds timeout) { login_timeout_ = timeout; }
 
 private:
     /// 处理一个 SHM 帧 (外层 try-catch 兜底, 避免异常逃逸到 run() 导致崩溃)
@@ -258,6 +276,7 @@ private:
     void batch_unsubscribe(const std::vector<std::string>& instruments);
 
     CThostFtdcMdApi* api_ = nullptr;
+    MdApiFactory api_factory_;
     MdSpi spi_;
     SpscQueuePtr event_queue_;
     int request_id_ = 0;
@@ -303,12 +322,16 @@ private:
     dztrader::core::TimerQueue::TimerId sub_timer_id_ = 0;
     /// 连接超时定时器 id。connect() 排定 30s 超时, on_front_connected/disconnect 取消。
     dztrader::core::TimerQueue::TimerId connect_timer_id_ = 0;
+    /// 连接超时时长（默认 30s；仅测试 set_connect_timeout_for_test 可缩短）。
+    std::chrono::seconds connect_timeout_{30};
     /// 本次连接是否由用户请求触发（REQUEST_MD_CONNECT）。跨 OnFrontConnected 异步边界传递，
     /// 使初次登录的 ReqUserLogin 同步拒绝也能给 UI 反馈；on_front_connected 消费后复位。
     bool user_initiated_connect_ = false;
     /// 登录超时定时器 id。req_user_login() 排定 10s 超时, on_rsp_user_login(成功/失败) 取消。
     /// 防止 OnRspUserLogin 事件丢失 (队列满) 或 CTP 无响应导致永久卡在 LoggingIn。
     dztrader::core::TimerQueue::TimerId login_timer_id_ = 0;
+    /// 登录超时时长（默认 10s；仅测试 set_login_timeout_for_test 可缩短）。
+    std::chrono::seconds login_timeout_{10};
     bool recover_ = false;                    ///< --recover 标志: 崩溃恢复启动, 启动时补登
     dztrader::core::TimerQueue timer_queue_;  ///< 单线程定时器队列, 主循环 tick()
 };

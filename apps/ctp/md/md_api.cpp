@@ -6,6 +6,7 @@
 #include <format>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <ThostFtdcMdApi.h>
 
 #include <spdlog/spdlog.h>
@@ -56,8 +57,10 @@ MdApi::MdApi(const std::string& name,
              const SpscQueuePtr& event_queue,
              const std::filesystem::path& flow_dir,
              const std::string& reader_name,
-             const std::filesystem::path& cfg_path)
-    : spi_{name, ch_md_shm_dir, event_queue},
+             const std::filesystem::path& cfg_path,
+             MdApiFactory api_factory)
+    : api_factory_(std::move(api_factory)),
+      spi_{name, ch_md_shm_dir, event_queue},
       event_queue_{event_queue},
       reader_{shm::Reader::create(ch_event_meta, reader_name)},
       event_writer_{shm::MultiWriter::create(ch_event_meta, reader_name)},
