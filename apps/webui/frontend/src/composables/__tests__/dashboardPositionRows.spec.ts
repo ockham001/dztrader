@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   filterVisiblePositionRows,
   mergeDashboardPositionRows,
+  systemAlertsEvalState,
   type DashboardPositionRow,
 } from '../dashboardPositionRows'
 import {
@@ -635,5 +636,18 @@ describe('filterVisiblePositionRows（#1128）', () => {
     ]
     const result = filterVisiblePositionRows(input, true)
     expect(result.map(item => item.key)).toEqual(['acc_a|a2', 'acc_a|a3', 'acc_a|a4'])
+  })
+})
+
+describe('systemAlertsEvalState（#1128）', () => {
+  it('null → pending；positions_ready !== true 或非法形状 → not-ready；positions_ready === true → ready', () => {
+    expect(systemAlertsEvalState(null)).toBe('pending')
+    expect(systemAlertsEvalState(payload({ positions_ready: false }))).toBe('not-ready')
+    expect(systemAlertsEvalState(payload({ positions_ready: true }))).toBe('ready')
+    expect(systemAlertsEvalState({} as unknown as SystemAlertsPayload)).toBe('not-ready')
+    // 非法形状（positions_ready 非布尔）不得被当成就绪
+    expect(systemAlertsEvalState({
+      positions_ready: 'true',
+    } as unknown as SystemAlertsPayload)).toBe('not-ready')
   })
 })

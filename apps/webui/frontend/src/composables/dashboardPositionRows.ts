@@ -2,15 +2,18 @@
  * 仪表盘持仓表行集合纯函数（#1128；契约 webui-ws §2.6 / §5 第 25 条）。
  *
  * 行集合 = 现有实际持仓分组（`stores/tdPositions` 的 `groups`）与 `system_alerts.positions`
- * 的并集，按 `(account_id, instrument_id)` 字符串升序稳定排序。仅策略逻辑非零、无实际持仓
- * 分组时生成合成行（`kind='synthetic'`）。「策略净仓」「持仓差值」的唯一数据来源是
- * `system_alerts.positions`，前端只渲染、不重算：`positions_ready=false`、未评估、条目缺失
- * 或 `status='unknown'` 时两列显示 `—`（不显示 0、不宣称匹配）。
+ * 的并集，按 `(account_id, instrument_id)` 字符串升序稳定排序。`positions` 中缺少对应实际
+ * 持仓分组的条目生成合成行（`kind='synthetic'`；后端已按「任一策略在该键非零」的纳入条件
+ * 过滤，多策略净 0 但任一策略非零的键同样出现在 `positions` 中并按合成行纳入）。
+ * 「策略净仓」「持仓差值」的唯一数据来源是 `system_alerts.positions`，前端只渲染、不重算：
+ * `positions_ready=false`、未评估、条目缺失或 `status='unknown'` 时两列显示 `—`
+ * （不显示 0、不宣称匹配）。
  *
  * 实际持仓分组的账户净仓 / 详情文本完全沿用既有口径（`group.netVolume`、
  * `hasUnknownDirection` → 「未知」、`positionDetailTexts`）；合成行的账户净仓取评估
  * `actual_net`，不可判定显示 `—`（不以 0 冒充）。
  */
+import { TD_UNAVAILABLE_TEXT } from './tdOrderView'
 import {
   TD_POSITION_DETAIL_COLUMNS,
   formatSignedVolume,
@@ -47,11 +50,11 @@ export interface DashboardPositionRow {
   diffState: PositionDiffState
   /** actual 行 = group.netVolume；synthetic = 评估 actual_net（不可判定 null） */
   accountNetValue: number | null
-  /** actual 行沿用既有 netVolumeDisplay；synthetic 取 formatSignedVolume(actual_net) 或 '—' */
+  /** actual 行沿既有账户净仓展示口径（带符号 / 未知方向「未知」）；synthetic 取 formatSignedVolume(actual_net) 或 '—' */
   accountNetText: string
-  /** actual 行沿用既有 netVolumeCellClass；synthetic 不可判定 'cell-muted'，否则 '' */
+  /** actual 行沿既有账户净仓着色口径（红涨绿跌 / 未知方向中性）；synthetic 不可判定 'cell-muted'，否则 '' */
   accountNetClass: string
-  /** actual 行沿用既有 netVolumeTitle；synthetic 不可判定给说明 */
+  /** actual 行沿既有未知方向 tooltip（其余为空）；synthetic 不可判定给说明 */
   accountNetTitle: string
   /** actual 行 = positionDetailTexts(group)；synthetic = TD_POSITION_DETAIL_COLUMNS 长度的 '—' */
   detailTexts: string[]
@@ -67,7 +70,6 @@ const TITLE_MATCHED = '策略净仓与账户净仓匹配（持仓差值 0）'
 const TITLE_STRATEGY = '策略净仓（所有策略上报净手数之和，多正空负）'
 const TITLE_SYNTHETIC_NET_UNKNOWN = '账户实际净仓不可判定，不以 0 冒充'
 const TITLE_ACTUAL_NET_UNKNOWN = '该合约存在网关没读懂方向的持仓行，净仓无法计入（已标记为「未知」，不是 0）'
-const UNAVAILABLE_TEXT = '—'
 
 /** 净仓单元格类名（红涨绿跌，复用 dashboard.css 既有口径） */
 function netVolumeClass(volume: number): string {
@@ -99,10 +101,22 @@ function isValidPositionEntry(value: unknown): value is SystemAlertsPosition {
   return true
 }
 
-type AlertsState = 'pending' | 'not-ready' | 'ready'
+export type SystemAlertsEvalState = 'pending' | 'not-ready' | 'ready'
+
+/**
+ * 评估载荷状态（#1128）：`null` = 尚未到达；`positions_ready !== true`（含非法形状）= 未就绪；
+ * 仅 `positions_ready === true` = 就绪。面板附注 / `data-position-eval-state` 与行内 `—` 判定
+ * 共用这一处状态树（避免两处各自重推后漂移）。
+ */
+export function systemAlertsEvalState(payload: SystemAlertsPayload | null): SystemAlertsEvalState {
+  const raw: unknown = payload
+  if (raw === null || raw === undefined) return 'pending'
+  if (!isRecord(raw) || raw.positions_ready !== true) return 'not-ready'
+  return 'ready'
+}
 
 interface AlertsRead {
-  state: AlertsState
+  state: SystemAlertsEvalState
   entries: Map<string, SystemAlertsPosition>
 }
 
@@ -111,25 +125,18 @@ interface AlertsRead {
  * `ready !== true` 时**忽略** `positions`（即使防御性带行也不采信），不生成合成行。
  */
 function readAlertsPayload(payload: SystemAlertsPayload | null): AlertsRead {
+  const state = systemAlertsEvalState(payload)
+  if (state !== 'ready') return { state, entries: new Map() }
   const raw: unknown = payload
-  if (raw === null || raw === undefined) {
-    return { state: 'pending', entries: new Map() }
-  }
-  if (!isRecord(raw)) {
-    return { state: 'not-ready', entries: new Map() }
-  }
-  if (raw.positions_ready !== true) {
-    return { state: 'not-ready', entries: new Map() }
-  }
   const entries = new Map<string, SystemAlertsPosition>()
-  if (Array.isArray(raw.positions)) {
+  if (isRecord(raw) && Array.isArray(raw.positions)) {
     for (const item of raw.positions) {
       if (!isValidPositionEntry(item)) continue
       const key = `${item.account_id}|${item.instrument_id}`
       if (!entries.has(key)) entries.set(key, item)
     }
   }
-  return { state: 'ready', entries }
+  return { state, entries }
 }
 
 /** 策略净仓 / 持仓差值两列的派生字段 */
@@ -148,10 +155,10 @@ interface EvaluationView {
 function unavailableEvaluation(title: string): EvaluationView {
   return {
     diffState: 'unknown',
-    strategyNetText: UNAVAILABLE_TEXT,
+    strategyNetText: TD_UNAVAILABLE_TEXT,
     strategyNetClass: 'cell-muted',
     strategyNetTitle: title,
-    diffText: UNAVAILABLE_TEXT,
+    diffText: TD_UNAVAILABLE_TEXT,
     diffClass: 'cell-muted',
     diffWarning: false,
     diffTitle: title,
@@ -172,7 +179,7 @@ function evaluateEntry(entry: SystemAlertsPosition): EvaluationView {
       strategyNetText: formatSignedVolume(entry.strategy_net),
       strategyNetClass: '',
       strategyNetTitle: TITLE_STRATEGY,
-      diffText: UNAVAILABLE_TEXT,
+      diffText: TD_UNAVAILABLE_TEXT,
       diffClass: 'position-diff-warning',
       diffWarning: true,
       diffTitle: TITLE_UNKNOWN_DIRECTION,
@@ -206,7 +213,7 @@ function evaluateEntry(entry: SystemAlertsPosition): EvaluationView {
   }
 }
 
-/** 实际分组行的账户净仓字段（完全沿用既有 netVolumeDisplay / netVolumeCellClass / netVolumeTitle 语义） */
+/** 实际分组行的账户净仓字段（逐字沿用既有展示 / 着色 / tooltip 口径：#367 未知方向显示「未知」而非 0） */
 function actualAccountNet(group: TdPositionGroup): Pick<
   DashboardPositionRow,
   'accountNetValue' | 'accountNetText' | 'accountNetClass' | 'accountNetTitle'
@@ -272,7 +279,7 @@ export function mergeDashboardPositionRows(
       if (seenActual.has(key)) continue
       if (visibleAccounts !== null && !visibleAccounts.has(entry.account_id)) continue
       let accountNetValue: number | null = null
-      let accountNetText: string = UNAVAILABLE_TEXT
+      let accountNetText: string = TD_UNAVAILABLE_TEXT
       let accountNetClass = 'cell-muted'
       let accountNetTitle = TITLE_SYNTHETIC_NET_UNKNOWN
       if (entry.status !== 'unknown' && entry.actual_net !== null) {
@@ -293,7 +300,7 @@ export function mergeDashboardPositionRows(
         accountNetText,
         accountNetClass,
         accountNetTitle,
-        detailTexts: Array.from({ length: TD_POSITION_DETAIL_COLUMNS.length }, () => UNAVAILABLE_TEXT),
+        detailTexts: Array.from({ length: TD_POSITION_DETAIL_COLUMNS.length }, () => TD_UNAVAILABLE_TEXT),
       })
     }
   }

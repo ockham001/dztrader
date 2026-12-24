@@ -9,6 +9,7 @@ import { TD_POSITION_DETAIL_COLUMNS } from '@/composables/tdPositionView'
 import {
   filterVisiblePositionRows,
   mergeDashboardPositionRows,
+  systemAlertsEvalState,
   type DashboardPositionRow,
 } from '@/composables/dashboardPositionRows'
 import {
@@ -140,11 +141,7 @@ const positionRows = computed<DashboardPositionRow[]>(() => mergeDashboardPositi
 ))
 
 /** 策略评估状态（#1128）：面板附注与 `data-position-eval-state` 共用同一判据 */
-const positionEvalState = computed<'pending' | 'not-ready' | 'ready'>(() => {
-  const payload = systemAlertsStore.payload
-  if (payload === null) return 'pending'
-  return payload.positions_ready === true ? 'ready' : 'not-ready'
-})
+const positionEvalState = computed(() => systemAlertsEvalState(systemAlertsStore.payload))
 
 /** 持仓面板策略附注（#1128）：不再显示过时的「当前无策略归属数据」 */
 const positionStrategyNote = computed<string>(() => {
