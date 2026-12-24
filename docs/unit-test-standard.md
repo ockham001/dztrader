@@ -134,7 +134,7 @@
 // shared-test-header: exempt | reason=<为什么是有意不共享>
 ```
 
-标记只认行注释的该形态，`reason=` 不得为空（缺理由会被检查器报红）；登记与标记二选一即可。检查器为 `scripts/check_shared_test_headers.py`，已接入 preflight（先跑 `--selftest`，再扫真实树）。
+标记只认行注释的该形态，`reason=` 不得为空（缺理由会被检查器报红）；登记与标记二选一即可。检查器为 `scripts/check_shared_test_headers.py`，已接入 preflight（先跑 `--selftest`，再扫真实树）与 pre-commit（staged/deleted 的 `apps/`/`libs/` 下 C/C++ 文件或 `docs/unit-test-standard.md` 时无参全仓扫描；R4/R6 违规阻断并给修复路径，可被 `DZ_SKIP_HOOKS=1` 绕过、preflight 仍是权威）。
 
 ## 明确不做
 
