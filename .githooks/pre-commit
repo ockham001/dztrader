@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pre-commit — 提交前的快速机械检查（由 setup 安装：git config core.hooksPath .githooks）。
 #
-# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5s，见下方 #988 段）：
+# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5–6.5s，见下方 #988 / #1147 段）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
 #   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
 #     （只判 staged 的 TU；找不到编译数据库时打印一次提示后跳过，不阻断——全新 clone
@@ -13,6 +13,9 @@
 #     以 scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES 为准；
 #     含 staged 删除的代码路径；`git mv` 移出扫描根经 --no-renames 按删除路径触发）：
 #     scripts/check_docs_links.py（工作区全仓扫描）
+#   - staged 或 deleted 的 apps/、libs/ 下 C/C++ 文件（.h/.hpp/.c/.cc/.cpp）或
+#     docs/unit-test-standard.md：scripts/check_shared_test_headers.py（工作区全仓扫描；
+#     R4/R6 违规阻断并给修复路径，见下方 #1147 段）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
 # COMMIT_EDITMSG，此处读不到本次标题（#265 实测踩坑）。
@@ -42,6 +45,28 @@
 # 旧 hook 1.71s → 新 hook 5.50s（增量 3.79s）。C/C++ 提交另加 4 文件 clang-format 0.18s
 # （clang-format 21.1.8 现测 3 次中位）与 include hygiene。头部目标因此从「<5 秒」按实改为
 # 「<10 秒」。
+#
+# shared test headers 为什么在这里（#1147）：#1126 的实现与修复两提交 `5fd05a42` /
+# `f2677b6f` 把 `positions` 全列 INSERT 手抄进 apps/webui/tests/position_matching_test.cpp，
+# 两次提交均通过旧 pre-commit；直到冻结后的首轮 `./scripts/gate.sh closing` 跑到 preflight
+# `[7] shared test headers` 才红，此前 build+test 已付 446s。现按 #711/#988 先例接入：
+# staged/deleted 路径含 apps/、libs/ 下 C/C++ 文件（.h/.hpp/.c/.cc/.cpp，与 clang-format /
+# include hygiene 的 C/C++ 判据一致）或 docs/unit-test-standard.md 时运行
+# scripts/check_shared_test_headers.py。与 log format / docs links 同口径：**不带参数**、
+# 工作区全仓扫描（不依赖构建产物）、R4/R6 判据与 preflight 原样复用不改；非 C/C++ 的
+# apps/libs 文件、strategies/、其它 docs/、scripts/、tools/ 不触发。脚本报红（rc != 0）时
+# 转发检查器输出（含违规明细）并阻断，给出修复路径：运行
+# `python3 scripts/check_shared_test_headers.py`、R4 登记 docs/unit-test-standard.md §5.4
+# 或给头文件加 `// shared-test-header: exempt | reason=<why>`、R6 复用 row-writer 夹具或加
+# `// row-writer-exempt: reason=<why>`，并用
+# `./scripts/gate.sh preflight --only "shared test headers"` 复核。半暂存边界沿用 #711
+# 口径（hook 是护栏、preflight 兜底）；python 或检查器脚本缺失时告警后放行。
+# 实测（2026-12-24，Linux 7.0.0-48-generic x86_64 / 8 核，Python 3.14.4、clang-format
+# 21.1.8、git 2.53.0，各 3 次取中位，同机；临时 worktree 暂存
+# apps/webui/tests/probe1147_timing.cpp 的纯 C/C++ 提交，含 clang-format + log format +
+# docs links + shared test headers，无 compile_commands 故 include hygiene SKIP）：
+# `python3 scripts/check_shared_test_headers.py` 0.44s；旧 hook 6.09s → 新 hook 6.50s
+# （增量 0.41s），仍 <10 秒。
 #
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
 
@@ -88,12 +113,16 @@ cpp=()
 tu=()
 need_log=0
 need_docs=0
+need_headers=0
 for f in "${staged[@]}"; do
     case "$f" in
         apps/*|libs/*)
             need_log=1
             case "$f" in
-                *.h|*.hpp|*.c|*.cc|*.cpp) cpp+=("$f") ;;
+                *.h|*.hpp|*.c|*.cc|*.cpp)
+                    cpp+=("$f")
+                    need_headers=1
+                    ;;
             esac
             case "$f" in
                 *.c|*.cc|*.cpp) tu+=("$f") ;;
@@ -108,12 +137,25 @@ for f in "${staged[@]}"; do
         docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
         *) if is_docs_scan_path "$f"; then need_docs=1; fi ;;
     esac
+    case "$f" in
+        docs/unit-test-standard.md) need_headers=1 ;;
+    esac
 done
 
 # 删除整份代码文件会一并删掉它贡献的符号（#988）：staged 删除的代码路径也触发 docs
-# links。只暂存 docs/ 删除时保持既有行为（不触发）。
+# links。只暂存 docs/ 删除时保持既有行为（不触发）。删除 apps/libs 的 C/C++ 或
+# docs/unit-test-standard.md 同样触发共享测试头检查（#1147；`git mv` 移出 apps/libs 经
+# --no-renames 命中 deleted 旧路径）。
 for f in "${deleted[@]}"; do
     if is_docs_scan_path "$f"; then need_docs=1; fi
+    case "$f" in
+        apps/*|libs/*)
+            case "$f" in
+                *.h|*.hpp|*.c|*.cc|*.cpp) need_headers=1 ;;
+            esac
+            ;;
+        docs/unit-test-standard.md) need_headers=1 ;;
+    esac
 done
 
 PY=""
@@ -207,6 +249,22 @@ if [ "$need_docs" = 1 ]; then
             }
     else
         detail "warning: python or scripts/check_docs_links.py missing; skipping docs-links check"
+    fi
+fi
+
+# 共享测试头（#1147）：同 docs links 口径——原脚本原样全跑、不带参数、判据不改。
+# 通过时不刷屏；报红时原样转发检查器输出（含 R4/R6 明细），并给修复路径。
+if [ "$need_headers" = 1 ]; then
+    if [ -n "$PY" ] && [ -f scripts/check_shared_test_headers.py ]; then
+        headers_out="$("$PY" scripts/check_shared_test_headers.py 2>&1)"
+        headers_rc=$?
+        if [ "$headers_rc" -ne 0 ]; then
+            printf '%s\n' "$headers_out" >&2
+            detail "shared test headers violation (run: python3 scripts/check_shared_test_headers.py; fix R4: register in docs/unit-test-standard.md §5.4 or add '// shared-test-header: exempt | reason=<why>'; fix R6: reuse the row-writer fixture or add '// row-writer-exempt: reason=<why>'; verify: ./scripts/gate.sh preflight --only \"shared test headers\")"
+            fail=1
+        fi
+    else
+        detail "warning: python or scripts/check_shared_test_headers.py missing; skipping shared test headers check"
     fi
 fi
 
