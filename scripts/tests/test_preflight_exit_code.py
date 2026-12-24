@@ -6,12 +6,15 @@
 失败步骤的原始 rc 原样 `exit "$rc"`。`check_clang_format` 走
 `find ... | xargs -0 "$CF" --dry-run --Werror`，GNU xargs 在子命令失败时返回 123
 （#1125 实测 `gate: FAILED preflight rc=123`），按退出码分类的工具会把「检查失败」
-误判成未知状态。修复后任何检查步骤失败都归一为 1，同时把子工具原始 rc 留在失败行
-（`FAILED (rc=123, Ns)`）供排障；环境缺失与 `--only`/`--from` 选择无效仍是 2。
+误判成未知状态。修复后检查步骤非零失败归一为 1（步骤自身返回 2 = 环境/用法错误时
+保持 2），同时把子工具原始 rc 留在失败行（`FAILED (rc=123, Ns)`）供排障；顶层环境
+缺失与 `--only`/`--from` 选择无效仍是 2。
 
 夹具不依赖真实 clang-format：用临时假 `clang-format`（`--version` 报 21.x，其余调用
 按 `DZ_FAKE_CLANG_FORMAT_RC` 退出），通过 `CLANG_FORMAT` 环境变量与 `--only
-"clang-format"` 只跑那一步。`run_step` 的失败分支若退回原样透传，rc=123 用例立刻红。
+"clang-format"` 只跑那一步；步骤返回 2 的环境错误路径用假 `PYTHON` 夹具（`--only
+"log format"`）覆盖。`run_step` 的失败分支若退回原样透传，rc=123 用例立刻红；若把
+rc=2 也吞成 1，rc=2 用例红。
 
 跑法（被 preflight 的 check_ci_budget 里的 unittest discovery 自动执行）：
     python3 -m unittest scripts/tests/test_preflight_exit_code.py -v
@@ -42,6 +45,11 @@ fi
 exit "${DZ_FAKE_CLANG_FORMAT_RC:-0}"
 """
 
+_FAKE_PYTHON = """#!/usr/bin/env sh
+# 假 python 夹具（#1143）：让被选中的检查步骤按 DZ_FAKE_PYTHON_RC 返回（2=环境/用法错误）。
+exit "${DZ_FAKE_PYTHON_RC:-0}"
+"""
+
 
 class PreflightExitCodeTest(unittest.TestCase):
     @classmethod
@@ -52,6 +60,9 @@ class PreflightExitCodeTest(unittest.TestCase):
         cls.fake_cf = Path(cls._tmp) / "clang-format"
         cls.fake_cf.write_text(_FAKE_CLANG_FORMAT, encoding="utf-8")
         cls.fake_cf.chmod(0o755)
+        cls.fake_python = Path(cls._tmp) / "python"
+        cls.fake_python.write_text(_FAKE_PYTHON, encoding="utf-8")
+        cls.fake_python.chmod(0o755)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -63,10 +74,14 @@ class PreflightExitCodeTest(unittest.TestCase):
         *,
         clang_format: Path | str | None = None,
         step_rc: int = 0,
+        python_rc: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["CLANG_FORMAT"] = str(self.fake_cf if clang_format is None else clang_format)
         env["DZ_FAKE_CLANG_FORMAT_RC"] = str(step_rc)
+        if python_rc is not None:
+            env["PYTHON"] = str(self.fake_python)
+            env["DZ_FAKE_PYTHON_RC"] = str(python_rc)
         return subprocess.run(
             ["bash", str(PREFLIGHT), *args],
             cwd=str(REPO_ROOT),
@@ -90,6 +105,18 @@ class PreflightExitCodeTest(unittest.TestCase):
         self.assertIn("FAILED (rc=123", result.stderr)
         self.assertRegex(result.stderr, r"FAILED \(rc=123, \d+s\)")
         self.assertNotIn("all 1 checks passed", result.stdout)
+
+    def test_step_env_error_rc2_keeps_exit_2(self) -> None:
+        """步骤返回 2（环境/用法错误，如缺 node_modules）→ 整脚本仍退出 2，不归一成 1。"""
+        result = self._run(["--only", "log format"], python_rc=2)
+        self.assertEqual(
+            result.returncode,
+            2,
+            f"步骤 rc=2 必须保持 exit 2（不能被归一成 1）\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertIn("[1] log format (apps/ libs/ strategies/)", result.stdout)
+        self.assertRegex(result.stderr, r"FAILED \(rc=2, \d+s\)")
 
     def test_all_green_exits_0(self) -> None:
         """步骤全绿（rc=0）→ 整脚本退出 0（归一修复不把成功吞成非零）。"""
