@@ -31,7 +31,10 @@
 #                                             # 本票 main run，只有它们时按「无 main
 #                                             # run」降级（#894 的 docs-only 口径）
 #                                             # 仍在跑时只提示之后用 `--status --sha`
-#                                             # 复核 / 交 Lead，不引导 `--run` 等待；
+#                                             # 复核（完整 40-hex 无需先 pull，按
+#                                             # GitHub 侧解析；需同步本地 main 可先
+#                                             # `git pull --ff-only`，不自动 pull）/
+#                                             # 交 Lead，不引导 `--run` 等待；
 #                                             # docs-only merge 无 run 时提示属预期，
 #                                             # `--branch main` 的 run 不代表本票（#928）
 #   ./scripts/wait-ci.sh --pr <n> --json      # 合并回执改输出一行 JSON（#894，agent 消费）：
@@ -45,7 +48,11 @@
 #                                             # PR 之后手工处理时用）
 #   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的验证 ci.yml run（只认 push /
 #                                             # pull_request，排除 schedule / workflow_dispatch
-#                                             # 预热；无验证 run 时 ~180s 失败）
+#                                             # 预热；无验证 run 时 ~180s 失败）。sha 先经
+#                                             # 本地 git 解析；本地没有的**完整 40-hex**
+#                                             # 原样交 GitHub 侧按 commit 查询（squash
+#                                             # 合并后未 pull 也能用，不自动 pull）；短
+#                                             # sha 仍须本地可解析（#1153）
 #   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run（直传 run id，不受事件过滤限制；
 #                                             # 唯一允许等非 ci.yml workflow 的入口）
 #   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的验证 ci.yml run（main 合并后用；
@@ -87,7 +94,10 @@
 #                                             # 单次快照：该 commit 的验证 run（push /
 #                                             # pull_request，排除 schedule / workflow_dispatch
 #                                             # 预热 run）。只有预热 run 时按「无本票 main
-#                                             # run」返回 exit 2 并说明（#1055）
+#                                             # run」返回 exit 2 并说明（#1055）。
+#                                             # 完整 40-hex 本地未 pull 也可（GitHub 侧
+#                                             # 解析，不自动 pull）；短 sha 需本地可解析
+#                                             # （#1153）
 #   ./scripts/wait-ci.sh --status --branch <branch>
 #                                             # 单次快照：该分支最新的验证 run（同上只认
 #                                             # push / pull_request；`--branch main` 的
@@ -407,7 +417,12 @@ case "$*" in
         printf "%s\trefs/heads/%s\n" "${FAKE_GIT_REMOTE_SHA:?}" "selftest-branch"
         ;;
     *"rev-parse --abbrev-ref HEAD"*) printf "%s\n" "${FAKE_GIT_CURRENT_BRANCH:-main}" ;;
-    *"rev-parse --verify --quiet"*) printf "%s\n" "${FAKE_GIT_RESOLVE_SHA:-deadbeef}" ;;
+    *"rev-parse --verify --quiet"*)
+        if [ "${FAKE_GIT_RESOLVE_MISSING:-0}" = "1" ]; then
+            exit 1
+        fi
+        printf "%s\n" "${FAKE_GIT_RESOLVE_SHA:-deadbeef}"
+        ;;
     *"rev-parse HEAD"*) printf "%s\n" "${FAKE_GIT_HEAD_SHA:-deadbeef}" ;;
     *) exit 1 ;;
 esac
@@ -991,6 +1006,8 @@ EOF
     _want_out "main run 49320000099 in_progress/- https://github.com/o/r/actions/runs/49320000099"
     _want_out "is still in_progress"
     _want_out "status --sha 762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _want_out "full 40-hex sha is resolved on the GitHub side, no prior git pull needed"
+    _want_out "git pull --ff-only"
     _want_out "hand the snapshot to Lead"
     _want_no_out "wait-ci.sh --run"
     _want_no_call "run view 49320000099"
@@ -1781,6 +1798,181 @@ EOF
     _want_no_call "pr view"
     _end
 
+    # ===== #1153：远端-only 完整 40-hex sha（squash 合并后本地 main 尚未 pull）==========
+    #
+    # 五个解析点统一走 resolve_sha_target：本地 git 能解析（短/长 sha）走本地；本地解析
+    # 不出的完整 40-hex 原样交 gh run list --commit（GitHub 侧解析，不自动 pull）并在
+    # stderr 打一行回退提示；短 sha 本地无仍 rc=2 cannot resolve commit + 可操作 hint。
+    # 夹具用假 git 的 FAKE_GIT_RESOLVE_MISSING=1 模拟「本地没有该 commit」。
+
+    _begin "--status --sha resolves a remote-only full 40-hex sha (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+777	schedule
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_out "wait-ci: run 666 success"
+    _want_no_out "cannot resolve commit"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_call "run view 666 --json status,conclusion"
+    _want_no_call "run view 777"
+    _want_err "wait-ci: commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 is not in local git; using the full 40-hex sha directly (GitHub-side lookup, no git pull needed)"
+    _end
+
+    _begin "--status --sha remote-only full 40-hex red run returns 1 (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure
+EOF
+    _wrun --status --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 1
+    _want_out "wait-ci: run 666 conclusion=failure"
+    _want_err "not in local git"
+    _end
+
+    _begin "--status --sha remote-only full 40-hex in-progress run returns 3 (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+in_progress	-
+EOF
+    _wrun --status --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 3
+    _want_out "wait-ci: run 666 status=in_progress"
+    _want_err "not in local git"
+    _end
+
+    _begin "--status --sha remote-only full 40-hex with only warm runs returns 2 (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+777	schedule
+888	workflow_dispatch
+EOF
+    _wrun --status --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 2
+    _want_out "no verification run (push/pull_request) found for sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
+    _want_out "schedule/workflow_dispatch cache-warm runs are ignored"
+    _want_no_out "cannot resolve commit"
+    _want_no_call "run view"
+    _want_err "not in local git"
+    _end
+
+    _begin "--status --sha lowercases a remote-only uppercase 40-hex sha (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --sha 8A3A6AC481C5FDEAAA488FDF737253F8478E1C58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_err "commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 is not in local git"
+    _end
+
+    _begin "--status --sha short sha not in local git gives cannot resolve commit (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _wrun --status --sha 8a3a6ac4
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 2
+    _want_err "wait-ci: cannot resolve commit: 8a3a6ac4"
+    _want_err "full 40-hex sha"
+    _want_err "git pull --ff-only"
+    _want_no_err "not in local git"
+    _want_no_call "run list"
+    _want_no_call "run view"
+    _end
+
+    _begin "--status --sha local full 40-hex keeps local resolution and prints no fallback hint (#1153)"
+    export FAKE_GIT_RESOLVE_SHA="8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
+    _resp runlist 001 <<'EOF'
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_SHA
+    _want_rc 0
+    _want_out "wait-ci: run 666 success"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_no_err "not in local git"
+    _end
+
+    _begin "--sha wait resolves a remote-only full 40-hex sha (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+777	schedule
+666	push
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_out "wait-ci: found run 666 for 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_no_call "run view 777"
+    _want_err "not in local git"
+    _end
+
+    _begin "--evidence --sha resolves a remote-only full 40-hex via the shared helper (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+999888	push
+EOF
+    _resp runevidence 001 <<'EOF'
+META	completed	success	8a3a6ac481c5fdeaaa488fdf737253f8478e1c58	https://github.com/o/r/actions/runs/999888	1	2026-12-08T10:00:00Z	CI	999888
+JOB	Linux (GCC Release)	147651768098	completed	success	2026-12-08T10:00:10Z	2026-12-08T10:19:41Z	1171	-	yes
+EOF
+    _wrun --evidence --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_out "CI evidence: run 999888 attempt 1"
+    _want_out "| 1 | Linux (GCC Release) | 147651768098 | success | yes |"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58 --workflow ci.yml"
+    _want_call "run view 999888 --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs"
+    _want_err "not in local git"
+    _end
+
+    _begin "--rerun-failed --sha resolves a remote-only full 40-hex via the shared helper (#1153)"
+    export FAKE_GIT_RESOLVE_MISSING=1
+    _resp runlist 001 <<'EOF'
+777	push	completed	failure
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (ctp-master)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --sha 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58
+    unset FAKE_GIT_RESOLVE_MISSING
+    _want_rc 0
+    _want_out "waiting for run 777 to finish before rerunning failed jobs..."
+    _want_out "CI green: run 777"
+    _want_call "run list --commit 8a3a6ac481c5fdeaaa488fdf737253f8478e1c58"
+    _want_call "run rerun 777 --failed"
+    _want_err "not in local git"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
         return 1
@@ -2396,7 +2588,7 @@ print_main_run_receipt() { # <pr>
     fi
     printf 'main run %s %s/%s %s\n' "$id" "$status" "$conclusion" "$url"
     if [ "$status" != "completed" ]; then
-        printf 'wait-ci: main run %s is still %s; not waiting (main CI is not awaited: re-check the squash commit later with ./scripts/wait-ci.sh --status --sha %s, or hand the snapshot to Lead)\n' \
+        printf 'wait-ci: main run %s is still %s; not waiting (main CI is not awaited: re-check the squash commit later with ./scripts/wait-ci.sh --status --sha %s (the full 40-hex sha is resolved on the GitHub side, no prior git pull needed; run git pull --ff-only first if you want local main synced), or hand the snapshot to Lead)\n' \
             "$id" "$status" "$sha"
     fi
     return 0
@@ -2665,12 +2857,37 @@ await_appear_or_die() {
     fi
 }
 
+# 统一 sha 目标解析（#1153）：五个调用点（wait_sha / status_once / resolve_head_sha /
+# resolve_run_id / resolve_current_run）共用，消除同一事实多处 rev-parse。
+#   * 本地 git 能解析（短 sha / 完整 sha）→ 输出本地解析出的完整 sha（既有行为，无 stderr
+#     噪声）；
+#   * 本地解析不出、且输入是完整 40-hex（大小写十六进制，归一为小写）→ 原样输出，交给
+#     `gh run list --commit <sha>` 在 GitHub 侧解析（squash 合并后本地 main 尚未 pull 的
+#     常态；**不自动 git pull、不改工作区**），并在 stderr 打一行回退提示；
+#   * 其余（短 sha 本地无 / 非 40-hex 输入）→ 输出空并返回 1，由调用方报 cannot resolve。
+resolve_sha_target() { # <target>
+    local target="$1" full_sha
+    full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null)" || full_sha=""
+    if [ -n "$full_sha" ]; then
+        printf '%s\n' "$full_sha"
+        return 0
+    fi
+    case "$target" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#target}" -eq 40 ] || return 1
+    full_sha="$(printf '%s' "$target" | tr 'A-F' 'a-f')"
+    printf 'wait-ci: commit %s is not in local git; using the full 40-hex sha directly (GitHub-side lookup, no git pull needed)\n' "$full_sha" >&2
+    printf '%s\n' "$full_sha"
+    return 0
+}
+
 wait_sha() {
     local sha="$1"
     local full_sha
-    full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${sha}^{commit}" 2>/dev/null || true)"
-    if [ -z "$full_sha" ]; then
+    if ! full_sha="$(resolve_sha_target "$sha")"; then
         echo "error: cannot resolve commit: $sha" >&2
+        echo "hint: a short sha must resolve in local git; pass the full 40-hex sha (resolved on the GitHub side, no git pull needed) or run git pull --ff-only first" >&2
         exit 2
     fi
     wait_run_for_sha "$full_sha"
@@ -2711,11 +2928,12 @@ wait_run_for_sha() {
 # 就出现在 head ref 上（PR 的 headRefOid / 远端分支 head），不等 Actions 生成 check。
 #   --pr     → PR headRefOid
 #   --branch → 远端 refs/heads/<b>（git ls-remote）；取不到时回退本地 HEAD（仅当前分支）
-#   --sha    → 本身已精确，--new-run 为 no-op
+#   --sha    → 本身已精确，--new-run 为 no-op（仍经 resolve_sha_target，本地未 pull 的
+#              完整 40-hex 走 GitHub 侧，#1153）
 resolve_head_sha() {
     local sha current
     case "$MODE" in
-        sha) git -C "$ROOT" rev-parse --verify --quiet "${TARGET}^{commit}" 2>/dev/null || true ;;
+        sha) resolve_sha_target "$TARGET" || true ;;
         pr) "$GH_BIN" pr view "$TARGET" --json headRefOid --jq '.headRefOid // empty' 2>/dev/null || true ;;
         branch)
             sha="$(git -C "$ROOT" ls-remote --heads origin "$TARGET" 2>/dev/null | awk 'NR==1 {print $1}')"
@@ -2811,7 +3029,7 @@ resolve_run_id() {
             _newest_failed_run --commit "$full_sha"
             ;;
         sha)
-            full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null || true)"
+            full_sha="$(resolve_sha_target "$target")" || return 0
             [ -n "$full_sha" ] || return 0
             _newest_failed_run --commit "$full_sha"
             ;;
@@ -2944,7 +3162,7 @@ resolve_current_run() {
             _current_run --commit "$full_sha"
             ;;
         sha)
-            full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null || true)"
+            full_sha="$(resolve_sha_target "$target")" || return 0
             [ -n "$full_sha" ] || return 0
             _current_run --commit "$full_sha"
             ;;
@@ -3314,10 +3532,11 @@ status_once() {
             ;;
         sha)
             local full_sha rid listing
-            # 与 wait_sha 一致：短 sha 先解析成完整 commit，否则 gh 返回空。
-            full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${TARGET}^{commit}" 2>/dev/null || true)"
-            if [ -z "$full_sha" ]; then
+            # 与 wait_sha 同一口径（resolve_sha_target，#1153）：本地可解析走本地；本地没有
+            # 的完整 40-hex 按 GitHub 侧解析；短 sha 本地无仍报错。
+            if ! full_sha="$(resolve_sha_target "$TARGET")"; then
                 echo "wait-ci: cannot resolve commit: $TARGET" >&2
+                echo "hint: a short sha must resolve in local git; pass the full 40-hex sha (resolved on the GitHub side, no git pull needed) or run git pull --ff-only first" >&2
                 return 2
             fi
             listing="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
