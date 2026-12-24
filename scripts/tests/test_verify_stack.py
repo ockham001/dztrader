@@ -469,7 +469,10 @@ class PrepareStackTest(VerifyStackTestCase):
         other.mkdir(parents=True)
         sentinel = other / "sentinel.txt"
         sentinel.write_text("do not delete", encoding="utf-8")
-        os.symlink(str(other), str(cache / "verify_run"))
+        try:
+            os.symlink(str(other), str(cache / "verify_run"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation is not permitted on this platform")
         with self.assertRaises(self.mod.RuntimeFailure):
             self.mod.clean_stack(self.root, emit=lambda _m: None)
         self.assertTrue(sentinel.is_file())

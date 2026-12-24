@@ -50,9 +50,6 @@ RUN_DIR_NAME = "verify_run"
 HOME_DIR_NAME = "verify_home"
 REQUIRED_BINARIES = ("dztraderd", "dzweb")
 OPTIONAL_BINARIES = ("dzmd_ctp", "dztd_ctp", "dzsysmon", "dz_live_cli")
-# auto_login section missing means enabled=true (libs/platform/src/auto_login.cpp),
-# so these gateways must get an explicit disabled section when absent.
-AUTO_LOGIN_IMPLICIT_ENABLE_GATEWAYS = ("dztd_ctp", "dzmd_ctp")
 GATEWAY_SECTIONS = ("md", "td", "internal")
 LIBRARY_PATTERNS = ("libdztrader.so*", "libdztrader*.dll", "dztrader.dll", "thost*")
 
@@ -101,6 +98,8 @@ ENVIRONMENT
                   (default: parent directory of scripts/)
   DZ_VERIFY_PORT  default port for start (same validation as --port)
   DZ_VERIFY_PASS  default admin password for start (same validation as --pass)
+  PYTHON          interpreter used by scripts/verify-stack.sh (default: python3,
+                  then python; no usable interpreter -> stderr error + exit 3)
 
 WHAT start PRINTS (one line per key, all prefixed with "verify-stack: ")
   staged build_dir=<abs> web_files=<n> staged_files=<m>
@@ -111,22 +110,27 @@ WHAT start PRINTS (one line per key, all prefixed with "verify-stack: ")
   cleanup_hint="./scripts/verify-stack.sh stop && ./scripts/verify-stack.sh clean"
   ready | base_url=<url>
 
+WHAT status PRINTS (one line per key, all prefixed with "verify-stack: ")
+  state=running|stale, base_url=<url>, user=<admin_username>, pass=<password>,
+  home=<abs verify_home>, run=<abs verify_run>, health=ok|unreachable
+  exit 0 only when stack.json exists and /health is ok; otherwise exit 3
+
 ISOLATION GUARANTEES
   - writes only <root>/.cache/verify_run and <root>/.cache/verify_home
   - never touches install/, port 8080, or version-controlled paths
-  - stages only index.html and files with mtime within 5s of index.html from web/
-    (build web/ accumulates stale Vite hash bundles); falls back to a full copy
-    if that filter selects no extra files
+  - stages only index.html and files whose mtime is not older than index.html
+    mtime - 5s from web/ (build web/ accumulates stale Vite hash bundles);
+    falls back to a full copy if that filter selects no extra files
   - forces auto_login.enabled=false in staged gateway configs (and adds an
-    explicit disabled section for dztd_ctp/dzmd_ctp when it is missing)
+    explicit disabled section for md/td gateways when it is missing)
   - copies DBs with a read-only sqlite backup and resets the admin password hash
     with a fresh PBKDF2-SHA256 hash (100000 iterations, 16B salt, 32B digest)
   - refuses any path that resolves outside <root>/.cache as a direct
     verify_run/verify_home child
 
 EXIT CODES
-  0  success (start ready and exited cleanly after stop; status running and
-     healthy; stop stopped or not running; clean done)
+  0  success (start ready and exited cleanly, after stop or on child exit 0;
+     status running and healthy; stop stopped or not running; clean done)
   1  runtime failure (already running, port in use, dztraderd exited early,
      health timeout, stop/clean failure, IO error)
   2  usage error (unknown command/option, invalid value, port 8080, bad password)
@@ -183,14 +187,6 @@ def _cache_subdir(root, name):
             f" (expected a direct child named {name!r} of {cache_dir})"
         )
     return target
-
-
-def run_dir_of(root):
-    return _cache_subdir(root, RUN_DIR_NAME)
-
-
-def home_dir_of(root):
-    return _cache_subdir(root, HOME_DIR_NAME)
 
 
 def validate_port_value(raw, default=DEFAULT_PORT):
@@ -488,15 +484,14 @@ def _update_admin_password(db_path, username, password):
 
 
 def _stage_web(build_dir, run_dir):
-    """Stage only index.html and files with mtime within 5s of index.html.
+    """Stage the current frontend bundle selected from web/.
 
-    Measured basis (local build tree, 2026-12-24): build/.../web accumulates historical
-    Vite hash bundles — 5261 files / 317 MB / ~25 s to copy — while the current output
-    is index.html plus ~706 files whose mtime is within a few seconds of index.html
-    (5.1 MB).  Copying the whole tree would slow every start and mix stale bundles into
-    the isolated run, so only index.html and regular files with
-    mtime >= index_mtime - 5.0 are copied (relative paths preserved).  If that filter
-    selects zero extra files, fall back to a full tree copy (extreme case).
+    build/.../web accumulates historical Vite hash bundles because copy_directory
+    never deletes stale files, so copying the whole tree is slow and mixes stale
+    bundles into the isolated run.  Only index.html and regular files whose mtime
+    is not older than index_mtime - 5.0s are copied (relative paths preserved);
+    this relies on each build copy refreshing the mtimes of the current bundle.
+    If the filter selects zero extra files, fall back to a full tree copy.
     """
     web_src = Path(build_dir) / "web"
     index_src = web_src / "index.html"
@@ -601,7 +596,7 @@ def prepare_stack(root, build_dir, port, password, *, emit=None):
     if dzdp_gm_staged:
         shutil.copytree(dzdp_gm_src, run_dir / "dzdp_gm")
 
-    # ---- web/ (filtered staging; see _stage_web for the measured rationale) ----
+    # ---- web/ (filtered staging; see _stage_web for the rationale) ----
     web_files = _stage_web(build_dir, run_dir)
 
     staged_files = sum(1 for path in run_dir.rglob("*") if path.is_file())
@@ -616,7 +611,7 @@ def prepare_stack(root, build_dir, port, password, *, emit=None):
         raise PreconditionError(f"dev config {master_src} must be a JSON object")
 
     staged_names = set(staged_bins)
-    retained = []
+    retained = []  # (section, gateway name)
     for section in GATEWAY_SECTIONS:
         entries = master_cfg.get(section)
         if not isinstance(entries, dict):
@@ -626,7 +621,7 @@ def prepare_stack(root, build_dir, port, password, *, emit=None):
             config_exists = (dev_configs / f"{name}.json").is_file()
             if name in staged_names and config_exists:
                 kept[name] = entry
-                retained.append(name)
+                retained.append((section, name))
             else:
                 reason = "binary not staged" if name not in staged_names else f"{name}.json missing"
                 _emit(f"warning: dropped gateway {section}.{name} ({reason})", emit)
@@ -642,7 +637,7 @@ def prepare_stack(root, build_dir, port, password, *, emit=None):
 
     # ---- retained gateway configs ----
     seen = set()
-    for name in retained:
+    for section, name in retained:
         if name in seen:
             continue
         seen.add(name)
@@ -662,7 +657,10 @@ def prepare_stack(root, build_dir, port, password, *, emit=None):
                 emit,
             )
             cfg["auto_login"] = {"enabled": False}
-        elif name in AUTO_LOGIN_IMPLICIT_ENABLE_GATEWAYS:
+        elif section in ("md", "td"):
+            # MdApi/TdApi build AutoLoginConfig with enabled=true when the section is
+            # missing (libs/platform/src/auto_login.cpp); add an explicit disabled
+            # section so no real-account auto login can fire during verification.
             cfg["auto_login"] = {"enabled": False}
         _write_json(home_dir / "configs" / f"{name}.json", cfg)
 
@@ -868,9 +866,11 @@ def start_stack(root, opts):
     existing = read_stack(run_dir)
     if existing is not None:
         existing_base = _meta_base_url(existing)
-        if existing_base and probe_health(existing_base):
+        if (existing_base and probe_health(existing_base)) or _pid_is_stack_process(
+            existing.get("pid")
+        ):
             _emit(
-                f"stack already running base_url={existing_base}; "
+                f"stack already running base_url={existing_base or 'unknown'}; "
                 "use './scripts/verify-stack.sh status' or 'stop' (refusing to start a second stack)"
             )
             return EXIT_RUNTIME
