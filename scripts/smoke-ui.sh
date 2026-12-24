@@ -131,8 +131,7 @@ find_chrome() {
 # （「什么都没验」），而不是 `2 = 用法错误`——正是 issue 说的 fail-safe 反面（写错参数
 # 不能变成一次体面的「没验」）。表必须与 mjs 的 `parseArgs()` 同步，`--selftest` 里有
 # 漂移守卫做机械比对：mjs 加/删选项而这里没跟上会当场变红，不会静默走偏。
-ALLOWED_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --settle --min-ratio --max-findings --json --keep-open --verbose -h --help "
-VALUE_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --settle --min-ratio --max-findings "
+ALLOWED_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --touch --settle --min-ratio --max-findings --json --keep-open --verbose -h --help "
 
 # ---------------------------------------------------------------------------
 # 自测：假 PATH + 假 base URL，不碰真实浏览器 / 真实登录 / 真实栈
@@ -432,6 +431,28 @@ SEL_FAKE_NODE
             "$(printf '%s\n' "$leaf_candidates" | wc -l | tr -d ' ')"
     fi
 
+    # 18) --touch（#1134）：值原样透传给 viewport-smoke（auto 默认值由 mjs 解析），
+    #     悬空 --touch 是用法错误 rc=2（不是 SKIP）。
+    args_file="$sel_tmp/args-touch"
+    : >"$args_file"
+    out="$(PATH="$sel_tmp/bin:$PATH" FAKE_NODE_ARGS_FILE="$args_file" FAKE_NODE_RUN_RC=0 \
+        "${BASH:-bash}" "$SELF" --chrome "$sel_tmp/fake-chrome" --token t --touch auto 2>&1)"
+    rc=$?
+    sel_assert "--touch auto forwards to viewport-smoke" "$rc" 0 "$out" \
+        'running viewport-smoke' 'SKIP:'
+    if grep -qF -- "--touch auto" "$args_file"; then
+        printf 'selftest ok --touch auto forwarded to viewport-smoke\n'
+    else
+        printf 'selftest FAIL --touch auto forwarding: fake node args lack --touch auto\n--- args ---\n%s\n' \
+            "$(cat "$args_file")" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+    out="$(PATH="$sel_tmp/bin:$PATH" "${BASH:-bash}" "$SELF" \
+        --chrome "$sel_tmp/fake-chrome" --token t --touch 2>&1)"
+    rc=$?
+    sel_assert "dangling --touch -> usage error" "$rc" "$EXIT_ENV" "$out" \
+        'needs a value' 'SKIP:'
+
     if [ "$sel_fails" -ne 0 ]; then
         printf 'selftest FAILED: %s case(s)\n' "$sel_fails" >&2
         exit "$EXIT_FAIL"
@@ -484,7 +505,7 @@ while [ $# -gt 0 ]; do
         # 需要值的选项：悬空（最后一个参数）是**用法错误**，不是 SKIP——否则
         # `--base` 少写一个值会静默退回默认 base，然后 SKIP 文案指向一个用户没指定的地址。
         --base | --chrome | --cdp | --token | --user | --pass | \
-            --viewport | --routes | --themes | --settle | --min-ratio | --max-findings)
+            --viewport | --routes | --themes | --touch | --settle | --min-ratio | --max-findings)
             if [ $# -lt 2 ]; then
                 printf 'smoke-ui: error: %s needs a value (usage error, not a SKIP)\n' "$1" >&2
                 exit "$EXIT_ENV"
