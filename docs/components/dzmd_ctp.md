@@ -71,6 +71,11 @@
 
 - **必须先析构 `MdApi` 再 `spdlog::shutdown()`**（`md_main.cpp` 显式 `api.reset()`）：`~MdApi` 会打日志（入口的关停锚点；异常路径的 `Release()` 抛出 catch 与 drain Unknown 事件），而 shutdown 之后 default logger 为 null → SIGSEGV（退出码 11），master 会把正常关停误报 `Crashed` 并弹「child crashed」（与 #440 的 td 侧同型，#449 对齐修复）。`SmokeTest` 的 Crashed 回归守卫同时覆盖 `dzmd_ctp` / `dztd_ctp`：逐轮 drain 记录、收尾留 1s 晚到观察窗，删掉 `api.reset()` 即变红。
 
+## 测试接缝
+
+- 假 `MdApi` 链接期替身（`apps/ctp/tests/fake_ctp/fake_md_api.*`，ADR 0085 Amend / #1129）：以真实 `ThostFtdcMdApi.h` 为编译契约，7 个生产实际调用的方法手写、其余 8 个纯虚方法由 `scripts/gen_fake_ctp_stubs.py` 生成 stub；定义静态 `CreateFtdcMdApi` / `GetApiVersion` 并绑定测试后端。仅在 md 测试目标链接，不 install、不进生产；生产 `dzmd_ctp` 仍链真实 `dzmd_ctp_api`（`thostmduserapi_se`）。
+- 生产 `MdApi` 只增加可选工厂缝（构造末尾 `MdApiFactory` 默认空）：空工厂走真实 `CThostFtdcMdApi::CreateFtdcMdApi(flow_dir)`，非空在 `connect()` 唯一创建点调用，返回 `nullptr` 按创建失败处理、不回退真实库；另有仅测试使用的 `set_connect_timeout_for_test` / `set_login_timeout_for_test`（默认 30s/10s 不变）。
+
 ## 设计原则
 
 - **锁选型对齐并发模型**：单写者用轻量自旋锁（进程内跨线程互斥）；多写者用崩溃安全的进程锁（跨进程互斥）；读取端无锁。锁不跨出通道边界。

@@ -75,7 +75,10 @@ void MdApi::connect(bool user_initiated) {
         return;
     }
 
-    api_ = CThostFtdcMdApi::CreateFtdcMdApi(flow_dir_.string().c_str());
+    // 工厂缝（ADR 0085 Amend (#1117) / #1129）：空工厂走真实创建；非空工厂仅调工厂，
+    // 返回 nullptr 走下方创建失败路径，绝不回退真实库。
+    api_ = api_factory_ ? api_factory_()
+                        : CThostFtdcMdApi::CreateFtdcMdApi(flow_dir_.string().c_str());
     if (api_ == nullptr) {
         SPDLOG_ERROR("create api failed");
         if (user_initiated) notify_ui_.error("行情登录失败: 创建 CTP API 失败");
@@ -102,7 +105,7 @@ void MdApi::connect(bool user_initiated) {
     report_progress();
     // 30s 连接超时: 未收到 OnFrontConnected 则记录失败原因并 disconnect 回 Idle
     connect_timer_id_ =
-        timer_queue_.schedule_after_replace("connect_timeout", std::chrono::seconds(30), [this]() {
+        timer_queue_.schedule_after_replace("connect_timeout", connect_timeout_, [this]() {
             if (state_machine_.state() == MdState::Connecting) {
                 SPDLOG_WARN("connect timeout, disconnecting | timeout=30s");
                 // on_connect_timeout 记录 last_error 并回 Idle；disconnect 负责 Release API
@@ -168,7 +171,7 @@ void MdApi::req_user_login(bool user_initiated) {
     report_md_status();
     // 登录超时: 10s 内未收到 OnRspUserLogin 则记录失败原因并转登录失败态（可直接重试）
     login_timer_id_ =
-        timer_queue_.schedule_after_replace("login_timeout", std::chrono::seconds(10), [this]() {
+        timer_queue_.schedule_after_replace("login_timeout", login_timeout_, [this]() {
             if (state_machine_.state() == MdState::LoggingIn) {
                 SPDLOG_WARN("login timeout, fallback | timeout=10s");
                 if (auto n = state_machine_.on_login_failed(MdFailureCode::LoginTimeout,

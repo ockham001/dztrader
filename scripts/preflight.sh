@@ -6,8 +6,8 @@
 #       临时目录隔离 / 共享测试头登记（#284，§5.4 索引的确定性校验）/ MSVC hazard lint /
 #       内置 nlohmann/json 版本一致性 / third_party/ctp vendored 清单一致性（#782，
 #       scripts/vendor_ctp.py --check）/ third_party/gm vendored 清单一致性（#814，
-#       scripts/vendor_gm.py --check）/ 假 CTP 库 stub 新鲜度与「同一目标不得混链真实 CTP
-#       运行库与假 CTP 库」机械检查（#906，scripts/gen_fake_ctp_stubs.py --check /
+#       scripts/vendor_gm.py --check）/ 假 CTP 库 stub 新鲜度（Trader + MD 头）与「同一目标不得混链真实 CTP
+#       运行库与假 CTP 库」机械检查（#906 / #1129，scripts/gen_fake_ctp_stubs.py --check /
 #       scripts/check_ctp_link_split.py，ADR 0085）/ ci-log 错误模式（#200）/ gtest 发现超时纪律
 #       （#227）/ commit subject（#265）/ push-scope 自测（#265）/ 门禁脚本参数自测
 #       （#281，build.sh/test.sh 重复 flag 必须累积）/ Windows CI 预算分档（#267）/
@@ -419,13 +419,15 @@ check_vendor_gm() {
 }
 
 check_fake_ctp_library() {
-    # 假 CTP 库（#906 / ADR 0085）：两条机械守卫 + 各自自测。
+    # 假 CTP 库（#906 / #1129 / ADR 0085）：两条机械守卫 + 各自自测。
     # 1) scripts/gen_fake_ctp_stubs.py --check：仓库内生成 stub 必须与真实厂商头的
-    #    CThostFtdcTraderApi 纯虚方法全集一致（官方头 140 = 15 手写 + 125 生成）；厂商头
-    #    升级后忘重生成会在此报红（编译期假类变抽象是第二道防线）。
+    #    CThostFtdcTraderApi / CThostFtdcMdApi 纯虚方法全集一致（官方 Trader / MD 头；
+    #    手写 + 生成覆盖全集，计数以 --check 输出为准）；厂商头升级后忘重生成会在此报红
+    #    （编译期假类变抽象是第二道防线）。
     # 2) scripts/check_ctp_link_split.py：同一 CMake 目标不得同时链真实 CTP 交易运行库
-    #    （dztd_ctp_api / dztd_ctp_tts_api / 裸 thosttraderapi_se）与假 CTP 库 dztd_ctp_fake
-    #    （静态解析 target_link_libraries 闭包）。
+    #    （dztd_ctp_api / dztd_ctp_tts_api / 裸 thosttraderapi_se）与假交易库 dztd_ctp_fake，
+    #    也不得同时链真实 CTP 行情运行库（dzmd_ctp_api / 裸 thostmduserapi_se）与假行情库
+    #    dzmd_ctp_fake（静态解析 target_link_libraries 闭包）。
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败不能被后一条的 0 覆盖。
     "$PYTHON" "$ROOT/scripts/gen_fake_ctp_stubs.py" --selftest || return $?
     "$PYTHON" "$ROOT/scripts/gen_fake_ctp_stubs.py" --check || return $?

@@ -1,37 +1,40 @@
 #!/usr/bin/env python3
-"""gen_fake_ctp_stubs.py — 从真实 CTP 厂商头生成 FakeTraderApi 纯虚方法 stub（#906 / ADR 0085）
+"""gen_fake_ctp_stubs.py — 从真实 CTP 厂商头生成假 CTP API 纯虚方法 stub（#906 / #1129 / ADR 0085）
 
-背景：测试用假 CTP 库以真实厂商头为编译契约，`FakeTraderApi` 必须实现
-`CThostFtdcTraderApi` 的全部纯虚方法。实际用到的手写方法（计数以 `--check` 输出
-与 `apps/ctp/tests/fake_ctp/fake_trader_api.h` 的 `override;` 声明为准，不在本注释
-写死数字）写在 `apps/ctp/tests/fake_ctp/fake_trader_api.cpp`，其余方法由本脚本从
-厂商头生成 stub，避免每次厂商头升级靠人肉抄 125+ 个签名。
+背景：测试用假 CTP 库以真实厂商头为编译契约。Trader 侧 `FakeTraderApi` 必须实现
+`CThostFtdcTraderApi` 的全部纯虚方法；MD 侧 `FakeMdApi` 必须实现 `CThostFtdcMdApi` 的
+全部纯虚方法。实际用到的手写方法（计数以 `--check` 输出与
+`apps/ctp/tests/fake_ctp/fake_{trader,md}_api.h` 的 `override;` 声明为准，不在本注释
+写死数字）写在 `apps/ctp/tests/fake_ctp/fake_{trader,md}_api.cpp`，其余方法由本脚本从
+厂商头生成 stub，避免每次厂商头升级靠人肉抄签名。
 
 契约（唯一真相源是厂商头，脚本里不抄方法名单）：
-  1. 厂商头 `class [TRADER_API_EXPORT] CThostFtdcTraderApi` 类段内的全部纯虚方法
+  1. 厂商头 `class [*_API_EXPORT] CThostFtdc*Api` 类段内的全部纯虚方法
      （`= 0;` / `=0;`；返回类型指针紧贴函数名如 `const char *GetTradingDay()`；
-     多行声明）为全集。官方头应得 140 个（名字唯一）；openctp TTS 头 133 个。
-  2. 手写集合从 `<out-dir>/fake_trader_api.h` 的 `FakeTraderApi` 类内 `override;`
-     声明解析；手写声明必须都对应厂商头的纯虚方法、无重复，手写 + 生成覆盖全部纯虚
-     方法（无遗漏）。
-  3. 生成 `<out-dir>/fake_trader_api_stubs.inc`（类体内声明）与
-     `<out-dir>/fake_trader_api_stubs.cpp`（类外定义）。定义省略参数名，避免
+     多行声明、C 数组形参如 `char *ppInstrumentID[]` 退化为 `char**`）为全集。
+     官方 Trader 头 140 个；官方 MD 头 15 个。
+  2. 手写集合从 `<out-dir>/fake_{trader,md}_api.h` 的对应假类内 `override;` 声明解析；
+     手写声明必须都对应厂商头的纯虚方法、无重复，手写 + 生成覆盖全部纯虚方法（无遗漏）。
+  3. 生成 `<out-dir>/fake_{trader,md}_api_stubs.inc`（类体内声明）与
+     `<out-dir>/fake_{trader,md}_api_stubs.cpp`（类外定义）。定义省略参数名，避免
      `-Wunused-parameter` / MSVC C4100；`int` 返回 0、`void` 空实现、指针返回 nullptr。
   4. 输出可重复生成（连跑两次字节一致，内容入库）。`.cpp` 按仓库 `.clang-format`
      （Google 风格、列宽 100、PointerAlignment Left）排版，过 clang-format 21.x 检查；
      `.inc` 不在 `scripts/preflight.sh` 的 clang-format 扫描面内（只扫 `.h` / `.cpp`），
      保持一行一个声明。
 
-厂商头新增纯虚方法时：不重生成的 `FakeTraderApi` 变抽象类，`fake_trader_api.cpp` 的
-`static_assert(!std::is_abstract_v<FakeTraderApi>)` 让假 CTP 库自身编译失败；`--check` 会更早
-报出生成文件过期。
+厂商头新增纯虚方法时：不重生成的 `FakeTraderApi` / `FakeMdApi` 变抽象类，
+`fake_{trader,md}_api.cpp` 的 `static_assert(!std::is_abstract_v<...>)` 让假 CTP 库自身
+编译失败；`--check` 会更早报出生成文件过期。
 
 用法:
-  python3 scripts/gen_fake_ctp_stubs.py
-  python3 scripts/gen_fake_ctp_stubs.py --header <path> --out-dir <dir>
-  python3 scripts/gen_fake_ctp_stubs.py --check
+  python3 scripts/gen_fake_ctp_stubs.py                        # 生成 Trader + MD
+  python3 scripts/gen_fake_ctp_stubs.py --check                # 校验 Trader + MD
+  python3 scripts/gen_fake_ctp_stubs.py --profile trader|md    # 只跑一侧
+  python3 scripts/gen_fake_ctp_stubs.py --header <path> --out-dir <dir> [--profile trader|md]
   python3 scripts/gen_fake_ctp_stubs.py --selftest
 
+无 `--profile` 且带 `--header` / `--out-dir` 时沿用旧行为只跑 Trader；其余默认 `all`。
 `--header` / `--out-dir` 的相对路径相对仓库根解析（`--selftest` 全部用临时目录，不碰工作区）。
 退出码: 0=成功, 1=校验失败（手写声明与厂商头不一致 / 生成结果过期或缺失）, 2=参数或环境错误。
 """
@@ -48,24 +51,71 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_HEADER = "third_party/ctp/linux/ThostFtdcTraderApi.h"
 DEFAULT_OUT_DIR = "apps/ctp/tests/fake_ctp"
-VENDOR_CLASS = "CThostFtdcTraderApi"
-FAKE_CLASS = "FakeTraderApi"
-HANDWRITTEN_HEADER_NAME = "fake_trader_api.h"
-STUBS_INC_NAME = "fake_trader_api_stubs.inc"
-STUBS_CPP_NAME = "fake_trader_api_stubs.cpp"
-STUBS_INCLUDE_LINE = "fake_trader_api_stubs.inc"
 COLUMN_LIMIT = 100
-
-GENERATED_BANNER = (
-    "// 由 scripts/gen_fake_ctp_stubs.py 生成，勿手改。",
-    "// 契约: CThostFtdcTraderApi 纯虚方法全集减去 fake_trader_api.h 中的手写 override。",
-)
 
 
 class StubGenError(Exception):
     """解析或一致性校验失败（退出码 1）。"""
+
+
+@dataclass(frozen=True)
+class StubProfile:
+    """一侧厂商/假类/生成文件配置（Trader 或 MD）。"""
+
+    key: str
+    vendor_header: str
+    vendor_class: str
+    fake_class: str
+    out_dir: str
+    handwritten_header: str
+    stubs_inc: str
+    stubs_cpp: str
+    include_line: str
+
+    @property
+    def banner(self) -> tuple[str, str]:
+        return (
+            "// 由 scripts/gen_fake_ctp_stubs.py 生成，勿手改。",
+            f"// 契约: {self.vendor_class} 纯虚方法全集减去 {self.handwritten_header} "
+            "中的手写 override。",
+        )
+
+
+TRADER_PROFILE = StubProfile(
+    key="trader",
+    vendor_header="third_party/ctp/linux/ThostFtdcTraderApi.h",
+    vendor_class="CThostFtdcTraderApi",
+    fake_class="FakeTraderApi",
+    out_dir=DEFAULT_OUT_DIR,
+    handwritten_header="fake_trader_api.h",
+    stubs_inc="fake_trader_api_stubs.inc",
+    stubs_cpp="fake_trader_api_stubs.cpp",
+    include_line="fake_trader_api_stubs.inc",
+)
+MD_PROFILE = StubProfile(
+    key="md",
+    vendor_header="third_party/ctp/linux/ThostFtdcMdApi.h",
+    vendor_class="CThostFtdcMdApi",
+    fake_class="FakeMdApi",
+    out_dir=DEFAULT_OUT_DIR,
+    handwritten_header="fake_md_api.h",
+    stubs_inc="fake_md_api_stubs.inc",
+    stubs_cpp="fake_md_api_stubs.cpp",
+    include_line="fake_md_api_stubs.inc",
+)
+PROFILES = {profile.key: profile for profile in (TRADER_PROFILE, MD_PROFILE)}
+
+# 兼容既有调用方（`check_shared_test_headers.py` 与旧 CLI/夹具）：默认仍指向 Trader。
+DEFAULT_HEADER = TRADER_PROFILE.vendor_header
+DEFAULT_MD_HEADER = MD_PROFILE.vendor_header
+VENDOR_CLASS = TRADER_PROFILE.vendor_class
+FAKE_CLASS = TRADER_PROFILE.fake_class
+HANDWRITTEN_HEADER_NAME = TRADER_PROFILE.handwritten_header
+STUBS_INC_NAME = TRADER_PROFILE.stubs_inc
+STUBS_CPP_NAME = TRADER_PROFILE.stubs_cpp
+STUBS_INCLUDE_LINE = TRADER_PROFILE.include_line
+GENERATED_BANNER = TRADER_PROFILE.banner
 
 
 @dataclass(frozen=True)
@@ -210,6 +260,13 @@ def normalize_type(type_text: str) -> str:
 def split_param_type_name(text: str) -> tuple[str, str | None]:
     """把单个形参拆成（归一化类型, 参数名或 None）；默认参数已在外层剥掉。"""
     param = re.sub(r"\s+", " ", text).strip()
+    array_match = re.match(
+        r"^(.*?)\s*\*\s*([A-Za-z_]\w*)\s*((?:\[\s*\d*\s*\])+)$", param
+    )
+    if array_match and array_match.group(1).strip():
+        # C 数组形参退化为指针：`char *p[]` -> `char**`；定义侧不输出参数名。
+        stars = 1 + len(re.findall(r"\[", array_match.group(3)))
+        return normalize_type(array_match.group(1) + "*" * stars), array_match.group(2)
     pointer_match = re.match(r"^(.*?)\s*\*\s*([A-Za-z_]\w*)$", param)
     if pointer_match and pointer_match.group(1).strip():
         return normalize_type(pointer_match.group(1) + "*"), pointer_match.group(2)
@@ -276,9 +333,11 @@ def parse_method_decl(statement: str) -> PureVirtualMethod:
     )
 
 
-def parse_vendor_pure_virtuals(header_path: Path) -> list[PureVirtualMethod]:
+def parse_vendor_pure_virtuals(
+    header_path: Path, profile: StubProfile = TRADER_PROFILE
+) -> list[PureVirtualMethod]:
     text = strip_comments(read_text(header_path))
-    body = extract_class_body(text, VENDOR_CLASS)
+    body = extract_class_body(text, profile.vendor_class)
     methods: list[PureVirtualMethod] = []
     for statement in split_statements(body):
         compact = re.sub(r"\s+", " ", statement).strip()
@@ -287,7 +346,7 @@ def parse_vendor_pure_virtuals(header_path: Path) -> list[PureVirtualMethod]:
         methods.append(parse_method_decl(statement))
     if not methods:
         raise StubGenError(
-            f"no pure virtual methods parsed from {VENDOR_CLASS} in {header_path}"
+            f"no pure virtual methods parsed from {profile.vendor_class} in {header_path}"
         )
     duplicates = _duplicate_names([method.name for method in methods])
     if duplicates:
@@ -298,16 +357,19 @@ def parse_vendor_pure_virtuals(header_path: Path) -> list[PureVirtualMethod]:
     return methods
 
 
-def parse_handwritten_methods(header_path: Path) -> list[PureVirtualMethod]:
+def parse_handwritten_methods(
+    header_path: Path, profile: StubProfile = TRADER_PROFILE
+) -> list[PureVirtualMethod]:
     raw = read_text(header_path)
     text = strip_comments(raw)
     if not re.search(
-        r'#\s*include\s+"' + re.escape(STUBS_INCLUDE_LINE) + r'"', text
+        r'#\s*include\s+"' + re.escape(profile.include_line) + r'"', text
     ):
         raise StubGenError(
-            f'{header_path} must include "{STUBS_INCLUDE_LINE}" inside class {FAKE_CLASS}'
+            f'{header_path} must include "{profile.include_line}" inside class '
+            f"{profile.fake_class}"
         )
-    body = extract_class_body(text, FAKE_CLASS)
+    body = extract_class_body(text, profile.fake_class)
     methods: list[PureVirtualMethod] = []
     for statement in split_statements(body):
         compact = re.sub(r"\s+", " ", statement).strip()
@@ -335,6 +397,7 @@ def _duplicate_names(names: list[str]) -> list[str]:
 def build_stubs(
     vendor_methods: list[PureVirtualMethod],
     handwritten_methods: list[PureVirtualMethod],
+    profile: StubProfile = TRADER_PROFILE,
 ) -> list[PureVirtualMethod]:
     vendor_names = {method.name for method in vendor_methods}
     unknown = [
@@ -345,7 +408,7 @@ def build_stubs(
     if unknown:
         raise StubGenError(
             "handwritten method(s) are not pure virtual methods of "
-            f"{VENDOR_CLASS}: " + ", ".join(sorted(unknown))
+            f"{profile.vendor_class}: " + ", ".join(sorted(unknown))
         )
     handwritten_names = {method.name for method in handwritten_methods}
     stubs = [
@@ -364,8 +427,10 @@ def build_stubs(
 # ---- 代码生成（输出与仓库 clang-format 21.x 一致） ---------------------------
 
 
-def render_definition(method: PureVirtualMethod) -> list[str]:
-    prefix = f"{method.ret} FakeTraderApi::{method.name}("
+def render_definition(
+    method: PureVirtualMethod, profile: StubProfile = TRADER_PROFILE
+) -> list[str]:
+    prefix = f"{method.ret} {profile.fake_class}::{method.name}("
     params = list(method.param_types)
     is_void = method.ret == "void"
     if is_void:
@@ -417,27 +482,39 @@ def render_definition(method: PureVirtualMethod) -> list[str]:
     return lines + [f"    {body_stmt}", "}"]
 
 
-def render_inc(stubs: list[PureVirtualMethod]) -> str:
-    lines = list(GENERATED_BANNER) + [""]
+def render_inc(
+    stubs: list[PureVirtualMethod], profile: StubProfile = TRADER_PROFILE
+) -> str:
+    lines = list(profile.banner) + [""]
     for method in stubs:
         lines.append(f"{method.ret} {method.name}({method.args_named}) override;")
     return "\n".join(lines) + "\n"
 
 
-def render_cpp(stubs: list[PureVirtualMethod]) -> str:
-    lines = list(GENERATED_BANNER)
-    lines += ["", '#include "fake_trader_api.h"', "", "namespace dztrader::ctp::test {", ""]
+def render_cpp(
+    stubs: list[PureVirtualMethod], profile: StubProfile = TRADER_PROFILE
+) -> str:
+    lines = list(profile.banner)
+    lines += [
+        "",
+        f'#include "{profile.handwritten_header}"',
+        "",
+        "namespace dztrader::ctp::test {",
+        "",
+    ]
     for method in stubs:
-        lines.extend(render_definition(method))
+        lines.extend(render_definition(method, profile))
         lines.append("")
     lines.append("}  // namespace dztrader::ctp::test")
     return "\n".join(lines) + "\n"
 
 
-def render_outputs(stubs: list[PureVirtualMethod]) -> dict[str, str]:
+def render_outputs(
+    stubs: list[PureVirtualMethod], profile: StubProfile = TRADER_PROFILE
+) -> dict[str, str]:
     return {
-        STUBS_INC_NAME: render_inc(stubs),
-        STUBS_CPP_NAME: render_cpp(stubs),
+        profile.stubs_inc: render_inc(stubs, profile),
+        profile.stubs_cpp: render_cpp(stubs, profile),
     }
 
 
@@ -463,27 +540,35 @@ def resolve_repo_path(raw: str) -> Path:
 
 
 def _load(
-    header_path: Path, out_dir: Path
+    header_path: Path, out_dir: Path, profile: StubProfile = TRADER_PROFILE
 ) -> tuple[list[PureVirtualMethod], list[PureVirtualMethod], list[PureVirtualMethod]]:
-    vendor_methods = parse_vendor_pure_virtuals(header_path)
-    handwritten_path = out_dir / HANDWRITTEN_HEADER_NAME
+    vendor_methods = parse_vendor_pure_virtuals(header_path, profile)
+    handwritten_path = out_dir / profile.handwritten_header
     if not handwritten_path.is_file():
         raise FileNotFoundError(f"handwritten header not found: {handwritten_path}")
-    handwritten_methods = parse_handwritten_methods(handwritten_path)
-    stubs = build_stubs(vendor_methods, handwritten_methods)
+    handwritten_methods = parse_handwritten_methods(handwritten_path, profile)
+    stubs = build_stubs(vendor_methods, handwritten_methods, profile)
     return vendor_methods, handwritten_methods, stubs
 
 
-def generate(header_path: Path, out_dir: Path) -> int:
+def _regen_command(profile: StubProfile) -> str:
+    if profile.key == TRADER_PROFILE.key:
+        return "run python3 scripts/gen_fake_ctp_stubs.py"
+    return f"run python3 scripts/gen_fake_ctp_stubs.py --profile {profile.key}"
+
+
+def generate(
+    header_path: Path, out_dir: Path, profile: StubProfile = TRADER_PROFILE
+) -> int:
     try:
-        vendor_methods, handwritten_methods, stubs = _load(header_path, out_dir)
+        vendor_methods, handwritten_methods, stubs = _load(header_path, out_dir, profile)
     except StubGenError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
         print(f"error: cannot read input: {exc}", file=sys.stderr)
         return 2
-    outputs = render_outputs(stubs)
+    outputs = render_outputs(stubs, profile)
     try:
         for name, content in outputs.items():
             (out_dir / name).write_text(content, encoding="utf-8", newline="\n")
@@ -502,29 +587,31 @@ def _extract_inc_names(content: str) -> list[str]:
     return re.findall(r"\b([A-Za-z_]\w*)\s*\([^;]*\)\s*override\s*;", content)
 
 
-def _extract_cpp_names(content: str) -> list[str]:
-    return re.findall(r"FakeTraderApi::([A-Za-z_]\w*)\s*\(", content)
+def _extract_cpp_names(content: str, profile: StubProfile = TRADER_PROFILE) -> list[str]:
+    return re.findall(re.escape(profile.fake_class) + r"::([A-Za-z_]\w*)\s*\(", content)
 
 
-def check(header_path: Path, out_dir: Path) -> int:
+def check(
+    header_path: Path, out_dir: Path, profile: StubProfile = TRADER_PROFILE
+) -> int:
     try:
-        vendor_methods, handwritten_methods, stubs = _load(header_path, out_dir)
+        vendor_methods, handwritten_methods, stubs = _load(header_path, out_dir, profile)
     except StubGenError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
         print(f"error: cannot read input: {exc}", file=sys.stderr)
         return 2
-    expected_outputs = render_outputs(stubs)
+    expected_outputs = render_outputs(stubs, profile)
     expected_names = [method.name for method in stubs]
     expected_set = set(expected_names)
     failed = False
+    regen_hint = _regen_command(profile)
     for name, expected in expected_outputs.items():
         path = out_dir / name
         if not path.is_file():
             print(
-                f"FAILED: missing generated file: {path} "
-                "(run python3 scripts/gen_fake_ctp_stubs.py)"
+                f"FAILED: missing generated file: {path} ({regen_hint})"
             )
             failed = True
             continue
@@ -537,13 +624,12 @@ def check(header_path: Path, out_dir: Path) -> int:
             continue
         failed = True
         print(
-            f"FAILED: {path} is stale or hand-edited "
-            "(run python3 scripts/gen_fake_ctp_stubs.py)"
+            f"FAILED: {path} is stale or hand-edited ({regen_hint})"
         )
         actual_names = (
             _extract_inc_names(actual)
-            if name == STUBS_INC_NAME
-            else _extract_cpp_names(actual)
+            if name == profile.stubs_inc
+            else _extract_cpp_names(actual, profile)
         )
         missing = [method_name for method_name in expected_names if method_name not in set(actual_names)]
         extra = sorted(set(actual_names) - expected_set)
@@ -632,6 +718,55 @@ private:
 """
 
 _FIXTURE_ADDED_METHOD = "    virtual int ReqAddedLater(int nRequestID) = 0;\n"
+
+_FIXTURE_MD_VENDOR_HEADER = """\
+#ifndef FIXTURE_THOST_FTDCMDAPI_H_
+#define FIXTURE_THOST_FTDCMDAPI_H_
+
+class MD_API_EXPORT CThostFtdcMdApi
+{
+public:
+    static CThostFtdcMdApi *CreateFtdcMdApi(const char *pszFlowPath = "", const bool bIsUsingUdp=false, const bool bIsMulticast=false, bool bIsProductionMode=true);
+    static const char *GetApiVersion();
+    virtual void Release() = 0;
+    virtual void Init() = 0;
+    virtual int Join() = 0;
+    virtual const char *GetTradingDay() = 0;
+    virtual int SubscribeMarketData(char *ppInstrumentID[], int nCount) = 0;
+    virtual int ReqUserLogin(CThostFtdcReqUserLoginField *pReqUserLoginField, int nRequestID) = 0;
+protected:
+    ~CThostFtdcMdApi(){};
+};
+
+#endif
+"""
+
+_FIXTURE_MD_HANDWRITTEN_HEADER = """\
+#ifndef FIXTURE_FAKE_MD_API_H_
+#define FIXTURE_FAKE_MD_API_H_
+
+#include <ThostFtdcMdApi.h>
+
+namespace dztrader::ctp::test {
+
+class FakeMdApi final : public CThostFtdcMdApi {
+public:
+    explicit FakeMdApi(FakeMdBackend& backend);
+
+    void Release() override;
+    void Init() override;
+    int ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) override;
+
+#include "fake_md_api_stubs.inc"
+
+private:
+    FakeMdBackend& backend_;
+};
+
+}  // namespace dztrader::ctp::test
+
+#endif
+"""
 
 
 def _run_main(argv: list[str]) -> tuple[int, str, str]:
@@ -840,13 +975,99 @@ def selftest() -> int:
             f"rc={rc} out={out!r} err={err!r}",
         )
 
+        # 7) MD profile：数组形参退化、FakeMdApi 签名/生成文件/--check。
+        md_header = root / "fixture_md_api.h"
+        md_out_dir = root / "md_out"
+        md_out_dir.mkdir()
+        md_header.write_text(_FIXTURE_MD_VENDOR_HEADER, encoding="utf-8", newline="\n")
+        (md_out_dir / MD_PROFILE.handwritten_header).write_text(
+            _FIXTURE_MD_HANDWRITTEN_HEADER, encoding="utf-8", newline="\n"
+        )
+        try:
+            md_vendor_methods = parse_vendor_pure_virtuals(md_header, MD_PROFILE)
+            md_names = [method.name for method in md_vendor_methods]
+            check_condition(
+                md_names
+                == [
+                    "Release",
+                    "Init",
+                    "Join",
+                    "GetTradingDay",
+                    "SubscribeMarketData",
+                    "ReqUserLogin",
+                ],
+                "MD fixture parses pure virtual methods",
+                f"got {md_names}",
+            )
+            subscribe_method = next(
+                method for method in md_vendor_methods if method.name == "SubscribeMarketData"
+            )
+            check_condition(
+                subscribe_method.param_types == ("char**", "int"),
+                "MD array parameter decays to pointer without parameter name in definitions",
+                f"got {subscribe_method.param_types}",
+            )
+        except StubGenError as exc:
+            check_condition(False, "parse MD fixture header", str(exc))
+
+        rc, out, err = _run_main(
+            ["--profile", "md", "--header", str(md_header), "--out-dir", str(md_out_dir)]
+        )
+        check_condition(
+            rc == 0 and "generated=3" in out and "handwritten=3" in out,
+            "MD profile generates remaining stubs only (6 pure - 3 handwritten = 3)",
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+        md_inc_text = (md_out_dir / MD_PROFILE.stubs_inc).read_text(encoding="utf-8")
+        md_cpp_text = (md_out_dir / MD_PROFILE.stubs_cpp).read_text(encoding="utf-8")
+        check_condition(
+            "const char* GetTradingDay() override;" in md_inc_text
+            and "int SubscribeMarketData(char** ppInstrumentID, int nCount) override;"
+            in md_inc_text
+            and "int Join() override;" in md_inc_text,
+            "MD in-class declarations use FakeMdApi profile signatures",
+            md_inc_text,
+        )
+        check_condition(
+            "int FakeMdApi::Join() { return 0; }" in md_cpp_text
+            and "int FakeMdApi::SubscribeMarketData(char**, int) { return 0; }" in md_cpp_text
+            and "void FakeMdApi::Release(" not in md_cpp_text,
+            "MD out-of-class definitions omit parameter names and exclude handwritten overrides",
+            md_cpp_text,
+        )
+        check_condition(
+            md_inc_text.startswith(
+                "// 由 scripts/gen_fake_ctp_stubs.py 生成，勿手改。\n"
+                "// 契约: CThostFtdcMdApi 纯虚方法全集减去 fake_md_api.h 中的手写 override。"
+            )
+            and '#include "fake_md_api.h"' in md_cpp_text,
+            "MD generated files carry the profile banner and handwritten header include",
+        )
+        rc, out, err = _run_main(
+            [
+                "--profile",
+                "md",
+                "--header",
+                str(md_header),
+                "--out-dir",
+                str(md_out_dir),
+                "--check",
+            ]
+        )
+        check_condition(
+            rc == 0 and "OK: fake CTP stubs match" in out,
+            "MD profile --check passes on freshly generated files",
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+
     if failures:
         print(f"selftest: {len(failures)} failure(s)")
         return 1
     print(
         "selftest OK: fixtures cover =0 / pointer-tight return / multiline parsing, "
         "handwritten exclusion, byte-identical regeneration, --check staleness, "
-        "new pure virtual propagation, unknown/duplicate handwritten rejection"
+        "new pure virtual propagation, unknown/duplicate handwritten rejection, "
+        "MD profile array decay / generated files / --check"
     )
     return 0
 
@@ -854,22 +1075,33 @@ def selftest() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate FakeTraderApi pure-virtual stubs from the real CTP trader header "
-            "(ADR 0085 / #906)."
+            "Generate FakeTraderApi / FakeMdApi pure-virtual stubs from the real CTP "
+            "vendor headers (ADR 0085 / #906 / #1129)."
         ),
         epilog="exit codes: 0=ok, 1=validation failure, 2=argument/environment error",
     )
     parser.add_argument(
+        "--profile",
+        choices=("trader", "md", "all"),
+        default=None,
+        help=(
+            "which fake library to generate/check (default: all; with --header/--out-dir "
+            "default: trader)"
+        ),
+    )
+    parser.add_argument(
         "--header",
         default=None,
-        help=f"vendor trader header path (default: {DEFAULT_HEADER}, repo-root relative)",
+        help=(
+            "vendor header path (default: profile vendor header, repo-root relative)"
+        ),
     )
     parser.add_argument(
         "--out-dir",
         default=None,
         help=(
-            "directory holding fake_trader_api.h and generated stubs "
-            f"(default: {DEFAULT_OUT_DIR}, repo-root relative)"
+            "directory holding fake_*_api.h and generated stubs "
+            f"(default per profile: {DEFAULT_OUT_DIR}, repo-root relative)"
         ),
     )
     parser.add_argument(
@@ -885,22 +1117,49 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.selftest:
-        if args.check or args.header is not None or args.out_dir is not None:
-            parser.error("--selftest takes no --check / --header / --out-dir")
+        if (
+            args.check
+            or args.header is not None
+            or args.out_dir is not None
+            or args.profile is not None
+        ):
+            parser.error("--selftest takes no --check / --header / --out-dir / --profile")
         return selftest()
 
-    header_path = resolve_repo_path(args.header or DEFAULT_HEADER)
-    out_dir = resolve_repo_path(args.out_dir or DEFAULT_OUT_DIR)
-    if not header_path.is_file():
-        print(f"error: vendor header not found: {header_path}", file=sys.stderr)
-        return 2
-    if not out_dir.is_dir():
-        print(f"error: out-dir not found: {out_dir}", file=sys.stderr)
-        return 2
+    profile_arg = args.profile
+    if profile_arg is None:
+        # 旧 CLI/夹具兼容：带 --header/--out-dir 时默认 trader；否则两端一起跑。
+        profile_arg = (
+            TRADER_PROFILE.key
+            if (args.header is not None or args.out_dir is not None)
+            else "all"
+        )
+    if profile_arg == "all" and (args.header is not None or args.out_dir is not None):
+        parser.error("--header/--out-dir require --profile trader|md")
+    selected = (
+        [TRADER_PROFILE, MD_PROFILE]
+        if profile_arg == "all"
+        else [PROFILES[profile_arg]]
+    )
 
-    if args.check:
-        return check(header_path, out_dir)
-    return generate(header_path, out_dir)
+    overall = 0
+    for profile in selected:
+        header_path = resolve_repo_path(args.header or profile.vendor_header)
+        out_dir = resolve_repo_path(args.out_dir or profile.out_dir)
+        if not header_path.is_file():
+            print(f"error: vendor header not found: {header_path}", file=sys.stderr)
+            return 2
+        if not out_dir.is_dir():
+            print(f"error: out-dir not found: {out_dir}", file=sys.stderr)
+            return 2
+        rc = check(header_path, out_dir, profile) if args.check else generate(
+            header_path, out_dir, profile
+        )
+        if rc != 0:
+            overall = rc
+            if rc == 2:
+                return 2
+    return overall
 
 
 if __name__ == "__main__":

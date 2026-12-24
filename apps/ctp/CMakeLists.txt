@@ -89,6 +89,21 @@ add_library(dztd_ctp_fake STATIC
 target_link_libraries(dztd_ctp_fake PUBLIC dztd_ctp_headers)
 
 # ============================================================
+# 假 CTP MD 库（测试专用静态库，ADR 0085 Amend (#1117) / #1129）
+# 以真实厂商头 ThostFtdcMdApi.h 为编译契约，实现 CThostFtdcMdApi 全部 15 个纯虚方法
+# （7 个手写 + 8 个脚本生成）与静态 CreateFtdcMdApi / GetApiVersion；只在 md 测试目标里
+# 链接以替代真实 thostmduserapi_se。不 install、不进生产部署包。只链 dztd_ctp_headers
+# （不链真实库）；同一目标混链真实库与假 MD 库由 scripts/check_ctp_link_split.py 在
+# preflight 机械检查。生成 stub：python3 scripts/gen_fake_ctp_stubs.py（生成结果已入库）。
+# ============================================================
+add_library(dzmd_ctp_fake STATIC
+    tests/fake_ctp/fake_md_backend.cpp
+    tests/fake_ctp/fake_md_api.cpp
+    tests/fake_ctp/fake_md_api_stubs.cpp
+)
+target_link_libraries(dzmd_ctp_fake PUBLIC dztd_ctp_headers)
+
+# ============================================================
 # openctp TTS 柜台（third_party/openctp/tts/<plat>/，版本 6.7.11）
 # 只有交易侧（openctp 不提供行情库），与官方 CTP 交易 API 同形封装；供 dztd_ctp_tts
 # 使用——与 dztd_ctp 同一套 apps/ctp/td/ 源码，各自链接自己的柜台库（ADR 0081 决策 1/6）。
@@ -284,7 +299,8 @@ endif()
 # ============================================================
 # 单元测试: md 和 td 分离 glob, 避免编译冲突
 # ============================================================
-# md 测试 (dzmd_ctp_<testname>): 编译 md 源文件, 不依赖 CTP 库
+# md 测试 (dzmd_ctp_<testname>): 纯逻辑测试只编译 md_state/md_api_pure；
+# gateway 场景测试（#1129）追加生产 md 源并链假 MD 库（不链真实 CTP 库）
 file(GLOB MD_CTP_TESTS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/md_*_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/auto_sched_test.cpp"
@@ -314,7 +330,34 @@ foreach(testfile ${MD_CTP_TESTS})
         target_compile_definitions(dzmd_ctp_${testname} PRIVATE
             _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0602)
     endif()
+    # 登录链 / 订阅 / 生命周期场景目标走真实 MdApi / MdSpi 源码（排除 md_main.cpp）。
+    if(testname STREQUAL "md_login_chain_test" OR
+       testname STREQUAL "md_subscription_test" OR
+       testname STREQUAL "md_gateway_lifecycle_test")
+        target_sources(dzmd_ctp_${testname} PRIVATE
+            md/md_api.cpp
+            md/md_api_config.cpp
+            md/md_api_subscribe.cpp
+            md/md_api_ctp.cpp
+            md/md_api_scheduled.cpp
+            md/md_spi.cpp)
+    endif()
 endforeach()
+
+# ============================================================
+# md 测试目标的 CTP 链接面（按字面目标名显式声明，#1129 / ADR 0085 Amend）
+# - 既有 md 纯逻辑测试（md_api_pure_test / md_state_test 等）不链任何 CTP 运行库（保持现状）；
+# - 假 MD 库自检与三个 gateway 场景目标 → 假 MD 库 dzmd_ctp_fake（不链真实库）；
+# - 生产目标链接不变（dzmd_ctp 仍链 dzmd_ctp_api 即 thostmduserapi_se）。
+# 同一目标同时链真实 MD 库与假 MD 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
+# ============================================================
+target_link_libraries(dzmd_ctp_md_fake_ctp_lib_test PRIVATE dzmd_ctp_fake)
+target_link_libraries(dzmd_ctp_md_login_chain_test PRIVATE
+    dzshm dzshm_test_support dzmd_ctp_fake)
+target_link_libraries(dzmd_ctp_md_subscription_test PRIVATE
+    dzshm dzshm_test_support dzmd_ctp_fake)
+target_link_libraries(dzmd_ctp_md_gateway_lifecycle_test PRIVATE
+    dzshm dzshm_test_support dzmd_ctp_fake)
 
 # td 测试 (dztd_ctp_<testname>): 编译 td 源文件, 不依赖 CTP 库
 # td_state/td_config/td_api_pure 是纯逻辑, 无 CTP 依赖
