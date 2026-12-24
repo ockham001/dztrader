@@ -41,7 +41,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace dztrader::webui {
@@ -55,8 +54,6 @@ class TdAccountRegistry;
 inline constexpr int kSystemAlertsDebounceMs = 5000;
 /// 30 秒周期兜底：无触发时保证至少一次评估。
 inline constexpr int kSystemAlertsFallbackMs = 30000;
-/// 镜像域（固定实例 `dztraderd`，契约 webui-ws §2.1/§2.2）。
-inline constexpr std::string_view kDomainSystemAlerts = "system_alerts";
 /// `positions_ready=false` 原因码（短机器码，契约 webui-ws §2.6）：
 /// 逻辑持仓镜像未完成启动同步。
 inline constexpr const char* kPositionsReasonLogicalNotReady = "logical_positions_not_ready";

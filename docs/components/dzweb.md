@@ -25,7 +25,8 @@ refresh_subscribers / 预加载 writer 半边等 MultiWriter 操作的串行性�
 | `shm::Reader`（dzevent） | 监听线程① | next_frame / release_old_pages / 预加载 reader 半边 |
 | `shm::MultiWriter`（dzevent, 名 "dzweb"） | IO 线程② | ShmWriter 写控制帧、领域服务 RTN、refresh_subscribers、预加载 writer 半边 |
 | MirrorStore / ProcessMirror / sessions_ | IO 线程② | 单写者 store |
-| `SystemAlertsService` 状态 / `FrameRouter` observers_ | IO 线程②（observers_ 注册后只读） | 定时器与触发经 `router.poster()` 回投②；观察者在监听线程只读帧类型并投递 touch |
+| `SystemAlertsService` 状态 | IO 线程② | 定时器与触发经 `router.poster()` 回投②，单线程串行访问 |
+| `FrameRouter` observers_ | 监听线程①（main 启动前注册、之后只读） | 既有 handler 分发后回调帧类型；只投递 touch 到②，不在①改服务状态 |
 
 ## 事件通道数据流
 

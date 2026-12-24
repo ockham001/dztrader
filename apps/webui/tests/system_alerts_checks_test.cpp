@@ -564,14 +564,34 @@ TEST(SystemAlertsChecksTest, MdLoginFailureWarnsImmediatelyInsideGrace) {
 TEST(SystemAlertsChecksTest, MdLoginFailureCodeFallbackAndMinPositionIsNotFailure) {
     const auto login = make_auto_login(true, {{"08:30", "15:00"}});
 
-    // message 为空时用 code 作为失败原因
-    const auto code_only = evaluate_md_login_check(
-        {md_input("dzmd_ctp", login, make_md_status_error("login_rejected", ""),
+    // message 为空时按 code 映射固定中文文案（契约 md-status「失败语义（last_error）」：不得把 code
+    // 原文展示给用户）
+    const std::vector<std::pair<std::string, std::string>> md_codes = {
+        {"connect_timeout", "连接超时（30 秒内未连接上前置）"},
+        {"login_rejected", "登录被拒绝"},
+        {"login_timeout", "登录超时（10 秒内未收到响应）"},
+        {"login_parse_error", "登录响应解析失败"},
+    };
+    for (const auto& [code, chinese] : md_codes) {
+        SCOPED_TRACE(code);
+        const auto mapped = evaluate_md_login_check(
+            {md_input("dzmd_ctp", login, make_md_status_error(code, ""), make_progress(0, 10, 5))},
+            jan15(8, 30, 5));
+        expect_single_issue(mapped, "md_login_failed_dzmd_ctp", "warn");
+        ASSERT_EQ(mapped.issues.size(), 1u);
+        expect_text_contains(mapped.issues.front().text, {chinese, "当前进度 5/10"});
+        EXPECT_EQ(mapped.issues.front().text.find(code), std::string::npos) << code;
+        EXPECT_EQ(mapped.issues.front().text.find("未知原因"), std::string::npos);
+    }
+    // 未知 code 回落固定兜底文案（不展示裸 code）
+    const auto unknown_code = evaluate_md_login_check(
+        {md_input("dzmd_ctp", login, make_md_status_error("some_future_code", ""),
                   make_progress(0, 10, 5))},
         jan15(8, 30, 5));
-    expect_single_issue(code_only, "md_login_failed_dzmd_ctp", "warn");
-    expect_text_contains(code_only.issues.front().text, {"login_rejected"});
-    EXPECT_EQ(code_only.issues.front().text.find("未知原因"), std::string::npos);
+    expect_single_issue(unknown_code, "md_login_failed_dzmd_ctp", "warn");
+    ASSERT_EQ(unknown_code.issues.size(), 1u);
+    expect_text_contains(unknown_code.issues.front().text, {"登录失败"});
+    EXPECT_EQ(unknown_code.issues.front().text.find("some_future_code"), std::string::npos);
 
     // current == min（回落到未登录，如 connect_timeout）不是失败态：
     // 宽限内静默；宽限后转 md_not_ready 并带上 last_error 原因
@@ -873,7 +893,9 @@ TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
     EXPECT_EQ(check.level, "warn");
 
     EXPECT_EQ(check.issues[0].key, "td_account_login_failed_a1");
-    expect_text_contains(check.issues[0].text, {"a1", "LoginFailed", "login_timeout"});
+    expect_text_contains(check.issues[0].text,
+                         {"a1", "LoginFailed", "登录超时（10 秒内未收到响应）"});
+    EXPECT_EQ(check.issues[0].text.find("login_timeout"), std::string::npos);
     EXPECT_EQ(check.issues[0].text.find("未知原因"), std::string::npos);
 
     EXPECT_EQ(check.issues[1].key, "td_account_login_failed_a2");
@@ -881,6 +903,47 @@ TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
 
     EXPECT_EQ(check.issues[2].key, "td_account_login_failed_a3");
     expect_text_contains(check.issues[2].text, {"a3", "SettlementConfirmFailed", "未知原因"});
+
+    // 全部 TD 失败码按固定中文文案映射（契约 td-status §2.5：不得展示裸 code）
+    const std::vector<std::pair<std::string, std::string>> td_codes = {
+        {"connect_timeout", "连接超时（30 秒内未连接上前置）"},
+        {"auth_rejected", "认证被柜台拒绝"},
+        {"auth_timeout", "认证超时（10 秒内未收到响应）"},
+        {"login_rejected", "登录被柜台拒绝"},
+        {"login_timeout", "登录超时（10 秒内未收到响应）"},
+        {"login_parse_error", "登录响应解析失败"},
+        {"day_load_failed", "当日订单/成交基准装载失败"},
+        {"login_send_failed", "登录请求发送失败"},
+        {"settlement_rejected", "结算单确认被拒"},
+        {"instruments_rejected", "合约加载被拒"},
+        {"instruments_timeout", "合约加载超时（5 分钟内未收到最后一批响应）"},
+        {"position_rejected", "持仓查询失败"},
+        {"position_timeout", "持仓查询超时"},
+    };
+    for (const auto& [code, chinese] : td_codes) {
+        SCOPED_TRACE(code);
+        const auto mapped = evaluate_td_login_check(
+            {td_gateway(
+                "dztd_ctp", login,
+                {td_account("a1", true, false,
+                            make_td_status("LoginFailed", 5, 10, make_last_error(code, "")))})},
+            jan15(8, 30, 5));
+        expect_single_issue(mapped, "td_account_login_failed_a1", "warn");
+        ASSERT_EQ(mapped.issues.size(), 1u);
+        expect_text_contains(mapped.issues.front().text, {chinese});
+        EXPECT_EQ(mapped.issues.front().text.find(code), std::string::npos) << code;
+    }
+    // 未知 code 回落固定兜底文案（不展示裸 code）
+    const auto unknown_code = evaluate_td_login_check(
+        {td_gateway("dztd_ctp", login,
+                    {td_account("a1", true, false,
+                                make_td_status("LoginFailed", 5, 10,
+                                               make_last_error("some_future_code", "")))})},
+        jan15(8, 30, 5));
+    expect_single_issue(unknown_code, "td_account_login_failed_a1", "warn");
+    ASSERT_EQ(unknown_code.issues.size(), 1u);
+    expect_text_contains(unknown_code.issues.front().text, {"交易登录链失败"});
+    EXPECT_EQ(unknown_code.issues.front().text.find("some_future_code"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdWithinGraceNotReadyYieldsNoIssues) {

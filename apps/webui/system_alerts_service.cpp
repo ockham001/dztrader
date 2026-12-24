@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <initializer_list>
 #include <set>
 #include <utility>
 
@@ -37,6 +38,39 @@ constexpr const char* kStgTextMatchingUnavailable = "策略持仓匹配尚未接
 
 bool has_prefix(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+/// 网关发现（MD/TD 共用）：`process_config` 顶层以 prefix 开头的条目 ∪ 镜像中含任一指定
+/// domain 且实例名以 prefix 开头的实例（无排程/状态镜像的已配置网关也要进入网关集合，
+/// 由检查产出 unknown，不伪装正常）。
+std::set<std::string> discover_gateways(const ProcessMirror& process_mirror,
+                                        const MirrorStore& mirror,
+                                        std::string_view prefix,
+                                        std::initializer_list<std::string_view> mirror_domains) {
+    std::set<std::string> gateways;
+    const auto process_configs = process_mirror.get_all_process_configs();
+    if (process_configs.has_value() && process_configs->is_object()) {
+        for (auto it = process_configs->begin(); it != process_configs->end(); ++it) {
+            if (has_prefix(it.key(), prefix)) {
+                gateways.insert(it.key());
+            }
+        }
+    }
+    const nlohmann::json& snapshot = mirror.snapshot();
+    if (snapshot.is_object()) {
+        for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
+            if (!has_prefix(it.key(), prefix) || !it.value().is_object()) {
+                continue;
+            }
+            for (const auto domain : mirror_domains) {
+                if (it.value().find(std::string(domain)) != it.value().end()) {
+                    gateways.insert(it.key());
+                    break;
+                }
+            }
+        }
+    }
+    return gateways;
 }
 
 std::int64_t system_clock_now_ms() {
@@ -182,31 +216,8 @@ SystemAlertsService::Evaluation SystemAlertsService::build_evaluation(
 }
 
 std::vector<MdLoginCheckInput> SystemAlertsService::collect_md_inputs() const {
-    std::set<std::string> gateways;
-    const auto process_configs = process_mirror_.get_all_process_configs();
-    if (process_configs.has_value() && process_configs->is_object()) {
-        for (auto it = process_configs->begin(); it != process_configs->end(); ++it) {
-            if (has_prefix(it.key(), kMdGatewayPrefix)) {
-                gateways.insert(it.key());
-            }
-        }
-    }
-    const nlohmann::json& snapshot = mirror_.snapshot();
-    if (snapshot.is_object()) {
-        for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
-            if (!has_prefix(it.key(), kMdGatewayPrefix)) {
-                continue;
-            }
-            const auto& domains = it.value();
-            if (!domains.is_object()) {
-                continue;
-            }
-            if (domains.contains("auto_login") || domains.contains("md_status") ||
-                domains.contains("progress")) {
-                gateways.insert(it.key());
-            }
-        }
-    }
+    const std::set<std::string> gateways = discover_gateways(
+        process_mirror_, mirror_, kMdGatewayPrefix, {"auto_login", "md_status", "progress"});
 
     std::vector<MdLoginCheckInput> inputs;
     inputs.reserve(gateways.size());
@@ -226,30 +237,8 @@ std::vector<MdLoginCheckInput> SystemAlertsService::collect_md_inputs() const {
 }
 
 std::vector<TdLoginCheckInput> SystemAlertsService::collect_td_inputs() const {
-    std::set<std::string> gateways;
-    const auto process_configs = process_mirror_.get_all_process_configs();
-    if (process_configs.has_value() && process_configs->is_object()) {
-        for (auto it = process_configs->begin(); it != process_configs->end(); ++it) {
-            if (has_prefix(it.key(), kTdGatewayPrefix)) {
-                gateways.insert(it.key());
-            }
-        }
-    }
-    const nlohmann::json& snapshot = mirror_.snapshot();
-    if (snapshot.is_object()) {
-        for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
-            if (!has_prefix(it.key(), kTdGatewayPrefix)) {
-                continue;
-            }
-            const auto& domains = it.value();
-            if (!domains.is_object()) {
-                continue;
-            }
-            if (domains.contains("auto_login") || domains.contains("td_config")) {
-                gateways.insert(it.key());
-            }
-        }
-    }
+    std::set<std::string> gateways =
+        discover_gateways(process_mirror_, mirror_, kTdGatewayPrefix, {"auto_login", "td_config"});
     const auto entries = td_accounts_.entries();
     for (const auto& entry : entries) {
         if (!entry.gateway.empty()) {

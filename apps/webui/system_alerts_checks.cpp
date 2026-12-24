@@ -32,22 +32,11 @@ constexpr std::array<std::string_view, 5> kTdFailedStates = {
     "PositionQueryFailed",
 };
 
-/// 严格解析 "HH:MM"（00:00-23:59）为当日分钟数；非法返回 nullopt。
-std::optional<int> parse_hh_mm(std::string_view text) {
-    if (text.size() != 5 || text[2] != ':') {
-        return std::nullopt;
-    }
-    for (const int index : {0, 1, 3, 4}) {
-        const char ch = text[static_cast<std::size_t>(index)];
-        if (ch < '0' || ch > '9') {
-            return std::nullopt;
-        }
-    }
-    const int hh = ((static_cast<int>(text[0]) - '0') * 10) + (static_cast<int>(text[1]) - '0');
-    const int mm = ((static_cast<int>(text[3]) - '0') * 10) + (static_cast<int>(text[4]) - '0');
-    if (hh > 23 || mm > 59) {
-        return std::nullopt;
-    }
+/// 将已通过契约校验的 "HH:MM" 换算为当日分钟数。格式合法性（长度/冒号/数字/范围/非相等）
+/// 由 `platform::AutoLoginConfig::validate`（内部用 `is_hh_mm`）唯一校验，不在此复写第二套。
+int hh_mm_minutes(const std::string& text) {
+    const int hh = ((text[0] - '0') * 10) + (text[1] - '0');
+    const int mm = ((text[3] - '0') * 10) + (text[4] - '0');
     return (hh * 60) + mm;
 }
 
@@ -78,34 +67,80 @@ std::string window_text(const LoginWindowMatch& window) {
     return window.login_time + "-" + window.logout_time;
 }
 
-/// 从 last_error 对象提取可读原因：优先非空 message，其次非空 code，否则兜底文本。
-std::string failure_reason(const nlohmann::json& last_error) {
-    if (last_error.is_object()) {
-        const auto message_it = last_error.find("message");
-        if (message_it != last_error.end() && message_it->is_string()) {
-            const std::string message = message_it->get<std::string>();
-            if (!message.empty()) {
-                return message;
+/// 失败原因码 → 固定中文文案（契约 md-status「失败语义（last_error）」/ td-status §2.5：`message`
+/// 为空时按 `code` 映射固定文案，**不得把 code 原文直接展示给用户**；与前端 `MD_LAST_ERROR_TEXT` /
+/// `TD_LAST_ERROR_TEXT` 同口径）。未知 code 用各侧兜底文案。
+constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kMdFailureCodeText = {{
+    {"connect_timeout", "连接超时（30 秒内未连接上前置）"},
+    {"login_rejected", "登录被拒绝"},
+    {"login_timeout", "登录超时（10 秒内未收到响应）"},
+    {"login_parse_error", "登录响应解析失败"},
+}};
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 13> kTdFailureCodeText = {{
+    {"connect_timeout", "连接超时（30 秒内未连接上前置）"},
+    {"auth_rejected", "认证被柜台拒绝"},
+    {"auth_timeout", "认证超时（10 秒内未收到响应）"},
+    {"login_rejected", "登录被柜台拒绝"},
+    {"login_timeout", "登录超时（10 秒内未收到响应）"},
+    {"login_parse_error", "登录响应解析失败"},
+    {"day_load_failed", "当日订单/成交基准装载失败"},
+    {"login_send_failed", "登录请求发送失败"},
+    {"settlement_rejected", "结算单确认被拒"},
+    {"instruments_rejected", "合约加载被拒"},
+    {"instruments_timeout", "合约加载超时（5 分钟内未收到最后一批响应）"},
+    {"position_rejected", "持仓查询失败"},
+    {"position_timeout", "持仓查询超时"},
+}};
+
+/// 从 last_error 对象提取可读原因：优先非空 message；message 为空时按 code 映射中文固定文案
+/// （未知非空 code 用 fallback）；last_error 非对象或无 message/code 时兜底「未知原因」。
+template <std::size_t N>
+std::string failure_text(const nlohmann::json& last_error,
+                         const std::array<std::pair<std::string_view, std::string_view>, N>& table,
+                         std::string_view fallback) {
+    if (!last_error.is_object()) {
+        return kUnknownFailureReason;
+    }
+    const auto message_it = last_error.find("message");
+    if (message_it != last_error.end() && message_it->is_string()) {
+        const std::string message = message_it->get<std::string>();
+        if (!message.empty()) {
+            return message;
+        }
+    }
+    const auto code_it = last_error.find("code");
+    if (code_it != last_error.end() && code_it->is_string()) {
+        const std::string code = code_it->get<std::string>();
+        for (const auto& [code_key, text] : table) {
+            if (code == code_key) {
+                return std::string(text);
             }
         }
-        const auto code_it = last_error.find("code");
-        if (code_it != last_error.end() && code_it->is_string()) {
-            const std::string code = code_it->get<std::string>();
-            if (!code.empty()) {
-                return code;
-            }
+        if (!code.empty()) {
+            return std::string(fallback);
         }
     }
     return kUnknownFailureReason;
 }
 
-/// 从状态镜像（md_status / td_status）取 last_error 的可读原因；last_error 非对象按未知处理。
-std::string failure_reason_of_status(const nlohmann::json& status) {
+/// MD 失败原因文案（契约 md-status 失败码表；未知 code → 「登录失败」）。
+std::string md_failure_text(const nlohmann::json& last_error) {
+    return failure_text(last_error, kMdFailureCodeText, "登录失败");
+}
+
+/// TD 失败原因文案（契约 td-status §2.5 失败码表；未知 code → 「交易登录链失败」）。
+std::string td_failure_text(const nlohmann::json& last_error) {
+    return failure_text(last_error, kTdFailureCodeText, "交易登录链失败");
+}
+
+/// 从 td_status 镜像取 last_error 的中文原因；last_error 缺失/非对象按未知原因处理。
+std::string td_failure_text_of_status(const nlohmann::json& status) {
     const auto it = status.find("last_error");
     if (it == status.end() || !it->is_object()) {
         return kUnknownFailureReason;
     }
-    return failure_reason(*it);
+    return td_failure_text(*it);
 }
 
 /// MD 状态镜像解析结果：status 合法时 last_error 为 null（无失败）或对象（失败原因）。
@@ -129,7 +164,7 @@ std::optional<MdStatusView> parse_md_status(const nlohmann::json& md_status) {
     if (!last_error_it->is_object()) {
         return std::nullopt;
     }
-    return MdStatusView{true, failure_reason(*last_error_it)};
+    return MdStatusView{true, md_failure_text(*last_error_it)};
 }
 
 /// MD 进度镜像（min/max/current 必须均为整数；desc 仅展示）。
@@ -262,16 +297,13 @@ std::optional<LoginWindowMatch> match_login_window(const nlohmann::json& auto_lo
     }
     std::optional<LoginWindowMatch> best;
     for (const auto& schedule : auto_login.at("schedules")) {
-        const auto login_time = schedule.at("login_time").get<std::string>();
-        const auto logout_time = schedule.at("logout_time").get<std::string>();
-        const auto login_minutes = parse_hh_mm(login_time);
-        const auto logout_minutes = parse_hh_mm(logout_time);
-        if (!login_minutes.has_value() || !logout_minutes.has_value() ||
-            *login_minutes == *logout_minutes) {
-            continue;
-        }
-        const std::int64_t login_seconds = static_cast<std::int64_t>(*login_minutes) * 60;
-        const std::int64_t logout_seconds = static_cast<std::int64_t>(*logout_minutes) * 60;
+        // auto_login_valid（AutoLoginConfig::validate）已保证 "HH:MM" 合法且 login != logout
+        const std::string& login_time = schedule.at("login_time").get_ref<const std::string&>();
+        const std::string& logout_time = schedule.at("logout_time").get_ref<const std::string&>();
+        const std::int64_t login_seconds =
+            static_cast<std::int64_t>(hh_mm_minutes(login_time)) * 60;
+        const std::int64_t logout_seconds =
+            static_cast<std::int64_t>(hh_mm_minutes(logout_time)) * 60;
         std::optional<std::int64_t> elapsed;
         if (login_seconds < logout_seconds) {
             // 日内区间 [login, logout)
@@ -461,7 +493,7 @@ SystemAlertCheck evaluate_td_login_check(const std::vector<TdLoginCheckInput>& g
                     "td_account_login_failed_" + account.account_id,
                     "warn",
                     with_window(label, *window) + "登录失败：state=" + *state + "，原因：" +
-                        failure_reason_of_status(*account.td_status) + progress_suffix,
+                        td_failure_text_of_status(*account.td_status) + progress_suffix,
                 });
                 continue;
             }
