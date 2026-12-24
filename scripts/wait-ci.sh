@@ -1410,17 +1410,31 @@ EOF
     _want_call "pr view 1131 --json headRefOid"
     _end
 
+    # 用 <8 位 id（1234）：通用 `--evidence <n>` 的 ≥8 位阈值本会把它判成 PR；
+    # 别名必须显式定 run（否则本用例会去调 pr view / run list，断言转红）。
     _begin "--evidence run <id> alias passes the run id straight through"
+    _resp runevidence 001 <<'EOF'
+META	completed	success	8bc2202e19785b9fb24307b57c470d45b271e88a	https://github.com/ockham001/dztrader/actions/runs/1234	3	2026-12-08T17:37:28Z	CI	1234
+JOB	Windows (ctp-master)	147669531709	completed	success	2026-12-08T17:37:34Z	2026-12-08T17:45:43Z	489	-	yes
+EOF
+    _wrun --evidence run 1234
+    _want_rc 0
+    _want_out "CI evidence: run 1234 attempt 3"
+    _want_call "run view 1234 --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs"
+    _want_no_call "pr view"
+    _want_no_call "run list"
+    _end
+
+    _begin "--evidence run <run-url> alias resolves the run from the URL"
     _resp runevidence 001 <<'EOF'
 META	completed	success	8bc2202e19785b9fb24307b57c470d45b271e88a	https://github.com/ockham001/dztrader/actions/runs/48115473326	3	2026-12-08T17:37:28Z	CI	48115473326
 JOB	Windows (ctp-master)	147669531709	completed	success	2026-12-08T17:37:34Z	2026-12-08T17:45:43Z	489	-	yes
 EOF
-    _wrun --evidence run 48115473326
+    _wrun --evidence run https://github.com/ockham001/dztrader/actions/runs/48115473326
     _want_rc 0
     _want_out "CI evidence: run 48115473326 attempt 3"
     _want_call "run view 48115473326 --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs"
     _want_no_call "pr view"
-    _want_no_call "run list"
     _end
 
     # 既有 `--evidence <n>` 形态行为/退出码不变（对照上面的别名用例）。
@@ -1454,6 +1468,13 @@ EOF
 
     _begin "--evidence run with a non-run target gives an actionable error"
     _wrun --evidence run abc
+    _want_rc 2
+    _want_err "--evidence run needs a run id or run url"
+    _want_no_err "unexpected argument"
+    _end
+
+    _begin "--evidence run without a run id gives an actionable error"
+    _wrun --evidence run
     _want_rc 2
     _want_err "--evidence run needs a run id or run url"
     _want_no_err "unexpected argument"
@@ -1837,33 +1858,11 @@ if [ -n "$POSARG" ]; then
         exit 2
     fi
     if [ "$EVIDENCE" -eq 1 ]; then
-        if [ -n "$EVIDENCE_KIND" ]; then
-            # 显式别名（#1136）：形态合法就直接定 MODE，不套用 ≥8 位数字的歧义阈值。
-            case "$EVIDENCE_KIND" in
-                pr)
-                    case "$POSARG" in
-                        ''|*[!0-9]*)
-                            echo "error: --evidence pr needs a PR number (got: $POSARG)" >&2
-                            echo "hint: pass a numeric PR number, e.g. --evidence pr 1131 (or --evidence 1131)" >&2
-                            exit 2
-                            ;;
-                    esac
-                    MODE=pr
-                    TARGET="$POSARG"
-                    ;;
-                run)
-                    case "$POSARG" in
-                        *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
-                        ''|*[!0-9]*)
-                            echo "error: --evidence run needs a run id or run url (got: $POSARG)" >&2
-                            echo "hint: pass a numeric run id or a run URL, e.g. --evidence run 48115473326" >&2
-                            exit 2
-                            ;;
-                        *) MODE=run; TARGET="$POSARG" ;;
-                    esac
-                    ;;
-            esac
-        else
+        # 目标判定（#1136）：显式别名（`--evidence pr <n>` / `--evidence run <id|url>`）
+        # 与裸位置参数共用同一形态校验与错误文案；唯一差异是别名跳过 ≥8 位数字的
+        # 歧义阈值（别名缺值 `--evidence pr` / `--evidence run` 在此前单独报错）。
+        TARGET_KIND="$EVIDENCE_KIND"
+        if [ -z "$TARGET_KIND" ]; then
             case "$POSARG" in
                 pr)
                     echo "error: --evidence pr needs a PR number" >&2
@@ -1875,7 +1874,7 @@ if [ -n "$POSARG" ]; then
                     echo "hint: pass a numeric run id or a run URL, e.g. --evidence run 48115473326" >&2
                     exit 2
                     ;;
-                *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
+                *"/runs/"*) TARGET_KIND=run ;;
                 *[!0-9]*)
                     echo "error: --evidence needs a PR number or a run id/url (got: $POSARG)" >&2
                     echo "hint: use --evidence <pr-number> or --evidence <run-id> (a run URL is also accepted), e.g. --evidence 1131 or --evidence 48115473326" >&2
@@ -1884,11 +1883,33 @@ if [ -n "$POSARG" ]; then
                 *)
                     # GitHub Actions 的 run id 是 9–11 位（本仓实测 48115473326），PR 号是
                     # 3 位数（#717）；8 位阈值留足余量。歧义时用 --pr / --run 显式指定。
-                    if [ "${#POSARG}" -ge 8 ]; then MODE=run; else MODE=pr; fi
-                    TARGET="$POSARG"
+                    if [ "${#POSARG}" -ge 8 ]; then TARGET_KIND=run; else TARGET_KIND=pr; fi
                     ;;
             esac
         fi
+        case "$TARGET_KIND" in
+            pr)
+                case "$POSARG" in
+                    ''|*[!0-9]*)
+                        echo "error: --evidence pr needs a PR number (got: $POSARG)" >&2
+                        echo "hint: pass a numeric PR number, e.g. --evidence pr 1131 (or --evidence 1131)" >&2
+                        exit 2
+                        ;;
+                esac
+                ;;
+            run)
+                case "$POSARG" in
+                    *"/runs/"*) ;;
+                    ''|*[!0-9]*)
+                        echo "error: --evidence run needs a run id or run url (got: $POSARG)" >&2
+                        echo "hint: pass a numeric run id or a run URL, e.g. --evidence run 48115473326" >&2
+                        exit 2
+                        ;;
+                esac
+                ;;
+        esac
+        MODE="$TARGET_KIND"
+        TARGET="$POSARG"
     else
         MODE=pr
         TARGET="$POSARG"
