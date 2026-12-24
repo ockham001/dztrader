@@ -141,7 +141,10 @@ TEST_F(MdLoginChainTest, LoginRejectedEntersFailureStateAndRetrySucceeds) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
-        return s.is_object() && s["last_error"].is_object();
+        const auto p = latest_progress();
+        return s.is_object() && s["last_error"].is_object() &&
+               s["last_error"].value("code", std::string{}) == "login_rejected" && p.is_object() &&
+               p.value("current", -1) == 3 && p.value("desc", std::string{}) == "登录失败";
     }));
     const auto status = latest_md_status();
     EXPECT_EQ(status["last_error"].value("code", std::string{}), "login_rejected");
@@ -173,8 +176,10 @@ TEST_F(MdLoginChainTest, LoginTimeoutFailsAtLoginStage) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
+        const auto p = latest_progress();
         return s.is_object() && s["last_error"].is_object() &&
-               s["last_error"].value("code", std::string{}) == "login_timeout";
+               s["last_error"].value("code", std::string{}) == "login_timeout" && p.is_object() &&
+               p.value("current", -1) == 3 && p.value("desc", std::string{}) == "登录失败";
     }));
     const auto status = latest_md_status();
     EXPECT_EQ(status["last_error"].value("error_id", -1), 0);
@@ -194,8 +199,10 @@ TEST_F(MdLoginChainTest, ConnectTimeoutFailsToIdleAndReleasesApi) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
+        const auto p = latest_progress();
         return s.is_object() && s["last_error"].is_object() &&
-               s["last_error"].value("code", std::string{}) == "connect_timeout";
+               s["last_error"].value("code", std::string{}) == "connect_timeout" && p.is_object() &&
+               p.value("current", -1) == 0 && p.value("desc", std::string{}) == "未登录";
     }));
     EXPECT_TRUE(released());
     const auto status = latest_md_status();
@@ -218,8 +225,11 @@ TEST_F(MdLoginChainTest, LoginParseFailureInvalidTradingDay) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
+        const auto p = latest_progress();
         return s.is_object() && s["last_error"].is_object() &&
-               s["last_error"].value("code", std::string{}) == "login_parse_error";
+               s["last_error"].value("code", std::string{}) == "login_parse_error" &&
+               p.is_object() && p.value("current", -1) == 3 &&
+               p.value("desc", std::string{}) == "登录失败";
     }));
     const auto status = latest_md_status();
     EXPECT_EQ(status["last_error"].value("message", std::string{}), "登录响应交易日解析失败");
@@ -237,8 +247,11 @@ TEST_F(MdLoginChainTest, LoginParseFailureMissingRspInfo) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
+        const auto p = latest_progress();
         return s.is_object() && s["last_error"].is_object() &&
-               s["last_error"].value("code", std::string{}) == "login_parse_error";
+               s["last_error"].value("code", std::string{}) == "login_parse_error" &&
+               p.is_object() && p.value("current", -1) == 3 &&
+               p.value("desc", std::string{}) == "登录失败";
     }));
     EXPECT_EQ(latest_md_status()["last_error"].value("message", std::string{}),
               "登录响应缺少错误信息");
@@ -252,8 +265,11 @@ TEST_F(MdLoginChainTest, LoginParseFailureMissingUserLogin) {
 
     ASSERT_TRUE(wait_until([this] {
         const auto s = latest_md_status();
+        const auto p = latest_progress();
         return s.is_object() && s["last_error"].is_object() &&
-               s["last_error"].value("code", std::string{}) == "login_parse_error";
+               s["last_error"].value("code", std::string{}) == "login_parse_error" &&
+               p.is_object() && p.value("current", -1) == 3 &&
+               p.value("desc", std::string{}) == "登录失败";
     }));
     EXPECT_EQ(latest_md_status()["last_error"].value("message", std::string{}),
               "登录响应缺少登录数据");
@@ -271,12 +287,11 @@ TEST_F(MdLoginChainTest, SyncLoginReturnCodeFailureKeepsConnectedAndRetries) {
     EXPECT_EQ(login_requests().size(), 1u);
     EXPECT_EQ(pending_callback_count(), 0u);
 
-    ASSERT_TRUE(wait_until([this] {
-        const auto p = latest_progress();
-        return p.is_object() && p.value("current", -1) == 2 &&
-               p.value("desc", std::string{}) == "已连接";
-    }));
-    EXPECT_TRUE(has_notification("warning", "行情登录请求失败: 返回码 -1", false));
+    ASSERT_TRUE(wait_until(
+        [this] { return has_notification("warning", "行情登录请求失败: 返回码 -1", false); }));
+    const auto progress = latest_progress();
+    EXPECT_EQ(progress.value("current", -1), 2);
+    EXPECT_EQ(progress.value("desc", std::string{}), "已连接");
 
     // 同步拒绝未推进状态：仍在 Connected，可直接再次发起登录。
     ASSERT_TRUE(write_request_md_connect());
