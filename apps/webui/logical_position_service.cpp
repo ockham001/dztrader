@@ -27,6 +27,9 @@ namespace dztrader::webui {
 namespace {
 
 /// 定长 char 数组字段的有界读取：以 NUL 或字段容量为界，不越界读到相邻字段。
+/// 注意：与 apps/master/shm_manager_frame.cpp 的 bounded_field / handle_logical_position_frame
+/// 的短帧校验与定长解码同形（同一事实两处定义）；本票 libs/platform/ 零改动未上收，
+/// 后续票再抽到 platform/logical_position.h 共用。
 std::string bounded_field(const char* data, std::size_t capacity) {
     const auto* end = static_cast<const char*>(std::memchr(data, '\0', capacity));
     if (end == nullptr) {
@@ -154,6 +157,20 @@ void LogicalPositionService::on_process_config(const nlohmann::json& full_map) {
     }
     for (const auto& strategy_id : current) {
         removed_while_syncing_.erase(strategy_id);
+    }
+    if (synced_) {
+        // 已同步后按全量配置核对：镜像中已不在注册策略集的策略视为已移除。覆盖真实帧序
+        // （master report_full_snapshot 先写 RTN_LOGICAL_POSITIONS 再写 RTN_PROCESS_CONFIG，
+        // 同步完成瞬间 ProcessMirror 里还没有本次配置/状态）以及首次配置帧即缺策略的情形。
+        std::set<std::string> mirrored;
+        for (const auto& entry : store_.snapshot()) {
+            mirrored.insert(entry.strategy_id);
+        }
+        for (const auto& strategy_id : mirrored) {
+            if (!current.contains(strategy_id)) {
+                clear_strategy(strategy_id, "removed");
+            }
+        }
     }
     strategy_ids_ = std::move(current);
     config_seen_ = true;

@@ -277,33 +277,29 @@ TEST(LogicalPositionServiceTest, AppliesIncrementalUpdatesAfterSync) {
               (std::vector<EntryKey>{{"stg_b", "acc_2", "ag2601", -2}}));
 }
 
-TEST(LogicalPositionServiceTest, AggregatesZeroSumKeysAndMatchesSharedStore) {
+TEST(LogicalPositionServiceTest, AggregatesZeroSumKeysWithHandWrittenExpectations) {
     Harness h;
     h.service.on_rtn_logical_positions(snapshot_payload({}));
     ASSERT_TRUE(h.service.ready());
 
-    platform::LogicalPositionStore shared;
-    const auto apply_both = [&](std::string strategy_id, std::string account_id,
-                                std::string instrument_id, DzLargeVolume net_volume) {
-        set_position(h.service, strategy_id, account_id, instrument_id, net_volume);
-        EXPECT_TRUE(shared.apply(strategy_id, account_id, instrument_id, net_volume));
+    set_position(h.service, "stg_a", "acc_1", "rb2601", 3);
+    set_position(h.service, "stg_b", "acc_1", "rb2601", -3);  // 多空相消为 0 的键仍保留
+    set_position(h.service, "stg_a", "acc_2", "ag2601", 2);
+    set_position(h.service, "stg_b", "acc_2", "ag2601", 5);
+    set_position(h.service, "stg_a", "acc_1", "ag2601", 1);
+
+    const std::vector<EntryKey> expected_snapshot{
+        {"stg_a", "acc_1", "ag2601", 1}, {"stg_a", "acc_1", "rb2601", 3},
+        {"stg_a", "acc_2", "ag2601", 2}, {"stg_b", "acc_1", "rb2601", -3},
+        {"stg_b", "acc_2", "ag2601", 5},
     };
-
-    apply_both("stg_a", "acc_1", "rb2601", 3);
-    apply_both("stg_b", "acc_1", "rb2601", -3);  // 多空相消为 0 的键仍保留
-    apply_both("stg_a", "acc_2", "ag2601", 2);
-    apply_both("stg_b", "acc_2", "ag2601", 5);
-    apply_both("stg_a", "acc_1", "ag2601", 1);
-
     const std::vector<AggregateKey> expected_aggregate{
         {"acc_1", "ag2601", 1},
         {"acc_1", "rb2601", 0},
         {"acc_2", "ag2601", 7},
     };
+    EXPECT_EQ(keys_of(h.service.snapshot()), expected_snapshot);
     EXPECT_EQ(keys_of(h.service.aggregate()), expected_aggregate);
-    // 手写期望为主；共享纯逻辑同序列结果作一致性校验
-    EXPECT_EQ(keys_of(h.service.snapshot()), keys_of(shared.snapshot()));
-    EXPECT_EQ(keys_of(h.service.aggregate()), keys_of(shared.aggregate()));
 }
 
 TEST(LogicalPositionServiceTest, IgnoresEmptyOrInvalidStrategyId) {
@@ -555,6 +551,20 @@ TEST(LogicalPositionServiceTest, ClearsOnProcessConfigRemoval) {
     h.service.on_process_config(strategy_configs({"stg_b"}));
     EXPECT_EQ(keys_of(h.service.snapshot()),
               (std::vector<EntryKey>{{"stg_b", "acc_1", "rb2601", 3}}));
+}
+
+TEST(LogicalPositionServiceTest, ClearsUnregisteredStrategyOnSyncedConfig) {
+    Harness h;
+    // 真实帧序：RTN_LOGICAL_POSITIONS 先于 RTN_PROCESS_CONFIG 到达，同步完成时还没有配置帧；
+    // 随后首次全量配置里已缺 stg_ghost → 视为已移除并清除。
+    h.service.on_rtn_logical_positions(snapshot_payload({
+        SnapshotRow{"stg_ghost", "acc_1", "rb2601", 4},
+        SnapshotRow{"stg_live", "acc_1", "rb2601", 2},
+    }));
+    ASSERT_TRUE(h.service.ready());
+    h.service.on_process_config(strategy_configs({"stg_live"}));
+    EXPECT_EQ(keys_of(h.service.snapshot()),
+              (std::vector<EntryKey>{{"stg_live", "acc_1", "rb2601", 2}}));
 }
 
 TEST(LogicalPositionServiceTest, SyncCompletionClearsNonRunningRemovedAndKeepsUnknown) {

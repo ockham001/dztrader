@@ -858,12 +858,13 @@ int main(int argc, char* argv[]) {
         SPDLOG_INFO("building process mirror | phase=startup");
         // fire-and-forget: SHM 写入失败仅由 ShmWriter 内部记录 WARN, 不影响启动流程
         shm_writer->write_query_all();
+        // 启动全量同步屏障（#1124，契约 strategy）：进入同步态并安排 5 秒重试查询；
+        // 首查已由上方 write_query_all() 发出（本服务只在等待全量帧超时后按 5 秒重试）。
+        logical_position_service->begin_sync();
     } else {
         SPDLOG_WARN("shm writer not ready, skip initial query");
+        // API-only 模式（无事件通道）：逻辑持仓保持未就绪，不安排无查询可发的重试链。
     }
-    // 启动全量同步屏障（#1124，契约 strategy）：进入同步态并安排 5 秒重试查询；
-    // 首查已由上方启动序列 write_query_all() 发出（API-only 模式同样保持未就绪）。
-    logical_position_service->begin_sync();
 
     // 静态文件服务 + SPA fallback
     namespace fs = std::filesystem;
