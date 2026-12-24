@@ -12,6 +12,7 @@ import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
+import { useSystemAlertsStore } from '@/stores/systemAlerts'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
 import { strategiesApi } from '@/api/strategies'
@@ -28,7 +29,7 @@ import DashboardView from '../DashboardView.vue'
 import type {
   StrategyItem, TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse,
 } from '@/types/api'
-import type { TdOrderRow } from '@/types/generated'
+import type { SystemAlertsPayload, SystemAlertsPosition, TdOrderRow } from '@/types/generated'
 
 // Dashboard 引用真实 StatusIndicator 与真实持仓/资金 store；断言页面展示的内容，
 // 而不是测试自己刚写进 store 的值。
@@ -219,6 +220,38 @@ function strategyItem(name: string, overrides: Partial<StrategyItem> = {}): Stra
     message: '',
     ...overrides,
   }
+}
+
+/** system_alerts.positions 条目（契约 webui-ws §2.6；只填断言用到的字段，其余给默认值） */
+function alertsEntry(overrides: Partial<SystemAlertsPosition> = {}): SystemAlertsPosition {
+  return {
+    account_id: 'acc_a',
+    instrument_id: 'rb2601',
+    actual_net: 0,
+    strategy_net: 0,
+    position_diff: 0,
+    status: 'matched',
+    ...overrides,
+  }
+}
+
+/** system_alerts 载荷（契约 webui-ws §2.6；经 store.applyPayload 校验写入） */
+function alertsPayload(overrides: Partial<SystemAlertsPayload> = {}): SystemAlertsPayload {
+  return {
+    evaluated_at: 1_700_000_000_000,
+    positions_ready: true,
+    checks: {
+      md: { level: 'normal', issues: [] },
+      td: { level: 'normal', issues: [] },
+      stg: { level: 'normal', issues: [] },
+    },
+    positions: [],
+    ...overrides,
+  }
+}
+
+function setAlertsPayload(overrides: Partial<SystemAlertsPayload> = {}): void {
+  useSystemAlertsStore().applyPayload(alertsPayload(overrides))
 }
 
 /** Modal 已 Teleport 到 body（#1119）：对话框内元素不在 wrapper 内，统一从 document.body 查 */
@@ -1536,7 +1569,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('持仓策略列保留占位并说明当前无策略归属数据；逐策略动态列已移除', async () => {
+  it('未收到策略评估载荷时两列显示 — 并说明尚未到达；逐策略动态列已移除（#1128 加强）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', volume: 2 }),
     ]))
@@ -1545,21 +1578,27 @@ describe('DashboardView', () => {
     // 策略净仓 / 持仓差值：列位置保留
     expect(w.text()).toContain('策略净仓')
     expect(w.text()).toContain('持仓差值')
-    // 面板可见位置（不只是 hover title）给出明确说明
+    // 面板可见位置（不只是 hover title）给出明确说明（#1128：不再显示过时的「当前无策略归属数据」）
     const note = w.get('.dashboard-panel--position [data-test="position-strategy-note"]')
-    expect(note.text()).toBe('当前无策略归属数据')
+    expect(note.text()).toBe('策略评估结果尚未到达')
+    expect(note.attributes('data-position-eval-state')).toBe('pending')
     // 旧演示 strategyNames 动态列已移除
     for (const name of ['长线', '中线', '短线1号', '短线2号', '多因子一号']) {
       expect(w.get('.dashboard-panel--position').text()).not.toContain(name)
     }
-    // 值显示占位而不是账户净仓的拷贝
-    const placeholders = w.findAll('.dashboard-panel--position td')
-      .filter(item => item.text() === '—')
-    // 持仓差值 + 策略净仓 = 2 个占位单元格（不再有 5 个逐策略列）
-    expect(placeholders).toHaveLength(2)
-    for (const cell of placeholders) {
-      expect(cell.attributes('title')).toBe('当前无策略归属数据')
+    // 两列显示 —、cell-muted、待评估 tooltip、无预警图标、无涨跌色；不拿账户净仓冒充策略净仓
+    const diffCell = w.get('[data-test="position-row-diff"]')
+    const strategyCell = w.get('[data-test="position-row-strategy-net"]')
+    for (const cell of [diffCell, strategyCell]) {
+      expect(cell.text()).toBe('—')
+      expect(cell.classes()).toContain('cell-muted')
+      expect(cell.attributes('title')).toBe('策略持仓评估结果尚未到达，无法判定是否匹配')
+      expect(cell.attributes('title')).not.toContain('当前无策略归属数据')
     }
+    expect(diffCell.classes()).not.toContain('diff-pos')
+    expect(diffCell.classes()).not.toContain('diff-neg')
+    expect(w.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+    expect(w.get('[data-test="position-row-net"]').text()).toBe('+2')
     // 表头：合约 / 持仓差值 / 账户净仓 / 策略净仓 / 账户 / 操作(admin) = 6
     expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
 
@@ -3091,6 +3130,515 @@ describe('DashboardView', () => {
       await entry.trigger('click')
       expect(useOrderTicket().isOpen.value).toBe(true)
       expect(useOrderTicket().prefill.value).toEqual(prefillOf('rb2601', 'Short', 'Close', '5'))
+      w.unmount()
+    })
+  })
+
+  // ===== #1128：策略净仓 / 持仓差值真数据与策略单边合成行 =====
+  //
+  // 数据来源 = `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条）；行集合 =
+  // 实际持仓分组 ∪ 评估条目；仅策略单边（无实际分组）生成合成行。前端只渲染、不重算。
+  describe('#1128 策略净仓 / 持仓差值真数据与策略单边合成行', () => {
+    type DashboardWrapper = Awaited<ReturnType<typeof mountDashboard>>
+
+    function positionRowEls(w: DashboardWrapper) {
+      return w.findAll('.dashboard-panel--position [data-test="position-row"]')
+    }
+
+    function rowOf(w: DashboardWrapper, accountId: string, instrumentId: string) {
+      const row = positionRowEls(w).find(
+        item => item.attributes('data-account-id') === accountId
+          && item.findAll('td')[0].text() === instrumentId,
+      )
+      if (!row) throw new Error(`position row not found: ${accountId}|${instrumentId}`)
+      return row
+    }
+
+    function rowKeys(w: DashboardWrapper): string[] {
+      return positionRowEls(w).map(
+        item => `${item.attributes('data-account-id')}|${item.findAll('td')[0].text()}`,
+      )
+    }
+
+    it('实际持仓行消费真实评估条目：策略净仓 / 差值 / 涨跌色 / 预警图标 / 标题 / 就绪附注', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+        position({ instrument_id: 'ag2601', direction: 'Short', volume: 3, seq: 11 }),
+      ]))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({
+            account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 2, strategy_net: 5,
+            position_diff: 3, status: 'mismatched',
+          }),
+          alertsEntry({
+            account_id: 'acc_a', instrument_id: 'ag2601', actual_net: -3, strategy_net: -6,
+            position_diff: -3, status: 'mismatched',
+          }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      const note = w.get('.dashboard-panel--position [data-test="position-strategy-note"]')
+      expect(note.text()).toBe('策略净仓来自后台评估')
+      expect(note.attributes('data-position-eval-state')).toBe('ready')
+
+      const rbRow = rowOf(w, 'acc_a', 'rb2601')
+      expect(rbRow.attributes('data-position-kind')).toBe('actual')
+      const rbStrategy = rbRow.get('[data-test="position-row-strategy-net"]')
+      expect(rbStrategy.text()).toBe('+5')
+      expect(rbStrategy.classes()).not.toContain('cell-muted')
+      expect(rbStrategy.attributes('title')).toBe('策略净仓（所有策略上报净手数之和，多正空负）')
+      const rbDiff = rbRow.get('[data-test="position-row-diff"]')
+      expect(rbDiff.text()).toBe('+3')
+      expect(rbDiff.classes()).toContain('diff-pos')
+      expect(rbDiff.classes()).not.toContain('position-diff-warning')
+      expect(rbDiff.attributes('title')).toBe('策略净仓 − 账户净仓 = +3（正=需买、负=需卖）')
+      const rbWarning = rbDiff.get('[data-test="position-row-diff-warning"]')
+      expect(rbWarning.classes()).toContain('position-diff-warning-icon')
+      expect(rbWarning.find('.icon').exists()).toBe(true)
+      const rbNet = rbRow.get('[data-test="position-row-net"]')
+      expect(rbNet.text()).toBe('+2')
+      expect(rbNet.classes()).toContain('diff-pos')
+      // 列顺序与表头不变：合约 / 差值 / 账户净仓 / 策略净仓 / 账户 / 操作
+      expect(rbRow.findAll('td').map(cell => cell.text())).toEqual([
+        'rb2601', '+3', '+2', '+5', 'acc_a', '下单',
+      ])
+
+      const agRow = rowOf(w, 'acc_a', 'ag2601')
+      expect(agRow.get('[data-test="position-row-strategy-net"]').text()).toBe('-6')
+      const agDiff = agRow.get('[data-test="position-row-diff"]')
+      expect(agDiff.text()).toBe('-3')
+      expect(agDiff.classes()).toContain('diff-neg')
+      expect(agDiff.classes()).not.toContain('diff-pos')
+      expect(agDiff.attributes('title')).toBe('策略净仓 − 账户净仓 = -3（正=需买、负=需卖）')
+      expect(agDiff.find('[data-test="position-row-diff-warning"]').exists()).toBe(true)
+      w.unmount()
+    })
+
+    it('策略单边合成行：并集、账户名映射、账户净仓 0、详情 10 格 —、admin 操作列 — 无按钮、不可聚焦且双击/Enter 不打开下单板', async () => {
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [
+          { account_id: 'acc_a', account_name: '主账户', gateway: 'dztd_ctp', enabled: true },
+          { account_id: 'acc_b', account_name: '副账户', gateway: 'dztd_ctp', enabled: true },
+        ],
+      })
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 2, strategy_net: 2, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'cu2601', actual_net: 0, strategy_net: 4, position_diff: 4, status: 'mismatched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      // 并集按 (账户, 合约) 排序：rb2601 实际行 + ag2601/cu2601 合成行
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601', 'acc_b|cu2601'])
+      expect(positionRowEls(w).map(item => item.attributes('data-position-kind')))
+        .toEqual(['actual', 'synthetic', 'synthetic'])
+
+      // 合成匹配行（多策略净 0 且无实际分组）：账户净仓 / 策略净仓 / 差值都是 0、无标记
+      const matchedSynthetic = rowOf(w, 'acc_b', 'ag2601')
+      expect(matchedSynthetic.get('[data-test="position-row-strategy-net"]').text()).toBe('0')
+      const matchedDiff = matchedSynthetic.get('[data-test="position-row-diff"]')
+      expect(matchedDiff.text()).toBe('0')
+      expect(matchedDiff.classes()).not.toContain('diff-pos')
+      expect(matchedDiff.classes()).not.toContain('diff-neg')
+      expect(matchedSynthetic.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+      expect(matchedSynthetic.get('[data-test="position-row-net"]').text()).toBe('0')
+
+      const synthetic = rowOf(w, 'acc_b', 'cu2601')
+      expect(synthetic.attributes('data-position-kind')).toBe('synthetic')
+      const cells = synthetic.findAll('td')
+      // 列顺序：合约 / 差值 / 账户净仓 / 策略净仓 / 账户 / 操作
+      expect(cells[0].text()).toBe('cu2601')
+      expect(cells[1].text()).toBe('+4')
+      expect(cells[1].classes()).toContain('diff-pos')
+      expect(cells[1].find('[data-test="position-row-diff-warning"]').exists()).toBe(true)
+      expect(cells[2].text()).toBe('0')
+      expect(cells[2].classes()).not.toContain('diff-pos')
+      expect(cells[3].text()).toBe('+4')
+      // 账户列沿用既有展示名映射，title 保留 account_id
+      expect(cells[4].text()).toBe('副账户')
+      expect(cells[4].attributes('title')).toBe('acc_b')
+
+      // 合成行不可聚焦、无行 title、双击 / Enter 不打开下单板
+      expect(synthetic.attributes('tabindex')).toBeUndefined()
+      expect(synthetic.attributes('title')).toBeUndefined()
+      await synthetic.trigger('dblclick')
+      await synthetic.trigger('keydown', { key: 'Enter' })
+      expect(useOrderTicket().isOpen.value).toBe(false)
+      expect(useOrderTicket().prefill.value).toBeNull()
+
+      // admin 操作列：合成行渲染空态 —、无「下单」按钮；实际行按钮保留
+      const opCell = synthetic.get('td.dashboard-panel__op-col')
+      expect(opCell.text()).toBe('—')
+      expect(opCell.find('button').exists()).toBe(false)
+      expect(opCell.find('[data-test="position-order-entry"]').exists()).toBe(false)
+      expect(rowOf(w, 'acc_a', 'rb2601').find('[data-test="position-order-entry"]').exists()).toBe(true)
+
+      // 详情开关：合成行 10 格全部 —（cell-muted）；实际行仍是真实明细；表头 6 + 10 列
+      await w.get('[data-test="position-detail-toggle"]').setValue(true)
+      expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(16)
+      const syntheticAfterDetail = rowOf(w, 'acc_b', 'cu2601')
+      const detailCells = syntheticAfterDetail.findAll('td.position-detail-col')
+      expect(detailCells).toHaveLength(10)
+      for (const cell of detailCells) {
+        expect(cell.text()).toBe('—')
+        expect(cell.classes()).toContain('cell-muted')
+      }
+      expect(syntheticAfterDetail.findAll('td')).toHaveLength(16)
+      const actualDetails = rowOf(w, 'acc_a', 'rb2601').findAll('td.position-detail-col')
+      expect(actualDetails).toHaveLength(10)
+      expect(actualDetails[0].text()).toBe('2')
+      expect(actualDetails[0].classes()).not.toContain('cell-muted')
+
+      await w.get('[data-test="position-detail-toggle"]').setValue(false)
+      expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
+      expect(rowOf(w, 'acc_b', 'cu2601').findAll('td')).toHaveLength(6)
+      w.unmount()
+    })
+
+    it('并集行按 (账户, 合约) 升序稳定排序（不是输入顺序）', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_b', instrument_id: 'rb2601', direction: 'Long', volume: 1, seq: 10 }),
+        position({ account_id: 'acc_a', instrument_id: 'zn2601', direction: 'Long', volume: 1, seq: 11 }),
+      ]))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'rb2601', actual_net: 1, strategy_net: 1, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'zn2601', actual_net: 1, strategy_net: 1, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      expect(rowKeys(w)).toEqual([
+        'acc_a|rb2601', 'acc_a|zn2601', 'acc_b|ag2601', 'acc_b|rb2601',
+      ])
+      expect(positionRowEls(w).map(item => item.attributes('data-position-kind')))
+        .toEqual(['synthetic', 'actual', 'synthetic', 'actual'])
+      w.unmount()
+    })
+
+    it('账户筛选同时作用于合成行：实际行不过滤、合成行仅保留选中账户；聚合数随之更新', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+        position({ account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Short', volume: 1, seq: 11 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 2, strategy_net: 2, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: -1, strategy_net: -1, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'cu2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'zn2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      expect(rowKeys(w)).toEqual([
+        'acc_a|cu2601', 'acc_a|rb2601', 'acc_b|ag2601', 'acc_b|zn2601',
+      ])
+      expect(w.get('[data-test="position-aggregate"]').text()).toBe('2/4')
+
+      await w.get('[data-test="position-account-filter-trigger"]').trigger('click')
+      await w.get('[data-test="position-account-filter"] input[aria-label="筛选持仓账户 acc_a"]').setValue(false)
+      await flushPromises()
+
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601', 'acc_b|zn2601'])
+      expect(positionRowEls(w).map(item => item.attributes('data-position-kind')))
+        .toEqual(['actual', 'actual', 'synthetic'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('账户 1/2')
+      expect(w.get('[data-test="position-aggregate"]').text()).toBe('2/3')
+      w.unmount()
+    })
+
+    it('positions_ready=false：即使防御性带 positions 也全部 —、不生成合成行、不宣称匹配', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+      ]))
+      setAlertsPayload({
+        positions_ready: false,
+        positions_reason: 'td_unavailable',
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 2, strategy_net: 2, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      const panel = w.get('.dashboard-panel--position')
+      expect(panel.findAll('[data-test="position-row"]')).toHaveLength(1)
+      const row = rowOf(w, 'acc_a', 'rb2601')
+      for (const testId of ['position-row-strategy-net', 'position-row-diff']) {
+        const cell = row.get(`[data-test="${testId}"]`)
+        expect(cell.text()).toBe('—')
+        expect(cell.classes()).toContain('cell-muted')
+        expect(cell.attributes('title')).toBe('持仓评估数据未就绪，无法判定是否匹配')
+      }
+      const diff = row.get('[data-test="position-row-diff"]')
+      expect(diff.classes()).not.toContain('diff-pos')
+      expect(diff.classes()).not.toContain('diff-neg')
+      expect(row.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+      expect(panel.text()).not.toContain('ag2601')
+      const note = panel.get('[data-test="position-strategy-note"]')
+      expect(note.text()).toBe('持仓评估数据未就绪')
+      expect(note.attributes('data-position-eval-state')).toBe('not-ready')
+      w.unmount()
+    })
+
+    it('status=unknown：实际行与合成行两列 —、无预警；合成行账户净仓 — 不伪造 0', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: null, strategy_net: 4, position_diff: null, status: 'unknown' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: null, status: 'unknown' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      const actual = rowOf(w, 'acc_a', 'rb2601')
+      for (const testId of ['position-row-strategy-net', 'position-row-diff']) {
+        const cell = actual.get(`[data-test="${testId}"]`)
+        expect(cell.text()).toBe('—')
+        expect(cell.classes()).toContain('cell-muted')
+        expect(cell.attributes('title')).toBe('该合约尚未获得账户持仓快照，无法判定是否匹配')
+      }
+      expect(actual.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+
+      const synthetic = rowOf(w, 'acc_b', 'ag2601')
+      expect(synthetic.attributes('data-position-kind')).toBe('synthetic')
+      const net = synthetic.get('[data-test="position-row-net"]')
+      expect(net.text()).toBe('—')
+      expect(net.classes()).toContain('cell-muted')
+      expect(net.attributes('title')).toBe('账户实际净仓不可判定，不以 0 冒充')
+      expect(synthetic.get('[data-test="position-row-strategy-net"]').text()).toBe('—')
+      expect(synthetic.get('[data-test="position-row-diff"]').text()).toBe('—')
+      // 不可判定（actual_net=null）不计入净仓非零行
+      expect(w.get('[data-test="position-aggregate"]').text()).toBe('1/2')
+      w.unmount()
+    })
+
+    it('Unknown 方向：策略净仓保留数值、差值 — 按警示呈现（无涨跌色、不折算 0），实际行账户净仓仍「未知」', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Unknown', volume: 4, seq: 10 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({
+            account_id: 'acc_a', instrument_id: 'rb2601', actual_net: null, strategy_net: 3,
+            position_diff: null, status: 'mismatched', unknown_direction: true,
+          }),
+          alertsEntry({
+            account_id: 'acc_b', instrument_id: 'ag2601', actual_net: null, strategy_net: -2,
+            position_diff: null, status: 'mismatched', unknown_direction: true,
+          }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      for (const [account, instrument, strategyText] of [
+        ['acc_a', 'rb2601', '+3'],
+        ['acc_b', 'ag2601', '-2'],
+      ] as const) {
+        const row = rowOf(w, account, instrument)
+        const strategy = row.get('[data-test="position-row-strategy-net"]')
+        expect(strategy.text()).toBe(strategyText)
+        expect(strategy.classes()).not.toContain('cell-muted')
+        expect(strategy.attributes('title')).toBe('策略净仓（所有策略上报净手数之和，多正空负）')
+        const diff = row.get('[data-test="position-row-diff"]')
+        expect(diff.text()).toBe('—')
+        expect(diff.text()).not.toBe('0')
+        expect(diff.classes()).toContain('position-diff-warning')
+        expect(diff.classes()).not.toContain('diff-pos')
+        expect(diff.classes()).not.toContain('diff-neg')
+        expect(diff.attributes('title'))
+          .toBe('该合约存在未知方向（Unknown）的持仓，按不匹配警示；无法计算持仓差值')
+        expect(diff.find('[data-test="position-row-diff-warning"]').exists()).toBe(true)
+      }
+
+      // 实际行账户净仓仍沿用既有「未知」口径（未知量不参与轧差）
+      const actualNet = rowOf(w, 'acc_a', 'rb2601').get('[data-test="position-row-net"]')
+      expect(actualNet.text()).toBe('未知')
+      expect(actualNet.classes()).toContain('cell-muted')
+      expect(actualNet.attributes('title'))
+        .toBe('该合约存在网关没读懂方向的持仓行，净仓无法计入（已标记为「未知」，不是 0）')
+      // 合成行账户净仓不可判定 → —
+      const syntheticNet = rowOf(w, 'acc_b', 'ag2601').get('[data-test="position-row-net"]')
+      expect(syntheticNet.text()).toBe('—')
+      expect(syntheticNet.classes()).toContain('cell-muted')
+      w.unmount()
+    })
+
+    it('ready 但评估结果缺失该合约：实际行两列 —、cell-muted、标题说明缺失、不宣称匹配', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+      ]))
+      setAlertsPayload({ positions: [] })
+      const w = await mountDashboard()
+
+      const row = rowOf(w, 'acc_a', 'rb2601')
+      for (const testId of ['position-row-strategy-net', 'position-row-diff']) {
+        const cell = row.get(`[data-test="${testId}"]`)
+        expect(cell.text()).toBe('—')
+        expect(cell.classes()).toContain('cell-muted')
+        expect(cell.attributes('title')).toBe('评估结果中尚未包含该合约，无法判定是否匹配')
+      }
+      expect(row.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+      const note = w.get('.dashboard-panel--position [data-test="position-strategy-note"]')
+      expect(note.text()).toBe('策略净仓来自后台评估')
+      expect(note.attributes('data-position-eval-state')).toBe('ready')
+      w.unmount()
+    })
+
+    it('未挂策略的持仓行纳入（策略净仓 0）并显示负差值 diff-neg（正=需买、负=需卖）', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
+      ]))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 5, strategy_net: 0, position_diff: -5, status: 'mismatched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      const row = rowOf(w, 'acc_a', 'rb2601')
+      expect(row.get('[data-test="position-row-strategy-net"]').text()).toBe('0')
+      const diff = row.get('[data-test="position-row-diff"]')
+      expect(diff.text()).toBe('-5')
+      expect(diff.classes()).toContain('diff-neg')
+      expect(diff.classes()).not.toContain('diff-pos')
+      expect(diff.attributes('title')).toBe('策略净仓 − 账户净仓 = -5（正=需买、负=需卖）')
+      w.unmount()
+    })
+
+    it('锁仓净 0 且策略 0 的行默认显示且匹配：差值 0、无图标、无锁仓标记，title 宣称匹配', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ instrument_id: 'ag2601', direction: 'Long', volume: 2, seq: 10 }),
+        position({ instrument_id: 'ag2601', direction: 'Short', volume: 2, seq: 11 }),
+      ]))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      expect(rowKeys(w)).toEqual(['acc_a|ag2601'])
+      const row = rowOf(w, 'acc_a', 'ag2601')
+      expect(row.attributes('data-position-kind')).toBe('actual')
+      const diff = row.get('[data-test="position-row-diff"]')
+      expect(diff.text()).toBe('0')
+      expect(diff.classes()).not.toContain('diff-pos')
+      expect(diff.classes()).not.toContain('diff-neg')
+      expect(diff.classes()).not.toContain('position-diff-warning')
+      expect(diff.attributes('title')).toBe('策略净仓与账户净仓匹配（持仓差值 0）')
+      expect(row.get('[data-test="position-row-strategy-net"]').text()).toBe('0')
+      expect(row.get('[data-test="position-row-net"]').text()).toBe('0')
+      // 不新增锁仓标记样式 / 元素
+      expect(row.find('[data-test="position-row-diff-warning"]').exists()).toBe(false)
+      expect(w.find('.dashboard-panel--position [class*="lock"]').exists()).toBe(false)
+
+      // 「隐藏匹配行」对实际行的既有语义不变：净仓 0 且非未知方向 → 隐藏
+      await w.get('[data-test="position-hide-matched"]').setValue(true)
+      expect(positionRowEls(w)).toHaveLength(0)
+      w.unmount()
+    })
+
+    it('隐藏匹配行：实际行按既有净仓/未知方向语义，合成行仅隐藏 matched；聚合数（隐藏前）不变', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 3, seq: 10 }),
+        position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 2, seq: 11 }),
+        position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Short', volume: 2, seq: 12 }),
+        position({ account_id: 'acc_a', instrument_id: 'cu2601', direction: 'Unknown', volume: 1, seq: 13 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 3, strategy_net: 3, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+          alertsEntry({
+            account_id: 'acc_a', instrument_id: 'cu2601', actual_net: null, strategy_net: 1,
+            position_diff: null, status: 'mismatched', unknown_direction: true,
+          }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'zn2601', actual_net: 2, strategy_net: 4, position_diff: 2, status: 'mismatched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      expect(rowKeys(w)).toEqual([
+        'acc_a|ag2601', 'acc_a|cu2601', 'acc_a|rb2601', 'acc_b|ag2601', 'acc_b|zn2601',
+      ])
+      // 聚合：总数含 2 个合成行；净仓非零行 = 实际 acc_a|rb2601(3) + 合成 acc_b|zn2601(2)
+      expect(w.get('[data-test="position-aggregate"]').text()).toBe('2/5')
+
+      await w.get('[data-test="position-hide-matched"]').setValue(true)
+
+      // 隐藏：实际 acc_a|ag2601（净 0 非未知方向）、合成 acc_b|ag2601（matched）；
+      // 保留：未知方向实际行、非零实际行、非零合成行
+      expect(rowKeys(w)).toEqual(['acc_a|cu2601', 'acc_a|rb2601', 'acc_b|zn2601'])
+      expect(w.get('[data-test="position-aggregate"]').text()).toBe('2/5')
+      w.unmount()
+    })
+
+    it('仅合成行（无实际持仓行、账户全集为空）时面板不落「持仓未知」，表内仍渲染合成行', async () => {
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([], { online_accounts: [] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 2, position_diff: 2, status: 'mismatched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      expect(rowKeys(w)).toEqual(['acc_b|ag2601'])
+      // positionHasAccounts 计入并集行：不再因为实际分组为空而弹「持仓未知」
+      expect(w.find('[data-test="position-unknown-banner"]').exists()).toBe(false)
+      expect(w.find('[data-test="position-empty"]').exists()).toBe(false)
+      // 唯一合成行 actual_net=0 → 净仓非零行 0 / 全部行 1；有行时聚合数用成功色
+      const aggregate = w.get('[data-test="position-aggregate"]')
+      expect(aggregate.text()).toBe('0/1')
+      expect(aggregate.classes()).toContain('dashboard-panel__aggregate--positive')
+      w.unmount()
+    })
+
+    it('非 admin：合成行同样只渲染前 5 列、无操作列按钮、不可聚焦且双击不打开下单板', async () => {
+      setRole('user')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+      ], { online_accounts: ['acc_a', 'acc_b'] }))
+      setAlertsPayload({
+        positions: [
+          alertsEntry({ account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 2, strategy_net: 2, position_diff: 0, status: 'matched' }),
+          alertsEntry({ account_id: 'acc_b', instrument_id: 'ag2601', actual_net: 0, strategy_net: 2, position_diff: 2, status: 'mismatched' }),
+        ],
+      })
+      const w = await mountDashboard()
+
+      const headers = w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text())
+      expect(headers).toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户'])
+      expect(positionRowEls(w)).toHaveLength(2)
+      expect(w.find('[data-test="position-order-entry"]').exists()).toBe(false)
+      expect(w.findAll('.dashboard-panel--position td.dashboard-panel__op-col')).toHaveLength(0)
+
+      const synthetic = rowOf(w, 'acc_b', 'ag2601')
+      expect(synthetic.attributes('data-position-kind')).toBe('synthetic')
+      expect(synthetic.attributes('tabindex')).toBeUndefined()
+      expect(synthetic.attributes('title')).toBeUndefined()
+      expect(synthetic.findAll('td')).toHaveLength(5)
+      expect(synthetic.get('[data-test="position-row-strategy-net"]').text()).toBe('+2')
+      const diff = synthetic.get('[data-test="position-row-diff"]')
+      expect(diff.text()).toBe('+2')
+      expect(diff.classes()).toContain('diff-pos')
+      expect(diff.find('[data-test="position-row-diff-warning"]').exists()).toBe(true)
+      await synthetic.trigger('dblclick')
+      expect(useOrderTicket().isOpen.value).toBe(false)
       w.unmount()
     })
   })

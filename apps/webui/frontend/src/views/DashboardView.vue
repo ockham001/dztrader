@@ -5,8 +5,13 @@ import Icon from '@/components/shared/Icon.vue'
 import { processStateText, processStateColor } from '@/composables/useProcessState'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
-import { formatSignedVolume, positionDetailTexts } from '@/composables/tdPositionView'
-import { TD_POSITION_DETAIL_COLUMNS, type TdPositionGroup } from '@/composables/tdPositionView'
+import { TD_POSITION_DETAIL_COLUMNS } from '@/composables/tdPositionView'
+import {
+  filterVisiblePositionRows,
+  mergeDashboardPositionRows,
+  systemAlertsEvalState,
+  type DashboardPositionRow,
+} from '@/composables/dashboardPositionRows'
 import {
   tdPanelEmptyText,
   tdPanelNoOnlineBannerText,
@@ -36,6 +41,7 @@ import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import { useOrderTicket } from '@/composables/useOrderTicket'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useTdPositionsStore } from '@/stores/tdPositions'
+import { useSystemAlertsStore } from '@/stores/systemAlerts'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
@@ -68,6 +74,8 @@ interface DashboardColumn extends TdListColumn {
 
 const marketSourcesStore = useMarketSourcesStore()
 const positionsStore = useTdPositionsStore()
+/** 后台评估载荷镜像（#1128；契约 webui-ws §2.6）：只读 `payload`，不重算 */
+const systemAlertsStore = useSystemAlertsStore()
 const fundsStore = useTdTradingAccountsStore()
 const tdAccountsStore = useTdAccountsStore()
 const authStore = useAuthStore()
@@ -106,9 +114,10 @@ function marketProcessStateText(state: string | null): string {
 // 一行 = (account_id, instrument_id)（用户确认口径）：契约行是 (account, instrument,
 // direction) 三元组，面板按合约分组，默认显示轧差后的账户净仓，多/空明细进可展开详情列。
 //
-// 策略列（策略净仓 / 持仓差值）**保留列位置显示「—」**：当前无策略归属数据
-// （策略侧记账只在策略进程内，契约 strategy §「策略逻辑持仓」），不能拿账户净仓
-// 冒充策略净仓；面板头给出可见说明。逐策略动态列已随 #1007 删除。
+// #1128：策略净仓 / 持仓差值接 `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条）——
+// 行集合 = 实际持仓分组 ∪ 评估条目（按 (account_id, instrument_id) 稳定排序），仅策略单边
+// （无实际分组）生成合成行；前端只渲染、不重算。评估未到达 / 未就绪 / 条目缺失 / status=unknown
+// 时两列显示 `—`（不拿 0 冒充、不宣称匹配）；逐策略动态列已随 #1007 删除。
 
 /** 详情列（多总/多今/多昨/多冻结/多均价 × 空方）默认隐藏，勾选后展开 */
 const showPositionDetail = ref(false)
@@ -116,31 +125,57 @@ const showPositionDetail = ref(false)
 /** 详情列表头（顺序与 `positionDetailTexts` 的返回值一一对应） */
 const positionDetailColumns = TD_POSITION_DETAIL_COLUMNS
 
-/** 面板行数（聚合数用）：一行 = 一个 (账户, 合约) */
+/**
+ * 合成行可见账户（#1128）：全选 → `null`（全部合成行可见）；否则按当前生效账户过滤。
+ * 实际持仓分组行不受此过滤（保持服务端筛选语义）。
+ */
+const syntheticVisibleAccounts = computed<ReadonlySet<string> | null>(() => (
+  positionsStore.allAccountsSelected ? null : new Set(positionsStore.effectiveAccounts)
+))
+
+/** 持仓表行集合（#1128）：实际分组 ∪ 评估条目；账户筛选作用于合成行，隐藏匹配前 */
+const positionRows = computed<DashboardPositionRow[]>(() => mergeDashboardPositionRows(
+  positionsStore.groups,
+  systemAlertsStore.payload,
+  syntheticVisibleAccounts.value,
+))
+
+/** 策略评估状态（#1128）：面板附注与 `data-position-eval-state` 共用同一判据 */
+const positionEvalState = computed(() => systemAlertsEvalState(systemAlertsStore.payload))
+
+/** 持仓面板策略附注（#1128）：不再显示过时的「当前无策略归属数据」 */
+const positionStrategyNote = computed<string>(() => {
+  const state = positionEvalState.value
+  if (state === 'pending') return '策略评估结果尚未到达'
+  if (state === 'not-ready') return '持仓评估数据未就绪'
+  return '策略净仓来自后台评估'
+})
+
+/**
+ * 面板行数（聚合数用）：一行 = 一个 (账户, 合约)（#1128 起含策略单边合成行）。
+ * 无合成行时与既有 `groups` 口径/输出逐字一致。
+ */
 const positionAggregate = computed(() => {
-  const total = positionsStore.groups.length
+  const rows = positionRows.value
+  const total = rows.length
   if (total === 0) return '0/0'
-  const netted = positionsStore.groups.filter(group => group.netVolume !== 0).length
-  // 匹配数 = 净仓非零的行（与「隐藏匹配行」勾选框的口径一致：勾上后隐藏净仓为零的行）
+  // 净仓非零行：实际行沿用 `group.netVolume`，合成行用评估 `actual_net`（不可判定 null 不计）
+  const netted = rows.filter(row => row.accountNetValue !== null && row.accountNetValue !== 0).length
   return `${netted}/${total}`
 })
 
 /**
- * 「隐藏匹配行」勾选框：原先是无逻辑的假交互（issue #200 遗留）。
- * 现在接真实语义：勾上后隐藏**账户净仓为零**的行（多空锁仓 / 已全平但仍残留今昨明细的行）——
- * 这类行对"当前风险敞口"没有贡献，但仍在列表里占位。聚合数始终按全部行计算（匹配数/总数），
- * 因此勾选不会让分母跳动。
+ * 「隐藏匹配行」勾选框（#1128 口径）：
+ * - 实际行保留既有语义 —— 隐藏**账户净仓为零**的行（多空锁仓 / 已全平仍残留今昨明细的行），
+ *   但未知方向行净仓恒为 0 却**不得**隐藏（#367 用户故事 9）；
+ * - 合成行仅隐藏 `diffState === 'matched'` 的行，mismatch / unknown / unknown-direction 保留。
+ * 聚合数始终按全部行（隐藏前）计算，因此勾选不会让分母跳动。
  */
 const hideMatchedPositions = ref(false)
 
-const visiblePositionGroups = computed(() => {
-  if (!hideMatchedPositions.value) return positionsStore.groups
-  // 未知方向行的净仓恒为 0（未知量不参与轧差），但它**不是**「净仓为零可隐藏」的行：
-  // 隐藏它等于把一个真实存在、而网关又读不懂的持仓从列表里抹掉（#367 用户故事 9）。
-  return positionsStore.groups.filter(
-    group => group.netVolume !== 0 || group.hasUnknownDirection,
-  )
-})
+const visiblePositionRows = computed<DashboardPositionRow[]>(() => (
+  filterVisiblePositionRows(positionRows.value, hideMatchedPositions.value)
+))
 
 /**
  * 双击持仓行 → 下单板（#554）：**只预填、不自动提交**（票面明确）。
@@ -149,46 +184,16 @@ const visiblePositionGroups = computed(() => {
  * 价格留空；净仓为 0/锁仓退化为新建单）。这里传的是面板口径的净仓 `group.netVolume`——
  * 与用户在这一行看到的「账户净仓」是同一个数，避免「双击后的手数」与「屏幕上的净仓」对不上。
  *
- * 仅 admin：普通用户看不到下单入口（#549 user story 41）；服务端仍是权威边界（403）。
+ * 仅 admin 且仅实际持仓行（#549 user story 41 / #1128）：普通用户看不到下单入口；合成行
+ * 没有实际持仓分组，不参与预填。服务端仍是权威边界（403）。
  */
-function openPositionOrderTicket(group: TdPositionGroup): void {
-  if (!isAdmin.value) return
+function openPositionOrderTicket(row: DashboardPositionRow): void {
+  if (!isAdmin.value || row.group === null) return
   ticket.openWith(closePrefillFromPosition({
-    account_id: group.account_id,
-    instrument_id: group.instrument_id,
-    net_volume: group.netVolume,
+    account_id: row.group.account_id,
+    instrument_id: row.group.instrument_id,
+    net_volume: row.group.netVolume,
   }))
-}
-
-/** 净仓文案：正数带 +、负数原样、零显示 0（零是合法真实值，不是不可用） */
-function netVolumeText(volume: number): string {
-  return formatSignedVolume(volume)
-}
-
-/**
- * 存在未知方向行的分组：净仓口径不包含这些行（契约 rest §2.9.3「未知值不得映射到其他
- * 取值」），所以单元格里的数字**不是**该合约的真实敞口。此类行显示「未知」而不是 0——
- * 0 会被读成「已平仓」，正是 issue #367 用户故事 9 要消灭的「看起来正常的错误值」。
- */
-function netVolumeDisplay(group: TdPositionGroup): string {
-  return group.hasUnknownDirection ? '未知' : netVolumeText(group.netVolume)
-}
-
-/** 净仓单元格类名（红涨绿跌，复用 dashboard.css 既有口径） */
-function netVolumeClass(volume: number): string {
-  return volume > 0 ? 'diff-pos' : volume < 0 ? 'diff-neg' : ''
-}
-
-/** 净仓单元格类名：未知方向不染涨跌色（它不是敞口，中性色 + tooltip 说明） */
-function netVolumeCellClass(group: TdPositionGroup): string {
-  return group.hasUnknownDirection ? 'cell-muted' : netVolumeClass(group.netVolume)
-}
-
-/** 净仓单元格 tooltip：未知方向行必须说明「为什么不显示数字」 */
-function netVolumeTitle(group: TdPositionGroup): string {
-  return group.hasUnknownDirection
-    ? '该合约存在网关没读懂方向的持仓行，净仓无法计入（已标记为「未知」，不是 0）'
-    : ''
 }
 
 // === 持仓账户筛选（契约 webui-ws §5 第 11 条）===
@@ -440,6 +445,7 @@ const hasRegisteredAccounts = computed<boolean>(
  */
 const positionHasAccounts = computed<boolean>(
   () => positionsStore.rows.length > 0
+    || positionRows.value.length > 0
     || positionsStore.accounts.length > 0
     || positionsStore.onlineAccounts.length > 0
     || hasRegisteredAccounts.value,
@@ -1020,7 +1026,11 @@ onUnmounted(() => {
           <div class="dashboard-panel__hd">
             <span class="dashboard-panel__title">
               <span class="dashboard-panel__title-text">持仓</span>
-              <span class="dashboard-panel__note" data-test="position-strategy-note">当前无策略归属数据</span>
+              <span
+                class="dashboard-panel__note"
+                data-test="position-strategy-note"
+                :data-position-eval-state="positionEvalState"
+              >{{ positionStrategyNote }}</span>
             </span>
             <div class="dashboard-panel__tools">
               <div class="dashboard-pos-filter">
@@ -1076,7 +1086,7 @@ onUnmounted(() => {
               <span
                 data-test="position-aggregate"
                 class="dashboard-panel__aggregate"
-                :class="{ 'dashboard-panel__aggregate--positive': positionsStore.groups.length > 0 }"
+                :class="{ 'dashboard-panel__aggregate--positive': positionRows.length > 0 }"
                 title="净仓非零行/全部行"
               >{{ positionAggregate }}</span>
             </div>
@@ -1144,44 +1154,62 @@ onUnmounted(() => {
                      键盘等效由 tabindex + Enter 提供，另有无障碍按钮（行内「下单」）。 -->
                 <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「下单」按钮共同提供（#549 user story 18） -->
                 <tr
-                  v-for="group in visiblePositionGroups"
-                  :key="group.key"
-                  :class="{ 'dashboard-row--offline': !isAccountReady(group.account_id, positionsStore.onlineAccounts) }"
-                  :data-account-id="group.account_id"
-                  :tabindex="isAdmin ? 0 : undefined"
-                  :title="isAdmin ? '双击或按 Enter 打开下单板（预填平仓单）' : undefined"
+                  v-for="row in visiblePositionRows"
+                  :key="row.key"
+                  :class="{ 'dashboard-row--offline': !isAccountReady(row.account_id, positionsStore.onlineAccounts) }"
+                  :data-account-id="row.account_id"
+                  :data-position-kind="row.kind"
+                  :tabindex="isAdmin && row.kind === 'actual' ? 0 : undefined"
+                  :title="isAdmin && row.kind === 'actual' ? '双击或按 Enter 打开下单板（预填平仓单）' : undefined"
                   data-test="position-row"
-                  @dblclick="openPositionOrderTicket(group)"
-                  @keydown.enter.self="openPositionOrderTicket(group)"
+                  @dblclick="openPositionOrderTicket(row)"
+                  @keydown.enter.self="openPositionOrderTicket(row)"
                 >
-                  <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">{{ group.instrument_id }}</td>
-                  <!-- 当前无策略归属数据（策略记账在策略进程内）：保留列位置显示占位，
-                       不拿账户净仓冒充策略净仓（契约 strategy §「策略逻辑持仓」）。 -->
-                  <td class="cell-num cell-muted" title="当前无策略归属数据">—</td>
+                  <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">{{ row.instrument_id }}</td>
+                  <!-- #1128：策略净仓 / 持仓差值来自 system_alerts.positions（契约 webui-ws §2.6 /
+                       §5 第 25 条）；不可判定显示 —（不拿 0 冒充），非 0 差值带涨跌色与预警图标。 -->
                   <td
                     class="cell-num"
-                    :class="netVolumeCellClass(group)"
-                    :title="netVolumeTitle(group)"
+                    :class="row.diffClass"
+                    :title="row.diffTitle"
+                    data-test="position-row-diff"
+                  ><span
+                    v-if="row.diffWarning"
+                    class="position-diff-warning-icon"
+                    data-test="position-row-diff-warning"
+                  ><Icon name="warning_line" :size="12" /></span>{{ row.diffText }}</td>
+                  <td
+                    class="cell-num"
+                    :class="row.accountNetClass"
+                    :title="row.accountNetTitle"
                     data-test="position-row-net"
-                  >{{ netVolumeDisplay(group) }}</td>
-                  <td class="cell-num cell-muted" title="当前无策略归属数据">—</td>
-                  <td class="cell-text cell-text--secondary" :title="group.account_id">{{ tdAccountsStore.displayName(group.account_id) }}</td>
+                  >{{ row.accountNetText }}</td>
+                  <td
+                    class="cell-num"
+                    :class="row.strategyNetClass"
+                    :title="row.strategyNetTitle"
+                    data-test="position-row-strategy-net"
+                  >{{ row.strategyNetText }}</td>
+                  <td class="cell-text cell-text--secondary" :title="row.account_id">{{ tdAccountsStore.displayName(row.account_id) }}</td>
                   <template v-if="showPositionDetail">
                     <td
-                      v-for="(text, index) in positionDetailTexts(group)"
+                      v-for="(text, index) in row.detailTexts"
                       :key="index"
                       class="cell-num position-detail-col"
+                      :class="{ 'cell-muted': row.kind === 'synthetic' }"
                     >{{ text }}</td>
                   </template>
                   <td v-if="isAdmin" class="cell-center dashboard-panel__op-col">
                     <button
+                      v-if="row.kind === 'actual' && row.group"
                       type="button"
                       class="ds-btn ds-btn--ghost ds-btn--sm"
                       data-test="position-order-entry"
-                      :aria-label="`对 ${group.instrument_id} 下单（预填平仓单）`"
+                      :aria-label="`对 ${row.instrument_id} 下单（预填平仓单）`"
                       title="打开下单板（预填平仓单）"
-                      @click="openPositionOrderTicket(group)"
+                      @click="openPositionOrderTicket(row)"
                     >下单</button>
+                    <span v-else class="cell-muted">—</span>
                   </td>
                 </tr>
                 <!-- 空态：状态互斥（#358）——降级 / 加载中 / 加载失败 / 持仓未知 / 暂无持仓。
@@ -1190,7 +1218,7 @@ onUnmounted(() => {
                      两处都是把「无法确认」说成「没有」。状态判定统一由 tdPanelState 给出。
                      #792 起本面板不再进入「无在线账户」态（离线账户有快照就照常显示行，
                      没有快照则是「暂无持仓」），该态只服务委托面板。 -->
-                <tr v-if="visiblePositionGroups.length === 0">
+                <tr v-if="visiblePositionRows.length === 0">
                   <td :colspan="positionColumnCount" class="dashboard-pos-empty" data-test="position-empty">{{ positionEmptyText }}</td>
                 </tr>
               </tbody>

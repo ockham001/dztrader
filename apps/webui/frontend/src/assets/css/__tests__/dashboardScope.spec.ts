@@ -218,6 +218,23 @@ describe('#347 dashboard.css 作用域护栏', () => {
 // 「同一断言实现只留一份」）。选择器缺失时 helper 自己报错，故无需额外的「规则存在」用例。
 const styleRuleBody = createStyleRuleBody(SOURCE, 'dashboard.css')
 
+/**
+ * 按选择器找规则（处理逗号分隔的多选择器规则，如冻结首列）并合并声明（#1128：
+ * #1121 / #1122 / #1128 三处同实现收敛为模块级一份，避免同形函数副本）。
+ */
+function declarationsBySelector(selector: string): Map<string, string> {
+  const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+  const decls = new Map<string, string>()
+  let matched = 0
+  root.walkRules((rule) => {
+    if (!rule.selectors.some(item => item.trim() === selector)) return
+    matched += 1
+    rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
+  })
+  expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
+  return decls
+}
+
 describe('#845 消息面板元信息行（单行不换行 + 行末省略号）', () => {
   it('不换行 + 行末省略号（截断点固定在末尾）', () => {
     const rule = styleRuleBody('.dashboard-panel__msg-meta')
@@ -302,20 +319,6 @@ describe('#1076 仪表盘禁选与行操作矩阵（CSS 规则文本）', () => 
 // table width」「Dashboard funds header refresh」）。jsdom 无布局引擎，规则形态只能对
 // dashboard.css 做规则体 / 声明断言；模板 class 与交互行为在 DashboardView.spec.ts。
 describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规则文本）', () => {
-  /** 按选择器找规则（处理逗号分隔的多选择器规则，如冻结首列）并合并声明 */
-  function declarationsBySelector(selector: string): Map<string, string> {
-    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    const decls = new Map<string, string>()
-    let matched = 0
-    root.walkRules((rule) => {
-      if (!rule.selectors.some(item => item.trim() === selector)) return
-      matched += 1
-      rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
-    })
-    expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
-    return decls
-  }
-
   it('持仓表修饰类以更高特异性取消撑满（min-width: 0 + width: max-content）；资金 / 委托表尺寸规则保持不变', () => {
     // 必须压过 `.dashboard-panel .ds-table { width: 100% }`（0,2,0）与 `.ds-table` 的
     // min-width: 720px —— 通配的 (0,2,0) 规则会压过单类 `--table`，只写 min-width:0 时
@@ -397,24 +400,36 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
   })
 })
 
+// #1128：持仓表策略净仓 / 持仓差值真数据与策略单边合成行（父 spec #1117；契约 webui-ws
+// §2.6 / §5 第 25 条）。jsdom 无布局引擎，规则形态只能对 dashboard.css 做选择器 / 声明断言；
+// 模板 class 与交互行为在 DashboardView.spec.ts 覆盖。
+describe('#1128 持仓差值涨跌色与预警样式（CSS 规则文本）', () => {
+  it('既有涨跌色规则保留：diff-pos → --color-rise，diff-neg → --color-fall', () => {
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-pos').get('color'))
+      .toBe('var(--color-rise)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-neg').get('color'))
+      .toBe('var(--color-fall)')
+  })
+
+  it('差值警示色：td.position-diff-warning 用 --status-warning-default，与涨跌色同特异性', () => {
+    const decls = declarationsBySelector('.dashboard-panel .ds-table td.position-diff-warning')
+    expect(decls.get('color')).toBe('var(--status-warning-default)')
+  })
+
+  it('预警图标：inline-flex + 警示色 token；不新增锁仓标记样式', () => {
+    const decls = declarationsBySelector('.position-diff-warning-icon')
+    expect(decls.get('display')).toBe('inline-flex')
+    expect(decls.get('align-items')).toBe('center')
+    expect(decls.get('color')).toBe('var(--status-warning-default)')
+    expect(decls.get('margin-right')).toBe('var(--spacer-2)')
+    expect(SOURCE).not.toMatch(/(position|dashboard)[-_]lock|lock[-_](marker|icon)/i)
+  })
+})
+
 // #1122：仪表盘委托 / 资金表列定制（父 spec #1117）。仪表盘两表改为数据驱动 + 可选列宽
 // 微调后，表头单元格需要定位锚点（position: relative），列宽手柄样式收进 `.dashboard-panel`
 // 作用域（与交易数据页 `.td-order__resizer` 同构）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
 describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () => {
-  /** 按选择器找规则（处理逗号分隔的多选择器规则）并合并声明 */
-  function declarationsBySelector(selector: string): Map<string, string> {
-    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    const decls = new Map<string, string>()
-    let matched = 0
-    root.walkRules((rule) => {
-      if (!rule.selectors.some(item => item.trim() === selector)) return
-      matched += 1
-      rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
-    })
-    expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
-    return decls
-  }
-
   it('表头单元格是列宽手柄的定位锚点：th.dashboard-panel__th position: relative；冻结首列仍 sticky + left: 0', () => {
     // 契约选择器：表头锚点 position: relative（冻结首列需保持 sticky 定位包含块）
     expect(declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th').get('position'))
