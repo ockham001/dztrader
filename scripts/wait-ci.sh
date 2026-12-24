@@ -127,15 +127,21 @@
 #         3=仅 --status 下：检查仍在跑（非失败；稍后再查一次即可）
 #
 # flake 取证 / 单 job 重跑（#710；#694 复盘要求，**禁止手写 gh 轮询 + sleep**）:
-#   ./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]
+#   ./scripts/wait-ci.sh --evidence <pr-number> [--attempt N] [--json]
+#   ./scripts/wait-ci.sh --evidence <run-id|run-url> [--attempt N] [--json]
+#   ./scripts/wait-ci.sh --evidence pr <pr-number> [--attempt N] [--json]
+#   ./scripts/wait-ci.sh --evidence run <run-id|run-url> [--attempt N] [--json]
 #                                             # **只读快照**，输出可直接贴 issue/PR 的
 #                                             # Markdown 表：run id/url、head sha、attempt、
 #                                             # 每 job 的 name / job databaseId / conclusion /
 #                                             # 起止时间 / ran / 失败 step，以及
 #                                             # `gh run rerun <run> --job <id>` 命令模板。
-#                                             # <pr|run>：≥8 位数字或含 /runs/ 视为 run，
-#                                             # 其余按 PR；也可用 --pr/--run/--sha/--branch
-#                                             # 显式指定。默认取最新 attempt，历史 attempt
+#                                             # 目标是一个位置参数：<pr-number>（PR 号）或
+#                                             # <run-id>/<run-url>（≥8 位数字或含 /runs/
+#                                             # 视为 run，其余按 PR）；`pr <n>` /
+#                                             # `run <id|url>` 是显式别名（#1136）；也可用
+#                                             # --pr/--run/--sha/--branch 显式指定。
+#                                             # 默认取最新 attempt，历史 attempt
 #                                             # 用 --attempt N 取。
 #                                             # ran=yes 表示该 job 在本 attempt 真正执行过；
 #                                             # no = 沿用更早 attempt 的快照（GitHub 每个
@@ -190,6 +196,7 @@ RERUN_JOB=""     # --rerun-job <job-name>：重跑单个 job 并逐次记录结�
 TIMES=1          # --times N：--rerun-job 的重跑次数（默认 1）
 TIMES_SET=0      # 是否显式给了 --times（用于「--times 只能配 --rerun-job」校验）
 POSARG=""        # 位置参数：延后判定（--evidence 下 ≥8 位数字/带 /runs/ 视为 run）
+EVIDENCE_KIND="" # --evidence 的显式别名 pr|run（#1136：`--evidence pr <n>` / `run <id>`）
 JOBS=0           # --jobs：逐 job 明细（--status 单次快照 / 等待模式失败时）
 NEW_RUN=0        # --new-run：只等目标 head commit 的 run（push 竞态）
 # --no-await-merge / WAIT_CI_AWAIT_MERGE=0：CI 绿即退出，不查 PR 合并态（#633 C3 逃生口）
@@ -1285,7 +1292,7 @@ EOF
     _want_no_call "run view 900"
     _end
 
-    _begin "--evidence <pr> ignores schedule runs when resolving the PR run (#1055)"
+    _begin "--evidence <pr-number> ignores schedule runs when resolving the PR run (#1055)"
     _resp runlist 001 <<'EOF'
 900	schedule
 777	pull_request
@@ -1373,7 +1380,7 @@ EOF
     _end
 
     # 位置参数自动判别：3 位 = PR（取 head commit 的 run），11 位 = run id
-    _begin "--evidence <pr> resolves the run of the PR head commit"
+    _begin "--evidence <pr-number> resolves the run of the PR head commit"
     _resp runlist 001 <<'EOF'
 999888	pull_request
 EOF
@@ -1385,6 +1392,78 @@ EOF
     _want_rc 0
     _want_out "run 999888 attempt 1"
     _want_call "pr view 718 --json headRefOid"
+    _end
+
+    # #1136：`pr <n>` / `run <id|url>` 显式别名（旧用法文本把目标写成 pr/run 二选一占位符，
+    # 会被读成两个位置参数；旧实现下 `--evidence pr 1131` 报裸 `unexpected argument: 1131`）。
+    _begin "--evidence pr <n> alias resolves the run of the PR head commit"
+    _resp runlist 001 <<'EOF'
+999888	pull_request
+EOF
+    _resp runevidence 001 <<'EOF'
+META	completed	success	0123456789abcdef	https://github.com/o/r/actions/runs/999888	1	2026-12-08T10:00:00Z	CI	999888
+JOB	Linux (GCC Release)	147651768098	completed	success	2026-12-08T10:00:10Z	2026-12-08T10:19:41Z	1171	-	yes
+EOF
+    _wrun --evidence pr 1131
+    _want_rc 0
+    _want_out "run 999888 attempt 1"
+    _want_call "pr view 1131 --json headRefOid"
+    _end
+
+    _begin "--evidence run <id> alias passes the run id straight through"
+    _resp runevidence 001 <<'EOF'
+META	completed	success	8bc2202e19785b9fb24307b57c470d45b271e88a	https://github.com/ockham001/dztrader/actions/runs/48115473326	3	2026-12-08T17:37:28Z	CI	48115473326
+JOB	Windows (ctp-master)	147669531709	completed	success	2026-12-08T17:37:34Z	2026-12-08T17:45:43Z	489	-	yes
+EOF
+    _wrun --evidence run 48115473326
+    _want_rc 0
+    _want_out "CI evidence: run 48115473326 attempt 3"
+    _want_call "run view 48115473326 --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs"
+    _want_no_call "pr view"
+    _want_no_call "run list"
+    _end
+
+    # 既有 `--evidence <n>` 形态行为/退出码不变（对照上面的别名用例）。
+    _begin "--evidence <n> keeps resolving a numeric target as a PR"
+    _resp runlist 001 <<'EOF'
+999888	pull_request
+EOF
+    _resp runevidence 001 <<'EOF'
+META	completed	success	0123456789abcdef	https://github.com/o/r/actions/runs/999888	1	2026-12-08T10:00:00Z	CI	999888
+JOB	Linux (GCC Release)	147651768098	completed	success	2026-12-08T10:00:10Z	2026-12-08T10:19:41Z	1171	-	yes
+EOF
+    _wrun --evidence 1131
+    _want_rc 0
+    _want_out "run 999888 attempt 1"
+    _want_call "pr view 1131 --json headRefOid"
+    _end
+
+    _begin "--evidence pr with a non-numeric target gives an actionable error"
+    _wrun --evidence pr abc
+    _want_rc 2
+    _want_err "--evidence pr needs a PR number"
+    _want_no_err "unexpected argument"
+    _end
+
+    _begin "--evidence pr without a PR number gives an actionable error"
+    _wrun --evidence pr
+    _want_rc 2
+    _want_err "--evidence pr needs a PR number"
+    _want_no_err "unexpected argument"
+    _end
+
+    _begin "--evidence run with a non-run target gives an actionable error"
+    _wrun --evidence run abc
+    _want_rc 2
+    _want_err "--evidence run needs a run id or run url"
+    _want_no_err "unexpected argument"
+    _end
+
+    _begin "--evidence with an unrecognised target points at the correct forms"
+    _wrun --evidence abc
+    _want_rc 2
+    _want_err "--evidence <pr-number> or --evidence <run-id>"
+    _want_no_err "unexpected argument"
     _end
 
     _begin "--evidence without a target is a usage error"
@@ -1723,9 +1802,24 @@ while [ $# -gt 0 ]; do
         *)
             # 位置参数延后判定：--evidence 的 target 既可以是 PR 号也可以是 run id/url
             # （见下方「≥8 位数字或含 /runs/ 视为 run」），其它模式仍是 PR 号。
+            # `--evidence pr <n>` / `--evidence run <id|url>`（#1136）在第二个位置参数处
+            # 识别：POSARG 为 pr|run 且 --evidence 已置位时收作 EVIDENCE_KIND。
             if [ -z "$POSARG" ]; then
                 POSARG="$1"
                 shift
+            elif [ "$EVIDENCE" -eq 1 ] && [ -z "$EVIDENCE_KIND" ]; then
+                case "$POSARG" in
+                    pr|run)
+                        EVIDENCE_KIND="$POSARG"
+                        POSARG="$1"
+                        shift
+                        ;;
+                    *)
+                        echo "error: unexpected argument: $1" >&2
+                        usage >&2
+                        exit 2
+                        ;;
+                esac
             else
                 echo "error: unexpected argument: $1" >&2
                 usage >&2
@@ -1743,19 +1837,58 @@ if [ -n "$POSARG" ]; then
         exit 2
     fi
     if [ "$EVIDENCE" -eq 1 ]; then
-        case "$POSARG" in
-            *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
-            *[!0-9]*)
-                echo "error: --evidence needs a PR number or a run id/url (got: $POSARG)" >&2
-                exit 2
-                ;;
-            *)
-                # GitHub Actions 的 run id 是 9–11 位（本仓实测 48115473326），PR 号是
-                # 3 位数（#717）；8 位阈值留足余量。歧义时用 --pr / --run 显式指定。
-                if [ "${#POSARG}" -ge 8 ]; then MODE=run; else MODE=pr; fi
-                TARGET="$POSARG"
-                ;;
-        esac
+        if [ -n "$EVIDENCE_KIND" ]; then
+            # 显式别名（#1136）：形态合法就直接定 MODE，不套用 ≥8 位数字的歧义阈值。
+            case "$EVIDENCE_KIND" in
+                pr)
+                    case "$POSARG" in
+                        ''|*[!0-9]*)
+                            echo "error: --evidence pr needs a PR number (got: $POSARG)" >&2
+                            echo "hint: pass a numeric PR number, e.g. --evidence pr 1131 (or --evidence 1131)" >&2
+                            exit 2
+                            ;;
+                    esac
+                    MODE=pr
+                    TARGET="$POSARG"
+                    ;;
+                run)
+                    case "$POSARG" in
+                        *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
+                        ''|*[!0-9]*)
+                            echo "error: --evidence run needs a run id or run url (got: $POSARG)" >&2
+                            echo "hint: pass a numeric run id or a run URL, e.g. --evidence run 48115473326" >&2
+                            exit 2
+                            ;;
+                        *) MODE=run; TARGET="$POSARG" ;;
+                    esac
+                    ;;
+            esac
+        else
+            case "$POSARG" in
+                pr)
+                    echo "error: --evidence pr needs a PR number" >&2
+                    echo "hint: pass a numeric PR number, e.g. --evidence pr 1131 (or --evidence 1131)" >&2
+                    exit 2
+                    ;;
+                run)
+                    echo "error: --evidence run needs a run id or run url" >&2
+                    echo "hint: pass a numeric run id or a run URL, e.g. --evidence run 48115473326" >&2
+                    exit 2
+                    ;;
+                *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
+                *[!0-9]*)
+                    echo "error: --evidence needs a PR number or a run id/url (got: $POSARG)" >&2
+                    echo "hint: use --evidence <pr-number> or --evidence <run-id> (a run URL is also accepted), e.g. --evidence 1131 or --evidence 48115473326" >&2
+                    exit 2
+                    ;;
+                *)
+                    # GitHub Actions 的 run id 是 9–11 位（本仓实测 48115473326），PR 号是
+                    # 3 位数（#717）；8 位阈值留足余量。歧义时用 --pr / --run 显式指定。
+                    if [ "${#POSARG}" -ge 8 ]; then MODE=run; else MODE=pr; fi
+                    TARGET="$POSARG"
+                    ;;
+            esac
+        fi
     else
         MODE=pr
         TARGET="$POSARG"
