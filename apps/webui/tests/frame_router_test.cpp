@@ -7,6 +7,8 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/core_data_type.h>
 #include <gtest/gtest.h>
+#include <string>
+#include <vector>
 
 namespace dztrader::webui {
 namespace {
@@ -155,6 +157,35 @@ TEST(FrameRouterTest, HandlerExceptionIsolated) {
     EXPECT_EQ(posted_exceptions, 0);       // 投递的 callable 本身不抛
     EXPECT_NO_THROW(router.dispatch(v2));  // 后续帧不受影响
     EXPECT_EQ(md_calls, 1);                // 后续帧确实被派发
+}
+
+TEST(FrameRouterTest, ObserversRunAfterHandlerWithoutReplacingIt) {
+    auto router = make_router();
+    std::vector<std::string> events;
+    router.register_json<nlohmann::json>(DZ_FRAME_RTN_MD_STATUS, true,
+                                         [&](const std::string& source, const nlohmann::json&) {
+                                             events.push_back("handler:" + source);
+                                         });
+    router.add_observer([&](DzFrameType type) {
+        events.push_back(type == DZ_FRAME_RTN_MD_STATUS ? "observer:md" : "observer:other");
+    });
+    router.add_observer([&](DzFrameType) { events.push_back("observer:second"); });
+
+    auto [view, reader] =
+        write_and_read(DZ_FRAME_RTN_MD_STATUS, "dzmd_ctp", nlohmann::json::object());
+    (void)reader;
+    router.dispatch(view);
+    // 既有单 handler 仍执行（未被观察者替换），观察者按注册顺序在 handler 之后收到帧类型
+    EXPECT_EQ(events,
+              (std::vector<std::string>{"handler:dzmd_ctp", "observer:md", "observer:second"}));
+
+    // 未注册 handler 的帧同样通知观察者（观察者只读帧类型，不依赖 handler 存在）
+    events.clear();
+    auto [unregistered_view, unregistered_reader] =
+        write_and_read(DZ_FRAME_RTN_MD_CONFIG, "dzmd_ctp", nlohmann::json::object());
+    (void)unregistered_reader;
+    router.dispatch(unregistered_view);
+    EXPECT_EQ(events, (std::vector<std::string>{"observer:other", "observer:second"}));
 }
 
 }  // namespace

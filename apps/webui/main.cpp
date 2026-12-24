@@ -31,6 +31,7 @@
 #include "strategy_console_domain_service.h"
 #include "strategy_domain_service.h"
 #include "logical_position_service.h"
+#include "system_alerts_service.h"
 #include "process_controller.h"
 #include "process_mirror.h"
 #include "process_runner.h"
@@ -74,6 +75,7 @@
 
 #include <dztrader/sysmonstore/records.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -534,6 +536,32 @@ int main(int argc, char* argv[]) {
             }
         },
         logical_position_retry_scheduler);
+    // 后台评估服务（#1125，契约 webui-ws §2.6 / ADR 0091）：维护 `dztraderd.system_alerts`
+    // 镜像域并广播同名 WS 全量消息（instance_id 为空）；5s 滑动去抖 + 30s 周期兜底 +
+    // 启动首评；登录窗口检查与检查级别跃迁通知（source=dzweb，popup=false，经既有
+    // NotifyDomainService 管线，与第三方导入通知同款直调）。生产定时器复用
+    // io_timeout_scheduler 并包 router.poster() 投回 IO 线程（与逻辑持仓重试链同款），
+    // 保证服务状态只在 IO 线程访问；在线账户集合取 TdDomainService 的 Ready 集合。
+    const auto system_alerts_timer = [io_timeout_scheduler, poster = router.poster()](
+                                         int delay_ms, std::function<void()> on_fire) {
+        io_timeout_scheduler(delay_ms, [poster, on_fire = std::move(on_fire)]() mutable {
+            poster(std::move(on_fire));
+        });
+    };
+    dztrader::webui::SystemAlertsOptions system_alerts_options;
+    system_alerts_options.clock = []() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+    system_alerts_options.timer = system_alerts_timer;
+    system_alerts_options.notify = [notify_domain](const nlohmann::json& payload) {
+        notify_domain->on_notify_ui(payload);
+    };
+    system_alerts_options.online_accounts = [td_domain]() { return td_domain->online_accounts(); };
+    auto system_alerts_service = std::make_shared<dztrader::webui::SystemAlertsService>(
+        *mirror_store, *process_mirror, *td_account_registry, *logical_position_service, *ws_ctrl,
+        std::move(system_alerts_options));
     // 精度派生要查行情库的 instruments.price_tick（契约 rest §2.9.6；库不可用时走价格
     // 小数位兜底）。WS 转发事件不在每请求路径上，单独走一次行情库只读查询（带负缓存）。
     td_domain->set_market_db_path_provider(market_db_path_cb);
@@ -839,6 +867,9 @@ int main(int argc, char* argv[]) {
     // 策略逻辑持仓（#1124，契约 strategy）：SET_LOGICAL_POSITION basic 帧直收 +
     // RTN_LOGICAL_POSITIONS 全量同步屏障（无 instance_id）。
     dztrader::webui::register_logical_position_routes(router, logical_position_service);
+    // 后台评估触发源（#1125，契约 webui-ws §2.6）：FrameRouter 只读观察者（不覆盖既有
+    // 单 handler 帧路由）；命中触发帧后经 poster 投 IO 线程重置 5s 滑动去抖。
+    dztrader::webui::register_system_alerts_triggers(router, system_alerts_service);
 
     // 启动事件通道监听线程（替代原 50ms 轮询的 event channel 部分）
     // EventMonitor 由 main 持有并直调（Task 8 去掉 WsController 委托链），构造见帧路由注册处
@@ -865,6 +896,10 @@ int main(int argc, char* argv[]) {
         SPDLOG_WARN("shm writer not ready, skip initial query");
         // API-only 模式（无事件通道）：逻辑持仓保持未就绪，不安排无查询可发的重试链。
     }
+    // 后台评估调度（#1125）：启动后尽快完成首轮评估（0ms 定时器）+ 30s 周期兜底；
+    // 首评经主循环/IO 循环异步执行，不阻塞启动，也不依赖事件通道是否可用（无数据时
+    // 检查按 unknown 输出，不伪装正常）。
+    system_alerts_service->start();
 
     // 静态文件服务 + SPA fallback
     namespace fs = std::filesystem;

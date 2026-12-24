@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace dztrader::webui {
 
@@ -15,6 +16,8 @@ class FrameRouter {
 public:
     using Poster = std::function<void(std::function<void()>)>;
     using RawHandler = std::function<void(const shm::FrameView&)>;
+    /// 只读帧观察者：每帧分发后收到帧类型（不接收 FrameView，避免跨线程悬垂）。
+    using Observer = std::function<void(DzFrameType)>;
 
     explicit FrameRouter(Poster poster = default_poster())
         : poster_(std::move(poster)) {}
@@ -58,6 +61,11 @@ public:
 
     void register_raw(DzFrameType type, RawHandler h) { handlers_[type] = std::move(h); }
 
+    /// 追加只读帧观察者（不替换/不覆盖既有每帧唯一 handler）：handler 分发后按注册顺序
+    /// 收到帧类型（监听线程）。仅追加只读触发信号（如 system_alerts 评估触发），需要异步
+    /// 状态访问时自行经 `poster()` 投递到 IO 线程。须在事件监听启动前完成注册。
+    void add_observer(Observer observer) { observers_.push_back(std::move(observer)); }
+
     /// 暴露 Poster（register_raw handler 内部投递到 IO 线程用）。
     /// register_json 内部 decode 后经同一 poster 投递；register_raw handler 在监听线程
     /// 同步执行，解析并拷贝字段后也应经此 poster 投递到 IO 线程，与 REST/WS 同线程串行。
@@ -67,9 +75,12 @@ public:
         auto it = handlers_.find(view.type());
         if (it == handlers_.end()) {
             SPDLOG_DEBUG("unregistered frame type={}", static_cast<int>(view.type()));
-            return;
+        } else {
+            it->second(view);
         }
-        it->second(view);
+        for (const auto& observer : observers_) {
+            observer(view.type());
+        }
     }
 
     // ===== 线程语义（关键约定）=====
@@ -100,6 +111,7 @@ private:
     }
 
     std::unordered_map<DzFrameType, std::function<void(const shm::FrameView&)>> handlers_;
+    std::vector<Observer> observers_;
     Poster poster_;
 };
 
