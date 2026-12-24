@@ -26,7 +26,8 @@ refresh_subscribers / 预加载 writer 半边等 MultiWriter 操作的串行性�
 | `shm::MultiWriter`（dzevent, 名 "dzweb"） | IO 线程② | ShmWriter 写控制帧、领域服务 RTN、refresh_subscribers、预加载 writer 半边 |
 | MirrorStore / ProcessMirror / sessions_ | IO 线程② | 单写者 store |
 | `SystemAlertsService` 状态 | IO 线程② | 定时器与触发经 `router.poster()` 回投②，单线程串行访问；每次评估在②同步只读交易库（独立 `TdReadConnection`，200ms busy_timeout），不写库、不建持仓镜像 |
-| `position_matching` / `position_matching_source` / `td_dashboard_account_scope` | IO 线程②（评估内同步调用） | 纯口径无状态、无锁、无日志；数据源每次调用独立只读连接；范围 helper 只读注册表/在线集合 |
+| `position_matching` / `position_matching_source` | IO 线程②（评估内同步调用） | 纯口径无状态、无锁、无日志；数据源每次调用独立只读连接 |
+| `td_dashboard_account_scope` | REST 请求线程（`TdCtrl::dashboard_account_scope`）/ IO 线程②（评估内） | 只读注册表/在线集合，无状态、无锁 |
 | `FrameRouter` observers_ | 监听线程①（main 启动前注册、之后只读） | 既有 handler 分发后回调帧类型；只投递 touch 到②，不在①改服务状态 |
 
 ## 事件通道数据流

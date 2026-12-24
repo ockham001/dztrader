@@ -124,6 +124,15 @@ TEST(PositionMatchingTest, DashboardAccountScopeUsesRegistryWhenAvailableElseOnl
               (std::vector<std::string>{"acc_a", "acc_b"}));
 }
 
+TEST(PositionMatchingTest, SourceOpenFailureReasonTextCoversCodes) {
+    EXPECT_EQ(position_source_open_failure_text(kTdReasonNotFound), "交易库不存在");
+    EXPECT_EQ(position_source_open_failure_text(kTdReasonSchemaMismatch), "交易库 schema 版本不符");
+    EXPECT_EQ(position_source_open_failure_text(kTdReasonOpenFailed), "交易库打开失败");
+    EXPECT_EQ(position_source_open_failure_text(kTdReasonBusy), "交易库繁忙");
+    EXPECT_EQ(position_source_open_failure_text(kTdReasonQueryFailed), "交易库查询失败");
+    EXPECT_EQ(position_source_open_failure_text("unexpected_reason"), "交易库打开失败");
+}
+
 TEST(PositionMatchingTest, NetFormulaIncludesLongShortAndNetRows) {
     const std::vector<ActualPositionRow> rows = {
         make_row("acc_a", "rb2601", "1", 2),

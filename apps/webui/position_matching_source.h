@@ -19,6 +19,7 @@
 
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "position_matching.h"
@@ -27,6 +28,10 @@ namespace dztrader::webui {
 
 /// 交易库路径未配置（provider 为空或返回空串）时的内部原因码。
 inline constexpr const char* kPositionSourceReasonPathNotConfigured = "path_not_configured";
+
+/// 交易库只读打开失败原因码（`kTdReason*`）→ 中文可读原因（「交易库不可读」的具体原因）；
+/// 未知原因码兜底「交易库打开失败」。
+[[nodiscard]] std::string position_source_open_failure_text(std::string_view reason);
 
 /// 只读快照结果。
 struct PositionSourceResult {

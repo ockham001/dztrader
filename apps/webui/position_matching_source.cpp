@@ -22,12 +22,9 @@ PositionSourceResult failure(std::string code, std::string text) {
     return result;
 }
 
-/// `TdReadConnection` 的失败原因码 → 中文可读原因（「交易库不可读」的具体原因）。
-std::string open_failure_text(const char* reason) {
-    if (reason == nullptr) {
-        return "交易库打开失败";
-    }
-    const std::string_view code(reason);
+}  // namespace
+
+std::string position_source_open_failure_text(std::string_view code) {
     if (code == kTdReasonNotFound) {
         return "交易库不存在";
     }
@@ -46,8 +43,6 @@ std::string open_failure_text(const char* reason) {
     return "交易库打开失败";
 }
 
-}  // namespace
-
 PositionSourceResult read_position_snapshot(const std::string& trade_db_path,
                                             const std::vector<std::string>& scope_accounts) {
     if (trade_db_path.empty()) {
@@ -55,9 +50,9 @@ PositionSourceResult read_position_snapshot(const std::string& trade_db_path,
     }
     TdReadConnection conn = TdReadConnection::open(trade_db_path, kTdReadBusyTimeoutMs);
     if (!conn.connected()) {
+        // TdReadConnection::open 的每条失败路径都带非空原因码（td_read_db.cpp open_with）。
         const char* reason = conn.reason();
-        const char* code = reason != nullptr ? reason : kTdReasonOpenFailed;
-        return failure(code, open_failure_text(reason));
+        return failure(reason, position_source_open_failure_text(reason));
     }
 
     PositionSourceResult result;
