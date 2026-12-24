@@ -45,6 +45,7 @@ add_library(dzweb_obj OBJECT
     log_controller.cpp
     process_controller.cpp
     process_mirror.cpp
+    logical_position_service.cpp
     notify_controller.cpp
     settings_controller.cpp
     td_list_query.cpp

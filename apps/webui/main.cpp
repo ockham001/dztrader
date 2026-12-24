@@ -30,6 +30,7 @@
 #include "strategy_controller.h"
 #include "strategy_console_domain_service.h"
 #include "strategy_domain_service.h"
+#include "logical_position_service.h"
 #include "process_controller.h"
 #include "process_mirror.h"
 #include "process_runner.h"
@@ -512,6 +513,27 @@ int main(int argc, char* argv[]) {
     };
     td_domain->batch_cancel_service().set_timeout_scheduler(io_timeout_scheduler);
     td_domain->set_bank_balance_timeout_scheduler(io_timeout_scheduler);
+    // 策略逻辑持仓本地镜像 + 启动全量同步屏障（#1124，契约 strategy）：生产重试复用
+    // 既有 QUERY_FULL_SNAPSHOT；启动首查仍由下方启动序列 write_query_all() 发出，
+    // 监听线程就绪后发送（本服务只在等待全量帧超时后按 5 秒重试）。
+    // 重试调度：begin_sync() 在 drogon::app().run() 之前首次安排定时器，getIOLoop(0)
+    // 尚未创建时 io_timeout_scheduler 会兜底到主循环；到点后统一经 router.poster()
+    // 投递回 IO 线程再执行，保证服务的同步态/镜像只在 IO 线程访问（与帧 handler 同线程）。
+    const auto logical_position_retry_scheduler = [io_timeout_scheduler, poster = router.poster()](
+                                                      int delay_ms,
+                                                      std::function<void()> on_retry) {
+        io_timeout_scheduler(delay_ms, [poster, on_retry = std::move(on_retry)]() mutable {
+            poster(std::move(on_retry));
+        });
+    };
+    auto logical_position_service = std::make_shared<dztrader::webui::LogicalPositionService>(
+        *process_mirror,
+        [shm_writer]() {
+            if (shm_writer) {
+                shm_writer->write_query_all();
+            }
+        },
+        logical_position_retry_scheduler);
     // 精度派生要查行情库的 instruments.price_tick（契约 rest §2.9.6；库不可用时走价格
     // 小数位兜底）。WS 转发事件不在每请求路径上，单独走一次行情库只读查询（带负缓存）。
     td_domain->set_market_db_path_provider(market_db_path_cb);
@@ -676,9 +698,11 @@ int main(int argc, char* argv[]) {
                         });
     router.register_json<nlohmann::json>(
         DZ_FRAME_RTN_PROCESS_STATUS, false,
-        [process_domain, td_account_mirror_cleanup, ws_ctrl](const std::string&,
-                                                             const nlohmann::json& p) {
+        [process_domain, td_account_mirror_cleanup, ws_ctrl, logical_position_service](
+            const std::string&, const nlohmann::json& p) {
             process_domain->on_rtn_process_status(p);
+            // 策略逻辑持仓：非 Running 状态清除该策略全部条目（#1124，契约 strategy）
+            logical_position_service->on_process_status(p);
             // 账户级镜像清理（ADR 0056 决策 8 / 契约 general §9）：`td_status` 与账户级
             // `progress` 的 key 是账户 ID、不含进程名，ProcessMirror 的按进程名清理路径
             // 覆盖不到；交易网关停止/崩溃时按注册表反查清除。确有条目被清时广播
@@ -690,9 +714,11 @@ int main(int argc, char* argv[]) {
         });
     router.register_json<nlohmann::json>(
         DZ_FRAME_RTN_PROCESS_CONFIG, false,
-        [process_domain, td_account_registry, td_account_mirror_cleanup, ws_ctrl](
-            const std::string&, const nlohmann::json& p) {
+        [process_domain, td_account_registry, td_account_mirror_cleanup, ws_ctrl,
+         logical_position_service](const std::string&, const nlohmann::json& p) {
             process_domain->on_rtn_process_config(p);
+            // 策略逻辑持仓：配置条目消失的同步/实时清理（自行维护上一份策略集）
+            logical_position_service->on_process_config(p);
             // 策略被移除/条目非策略：向订阅该策略的连接推 strategy_output_unsubscribed
             // {reason:"strategy_removed"} 并清除订阅（契约 webui-ws §2.3/§3）
             ws_ctrl->on_rtn_process_config(p);
@@ -810,6 +836,9 @@ int main(int argc, char* argv[]) {
                                 ws_ctrl->forward_strategy_output(frame.strategy_id, frame.content);
                             });
                         });
+    // 策略逻辑持仓（#1124，契约 strategy）：SET_LOGICAL_POSITION basic 帧直收 +
+    // RTN_LOGICAL_POSITIONS 全量同步屏障（无 instance_id）。
+    dztrader::webui::register_logical_position_routes(router, logical_position_service);
 
     // 启动事件通道监听线程（替代原 50ms 轮询的 event channel 部分）
     // EventMonitor 由 main 持有并直调（Task 8 去掉 WsController 委托链），构造见帧路由注册处
@@ -832,6 +861,9 @@ int main(int argc, char* argv[]) {
     } else {
         SPDLOG_WARN("shm writer not ready, skip initial query");
     }
+    // 启动全量同步屏障（#1124，契约 strategy）：进入同步态并安排 5 秒重试查询；
+    // 首查已由上方启动序列 write_query_all() 发出（API-only 模式同样保持未就绪）。
+    logical_position_service->begin_sync();
 
     // 静态文件服务 + SPA fallback
     namespace fs = std::filesystem;
