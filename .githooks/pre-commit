@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pre-commit — 提交前的快速机械检查（由 setup 安装：git config core.hooksPath .githooks）。
 #
-# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5–6.5s，见下方 #988 / #1147 段）：
+# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5–7s，见下方 #988 / #1147 / #1154 段）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
 #   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
 #     （只判 staged 的 TU；找不到编译数据库时打印一次提示后跳过，不阻断——全新 clone
@@ -16,6 +16,9 @@
 #   - staged 或 deleted 的 apps/、libs/ 下 C/C++ 文件（.h/.hpp/.c/.cc/.cpp）或
 #     docs/unit-test-standard.md：scripts/check_shared_test_headers.py（工作区全仓扫描；
 #     R4/R6 违规阻断并给修复路径，见下方 #1147 段）
+#   - staged/deleted 路径不在 third_party/ 或检查器自身（即任何会影响 tracked 文本的
+#     路径）：scripts/check_glossary_avoid_terms.py（工作区全仓扫描；ENFORCED /
+#     CODE_PATH_ENFORCED 词表命中阻断并给修复路径，见下方 #1154 段）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
 # COMMIT_EDITMSG，此处读不到本次标题（#265 实测踩坑）。
@@ -68,6 +71,26 @@
 # `python3 scripts/check_shared_test_headers.py` 0.44s；旧 hook 6.09s → 新 hook 6.50s
 # （增量 0.41s），仍 <10 秒。
 #
+# GLOSSARY avoided terms 为什么在这里（#1154）：#1129 的实现提交 `2c0a30e9` /
+# `96ad9f99` 在 apps/ctp/tests/md_api_assembly_fixture.h 注释写入 GLOSSARY `_避免_`
+# 词（应为「假 CTP 库」），两次提交均通过旧 pre-commit；直到首轮 `./scripts/gate.sh
+# closing` 跑到 preflight `[4] GLOSSARY avoided terms` 才红，build+test 已白付 288s。
+# 检查器只扫 tracked 文本文件（`git ls-files`，单跑 0.34s），与 log format / docs links
+# 同属工作区全仓扫描类；按 #711/#988/#1147 先例接入：staged/deleted 路径除
+# third_party/（`EXCLUDED_PREFIXES`）与检查器自身（`CHECKER_REL_PATH`）外都可能影响
+# tracked 文本，故这些路径即触发。与 docs links / shared test headers 同口径：**不带
+# 参数**、原脚本原样全跑、ENFORCED / CODE_PATH_ENFORCED 词表与 preflight 原样复用不改。
+# 脚本报红（rc != 0）时原样转发命中行（`file:line: term -> 建议词`）并阻断，给修复路径：
+# 按建议词改术语、运行 `python3 scripts/check_glossary_avoid_terms.py` 复核、并用
+# `./scripts/gate.sh preflight --only "GLOSSARY avoided terms"` 复核。半暂存边界沿用
+# #711 口径（hook 是护栏、preflight 兜底）；python 或检查器脚本缺失时告警后放行。
+# 实测（2026-12-24，Linux 7.0.0-48-generic x86_64 / 8 核，Python 3.14.4、clang-format
+# 21.1.8、git 2.53.0，各 3 次取中位，同机；临时 worktree 暂存
+# apps/ctp/tests/probe1154_timing.cpp 的纯 C/C++ 提交，含 clang-format + log format +
+# docs links + shared test headers，无 compile_commands 故 include hygiene SKIP）：
+# `python3 scripts/check_glossary_avoid_terms.py` 0.34s；旧 hook 6.51s → 新 hook 6.83s
+# （增量 0.32s），仍 <10 秒。
+#
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
 
 set -uo pipefail
@@ -109,11 +132,24 @@ is_docs_scan_path() {
     return 1
 }
 
+# GLOSSARY 避免词检查的触发面（#1154）：检查器扫 `git ls-files` 的全部 tracked 文本，
+# 除 third_party/ 与检查器自身外，任何 staged/deleted 路径都可能改变扫描结果。排除集
+# 的唯一真相源是 scripts/check_glossary_avoid_terms.py 的 EXCLUDED_PREFIXES /
+# CHECKER_REL_PATH；scripts/tests/test_check_glossary_avoid_terms_hook.py 从检查器现取
+# 两项断言其不触发，其余路径断言触发。
+is_glossary_scan_path() {
+    case "$1" in
+        third_party/*|scripts/check_glossary_avoid_terms.py) return 1 ;;
+    esac
+    return 0
+}
+
 cpp=()
 tu=()
 need_log=0
 need_docs=0
 need_headers=0
+need_glossary=0
 for f in "${staged[@]}"; do
     case "$f" in
         apps/*|libs/*)
@@ -140,6 +176,7 @@ for f in "${staged[@]}"; do
     case "$f" in
         docs/unit-test-standard.md) need_headers=1 ;;
     esac
+    if is_glossary_scan_path "$f"; then need_glossary=1; fi
 done
 
 # 删除整份代码文件会一并删掉它贡献的符号（#988）：staged 删除的代码路径也触发 docs
@@ -156,6 +193,7 @@ for f in "${deleted[@]}"; do
             ;;
         docs/unit-test-standard.md) need_headers=1 ;;
     esac
+    if is_glossary_scan_path "$f"; then need_glossary=1; fi
 done
 
 PY=""
@@ -265,6 +303,23 @@ if [ "$need_headers" = 1 ]; then
         fi
     else
         detail "warning: python or scripts/check_shared_test_headers.py missing; skipping shared test headers check"
+    fi
+fi
+
+# GLOSSARY 避免词（#1154）：同 docs links / shared test headers 口径——原脚本原样全跑、
+# 不带参数、判据不改。通过时不刷屏；报红时原样转发检查器输出（`file:line: term -> 建议词`）
+# 并给修复路径。
+if [ "$need_glossary" = 1 ]; then
+    if [ -n "$PY" ] && [ -f scripts/check_glossary_avoid_terms.py ]; then
+        glossary_out="$("$PY" scripts/check_glossary_avoid_terms.py 2>&1)"
+        glossary_rc=$?
+        if [ "$glossary_rc" -ne 0 ]; then
+            printf '%s\n' "$glossary_out" >&2
+            detail "GLOSSARY avoided terms violation (fix: replace each hit with the suggested GLOSSARY.md term shown above; check: python3 scripts/check_glossary_avoid_terms.py; verify: ./scripts/gate.sh preflight --only \"GLOSSARY avoided terms\")"
+            fail=1
+        fi
+    else
+        detail "warning: python or scripts/check_glossary_avoid_terms.py missing; skipping GLOSSARY avoided terms check"
     fi
 fi
 
