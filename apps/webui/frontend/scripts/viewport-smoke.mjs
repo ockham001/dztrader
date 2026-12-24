@@ -24,6 +24,10 @@
 // `@media (pointer: coarse)` 在真实扫描中生效；桌面/平板不启用触摸模拟（`pointer: coarse`
 // 为 false）。`--touch auto|on|off` 可覆盖（默认 auto）。
 //
+// 退出清理：正常结束（finally）、fail()、未捕获异常与 SIGINT/SIGTERM/SIGHUP 信号终止都会
+// 关闭 Chrome 并删除临时目录树 os.tmpdir()/dz-viewport-smoke-<pid>（含 profile/jwt_token）；
+// `--keep-open` 正常结束有意跳过清理，会保留该目录供调试，用完手工删。
+//
 // 断言（每个 主题 × 视口 × 路由 组合）：
 //   1. 无横向溢出：documentElement.scrollWidth ≤ clientWidth（允许 1px 亚像素误差）
 //   2. 无「文字色 == 有效底色」的元素：正文自身色与合成后的背景色对比度 ≥ --min-ratio
@@ -80,13 +84,15 @@ const HELP = `五档视口冒烟（#348 检查 3）——零依赖 CDP 客户端
   --settle <ms>        每次导航后等待渲染稳定，默认 1200
   --min-ratio <n>      正文/底色对比度下限，默认 1.15（低于它视为「看不见」）
   --max-findings <n>   每页最多列出多少条 finding，默认 8
-  --keep-open          跑完不关浏览器（配合 --cdp 调试用）
+  --keep-open          跑完不关浏览器（配合 --cdp 调试用）；会保留
+                       os.tmpdir()/dz-viewport-smoke-<pid>（含 profile），用完手工删
   --json [path]        结果另存为 JSON（不写路径则打印到 stdout）
   --verbose            打印每个组合的通过情况（默认只打印失败）
   -h, --help           显示本帮助
 
 退出码
   0 = 全部通过    1 = 有 finding    2 = 环境/参数错误（浏览器或栈不可用）
+  130/143/129 = 收到 SIGINT/SIGTERM/SIGHUP（已清理 Chrome 与临时目录后退出）
 
 前置条件
   - Node ≥ 22（需要内置 WebSocket）；无第三方依赖
@@ -164,27 +170,54 @@ function parseArgs(argv) {
 /**
  * 已启动的 Chrome 句柄。`fail()` 会直接 process.exit(2)，绕过 main 的 finally ——
  * 而 profile 目录里存着本次写入的 jwt_token（localStorage），临时目录树（profile / HOME /
- * TMPDIR）也必须回收。所以把「回收」做成模块级的一次性动作，由 fail() / finally / 退出
- * 路径共同调用。
+ * TMPDIR）也必须回收。所以把「回收」做成模块级的一次性动作，由 fail() / finally /
+ * 退出路径与信号处理器共同调用。
  */
 const chromeState = { proc: null, tempRoot: null, cleaned: false }
 
-/** 关闭 Chrome 并递归删除它的临时目录树（profile + HOME + TMPDIR；幂等） */
+/**
+ * 关闭 Chrome 并递归删除它的临时目录树（profile + HOME + TMPDIR；幂等）。
+ * POSIX 下 Chrome 以独立进程组启动（detached），这里整组 SIGKILL：只杀主进程时，
+ * zygote / renderer / crashpad 子进程会在 rmSync 之后继续回写 profile（#1134 handoff
+ * 观察到的偶发残留 / #1155 实测 rm 后目录被重建）；整组杀掉后仍做短暂同步重试，
+ * 连续多轮确认目录不存在才返回（Atomics.wait 不占 CPU，最多约 1s）。
+ */
+function killChromeTree() {
+  const proc = chromeState.proc
+  if (!proc) return
+  if (process.platform !== 'win32' && proc.pid && proc.exitCode === null && proc.signalCode === null) {
+    try {
+      process.kill(-proc.pid, 'SIGKILL')
+      return
+    } catch {
+      /* 进程组已不存在（或未以进程组启动）：回退单进程 kill */
+    }
+  }
+  try {
+    proc.kill('SIGKILL')
+  } catch {
+    /* 已退出 */
+  }
+}
+
 function cleanupChrome() {
   if (chromeState.cleaned) return
   chromeState.cleaned = true
-  if (chromeState.proc) {
-    try {
-      chromeState.proc.kill('SIGKILL')
-    } catch {
-      /* 已退出 */
-    }
-  }
+  killChromeTree()
   if (chromeState.tempRoot) {
-    try {
-      rmSync(chromeState.tempRoot, { recursive: true, force: true })
-    } catch {
-      /* 删不掉也不该让脚本崩：调用方可能正要报错退出 */
+    let cleanRounds = 0
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        rmSync(chromeState.tempRoot, { recursive: true, force: true })
+      } catch {
+        /* 删不掉也不该让脚本崩：调用方可能正要报错退出 */
+      }
+      if (existsSync(chromeState.tempRoot)) {
+        cleanRounds = 0
+      } else if (++cleanRounds >= 4) {
+        return
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
     }
   }
 }
@@ -194,6 +227,31 @@ function fail(message) {
   process.stderr.write(`viewport-smoke: ${message}\n`)
   process.exit(2)
 }
+
+/** 终止信号 → 128+signum 退出码（POSIX shell 惯例；非零，绝不吞掉既有错误） */
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }
+
+/**
+ * 注册终止信号清理（#1155）：Ctrl-C / job_kill / 宿主超时等以信号终止时不会走到
+ * finally / main().catch，含 jwt_token 的临时目录树会留在 os.tmpdir()。
+ * 处理器同步调用幂等 cleanupChrome() 后以 128+signum 非零退出；平台不支持该信号时跳过注册。
+ * `--keep-open` 的正常结束路径仍是 finally 里有意的「不清理」，其残留见 --help 与 A10。
+ */
+function installSignalCleanup() {
+  for (const [signal, exitCode] of Object.entries(SIGNAL_EXIT_CODES)) {
+    try {
+      process.on(signal, () => {
+        cleanupChrome()
+        process.stderr.write(`viewport-smoke: 收到 ${signal}，已关闭 Chrome 并清理临时目录（退出码 ${exitCode}）\n`)
+        process.exit(exitCode)
+      })
+    } catch {
+      /* 平台不支持该信号（如部分 Windows 环境）：不影响其它信号与既有清理路径 */
+    }
+  }
+}
+
+installSignalCleanup()
 
 // ---------------------------------------------------------------------------
 // 常量：视口与路由
@@ -476,7 +534,10 @@ async function launchChrome(chromePath, port) {
         // 其余环境原样继承（PATH 等）；Windows 侧另由显式 --user-data-dir 与崩溃报告开关兜底。
         stdio: ['ignore', 'ignore', 'pipe'],
         env: { ...process.env, HOME: homeDir, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir },
-        detached: false,
+        // POSIX：独立进程组，cleanupChrome 用 -pid 整组 SIGKILL（含 zygote/renderer/crashpad）；
+        // 否则子进程会在主进程死后继续回写临时 profile（见 cleanupChrome 注释）。
+        // Windows 无进程组 kill 语义：保持 detached:false，由 proc.kill 终止主进程。
+        detached: process.platform !== 'win32',
       },
     )
   } catch (err) {
