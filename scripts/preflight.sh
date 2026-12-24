@@ -60,7 +60,8 @@
 #   - 与 `--c-only` 组合时取**交集**：`--c-only` 始终表示「不跑前端阶段」，即使 --only
 #     显式命中前端那一步；交集为空（一步都不跑）→ exit 2，不给 0 步的假绿。
 #
-# 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺工具/缺 node_modules）/ 步骤选择无效
+# 退出码: 0=全绿, 1=有检查失败（失败行/日志保留子工具原始 rc，如 FAILED (rc=123, 8s)）,
+#         2=环境不满足（缺工具/缺 node_modules）/ 步骤选择无效
 #
 # 环境变量:
 #   PYTHON          python 解释器（默认自动找 python3，再回退 python）
@@ -258,8 +259,11 @@ run_step() {
     if [ "$rc" -eq 0 ]; then
         printf '    ok (%ss)\n' "$(( $(date +%s) - t0 ))"
     else
-        printf '    FAILED (%ss)\n' "$(( $(date +%s) - t0 ))" >&2
-        exit "$rc"
+        # #1143：对外退出码按头部 0/1/2 契约归一为 1（旧实现原样 `exit "$rc"` 会把
+        # clang-format 经 xargs 的 123 透传出去）；子工具原始 rc 保留在失败行里，排障
+        # 仍能看出是哪类失败，且不把非零吞成 0。
+        printf '    FAILED (rc=%s, %ss)\n' "$rc" "$(( $(date +%s) - t0 ))" >&2
+        exit 1
     fi
 }
 
