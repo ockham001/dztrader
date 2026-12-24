@@ -280,6 +280,9 @@
    （`.dashboard-panel .ds-table td` (0,2,1)、单元格修饰类 (0,3,1)），且本段在其后加载。 */
 .dashboard-panel .ds-table td.diff-pos { color: var(--color-rise); }
 .dashboard-panel .ds-table td.diff-neg { color: var(--color-fall); }
+/* #1128：Unknown 方向 / 差值不可判定的警示格（策略净仓 − 账户净仓不可算，不折算 0），
+   与涨跌色同特异性（0,3,1），非 0 差值用涨跌色、0 无标记。 */
+.dashboard-panel .ds-table td.position-diff-warning { color: var(--status-warning-default); }
 
 /* 方向语义色（红买绿卖）：仪表盘表格单元格与交易数据页委托/成交/持仓行共用同一对类（#792）。
    面板内单元格有更高特异性的基础色规则，故同一取值需要两档选择器；色值只此一处。 */
@@ -563,6 +566,14 @@
 
 /* 详情列（默认隐藏，勾选后展开）：明细数字列，宽度不参与冻结列计算 */
 .position-detail-col { color: var(--text-secondary); }
+/* #1128：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示），用 token 着色、不裸写色值 */
+.position-diff-warning-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-right: var(--spacer-2);
+  color: var(--status-warning-default);
+  vertical-align: middle;
+}
 
 /* ═══ 内联样式归位（#346）═══
    下列类逐条对应 DashboardView.vue 模板里被拆掉的静态内联对象；**只搬运不改值**，
@@ -604,7 +615,7 @@
   font-weight: var(--font-weight-strong);
   color: var(--text-default);
 }
-/* 面板标题旁的常驻附注（#1007：持仓面板「当前无策略归属数据」等可见说明） */
+/* 面板标题旁的常驻附注（#1007：面板标题可见说明；持仓面板的策略评估状态见 #1128） */
 .dashboard-panel__note {
   color: var(--text-tertiary);
   font-size: var(--body-xs-font-size);

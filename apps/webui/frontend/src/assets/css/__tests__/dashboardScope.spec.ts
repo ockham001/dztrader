@@ -397,6 +397,46 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
   })
 })
 
+// #1128：持仓表策略净仓 / 持仓差值真数据与策略单边合成行（父 spec #1117；契约 webui-ws
+// §2.6 / §5 第 25 条）。jsdom 无布局引擎，规则形态只能对 dashboard.css 做选择器 / 声明断言；
+// 模板 class 与交互行为在 DashboardView.spec.ts 覆盖。
+describe('#1128 持仓差值涨跌色与预警样式（CSS 规则文本）', () => {
+  /** 按选择器找规则（处理逗号分隔的多选择器规则）并合并声明 */
+  function declarationsBySelector(selector: string): Map<string, string> {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const decls = new Map<string, string>()
+    let matched = 0
+    root.walkRules((rule) => {
+      if (!rule.selectors.some(item => item.trim() === selector)) return
+      matched += 1
+      rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
+    })
+    expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
+    return decls
+  }
+
+  it('既有涨跌色规则保留：diff-pos → --color-rise，diff-neg → --color-fall', () => {
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-pos').get('color'))
+      .toBe('var(--color-rise)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-neg').get('color'))
+      .toBe('var(--color-fall)')
+  })
+
+  it('差值警示色：td.position-diff-warning 用 --status-warning-default，与涨跌色同特异性', () => {
+    const decls = declarationsBySelector('.dashboard-panel .ds-table td.position-diff-warning')
+    expect(decls.get('color')).toBe('var(--status-warning-default)')
+  })
+
+  it('预警图标：inline-flex + 警示色 token；不新增锁仓标记样式', () => {
+    const decls = declarationsBySelector('.position-diff-warning-icon')
+    expect(decls.get('display')).toBe('inline-flex')
+    expect(decls.get('align-items')).toBe('center')
+    expect(decls.get('color')).toBe('var(--status-warning-default)')
+    expect(decls.get('margin-right')).toBe('var(--spacer-2)')
+    expect(SOURCE).not.toMatch(/(position|dashboard)[-_]lock|lock[-_](marker|icon)/i)
+  })
+})
+
 // #1122：仪表盘委托 / 资金表列定制（父 spec #1117）。仪表盘两表改为数据驱动 + 可选列宽
 // 微调后，表头单元格需要定位锚点（position: relative），列宽手柄样式收进 `.dashboard-panel`
 // 作用域（与交易数据页 `.td-order__resizer` 同构）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
