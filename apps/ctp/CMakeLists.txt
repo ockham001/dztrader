@@ -90,11 +90,12 @@ target_link_libraries(dztd_ctp_fake PUBLIC dztd_ctp_headers)
 
 # ============================================================
 # 假 CTP MD 库（测试专用静态库，ADR 0085 Amend (#1117) / #1129）
-# 以真实厂商头 ThostFtdcMdApi.h 为编译契约，实现 CThostFtdcMdApi 全部 15 个纯虚方法
-# （7 个手写 + 8 个脚本生成）与静态 CreateFtdcMdApi / GetApiVersion；只在 md 测试目标里
-# 链接以替代真实 thostmduserapi_se。不 install、不进生产部署包。只链 dztd_ctp_headers
-# （不链真实库）；同一目标混链真实库与假 MD 库由 scripts/check_ctp_link_split.py 在
-# preflight 机械检查。生成 stub：python3 scripts/gen_fake_ctp_stubs.py（生成结果已入库）。
+# 以真实厂商头 ThostFtdcMdApi.h 为编译契约，实现 CThostFtdcMdApi 全部纯虚方法（手写
+# + 脚本生成，计数以 `python3 scripts/gen_fake_ctp_stubs.py --check` 输出为准）与静态
+# CreateFtdcMdApi / GetApiVersion；只在 md 测试目标里链接以替代真实 thostmduserapi_se。
+# 不 install、不进生产部署包。只链 dztd_ctp_headers（不链真实库）；同一目标混链真实库与
+# 假 MD 库由 scripts/check_ctp_link_split.py 在 preflight 机械检查。生成 stub：
+# python3 scripts/gen_fake_ctp_stubs.py（生成结果已入库）。
 # ============================================================
 add_library(dzmd_ctp_fake STATIC
     tests/fake_ctp/fake_md_backend.cpp

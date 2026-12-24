@@ -15,7 +15,7 @@
 // `MdApi` 装配、帧断言与回调泵；各写一份会在通道注册、清理顺序或泵口径上漂移。
 //
 // 边界：
-// - 仅测试侧；不修改 `MdApi` / `MdSpi` 公开接口。
+// - 仅测试侧；本夹具不新增 `MdApi` / `MdSpi` 入口（缩时缝已获确认）。
 // - `MdApi::run()` 是阻塞入口，测试用独立线程驱动；TearDown 以 `set_external_shutdown_flag`
 //   + 唤醒信号量兜底回收线程。
 // - 时间相关等待全部是「有界条件等待 + 信号量唤醒」，不使用 `sleep_for` 作同步。
@@ -698,6 +698,18 @@ protected:
             }
         }
         return out;
+    }
+
+    /// 已收到的 `NOTIFY_UI` 帧中是否存在 level / message 子串 / popup 全部匹配的通知。
+    bool has_notification(const std::string& level, const std::string& substring, bool popup) {
+        for (const auto& n : notify_ui_frames()) {
+            if (n.value("level", std::string{}) == level &&
+                n.value("message", std::string{}).find(substring) != std::string::npos &&
+                n.value("popup", false) == popup) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// 最新一条指定 ext-inst JSON 帧；无则 null。

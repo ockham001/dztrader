@@ -25,17 +25,6 @@ using test::set_factory_api_version;
 
 class MdLoginChainTest : public MdApiAssemblyFixture {
 protected:
-    bool has_notification(const std::string& level, const std::string& substring, bool popup) {
-        for (const auto& n : notify_ui_frames()) {
-            if (n.value("level", std::string{}) == level &&
-                n.value("message", std::string{}).find(substring) != std::string::npos &&
-                n.value("popup", false) == popup) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     CThostFtdcRspUserLoginField make_login_rsp(const std::string& trading_day = "20261009") {
         CThostFtdcRspUserLoginField login{};
         set_ctp_text(login.TradingDay, trading_day);

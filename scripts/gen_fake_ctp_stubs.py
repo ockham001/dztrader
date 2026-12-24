@@ -108,14 +108,9 @@ PROFILES = {profile.key: profile for profile in (TRADER_PROFILE, MD_PROFILE)}
 
 # 兼容既有调用方（`check_shared_test_headers.py` 与旧 CLI/夹具）：默认仍指向 Trader。
 DEFAULT_HEADER = TRADER_PROFILE.vendor_header
-DEFAULT_MD_HEADER = MD_PROFILE.vendor_header
-VENDOR_CLASS = TRADER_PROFILE.vendor_class
-FAKE_CLASS = TRADER_PROFILE.fake_class
 HANDWRITTEN_HEADER_NAME = TRADER_PROFILE.handwritten_header
 STUBS_INC_NAME = TRADER_PROFILE.stubs_inc
 STUBS_CPP_NAME = TRADER_PROFILE.stubs_cpp
-STUBS_INCLUDE_LINE = TRADER_PROFILE.include_line
-GENERATED_BANNER = TRADER_PROFILE.banner
 
 
 @dataclass(frozen=True)

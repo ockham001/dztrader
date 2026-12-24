@@ -27,17 +27,6 @@ protected:
                count_frames(DZ_FRAME_RTN_PROGRESS) >= 1 &&
                has_ext_inst_frame(DZ_FRAME_NOTIFY_MD_STARTED, gateway_name());
     }
-
-    bool has_notification(const std::string& level, const std::string& substring, bool popup) {
-        for (const auto& n : notify_ui_frames()) {
-            if (n.value("level", std::string{}) == level &&
-                n.value("message", std::string{}).find(substring) != std::string::npos &&
-                n.value("popup", false) == popup) {
-                return true;
-            }
-        }
-        return false;
-    }
 };
 
 TEST_F(MdGatewayLifecycleTest, StartupSnapshotEmitsAllRequiredFrames) {
