@@ -443,52 +443,6 @@ TEST(PositionMatchingTest, JsonShapeOmitsUnknownDirectionUnlessTrue) {
 
 // ===== 只读交易库数据源（真 schema） =====
 
-std::string insert_position_raw_direction(const std::string& db_path,
-                                          const std::string& account_id,
-                                          const std::string& date,
-                                          const std::string& instrument_id,
-                                          const std::string& direction_text,
-                                          int volume) {
-    constexpr const char* kSql =
-        "INSERT INTO positions (account_id, date, instrument_id, exchange_id, direction,"
-        " volume, frozen_volume, today_volume, yd_volume, price, seq, gateway, ext)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'{}')";
-    sqlite3* db = nullptr;
-    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
-        const std::string error = db != nullptr ? sqlite3_errmsg(db) : "open failed";
-        if (db != nullptr) {
-            sqlite3_close(db);
-        }
-        return "open trade db failed: " + error;
-    }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
-        const std::string error = sqlite3_errmsg(db);
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-        return "prepare insert positions failed: " + error;
-    }
-    sqlite3_bind_text(stmt, 1, account_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, date.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, "SHFE", -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, 5, direction_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 6, volume);
-    sqlite3_bind_int(stmt, 7, 0);
-    sqlite3_bind_int(stmt, 8, 0);
-    sqlite3_bind_int(stmt, 9, 0);
-    sqlite3_bind_double(stmt, 10, 3500.0);
-    sqlite3_bind_int64(stmt, 11, 1);
-    sqlite3_bind_text(stmt, 12, "dztd_ctp", -1, SQLITE_STATIC);
-    std::string error;
-    if (sqlite3_step(stmt) != SQLITE_DONE) {
-        error = std::string("insert positions failed: ") + sqlite3_errmsg(db);
-    }
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return error;
-}
-
 class PositionMatchingSourceTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
@@ -508,16 +462,6 @@ protected:
 
     void insert_position(dztrader::test::TdPositionRowSeed seed) {
         const std::string error = dztrader::test::insert_td_position_row(db_path_, seed);
-        ASSERT_TRUE(error.empty()) << error;
-    }
-
-    void insert_position_raw(const std::string& account_id,
-                             const std::string& date,
-                             const std::string& instrument_id,
-                             const std::string& direction_text,
-                             int volume) {
-        const std::string error = insert_position_raw_direction(
-            db_path_, account_id, date, instrument_id, direction_text, volume);
         ASSERT_TRUE(error.empty()) << error;
     }
 
@@ -644,9 +588,21 @@ TEST_F(PositionMatchingSourceTest, ScopeFiltersAccountsOutsideDashboardRange) {
 }
 
 TEST_F(PositionMatchingSourceTest, RawTextDirectionRowsFeedMatcherBoundaries) {
-    insert_position_raw("ACC1", "20261009", "rb2601", "Long", 2);
-    insert_position_raw("ACC1", "20261009", "rb2602", "Unknown", 1);
-    insert_position_raw("ACC1", "20261009", "rb2603", "Bogus", 3);
+    insert_position({.account_id = "ACC1",
+                     .date = "20261009",
+                     .instrument_id = "rb2601",
+                     .direction_text = "Long",
+                     .volume = 2});
+    insert_position({.account_id = "ACC1",
+                     .date = "20261009",
+                     .instrument_id = "rb2602",
+                     .direction_text = "Unknown",
+                     .volume = 1});
+    insert_position({.account_id = "ACC1",
+                     .date = "20261009",
+                     .instrument_id = "rb2603",
+                     .direction_text = "Bogus",
+                     .volume = 3});
 
     const PositionSourceResult source = read_position_snapshot(db_path_, {"ACC1"});
     ASSERT_TRUE(source.ok) << source.reason_code << " " << source.reason_text;
