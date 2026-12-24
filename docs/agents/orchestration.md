@@ -61,7 +61,7 @@
   ./scripts/wait-ci.sh --status --sha "$sha"   # 0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑
   ```
 
-  `./scripts/wait-ci.sh --status --sha <squash-sha>` 是**单次快照**（0 等待）：exit 3（`in_progress`）或 exit 2（无 run / 取数错误）**按实记录并交 Lead 复核**，**不等待** main CI——不要跑 `./scripts/wait-ci.sh --run <main-run>` 等绿（main 重测同一 tree 拿不到新信息；规则与代价见 [ticket-closeout.md](ticket-closeout.md) §5）。docs-only 票（PR 只改 `docs/**`、根目录文档等命中 `ci.yml` push 侧 `paths-ignore` 的路径）合并后没有本票 main run：exit 2 记「**无 run（docs-only 预期）**」，**不得**把 `./scripts/wait-ci.sh --status --branch main` 返回的其它 commit 的 run 当作本票 main run（#904 曾误把 #911 的 run 写成本票 main run）。L1 侧同一口径见 [ticket-closeout.md](ticket-closeout.md) §5 / §6 与本文件 §3 step 8。
+  `./scripts/wait-ci.sh --status --sha <squash-sha>` 是**单次快照**（0 等待）：exit 3（`in_progress`）或 exit 2（无 run / 取数错误）**按实记录并交 Lead 复核**，**不等待** main CI——不要跑 `./scripts/wait-ci.sh --run <main-run>` 等绿（main 重测同一 tree 拿不到新信息；规则与代价见 [ticket-closeout.md](ticket-closeout.md) §5）。**`sha` 行取自本地 `main`**，需本地已 `git pull --ff-only`；本地未 pull 时可直接把 GitHub 上该票的完整 40-hex squash sha（如上面 `gh pr view` 的 mergeCommit oid）传给 `--status --sha`（#1153：完整 40-hex 无需本地存在该 commit；短 sha 仍需本地可解析）。docs-only 票（PR 只改 `docs/**`、根目录文档等命中 `ci.yml` push 侧 `paths-ignore` 的路径）合并后没有本票 main run：exit 2 记「**无 run（docs-only 预期）**」，**不得**把 `./scripts/wait-ci.sh --status --branch main` 返回的其它 commit 的 run 当作本票 main run（#904 曾误把 #911 的 run 写成本票 main run）。L1 侧同一口径见 [ticket-closeout.md](ticket-closeout.md) §5 / §6 与本文件 §3 step 8。
 
 ## 2. 派发前 checklist（任一条未定就不派）
 
@@ -267,7 +267,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    done
    ```
 
-   docs-only 票（PR 只改 `docs/**` 等命中 `ci.yml` push 侧 `paths-ignore` 的路径）没有本票 main run：exit 2 按实记「无 run（docs-only 预期）」，不算红，**不要**用 `--status --branch main` 的最新 run 顶替（#904 误引 #911 的 run）；exit 3（`in_progress`）按实记录、需要时再取一次 `--status --sha`，不等待 main CI（[ticket-closeout.md](ticket-closeout.md) §5）。
+   docs-only 票（PR 只改 `docs/**` 等命中 `ci.yml` push 侧 `paths-ignore` 的路径）没有本票 main run：exit 2 按实记「无 run（docs-only 预期）」，不算红，**不要**用 `--status --branch main` 的最新 run 顶替（#904 误引 #911 的 run）；exit 3（`in_progress`）按实记录、需要时再取一次 `--status --sha`，不等待 main CI（[ticket-closeout.md](ticket-closeout.md) §5）。上面的 `sha=` 行取自本地 `main`，需本地已 `git pull --ff-only`；未 pull 时把 GitHub 上该票的完整 40-hex squash sha 直接传给 `--status --sha` 即可（#1153，完整 40-hex 无需本地存在该 commit；短 sha 仍需本地可解析）。
 
    红不是收口的终点，三选一并在报告里逐条写「票号 + run id + 结论」：`--rerun-failed --run <id>`
    （flake，绿了按规则 1/2 登记）/ 按红修复 / 开 `bug` 票。commit-subject 类红（#874 → #881）无法
