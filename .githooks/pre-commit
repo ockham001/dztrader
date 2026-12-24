@@ -61,10 +61,12 @@
 # `// row-writer-exempt: reason=<why>`，并用
 # `./scripts/gate.sh preflight --only "shared test headers"` 复核。半暂存边界沿用 #711
 # 口径（hook 是护栏、preflight 兜底）；python 或检查器脚本缺失时告警后放行。
-# 实测（2026-12-24，Linux 7.0.0-48-generic x86_64 / 8 核，各 3 次取中位，同机；临时
-# worktree 暂存 apps/webui/tests/probe1147_timing.cpp 的纯 C/C++ 提交、无 compile_commands
-# 故 include hygiene SKIP）：`python3 scripts/check_shared_test_headers.py` 0.44s；
-# 旧 hook 6.09s → 新 hook 6.50s（增量 0.41s），仍 <10 秒。
+# 实测（2026-12-24，Linux 7.0.0-48-generic x86_64 / 8 核，Python 3.14.4、clang-format
+# 21.1.8、git 2.53.0，各 3 次取中位，同机；临时 worktree 暂存
+# apps/webui/tests/probe1147_timing.cpp 的纯 C/C++ 提交，含 clang-format + log format +
+# docs links + shared test headers，无 compile_commands 故 include hygiene SKIP）：
+# `python3 scripts/check_shared_test_headers.py` 0.44s；旧 hook 6.09s → 新 hook 6.50s
+# （增量 0.41s），仍 <10 秒。
 #
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
 
