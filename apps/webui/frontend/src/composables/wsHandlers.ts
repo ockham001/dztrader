@@ -19,6 +19,7 @@ import { useProgressStore } from '@/stores/progress'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useSettingsStore } from '@/stores/settings'
 import { useStrategiesStore } from '@/stores/strategies'
+import { useSystemAlertsStore } from '@/stores/systemAlerts'
 import { useSysmonStore } from '@/stores/sysmon'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
@@ -195,7 +196,8 @@ registerHandler('snapshot', (payload) => {
   // 并兜底清 set_level pending（契约 webui-ws §6）；md_shm_config 已消费（契约 shm SHM 配置镜像，
   // 分发复用增量帧 apply）；event_shm_config 已消费（契约 shm 事件通道配置镜像，分发复用增量帧 apply）；
   // auto_login 已消费（契约 auto-login 排程镜像）；sysmon_snapshot / sysmon_config 已消费
-  //（契约 sysmon 快照域与运行期配置，分发复用增量帧 apply）。
+  //（契约 sysmon 快照域与运行期配置，分发复用增量帧 apply）；system_alerts 已消费
+  //（契约 webui-ws §2.6 固定实例 dztraderd 的后台评估载荷镜像，分发复用增量帧 apply）。
   const mirror = (payload ?? {}) as Record<string, Record<string, unknown>>
   const logs = useLogsStore()
   logs.applySnapshot(mirror as Record<string, { log_config?: { level?: string } }>)
@@ -217,6 +219,13 @@ registerHandler('snapshot', (payload) => {
           // 快照分发复用增量帧 apply（全量覆盖 + 结算保存 pending，非法载荷忽略）。
           if (instanceId === 'dztraderd') {
             useStrategiesStore().applyConsoleConfig(value)
+          }
+          break
+        case 'system_alerts':
+          // 契约 webui-ws §2.1/§2.6: 后台评估结果镜像域固定挂 dztraderd（重连由 snapshot 恢复）；
+          // 分发复用增量帧 apply（全量替换，非法载荷由 store 忽略并保留旧值），其他实例忽略。
+          if (instanceId === 'dztraderd') {
+            useSystemAlertsStore().applyPayload(value)
           }
           break
         case 'md_config':
@@ -270,6 +279,13 @@ registerHandler('snapshot', (payload) => {
   // 此处按 source: 前缀统一清除，含 timer）。配置类 pending 由 md_config/auto_login
   // apply 承担（见各 store）。
   clearByPrefix('source:')
+})
+
+registerHandler('system_alerts', (payload) => {
+  // 契约 webui-ws §2.2/§2.6：system_alerts 是固定挂 dztraderd 的镜像域 + 同名全量 WS 消息
+  //（无 instance_id）；增量与 snapshot 的 dztraderd.system_alerts 同形状——每次评估产生完整
+  // 替换载荷，到达即整份替换（非法载荷由 store 忽略并保留旧值），前端不重算。
+  useSystemAlertsStore().applyPayload(payload)
 })
 
 registerHandler('log_config', (payload, instanceId) => {

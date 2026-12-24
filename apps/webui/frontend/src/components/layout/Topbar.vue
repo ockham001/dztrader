@@ -1,24 +1,29 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import ThemeDropdown from './ThemeDropdown.vue'
 import TopbarMetricBadge from './TopbarMetricBadge.vue'
+import TopbarServiceDetail from './TopbarServiceDetail.vue'
 import NotifyDrawer from '@/components/shared/NotifyDrawer.vue'
 import { UNAVAILABLE_TEXT, formatAge } from '@/composables/format'
-import { processCategory, type ProcessCategory } from '@/composables/processNaming'
+import { processCategory } from '@/composables/processNaming'
 import { clockProbeAgeSec, resolveClockThresholds } from '@/composables/sysmonClock'
 import { ntpBadgeModel, type NtpBadgeModel } from '@/composables/topbarNtp'
-import { processStateLevel, processStateText, type ProcessLevel } from '@/composables/useProcessState'
 import {
   resourceLevel,
-  resourceLevelClass,
-  worstResourceLevel,
   type ResourceLevel,
 } from '@/composables/useResourceLevel'
 import { useWebSocket } from '@/composables/wsClient'
 import { useProcessStore } from '@/stores/process'
+import { useSystemAlertsStore } from '@/stores/systemAlerts'
 import { useSysmonStore } from '@/stores/sysmon'
 import { useNotifyStore } from '@/stores/notify'
+import {
+  buildServiceDetail,
+  TOPBAR_SERVICE_DEFINITIONS,
+  type ServiceDetailModel,
+  type ServiceId,
+} from './topbarServiceState'
 
 const emit = defineEmits<{ toggleMobile: [] }>()
 
@@ -162,75 +167,57 @@ const ntpItem = computed<NtpBadgeModel | null>(() => {
   )
 })
 
-// 顶栏服务状态徽章（#199）：聚合 process_status 镜像，不再写死 MD / TD / STG 状态。
+// 顶栏服务状态徽章（#199 + #1127）：在既有进程状态即时聚合之上，首条 system_alerts 到达后
+// 合并后端检查（MD=checks.md / TD=checks.td / STG=checks.stg），优先级
+// danger > warn > unknown > normal；unknown 不得被 normal 冒充。
 // 数据源：WS process_status 增量 + 建连 snapshot 全量 → stores/process.ts 的 statuses 镜像；
+// system_alerts 的 snapshot 域与同名全量 WS 消息 → stores/systemAlerts.ts（前端不重算）。
 // 进程类别由 composables/processNaming.ts 唯一判定（日志页进程类型推导共用同一规则）；
 // 策略条目以 process_config 的 `category == "strategy"` 为唯一判据（#1005），
 // MD / TD 仍按契约命名规则，不按前缀猜测策略。
 // **服务徽章永不折叠**（ADR 0054 继承 ADR 0048 的这条约束）：它们是盯盘最关键的三个信号，
 // 且数量固定。镜像未到达 / 该类别无进程 = 中性「未知」，不得默认绿。
 const processStore = useProcessStore()
+const systemAlerts = useSystemAlertsStore()
 
-/** 服务徽章对应的进程类别（master / sysmon / WebUI 不属于 MD / TD / STG 服务） */
-type ServiceCategory = Extract<ProcessCategory, 'md' | 'td' | 'strategy'>
-
-interface ServiceDefinition {
-  /** DOM 锚点 id（#199 要求保留，供测试 / E2E 断言） */
-  id: 'resMd' | 'resTd' | 'resStg'
-  label: string
-  /** 进程类别（判定规则唯一实现见 composables/processNaming.ts；策略以 process_config category 判据） */
-  category: ServiceCategory
-  /** 中文服务名（GLOSSARY 术语：行情源 / 交易接口 / 策略） */
-  name: string
-}
-
-const SERVICE_DEFINITIONS: readonly ServiceDefinition[] = [
-  { id: 'resMd', label: 'MD', category: 'md', name: '行情源' },
-  { id: 'resTd', label: 'TD', category: 'td', name: '交易接口' },
-  { id: 'resStg', label: 'STG', category: 'strategy', name: '策略' },
-]
-
-interface ServiceBadge {
-  id: ServiceDefinition['id']
-  label: string
-  level: ProcessLevel
-  title: string
-}
-
-/**
- * 服务徽章的状态色 class 复用资源徽章的同一映射：`unknown` 不是 `ResourceLevel`，
- * 先转成 `null`（中性不可判读），走同一条 `resourceLevelClass` —— 未知态因此不套
- * status 色，也不命中 layout.css 的 warn / danger 闪烁规则（#199 AC「未知不闪烁」）。
- */
-function serviceStateClass(level: ProcessLevel): string {
-  return resourceLevelClass(level === 'unknown' ? null : level)
-}
-
-/** 单个服务类别 → 聚合等级 + title（多进程取最差；title 列出各进程状态，未知时说明原因） */
-function aggregateService(def: ServiceDefinition): ServiceBadge {
+const serviceBadges = computed<ServiceDetailModel[]>(() => {
   const statuses = Object.values(processStore.statuses)
-  const matched = statuses.filter(status => processCategory(
-    status.name,
-    processStore.configs[status.name],
-  ) === def.category)
-  // 多进程聚合取「最差等级」：与 worstResourceLevel 唯一实现同源；
-  // unknown 不是进程状态等级，转 null 不参与取最差（全部不可判读时保持中性未知）
-  const worst = worstResourceLevel(matched.map(status => {
-    const level = processStateLevel(status.state)
-    return level === 'unknown' ? null : level
-  }))
-  let title: string
-  if (matched.length === 0) {
-    title = statuses.length === 0
-      ? `${def.name}状态未知（等待进程状态镜像）`
-      : `${def.name}状态未知（无对应进程）`
-  } else {
-    title = `${def.name}：${matched.map(status => `${status.name} ${processStateText(status.state)}`).join('；')}`
+  return TOPBAR_SERVICE_DEFINITIONS.map((def) => {
+    const matched = statuses
+      .filter(status => processCategory(status.name, processStore.configs[status.name]) === def.category)
+      .map(status => ({ name: status.name, state: status.state }))
+    return buildServiceDetail(def, matched, statuses.length > 0, systemAlerts.payload)
+  })
+})
+
+// 统一明细面板（#1127）：三枚徽章共用一个面板实例，按所选服务展示当前详情。
+const detailOpen = ref(false)
+const detailServiceId = ref<ServiceId | null>(null)
+const detailTrigger = ref<HTMLElement | null>(null)
+const selectedService = computed<ServiceDetailModel | null>(() =>
+  serviceBadges.value.find(badge => badge.id === detailServiceId.value) ?? null,
+)
+
+/** 打开所选服务的明细面板；先把焦点落到触发徽章，保证 Modal 关闭时焦点能原路还原。
+ * 无论点击 / 触摸（原生 button 的 click）还是键盘 Enter / Space 都走这一条入口。 */
+function openServiceDetail(id: ServiceId, event?: Event): void {
+  const trigger = event?.currentTarget
+  if (trigger instanceof HTMLElement) {
+    trigger.focus()
+    detailTrigger.value = trigger
   }
-  return { id: def.id, label: def.label, level: worst ?? 'unknown', title }
+  detailServiceId.value = id
+  detailOpen.value = true
 }
 
-const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(aggregateService))
+function closeServiceDetail(): void {
+  detailOpen.value = false
+  const trigger = detailTrigger.value
+  detailTrigger.value = null
+  if (trigger?.isConnected) {
+    void nextTick(() => { trigger.focus() })
+  }
+}
 </script>
 
 <template>
@@ -256,27 +243,34 @@ const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(agg
            CPU / memory-module / clock_time 都是既有资源图标；时钟偏差用最简表盘（用户 2026-11-23 拍板「就一个时钟」），
            表达「时钟同步/偏差」而不是当前时间）。 -->
       <div class="topbar__resources" id="topbarResources">
-        <!-- 服务状态徽章（#199 / ADR 0048）：**永不折叠**。状态由 process_status 镜像按进程类别聚合，
-             不再写死。图标随状态切换（勾 / 警告三角 / 叉 / 中性横线），颜色由状态类给出；
-             未知态走中性 unavailable 类 —— layout.css 的闪烁规则只匹配 warn / danger
-             （仅真实告警闪烁），因此未知态不闪烁。 -->
-        <span
+        <!-- 服务状态徽章（#199 / #1127 / ADR 0048）：**永不折叠**。进程聚合 + 后端 system_alerts
+             检查合并为统一四态（normal 勾 / warn 警告三角 / danger 叉 / unknown 中性横线），
+             颜色由状态类给出、**无闪烁动画**；每枚徽章是可聚焦可激活的 button（click / 触摸 /
+             Enter / Space），点击打开统一明细面板，保持既有 dom-id 锚点与可访问名。 -->
+        <button
           v-for="badge in serviceBadges"
           :key="badge.id"
+          type="button"
           class="topbar__resource topbar__resource--svc"
-          :class="serviceStateClass(badge.level)"
+          :class="`topbar__resource--${badge.level}`"
           :id="badge.id"
-          :data-level="badge.level === 'unknown' ? undefined : badge.level"
+          :data-level="badge.level"
           :title="badge.title"
+          :aria-label="badge.ariaLabel"
+          aria-haspopup="dialog"
+          :aria-expanded="detailOpen && detailServiceId === badge.id"
+          @click="openServiceDetail(badge.id, $event)"
+          @keydown.enter.prevent="openServiceDetail(badge.id, $event)"
+          @keydown.space.prevent="openServiceDetail(badge.id, $event)"
         >
           <span class="res-label">{{ badge.label }}</span>
-          <span class="res-icon">
+          <span class="res-icon" :data-icon-level="badge.level" aria-hidden="true">
             <svg v-if="badge.level === 'normal'" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
             <svg v-else-if="badge.level === 'warn'" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
             <svg v-else-if="badge.level === 'danger'" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
             <svg v-else width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
           </span>
-        </span>
+        </button>
         <span class="topbar__resource-divider"></span>
 
         <TopbarMetricBadge
@@ -341,6 +335,9 @@ const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(agg
          90 层（侧栏 300 会盖住）。Teleport 后遮罩回到视口顶层坐标系，与业务 Modal 同级。 -->
     <Teleport to="body">
       <NotifyDrawer :open="notifyDrawerOpen" @close="notifyDrawerOpen = false" />
+      <!-- 统一明细面板（#1127）：按所选服务列出进程状态与后端检查 issues；
+           遮罩由共享 Modal 自己 Teleport 到 body 并处理 Esc / 焦点还原。 -->
+      <TopbarServiceDetail :open="detailOpen" :detail="selectedService" @close="closeServiceDetail" />
     </Teleport>
   </header>
 </template>
@@ -373,7 +370,8 @@ const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(agg
    故这里单独把环内缩：offset 取 -环宽，环画在按钮内侧。内缩在这里**没有对比度代价**
    —— 按钮背景是 transparent，环的观测底就是顶栏底色（浅色 #fff 上 17.93:1、
    深色 #171717 上 14.23:1），不像 `.ds-btn--primary` 那样压在深色填充上。
-   全仓「刻意内缩」的例外只有两处（本按钮与 layout.css 的 `.topbar__theme`）；
+   顶栏的刻意内缩例外共三处（本按钮、layout.css 的 `.topbar__theme` 与
+   `.topbar__resource--svc` 服务徽章按钮，后两者背景同样是透明的）；
    `focusRing.spec.ts` 把清单逐条 pin 住，新增会让该条变红。 */
 .topbar__notify:focus-visible {
   outline-offset: calc(-1 * var(--spacer-2));

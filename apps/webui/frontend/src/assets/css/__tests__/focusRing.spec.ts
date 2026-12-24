@@ -196,7 +196,7 @@ describe('#332 全站 :focus-visible 环', () => {
     }
   })
 
-  it('刻意内缩的环逐条列出（贴视口顶的顶栏按钮 + 表格内容行），新增内缩会让本条红', () => {
+  it('刻意内缩的环逐条列出（顶栏按钮 + 表格内容行），新增内缩会让本条红', () => {
     // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。两类共四处：
     // (1) 顶栏两枚图标按钮：28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px，外环 4px
     //     净空里的上半圈会被 `.app-shell__workspace` 的 overflow 切掉，真机上是开口的「[」形。
@@ -230,8 +230,9 @@ describe('#332 全站 :focus-visible 环', () => {
     // 1.18:1 那类问题的入口）。
     //
     // 分两类，理由不同：
-    // (a) **贴视口顶的图标按钮**（顶栏两枚）：28px 按钮居中在 32px 顶栏里，外环上半圈被
-    //     overflow 切掉；背景 transparent，内缩无对比度代价。
+    // (a) **顶栏按钮**（两枚图标按钮 + #1127 三枚服务徽章按钮）：贴视口顶 / 在
+    //     `.topbar__resources` 的 overflow:hidden 里，外环被裁成开口框；背景 transparent，
+    //     内缩无对比度代价（服务徽章带 2px padding，环不压标签与图标）。
     // (b) **表格内容行**（#556 的两处委托行）：行本身是内容而非控件，外环会被表格/虚拟滚动
     //     容器的 `overflow: hidden` 裁成开口框。与 (a) 的关键差别是：行的背景是表格底色
     //     （--bg-card / --bg-base-default），环压在**页面底**上（实测 14.23–17.93:1 浅 /
@@ -243,6 +244,7 @@ describe('#332 全站 :focus-visible 环', () => {
     // AppShellLandmarks.spec.ts 单独守着，不属本清单。
     expect(inset.sort()).toEqual([
       'assets/css/dashboard.css: .dashboard-panel .ds-table tbody tr[tabindex]:focus-visible',
+      'assets/css/layout.css: .topbar__resource--svc:focus-visible',
       'assets/css/layout.css: .topbar__theme:focus-visible',
       'components/layout/Topbar.vue: .topbar__notify:focus-visible',
       'components/trading/OrdersTab.vue: .td-order:focus-visible',

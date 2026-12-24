@@ -426,6 +426,26 @@ body {
   flex-shrink: 0;
   line-height: 1.2;
 }
+/* 服务徽章现在是可聚焦 / 可点击的 button（#1127）：清除 button 默认外观并保持既有叠放。
+   padding 2px 给内缩焦点环留出净空（环占外沿 2px 垫层，不压 9px 标签与图标），
+   同时略增 hover / 触摸命中区；布局仍由既有断点收紧间距、不折叠。 */
+.topbar__resource--svc {
+  appearance: none;
+  padding: var(--spacer-2);
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--radius-4);
+}
+.topbar__resource--svc:hover .res-label { color: var(--text-default); }
+/* 徽章在 `.topbar__resources`（overflow:hidden）里，外环会被裁成开口框；与顶栏两枚图标
+   按钮同因：内缩到按钮内侧。背景 transparent，环压在顶栏底色上，无对比度代价。
+   这是全仓「刻意内缩」例外的第三处，focusRing.spec.ts 逐条 pin 住。 */
+.topbar__resource--svc:focus-visible {
+  outline-offset: calc(-1 * var(--spacer-2));
+}
 .topbar__resource .res-label {
   font-size: var(--font-size-9);
   font-weight: 600;
@@ -459,6 +479,9 @@ body {
 .topbar__resource--normal .res-icon { color: var(--status-success-default); }
 .topbar__resource--warn .res-icon { color: var(--status-alert-default); }
 .topbar__resource--danger .res-icon { color: var(--status-error-default); }
+/* 统一四态之未知态（#1127）：中性色 + 横线图标，不套任何状态色。 */
+.topbar__resource--unknown .res-value,
+.topbar__resource--unknown .res-icon { color: var(--text-tertiary); }
 /* 不可判读（快照未到 / 指标不可用 / 服务状态未知）：中性色，不得用状态色或 0 冒充数据。
    必须在**本文件**而不能留在 Topbar.vue 的 scoped 块里：`.res-value` / `.res-icon` 由子组件
    TopbarMetricBadge / 内联渲染，父组件的 scoped 规则按末选择器加父 scope 属性，够不到这些
@@ -470,11 +493,6 @@ body {
 /* 指标徽章的图标永远中性色，且与左侧服务徽章文字同色（--text-secondary）：
    图标回答「这是什么指标」，不参与状态表达；12px 与 MD/TD/STG 的 9px 微标签视觉重量对齐。 */
 .topbar__metric .res-icon { color: var(--text-secondary); }
-.topbar__metric.topbar__resource--warn .res-icon,
-.topbar__metric.topbar__resource--danger .res-icon {
-  color: var(--text-secondary);
-  animation: none;
-}
 /* 指标数值 normal 用成功绿（用户 2026-11-23 拍板：19% / 50% / +23ms 正常要绿色，高了警告），
    warn / danger 用 -on-surface 配对档；图标保持 --text-secondary 中性，不抢读数。 */
 .topbar__metric.topbar__resource--normal .res-value { color: var(--status-success-on-surface); }
@@ -508,22 +526,9 @@ body {
   animation: pulse-dot 2s ease-in-out infinite;
 }
 
-/* Blinking status: warn (yellow) faster than normal, danger (red) fastest */
-@keyframes blink-warn {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.3; }
-}
-@keyframes blink-danger {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.2; }
-}
-.topbar__resource--warn .res-value,
-.topbar__resource--warn .res-icon { animation: blink-warn 1.5s ease-in-out infinite; }
-.topbar__resource--danger .res-value,
-.topbar__resource--danger .res-icon { animation: blink-danger 0.8s ease-in-out infinite; }
-/* 指标数值不闪烁：颜色已足够表达 warn / danger，常驻条长期闪动是干扰（#452 / ADR 0054；
-   旧 NTP 徽章的闪烁不复用）。图标本来就 animation:none，这里把数值也压住。 */
-.topbar__metric .res-value { animation: none; }
+/* #1127：服务徽章统一四态后不再闪烁（旧 blink-warn / blink-danger 与
+   metric 的 animation 覆盖已删除）；状态只由颜色与图标表达。
+   连接状态点保留 pulse-dot（与徽章无关）。 */
 
 /* Theme button */
 .topbar__theme {
@@ -543,7 +548,7 @@ body {
 /* #332：与 `.topbar__notify` 同因（贴视口顶，外环上半圈被 overflow 切掉）；
    该按钮的样式定义在这里（非 scoped），故内缩规则也放这里。
    内缩无对比度代价：背景 transparent，环压在顶栏底色上（浅 17.93:1 / 深 14.23:1）。
-   这是全仓「刻意内缩」例外的第二处，focusRing.spec.ts 逐条 pin 住。 */
+   与 `.topbar__notify` / 服务徽章同属顶栏的刻意内缩例外，focusRing.spec.ts 逐条 pin 住。 */
 .topbar__theme:focus-visible {
   outline-offset: calc(-1 * var(--spacer-2));
 }
