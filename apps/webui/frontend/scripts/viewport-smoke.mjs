@@ -20,6 +20,10 @@
 //   node scripts/viewport-smoke.mjs --token "$JWT" --routes /,/logs
 //   node scripts/viewport-smoke.mjs --chrome /path/to/chrome --json result.json
 //
+// 指针类型：移动视口（宽度 ≤390，含预设 mobile390）默认启用触摸模拟，使
+// `@media (pointer: coarse)` 在真实扫描中生效；桌面/平板不启用触摸模拟（`pointer: coarse`
+// 为 false）。`--touch auto|on|off` 可覆盖（默认 auto）。
+//
 // 断言（每个 主题 × 视口 × 路由 组合）：
 //   1. 无横向溢出：documentElement.scrollWidth ≤ clientWidth（允许 1px 亚像素误差）
 //   2. 无「文字色 == 有效底色」的元素：正文自身色与合成后的背景色对比度 ≥ --min-ratio
@@ -66,6 +70,9 @@ const HELP = `五档视口冒烟（#348 检查 3）——零依赖 CDP 客户端
 视口（--viewport 可重复指定 name 或 name=宽x高）
   默认跑五档：desktop1600=1600x900、laptop1366=1366x768、tablet1024=1024x768、
              tablet768=768x1024、mobile390=390x844
+  移动视口（宽度 ≤390，含预设 mobile390）默认启用触摸模拟，使 @media (pointer: coarse) 生效；
+  桌面/平板不启用触摸模拟（pointer: coarse 为 false；不改变既有指针类型）
+  --touch <auto|on|off> 触摸模拟开关，默认 auto（auto=仅移动视口启用，on=全部启用，off=全部关闭）
 
 范围
   --routes <a,b,c>     只跑这些路由（默认全部已登记路由）
@@ -99,6 +106,7 @@ function parseArgs(argv) {
     viewports: null,
     routes: null,
     themes: ['light', 'dark'],
+    touch: 'auto',
     settle: 1200,
     minRatio: 1.15,
     maxFindings: 8,
@@ -128,6 +136,14 @@ function parseArgs(argv) {
       case '--viewport': (opts.viewports ??= []).push(next()); break
       case '--routes': opts.routes = next().split(',').map((s) => s.trim()).filter(Boolean); break
       case '--themes': opts.themes = next().split(',').map((s) => s.trim()).filter(Boolean); break
+      case '--touch': {
+        const value = next()
+        if (!['auto', 'on', 'off'].includes(value)) {
+          fail(`未知的 --touch 取值: ${value}（只支持 auto / on / off，--help 看用法）`)
+        }
+        opts.touch = value
+        break
+      }
       case '--settle': opts.settle = Number(next()); break
       case '--min-ratio': opts.minRatio = Number(next()); break
       case '--max-findings': opts.maxFindings = Number(next()); break
@@ -182,6 +198,14 @@ function fail(message) {
 // ---------------------------------------------------------------------------
 // 常量：视口与路由
 // ---------------------------------------------------------------------------
+
+/** 移动视口判据（单一维护处）：宽度 ≤ 此值按移动设备处理（mobile 指标、默认触摸模拟） */
+const MOBILE_MAX_WIDTH = 390
+
+/** 视口是否属于移动档（宽度 ≤ MOBILE_MAX_WIDTH，含预设 mobile390） */
+function isMobileViewport(viewport) {
+  return viewport.width <= MOBILE_MAX_WIDTH
+}
 
 /** 默认五档视口（#348 验收标准 5）。高度对 1024/768 两档取竖屏尺寸（平板手持场景）。 */
 const DEFAULT_VIEWPORTS = [
@@ -594,6 +618,7 @@ async function navigate(client, url, timeoutMs = 20000) {
 /**
  * 在页面里跑的三项检查。写成独立函数再 toString() 注入，便于本地阅读与改。
  * 返回 { overflow, invisible, themeClass, docWidth, scrollWidth, findings }
+ * 另记录 pointerCoarse（matchMedia('(pointer: coarse)') 结果，仅诊断字段，不参与断言）
  */
 function pageAudit({ minRatio, maxFindings }) {
   const parseColor = (text) => {
@@ -700,6 +725,7 @@ function pageAudit({ minRatio, maxFindings }) {
     overflowEls: overflowEls.slice(0, maxFindings),
     invisible: invisible.slice(0, maxFindings),
     totalInvisible: invisible.length,
+    pointerCoarse: matchMedia('(pointer: coarse)').matches,
   }
 }
 
@@ -794,8 +820,18 @@ async function main() {
           width: viewport.width,
           height: viewport.height,
           deviceScaleFactor: 1,
-          mobile: viewport.width <= 390,
+          mobile: isMobileViewport(viewport),
         })
+        // 触摸模拟：每个视口都**显式**发送 setTouchEmulationEnabled（含非触摸视口的
+        // enabled:false 复位）。循环是 themes 外层、viewports 内层，默认最后一档
+        // mobile390 启用触摸后，下一个主题的 desktop1600 会继承上一次的触摸状态；
+        // 不复位就会把桌面视口变成 pointer: coarse。
+        const touchEnabled =
+          opts.touch === 'on' || (opts.touch === 'auto' && isMobileViewport(viewport))
+        await client.send(
+          'Emulation.setTouchEmulationEnabled',
+          touchEnabled ? { enabled: true, maxTouchPoints: 5 } : { enabled: false },
+        )
         for (const route of routes) {
           // 先落到同源的 /login（public）写 localStorage，再进目标路由：
           // token / 主题都必须在应用挂载**之前**就位，否则首帧用默认主题渲染。
@@ -865,6 +901,7 @@ async function main() {
         scrollWidth: r.raw.scrollWidth,
         clientWidth: r.raw.clientWidth,
         invisibleCount: r.raw.totalInvisible,
+        pointerCoarse: r.raw.pointerCoarse,
       })),
     }
     if (opts.json === '-') {
