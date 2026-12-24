@@ -21,7 +21,9 @@ PowerShell 静态断言双平台可跑。
 
 夹具隔离：所有临时项目都在系统临时目录（可用 `DZ_RUN_DEV_TEST_TMPDIR` 指定根），
 绝不触碰真实 `.dztrader_dev`、真实 `dztraderd` 或任何端口。伪进程只设置进程名
-（`prctl(PR_SET_NAME)`）并响应 SIGTERM；不调用 `pkill` 造进程。
+（`prctl(PR_SET_NAME)`）并响应 SIGTERM（可选忽略 SIGTERM 用于残留用例）。夹具在
+`PATH` 前置假 `pkill`/`pgrep`（只记录 argv、不杀真实进程），验证旧全局逃生口的按名
+调用序列而不执行系统 `pkill`；不调用 `pkill` 造进程。
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ import time
 
 name = sys.argv[1]
 ready_path = sys.argv[2]
+ignore_term = len(sys.argv) > 3 and sys.argv[3] == "ignore-term"
 
 libc = ctypes.CDLL(None, use_errno=True)
 PR_SET_NAME = 15
@@ -64,8 +67,11 @@ def _stop(signum, frame):
     raise SystemExit(0)
 
 
-signal.signal(signal.SIGTERM, _stop)
 signal.signal(signal.SIGINT, _stop)
+if ignore_term:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    signal.signal(signal.SIGTERM, _stop)
 
 with open(ready_path, "w", encoding="utf-8") as handle:
     handle.write(str(os.getpid()))
@@ -75,13 +81,41 @@ while True:
 """
 
 
-def prepare_fake_project(root: Path, *, run_dev_text: str | None = None) -> dict:
+def _write_fake_bin(bin_dir: Path, log_path: Path, name: str, exit_code: int) -> None:
+    """写一个只记录 argv 的假 pkill/pgrep（绝不执行真实按名杀进程）。"""
+    tool = bin_dir / name
+    tool.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' {shlex.quote(name)} >> {shlex.quote(str(log_path))}\n"
+        "for arg in \"$@\"; do\n"
+        f"  printf ' %s' \"$arg\" >> {shlex.quote(str(log_path))}\n"
+        "done\n"
+        f"printf '\\n' >> {shlex.quote(str(log_path))}\n"
+        f"exit {exit_code}\n",
+        encoding="utf-8",
+    )
+    tool.chmod(0o755)
+
+
+def prepare_fake_project(
+    root: Path, *, run_dev_text: str | None = None, fake_pkill: bool = True
+) -> dict:
     """在 root/repo 下搭一个临时项目副本（fake 可执行文件/build/install + run-dev.sh）。"""
     repo = root / "repo"
     scripts = repo / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
     log = root / "events.log"
     log.write_text("", encoding="utf-8")
+
+    fakebin = root / "fakebin"
+    pkill_log = root / "pkill.log"
+    pgrep_log = root / "pgrep.log"
+    if fake_pkill:
+        fakebin.mkdir(parents=True, exist_ok=True)
+        pkill_log.write_text("", encoding="utf-8")
+        pgrep_log.write_text("", encoding="utf-8")
+        _write_fake_bin(fakebin, pkill_log, "pkill", 0)
+        _write_fake_bin(fakebin, pgrep_log, "pgrep", 1)
 
     script_path = scripts / "run-dev.sh"
     if run_dev_text is None:
@@ -124,16 +158,29 @@ def prepare_fake_project(root: Path, *, run_dev_text: str | None = None) -> dict
         "target_home": str(repo / ".dztrader_dev"),
         "verify_home": str(repo / ".cache" / "verify_home"),
         "other_home": str(root / "other" / ".dztrader_dev"),
+        "fakebin": str(fakebin) if fake_pkill else None,
+        "pkill_log": pkill_log,
+        "pgrep_log": pgrep_log,
     }
 
 
 def run_run_dev(
-    fixture: dict, args: list[str], *, home: str | None, timeout: int = 30
+    fixture: dict,
+    args: list[str],
+    *,
+    home: str | None,
+    timeout: int = 30,
+    fake_pkill: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("DZTRADER_HOME", None)
     if home is not None:
         env["DZTRADER_HOME"] = home
+    if extra_env:
+        env.update(extra_env)
+    if fake_pkill and fixture.get("fakebin"):
+        env["PATH"] = fixture["fakebin"] + os.pathsep + env.get("PATH", "")
     return subprocess.run(
         ["bash", str(fixture["script"]), *args],
         capture_output=True,
@@ -149,6 +196,22 @@ def event_lines(fixture: dict) -> list[str]:
     return [line for line in text.splitlines() if line.strip()]
 
 
+def _log_lines(path: Path) -> list[str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def pkill_lines(fixture: dict) -> list[str]:
+    return _log_lines(fixture["pkill_log"])
+
+
+def pgrep_lines(fixture: dict) -> list[str]:
+    return _log_lines(fixture["pgrep_log"])
+
+
 class FakeProcessPool:
     """伪 dev 栈进程池：comm 由 prctl(PR_SET_NAME) 设置，SIGTERM 干净退出。"""
 
@@ -159,7 +222,9 @@ class FakeProcessPool:
         self._procs: list[subprocess.Popen] = []
         self._seq = 0
 
-    def spawn(self, name: str, home: str | None) -> subprocess.Popen:
+    def spawn(
+        self, name: str, home: str | None, *, ignore_term: bool = False
+    ) -> subprocess.Popen:
         if os.name != "posix":
             raise unittest.SkipTest("伪进程夹具仅支持 POSIX")
         self._seq += 1
@@ -168,8 +233,11 @@ class FakeProcessPool:
         env.pop("DZTRADER_HOME", None)
         if home is not None:
             env["DZTRADER_HOME"] = home
+        argv = [sys.executable, str(self.script), name, str(ready)]
+        if ignore_term:
+            argv.append("ignore-term")
         proc = subprocess.Popen(
-            [sys.executable, str(self.script), name, str(ready)],
+            argv,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -309,6 +377,8 @@ class RunDevStopPosixTest(unittest.TestCase):
             [f"dztraderd-exe args=--cleanup-orphans home={self.target_home}"],
             f"cleanup-orphans 必须只在目标 home 下运行: {events}",
         )
+        self.assertEqual(pkill_lines(self.fixture), [], "默认 --stop 不调用 pkill")
+        self.assertEqual(pgrep_lines(self.fixture), [], "默认 --stop 不调用 pgrep")
 
     # --- AC2：--all 仅与 --stop 同用；--stop --all 是旧全局逃生口 ---
     def test_all_alone_is_rejected_without_killing_any_process(self) -> None:
@@ -335,8 +405,31 @@ class RunDevStopPosixTest(unittest.TestCase):
         self.assertIn("全局停栈逃生口", out)
         self.assertIn("--stop --all", out)
         self.assertIn("已停止（全局 --all）", out)
+        # 夹具用假 pkill（只记录 argv）：验证旧全局按名调用序列，且不真实杀进程。
+        self.assertEqual(
+            pkill_lines(self.fixture),
+            [
+                "pkill -x dztraderd",
+                "pkill -x dzweb",
+                "pkill -x dzmd_ctp",
+                "pkill -x dztd_ctp",
+                "pkill -x dzsysmon",
+                "pkill -x stg_demo",
+                "pkill -f /dzmd_[a-z0-9_]*$",
+                "pkill -f /dztd_[a-z0-9_]*$",
+                "pkill -f /stg_[a-z0-9_]*$",
+            ],
+            "--stop --all 必须保留旧按名全局 pkill 调用序列",
+        )
+        self.assertEqual(
+            event_lines(self.fixture),
+            [f"dztraderd-exe args=--cleanup-orphans home={self.target_home}"],
+            "--stop --all 的 cleanup-orphans 仍以目标 home 运行",
+        )
         for proc in procs:
-            self.assertExitWithin(proc, label="--stop --all 旧全局行为")
+            self.assertAlive(
+                proc, "--stop --all 在假 pkill 夹具下不执行真实系统 pkill"
+            )
 
     # --- AC1 边界：无法证明归属的候选不杀 ---
     def test_stop_skips_candidate_without_provable_home(self) -> None:
@@ -365,6 +458,23 @@ class RunDevStopPosixTest(unittest.TestCase):
         out2 = result2.stdout + result2.stderr
         self.assertEqual(result2.returncode, 0, out2)
         self.assertExitWithin(proc2, label="进程 home 带尾斜杠 vs env 无尾斜杠")
+
+    def test_stop_reports_residual_when_process_ignores_sigterm(self) -> None:
+        stubborn = self.pool.spawn("dztraderd", self.target_home, ignore_term=True)
+        result = run_run_dev(
+            self.fixture,
+            ["--stop"],
+            home=self.target_home,
+            extra_env={"DZ_RUN_DEV_STOP_WAIT_SEC": "1"},
+        )
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertAlive(stubborn, "忽略 SIGTERM 的目标进程应仍存活")
+        self.assertIn("remaining=1", out)
+        self.assertIn("warning:", out)
+        self.assertIn("未停干净", out)
+        self.assertNotIn("已停止", out, "有残留时不得打印「已停止」")
+        self.assertEqual(pkill_lines(self.fixture), [], "残留路径也不得调用 pkill")
 
     # --- AC3：默认构建路径按 home 过滤 ---
     def test_build_precheck_stops_only_target_and_keeps_other_stacks(self) -> None:
@@ -397,6 +507,7 @@ class RunDevStopPosixTest(unittest.TestCase):
         self.assertLess(events.index(cleanup), events.index(build), events)
         self.assertLess(events.index(build), events.index(install), events)
         self.assertLess(events.index(install), events.index(start), events)
+        self.assertEqual(pkill_lines(self.fixture), [], "构建预检不调用 pkill")
 
     def test_build_precheck_other_stack_only_continues_build(self) -> None:
         verify_master = self.pool.spawn("dztraderd", self.verify_home)
@@ -451,6 +562,25 @@ class RunDevStopPosixTest(unittest.TestCase):
             ],
         )
 
+    def test_build_aborts_when_target_stack_residual(self) -> None:
+        stubborn = self.pool.spawn("dztraderd", self.target_home, ignore_term=True)
+        result = run_run_dev(
+            self.fixture,
+            [],
+            home=self.target_home,
+            extra_env={"DZ_RUN_DEV_STOP_WAIT_SEC": "1"},
+        )
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertAlive(stubborn, "忽略 SIGTERM 的目标 master 应仍存活")
+        self.assertIn("remaining=1", out)
+        self.assertIn("中止构建", out)
+        self.assertNotIn("已停止", out)
+        events = event_lines(self.fixture)
+        self.assertFalse(any(line.startswith("build.sh") for line in events), events)
+        self.assertFalse(any(line.startswith("install-artifacts.sh") for line in events), events)
+        self.assertNotIn(f"dztraderd-exe args= home={self.target_home}", events)
+
     def test_help_documents_scope_and_all_escape_hatch(self) -> None:
         result = run_run_dev(self.fixture, ["--help"], home=self.target_home)
         out = result.stdout + result.stderr
@@ -476,7 +606,7 @@ class RunDevShStaticTest(unittest.TestCase):
         body = _shell_function_body(self.text, "stop_target_home")
         self.assertIsNotNone(body, "run-dev.sh 缺 stop_target_home 函数")
         assert body is not None
-        self.assertIn("classify_stack_pid", body)
+        self.assertIn('classify_pid "$pid" stack', body)
         self.assertIn("kill -TERM", body)
         self.assertIn("--cleanup-orphans", body)
         self.assertIn("pgrep -x dztraderd", body)
@@ -493,8 +623,15 @@ class RunDevShStaticTest(unittest.TestCase):
         assert body is not None
         self.assertIn("/proc/$pid/environ", body)
         self.assertIn("DZTRADER_HOME=*", body)
-        self.assertIn("proc_stack_name", self.text)
-        self.assertIn("proc_master_name", self.text)
+        self.assertIn("is_stack_process_name", self.text)
+        self.assertIn("is_master_process_name", self.text)
+        # 同形 helper 收敛（#1152 审查 #3）：只保留按 mode 取名的单一入口。
+        self.assertIn("proc_candidate_name", self.text)
+        self.assertIn("classify_pid", self.text)
+        self.assertNotIn("proc_stack_name", self.text)
+        self.assertNotIn("proc_master_name", self.text)
+        self.assertNotIn("classify_stack_pid", self.text)
+        self.assertNotIn("classify_master_pid", self.text)
         self.assertIn("dzmd_*|dztd_*|stg_*", self.text)
 
     def test_all_flag_guarded_and_legacy_pkill_only_in_all_branch(self) -> None:
@@ -510,7 +647,7 @@ class RunDevShStaticTest(unittest.TestCase):
         pkill_lines = re.findall(r"(?m)^\s*pkill\b.*$", self.text)
         self.assertTrue(pkill_lines, "旧全局 pkill 行为应保留在 --stop --all 分支")
         all_marker = self.text.index('if [ "$STOP_ALL" -eq 1 ]; then')
-        stop_tail = self.text.index("    stop_target_home\n    exit 0\n")
+        stop_tail = self.text.index("    stop_rc=0\n    stop_target_home || stop_rc=$?\n")
         for line in pkill_lines:
             pos = self.text.index(line)
             self.assertGreater(pos, all_marker, f"pkill 出现在 --stop --all 分支之外: {line}")
@@ -518,10 +655,37 @@ class RunDevShStaticTest(unittest.TestCase):
 
     def test_build_precheck_classifies_master_by_home_not_global_pgrep(self) -> None:
         self.assertNotIn("pgrep -x 'dztraderd'", self.text)
-        self.assertIn("classify_master_pid", self.text)
+        self.assertIn('classify_pid "$pid" master', self.text)
         self.assertIn("其它 home/worktree 的 master（不停他栈，继续构建）", self.text)
         self.assertIn("无法证明归属的 master（不停，继续构建）", self.text)
         self.assertIn("只停目标栈再重建", self.text)
+        self.assertIn("中止构建", self.text)
+
+    def test_stop_wait_budget_and_residual_semantics(self) -> None:
+        self.assertIn("DZ_RUN_DEV_STOP_WAIT_SEC", self.text)
+        self.assertIn("wait_sec=12", self.text)
+        body = _shell_function_body(self.text, "stop_target_home")
+        self.assertIsNotNone(body)
+        assert body is not None
+        residual = re.search(
+            r'if \[ "\$remaining" -gt 0 \]; then\n(.*?)\n    fi', body, re.DOTALL
+        )
+        self.assertIsNotNone(residual, "缺 remaining>0 的残留分支")
+        assert residual is not None
+        self.assertIn("warning:", residual.group(1))
+        self.assertIn("remaining=$remaining", residual.group(1))
+        self.assertIn("return 1", residual.group(1))
+        self.assertNotIn("已停止", residual.group(1))
+        tail = body[residual.end():]
+        self.assertIn('echo "已停止"', tail)
+        self.assertIn("return 0", tail)
+        self.assertIn("stop_target_home || stop_rc=$?", self.text)
+        self.assertIn('exit "$stop_rc"', self.text)
+        self.assertIn("中止构建", self.text)
+
+    def test_cleanup_orphans_comment_matches_children_table_semantics(self) -> None:
+        self.assertNotIn("只读", self.text)
+        self.assertIn("清空 children 表", self.text)
 
     def test_check_build_identity_wiring_preserved(self) -> None:
         self.assertIn("check_build_info.py", self.text)
@@ -625,6 +789,72 @@ class RunDevPs1StaticTest(unittest.TestCase):
         ):
             self.assertIn(token, block)
         self.assertNotIn('Get-Process -Name "dztraderd"', block)
+
+    def test_stop_process_only_in_target_branch(self) -> None:
+        body = _ps1_function_body(self.text, "Stop-DzTargetStack")
+        self.assertIsNotNone(body)
+        assert body is not None
+        self.assertEqual(
+            body.count("Stop-Process"), 1, "Stop-Process 只允许出现在 target 归属分支"
+        )
+        target_start = body.index("if ($owner.Kind -eq 'target') {")
+        other_marker = body.index("} elseif ($owner.Kind -eq 'other') {")
+        else_marker = body.index("} else {", other_marker)
+        target_block = body[target_start:other_marker]
+        other_block = body[other_marker:else_marker]
+        unknown_block = body[else_marker + len("} else {"):]
+        unknown_block = unknown_block[: unknown_block.index("}")]
+        self.assertIn("Stop-Process -Id $proc.ProcessId -Force", target_block)
+        self.assertNotIn("Stop-Process", other_block)
+        self.assertNotIn("Stop-Process", unknown_block)
+
+    def test_residual_failure_returns_false_and_exits_nonzero(self) -> None:
+        body = _ps1_function_body(self.text, "Stop-DzTargetStack")
+        self.assertIsNotNone(body)
+        assert body is not None
+        residual = re.search(
+            r"if \(\$stillAlive\.Count -gt 0\) \{\n(.*?)\n    \}", body, re.DOTALL
+        )
+        self.assertIsNotNone(residual, "缺 stillAlive>0 的残留分支")
+        assert residual is not None
+        self.assertIn("warning:", residual.group(1))
+        self.assertIn("remaining=", residual.group(1))
+        self.assertIn("return $false", residual.group(1))
+        self.assertNotIn("已停止", residual.group(1))
+        tail = body[residual.end():]
+        self.assertIn("已停止", tail)
+        self.assertIn("return $true", tail)
+
+        stop_branch = _ps1_top_level_block(self.text, r"^if \(\$Stop\) \{")
+        self.assertIsNotNone(stop_branch, "缺默认 -Stop 分支")
+        assert stop_branch is not None
+        self.assertIn(
+            "if (-not (Stop-DzTargetStack -TargetConfigPath $master_config)) {", stop_branch
+        )
+        self.assertIn("exit 1", stop_branch)
+        self.assertIn("exit 0", stop_branch)
+
+    def test_build_precheck_aborts_when_target_stop_fails(self) -> None:
+        block = _ps1_top_level_block(self.text, r"^if \(-not \$NoBuild\) \{")
+        self.assertIsNotNone(block)
+        assert block is not None
+        fail = re.search(
+            r"if \(-not \(Stop-DzTargetStack -TargetConfigPath \$master_config\)\) \{\n(.*?)\n        \}",
+            block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fail, "构建预检缺停栈失败即中止的分支")
+        assert fail is not None
+        self.assertIn("exit 1", fail.group(1))
+        self.assertIn("中止构建", fail.group(1))
+        self.assertLess(
+            block.index("if (-not (Stop-DzTargetStack"),
+            block.index('& "$PSScriptRoot\\build.ps1" -Config $Config'),
+        )
+
+    def test_cleanup_orphans_comment_matches_children_table_semantics(self) -> None:
+        self.assertNotIn("只读", self.text)
+        self.assertIn("清空 children 表", self.text)
 
     def test_cim_unavailable_is_conservative(self) -> None:
         listing = _ps1_function_body(self.text, "Get-DzMasterProcesses")

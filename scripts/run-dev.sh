@@ -25,6 +25,10 @@
 # --all 仅可与 --stop 同用：保留旧按名全局停栈行为，并打印醒目警告。
 # 默认构建路径的停栈预检同样按 home 归类：只停目标 home 的 master；他栈/无法证明归属
 # 的 master 只提示并继续构建。
+# 等待预算与残留：SIGTERM 后默认最多等 12s（覆盖 master 优雅退出 10s 硬超时；不升级
+# SIGKILL）。若目标 home 仍有残留：打印 warning（含 remaining=N）并返回非零——--stop
+# 退出 1；构建预检中止 build/install；均不打印「已停止」。无残留才打印「已停止」并 rc=0。
+# 测试钩子：DZ_RUN_DEV_STOP_WAIT_SEC（正整数秒）可覆盖上述等待上限（缺省/非法回 12）；仅测试用。
 # 停栈后复核口径：pgrep -x dztraderd / pgrep -x dzweb（不要 pgrep -f，会命中自身命令行）。
 # DSH 每个 bash 调用是独立 PID namespace：跨调用看不到别的 namespace 的进程，
 # --stop 只能看到当前 namespace 内可证归属的进程（「查不到」不等于没在跑）。
@@ -122,30 +126,27 @@ proc_argv0_basename() {
     printf '%s' "${argv0##*/}"
 }
 
-proc_stack_name() {
-    local pid="$1" comm="" argv0=""
+# 取候选进程名（mode=stack：dev 栈候选集合；mode=master：仅 dztraderd）；
+# 先看 comm 再看 argv0 basename；未命中返回 1。
+proc_candidate_name() {
+    local pid="$1" mode="$2" comm="" argv0=""
     comm="$(proc_comm "$pid" || true)"
-    if is_stack_process_name "$comm"; then
+    if [ "$mode" = "master" ]; then
+        if is_master_process_name "$comm"; then
+            printf '%s' "$comm"
+            return 0
+        fi
+    elif is_stack_process_name "$comm"; then
         printf '%s' "$comm"
         return 0
     fi
     argv0="$(proc_argv0_basename "$pid" || true)"
-    if is_stack_process_name "$argv0"; then
-        printf '%s' "$argv0"
-        return 0
-    fi
-    return 1
-}
-
-proc_master_name() {
-    local pid="$1" comm="" argv0=""
-    comm="$(proc_comm "$pid" || true)"
-    if is_master_process_name "$comm"; then
-        printf '%s' "$comm"
-        return 0
-    fi
-    argv0="$(proc_argv0_basename "$pid" || true)"
-    if is_master_process_name "$argv0"; then
+    if [ "$mode" = "master" ]; then
+        if is_master_process_name "$argv0"; then
+            printf '%s' "$argv0"
+            return 0
+        fi
+    elif is_stack_process_name "$argv0"; then
         printf '%s' "$argv0"
         return 0
     fi
@@ -190,35 +191,14 @@ pid_is_alive() {
     return 0
 }
 
-# 归类一个候选栈进程：输出 <target|other|unknown>\t<name>\t<home>；非候选/已退出返回 1。
-classify_stack_pid() {
-    local pid="$1" name="" home=""
+# 归类一个候选进程（mode=stack|master）：输出 <target|other|unknown>\t<name>\t<home>；
+# 非候选/已退出返回 1。
+classify_pid() {
+    local pid="$1" mode="$2" name="" home=""
     if ! pid_is_alive "$pid"; then
         return 1
     fi
-    name="$(proc_stack_name "$pid" || true)"
-    if [ -z "$name" ]; then
-        return 1
-    fi
-    if home="$(proc_home "$pid")"; then
-        if [ "$(normalize_home "$home")" = "$TARGET_HOME_NORM" ]; then
-            printf 'target\t%s\t%s' "$name" "$home"
-        else
-            printf 'other\t%s\t%s' "$name" "$home"
-        fi
-    else
-        printf 'unknown\t%s\t' "$name"
-    fi
-    return 0
-}
-
-# 归类一个候选 master 进程（只认 dztraderd）；语义同 classify_stack_pid。
-classify_master_pid() {
-    local pid="$1" name="" home=""
-    if ! pid_is_alive "$pid"; then
-        return 1
-    fi
-    name="$(proc_master_name "$pid" || true)"
+    name="$(proc_candidate_name "$pid" "$mode" || true)"
     if [ -z "$name" ]; then
         return 1
     fi
@@ -235,8 +215,9 @@ classify_master_pid() {
 }
 
 # 只停 DZTRADER_HOME 等于目标 home 的 dev 栈进程（#1152）。
-# 顺序：扫描目标候选并 SIGTERM → 短暂等待退出（最多 ~2s，不升级 SIGKILL）→
-# 目标 home 的 --cleanup-orphans（只读目标 home 的 children.db）→ 复核并打印口径。
+# 顺序：扫描目标候选并 SIGTERM → 等待退出（默认最多 12s，不升级 SIGKILL）→
+# 目标 home 的 --cleanup-orphans（只操作目标 home 的 children.db：读取并清空 children 表，
+# 不碰其它 home）→ 复核；有残留返回 1 且不打印「已停止」，无残留返回 0。
 stop_target_home() {
     local p pid info kind name home
     local target_count=0 other_count=0 unknown_count=0 remaining=0
@@ -250,7 +231,7 @@ stop_target_home() {
         if [ "$pid" = "1" ] || [ "$pid" = "$$" ]; then
             continue
         fi
-        info="$(classify_stack_pid "$pid" || true)"
+        info="$(classify_pid "$pid" stack || true)"
         if [ -z "$info" ]; then
             continue
         fi
@@ -279,9 +260,21 @@ stop_target_home() {
         kill -TERM "$pid" 2>/dev/null || true
     done
 
-    # 等待目标进程退出（最多 ~2s；沿用旧默认 SIGTERM，不升级 SIGKILL）。
+    # 等待目标进程退出（默认最多 12s，覆盖 master 优雅退出 10s 硬超时；0.1s 轮询；
+    # 沿用旧默认 SIGTERM，不升级 SIGKILL）。测试钩子 DZ_RUN_DEV_STOP_WAIT_SEC 覆盖上限。
+    local wait_sec=12 wait_raw="${DZ_RUN_DEV_STOP_WAIT_SEC:-}"
+    case "$wait_raw" in
+        ''|*[!0-9]*) wait_sec=12 ;;
+        *)
+            if [ "$wait_raw" -ge 1 ]; then
+                wait_sec="$wait_raw"
+            else
+                wait_sec=12
+            fi
+            ;;
+    esac
     local waited=0 any_alive=0
-    while [ "$waited" -lt 20 ]; do
+    while [ "$waited" -lt "$((wait_sec * 10))" ]; do
         any_alive=0
         if [ "${#target_pids[@]}" -gt 0 ]; then
             for pid in "${target_pids[@]}"; do
@@ -303,15 +296,15 @@ stop_target_home() {
     fi
 
     if [ -f "$exe" ]; then
-        # cleanup-orphans 仍以目标 DZTRADER_HOME 运行：只读目标 home 的 children.db，
-        # 只清理目标 home 的子进程（他栈 home 的 children.db 不碰）。
+        # cleanup-orphans 仍以目标 DZTRADER_HOME 运行：只操作目标 home 的 children.db
+        # （读取并清空 children 表），不碰其它 home 的 children.db/子进程。
         echo "清理目标 home 孤儿进程 | home=$DZTRADER_HOME"
         "$exe" --cleanup-orphans 2>/dev/null || true
     else
         echo "提示: 未找到 $exe，跳过 --cleanup-orphans"
     fi
 
-    # 复核：目标 home 仍存活的候选（进程可能在 wait 超时后仍在退出，不升级 SIGKILL）。
+    # 复核：目标 home 仍存活的候选（等待超时后未退出；不升级 SIGKILL）。
     for p in /proc/[0-9]*; do
         if [ ! -d "$p" ]; then
             continue
@@ -320,7 +313,7 @@ stop_target_home() {
         if [ "$pid" = "1" ] || [ "$pid" = "$$" ]; then
             continue
         fi
-        info="$(classify_stack_pid "$pid" || true)"
+        info="$(classify_pid "$pid" stack || true)"
         if [ -z "$info" ]; then
             continue
         fi
@@ -338,6 +331,10 @@ stop_target_home() {
     echo "停栈汇总: home=$DZTRADER_HOME target=$target_count skipped_other_home=$other_count skipped_unknown=$unknown_count remaining=$remaining"
     echo "复核口径: pgrep -x dztraderd / pgrep -x dzweb（勿用 pgrep -f）"
     echo "注意: DSH 每个 bash 调用是独立 PID namespace；跨调用看不到别的 namespace 的进程，--stop 只能看到当前 namespace 内可证归属的进程"
+    if [ "$remaining" -gt 0 ]; then
+        echo "warning: 目标 home 的 dev 栈未停干净 | home=$DZTRADER_HOME remaining=$remaining（已发 SIGTERM，未升级 SIGKILL）"
+        return 1
+    fi
     echo "已停止"
     return 0
 }
@@ -366,8 +363,9 @@ if [ "$STOP" -eq 1 ]; then
         echo "已停止（全局 --all）"
         exit 0
     fi
-    stop_target_home
-    exit 0
+    stop_rc=0
+    stop_target_home || stop_rc=$?
+    exit "$stop_rc"
 fi
 
 if [ "$BUILD" -eq 1 ]; then
@@ -385,7 +383,7 @@ if [ "$BUILD" -eq 1 ]; then
         if [ "$pid" = "1" ] || [ "$pid" = "$$" ]; then
             continue
         fi
-        info="$(classify_master_pid "$pid" || true)"
+        info="$(classify_pid "$pid" master || true)"
         if [ -z "$info" ]; then
             continue
         fi
@@ -408,7 +406,12 @@ if [ "$BUILD" -eq 1 ]; then
     done
     if [ "$target_masters" -gt 0 ]; then
         echo "检测到目标 home 的 master 正在运行，只停目标栈再重建（避免 install 覆盖运行中的文件）"
-        stop_target_home
+        stop_rc=0
+        stop_target_home || stop_rc=$?
+        if [ "$stop_rc" -ne 0 ]; then
+            echo "错误: 目标 home 的 dev 栈未停干净，中止构建（避免 install 覆盖运行中文件）；请复核后重试: $0 --stop" >&2
+            exit 1
+        fi
     fi
 
     "$(dirname "$0")/build.sh"

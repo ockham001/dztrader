@@ -51,14 +51,14 @@
 .\scripts\setup.ps1                    # 1. 装依赖 + configure（首次/改依赖时跑）
 .\scripts\build.ps1                    # 2. 构建（C++ + 前端 + dist 复制，一次搞定）
 .\scripts\run-dev.ps1                  # 3. build + install + 启动 master + 子进程
-.\scripts\run-dev.ps1 -Stop            # 4. 停止（强杀 master + 清理僵尸子进程）
+.\scripts\run-dev.ps1 -Stop            # 4. 停止（只停目标 DZTRADER_HOME 的 dev 栈；-All 全局）
 .\scripts\clean.ps1                    # （可选）清理 build/ + install/，保留 conan cache
 
 # Linux (Bash)
 ./scripts/setup.sh                     # 1. 装依赖 + configure
 ./scripts/build.sh                     # 2. 构建
 ./scripts/run-dev.sh                   # 3. build + install + 启动 master + 子进程
-./scripts/run-dev.sh --stop            # 4. 停止
+./scripts/run-dev.sh --stop            # 4. 停止（只停目标 DZTRADER_HOME 的 dev 栈；--all 全局）
 ./scripts/clean.sh                     # （可选）清理
 # 浏览器访问 http://localhost:8080
 ```
@@ -125,13 +125,19 @@ Windows 侧的 `.pdb` 不进部署包，由 tag 流水线单独归档。
 - 改任何代码（前端或后端）后跑这个，**禁止** `npm run build`
 - `-Target dzmd_ctp` 只构建指定 target
 
-**run-dev** — `.\scripts\run-dev.ps1 [-Stop] [-NoBuild] [-Config Release|Debug]`
+**run-dev** — `.\scripts\run-dev.ps1 [-Stop [-All]] [-NoBuild] [-Config Release|Debug]`
 - 默认含 build（先增量 build 再启动）
 - 自动把 `DZTRADER_HOME` 设为 `<仓库根>/.dztrader_dev` 的绝对路径（避免污染生产配置）
 - 启动 master（读 `$DZTRADER_HOME/configs/dztraderd.json`，缺失时自动生成默认配置；按其中 md/td/internal 段自动拉起 dzweb + 网关 + 内部进程等子进程）
-- `-Stop`：强杀 master + `dztraderd --cleanup-orphans` 清理僵尸子进程
+- `-Stop`：只停 `DZTRADER_HOME` 等于目标 home 的 dev 栈（Windows 以 CIM
+  `Win32_Process.CommandLine` 里 master 的显式配置路径 `<目标 home>\configs\dztraderd.json`
+  证明归属）；`.cache\verify_run` 隔离栈与其它 worktree 不动，无法证明归属的进程只提示不杀；
+  随后以目标 home 运行 `dztraderd --cleanup-orphans`（只操作目标 home 的 `children.db`）
+- `-All`：仅与 `-Stop` 同用；**警告**：旧全局按名强杀所有 `dztraderd` 的逃生口（不分
+  home/路径，会停隔离栈与其它 worktree，慎用）
 - `-NoBuild`：跳过 build/install 直接启动（快，但可能跑旧代码）
-- 启动前若检测到 master 在跑会先停栈（install 不能在运行中替换文件）
+- 启动前预检按 home 归类：只停目标 home 的 master；检测到他栈或无法证明归属的 master
+  只提示、不停，继续 build（install 不能在运行中替换文件）
 - 启动前比对 `install/.../BUILD_INFO` 与当前 HEAD，不一致时打 warning（含两侧 commit 与
   构建时间），**不阻断启动**；这一行也是「启动栈含新二进制」的取证（#515）
 - Debug 时打印 `=== DEBUG BUILD - 仅本地调试，禁止部署生产 ===`
@@ -310,6 +316,9 @@ glibc 版本需 ≥ 构建机（或同等）。
 - `run-dev` 脚本默认指向项目内 `.dztrader_dev` 的绝对路径（调试用，避免污染生产）
 - **已设置则尊重调用方**：`DZTRADER_HOME="$PWD/.cache/home-b" ./scripts/run-dev.sh`
   可并行跑第二个栈
+- 停栈作用域：`run-dev.sh --stop` / `run-dev.ps1 -Stop` 默认只停 `DZTRADER_HOME` 等于目标 home
+  的 dev 栈；隔离验证栈（`.cache/verify_home`）与其它 worktree 的栈不受影响；确需全局按名停栈用
+  `--stop --all` / `-Stop -All`（会停所有同名 dev 栈，慎用）
 - 未设置且不经过脚本时默认 `~/.dztrader/`
 - 部署到其他电脑时，目标机需要设置此环境变量（绝对路径）或用默认路径
 

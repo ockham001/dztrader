@@ -19,10 +19,13 @@
   后与目标配置路径 OrdinalIgnoreCase 精确比较，只有匹配才 Stop-Process -Force。
   属于其它 home/worktree（如 .cache\verify_run 隔离栈）、CommandLine 缺失或没有配置路径
   （无法证明归属）、或 CIM 不可用 → 一律不杀，仅打印提示（宁留提示）；随后仍以目标
-  DZTRADER_HOME 运行 master --cleanup-orphans（只清理目标 home 的 children.db）。
+  DZTRADER_HOME 运行 master --cleanup-orphans（只操作目标 home 的 children.db：读取并清空
+  children 表，不碰其它 home）。
+  若停栈后目标 home 仍有 master 未退出：打印 warning（含 remaining=N），-Stop 退出 1、
+  构建预检中止 build/install（不继续），均不打印「已停止」；无残留才打印「已停止」并返回 0。
   -All 仅可与 -Stop 同用：保留旧按名全局强杀行为（不分 home/路径），并打印醒目警告。
   默认构建路径的停栈预检按同一 CIM 归类：只停目标 home 的 master；他栈/无法证明归属
-  只提示、不停，继续构建。
+  只提示、不停，继续构建；目标 home 的停栈返回失败则中止构建。
   停栈后复核口径：Get-Process -Name dztraderd / Get-Process -Name dzweb。
   DSH 每个 bash 调用是独立 PID namespace：跨调用看不到别的 namespace 的进程，
   -Stop 只能看到当前会话可见、可证明属于目标 home 的 master。
@@ -237,7 +240,8 @@ function Stop-DzTargetStack {
         Wait-DzProcessesExit -ProcessIds @($stopped.ToArray()) -TimeoutSeconds 5
     }
 
-    # cleanup-orphans 仍以目标 DZTRADER_HOME 运行：只读目标 home 的 children.db，清理目标 home 子进程。
+    # cleanup-orphans 仍以目标 DZTRADER_HOME 运行：只操作目标 home 的 children.db
+    # （读取并清空 children 表），不碰其它 home 的 children.db/子进程。
     if (Test-Path $master_exe) {
         Write-Host "清理目标 home 僵尸子进程 | home=$env:DZTRADER_HOME" -ForegroundColor Cyan
         & $master_exe --cleanup-orphans 2>&1 | Out-Host
@@ -251,7 +255,12 @@ function Stop-DzTargetStack {
     }
     Write-Host "stop summary: home=$env:DZTRADER_HOME target=$($stopped.Count) skipped_other_home=$($otherIds.Count) skipped_unknown=$($unknownIds.Count) still_alive=$($stillAlive.Count)" -ForegroundColor Cyan
     Write-Host "复核口径: Get-Process -Name dztraderd / Get-Process -Name dzweb；-Stop 只看得到当前会话可见、且可证明属于目标 home 的 master" -ForegroundColor Cyan
+    if ($stillAlive.Count -gt 0) {
+        Write-Host "warning: 目标 home 的 dev 栈未停干净 | home=$env:DZTRADER_HOME remaining=$($stillAlive.Count)（已强制终止）" -ForegroundColor Red
+        return $false
+    }
     Write-Host "已停止 (scope=target-home)" -ForegroundColor Green
+    return $true
 }
 
 # -Stop -All：显式的旧全局逃生口（按名强杀所有 dztraderd，不分 home/路径）。
@@ -281,7 +290,9 @@ if ($Stop -and $All) {
 
 # -Stop：只停 DZTRADER_HOME 等于目标 home 的 master（#1152）。
 if ($Stop) {
-    Stop-DzTargetStack -TargetConfigPath $master_config
+    if (-not (Stop-DzTargetStack -TargetConfigPath $master_config)) {
+        exit 1
+    }
     exit 0
 }
 
@@ -310,7 +321,10 @@ if (-not $NoBuild) {
     }
     if ($targetMasterCount -gt 0) {
         Write-Host "检测到目标 home 的 master 正在运行，只停目标栈再重建（避免 install 覆盖运行中的文件）" -ForegroundColor Yellow
-        Stop-DzTargetStack -TargetConfigPath $master_config
+        if (-not (Stop-DzTargetStack -TargetConfigPath $master_config)) {
+            Write-Host "error: 目标 home 的 dev 栈未停干净，中止构建（避免 install 覆盖运行中文件）；请复核后重试: .\scripts\run-dev.ps1 -Stop" -ForegroundColor Red
+            exit 1
+        }
     }
 
     & "$PSScriptRoot\build.ps1" -Config $Config
