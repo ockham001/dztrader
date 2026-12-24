@@ -59,7 +59,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`git diff` / `git show` / `git log` / `git status` / `git grep` / `gh issue view` / `ls` /
   `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
-- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr-number>`（PR 号）或 `--evidence <run-id>`（run id / run URL），可加 `[--attempt N] [--json]`
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
@@ -117,7 +117,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
-- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr-number>`（PR 号）或 `--evidence <run-id>`（run id / run URL），可加 `[--attempt N] [--json]`
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
@@ -156,7 +156,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
-- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr-number>`（PR 号）或 `--evidence <run-id>`（run id / run URL），可加 `[--attempt N] [--json]`
   与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）

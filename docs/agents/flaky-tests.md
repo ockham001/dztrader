@@ -10,7 +10,7 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
    重跑后绿。**一次红就开票是噪音**，只有 rerun 绿才登记。
 2. 登记到下面的表：测试名（文件:用例）、平台/分片、症状、**两次 attempt 的 run/job 链接**、处置状态。
    `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。两次 attempt 的 run 链接与
-   job databaseId 用 `./scripts/wait-ci.sh --evidence <run|pr> --attempt <n>`（#710）取证
+   job databaseId 用 `./scripts/wait-ci.sh --evidence <run-id>`（run id / run URL）或 `--evidence <pr-number>`（PR 号）并加 `--attempt <n>`（#710）取证
    （job 链接按 `<run-url>/job/<databaseId>` 自拼）。登记行（含补登记票转抄的评论原文）落表前，路径与行号必须在当前 HEAD 核实（`git ls-files` / `git grep -n` / `git show HEAD:<file>`）；已证伪的路径/行号按代码现状修正并在票内记录，AC 不要求保留已证伪的原文（与 AGENTS §三.5 一致）。
    - **登记载体：撞到它的那张票就是载体，登记行随该票的 PR 一起提交。** 即使 flake 与本票
      改动无关，这一行也**不算 scope creep、不占本票写作用域**——它是本文件的强制义务，不是
@@ -68,7 +68,7 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
 ## 相关
 
 - 重跑入口（红 → 只重跑失败 job）：[`scripts/wait-ci.sh`](../../scripts/wait-ci.sh) 的 `--rerun-failed`（等 run 结束 → 只重跑失败 job → 继续等）。
-- **取证入口**（#710）：`wait-ci.sh --evidence <pr|run> [--attempt N] [--json]` —— 只读快照，输出可直接贴
+- **取证入口**（#710）：`wait-ci.sh --evidence <pr-number>`（PR 号）或 `--evidence <run-id>`（run id / run URL），可加 `[--attempt N] [--json]` —— 只读快照，输出可直接贴
   issue/PR 的 Markdown 表：run id/url、head sha、attempt、每 job 的 name / job databaseId / conclusion /
   起止时间 / `ran` / 失败 step，以及 `gh run rerun <run> --job <id>` 命令模板。`ran=yes` 表示该 job 在本
   attempt 真执行过（其余是沿用更早 attempt 的快照或 skipped）；它**只是取证形态，不是 flaky 判定口径**（判定见规则 1）。
