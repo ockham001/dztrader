@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pre-commit — 提交前的快速机械检查（由 setup 安装：git config core.hooksPath .githooks）。
 #
-# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5–6.5s，见下方 #988 / #1147 段）：
+# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5–7s，见下方 #988 / #1147 / #1154 段）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
 #   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
 #     （只判 staged 的 TU；找不到编译数据库时打印一次提示后跳过，不阻断——全新 clone
@@ -17,8 +17,8 @@
 #     docs/unit-test-standard.md：scripts/check_shared_test_headers.py（工作区全仓扫描；
 #     R4/R6 违规阻断并给修复路径，见下方 #1147 段）
 #   - staged/deleted 路径不在 third_party/ 或检查器自身（即任何会影响 tracked 文本的
-#     路径）：scripts/check_glossary_avoid_terms.py（工作区全仓扫描；ENFORCED 词表命中
-#     阻断并给修复路径，见下方 #1154 段）
+#     路径）：scripts/check_glossary_avoid_terms.py（工作区全仓扫描；ENFORCED /
+#     CODE_PATH_ENFORCED 词表命中阻断并给修复路径，见下方 #1154 段）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
 # COMMIT_EDITMSG，此处读不到本次标题（#265 实测踩坑）。

@@ -197,6 +197,7 @@ class GlossaryAvoidTermsHookWiringTest(unittest.TestCase):
             stub_stdout="OK: 999 tracked text file(s) scanned, 0 avoided-term hits")
         self._assert_invoked_full(calls)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "", "hook must not write checker output to stdout")
         self.assertNotIn("tracked text file(s) scanned", proc.stderr)
 
     def test_staged_trigger_paths(self) -> None:
