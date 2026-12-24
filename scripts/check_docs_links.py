@@ -25,8 +25,17 @@ finding 是 `stores/logs.ts` 注释引用 `契约 strategy §5`（该契约根�
 反引号符号的缺失错误，检查器同时汇总打印待实现清单；符号实现落地后标注必须移除（否则
 报 stale 标注错误），标记出现在其它活跃文档或标注格式非法同样报错。判定口径、白名单与
 冻结归档/ADR 豁免均不变。
+
+CMake glob 测试 target（issue #1142）：`file(GLOB ... tests/*_test.cpp)` + `foreach` +
+`get_filename_component(... NAME_WE)` + `dz_add_test(<prefix>_${testname})` 在 CMake
+配置期拼出的测试目标名（如 dzweb_xxx_test）是 build 目标名、不是源码 token；旧符号
+检查会把文档里的反引号引用误报为缺失符号。code_token_index 现在从各 CMakeLists.txt
+按实际 glob 匹配到的文件推导这些目标名并入符号索引；推导要求目标确实由该 CMakeLists
+的 foreach + dz_add_test 生成，伪造的 *_test 名与普通缺失符号仍报
+`backticked symbol not found in code`。
 """
 
+import glob
 import os
 import re
 import subprocess
@@ -72,6 +81,22 @@ HASH_COMMENT_FILES = ("CMakeLists.txt",)
 # 本检查器源码不参与 token 索引（理由见 code_token_index）。
 CHECKER_REL_PATH = "scripts/check_docs_links.py"
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# CMake glob 生成的测试 target（issue #1142）：测试目标名由 file(GLOB ... tests/*_test.cpp)
+# + foreach + get_filename_component(... NAME_WE) + dz_add_test(<prefix>_${testname}) 在
+# CMake configure 期拼出，不是源码 token；文档用反引号引用时需从 CMakeLists.txt 推导。
+# 只推导「实际 glob 匹配到的文件 × dz_add_test 里真实写出的前缀」——伪造的 *_test 名和
+# 普通缺失符号仍按缺失符号报错，不能仅凭 *_test 后缀放行。
+CMAKE_GLOB_RE = re.compile(
+    r"\bfile\s*\(\s*GLOB\s+([A-Za-z0-9_]+)([^)]*)\)",
+    re.IGNORECASE | re.DOTALL)
+CMAKE_QUOTED_ARG_RE = re.compile(r'"([^"]+)"')
+CMAKE_FOREACH_TOKEN_RE = re.compile(r"\b(foreach|endforeach)\s*\(", re.IGNORECASE)
+CMAKE_FOREACH_HEAD_RE = re.compile(
+    r"\s*([A-Za-z0-9_]+)\s+\$\{([A-Za-z0-9_]+)\}\s*$")
+CMAKE_NAME_WE_RE = re.compile(
+    r"\bget_filename_component\s*\(\s*([A-Za-z0-9_]+)\s+\$\{([A-Za-z0-9_]+)\}\s+"
+    r"NAME_WE\s*\)", re.IGNORECASE)
+CMAKE_DZ_ADD_TEST_RE = re.compile(r"\bdz_add_test\s*\(\s*([^\s)]+)", re.IGNORECASE)
 # 显式白名单：文档有意引用、但代码里查不到的「环境/工单/计划/外部工具」名词。
 # 判据与 check_backticked_paths 一致——只有「环境里能查到，或明确是计划/外部名词」才豁免。
 # 默认**不豁免**已实现后又删掉的符号（那正是要抓的漂移）；唯一例外是文档把历史符号
@@ -565,6 +590,104 @@ def _walk_repo_files(root):
         return found
 
 
+def _strip_cmake_comments(text):
+    """Blank CMake `#` line comments outside quoted arguments, keeping text length."""
+    out = []
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_quote = not in_quote
+            out.append(ch)
+        elif ch == "#" and not in_quote:
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            out.append(" " * (end - i))
+            i = end
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _cmake_foreach_blocks(text):
+    """Yield ``(header, body)`` for each foreach()...endforeach() block."""
+    stack = []
+    for m in CMAKE_FOREACH_TOKEN_RE.finditer(text):
+        if m.group(1).lower() == "foreach":
+            close = text.find(")", m.end())
+            if close == -1:
+                continue
+            stack.append((m.end(), close))
+        elif stack:
+            header_start, header_end = stack.pop()
+            close = text.find(")", m.end())
+            body_end = close if close != -1 else len(text)
+            yield text[header_start:header_end], text[header_end + 1:body_end]
+
+
+def cmake_glob_test_targets(cmake_dir, text, root):
+    """Derive test target names created by CMake glob + foreach + dz_add_test.
+
+    ``file(GLOB <var> ... tests/*_test.cpp)`` feeds ``foreach(<loop> ${<var>})``;
+    inside, ``get_filename_component(<name> ${<loop>} NAME_WE)`` yields each file
+    stem and ``dz_add_test(<prefix>${<name>} ...)`` builds the target name at
+    configure time. Only targets backed by an actual glob-matched file are
+    returned, so a forged ``*_test`` name cannot pass just by looking like one.
+    """
+    clean = _strip_cmake_comments(text)
+    globs = {}
+    for m in CMAKE_GLOB_RE.finditer(clean):
+        patterns = CMAKE_QUOTED_ARG_RE.findall(m.group(2))
+        if patterns:
+            globs.setdefault(m.group(1), []).extend(patterns)
+    if not globs:
+        return set()
+    cmake_dir = os.path.abspath(cmake_dir)
+    root = os.path.abspath(root)
+    targets = set()
+    for header, body in _cmake_foreach_blocks(clean):
+        head = CMAKE_FOREACH_HEAD_RE.match(header)
+        if not head:
+            continue
+        loopvar, listvar = head.group(1), head.group(2)
+        patterns = globs.get(listvar)
+        if not patterns:
+            continue
+        name_match = CMAKE_NAME_WE_RE.search(body)
+        if not name_match or name_match.group(2) != loopvar:
+            continue
+        namevar = name_match.group(1)
+        stems = set()
+        for pattern in patterns:
+            resolved = (pattern
+                        .replace("${CMAKE_CURRENT_SOURCE_DIR}", cmake_dir)
+                        .replace("${CMAKE_CURRENT_LIST_DIR}", cmake_dir)
+                        .replace("${CMAKE_SOURCE_DIR}", root)
+                        .replace("${PROJECT_SOURCE_DIR}", root))
+            if not os.path.isabs(resolved):
+                resolved = os.path.join(cmake_dir, resolved)
+            for path in glob.glob(resolved):
+                if os.path.isfile(path):
+                    stems.add(os.path.splitext(os.path.basename(path))[0])
+        if not stems:
+            continue
+        placeholder = "${" + namevar + "}"
+        for add in CMAKE_DZ_ADD_TEST_RE.finditer(body):
+            raw = add.group(1).strip("\"'")
+            if placeholder not in raw:
+                continue
+            if "${" in raw.replace(placeholder, ""):
+                continue  # 其它未解析的 CMake 变量：宁可不推导也不猜
+            for stem in stems:
+                targets.add(raw.replace(placeholder, stem))
+    return targets
+
+
 def code_token_index(root):
     """Collect every identifier appearing in code/build/config text under root."""
     tokens = set()
@@ -574,7 +697,10 @@ def code_token_index(root):
             continue
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
-                tokens.update(TOKEN_RE.findall(fh.read()))
+                text = fh.read()
+            tokens.update(TOKEN_RE.findall(text))
+            if name == "CMakeLists.txt":
+                tokens.update(cmake_glob_test_targets(root, text, root))
         except OSError:
             continue
     for scan_root in SYMBOL_SCAN_ROOTS:
@@ -593,7 +719,10 @@ def code_token_index(root):
                 try:
                     with open(os.path.join(dirpath, filename), encoding="utf-8",
                               errors="replace") as fh:
-                        tokens.update(TOKEN_RE.findall(fh.read()))
+                        text = fh.read()
+                    tokens.update(TOKEN_RE.findall(text))
+                    if filename == "CMakeLists.txt":
+                        tokens.update(cmake_glob_test_targets(dirpath, text, root))
                 except OSError:
                     continue
     return tokens
@@ -1283,13 +1412,99 @@ def selftest():
             print("selftest FAIL: misplaced marker must not exempt/list symbols; got:",
                   misplaced_by_file, misplaced_pending)
             return 1
+
+        # CMake glob 生成的测试 target（#1142）：file(GLOB ... tests/*_test.cpp) + foreach +
+        # dz_add_test(<prefix>_${testname}) 在 configure 期拼出的目标名不是源码 token，
+        # 旧检查器把文档里的反引号引用误报为缺失符号。只接受由实际 glob 命中文件推导出的
+        # 目标名；伪造 target 与普通缺失符号仍必须被报。
+        with open(os.path.join(tmp, "apps", "demo", "CMakeLists.txt"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("\n".join([
+                "file(GLOB DEMO_TESTS CONFIGURE_DEPENDS",
+                '    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")',
+                "foreach(testfile ${DEMO_TESTS})",
+                "    get_filename_component(testname ${testfile} NAME_WE)",
+                "    dz_add_test(dzdemo_${testname} SOURCES ${testfile})",
+                "endforeach()",
+                "file(GLOB DEMO_PATTERN_TESTS CONFIGURE_DEPENDS",
+                '    "${CMAKE_CURRENT_SOURCE_DIR}/tests/alpha_*_test.cpp"',
+                '    "${CMAKE_CURRENT_SOURCE_DIR}/tests/widget_test.cpp")',
+                "foreach(testfile ${DEMO_PATTERN_TESTS})",
+                "    get_filename_component(testname ${testfile} NAME_WE)",
+                "    dz_add_test(dzdemo_md_${testname} SOURCES ${testfile})",
+                "endforeach()",
+                "",
+            ]))
+        os.makedirs(os.path.join(tmp, "apps", "demo", "tests"))
+        for fixture_test in ("widget_test.cpp", "other_test.cpp", "alpha_one_test.cpp"):
+            with open(os.path.join(tmp, "apps", "demo", "tests", fixture_test),
+                      "w", encoding="utf-8") as fh:
+                fh.write("// fixture test source\n")
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("\n".join([
+                "`dzdemo_widget_test` / `dzdemo_other_test` / `dzdemo_md_alpha_one_test` / "
+                "`dzdemo_md_widget_test` 由 CMake glob 生成 → 通过。",
+                "`dzdemo_md_other_test` 不匹配第二组 glob → 必须报。",
+                "`dzdemo_forged_test` 无法由 glob 推导 → 必须报。",
+                "`ordinary_missing_symbol` 普通缺失符号 → 必须报。",
+                "",
+            ]))
+        glob_errors = check_backticked_symbols(["docs/components/sample.md"], tmp)
+        if len(glob_errors) != 3 or not all(
+                tok in " ".join(glob_errors) for tok in
+                ("dzdemo_md_other_test", "dzdemo_forged_test",
+                 "ordinary_missing_symbol")):
+            print("selftest FAIL: glob-generated test target must pass while forged "
+                  "target and ordinary missing symbols are still flagged; got:",
+                  glob_errors)
+            return 1
+        if any("dzdemo_widget_test" in err or "dzdemo_other_test" in err
+               or "dzdemo_md_alpha_one_test" in err
+               or "dzdemo_md_widget_test" in err for err in glob_errors):
+            print("selftest FAIL: derived glob test targets must not be reported; got:",
+                  glob_errors)
+            return 1
+
+        # 实测命中的三个 dzweb 目标名（#1142）：临时复刻 apps/webui 的 glob + foreach
+        # 写法验证它们可由 glob 推导，不依赖具体文档是否保留反引号。
+        os.makedirs(os.path.join(tmp, "apps", "webui", "tests"))
+        with open(os.path.join(tmp, "apps", "webui", "CMakeLists.txt"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("\n".join([
+                "file(GLOB WEBUI_TESTS CONFIGURE_DEPENDS",
+                '    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")',
+                "foreach(testfile ${WEBUI_TESTS})",
+                "    get_filename_component(testname ${testfile} NAME_WE)",
+                "    dz_add_test(dzweb_${testname}",
+                "        SOURCES ${testfile} ../master/tests/test_main.cpp",
+                "        LABELS fast)",
+                "endforeach()",
+                "",
+            ]))
+        for fixture_test in ("logical_position_service_test.cpp",
+                             "system_alerts_checks_test.cpp",
+                             "system_alerts_service_test.cpp"):
+            with open(os.path.join(tmp, "apps", "webui", "tests", fixture_test),
+                      "w", encoding="utf-8") as fh:
+                fh.write("// fixture test source\n")
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("`dzweb_logical_position_service_test`、"
+                     "`dzweb_system_alerts_checks_test`、"
+                     "`dzweb_system_alerts_service_test` 由 CMake glob 生成 → 通过。\n")
+        webui_errors = check_backticked_symbols(["docs/components/sample.md"], tmp)
+        if webui_errors:
+            print("selftest FAIL: glob-generated dzweb test targets must pass; got:",
+                  webui_errors)
+            return 1
     print("selftest OK: symbol check detects missing symbols; path check covers regression + "
           "untracked-but-present files; section check catches stale §N in active docs "
           "(including the '§N 第 M 条' hint for ordered-list items); "
           "source-comment check catches stale contract refs and ignores strings; "
           "table check catches unescaped column-splitting pipes and headers without a "
           "separator row (blank line breaks the table?); pending-symbol check "
-          "accepts planned contract symbols and rejects stale/malformed/misplaced markers")
+          "accepts planned contract symbols and rejects stale/malformed/misplaced markers; "
+          "CMake glob-generated test targets are accepted while forged targets and "
+          "ordinary missing symbols are still flagged")
     return 0
 
 
