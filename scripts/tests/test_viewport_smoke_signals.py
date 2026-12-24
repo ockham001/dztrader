@@ -40,12 +40,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "apps" / "webui" / "frontend" / "scripts" / "viewport-smoke.mjs"
 
-# 与 viewport-smoke.mjs 的 SIGNAL_EXIT_CODES 同口径（POSIX 128+signum）
+# 与 viewport-smoke.mjs 的 SIGNAL_EXIT_CODES 同口径（POSIX 128+signum）。
+# Windows 的 Python signal 模块没有 SIGHUP，不能在模块导入期无条件取 signal.SIGHUP
+# （否则 Windows 上 unittest discover 会在 import 阶段 AttributeError，skip 守卫来不及生效）。
+SIGHUP = getattr(signal, "SIGHUP", None)
 EXPECTED_EXIT = {
     signal.SIGINT: 130,
     signal.SIGTERM: 143,
-    signal.SIGHUP: 129,
 }
+if SIGHUP is not None:
+    EXPECTED_EXIT[SIGHUP] = 129
 
 POSIX_ONLY = sys.platform != "win32"
 
@@ -287,8 +291,10 @@ class ViewportSmokeSignalTest(unittest.TestCase):
     def test_sigint_cleans_temp_tree_and_chrome(self) -> None:
         self._assert_signal_cleanup(signal.SIGINT)
 
+    @unittest.skipIf(SIGHUP is None, "当前平台没有 SIGHUP")
     def test_sighup_cleans_temp_tree_and_chrome(self) -> None:
-        self._assert_signal_cleanup(signal.SIGHUP)
+        assert SIGHUP is not None
+        self._assert_signal_cleanup(SIGHUP)
 
     def test_help_documents_keep_open_residue(self) -> None:
         proc = subprocess.run(
