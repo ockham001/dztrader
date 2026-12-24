@@ -339,7 +339,7 @@ protected:
         start_gateway_impl(std::move(factory), &backend_);
     }
 
-    /// 空工厂路径：`MdApi::connect()` 走静态 `CThostFtdcMdApi::CreateFtdcMdApi`（链到假库，
+    /// 空工厂路径：`MdApi::connect()` 走静态 `CThostFtdcMdApi::CreateFtdcMdApi`（链到假 CTP 库，
     /// 绑定进程级 `factory_backend()`）。
     void start_gateway_without_factory() {
         factory_backend().reset();
