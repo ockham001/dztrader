@@ -888,6 +888,36 @@ TEST_F(TdPositionLifecycleTest, QueryAggregationUsesTodayPositionNotStaticYdPosi
         << "current yd = Position - TodayPosition, not the static YdPosition (6)";
 }
 
+TEST_F(TdPositionLifecycleTest, DceGenericCloseSequenceKeepsTodayBucket) {
+    // SimNow 实盘样本（jm2701，2026-12-25）：基准空 15 手全昨仓；随后两笔通用 Close 平仓
+    // 都按 DCE 先开先平扣减昨仓，卖开 1 手留在今仓。最终应为 总 14 / 今 1 / 昨 13；
+    // 若按今→昨溢出，会写成 总 14 / 今 0 / 昨 14。
+    register_instrument("jm2701", "DCE");
+    backend().trading_account_query_return_code = -1;  // 资金查询发送被拒 → 失败降级
+    feed_position_snapshot({position_row("jm2701", 15, 15, 15.0 * 60.0 * 1539.0, /*is_last=*/true,
+                                         THOST_FTDC_PD_Short, /*exchange_id=*/"DCE")});
+    (void)read_frame_instruments();  // 丢弃基准帧，只看成交增量
+
+    auto close_first = trade_row("jm2701", "T001", 1, 1534.0, "DCE", THOST_FTDC_D_Buy);
+    close_first.trade.OffsetFlag = THOST_FTDC_OF_Close;
+    session_->on_rtn_trade(close_first);
+    session_->on_rtn_trade(trade_row("jm2701", "T002", 1, 1536.0, "DCE", THOST_FTDC_D_Sell));
+    auto close_second = trade_row("jm2701", "T003", 1, 1537.0, "DCE", THOST_FTDC_D_Buy);
+    close_second.trade.OffsetFlag = THOST_FTDC_OF_Close;
+    session_->on_rtn_trade(close_second);
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT volume FROM positions WHERE instrument_id='jm2701' AND"
+                         " direction=-1"),
+              14);
+    EXPECT_EQ(scalar_int("SELECT today_volume FROM positions WHERE instrument_id='jm2701' AND"
+                         " direction=-1"),
+              1);
+    EXPECT_EQ(scalar_int("SELECT yd_volume FROM positions WHERE instrument_id='jm2701' AND"
+                         " direction=-1"),
+              13);
+}
+
 TEST_F(TdPositionLifecycleTest, ShfeTwoRowQueryAggregatesTodayRowAndYesterdayRow) {
     // SHFE/INE 同一（合约, 方向）分两行返回：今仓行（Position=TodayPosition=5）+ 昨仓行
     // （Position=剩余昨 3、TodayPosition=0、静态 YdPosition=5，即今日已平昨 2 手）。

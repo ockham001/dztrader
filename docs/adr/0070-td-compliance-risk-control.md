@@ -80,3 +80,7 @@ Accepted（2026-12-03，来自 #575；用户 2026-12-02 逐条拍板）
 - 帧契约：[td-risk-reject](../frame_contracts/td-risk-reject.md)、[td-status](../frame_contracts/td-status.md)、[td-order](../frame_contracts/td-order.md)、[td-config](../frame_contracts/td-config.md)、[notify-ui](../frame_contracts/notify-ui.md)、[rest](../frame_contracts/rest.md) §2.9.5、[webui-ws](../frame_contracts/webui-ws.md) §5
 - 相关 ADR：[0067](0067-td-parent-order-aggregation.md)（父单聚合——「两种计数口径并存」的由来）、[0068](0068-trading-rules-tiered-config.md)（三层配置与 `risk_enabled` 拍平）、[0069](0069-td-auto-offset-resolution.md)（AUTO 解析——拆 leg 使「按报文计数」成为必要）、[0053](0053-td-interface-explicit-lifecycle.md)（账户/接口生命周期——决策 7 的强制退出复用既有链路，暂停手段与「临时停交易 = 登出 + 禁用账户」衔接）、[0050](0050-stats-order-id-watermark-no-periodic-reconcile.md)（现有统计水位判据，本 ADR 不复用）、[0059](0059-login-failure-stops-at-failed-stage.md) 与 [0058](0058-account-status-gateway-name-semantics.md)（连接状态链路）、[0066](0066-webui-product-boundary-ops-manual-orders.md)（WebUI 产品边界）
 - 落地：[#574](https://github.com/ockham001/dztrader/issues/574)
+
+## Amend（#1165，2026-12-25，实盘验证）：非 SHFE 扣减方向结案
+
+**Consequences 中「非 SHFE 扣减方向仍未验证」一项结案**：普通平仓按先开先平（昨仓先于今仓），见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md) 与 [ADR 0069 Amend](0069-td-auto-offset-resolution.md)。`'2'`（`PartTradedNotQueueing`）终态性仍未验证，原决策不变。

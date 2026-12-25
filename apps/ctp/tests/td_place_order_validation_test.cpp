@@ -448,11 +448,12 @@ protected:
                                                       int32_t yd,
                                                       double cost,
                                                       char posi_direction,
-                                                      bool is_last) {
+                                                      bool is_last,
+                                                      const char* exchange_id = "CFFEX") {
         OnRspQryInvestorPositionField f{};
         CThostFtdcInvestorPositionField p{};
         std::strcpy(p.InstrumentID, instrument.c_str());
-        std::strcpy(p.ExchangeID, "CFFEX");
+        std::strcpy(p.ExchangeID, exchange_id);
         std::strcpy(p.InvestorID, "acc1");
         p.Position = volume;
         p.TodayPosition = volume - yd;
@@ -2618,8 +2619,9 @@ TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentB
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_TODAY,
                                      DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
     // 今 3、昨 3（总持仓 6）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq today_close = make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT,

@@ -256,8 +256,8 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 - **模型**（`apps/ctp/td/td_position.{h,cpp}`，纯 C++ 内部结构，不进公开头/SHM）：按合约 `PositionHolding` 维护多/空两侧 `PositionSide {today, yd, price, frozen_td, frozen_yd, seq}`（`volume = today + yd` 派生）与活动平仓挂单表（按合约隔离）。任一业务字段变化才取新 seq 推 2002 + `Kind::Position` upsert，未变化不推不落；原 `PositionMirror` 删除（差异/seq 职责并入 `PositionSide`）。`DzPositionDetail` 与 `ReqQryInvestorPositionDetail` 链路整体移除。
 - **查询建基准**：`ReqQryInvestorPosition` 响应按 (instrument, direction) 多行合并，`is_last` 一次性应用（volume/yd/price 以快照为准；frozen 不由快照覆盖）。**只在登录 / 重连时发起**——这是持仓的唯一权威初始值。CTP `PositionCost` 为金额，均价按 `均价 = PositionCost / (持仓量 × 合约乘数)` 换算（合约乘数取自合约查询映射，缺乘数时均价留 0）。**今昨口径**：`today = TodayPosition`、`yd = Position - TodayPosition`（`YdPosition` 是交易日开始时的静态昨仓，平昨后不减少，不得用于当前昨仓）。差异侧推 2002 + `Kind::Position` upsert，消失 side 发 volume=0 帧（只推零帧、不 upsert，行由重灌 DELETE 兜底）；首个成功查询强制 `PositionRebuild` 重灌，后续查询仅在存在差异/消失时重灌（重连即是新基准，见下）。就绪前成交/委托的持仓增量一律不应用，首个成功查询统一重建。
 - **基准查询失败即登录失败**：重试 3 次、间隔 3 秒；仍失败则停在当前进度、不转 Ready、推 ERROR 通知，由用户处理。`is_last` 正常到达但零行 = **成功**（空账户合法，"查不到"不是失败）。
-- **成交增量**：OPEN 增今仓、均价加权；平今/平昨按标志；非 SHFE generic CLOSE 今→昨溢出，SHFE generic CLOSE 减昨；量归零时均价清零，异常负值夹到 0 + WARN。登录缓冲重放阶段（kReplay）只应用委托状态、跳过成交，避免与查询快照双重计数。
-- **冻结**：只由活动平仓挂单（含外部单）本地推导 `volume - volume_traded`，今仓优先、溢出到昨、按量夹取；拒绝/撤单/全成释放。登录种入按当前交易日过滤，CTP 冻结总量不符仅 WARN。
+- **成交增量**：OPEN 增今仓、均价加权；平仓递减今昨——SHFE/INE 按标志（`CloseToday` 只平今，普通 `Close`/`CloseYesterday` 只平昨），其余交易所的任意平仓标志均按先开先平（昨仓先于今仓、昨仓耗尽后溢至今仓，见 ADR 0049 Amend）；量归零时均价清零，异常负值夹到 0 + WARN。登录缓冲重放阶段（kReplay）只应用委托状态、跳过成交，避免与查询快照双重计数。
+- **冻结**：只由活动平仓挂单（含外部单）本地推导 `volume - volume_traded`，按与成交相同的交易所顺序分配到今昨桶（SHFE/INE 按标志、普通 `Close` 只冻昨；其余交易所先冻昨、耗尽后溢至今）、按量夹取；拒绝/撤单/全成释放。登录种入按当前交易日过滤，CTP 冻结总量不符仅 WARN。
 - **日切**：today→yd、清挂单冻结，变化侧按上规则推帧/落库。**会话不得跨交易日**（ADR 0049 决策 5 / 契约 td-data-sync §3 §7）：`OrderManager::on_rtn_order` / `on_rtn_trade` 在入口（登录缓冲重放之前）校验回报自带的 `TradingDay` 能否自证等于会话交易日（`AccountSession` 仅薄转发）——空值 / 无法解析 / 不相等一律记 ERROR（`reason=empty/unparsable/mismatch`，会话未建立为 `session_unknown`）+ 推 ERROR 常驻 toast 通知，并经 `OrderManager::request_cross_day_logout` 置登出请求；`TdApi::dispatch` 在本次事件处理完、用完会话后经 `AccountSession::take_cross_day_logout_request`（薄转发 `order_manager_`）取走请求，走既有 `disconnect_account_by_id`（推 Offline + erase）主动登出，重登由自动调度在下一个 `login_time` 触发。被拒回报**丢弃**（不分配 seq / 不推帧 / 不落库）；同一会话只登出一次。判定纯逻辑在 `judge_report_trading_day`（`td_account_session_pure`，可单测）。
 - **无周期查询**（[ADR 0049](../adr/0049-position-pure-incremental-no-periodic-query.md)）：持仓不再有任何定时重查，取消 60s 周期查询与其配置项、以及登录失败后的两条补查重试链。代价是**失去自愈**——增量累积误差、私有流缺口会持续到下一次登录的基准查询。相应地，正确性依赖两条前提：会话不跨交易日（期权行权/履约/到期、盘后自动组合零回调，只能由次日登录吸收）、私有流按投资者级推送（外部单与自营单同权实时进账）。
 - **外部单与自营单同权**：`OrderRef` 在本地映射中找不到的**委托**回报、或映射里没有策略归属的**成交**回报，按外部单处理（策略标识 `/external`），走与自营单完全相同的持仓路径，不做 `FrontID/SessionID` 过滤；套保仓（`HedgeFlag != 投机`）全部计入，不静默丢弃。**假设失效的运行期告警**（ADR 0049 / 契约 td-data-sync §7）：登录重放里新出现的外部委托，若其柜台时间不晚于本会话最后一条**实时**回报的柜台时间——说明那一刻本会话已在收实时流、按投资者级假设该单本应已实时到达并落库（落库即命中重放过滤器被吞，走不到告警）——记 ERROR 并累计计数，通知按 5 分钟窗口限频。晚于最后实时回报的记录可能是断线窗口内别的终端下的单，不告警（只会漏报、不会误报）。判据基准存在 `OrderManager`（`order_ref_map_` 与实时回报时间基准）里，**只有会话存活期间的 CTP 自动重连**才保留它；调度登出会重建 `AccountSession` 及其 `OrderManager`，此时无从比较（保守静默）。外部单的映射条目同样带会话维度（回报自带 `FrontID`/`SessionID`），因此两套栈的同号外部单不会互相覆盖（#810）。**成交回报没有 `FrontID`/`SessionID` 字段**（CTP `CThostFtdcTradeField`），因此成交侧定位先按**跨会话唯一的 `OrderSysID`** 反查、再退到「该 `OrderRef` 跨会话只对应唯一 `order_id`」时才采用的唯一性反查；两者都不成立（两会话同号且各有 `order_id`）时按外部单处理——有歧义不猜。
@@ -290,9 +290,9 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 ### 已知限制（持仓）
 
-- **今昨冻结未拆分落库**：**交易库 `positions` 表只有 `frozen_volume` 单列**（schema v3 只把 `instruments` 迁出交易库，这张表不变）。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（今仓优先、溢出到昨），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
+- **今昨冻结未拆分落库**：**交易库 `positions` 表只有 `frozen_volume` 单列**（schema v3 只把 `instruments` 迁出交易库，这张表不变）。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（按交易所平仓扣减顺序分配：SHFE/INE 按标志，其余先昨后今溢出），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
 - **旧会话残留写入无自愈路径**：跨进程旧会话已入队未提交的 persist 任务可能晚于新会话整组替换落地 → 当日持仓回到旧值，**要等到下一次完整成功查询（下一次登录 / 重连）才被替换**；不丢行、不产生键冲突（《帧契约：TD 数据同步》§7、ADR 0049）。
-- 其余持仓准确性边界（增量累积误差与私有流缺口无自愈、非 SHFE generic 平仓今昨归属为本地约定、期权行权/履约/到期与盘后自动组合依赖次日登录吸收、套利组合行不统计、资金刷新的事件缺失窗口）见《帧契约：TD 数据同步》§7。
+- 其余持仓准确性边界（增量累积误差与私有流缺口无自愈、期权行权/履约/到期与盘后自动组合依赖次日登录吸收、套利组合行不统计、资金刷新的事件缺失窗口）见《帧契约：TD 数据同步》§7。
 
 ### 资金快照（#250 / ADR 0055 锁定的行为）
 

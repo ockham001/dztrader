@@ -66,3 +66,9 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 - 快照生命周期与准确性边界：[ADR 0045](0045-trading-account-identity-lifecycle-and-accuracy.md)
 - 契约：[td-data-sync](../frame_contracts/td-data-sync.md)、[td-config](../frame_contracts/td-config.md)
 - 参考实现：旧版 DzTrader3（20230813 实盘版，进程内无周期查询、每日重登录吸收盘后变化）；vnpy `vnpy/trader/converter.py` 的今昨与冻结语义
+
+## Amend（#1165，2026-12-25，实盘验证）：非 SHFE/INE 平仓今昨归属改为先昨后今
+
+**Consequences 中「非 SHFE 交易所的 generic 平仓今昨归属是本地约定（先今后昨溢出）」作废。** 2026-12-25 在 SimNow 对 `jm2701`（DCE）只读取证：日初空仓 15 手全部为昨仓；成交序列为 14:56 买平 1 手、14:58 卖开 1 手、14:58:38 买平 1 手（两笔平仓均为普通 `Close`）；CTP `InvestorPosition` 返回 `Position=14 / TodayPosition=1 / YdPosition=15(静态)`，即两笔普通平仓均扣减昨仓，当天开仓的 1 手留在今仓，最终当前昨仓 13 手。旧「先今后昨」模型算得今 0 / 昨 14，与柜台不符。
+
+**新规则**：SHFE/INE 仍按报单标志区分（`CloseToday` 只平今；普通 `Close` 与 `CloseYesterday` 只平昨）；其余交易所（DCE/CZCE/CFFEX/GFEX 等）把 `CloseToday`/`CloseYesterday` 一律按普通 `Close` 处理，且按先开先平扣减——昨仓先于今仓，昨仓耗尽后溢至今仓。本地冻结按同一顺序分配（SHFE/INE 普通 `Close` 只占昨仓；其余先占昨仓、耗尽后溢至今仓）。依据：CTP 文档（SHFE 普通 `Close` 等同 `CloseYesterday`；其他交易所今昨标志等同普通 `Close`）、快期2《期货交易所平仓规则详解》（DCE/GFEX 按形成顺序、CFFEX 持仓先开先平、CZCE 同一投保属性内按形成顺序）及上述实盘样本。实现与回归测试：`apps/ctp/td/td_position.cpp`、`apps/ctp/tests/td_position_test.cpp`、`apps/ctp/tests/td_position_holding_test.cpp`、`apps/ctp/tests/td_position_lifecycle_test.cpp`。
