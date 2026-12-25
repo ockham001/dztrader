@@ -36,22 +36,37 @@ void add_open(PositionSide& s, const DzTradeReport& t) {
     s.today += t.volume;
 }
 
+/// 非 SHFE/INE 的先开先平分配结果：昨仓优先，昨仓不足的余量落今仓。
+struct FifoTake {
+    int64_t yd = 0;
+    int64_t today = 0;
+};
+
+/// 非 SHFE/INE 的平仓/冻结共用的先开先平顺序（唯一实现）：先取昨仓，余量取今仓。
+FifoTake take_fifo(int64_t volume, int64_t available_yd) noexcept {
+    FifoTake take;
+    take.yd = std::min(volume, std::max<int64_t>(0, available_yd));
+    take.today = volume - take.yd;
+    return take;
+}
+
 void close_side(PositionSide& s,
                 const DzTradeReport& t,
                 Exchange ex,
                 const std::string& instrument_id) {
-    if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
-        s.today -= t.volume;
-    } else if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
-        s.yd -= t.volume;
-    } else if (is_today_yd_split_exchange(ex)) {
-        s.yd -= t.volume;  // SHFE/INE generic CLOSE 平昨
-    } else {
-        s.today -= t.volume;
-        if (s.today < 0) {  // 先今后昨溢出
-            s.yd += s.today;
-            s.today = 0;
+    if (is_today_yd_split_exchange(ex)) {
+        // SHFE/INE 区分今昨：CloseToday 只平今，Close / CloseYesterday 只平昨。
+        if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
+            s.today -= t.volume;
+        } else {
+            s.yd -= t.volume;
         }
+    } else {
+        // 其余交易所把 CloseToday / CloseYesterday 一律按普通 Close 处理，且按先开先平
+        // 扣减：昨仓先于今仓，昨仓耗尽后才溢至今仓。
+        const FifoTake take = take_fifo(t.volume, s.yd);
+        s.yd -= take.yd;
+        s.today -= take.today;
     }
     if (s.today < 0 || s.yd < 0) {
         SPDLOG_WARN("position negative clamped | instrument={} today={} yd={}", instrument_id,
@@ -211,14 +226,16 @@ void PositionHolding::recompute_frozen() noexcept {
     short_.frozen_td = short_.frozen_yd = 0;
     int64_t long_generic = 0;
     int64_t short_generic = 0;
+    const bool split_today_yd = is_today_yd_split_exchange(exchange_);
     for (const auto& [ref, o] : active_orders_) {
         int64_t remaining = o.volume - o.traded;
         if (remaining <= 0) continue;
         const bool closes_long = (o.direction == DZ_DIRECTION_SHORT);
         PositionSide& s = closes_long ? long_ : short_;
-        if (o.effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
+        if (split_today_yd && o.effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
             s.frozen_td += remaining;
-        } else if (o.effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
+        } else if (split_today_yd) {
+            // SHFE/INE 的 CloseYesterday 与普通 Close 都只平昨。
             s.frozen_yd += remaining;
         } else if (closes_long) {
             long_generic += remaining;
@@ -227,14 +244,11 @@ void PositionHolding::recompute_frozen() noexcept {
         }
     }
     auto spill_and_clamp = [](PositionSide& s, int64_t generic) {
-        int64_t room_td = std::max<int64_t>(0, s.today - s.frozen_td);
-        int64_t take_td = std::min(generic, room_td);
-        s.frozen_td += take_td;
-        int64_t rest = generic - take_td;
-        if (rest > 0) {
-            int64_t room_yd = std::max<int64_t>(0, s.yd - s.frozen_yd);
-            s.frozen_yd += std::min(rest, room_yd);
-        }
+        // 非 SHFE/INE 无今昨指令：交易所按先开先平扣减，冻结先占昨仓，耗尽后溢至今仓。
+        const FifoTake take = take_fifo(generic, s.yd - s.frozen_yd);
+        s.frozen_yd += take.yd;
+        const int64_t room_td = std::max<int64_t>(0, s.today - s.frozen_td);
+        s.frozen_td += std::min(take.today, room_td);
         s.frozen_td = std::min(s.frozen_td, std::max<int64_t>(0, s.today));
         s.frozen_yd = std::min(s.frozen_yd, std::max<int64_t>(0, s.yd));
     };

@@ -110,3 +110,7 @@ Supersedes [ADR 0008](0008-td-position-model.md) 决策 5 末句「`DZ_POSITION_
 - 帧契约：[td-order](../frame_contracts/td-order.md)、[td-config](../frame_contracts/td-config.md)、[rest](../frame_contracts/rest.md) §2.9.12
 - 相关 ADR：[0008](0008-td-position-model.md)（被本 ADR supersede 决策 5 末句）、[0049](0049-position-pure-incremental-no-periodic-query.md)（持仓模型与已知限制）、[0067](0067-td-parent-order-aggregation.md)（父单聚合）、[0068](0068-trading-rules-tiered-config.md)（三层配置）、[0070](0070-td-compliance-risk-control.md)（合规风控；AUTO 拆单使报单笔数按 leg 计成为必要）
 - 落地：[#574](https://github.com/ockham001/dztrader/issues/574)
+
+## Amend（#1165，2026-12-25，实盘验证）：非 SHFE 平仓扣减方向已结案
+
+**Consequences 中「非 SHFE 的平仓今昨扣减方向仍待实盘验证」结案。** 实盘只读取证（见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md)）确认非 SHFE/INE 普通平仓按先开先平扣减，昨仓先于今仓；非 SHFE/INE 的 `CloseToday`/`CloseYesterday` 等同普通 `Close`。`split_today_yd == false` 时 AUTO 仍塌缩为 `Close`，下单行为不变；修正的是本地今昨归属与冻结分桶（SHFE/INE 的普通 `Close` 冻结同时改为只占昨仓）。无需按交易所增加 switch。原文 Consequences 中 `td_position.cpp:46` 的行号引用已随本次改动失效，语义以 ADR 0049 Amend 为准。

@@ -448,11 +448,12 @@ protected:
                                                       int32_t yd,
                                                       double cost,
                                                       char posi_direction,
-                                                      bool is_last) {
+                                                      bool is_last,
+                                                      const char* exchange_id = "CFFEX") {
         OnRspQryInvestorPositionField f{};
         CThostFtdcInvestorPositionField p{};
         std::strcpy(p.InstrumentID, instrument.c_str());
-        std::strcpy(p.ExchangeID, "CFFEX");
+        std::strcpy(p.ExchangeID, exchange_id);
         std::strcpy(p.InvestorID, "acc1");
         p.Position = volume;
         p.TodayPosition = volume - yd;
@@ -623,8 +624,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownPositionDirectionKeepsLastKnownSnapsho
     // 一轮里同时有已知多头和方向未知的行：整轮快照不可信 -> 不应用。
     session_->on_rsp_qry_investor_position(
         position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, THOST_FTDC_PD_Long, /*is_last=*/false));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2510", 5, 5, 5.0 * 10.0 * 3500.0, 'Z', /*is_last=*/false));
+    session_->on_rsp_qry_investor_position(position_row("rb2510", 5, 5, 5.0 * 10.0 * 3500.0, 'Z',
+                                                        /*is_last=*/false, /*exchange_id=*/"SHFE"));
     session_->on_rsp_qry_investor_position(
         position_row("", 0, 0, 0.0, THOST_FTDC_PD_Long, /*is_last=*/true));
     flush_persist();
@@ -653,8 +654,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownPositionDirectionKeepsLastKnownSnapsho
     // 限频（issue #367 审查 F11）：未知枚举可能每条回报都带，同一间隔内只通知一次、
     // 只通知一次；计数仍然逐条累加（否则运维看不到洪水规模）。
     const size_t notify_count = notifications_.size();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2510", 5, 5, 5.0 * 10.0 * 3500.0, 'Z', /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2510", 5, 5, 5.0 * 10.0 * 3500.0, 'Z',
+                                                        /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
     EXPECT_EQ(notifications_.size(), notify_count)
         << "a second unknown enum within the throttle window must only bump the counter";
@@ -1494,8 +1495,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoClosesYesterdayFirstOnShfeWithDefaultSequ
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1531,8 +1533,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoDefaultsToFactorySequenceWhenNothingConfi
             global, TradingRulesLayerMap{}, TradingRulesLayerMap{},
             /*account_risk_enabled=*/false));
     }
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1562,8 +1565,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1650,8 +1654,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1741,8 +1746,9 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1794,8 +1800,8 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow)
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->set_trading_rules(snapshot_with_auto_sequence({DZ_POSITION_EFFECT_OPEN}));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 0, 0, 0.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 0, 0, 0.0, THOST_FTDC_PD_Long,
+                                                        /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1845,8 +1851,9 @@ TEST_F(TdPlaceOrderValidationTest, MarketAutoOrderSendsEveryLegAsMarket) {
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 今 2 昨 3、卖 10 → 3 个 leg。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -1888,8 +1895,9 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5（3 leg）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     // 第 1 条成功、第 2 条失败（第 3 条根本不会被尝试）。假 CTP 后端按 FIFO 取返回码。
@@ -1944,8 +1952,9 @@ TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -2016,8 +2025,9 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     // 第 1 条成功、第 2 条失败（假 CTP 后端按 FIFO 取返回码）。
@@ -2078,8 +2088,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0);
 
@@ -2379,8 +2390,9 @@ TEST_F(TdPlaceOrderValidationTest, CloseOrderFreezesPositionBeforeAnyReportArriv
     // 得到的是「没有任何 POSITION_INFO 帧」——一条断言都不会因为别的缺陷而假绿。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
     (void)read_frames();  // 丢掉基准查询产生的帧，下面只看发单之后的
 
@@ -2419,7 +2431,7 @@ TEST_F(TdPlaceOrderValidationTest, SecondCloseOrderSeesTheFirstOrdersFreeze) {
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 15, 15, 15.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long,
-                                                        /*is_last=*/true));
+                                                        /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
 
     const DzOrderReq first =
@@ -2455,7 +2467,7 @@ TEST_F(TdPlaceOrderValidationTest, ReportCorrectsPreFreezeAndReleasesTheRemainde
     session_->enter_ready_for_test();
     session_->on_rsp_qry_investor_position(position_row("rb2701", 10, 10, 10.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long,
-                                                        /*is_last=*/true));
+                                                        /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
     (void)read_frames();
 
@@ -2496,8 +2508,9 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
     // AC5：`ReqOrderInsert` 返回非 0 时冻结立即释放，不留残余。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
     (void)read_frames();
 
@@ -2536,8 +2549,9 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectionReleasesPreFreeze) {
     // 不在拒单处理里显式释放，这笔冻结就永久残留。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
@@ -2577,8 +2591,9 @@ TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
     // 判据：三笔开仓全发出后，`frozen_volume` 仍是 0，且第四笔平仓能用满全部可用量。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     for (int i = 0; i < 3; ++i) {
@@ -2618,8 +2633,9 @@ TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentB
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_TODAY,
                                      DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
     // 今 3、昨 3（总持仓 6）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq today_close = make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT,
@@ -2672,8 +2688,9 @@ TEST_F(TdPlaceOrderValidationTest, PreFreezeIsNotAppliedOnSpreadInstruments) {
     session_->enter_ready_for_test();
 
     // 对照组：普通合约建一条真实持仓。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
     (void)read_frames();
 
@@ -2729,8 +2746,9 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     // 整条丢弃（本文件 1500 行处的注释记的就是这个陷阱）。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
@@ -2781,7 +2799,8 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
 
     // 查询响应：柜台持仓 5（未变），带查询发起时分配的 request_id。
     OnRspQryInvestorPositionField row =
-        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true);
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true,
+                     /*exchange_id=*/"SHFE");
     row.request_id = sent_position_query_request_id;
     session_->on_rsp_qry_investor_position(row);
     flush_persist();
@@ -2809,8 +2828,9 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceOrderCountIsPerLegAndRunsWithRiskDi
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     DzOrderReq req{};
@@ -2939,8 +2959,9 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     session_->set_trading_rules(snapshot_with_auto_sequence(
         {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
         /*global_max_volume=*/0, /*risk_enabled=*/true));
-    session_->on_rsp_qry_investor_position(
-        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long, /*is_last=*/true,
+                                                        /*exchange_id=*/"SHFE"));
     flush_persist();
 
     auto send_auto_sell = [this](DzOrderId order_id) {

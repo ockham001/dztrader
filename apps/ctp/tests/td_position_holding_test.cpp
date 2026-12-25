@@ -315,34 +315,44 @@ TEST_F(PositionHoldingTest, ReleaseFreezeRemovesOnlyItsOwnLeg) {
 }
 
 TEST_F(PositionHoldingTest, PreFreezeKeepsTodayAndYesterdayBucketsIndependent) {
-    // AC7 的**判别性**构造：今仓 0、昨仓 5，冻一笔 `CloseToday` 2。
-    //
-    // 为什么必须这样构造（第一版用「今 3 昨 3 + 平今」是无效构造）：`recompute_frozen` 的
-    // 通用平仓桶**先吃今仓、吃不下才溢出到昨仓**。只要今仓还有余量，通用的 `Close` 与
-    // 真正的 `CloseToday` 落进同一个桶（都是 frozen_td），两种实现给出完全相同的数字。
-    // 把今仓取 0，通用路径才会溢出到昨仓 —— 此时「平今只冻今仓」与「平今冻了昨仓」才分得开。
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 今 0 / 昨 5
-    h.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 2,
-                                        0, DZ_ORDER_SUBMITTING));
-    EXPECT_EQ(h.long_frozen_today(), 0)
+    // SHFE 的 `CloseToday` 只冻今仓，绝不侵占昨仓。今仓取 0 / 昨仓 5 做判别性构造：
+    // 通用 Close 会冻 2 手昨仓，而 `CloseToday` 无今仓可冻，结果必须为 0。
+    PositionHolding shfe{"rb2510", "SHFE"};
+    seed_side(shfe, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 今 0 / 昨 5
+    shfe.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                           2, 0, DZ_ORDER_SUBMITTING, "rb2510"));
+    EXPECT_EQ(shfe.long_frozen_today(), 0)
         << "今仓为 0 时可冻量也是 0（夹取后 frozen_td 不得凭空为正）";
-    EXPECT_EQ(h.long_frozen_yesterday(), 0)
-        << "平今**绝不**能侵占昨仓 —— 通用 Close 会在这里溢出成 2，这正是本断言要分开的";
-    EXPECT_EQ(h.long_available_yesterday(), 5) << "yesterday stays fully available";
-    EXPECT_EQ(h.long_available_today(), 0);
+    EXPECT_EQ(shfe.long_frozen_yesterday(), 0)
+        << "平今**绝不**能侵占昨仓 —— 平昨/通用平仓会在这里冻结 2 手";
+    EXPECT_EQ(shfe.long_available_yesterday(), 5) << "yesterday stays fully available";
+    EXPECT_EQ(shfe.long_available_today(), 0);
 }
 
 TEST_F(PositionHoldingTest, PreFreezeCloseYesterdayWithNoTodayNeverBleedsIntoToday) {
-    // AC7 的另一半：昨仓冻结不得侵占今仓。今 5 / 昨 5，冻 `CloseYesterday` 2 → 只有昨仓动。
-    // 若平昨被记成通用 Close，它会先吃今仓（frozen_td 变 2），下面第一条断言就红。
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
-    h.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        2, 0, DZ_ORDER_SUBMITTING));
-    EXPECT_EQ(h.long_frozen_today(), 0)
-        << "平昨 must not touch today's bucket (a generic Close would take today first)";
-    EXPECT_EQ(h.long_frozen_yesterday(), 2);
-    EXPECT_EQ(h.long_available_today(), 5) << "today stays fully available";
-    EXPECT_EQ(h.long_available_yesterday(), 3);
+    // SHFE 的平昨只冻昨仓。今 5 / 昨 5，冻 `CloseYesterday` 2 → 只有昨仓动。
+    PositionHolding shfe{"rb2510", "SHFE"};
+    seed_side(shfe, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
+    shfe.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT,
+                                           DZ_POSITION_EFFECT_CLOSE_YESTDAY, 2, 0,
+                                           DZ_ORDER_SUBMITTING, "rb2510"));
+    EXPECT_EQ(shfe.long_frozen_today(), 0) << "平昨 must not touch today's bucket";
+    EXPECT_EQ(shfe.long_frozen_yesterday(), 2);
+    EXPECT_EQ(shfe.long_available_today(), 5) << "today stays fully available";
+    EXPECT_EQ(shfe.long_available_yesterday(), 3);
+}
+
+TEST_F(PositionHoldingTest, NonSplitGenericCloseFreezeTakesYesterdayFirst) {
+    // 非 SHFE/INE 的平仓按先开先平扣减：冻结也先占昨仓。今 5 / 昨 5，冻通用 Close 2 →
+    // 昨仓冻 2、今仓不动；改回今→昨会在此红。
+    PositionHolding dce{"jm2701", "DCE"};
+    seed_side(dce, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
+    dce.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2, 0,
+                                          DZ_ORDER_SUBMITTING, "jm2701"));
+    EXPECT_EQ(dce.long_frozen_today(), 0);
+    EXPECT_EQ(dce.long_frozen_yesterday(), 2);
+    EXPECT_EQ(dce.long_available_today(), 5);
+    EXPECT_EQ(dce.long_available_yesterday(), 3);
 }
 
 }  // namespace

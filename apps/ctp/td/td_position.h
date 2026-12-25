@@ -46,7 +46,8 @@ inline Exchange parse_exchange_id(const char* id) noexcept {
 ///
 /// **判据的唯一真相源**，两个消费方共用，避免白名单漂移：
 /// - 合约装载期据此预计算 `InstrumentBrief::split_today_yd`（下单路径只读 bool，零次判断）；
-/// - 本地持仓扣减据此决定 generic CLOSE 的今昨归属（SHFE/INE 平昨、其余先今后昨溢出）。
+/// - 本地持仓扣减据此决定平仓的今昨归属：SHFE/INE 按平今/平昨标志；其余交易所的任意
+///   平仓标志都按先开先平（昨仓先于今仓，昨仓耗尽后溢至今仓）。
 /// 白名单而非「排除其余」：未识别交易所返回 false（按不支持处理，不猜）。
 bool is_today_yd_split_exchange(Exchange exchange) noexcept;
 
@@ -111,7 +112,8 @@ public:
     SideChange apply_query_side(DzDirection dir, int64_t volume, int64_t yd, double price);
 
     /// 成交回报驱动持仓增量. OPEN 按成交量加权更新均价并增今仓;
-    /// 平仓递减对应方向今昨 (generic CLOSE: SHFE/INE 平昨, 其他先今后昨溢出).
+    /// 平仓递减对应方向今昨：SHFE/INE 按平今/平昨标志；其余交易所的任意平仓标志都按
+    /// 先开先平（昨仓先于今仓，昨仓耗尽后溢至今仓）.
     SideChange apply_trade(const DzTradeReport& trade);
 
     /// 单笔活动委托单更新 (发单/成交推进/撤单). 终态或 OPEN 则移除冻结.
