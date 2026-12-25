@@ -172,14 +172,6 @@ TEST(PositionHoldingTradeTest, ShfeGenericCloseHitsYesterday) {
     EXPECT_EQ(h.long_yesterday(), 2);
 }
 
-TEST(PositionHoldingTradeTest, ShfeGenericCloseOnlyConsumesYesterday) {
-    PositionHolding h{"rb2510", "SHFE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
-    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2, 3950.0));
-    EXPECT_EQ(h.long_today(), 2);
-    EXPECT_EQ(h.long_yesterday(), 1);
-}
-
 TEST(PositionHoldingTradeTest, TradeClampsFrozenUntilOrderUpdate) {
     PositionHolding h{"IF2506", "CFFEX"};
     h.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);

@@ -36,6 +36,20 @@ void add_open(PositionSide& s, const DzTradeReport& t) {
     s.today += t.volume;
 }
 
+/// 非 SHFE/INE 的先开先平分配结果：昨仓优先，昨仓不足的余量落今仓。
+struct FifoTake {
+    int64_t yd = 0;
+    int64_t today = 0;
+};
+
+/// 非 SHFE/INE 的平仓/冻结共用的先开先平顺序（唯一实现）：先取昨仓，余量取今仓。
+FifoTake take_fifo(int64_t volume, int64_t available_yd) noexcept {
+    FifoTake take;
+    take.yd = std::min(volume, std::max<int64_t>(0, available_yd));
+    take.today = volume - take.yd;
+    return take;
+}
+
 void close_side(PositionSide& s,
                 const DzTradeReport& t,
                 Exchange ex,
@@ -50,11 +64,9 @@ void close_side(PositionSide& s,
     } else {
         // 其余交易所把 CloseToday / CloseYesterday 一律按普通 Close 处理，且按先开先平
         // 扣减：昨仓先于今仓，昨仓耗尽后才溢至今仓。
-        s.yd -= t.volume;
-        if (s.yd < 0) {
-            s.today += s.yd;
-            s.yd = 0;
-        }
+        const FifoTake take = take_fifo(t.volume, s.yd);
+        s.yd -= take.yd;
+        s.today -= take.today;
     }
     if (s.today < 0 || s.yd < 0) {
         SPDLOG_WARN("position negative clamped | instrument={} today={} yd={}", instrument_id,
@@ -233,14 +245,10 @@ void PositionHolding::recompute_frozen() noexcept {
     }
     auto spill_and_clamp = [](PositionSide& s, int64_t generic) {
         // 非 SHFE/INE 无今昨指令：交易所按先开先平扣减，冻结先占昨仓，耗尽后溢至今仓。
-        int64_t room_yd = std::max<int64_t>(0, s.yd - s.frozen_yd);
-        int64_t take_yd = std::min(generic, room_yd);
-        s.frozen_yd += take_yd;
-        int64_t rest = generic - take_yd;
-        if (rest > 0) {
-            int64_t room_td = std::max<int64_t>(0, s.today - s.frozen_td);
-            s.frozen_td += std::min(rest, room_td);
-        }
+        const FifoTake take = take_fifo(generic, s.yd - s.frozen_yd);
+        s.frozen_yd += take.yd;
+        const int64_t room_td = std::max<int64_t>(0, s.today - s.frozen_td);
+        s.frozen_td += std::min(take.today, room_td);
         s.frozen_td = std::min(s.frozen_td, std::max<int64_t>(0, s.today));
         s.frozen_yd = std::min(s.frozen_yd, std::max<int64_t>(0, s.yd));
     };

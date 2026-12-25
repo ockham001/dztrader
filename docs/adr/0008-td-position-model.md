@@ -47,3 +47,7 @@ td 侧存在两套"持仓计算"的雏形：
 - 帧契约：[td-data-sync](../frame_contracts/td-data-sync.md)
 - 组件文档：[dztd_ctp](../components/dztd_ctp.md)
 - 参考实现：vnpy_ctp `gateway/ctp_gateway.py` `onRspQryInvestorPosition`；vnpy `trader/converter.py` `PositionHolding`
+
+## Amend（#1165，2026-12-25）：冻结与平仓今昨扣减顺序改为先昨后今
+
+**Decision 1 中「活动平仓挂单本地重算，今仓优先、溢出到昨」作废。** 2026-12-25 实盘只读取证后（见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md)），非 SHFE/INE 的平仓与冻结按交易所先开先平：昨仓先于今仓，昨仓耗尽后溢至今仓；SHFE/INE 按报单标志（普通 `Close`/`CloseYesterday` 只平昨，`CloseToday` 只平今）。本 ADR 其他决策不变。

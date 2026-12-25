@@ -113,4 +113,4 @@ Supersedes [ADR 0008](0008-td-position-model.md) 决策 5 末句「`DZ_POSITION_
 
 ## Amend（#1165，2026-12-25，实盘验证）：非 SHFE 平仓扣减方向已结案
 
-**Consequences 中「非 SHFE 的平仓今昨扣减方向仍待实盘验证」结案。** 实盘只读取证（见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md)）确认非 SHFE/INE 普通平仓按先开先平扣减，昨仓先于今仓；非 SHFE/INE 的 `CloseToday`/`CloseYesterday` 等同普通 `Close`。`split_today_yd == false` 时 AUTO 仍塌缩为 `Close`，下单行为不变；修正的是本地今昨归属与冻结分桶（SHFE/INE 的普通 `Close` 冻结同时改为只占昨仓）。无需按交易所增加 switch。
+**Consequences 中「非 SHFE 的平仓今昨扣减方向仍待实盘验证」结案。** 实盘只读取证（见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md)）确认非 SHFE/INE 普通平仓按先开先平扣减，昨仓先于今仓；非 SHFE/INE 的 `CloseToday`/`CloseYesterday` 等同普通 `Close`。`split_today_yd == false` 时 AUTO 仍塌缩为 `Close`，下单行为不变；修正的是本地今昨归属与冻结分桶（SHFE/INE 的普通 `Close` 冻结同时改为只占昨仓）。无需按交易所增加 switch。原文 Consequences 中 `td_position.cpp:46` 的行号引用已随本次改动失效，语义以 ADR 0049 Amend 为准。
