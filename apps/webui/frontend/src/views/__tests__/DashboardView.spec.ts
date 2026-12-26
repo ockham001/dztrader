@@ -23,7 +23,11 @@ import { useOrderTicket, resetOrderTicketForTest } from '@/composables/useOrderT
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import { TABLE_COLUMN_STATE_STORAGE_KEY, TABLE_COLUMN_STATE_VERSION } from '@/composables/useTableColumnState'
-import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH, COLUMN_WIDTH_STEP } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  COLUMN_WIDTH_STEP,
+} from '@/composables/columnWidthEngine'
 import { installViewport } from '@/test-utils/viewportStub'
 import DashboardView from '../DashboardView.vue'
 import type {
@@ -563,13 +567,13 @@ describe('DashboardView', () => {
         expect(th.text()).toBe(label)
         expect(th.classes()).toContain('dashboard-panel__th')
         const resizer = th.get(`[data-test="dashboard-orders-resize-${key}"]`)
-        expect(resizer.classes()).toContain('dashboard-panel__resizer')
+        expect(resizer.classes()).toContain('ds-col-resizer')
         expect(resizer.attributes('role')).toBe('separator')
         expect(resizer.attributes('aria-orientation')).toBe('vertical')
         expect(resizer.attributes('tabindex')).toBe('0')
         expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
-        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_MIN_WIDTH))
-        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_MAX_WIDTH))
+        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_WIDTH_OVERRIDE_MIN))
+        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_WIDTH_OVERRIDE_MAX))
         // 表头宽度与 aria-valuenow 同源；数据行逐列同宽（DOM 顺序一致）
         const thWidth = (th.element as HTMLElement).style.width
         expect(thWidth).toMatch(/^\d+px$/)
@@ -621,8 +625,8 @@ describe('DashboardView', () => {
         expect(resizer.attributes('aria-orientation')).toBe('vertical')
         expect(resizer.attributes('tabindex')).toBe('0')
         expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
-        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_MIN_WIDTH))
-        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_MAX_WIDTH))
+        expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_WIDTH_OVERRIDE_MIN))
+        expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_WIDTH_OVERRIDE_MAX))
         const thWidth = (th.element as HTMLElement).style.width
         expect(thWidth).toMatch(/^\d+px$/)
         expect(resizer.attributes('aria-valuenow')).toBe(String(Number.parseFloat(thWidth)))
@@ -1431,7 +1435,7 @@ describe('DashboardView', () => {
       for (const panel of ['position', 'market', 'strategy', 'messages']) {
         const el = w.get(`.dashboard-panel--${panel}`)
         expect(el.find('[data-test$="open-column-settings"]').exists()).toBe(false)
-        expect(el.find('.dashboard-panel__resizer').exists()).toBe(false)
+        expect(el.find('.ds-col-resizer').exists()).toBe(false)
       }
 
       const positionPanel = w.get('.dashboard-panel--position')
@@ -1449,6 +1453,304 @@ describe('DashboardView', () => {
       expect(positionPanel2.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
       expect(w2.findAll('[data-test$="open-column-settings"]')).toHaveLength(2)
       w2.unmount()
+    })
+
+    // ===== #1175：资金 / 委托两表接入共享列宽引擎（内容自适应 + 上限省略 + 覆盖 + 双击重置）=====
+    describe('#1175 共享列宽引擎接入（资金 / 委托两表）', () => {
+      /** 独立 oracle 的列类型基线（与契约 rest §4 / 既有基线同值；不调用被测实现） */
+      const KIND_MIN: Record<string, number> = {
+        text: 150, code: 110, real: 112, integer: 96, date: 104, time: 88,
+      }
+
+      /**
+       * 独立 oracle：确定性估算（ASCII 8px / 非 ASCII 13px）+ 24px 内边距，夹 64–640。
+       * 不 import 引擎的测量 / clamp 函数——期望值由测试自身按契约公式独立算出。
+       */
+      function expectedAdaptiveWidth(label: string, kind: string, values: readonly string[]): number {
+        const textWidth = (text: string): number => {
+          let width = 0
+          for (const char of text) width += (char.codePointAt(0) ?? 0) > 0x7f ? 13 : 8
+          return width
+        }
+        const widest = Math.max(textWidth(label), ...values.map(textWidth), KIND_MIN[kind]!)
+        return Math.min(640, Math.max(64, Math.round(widest + 24)))
+      }
+
+      function headWidth(wrapper: DashboardWrapper, panel: Panel, key: string): number {
+        return pxOf(wrapper.get(`[data-test="dashboard-${panel}-head-${key}"]`))
+      }
+
+      it('内容自适应默认宽度：表头 + 已加载行最宽值按类型基线（资金 / 委托两表各自测量）', async () => {
+        const w = await mountWithRows()
+
+        // 委托（两行：rb2601 / ag2602；价格 3500.0；时间 10:00:00）
+        expect(headWidth(w, 'orders', 'contract')).toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
+        expect(headWidth(w, 'orders', 'contract')).toBe(110 + 24)
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', 'text', ['/manual', '/manual']))
+        expect(headWidth(w, 'orders', 'source')).toBe(150 + 24)
+        expect(headWidth(w, 'orders', 'price')).toBe(expectedAdaptiveWidth('价格', 'real', ['3500.0']))
+        expect(headWidth(w, 'orders', 'price')).toBe(112 + 24)
+        expect(headWidth(w, 'orders', 'time')).toBe(expectedAdaptiveWidth('时间', 'time', ['10:00:00']))
+        expect(headWidth(w, 'orders', 'time')).toBe(88 + 24)
+        expect(headWidth(w, 'orders', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未成交', '全部成交']))
+        expect(headWidth(w, 'orders', 'status')).toBe(96 + 24)
+
+        // 资金（两行 acc_a / acc_b；权益 1,234,567.89；出入金「入 +50,000.00 / 出 -1,234.50」）
+        const flowText = '入 +50,000.00 / 出 -1,234.50'
+        expect(headWidth(w, 'funds', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
+        expect(headWidth(w, 'funds', 'account')).toBe(110 + 24)
+        expect(headWidth(w, 'funds', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未启动', '未启动']))
+        expect(headWidth(w, 'funds', 'status')).toBe(96 + 24)
+        expect(headWidth(w, 'funds', 'balance'))
+          .toBe(expectedAdaptiveWidth('权益', 'real', ['1,234,567.89', '1,234,567.89']))
+        expect(headWidth(w, 'funds', 'balance')).toBe(112 + 24)
+        expect(headWidth(w, 'funds', 'flow'))
+          .toBe(expectedAdaptiveWidth('出入金', 'text', [flowText, flowText]))
+        expect(headWidth(w, 'funds', 'flow')).toBe(218 + 24)
+
+        // 所有默认宽度都落在自适应区间 64–640
+        for (const key of FUNDS_KEYS) {
+          const width = headWidth(w, 'funds', key)
+          expect(width, `funds/${key}`).toBeGreaterThanOrEqual(64)
+          expect(width, `funds/${key}`).toBeLessThanOrEqual(640)
+        }
+        for (const key of ORDERS_KEYS_ADMIN) {
+          const width = headWidth(w, 'orders', key)
+          expect(width, `orders/${key}`).toBeGreaterThanOrEqual(64)
+          expect(width, `orders/${key}`).toBeLessThanOrEqual(640)
+        }
+        w.unmount()
+      })
+
+      it('内容长值把列撑宽（未封顶时按最宽行 + 24）', async () => {
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: 'rb2601', strategy_id: 'x'.repeat(30), status: 'NotTraded' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
+        const w = await mountDashboard()
+
+        // 来源列：行值 30 字符 = 240 > text 基线 150 → 240 + 24 = 264
+        expect(headWidth(w, 'orders', 'source')).toBe(264)
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', 'text', ['x'.repeat(30)]))
+        // 未受影响的列保持按自身内容 / 类型基线
+        expect(headWidth(w, 'orders', 'price')).toBe(136)
+        expect(headWidth(w, 'orders', 'time')).toBe(112)
+        w.unmount()
+      })
+
+      it('委托：超 640 封顶 + 单元格 ds-table__cell-text 包裹 + 截断 td title 全文；未截断无 td title、行 title 不回归', async () => {
+        const longSource = '长'.repeat(60) // 60 全角 = 780 > 616 → 封顶 640 并截断
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: 'rb2601', strategy_id: longSource, status: 'NotTraded' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
+        const w = await mountDashboard()
+
+        expect(headWidth(w, 'orders', 'source')).toBe(640)
+        expect(w.get('[data-test="dashboard-orders-resize-source"]').attributes('aria-valuenow')).toBe('640')
+        const row = w.get('[data-test="dashboard-order-row"]')
+        for (const td of row.findAll('td')) {
+          expect(td.find('.ds-table__cell-text').exists(), td.attributes('data-test')).toBe(true)
+        }
+        const sourceCell = cell(row, 'orders', 'source')
+        expect(sourceCell.find('.ds-table__cell-text').text()).toBe(longSource)
+        expect(sourceCell.attributes('title')).toBe(longSource)
+        // 未截断的列不给 td title（否则会压掉行级 title）
+        expect(cell(row, 'orders', 'contract').attributes('title')).toBeUndefined()
+        expect(cell(row, 'orders', 'price').attributes('title')).toBeUndefined()
+        expect(cell(row, 'orders', 'status').attributes('title')).toBeUndefined()
+        // 操作列永不给 td title（按钮自带 title / 可访问名）
+        expect(cell(row, 'orders', 'action').attributes('title')).toBeUndefined()
+        // 既有行级 title（双击 / Enter 撤单）不回归
+        expect(row.attributes('title')).toBe('双击或按 Enter 撤单')
+        w.unmount()
+      })
+
+      it('资金：超 640 封顶 + 省略包裹 + 截断 td title；account 列 title 恒为 account_id（展示名再长也不换）', async () => {
+        const longDesc = '正在连接交易服务器并等待结算单确认'.repeat(5) // 85 全角 = 1105 → 封顶 640
+        const longName = '超长账户展示名称'.repeat(10) // 80 全角 = 1040 → 封顶 640
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+          [account({ account_id: 'acc_a' })], { online_accounts: ['acc_a'] }))
+        seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 5, desc: longDesc })
+        // seedTdAccountStatus 覆写了注册表响应；重设为超长展示名（网关仍为 dztd_ctp，进程 Running）
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [{ account_id: 'acc_a', account_name: longName, gateway: 'dztd_ctp', enabled: true }],
+        })
+        const w = await mountDashboard()
+        const row = fundRow(w, 'acc_a')
+
+        // 状态列：desc 85 全角 → 封顶 640；截断 → td title = 完整状态文案
+        expect(headWidth(w, 'funds', 'status')).toBe(640)
+        expect(w.get('[data-test="dashboard-funds-resize-status"]').attributes('aria-valuenow')).toBe('640')
+        const statusCell = cell(row, 'funds', 'status')
+        expect(statusCell.find('.ds-table__cell-text').exists()).toBe(true)
+        expect(statusCell.attributes('title')).toBe(longDesc)
+
+        // 账户列：展示名 80 全角 → 封顶 640；title 仍是 account_id（ADR 0056 / #470 AC3）
+        expect(headWidth(w, 'funds', 'account')).toBe(640)
+        const accountCell = cell(row, 'funds', 'account')
+        expect(accountCell.find('.ds-table__cell-text').text()).toBe(longName)
+        expect(accountCell.attributes('title')).toBe('acc_a')
+
+        for (const td of row.findAll('td')) {
+          expect(td.find('.ds-table__cell-text').exists(), td.attributes('data-test')).toBe(true)
+        }
+        // 未截断列无 td title；has_data:true 行无行级 title
+        expect(cell(row, 'funds', 'balance').attributes('title')).toBeUndefined()
+        expect(cell(row, 'funds', 'flow').attributes('title')).toBeUndefined()
+        expect(row.attributes('title')).toBeUndefined()
+        w.unmount()
+      })
+
+      it('覆盖窄于文本时按截断给 title；状态列数组按行取最宽、title 用空格连接状态文案与警告文案', async () => {
+        localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+          'dashboard:funds': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: FUNDS_KEYS,
+            visible: FUNDS_KEYS,
+            widths: { status: 64 },
+          },
+        }))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+          [account({ account_id: 'acc_a' })], { online_accounts: ['acc_a'] }))
+        seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 10 }, { settlementUnconfirmed: true })
+        const w = await mountDashboard()
+        const row = fundRow(w, 'acc_a')
+
+        expect(headWidth(w, 'funds', 'status')).toBe(64)
+        const statusCell = cell(row, 'funds', 'status')
+        // 数组 ['已登录', '结算单未确认']：最宽行 6 全角 = 78 > 可用内容宽 40 → 截断
+        expect(statusCell.attributes('title')).toBe('已登录 结算单未确认')
+        expect(statusCell.find('[data-test="fund-settlement-unconfirmed"]').exists()).toBe(true)
+        // 未覆盖列仍按自适应默认宽度（覆盖只作用于该列）
+        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        w.unmount()
+      })
+
+      it('拖拽 / 键盘覆盖 64–1200 并落盘（拖动中只改内存）；双击手柄只清该列覆盖回到自适应并立即持久化', async () => {
+        const w = await mountWithRows()
+        const priceStart = headWidth(w, 'orders', 'price')
+        expect(priceStart).toBe(136)
+        const priceResizer = w.get('[data-test="dashboard-orders-resize-price"]')
+
+        // 先给「来源」一个键盘覆盖（对照：双击价格列不得清掉它）
+        await w.get('[data-test="dashboard-orders-resize-source"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        expect(headWidth(w, 'orders', 'source')).toBe(174 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+
+        // 真实鼠标拖拽：拖动中只改内存（存储未变），表头与数据单元格同步变宽
+        const storedBeforeDrag = localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)
+        priceResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(priceStart + 60)
+        expect(priceResizer.attributes('aria-valuenow')).toBe(String(priceStart + 60))
+        const orderRow = w.get('[data-test="dashboard-order-row"]')
+        expect((cell(orderRow, 'orders', 'price').element as HTMLElement).style.width)
+          .toBe(`${priceStart + 60}px`)
+        expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(storedBeforeDrag)
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({
+          source: 174 + COLUMN_WIDTH_STEP,
+          price: priceStart + 60,
+        })
+
+        // 覆盖范围 clamp 64–1200（拖到两端）
+        priceResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 10_000 }))
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(COLUMN_WIDTH_OVERRIDE_MAX)
+        expect(priceResizer.attributes('aria-valuenow')).toBe(String(COLUMN_WIDTH_OVERRIDE_MAX))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: -10_000 }))
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(COLUMN_WIDTH_OVERRIDE_MIN)
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        expect((stateMap()['dashboard:orders']!.widths as Record<string, number>).price)
+          .toBe(COLUMN_WIDTH_OVERRIDE_MIN)
+        // 键盘微调到 64 下界仍被夹紧（不越界）
+        await priceResizer.trigger('keydown', { key: 'ArrowLeft' })
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(COLUMN_WIDTH_OVERRIDE_MIN)
+
+        // 双击手柄 → 只清 price 覆盖、回到自适应 136，source 覆盖保留，立即落盘
+        await priceResizer.trigger('dblclick')
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(priceStart)
+        expect(headWidth(w, 'orders', 'source')).toBe(174 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+        // 双击已无覆盖的列是 no-op（不写坏状态）
+        await priceResizer.trigger('dblclick')
+        await nextTick()
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+        w.unmount()
+      })
+
+      it('覆盖不随新数据变化；委托表只按已加载行测宽（「仅挂单」过滤不抖动列宽）', async () => {
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: 'rb2601', strategy_id: '/manual', status: 'NotTraded', sort_key: '002' }),
+          order({
+            order_id: 43, instrument_id: 'ag2602', strategy_id: 'x'.repeat(40),
+            status: 'AllTraded', volume_traded: 10, sort_key: '001',
+          }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
+        const w = await mountDashboard()
+
+        // source 列按已加载两行最宽（40 字符 = 320）→ 320 + 24 = 344
+        expect(headWidth(w, 'orders', 'source')).toBe(344)
+        // 仅挂单过滤只剩 1 行（短 source）：列宽不随可见行收缩（loadedRows 仍是全部已加载行）
+        const pendingOnly = w.get('.dashboard-panel--orders .dashboard-panel__tools input[type="checkbox"]')
+        await pendingOnly.setValue(true)
+        expect(w.findAll('[data-test="dashboard-order-row"]')).toHaveLength(1)
+        expect(headWidth(w, 'orders', 'source')).toBe(344)
+        await pendingOnly.setValue(false)
+
+        // 给 source 一个覆盖（键盘 ArrowRight → 360），随后新数据到达（source 更长、另一列也变长）
+        await w.get('[data-test="dashboard-orders-resize-source"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        expect(headWidth(w, 'orders', 'source')).toBe(360)
+
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 44, instrument_id: 'y'.repeat(30), strategy_id: 'x'.repeat(50), status: 'AllTraded', sort_key: '003' }),
+        ]))
+        await useTdOrdersStore().resetAndReload()
+        await flushPromises()
+        await nextTick()
+        // 覆盖列 source 保持 360（自适应已涨到 50 字符 400 + 24 = 424）；
+        // 未覆盖列 contract 跟随新数据涨到 30 字符 240 + 24 = 264
+        expect(headWidth(w, 'orders', 'source')).toBe(360)
+        expect(headWidth(w, 'orders', 'contract')).toBe(264)
+        expect(headWidth(w, 'orders', 'price')).toBe(136)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 360 })
+        w.unmount()
+      })
+
+      it('两表列宽互不串台：委托覆盖不影响资金自适应与持久化条目；各自双击重置只清自己的覆盖', async () => {
+        const w = await mountWithRows()
+        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        expect(headWidth(w, 'orders', 'price')).toBe(136 + COLUMN_WIDTH_STEP)
+        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        expect(stateMap()['dashboard:funds']).toBeUndefined()
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+
+        await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        expect(stateMap()['dashboard:funds']!.widths).toEqual({ balance: 136 + COLUMN_WIDTH_STEP })
+        await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('dblclick')
+        await nextTick()
+        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        expect(stateMap()['dashboard:funds']!.widths).toEqual({})
+        // 资金表的双击重置不碰委托表覆盖
+        expect(headWidth(w, 'orders', 'price')).toBe(136 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+        w.unmount()
+      })
     })
   })
 

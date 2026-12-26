@@ -1,87 +1,53 @@
-// 表格列宽公共实现（#734 数据查询页 → #793 交易数据页四个列表 tab）：
-// 自适应默认宽度 / 用户拖拽覆盖 / 「页面 + 列名」localStorage 持久化 / 重置。
+// 数据浏览器列宽的**薄兼容层**（#734 数据查询页 → #793 交易数据页 → #1175 共享列宽引擎）：
+// 保留旧导出面服务数据查询页（`views/DataView.vue`），但**纯函数测量 / 规范化 / 截断判定**
+// 的唯一实现已迁到 `composables/columnWidthEngine.ts`——本模块只剩薄委托与旧持久化 composable。
 //
-// ## 为什么列宽必须是**显式共享值**而不是 CSS 自动布局
-// 表头与数据行是不同节点（数据行由 RecycleScroller 虚拟渲染），跨节点要对齐就必须共用同一份
-// 宽度。CSS 的 `table-layout: auto` 只在同一个 <table> 内生效，跨节点无效；本仓明确不引入
-// 表格库，因此列宽由本模块统一给出、模板各处消费同一个 `columnWidthStyle()`。
+// ## 现状（#1175 / ADR 0095）
+// - `clampColumnWidth` 委托引擎 `clampColumnWidthOverride`（覆盖区间 64–1200）；
+// - `autoColumnWidth` 委托引擎 `adaptiveColumnWidth`（无行数据：表头 + 主键徽标 + 类型基线，
+//   夹 64–640）；旧 `headerTextWidth` / `COLUMN_BASE_WIDTHS` 等重复实现已删除；
+// - 交易数据页五表与仪表盘资金 / 委托两表**不消费本模块的持久化**（走 `useTableColumnState`
+//   的列状态对象，经共享引擎 `useColumnWidths`）；它们只经 re-export 拿常量（覆盖范围）——
+//   #1175 起仪表盘直接从引擎导入，交易数据页旧 import 仍指向本模块（同一份常量）；
+// - **剩余旧实现**：`useTableColumnWidths` 持久化（旧全局键 `dztrader:data-browser:column-widths:v1`，
+//   无用户隔离）仍只服务数据查询页，待 #1178：数据浏览器迁入共享引擎（页面标识
+//   `data-browser:<表名>`、按用户隔离本地存储）后旧键与旧 composable 退役，不迁移旧数据。
 //
-// ## 消费方（宽度算法只有一份，不各写一套）
-// - 数据查询页（`views/DataView.vue`，#734）：页面标识 = 当前表名，列元数据 = DB 列名 / 列类型
-//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；**本模块的 `useTableColumnWidths` 持久化入口
-//   只剩这一个消费方**；
-// - 交易数据页列表 tab（`components/trading/*Tab.vue`）：五张表（#935 起含转账流水）全部走
-//   `useTableColumnState` 的统一列状态对象（顺序 / 显隐 / 宽度同一份持久化），**不再使用
-//   `useTableColumnWidths` 持久化**（旧列宽入口 `useTdListColumnWidths` 与交易数据页的键读取已
-//   随 #858 退役）；它们经 `useTableColumnState` 间接消费本模块的 `autoColumnWidth` /
-//   `clampColumnWidth`，自身只 import `COLUMN_MIN_WIDTH` / `COLUMN_MAX_WIDTH` 两个常量。
-// 差异**只在列元数据形状**（`TableColumnWidthSpec`）与持久化归属；拖拽 / 键盘行为逐字相同。
-//
-// ## 三条口径
-// 1. **默认宽度自适应**：按列类型（`text` / `code` / `integer` / `real` / `date` / `time`）给
-//    基线宽度，再按表头文本宽度与主键徽标放大，clamp 到 [MIN, MAX]。**不按行内容测量**：虚拟滚动
-//    翻页时可见行内容不断变化，按内容伸缩会让列宽在滚动中反复跳动（比省略号截断更难读）；
-//    默认值只保证「表头完整 + 常见值可读」，个别长值靠拖拽加宽（调用方可给 title 兜底）。
-// 2. **用户覆盖按「页面 + 列名」持久化**到 localStorage 的单个 JSON 键，因此换表 / 换 tab / 刷新
-//    页面各自的列宽互不串台（#734 AC5、#793 AC）。
-// 3. **重置列宽**只清当前页面的覆盖、回到默认自适应；全局无覆盖时顺带删除存储键，
-//    避免 localStorage 里留一个空对象。
-//
-// 容器无关：本模块不读 DOM、不依赖 store，输入是当前页面标识 ref，列元数据由调用点在
+// ## 容器无关
+// 本模块不读 DOM、不依赖 store，输入是当前页面标识 ref，列元数据由调用点在
 // `widthOf(column)` / `columnWidthStyle(column)` 里逐列传入；事件处理只改内存状态；
 // localStorage 通过参数注入，单元测试无需挂载组件。
 
 import type { CSSProperties, Ref } from 'vue'
 import { computed, ref } from 'vue'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  COLUMN_WIDTH_STEP as ENGINE_COLUMN_WIDTH_STEP,
+  adaptiveColumnWidth,
+  clampColumnWidthOverride,
+} from './columnWidthEngine'
+import type { ColumnWidthKind } from './columnWidthEngine'
+
+export type { ColumnWidthKind }
 
 /**
  * localStorage 键（带版本号：列宽口径变更时升版本，旧键自然失效，不做迁移）。
  *
- * 字面量里的 `data-browser` 是 #734 的历史命名：本模块从数据查询页抽成两页共用后**保留原键名**，
- * 因为改键会静默丢弃用户已经拖好的列宽、零行为收益；语义上它现在是「表格列宽」而不是
- * 「数据浏览器列宽」（结构仍是「页面标识 + 列名」两层，见 {@link ColumnWidthOverrides}）。
+ * 字面量里的 `data-browser` 是 #734 的历史命名：本模块从数据查询页抽成两页共用后**保留原键名**；
+ * #1175 起它只剩数据浏览器一个消费方，**目标口径**（ADR 0095 / #1178）是随迁入共享引擎退役，
+ * 旧数据不迁移。
  */
 export const COLUMN_WIDTHS_STORAGE_KEY = 'dztrader:data-browser:column-widths:v1'
 
-/** 列宽下限：再窄连「主键」徽标和 4 个汉字都放不下 */
-export const COLUMN_MIN_WIDTH = 80
-/** 列宽上限：防止一次拖拽把某列拉到遮住整屏 */
-export const COLUMN_MAX_WIDTH = 420
-/** 键盘微调步长（ArrowLeft / ArrowRight），无障碍等价入口 */
-export const COLUMN_WIDTH_STEP = 16
+/** 列宽下限（覆盖区间，与共享引擎同一常量：64px） */
+export const COLUMN_MIN_WIDTH = COLUMN_WIDTH_OVERRIDE_MIN
+/** 列宽上限（覆盖区间，与共享引擎同一常量：1200px） */
+export const COLUMN_MAX_WIDTH = COLUMN_WIDTH_OVERRIDE_MAX
+/** 键盘微调步长（ArrowLeft / ArrowRight），无障碍等价入口（共享引擎 16px） */
+export const COLUMN_WIDTH_STEP = ENGINE_COLUMN_WIDTH_STEP
 
-/**
- * 列类型：决定默认基线宽度（**只影响默认值**，被拖拽覆盖后不再参与）。
- *
- * - `text`：自由文本（账户名 / 策略 ID 等可长可短的值）；
- * - `code`：标识类短文本（合约代码、交易所、账户 ID）；
- * - `integer`：整数（数量、编号）；
- * - `real`：价格 / 金额（按后端精度格式化后的定长文本）；
- * - `date`：`YYYY-MM-DD`（10 个 ASCII 字符）；
- * - `time`：`HH:MM:SS`（8 个 ASCII 字符）。
- *
- * 后三种是**展示语义**类型（SQL 列类型里没有），由交易数据页的列定义声明；数据查询页只会
- * 用到前三种（DB 列类型 `text` / `integer` / `real`）。
- */
-export type ColumnWidthKind = 'text' | 'code' | 'integer' | 'real' | 'date' | 'time'
-
-/** 各列类型的基线宽度（短表头时的默认宽度） */
-const COLUMN_BASE_WIDTHS: Record<ColumnWidthKind, number> = {
-  text: 150,
-  code: 110,
-  real: 112,
-  integer: 96,
-  date: 104,
-  time: 88,
-}
-
-/** 表头字号（body-xs ≈ 12px）下 ASCII 字符宽度估算 */
-const HEADER_CHAR_WIDTH = 8
-/** 表头字号下全角字符（汉字 / 全角标点）宽度估算：12px 字面 + 1px 字距 */
-const HEADER_WIDE_CHAR_WIDTH = 13
-/** 单元格左右留白（由列宽承担） */
-const CELL_HORIZONTAL_PADDING = 24
-/** 主键徽标「主键」的额外宽度 */
+/** 主键徽标「主键」的额外宽度（数据查询页专有：表头旁多一个徽标） */
 const PK_BADGE_WIDTH = 28
 
 /**
@@ -95,7 +61,7 @@ export interface TableColumnWidthSpec {
   id: string
   /** 表头文本（中文标签 / DB 列名） */
   label: string
-  /** 列类型（决定基线宽度） */
+  /** 列类型（决定缺省最小宽） */
   kind: ColumnWidthKind
   /** 主键徽标（只有数据查询页有；缺省 false） */
   primaryKey?: boolean
@@ -107,32 +73,25 @@ export type ColumnWidthOverrides = Record<string, Record<string, number>>
 /** localStorage 的最小读写接口（测试注入桩；默认用 window.localStorage） */
 export type ColumnWidthStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
-/** 宽度收窄到合法区间并取整（非法值回落到下限） */
+/** 宽度收窄到合法覆盖区间（64–1200）并取整（非法值回落到下限） */
 export function clampColumnWidth(value: number): number {
-  if (!Number.isFinite(value)) return COLUMN_MIN_WIDTH
-  return Math.round(Math.min(COLUMN_MAX_WIDTH, Math.max(COLUMN_MIN_WIDTH, value)))
-}
-
-/** 表头文本宽度估算：ASCII 按 8px、全角字符按 13px 累加（不测量 DOM） */
-function headerTextWidth(label: string): number {
-  let width = 0
-  for (const char of label) {
-    width += (char.codePointAt(0) ?? 0) > 0x7f ? HEADER_WIDE_CHAR_WIDTH : HEADER_CHAR_WIDTH
-  }
-  return width
+  return clampColumnWidthOverride(value)
 }
 
 /**
- * 默认（自适应）列宽：类型基线宽度与「表头文本 + 主键徽标」取大，再 clamp。
- *
- * 列类型来自列元数据（不按列名猜类型）；表头长度参与计算保证长表头（如 `last_trade_date`）
- * 默认不截断。全角字按两倍 ASCII 宽估算——中文表头（交易数据页）否则会被系统性低估。
+ * 默认（自适应）列宽：委托共享引擎 `adaptiveColumnWidth`（无行数据 = 表头 + 主键徽标 +
+ * 类型基线，夹 64–640）。数据查询页不按行内容测量（#1178 迁入引擎时统一处理）。
  */
 export function autoColumnWidth(column: TableColumnWidthSpec): number {
-  const base = COLUMN_BASE_WIDTHS[column.kind]
-  const headerWidth = headerTextWidth(column.label) + CELL_HORIZONTAL_PADDING
-    + (column.primaryKey ? PK_BADGE_WIDTH : 0)
-  return clampColumnWidth(Math.max(base, headerWidth))
+  return adaptiveColumnWidth(
+    {
+      key: column.id,
+      label: column.label,
+      kind: column.kind,
+      extraHeaderWidth: column.primaryKey ? PK_BADGE_WIDTH : 0,
+    },
+    [],
+  )
 }
 
 /** 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null */
@@ -172,7 +131,7 @@ export function loadColumnWidthOverrides(
     const entry: Record<string, number> = {}
     for (const [column, width] of Object.entries(widths as Record<string, unknown>)) {
       if (typeof width !== 'number' || !Number.isFinite(width)) continue
-      entry[column] = clampColumnWidth(width)
+      entry[column] = clampColumnWidthOverride(width)
     }
     if (Object.keys(entry).length > 0) overrides[page] = entry
   }
@@ -196,7 +155,7 @@ export function saveColumnWidthOverrides(
   }
 }
 
-/** 组合式函数的输入：当前页面标识（数据查询页 = 表名；交易数据页 = `trading-data:<tab>`） */
+/** 组合式函数的输入：当前页面标识（数据查询页 = 表名；旧交易数据页 `trading-data:<tab>` 已迁出） */
 export interface TableColumnWidthsOptions {
   /** 页面标识：持久化的第一级键（页面之间互不串台） */
   pageId: Ref<string>
@@ -213,7 +172,8 @@ interface ResizeSession {
 }
 
 /**
- * 列宽组合式函数：`widthOf` / `columnWidthStyle` 供模板消费，`startResize` / `nudgeWidth` /
+ * 数据浏览器列宽组合式函数（旧键 / 旧持久化，待 #1178 迁入共享引擎后退役）：
+ * `widthOf` / `columnWidthStyle` 供模板消费，`startResize` / `nudgeWidth` /
  * `resetColumnWidths` 是三个改宽入口，`hasOverrides` 驱动「重置列宽」按钮的禁用态。
  *
  * 拖拽监听挂在 window 上（鼠标移出表头后仍跟手），鼠标抬起即解除；`dispose()` 由视图在
@@ -250,8 +210,7 @@ export function useTableColumnWidths(options: TableColumnWidthsOptions) {
    * 同一个键下按页面标识分条，单个实例也可能为多个页面写（`DataView` 切换表名时 `pageId`
    * 是个 ref，前后是不同的页面标识）：如果直接把内存快照整份写回，后一次写入会用它载入时的
    * 旧快照覆盖别的页面刚写的列宽——表现为「拖了两个表的列宽，刷新后只剩最后一个」。因此这里以
-   * storage 的最新内容为基底做单页合并。（#793 时同型问题的消费方是交易数据页各 tab 同时
-   * 挂载；那些消费方自 #858 起改走 `useTableColumnState`，机制本身仍是必需的。）
+   * storage 的最新内容为基底做单页合并。
    */
   function persist(): void {
     const page = options.pageId.value

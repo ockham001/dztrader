@@ -933,6 +933,17 @@ pre {
     .ds-table__member-email { color: var(--text-tertiary); font-size: var(--body-md-font-size); line-height: var(--body-md-line-height); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ds-table td.ds-table__actions { width: 1%; text-align: right; }
 
+/* ── Column width (shared table engine, #1175) ─────────────── */
+/* 共享列宽引擎（#1175 / ADR 0095）：拖拽 / 键盘微调 / 双击重置手柄（`components/shared/ColumnResizeHandle.vue`）
+   与单元格省略号容器约定。`.ds-*` 只在本文件定义；各表的表头定位锚点（position: relative /
+   sticky 首列）由各自样式提供。手柄 6px 是命中热区、1px 透明右描边是 hover / focus 变色的落点
+   （与既有仪表盘列宽手柄同值）。`.ds-table__cell-text` 负责单元格内层省略号：table auto 布局
+   下 td 的显式 width 才能压住内容最小宽，超 640px 封顶 / 覆盖窄于文本时由它截断（+ 调用方 title）。 */
+    .ds-col-resizer { position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; border-right: 1px solid transparent; }
+    .ds-col-resizer:hover,
+    .ds-col-resizer:focus-visible { border-right-color: var(--border-neutral-l3); background: var(--bg-overlay-l1); }
+    .ds-table__cell-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ── Tabs ──────────────────────────────────────────────────── */
 /* ===== Tabs ===== */
     .ds-tabs { display: flex; gap: var(--spacer-24); border-bottom: 1px solid var(--border-neutral-l1); }

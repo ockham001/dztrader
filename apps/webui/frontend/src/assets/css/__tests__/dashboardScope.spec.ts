@@ -22,6 +22,9 @@ import { createMediaBlock, createStyleRuleBody } from '../../../components/tradi
 
 const DASHBOARD_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'dashboard.css')
 const SOURCE = readFileSync(DASHBOARD_CSS, 'utf8')
+/** 共享列宽手柄 / 单元格省略号容器自 #1175 起定义在组件库样式（`.ds-*` 只允许在此定义） */
+const COMPONENTS_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'components.css')
+const COMPONENTS_SOURCE = readFileSync(COMPONENTS_CSS, 'utf8')
 
 /** 仪表盘作用域前缀：本文件里 `dashboard-panel` / `dashboard-panel__msg-meta` 等 */
 const DASHBOARD_SCOPE = /\.dashboard-[a-z0-9-]+/
@@ -222,8 +225,12 @@ const styleRuleBody = createStyleRuleBody(SOURCE, 'dashboard.css')
  * 按选择器找规则（处理逗号分隔的多选择器规则，如冻结首列）并合并声明（#1128：
  * #1121 / #1122 / #1128 三处同实现收敛为模块级一份，避免同形函数副本）。
  */
-function declarationsBySelector(selector: string): Map<string, string> {
-  const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+function declarationsBySelector(
+  selector: string,
+  source = SOURCE,
+  cssPath = DASHBOARD_CSS,
+): Map<string, string> {
+  const root = postcss.parse(source, { from: cssPath })
   const decls = new Map<string, string>()
   let matched = 0
   root.walkRules((rule) => {
@@ -231,7 +238,7 @@ function declarationsBySelector(selector: string): Map<string, string> {
     matched += 1
     rule.walkDecls((decl) => { decls.set(decl.prop, decl.value.trim()) })
   })
-  expect(matched, `dashboard.css 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
+  expect(matched, `${cssPath} 缺少选择器 ${selector} 的规则`).toBeGreaterThan(0)
   return decls
 }
 
@@ -357,21 +364,21 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
       .toContain('padding: var(--spacer-0)')
   })
 
-  it('持仓表未接入列宽拖拽：resize / col-resize 仅属仪表盘通用列宽手柄（#1122），不落在持仓表', () => {
+  it('持仓表未接入列宽拖拽：dashboard.css 不再有列宽手柄选择器（#1175 迁到共享 .ds-col-resizer），更不落在持仓表', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    // #1122：委托 / 资金表接入列定制后，`.dashboard-panel .dashboard-panel__resizer` 是列宽拖拽
-    // 句柄（cursor: col-resize）；#1121 的「持仓表不提供拖拽」仍成立——持仓面板与 `--content`
-    // 表不得出现 resize 句柄选择器 / 声明，通用句柄之外的表格规则也不得出现 resize 声明。
+    // #1175：列宽手柄迁到共享组件 `ColumnResizeHandle.vue` + components.css 的 `.ds-col-resizer`；
+    // dashboard.css 不再有 `dashboard-panel__resizer` 或任何表列宽拖拽选择器；#1121 的「持仓表
+    // 不提供拖拽」更严格地成立——持仓面板与 `--content` 表不得出现 resize 句柄选择器 / 声明，
+    // 表格规则也不得出现 resize 声明。
     // 预置的 `.v-splitter-main, .h-splitter` 仅用于面板分隔条拖拽，不属表列宽拖拽。
-    const resizerSelector = /^\.dashboard-panel \.dashboard-panel__resizer(?::hover|:focus-visible)?$/
-    const unexpectedResizeSelectors: string[] = []
+    const resizeSelectors: string[] = []
     const positionResizeSelectors: string[] = []
     const tableResizeDecls: string[] = []
     root.walkRules((rule) => {
       const selectors = rule.selectors.map(selector => selector.trim())
       for (const selector of selectors) {
         if (!/resize/i.test(selector)) continue
-        if (!resizerSelector.test(selector)) unexpectedResizeSelectors.push(selector)
+        resizeSelectors.push(selector)
         if (/dashboard-panel--position|dashboard-panel__table--content/.test(selector)) {
           positionResizeSelectors.push(selector)
         }
@@ -386,11 +393,14 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
         }
       })
     })
-    expect(unexpectedResizeSelectors, `dashboard.css 出现非仪表盘通用列宽手柄的 resize 选择器：\n${unexpectedResizeSelectors.join('\n')}`)
+    expect(resizeSelectors, `dashboard.css 出现列宽手柄选择器（共享手柄应在 components.css）：\n${resizeSelectors.join('\n')}`)
       .toEqual([])
     expect(positionResizeSelectors, `持仓表出现列宽拖拽句柄：\n${positionResizeSelectors.join('\n')}`)
       .toEqual([])
     expect(tableResizeDecls, `表格规则出现列宽拖拽声明：\n${tableResizeDecls.join('\n')}`).toEqual([])
+    // 反向自证：拖拽能力仍在共享样式里（不是把列宽手柄整段删掉）
+    expect(declarationsBySelector('.ds-col-resizer', COMPONENTS_SOURCE, COMPONENTS_CSS).get('cursor'))
+      .toBe('col-resize')
   })
 
   it('资金标题行批量刷新：pending 旋转挂在标题按钮，旧行内刷新 .dashboard-fund-refresh[ 规则已移除', () => {
@@ -427,8 +437,9 @@ describe('#1128 持仓差值涨跌色与预警样式（CSS 规则文本）', () 
 })
 
 // #1122：仪表盘委托 / 资金表列定制（父 spec #1117）。仪表盘两表改为数据驱动 + 可选列宽
-// 微调后，表头单元格需要定位锚点（position: relative），列宽手柄样式收进 `.dashboard-panel`
-// 作用域（与交易数据页 `.td-order__resizer` 同构）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
+// 微调后，表头单元格需要定位锚点（position: relative）；列宽手柄自 #1175 起改由共享组件
+// `ColumnResizeHandle.vue` 承担，样式在 components.css 的 `.ds-col-resizer`（dashboard.css
+// 不再定义仪表盘专用 resizer）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
 describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () => {
   it('表头单元格是列宽手柄的定位锚点：th.dashboard-panel__th position: relative；冻结首列仍 sticky + left: 0', () => {
     // 契约选择器：表头锚点 position: relative（冻结首列需保持 sticky 定位包含块）
@@ -442,8 +453,8 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     expect(frozenAnchor.get('position')).toBe('sticky')
   })
 
-  it('列宽手柄绝对定位贴右边界：6px 热区 + col-resize 光标 + 透明右描边', () => {
-    const decls = declarationsBySelector('.dashboard-panel .dashboard-panel__resizer')
+  it('共享列宽手柄（components.css .ds-col-resizer）绝对定位贴右边界：6px 热区 + col-resize 光标 + 透明右描边；仪表盘旧 resizer 已移除', () => {
+    const decls = declarationsBySelector('.ds-col-resizer', COMPONENTS_SOURCE, COMPONENTS_CSS)
     expect(decls.get('position')).toBe('absolute')
     expect(decls.get('top')).toBe('0')
     expect(decls.get('right')).toBe('0')
@@ -451,13 +462,29 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     expect(decls.get('width')).toBe('6px')
     expect(decls.get('cursor')).toBe('col-resize')
     expect(decls.get('border-right')).toBe('1px solid transparent')
+    // 单元格省略号容器约定也在共享样式里（#1175）：overflow hidden + ellipsis + nowrap
+    const cellText = declarationsBySelector('.ds-table__cell-text', COMPONENTS_SOURCE, COMPONENTS_CSS)
+    expect(cellText.get('display')).toBe('block')
+    expect(cellText.get('min-width')).toBe('0')
+    expect(cellText.get('overflow')).toBe('hidden')
+    expect(cellText.get('text-overflow')).toBe('ellipsis')
+    expect(cellText.get('white-space')).toBe('nowrap')
+    // dashboard.css 不再保留已移除的仪表盘专用 resizer 选择器
+    const dashboardRoot = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const legacySelectors: string[] = []
+    dashboardRoot.walkRules((rule) => {
+      for (const selector of rule.selectors.map(item => item.trim())) {
+        if (/dashboard-panel__resizer/.test(selector)) legacySelectors.push(selector)
+      }
+    })
+    expect(legacySelectors, `dashboard.css 仍保留旧 resizer 选择器：\n${legacySelectors.join('\n')}`).toEqual([])
   })
 
-  it('hover / focus-visible 给出可见反馈（变色）', () => {
-    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+  it('共享手柄 hover / focus-visible 给出可见反馈（变色，components.css）', () => {
+    const root = postcss.parse(COMPONENTS_SOURCE, { from: COMPONENTS_CSS })
     const selectors = [
-      '.dashboard-panel .dashboard-panel__resizer:hover',
-      '.dashboard-panel .dashboard-panel__resizer:focus-visible',
+      '.ds-col-resizer:hover',
+      '.ds-col-resizer:focus-visible',
     ]
     const declarations = new Map(selectors.map(selector => [selector, [] as string[]]))
     root.walkRules((rule) => {
@@ -471,7 +498,7 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     const colorChange = /^(background|background-color|border-right-color|color|box-shadow|opacity)$/
     for (const selector of selectors) {
       const decls = declarations.get(selector)!
-      expect(decls.length, `dashboard.css 缺少 ${selector} 的样式声明`).toBeGreaterThan(0)
+      expect(decls.length, `components.css 缺少 ${selector} 的样式声明`).toBeGreaterThan(0)
       expect(
         decls.some(decl => colorChange.test(decl.split(':')[0]!.trim())),
         `${selector} 必须给出可见反馈（变色 / 描边 / 透明度），实际：${decls.join('; ')}`,
@@ -479,13 +506,13 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     }
   })
 
-  it('列宽手柄 / 表头锚点规则收进 dashboard 作用域、0 处 !important，既有作用域谓词仍全绿', () => {
+  it('表头锚点规则收进 dashboard 作用域、共享手柄在 components.css 且 0 处 !important，既有作用域谓词仍全绿', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
     const selectors: string[] = []
     const unscoped: string[] = []
     let important = 0
     root.walkRules((rule) => {
-      if (!/dashboard-panel__resizer|dashboard-panel__th/.test(rule.selector)) return
+      if (!/dashboard-panel__th/.test(rule.selector)) return
       for (const selector of rule.selectors) {
         const trimmed = selector.trim()
         selectors.push(trimmed)
@@ -500,6 +527,27 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     expect(important, '列宽手柄 / 表头规则出现 !important').toBe(0)
     expect(unscopedComponentSelectors(root)).toEqual([])
     expect(importantDeclarations(root)).toEqual([])
+
+    // 共享手柄：components.css 中 `.ds-col-resizer` 基础 + hover + focus-visible 三条规则齐全且 0 处 !important
+    const componentsRoot = postcss.parse(COMPONENTS_SOURCE, { from: COMPONENTS_CSS })
+    const resizerSelectors: string[] = []
+    let resizerImportant = 0
+    componentsRoot.walkRules((rule) => {
+      const matched = rule.selectors
+        .map(item => item.trim())
+        .filter(item => /^\.ds-col-resizer(?::hover|:focus-visible)?$/.test(item))
+      if (matched.length === 0) return
+      resizerSelectors.push(...matched)
+      rule.walkDecls((decl) => {
+        if (decl.important) resizerImportant += 1
+      })
+    })
+    expect(resizerSelectors).toEqual(expect.arrayContaining([
+      '.ds-col-resizer',
+      '.ds-col-resizer:hover',
+      '.ds-col-resizer:focus-visible',
+    ]))
+    expect(resizerImportant, '共享列宽手柄规则出现 !important').toBe(0)
   })
 
   it('操作列排首位 + 触摸主指针：仅 pointer: coarse 内解除备选冻结列吸附（由操作列承担吸左）', () => {

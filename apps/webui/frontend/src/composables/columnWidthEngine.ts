@@ -1,0 +1,272 @@
+/**
+ * 全站共享列宽引擎（#1175 / ADR 0095；契约 rest §4「列定制与列宽」）：**唯一**的列宽测量 /
+ * 规范化 / 截断判定实现。
+ *
+ * ## 口径（三条）
+ *
+ * 1. **默认（自适应）宽度**：`clamp(max(表头宽, 已加载行该列最宽值, 列最小宽) + 内边距, 64px, 640px)`。
+ *    - 只按传入的**已加载行集合**测量、不按可见行（虚拟表滚动时列宽不抖动）；
+ *    - 浏览器用 canvas `measureText` 按表格实际字体测量；无 canvas 环境（jsdom / SSR）回落
+ *      `estimateTextWidth` 的确定性估算（ASCII 8px、非 ASCII 13px），保证单测与旧行为数值一致；
+ *    - 列最小宽 = `max(声明 minWidth, 列 kind 的类型基线)`：无行数据时默认宽度与既有行为一致。
+ * 2. **用户覆盖**：范围 `clamp(64px, 1200px)`（`COLUMN_WIDTH_OVERRIDE_MIN/MAX`），步长 16px；
+ *    覆盖优先于自适应，且不随新数据变化（覆盖只由拖拽 / 键盘 / 重置改变）。
+ * 3. **固定宽列**：声明有效 `fixedWidth` 的列（工具列 / 固定核心列）直接返回该宽度（只取整、
+ *    不夹 64–640、不参与自适应与拖拽），并且忽略 / 丢弃用户覆盖。
+ *
+ * ## 为什么纯函数层只有一份
+ *
+ * `dataBrowserColumnWidths.ts` 保留旧导出面服务数据浏览器（旧键与旧 composable 待 #1178 退役），
+ * 但 `clampColumnWidth` / `autoColumnWidth` 已委托本模块；`useColumnWidths.ts`（拖拽 / 键盘 /
+ * 重置）与 `useTableColumnState.ts`（顺序 / 显隐 / 持久化 / 同步）都消费同一份公式，不得再写
+ * 第二套宽度算术。
+ */
+
+/** 列类型：决定默认基线宽度（**只影响缺省最小宽**，被拖拽覆盖后不再参与） */
+export type ColumnWidthKind = 'text' | 'code' | 'integer' | 'real' | 'date' | 'time'
+
+/** 自适应宽度下限（px）：再窄连「主键」徽标和 4 个汉字都放不下 */
+export const ADAPTIVE_COLUMN_WIDTH_MIN = 64
+/** 自适应宽度上限（px）：超长值封顶 640，单元格省略号截断 + title 显示全文（ADR 0095 决策 1） */
+export const ADAPTIVE_COLUMN_WIDTH_MAX = 640
+/** 用户拖拽 / 键盘覆盖下限（px） */
+export const COLUMN_WIDTH_OVERRIDE_MIN = 64
+/** 用户拖拽 / 键盘覆盖上限（px）：防止一次拖拽把某列拉到遮住整屏 */
+export const COLUMN_WIDTH_OVERRIDE_MAX = 1200
+/** 键盘微调步长（ArrowLeft / ArrowRight），无障碍等价入口 */
+export const COLUMN_WIDTH_STEP = 16
+/** 单元格左右留白（由列宽承担：`内容宽 + 24`） */
+export const COLUMN_CELL_HORIZONTAL_PADDING = 24
+
+/** 各列类型的缺省最小宽度（短表头 / 无行数据时的默认宽度由它兜底，沿用既有基线） */
+export const COLUMN_KIND_MIN_WIDTHS: Readonly<Record<ColumnWidthKind, number>> = {
+  text: 150,
+  code: 110,
+  real: 112,
+  integer: 96,
+  date: 104,
+  time: 88,
+}
+
+/** 仪表盘表头字体（11px / 500；与 dashboard.css 表头渲染一致） */
+export const DEFAULT_COLUMN_HEADER_FONT = '500 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+/** 仪表盘单元格字体（15px / 400；与 dashboard.css 单元格渲染一致） */
+export const DEFAULT_COLUMN_CELL_FONT = '400 15px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+
+/** 文本测量的确定性估算回落：ASCII / 半角 8px、非 ASCII（汉字 / 全角）13px 累加 */
+const ESTIMATE_ASCII_WIDTH = 8
+const ESTIMATE_WIDE_CHAR_WIDTH = 13
+
+/** canvas 测宽缓存的键数上限：超过后清空（长表 + 长值下缓存不能无限增长） */
+const COLUMN_TEXT_MEASURE_CACHE_LIMIT = 4096
+
+/**
+ * 列宽推导的输入（与具体页面无关的列元数据）：
+ * - `key` 是持久化身份（页面内唯一）；`label` 是表头文本（参与默认宽度测量）；
+ * - `kind` 决定缺省最小宽；`minWidth` 声明最小控件宽；`fixedWidth` 固定宽（工具列 / 固定列）；
+ * - `extraHeaderWidth` 给表头追加额外宽度（如数据浏览器的主键徽标）；
+ * - `defaultVisible` 缺省 true，决定默认状态与规范化里新列 / 缺失列的可见性。
+ */
+export interface ColumnWidthMetadata {
+  key: string
+  label: string
+  kind?: ColumnWidthKind
+  minWidth?: number
+  fixedWidth?: number
+  extraHeaderWidth?: number
+  defaultVisible?: boolean
+}
+
+/** 单元格展示文本：单行字符串，或按行取最宽的数组（如状态列的第二行警告文案） */
+export type ColumnCellText = string | readonly string[]
+
+/** 文字测量函数（可注入：单测用独立 oracle；生产用 canvas 或确定性估算回落） */
+export type ColumnTextMeasure = (text: string, font: string) => number
+
+/** 测量可调项（字体缺省取仪表盘表头 / 单元格字体） */
+export interface ColumnWidthMeasureOptions {
+  measureText?: ColumnTextMeasure
+  headerFont?: string
+  cellFont?: string
+}
+
+/**
+ * 确定性文本宽度估算：ASCII / 半角按 8px、非 ASCII 全角按 13px 逐码点累加。
+ *
+ * 无 canvas 环境（jsdom / SSR）的回落，也是旧 `headerTextWidth` 的同一组数值，保证既有
+ * 行为与单测 oracle 可复现。
+ */
+export function estimateTextWidth(text: string): number {
+  let width = 0
+  for (const char of text) {
+    width += (char.codePointAt(0) ?? 0) > 0x7f ? ESTIMATE_WIDE_CHAR_WIDTH : ESTIMATE_ASCII_WIDTH
+  }
+  return width
+}
+
+/** jsdom 的 canvas 不可用（`getContext` 未实现）：按 UA 识别，直接走确定性估算 */
+function isJsdomEnvironment(): boolean {
+  return typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)
+}
+
+/**
+ * 创建默认文字测量函数：浏览器用 canvas `measureText`（一次创建 2d context，按 `font + text`
+ * 缓存，缓存满 4096 条后清空）；无 document / getContext 返回 null / jsdom UA 时回落
+ * {@link estimateTextWidth}。不依赖第三方 `canvas` 包。
+ */
+export function createDefaultColumnTextMeasure(): ColumnTextMeasure {
+  let context: CanvasRenderingContext2D | null | undefined
+  const cache = new Map<string, number>()
+
+  function resolveContext(): CanvasRenderingContext2D | null {
+    if (context !== undefined) return context
+    context = null
+    if (typeof document === 'undefined') return null
+    try {
+      context = document.createElement('canvas').getContext('2d')
+    } catch {
+      context = null
+    }
+    return context
+  }
+
+  return (text, font) => {
+    if (isJsdomEnvironment()) return estimateTextWidth(text)
+    const ctx = resolveContext()
+    if (ctx === null) return estimateTextWidth(text)
+    const key = `${font}\0${text}`
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+    ctx.font = font
+    const width = ctx.measureText(text).width
+    if (cache.size >= COLUMN_TEXT_MEASURE_CACHE_LIMIT) cache.clear()
+    cache.set(key, width)
+    return width
+  }
+}
+
+/** 模块单例：缺省测量函数（生产用 canvas 或估算回落；单测通过 options 注入独立 oracle） */
+export const defaultColumnTextMeasure: ColumnTextMeasure = createDefaultColumnTextMeasure()
+
+/** 自适应宽度规范化：非有限值回落下限、四舍五入、夹在 64–640 */
+export function clampAdaptiveColumnWidth(value: number): number {
+  if (!Number.isFinite(value)) return ADAPTIVE_COLUMN_WIDTH_MIN
+  return Math.round(Math.min(ADAPTIVE_COLUMN_WIDTH_MAX, Math.max(ADAPTIVE_COLUMN_WIDTH_MIN, value)))
+}
+
+/** 用户覆盖宽度规范化：非有限值回落下限、四舍五入、夹在 64–1200 */
+export function clampColumnWidthOverride(value: number): number {
+  if (!Number.isFinite(value)) return COLUMN_WIDTH_OVERRIDE_MIN
+  return Math.round(Math.min(COLUMN_WIDTH_OVERRIDE_MAX, Math.max(COLUMN_WIDTH_OVERRIDE_MIN, value)))
+}
+
+/** 合法固定宽（有限且 > 0，取整后返回）；未声明 / 非法返回 null */
+export function fixedColumnWidth(column: ColumnWidthMetadata): number | null {
+  const fixed = column.fixedWidth
+  if (fixed === undefined || !Number.isFinite(fixed) || fixed <= 0) return null
+  return Math.round(fixed)
+}
+
+/** 列的最小宽 = max(声明 minWidth, 列 kind 的类型基线)；两者都没有 = 0 */
+export function columnMinWidth(column: ColumnWidthMetadata): number {
+  const declared = column.minWidth ?? 0
+  const kind = column.kind
+  const kindMin = kind === undefined ? 0 : COLUMN_KIND_MIN_WIDTHS[kind]
+  return Math.max(declared, kindMin)
+}
+
+/** 单元格文本按行取最宽（数组 = 多行，取最宽那一行；字符串即单行） */
+function cellTextWidth(
+  text: ColumnCellText,
+  font: string,
+  measure: ColumnTextMeasure,
+): number {
+  if (typeof text === 'string') return measure(text, font)
+  let widest = 0
+  for (const line of text) {
+    widest = Math.max(widest, measure(line, font))
+  }
+  return widest
+}
+
+/** 单元格文本是否为空（空字符串 / 全空行数组 / 空数组） */
+function isEmptyCellText(text: ColumnCellText): boolean {
+  if (typeof text === 'string') return text.length === 0
+  return text.every(line => line.length === 0)
+}
+
+/**
+ * 自适应列宽：固定宽列直接返回固定宽（只取整、不夹 64–640）；否则按
+ * `max(表头宽 + extraHeaderWidth, 已加载行最宽值, 列最小宽) + 24` 再夹 64–640。
+ */
+export function adaptiveColumnWidth(
+  column: ColumnWidthMetadata,
+  cellValues: readonly ColumnCellText[] = [],
+  options: ColumnWidthMeasureOptions = {},
+): number {
+  const fixed = fixedColumnWidth(column)
+  if (fixed !== null) return fixed
+
+  const measure = options.measureText ?? defaultColumnTextMeasure
+  const headerFont = options.headerFont ?? DEFAULT_COLUMN_HEADER_FONT
+  const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+
+  const headerWidth = measure(column.label, headerFont) + (column.extraHeaderWidth ?? 0)
+  let widest = 0
+  for (const cell of cellValues) {
+    widest = Math.max(widest, cellTextWidth(cell, cellFont, measure))
+  }
+  const contentWidth = Math.max(headerWidth, widest, columnMinWidth(column))
+  return clampAdaptiveColumnWidth(contentWidth + COLUMN_CELL_HORIZONTAL_PADDING)
+}
+
+/**
+ * 批量计算各列自适应宽度：**只按传入的已加载行集合**（虚拟表不按可见行，避免滚动抖动）。
+ * 每列逐列取「该列所有行的最宽值」后套用自适应公式；固定宽列输出固定宽。
+ */
+export function computeAdaptiveColumnWidths<TColumn extends ColumnWidthMetadata, TRow>(
+  columns: readonly TColumn[],
+  rows: readonly TRow[],
+  cellText: (row: TRow, column: TColumn) => ColumnCellText,
+  options: ColumnWidthMeasureOptions = {},
+): ReadonlyMap<string, number> {
+  const widths = new Map<string, number>()
+  for (const column of columns) {
+    const values = rows.map(row => cellText(row, column))
+    widths.set(column.key, adaptiveColumnWidth(column, values, options))
+  }
+  return widths
+}
+
+/**
+ * 一列当前生效宽度：固定宽 > 用户覆盖（clamp 64–1200）> 自适应宽度。
+ * 固定宽列忽略用户覆盖（覆盖值不参与渲染）。
+ */
+export function resolveColumnWidth(
+  column: ColumnWidthMetadata,
+  override: number | undefined,
+  adaptive: number,
+): number {
+  const fixed = fixedColumnWidth(column)
+  if (fixed !== null) return fixed
+  if (override !== undefined) return clampColumnWidthOverride(override)
+  return adaptive
+}
+
+/**
+ * 单元格文本是否会被截断：按单元格字体测量（数组按行取最宽），可用内容宽 = `width - 24`；
+ * 测宽 > 可用内容宽 → true；空文本恒 false（没有可截断的文字）。
+ *
+ * 与省略号容器（`.ds-table__cell-text`）的 `text-overflow: ellipsis` 同一判据：截断时调用方
+ * 才给 `title` 显示全文。
+ */
+export function columnTextTruncated(
+  text: ColumnCellText,
+  width: number,
+  options: ColumnWidthMeasureOptions = {},
+): boolean {
+  if (isEmptyCellText(text)) return false
+  const measure = options.measureText ?? defaultColumnTextMeasure
+  const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+  return cellTextWidth(text, cellFont, measure) > width - COLUMN_CELL_HORIZONTAL_PADDING
+}
