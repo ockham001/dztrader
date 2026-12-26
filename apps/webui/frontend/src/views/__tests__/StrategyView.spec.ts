@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
 import {
   STRATEGY_ACTION_TIMEOUT_MS,
+  STRATEGY_REGISTER_TIMEOUT_MS,
   STRATEGY_REMOVE_FAILED_TEXT,
   STRATEGY_START_FAILED_TEXT,
   STRATEGY_START_TIMEOUT_TEXT,
@@ -15,6 +16,7 @@ import {
   useStrategiesStore,
 } from '@/stores/strategies'
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
+import { useToastStore } from '@/stores/toast'
 import StrategyView from '../StrategyView.vue'
 import type { ProcessConfig, StrategyItem, StrategyProcessConfig } from '@/types/api'
 import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
@@ -336,8 +338,9 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     await control(w, '配置文件路径').setValue('/data/stg_new/config.json')
   }
 
-  it('打开表单 → 提交 202 → 显示等待态；只有匹配 WS 结果清除等待态，ok=true 刷新列表', async () => {
+  it('提交 202 仅等待并保持弹窗打开；匹配 WS ok=true 后立即关闭弹窗、重置表单与注册态并刷新列表，无成功文案与成功 toast', async () => {
     vi.mocked(strategiesApi.create).mockResolvedValue({ request_id: 77 })
+    const toast = useToastStore()
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
     expect(w.find('.modal-stub').exists()).toBe(true)
@@ -359,23 +362,34 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(waiting.exists()).toBe(true)
     expect(waiting.attributes('role')).toBe('status')
     expect(waiting.text()).toBe('已提交注册请求，等待主进程结果…')
+    expect(w.find('.modal-stub').exists()).toBe(true)
     expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeDefined()
     // 202 不是注册成功：不得刷新列表 / 不得显示成功
     expect(strategiesApi.list).toHaveBeenCalledTimes(1)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('策略注册成功')
+    expect(toast.items).toHaveLength(0)
 
-    // 不匹配/未知 request_id 忽略：等待态保留
+    // 不匹配/未知 request_id 忽略：等待态与弹窗保留
     useStrategiesStore().applyRegisterResult({ request_id: 888, ok: true })
     await flushPromises()
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(w.find('.modal-stub').exists()).toBe(true)
     expect(strategiesApi.list).toHaveBeenCalledTimes(1)
 
-    // 匹配的 WS 成功结果 → 成功态 + 刷新列表
+    // 匹配的 WS 成功结果 → 立即关闭弹窗 + 重置表单与注册态 + 刷新列表
+    const store = useStrategiesStore()
     vi.mocked(strategiesApi.list).mockResolvedValue([...baseList(), makeItem('stg_new')])
-    useStrategiesStore().applyRegisterResult({ request_id: 77, ok: true })
+    store.applyRegisterResult({ request_id: 77, ok: true })
+    // 注册态立即重置（同步，不依赖下一次渲染）
+    expect(store.registerPhase).toBe('idle')
+    expect(store.registerError).toBeNull()
+    expect(store.activeRequestId).toBeNull()
+    expect(store.pendingRegisters).toEqual({})
     await flushPromises()
-    expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
-    expect(w.find('[data-test="register-success"]').text()).toBe('策略注册成功')
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    expect(w.text()).not.toContain('策略注册成功')
+    expect(toast.items).toHaveLength(0)
     expect(strategiesApi.list).toHaveBeenCalledTimes(2)
     // 契约 rest §2.14：成功后同时以 process_config 全量推送完成界面刷新
     useProcessStore().applyProcessConfig({
@@ -384,6 +398,170 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     })
     await nextTick()
     expect(w.find('[data-strategy-name="stg_new"]').exists()).toBe(true)
+
+    // 再次打开为空表单（不残留上次输入、错误与注册态）
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+    expect((control(w, '入口路径 *').element as HTMLInputElement).value).toBe('')
+    expect((control(w, '行情源 *').element as HTMLSelectElement).value).toBe('')
+    expect((control(w, '工作目录').element as HTMLInputElement).value).toBe('')
+    expect((control(w, '启动参数').element as HTMLTextAreaElement).value).toBe('')
+    expect((control(w, '环境变量').element as HTMLTextAreaElement).value).toBe('')
+    expect((control(w, '崩溃后自动重启').element as HTMLInputElement).checked).toBe(false)
+    expect((control(w, '最大重启次数').element as HTMLInputElement).value).toBe('3')
+    expect((control(w, '退避基数（秒）').element as HTMLInputElement).value).toBe('5')
+    expect((control(w, '配置文件路径').element as HTMLInputElement).value).toBe('')
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
+    expect(w.find('[data-test="register-failed"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('提交中与等待态弹窗保持打开且禁止关闭；失败后可关闭并重试', async () => {
+    let resolveCreate!: (v: { request_id: number }) => void
+    vi.mocked(strategiesApi.create)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveCreate = resolve }))
+      .mockResolvedValueOnce({ request_id: 82 })
+    const w = await mountView(true)
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await control(w, '入口路径 *').setValue('/data/stg_new')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+
+    await w.find('[data-test="add-submit"]').trigger('click')
+    // 提交中：取消/提交禁用，关闭事件被守卫拦下
+    expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeDefined()
+    await w.findComponent(ModalStub).vm.$emit('close')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+
+    resolveCreate({ request_id: 81 })
+    await flushPromises()
+    // 等待态：仍禁止关闭
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeDefined()
+    await w.findComponent(ModalStub).vm.$emit('close')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+
+    // 失败后关闭恢复可用，弹窗保留并允许重试
+    useStrategiesStore().applyRegisterResult({ request_id: 81, ok: false, code: 'strategy_exists', error: '' })
+    await flushPromises()
+    expect(w.find('[data-test="register-failed"]').exists()).toBe(true)
+    expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+
+    // 失败后可关闭弹窗；重新打开再提交 = 重试（新 request_id 进入等待态）
+    await w.findComponent(ModalStub).vm.$emit('close')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await nextTick()
+    await control(w, '入口路径 *').setValue('/data/stg_new')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledTimes(2)
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(useStrategiesStore().activeRequestId).toBe(82)
+    w.unmount()
+  })
+
+  it('等待结果超时：保留弹窗显示超时错误并允许重试；超时后迟到的结果不关闭当前弹窗', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(strategiesApi.create)
+        .mockResolvedValueOnce({ request_id: 83 })
+        .mockResolvedValueOnce({ request_id: 84 })
+      const w = await mountView(true)
+      await w.find('[data-test="strategy-add-btn"]').trigger('click')
+      await control(w, '入口路径 *').setValue('/data/stg_new')
+      await control(w, '行情源 *').setValue('dzmd_ctp')
+      await w.find('[data-test="add-submit"]').trigger('click')
+      await flushPromises()
+      expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(STRATEGY_REGISTER_TIMEOUT_MS)
+      await nextTick()
+      const failed = w.find('[data-test="register-failed"]')
+      expect(failed.exists()).toBe(true)
+      expect(failed.attributes('role')).toBe('alert')
+      expect(failed.text()).toContain('超时')
+      expect(w.find('.modal-stub').exists()).toBe(true)
+      expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeUndefined()
+      expect(w.find('[data-test="add-submit"]').text()).toBe('重试')
+      expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+
+      // 超时后迟到结果：不关闭、不重置当前弹窗
+      useStrategiesStore().applyRegisterResult({ request_id: 83, ok: true })
+      await flushPromises()
+      expect(w.find('.modal-stub').exists()).toBe(true)
+      expect(w.find('[data-test="register-failed"]').exists()).toBe(true)
+      expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
+      expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+
+      // 重试 → 新 request_id → 等待态
+      await w.find('[data-test="add-submit"]').trigger('click')
+      await flushPromises()
+      expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+      // 旧 request_id 的迟到结果仍不关闭当前等待中的弹窗
+      useStrategiesStore().applyRegisterResult({ request_id: 83, ok: true })
+      await flushPromises()
+      expect(w.find('.modal-stub').exists()).toBe(true)
+      expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+      expect(useStrategiesStore().activeRequestId).toBe(84)
+
+      useStrategiesStore().applyRegisterResult({ request_id: 84, ok: true })
+      await flushPromises()
+      expect(w.find('.modal-stub').exists()).toBe(false)
+      expect(useStrategiesStore().registerPhase).toBe('idle')
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('不匹配/迟到的 request_id 结果不关闭、不重置当前弹窗', async () => {
+    vi.mocked(strategiesApi.create)
+      .mockResolvedValueOnce({ request_id: 85 })
+      .mockResolvedValueOnce({ request_id: 86 })
+    const w = await mountView(true)
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await control(w, '入口路径 *').setValue('/data/stg_new')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await control(w, '工作目录').setValue('/data')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+
+    // 第一次失败 → 重试（新 request_id 86 等待中）
+    useStrategiesStore().applyRegisterResult({ request_id: 85, ok: false, code: 'strategy_exists', error: '' })
+    await flushPromises()
+    expect(w.find('[data-test="register-failed"]').exists()).toBe(true)
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(useStrategiesStore().activeRequestId).toBe(86)
+
+    // 迟到的旧 id 成功结果 + 未知 id 结果：不关闭、不重置当前等待中的弹窗
+    useStrategiesStore().applyRegisterResult({ request_id: 85, ok: true })
+    useStrategiesStore().applyRegisterResult({ request_id: 999, ok: true })
+    await flushPromises()
+    expect(w.find('.modal-stub').exists()).toBe(true)
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(w.text()).not.toContain('策略注册成功')
+    expect(useStrategiesStore().registerPhase).toBe('waiting')
+    expect(useStrategiesStore().activeRequestId).toBe(86)
+    expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+    // 表单保持已填内容（未被重置）
+    expect((control(w, '入口路径 *').element as HTMLInputElement).value).toBe('/data/stg_new')
+    expect((control(w, '工作目录').element as HTMLInputElement).value).toBe('/data')
+
+    // 匹配 86 成功 → 关闭并重置
+    useStrategiesStore().applyRegisterResult({ request_id: 86, ok: true })
+    await flushPromises()
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    expect(useStrategiesStore().registerPhase).toBe('idle')
     w.unmount()
   })
 
@@ -623,7 +801,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toBe('策略 ID 非法')
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('策略注册成功')
     expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeUndefined()
     w.unmount()
   })
