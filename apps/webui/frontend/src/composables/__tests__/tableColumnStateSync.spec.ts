@@ -8,8 +8,10 @@ import {
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
   TABLE_COLUMN_STATE_VERSION,
+  useTableColumnState,
 } from '../useTableColumnState'
 import type { TableColumnState, TableColumnStateStorage } from '../useTableColumnState'
+import type { TdListColumn } from '../tdListTab'
 import type { UserPreferenceView } from '@/types/preferences'
 
 // 列偏好同步适配器（#859 / ADR 0084 / 契约 rest §4）：
@@ -396,5 +398,65 @@ describe('createSyncedTableColumnStateAdapter 默认 storage', () => {
       localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:42`) ?? '{}',
     ) as Record<string, unknown>
     expect(saved[PAGE]).toMatchObject({ order: ORDER })
+  })
+})
+
+// #1177：仪表盘持仓表语义——远端投影只带 order / visible 时，hydrate 仍需按
+// defaultVisible=false 规范化新增列（追加末尾且默认隐藏），显式勾出的多空列保持显示。
+describe('createSyncedTableColumnStateAdapter #1177 持仓表语义（defaultVisible=false 远端规范化）', () => {
+  const POSITION_PAGE = 'dashboard:positions'
+  const POSITION_COLUMNS: readonly TdListColumn[] = [
+    { key: 'account', label: '账户', className: 'cell-text', kind: 'code' },
+    { key: 'longTotal', label: '多总', className: 'cell-num', kind: 'integer', defaultVisible: false },
+    { key: 'longToday', label: '多今', className: 'cell-num', kind: 'integer', defaultVisible: false },
+    { key: 'shortTotal', label: '空总', className: 'cell-num', kind: 'integer', defaultVisible: false },
+  ]
+
+  it('远端只带 order/visible：缺失的 defaultVisible=false 新列追加末尾且保持隐藏；显式勾出的多空列显示；上行仅 order/visible', async () => {
+    const storage = new MemoryStorage()
+    // 本地已有列宽覆盖：hydrate 合并远端顺序 / 显隐时保留（列宽只留本设备）
+    storage.seed(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`, JSON.stringify({
+      [POSITION_PAGE]: state({
+        order: ['account', 'longTotal'],
+        visible: ['account', 'longTotal'],
+        widths: { longTotal: 140 },
+      }),
+    }))
+    const api = fakeApi(preferenceView({
+      [POSITION_PAGE]: { order: ['longTotal', 'account'], visible: ['account', 'longTotal'] },
+    }))
+    const { adapter } = setup({ api, storage })
+    const controller = useTableColumnState({
+      pageId: POSITION_PAGE,
+      columns: POSITION_COLUMNS,
+      adapter,
+      isNarrow: () => false,
+    })
+    await flushPromises()
+
+    // 远端 order 里缺失的新列（longToday / shortTotal）按默认顺序追加到末尾且保持默认隐藏；
+    // 远端 visible 里显式勾出的多空列（多总）显示。
+    expect(controller.state.value.order).toEqual(['longTotal', 'account', 'longToday', 'shortTotal'])
+    expect(controller.state.value.visible).toEqual(['longTotal', 'account'])
+    expect(controller.orderedColumns.value.map(column => column.key))
+      .toEqual(['longTotal', 'account', 'longToday', 'shortTotal'])
+    expect(controller.visibleColumns.value.map(column => column.key)).toEqual(['longTotal', 'account'])
+    expect(controller.state.value.widths).toEqual({ longTotal: 140 })
+    // hydrate 回声只写本地，不上行
+    expect(api.put).not.toHaveBeenCalled()
+
+    // 用户显式勾出新增的默认隐藏多空列（空总）→ 上行只含 order/visible，不含 widths
+    controller.setColumnVisible('shortTotal', true)
+    expect(api.put).toHaveBeenCalledTimes(1)
+    expect(api.put.mock.calls[0]).toEqual([
+      TABLE_COLUMN_STATE_PREFERENCE_KEY,
+      {
+        [POSITION_PAGE]: {
+          order: ['longTotal', 'account', 'longToday', 'shortTotal'],
+          visible: ['longTotal', 'account', 'shortTotal'],
+        },
+      },
+    ])
+    expect(JSON.stringify(api.put.mock.calls[0]?.[1])).not.toContain('widths')
   })
 })

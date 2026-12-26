@@ -120,18 +120,12 @@ function marketProcessStateText(state: string | null): string {
 // === 持仓面板：真实数据（#249，契约 rest §2.9.4 / 契约 webui-ws §2.5/§5）===
 // 面板接的是 `stores/tdPositions`（REST 基线 + WS 绝对态增量 + 降级退避）。
 // 一行 = (account_id, instrument_id)（用户确认口径）：契约行是 (account, instrument,
-// direction) 三元组，面板按合约分组，默认显示轧差后的账户净仓，多/空明细进可展开详情列。
+// direction) 三元组，面板按合约分组，默认显示轧差后的账户净仓，多/空明细进可定制列（#1177）。
 //
 // #1128：策略净仓 / 持仓差值接 `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条）——
 // 行集合 = 实际持仓分组 ∪ 评估条目（按 (account_id, instrument_id) 稳定排序），仅策略单边
 // （无实际分组）生成合成行；前端只渲染、不重算。评估未到达 / 未就绪 / 条目缺失 / status=unknown
 // 时两列显示 `—`（不拿 0 冒充、不宣称匹配）；逐策略动态列已随 #1007 删除。
-
-/** 详情列（多总/多今/多昨/多冻结/多开仓均价/多持仓均价 × 空方）默认隐藏，勾选后展开 */
-const showPositionDetail = ref(false)
-
-/** 详情列表头（顺序与 `positionDetailTexts` 的返回值一一对应） */
-const positionDetailColumns = TD_POSITION_DETAIL_COLUMNS
 
 /**
  * 合成行可见账户（#1128）：全选 → `null`（全部合成行可见）；否则按当前生效账户过滤。
@@ -183,6 +177,111 @@ const hideMatchedPositions = ref(false)
 
 const visiblePositionRows = computed<DashboardPositionRow[]>(() => (
   filterVisiblePositionRows(positionRows.value, hideMatchedPositions.value)
+))
+
+// === 持仓表列定制（#1177；ADR 0095 / 契约 rest §4「列定制」/ DESIGN「Dashboard column customization」）===
+// 列定义是持仓表表头、数据行、列宽的唯一来源：
+// - 13 个可调列 = 「账户」列 + 12 个多空持仓列（顺序/标签与 `TD_POSITION_DETAIL_COLUMNS` 一一对应）；
+// - 12 个多空列默认隐藏（`defaultVisible: false`），账户列默认可见；
+// - 固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓，及将来动态策略列）与管理员「操作」列
+//   在模板里硬编码，不进对话框、不可隐藏/排序；13 列只在核心列之后、操作列之前重排；
+// - 顺序 / 显隐走 useTableColumnState（#859 适配器：按用户跨设备同步），列宽只留本地；
+// - 列宽接入共享列宽引擎（#1175）：按表头 + 已加载持仓行（`positionRows`，含被「隐藏匹配行」
+//   隐藏的行）测宽并夹 64–640px；超 640px 截断省略 + title 全文；拖拽 / 键盘覆盖 64–1200px；
+//   双击手柄清该列覆盖回到自适应。「恢复默认」toast 撤销复用共享胶水 useTdColumnSettings。
+
+/** 12 个多空明细列的 key（顺序与 `TD_POSITION_DETAIL_COLUMNS` / `detailTexts` 下标一一对应） */
+const POSITION_DETAIL_KEYS = [
+  'longTotal', 'longToday', 'longYesterday', 'longFrozen', 'longOpenPrice', 'longPrice',
+  'shortTotal', 'shortToday', 'shortYesterday', 'shortFrozen', 'shortOpenPrice', 'shortPrice',
+] as const
+
+/** 持仓表 13 个可调列：账户在前，随后多 6 列与空 6 列（12 个多空列默认隐藏） */
+const POSITION_COLUMNS: readonly DashboardColumn[] = [
+  { key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code' },
+  ...TD_POSITION_DETAIL_COLUMNS.map((label, index): DashboardColumn => {
+    const key = POSITION_DETAIL_KEYS[index]!
+    return {
+      key,
+      label,
+      className: 'cell-num position-detail-col',
+      headerClassName: 'position-detail-col',
+      kind: key.endsWith('Price') ? 'real' : 'integer',
+      defaultVisible: false,
+    }
+  }),
+]
+
+/** 持仓明细 key → `detailTexts` 下标（未知 key 返回 -1） */
+function positionDetailIndex(key: string): number {
+  return (POSITION_DETAIL_KEYS as readonly string[]).indexOf(key)
+}
+
+/** 持仓单元格展示文本（与模板逐字一致；列宽测量与截断 title 共用同一份） */
+function positionCellText(row: DashboardPositionRow, column: DashboardColumn): ColumnCellText {
+  if (column.key === 'account') return tdAccountsStore.displayName(row.account_id)
+  const index = positionDetailIndex(column.key)
+  return index >= 0 ? (row.detailTexts[index] ?? '') : ''
+}
+
+/** 持仓表列状态（页面标识 dashboard:positions；与交易数据页、仪表盘资金 / 委托表偏好互不干扰） */
+const positionColumnState = useTableColumnState<DashboardColumn, DashboardPositionRow>({
+  pageId: 'dashboard:positions',
+  columns: POSITION_COLUMNS,
+  adapter: createSyncedTableColumnStateAdapter(),
+  loadedRows: positionRows,
+  cellText: positionCellText,
+})
+
+const {
+  orderedColumns: orderedPositionColumns,
+  visibleColumns: visiblePositionColumns,
+  visibleKeys: visiblePositionKeys,
+  narrowHiddenKeys: narrowHiddenPositionKeys,
+  columnWidthOf: positionColumnWidthOf,
+  columnStyleOf: positionColumnStyleOf,
+  cellStyle: positionCellStyle,
+  hasWidthOverrides: positionHasWidthOverrides,
+  startColumnResize: startPositionColumnResize,
+  nudgeColumnWidth: nudgePositionColumnWidth,
+  resetColumnWidth: resetPositionColumnWidth,
+  resetColumnWidths: resetPositionColumnWidths,
+  disposeColumnWidths: disposePositionColumnWidths,
+  moveColumnUp: movePositionColumnUp,
+  moveColumnDown: movePositionColumnDown,
+  toggleColumnVisible: togglePositionColumnVisible,
+} = positionColumnState
+
+/**
+ * 持仓单元格 `title`：账户列恒为 `account_id`（ADR 0056 / #470 AC3：id 留在 title，不换成
+ * 展示名，与资金表同口径）；其它列仅在文本被截断时给全文（未截断不给，避免压掉行级 title）。
+ */
+function positionCellTitle(row: DashboardPositionRow, column: DashboardColumn): string | undefined {
+  if (column.key === 'account') return row.account_id
+  const text = positionCellText(row, column)
+  return columnTextTruncated(text, positionColumnWidthOf(column)) ? cellTitleText(text) : undefined
+}
+
+/** 持仓数据单元格类：列声明类 + 合成行明细格弱化（账户格不 muted，保留旧行为） */
+function positionCellClasses(row: DashboardPositionRow, column: DashboardColumn): (string | false)[] {
+  return [column.className, row.kind === 'synthetic' && column.key !== 'account' ? 'cell-muted' : '']
+}
+
+/** 持仓表头类：`dashboard-panel__th` 是共享列宽手柄的定位锚点（核心列不参与，不加） */
+function positionHeadClasses(column: DashboardColumn): (string | undefined)[] {
+  return ['dashboard-panel__th', column.headerClassName]
+}
+
+const { columnSettingsOpen: positionColumnSettingsOpen, restoreColumnDefaults: restorePositionColumnDefaults } =
+  useTdColumnSettings(positionColumnState)
+
+/**
+ * 空态行的 colspan：4 个固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓）+ 当前可见
+ * 可调列（账户 + 多空明细）+ 管理员「操作」列；全隐藏时保底 1（colspan=0 非法）。
+ */
+const positionColumnCount = computed(() => Math.max(
+  1,
+  4 + visiblePositionColumns.value.length + (isAdmin.value ? 1 : 0),
 ))
 
 /**
@@ -245,17 +344,6 @@ function togglePositionAccount(account: string): void {
 function selectAllPositionAccounts(): void {
   void positionsStore.selectAllAccounts()
 }
-
-/**
- * 空态行的 colspan：固定列（合约/差值/净仓/策略净仓/账户）+ 操作列（仅 admin）+
- * 详情列。「操作」列是 #554 加的（持仓行内「下单」入口）；#1007 删除逐策略动态列。
- * #792 删除了「数据日期」列（固定列 6 → 5）；colspan 必须与表头逐列一致，否则空态
- * 单元格会挤进相邻列。
- */
-const positionColumnCount = computed(
-  () => 5 + (isAdmin.value ? 1 : 0)
-    + (showPositionDetail.value ? positionDetailColumns.length : 0),
-)
 
 // === 资金面板：真实数据（#250，契约 rest §2.9.1/§2.9.4 / 契约 webui-ws §2.5/§5）===
 // 面板接的是 `stores/tdTradingAccounts`（REST 基线 + WS 绝对态增量 + 降级退避）。
@@ -1152,6 +1240,7 @@ onUnmounted(() => {
   onSplitterMouseUp()
   disposeFundColumnWidths()
   disposeOrderColumnWidths()
+  disposePositionColumnWidths()
   positionsStore.dispose()
   fundsStore.dispose()
   ordersStore.dispose()
@@ -1222,10 +1311,6 @@ onUnmounted(() => {
                 </div>
               </div>
               <label class="ds-check dashboard-panel__check">
-                <input v-model="showPositionDetail" type="checkbox" data-test="position-detail-toggle">
-                <span class="ds-check__box"></span> 详情
-              </label>
-              <label class="ds-check dashboard-panel__check">
                 <input v-model="hideMatchedPositions" type="checkbox" data-test="position-hide-matched">
                 <span class="ds-check__box"></span> 隐藏匹配行
               </label>
@@ -1236,6 +1321,15 @@ onUnmounted(() => {
                 :class="{ 'dashboard-panel__aggregate--positive': positionRows.length > 0 }"
                 title="净仓非零行/全部行"
               >{{ positionAggregate }}</span>
+              <!-- 列设置入口（#1177）：与资金 / 委托及交易数据表「列」入口同型（可访问名一致），
+                   打开共享 TdColumnSettingsDialog；状态全在 positionColumnState。 -->
+              <button
+                class="ds-btn ds-btn--secondary ds-btn--sm dashboard-panel__column-settings"
+                type="button"
+                :aria-label="COLUMN_SETTINGS_ARIA_LABEL"
+                data-test="dashboard-positions-open-column-settings"
+                @click="positionColumnSettingsOpen = true"
+              >列</button>
             </div>
           </div>
           <!-- 降级提示条（契约 webui-ws §5 第 13 条：统一提示 + 自动退避重试，不用 0 冒充数据） -->
@@ -1285,10 +1379,26 @@ onUnmounted(() => {
                   <th>持仓差值</th>
                   <th>账户净仓</th>
                   <th>策略净仓</th>
-                  <th>账户</th>
-                  <template v-if="showPositionDetail">
-                    <th v-for="name in positionDetailColumns" :key="name" class="position-detail-col">{{ name }}</th>
-                  </template>
+                  <th
+                    v-for="column in visiblePositionColumns"
+                    :key="column.key"
+                    :class="positionHeadClasses(column)"
+                    :style="positionColumnStyleOf(column)"
+                    :data-test="`dashboard-positions-head-${column.key}`"
+                    :title="column.label"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      :label="column.label"
+                      :width="positionColumnWidthOf(column)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      :test-id="`dashboard-positions-resize-${column.key}`"
+                      @start="startPositionColumnResize($event, column)"
+                      @nudge="nudgePositionColumnWidth($event, column)"
+                      @reset="resetPositionColumnWidth(column)"
+                    />
+                  </th>
                   <!-- 行内「下单」入口：双击不可键盘化（#549 user story 18），除 tabindex+Enter 外
                        另给一个可被发现的按钮路径（票面「行内另有可发现的『下单』入口」）。
                        #1076：整列（表头 + 数据单元格）加 `dashboard-panel__op-col` 钩子——精细指针
@@ -1337,15 +1447,16 @@ onUnmounted(() => {
                     :title="row.strategyNetTitle"
                     data-test="position-row-strategy-net"
                   >{{ row.strategyNetText }}</td>
-                  <td class="cell-text cell-text--secondary" :title="row.account_id">{{ tdAccountsStore.displayName(row.account_id) }}</td>
-                  <template v-if="showPositionDetail">
-                    <td
-                      v-for="(text, index) in row.detailTexts"
-                      :key="index"
-                      class="cell-num position-detail-col"
-                      :class="{ 'cell-muted': row.kind === 'synthetic' }"
-                    >{{ text }}</td>
-                  </template>
+                  <td
+                    v-for="column in visiblePositionColumns"
+                    :key="column.key"
+                    :class="positionCellClasses(row, column)"
+                    :style="positionCellStyle(column.key)"
+                    :data-test="`dashboard-positions-cell-${column.key}`"
+                    :title="positionCellTitle(row, column)"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(column)">{{ positionCellText(row, column) }}</TableTextCell>
+                  </td>
                   <td v-if="isAdmin" class="cell-center dashboard-panel__op-col">
                     <button
                       v-if="row.kind === 'actual' && row.group"
@@ -1371,6 +1482,22 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
+          <!-- 列设置（#1177）：与交易数据页 / 资金 / 委托表共用同一个面板组件与「恢复默认」toast 撤销胶水；
+               可调列只有账户 + 12 个多空持仓列，固定核心列与操作列不在对话框里。 -->
+          <TdColumnSettingsDialog
+            :open="positionColumnSettingsOpen"
+            :columns="orderedPositionColumns"
+            :visible-keys="visiblePositionKeys"
+            :narrow-hidden-keys="narrowHiddenPositionKeys"
+            :has-width-overrides="positionHasWidthOverrides"
+            :intro="DASHBOARD_COLUMN_SETTINGS_INTRO"
+            @close="positionColumnSettingsOpen = false"
+            @toggle-visible="togglePositionColumnVisible"
+            @move-up="movePositionColumnUp"
+            @move-down="movePositionColumnDown"
+            @reset-widths="resetPositionColumnWidths"
+            @restore-defaults="restorePositionColumnDefaults"
+          />
         </div>
 
         <!-- Vertical Splitter 1 (Position / Bottom) -->

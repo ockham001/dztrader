@@ -364,12 +364,13 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
       .toContain('padding: var(--spacer-0)')
   })
 
-  it('持仓表未接入列宽拖拽：dashboard.css 不再有列宽手柄选择器（#1175 迁到共享 .ds-col-resizer），更不落在持仓表', () => {
+  it('dashboard.css 不定义列宽手柄选择器（共享手柄在 components.css，持仓表 #1177 起也用共享手柄）', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
     // #1175：列宽手柄迁到共享组件 `ColumnResizeHandle.vue` + components.css 的 `.ds-col-resizer`；
-    // dashboard.css 不再有 `dashboard-panel__resizer` 或任何表列宽拖拽选择器；#1121 的「持仓表
-    // 不提供拖拽」更严格地成立——持仓面板与 `--content` 表不得出现 resize 句柄选择器 / 声明，
-    // 表格规则也不得出现 resize 声明。
+    // dashboard.css 不再有 `dashboard-panel__resizer` 或任何表列宽拖拽选择器；#1177 起持仓表
+    // 也接入共享列定制（表头锚点 `dashboard-panel__th` + components.css 的 `.ds-col-resizer`），
+    // 因此持仓面板与 `--content` 表同样不得出现 resize 句柄选择器 / 声明，表格规则也不得出现
+    // resize 声明。
     // 预置的 `.v-splitter-main, .h-splitter` 仅用于面板分隔条拖拽，不属表列宽拖拽。
     const resizeSelectors: string[] = []
     const positionResizeSelectors: string[] = []

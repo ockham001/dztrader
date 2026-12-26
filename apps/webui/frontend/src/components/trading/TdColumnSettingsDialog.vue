@@ -56,7 +56,7 @@ const emit = defineEmits<{
   'move-down': [key: string]
   /** 重置列宽：清空宽度覆盖，回到默认自适应宽度 */
   'reset-widths': []
-  /** 恢复默认：顺序 / 全部可见 / 清空列宽（直接执行，撤销入口在 toast） */
+  /** 恢复默认：顺序 / 默认可见性（`defaultVisible`）/ 清空列宽（直接执行，撤销入口在 toast） */
   'restore-defaults': []
 }>()
 

@@ -269,6 +269,40 @@ async function mountDashboard() {
   return wrapper
 }
 
+/** #1177：持仓表 13 个可调列的 key / label（字面值独立于被测实现，按拍板顺序写死） */
+const POSITION_DETAIL_KEYS = [
+  'longTotal', 'longToday', 'longYesterday', 'longFrozen', 'longOpenPrice', 'longPrice',
+  'shortTotal', 'shortToday', 'shortYesterday', 'shortFrozen', 'shortOpenPrice', 'shortPrice',
+] as const
+const POSITION_DETAIL_LABELS = [
+  '多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
+  '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价',
+] as const
+const POSITION_COLUMN_KEYS = ['account', ...POSITION_DETAIL_KEYS] as const
+const POSITION_COLUMN_LABELS = ['账户', ...POSITION_DETAIL_LABELS] as const
+
+/** 打开持仓表列设置对话框（#1177；与资金 / 委托「列」入口同型） */
+async function openPositionSettings(
+  wrapper: Awaited<ReturnType<typeof mountDashboard>>,
+): Promise<void> {
+  await wrapper.get('[data-test="dashboard-positions-open-column-settings"]').trigger('click')
+  await nextTick()
+}
+
+/** 在已打开的持仓列设置对话框里逐个切换复选框（按传入 key 顺序） */
+async function togglePositionColumnsInDialog(keys: readonly string[]): Promise<void> {
+  for (const key of keys) {
+    await bodyDom().get(`[data-test="td-column-visible-${key}"]`).trigger('change')
+  }
+  await nextTick()
+}
+
+/** 关闭列设置对话框（资金 / 委托 / 持仓共用同一个面板） */
+async function closeColumnSettings(): Promise<void> {
+  await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+  await nextTick()
+}
+
 /**
  * 按账户 ID 找资金行（`data-test="fund-row"` 的 `data-account-id` 钩子）。
  *
@@ -422,20 +456,24 @@ describe('DashboardView', () => {
     /** 仪表盘两表没有导出：传入不含「导出」承诺的引导文案（L1 约定原文） */
     const DASHBOARD_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
 
-    type Panel = 'orders' | 'funds'
+    type Panel = 'orders' | 'funds' | 'positions'
     type DashboardWrapper = Awaited<ReturnType<typeof mountDashboard>>
+
+    function panelClassOf(panel: Panel): string {
+      return panel === 'funds' ? 'fund' : panel === 'orders' ? 'orders' : 'position'
+    }
 
     /** 当前生效顺序的表头 key（按 DOM 顺序读表头钩子） */
     function headKeys(wrapper: DashboardWrapper, panel: Panel): string[] {
       const prefix = `dashboard-${panel}-head-`
-      const panelClass = panel === 'funds' ? 'fund' : 'orders'
+      const panelClass = panelClassOf(panel)
       return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="${prefix}"]`)
         .map(th => (th.attributes('data-test') ?? '').replace(prefix, ''))
     }
 
     /** 表头可见文本（resizer 无文本，应只有列标签本身） */
     function headLabels(wrapper: DashboardWrapper, panel: Panel): string[] {
-      const panelClass = panel === 'funds' ? 'fund' : 'orders'
+      const panelClass = panelClassOf(panel)
       return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="dashboard-${panel}-head-"]`)
         .map(th => th.text())
     }
@@ -517,6 +555,30 @@ describe('DashboardView', () => {
 
     function pxOf(el: RowWrapper): number {
       return Number.parseFloat((el.element as HTMLElement).style.width)
+    }
+
+    /** 独立 oracle 的列类型基线（与契约 rest §4 / 既有基线同值；不调用被测实现） */
+    const KIND_MIN: Record<string, number> = {
+      text: 150, code: 110, real: 112, integer: 96, date: 104, time: 88,
+    }
+
+    /**
+     * 独立 oracle：确定性估算（ASCII 8px / 非 ASCII 13px）+ 24px 内边距，夹 64–640。
+     * 不 import 引擎的测量 / clamp 函数——期望值由测试自身按契约公式独立算出。
+     */
+    function expectedAdaptiveWidth(label: string, kind: string, values: readonly string[]): number {
+      const textWidth = (text: string): number => {
+        let width = 0
+        for (const char of text) width += (char.codePointAt(0) ?? 0) > 0x7f ? 13 : 8
+        return width
+      }
+      const widest = Math.max(textWidth(label), ...values.map(textWidth), KIND_MIN[kind]!)
+      return Math.min(640, Math.max(64, Math.round(widest + 24)))
+    }
+
+    /** 表头列宽（px，来自 style.width；与 aria-valuenow / 数据单元格同源） */
+    function headWidth(wrapper: DashboardWrapper, panel: Panel, key: string): number {
+      return pxOf(wrapper.get(`[data-test="dashboard-${panel}-head-${key}"]`))
     }
 
     it('两表工具条各有同型「列」入口：打开同一列设置对话框（标题 / 自定义 intro / 默认行序）', async () => {
@@ -1420,19 +1482,20 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('持仓表未接入列定制：无列设置入口 / 无 resize 钩子 / 表头仍为 6（admin）与 5（非 admin）', async () => {
+    it('持仓表已接入列定制（#1177）：三表各有「列」入口；持仓可调列带锚点与共享手柄，其余三面板仍无；默认表头仍为 6 / 5', async () => {
       vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
       vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
       vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
       const w = await mountDashboard()
 
-      // 全页只有委托 / 资金两表有「列」入口
+      // 全页只有委托 / 资金 / 持仓三表有「列」入口
       const settingsButtons = w.findAll('[data-test$="open-column-settings"]')
       expect(settingsButtons.map(button => button.attributes('data-test')).sort()).toEqual([
         'dashboard-funds-open-column-settings',
         'dashboard-orders-open-column-settings',
+        'dashboard-positions-open-column-settings',
       ])
-      for (const panel of ['position', 'market', 'strategy', 'messages']) {
+      for (const panel of ['market', 'strategy', 'messages']) {
         const el = w.get(`.dashboard-panel--${panel}`)
         expect(el.find('[data-test$="open-column-settings"]').exists()).toBe(false)
         expect(el.find('.ds-col-resizer').exists()).toBe(false)
@@ -1440,46 +1503,31 @@ describe('DashboardView', () => {
 
       const positionPanel = w.get('.dashboard-panel--position')
       expect(positionPanel.findAll('thead th')).toHaveLength(6)
-      expect(positionPanel.findAll('thead th.dashboard-panel__th')).toHaveLength(0)
-      expect(positionPanel.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
+      // 默认只渲染「账户」1 个可调列：带 dashboard-panel__th 锚点 + 共享手柄；核心 4 列与操作列无锚点 / 手柄
+      const adjustableHeads = positionPanel.findAll('thead th.dashboard-panel__th')
+      expect(adjustableHeads).toHaveLength(1)
+      expect(adjustableHeads[0]!.attributes('data-test')).toBe('dashboard-positions-head-account')
+      expect(adjustableHeads[0]!.findAll('.ds-col-resizer')).toHaveLength(1)
+      expect(adjustableHeads[0]!.find('[data-test="dashboard-positions-resize-account"]').exists()).toBe(true)
+      const coreHeads = positionPanel.findAll('thead th').filter(th => !th.classes().includes('dashboard-panel__th'))
+      expect(coreHeads).toHaveLength(5)
+      for (const th of coreHeads) expect(th.find('.ds-col-resizer').exists()).toBe(false)
       expect(positionPanel.findAll('th.dashboard-panel__op-col')).toHaveLength(1)
       w.unmount()
 
-      // 非 admin：持仓表头 5 列、无操作列；仍无列设置入口 / 手柄
+      // 非 admin：持仓表头 5 列、无操作列；仍有列设置入口与可调列共享手柄（仅账户 1 列）
       useAuthStore().user!.role = 'user'
       const w2 = await mountDashboard()
       const positionPanel2 = w2.get('.dashboard-panel--position')
       expect(positionPanel2.findAll('thead th')).toHaveLength(5)
-      expect(positionPanel2.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
-      expect(w2.findAll('[data-test$="open-column-settings"]')).toHaveLength(2)
+      expect(positionPanel2.findAll('th.dashboard-panel__op-col')).toHaveLength(0)
+      expect(positionPanel2.findAll('.ds-col-resizer')).toHaveLength(1)
+      expect(w2.findAll('[data-test$="open-column-settings"]')).toHaveLength(3)
       w2.unmount()
     })
 
     // ===== #1175：资金 / 委托两表接入共享列宽引擎（内容自适应 + 上限省略 + 覆盖 + 双击重置）=====
     describe('#1175 共享列宽引擎接入（资金 / 委托两表）', () => {
-      /** 独立 oracle 的列类型基线（与契约 rest §4 / 既有基线同值；不调用被测实现） */
-      const KIND_MIN: Record<string, number> = {
-        text: 150, code: 110, real: 112, integer: 96, date: 104, time: 88,
-      }
-
-      /**
-       * 独立 oracle：确定性估算（ASCII 8px / 非 ASCII 13px）+ 24px 内边距，夹 64–640。
-       * 不 import 引擎的测量 / clamp 函数——期望值由测试自身按契约公式独立算出。
-       */
-      function expectedAdaptiveWidth(label: string, kind: string, values: readonly string[]): number {
-        const textWidth = (text: string): number => {
-          let width = 0
-          for (const char of text) width += (char.codePointAt(0) ?? 0) > 0x7f ? 13 : 8
-          return width
-        }
-        const widest = Math.max(textWidth(label), ...values.map(textWidth), KIND_MIN[kind]!)
-        return Math.min(640, Math.max(64, Math.round(widest + 24)))
-      }
-
-      function headWidth(wrapper: DashboardWrapper, panel: Panel, key: string): number {
-        return pxOf(wrapper.get(`[data-test="dashboard-${panel}-head-${key}"]`))
-      }
-
       it('内容自适应默认宽度：表头 + 已加载行最宽值按类型基线（资金 / 委托两表各自测量）', async () => {
         const w = await mountWithRows()
 
@@ -1837,6 +1885,447 @@ describe('DashboardView', () => {
         w.unmount()
       })
     })
+
+    // ===== #1177：仪表盘持仓表列定制（账户 + 12 多空列可调；核心列与操作列固定）=====
+    describe('#1177 仪表盘持仓表列定制（13 可调列 / 固定核心列）', () => {
+      /** 含一多一空两条持仓行（单合约轧差成一行；#1177 列值断言共用） */
+      function mockLongShortPositions(): void {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({
+            instrument_id: 'rb2601', direction: 'Long', volume: 5, today_volume: 2, yd_volume: 3,
+            frozen_volume: 1, open_price: 3488.26, price: 3512.35, price_decimals: 1, seq: 10,
+          }),
+          position({
+            instrument_id: 'rb2601', direction: 'Short', volume: 2, today_volume: 1, yd_volume: 1,
+            frozen_volume: 0, open_price: 3490.6, price: 3500, price_decimals: 0, seq: 11,
+          }),
+        ]))
+      }
+
+      it('工具条 / 对话框：无「详情」勾选；「列」入口同型；13 列 / 12 多空默认未勾选；核心列与「操作」不在对话框', async () => {
+        const w = await mountDashboard()
+        const positionPanel = w.get('.dashboard-panel--position')
+        expect(positionPanel.find('[data-test="position-detail-toggle"]').exists()).toBe(false)
+        expect(positionPanel.get('.dashboard-panel__tools').text()).not.toContain('详情')
+        const button = positionPanel.get('.dashboard-panel__tools [data-test="dashboard-positions-open-column-settings"]')
+        expect(button.text()).toBe('列')
+        expect(button.attributes('aria-label')).toBe('列设置：显示与顺序')
+
+        await openSettings(w, 'positions')
+        expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
+        expect(bodyDom().get('.td-columns__intro').text()).toBe(DASHBOARD_INTRO)
+        expect(bodyDom().get('.td-columns__intro').text()).not.toContain('导出')
+        expect(dialogColumnKeys()).toEqual([...POSITION_COLUMN_KEYS])
+        expect(dialogColumnLabels()).toEqual([...POSITION_COLUMN_LABELS])
+        expect((bodyDom().get('[data-test="td-column-visible-account"]').element as HTMLInputElement).checked).toBe(true)
+        for (const key of POSITION_DETAIL_KEYS) {
+          expect((bodyDom().get(`[data-test="td-column-visible-${key}"]`).element as HTMLInputElement).checked)
+            .toBe(false)
+        }
+        // 固定核心列与管理员「操作」列不进对话框、不可隐藏 / 排序
+        expect(dialogColumnKeys()).not.toContain('contract')
+        expect(dialogColumnKeys()).not.toContain('action')
+        for (const label of ['合约代码', '持仓差值', '账户净仓', '策略净仓', '操作']) {
+          expect(dialogColumnLabels()).not.toContain(label)
+        }
+        expect(bodyDom().find('[data-test="td-column-row-contract"]').exists()).toBe(false)
+        expect(bodyDom().find('[data-test="td-column-row-action"]').exists()).toBe(false)
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('默认渲染：admin 6 列（核心 4 + 账户 + 操作）、非 admin 5 列；12 多空列不渲染；行 td 6 / 5（含合成行）', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountDashboard()
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text()))
+          .toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户', '操作'])
+        expect(headKeys(w, 'positions')).toEqual(['account'])
+        const row = w.get('[data-test="position-row"]')
+        expect(row.findAll('td')).toHaveLength(6)
+        expect(row.findAll('td')[4]!.attributes('data-test')).toBe('dashboard-positions-cell-account')
+        expect(w.get('.dashboard-panel--position').text()).not.toContain('多总')
+        expect(w.get('.dashboard-panel--position').text()).not.toContain('空冻结')
+        w.unmount()
+
+        // 非 admin：核心 4 + 账户 = 5 列；策略单边合成行默认 5 格（无操作列、12 多空列默认隐藏）
+        useAuthStore().user!.role = 'user'
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([]))
+        setAlertsPayload({
+          positions: [alertsEntry({
+            account_id: 'acc_a', instrument_id: 'cu2601', actual_net: 0, strategy_net: 2,
+            position_diff: -2, status: 'mismatched',
+          })],
+        })
+        const w2 = await mountDashboard()
+        expect(w2.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text()))
+          .toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户'])
+        const synthetic = w2.get('[data-test="position-row"][data-position-kind="synthetic"]')
+        expect(synthetic.findAll('td')).toHaveLength(5)
+        w2.unmount()
+      })
+
+      it('显隐：勾选 12 个多空列后 18 列且取值逐字一致；隐藏 account / 某多空列真正不渲染、对话框仍可勾回', async () => {
+        mockLongShortPositions()
+        const w = await mountDashboard()
+        await openSettings(w, 'positions')
+        expect((bodyDom().get('[data-test="td-column-visible-account"]').element as HTMLInputElement).checked).toBe(true)
+        for (const key of POSITION_DETAIL_KEYS) {
+          expect((bodyDom().get(`[data-test="td-column-visible-${key}"]`).element as HTMLInputElement).checked)
+            .toBe(false)
+        }
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text()))
+          .toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', ...POSITION_COLUMN_LABELS, '操作'])
+        expect(headKeys(w, 'positions')).toEqual([...POSITION_COLUMN_KEYS])
+        const row = w.get('[data-test="position-row"]')
+        expect(row.findAll('td')).toHaveLength(18)
+        expect(row.findAll('td.position-detail-col').map(cell => cell.text())).toEqual([
+          '5', '2', '3', '1', '3488.3', '3512.3',
+          '2', '1', '1', '0', '3491', '3500',
+        ])
+        // 隐藏 account 列：表头 17、数据格随之消失、对话框仍列出可勾回
+        await bodyDom().get('[data-test="td-column-visible-account"]').trigger('change')
+        await nextTick()
+        expect(w.find('[data-test="dashboard-positions-head-account"]').exists()).toBe(false)
+        expect(w.find('[data-test="dashboard-positions-cell-account"]').exists()).toBe(false)
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(17)
+        expect(bodyDom().find('[data-test="td-column-row-account"]').exists()).toBe(true)
+        expect((bodyDom().get('[data-test="td-column-visible-account"]').element as HTMLInputElement).checked).toBe(false)
+        // 隐藏某多空列（多总）：表头 / 数据行都移除
+        await bodyDom().get('[data-test="td-column-visible-longTotal"]').trigger('change')
+        await nextTick()
+        expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+        expect(w.find('[data-test="dashboard-positions-cell-longTotal"]').exists()).toBe(false)
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(16)
+        // 勾回后恢复 18 列
+        await bodyDom().get('[data-test="td-column-visible-account"]').trigger('change')
+        await bodyDom().get('[data-test="td-column-visible-longTotal"]').trigger('change')
+        await nextTick()
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(18)
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('空态 colspan 跟随可见列：显示 12 列 → 18；隐藏递减；全隐藏 13 可调列 → 核心 4 + 操作 1 = 5 且保底 ≥1；勾回恢复', async () => {
+        const w = await mountDashboard()
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('6')
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('18')
+        await bodyDom().get('[data-test="td-column-visible-account"]').trigger('change')
+        await nextTick()
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('17')
+        await bodyDom().get('[data-test="td-column-visible-longTotal"]').trigger('change')
+        await nextTick()
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('16')
+        // 再隐藏其余 11 个多空列 → 13 个可调列全隐藏
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS.filter(key => key !== 'longTotal'))
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('5')
+        expect(Number(w.get('[data-test="position-empty"]').attributes('colspan'))).toBeGreaterThanOrEqual(1)
+        // 勾回 account + 12 多空列 → 18
+        await bodyDom().get('[data-test="td-column-visible-account"]').trigger('change')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('18')
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('排序只在 13 列内部：longTotal 上移到 account 之前；核心 4 列恒在前、操作列恒在后；核心列不进对话框', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountDashboard()
+        await openSettings(w, 'positions')
+        for (const label of ['合约代码', '持仓差值', '账户净仓', '策略净仓', '操作']) {
+          expect(dialogColumnLabels()).not.toContain(label)
+        }
+        // 先勾出多总（默认隐藏），再上移到账户之前：排序只在 13 列内部生效
+        await togglePositionColumnsInDialog(['longTotal'])
+        await bodyDom().get('[data-test="td-column-up-longTotal"]').trigger('click')
+        await nextTick()
+        const movedOrder = ['longTotal', 'account', ...POSITION_DETAIL_KEYS.slice(1)]
+        expect(dialogColumnKeys()).toEqual(movedOrder)
+        expect(dialogColumnLabels()).toEqual(['多总', '账户', ...POSITION_DETAIL_LABELS.slice(1)])
+        expect(headKeys(w, 'positions')).toEqual(['longTotal', 'account'])
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text()))
+          .toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '多总', '账户', '操作'])
+        const row = w.get('[data-test="position-row"]')
+        const tds = row.findAll('td')
+        expect(tds).toHaveLength(7)
+        expect(tds[4]!.attributes('data-test')).toBe('dashboard-positions-cell-longTotal')
+        expect(tds[5]!.attributes('data-test')).toBe('dashboard-positions-cell-account')
+        expect(tds[6]!.classes()).toContain('dashboard-panel__op-col')
+        // 核心 4 列仍固定在可调列之前（合约代码仍是冻结首列），操作列仍在最后
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')[0]!.classes())
+          .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')[6]!.classes())
+          .toContain('dashboard-panel__op-col')
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('恢复默认 + toast 撤销：恢复默认立即回默认（仅账户可见 / 顺序默认 / 宽度清空），撤销回到恢复前', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountDashboard()
+        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a']))
+
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        await bodyDom().get('[data-test="td-column-visible-account"]').trigger('change')
+        await bodyDom().get('[data-test="td-column-up-longTotal"]').trigger('click')
+        await nextTick()
+        const previousOrder = ['longTotal', 'account', ...POSITION_DETAIL_KEYS.slice(1)]
+        const previousVisible = previousOrder.filter(key => key !== 'account')
+        expect(dialogColumnKeys()).toEqual(previousOrder)
+        await closeSettings()
+
+        const defaultLongTotalWidth = expectedAdaptiveWidth('多总', 'integer', ['2'])
+        await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        const widerLongTotalWidth = defaultLongTotalWidth + COLUMN_WIDTH_STEP
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(widerLongTotalWidth)
+
+        await openSettings(w, 'positions')
+        await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
+        await nextTick()
+        // 直接执行：仍只有 1 个对话框；回到默认（12 多空隐藏、顺序默认、宽度清空）
+        expect(bodyDom().findAll('[role="dialog"]')).toHaveLength(1)
+        expect(dialogColumnKeys()).toEqual([...POSITION_COLUMN_KEYS])
+        expect(dialogColumnLabels()).toEqual([...POSITION_COLUMN_LABELS])
+        expect(headKeys(w, 'positions')).toEqual(['account'])
+        expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a']))
+        expect(stateMap()['dashboard:positions']).toMatchObject({
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: [...POSITION_COLUMN_KEYS],
+          visible: ['account'],
+          widths: {},
+        })
+        // toast 回执 + 「撤销」回到恢复前
+        const toast = useToastStore()
+        expect(toast.items).toHaveLength(1)
+        const item = toast.items[0]!
+        expect(item.message).toBe('已恢复默认列设置')
+        expect(item.action?.label).toBe('撤销')
+        toast.runAction(item.id)
+        await nextTick()
+        expect(dialogColumnKeys()).toEqual(previousOrder)
+        expect(headKeys(w, 'positions')).toEqual(previousVisible)
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(widerLongTotalWidth)
+        expect(stateMap()['dashboard:positions']).toMatchObject({
+          order: previousOrder,
+          visible: previousVisible,
+          widths: { longTotal: widerLongTotalWidth },
+        })
+        expect(toast.items).toHaveLength(0)
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('重置列宽：覆盖后按钮可点，点击回自适应并保留顺序 / 显隐；列宽只写本地、不上行', async () => {
+        loginAs(7)
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountDashboard()
+        await flushPromises()
+        const adaptive = expectedAdaptiveWidth('多总', 'integer', ['2'])
+        expect(adaptive).toBe(120)
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(['longTotal'])
+        await flushPromises()
+        expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeDefined()
+        // 首次改列：PUT 只含 order / visible（无 widths）
+        expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+        const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
+        expect(key).toBe('table-column-state')
+        expect(patch).toEqual({
+          'dashboard:positions': { order: [...POSITION_COLUMN_KEYS], visible: ['account', 'longTotal'] },
+        })
+        expect(JSON.stringify(patch)).not.toContain('widths')
+        vi.mocked(userPreferencesApi.put).mockClear()
+        await closeSettings()
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(adaptive)
+
+        await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
+        await flushPromises()
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(adaptive + COLUMN_WIDTH_STEP)
+        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ longTotal: adaptive + COLUMN_WIDTH_STEP })
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+        await openSettings(w, 'positions')
+        const resetButton = bodyDom().get('[data-test="td-column-reset-widths"]')
+        expect(resetButton.attributes('disabled')).toBeUndefined()
+        await resetButton.trigger('click')
+        await flushPromises()
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(adaptive)
+        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({})
+        // 顺序 / 显隐保留
+        expect(headKeys(w, 'positions')).toEqual(['account', 'longTotal'])
+        expect(dialogColumnKeys()).toEqual([...POSITION_COLUMN_KEYS])
+        expect(stateMap(':7')['dashboard:positions']!.visible).toEqual(['account', 'longTotal'])
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('列宽引擎：可调列同宽 + 文本容器 max-width = 宽 - 24；自定义展示名时 account td title 恒为 account_id；核心 th 无锚点', async () => {
+        const longName = '超长账户展示名称'.repeat(10)
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [{ account_id: 'acc_a', account_name: longName, gateway: 'dztd_ctp', enabled: true }],
+        })
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({
+            instrument_id: 'rb2601', direction: 'Long', volume: 5, today_volume: 2, yd_volume: 3,
+            frozen_volume: 1, open_price: 3488.26, price: 3512.35, price_decimals: 1, seq: 10,
+          }),
+        ]))
+        const w = await mountDashboard()
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        await closeSettings()
+
+        const row = w.get('[data-test="position-row"]')
+        // account 展示名 80 全角 → 封顶 640；title 仍是 account_id（ADR 0056 / #470 AC3）
+        expect(headWidth(w, 'positions', 'account')).toBe(640)
+        const accountCell = cell(row, 'positions', 'account')
+        expect(accountCell.find('.ds-table__cell-text').text()).toBe(longName)
+        expect(accountCell.attributes('title')).toBe('acc_a')
+        expect(row.findAll('td')[4]!.attributes('data-test')).toBe('dashboard-positions-cell-account')
+
+        // 关键列按独立 oracle 断言（integer 96 / real 112 基线 + 24 内边距）
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(expectedAdaptiveWidth('多总', 'integer', ['5']))
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(120)
+        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(expectedAdaptiveWidth('多开仓均价', 'real', ['3488.3']))
+        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(136)
+        expect(headWidth(w, 'positions', 'shortPrice')).toBe(expectedAdaptiveWidth('空持仓均价', 'real', ['3500']))
+        expect(headWidth(w, 'positions', 'shortPrice')).toBe(136)
+
+        const allHeads = w.get('.dashboard-panel--position thead tr').findAll('th')
+        expect(allHeads).toHaveLength(18)
+        expect(w.findAll('.dashboard-panel--position thead th.dashboard-panel__th')).toHaveLength(13)
+        // 核心 4 列 + 操作列无 dashboard-panel__th 锚点 / 无手柄
+        for (const coreTh of allHeads.slice(0, 4)) {
+          expect(coreTh.classes()).not.toContain('dashboard-panel__th')
+          expect(coreTh.find('.ds-col-resizer').exists()).toBe(false)
+        }
+        expect(allHeads[allHeads.length - 1]!.classes()).toContain('dashboard-panel__op-col')
+
+        for (const key of POSITION_COLUMN_KEYS) {
+          const label = POSITION_COLUMN_LABELS[POSITION_COLUMN_KEYS.indexOf(key)]!
+          const width = headWidth(w, 'positions', key)
+          const th = w.get(`[data-test="dashboard-positions-head-${key}"]`)
+          expect(th.attributes('title')).toBe(label)
+          expect(th.attributes('data-test')).toBe(`dashboard-positions-head-${key}`)
+          const resizer = th.get(`[data-test="dashboard-positions-resize-${key}"]`)
+          expect(resizer.attributes('aria-valuenow')).toBe(String(width))
+          expect((cell(row, 'positions', key).element as HTMLElement).style.width).toBe(`${width}px`)
+          const headWrap = th.get('.ds-table__cell-text')
+          const cellWrap = cell(row, 'positions', key).get('.ds-table__cell-text')
+          expect((headWrap.element as HTMLElement).style.maxWidth).toBe(`${width - 24}px`)
+          expect((cellWrap.element as HTMLElement).style.maxWidth).toBe(`${width - 24}px`)
+        }
+        // 未截断的多空列无 td title（不压掉行级 title）；账户列有 account_id
+        expect(cell(row, 'positions', 'longTotal').attributes('title')).toBeUndefined()
+        expect(row.attributes('title')).toBe('双击或按 Enter 打开下单板（预填平仓单）')
+        w.unmount()
+      })
+
+      it('自适应宽按完整已加载行测量：「隐藏匹配行」过滤掉的行也参与列宽', async () => {
+        // ag2601 多空锁仓（净仓 0 → 勾选「隐藏匹配行」后隐藏），但多总量 15 位把「多总」列撑宽
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ instrument_id: 'ag2601', direction: 'Long', volume: 123456789012345, seq: 11 }),
+          position({ instrument_id: 'ag2601', direction: 'Short', volume: 123456789012345, seq: 12 }),
+        ]))
+        const w = await mountDashboard()
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(['longTotal'])
+        await closeSettings()
+        const expected = expectedAdaptiveWidth('多总', 'integer', ['2', '123456789012345'])
+        expect(expected).toBe(144)
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(expected)
+        expect(w.get('.dashboard-panel--position').text()).toContain('ag2601')
+
+        await w.get('[data-test="position-hide-matched"]').setValue(true)
+        expect(w.get('.dashboard-panel--position').text()).not.toContain('ag2601')
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(expected)
+        w.unmount()
+      })
+
+      it('持久化与同步：首次改列写本地 dashboard:positions 并只上行 order / visible（无 widths）；加宽只本地；不串台资金 / 委托', async () => {
+        loginAs(7)
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountWithRows()
+        await flushPromises()
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(['longTotal'])
+        await flushPromises()
+        expect(stateMap(':7')['dashboard:positions']).toMatchObject({
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: [...POSITION_COLUMN_KEYS],
+          visible: ['account', 'longTotal'],
+          widths: {},
+        })
+        expect(stateMap(':7')['dashboard:funds']).toBeUndefined()
+        expect(stateMap(':7')['dashboard:orders']).toBeUndefined()
+        expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+        const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
+        expect(key).toBe('table-column-state')
+        expect(patch).toEqual({
+          'dashboard:positions': { order: [...POSITION_COLUMN_KEYS], visible: ['account', 'longTotal'] },
+        })
+        expect(JSON.stringify(patch)).not.toContain('widths')
+        expect(patch).not.toHaveProperty('dashboard:funds')
+        // 加宽只本地写，不上行
+        vi.mocked(userPreferencesApi.put).mockClear()
+        await closeSettings()
+        const adaptive = expectedAdaptiveWidth('多总', 'integer', ['2'])
+        await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
+        await flushPromises()
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ longTotal: adaptive + COLUMN_WIDTH_STEP })
+        w.unmount()
+      })
+
+      it('远端投影 hydrate：顺序 / 显隐生效，缺失多空列按默认顺序补末尾且默认隐藏，未知列忽略，回声不 PUT', async () => {
+        loginAs(7)
+        mockRemote({
+          'dashboard:positions': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: ['longToday', 'account', 'bogus'],
+            visible: ['account', 'longToday', 'bogus'],
+          },
+        })
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountDashboard()
+        await flushPromises()
+        await nextTick()
+
+        const expectedOrder = [
+          'longToday', 'account',
+          ...POSITION_COLUMN_KEYS.filter(key => key !== 'account' && key !== 'longToday'),
+        ]
+        // 远端显式勾出的多空列（多今）显示；其余缺失的新列按默认顺序补末尾且保持隐藏
+        expect(headKeys(w, 'positions')).toEqual(['longToday', 'account'])
+        expect(w.find('[data-test="dashboard-positions-head-longToday"]').exists()).toBe(true)
+        expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+        expect(stateMap(':7')['dashboard:positions']).toMatchObject({
+          order: expectedOrder,
+          visible: ['longToday', 'account'],
+        })
+        expect(stateMap(':7')['dashboard:positions']!.order).not.toContain('bogus')
+        expect(stateMap(':7')['dashboard:positions']!.visible).not.toContain('bogus')
+        expect(w.find('[data-test="dashboard-positions-head-bogus"]').exists()).toBe(false)
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        // 对话框行序 = 生效顺序（缺失列补末尾），默认隐藏列仍可勾
+        await openSettings(w, 'positions')
+        expect(dialogColumnKeys()).toEqual(expectedOrder)
+        expect((bodyDom().get('[data-test="td-column-visible-longToday"]').element as HTMLInputElement).checked)
+          .toBe(true)
+        expect((bodyDom().get('[data-test="td-column-visible-longTotal"]').element as HTMLInputElement).checked)
+          .toBe(false)
+        await closeSettings()
+        w.unmount()
+      })
+    })
   })
 
   it('无行情源时展示在线/总数 0/0', async () => {
@@ -1865,7 +2354,7 @@ describe('DashboardView', () => {
 
   // ---- #249：持仓面板接真实数据 ----
 
-  it('持仓面板默认只显示账户净仓，详情列（12 列）默认隐藏', async () => {
+  it('持仓面板默认只显示核心列 + 账户列，12 个多空明细列默认隐藏（#1177 列设置，无「详情」勾选）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
       position({ instrument_id: 'rb2601', direction: 'Short', volume: 2, seq: 11 }),
@@ -1875,14 +2364,21 @@ describe('DashboardView', () => {
     // 表格里能看到真实合约与净仓（+3 = 多 5 − 空 2）
     expect(w.text()).toContain('rb2601')
     expect(w.text()).toContain('+3')
-    // 详情列默认隐藏：多总/空总等表头不在渲染结果里
+    // 工具条移除「详情」勾选；列设置入口存在
+    const positionTools = w.get('.dashboard-panel--position .dashboard-panel__tools')
+    expect(positionTools.find('[data-test="position-detail-toggle"]').exists()).toBe(false)
+    expect(positionTools.text()).not.toContain('详情')
+    expect(positionTools.find('[data-test="dashboard-positions-open-column-settings"]').exists()).toBe(true)
+    // 默认表头 = 核心 4 + 账户 + 操作（admin）；12 个多空列默认隐藏
+    expect(w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text()))
+      .toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户', '操作'])
     expect(w.text()).not.toContain('多总')
     expect(w.text()).not.toContain('空冻结')
 
     w.unmount()
   })
 
-  it('勾选「详情」后展开 12 个明细列，开仓均价与持仓均价分别按 price_decimals 格式化', async () => {
+  it('在列设置勾选 12 个多空列后展开，开仓均价与持仓均价分别按 price_decimals 格式化（#1177）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({
         instrument_id: 'rb2601', direction: 'Long', volume: 5, today_volume: 2, yd_volume: 3,
@@ -1895,7 +2391,9 @@ describe('DashboardView', () => {
     ]))
     const w = await mountDashboard()
 
-    await w.get('[data-test="position-detail-toggle"]').setValue(true)
+    await openPositionSettings(w)
+    await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+    await closeColumnSettings()
 
     for (const header of ['多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
       '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价']) {
@@ -1941,7 +2439,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('未知方向与已知多空并存时净仓照常轧差，但仍标「未知」（未知量不计入）', async () => {
+  it('未知方向与已知多空并存时净仓照常轧差，但仍标「未知」（未知量不计入；多空明细由列设置展示）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
       position({ instrument_id: 'rb2601', direction: 'Short', volume: 2, seq: 11 }),
@@ -1951,9 +2449,11 @@ describe('DashboardView', () => {
 
     const cell = w.get('[data-test="position-row-net"]')
     expect(cell.text()).toBe('未知')
-    // 详情列仍能看到真实的多空明细（未知行不参与，但也没被丢掉）：
+    // 多空明细列仍能看到真实的多空明细（未知行不参与，但也没被丢掉）：
     // 明细 12 列 = 多 6 列 + 空 6 列，首列（多总）= 5、第七列（空总）= 2。
-    await w.get('[data-test="position-detail-toggle"]').setValue(true)
+    await openPositionSettings(w)
+    await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+    await closeColumnSettings()
     const metrics = w.findAll('td.position-detail-col').map(item => item.text())
     expect(metrics[0]).toBe('5')
     expect(metrics[6]).toBe('2')
@@ -2189,10 +2689,11 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('空态单元格 colspan 与列数一致（资金 9 / 持仓 = 固定 5 + 操作 1，逐策略动态列已移除）', async () => {
+  it('空态单元格 colspan 与列数一致（资金 9 / 持仓 = 核心 4 + 账户 1 + 操作 1，默认 6；#1177 隐藏列后递减）', async () => {
     const w = await mountDashboard()
 
-    // 资金 9 列（#792 删数据日期；#1121 删操作列）；持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）= 6
+    // 资金 9 列（#792 删数据日期；#1121 删操作列）；持仓 #1177：核心 4（合约/差值/净仓/策略净仓）
+    // + 可调列（默认仅账户 1）+ 操作列 1（admin）= 6
     expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('9')
     expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('6')
     expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
@@ -3387,7 +3888,7 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('持仓表带按内容定宽修饰类；资金 / 委托表尺寸类不变；表头无占位列与 resize 钩子', async () => {
+    it('持仓表带按内容定宽修饰类；资金 / 委托表尺寸类不变；可调列有共享手柄（数量=当前可见可调列）、核心 th 无手柄、无占位列', async () => {
       const w = await mountDashboard()
 
       const positionTable = w.get('.dashboard-panel--position table')
@@ -3405,16 +3906,19 @@ describe('DashboardView', () => {
       expect(orderTable.classes()).toContain('dashboard-panel__table--stretch')
       expect(orderTable.classes()).not.toContain('dashboard-panel__table--content')
 
-      // admin 下持仓表头精确顺序（无占位 / 弹性列；#792 删数据日期，逐策略列已移除）
+      // admin 下持仓表默认表头精确顺序（核心 4 列 + 账户 + 操作；#1177 多空列默认隐藏）
       const headers = w.get('.dashboard-panel--position thead tr').findAll('th').map(th => th.text())
       expect(headers).toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户', '操作'])
 
-      // 不提供列宽拖拽：表头无按钮 / 输入框 / resize 钩子
+      // #1177：持仓表接入列定制——可调列有共享手柄（默认仅账户 1 列），核心 / 操作 th 无手柄；
+      // 表头无按钮 / 输入框（无占位列）
       for (const th of w.findAll('.dashboard-panel--position thead th')) {
-        expect(th.findAll('button, input, [class*="resize"]')).toHaveLength(0)
+        const adjustable = th.classes().includes('dashboard-panel__th')
+        expect(th.findAll('button, input')).toHaveLength(0)
+        expect(th.findAll('.ds-col-resizer')).toHaveLength(adjustable ? 1 : 0)
       }
       const positionPanel = w.get('.dashboard-panel--position')
-      expect(positionPanel.findAll('[class*="resize"], [data-test*="resize"]')).toHaveLength(0)
+      expect(positionPanel.findAll('.ds-col-resizer')).toHaveLength(1)
       w.unmount()
     })
 
@@ -3673,8 +4177,10 @@ describe('DashboardView', () => {
       expect(opCell.find('[data-test="position-order-entry"]').exists()).toBe(false)
       expect(rowOf(w, 'acc_a', 'rb2601').find('[data-test="position-order-entry"]').exists()).toBe(true)
 
-      // 详情开关：合成行 12 格全部 —（cell-muted）；实际行仍是真实明细；表头 6 + 12 列
-      await w.get('[data-test="position-detail-toggle"]').setValue(true)
+      // #1177 列设置勾选 12 个多空列：合成行 12 格全部 —（cell-muted）；实际行仍是真实明细；
+      // 表头 6 + 12 列 = 18
+      await openPositionSettings(w)
+      await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
       expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(18)
       const syntheticAfterDetail = rowOf(w, 'acc_b', 'cu2601')
       const detailCells = syntheticAfterDetail.findAll('td.position-detail-col')
@@ -3687,11 +4193,12 @@ describe('DashboardView', () => {
       const actualDetails = rowOf(w, 'acc_a', 'rb2601').findAll('td.position-detail-col')
       expect(actualDetails).toHaveLength(12)
       expect(actualDetails[0].text()).toBe('2')
-      expect(actualDetails[0].classes()).not.toContain('cell-muted')
+      for (const cell of actualDetails) expect(cell.classes()).not.toContain('cell-muted')
 
-      await w.get('[data-test="position-detail-toggle"]').setValue(false)
+      await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
       expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(6)
       expect(rowOf(w, 'acc_b', 'cu2601').findAll('td')).toHaveLength(6)
+      await closeColumnSettings()
       w.unmount()
     })
 
