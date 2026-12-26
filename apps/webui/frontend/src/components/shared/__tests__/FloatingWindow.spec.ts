@@ -1,11 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import FloatingWindow from '../FloatingWindow.vue'
 import Modal from '../Modal.vue'
 import { overlayStackDepth, resetOverlayStackForTest } from '@/composables/overlayStack'
+import { createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
-import { defaultPosition, positionKeyFor } from '@/composables/floatingWindow'
+import {
+  defaultPosition,
+  parseStoredSize,
+  positionKeyFor,
+  sizeKeyFor,
+} from '@/composables/floatingWindow'
 
 // 非模态浮窗组件（#552）：三端形态、拖动（pointer capture）、Esc 顶层语义、非模态三定义。
 //
@@ -812,5 +821,384 @@ describe('FloatingWindow 位置记忆 scope 隔离（#1010）', () => {
     expect(localStorage.getItem(positionKeyFor('xl', SCOPED))).not.toBeNull()
     expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBeNull()
     scoped.unmount()
+  })
+})
+
+// 可调尺寸（#1174，契约 rest §4 / DESIGN.md「Resizable」）：opt-in 的 resize 能力只在
+// 调用方显式开启时出现；默认 560×600 高度真正生效并夹视口、最小 360×320、最大视口−48；
+// 右/下边与右下角三个拖动把手；键盘微调与重置；尺寸按窗口 scope + 视口档位本机记忆；
+// 手机底部面板不可调、非 resizable（如下单板）保持固定尺寸。
+describe('FloatingWindow 可调尺寸（#1174）', () => {
+  const CONSOLE_SIZE = { width: 560, height: 600 }
+  const SCOPED = 'dzstrategyconsole'
+
+  const floatingWindowSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'FloatingWindow.vue'),
+    'utf8',
+  )
+  const styleRuleBody = createStyleRuleBody(floatingWindowSource, 'FloatingWindow.vue')
+
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  function mountResizable(extra: Record<string, unknown> = {}): VueWrapper {
+    return mount(FloatingWindow, {
+      props: {
+        open: true,
+        title: '浮窗',
+        resizable: true,
+        size: CONSOLE_SIZE,
+        ...extra,
+      },
+      slots: { default: '<div class="slot-content">内容</div>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+  }
+
+  function handleFor(selector: string): HTMLElement {
+    const el = document.querySelector<HTMLElement>(`[data-test="${selector}"]`)
+    expect(el, `缺少缩放手柄 ${selector}`).not.toBeNull()
+    return el!
+  }
+
+  function dragHandle(
+    selector: string,
+    delta: { dx?: number; dy?: number },
+    pointerId = 101,
+  ): void {
+    const handle = handleFor(selector)
+    pointer(handle, 'pointerdown', { pointerId, clientX: 500, clientY: 500 })
+    pointer(window, 'pointermove', {
+      pointerId,
+      clientX: 500 + (delta.dx ?? 0),
+      clientY: 500 + (delta.dy ?? 0),
+    })
+    pointer(window, 'pointerup', { pointerId })
+  }
+
+  it('默认不开 resizable：不渲染缩放手柄、不写死高度（固定尺寸调用方不受影响）', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWindow()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.style.width).toBe('420px')
+    expect(el.style.height).toBe('')
+    expect(el.classList.contains('is-resizable')).toBe(false)
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-grip"]')).toBeNull()
+  })
+
+  it('显式 resizable=false（下单板形态 size 400×413）同样不可调、无高度内联', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable({ resizable: false, size: { width: 400, height: 413 } })
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.style.width).toBe('400px')
+    expect(el.style.height).toBe('')
+    expect(el.classList.contains('is-resizable')).toBe(false)
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+  })
+
+  it('桌面默认 560×600：高度真正生效，并渲染右边缘 / 下边缘 / 右下角三个手柄', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.style.width).toBe('560px')
+    expect(el.style.height).toBe('600px')
+    expect(el.classList.contains('is-resizable')).toBe(true)
+    expect(handleFor('floating-window-resize-right').getAttribute('aria-label')).toContain('宽')
+    expect(handleFor('floating-window-resize-bottom').getAttribute('aria-label')).toContain('高')
+    expect(handleFor('floating-window-resize-corner').getAttribute('aria-label')).toContain('大')
+  })
+
+  it('默认高度由 min(600, 视口高−48) 夹紧；视口变高后回到用户尺寸 600（不被上次夹紧值粘住）', async () => {
+    setViewport(1280, 600)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('552px')
+
+    setViewport(1280, 1200)
+    await nextTick()
+    await nextTick()
+    // 视口变高后回到用户尺寸 600（不能被上次夹紧值粘住）
+    expect(pane(wrapper).style.height).toBe('600px')
+  })
+
+  it('视口变矮时高度重新按 min(600, 视口高−48) 夹紧', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('600px')
+
+    setViewport(1280, 500)
+    await nextTick()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('452px')
+  })
+
+  it('右边缘只改宽、下边缘只改高、右下角同时改宽高', async () => {
+    setViewport(1280, 900)
+    wrapper = mountResizable()
+    await nextTick()
+
+    dragHandle('floating-window-resize-right', { dx: 140, dy: 100 }, 111)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('700px')
+    expect(pane(wrapper).style.height).toBe('600px')
+
+    dragHandle('floating-window-resize-bottom', { dx: -100, dy: 120 }, 112)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('700px')
+    expect(pane(wrapper).style.height).toBe('720px')
+
+    dragHandle('floating-window-resize-corner', { dx: 50, dy: 50 }, 113)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('750px')
+    expect(pane(wrapper).style.height).toBe('770px')
+
+    // 松手后按当前档位写入尺寸记忆
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', 'dzfloating')))).toEqual({
+      width: 750,
+      height: 770,
+    })
+  })
+
+  it('最小 360×320：拖过头被夹在下限', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    dragHandle('floating-window-resize-corner', { dx: -2000, dy: -2000 }, 121)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('360px')
+    expect(pane(wrapper).style.height).toBe('320px')
+    dragHandle('floating-window-resize-right', { dx: -1000 }, 122)
+    dragHandle('floating-window-resize-bottom', { dy: -1000 }, 123)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('360px')
+    expect(pane(wrapper).style.height).toBe('320px')
+  })
+
+  it('最大视口−48：拖过头被夹在 视口宽−48 / 视口高−48', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    dragHandle('floating-window-resize-corner', { dx: 5000, dy: 5000 }, 131)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('1232px')
+    expect(pane(wrapper).style.height).toBe('752px')
+    dragHandle('floating-window-resize-right', { dx: 100 }, 132)
+    dragHandle('floating-window-resize-bottom', { dy: 100 }, 133)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('1232px')
+    expect(pane(wrapper).style.height).toBe('752px')
+  })
+
+  it('尺寸本机记忆：按 scope + 档位保存、重新打开恢复，换 scope / 换档位互不串用', async () => {
+    setViewport(1280, 900)
+    const first = mountResizable({ storageScope: SCOPED })
+    await nextTick()
+    dragHandle('floating-window-resize-corner', { dx: 140, dy: 100 }, 141)
+    await nextTick()
+    expect(pane(first).style.width).toBe('700px')
+    expect(pane(first).style.height).toBe('700px')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', SCOPED)))).toEqual({
+      width: 700,
+      height: 700,
+    })
+    // 不写默认 scope 键（与下单板 dzfloating 隔离）
+    expect(localStorage.getItem(sizeKeyFor('xl', 'dzfloating'))).toBeNull()
+    first.unmount()
+
+    // 同 scope 同档位重新打开恢复
+    const second = mountResizable({ storageScope: SCOPED })
+    await nextTick()
+    expect(pane(second).style.width).toBe('700px')
+    expect(pane(second).style.height).toBe('700px')
+    second.unmount()
+
+    // 同 scope 换档位（md）没有自己的记录 → 用默认尺寸，不改写 xl 记录
+    setViewport(900, 900)
+    const third = mountResizable({ storageScope: SCOPED })
+    await nextTick()
+    await nextTick()
+    expect(pane(third).style.width).toBe('560px')
+    expect(pane(third).style.height).toBe('600px')
+    dragHandle('floating-window-resize-corner', { dx: -60, dy: -100 }, 142)
+    await nextTick()
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('md', SCOPED)))).toEqual({
+      width: 500,
+      height: 500,
+    })
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', SCOPED)))).toEqual({
+      width: 700,
+      height: 700,
+    })
+    third.unmount()
+
+    // 回到 xl 档仍恢复自己的记录
+    setViewport(1280, 900)
+    const fourth = mountResizable({ storageScope: SCOPED })
+    await nextTick()
+    expect(pane(fourth).style.width).toBe('700px')
+    expect(pane(fourth).style.height).toBe('700px')
+    fourth.unmount()
+
+    // 不同 scope 不读该记录（下单板默认 scope）
+    const plain = mountResizable()
+    await nextTick()
+    expect(pane(plain).style.width).toBe('560px')
+    expect(pane(plain).style.height).toBe('600px')
+    plain.unmount()
+  })
+
+  it('键盘微调缩放：方向键 ±10px（Shift ±50px）、按轴生效并在边界夹紧，且写入记忆', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    const right = handleFor('floating-window-resize-right')
+    right.focus()
+    expect(document.activeElement).toBe(right)
+
+    right.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('570px')
+    expect(pane(wrapper).style.height).toBe('600px')
+
+    right.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowRight', shiftKey: true, bubbles: true,
+    }))
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('620px')
+
+    // 右边缘不响应上下方向键（按轴生效）
+    right.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('620px')
+    expect(pane(wrapper).style.height).toBe('600px')
+
+    const bottom = handleFor('floating-window-resize-bottom')
+    bottom.focus()
+    bottom.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowUp', shiftKey: true, bubbles: true,
+    }))
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('550px')
+
+    const corner = handleFor('floating-window-resize-corner')
+    corner.focus()
+    corner.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    corner.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('610px')
+    expect(pane(wrapper).style.height).toBe('560px')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', 'dzfloating')))).toEqual({
+      width: 610,
+      height: 560,
+    })
+
+    // 连续左移夹在最小宽 360
+    for (let i = 0; i < 40; i += 1) {
+      corner.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }))
+    }
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('360px')
+  })
+
+  it('重置按钮（resizable）把位置与尺寸都恢复默认并写回记忆', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    dragHandle('floating-window-resize-corner', { dx: 140, dy: 100 }, 151)
+    await nextTick()
+    const titleHandle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(titleHandle, 'pointerdown', { pointerId: 152, clientX: 400, clientY: 100 })
+    pointer(window, 'pointermove', { pointerId: 152, clientX: 500, clientY: 180 })
+    pointer(window, 'pointerup', { pointerId: 152 })
+    await nextTick()
+    expect(pane(wrapper).style.left).not.toBe('360px')
+
+    const reset = document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!
+    expect(reset.getAttribute('aria-label')).toBe('重置浮窗位置与尺寸')
+    reset.click()
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('560px')
+    expect(pane(wrapper).style.height).toBe('600px')
+    expect(pane(wrapper).style.left).toBe('360px')
+    expect(pane(wrapper).style.top).toBe('96px')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', 'dzfloating')))).toEqual({
+      width: 560,
+      height: 600,
+    })
+    expect(JSON.parse(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))!)).toEqual({
+      x: 360,
+      y: 96,
+    })
+  })
+
+  it('平板档缩放后按既有夹紧规则（贴边吸附）重新夹位置', async () => {
+    setViewport(900, 900)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('ds-floating-window--edge-snapped')).toBe(true)
+    expect(pane(wrapper).style.left).toBe('170px')
+
+    dragHandle('floating-window-resize-right', { dx: 400 }, 161)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('852px')
+    // 加宽后贴右吸附：x = 视口宽 − 宽 − FLOATING_MARGIN = 900 − 852 − 8
+    expect(pane(wrapper).style.left).toBe('40px')
+  })
+
+  it('视口缩小后尺寸重新夹紧、位置重新夹在视口内（不越界）', async () => {
+    setViewport(1600, 900)
+    wrapper = mountResizable()
+    await nextTick()
+    dragHandle('floating-window-resize-corner', { dx: 940, dy: 200 }, 171)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('1500px')
+    expect(pane(wrapper).style.height).toBe('800px')
+
+    setViewport(900, 900)
+    await nextTick()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('ds-floating-window--edge-snapped')).toBe(true)
+    expect(pane(wrapper).style.width).toBe('852px')
+    expect(pane(wrapper).style.height).toBe('800px')
+    // 贴右吸附后左边缘在视口内：40 + 852 = 892 <= 900
+    expect(pane(wrapper).style.left).toBe('40px')
+  })
+
+  it('手机底部面板：即使开启 resizable 也不可调、不渲染手柄、保持停靠高度', async () => {
+    setViewport(600, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.classList.contains('ds-floating-window--bottom-sheet')).toBe(true)
+    expect(el.classList.contains('is-resizable')).toBe(false)
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-grip"]')).not.toBeNull()
+    expect(el.style.height).toBe('360px')
+    expect(el.style.width).toBe('')
+    expect(localStorage.getItem(sizeKeyFor('sm', 'dzfloating'))).toBeNull()
+  })
+
+  it('resizable 窗口的内容区为 flex 列并裁掉溢出（日志区内部滚动、标题/输入不挤走）', () => {
+    const rule = styleRuleBody('.ds-floating-window.is-resizable .ds-floating-window__body')
+    expect(rule).toContain('display: flex')
+    expect(rule).toContain('flex-direction: column')
+    expect(rule).toContain('overflow: hidden')
   })
 })

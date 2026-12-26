@@ -3,12 +3,16 @@
 // 分页失败保留数据可重试 / 切换策略重置与旧请求不覆盖 / 可访问性 / 非管理员不发请求。
 // #1173：正序展示（历史倒序→正序）、加载更多置顶与视口锚定、首屏/切换/重试强制回底。
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatDateTime } from '@/composables/format'
+import { createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
 import { useAuthStore } from '@/stores/auth'
 import {
   CONSOLE_ROW_HEIGHT,
@@ -497,5 +501,39 @@ describe('StrategyConsolePanel · 切换策略与竞态防护（#1010）', () =>
     expect(consoleScrollTop(w)).toBe(2 * CONSOLE_ROW_HEIGHT)
     expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
+  })
+})
+
+// 可调尺寸下的面板布局（#1174，契约 rest §4 / DESIGN.md「Resizable layout」）：
+// 标题栏由浮窗固定；日志区自适应填满剩余高度并内部滚动（去掉 60vh 上限）；
+// 输入区固定底部。jsdom 无布局引擎，故与本仓既有范式一致做 SFC 规则文本断言。
+describe('StrategyConsolePanel · 可调尺寸布局（#1174）', () => {
+  const panelSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'StrategyConsolePanel.vue'),
+    'utf8',
+  )
+  const styleRuleBody = createStyleRuleBody(panelSource, 'StrategyConsolePanel.vue')
+
+  it('面板铺满浮窗内容区（flex 列 + 可收缩）', () => {
+    const rule = styleRuleBody('.strategy-console')
+    expect(rule).toContain('display: flex')
+    expect(rule).toContain('flex-direction: column')
+    expect(rule).toMatch(/flex:\s*1/)
+    expect(rule).toContain('min-height: 0')
+  })
+
+  it('日志区自适应填满剩余高度并内部滚动，取消 60vh 上限', () => {
+    const rule = styleRuleBody('.strategy-console__log')
+    expect(rule).toMatch(/flex:\s*1/)
+    expect(rule).toContain('min-height: 0')
+    expect(rule).toContain('overflow-y: auto')
+    expect(rule).not.toContain('60vh')
+  })
+
+  it('输入区固定底部（不被日志区挤压）', () => {
+    const rule = styleRuleBody('.strategy-console__input-form')
+    expect(rule).toContain('flex-shrink: 0')
+    // 加载 / 错误态没有日志区撑高时也贴底（有日志区时由日志区 flex 占满）
+    expect(rule).toContain('margin-top: auto')
   })
 })

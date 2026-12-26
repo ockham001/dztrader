@@ -230,7 +230,7 @@ describe('#332 全站 :focus-visible 环', () => {
     // 都必然失败——漏掉后者时，内缩可能被复制到深色填充的控件上而没人发现（那正是
     // 1.18:1 那类问题的入口）。
     //
-    // 分两类，理由不同：
+    // 分三类，理由不同：
     // (a) **顶栏按钮**（两枚图标按钮 + #1127 三枚服务徽章按钮）：贴视口顶 / 在
     //     `.topbar__resources` 的 overflow:hidden 里，外环被裁成开口框；背景 transparent，
     //     内缩无对比度代价（服务徽章带 2px padding，环不压标签与图标）。
@@ -239,6 +239,9 @@ describe('#332 全站 :focus-visible 环', () => {
     //     （--bg-card / --bg-base-default），环压在**页面底**上（实测 14.23–17.93:1 浅 /
     //     8.23–14.23:1 深），而不是压在深色填充控件上——所以内缩在这里同样没有对比度代价。
     //     若将来给深色填充的行内块加内缩，本条依然会红，那正是要拦的情形。
+    // (c) **可调浮窗的缩放手柄**（#1174）：手柄贴在 `.ds-floating-window`（`overflow: hidden`）
+    //     的右 / 下 / 右下边缘，外环会被浮窗圆角与溢出裁成开口框；手柄本身是透明辅助控件、
+    //     背景是浮窗底色（--bg-elevated），内缩环压在底色上不遮文字，与 (a) 同理。
     //
     // 注：`.app-shell__main` 也内缩，但它不是「焦点环」规则——它只改 UA 环的 offset
     // （正文整块聚焦时免得把整页框起来），环的颜色/宽度仍走全站规则。它由
@@ -248,6 +251,7 @@ describe('#332 全站 :focus-visible 环', () => {
       'assets/css/layout.css: .topbar__resource--svc:focus-visible',
       'assets/css/layout.css: .topbar__theme:focus-visible',
       'components/layout/Topbar.vue: .topbar__notify:focus-visible',
+      'components/shared/FloatingWindow.vue: .ds-floating-window__resize-handle:focus-visible',
       'components/trading/OrdersTab.vue: .td-order:focus-visible',
     ])
   })

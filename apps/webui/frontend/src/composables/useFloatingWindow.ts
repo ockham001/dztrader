@@ -17,15 +17,19 @@
  *
  * ## 位置记忆的键
  *
- * 见 `floatingWindow.positionKeyFor`：按**窗口尺寸档位**（base/sm/md/lg/xl）分键。
- * 不做跨设备同步（票面明确），因此只落 localStorage。
+ * 见 `floatingWindow.positionKeyFor`：按**窗口尺寸档位**（base/sm/md/lg/xl）分键，
+ * 不做跨设备同步（票面明确），因此只落 localStorage。#1174 追加同口径的尺寸记忆
+ * （`floatingWindow.sizeKeyFor`，键带 `:size:` 段），与位置记忆互不覆盖。
  */
 import { ref, computed } from 'vue'
 import {
   defaultPosition,
   parseStoredPosition,
+  parseStoredSize,
   positionKeyFor,
   serializePosition,
+  serializeStoredSize,
+  sizeKeyFor,
   type FloatingTier,
   type Point,
   type Size,
@@ -89,6 +93,32 @@ function writeStoredPosition(tier: FloatingTier, point: Point, storageScope?: st
   }
 }
 
+/** 读出某个档位的记忆尺寸；无记录 / 脏数据返回 null */
+function readStoredSize(tier: FloatingTier, storageScope?: string): Size | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    return parseStoredSize(
+      localStorage.getItem(sizeKeyFor(tier, storagePrefixFor(storageScope))),
+    )
+  } catch {
+    // localStorage 被禁用（隐私模式 / 跨域策略）时不能因此打不开浮窗
+    return null
+  }
+}
+
+/** 写入某个档位的记忆尺寸（写失败静默——尺寸记忆是增强，不是功能前提） */
+function writeStoredSize(tier: FloatingTier, size: Size, storageScope?: string): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(
+      sizeKeyFor(tier, storagePrefixFor(storageScope)),
+      serializeStoredSize(size),
+    )
+  } catch {
+    /* 隐私模式 / 配额满：忽略，本会话内尺寸仍在组件里 */
+  }
+}
+
 /**
  * 首次打开时的位置：优先记忆位置，否则默认位置。
  *
@@ -114,6 +144,29 @@ export function rememberPosition(tier: FloatingTier, point: Point, storageScope?
   writeStoredPosition(tier, point, storageScope)
 }
 
+/**
+ * 首次打开时的尺寸偏好（#1174）：优先记忆尺寸，否则默认尺寸；**原样返回、不在这里夹紧**。
+ *
+ * 与 `defaultPosition` 同口径：夹紧由组件按当前视口在应用时做（`clampWindowSize`），
+ * 保留用户原始意图，视口先缩小再放大时才不会被上次的夹紧值粘住。
+ */
+export function initialSize(
+  tier: FloatingTier,
+  defaultSize: Size,
+  storageScope?: string,
+): Size {
+  return readStoredSize(tier, storageScope) ?? defaultSize
+}
+
+/**
+ * 记住当前档位的尺寸（缩放结束 / 键盘微调 / 重置时调用）。
+ *
+ * 与 `rememberPosition` 对称：只落 localStorage，组件内的工作状态由组件自己持有。
+ */
+export function rememberSize(tier: FloatingTier, size: Size, storageScope?: string): void {
+  writeStoredSize(tier, size, storageScope)
+}
+
 export function useFloatingWindow() {
   const isOpen = computed(() => open.value)
 
@@ -135,6 +188,7 @@ export function resetFloatingWindowForTest(): void {
     try {
       for (const tier of ['base', 'sm', 'md', 'lg', 'xl'] as FloatingTier[]) {
         localStorage.removeItem(positionKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX))
+        localStorage.removeItem(sizeKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX))
       }
     } catch {
       /* ignore */

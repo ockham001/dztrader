@@ -32,6 +32,8 @@
  *   回显只来自 WS `strategy_output`（direction="in"，内容匹配当前待回显内容）；回显可先于
  *   HTTP 200 到达。HTTP 成功清空输入并等待回显（10s 超时提示、不自动重发）；HTTP 失败保留
  *   输入并展示错误；切换策略 / 卸载清理状态与定时器、忽略旧请求响应。
+ * - 可调尺寸布局（#1174）：面板铺满浮窗内容区（flex 列 + 可收缩）；日志区自适应填满剩余
+ *   高度并内部滚动（取消旧的视口百分比上限）；输入区固定底部（flex-shrink: 0 + margin-top: auto）。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
@@ -698,7 +700,9 @@ function formatTimestamp(ts: number): string {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-8);
+  flex: 1;
   min-width: 0;
+  min-height: 0;
 }
 
 .strategy-console__truncated-note {
@@ -730,7 +734,8 @@ function formatTimestamp(ts: number): string {
 }
 
 .strategy-console__log {
-  max-height: 60vh;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   border: 1px solid var(--border-neutral-l1);
   border-radius: var(--radius-md);
@@ -853,12 +858,15 @@ function formatTimestamp(ts: number): string {
 .strategy-console__back-to-bottom {
   display: flex;
   justify-content: flex-end;
+  flex-shrink: 0;
 }
 
 .strategy-console__input-form {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-6);
+  flex-shrink: 0;
+  margin-top: auto;
   padding: var(--spacer-8) var(--spacer-10);
   border: 1px solid var(--border-neutral-l1);
   border-radius: var(--radius-md);

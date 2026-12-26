@@ -19,6 +19,13 @@
  *   - md：浮窗 + 左右贴边吸附；
  *   - <md：底部面板，可上拉全屏 / 下滑收起，**不可自由拖动**。
  *
+ * ## 可调尺寸（#1174，opt-in）
+ *
+ * `resizable` 默认 false（下单板等固定尺寸调用方不受影响）。开启后桌面 / 平板可拖右边缘、
+ * 下边缘、右下角改尺寸（最小 360×320、最大视口 − 48），也可用手柄方向键微调；尺寸按窗口
+ * scope + 视口档位记本机 localStorage（键 `<scope>:size:<tier>`）。手机底部面板即使开启也
+ * 保持停靠 / 展开行为、不渲染缩放手柄；标题栏固定，内容区在可调形态下为裁掉溢出的 flex 列。
+ *
  * ## 层级
  *
  * `.ds-floating-window` 的 z-index 登记在 `layout.css`（600）——高于侧栏 300 / 顶栏 90 /
@@ -33,12 +40,15 @@ import {
   FLOATING_WINDOW_STORAGE_PREFIX,
   defaultPosition,
   initialPosition,
+  initialSize,
   rememberPosition,
+  rememberSize,
 } from '@/composables/useFloatingWindow'
 import { useViewportSize } from '@/composables/useViewportSize'
 import { registerOverlay, type OverlayHandle } from '@/composables/overlayStack'
 import {
   clampToViewport,
+  clampWindowSize,
   dragOffset,
   formForTier,
   sheetDropAction,
@@ -67,7 +77,12 @@ const props = withDefaults(defineProps<{
    * 否则会互相覆盖同一份 `dzfloating:<tier>` 记忆。不传 = 默认 `dzfloating`（既有行为）。
    */
   storageScope?: string // eslint-disable-line vue/require-default-prop -- 可选：不传即通用前缀
-}>(), {})
+  /**
+   * 是否允许调尺寸（#1174）：opt-in 能力，默认 false（既有调用方保持固定尺寸）。
+   * 手机底部面板形态下即使开启也不可调、不渲染缩放手柄。
+   */
+  resizable?: boolean // 可选：不传即不可调（默认 false，见 withDefaults）
+}>(), { resizable: false })
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -83,14 +98,40 @@ const form = computed(() => formForTier(tier.value))
 /** 手机形态禁止自由拖动（票面：底部面板不可自由拖动） */
 const draggable = computed(() => form.value !== 'bottom-sheet')
 
-/** 浮窗自身尺寸：调用方可覆盖（#554 下单板用紧凑尺寸）；手机由面板高度驱动 */
-const selfSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_SIZE)
+/** 默认尺寸：调用方可覆盖（#554 下单板用紧凑尺寸）；手机由面板高度驱动 */
+const fallbackSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_SIZE)
+
+/** 可调尺寸开关：显式 opt-in 且处于桌面 / 平板形态（手机底部面板保持现有停靠 / 展开行为） */
+const resizeEnabled = computed(() => props.resizable && form.value !== 'bottom-sheet')
+
+/**
+ * 用户偏好的尺寸（#1174）：记住原始意图而不是「每次按视口夹紧后的结果」——否则视口先
+ * 缩小再放大时会被上次的夹紧值粘住（默认 560×600 在 600 高视口夹成 552，回到高视口应回 600）。
+ */
+const preferredSize = ref<Size | null>(null)
+
+/** 浮窗自身尺寸：可调形态按当前视口夹紧，不可调形态保持既有固定尺寸 */
+const selfSize = computed<Size>(() => {
+  if (!resizeEnabled.value) return fallbackSize.value
+  return clampWindowSize(preferredSize.value ?? fallbackSize.value, viewport.value)
+})
 
 /** 位置记忆前缀：调用方传独立 scope 时隔离读写，缺省保持 `dzfloating` 不变 */
 const positionStorageScope = computed<string | undefined>(() => {
   const scope = typeof props.storageScope === 'string' ? props.storageScope.trim() : ''
   return scope || FLOATING_WINDOW_STORAGE_PREFIX
 })
+
+/**
+ * 首次打开时初始化尺寸偏好（#1174）：优先本档位尺寸记忆，否则默认尺寸。
+ *
+ * `initialSize` 返回未夹紧的原始偏好（记忆或默认）；显示尺寸在 `selfSize` 里按当前视口夹紧，
+ * 视口变高后才能回到用户尺寸，而不是被上次的夹紧值粘住。
+ */
+function ensurePreferredSize(): void {
+  if (!resizeEnabled.value || preferredSize.value !== null) return
+  preferredSize.value = initialSize(tier.value, fallbackSize.value, positionStorageScope.value)
+}
 
 /** 当前左上角（视口坐标）。null = 还没定位（首帧），由 `ensurePosition` 补上 */
 const pos = ref<Point | null>(null)
@@ -124,12 +165,19 @@ function ensurePosition(): void {
 
 // 打开时定位（含「关闭再打开，位置恢复」：pos 保留在上一次，normalize 只做夹紧）
 watch(() => props.open, (isOpen) => {
-  if (isOpen) ensurePosition()
+  if (isOpen) {
+    // 先初始化尺寸偏好，再按（可能已夹紧的）尺寸定位
+    ensurePreferredSize()
+    ensurePosition()
+  }
 }, { immediate: true })
 
 // 窗口尺寸变化 / 跨断点换形态后重新夹紧：否则缩小窗口后浮窗可能整块落在视口外
 watch([viewport, form], () => {
-  if (props.open) ensurePosition()
+  if (!props.open) return
+  // 手机形态打开后旋转到桌面 / 平板时补上尺寸记忆读取；已初始化时是 no-op
+  ensurePreferredSize()
+  ensurePosition()
 })
 
 // ---- 关闭顺序登记：让 Esc 只关最上层（模态与浮窗共用一条栈）----
@@ -262,6 +310,54 @@ const drag = useDrag({
   },
 }, draggable)
 
+// ---- 缩放（#1174，仅 resizable 的桌面 / 平板形态）：Pointer Events + pointer capture ----
+// 与位置拖动共用 `useDrag` 的事件生命周期：右边缘只改宽、下边缘只改高、右下角同时改宽高；
+// 尺寸几何走 `clampWindowSize` 纯函数，位置始终按既有 `normalize`（含平板贴边吸附）收敛。
+type ResizeAxis = 'width' | 'height' | 'both'
+
+const resizeAxis = ref<ResizeAxis | null>(null)
+const resizeOrigin = ref<Point | null>(null)
+const resizeStartSize = ref<Size | null>(null)
+
+const resizeDrag = useDrag({
+  onStart(event) {
+    resizeOrigin.value = { x: event.clientX, y: event.clientY }
+    resizeStartSize.value = { ...selfSize.value }
+  },
+  onMove(pointer) {
+    if (!resizeOrigin.value || !resizeStartSize.value || !resizeAxis.value) return
+    const offset = dragOffset(pointer, resizeOrigin.value)
+    const axis = resizeAxis.value
+    const nextSize = clampWindowSize({
+      width: resizeStartSize.value.width + (axis === 'width' || axis === 'both' ? offset.x : 0),
+      height: resizeStartSize.value.height + (axis === 'height' || axis === 'both' ? offset.y : 0),
+    }, viewport.value)
+    preferredSize.value = nextSize
+    // 尺寸变化后位置按既有夹紧规则重夹（平板贴边吸附也走这一条）
+    if (pos.value) pos.value = normalize(pos.value)
+  },
+  onEnd() {
+    resizeOrigin.value = null
+    resizeStartSize.value = null
+    resizeAxis.value = null
+    if (!resizeEnabled.value || !preferredSize.value) return
+    const finalSize = clampWindowSize(preferredSize.value, viewport.value)
+    preferredSize.value = finalSize
+    if (pos.value) {
+      pos.value = normalize(pos.value)
+      rememberPosition(tier.value, pos.value, positionStorageScope.value)
+    }
+    rememberSize(tier.value, finalSize, positionStorageScope.value)
+  },
+}, computed(() => resizeEnabled.value))
+
+function onResizePointerDown(axis: ResizeAxis, event: PointerEvent): void {
+  if (!resizeEnabled.value) return
+  // 先记下当前把手对应的轴，再交给 useDrag（onStart 会读取它）
+  resizeAxis.value = axis
+  resizeDrag.onPointerDown(event)
+}
+
 // ---- 底部面板拖动（手机）：上拉展开 / 下滑收起 ----
 const sheetDragOrigin = ref<number | null>(null)
 const sheetDragStartProgress = ref(0)
@@ -333,8 +429,48 @@ function onHandleKeydown(event: KeyboardEvent): void {
   rememberPosition(tier.value, pos.value, positionStorageScope.value)
 }
 
+/** 缩放手柄的键盘等效（#1174）：沿对应轴 ±10px（Shift ±50px），夹紧后写回位置与尺寸记忆 */
+function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
+  if (!resizeEnabled.value) return
+  const step = event.shiftKey ? KEYBOARD_STEP_LARGE : KEYBOARD_STEP
+  let dx = 0
+  let dy = 0
+  if (event.key === 'ArrowLeft') dx = -step
+  else if (event.key === 'ArrowRight') dx = step
+  else if (event.key === 'ArrowUp') dy = -step
+  else if (event.key === 'ArrowDown') dy = step
+  else return
+  // 按轴生效：右边缘只响应左右键、下边缘只响应上下键、右下角四向都响应；无关键不 preventDefault
+  const horizontal = dx !== 0
+  if (horizontal && axis === 'height') return
+  if (!horizontal && axis === 'width') return
+  event.preventDefault()
+  const current = selfSize.value
+  const nextSize = clampWindowSize({
+    width: current.width + (axis === 'width' || axis === 'both' ? dx : 0),
+    height: current.height + (axis === 'height' || axis === 'both' ? dy : 0),
+  }, viewport.value)
+  preferredSize.value = nextSize
+  if (!pos.value) pos.value = defaultPosition(nextSize, viewport.value)
+  pos.value = normalize(pos.value)
+  rememberPosition(tier.value, pos.value, positionStorageScope.value)
+  rememberSize(tier.value, nextSize, positionStorageScope.value)
+}
+
 /** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
 function resetPosition(): void {
+  if (resizeEnabled.value) {
+    // 可调形态：「重置位置与尺寸」同时把尺寸恢复默认（按视口夹紧），并按新尺寸把位置放回
+    // 默认位置、两份记忆都写回——重置必须忽略记忆，否则等于什么都没做。
+    preferredSize.value = fallbackSize.value
+    const nextSize = selfSize.value
+    pos.value = normalize(defaultPosition(nextSize, viewport.value))
+    if (pos.value) {
+      rememberPosition(tier.value, pos.value, positionStorageScope.value)
+    }
+    rememberSize(tier.value, nextSize, positionStorageScope.value)
+    return
+  }
   // 重置必须回到**默认位置**，不能走 initialPosition()——它优先读记忆位置，
   // 于是「重置」会还原到最后一次拖到的位置，等于什么都没做（审查实测）。
   const fallback = defaultPosition(selfSize.value, viewport.value)
@@ -351,7 +487,14 @@ const paneStyle = computed(() => {
     return { height: `${sheetHeight.value}px` }
   }
   if (!pos.value) return {}
-  return { left: `${pos.value.x}px`, top: `${pos.value.y}px`, width: `${selfSize.value.width}px` }
+  const base = {
+    left: `${pos.value.x}px`,
+    top: `${pos.value.y}px`,
+    width: `${selfSize.value.width}px`,
+  }
+  // 仅可调形态写高度：不可调调用方（如下单板）保持既有固定尺寸，不引入高度内联
+  if (resizeEnabled.value) return { ...base, height: `${selfSize.value.height}px` }
+  return base
 })
 
 const rootClass = computed(() => [
@@ -360,7 +503,9 @@ const rootClass = computed(() => [
   {
     'is-open': props.open,
     'is-dragging': drag.isDragging(),
+    'is-resizing': resizeDrag.isDragging(),
     'is-sheet-dragging': sheetProgress.value !== null,
+    'is-resizable': resizeEnabled.value,
   },
 ])
 </script>
@@ -401,8 +546,8 @@ const rootClass = computed(() => [
         <button
           type="button"
           class="ds-floating-window__btn"
-          aria-label="重置浮窗位置"
-          title="重置位置"
+          :aria-label="resizeEnabled ? '重置浮窗位置与尺寸' : '重置浮窗位置'"
+          :title="resizeEnabled ? '重置位置与尺寸' : '重置位置'"
           data-no-drag
           data-test="floating-window-reset"
           @click="resetPosition"
@@ -424,6 +569,39 @@ const rootClass = computed(() => [
       <div class="ds-floating-window__body">
         <slot />
       </div>
+
+      <!-- 缩放手柄（#1174）：仅 opt-in 的桌面 / 平板形态渲染；手机底部面板保持停靠 / 展开行为。
+           拖动走 useDrag（Pointer Events + pointer capture）；键盘等效由手柄自身方向键提供
+           （tabindex=0 可聚焦，右边缘只左右键、下边缘只上下键、右下角四向）。 -->
+      <template v-if="resizeEnabled">
+        <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 缩放手柄不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）提供 -->
+        <div
+          class="ds-floating-window__resize-handle ds-floating-window__resize-handle--right"
+          data-test="floating-window-resize-right"
+          tabindex="0"
+          aria-label="调整浮窗宽度（左右方向键）"
+          @pointerdown="onResizePointerDown('width', $event)"
+          @keydown="onResizeKeydown($event, 'width')"
+        ></div>
+        <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 缩放手柄不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）提供 -->
+        <div
+          class="ds-floating-window__resize-handle ds-floating-window__resize-handle--bottom"
+          data-test="floating-window-resize-bottom"
+          tabindex="0"
+          aria-label="调整浮窗高度（上下方向键）"
+          @pointerdown="onResizePointerDown('height', $event)"
+          @keydown="onResizeKeydown($event, 'height')"
+        ></div>
+        <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 缩放手柄不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）提供 -->
+        <div
+          class="ds-floating-window__resize-handle ds-floating-window__resize-handle--corner"
+          data-test="floating-window-resize-corner"
+          tabindex="0"
+          aria-label="调整浮窗大小（方向键）"
+          @pointerdown="onResizePointerDown('both', $event)"
+          @keydown="onResizeKeydown($event, 'both')"
+        ></div>
+      </template>
 
       <!-- 手机形态的拖动条：上拉展开 / 下滑收起（不可自由拖动）。
            桌面/平板不渲染它——形态切换是唯一的入口，不给用户两个把手。 -->
@@ -459,6 +637,12 @@ const rootClass = computed(() => [
 
 /* 拖动中禁用内部文本选择与过渡，避免「跟手」被 transition 拖慢 */
 .ds-floating-window.is-dragging {
+  transition: none;
+  user-select: none;
+}
+
+/* 缩放中同样禁用文本选择与过渡（与拖动一致） */
+.ds-floating-window.is-resizing {
   transition: none;
   user-select: none;
 }
@@ -517,6 +701,51 @@ const rootClass = computed(() => [
   min-height: 0;
   overflow-y: auto;
   padding: var(--spacer-12);
+}
+
+/* 可调形态（#1174）：内容区改成裁掉溢出的 flex 列，由内部面板自己滚动
+   （标题栏固定、日志区自适应、输入区固定底部；不可调调用方保持既有 body 行为） */
+.ds-floating-window.is-resizable .ds-floating-window__body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 缩放手柄（#1174）：根内绝对定位；尺寸只用 token，不引入字面 px。
+   右边缘手柄宽 --spacer-8(10px) 小于标题栏右侧 padding --spacer-12(14px)，不会盖住关闭 /
+   重置按钮，因此可以贯穿整条右边缘（不留顶部死区）。 */
+.ds-floating-window__resize-handle {
+  position: absolute;
+  touch-action: none;
+}
+
+.ds-floating-window__resize-handle--right {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--spacer-8);
+  cursor: ew-resize;
+}
+
+.ds-floating-window__resize-handle--bottom {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: var(--spacer-8);
+  cursor: ns-resize;
+}
+
+.ds-floating-window__resize-handle--corner {
+  right: 0;
+  bottom: 0;
+  width: var(--spacer-12);
+  height: var(--spacer-12);
+  cursor: nwse-resize;
+}
+
+.ds-floating-window__resize-handle:focus-visible {
+  outline: var(--border-width-focus) solid var(--border-focus);
+  outline-offset: calc(var(--border-width-focus) * -1);
 }
 
 /* 手机形态的拖动条（只在底部面板渲染） */
