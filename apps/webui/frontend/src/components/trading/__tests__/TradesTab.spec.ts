@@ -1169,3 +1169,177 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     refreshed.unmount()
   })
 })
+
+// ===== #1176：成交表接入共享列宽引擎（已加载行测宽 / 截断 title / 双击重置 / 选择列固定）=====
+describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / 双击重置 / 选择列固定）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    scrollToItem.mockClear()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 当前 localStorage 里成交页的宽度覆盖（key → px；无状态 = 空对象） */
+  function storedTradesWidths(): Record<string, number> {
+    const stored = JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')
+    return (stored['trading-data:trades']?.widths ?? {}) as Record<string, number>
+  }
+
+  /** 表头 / 数据行某列当前生效宽度（px，来自行内 style） */
+  function cellWidth(root: Element, selector: string): number {
+    const cell = root.querySelector(selector) as HTMLElement | null
+    expect(cell, `缺少单元格 ${selector}`).not.toBeNull()
+    return Number.parseFloat(cell!.style.width)
+  }
+
+  it('默认宽按已加载行内容实测：40 字符策略 344px、80 字符策略夹到 640px（表头与数据行同宽）', async () => {
+    // 40 个 ASCII 字符 = 40 × 8px；+24 内边距 = 344px（远大于策略列 kind code 基线 110）
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', strategy_id: 's'.repeat(40) }),
+    ]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(344)
+    expect(cellWidth(wrapper.element, '.stub-row .td-trade__col--strategy')).toBe(344)
+    // 同源口径：未超过 kind 基线的列仍按「表头 / 行内容 / 基线」取大 + 24（日期列 max(26, 80, 104)+24）
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--date')).toBe(128)
+    wrapper.unmount()
+
+    // 80 个 ASCII 字符 = 640px；+24 = 664px → 夹到上限 640px
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', strategy_id: 's'.repeat(80) }),
+    ]))
+    const clamped = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(cellWidth(clamped.element, '.td-trades__header .td-trade__col--strategy')).toBe(640)
+    expect(cellWidth(clamped.element, '.stub-row .td-trade__col--strategy')).toBe(640)
+    clamped.unmount()
+  })
+
+  it('超 640 截断的数据单元格挂 title 全文；未截断 / 短值列无多余 title', async () => {
+    const longStrategy = 's'.repeat(80)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', strategy_id: longStrategy }),
+    ]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 640px 上限下引擎测宽 640px > 列宽 − 24（616px，引擎截断阈值）→ 判截断，title = 展示全文
+    expect(wrapper.get('.stub-row .td-trade__col--strategy').attributes('title')).toBe(longStrategy)
+    // 短值列未截断 → 无 title（旧实现的无条件 title 也一并去掉，避免压掉行级 title）
+    for (const selector of [
+      '.td-trade__col--date',
+      '.td-trade__col--exchange',
+      '.td-trade__col--instrument',
+      '.td-trade__col--trade-id',
+    ]) {
+      expect(wrapper.get(`.stub-row ${selector}`).attributes('title')).toBeUndefined()
+    }
+    wrapper.unmount()
+
+    // 40 字符策略：列宽 344px，引擎测宽 320px = 344 - 24（恰好不判截断）→ 无 title
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', strategy_id: 's'.repeat(40) }),
+    ]))
+    const notTruncated = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(notTruncated.get('.stub-row .td-trade__col--strategy').attributes('title')).toBeUndefined()
+    notTruncated.unmount()
+
+    // 合约列截断时保留既有 `合约 · 交易所` 悬停信息
+    const longInstrument = 'i'.repeat(80)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', instrument_id: longInstrument, exchange_id: 'SHFE' }),
+    ]))
+    const longInstrumentTab = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(longInstrumentTab.get('.stub-row .td-trade__col--instrument').attributes('title'))
+      .toBe(`${longInstrument} · SHFE`)
+    longInstrumentTab.unmount()
+  })
+
+  it('双击列边界清除该列覆盖 → 回到自适应宽度，localStorage widths 清空', async () => {
+    const wrapper = await mountLoaded()
+    const adaptiveWidth = cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')
+    // 策略内容 stg_demo（8 ASCII = 64px）未超过 kind code 基线 110 → 110 + 24 = 134px
+    expect(adaptiveWidth).toBe(134)
+
+    const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
+    await resizer.trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(150)
+    expect(storedTradesWidths()).toEqual({ strategy: 150 })
+
+    // 双击同一手柄：清除该列覆盖，回到自适应宽度并立即持久化
+    await resizer.trigger('dblclick')
+    await nextTick()
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(adaptiveWidth)
+    expect(storedTradesWidths()).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('用户覆盖不随新数据变化；无覆盖列随新内容自适应', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', strategy_id: 'stg_demo', exchange_id: 'SHFE' }),
+    ]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 拖拽策略列：自适应 134px → 松手覆盖 200px（+66）
+    const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 166 }))
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    await nextTick()
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(200)
+    // 交易所列此刻按短内容 'SHFE' 取 kind code 基线：110 + 24 = 134px
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--exchange')).toBe(134)
+
+    // 新数据（切换交易日重拉）：策略 80 字符（自适应 640）、交易所 30 字符（自适应 264）
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({
+        trade_id: 't1',
+        strategy_id: 's'.repeat(80),
+        exchange_id: 'X'.repeat(30),
+      }),
+    ]))
+    await wrapper.setProps({ date: '20261008' })
+    await flushPromises()
+
+    // 有覆盖的列保持覆盖值，不被新内容拉宽
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(200)
+    expect(cellWidth(wrapper.element, '.stub-row .td-trade__col--strategy')).toBe(200)
+    // 无覆盖列随新内容自适应：30 个 ASCII 字符 240px > kind 基线 110 → 240 + 24 = 264px
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--exchange')).toBe(264)
+    wrapper.unmount()
+  })
+
+  it('行首选择列固定 24px 不参与：无行内 width、无列宽手柄，CSS flex: 0 0 24px', async () => {
+    const wrapper = await mountLoaded()
+    const headerSelect = wrapper.get('.td-trades__header .td-trade__col--select')
+    const rowSelect = wrapper.get('.stub-row .td-trade__col--select')
+
+    // 不在 COLUMNS / 列状态里 → 无行内宽度，也不是列宽手柄（表头 / 数据行同一固定工具列）
+    expect((headerSelect.element as HTMLElement).style.width).toBe('')
+    expect((rowSelect.element as HTMLElement).style.width).toBe('')
+    expect(headerSelect.find('[data-test^="td-trades-resize-"]').exists()).toBe(false)
+    expect(rowSelect.find('[data-test^="td-trades-resize-"]').exists()).toBe(false)
+    // 13 个数据列各有手柄，选择列不在其中
+    expect(headerColumnKeys(wrapper)).toHaveLength(13)
+    expect(headerColumnKeys(wrapper)).not.toContain('select')
+
+    const selectRule = styleRuleBody('.td-trade__col--select')
+    expect(selectRule).toContain('flex: 0 0 24px')
+    wrapper.unmount()
+  })
+})

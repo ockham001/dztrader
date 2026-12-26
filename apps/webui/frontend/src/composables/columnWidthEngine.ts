@@ -52,6 +52,12 @@ export const COLUMN_KIND_MIN_WIDTHS: Readonly<Record<ColumnWidthKind, number>> =
 export const DEFAULT_COLUMN_HEADER_FONT = '500 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 /** 仪表盘单元格字体（15px / 400；与 dashboard.css 单元格渲染一致） */
 export const DEFAULT_COLUMN_CELL_FONT = '400 15px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+/**
+ * 交易数据页五表单元格字体（12px / 400；与 `.td-*` 行 `--body-sm-font-size` 一致，表头 11px / 500
+ * 同 `DEFAULT_COLUMN_HEADER_FONT`）。五表接入按行测宽时传 `cellFont`（#1176），避免用仪表盘
+ * 15px 字体把列宽与截断判定高估。
+ */
+export const TRADING_COLUMN_CELL_FONT = '400 12px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 
 /** 文本测量的确定性估算回落：ASCII / 半角 8px、非 ASCII（汉字 / 全角）13px 累加 */
 const ESTIMATE_ASCII_WIDTH = 8

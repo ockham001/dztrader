@@ -29,8 +29,9 @@
  *
  * `widths` 只存**用户覆盖**（key → px，范围 64–1200），默认宽度由共享引擎
  * `columnWidthEngine` 计算：传了 `loadedRows` / `cellText` 时按「表头 + 已加载行该列最宽值」
- * 测量并夹 64–640；未传时只按表头 + 类型基线（交易数据页五表在 #1176 接入按行测宽前保持
- * 这一档）。拖拽 / 键盘 / 重置 / 自适应宽度由 `useColumnWidths` 统一实现，本模块只持有
+ * 测量并夹 64–640；未传时只按表头 + 类型基线（仅表头、不测行内容）。交易数据页五表与仪表盘
+ * 资金 / 委托两表均已传 `loadedRows` / `cellText`（#1176 起五表接入按已加载行测宽）。
+ * 拖拽 / 键盘 / 重置 / 自适应宽度由 `useColumnWidths` 统一实现，本模块只持有
  * `widths` 的持久化与生命周期（同一状态对象、同一版本号）。固定宽列（`fixedWidth`）忽略并
  * 丢弃覆盖；「重置列宽」= 清空 widths。
  *
@@ -400,6 +401,13 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
   cellText?: (row: TRow, column: T) => ColumnCellText
   /** 文字测量函数（单测注入独立 oracle）；缺省 = 共享引擎的 canvas / 确定性估算回落 */
   measureText?: ColumnTextMeasure
+  /** 表头字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_HEADER_FONT`（11px / 500） */
+  headerFont?: string
+  /**
+   * 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）。
+   * 交易数据页五表传 `TRADING_COLUMN_CELL_FONT`（12px / 400，与 `.td-*` 行 `--body-sm-font-size` 一致）。
+   */
+  cellFont?: string
 }
 
 /** 组合式函数的公开面（tab 解构后模板直接消费） */
@@ -478,6 +486,8 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
     loadedRows: options.loadedRows,
     cellText: options.cellText,
     measureText: options.measureText,
+    headerFont: options.headerFont,
+    cellFont: options.cellFont,
     overrides: () => state.value.widths,
     commitWidths: (next, persist) => {
       if (!sameWidthRecord(state.value.widths, next)) {

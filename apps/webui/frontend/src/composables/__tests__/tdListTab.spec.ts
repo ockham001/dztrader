@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import {
   COLUMN_RESTORE_UNDO_MS,
+  createTdCellTitle,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -383,5 +384,57 @@ describe('useTdColumnSettings（#858 四张表共用的列设置胶水）', () =
     expect(c.applied).toEqual([previous])
     // 动作执行后回执出队（与委托表用例同一口径）
     expect(toast.items).toHaveLength(0)
+  })
+})
+
+describe('createTdCellTitle（#1176 五表共用的截断 title 判定）', () => {
+  interface Row {
+    strategy: string
+    account: string
+  }
+  const COLUMNS: TdListColumn[] = [
+    { key: 'strategy', label: '策略', className: 'td-x__col', kind: 'code' },
+    { key: 'account', label: '账户', className: 'td-x__col', kind: 'code' },
+  ]
+  const cells = {
+    strategy: (row: Row) => row.strategy,
+    account: (row: Row) => row.account,
+  }
+  /** 列宽按 key 给出（strategy 80 / account 100）；只有列对象进来才知道是哪一列 */
+  const widthOf = (column: TdListColumn): number => (column.key === 'strategy' ? 80 : 100)
+
+  it('仅当展示文本超过「列宽 − 24」时返回全文；未截断 / 未知 key / 无映射返回 undefined', () => {
+    const title = createTdCellTitle<Row>(COLUMNS, cells, widthOf)
+    // strategy 列宽 80 → 阈值 56；jsdom 回落估算 ASCII 10 字符 * 8 = 80 > 56 → 截断给全文
+    expect(title({ strategy: 'abcdefghij', account: 'acc' }, 'strategy')).toBe('abcdefghij')
+    // 7 字符 * 8 = 56 = 阈值（不 >）→ 未截断
+    expect(title({ strategy: 'abcdefg', account: 'acc' }, 'strategy')).toBeUndefined()
+    // 未知 key / 没有映射的 key → undefined（不误挂 title）
+    expect(title({ strategy: 'abcdefghij', account: 'acc' }, 'missing')).toBeUndefined()
+    const noMapping = createTdCellTitle<Row>(COLUMNS, { strategy: cells.strategy }, widthOf)
+    expect(noMapping({ strategy: 'abcdefghij', account: 'acc' }, 'account')).toBeUndefined()
+  })
+
+  it('截断判定使用与列宽测宽一致的单元格字体（默认 12px / 可显式覆盖）；字体错配会改变截断边界', () => {
+    const seen: { text: string; font: string }[] = []
+    // 独立 oracle：12px 每字符 7px、其它字号每字符 10px
+    const measureText = (text: string, font: string): number => {
+      seen.push({ text, font })
+      return text.length * (font.includes('12px') ? 7 : 10)
+    }
+    // 列宽 80 → 阈值 56；6 字符在 12px 下 42（不截断）、在 15px 下 60（会被误判截断）
+    const withDefaultFont = createTdCellTitle<Row>(COLUMNS, cells, widthOf, { measureText })
+    expect(withDefaultFont({ strategy: 'abcdef', account: 'acc' }, 'strategy')).toBeUndefined()
+    // 缺省字体是交易表 12px / 400（不是仪表盘 15px 默认，否则这里会返回 'abcdef'）
+    const defaultFont = seen[seen.length - 1]?.font ?? ''
+    expect(defaultFont).toContain('12px')
+    expect(defaultFont).toContain('400')
+
+    // 显式传 12px（与测宽一致）→ 未截断；错配成 15px → 同输入被判截断（证明字体确实参与判定）
+    const with12px = createTdCellTitle<Row>(COLUMNS, cells, widthOf, { measureText, cellFont: '400 12px test' })
+    expect(with12px({ strategy: 'abcdef', account: 'acc' }, 'strategy')).toBeUndefined()
+    const with15px = createTdCellTitle<Row>(COLUMNS, cells, widthOf, { measureText, cellFont: '400 15px test' })
+    expect(with15px({ strategy: 'abcdef', account: 'acc' }, 'strategy')).toBe('abcdef')
+    expect(seen.some(entry => entry.font === '400 15px test')).toBe(true)
   })
 })

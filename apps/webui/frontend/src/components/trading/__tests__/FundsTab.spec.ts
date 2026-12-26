@@ -922,3 +922,146 @@ describe('FundsTab（#858 列状态：同一入口 + 同一面板）', () => {
     wrapper.unmount()
   })
 })
+
+// ===== 共享列宽引擎接入：内容自适应 / 超 640 省略 + title / 双击回自适应 / 覆盖不随新数据变化 / 选择列固定 24px =====
+describe('FundsTab 共享列宽引擎（内容自适应 / 截断 title / 双击重置 / 选择列固定 24px）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    vi.useRealTimers()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 用给定已加载行挂载并等首屏就绪 */
+  async function mountWithRows(rows: TdTradingAccountRow[]): Promise<ReturnType<typeof mount>> {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse(rows))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+    return wrapper
+  }
+
+  function widthOf(wrapper: ReturnType<typeof mount>, selector: string): string {
+    return (wrapper.get(selector).element as HTMLElement).style.width
+  }
+
+  function storedFundsState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:funds']
+  }
+
+  it('默认宽度按已加载行内容自适应：长 account_id 撑开「账户 ID」列，超 640 夹到 640px', async () => {
+    // 40*8 + 24 = 344（表头 / 数据行同源，不被 kind=code 的 110 基线压住）
+    const forty = 'a'.repeat(40)
+    const wide = await mountWithRows([fund({ account_id: forty })])
+    expect(widthOf(wide, '.td-funds__header .td-fund__col--account-id')).toBe('344px')
+    expect(widthOf(wide, '.td-fund .td-fund__col--account-id')).toBe('344px')
+    wide.unmount()
+
+    // 80*8 + 24 = 664 → 夹到上限 640
+    const eighty = 'a'.repeat(80)
+    const capped = await mountWithRows([fund({ account_id: eighty })])
+    expect(widthOf(capped, '.td-funds__header .td-fund__col--account-id')).toBe('640px')
+    expect(widthOf(capped, '.td-fund .td-fund__col--account-id')).toBe('640px')
+    capped.unmount()
+  })
+
+  it('超 640px 单元格省略 + title 全文：截断才给 title，未截断 / 空占位行不覆盖行级 title', async () => {
+    const longId = 'a'.repeat(80)
+    const wrapper = await mountWithRows([fund({ account_id: longId })])
+    const accountIdCell = wrapper.get('.td-fund .td-fund__col--account-id')
+    expect(accountIdCell.text()).toBe(longId)
+    expect(accountIdCell.attributes('title')).toBe(longId)
+    // 短值列（日期 / 出入金 / 金额）未截断 → 不给多余 title
+    expect(wrapper.get('.td-fund .td-fund__col--date').attributes('title')).toBeUndefined()
+    expect(wrapper.get('.td-fund .td-fund__col--flow').attributes('title')).toBeUndefined()
+    for (const cell of wrapper.findAll('.td-fund .td-fund__col--money')) {
+      expect(cell.attributes('title')).toBeUndefined()
+    }
+    // 账户名称列是 TdAccountCell 自带 title（含全名），外层不重复挂
+    expect(wrapper.get('.td-fund .td-fund__col--account').attributes('title'))
+      .toBe(`查看账户 ${longId} 的账户 ID`)
+    wrapper.unmount()
+
+    // 40 字符恰好等于引擎截断阈值（344 - 24 = 320 = 40*8）→ 未截断，不给 title
+    const fit = await mountWithRows([fund({ account_id: 'a'.repeat(40) })])
+    expect(fit.get('.td-fund .td-fund__col--account-id').attributes('title')).toBeUndefined()
+    fit.unmount()
+
+    // has_data:false 占位行：行级 title 保持；单元格未截断不覆盖它
+    const placeholder = await mountWithRows([fund(), emptyFund('acc_b')])
+    const placeholderRow = placeholder.findAll('.td-fund')[1]!
+    expect(placeholderRow.attributes('title')).toBe('该账户无资金记录')
+    expect(placeholderRow.get('.td-fund__col--date').attributes('title')).toBeUndefined()
+    expect(placeholderRow.get('.td-fund__col--account-id').attributes('title')).toBeUndefined()
+    placeholder.unmount()
+  })
+
+  it('双击列边界：清除该列覆盖、回到自适应宽度并清空本地 widths', async () => {
+    const wrapper = await mountWithRows([fund({ account_id: 'a'.repeat(40) })])
+    const accountIdWidth = () => widthOf(wrapper, '.td-funds__header .td-fund__col--account-id')
+    // 自适应默认宽：40 字符 → 40*8 + 24 = 344
+    expect(accountIdWidth()).toBe('344px')
+
+    // 共享手柄带覆盖范围属性（64–1200）与当前宽度
+    const handle = wrapper.get('[data-test="td-funds-resize-accountId"]')
+    expect(handle.attributes('aria-valuemin')).toBe('64')
+    expect(handle.attributes('aria-valuemax')).toBe('1200')
+    expect(handle.attributes('aria-valuenow')).toBe('344')
+
+    // 键盘 ArrowRight 覆盖 +16 → 360 并落盘
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    expect(accountIdWidth()).toBe('360px')
+    expect(storedFundsState().widths).toEqual({ accountId: 360 })
+
+    // 双击同一手柄 → 清除该列覆盖、回自适应 344，widths 清空为 {}
+    await wrapper.get('[data-test="td-funds-resize-accountId"]').trigger('dblclick')
+    expect(accountIdWidth()).toBe('344px')
+    expect(storedFundsState().widths).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('覆盖不随新数据变化：有覆盖的列保持覆盖值，无覆盖的列随新内容自适应', async () => {
+    const wrapper = await mountWithRows([fund({ account_id: 'a'.repeat(40) })])
+    expect(widthOf(wrapper, '.td-funds__header .td-fund__col--account-id')).toBe('344px')
+    expect(widthOf(wrapper, '.td-funds__header .td-fund__col--account')).toBe('344px')
+
+    // 对「账户 ID」列做键盘覆盖：344 + 16 = 360
+    await wrapper.get('[data-test="td-funds-resize-accountId"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(widthOf(wrapper, '.td-funds__header .td-fund__col--account-id')).toBe('360px')
+    expect(storedFundsState().widths).toEqual({ accountId: 360 })
+
+    // 切交易日触发重拉，返回更长内容（80 字符 account_id）
+    const longId = 'b'.repeat(80)
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
+      fund({ account_id: longId, seq: 4 }),
+    ]))
+    await wrapper.setProps({ date: '20261008' })
+    await flushPromises()
+    expect(wrapper.get('.td-fund .td-fund__col--account-id').text()).toBe(longId)
+    // 有覆盖列：宽度仍是覆盖值 360，不被新内容自适应拉宽到 640
+    expect(widthOf(wrapper, '.td-funds__header .td-fund__col--account-id')).toBe('360px')
+    // 无覆盖列：随新内容自适应（80*8 + 24 = 664 → 夹 640）
+    expect(widthOf(wrapper, '.td-funds__header .td-fund__col--account')).toBe('640px')
+    expect(storedFundsState().widths).toEqual({ accountId: 360 })
+    wrapper.unmount()
+  })
+
+  it('行首选择列固定 24px：无行内宽、无拖拽手柄、不在可调列里，样式保持 flex: 0 0 24px', async () => {
+    const wrapper = await mountWithRows([fund({ account_id: 'a'.repeat(80) })])
+    const headerSelect = wrapper.get('.td-funds__header .td-fund__col--select')
+    const rowSelect = wrapper.get('.td-fund .td-fund__col--select')
+    expect((headerSelect.element as HTMLElement).style.width).toBe('')
+    expect((rowSelect.element as HTMLElement).style.width).toBe('')
+    expect(headerSelect.find('[data-test^="td-funds-resize-"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-funds-resize-select"]').exists()).toBe(false)
+    // 表头手柄只对应 10 个可调列，选择列不在其中
+    expect(wrapper.findAll('.td-funds__header [data-test^="td-funds-resize-"]')).toHaveLength(10)
+    // 固定宽来自源码规则（jsdom 不注入 scoped style）
+    expect(styleRuleBody('.td-fund__col--select')).toContain('flex: 0 0 24px')
+    wrapper.unmount()
+  })
+})

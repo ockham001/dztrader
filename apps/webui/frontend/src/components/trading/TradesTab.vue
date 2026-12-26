@@ -23,6 +23,7 @@ import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
@@ -50,6 +51,7 @@ import {
 } from '@/composables/tdOrderView'
 import { tdTradeBusinessKey, tdTradeIdText } from '@/composables/tdTradeView'
 import {
+  createTdCellTitle,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -61,7 +63,11 @@ import {
   useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  TRADING_COLUMN_CELL_FONT,
+} from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import { formatTdDate } from '@/composables/tdPositionView'
@@ -186,7 +192,9 @@ function tradeKey(row: TdTradeRow): string {
 /**
  * 表格列（#793）：**日期首列**（Excel 可直接做按日透视）+ 交易所列 + 成交编号列（展示层去
  * 定长字段空格，业务键仍用原值）；「成交价 / 成交量」改名「价格 / 数量」与委托表同词。
- * 列宽由共用列宽实现的 `kind` 类型基线 + 表头长度推导，不写死在 CSS。
+ * 列宽接入共享列宽引擎：按「表头 + 已加载行该列内容」测宽、夹 64–640px，超 640 省略号截断 +
+ * `title` 全文；拖拽 / 键盘覆盖 64–1200px 本地按用户持久化，双击手柄 / 「重置列宽」回到自适应；
+ * 行首选择列是固定 24px 的工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
  * 不丢）与既有口径（注册表展示名，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
@@ -220,18 +228,24 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:trades'
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
  */
-const columnState = useTableColumnState({
+const columnState = useTableColumnState<TdListColumn, TdTradeRow>({
   pageId: COLUMN_STATE_PAGE_ID,
   columns: COLUMNS,
   // #859：本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
   adapter: createSyncedTableColumnStateAdapter(),
+  // 列宽按**完整已加载行**（不是可见行子集）测量；cellText 复用导出映射（与模板逐字一致），
+  // 闭包在运行时求值，避开 EXPORT_CELLS 的声明位置
+  loadedRows: () => store.rows,
+  cellText: (row, column) => EXPORT_CELLS[column.key]?.(row) ?? '',
+  // 单元格字体与 .td-trade（--body-sm-font-size 12px）一致；表头 11px / 500 同引擎默认
+  cellFont: TRADING_COLUMN_CELL_FONT,
 })
 
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
   columnWidthOf, columnStyleOf, cellStyle,
   isColumnResizing, hasWidthOverrides,
-  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
+  startColumnResize, nudgeColumnWidth, resetColumnWidth, resetColumnWidths, disposeColumnWidths,
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
@@ -268,6 +282,20 @@ const EXPORT_CELLS: Record<string, (row: TdTradeRow) => string> = {
   tradeId: row => tdTradeIdText(row.trade_id),
   orderId: row => String(row.order_id),
   strategy: row => row.strategy_id,
+}
+
+/**
+ * 数据单元格 `title`：五表共用 `tdListTab.createTdCellTitle`（展示文本复用 `EXPORT_CELLS`、按
+ * 当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断不给 title（不压掉行级
+ * title）。账户名称列是 `TdAccountCell`（自带含全名的 title），不调用本函数。
+ */
+const tradeCellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
+
+/** 合约列 `title`：截断时仍附交易所（保留既有悬停信息 `合约 · 交易所`），未截断不给 title */
+function instrumentTitle(row: TdTradeRow): string | undefined {
+  return tradeCellTitle(row, 'instrument') === undefined
+    ? undefined
+    : `${row.instrument_id} · ${row.exchange_id}`
 }
 
 /**
@@ -448,7 +476,8 @@ watch(filterAccountOptions, options => {
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
          机制 #854、本表 #858 接入后，列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，
-         表头与数据行同源 -->
+         表头与数据行同源；列宽按表头 + 已加载行内容测宽、夹 64–640，超 640 省略 + title 全文，
+         覆盖 64–1200 本地按用户持久化，双击手柄 / 重置回自适应；行首选择列固定 24px 不参与 -->
     <div class="td-trades__table">
       <div
         class="td-trades__scroll"
@@ -457,6 +486,7 @@ watch(filterAccountOptions, options => {
       >
         <div class="td-trades__grid">
           <div class="td-trades__header" data-test="td-trades-header">
+            <!-- 行首选择列：固定 24px 的工具列，不在 COLUMNS 里，不参与测宽 / 拖拽 / 列设置 -->
             <span class="td-trade__col td-trade__col--select">
               <input
                 type="checkbox"
@@ -476,23 +506,17 @@ watch(filterAccountOptions, options => {
               class="td-trade__col td-trade__col--head"
               :class="column.className"
               :style="columnStyleOf(column)"
-            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
-              <span
-                class="td-trade__resizer"
-                role="separator"
-                aria-orientation="vertical"
-                tabindex="0"
-                :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidthOf(column)"
-                :aria-valuemin="COLUMN_MIN_WIDTH"
-                :aria-valuemax="COLUMN_MAX_WIDTH"
-                :data-test="`td-trades-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, column)"
-                @click.stop
-                @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, column)"
-                @keydown.right.prevent="nudgeColumnWidth($event, column)"
-              ></span></span>
+              :title="column.label"
+            >{{ column.label }}<ColumnResizeHandle
+              :label="column.label"
+              :width="columnWidthOf(column)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              :test-id="`td-trades-resize-${column.key}`"
+              @start="startColumnResize($event, column)"
+              @nudge="nudgeColumnWidth($event, column)"
+              @reset="resetColumnWidth(column)"
+            /></span>
           </div>
 
           <div v-if="store.rows.length > 0" class="td-trades__body">
@@ -516,8 +540,8 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-trade__col td-trade__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
-                  <span class="td-trade__col td-trade__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
+                  <span class="td-trade__col td-trade__col--date" :style="cellStyle('date')" :title="tradeCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
+                  <span class="td-trade__col td-trade__col--time" :style="cellStyle('time')" :title="tradeCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
                   <TdAccountCell
                     class="td-trade__col td-trade__col--account"
                     :style="cellStyle('account')"
@@ -525,16 +549,16 @@ watch(filterAccountOptions, options => {
                     :account-id="item.account_id"
                     @open="accountDetail = $event"
                   />
-                  <span class="td-trade__col td-trade__col--account-id" :style="cellStyle('accountId')">{{ item.account_id }}</span>
-                  <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
-                  <span class="td-trade__col td-trade__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
-                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')">{{ tdDirectionText(item.direction) }}</span>
-                  <span class="td-trade__col td-trade__col--effect" :style="cellStyle('effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
-                  <span class="td-trade__col td-trade__col--price" :style="cellStyle('price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
-                  <span class="td-trade__col td-trade__col--volume" :style="cellStyle('volume')">{{ item.volume }}</span>
-                  <span class="td-trade__col td-trade__col--trade-id" :style="cellStyle('tradeId')" :title="item.trade_id">{{ tdTradeIdText(item.trade_id) }}</span>
-                  <span class="td-trade__col td-trade__col--order-id" :style="cellStyle('orderId')">{{ item.order_id }}</span>
-                  <span class="td-trade__col td-trade__col--strategy" :style="cellStyle('strategy')" :title="item.strategy_id">{{ item.strategy_id }}</span>
+                  <span class="td-trade__col td-trade__col--account-id" :style="cellStyle('accountId')" :title="tradeCellTitle(item, 'accountId')">{{ item.account_id }}</span>
+                  <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="instrumentTitle(item)">{{ item.instrument_id }}</span>
+                  <span class="td-trade__col td-trade__col--exchange" :style="cellStyle('exchange')" :title="tradeCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
+                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="tradeCellTitle(item, 'direction')">{{ tdDirectionText(item.direction) }}</span>
+                  <span class="td-trade__col td-trade__col--effect" :style="cellStyle('effect')" :title="tradeCellTitle(item, 'effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
+                  <span class="td-trade__col td-trade__col--price" :style="cellStyle('price')" :title="tradeCellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-trade__col td-trade__col--volume" :style="cellStyle('volume')" :title="tradeCellTitle(item, 'volume')">{{ item.volume }}</span>
+                  <span class="td-trade__col td-trade__col--trade-id" :style="cellStyle('tradeId')" :title="tradeCellTitle(item, 'tradeId')">{{ tdTradeIdText(item.trade_id) }}</span>
+                  <span class="td-trade__col td-trade__col--order-id" :style="cellStyle('orderId')" :title="tradeCellTitle(item, 'orderId')">{{ item.order_id }}</span>
+                  <span class="td-trade__col td-trade__col--strategy" :style="cellStyle('strategy')" :title="tradeCellTitle(item, 'strategy')">{{ item.strategy_id }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -796,7 +820,8 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
-/* 单元格：宽度与 flex order 由列状态对象的行内 style 给出（表头 / 数据行同源），不参与 flex 分配 */
+/* 数据单元格（行首选择列除外）：宽度与 flex order 由列状态对象的行内 style 给出
+   （表头 / 数据行同源），不参与 flex 分配 */
 .td-trade__col {
   flex: 0 0 auto;
   min-width: 0;
@@ -804,31 +829,14 @@ watch(filterAccountOptions, options => {
   text-overflow: ellipsis;
 }
 
-/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+/* 行首选择列：固定 24px 的工具列——不在 COLUMNS 里，不参与列宽测宽 / 拖拽 / 列设置
+   （表头与数据行同一类，保证列对齐） */
 .td-trade__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
-/* 表头单元格：列宽拖拽手柄的定位锚点 */
+/* 表头单元格：共享列宽手柄（ColumnResizeHandle）的定位锚点 */
 .td-trade__col--head {
   position: relative;
   padding-right: var(--spacer-6);
-}
-
-/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线
-   （宽度用 px 是布局尺寸，不属 token 红线覆盖的间距 / 圆角属性） */
-.td-trade__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  border-right: 1px solid transparent;
-}
-
-.td-trade__resizer:hover,
-.td-trade__resizer:focus-visible {
-  border-right-color: var(--border-neutral-l3);
-  background: var(--bg-overlay-l1);
 }
 
 .td-trade__col--time { color: var(--text-secondary); }
