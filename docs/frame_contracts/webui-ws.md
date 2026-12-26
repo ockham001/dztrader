@@ -13,8 +13,8 @@
 ## 1. 连接与鉴权
 
 - 端点：`/ws?token=<jwt>`（也接受 `Authorization: Bearer <jwt>` 头）。
-- 鉴权失败：服务端回 `{"type":"error","payload":{"message":"auth failed"}}` 并关闭连接。**`auth failed` 是认证失效**：客户端应先尝试静默刷新一次（`POST /api/auth/refresh`）再重连，只有刷新失败（刷新令牌过期/吊销/被拒）才清会话并跳登录（契约 rest §1/§4，ADR 0094）；普通连接关闭（网络断开、服务端重启、浏览器休眠/页面隐藏导致的断开）不是认证失效，**永不清会话**。
-- **凭证有效性随口令变化失效**（契约 rest §1「会话吊销」）：除验签 + `exp` 外，JWT 的 `ver` claim 必须等于该用户当前的 `token_version`；不等（改密 / 管理员重置 / 被禁用）或该用户 `must_change_password=1` 时一律按鉴权失败处理（回 `auth failed` 并断开）。角色降权（至少 admin→非 admin）与登出（持有效刷新令牌）也自增 `token_version` 并使该用户既有刷新令牌失效。已建立的连接不逐帧复核，由服务端在吊销时主动 `shutdown`（契约 rest §2.2 的重置/禁用路径）。
+- 鉴权失败：服务端回 `{"type":"error","payload":{"message":"auth failed"}}` 并关闭连接。**`auth failed` 是认证失效**：客户端应先尝试静默刷新一次（`POST /api/auth/refresh`）再重连，只有刷新失败（刷新令牌过期/吊销/被拒）或刷新成功但重试仍 401 才清会话并跳登录（契约 rest §1/§4，ADR 0094）；普通连接关闭（网络断开、服务端重启、浏览器休眠/页面隐藏导致的断开）不是认证失效，**永不清会话**。
+- **凭证有效性随口令变化失效**（契约 rest §1「会话吊销」）：除验签 + `exp` 外，访问令牌（JWT）的 `ver` claim 必须等于该用户当前的 `token_version`；不等（改密 / 管理员重置 / 被禁用）或该用户 `must_change_password=1` 时一律按鉴权失败处理（回 `auth failed` 并断开）。角色降权（至少 admin→非 admin）与登出（持有效刷新令牌）也自增 `token_version` 并使该用户既有刷新令牌失效。已建立的连接不逐帧复核，由服务端在吊销时主动 `shutdown`（契约 rest §2.2 的重置/禁用路径）。
 - 建连成功：服务端立即推送**全量镜像快照** `snapshot`（连接/重连的初始基线），随后定向推送一次交易数据补发 td_recent（§2.5），之后以增量消息更新。
 - 心跳：客户端每 30s 发 `{"type":"ping"}`，服务端回 `{"type":"pong"}`（无载荷）。服务端不因心跳缺失而踢连接。
 - 多客户端：同用户可多连接；领域消息对所有已连接客户端广播；`snapshot`/td_recent/`default_password_warning`/`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`strategy_output`/`strategy_output_unsubscribed`/`strategy_register_result`/`pong` 不广播（按连接定向发送；`strategy_register_result` 发给发起 `POST /api/strategies` 的用户的全部已连接 WS 连接；策略控制台订阅的两个 ack 属 `*_ack`）；`strategy_output` 只发给订阅了该策略的连接，非订阅连接零输出（不使用广播）；`strategy_console_config` 与 `data_changed` 对所有客户端广播。
@@ -339,7 +339,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 ## 6. 重连语义
 
 - 客户端退避重连：指数退避并加随机抖动，3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。每次建连读取最新访问令牌。重连参数为实现细节，非协议。
-- 认证失效与普通关闭：`error` 消息 `auth failed` 视为认证失效，先尝试静默刷新一次（`POST /api/auth/refresh`）再重连；只有刷新失败（刷新令牌过期/吊销/被拒）才清会话并跳登录（契约 rest §1/§4，ADR 0094）。网络断开、服务端重启、浏览器休眠/页面隐藏导致的普通连接关闭**永不清会话**，按上条退避重连。
+- 认证失效与普通关闭：`error` 消息 `auth failed` 视为认证失效，先尝试静默刷新一次（`POST /api/auth/refresh`）再重连；只有刷新失败（刷新令牌过期/吊销/被拒）或刷新成功但重试仍 401 才清会话并跳登录（契约 rest §1/§4，ADR 0094）。网络断开、服务端重启、浏览器休眠/页面隐藏导致的普通连接关闭**永不清会话**，按上条退避重连。
 - 恢复探活：注册 `visibilitychange`（转为 visible）、`focus`、`online` 监听——WS 未处于 OPEN 或距上次 pong 已超时，立即关闭旧连接并重置退避重连；WS 为 OPEN 但心跳陈旧则立即发一次 ping。监听器生命周期跟随 WS 客户端实例，不重复注册。
 - 重连成功（`onopen`）后：重置退避，并按最新访问令牌刷新当前用户（遇 401 走共享刷新重试，契约 rest §1）；服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
 - 连接状态提示沿用现有 AppShell/Topbar 行为；重连/静默刷新期间不强制跳登录页。服务端不因客户端心跳缺失踢线不变（§1）。

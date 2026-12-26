@@ -57,7 +57,7 @@
 git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 ```
 
-命中数当前**恰好等于表 A 的字面站点数**（表 B 的下单拒单站点在实现票 #1171 落地后进入结果，计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——实测最宽模式 `popup[^;]*true` 只覆盖 12/16（4 处位置实参的 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖 5/16。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——目前就是 `notify_order_rejected`：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点按 ADR 0093 一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
+命中数当前**恰好等于表 A 的字面站点数**（表 B 的下单拒单站点在实现票 #1171 落地后进入结果，计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——实测最宽模式 `popup[^;]*true` 只覆盖 12/16（4 处位置实参的 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖 5/16。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 目标口径（实现票 #1171 落地后）即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
 
 ### 表 A：既有字面站点（当前 16 处）
 
