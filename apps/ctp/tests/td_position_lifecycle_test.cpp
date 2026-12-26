@@ -3881,8 +3881,8 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 //
 // #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI；ADR 0093 起下单拒单一律 WARNING +
 // popup=true（消息中心 + 常驻 toast），不按错误码/文本区分；撤单被拒维持 popup=false
-// 只进消息中心。正文以「下单被拒：」/「撤单被拒：」开头，纯 prose，含账户展示名、
-// 可得的合约/订单引用、CTP ErrorID 与 ErrorMsg 原文。
+// 只进消息中心。下单被拒正文以「下单被拒：」开头，纯 prose，含账户展示名、可得的合约与
+// 订单引用、CTP ErrorID 与 ErrorMsg 原文；撤单被拒正文保持「撤单被拒：{OrderRef} 错误码…」。
 //
 // 四路:
 //   1. on_rsp_order_insert        下单被拒（柜台同步拒绝）
@@ -3896,7 +3896,8 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 // - 撤单被拒两路不查表，只看 rsp_info->ErrorID != 0。
 // ============================================================================
 
-/// 一条 CTP 输入委托（`.OrderRef` 与 seed 的 order_ref 一致才走得到通知路径）。
+/// 一条 CTP 输入委托（`.OrderRef` 与 seed 的 order_ref 一致才走委托行/预冻结路径；
+/// 未匹配的 OrderRef 仍会通知，只是不写委托回报）。
 static CThostFtdcInputOrderField rejected_input_order(const std::string& instrument,
                                                       const char* order_ref) {
     CThostFtdcInputOrderField o{};

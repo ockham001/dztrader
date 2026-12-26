@@ -533,6 +533,95 @@ TEST_F(TdOrderReportTest, OrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLoc
     EXPECT_TRUE(order_reports_of(take_frames()).empty());
 }
 
+TEST_F(TdOrderReportTest,
+       ErrRtnOrderRejectUniqueOrderRefFallbackWritesRejectedRowAndReleasesFreeze) {
+    // 补齐 ErrRtn 路径的唯一匹配回落成功分支（与 Rsp 路径对称）：当前会话坐标 miss 后
+    // 跨会话唯一反查命中，照旧写 REJECTED 行、落库、释放预冻结。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 224));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7003);
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "err fallback unique");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：err fallback unique");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 224);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
+        << "a uniquely matched rejection must release the pre-freeze";
+    const Frames frames = take_frames();
+    const auto orders = order_reports_of(frames);
+    ASSERT_EQ(orders.size(), 1u);
+    EXPECT_EQ(orders.front().order_id, 224);
+    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_EQ(pos->frozen_volume, 0);
+}
+
+TEST_F(TdOrderReportTest, RspOrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLocalOrder) {
+    // 补齐 Rsp 路径的多义定位失败分支（与 ErrRtn 路径对称）：跨会话同名 OrderRef 对应两个
+    // 不同 order_id → 只发通知，不写委托回报、不落库、不释放预冻结。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 226));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    CThostFtdcOrderField external =
+        order_report_for_input(sent, THOST_FTDC_OST_NoTradeQueueing, 0, "    900226");
+    external.FrontID = 2;
+    external.SessionID = 2;
+    backend().inject_rtn_order(external);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "premise: the external report must create its own order row";
+    (void)take_frames();
+
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7004);
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kRspOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "rsp ambiguous");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：rsp ambiguous");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=226"), 0)
+        << "an ambiguous OrderRef must not write a local order row";
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
+        << "an ambiguous OrderRef must not release the pre-freeze";
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+}
+
 // ============================================================================
 // 2. 撤单同步拒绝（OnRspOrderAction）
 // ============================================================================
