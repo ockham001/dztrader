@@ -591,8 +591,10 @@ check_ci_gate() {
     #      元断言。注意正例**不能**从被测矩阵派生（否则是同义反复，#596 审查 W3 实测
     #      把矩阵改成 "succes" 后自测仍全绿）。
     #   2) check_ci_gate_wiring.py：三处拷贝（脚本矩阵 / ci.yml 的 needs 与 name /
-    #      ruleset 的 required context）的一致性 + PR 触发无 path filter。这三处物理
-    #      分居三个文件无法互相推导，漂移的后果是全仓停摆级。
+    #      ruleset 的 required context）的一致性 + PR 触发无 path filter + 根目录
+    #      tracked *.md 全被 ci.yml push paths-ignore 与 docs.yml paths 覆盖（#1186）。
+    #      前三处物理分居三个文件无法互相推导，漂移的后果是全仓停摆级；根文档漏进
+    #      清单则让纯文档 main push 触发全量 CI（#1170 PR #1185 后的 main run 实测）。
     #
     # 不跑真实判定：真实判定需要 needs 上下文，本地没有这个输入，编一个假的等于
     # 「测我自己编的输入」。真实判定由 CI 的 ci-gate job 执行。

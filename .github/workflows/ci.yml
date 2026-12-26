@@ -11,6 +11,8 @@ on:
       - "AGENTS.md"
       - "CONTRIBUTING.md"
       - "THIRD_PARTY_NOTICES.md"
+      - "DESIGN.md"
+      - "PRODUCT.md"
   # **pull_request 侧有意不设 paths-ignore**（#596）。
   #
   # 原因：required status check 依赖 workflow **一定产出**该 check。而被 path filter
