@@ -50,6 +50,11 @@
     python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake-target> \\
         [--build-dir <dir>] [--max N] [--baseline]
 
+聚焦改动区域（#1191，两分支通用）：`--lines START-END`（可重复/逗号分隔/单行 `N`）或
+`--changed-from <ref>`（按 `git diff -U0 <ref> -- <源文件>` 推导；与 `--lines` 并集）。
+聚焦时在 baseline 前打印 `focus: <行段> candidates=N will_try=M`；范围内 0 候选给出
+明确提示并 exit 2（不能据此判定判别力）。参数细节见 `--help`。
+
 `--baseline` 先确认基线是绿的：基线不绿时任何「变异存活」都没有意义（本来就红）。
 
 ### C++ 分支怎么做到「不改工作区」
@@ -71,7 +76,7 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
     2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），
-        或 JS 分支 0 个有效变异（无结论）
+        或 JS 分支 0 个有效变异（无结论），或聚焦范围内 0 候选（无结论）
     3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
@@ -87,7 +92,8 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
   错误（把 `<script>` 抽成 `.ts` 再探，或人工探针）。支持 SFC 需要行号映射，另开票。
 - **0 个有效变异不给判别力结论**：所有候选都被语法闸跳过时（`syntax_checked == 0`），
   结果行改为「没有有效变异，本次不能判定测试判别力」，JS 分支以 exit 2 退出——不再打印
-  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）。
+  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）；
+  聚焦范围内 0 候选例外：两分支都在 baseline 前提示无结论并 exit 2。
 - 只做**单点**变异，抓不到「两处同时改才暴露」的缺陷。
 - 算子覆盖面窄：抓不到「实现逻辑与需求反向但测试也反向」这类（#557 的 D2 就是：测试
   断言了文案里的 `0 手`，而 0 本身就是错的——变异救不了错的 oracle）。
@@ -834,6 +840,139 @@ def _span_label(start_line: int, end_line: int) -> str:
     return f"L{start_line}" if start_line == end_line else f"L{start_line}-{end_line}"
 
 
+# --- #1191 聚焦选项（--lines / --changed-from）---
+
+FOCUS_EMPTY_MESSAGE = (
+    "该范围无候选，不能据此判定测试判别力（这不是「全部被杀死」——只是聚焦范围内"
+    "没有可变异点；扩展 --lines 或去掉聚焦选项再跑）。"
+)
+
+
+def focus_empty_error(total_candidates: int) -> str:
+    """聚焦范围内 0 候选时的 stderr 错误文案（两分支共用，防措辞漂移）。"""
+    return (f"error: no candidates in focus range (matched 0 of {total_candidates} "
+            "mutable sites); widen --lines or drop the focus option")
+
+
+def parse_lines_option(specs: list[str] | None) -> list[tuple[int, int]]:
+    """解析可重复的 `--lines` 参数（逗号分隔，支持 `N` 与 `START-END`）。"""
+    if not specs:
+        return []
+    parsed: list[tuple[int, int]] = []
+    for raw in specs:
+        for token in str(raw).split(","):
+            token = token.strip()
+            match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
+            if match:
+                start, end = int(match.group(1)), int(match.group(2))
+            elif re.fullmatch(r"\d+", token):
+                start = end = int(token)
+            else:
+                raise ValueError(
+                    f"invalid --lines value {raw!r}: expected N or START-END "
+                    "(for example 42 or 10-20,30)")
+            if start < 1 or end < start:
+                raise ValueError(
+                    f"invalid --lines value {raw!r}: must satisfy 1 <= START <= END")
+            parsed.append((start, end))
+    return merge_ranges(parsed)
+
+
+def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """排序并合并重叠/相邻行段（相邻 = 后段起点 <= 前段终点 + 1）。"""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def changed_line_ranges(diff_text: str) -> list[tuple[int, int]]:
+    """从 `git diff -U0` 的 hunk 头取新文件（+）行段；删除 hunk（count 0）忽略。"""
+    ranges: list[tuple[int, int]] = []
+    for match in _HUNK_HEADER.finditer(diff_text):
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        if count <= 0:
+            continue
+        ranges.append((start, start + count - 1))
+    return merge_ranges(ranges)
+
+
+def focus_candidates(mutations: list, focus_ranges: list[tuple[int, int]] | None,
+                     span_of) -> list:
+    """按行段与候选跨度相交过滤（保持原顺序；None = 未聚焦，全部保留）。"""
+    if focus_ranges is None:
+        return list(mutations)
+    focused = []
+    for mutation in mutations:
+        start, end = span_of(mutation)
+        if any(r_start <= end and start <= r_end for r_start, r_end in focus_ranges):
+            focused.append(mutation)
+    return focused
+
+
+def _focus_range_label(focus_ranges: list[tuple[int, int]]) -> str:
+    if not focus_ranges:
+        return "none"
+    return ",".join(_span_label(start, end) for start, end in focus_ranges)
+
+
+def candidate_plan_lines(*, total_candidates: int,
+                         focus_ranges: list[tuple[int, int]] | None,
+                         focused_count: int, will_try: int,
+                         focus_note: str | None = None) -> list[str]:
+    """候选计划行：未聚焦保持历史输出；聚焦时追加 `focus:` 行。"""
+    if focus_ranges is None:
+        return [f"  candidates: {total_candidates}；will try: {will_try}"]
+    lines = [
+        f"  candidates: {total_candidates}（全文件）；will try: {will_try}（聚焦后）",
+        f"  focus: {_focus_range_label(focus_ranges)} candidates={focused_count} "
+        f"will_try={will_try}",
+    ]
+    if focus_note:
+        lines[-1] += f" ({focus_note})"
+    return lines
+
+
+def changed_ranges_from_git(ref: str, src: Path) -> list[tuple[int, int]]:
+    """`git diff -U0 <ref> -- <source>` 取新文件行段；无法解析 ref 时抛 ValueError。"""
+    try:
+        repo_path = src.resolve().relative_to(REPO_ROOT)
+    except (OSError, ValueError):
+        repo_path = src
+    result = subprocess.run(
+        ["git", "diff", "--no-ext-diff", "--no-color", "-U0", ref, "--", str(repo_path)],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        detail_lines = result.stderr.strip().splitlines()
+        detail = detail_lines[-1] if detail_lines else ""
+        suffix = f": {detail}" if detail else f" (git diff exited {result.returncode})"
+        raise ValueError(f"cannot resolve --changed-from {ref}{suffix}")
+    return changed_line_ranges(result.stdout)
+
+
+def resolve_focus(lines_option: list[str] | None, changed_from: str | None,
+                  src: Path) -> tuple[list[tuple[int, int]] | None, str | None]:
+    """合并 `--lines` 与 `--changed-from`；两者都未给时返回 `(None, None)`。"""
+    if not lines_option and not changed_from:
+        return None, None
+    ranges: list[tuple[int, int]] = []
+    note: str | None = None
+    if lines_option:
+        ranges.extend(parse_lines_option(lines_option))
+    if changed_from:
+        ranges.extend(changed_ranges_from_git(changed_from, src))
+        note = f"--changed-from {changed_from}"
+    return merge_ranges(ranges), note
+
+
 def report_results(*, survived: list[tuple[str, str, str, str]], killed: int,
                    skipped_note: str | None = None,
                    pre_result_note: str | None = None,
@@ -1275,6 +1414,28 @@ def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
         print("usage: --lang cpp --target <target> [--build-dir <dir>] [--filter <regex>]",
               file=sys.stderr)
         return 2
+    focus_ranges = getattr(args, "focus_ranges", None)
+    focus_note = getattr(args, "focus_note", None)
+    focused: list[RangeMutation] | None = None
+    if focus_ranges is not None:
+        # 聚焦 0 候选必须在 build / _ensure_built 之前收口（#1191）。
+        early_text = src.read_text(encoding="utf-8")
+        early_mutations = find_cpp_mutations(early_text)
+        if not early_mutations:
+            print("error: no mutable sites found (unexpected for a logic module)",
+                  file=sys.stderr)
+            return 2
+        focused = focus_candidates(
+            early_mutations, focus_ranges, lambda m: (m.start_line, m.end_line))
+        if not focused:
+            print(f"mutation probe (cpp): {src.relative_to(REPO_ROOT)}")
+            for line in candidate_plan_lines(
+                    total_candidates=len(early_mutations), focus_ranges=focus_ranges,
+                    focused_count=0, will_try=0, focus_note=focus_note):
+                print(line)
+            print(FOCUS_EMPTY_MESSAGE)
+            print(focus_empty_error(len(early_mutations)), file=sys.stderr)
+            return 2
     build_dir = find_build_dir(args.build_dir)
     if build_dir is None:
         print(f"error: build dir not found (looked for build/{_BUILD_DIR_GLOB} with "
@@ -1311,9 +1472,16 @@ def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
     if not mutations:
         print("error: no mutable sites found (unexpected for a logic module)", file=sys.stderr)
         return 2
+    if focused is None:
+        focused = focus_candidates(
+            mutations, focus_ranges, lambda m: (m.start_line, m.end_line))
+    will_try = min(len(focused), args.max)
 
     print(f"mutation probe (cpp): {src.relative_to(REPO_ROOT)}")
-    print(f"  candidates: {len(mutations)}；will try: {min(len(mutations), args.max)}")
+    for line in candidate_plan_lines(
+            total_candidates=len(mutations), focus_ranges=focus_ranges,
+            focused_count=len(focused), will_try=will_try, focus_note=focus_note):
+        print(line)
     print(f"  target: {args.target}  build-dir: {build_dir.relative_to(REPO_ROOT)}")
     print(f"  work dir: {workdir.relative_to(REPO_ROOT)}  (工作区不会被修改)")
 
@@ -1333,7 +1501,7 @@ def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
     killed: list[tuple[RangeMutation, list[str]]] = []
     compile_skipped = 0
     timed_out_count = 0
-    tried = mutations[: args.max]
+    tried = focused[: args.max]
 
     for i, mut in enumerate(tried, start=1):
         mutated_text = apply_cpp_mutation(original_text, mut)
@@ -1409,7 +1577,9 @@ def main() -> int:
         epilog="JS/TS 用法: mutation_probe.py <源文件(.ts/.js/.tsx)> --test <测试文件> "
                "[--baseline]（SFC 不支持，直接 exit 2）\n"
                "C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
-               "[--build-dir build/linux/x86_64/Release]",
+               "[--build-dir build/linux/x86_64/Release]\n"
+               "聚焦改动区域（两分支通用）: --lines START-END 或 --changed-from <ref> "
+               "只尝试与改动行段相交的候选；范围内 0 候选 exit 2",
     )
     ap.add_argument("source", help="要变异的源文件（相对仓库根或绝对路径）")
     ap.add_argument("--lang", choices=("js", "cpp"), default="js",
@@ -1423,6 +1593,11 @@ def main() -> int:
     ap.add_argument("--per-test-timeout", type=int, default=180, help="单次测试超时秒数")
     ap.add_argument("--baseline", action="store_true",
                     help="先确认基线绿（强烈建议开：基线红时结论无意义）")
+    ap.add_argument("--lines", action="append", metavar="SPEC",
+                    help="只探测指定行段的候选（可重复；逗号分隔；支持 N 与 START-END，"
+                         "如 766-781 或 766-781,800）")
+    ap.add_argument("--changed-from", metavar="REF",
+                    help="只探测 git diff <REF> 改动的行（与 --lines 同时给时取并集）")
     args = ap.parse_args()
 
     src = Path(args.source)
@@ -1431,6 +1606,14 @@ def main() -> int:
     if not src.is_file():
         print(f"error: source not found: {src}", file=sys.stderr)
         return 2
+
+    try:
+        focus_ranges, focus_note = resolve_focus(args.lines, args.changed_from, src)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    args.focus_ranges = focus_ranges
+    args.focus_note = focus_note
 
     if args.lang == "cpp":
         if sys.platform != "linux":
@@ -1517,10 +1700,23 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
     if not mutations:
         print("error: no mutable sites found (unexpected for a logic module)", file=sys.stderr)
         return 2
+    focus_ranges = getattr(args, "focus_ranges", None)
+    focus_note = getattr(args, "focus_note", None)
+    focused = focus_candidates(
+        mutations, focus_ranges, lambda m: (m.lineno, m.lineno))
+    will_try = min(len(focused), args.max)
 
     print(f"mutation probe: {src.relative_to(REPO_ROOT)}")
-    print(f"  candidates: {len(mutations)}；will try: {min(len(mutations), args.max)}")
+    for line in candidate_plan_lines(
+            total_candidates=len(mutations), focus_ranges=focus_ranges,
+            focused_count=len(focused), will_try=will_try, focus_note=focus_note):
+        print(line)
     print(f"  test: apps/webui/frontend/{args.test}")
+    if focus_ranges is not None and not focused:
+        print(FOCUS_EMPTY_MESSAGE)
+        print(focus_empty_error(len(mutations)), file=sys.stderr)
+        _RESTORE.pop(str(src), None)
+        return 2
 
     if args.baseline:
         print("  baseline: running on unmodified source ...", end=" ", flush=True)
@@ -1532,7 +1728,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
 
     survived: list[Mutation] = []
     killed = 0
-    tried = mutations[: args.max]
+    tried = focused[: args.max]
 
     syntax_checked = 0
     syntax_skipped = 0

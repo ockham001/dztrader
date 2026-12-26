@@ -77,6 +77,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **测试有没有判别力 → 跑一次变异探针**（本票新增 / 改动的**纯函数或判据常量**才需要，纯文档/配置改动直接跳过并写一句「不适用」）。「全绿」不等于测试能抓到错——#557 首版 2404 例全绿 + 三槽门禁全绿，6 轮审查仍挖出 8 个真缺陷，第 5 轮原话：*"Gates green — both defects are behavioral, not caught by the suite."* 用法：
 - JS / TS 侧：`python3 scripts/mutation_probe.py <源文件> --test <测试文件> --baseline`（只支持纯 `.ts` / `.js` / `.tsx` 模块，`.vue` / `.svelte` SFC 不支持——直接 exit 2，跳过并在报告说明）
 - C++ 侧：`python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake 测试 target> --baseline`
+- **聚焦改动区域**（#1191）：改动只在文件后半段时不要靠放大 `--max` 硬扛——用 `--lines START-END` 或 `--changed-from <ref>` 只尝试与改动行段相交的候选（C++ 与 JS/TS 通用；输出在 baseline 前报告 `focus: <行段> candidates=N will_try=M`，范围内 0 候选会明确提示不能据此判定判别力；参数细节以 `--help` 为准）。
 - 判读口径、`--filter`、输出怎么读见 review-checklist 文档 §2.2（`python3 scripts/contract_slice.py docs/agents/review-checklist.md §2.2`）。
 - **它是探针不是门禁**：不设存活性阈值、不进 CI / preflight（原因见 [build-appendix](build-appendix.md)：存活变异里等价变异与真缺陷混在一起，判读靠人）。两条分支的工作区行为**不一样，别一律写「不碰工作区」**：
   - **C++ 侧完全不碰工作区**：变异只落在 `.cache/mutation/<hash>/` 的副本上，跑完由脚本自己断言 `git status --porcelain` 为空。可以放心跑。

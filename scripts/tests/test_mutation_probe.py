@@ -1115,5 +1115,317 @@ class JsZeroEffectiveMutants(unittest.TestCase):
         self.assertEqual(after, self.SOURCE, "还原守卫必须把源文件写回原文")
 
 
+class FocusOptionParsing(unittest.TestCase):
+    """#1191：`--lines` 与 `--changed-from` 的聚焦行段解析。"""
+
+    def test_single_range_and_single_line(self):
+        self.assertEqual(mutation_probe.parse_lines_option(["766-781"]), [(766, 781)])
+        self.assertEqual(mutation_probe.parse_lines_option(["42"]), [(42, 42)])
+
+    def test_comma_separated_and_repeated_values_are_unioned(self):
+        self.assertEqual(
+            mutation_probe.parse_lines_option(["10-20,30", " 18-25 ", "40 - 42"]),
+            [(10, 25), (30, 30), (40, 42)],
+        )
+
+    def test_overlapping_and_adjacent_ranges_are_merged(self):
+        self.assertEqual(mutation_probe.merge_ranges([(10, 20), (18, 25), (26, 30)]),
+                         [(10, 30)])
+
+    def test_invalid_specs_are_rejected(self):
+        for spec in ("abc", "10-", "-10", "10-5", "0-3", "10-20,", "1-2-3"):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                mutation_probe.parse_lines_option([spec])
+
+    def test_empty_option_returns_empty_list(self):
+        self.assertEqual(mutation_probe.parse_lines_option(None), [])
+        self.assertEqual(mutation_probe.parse_lines_option([]), [])
+
+
+class ChangedFromDiffParsing(unittest.TestCase):
+    """#1191：`--changed-from` 只从 `git diff -U0` 的 hunk 头取新文件行段。"""
+
+    DIFF = (
+        "diff --git a/x.cpp b/x.cpp\n"
+        "--- a/x.cpp\n"
+        "+++ b/x.cpp\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+added one\n"
+        "+added two\n"
+        "+added three\n"
+        "@@ -10,2 +10,3 @@\n"
+        " context\n"
+        "+added four\n"
+        "@@ -20 +21 @@\n"
+        "-old\n"
+        "+new\n"
+        "@@ -30,3 +30,0 @@\n"
+        "-removed\n"
+        "@@ -40,2 +41 @@\n"
+        " context\n"
+    )
+
+    def test_extracts_new_file_ranges_and_ignores_deletions(self):
+        self.assertEqual(
+            mutation_probe.changed_line_ranges(self.DIFF),
+            [(1, 3), (10, 12), (21, 21), (41, 41)],
+        )
+
+    def test_empty_diff_yields_no_ranges(self):
+        self.assertEqual(mutation_probe.changed_line_ranges(""), [])
+        self.assertEqual(
+            mutation_probe.changed_line_ranges("diff --git a/x b/x\n--- a/x\n+++ b/x\n"),
+            [],
+        )
+
+    def test_adjacent_hunks_are_merged(self):
+        diff = "@@ -9,3 +9,4 @@\n@@ -12,0 +13,2 @@\n"
+        self.assertEqual(mutation_probe.changed_line_ranges(diff), [(9, 14)])
+
+
+class FocusCandidateFiltering(unittest.TestCase):
+    """#1191：C++ 与 JS/TS 共用按行段相交过滤，且保持原有优先级顺序。"""
+
+    JS_SOURCE = (
+        "export function f(x: number): boolean {\n"
+        "  if (x > 1) {\n"
+        "    return true\n"
+        "  }\n"
+        "  return x === 2\n"
+        "}\n"
+    )
+    CPP_SOURCE = (
+        "bool f(int x) {\n"
+        "  if (x > 1) {\n"
+        "    return true;\n"
+        "  }\n"
+        "  return x != 0;\n"
+        "}\n"
+    )
+
+    def test_js_candidates_are_filtered_by_line(self):
+        mutations = mutation_probe.find_mutations(self.JS_SOURCE)
+        focused = mutation_probe.focus_candidates(
+            mutations, [(2, 2)], lambda m: (m.lineno, m.lineno))
+        self.assertEqual([(m.lineno, m.kind) for m in focused], [(2, "cmp >->>=")])
+
+    def test_cpp_candidates_keep_prioritized_order_within_focus(self):
+        mutations = mutation_probe.find_cpp_mutations(self.CPP_SOURCE)
+        focused = mutation_probe.focus_candidates(
+            mutations, [(2, 3)], lambda m: (m.start_line, m.end_line))
+        self.assertEqual([(m.start_line, m.kind) for m in focused],
+                         [(2, "cmp >->>="), (3, "bool-flip")])
+
+    def test_multi_line_candidate_intersects_when_any_line_overlaps(self):
+        block = mutation_probe.RangeMutation(10, 12, "orig", "mut", "delete-block")
+        span = lambda m: (m.start_line, m.end_line)  # noqa: E731
+        self.assertEqual(mutation_probe.focus_candidates([block], [(12, 12)], span), [block])
+        self.assertEqual(mutation_probe.focus_candidates([block], [(13, 20)], span), [])
+
+    def test_no_focus_option_returns_all_candidates_in_order(self):
+        mutations = mutation_probe.find_cpp_mutations(self.CPP_SOURCE)
+        self.assertEqual(
+            mutation_probe.focus_candidates(mutations, None,
+                                            lambda m: (m.start_line, m.end_line)),
+            mutations,
+        )
+
+    def test_default_candidate_plan_line_is_legacy_format(self):
+        self.assertEqual(
+            mutation_probe.candidate_plan_lines(
+                total_candidates=252, focus_ranges=None, focused_count=252, will_try=15),
+            ["  candidates: 252；will try: 15"],
+        )
+
+    def test_focused_candidate_plan_reports_range_and_counts(self):
+        self.assertEqual(
+            mutation_probe.candidate_plan_lines(
+                total_candidates=252, focus_ranges=[(766, 781)],
+                focused_count=2, will_try=2),
+            [
+                "  candidates: 252（全文件）；will try: 2（聚焦后）",
+                "  focus: L766-781 candidates=2 will_try=2",
+            ],
+        )
+
+    def test_focus_note_names_changed_from_ref(self):
+        lines = mutation_probe.candidate_plan_lines(
+            total_candidates=252, focus_ranges=[(766, 781), (800, 800)],
+            focused_count=3, will_try=3, focus_note="--changed-from main")
+        self.assertIn("  focus: L766-781,L800 candidates=3 will_try=3 (--changed-from main)",
+                      lines)
+
+    def test_focus_empty_message_matches_required_wording(self):
+        self.assertIn("该范围无候选，不能据此判定测试判别力", mutation_probe.FOCUS_EMPTY_MESSAGE)
+        self.assertIn("不是「全部被杀死」", mutation_probe.FOCUS_EMPTY_MESSAGE)
+
+
+class ResolveFocusOptions(unittest.TestCase):
+    """#1191：`--lines` 与 `--changed-from` 同时给出时取并集，未给时返回 None。"""
+
+    def test_no_options_returns_none(self):
+        self.assertEqual(
+            mutation_probe.resolve_focus(None, None, REPO_ROOT / "x.ts"), (None, None))
+
+    def test_lines_and_changed_from_are_unioned(self):
+        original = mutation_probe.changed_ranges_from_git
+        mutation_probe.changed_ranges_from_git = lambda ref, src: [(30, 40)]
+        try:
+            ranges, note = mutation_probe.resolve_focus(
+                ["10-20", "18-25"], "HEAD~1", REPO_ROOT / "scripts" / "mutation_probe.py")
+        finally:
+            mutation_probe.changed_ranges_from_git = original
+        self.assertEqual(ranges, [(10, 25), (30, 40)])
+        self.assertEqual(note, "--changed-from HEAD~1")
+
+
+class JsFocusProbeOutput(unittest.TestCase):
+    """#1191：JS 分支聚焦输出、0 候选提示与默认输出不变（不跑 vitest）。"""
+
+    SOURCE = (
+        "export function f(x: number): boolean {\n"
+        "  if (x > 1) {\n"
+        "    return true\n"
+        "  }\n"
+        "  return x === 2\n"
+        "}\n"
+    )
+
+    def _run_probe(self, *, focus_ranges, baseline: bool = False):
+        cache_root = REPO_ROOT / ".cache"
+        cache_root.mkdir(exist_ok=True)
+        calls: list[tuple[str, int]] = []
+        with tempfile.TemporaryDirectory(dir=cache_root) as d:
+            root = Path(d)
+            (root / "node_modules").mkdir()
+            src = root / "logic.ts"
+            src.write_text(self.SOURCE, encoding="utf-8")
+            args = argparse.Namespace(
+                test="dummy.spec.ts", max=15, baseline=baseline, per_test_timeout=1,
+                focus_ranges=focus_ranges, focus_note=None,
+            )
+            old_fe = mutation_probe.FE_DIR
+            old_valid = mutation_probe._is_syntactically_valid
+            old_suite = mutation_probe.run_suite
+            mutation_probe.FE_DIR = root
+            mutation_probe._is_syntactically_valid = lambda _source: True
+
+            def fake_suite(test_file: str, timeout: int) -> bool:
+                calls.append((test_file, timeout))
+                return True
+
+            mutation_probe.run_suite = fake_suite
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = mutation_probe.run_js_probe(args, src)
+            finally:
+                mutation_probe.FE_DIR = old_fe
+                mutation_probe._is_syntactically_valid = old_valid
+                mutation_probe.run_suite = old_suite
+            return code, out.getvalue(), err.getvalue(), src.read_text(encoding="utf-8"), calls
+
+    def test_default_output_and_ordering_unchanged_without_focus(self):
+        code, out, err, after, calls = self._run_probe(focus_ranges=None)
+        self.assertEqual(code, 0, err)
+        self.assertIn("  candidates: 5；will try: 5", out)
+        self.assertNotIn("focus:", out)
+        self.assertIn("  [1/5] L2 cmp >->>=", out)
+        self.assertIn("  [2/5] L3 bool-flip", out)
+        self.assertIn("  [3/5] L3 return-shortcircuit", out)
+        self.assertIn("  [4/5] L5 cmp ===->!==", out)
+        self.assertIn("  [5/5] L5 return-shortcircuit", out)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(after, self.SOURCE)
+
+    def test_focused_run_reports_range_and_tries_only_in_range_candidate(self):
+        code, out, err, after, calls = self._run_probe(focus_ranges=[(2, 2)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("  candidates: 5（全文件）；will try: 1（聚焦后）", out)
+        self.assertIn("  focus: L2 candidates=1 will_try=1", out)
+        self.assertIn("  [1/1] L2 cmp >->>=", out)
+        self.assertNotIn("  [1/5]", out)
+        self.assertNotIn("L3 ", out)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(after, self.SOURCE)
+
+    def test_zero_candidates_in_focus_warns_before_baseline_and_exits_2(self):
+        code, out, err, after, calls = self._run_probe(focus_ranges=[(7, 9)], baseline=True)
+        self.assertEqual(code, 2)
+        self.assertIn("  focus: L7-9 candidates=0 will_try=0", out)
+        self.assertIn("该范围无候选，不能据此判定测试判别力", out)
+        self.assertNotIn("全部变异被杀死", out)
+        self.assertNotIn("没有有效变异", out)
+        self.assertEqual(calls, [], "0 候选时不应跑 baseline / vitest")
+        self.assertEqual(after, self.SOURCE)
+        self.assertIn("no candidates", err)
+
+
+class FocusCliValidation(unittest.TestCase):
+    """#1191：聚焦选项的参数错误先于环境检查报出，help 列出两个选项。"""
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"), *argv],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+
+    def test_help_lists_focus_options(self):
+        result = self._run(["--help"])
+        self.assertEqual(result.returncode, 0)
+        for flag in ("--lines", "--changed-from"):
+            self.assertIn(flag, result.stdout)
+
+    def test_invalid_lines_exits_2_before_environment_checks(self):
+        result = self._run([
+            "apps/webui/frontend/src/composables/orderReprice.ts",
+            "--test", "dummy.spec.ts", "--lines", "17-12",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--lines", result.stderr)
+        self.assertNotIn("node_modules", result.stderr)
+
+    def test_unresolvable_changed_from_ref_exits_2(self):
+        result = self._run([
+            "apps/webui/frontend/src/composables/orderReprice.ts",
+            "--test", "dummy.spec.ts", "--changed-from", "refs/does-not-exist-1191",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot resolve --changed-from", result.stderr)
+        self.assertNotIn("node_modules", result.stderr)
+
+
+@unittest.skipUnless(sys.platform == "linux", "C++ 分支 Linux-only")
+class CppFocusZeroCandidates(unittest.TestCase):
+    """#1191：C++ 分支聚焦范围内 0 候选时给出同一提示，不跑 build / 不出「全部被杀死」。"""
+
+    def test_zero_candidates_in_focus_exits_2_with_hint(self):
+        cache_root = REPO_ROOT / ".cache"
+        cache_root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_root) as d:
+            src = Path(d) / "focus_zero.cpp"
+            src.write_text(
+                "bool f(int x) {\n"
+                "  if (x > 1) {\n"
+                "    return true;\n"
+                "  }\n"
+                "  return x != 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"),
+                 str(src), "--lang", "cpp", "--target", "dummy_focus_target",
+                 "--lines", "500-510"],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("focus: L500-510 candidates=0 will_try=0", result.stdout)
+        self.assertIn("该范围无候选，不能据此判定测试判别力", result.stdout)
+        self.assertNotIn("全部变异被杀死", result.stdout)
+        self.assertNotIn("没有有效变异", result.stdout)
+        self.assertNotIn("build:", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
