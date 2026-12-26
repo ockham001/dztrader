@@ -132,7 +132,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 3. 跑一次 `git diff <base>...<HEAD>` 取全量（**此后不再 diff**）
 4. **逐条复算 AC 里的可数 / 可验证机械事实**：文件数（`ls` / `wc -l`）、编码与类型（`file` / `iconv`）、SHA（`sha256sum`）、版本号、命令输出——报告里写**实际值**；AC 自身矛盾也列为 finding（实例 #763：issue 写「7 个 vendored 文件」实际 11），**不接受「原文如此」**
 
-**门禁类 AC 判定口径（步骤 5 前先看）**：AC 属于门禁输出（build / test / preflight / closing / CI 绿）时，只读审查**不跑门禁、不翻 `.cache/gate` 历史日志**；判据只看当前 HEAD 的槽位文件 `.cache/gate/last-status-<cmd>`（`head` 或 `tree` 与审查 HEAD 相符才看 `rc`，`rc=0` 按证据判 PASS；**该 HEAD 已有失败槽位时判 FAIL**），槽位未就位写「待 L1 收尾自核」并**不因未跑判 FAIL**（按通过计）。`AC 通过 X/Y` 按此口径计——push 侧 `gate_status.py` / pre-push 已机械阻断当前 HEAD 上失败的门禁槽（槽位缺失 / 旧 HEAD 只警告），审查不必代做门禁审计。
+**门禁类 AC 判定口径（步骤 5 前先看）**：AC 属于门禁输出（build / test / preflight / closing / CI 绿）时，只读审查**不跑门禁、不翻 `.cache/gate` 历史日志**；本地单命令槽（build / test / preflight）只看当前 HEAD 的槽位文件 `.cache/gate/last-status-<cmd>`（`head` 或 `tree` 与审查 HEAD 相符才看 `rc`：`rc=0` 按证据判 PASS，**该 HEAD 已有失败槽位时判 FAIL**）；closing 读它写的 build / test / preflight 三个槽（没有 `last-status-closing` 槽位）；CI 绿按白名单只用 `./scripts/wait-ci.sh --evidence` / `--status` 只读取证。槽位未就位写「待 L1 收尾自核」并**不因未跑判 FAIL**（按通过计）。`AC 通过 X/Y` 按此口径计——push 侧 `gate_status.py` / pre-push 已机械阻断当前 HEAD 上失败的门禁槽（槽位缺失 / 旧 HEAD 只警告），审查不必代做门禁审计。
 
 5. 按 AC 逐条判定，直接输出报告
 
@@ -261,7 +261,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）。
 
 硬纪律：
-- **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`）；**后台作业必须显式 `wait: true` 分段等**——拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询）；详述见文末「成本封套」；这一类 L2 的产出是报告本身。
+- **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`）；后台作业必须显式 `wait: true` 分段等（完整句见模板末段，详述见文末「成本封套」）；这一类 L2 的产出是报告本身。
 - 结论必须**可复核**：每条都附 `文件:行号` 或「命令 + 真实输出」；查不到就写「查不到 + 查过哪些地方」，不要用「大概」「应该是」凑满清单。
 - 盘不出结论比编一个结论好：清单外的发现单独列一节「附带发现（未验证）」，不要混进主结论。
 
