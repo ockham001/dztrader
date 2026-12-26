@@ -242,6 +242,21 @@ void FakeCtpBackend::inject_rsp_qry_transfer_serial(
     inject_callback(std::move(callback), delay);
 }
 
+void FakeCtpBackend::inject_rsp_qry_investor_position_detail(
+    int request_id,
+    std::optional<CThostFtdcInvestorPositionDetailField> field,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    bool is_last,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRspQryInvestorPositionDetail;
+    callback.request_id = request_id;
+    callback.is_last = is_last;
+    callback.investor_position_detail = std::move(field);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::inject_rsp_query_bank_account_money_by_future(
     int request_id,
     std::optional<CThostFtdcReqQueryAccountField> req_query_account,
@@ -421,6 +436,10 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &position_query_return_codes;
             scalar = &position_query_return_code;
             break;
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            queue = &position_detail_query_return_codes;
+            scalar = &position_detail_query_return_code;
+            break;
         case FakeRequestKind::kQryTradingAccount:
             queue = &trading_account_query_return_codes;
             scalar = &trading_account_query_return_code;
@@ -549,6 +568,7 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                 case FakeRequestKind::kSettlementConfirm:
                 case FakeRequestKind::kQryInstrument:
                 case FakeRequestKind::kQryInvestorPosition:
+                case FakeRequestKind::kQryInvestorPositionDetail:
                 case FakeRequestKind::kQryTradingAccount:
                 case FakeRequestKind::kQryTransferSerial:
                 case FakeRequestKind::kQrySettlementInfo:
@@ -701,6 +721,8 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
                 field.TodayPosition = seed.today_position;
                 field.YdPosition = seed.yd_position;
                 field.PositionCost = seed.position_cost;
+                field.OpenCost = seed.open_cost;
+                field.PreSettlementPrice = seed.pre_settlement_price;
                 field.LongFrozen = seed.long_frozen;
                 field.ShortFrozen = seed.short_frozen;
                 FakeCallback callback;
@@ -709,6 +731,42 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
                 callback.is_last = (i + 1 == positions.size());
                 callback.rsp_info = ok_info();
                 callback.investor_position = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
+        case FakeRequestKind::kQryInvestorPositionDetail: {
+            // ADR 0092 Amend：空明细种子 = 单个无数据行 + is_last=true 成功回调；
+            // 非空 = 每行一片，末片 is_last=true。
+            if (position_details.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInvestorPositionDetail;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            for (std::size_t i = 0; i < position_details.size(); ++i) {
+                const FakePositionDetailSeed& seed = position_details[i];
+                CThostFtdcInvestorPositionDetailField field{};
+                copy_text(field.InstrumentID, seed.instrument_id);
+                copy_text(field.ExchangeID, seed.exchange_id);
+                field.Direction = seed.direction;
+                copy_text(field.OpenDate, seed.open_date);
+                copy_text(field.TradeID, seed.trade_id);
+                copy_text(field.TradingDay,
+                          seed.trading_day.empty() ? login_trading_day : seed.trading_day);
+                field.Volume = seed.volume;
+                field.OpenPrice = seed.open_price;
+                field.HedgeFlag = seed.hedge_flag;
+                field.TradeType = seed.trade_type;
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInvestorPositionDetail;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == position_details.size());
+                callback.rsp_info = ok_info();
+                callback.investor_position_detail = field;
                 callbacks.push_back(std::move(callback));
             }
             return callbacks;
@@ -908,6 +966,9 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
         case FakeRequestKind::kQryInvestorPosition:
             callback.kind = FakeCallbackKind::kRspQryInvestorPosition;
             break;
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            callback.kind = FakeCallbackKind::kRspQryInvestorPositionDetail;
+            break;
         case FakeRequestKind::kQryTradingAccount:
             callback.kind = FakeCallbackKind::kRspQryTradingAccount;
             break;
@@ -989,6 +1050,7 @@ void FakeCtpBackend::reset_payload_defaults() {
     trading_accounts = defaults.trading_accounts;
     settlement_fragments = defaults.settlement_fragments;
     transfer_serials = defaults.transfer_serials;
+    position_details = defaults.position_details;
 }
 
 void FakeCtpBackend::reset() {
@@ -997,6 +1059,7 @@ void FakeCtpBackend::reset() {
     order_insert_requests.clear();
     instrument_query_requests.clear();
     position_query_requests.clear();
+    position_detail_query_requests.clear();
     authenticate_requests.clear();
     user_login_requests.clear();
     settlement_confirm_requests.clear();
@@ -1017,6 +1080,8 @@ void FakeCtpBackend::reset() {
     instrument_query_return_codes.clear();
     position_query_return_code = 0;
     position_query_return_codes.clear();
+    position_detail_query_return_code = 0;
+    position_detail_query_return_codes.clear();
     authenticate_return_code = 0;
     authenticate_return_codes.clear();
     login_return_code = 0;

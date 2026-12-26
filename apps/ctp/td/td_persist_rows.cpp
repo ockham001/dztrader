@@ -173,6 +173,7 @@ void bind_position(SQLite::Statement& stmt,
     stmt.bind(":today_volume", r.today_volume);
     stmt.bind(":yd_volume", r.yd_volume);
     stmt.bind(":price", r.price);
+    stmt.bind(":open_price", r.open_price);
     stmt.bind(":seq", static_cast<int64_t>(r.seq));
     stmt.bind(":gateway", std::string(gateway));
     stmt.bind(":ext", std::string("{}"));  // ext: 暂无柜台扩展字段

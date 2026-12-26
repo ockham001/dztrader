@@ -261,6 +261,7 @@ nlohmann::json td_position_row_json(const TdPositionRecord& row, int price_decim
         {"today_volume", row.today_volume},
         {"yd_volume", row.yd_volume},
         {"price", row.price},
+        {"open_price", row.open_price},
         {"price_decimals", price_decimals},
         {"seq", row.seq},
     };

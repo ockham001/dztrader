@@ -9,8 +9,8 @@ namespace dztrader::ctp {
 namespace {
 
 bool same_side(const PositionSide& a, const PositionSide& b) noexcept {
-    return a.today == b.today && a.yd == b.yd && a.price == b.price && a.frozen_td == b.frozen_td &&
-           a.frozen_yd == b.frozen_yd;
+    return a.today == b.today && a.yd == b.yd && a.price == b.price &&
+           a.open_price == b.open_price && a.frozen_td == b.frozen_td && a.frozen_yd == b.frozen_yd;
 }
 
 /// 该开平标志是否「平仓」(会冻结/释放对侧持仓).
@@ -25,15 +25,66 @@ bool is_close_effect(DzPositionEffect effect) noexcept {
            effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY;
 }
 
-void add_open(PositionSide& s, const DzTradeReport& t) {
-    int64_t old = s.volume();
-    if (old <= 0 || s.price <= 0.0) {
-        s.price = t.price;
-    } else {
-        s.price = (s.price * static_cast<double>(old) + t.price * static_cast<double>(t.volume)) /
-                  static_cast<double>(old + t.volume);
+/// 按剩余成本批次重算两套均价（量价加权；无剩余批次时两价清零）.
+void rebuild_prices(PositionSide& s, const PositionSideLots& lots) {
+    int64_t total = 0;
+    double position_cost = 0.0;
+    double open_cost = 0.0;
+    const auto accumulate = [&](const std::deque<PositionOpenLot>& queue) {
+        for (const auto& lot : queue) {
+            total += lot.volume;
+            position_cost += lot.position_price * static_cast<double>(lot.volume);
+            open_cost += lot.open_price * static_cast<double>(lot.volume);
+        }
+    };
+    accumulate(lots.yd);
+    accumulate(lots.today);
+    if (total <= 0) {
+        s.price = 0.0;
+        s.open_price = 0.0;
+        return;
     }
+    s.price = position_cost / static_cast<double>(total);
+    s.open_price = open_cost / static_cast<double>(total);
+}
+
+/// 从桶头按先开先平扣减成本批次（量不足时扣到队列空为止）.
+void consume_lots(std::deque<PositionOpenLot>& lots, int64_t volume) {
+    while (volume > 0 && !lots.empty()) {
+        PositionOpenLot& front = lots.front();
+        if (front.volume <= volume) {
+            volume -= front.volume;
+            lots.pop_front();
+        } else {
+            front.volume -= volume;
+            volume = 0;
+        }
+    }
+}
+
+/// 快照成本为 0（柜台未给/缺合约乘数）时，新开仓不能把它当作真实成本加权；
+/// 与该方向既有实现一致：旧仓成本未知时改用本次开仓价作为旧仓基准（不稀释均价）.
+void rebase_unknown_cost(PositionSideLots& lots, double price, bool position, bool open) {
+    const auto rebase = [&](std::deque<PositionOpenLot>& queue) {
+        for (auto& lot : queue) {
+            if (position) lot.position_price = price;
+            if (open) lot.open_price = price;
+        }
+    };
+    rebase(lots.yd);
+    rebase(lots.today);
+}
+
+void add_open(PositionSide& s, PositionSideLots& lots, const DzTradeReport& t) {
+    const bool has_old = s.volume() > 0;
+    const bool rebase_position = has_old && s.price <= 0.0;
+    const bool rebase_open = has_old && s.open_price <= 0.0;
+    if (rebase_position || rebase_open) {
+        rebase_unknown_cost(lots, t.price, rebase_position, rebase_open);
+    }
+    lots.today.push_back(PositionOpenLot{t.volume, t.price, t.price});
     s.today += t.volume;
+    rebuild_prices(s, lots);
 }
 
 /// 非 SHFE/INE 的先开先平分配结果：昨仓优先，昨仓不足的余量落今仓。
@@ -51,31 +102,45 @@ FifoTake take_fifo(int64_t volume, int64_t available_yd) noexcept {
 }
 
 void close_side(PositionSide& s,
+                PositionSideLots& lots,
                 const DzTradeReport& t,
                 Exchange ex,
                 const std::string& instrument_id) {
+    int64_t take_yd = 0;
+    int64_t take_today = 0;
     if (is_today_yd_split_exchange(ex)) {
         // SHFE/INE 区分今昨：CloseToday 只平今，Close / CloseYesterday 只平昨。
         if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
-            s.today -= t.volume;
+            take_today = t.volume;
         } else {
-            s.yd -= t.volume;
+            take_yd = t.volume;
         }
     } else {
         // 其余交易所把 CloseToday / CloseYesterday 一律按普通 Close 处理，且按先开先平
         // 扣减：昨仓先于今仓，昨仓耗尽后才溢至今仓。
         const FifoTake take = take_fifo(t.volume, s.yd);
-        s.yd -= take.yd;
-        s.today -= take.today;
+        take_yd = take.yd;
+        take_today = take.today;
     }
+    const int64_t available_yd = std::max<int64_t>(0, s.yd);
+    const int64_t available_today = std::max<int64_t>(0, s.today);
+    s.yd -= take_yd;
+    s.today -= take_today;
     if (s.today < 0 || s.yd < 0) {
         SPDLOG_WARN("position negative clamped | instrument={} today={} yd={}", instrument_id,
                     s.today, s.yd);
         s.today = std::max<int64_t>(0, s.today);
         s.yd = std::max<int64_t>(0, s.yd);
     }
+    consume_lots(lots.yd, std::min(take_yd, available_yd));
+    consume_lots(lots.today, std::min(take_today, available_today));
     if (s.volume() == 0) {
+        lots.yd.clear();
+        lots.today.clear();
         s.price = 0.0;
+        s.open_price = 0.0;
+    } else {
+        rebuild_prices(s, lots);
     }
 }
 
@@ -99,6 +164,10 @@ const PositionSide& PositionHolding::side(DzDirection dir) const noexcept {
     return dir == DZ_DIRECTION_SHORT ? short_ : long_;
 }
 
+PositionSideLots& PositionHolding::mutable_lots(DzDirection dir) noexcept {
+    return dir == DZ_DIRECTION_SHORT ? short_lots_ : long_lots_;
+}
+
 void PositionHolding::set_seq(DzDirection dir, uint64_t seq) noexcept {
     mutable_side(dir).seq = seq;
 }
@@ -107,15 +176,59 @@ SideChange PositionHolding::apply_query_side(DzDirection dir,
                                              int64_t volume,
                                              int64_t yd,
                                              double price) {
+    PositionSideSnapshot snapshot;
+    snapshot.volume = volume;
+    snapshot.yd_volume = yd;
+    snapshot.today.position_price = price;
+    snapshot.today.open_price = price;
+    snapshot.yd.position_price = price;
+    snapshot.yd.open_price = price;
+    return apply_query_side(dir, snapshot);
+}
+
+SideChange PositionHolding::apply_query_side(DzDirection dir,
+                                             const PositionSideSnapshot& snapshot) {
     if (dir != DZ_DIRECTION_LONG && dir != DZ_DIRECTION_SHORT) return {};
     const PositionSide lb = long_;
     const PositionSide sb = short_;
     PositionSide& s = mutable_side(dir);
-    int64_t v = std::max<int64_t>(0, volume);
-    int64_t y = std::clamp<int64_t>(yd, 0, v);
+    PositionSideLots& lots = mutable_lots(dir);
+    int64_t v = std::max<int64_t>(0, snapshot.volume);
+    int64_t y = std::clamp<int64_t>(snapshot.yd_volume, 0, v);
     s.today = v - y;
     s.yd = y;
-    s.price = v > 0 ? price : 0.0;
+    lots.yd.clear();
+    lots.today.clear();
+    if (s.yd > 0) {
+        lots.yd.push_back(
+            PositionOpenLot{s.yd, snapshot.yd.open_price, snapshot.yd.position_price});
+    }
+    if (s.today > 0) {
+        lots.today.push_back(
+            PositionOpenLot{s.today, snapshot.today.open_price, snapshot.today.position_price});
+    }
+    rebuild_prices(s, lots);
+    recompute_frozen();  // 查询缩量后立即夹取冻结, 避免推送 frozen>volume
+    return {!same_side(lb, long_), !same_side(sb, short_)};
+}
+
+SideChange PositionHolding::apply_query_side_lots(DzDirection dir,
+                                                  const PositionSideLots& lots_snapshot) {
+    if (dir != DZ_DIRECTION_LONG && dir != DZ_DIRECTION_SHORT) return {};
+    const PositionSide lb = long_;
+    const PositionSide sb = short_;
+    PositionSide& s = mutable_side(dir);
+    PositionSideLots& lots = mutable_lots(dir);
+    lots = lots_snapshot;
+    s.today = 0;
+    s.yd = 0;
+    for (const auto& lot : lots.today) {
+        s.today += std::max<int64_t>(0, lot.volume);
+    }
+    for (const auto& lot : lots.yd) {
+        s.yd += std::max<int64_t>(0, lot.volume);
+    }
+    rebuild_prices(s, lots);
     recompute_frozen();  // 查询缩量后立即夹取冻结, 避免推送 frozen>volume
     return {!same_side(lb, long_), !same_side(sb, short_)};
 }
@@ -133,15 +246,15 @@ SideChange PositionHolding::apply_trade(const DzTradeReport& trade) {
     const PositionSide sb = short_;
     if (trade.direction == DZ_DIRECTION_LONG) {
         if (trade.position_effect == DZ_POSITION_EFFECT_OPEN) {
-            add_open(long_, trade);
+            add_open(long_, long_lots_, trade);
         } else {
-            close_side(short_, trade, exchange_, instrument_id_);
+            close_side(short_, short_lots_, trade, exchange_, instrument_id_);
         }
     } else if (trade.direction == DZ_DIRECTION_SHORT) {
         if (trade.position_effect == DZ_POSITION_EFFECT_OPEN) {
-            add_open(short_, trade);
+            add_open(short_, short_lots_, trade);
         } else {
-            close_side(long_, trade, exchange_, instrument_id_);
+            close_side(long_, long_lots_, trade, exchange_, instrument_id_);
         }
     } else {
         return {};
@@ -256,13 +369,20 @@ void PositionHolding::recompute_frozen() noexcept {
     spill_and_clamp(short_, short_generic);
 }
 
-SideChange PositionHolding::on_day_switch() noexcept {
+SideChange PositionHolding::on_day_switch() {
     const PositionSide lb = long_;
     const PositionSide sb = short_;
-    long_.yd += long_.today;
-    long_.today = 0;
-    short_.yd += short_.today;
-    short_.today = 0;
+    const auto roll = [](PositionSide& s, PositionSideLots& lots) {
+        if (s.today > 0) {
+            lots.yd.insert(lots.yd.end(), lots.today.begin(), lots.today.end());
+        }
+        lots.today.clear();
+        s.yd += s.today;
+        s.today = 0;
+        rebuild_prices(s, lots);
+    };
+    roll(long_, long_lots_);
+    roll(short_, short_lots_);
     long_.frozen_td = long_.frozen_yd = 0;
     short_.frozen_td = short_.frozen_yd = 0;
     active_orders_.clear();
@@ -272,6 +392,8 @@ SideChange PositionHolding::on_day_switch() noexcept {
 void PositionHolding::clear() noexcept {
     long_ = PositionSide{};
     short_ = PositionSide{};
+    long_lots_ = PositionSideLots{};
+    short_lots_ = PositionSideLots{};
     active_orders_.clear();
 }
 

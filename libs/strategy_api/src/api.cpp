@@ -472,7 +472,8 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
         const auto td_c = cols.idx("today_volume", 7);
         const auto yd_c = cols.idx("yd_volume", 8);
         const auto pr_c = cols.idx("price", 9);
-        const auto seq_c = cols.idx("seq", 10);
+        const auto opr_c = cols.idx("open_price", 10);
+        const auto seq_c = cols.idx("seq", 11);
         for (const Row& row : result.rows) {
             DzPositionInfo rpt{};
             dztrader::copy_string(rpt.account_id, row_string(row, acct_c), true);
@@ -484,6 +485,7 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
             rpt.today_volume = row_int64(row, td_c);
             rpt.yd_volume = row_int64(row, yd_c);
             rpt.price = row_double(row, pr_c);
+            rpt.open_price = row_double(row, opr_c);
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
             ok = ctx->enqueue_replay_frame(DZ_FRAME_POSITION_INFO, &rpt, sizeof(rpt)) && ok;

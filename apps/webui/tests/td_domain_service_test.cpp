@@ -220,6 +220,7 @@ protected:
         info.today_volume = 1;
         info.yd_volume = 1;
         info.price = 3512.35;
+        info.open_price = 3510.0;
         info.date = date;
         info.seq = seq;
         return info;
@@ -506,6 +507,7 @@ TEST_F(TdDomainServiceTest, PositionInfoForOnlineAccountIsBroadcastAsRowPayload)
     EXPECT_EQ(row["today_volume"].get<int>(), 1);
     EXPECT_EQ(row["yd_volume"].get<int>(), 1);
     EXPECT_DOUBLE_EQ(row["price"].get<double>(), 3512.35);
+    EXPECT_DOUBLE_EQ(row["open_price"].get<double>(), 3510.0);
     EXPECT_EQ(row["price_decimals"].get<int>(), 1);  // tick 0.5 → 1
     EXPECT_EQ(row["seq"].get<uint64_t>(), 1844U);
     // 持仓行没有 sort_key（契约 rest §2.9.4）；也不返回平台内部列。

@@ -53,6 +53,9 @@ LoginFlow::LoginFlow(Dependencies deps)
     if (!event_queue_) {
         throw std::runtime_error("account session init failed | reason=event_queue_null");
     }
+    // 持仓明细降级等异步收口路径（超时 / OnRspError / 延后发送失败）完成后由本组件发起
+    // 下一笔资金查询：登录阶段一次性回调，不在每事件路径上（ADR 0089 决策 3）。
+    position_book_.set_position_stage_done_callback([this]() { req_qry_trading_account(); });
     // ADR 0085 决策 2: 工厂缝 —— 非空工厂在构造期即创建 API (测试不调用 open() 也能走
     // 真实出站调用点); 空工厂保持生产现状 (构造期不创建, 由 open() 创建). 工厂返回空指针
     // 按创建失败抛错, **不回退**真实 CreateFtdcTraderApi (回退会掩盖假 CTP 库装配错误).
@@ -732,6 +735,17 @@ void LoginFlow::on_rsp_qry_investor_position(const OnRspQryInvestorPositionField
         }
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_qry_investor_position failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    }
+}
+
+void LoginFlow::on_rsp_qry_investor_position_detail(const OnRspQryInvestorPositionDetailField& f) {
+    try {
+        if (position_book_.handle_detail_response(f, order_manager_.report_filter())) {
+            req_qry_trading_account();
+        }
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rsp_qry_investor_position_detail failed | account={} error=\"{}\"",
                      account_id_, e.what());
     }
 }

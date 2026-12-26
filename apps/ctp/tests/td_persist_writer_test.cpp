@@ -261,6 +261,7 @@ DzPositionInfo make_position(std::int64_t volume, std::int64_t seq, int8_t direc
     position.volume = volume;
     position.frozen_volume = 0;
     position.price = 3900.0;
+    position.open_price = 3890.0;
     position.yd_volume = 0;
     position.today_volume = volume;
     position.direction = direction;
@@ -624,6 +625,7 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
     record.today_volume = 4;
     record.yd_volume = 5;
     record.price = 3901.5;
+    record.open_price = 3898.25;
     record.seq = 44;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
                                .data = std::vector<DzPositionInfo>{record},
@@ -643,6 +645,7 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
     EXPECT_EQ(scalar_int("SELECT today_volume FROM positions"), 4);
     EXPECT_EQ(scalar_int("SELECT yd_volume FROM positions"), 5);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM positions"), 3901.5);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"), 3898.25);
     EXPECT_EQ(scalar_int("SELECT seq FROM positions"), 44);
     EXPECT_EQ(scalar_text("SELECT gateway FROM positions"), "gateway_c");
     EXPECT_EQ(scalar_text("SELECT ext FROM positions"), "{}");

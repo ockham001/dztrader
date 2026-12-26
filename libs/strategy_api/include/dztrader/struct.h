@@ -85,6 +85,7 @@ DZ_DECLARE_ALIGNED_STRUCT(DzPositionInfo, {
     DzLargeVolume volume;          ///< 总持仓
     DzLargeVolume frozen_volume;   ///< 冻结量
     double price;                  ///< 持仓均价
+    double open_price;             ///< 开仓均价
     DzLargeVolume yd_volume;       ///< 昨仓
     DzLargeVolume today_volume;    ///< 今仓
     DzDate date;                   ///< 交易日（距纪元天数）

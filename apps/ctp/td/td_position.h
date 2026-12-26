@@ -2,6 +2,7 @@
 #define DZTRADER_CTP_TD_POSITION_H_
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,14 +60,29 @@ bool is_today_yd_split_exchange(Exchange exchange) noexcept;
 // 聚合持仓模型
 // ============================================================================
 
+/// 单方向两套均价（价格口径的语义见《帧契约：TD 数据同步》§3 / ADR 0092）.
+struct PositionPricePair {
+    double position_price = 0.0;  // 持仓均价（逐日盯市成本价）
+    double open_price = 0.0;      // 开仓均价（实际未平仓开仓成本价）
+};
+
+/// 单方向查询快照：总量、昨仓量与今/昨两桶各自的成本均价.
+struct PositionSideSnapshot {
+    int64_t volume = 0;
+    int64_t yd_volume = 0;
+    PositionPricePair today;  // 今仓桶
+    PositionPricePair yd;     // 昨仓桶
+};
+
 /// 单方向聚合持仓. today/yd 的量价与冻结均按方向独立维护.
 struct PositionSide {
-    int64_t today = 0;      // 今仓
-    int64_t yd = 0;         // 昨仓
-    double price = 0.0;     // 持仓均价 (weighted by volume)
-    int64_t frozen_td = 0;  // 今仓冻结
-    int64_t frozen_yd = 0;  // 昨仓冻结
-    uint64_t seq = 0;       // 最近一次该方向持仓变更序号
+    int64_t today = 0;        // 今仓
+    int64_t yd = 0;           // 昨仓
+    double price = 0.0;       // 持仓均价 (weighted by volume)
+    double open_price = 0.0;  // 开仓均价 (weighted by remaining open lots)
+    int64_t frozen_td = 0;    // 今仓冻结
+    int64_t frozen_yd = 0;    // 昨仓冻结
+    uint64_t seq = 0;         // 最近一次该方向持仓变更序号
 
     /// 总持仓 = today + yd
     int64_t volume() const noexcept { return today + yd; }
@@ -94,6 +110,18 @@ struct ActiveOrderUpdate {
     int64_t volume_traded = 0;
 };
 
+/// 一笔开仓（或快照聚合出来的一个桶）的成本批次.
+struct PositionOpenLot {
+    int64_t volume = 0;
+    double open_price = 0.0;
+    double position_price = 0.0;
+};
+/// 单方向今/昨两桶的开仓成本批次队列（队头 = 最早开仓）.
+struct PositionSideLots {
+    std::deque<PositionOpenLot> yd;
+    std::deque<PositionOpenLot> today;
+};
+
 /// 单合约聚合持仓. 由查询快照 (绝对态) 与成交/委托回报 (增量) 共同驱动.
 ///
 /// 数据来源:
@@ -109,11 +137,21 @@ public:
 
     /// 查询快照按方向覆盖持仓 (volume/yd 为绝对量, yd 夹取到 [0, volume]).
     /// 查询缩量后立即夹取冻结, 避免推送 frozen > volume.
+    ///
+    /// 兼容重载：把同一价格同时作为今/昨两桶的持仓均价与开仓均价（既有测试与
+    /// 「快照金额不可区分两口径」的退化输入用）；真实查询走 PositionSideSnapshot。
     SideChange apply_query_side(DzDirection dir, int64_t volume, int64_t yd, double price);
 
-    /// 成交回报驱动持仓增量. OPEN 按成交量加权更新均价并增今仓;
+    /// 查询快照（今/昨两桶的两套均价分别给值）按方向覆盖持仓.
+    SideChange apply_query_side(DzDirection dir, const PositionSideSnapshot& snapshot);
+
+    /// 逐笔批次快照（登录持仓明细对账成功后）按方向覆盖持仓：今/昨两桶直接采用给定批次
+    /// （队头 = 最早开仓），总量由批次求和派生。调用方保证批次已与聚合快照对账一致。
+    SideChange apply_query_side_lots(DzDirection dir, const PositionSideLots& lots_snapshot);
+
+    /// 成交回报驱动持仓增量. OPEN 按成交价追加今仓成本批次并更新两套均价;
     /// 平仓递减对应方向今昨：SHFE/INE 按平今/平昨标志；其余交易所的任意平仓标志都按
-    /// 先开先平（昨仓先于今仓，昨仓耗尽后溢至今仓）.
+    /// 先开先平（昨仓先于今仓，昨仓耗尽后溢至今仓），并从桶内批次队头扣减成本.
     SideChange apply_trade(const DzTradeReport& trade);
 
     /// 单笔活动委托单更新 (发单/成交推进/撤单). 终态或 OPEN 则移除冻结.
@@ -143,8 +181,8 @@ public:
     /// 用快照整体重建活动委托集合 (登录基准查询（含重连）后调用, 幂等).
     SideChange rebuild_active_orders(const std::vector<ActiveOrderUpdate>& orders);
 
-    /// 日切: 今仓转昨仓, 清空冻结与活动委托. 价格保留.
-    SideChange on_day_switch() noexcept;
+    /// 日切: 今仓转昨仓, 清空冻结与活动委托. 两套均价保留（成本批次整体迁移）.
+    SideChange on_day_switch();
 
     /// 清空全部持仓与冻结 (断线重连后主动查询重建).
     void clear() noexcept;
@@ -185,6 +223,7 @@ private:
     };
 
     PositionSide& mutable_side(DzDirection dir) noexcept;
+    PositionSideLots& mutable_lots(DzDirection dir) noexcept;
     void recompute_frozen() noexcept;
 
     std::string instrument_id_;
@@ -192,6 +231,8 @@ private:
     Exchange exchange_ = Exchange::Unknown;
     PositionSide long_;
     PositionSide short_;
+    PositionSideLots long_lots_;
+    PositionSideLots short_lots_;
     std::unordered_map<std::string, ActiveOrder> active_orders_;  // key = order_ref
 };
 

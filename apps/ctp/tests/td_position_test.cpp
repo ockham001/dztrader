@@ -374,3 +374,94 @@ TEST(PositionHoldingInputGuardTest, UnknownEffectOrderNeverFreezesAnySide) {
                      .any());
     EXPECT_EQ(h.long_frozen(), 0);
 }
+
+// ============================================================================
+// 双均价（ADR 0092）：快照分桶 + 日内先开先平扣成本
+// ============================================================================
+
+TEST(PositionHoldingDualPriceTest, SnapshotKeepsDistinctPositionAndOpenPricesPerBucket) {
+    PositionHolding h{"rb2510", "SHFE"};
+    PositionSideSnapshot snapshot;
+    snapshot.volume = 5;
+    snapshot.yd_volume = 3;
+    snapshot.today.position_price = 3900.0;
+    snapshot.today.open_price = 3800.0;
+    snapshot.yd.position_price = 3500.0;
+    snapshot.yd.open_price = 3400.0;
+
+    EXPECT_TRUE(h.apply_query_side(DZ_DIRECTION_LONG, snapshot).long_changed);
+    const PositionSide& long_side = h.side(DZ_DIRECTION_LONG);
+    EXPECT_DOUBLE_EQ(long_side.price, (2.0 * 3900.0 + 3.0 * 3500.0) / 5.0);
+    EXPECT_DOUBLE_EQ(long_side.open_price, (2.0 * 3800.0 + 3.0 * 3400.0) / 5.0);
+
+    // 开仓均价变化也是业务字段变化（即便量、持仓均价不变）→ 必须判 changed。
+    snapshot.today.open_price = 3850.0;
+    EXPECT_TRUE(h.apply_query_side(DZ_DIRECTION_LONG, snapshot).long_changed);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).open_price, (2.0 * 3850.0 + 3.0 * 3400.0) / 5.0);
+}
+
+TEST(PositionHoldingDualPriceTest, NonSplitCloseConsumesOldLotsBeforeTodayAndDropsCost) {
+    PositionHolding h{"jm2701", "DCE"};
+    PositionSideSnapshot snapshot;
+    snapshot.volume = 3;
+    snapshot.yd_volume = 3;
+    snapshot.yd.position_price = 100.0;
+    snapshot.yd.open_price = 90.0;
+    h.apply_query_side(DZ_DIRECTION_SHORT, snapshot);
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 3, 200.0));
+
+    // 先平 2 手：非 SHFE/INE 先扣昨仓，昨仓剩 1 手 @100/90 + 今仓 3 手 @200/200。
+    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE, 2, 0.0));
+    EXPECT_EQ(h.short_yesterday(), 1);
+    EXPECT_EQ(h.short_today(), 3);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).price, (1.0 * 100.0 + 3.0 * 200.0) / 4.0);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).open_price, (1.0 * 90.0 + 3.0 * 200.0) / 4.0);
+
+    // 再平 2 手：昨仓 1 手耗尽后溢至今仓，剩 2 手今仓 @200/200。
+    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE, 2, 0.0));
+    EXPECT_EQ(h.short_yesterday(), 0);
+    EXPECT_EQ(h.short_today(), 2);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).price, 200.0);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).open_price, 200.0);
+}
+
+TEST(PositionHoldingDualPriceTest, TodayCloseUsesFifoLotPricesNotAverage) {
+    // 快期真实的 jm2701 场景：今仓先开 13 手 @1546、1 手 @1545、1 手 @1544、1 手 @1544.5；
+    // 先平 7 手按先开先平消费掉 7 手 @1546，剩余 9 手均价 = 1545.5（不是全部开仓均价
+    // 1545.94，也不是平仓后仍保持原加权的值）。两套均价对今仓同为剩余开仓价均值。
+    PositionHolding h{"jm2701", "DCE"};
+    h.apply_query_side(DZ_DIRECTION_SHORT, PositionSideSnapshot{});
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 13, 1546.0));
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 1, 1545.0));
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 1, 1544.0));
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 1, 1544.5));
+    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE, 7, 0.0));
+
+    EXPECT_EQ(h.short_today(), 9);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).price, 1545.5);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_SHORT).open_price, 1545.5);
+}
+
+TEST(PositionHoldingDualPriceTest, ShfeCloseTodayAndCloseYesterdayConsumeTheirOwnBuckets) {
+    PositionHolding h{"rb2510", "SHFE"};
+    PositionSideSnapshot snapshot;
+    snapshot.volume = 5;
+    snapshot.yd_volume = 3;
+    snapshot.today.position_price = 3900.0;
+    snapshot.today.open_price = 3800.0;
+    snapshot.yd.position_price = 3500.0;
+    snapshot.yd.open_price = 3400.0;
+    h.apply_query_side(DZ_DIRECTION_LONG, snapshot);
+
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 1, 0.0));
+    EXPECT_EQ(h.long_today(), 1);
+    EXPECT_EQ(h.long_yesterday(), 3);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, (1.0 * 3900.0 + 3.0 * 3500.0) / 4.0);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).open_price, (1.0 * 3800.0 + 3.0 * 3400.0) / 4.0);
+
+    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, 2, 0.0));
+    EXPECT_EQ(h.long_today(), 1);
+    EXPECT_EQ(h.long_yesterday(), 1);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, (3900.0 + 3500.0) / 2.0);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).open_price, (3800.0 + 3400.0) / 2.0);
+}

@@ -113,6 +113,16 @@ struct OnRspQryInvestorPositionField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
 };
 
+/// OnRspQryInvestorPositionDetail 回调数据（ADR 0092 Amend）：逐笔开仓批次，
+/// 登录基准查询后用于精确建桶（`Volume` 为平仓后剩余数量，0 表示当日已全平）。
+struct OnRspQryInvestorPositionDetailField {
+    std::optional<CThostFtdcInvestorPositionDetailField> investor_position_detail;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    int request_id = -1;
+    bool is_last = true;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
 /// OnRspQrySettlementInfo 回调数据 (#739)：柜台结算单原文**按 Content 分片返回**，
 /// 最后一片 `is_last = true`；消费方必须拼接全部 Content（按 `SequenceNo` 稳定排序，
 /// 同序号保持到达顺序）才是完整原文。
@@ -398,6 +408,9 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnRspQryInvestorPosition:
             delete static_cast<OnRspQryInvestorPositionField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRspQryInvestorPositionDetail:
+            delete static_cast<OnRspQryInvestorPositionDetailField*>(event.data);  // NOLINT
             break;
         case EventType::OnRspQrySettlementInfo:
             delete static_cast<OnRspQrySettlementInfoField*>(event.data);  // NOLINT

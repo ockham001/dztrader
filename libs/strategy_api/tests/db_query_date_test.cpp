@@ -232,7 +232,7 @@ TEST_F(DbQueryDateTest, ReturnsBusinessColumnsPlusSeqOnly) {
         {"positions",
          dz_db_query_position(db_, "A", nullptr, day(2026, 9, 1)),
          {"account_id", "date", "instrument_id", "exchange_id", "direction", "volume",
-          "frozen_volume", "today_volume", "yd_volume", "price", "seq"}},
+          "frozen_volume", "today_volume", "yd_volume", "price", "open_price", "seq"}},
         {"trading_accounts",
          dz_db_query_trading_account(db_, "A", day(2026, 9, 1)),
          {"account_id", "date", "balance", "available", "frozen", "commission", "margin",

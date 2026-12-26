@@ -189,6 +189,8 @@ public:
     void on_rsp_qry_transfer_serial(const OnRspQryTransferSerialField& f);
     /// 持仓查询响应 (重连后主动查询重建)
     void on_rsp_qry_investor_position(const OnRspQryInvestorPositionField& f);
+    /// 持仓明细查询响应（ADR 0092 Amend）：登录基准逐笔批次查询，best-effort 补齐开仓均价。
+    void on_rsp_qry_investor_position_detail(const OnRspQryInvestorPositionDetailField& f);
     /// 报单录入响应 (CTP 同步拒单, 设计 §11.1)
     void on_rsp_order_insert(const OnRspOrderInsertField& f);
     /// 报单操作响应 (撤单同步拒绝)
@@ -666,6 +668,10 @@ public:
     /// 与「登录收尾是否完成」分开暴露: 会话未登录 / 收尾未完成时本标志可能恒为 false,
     /// 拿它断言「未知方向按查询失败处置」会恒真 (issue #367 审查 F9).
     bool position_query_ok() const noexcept { return position_book_.query_ok(); }
+    /// 测试夹具：立即触发持仓明细查询超时降级路径（生产由 TimerQueue 触发）。
+    void expire_position_detail_query_timeout_for_test() {
+        position_book_.expire_detail_query_timeout_for_test();
+    }
 
     /// 取走「跨交易日 → 主动登出」请求 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7).
     /// 回报处理路径判定回报不能自证属于当前会话交易日时置位; TdApi::dispatch 在本事件处理完、

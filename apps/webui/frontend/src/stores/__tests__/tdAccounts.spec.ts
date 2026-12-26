@@ -144,6 +144,7 @@ function positionRow(accountId: string): TdPositionRow {
     today_volume: 1,
     yd_volume: 1,
     price: 3500,
+    open_price: 3499.0,
     price_decimals: 1,
     seq: 10,
   }

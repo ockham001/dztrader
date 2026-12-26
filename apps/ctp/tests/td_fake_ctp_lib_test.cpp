@@ -51,17 +51,12 @@ constexpr std::int64_t kDefaultReplyDelayMs = FakeCtpBackend::kDefaultReplyDelay
 
 const std::vector<FakeRequestKind>& all_request_kinds() {
     static const std::vector<FakeRequestKind> kinds = {
-        FakeRequestKind::kAuthenticate,
-        FakeRequestKind::kUserLogin,
-        FakeRequestKind::kSettlementConfirm,
-        FakeRequestKind::kQryInstrument,
-        FakeRequestKind::kQryInvestorPosition,
-        FakeRequestKind::kQryTradingAccount,
-        FakeRequestKind::kQrySettlementInfo,
-        FakeRequestKind::kOrderInsert,
-        FakeRequestKind::kOrderAction,
-        FakeRequestKind::kUserPasswordUpdate,
-        FakeRequestKind::kTradingAccountPasswordUpdate,
+        FakeRequestKind::kAuthenticate,        FakeRequestKind::kUserLogin,
+        FakeRequestKind::kSettlementConfirm,   FakeRequestKind::kQryInstrument,
+        FakeRequestKind::kQryInvestorPosition, FakeRequestKind::kQryInvestorPositionDetail,
+        FakeRequestKind::kQryTradingAccount,   FakeRequestKind::kQrySettlementInfo,
+        FakeRequestKind::kOrderInsert,         FakeRequestKind::kOrderAction,
+        FakeRequestKind::kUserPasswordUpdate,  FakeRequestKind::kTradingAccountPasswordUpdate,
     };
     return kinds;
 }
@@ -88,6 +83,9 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
             return {&backend.instrument_query_return_code, &backend.instrument_query_return_codes};
         case FakeRequestKind::kQryInvestorPosition:
             return {&backend.position_query_return_code, &backend.position_query_return_codes};
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            return {&backend.position_detail_query_return_code,
+                    &backend.position_detail_query_return_codes};
         case FakeRequestKind::kQryTradingAccount:
             return {&backend.trading_account_query_return_code,
                     &backend.trading_account_query_return_codes};
@@ -132,6 +130,8 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspQryInstrument;
         case FakeRequestKind::kQryInvestorPosition:
             return FakeCallbackKind::kRspQryInvestorPosition;
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            return FakeCallbackKind::kRspQryInvestorPositionDetail;
         case FakeRequestKind::kQryTradingAccount:
             return FakeCallbackKind::kRspQryTradingAccount;
         case FakeRequestKind::kQrySettlementInfo:
@@ -194,6 +194,13 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             std::strcpy(field.InvestorID, "acc1");
             std::strcpy(field.InstrumentID, "rb2701");
             return api.ReqQryInvestorPosition(&field, request_id);
+        }
+        case FakeRequestKind::kQryInvestorPositionDetail: {
+            CThostFtdcQryInvestorPositionDetailField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.InvestorID, "acc1");
+            std::strcpy(field.InstrumentID, "rb2701");
+            return api.ReqQryInvestorPositionDetail(&field, request_id);
         }
         case FakeRequestKind::kQryTradingAccount: {
             CThostFtdcQryTradingAccountField field{};
@@ -311,6 +318,8 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqQryInstrument(nullptr, request_id);
         case FakeRequestKind::kQryInvestorPosition:
             return api.ReqQryInvestorPosition(nullptr, request_id);
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            return api.ReqQryInvestorPositionDetail(nullptr, request_id);
         case FakeRequestKind::kQryTradingAccount:
             return api.ReqQryTradingAccount(nullptr, request_id);
         case FakeRequestKind::kQrySettlementInfo:
@@ -347,6 +356,8 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.instrument_query_requests.size();
         case FakeRequestKind::kQryInvestorPosition:
             return backend.position_query_requests.size();
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            return backend.position_detail_query_requests.size();
         case FakeRequestKind::kQryTradingAccount:
             return backend.trading_account_query_requests.size();
         case FakeRequestKind::kQrySettlementInfo:
@@ -383,6 +394,8 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.instrument_query_requests.back().clock_ms;
         case FakeRequestKind::kQryInvestorPosition:
             return backend.position_query_requests.back().clock_ms;
+        case FakeRequestKind::kQryInvestorPositionDetail:
+            return backend.position_detail_query_requests.back().clock_ms;
         case FakeRequestKind::kQryTradingAccount:
             return backend.trading_account_query_requests.back().clock_ms;
         case FakeRequestKind::kQrySettlementInfo:
@@ -787,7 +800,7 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
     backend.set_clock([&now] { return now; });
 
     const std::vector<FakeRequestKind>& kinds = all_request_kinds();
-    ASSERT_EQ(kinds.size(), 11u);
+    ASSERT_EQ(kinds.size(), 12u);
 
     for (std::size_t i = 0; i < kinds.size(); ++i) {
         const FakeRequestKind kind = kinds[i];
@@ -876,6 +889,10 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
                 EXPECT_DOUBLE_EQ(callback.investor_position->PositionCost, 2.0 * 300.0 * 3900.0);
                 EXPECT_EQ(callback.investor_position->LongFrozen, 0);
                 EXPECT_EQ(callback.investor_position->ShortFrozen, 0);
+                break;
+            case FakeRequestKind::kQryInvestorPositionDetail:
+                // ADR 0092 Amend：默认明细种子为空 = 单个无数据行 + is_last=true 成功回调。
+                EXPECT_FALSE(callback.investor_position_detail.has_value());
                 break;
             case FakeRequestKind::kQryTradingAccount:
                 ASSERT_TRUE(callback.trading_account.has_value());

@@ -93,7 +93,7 @@ domain 清单与挂载实例：
 | `sysmon_config` | `RTN_SYSMON_CONFIG` | 全量生效配置（契约 sysmon §3） | `dzsysmon` | sysmon |
 | td_order_report | `ORDER_REPORT` | 契约 rest §2.9.3 的委托行（含 avg_price / price_decimals / avg_price_decimals / seq / sort_key） | 空（account_id 在 payload 内） | td-data-sync |
 | td_trade_report | `TRADE_REPORT` | 契约 rest §2.9.3 的成交行 | 空（account_id 在 payload 内） | td-data-sync |
-| td_position_info | `POSITION_INFO` | 契约 rest §2.9.4 的持仓行 | 空（account_id 在 payload 内） | td-data-sync |
+| td_position_info | `POSITION_INFO` | 契约 rest §2.9.4 的持仓行（含 price=持仓均价 / open_price=开仓均价 / price_decimals） | 空（account_id 在 payload 内） | td-data-sync |
 | td_trading_account | `TRADING_ACCOUNT` | 契约 rest §2.9.4 的资金行 | 空（account_id 在 payload 内） | td-data-sync |
 | `td_rtn_config` | `RTN_TD_CONFIG` | 原 payload 整体透传（脱敏配置，契约 td-config §2.4） | **网关进程名**（如 `dztd_ctp`；镜像 domain `td_config` 的 key） | td-config |
 | `td_rtn_status` | `RTN_TD_STATUS` | 原 payload 整体透传（账户级细状态，契约 td-status §2.1） | **账户 ID**（如 `00001`；镜像 domain `td_status` 的 key） | td-status |

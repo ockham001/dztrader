@@ -111,6 +111,7 @@ CThostFtdcInvestorPositionField make_position_field() {
     f.LongFrozen = 2;
     f.ShortFrozen = 1;
     f.PositionCost = 39000.0;  // 10 手 @ 3900
+    f.OpenCost = 38000.0;      // 10 手 @ 3800（实际开仓成本，区别于逐日盯市成本）
     std::strcpy(f.TradingDay, "20260727");
     return f;
 }
@@ -1157,10 +1158,11 @@ TEST(ToDzPositionTest, LongPositionMapsFields) {
     EXPECT_STREQ(p.account_id, "acc1");
     EXPECT_EQ(p.direction, DZ_DIRECTION_LONG);
     EXPECT_EQ(p.volume, 10);
-    EXPECT_EQ(p.frozen_volume, 3);      // LongFrozen(2) + ShortFrozen(1)
-    EXPECT_DOUBLE_EQ(p.price, 3900.0);  // PositionCost / (Position * 1.0)
-    EXPECT_EQ(p.today_volume, 6);       // TodayPosition
-    EXPECT_EQ(p.yd_volume, 4);          // Position - TodayPosition (不是静态 YdPosition=6)
+    EXPECT_EQ(p.frozen_volume, 3);           // LongFrozen(2) + ShortFrozen(1)
+    EXPECT_DOUBLE_EQ(p.price, 3900.0);       // PositionCost / (Position * 1.0)
+    EXPECT_DOUBLE_EQ(p.open_price, 3800.0);  // OpenCost / (Position * 1.0)
+    EXPECT_EQ(p.today_volume, 6);            // TodayPosition
+    EXPECT_EQ(p.yd_volume, 4);               // Position - TodayPosition (不是静态 YdPosition=6)
     EXPECT_EQ(p.date, kTradingDay);
 }
 
@@ -1228,10 +1230,11 @@ TEST(ToDzPositionTest, TodayPositionOutOfRangeIsClamped) {
 }
 
 TEST(ToDzPositionTest, VolumeMultipleScalesAveragePrice) {
-    // PositionCost 是金额: 均价 = PositionCost / (持仓量 × 合约乘数)
+    // PositionCost / OpenCost 都是金额: 两套均价 = 金额 / (持仓量 × 合约乘数)
     auto pf = make_position_field();
     auto p = to_dz_position(pf, "acc1", kTradingDay, 300.0).value();
-    EXPECT_DOUBLE_EQ(p.price, 13.0);  // 39000 / (10 * 300)
+    EXPECT_DOUBLE_EQ(p.price, 13.0);                   // 39000 / (10 * 300)
+    EXPECT_DOUBLE_EQ(p.open_price, 38000.0 / 3000.0);  // 38000 / (10 * 300)
 }
 
 TEST(ToDzPositionTest, ShortPositionMapsDirection) {
@@ -1260,6 +1263,7 @@ TEST(ToDzPositionTest, ZeroPositionHasZeroPrice) {
     auto p = to_dz_position(pf, "acc1", kTradingDay, 1.0).value();
     EXPECT_EQ(p.volume, 0);
     EXPECT_DOUBLE_EQ(p.price, 0.0);  // 避免除零
+    EXPECT_DOUBLE_EQ(p.open_price, 0.0);
     // Position=0 时 TodayPosition 一并夹到 [0, 0]: 旧口径的负今仓 (today = -YdPosition) 是 bug.
     EXPECT_EQ(p.today_volume, 0);
     EXPECT_EQ(p.yd_volume, 0);

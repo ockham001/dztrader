@@ -693,6 +693,7 @@ const FrozenStruct kFrozenStrategyStructs[] = {
          "DzLargeVolume volume",
          "DzLargeVolume frozen_volume",
          "double price",
+         "double open_price",
          "DzLargeVolume yd_volume",
          "DzLargeVolume today_volume",
          "DzDate date",

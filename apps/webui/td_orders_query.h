@@ -46,13 +46,14 @@ namespace dztrader::webui {
 ///      `GET /api/td/settlement_statements` 消费（只读该表的新端点，其余表声明不变）；
 /// v5 = 新增 `transfer_serials` 转账流水表（#933）——读端由 `GET /api/td/transfers`
 ///      消费（`TdTransfersQuery`，契约 rest §2.9.20）。
+/// v6 = `positions` 新增 `open_price` 开仓均价列（ADR 0092）——读端持仓行 JSON 新增同名字段。
 ///
 /// **必须等于** `dztrader::tdstore::kTdSchemaVersion`：dzweb 的生产链接不引入 dztdstore
 /// （只是读库，不需要建库/声明门面），因此这条耦合由测试守卫——
 /// `td_orders_query_test.cpp` 等 6 个读端测试里的
 /// `static_assert(kTdOrdersReadSchemaVersion == tdstore::kTdSchemaVersion)` 会在 schema
 /// 升版而此处忘改时直接编译失败。
-inline constexpr int kTdOrdersReadSchemaVersion = 5;
+inline constexpr int kTdOrdersReadSchemaVersion = 6;
 
 /// 委托列表查询（`GET /api/td/orders`）。
 class TdOrdersQuery {

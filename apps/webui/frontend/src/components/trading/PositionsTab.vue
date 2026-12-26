@@ -375,7 +375,8 @@ const COLUMNS: TdListColumn[] = [
   { key: 'today', label: '今仓', className: 'td-position__col td-position__col--volume', kind: 'integer' },
   { key: 'yesterday', label: '昨仓', className: 'td-position__col td-position__col--volume', kind: 'integer' },
   { key: 'frozen', label: '冻结', className: 'td-position__col td-position__col--volume', kind: 'integer' },
-  { key: 'price', label: '均价', className: 'td-position__col td-position__col--price', kind: 'real' },
+  { key: 'openPrice', label: '开仓均价', className: 'td-position__col td-position__col--price', kind: 'real' },
+  { key: 'price', label: '持仓均价', className: 'td-position__col td-position__col--price', kind: 'real' },
 ]
 
 // ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
@@ -422,8 +423,9 @@ const {
 // ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
 
 /**
- * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
- * 小数位；账户名走历史口径 `accountLabel`，含已删除账户回落；账户 ID 列取行内原值供复制）。
+ * 导出单元格取值：与行模板**同一组展示纯函数**（开仓均价 / 持仓均价都按行内
+ * `price_decimals`，不自行推断小数位；账户名走历史口径 `accountLabel`，含已删除账户回落；
+ * 账户 ID 列取行内原值供复制）。
  */
 const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
   date: row => formatTdDate(row.date),
@@ -436,6 +438,7 @@ const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
   today: row => String(row.today_volume),
   yesterday: row => String(row.yd_volume),
   frozen: row => String(row.frozen_volume),
+  openPrice: row => formatTdPrice(row.open_price, row.price_decimals),
   price: row => formatTdPrice(row.price, row.price_decimals),
 }
 
@@ -716,6 +719,7 @@ watch(filterAccountOptions, options => {
                   <span class="td-position__col td-position__col--volume" :style="cellStyle('today')">{{ item.today_volume }}</span>
                   <span class="td-position__col td-position__col--volume" :style="cellStyle('yesterday')">{{ item.yd_volume }}</span>
                   <span class="td-position__col td-position__col--volume" :style="cellStyle('frozen')">{{ item.frozen_volume }}</span>
+                  <span class="td-position__col td-position__col--price" :style="cellStyle('openPrice')">{{ formatTdPrice(item.open_price, item.price_decimals) }}</span>
                   <span class="td-position__col td-position__col--price" :style="cellStyle('price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
                 </div>
               </template>

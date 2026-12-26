@@ -71,7 +71,8 @@ struct TdPositionRecord {
     int frozen_volume = 0;
     int today_volume = 0;
     int yd_volume = 0;
-    double price = 0.0;  ///< 持仓均价（double 全精度）
+    double price = 0.0;       ///< 持仓均价（double 全精度）
+    double open_price = 0.0;  ///< 开仓均价（double 全精度）
     uint64_t seq = 0;
 };
 

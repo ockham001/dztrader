@@ -107,21 +107,21 @@ TEST_F(TradeDbTest, RepeatedStartIsIdempotent) {
 }
 
 TEST_F(TradeDbTest, OldSchemaVersionIsRenamedAndRebuilt) {
-    // 版本字面量必须是非当前值（当前 kTdSchemaVersion=5），否则本用例会退化成幂等启动断言。
+    // 版本字面量必须是非当前值（当前 kTdSchemaVersion=6），否则本用例会退化成幂等启动断言。
     {
         SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
         db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, trading_day TEXT)");
-        db.exec("PRAGMA user_version=6");
+        db.exec("PRAGMA user_version=7");
     }
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Rebuilt);
-    EXPECT_EQ(report.previous_version, 6);
+    EXPECT_EQ(report.previous_version, 7);
     EXPECT_EQ(report.rebuild_reason, "schema_version_mismatch");
     ASSERT_FALSE(report.backup_path.empty());
-    // 旧库改名保留（不删除）：备份文件仍是旧结构（orders 只有 2 列、版本 6）
+    // 旧库改名保留（不删除）：备份文件仍是旧结构（orders 只有 2 列、版本 7）
     ASSERT_TRUE(std::filesystem::exists(report.backup_path));
     SQLite::Database backup(report.backup_path, SQLite::OPEN_READONLY);
-    EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 6);
+    EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 7);
     EXPECT_EQ(backup.execAndGet("SELECT COUNT(*) FROM pragma_table_info('orders')").getInt(), 2);
     // 新库为当前 schema 版本
     EXPECT_EQ(user_version(), kTdSchemaVersion);
