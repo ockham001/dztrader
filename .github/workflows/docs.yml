@@ -15,6 +15,8 @@ on:
       - "AGENTS.md"
       - "CONTRIBUTING.md"
       - "THIRD_PARTY_NOTICES.md"
+      - "DESIGN.md"
+      - "PRODUCT.md"
   pull_request:
     paths: *docs_paths
 

@@ -41,6 +41,10 @@
   W9  `scripts/ci-log.sh` 的聚合 job 名默认值（`CI_LOG_META_JOB`）== `ci-gate.name`
       —— ci-log 回退扫 job 日志时用它跳过聚合 job（它没有 artifact / 没有根因）。
       这是 ci-gate name 的**第 4 处**出现；改名漏改会让跳过逻辑静默失效（#618 审查）。
+  W10 根目录全部 tracked `*.md` 都被 `ci.yml` 的 `on.push.paths-ignore` 与
+      `docs.yml` 的 `on.push.paths` / `on.pull_request.paths` 覆盖（#1186）
+      —— 缺少任一即意味着只改该根文档的 main push 会触发全量 CI（或漏跑 Docs
+      workflow）。清单历史上漏过 `DESIGN.md` / `PRODUCT.md`（#1186 根因）。
 
 ## 用法
 
@@ -54,11 +58,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_YML = ".github/workflows/ci.yml"
+DOCS_YML = ".github/workflows/docs.yml"
 RULESET_JSON = ".github/rulesets/main-protection.json"
 CI_LOG_SH = "scripts/ci-log.sh"
 
@@ -369,9 +375,154 @@ def _meta_job_name_from_ci_log(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _parse_flow_list(rest: str) -> list[str]:
+    """解析 flow style 列表（`paths-ignore: ["docs/**", "README.md"]`）。"""
+    inner = rest[rest.find("[") + 1:rest.rfind("]")] if "]" in rest else rest[1:]
+    return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()]
+
+
+def _parse_block_list(lines: list[str], start: int, key_indent: int) -> list[str]:
+    """解析 key 之后的 block style 列表（`- "docs/**"`），到缩进回到 key 层为止。"""
+    items: list[str] = []
+    idx = start
+    while idx < len(lines):
+        raw = lines[idx]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent <= key_indent:
+            break
+        if not stripped.startswith("- "):
+            break
+        items.append(stripped[2:].strip().strip("'\""))
+        idx += 1
+    return items
+
+
+def parse_on_path_lists(text: str) -> dict[str, list[str]]:
+    """从 workflow 文本提取 `on.<event>.paths` / `paths-ignore` 清单（只用标准库）。
+
+    返回以 `"<event>.<kind>"` 为键的 dict（存在才出现），例如 `push.paths-ignore` /
+    `push.paths` / `pull_request.paths`。支持 block list、flow list 以及 docs.yml 的
+    `paths: &docs_paths` / `paths: *docs_paths` anchor-alias 形态；解析不了的形态退回
+    空清单，由 `evaluate_docs_only_paths` 判红（fail-closed），不静默放行。
+
+    为什么仍用行扫描而不是 PyYAML：preflight 在 CI 的 `pip install conan` 之前运行，
+    runner 没有 Python PyYAML（同 `parse_ci` 的注释）。
+    """
+    lines = text.splitlines()
+    on_start = next(
+        (i for i, raw in enumerate(lines) if raw.rstrip() == "on:" and not raw.startswith((" ", "\t"))),
+        None,
+    )
+    if on_start is None:
+        return {}
+
+    triggers: dict[str, int] = {}
+    block_end = len(lines)
+    for idx in range(on_start + 1, len(lines)):
+        raw = lines[idx]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent == 0:
+            block_end = idx
+            break
+        if indent == 2 and stripped.endswith(":"):
+            triggers[stripped[:-1].strip().strip("'\"")] = idx
+
+    result: dict[str, list[str]] = {}
+    anchors: dict[str, list[str]] = {}
+    aliases: list[tuple[str, str]] = []
+    for event, start in triggers.items():
+        for idx in range(start + 1, block_end):
+            raw = lines[idx]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip())
+            if indent <= 2:
+                break
+            key_part, sep, rest = stripped.partition(":")
+            key = key_part.strip()
+            if not sep or key not in ("paths", "paths-ignore"):
+                continue
+            rest = rest.strip()
+            full_key = f"{event}.{key}"
+            if rest.startswith("&"):
+                anchor = rest[1:].strip().split()[0] if rest[1:].strip() else ""
+                items = _parse_block_list(lines, idx + 1, indent)
+                if anchor:
+                    anchors[anchor] = items
+                result[full_key] = items
+            elif rest.startswith("*"):
+                aliases.append((full_key, rest[1:].strip()))
+                result[full_key] = []
+            elif rest.startswith("["):
+                result[full_key] = _parse_flow_list(rest)
+            elif rest == "":
+                result[full_key] = _parse_block_list(lines, idx + 1, indent)
+            else:
+                result[full_key] = []
+    for full_key, alias in aliases:
+        result[full_key] = anchors.get(alias, [])
+    return result
+
+
+def root_tracked_markdown(root: Path) -> list[str]:
+    """列出根目录下所有 tracked `*.md`（经 `git ls-files`，不含子目录）。"""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", "*.md"],
+            capture_output=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"cannot run git ls-files under {root}: {exc}")
+    if out.returncode != 0:
+        raise RuntimeError(
+            f"git ls-files failed under {root}: {out.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    return sorted(p for p in out.stdout.decode("utf-8", "replace").split("\0") if p and "/" not in p)
+
+
+def evaluate_docs_only_paths(
+    root_markdown: list[str],
+    ci_lists: dict[str, list[str]],
+    docs_lists: dict[str, list[str]],
+) -> list[str]:
+    """纯函数：根目录 tracked `*.md` 必须被三份 docs-only 路径清单覆盖（#1186）。
+
+    缺 `DESIGN.md` / `PRODUCT.md` 的后果不是少一个文档检查，而是纯文档 main push
+    触发全量 CI（ci.yml push paths-ignore 漏项）或漏跑 Docs workflow（docs.yml paths
+    漏项）。因此缺任一项即红，且三个清单逐份检查（docs.yml 的 pull_request 即使复用
+    push 的 anchor 也独立核对一次结果）。
+    """
+    findings: list[str] = []
+    checks = (
+        ("ci.yml on.push.paths-ignore", ci_lists.get("push.paths-ignore")),
+        ("docs.yml on.push.paths", docs_lists.get("push.paths")),
+        ("docs.yml on.pull_request.paths", docs_lists.get("pull_request.paths")),
+    )
+    for label, patterns in checks:
+        if patterns is None:
+            findings.append(f"{label} is missing (cannot prove root tracked *.md are covered)")
+            continue
+        missing = sorted(md for md in root_markdown if md not in patterns)
+        if missing:
+            findings.append(
+                f"{label} does not cover root tracked markdown {missing} "
+                "(add them so docs-only changes skip full CI / trigger Docs workflow)"
+            )
+    return findings
+
+
 def check(root: Path) -> list[str]:
     """IO 包装：读文件 → parse → evaluate。"""
-    ci = parse_ci(_load_ci_text(root / CI_YML))
+    ci_text = _load_ci_text(root / CI_YML)
+    ci = parse_ci(ci_text)
     ruleset = _load_ruleset(root / RULESET_JSON)
     gated = _gated_jobs_from_script(root / "scripts" / "ci_gate.py")
     findings = evaluate(ci, ruleset, gated)
@@ -389,6 +540,15 @@ def check(root: Path) -> list[str]:
             f"{gate_name!r} (rename one without the other silently disables the "
             "aggregate-job skip in ci-log's job-log fallback)"
         )
+    # W10：根目录 tracked *.md 必须被 ci.yml push paths-ignore 与 docs.yml paths 覆盖。
+    docs_text = _load_ci_text(root / DOCS_YML)
+    findings.extend(
+        evaluate_docs_only_paths(
+            root_tracked_markdown(root),
+            parse_on_path_lists(ci_text),
+            parse_on_path_lists(docs_text),
+        )
+    )
     return findings
 
 
@@ -567,6 +727,95 @@ def _selftest() -> int:
         == "My Gate",
     )
 
+    # W10：根目录 tracked *.md 必须被 ci.yml push paths-ignore 与 docs.yml paths 覆盖。
+    # fixture 走真实 workflow 文本 + 生产解析/评估函数（不另写复刻逻辑）。
+    root_md = ["AGENTS.md", "DESIGN.md", "PRODUCT.md"]
+
+    def _block_items(items: list[str], indent: str = "      ") -> str:
+        return "\n".join(f'{indent}- "{item}"' for item in items)
+
+    def ci_paths_text(paths_ignore: list[str]) -> str:
+        return (
+            "name: CI\non:\n  push:\n    branches: [main]\n    paths-ignore:\n"
+            + _block_items(paths_ignore)
+            + "\n  pull_request:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n"
+        )
+
+    def docs_paths_text(push: list[str], pr: list[str] | None = None) -> str:
+        pr_body = "    paths: *docs_paths\n" if pr is None else "    paths:\n" + _block_items(pr) + "\n"
+        return (
+            "name: Docs\non:\n  push:\n    branches: [main]\n    paths: &docs_paths\n"
+            + _block_items(push)
+            + "\n  pull_request:\n"
+            + pr_body
+        )
+
+    clean_ci = parse_on_path_lists(ci_paths_text(["AGENTS.md", "DESIGN.md", "PRODUCT.md"]))
+    clean_docs = parse_on_path_lists(docs_paths_text(["docs/**", "AGENTS.md", "DESIGN.md", "PRODUCT.md"]))
+    expect(
+        "W10: parse ci push paths-ignore",
+        clean_ci.get("push.paths-ignore") == ["AGENTS.md", "DESIGN.md", "PRODUCT.md"],
+        str(clean_ci),
+    )
+    expect(
+        "W10: parse docs push paths + pull_request alias",
+        clean_docs.get("push.paths") == ["docs/**", "AGENTS.md", "DESIGN.md", "PRODUCT.md"]
+        and clean_docs.get("pull_request.paths") == ["docs/**", "AGENTS.md", "DESIGN.md", "PRODUCT.md"],
+        str(clean_docs),
+    )
+    expect(
+        "W10: clean coverage has no findings",
+        evaluate_docs_only_paths(root_md, clean_ci, clean_docs) == [],
+        str(evaluate_docs_only_paths(root_md, clean_ci, clean_docs)),
+    )
+
+    ci_missing_design = parse_on_path_lists(ci_paths_text(["AGENTS.md", "PRODUCT.md"]))
+    w10_ci_missing = evaluate_docs_only_paths(root_md, ci_missing_design, clean_docs)
+    expect(
+        "W10: missing DESIGN.md in ci push paths-ignore is red",
+        any("DESIGN.md" in f and "ci.yml on.push.paths-ignore" in f for f in w10_ci_missing),
+        str(w10_ci_missing),
+    )
+
+    docs_missing_product = parse_on_path_lists(
+        docs_paths_text(["AGENTS.md", "DESIGN.md"], pr=["AGENTS.md", "DESIGN.md", "PRODUCT.md"])
+    )
+    w10_docs_missing = evaluate_docs_only_paths(root_md, clean_ci, docs_missing_product)
+    expect(
+        "W10: missing PRODUCT.md in docs push paths is red",
+        any("PRODUCT.md" in f and "docs.yml on.push.paths" in f for f in w10_docs_missing),
+        str(w10_docs_missing),
+    )
+
+    docs_pr_missing_design = parse_on_path_lists(
+        docs_paths_text(["AGENTS.md", "DESIGN.md", "PRODUCT.md"], pr=["AGENTS.md", "PRODUCT.md"])
+    )
+    w10_pr_missing = evaluate_docs_only_paths(root_md, clean_ci, docs_pr_missing_design)
+    expect(
+        "W10: missing DESIGN.md in docs pull_request paths is red",
+        any("DESIGN.md" in f and "docs.yml on.pull_request.paths" in f for f in w10_pr_missing),
+        str(w10_pr_missing),
+    )
+
+    docs_bad_alias = parse_on_path_lists(
+        docs_paths_text(["AGENTS.md", "DESIGN.md", "PRODUCT.md"]).replace("*docs_paths", "*unknown_anchor")
+    )
+    expect(
+        "W10: unresolvable alias fails closed",
+        any("on.pull_request.paths" in f for f in evaluate_docs_only_paths(root_md, clean_ci, docs_bad_alias)),
+        str(docs_bad_alias),
+    )
+    expect(
+        "W10: missing paths key is red",
+        evaluate_docs_only_paths(root_md, {}, clean_docs) != [],
+    )
+    flow_lists = parse_on_path_lists('name: CI\non:\n  push:\n    paths-ignore: ["docs/**", "DESIGN.md"]\n')
+    expect(
+        "W10: flow-style paths-ignore",
+        flow_lists.get("push.paths-ignore") == ["docs/**", "DESIGN.md"],
+        str(flow_lists),
+    )
+
     if failures:
         print("check_ci_gate_wiring selftest FAILED:", file=sys.stderr)
         for f in failures:
@@ -600,7 +849,10 @@ def main(argv: list[str]) -> int:
         for f in findings:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print("ci-gate wiring: OK (script matrix == workflow needs == ruleset required context; PR trigger unfiltered)")
+    print(
+        "ci-gate wiring: OK (script matrix == workflow needs == ruleset required context; "
+        "PR trigger unfiltered; docs-only path lists cover all root tracked *.md)"
+    )
     return 0
 
 

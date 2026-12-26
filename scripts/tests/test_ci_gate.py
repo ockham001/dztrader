@@ -461,5 +461,146 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(contexts, [gate_name])
 
 
+class DocsOnlyPathsTest(unittest.TestCase):
+    """根目录 tracked *.md 必须被 docs-only 路径清单覆盖（#1186）。
+
+    缺项会让只改根文档的 main push 触发全量 CI（或漏跑 Docs workflow），所以这是
+    preflight 的确定性校验；selftest 与这里的反例都锁定「缺 DESIGN.md / PRODUCT.md 必红」。
+    """
+
+    CI_YML = REPO_ROOT / ".github/workflows/ci.yml"
+    DOCS_YML = REPO_ROOT / ".github/workflows/docs.yml"
+
+    def test_real_tree_lists_cover_all_root_markdown(self) -> None:
+        """真实清单必须覆盖根目录全部 tracked *.md（含 DESIGN.md / PRODUCT.md）。"""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import evaluate_docs_only_paths, parse_on_path_lists  # noqa: E402
+
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.md"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
+        root_md = sorted(p for p in out.stdout.decode("utf-8").split("\0") if p and "/" not in p)
+        self.assertIn("DESIGN.md", root_md)
+        self.assertIn("PRODUCT.md", root_md)
+
+        findings = evaluate_docs_only_paths(
+            root_md,
+            parse_on_path_lists(self.CI_YML.read_text(encoding="utf-8")),
+            parse_on_path_lists(self.DOCS_YML.read_text(encoding="utf-8")),
+        )
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_missing_design_md_in_ci_paths_ignore_is_red(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import evaluate_docs_only_paths  # noqa: E402
+
+        findings = evaluate_docs_only_paths(
+            ["DESIGN.md", "PRODUCT.md"],
+            {"push.paths-ignore": ["PRODUCT.md", "README.md"]},
+            {
+                "push.paths": ["DESIGN.md", "PRODUCT.md"],
+                "pull_request.paths": ["DESIGN.md", "PRODUCT.md"],
+            },
+        )
+        self.assertTrue(
+            any("DESIGN.md" in f and "on.push.paths-ignore" in f for f in findings),
+            findings,
+        )
+
+    def test_missing_product_md_in_docs_paths_is_red(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import evaluate_docs_only_paths  # noqa: E402
+
+        findings = evaluate_docs_only_paths(
+            ["DESIGN.md", "PRODUCT.md"],
+            {"push.paths-ignore": ["DESIGN.md", "PRODUCT.md"]},
+            {
+                "push.paths": ["DESIGN.md"],
+                "pull_request.paths": ["DESIGN.md", "PRODUCT.md"],
+            },
+        )
+        self.assertTrue(
+            any("PRODUCT.md" in f and "docs.yml on.push.paths" in f for f in findings),
+            findings,
+        )
+
+    def test_missing_design_md_in_docs_pull_request_paths_is_red(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import evaluate_docs_only_paths  # noqa: E402
+
+        findings = evaluate_docs_only_paths(
+            ["DESIGN.md", "PRODUCT.md"],
+            {"push.paths-ignore": ["DESIGN.md", "PRODUCT.md"]},
+            {
+                "push.paths": ["DESIGN.md", "PRODUCT.md"],
+                "pull_request.paths": ["PRODUCT.md"],
+            },
+        )
+        self.assertTrue(
+            any("DESIGN.md" in f and "docs.yml on.pull_request.paths" in f for f in findings),
+            findings,
+        )
+
+    def test_anchor_alias_is_resolved_for_docs_pull_request(self) -> None:
+        """docs.yml 的 `paths: &docs_paths` / `paths: *docs_paths` 必须被解析成同一份清单。"""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import parse_on_path_lists  # noqa: E402
+
+        parsed = parse_on_path_lists(
+            "name: Docs\n"
+            "on:\n"
+            "  push:\n"
+            "    branches: [main]\n"
+            "    paths: &docs_paths\n"
+            '      - "docs/**"\n'
+            '      - "DESIGN.md"\n'
+            "  pull_request:\n"
+            "    paths: *docs_paths\n"
+        )
+        self.assertEqual(parsed["push.paths"], ["docs/**", "DESIGN.md"])
+        self.assertEqual(parsed["pull_request.paths"], ["docs/**", "DESIGN.md"])
+
+    def test_root_tracked_markdown_helper_matches_git(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import root_tracked_markdown  # noqa: E402
+
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.md"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
+        expected = sorted(p for p in out.stdout.decode("utf-8").split("\0") if p and "/" not in p)
+        self.assertEqual(root_tracked_markdown(REPO_ROOT), expected)
+
+    def test_stdlib_parser_matches_pyyaml_for_path_filters(self) -> None:
+        """行扫描解析必须与真 YAML 解析一致（含 docs.yml 的 anchor/alias）。"""
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("pyyaml not installed (expected in the CI preflight phase)")
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import parse_on_path_lists  # noqa: E402
+
+        ci_text = self.CI_YML.read_text(encoding="utf-8")
+        ci_ref = yaml.safe_load(ci_text)
+        ci_on = ci_ref.get("on") or ci_ref.get(True)
+        self.assertEqual(
+            parse_on_path_lists(ci_text)["push.paths-ignore"],
+            ci_on["push"]["paths-ignore"],
+        )
+
+        docs_text = self.DOCS_YML.read_text(encoding="utf-8")
+        docs_ref = yaml.safe_load(docs_text)
+        docs_on = docs_ref.get("on") or docs_ref.get(True)
+        mine = parse_on_path_lists(docs_text)
+        self.assertEqual(mine["push.paths"], docs_on["push"]["paths"])
+        self.assertEqual(mine["pull_request.paths"], docs_on["pull_request"]["paths"])
+
+
 if __name__ == "__main__":
     unittest.main()
