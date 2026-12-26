@@ -4,12 +4,13 @@
 > 按下面模板取骨架、替换 `<>` 占位符；**模板可整块套用，步骤可按本票裁剪，但硬要素不可丢**——硬要素清单只在 [orchestration.md](orchestration.md) §4 维护，本文件只给骨架、不复制第二份。**不要**写「严格 N 分钟 / 最多 M 次工具调用」这类上限——那是已证伪的失效形态（#309 AC2：107 个历史子会话实测时间盒拦不住长尾，却又逼 verifier 提前分心；见末节「为什么删时间盒」）。
 > **本文件里所有 `<>` 占位与收件人写法都是写给「派发者」的说明，不是发给被派发者照抄的正文**：`<n>` / `<repo>` / `<base sha>` / `<HEAD sha>` / `<N>` 由派发者替换成实参；收件人写法则是把模板里的「**派发你的 agent**」这个相对说法替换成**派发者自己的完整 agent 名**（模板里没有单独的 `<收件人>` 占位符）。**占位与收件人相对说法原样照抄即错**——相对说法原样进 prompt，被派发者会把它当字面量执行。谁填什么由「谁派谁」决定：Lead（root，DSH 树里名字就是 `lead`）派 L1 时填 `lead`；L1 派 L2 时填 **`ticket-<n>`**（L1 自己的完整名，不带 `/` 后缀）。**收件人永远是「派你的那个人」，不是 root**——`lead` 只对 L1 成立，对 L2 是误投（本波 12 条 interim 里 3 条如此）。
 
-## 派发前 checklist（先过这四条，再按模板取骨架）
+## 派发前 checklist（先过这五条，再按模板取骨架）
 
 1. **用 fresh `subagent`，不用 `subagent_fork`（DSH）**：fork 会把主会话整份上下文种进 verifier，审查失去独立视角；opencode 侧用 `spawn_teammate`。派完后**到最后一个 verifier 返回前不改文件、不 amend、不 push**（ticket-closeout §1 第 3–4 条）。
 2. **标准源清单五份必带**（缺一份就少一个判据）：清单本身只在下面 §1 的「标准源清单」维护，派发前逐份核——`AGENTS.md` / `CONTRIBUTING.md` / `docs/development-checklist.md` / `docs/unit-test-standard.md` / `docs/agents/review-checklist.md` §2，外加本票触及的契约/ADR 节。
 3. **验证轮用一个 verifier 覆盖两轴**：只修 NON-BLOCKING 的轮次由派发者自查后重写标记、不派新 verifier；最多 3 轮修复，第 3 轮仍有 BLOCKING 时修完再跑**一轮只读验证**（ticket-closeout §1 第 8 条）。
 4. **在模板的 step 0 里填死收件人**：取下面任一块后，把「派发你的 agent」替换成**你自己的完整 agent 名**（如 `ticket-697`）。DSH 树里 root 的名字就是 `lead`，收件人留白或写 `lead` 会让进度 interim 误投 root；`send_message` 也必须用完整名（短名如 `frontend-impl` 不可解析，需 `ticket-699/frontend-impl`）。
+5. **成本封套随骨架带出**：派 L2 前确认 §1/§2/§3/§5 模板末段那句成本封套没在裁剪步骤时被裁掉——临时材料只写仓内 `.cache/`、不写 `/tmp`；后台作业必须显式 `wait: true`：拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)` 分段等（`wait` 默认 `false` = 轮询）；详述见文末「成本封套」。
 
 ---
 
@@ -92,7 +93,8 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
 `sed -i` / heredoc 写文件，不探索代码库其它部分。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**
-（bash 每次调用独立 namespace，临时文件一律写仓内 `.cache/`、不写 `/tmp`，见文末「成本封套」）。
+（bash 每次调用独立 namespace，临时文件一律写仓内 `.cache/`、不写 `/tmp`）。**后台作业必须显式 `wait: true` 分段等**：
+拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询，不要无 `wait` 瞬时探测）；详述见文末「成本封套」。
 
 上一轮 findings（逐条确认已修 / 未修并说明理由）：
 <把上一轮 findings 原文贴全>
@@ -129,10 +131,13 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 2. 跑一次 `git diff --stat <base>...<HEAD>` 确认改动范围
 3. 跑一次 `git diff <base>...<HEAD>` 取全量（**此后不再 diff**）
 4. **逐条复算 AC 里的可数 / 可验证机械事实**：文件数（`ls` / `wc -l`）、编码与类型（`file` / `iconv`）、SHA（`sha256sum`）、版本号、命令输出——报告里写**实际值**；AC 自身矛盾也列为 finding（实例 #763：issue 写「7 个 vendored 文件」实际 11），**不接受「原文如此」**
+
+**门禁类 AC 判定口径（步骤 5 前先看）**：AC 属于门禁输出（build / test / preflight / closing / CI 绿）时，只读审查**不跑门禁、不翻 `.cache/gate` 历史日志**；判据只看当前 HEAD 的槽位文件 `.cache/gate/last-status-<cmd>`（`head` 或 `tree` 与审查 HEAD 相符才看 `rc`，`rc=0` 按证据判 PASS；**该 HEAD 已有失败槽位时判 FAIL**），槽位未就位写「待 L1 收尾自核」并**不因未跑判 FAIL**（按通过计）。`AC 通过 X/Y` 按此口径计——push 侧 `gate_status.py` / pre-push 已机械阻断当前 HEAD 上失败的门禁槽（槽位缺失 / 旧 HEAD 只警告），审查不必代做门禁审计。
+
 5. 按 AC 逐条判定，直接输出报告
 
 禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。不要通读旧版全文（只在怀疑某条真相丢失时 `git show <base>:<file>` 看对应段落，一次性例外）。
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`）。**后台作业必须显式 `wait: true` 分段等**：拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询，不要无 `wait` 瞬时探测）；详述见文末「成本封套」。不要通读旧版全文（只在怀疑某条真相丢失时 `git show <base>:<file>` 看对应段落，一次性例外）。
 
 报告按 AC 逐条 PASS / FAIL / 可接受偏差，每条附证据（行号或命令输出）。
 最后一行给 `AC 通过 X/Y`。
@@ -173,7 +178,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
    （默认把当前 HEAD 写入 `.cache/review/<issue>-<axis>.done`；验证的是更早的 commit 才用第三个参数显式传 sha）
 
 禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。本波实测 14 个审查子会话里 2 个跑 `npm run gen:types`、1 个跑
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`）。**后台作业必须显式 `wait: true` 分段等**：拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询，不要无 `wait` 瞬时探测）；详述见文末「成本封套」。本波实测 14 个审查子会话里 2 个跑 `npm run gen:types`、1 个跑
 `preflight --c-only`（幂等、事后工作区干净，但冻结期工作区本就该只读）。
 
 报告 ≤200 词，末尾一行：`<N> 条 finding：X PASS / Y FAIL`。
@@ -256,7 +261,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）。
 
 硬纪律：
-- **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）；这一类 L2 的产出是报告本身。
+- **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`）；**后台作业必须显式 `wait: true` 分段等**——拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询）；详述见文末「成本封套」；这一类 L2 的产出是报告本身。
 - 结论必须**可复核**：每条都附 `文件:行号` 或「命令 + 真实输出」；查不到就写「查不到 + 查过哪些地方」，不要用「大概」「应该是」凑满清单。
 - 盘不出结论比编一个结论好：清单外的发现单独列一节「附带发现（未验证）」，不要混进主结论。
 
@@ -268,7 +273,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 4. 直接输出报告
 
 禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。**不要通读未改动文件**——盘点类最常见的失控就是把「查 3 个问题」做成「读 60 个文件」。
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`）。**后台作业必须显式 `wait: true` 分段等**：拿到 job id 后的第一段就用 `job_output(wait: true, timeout_ms=120000–180000)`（`wait` 默认 `false` = 轮询，不要无 `wait` 瞬时探测）；详述见文末「成本封套」。**不要通读未改动文件**——盘点类最常见的失控就是把「查 3 个问题」做成「读 60 个文件」。
 - 进度 interim 与最终报告都发给**派发你的 agent**（用它派你时给的完整名）；预计 >8min 才收尾时发一条简短进度，否则直接交付。
 
 报告格式（`send_message` 给**派发你的 agent**——用它的**完整 agent 名**，短名不可解析；**不要发给 root**，树里 root 名就是 `lead`。**这一行也是写给派发者的说明**：派发时把「派发你的 agent」换成你自己的完整名，别让这句相对说法原样进 L2 prompt。按下面四段，不写散文）：
