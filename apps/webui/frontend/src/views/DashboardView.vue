@@ -190,7 +190,10 @@ const visiblePositionRows = computed<DashboardPositionRow[]>(() => (
 //   隐藏的行）测宽并夹 64–640px；超 640px 截断省略 + title 全文；拖拽 / 键盘覆盖 64–1200px；
 //   双击手柄清该列覆盖回到自适应。「恢复默认」toast 撤销复用共享胶水 useTdColumnSettings。
 
-/** 12 个多空明细列的 key（顺序与 `TD_POSITION_DETAIL_COLUMNS` / `detailTexts` 下标一一对应） */
+/**
+ * 12 个多空持仓列的 key（顺序必须与 `TD_POSITION_DETAIL_COLUMNS` / `row.detailTexts` 下标一致；
+ * 两处同序由 #1177 DashboardView.spec 的 12 格取值断言逐列钉住，改序错配会直接红）。
+ */
 const POSITION_DETAIL_KEYS = [
   'longTotal', 'longToday', 'longYesterday', 'longFrozen', 'longOpenPrice', 'longPrice',
   'shortTotal', 'shortToday', 'shortYesterday', 'shortFrozen', 'shortOpenPrice', 'shortPrice',
@@ -277,7 +280,7 @@ const { columnSettingsOpen: positionColumnSettingsOpen, restoreColumnDefaults: r
 
 /**
  * 空态行的 colspan：4 个固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓）+ 当前可见
- * 可调列（账户 + 多空明细）+ 管理员「操作」列；全隐藏时保底 1（colspan=0 非法）。
+ * 可调列（账户 + 多空持仓列）+ 管理员「操作」列；全隐藏时保底 1（colspan=0 非法）。
  */
 const positionColumnCount = computed(() => Math.max(
   1,
@@ -537,9 +540,9 @@ const { columnSettingsOpen: fundColumnSettingsOpen, restoreColumnDefaults: resto
 const fundEmptyColspan = computed(() => Math.max(1, visibleFundColumns.value.length))
 
 /**
- * 仪表盘两表共用的列设置入口 / 面板文案（#1122）：
+ * 仪表盘三表（资金 / 委托 / 持仓）共用的列设置入口 / 面板文案（#1122 / #1177）：
  * - 入口可访问名与交易数据页「列」按钮（TdExportToolbar）一致；
- * - 面板引导文案不含交易数据页的「导出始终包含全部列」承诺——仪表盘两表没有导出。
+ * - 面板引导文案不含交易数据页的「导出始终包含全部列」承诺——仪表盘三表没有导出。
  */
 const COLUMN_SETTINGS_ARIA_LABEL = '列设置：显示与顺序'
 const DASHBOARD_COLUMN_SETTINGS_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'

@@ -173,7 +173,7 @@ export interface TdPositionSide {
  * 面板展示行：**一行 = (account_id, instrument_id)**（用户确认的界面口径）。
  *
  * 契约的持仓行是 `(account, instrument, direction)` 三元组；面板把同一合约的多空两条
- * 合成一行，默认只显示轧差后的账户净仓，多/空明细放进可展开详情列。
+ * 合成一行，默认只显示轧差后的账户净仓，多/空明细进多空持仓列（列设置，#1177 起默认隐藏）。
  */
 export interface TdPositionGroup {
   /** 展示行 key = `account_id|instrument_id` */
@@ -185,7 +185,7 @@ export interface TdPositionGroup {
   date: string
   /** 账户净仓 = 多总量 − 空总量（正为多、负为空、零为平） */
   netVolume: number
-  /** 多方向明细；无多仓 = null（详情列显示占位） */
+  /** 多方向明细；无多仓 = null（多空持仓列显示占位） */
   long: TdPositionSide | null
   /** 空方向明细；无空仓 = null */
   short: TdPositionSide | null
@@ -278,13 +278,13 @@ export function groupPositionRows(rows: readonly TdPositionRow[]): TdPositionGro
   return Array.from(byPair.values())
 }
 
-/** 详情列（默认隐藏；用户勾选后显示）：多方 6 列 + 空方 6 列，共 12 列（用户确认口径） */
+/** 多空持仓列（默认隐藏；用户按列设置勾选后显示）：多方 6 列 + 空方 6 列，共 12 列（用户确认口径） */
 export const TD_POSITION_DETAIL_COLUMNS = [
   '多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
   '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价',
 ] as const
 
-/** 单方向明细 → 详情列 6 个单元格值；该方向无持仓时全部显示占位（不显示 0） */
+/** 单方向明细 → 多空持仓列 6 个单元格值；该方向无持仓时全部显示占位（不显示 0） */
 function sideDetailTexts(side: TdPositionSide | null): string[] {
   if (side === null) {
     return Array.from({ length: 6 }, () => TD_UNAVAILABLE_TEXT)
@@ -299,7 +299,7 @@ function sideDetailTexts(side: TdPositionSide | null): string[] {
   ]
 }
 
-/** 详情列单元格值（顺序 = {@link TD_POSITION_DETAIL_COLUMNS}） */
+/** 多空持仓列单元格值（顺序 = {@link TD_POSITION_DETAIL_COLUMNS}） */
 export function positionDetailTexts(group: TdPositionGroup): string[] {
   return [...sideDetailTexts(group.long), ...sideDetailTexts(group.short)]
 }

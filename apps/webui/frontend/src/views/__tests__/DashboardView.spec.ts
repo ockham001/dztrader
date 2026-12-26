@@ -441,7 +441,8 @@ describe('DashboardView', () => {
   })
 
   // ===== #1122：仪表盘委托 / 资金表列定制（父票 #1117；契约 rest §4「列定制」）=====
-  describe('#1122 仪表盘列定制（委托 / 资金两表）', () => {
+  // #1177：持仓表列定制并入本 describe（复用列设置 / 同步 helper 与独立测宽 oracle）
+  describe('#1122 仪表盘列定制（委托 / 资金两表；#1177 持仓表并入）', () => {
     /** 声明顺序（= 默认生效顺序）；「操作」列仅 admin 时进入可用列集合、追加末位 */
     const ORDERS_KEYS = [
       'contract', 'source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status',
@@ -453,7 +454,7 @@ describe('DashboardView', () => {
       'account', 'status', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
     ]
     const FUNDS_LABELS = ['账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金']
-    /** 仪表盘两表没有导出：传入不含「导出」承诺的引导文案（L1 约定原文） */
+    /** 仪表盘三表（资金 / 委托 / 持仓）没有导出：传入不含「导出」承诺的引导文案（L1 约定原文） */
     const DASHBOARD_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
 
     type Panel = 'orders' | 'funds' | 'positions'
@@ -2354,7 +2355,7 @@ describe('DashboardView', () => {
 
   // ---- #249：持仓面板接真实数据 ----
 
-  it('持仓面板默认只显示核心列 + 账户列，12 个多空明细列默认隐藏（#1177 列设置，无「详情」勾选）', async () => {
+  it('持仓面板默认只显示核心列 + 账户列，12 个多空持仓列默认隐藏（#1177 列设置，无「详情」勾选）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
       position({ instrument_id: 'rb2601', direction: 'Short', volume: 2, seq: 11 }),
@@ -2439,7 +2440,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('未知方向与已知多空并存时净仓照常轧差，但仍标「未知」（未知量不计入；多空明细由列设置展示）', async () => {
+  it('未知方向与已知多空并存时净仓照常轧差，但仍标「未知」（未知量不计入；多空持仓列由列设置展示）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
       position({ instrument_id: 'rb2601', direction: 'Short', volume: 2, seq: 11 }),
@@ -2449,8 +2450,8 @@ describe('DashboardView', () => {
 
     const cell = w.get('[data-test="position-row-net"]')
     expect(cell.text()).toBe('未知')
-    // 多空明细列仍能看到真实的多空明细（未知行不参与，但也没被丢掉）：
-    // 明细 12 列 = 多 6 列 + 空 6 列，首列（多总）= 5、第七列（空总）= 2。
+    // 多空持仓列仍能看到真实的多空明细（未知行不参与，但也没被丢掉）：
+    // 12 列 = 多 6 列 + 空 6 列，首列（多总）= 5、第七列（空总）= 2。
     await openPositionSettings(w)
     await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
     await closeColumnSettings()
