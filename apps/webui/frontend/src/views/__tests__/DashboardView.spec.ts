@@ -1721,11 +1721,96 @@ describe('DashboardView', () => {
         await flushPromises()
         await nextTick()
         // 覆盖列 source 保持 360（自适应已涨到 50 字符 400 + 24 = 424）；
-        // 未覆盖列 contract 跟随新数据涨到 30 字符 240 + 24 = 264
+        // 未覆盖列 contract 跟随新数据涨到 30 字符 240 + 图标占位 29 + 24 = 293
         expect(headWidth(w, 'orders', 'source')).toBe(360)
-        expect(headWidth(w, 'orders', 'contract')).toBe(264)
+        expect(headWidth(w, 'orders', 'contract')).toBe(293)
         expect(headWidth(w, 'orders', 'price')).toBe(136)
         expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 360 })
+        w.unmount()
+      })
+
+      it('合约列测量计入状态图标占位（图标 12px 盒 + 空格）；图标在单元格内、title 只给合约全文', async () => {
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: 'C'.repeat(70), status: 'NotTraded' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
+        const w = await mountDashboard()
+
+        // 70 ASCII × 8 = 560 + 图标保守占位 29 + 内边距 24 = 613（未封顶；不含图标会是 584）
+        expect(headWidth(w, 'orders', 'contract')).toBe(613)
+        const row = w.get('[data-test="dashboard-order-row"]')
+        const contractCell = cell(row, 'orders', 'contract')
+        expect(contractCell.find('.order-status-icon').text()).toBe('◷')
+        // 默认宽度 = 内容 + 内边距 → 文本恰好放下，不截断 → 无 td title（行级 title 仍生效）
+        expect(contractCell.attributes('title')).toBeUndefined()
+        expect(row.attributes('title')).toBe('双击或按 Enter 撤单')
+        w.unmount()
+      })
+
+      it('合约列移出首列 + 窄覆盖：实际已省略时 title 给合约全文（修 #1175 Standards BLOCKING）', async () => {
+        // 预置：source 排首列、contract 排第二列；contract 覆盖 64px（窄于图标 + 合约文本）
+        const movedOrder = ['source', 'contract', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action']
+        localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+          'dashboard:orders': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: movedOrder,
+            visible: movedOrder,
+            widths: { contract: COLUMN_WIDTH_OVERRIDE_MIN },
+          },
+        }))
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: 'rb2601', strategy_id: '/manual', status: 'NotTraded' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
+        const w = await mountDashboard()
+
+        expect(headKeys(w, 'orders')).toEqual(movedOrder)
+        const row = w.get('[data-test="dashboard-order-row"]')
+        const contractCell = cell(row, 'orders', 'contract')
+        expect((contractCell.element as HTMLElement).style.width).toBe(`${COLUMN_WIDTH_OVERRIDE_MIN}px`)
+        // 实际内容：图标 12px + 空格 + 'rb2601' 48px = ~64px > 64 - 24 = 40px → 省略；title 给合约全文
+        expect(contractCell.find('.order-status-icon').exists()).toBe(true)
+        expect(contractCell.attributes('title')).toBe('rb2601')
+        // 相邻 source 列未截断 → 无 td title
+        expect(cell(row, 'orders', 'source').attributes('title')).toBeUndefined()
+        w.unmount()
+      })
+
+      it('超长合约封顶 640 + title 全文；表头 / 单元格内层 max-width = 列宽 - 24（真实 auto 布局才截断）', async () => {
+        const longContract = 'C'.repeat(100) // 29 + 800 + 24 → 封顶 640
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 42, instrument_id: longContract, status: 'AllTraded' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a' }),
+        ]))
+        const w = await mountDashboard()
+
+        expect(headWidth(w, 'orders', 'contract')).toBe(640)
+        const contractCell = cell(w.get('[data-test="dashboard-order-row"]'), 'orders', 'contract')
+        expect(contractCell.attributes('title')).toBe(longContract)
+
+        // 内层文本容器由 TableTextCell 给出 max-width = 列宽 - 24（表头与数据单元格同源）
+        for (const key of ORDERS_KEYS_ADMIN) {
+          const width = headWidth(w, 'orders', key)
+          const headWrap = w.get(`[data-test="dashboard-orders-head-${key}"] .ds-table__cell-text`)
+          expect((headWrap.element as HTMLElement).style.maxWidth, `orders/${key}`).toBe(`${width - 24}px`)
+          const cellWrap = cell(w.get('[data-test="dashboard-order-row"]'), 'orders', key).find('.ds-table__cell-text')
+          expect((cellWrap.element as HTMLElement).style.maxWidth, `orders/${key} cell`).toBe(`${width - 24}px`)
+        }
+        expect((w.get('[data-test="dashboard-orders-head-contract"] .ds-table__cell-text').element as HTMLElement).style.maxWidth)
+          .toBe('616px')
+        // 表头 title 恒给列标签全文（覆盖窄于表头 / 表头省略时悬停可见）
+        expect(w.get('[data-test="dashboard-orders-head-contract"]').attributes('title')).toBe('合约')
+
+        // 资金表同样：表头与单元格内层 max-width = 列宽 - 24
+        for (const key of FUNDS_KEYS) {
+          const width = headWidth(w, 'funds', key)
+          const headWrap = w.get(`[data-test="dashboard-funds-head-${key}"] .ds-table__cell-text`)
+          expect((headWrap.element as HTMLElement).style.maxWidth, `funds/${key}`).toBe(`${width - 24}px`)
+          const cellWrap = cell(fundRow(w, 'acc_a'), 'funds', key).find('.ds-table__cell-text')
+          expect((cellWrap.element as HTMLElement).style.maxWidth, `funds/${key} cell`).toBe(`${width - 24}px`)
+        }
         w.unmount()
       })
 

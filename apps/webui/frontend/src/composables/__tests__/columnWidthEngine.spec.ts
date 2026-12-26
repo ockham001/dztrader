@@ -95,7 +95,6 @@ describe('estimateTextWidth 确定性估算', () => {
     const text = 'acc_a 主账户'
     const expected = 'acc_a '.length * 8 + '主账户'.length * 13
     expect(estimateTextWidth(text)).toBe(expected)
-    expect(estimateTextWidth(text)).toBe(estimateTextWidth(text))
     // 边界：0x7f（DEL）仍属 ASCII / 半角 → 8px；0x80 起才算非 ASCII 全角
     expect(estimateTextWidth('\x7f')).toBe(8)
     expect(estimateTextWidth('\x80')).toBe(13)
