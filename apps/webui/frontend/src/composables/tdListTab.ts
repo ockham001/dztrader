@@ -180,12 +180,15 @@ export function refreshTdList(store: TdListTabStore): void {
 /**
  * 表格列描述（表头与行共用同一组类）。
  *
- * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不承载列宽**：列宽自 #793
- * 起由 `composables/dataBrowserColumnWidths` 的 `autoColumnWidth()` 给出默认值、由列状态对象
- * `composables/useTableColumnState` 叠加用户拖拽覆盖；表头与数据行同源（同一个 `cellStyle()`
- * 同时给宽度与 flex order），拖拽改宽时两处一起变。
+ * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不承载列宽**：列宽自 #1175
+ * 起由共享列宽引擎 `composables/columnWidthEngine` 的默认公式给出（表头 + 已加载行最宽值，
+ * 夹 64–640px；未接行测量的表缺省按 `kind` 类型基线 + 表头），由列状态对象
+ * `composables/useTableColumnState`（经 `composables/useColumnWidths`）叠加用户拖拽 / 键盘
+ * 覆盖（64–1200px）；表头与数据行同源（同一个 `cellStyle()` 同时给宽度与 flex order），
+ * 拖拽改宽时两处一起变。
  *
- * `kind` 是列宽推导的**类型基线**（见 `tableColumnWidthSpec`），与行内容无关。
+ * `kind` 是列宽推导的**类型基线**（`COLUMN_KIND_MIN_WIDTHS`，见 `columnWidthEngine`），
+ * 与行内容无关。
  */
 export interface TdListColumn {
   key: string
@@ -204,6 +207,18 @@ export interface TdListColumn {
    * #858 成交 / 持仓 / 资金三表），不再有 `@media` + 类名那一代。
    */
   hiddenBelow?: 'md'
+  /**
+   * 默认可见性（#1175；ADR 0095 决策 5，缺省 true）：默认状态与规范化按它决定「新列 / 缺失列」
+   * 的可见性；持久化里已有 `visible` 仍优先。仪表盘持仓表 12 个多空列按 #1177 声明
+   * `defaultVisible=false` 默认隐藏。
+   */
+  defaultVisible?: boolean
+  /** 声明的最小列宽（px）：带输入控件的列声明最小控件宽；与类型基线取大（`columnMinWidth`） */
+  minWidth?: number
+  /** 固定宽列（px）：工具列 / 固定核心列不参与自适应与拖拽，覆盖值忽略 / 丢弃（ADR 0095 决策 4） */
+  fixedWidth?: number
+  /** 表头额外宽度（px）：如表头主键徽标 / 图标占位；参与默认宽度测量 */
+  extraHeaderWidth?: number
 }
 
 /**

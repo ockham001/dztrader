@@ -12,6 +12,7 @@ import {
   useTableColumnWidths,
 } from '../dataBrowserColumnWidths'
 import type { ColumnWidthStorage, TableColumnWidthSpec } from '../dataBrowserColumnWidths'
+import { ADAPTIVE_COLUMN_WIDTH_MAX } from '../columnWidthEngine'
 
 // 列宽公共实现：默认自适应宽度 / 拖拽覆盖 / 「页面 + 列名」localStorage 持久化 / 重置。
 //
@@ -114,14 +115,22 @@ describe('autoColumnWidth 默认自适应列宽', () => {
       .toBeGreaterThan(autoColumnWidth(tradingColumn('k', 'abcdefgh', 'integer')))
   })
 
-  it('主键列额外留出「主键」徽标宽度', () => {
-    const plain = autoColumnWidth(column('instrument_id', 'text', false))
-    const primary = autoColumnWidth(column('instrument_id', 'text', true))
+  it('主键列额外留出「主键」徽标宽度（表头 + 徽标超过类型基线时放大）', () => {
+    // #1175 起默认宽度委托共享引擎：max(表头 + 徽标, 类型基线) + 24——徽标只在「表头 + 28」
+    // 超过类型基线时可见。取 code 列（基线 110）：表头 'instrument_id' 13 字符 = 104 < 110，
+    // 加徽标 28 = 132 > 110。
+    const plain = autoColumnWidth(column('instrument_id', 'code', false))
+    const primary = autoColumnWidth(column('instrument_id', 'code', true))
+    expect(plain).toBe(110 + 24)
+    expect(primary).toBe(132 + 24)
     expect(primary).toBeGreaterThan(plain)
   })
 
   it('超长列名被 clamp 到上限（不会把某一列撑到遮屏）', () => {
-    expect(autoColumnWidth(column('x'.repeat(200), 'text'))).toBe(COLUMN_MAX_WIDTH)
+    // #1175：默认宽度上限是自适应上限 640（不是覆盖上限 1200）；覆盖上限只约束拖拽 / 键盘覆盖
+    expect(autoColumnWidth(column('x'.repeat(200), 'text'))).toBe(ADAPTIVE_COLUMN_WIDTH_MAX)
+    expect(ADAPTIVE_COLUMN_WIDTH_MAX).toBe(640)
+    expect(COLUMN_MAX_WIDTH).toBe(1200)
   })
 })
 

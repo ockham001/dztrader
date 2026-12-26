@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
+import type { Ref } from 'vue'
 import {
   COLUMN_MAX_WIDTH,
   COLUMN_MIN_WIDTH,
@@ -71,6 +72,10 @@ interface TestColumn {
   label: string
   kind: 'text' | 'code' | 'integer' | 'real' | 'date' | 'time'
   hiddenBelow?: 'md'
+  defaultVisible?: boolean
+  minWidth?: number
+  fixedWidth?: number
+  extraHeaderWidth?: number
 }
 
 const COLUMNS: readonly TestColumn[] = [
@@ -958,5 +963,374 @@ describe('useTableColumnState 响应式列集合（#1122）', () => {
     ])
     expect(controller.visibleKeys.value).toEqual(['price', 'action'])
     scope.stop()
+  })
+})
+
+// ===== #1175：defaultVisible 默认可见性 / 固定宽列 / 共享引擎按行测宽 / 单列重置 =====
+
+describe('#1175 defaultVisible 默认可见性', () => {
+  const HIDDEN_COLUMNS: readonly TestColumn[] = [
+    ...COLUMNS,
+    { key: 'longTotal', label: '多总', kind: 'integer', defaultVisible: false },
+  ]
+  const DEFAULT_ORDER = [...COLUMNS.map(column => column.key), 'longTotal']
+  const DEFAULT_VISIBLE = COLUMNS.map(column => column.key)
+
+  it('默认状态：order 含全部列（含默认隐藏列），visible 只含 defaultVisible !== false 的列', () => {
+    expect(defaultTableColumnState(HIDDEN_COLUMNS)).toEqual({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_ORDER,
+      visible: DEFAULT_VISIBLE,
+      widths: {},
+    })
+  })
+
+  it('新增列按 defaultVisible 决定可见性：旧状态里没出现过的默认隐藏列追加到 order 末尾但不进 visible', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: COLUMNS.map(column => column.key),
+      visible: COLUMNS.map(column => column.key),
+      widths: { date: 160 },
+    }, HIDDEN_COLUMNS)
+    expect(state.order).toEqual(DEFAULT_ORDER)
+    expect(state.visible).toEqual(DEFAULT_VISIBLE)
+    expect(state.widths).toEqual({ date: 160 })
+  })
+
+  it('新增列在列数组中间声明时仍追加到末尾；默认隐藏的新增列不可见', () => {
+    const middleColumns: readonly TestColumn[] = [
+      { key: 'date', label: '日期', kind: 'date' },
+      { key: 'hiddenMid', label: '隐藏中列', kind: 'integer', defaultVisible: false },
+      { key: 'price', label: '价格', kind: 'real' },
+      { key: 'shownNew', label: '新增可见', kind: 'text' },
+    ]
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: ['price', 'date'],
+      visible: ['price'],
+      widths: {},
+    }, middleColumns)
+    expect(state.order).toEqual(['price', 'date', 'hiddenMid', 'shownNew'])
+    // price 旧状态里出现过且在 visible → 可见；date 出现过但不在 visible → 保持隐藏；
+    // hiddenMid 新增 + defaultVisible=false → 隐藏；shownNew 新增 + 缺省 true → 可见
+    expect(state.visible).toEqual(['price', 'shownNew'])
+  })
+
+  it('持久化已有 visible 优先：旧状态里显式隐藏的列保持隐藏、显式显示的默认隐藏列保持可见', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_ORDER,
+      visible: ['date', 'time', 'account', 'accountId', 'longTotal'],
+      widths: {},
+    }, HIDDEN_COLUMNS)
+    expect(state.visible).toEqual(['date', 'time', 'account', 'accountId', 'longTotal'])
+    // price 在 order 里出现过但不在 visible → 保持隐藏；longTotal 被用户勾显 → 保持可见
+    expect(state.visible).not.toContain('price')
+    expect(state.visible).toContain('longTotal')
+  })
+
+  it('旧状态里已有默认隐藏列但未勾显（order 有、visible 无）→ 保持隐藏，不被当成新增列置可见', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_ORDER,
+      visible: DEFAULT_VISIBLE,
+      widths: {},
+    }, HIDDEN_COLUMNS)
+    expect(state.visible).toEqual(DEFAULT_VISIBLE)
+    expect(state.visible).not.toContain('longTotal')
+  })
+
+  it('visible 字段缺失 / 非数组 / 混入非字符串 → 回落默认可见性（defaultVisible，不是全部可见）', () => {
+    const raws: unknown[] = [
+      { version: TABLE_COLUMN_STATE_VERSION, order: DEFAULT_ORDER, widths: { price: 240 } },
+      { version: TABLE_COLUMN_STATE_VERSION, order: DEFAULT_ORDER, visible: 'garbage', widths: {} },
+      { version: TABLE_COLUMN_STATE_VERSION, order: DEFAULT_ORDER, visible: [1, 2], widths: {} },
+    ]
+    for (const raw of raws) {
+      const state = normalizeTableColumnState(raw, HIDDEN_COLUMNS)
+      expect(state.order).toEqual(DEFAULT_ORDER)
+      expect(state.visible).toEqual(DEFAULT_VISIBLE)
+      expect(state.visible).not.toContain('longTotal')
+    }
+    // 宽度仍被保留（回落只影响显隐字段）
+    expect(normalizeTableColumnState(raws[0], HIDDEN_COLUMNS).widths).toEqual({ price: 240 })
+  })
+
+  it('显式空 visible（用户隐藏全部列）仍是合法状态，默认隐藏列也不复活', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_ORDER,
+      visible: [],
+      widths: {},
+    }, HIDDEN_COLUMNS)
+    expect(state.visible).toEqual([])
+  })
+
+  it('restoreDefaults 回到默认状态（含默认隐藏列保持隐藏）；applyState 撤销可恢复', () => {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState({
+      pageId: PAGE,
+      columns: HIDDEN_COLUMNS,
+      adapter,
+      isNarrow: () => false,
+    })
+    controller.setColumnVisible('longTotal', true)
+    controller.moveColumnUp('price')
+    controller.nudgeColumnWidth(
+      { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
+      COLUMNS[0]!,
+    )
+    expect(controller.visibleKeys.value).toContain('longTotal')
+    const before = controller.state.value
+
+    const previous = controller.restoreDefaults()
+    expect(previous).toEqual(before)
+    expect(controller.state.value).toEqual(defaultTableColumnState(HIDDEN_COLUMNS))
+    expect(controller.visibleColumns.value.map(column => column.key)).toEqual(DEFAULT_VISIBLE)
+
+    controller.applyState(previous)
+    expect(controller.visibleKeys.value).toContain('longTotal')
+    expect(controller.visibleKeys.value).toContain('price')
+  })
+})
+
+describe('#1175 fixedWidth 固定宽列', () => {
+  const FIXED_COLUMNS: readonly TestColumn[] = [
+    ...COLUMNS,
+    { key: 'select', label: '选择', kind: 'code', fixedWidth: 24 },
+  ]
+
+  function setupFixed(seed?: Record<string, unknown>) {
+    const storage = new MemoryStorage()
+    if (seed !== undefined) storage.seed(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({ [PAGE]: seed }))
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState({
+      pageId: PAGE,
+      columns: FIXED_COLUMNS,
+      adapter,
+      isNarrow: () => false,
+    })
+    return { storage, controller }
+  }
+
+  it('normalize 丢弃固定宽列的 widths 覆盖，保留其它列覆盖', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: FIXED_COLUMNS.map(column => column.key),
+      visible: FIXED_COLUMNS.map(column => column.key),
+      widths: { select: 300, date: 200, price: 5000 },
+    }, FIXED_COLUMNS)
+    expect(state.widths).toEqual({ date: 200, price: COLUMN_MAX_WIDTH })
+    expect(state.widths).not.toHaveProperty('select')
+  })
+
+  it('固定宽压过覆盖与自适应（纯函数 + 控制器）', () => {
+    const selectColumn = FIXED_COLUMNS[FIXED_COLUMNS.length - 1]!
+    const base = defaultTableColumnState(FIXED_COLUMNS)
+    expect(tableColumnWidth({ ...base, widths: { select: 300 } }, selectColumn)).toBe(24)
+    expect(tableColumnWidth(base, selectColumn)).toBe(24)
+
+    const { controller } = setupFixed({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: FIXED_COLUMNS.map(column => column.key),
+      visible: FIXED_COLUMNS.map(column => column.key),
+      widths: { select: 300, date: 200 },
+    })
+    // 持久化残留的固定列覆盖在载入规范化时被丢弃
+    expect(controller.state.value.widths).toEqual({ date: 200 })
+    expect(controller.adaptiveWidthOf(selectColumn)).toBe(24)
+    expect(controller.columnWidthOf(selectColumn)).toBe(24)
+    expect(controller.cellStyle('select')).toEqual({ width: '24px', order: 6 })
+  })
+
+  it('固定宽列不参与拖拽 / 键盘覆盖：不进入拖拽会话、不写覆盖、不持久化', () => {
+    const { storage, controller } = setupFixed({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: FIXED_COLUMNS.map(column => column.key),
+      visible: FIXED_COLUMNS.map(column => column.key),
+      widths: {},
+    })
+    const selectColumn = FIXED_COLUMNS[FIXED_COLUMNS.length - 1]!
+    const dateColumn = FIXED_COLUMNS[0]!
+    storage.writes = 0
+
+    const down = new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true, cancelable: true })
+    controller.startColumnResize(down, selectColumn)
+    expect(controller.isColumnResizing.value).toBe(false)
+    expect(down.defaultPrevented).toBe(false)
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 300 }))
+    expect(controller.columnWidthOf(selectColumn)).toBe(24)
+    expect(controller.state.value.widths).toEqual({})
+
+    const left = { key: 'ArrowLeft', preventDefault: vi.fn() } as unknown as KeyboardEvent
+    const right = { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent
+    expect(controller.nudgeColumnWidth(left, selectColumn)).toBe(false)
+    expect(controller.nudgeColumnWidth(right, selectColumn)).toBe(false)
+    expect(controller.state.value.widths).toEqual({})
+    expect(storage.writes).toBe(0)
+
+    // 非固定列仍可正常键盘覆盖（对照：不是整张表都禁用了覆盖）
+    expect(controller.nudgeColumnWidth(
+      { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
+      dateColumn,
+    )).toBe(true)
+    expect(controller.state.value.widths).toEqual({ date: 104 + 24 + COLUMN_WIDTH_STEP })
+  })
+})
+
+describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注入 measure）', () => {
+  interface TestRow {
+    id: number
+    cells: Record<string, string>
+  }
+  /** 独立 oracle：每字符 10px；列宽 = clamp(max(表头, 行最宽, 类型基线) + 24, 64, 640) */
+  const measure = (text: string): number => text.length * 10
+
+  function setupAdaptive(columns: Ref<readonly TestColumn[]>, rows: Ref<readonly TestRow[]>) {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: PAGE,
+      columns,
+      adapter,
+      isNarrow: () => false,
+      loadedRows: rows,
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      measureText: measure,
+    })
+    return { storage, controller }
+  }
+
+  it('无行数据：按表头 + 类型基线（日期 104+24 / 时间 88+24 / 账户 code 110+24 / 价格 real 112+24）', () => {
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const rows = ref<readonly TestRow[]>([])
+    const { controller } = setupAdaptive(columns, rows)
+    expect(COLUMNS.map(column => controller.columnWidthOf(column))).toEqual([
+      128, 112, 134, 134, 136,
+    ])
+    expect(COLUMNS.map(column => controller.adaptiveWidthOf(column))).toEqual([
+      128, 112, 134, 134, 136,
+    ])
+  })
+
+  it('已加载行该列最宽值撑宽列宽；其它列不受影响', () => {
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const rows = ref<readonly TestRow[]>([
+      { id: 1, cells: { price: '1', account: 'acc_a' } },
+      { id: 2, cells: { price: 'x'.repeat(20), account: 'acc_b' } },
+    ])
+    const { controller } = setupAdaptive(columns, rows)
+    // price：行最宽 20 字符 = 200 > real 基线 112 → 200 + 24
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(224)
+    // account：行值 5 字符 = 50 < code 基线 110 → 134
+    expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(134)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+  })
+
+  it('loadedRows 变化 → 自适应重算（只按已加载行集合）', async () => {
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const rows = ref<readonly TestRow[]>([{ id: 1, cells: { price: '1' } }])
+    const { controller } = setupAdaptive(columns, rows)
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(136)
+
+    rows.value = [{ id: 1, cells: { price: 'x'.repeat(30) } }]
+    await nextTick()
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(300 + 24)
+    expect(controller.adaptiveWidthOf(COLUMNS[4]!)).toBe(300 + 24)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+  })
+
+  it('覆盖优先于自适应且不随新数据变化（新数据只撑宽未覆盖列）', async () => {
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const rows = ref<readonly TestRow[]>([{ id: 1, cells: { price: '1' } }])
+    const { storage, controller } = setupAdaptive(columns, rows)
+    const priceColumn = COLUMNS[4]!
+    controller.nudgeColumnWidth(
+      { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
+      priceColumn,
+    )
+    expect(controller.columnWidthOf(priceColumn)).toBe(136 + COLUMN_WIDTH_STEP)
+    const storedAfterNudge = storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)
+    expect(JSON.parse(storedAfterNudge ?? '{}')[PAGE].widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+    storage.writes = 0
+
+    // 新数据到达：自适应涨到 300 + 24，覆盖值仍是 152
+    rows.value = [{ id: 2, cells: { price: 'x'.repeat(30), account: 'x'.repeat(20) } }]
+    await nextTick()
+    expect(controller.adaptiveWidthOf(priceColumn)).toBe(324)
+    expect(controller.columnWidthOf(priceColumn)).toBe(136 + COLUMN_WIDTH_STEP)
+    // account 未被覆盖 → 跟随新数据从 134 涨到 224
+    expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(224)
+    // 覆盖不因数据变化重写存储
+    expect(storage.writes).toBe(0)
+    expect(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(storedAfterNudge)
+  })
+
+  it('列集合变化 → 自适应重算（新增列获得自己的默认宽度）', async () => {
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const rows = ref<readonly TestRow[]>([{ id: 1, cells: { price: '1' } }])
+    const { controller } = setupAdaptive(columns, rows)
+
+    const extra: TestColumn = { key: 'extra', label: '附加列', kind: 'text' }
+    columns.value = [...COLUMNS, extra]
+    await nextTick()
+    // 新列：表头 3 字符 = 30 < text 基线 150 → 174；既有列宽度不变
+    expect(controller.columnWidthOf(extra)).toBe(174)
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(136)
+  })
+
+  it('resetColumnWidth 单列清除：只清该列覆盖并落盘，保留其它覆盖、顺序与显隐', () => {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: PAGE,
+      columns: COLUMNS,
+      adapter,
+      isNarrow: () => false,
+      loadedRows: [{ id: 1, cells: { price: 'x'.repeat(20) } }],
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      measureText: measure,
+    })
+    const dateColumn = COLUMNS[0]!
+    const priceColumn = COLUMNS[4]!
+    const nudge = (column: TestColumn) => controller.nudgeColumnWidth(
+      { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
+      column,
+    )
+    nudge(dateColumn) // 128 → 144
+    nudge(priceColumn) // 224 → 240
+    controller.moveColumnUp('price')
+    controller.setColumnVisible('time', false)
+    const movedOrder = [...controller.state.value.order]
+    const movedVisible = [...controller.state.value.visible]
+    storage.writes = 0
+
+    controller.resetColumnWidth(priceColumn)
+    // 只清 price 的覆盖：回到自适应 224；date 覆盖保留
+    expect(controller.state.value.widths).toEqual({ date: 144 })
+    expect(controller.columnWidthOf(priceColumn)).toBe(224)
+    expect(controller.columnWidthOf(dateColumn)).toBe(144)
+    expect(controller.hasWidthOverrides.value).toBe(true)
+    expect(controller.state.value.order).toEqual(movedOrder)
+    expect(controller.state.value.visible).toEqual(movedVisible)
+    expect(storage.writes).toBe(1)
+    const saved = JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')
+    expect(saved[PAGE]).toMatchObject({
+      order: movedOrder,
+      visible: movedVisible,
+      widths: { date: 144 },
+    })
+
+    // 清除最后一列覆盖 → 覆盖为空、hasWidthOverrides false
+    controller.resetColumnWidth(dateColumn)
+    expect(controller.state.value.widths).toEqual({})
+    expect(controller.hasWidthOverrides.value).toBe(false)
+    expect(storage.writes).toBe(2)
+    expect(JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')[PAGE].widths).toEqual({})
+
+    // 无覆盖时再重置 = no-op（不再写存储）
+    controller.resetColumnWidth(dateColumn)
+    expect(storage.writes).toBe(2)
   })
 })

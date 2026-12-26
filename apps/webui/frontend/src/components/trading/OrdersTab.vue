@@ -218,7 +218,8 @@ function refresh(): void {
 
 /**
  * 表格列（#793）：**日期首列**（Excel 可直接做按日透视）+ 交易所列；列宽不再写死在 CSS，
- * 由共用列宽实现的 `kind` 类型基线 + 表头长度推导（`composables/dataBrowserColumnWidths`）。
+ * 由共享列宽引擎的 `kind` 类型基线 + 表头长度推导（`composables/columnWidthEngine`，经
+ * `useTableColumnState`；#1175 起 `dataBrowserColumnWidths` 只是薄兼容层）。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已保存的列宽
  * 不丢）与既有口径（注册表展示名，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染，

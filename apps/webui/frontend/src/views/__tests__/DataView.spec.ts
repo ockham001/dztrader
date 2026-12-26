@@ -11,7 +11,11 @@ import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useDataImportStore } from '@/stores/dataImport'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
-import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_MAX_WIDTH,
+  COLUMN_MIN_WIDTH,
+  COLUMN_WIDTHS_STORAGE_KEY,
+} from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserRow, DataBrowserTable } from '@/types/dataBrowser'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
@@ -1332,8 +1336,11 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     )
     // 可聚焦 separator 必须能播报当前值 / 边界（WAI-ARIA 1.2）
     expect(resizer.attributes('aria-valuenow')).toBe(String(headerWidth))
-    expect(resizer.attributes('aria-valuemin')).toBe('80')
-    expect(resizer.attributes('aria-valuemax')).toBe('420')
+    // #1175：覆盖区间改由共享引擎提供（64–1200）；断言常量而非旧字面量
+    expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_MIN_WIDTH))
+    expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_MAX_WIDTH))
+    expect(resizer.attributes('aria-valuemin')).toBe('64')
+    expect(resizer.attributes('aria-valuemax')).toBe('1200')
     // 手柄不在 role=button 的排序按钮内部（避免嵌套交互控件）
     expect(resizer.element.closest('[role="button"]')).toBeNull()
 
