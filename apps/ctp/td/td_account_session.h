@@ -668,9 +668,9 @@ public:
     /// 与「登录收尾是否完成」分开暴露: 会话未登录 / 收尾未完成时本标志可能恒为 false,
     /// 拿它断言「未知方向按查询失败处置」会恒真 (issue #367 审查 F9).
     bool position_query_ok() const noexcept { return position_book_.query_ok(); }
-    /// 测试夹具：立即触发持仓明细查询超时降级路径（生产由 TimerQueue 触发）。
-    void expire_position_detail_query_timeout_for_test() {
-        position_book_.expire_detail_query_timeout_for_test();
+    /// 测试夹具：缩短持仓明细查询看门狗时长（生产由 TimerQueue 按 10s 触发）。
+    void set_position_detail_query_timeout_for_test(std::chrono::seconds timeout) {
+        position_book_.set_position_detail_query_timeout_for_test(timeout);
     }
 
     /// 取走「跨交易日 → 主动登出」请求 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7).

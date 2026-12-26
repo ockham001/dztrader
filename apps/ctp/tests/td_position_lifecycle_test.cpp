@@ -653,20 +653,24 @@ protected:
     static OnRspQryInstrumentField instrument_row(const std::string& instrument,
                                                   const char* exchange_id,
                                                   char product_class = THOST_FTDC_PC_Futures,
-                                                  int request_id = 0) {
+                                                  int request_id = 0,
+                                                  int32_t volume_multiple = 300) {
         dztrader::ctp::test::InstrumentRowSeed seed;
         seed.instrument = instrument;
         seed.exchange_id = exchange_id;
         seed.product_class = product_class;
         seed.request_id = request_id;
+        seed.volume_multiple = volume_multiple;
         return dztrader::ctp::test::make_instrument_row(seed);
     }
 
     /// 登记一条合约（会话据 product_class 判定套利/组合合约）。
     void register_instrument(const std::string& instrument,
                              const char* exchange_id,
-                             char product_class = THOST_FTDC_PC_Futures) {
-        session_->on_rsp_qry_instrument(instrument_row(instrument, exchange_id, product_class));
+                             char product_class = THOST_FTDC_PC_Futures,
+                             int32_t volume_multiple = 300) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(instrument, exchange_id, product_class, 0, volume_multiple));
         flush_persist();
     }
 
@@ -1001,9 +1005,9 @@ TEST_F(TdPositionLifecycleTest, DceGenericCloseSequenceKeepsTodayBucket) {
     // SimNow 实盘样本（jm2701，2026-12-25）：基准空 15 手全昨仓；随后两笔通用 Close 平仓
     // 都按 DCE 先开先平扣减昨仓，卖开 1 手留在今仓。最终应为 总 14 / 今 1 / 昨 13；
     // 若按今→昨溢出，会写成 总 14 / 今 0 / 昨 14。
-    register_instrument("jm2701", "DCE");
+    register_instrument("jm2701", "DCE", THOST_FTDC_PC_Futures, 60);
     backend().trading_account_query_return_code = -1;  // 资金查询发送被拒 → 失败降级
-    feed_position_snapshot({position_row("jm2701", 15, 15, 15.0 * 300.0 * 1539.0, /*is_last=*/true,
+    feed_position_snapshot({position_row("jm2701", 15, 15, 15.0 * 60.0 * 1539.0, /*is_last=*/true,
                                          THOST_FTDC_PD_Short, /*exchange_id=*/"DCE")});
     (void)read_frame_instruments();  // 丢弃基准帧，只看成交增量
 
@@ -1204,6 +1208,7 @@ TEST_F(TdPositionLifecycleTest, PositionDetailTimeoutFallsBackAndContinuesLogin)
     seed_cu2701_backend(/*with_details=*/true);
     backend().push_step(test::FakeRequestKind::kQryInvestorPositionDetail,
                         test::FakeStep::timeout());
+    session_->set_position_detail_query_timeout_for_test(std::chrono::seconds(0));
     session_->advance_login_chain_for_test(TdState::Connected);
     session_->request_authenticate_for_test();
     ASSERT_TRUE(harness_->pump_until(
@@ -1212,10 +1217,12 @@ TEST_F(TdPositionLifecycleTest, PositionDetailTimeoutFallsBackAndContinuesLogin)
     EXPECT_TRUE(backend().trading_account_query_requests.empty())
         << "the account query must wait for the detail stage";
     EXPECT_TRUE(backend().pending_callback_count() == 0u) << "timeout step yields no response";
+    ASSERT_FALSE(timer_queue_.empty()) << "the detail-query watchdog must be scheduled";
 
-    // 越过 pacer 最小间隔后触发明细超时收口：回退聚合批次并推动资金查询。
+    // 越过 pacer 最小间隔后让排定的看门狗到点（0s 缩时 + 真 TimerQueue::tick）：
+    // 回退聚合批次并推动资金查询。
     advance_clock(1100);
-    session_->expire_position_detail_query_timeout_for_test();
+    timer_queue_.tick();
     EXPECT_EQ(backend().trading_account_query_requests.size(), 1u);
     flush_persist();
     EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"

@@ -287,7 +287,14 @@ PositionHolding holding_with(DzDirection side,
                              int64_t yd,
                              const char* exchange_id = "SHFE") {
     PositionHolding h("rb2510", exchange_id);
-    h.apply_query_side(side, today + yd, yd, 3500.0);
+    PositionSideSnapshot snapshot;
+    snapshot.volume = today + yd;
+    snapshot.yd_volume = yd;
+    snapshot.today.position_price = 3500.0;
+    snapshot.today.open_price = 3500.0;
+    snapshot.yd.position_price = 3500.0;
+    snapshot.yd.open_price = 3500.0;
+    h.apply_query_side(side, snapshot);
     return h;
 }
 

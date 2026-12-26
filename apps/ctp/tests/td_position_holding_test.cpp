@@ -47,7 +47,14 @@ ActiveOrderUpdate make_close_order(const char* ref,
 
 /// 辅助: 按方向种入绝对持仓快照 (volume 总量, yd 昨仓)
 void seed_side(PositionHolding& h, DzDirection dir, int64_t volume, int64_t yd) {
-    h.apply_query_side(dir, volume, yd, 3900.0);
+    PositionSideSnapshot snapshot;
+    snapshot.volume = volume;
+    snapshot.yd_volume = yd;
+    snapshot.today.position_price = 3900.0;
+    snapshot.today.open_price = 3900.0;
+    snapshot.yd.position_price = 3900.0;
+    snapshot.yd.open_price = 3900.0;
+    h.apply_query_side(dir, snapshot);
 }
 
 // ============================================================================

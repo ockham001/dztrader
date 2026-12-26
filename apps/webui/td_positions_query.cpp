@@ -305,9 +305,9 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         td_attach_page_price_ticks(body, db_paths_.market(), busy_timeout_ms_, rows);
     nlohmann::json items = nlohmann::json::array();
     for (const auto& row : rows) {
-        const double price_hint = row.price != 0.0 ? row.price : row.open_price;
         items.push_back(td_position_row_json(
-            row, decimals_for_tick(ticks.price_tick(row.instrument_id), price_hint)));
+            row,
+            decimals_for_tick(ticks.price_tick(row.instrument_id), td_position_price_hint(row))));
     }
 
     body["items"] = std::move(items);

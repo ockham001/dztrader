@@ -30,11 +30,13 @@ void rebuild_prices(PositionSide& s, const PositionSideLots& lots) {
     int64_t total = 0;
     double position_cost = 0.0;
     double open_cost = 0.0;
+    bool open_unknown = false;
     const auto accumulate = [&](const std::deque<PositionOpenLot>& queue) {
         for (const auto& lot : queue) {
             total += lot.volume;
             position_cost += lot.position_price * static_cast<double>(lot.volume);
             open_cost += lot.open_price * static_cast<double>(lot.volume);
+            if (lot.volume > 0 && !(lot.open_price > 0.0)) open_unknown = true;
         }
     };
     accumulate(lots.yd);
@@ -45,7 +47,9 @@ void rebuild_prices(PositionSide& s, const PositionSideLots& lots) {
         return;
     }
     s.price = position_cost / static_cast<double>(total);
-    s.open_price = open_cost / static_cast<double>(total);
+    // 开仓成本未知（OpenCost 不可用 / 缺乘数 / 旧批次未带开仓价）且仍有该批剩余时保持 0，
+    // 不能用新开仓价回填旧仓或把「已知新仓 + 未知旧仓」算成部分均价（契约：未知不伪造）。
+    s.open_price = open_unknown ? 0.0 : open_cost / static_cast<double>(total);
 }
 
 /// 从桶头按先开先平扣减成本批次（量不足时扣到队列空为止）.
@@ -62,13 +66,13 @@ void consume_lots(std::deque<PositionOpenLot>& lots, int64_t volume) {
     }
 }
 
-/// 快照成本为 0（柜台未给/缺合约乘数）时，新开仓不能把它当作真实成本加权；
-/// 与该方向既有实现一致：旧仓成本未知时改用本次开仓价作为旧仓基准（不稀释均价）.
-void rebase_unknown_cost(PositionSideLots& lots, double price, bool position, bool open) {
+/// 持仓成本为 0（柜台未给/缺合约乘数）时，新开仓不能把它当作真实成本加权；
+/// 与该方向既有实现一致：旧仓持仓成本未知时改用本次开仓价作为旧仓基准（不稀释持仓均价）。
+/// 开仓成本未知不走这套回填（open_price 保持 0，由 rebuild_prices 判未知）。
+void rebase_unknown_position_cost(PositionSideLots& lots, double price) {
     const auto rebase = [&](std::deque<PositionOpenLot>& queue) {
         for (auto& lot : queue) {
-            if (position) lot.position_price = price;
-            if (open) lot.open_price = price;
+            lot.position_price = price;
         }
     };
     rebase(lots.yd);
@@ -78,10 +82,7 @@ void rebase_unknown_cost(PositionSideLots& lots, double price, bool position, bo
 void add_open(PositionSide& s, PositionSideLots& lots, const DzTradeReport& t) {
     const bool has_old = s.volume() > 0;
     const bool rebase_position = has_old && s.price <= 0.0;
-    const bool rebase_open = has_old && s.open_price <= 0.0;
-    if (rebase_position || rebase_open) {
-        rebase_unknown_cost(lots, t.price, rebase_position, rebase_open);
-    }
+    if (rebase_position) rebase_unknown_position_cost(lots, t.price);
     lots.today.push_back(PositionOpenLot{t.volume, t.price, t.price});
     s.today += t.volume;
     rebuild_prices(s, lots);
@@ -170,20 +171,6 @@ PositionSideLots& PositionHolding::mutable_lots(DzDirection dir) noexcept {
 
 void PositionHolding::set_seq(DzDirection dir, uint64_t seq) noexcept {
     mutable_side(dir).seq = seq;
-}
-
-SideChange PositionHolding::apply_query_side(DzDirection dir,
-                                             int64_t volume,
-                                             int64_t yd,
-                                             double price) {
-    PositionSideSnapshot snapshot;
-    snapshot.volume = volume;
-    snapshot.yd_volume = yd;
-    snapshot.today.position_price = price;
-    snapshot.today.open_price = price;
-    snapshot.yd.position_price = price;
-    snapshot.yd.open_price = price;
-    return apply_query_side(dir, snapshot);
 }
 
 SideChange PositionHolding::apply_query_side(DzDirection dir,

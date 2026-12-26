@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <vector>
 
 #include "td/td_position.h"
@@ -38,6 +39,18 @@ DzTradeReport make_trade(DzDirection dir, DzPositionEffect effect, DzVolume volu
     t.volume = volume;
     t.price = price;
     return t;
+}
+
+/// 构造「今昨两桶同价」的查询快照（原 4 参兼容重载的测试替代；两套均价都为 price）。
+PositionSideSnapshot make_uniform_snapshot(int64_t volume, int64_t yd, double price) {
+    PositionSideSnapshot snapshot;
+    snapshot.volume = volume;
+    snapshot.yd_volume = yd;
+    snapshot.today.position_price = price;
+    snapshot.today.open_price = price;
+    snapshot.yd.position_price = price;
+    snapshot.yd.open_price = price;
+    return snapshot;
 }
 
 }  // namespace
@@ -85,16 +98,16 @@ TEST(TerminalStatusTest, TerminalAndUnfilledSetsCoverEveryKnownStatusExhaustivel
 
 TEST(PositionHoldingQueryTest, ApplyAndNormalize) {
     PositionHolding h{"IF2506", "CFFEX"};
-    auto ch = h.apply_query_side(DZ_DIRECTION_LONG, 10, 4, 3900.0);
+    auto ch = h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(10, 4, 3900.0));
     EXPECT_TRUE(ch.long_changed);
     EXPECT_FALSE(ch.short_changed);
     EXPECT_EQ(h.long_today(), 6);
     EXPECT_EQ(h.long_yesterday(), 4);
     EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, 3900.0);
     // 幂等: 相同快照无变化
-    EXPECT_FALSE(h.apply_query_side(DZ_DIRECTION_LONG, 10, 4, 3900.0).any());
+    EXPECT_FALSE(h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(10, 4, 3900.0)).any());
     // yd > volume 归一化
-    h.apply_query_side(DZ_DIRECTION_LONG, 3, 9, 0.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(3, 9, 0.0));
     EXPECT_EQ(h.long_today(), 0);
     EXPECT_EQ(h.long_yesterday(), 3);
     EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, 0.0);
@@ -114,7 +127,7 @@ TEST(PositionHoldingTradeTest, OpenWeightedPriceAndSides) {
 
 TEST(PositionHoldingTradeTest, ShfeCloseTodayAndYesterdayFlagsAreHonored) {
     PositionHolding h{"rb2510", "SHFE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 2, 3950.0));
     EXPECT_EQ(h.long_today(), 0);
     EXPECT_EQ(h.long_yesterday(), 3);
@@ -127,7 +140,8 @@ TEST(PositionHoldingTradeTest, NonSplitGenericCloseTakesYesterdayFirst) {
     for (const char* exchange_id : {"DCE", "CZCE", "CFFEX", "GFEX"}) {
         SCOPED_TRACE(exchange_id);
         PositionHolding h{"jm2701", exchange_id};
-        h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+        h.apply_query_side(DZ_DIRECTION_LONG,
+                           make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
         h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 4, 3950.0));
         EXPECT_EQ(h.long_today(), 1);
         EXPECT_EQ(h.long_yesterday(), 0);
@@ -137,7 +151,7 @@ TEST(PositionHoldingTradeTest, NonSplitGenericCloseTakesYesterdayFirst) {
 TEST(PositionHoldingTradeTest, NonSplitCloseTodayAndYesterdayAreGenericFifo) {
     // 非 SHFE/INE 交易所把 CloseToday/CloseYesterday 静默转成普通平仓，扣减仍按先昨后今。
     PositionHolding h{"jm2701", "DCE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 1, 3950.0));
     EXPECT_EQ(h.long_today(), 2);
     EXPECT_EQ(h.long_yesterday(), 2);
@@ -151,7 +165,8 @@ TEST(PositionHoldingTradeTest, DceLive20261225SequenceKeepsTodayOpen) {
     // 09:14 基准 = 空 15 全昨；14:56 买平 1（通用 Close）、14:58 卖开 1、14:58:38 买平 1。
     // CTP 查询结果 = Position 14 / TodayPosition 1 / 当前昨仓 13；扣减顺序必须是先昨后今。
     PositionHolding h{"jm2701", "DCE"};
-    h.apply_query_side(DZ_DIRECTION_SHORT, 15, 15, 1539.0);  // today=0, yd=15
+    h.apply_query_side(DZ_DIRECTION_SHORT,
+                       make_uniform_snapshot(15, 15, 1539.0));  // today=0, yd=15
     h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE, 1, 1534.0));
     EXPECT_EQ(h.short_today(), 0);
     EXPECT_EQ(h.short_yesterday(), 14);
@@ -166,7 +181,7 @@ TEST(PositionHoldingTradeTest, DceLive20261225SequenceKeepsTodayOpen) {
 
 TEST(PositionHoldingTradeTest, ShfeGenericCloseHitsYesterday) {
     PositionHolding h{"rb2510", "SHFE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 1, 3950.0));
     EXPECT_EQ(h.long_today(), 2);
     EXPECT_EQ(h.long_yesterday(), 2);
@@ -174,7 +189,7 @@ TEST(PositionHoldingTradeTest, ShfeGenericCloseHitsYesterday) {
 
 TEST(PositionHoldingTradeTest, TradeClampsFrozenUntilOrderUpdate) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 0, 3900.0));
     h.apply_order(make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5));
     EXPECT_EQ(h.long_frozen(), 5);
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2, 3950.0));
@@ -186,7 +201,7 @@ TEST(PositionHoldingTradeTest, TradeClampsFrozenUntilOrderUpdate) {
 
 TEST(PositionHoldingTradeTest, ShfeGenericCloseBeyondYdClamps) {
     PositionHolding h{"rb2510", "SHFE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5, 3950.0));
     EXPECT_EQ(h.long_today(), 2);  // SHFE generic 只平昨, 不溢出到今
     EXPECT_EQ(h.long_yesterday(), 0);
@@ -195,7 +210,7 @@ TEST(PositionHoldingTradeTest, ShfeGenericCloseBeyondYdClamps) {
 
 TEST(PositionHoldingTradeTest, NegativeClampedAndPriceReset) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 1, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(1, 0, 3900.0));
     h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 3, 3950.0));
     EXPECT_EQ(h.long_today(), 0);
     EXPECT_EQ(h.long_yesterday(), 0);
@@ -204,7 +219,7 @@ TEST(PositionHoldingTradeTest, NegativeClampedAndPriceReset) {
 
 TEST(PositionHoldingFrozenTest, NonSplitGenericFreezesYesterdayFirst) {
     PositionHolding h{"jm2701", "DCE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     auto ch = h.rebuild_active_orders({make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE,
                                                   4, 0, DZ_ORDER_NOT_TRADED, "jm2701")});
     EXPECT_TRUE(ch.long_changed);
@@ -219,7 +234,7 @@ TEST(PositionHoldingFrozenTest, NonSplitGenericFreezesYesterdayFirst) {
 
 TEST(PositionHoldingFrozenTest, ShfeGenericCloseFreezesYesterdayOnly) {
     PositionHolding h{"rb2510", "SHFE"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 3, 3900.0);  // today=2, yd=3
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 3, 3900.0));  // today=2, yd=3
     auto ch = h.rebuild_active_orders({make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE,
                                                   2, 0, DZ_ORDER_NOT_TRADED, "rb2510")});
     EXPECT_TRUE(ch.long_changed);
@@ -231,7 +246,7 @@ TEST(PositionHoldingFrozenTest, ShfeGenericCloseFreezesYesterdayOnly) {
 
 TEST(PositionHoldingFrozenTest, TradeAdjustsRemainingFrozen) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 0, 3900.0));
     h.apply_order(make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 5));
     EXPECT_EQ(h.long_frozen_today(), 5);
     h.apply_order(make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 5, 2,
@@ -245,7 +260,7 @@ TEST(PositionHoldingFrozenTest, TradeAdjustsRemainingFrozen) {
 
 TEST(PositionHoldingFrozenTest, OpenOrderIgnoredAndClamped) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_SHORT, 1, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_SHORT, make_uniform_snapshot(1, 0, 3900.0));
     h.apply_order(make_close("1", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 9));
     EXPECT_EQ(h.long_frozen(), 0);
     h.apply_order(make_close("2", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE_TODAY, 9));
@@ -254,7 +269,7 @@ TEST(PositionHoldingFrozenTest, OpenOrderIgnoredAndClamped) {
 
 TEST(PositionHoldingDaySwitchTest, TodayBecomesYesterdayAndFrozenCleared) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 1, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 1, 3900.0));
     h.apply_order(make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 4));
     auto ch = h.on_day_switch();
     EXPECT_TRUE(ch.long_changed);
@@ -267,8 +282,8 @@ TEST(PositionHoldingDaySwitchTest, TodayBecomesYesterdayAndFrozenCleared) {
 TEST(PositionHoldingFrozenTest, CrossInstrumentIsolation) {
     PositionHolding a{"IF2506", "CFFEX"};
     PositionHolding b{"jm2701", "DCE"};
-    a.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);
-    b.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);
+    a.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 0, 3900.0));
+    b.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 0, 3900.0));
     auto other = make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 3, 0,
                             DZ_ORDER_NOT_TRADED, "jm2701");
     EXPECT_FALSE(a.rebuild_active_orders({other}).any());  // 他合约挂单不得污染
@@ -279,7 +294,7 @@ TEST(PositionHoldingFrozenTest, CrossInstrumentIsolation) {
 
 TEST(PositionHoldingFrozenTest, RebuildIsIdempotent) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 0, 3900.0));
     std::vector<ActiveOrderUpdate> orders{
         make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2)};
     EXPECT_TRUE(h.rebuild_active_orders(orders).long_changed);
@@ -289,7 +304,7 @@ TEST(PositionHoldingFrozenTest, RebuildIsIdempotent) {
 TEST(PositionHoldingFrozenTest, RebuildRemovesStaleOrders) {
     // 整体重建必须移除快照中已消失的挂单, 否则残留挂单继续冻结持仓.
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 10, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(10, 0, 3900.0));
     std::vector<ActiveOrderUpdate> two{
         make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2),
         make_close("2", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 3)};
@@ -307,10 +322,10 @@ TEST(PositionHoldingFrozenTest, RebuildRemovesStaleOrders) {
 
 TEST(PositionHoldingQueryTest, ShrinkClampsFrozen) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 10, 0, 3900.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(10, 0, 3900.0));
     h.apply_order(make_close("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5));
     EXPECT_EQ(h.long_frozen(), 5);
-    h.apply_query_side(DZ_DIRECTION_LONG, 2, 0, 4000.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(2, 0, 4000.0));
     // 缩量到 2: 冻结精确夹取为 2, 可用 = 0
     EXPECT_EQ(h.long_frozen(), 2);
     EXPECT_EQ(h.long_available_today(), 0);
@@ -318,9 +333,24 @@ TEST(PositionHoldingQueryTest, ShrinkClampsFrozen) {
 
 TEST(PositionHoldingTradeTest, OpenPriceNotDilutedByZeroCost) {
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 2, 0, 0.0);  // 异常: cost=0
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(2, 0, 0.0));  // 异常: cost=0
     h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 2, 3900.0));
     EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, 3900.0);
+    // open_price 未知时不得用新开仓价回填旧批次（契约：未知不伪造）。
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).open_price, 0.0);
+}
+
+TEST(PositionHoldingTradeTest, UnknownOpenPriceIsNotFabricatedByNewOpen) {
+    PositionHolding h{"IF2506", "CFFEX"};
+    PositionSideSnapshot snapshot;
+    snapshot.volume = 2;
+    snapshot.yd_volume = 0;
+    snapshot.today.position_price = 3900.0;
+    snapshot.today.open_price = 0.0;  // OpenCost 不可用：开仓均价未知
+    h.apply_query_side(DZ_DIRECTION_LONG, snapshot);
+    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 2, 4000.0));
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).price, 3950.0);
+    EXPECT_DOUBLE_EQ(h.side(DZ_DIRECTION_LONG).open_price, 0.0);
 }
 
 TEST(PositionHoldingInputGuardTest, NetDirectionAndZeroVolumeIgnored) {
@@ -337,8 +367,8 @@ TEST(PositionHoldingInputGuardTest, UnknownPositionEffectDoesNotMovePositions) {
     // 未知开平标志既不能当开仓 (凭空放大敞口) 也不能落进 close_side (平掉对方真实持仓).
     // 先建好双边持仓: 多 5 空 3.
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 2, 3900.0);
-    h.apply_query_side(DZ_DIRECTION_SHORT, 3, 3, 3910.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 2, 3900.0));
+    h.apply_query_side(DZ_DIRECTION_SHORT, make_uniform_snapshot(3, 3, 3910.0));
 
     const auto ch =
         h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_UNKNOWN, 2, 3900.0));
@@ -357,8 +387,8 @@ TEST(PositionHoldingInputGuardTest, UnknownEffectOrderNeverFreezesAnySide) {
     // 未知开平且未终态: 不得进活动委托表 —— 否则按「非开仓」给对侧记冻结,
     // 等于拿猜测的语义占用可用持仓 (issue #367 审查 F4).
     PositionHolding h{"IF2506", "CFFEX"};
-    h.apply_query_side(DZ_DIRECTION_LONG, 5, 2, 3900.0);
-    h.apply_query_side(DZ_DIRECTION_SHORT, 3, 3, 3910.0);
+    h.apply_query_side(DZ_DIRECTION_LONG, make_uniform_snapshot(5, 2, 3900.0));
+    h.apply_query_side(DZ_DIRECTION_SHORT, make_uniform_snapshot(3, 3, 3910.0));
     ASSERT_EQ(h.long_frozen(), 0);
     ASSERT_EQ(h.short_frozen(), 0);
 

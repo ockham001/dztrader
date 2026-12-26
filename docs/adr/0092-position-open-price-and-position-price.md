@@ -56,8 +56,9 @@ CTP 的 `CThostFtdcInvestorPositionField` 同时提供 `PositionCost`（持仓�
 
 补充决策：
 
-1. **登录基准链追加 `ReqQryInvestorPositionDetail`**：仅当聚合快照含持仓时，在聚合 `is_last` 成功收口后、资金查询之前以同一账户查询通道发送一笔明细查询（独立 request_id，最小发送间隔沿用 QueryPacer，10s 看门狗）。新增内部事件 `EventType::OnRspQryInvestorPositionDetail = 141`（106 已 retired，不复用旧号），SPI → `OnRspQryInvestorPositionDetailField` → `AccountSession` → `LoginFlow` → `PositionBook`；不新增公开字段，不恢复 `DzPositionDetail`，公开帧/ABI 不变。
+1. **登录基准链追加 `ReqQryInvestorPositionDetail`**：仅当聚合快照含持仓时，在聚合 `is_last` 成功收口后、资金查询之前以同一账户查询通道发送一笔明细查询（独立 request_id，最小发送间隔沿用 QueryPacer，10s 看门狗）。新增内部事件 `EventType::OnRspQryInvestorPositionDetail = 141`（106 已 retired，不复用旧号），SPI → `OnRspQryInvestorPositionDetailField` → `AccountSession` → `LoginFlow` → `PositionBook`；**本明细链本身不新增公开字段、不恢复公开 `DzPositionDetail`**；`open_price` 新增导致的公开帧/ABI 变化仍按本 ADR Decision 1 / Consequences 执行（见 `docs/frame_contracts/td-data-sync.md` §7）。
 2. **明细为 best-effort 非致命增强**：明细发送被拒 / 超时 / `OnRspError` / 分片带错 / 行不合法（未知方向、非法开仓日期、交易日不符、非正开仓价、重复 key）/ 与聚合对账不一致（今昨量、今仓开仓与持仓成本、昨仓开仓成本）时，WARN 留证并回退聚合单批；不写 `last_error`、不改变登录状态、不占聚合持仓查询重试预算、不阻塞资金查询与 Ready。空明细（`is_last` 无行）等价于明细缺失，回退聚合。
 3. **逐笔批次建桶**：对账成功时按 `OpenDate` 分今/昨桶（`OpenDate == 会话交易日` 为今，否则昨），按 `OpenDate` + `TradeID` 数值序（同日以 TradeID，不返回开仓时刻）排序作为先开先平队头；昨仓每笔 `position_price` 取聚合昨仓成本价（昨结算价），今仓取开仓价；`Volume` 按 CTP 语义为平仓后剩余手数，0 行忽略。`pre_settlement_price` / `PositionCost` / `OpenCost` 仍以聚合快照为准。
 4. **ADR 0008 部分取代**：其 Decision 1「彻底删除 `ReqQryInvestorPositionDetail` 全链路」在内部逐笔成本批次用途上由本 Amend 取代（仍不恢复公开 `DzPositionDetail`）；聚合查询仍是唯一登录前置基准。见 [ADR 0008 Amend](0008-td-position-model.md)。
 5. **契约与文档同步**：《帧契约：TD 数据同步》§3/§4、组件文档 `dztd_ctp` 同步上述链路、对账、降级与已知边界。
+6. **`price_decimals` 兜底优先级**：持仓行的持仓均价与开仓均价共用同一 `price_decimals`；行情库 `price_tick` 不可用时，兜底取价优先 `price`（持仓均价），`price == 0` 时回退 `open_price`（开仓均价）。契约 rest §2.9.6 同步。

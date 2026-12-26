@@ -426,8 +426,7 @@ void TdDomainService::on_position_info(const DzPositionInfo& info) {
     }
     // 持仓不参与统计计数器（契约 rest §2.9.5：4 值全部来自委托行），因此这里不碰 stats_。
     const TdPositionRecord record = to_position_record(info);
-    const double price_hint = record.price != 0.0 ? record.price : record.open_price;
-    const int decimals = price_decimals_for(record.instrument_id, price_hint);
+    const int decimals = price_decimals_for(record.instrument_id, td_position_price_hint(record));
     nlohmann::json row = td_position_row_json(record, decimals);
     // 契约 webui-ws §2.5：payload 即行对象，instance_id 为空（account_id 在 payload 内）。
     ws_.broadcast(kPositionInfoEvent, "", row);

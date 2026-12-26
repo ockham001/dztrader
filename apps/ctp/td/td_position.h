@@ -135,14 +135,8 @@ class PositionHolding {
 public:
     PositionHolding(std::string instrument_id, std::string exchange_id);
 
-    /// 查询快照按方向覆盖持仓 (volume/yd 为绝对量, yd 夹取到 [0, volume]).
-    /// 查询缩量后立即夹取冻结, 避免推送 frozen > volume.
-    ///
-    /// 兼容重载：把同一价格同时作为今/昨两桶的持仓均价与开仓均价（既有测试与
-    /// 「快照金额不可区分两口径」的退化输入用）；真实查询走 PositionSideSnapshot。
-    SideChange apply_query_side(DzDirection dir, int64_t volume, int64_t yd, double price);
-
-    /// 查询快照（今/昨两桶的两套均价分别给值）按方向覆盖持仓.
+    /// 查询快照按方向覆盖持仓 (volume/yd 为绝对量, yd 夹取到 [0, volume])；
+    /// 今/昨两桶的两套均价分别给值。查询缩量后立即夹取冻结, 避免推送 frozen > volume.
     SideChange apply_query_side(DzDirection dir, const PositionSideSnapshot& snapshot);
 
     /// 逐笔批次快照（登录持仓明细对账成功后）按方向覆盖持仓：今/昨两桶直接采用给定批次
