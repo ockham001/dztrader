@@ -2,7 +2,8 @@
 // 管理员打开 -> 渲染 FloatingWindow（dialog 可访问名含策略 ID）+ 面板；切换策略标题/内容切换；
 // 关闭清空；独立于下单板（不改 useFloatingWindow / useOrderTicket 单例状态）；
 // 非管理员不展示不请求；位置记忆使用独立 scope。
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+// #1173：宿主渲染的日志行按时间正序；日志出现后可模拟上翻与回到底部交互。
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import type { Ref } from 'vue'
@@ -152,6 +153,80 @@ function localStorageKeys(): string[] {
   }
   return keys
 }
+
+// ---- 滚动几何测试接缝 S2（#1173）：jsdom 无布局，用 Object.defineProperty 模拟日志滚动区 ----
+// 原型 getter 仅对 data-test="strategy-console-log" 生效（按当前日志行数计算 scrollHeight），
+// 其余元素沿用 jsdom 原实现，因此宿主内首屏强制回底也能被观测。
+const CONSOLE_ROW_HEIGHT = 40
+const CONSOLE_CLIENT_HEIGHT = 100
+const consoleScrollTopStore = new WeakMap<Element, number>()
+const rawScrollDescriptors = {
+  scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop'),
+  scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight'),
+  clientHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight'),
+}
+
+function isConsoleLogElement(el: Element): boolean {
+  return el.getAttribute('data-test') === 'strategy-console-log'
+}
+
+function callRawGetter(descriptor: PropertyDescriptor | undefined, el: Element): number {
+  const getter = descriptor?.get
+  if (typeof getter !== 'function') return 0
+  return (getter.call(el) as number | undefined) ?? 0
+}
+
+const consoleScrollHeightGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollHeight, this)
+  return this.querySelectorAll('[data-test="strategy-console-item"]').length * CONSOLE_ROW_HEIGHT
+} as unknown as () => number
+
+const consoleClientHeightGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.clientHeight, this)
+  return CONSOLE_CLIENT_HEIGHT
+} as unknown as () => number
+
+const consoleScrollTopGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollTop, this)
+  return consoleScrollTopStore.get(this) ?? 0
+} as unknown as () => number
+
+const consoleScrollTopSetter = function (this: Element, value: number): void {
+  if (!isConsoleLogElement(this)) {
+    const setter = rawScrollDescriptors.scrollTop?.set
+    if (typeof setter === 'function') setter.call(this, value)
+    return
+  }
+  consoleScrollTopStore.set(this, value)
+} as unknown as (value: number) => void
+
+beforeAll(() => {
+  Object.defineProperty(Element.prototype, 'scrollHeight', {
+    configurable: true,
+    get: consoleScrollHeightGetter,
+  })
+  Object.defineProperty(Element.prototype, 'clientHeight', {
+    configurable: true,
+    get: consoleClientHeightGetter,
+  })
+  Object.defineProperty(Element.prototype, 'scrollTop', {
+    configurable: true,
+    get: consoleScrollTopGetter,
+    set: consoleScrollTopSetter,
+  })
+})
+
+afterAll(() => {
+  if (rawScrollDescriptors.scrollHeight) {
+    Object.defineProperty(Element.prototype, 'scrollHeight', rawScrollDescriptors.scrollHeight)
+  }
+  if (rawScrollDescriptors.clientHeight) {
+    Object.defineProperty(Element.prototype, 'clientHeight', rawScrollDescriptors.clientHeight)
+  }
+  if (rawScrollDescriptors.scrollTop) {
+    Object.defineProperty(Element.prototype, 'scrollTop', rawScrollDescriptors.scrollTop)
+  }
+})
 
 describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
   it('管理员已打开：渲染 FloatingWindow（dialog 可访问名含策略 ID）+ 面板并加载该策略历史', async () => {
@@ -354,5 +429,57 @@ describe('StrategyConsoleHost · 输入随策略状态（#1013，契约 rest §2
     expect(missingReason!.textContent!.trim()).toBe('未获取到策略状态，暂不可发送输入')
     expect(document.querySelector<HTMLTextAreaElement>('[data-test="strategy-console-input"]')!.disabled)
       .toBe(true)
+  })
+})
+
+describe('StrategyConsoleHost · 正序展示与滚动交互（#1173，契约 rest §4 / webui-ws §5 第 24 条）', () => {
+  it('宿主渲染的日志行按时间正序（服务端返回 id 5..1 → DOM 顺序 1..5），日志出现后可模拟上翻与回到底部', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([
+      item({ id: 5, strategy_id: 'stg_alpha', content: 'line-5' }),
+      item({ id: 4, strategy_id: 'stg_alpha', content: 'line-4' }),
+      item({ id: 3, strategy_id: 'stg_alpha', content: 'line-3' }),
+      item({ id: 2, strategy_id: 'stg_alpha', content: 'line-2' }),
+      item({ id: 1, strategy_id: 'stg_alpha', content: 'line-1' }),
+    ]))
+    openStrategyConsole('stg_alpha')
+    mountHost()
+    await nextTick()
+    await flushPromises()
+    await nextTick()
+
+    const contents = Array.from(
+      document.querySelectorAll('[data-test="strategy-console-content"]'),
+    ).map(el => el.textContent)
+    expect(contents).toEqual(['line-1', 'line-2', 'line-3', 'line-4', 'line-5'])
+
+    const log = document.querySelector<HTMLElement>('[data-test="strategy-console-log"]')
+    expect(log).not.toBeNull()
+    // 首屏强制回底：scrollTop = scrollHeight = 5 × 40
+    expect(log!.scrollTop).toBe(5 * CONSOLE_ROW_HEIGHT)
+
+    // 上翻到顶部（距底 200 - 0 - 100 = 100 > 24）：出现「回到底部」入口
+    log!.scrollTop = 0
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const back = document.querySelector<HTMLElement>('[data-test="strategy-console-back-to-bottom"]')
+    expect(back).not.toBeNull()
+    expect(back!.getAttribute('type')).toBe('button')
+    expect(back!.textContent).toContain('回到底部')
+
+    // 点击回到底部：滚到底、隐藏入口并恢复跟随
+    back!.click()
+    await nextTick()
+    expect(log!.scrollTop).toBe(5 * CONSOLE_ROW_HEIGHT)
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).toBeNull()
+
+    // 再次上翻后手动滚回底部（距底 ≤24）：同样隐藏入口
+    log!.scrollTop = 0
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).not.toBeNull()
+    log!.scrollTop = 100
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).toBeNull()
   })
 })

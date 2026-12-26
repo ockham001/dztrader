@@ -4,7 +4,8 @@
 // 不乐观追加行、等待回显与 WS strategy_output(direction="in") 回显匹配（含回显先于 HTTP 200
 // 的竞态）、HTTP 失败保留输入、10s 超时提示（不自动重发）、切换策略 / 卸载清理与竞态防护、
 // Ctrl/Cmd+Enter 与普通 Enter、行方向 class 与可访问性。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+// #1173：发送输入与自身回显强制回底、他方回显不抢滚动、正序行展示。
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick, type Ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
@@ -160,6 +161,99 @@ async function submitForm(wrapper: VueWrapper): Promise<void> {
 function useFakeTimers(): void {
   // 只伪造 setTimeout/clearTimeout：flushPromises 依赖 setImmediate，保持真实
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+}
+
+function rowContents(wrapper: VueWrapper): string[] {
+  return wrapper.findAll('[data-test="strategy-console-content"]').map(row => row.text())
+}
+
+// ---- 滚动几何测试接缝 S2（#1173）：jsdom 无布局，用 Object.defineProperty 模拟日志滚动区 ----
+// 原型 getter 仅对 data-test="strategy-console-log" 生效（按当前日志行数计算 scrollHeight），
+// 其余元素沿用 jsdom 原实现，因此首屏强制回底也能被观测。
+const CONSOLE_ROW_HEIGHT = 40
+const CONSOLE_CLIENT_HEIGHT = 100
+const consoleScrollTopStore = new WeakMap<Element, number>()
+const rawScrollDescriptors = {
+  scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop'),
+  scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight'),
+  clientHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight'),
+}
+
+function isConsoleLogElement(el: Element): boolean {
+  return el.getAttribute('data-test') === 'strategy-console-log'
+}
+
+function callRawGetter(descriptor: PropertyDescriptor | undefined, el: Element): number {
+  const getter = descriptor?.get
+  if (typeof getter !== 'function') return 0
+  return (getter.call(el) as number | undefined) ?? 0
+}
+
+const consoleScrollHeightGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollHeight, this)
+  return this.querySelectorAll('[data-test="strategy-console-item"]').length * CONSOLE_ROW_HEIGHT
+} as unknown as () => number
+
+const consoleClientHeightGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.clientHeight, this)
+  return CONSOLE_CLIENT_HEIGHT
+} as unknown as () => number
+
+const consoleScrollTopGetter = function (this: Element): number {
+  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollTop, this)
+  return consoleScrollTopStore.get(this) ?? 0
+} as unknown as () => number
+
+const consoleScrollTopSetter = function (this: Element, value: number): void {
+  if (!isConsoleLogElement(this)) {
+    const setter = rawScrollDescriptors.scrollTop?.set
+    if (typeof setter === 'function') setter.call(this, value)
+    return
+  }
+  consoleScrollTopStore.set(this, value)
+} as unknown as (value: number) => void
+
+beforeAll(() => {
+  Object.defineProperty(Element.prototype, 'scrollHeight', {
+    configurable: true,
+    get: consoleScrollHeightGetter,
+  })
+  Object.defineProperty(Element.prototype, 'clientHeight', {
+    configurable: true,
+    get: consoleClientHeightGetter,
+  })
+  Object.defineProperty(Element.prototype, 'scrollTop', {
+    configurable: true,
+    get: consoleScrollTopGetter,
+    set: consoleScrollTopSetter,
+  })
+})
+
+afterAll(() => {
+  if (rawScrollDescriptors.scrollHeight) {
+    Object.defineProperty(Element.prototype, 'scrollHeight', rawScrollDescriptors.scrollHeight)
+  }
+  if (rawScrollDescriptors.clientHeight) {
+    Object.defineProperty(Element.prototype, 'clientHeight', rawScrollDescriptors.clientHeight)
+  }
+  if (rawScrollDescriptors.scrollTop) {
+    Object.defineProperty(Element.prototype, 'scrollTop', rawScrollDescriptors.scrollTop)
+  }
+})
+
+function consoleLogElement(wrapper: VueWrapper): HTMLElement {
+  return wrapper.find('[data-test="strategy-console-log"]').element as HTMLElement
+}
+
+function consoleScrollTop(wrapper: VueWrapper): number {
+  return consoleLogElement(wrapper).scrollTop
+}
+
+async function userScrollLogTo(wrapper: VueWrapper, scrollTop: number): Promise<void> {
+  const log = consoleLogElement(wrapper)
+  log.scrollTop = scrollTop
+  log.dispatchEvent(new Event('scroll'))
+  await nextTick()
 }
 
 beforeEach(() => {
@@ -494,6 +588,63 @@ describe('StrategyConsolePanel · 发送与回显（#1013）', () => {
     expect(w.find('[data-test="strategy-console-input-echo-timeout"]').exists()).toBe(true)
     expect(inputEl(w).attributes('disabled')).toBeDefined()
   })
+
+  it('发送输入与自身回显强制回底并恢复跟随（此前已上翻）；他方 direction=in 消息不匹配待回显时不抢滚动', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(
+      available([
+        item({ id: 5, strategy_id: 'stg_x', content: 'h-5' }),
+        item({ id: 4, strategy_id: 'stg_x', content: 'h-4' }),
+        item({ id: 3, strategy_id: 'stg_x', content: 'h-3' }),
+        item({ id: 2, strategy_id: 'stg_x', content: 'h-2' }),
+        item({ id: 1, strategy_id: 'stg_x', content: 'h-1' }),
+      ]),
+    )
+    const w = mountPanel()
+    await settle()
+    await nextTick()
+    // 首屏正序 + 强制回底
+    expect(rowContents(w)).toEqual(['h-1', 'h-2', 'h-3', 'h-4', 'h-5'])
+    expect(consoleScrollTop(w)).toBe(5 * CONSOLE_ROW_HEIGHT)
+
+    // 用户上翻：出现「回到底部」入口
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    const request = deferred<{ ok: true }>()
+    vi.mocked(strategiesApi.consoleInput).mockReturnValueOnce(request.promise)
+    await typeInput(w, 'mine')
+    await submitForm(w)
+    await nextTick()
+    // 发送输入即强制回底、恢复跟随并隐藏入口
+    expect(consoleScrollTop(w)).toBe(5 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    // 等待回显期间再次上翻
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    // 他方 direction=in（内容不匹配待回显）：不强制回底，按新输出计数并追加到底部
+    dispatch('strategy_output', liveInput('other', { ts: 1700000000300 }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(rowContents(w)).toEqual(['h-1', 'h-2', 'h-3', 'h-4', 'h-5', 'other'])
+    const back = w.find('[data-test="strategy-console-back-to-bottom"]')
+    expect(back.exists()).toBe(true)
+    expect(back.text()).toContain('1 条新输出')
+
+    // 自身回显（匹配待回显内容）到达：即使已上翻也强制回底并恢复跟随、清提示
+    dispatch('strategy_output', liveInput('mine', { ts: 1700000000400 }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(7 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+    expect(rowContents(w)).toEqual(['h-1', 'h-2', 'h-3', 'h-4', 'h-5', 'other', 'mine'])
+
+    // 回显已先于 HTTP 200 到达：HTTP 200 后清空输入、不进入等待态
+    request.resolve({ ok: true })
+    await settle()
+    expect(w.find('[data-test="strategy-console-input-waiting"]').exists()).toBe(false)
+    expect((inputEl(w).element as HTMLTextAreaElement).value).toBe('')
+  })
 })
 
 describe('StrategyConsolePanel · 键盘与可访问性（#1013）', () => {
@@ -551,11 +702,12 @@ describe('StrategyConsolePanel · 键盘与可访问性（#1013）', () => {
     expect(log.attributes('tabindex')).toBe('0')
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
-    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['out', 'in'])
-    expect(rows[0].classes()).toContain('strategy-console__item--out')
-    expect(rows[1].classes()).toContain('strategy-console__item--in')
+    // 服务端倒序 [id2(out), id1(in)] → 正序展示 [id1(in), id2(out)]
+    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['in', 'out'])
+    expect(rows[0].classes()).toContain('strategy-console__item--in')
+    expect(rows[1].classes()).toContain('strategy-console__item--out')
     expect(rows.map(r => r.find('[data-test="strategy-console-direction"]').text()))
-      .toEqual(['输出', '输入'])
+      .toEqual(['输入', '输出'])
     const prompts = w.findAll('.strategy-console__prompt')
     expect(prompts).toHaveLength(2)
     for (const prompt of prompts) {

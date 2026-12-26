@@ -1,11 +1,14 @@
-// 策略控制台实时输出 hub 与边界去重纯函数（#1012，契约 webui-ws §2.3/§5 第 24 条）：
+// 策略控制台实时输出 hub、边界去重与展示行合成纯函数（#1012 / #1173，契约 webui-ws §2.3/§5 第 24 条）：
 // 覆盖 normalize 合法/非法载荷、监听注册/分发/退订/reset、以及
 // findBoundaryDuplicateHistoryId 的方向+内容配对、时间窗（含边界与自定义窗口）、
-// 未认领历史行集合（claimed）、取最小时间差、无匹配返回 null。
+// 未认领历史行集合（claimed）、取最小时间差、无匹配返回 null；
+// mergeStrategyConsoleRows 的历史倒序→正序、实时按到达顺序追加、边界去重与正序合成。
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
+  STRATEGY_CONSOLE_BOTTOM_THRESHOLD_PX,
   STRATEGY_CONSOLE_OVERLAP_WINDOW_MS,
   findBoundaryDuplicateHistoryId,
+  mergeStrategyConsoleRows,
   normalizeStrategyOutputPayload,
   normalizeStrategyOutputUnsubscribedPayload,
   notifyStrategyOutput,
@@ -14,6 +17,7 @@ import {
   onStrategyOutputUnsubscribed,
   resetStrategyConsoleLiveForTest,
   type StrategyConsoleHistoryRow,
+  type StrategyConsoleLiveEntry,
 } from '../strategyConsoleLive'
 import type { StrategyOutputPayload } from '@/types/generated'
 
@@ -181,5 +185,117 @@ describe('findBoundaryDuplicateHistoryId（边界去重纯函数）', () => {
     ]
     expect(findBoundaryDuplicateHistoryId(onlyOne, live, new Set([1]))).toBeNull()
     expect(findBoundaryDuplicateHistoryId([], live, new Set())).toBeNull()
+  })
+})
+
+describe('mergeStrategyConsoleRows（展示顺序 + 边界去重纯函数，#1173）', () => {
+  function historyRow(
+    id: number,
+    overrides: Partial<StrategyConsoleHistoryRow> = {},
+  ): StrategyConsoleHistoryRow {
+    return { id, direction: 'out', ts: 100_000 + id, content: `h-${id}`, ...overrides }
+  }
+
+  function liveEntry(
+    seq: number,
+    overrides: Partial<StrategyOutputPayload> = {},
+  ): StrategyConsoleLiveEntry {
+    return {
+      seq,
+      message: {
+        strategy_id: 'stg_x',
+        direction: 'out',
+        ts: 100_000,
+        content: `l-${seq}`,
+        ...overrides,
+      },
+    }
+  }
+
+  it('贴底跟随阈值常量 = 24px', () => {
+    expect(STRATEGY_CONSOLE_BOTTOM_THRESHOLD_PX).toBe(24)
+  })
+
+  it('历史（服务端按 id 倒序返回）反转为时间正序：最旧在上、最新在下，行形状与 key 保持', () => {
+    const history: StrategyConsoleHistoryRow[] = [
+      historyRow(3, { direction: 'out', ts: 300, content: 'newest' }),
+      historyRow(2, { direction: 'in', ts: 200, content: 'middle' }),
+      historyRow(1, { direction: 'out', ts: 100, content: 'oldest' }),
+    ]
+    const rows = mergeStrategyConsoleRows(history, [])
+    expect(rows.map(row => row.key)).toEqual(['h-1', 'h-2', 'h-3'])
+    expect(rows.map(row => row.id)).toEqual([1, 2, 3])
+    expect(rows.map(row => row.content)).toEqual(['oldest', 'middle', 'newest'])
+    expect(rows.map(row => row.direction)).toEqual(['out', 'in', 'out'])
+    expect(rows.map(row => row.ts)).toEqual([100, 200, 300])
+    expect(rows.every(row => row.live === false)).toBe(true)
+  })
+
+  it('实时条目（含 direction="in" 回显）按到达顺序追加到底部，key=l-<seq> 且 id=null', () => {
+    const history = [
+      historyRow(2, { ts: 200, content: 'h-2' }),
+      historyRow(1, { ts: 100, content: 'h-1' }),
+    ]
+    const liveEntries: StrategyConsoleLiveEntry[] = [
+      liveEntry(1, { direction: 'out', ts: 201, content: 'live-a' }),
+      liveEntry(2, { direction: 'in', ts: 202, content: 'echo-b' }),
+    ]
+    const rows = mergeStrategyConsoleRows(history, liveEntries)
+    expect(rows.map(row => row.key)).toEqual(['h-1', 'h-2', 'l-1', 'l-2'])
+    expect(rows.map(row => row.content)).toEqual(['h-1', 'h-2', 'live-a', 'echo-b'])
+    expect(rows.map(row => row.direction)).toEqual(['out', 'out', 'out', 'in'])
+    expect(rows.slice(2).map(row => row.live)).toEqual([true, true])
+    expect(rows.slice(2).map(row => row.id)).toEqual([null, null])
+  })
+
+  it('无匹配历史时重复实时行都保留，且按到达顺序排列', () => {
+    const liveEntries = [
+      liveEntry(1, { ts: 100, content: 'dup' }),
+      liveEntry(2, { ts: 110, content: 'dup' }),
+    ]
+    const rows = mergeStrategyConsoleRows([], liveEntries)
+    expect(rows.map(row => row.key)).toEqual(['l-1', 'l-2'])
+    expect(rows.map(row => row.content)).toEqual(['dup', 'dup'])
+  })
+
+  it('实时先到：按到达顺序保留；历史到达后命中的实时被去重、未命中的追加在历史之后', () => {
+    const T = 1_700_000_000_000
+    const liveEntries = [
+      liveEntry(1, { ts: T + 30, content: 'boundary' }),
+      liveEntry(2, { ts: T + 40, content: 'fresh-live' }),
+    ]
+    // 历史首屏到达前：仅实时行，按到达顺序排列
+    expect(mergeStrategyConsoleRows([], liveEntries).map(row => row.key))
+      .toEqual(['l-1', 'l-2'])
+    // 历史到达后：boundary 被 id=5 历史行认领（不显示），fresh-live 保留在历史之后
+    const history = [historyRow(5, { ts: T, content: 'boundary' })]
+    const rows = mergeStrategyConsoleRows(history, liveEntries)
+    expect(rows.map(row => row.key)).toEqual(['h-5', 'l-2'])
+    expect(rows.map(row => row.content)).toEqual(['boundary', 'fresh-live'])
+  })
+
+  it('方向不同不误吞：同内容同时间窗但 direction 不同的实时行保留', () => {
+    const T = 1_700_000_000_000
+    const history = [historyRow(7, { direction: 'in', ts: T, content: 'echo' })]
+    const liveEntries = [liveEntry(1, { direction: 'out', ts: T, content: 'echo' })]
+    const rows = mergeStrategyConsoleRows(history, liveEntries)
+    expect(rows.map(row => row.key)).toEqual(['h-7', 'l-1'])
+    expect(rows.map(row => row.direction)).toEqual(['in', 'out'])
+  })
+
+  it('一行历史只消一条实时：窗口内同方向同内容两条实时只去重先到达的一条，另一条保留', () => {
+    const T = 1_700_000_000_000
+    const history = [historyRow(7, { direction: 'in', ts: T, content: 'echo' })]
+    const liveEntries = [
+      liveEntry(1, { direction: 'in', ts: T + 5, content: 'echo' }),
+      liveEntry(2, { direction: 'in', ts: T + 6, content: 'echo' }),
+      liveEntry(3, { direction: 'out', ts: T, content: 'echo' }),
+      liveEntry(4, { direction: 'out', ts: T + 60_000, content: 'echo' }),
+    ]
+    const rows = mergeStrategyConsoleRows(history, liveEntries)
+    // h-7 认领 seq1；seq2（同内容第二条 in）、seq3（out 方向不同）、seq4（窗口外）保留
+    expect(rows.map(row => row.key)).toEqual(['h-7', 'l-2', 'l-3', 'l-4'])
+    expect(rows.map(row => row.direction)).toEqual(['in', 'in', 'out', 'out'])
+    expect(rows.slice(1).every(row => row.live)).toBe(true)
   })
 })
