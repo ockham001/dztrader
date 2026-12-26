@@ -1118,14 +1118,15 @@ describe('OrdersTab（#1176 共享列宽引擎）', () => {
     ])
     expect(headerWidthOf(truncated, '.td-order__col--strategy')).toBe('640px')
     expect(truncated.find('.stub-row .td-order__col--strategy').attributes('title')).toBe(longStrategy)
-    // 合约列旧实现恒挂 `${instrument_id} · ${exchange_id}`；现在是截断时给展示全文（instrument_id）
-    expect(truncated.find('.stub-row .td-order__col--instrument').attributes('title')).toBe(longInstrument)
+    // 合约列保留既有悬停信息：截断时给「合约 · 交易所」，未截断不给 title
+    expect(truncated.find('.stub-row .td-order__col--instrument').attributes('title'))
+      .toBe(`${longInstrument} · SHFE`)
     // 短值列未截断：不给 title
     expect(truncated.find('.stub-row .td-order__col--date').attributes('title')).toBeUndefined()
     expect(truncated.find('.stub-row .td-order__col--exchange').attributes('title')).toBeUndefined()
     truncated.unmount()
 
-    // 40 字符刚好占满可用内容宽（40 * 8 = 344 - 24）：未截断 → 无 title；合约列短值同样无 title
+    // 40 字符恰好落在引擎截断阈值内（40 * 8 = 344 - 24）：未截断 → 无 title；合约列短值同样无 title
     const forty = 's'.repeat(40)
     const fits = await mountRows([row({ order_id: 1, strategy_id: forty })])
     expect(fits.find('.stub-row .td-order__col--strategy').attributes('title')).toBeUndefined()

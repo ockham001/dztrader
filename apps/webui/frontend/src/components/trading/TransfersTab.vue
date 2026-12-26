@@ -57,6 +57,7 @@ import {
   tdTransferStatusText,
 } from '@/composables/tdTransferSerialView'
 import {
+  createTdCellTitle,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -71,7 +72,6 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   TRADING_COLUMN_CELL_FONT,
-  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
@@ -215,9 +215,6 @@ const EXPORT_CELLS: Record<string, (row: TdTransferSerialRow) => string> = {
   currency: row => tdTransferSerialExtText(row, 'currency_id'),
 }
 
-/** 列 key → 列对象：截断 `title` 按 key 取当前列宽（选择列不在 COLUMNS 里，不参与） */
-const COLUMN_BY_KEY = new Map(COLUMNS.map(column => [column.key, column]))
-
 // ===== 列状态（顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
@@ -255,17 +252,11 @@ const {
 } = columnState
 
 /**
- * 数据单元格 `title`：仅当展示全文会被截断（测宽 > 当前列宽 - 24）时给出全文，未截断不给
- * `title`（避免压掉行级 title / 无谓悬停）。账户名称列由 `TdAccountCell` 自带全名 title，
- * 这里不重复挂。
+ * 数据单元格 `title`：五表共用 `tdListTab.createTdCellTitle`（展示文本复用 `EXPORT_CELLS`、按
+ * 当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断不给 title（不压掉行级
+ * title）。账户名称列由 `TdAccountCell` 自带含全名的 title，不调用本函数。
  */
-function transferCellTitle(item: TdTransferSerialRow, key: string): string | undefined {
-  if (key === 'account') return undefined
-  const column = COLUMN_BY_KEY.get(key)
-  if (column === undefined) return undefined
-  const text = EXPORT_CELLS[key]?.(item) ?? ''
-  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
-}
+const transferCellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
 
 // 对话框开合 +「恢复默认」的 toast 撤销：与其余四张表共用同一份胶水
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)

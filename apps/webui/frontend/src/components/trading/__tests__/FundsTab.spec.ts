@@ -986,7 +986,7 @@ describe('FundsTab 共享列宽引擎（内容自适应 / 截断 title / 双击�
       .toBe(`查看账户 ${longId} 的账户 ID`)
     wrapper.unmount()
 
-    // 40 字符恰好占满可用内容宽（344 - 24 = 320 = 40*8）→ 未截断，不给 title
+    // 40 字符恰好等于引擎截断阈值（344 - 24 = 320 = 40*8）→ 未截断，不给 title
     const fit = await mountWithRows([fund({ account_id: 'a'.repeat(40) })])
     expect(fit.get('.td-fund .td-fund__col--account-id').attributes('title')).toBeUndefined()
     fit.unmount()

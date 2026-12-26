@@ -9,6 +9,9 @@
  * 互相耦合。唯一的例外是列设置胶水 {@link useTdColumnSettings}（#858）：它需要一个全局 toast
  * 回执来承载「恢复默认」的撤销入口，因此 import 了全局 toast store——那是 UI 呈现面，不与任何
  * 列表 store 的配置语义耦合。
+ *
+ * 另一份共用胶水是列宽截断判定 {@link createTdCellTitle}（#1176）：五表的数据单元格 `title`
+ * 都用它，保证「截断才给全文」在同一次字体口径下判定，不各写一份。
  */
 import { ref } from 'vue'
 import type { Ref } from 'vue'
@@ -16,6 +19,8 @@ import { useToastStore } from '@/stores/toast'
 import type { TdListStoreView } from './tdListStore'
 import type { ColumnWidthKind } from './dataBrowserColumnWidths'
 import type { TableColumnStateController } from './useTableColumnState'
+import { TRADING_COLUMN_CELL_FONT, columnTextTruncated } from './columnWidthEngine'
+import type { ColumnTextMeasure } from './columnWidthEngine'
 
 /**
  * tab 渲染所需的 store 公开面：直接由工厂的公开 API 派生（Pinia setup store 会把 ref 解包
@@ -226,6 +231,51 @@ export interface TdListColumn {
  * 「恢复默认已发生」再决定是否回退，4s 内来不及判断；8s 仍不常驻，避免遮挡表格右下角。
  */
 export const COLUMN_RESTORE_UNDO_MS = 8000
+
+/** 交易列表 tab 单元格截断 `title` 的可选口径（与 `useTableColumnState` 的 `cellFont` / `measureText` 同形） */
+export interface TdCellTitleOptions {
+  /**
+   * 单元格字体（**必须**与 `useTableColumnState({ cellFont })` 一致）；缺省 = 交易五表 12px
+   * 单元格字体 `TRADING_COLUMN_CELL_FONT`。真实浏览器 canvas 测宽按字体：若这里落回仪表盘 15px
+   * 默认字体，未封顶/未覆盖列的最宽单元格也会被判成截断（15px 测宽恒大于 12px 列宽），
+   * 「未截断不给 title」随即失效（#1176 审查 blocking）。
+   */
+  cellFont?: string
+  /** 文字测量函数（单测注入独立 oracle）；缺省 = 共享引擎 canvas / 确定性估算回落 */
+  measureText?: ColumnTextMeasure
+}
+
+/**
+ * 交易列表五表共用的数据单元格 `title` 判定（#1176 / ADR 0095）：展示文本复用各表 `EXPORT_CELLS`
+ * （与模板 / 导出逐字一致），列宽取当前生效宽度（覆盖 > 自适应），按共享引擎
+ * {@link columnTextTruncated} 在**与测宽一致的单元格字体**下判定；仅截断时返回全文，未截断返回
+ * `undefined`（不压掉行级 title）。
+ *
+ * 账户名称列由 `TdAccountCell` 自带含全名的 title，调用方不要为 `account` 调用本函数；未知列或
+ * 没有展示文本映射的 key 返回 `undefined`。
+ *
+ * 口径说明：引擎的列宽公式含 24px 水平留白（`COLUMN_CELL_HORIZONTAL_PADDING`）；五表是 flex
+ * 行表（水平间距在行 padding / gap 上，单元格没有独立 padding），该 24px 余量同时覆盖行 gap 与
+ * 图标 / 标签装饰，`title` 判定沿用同一保守阈值（宁可多挂 title，不会漏挂）。
+ */
+export function createTdCellTitle<TRow>(
+  columns: readonly TdListColumn[],
+  cells: Readonly<Record<string, (row: TRow) => string>>,
+  columnWidthOf: (column: TdListColumn) => number,
+  options: TdCellTitleOptions = {},
+): (row: TRow, key: string) => string | undefined {
+  const columnByKey = new Map<string, TdListColumn>(columns.map(column => [column.key, column]))
+  const cellFont = options.cellFont ?? TRADING_COLUMN_CELL_FONT
+  return (row, key) => {
+    const column = columnByKey.get(key)
+    if (column === undefined) return undefined
+    const text = cells[key]?.(row)
+    if (text === undefined) return undefined
+    return columnTextTruncated(text, columnWidthOf(column), { cellFont, measureText: options.measureText })
+      ? text
+      : undefined
+  }
+}
 
 /**
  * 列表 tab 的**列设置胶水**（#858）：对话框开合 +「恢复默认」的 toast 撤销入口。

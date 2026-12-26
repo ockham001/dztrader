@@ -129,6 +129,7 @@ import {
   tdPositionDirectionText,
 } from '@/composables/tdPositionView'
 import {
+  createTdCellTitle,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
   refreshTdList,
@@ -142,7 +143,6 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   TRADING_COLUMN_CELL_FONT,
-  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
@@ -387,11 +387,6 @@ const COLUMNS: TdListColumn[] = [
   { key: 'price', label: '持仓均价', className: 'td-position__col td-position__col--price', kind: 'real' },
 ]
 
-/** 列 key → 列对象（数据行硬编码单元格按 key 取当前列宽做截断判定，不重复列定义） */
-const columnByKey: ReadonlyMap<string, TdListColumn> = new Map(
-  COLUMNS.map(column => [column.key, column]),
-)
-
 /**
  * 单元格展示文本（模板 / 导出 / 列宽测宽 / 截断 title 的唯一文案映射）：与行模板**同一组
  * 展示纯函数**（开仓均价 / 持仓均价都按行内 `price_decimals`，不自行推断小数位；账户名走
@@ -463,22 +458,19 @@ const {
 
 // ===== 列宽截断 title（按当前列宽判定是否省略；表头 / 数据行同源）=====
 
-/** 数据单元格当前列宽（按列 key 取列对象，与表头同一份 `columnWidthOf`） */
-function positionColumnWidth(key: string): number {
-  const column = columnByKey.get(key)
-  return column === undefined ? 0 : columnWidthOf(column)
-}
-
 /**
- * 数据单元格 `title`：仅当该列展示全文超过当前列宽（`columnTextTruncated`）时返回全文，
- * 否则 `undefined`——未截断不给 title，避免压掉行级 title。
- *
- * 账户名称列由 `TdAccountCell` 自带「查看账户 <名> 的账户 ID」title（含全名），外层不重复挂。
+ * 数据单元格 `title`：五表共用 `tdListTab.createTdCellTitle`（展示文本复用 `EXPORT_CELLS`、按
+ * 当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断不给 title（不压掉行级
+ * title）。账户名称列由 `TdAccountCell` 自带「查看账户 <名> 的账户 ID」title（含全名），不调用
+ * 本函数。
  */
-function positionCellTitle(row: TdPositionRow, key: string): string | undefined {
-  const text = EXPORT_CELLS[key]?.(row)
-  if (text === undefined) return undefined
-  return columnTextTruncated(text, positionColumnWidth(key)) ? text : undefined
+const positionCellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
+
+/** 合约列 `title`：截断时仍附交易所（保留既有悬停信息 `合约 · 交易所`），未截断不给 title */
+function instrumentTitle(row: TdPositionRow): string | undefined {
+  return positionCellTitle(row, 'instrument') === undefined
+    ? undefined
+    : `${row.instrument_id} · ${row.exchange_id}`
 }
 
 // ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
@@ -748,7 +740,7 @@ watch(filterAccountOptions, options => {
                   <span
                     class="td-position__col td-position__col--instrument"
                     :style="cellStyle('instrument')"
-                    :title="positionCellTitle(item, 'instrument')"
+                    :title="instrumentTitle(item)"
                   >{{ item.instrument_id }}</span>
                   <span class="td-position__col td-position__col--exchange" :style="cellStyle('exchange')" :title="positionCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
                   <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="positionCellTitle(item, 'direction')">{{ tdPositionDirectionText(item.direction) }}</span>

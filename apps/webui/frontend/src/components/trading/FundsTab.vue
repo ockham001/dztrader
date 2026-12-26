@@ -48,6 +48,7 @@ import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { formatDepositWithdraw, formatTdMoney } from '@/composables/tdFundView'
 import { formatTdDate } from '@/composables/tdPositionView'
 import {
+  createTdCellTitle,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
   refreshTdList,
@@ -63,7 +64,6 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   TRADING_COLUMN_CELL_FONT,
-  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
@@ -317,12 +317,6 @@ const COLUMNS: TdListColumn[] = [
   { key: 'flow', label: '出入金', className: 'td-fund__col td-fund__col--flow', kind: 'text' },
 ]
 
-/**
- * 列 key → 列对象：截断 `title` 判定按 key 取回该列（同一对象）再查 `columnWidthOf(column)`，
- * 不在模板里再查一遍列数组。
- */
-const columnByKey = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
-
 // ===== 列状态（#858：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /** 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台 */
@@ -391,16 +385,12 @@ function fundCellText(row: TdTradingAccountRow, columnKey: string): string {
 }
 
 /**
- * 数据单元格条件 `title`（全文）：展示文本按该列当前宽度会被截断时才给出（未截断返回
- * `undefined`，不压掉行级 title，也不产生无谓悬停）。账户名称列是 `TdAccountCell`（自带含
- * 全名的 title），不在外层重复挂。
+ * 数据单元格条件 `title`（全文）：五表共用 `tdListTab.createTdCellTitle`（展示文本复用
+ * `EXPORT_CELLS`、按当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断返回
+ * `undefined`（不压掉行级 title）。账户名称列是 `TdAccountCell`（自带含全名的 title），不调用
+ * 本函数。
  */
-function fundCellTitle(row: TdTradingAccountRow, columnKey: string): string | undefined {
-  const column = columnByKey.get(columnKey)
-  if (column === undefined || column.key === 'account') return undefined
-  const text = fundCellText(row, columnKey)
-  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
-}
+const fundCellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
 
 /**
  * CSV 列 = **当前生效顺序的全部列**（含被隐藏的列；标签直接取列数组，不写第二份中文表头）。

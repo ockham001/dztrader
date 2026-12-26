@@ -57,6 +57,7 @@ import {
   tdPositionEffectText,
 } from '@/composables/tdOrderView'
 import {
+  createTdCellTitle,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -72,7 +73,6 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   TRADING_COLUMN_CELL_FONT,
-  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
@@ -332,26 +332,18 @@ const EXPORT_CELLS: Record<string, (row: TdOrderRow) => string> = {
 }
 
 /**
- * 列对象索引（#1176）：数据行模板逐列硬编码，按列 key 取列对象才能让 `title` 判定与表头
- * 共用同一份 `columnWidthOf(column)`（覆盖优先于自适应），不在模板里重复算宽度。
+ * 数据单元格 `title`（#1176 / ADR 0095）：五表共用 `tdListTab.createTdCellTitle`（展示文本复用
+ * `EXPORT_CELLS`、按当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断不给
+ * `title`（不压掉行级 title）。账户名称列由 `TdAccountCell` 自带 title，不调用本函数；行首
+ * 选择列是固定 24px 工具列，不走本函数。
  */
-const columnByKey = new Map<string, TdListColumn>(
-  COLUMNS.map((column): [string, TdListColumn] => [column.key, column]),
-)
+const cellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
 
-/**
- * 数据单元格 `title`（#1176 / ADR 0095）：仅当按当前列宽判定文本会被截断时给该单元格的
- * 展示全文（`EXPORT_CELLS[key]`，与模板逐字一致）；未截断不给 `title`——否则会压掉行级
- * `title`（如仪表盘委托行的撤单提示）且造成无谓悬停。
- *
- * 账户名称列由 `TdAccountCell` 自带 `title`（含完整账户 ID），调用方不重复挂；行首选择列
- * 是固定 24px 工具列，不走本函数。
- */
-function cellTitle(key: string, row: TdOrderRow): string | undefined {
-  const column = columnByKey.get(key)
-  if (column === undefined) return undefined
-  const text = EXPORT_CELLS[key]?.(row) ?? ''
-  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
+/** 合约列 `title`：截断时仍附交易所（保留既有悬停信息 `合约 · 交易所`），未截断不给 title */
+function instrumentTitle(row: TdOrderRow): string | undefined {
+  return cellTitle(row, 'instrument') === undefined
+    ? undefined
+    : `${row.instrument_id} · ${row.exchange_id}`
 }
 
 /**
@@ -598,8 +590,8 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-order__col td-order__col--date" :style="cellStyle('date')" :title="cellTitle('date', item)">{{ formatTdDate(item.date) }}</span>
-                  <span class="td-order__col td-order__col--time" :style="cellStyle('time')" :title="cellTitle('time', item)">{{ formatTdTime(item.time) }}</span>
+                  <span class="td-order__col td-order__col--date" :style="cellStyle('date')" :title="cellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
+                  <span class="td-order__col td-order__col--time" :style="cellStyle('time')" :title="cellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
                   <!-- 账户名称列：TdAccountCell 自带 title（含完整账户 ID），外层不重复挂 -->
                   <TdAccountCell
                     class="td-order__col td-order__col--account"
@@ -608,20 +600,20 @@ watch(filterAccountOptions, options => {
                     :account-id="item.account_id"
                     @open="accountDetail = $event"
                   />
-                  <span class="td-order__col td-order__col--account-id" :style="cellStyle('accountId')" :title="cellTitle('accountId', item)">{{ item.account_id }}</span>
-                  <span class="td-order__col td-order__col--instrument" :style="cellStyle('instrument')" :title="cellTitle('instrument', item)">{{ item.instrument_id }}</span>
-                  <span class="td-order__col td-order__col--exchange" :style="cellStyle('exchange')" :title="cellTitle('exchange', item)">{{ item.exchange_id }}</span>
-                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="cellTitle('direction', item)">{{ tdDirectionText(item.direction) }}</span>
-                  <span class="td-order__col td-order__col--effect" :style="cellStyle('effect')" :title="cellTitle('effect', item)">{{ tdPositionEffectText(item.position_effect) }}</span>
-                  <span class="td-order__col td-order__col--price" :style="cellStyle('price')" :title="cellTitle('price', item)">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
-                  <span class="td-order__col td-order__col--volume" :style="cellStyle('volume')" :title="cellTitle('volume', item)">{{ item.volume }}</span>
-                  <span class="td-order__col td-order__col--volume" :style="cellStyle('traded')" :title="cellTitle('traded', item)">{{ item.volume_traded }}</span>
-                  <span class="td-order__col td-order__col--price" :style="cellStyle('avg')" :title="cellTitle('avg', item)">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
-                  <span class="td-order__col td-order__col--status" :style="cellStyle('status')" :title="cellTitle('status', item)">
+                  <span class="td-order__col td-order__col--account-id" :style="cellStyle('accountId')" :title="cellTitle(item, 'accountId')">{{ item.account_id }}</span>
+                  <span class="td-order__col td-order__col--instrument" :style="cellStyle('instrument')" :title="instrumentTitle(item)">{{ item.instrument_id }}</span>
+                  <span class="td-order__col td-order__col--exchange" :style="cellStyle('exchange')" :title="cellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
+                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="cellTitle(item, 'direction')">{{ tdDirectionText(item.direction) }}</span>
+                  <span class="td-order__col td-order__col--effect" :style="cellStyle('effect')" :title="cellTitle(item, 'effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
+                  <span class="td-order__col td-order__col--price" :style="cellStyle('price')" :title="cellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--volume" :style="cellStyle('volume')" :title="cellTitle(item, 'volume')">{{ item.volume }}</span>
+                  <span class="td-order__col td-order__col--volume" :style="cellStyle('traded')" :title="cellTitle(item, 'traded')">{{ item.volume_traded }}</span>
+                  <span class="td-order__col td-order__col--price" :style="cellStyle('avg')" :title="cellTitle(item, 'avg')">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--status" :style="cellStyle('status')" :title="cellTitle(item, 'status')">
                     <span :class="statusTagClass(item.status)">{{ tdOrderStatusText(item.status) }}</span>
                   </span>
-                  <span class="td-order__col td-order__col--order-id" :style="cellStyle('orderId')" :title="cellTitle('orderId', item)">{{ item.order_id }}</span>
-                  <span class="td-order__col td-order__col--strategy" :style="cellStyle('strategy')" :title="cellTitle('strategy', item)">{{ item.strategy_id }}</span>
+                  <span class="td-order__col td-order__col--order-id" :style="cellStyle('orderId')" :title="cellTitle(item, 'orderId')">{{ item.order_id }}</span>
+                  <span class="td-order__col td-order__col--strategy" :style="cellStyle('strategy')" :title="cellTitle(item, 'strategy')">{{ item.strategy_id }}</span>
                 </div>
               </template>
             </RecycleScroller>

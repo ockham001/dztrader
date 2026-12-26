@@ -51,6 +51,7 @@ import {
 } from '@/composables/tdOrderView'
 import { tdTradeBusinessKey, tdTradeIdText } from '@/composables/tdTradeView'
 import {
+  createTdCellTitle,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -66,7 +67,6 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   TRADING_COLUMN_CELL_FONT,
-  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
@@ -216,11 +216,6 @@ const COLUMNS: TdListColumn[] = [
   { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
 ]
 
-/** 列 key → 列定义（截断 title 判定按 key 取列对象，供 `columnWidthOf` 使用） */
-const COLUMN_BY_KEY = new Map<string, TdListColumn>(
-  COLUMNS.map((column): [string, TdListColumn] => [column.key, column]),
-)
-
 // ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
@@ -290,15 +285,17 @@ const EXPORT_CELLS: Record<string, (row: TdTradeRow) => string> = {
 }
 
 /**
- * 数据单元格 `title`：仅在 `columnTextTruncated` 判为截断时给展示全文（复用导出映射，不写
- * 第二份文案）；未截断不给 title——避免压掉行级 title / 无谓悬停。
- * 账户名称列是 `TdAccountCell`（自带「查看账户 <名> 的账户 ID」title），不在外层重复挂。
+ * 数据单元格 `title`：五表共用 `tdListTab.createTdCellTitle`（展示文本复用 `EXPORT_CELLS`、按
+ * 当前列宽与交易表 12px 单元格字体判定截断）；仅截断时给全文，未截断不给 title（不压掉行级
+ * title）。账户名称列是 `TdAccountCell`（自带含全名的 title），不调用本函数。
  */
-function tradeCellTitle(row: TdTradeRow, key: string): string | undefined {
-  const column = COLUMN_BY_KEY.get(key)
-  if (column === undefined) return undefined
-  const text = EXPORT_CELLS[key]?.(row) ?? ''
-  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
+const tradeCellTitle = createTdCellTitle(COLUMNS, EXPORT_CELLS, columnWidthOf)
+
+/** 合约列 `title`：截断时仍附交易所（保留既有悬停信息 `合约 · 交易所`），未截断不给 title */
+function instrumentTitle(row: TdTradeRow): string | undefined {
+  return tradeCellTitle(row, 'instrument') === undefined
+    ? undefined
+    : `${row.instrument_id} · ${row.exchange_id}`
 }
 
 /**
@@ -553,7 +550,7 @@ watch(filterAccountOptions, options => {
                     @open="accountDetail = $event"
                   />
                   <span class="td-trade__col td-trade__col--account-id" :style="cellStyle('accountId')" :title="tradeCellTitle(item, 'accountId')">{{ item.account_id }}</span>
-                  <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="tradeCellTitle(item, 'instrument')">{{ item.instrument_id }}</span>
+                  <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="instrumentTitle(item)">{{ item.instrument_id }}</span>
                   <span class="td-trade__col td-trade__col--exchange" :style="cellStyle('exchange')" :title="tradeCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
                   <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="tradeCellTitle(item, 'direction')">{{ tdDirectionText(item.direction) }}</span>
                   <span class="td-trade__col td-trade__col--effect" :style="cellStyle('effect')" :title="tradeCellTitle(item, 'effect')">{{ tdPositionEffectText(item.position_effect) }}</span>

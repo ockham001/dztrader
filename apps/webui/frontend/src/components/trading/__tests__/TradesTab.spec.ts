@@ -1234,7 +1234,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
-    // 640px 上限下内容 640px > 可用宽 616px → 截断，title = 展示全文
+    // 640px 上限下引擎测宽 640px > 列宽 − 24（616px，引擎截断阈值）→ 判截断，title = 展示全文
     expect(wrapper.get('.stub-row .td-trade__col--strategy').attributes('title')).toBe(longStrategy)
     // 短值列未截断 → 无 title（旧实现的无条件 title 也一并去掉，避免压掉行级 title）
     for (const selector of [
@@ -1247,7 +1247,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     }
     wrapper.unmount()
 
-    // 40 字符策略：宽 344px、内容 320px，可用宽 344 - 24 = 320px → 不截断，无 title
+    // 40 字符策略：列宽 344px，引擎测宽 320px = 344 - 24（恰好不判截断）→ 无 title
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
       trade({ trade_id: 't1', strategy_id: 's'.repeat(40) }),
     ]))
@@ -1255,6 +1255,17 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     await flushPromises()
     expect(notTruncated.get('.stub-row .td-trade__col--strategy').attributes('title')).toBeUndefined()
     notTruncated.unmount()
+
+    // 合约列截断时保留既有 `合约 · 交易所` 悬停信息
+    const longInstrument = 'i'.repeat(80)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1', instrument_id: longInstrument, exchange_id: 'SHFE' }),
+    ]))
+    const longInstrumentTab = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(longInstrumentTab.get('.stub-row .td-trade__col--instrument').attributes('title'))
+      .toBe(`${longInstrument} · SHFE`)
+    longInstrumentTab.unmount()
   })
 
   it('双击列边界清除该列覆盖 → 回到自适应宽度，localStorage widths 清空', async () => {

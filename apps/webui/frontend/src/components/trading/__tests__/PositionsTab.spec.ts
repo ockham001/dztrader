@@ -1082,7 +1082,8 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     await flushPromises()
     const truncatedCell = truncated.find('.stub-row .td-position__col--instrument')
     expect(truncatedCell.text()).toBe(longInstrument)
-    expect(truncatedCell.attributes('title')).toBe(longInstrument)
+    // 合约列保留既有悬停信息：截断时给「合约 · 交易所」
+    expect(truncatedCell.attributes('title')).toBe(`${longInstrument} · SHFE`)
     // 短值列未截断：不给多余 title
     expect(truncated.find('.stub-row .td-position__col--date').attributes('title')).toBeUndefined()
     expect(truncated.find('.stub-row .td-position__col--exchange').attributes('title')).toBeUndefined()
@@ -1094,7 +1095,7 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     ]))
     const untruncated = mount(PositionsTab, { props: LIST_PROPS })
     await flushPromises()
-    // 40 字符 = 320px = 列宽 344 − 24（不超过可用内容宽）：未截断，不给 title
+    // 40 字符 = 320px = 列宽 344 − 24（引擎截断阈值内）：未截断，不给 title
     expect(untruncated.find('.stub-row .td-position__col--instrument').text()).toBe(fortyInstrument)
     expect(untruncated.find('.stub-row .td-position__col--instrument').attributes('title')).toBeUndefined()
     expect(untruncated.find('.stub-row .td-position__col--date').attributes('title')).toBeUndefined()
