@@ -39,8 +39,8 @@ AccountSession::AccountSession(std::string account_id,
                                                 request_id_, generation_, alive_token_,
                                                 state_machine_, notify_}),
       order_manager_(OrderManager::Dependencies{
-          account_id_, order_id_meta, event_writer_, notify_, api_, state_machine_, broker_id_,
-          trading_day_, request_id_, seq_counter_, unknown_enum_counts_,
+          account_id_, account_display_name_, order_id_meta, event_writer_, notify_, api_,
+          state_machine_, broker_id_, trading_day_, request_id_, seq_counter_, unknown_enum_counts_,
           unknown_enum_last_report_s_, kUnknownEnumReportIntervalS, seq_allocator, persist_,
           query_channel_, instrument_exchange_map_}),
       fund_ops_(FundOperations::Dependencies{

@@ -128,10 +128,25 @@ void fill_parent_seed_record(OrderRecord& out,
     }
 }
 
+/// 下单拒单通知正文（ADR 0093 决策 2 / 契约 notify-ui 表 B）：账户展示名由调用方解析，
+/// 合约与订单引用取自 `input_order`（缺失时不填占位）；`error_msg` 已从 GBK 转 UTF-8。
+std::string order_rejected_notification(const std::string& display_name,
+                                        const CThostFtdcInputOrderField* input_order,
+                                        int error_id,
+                                        const std::string& error_msg) {
+    if (input_order == nullptr) {
+        return order_rejected_message(display_name, std::string_view{}, std::string_view{},
+                                      error_id, error_msg);
+    }
+    return order_rejected_message(display_name, input_order->InstrumentID, input_order->OrderRef,
+                                  error_id, error_msg);
+}
+
 }  // namespace
 
 OrderManager::OrderManager(Dependencies deps)
     : account_id_(deps.account_id),
+      account_name_(deps.account_name),
       order_id_meta_(deps.order_id_meta),
       event_writer_(deps.event_writer),
       notify_(deps.notify),
@@ -1295,10 +1310,9 @@ void OrderManager::push_notification(const std::optional<TdNotification>& notif,
 }
 
 void OrderManager::notify_order_rejected(const std::string& message, bool popup) {
-    // 拒单通知（ADR 0060 决策 1 白名单 + ADR 0080 决策 3 的 toast 白名单）：级别 WARN。
-    // `popup` 由调用点按 is_insufficient_funds_reject 判据给出 —— 柜台「资金不足」类拒单
-    // 需要操作员第一时间补资金（常驻 toast）；其余拒单（策略试探/套利会高频触发同类拒单）
-    // 只进消息中心，常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），不限频。
+    // 拒单通知（ADR 0060 决策 1 白名单 + ADR 0093）：级别 WARN。`popup` 由产生侧显式声明：
+    // 下单拒单站点一律字面 `/*popup=*/` + `true`（常驻 toast，不按错误码/文本分类）；撤单被拒站点
+    // `/*popup=*/false`（只进消息中心）。去重折叠由 dzweb 统一做（ADR 0060 决策 4），不限频。
     // 通知是辅助通道：失败只记日志，不得让主循环抛出（与运行期失败通知同口径）。
     if (!notify_) {
         return;  // 未注入（测试 / 无 UI）：仅少一条通知，不产生日志噪音
@@ -1563,28 +1577,46 @@ void OrderManager::on_rsp_order_insert(const OnRspOrderInsertField& f,
         }
 
         // I8: rsp_info 缺失视为失败 (与 on_rsp_authenticate / on_rsp_user_login 一致)
+        // 通知不变量（ADR 0093 决策 1 / 契约 notify-ui 表 B）只在 rsp_info 存在且非零时成立；
+        // 缺 rsp_info 的失败路径照旧写拒单行/释放预冻结，但不发通知。
+        const bool has_error_rsp = f.rsp_info.has_value() && f.rsp_info->ErrorID != 0;
         int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
         std::string error_msg =
             f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : "rsp_info is null";
+        const std::string display_name = account_display_name(account_id_, account_name_);
 
         if (!f.input_order) {
             SPDLOG_ERROR(
                 "td rsp order insert error, no input_order | account={} error_id={} error=\"{}\"",
                 account_id_, error_id, error_msg);
+            if (has_error_rsp) {
+                notify_order_rejected(
+                    order_rejected_notification(display_name, nullptr, error_id, error_msg),
+                    /*popup=*/true);
+            }
             return;
         }
 
-        // 查 OrderRefMap 找 order_id。
+        // 查 OrderRefMap 找 order_id；当前会话坐标查不到时按跨会话唯一匹配回落（同
+        // `on_rtn_order` 口径，ADR 0093 决策 3）。
         // #810: `CThostFtdcInputOrderField` 没有 FrontID / SessionID，回报侧用不了会话键 ——
         // 被拒的必然是**本会话刚发出**的单，因此按本会话坐标查（发单时登记的正是这一档）；
         // 查不到再回落会话未知档（发单登记发生在登录响应之前 / 历史路径）。
         const DzOrderId* local =
             order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
         if (local == nullptr) {
+            local = order_ref_map_.find_by_order_ref_unique(f.input_order->OrderRef);
+        }
+        if (local == nullptr) {
             SPDLOG_WARN(
                 "td rsp order insert error, order_ref not found | account={} order_ref={} "
                 "error_id={} error=\"{}\"",
                 account_id_, f.input_order->OrderRef, error_id, error_msg);
+            if (has_error_rsp) {
+                notify_order_rejected(
+                    order_rejected_notification(display_name, &*f.input_order, error_id, error_msg),
+                    /*popup=*/true);
+            }
             return;
         }
 
@@ -1659,14 +1691,13 @@ void OrderManager::on_rsp_order_insert(const OnRspOrderInsertField& f,
             "td rsp order insert rejected | account={} order_id={} order_ref={} error_id={} "
             "error=\"{}\"",
             account_id_, *local, f.input_order->OrderRef, error_id, error_msg);
-        // 拒单是用户要能看到的业务结果（契约 notify-ui / ADR 0060 决策 1 白名单）:
-        // 进消息中心；是否出常驻 toast 由柜台「资金不足」判据决定（ADR 0080 决策 3）——
-        // 资金不足需要操作员第一时间补资金, 其余拒单（策略试探/套利会高频触发）不常驻。
-        // 去重折叠由 dzweb 统一做。级别 WARN: 单笔被拒不是系统故障。
-        notify_order_rejected(
-            std::format("下单被拒：{} {} 错误码 {}：{}", f.input_order->InstrumentID,
-                        f.input_order->OrderRef, error_id, error_msg),
-            is_insufficient_funds_reject(error_id, error_msg));
+        // 拒单是用户要能看到的业务结果（ADR 0093 决策 1）：一律 WARN + 常驻 toast（popup=true），
+        // 不按错误码/文本分类。去重折叠由 dzweb 统一做。缺 rsp_info 的失败路径不通知。
+        if (has_error_rsp) {
+            notify_order_rejected(
+                order_rejected_notification(display_name, &*f.input_order, error_id, error_msg),
+                /*popup=*/true);
+        }
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_order_insert failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -1683,8 +1714,8 @@ void OrderManager::on_rsp_order_action(const OnRspOrderActionField& f) {
                 "td rsp order action error | account={} error_id={} error=\"{}\" order_ref={}",
                 account_id_, f.rsp_info->ErrorID, error_msg,
                 f.input_order_action ? f.input_order_action->OrderRef : "");
-            // 撤单被拒与下单被拒对称入消息中心（ADR 0060 决策 1）；popup=false ——
-            // 「资金不足」白名单只针对下单（ADR 0080 决策 3），撤单被拒基本是定位/状态竞态。
+            // 撤单被拒进消息中心（ADR 0060 决策 1 / ADR 0093 决策 1）；显式 popup=false：
+            // 撤单是主动动作、当场能看到失败，不弹常驻 toast。
             notify_order_rejected(
                 std::format("撤单被拒：{} 错误码 {}：{}",
                             f.input_order_action ? f.input_order_action->OrderRef : "",
@@ -1708,22 +1739,33 @@ void OrderManager::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f,
 
         int error_id = f.rsp_info->ErrorID;
         std::string error_msg = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
+        const std::string display_name = account_display_name(account_id_, account_name_);
 
         if (!f.input_order) {
             SPDLOG_ERROR(
                 "td err rtn order insert, no input_order | account={} error_id={} error=\"{}\"",
                 account_id_, error_id, error_msg);
+            notify_order_rejected(
+                order_rejected_notification(display_name, nullptr, error_id, error_msg),
+                /*popup=*/true);
             return;
         }
 
-        // #810: 同上（`CThostFtdcInputOrderField` 无会话字段，按本会话坐标查）。
+        // #810: 同上（`CThostFtdcInputOrderField` 无会话字段，按本会话坐标查）；查不到时按
+        // 跨会话唯一匹配回落（同 `on_rtn_order` / ADR 0093 决策 3）。
         const DzOrderId* local =
             order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
+        if (local == nullptr) {
+            local = order_ref_map_.find_by_order_ref_unique(f.input_order->OrderRef);
+        }
         if (local == nullptr) {
             SPDLOG_WARN(
                 "td err rtn order insert, order_ref not found | account={} order_ref={} "
                 "error_id={} error=\"{}\"",
                 account_id_, f.input_order->OrderRef, error_id, error_msg);
+            notify_order_rejected(
+                order_rejected_notification(display_name, &*f.input_order, error_id, error_msg),
+                /*popup=*/true);
             return;
         }
 
@@ -1786,12 +1828,11 @@ void OrderManager::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f,
             "td err rtn order insert rejected | account={} order_id={} order_ref={} error_id={} "
             "error=\"{}\"",
             account_id_, *local, f.input_order->OrderRef, error_id, error_msg);
-        // 同 on_rsp_order_insert: 交易所拒单也要进消息中心（ADR 0060 决策 1）；
-        // 交易所可能不复用 CTP 码、只给「资金不足」文本，判据同时看码与文本（ADR 0080 决策 3）。
+        // 同 on_rsp_order_insert（ADR 0093 决策 1）：交易所拒单一律 WARN + 常驻 toast，
+        // 不按错误码/文本分类。
         notify_order_rejected(
-            std::format("下单被拒：{} {} 错误码 {}：{}", f.input_order->InstrumentID,
-                        f.input_order->OrderRef, error_id, error_msg),
-            is_insufficient_funds_reject(error_id, error_msg));
+            order_rejected_notification(display_name, &*f.input_order, error_id, error_msg),
+            /*popup=*/true);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_order_insert failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -1808,8 +1849,8 @@ void OrderManager::on_err_rtn_order_action(const OnErrRtnOrderActionField& f) {
                 "td err rtn order action | account={} error_id={} error=\"{}\" order_ref={}",
                 account_id_, f.rsp_info->ErrorID, error_msg,
                 f.order_action ? f.order_action->OrderRef : "");
-            // 对称入消息中心（ADR 0060 决策 1）；popup=false —— 撤单被拒不在
-            // 「资金不足」白名单里（ADR 0080 决策 3）。
+            // 对称入消息中心（ADR 0060 决策 1 / ADR 0093 决策 1）；显式
+            // popup=false（只进消息中心）。
             notify_order_rejected(std::format("撤单被拒：{} 错误码 {}：{}",
                                               f.order_action ? f.order_action->OrderRef : "",
                                               f.rsp_info->ErrorID, error_msg),

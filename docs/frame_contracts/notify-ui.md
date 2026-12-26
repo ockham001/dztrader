@@ -47,7 +47,7 @@
 
 ## toast 白名单（US33：可被单条 grep 看全）
 
-白名单 = **当前树 16 处字面站点**（表 A，逐条）+ **下单拒单站点**（表 B，ADR 0093 目标口径；实现票 #1171 落地后为字面 `/*popup=*/true`，进入 grep 结果）。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3；CTP 下单拒单一律 `popup=true`、不按错误码/原因文本区分，部分取代 ADR 0080 决策 3 的「资金不足类拒单」一句，见 ADR 0093）；白名单的增删仍由用户决定，本表随实现同步维护。
+白名单 = **当前树 22 处字面站点**（表 A 16 处 + 表 B 下单拒单 6 处：两函数 × 三条分支，逐条登记）+ **撤单被拒显式豁免**（表 B 末行 `/*popup=*/false`，不参与正向计数）。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3；CTP 下单拒单一律 `popup=true`、不按错误码/原因文本区分，部分取代 ADR 0080 决策 3 的「资金不足类拒单」一句，见 ADR 0093）；白名单的增删仍由用户决定，本表随实现同步维护。
 
 ### 可审查的写法（唯一）
 
@@ -57,7 +57,7 @@
 git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 ```
 
-命中数当前**恰好等于表 A 的字面站点数**（表 B 的下单拒单站点在实现票 #1171 落地后进入结果，计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——实测最宽模式 `popup[^;]*true` 只覆盖 12/16（4 处位置实参的 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖 5/16。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 目标口径（实现票 #1171 落地后）即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
+命中数**恰好等于字面站点总数**（表 A 16 处 + 表 B 下单拒单 6 处 = 22；计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——即使按最宽模式 `popup[^;]*true` 也会漏掉位置实参（其 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖行内含 `popup` 的少数站点。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
 
 ### 表 A：既有字面站点（当前 16 处）
 
@@ -82,15 +82,19 @@ git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 
 ### 表 B：下单拒单与撤单被拒站点（ADR 0093）
 
-ADR 0093 起，**所有 CTP 下单拒单一律 `popup=true`**（消息中心必达 + 常驻 toast），不按错误码或原因文本区分；撤单被拒维持 `popup=false`（只进消息中心）。站点按函数登记（实现票 #1171 落地后，下单拒单通知站点以字面 `/*popup=*/true` 标记，进入上面的 grep 结果）：
+ADR 0093 起，**所有 CTP 下单拒单一律 `popup=true`**（消息中心必达 + 常驻 toast），不按错误码或原因文本区分；撤单被拒维持 `popup=false`（只进消息中心）。站点按函数与分支登记（下单拒单通知站点均以字面 `/*popup=*/true` 标记，进入上面的 grep 结果）：
 
-| 站点（函数） | 路径与语义 | `popup` | 进入字面 grep |
+| 站点（函数 / 分支） | 路径与语义 | `popup` | 进入字面 grep |
 |---|---|---|---|
-| `OrderManager::on_rsp_order_insert`（`apps/ctp/td/td_order_manager.cpp`） | `OnRspOrderInsert` 同步拒单（`rsp_info` 存在且 `ErrorID != 0`；`rsp_info` 缺失或 `ErrorID == 0` 静默）：定位成功照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)`；定位失败或 `input_order` 缺失仍发通知、不写委托回报 | `true` | 落地后进入 |
-| `OrderManager::on_err_rtn_order_insert`（同上） | `OnErrRtnOrderInsert` 交易所异步拒单（`ErrorID != 0`）：覆盖定位成功、查不到本地委托（含唯一匹配失败）、`input_order` 缺失三条路径，均 `notify_order_rejected(..., /*popup=*/true)`；`rsp_info` 缺失或 `ErrorID == 0` 静默 | `true` | 落地后进入 |
-| `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | `OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）：`notify_order_rejected(..., /*popup=*/false)`，只进消息中心 | `false` | 显式豁免，不参与 |
+| B1 `OrderManager::on_rsp_order_insert` · `input_order` 缺失（`apps/ctp/td/td_order_manager.cpp`） | `OnRspOrderInsert` 同步拒单：`rsp_info` 存在且 `ErrorID != 0` 时仍发通知（不填合约/订单引用）、不写委托回报；`rsp_info` 缺失或 `ErrorID == 0` 不发通知 | `true` | 进入（1 处） |
+| B2 `OrderManager::on_rsp_order_insert` · 定位失败（无匹配 / 多义） | 查不到本地委托时发通知（带可得合约/订单引用）、不写委托回报、不释放预冻结；`rsp_info` 缺失或 `ErrorID == 0` 不发通知 | `true` | 进入（1 处） |
+| B3 `OrderManager::on_rsp_order_insert` · 定位成功 | 当前会话坐标或跨会话唯一匹配回落命中：照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)` | `true` | 进入（1 处） |
+| B4 `OrderManager::on_err_rtn_order_insert` · `input_order` 缺失（同上） | `OnErrRtnOrderInsert` 交易所异步拒单（`ErrorID != 0`）：仍发通知（不填合约/订单引用）、不写委托回报 | `true` | 进入（1 处） |
+| B5 `OrderManager::on_err_rtn_order_insert` · 定位失败（无匹配 / 多义） | 查不到本地委托（含唯一匹配失败）时发通知、不写委托回报、不释放预冻结 | `true` | 进入（1 处） |
+| B6 `OrderManager::on_err_rtn_order_insert` · 定位成功 | 当前会话坐标或跨会话唯一匹配回落命中：照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)` | `true` | 进入（1 处） |
+| B7 `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | `OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）：`notify_order_rejected(..., /*popup=*/false)`，只进消息中心 | `false` | 显式豁免，不参与 |
 
-**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **16**，等于表 A；表 B 的下单拒单站点在实现票 #1171 改为字面 `/*popup=*/true` 后进入 grep 结果，届时命中数 = 表 A 与表 B 下单拒单字面站点之和（本表随实现票同步计数）。不得按当前树未落地的表 B 站点把表 A 的当前命中数报成 18。
+**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **22** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）；撤单被拒站点是 `/*popup=*/false` 显式豁免，不参与正向计数。
 
 边界（ADR 0093 决策 4）：平台本地拒单（校验 / 风控 / 无会话 / 发送失败等）不新增 `NOTIFY_UI`；内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。
 

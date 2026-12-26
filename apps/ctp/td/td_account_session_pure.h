@@ -751,24 +751,22 @@ private:
                                                   std::string_view bank_password,
                                                   std::string_view future_password);
 
-/// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
+/// 柜台/交易所下单拒单的通知正文（ADR 0093 决策 2 / 契约 notify-ui 表 B）。
 ///
-/// 唯一出处：vendored `third_party/ctp/{linux,windows}/error.xml` 的
-/// `<error id="INSUFFICIENT_MONEY" value="31" prompt="CTP:资金不足"/>`；CTP 头文件只定义
-/// 枚举类型/宏、不定义错误码数值，因此这里显式登记为常量，避免在判据、日志、测试里各写一遍。
-inline constexpr int kCtpInsufficientMoneyErrorId = 31;
-
-/// 柜台「资金不足」类拒单判据（ADR 0080 决策 3 的 toast 白名单）。
+/// 纯 prose（不得含 ` | ` 日志形态），以 `下单被拒：` 开头，依次带账户展示名、可得的
+/// 合约与订单引用（空串表示该字段不可得——如 `input_order` 缺失——不填占位）与 CTP 原始
+/// `错误码 {ErrorID}：{ErrorMsg}`；不做错误码分类或中文转译。
 ///
-/// 判据 = CTP 错误码 31（`INSUFFICIENT_MONEY`，见
-/// `third_party/ctp/{linux,windows}/error.xml`）**或**原因文本含「资金不足」——交易所拒单
-/// 可能不复用 CTP 码，只给文本（如「CTP:资金不足」以外的交易所自有措辞）。
-/// 命中时通知 `popup=true`（操作员需要第一时间补资金）；其余拒单 `popup=false`。
-///
-/// @param error_id CTP ErrorID（0 = 无错误码；负值 = 响应缺 rsp_info）
-/// @param error_msg 已从 GBK 解码的 UTF-8 错误原因（可为空）
-/// @return true = 资金不足类拒单，应出常驻 toast
-[[nodiscard]] bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept;
+/// @param display_name 账户展示名（调用方经 `account_display_name` 计算；空回落账户 ID）
+/// @param instrument_id 合约（空串 = 不可得）
+/// @param order_ref 订单引用（空串 = 不可得）
+/// @param error_id CTP ErrorID（调用方只在 `rsp_info` 存在且 `ErrorID != 0` 时调用）
+/// @param error_msg 已从 GBK 解码的 UTF-8 错误原因原文（可为空）
+[[nodiscard]] std::string order_rejected_message(std::string_view display_name,
+                                                 std::string_view instrument_id,
+                                                 std::string_view order_ref,
+                                                 int error_id,
+                                                 std::string_view error_msg);
 
 // ============================================================================
 // 回报交易日校验 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7)

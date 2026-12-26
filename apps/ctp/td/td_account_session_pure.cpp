@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <string_view>
 
@@ -762,11 +763,20 @@ std::string redact_transfer_secrets(std::string_view msg,
     return redact_two_secrets(msg, bank_password, future_password);
 }
 
-bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {
-    // ADR 0080 决策 3 toast 白名单: CTP 错误码 31 (INSUFFICIENT_MONEY) 或原因文本命中。
-    // 交易所拒单可能不复用 CTP 码、只给文本, 因此两条判据是「或」不是「且」。
-    return error_id == kCtpInsufficientMoneyErrorId ||
-           error_msg.find("资金不足") != std::string_view::npos;
+std::string order_rejected_message(std::string_view display_name,
+                                   std::string_view instrument_id,
+                                   std::string_view order_ref,
+                                   int error_id,
+                                   std::string_view error_msg) {
+    std::string message = std::format("下单被拒：账户 {}", display_name);
+    if (!instrument_id.empty()) {
+        std::format_to(std::back_inserter(message), " 合约 {}", instrument_id);
+    }
+    if (!order_ref.empty()) {
+        std::format_to(std::back_inserter(message), " 订单引用 {}", order_ref);
+    }
+    std::format_to(std::back_inserter(message), " 错误码 {}：{}", error_id, error_msg);
+    return message;
 }
 
 }  // namespace dztrader::ctp

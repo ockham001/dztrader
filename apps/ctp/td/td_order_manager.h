@@ -85,7 +85,10 @@ class OrderManager {
 public:
     /// 组合根注入的跨域依赖（ADR 0089 决策 3：引用/指针，全部由 AccountSession 持有并传入）。
     struct Dependencies {
-        const std::string& account_id;           ///< 日志 / 通知 / 持久化维度
+        const std::string& account_id;  ///< 日志 / 通知 / 持久化维度
+        /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置），拒单通知正文按
+        /// `account_display_name` 口径解析展示名（ADR 0056 决策 3/4 / ADR 0093 决策 2）
+        const std::string& account_name;
         shm::OrderIdMeta& order_id_meta;         ///< 外部单 order_id 分配（跨进程共享）
         shm::MultiWriter& event_writer;          ///< 回报帧与风控拒绝帧写出
         const TdNotifyFn& notify;                ///< 既有通知缝沿用，空 = 仅日志
@@ -343,11 +346,11 @@ private:
     /// `OnRspOrderAction` / `OnErrRtnOrderAction`（撤单被拒）。此前这些路径**只写日志**，
     /// 拒单原因（如「CTP:平今仓位不足」）到不了 UI——用户看不到策略为什么没成交。
     ///
-    /// 是否出常驻 toast 由 {@link is_insufficient_funds_reject} 判据在调用点决定
-    /// （ADR 0080 决策 3 的 toast 白名单）：柜台「资金不足」类拒单需要操作员第一时间补资金，
-    /// 传 `popup = true`；其余拒单（策略试探、跨期套利的高频同类拒单）只进消息中心
-    /// （`popup = false`），常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），
-    /// 本函数不限频。异常不逃逸（通知是辅助通道）。
+    /// 是否出常驻 toast 由调用点在产生侧显式声明（ADR 0093 / 契约 notify-ui 白名单表）：
+    /// 下单拒单站点一律字面 `/*popup=*/` + `true`（常驻 toast，不再按错误码/文本分类），
+    /// 撤单被拒站点 `/*popup=*/false`（只进消息中心）。payload 的 `account_id` 由组合根
+    /// （TdApi 构造 AccountSession 时传入的 lambda）写入，会话内不需要重复携带。
+    /// 去重折叠由 dzweb 统一做（ADR 0060 决策 4），本函数不限频。异常不逃逸（通知是辅助通道）。
     ///
     /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
     /// @param popup 是否出常驻 toast（false = 只进消息中心）
@@ -445,6 +448,7 @@ private:
 
     // === 注入依赖（成员名与原 AccountSession 字段一致以便逐字搬移函数体） ===
     const std::string& account_id_;
+    const std::string& account_name_;
     shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
     const TdNotifyFn& notify_;

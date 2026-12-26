@@ -3877,31 +3877,23 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 }
 
 // ============================================================================
-// AC(#522 决策 1 / #539 B3): 柜台拒单进消息中心（4 路接线）
+// AC(#1171 / ADR 0093): 柜台/交易所下单拒单一律通知 + 常驻 toast（4 路接线）
 //
-// #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI，但当时**一条单测都没有**（`git grep
-// notify_order_rejected` 在测试目录 0 命中）。四路接线本身在，可是没有任何用例构造拒单
-// 回报走通 notify 路径——接线被删掉测试也全绿，这正是本票要补的。
+// #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI；ADR 0093 起下单拒单一律 WARNING +
+// popup=true（消息中心 + 常驻 toast），不按错误码/文本区分；撤单被拒维持 popup=false
+// 只进消息中心。正文以「下单被拒：」/「撤单被拒：」开头，纯 prose，含账户展示名、
+// 可得的合约/订单引用、CTP ErrorID 与 ErrorMsg 原文。
 //
-// 四路（契约 notify-ui「dzweb 处理」+ ADR 0060 决策 1 白名单）:
+// 四路:
 //   1. on_rsp_order_insert        下单被拒（柜台同步拒绝）
 //   2. on_err_rtn_order_insert    下单被拒（交易所错误回报）
 //   3. on_rsp_order_action        撤单被拒（柜台同步拒绝）
 //   4. on_err_rtn_order_action    撤单被拒（错误回报）
 //
-// 断言口径: 级别 **WARN**（单笔拒单不是系统故障）、`popup=false`（**不常驻**——策略试探/
-// 套利会高频触发同类拒单，常驻会把界面堆满）。ADR 0080 决策 3 起 popup 是「是否出常驻
-// toast」的唯一判据：下面四路都是**普通**拒单（错误码/文本均不属「资金不足」），因此必须
-// 只进消息中心；「资金不足」类拒单的 `popup=true` 由紧随其后的两条用例钉住。正文用纯
-// prose + 关键字段（合约/错误码），不带日志 `| k=v`。
-//
-// 驱动方式（两条路径的入口条件不同，不要混为一谈）:
-// - **下单被拒的两路**（1/2）先按 OrderRef 查本地单，查不到就 return（既不写回报也不通知）。
-//   生产里这条映射由 place_order() 在 ReqOrderInsert 前写入；本夹具无 CTP API、不实际发单，
-//   因此用 `seed_order_ref_for_test` 直接注入同一条映射，把会话摆到「下单已发出、
-//   柜台拒单回来」那一刻。这正是生产时序（映射先于回报），不是绕过被测逻辑。
-// - **撤单被拒的两路**（3/4）不查表：它们不构建委托回报、不需要 order_id，只看
-//   `rsp_info->ErrorID != 0` 就通知，所以用例无需 seed。
+// 驱动方式:
+// - 下单被拒两路先按当前会话 OrderRef 查本地单，查不到再按跨会话唯一匹配回落；
+//   定位失败只发通知、不写委托回报、不释放预冻结（本夹具用 seed 注入映射）。
+// - 撤单被拒两路不查表，只看 rsp_info->ErrorID != 0。
 // ============================================================================
 
 /// 一条 CTP 输入委托（`.OrderRef` 与 seed 的 order_ref 一致才走得到通知路径）。
@@ -3927,9 +3919,11 @@ static CThostFtdcRspInfoField rsp_error(int error_id, const char* message) {
     return info;
 }
 
-TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) {
+TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesWithDisplayNameAndPopup) {
     // 路径 1: OnRspOrderInsert（柜台同步拒绝，如「平今仓位不足」）。
     constexpr const char* kOrderRef = "000000000042";
+    // 展示名带首尾空白：正文必须用 trim 后的名字（ADR 0056 决策 3/4）。
+    session_->set_account_display_name("  主力账户\t");
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/42);
 
     OnRspOrderInsertField f{};
@@ -3944,11 +3938,11 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) 
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected order must reach the message center";
     const auto& n = notifications_.front();
     EXPECT_EQ(n.level, DZ_NOTIFY_WARN) << "a single rejection is not a system failure";
-    EXPECT_FALSE(n.popup) << "rejections must not be persistent (they are high-frequency)";
-    // 正文要能让用户认出是哪笔单、为什么被拒（纯 prose + 关键字段，无日志 k=v）。
-    EXPECT_NE(n.message.find("下单被拒"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("cu2412"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("30"), std::string::npos) << n.message;
+    EXPECT_TRUE(n.popup) << "CTP order rejections must always pop up (ADR 0093 decision 1)";
+    // 正文带账户展示名、合约、订单引用与 CTP 原始码/原文（纯 prose，无日志 k=v）。
+    EXPECT_EQ(n.message,
+              "下单被拒：账户 主力账户 合约 cu2412 订单引用 000000000042 错误码 30："
+              "close today position insufficient");
     EXPECT_EQ(n.message.find(" | "), std::string::npos)
         << "notification body must be prose, not a log line: " << n.message;
 
@@ -3958,10 +3952,8 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) 
         1);
 }
 
-TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesAsNonPersistentWarn) {
+TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesWithFallbackNameAndPopup) {
     // 路径 2: OnErrRtnOrderInsert（交易所拒单，设计 §11.1）。
-    // 错误码刻意取 16（非资金不足）：31 = CTP INSUFFICIENT_MONEY 属 ADR 0080 决策 3 的
-    // toast 白名单，用 31 会把「普通拒单不常驻」的断言引到资金不足那一支上去。
     constexpr const char* kOrderRef = "000000000043";
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/43);
 
@@ -3977,13 +3969,15 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesAsNonPersistent
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
     EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(n.popup);
-    EXPECT_NE(n.message.find("下单被拒"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("ag2602"), std::string::npos) << n.message;
+    EXPECT_TRUE(n.popup);
+    // 未设置展示名 → 回落账户 ID。
+    EXPECT_EQ(n.message,
+              "下单被拒：账户 acc1 合约 ag2602 订单引用 000000000043 错误码 16：exchange "
+              "rejected");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
 }
 
-TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesAsNonPersistentWarn) {
+TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesWithoutPopup) {
     // 路径 3: OnRspOrderAction（撤单同步拒绝）。撤单被拒不改订单状态，但必须让用户看到。
     OnRspOrderActionField f{};
     CThostFtdcInputOrderActionField action{};
@@ -4004,7 +3998,7 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesAsNonPersistentWarn) 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
 }
 
-TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesAsNonPersistentWarn) {
+TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesWithoutPopup) {
     // 路径 4: OnErrRtnOrderAction（撤单错误回报）。
     OnErrRtnOrderActionField f{};
     CThostFtdcOrderActionField action{};
@@ -4023,9 +4017,8 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesAsNonPersistent
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
 }
 
-TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionIsNotNotified) {
-    // 反向自证（避免「通知恒发」的弱断言）：OrderRef 查不到本地单时，回调在查表处就
-    // return，既不写回报也不通知。若哪天有人把通知提到查表之前，本用例会红。
+TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionStillNotifiesWithoutOrderRow) {
+    // ADR 0093 决策 3：查不到本地单的拒单也必须通知（不再只剩日志），但不写委托回报行。
     OnRspOrderInsertField f{};
     f.input_order = rejected_input_order("cu2412", "000000009999");
     f.rsp_info = rsp_error(30, "unknown order ref");
@@ -4033,70 +4026,18 @@ TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionIsNotNotified) {
     session_->on_rsp_order_insert(f);
     flush_persist();
 
-    EXPECT_TRUE(notifications_.empty()) << "unmapped OrderRef is not a local order";
+    ASSERT_EQ(notifications_.size(), 1u) << "an unmapped OrderRef must still notify";
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message,
+              "下单被拒：账户 acc1 合约 cu2412 订单引用 000000009999 错误码 30："
+              "unknown order ref");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
 }
 
-// ============================================================================
-// ADR 0080 决策 3：柜台「资金不足」类拒单是 toast 白名单唯一的新增项
-//
-// popup 语义收紧为「是否出常驻 toast」后，拒单不再一律不常驻：资金不足必须打断操作员
-// （否则他会以为单已经下出去了）。判据 = CTP 错误码 31（INSUFFICIENT_MONEY）**或**原因
-// 文本含「资金不足」——交易所拒单可能不复用 CTP 码、只给文本，因此两条判据都要在真会话
-// 路径上验一遍。白名单外的拒单仍 popup=false（上面四路与下面第二条）。
-// ============================================================================
-
-TEST_F(TdPositionLifecycleTest, InsufficientFundsOrderRejectPopups) {
-    // 路径 1（OnRspOrderInsert）+ 错误码 31 → 常驻 toast。
-    constexpr const char* kOrderRef = "000000000046";
-    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/46);
-
-    OnRspOrderInsertField f{};
-    f.input_order = rejected_input_order("cu2412", kOrderRef);
-    // **ASCII 正文**（同本文件已有的 CTP ErrorMsg 约定，见 AuthRejected 用例）：判据走
-    // ErrorID=31，正文不参与判定；写中文会让断言文本依赖平台编码转换（#512 / #735 Windows CI）。
-    f.rsp_info = rsp_error(31, "CTP:insufficient money");
-    f.account_id = "acc1";
-    session_->on_rsp_order_insert(f);
-    session_->flush_pending_order_reports_for_test();
-    flush_persist();
-
-    ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
-    EXPECT_TRUE(notifications_.front().popup)
-        << "insufficient-money rejections must interrupt (ADR 0080 decision 3)";
-    EXPECT_NE(notifications_.front().message.find("下单被拒"), std::string::npos)
-        << notifications_.front().message;
-}
-
-TEST_F(TdPositionLifecycleTest, InsufficientFundsRejectByMessageTextPopups) {
-    // 路径 2（OnErrRtnOrderInsert）+ 非 31 错误码，但原因文本含「资金不足」→ 同样 toast。
-    // 这一条钉的是判据的「或」：只判 31 的实现会在这里红（交易所拒单常只给文本）。
-    constexpr const char* kOrderRef = "000000000047";
-    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/47);
-
-    OnErrRtnOrderInsertField f{};
-    f.input_order = rejected_input_order("ag2602", kOrderRef);
-    // CTP 的 `ErrorMsg` 在 Windows 与 Linux 上都是 GBK（Linux 实测见 #512），生产经
-    // `to_utf8_from_gbk` 转 UTF-8；本用例钉的正是「转完之后的文本命中『资金不足』」，因此
-    // 必须喂 **GBK 字节**而不是 UTF-8 字面量——后者在 Windows 会被当成 GBK 再转一次成乱码，
-    // 文本判据失配（#735 Windows CI 实测）。GBK: 资=d7ca 金=bdf0 不=b2bb 足=d7e3。
-    constexpr const char* kGbkLackDeposit = "\xD7\xCA\xBD\xF0\xB2\xBB\xD7\xE3";
-    f.rsp_info = rsp_error(16, kGbkLackDeposit);
-    f.account_id = "acc1";
-    session_->on_err_rtn_order_insert(f);
-    session_->flush_pending_order_reports_for_test();
-    flush_persist();
-
-    ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
-    EXPECT_TRUE(notifications_.front().popup)
-        << "the funds-insufficiency text alone must trigger the toast (exchange may not reuse 31)";
-}
-
-TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectStaysNonPopup) {
-    // 反向自证：同一条路径、非 31 且文本不含「资金不足」→ 只进消息中心（不打扰）。
-    // 与上两条构成 popup 判据的两向断言，避免「凡拒单都 toast」的弱实现混过去。
+TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectAlsoPopsUp) {
+    // ADR 0093 决策 1：不再按错误码分类，普通错误码（16）同样常驻 toast。
     constexpr const char* kOrderRef = "000000000048";
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/48);
 
@@ -4110,8 +4051,66 @@ TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectStaysNonPopup) {
 
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(notifications_.front().popup)
-        << "ordinary rejections must not pop up (high-frequency, ADR 0080 decision 3)";
+    EXPECT_TRUE(notifications_.front().popup)
+        << "ordinary rejections must pop up too (no error-code classification, ADR 0093)";
+    EXPECT_EQ(notifications_.front().message,
+              "下单被拒：账户 acc1 合约 cu2412 订单引用 000000000048 错误码 16："
+              "exchange rejected");
+}
+
+TEST_F(TdPositionLifecycleTest, OrderInsertRejectWithoutInputOrderStillNotifies) {
+    // ADR 0093 决策 3：rsp_info 非零但 input_order 缺失 → 仍通知，不填合约/订单引用占位。
+    OnRspOrderInsertField f{};
+    f.rsp_info = rsp_error(50, "missing input order");
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, "下单被拒：账户 acc1 错误码 50：missing input order");
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, ErrRtnOrderInsertRejectWithoutInputOrderStillNotifies) {
+    OnErrRtnOrderInsertField f{};
+    f.rsp_info = rsp_error(51, "missing input order");
+    f.account_id = "acc1";
+    session_->on_err_rtn_order_insert(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, "下单被拒：账户 acc1 错误码 51：missing input order");
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, OrderInsertWithoutRspInfoOrZeroErrorDoesNotNotify) {
+    // rsp_info 缺失或 ErrorID == 0：不产生通知（通知不变量只在 rsp_info 存在且非零时成立）；
+    // 缺 rsp_info 的既有失败口径（按 -1 写 REJECTED 委托）不变。
+    constexpr const char* kOrderRef = "000000000049";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/49);
+
+    OnRspOrderInsertField zero{};
+    zero.input_order = rejected_input_order("cu2412", kOrderRef);
+    zero.rsp_info = rsp_error(0, "ok");
+    zero.account_id = "acc1";
+    session_->on_rsp_order_insert(zero);
+
+    OnRspOrderInsertField missing{};
+    missing.input_order = rejected_input_order("cu2412", kOrderRef);
+    missing.account_id = "acc1";
+    session_->on_rsp_order_insert(missing);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_TRUE(notifications_.empty()) << "ErrorID=0 or missing rsp_info must not notify";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), -1);
 }
 
 // ============================================================================
