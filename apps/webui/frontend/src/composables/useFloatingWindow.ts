@@ -67,56 +67,59 @@ function storagePrefixFor(storageScope?: string): string {
   return trimmed || FLOATING_WINDOW_STORAGE_PREFIX
 }
 
-/** 读出某个档位的记忆位置；无记录 / 脏数据返回 null */
-function readStoredPosition(tier: FloatingTier, storageScope?: string): Point | null {
+/**
+ * 读一条记忆 JSON（位置 / 尺寸共用）：localStorage 被禁用（隐私模式 / 跨域策略）或抛错时
+ * 安全回落 null——记忆是增强，不能因此打不开浮窗；无记录 / 脏数据由 `parse` 判 null。
+ */
+function readStoredJson<T>(
+  storageKey: string,
+  parse: (raw: string | null) => T | null,
+): T | null {
   if (typeof localStorage === 'undefined') return null
   try {
-    return parseStoredPosition(
-      localStorage.getItem(positionKeyFor(tier, storagePrefixFor(storageScope))),
-    )
+    return parse(localStorage.getItem(storageKey))
   } catch {
-    // localStorage 被禁用（隐私模式 / 跨域策略）时不能因此打不开浮窗
     return null
   }
+}
+
+/** 写一条记忆 JSON（位置 / 尺寸共用）；写失败静默（隐私模式 / 配额满：本会话内仍留在内存） */
+function writeStoredJson(storageKey: string, raw: string): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(storageKey, raw)
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 读出某个档位的记忆位置；无记录 / 脏数据返回 null */
+function readStoredPosition(tier: FloatingTier, storageScope?: string): Point | null {
+  return readStoredJson(
+    positionKeyFor(tier, storagePrefixFor(storageScope)),
+    parseStoredPosition,
+  )
 }
 
 /** 写入某个档位的记忆位置（写失败静默——位置记忆是增强，不是功能前提） */
 function writeStoredPosition(tier: FloatingTier, point: Point, storageScope?: string): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(
-      positionKeyFor(tier, storagePrefixFor(storageScope)),
-      serializePosition(point),
-    )
-  } catch {
-    /* 隐私模式 / 配额满：忽略，本会话内位置仍在内存里 */
-  }
+  writeStoredJson(
+    positionKeyFor(tier, storagePrefixFor(storageScope)),
+    serializePosition(point),
+  )
 }
 
 /** 读出某个档位的记忆尺寸；无记录 / 脏数据返回 null */
 function readStoredSize(tier: FloatingTier, storageScope?: string): Size | null {
-  if (typeof localStorage === 'undefined') return null
-  try {
-    return parseStoredSize(
-      localStorage.getItem(sizeKeyFor(tier, storagePrefixFor(storageScope))),
-    )
-  } catch {
-    // localStorage 被禁用（隐私模式 / 跨域策略）时不能因此打不开浮窗
-    return null
-  }
+  return readStoredJson(sizeKeyFor(tier, storagePrefixFor(storageScope)), parseStoredSize)
 }
 
 /** 写入某个档位的记忆尺寸（写失败静默——尺寸记忆是增强，不是功能前提） */
 function writeStoredSize(tier: FloatingTier, size: Size, storageScope?: string): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    localStorage.setItem(
-      sizeKeyFor(tier, storagePrefixFor(storageScope)),
-      serializeStoredSize(size),
-    )
-  } catch {
-    /* 隐私模式 / 配额满：忽略，本会话内尺寸仍在组件里 */
-  }
+  writeStoredJson(
+    sizeKeyFor(tier, storagePrefixFor(storageScope)),
+    serializeStoredSize(size),
+  )
 }
 
 /**

@@ -46,6 +46,9 @@ export interface Rect extends Point, Size {}
  *
  * 与 `MIN_VISIBLE_EDGE` 语义独立：后者管「拖出屏幕时至少留多少可见」，这里管「缩放到最大时
  * 与视口边缘的间距」。数值同为 48 只是巧合，不要合并成一个常量。
+ * CSS 侧 `layout.css` 的 `.ds-floating-window--floating` 另有 `max-width: calc(100vw - 2 *
+ * var(--spacer-20))`（= 视口 − 48）作为横向天花板兜住非可调调用方与亚像素误差；两边数值
+ * 刻意保持一致（TS 负责按档位/视口精确夹紧与持久化，CSS 只兜底）。
  */
 export const WINDOW_VIEWPORT_MARGIN = 48
 
@@ -118,6 +121,19 @@ export function clampToViewport(rect: Rect, viewport: Size): Rect {
   const y = clampNumber(rect.y, minY, Math.max(minY, maxY))
 
   return { x, y, width: rect.width, height: rect.height }
+}
+
+/**
+ * 把整块窗口夹进视口（#1174 可调窗口的「窗口不越界」）。
+ *
+ * 与 `clampToViewport` 的分工：后者是 #552 的既有拖动语义（允许至少 48px 留在视口内即可，
+ * 方便把浮窗挪到边上）；本函数是更严格的整窗约束——位置与尺寸都保证窗口四边落在
+ * `[0, 视口]` 内。只在可调窗口（`resizable` 的桌面 / 平板形态）上叠加，不改既有固定浮窗行为。
+ */
+export function containWindow(rect: Rect, viewport: Size): Rect {
+  const x = clampNumber(rect.x, 0, Math.max(0, viewport.width - rect.width))
+  const y = clampNumber(rect.y, 0, Math.max(0, viewport.height - rect.height))
+  return { ...rect, x, y }
 }
 
 /**
@@ -205,28 +221,49 @@ export interface StoredPosition {
   y: number
 }
 
-/**
- * 解析已存位置。任何不可信输入都返回 null（回落到默认位置），**不抛异常**：
- * localStorage 可能被用户在 DevTools 里改成任意文本，抛错会让浮窗打不开。
- */
-export function parseStoredPosition(raw: string | null): StoredPosition | null {
+/** 解析 JSON 数字对（位置 / 尺寸共用的严格校验；脏值一律 null，不抛异常） */
+function parseStoredNumberPair(
+  raw: string | null,
+  firstKey: string,
+  secondKey: string,
+): { first: number; second: number } | null {
   if (!raw) return null
   try {
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed !== 'object' || parsed === null) return null
     const candidate = parsed as Record<string, unknown>
-    const { x, y } = candidate
-    if (typeof x !== 'number' || typeof y !== 'number') return null
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
-    return { x, y }
+    const first = candidate[firstKey]
+    const second = candidate[secondKey]
+    if (typeof first !== 'number' || typeof second !== 'number') return null
+    if (!Number.isFinite(first) || !Number.isFinite(second)) return null
+    return { first, second }
   } catch {
     return null
   }
 }
 
+/** 序列化 JSON 数字对（只存整数像素，避免无意义的小数） */
+function serializeStoredNumberPair(
+  firstKey: string,
+  first: number,
+  secondKey: string,
+  second: number,
+): string {
+  return JSON.stringify({ [firstKey]: Math.round(first), [secondKey]: Math.round(second) })
+}
+
+/**
+ * 解析已存位置。任何不可信输入都返回 null（回落到默认位置），**不抛异常**：
+ * localStorage 可能被用户在 DevTools 里改成任意文本，抛错会让浮窗打不开。
+ */
+export function parseStoredPosition(raw: string | null): StoredPosition | null {
+  const pair = parseStoredNumberPair(raw, 'x', 'y')
+  return pair ? { x: pair.first, y: pair.second } : null
+}
+
 /** 序列化位置（与 `parseStoredPosition` 成对；只存整数像素，避免无意义的小数） */
 export function serializePosition(point: StoredPosition): string {
-  return JSON.stringify({ x: Math.round(point.x), y: Math.round(point.y) })
+  return serializeStoredNumberPair('x', point.x, 'y', point.y)
 }
 
 /** localStorage 里存的尺寸原始形态（可能是历史残留 / 手改过的脏值） */
@@ -240,23 +277,13 @@ export interface StoredSize {
  * 非有限数 / 非对象）都返回 null（回落到默认尺寸），**不抛异常**。
  */
 export function parseStoredSize(raw: string | null): StoredSize | null {
-  if (!raw) return null
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null) return null
-    const candidate = parsed as Record<string, unknown>
-    const { width, height } = candidate
-    if (typeof width !== 'number' || typeof height !== 'number') return null
-    if (!Number.isFinite(width) || !Number.isFinite(height)) return null
-    return { width, height }
-  } catch {
-    return null
-  }
+  const pair = parseStoredNumberPair(raw, 'width', 'height')
+  return pair ? { width: pair.first, height: pair.second } : null
 }
 
 /** 序列化尺寸（与 `parseStoredSize` 成对；只存整数像素，避免无意义的小数） */
 export function serializeStoredSize(size: StoredSize): string {
-  return JSON.stringify({ width: Math.round(size.width), height: Math.round(size.height) })
+  return serializeStoredNumberPair('width', size.width, 'height', size.height)
 }
 
 /**

@@ -47,8 +47,10 @@ import {
 import { useViewportSize } from '@/composables/useViewportSize'
 import { registerOverlay, type OverlayHandle } from '@/composables/overlayStack'
 import {
+  RESIZABLE_MIN_SIZE,
   clampToViewport,
   clampWindowSize,
+  containWindow,
   dragOffset,
   formForTier,
   sheetDropAction,
@@ -141,15 +143,23 @@ const sheetSnap = ref<'collapsed' | 'expanded'>('collapsed')
 /** 底部面板拖动中的进度（0=收起 1=展开）；null = 未在拖动 */
 const sheetProgress = ref<number | null>(null)
 
-/** 把当前位置按形态规则收敛到合法范围 */
-function normalize(point: Point): Point {
+/**
+ * 把当前位置按形态规则收敛到合法范围（#552；#1174 可调窗口再叠加整窗不越界）。
+ *
+ * - `snap=false`：拖动 / 位置键盘微调途中只做夹紧（不触发平板贴边吸附）；
+ * - 可调窗口（桌面 / 平板 `resizeEnabled`）：在既有 `clampToViewport` / `snapToEdges` 之后
+ *   再经 `containWindow` 保证窗口四边不越出视口（AC「窗口不越界」）；固定尺寸调用方保持
+ *   #552 的既有语义（至少 48px 可见即可），行为不变。
+ */
+function normalize(point: Point, options: { snap?: boolean } = {}): Point {
+  const snap = options.snap ?? true
   const rect: Rect = { ...point, ...selfSize.value }
-  const clamped = clampToViewport(rect, viewport.value)
-  if (form.value === 'edge-snapped') {
-    const snapped = snapToEdges(rect, viewport.value)
-    return { x: snapped.x, y: snapped.y }
-  }
-  return { x: clamped.x, y: clamped.y }
+  const settled = snap && form.value === 'edge-snapped'
+    ? snapToEdges(rect, viewport.value)
+    : clampToViewport(rect, viewport.value)
+  if (!resizeEnabled.value) return { x: settled.x, y: settled.y }
+  const contained = containWindow(settled, viewport.value)
+  return { x: contained.x, y: contained.y }
 }
 
 /** 首次定位：记忆位置优先，否则默认位置；再按当前形态收敛一次 */
@@ -176,6 +186,7 @@ watch(() => props.open, (isOpen) => {
 watch([viewport, form], () => {
   if (!props.open) return
   // 手机形态打开后旋转到桌面 / 平板时补上尺寸记忆读取；已初始化时是 no-op
+  // （与位置记忆同口径：同一挂载实例跨档位不重读新档位记录，重新打开才按当前档位读取）
   ensurePreferredSize()
   ensurePosition()
 })
@@ -293,9 +304,7 @@ const drag = useDrag({
       y: dragStart.value.y + offset.y,
     }
     // 拖动中实时夹紧：不允许把标题栏拖出视口（否则松手后用户找不到把手）
-    const rect: Rect = { ...next, ...selfSize.value }
-    const clamped = clampToViewport(rect, viewport.value)
-    pos.value = { x: clamped.x, y: clamped.y }
+    pos.value = normalize(next, { snap: false })
   },
   onEnd() {
     dragOrigin.value = null
@@ -312,48 +321,72 @@ const drag = useDrag({
 
 // ---- 缩放（#1174，仅 resizable 的桌面 / 平板形态）：Pointer Events + pointer capture ----
 // 与位置拖动共用 `useDrag` 的事件生命周期：右边缘只改宽、下边缘只改高、右下角同时改宽高；
-// 尺寸几何走 `clampWindowSize` 纯函数，位置始终按既有 `normalize`（含平板贴边吸附）收敛。
+// 尺寸几何走 `clampWindowSize` 纯函数，位置始终按既有 `normalize`（含平板贴边吸附与整窗
+// 不越界）收敛。**只有被拖轴会更新 / 写入偏好**——短视口下没拖的轴保留用户偏好（例如默认
+// 高度 600 被视口夹成 552 时，拖右边缘只改宽，视口变高后高度仍能回到 600）。
 type ResizeAxis = 'width' | 'height' | 'both'
 
 const resizeAxis = ref<ResizeAxis | null>(null)
 const resizeOrigin = ref<Point | null>(null)
-const resizeStartSize = ref<Size | null>(null)
+/** 拖动开始时显示的尺寸（夹紧后）与用户偏好（未夹紧） */
+const resizeStartDisplayed = ref<Size | null>(null)
+const resizeStartPreferred = ref<Size | null>(null)
+/** 本次按下是否真的产生了尺寸偏好变化（纯点击不写记忆） */
+let resizeChanged = false
 
 const resizeDrag = useDrag({
   onStart(event) {
     resizeOrigin.value = { x: event.clientX, y: event.clientY }
-    resizeStartSize.value = { ...selfSize.value }
+    resizeStartDisplayed.value = { ...selfSize.value }
+    resizeStartPreferred.value = { ...(preferredSize.value ?? fallbackSize.value) }
+    resizeChanged = false
   },
   onMove(pointer) {
-    if (!resizeOrigin.value || !resizeStartSize.value || !resizeAxis.value) return
+    if (!resizeOrigin.value || !resizeStartDisplayed.value || !resizeStartPreferred.value
+      || !resizeAxis.value) return
     const offset = dragOffset(pointer, resizeOrigin.value)
     const axis = resizeAxis.value
-    const nextSize = clampWindowSize({
-      width: resizeStartSize.value.width + (axis === 'width' || axis === 'both' ? offset.x : 0),
-      height: resizeStartSize.value.height + (axis === 'height' || axis === 'both' ? offset.y : 0),
-    }, viewport.value)
-    preferredSize.value = nextSize
+    const draggedX = (axis === 'width' || axis === 'both') && offset.x !== 0
+    const draggedY = (axis === 'height' || axis === 'both') && offset.y !== 0
+    // 未拖的轴沿用用户偏好（不被当前视口的夹紧值固化）；拖了的轴从当前显示尺寸起算，
+    // 只夹绝对下限（不按视口上限固化偏好，自愈式夹紧留给 selfSize 显示层）。
+    const nextPreferred: Size = {
+      width: draggedX
+        ? Math.max(RESIZABLE_MIN_SIZE.width, Math.round(resizeStartDisplayed.value.width + offset.x))
+        : resizeStartPreferred.value.width,
+      height: draggedY
+        ? Math.max(RESIZABLE_MIN_SIZE.height, Math.round(resizeStartDisplayed.value.height + offset.y))
+        : resizeStartPreferred.value.height,
+    }
+    if (nextPreferred.width !== resizeStartPreferred.value.width
+      || nextPreferred.height !== resizeStartPreferred.value.height) {
+      preferredSize.value = nextPreferred
+      resizeChanged = true
+    }
     // 尺寸变化后位置按既有夹紧规则重夹（平板贴边吸附也走这一条）
     if (pos.value) pos.value = normalize(pos.value)
   },
   onEnd() {
     resizeOrigin.value = null
-    resizeStartSize.value = null
+    resizeStartDisplayed.value = null
+    resizeStartPreferred.value = null
     resizeAxis.value = null
-    if (!resizeEnabled.value || !preferredSize.value) return
-    const finalSize = clampWindowSize(preferredSize.value, viewport.value)
-    preferredSize.value = finalSize
+    const changed = resizeChanged
+    resizeChanged = false
+    // 纯点击（没有产生尺寸变化）不写记忆，也不改动位置记忆。
+    if (!resizeEnabled.value || !changed || !preferredSize.value) return
     if (pos.value) {
       pos.value = normalize(pos.value)
       rememberPosition(tier.value, pos.value, positionStorageScope.value)
     }
-    rememberSize(tier.value, finalSize, positionStorageScope.value)
+    // 持久化未夹紧的用户偏好：短视口下被夹紧的轴不会把用户意图固化（视口变高后恢复）。
+    rememberSize(tier.value, preferredSize.value, positionStorageScope.value)
   },
 }, computed(() => resizeEnabled.value))
 
 function onResizePointerDown(axis: ResizeAxis, event: PointerEvent): void {
   if (!resizeEnabled.value) return
-  // 先记下当前把手对应的轴，再交给 useDrag（onStart 会读取它）
+  // 先记下当前把手对应的轴，再交给 useDrag（onStart 记录起点、onMove 读取该轴）
   resizeAxis.value = axis
   resizeDrag.onPointerDown(event)
 }
@@ -423,13 +456,15 @@ function onHandleKeydown(event: KeyboardEvent): void {
   if (!next) return
   // 阻止方向键滚动背后的页面——焦点在把手上时方向键属于浮窗
   event.preventDefault()
-  const rect: Rect = { ...next, ...selfSize.value }
-  const clamped = clampToViewport(rect, viewport.value)
-  pos.value = { x: clamped.x, y: clamped.y }
+  pos.value = normalize(next, { snap: false })
   rememberPosition(tier.value, pos.value, positionStorageScope.value)
 }
 
-/** 缩放手柄的键盘等效（#1174）：沿对应轴 ±10px（Shift ±50px），夹紧后写回位置与尺寸记忆 */
+/**
+ * 缩放手柄的键盘等效（#1174）：沿对应轴 ±10px（Shift ±50px），夹紧后写回位置与尺寸记忆。
+ * 与拖动同一口径：只改本次方向键对应的轴（横向键不碰高度偏好、纵向键不碰宽度偏好），
+ * 写回未夹紧的用户偏好（显示层按视口夹紧）。
+ */
 function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
   if (!resizeEnabled.value) return
   const step = event.shiftKey ? KEYBOARD_STEP_LARGE : KEYBOARD_STEP
@@ -445,30 +480,35 @@ function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
   if (horizontal && axis === 'height') return
   if (!horizontal && axis === 'width') return
   event.preventDefault()
-  const current = selfSize.value
-  const nextSize = clampWindowSize({
-    width: current.width + (axis === 'width' || axis === 'both' ? dx : 0),
-    height: current.height + (axis === 'height' || axis === 'both' ? dy : 0),
-  }, viewport.value)
-  preferredSize.value = nextSize
-  if (!pos.value) pos.value = defaultPosition(nextSize, viewport.value)
+  const currentDisplayed = selfSize.value
+  const currentPreferred = preferredSize.value ?? fallbackSize.value
+  const nextPreferred: Size = {
+    width: dx !== 0
+      ? Math.max(RESIZABLE_MIN_SIZE.width, Math.round(currentDisplayed.width + dx))
+      : currentPreferred.width,
+    height: dy !== 0
+      ? Math.max(RESIZABLE_MIN_SIZE.height, Math.round(currentDisplayed.height + dy))
+      : currentPreferred.height,
+  }
+  preferredSize.value = nextPreferred
+  if (!pos.value) pos.value = defaultPosition(selfSize.value, viewport.value)
   pos.value = normalize(pos.value)
   rememberPosition(tier.value, pos.value, positionStorageScope.value)
-  rememberSize(tier.value, nextSize, positionStorageScope.value)
+  rememberSize(tier.value, nextPreferred, positionStorageScope.value)
 }
 
 /** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
 function resetPosition(): void {
   if (resizeEnabled.value) {
-    // 可调形态：「重置位置与尺寸」同时把尺寸恢复默认（按视口夹紧），并按新尺寸把位置放回
-    // 默认位置、两份记忆都写回——重置必须忽略记忆，否则等于什么都没做。
+    // 可调形态：「重置位置与尺寸」把尺寸恢复默认并写回未夹紧的默认偏好（短视口下重置
+    // 不能把夹紧值固化），按显示尺寸把位置放回默认位置、两份记忆都写回——重置必须忽略
+    // 记忆，否则等于什么都没做。
     preferredSize.value = fallbackSize.value
-    const nextSize = selfSize.value
-    pos.value = normalize(defaultPosition(nextSize, viewport.value))
+    pos.value = normalize(defaultPosition(selfSize.value, viewport.value))
     if (pos.value) {
       rememberPosition(tier.value, pos.value, positionStorageScope.value)
     }
-    rememberSize(tier.value, nextSize, positionStorageScope.value)
+    rememberSize(tier.value, fallbackSize.value, positionStorageScope.value)
     return
   }
   // 重置必须回到**默认位置**，不能走 initialPosition()——它优先读记忆位置，
@@ -506,6 +546,7 @@ const rootClass = computed(() => [
     'is-resizing': resizeDrag.isDragging(),
     'is-sheet-dragging': sheetProgress.value !== null,
     'is-resizable': resizeEnabled.value,
+    'is-fill-body': props.resizable,
   },
 ])
 </script>
@@ -703,9 +744,11 @@ const rootClass = computed(() => [
   padding: var(--spacer-12);
 }
 
-/* 可调形态（#1174）：内容区改成裁掉溢出的 flex 列，由内部面板自己滚动
-   （标题栏固定、日志区自适应、输入区固定底部；不可调调用方保持既有 body 行为） */
-.ds-floating-window.is-resizable .ds-floating-window__body {
+/* 可调尺寸调用方（#1174）：内容区改成裁掉溢出的 flex 列，由内部面板自己滚动
+   （标题栏固定、日志区自适应、输入区固定底部）。桌面 / 平板可拖；手机底部面板不可拖，但
+   同样需要铺满停靠高度——否则面板的 flex 布局在块级 body 下失效、日志不再内部滚动。
+   不可调调用方（下单板等）保持既有 body 行为。 */
+.ds-floating-window.is-fill-body .ds-floating-window__body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -746,6 +789,25 @@ const rootClass = computed(() => [
 .ds-floating-window__resize-handle:focus-visible {
   outline: var(--border-width-focus) solid var(--border-focus);
   outline-offset: calc(var(--border-width-focus) * -1);
+}
+
+/* 平板 / 手机触摸主指针：缩放手柄命中区抬到 ≥44px（视觉仍是透明细条），
+   右边缘下移让开标题栏（padding 10×2 + 44 按钮 + 1px 边框 ≈ --spacer-64）；
+   精细指针（桌面鼠标）保持 10–14px 细条。 */
+@media (pointer: coarse) {
+  .ds-floating-window__resize-handle--right {
+    top: var(--spacer-64);
+    width: var(--spacer-40);
+  }
+
+  .ds-floating-window__resize-handle--bottom {
+    height: var(--spacer-40);
+  }
+
+  .ds-floating-window__resize-handle--corner {
+    width: var(--spacer-40);
+    height: var(--spacer-40);
+  }
 }
 
 /* 手机形态的拖动条（只在底部面板渲染） */

@@ -5,6 +5,7 @@ import {
   SNAP_DISTANCE,
   clampToViewport,
   clampWindowSize,
+  containWindow,
   defaultPosition,
   dragOffset,
   formForTier,
@@ -354,5 +355,34 @@ describe('尺寸记忆键与存储解析（#1174，沿用位置记忆的 scope +
     expect(parseStoredSize('{"width":560}')).toBeNull()
     expect(parseStoredSize('{"width":null,"height":600}')).toBeNull()
     expect(parseStoredSize('{"width":1e999,"height":600}')).toBeNull()
+  })
+})
+
+describe('containWindow × 可调窗口整窗不越界（#1174 AC「窗口不越界」）', () => {
+  it('完整在视口内时位置原样保留，尺寸透传', () => {
+    const input = rect(100, 80)
+    expect(containWindow(input, VIEWPORT)).toEqual(input)
+  })
+
+  it('右 / 下越界 → 左 / 上移，使右 / 下边贴住视口边', () => {
+    // 560×600 窗口在 1280×800 内合法左/上范围是 [0, 720] × [0, 200]
+    const out = containWindow(rect(1232, 752, { width: 560, height: 600 }), VIEWPORT)
+    expect(out).toEqual({ x: 1280 - 560, y: 800 - 600, width: 560, height: 600 })
+    expect(out.x + out.width).toBeLessThanOrEqual(VIEWPORT.width)
+    expect(out.y + out.height).toBeLessThanOrEqual(VIEWPORT.height)
+  })
+
+  it('左上越界 → 夹回 0（标题栏不会被推出上沿）', () => {
+    expect(containWindow(rect(-500, -300), VIEWPORT)).toMatchObject({ x: 0, y: 0 })
+  })
+
+  it('窗口比视口还大时贴左上，不产出负坐标或反向范围', () => {
+    const wide = containWindow(rect(100, 100, { width: 500, height: 400 }), { width: 300, height: 200 })
+    expect(wide).toMatchObject({ x: 0, y: 0 })
+  })
+
+  it('NaN 坐标回落 0', () => {
+    const out = containWindow(rect(Number.NaN, Number.NaN), VIEWPORT)
+    expect(out).toMatchObject({ x: 0, y: 0 })
   })
 })

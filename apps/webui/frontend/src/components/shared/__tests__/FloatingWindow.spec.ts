@@ -7,7 +7,7 @@ import { nextTick } from 'vue'
 import FloatingWindow from '../FloatingWindow.vue'
 import Modal from '../Modal.vue'
 import { overlayStackDepth, resetOverlayStackForTest } from '@/composables/overlayStack'
-import { createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
+import { createMediaBlock, createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import {
   defaultPosition,
@@ -837,13 +837,18 @@ describe('FloatingWindow 可调尺寸（#1174）', () => {
     'utf8',
   )
   const styleRuleBody = createStyleRuleBody(floatingWindowSource, 'FloatingWindow.vue')
+  const mediaBlock = createMediaBlock(floatingWindowSource, 'FloatingWindow.vue')
 
   beforeEach(() => {
     localStorage.clear()
   })
 
   afterEach(() => {
-    localStorage.clear()
+    try {
+      localStorage.clear()
+    } catch {
+      /* 被 stub 屏蔽的用例自行还原 localStorage */
+    }
   })
 
   function mountResizable(extra: Record<string, unknown> = {}): VueWrapper {
@@ -997,11 +1002,89 @@ describe('FloatingWindow 可调尺寸（#1174）', () => {
     await nextTick()
     expect(pane(wrapper).style.width).toBe('1232px')
     expect(pane(wrapper).style.height).toBe('752px')
+    // 可调窗口整窗不越界：左/上被夹到 视口 − 尺寸 = 48，右/下边贴住视口边
+    expect(pane(wrapper).style.left).toBe('48px')
+    expect(pane(wrapper).style.top).toBe('48px')
     dragHandle('floating-window-resize-right', { dx: 100 }, 132)
     dragHandle('floating-window-resize-bottom', { dy: 100 }, 133)
     await nextTick()
     expect(pane(wrapper).style.width).toBe('1232px')
     expect(pane(wrapper).style.height).toBe('752px')
+  })
+
+  it('短视口下点击手柄（无位移）不写记忆；视口变高后高度回到用户尺寸 600', async () => {
+    setViewport(1280, 600)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('552px')
+
+    dragHandle('floating-window-resize-right', { dx: 0, dy: 0 }, 135)
+    await nextTick()
+    expect(localStorage.getItem(sizeKeyFor('xl', 'dzfloating'))).toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBeNull()
+
+    setViewport(1280, 1200)
+    await nextTick()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('600px')
+  })
+
+  it('短视口下只拖右边缘：未拖的高度保留偏好 600（不被 552 固化），视口变高后恢复 600', async () => {
+    setViewport(1280, 600)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('552px')
+
+    dragHandle('floating-window-resize-right', { dx: 40 }, 136)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('600px')
+    expect(pane(wrapper).style.height).toBe('552px')
+    // 只写被拖轴 + 未夹紧的偏好：height 仍是 600 而不是 552
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', 'dzfloating')))).toEqual({
+      width: 600,
+      height: 600,
+    })
+
+    setViewport(1280, 1200)
+    await nextTick()
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('600px')
+    expect(pane(wrapper).style.height).toBe('600px')
+  })
+
+  it('短视口下重置写回未夹紧的默认偏好 560×600，视口变高后高度回到 600', async () => {
+    setViewport(1280, 600)
+    wrapper = mountResizable()
+    await nextTick()
+    dragHandle('floating-window-resize-right', { dx: 40 }, 137)
+    await nextTick()
+    document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!.click()
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('560px')
+    expect(pane(wrapper).style.height).toBe('552px')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', 'dzfloating')))).toEqual({
+      width: 560,
+      height: 600,
+    })
+
+    setViewport(1280, 1200)
+    await nextTick()
+    await nextTick()
+    expect(pane(wrapper).style.height).toBe('600px')
+  })
+
+  it('可调窗口拖动标题栏同样保持整窗在视口内（左/上不越界、右/下贴边）', async () => {
+    setViewport(1280, 800)
+    wrapper = mountResizable()
+    await nextTick()
+    const titleHandle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(titleHandle, 'pointerdown', { pointerId: 138, clientX: 400, clientY: 100 })
+    pointer(window, 'pointermove', { pointerId: 138, clientX: 2000, clientY: 2000 })
+    pointer(window, 'pointerup', { pointerId: 138 })
+    await nextTick()
+    // 560×600 在 1280×800 内：x ∈ [0, 720]、y ∈ [0, 200]
+    expect(pane(wrapper).style.left).toBe('720px')
+    expect(pane(wrapper).style.top).toBe('200px')
   })
 
   it('尺寸本机记忆：按 scope + 档位保存、重新打开恢复，换 scope / 换档位互不串用', async () => {
@@ -1186,6 +1269,8 @@ describe('FloatingWindow 可调尺寸（#1174）', () => {
     const el = pane(wrapper)
     expect(el.classList.contains('ds-floating-window--bottom-sheet')).toBe(true)
     expect(el.classList.contains('is-resizable')).toBe(false)
+    // 可调宿主的手机面板仍铺满停靠高度，面板内的日志内部滚动 / 输入固定底部继续成立（#1173 不回归）
+    expect(el.classList.contains('is-fill-body')).toBe(true)
     expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
     expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
     expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
@@ -1196,9 +1281,54 @@ describe('FloatingWindow 可调尺寸（#1174）', () => {
   })
 
   it('resizable 窗口的内容区为 flex 列并裁掉溢出（日志区内部滚动、标题/输入不挤走）', () => {
-    const rule = styleRuleBody('.ds-floating-window.is-resizable .ds-floating-window__body')
+    const rule = styleRuleBody('.ds-floating-window.is-fill-body .ds-floating-window__body')
     expect(rule).toContain('display: flex')
     expect(rule).toContain('flex-direction: column')
     expect(rule).toContain('overflow: hidden')
+  })
+
+  it('平板触摸主指针下缩放手柄命中区 ≥44px（pointer: coarse）', () => {
+    const coarse = mediaBlock('(pointer: coarse)')
+    expect(coarse).toContain('.ds-floating-window__resize-handle--right')
+    expect(coarse).toContain('.ds-floating-window__resize-handle--bottom')
+    expect(coarse).toContain('.ds-floating-window__resize-handle--corner')
+    expect(coarse).toContain('width: var(--spacer-40)')
+    expect(coarse).toContain('height: var(--spacer-40)')
+  })
+
+  it('localStorage 抛错（隐私模式）时仍按默认尺寸渲染，缩放只在内存生效不崩', async () => {
+    setViewport(1280, 800)
+    const blocked = {
+      getItem() { throw new Error('blocked') },
+      setItem() { throw new Error('blocked') },
+      removeItem() { throw new Error('blocked') },
+      clear() { throw new Error('blocked') },
+      key() { return null },
+      length: 0,
+    }
+    vi.stubGlobal('localStorage', blocked)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('560px')
+    expect(pane(wrapper).style.height).toBe('600px')
+    dragHandle('floating-window-resize-right', { dx: 40 }, 211)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('600px')
+    expect(pane(wrapper).style.height).toBe('600px')
+    vi.unstubAllGlobals()
+  })
+
+  it('localStorage 未定义（禁用）时尺寸记忆安全回落默认，缩放仍可用', async () => {
+    setViewport(1280, 800)
+    vi.stubGlobal('localStorage', undefined)
+    wrapper = mountResizable()
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('560px')
+    expect(pane(wrapper).style.height).toBe('600px')
+    dragHandle('floating-window-resize-corner', { dx: 40, dy: 40 }, 212)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('600px')
+    expect(pane(wrapper).style.height).toBe('640px')
+    vi.unstubAllGlobals()
   })
 })
