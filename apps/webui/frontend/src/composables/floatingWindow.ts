@@ -1,5 +1,6 @@
 /**
  * 非模态浮窗的**纯逻辑层**（#552）：几何夹紧、贴边吸附、三端形态、位置记忆。
+ * #1174 追加可调尺寸的纯几何、尺寸记忆键与存储解析（与位置记忆同形但键位独立）。
  *
  * 全部是纯函数 / 纯对象，不碰 DOM、不碰 Vue、不读写 localStorage——组件只负责把
  * pointer 事件换算成参数再调这里。这样「拖到屏幕外」「窗口缩小后浮窗消失」「手机变底部面板」
@@ -39,6 +40,45 @@ export interface Size {
 
 /** 浮窗自身尺寸 */
 export interface Rect extends Point, Size {}
+
+/**
+ * 可调尺寸的视口留白（#1174）：窗口宽高上限 = 视口 − 48。
+ *
+ * 与 `MIN_VISIBLE_EDGE` 语义独立：后者管「拖出屏幕时至少留多少可见」，这里管「缩放到最大时
+ * 与视口边缘的间距」。数值同为 48 只是巧合，不要合并成一个常量。
+ * CSS 侧 `layout.css` 的 `.ds-floating-window--floating` 另有 `max-width: calc(100vw - 2 *
+ * var(--spacer-20))`（= 视口 − 48）作为横向天花板兜住非可调调用方与亚像素误差；两边数值
+ * 刻意保持一致（TS 负责按档位/视口精确夹紧与持久化，CSS 只兜底）。
+ */
+export const WINDOW_VIEWPORT_MARGIN = 48
+
+/**
+ * 可调尺寸的最小宽高（#1174）：小于下限的拖动 / 键盘结果被抬到下限。
+ * 视口比它还小时由 `clampWindowSize` 让上限优先（窗口绝不越出视口）。
+ */
+export const RESIZABLE_MIN_SIZE: Size = { width: 360, height: 320 }
+
+/**
+ * 把窗口尺寸夹进合法范围（#1174）。
+ *
+ * 宽高各自独立：上限 = `max(0, 视口 − WINDOW_VIEWPORT_MARGIN)`；下限 = `min(最小尺寸, 上限)`。
+ * 视口比最小尺寸还小时下限被压到上限（不越界优先）。结果取整像素（拖动 / 缩放产生的浮点
+ * 像素不落进存储与内联样式）；NaN 回落下限。
+ */
+export function clampWindowSize(size: Size, viewport: Size): Size {
+  return {
+    width: clampWindowExtent(size.width, RESIZABLE_MIN_SIZE.width, viewport.width),
+    height: clampWindowExtent(size.height, RESIZABLE_MIN_SIZE.height, viewport.height),
+  }
+}
+
+function clampWindowExtent(value: number, minSize: number, viewportExtent: number): number {
+  const max = Math.max(0, viewportExtent - WINDOW_VIEWPORT_MARGIN)
+  const min = Math.min(minSize, max)
+  const rounded = Math.round(value)
+  if (Number.isNaN(rounded)) return min
+  return Math.min(Math.max(rounded, min), max)
+}
 
 /**
  * 指针下方浮窗内偏移：拖动时必须保持「抓住的那一点」不动，否则浮窗会瞬移到指针中心。
@@ -81,6 +121,19 @@ export function clampToViewport(rect: Rect, viewport: Size): Rect {
   const y = clampNumber(rect.y, minY, Math.max(minY, maxY))
 
   return { x, y, width: rect.width, height: rect.height }
+}
+
+/**
+ * 把整块窗口夹进视口（#1174 可调窗口的「窗口不越界」）。
+ *
+ * 与 `clampToViewport` 的分工：后者是 #552 的既有拖动语义（允许至少 48px 留在视口内即可，
+ * 方便把浮窗挪到边上）；本函数是更严格的整窗约束——位置与尺寸都保证窗口四边落在
+ * `[0, 视口]` 内。只在可调窗口（`resizable` 的桌面 / 平板形态）上叠加，不改既有固定浮窗行为。
+ */
+export function containWindow(rect: Rect, viewport: Size): Rect {
+  const x = clampNumber(rect.x, 0, Math.max(0, viewport.width - rect.width))
+  const y = clampNumber(rect.y, 0, Math.max(0, viewport.height - rect.height))
+  return { ...rect, x, y }
 }
 
 /**
@@ -151,10 +204,52 @@ export function positionKeyFor(tier: FloatingTier, storageKeyPrefix: string): st
   return `${storageKeyPrefix}:${tier}`
 }
 
+/**
+ * 尺寸记忆的**档位键**（#1174）。
+ *
+ * 沿用位置记忆的 scope + 视口档位规则，但键位独立（`:size:` 段）以免尺寸与位置互相覆盖：
+ * 两者是不同的记忆面，位置可以只记坐标、尺寸只记宽高，混在一个键里会让任一方写入冲掉另一方。
+ * 手机面板不写尺寸（由停靠态决定），键照样给全、读不到走默认——与位置记忆同一口径。
+ */
+export function sizeKeyFor(tier: FloatingTier, storageKeyPrefix: string): string {
+  return `${storageKeyPrefix}:size:${tier}`
+}
+
 /** localStorage 里存的原始形态（可能是历史版本残留 / 手改过的脏值） */
 export interface StoredPosition {
   x: number
   y: number
+}
+
+/** 解析 JSON 数字对（位置 / 尺寸共用的严格校验；脏值一律 null，不抛异常） */
+function parseStoredNumberPair(
+  raw: string | null,
+  firstKey: string,
+  secondKey: string,
+): { first: number; second: number } | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null) return null
+    const candidate = parsed as Record<string, unknown>
+    const first = candidate[firstKey]
+    const second = candidate[secondKey]
+    if (typeof first !== 'number' || typeof second !== 'number') return null
+    if (!Number.isFinite(first) || !Number.isFinite(second)) return null
+    return { first, second }
+  } catch {
+    return null
+  }
+}
+
+/** 序列化 JSON 数字对（只存整数像素，避免无意义的小数） */
+function serializeStoredNumberPair(
+  firstKey: string,
+  first: number,
+  secondKey: string,
+  second: number,
+): string {
+  return JSON.stringify({ [firstKey]: Math.round(first), [secondKey]: Math.round(second) })
 }
 
 /**
@@ -162,23 +257,33 @@ export interface StoredPosition {
  * localStorage 可能被用户在 DevTools 里改成任意文本，抛错会让浮窗打不开。
  */
 export function parseStoredPosition(raw: string | null): StoredPosition | null {
-  if (!raw) return null
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null) return null
-    const candidate = parsed as Record<string, unknown>
-    const { x, y } = candidate
-    if (typeof x !== 'number' || typeof y !== 'number') return null
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
-    return { x, y }
-  } catch {
-    return null
-  }
+  const pair = parseStoredNumberPair(raw, 'x', 'y')
+  return pair ? { x: pair.first, y: pair.second } : null
 }
 
 /** 序列化位置（与 `parseStoredPosition` 成对；只存整数像素，避免无意义的小数） */
 export function serializePosition(point: StoredPosition): string {
-  return JSON.stringify({ x: Math.round(point.x), y: Math.round(point.y) })
+  return serializeStoredNumberPair('x', point.x, 'y', point.y)
+}
+
+/** localStorage 里存的尺寸原始形态（可能是历史残留 / 手改过的脏值） */
+export interface StoredSize {
+  width: number
+  height: number
+}
+
+/**
+ * 解析已存尺寸。与 `parseStoredPosition` 同形：任何不可信输入（脏 JSON / 缺字段 / 非数字 /
+ * 非有限数 / 非对象）都返回 null（回落到默认尺寸），**不抛异常**。
+ */
+export function parseStoredSize(raw: string | null): StoredSize | null {
+  const pair = parseStoredNumberPair(raw, 'width', 'height')
+  return pair ? { width: pair.first, height: pair.second } : null
+}
+
+/** 序列化尺寸（与 `parseStoredSize` 成对；只存整数像素，避免无意义的小数） */
+export function serializeStoredSize(size: StoredSize): string {
+  return serializeStoredNumberPair('width', size.width, 'height', size.height)
 }
 
 /**

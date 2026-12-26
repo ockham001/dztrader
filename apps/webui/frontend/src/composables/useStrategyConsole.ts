@@ -14,7 +14,7 @@
  */
 import { computed, ref } from 'vue'
 import type { Ref } from 'vue'
-import { positionKeyFor, type FloatingTier, type Size } from './floatingWindow'
+import { positionKeyFor, sizeKeyFor, type FloatingTier, type Size } from './floatingWindow'
 
 /** 控制台浮窗尺寸（对比下单板更宽，容纳完整历史原文与分页按钮） */
 export const STRATEGY_CONSOLE_WINDOW_SIZE: Size = { width: 560, height: 600 }
@@ -39,13 +39,14 @@ export function closeStrategyConsole(): void {
   targetStrategyId.value = null
 }
 
-/** 测试专用：清空模块级单例状态与控制台位置记忆（跨用例泄漏防护） */
+/** 测试专用：清空模块级单例状态与控制台位置 / 尺寸记忆（跨用例泄漏防护） */
 export function resetStrategyConsoleForTest(): void {
   targetStrategyId.value = null
   if (typeof localStorage !== 'undefined') {
     try {
       for (const tier of ['base', 'sm', 'md', 'lg', 'xl'] as FloatingTier[]) {
         localStorage.removeItem(positionKeyFor(tier, STRATEGY_CONSOLE_STORAGE_SCOPE))
+        localStorage.removeItem(sizeKeyFor(tier, STRATEGY_CONSOLE_STORAGE_SCOPE))
       }
     } catch {
       /* ignore：localStorage 不可用不影响状态复位 */

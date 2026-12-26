@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import {
+  STRATEGY_CONSOLE_STORAGE_SCOPE,
   isOpen,
   openStrategyConsole,
   closeStrategyConsole,
@@ -7,6 +8,7 @@ import {
   targetStrategyId,
   useStrategyConsole,
 } from '../useStrategyConsole'
+import { positionKeyFor, sizeKeyFor } from '../floatingWindow'
 import { resetOrderTicketForTest, useOrderTicket } from '../useOrderTicket'
 import { resetFloatingWindowForTest, useFloatingWindow } from '../useFloatingWindow'
 
@@ -113,5 +115,35 @@ describe('useStrategyConsole 独立状态（#1010）', () => {
     consoleApi.openStrategyConsole('stg_beta')
     expect(floating.isOpen.value).toBe(false)
     expect(consoleApi.targetStrategyId.value).toBe('stg_beta')
+  })
+})
+
+// 可调尺寸记忆（#1174）：控制台独立 scope 的位置与尺寸记忆在测试重置时一并清空；
+// 不触碰下单板默认 scope（dzfloating）的记录。
+describe('useStrategyConsole 记忆清理（#1174）', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('resetStrategyConsoleForTest 清空控制台 scope 的位置与尺寸记忆，不影响下单板 scope', () => {
+    localStorage.setItem(
+      positionKeyFor('xl', STRATEGY_CONSOLE_STORAGE_SCOPE),
+      '{"x":100,"y":50}',
+    )
+    localStorage.setItem(
+      sizeKeyFor('xl', STRATEGY_CONSOLE_STORAGE_SCOPE),
+      '{"width":700,"height":700}',
+    )
+    localStorage.setItem(positionKeyFor('xl', 'dzfloating'), '{"x":3,"y":4}')
+
+    resetStrategyConsoleForTest()
+
+    expect(localStorage.getItem(positionKeyFor('xl', STRATEGY_CONSOLE_STORAGE_SCOPE))).toBeNull()
+    expect(localStorage.getItem(sizeKeyFor('xl', STRATEGY_CONSOLE_STORAGE_SCOPE))).toBeNull()
+    expect(localStorage.getItem(positionKeyFor('xl', 'dzfloating'))).toBe('{"x":3,"y":4}')
   })
 })

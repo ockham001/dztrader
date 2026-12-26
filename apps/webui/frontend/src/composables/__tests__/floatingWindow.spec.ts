@@ -1,19 +1,25 @@
 import { describe, it, expect } from 'vitest'
 import {
   MIN_VISIBLE_EDGE,
+  RESIZABLE_MIN_SIZE,
   SNAP_DISTANCE,
   clampToViewport,
+  clampWindowSize,
+  containWindow,
   defaultPosition,
   dragOffset,
   formForTier,
   parseStoredPosition,
+  parseStoredSize,
   positionKeyFor,
   serializePosition,
+  serializeStoredSize,
   SHEET_CLOSE_OVERSHOOT,
   sheetDropAction,
   sheetHeightFor,
   sheetSnapFor,
   shouldCloseSheet,
+  sizeKeyFor,
   snapToEdges,
   type Rect,
 } from '../floatingWindow'
@@ -267,5 +273,116 @@ describe('底部面板下滑关闭（#552 AC「下滑关闭」）', () => {
   it('阈值是显式常量而非魔数（改动它会连带改行为，测试钉住量级）', () => {
     expect(SHEET_CLOSE_OVERSHOOT).toBeGreaterThan(0)
     expect(SHEET_CLOSE_OVERSHOOT).toBeLessThan(0.5)
+  })
+})
+
+// 可调尺寸的纯几何与记忆键（#1174，契约 rest §4 / DESIGN.md「Resizable」）：
+// 默认 560×600、高度夹 min(600, 视口高−48)；最小 360×320；最大视口−48；
+// 尺寸记忆按窗口 scope + 视口档位分键，与位置记忆互不覆盖。
+describe('clampWindowSize × 可调尺寸边界（#1174）', () => {
+  const CONSOLE_DEFAULT = { width: 560, height: 600 }
+
+  it('默认 560×600 在常见视口内原样生效（高度真正生效）', () => {
+    expect(clampWindowSize(CONSOLE_DEFAULT, { width: 1280, height: 800 })).toEqual(CONSOLE_DEFAULT)
+    expect(clampWindowSize(CONSOLE_DEFAULT, { width: 1280, height: 900 })).toEqual(CONSOLE_DEFAULT)
+  })
+
+  it('默认高度由 min(600, 视口高−48) 夹紧', () => {
+    expect(clampWindowSize(CONSOLE_DEFAULT, { width: 1280, height: 600 }).height).toBe(552)
+    expect(clampWindowSize(CONSOLE_DEFAULT, { width: 1280, height: 500 }).height).toBe(452)
+    // 视口足够高时仍是 600（不能被 max 抬高成别的值）
+    expect(clampWindowSize(CONSOLE_DEFAULT, { width: 1280, height: 1200 }).height).toBe(600)
+  })
+
+  it('最小 360×320：小于下限的尺寸被抬到下限', () => {
+    expect(RESIZABLE_MIN_SIZE).toEqual({ width: 360, height: 320 })
+    expect(clampWindowSize({ width: 100, height: 100 }, VIEWPORT)).toEqual({ width: 360, height: 320 })
+    expect(clampWindowSize({ width: 0, height: 0 }, VIEWPORT)).toEqual(RESIZABLE_MIN_SIZE)
+    expect(clampWindowSize({ width: -500, height: Number.NaN }, VIEWPORT)).toEqual(RESIZABLE_MIN_SIZE)
+  })
+
+  it('最大为视口 − 48（宽高各自夹紧）', () => {
+    expect(clampWindowSize({ width: 5000, height: 5000 }, VIEWPORT)).toEqual({
+      width: 1280 - 48,
+      height: 800 - 48,
+    })
+    expect(clampWindowSize({ width: 5000, height: 400 }, { width: 900, height: 700 })).toEqual({
+      width: 900 - 48,
+      height: 400,
+    })
+  })
+
+  it('视口比最小尺寸还小时以不越界优先（上限压过下限）', () => {
+    // 桌面/平板视口宽 ≥768 不会触发宽度分支；高度可能极矮。窗口不越界是硬要求。
+    expect(clampWindowSize({ width: 500, height: 500 }, { width: 1280, height: 300 })).toEqual({
+      width: 500,
+      height: 300 - 48,
+    })
+  })
+
+  it('取整像素（拖动/缩放产生的浮点像素不落进存储）', () => {
+    expect(clampWindowSize({ width: 560.4, height: 600.6 }, VIEWPORT)).toEqual({
+      width: 560,
+      height: 601,
+    })
+  })
+})
+
+describe('尺寸记忆键与存储解析（#1174，沿用位置记忆的 scope + 档位规则）', () => {
+  it('按窗口 scope + 视口档位分键，且不与位置记忆键冲突', () => {
+    expect(sizeKeyFor('xl', 'dzstrategyconsole')).toBe('dzstrategyconsole:size:xl')
+    const tiers = ['base', 'sm', 'md', 'lg', 'xl'] as const
+    const keys = new Set(tiers.map(t => sizeKeyFor(t, 'dz')))
+    expect(keys.size).toBe(tiers.length)
+    for (const tier of tiers) {
+      expect(sizeKeyFor(tier, 'dz')).not.toBe(positionKeyFor(tier, 'dz'))
+    }
+    expect(sizeKeyFor('xl', 'dzstrategyconsole')).not.toBe(sizeKeyFor('xl', 'dzfloating'))
+  })
+
+  it('序列化 → 解析往返保真（取整像素）', () => {
+    const raw = serializeStoredSize({ width: 560.4, height: 600.6 })
+    expect(parseStoredSize(raw)).toEqual({ width: 560, height: 601 })
+  })
+
+  it('空值 / 脏值 / 手改的 localStorage 内容都返回 null，不抛异常', () => {
+    expect(parseStoredSize(null)).toBeNull()
+    expect(parseStoredSize('')).toBeNull()
+    expect(parseStoredSize('not json')).toBeNull()
+    expect(parseStoredSize('null')).toBeNull()
+    expect(parseStoredSize('[560,600]')).toBeNull()
+    expect(parseStoredSize('{"width":"560","height":600}')).toBeNull()
+    expect(parseStoredSize('{"width":560}')).toBeNull()
+    expect(parseStoredSize('{"width":null,"height":600}')).toBeNull()
+    expect(parseStoredSize('{"width":1e999,"height":600}')).toBeNull()
+  })
+})
+
+describe('containWindow × 可调窗口整窗不越界（#1174 AC「窗口不越界」）', () => {
+  it('完整在视口内时位置原样保留，尺寸透传', () => {
+    const input = rect(100, 80)
+    expect(containWindow(input, VIEWPORT)).toEqual(input)
+  })
+
+  it('右 / 下越界 → 左 / 上移，使右 / 下边贴住视口边', () => {
+    // 560×600 窗口在 1280×800 内合法左/上范围是 [0, 720] × [0, 200]
+    const out = containWindow(rect(1232, 752, { width: 560, height: 600 }), VIEWPORT)
+    expect(out).toEqual({ x: 1280 - 560, y: 800 - 600, width: 560, height: 600 })
+    expect(out.x + out.width).toBeLessThanOrEqual(VIEWPORT.width)
+    expect(out.y + out.height).toBeLessThanOrEqual(VIEWPORT.height)
+  })
+
+  it('左上越界 → 夹回 0（标题栏不会被推出上沿）', () => {
+    expect(containWindow(rect(-500, -300), VIEWPORT)).toMatchObject({ x: 0, y: 0 })
+  })
+
+  it('窗口比视口还大时贴左上，不产出负坐标或反向范围', () => {
+    const wide = containWindow(rect(100, 100, { width: 500, height: 400 }), { width: 300, height: 200 })
+    expect(wide).toMatchObject({ x: 0, y: 0 })
+  })
+
+  it('NaN 坐标回落 0', () => {
+    const out = containWindow(rect(Number.NaN, Number.NaN), VIEWPORT)
+    expect(out).toMatchObject({ x: 0, y: 0 })
   })
 })

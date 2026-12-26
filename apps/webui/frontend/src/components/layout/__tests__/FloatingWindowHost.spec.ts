@@ -211,6 +211,20 @@ describe('宿主装配下单板（#554：浮窗内容 = 下单板）', () => {
     expect(dialog!.style.width).toBe('400px')
   })
 
+  it('下单板保持 resizable=false 不可调：不渲染缩放手柄、无高度内联（#1174）', async () => {
+    setRole('admin')
+    const sidebar = mountSidebar()
+    mountHost()
+    await openFromSidebar(sidebar)
+    const dialog = document.querySelector<HTMLElement>('[data-test="floating-window"]')!
+    expect(dialog.style.width).toBe('400px')
+    expect(dialog.style.height).toBe('')
+    expect(dialog.classList.contains('is-resizable')).toBe(false)
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+  })
+
   it('双击持仓行的预填经模块状态交接给面板（方向/手数/开平已填、价格留空）', async () => {
     setRole('admin')
     mountHost()

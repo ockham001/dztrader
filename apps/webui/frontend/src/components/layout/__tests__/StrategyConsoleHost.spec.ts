@@ -15,6 +15,7 @@ import {
   resetStrategyConsoleForTest,
   useStrategyConsole,
 } from '@/composables/useStrategyConsole'
+import { parseStoredSize, sizeKeyFor } from '@/composables/floatingWindow'
 import { resetOrderTicketForTest, useOrderTicket } from '@/composables/useOrderTicket'
 import { resetFloatingWindowForTest, useFloatingWindow } from '@/composables/useFloatingWindow'
 import { resetOverlayStackForTest } from '@/composables/overlayStack'
@@ -415,5 +416,77 @@ describe('StrategyConsoleHost · 正序展示与滚动交互（#1173，契约 re
     log!.dispatchEvent(new Event('scroll'))
     await nextTick()
     expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).toBeNull()
+  })
+})
+
+// 可调尺寸（#1174，契约 rest §4）：仅控制台宿主开启 resizable；默认 560×600、桌面高度
+// 生效并夹 min(600, 视口高−48)；尺寸按控制台 scope（dzstrategyconsole）+ 视口档位本机记忆。
+describe('StrategyConsoleHost · 可调尺寸（#1174，契约 rest §4）', () => {
+  it('控制台宿主开启 resizable：默认 560×600 且高度生效，渲染右/下/右下三个缩放手柄', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
+    openStrategyConsole('stg_alpha')
+    mountHost()
+    await nextTick()
+    await flushPromises()
+
+    const dialog = document.querySelector<HTMLElement>('[data-test="floating-window"]')!
+    expect(dialog.style.width).toBe('560px')
+    expect(dialog.style.height).toBe('600px')
+    expect(dialog.classList.contains('is-resizable')).toBe(true)
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).not.toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).not.toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).not.toBeNull()
+  })
+
+  it('默认高度夹 min(600, 视口高−48)：视口高 600 时高度 552px', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
+    Object.defineProperty(window, 'innerHeight', { value: 600, configurable: true, writable: true })
+    openStrategyConsole('stg_alpha')
+    mountHost()
+    await nextTick()
+    await flushPromises()
+
+    const dialog = document.querySelector<HTMLElement>('[data-test="floating-window"]')!
+    expect(dialog.style.width).toBe('560px')
+    expect(dialog.style.height).toBe('552px')
+  })
+
+  it('尺寸按 dzstrategyconsole scope + 档位记忆，重新打开恢复，不写下单板 dzfloating 键', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
+    openStrategyConsole('stg_alpha')
+    const first = mountHost()
+    await nextTick()
+    await flushPromises()
+
+    const right = document.querySelector<HTMLElement>('[data-test="floating-window-resize-right"]')!
+    right.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowRight', shiftKey: true, bubbles: true,
+    }))
+    const bottom = document.querySelector<HTMLElement>('[data-test="floating-window-resize-bottom"]')!
+    bottom.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowDown', shiftKey: true, bubbles: true,
+    }))
+    await nextTick()
+    expect(document.querySelector<HTMLElement>('[data-test="floating-window"]')!.style.width).toBe('610px')
+    expect(document.querySelector<HTMLElement>('[data-test="floating-window"]')!.style.height).toBe('650px')
+
+    const keys = localStorageKeys()
+    expect(keys.some(key => key.startsWith(`${STRATEGY_CONSOLE_STORAGE_SCOPE}:size:`))).toBe(true)
+    expect(keys.some(key => key.startsWith('dzfloating:size:'))).toBe(false)
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', STRATEGY_CONSOLE_STORAGE_SCOPE)))).toEqual({
+      width: 610,
+      height: 650,
+    })
+
+    // 卸载宿主再重新打开（模拟关闭后重开控制台）：从本机记忆恢复尺寸
+    first.unmount()
+    const index = wrappers.indexOf(first)
+    if (index >= 0) wrappers.splice(index, 1)
+    mountHost()
+    await nextTick()
+    await flushPromises()
+    const reopened = document.querySelector<HTMLElement>('[data-test="floating-window"]')!
+    expect(reopened.style.width).toBe('610px')
+    expect(reopened.style.height).toBe('650px')
   })
 })
