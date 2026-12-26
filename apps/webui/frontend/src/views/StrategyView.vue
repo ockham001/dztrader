@@ -3,13 +3,15 @@
  * 策略管理页（#1006，契约 rest §2.14 / §4）：替换原 `/strategy` 占位页。
  *
  * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 /
- * 启动/停止/移除（#1007）+ 注册等待/成功/失败 + 非管理员只读。文件/日志/简介（#1008）与
+ * 启动/停止/移除（#1007）+ 注册等待/失败（匹配 request_id 的 ok=true 到达即关闭弹窗并重置）
+ * + 非管理员只读。文件/日志/简介（#1008）与
  * 配置在线编辑（#1009）经「查看内容」打开的 StrategyContentViewer 提供；
  * 控制台浮窗（#1010–#1013）由独立宿主 StrategyConsoleHost 提供；本页只提供管理员入口。
  *
  * 数据源：store 的 `strategies`（REST GET /api/strategies 首次/刷新 + process_config /
  * process_status 实时镜像合并）。注册 pending 只由匹配当前 request_id 的 WS
- * `strategy_register_result` 清除；PATCH 200 只显示「已提交，等待配置生效」，
+ * `strategy_register_result` 清除，ok=true 到达即关闭「添加策略」弹窗并重置表单与注册态
+ * （不展示成功文案、不弹成功 toast）；PATCH 200 只显示「已提交，等待配置生效」，
  * 生效信号是 process_config 全量镜像。启停/移除的 HTTP 200 只表示已写事件通道，
  * pending 清除与生效反馈以 WS 镜像为准（契约 rest §2.14）。
  */
@@ -295,13 +297,11 @@ const addMdSourceWarning = computed(() => {
 })
 
 const addWaiting = computed(() => store.registerPhase === 'waiting')
-const addSuccess = computed(() => store.registerPhase === 'success')
 const addFailed = computed(() => store.registerPhase === 'failed')
-const addLocked = computed(() => store.registerSubmitting || addWaiting.value || addSuccess.value)
+const addLocked = computed(() => store.registerSubmitting || addWaiting.value)
 const addSubmitLabel = computed(() => {
   if (store.registerSubmitting) return '提交中…'
   if (addWaiting.value) return '等待结果…'
-  if (addSuccess.value) return '已注册'
   if (addFailed.value) return '重试'
   return '提交注册'
 })
@@ -318,6 +318,25 @@ function closeAddModal(): void {
   if (store.registerSubmitting || addWaiting.value) return
   addOpen.value = false
 }
+
+/**
+ * 成功即关（#1172，契约 rest §2.14 / §4、契约 webui-ws §2.3）：匹配当前 request_id 的
+ * WS `strategy_register_result{ok:true}` 到达后，store 置 `success` 的同一时刻关闭「添加策略」
+ * 弹窗、清空表单并重置注册态（下次打开为空表单）；不展示弹窗内成功文案、不弹成功 toast
+ * （列表刷新由 store 的 load() 与随后 process_config / process_status 推送完成）。
+ * 不匹配 / 迟到的 request_id 在 store 内被忽略，不会触发这里的迁移。
+ */
+watch(
+  () => store.registerPhase,
+  (phase) => {
+    if (phase !== 'success') return
+    addOpen.value = false
+    addForm.value = emptyForm()
+    addFormError.value = null
+    store.resetRegisterState()
+  },
+  { flush: 'sync' },
+)
 
 function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBody> {
   const exe = form.exe.trim()
@@ -359,7 +378,7 @@ function buildCreateBody(form: StrategyFormState): ParseResult<StrategyCreateBod
 }
 
 async function submitAdd(): Promise<void> {
-  if (store.registerSubmitting || addWaiting.value || addSuccess.value) return
+  if (store.registerSubmitting || addWaiting.value) return
   if (addFailed.value) store.resetRegisterState()
   addFormError.value = null
   const built = buildCreateBody(addForm.value)
@@ -981,14 +1000,6 @@ function closeConsoleSettings(): void {
         >
           已提交注册请求，等待主进程结果…
         </p>
-        <p
-          v-if="store.registerPhase === 'success'"
-          class="strategy-form__status"
-          role="status"
-          data-test="register-success"
-        >
-          策略注册成功
-        </p>
         <div
           v-if="store.registerPhase === 'failed'"
           class="ds-alert ds-alert--danger strategy-form__error"
@@ -1014,7 +1025,7 @@ function closeConsoleSettings(): void {
           data-test="add-cancel"
           @click="closeAddModal"
         >
-          {{ addSuccess ? '关闭' : '取消' }}
+          取消
         </button>
         <button
           type="button"
