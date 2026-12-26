@@ -167,9 +167,10 @@
 # <PR#> = closeout 输出末尾 PR: 行的 PR 号（不是 issue 号）
 gh pr merge <PR#> --auto --squash     # 或 --merge；worktree 内会跳过本地分支删除
 gh pr view <PR#> --json state,mergedAt,mergeCommit -q '.state, .mergedAt, .mergeCommit.oid'   # 必须是 MERGED
-# 回 main（#1196）：在 feature 分支上先 git fetch origin main:main && git switch main（先快进本地 main 引用；非快进默认拒绝、不强推），
-# 已在 main 上则 git pull --ff-only——旧写法先切到旧 main 再由 pull 重放，文件被写两次 → mtime 抖动 →
-# 下一票 gate.sh closing 重编上一票改动面（429 动作 / 230 编译 / 193 链接 / 约 5.5 min，.cache/gate/build-20261226-225515-7.log）
+# 回 main（#1196）：本块在 feature 分支上执行——先快进本地 main 引用再切换（git fetch <remote> main:main 对非快进默认拒绝，不会强推本地 main）
+# 若已在 main 上：改跑 git pull --ff-only，不要跑下面这行（fetch 不能更新已 checkout 的 main）
+# 旧写法先切到旧 main 再由 pull 重放，文件被写两次 → mtime 抖动 → 下一票 gate.sh closing 重编上一票改动面
+# （#1196 现场：本机 Linux x86_64 / GCC 13 / Release 单次 gate.sh closing 的 build 步，429 动作 / 230 编译 / 193 链接 / 约 5.5 min，.cache/gate/build-20261226-225515-7.log）
 git fetch origin main:main && git switch main
 git merge-base --is-ancestor <merge-commit> main && echo merged
 ```
@@ -339,9 +340,10 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
   ```bash
   # 0. 先离开待删分支并同步 main（否则删掉当前分支 ref 后 HEAD 悬空，下一条 switch 会报 local changes would be overwritten）
-  #    feature 分支上先 git fetch origin main:main && git switch main（先快进本地 main 引用；非快进默认拒绝、不强推），
-  #    已在 main 上则 git pull --ff-only——旧写法先切到旧 main 再由 pull 重放，文件被写两次 → mtime 抖动 →
-  #    下一票 gate.sh closing 重编上一票改动面（429 动作 / 230 编译 / 193 链接 / 约 5.5 min，.cache/gate/build-20261226-225515-7.log）
+  #    本步骤在待删的 feature 分支上执行——先快进本地 main 引用再切换（git fetch <remote> main:main 对非快进默认拒绝，不会强推本地 main）；
+  #    若已在 main 上：改跑 git pull --ff-only，不要跑下面这行（fetch 不能更新已 checkout 的 main）
+  #    旧写法先切到旧 main 再由 pull 重放，文件被写两次 → mtime 抖动 → 下一票 gate.sh closing 重编上一票改动面
+  #    （#1196 现场：本机 Linux x86_64 / GCC 13 / Release 单次 gate.sh closing 的 build 步，429 动作 / 230 编译 / 193 链接 / 约 5.5 min，.cache/gate/build-20261226-225515-7.log）
   git fetch origin main:main && git switch main
 
   # 1. 确认内容已在 main（三者任一即可，不留疑）
@@ -370,7 +372,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 - 远端分支：**由仓库设置 `delete_branch_on_merge=true` 在 PR 合并时自动删除，agent 不要执行 `git push origin --delete <branch>`**（#633 C5：该命令被 DSH 沙箱 CC Safety Net 按 `git.push-delete` 硬拦，#624/#626 各白耗 1 次）。正确动作只有一条：合并后 `git ls-remote --heads origin <branch>` **复核输出为空**即完成。`gh pr merge --delete-branch` 也不必显式加（默认设置已经删）。本地分支同样不要 `git branch -D`（`git.branch-force-delete` 被拦），路径见上一条。**合并后残留有守卫**：preflight 的 `stale worktrees/branches (#676)` 步骤会按「分支名里的票号已出现在 main 提交标题筛」告警已合并票的 worktree / 本地分支（只警告不删除；清理前先按上两条确认内容已在 main，别动其它会话的现场）。
 - **UI / 进程实测起栈后立即停栈**：只要本票起过 dev 栈（`./scripts/run-dev.sh`，含 `--no-build`），收尾必须执行 `./scripts/run-dev.sh --stop` 并确认无遗留 dev 栈进程——用 `pgrep -x dztraderd` / `pgrep -x dzweb`，**不要 `pgrep -f '…dztraderd…'`**（`-f` 会命中命令行含该词的 shell/自身；`kill $(pgrep -f …)` 实测误杀沙箱内 PID 1，见 §8）。`--stop` 的停栈作用域是目标 `DZTRADER_HOME`（#1152）：默认只停该 home 的 dev 栈，`.cache/verify_run` 隔离栈与其它 worktree 的栈不会被停；确需旧的全局按名停栈才用 `--stop --all`（会停所有同名 dev 栈，打印醒目警告）。**DSH 下另起隔离验证栈时**：生命周期由 `run_in_background` 作业持有，收尾用 `job_kill`（`run-dev --stop` 与跨调用 `pgrep` 都看不到别的调用起的进程，见 §8）。#302 的 digest 里最长作业是 **11,992s（3.3h）** 的 `scripts/run-dev.sh --no-build`，比该票真实 CI（1,374s）大一个量级——报告里的「长作业」若不分归属就会把实测成本记成 wait 成本（#316 AC7）。
-- **共享工作区交还**：在 feature 分支上先 `git fetch origin main:main && git switch main`（先快进本地 main 引用再切换；`git fetch <remote> main:main` 对非快进默认拒绝，不会强推本地 main），已在 main 上则 `git pull --ff-only`——旧写法先切到旧 main 再由 pull 重放会把文件写两次，mtime 抖动让下一票 `gate.sh closing` 重编上一票改动面（#1196：`.cache/gate/build-20261226-225515-7.log` 实测 429 动作 / 230 编译 / 193 链接 / 约 5.5 min）；`git status` 只允许出现**已登记的并行线**产物（没有并行线时应完全干净）。不把工作区留在 feature 分支就结束会话——会直接阻塞下一条线（本波 #91→#92：共享工作区留在 feat 分支，另一会话卡 15 分钟 + 人工介入）。
+- **共享工作区交还**：在 feature 分支上先 `git fetch origin main:main && git switch main`（先快进本地 main 引用再切换；`git fetch <remote> main:main` 对非快进默认拒绝，不会强推本地 main），已在 main 上则 `git pull --ff-only`——旧写法先切到旧 main 再由 pull 重放会把文件写两次，mtime 抖动让下一票 `gate.sh closing` 重编上一票改动面（#1196 现场：本机 Linux x86_64 / GCC 13 / Release 单次 `gate.sh closing` 的 build 步，日志 `.cache/gate/build-20261226-225515-7.log` 实测 429 动作 / 230 编译 / 193 链接 / 约 5.5 min）；`git status` 只允许出现**已登记的并行线**产物（没有并行线时应完全干净）。不把工作区留在 feature 分支就结束会话——会直接阻塞下一条线（本波 #91→#92：共享工作区留在 feat 分支，另一会话卡 15 分钟 + 人工介入）。
 - 报告固定包含：审查轮数与结论、改动文件数、commit hash、CI run 链接与结论、PR 链接与 merge commit、preflight 结果、issue 状态、工作区/分支状态；**引用长作业时指名归属（起栈 / 门禁 / CI），>1h 的作业说明它为什么长**（#316 AC7）。
 
 ## 8. 本机沙箱（DSH）环境约定
