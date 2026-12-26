@@ -367,7 +367,6 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeDefined()
     // 202 不是注册成功：不得刷新列表 / 不得显示成功
     expect(strategiesApi.list).toHaveBeenCalledTimes(1)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
     expect(w.text()).not.toContain('策略注册成功')
     expect(toast.items).toHaveLength(0)
 
@@ -389,7 +388,6 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(store.pendingRegisters).toEqual({})
     await flushPromises()
     expect(w.find('.modal-stub').exists()).toBe(false)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
     expect(w.text()).not.toContain('策略注册成功')
     expect(toast.items).toHaveLength(0)
     expect(strategiesApi.list).toHaveBeenCalledTimes(2)
@@ -421,9 +419,9 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
 
   it('提交中与等待态弹窗保持打开且禁止关闭；失败后可关闭并重试', async () => {
     let resolveCreate!: (v: { request_id: number }) => void
-    vi.mocked(strategiesApi.create).mockReturnValueOnce(
-      new Promise((resolve) => { resolveCreate = resolve }),
-    )
+    vi.mocked(strategiesApi.create)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveCreate = resolve }))
+      .mockResolvedValueOnce({ request_id: 82 })
     const w = await mountView(true)
     await w.find('[data-test="strategy-add-btn"]').trigger('click')
     await control(w, '入口路径 *').setValue('/data/stg_new')
@@ -452,6 +450,20 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     expect(w.find('[data-test="register-failed"]').exists()).toBe(true)
     expect(w.find('[data-test="add-cancel"]').attributes('disabled')).toBeUndefined()
     expect(w.find('.modal-stub').exists()).toBe(true)
+
+    // 失败后可关闭弹窗；重新打开再提交 = 重试（新 request_id 进入等待态）
+    await w.findComponent(ModalStub).vm.$emit('close')
+    await nextTick()
+    expect(w.find('.modal-stub').exists()).toBe(false)
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await nextTick()
+    await control(w, '入口路径 *').setValue('/data/stg_new')
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await flushPromises()
+    expect(strategiesApi.create).toHaveBeenCalledTimes(2)
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    expect(useStrategiesStore().activeRequestId).toBe(82)
     w.unmount()
   })
 
@@ -537,7 +549,7 @@ describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败
     await flushPromises()
     expect(w.find('.modal-stub').exists()).toBe(true)
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('策略注册成功')
     expect(useStrategiesStore().registerPhase).toBe('waiting')
     expect(useStrategiesStore().activeRequestId).toBe(86)
     expect(strategiesApi.list).toHaveBeenCalledTimes(1)
@@ -789,7 +801,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toBe('策略 ID 非法')
     expect(w.find('[data-test="register-waiting"]').exists()).toBe(false)
-    expect(w.find('[data-test="register-success"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('策略注册成功')
     expect(w.find('[data-test="add-submit"]').attributes('disabled')).toBeUndefined()
     w.unmount()
   })
