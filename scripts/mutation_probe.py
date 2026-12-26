@@ -50,6 +50,11 @@
     python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake-target> \\
         [--build-dir <dir>] [--max N] [--baseline]
 
+聚焦改动区域（#1191，两分支通用）：`--lines START-END`（可重复/逗号分隔/单行 `N`）或
+`--changed-from <ref>`（按 `git diff -U0 <ref> -- <源文件>` 推导；与 `--lines` 并集）。
+聚焦时在 baseline 前打印 `focus: <行段> candidates=N will_try=M`；范围内 0 候选给出
+明确提示并 exit 2（不能据此判定判别力）。参数细节见 `--help`。
+
 `--baseline` 先确认基线是绿的：基线不绿时任何「变异存活」都没有意义（本来就红）。
 
 ### C++ 分支怎么做到「不改工作区」
@@ -71,7 +76,7 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
     2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），
-        或 JS 分支 0 个有效变异（无结论）
+        或 JS 分支 0 个有效变异（无结论），或聚焦范围内 0 候选（无结论）
     3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
@@ -87,7 +92,8 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
   错误（把 `<script>` 抽成 `.ts` 再探，或人工探针）。支持 SFC 需要行号映射，另开票。
 - **0 个有效变异不给判别力结论**：所有候选都被语法闸跳过时（`syntax_checked == 0`），
   结果行改为「没有有效变异，本次不能判定测试判别力」，JS 分支以 exit 2 退出——不再打印
-  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）。
+  「全部变异被杀死」的假绿。C++ 分支同样打印无结论提示，但沿用原退出码 0（结论读输出）；
+  聚焦范围内 0 候选例外：两分支都在 baseline 前提示无结论并 exit 2。
 - 只做**单点**变异，抓不到「两处同时改才暴露」的缺陷。
 - 算子覆盖面窄：抓不到「实现逻辑与需求反向但测试也反向」这类（#557 的 D2 就是：测试
   断言了文案里的 `0 手`，而 0 本身就是错的——变异救不了错的 oracle）。
@@ -842,6 +848,12 @@ FOCUS_EMPTY_MESSAGE = (
 )
 
 
+def focus_empty_error(total_candidates: int) -> str:
+    """聚焦范围内 0 候选时的 stderr 错误文案（两分支共用，防措辞漂移）。"""
+    return (f"error: no candidates in focus range (matched 0 of {total_candidates} "
+            "mutable sites); widen --lines or drop the focus option")
+
+
 def parse_lines_option(specs: list[str] | None) -> list[tuple[int, int]]:
     """解析可重复的 `--lines` 参数（逗号分隔，支持 `N` 与 `START-END`）。"""
     if not specs:
@@ -1422,9 +1434,7 @@ def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
                     focused_count=0, will_try=0, focus_note=focus_note):
                 print(line)
             print(FOCUS_EMPTY_MESSAGE)
-            print(f"error: no candidates in focus range (matched 0 of "
-                  f"{len(early_mutations)} mutable sites); widen --lines or drop the "
-                  "focus option", file=sys.stderr)
+            print(focus_empty_error(len(early_mutations)), file=sys.stderr)
             return 2
     build_dir = find_build_dir(args.build_dir)
     if build_dir is None:
@@ -1567,7 +1577,9 @@ def main() -> int:
         epilog="JS/TS 用法: mutation_probe.py <源文件(.ts/.js/.tsx)> --test <测试文件> "
                "[--baseline]（SFC 不支持，直接 exit 2）\n"
                "C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
-               "[--build-dir build/linux/x86_64/Release]",
+               "[--build-dir build/linux/x86_64/Release]\n"
+               "聚焦改动区域（两分支通用）: --lines START-END 或 --changed-from <ref> "
+               "只尝试与改动行段相交的候选；范围内 0 候选 exit 2",
     )
     ap.add_argument("source", help="要变异的源文件（相对仓库根或绝对路径）")
     ap.add_argument("--lang", choices=("js", "cpp"), default="js",
@@ -1702,8 +1714,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
     print(f"  test: apps/webui/frontend/{args.test}")
     if focus_ranges is not None and not focused:
         print(FOCUS_EMPTY_MESSAGE)
-        print(f"error: no candidates in focus range (matched 0 of {len(mutations)} "
-              f"mutable sites); widen --lines or drop the focus option", file=sys.stderr)
+        print(focus_empty_error(len(mutations)), file=sys.stderr)
         _RESTORE.pop(str(src), None)
         return 2
 
