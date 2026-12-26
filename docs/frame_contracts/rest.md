@@ -13,10 +13,10 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ## 1. 通用约定
 
-- 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
+- 认证：除 `POST /api/login`、`POST /api/auth/refresh`、`POST /api/auth/logout`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**，属下条列出的已知例外，不适用 `code` 规则；前端不再把非登录接口的 401 一律判成会话失效——除登录 / 刷新 / 登出接口外，任何 REST 请求收到 401 先静默刷新一次并重试原请求，刷新失败才清会话（详见本节「访问令牌与刷新令牌」与 §4「WebUI 登录态与令牌刷新」）。`POST /api/auth/refresh` 与 `POST /api/auth/logout` 是全局 JWT advice 跳过路径（免 Bearer 鉴权），其自身 401 不触发递归刷新。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；交易账户改密（§2.9.18）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户出入金（§2.9.19）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户银行余额查询（§2.9.21）复用 admin_required / account_not_found / gateway_not_running / account_offline，新增 `bank_balance_busy`（409，该账户已有在途查询）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）；策略与策略控制台（§2.14）复用 admin_required / invalid_body / invalid_json，新增 strategy_not_found / invalid_strategy_id / strategy_exists / invalid_strategy_entry / entry_not_executable / md_source_not_registered / python_not_executable / immutable_field / invalid_file_kind / file_not_registered / file_forbidden / invalid_config_syntax / unsupported_config_format / config_too_large / strategy_running / restart_pending / etag_mismatch / invalid_log_name / log_not_found / file_not_found / input_too_long / strategy_not_running / invalid_console_config / config_persist_failed（其中 config_persist_failed 仅经 WS strategy_register_result 回传，见契约 process；其余 HTTP 状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；刷新令牌失败（`invalid_refresh_token`，401，见 §2.1；`POST /api/auth/refresh` 与 `POST /api/auth/logout` 的请求体非法回 400 `{"error":"bad request"}`，**无 `code`**）；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；交易账户改密（§2.9.18）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户出入金（§2.9.19）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户银行余额查询（§2.9.21）复用 admin_required / account_not_found / gateway_not_running / account_offline，新增 `bank_balance_busy`（409，该账户已有在途查询）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）；策略与策略控制台（§2.14）复用 admin_required / invalid_body / invalid_json，新增 strategy_not_found / invalid_strategy_id / strategy_exists / invalid_strategy_entry / entry_not_executable / md_source_not_registered / python_not_executable / immutable_field / invalid_file_kind / file_not_registered / file_forbidden / invalid_config_syntax / unsupported_config_format / config_too_large / strategy_running / restart_pending / etag_mismatch / invalid_log_name / log_not_found / file_not_found / input_too_long / strategy_not_running / invalid_console_config / config_persist_failed（其中 config_persist_failed 仅经 WS strategy_register_result 回传，见契约 process；其余 HTTP 状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -25,8 +25,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 权限：读端点全部已认证用户可读全部账户（账户级过滤后续，ADR 0045）；账户配置写端点仅 admin（403 `code=admin_required`，§2.9.7）。
 - **密码策略**：凡设置口令的端点（`POST /api/user`、`PUT /api/user/{id}/password`、`POST /api/auth/change-password`）一律由**服务端**强制最小长度 12（唯一常量 `kMinPasswordLength`，`apps/webui/password_policy.h`）；不合格回 400 `{"error":"password too weak","code":"password_too_weak"}`。前端只做提示与按钮禁用，**不是安全边界**。口令值永不出现在响应体、日志与任何用户可见文案中。
 - **自助改密 vs 管理员重置**：前者（`POST /api/auth/change-password`）必须提交 `old_password` 并校验，失败回 400 `{"error":"invalid old password","code":"invalid_old_password"}`；后者（`PUT /api/user/{id}/password`）**不需要**旧密码（admin 已鉴权，属正常设计），但同样受强度策略约束。管理员重置成功后置 `must_change_password=1`；管理员创建用户不置位（口令由管理员当场设定）。
-- **会话吊销**：JWT 载荷携带 `ver`（签发时刻用户的 `token_version`）。改密 / 管理员重置 / 禁用账户时 `token_version` 自增，该用户**既有**的 JWT 与 WS 连接立即失效（REST 回 401 `{"error":"invalid_token"}`，WS 回 `auth failed` 并断开）。**自助改密后当前会话同样失效**——前端必须让用户用新口令重新登录，不得继续使用旧 token。
-- **强制改密**：`must_change_password=1` 的账户登录后只能调用 `POST /api/auth/change-password` 与 `GET /api/user/me`，其余 `/api/*` 一律 403 `{"error":"password change required","code":"password_change_required"}`；WS 连接以 `auth failed` 拒绝。自助改密成功后清除该标志。
+- **会话吊销**：访问令牌 JWT 载荷携带 `ver`（签发时刻用户的 `token_version`）。改密 / 管理员重置（`PUT /api/user/{id}/password`）/ 禁用账户（`PUT /api/user/{id}/status`）/ 角色降权（至少 admin→非 admin，`PUT /api/user/{id}`）/ 登出（有效刷新令牌，`POST /api/auth/logout`，见 §2.1）均使 `token_version` 自增，该用户**既有**的访问令牌 JWT、WS 连接与全部刷新令牌立即失效（REST 回 401 `{"error":"invalid_token"}`，WS 回 `auth failed` 并断开，刷新端点回 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}`）；删除用户清理其刷新令牌行（或使刷新校验因用户不存在而失败）。**自助改密后当前会话（含其刷新令牌）同样失效**——前端必须让用户用新口令重新登录，不得继续使用旧 token。禁用 / 重置 / 降权 / 删除同时保留既有踢 WS 连接行为。
+- **强制改密**：`must_change_password=1` 的账户登录后只能调用 `POST /api/auth/change-password` 与 `GET /api/user/me`，其余非跳过路径的 `/api/*` 一律 403 `{"error":"password change required","code":"password_change_required"}`（`POST /api/auth/refresh` 与 `POST /api/auth/logout` 是全局 JWT advice 跳过路径，不受本门禁影响；改密成功后仍须重新登录，见「会话吊销」）；WS 连接以 `auth failed` 拒绝。自助改密成功后清除该标志。
+- **访问令牌与刷新令牌**（ADR 0094；§2.1 / §2.7）：**访问令牌** = 现有 HS256 JWT（`sub`=用户名、`ver`=签发时 `token_version`、`exp`），有效期沿用 `webui.json` `[auth].token_ttl_sec`（默认 3600s，范围 60–604800s，热生效下次签发）；**刷新令牌** = 服务端生成的高熵不透明随机串（不经 JWT 签名），`POST /api/login` 成功时与访问令牌成对签发。服务端只在 `platform.db` 的 `refresh_tokens` 表保存其 SHA-256 哈希与元数据（永不明文落库、不进日志、不在响应外泄露）；每次刷新轮换旧令牌。改密 / 管理员重置 / 禁用 / 降权 / 登出 / 删除用户使刷新令牌失效（见「会话吊销」）。配置项 `refresh_ttl_sec` 默认 604800s、范围 3600–2592000s（§2.7）。`refresh_tokens` 表字段与索引见 §2.1 刷新 / 登出端点段的 DDL。
 - 数据变更联动：变更 DB 的端点成功后由 dzweb 广播 `data_changed{scope}`（契约 webui-ws），前端按 scope 重新 REST 拉取。
 - 设置类请求（转发 SHM 帧的端点）：响应只表示"已写事件通道"；生效以 WS 领域消息为准（对应帧契约的 RTN）。超时无 RTN 时按总则 §7 兜底。
 - **客户端请求超时**（#572）：前端所有 REST 请求有统一超时（默认 10s，日志全文件扫描类端点显式放宽）。超时**不产生 HTTP 状态码**——它既不是服务端拒绝，也不能证明请求没被受理。因此：
@@ -43,18 +44,57 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 | 方法/路径 | 语义 |
 |---|---|
-| POST `/api/login` | 登录，返回 JWT；失败计数与锁定策略见实现。失败错误体形状见 §1；机器码 `code`：`invalid_credentials`（用户名或密码错误）/ `account_disabled`（账户已禁用）/ `ip_banned`（IP 被封禁）→ 401；`account_locked`（账户锁定）→ 423 + `locked_until`（绝对 Unix 秒级时间戳）。`error` 为对应英文消息。成功响应另带 `default_password_warning`（`{"message": <中文告警文案>}` 或 `null`；仅 admin 仍在用系统默认口令且未确认告警时非 null，**文案由后端给出，前端不得自行硬编码**）与 **`must_change_password`**（本账户被管理员重置过口令，须先改密，见 §1「强制改密」） |
-| POST `/api/auth/change-password` | 修改本人密码。请求体 `{ old_password, new_password }`：`old_password` 必填并校验（错误 → 400 `code=invalid_old_password`），`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后本账户 `token_version` 自增（既有 JWT/WS 全部失效，含当前会话）并清除 `must_change_password`；响应 `{"ok":true}` 后前端须引导重新登录 |
+| POST `/api/login` | 登录，返回访问令牌 JWT 与刷新令牌；失败计数与锁定策略见实现。失败错误体形状见 §1；机器码 `code`：`invalid_credentials`（用户名或密码错误）/ `account_disabled`（账户已禁用）/ `ip_banned`（IP 被封禁）→ 401；`account_locked`（账户锁定）→ 423 + `locked_until`（绝对 Unix 秒级时间戳）。`error` 为对应英文消息。成功响应另带 `default_password_warning`（`{"message": <中文告警文案>}` 或 `null`；仅 admin 仍在用系统默认口令且未确认告警时非 null，**文案由后端给出，前端不得自行硬编码**）与 **`must_change_password`**（本账户被管理员重置过口令，须先改密，见 §1「强制改密」），并新增 **`refresh_token`**（字符串，刷新令牌明文）与 **`refresh_expires_in`**（秒，刷新令牌有效期）；其余字段与错误形状不变 |
+| POST `/api/auth/change-password` | 修改本人密码。请求体 `{ old_password, new_password }`：`old_password` 必填并校验（错误 → 400 `code=invalid_old_password`），`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后本账户 `token_version` 自增（既有 JWT/WS/刷新令牌全部失效，含当前会话）并清除 `must_change_password`；响应 `{"ok":true}` 后前端须引导重新登录 |
+| POST `/api/auth/refresh` | 免 Bearer（全局 JWT advice 跳过路径）。用刷新令牌换新访问令牌并轮换刷新令牌；请求 / 响应与错误见下文「刷新端点」；失败 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}` |
+| POST `/api/auth/logout` | 免 Bearer（全局 JWT advice 跳过路径）。有效刷新令牌时使该用户全部访问令牌与刷新令牌失效并踢其 WS 连接；幂等 200 `{"ok":true}`；请求 / 响应与错误见下文「登出端点」 |
 | GET `/api/system/info` | 免认证。dzweb 进程自述：`{"process_name": <exe 文件名不含扩展名>, "version": <SemVer 版本串>}`。`process_name` 供前端比对 logger 名以禁用自我日志 tail（支持重命名 `dzweb.exe` 部署）；`version` 为工程版本（根 `CMakeLists.txt` 的 `project(VERSION)`，经 `version.h` 的 `DZ_VERSION_STRING` 生成，含 pre-release 后缀），供「关于」页显示，前端不得另存硬编码版本。仅新增只读字段，无帧往返 |
+
+**刷新端点**（`POST /api/auth/refresh`，免 Bearer，全局 JWT advice 跳过路径；§1「访问令牌与刷新令牌」）：
+
+- 请求体必须是 JSON 对象 `{"refresh_token": "<string>"}`；非法 JSON / 非对象 / 字段缺失或类型错 → 400 `{"error":"bad request"}`（**无 `code`**）。
+- 刷新校验（全部满足才成功，任一不满足均按刷新失败处理）：`refresh_tokens` 行存在、`revoked_at IS NULL`、`expires_at > now`（绝对 Unix 秒）、行 `token_version` 等于该用户当前 `token_version`、用户存在且状态不是 `disabled`。
+- 失败 → 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}`（未知、已轮换 / 已吊销、过期、`token_version` 不符、用户禁用 / 不存在一律同此，不区分原因）。
+- 成功 → 200 `{"token": <新访问令牌 JWT>, "expires_in": <秒>, "refresh_token": <新刷新令牌明文>, "refresh_expires_in": <秒>}`；旧刷新令牌行标记 `revoked_at` + `replaced_by`（指向新行 `token_hash`），插入新刷新令牌行（同一 `token_version`，`expires_at = now + refresh_ttl_sec`）；新访问令牌按当前 `token_version` 签发。
+
+**登出端点**（`POST /api/auth/logout`，免 Bearer，全局 JWT advice 跳过路径）：
+
+- 请求体必须是 JSON 对象 `{"refresh_token": "<string>"}`；非法 JSON / 非对象 / 字段缺失或类型错 → 400 `{"error":"bad request"}`（**无 `code`**）。
+- 即使令牌已失效也**幂等**回 200 `{"ok":true}`；无效令牌无副作用。
+- 若令牌有效（按刷新端点同口径校验）：使该用户 `token_version` 自增（全部既有访问令牌、WS 连接与刷新令牌失效）、吊销其全部刷新令牌行（置 `revoked_at`）、并踢该用户 WS 连接下线（沿用既有 kick 通道，见 §2.2）。
+
+**错误表**：
+
+| 语义 | 状态 | 响应 | 触发 |
+|---|---|---|---|
+| 请求体非法 | 400 | `{"error":"bad request"}` | 刷新 / 登出请求体非 JSON 对象、缺 `refresh_token` 或类型错；**无 `code`** |
+| 刷新失败 | 401 | `{"error":"invalid refresh token","code":"invalid_refresh_token"}` | 令牌未知 / 已轮换或吊销 / 过期 / `token_version` 不符 / 用户禁用或不存在（`POST /api/auth/refresh`） |
+
+**`refresh_tokens` 表**（`platform.db`，`CREATE TABLE IF NOT EXISTS` 幂等；DDL 如下）：
+
+```sql
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  token_hash TEXT PRIMARY KEY,      -- SHA-256 哈希（不存明文）
+  username TEXT NOT NULL,
+  token_version INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,      -- 绝对 Unix 秒
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER,               -- 可空；吊销 / 轮换时刻
+  replaced_by TEXT                  -- 可空；轮换后的新 token_hash
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(username);
+```
+
+- `token_hash` 主键即刷新令牌的 SHA-256 哈希；`username` 关联用户、`token_version` 记录签发时版本、`expires_at` 为绝对 Unix 秒、`created_at` 为签发时刻、`revoked_at` 可空（轮换或吊销后写值）、`replaced_by` 可空（轮换时指向新行 `token_hash`）；按 `username` 建的索引用于登出 / 吊销时定位该用户全部刷新令牌行（DDL 见上）。
 
 ### 2.2 用户与安全
 
 | 方法/路径 | 语义 |
 |---|---|
-| GET/POST `/api/user`，GET/PUT/DELETE `/api/user/{id}` | 用户 CRUD（admin）。POST 的 `password` 必填且受最小长度 12 约束（→ 400 `code=password_too_weak`） |
+| GET/POST `/api/user`，GET/PUT/DELETE `/api/user/{id}` | 用户 CRUD（admin）。POST 的 `password` 必填且受最小长度 12 约束（→ 400 `code=password_too_weak`）。PUT 角色变更（至少 admin→非 admin）**必须自增 `token_version`**（既有 JWT / WS 连接 / 刷新令牌全部失效，同时保留既有踢 WS 连接）；DELETE 清理该用户刷新令牌行（或使刷新校验因用户不存在而失败） |
 | GET `/api/user/me` | 当前登录用户自身信息（任意已认证用户）；前端在 WS 连接/重连成功后借此刷新缓存角色，使 `isAdmin` 与服务端实时一致（角色降级时后端踢其 WS 连接，重连即刷新） |
-| PUT `/api/user/{id}/status` | 启用/禁用用户；禁用时强制断开其 WS 连接并自增 `token_version`（既有 JWT 立即失效） |
-| PUT `/api/user/{id}/password` | 重置密码（admin）。不需要旧密码；`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后自增该用户 `token_version`（既有 JWT 与 WS 全失效）并置 `must_change_password=1`（下次登录强制改密） |
+| PUT `/api/user/{id}/status` | 启用/禁用用户；禁用时强制断开其 WS 连接并自增 `token_version`（既有 JWT 与刷新令牌一并失效；REST 401 `invalid_token`，刷新端点 401 `invalid_refresh_token`） |
+| PUT `/api/user/{id}/password` | 重置密码（admin）。不需要旧密码；`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后自增该用户 `token_version`（既有 JWT、WS 与刷新令牌全失效）并置 `must_change_password=1`（下次登录强制改密） |
 | GET/PUT `/api/security/config` | 安全配置（IP 限制/黑白名单模式等） |
 | GET/POST `/api/security/blacklist`，DELETE `/api/security/blacklist/{id}` | 黑名单 |
 | GET/POST `/api/security/whitelist`，DELETE `/api/security/whitelist/{id}` | 白名单 |
@@ -114,7 +154,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | PUT `/api/settings/event-shm-config` | 事件通道 SHM 配置 merge patch（admin） | → `SET_EVENT_SHM_CONFIG`（契约 shm，`page_size_mb` 由 master 跳过）；生效信号：WS `event_shm_config`（`RTN_EVENT_SHM_CONFIG`，镜像挂 `dztraderd`）。前端当前仅提供 `check_interval_min`/`check_pages`/`check_bytes` 编辑，`preload_points` 仅展示（维护依赖配置文件） |
 | GET `/api/settings/master` | 只读展示 dztraderd.json `[master]`/`[shm]` 段（admin）；固定读默认路径 `$DZTRADER_HOME/configs/dztraderd.json`，master 以 argv[1] 自定义配置启动时展示值不代表实际生效配置 | 直接读文件，清理策略/停止超时/`page_size_mb`/`meta_file_size` 仅配置文件可改 |
-| GET/PUT `/api/settings/webui` | 读取 / 修改 webui.json（admin；仅 `token_ttl_sec` 与 `notify_cache_size` 可改，`jwt_secret` 仅回传是否存在） | `token_ttl_sec` 热生效（下次登录签发生效），`notify_cache_size` 持久化重启生效 |
+| GET/PUT `/api/settings/webui` | 读取 / 修改 webui.json（admin；仅 `token_ttl_sec`、`refresh_ttl_sec` 与 `notify_cache_size` 可改，`jwt_secret` 仅回传是否存在）。`refresh_ttl_sec` 默认 604800s（7 天）、范围 3600–2592000s（1 小时–30 天）；默认配置生成包含该字段；非法值按既有设置校验错误形状拒绝（400 `{"error": <校验文案>}`，**无 `code`**，范围错文案同形 `<字段> must be in [lo, hi]`，如 `refresh_ttl_sec must be in [3600, 2592000]`；非数字 / 不支持字段等保留既有形状） | `token_ttl_sec` 与 `refresh_ttl_sec` 热生效（下次登录签发 / 刷新按新值计算），`notify_cache_size` 持久化重启生效 |
 
 ### 2.8 资源监控
 
@@ -665,18 +705,19 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **响应**：200 `{"ok":true,"order_id":<平台分配的委托编号>}`——`order_id` 是该笔委托的平台身份，前端据此把随后到达的 `td_order_report` 与本次提交关联。响应**只表示已写入事件通道**，不代表柜台已接受：接受/拒绝都经 WS `td_order_report` 异步到达（`status=Rejected`，原因在 `remark`）。
 
-**拒单的两条路径**（前端须区别对待，但**只能靠可观察信号**）：
+**拒单的两条路径**（前端须区别对待，但**只能靠可观察信号**；ADR 0093）：
 
-- **柜台拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，如「平今仓位不足」）→ 除 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）外还写 `NOTIFY_UI` 进消息中心（既有链路，契约 notify-ui，本端点不新增通知）。
-- **网关本地拒单**（`place_order` 出账前校验：不支持的枚举、未就绪、未知合约、风控、AUTO 顺序表非法或合约被 fail-closed 覆盖、规划失败）→ 只推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`），**不进消息中心**。
-- **前端无法从回报里区分这两类**：`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里）。可观察判据只有两条——**该 `order_id` 收到了 `status=Rejected` 的回报**（两类都会给），以及**消息中心是否出现对应通知**（只有柜台拒单有）。因此前端文案应是「委托被拒：<`remark` 原因>」，不要试图标注「柜台拒绝 / 网关拒绝」；也不得只盯消息中心判断拒单，本地拒单不会出现在那里。
+- **柜台 / 交易所拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，只要 `ErrorID != 0`，如「平今仓位不足」）→ 除定位成功时沿用既有 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）外，**一律**写 `NOTIFY_UI`（`WARNING`、`popup=true`：消息中心 + 常驻 toast；既有链路，契约 notify-ui / ADR 0093，本端点不新增通知）。正文为纯 prose、以 `下单被拒：` 开头，含账户展示名（缺失回落账户 ID）、可得的合约与订单引用、`错误码 {ErrorID}：{ErrorMsg 原文}`（不做错误码分类 / 翻译）。定位不到本地委托（含 `OrderRef` 唯一匹配失败）或 `input_order` 缺失时**仍发通知**但不写委托行；`rsp_info` 缺失或 `ErrorID == 0` 静默；内部告警（如 `order_ref not found`、`no input_order`）只写日志。
+- **网关本地拒单**（`place_order` 出账前校验：不支持的枚举、未就绪、未知合约、风控、AUTO 顺序表非法或合约被 fail-closed 覆盖、规划失败）→ 只推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`），**不进消息中心**、不发 toast。
+- **撤单被拒**（`on_rsp_order_action` / `on_err_rtn_order_action`，`ErrorID != 0`）→ 保持既有 `popup=false`，只进消息中心、不弹 toast（见 §2.9.13）。
+- **前端无法从回报里区分这两类**：`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里）。可观察判据只有两条——**该 `order_id` 收到了 `status=Rejected` 的回报**（两类都会给），以及**消息中心是否出现对应通知**（柜台 / 交易所拒单有、本地拒单无）。因此前端文案应是「委托被拒：<`remark` 原因>」，不要试图标注「柜台拒绝 / 网关拒绝」；也不得只盯消息中心判断拒单，本地拒单不会出现在那里。
 
 **约束**：
 
 - **不等待柜台结果、不查库、不返回新鲜委托行**（避免 REST 长挂）。委托出现在委托列表（§2.9.3）的时机 = 回报落库后，即前端下次拉基线或 WS 增量到达时。
-- **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，被拒进消息中心；郑商所对价格按 tick 静默截取是已知限制。
+- **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，被拒进消息中心并弹常驻 toast；郑商所对价格按 tick 静默截取是已知限制。
 - **价格的服务端口径是「有限数字」，下单板（`#554`）在提交前额外要求 `price > 0` 且为十进制手输**：这是**客户端保持更严**的防呆（0/负价这类请求没有任何合法的限价单语义，柜台必然拒），不是协议差异——服务端校验不因此收紧，其它客户端按本节的「有限数字」口径仍合法。前端也不做 tick / 涨跌停校验（同上一条）。
-- **未知合约**由 td 网关在发单前本地拒单（`status=Rejected`，`remark` 含「未知合约」）——那是网关侧的业务拒单，不是平台预检失败，不进消息中心（见「拒单的两条路径」）。
+- **未知合约**由 td 网关在发单前本地拒单（`status=Rejected`，`remark` 含「未知合约」）——那是网关侧的业务拒单，不是平台预检失败，不进消息中心、不弹 toast（见「拒单的两条路径」）。
 - **策略标识表达归属，不表达来源**：以某个运行中策略的策略 ID 下单时，该策略进程会收到这笔它没下的 `ORDER_REPORT`（SDK 按 `strategy_id` 精确匹配投递）。BarStrategy v1 忽略全部回报；自定义策略若把 `order_report` 当「我的单确认」处理会误判——已知限制，记录于 ADR 0066。
 - **不写 `SET_LOGICAL_POSITION`、不调用任何策略接口**：手工单是真实柜台单，只改变账户实际持仓，不推进策略虚拟台账。
 - 本端点是**唯一**的手工报单入口；dzweb 是 `TD_ORDER_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
@@ -726,7 +767,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 - **不等待柜台结果、不查库、不返回新鲜委托行**（避免 REST 长挂）；委托状态变化出现在委托列表（§2.9.3）的时机 = 回报落库后，即前端下次拉基线或 WS 增量到达时。
 - **不幂等**：重复提交产生多次柜台撤单尝试（平台不做去重；`order_id` 复用，不分配新编号）。**入口开放与撤单动作是两个判定，都是前端义务**：撤单入口只对**非终态**开放（四个终态 `AllTraded` / `Cancelled` / `Rejected` / `PartTradedCancelled` 不提供入口）；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded` 开放（`Unknown` 可打开窗口但只展示原因、不给提交按钮）；来源不参与以上任何判定（契约 webui-ws §5 第 18 条）；本端点不校验委托状态。
-- **撤单被柜台拒绝**（`on_rsp_order_action` / `on_err_rtn_order_action`，如「已成交」「不允许撤单」）→ 委托状态**不变**、不推 `ORDER_REPORT`，只记 WARN + 写 `NOTIFY_UI` 进消息中心（既有链路，契约 notify-ui，本端点不新增通知）。网关本地失败（无定位上下文 / 公共必填缺失）→ 只记日志，不回报、不进消息中心（契约 td-order）。
+- **撤单被柜台拒绝**（`on_rsp_order_action` / `on_err_rtn_order_action`，如「已成交」「不允许撤单」）→ 委托状态**不变**、不推 `ORDER_REPORT`，只记 WARN + 写 `NOTIFY_UI` 进消息中心（`popup=false`，不弹 toast；既有链路，契约 notify-ui，本端点不新增通知）。网关本地失败（无定位上下文 / 公共必填缺失）→ 只记日志，不回报、不进消息中心（契约 td-order）。
 - 与 §2.9.8 降级无关（不读交易库）。
 - 本端点是**唯一**的 WebUI 手工撤单入口；dzweb 是 `TD_ORDER_CANCEL_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
 
@@ -1616,7 +1657,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ### 2.13 用户偏好（按用户存储）
 
-按用户保存的小型结构化偏好。与 §2.7 系统设置的区别：系统设置是**进程级 / 管理员级**配置（改一次影响所有用户），本节是**每个用户各一份**、只影响本人界面的偏好。首个消费者是交易数据页的列状态（§4「列定制」），存储形状刻意做成通用键值，后续同类偏好复用同一张表与同一个端点。
+按用户保存的小型结构化偏好。与 §2.7 系统设置的区别：系统设置是**进程级 / 管理员级**配置（改一次影响所有用户），本节是**每个用户各一份**、只影响本人界面的偏好。消费者涵盖八张数据密集表的列状态（§4「列定制」）与数据浏览器等页面的本地列宽；存储形状刻意做成通用键值，后续同类偏好复用同一张表与同一个端点。
 
 **权限**：任意**已认证**用户可读写**自己**的偏好。路径里没有用户标识，服务端一律以 JWT 主体（当前实现 = 用户名）为键，因此不存在「读别人偏好」的路径；未认证由全局 JWT advice 拦成 401（§1）。
 
@@ -1646,7 +1687,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 { "trading-data:orders": { "order": ["price", "qty"], "visible": ["price"] } }
 ```
 
-- `pageId`：`trading-data:orders` / `trading-data:trades` / `trading-data:positions` / `trading-data:funds` / `trading-data:transfers` / `dashboard:orders` / `dashboard:funds`（清单的唯一真相源是各表组件；服务端只校验形状，不硬编码页面集合）。
+- `pageId`：`trading-data:orders` / `trading-data:trades` / `trading-data:positions` / `trading-data:funds` / `trading-data:transfers` / `dashboard:orders` / `dashboard:funds` / `dashboard:positions`（顺序 / 显隐跨设备同步）与 `data-browser:<表名>`（数据浏览器本地列状态，仅列宽本地、不上行；`<表名>` 取自可浏览表注册表，§2.11.2）。清单的唯一真相源是各表组件；服务端只校验形状，不硬编码页面集合。
 - `order` / `visible`：列 `key` 的字符串数组，元素不得重复、不得为空串；两者都是可选字段（合并补丁可只带一个）。数组顺序即用户顺序；`visible` 是 `order` 的子序列由客户端保证，服务端不强制。
 - **`widths` 不参与同步**：任何页面对象里出现 `widths`（或其它未登记字段）→ 400。列宽只存浏览器本地（§4）。
 - 上限（防滥用）：整个值序列化后 ≤ 64 KiB；页面数 ≤ 64；每个数组 ≤ 256 项；`pageId` / 列 `key` ≤ 128 字节（ASCII 标识符下与字符等价；按字节计更严格）。
@@ -1745,7 +1786,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 **控制台历史**（`GET /api/strategies/{id}/console/io?before_id=&limit=`，admin）：
 
 - 读策略库 `$DZTRADER_HOME/db/strategy.db`（dzweb 只读查询、**不重建**；真相源见 §3）；只按策略 ID 查询。
-- 游标分页按 `id`（**禁止 OFFSET 深翻页**）；`items` 按 `id` 倒序（最新在前），条件恒为 `id < before_id`（缺省最新），清理造成的 `id` 空洞天然容忍。
+- 游标分页按 `id`（**禁止 OFFSET 深翻页**）；`items` 按 `id` 倒序（最新在前），条件恒为 `id < before_id`（缺省最新），清理造成的 `id` 空洞天然容忍。服务端返回顺序保持 `id` 倒序、分页契约不变；前端展示统一按时间正序（最旧在上、最新在下），实时输出与 `direction="in"` 回显按到达顺序追加底部——滚动 / 贴底 / 可调尺寸等前端义务见 §4「策略控制台」。
 - 请求参数：`before_id` 可选正整数（十进制纯数字字符串按正整数解析；缺省最新一页）；`limit` 可选，默认 200，允许 1–1000；`before_id` / `limit` 越界或非整数（含非纯数字）→ 400 `{"error":"bad request","code":"invalid_body"}`。
 - 200 可用响应（仿 §2.9.2 风格）：
 
@@ -1835,6 +1876,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ## 4. 前端义务
 
+- **WebUI 登录态与令牌刷新**（§1「访问令牌与刷新令牌」/ §2.1，ADR 0094）：`localStorage` 保存访问令牌与刷新令牌（沿用既有 `jwt_token` 载体，新增 `refresh_token` 键；不引入 cookie / CSRF 面）；登录成功同时写入两个令牌；登出先尽力调用 `POST /api/auth/logout`（带当前刷新令牌）再清空本地两个令牌与用户信息。到期前静默刷新（按 `expires_in` 提前，如到期前 60s 或有效期 80%）；标签页内 single-flight（并发 401 只刷新一次）；刷新成功更新两个令牌并通知其它标签页（`storage` 同步）；每次使用 / 刷新前从 `localStorage` 重读刷新令牌、成功写回。多标签页轮换竞态：刷新返回 401 时重读 `localStorage`，若已被其它标签页更新则用新令牌重试一次，仍失败才判失效。除登录 / 刷新 / 登出外，任何 REST 请求收到 401 先静默刷新并重试原请求一次；刷新失败、重试仍 401 或响应 `invalid_refresh_token` 才清空两个令牌与用户信息并跳 `/login`；`POST /api/auth/refresh` 与 `POST /api/auth/logout` 自身 401 不触发递归刷新；登录 401 仍按凭据错误处理；`isAuthenticated` 仍以本地访问令牌存在判断（访问令牌过期但刷新令牌仍在时不提前跳登录，首次 REST / WS 触发刷新）；刷新成功后重试仍失败按原错误处理，不得无限重试。WS 侧 `auth failed` 先刷新再重连、普通断开不清会话与恢复探活见契约 webui-ws 与 ADR 0094（本契约仅约束 REST 侧）。
 - 设置类 REST 请求成功后进入 pending，以对应 WS 领域消息清除（契约 webui-ws §5）；REST 响应成功≠已生效。
 - `data_changed{scope}` 到达后按 scope 重新 REST 拉取对应列表；不得用本地缓存回填。
 - 行情源列表以 DB 为准（REST 拉取），进程卡片以 `process_config`/`process_status` 为准（WS 推送）。
@@ -1845,13 +1887,19 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 账户筛选变化必须丢弃 cursor 从首页重拉；`available:false` 时展示统一降级提示（不得显示 0 冒充数据），按退避重试。
 - **精度降级不是功能降级**（§2.9.8）：可用响应带 `market_reason` 时列表照常渲染，只展示一条轻提示说明价格小数位走兜底；不得把它当成降级/错误态、不得清空列表、不得退避重试（契约 webui-ws §5 第 13 条）。
 - **交易数据页列与导出**（#848 / #854）：委托 / 成交 / 持仓 / 资金 / 转账流水五表的账户列 = 「账户名称」+「账户 ID」两列——名称列沿用既有口径（在线账户取账户注册表展示名，历史账户取历史端点 `account_name`；未起名时回落 `account_id`，不得出现空单元格），ID 列展示行内 `account_id`（可复制）；`<768` 默认隐藏账户 ID 列、保留名称列，**隐藏只影响渲染**。CSV 与制表符导出**始终按全部列**（含被隐藏 / 窄屏隐藏的列），列顺序跟随当前生效列顺序。交易日只在页面顶部选择器显示，各 tab 区块内不重复显示「交易日 YYYY-MM-DD」；转账流水 tab 不重复显示交易日列。**交易数据页「转账流水」tab**（#935，§2.9.20）：在 `TAB_DEFS` 唯一出口追加（不新增一级导航 / 路由 / 仪表盘面板），按页面选中交易日 + 账户筛选纯 REST 直查 `GET /api/td/transfers`（不注册任何 WS handler）；列 = 公共字段（时间、账户名称 / 账户 ID、方向、金额、状态）+ 常见 CTP 明细（银行账号、平台流水号、银行流水号、期货流水号、错误信息等，来自 `ext`），界面与导出不含密码字段；加载中 / 空 / 失败 / `available:false` 降级态与既有数据页一致且互斥（降级不得当作空表）；交易日 / 账户筛选变化丢弃旧游标从首页重拉；游标分页与 §2.9.20 一致。
-- **列定制**（#854 / #858：交易数据页委托 / 成交 / 持仓 / 资金 / 转账流水**五表同一实现**；#859：顺序与显隐跨设备同步；仪表盘委托 / 资金两表同机制，页面标识 `dashboard:orders` / `dashboard:funds`）：前端维护一个**可序列化的列状态对象**（`version` / `order` / `visible` / `widths`），**一次读写、一处版本号**；列的稳定身份是列 `key`（不是序号、不是显示名）。交易数据页五表各自以页面标识（`trading-data:<tab>`）分条、仪表盘两表以 `dashboard:orders` / `dashboard:funds` 分条，**状态互不干扰**；每张表的差异只允许是页面标识、列数组（与交易数据页的导出取值函数；仪表盘两表无导出）——**同一能力不允许两份实现**（旧列宽实现及其持久化键 / 迁移代码已随 #858 退役，交易数据页不再有第二套列持久化）。持久化里出现**未知列 → 忽略**；**新增列 → 回落默认顺序与默认可见性**——两条都必须显式实现，否则升级后会把状态套到错误的列上（表现为「某列莫名其妙消失」或「宽度跑到别的列」）。
+- **列定制与列宽**（ADR 0095；#854 / #858 / #859）：列宽全站统一，列显隐 / 顺序只在八张数据密集表提供；页面标识（`pageId`）清单见 §2.13。
+  - **全站列宽统一规则**：全站所有真正表格（八张数据密集表——仪表盘持仓 / 资金 / 委托 + 交易数据页委托 / 成交 / 持仓 / 资金 / 转账流水——加数据浏览器与其余原生表格）接入**同一共享列宽引擎**（纯函数测量 / 归一化 + composable + 共享拖拽手柄与「重置列宽」入口）；新表接入只声明 `pageId` 与列元数据（key / label / 类型 / 最小宽 / 固定宽 / 默认可见），不得再写第二套实现。默认宽度 = `clamp(max(表头宽, 该列已加载行最宽值, 最小宽) + 内边距, 64px, 640px)`——只按已加载行集合、不按可见行（虚拟表避免滚动抖动），数据 / 列变化时重算；超 640px 的单元格省略号截断并以 `title` 悬停显示全文；保留横向滚动容器与首列 sticky 规则。工具列（表头复选框 / 选择列）固定窄宽、不参与自适应与拖拽；带输入控件的列声明最小控件宽；非表格行列表（消息中心、日志查看器、仪表盘行情 / 策略 / 消息面板）与纯文本结算单不纳入。
+  - **用户覆盖（列宽）**：拖拽列边界或键盘微调产生列宽覆盖，范围 `clamp(64px, 1200px)`（步长沿用 16px）；覆盖优先于自适应、不随后续新数据变化；双击列边界或「重置列宽」清除覆盖回自适应。覆盖值只存浏览器本地、按用户隔离（见「本地持久化按用户隔离」），**不跨设备同步**（服务端继续拒绝上行 `widths`）。
+  - **列显隐 / 列顺序范围**：仅八张数据密集表（仪表盘持仓 / 资金 / 委托，交易数据页委托 / 成交 / 持仓 / 资金 / 转账流水）提供；保留「列」对话框（显隐、上移 / 下移、重置列宽、恢复默认；恢复默认执行后以 toast 提供撤销入口）。其余原生表格只接入列宽（本地模式：无列设置对话框、不新增显隐 / 排序）。交易数据页持仓 tab 的 `trading-data:positions` 现有列设置保持不动。
+  - **仪表盘持仓表**（ADR 0095）：去掉「详情」勾选；可调 13 列 = 账户列 + 12 个多空持仓列（多总 / 多今 / 多昨 / 多冻结 / 多开仓均价 / 多持仓均价 + 空方同 6 列），默认顺序账户列在前、随后多 6 列、空 6 列；12 个多空列 `defaultVisible=false` 默认隐藏、账户列默认可见（列元数据支持 `defaultVisible`，缺省 true；规范化按它决定新列 / 缺失列可见性；持久化中已有 `visible` 优先、未知列忽略；不做旧数据迁移）；这 13 列可显隐、上移 / 下移、恢复默认。固定核心列（合约代码、持仓差值、账户净仓、策略净仓及将来动态出现的策略列）与管理员「操作」列不进入对话框、不可隐藏 / 排序；可调 13 列始终渲染在固定核心列之后、操作列之前，其顺序只在 13 列内部生效；「隐藏匹配行」、账户筛选、聚合计数、双击 / Enter 打开下单板与管理员操作列规则保留；空态 `colspan` 按可见列数计算并保底 1；默认仅显示固定核心列 + 账户列。`dashboard:positions` 只同步 `order` / `visible`，列宽只留本地。
+  - **数据浏览器**：迁入同一列宽引擎，`pageId` 为 `data-browser:<表名>`，本地键按用户隔离；旧全局键 `dztrader:data-browser:column-widths:v1` 退役（不迁移、不再使用单独一套旧列宽实现；交易数据页旧列宽实现及其持久化键已随 #858 退役）；日期筛选 / 窄屏加载 / 虚拟滚动等既有义务保留。
+  - **列状态对象**：前端维护一个**可序列化的列状态对象**（`version` / `order` / `visible` / `widths`），**一次读写、一处版本号**；列的稳定身份是列 `key`（不是序号、不是显示名）。八张表各自以页面标识（`trading-data:<tab>` / `dashboard:orders` / `dashboard:funds` / `dashboard:positions`）分条，**状态互不干扰**；列宽由共享引擎统一计算并只留本地。每张表的差异只允许是页面标识、列数组（与交易数据页的导出取值函数；仪表盘各表无导出）。持久化里出现**未知列 → 忽略**；**新增列 → 回落默认顺序与默认可见性**（`defaultVisible`，缺省 true）——两条都必须显式实现，否则升级后会把状态套到错误的列上（表现为「某列莫名其妙消失」或「宽度跑到别的列」）。
   - **本地持久化按用户隔离**：localStorage 键以当前用户为命名空间（`dztrader:table-column-state:v1:<user_id>`，`<user_id>` 取前端 `auth.user.id`；用户身份未知时回退到无后缀键）。同一浏览器换用户登录**不得**读到上一个用户的列配置；列宽只在本用户 + 本设备的命名空间里。
   - **顺序与显隐跨设备同步**（走 §2.13 的 `table-column-state` 键）：`write` = **本地即时写 + 上行**；本地写保留「写前重读、只替换当前页面」（各 tab 用 `v-show` 同时挂载，否则后保存的实例会覆盖别人的状态）。上行只含 `order` / `visible`，**不得上行 `widths`**（服务端对 `widths` 回 400）。上行失败不回滚本地、不弹提示——本地是首帧兜底，刷新后重试同步。
   - **加载顺序**：`read` 同步取本地状态作**首帧**（无闪烁）；服务端 `GET` 到达后经 `hydrate(raw)` 注入（唯一注入出口，仍过 `normalizeTableColumnState`，**不得**直接给状态赋值）。**服务端有该页面条目时以服务端为准**（另一台设备的修改刷新后生效）；服务端无该条目（新用户 / 从未改过）时保留本地。远端到达前用户已改过顺序 / 显隐的，不得用远端覆盖用户刚做的操作。服务端 `version` 与当前结构版本不符 → 按「无状态」回落默认（不猜测迁移）。
   - **冲突**：最后写入赢，**不做冲突提示**；不承诺实时。跨设备语义是「另一台设备改的，下次加载生效」。
-  - 列宽（用户拖拽覆盖）并入同一对象但**只留本地**，并提供「重置列宽」出口；`hiddenBelow: 'md'` 只影响渲染、不写进持久化（同前）。
-  - 入口是表格工具条上的「列」按钮 → 对话框面板（复用 `Modal` 的焦点陷阱 / 滚动锁 / `Esc` 只关最上层 / body 滚动锁），交易数据页五表与仪表盘委托 / 资金两表复用**同一个**面板组件；面板每行 = 显隐复选框 + 列名 + 「上移 / 下移」按钮——**上移 / 下移是强制项**（WCAG 2.2 SC 2.5.7 要求拖动类操作有单指针的非拖动替代，「只给键盘等效」不算通过），表头拖动不在本机制内。「恢复默认」直接执行、不弹二次确认（可逆、不破坏数据），执行后以 toast 提供撤销入口。不新增第三方拖拽库。
+  - **窄屏渲染规则**：`hiddenBelow: 'md'` 只影响渲染、不写进持久化（同前）；列宽覆盖并入同一对象但只留本地并提供「重置列宽」出口（细则见上「用户覆盖（列宽）」）。
+  - 入口是表格工具条上的「列」按钮 → 对话框面板（复用 `Modal` 的焦点陷阱 / 滚动锁 / `Esc` 只关最上层 / body 滚动锁），八张数据密集表复用**同一个**面板组件；面板每行 = 显隐复选框 + 列名 + 「上移 / 下移」按钮 + 「重置列宽」入口——**上移 / 下移是强制项**（WCAG 2.2 SC 2.5.7 要求拖动类操作有单指针的非拖动替代，「只给键盘等效」不算通过），表头拖动不在本机制内。「恢复默认」直接执行、不弹二次确认（可逆、不破坏数据），执行后以 toast 提供撤销入口。不新增第三方拖拽库。
 - 统计（§2.9.5）无 WS 推送：前端按需轮询，建议与列表批量刷新同节流（≤1Hz），日切或 `data_changed{scope:"td"}` 后必须重拉。
 - **账户配置页**（§2.9.7/§2.9.9）：
   - 账户列表以 `GET /api/td/accounts` 的注册表为视角（跨网关全集），按网关分发到各交易接口卡片；`available:false` 时展示降级提示，**不得**当作"无账户"。
@@ -1861,8 +1909,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 账户表单字段按网关的 `interface_type`（从 `instance_id` 派生，契约 td-config §1）选择；不展示明文密码（回报中恒为 `"****"`）。
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
-  - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。
-  - **手工撤单**（§2.9.13）：仅 admin 可见入口；撤单入口只对**非终态**开放（四个终态不提供入口；`Unknown` 可打开窗口但只展示原因、不给提交按钮；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded`）；来源不参与判定——外部单同等可撤（契约 webui-ws §5 第 18 条）；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与没有任何撤单定位上下文的委托不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
+  - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（柜台拒单进消息中心 + 常驻 toast，正文带 CTP 错误码与原文；契约 notify-ui）。
+  - **手工撤单**（§2.9.13）：仅 admin 可见入口；撤单入口只对**非终态**开放（四个终态不提供入口；`Unknown` 可打开窗口但只展示原因、不给提交按钮；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded`）；来源不参与判定——外部单同等可撤（契约 webui-ws §5 第 18 条）；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与没有任何撤单定位上下文的委托不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心（`popup=false`，不弹 toast）、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
 - **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除确认框只展示中性通用提示（**不得**声称「删除后不可撤销」——对 `instruments` 两种来源都不严格成立：td 行会被写回、导入的退市行要重新导入才恢复），不得按表名硬编码逐表语义文案。
@@ -1885,11 +1933,20 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **复制当前结果**（#853）：把当前查看器里的行复制为**制表符分隔**文本（粘贴即得一张表），复用前端既有剪贴板与 TSV 转义实现，不新写一套；成功不弹 toast（「已复制」是纯操作回执），失败必须可见。**不提供 CSV 导出**，也不做单行展开详情（会破坏定高虚拟滚动）。
 - **策略页与策略控制台**（§2.14）：
   - **策略页**（替换占位页）：数据来自 `GET /api/strategies`（首次 / 刷新）+ `process_config` / `process_status` 实时镜像；列表含全部策略（含 `enabled=false`）；管理员操作：添加、修改元数据、启动、停止、移除、查看文件 / 日志 / 简介、打开控制台；非管理员只读列表与状态，内容入口与写操作隐藏或禁用并说明原因；添加表单提交后以 202 `request_id` 对应 WS `strategy_register_result` 清除 pending；Python 策略标注「Python SDK 未就绪」；状态展示以文本标签而非颜色单独指示，映射表由后端权威字段推导：`Running` → 运行中；`Starting` → 启动中（等待行情源）；`Stopping` → 停止中；`Crashed && restart_pending` → 等待重启（重启中）；`Crashed && !restart_pending` → 已崩溃；`Stopped && enabled=true` → 已退出；`Stopped && enabled=false` → 已停止。**同一事实的展示映射只在本节定义**，其它契约引用本节。
-  - **添加 / 编辑策略表单**：策略 ID 与「类型」不作为输入项（编辑弹窗只读展示后端派生值；添加表单只显示「由入口文件名自动解析」说明）；前端不得自行生成/覆盖策略 ID（原 `strategyIdFromExe` 预填实现随本设计删除）；入口为 `.py`（大小写不敏感）才显示「Python 解释器」，原生策略不渲染该字段且切换后值清空/忽略，留空表示自动解析；行情源为已注册 `dzmd_*` 下拉（显示运行中 / 未运行；已登记但未运行可选并提示「已登记但未运行，启动策略后将等待其就绪」；编辑时当前未注册的旧值仍以带警告的选项显示，不得静默丢失；不提供自由文本输入；登记 / 修改仍由后端校验 `md_source_not_registered`，仅手改配置允许暂时不存在的源并进入等待态）；重启策略使用标准控件：复选框「崩溃后自动重启」（默认关）+ 数字「最大重启次数」（开启时 ≥1，默认 3；按契约 `enabled=true && max_attempts=0` 等价于不重启）+ 数字「退避基数（秒）」（默认 5，第 N 次等待 N × 基数秒，最少 1 秒）；关闭时数字框禁用但保留值；提交始终显式携带完整 `{enabled, max_attempts, backoff_sec}`；`args` / `env` 保持 JSON 文本域。
+  - **添加 / 编辑策略表单**：策略 ID 与「类型」不作为输入项（编辑弹窗只读展示后端派生值；添加表单只显示「由入口文件名自动解析」说明）；前端不得自行生成/覆盖策略 ID（原 `strategyIdFromExe` 预填实现随本设计删除）；入口为 `.py`（大小写不敏感）才显示「Python 解释器」，原生策略不渲染该字段且切换后值清空/忽略，留空表示自动解析；行情源为已注册 `dzmd_*` 下拉（显示运行中 / 未运行；已登记但未运行可选并提示「已登记但未运行，启动策略后将等待其就绪」；编辑时当前未注册的旧值仍以带警告的选项显示，不得静默丢失；不提供自由文本输入；登记 / 修改仍由后端校验 `md_source_not_registered`，仅手改配置允许暂时不存在的源并进入等待态）；重启策略使用标准控件：复选框「崩溃后自动重启」（默认关）+ 数字「最大重启次数」（开启时 ≥1，默认 3；按契约 `enabled=true && max_attempts=0` 等价于不重启）+ 数字「退避基数（秒）」（默认 5，第 N 次等待 N × 基数秒，最少 1 秒）；关闭时数字框禁用但保留值；提交始终显式携带完整 `{enabled, max_attempts, backoff_sec}`；`args` / `env` 保持 JSON 文本域。**添加策略成功判据**仍是匹配当前 `request_id` 的 WS `strategy_register_result{ok:true}`（HTTP 202 仅是受理）：成功到达后立即关闭「添加策略」弹窗并重置注册状态与表单（下次打开为空表单），同时刷新策略列表（由随后 `process_config` / `process_status` 推送完成），不展示弹窗内成功文案、不弹成功 toast；HTTP 202 等待态与失败（HTTP 4xx / 503 / 超时、WS `ok:false`）保持弹窗打开并显示错误、允许重试；不匹配 / 迟到的 `request_id` 不改变当前弹窗；提交中禁止关闭的守卫保留。
   - **配置编辑**：仅按后端可编辑条件（`enabled=false && state=Stopped` 或 `state=Crashed && !restart_pending`）开放编辑，运行中 / 挂起重启时禁编辑并说明原因；保存带 `etag`；按 `code` 分类展示 409（`strategy_running` / `restart_pending` / `etag_mismatch`），`etag_mismatch` 提示重新加载；语法错误展示 `line` / `column` / 原因；支持 JSON / TOML / INI / YAML / TXT，XML 拒绝；只展示已登记入口（`config_path` / `readme_path` / `logs_dir`），未登记不显示对应入口。
   - **简介与日志**：简介以 Markdown 安全渲染（`html:false`、禁止裸 `v-html`）；日志只来自登记 `logs_dir` 的 `*.log`，列表 + 内容 + 手动刷新，不做实时 tail，截断时提示。
-  - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 且 `enabled=true` 可用（`state != Running` 或 `enabled=false` 时禁用并显示可见原因）；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（最新在前），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按方向与内容前端去重（历史行有 `id`，实时消息无 `id`）；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。
+  - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 且 `enabled=true` 可用（`state != Running` 或 `enabled=false` 时禁用并显示可见原因）；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（服务端按 `id` 倒序返回、最新在前，§2.14），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按方向与内容前端去重（历史行有 `id`，实时消息无 `id`）；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。**展示顺序与滚动**：日志统一按时间正序展示（最旧在上、最新在下）；历史页（服务端倒序返回）前端反转为正序，实时输出（含 `direction="in"` 回显）按到达顺序追加到底部；边界重复按方向与内容去重不变。维护「是否在底部」判定（距底 ≤ 24px）：在底部时新输出 / 输入回显到达自动滚到底；用户上翻后不抢滚动并显示「回到底部」入口（有新输出时可提示），点击后滚到底并恢复跟随；打开 / 切换策略与自己发送输入时强制回到底部。「加载更多」按钮移到日志顶部、加载更早一页插到顶部并保持当前视口锚点（已读内容不跳动），末页隐藏按钮、失败保留已有数据。**可调尺寸**：共享非模态浮窗组件新增 opt-in `resizable` 能力（同一份实现），仅策略控制台开启；默认 560×600（桌面高度真正生效并由 `min(600, 视口高 - 48)` 夹紧），最小 360×320，最大为视口 − 48；桌面 / 平板可拖右边缘、下边缘或右下角同时改宽高，拖动 / 缩放后位置按既有夹紧规则重新夹在视口内；标题栏固定，日志区自适应填满剩余高度并内部滚动（去掉 60vh 上限），输入区固定底部；手机底部面板保持现有停靠 / 展开行为、不可调尺寸；尺寸按窗口标识 + 视口档位（沿用浮窗位置记忆 scope 与档位规则）存 `localStorage`、不跨设备同步；下单板保持 `resizable=false` 不可调。
   - **仪表盘**：策略面板只用真实数据、只展示 `enabled=true` 的策略、崩溃显示原因；只读不启停；双击或 Enter 打开控制台（非管理员提示无权限）；移除演示数据 / 演示横幅 / 演示标签与 `strategyNames` 绑定；策略标题显示策略 ID。**持仓表策略列**：「策略净仓」「持仓差值」取自 WS `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条；不改 `/api/td/positions` 行 schema）：行集合 = 实际持仓分组行与 `system_alerts.positions` 的并集（仅策略逻辑非零时生成合成行）；`positions_ready=false` / `status="unknown"` / 未评估显示 `—`，不以 0 或「匹配」冒充。**禁选**：除「消息」面板外，仪表盘所有面板（持仓 / 资金 / 委托 / 行情 / 策略，含非表格行）禁用文本选择；消息面板保留可复制；表单控件不受影响。**行操作列与触屏**：持仓 / 委托表的 `操作` 列在精细指针桌面隐藏（双击 / Enter 打开：持仓=下单板预填，委托=撤单对话框），在触摸主指针（`pointer: coarse`：手机 / 平板）显示显式行内操作按钮（仅 admin），**不以长按作为唯一入口**；**资金表不再提供行内 `操作` 列与逐行刷新按钮**，刷新入口在资金面板标题行「刷新全部在线账户」（契约 webui-ws §5 第 15 条）。
   - **保留配置设置**（登录用户可读、仅 admin 可改）：读 `GET /api/strategy-console/config`，保存以 WS `strategy_console_config` 清除 pending / 为生效信号；非法值被主进程拒绝时展示失败原因（`NOTIFY_UI` / 错误）并保持旧值。
   - **异常处理**：503 表示请求未到主进程（可直接重试）；409 按 `code` 分类；策略库降级 `available:false` 展示统一降级提示、不得用空数组冒充无历史、不重建库。
 - 为保护 dzweb 单 IO 线程：桌面拖拽滚动条**松手才发**行查询（拖拽期间不打请求）；窄屏顺序加载只在触底 / 点击「加载更多」时单次触发下一页请求，不因连续滚动重复发请求；过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。
+
+<!-- pending-symbol: refresh_token (#1181) -->
+<!-- pending-symbol: refresh_expires_in (#1181) -->
+<!-- pending-symbol: refresh_ttl_sec (#1181) -->
+<!-- pending-symbol: refresh_tokens (#1181) -->
+<!-- pending-symbol: invalid_refresh_token (#1181) -->
+<!-- pending-symbol: token_hash (#1181) -->
+<!-- pending-symbol: revoked_at (#1181) -->
+<!-- pending-symbol: replaced_by (#1181) -->

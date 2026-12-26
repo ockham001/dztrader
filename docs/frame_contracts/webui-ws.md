@@ -13,8 +13,8 @@
 ## 1. 连接与鉴权
 
 - 端点：`/ws?token=<jwt>`（也接受 `Authorization: Bearer <jwt>` 头）。
-- 鉴权失败：服务端回 `{"type":"error","payload":{"message":"auth failed"}}` 并关闭连接。
-- **凭证有效性随口令变化失效**（契约 rest §1「会话吊销」）：除验签 + `exp` 外，JWT 的 `ver` claim 必须等于该用户当前的 `token_version`；不等（改密 / 管理员重置 / 被禁用）或该用户 `must_change_password=1` 时一律按鉴权失败处理（回 `auth failed` 并断开）。已建立的连接不逐帧复核，由服务端在吊销时主动 `shutdown`（契约 rest §2.2 的重置/禁用路径）。
+- 鉴权失败：服务端回 `{"type":"error","payload":{"message":"auth failed"}}` 并关闭连接。**`auth failed` 是认证失效**：客户端应先尝试静默刷新一次（`POST /api/auth/refresh`）再重连，只有刷新失败（刷新令牌过期/吊销/被拒）才清会话并跳登录（契约 rest §1/§4，ADR 0094）；普通连接关闭（网络断开、服务端重启、浏览器休眠/页面隐藏导致的断开）不是认证失效，**永不清会话**。
+- **凭证有效性随口令变化失效**（契约 rest §1「会话吊销」）：除验签 + `exp` 外，JWT 的 `ver` claim 必须等于该用户当前的 `token_version`；不等（改密 / 管理员重置 / 被禁用）或该用户 `must_change_password=1` 时一律按鉴权失败处理（回 `auth failed` 并断开）。角色降权（至少 admin→非 admin）与登出（持有效刷新令牌）也自增 `token_version` 并使该用户既有刷新令牌失效。已建立的连接不逐帧复核，由服务端在吊销时主动 `shutdown`（契约 rest §2.2 的重置/禁用路径）。
 - 建连成功：服务端立即推送**全量镜像快照** `snapshot`（连接/重连的初始基线），随后定向推送一次交易数据补发 td_recent（§2.5），之后以增量消息更新。
 - 心跳：客户端每 30s 发 `{"type":"ping"}`，服务端回 `{"type":"pong"}`（无载荷）。服务端不因心跳缺失而踢连接。
 - 多客户端：同用户可多连接；领域消息对所有已连接客户端广播；`snapshot`/td_recent/`default_password_warning`/`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`strategy_output`/`strategy_output_unsubscribed`/`strategy_register_result`/`pong` 不广播（按连接定向发送；`strategy_register_result` 发给发起 `POST /api/strategies` 的用户的全部已连接 WS 连接；策略控制台订阅的两个 ack 属 `*_ack`）；`strategy_output` 只发给订阅了该策略的连接，非订阅连接零输出（不使用广播）；`strategy_console_config` 与 `data_changed` 对所有客户端广播。
@@ -324,8 +324,8 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 24. **策略控制台与策略管理（WS 协议侧）**（#1004；《帧契约：rest》§2.14、§4；《帧契约：process》；《帧契约：strategy》）。本节只写 WS 协议相关的行为义务，UI 视觉/权限/编辑条件见《帧契约：rest》§4：
     - **订阅生命周期**：打开控制台 = `subscribe_strategy_output{strategy_id}`；打开另一策略 = 退订旧目标并订阅新目标（单实例切换）；关闭/销毁控制台 = `unsubscribe_strategy_output`；重连后若控制台仍打开，须重新订阅并重拉历史（§6）；收到 `*_ack` 只表示订阅已受理，不代表已有数据。
     - **非管理员订阅被拒**：订阅被拒（`error`）时不建立订阅、不渲染实时输出。
-    - **输出归属、合并与退订**：`strategy_output` 只针对当前订阅策略；历史基线走 REST 游标分页（《帧契约：rest》§2.14），实时增量经 WS 合并，边界重复按方向与内容去重（`strategy_output` 无 `id`，`id` 仅历史行字段）；`strategy_output_unsubscribed` 表示订阅已被服务端撤销（发送失败/策略被移除），前端须清除订阅态并按 `reason` 提示；关闭控制台后不再接收该策略输出。
-    - **注册结果关联**：`strategy_register_result` 按 `request_id` 与我方 `POST /api/strategies` 的 202 响应关联：`ok=true` 清除 pending（界面刷新由随后 `process_config`/`process_status` 推送完成）；`ok=false` 立即清除 pending 并按 `code`/`error` 展示失败原因（不展示机器码原文）；`request_id` 不匹配或未知的结果忽略。
+    - **输出归属、合并与退订**：`strategy_output` 只针对当前订阅策略；历史基线走 REST 游标分页（《帧契约：rest》§2.14），实时增量经 WS 合并，边界重复按方向与内容去重（`strategy_output` 无 `id`，`id` 仅历史行字段）；前端展示按时间正序（最旧在上、最新在下）排列，实时 `strategy_output`（含 `direction="in"` 输入回显）按到达顺序追加到底部，服务端历史接口仍最新在前分页返回；贴底跟随、加载更多置顶锚定与窗口可调尺寸见《帧契约：rest》§4 策略控制台 / `DESIGN.md` 浮窗段；`strategy_output_unsubscribed` 表示订阅已被服务端撤销（发送失败/策略被移除），前端须清除订阅态并按 `reason` 提示；关闭控制台后不再接收该策略输出。
+    - **注册结果关联**：`strategy_register_result` 按 `request_id` 与我方 `POST /api/strategies` 的 202 响应关联：`ok=true` 清除 pending，**「添加策略」弹窗立即关闭并重置表单与注册态**（展示口径见《帧契约：rest》§4「添加 / 编辑策略表单」），界面刷新由随后 `process_config`/`process_status` 推送完成，**不弹成功 toast**；`ok=false` 立即清除 pending 并按 `code`/`error` 展示失败原因（不展示机器码原文），保持弹窗打开并允许重试；`request_id` 不匹配或未知的结果忽略、不改变当前弹窗；HTTP 202 等待态与失败（HTTP 4xx/503/超时）保持弹窗打开的既有口径与《帧契约：rest》§4 一致。
     - **保留配置与状态推导**：`strategy_console_config` 是设置保存 pending 的清除信号与镜像全量覆盖来源（后到覆盖先到）；`process_status.restart_pending` 与 `process_config` 策略字段是前端状态推导的权威输入（展示态映射表见《帧契约：rest》§4）。
     - **快照/重连**：`snapshot` 含 `strategy_console_config` 与含策略条目的 `process_config`/`process_status`；重连成功按 §6 恢复控制台订阅与历史。
 
@@ -338,8 +338,11 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 
 ## 6. 重连语义
 
-- 客户端退避重连：3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。重连参数为实现细节，非协议。
-- 重连成功（`onopen`）后：服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
+- 客户端退避重连：指数退避并加随机抖动，3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。每次建连读取最新访问令牌。重连参数为实现细节，非协议。
+- 认证失效与普通关闭：`error` 消息 `auth failed` 视为认证失效，先尝试静默刷新一次（`POST /api/auth/refresh`）再重连；只有刷新失败（刷新令牌过期/吊销/被拒）才清会话并跳登录（契约 rest §1/§4，ADR 0094）。网络断开、服务端重启、浏览器休眠/页面隐藏导致的普通连接关闭**永不清会话**，按上条退避重连。
+- 恢复探活：注册 `visibilitychange`（转为 visible）、`focus`、`online` 监听——WS 未处于 OPEN 或距上次 pong 已超时，立即关闭旧连接并重置退避重连；WS 为 OPEN 但心跳陈旧则立即发一次 ping。监听器生命周期跟随 WS 客户端实例，不重复注册。
+- 重连成功（`onopen`）后：重置退避，并按最新访问令牌刷新当前用户（遇 401 走共享刷新重试，契约 rest §1）；服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
+- 连接状态提示沿用现有 AppShell/Topbar 行为；重连/静默刷新期间不强制跳登录页。服务端不因客户端心跳缺失踢线不变（§1）。
 - 重连成功收到 `snapshot` 后：若策略控制台仍打开，须重拉最新历史页并重新发送 `subscribe_strategy_output`（旧连接的策略输出订阅不延续）；`strategy_console_config` 由快照全量补齐。
 - `system_alerts` 由 `snapshot` 的 `dztraderd.system_alerts` 全量恢复最近一份已发布载荷；该域没有 `td_recent` 式补发环，也不新增 REST 基线。
 - 镜像不被前端本地缓存：断连期间错过的增量消息由重连后的 `snapshot` 全量补齐。交易记录不在镜像中：断连期间错过的交易事件由 td_recent 补发 + REST 基线重拉收敛（补发有界，基线是权威）。
