@@ -389,19 +389,19 @@ TEST_F(TdQueryChannelTest, RuntimeFundRefreshEnforcesMinSendInterval) {
 }
 
 TEST_F(TdQueryChannelTest, LoginChainDefersSettlementQueryUntilPacerGapAllows) {
-    // 资金响应延迟 100ms：其 is_last 在 t=5600 到达，距资金查询发送（t=5500）仅 100ms，
-    // 结算单查询被 pacer defer 到最早合法时刻 t=6600。
+    // 资金响应延迟 100ms：其 is_last 在 t=6700 到达，距资金查询发送（t=6600）仅 100ms，
+    // 结算单查询被 pacer defer 到最早合法时刻 t=7700。
     backend().push_step(FakeRequestKind::kQryTradingAccount,
                         FakeStep::happy().with_delay(milliseconds(100)));
     begin_login_from_connected();
     ASSERT_TRUE(
         pump_until([this] { return backend().trading_account_query_requests.size() == 1; }));
-    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 5500);
+    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 6600);
     ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
     EXPECT_TRUE(backend().settlement_info_query_requests.empty());
 
-    // 资金响应在 t=5600 收口 -> 结算单查询发送点被 defer。
+    // 资金响应在 t=6700 收口 -> 结算单查询发送点被 defer。
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
     EXPECT_EQ(session_->state_machine().status().progress_current, 9);
@@ -493,15 +493,23 @@ TEST_F(TdQueryChannelTest, HappyPathPaginationSendsNextQueryOnlyOnIsLast) {
         << "a non-last position chunk must not trigger the account query";
     EXPECT_EQ(backend().pending_callback_count(), 1u);
 
-    // 持仓末片：收口并发起资金查询。
-    ASSERT_TRUE(pump_one());  // position row 2 (is_last) @5500 -> account @5500
+    // 持仓末片：收口并发起持仓明细查询。
+    ASSERT_TRUE(pump_one());  // position row 2 (is_last) @5500 -> detail @5500
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u);
+    ASSERT_EQ(backend().position_detail_query_requests[0].clock_ms, 5500);
+    EXPECT_TRUE(backend().trading_account_query_requests.empty())
+        << "the account query must wait for the position detail stage";
+    EXPECT_EQ(backend().pending_callback_count(), 1u);
+
+    // 明细末片（空明细 = 回退聚合批次）：收口并发起资金查询。
+    ASSERT_TRUE(pump_one());  // detail response @6600 -> account @6600
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
-    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 5500);
+    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 6600);
     EXPECT_TRUE(backend().settlement_info_query_requests.empty());
     EXPECT_EQ(backend().pending_callback_count(), 2u);
 
     // 资金第 1 行（非末片）：写一行但不推进结算单查询。
-    ASSERT_TRUE(pump_one());  // account row 1 @6600
+    ASSERT_TRUE(pump_one());  // account row 1 @7700
     EXPECT_EQ(session_->state(), TdState::LoadingInstruments);
     EXPECT_EQ(backend().trading_account_query_requests.size(), 1u);
     EXPECT_TRUE(backend().settlement_info_query_requests.empty())
@@ -509,21 +517,21 @@ TEST_F(TdQueryChannelTest, HappyPathPaginationSendsNextQueryOnlyOnIsLast) {
     EXPECT_EQ(backend().pending_callback_count(), 1u);
 
     // 资金末片：收口 -> 进入结算单查询段（9/10）。
-    ASSERT_TRUE(pump_one());  // account row 2 (is_last) @6600 -> settlement @6600
+    ASSERT_TRUE(pump_one());  // account row 2 (is_last) @7700 -> settlement @7700
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
     EXPECT_EQ(session_->state_machine().status().progress_current, 9);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
-    ASSERT_EQ(backend().settlement_info_query_requests[0].clock_ms, 6600);
+    ASSERT_EQ(backend().settlement_info_query_requests[0].clock_ms, 7700);
     EXPECT_EQ(backend().pending_callback_count(), 2u);
 
     // 结算单第 1 片（SequenceNo=2，非末片）：不归档、不收尾。
-    ASSERT_TRUE(pump_one());  // settlement fragment seq=2 @7700
+    ASSERT_TRUE(pump_one());  // settlement fragment seq=2 @8800
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
     EXPECT_EQ(notifications_.size(), 2u);
     EXPECT_EQ(backend().pending_callback_count(), 1u);
 
     // 结算单末片（SequenceNo=1，is_last）：按 SequenceNo 排序拼接并收尾到 Ready。
-    ASSERT_TRUE(pump_one());  // settlement fragment seq=1 (is_last) @7700
+    ASSERT_TRUE(pump_one());  // settlement fragment seq=1 (is_last) @8800
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
@@ -805,9 +813,10 @@ TEST_F(TdQueryChannelTest, TradingAccountQueryFlowControlDegradesThroughWatchdog
     session_->set_trading_account_query_timeout_for_test(seconds(0));
     begin_loading_instruments();
     ASSERT_TRUE(pump_one());  // instrument response @1100 -> position sent @1100
-    ASSERT_TRUE(pump_one());  // position response @2200 -> account send rejected (-3)
+    ASSERT_TRUE(pump_one());  // position response @2200 -> detail query @2200
+    ASSERT_TRUE(pump_one());  // detail response @3300 -> account send rejected (-3)
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
-    EXPECT_EQ(backend().trading_account_query_requests[0].clock_ms, 2200);
+    EXPECT_EQ(backend().trading_account_query_requests[0].clock_ms, 3300);
     EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
         << "flow control must not move the login chain";
     EXPECT_TRUE(notifications_.empty());
@@ -819,7 +828,7 @@ TEST_F(TdQueryChannelTest, TradingAccountQueryFlowControlDegradesThroughWatchdog
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement)
         << "the account watchdog must degrade into the settlement query segment";
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
-    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 2200);
+    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 3300);
     EXPECT_EQ(backend().pending_callback_count(), 1u);
     EXPECT_TRUE(notifications_.empty());
 
@@ -989,16 +998,17 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesTradingAccountToDegradeAndReady) {
     begin_loading_instruments();
     ASSERT_TRUE(
         pump_until([this] { return backend().trading_account_query_requests.size() == 1; }));
+    EXPECT_EQ(backend().trading_account_query_requests[0].clock_ms, 3300);
     ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
     EXPECT_TRUE(notifications_.empty());
 
-    ASSERT_TRUE(pump_one());  // rsp_error @3300 -> degrade to settlement query @3300
+    ASSERT_TRUE(pump_one());  // rsp_error @4400 -> degrade to settlement query @4400
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement)
         << "the account error must degrade into the settlement query segment";
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
-    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 3300);
+    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 4400);
     EXPECT_EQ(backend().pending_callback_count(), 1u);
     EXPECT_TRUE(notifications_.empty());
 
@@ -1242,22 +1252,23 @@ TEST_F(TdQueryChannelTest, TradingAccountQueryWatchdogTimeoutDegradesToSettlemen
     backend().push_step(FakeRequestKind::kQryTradingAccount, FakeStep::timeout());
     begin_loading_instruments();
     ASSERT_TRUE(pump_one());  // instrument response @1100 -> position sent @1100
-    ASSERT_TRUE(pump_one());  // position response @2200 -> account query @2200 (no response)
+    ASSERT_TRUE(pump_one());  // position response @2200 -> detail query @2200
+    ASSERT_TRUE(pump_one());  // detail response @3300 -> account query @3300 (no response)
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
-    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 2200);
+    ASSERT_EQ(backend().trading_account_query_requests[0].clock_ms, 3300);
     EXPECT_EQ(session_->state(), TdState::LoadingInstruments);
     EXPECT_EQ(backend().pending_callback_count(), 0u);
     EXPECT_TRUE(notifications_.empty());
     ASSERT_FALSE(timer_queue_.empty()) << "the 0s account watchdog must be armed";
 
-    // 账户查询已成功发出（pacer 记了发送时刻 2200）；推进虚拟时钟越过最小间隔，
+    // 账户查询已成功发出（pacer 记了发送时刻 3300）；推进虚拟时钟越过最小间隔，
     // 看门狗降级发起的结算单查询才不会被 pacer 再 defer。
     advance_clock(1100);
     timer_queue_.tick();
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement)
         << "the account timeout must degrade into the settlement query segment";
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
-    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 3300);
+    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 4400);
     EXPECT_EQ(backend().pending_callback_count(), 1u);
     EXPECT_TRUE(notifications_.empty());
 
@@ -1294,7 +1305,7 @@ TEST_F(TdQueryChannelTest, ReadyFirstQuerySendsTransferSerialOnceAndEmptyResultS
         << "broker_id_ is only assigned by open(); TestHarness never opens";
     EXPECT_STREQ(req.field.BankID, "") << "no bank filter";
     EXPECT_STREQ(req.field.CurrencyID, "") << "no currency filter";
-    EXPECT_EQ(req.clock_ms, 7700);
+    EXPECT_EQ(req.clock_ms, 8800);
     ASSERT_EQ(backend().pending_callback_count(), 1u)
         << "empty seed yields one null+is_last callback";
 
@@ -1376,7 +1387,7 @@ TEST_F(TdQueryChannelTest, TransferSerialFragmentsUpsertRowsAndRequeryUpdatesSta
     ASSERT_FALSE(timer_queue_.empty());
     timer_queue_.tick();
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u);
-    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 8800);
+    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 9900);
     ASSERT_EQ(backend().pending_callback_count(), 2u);
     ASSERT_TRUE(pump_one());
     ASSERT_TRUE(pump_one());
@@ -1418,7 +1429,7 @@ TEST_F(TdQueryChannelTest, TransferEventsCoalesceDirtyAndDuplicateOrLateEventsDo
     ASSERT_FALSE(timer_queue_.empty());
     timer_queue_.tick();
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u);
-    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 8800);
+    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 9900);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
 
     // 在途期间再来一个已接受事件：只置脏不并发发送；响应收口后补一笔。
@@ -1564,7 +1575,7 @@ TEST_F(TdQueryChannelTest, TransferSerialQueryTimeoutEntersBackoffAndRetries) {
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
         << "timeout must not stop the transfer serial query channel";
     const auto& requests = backend().transfer_serial_query_requests;
-    EXPECT_EQ(requests[1].clock_ms, 8800);
+    EXPECT_EQ(requests[1].clock_ms, 9900);
     EXPECT_GE(requests[1].clock_ms - requests[0].clock_ms, 1100);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
     ASSERT_TRUE(pump_one());
@@ -1623,7 +1634,7 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesRuntimeTransferSerialToBackoff) {
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
         << "OnRspError must have released the in-flight transfer serial query";
     const auto& requests = backend().transfer_serial_query_requests;
-    EXPECT_EQ(requests[1].clock_ms, 9900);
+    EXPECT_EQ(requests[1].clock_ms, 11000);
     EXPECT_GE(requests[1].clock_ms - requests[0].clock_ms, 1100);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
     ASSERT_TRUE(pump_one());
@@ -1642,7 +1653,7 @@ TEST_F(TdQueryChannelTest, TransferSerialAndFundRefreshShareChannelInEnumOrder) 
     timer_queue_.tick();
     // 枚举序：TradingAccount(0) 先于 TransferSerial(1)，且同一时刻只发 1 笔。
     ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u);
-    EXPECT_EQ(backend().trading_account_query_requests.back().clock_ms, 7700);
+    EXPECT_EQ(backend().trading_account_query_requests.back().clock_ms, 8800);
     EXPECT_TRUE(backend().transfer_serial_query_requests.empty())
         << "an in-flight fund query must block the transfer serial send";
     ASSERT_EQ(backend().pending_callback_count(), 1u);
@@ -1652,7 +1663,7 @@ TEST_F(TdQueryChannelTest, TransferSerialAndFundRefreshShareChannelInEnumOrder) 
     ASSERT_FALSE(timer_queue_.empty());
     timer_queue_.tick();
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
-    EXPECT_EQ(backend().transfer_serial_query_requests[0].clock_ms, 8800);
+    EXPECT_EQ(backend().transfer_serial_query_requests[0].clock_ms, 9900);
     ASSERT_EQ(backend().pending_callback_count(), 1u);
     ASSERT_TRUE(pump_one());
     flush_persist();

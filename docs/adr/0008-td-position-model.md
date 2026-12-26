@@ -51,3 +51,7 @@ td 侧存在两套"持仓计算"的雏形：
 ## Amend（#1165，2026-12-25）：冻结与平仓今昨扣减顺序改为先昨后今
 
 **Decision 1 中「活动平仓挂单本地重算，今仓优先、溢出到昨」作废。** 2026-12-25 实盘只读取证后（见 [ADR 0049 Amend](0049-position-pure-incremental-no-periodic-query.md)），非 SHFE/INE 的平仓与冻结按交易所先开先平：昨仓先于今仓，昨仓耗尽后溢至今仓；SHFE/INE 按报单标志（普通 `Close`/`CloseYesterday` 只平昨，`CloseToday` 只平今）。本 ADR 其他决策不变。
+
+## Amend（2026-12-26）：为逐笔成本批次重新接入内部持仓明细查询
+
+**Decision 1 中「彻底删除 `ReqQryInvestorPositionDetail` 全链路」与「不接入明细查询」被 [ADR 0092 Amend](0092-position-open-price-and-position-price.md) 部分取代**：为消除聚合快照在昨仓部分平仓上的开仓均价近似偏差（快期 93197.5 / 93698.0 vs 聚合近似 93198.125 / 93698.5），登录基准链在聚合持仓查询成功后追加一笔内部 `ReqQryInvestorPositionDetail`（新事件 141；106 已 retired，不复用旧号）作为逐笔开仓成本批次来源。聚合查询仍是唯一登录前置与权威基准（失败仍按原决策重试/登录失败），明细为**非致命**增强：失败 / 超时 / 对账不一致回退聚合单批，不阻塞登录、不写 `last_error`。公开 `DzPositionDetail` 保持删除；本明细链不新增公开字段，`open_price` 引起的公开帧布局/ABI 变化属 ADR 0092 范围、本 Amend 不改变。明细只进 `PositionBook` 内部今/昨桶的 `PositionOpenLot` 队列。

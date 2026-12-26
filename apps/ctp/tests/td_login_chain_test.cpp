@@ -79,6 +79,7 @@ TEST_F(TdLoginChainTest, HappyPathDrivenByBackendPumpReachesReady) {
     ASSERT_EQ(backend().settlement_confirm_requests.size(), 1u);
     ASSERT_EQ(backend().instrument_query_requests.size(), 1u);
     ASSERT_EQ(backend().position_query_requests.size(), 1u);
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u);
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     // 查询通道最小发送间隔（虚拟时钟）: 相邻查询请求间隔 >= 1100ms。
@@ -994,9 +995,10 @@ TEST_F(TdLoginChainTest, FlowScriptDrivesFullHappyPathWithDefaultsForUnlistedSte
     EXPECT_EQ(backend().settlement_confirm_requests[0].clock_ms, 500);
     EXPECT_EQ(backend().instrument_query_requests[0].clock_ms, 1600);
     EXPECT_EQ(backend().position_query_requests[0].clock_ms, 2900);
-    EXPECT_EQ(backend().trading_account_query_requests[0].clock_ms, 4100);
-    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 5200);
-    EXPECT_EQ(harness_->clock().now_ms(), 6600)
+    EXPECT_EQ(backend().position_detail_query_requests[0].clock_ms, 4100);
+    EXPECT_EQ(backend().trading_account_query_requests[0].clock_ms, 5200);
+    EXPECT_EQ(backend().settlement_info_query_requests[0].clock_ms, 6300);
+    EXPECT_EQ(harness_->clock().now_ms(), 7700)
         << "virtual clock must land on the last scripted response due time";
 
     flush_persist();

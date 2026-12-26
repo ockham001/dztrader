@@ -562,10 +562,9 @@ TEST_F(SchemaCatalogTest, TradesColumnsAndKeys) {
 
 TEST_F(SchemaCatalogTest, PositionsColumnsAndKeys) {
     const std::vector<std::string> expected = {
-        "account_id", "date",   "instrument_id", "exchange_id",
-        "direction",  "volume", "frozen_volume", "today_volume",
-        "yd_volume",  "price",  "seq",           "gateway",
-        "ext"};
+        "account_id", "date",          "instrument_id", "exchange_id", "direction",
+        "volume",     "frozen_volume", "today_volume",  "yd_volume",   "price",
+        "open_price", "seq",           "gateway",       "ext"};
     EXPECT_EQ(table_columns(path_, "positions"), expected);
     const std::vector<std::string> signed_keys = unique_key_signatures(path_, "positions");
     ASSERT_EQ(signed_keys.size(), 1u);
@@ -633,7 +632,7 @@ TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
     // （`serial_key`/`gateway`/`ext`）
     EXPECT_EQ(strategy_visible_columns(orders_schema()).size(), 17u);
     EXPECT_EQ(strategy_visible_columns(trades_schema()).size(), 13u);
-    EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 11u);
+    EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 12u);
     EXPECT_EQ(strategy_visible_columns(trading_accounts_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(settlement_statements_schema()).size(), 4u);
     EXPECT_EQ(strategy_visible_columns(transfer_serials_schema()).size(), 6u);

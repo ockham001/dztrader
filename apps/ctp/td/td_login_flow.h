@@ -165,6 +165,8 @@ public:
     /// 持仓查询响应（登录收尾阶段一）：交给 PositionBook 收口（传入 OrderManager 的重放
     /// 过滤器只读视图），持仓阶段完成时发起资金查询。
     void on_rsp_qry_investor_position(const OnRspQryInvestorPositionField& f);
+    /// 持仓明细查询响应（ADR 0092 Amend）：与聚合快照对账后按逐笔批次建桶，完成时发起资金查询。
+    void on_rsp_qry_investor_position_detail(const OnRspQryInvestorPositionDetailField& f);
     /// 登录收尾资金查询 `is_last` 收口（组合根在写完资金行之后调用）。
     void on_login_account_query_last();
 

@@ -102,6 +102,20 @@ int QueryChannel::send_position_query() {
     return 0;
 }
 
+int QueryChannel::send_position_detail_query() {
+    // 登录基准持仓聚合查询成功后发起：逐笔开仓批次（空过滤 = 当前账户全部持仓明细）。
+    query_gen_ = generation_;
+    CThostFtdcQryInvestorPositionDetailField qry{};
+    position_detail_query_request_id_ = ++request_id_;
+    const int ret = api_->ReqQryInvestorPositionDetail(&qry, position_detail_query_request_id_);
+    if (ret != 0) {
+        // 与聚合查询同口径：在途号保留到下一次发起 / 通道复位，由调用方降级收口。
+        return ret;
+    }
+    pacer_.note_sent(query_now());
+    return 0;
+}
+
 int QueryChannel::send_login_trading_account_query() {
     // 终检发现 1: 发起时快照代际, 响应侧校验 (陈旧响应丢弃)
     query_gen_ = generation_;
@@ -148,6 +162,8 @@ void QueryChannel::finish_settlement_query() noexcept {
 }
 
 void QueryChannel::note_position_query_done() noexcept { pacer_.note_done(); }
+
+void QueryChannel::note_position_detail_query_done() noexcept { pacer_.note_done(); }
 
 bool QueryChannel::matches_runtime_request(QueryKind kind, int request_id) const noexcept {
     if (kind == QueryKind::TransferSerial) {
@@ -468,6 +484,8 @@ void QueryChannel::reset() {
     runtime_transfer_serial_request_id_ = 0;
     // #739: 结算单查询属于同一条查询通道, 复位时一并作废在途 id。
     settlement_query_request_id_ = 0;
+    // ADR 0092 Amend: 持仓明细查询同属登录链查询通道, 复位时作废在途 id。
+    position_detail_query_request_id_ = 0;
 }
 
 }  // namespace dztrader::ctp

@@ -13,16 +13,19 @@
 // 订单侧（#979 起为 OrderManager）经组合根传入的方法参数发起预冻结/释放并消费持仓变更；
 // 持仓重建所需的活动委托由调用方传入只读 `ReportFilter`（本组件不持有过滤器引用）。本组件持有组合根
 // 注入的依赖引用/指针（ADR 0089 决策 3），无 AccountSession 回指、无跨组件私有成员访问、
-// 无虚接口、无事件总线、无新增每事件 std::function。持仓帧写出与持久化经注入的 event_writer /
-// persist 完成。
+// 无虚接口、无事件总线；仅保留一个登录阶段一次性完成回调（持仓明细异步降级收口，不在每事件
+// 路径上）以驱动下一笔查询。持仓帧写出与持久化经注入的 event_writer / persist 完成。
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ThostFtdcTraderApi.h>
@@ -31,6 +34,7 @@
 #include <dztrader/shm/writer.h>
 #include <dztrader/struct.h>
 
+#include "td/td_account_session_pure.h"
 #include "td/td_ctp_mapping.h"
 #include "td/td_events.h"
 #include "td/td_login_finalize.h"
@@ -155,6 +159,13 @@ public:
     bool handle_query_response(const OnRspQryInvestorPositionField& f,
                                const ReportFilter& report_filter);
 
+    /// 持仓明细查询响应收口（ADR 0092 Amend）：`is_last` 无错且与聚合快照对账一致时按
+    /// 逐笔批次覆盖建桶；任一环节失败（错误分片 / 超时 / 行不合规 / 量或成本对账不一致 /
+    /// 明细缺失）则回退聚合批次（WARN 留证，不阻塞登录）。
+    /// @return true = 持仓阶段完成（已 `on_position_done`），调用方应发起资金查询；否则 false
+    bool handle_detail_response(const OnRspQryInvestorPositionDetailField& f,
+                                const ReportFilter& report_filter);
+
     /// 发起基准持仓查询链 (登录收尾阶段一, CTP 流控串行): 重置重试预算后开始首次尝试.
     void req_qry_investor_position();
 
@@ -167,7 +178,13 @@ public:
     /// 持仓基准是否就绪（首个成功查询应用后置位; 断线/重登清空）.
     bool baseline_ready() const noexcept { return position_baseline_ready_; }
     /// 当前持仓查询的 CTP request_id（0 = 无在途）.
-    int query_request_id() const noexcept { return query_channel_.position_request_id(); }
+    int query_request_id() const noexcept {
+        if (position_query_stage_ == PositionQueryStage::kDetail &&
+            query_channel_.position_detail_request_id() != 0) {
+            return query_channel_.position_detail_request_id();
+        }
+        return query_channel_.position_request_id();
+    }
     /// 测试夹具：同时置/清持仓查询成功与基准就绪标志（原 enter_ready_for_test 两行）.
     void set_ready_for_test(bool position_ok);
     /// 登录/重连/日切进入持仓查询前复位（原 on_rsp_qry_instrument is_last 的 position 复位）.
@@ -176,10 +193,37 @@ public:
     void on_disconnect();
     /// 前置断开：持仓相关全部复位并清空持仓表（原 on_front_disconnected 的复位块）.
     void on_front_disconnected();
-    /// 取消本组件持有的两个定时器（原 cancel_session_timers 的 position 两行）.
+    /// 取消本组件持有的三个定时器（重试 / 超时 / 持仓明细超时）.
     void cancel_query_timers();
+    /// 登录阶段完成回调（由 LoginFlow 构造期注入；异步降级收口后推动资金查询）。
+    void set_position_stage_done_callback(std::function<void()> cb) {
+        position_stage_done_cb_ = std::move(cb);
+    }
+    /// 测试夹具：缩短持仓明细查询看门狗时长（生产由 TimerQueue 按 10s 触发）。
+    void set_position_detail_query_timeout_for_test(std::chrono::seconds timeout) {
+        position_detail_timeout_ = timeout;
+    }
 
 private:
+    /// 登录基准查询阶段：kAggregate 等聚合响应，kDetail 等明细响应（或明细降级收口）。
+    enum class PositionQueryStage : uint8_t {
+        kIdle = 0,
+        kAggregate = 1,
+        kDetail = 2,
+    };
+    /// 一条持仓明细行的内部映射（仅保留成本批次需要的字段 + 对账证据）。
+    struct PositionDetailRow {
+        std::string instrument_id;
+        int8_t direction = 0;
+        int32_t open_date = 0;  // DzDate；解析失败时为 DZ_DATE_NA
+        std::string trade_id;
+        char hedge_flag = '\0';
+        char trade_type = '\0';
+        int64_t volume = 0;
+        double open_price = 0.0;
+        size_t arrival_order = 0;
+    };
+
     /// 持仓查询累加器 (同一 (instrument, direction) 多行合并; 仅主线程).
     struct PositionQueryKey {
         std::string instrument_id;
@@ -194,14 +238,24 @@ private:
             return h;
         }
     };
+    /// 单个成本桶（今仓或昨仓）的聚合金额. 金额换算成均价需除以 `volume × volume_multiple`.
+    struct PositionQueryBucket {
+        int64_t volume = 0;
+        double position_cost = 0.0;  // Σ PositionCost（持仓成本，逐日盯市）
+        double open_cost = 0.0;      // Σ OpenCost（开仓成本，实际开仓价）
+    };
     struct PositionQueryAgg {
         std::string exchange_id;  // 查询行自带 (holding 交易所回退来源)
         int64_t volume = 0;
         int64_t yd = 0;
-        double cost = 0.0;
-        double volume_multiple = 0.0;  // 合约乘数 (均价换算: cost / (volume * multiple))
-        int64_t ctp_frozen = 0;        // LongFrozen+ShortFrozen, 仅冻结对账 WARN
+        PositionQueryBucket today;      // 今仓桶
+        PositionQueryBucket yd_bucket;  // 昨仓桶
+        double volume_multiple = 0.0;   // 合约乘数 (均价换算: cost / (volume * multiple))
+        int64_t ctp_frozen = 0;         // LongFrozen+ShortFrozen, 仅冻结对账 WARN
     };
+    /// 成本桶金额 → 两套均价（唯一换算；量或乘数非正时留 0）。
+    static PositionPricePair bucket_price_pair(const PositionQueryBucket& bucket,
+                                               double volume_multiple) noexcept;
 
     /// 用 PositionHolding 单方向状态填充 DzPositionInfo (account/trading_day/seq).
     void fill_position_info(DzPositionInfo& pos, const PositionHolding& h, DzDirection dir);
@@ -218,6 +272,26 @@ private:
 
     /// 发起一次基准持仓查询尝试 (首次或重试; 由 req_qry_investor_position 与重试定时器调用).
     void req_qry_investor_position_once();
+
+    /// 开始逐笔明细查询（聚合快照成功后）：pacer 忙则延后；发送失败直接回退聚合。
+    /// @return true = 发送失败已同步降级完成（持仓阶段已完成）；false = 明细查询在途/已延后
+    bool begin_position_detail_query(const ReportFilter& report_filter);
+    /// 发起一次持仓明细查询发送（首次或 pacer 延后到点）；异步失败走降级 + 完成回调。
+    void req_qry_position_detail_once();
+    /// 取消持仓明细查询超时定时器。
+    void cancel_position_detail_timeout_timer();
+    /// 复位持仓明细查询的累加行 / 批次 / 粘滞标记 / 看门狗（不改变 position_query_stage_）。
+    void reset_position_detail_state();
+    /// 明细不可用时的统一降级收口：WARN + 聚合快照应用 + 基线就绪 + 收尾推进。
+    /// 不调用完成回调（异步调用方负责调用；同步响应路径由返回值通知 LoginFlow）。
+    void finish_position_query_fallback(const ReportFilter& report_filter,
+                                        std::string_view log_reason);
+    /// 明细查询超时收口（TimerQueue 到点触发）。
+    void on_position_detail_timeout();
+    /// 明细响应行与聚合快照对账，产出 (instrument, direction) → 逐笔批次；对账失败的
+    /// key 不入表（由应用侧回退聚合批次）。
+    std::unordered_map<PositionQueryKey, PositionSideLots, PositionQueryKeyHash>
+    reconcile_position_detail();
 
     /// 一次基准持仓查询尝试失败: 预算内退避重试 (kPositionQueryMaxRetries /
     /// kPositionQueryRetryInterval), 预算用尽则判本次登录失败 —— 停在
@@ -284,6 +358,29 @@ private:
     uint64_t position_query_token_ = 0;
     /// 本轮持仓查询明细组 (is_last 时由累加器物化, 供 PositionRebuild 重灌, spec §3.2).
     std::vector<DzPositionInfo> position_query_group_;
+    /// 登录基准查询阶段（聚合 / 明细 / 空闲）。
+    PositionQueryStage position_query_stage_ = PositionQueryStage::kIdle;
+    /// 本轮聚合快照已 is_last 封口（迟到/重复聚合分片不得改写）。
+    bool position_aggregate_sealed_ = false;
+    /// 本轮持仓明细累加行（is_last 收口对账）。
+    std::vector<PositionDetailRow> position_detail_rows_;
+    /// 对账成功后的逐笔批次（仅 is_last 应用前有值）。
+    std::unordered_map<PositionQueryKey, PositionSideLots, PositionQueryKeyHash>
+        position_detail_lots_;
+    /// 明细阶段借用的重放过滤器（登录阶段内有效，收口后置空）。
+    const ReportFilter* position_detail_report_filter_ = nullptr;
+    /// 本轮明细查询出现过错误分片（粘滞）。
+    bool position_detail_error_sticky_ = false;
+    /// 本轮明细查询出现过不可用行（未知方向 / 非法日期 / 非正开仓价 / 重复键等）。
+    bool position_detail_unusable_ = false;
+    /// 明细查询超时 token（每次发送递增，迟到超时作废）。
+    uint64_t position_detail_token_ = 0;
+    /// 持仓明细查询超时定时器 id。
+    dztrader::core::TimerQueue::TimerId position_detail_timeout_timer_id_ = 0;
+    /// 持仓明细查询看门狗时长（测试可缩时；默认 10s）。
+    std::chrono::seconds position_detail_timeout_{kPositionDetailQueryTimeout};
+    /// 登录阶段完成回调（异步降级收口时推动资金查询）。
+    std::function<void()> position_stage_done_cb_;
     /// 本轮是否已 enqueue PositionRebuild (幂等防御: 迟到的重复 is_last 不得用已消费的
     /// 空组再次重灌清空 DB).
     bool position_rebuild_consumed_ = false;

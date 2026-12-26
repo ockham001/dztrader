@@ -524,6 +524,10 @@ void TdApi::process_event(Event& event) {
             dispatch<OnRspQryInvestorPositionField>(event,
                                                     &AccountSession::on_rsp_qry_investor_position);
             return;
+        case EventType::OnRspQryInvestorPositionDetail:
+            dispatch<OnRspQryInvestorPositionDetailField>(
+                event, &AccountSession::on_rsp_qry_investor_position_detail);
+            return;
         case EventType::OnRspErrorTd:
             dispatch<OnRspErrorTdField>(event, &AccountSession::on_rsp_error);
             return;

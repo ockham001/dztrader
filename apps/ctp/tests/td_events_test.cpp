@@ -103,6 +103,8 @@ TEST(TdEventsTest, EventTypeValues) {
     EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByFutureManual), 138);
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealBankToFutureByFutureManual), 139);
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealFutureToBankByFutureManual), 140);
+    // ADR 0092 Amend 持仓明细查询响应：141 追加（106 已 retired，不复用旧号）。
+    EXPECT_EQ(static_cast<int>(EventType::OnRspQryInvestorPositionDetail), 141);
 }
 
 TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
@@ -278,6 +280,8 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
     expect_freed_exactly_once<OnRspQryInstrumentField>(EventType::OnRspQryInstrument);
     expect_freed_exactly_once<OnRspQryTradingAccountField>(EventType::OnRspQryTradingAccount);
     expect_freed_exactly_once<OnRspQryInvestorPositionField>(EventType::OnRspQryInvestorPosition);
+    expect_freed_exactly_once<OnRspQryInvestorPositionDetailField>(
+        EventType::OnRspQryInvestorPositionDetail);
     expect_freed_exactly_once<OnRspQryOrderField>(EventType::OnRspQryOrder);
     // #933 新事件类型：delete_data 必须恰好释放一次。
     expect_freed_exactly_once<OnRspQryTransferSerialField>(EventType::OnRspQryTransferSerial);

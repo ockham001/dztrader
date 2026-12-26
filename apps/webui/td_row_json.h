@@ -71,7 +71,8 @@ struct TdPositionRecord {
     int frozen_volume = 0;
     int today_volume = 0;
     int yd_volume = 0;
-    double price = 0.0;  ///< 持仓均价（double 全精度）
+    double price = 0.0;       ///< 持仓均价（double 全精度）
+    double open_price = 0.0;  ///< 开仓均价（double 全精度）
     uint64_t seq = 0;
 };
 
@@ -116,6 +117,12 @@ nlohmann::json td_trade_row_json(const TdTradeRecord& row, int price_decimals);
 /// 持仓行 JSON（契约 rest §2.9.4）：枚举为 PascalCase 字符串，无 `sort_key`。
 /// REST `items` 与 WS `td_position_info` 的 payload 是同一份 schema（契约 webui-ws §2.5）。
 nlohmann::json td_position_row_json(const TdPositionRecord& row, int price_decimals);
+
+/// 持仓行显示精度兜底取价（契约 rest §2.9.6）：`price`（持仓均价）非 0 时用它，
+/// 否则回退 `open_price`（开仓均价）；两者都不可用时为 0（由精度函数再兜底）。
+inline double td_position_price_hint(const TdPositionRecord& row) noexcept {
+    return row.price != 0.0 ? row.price : row.open_price;
+}
 
 /// 资金行 JSON（契约 rest §2.9.4）：`has_data:true` 的数据行（REST `items` 与 WS
 /// `td_trading_account` 的 payload 是同一份 schema，契约 webui-ws §2.5）。

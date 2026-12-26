@@ -90,6 +90,7 @@ function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
     today_volume: 2,
     yd_volume: 3,
     price: 3512.5,
+    open_price: 3510.0,
     price_decimals: 1,
     seq: 7,
     ...overrides,
@@ -223,6 +224,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
         today_volume: 1,
         yd_volume: 0,
         frozen_volume: 0,
+        open_price: 3499.5,
         price: 3500,
         price_decimals: 2,
         seq: 8,
@@ -259,9 +261,13 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     // #848：账户拆两列——名称列（上）之外，ID 列展示行内 account_id 原值（可复制）
     const accountIds = wrapper.findAll('.stub-row .td-position__col--account-id').map(cell => cell.text())
     expect(accountIds).toEqual(['acc_a', 'acc_b'])
-    // 价格按行内 price_decimals（契约 webui-ws §5 第 12 条，禁止自行推断小数位）
+    // 开仓均价与持仓均价分别按各自数值、共用行内 price_decimals（契约 webui-ws §5 第 12 条，禁止自行推断小数位）
+    const headers = wrapper.findAll('.td-positions__header .td-position__col--head')
+      .map(cell => cell.text())
+    expect(headers).toContain('开仓均价')
+    expect(headers).toContain('持仓均价')
     const prices = wrapper.findAll('.stub-row .td-position__col--price').map(cell => cell.text())
-    expect(prices).toEqual(['3512.5', '3500.00'])
+    expect(prices).toEqual(['3510.0', '3512.5', '3499.50', '3500.00'])
     // 今仓/昨仓直接展示行内字段（总持仓 / 今仓 / 昨仓 / 冻结）
     const volumes = wrapper.findAll('.stub-row').map(row => (
       row.findAll('.td-position__col--volume').map(cell => cell.text())
@@ -474,7 +480,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(download.filename()).toMatch(/^持仓-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('日期,账户名称,账户 ID,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
+      expect(csv).toContain('日期,账户名称,账户 ID,合约,交易所,方向,总持仓,今仓,昨仓,冻结,开仓均价,持仓均价')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
       // #848：名称为空回落 id（acc_a），有名字则取 accountMeta.account_name（乙账户）——ID 列是行内原值
@@ -482,13 +488,13 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(csv).toContain('乙账户,acc_b')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
       // 比原来强在哪：#848 起已有「CSV 首行 = DOM 表头逐字」的 toEqual（模板行与导出映射漂移
-      // 能红），但列数没被钉住；现在再加 toHaveLength(11) 与全列断言——列被漏进 / 漏出导出、
+      // 能红），但列数没被钉住；现在再加 toHaveLength(12) 与全列断言——列被漏进 / 漏出导出、
       // 或某列只在导出里出现一次，都会红（导出恒为全列，契约 rest §4）。
       const domLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
         .map(cell => cell.text())
       const csvLabels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
       expect(csvLabels).toEqual(domLabels)
-      expect(csvLabels).toHaveLength(11)
+      expect(csvLabels).toHaveLength(12)
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
@@ -607,7 +613,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('日期\t账户名称\t账户 ID\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t均价')
+      expect(text.split('\r\n')[0]).toBe('日期\t账户名称\t账户 ID\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t开仓均价\t持仓均价')
       // 列表按服务端 (account, instrument, direction) 升序：首行是 ag2601（勾选的就是它）
       expect(text.split('\r\n')[1]).toContain('ag2601')
       expect(text.split('\r\n')).toHaveLength(2)
@@ -688,8 +694,8 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
 
     const headerWidths = wrapper.findAll('.td-positions__header .td-position__col--head')
       .map(cell => (cell.element as HTMLElement).style.width)
-    // 11 列（#848 账户拆两列；日期为首列）：宽度是显式 px，不是 flex 分配 / auto 布局
-    expect(headerWidths).toHaveLength(11)
+    // 12 列（#848 账户拆两列；日期为首列；持仓行新增开仓均价列）：宽度是显式 px，不是 flex 分配 / auto 布局
+    expect(headerWidths).toHaveLength(12)
     for (const width of headerWidths) expect(width).toMatch(/^\d+px$/)
 
     // 首行数据行逐列同宽（选择列只有 flex 固定宽、没有行内 width，按空 width 过滤）
@@ -706,13 +712,13 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
     expect(wide.find('.td-positions__header .td-position__col--account-id').exists()).toBe(true)
     const wideCell = wide.find('.stub-row .td-position__col--account-id').element as HTMLElement
     expect(wideCell.style.display).not.toBe('none')
-    expect(positionsHeaderKeys(wide)).toHaveLength(11)
+    expect(positionsHeaderKeys(wide)).toHaveLength(12)
     wide.unmount()
 
     // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#854 取代了 @media 类），
     // 表头不渲染该列、数据行单元格 display:none；保留账户名称列。
     // 比原来强在哪：原来只断言类名与 @media 规则文本（把 CSS 规则删掉照样绿），现在断言
-    // 渲染结果本身——表头列数 11→10、数据行单元格真的 display:none，断的是用户看到的行为。
+    // 渲染结果本身——表头列数 12→11、数据行单元格真的 display:none，断的是用户看到的行为。
     installViewport(500)
     const narrow = await mountLoaded()
     expect(narrow.find('.td-positions__header .td-position__col--account-id').exists()).toBe(false)
@@ -725,9 +731,9 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
     const nameCell = narrow.find('.stub-row .td-position__col--account').element as HTMLElement
     expect(nameCell.style.display).not.toBe('none')
 
-    // 隐藏只影响渲染：表头少一列（10），数据行单元格仍在；导出按同一份列数组派生 → CSV
-    // 恒含 11 列（「账户名称」「账户 ID」都在，见上方导出用例的逐字等值断言）
-    expect(positionsHeaderKeys(narrow)).toHaveLength(10)
+    // 隐藏只影响渲染：表头少一列（11），数据行单元格仍在；导出按同一份列数组派生 → CSV
+    // 恒含 12 列（「账户名称」「账户 ID」都在，见上方导出用例的逐字等值断言）
+    expect(positionsHeaderKeys(narrow)).toHaveLength(11)
     expect(positionsHeaderKeys(narrow)).toContain('account')
     expect(positionsHeaderKeys(narrow)).not.toContain('accountId')
     narrow.unmount()
@@ -758,13 +764,13 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
     expect(headerWidth()).toBe(startWidth + 60)
     // 比原来强在哪：原来只断言旧列宽键里恰好有一条宽度，分不清新的状态对象是否被写坏；
     // 现在断言**同一个**列状态对象（同一版本号）里的 widths，并且 order / visible 必须各自
-    // 仍是完整 11 列——宽度与顺序 / 显隐同一次读写。页面标识 = trading-data:positions，key = date。
+    // 仍是完整 12 列——宽度与顺序 / 显隐同一次读写。页面标识 = trading-data:positions，key = date。
     expect(storedPositionsState()).toMatchObject({
       version: TABLE_COLUMN_STATE_VERSION,
       widths: { date: startWidth + 60 },
     })
-    expect(storedPositionsState()!.order).toHaveLength(11)
-    expect(storedPositionsState()!.visible).toHaveLength(11)
+    expect(storedPositionsState()!.order).toHaveLength(12)
+    expect(storedPositionsState()!.visible).toHaveLength(12)
     // 旧列宽键仍为 null（宽度只进新键，两套持久化不并存）
     expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
 
@@ -788,16 +794,16 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
 
 // ===== #858：列状态（同一入口 + 同一面板），以及跨表隔离 =====
 describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () => {
-  /** 声明顺序（= 默认生效顺序；本票不增删任何列，恒 11 列） */
+  /** 声明顺序（= 默认生效顺序；持仓行含开仓均价列，恒 12 列） */
   const DEFAULT_KEYS = [
     'date', 'account', 'accountId', 'instrument', 'exchange', 'direction',
-    'volume', 'today', 'yesterday', 'frozen', 'price',
+    'volume', 'today', 'yesterday', 'frozen', 'openPrice', 'price',
   ]
 
-  /** 均价上移一位后的生效顺序 */
+  /** 持仓均价上移一位后的生效顺序 */
   const PRICE_UP_KEYS = [
     'date', 'account', 'accountId', 'instrument', 'exchange', 'direction',
-    'volume', 'today', 'yesterday', 'price', 'frozen',
+    'volume', 'today', 'yesterday', 'frozen', 'price', 'openPrice',
   ]
 
   let download: DownloadStub | null = null
@@ -825,9 +831,9 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
 
     await openColumnSettings(wrapper)
     expect(bodyDom().get('.ds-dialog__title').text()).toBe('列设置')
-    // 面板共 11 行，行顺序 = 生效顺序（= 表头顺序）
+    // 面板共 12 行，行顺序 = 生效顺序（= 表头顺序）
     expect(positionsDialogKeys()).toEqual(DEFAULT_KEYS)
-    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(11)
+    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(12)
     expect(positionsDialogKeys()).toEqual(positionsHeaderKeys(wrapper))
 
     await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
@@ -865,7 +871,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     wrapper.unmount()
   })
 
-  it('上移「均价」：面板 / 表头 / 数据行 flex order 三处同步（隐藏列也参与排序）', async () => {
+  it('上移「持仓均价」：面板 / 表头 / 数据行 flex order 三处同步（隐藏列也参与排序）', async () => {
     const wrapper = await mountLoaded()
     await openColumnSettings(wrapper)
 
@@ -879,7 +885,7 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
       DEFAULT_KEYS.map(key => String(PRICE_UP_KEYS.indexOf(key) + 1)),
     )
     expect(positionsHeaderOrders(wrapper)).toEqual(
-      Array.from({ length: 11 }, (_, index) => String(index + 1)),
+      Array.from({ length: 12 }, (_, index) => String(index + 1)),
     )
 
     // 下移回原位：三处一起回到默认顺序
@@ -906,11 +912,12 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect(download.blobs).toHaveLength(1)
     const csv = await readCsvBlob(download.blobs[0]!)
     const labels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
-    // 顺序 = 生效顺序（均价已上移到冻结之前）；恒 11 列（被隐藏的「今仓」仍在导出里）
+    // 顺序 = 生效顺序（持仓均价已上移到开仓均价之前）；恒 12 列（被隐藏的「今仓」仍在导出里）
     expect(labels).toEqual([
-      '日期', '账户名称', '账户 ID', '合约', '交易所', '方向', '总持仓', '今仓', '昨仓', '均价', '冻结',
+      '日期', '账户名称', '账户 ID', '合约', '交易所', '方向', '总持仓', '今仓', '昨仓', '冻结',
+      '持仓均价', '开仓均价',
     ])
-    expect(labels).toHaveLength(11)
+    expect(labels).toHaveLength(12)
     wrapper.unmount()
   })
 
@@ -987,9 +994,9 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect(ordersOrder.indexOf('price')).toBe(ordersOrder.indexOf('effect') - 1)
     expect(ordersState.visible).not.toContain('time')
 
-    // 持仓表完全不受影响：表头仍是默认 11 列顺序、11 列，且从未写过自己的状态
+    // 持仓表完全不受影响：表头仍是默认 12 列顺序、12 列，且从未写过自己的状态
     expect(positionsHeaderKeys(positions)).toEqual(DEFAULT_KEYS)
-    expect(positionsHeaderKeys(positions)).toHaveLength(11)
+    expect(positionsHeaderKeys(positions)).toHaveLength(12)
     expect(stateMap()).not.toHaveProperty('trading-data:positions')
     // 另两张表同理：列数 / 顺序都是各自 COLUMNS 的默认值，且一条状态都没写
     expect(trades.findAll('.td-trades__header .td-trade__col--head')).toHaveLength(13)
@@ -1007,10 +1014,10 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
       version: TABLE_COLUMN_STATE_VERSION,
       order: DEFAULT_KEYS,
     })
-    expect(stateMap()['trading-data:positions']!.visible).toHaveLength(10)
+    expect(stateMap()['trading-data:positions']!.visible).toHaveLength(11)
     expect(stateMap()['trading-data:positions']!.visible).not.toContain('today')
     // 两张表的渲染面各自独立：持仓表少「今仓」；委托表仍是 15 列减掉被隐藏的「时间」= 14
-    expect(positionsHeaderKeys(positions)).toHaveLength(10)
+    expect(positionsHeaderKeys(positions)).toHaveLength(11)
     expect(ordersHeaderKeys()).toHaveLength(14)
     expect(ordersHeaderKeys()).toContain('price')
     expect(ordersHeaderKeys()).not.toContain('time')

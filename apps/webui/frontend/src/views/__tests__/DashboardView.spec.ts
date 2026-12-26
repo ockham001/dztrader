@@ -97,6 +97,7 @@ function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
     today_volume: 1,
     yd_volume: 1,
     price: 3512.35,
+    open_price: 3510.0,
     price_decimals: 1,
     seq: 10,
     ...overrides,
@@ -1477,7 +1478,7 @@ describe('DashboardView', () => {
 
   // ---- #249：持仓面板接真实数据 ----
 
-  it('持仓面板默认只显示账户净仓，详情列（10 列）默认隐藏', async () => {
+  it('持仓面板默认只显示账户净仓，详情列（12 列）默认隐藏', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
       position({ instrument_id: 'rb2601', direction: 'Short', volume: 2, seq: 11 }),
@@ -1494,27 +1495,31 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('勾选「详情」后展开 10 个明细列，数值按 price_decimals 格式化', async () => {
+  it('勾选「详情」后展开 12 个明细列，开仓均价与持仓均价分别按 price_decimals 格式化', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({
         instrument_id: 'rb2601', direction: 'Long', volume: 5, today_volume: 2, yd_volume: 3,
-        frozen_volume: 1, price: 3512.35, price_decimals: 1, seq: 10,
+        frozen_volume: 1, open_price: 3488.26, price: 3512.35, price_decimals: 1, seq: 10,
       }),
       position({
         instrument_id: 'rb2601', direction: 'Short', volume: 2, today_volume: 1, yd_volume: 1,
-        frozen_volume: 0, price: 3500, price_decimals: 0, seq: 11,
+        frozen_volume: 0, open_price: 3490.6, price: 3500, price_decimals: 0, seq: 11,
       }),
     ]))
     const w = await mountDashboard()
 
     await w.get('[data-test="position-detail-toggle"]').setValue(true)
 
-    for (const header of ['多总', '多今', '多昨', '多冻结', '多均价',
-      '空总', '空今', '空昨', '空冻结', '空均价']) {
+    for (const header of ['多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
+      '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价']) {
       expect(w.text()).toContain(header)
     }
-    // 均价按行内 price_decimals：3512.35 → 3512.3（1 位）
-    expect(w.text()).toContain('3512.3')
+    // 开仓均价与持仓均价分别按各自数值、共用行内 price_decimals 格式化
+    const detailCells = w.findAll('td.position-detail-col').map(cell => cell.text())
+    expect(detailCells).toEqual([
+      '5', '2', '3', '1', '3488.3', '3512.3',
+      '2', '1', '1', '0', '3491', '3500',
+    ])
 
     w.unmount()
   })
@@ -1560,11 +1565,11 @@ describe('DashboardView', () => {
     const cell = w.get('[data-test="position-row-net"]')
     expect(cell.text()).toBe('未知')
     // 详情列仍能看到真实的多空明细（未知行不参与，但也没被丢掉）：
-    // 明细 10 列 = 多 5 列 + 空 5 列，首列（多总）= 5、第六列（空总）= 2。
+    // 明细 12 列 = 多 6 列 + 空 6 列，首列（多总）= 5、第七列（空总）= 2。
     await w.get('[data-test="position-detail-toggle"]').setValue(true)
     const metrics = w.findAll('td.position-detail-col').map(item => item.text())
     expect(metrics[0]).toBe('5')
-    expect(metrics[5]).toBe('2')
+    expect(metrics[6]).toBe('2')
 
     w.unmount()
   })
@@ -3216,7 +3221,7 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('策略单边合成行：并集、账户名映射、账户净仓 0、详情 10 格 —、admin 操作列 — 无按钮、不可聚焦且双击/Enter 不打开下单板', async () => {
+    it('策略单边合成行：并集、账户名映射、账户净仓 0、详情 12 格 —、admin 操作列 — 无按钮、不可聚焦且双击/Enter 不打开下单板', async () => {
       vi.mocked(tdApi.listAccounts).mockResolvedValue({
         available: true,
         accounts: [
@@ -3281,19 +3286,19 @@ describe('DashboardView', () => {
       expect(opCell.find('[data-test="position-order-entry"]').exists()).toBe(false)
       expect(rowOf(w, 'acc_a', 'rb2601').find('[data-test="position-order-entry"]').exists()).toBe(true)
 
-      // 详情开关：合成行 10 格全部 —（cell-muted）；实际行仍是真实明细；表头 6 + 10 列
+      // 详情开关：合成行 12 格全部 —（cell-muted）；实际行仍是真实明细；表头 6 + 12 列
       await w.get('[data-test="position-detail-toggle"]').setValue(true)
-      expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(16)
+      expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(18)
       const syntheticAfterDetail = rowOf(w, 'acc_b', 'cu2601')
       const detailCells = syntheticAfterDetail.findAll('td.position-detail-col')
-      expect(detailCells).toHaveLength(10)
+      expect(detailCells).toHaveLength(12)
       for (const cell of detailCells) {
         expect(cell.text()).toBe('—')
         expect(cell.classes()).toContain('cell-muted')
       }
-      expect(syntheticAfterDetail.findAll('td')).toHaveLength(16)
+      expect(syntheticAfterDetail.findAll('td')).toHaveLength(18)
       const actualDetails = rowOf(w, 'acc_a', 'rb2601').findAll('td.position-detail-col')
-      expect(actualDetails).toHaveLength(10)
+      expect(actualDetails).toHaveLength(12)
       expect(actualDetails[0].text()).toBe('2')
       expect(actualDetails[0].classes()).not.toContain('cell-muted')
 

@@ -251,6 +251,16 @@ private:
                 session_->on_rsp_qry_investor_position(field);
                 return;
             }
+            case FakeCallbackKind::kRspQryInvestorPositionDetail: {
+                OnRspQryInvestorPositionDetailField field{};
+                field.investor_position_detail = callback.investor_position_detail;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_qry_investor_position_detail(field);
+                return;
+            }
             case FakeCallbackKind::kRspQryTradingAccount: {
                 OnRspQryTradingAccountField field{};
                 field.trading_account = callback.trading_account;

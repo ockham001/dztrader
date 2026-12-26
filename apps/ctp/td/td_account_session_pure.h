@@ -502,6 +502,10 @@ inline constexpr std::chrono::milliseconds kPositionQueryRetryInterval{3000};
 /// 超时按单次尝试失败处理, 计入重试预算; 预算用尽才转 `PositionQueryFailed`。
 inline constexpr std::chrono::minutes kPositionQueryTimeout{5};
 
+/// 持仓明细查询看门狗时长（ADR 0092 Amend）：明细是**非致命**的逐笔批次增强，
+/// 失败只是回退聚合批次，不阻塞登录；取 10s 与结算单/资金刷新同一量级。
+inline constexpr std::chrono::seconds kPositionDetailQueryTimeout{10};
+
 // ============================================================================
 // 登录收尾：结算单查询预算 (#739)
 // ============================================================================

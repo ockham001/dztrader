@@ -81,6 +81,9 @@ enum class EventType : int16_t {
     OnRtnRepealFromFutureToBankByFutureManual = 138,  ///< 手工冲正出金结果 (OnRtn)
     OnErrRtnRepealBankToFutureByFutureManual = 139,   ///< 手工冲正入金错误回报 (OnErrRtn)
     OnErrRtnRepealFutureToBankByFutureManual = 140,   ///< 手工冲正出金错误回报 (OnErrRtn)
+    // 持仓明细查询响应（ADR 0092 Amend）：逐笔开仓批次，用于精确维护开仓均价。
+    // 106 已 retired（ADR 0008 移除旧链路），新事件号只增不改。
+    OnRspQryInvestorPositionDetail = 141,  ///< 持仓明细查询响应 (多次回调)
     // #936 明确不接入的 3 个银行账户管理回调 (非资金变化事件源, 不入队):
     // OnRtnOpenAccountByBank / OnRtnCancelAccountByBank / OnRtnChangeAccountByBank
 };

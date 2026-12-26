@@ -43,7 +43,6 @@ int ReqQryProduct(CThostFtdcQryProductField* pQryProduct, int nRequestID) overri
 int ReqQryDepthMarketData(CThostFtdcQryDepthMarketDataField* pQryDepthMarketData, int nRequestID) override;
 int ReqQryTraderOffer(CThostFtdcQryTraderOfferField* pQryTraderOffer, int nRequestID) override;
 int ReqQryTransferBank(CThostFtdcQryTransferBankField* pQryTransferBank, int nRequestID) override;
-int ReqQryInvestorPositionDetail(CThostFtdcQryInvestorPositionDetailField* pQryInvestorPositionDetail, int nRequestID) override;
 int ReqQryNotice(CThostFtdcQryNoticeField* pQryNotice, int nRequestID) override;
 int ReqQrySettlementInfoConfirm(CThostFtdcQrySettlementInfoConfirmField* pQrySettlementInfoConfirm, int nRequestID) override;
 int ReqQryInvestorPositionCombineDetail(CThostFtdcQryInvestorPositionCombineDetailField* pQryInvestorPositionCombineDetail, int nRequestID) override;

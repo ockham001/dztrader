@@ -119,7 +119,7 @@ function marketProcessStateText(state: string | null): string {
 // （无实际分组）生成合成行；前端只渲染、不重算。评估未到达 / 未就绪 / 条目缺失 / status=unknown
 // 时两列显示 `—`（不拿 0 冒充、不宣称匹配）；逐策略动态列已随 #1007 删除。
 
-/** 详情列（多总/多今/多昨/多冻结/多均价 × 空方）默认隐藏，勾选后展开 */
+/** 详情列（多总/多今/多昨/多冻结/多开仓均价/多持仓均价 × 空方）默认隐藏，勾选后展开 */
 const showPositionDetail = ref(false)
 
 /** 详情列表头（顺序与 `positionDetailTexts` 的返回值一一对应） */

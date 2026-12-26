@@ -97,6 +97,7 @@ constexpr ColumnSchema kPositionsColumns[] = {
     {"today_volume", ColumnType::Integer, false, false, ""},
     {"yd_volume", ColumnType::Integer, false, false, ""},
     {"price", ColumnType::Real, false, false, ""},
+    {"open_price", ColumnType::Real, false, false, ""},
     {"seq", ColumnType::Integer, true, false, ""},
     {"gateway", ColumnType::Text, true, false, "", true},
     {"ext", ColumnType::Text, false, false, "'{}'", true},

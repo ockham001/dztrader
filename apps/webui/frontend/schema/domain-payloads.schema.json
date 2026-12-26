@@ -777,7 +777,7 @@
     },
     "TdPositionRow": {
       "type": "object",
-      "required": ["account_id", "date", "instrument_id", "exchange_id", "direction", "volume", "frozen_volume", "today_volume", "yd_volume", "price", "price_decimals", "seq"],
+      "required": ["account_id", "date", "instrument_id", "exchange_id", "direction", "volume", "frozen_volume", "today_volume", "yd_volume", "price", "open_price", "price_decimals", "seq"],
       "description": "持仓行（契约 rest §2.9.4；WS td_position_info 与 REST items 同一 schema；业务键 = account_id|instrument_id|direction；**没有 sort_key**，列表顺序 = 服务端 (account_id, instrument_id, direction) 升序）",
       "properties": {
         "account_id": { "type": "string", "description": "账户 ID" },
@@ -789,8 +789,9 @@
         "frozen_volume": { "type": "integer", "description": "冻结量" },
         "today_volume": { "type": "integer", "description": "今仓" },
         "yd_volume": { "type": "integer", "description": "昨仓" },
-        "price": { "type": "number", "description": "持仓均价（double 全精度）" },
-        "price_decimals": { "type": "integer", "description": "持仓均价显示小数位（契约 rest §2.9.6）" },
+        "price": { "type": "number", "description": "持仓均价（逐日盯市成本价；double 全精度）" },
+        "open_price": { "type": "number", "description": "开仓均价（实际未平仓开仓成本；double 全精度）；OpenCost 不可用或合约乘数缺失时为 0（未知，不伪造）" },
+        "price_decimals": { "type": "integer", "description": "持仓均价与开仓均价共用的显示小数位（契约 rest §2.9.6）" },
         "seq": { "type": "integer", "description": "不透明版本号：合并用，不显示、不参与业务（契约 rest §2.9.6）" }
       }
     },

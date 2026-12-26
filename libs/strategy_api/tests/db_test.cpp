@@ -130,7 +130,7 @@ TEST_F(DbTest, QueryOrderFiltersByAccount) {
 
 // 新表查询: positions + trading_accounts（均只回业务列 + seq, 无 gateway/ext）。
 // positions 列序: 0=account_id 1=date 2=instrument_id 3=exchange_id 4=direction
-//   5=volume 6=frozen_volume 7=today_volume 8=yd_volume 9=price 10=seq
+//   5=volume 6=frozen_volume 7=today_volume 8=yd_volume 9=price 10=open_price 11=seq
 // trading_accounts 列序: 0=account_id 1=date 2=balance 3=available 4=frozen
 //   5=commission 6=margin 7=withdraw_quota 8=deposit 9=withdraw 10=seq
 TEST_F(DbTest, QueryPositionAndTradingAccount) {
@@ -138,20 +138,22 @@ TEST_F(DbTest, QueryPositionAndTradingAccount) {
     {
         SQLite::Statement ins(db,
                               "INSERT INTO positions (account_id, date, instrument_id, exchange_id,"
-                              " direction, volume, price, seq, gateway)"
-                              " VALUES (?, '20260901', ?, 'CFFEX', 'L', ?, ?, ?, 'dztd_test')");
+                              " direction, volume, price, open_price, seq, gateway)"
+                              " VALUES (?, '20260901', ?, 'CFFEX', 'L', ?, ?, ?, ?, 'dztd_test')");
         ins.bind(1, "A");
         ins.bind(2, "IF2401");
         ins.bind(3, static_cast<int64_t>(5));
         ins.bind(4, 3810.0);
-        ins.bind(5, static_cast<int64_t>(1));
+        ins.bind(5, 3790.0);
+        ins.bind(6, static_cast<int64_t>(1));
         ins.exec();
         ins.reset();
         ins.bind(1, "B");
         ins.bind(2, "IF2402");
         ins.bind(3, static_cast<int64_t>(7));
         ins.bind(4, 3910.0);
-        ins.bind(5, static_cast<int64_t>(2));
+        ins.bind(5, 3890.0);
+        ins.bind(6, static_cast<int64_t>(2));
         ins.exec();
     }
     {
@@ -175,13 +177,14 @@ TEST_F(DbTest, QueryPositionAndTradingAccount) {
     DzResultSet* rs = dz_db_query_position(db_, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs);
     ASSERT_EQ(0, dz_resultset_status(rs));
-    ASSERT_EQ(11u, dz_resultset_column_count(rs));
+    ASSERT_EQ(12u, dz_resultset_column_count(rs));
     ASSERT_TRUE(dz_resultset_next(rs));
-    EXPECT_STREQ("IF2401", dz_resultset_get_string(rs, 2));     // instrument_id
-    EXPECT_STREQ("L", dz_resultset_get_string(rs, 4));          // direction
-    EXPECT_EQ(5, dz_resultset_get_int64(rs, 5));                // volume
-    EXPECT_DOUBLE_EQ(3810.0, dz_resultset_get_float64(rs, 9));  // price
-    EXPECT_EQ(1, dz_resultset_get_int64(rs, 10));               // seq
+    EXPECT_STREQ("IF2401", dz_resultset_get_string(rs, 2));      // instrument_id
+    EXPECT_STREQ("L", dz_resultset_get_string(rs, 4));           // direction
+    EXPECT_EQ(5, dz_resultset_get_int64(rs, 5));                 // volume
+    EXPECT_DOUBLE_EQ(3810.0, dz_resultset_get_float64(rs, 9));   // price
+    EXPECT_DOUBLE_EQ(3790.0, dz_resultset_get_float64(rs, 10));  // open_price
+    EXPECT_EQ(1, dz_resultset_get_int64(rs, 11));                // seq
     EXPECT_FALSE(dz_resultset_next(rs));
     dz_resultset_close(rs);
 

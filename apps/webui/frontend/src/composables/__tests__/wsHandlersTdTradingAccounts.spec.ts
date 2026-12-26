@@ -76,6 +76,7 @@ function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
     today_volume: 1,
     yd_volume: 1,
     price: 3512.35,
+    open_price: 3510.0,
     price_decimals: 1,
     seq: 10,
     ...overrides,

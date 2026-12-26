@@ -540,6 +540,14 @@ void AccountSession::on_rsp_qry_investor_position(const OnRspQryInvestorPosition
     login_flow_.on_rsp_qry_investor_position(f);
 }
 
+// === on_rsp_qry_investor_position_detail: 持仓明细查询响应 ===
+// 登录收尾阶段一（持仓聚合查询成功后）发起的 best-effort 查询：明细与聚合对账成功后
+// 按逐笔开仓批次建桶；失败/超时/不一致时回退聚合批次（不让登录失败）。
+void AccountSession::on_rsp_qry_investor_position_detail(
+    const OnRspQryInvestorPositionDetailField& f) {
+    login_flow_.on_rsp_qry_investor_position_detail(f);
+}
+
 // === on_rsp_order_insert: 报单录入响应 (CTP 同步拒单, 设计 §11.1) ===
 // rsp_info 有错误时, 查 OrderRefMap 找 order_id, 构建 REJECTED OrderRecord 推 SHM + 持久化
 void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {

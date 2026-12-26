@@ -40,6 +40,7 @@ struct TdPositionRowSeed {
     int today_volume = 1;
     int yd_volume = 1;
     double price = 3500.0;
+    double open_price = 0.0;
     uint64_t seq = 1;
     std::string gateway = "dztd_ctp";
 };
@@ -79,8 +80,8 @@ struct TdTradingAccountRowSeed {
     // 列清单只在下面这一处（与 `schema_catalog.cpp` 的 positions 声明序一致）。
     constexpr const char* kInsertPositionSql =
         "INSERT INTO positions (account_id, date, instrument_id, exchange_id, direction,"
-        " volume, frozen_volume, today_volume, yd_volume, price, seq, gateway, ext)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'{}')";
+        " volume, frozen_volume, today_volume, yd_volume, price, open_price, seq, gateway, ext)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'{}')";
 
     sqlite3* db = nullptr;
     if (sqlite3_open(trade_db_path.c_str(), &db) != SQLITE_OK) {
@@ -111,8 +112,9 @@ struct TdTradingAccountRowSeed {
     sqlite3_bind_int(stmt, 8, seed.today_volume);
     sqlite3_bind_int(stmt, 9, seed.yd_volume);
     sqlite3_bind_double(stmt, 10, seed.price);
-    sqlite3_bind_int64(stmt, 11, static_cast<int64_t>(seed.seq));
-    sqlite3_bind_text(stmt, 12, seed.gateway.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 11, seed.open_price);
+    sqlite3_bind_int64(stmt, 12, static_cast<int64_t>(seed.seq));
+    sqlite3_bind_text(stmt, 13, seed.gateway.c_str(), -1, SQLITE_TRANSIENT);
     return finish_insert(db, stmt, "insert positions");
 }
 

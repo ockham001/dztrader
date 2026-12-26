@@ -75,6 +75,9 @@ public:
     /// 发送持仓查询；返回 CTP 返回码（0 = 已接受并登记在途；非 0 = 保留在途号，在途退出由
     /// PositionBook 的失败出口统一 `note_position_query_done()`）。
     [[nodiscard]] int send_position_query();
+    /// 发送持仓明细查询（ADR 0092 Amend）；返回 CTP 返回码（0 = 已接受并登记在途；
+    /// 非 0 = 保留在途号，由 PositionBook 的降级出口 `note_position_detail_query_done()` 收口）。
+    [[nodiscard]] int send_position_detail_query();
     /// 发送登录收尾资金查询；返回 CTP 返回码（0 = 已接受并登记在途，非 0 = 已清在途号）。
     [[nodiscard]] int send_login_trading_account_query();
     /// 发送结算单查询；返回 CTP 返回码（0 = 已接受并登记在途，非 0 = 已清在途号）。
@@ -90,6 +93,9 @@ public:
         return instrument_query_request_id_;
     }
     [[nodiscard]] int position_request_id() const noexcept { return position_query_request_id_; }
+    [[nodiscard]] int position_detail_request_id() const noexcept {
+        return position_detail_query_request_id_;
+    }
     [[nodiscard]] int login_account_request_id() const noexcept {
         return account_query_request_id_;
     }
@@ -112,6 +118,8 @@ public:
     void finish_settlement_query() noexcept;
     /// 持仓查询收口：退出在途（在途号保留到下一次发送 / 通道复位，与拆分前一致）。
     void note_position_query_done() noexcept;
+    /// 持仓明细查询收口：退出在途（在途号保留到下一次发送 / 通道复位）。
+    void note_position_detail_query_done() noexcept;
 
     // === 运行期资金刷新与转账流水查询调度（ADR 0055 决策 2） ===
     /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
@@ -178,6 +186,8 @@ private:
     int instrument_query_request_id_ = 0;
     /// 持仓查询在途请求 id（#976 起重试/超时状态在 PositionBook，在途号归本组件）。
     int position_query_request_id_ = 0;
+    /// 持仓明细查询在途请求 id（ADR 0092 Amend；在途/重试状态在 PositionBook）。
+    int position_detail_query_request_id_ = 0;
     int account_query_request_id_ = 0;
     /// 运行期资金查询在途 request id（0 = 未在途；与登录链共用请求计数器）。
     int runtime_account_request_id_ = 0;

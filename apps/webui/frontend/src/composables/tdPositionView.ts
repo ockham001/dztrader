@@ -158,13 +158,14 @@ export function formatSignedVolume(volume: number): string {
   return volume > 0 ? `+${volume}` : String(volume)
 }
 
-/** 单方向（多 / 空）的明细：持仓行的量/今昨/冻结/均价 */
+/** 单方向（多 / 空）的明细：持仓行的量/今昨/冻结/开仓均价/持仓均价 */
 export interface TdPositionSide {
   volume: number
   today_volume: number
   yd_volume: number
   frozen_volume: number
   price: number
+  open_price: number
   price_decimals: number
 }
 
@@ -208,6 +209,7 @@ function toSide(row: TdPositionRow): TdPositionSide {
     yd_volume: row.yd_volume,
     frozen_volume: row.frozen_volume,
     price: row.price,
+    open_price: row.open_price,
     price_decimals: row.price_decimals,
   }
 }
@@ -276,22 +278,23 @@ export function groupPositionRows(rows: readonly TdPositionRow[]): TdPositionGro
   return Array.from(byPair.values())
 }
 
-/** 详情列（默认隐藏；用户勾选后显示）：多方 5 列 + 空方 5 列，共 10 列（用户确认口径） */
+/** 详情列（默认隐藏；用户勾选后显示）：多方 6 列 + 空方 6 列，共 12 列（用户确认口径） */
 export const TD_POSITION_DETAIL_COLUMNS = [
-  '多总', '多今', '多昨', '多冻结', '多均价',
-  '空总', '空今', '空昨', '空冻结', '空均价',
+  '多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
+  '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价',
 ] as const
 
-/** 单方向明细 → 详情列 5 个单元格值；该方向无持仓时全部显示占位（不显示 0） */
+/** 单方向明细 → 详情列 6 个单元格值；该方向无持仓时全部显示占位（不显示 0） */
 function sideDetailTexts(side: TdPositionSide | null): string[] {
   if (side === null) {
-    return Array.from({ length: 5 }, () => TD_UNAVAILABLE_TEXT)
+    return Array.from({ length: 6 }, () => TD_UNAVAILABLE_TEXT)
   }
   return [
     String(side.volume),
     String(side.today_volume),
     String(side.yd_volume),
     String(side.frozen_volume),
+    formatTdPrice(side.open_price, side.price_decimals),
     formatTdPrice(side.price, side.price_decimals),
   ]
 }

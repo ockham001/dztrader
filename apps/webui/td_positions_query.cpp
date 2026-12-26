@@ -204,7 +204,7 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     // 锚点日条件与绑定由 `td_anchor_pairs` 生成（与资金端点共用，避免同形实现两处维护）。
     std::string sql =
         "SELECT p.account_id, p.date, p.instrument_id, p.exchange_id, p.direction,"
-        " p.volume, p.frozen_volume, p.today_volume, p.yd_volume, p.price, p.seq"
+        " p.volume, p.frozen_volume, p.today_volume, p.yd_volume, p.price, p.open_price, p.seq"
         " FROM positions p"
         " WHERE p.volume > 0";
     if (history) {
@@ -285,7 +285,8 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         row.today_volume = sqlite3_column_int(stmt, 7);
         row.yd_volume = sqlite3_column_int(stmt, 8);
         row.price = sqlite3_column_double(stmt, 9);
-        row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 10));
+        row.open_price = sqlite3_column_double(stmt, 10);
+        row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 11));
 
         rows.push_back(std::move(row));
         last.account_id = rows.back().account_id;
@@ -305,7 +306,8 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     nlohmann::json items = nlohmann::json::array();
     for (const auto& row : rows) {
         items.push_back(td_position_row_json(
-            row, decimals_for_tick(ticks.price_tick(row.instrument_id), row.price)));
+            row,
+            decimals_for_tick(ticks.price_tick(row.instrument_id), td_position_price_hint(row))));
     }
 
     body["items"] = std::move(items);

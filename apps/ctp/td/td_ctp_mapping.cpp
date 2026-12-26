@@ -731,10 +731,13 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
     r.volume = volume;
     // 冻结量: 多/空冻结合并 (DZ 单值)
     r.frozen_volume = static_cast<int64_t>(p.LongFrozen) + static_cast<int64_t>(p.ShortFrozen);
-    // 均价: 无直接字段. PositionCost 为金额 (vnpy: cost/(volume*size)),
-    // 除以总持仓与合约乘数; 持仓/乘数 <= 0 时留 0 (防除零, 缺合约表降级).
+    // 两套均价均无直接单价字段，金额除以总持仓与合约乘数；持仓/乘数 <= 0 时留 0
+    // (防除零, 缺合约表降级)。PositionCost = 持仓成本（逐日盯市成本价），
+    // OpenCost = 开仓成本（实际未平仓开仓成本，ADR 0092 / 契约 td-data-sync §3）。
     if (p.Position > 0 && volume_multiple > 0) {
-        r.price = p.PositionCost / (static_cast<double>(p.Position) * volume_multiple);
+        const double denominator = static_cast<double>(p.Position) * volume_multiple;
+        r.price = p.PositionCost / denominator;
+        r.open_price = p.OpenCost / denominator;
     }
     // 今昨口径 (ADR 0049 / 契约 td-data-sync §3): 今仓 = TodayPosition, 昨仓 = Position - 今仓.
     //

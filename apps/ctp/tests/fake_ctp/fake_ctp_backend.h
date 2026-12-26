@@ -47,6 +47,13 @@ struct FakePositionQueryRequest {
     std::int64_t clock_ms = 0;
 };
 
+/// 一条被假 CTP API 记录的持仓明细查询请求（ADR 0092 Amend）。
+struct FakePositionDetailQueryRequest {
+    CThostFtdcQryInvestorPositionDetailField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
 /// 一条被假 CTP API 记录的认证请求。
 struct FakeAuthenticateRequest {
     CThostFtdcReqAuthenticateField field{};
@@ -130,6 +137,7 @@ enum class FakeRequestKind : std::uint8_t {
     kSettlementConfirm,
     kQryInstrument,
     kQryInvestorPosition,
+    kQryInvestorPositionDetail,
     kQryTradingAccount,
     kQrySettlementInfo,
     kOrderInsert,
@@ -208,6 +216,7 @@ enum class FakeCallbackKind : std::uint8_t {
     kRspSettlementInfoConfirm,
     kRspQryInstrument,
     kRspQryInvestorPosition,
+    kRspQryInvestorPositionDetail,
     kRspQryTradingAccount,
     kRspQrySettlementInfo,
     kRspError,
@@ -261,6 +270,7 @@ struct FakeCallback {
     std::optional<CThostFtdcSettlementInfoConfirmField> settlement_confirm;
     std::optional<CThostFtdcInstrumentField> instrument;
     std::optional<CThostFtdcInvestorPositionField> investor_position;
+    std::optional<CThostFtdcInvestorPositionDetailField> investor_position_detail;
     std::optional<CThostFtdcTradingAccountField> trading_account;
     std::optional<CThostFtdcSettlementInfoField> settlement_info;
     std::optional<CThostFtdcInputOrderField> input_order;
@@ -312,8 +322,28 @@ struct FakePositionSeed {
     int32_t today_position = 1;
     int32_t yd_position = 1;
     double position_cost = 2.0 * 300.0 * 3900.0;
+    /// OpenCost（0 = 旧夹具默认，open_price 落 0）；用例按需给开仓成本。
+    double open_cost = 0.0;
+    /// PreSettlementPrice（0 = 旧夹具默认；非 SHFE 今昨拆分用）。
+    double pre_settlement_price = 0.0;
     int32_t long_frozen = 0;
     int32_t short_frozen = 0;
+};
+
+/// 默认 happy path 的持仓明细行种子（一条明细 = 一次 `OnRspQryInvestorPositionDetail` 回调）。
+/// `direction` 是开仓成交的买卖方向（买开→多头，卖开→空头）；`open_date` 早于登录交易日
+/// 即昨仓批次。
+struct FakePositionDetailSeed {
+    std::string instrument_id = "IF2506";
+    std::string exchange_id = "CFFEX";
+    char direction = THOST_FTDC_D_Buy;
+    std::string open_date = "20261009";
+    std::string trade_id = "T001";
+    std::string trading_day;  ///< 空 = 使用 `login_trading_day`
+    int32_t volume = 1;
+    double open_price = 3900.0;
+    char hedge_flag = THOST_FTDC_HF_Speculation;
+    char trade_type = THOST_FTDC_TRDT_Common;
 };
 
 /// 默认 happy path 的资金行种子（一条资金 = 一次 `OnRspQryTradingAccount` 回调）。
@@ -391,6 +421,8 @@ public:
     std::vector<FakeOrderInsertRequest> order_insert_requests;
     std::vector<FakeInstrumentQueryRequest> instrument_query_requests;
     std::vector<FakePositionQueryRequest> position_query_requests;
+    /// ADR 0092 Amend：持仓明细查询请求记录。
+    std::vector<FakePositionDetailQueryRequest> position_detail_query_requests;
     std::vector<FakeAuthenticateRequest> authenticate_requests;
     std::vector<FakeUserLoginRequest> user_login_requests;
     std::vector<FakeSettlementConfirmRequest> settlement_confirm_requests;
@@ -417,6 +449,8 @@ public:
     std::deque<int> instrument_query_return_codes;
     int position_query_return_code = 0;  ///< ReqQryInvestorPosition 返回码配置（默认 0）
     std::deque<int> position_query_return_codes;
+    int position_detail_query_return_code = 0;  ///< ReqQryInvestorPositionDetail 默认返回码
+    std::deque<int> position_detail_query_return_codes;
     int authenticate_return_code = 0;  ///< ReqAuthenticate 返回码配置（默认 0）
     std::deque<int> authenticate_return_codes;
     int login_return_code = 0;  ///< ReqUserLogin 返回码配置（默认 0）
@@ -468,6 +502,8 @@ public:
     std::vector<FakeInstrumentSeed> instruments{FakeInstrumentSeed{}};
     /// 持仓查询响应行（默认一条 IF2506 多仓；清空 = 空快照成功应答）。
     std::vector<FakePositionSeed> positions{FakePositionSeed{}};
+    /// 持仓明细响应行（默认空 = 无数据行成功应答；非空 = 每行一片，末片 is_last）。
+    std::vector<FakePositionDetailSeed> position_details{};
     /// 资金查询响应行（默认一条余额 100000 的资金行；清空 = 无数据行成功应答）。
     std::vector<FakeTradingAccountSeed> trading_accounts{FakeTradingAccountSeed{}};
     /// 结算单响应分片（默认单片 `settlement\n`；清空 = 空正文成功应答）。
@@ -591,6 +627,14 @@ public:
     void inject_err_rtn_repeal_future_to_bank_by_future_manual(
         std::optional<CThostFtdcReqRepealField> req_repeal,
         std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// ADR 0092 Amend：注入一条持仓明细查询响应 `OnRspQryInvestorPositionDetail`
+    /// （多分片 / 乱序 / 错误注入）。
+    void inject_rsp_qry_investor_position_detail(
+        int request_id,
+        std::optional<CThostFtdcInvestorPositionDetailField> field,
+        std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
+        bool is_last = true,
         std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
     // === 虚拟时钟与泵接口（由 TestHarness 驱动）===

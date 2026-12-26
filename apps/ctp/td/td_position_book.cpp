@@ -1,6 +1,8 @@
 #include "td/td_position_book.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <format>
@@ -23,6 +25,62 @@
 #include "td/td_account_session_pure.h"
 
 namespace dztrader::ctp {
+
+namespace {
+
+/// CTP 定长字符数组 -> 去首尾空白的 std::string（按 NUL 截断）。
+template <std::size_t N>
+std::string trim_ctp_field(const char (&field)[N]) {
+    std::size_t len = 0;
+    while (len < N && field[len] != '\0') {
+        ++len;
+    }
+    auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    std::size_t begin = 0;
+    while (begin < len && is_space(field[begin])) {
+        ++begin;
+    }
+    std::size_t end = len;
+    while (end > begin && is_space(field[end - 1])) {
+        --end;
+    }
+    return std::string(field + begin, end - begin);
+}
+
+bool all_digits(const std::string& text) noexcept {
+    if (text.empty()) return false;
+    return std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+/// 成交编号的稳定顺序：纯数字按数值（去前导零后比长度再比字典序），否则按字典序。
+/// 用于同一开仓日内重建先开先平顺序（CTP 明细不返回开仓时间，TradeID 是同日内
+/// 唯一可用的时间序近似，与 CTP 明细 key 的 OpenDate + TradeID 口径一致）。
+int compare_trade_id(const std::string& a, const std::string& b) {
+    if (all_digits(a) && all_digits(b)) {
+        std::size_t ia = 0;
+        std::size_t ib = 0;
+        while (ia + 1 < a.size() && a[ia] == '0') ++ia;
+        while (ib + 1 < b.size() && b[ib] == '0') ++ib;
+        const std::size_t la = a.size() - ia;
+        const std::size_t lb = b.size() - ib;
+        if (la != lb) return la < lb ? -1 : 1;
+        const int cmp = a.compare(ia, std::string::npos, b, ib, std::string::npos);
+        return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+    }
+    if (a < b) return -1;
+    if (b < a) return 1;
+    return 0;
+}
+
+/// 两套均价的对账比较（对账明细与聚合快照；正常相等，仅容忍浮点求和误差）。
+/// 绝对容差 1e-6 + 相对容差 1e-9：既容忍加权求和的舍入误差，又不放过真实成本不一致。
+bool prices_close(double a, double b) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+    const double scale = std::max(std::abs(a), std::abs(b));
+    return std::abs(a - b) <= std::max(1e-6, 1e-9 * scale);
+}
+
+}  // namespace
 
 // ============================================================================
 // 组合根与 PositionBook 共用的自由函数
@@ -201,6 +259,7 @@ void PositionBook::fill_position_info(DzPositionInfo& pos,
     pos.yd_volume = s.yd;
     pos.frozen_volume = s.frozen();
     pos.price = s.price;
+    pos.open_price = s.open_price;
     pos.date = trading_day_;
     pos.seq = s.seq;
 }
@@ -269,6 +328,17 @@ void PositionBook::push_freeze_change(PositionHolding& h, const SideChange& chan
 // 持仓查询累加器 / 基准重建 / 查询重试与失败出口
 // ============================================================================
 
+PositionPricePair PositionBook::bucket_price_pair(const PositionQueryBucket& bucket,
+                                                  double volume_multiple) noexcept {
+    PositionPricePair prices;
+    if (bucket.volume > 0 && volume_multiple > 0.0) {
+        const double denominator = static_cast<double>(bucket.volume) * volume_multiple;
+        prices.position_price = bucket.position_cost / denominator;
+        prices.open_price = bucket.open_cost / denominator;
+    }
+    return prices;
+}
+
 void PositionBook::apply_position_query(const ReportFilter& report_filter) {
     bool any_change = false;
     bool any_gone = false;
@@ -276,11 +346,18 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
     for (const auto& [key, agg] : position_query_agg_) {
         PositionHolding* h = ensure_holding(key.instrument_id, agg.exchange_id);
         DzDirection dir = static_cast<DzDirection>(key.direction);
-        // 均价 = PositionCost / (持仓量 × 合约乘数); 缺乘数时留 0 (防除零/错价).
-        double price = (agg.volume > 0 && agg.volume_multiple > 0)
-                           ? agg.cost / (static_cast<double>(agg.volume) * agg.volume_multiple)
-                           : 0.0;
-        auto ch = h->apply_query_side(dir, agg.volume, agg.yd, price);
+        PositionSideSnapshot snapshot;
+        snapshot.volume = agg.volume;
+        snapshot.yd_volume = agg.yd;
+        snapshot.today = bucket_price_pair(agg.today, agg.volume_multiple);
+        snapshot.yd = bucket_price_pair(agg.yd_bucket, agg.volume_multiple);
+        SideChange ch;
+        const auto lots_it = position_detail_lots_.find(key);
+        if (lots_it != position_detail_lots_.end()) {
+            ch = h->apply_query_side_lots(dir, lots_it->second);
+        } else {
+            ch = h->apply_query_side(dir, snapshot);
+        }
         if (ch.long_changed) {
             push_position(*h, DZ_DIRECTION_LONG);
             any_change = true;
@@ -295,7 +372,7 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
         for (DzDirection dir : {DZ_DIRECTION_LONG, DZ_DIRECTION_SHORT}) {
             PositionQueryKey key{inst, static_cast<int8_t>(dir)};
             if (group.contains(key)) continue;
-            auto ch = h.apply_query_side(dir, 0, 0, 0.0);
+            auto ch = h.apply_query_side(dir, PositionSideSnapshot{});
             if ((dir == DZ_DIRECTION_LONG && ch.long_changed) ||
                 (dir == DZ_DIRECTION_SHORT && ch.short_changed)) {
                 push_position(h, dir, /*persist=*/false);  // 零帧只推不落库, 行由重灌 DELETE
@@ -354,6 +431,16 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
     }
     // 本次登录已判失败 (重试耗尽): 迟到/重复响应一律忽略, 不再触发任何查询.
     if (finalizer_.position_failed()) return false;
+    // 聚合快照 is_last 收口后（无论进入明细阶段、回退聚合还是直接应用），迟到/重复的
+    // 聚合分片一律忽略: 快照在 is_last 时已固定, 不得被迟到分片改写.
+    if (position_aggregate_sealed_ || position_query_stage_ == PositionQueryStage::kDetail) {
+        return false;
+    }
+    // 无在途聚合查询（测试直接注入快照 / 迟到响应）也按聚合阶段累加, 由 was_in_flight
+    // 决定是否需要明细查询：只有真实登录链发出的聚合查询才追加明细查询。
+    if (position_query_stage_ == PositionQueryStage::kIdle) {
+        position_query_stage_ = PositionQueryStage::kAggregate;
+    }
     // 只处理当前持仓 > 0 的行: CTP 会返回 Position=0 的「已全平」行 (其他字段可能非 0),
     // 它对今昨/总量没有贡献; 消失的合约由整组原子替换移除, 不落 0 量行.
     // 不再用 YdPosition 判行存在性——它是交易日开始时的静态昨仓, 不代表当前有持仓.
@@ -416,10 +503,60 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
                     // (多行合并也不能只累加 Position).
                     agg.volume += pos.volume;
                     agg.yd += pos.yd_volume;
-                    agg.cost += p.PositionCost;
-                    agg.volume_multiple = volume_multiple;
+                    if (volume_multiple > 0.0) agg.volume_multiple = volume_multiple;
                     agg.ctp_frozen += static_cast<int64_t>(p.LongFrozen) + p.ShortFrozen;
                     if (agg.exchange_id.empty()) agg.exchange_id = p.ExchangeID;
+                    // 两套成本分今/昨两桶累计（ADR 0092）：金额 → 均价在 apply_position_query
+                    // 统一除以 桶量 × 合约乘数。SHFE/INE 自身分今昨行；非 SHFE/INE 单行同时
+                    // 含今昨时用 PreSettlementPrice 拆出今仓持仓成本，拆不开则按量比例分摊。
+                    const auto add_bucket = [](PositionQueryBucket& bucket, int64_t volume,
+                                               double position_cost, double open_cost) {
+                        bucket.volume += volume;
+                        bucket.position_cost += position_cost;
+                        bucket.open_cost += open_cost;
+                    };
+                    if (volume_multiple <= 0.0) {
+                        // 缺合约乘数：两价均不可换算（留 0），桶量仍记，供后续今昨/冻结口径用。
+                        add_bucket(agg.today, pos.today_volume, 0.0, 0.0);
+                        add_bucket(agg.yd_bucket, pos.yd_volume, 0.0, 0.0);
+                    } else if (pos.today_volume > 0 && pos.yd_volume > 0) {
+                        double today_position_cost = 0.0;
+                        double today_open_cost = 0.0;
+                        double yd_position_cost = 0.0;
+                        double yd_open_cost = 0.0;
+                        bool split_ok = p.PreSettlementPrice > 0.0;
+                        if (split_ok) {
+                            // CTP PositionCost = 昨仓 × 昨结算价 × 乘数 + 今仓剩余开仓成本；
+                            // 今仓的持仓成本基准与开仓成本相同，可由两者相减得昨仓开仓成本。
+                            yd_position_cost = static_cast<double>(pos.yd_volume) *
+                                               p.PreSettlementPrice * volume_multiple;
+                            today_position_cost = p.PositionCost - yd_position_cost;
+                            today_open_cost = today_position_cost;
+                            yd_open_cost = p.OpenCost - today_position_cost;
+                            const double eps = 1e-6 * std::max({1.0, std::abs(p.PositionCost),
+                                                                std::abs(p.OpenCost)});
+                            split_ok = today_position_cost >= -eps && yd_open_cost >= -eps;
+                        }
+                        if (!split_ok) {
+                            // 降级：按量比例分摊（保持整行加权均价与聚合一致，不伪造精确分桶）。
+                            const double yd_ratio = static_cast<double>(pos.yd_volume) /
+                                                    static_cast<double>(pos.volume);
+                            yd_position_cost = p.PositionCost * yd_ratio;
+                            today_position_cost = p.PositionCost - yd_position_cost;
+                            yd_open_cost = p.OpenCost * yd_ratio;
+                            today_open_cost = p.OpenCost - yd_open_cost;
+                        } else {
+                            today_position_cost = std::max(0.0, today_position_cost);
+                            yd_open_cost = std::max(0.0, yd_open_cost);
+                        }
+                        add_bucket(agg.today, pos.today_volume, today_position_cost,
+                                   today_open_cost);
+                        add_bucket(agg.yd_bucket, pos.yd_volume, yd_position_cost, yd_open_cost);
+                    } else if (pos.today_volume > 0) {
+                        add_bucket(agg.today, pos.today_volume, p.PositionCost, p.OpenCost);
+                    } else {
+                        add_bucket(agg.yd_bucket, pos.yd_volume, p.PositionCost, p.OpenCost);
+                    }
                 }
             }
         }
@@ -443,6 +580,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
                      account_id_, error_id, f.is_last, error_msg);
     }
     if (f.is_last) {
+        const bool was_in_flight = position_query_in_flight_;
         position_query_in_flight_ = false;
         cancel_position_query_timeout_timer();
         query_channel_.note_position_query_done();
@@ -463,7 +601,17 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
                                              "unknown position direction");
             return false;
         }
+        // 真实在途查询的聚合快照自此封口；后续迟到分片不得再改写本轮累加器。
+        // 测试直接注入（非在途）不封口，以便同用例继续注入下一轮快照。
+        position_aggregate_sealed_ = was_in_flight;
+        // ADR 0092 Amend: 真实登录链的聚合快照成功后，再查逐笔持仓明细补齐批次；
+        // 空快照无需明细（无持仓可建桶）。明细失败/不一致由 begin 内部降级聚合批次。
+        if (was_in_flight && !position_query_agg_.empty()) {
+            return begin_position_detail_query(report_filter);
+        }
         position_query_ok_ = true;
+        position_query_stage_ = PositionQueryStage::kIdle;
+        position_detail_report_filter_ = nullptr;
         if (!position_rebuild_consumed_) {
             position_rebuild_consumed_ = true;
             apply_position_query(report_filter);
@@ -476,10 +624,388 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
     return false;
 }
 
+bool PositionBook::begin_position_detail_query(const ReportFilter& report_filter) {
+    position_query_stage_ = PositionQueryStage::kDetail;
+    reset_position_detail_state();
+    position_detail_report_filter_ = &report_filter;
+    req_qry_position_detail_once();
+    // 发送失败时 req_qry_position_detail_once 已同步回退聚合快照并完成阶段；
+    // 由返回值让 LoginFlow 继续发起资金查询，避免重复触发完成回调。
+    return position_query_stage_ == PositionQueryStage::kIdle;
+}
+
+void PositionBook::req_qry_position_detail_once() {
+    if (query_channel_.defer_query_if_pacer_busy(
+            [this]() {
+                if (state_machine_.state() != TdState::LoadingInstruments ||
+                    finalizer_.phase() != Phase::kQueryPosition ||
+                    position_query_stage_ != PositionQueryStage::kDetail) {
+                    return;
+                }
+                req_qry_position_detail_once();
+                // 延后发送失败属于异步收口：阶段已完成时推动下一笔查询。
+                if (position_query_stage_ == PositionQueryStage::kIdle && position_stage_done_cb_) {
+                    position_stage_done_cb_();
+                }
+            },
+            "position_detail")) {
+        return;
+    }
+    ++position_detail_token_;
+    query_channel_.snapshot_query_generation();
+    if (api_ == nullptr) {
+        SPDLOG_WARN(
+            "td position detail query skipped, fallback to aggregate lots | account={} "
+            "error=\"trader api is null\"",
+            account_id_);
+        query_channel_.note_position_detail_query_done();
+        finish_position_query_fallback(*position_detail_report_filter_, "api_null");
+        return;
+    }
+    const int ret = query_channel_.send_position_detail_query();
+    if (ret != 0) {
+        SPDLOG_WARN(
+            "td position detail query send failed, fallback to aggregate lots | account={} "
+            "ret={}",
+            account_id_, ret);
+        query_channel_.note_position_detail_query_done();
+        finish_position_query_fallback(*position_detail_report_filter_, "detail_query_send_failed");
+        return;
+    }
+    cancel_position_detail_timeout_timer();
+    const uint64_t gen = generation_;
+    const uint64_t token = position_detail_token_;
+    std::weak_ptr<void> weak = alive_token_;
+    position_detail_timeout_timer_id_ =
+        timer_queue_.schedule_after(position_detail_timeout_, [this, weak, gen, token]() {
+            if (weak.expired()) return;
+            if (gen != generation_) return;
+            position_detail_timeout_timer_id_ = 0;
+            if (token != position_detail_token_) return;
+            if (position_query_stage_ != PositionQueryStage::kDetail) return;
+            if (state_machine_.state() != TdState::LoadingInstruments ||
+                finalizer_.phase() != Phase::kQueryPosition) {
+                return;
+            }
+            on_position_detail_timeout();
+        });
+}
+
+void PositionBook::cancel_position_detail_timeout_timer() {
+    if (position_detail_timeout_timer_id_ != 0) {
+        timer_queue_.cancel(position_detail_timeout_timer_id_);
+        position_detail_timeout_timer_id_ = 0;
+    }
+}
+
+void PositionBook::reset_position_detail_state() {
+    cancel_position_detail_timeout_timer();
+    ++position_detail_token_;
+    position_detail_rows_.clear();
+    position_detail_lots_.clear();
+    position_detail_report_filter_ = nullptr;
+    position_detail_error_sticky_ = false;
+    position_detail_unusable_ = false;
+}
+
+void PositionBook::finish_position_query_fallback(const ReportFilter& report_filter,
+                                                  std::string_view log_reason) {
+    if (position_query_stage_ != PositionQueryStage::kDetail) return;
+    SPDLOG_WARN(
+        "td position detail unavailable, fallback to aggregate lots | account={} error=\"{}\"",
+        account_id_, log_reason);
+    query_channel_.note_position_detail_query_done();
+    reset_position_detail_state();
+    position_query_ok_ = true;
+    if (!position_rebuild_consumed_) {
+        position_rebuild_consumed_ = true;
+        apply_position_query(report_filter);
+    }
+    position_query_stage_ = PositionQueryStage::kIdle;
+    if (finalizer_.phase() == Phase::kQueryPosition) {
+        finalizer_.on_position_done();
+    }
+}
+
+void PositionBook::on_position_detail_timeout() {
+    if (position_query_stage_ != PositionQueryStage::kDetail ||
+        finalizer_.phase() != Phase::kQueryPosition ||
+        state_machine_.state() != TdState::LoadingInstruments) {
+        return;
+    }
+    SPDLOG_WARN(
+        "td qry position detail timeout, fallback to aggregate lots | account={} timeout_s={}",
+        account_id_, position_detail_timeout_.count());
+    if (position_detail_report_filter_ == nullptr) {
+        return;
+    }
+    finish_position_query_fallback(*position_detail_report_filter_, "detail_query_timeout");
+    if (position_stage_done_cb_) {
+        position_stage_done_cb_();
+    }
+}
+
+std::unordered_map<PositionBook::PositionQueryKey,
+                   PositionSideLots,
+                   PositionBook::PositionQueryKeyHash>
+PositionBook::reconcile_position_detail() {
+    using Key = PositionQueryKey;
+    std::unordered_map<Key, std::vector<const PositionDetailRow*>, PositionQueryKeyHash> by_key;
+    std::unordered_set<std::string> seen_keys;
+    for (const auto& row : position_detail_rows_) {
+        if (row.volume <= 0) continue;
+        if (is_spread_instrument(row.instrument_id)) {
+            SPDLOG_DEBUG(
+                "td position detail spread row skipped | account={} instrument={} volume={}",
+                account_id_, row.instrument_id, row.volume);
+            continue;
+        }
+        std::string row_key = row.instrument_id;
+        row_key.push_back('|');
+        row_key += std::to_string(static_cast<int>(row.direction));
+        row_key.push_back('|');
+        row_key += std::to_string(row.open_date);
+        row_key.push_back('|');
+        row_key += row.trade_id;
+        row_key.push_back('|');
+        row_key.push_back(row.hedge_flag);
+        row_key.push_back('|');
+        row_key.push_back(row.trade_type);
+        if (!seen_keys.insert(std::move(row_key)).second) {
+            SPDLOG_WARN(
+                "td position detail duplicate row, fallback to aggregate lots | account={} "
+                "instrument={} direction={} open_date={} trade_id={} error=\"duplicate_key\"",
+                account_id_, row.instrument_id, static_cast<int>(row.direction), row.open_date,
+                row.trade_id);
+            return {};
+        }
+        by_key[Key{row.instrument_id, row.direction}].push_back(&row);
+    }
+    std::unordered_map<Key, PositionSideLots, PositionQueryKeyHash> result;
+    if (by_key.empty() && !position_query_agg_.empty()) {
+        SPDLOG_WARN(
+            "td position detail empty, fallback to aggregate lots | account={} positions={}",
+            account_id_, position_query_agg_.size());
+        return result;
+    }
+    const auto bucket_prices_valid = [](const PositionPricePair& p, int64_t volume) {
+        if (volume <= 0) return true;
+        return std::isfinite(p.position_price) && std::isfinite(p.open_price) &&
+               p.position_price > 0.0 && p.open_price > 0.0;
+    };
+    const auto average_open_price = [](const std::vector<const PositionDetailRow*>& rows) {
+        double total = 0.0;
+        int64_t volume = 0;
+        for (const auto* r : rows) {
+            total += r->open_price * static_cast<double>(r->volume);
+            volume += r->volume;
+        }
+        return volume > 0 ? total / static_cast<double>(volume) : 0.0;
+    };
+    const auto row_less = [](const PositionDetailRow* a, const PositionDetailRow* b) {
+        if (a->open_date != b->open_date) return a->open_date < b->open_date;
+        const int cmp = compare_trade_id(a->trade_id, b->trade_id);
+        if (cmp != 0) return cmp < 0;
+        return a->arrival_order < b->arrival_order;
+    };
+    for (const auto& [key, agg] : position_query_agg_) {
+        if (agg.volume <= 0) continue;
+        const auto it = by_key.find(key);
+        if (it == by_key.end()) {
+            SPDLOG_WARN(
+                "td position detail missing, fallback to aggregate lots | account={} "
+                "instrument={} direction={} volume={} error=\"detail_missing\"",
+                account_id_, key.instrument_id, static_cast<int>(key.direction), agg.volume);
+            continue;
+        }
+        std::vector<const PositionDetailRow*> today_rows;
+        std::vector<const PositionDetailRow*> yd_rows;
+        int64_t today_volume = 0;
+        int64_t yd_volume = 0;
+        for (const auto* r : it->second) {
+            if (trading_day_ > 0 && r->open_date == trading_day_) {
+                today_rows.push_back(r);
+                today_volume += r->volume;
+            } else {
+                yd_rows.push_back(r);
+                yd_volume += r->volume;
+            }
+        }
+        if (today_volume != agg.today.volume || yd_volume != agg.yd_bucket.volume) {
+            SPDLOG_WARN(
+                "td position detail volume mismatch, fallback to aggregate lots | account={} "
+                "instrument={} direction={} today_volume={} yd_volume={} agg_today={} "
+                "agg_yd={} error=\"volume_mismatch\"",
+                account_id_, key.instrument_id, static_cast<int>(key.direction), today_volume,
+                yd_volume, agg.today.volume, agg.yd_bucket.volume);
+            continue;
+        }
+        const PositionPricePair today_prices = bucket_price_pair(agg.today, agg.volume_multiple);
+        const PositionPricePair yd_prices = bucket_price_pair(agg.yd_bucket, agg.volume_multiple);
+        if (!bucket_prices_valid(today_prices, agg.today.volume) ||
+            !bucket_prices_valid(yd_prices, agg.yd_bucket.volume)) {
+            SPDLOG_WARN(
+                "td position detail aggregate prices unavailable, fallback to aggregate lots | "
+                "account={} instrument={} direction={} error=\"aggregate_price_zero\"",
+                account_id_, key.instrument_id, static_cast<int>(key.direction));
+            continue;
+        }
+        const double today_avg = average_open_price(today_rows);
+        const double yd_avg = average_open_price(yd_rows);
+        if (today_volume > 0 && (!prices_close(today_avg, today_prices.open_price) ||
+                                 !prices_close(today_avg, today_prices.position_price))) {
+            SPDLOG_WARN(
+                "td position detail open cost mismatch, fallback to aggregate lots | account={} "
+                "instrument={} direction={} bucket=today detail_avg={} agg_open={} "
+                "agg_position={} error=\"open_cost_mismatch\"",
+                account_id_, key.instrument_id, static_cast<int>(key.direction), today_avg,
+                today_prices.open_price, today_prices.position_price);
+            continue;
+        }
+        if (yd_volume > 0 && !prices_close(yd_avg, yd_prices.open_price)) {
+            SPDLOG_WARN(
+                "td position detail open cost mismatch, fallback to aggregate lots | account={} "
+                "instrument={} direction={} bucket=yd detail_avg={} agg_open={} "
+                "error=\"open_cost_mismatch\"",
+                account_id_, key.instrument_id, static_cast<int>(key.direction), yd_avg,
+                yd_prices.open_price);
+            continue;
+        }
+        std::sort(today_rows.begin(), today_rows.end(), row_less);
+        std::sort(yd_rows.begin(), yd_rows.end(), row_less);
+        PositionSideLots lots;
+        for (const auto* r : yd_rows) {
+            lots.yd.push_back(PositionOpenLot{r->volume, r->open_price, yd_prices.position_price});
+        }
+        for (const auto* r : today_rows) {
+            lots.today.push_back(PositionOpenLot{r->volume, r->open_price, r->open_price});
+        }
+        result.emplace(key, std::move(lots));
+    }
+    for (const auto& [key, rows] : by_key) {
+        if (position_query_agg_.contains(key)) continue;
+        SPDLOG_WARN(
+            "td position detail without aggregate row ignored | account={} instrument={} "
+            "direction={} rows={} error=\"orphan_detail\"",
+            account_id_, key.instrument_id, static_cast<int>(key.direction), rows.size());
+    }
+    return result;
+}
+
+bool PositionBook::handle_detail_response(const OnRspQryInvestorPositionDetailField& f,
+                                          const ReportFilter& report_filter) {
+    if (!query_channel_.query_generation_current() ||
+        f.request_id != query_channel_.position_detail_request_id()) {
+        return false;
+    }
+    if (position_query_stage_ != PositionQueryStage::kDetail) return false;
+    if (finalizer_.position_failed() || finalizer_.phase() != Phase::kQueryPosition) return false;
+    if (f.investor_position_detail) {
+        const auto& d = *f.investor_position_detail;
+        const auto mark_unusable = [&](std::string_view reason) {
+            if (position_detail_unusable_) return;
+            position_detail_unusable_ = true;
+            SPDLOG_WARN(
+                "td position detail row unusable, fallback to aggregate lots | account={} "
+                "instrument={} error=\"{}\"",
+                account_id_, trim_ctp_field(d.InstrumentID), reason);
+        };
+        const int64_t volume = static_cast<int64_t>(d.Volume);
+        if (volume < 0) {
+            mark_unusable("negative_volume");
+        } else if (volume > 0) {
+            const std::string instrument_id = trim_ctp_field(d.InstrumentID);
+            const std::string trade_id = trim_ctp_field(d.TradeID);
+            const std::string open_date_text = trim_ctp_field(d.OpenDate);
+            const int32_t open_date = parse_ctp_date(open_date_text.c_str());
+            const std::string trading_day_text = trim_ctp_field(d.TradingDay);
+            if (instrument_id.empty()) {
+                mark_unusable("empty_instrument");
+            } else if (trade_id.empty()) {
+                mark_unusable("empty_trade_id");
+            } else if (trading_day_ <= 0 || open_date == DZ_DATE_NA || open_date > trading_day_) {
+                mark_unusable("invalid_open_date");
+            } else {
+                bool row_ok = true;
+                if (!trading_day_text.empty()) {
+                    const int32_t detail_trading_day = parse_ctp_date(trading_day_text.c_str());
+                    if (detail_trading_day != DZ_DATE_NA && detail_trading_day != trading_day_) {
+                        mark_unusable("trading_day_mismatch");
+                        row_ok = false;
+                    }
+                }
+                if (row_ok && (!std::isfinite(d.OpenPrice) || d.OpenPrice <= 0.0)) {
+                    mark_unusable("invalid_open_price");
+                    row_ok = false;
+                }
+                if (row_ok) {
+                    DzDirection direction = DZ_DIRECTION_UNKNOWN;
+                    if (d.Direction == THOST_FTDC_D_Buy) {
+                        direction = DZ_DIRECTION_LONG;
+                    } else if (d.Direction == THOST_FTDC_D_Sell) {
+                        direction = DZ_DIRECTION_SHORT;
+                    }
+                    if (direction == DZ_DIRECTION_UNKNOWN) {
+                        mark_unusable("unknown_direction");
+                    } else {
+                        PositionDetailRow row;
+                        row.instrument_id = instrument_id;
+                        row.direction = static_cast<int8_t>(direction);
+                        row.open_date = open_date;
+                        row.trade_id = trade_id;
+                        row.hedge_flag = d.HedgeFlag;
+                        row.trade_type = d.TradeType;
+                        row.volume = volume;
+                        row.open_price = d.OpenPrice;
+                        row.arrival_order = position_detail_rows_.size();
+                        position_detail_rows_.push_back(std::move(row));
+                    }
+                }
+            }
+        }
+    }
+    const bool error_chunk = f.rsp_info && f.rsp_info->ErrorID != 0;
+    if (error_chunk) {
+        const int error_id = f.rsp_info->ErrorID;
+        const std::string error_msg = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
+        position_detail_error_sticky_ = true;
+        SPDLOG_ERROR(
+            "td qry position detail error chunk | account={} error_id={} is_last={} "
+            "error=\"{}\"",
+            account_id_, error_id, f.is_last, error_msg);
+    }
+    if (!f.is_last) return false;
+    cancel_position_detail_timeout_timer();
+    ++position_detail_token_;
+    query_channel_.note_position_detail_query_done();
+    if (position_detail_error_sticky_ || position_detail_unusable_) {
+        const char* reason =
+            position_detail_error_sticky_ ? "detail_query_error" : "detail_rows_unusable";
+        finish_position_query_fallback(report_filter, reason);
+        return position_query_stage_ == PositionQueryStage::kIdle;
+    }
+    position_detail_lots_ = reconcile_position_detail();
+    position_query_ok_ = true;
+    if (!position_rebuild_consumed_) {
+        position_rebuild_consumed_ = true;
+        apply_position_query(report_filter);
+    }
+    reset_position_detail_state();
+    position_query_stage_ = PositionQueryStage::kIdle;
+    if (finalizer_.phase() == Phase::kQueryPosition) {
+        finalizer_.on_position_done();
+        return true;
+    }
+    return false;
+}
+
 void PositionBook::req_qry_investor_position() {
     // 登录 / 重连后的基准查询起点: 重置重试预算, 开始首次尝试 (ADR 0049 决策 3).
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
+    position_query_stage_ = PositionQueryStage::kIdle;
+    position_aggregate_sealed_ = false;
+    reset_position_detail_state();
     position_query_retries_ = 0;
     req_qry_investor_position_once();
 }
@@ -506,6 +1032,9 @@ void PositionBook::req_qry_investor_position_once() {
     position_query_error_sticky_ = false;
     position_query_error_id_ = 0;
     position_query_error_message_.clear();
+    position_query_stage_ = PositionQueryStage::kAggregate;
+    position_aggregate_sealed_ = false;
+    reset_position_detail_state();
     position_query_in_flight_ = true;
     // 交易接口缺失 = 环境异常（登录链必有 api_）。
     if (api_ == nullptr) {
@@ -563,6 +1092,8 @@ void PositionBook::on_position_query_attempt_failed(TdFailureCode code,
     position_query_ok_ = false;
     query_channel_.note_position_query_done();
     cancel_position_query_timeout_timer();
+    position_query_stage_ = PositionQueryStage::kIdle;
+    reset_position_detail_state();
     if (position_query_retry_allowed(position_query_retries_)) {
         ++position_query_retries_;
         SPDLOG_WARN(
@@ -628,6 +1159,23 @@ void PositionBook::cancel_position_query_timeout_timer() {
 void PositionBook::handle_query_error(int ctp_request_id,
                                       int error_id,
                                       const std::string& error_msg) {
+    if (position_query_stage_ == PositionQueryStage::kDetail &&
+        finalizer_.phase() == Phase::kQueryPosition &&
+        query_channel_.position_detail_request_id() != 0 &&
+        ctp_request_id == query_channel_.position_detail_request_id()) {
+        SPDLOG_WARN(
+            "td qry position detail error response, fallback to aggregate lots | account={} "
+            "error_id={} error=\"{}\"",
+            account_id_, error_id, error_msg);
+        if (position_detail_report_filter_ != nullptr) {
+            finish_position_query_fallback(*position_detail_report_filter_,
+                                           "detail_query_rejected");
+            if (position_stage_done_cb_) {
+                position_stage_done_cb_();
+            }
+        }
+        return;
+    }
     if (!position_query_in_flight_ || finalizer_.phase() != Phase::kQueryPosition) {
         SPDLOG_WARN("td stale position query error ignored | account={} request_id={}", account_id_,
                     ctp_request_id);
@@ -656,11 +1204,17 @@ void PositionBook::reset_for_login_query() {
     position_query_ok_ = false;
     position_rebuild_consumed_ = false;
     position_query_group_.clear();
+    position_query_stage_ = PositionQueryStage::kIdle;
+    position_aggregate_sealed_ = false;
+    reset_position_detail_state();
 }
 
 void PositionBook::on_disconnect() {
     position_baseline_ready_ = false;
     position_query_in_flight_ = false;
+    position_query_stage_ = PositionQueryStage::kIdle;
+    position_aggregate_sealed_ = false;
+    reset_position_detail_state();
 }
 
 void PositionBook::on_front_disconnected() {
@@ -670,6 +1224,9 @@ void PositionBook::on_front_disconnected() {
     position_query_retries_ = 0;
     position_baseline_ready_ = false;
     position_query_in_flight_ = false;
+    position_query_stage_ = PositionQueryStage::kIdle;
+    position_aggregate_sealed_ = false;
+    reset_position_detail_state();
     // 清空持仓 map, 重连后主动查询重建 (设计 §6)
     holdings_.clear();
 }
@@ -677,6 +1234,7 @@ void PositionBook::on_front_disconnected() {
 void PositionBook::cancel_query_timers() {
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
+    cancel_position_detail_timeout_timer();
 }
 
 }  // namespace dztrader::ctp

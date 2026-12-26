@@ -411,6 +411,7 @@ TEST_F(TdPositionsQueryTest, RowShapeExact) {
                      .today_volume = 1,
                      .yd_volume = 1,
                      .price = 3512.35,
+                     .open_price = 3510.25,
                      .seq = 1844});
 
     const auto body = run({});
@@ -428,6 +429,7 @@ TEST_F(TdPositionsQueryTest, RowShapeExact) {
     EXPECT_EQ(row.at("today_volume").get<int>(), 1);
     EXPECT_EQ(row.at("yd_volume").get<int>(), 1);
     EXPECT_DOUBLE_EQ(row.at("price").get<double>(), 3512.35);
+    EXPECT_DOUBLE_EQ(row.at("open_price").get<double>(), 3510.25);
     EXPECT_EQ(row.at("price_decimals").get<int>(), 1) << "price_tick=0.5 → 1";
     EXPECT_EQ(row.at("seq").get<uint64_t>(), 1844U);
 
@@ -457,6 +459,16 @@ TEST_F(TdPositionsQueryTest, PriceDecimalsFallBackToPriceWhenNoInstrument) {
     ASSERT_TRUE(body.has_value());
     ASSERT_EQ(body->at("items").size(), 1U);
     // 查不到合约 → 用价格最简十进制表示的小数位兜底（契约 rest §2.9.6）。
+    EXPECT_EQ(body->at("items")[0].at("price_decimals").get<int>(), 2);
+}
+
+TEST_F(TdPositionsQueryTest, PriceDecimalsFallBackToOpenPriceWhenPositionPriceIsZero) {
+    create_db();
+    insert_position({.instrument_id = "unknown_inst", .price = 0.0, .open_price = 3512.35});
+
+    const auto body = run({});
+    ASSERT_TRUE(body.has_value());
+    ASSERT_EQ(body->at("items").size(), 1U);
     EXPECT_EQ(body->at("items")[0].at("price_decimals").get<int>(), 2);
 }
 

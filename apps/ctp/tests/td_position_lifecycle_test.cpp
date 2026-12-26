@@ -105,6 +105,8 @@ protected:
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
     dztrader::ctp::test::TwoPersistWriters writers_;
+    /// 登录日装载读取交易库（与 `td_scenario_fixture.h` 同口径；登录链用例需要非空提供者）。
+    std::unique_ptr<SQLite::Database> read_db_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
 
@@ -201,11 +203,14 @@ protected:
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
         writers_.start(dir_);
+        read_db_ = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READONLY);
+        read_db_->exec("PRAGMA busy_timeout=5000");
 
         harness_ = make_harness();
         ASSERT_NE(harness_->fake_api(), nullptr)
             << "TestHarness must hold the fake CTP API created by the constructor factory";
         session_ = &harness_->session();
+        session_->set_read_db_provider([this]() -> SQLite::Database* { return read_db_.get(); });
         // 交易日固定，避免断言随真实当天漂移（会话用它填 DzPositionInfo.date）。
         session_->set_trading_day(kDay);
         // 帧读取器必须在任何写帧动作之前创建（见成员注释）。
@@ -216,6 +221,7 @@ protected:
         session_ = nullptr;
         harness_.reset();  // 先触发会话析构（disconnect → api_->Release()），再停 writers
         reader_.reset();
+        read_db_.reset();
         writers_.stop();
         queue_.reset();
         sem_.reset();
@@ -248,6 +254,16 @@ protected:
             return q.getColumn(0).getString();
         }
         return {};
+    }
+
+    double scalar_double(const std::string& sql) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getDouble();
+        }
+        return 0.0;
     }
 
     /// 行情库标量查询（#643：合约字典落在 market.db）。
@@ -340,10 +356,17 @@ protected:
 
         advance_clock(1100);
         const size_t account_baseline = backend().trading_account_query_requests.size();
+        const size_t detail_baseline = backend().position_detail_query_requests.size();
         OnRspQryInvestorPositionField position =
             position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true);
         position.request_id = position_request_id;
         session_->on_rsp_qry_investor_position(position);
+        ASSERT_EQ(backend().position_detail_query_requests.size(), detail_baseline + 1)
+            << "premise: the position detail query must be sent after the aggregate snapshot";
+        // 越过查询闸门最小间隔，让明细收口后发起的资金查询立即发出。
+        advance_clock(1100);
+        ASSERT_GE(deliver_empty_position_detail_last(), 0)
+            << "premise: the position detail query must be in flight";
         ASSERT_EQ(backend().trading_account_query_requests.size(), account_baseline + 1)
             << "premise: the account query must be sent";
         const int account_request_id = backend().trading_account_query_requests.back().request_id;
@@ -443,7 +466,9 @@ protected:
                                                       bool is_last,
                                                       char posi_direction = THOST_FTDC_PD_Long,
                                                       const char* exchange_id = "CFFEX",
-                                                      int32_t yd_static = -1) {
+                                                      int32_t yd_static = -1,
+                                                      double open_cost = -1.0,
+                                                      double pre_settlement = -1.0) {
         OnRspQryInvestorPositionField f{};
         CThostFtdcInvestorPositionField p{};
         std::strcpy(p.InstrumentID, instrument.c_str());
@@ -453,6 +478,8 @@ protected:
         p.TodayPosition = volume - yd;
         p.YdPosition = yd_static >= 0 ? yd_static : yd;
         p.PositionCost = cost;
+        p.OpenCost = open_cost >= 0.0 ? open_cost : cost;
+        p.PreSettlementPrice = pre_settlement >= 0.0 ? pre_settlement : 0.0;
         p.PosiDirection = posi_direction;
         f.investor_position = p;
         f.is_last = is_last;
@@ -512,6 +539,88 @@ protected:
         flush_persist();
     }
 
+    /// 经假 CTP 后端的默认登录链（含持仓聚合 + 持仓明细）走到 Ready（虚拟时钟推进）。
+    void drive_login_to_ready_with_backend() {
+        session_->advance_login_chain_for_test(TdState::Connected);
+        session_->request_authenticate_for_test();
+        ASSERT_TRUE(harness_->pump_until([this] { return session_->is_ready(); }))
+            << "the login chain must reach Ready through the fake CTP pump";
+        ASSERT_EQ(session_->state(), TdState::Ready);
+    }
+
+    /// 快期对照样本（cu2701 空头）：昨仓 4 手开仓价 92420/92410/92420×2（均价 92417.5），
+    /// 昨结算 94920、乘数 5。聚合快照只有 4 手均价 + 逐笔明细行；明细行可按需删改用于
+    /// 对账降级用例。
+    test::FakePositionDetailSeed cu2701_detail(const char* trade_id,
+                                               int32_t volume,
+                                               double open_price) {
+        test::FakePositionDetailSeed d;
+        d.instrument_id = "cu2701";
+        d.exchange_id = "SHFE";
+        d.direction = THOST_FTDC_D_Sell;
+        d.open_date = "20261008";
+        d.trade_id = trade_id;
+        d.volume = volume;
+        d.open_price = open_price;
+        return d;
+    }
+
+    void seed_cu2701_backend(bool with_details) {
+        test::FakeInstrumentSeed inst;
+        inst.instrument_id = "cu2701";
+        inst.exchange_id = "SHFE";
+        inst.volume_multiple = 5;
+        backend().instruments = {inst};
+        test::FakePositionSeed pos;
+        pos.instrument_id = "cu2701";
+        pos.exchange_id = "SHFE";
+        pos.posi_direction = THOST_FTDC_PD_Short;
+        pos.position = 4;
+        pos.today_position = 0;
+        pos.yd_position = 4;
+        pos.position_cost = 4.0 * 5.0 * 94920.0;
+        pos.open_cost = 4.0 * 5.0 * 92417.5;
+        pos.pre_settlement_price = 94920.0;
+        backend().positions = {pos};
+        if (with_details) {
+            backend().position_details = {cu2701_detail("286251", 1, 92420.0),
+                                          cu2701_detail("286508", 1, 92410.0),
+                                          cu2701_detail("286588", 2, 92420.0)};
+        }
+    }
+
+    /// 注入快期 21:15（seq≤590）前的四笔成交：两笔今开 @95540、平今 1 @95560、
+    /// 平昨 1 @95500。FIFO 扣最早 92420 后剩 3 手昨仓 + 1 手今仓。
+    void apply_cu2701_close_sequence() {
+        session_->on_rtn_trade(trade_row("cu2701", "T101", 1, 95540.0, "SHFE", THOST_FTDC_D_Sell));
+        session_->on_rtn_trade(trade_row("cu2701", "T102", 1, 95540.0, "SHFE", THOST_FTDC_D_Sell));
+        OnRtnTradeField close_today =
+            trade_row("cu2701", "T103", 1, 95560.0, "SHFE", THOST_FTDC_D_Buy);
+        close_today.trade.OffsetFlag = THOST_FTDC_OF_CloseToday;
+        session_->on_rtn_trade(close_today);
+        OnRtnTradeField close_yd =
+            trade_row("cu2701", "T104", 1, 95500.0, "SHFE", THOST_FTDC_D_Buy);
+        close_yd.trade.OffsetFlag = THOST_FTDC_OF_CloseYesterday;
+        session_->on_rtn_trade(close_yd);
+        flush_persist();
+    }
+
+    /// 交付「无明细行」的成功末片（默认明细种子为空 = 聚合回退），返回在途明细请求 id；
+    /// 尚未发出明细查询时返回 -1。调用方需已越过 QueryPacer 最小间隔（后续资金查询立即发出）。
+    int deliver_empty_position_detail_last() {
+        auto& requests = backend().position_detail_query_requests;
+        if (requests.empty()) return -1;
+        OnRspQryInvestorPositionDetailField detail{};
+        CThostFtdcRspInfoField ok{};
+        ok.ErrorID = 0;
+        detail.rsp_info = ok;
+        detail.request_id = requests.back().request_id;
+        detail.is_last = true;
+        detail.account_id = "acc1";
+        session_->on_rsp_qry_investor_position_detail(detail);
+        return detail.request_id;
+    }
+
     /// 一条结算单确认响应 (#790)。`confirm_date` = 柜台确认日期（"YYYYMMDD"；nullptr =
     /// 响应不带实体、无交易日可读）；`error_id` != 0 = 柜台拒绝。
     /// 响应接受判据 = 会话代际 + 同一会话交易日（`ConfirmDate` 与会话交易日比对），
@@ -544,20 +653,24 @@ protected:
     static OnRspQryInstrumentField instrument_row(const std::string& instrument,
                                                   const char* exchange_id,
                                                   char product_class = THOST_FTDC_PC_Futures,
-                                                  int request_id = 0) {
+                                                  int request_id = 0,
+                                                  int32_t volume_multiple = 300) {
         dztrader::ctp::test::InstrumentRowSeed seed;
         seed.instrument = instrument;
         seed.exchange_id = exchange_id;
         seed.product_class = product_class;
         seed.request_id = request_id;
+        seed.volume_multiple = volume_multiple;
         return dztrader::ctp::test::make_instrument_row(seed);
     }
 
     /// 登记一条合约（会话据 product_class 判定套利/组合合约）。
     void register_instrument(const std::string& instrument,
                              const char* exchange_id,
-                             char product_class = THOST_FTDC_PC_Futures) {
-        session_->on_rsp_qry_instrument(instrument_row(instrument, exchange_id, product_class));
+                             char product_class = THOST_FTDC_PC_Futures,
+                             int32_t volume_multiple = 300) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(instrument, exchange_id, product_class, 0, volume_multiple));
         flush_persist();
     }
 
@@ -892,7 +1005,7 @@ TEST_F(TdPositionLifecycleTest, DceGenericCloseSequenceKeepsTodayBucket) {
     // SimNow 实盘样本（jm2701，2026-12-25）：基准空 15 手全昨仓；随后两笔通用 Close 平仓
     // 都按 DCE 先开先平扣减昨仓，卖开 1 手留在今仓。最终应为 总 14 / 今 1 / 昨 13；
     // 若按今→昨溢出，会写成 总 14 / 今 0 / 昨 14。
-    register_instrument("jm2701", "DCE");
+    register_instrument("jm2701", "DCE", THOST_FTDC_PC_Futures, 60);
     backend().trading_account_query_return_code = -1;  // 资金查询发送被拒 → 失败降级
     feed_position_snapshot({position_row("jm2701", 15, 15, 15.0 * 60.0 * 1539.0, /*is_last=*/true,
                                          THOST_FTDC_PD_Short, /*exchange_id=*/"DCE")});
@@ -916,6 +1029,20 @@ TEST_F(TdPositionLifecycleTest, DceGenericCloseSequenceKeepsTodayBucket) {
     EXPECT_EQ(scalar_int("SELECT yd_volume FROM positions WHERE instrument_id='jm2701' AND"
                          " direction=-1"),
               13);
+    // 双均价（ADR 0092）：两次平仓都按先开先平扣成本，最后剩 13 手昨仓 @1539 +
+    // 1 手今仓 @1536 → 均价 = 21543 / 14；旧实现平仓不改价会停在 1538.8。
+    const auto frames = dztrader::test::read_frames(*reader_);
+    const auto pos = dztrader::test::last_position_frame(frames, "jm2701", DZ_DIRECTION_SHORT);
+    ASSERT_TRUE(pos.has_value());
+    const double expected = 21543.0 / 14.0;
+    EXPECT_DOUBLE_EQ(pos->price, expected);
+    EXPECT_DOUBLE_EQ(pos->open_price, expected);
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(price * 14) AS INTEGER) FROM positions"
+                         " WHERE instrument_id='jm2701' AND direction=-1"),
+              21543);
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(open_price * 14) AS INTEGER) FROM positions"
+                         " WHERE instrument_id='jm2701' AND direction=-1"),
+              21543);
 }
 
 TEST_F(TdPositionLifecycleTest, ShfeTwoRowQueryAggregatesTodayRowAndYesterdayRow) {
@@ -933,6 +1060,205 @@ TEST_F(TdPositionLifecycleTest, ShfeTwoRowQueryAggregatesTodayRowAndYesterdayRow
     EXPECT_EQ(scalar_int("SELECT volume FROM positions WHERE date='20261009'"), 8);
     EXPECT_EQ(scalar_int("SELECT today_volume FROM positions WHERE date='20261009'"), 5);
     EXPECT_EQ(scalar_int("SELECT yd_volume FROM positions WHERE date='20261009'"), 3);
+}
+
+TEST_F(TdPositionLifecycleTest, QueryMixedRowSplitsPositionAndOpenCostBySettlementPrice) {
+    // 非 SHFE/INE 单行同时含今昨仓（IF2506：今 6 / 昨 4，乘数 300，昨结算 3800）：
+    // PositionCost = 今 6×3900×300 + 昨 4×3800×300；OpenCost = 今 6×3900×300 + 昨 4×3700×300。
+    // 两套均价 = 持仓均价 3860 / 开仓均价 3820；两桶分别可继续按先开先平维护。
+    register_instrument("IF2506", "CFFEX");
+    backend().trading_account_query_return_code = -1;  // 资金查询发送被拒 → 失败降级
+    feed_position_snapshot({position_row("IF2506", 10, 4, 11580000.0, /*is_last=*/true,
+                                         THOST_FTDC_PD_Long, /*exchange_id=*/"CFFEX", -1,
+                                         /*open_cost=*/11460000.0,
+                                         /*pre_settlement=*/3800.0)});
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(price) AS INTEGER) FROM positions"
+                         " WHERE date='20261009'"),
+              3860);
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(open_price) AS INTEGER) FROM positions"
+                         " WHERE date='20261009'"),
+              3820);
+
+    const auto frames = dztrader::test::read_frames(*reader_);
+    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_DOUBLE_EQ(pos->price, 3860.0);
+    EXPECT_DOUBLE_EQ(pos->open_price, 3820.0);
+}
+
+TEST_F(TdPositionLifecycleTest, QueryShfeRowsKeepEachBucketsPositionAndOpenPrice) {
+    // SHFE 今/昨各一行，各自带 PositionCost 与 OpenCost：今 5 手 @3500/3400，昨 3 手 @3300/3200。
+    // 聚合后：持仓均价 = (5×3500+3×3300)/8 = 3425；开仓均价 = (5×3400+3×3200)/8 = 3325。
+    register_instrument("rb2510", "SHFE");
+    backend().trading_account_query_return_code = -1;  // 资金查询发送被拒 → 失败降级
+    feed_position_snapshot({
+        position_row("rb2510", 5, 0, 5.0 * 300.0 * 3500.0, /*is_last=*/false, THOST_FTDC_PD_Long,
+                     /*exchange_id=*/"SHFE", -1, /*open_cost=*/5.0 * 300.0 * 3400.0),
+        position_row("rb2510", 3, 3, 3.0 * 300.0 * 3300.0, /*is_last=*/true, THOST_FTDC_PD_Long,
+                     /*exchange_id=*/"SHFE", -1, /*open_cost=*/3.0 * 300.0 * 3200.0),
+    });
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(price) AS INTEGER) FROM positions"
+                         " WHERE date='20261009'"),
+              3425);
+    EXPECT_EQ(scalar_int("SELECT CAST(ROUND(open_price) AS INTEGER) FROM positions"
+                         " WHERE date='20261009'"),
+              3325);
+
+    const auto frames = dztrader::test::read_frames(*reader_);
+    const auto pos = dztrader::test::last_position_frame(frames, "rb2510", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_DOUBLE_EQ(pos->price, 3425.0);
+    EXPECT_DOUBLE_EQ(pos->open_price, 3325.0);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailPerLotLotsMatchKuaiqiAfterShfePartialClose) {
+    // 快期实盘样本（cu2701 空，2026-12-25 夜盘）：登录聚合快照只有 4 手昨仓均价，
+    // 持仓明细提供 92420/92410/92420×2 四笔批次；先开先平扣最早的 1 手 @92420 后，
+    // 开仓均价 = 93197.5、持仓均价 = 95075；再今开 1 手 @95700 后 = 93698.0 / 95200。
+    // 未接明细时聚合单批按均价 92417.5 扣减，会算出 93198.125 / 93698.5（差 0.625 / 0.5）。
+    seed_cu2701_backend(/*with_details=*/true);
+    drive_login_to_ready_with_backend();
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "premise: the login chain must query position details";
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     94920.0);
+    (void)dztrader::test::read_frames(*reader_);  // 丢弃登录基准帧，只看成交增量
+
+    apply_cu2701_close_sequence();
+    {
+        const auto frames = dztrader::test::read_frames(*reader_);
+        const auto pos = dztrader::test::last_position_frame(frames, "cu2701", DZ_DIRECTION_SHORT);
+        ASSERT_TRUE(pos.has_value());
+        EXPECT_EQ(pos->volume, 4);
+        EXPECT_EQ(pos->today_volume, 1);
+        EXPECT_EQ(pos->yd_volume, 3);
+        EXPECT_DOUBLE_EQ(pos->open_price, 93197.5);
+        EXPECT_DOUBLE_EQ(pos->price, 95075.0);
+    }
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     93197.5);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     95075.0);
+
+    session_->on_rtn_trade(trade_row("cu2701", "T105", 1, 95700.0, "SHFE", THOST_FTDC_D_Sell));
+    flush_persist();
+    const auto frames = dztrader::test::read_frames(*reader_);
+    const auto pos = dztrader::test::last_position_frame(frames, "cu2701", DZ_DIRECTION_SHORT);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_EQ(pos->volume, 5);
+    EXPECT_EQ(pos->today_volume, 2);
+    EXPECT_EQ(pos->yd_volume, 3);
+    EXPECT_DOUBLE_EQ(pos->open_price, 93698.0);
+    EXPECT_DOUBLE_EQ(pos->price, 95200.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     93698.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     95200.0);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailRejectedFallsBackToAggregateLots) {
+    seed_cu2701_backend(/*with_details=*/true);
+    backend().push_step(test::FakeRequestKind::kQryInvestorPositionDetail,
+                        test::FakeStep::reject(31, "detail rejected"));
+    drive_login_to_ready_with_backend();
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u);
+    EXPECT_TRUE(session_->position_query_ok());
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    // 明细拒绝 → 回退聚合单批（4 手 @92417.5），登录照常到 Ready。
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
+    (void)dztrader::test::read_frames(*reader_);
+
+    // 回退路径仍按聚合均价近似扣减（旧已知限制），不伪造逐笔精度。
+    apply_cu2701_close_sequence();
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     93198.125);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     95075.0);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailVolumeMismatchFallsBackToAggregateLots) {
+    seed_cu2701_backend(/*with_details=*/true);
+    // 明细合计 3 手 ≠ 聚合昨仓 4 手：对账失败必须回退聚合批次，不能拿不完整明细建桶。
+    backend().position_details[2].volume = 1;
+    drive_login_to_ready_with_backend();
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u);
+    EXPECT_TRUE(session_->position_query_ok());
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(scalar_int("SELECT yd_volume FROM positions"
+                         " WHERE instrument_id='cu2701' AND direction=-1"),
+              4);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailTimeoutFallsBackAndContinuesLogin) {
+    seed_cu2701_backend(/*with_details=*/true);
+    backend().push_step(test::FakeRequestKind::kQryInvestorPositionDetail,
+                        test::FakeStep::timeout());
+    session_->set_position_detail_query_timeout_for_test(std::chrono::seconds(0));
+    session_->advance_login_chain_for_test(TdState::Connected);
+    session_->request_authenticate_for_test();
+    ASSERT_TRUE(harness_->pump_until(
+        [this] { return backend().position_detail_query_requests.size() == 1; }));
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+    EXPECT_TRUE(backend().trading_account_query_requests.empty())
+        << "the account query must wait for the detail stage";
+    EXPECT_TRUE(backend().pending_callback_count() == 0u) << "timeout step yields no response";
+    ASSERT_FALSE(timer_queue_.empty()) << "the detail-query watchdog must be scheduled";
+
+    // 越过 pacer 最小间隔后让排定的看门狗到点（0s 缩时 + 真 TimerQueue::tick）：
+    // 回退聚合批次并推动资金查询。
+    advance_clock(1100);
+    timer_queue_.tick();
+    EXPECT_EQ(backend().trading_account_query_requests.size(), 1u);
+    flush_persist();
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
+
+    ASSERT_TRUE(harness_->pump_until([this] { return session_->is_ready(); }));
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_TRUE(session_->position_query_ok());
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailOnRspErrorFallsBackAndContinuesLogin) {
+    seed_cu2701_backend(/*with_details=*/true);
+    backend().push_step(test::FakeRequestKind::kQryInvestorPositionDetail,
+                        test::FakeStep::rsp_error(31, "detail rejected"));
+    drive_login_to_ready_with_backend();
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u);
+    EXPECT_TRUE(session_->position_query_ok());
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionDetailSendFailureFallsBackAndContinuesLogin) {
+    seed_cu2701_backend(/*with_details=*/true);
+    backend().position_detail_query_return_code = -1;
+    drive_login_to_ready_with_backend();
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "the rejected send is still recorded by the fake API";
+    EXPECT_TRUE(session_->position_query_ok());
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT open_price FROM positions"
+                                   " WHERE instrument_id='cu2701' AND direction=-1"),
+                     92417.5);
 }
 
 TEST_F(TdPositionLifecycleTest, ZeroPositionRowIsNotWrittenAsZeroVolumeRow) {
@@ -3345,6 +3671,10 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
         position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true);
     position.request_id = position_request_id;
     session_->on_rsp_qry_investor_position(position);
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "premise: the position detail query must be sent after the aggregate snapshot";
+    advance_clock(1100);
+    ASSERT_GE(deliver_empty_position_detail_last(), 0) << "detail query must be sent";
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u)
         << "premise: the account query must be sent";
     const int account_request_id = backend().trading_account_query_requests.back().request_id;
@@ -4171,6 +4501,10 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
     position.request_id = position_request_id;
     const size_t account_baseline = backend().trading_account_query_requests.size();
     session_->on_rsp_qry_investor_position(position);
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "premise: the position detail query must be sent after the aggregate snapshot";
+    advance_clock(1100);
+    ASSERT_GE(deliver_empty_position_detail_last(), 0) << "detail query must be sent";
     ASSERT_EQ(backend().trading_account_query_requests.size(), account_baseline + 1)
         << "premise: the account query must really be sent after the position is done";
     const int account_request_id = backend().trading_account_query_requests.back().request_id;
@@ -4406,6 +4740,10 @@ TEST_F(TdPositionLifecycleTest, LoginReplayFlushesOrderBeforeReadyAndRepushUsesR
     position.request_id = position_request_id;
     const size_t account_baseline = backend().trading_account_query_requests.size();
     session_->on_rsp_qry_investor_position(position);
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "premise: the position detail query must be sent";
+    advance_clock(1100);
+    ASSERT_GE(deliver_empty_position_detail_last(), 0) << "detail query must be sent";
     ASSERT_EQ(backend().trading_account_query_requests.size(), account_baseline + 1)
         << "premise: the account query must be sent";
     const int account_request_id = backend().trading_account_query_requests.back().request_id;
@@ -4520,6 +4858,10 @@ TEST_F(TdPositionLifecycleTest, OnRspErrorHandlerCatchesSettlementSendException)
     position.request_id = position_request_id;
     const size_t account_baseline = backend().trading_account_query_requests.size();
     session_->on_rsp_qry_investor_position(position);
+    ASSERT_EQ(backend().position_detail_query_requests.size(), 1u)
+        << "premise: the position detail query must be sent";
+    advance_clock(1100);
+    ASSERT_GE(deliver_empty_position_detail_last(), 0) << "detail query must be sent";
     ASSERT_EQ(backend().trading_account_query_requests.size(), account_baseline + 1)
         << "premise: the account query must be sent";
     const int account_request_id = backend().trading_account_query_requests.back().request_id;

@@ -7,6 +7,9 @@
  * 版本号即 SQLite `PRAGMA user_version`。无迁移链——版本不符/旧库由 master 启动时改名
  * 重建（ADR 0041）。
  *
+ * 版本 6（ADR 0092）：`positions` 新增 `open_price`（开仓均价，列序在 `price` 之后），
+ * `kTdSchemaVersion` 5 → 6。版本升位触发一次整体重建（旧库按「改名保留 + 新建」处理）。
+ *
  * 版本 5（#933）：新增 `transfer_serials`（转账流水，UNIQUE `(account_id, date, serial_key)`），
  * `kTdSchemaVersion` 4 → 5。版本升位触发一次整体重建（旧库按「改名保留 + 新建」处理）。
  *
@@ -40,9 +43,9 @@ namespace dztrader::tdstore {
 /// 交易库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）。
 /// v2 = `instruments` 15 列重建（ADR 0071）；v3 = 降为四张交易表、`instruments` 迁出
 /// （ADR 0073 决策 8）；v4 = 新增 `settlement_statements`（#739）；v5 = 新增
-/// `transfer_serials`（#933）。
+/// `transfer_serials`（#933）；v6 = `positions` 新增 `open_price`（ADR 0092）。
 /// 版本不符即改名重建（1.0.0 前无迁移链）。
-inline constexpr int kTdSchemaVersion = 5;
+inline constexpr int kTdSchemaVersion = 6;
 
 /// @name 六张交易表（trade.db 的全部表；ADR 0041 / ADR 0073 决策 8 / #739 / #933）
 /// @{

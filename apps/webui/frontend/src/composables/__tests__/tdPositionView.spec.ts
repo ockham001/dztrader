@@ -31,6 +31,7 @@ function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
     today_volume: 1,
     yd_volume: 1,
     price: 3512.35,
+    open_price: 3510.0,
     price_decimals: 1,
     seq: 10,
     ...overrides,
@@ -238,34 +239,34 @@ describe('groupPositionRows（一行 = 账户 × 合约，用户确认口径）'
 })
 
 describe('详情列与格式化（契约 webui-ws §5 第 12 条精度口径）', () => {
-  it('详情列固定 10 列：多方 5 + 空方 5', () => {
+  it('详情列固定 12 列：多方 6 + 空方 6', () => {
     expect(TD_POSITION_DETAIL_COLUMNS).toEqual([
-      '多总', '多今', '多昨', '多冻结', '多均价',
-      '空总', '空今', '空昨', '空冻结', '空均价',
+      '多总', '多今', '多昨', '多冻结', '多开仓均价', '多持仓均价',
+      '空总', '空今', '空昨', '空冻结', '空开仓均价', '空持仓均价',
     ])
   })
 
-  it('两侧都有持仓时输出 10 个值，均价按行内 price_decimals 格式化', () => {
+  it('两侧都有持仓时输出 12 个值，开仓均价与持仓均价分别按行内 price_decimals 格式化', () => {
     const [group] = groupPositionRows([
       position({
         direction: 'Long', volume: 5, today_volume: 2, yd_volume: 3, frozen_volume: 1,
-        price: 3512.35, price_decimals: 1,
+        open_price: 3488.26, price: 3512.35, price_decimals: 1,
       }),
       position({
         direction: 'Short', volume: 2, today_volume: 1, yd_volume: 1, frozen_volume: 0,
-        price: 3500, price_decimals: 0,
+        open_price: 3490.6, price: 3500, price_decimals: 0,
       }),
     ])
     expect(positionDetailTexts(group)).toEqual([
-      '5', '2', '3', '1', '3512.3',
-      '2', '1', '1', '0', '3500',
+      '5', '2', '3', '1', '3488.3', '3512.3',
+      '2', '1', '1', '0', '3491', '3500',
     ])
   })
 
-  it('缺一侧时该侧 5 列全部显示占位（不显示 0 冒充明细）', () => {
+  it('缺一侧时该侧 6 列全部显示占位（不显示 0 冒充明细）', () => {
     const [group] = groupPositionRows([position({ direction: 'Short', volume: 4 })])
-    expect(positionDetailTexts(group).slice(0, 5)).toEqual(['—', '—', '—', '—', '—'])
-    expect(positionDetailTexts(group)[5]).toBe('4')
+    expect(positionDetailTexts(group).slice(0, 6)).toEqual(['—', '—', '—', '—', '—', '—'])
+    expect(positionDetailTexts(group)[6]).toBe('4')
   })
 
   it('data 日期展示为 YYYY-MM-DD，非法值显示占位', () => {

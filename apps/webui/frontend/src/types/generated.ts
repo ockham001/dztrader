@@ -769,9 +769,11 @@ export interface TdPositionRow {
     today_volume: number
     /** 昨仓 */
     yd_volume: number
-    /** 持仓均价（double 全精度） */
+    /** 持仓均价（逐日盯市成本价；double 全精度） */
     price: number
-    /** 持仓均价显示小数位（契约 rest §2.9.6） */
+    /** 开仓均价（实际未平仓开仓成本；double 全精度）；OpenCost 不可用或合约乘数缺失时为 0（未知，不伪造） */
+    open_price: number
+    /** 持仓均价与开仓均价共用的显示小数位（契约 rest §2.9.6） */
     price_decimals: number
     /** 不透明版本号：合并用，不显示、不参与业务（契约 rest §2.9.6） */
     seq: number

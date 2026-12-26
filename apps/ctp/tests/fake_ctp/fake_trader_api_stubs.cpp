@@ -100,10 +100,6 @@ int FakeTraderApi::ReqQryTraderOffer(CThostFtdcQryTraderOfferField*, int) { retu
 
 int FakeTraderApi::ReqQryTransferBank(CThostFtdcQryTransferBankField*, int) { return 0; }
 
-int FakeTraderApi::ReqQryInvestorPositionDetail(CThostFtdcQryInvestorPositionDetailField*, int) {
-    return 0;
-}
-
 int FakeTraderApi::ReqQryNotice(CThostFtdcQryNoticeField*, int) { return 0; }
 
 int FakeTraderApi::ReqQrySettlementInfoConfirm(CThostFtdcQrySettlementInfoConfirmField*, int) {

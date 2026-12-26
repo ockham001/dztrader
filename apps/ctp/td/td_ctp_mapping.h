@@ -280,7 +280,9 @@ DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
 /// 今昨口径 (ADR 0049 / 契约 td-data-sync §3): today = TodayPosition (夹到 [0, Position]),
 /// yd = Position - today; YdPosition 是交易日开始时的静态昨仓 (平昨后不减少), 不参与计算.
 /// volume_multiple 为合约乘数 (CTP PositionCost 是金额, 非单价):
-/// 均价 = PositionCost / (Position × volume_multiple); Position 或乘数 <= 0 时留 0.
+/// price(持仓均价) = PositionCost / (Position × volume_multiple);
+/// open_price(开仓均价) = OpenCost / (Position × volume_multiple);
+/// Position 或乘数 <= 0 时两价均留 0 (ADR 0092 / 契约 td-data-sync §3).
 std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionField& p,
                                              const std::string& account_id,
                                              int32_t trading_day,

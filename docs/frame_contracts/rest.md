@@ -355,6 +355,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   "today_volume": 1,
   "yd_volume": 1,
   "price": 3512.35,
+  "open_price": 3510.0,
   "price_decimals": 1,
   "seq": 1844
 }
@@ -371,11 +372,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | frozen_volume | int | 冻结量 |
 | today_volume | int | 今仓 |
 | yd_volume | int | 昨仓 |
-| price | number | 持仓均价（double 全精度） |
-| price_decimals | int | 持仓均价显示小数位（§2.9.6） |
+| price | number | 持仓均价（逐日盯市成本价；double 全精度） |
+| open_price | number | 开仓均价（实际未平仓开仓成本；double 全精度）；`OpenCost` 不可用或合约乘数缺失时为 0（未知，不伪造） |
+| price_decimals | int | 持仓均价与开仓均价共用的显示小数位（§2.9.6） |
 | seq | int | 不透明版本号（§2.9.6） |
 
-**行 schema 不变**：`GET /api/td/positions` 不新增策略字段；仪表盘持仓表的「策略净仓」「持仓差值」不来自本端点，来自 WS `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条）。
+**策略字段不进入本端点**：`GET /api/td/positions` 不返回策略净仓 / 持仓差值；仪表盘持仓表的「策略净仓」「持仓差值」来自 WS `system_alerts.positions`（契约 webui-ws §2.6 / §5 第 25 条）。`price` 与 `open_price` 的口径与计算规则见《帧契约：TD 数据同步》§3 与 [ADR 0092](../adr/0092-position-open-price-and-position-price.md)。
 
 **资金行**（trading_accounts）：缺省口径下**仪表盘账户范围**内每个账户一行（§2.9.1，含未登录 / 网关进程未运行的账户），无资金记录的账户同样返回一行；**指定 `date` 的历史直查只返回该日有记录的行，不补占位行**。
 
@@ -448,7 +450,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 #### 2.9.6 精度、排序键与 seq
 
 - 所有价格字段统一带显示精度（ADR 0043 决策 2 的精度语义适用于全部价格展示；委托行另有成交均价精度）。
-- **价格小数位（price_decimals）**：由合约 `instruments.price_tick` 推导——取最小整数 d ∈ [0, 8]，使 `price_tick × 10^d` 与最近整数之差 ≤ 1e-9（浮点安全，不做字符串猜测）。**该 `price_tick` 来自行情库（`market.db`）的 `instruments` 表，不来自交易库**（ADR 0073 决策 1/5）。查不到合约或 `price_tick ≤ 0` 时，用**该行价格**（委托价 / 成交价 / 持仓均价）的最短十进制表示的小数位数兜底；仍无法确定时取 0。**行情库不可用（缺失 / 版本不符 / 打开失败 / 繁忙）时同样走兜底**——这只是精度降级，列表照常返回 `available:true`（§2.9.8）。
+- **价格小数位（price_decimals）**：由合约 `instruments.price_tick` 推导——取最小整数 d ∈ [0, 8]，使 `price_tick × 10^d` 与最近整数之差 ≤ 1e-9（浮点安全，不做字符串猜测）。**该 `price_tick` 来自行情库（`market.db`）的 `instruments` 表，不来自交易库**（ADR 0073 决策 1/5）。查不到合约或 `price_tick ≤ 0` 时，用**该行价格**（委托价 / 成交价 / 持仓均价 / 开仓均价；持仓行两者共用同一 `price_decimals`）的最短十进制表示的小数位数兜底；仍无法确定时取 0。**持仓行兜底取价优先级**：`price`（持仓均价）非 0 时用 `price`，否则回退 `open_price`（开仓均价），两者都不可用时取 0。**行情库不可用（缺失 / 版本不符 / 打开失败 / 繁忙）时同样走兜底**——这只是精度降级，列表照常返回 `available:true`（§2.9.8）。
   - 例：`price_tick` = 0.5 → 1；0.01 → 2；1 → 0；0.00001 → 5。成交均价小数位例：0.5 → 3；0.01 → 4；1 → 2；0.00001 → 6（封顶）。
 - **取价方式（两段式，不是 JOIN）**：先在交易库完成分页（不 JOIN），再对**当页出现的合约**（≤ 分页上限）批量查行情库的 `price_tick`。两库**各开一条独立的只读连接，不用 `ATTACH`**（ADR 0073 决策 3）：`ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名 `instruments` 时会静默读到旧值、不报错也不降级。
 - **成交均价小数位（avg_price_decimals，仅委托行）**：`clamp(price_decimals + 2, 2, 6)`。dzweb **不做字符串舍入**，只回原始数值与精度整数；前端用 `toFixed(price_decimals / avg_price_decimals)` 格式化（契约 webui-ws §5）。

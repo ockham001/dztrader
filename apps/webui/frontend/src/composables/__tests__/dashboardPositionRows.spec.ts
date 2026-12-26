@@ -527,8 +527,14 @@ describe('mergeDashboardPositionRows（#1128）', () => {
   it('实际行账户净仓与详情文本逐字保留既有语义（未知方向显示「未知」+ 既有 tooltip）', () => {
     const richGroup = group({
       netVolume: 3,
-      long: { volume: 5, today_volume: 2, yd_volume: 3, frozen_volume: 1, price: 3512.35, price_decimals: 1 },
-      short: { volume: 2, today_volume: 1, yd_volume: 1, frozen_volume: 0, price: 3500, price_decimals: 0 },
+      long: {
+        volume: 5, today_volume: 2, yd_volume: 3, frozen_volume: 1,
+        open_price: 3495.04, price: 3512.35, price_decimals: 1,
+      },
+      short: {
+        volume: 2, today_volume: 1, yd_volume: 1, frozen_volume: 0,
+        open_price: 3490, price: 3500, price_decimals: 0,
+      },
     })
     const rows = mergeDashboardPositionRows(
       [
@@ -548,8 +554,8 @@ describe('mergeDashboardPositionRows（#1128）', () => {
     expect(positive.accountNetClass).toBe('diff-pos')
     expect(positive.accountNetTitle).toBe('')
     expect(positive.detailTexts).toEqual([
-      '5', '2', '3', '1', '3512.3',
-      '2', '1', '1', '0', '3500',
+      '5', '2', '3', '1', '3495.0', '3512.3',
+      '2', '1', '1', '0', '3490', '3500',
     ])
 
     const negative = byKey['acc_a|ag2601']

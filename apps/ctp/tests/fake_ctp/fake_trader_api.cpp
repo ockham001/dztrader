@@ -48,8 +48,9 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-// 15 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
-// QryInvestorPosition / QryTradingAccount / QryTransferSerial / QrySettlementInfo / OrderInsert /
+// 16 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// QryInvestorPosition / QryInvestorPositionDetail / QryTradingAccount / QryTransferSerial /
+// QrySettlementInfo / OrderInsert /
 // OrderAction / UserPasswordUpdate / TradingAccountPasswordUpdate / FromBankToFutureByFuture /
 // FromFutureToBankByFuture / QueryBankAccountMoneyByFuture）统一口径（ADR 0085 决策 3 / #909 /
 // #910 / #931 / #932 / #933 / #934；其余手写方法是控制面，见上）：
@@ -171,6 +172,20 @@ int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQ
             FakePositionQueryRequest{*pQryInvestorPosition, nRequestID, backend_.now_ms()});
         if (ret == 0) {
             backend_.on_request(FakeRequestKind::kQryInvestorPosition, nRequestID);
+        }
+    }
+    return ret;
+}
+
+int FakeTraderApi::ReqQryInvestorPositionDetail(
+    CThostFtdcQryInvestorPositionDetailField* pQryInvestorPositionDetail, int nRequestID) {
+    auto guard = backend_.lock();
+    const int ret = backend_.consume_return_code(FakeRequestKind::kQryInvestorPositionDetail);
+    if (pQryInvestorPositionDetail != nullptr) {
+        backend_.position_detail_query_requests.push_back(FakePositionDetailQueryRequest{
+            *pQryInvestorPositionDetail, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kQryInvestorPositionDetail, nRequestID);
         }
     }
     return ret;
