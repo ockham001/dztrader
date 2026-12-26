@@ -2,8 +2,9 @@
 // 与测试端泵、虚拟时钟驱动；无 sleep、无真实时间等待、不读会话私有成员。
 //
 // 覆盖范围：
-// - 报单录入同步拒绝（OnRspOrderInsert）：请求字段、通知（WARN / 资金不足 popup 判据两向）、
-//   REJECTED 聚合行与 ext.error_id/error_msg/remark、预冻结释放、SHM 帧；
+// - 报单录入同步拒绝（OnRspOrderInsert）：请求字段、通知（WARN / popup=true / 账户展示名与
+//   CTP 原始错误码与原文）、REJECTED 聚合行与 ext.error_id/error_msg/remark、预冻结释放、
+//   SHM 帧；唯一匹配回落与多义定位失败；
 // - 撤单同步拒绝（OnRspOrderAction）：请求记录、通知 WARN/popup=false、订单行不变；
 // - 异步错误回报（OnErrRtnOrderInsert / OnErrRtnOrderAction）：脚本 step 与 inject_callback
 //   两路，以及缺 rsp_info / ErrorID=0 / 缺 input_order / 未知 OrderRef 边界；
@@ -255,12 +256,10 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
     EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(n.popup) << "error 30 is not the funds-insufficiency toast whitelist";
-    EXPECT_EQ(n.message.find("下单被拒"), 0u) << n.message;
-    EXPECT_NE(n.message.find("IF2506"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find(kFirstOrderRef), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("30"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("close today position insufficient"), std::string::npos) << n.message;
+    EXPECT_TRUE(n.popup) << "CTP order rejections must always pop up (ADR 0093 decision 1)";
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：close today position insufficient")
+        << "未设置展示名时回落账户 ID；正文带合约/订单引用与 CTP 原始码/原文";
     EXPECT_EQ(n.message.find(" | "), std::string::npos)
         << "notification body must be prose, not a log line: " << n.message;
 
@@ -300,8 +299,8 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
     EXPECT_EQ(pos->frozen_volume, 0) << "the rejected leg must release its pre-freeze";
 }
 
-TEST_F(TdOrderReportTest, FundsInsufficientRejectPopsUpAndOrdinaryStaysNonPopup) {
-    // 资金不足 toast 判据两向：ErrorID=31 → popup=true；普通 ErrorID=16 → popup=false。
+TEST_F(TdOrderReportTest, AllOrderInsertRejectsPopUpIncludingInsufficientMoneyAndOrdinary) {
+    // ADR 0093 决策 1：ErrorID=31 与普通 ErrorID=16 一律 popup=true（不再有动态判据）。
     ready_with_login();
 
     backend().push_step(FakeRequestKind::kOrderInsert,
@@ -317,12 +316,11 @@ TEST_F(TdOrderReportTest, FundsInsufficientRejectPopsUpAndOrdinaryStaysNonPopup)
 
     ASSERT_EQ(notifications_.size(), 2u);
     EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
-    EXPECT_TRUE(notifications_[0].popup)
-        << "CTP error 31 (insufficient money) must interrupt the operator (ADR 0080 decision 3)";
+    EXPECT_TRUE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message.find("下单被拒"), 0u) << notifications_[0].message;
     EXPECT_NE(notifications_[0].message.find("31"), std::string::npos) << notifications_[0].message;
     EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(notifications_[1].popup) << "ordinary rejections must stay non-popup";
+    EXPECT_TRUE(notifications_[1].popup) << "ordinary rejections must pop up too";
     EXPECT_EQ(notifications_[1].message.find("下单被拒"), 0u) << notifications_[1].message;
     EXPECT_NE(notifications_[1].message.find("16"), std::string::npos) << notifications_[1].message;
 
@@ -341,9 +339,9 @@ TEST_F(TdOrderReportTest, FundsInsufficientRejectPopsUpAndOrdinaryStaysNonPopup)
               1);
 }
 
-TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoTreatedAsMinusOne) {
-    // 报单录入路径缺 rsp_info 视为失败（error_id=-1、error_msg="rsp_info is null"），
-    // 与 action 路径的静默 no-op 不对称 —— 此处按生产实际断言通知与拒单行。
+TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoStaysSilentButStillWritesRejectedRow) {
+    // 报单录入路径缺 rsp_info 的既有失败口径不变（error_id=-1、error_msg="rsp_info is null"，
+    // 写拒单行并释放预冻结），但按 ADR 0093 / 契约 notify-ui 不得产生通知。
     ready_with_login();
     session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 221));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
@@ -360,13 +358,7 @@ TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoTreatedAsMinusOne) {
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
-    ASSERT_EQ(notifications_.size(), 1u);
-    const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(n.popup);
-    EXPECT_EQ(n.message.find("下单被拒"), 0u) << n.message;
-    EXPECT_NE(n.message.find("错误码 -1"), std::string::npos) << n.message;
-    EXPECT_NE(n.message.find("rsp_info is null"), std::string::npos) << n.message;
+    EXPECT_TRUE(notifications_.empty()) << "missing rsp_info must not produce a notification";
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 221);
@@ -388,8 +380,9 @@ TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoTreatedAsMinusOne) {
     EXPECT_EQ(pos->frozen_volume, 0);
 }
 
-TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesStaySilentAndKeepFreeze) {
-    // ErrorID=0 / 未知 OrderRef / 缺 input_order：静默无通知、不落行、不释放既有冻结。
+TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesNotifyUnknownRefAndMissingInputOnly) {
+    // ErrorID=0 静默；未知 OrderRef / 缺 input_order 仍通知（popup=true），但不写委托行、
+    // 不释放既有冻结。
     ready_with_login();
     session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 222));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
@@ -423,15 +416,210 @@ TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesStaySilentAndKeepFreeze) {
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
-    EXPECT_TRUE(notifications_.empty()) << "boundary callbacks must stay silent";
+    ASSERT_EQ(notifications_.size(), 2u) << "only ErrorID=0 stays silent";
+    for (const auto& n : notifications_) {
+        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_TRUE(n.popup);
+        EXPECT_EQ(n.message.find("下单被拒：账户 acc1"), 0u) << n.message;
+    }
+    EXPECT_NE(notifications_[0].message.find("IF2506"), std::string::npos)
+        << notifications_[0].message;
+    EXPECT_NE(notifications_[0].message.find("000009999999"), std::string::npos)
+        << notifications_[0].message;
+    EXPECT_NE(notifications_[0].message.find("错误码 30：unknown order ref"), std::string::npos)
+        << notifications_[0].message;
+    EXPECT_EQ(notifications_[1].message, "下单被拒：账户 acc1 错误码 30：missing input order")
+        << "input_order 缺失时不填合约/订单引用占位";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0) << "no order row may be written";
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
-        << "silent no-op callbacks must not release the live order's pre-freeze";
+        << "unlocated rejections must not release the live order's pre-freeze";
     const Frames frames = take_frames();
     EXPECT_TRUE(order_reports_of(frames).empty());
     EXPECT_FALSE(
         dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG).has_value())
-        << "silent no-ops must not push POSITION_INFO";
+        << "unlocated rejections must not push POSITION_INFO";
+}
+
+TEST_F(TdOrderReportTest, OrderRejectUniqueOrderRefFallbackWritesRejectedRowAndReleasesFreeze) {
+    // 当前会话坐标按 OrderRef 查不到 → 跨会话唯一匹配回落命中：照旧写 REJECTED 行、落库、
+    // 释放预冻结；两条报单拒单路径都要走同一份回落。
+    ready_with_login();
+
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 223));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    // 让当前会话坐标与发单登记坐标错开：精确档与会话未知档都 miss，只剩跨会话唯一反查。
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7001);
+
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kRspOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "fallback unique");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：fallback unique");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 223);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
+        << "a uniquely matched rejection must release the pre-freeze";
+    const Frames frames = take_frames();
+    const auto orders = order_reports_of(frames);
+    ASSERT_EQ(orders.size(), 1u);
+    EXPECT_EQ(orders.front().order_id, 223);
+    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_EQ(pos->frozen_volume, 0);
+}
+
+TEST_F(TdOrderReportTest, OrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLocalOrder) {
+    // 跨会话同名 OrderRef 对应两个不同 order_id → 唯一反查拒绝猜测：只发通知，不写委托回报、
+    // 不落库、不释放预冻结。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 225));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    // 另一会话的同号外部单回报（FrontID=2/SessionID=2）建第二条映射；当前会话坐标切到第三档，
+    // 使精确档/未知档都 miss，唯一反查面对两个不同 order_id 返回 nullptr。
+    CThostFtdcOrderField external =
+        order_report_for_input(sent, THOST_FTDC_OST_NoTradeQueueing, 0, "    900225");
+    external.FrontID = 2;
+    external.SessionID = 2;
+    backend().inject_rtn_order(external);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "premise: the external report must create its own order row";
+    (void)take_frames();
+
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7002);
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "ambiguous");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：ambiguous");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=225"), 0)
+        << "an ambiguous OrderRef must not write a local order row";
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
+        << "an ambiguous OrderRef must not release the pre-freeze";
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+}
+
+TEST_F(TdOrderReportTest,
+       ErrRtnOrderRejectUniqueOrderRefFallbackWritesRejectedRowAndReleasesFreeze) {
+    // 补齐 ErrRtn 路径的唯一匹配回落成功分支（与 Rsp 路径对称）：当前会话坐标 miss 后
+    // 跨会话唯一反查命中，照旧写 REJECTED 行、落库、释放预冻结。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 224));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7003);
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "err fallback unique");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：err fallback unique");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 224);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
+        << "a uniquely matched rejection must release the pre-freeze";
+    const Frames frames = take_frames();
+    const auto orders = order_reports_of(frames);
+    ASSERT_EQ(orders.size(), 1u);
+    EXPECT_EQ(orders.front().order_id, 224);
+    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_EQ(pos->frozen_volume, 0);
+}
+
+TEST_F(TdOrderReportTest, RspOrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLocalOrder) {
+    // 补齐 Rsp 路径的多义定位失败分支（与 ErrRtn 路径对称）：跨会话同名 OrderRef 对应两个
+    // 不同 order_id → 只发通知，不写委托回报、不落库、不释放预冻结。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 226));
+    ASSERT_EQ(backend().order_insert_requests.size(), 1u);
+    const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    (void)take_frames();
+
+    CThostFtdcOrderField external =
+        order_report_for_input(sent, THOST_FTDC_OST_NoTradeQueueing, 0, "    900226");
+    external.FrontID = 2;
+    external.SessionID = 2;
+    backend().inject_rtn_order(external);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "premise: the external report must create its own order row";
+    (void)take_frames();
+
+    session_->set_session_ids_for_test(/*front_id=*/7, /*session_id=*/7004);
+    FakeCallback cb;
+    cb.kind = FakeCallbackKind::kRspOrderInsert;
+    cb.input_order = sent;
+    cb.rsp_info = rsp_info(30, "rsp ambiguous");
+    backend().inject_callback(cb);
+    ASSERT_EQ(pump_all(), 1u);
+    flush_order_reports();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
+                             " 错误码 30：rsp ambiguous");
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=226"), 0)
+        << "an ambiguous OrderRef must not write a local order row";
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
+        << "an ambiguous OrderRef must not release the pre-freeze";
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
 }
 
 // ============================================================================
@@ -574,7 +762,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertFromScriptRejectsAndReleasesPreFreeze
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
     EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(n.popup);
+    EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message.find("下单被拒"), 0u) << n.message;
     EXPECT_NE(n.message.find("16"), std::string::npos) << n.message;
     EXPECT_NE(n.message.find("exchange rejected"), std::string::npos) << n.message;
@@ -614,7 +802,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertInjectedHandlesInputOrderAndRspInfo) 
 
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
-    EXPECT_FALSE(notifications_.front().popup);
+    EXPECT_TRUE(notifications_.front().popup);
     EXPECT_EQ(notifications_.front().message.find("下单被拒"), 0u)
         << notifications_.front().message;
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
@@ -633,7 +821,9 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertInjectedHandlesInputOrderAndRspInfo) 
     EXPECT_EQ(std::string(orders.front().instrument_id), "IF2506");
 }
 
-TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesStaySilentAndNeverCreateExternalOrder) {
+TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesNotifyErrorOnlyAndNeverCreateExternalOrder) {
+    // rsp_info 缺失 / ErrorID=0 静默；缺 input_order / 未知 OrderRef 仍通知（popup=true），
+    // 但不写委托回报、不把未知 OrderRef 当外部单。
     ready_with_login();
     session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 233));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
@@ -669,7 +859,17 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesStaySilentAndNeverCreateExt
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
-    EXPECT_TRUE(notifications_.empty()) << "boundary error reports must stay silent";
+    ASSERT_EQ(notifications_.size(), 2u) << "no-rsp / ErrorID=0 are silent; the other two notify";
+    for (const auto& n : notifications_) {
+        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_TRUE(n.popup);
+        EXPECT_EQ(n.message.find("下单被拒：账户 acc1"), 0u) << n.message;
+    }
+    EXPECT_EQ(notifications_[0].message, "下单被拒：账户 acc1 错误码 16：missing input order")
+        << "input_order 缺失时不填合约/订单引用占位";
+    EXPECT_EQ(notifications_[1].message,
+              std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 000009999999 错误码 16："
+                          "exchange rejected"));
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0)
         << "an unknown OrderRef must not be adopted as an external order";
     EXPECT_TRUE(order_reports_of(take_frames()).empty());
@@ -1157,7 +1357,7 @@ TEST_F(TdOrderReportTest, ExternalRtnOrderCreatesExternalRowAndCancelUsesReportS
     EXPECT_TRUE(notifications_.empty());
 }
 
-TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnStaysSilent) {
+TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnNotifiesWithoutRow) {
     ready_with_login();
     order_id_meta_->ensure_at_least(1);
     backend().inject_rtn_order(rtn_order_field("000000000777", THOST_FTDC_OST_NoTradeQueueing, 1, 0,
@@ -1188,7 +1388,8 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnSta
         EXPECT_EQ(std::string(trades.front().trade_id), "T9201");
     }
 
-    // 未知 OrderRef 的异步错误回报：不通知、不建外部单、不落新行。
+    // 未知 OrderRef 的异步错误回报：仍发通知（popup=true，ADR 0093 决策 3），但不建外部单、
+    // 不落新行、不推委托帧。
     CThostFtdcInputOrderField unknown_input{};
     std::strcpy(unknown_input.InstrumentID, "IF2506");
     std::strcpy(unknown_input.ExchangeID, "CFFEX");
@@ -1206,7 +1407,12 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnSta
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
-    EXPECT_TRUE(notifications_.empty());
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(n.popup);
+    EXPECT_EQ(n.message,
+              "下单被拒：账户 acc1 合约 IF2506 订单引用 000009999999 错误码 16：exchange rejected");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
         << "an unknown-OrderRef error report must not create an external order row";
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), external_order_id);

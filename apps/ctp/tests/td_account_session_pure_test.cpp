@@ -1357,25 +1357,23 @@ TEST(AccountNotificationMessageTest, MessagesAreProseWithoutLogFields) {
     }
 }
 
-TEST(InsufficientFundsRejectTest, CtpInsufficientMoneyCodeIsWhitelisted) {
-    // 31 = CTP INSUFFICIENT_MONEY（third_party/ctp/{linux,windows}/error.xml）。
-    EXPECT_TRUE(is_insufficient_funds_reject(31, "CTP:资金不足"));
-    // 码本身就够：柜台可能只回码、文本是别的措辞（或空）。
-    EXPECT_TRUE(is_insufficient_funds_reject(31, ""));
+TEST(AccountNotificationMessageTest, OrderRejectedMessageCarriesDisplayNameAndRawCtpError) {
+    // ADR 0093 决策 2：正文直接带账户展示名、可得的合约/订单引用与 CTP 原始码/原文，
+    // 不做错误码分类或翻译。
+    const std::string message = order_rejected_message("主力账户", "cu2412", "000000000042", 30,
+                                                       "close today position insufficient");
+    EXPECT_EQ(message,
+              "下单被拒：账户 主力账户 合约 cu2412 订单引用 000000000042 错误码 30："
+              "close today position insufficient");
 }
 
-TEST(InsufficientFundsRejectTest, ReasonTextMatchingIsWhitelisted) {
-    // 交易所拒单可能不复用 CTP 码（如 ErrorID=16），只给「资金不足」文本 —— 同样要 toast。
-    EXPECT_TRUE(is_insufficient_funds_reject(16, "CTP:资金不足，无法开仓"));
-    EXPECT_TRUE(is_insufficient_funds_reject(0, "可用资金不足"));
-}
-
-TEST(InsufficientFundsRejectTest, OtherRejectionsAreNotWhitelisted) {
-    // 反向自证：非资金不足的拒单不得 toast（策略试探/套利高频触发，常驻会堆满界面）。
-    EXPECT_FALSE(is_insufficient_funds_reject(30, "close today position insufficient"));
-    EXPECT_FALSE(is_insufficient_funds_reject(16, "exchange rejected"));
-    EXPECT_FALSE(is_insufficient_funds_reject(-1, "rsp_info is null"));
-    EXPECT_FALSE(is_insufficient_funds_reject(0, ""));
+TEST(AccountNotificationMessageTest, OrderRejectedMessageOmitsUnavailableFields) {
+    // input_order 缺失时没有合约/订单引用：不填占位，只保留账户与错误码/原文。
+    const std::string message = order_rejected_message("acc1", "", "", 50, "CTP:平今仓位不足");
+    EXPECT_EQ(message, "下单被拒：账户 acc1 错误码 50：CTP:平今仓位不足");
+    EXPECT_EQ(message.find("合约"), std::string::npos) << message;
+    EXPECT_EQ(message.find("订单引用"), std::string::npos) << message;
+    EXPECT_EQ(message.find(" | "), std::string::npos) << message;
 }
 
 // ============================================================================

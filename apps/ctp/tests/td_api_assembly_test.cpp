@@ -648,6 +648,32 @@ TEST_F(TdApiAssemblyTest, OrderFrameAndRealTdSpiReportsThroughTdApiWriteShmAndPe
     shutdown_via_frame_and_join();
 }
 
+TEST_F(TdApiAssemblyTest, OrderRejectNotifyCarriesAccountIdPopupAndRawErrorThroughTdApi) {
+    // 装配面接线核对（ADR 0093）：TdApi 构造 AccountSession 的 notify lambda 负责把账户
+    // 维度写进 NOTIFY_UI payload；真实 TdSpi → 事件队列 → TdApi → AccountSession 路径上
+    // 下单拒单通知必须带 account_id、popup=true、WARNING 与账户展示名回落/原始错误码。
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const auto notify_before = notify_ui_frames().size();
+
+    // input_order 缺失但 rsp_info 非零：仍通知（不造合约/订单引用占位）。
+    CThostFtdcRspInfoField rsp = make_rsp_info(50, "close today position insufficient");
+    ASSERT_NE(spi(), nullptr);
+    spi()->OnErrRtnOrderInsert(nullptr, &rsp);
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return notify_ui_frames().size() == notify_before + 1;
+    })) << "real OnErrRtnOrderInsert must produce a NOTIFY_UI frame";
+
+    const auto notifies = notify_ui_frames();
+    ASSERT_EQ(notifies.size(), notify_before + 1);
+    const auto& n = notifies.back();
+    EXPECT_EQ(n.value("level", std::string()), "warning");
+    EXPECT_TRUE(n.value("popup", false));
+    EXPECT_EQ(n.value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(n.value("message", std::string()),
+              "下单被拒：账户 acc1 错误码 50：close today position insufficient");
+    shutdown_via_frame_and_join();
+}
+
 // ============================================================================
 // #931 交易账户修改密码（契约 td-account-ops）装配用例
 // ============================================================================
