@@ -1,13 +1,20 @@
 // 策略控制台只读历史面板（#1010，契约 rest §2.14「控制台历史」/ §4）：
 // 覆盖加载 / 成功列表 / 空态 / 降级态各 reason / 请求失败+重试 / 游标分页（before_id、追加、末页隐藏）/
 // 分页失败保留数据可重试 / 切换策略重置与旧请求不覆盖 / 可访问性 / 非管理员不发请求。
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+// #1173：正序展示（历史倒序→正序）、加载更多置顶与视口锚定、首屏/切换/重试强制回底。
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatDateTime } from '@/composables/format'
 import { useAuthStore } from '@/stores/auth'
+import {
+  CONSOLE_ROW_HEIGHT,
+  installConsoleScrollGeometry,
+  restoreConsoleScrollGeometry,
+} from '@/test-utils/consoleScroll'
 import StrategyConsolePanel from '../StrategyConsolePanel.vue'
 import type {
   StrategyConsoleIoDegradedReason,
@@ -66,6 +73,24 @@ function mountPanel(strategyId = 'stg_demo'): VueWrapper {
   return mount(StrategyConsolePanel, { props: { strategyId } })
 }
 
+beforeAll(() => installConsoleScrollGeometry())
+afterAll(() => restoreConsoleScrollGeometry())
+
+function consoleLogElement(wrapper: VueWrapper): HTMLElement {
+  return wrapper.find('[data-test="strategy-console-log"]').element as HTMLElement
+}
+
+function consoleScrollTop(wrapper: VueWrapper): number {
+  return consoleLogElement(wrapper).scrollTop
+}
+
+async function userScrollLogTo(wrapper: VueWrapper, scrollTop: number): Promise<void> {
+  const log = consoleLogElement(wrapper)
+  log.scrollTop = scrollTop
+  log.dispatchEvent(new Event('scroll'))
+  await nextTick()
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
@@ -101,22 +126,28 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
     ]))
     const w = mountPanel()
     await flushPromises()
+    await nextTick()
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
     expect(rows).toHaveLength(2)
-    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['out', 'in'])
+    // 服务端按 id 倒序返回 [id2, id1] → 前端反转为时间正序（最旧在上、最新在下）
+    expect(rows.map(r => r.attributes('data-item-id'))).toEqual(['1', '2'])
+    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['in', 'out'])
     expect(rows.map(r => r.find('[data-test="strategy-console-direction"]').text()))
-      .toEqual(['输出', '输入'])
+      .toEqual(['输入', '输出'])
 
     const timeText = rows[0].find('[data-test="strategy-console-time"]').text()
-    expect(timeText).toBe(formatDateTime(1700000000123))
+    expect(timeText).toBe(formatDateTime(1700000000456))
     expect(timeText).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+    expect(rows[1].find('[data-test="strategy-console-time"]').text())
+      .toBe(formatDateTime(1700000000123))
 
-    const pre = rows[0].find('[data-test="strategy-console-content"]')
+    expect(rows[0].find('[data-test="strategy-console-content"]').text()).toBe('buy rb2701')
+    const pre = rows[1].find('[data-test="strategy-console-content"]')
     expect(pre.element.tagName).toBe('PRE')
     expect(pre.text()).toBe(rawContent)
     // 完整原文按文本渲染：不把内容当 HTML 解析
-    expect(rows[0].find('b').exists()).toBe(false)
+    expect(rows[1].find('b').exists()).toBe(false)
 
     const note = w.find('[data-test="strategy-console-truncated-note"]')
     expect(note.exists()).toBe(true)
@@ -130,6 +161,9 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
     expect(log.attributes('tabindex')).toBe('0')
     // next_cursor=null 时不显示加载更多
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)
+    // 打开/加载最新一页后强制滚到底部并恢复跟随（无「回到底部」入口）
+    expect(consoleScrollTop(w)).toBe(2 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -143,6 +177,7 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
     expect(w.find('[data-test="strategy-console-log"]').exists()).toBe(true)
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-console-degraded"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -184,11 +219,15 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
 
     await retry.trigger('click')
     await flushPromises()
+    await nextTick()
 
     expect(strategiesApi.consoleIo).toHaveBeenCalledTimes(2)
     expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo')
     expect(w.find('[data-test="strategy-console-error"]').exists()).toBe(false)
     expect(w.findAll('[data-test="strategy-console-item"]')).toHaveLength(1)
+    // 首屏重试成功进入 ready 后同样强制回底并恢复跟随
+    expect(consoleScrollTop(w)).toBe(CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -208,7 +247,7 @@ describe('StrategyConsolePanel · 状态与列表（#1010）', () => {
 })
 
 describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）', () => {
-  it('加载更多：before_id 传 next_cursor，加载中禁用/文案，追加到尾部，连续多页，末页隐藏按钮', async () => {
+  it('加载更多：按钮位于日志滚动区顶部，before_id 传 next_cursor，加载中禁用/文案，更早一页插到顶部（正序最旧→最新），连续多页，末页隐藏按钮', async () => {
     const page2 = deferred<StrategyConsoleIoResponse>()
     vi.mocked(strategiesApi.consoleIo)
       .mockResolvedValueOnce(available([item({ id: 5 }), item({ id: 4 })], '4'))
@@ -216,10 +255,23 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
       .mockResolvedValueOnce(available([item({ id: 1 })], null))
     const w = mountPanel()
     await flushPromises()
+    await nextTick()
 
     const firstButton = w.find('[data-test="strategy-console-load-more"]')
     expect(firstButton.exists()).toBe(true)
     expect(firstButton.text()).toBe('加载更多')
+    // DOM 上位于日志滚动区顶部、所有日志行之前
+    const log = w.find('[data-test="strategy-console-log"]')
+    expect(log.element.contains(firstButton.element)).toBe(true)
+    const firstRow = w.find('[data-test="strategy-console-item"]').element
+    expect(
+      firstButton.element.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    // 服务端返回 [id5, id4] → 正序展示 [4, 5]；首屏已强制回底
+    expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
+      .toEqual(['4', '5'])
+    expect(consoleScrollTop(w)).toBe(2 * CONSOLE_ROW_HEIGHT)
+
     await firstButton.trigger('click')
     expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(2, 'stg_demo', { beforeId: '4' })
     const loadingButton = w.find('[data-test="strategy-console-load-more"]')
@@ -228,14 +280,19 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
 
     page2.resolve(available([item({ id: 3 }), item({ id: 2 })], '2'))
     await flushPromises()
+    await nextTick()
+    // 更早一页插到日志顶部：整体仍最旧→最新 [2, 3, 4, 5]
     expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
-      .toEqual(['5', '4', '3', '2'])
+      .toEqual(['2', '3', '4', '5'])
+    // 在底部加载更早一页：锚定后 scrollTop = 旧 scrollTop + ΔscrollHeight = 新 scrollHeight
+    expect(consoleScrollTop(w)).toBe(4 * CONSOLE_ROW_HEIGHT)
 
     await w.find('[data-test="strategy-console-load-more"]').trigger('click')
     await flushPromises()
+    await nextTick()
     expect(strategiesApi.consoleIo).toHaveBeenNthCalledWith(3, 'stg_demo', { beforeId: '2' })
     expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
-      .toEqual(['5', '4', '3', '2', '1'])
+      .toEqual(['1', '2', '3', '4', '5'])
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)
     w.unmount()
   })
@@ -250,19 +307,35 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
 
     await w.find('[data-test="strategy-console-load-more"]').trigger('click')
     await flushPromises()
+    await nextTick()
     expect(w.findAll('[data-test="strategy-console-item"]')).toHaveLength(1)
+    // 分页错误与重试按钮移到日志滚动区顶部、与加载更多按钮相邻且位于所有日志行之前
+    const log = w.find('[data-test="strategy-console-log"]')
     const err = w.find('[data-test="strategy-console-load-more-error"]')
     expect(err.exists()).toBe(true)
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toContain('请求失败（HTTP 500）')
+    const loadMore = w.find('[data-test="strategy-console-load-more"]')
+    const retry = w.find('[data-test="strategy-console-load-more-retry"]')
+    expect(log.element.contains(err.element)).toBe(true)
+    expect(log.element.contains(retry.element)).toBe(true)
+    expect(log.element.contains(loadMore.element)).toBe(true)
+    // 不绑定具体父子容器：错误/重试与加载更多按钮都在 log 内且 DOM 顺序位于首条日志行之前
+    const firstRow = w.find('[data-test="strategy-console-item"]').element
+    for (const node of [err.element, retry.element, loadMore.element]) {
+      expect(
+        node.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+    }
     expect(w.find('[data-test="strategy-console-retry-btn"]').exists()).toBe(false)
 
-    await w.find('[data-test="strategy-console-load-more-retry"]').trigger('click')
+    await retry.trigger('click')
     await flushPromises()
+    await nextTick()
     expect(strategiesApi.consoleIo).toHaveBeenCalledTimes(3)
     expect(strategiesApi.consoleIo).toHaveBeenLastCalledWith('stg_demo', { beforeId: '2' })
     expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
-      .toEqual(['2', '1'])
+      .toEqual(['1', '2'])
     expect(w.find('[data-test="strategy-console-load-more-error"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(false)
     w.unmount()
@@ -284,6 +357,48 @@ describe('StrategyConsolePanel · 游标分页（#1010，契约 rest §2.14）',
     expect(err.text()).toContain('策略库繁忙，请稍后重试')
     expect(w.find('[data-test="strategy-console-degraded"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-console-load-more"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('加载更早一页保持视口锚点：上翻阅读时插入顶部后 scrollTop = 旧 scrollTop + ΔscrollHeight，且不被强制拉到底部', async () => {
+    vi.mocked(strategiesApi.consoleIo)
+      .mockResolvedValueOnce(available([
+        item({ id: 8, content: 'line-8' }),
+        item({ id: 7, content: 'line-7' }),
+        item({ id: 6, content: 'line-6' }),
+        item({ id: 5, content: 'line-5' }),
+        item({ id: 4, content: 'line-4' }),
+      ], '4'))
+      .mockResolvedValueOnce(available([
+        item({ id: 3, content: 'line-3' }),
+        item({ id: 2, content: 'line-2' }),
+      ], '2'))
+    const w = mountPanel()
+    await flushPromises()
+    await nextTick()
+
+    // 首屏强制回底：5 行 × 40 = 200
+    expect(consoleScrollTop(w)).toBe(5 * CONSOLE_ROW_HEIGHT)
+    // 用户上翻到 scrollTop=50（距底 200 - 50 - 100 = 50 > 24）：出现「回到底部」入口
+    await userScrollLogTo(w, 50)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    await w.find('[data-test="strategy-console-load-more"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    // 更早一页插入顶部：7 行正序 [2..8]
+    expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
+      .toEqual(['2', '3', '4', '5', '6', '7', '8'])
+    // 锚定公式：旧 scrollTop 50 + (新 scrollHeight 280 - 旧 scrollHeight 200) = 130
+    expect(consoleScrollTop(w)).toBe(50 + (7 * CONSOLE_ROW_HEIGHT - 5 * CONSOLE_ROW_HEIGHT))
+    expect(consoleScrollTop(w)).toBe(130)
+    // 新距离 = 280 - 130 - 100 = 50 > 24：仍未在底部，不被强制拉到底，入口保留
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    // 手动滚回底部（距底 ≤24）：入口隐藏并恢复跟随
+    await userScrollLogTo(w, 7 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
   })
 })
@@ -350,6 +465,37 @@ describe('StrategyConsolePanel · 切换策略与竞态防护（#1010）', () =>
     await flushPromises()
     expect(w.find('[data-test="strategy-console-error"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-console-content"]').text()).toBe('new-data')
+    w.unmount()
+  })
+
+  it('切换策略：新策略首屏加载后强制回底、恢复跟随并清回到底部入口（不继承旧策略上翻状态）', async () => {
+    vi.mocked(strategiesApi.consoleIo)
+      .mockResolvedValueOnce(available([
+        item({ id: 5, strategy_id: 'stg_a', content: 'a-5' }),
+        item({ id: 4, strategy_id: 'stg_a', content: 'a-4' }),
+        item({ id: 3, strategy_id: 'stg_a', content: 'a-3' }),
+        item({ id: 2, strategy_id: 'stg_a', content: 'a-2' }),
+        item({ id: 1, strategy_id: 'stg_a', content: 'a-1' }),
+      ]))
+      .mockResolvedValueOnce(available([
+        item({ id: 12, strategy_id: 'stg_b', content: 'b-2' }),
+        item({ id: 11, strategy_id: 'stg_b', content: 'b-1' }),
+      ]))
+    const w = mountPanel('stg_a')
+    await flushPromises()
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(5 * CONSOLE_ROW_HEIGHT)
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    await w.setProps({ strategyId: 'stg_b' })
+    await flushPromises()
+    await nextTick()
+
+    expect(w.findAll('[data-test="strategy-console-item"]').map(r => r.attributes('data-item-id')))
+      .toEqual(['11', '12'])
+    expect(consoleScrollTop(w)).toBe(2 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
     w.unmount()
   })
 })

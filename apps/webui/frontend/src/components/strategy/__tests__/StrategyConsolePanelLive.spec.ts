@@ -2,7 +2,8 @@
 // 覆盖订阅生命周期（打开/切换/关闭卸载/重连/非管理员）、wsHandlers → 面板实时渲染、
 // 边界去重（历史先到 / 实时先到 / 窗口外 / 重复实时 / 方向不同）、strategy_output_unsubscribed
 // 清除订阅态与 reason 中文提示。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+// #1173：正序追加到底部、贴底跟随（24px 阈值）、上翻不抢滚动与回到底部入口、新输出计数。
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import type { Ref } from 'vue'
@@ -14,6 +15,11 @@ import {
   strategyConsoleLiveListenerCountForTest,
 } from '@/composables/strategyConsoleLive'
 import { useAuthStore } from '@/stores/auth'
+import {
+  CONSOLE_ROW_HEIGHT,
+  installConsoleScrollGeometry,
+  restoreConsoleScrollGeometry,
+} from '@/test-utils/consoleScroll'
 import type { WsConnectionState } from '@/composables/wsClient'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
 import type { StrategyOutputPayload } from '@/types/generated'
@@ -143,6 +149,24 @@ function rowContents(wrapper: VueWrapper): string[] {
   return wrapper.findAll('[data-test="strategy-console-content"]').map(row => row.text())
 }
 
+beforeAll(() => installConsoleScrollGeometry())
+afterAll(() => restoreConsoleScrollGeometry())
+
+function consoleLogElement(wrapper: VueWrapper): HTMLElement {
+  return wrapper.find('[data-test="strategy-console-log"]').element as HTMLElement
+}
+
+function consoleScrollTop(wrapper: VueWrapper): number {
+  return consoleLogElement(wrapper).scrollTop
+}
+
+async function userScrollLogTo(wrapper: VueWrapper, scrollTop: number): Promise<void> {
+  const log = consoleLogElement(wrapper)
+  log.scrollTop = scrollTop
+  log.dispatchEvent(new Event('scroll'))
+  await nextTick()
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
@@ -181,20 +205,22 @@ describe('StrategyConsolePanel · 实时订阅生命周期（#1012，契约 webu
     await nextTick()
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
-    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['out', 'in'])
-    expect(rows[0].find('[data-test="strategy-console-direction"]').text()).toBe('输出')
-    expect(rows[0].find('[data-test="strategy-console-content"]').text()).toBe('live-line')
-    expect(rows[0].find('[data-test="strategy-console-time"]').text()).toBe(formatDateTime(liveTs))
-    expect(rows[0].attributes('data-live')).toBe('true')
-    expect(rows[0].attributes('data-item-id')).toBeUndefined()
-    expect(rows[1].find('[data-test="strategy-console-content"]').text()).toBe('history-line')
-    expect(rows[1].attributes('data-item-id')).toBe('1')
-    expect(rows[1].attributes('data-live')).toBeUndefined()
+    // 历史行在前（正序），实时行按到达顺序追加到底部
+    expect(rows.map(r => r.attributes('data-direction'))).toEqual(['in', 'out'])
+    expect(rows[0].find('[data-test="strategy-console-direction"]').text()).toBe('输入')
+    expect(rows[0].find('[data-test="strategy-console-content"]').text()).toBe('history-line')
+    expect(rows[0].attributes('data-item-id')).toBe('1')
+    expect(rows[0].attributes('data-live')).toBeUndefined()
+    expect(rows[1].find('[data-test="strategy-console-direction"]').text()).toBe('输出')
+    expect(rows[1].find('[data-test="strategy-console-content"]').text()).toBe('live-line')
+    expect(rows[1].find('[data-test="strategy-console-time"]').text()).toBe(formatDateTime(liveTs))
+    expect(rows[1].attributes('data-live')).toBe('true')
+    expect(rows[1].attributes('data-item-id')).toBeUndefined()
 
     // 其它策略的实时消息（本连接订阅的是 stg_x）：不渲染
     dispatch('strategy_output', live({ strategy_id: 'stg_other', content: 'other-line' }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['live-line', 'history-line'])
+    expect(rowContents(w)).toEqual(['history-line', 'live-line'])
   })
 
   it('非管理员：不订阅、不发历史请求、不渲染实时输出', async () => {
@@ -224,7 +250,7 @@ describe('StrategyConsolePanel · 实时订阅生命周期（#1012，契约 webu
     await settle()
     dispatch('strategy_output', live({ strategy_id: 'stg_a', ts: 1700000001000, content: 'live-a' }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['live-a', 'history-stg_a'])
+    expect(rowContents(w)).toEqual(['history-stg_a', 'live-a'])
 
     await w.setProps({ strategyId: 'stg_b' })
     await settle()
@@ -244,7 +270,7 @@ describe('StrategyConsolePanel · 实时订阅生命周期（#1012，契约 webu
 
     dispatch('strategy_output', live({ strategy_id: 'stg_b', ts: 1700000003000, content: 'live-b' }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['live-b', 'history-stg_b'])
+    expect(rowContents(w)).toEqual(['history-stg_b', 'live-b'])
   })
 
   it('关闭/卸载：组件卸载时退订并移除 hub 监听', async () => {
@@ -291,7 +317,7 @@ describe('StrategyConsolePanel · 实时订阅生命周期（#1012，契约 webu
       strategy_id: 'stg_x', ts: 1700000020000, content: 'live-after-reconnect',
     }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['live-after-reconnect', 'history'])
+    expect(rowContents(w)).toEqual(['history', 'live-after-reconnect'])
   })
 })
 
@@ -330,12 +356,14 @@ describe('StrategyConsolePanel · 边界去重与历史合并（#1012，契约 w
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
     expect(rows).toHaveLength(2)
-    expect(rows[0].attributes('data-live')).toBe('true')
-    expect(rows[0].attributes('data-item-id')).toBeUndefined()
-    expect(rows[1].attributes('data-item-id')).toBe('11')
+    // 历史行在前（正序）、未命中的实时行追加在底部
+    expect(rows[0].attributes('data-item-id')).toBe('11')
+    expect(rows[0].attributes('data-live')).toBeUndefined()
+    expect(rows[1].attributes('data-live')).toBe('true')
+    expect(rows[1].attributes('data-item-id')).toBeUndefined()
   })
 
-  it('无对应历史行时：相同内容的重复实时行两条都保留（按接收逆序最新在前）', async () => {
+  it('无对应历史行时：相同内容的重复实时行两条都保留（按到达顺序追加到底部）', async () => {
     vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([]))
     const w = mountPanel('stg_x')
     await settle()
@@ -378,11 +406,11 @@ describe('StrategyConsolePanel · 边界去重与历史合并（#1012，契约 w
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
     expect(rows).toHaveLength(2)
-    // 实时条目保留（最新在前）+ 历史行去重后保留
-    expect(rows[0].attributes('data-live')).toBe('true')
-    expect(rows[0].text()).toContain('fresh-live')
-    expect(rows[1].attributes('data-item-id')).toBe('5')
-    expect(rows[1].text()).toContain('boundary')
+    // 历史行在前（去重后保留的 id=5）+ 未命中的实时条目追加在底部
+    expect(rows[0].attributes('data-item-id')).toBe('5')
+    expect(rows[0].text()).toContain('boundary')
+    expect(rows[1].attributes('data-live')).toBe('true')
+    expect(rows[1].text()).toContain('fresh-live')
   })
 
   it('历史一行只消一条实时；方向不同的同内容实时行不被误吞', async () => {
@@ -406,8 +434,12 @@ describe('StrategyConsolePanel · 边界去重与历史合并（#1012，契约 w
 
     const rows = w.findAll('[data-test="strategy-console-item"]')
     expect(rows).toHaveLength(3)
-    expect(rows.map(row => row.attributes('data-direction'))).toEqual(['out', 'in', 'in'])
-    expect(rows[2].attributes('data-item-id')).toBe('7')
+    // 历史 id=7（in）在前；保留的实时行按到达顺序：seq2（in）→ seq3（out）
+    expect(rows.map(row => row.attributes('data-direction'))).toEqual(['in', 'in', 'out'])
+    expect(rows[0].attributes('data-item-id')).toBe('7')
+    expect(rows[0].attributes('data-live')).toBeUndefined()
+    expect(rows[1].attributes('data-live')).toBe('true')
+    expect(rows[2].attributes('data-live')).toBe('true')
   })
 })
 
@@ -428,7 +460,7 @@ describe('StrategyConsolePanel · strategy_output_unsubscribed（#1012，契约 
       strategy_id: 'stg_x', ts: 1700000000000, content: 'still-live',
     }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['still-live', 'history-keep'])
+    expect(rowContents(w)).toEqual(['history-keep', 'still-live'])
 
     dispatch('strategy_output_unsubscribed', { strategy_id: 'stg_x', reason: 'send failures' })
     await nextTick()
@@ -448,7 +480,7 @@ describe('StrategyConsolePanel · strategy_output_unsubscribed（#1012，契约 
       strategy_id: 'stg_x', ts: 1700000010000, content: 'after-unsub',
     }))
     await nextTick()
-    expect(rowContents(w)).toEqual(['still-live', 'history-keep'])
+    expect(rowContents(w)).toEqual(['history-keep', 'still-live'])
   })
 
   it.each<[string, string]>([
@@ -469,5 +501,204 @@ describe('StrategyConsolePanel · strategy_output_unsubscribed（#1012，契约 
     if (reason === 'brand_new_reason') {
       expect(notice.text()).not.toContain('brand_new_reason')
     }
+  })
+})
+
+describe('StrategyConsolePanel · 正序展示与贴底跟随（#1173，契约 rest §4 / webui-ws §5 第 24 条）', () => {
+  /** 服务端按 id 倒序返回 count 条历史（最新在前）；展示时反转为 h-1..h-count 正序 */
+  function historyPage(count: number): StrategyConsoleIoItem[] {
+    const history: StrategyConsoleIoItem[] = []
+    for (let id = count; id >= 1; id -= 1) {
+      history.push(item({
+        id,
+        strategy_id: 'stg_x',
+        direction: 'out',
+        ts: 1_700_000_000_000 + id,
+        content: `h-${id}`,
+      }))
+    }
+    return history
+  }
+
+  it('打开控制台：历史按正序展示并强制滚到底部；在底部时新实时输出自动滚到底部', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available(historyPage(5)))
+    const w = mountPanel('stg_x')
+    await settle()
+    await nextTick()
+
+    expect(rowContents(w)).toEqual(['h-1', 'h-2', 'h-3', 'h-4', 'h-5'])
+    // 首屏强制回底：scrollTop = scrollHeight = 5 × 40
+    expect(consoleScrollTop(w)).toBe(5 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_500, content: 'live-new',
+    }))
+    await nextTick()
+    expect(rowContents(w)).toEqual(['h-1', 'h-2', 'h-3', 'h-4', 'h-5', 'live-new'])
+    expect(consoleScrollTop(w)).toBe(6 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+  })
+
+  it('贴底阈值 24px：距底 24px 视为在底部并自动跟随；25px 视为上翻不抢滚动并显示入口与计数', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available(historyPage(5)))
+    const w = mountPanel('stg_x')
+    await settle()
+    await nextTick()
+
+    // 5 行 → scrollHeight 200、clientHeight 100。滚到 scrollTop=76 → 距底 200-76-100=24（仍在底部）
+    await userScrollLogTo(w, 76)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_600, content: 'at-24',
+    }))
+    await nextTick()
+    expect(rowContents(w).slice(-1)).toEqual(['at-24'])
+    expect(consoleScrollTop(w)).toBe(6 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    // 6 行 → scrollHeight 240。滚到 scrollTop=115 → 距底 240-115-100=25（上翻）
+    await userScrollLogTo(w, 115)
+    const back = w.find('[data-test="strategy-console-back-to-bottom"]')
+    expect(back.exists()).toBe(true)
+    expect(back.text()).toBe('回到底部')
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_700, content: 'at-25',
+    }))
+    await nextTick()
+    // 距底 25px 上翻：不抢滚动，累计新输出提示；行仍按到达顺序追加到底部
+    expect(consoleScrollTop(w)).toBe(115)
+    expect(rowContents(w).slice(-2)).toEqual(['at-24', 'at-25'])
+    const backAfter = w.find('[data-test="strategy-console-back-to-bottom"]')
+    expect(backAfter.exists()).toBe(true)
+    expect(backAfter.text()).toContain('1 条新输出')
+  })
+
+  it('用户上翻：他方实时输出不抢滚动、追加到底部并累计提示；点击回到底部后滚到底、隐藏入口、清零并恢复跟随', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available(historyPage(5)))
+    const w = mountPanel('stg_x')
+    await settle()
+    await nextTick()
+
+    // 上翻到顶部：距底 200-0-100=100 > 24
+    await userScrollLogTo(w, 0)
+    const back = w.find('[data-test="strategy-console-back-to-bottom"]')
+    expect(back.exists()).toBe(true)
+    expect(back.text()).toBe('回到底部')
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_800, content: 'other-1',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toContain('1 条新输出')
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_900, content: 'other-2',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toContain('2 条新输出')
+    expect(rowContents(w).slice(-2)).toEqual(['other-1', 'other-2'])
+
+    // 点击回到底部：滚到底、隐藏入口、清零提示并恢复跟随
+    await w.find('[data-test="strategy-console-back-to-bottom"]').trigger('click')
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(7 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_001_000, content: 'other-3',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(8 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    // 计数已清零：再次上翻显示无计数文案，新输出从 1 重新计数
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toBe('回到底部')
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_001_100, content: 'other-4',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toContain('1 条新输出')
+  })
+
+  it('手动滚回底部（scroll 事件距底 ≤24）：隐藏入口、清零提示并恢复跟随', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available(historyPage(4)))
+    const w = mountPanel('stg_x')
+    await settle()
+    await nextTick()
+
+    // 4 行 → scrollHeight 160；上翻到 0（距底 160-0-100=60 > 24）
+    await userScrollLogTo(w, 0)
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_810, content: 'pending-1',
+    }))
+    await nextTick()
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_820, content: 'pending-2',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toContain('2 条新输出')
+
+    // 6 行 → scrollHeight 240；用户手动滚到距底 0（240-140-100=0）
+    await userScrollLogTo(w, 140)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    // 恢复跟随：后续实时输出自动滚到底
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: 1_700_000_000_830, content: 'after-return',
+    }))
+    await nextTick()
+    expect(consoleScrollTop(w)).toBe(7 * CONSOLE_ROW_HEIGHT)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(false)
+
+    // 再次上翻：提示计数已清零
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toBe('回到底部')
+  })
+
+  it('边界去重掉的实时输出不算新输出：不累计提示、不触发自动滚动；被去重的实时不显示', async () => {
+    const T = 1_700_000_000_000
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([
+      item({ id: 14, strategy_id: 'stg_x', direction: 'out', ts: T - 3_000, content: 'other-14' }),
+      item({ id: 13, strategy_id: 'stg_x', direction: 'out', ts: T - 2_000, content: 'other-13' }),
+      item({ id: 12, strategy_id: 'stg_x', direction: 'out', ts: T - 1_000, content: 'other-12' }),
+      item({ id: 11, strategy_id: 'stg_x', direction: 'out', ts: T, content: 'same' }),
+    ]))
+    const w = mountPanel('stg_x')
+    await settle()
+    await nextTick()
+    // 正序：id 11 在最上，id 14 在最下
+    expect(rowContents(w)).toEqual(['same', 'other-12', 'other-13', 'other-14'])
+
+    await userScrollLogTo(w, 0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').exists()).toBe(true)
+
+    // 与历史 id=11 同方向同内容且在时间窗内 → 被去重：不显示、不计数、不滚动
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: T + 80, content: 'same',
+    }))
+    await nextTick()
+    expect(rowContents(w)).toEqual(['same', 'other-12', 'other-13', 'other-14'])
+    expect(consoleScrollTop(w)).toBe(0)
+    const back = w.find('[data-test="strategy-console-back-to-bottom"]')
+    expect(back.exists()).toBe(true)
+    expect(back.text()).toBe('回到底部')
+    expect(back.text()).not.toContain('新输出')
+
+    // 未被去重的新实时输出才累计提示
+    dispatch('strategy_output', live({
+      strategy_id: 'stg_x', direction: 'out', ts: T + 500, content: 'fresh',
+    }))
+    await nextTick()
+    expect(rowContents(w)).toEqual(['same', 'other-12', 'other-13', 'other-14', 'fresh'])
+    expect(consoleScrollTop(w)).toBe(0)
+    expect(w.find('[data-test="strategy-console-back-to-bottom"]').text()).toContain('1 条新输出')
   })
 })

@@ -2,7 +2,8 @@
 // 管理员打开 -> 渲染 FloatingWindow（dialog 可访问名含策略 ID）+ 面板；切换策略标题/内容切换；
 // 关闭清空；独立于下单板（不改 useFloatingWindow / useOrderTicket 单例状态）；
 // 非管理员不展示不请求；位置记忆使用独立 scope。
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+// #1173：宿主渲染的日志行按时间正序；日志出现后可模拟上翻与回到底部交互。
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import type { Ref } from 'vue'
@@ -20,6 +21,11 @@ import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
+import {
+  CONSOLE_ROW_HEIGHT,
+  installConsoleScrollGeometry,
+  restoreConsoleScrollGeometry,
+} from '@/test-utils/consoleScroll'
 import { strategyConfig } from '@/test-utils/processConfig'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
 import type { WsConnectionState } from '@/composables/wsClient'
@@ -152,6 +158,9 @@ function localStorageKeys(): string[] {
   }
   return keys
 }
+
+beforeAll(() => installConsoleScrollGeometry())
+afterAll(() => restoreConsoleScrollGeometry())
 
 describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
   it('管理员已打开：渲染 FloatingWindow（dialog 可访问名含策略 ID）+ 面板并加载该策略历史', async () => {
@@ -354,5 +363,57 @@ describe('StrategyConsoleHost · 输入随策略状态（#1013，契约 rest §2
     expect(missingReason!.textContent!.trim()).toBe('未获取到策略状态，暂不可发送输入')
     expect(document.querySelector<HTMLTextAreaElement>('[data-test="strategy-console-input"]')!.disabled)
       .toBe(true)
+  })
+})
+
+describe('StrategyConsoleHost · 正序展示与滚动交互（#1173，契约 rest §4 / webui-ws §5 第 24 条）', () => {
+  it('宿主渲染的日志行按时间正序（服务端返回 id 5..1 → DOM 顺序 1..5），日志出现后可模拟上翻与回到底部', async () => {
+    vi.mocked(strategiesApi.consoleIo).mockResolvedValue(available([
+      item({ id: 5, strategy_id: 'stg_alpha', content: 'line-5' }),
+      item({ id: 4, strategy_id: 'stg_alpha', content: 'line-4' }),
+      item({ id: 3, strategy_id: 'stg_alpha', content: 'line-3' }),
+      item({ id: 2, strategy_id: 'stg_alpha', content: 'line-2' }),
+      item({ id: 1, strategy_id: 'stg_alpha', content: 'line-1' }),
+    ]))
+    openStrategyConsole('stg_alpha')
+    mountHost()
+    await nextTick()
+    await flushPromises()
+    await nextTick()
+
+    const contents = Array.from(
+      document.querySelectorAll('[data-test="strategy-console-content"]'),
+    ).map(el => el.textContent)
+    expect(contents).toEqual(['line-1', 'line-2', 'line-3', 'line-4', 'line-5'])
+
+    const log = document.querySelector<HTMLElement>('[data-test="strategy-console-log"]')
+    expect(log).not.toBeNull()
+    // 首屏强制回底：scrollTop = scrollHeight = 5 × 40
+    expect(log!.scrollTop).toBe(5 * CONSOLE_ROW_HEIGHT)
+
+    // 上翻到顶部（距底 200 - 0 - 100 = 100 > 24）：出现「回到底部」入口
+    log!.scrollTop = 0
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const back = document.querySelector<HTMLElement>('[data-test="strategy-console-back-to-bottom"]')
+    expect(back).not.toBeNull()
+    expect(back!.getAttribute('type')).toBe('button')
+    expect(back!.textContent).toContain('回到底部')
+
+    // 点击回到底部：滚到底、隐藏入口并恢复跟随
+    back!.click()
+    await nextTick()
+    expect(log!.scrollTop).toBe(5 * CONSOLE_ROW_HEIGHT)
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).toBeNull()
+
+    // 再次上翻后手动滚回底部（距底 ≤24）：同样隐藏入口
+    log!.scrollTop = 0
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).not.toBeNull()
+    log!.scrollTop = 100
+    log!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(document.querySelector('[data-test="strategy-console-back-to-bottom"]')).toBeNull()
   })
 })
