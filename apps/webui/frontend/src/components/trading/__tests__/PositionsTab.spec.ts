@@ -1034,3 +1034,160 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     orders.unmount()
   })
 })
+
+// ===== #1176：持仓表接入共享列宽引擎（按已加载行内容测宽 / 夹 64–640 / 截断 title / 双击重置 / 选择列固定）=====
+describe('PositionsTab 共享列宽引擎（#1176）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('默认列宽按表头 + 已加载行最宽内容测宽并夹 64–640：instrument 40 字符 → 344px、80 字符 → 640px', async () => {
+    const headerWidthOf = (wrapper: ReturnType<typeof mount>, selector: string): string =>
+      (wrapper.find(selector).element as HTMLElement).style.width
+
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
+      position({ instrument_id: 'p'.repeat(40) }),
+    ]))
+    const forty = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+    // 40 个 ASCII * 8px + 24px 内边距 = 344px（超过 kind='code' 基线 110 + 24 = 134px）
+    expect(headerWidthOf(forty, '.td-positions__header .td-position__col--instrument')).toBe('344px')
+    expect(headerWidthOf(forty, '.stub-row .td-position__col--instrument')).toBe('344px')
+    forty.unmount()
+
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
+      position({ instrument_id: 'p'.repeat(80) }),
+    ]))
+    const eighty = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+    // 80 个 ASCII * 8px + 24px = 664px → 夹到 640px；表头与数据行同宽
+    expect(headerWidthOf(eighty, '.td-positions__header .td-position__col--instrument')).toBe('640px')
+    expect(headerWidthOf(eighty, '.stub-row .td-position__col--instrument')).toBe('640px')
+    eighty.unmount()
+  })
+
+  it('超 640 截断的数据单元格 title = 展示全文；未截断与短值列不挂 title', async () => {
+    const longInstrument = 'p'.repeat(80)
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
+      position({ instrument_id: longInstrument }),
+    ]))
+    const truncated = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+    const truncatedCell = truncated.find('.stub-row .td-position__col--instrument')
+    expect(truncatedCell.text()).toBe(longInstrument)
+    expect(truncatedCell.attributes('title')).toBe(longInstrument)
+    // 短值列未截断：不给多余 title
+    expect(truncated.find('.stub-row .td-position__col--date').attributes('title')).toBeUndefined()
+    expect(truncated.find('.stub-row .td-position__col--exchange').attributes('title')).toBeUndefined()
+    truncated.unmount()
+
+    const fortyInstrument = 'p'.repeat(40)
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
+      position({ instrument_id: fortyInstrument }),
+    ]))
+    const untruncated = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+    // 40 字符 = 320px = 列宽 344 − 24（不超过可用内容宽）：未截断，不给 title
+    expect(untruncated.find('.stub-row .td-position__col--instrument').text()).toBe(fortyInstrument)
+    expect(untruncated.find('.stub-row .td-position__col--instrument').attributes('title')).toBeUndefined()
+    expect(untruncated.find('.stub-row .td-position__col--date').attributes('title')).toBeUndefined()
+    expect(untruncated.find('.stub-row .td-position__col--exchange').attributes('title')).toBeUndefined()
+    untruncated.unmount()
+  })
+
+  it('双击列边界重置：清掉该列覆盖、回到自适应宽度，持久化 widths 清空', async () => {
+    const wrapper = await mountLoaded()
+    const dateHeader = (): HTMLElement =>
+      wrapper.find('.td-positions__header .td-position__col--date').element as HTMLElement
+    // 日期列自适应宽度：max(表头 26, 行文本 80, kind='date' 基线 104) + 24 = 128px
+    expect(dateHeader().style.width).toBe('128px')
+
+    const handle = wrapper.find('[data-test="td-positions-resize-date"]')
+    expect(handle.attributes('aria-valuemin')).toBe('64')
+    expect(handle.attributes('aria-valuemax')).toBe('1200')
+    expect(handle.attributes('aria-valuenow')).toBe('128')
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    expect(dateHeader().style.width).toBe('144px')
+    expect(handle.attributes('aria-valuenow')).toBe('144')
+    expect(storedPositionsState()!.widths).toEqual({ date: 144 })
+
+    await handle.trigger('dblclick')
+    expect(dateHeader().style.width).toBe('128px')
+    expect(handle.attributes('aria-valuenow')).toBe('128')
+    expect(storedPositionsState()!.widths).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('覆盖不随新数据变化：覆盖列保持用户值，未覆盖列随已加载行内容重新自适应', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const widthOf = (key: string): string =>
+      (wrapper.find(`.td-positions__header .td-position__col--${key}`).element as HTMLElement).style.width
+
+    // 默认短值：instrument / exchange（kind='code' 基线 110 + 24）都是 134px
+    expect(widthOf('instrument')).toBe('134px')
+    expect(widthOf('exchange')).toBe('134px')
+
+    // 键盘 ArrowRight 覆盖 instrument → 134 + 16 = 150px
+    await wrapper.find('[data-test="td-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(widthOf('instrument')).toBe('150px')
+    expect(storedPositionsState()!.widths).toEqual({ instrument: 150 })
+
+    // 切交易日重拉：两列内容都变长（若重新自适应，两列都会到 344px）
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
+      position({
+        date: '20261008',
+        instrument_id: 'p'.repeat(40),
+        exchange_id: 'E'.repeat(40),
+      }),
+    ]))
+    await wrapper.setProps({ date: '20261008' })
+    await flushPromises()
+
+    // 覆盖列保持用户覆盖值（不被新内容的 344px 拉宽）
+    expect(widthOf('instrument')).toBe('150px')
+    // 未覆盖列按新的已加载行内容重新测宽：40 * 8 + 24 = 344px
+    expect(widthOf('exchange')).toBe('344px')
+    expect(storedPositionsState()!.widths).toEqual({ instrument: 150 })
+    wrapper.unmount()
+  })
+
+  it('行选择列固定 24px 工具列：无行内宽度、不参与可调宽手柄与列设置', async () => {
+    const wrapper = await mountLoaded()
+    const selectHeader = wrapper.find('.td-positions__header .td-position__col--select')
+    expect(selectHeader.exists()).toBe(true)
+    expect((selectHeader.element as HTMLElement).style.width).toBe('')
+    expect(selectHeader.find('[data-test^="td-positions-resize-"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-positions-resize-select"]').exists()).toBe(false)
+
+    const selectCell = wrapper.find('.stub-row .td-position .td-position__col--select')
+    expect(selectCell.exists()).toBe(true)
+    expect((selectCell.element as HTMLElement).style.width).toBe('')
+    expect(selectCell.find('[data-test^="td-positions-resize-"]').exists()).toBe(false)
+
+    // 可调宽手柄已换成共享组件（旧内联 .td-position__resizer 不再渲染）
+    expect(wrapper.find('.td-position__resizer').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-positions-resize-instrument"]').classes()).toContain('ds-col-resizer')
+
+    // 不在 COLUMNS 里：表头只有 12 个可调宽手柄，列设置面板没有「行选择」列（恒 12 列）
+    expect(positionsHeaderKeys(wrapper)).toHaveLength(12)
+    expect(positionsHeaderKeys(wrapper)).not.toContain('select')
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    expect(bodyDom().find('[data-test="td-column-row-select"]').exists()).toBe(false)
+    expect(bodyDom().findAll('[data-test^="td-column-row-"]')).toHaveLength(12)
+    await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+
+    // 固定宽度来自样式规则（jsdom 无布局，沿用源码规则断言）
+    expect(styleRuleBody('.td-position__col--select')).toContain('flex: 0 0 24px')
+    wrapper.unmount()
+  })
+})

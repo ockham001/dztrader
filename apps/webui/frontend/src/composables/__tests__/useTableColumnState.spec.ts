@@ -1267,6 +1267,30 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     expect(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(storedAfterNudge)
   })
 
+  it('headerFont / cellFont 透传到测量函数（交易五表按 12px 单元格字体现测，不沿用仪表盘 15px）', () => {
+    const seen: { text: string; font: string }[] = []
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: PAGE,
+      columns: COLUMNS,
+      adapter,
+      isNarrow: () => false,
+      loadedRows: [{ id: 1, cells: { price: '1' } }],
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      headerFont: '500 11px test-header',
+      cellFont: '400 12px test-cell',
+      measureText: (text, font) => {
+        seen.push({ text, font })
+        return text.length * 10
+      },
+    })
+    // 触发一次自适应计算：表头文本走 headerFont、已加载行文本走 cellFont
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+    expect(seen.find(entry => entry.text === '日期')?.font).toBe('500 11px test-header')
+    expect(seen.find(entry => entry.text === '1')?.font).toBe('400 12px test-cell')
+  })
+
   it('列集合变化 → 自适应重算（新增列获得自己的默认宽度）', async () => {
     const columns = ref<readonly TestColumn[]>(COLUMNS)
     const rows = ref<readonly TestRow[]>([{ id: 1, cells: { price: '1' } }])

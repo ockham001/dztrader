@@ -98,6 +98,7 @@ import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'v
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
@@ -137,7 +138,12 @@ import {
   useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  TRADING_COLUMN_CELL_FONT,
+  columnTextTruncated,
+} from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import type { TdDegradedReason, TdMarketReason, TdPositionRow } from '@/types/api'
@@ -358,7 +364,9 @@ function positionKey(row: TdPositionRow): string {
 
 /**
  * 表格列（#793）：**新增日期首列**（Excel 可直接做按日透视；此前日期只在账户列 title 里）。
- * 列宽由共用列宽实现的 `kind` 类型基线 + 表头长度推导，不写死在 CSS。
+ * 列宽由共享列宽引擎按「表头 + 已加载行内容」测宽、夹 64–640px、超 640 省略 + title；
+ * 用户拖拽 / 键盘覆盖 64–1200px（本地按用户持久化），双击手柄或「重置列宽」回到自适应；
+ * 行选择列是固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）。不写死在 CSS。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
  * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
@@ -379,6 +387,31 @@ const COLUMNS: TdListColumn[] = [
   { key: 'price', label: '持仓均价', className: 'td-position__col td-position__col--price', kind: 'real' },
 ]
 
+/** 列 key → 列对象（数据行硬编码单元格按 key 取当前列宽做截断判定，不重复列定义） */
+const columnByKey: ReadonlyMap<string, TdListColumn> = new Map(
+  COLUMNS.map(column => [column.key, column]),
+)
+
+/**
+ * 单元格展示文本（模板 / 导出 / 列宽测宽 / 截断 title 的唯一文案映射）：与行模板**同一组
+ * 展示纯函数**（开仓均价 / 持仓均价都按行内 `price_decimals`，不自行推断小数位；账户名走
+ * 历史口径 `accountLabel`，含已删除账户回落；账户 ID 列取行内原值供复制）。
+ */
+const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
+  date: row => formatTdDate(row.date),
+  account: row => accountLabel(row.account_id),
+  accountId: row => row.account_id,
+  instrument: row => row.instrument_id,
+  exchange: row => row.exchange_id,
+  direction: row => tdPositionDirectionText(row.direction),
+  volume: row => String(row.volume),
+  today: row => String(row.today_volume),
+  yesterday: row => String(row.yd_volume),
+  frozen: row => String(row.frozen_volume),
+  openPrice: row => formatTdPrice(row.open_price, row.price_decimals),
+  price: row => formatTdPrice(row.price, row.price_decimals),
+}
+
 // ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
@@ -391,19 +424,27 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:positions'
  * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
+ * 宽度：按表头 + **已加载行**该列最宽内容测宽、夹 64–640、超 640 省略 + title；用户覆盖
+ * 64–1200 本地按用户持久化（列宽不参与跨设备同步）；双击手柄 / 「重置列宽」回到自适应。
  */
-const columnState = useTableColumnState({
+const columnState = useTableColumnState<TdListColumn, TdPositionRow>({
   pageId: COLUMN_STATE_PAGE_ID,
   columns: COLUMNS,
   // #859：本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
   adapter: createSyncedTableColumnStateAdapter(),
+  // 已加载的**完整**行集合（不是可见子集）：虚拟滚动不重算列宽、不抖动
+  loadedRows: () => rows.value,
+  // 展示文本与模板 / 导出共用同一份 EXPORT_CELLS（不引入第二份文案映射）
+  cellText: (row, column) => EXPORT_CELLS[column.key]?.(row) ?? '',
+  // 单元格字体与 .td-position（--body-sm-font-size 12px）一致；表头 11px / 500 同引擎默认
+  cellFont: TRADING_COLUMN_CELL_FONT,
 })
 
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
   columnWidthOf, columnStyleOf, cellStyle,
   isColumnResizing, hasWidthOverrides,
-  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
+  startColumnResize, nudgeColumnWidth, resetColumnWidth, resetColumnWidths, disposeColumnWidths,
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
@@ -420,27 +461,27 @@ const {
   toggleRowSelection, toggleSelectAll, clearSelection,
 } = useRowSelection<TdPositionRow>(() => rows.value, row => positionKey(row))
 
-// ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
+// ===== 列宽截断 title（按当前列宽判定是否省略；表头 / 数据行同源）=====
+
+/** 数据单元格当前列宽（按列 key 取列对象，与表头同一份 `columnWidthOf`） */
+function positionColumnWidth(key: string): number {
+  const column = columnByKey.get(key)
+  return column === undefined ? 0 : columnWidthOf(column)
+}
 
 /**
- * 导出单元格取值：与行模板**同一组展示纯函数**（开仓均价 / 持仓均价都按行内
- * `price_decimals`，不自行推断小数位；账户名走历史口径 `accountLabel`，含已删除账户回落；
- * 账户 ID 列取行内原值供复制）。
+ * 数据单元格 `title`：仅当该列展示全文超过当前列宽（`columnTextTruncated`）时返回全文，
+ * 否则 `undefined`——未截断不给 title，避免压掉行级 title。
+ *
+ * 账户名称列由 `TdAccountCell` 自带「查看账户 <名> 的账户 ID」title（含全名），外层不重复挂。
  */
-const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
-  date: row => formatTdDate(row.date),
-  account: row => accountLabel(row.account_id),
-  accountId: row => row.account_id,
-  instrument: row => row.instrument_id,
-  exchange: row => row.exchange_id,
-  direction: row => tdPositionDirectionText(row.direction),
-  volume: row => String(row.volume),
-  today: row => String(row.today_volume),
-  yesterday: row => String(row.yd_volume),
-  frozen: row => String(row.frozen_volume),
-  openPrice: row => formatTdPrice(row.open_price, row.price_decimals),
-  price: row => formatTdPrice(row.price, row.price_decimals),
+function positionCellTitle(row: TdPositionRow, key: string): string | undefined {
+  const text = EXPORT_CELLS[key]?.(row)
+  if (text === undefined) return undefined
+  return columnTextTruncated(text, positionColumnWidth(key)) ? text : undefined
 }
+
+// ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
 
 /**
  * CSV 列 = **当前生效顺序的全部列**（含被隐藏的列；标签直接取列数组，不写第二份中文表头）。
@@ -630,7 +671,8 @@ watch(filterAccountOptions, options => {
     <div v-if="error" class="td-positions__error" role="alert">{{ error }}</div>
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
-         列宽由共用实现 useTableColumnState 给出，表头 / 数据行同源，拖拽改宽两处一起变 -->
+         列宽由共享列宽引擎按表头 + 已加载行内容测宽、夹 64–640、超 640 省略 + title；
+         拖拽 / 键盘覆盖 64–1200（本地持久化）、双击手柄回到自适应；表头 / 数据行同源 -->
     <div class="td-positions__table">
       <div
         class="td-positions__scroll"
@@ -639,6 +681,7 @@ watch(filterAccountOptions, options => {
       >
         <div class="td-positions__grid">
           <div class="td-positions__header">
+            <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置） -->
             <span class="td-position__col td-position__col--select">
               <input
                 type="checkbox"
@@ -650,30 +693,24 @@ watch(filterAccountOptions, options => {
                 @change="toggleSelectAll"
               >
             </span>
-            <!-- 表头单元格：文案与列宽手柄是同级（拖拽手柄绝对定位在右边界） -->
+            <!-- 表头单元格：文案与共享列宽手柄是同级（手柄绝对定位在右边界；拖拽 / 键盘 / 双击重置由 ColumnResizeHandle 承担） -->
             <span
               v-for="column in visibleColumns"
               :key="column.key"
               class="td-position__col td-position__col--head"
               :class="column.className"
               :style="columnStyleOf(column)"
-            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
-              <span
-                class="td-position__resizer"
-                role="separator"
-                aria-orientation="vertical"
-                tabindex="0"
-                :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidthOf(column)"
-                :aria-valuemin="COLUMN_MIN_WIDTH"
-                :aria-valuemax="COLUMN_MAX_WIDTH"
-                :data-test="`td-positions-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, column)"
-                @click.stop
-                @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, column)"
-                @keydown.right.prevent="nudgeColumnWidth($event, column)"
-              ></span></span>
+              :title="column.label"
+            >{{ column.label }}<ColumnResizeHandle
+              :label="column.label"
+              :width="columnWidthOf(column)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              :test-id="`td-positions-resize-${column.key}`"
+              @start="startColumnResize($event, column)"
+              @nudge="nudgeColumnWidth($event, column)"
+              @reset="resetColumnWidth(column)"
+            /></span>
           </div>
 
           <div v-if="rows.length > 0" class="td-positions__body">
@@ -695,7 +732,7 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-position__col td-position__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
+                  <span class="td-position__col td-position__col--date" :style="cellStyle('date')" :title="positionCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
                   <TdAccountCell
                     class="td-position__col td-position__col--account"
                     :style="cellStyle('account')"
@@ -706,21 +743,22 @@ watch(filterAccountOptions, options => {
                   <span
                     class="td-position__col td-position__col--account-id"
                     :style="cellStyle('accountId')"
+                    :title="positionCellTitle(item, 'accountId')"
                   >{{ item.account_id }}</span>
                   <span
                     class="td-position__col td-position__col--instrument"
                     :style="cellStyle('instrument')"
-                    :title="`${item.instrument_id} · ${item.exchange_id}`"
+                    :title="positionCellTitle(item, 'instrument')"
                   >{{ item.instrument_id }}</span>
-                  <span class="td-position__col td-position__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
-                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')">{{ tdPositionDirectionText(item.direction) }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('volume')">{{ item.volume }}</span>
+                  <span class="td-position__col td-position__col--exchange" :style="cellStyle('exchange')" :title="positionCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
+                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="positionCellTitle(item, 'direction')">{{ tdPositionDirectionText(item.direction) }}</span>
+                  <span class="td-position__col td-position__col--volume" :style="cellStyle('volume')" :title="positionCellTitle(item, 'volume')">{{ item.volume }}</span>
                   <!-- 今仓/昨仓直接展示行内字段：不得用 总持仓 − 昨仓 之类的推导（口径来自柜台） -->
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('today')">{{ item.today_volume }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('yesterday')">{{ item.yd_volume }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('frozen')">{{ item.frozen_volume }}</span>
-                  <span class="td-position__col td-position__col--price" :style="cellStyle('openPrice')">{{ formatTdPrice(item.open_price, item.price_decimals) }}</span>
-                  <span class="td-position__col td-position__col--price" :style="cellStyle('price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-position__col td-position__col--volume" :style="cellStyle('today')" :title="positionCellTitle(item, 'today')">{{ item.today_volume }}</span>
+                  <span class="td-position__col td-position__col--volume" :style="cellStyle('yesterday')" :title="positionCellTitle(item, 'yesterday')">{{ item.yd_volume }}</span>
+                  <span class="td-position__col td-position__col--volume" :style="cellStyle('frozen')" :title="positionCellTitle(item, 'frozen')">{{ item.frozen_volume }}</span>
+                  <span class="td-position__col td-position__col--price" :style="cellStyle('openPrice')" :title="positionCellTitle(item, 'openPrice')">{{ formatTdPrice(item.open_price, item.price_decimals) }}</span>
+                  <span class="td-position__col td-position__col--price" :style="cellStyle('price')" :title="positionCellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -973,7 +1011,8 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
-/* 单元格：宽度由共用列宽实现的行内 width 给出（表头 / 数据行同源），不参与 flex 分配 */
+/* 单元格：宽度由共享列宽引擎按内容测宽、以行内 width 给出（表头 / 数据行同源，
+   夹 64–640、超 640 省略 + title），不参与 flex 分配 */
 .td-position__col {
   flex: 0 0 auto;
   min-width: 0;
@@ -981,31 +1020,14 @@ watch(filterAccountOptions, options => {
   text-overflow: ellipsis;
 }
 
-/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+/* 行选择列（#740）：固定 24px 工具列——不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置，
+   只放一个复选框（表头与数据行同一类，保证列对齐） */
 .td-position__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
 /* 表头单元格：列宽拖拽手柄的定位锚点 */
 .td-position__col--head {
   position: relative;
   padding-right: var(--spacer-6);
-}
-
-/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线
-   （宽度用 px 是布局尺寸，不属 token 红线覆盖的间距 / 圆角属性） */
-.td-position__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  border-right: 1px solid transparent;
-}
-
-.td-position__resizer:hover,
-.td-position__resizer:focus-visible {
-  border-right-color: var(--border-neutral-l3);
-  background: var(--bg-overlay-l1);
 }
 
 .td-position__col--exchange { color: var(--text-secondary); }

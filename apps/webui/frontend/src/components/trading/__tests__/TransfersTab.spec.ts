@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TransfersTab from '../TransfersTab.vue'
@@ -12,6 +15,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { createStyleRuleBody } from './styleRuleBody'
 import { installViewport } from '@/test-utils/viewportStub'
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
@@ -855,6 +859,172 @@ describe('TransfersTab · 列设置与列宽持久化', () => {
     expect(resizer.attributes('aria-valuenow')).toBeTruthy()
     expect(resizer.attributes('aria-valuemin')).toBeTruthy()
     expect(resizer.attributes('aria-valuemax')).toBeTruthy()
+    wrapper.unmount()
+  })
+})
+
+// ===== 共享列宽引擎（按已加载行内容测宽 / 夹 64–640 / 超 640 省略 + title / 双击重置 / 选择列固定 24px）=====
+
+/** TransfersTab.vue 源码：scoped style 在 jsdom 里不注入，选择列固定宽只能做规则文本断言 */
+const transfersTabSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'TransfersTab.vue'),
+  'utf8',
+)
+
+/** 取 TransfersTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
+const styleRuleBody = createStyleRuleBody(transfersTabSource, 'TransfersTab.vue')
+
+describe('TransfersTab · 列宽引擎接入', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function storedTransfersState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:transfers']
+  }
+
+  function headerWidth(wrapper: ReturnType<typeof mount>, key: string): string {
+    return (wrapper.get(`.td-transfers__header .td-transfer__col--${key}`).element as HTMLElement).style.width
+  }
+
+  it('默认宽按已加载行内容实测：ext 40 字符 ASCII → 344px（表头与数据行同宽），未截断不给 title', async () => {
+    const text40 = 'b'.repeat(40)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      transfer({ ext: { ...transfer().ext, error_msg: text40 } }),
+    ]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const header = wrapper.get('.td-transfers__header .td-transfer__col--error-msg')
+    const cell = wrapper.get('.stub-row .td-transfer__col--error-msg')
+    // 显示文本来自 ext.error_msg（而非任何基线占位）
+    expect(header.text()).toBe('错误信息')
+    expect(cell.text()).toBe(text40)
+    // 40 字符 * 8px + 24 = 344px；表头与数据行同宽
+    expect((header.element as HTMLElement).style.width).toBe('344px')
+    expect((cell.element as HTMLElement).style.width).toBe('344px')
+    // 未截断：不给 title；短值列（时间 / 币种）同样无多余 title
+    expect(cell.attributes('title')).toBeUndefined()
+    expect(wrapper.get('.stub-row .td-transfer__col--time').attributes('title')).toBeUndefined()
+    expect(wrapper.get('.stub-row .td-transfer__col--currency').attributes('title')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('超长内容夹到 640px：ext 80 字符 ASCII → 自适应宽 640px（表头与数据行同宽）', async () => {
+    const text80 = 'c'.repeat(80)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      transfer({ ext: { ...transfer().ext, error_msg: text80 } }),
+    ]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    expect(wrapper.get('.stub-row .td-transfer__col--error-msg').text()).toBe(text80)
+    // 80 字符 * 8px + 24 = 664 → 夹到上限 640px
+    expect(headerWidth(wrapper, 'error-msg')).toBe('640px')
+    expect((wrapper.get('.stub-row .td-transfer__col--error-msg').element as HTMLElement).style.width)
+      .toBe('640px')
+    wrapper.unmount()
+  })
+
+  it('超 640px 的截断单元格挂 title 全文；短值列与账户名称列不重复挂', async () => {
+    const text80 = 'e'.repeat(80)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      transfer({ ext: { ...transfer().ext, error_msg: text80 } }),
+    ]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const cell = wrapper.get('.stub-row .td-transfer__col--error-msg')
+    expect(cell.text()).toBe(text80)
+    expect(cell.attributes('title')).toBe(text80)
+
+    // 短值列（时间 / 币种）未截断：不给多余 title
+    expect(wrapper.get('.stub-row .td-transfer__col--time').attributes('title')).toBeUndefined()
+    expect(wrapper.get('.stub-row .td-transfer__col--currency').attributes('title')).toBeUndefined()
+    // 账户名称列：保留 TdAccountCell 自带 title，不由外层重复挂
+    expect(wrapper.get('.stub-row .td-transfer__col--account').attributes('title'))
+      .toBe('查看账户 acc_a 的账户 ID')
+    wrapper.unmount()
+  })
+
+  it('双击列边界清除覆盖回到自适应值，localStorage 的 widths 清空为 {}', async () => {
+    const wrapper = await mountLoaded()
+    const timeHeader = () => wrapper.get('.td-transfers__header .td-transfer__col--time')
+    // 自适应：时间列 max(表头 26, '09:30:00' 64, kind time 基线 88) + 24 = 112px
+    expect((timeHeader().element as HTMLElement).style.width).toBe('112px')
+
+    await wrapper.get('[data-test="td-transfers-resize-time"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect((timeHeader().element as HTMLElement).style.width).toBe('128px')
+    expect(storedTransfersState().widths).toEqual({ time: 128 })
+
+    await wrapper.get('[data-test="td-transfers-resize-time"]').trigger('dblclick')
+    await nextTick()
+    expect((timeHeader().element as HTMLElement).style.width).toBe('112px')
+    expect(storedTransfersState().widths).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('用户覆盖不随新数据变化；无覆盖列随新内容重新自适应', async () => {
+    const wrapper = await mountLoaded()
+    // 挂载 fixture：errorMsg max(表头 52, '银行返回错误' 78, kind text 基线 150) + 24 = 174px
+    // bankAccount max(表头 52, 16 字符 128, kind code 基线 110) + 24 = 152px
+    expect(headerWidth(wrapper, 'error-msg')).toBe('174px')
+    expect(headerWidth(wrapper, 'bank-account')).toBe('152px')
+
+    // 给 errorMsg 做一次键盘覆盖（174 + 16 = 190），bankAccount 保持无覆盖
+    await wrapper.get('[data-test="td-transfers-resize-errorMsg"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(headerWidth(wrapper, 'error-msg')).toBe('190px')
+
+    // 刷新拿到更长内容：errorMsg 80 字符（自适应本会到 640），bankAccount 50 字符（自适应 424）
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      transfer({
+        ext: {
+          ...transfer().ext,
+          error_msg: 'f'.repeat(80),
+          bank_account: 'c'.repeat(50),
+        },
+      }),
+    ]))
+    await wrapper.get('[data-test="td-transfers-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+
+    // 覆盖列仍等于覆盖值 190px（表头与数据行一致），不被新内容自适应拉宽
+    expect(headerWidth(wrapper, 'error-msg')).toBe('190px')
+    expect((wrapper.get('.stub-row .td-transfer__col--error-msg').element as HTMLElement).style.width)
+      .toBe('190px')
+    // 无覆盖列随新内容重新自适应：50 字符 * 8px + 24 = 424px
+    expect(headerWidth(wrapper, 'bank-account')).toBe('424px')
+    expect((wrapper.get('.stub-row .td-transfer__col--bank-account').element as HTMLElement).style.width)
+      .toBe('424px')
+    wrapper.unmount()
+  })
+
+  it('行首选择列固定 24px 工具列：无行内宽、无列宽手柄，样式规则固定 flex-basis', async () => {
+    const wrapper = await mountLoaded()
+    const headerSelect = wrapper.get('.td-transfers__header .td-transfer__col--select')
+    const rowSelect = wrapper.get('.stub-row .td-transfer__col--select')
+
+    expect((headerSelect.element as HTMLElement).style.width).toBe('')
+    expect((rowSelect.element as HTMLElement).style.width).toBe('')
+    expect(headerSelect.find('[data-test^="td-transfers-resize-"]').exists()).toBe(false)
+    expect(rowSelect.find('[data-test^="td-transfers-resize-"]').exists()).toBe(false)
+    // 手柄只为 COLUMNS 里的 13 列渲染（选择列不在其中）
+    expect(headerColumnKeys(wrapper)).toHaveLength(13)
+    expect(headerColumnKeys(wrapper)).not.toContain('select')
+
+    expect(styleRuleBody('.td-transfer__col--select')).toContain('flex: 0 0 24px')
     wrapper.unmount()
   })
 })

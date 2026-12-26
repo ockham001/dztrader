@@ -1055,6 +1055,158 @@ describe('OrdersTab（#793 列宽与横向滚动）', () => {
   })
 })
 
+// ===== #1176：共享列宽引擎（按已加载行内容测宽 / 64–640 / 截断 title / 双击重置 / 选择列固定 24px）=====
+describe('OrdersTab（#1176 共享列宽引擎）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  })
+
+  /** 挂载并返回指定的已加载行（默认两行 helper 的 strategy 太短，长值列宽用例要自备行） */
+  async function mountRows(items: TdOrderRow[]): Promise<ReturnType<typeof mount>> {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse(items))
+    const wrapper = mount(OrdersTab, { props: props() })
+    await flushPromises()
+    return wrapper
+  }
+
+  /** 表头某列的行内 width（px） */
+  function headerWidthOf(wrapper: ReturnType<typeof mount>, selector: string): string {
+    return (wrapper.find(`.td-orders__header ${selector}`).element as HTMLElement).style.width
+  }
+
+  /** 首条已加载行某数据单元格 */
+  function rowCell(wrapper: ReturnType<typeof mount>, selector: string): HTMLElement {
+    return wrapper.find(`.stub-row ${selector}`).element as HTMLElement
+  }
+
+  function storedOrdersState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:orders']
+  }
+
+  it('内容自适应默认宽：表头与数据行按已加载行最宽值测宽（40 字符 → 344px），超 640 夹到 640px', async () => {
+    // 40 个 ASCII 字符：40 * 8 + 24 = 344，超过 strategy 列的 kind=code 基线（110）
+    const forty = 's'.repeat(40)
+    const wrapper = await mountRows([row({ order_id: 1, strategy_id: forty })])
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('344px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('344px')
+    wrapper.unmount()
+
+    // 80 个 ASCII 字符：80 * 8 + 24 = 664，夹到自适应上限 640
+    const eighty = 's'.repeat(80)
+    const capped = await mountRows([row({ order_id: 1, strategy_id: eighty })])
+    expect(headerWidthOf(capped, '.td-order__col--strategy')).toBe('640px')
+    expect(rowCell(capped, '.td-order__col--strategy').style.width).toBe('640px')
+    capped.unmount()
+  })
+
+  it('超 640 截断时数据单元格给 title 全文；未截断不给 title（含原无条件 title 的合约列）', async () => {
+    const longStrategy = 's'.repeat(80)
+    const longInstrument = 'i'.repeat(80)
+    const truncated = await mountRows([
+      row({ order_id: 1, strategy_id: longStrategy, instrument_id: longInstrument }),
+    ])
+    expect(headerWidthOf(truncated, '.td-order__col--strategy')).toBe('640px')
+    expect(truncated.find('.stub-row .td-order__col--strategy').attributes('title')).toBe(longStrategy)
+    // 合约列旧实现恒挂 `${instrument_id} · ${exchange_id}`；现在是截断时给展示全文（instrument_id）
+    expect(truncated.find('.stub-row .td-order__col--instrument').attributes('title')).toBe(longInstrument)
+    // 短值列未截断：不给 title
+    expect(truncated.find('.stub-row .td-order__col--date').attributes('title')).toBeUndefined()
+    expect(truncated.find('.stub-row .td-order__col--exchange').attributes('title')).toBeUndefined()
+    truncated.unmount()
+
+    // 40 字符刚好占满可用内容宽（40 * 8 = 344 - 24）：未截断 → 无 title；合约列短值同样无 title
+    const forty = 's'.repeat(40)
+    const fits = await mountRows([row({ order_id: 1, strategy_id: forty })])
+    expect(fits.find('.stub-row .td-order__col--strategy').attributes('title')).toBeUndefined()
+    expect(fits.find('.stub-row .td-order__col--instrument').attributes('title')).toBeUndefined()
+    fits.unmount()
+  })
+
+  it('双击列边界重置：清除覆盖、宽度回自适应、持久化 widths 清空', async () => {
+    const wrapper = await mountLoaded()
+    // 默认两行 strategy = 'stg_demo'（8 ASCII = 64）；max(表头 26, 64, code 基线 110) + 24 = 134
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('134px')
+
+    const handle = wrapper.find('[data-test="td-orders-resize-strategy"]')
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('150px')
+    expect(storedOrdersState().widths).toEqual({ strategy: 150 })
+
+    await wrapper.find('[data-test="td-orders-resize-strategy"]').trigger('dblclick')
+    await nextTick()
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('134px')
+    expect(storedOrdersState().widths).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('覆盖不随新数据变化：已覆盖列保持覆盖值，未覆盖列随新内容自适应', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 1, strategy_id: 'stg_demo', instrument_id: 'rb2601' }),
+    ]))
+    const wrapper = mount(OrdersTab, { props: props() })
+    await flushPromises()
+    // 两列都走 kind=code 基线 110 + 24 = 134
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
+    expect(headerWidthOf(wrapper, '.td-order__col--instrument')).toBe('134px')
+
+    // 键盘覆盖 strategy：134 + 16 = 150
+    await wrapper.find('[data-test="td-orders-resize-strategy"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
+
+    // 切换交易日触发重拉，新数据更长：strategy 80 字符（自适应应夹 640）、instrument 40 字符（344）
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 10, date: '20261010', strategy_id: 's'.repeat(80), instrument_id: 'x'.repeat(40) }),
+    ]))
+    await wrapper.setProps({ date: '20261010' })
+    await flushPromises()
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+
+    // 已覆盖列不被新内容自适应拉宽
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('150px')
+    expect(storedOrdersState().widths).toEqual({ strategy: 150 })
+    // 未覆盖列随新内容重新测宽：40 * 8 + 24 = 344
+    expect(headerWidthOf(wrapper, '.td-order__col--instrument')).toBe('344px')
+    expect(rowCell(wrapper, '.td-order__col--instrument').style.width).toBe('344px')
+    wrapper.unmount()
+  })
+
+  it('行首选择列固定 24px 工具列：无行内宽度、无列宽手柄、不参与列设置', async () => {
+    const wrapper = await mountLoaded()
+    const headerSelect = wrapper.find('.td-orders__header .td-order__col--select')
+    const rowSelect = wrapper.find('.stub-row .td-order__col--select')
+    expect(headerSelect.exists()).toBe(true)
+    expect(rowSelect.exists()).toBe(true)
+    expect((headerSelect.element as HTMLElement).style.width).toBe('')
+    expect((rowSelect.element as HTMLElement).style.width).toBe('')
+
+    // 不在 COLUMNS 里：没有列宽手柄，也不是列设置的一列
+    expect(headerSelect.findAll('[data-test^="td-orders-resize-"]')).toHaveLength(0)
+    expect(headerColumnKeys(wrapper)).not.toContain('select')
+    expect(headerColumnKeys(wrapper)).toHaveLength(15)
+
+    // 源码规则：固定 24px（jsdom 不注入 scoped 样式：规则文本断言同 #793）
+    expect(styleRuleBody('.td-order__col--select')).toContain('flex: 0 0 24px')
+    wrapper.unmount()
+  })
+})
+
 // ===== #854：列状态机制（顺序 / 显隐 / 宽度 / 恢复默认 / 重置列宽端到端）=====
 describe('OrdersTab（#854 列状态机制）', () => {
   /** 声明顺序（= 默认生效顺序） */

@@ -47,6 +47,10 @@ export interface UseColumnWidthsOptions<T extends ColumnWidthMetadata, TRow = un
   cellText?: (row: TRow, column: T) => ColumnCellText
   /** 文字测量函数（单测注入独立 oracle）；缺省 = 共享引擎的 canvas / 确定性估算回落 */
   measureText?: ColumnTextMeasure
+  /** 表头字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_HEADER_FONT`（11px / 500） */
+  headerFont?: string
+  /** 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400） */
+  cellFont?: string
   /** 读取当前覆盖（key → px）；调用方的响应式状态 */
   overrides: () => Readonly<Record<string, number>>
   /** 提交覆盖（persist=false 仅内存 / true 需落盘）；无变化时调用方应保持 no-op 语义 */
@@ -94,6 +98,8 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
   })
   const cellText = options.cellText
   const measureText = options.measureText
+  const headerFont = options.headerFont
+  const cellFont = options.cellFont
   const isResizing = ref(false)
 
   let session: ResizeSession | null = null
@@ -101,16 +107,20 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
   /** 各列自适应宽度：只按已加载行集合测量（无 cellText / 无行时只按表头 + 类型基线） */
   const adaptiveWidths = computed<ReadonlyMap<string, number>>(() => {
     if (cellText === undefined) {
-      return computeAdaptiveColumnWidths(columns.value, [] as readonly TRow[], () => '', { measureText })
+      return computeAdaptiveColumnWidths(
+        columns.value, [] as readonly TRow[], () => '', { measureText, headerFont, cellFont },
+      )
     }
-    return computeAdaptiveColumnWidths(columns.value, loadedRows.value, cellText, { measureText })
+    return computeAdaptiveColumnWidths(
+      columns.value, loadedRows.value, cellText, { measureText, headerFont, cellFont },
+    )
   })
 
   function adaptiveWidthOf(column: T): number {
     const fromMap = adaptiveWidths.value.get(column.key)
     if (fromMap !== undefined) return fromMap
     // 不在当前列集合里的列（如已移除的列对象）：按自身元数据、无行兜底自适应
-    return adaptiveColumnWidth(column, [], { measureText })
+    return adaptiveColumnWidth(column, [], { measureText, headerFont, cellFont })
   }
 
   function columnWidthOf(column: T): number {

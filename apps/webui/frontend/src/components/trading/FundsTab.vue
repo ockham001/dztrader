@@ -24,6 +24,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
@@ -58,7 +59,12 @@ import {
 import type { TdListColumn } from '@/composables/tdListTab'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
-import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  TRADING_COLUMN_CELL_FONT,
+  columnTextTruncated,
+} from '@/composables/columnWidthEngine'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交 tab 同形，#737；#738 追加「今天」） */
@@ -290,8 +296,9 @@ function fundDate(row: TdTradingAccountRow): string {
 
 /**
  * 表格列（#793）：「数据日期」**改名「日期」并前移到第一列**（不是加列，key 仍是 `date`），
- * 与其余三个列表 tab 对齐——Excel 里按日透视要的就是首列日期。列宽由共用列宽实现的 `kind`
- * 类型基线 + 表头长度推导，不写死在 CSS。
+ * 与其余三个列表 tab 对齐——Excel 里按日透视要的就是首列日期。列宽不写死在 CSS：由共享列宽
+ * 引擎按「表头 + 已加载行内容」测宽并夹 64–640px，超 640 省略号 + `title`；用户覆盖 64–1200px
+ * 本地按用户持久化，双击 / 重置回自适应；行首选择列固定 24px、不参与（工具列，不在本数组里）。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
  * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
@@ -310,6 +317,12 @@ const COLUMNS: TdListColumn[] = [
   { key: 'flow', label: '出入金', className: 'td-fund__col td-fund__col--flow', kind: 'text' },
 ]
 
+/**
+ * 列 key → 列对象：截断 `title` 判定按 key 取回该列（同一对象）再查 `columnWidthOf(column)`，
+ * 不在模板里再查一遍列数组。
+ */
+const columnByKey = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
+
 // ===== 列状态（#858：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /** 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台 */
@@ -320,17 +333,23 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
  */
-const columnState = useTableColumnState({
+const columnState = useTableColumnState<TdListColumn, TdTradingAccountRow>({
   pageId: COLUMN_STATE_PAGE_ID,
   columns: COLUMNS,
   // #859：本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
   adapter: createSyncedTableColumnStateAdapter(),
+  // 按**完整已加载行**（不是可见子集）测宽：虚拟行表滚动时列宽不抖动
+  loadedRows: () => rows.value,
+  // 与模板 / 导出同一份展示文案（EXPORT_CELLS 声明在下方，闭包在运行时求值）
+  cellText: (row, column) => fundCellText(row, column.key),
+  // 单元格字体与 .td-fund（--body-sm-font-size 12px）一致；表头 11px / 500 同引擎默认
+  cellFont: TRADING_COLUMN_CELL_FONT,
 })
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
   columnWidthOf, columnStyleOf, cellStyle,
   isColumnResizing, hasWidthOverrides,
-  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
+  startColumnResize, nudgeColumnWidth, resetColumnWidth, resetColumnWidths, disposeColumnWidths,
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
@@ -364,6 +383,23 @@ const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
   commission: row => fundMoney(row, row.commission),
   withdraw: row => fundMoney(row, row.withdraw_quota),
   flow: row => fundFlow(row),
+}
+
+/** 单元格展示文本：直接复用导出映射（唯一一份文案映射；模板 / 导出 / 测宽 / title 同源） */
+function fundCellText(row: TdTradingAccountRow, columnKey: string): string {
+  return EXPORT_CELLS[columnKey]?.(row) ?? ''
+}
+
+/**
+ * 数据单元格条件 `title`（全文）：展示文本按该列当前宽度会被截断时才给出（未截断返回
+ * `undefined`，不压掉行级 title，也不产生无谓悬停）。账户名称列是 `TdAccountCell`（自带含
+ * 全名的 title），不在外层重复挂。
+ */
+function fundCellTitle(row: TdTradingAccountRow, columnKey: string): string | undefined {
+  const column = columnByKey.get(columnKey)
+  if (column === undefined || column.key === 'account') return undefined
+  const text = fundCellText(row, columnKey)
+  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
 }
 
 /**
@@ -558,7 +594,9 @@ watch(filterAccountOptions, options => {
     >{{ refreshError }}</div>
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
-         #858 起列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，表头与数据行同源 -->
+         #858 起列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，表头与数据行同源
+         （共享列宽引擎：按表头 + 已加载行内容测宽、夹 64–640，超 640 省略号 + title；
+         覆盖 64–1200 本地按用户持久化，双击 / 重置回自适应） -->
     <div class="td-funds__table">
       <div
         class="td-funds__scroll"
@@ -586,23 +624,17 @@ watch(filterAccountOptions, options => {
               class="td-fund__col td-fund__col--head"
               :class="column.className"
               :style="columnStyleOf(column)"
-            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
-              <span
-                class="td-fund__resizer"
-                role="separator"
-                aria-orientation="vertical"
-                tabindex="0"
-                :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidthOf(column)"
-                :aria-valuemin="COLUMN_MIN_WIDTH"
-                :aria-valuemax="COLUMN_MAX_WIDTH"
-                :data-test="`td-funds-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, column)"
-                @click.stop
-                @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, column)"
-                @keydown.right.prevent="nudgeColumnWidth($event, column)"
-              ></span></span>
+              :title="column.label"
+            >{{ column.label }}<ColumnResizeHandle
+              :label="column.label"
+              :width="columnWidthOf(column)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              :test-id="`td-funds-resize-${column.key}`"
+              @start="startColumnResize($event, column)"
+              @nudge="nudgeColumnWidth($event, column)"
+              @reset="resetColumnWidth(column)"
+            /></span>
           </div>
 
           <div v-if="rows.length > 0" class="td-funds__body">
@@ -623,7 +655,11 @@ watch(filterAccountOptions, options => {
                     @change="toggleRowSelection(row)"
                   >
                 </span>
-                <span class="td-fund__col td-fund__col--date" :style="cellStyle('date')">{{ fundDate(row) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--date"
+                  :style="cellStyle('date')"
+                  :title="fundCellTitle(row, 'date')"
+                >{{ fundDate(row) }}</span>
                 <TdAccountCell
                   class="td-fund__col td-fund__col--account"
                   :style="cellStyle('account')"
@@ -631,14 +667,46 @@ watch(filterAccountOptions, options => {
                   :account-id="row.account_id"
                   @open="accountDetail = $event"
                 />
-                <span class="td-fund__col td-fund__col--account-id" :style="cellStyle('accountId')">{{ row.account_id }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('balance')">{{ fundMoney(row, row.balance) }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('available')">{{ fundMoney(row, row.available) }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('frozen')">{{ fundMoney(row, row.frozen) }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('margin')">{{ fundMoney(row, row.margin) }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('commission')">{{ fundMoney(row, row.commission) }}</span>
-                <span class="td-fund__col td-fund__col--money" :style="cellStyle('withdraw')">{{ fundMoney(row, row.withdraw_quota) }}</span>
-                <span class="td-fund__col td-fund__col--flow" :style="cellStyle('flow')">{{ fundFlow(row) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--account-id"
+                  :style="cellStyle('accountId')"
+                  :title="fundCellTitle(row, 'accountId')"
+                >{{ row.account_id }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('balance')"
+                  :title="fundCellTitle(row, 'balance')"
+                >{{ fundMoney(row, row.balance) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('available')"
+                  :title="fundCellTitle(row, 'available')"
+                >{{ fundMoney(row, row.available) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('frozen')"
+                  :title="fundCellTitle(row, 'frozen')"
+                >{{ fundMoney(row, row.frozen) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('margin')"
+                  :title="fundCellTitle(row, 'margin')"
+                >{{ fundMoney(row, row.margin) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('commission')"
+                  :title="fundCellTitle(row, 'commission')"
+                >{{ fundMoney(row, row.commission) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--money"
+                  :style="cellStyle('withdraw')"
+                  :title="fundCellTitle(row, 'withdraw')"
+                >{{ fundMoney(row, row.withdraw_quota) }}</span>
+                <span
+                  class="td-fund__col td-fund__col--flow"
+                  :style="cellStyle('flow')"
+                  :title="fundCellTitle(row, 'flow')"
+                >{{ fundFlow(row) }}</span>
               </div>
             </div>
           </div>
@@ -884,7 +952,8 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
-/* 单元格：宽度由共用列宽实现的行内 width 给出（表头 / 数据行同源），不参与 flex 分配 */
+/* 单元格：宽度由共享列宽引擎的行内 width 给出（表头 / 数据行同源），不参与 flex 分配；
+   超 640 时由 overflow hidden + ellipsis 截断（内容文本过宽才挂 title，见模板） */
 .td-fund__col {
   flex: 0 0 auto;
   min-width: 0;
@@ -892,31 +961,14 @@ watch(filterAccountOptions, options => {
   text-overflow: ellipsis;
 }
 
-/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+/* 行首选择列（#740）：固定工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；
+   只放一个复选框，固定 24px 宽（表头与数据行同一类，保证列对齐） */
 .td-fund__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
-/* 表头单元格：列宽拖拽手柄的定位锚点 */
+/* 表头单元格：共享 ColumnResizeHandle 的定位锚点（手柄样式在 components.css 的 .ds-col-resizer） */
 .td-fund__col--head {
   position: relative;
   padding-right: var(--spacer-6);
-}
-
-/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线
-   （宽度用 px 是布局尺寸，不属 token 红线覆盖的间距 / 圆角属性） */
-.td-fund__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  border-right: 1px solid transparent;
-}
-
-.td-fund__resizer:hover,
-.td-fund__resizer:focus-visible {
-  border-right-color: var(--border-neutral-l3);
-  background: var(--bg-overlay-l1);
 }
 
 .td-fund__col--money { text-align: right; }

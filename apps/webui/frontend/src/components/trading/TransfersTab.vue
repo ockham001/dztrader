@@ -34,6 +34,7 @@ import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
 import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { createTdTransfersListStore } from '@/composables/tdTransfersListStore'
 import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
@@ -66,7 +67,12 @@ import {
   useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  TRADING_COLUMN_CELL_FONT,
+  columnTextTruncated,
+} from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import type { TdTransferSerialRow } from '@/types/api'
@@ -189,44 +195,9 @@ const COLUMNS: TdListColumn[] = [
   { key: 'currency', label: '币种', className: 'td-transfer__col td-transfer__col--currency', kind: 'code' },
 ]
 
-// ===== 列状态（顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
-
-/** 列状态页面标识（页面 + tab）：持久化分条的第一级，六个 tab 与数据查询页互不串台 */
-const COLUMN_STATE_PAGE_ID = 'trading-data:transfers'
-
-const columnState = useTableColumnState({
-  pageId: COLUMN_STATE_PAGE_ID,
-  columns: COLUMNS,
-  // 本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
-  adapter: createSyncedTableColumnStateAdapter(),
-})
-
-const {
-  orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
-  columnWidthOf, columnStyleOf, cellStyle,
-  isColumnResizing, hasWidthOverrides,
-  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
-  moveColumnUp, moveColumnDown, toggleColumnVisible,
-} = columnState
-
-// 对话框开合 +「恢复默认」的 toast 撤销：与其余四张表共用同一份胶水
-const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
-
-// 账户名称单元格的「详情」入口目标（状态按 tab 隔离，弹窗挂在虚拟滚动行外）
-const accountDetail = ref<TdAccountDetailTarget | null>(null)
-
-// ===== 行选择（唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
-
-const {
-  selectedKeys, selectedRows, allSelected, someSelected,
-  toggleRowSelection, toggleSelectAll, clearSelection,
-} = useRowSelection<TdTransferSerialRow>(() => store.rows, row => transferKey(row))
-
-// ===== 导出 CSV（通用 composable + 纯函数）=====
-
 /**
- * 导出单元格取值：与行模板**同一组展示纯函数**；`ext` 只取白名单里的常见明细键
- * （不整包导出 `ext`，界面与导出绝不含任何密码字段）。
+ * 单元格展示文本（界面 / 导出 / 列宽测宽 / 截断 `title` 共用**同一份**映射）：与行模板同一组
+ * 展示纯函数；`ext` 只取白名单里的常见明细键（不整包导出 `ext`，界面与导出绝不含任何密码字段）。
  */
 const EXPORT_CELLS: Record<string, (row: TdTransferSerialRow) => string> = {
   time: row => formatTdTime(row.time),
@@ -243,6 +214,73 @@ const EXPORT_CELLS: Record<string, (row: TdTransferSerialRow) => string> = {
   tradeCode: row => tdTransferSerialExtText(row, 'trade_code'),
   currency: row => tdTransferSerialExtText(row, 'currency_id'),
 }
+
+/** 列 key → 列对象：截断 `title` 按 key 取当前列宽（选择列不在 COLUMNS 里，不参与） */
+const COLUMN_BY_KEY = new Map(COLUMNS.map(column => [column.key, column]))
+
+// ===== 列状态（顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
+
+/**
+ * 列宽（共享列宽引擎）：
+ * - 默认宽按「表头 + 已加载行该列最宽值」实测（`loadedRows` = 完整已加载行，不按可见行重算，
+ *   数据 / 列变化才重算），夹 64–640px；
+ * - 超 640px 的单元格省略号截断并挂 `title` 全文；
+ * - 用户拖拽 / 键盘覆盖 64–1200px，只在本设备按用户持久化，覆盖不随新数据变化；
+ * - 双击列边界 / 「重置列宽」回到自适应；
+ * - 行首选择列固定 24px，不参与测宽 / 拖拽 / 列设置。
+ */
+
+/** 列状态页面标识（页面 + tab）：持久化分条的第一级，六个 tab 与数据查询页互不串台 */
+const COLUMN_STATE_PAGE_ID = 'trading-data:transfers'
+
+const columnState = useTableColumnState<TdListColumn, TdTransferSerialRow>({
+  pageId: COLUMN_STATE_PAGE_ID,
+  columns: COLUMNS,
+  // 本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
+  adapter: createSyncedTableColumnStateAdapter(),
+  // 已加载行全集（不是可见子集）：虚拟滚动不按可见行重算列宽
+  loadedRows: () => store.rows,
+  // 与行模板 / 导出同一份展示文本映射（EXPORT_CELLS），运行时按行求值
+  cellText: (row, column) => EXPORT_CELLS[column.key]?.(row) ?? '',
+  // 单元格字体与 .td-transfer（--body-sm-font-size 12px）一致；表头 11px / 500 同引擎默认
+  cellFont: TRADING_COLUMN_CELL_FONT,
+})
+
+const {
+  orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
+  columnWidthOf, columnStyleOf, cellStyle,
+  isColumnResizing, hasWidthOverrides,
+  startColumnResize, nudgeColumnWidth, resetColumnWidth, resetColumnWidths, disposeColumnWidths,
+  moveColumnUp, moveColumnDown, toggleColumnVisible,
+} = columnState
+
+/**
+ * 数据单元格 `title`：仅当展示全文会被截断（测宽 > 当前列宽 - 24）时给出全文，未截断不给
+ * `title`（避免压掉行级 title / 无谓悬停）。账户名称列由 `TdAccountCell` 自带全名 title，
+ * 这里不重复挂。
+ */
+function transferCellTitle(item: TdTransferSerialRow, key: string): string | undefined {
+  if (key === 'account') return undefined
+  const column = COLUMN_BY_KEY.get(key)
+  if (column === undefined) return undefined
+  const text = EXPORT_CELLS[key]?.(item) ?? ''
+  return columnTextTruncated(text, columnWidthOf(column)) ? text : undefined
+}
+
+// 对话框开合 +「恢复默认」的 toast 撤销：与其余四张表共用同一份胶水
+const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
+
+// 账户名称单元格的「详情」入口目标（状态按 tab 隔离，弹窗挂在虚拟滚动行外）
+const accountDetail = ref<TdAccountDetailTarget | null>(null)
+
+// ===== 行选择（唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
+
+const {
+  selectedKeys, selectedRows, allSelected, someSelected,
+  toggleRowSelection, toggleSelectAll, clearSelection,
+} = useRowSelection<TdTransferSerialRow>(() => store.rows, row => transferKey(row))
+
+// ===== 导出 CSV（通用 composable + 纯函数）=====
 
 /**
  * CSV 列 = **当前生效顺序的全部列**（含被隐藏的列；标签直接取列数组，不写第二份中文表头）。
@@ -422,6 +460,7 @@ watch(filterAccountOptions, options => {
       >
         <div class="td-transfers__grid">
           <div class="td-transfers__header" data-test="td-transfers-header">
+            <!-- 行首选择列：固定 24px 工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置 -->
             <span class="td-transfer__col td-transfer__col--select">
               <input
                 type="checkbox"
@@ -439,23 +478,18 @@ watch(filterAccountOptions, options => {
               class="td-transfer__col td-transfer__col--head"
               :class="column.className"
               :style="columnStyleOf(column)"
-            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
-              <span
-                class="td-transfer__resizer"
-                role="separator"
-                aria-orientation="vertical"
-                tabindex="0"
-                :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidthOf(column)"
-                :aria-valuemin="COLUMN_MIN_WIDTH"
-                :aria-valuemax="COLUMN_MAX_WIDTH"
-                :data-test="`td-transfers-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, column)"
-                @click.stop
-                @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, column)"
-                @keydown.right.prevent="nudgeColumnWidth($event, column)"
-              ></span></span>
+              :title="column.label"
+            >{{ column.label }}
+              <ColumnResizeHandle
+                :label="column.label"
+                :width="columnWidthOf(column)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                :test-id="`td-transfers-resize-${column.key}`"
+                @start="startColumnResize($event, column)"
+                @nudge="nudgeColumnWidth($event, column)"
+                @reset="resetColumnWidth(column)"
+              /></span>
           </div>
 
           <div v-if="store.rows.length > 0" class="td-transfers__body">
@@ -478,7 +512,7 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-transfer__col td-transfer__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
+                  <span class="td-transfer__col td-transfer__col--time" :style="cellStyle('time')" :title="transferCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
                   <TdAccountCell
                     class="td-transfer__col td-transfer__col--account"
                     :style="cellStyle('account')"
@@ -486,17 +520,17 @@ watch(filterAccountOptions, options => {
                     :account-id="item.account_id"
                     @open="accountDetail = $event"
                   />
-                  <span class="td-transfer__col td-transfer__col--account-id" :style="cellStyle('accountId')">{{ item.account_id }}</span>
-                  <span class="td-transfer__col td-transfer__col--direction" :style="cellStyle('direction')">{{ tdTransferDirectionText(item.direction) }}</span>
-                  <span class="td-transfer__col td-transfer__col--amount" :style="cellStyle('amount')">{{ formatTdMoney(item.amount) }}</span>
-                  <span class="td-transfer__col td-transfer__col--status" :style="cellStyle('status')">{{ tdTransferStatusText(item.status) }}</span>
-                  <span class="td-transfer__col td-transfer__col--bank-account" :style="cellStyle('bankAccount')">{{ tdTransferSerialExtText(item, 'bank_account') }}</span>
-                  <span class="td-transfer__col td-transfer__col--plate-serial" :style="cellStyle('plateSerial')">{{ tdTransferSerialExtText(item, 'plate_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--bank-serial" :style="cellStyle('bankSerial')">{{ tdTransferSerialExtText(item, 'bank_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--future-serial" :style="cellStyle('futureSerial')">{{ tdTransferSerialExtText(item, 'future_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--error-msg" :style="cellStyle('errorMsg')">{{ tdTransferSerialExtText(item, 'error_msg') }}</span>
-                  <span class="td-transfer__col td-transfer__col--trade-code" :style="cellStyle('tradeCode')">{{ tdTransferSerialExtText(item, 'trade_code') }}</span>
-                  <span class="td-transfer__col td-transfer__col--currency" :style="cellStyle('currency')">{{ tdTransferSerialExtText(item, 'currency_id') }}</span>
+                  <span class="td-transfer__col td-transfer__col--account-id" :style="cellStyle('accountId')" :title="transferCellTitle(item, 'accountId')">{{ item.account_id }}</span>
+                  <span class="td-transfer__col td-transfer__col--direction" :style="cellStyle('direction')" :title="transferCellTitle(item, 'direction')">{{ tdTransferDirectionText(item.direction) }}</span>
+                  <span class="td-transfer__col td-transfer__col--amount" :style="cellStyle('amount')" :title="transferCellTitle(item, 'amount')">{{ formatTdMoney(item.amount) }}</span>
+                  <span class="td-transfer__col td-transfer__col--status" :style="cellStyle('status')" :title="transferCellTitle(item, 'status')">{{ tdTransferStatusText(item.status) }}</span>
+                  <span class="td-transfer__col td-transfer__col--bank-account" :style="cellStyle('bankAccount')" :title="transferCellTitle(item, 'bankAccount')">{{ tdTransferSerialExtText(item, 'bank_account') }}</span>
+                  <span class="td-transfer__col td-transfer__col--plate-serial" :style="cellStyle('plateSerial')" :title="transferCellTitle(item, 'plateSerial')">{{ tdTransferSerialExtText(item, 'plate_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--bank-serial" :style="cellStyle('bankSerial')" :title="transferCellTitle(item, 'bankSerial')">{{ tdTransferSerialExtText(item, 'bank_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--future-serial" :style="cellStyle('futureSerial')" :title="transferCellTitle(item, 'futureSerial')">{{ tdTransferSerialExtText(item, 'future_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--error-msg" :style="cellStyle('errorMsg')" :title="transferCellTitle(item, 'errorMsg')">{{ tdTransferSerialExtText(item, 'error_msg') }}</span>
+                  <span class="td-transfer__col td-transfer__col--trade-code" :style="cellStyle('tradeCode')" :title="transferCellTitle(item, 'tradeCode')">{{ tdTransferSerialExtText(item, 'trade_code') }}</span>
+                  <span class="td-transfer__col td-transfer__col--currency" :style="cellStyle('currency')" :title="transferCellTitle(item, 'currency')">{{ tdTransferSerialExtText(item, 'currency_id') }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -747,30 +781,13 @@ watch(filterAccountOptions, options => {
   text-overflow: ellipsis;
 }
 
-/* 行选择列：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+/* 行选择列：固定工具列 24px（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；表头与数据行同一类保证对齐） */
 .td-transfer__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
-/* 表头单元格：列宽拖拽手柄的定位锚点 */
+/* 表头单元格：共享列宽手柄（ColumnResizeHandle）的定位锚点 */
 .td-transfer__col--head {
   position: relative;
   padding-right: var(--spacer-6);
-}
-
-/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线 */
-.td-transfer__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  border-right: 1px solid transparent;
-}
-
-.td-transfer__resizer:hover,
-.td-transfer__resizer:focus-visible {
-  border-right-color: var(--border-neutral-l3);
-  background: var(--bg-overlay-l1);
 }
 
 .td-transfer__col--time { color: var(--text-secondary); }
