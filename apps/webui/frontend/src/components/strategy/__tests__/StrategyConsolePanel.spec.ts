@@ -10,6 +10,11 @@ import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatDateTime } from '@/composables/format'
 import { useAuthStore } from '@/stores/auth'
+import {
+  CONSOLE_ROW_HEIGHT,
+  installConsoleScrollGeometry,
+  restoreConsoleScrollGeometry,
+} from '@/test-utils/consoleScroll'
 import StrategyConsolePanel from '../StrategyConsolePanel.vue'
 import type {
   StrategyConsoleIoDegradedReason,
@@ -68,79 +73,8 @@ function mountPanel(strategyId = 'stg_demo'): VueWrapper {
   return mount(StrategyConsolePanel, { props: { strategyId } })
 }
 
-// ---- 滚动几何测试接缝 S2（#1173）：jsdom 无布局，用 Object.defineProperty 模拟日志滚动区 ----
-// 日志元素只在 phase=ready 后才渲染；原型 getter 仅对 data-test="strategy-console-log" 生效，
-// 因此首屏强制回底（DOM 更新后 scrollTop = scrollHeight）也能被观测，其余元素沿用 jsdom 原实现。
-const CONSOLE_ROW_HEIGHT = 40
-const CONSOLE_CLIENT_HEIGHT = 100
-const consoleScrollTopStore = new WeakMap<Element, number>()
-const rawScrollDescriptors = {
-  scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop'),
-  scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight'),
-  clientHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight'),
-}
-
-function isConsoleLogElement(el: Element): boolean {
-  return el.getAttribute('data-test') === 'strategy-console-log'
-}
-
-function callRawGetter(descriptor: PropertyDescriptor | undefined, el: Element): number {
-  const getter = descriptor?.get
-  if (typeof getter !== 'function') return 0
-  return (getter.call(el) as number | undefined) ?? 0
-}
-
-const consoleScrollHeightGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollHeight, this)
-  return this.querySelectorAll('[data-test="strategy-console-item"]').length * CONSOLE_ROW_HEIGHT
-} as unknown as () => number
-
-const consoleClientHeightGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.clientHeight, this)
-  return CONSOLE_CLIENT_HEIGHT
-} as unknown as () => number
-
-const consoleScrollTopGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollTop, this)
-  return consoleScrollTopStore.get(this) ?? 0
-} as unknown as () => number
-
-const consoleScrollTopSetter = function (this: Element, value: number): void {
-  if (!isConsoleLogElement(this)) {
-    const setter = rawScrollDescriptors.scrollTop?.set
-    if (typeof setter === 'function') setter.call(this, value)
-    return
-  }
-  consoleScrollTopStore.set(this, value)
-} as unknown as (value: number) => void
-
-beforeAll(() => {
-  Object.defineProperty(Element.prototype, 'scrollHeight', {
-    configurable: true,
-    get: consoleScrollHeightGetter,
-  })
-  Object.defineProperty(Element.prototype, 'clientHeight', {
-    configurable: true,
-    get: consoleClientHeightGetter,
-  })
-  Object.defineProperty(Element.prototype, 'scrollTop', {
-    configurable: true,
-    get: consoleScrollTopGetter,
-    set: consoleScrollTopSetter,
-  })
-})
-
-afterAll(() => {
-  if (rawScrollDescriptors.scrollHeight) {
-    Object.defineProperty(Element.prototype, 'scrollHeight', rawScrollDescriptors.scrollHeight)
-  }
-  if (rawScrollDescriptors.clientHeight) {
-    Object.defineProperty(Element.prototype, 'clientHeight', rawScrollDescriptors.clientHeight)
-  }
-  if (rawScrollDescriptors.scrollTop) {
-    Object.defineProperty(Element.prototype, 'scrollTop', rawScrollDescriptors.scrollTop)
-  }
-})
+beforeAll(() => installConsoleScrollGeometry())
+afterAll(() => restoreConsoleScrollGeometry())
 
 function consoleLogElement(wrapper: VueWrapper): HTMLElement {
   return wrapper.find('[data-test="strategy-console-log"]').element as HTMLElement

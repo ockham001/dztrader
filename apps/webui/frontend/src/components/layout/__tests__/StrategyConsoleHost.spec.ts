@@ -21,6 +21,11 @@ import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { strategiesApi } from '@/api/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
+import {
+  CONSOLE_ROW_HEIGHT,
+  installConsoleScrollGeometry,
+  restoreConsoleScrollGeometry,
+} from '@/test-utils/consoleScroll'
 import { strategyConfig } from '@/test-utils/processConfig'
 import type { StrategyConsoleIoItem, StrategyConsoleIoResponse } from '@/types/api'
 import type { WsConnectionState } from '@/composables/wsClient'
@@ -154,79 +159,8 @@ function localStorageKeys(): string[] {
   return keys
 }
 
-// ---- 滚动几何测试接缝 S2（#1173）：jsdom 无布局，用 Object.defineProperty 模拟日志滚动区 ----
-// 原型 getter 仅对 data-test="strategy-console-log" 生效（按当前日志行数计算 scrollHeight），
-// 其余元素沿用 jsdom 原实现，因此宿主内首屏强制回底也能被观测。
-const CONSOLE_ROW_HEIGHT = 40
-const CONSOLE_CLIENT_HEIGHT = 100
-const consoleScrollTopStore = new WeakMap<Element, number>()
-const rawScrollDescriptors = {
-  scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop'),
-  scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight'),
-  clientHeight: Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight'),
-}
-
-function isConsoleLogElement(el: Element): boolean {
-  return el.getAttribute('data-test') === 'strategy-console-log'
-}
-
-function callRawGetter(descriptor: PropertyDescriptor | undefined, el: Element): number {
-  const getter = descriptor?.get
-  if (typeof getter !== 'function') return 0
-  return (getter.call(el) as number | undefined) ?? 0
-}
-
-const consoleScrollHeightGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollHeight, this)
-  return this.querySelectorAll('[data-test="strategy-console-item"]').length * CONSOLE_ROW_HEIGHT
-} as unknown as () => number
-
-const consoleClientHeightGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.clientHeight, this)
-  return CONSOLE_CLIENT_HEIGHT
-} as unknown as () => number
-
-const consoleScrollTopGetter = function (this: Element): number {
-  if (!isConsoleLogElement(this)) return callRawGetter(rawScrollDescriptors.scrollTop, this)
-  return consoleScrollTopStore.get(this) ?? 0
-} as unknown as () => number
-
-const consoleScrollTopSetter = function (this: Element, value: number): void {
-  if (!isConsoleLogElement(this)) {
-    const setter = rawScrollDescriptors.scrollTop?.set
-    if (typeof setter === 'function') setter.call(this, value)
-    return
-  }
-  consoleScrollTopStore.set(this, value)
-} as unknown as (value: number) => void
-
-beforeAll(() => {
-  Object.defineProperty(Element.prototype, 'scrollHeight', {
-    configurable: true,
-    get: consoleScrollHeightGetter,
-  })
-  Object.defineProperty(Element.prototype, 'clientHeight', {
-    configurable: true,
-    get: consoleClientHeightGetter,
-  })
-  Object.defineProperty(Element.prototype, 'scrollTop', {
-    configurable: true,
-    get: consoleScrollTopGetter,
-    set: consoleScrollTopSetter,
-  })
-})
-
-afterAll(() => {
-  if (rawScrollDescriptors.scrollHeight) {
-    Object.defineProperty(Element.prototype, 'scrollHeight', rawScrollDescriptors.scrollHeight)
-  }
-  if (rawScrollDescriptors.clientHeight) {
-    Object.defineProperty(Element.prototype, 'clientHeight', rawScrollDescriptors.clientHeight)
-  }
-  if (rawScrollDescriptors.scrollTop) {
-    Object.defineProperty(Element.prototype, 'scrollTop', rawScrollDescriptors.scrollTop)
-  }
-})
+beforeAll(() => installConsoleScrollGeometry())
+afterAll(() => restoreConsoleScrollGeometry())
 
 describe('StrategyConsoleHost · 装配与单实例切换（#1010）', () => {
   it('管理员已打开：渲染 FloatingWindow（dialog 可访问名含策略 ID）+ 面板并加载该策略历史', async () => {
