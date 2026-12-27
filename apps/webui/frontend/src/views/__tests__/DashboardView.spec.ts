@@ -4258,6 +4258,57 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
+    it('首帧渲染后首次切换账户筛选即发带 accounts 的请求并过滤行；再次切换与全选恢复不变', async () => {
+      // 服务端按 `accounts` 参数过滤返回（真实接口语义；缺省 = 全部范围内账户）
+      vi.mocked(tdApi.getPositions).mockImplementation(async (query = {}) => {
+        const all = [
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Short', volume: 1, seq: 11 }),
+        ]
+        const items = query.accounts
+          ? all.filter(row => query.accounts!.includes(row.account_id))
+          : all
+        return positionListResponse(items, { online_accounts: ['acc_a', 'acc_b'] })
+      })
+      setAlertsPayload({ positions: [] })
+      const w = await mountDashboard()
+
+      // 首帧渲染已读筛选状态（label / 复选框 / 合成行过滤都读 computed）
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('全部账户（2）')
+
+      // 首次切换：取消 acc_a → 首次请求就必须带 accounts，且行只剩 acc_b
+      await w.get('[data-test="position-account-filter-trigger"]').trigger('click')
+      await w.get('[data-test="position-account-filter"] input[aria-label="筛选持仓账户 acc_a"]').setValue(false)
+      await flushPromises()
+
+      expect(tdApi.getPositions).toHaveBeenLastCalledWith({ limit: 200, accounts: ['acc_b'] })
+      expect(rowKeys(w)).toEqual(['acc_b|ag2601'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('账户 1/2')
+
+      // 再次切换：勾回 acc_a（回到全选）→ 省略 accounts
+      await w.get('[data-test="position-account-filter"] input[aria-label="筛选持仓账户 acc_a"]').setValue(true)
+      await flushPromises()
+      expect(tdApi.getPositions).toHaveBeenLastCalledWith({ limit: 200, accounts: undefined })
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('全部账户（2）')
+
+      // 再次取消 acc_b → 带新的选中集合重拉（再次切换语义不变）
+      await w.get('[data-test="position-account-filter"] input[aria-label="筛选持仓账户 acc_b"]').setValue(false)
+      await flushPromises()
+      expect(tdApi.getPositions).toHaveBeenLastCalledWith({ limit: 200, accounts: ['acc_a'] })
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('账户 1/2')
+
+      // 全选恢复：省略 accounts，全部行回来
+      await w.get('.dashboard-pos-filter__all').trigger('click')
+      await flushPromises()
+      expect(tdApi.getPositions).toHaveBeenLastCalledWith({ limit: 200, accounts: undefined })
+      expect(rowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601'])
+      expect(w.get('[data-test="position-account-filter-trigger"]').text()).toBe('全部账户（2）')
+      w.unmount()
+    })
+
     it('positions_ready=false：即使防御性带 positions 也全部 —、不生成合成行、不宣称匹配', async () => {
       vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
         position({ instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),

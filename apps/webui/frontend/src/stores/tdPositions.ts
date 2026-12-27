@@ -95,9 +95,13 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 筛选后实际参与查询的账户（空数组 = 全选 → 不传 accounts，契约 rest §2.9.2） */
   const effectiveAccounts = computed<string[]>(() => {
     const all = accounts.value
+    // 无条件读 `accountFilter.value` 建立响应式依赖（#1219）：`filterTouched` 是非响应式 let，
+    // 若只在分支之后才读它，首帧缓存全选后 `setAccountFilter` 改选中集时 computed 不失效，
+    // 首次切换会退化成「无 accounts 请求 + 行列不过滤」。
+    const chosen = accountFilter.value
     if (all.length === 0) return []
     if (!filterTouched) return [...all]
-    return [...accountFilter.value].filter(account => all.includes(account)).sort()
+    return [...chosen].filter(account => all.includes(account)).sort()
   })
 
   /** 是否全选（决定请求是否省略 accounts 参数） */
