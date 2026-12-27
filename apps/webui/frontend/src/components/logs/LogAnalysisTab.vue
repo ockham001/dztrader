@@ -7,11 +7,57 @@ import { BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, DataZoomComponent } from 'echarts/components'
 import { useLogsStore } from '@/stores/logs'
 import Dropdown from '@/components/shared/Dropdown.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
+import type { LogAggregate } from '@/types/api'
 
 use([CanvasRenderer, BarChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent])
 
 const store = useLogsStore()
+
+// ===== 原生表格列宽（#1180 / ADR 0095）=====
+// 错误模板 / 时间列实际渲染是 12px 等宽终端字体（--code-terminal-font-family + --body-sm-font-size），
+// 用缺省 15px 单元格字体会高估文本宽，让 title 截断判定与实际省略号不一致，故传本表局部 cellFont。
+// 表头沿用 .ds-table 13px/500，水平内边距 20px；「操作」是固定宽 120px 工具列。
+const LOG_ANALYSIS_CELL_FONT = '400 12px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+
+const MSG_PATTERN_COLUMN: NativeTableColumn = { key: 'msg_pattern', label: '错误模板', kind: 'code' }
+const COUNT_COLUMN: NativeTableColumn = { key: 'count', label: '次数', kind: 'integer' }
+const FIRST_TS_COLUMN: NativeTableColumn = { key: 'first_ts', label: '首次时间', kind: 'date' }
+const LAST_TS_COLUMN: NativeTableColumn = { key: 'last_ts', label: '末次时间', kind: 'date' }
+const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 120 }
+const ERROR_AGGREGATE_COLUMNS: readonly NativeTableColumn[] = [
+  MSG_PATTERN_COLUMN, COUNT_COLUMN, FIRST_TS_COLUMN, LAST_TS_COLUMN, ACTIONS_COLUMN,
+]
+
+function errorAggregateCellText(agg: LogAggregate, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'msg_pattern': return agg.msg_pattern
+    case 'count': return String(agg.count)
+    case 'first_ts': return agg.first_ts.substring(0, 19)
+    case 'last_ts': return agg.last_ts.substring(0, 19)
+    default: return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, LogAggregate>({
+  pageId: 'logs:error-aggregate',
+  columns: ERROR_AGGREGATE_COLUMNS,
+  loadedRows: () => store.aggregate,
+  cellText: errorAggregateCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  cellFont: LOG_ANALYSIS_CELL_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 const statCards = computed(() => {
   const s = store.stats
@@ -156,24 +202,130 @@ watch(() => store.browserTab, (tab) => {
         </div>
         <div v-if="store.aggregateLoading" class="log-analysis__loading">加载中...</div>
         <div v-else-if="store.aggregate.length === 0" class="log-analysis__loading">暂无错误聚合数据</div>
-        <table v-else class="ds-table">
+        <table v-else class="ds-table log-analysis__table" data-test="log-analysis-table">
           <thead>
             <tr>
-              <th>错误模板</th>
-              <th class="log-analysis__col-narrow">次数</th>
-              <th class="log-analysis__col-time">首次时间</th>
-              <th class="log-analysis__col-time">末次时间</th>
-              <th class="log-analysis__col-narrow">操作</th>
+              <th scope="col" :style="columnWidths.columnWidthStyle(MSG_PATTERN_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(MSG_PATTERN_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ MSG_PATTERN_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(MSG_PATTERN_COLUMN)"
+                  :label="MSG_PATTERN_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(MSG_PATTERN_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="log-analysis-resize-msg_pattern"
+                  @start="columnWidths.startResize($event, MSG_PATTERN_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, MSG_PATTERN_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(MSG_PATTERN_COLUMN)"
+                />
+              </th>
+              <th scope="col" :style="columnWidths.columnWidthStyle(COUNT_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(COUNT_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ COUNT_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(COUNT_COLUMN)"
+                  :label="COUNT_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(COUNT_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="log-analysis-resize-count"
+                  @start="columnWidths.startResize($event, COUNT_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, COUNT_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(COUNT_COLUMN)"
+                />
+              </th>
+              <th scope="col" :style="columnWidths.columnWidthStyle(FIRST_TS_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(FIRST_TS_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ FIRST_TS_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(FIRST_TS_COLUMN)"
+                  :label="FIRST_TS_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(FIRST_TS_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="log-analysis-resize-first_ts"
+                  @start="columnWidths.startResize($event, FIRST_TS_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, FIRST_TS_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(FIRST_TS_COLUMN)"
+                />
+              </th>
+              <th scope="col" :style="columnWidths.columnWidthStyle(LAST_TS_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(LAST_TS_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ LAST_TS_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(LAST_TS_COLUMN)"
+                  :label="LAST_TS_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(LAST_TS_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="log-analysis-resize-last_ts"
+                  @start="columnWidths.startResize($event, LAST_TS_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, LAST_TS_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(LAST_TS_COLUMN)"
+                />
+              </th>
+              <th scope="col" :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)">操作</th>
             </tr>
           </thead>
           <tbody>
             <template v-for="agg in store.aggregate" :key="agg.msg_pattern">
               <tr>
-                <td class="log-analysis__msg-pattern">{{ agg.msg_pattern }}</td>
-                <td>{{ agg.count }}</td>
-                <td class="log-analysis__ts">{{ agg.first_ts.substring(0, 19) }}</td>
-                <td class="log-analysis__ts">{{ agg.last_ts.substring(0, 19) }}</td>
-                <td>
+                <td
+                  class="log-analysis__msg-pattern"
+                  data-test="log-analysis-msg-pattern"
+                  :style="columnWidths.columnWidthStyle(MSG_PATTERN_COLUMN)"
+                  :title="columnWidths.cellTitle(agg.msg_pattern, MSG_PATTERN_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="columnWidths.columnWidthOf(MSG_PATTERN_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ agg.msg_pattern }}</TableTextCell>
+                </td>
+                <td
+                  data-test="log-analysis-count"
+                  :style="columnWidths.columnWidthStyle(COUNT_COLUMN)"
+                  :title="columnWidths.cellTitle(String(agg.count), COUNT_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="columnWidths.columnWidthOf(COUNT_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ agg.count }}</TableTextCell>
+                </td>
+                <td
+                  class="log-analysis__ts"
+                  data-test="log-analysis-first-ts"
+                  :style="columnWidths.columnWidthStyle(FIRST_TS_COLUMN)"
+                  :title="columnWidths.cellTitle(agg.first_ts.substring(0, 19), FIRST_TS_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="columnWidths.columnWidthOf(FIRST_TS_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ agg.first_ts.substring(0, 19) }}</TableTextCell>
+                </td>
+                <td
+                  class="log-analysis__ts"
+                  data-test="log-analysis-last-ts"
+                  :style="columnWidths.columnWidthStyle(LAST_TS_COLUMN)"
+                  :title="columnWidths.cellTitle(agg.last_ts.substring(0, 19), LAST_TS_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="columnWidths.columnWidthOf(LAST_TS_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ agg.last_ts.substring(0, 19) }}</TableTextCell>
+                </td>
+                <td
+                  data-test="log-analysis-actions"
+                  :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)"
+                >
                   <button
                     class="ds-btn ds-btn--secondary ds-btn--sm"
                     type="button"
@@ -287,15 +439,20 @@ watch(() => store.browserTab, (tab) => {
   overflow-x: auto;
 }
 
-/* ── #346：错误聚合表列宽（原模板静态 style="width: …"）── */
-.log-analysis__col-narrow { width: 80px; }
-.log-analysis__col-time { width: 180px; }
+/* #1180：原生 .ds-table 默认 width:100%; min-width:720px 会把列拉伸 / 撑破容器，
+   这里按列宽内容收缩（压过 .ds-table）并给表头手柄提供绝对定位锚点。 */
+.log-analysis__table {
+  width: max-content;
+  min-width: 0;
+}
+
+.log-analysis__table th {
+  position: relative;
+}
 
 .log-analysis__msg-pattern {
   font-family: var(--code-terminal-font-family);
   font-size: var(--body-sm-font-size);
-  max-width: 400px;
-  word-break: break-all;
 }
 
 .log-analysis__ts {
