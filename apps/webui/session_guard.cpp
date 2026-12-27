@@ -38,4 +38,15 @@ bool is_path_allowed_before_password_change(const std::string& path) {
     return path == "/api/auth/change-password" || path == "/api/user/me";
 }
 
+bool is_jwt_advice_skip_path(const std::string& path) {
+    // 非 /api/ 路径（静态文件、/health 等）不经 REST 鉴权
+    if (!path.starts_with("/api/")) {
+        return true;
+    }
+    // 契约 rest §1「认证」：登录、刷新、登出与进程自述免 Bearer（后两者是全局 JWT
+    // advice 跳过路径，其自身 401 不触发递归刷新；也不受强制改密门禁影响）
+    return path == "/api/login" || path == "/api/auth/refresh" || path == "/api/auth/logout" ||
+           path == "/api/system/info";
+}
+
 }  // namespace dztrader::webui

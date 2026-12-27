@@ -5,7 +5,9 @@
 #include "fake_data_change_notifier.h"
 
 #include <nlohmann/json.hpp>
+#include <ctime>
 #include <memory>
+#include <string>
 
 namespace dztrader::webui {
 namespace {
@@ -201,6 +203,11 @@ TEST_F(UserControllerTest, UpdateNonexistentReturns404) {
 // ---- 角色降级踢连接（契约 webui-ws §2.3：降低权限后须强制断开该用户已建立的 WS 连接）----
 
 TEST_F(UserControllerTest, UpdateDemotingAdminToUserKicksUser) {
+    const auto before = repo_->get_user_by_id(admin_id_);
+    ASSERT_TRUE(before.has_value());
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    ASSERT_TRUE(repo_->insert_refresh_token("hash_admin_refresh", "admin", before->token_version,
+                                            now + 3600, now));
     // 目标为 admin（username "admin"）；降级为 user 后应触发踢人
     auto req = admin_req();
     req->setBody(R"({"display_name":"Administrator","email":"admin@test.com","role":"user"})");
@@ -208,34 +215,77 @@ TEST_F(UserControllerTest, UpdateDemotingAdminToUserKicksUser) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     ASSERT_EQ(notifier_->kicked.size(), 1u);
     EXPECT_EQ(notifier_->kicked[0], "admin");
+    // 契约 rest §2.2：角色变化必须自增 token_version，既有刷新令牌随之失效
+    const auto after = repo_->get_user_by_id(admin_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->token_version, before->token_version + 1);
+    EXPECT_FALSE(repo_->validate_refresh_token("hash_admin_refresh", now).has_value());
+}
+
+TEST_F(UserControllerTest, UpdatePromotingUserToAdminBumpsVersionAndKicks) {
+    const auto before = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(before.has_value());
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    ASSERT_TRUE(repo_->insert_refresh_token("hash_user_promote_refresh", "regular",
+                                            before->token_version, now + 3600, now));
+    // 角色变化（含 user→admin 升权）同样作废既有会话并踢 WS，避免旧会话停在旧权限缓存
+    auto req = admin_req();
+    req->setBody(R"({"display_name":"Regular","email":"reg@test.com","role":"admin"})");
+    auto resp = invoke(&UserCtrl::update, req, user_id_);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    ASSERT_EQ(notifier_->kicked.size(), 1u);
+    EXPECT_EQ(notifier_->kicked[0], "regular");
+    const auto after = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->role, "admin");
+    EXPECT_EQ(after->token_version, before->token_version + 1);
+    EXPECT_FALSE(repo_->validate_refresh_token("hash_user_promote_refresh", now).has_value());
 }
 
 TEST_F(UserControllerTest, UpdateKeepingNonAdminRoleDoesNotKick) {
+    const auto before = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(before.has_value());
     // 普通用户改 display_name 但保持 user 角色：权限未变，不应踢
     auto req = admin_req();
     req->setBody(R"({"display_name":"Renamed","email":"reg@test.com","role":"user"})");
     auto resp = invoke(&UserCtrl::update, req, user_id_);
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(notifier_->kicked.empty());
+    // 角色未变不 bump token_version
+    const auto after = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->token_version, before->token_version);
 }
 
 TEST_F(UserControllerTest, UpdateKeepingAdminRoleDoesNotKick) {
+    const auto before = repo_->get_user_by_id(admin_id_);
+    ASSERT_TRUE(before.has_value());
     // 目标为 admin 且保持 admin 角色：权限未降级，不应误踢
     auto req = admin_req();
     req->setBody(R"({"display_name":"Administrator","email":"admin@test.com","role":"admin"})");
     auto resp = invoke(&UserCtrl::update, req, admin_id_);
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(notifier_->kicked.empty());
+    const auto after = repo_->get_user_by_id(admin_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->token_version, before->token_version);
 }
 
 // ---- remove ----
 
 TEST_F(UserControllerTest, RemoveUserReturns204) {
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    ASSERT_TRUE(repo_->insert_refresh_token("hash_regular_refresh", "regular", 0, now + 3600, now));
+    ASSERT_TRUE(
+        repo_->insert_refresh_token("hash_admin_keep_refresh", "admin", 0, now + 3600, now));
     auto req = admin_req();
     auto resp = invoke(&UserCtrl::remove, req, user_id_);
     EXPECT_EQ(resp->getStatusCode(), drogon::k204NoContent);
     // Verify gone
     EXPECT_FALSE(repo_->get_user_by_id(user_id_).has_value());
+    // 契约 rest §2.2：删除用户清理其刷新令牌行，其它用户的行保留
+    EXPECT_FALSE(repo_->get_refresh_token("hash_regular_refresh").has_value());
+    EXPECT_TRUE(repo_->get_refresh_token("hash_admin_keep_refresh").has_value());
     // 契约 rest §2.2: 删后强制断开其 WS 连接并广播 users
     ASSERT_EQ(notifier_->kicked.size(), 1u);
     EXPECT_EQ(notifier_->kicked[0], "regular");
@@ -269,12 +319,22 @@ TEST_F(UserControllerTest, RemoveNonexistentReturns404) {
 // ---- update_status ----
 
 TEST_F(UserControllerTest, DisableUser) {
+    const auto before = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(before.has_value());
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    ASSERT_TRUE(repo_->insert_refresh_token("hash_regular_disable", "regular",
+                                            before->token_version, now + 3600, now));
     auto req = admin_req();
     req->setBody(R"({"status":"disabled"})");
     auto resp = invoke(&UserCtrl::update_status, req, user_id_);
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     auto body = parse_body(resp);
     EXPECT_EQ(body["status"].get<std::string>(), "disabled");
+    // 禁用仍自增 token_version（既有刷新令牌一并失效）
+    const auto after = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->token_version, before->token_version + 1);
+    EXPECT_FALSE(repo_->validate_refresh_token("hash_regular_disable", now).has_value());
     // 契约 rest §2.2: 禁用时强制断开其 WS 连接
     ASSERT_EQ(notifier_->kicked.size(), 1u);
     EXPECT_EQ(notifier_->kicked[0], "regular");

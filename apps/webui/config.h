@@ -29,6 +29,9 @@ struct WebuiConfig {
     std::string log_level = "info";
     std::string jwt_secret;
     uint32_t token_ttl_sec = 3600;
+    /// 刷新令牌有效期（秒，契约 rest §2.7）：默认 604800（7 天），范围 3600–2592000
+    /// 由 `PUT /api/settings/webui` 校验；运行期经共享持有者热生效。
+    uint32_t refresh_ttl_sec = 604800;
     std::string admin_username = "admin";
     std::string admin_password = kDefaultAdminPassword;
     /// 是否使用了默认密码（配置文件未指定时为 true）

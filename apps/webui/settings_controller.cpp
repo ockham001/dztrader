@@ -101,6 +101,7 @@ void SettingsCtrl::get_webui(
                                                {"server_listen", webui_cfg_->server_listen},
                                                {"server_port", webui_cfg_->server_port},
                                                {"token_ttl_sec", webui_cfg_->token_ttl_sec},
+                                               {"refresh_ttl_sec", webui_cfg_->refresh_ttl_sec},
                                                {"jwt_secret_set", !webui_cfg_->jwt_secret.empty()},
                                                {"notify_cache_size", webui_cfg_->notify_cache_size},
                                            }));
@@ -146,6 +147,8 @@ void save_webui_json(const std::filesystem::path& path, const nlohmann::json& pa
     if (!full.contains("notify") || !full["notify"].is_object())
         full["notify"] = nlohmann::json::object();
     if (patch.contains("token_ttl_sec")) full["auth"]["token_ttl_sec"] = patch["token_ttl_sec"];
+    if (patch.contains("refresh_ttl_sec"))
+        full["auth"]["refresh_ttl_sec"] = patch["refresh_ttl_sec"];
     if (patch.contains("notify_cache_size"))
         full["notify"]["cache_size"] = patch["notify_cache_size"];
 
@@ -175,16 +178,18 @@ void SettingsCtrl::set_webui(
         return;
     }
     const bool has_ttl = body.contains("token_ttl_sec");
+    const bool has_refresh = body.contains("refresh_ttl_sec");
     const bool has_cache = body.contains("notify_cache_size");
-    if (!has_ttl && !has_cache) {
+    if (!has_ttl && !has_refresh && !has_cache) {
         callback(error_response(drogon::k400BadRequest, "no editable field"));
         return;
     }
-    // 仅允许 token_ttl_sec / notify_cache_size, 其余字段(如 jwt_secret)忽略并拒绝
+    // 仅允许 token_ttl_sec / refresh_ttl_sec / notify_cache_size, 其余字段(如 jwt_secret)忽略并拒绝
     uint64_t ttl_sec = 0;
+    uint64_t refresh_ttl = 0;
     uint64_t cache_size = 0;
     for (const auto& [k, v] : body.items()) {
-        if (k != "token_ttl_sec" && k != "notify_cache_size") {
+        if (k != "token_ttl_sec" && k != "refresh_ttl_sec" && k != "notify_cache_size") {
             callback(error_response(drogon::k400BadRequest, "unsupported field: " + k));
             return;
         }
@@ -196,6 +201,8 @@ void SettingsCtrl::set_webui(
         try {
             if (k == "token_ttl_sec") {
                 ttl_sec = v.get<uint64_t>();
+            } else if (k == "refresh_ttl_sec") {
+                refresh_ttl = v.get<uint64_t>();
             } else {
                 cache_size = v.get<uint64_t>();
             }
@@ -209,12 +216,19 @@ void SettingsCtrl::set_webui(
         callback(error_response(drogon::k400BadRequest, "token_ttl_sec must be in [60, 604800]"));
         return;
     }
+    // refresh_ttl_sec 范围 3600–2592000 秒（1 小时–30 天，契约 rest §2.7）
+    if (has_refresh && (refresh_ttl < 3600 || refresh_ttl > 2592000)) {
+        callback(
+            error_response(drogon::k400BadRequest, "refresh_ttl_sec must be in [3600, 2592000]"));
+        return;
+    }
     // notify_cache_size 业务上限 100 万条: 防止误配过大值撑爆 NotifyCache 内存 (7×24 运行稳定)
     if (has_cache && cache_size > 1000000) {
         callback(error_response(drogon::k400BadRequest, "notify_cache_size must be <= 1000000"));
         return;
     }
-    // 持久化 + 热生效 (token_ttl_sec 运行期直接改共享持有者; notify_cache_size 重启生效)
+    // 持久化 + 热生效 (token_ttl_sec / refresh_ttl_sec 运行期直接改共享持有者；
+    // notify_cache_size 重启生效)
     try {
         save_webui_json(webui_config_path_, body);
     } catch (const std::exception& e) {
@@ -222,6 +236,7 @@ void SettingsCtrl::set_webui(
         return;
     }
     if (has_ttl) webui_cfg_->token_ttl_sec = body["token_ttl_sec"].get<uint32_t>();
+    if (has_refresh) webui_cfg_->refresh_ttl_sec = body["refresh_ttl_sec"].get<uint32_t>();
     if (has_cache) webui_cfg_->notify_cache_size = body["notify_cache_size"].get<size_t>();
     callback(json_response(drogon::k200OK, {{"ok", true}}));
 }

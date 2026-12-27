@@ -31,6 +31,12 @@ SessionState check_session(Repository& repo, const std::string& username, int64_
 /// （契约 rest §1「强制改密」）。其余 `/api/*` 一律 403 `password_change_required`。
 bool is_path_allowed_before_password_change(const std::string& path);
 
+/// 全局 JWT advice 的跳过路径判定（契约 rest §1「认证」/ §2.1）：
+/// `/api/login`、`/api/auth/refresh`、`/api/auth/logout`、`/health`、`/api/system/info`
+/// 以及所有不以 `/api/` 开头的路径（静态文件等）→ true；其余 `/api/*` → false。
+/// 跳过路径不经过 `jwt_verify` / `check_session`（无需 Bearer，也不受强制改密门禁影响）。
+bool is_jwt_advice_skip_path(const std::string& path);
+
 }  // namespace dztrader::webui
 
 #endif  // DZTRADER_WEBUI_SESSION_GUARD_H_

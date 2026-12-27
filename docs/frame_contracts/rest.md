@@ -25,7 +25,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 权限：读端点全部已认证用户可读全部账户（账户级过滤后续，ADR 0045）；账户配置写端点仅 admin（403 `code=admin_required`，§2.9.7）。
 - **密码策略**：凡设置口令的端点（`POST /api/user`、`PUT /api/user/{id}/password`、`POST /api/auth/change-password`）一律由**服务端**强制最小长度 12（唯一常量 `kMinPasswordLength`，`apps/webui/password_policy.h`）；不合格回 400 `{"error":"password too weak","code":"password_too_weak"}`。前端只做提示与按钮禁用，**不是安全边界**。口令值永不出现在响应体、日志与任何用户可见文案中。
 - **自助改密 vs 管理员重置**：前者（`POST /api/auth/change-password`）必须提交 `old_password` 并校验，失败回 400 `{"error":"invalid old password","code":"invalid_old_password"}`；后者（`PUT /api/user/{id}/password`）**不需要**旧密码（admin 已鉴权，属正常设计），但同样受强度策略约束。管理员重置成功后置 `must_change_password=1`；管理员创建用户不置位（口令由管理员当场设定）。
-- **会话吊销**：访问令牌（JWT）载荷携带 `ver`（签发时刻用户的 `token_version`）。改密 / 管理员重置（`PUT /api/user/{id}/password`）/ 禁用账户（`PUT /api/user/{id}/status`）/ 角色降权（至少 admin→非 admin，`PUT /api/user/{id}`）/ 登出（有效刷新令牌，`POST /api/auth/logout`，见 §2.1）均使 `token_version` 自增，该用户**既有**的访问令牌、WS 连接与全部刷新令牌立即失效（REST 回 401 `{"error":"invalid_token"}`，WS 回 `auth failed` 并断开，刷新端点回 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}`）；删除用户清理其刷新令牌行（或使刷新校验因用户不存在而失败）。**自助改密后当前会话（含其刷新令牌）同样失效**——前端必须让用户用新口令重新登录，不得继续使用旧 token。禁用 / 重置 / 降权 / 删除同时保留既有踢 WS 连接行为。
+- **会话吊销**：访问令牌（JWT）载荷携带 `ver`（签发时刻用户的 `token_version`）。改密 / 管理员重置（`PUT /api/user/{id}/password`）/ 禁用账户（`PUT /api/user/{id}/status`）/ 角色变更（至少 admin→非 admin，`PUT /api/user/{id}`）/ 登出（有效刷新令牌，`POST /api/auth/logout`，见 §2.1）均使 `token_version` 自增，该用户**既有**的访问令牌、WS 连接与全部刷新令牌立即失效（REST 回 401 `{"error":"invalid_token"}`，WS 回 `auth failed` 并断开，刷新端点回 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}`）；删除用户清理其刷新令牌行。**自助改密后当前会话（含其刷新令牌）同样失效**——前端必须让用户用新口令重新登录，不得继续使用旧 token。禁用 / 重置 / 角色变更 / 删除同时保留既有踢 WS 连接行为。
 - **强制改密**：`must_change_password=1` 的账户登录后只能调用 `POST /api/auth/change-password` 与 `GET /api/user/me`，其余非跳过路径的 `/api/*` 一律 403 `{"error":"password change required","code":"password_change_required"}`（`POST /api/auth/refresh` 与 `POST /api/auth/logout` 是全局 JWT advice 跳过路径，不受本门禁影响；改密成功后仍须重新登录，见「会话吊销」）；WS 连接以 `auth failed` 拒绝。自助改密成功后清除该标志。
 - **访问令牌与刷新令牌**（ADR 0094；§2.1 / §2.7）：**访问令牌** = 现有 HS256 JWT（`sub`=用户名、`ver`=签发时 `token_version`、`exp`），有效期沿用 `webui.json` `[auth].token_ttl_sec`（默认 3600s，范围 60–604800s，热生效下次签发）；**刷新令牌** = 服务端生成的高熵不透明随机串（不经 JWT 签名），`POST /api/login` 成功时与访问令牌成对签发。服务端只在 `platform.db` 的 `refresh_tokens` 表保存其 SHA-256 哈希与元数据（永不明文落库、不进日志、不在响应外泄露）；每次刷新轮换旧令牌。改密 / 管理员重置 / 禁用 / 降权 / 登出 / 删除用户使刷新令牌失效（见「会话吊销」）。配置项 `refresh_ttl_sec` 默认 604800s、范围 3600–2592000s（§2.7）。`refresh_tokens` 表字段与索引见 §2.1 刷新 / 登出端点段的 DDL。
 - 数据变更联动：变更 DB 的端点成功后由 dzweb 广播 `data_changed{scope}`（契约 webui-ws），前端按 scope 重新 REST 拉取。
@@ -91,7 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 | 方法/路径 | 语义 |
 |---|---|
-| GET/POST `/api/user`，GET/PUT/DELETE `/api/user/{id}` | 用户 CRUD（admin）。POST 的 `password` 必填且受最小长度 12 约束（→ 400 `code=password_too_weak`）。PUT 角色变更（至少 admin→非 admin）**必须自增 `token_version`**（既有访问令牌 / WS 连接 / 刷新令牌全部失效，同时保留既有踢 WS 连接）；DELETE 清理该用户刷新令牌行（或使刷新校验因用户不存在而失败） |
+| GET/POST `/api/user`，GET/PUT/DELETE `/api/user/{id}` | 用户 CRUD（admin）。POST 的 `password` 必填且受最小长度 12 约束（→ 400 `code=password_too_weak`）。PUT 角色变更（至少 admin→非 admin）**必须自增 `token_version`**（既有访问令牌 / WS 连接 / 刷新令牌全部失效，同时保留既有踢 WS 连接）；DELETE 清理该用户刷新令牌行 |
 | GET `/api/user/me` | 当前登录用户自身信息（任意已认证用户）；前端在 WS 连接/重连成功后借此刷新缓存角色，使 `isAdmin` 与服务端实时一致（角色降级时后端踢其 WS 连接，重连即刷新） |
 | PUT `/api/user/{id}/status` | 启用/禁用用户；禁用时强制断开其 WS 连接并自增 `token_version`（既有访问令牌与刷新令牌一并失效；REST 401 `invalid_token`，刷新端点 401 `invalid_refresh_token`） |
 | PUT `/api/user/{id}/password` | 重置密码（admin）。不需要旧密码；`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后自增该用户 `token_version`（既有访问令牌、WS 与刷新令牌全失效）并置 `must_change_password=1`（下次登录强制改密） |
@@ -1942,12 +1942,3 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
   - **保留配置设置**（登录用户可读、仅 admin 可改）：读 `GET /api/strategy-console/config`，保存以 WS `strategy_console_config` 清除 pending / 为生效信号；非法值被主进程拒绝时展示失败原因（`NOTIFY_UI` / 错误）并保持旧值。
   - **异常处理**：503 表示请求未到主进程（可直接重试）；409 按 `code` 分类；策略库降级 `available:false` 展示统一降级提示、不得用空数组冒充无历史、不重建库。
 - 为保护 dzweb 单 IO 线程：桌面拖拽滚动条**松手才发**行查询（拖拽期间不打请求）；窄屏顺序加载只在触底 / 点击「加载更多」时单次触发下一页请求，不因连续滚动重复发请求；过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。
-
-<!-- pending-symbol: refresh_token (#1181) -->
-<!-- pending-symbol: refresh_expires_in (#1181) -->
-<!-- pending-symbol: refresh_ttl_sec (#1181) -->
-<!-- pending-symbol: refresh_tokens (#1181) -->
-<!-- pending-symbol: invalid_refresh_token (#1181) -->
-<!-- pending-symbol: token_hash (#1181) -->
-<!-- pending-symbol: revoked_at (#1181) -->
-<!-- pending-symbol: replaced_by (#1181) -->

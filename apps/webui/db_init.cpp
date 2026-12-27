@@ -79,6 +79,17 @@ CREATE TABLE IF NOT EXISTS td_account_registry (
     gateway TEXT NOT NULL,
     account_name TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    token_version INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    replaced_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(username);
 )";
 
 constexpr const char* SEED_CONFIG_SQL = R"(

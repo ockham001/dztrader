@@ -51,7 +51,8 @@ public:
     void get_webui(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
-    /// PUT /api/settings/webui: 修改 token_ttl_sec / notify_cache_size, 持久化 + 热生效
+    /// PUT /api/settings/webui: 修改 token_ttl_sec / refresh_ttl_sec / notify_cache_size,
+    /// 持久化 + 热生效（refresh_ttl_sec 下次登录签发 / 刷新按新值计算）
     void set_webui(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 

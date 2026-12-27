@@ -378,7 +378,8 @@ int main(int argc, char* argv[]) {
         std::make_shared<dztrader::webui::NotifyCtrl>(repo, notify_cache));
 
     // JWT 全局认证（pre-handling advice）
-    // 对所有 /api/* 路由生效，跳过 /api/login 与非 /api/ 路径（如静态文件、/health）
+    // 对所有 /api/* 路由生效，跳过 `is_jwt_advice_skip_path` 列出的公开路径
+    // （/api/login、/api/auth/refresh、/api/auth/logout、/api/system/info 与非 /api/ 路径）
     // 除验签 + exp 外还做 DB 侧会话判定（契约 rest §1「会话吊销」/「强制改密」）：
     // token 的 ver claim 必须等于 users.token_version，且未处于强制改密状态。
     const std::string jwt_secret = cfg.jwt_secret;
@@ -387,8 +388,7 @@ int main(int argc, char* argv[]) {
         [jwt_secret, jwt_repo](const drogon::HttpRequestPtr& req, drogon::AdviceCallback&& cb,
                                const drogon::AdviceChainCallback& ccb) {
             const std::string& path = req->getPath();
-            if (path == "/api/login" || path == "/health" || path == "/api/system/info" ||
-                !path.starts_with("/api/")) {
+            if (dztrader::webui::is_jwt_advice_skip_path(path)) {
                 ccb();
                 return;
             }

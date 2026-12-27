@@ -452,6 +452,10 @@ export interface DefaultPasswordWarning {
 export interface LoginResponse {
   token: string
   expires_in: number
+  /** 刷新令牌明文（高熵不透明随机串，不经 JWT；后端只存 SHA-256 哈希，契约 rest §2.1） */
+  refresh_token: string
+  /** 刷新令牌有效期（秒） */
+  refresh_expires_in: number
   user: User
   /** 非 null = 仍在用系统默认管理员口令且未确认告警；文案由后端下发 */
   default_password_warning?: DefaultPasswordWarning | null

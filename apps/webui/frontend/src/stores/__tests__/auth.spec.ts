@@ -94,6 +94,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
     const user = makeUser()
     mockedAuthApi.login.mockResolvedValue({
       token: 'jwt-1', expires_in: 3600, user,
+      refresh_token: 'refresh-1', refresh_expires_in: 604800,
       default_password_warning: { message: '后端下发的告警文案' },
       must_change_password: true,
     })
@@ -133,6 +134,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
   it('login 无告警时：defaultPasswordWarning 为 null、mustChangePassword 为 false', async () => {
     mockedAuthApi.login.mockResolvedValue({
       token: 'jwt-2', expires_in: 3600, user: makeUser(),
+      refresh_token: 'refresh-2', refresh_expires_in: 604800,
       default_password_warning: null, must_change_password: false,
     })
     const auth = useAuthStore()
@@ -144,6 +146,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
   it('mustChangePassword 与 token 一起持久化（刷新后不丢，避免连 WS 被拒→登出循环）', async () => {
     mockedAuthApi.login.mockResolvedValue({
       token: 'jwt-3', expires_in: 3600, user: makeUser(), must_change_password: true,
+      refresh_token: 'refresh-3', refresh_expires_in: 604800,
     })
     const auth = useAuthStore()
     await auth.login({ username: 'regular', password: 'p' })

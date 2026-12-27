@@ -49,6 +49,7 @@ WebuiConfig load_webui_config(const std::filesystem::path& json_path) {
         const auto& auth = data["auth"];
         cfg.jwt_secret = auth.value("jwt_secret", std::string{});
         cfg.token_ttl_sec = auth.value("token_ttl_sec", 3600u);
+        cfg.refresh_ttl_sec = auth.value("refresh_ttl_sec", 604800u);
     }
 
     if (data.contains("admin") && data["admin"].is_object()) {
@@ -181,7 +182,10 @@ void generate_default_config(const std::filesystem::path& json_path) {
            "TLS。listen 只接受 IP 字面量（写主机名如 localhost 会导致启动失败），且仅配置文件"
            "可改，重启生效。"}}},
         {"log", {{"level", "info"}, {"flush_on", "info"}}},
-        {"auth", {{"jwt_secret", generate_random_hex_32()}, {"token_ttl_sec", 3600}}},
+        {"auth",
+         {{"jwt_secret", generate_random_hex_32()},
+          {"token_ttl_sec", 3600},
+          {"refresh_ttl_sec", 604800}}},
         {"admin",
          {
              {"username", "admin"}  // password 缺省: 使用默认密码 88888888, 请修改

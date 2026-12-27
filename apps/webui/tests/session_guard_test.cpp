@@ -124,5 +124,20 @@ TEST_F(SessionGuardTest, PathWhitelistBeforePasswordChange) {
     EXPECT_FALSE(is_path_allowed_before_password_change(""));
 }
 
+// 全局 JWT advice 跳过路径（契约 rest §1「认证」/ §2.1）：
+// 登录 / 刷新 / 登出 / 健康检查 / 进程自述 / 非 /api/ 路径免 Bearer，其它 /api/* 仍需鉴权
+TEST(SessionGuardSkipPathTest, JwtAdviceSkipsAuthAndNonApiPaths) {
+    for (const char* path :
+         {"/api/login", "/api/auth/refresh", "/api/auth/logout", "/health", "/api/system/info",
+          "/favicon.ico", "/assets/app.js", "/index.html", "/", ""}) {
+        EXPECT_TRUE(is_jwt_advice_skip_path(path)) << "path=" << path;
+    }
+    for (const char* path :
+         {"/api/user/me", "/api/auth/change-password", "/api/users", "/api/", "/api/settings/webui",
+          "/api/auth/refreshx", "/api/login/extra", "/api/system/info/extra"}) {
+        EXPECT_FALSE(is_jwt_advice_skip_path(path)) << "path=" << path;
+    }
+}
+
 }  // namespace
 }  // namespace dztrader::webui

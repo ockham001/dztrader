@@ -195,14 +195,17 @@ void UserCtrl::update(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k404NotFound, "not found"));
         return;
     }
-    const bool was_admin = before->role == "admin";
+    const bool role_changed = before->role != role;
 
     if (!repo_->update_user(id, display_name, email, role)) {
         callback(error_response(drogon::k404NotFound, "not found"));
         return;
     }
 
-    if (was_admin && role != "admin") {
+    // 契约 rest §2.2：角色变更（至少 admin→非 admin）必须自增 token_version（既有访问令牌 /
+    // WS 连接 / 刷新令牌全部失效），同时保留既有踢 WS 连接行为；角色未变不 bump 不 kick。
+    if (role_changed) {
+        repo_->revoke_user_tokens(id);
         notifier_.kick_user(before->username);
     }
 
