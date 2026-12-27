@@ -13,6 +13,7 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { PENDING_TIMEOUT } from '@/composables/usePending'
 import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
@@ -800,11 +801,19 @@ const clockServerRows = computed(() => clockServers.value.map(server => ({
 })))
 
 // ===== 原生表格列宽（#1180 / ADR 0095）=====
-// 本表字号 11px（--body-xs-font-size，表头 / 单元格同），不是 .ds-table 的 13/15：
-// 按共享引擎的默认字体测宽会高估，这里传本表实际字体与 20px 水平内边距（10px×2）。
-// 表头字重 400 = --body-xs-font-weight；基础字体族 --font-family-default。
+// 本表字号 11px（--body-xs-font-size），不是 .ds-table 的 13/15：传本表实际字体与 20px 水平内边距
+// （10px×2）。表头是 400 sans（--body-xs-font-weight / --font-family-default）；单元格按列混合
+// 字体：主机名 mono 500（--font-family-mono / --body-xs-strong-font-weight）、数值 metric、
+// 状态 sans。单元格测宽统一按最宽的 mono 500 11px（主机名准确；数值 / 状态列保守高估，不会漏判
+// 截断），否则真实 canvas 按 11px sans 400 测长主机名会偏低、默认列宽下被截断却漏挂 title。
 const CLOCK_TABLE_HEADER_FONT = '400 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
-const CLOCK_TABLE_CELL_FONT = '400 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+const CLOCK_TABLE_CELL_FONT = '500 11px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+/**
+ * 行头「采用」chip 的测宽占位（chip 在 TableTextCell 外、由 flex 与主机名同行）：chip 实际宽
+ * ≈ 文本「采用」（12px×2=24）+ 左右 padding 20 + 边框 2 = 46，再加 flex gap 6 = 52px；按 mono 11px
+ * 测宽时「采用」22px + 3 个全角空格 33px = 55px 覆盖之（估算回落 26+39=65px 同样覆盖）。
+ */
+const CLOCK_ADOPTED_CHIP_MEASURE = '采用\u3000\u3000\u3000'
 
 // 主机名列是同格复合内容（mono 主机名 + 「采用」chip，chip 在 TableTextCell 外保持可见）：
 // 声明 minWidth 170 给「主机名 + chip」留出实际宽度，避免 chip 被挤到第二行或主机名在默认列宽下被硬切。
@@ -829,8 +838,8 @@ type ClockServerRow = (typeof clockServerRows.value)[number]
 
 function clockServerCellText(row: ClockServerRow, column: NativeTableColumn): string {
   switch (column.key) {
-    // 采用台的行头同时渲染主机名与「采用」chip：测宽 / title 与整格内容同源（chip 实际宽于纯文本，minWidth 兜底）
-    case 'host': return row.adopted ? `${row.host} 采用` : row.host
+    // 采用台的行头同时渲染主机名与「采用」chip：测宽计入 chip 占位（title 由 clockHostTitle 给真实文本）
+    case 'host': return row.adopted ? `${row.host}${CLOCK_ADOPTED_CHIP_MEASURE}` : row.host
     case 'status': return row.statusText
     case 'offset':
     case 'bound':
@@ -850,6 +859,17 @@ const columnWidths = useNativeTableColumnWidths<NativeTableColumn, ClockServerRo
   cellFont: CLOCK_TABLE_CELL_FONT,
   horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
 })
+
+/** 主机名列 `title`：截断判定用含 chip 占位的测量文本（与列宽同源），命中时返回真实文本 */
+function clockHostTitle(row: ClockServerRow): string | undefined {
+  const truncated = columnTextTruncated(
+    clockServerCellText(row, HOST_COLUMN),
+    columnWidths.columnWidthOf(HOST_COLUMN),
+    { cellFont: CLOCK_TABLE_CELL_FONT, horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  if (!truncated) return undefined
+  return row.adopted ? `${row.host} 采用` : row.host
+}
 // 「立即查询」：admin 可见（非 admin 渲染为 disabled 并给出原因，与网络开关同一口径）
 const canProbeClock = computed(() => auth.isAdmin)
 const clockProbePending = computed(() => sysmon.clockProbePending)
@@ -2120,13 +2140,13 @@ const cpuTrendAriaLabel = computed(() => {
                     scope="row"
                     class="monitor-view__clock-host"
                     :style="columnWidths.columnWidthStyle(HOST_COLUMN)"
-                    :title="columnWidths.cellTitle(clockServerCellText(server, HOST_COLUMN), HOST_COLUMN)"
+                    :title="clockHostTitle(server)"
                   >
                     <div class="monitor-view__clock-host-cell">
                       <TableTextCell
                         :width="columnWidths.columnWidthOf(HOST_COLUMN)"
                         :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
-                      ><span class="monitor-view__clock-host-name">{{ server.host }}</span></TableTextCell>
+                      >{{ server.host }}</TableTextCell>
                       <span
                         v-if="server.adopted"
                         class="ds-tag ds-tag--success monitor-view__clock-adopted"

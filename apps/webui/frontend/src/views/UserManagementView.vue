@@ -15,6 +15,7 @@ import {
   COLUMN_WIDTH_OVERRIDE_MIN,
   NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
   NATIVE_TABLE_HEADER_FONT,
+  columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
 import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
@@ -384,6 +385,16 @@ function loginFailReason(reason?: string): string {
 }
 
 // ===== 原生表格列宽（#1180 / ADR 0095）=====
+/**
+ * 头像 + 间距在复合列测宽里的占位前缀（#1175 委托表合约列图标占位先例）：
+ * 用户表 `.um-user-cell` = 24px 头像（`ds-avatar--sm`）+ 12px flex gap；登录历史头像是基础
+ * `.ds-avatar` 32px（仓库未定义 `ds-avatar--xs`）+ `.um-avatar` 10px margin-right。
+ * `TableTextCell` 只约束文本宽；若不把头像盒 + 间距计入测宽，默认列宽下文本会被头像挤裁，
+ * 而截断判定只看文本宽 → 判成未截断、漏挂 `title`（18 / 12 字符起即再现）。用非 ASCII 字形 +
+ * 空格保守覆盖 36 / 42px 占位（估算 4×13+8=60px，真实字体约 48px+），只用于测宽 / 截断判定，
+ * `title` 仍返回真实文本。
+ */
+const AVATAR_MEASURE_PREFIX = '◉◉◉◉ '
 // 用户表：操作列 = 5 个 24px 图标按钮 + 4px 间距 + 20px 内边距（固定 160，不参与自适应/拖拽）
 const USER_USERNAME_COLUMN: NativeTableColumn = {
   key: 'username', label: '用户名', kind: 'text', minWidth: 200,
@@ -416,7 +427,8 @@ function roleText(u: UserView): string {
 /** 用户表列展示文本（与模板逐字一致；数组按行取最宽） */
 function userCellText(u: UserView, column: NativeTableColumn): string | readonly string[] {
   switch (column.key) {
-    case 'username': return [u.username, u.email]
+    case 'username':
+      return [`${AVATAR_MEASURE_PREFIX}${u.username}`, `${AVATAR_MEASURE_PREFIX}${u.email}`]
     case 'display_name': return u.display_name
     case 'role': return roleText(u)
     case 'status': return statusText(u.status)
@@ -434,7 +446,26 @@ const userColumnWidths = useNativeTableColumnWidths<NativeTableColumn, UserView>
   horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
 })
 
+/**
+ * 用户名列 `title`：截断判定用含头像占位的测量文本（与列宽同源），命中时返回真实全文；
+ * 直接用 `cellTitle` 会把占位前缀带进 title 且漏算头像占位。
+ */
+function userUsernameTitle(u: UserView): string | undefined {
+  const truncated = columnTextTruncated(
+    userCellText(u, USER_USERNAME_COLUMN),
+    userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN),
+    { horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  return truncated ? [u.username, u.email].join(' ') : undefined
+}
+
 // 黑白名单：两表列定义相同、pageId 不同、loadedRows 各自独立（v-if/v-else 互斥渲染）
+/**
+ * 黑白名单 IP 列实际渲染为 `<code class="um-ip-code">`（`--code-editor-font-family` = 15px 等宽），
+ * 按缺省 15px sans 测宽会低估 IPv4 / IPv6 宽度并漏挂 `title`；两表统一传 15px 等宽字体测宽，
+ * 备注 / 添加方式（CJK 等宽 ≈ 同字号）与添加时间（等宽字符更宽）均为保守高估。
+ */
+const IP_TABLE_CELL_FONT = '400 15px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
 const IP_ADDRESS_COLUMN: NativeTableColumn = { key: 'ip', label: 'IP 地址', kind: 'code' }
 const IP_SOURCE_COLUMN: NativeTableColumn = { key: 'source', label: '添加方式', kind: 'text' }
 const IP_REASON_COLUMN: NativeTableColumn = { key: 'reason', label: '备注', kind: 'text' }
@@ -469,6 +500,7 @@ const blacklistColumnWidths = useNativeTableColumnWidths<NativeTableColumn, IpEn
   loadedRows: () => store.blacklist,
   cellText: ipCellText,
   headerFont: NATIVE_TABLE_HEADER_FONT,
+  cellFont: IP_TABLE_CELL_FONT,
   horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
 })
 
@@ -478,6 +510,7 @@ const whitelistColumnWidths = useNativeTableColumnWidths<NativeTableColumn, IpEn
   loadedRows: () => store.whitelist,
   cellText: ipCellText,
   headerFont: NATIVE_TABLE_HEADER_FONT,
+  cellFont: IP_TABLE_CELL_FONT,
   horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
 })
 
@@ -504,7 +537,7 @@ const HISTORY_COLUMNS: readonly NativeTableColumn[] = [
 /** 登录历史列展示文本（与模板逐字一致） */
 function historyCellText(entry: LoginHistoryEntry, column: NativeTableColumn): string {
   switch (column.key) {
-    case 'user': return entry.username
+    case 'user': return `${AVATAR_MEASURE_PREFIX}${entry.username}`
     case 'time': return toLocalTime(entry.created_at)
     case 'ip': return entry.ip
     case 'device': return parseDevice(entry.user_agent)
@@ -522,6 +555,16 @@ const historyColumnWidths = useNativeTableColumnWidths<NativeTableColumn, LoginH
   headerFont: NATIVE_TABLE_HEADER_FONT,
   horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
 })
+
+/** 登录历史「用户」列 `title`：截断判定含头像占位（与列宽同源），命中时返回真实用户名 */
+function historyUserTitle(entry: LoginHistoryEntry): string | undefined {
+  const truncated = columnTextTruncated(
+    historyCellText(entry, HISTORY_USER_COLUMN),
+    historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN),
+    { horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  return truncated ? entry.username : undefined
+}
 
 // 哨兵元素随数据加载/WS刷新动态出现（v-if），watch 确保挂载时重新挂载 observer
 watch(loginHistorySentinel, (el) => {
@@ -689,7 +732,7 @@ onUnmounted(() => {
               <tr v-for="u in filteredUsers" :key="u.id" :class="{ 'um-user-row--disabled': u.status === 'disabled' }">
                 <td
                   :style="userColumnWidths.columnWidthStyle(USER_USERNAME_COLUMN)"
-                  :title="userColumnWidths.cellTitle([u.username, u.email], USER_USERNAME_COLUMN)"
+                  :title="userUsernameTitle(u)"
                 >
                   <TableTextCell
                     :width="userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN)"
@@ -1251,7 +1294,7 @@ onUnmounted(() => {
                 <tr v-for="entry in store.loginHistory" :key="entry.id">
                   <td
                     :style="historyColumnWidths.columnWidthStyle(HISTORY_USER_COLUMN)"
-                    :title="historyColumnWidths.cellTitle(entry.username, HISTORY_USER_COLUMN)"
+                    :title="historyUserTitle(entry)"
                   >
                     <TableTextCell
                       :width="historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN)"

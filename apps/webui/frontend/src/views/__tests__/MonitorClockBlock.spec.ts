@@ -173,8 +173,9 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
   // real 112 / integer 96；+20 水平内边距；夹 64–640）。SYSMON_CLOCK_LIVE 三台（store 按 host 升序：
   // cn.pool.ntp.org 失败、ntp.aliyun.com / ntp.tencent.com 成功）：
   // host(code 110 / minWidth 170)：表头「服务器」3×13=39；值 'cn.pool.ntp.org' 15×8=120
-  //   （'ntp.tencent.com' 同为 120）；采用台 'ntp.aliyun.com 采用' = 14×8+8+2×13 = 146；
-  //   minWidth 170 给「主机名 + 采用 chip」复合行头留宽 → max(39,146,170)+20 = 190
+  //   （'ntp.tencent.com' 同为 120）；采用台测宽 = 'ntp.aliyun.com' 14×8=112 + 采用 2×13=26
+  //   + 3 个全角空格 3×13=39（覆盖 chip padding/border + flex gap）= 177；
+  //   max(39,177,170)+20 = 197（title 判定同源，命中时返回 'host 采用' 真实文本）
   // status(text 150)：表头「状态」2×13=26；状态文案「正常」=26、「超时未响应」=5×13=65
   //   → max(26,65,150)+20 = 170
   // offset(real 112)：表头「偏差」26；值 '+12.5 ms' 8×8=64（失败台「不可用」=39）
@@ -184,7 +185,7 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
   // stratum(integer 96)：表头 'Stratum' 7×8=56；值 '2'/'3'=8、「不可用」=39
   //   → max(56,39,96)+20 = 116
   const COLUMNS: Array<[string, string, number]> = [
-    ['host', '服务器', 190],
+    ['host', '服务器', 197],
     ['status', '状态', 170],
     ['offset', '偏差', 132],
     ['bound', '误差界', 132],
@@ -309,11 +310,11 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
     expect(pageWidths()).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[0]).toBe('206px')
+    expect(headerWidths(w)[0]).toBe('213px')
     expect((row(w, 'ntp.aliyun.com').find('th.monitor-view__clock-host').element as HTMLElement).style.width)
-      .toBe('206px')
-    expect(handle().attributes('aria-valuenow')).toBe('206')
-    expect(pageWidths()).toEqual({ host: 206 })
+      .toBe('213px')
+    expect(handle().attributes('aria-valuenow')).toBe('213')
+    expect(pageWidths()).toEqual({ host: 213 })
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
     expect(stored[PAGE_ID]).toMatchObject({
       version: 1,
@@ -321,7 +322,7 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(w)[0]).toBe('190px')
+    expect(headerWidths(w)[0]).toBe('197px')
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w)[0]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
@@ -344,13 +345,13 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
     vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot({ clock: SYSMON_CLOCK_LIVE }))
     const w = await mountView()
     await w.find('[data-test="monitor-clock-resize-host"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[0]).toBe('206px')
-    expect(pageWidths()).toEqual({ host: 206 })
+    expect(headerWidths(w)[0]).toBe('213px')
+    expect(pageWidths()).toEqual({ host: 213 })
 
     await w.find('[data-test="monitor-clock-resize-host"]').trigger('dblclick')
-    expect(headerWidths(w)[0]).toBe('190px')
+    expect(headerWidths(w)[0]).toBe('197px')
     expect(pageWidths()).toEqual({})
-    expect(w.find('[data-test="monitor-clock-resize-host"]').attributes('aria-valuenow')).toBe('190')
+    expect(w.find('[data-test="monitor-clock-resize-host"]').attributes('aria-valuenow')).toBe('197')
     w.unmount()
   })
 

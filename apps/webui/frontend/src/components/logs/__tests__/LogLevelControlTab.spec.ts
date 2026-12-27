@@ -212,8 +212,8 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
   // name(code 110)：表头「进程名」=3×13=39；行 dztraderd=9×8=72 / dzweb=5×8=40 → 110+20=130
   // type(text 150)：表头「类型」=2×13=26；行「内部」=2×13=26 → 150+20=170
   // level(text 150)：表头「当前级别」=4×13=52；行 info=4×8=32 → 150+20=170
-  // actions 固定宽 280（不参与自适应 / 拖拽 / 覆盖）
-  const EXPECTED_WIDTHS = ['130px', '170px', '170px', '280px']
+  // actions 固定宽 300（不参与自适应 / 拖拽 / 覆盖；真实浏览器最长状态 warning +「设置中...」约 284px）
+  const EXPECTED_WIDTHS = ['130px', '170px', '170px', '300px']
 
   beforeEach(() => {
     localStorage.clear()
@@ -239,7 +239,7 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
       .map(td => (td.element as HTMLElement).style.width)
   }
 
-  it('默认自适应宽度 + 手柄语义与同源宽度（手算 130/170/170/280）', async () => {
+  it('默认自适应宽度 + 手柄语义与同源宽度（手算 130/170/170/300）', async () => {
     const w = mountPanel()
     await flushPromises()
 

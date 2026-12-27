@@ -27,6 +27,7 @@ const store = useLogsStore()
 // ===== 原生表格列宽（#1180 / ADR 0095）=====
 // 错误模板 / 时间列实际渲染是 12px 等宽终端字体（--code-terminal-font-family + --body-sm-font-size），
 // 用缺省 15px 单元格字体会高估文本宽，让 title 截断判定与实际省略号不一致，故传本表局部 cellFont。
+// 次数列实际是缺省 15px，但 integer 类型基线 96 占主导且计数为短数字，不会被压扁或误截断。
 // 表头沿用 .ds-table 13px/500，水平内边距 20px；「操作」是固定宽 120px 工具列。
 const LOG_ANALYSIS_CELL_FONT = '400 12px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
 

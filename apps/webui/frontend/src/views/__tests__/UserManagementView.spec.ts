@@ -421,7 +421,8 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // username(text, minWidth 200)：表头「用户名」=3×13=39；alice@x.com=11×8=88 < 200 → 200+20=220
+    // username(text, minWidth 200)：表头「用户名」=3×13=39；alice@x.com=11×8=88 + 头像占位前缀 60 = 148 < 200
+    //   → 200+20=220（占位前缀 `◉◉◉◉ ` 覆盖 24px 头像 + 12px gap，避免文本被头像挤裁而漏判截断）
     // display_name(text 150)：表头「显示名称」=4×13=52；alice=5×8=40 → 150+20=170
     // role(text 150)：管理员=3×13=39 / 普通用户=4×13=52 → 170
     // status(text 150)：离线=2×13=26 → 170
@@ -492,6 +493,30 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(longRow.findAll('td')[3]!.find('.ds-table__cell-text').exists()).toBe(false)
     expect(usernameCell.find('.ds-table__cell-text .um-user-cell').exists()).toBe(true)
     w.unmount()
+  })
+
+  it('用户表：头像占位计入测宽——18 字符用户名 224 不再被头像挤裁；75 字符用户名封顶 640 并挂 title', async () => {
+    const store = useUserManagementStore()
+    const name18 = 'abcdefghijklmnopqr'
+    store.users = [{ ...fakeUser(1, name18), email: 'a@x.com' }]
+    const w = mountView()
+    await flushPromises()
+
+    // name18：18×8=144 + 头像占位 60 = 204 > minWidth 200 → 204+20=224（真实内容 24+12+144=180 ≤ 204 可用）
+    expect(headerWidths(w, '.um-users-table')[0]).toBe('224px')
+    expect(w.findAll('.um-users-table tbody tr')[0]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
+    w.unmount()
+
+    // name75：75×8=600 + 60 = 660 > 620 → 封顶 640，title 返回真实两行文本（不含占位前缀）
+    const name75 = 'u'.repeat(75)
+    store.users = [{ ...fakeUser(2, name75), email: 'b@x.com' }]
+    const w2 = mountView()
+    await flushPromises()
+    expect(headerWidths(w2, '.um-users-table')[0]).toBe('640px')
+    const longTd = w2.findAll('.um-users-table tbody tr')[0]!.findAll('td')[0]!
+    expect(longTd.attributes('title')).toBe(`${name75} b@x.com`)
+    expect((longTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    w2.unmount()
   })
 
   it('用户表：键盘 ±16 夹 64–1200 落盘 users 页条、重挂载生效、双击清除覆盖回自适应', async () => {
@@ -627,6 +652,32 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     w.unmount()
   })
 
+  it('黑名单：IPv6 地址按 15px 等宽字体测宽：默认宽 332 不截断，收窄覆盖后 title 全文', async () => {
+    const store = useUserManagementStore()
+    const ipv6 = '2001:0db8:85a3:0000:0000:8a2e:0370:7334'
+    store.blacklist = [
+      ipEntry(1, ipv6, '机房'),
+      ipEntry(2, '10.0.0.8', '办公网'),
+    ]
+    const w = mountView()
+    await flushPromises()
+
+    // ip(code 110)：表头 50；IPv6 39×8=312 > 110 → 312+20=332；等宽字体在真实浏览器按同字体测宽后同样贴合
+    expect(headerWidths(w, '.um-ip-table')[0]).toBe('332px')
+    const rows = w.findAll('.um-ip-table tbody tr')
+    const ipCell = () => rows[0]!.findAll('td')[0]!
+    // 默认宽 332，可用 312 = 文本宽（严格不大于）→ 不挂 title；短 IP 也不挂
+    expect(ipCell().attributes('title')).toBeUndefined()
+    expect(rows[1]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
+    // 收窄覆盖（332-9×16=188，可用 168 < 312）后挂 IPv6 全文 title
+    for (let i = 0; i < 9; i += 1) {
+      await w.find('[data-test="um-blacklist-resize-ip"]').trigger('keydown', { key: 'ArrowLeft' })
+    }
+    expect(headerWidths(w, '.um-ip-table')[0]).toBe('188px')
+    expect(ipCell().attributes('title')).toBe(ipv6)
+    w.unmount()
+  })
+
   it('白名单：超 640 封顶 + title 全文（共享列定义）', async () => {
     const store = useUserManagementStore()
     store.whitelist = [ipEntry(2, '10.0.0.8', LONG_TEXT)]
@@ -713,7 +764,8 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // user(text, minWidth 140；type 基线 150 更大)：表头「用户」=2×13=26；alice=5×8=40 → 150+20=170
+    // user(text, minWidth 140；type 基线 150 更大)：表头「用户」=2×13=26；alice=5×8=40 + 头像占位前缀 60
+    //   = 100 < 150 → 150+20=170（前缀覆盖 32px 基础 .ds-avatar + 10px .um-avatar margin）
     // time(date 104)：2026-08-21 10:00:00=19×8=152 → 152+20=172
     // ip(code 110)：表头「IP 地址」=50；1.2.3.4=7×8=56 → 110+20=130
     // device(text 150)：表头「设备 / 浏览器」=2×13+3×8+3×13=89；Chrome / Windows 10/11=22×8=176 → 176+20=196
@@ -817,6 +869,34 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(rows[0]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
     expect(rows[0]!.findAll('td')[3]!.attributes('title')).toBeUndefined()
     w.unmount()
+  })
+
+  it('登录历史：头像占位计入测宽——12 字符用户名 176（不再被头像挤裁），58 字符用户名 544 不截断', async () => {
+    const store = useUserManagementStore()
+    const name12 = 'abcdefghijkl'
+    const name58 = 'u'.repeat(58)
+    store.loginHistory = [
+      { id: 1, username: name12, ip: '1.2.3.4', success: true, created_at: '2026-08-21 10:00:00' },
+      { id: 2, username: name58, ip: '1.2.3.5', success: true, created_at: '2026-08-21 10:01:00' },
+    ]
+    const w = mountView()
+    await flushPromises()
+
+    // name58：58×8=464 + 头像占位 60 = 524 > text 基线 150 → 524+20=544；
+    // 可用 524 = 测量宽（严格不大于）→ 不挂 title；真实内容 32+10+464=506 ≤ 524
+    expect(headerWidths(w, '.um-history-table')[0]).toBe('544px')
+    const rows = w.findAll('.um-history-table tbody tr')
+    expect(rows[1]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
+    // name12：12×8=96 + 60 = 156 > 150 → 156+20=176（旧实现按 150 基线取 170，真实内容被头像挤裁）
+    store.loginHistory = [
+      { id: 1, username: name12, ip: '1.2.3.4', success: true, created_at: '2026-08-21 10:00:00' },
+    ]
+    const w2 = mountView()
+    await flushPromises()
+    expect(headerWidths(w2, '.um-history-table')[0]).toBe('176px')
+    expect(w2.findAll('.um-history-table tbody tr')[0]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
+    w.unmount()
+    w2.unmount()
   })
 
   it('既有交互回归：搜索过滤后仍按过滤结果渲染、删除用户确认流程仍可用', async () => {

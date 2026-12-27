@@ -27,10 +27,12 @@ const isAdmin = () => auth.isAdmin
 // ===== 原生表格列宽（#1180 / ADR 0095）=====
 // 本表是 `.ds-table`（表头 13px/500，单元格缺省 15px/400），水平内边距 20px。
 // 「操作」是固定宽工具列（Dropdown + Flush + pending 文案），不参与自适应 / 拖拽 / 覆盖。
+// 固定宽取 300：真实浏览器实测最长状态（级别 warning +「设置中...」）内容约 264px + 左右内边距 20px
+// ≈ 284px，280 会被 auto 布局撑开到 284.42；300 留出余量。
 const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '进程名', kind: 'code' }
 const TYPE_COLUMN: NativeTableColumn = { key: 'type', label: '类型', kind: 'text' }
 const LEVEL_COLUMN: NativeTableColumn = { key: 'level', label: '当前级别', kind: 'text' }
-const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 280 }
+const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 300 }
 const LEVEL_CONTROL_COLUMNS: readonly NativeTableColumn[] = [
   NAME_COLUMN, TYPE_COLUMN, LEVEL_COLUMN, ACTIONS_COLUMN,
 ]
