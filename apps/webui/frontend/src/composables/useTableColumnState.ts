@@ -235,8 +235,11 @@ export function defaultTableColumnState(columns: readonly TableColumnLike[]): Ta
   }
 }
 
-/** 两份宽度覆盖是否逐键同值（列宽提交前比较，避免无谓替换状态对象） */
-function sameWidthRecord(
+/**
+ * 两份宽度覆盖是否逐键同值（列宽提交前比较，避免无谓替换状态对象）。
+ * 导出供共享本地模式（数据浏览器 `dataBrowserColumnWidths.ts`，#1178）复用同一比较口径。
+ */
+export function sameWidthRecord(
   left: Readonly<Record<string, number>>,
   right: Readonly<Record<string, number>>,
 ): boolean {

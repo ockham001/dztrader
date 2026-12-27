@@ -1533,12 +1533,13 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     wrapper.unmount()
   })
 
-  it('默认宽度封顶 640：超长单元格 title 给全文，未截断单元格不给 title（含 616px 边界）', async () => {
+  it('默认宽度封顶 640：超长单元格 title 给全文，未截断单元格不给 title（含 640px 边界）', async () => {
     const columns = [probeColumn('col_a', 'real'), probeColumn('col_b', 'real')]
     const table = probeTable('title_cap', columns)
-    // col_a：78 ASCII = 624px > 640 - 24 = 616 → 截断；col_b：77 ASCII = 616px == 可用宽 → 不截断
-    const over = 'A'.repeat(78)
-    const boundary = 'B'.repeat(77)
+    // 数据单元格无水平内边距（flex 项显式 px 宽）：可用内容宽 = 列宽 = 640px
+    // col_a：81 ASCII = 648px > 640 → 截断；col_b：80 ASCII = 640px == 可用宽 → 不截断
+    const over = 'A'.repeat(81)
+    const boundary = 'B'.repeat(80)
     const wrapper = await mountTable(table, [
       { col_a: over, col_b: boundary },
       { col_a: 'ok', col_b: 'ok' },
@@ -1566,15 +1567,15 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
       },
     }))
     const wrapper = await mountTable(table, [
-      { label_text: 'ABCDEFGH' }, // 64px > 64 - 24 = 40 → 截断
-      { label_text: 'ABC' }, // 24px ≤ 40 → 不截断
-      { label_text: 'ABCDEFGHI' }, // 72px > 40 → 截断
+      { label_text: 'ABCDEFGH' }, // 64px == 64 → 不截断（等于可用内容宽）
+      { label_text: 'ABC' }, // 24px ≤ 64 → 不截断
+      { label_text: 'ABCDEFGHI' }, // 72px > 64 → 截断
     ])
     expect(headerWidthsOf(wrapper)).toEqual([64])
     const cellOf = (rowIndex: number) => (
       wrapper.find(`[data-row-index="${rowIndex}"]`).findAll('.data-view__cell')
     )
-    expect(cellOf(0)[0]!.attributes('title')).toBe('ABCDEFGH')
+    expect(cellOf(0)[0]!.attributes('title')).toBeUndefined()
     expect(cellOf(1)[0]!.attributes('title')).toBeUndefined()
     expect(cellOf(2)[0]!.attributes('title')).toBe('ABCDEFGHI')
     // 覆盖读自新键页条 → 重置按钮可用

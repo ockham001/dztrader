@@ -7,7 +7,8 @@
  *   夹 64–640px；主键列的表头额外 +28px（「主键」徽标参与表头测量）；
  * - 用户覆盖 = 拖拽 / 键盘微调（±16px，64–1200px），覆盖优先于自适应且不随新数据变化；
  *   双击列边界清单列覆盖、`resetColumnWidths` 清当前表全部覆盖；
- * - 数据单元格 `title` 与测宽同字体判定（`columnTextTruncated`），仅截断时返回全文；
+ * - 数据单元格 `title` 与测宽同字体判定（`columnTextTruncated` + `horizontalPadding: 0`：本页
+ * 单元格是显式 px 宽、无水平内边距的 flex 项，可用内容宽 = 列宽），仅截断时返回全文；
  * - 持久化**并入列状态存储**：覆盖值写 `dztrader:table-column-state:v1:<user_id>` 本地键里
  *   当前表的 `data-browser:<表名>` 页条（标准 `TableColumnState` 的 `widths`，写前重读 /
  *   只替换当前页由 `createTableColumnStateAdapter` 负责）；读时经 `normalizeTableColumnState`
@@ -37,6 +38,7 @@ import { useColumnWidths } from './useColumnWidths'
 import {
   defaultTableColumnState,
   normalizeTableColumnState,
+  sameWidthRecord,
 } from './useTableColumnState'
 import type {
   TableColumnLike,
@@ -119,7 +121,10 @@ export interface DataBrowserColumnWidthsController<TColumn extends DataBrowserWi
   columnWidthOf: (column: TColumn) => number
   /** 列宽 style：表头 / 过滤行 / 数据行三处共用，避免各拼一次 `...px` */
   columnWidthStyle: (column: TColumn) => CSSProperties
-  /** 数据单元格 `title`：按当前生效宽度与 `cellFont` 判定，截断才返回全文（数组按空格连接） */
+  /**
+   * 数据单元格 `title`：按当前生效宽度与 `cellFont` 判定（无水平内边距，可用内容宽 = 列宽），
+   * 截断才返回全文（数组按空格连接）
+   */
   cellTitle: (text: ColumnCellText, column: TColumn) => string | undefined
   /** 当前表页条是否有宽度覆盖（「重置列宽」按钮的禁用依据） */
   hasOverrides: ComputedRef<boolean>
@@ -135,17 +140,6 @@ export interface DataBrowserColumnWidthsController<TColumn extends DataBrowserWi
   resetColumnWidths: () => void
   /** 视图卸载前调用：结束半途拖拽、解除全局监听 */
   dispose: () => void
-}
-
-/** 两份宽度覆盖是否逐键同值（提交前比较，避免无谓替换状态对象） */
-function sameWidthRecord(
-  left: Readonly<Record<string, number>>,
-  right: Readonly<Record<string, number>>,
-): boolean {
-  const leftKeys = Object.keys(left)
-  const rightKeys = Object.keys(right)
-  return leftKeys.length === rightKeys.length
-    && leftKeys.every(key => right[key] === left[key])
 }
 
 /**
@@ -228,6 +222,8 @@ export function useDataBrowserColumnWidths<
     const truncated = columnTextTruncated(text, columnWidthOf(column), {
       cellFont: options.cellFont,
       measureText: options.measureText,
+      // 数据浏览器单元格是显式 px 宽的 flex 项、自身无水平内边距：可用内容宽 = 列宽 - 0
+      horizontalPadding: 0,
     })
     if (!truncated) return undefined
     return typeof text === 'string' ? text : text.join(' ')

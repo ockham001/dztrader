@@ -311,16 +311,17 @@ describe('useDataBrowserColumnWidths cellTitle 截断判定（#1178）', () => {
       adapter: createTableColumnStateAdapter({ storage }),
     })
     expect(widths.columnWidthOf(t)).toBe(64)
-    // 可用内容宽 = 64 - 24 = 40px：4 字符 = 40 ≤ 40 不截断；5 字符 = 50 > 40 截断
-    expect(widths.cellTitle('abcd', t)).toBeUndefined()
-    expect(widths.cellTitle('abcde', t)).toBe('abcde')
+    // 数据浏览器单元格无水平内边距（horizontalPadding = 0）：可用内容宽 = 64px
+    // 6 字符 = 60 ≤ 64 不截断；7 字符 = 70 > 64 截断
+    expect(widths.cellTitle('abcdef', t)).toBeUndefined()
+    expect(widths.cellTitle('abcdefg', t)).toBe('abcdefg')
     expect(widths.cellTitle('', t)).toBeUndefined()
-    expect(measureText).toHaveBeenCalledWith('abcde', '400 12px Probe')
+    expect(measureText).toHaveBeenCalledWith('abcdefg', '400 12px Probe')
 
-    // 清掉覆盖后按自适应宽度（real 基线 112 + 24 = 136，可用 112）：5 字符 50px 不再截断
+    // 清掉覆盖后按自适应宽度（real 基线 112 + 24 = 136）：7 字符 70px 不再截断
     widths.resetColumnWidth(t)
     expect(widths.columnWidthOf(t)).toBe(136)
-    expect(widths.cellTitle('abcde', t)).toBeUndefined()
+    expect(widths.cellTitle('abcdefg', t)).toBeUndefined()
   })
 })
 
