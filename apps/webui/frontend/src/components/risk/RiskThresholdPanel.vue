@@ -21,6 +21,16 @@ import Dropdown, { type DropdownItem } from '@/components/shared/Dropdown.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import RiskCard from '@/components/risk/RiskCard.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { useTdAccountsStore, type TdAccountRow } from '@/stores/tdAccounts'
@@ -250,6 +260,85 @@ const monitorHint = computed<string>(() => {
   if (accountAwaitingData.value) return '该账户尚未上报合规计数（不显示 0 冒充数据）'
   return `当前交易日 ${riskStore.tradingDay ?? TD_UNAVAILABLE_TEXT} · 按柜台报文数计`
 })
+
+// ===== #1179 列宽（共享引擎本地模式：两张表各自一个 pageId，互不串台） =====
+// ① 阈值设置表
+const inputMetricColumn: NativeTableColumn = { key: 'metric', label: '指标', kind: 'text' }
+const inputThresholdColumn: NativeTableColumn = {
+  key: 'threshold',
+  label: '阈值（笔，日累计）',
+  kind: 'integer',
+  minWidth: 180,
+}
+const inputAppliedColumn: NativeTableColumn = { key: 'applied', label: '生效值', kind: 'integer' }
+const inputColumns: readonly NativeTableColumn[] = [
+  inputMetricColumn,
+  inputThresholdColumn,
+  inputAppliedColumn,
+]
+
+/** 阈值设置行 → 该列展示文本（阈值列是输入控件，不参与文本测宽） */
+function thresholdInputCellText(metric: RiskMetric, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'metric':
+      return metric.label
+    case 'applied':
+      return appliedText(metric.thresholdKey)
+    default:
+      return ''
+  }
+}
+
+const inputWidths = useNativeTableColumnWidths<NativeTableColumn, RiskMetric>({
+  pageId: 'risk:threshold-inputs',
+  columns: inputColumns,
+  loadedRows: RISK_METRICS,
+  cellText: thresholdInputCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+// ② 越限预警表
+const alertMetricColumn: NativeTableColumn = { key: 'metric', label: '指标', kind: 'text' }
+const alertCurrentColumn: NativeTableColumn = { key: 'current', label: '当前值', kind: 'integer' }
+const alertThresholdColumn: NativeTableColumn = { key: 'threshold', label: '阈值', kind: 'text' }
+const alertStateColumn: NativeTableColumn = { key: 'state', label: '状态', kind: 'text' }
+const alertColumns: readonly NativeTableColumn[] = [
+  alertMetricColumn,
+  alertCurrentColumn,
+  alertThresholdColumn,
+  alertStateColumn,
+]
+
+/** 状态列展示文本（与模板逐字一致：已达阈值 tag / 未达阈值 note） */
+function alertStateText(metric: RiskMetric): string {
+  return reached(metric) ? '已达阈值' : '未达阈值'
+}
+
+/** 越限预警行 → 该列展示文本 */
+function thresholdAlertCellText(metric: RiskMetric, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'metric':
+      return metric.label
+    case 'current':
+      return currentText(metric)
+    case 'threshold':
+      return thresholdText(metric)
+    case 'state':
+      return alertStateText(metric)
+    default:
+      return ''
+  }
+}
+
+const alertWidths = useNativeTableColumnWidths<NativeTableColumn, RiskMetric>({
+  pageId: 'risk:threshold-alerts',
+  columns: alertColumns,
+  loadedRows: RISK_METRICS,
+  cellText: thresholdAlertCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 </script>
 
 <template>
@@ -297,9 +386,54 @@ const monitorHint = computed<string>(() => {
         <table class="ds-table risk-threshold__table" data-test="risk-threshold-inputs">
           <thead>
             <tr>
-              <th>指标</th>
-              <th>阈值（笔，日累计）</th>
-              <th>生效值</th>
+              <th :style="inputWidths.columnWidthStyle(inputMetricColumn)">
+                <TableTextCell
+                  :width="inputWidths.columnWidthOf(inputMetricColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ inputMetricColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="inputMetricColumn.label"
+                  :width="inputWidths.columnWidthOf(inputMetricColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-threshold-input-resize-metric"
+                  @start="inputWidths.startResize($event, inputMetricColumn)"
+                  @nudge="inputWidths.nudgeWidth($event, inputMetricColumn)"
+                  @reset="inputWidths.resetColumnWidth(inputMetricColumn)"
+                />
+              </th>
+              <th :style="inputWidths.columnWidthStyle(inputThresholdColumn)">
+                <TableTextCell
+                  :width="inputWidths.columnWidthOf(inputThresholdColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ inputThresholdColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="inputThresholdColumn.label"
+                  :width="inputWidths.columnWidthOf(inputThresholdColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-threshold-input-resize-threshold"
+                  @start="inputWidths.startResize($event, inputThresholdColumn)"
+                  @nudge="inputWidths.nudgeWidth($event, inputThresholdColumn)"
+                  @reset="inputWidths.resetColumnWidth(inputThresholdColumn)"
+                />
+              </th>
+              <th :style="inputWidths.columnWidthStyle(inputAppliedColumn)">
+                <TableTextCell
+                  :width="inputWidths.columnWidthOf(inputAppliedColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ inputAppliedColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="inputAppliedColumn.label"
+                  :width="inputWidths.columnWidthOf(inputAppliedColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-threshold-input-resize-applied"
+                  @start="inputWidths.startResize($event, inputAppliedColumn)"
+                  @nudge="inputWidths.nudgeWidth($event, inputAppliedColumn)"
+                  @reset="inputWidths.resetColumnWidth(inputAppliedColumn)"
+                />
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -308,8 +442,16 @@ const monitorHint = computed<string>(() => {
               :key="metric.key"
               :data-test="`risk-threshold-row-${metric.key}`"
             >
-              <td>{{ metric.label }}</td>
-              <td>
+              <td
+                :style="inputWidths.columnWidthStyle(inputMetricColumn)"
+                :title="inputWidths.cellTitle(metric.label, inputMetricColumn)"
+              >
+                <TableTextCell
+                  :width="inputWidths.columnWidthOf(inputMetricColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ metric.label }}</TableTextCell>
+              </td>
+              <td :style="inputWidths.columnWidthStyle(inputThresholdColumn)">
                 <div class="ds-input risk-threshold__input">
                   <input
                     v-model="drafts[metric.thresholdKey]"
@@ -322,8 +464,16 @@ const monitorHint = computed<string>(() => {
                   >
                 </div>
               </td>
-              <td class="risk-threshold__applied" :data-test="`risk-threshold-applied-${metric.key}`">
-                {{ appliedText(metric.thresholdKey) }}
+              <td
+                class="risk-threshold__applied"
+                :data-test="`risk-threshold-applied-${metric.key}`"
+                :style="inputWidths.columnWidthStyle(inputAppliedColumn)"
+                :title="inputWidths.cellTitle(appliedText(metric.thresholdKey), inputAppliedColumn)"
+              >
+                <TableTextCell
+                  :width="inputWidths.columnWidthOf(inputAppliedColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ appliedText(metric.thresholdKey) }}</TableTextCell>
               </td>
             </tr>
           </tbody>
@@ -367,10 +517,70 @@ const monitorHint = computed<string>(() => {
         <table class="ds-table risk-threshold__table" data-test="risk-alert-table">
           <thead>
             <tr>
-              <th>指标</th>
-              <th class="risk-threshold__col-num">当前值</th>
-              <th class="risk-threshold__col-num">阈值</th>
-              <th>状态</th>
+              <th :style="alertWidths.columnWidthStyle(alertMetricColumn)">
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertMetricColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ alertMetricColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="alertMetricColumn.label"
+                  :width="alertWidths.columnWidthOf(alertMetricColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-alert-resize-metric"
+                  @start="alertWidths.startResize($event, alertMetricColumn)"
+                  @nudge="alertWidths.nudgeWidth($event, alertMetricColumn)"
+                  @reset="alertWidths.resetColumnWidth(alertMetricColumn)"
+                />
+              </th>
+              <th class="risk-threshold__col-num" :style="alertWidths.columnWidthStyle(alertCurrentColumn)">
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertCurrentColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ alertCurrentColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="alertCurrentColumn.label"
+                  :width="alertWidths.columnWidthOf(alertCurrentColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-alert-resize-current"
+                  @start="alertWidths.startResize($event, alertCurrentColumn)"
+                  @nudge="alertWidths.nudgeWidth($event, alertCurrentColumn)"
+                  @reset="alertWidths.resetColumnWidth(alertCurrentColumn)"
+                />
+              </th>
+              <th class="risk-threshold__col-num" :style="alertWidths.columnWidthStyle(alertThresholdColumn)">
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertThresholdColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ alertThresholdColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="alertThresholdColumn.label"
+                  :width="alertWidths.columnWidthOf(alertThresholdColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-alert-resize-threshold"
+                  @start="alertWidths.startResize($event, alertThresholdColumn)"
+                  @nudge="alertWidths.nudgeWidth($event, alertThresholdColumn)"
+                  @reset="alertWidths.resetColumnWidth(alertThresholdColumn)"
+                />
+              </th>
+              <th :style="alertWidths.columnWidthStyle(alertStateColumn)">
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertStateColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ alertStateColumn.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  :label="alertStateColumn.label"
+                  :width="alertWidths.columnWidthOf(alertStateColumn)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="risk-alert-resize-state"
+                  @start="alertWidths.startResize($event, alertStateColumn)"
+                  @nudge="alertWidths.nudgeWidth($event, alertStateColumn)"
+                  @reset="alertWidths.resetColumnWidth(alertStateColumn)"
+                />
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -379,20 +589,52 @@ const monitorHint = computed<string>(() => {
               :key="metric.key"
               :data-test="`risk-alert-row-${metric.key}`"
             >
-              <td>{{ metric.label }}</td>
-              <td class="risk-threshold__num" :data-test="`risk-current-${metric.key}`">
-                {{ currentText(metric) }}
+              <td
+                :style="alertWidths.columnWidthStyle(alertMetricColumn)"
+                :title="alertWidths.cellTitle(metric.label, alertMetricColumn)"
+              >
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertMetricColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ metric.label }}</TableTextCell>
               </td>
-              <td class="risk-threshold__num" :data-test="`risk-threshold-value-${metric.key}`">
-                {{ thresholdText(metric) }}
+              <td
+                class="risk-threshold__num"
+                :data-test="`risk-current-${metric.key}`"
+                :style="alertWidths.columnWidthStyle(alertCurrentColumn)"
+                :title="alertWidths.cellTitle(currentText(metric), alertCurrentColumn)"
+              >
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertCurrentColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ currentText(metric) }}</TableTextCell>
               </td>
-              <td>
-                <span
-                  v-if="reached(metric)"
-                  class="ds-tag ds-tag--danger"
-                  :data-test="`risk-reached-${metric.key}`"
-                >已达阈值</span>
-                <span v-else class="risk-threshold__note">未达阈值</span>
+              <td
+                class="risk-threshold__num"
+                :data-test="`risk-threshold-value-${metric.key}`"
+                :style="alertWidths.columnWidthStyle(alertThresholdColumn)"
+                :title="alertWidths.cellTitle(thresholdText(metric), alertThresholdColumn)"
+              >
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertThresholdColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ thresholdText(metric) }}</TableTextCell>
+              </td>
+              <td
+                :style="alertWidths.columnWidthStyle(alertStateColumn)"
+                :title="alertWidths.cellTitle(alertStateText(metric), alertStateColumn)"
+              >
+                <TableTextCell
+                  :width="alertWidths.columnWidthOf(alertStateColumn)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >
+                  <span
+                    v-if="reached(metric)"
+                    class="ds-tag ds-tag--danger"
+                    :data-test="`risk-reached-${metric.key}`"
+                  >已达阈值</span>
+                  <span v-else class="risk-threshold__note">未达阈值</span>
+                </TableTextCell>
               </td>
             </tr>
           </tbody>
@@ -457,7 +699,12 @@ const monitorHint = computed<string>(() => {
 }
 
 .risk-threshold__table {
+  width: max-content;
   min-width: 0;
+}
+
+.risk-threshold__table th {
+  position: relative;
 }
 
 .risk-threshold__input {

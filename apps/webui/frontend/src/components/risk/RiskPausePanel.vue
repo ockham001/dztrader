@@ -18,6 +18,16 @@
 import { computed } from 'vue'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import RiskCard from '@/components/risk/RiskCard.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { useTdAccountsStore, tdStateText, type TdAccountRow } from '@/stores/tdAccounts'
@@ -30,6 +40,51 @@ const toast = useToastStore()
 
 const canWrite = computed<boolean>(() => auth.isAdmin)
 const rows = computed<TdAccountRow[]>(() => accounts.rows)
+
+// ===== #1179 列宽（共享引擎本地模式：只接列宽，列顺序由声明决定） =====
+const accountColumn: NativeTableColumn = { key: 'account', label: '账户', kind: 'text', minWidth: 160 }
+const stateColumn: NativeTableColumn = { key: 'state', label: '会话状态', kind: 'text' }
+const pauseColumn: NativeTableColumn = { key: 'pause', label: '暂停交易', kind: 'text', minWidth: 220 }
+const logoutColumn: NativeTableColumn = { key: 'logout', label: '强制登出', kind: 'text', fixedWidth: 120 }
+const columns: readonly NativeTableColumn[] = [accountColumn, stateColumn, pauseColumn, logoutColumn]
+
+/** 账户格展示文本（名称 + 暂停徽章文案；与模板逐字一致） */
+function accountText(row: TdAccountRow): string {
+  return `${accounts.displayName(row.account_id)}${row.tradingPaused ? ' 已暂停' : ''}`
+}
+
+function stateText(row: TdAccountRow): string {
+  return tdStateText(row.status?.state)
+}
+
+function pauseText(row: TdAccountRow): string {
+  return row.tradingPaused ? '暂停中（新报单被拒）' : '正常（可报单）'
+}
+
+/** 行 → 该列展示文本（控件 / 固定宽列不参与文本测宽） */
+function pauseCellText(row: TdAccountRow, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'account':
+      return accountText(row)
+    case 'state':
+      return stateText(row)
+    case 'pause':
+      return pauseText(row)
+    case 'logout':
+      return '强制登出'
+    default:
+      return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, TdAccountRow>({
+  pageId: 'risk:pause',
+  columns,
+  loadedRows: rows,
+  cellText: pauseCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 function pausePending(row: TdAccountRow): boolean {
   return accounts.isOpPending(row.gateway, row.account_id, 'toggle_paused')
@@ -89,10 +144,55 @@ async function forceLogout(row: TdAccountRow): Promise<void> {
     <table class="ds-table risk-pause__table" data-test="risk-pause-table">
       <thead>
         <tr>
-          <th>账户</th>
-          <th>会话状态</th>
-          <th>暂停交易</th>
-          <th>强制登出</th>
+          <th :style="columnWidths.columnWidthStyle(accountColumn)">
+            <TableTextCell
+              :width="columnWidths.columnWidthOf(accountColumn)"
+              :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+            >{{ accountColumn.label }}</TableTextCell>
+            <ColumnResizeHandle
+              :label="accountColumn.label"
+              :width="columnWidths.columnWidthOf(accountColumn)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              test-id="risk-pause-resize-account"
+              @start="columnWidths.startResize($event, accountColumn)"
+              @nudge="columnWidths.nudgeWidth($event, accountColumn)"
+              @reset="columnWidths.resetColumnWidth(accountColumn)"
+            />
+          </th>
+          <th :style="columnWidths.columnWidthStyle(stateColumn)">
+            <TableTextCell
+              :width="columnWidths.columnWidthOf(stateColumn)"
+              :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+            >{{ stateColumn.label }}</TableTextCell>
+            <ColumnResizeHandle
+              :label="stateColumn.label"
+              :width="columnWidths.columnWidthOf(stateColumn)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              test-id="risk-pause-resize-state"
+              @start="columnWidths.startResize($event, stateColumn)"
+              @nudge="columnWidths.nudgeWidth($event, stateColumn)"
+              @reset="columnWidths.resetColumnWidth(stateColumn)"
+            />
+          </th>
+          <th :style="columnWidths.columnWidthStyle(pauseColumn)">
+            <TableTextCell
+              :width="columnWidths.columnWidthOf(pauseColumn)"
+              :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+            >{{ pauseColumn.label }}</TableTextCell>
+            <ColumnResizeHandle
+              :label="pauseColumn.label"
+              :width="columnWidths.columnWidthOf(pauseColumn)"
+              :min="COLUMN_WIDTH_OVERRIDE_MIN"
+              :max="COLUMN_WIDTH_OVERRIDE_MAX"
+              test-id="risk-pause-resize-pause"
+              @start="columnWidths.startResize($event, pauseColumn)"
+              @nudge="columnWidths.nudgeWidth($event, pauseColumn)"
+              @reset="columnWidths.resetColumnWidth(pauseColumn)"
+            />
+          </th>
+          <th :style="columnWidths.columnWidthStyle(logoutColumn)">强制登出</th>
         </tr>
       </thead>
       <tbody>
@@ -101,18 +201,33 @@ async function forceLogout(row: TdAccountRow): Promise<void> {
           :key="row.account_id"
           :data-test="`risk-pause-row-${row.account_id}`"
         >
-          <td>
-            <span class="risk-pause__name">{{ accounts.displayName(row.account_id) }}</span>
-            <span
-              v-if="row.tradingPaused"
-              class="ds-tag ds-tag--warning risk-pause__paused-tag"
-              data-test="risk-pause-badge"
-            >已暂停</span>
+          <td
+            :style="columnWidths.columnWidthStyle(accountColumn)"
+            :title="columnWidths.cellTitle(accountText(row), accountColumn)"
+          >
+            <TableTextCell
+              :width="columnWidths.columnWidthOf(accountColumn)"
+              :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+            >
+              <span class="risk-pause__name">{{ accounts.displayName(row.account_id) }}</span>
+              <span
+                v-if="row.tradingPaused"
+                class="ds-tag ds-tag--warning risk-pause__paused-tag"
+                data-test="risk-pause-badge"
+              >已暂停</span>
+            </TableTextCell>
           </td>
-          <td :data-test="`risk-pause-state-${row.account_id}`">
-            {{ tdStateText(row.status?.state) }}
+          <td
+            :data-test="`risk-pause-state-${row.account_id}`"
+            :style="columnWidths.columnWidthStyle(stateColumn)"
+            :title="columnWidths.cellTitle(stateText(row), stateColumn)"
+          >
+            <TableTextCell
+              :width="columnWidths.columnWidthOf(stateColumn)"
+              :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+            >{{ stateText(row) }}</TableTextCell>
           </td>
-          <td>
+          <td :style="columnWidths.columnWidthStyle(pauseColumn)">
             <div class="risk-pause__control">
               <SyncSwitch
                 :label="`暂停交易 ${accounts.displayName(row.account_id)}`"
@@ -125,11 +240,11 @@ async function forceLogout(row: TdAccountRow): Promise<void> {
                 @change="togglePaused(row)"
               />
               <span class="risk-pause__text">
-                {{ row.tradingPaused ? '暂停中（新报单被拒）' : '正常（可报单）' }}
+                {{ pauseText(row) }}
               </span>
             </div>
           </td>
-          <td>
+          <td :style="columnWidths.columnWidthStyle(logoutColumn)">
             <button
               class="ds-btn ds-btn--danger-subtle ds-btn--sm"
               type="button"
@@ -172,7 +287,12 @@ async function forceLogout(row: TdAccountRow): Promise<void> {
 }
 
 .risk-pause__table {
+  width: max-content;
   min-width: 0;
+}
+
+.risk-pause__table th {
+  position: relative;
 }
 
 .risk-pause__name {

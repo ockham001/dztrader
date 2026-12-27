@@ -279,6 +279,23 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR })).toBe(180 + 24)
   })
 
+  it('horizontalPadding 可覆盖内边距（原生 .ds-table 20px）：表头 / 行宽与截断判定同源', () => {
+    const columnMeta = column({ key: 'a', label: '短', kind: 'text' })
+    expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR, horizontalPadding: 20 }))
+      .toBe(150 + 20)
+    expect(adaptiveColumnWidth(columnMeta, ['x'.repeat(20)], {
+      measureText: TEN_PER_CHAR,
+      horizontalPadding: 20,
+    })).toBe(200 + 20)
+    // 截断判定沿用同一内边距：width 100 - 20 = 80，8 字符 80 不截断
+    expect(columnTextTruncated('x'.repeat(8), 100, { measureText: TEN_PER_CHAR, horizontalPadding: 20 }))
+      .toBe(false)
+    expect(columnTextTruncated('x'.repeat(9), 100, { measureText: TEN_PER_CHAR, horizontalPadding: 20 }))
+      .toBe(true)
+    // 缺省仍 24：width 100 - 24 = 76，8 字符 80 截断
+    expect(columnTextTruncated('x'.repeat(8), 100, { measureText: TEN_PER_CHAR })).toBe(true)
+  })
+
   it('固定宽列：直接返回固定宽（只取整、不夹 64–640、不参与自适应）', () => {
     const fixed = column({ key: 'select', label: '选择', kind: 'code', fixedWidth: 24 })
     expect(adaptiveColumnWidth(fixed, ['x'.repeat(200)], { measureText: TEN_PER_CHAR })).toBe(24)

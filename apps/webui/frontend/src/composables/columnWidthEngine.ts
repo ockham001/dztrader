@@ -58,6 +58,19 @@ export const DEFAULT_COLUMN_CELL_FONT = '400 15px "SF Pro Text", "PingFang SC", 
  * 15px 字体把列宽与截断判定高估。
  */
 export const TRADING_COLUMN_CELL_FONT = '400 12px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+/**
+ * 原生 `.ds-table` 表头字体（13px / 500；与 `components.css` `.ds-table th` 的
+ * `--body-md-font-size` / `--font-weight-medium` 一致）。原生表接入按行测宽时传
+ * `headerFont`（#1179），单元格沿用 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）。
+ */
+export const NATIVE_TABLE_HEADER_FONT = '500 13px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+/**
+ * 原生 `.ds-table` 单元格水平内边距合计（px）：`components.css` `.ds-table th, .ds-table td`
+ * 的 `padding: var(--spacer-16) var(--spacer-8)`，而 `--spacer-8 = 10px`（design-tokens.css）
+ * → 左右各 10px = 20px。原生表接入时把它传给 `horizontalPadding`（列宽公式与
+ * `TableTextCell` 的 `max-width` 同源；实测见 `.cache/1179/layout-probe.json`）。
+ */
+export const NATIVE_TABLE_CELL_HORIZONTAL_PADDING = 20
 
 /** 文本测量的确定性估算回落：ASCII / 半角 8px、非 ASCII（汉字 / 全角）13px 累加 */
 const ESTIMATE_ASCII_WIDTH = 8
@@ -94,6 +107,12 @@ export interface ColumnWidthMeasureOptions {
   measureText?: ColumnTextMeasure
   headerFont?: string
   cellFont?: string
+  /**
+   * 单元格水平内边距合计（px，计入默认列宽与可用内容宽）。缺省
+   * `COLUMN_CELL_HORIZONTAL_PADDING`（24）；原生 `.ds-table`（10px×2 = 20，`#1179`）传
+   * `NATIVE_TABLE_CELL_HORIZONTAL_PADDING`。
+   */
+  horizontalPadding?: number
 }
 
 /**
@@ -102,10 +121,7 @@ export interface ColumnWidthMeasureOptions {
  * （`TableTextCell` 的 `max-width = 列宽 − 24`）走缺省；数据浏览器这类单元格显式 px 宽、
  * 自身无水平内边距的 flex 行传 `0`，使 `title` 判定与实际省略一致。
  */
-export interface ColumnTextTruncationOptions extends ColumnWidthMeasureOptions {
-  /** 可用内容宽需扣减的水平留白（px）；缺省 = `COLUMN_CELL_HORIZONTAL_PADDING`（24） */
-  horizontalPadding?: number
-}
+export type ColumnTextTruncationOptions = ColumnWidthMeasureOptions
 
 /**
  * 确定性文本宽度估算：ASCII / 半角按 8px、非 ASCII 全角按 13px 逐码点累加。
@@ -227,6 +243,7 @@ export function adaptiveColumnWidth(
   const measure = options.measureText ?? defaultColumnTextMeasure
   const headerFont = options.headerFont ?? DEFAULT_COLUMN_HEADER_FONT
   const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+  const horizontalPadding = options.horizontalPadding ?? COLUMN_CELL_HORIZONTAL_PADDING
 
   const headerWidth = measure(column.label, headerFont) + (column.extraHeaderWidth ?? 0)
   let widest = 0
@@ -234,7 +251,7 @@ export function adaptiveColumnWidth(
     widest = Math.max(widest, cellTextWidth(cell, cellFont, measure))
   }
   const contentWidth = Math.max(headerWidth, widest, columnMinWidth(column))
-  return clampAdaptiveColumnWidth(contentWidth + COLUMN_CELL_HORIZONTAL_PADDING)
+  return clampAdaptiveColumnWidth(contentWidth + horizontalPadding)
 }
 
 /**

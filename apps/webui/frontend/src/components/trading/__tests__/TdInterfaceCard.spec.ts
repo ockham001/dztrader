@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TdInterfaceCard from '../TdInterfaceCard.vue'
 import {
@@ -1881,6 +1881,169 @@ describe('TdInterfaceCard · 行操作「更多」菜单出入金入口（#932�
     expect(transfer.attributes('title')).toContain('仅管理员')
     await transfer.trigger('click')
     expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('TdInterfaceCard · 账户表原生列宽（#1179，共享列宽引擎）', () => {
+  const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
+  const PAGE_ID = 'trading-accounts:interface-accounts'
+  const COLUMNS: Array<[string, string, number]> = [
+    ['account', '账户名称', 220],
+    ['enabled', '启用', 170],
+    ['status', '状态', 180],
+    ['day', '交易日', 124],
+    ['time', '登录时间', 108],
+    ['actions', '操作', 360],
+  ]
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAccountsPending.__resetForTests()
+    tdGatewayPending.__resetForTests()
+    loginAsAdmin()
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    useTdAccountsStore().dispose()
+    localStorage.clear()
+  })
+
+  function pageWidths(): Record<string, number> {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return {}
+    const parsed = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return parsed[PAGE_ID]?.widths ?? {}
+  }
+
+  function headerWidths(wrapper: VueWrapper): string[] {
+    return wrapper.findAll('.td-card__table thead th')
+      .map(th => (th.element as HTMLElement).style.width)
+  }
+
+  function cellWidths(wrapper: VueWrapper, accountId = 'account_001'): string[] {
+    return wrapper.find(`[data-test="td-account-row-${accountId}"]`).findAll('td')
+      .map(td => (td.element as HTMLElement).style.width)
+  }
+
+  it('默认自适应宽度 + 手柄语义与同源宽度（8px/13px 估算公式手算字面量）', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const { wrapper } = mountCard(store)
+
+    // account(text, minWidth 200)：表头「账户名称」=52 / 值 account_001=11×8=88 → 200+20=220
+    // enabled(text 150)：表头 26 / 值「已启用」=39 → 150+20=170
+    // status(text, minWidth 160)：值「—」=13 → 160+20=180
+    // day(date 104, minWidth 88)：表头 39 / 值 13 → 104+20=124
+    // time(time 88, minWidth 72)：表头「登录时间」=52 / 值 13 → 88+20=108；actions 固定 360
+    const expected = COLUMNS.map(([, , width]) => `${width}px`)
+    expect(headerWidths(wrapper)).toEqual(expected)
+    expect(cellWidths(wrapper)).toEqual(expected)
+
+    for (const [key, label, width] of COLUMNS.slice(0, 5)) {
+      const handle = wrapper.find(`[data-test="td-account-resize-${key}"]`)
+      expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
+      expect(handle.attributes('role')).toBe('separator')
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-valuenow')).toBe(String(width))
+    }
+    // 固定宽操作列无手柄
+    expect(wrapper.findAll('.td-card__table thead th')[5]!.find('[role="separator"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-account-resize-actions"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('超 640 封顶 + title 全文；未截断格无 title；TableTextCell 内层 max-width = 列宽 - 20', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const longMessage = 'x'.repeat(90)
+    store.applyTdStatus('account_001', {
+      account_id: 'account_001',
+      state: 'Idle',
+      date: '',
+      login_time: '',
+      progress_desc: '',
+      progress_min: 0,
+      progress_max: 1,
+      progress_current: 0,
+      settlement_unconfirmed: false,
+      last_error: { code: 'auth_timeout', message: longMessage, error_id: 0, timestamp: 0 },
+      ext: {},
+    })
+    const { wrapper } = mountCard(store)
+
+    // status 列：'上次失败：'（5 非 ASCII = 65）+ 90×8 = 785 > 616 → 640；title = 各行以空格连接
+    expect(headerWidths(wrapper)[2]).toBe('640px')
+    const row = wrapper.find('[data-test="td-account-row-account_001"]')
+    const statusTd = row.findAll('td')[2]!
+    expect((statusTd.element as HTMLElement).style.width).toBe('640px')
+    expect(statusTd.attributes('title')).toBe(`未启动 上次失败：${longMessage}`)
+    expect((statusTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    // enabled 短文本不截断 → td 不挂 title
+    expect(row.findAll('td')[1]!.attributes('title')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('键盘 ArrowRight / ArrowLeft 覆盖 ±16px、夹 64–1200 并落盘到 interface-accounts 页条；重挂载仍生效', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const { wrapper } = mountCard(store)
+    const handle = () => wrapper.find('[data-test="td-account-resize-day"]')
+    expect(pageWidths()).toEqual({})
+
+    await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(wrapper)[3]).toBe('140px')
+    expect(cellWidths(wrapper)[3]).toBe('140px')
+    expect(handle().attributes('aria-valuenow')).toBe('140')
+    expect(pageWidths()).toEqual({ day: 140 })
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    expect(stored[PAGE_ID]).toMatchObject({
+      version: 1,
+      order: COLUMNS.map(([key]) => key),
+    })
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(wrapper)[3]).toBe('124px')
+    for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(wrapper)[3]).toBe('64px')
+    for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(wrapper)[3]).toBe('1200px')
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(pageWidths()).toEqual({ day: 1184 })
+    wrapper.unmount()
+    const { wrapper: remounted } = mountCard(store)
+    expect(headerWidths(remounted)[3]).toBe('1184px')
+    expect(remounted.find('[data-test="td-account-resize-day"]').attributes('aria-valuenow'))
+      .toBe('1184')
+    remounted.unmount()
+  })
+
+  it('双击手柄清除该列覆盖：回到自适应、页条 widths 清空该 key', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const { wrapper } = mountCard(store)
+    await wrapper.find('[data-test="td-account-resize-account"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(wrapper)[0]).toBe('236px')
+    expect(pageWidths()).toEqual({ account: 236 })
+
+    await wrapper.find('[data-test="td-account-resize-account"]').trigger('dblclick')
+    expect(headerWidths(wrapper)[0]).toBe('220px')
+    expect(pageWidths()).toEqual({})
+    expect(wrapper.find('[data-test="td-account-resize-account"]').attributes('aria-valuenow'))
+      .toBe('220')
+    wrapper.unmount()
+  })
+
+  it('固定宽操作列 360（无手柄）+ 控件列最小宽不被压扁（状态 180、账户 220）', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    const { wrapper } = mountCard(store)
+    const ths = wrapper.findAll('.td-card__table thead th')
+    const tds = wrapper.find('[data-test="td-account-row-account_001"]').findAll('td')
+    expect((ths[5]!.element as HTMLElement).style.width).toBe('360px')
+    expect((tds[5]!.element as HTMLElement).style.width).toBe('360px')
+    expect(ths[5]!.find('[role="separator"]').exists()).toBe(false)
+    expect((ths[2]!.element as HTMLElement).style.width).toBe('180px')
+    expect(Number.parseFloat((tds[2]!.element as HTMLElement).style.width)).toBeGreaterThanOrEqual(180)
+    expect(Number.parseFloat((tds[0]!.element as HTMLElement).style.width)).toBeGreaterThanOrEqual(220)
     wrapper.unmount()
   })
 })

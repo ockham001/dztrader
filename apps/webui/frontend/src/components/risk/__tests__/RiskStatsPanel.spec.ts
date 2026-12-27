@@ -43,6 +43,7 @@ function mountPanel() {
 describe('RiskStatsPanel · 报撤单统计与重复报单（S4/S5）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    localStorage.clear()
     vi.resetAllMocks()
   })
 
@@ -156,5 +157,117 @@ describe('RiskStatsPanel · 报撤单统计与重复报单（S4/S5）', () => {
 
     expect(wrapper.find('[data-test="risk-stats-no-account"]').text()).toContain('无在线交易账户')
     expect(wrapper.find('[data-test="risk-order-count"]').exists()).toBe(false)
+  })
+})
+
+// #1179：报撤单统计账户表接入共享列宽引擎（S2 接缝：DOM / inline style / aria / title / localStorage）。
+// 本地键无用户后缀（本 spec 未登录，auth.user 为 null → 回退无后缀键）。
+describe('RiskStatsPanel · 列宽接入共享列宽引擎（#1179）', () => {
+  const STATE_KEY = 'dztrader:table-column-state:v1'
+  const PAGE = 'risk:stats-accounts'
+  const LONG_ACCOUNT = 'x'.repeat(90)
+
+  function headWidths(wrapper: ReturnType<typeof mountPanel>): string[] {
+    return wrapper.findAll('thead th').map(th => (th.element as HTMLElement).style.width)
+  }
+
+  function rowWidths(wrapper: ReturnType<typeof mountPanel>): string[] {
+    return wrapper.find('[data-test="risk-account-row-acc_a"]')
+      .findAll('td')
+      .map(td => (td.element as HTMLElement).style.width)
+  }
+
+  function storedWidths(): Record<string, number> | undefined {
+    const raw = localStorage.getItem(STATE_KEY)
+    if (raw === null) return undefined
+    const map = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return map[PAGE]?.widths
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    vi.resetAllMocks()
+  })
+
+  it('默认自适应宽度：账户 170（text 基线 150 + 20）、五个数字列 116（integer 96 + 20）；表头与数据格同源', () => {
+    seedAvailable()
+    const wrapper = mountPanel()
+    expect(headWidths(wrapper)).toEqual(['170px', '116px', '116px', '116px', '116px', '116px'])
+    expect(rowWidths(wrapper)).toEqual(['170px', '116px', '116px', '116px', '116px', '116px'])
+    // 六列全部可调：共享手柄 aria-valuenow 与列宽同源
+    expect(wrapper.find('[data-test="risk-stats-resize-account"]').attributes('aria-valuenow')).toBe('170')
+    expect(wrapper.find('[data-test="risk-stats-resize-order"]').attributes('aria-valuenow')).toBe('116')
+    expect(wrapper.findAll('thead th [role="separator"]')).toHaveLength(6)
+    // 既有 class / data-test 保留
+    expect(wrapper.findAll('thead th.risk-stats__col-num')).toHaveLength(5)
+    expect(wrapper.find('[data-test="risk-account-row-acc_a"] .risk-stats__num-cell').exists()).toBe(true)
+  })
+
+  it('超 640 封顶 + title：长账户名 640px、该格 title 全文、内层 max-width 620px；短数字格无 title', () => {
+    const store = riskStore()
+    const values = counters()
+    store.available = true
+    store.degradedReason = null
+    store.tradingDay = '20261204'
+    store.onlineAccounts = [LONG_ACCOUNT]
+    store.accounts = [{ account_id: LONG_ACCOUNT, ...values }]
+    store.totals = values
+    const wrapper = mountPanel()
+
+    expect(headWidths(wrapper)).toEqual(['640px', '116px', '116px', '116px', '116px', '116px'])
+    const row = wrapper.find(`[data-test="risk-account-row-${LONG_ACCOUNT}"]`)
+    const accountTd = row.findAll('td')[0]
+    expect(accountTd.attributes('title')).toBe(LONG_ACCOUNT)
+    expect((accountTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    // 短数字格不截断 → 不挂 title
+    expect(row.findAll('td')[1].attributes('title')).toBeUndefined()
+  })
+
+  it('键盘 ArrowRight/ArrowLeft：±16px、aria-valuenow 与 td 同步、落盘当前页条、夹 64–1200、重挂载仍生效', async () => {
+    seedAvailable()
+    const wrapper = mountPanel()
+    const handle = wrapper.find('[data-test="risk-stats-resize-order"]')
+
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    expect(handle.attributes('aria-valuenow')).toBe('132')
+    expect(headWidths(wrapper)[1]).toBe('132px')
+    expect(rowWidths(wrapper)[1]).toBe('132px')
+    expect(storedWidths()).toEqual({ order: 132 })
+
+    await handle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(handle.attributes('aria-valuenow')).toBe('116')
+    expect(rowWidths(wrapper)[1]).toBe('116px')
+    expect(storedWidths()).toEqual({ order: 116 })
+
+    // 连续触发夹 64–1200
+    for (let i = 0; i < 10; i += 1) await handle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(handle.attributes('aria-valuenow')).toBe('64')
+    expect(storedWidths()).toEqual({ order: 64 })
+    for (let i = 0; i < 80; i += 1) await handle.trigger('keydown', { key: 'ArrowRight' })
+    expect(handle.attributes('aria-valuenow')).toBe('1200')
+    expect(storedWidths()).toEqual({ order: 1200 })
+
+    // 重挂载后覆盖仍生效
+    wrapper.unmount()
+    const w2 = mountPanel()
+    expect(headWidths(w2)[1]).toBe('1200px')
+    expect(rowWidths(w2)[1]).toBe('1200px')
+    expect(w2.find('[data-test="risk-stats-resize-order"]').attributes('aria-valuenow')).toBe('1200')
+  })
+
+  it('双击手柄重置：宽度回自适应 116px、页条 widths 清空该 key', async () => {
+    seedAvailable()
+    const wrapper = mountPanel()
+    const handle = wrapper.find('[data-test="risk-stats-resize-order"]')
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    expect(headWidths(wrapper)[1]).toBe('132px')
+    expect(storedWidths()).toEqual({ order: 132 })
+
+    await handle.trigger('dblclick')
+    expect(headWidths(wrapper)[1]).toBe('116px')
+    expect(rowWidths(wrapper)[1]).toBe('116px')
+    expect(handle.attributes('aria-valuenow')).toBe('116')
+    expect(storedWidths()).toEqual({})
   })
 })

@@ -14,8 +14,17 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { tdApi } from '@/api/td'
 import { ApiError, ApiTimeoutError } from '@/api/client'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+} from '@/composables/columnWidthEngine'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import { formatTdMoney } from '@/composables/tdFundView'
 import { TD_UNAVAILABLE_TEXT, formatTdTime } from '@/composables/tdOrderView'
 import { formatTdDate } from '@/composables/tdPositionView'
@@ -52,6 +61,55 @@ const degradedText = computed<string>(() => tdTransferSerialDegradedText(degrade
 const tradingDayText = computed<string>(() => (
   tradingDay.value !== null ? formatTdDate(tradingDay.value) : TD_UNAVAILABLE_TEXT
 ))
+
+// ===== 原生表格列宽（#1179 / ADR 0095）=====
+// 本表字号 11px（--body-xs-font-size，表头 / 单元格同），不是 .ds-table 默认 13/15：
+// 按共享引擎的默认字体测宽会高估，这里传本表实际字体与 20px 水平内边距（10px×2）。
+const TRANSFER_SERIAL_HEADER_FONT = '500 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+const TRANSFER_SERIAL_CELL_FONT = '400 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+
+const TIME_COLUMN: NativeTableColumn = { key: 'time', label: '时间', kind: 'time' }
+const DIRECTION_COLUMN: NativeTableColumn = { key: 'direction', label: '方向', kind: 'text' }
+const AMOUNT_COLUMN: NativeTableColumn = { key: 'amount', label: '金额', kind: 'real' }
+const STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+const BANK_ACCOUNT_COLUMN: NativeTableColumn = { key: 'bank_account', label: '银行账号', kind: 'code' }
+const PLATE_SERIAL_COLUMN: NativeTableColumn = { key: 'plate_serial', label: '平台流水号', kind: 'code' }
+const BANK_SERIAL_COLUMN: NativeTableColumn = { key: 'bank_serial', label: '银行流水号', kind: 'code' }
+const FUTURE_SERIAL_COLUMN: NativeTableColumn = { key: 'future_serial', label: '期货流水号', kind: 'code' }
+const ERROR_MSG_COLUMN: NativeTableColumn = { key: 'error_msg', label: '错误信息', kind: 'text' }
+const TRANSFER_SERIAL_COLUMNS: readonly NativeTableColumn[] = [
+  TIME_COLUMN, DIRECTION_COLUMN, AMOUNT_COLUMN, STATUS_COLUMN, BANK_ACCOUNT_COLUMN,
+  PLATE_SERIAL_COLUMN, BANK_SERIAL_COLUMN, FUTURE_SERIAL_COLUMN, ERROR_MSG_COLUMN,
+]
+
+function transferSerialCellText(
+  row: TdTransferSerialRow,
+  column: NativeTableColumn,
+): string {
+  switch (column.key) {
+    case 'time': return formatTdTime(row.time)
+    case 'direction': return tdTransferDirectionText(row.direction)
+    case 'amount': return formatTdMoney(row.amount)
+    case 'status': return tdTransferStatusText(row.status)
+    case 'bank_account':
+    case 'plate_serial':
+    case 'bank_serial':
+    case 'future_serial':
+    case 'error_msg':
+      return tdTransferSerialExtText(row, column.key)
+    default: return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, TdTransferSerialRow>({
+  pageId: 'trading-accounts:transfer-serials',
+  columns: TRANSFER_SERIAL_COLUMNS,
+  loadedRows: () => rows.value,
+  cellText: transferSerialCellText,
+  headerFont: TRANSFER_SERIAL_HEADER_FONT,
+  cellFont: TRANSFER_SERIAL_CELL_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 /** 失败文案：服务端返回的人类可读错误优先，否则给通用中文错误（不回显底层英文堆栈） */
 function loadErrorText(e: unknown): string {
@@ -191,15 +249,28 @@ onBeforeUnmount(() => {
       <table class="td-transfer-serials__table" aria-label="当日转账流水">
         <thead>
           <tr>
-            <th scope="col">时间</th>
-            <th scope="col">方向</th>
-            <th scope="col">金额</th>
-            <th scope="col">状态</th>
-            <th scope="col">银行账号</th>
-            <th scope="col">平台流水号</th>
-            <th scope="col">银行流水号</th>
-            <th scope="col">期货流水号</th>
-            <th scope="col">错误信息</th>
+            <th
+              v-for="column in TRANSFER_SERIAL_COLUMNS"
+              :key="column.key"
+              scope="col"
+              :style="columnWidths.columnWidthStyle(column)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(column)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ column.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(column)"
+                :label="column.label"
+                :width="columnWidths.columnWidthOf(column)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                :test-id="`td-transfer-serial-resize-${column.key}`"
+                @start="columnWidths.startResize($event, column)"
+                @nudge="columnWidths.nudgeWidth($event, column)"
+                @reset="columnWidths.resetColumnWidth(column)"
+              />
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -208,15 +279,97 @@ onBeforeUnmount(() => {
             :key="tdTransferSerialRowKey(row)"
             data-test="td-transfer-serial-row"
           >
-            <td data-test="td-transfer-serial-time">{{ formatTdTime(row.time) }}</td>
-            <td data-test="td-transfer-serial-direction">{{ tdTransferDirectionText(row.direction) }}</td>
-            <td class="td-transfer-serials__num" data-test="td-transfer-serial-amount">{{ formatTdMoney(row.amount) }}</td>
-            <td data-test="td-transfer-serial-status">{{ tdTransferStatusText(row.status) }}</td>
-            <td data-test="td-transfer-serial-bank-account">{{ tdTransferSerialExtText(row, 'bank_account') }}</td>
-            <td data-test="td-transfer-serial-plate-serial">{{ tdTransferSerialExtText(row, 'plate_serial') }}</td>
-            <td data-test="td-transfer-serial-bank-serial">{{ tdTransferSerialExtText(row, 'bank_serial') }}</td>
-            <td data-test="td-transfer-serial-future-serial">{{ tdTransferSerialExtText(row, 'future_serial') }}</td>
-            <td data-test="td-transfer-serial-error-msg">{{ tdTransferSerialExtText(row, 'error_msg') }}</td>
+            <td
+              data-test="td-transfer-serial-time"
+              :style="columnWidths.columnWidthStyle(TIME_COLUMN)"
+              :title="columnWidths.cellTitle(formatTdTime(row.time), TIME_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(TIME_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ formatTdTime(row.time) }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-direction"
+              :style="columnWidths.columnWidthStyle(DIRECTION_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferDirectionText(row.direction), DIRECTION_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(DIRECTION_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferDirectionText(row.direction) }}</TableTextCell>
+            </td>
+            <td
+              class="td-transfer-serials__num"
+              data-test="td-transfer-serial-amount"
+              :style="columnWidths.columnWidthStyle(AMOUNT_COLUMN)"
+              :title="columnWidths.cellTitle(formatTdMoney(row.amount), AMOUNT_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(AMOUNT_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ formatTdMoney(row.amount) }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-status"
+              :style="columnWidths.columnWidthStyle(STATUS_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferStatusText(row.status), STATUS_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferStatusText(row.status) }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-bank-account"
+              :style="columnWidths.columnWidthStyle(BANK_ACCOUNT_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferSerialExtText(row, 'bank_account'), BANK_ACCOUNT_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(BANK_ACCOUNT_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferSerialExtText(row, 'bank_account') }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-plate-serial"
+              :style="columnWidths.columnWidthStyle(PLATE_SERIAL_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferSerialExtText(row, 'plate_serial'), PLATE_SERIAL_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(PLATE_SERIAL_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferSerialExtText(row, 'plate_serial') }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-bank-serial"
+              :style="columnWidths.columnWidthStyle(BANK_SERIAL_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferSerialExtText(row, 'bank_serial'), BANK_SERIAL_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(BANK_SERIAL_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferSerialExtText(row, 'bank_serial') }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-future-serial"
+              :style="columnWidths.columnWidthStyle(FUTURE_SERIAL_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferSerialExtText(row, 'future_serial'), FUTURE_SERIAL_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(FUTURE_SERIAL_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferSerialExtText(row, 'future_serial') }}</TableTextCell>
+            </td>
+            <td
+              data-test="td-transfer-serial-error-msg"
+              :style="columnWidths.columnWidthStyle(ERROR_MSG_COLUMN)"
+              :title="columnWidths.cellTitle(tdTransferSerialExtText(row, 'error_msg'), ERROR_MSG_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(ERROR_MSG_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdTransferSerialExtText(row, 'error_msg') }}</TableTextCell>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -302,8 +455,10 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-8);
 }
 
+/* #1179：按列宽内容收缩（列宽由共享引擎按 11px 字体自适应 / 覆盖），并给表头手柄提供锚点 */
 .td-transfer-serials__table {
-  width: 100%;
+  width: max-content;
+  min-width: 0;
   border-collapse: collapse;
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
@@ -319,6 +474,7 @@ onBeforeUnmount(() => {
 }
 
 .td-transfer-serials__table th {
+  position: relative;
   color: var(--text-tertiary);
   font-weight: var(--font-weight-medium);
   background: var(--bg-base-secondary);

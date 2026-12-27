@@ -2,11 +2,21 @@
 import { ref, computed } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
 import { isStateIdle } from '@/composables/useProcessState'
 import { useFieldId } from '@/composables/useFieldId'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import type { MarketSourceView } from '@/stores/marketSources'
-import type { BrokerEntry } from '@/types/api'
+import type { BrokerEntry, BrokerFrontend } from '@/types/api'
 
 // FrontendTable — 单个经纪商的前置地址表格 + 添加/删除前置 Modal
 // 直接调 store (与现状 CtpCard 一致), props 传 source + broker
@@ -20,6 +30,36 @@ const fieldId = useFieldId()
 
 const store = useMarketSourcesStore()
 const src = computed(() => props.source)
+
+// ===== #1179 列宽（共享引擎本地模式：只接列宽，列顺序由声明决定） =====
+const enabledColumn: NativeTableColumn = { key: 'enabled', label: '启用', kind: 'text', fixedWidth: 60 }
+const addressColumn: NativeTableColumn = { key: 'address', label: '地址', kind: 'code', minWidth: 260 }
+const labelColumn: NativeTableColumn = { key: 'label', label: '标签', kind: 'code' }
+const actionsColumn: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 90 }
+const columns: readonly NativeTableColumn[] = [enabledColumn, addressColumn, labelColumn, actionsColumn]
+
+const loadedRows = computed<BrokerFrontend[]>(() => props.broker.frontends)
+
+/** 行 → 该列展示文本（与模板逐字一致；控件 / 固定宽列不参与文本测宽） */
+function frontendCellText(fe: BrokerFrontend, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'address':
+      return fe.address
+    case 'label':
+      return fe.label || '—'
+    default:
+      return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, BrokerFrontend>({
+  pageId: 'market-sources:frontends',
+  columns,
+  loadedRows,
+  cellText: frontendCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 // ===== Add frontend modal (F-C10: address + label) =====
 const frontendModalOpen = ref(false)
@@ -126,19 +166,49 @@ function onFrontendAddressBlur(
       </button>
     </div>
     <div class="ds-table-card front-table-wrap">
-      <table class="ds-table">
+      <table class="ds-table front-table">
         <thead>
           <tr>
-            <th class="front-table__col-enable">启用</th>
-            <th>地址</th>
-            <th class="front-table__col-label">标签</th>
-            <th class="front-table__col-actions">操作</th>
+            <th class="front-table__col-enable" :style="columnWidths.columnWidthStyle(enabledColumn)">启用</th>
+            <th :style="columnWidths.columnWidthStyle(addressColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(addressColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ addressColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="addressColumn.label"
+                :width="columnWidths.columnWidthOf(addressColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="front-table-resize-address"
+                @start="columnWidths.startResize($event, addressColumn)"
+                @nudge="columnWidths.nudgeWidth($event, addressColumn)"
+                @reset="columnWidths.resetColumnWidth(addressColumn)"
+              />
+            </th>
+            <th class="front-table__col-label" :style="columnWidths.columnWidthStyle(labelColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(labelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ labelColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="labelColumn.label"
+                :width="columnWidths.columnWidthOf(labelColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="front-table-resize-label"
+                @start="columnWidths.startResize($event, labelColumn)"
+                @nudge="columnWidths.nudgeWidth($event, labelColumn)"
+                @reset="columnWidths.resetColumnWidth(labelColumn)"
+              />
+            </th>
+            <th class="front-table__col-actions" :style="columnWidths.columnWidthStyle(actionsColumn)">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="fe in broker.frontends" :key="fe.address">
             <!-- enabled 为 checkbox 语义, 多个前置可同时启用, CTP 自动故障切换 -->
-            <td>
+            <td :style="columnWidths.columnWidthStyle(enabledColumn)">
               <label class="ds-check front-table__check" :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''">
                 <input
                   type="checkbox"
@@ -151,7 +221,7 @@ function onFrontendAddressBlur(
               </label>
             </td>
             <!-- F-C2: 地址可编辑, 失焦且值改变才下发 -->
-            <td>
+            <td :style="columnWidths.columnWidthStyle(addressColumn)">
               <input
                 class="fe-address-input"
                 type="text"
@@ -162,8 +232,16 @@ function onFrontendAddressBlur(
                 @blur="onFrontendAddressBlur(src.id, broker.name, fe.address, $event)"
               >
             </td>
-            <td><code class="mono front-table__label">{{ fe.label || '—' }}</code></td>
-            <td class="front-table__cell--right">
+            <td
+              :style="columnWidths.columnWidthStyle(labelColumn)"
+              :title="columnWidths.cellTitle(fe.label || '—', labelColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(labelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              ><code class="mono front-table__label">{{ fe.label || '—' }}</code></TableTextCell>
+            </td>
+            <td class="front-table__cell--right" :style="columnWidths.columnWidthStyle(actionsColumn)">
               <button
                 class="ds-btn ds-btn--tertiary ds-btn--sm ds-btn--icon ds-btn--danger-icon"
                 type="button"
@@ -246,16 +324,20 @@ function onFrontendAddressBlur(
   color: var(--text-tertiary);
 }
 
-/* Frontend table wrapper */
-.front-table-wrap .ds-table {
-  min-width: 560px;
+/* #1179 原生表格列宽：压过 .ds-table 的 width:100%; min-width:720px（否则宽容器拉伸列、
+   突破 640 上限）；表头 position: relative 是共享拖拽手柄的锚点。 */
+.front-table {
+  width: max-content;
+  min-width: 0;
+}
+
+.front-table th {
+  position: relative;
 }
 
 /* ── #346：模板静态内联样式归位（只搬运不改值）── */
-/* 列宽（原内联 :style width / text-align） */
-.front-table__col-enable { width: 60px; }
-.front-table__col-label { width: 120px; }
-.front-table__col-actions { width: 90px; text-align: right; }
+/* 列宽已迁入列元数据（#1179；宽度唯一来源）；这里只保留非宽度的对齐样式 */
+.front-table__col-actions { text-align: right; }
 /* 紧凑 checkbox：压掉 .ds-check 的默认 min-height（原内联 :style minHeight: 'auto'） */
 .front-table__check { min-height: auto; }
 /* 标签单元格等宽字体小字号（原内联 :style fontSize） */

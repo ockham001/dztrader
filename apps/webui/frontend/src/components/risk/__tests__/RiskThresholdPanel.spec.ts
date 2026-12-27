@@ -82,6 +82,7 @@ function mountPanel() {
 describe('RiskThresholdPanel · 阈值设置（S6 设置截图对象）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    localStorage.clear()
     tdAccountsPending.__resetForTests()
     vi.resetAllMocks()
     vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
@@ -166,6 +167,7 @@ describe('RiskThresholdPanel · 阈值设置（S6 设置截图对象）', () => 
 describe('RiskThresholdPanel · 越限预警（S6 警示截图对象）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    localStorage.clear()
     tdAccountsPending.__resetForTests()
     vi.resetAllMocks()
     loginAsAdmin()
@@ -259,5 +261,176 @@ describe('RiskThresholdPanel · 越限预警（S6 警示截图对象）', () => 
     const wrapper = mountPanel()
 
     expect(wrapper.find('[data-test="risk-current-order"]').text()).toBe('—')
+  })
+})
+
+// #1179：阈值设置 / 越限预警两张表接入共享列宽引擎（S2 接缝：DOM / inline style / aria / title /
+// localStorage）。本 spec 以 admin（user.id = 1）登录 → 本地键带 `:1` 用户后缀；
+// 两张表 pageId 分别是 risk:threshold-inputs / risk:threshold-alerts，互不串台。
+describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () => {
+  const STATE_KEY = 'dztrader:table-column-state:v1:1'
+  const INPUT_PAGE = 'risk:threshold-inputs'
+  const ALERT_PAGE = 'risk:threshold-alerts'
+
+  function headWidths(wrapper: ReturnType<typeof mountPanel>, tableTestId: string): string[] {
+    return wrapper.find(`[data-test="${tableTestId}"]`)
+      .findAll('thead th')
+      .map(th => (th.element as HTMLElement).style.width)
+  }
+
+  function rowWidths(wrapper: ReturnType<typeof mountPanel>, rowTestId: string): string[] {
+    return wrapper.find(`[data-test="${rowTestId}"]`)
+      .findAll('td')
+      .map(td => (td.element as HTMLElement).style.width)
+  }
+
+  function storedPage(page: string): { widths?: Record<string, number> } | undefined {
+    const raw = localStorage.getItem(STATE_KEY)
+    if (raw === null) return undefined
+    const map = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return map[page]
+  }
+
+  function storedWidths(page: string): Record<string, number> | undefined {
+    return storedPage(page)?.widths
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    tdAccountsPending.__resetForTests()
+    vi.resetAllMocks()
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    loginAsAdmin()
+    seedAccount()
+    seedRiskStats()
+  })
+
+  it('默认自适应宽度：阈值设置 [170, 200, 116]、越限预警 [170, 116, 170, 170]；表头与数据格同源', () => {
+    const wrapper = mountPanel()
+    // 阈值设置：指标 text 150+20；阈值列 integer 但 minWidth 180 → 200；生效值 integer 96+20
+    expect(headWidths(wrapper, 'risk-threshold-inputs')).toEqual(['170px', '200px', '116px'])
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')).toEqual(['170px', '200px', '116px'])
+    // 越限预警：指标 text 170；当前值 integer 116；阈值 text 170；状态 text 170
+    expect(headWidths(wrapper, 'risk-alert-table')).toEqual(['170px', '116px', '170px', '170px'])
+    expect(rowWidths(wrapper, 'risk-alert-row-order')).toEqual(['170px', '116px', '170px', '170px'])
+    // 共享手柄 aria-valuenow 与列宽同源
+    expect(wrapper.find('[data-test="risk-threshold-input-resize-threshold"]').attributes('aria-valuenow')).toBe('200')
+    expect(wrapper.find('[data-test="risk-alert-resize-current"]').attributes('aria-valuenow')).toBe('116')
+    // 每列一个手柄；既有 class 保留
+    expect(wrapper.findAll('[data-test="risk-threshold-inputs"] thead th [role="separator"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-test="risk-alert-table"] thead th [role="separator"]')).toHaveLength(4)
+    expect(wrapper.findAll('[data-test="risk-alert-table"] thead th.risk-threshold__col-num')).toHaveLength(2)
+  })
+
+  it('控件列（阈值输入 minWidth 180 → 200）不包 TableTextCell、不被压扁；文本列用文本容器', () => {
+    const wrapper = mountPanel()
+    const tds = wrapper.find('[data-test="risk-threshold-row-order"]').findAll('td')
+    expect(tds[0].find('.ds-table__cell-text').exists()).toBe(true)
+    // 阈值列是输入控件：保持原样、不夹文本容器
+    expect(tds[1].find('.ds-table__cell-text').exists()).toBe(false)
+    expect(tds[1].find('[data-test="risk-threshold-input-order"]').exists()).toBe(true)
+    expect(Number.parseFloat((tds[1].element as HTMLElement).style.width)).toBeGreaterThanOrEqual(200)
+    expect(tds[2].find('.ds-table__cell-text').exists()).toBe(true)
+    // 预警表：状态格（ds-tag / note）包进文本容器，data-test 与文案保留
+    const alertStateTd = wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3]
+    expect(alertStateTd.find('.ds-table__cell-text').exists()).toBe(true)
+    expect(alertStateTd.find('[data-test="risk-reached-order"]').exists()).toBe(true)
+  })
+
+  it('超 640 封顶 + title（阈值设置表）：长生效值 640px、该格 title 全文、内层 max-width 620px；短格无 title', () => {
+    const longValue = 'x'.repeat(90)
+    seedAccount({
+      order_count: longValue as unknown as number,
+      order_cancel_count: 20,
+      duplicate_count: 5,
+    })
+    const wrapper = mountPanel()
+    expect(headWidths(wrapper, 'risk-threshold-inputs')).toEqual(['170px', '200px', '640px'])
+    const longTd = wrapper.find('[data-test="risk-threshold-applied-order"]')
+    expect(longTd.attributes('title')).toBe(longValue)
+    expect((longTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    // 短生效值不截断 → 不挂 title
+    expect(wrapper.find('[data-test="risk-threshold-applied-order_cancel"]').attributes('title')).toBeUndefined()
+  })
+
+  it('超 640 封顶 + title（越限预警表）：长当前值 640px、该格 title 全文、内层 max-width 620px；短格无 title', () => {
+    const longValue = 'x'.repeat(90)
+    seedRiskStats({ order_count: longValue as unknown as number })
+    const wrapper = mountPanel()
+    expect(headWidths(wrapper, 'risk-alert-table')).toEqual(['170px', '640px', '170px', '170px'])
+    const longTd = wrapper.find('[data-test="risk-current-order"]')
+    expect(longTd.attributes('title')).toBe(longValue)
+    expect((longTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    // 短阈值 / 短状态格不截断 → 不挂 title
+    expect(wrapper.find('[data-test="risk-threshold-value-order"]').attributes('title')).toBeUndefined()
+    expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title')).toBeUndefined()
+  })
+
+  it('键盘改宽落盘各自页条；两张表 pageId 互不串台；夹 64–1200；重挂载仍生效', async () => {
+    const wrapper = mountPanel()
+    const inputHandle = wrapper.find('[data-test="risk-threshold-input-resize-metric"]')
+    const alertHandle = wrapper.find('[data-test="risk-alert-resize-state"]')
+
+    // 阈值设置表：170 → 186
+    await inputHandle.trigger('keydown', { key: 'ArrowRight' })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('186')
+    expect(headWidths(wrapper, 'risk-threshold-inputs')[0]).toBe('186px')
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')[0]).toBe('186px')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+    // 另一张表未受影响、也还没写自己的页条
+    expect(headWidths(wrapper, 'risk-alert-table')[0]).toBe('170px')
+    expect(storedPage(ALERT_PAGE)).toBeUndefined()
+
+    // 越限预警表：状态列 170 → 186，写自己的页条
+    await alertHandle.trigger('keydown', { key: 'ArrowRight' })
+    expect(alertHandle.attributes('aria-valuenow')).toBe('186')
+    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('186px')
+    expect(rowWidths(wrapper, 'risk-alert-row-order')[3]).toBe('186px')
+    expect(storedWidths(ALERT_PAGE)).toEqual({ state: 186 })
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+
+    // ArrowLeft 收窄再 ArrowRight 加回（覆盖值 186 与自适应 170 不同，便于验证重挂载）
+    await inputHandle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('170')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 170 })
+    await inputHandle.trigger('keydown', { key: 'ArrowRight' })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('186')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+
+    // 连续触发夹 64–1200（越限预警状态列）
+    for (let i = 0; i < 10; i += 1) await alertHandle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(alertHandle.attributes('aria-valuenow')).toBe('64')
+    expect(storedWidths(ALERT_PAGE)).toEqual({ state: 64 })
+    for (let i = 0; i < 80; i += 1) await alertHandle.trigger('keydown', { key: 'ArrowRight' })
+    expect(alertHandle.attributes('aria-valuenow')).toBe('1200')
+    expect(storedWidths(ALERT_PAGE)).toEqual({ state: 1200 })
+
+    // 重挂载后两张表的覆盖都仍生效
+    wrapper.unmount()
+    const w2 = mountPanel()
+    expect(headWidths(w2, 'risk-threshold-inputs')[0]).toBe('186px')
+    expect(rowWidths(w2, 'risk-threshold-row-order')[0]).toBe('186px')
+    expect(headWidths(w2, 'risk-alert-table')[3]).toBe('1200px')
+    expect(rowWidths(w2, 'risk-alert-row-order')[3]).toBe('1200px')
+  })
+
+  it('双击手柄重置：只清当前表当前列，另一张表的页条覆盖保持不动', async () => {
+    const wrapper = mountPanel()
+    const inputHandle = wrapper.find('[data-test="risk-threshold-input-resize-applied"]')
+    const alertHandle = wrapper.find('[data-test="risk-alert-resize-current"]')
+    await inputHandle.trigger('keydown', { key: 'ArrowRight' }) // 116 → 132
+    await alertHandle.trigger('keydown', { key: 'ArrowRight' }) // 116 → 132
+    expect(storedWidths(INPUT_PAGE)).toEqual({ applied: 132 })
+    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 132 })
+
+    await inputHandle.trigger('dblclick')
+    expect(headWidths(wrapper, 'risk-threshold-inputs')[2]).toBe('116px')
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')[2]).toBe('116px')
+    expect(inputHandle.attributes('aria-valuenow')).toBe('116')
+    expect(storedWidths(INPUT_PAGE)).toEqual({})
+    // 另一张表不受影响
+    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 132 })
+    expect(headWidths(wrapper, 'risk-alert-table')[1]).toBe('132px')
   })
 })

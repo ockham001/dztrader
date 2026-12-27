@@ -42,4 +42,17 @@ describe('TableTextCell 共享单元格文本容器', () => {
     await wrapper.setProps({ width: 64 })
     expect(el.style.maxWidth).toBe('40px')
   })
+
+  it('horizontalPadding 可调（原生 .ds-table 水平内边距 20px：max-width = 列宽 - 20）', async () => {
+    const wrapper = mount(TableTextCell, {
+      props: { width: 200, horizontalPadding: 20 },
+      slots: { default: '文本' },
+    })
+    const el = wrapper.get('.ds-table__cell-text').element as HTMLElement
+    expect(el.style.maxWidth).toBe('180px')
+    await wrapper.setProps({ width: 64 })
+    expect(el.style.maxWidth).toBe('44px')
+    await wrapper.setProps({ horizontalPadding: 24, width: 200 })
+    expect(el.style.maxWidth).toBe('176px')
+  })
 })

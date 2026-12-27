@@ -1916,3 +1916,151 @@ describe('StrategyView · 策略表单标准化（#1073，契约 rest §2.14 / D
     w.unmount()
   })
 })
+
+describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', () => {
+  const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
+  const PAGE_ID = 'strategy:list'
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  function pageWidths(): Record<string, number> {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return {}
+    const parsed = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return parsed[PAGE_ID]?.widths ?? {}
+  }
+
+  function headerStyles(w: VueWrapper): string[] {
+    return w.findAll('[data-test="strategy-table"] thead th')
+      .map(th => (th.element as HTMLElement).style.width)
+  }
+
+  function cellStyles(w: VueWrapper, name: string): string[] {
+    return row(w, name).findAll('td').map(td => (td.element as HTMLElement).style.width)
+  }
+
+  it('默认自适应宽度 + 手柄语义与宽度同源（期望按 8px/13px 估算公式手算字面量）', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+
+    // name(code 110)：行最宽 custom_alpha/stg_disabled = 12×8=96 < 110 → 110+20=130
+    // kind(text 150)：Python SDK 未就绪 = 6×8+8+3×8+8+3×13=127 < 150 → 150+20=170
+    // state / message(text 150) = 170；pid(integer 96) = 96+20=116；actions 固定 420
+    expect(headerStyles(w)).toEqual(['130px', '170px', '170px', '116px', '170px', '420px'])
+    expect(cellStyles(w, 'custom_alpha')).toEqual(['130px', '170px', '170px', '116px', '170px', '420px'])
+
+    const expectedHandles: Array<[string, string, number]> = [
+      ['name', '策略 ID', 130],
+      ['kind', '类型', 170],
+      ['state', '状态', 170],
+      ['pid', 'PID', 116],
+      ['message', '状态说明', 170],
+    ]
+    for (const [key, label, width] of expectedHandles) {
+      const handle = w.find(`[data-test="strategy-resize-${key}"]`)
+      expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
+      expect(handle.attributes('role')).toBe('separator')
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-valuenow')).toBe(String(width))
+    }
+    // 固定宽操作列无手柄
+    const actionsTh = w.findAll('[data-test="strategy-table"] thead th')[5]!
+    expect(actionsTh.find('[role="separator"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-resize-actions"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('超 640 封顶 + title 全文；未截断格无 title；TableTextCell 内层 max-width = 列宽 - 20', async () => {
+    const longMessage = 'x'.repeat(90)
+    vi.mocked(strategiesApi.list).mockResolvedValue([
+      makeItem('long_msg', { message: longMessage }),
+      makeItem('short_msg', { message: 'ok' }),
+    ])
+    const w = await mountView(true)
+    expect(headerStyles(w)[4]).toBe('640px')
+    const longCell = row(w, 'long_msg').find('[data-test="strategy-message"]')
+    expect((longCell.element as HTMLElement).style.width).toBe('640px')
+    expect(longCell.attributes('title')).toBe(longMessage)
+    expect((longCell.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    // 短文本不截断 → 不挂 title（title 只在截断时出现）
+    expect(row(w, 'short_msg').find('[data-test="strategy-message"]').attributes('title')).toBeUndefined()
+    expect(row(w, 'short_msg').find('[data-test="strategy-pid"]').attributes('title')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('键盘 ArrowRight / ArrowLeft 覆盖 ±16px、夹 64–1200 并落盘到 strategy:list 页条；重挂载仍生效', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+    const handle = () => w.find('[data-test="strategy-resize-pid"]')
+    expect(pageWidths()).toEqual({})
+
+    await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerStyles(w)[3]).toBe('132px')
+    expect((row(w, 'stg_beta').find('[data-test="strategy-pid"]').element as HTMLElement).style.width)
+      .toBe('132px')
+    expect(handle().attributes('aria-valuenow')).toBe('132')
+    expect(pageWidths()).toEqual({ pid: 132 })
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    expect(stored[PAGE_ID]).toMatchObject({
+      version: 1,
+      order: ['name', 'kind', 'state', 'pid', 'message', 'actions'],
+    })
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerStyles(w)[3]).toBe('116px')
+    // 连续 ArrowLeft 夹到 64；连续 ArrowRight 夹到 1200
+    for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerStyles(w)[3]).toBe('64px')
+    for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerStyles(w)[3]).toBe('1200px')
+
+    // 重新挂载（清旧 wrapper）：localStorage 覆盖仍生效
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(pageWidths()).toEqual({ pid: 1184 })
+    w.unmount()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w2 = await mountView(true)
+    expect(headerStyles(w2)[3]).toBe('1184px')
+    expect(w2.find('[data-test="strategy-resize-pid"]').attributes('aria-valuenow')).toBe('1184')
+    w2.unmount()
+  })
+
+  it('双击手柄清除该列覆盖：回到自适应、页条 widths 清空该 key', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const w = await mountView(true)
+    await w.find('[data-test="strategy-resize-name"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(headerStyles(w)[0]).toBe('146px')
+    expect(pageWidths()).toEqual({ name: 146 })
+
+    await w.find('[data-test="strategy-resize-name"]').trigger('dblclick')
+    expect(headerStyles(w)[0]).toBe('130px')
+    expect(pageWidths()).toEqual({})
+    expect(w.find('[data-test="strategy-resize-name"]').attributes('aria-valuenow')).toBe('130')
+    w.unmount()
+  })
+
+  it('固定宽操作列 420：th/td 同宽且无手柄；非管理员 5 列顺序与宽度一致', async () => {
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const admin = await mountView(true)
+    const actionsTh = admin.findAll('[data-test="strategy-table"] thead th')[5]!
+    expect((actionsTh.element as HTMLElement).style.width).toBe('420px')
+    expect(actionsTh.find('[role="separator"]').exists()).toBe(false)
+    const actionsTd = row(admin, 'custom_alpha').findAll('td')[5]!
+    expect((actionsTd.element as HTMLElement).style.width).toBe('420px')
+    admin.unmount()
+
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    const readonly = await mountView(false)
+    expect(headerStyles(readonly)).toEqual(['130px', '170px', '170px', '116px', '170px'])
+    expect(readonly.findAll('[data-test="strategy-table"] [role="separator"]')).toHaveLength(5)
+    readonly.unmount()
+  })
+})
