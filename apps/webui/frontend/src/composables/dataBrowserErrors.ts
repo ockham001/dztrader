@@ -56,7 +56,10 @@ export const DATA_BROWSER_DELETE_REQUEST_INVALID_TEXT = '删除请求无效，�
  */
 export const DATA_BROWSER_DELETE_UNCONFIRMED_TEXT = '删除结果未确认，请刷新后查看实际数据'
 
-/** 401：会话失效（`api/client.ts` 已经清会话并跳登录，此处文案兜底） */
+/**
+ * 401：会话失效（刷新 invalid 或重试仍 401 时 `api/client.ts` 已清会话并跳登录；
+ * 刷新 transient 不清会话但原请求仍抛 401，此处文案兜底）
+ */
 export const DATA_BROWSER_DELETE_UNAUTHORIZED_TEXT = '登录已失效，请重新登录'
 
 /** 无 code / 未知 code 的兜底文案（不把英文 error / snake_case 码回显给用户） */

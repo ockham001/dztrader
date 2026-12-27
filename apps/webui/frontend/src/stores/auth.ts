@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, onScopeDispose } from 'vue'
 import { authApi } from '@/api/auth'
 import { usersApi } from '@/api/users'
 import { ApiError } from '@/api/client'
@@ -161,7 +161,8 @@ export const useAuthStore = defineStore('auth', () => {
 
   // 启动主动刷新计时器（幂等）并订阅会话变化，保证静默刷新换串后 reactive token 同步
   initAuthRefresh()
-  subscribeAuthSession(syncFromStorage)
+  const unsubscribeAuthSession = subscribeAuthSession(syncFromStorage)
+  onScopeDispose(unsubscribeAuthSession)
 
   return {
     token,

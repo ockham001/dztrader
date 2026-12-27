@@ -9,11 +9,13 @@ import {
   requestText,
 } from '../client'
 import { clearAuthStorage } from '../authRefresh'
+import { authApi } from '../auth'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from '@/composables/tdAccountErrors'
 
-// 401 处理的三条回归线（issue #118）：
-// 1) 登录接口的 401 是凭据错误：不清会话、不跳转，且响应体原样交给表单（否则只会显示 unauthorized）；
-// 2) 其他接口 401 清会话；
+// 401 处理的回归线（issue #118 × #1182）：
+// 1) 登录接口的 401 是凭据错误：不清会话、不跳转、不刷新，且响应体原样交给表单（否则只会显示 unauthorized）；
+// 2) 非登录/刷新/登出接口 401 先静默刷新并重试一次；仅刷新 invalid（含本地无 refresh_token）或重试仍 401
+//    才清会话（刷新 transient 不清会话）；清会话/重试矩阵见下方「401 刷新与重试」describe；
 // 3) 跳转收口在 redirectToLogin：已在登录页时 no-op（否则「401 → 跳 /login → 重载 → 再 401」整页刷新循环）。
 
 describe('api client 401 处理', () => {
@@ -46,7 +48,7 @@ describe('api client 401 处理', () => {
     expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
   })
 
-  it('其他接口 401 清会话（跳转决策由 redirectToLogin 用例覆盖）', async () => {
+  it('其他接口 401 且本地无 refresh_token：按 invalid 清会话（跳转决策由 redirectToLogin 用例覆盖）', async () => {
     // 停在登录页：避免触发 jsdom 未实现的页面跳转
     window.history.replaceState({}, '', '/login')
     localStorage.setItem('jwt_token', 'token-1')
@@ -603,6 +605,19 @@ describe('api client 401 刷新与重试（#1182）', () => {
     expect(localStorage.getItem('jwt_token')).toBe('token-old')
     expect(localStorage.getItem('refresh_token')).toBe('rt-old')
     expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+  })
+
+  it('authApi.logout：POST /api/auth/logout，请求体只含 refresh_token', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, { ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(authApi.logout('rt-1')).resolves.toEqual({ ok: true })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const call = fetchMock.mock.calls[0]!
+    expect(call[0]).toBe('/api/auth/logout')
+    expect(call[1]?.method).toBe('POST')
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ refresh_token: 'rt-1' })
   })
 
   it('requestText 401 同样走刷新并重试成功（与 JSON 同源）', async () => {
