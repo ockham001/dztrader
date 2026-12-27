@@ -170,7 +170,8 @@ describe('useSettingsStore', () => {
       single_stop_timeout_sec: 5, cleanup_max_page_count: 100, cleanup_max_page_age_hours: 12, meta_file_size: 2097152,
     }
     const webuiView = {
-      server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600, jwt_secret_set: true, notify_cache_size: 100,
+      server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+      refresh_ttl_sec: 604800, jwt_secret_set: true, notify_cache_size: 100,
     }
 
     it('loadMaster 成功写入、失败置 null', async () => {
@@ -197,14 +198,16 @@ describe('useSettingsStore', () => {
 
     it('setWebui 成功 → 回填 getWebui、返回 true', async () => {
       vi.mocked(settingsApi.setWebui).mockResolvedValue({ ok: true })
-      vi.mocked(settingsApi.getWebui).mockResolvedValue({ ...webuiView, token_ttl_sec: 7200 })
+      vi.mocked(settingsApi.getWebui).mockResolvedValue({
+        ...webuiView, token_ttl_sec: 7200, refresh_ttl_sec: 1209600,
+      })
       const store = useSettingsStore()
-      const r = await store.setWebui({ token_ttl_sec: 7200 })
+      const r = await store.setWebui({ token_ttl_sec: 7200, refresh_ttl_sec: 1209600 })
       expect(r).toBe(true)
-      expect(settingsApi.setWebui).toHaveBeenCalledWith({ token_ttl_sec: 7200 })
+      expect(settingsApi.setWebui).toHaveBeenCalledWith({ token_ttl_sec: 7200, refresh_ttl_sec: 1209600 })
       // 保存成功后回填镜像 (getWebui 被调)
       expect(settingsApi.getWebui).toHaveBeenCalled()
-      expect(store.webui).toEqual({ ...webuiView, token_ttl_sec: 7200 })
+      expect(store.webui).toEqual({ ...webuiView, token_ttl_sec: 7200, refresh_ttl_sec: 1209600 })
     })
 
     it('setWebui PUT 成功但回填 GET 失败 → 仍返回 true、webui 置 null', async () => {

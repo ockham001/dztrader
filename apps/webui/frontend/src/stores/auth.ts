@@ -1,13 +1,23 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, onScopeDispose } from 'vue'
 import { authApi } from '@/api/auth'
 import { usersApi } from '@/api/users'
 import { ApiError } from '@/api/client'
+import {
+  MUST_CHANGE_PASSWORD_KEY,
+  USER_INFO_KEY,
+  clearAuthStorage,
+  initAuthRefresh,
+  readAccessToken,
+  readRefreshToken,
+  storeTokenPair,
+  subscribeAuthSession,
+} from '@/api/authRefresh'
 import { loginErrorText } from '@/composables/loginErrors'
 import type { User, LoginRequest } from '@/types/api'
 
 export const useAuthStore = defineStore('auth', () => {
-  const token = ref<string | null>(localStorage.getItem('jwt_token'))
+  const token = ref<string | null>(readAccessToken())
   const user = ref<User | null>(null)
   const loading = ref(false)
   const error = ref<string | null>(null)
@@ -17,7 +27,7 @@ export const useAuthStore = defineStore('auth', () => {
   // 契约 rest §1「强制改密」：管理员重置过口令的账户登录后必须先改密。
   // 与 token 一起持久化：刷新页面后若不恢复，App.vue 会照常连 WS，而 WS 对强制改密账户
   // 一律 auth failed → wsClient 误判会话失效 → 登出，用户被锁在「登录→弹窗→刷新→登出」里。
-  const mustChangePassword = ref(localStorage.getItem('must_change_password') === '1')
+  const mustChangePassword = ref(localStorage.getItem(MUST_CHANGE_PASSWORD_KEY) === '1')
 
   const isAuthenticated = computed(() => !!token.value)
   const isAdmin = computed(() => user.value?.role === 'admin')
@@ -31,9 +41,15 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = resp.user
       defaultPasswordWarning.value = resp.default_password_warning?.message ?? null
       mustChangePassword.value = !!resp.must_change_password
-      localStorage.setItem('jwt_token', resp.token)
-      localStorage.setItem('user_info', JSON.stringify(resp.user))
+      localStorage.setItem(USER_INFO_KEY, JSON.stringify(resp.user))
       setMustChangeStorage(mustChangePassword.value)
+      // 双令牌落盘 + 重排主动刷新 + 通知订阅者（#1182）；先写用户信息确保同步读到一致状态
+      storeTokenPair({
+        token: resp.token,
+        expires_in: resp.expires_in,
+        refresh_token: resp.refresh_token,
+        refresh_expires_in: resp.refresh_expires_in,
+      })
       return resp
     } catch (e: unknown) {
       if (e instanceof ApiError) {
@@ -52,18 +68,24 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  function logout() {
+  /**
+   * 登出（#1182，契约 rest §2.1 / §4）：先尽力通知后端吊销刷新令牌（不等待网络、
+   * 失败忽略），随后同步清空本地 reactive 态与 4 个会话键（含 refresh_token）。
+   */
+  function logout(): void {
+    const refreshToken = readRefreshToken()
+    if (refreshToken) {
+      void authApi.logout(refreshToken).catch(() => {})
+    }
     token.value = null
     user.value = null
     defaultPasswordWarning.value = null
     mustChangePassword.value = false
-    localStorage.removeItem('jwt_token')
-    localStorage.removeItem('user_info')
-    setMustChangeStorage(false)
+    clearAuthStorage()
   }
 
   function restoreUser() {
-    const stored = localStorage.getItem('user_info')
+    const stored = localStorage.getItem(USER_INFO_KEY)
     if (stored) {
       try {
         user.value = JSON.parse(stored) as User
@@ -83,9 +105,9 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const fresh = await usersApi.me()
       user.value = fresh
-      localStorage.setItem('user_info', JSON.stringify(fresh))
+      localStorage.setItem(USER_INFO_KEY, JSON.stringify(fresh))
     } catch {
-      // 刷新失败保持本地缓存；401 已由 client.ts 统一跳转 /login
+      // 刷新失败保持本地缓存；401 已由 client.ts 刷新重试 / 会话失效统一处理
     }
   }
 
@@ -98,9 +120,9 @@ export const useAuthStore = defineStore('auth', () => {
   function setMustChangeStorage(on: boolean): void {
     try {
       if (on) {
-        localStorage.setItem('must_change_password', '1')
+        localStorage.setItem(MUST_CHANGE_PASSWORD_KEY, '1')
       } else {
-        localStorage.removeItem('must_change_password')
+        localStorage.removeItem(MUST_CHANGE_PASSWORD_KEY)
       }
     } catch { /* localStorage 不可用时只丢持久化，不影响本次会话 */ }
   }
@@ -110,6 +132,37 @@ export const useAuthStore = defineStore('auth', () => {
     mustChangePassword.value = false
     setMustChangeStorage(false)
   }
+
+  /**
+   * 从 localStorage 同步会话 reactive 态（#1182）：登录 / 静默刷新写回 / 登出 /
+   * 其它标签页 storage 事件都会触发；无访问令牌时清空用户态与强制改密标记。
+   */
+  function syncFromStorage(): void {
+    const storedToken = readAccessToken()
+    token.value = storedToken
+    if (!storedToken) {
+      user.value = null
+      defaultPasswordWarning.value = null
+      mustChangePassword.value = false
+      return
+    }
+    const storedUser = localStorage.getItem(USER_INFO_KEY)
+    if (storedUser) {
+      try {
+        user.value = JSON.parse(storedUser) as User
+      } catch {
+        user.value = null
+      }
+    } else {
+      user.value = null
+    }
+    mustChangePassword.value = localStorage.getItem(MUST_CHANGE_PASSWORD_KEY) === '1'
+  }
+
+  // 启动主动刷新计时器（幂等）并订阅会话变化，保证静默刷新换串后 reactive token 同步
+  initAuthRefresh()
+  const unsubscribeAuthSession = subscribeAuthSession(syncFromStorage)
+  onScopeDispose(unsubscribeAuthSession)
 
   return {
     token,

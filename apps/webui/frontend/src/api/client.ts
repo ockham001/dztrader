@@ -1,3 +1,13 @@
+import {
+  expireSession,
+  isAuthEndpoint,
+  readAccessToken,
+  refreshAccessToken,
+} from './authRefresh'
+
+// 登录页判定与跳转的唯一实现在共享刷新模块（#1182）；保留 re-export 兼容既有 import
+export { isOnLoginPage, redirectToLogin } from './authRefresh'
+
 const BASE_URL = ''  // Same-origin, no baseURL needed
 
 /**
@@ -60,25 +70,6 @@ export class ApiTimeoutError extends Error {
   }
 }
 
-const LOGIN_PATH = '/api/login'
-
-/** 当前是否在登录页（参数化 currentPath 便于测试） */
-export function isOnLoginPage(currentPath: string = window.location.pathname): boolean {
-  return currentPath === '/login' || currentPath === '/login/'
-}
-
-/**
- * 会话失效后硬跳转登录页；已在登录页时 no-op。
- * 这是**唯一**的登录页跳转点：不 no-op 就会形成「请求 401 → 跳 /login → 重载 → 再 401」
- * 的整页刷新循环（issue #118）。
- */
-export function redirectToLogin(
-  currentPath: string = window.location.pathname,
-  navigate: (url: string) => void = url => window.location.replace(url),
-): void {
-  if (!isOnLoginPage(currentPath)) navigate('/login')
-}
-
 /** 解析错误响应体；非 JSON 时返回 null（由调用方回退到默认文案） */
 async function parse_error_body(resp: Response): Promise<ApiErrorBody | null> {
   try {
@@ -88,20 +79,25 @@ async function parse_error_body(resp: Response): Promise<ApiErrorBody | null> {
   }
 }
 
+type AttemptOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: 401; body: ApiErrorBody | null }
+
 /**
- * 请求内核（#739 从 `request` 抽出）：认证头、超时（含响应体读取）、401 会话失效、
- * 非 2xx 抛 `ApiError`；响应体解析交给 `parse`。
+ * 单次请求尝试（#1182 从 `requestParsed` 抽出的内核）：认证头每轮都从
+ * `readAccessToken()` 重读（刷新后的重试拿到新令牌）；超时（含响应体读取）与非 2xx
+ * 语义保持不变；401 作为结果返回给外层决定刷新 / 重试 / 透传。
  *
  * 解析必须收进这个函数而不是返回 `Response` 之后再由调用方执行：超时定时器要罩住
  * **响应体读取**（见下方注释），先返回 `Response` 会把读取放到 `finally` 之后，等于漏罩。
  * JSON 请求与文本请求（{@link requestText}）的唯一差异就是这一步。
  */
-async function requestParsed<T>(
+async function performFetch<T>(
   path: string,
   options: RequestOptions,
   parse: (resp: Response) => Promise<T> | T,
-): Promise<T> {
-  const token = localStorage.getItem('jwt_token')
+): Promise<AttemptOutcome<T>> {
+  const token = readAccessToken()
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string> | undefined),
@@ -144,22 +140,21 @@ async function requestParsed<T>(
 
     if (resp.status === 401) {
       // 401 的响应体是凭据错误（契约 rest §1/§2.1：{"error": <message>, "code": <machine code>}），
-      // 必须原样交给调用方按 `code` 分支处理，否则登录表单只能看到笼统的 unauthorized
+      // 必须原样交给调用方按 `code` 分支处理，否则登录表单只能看到笼统的 unauthorized。
+      // 是否刷新 / 清会话由外层 requestParsed 按端点与刷新结果决定（#1182）。
       const body = await parse_error_body(resp)
-      // 登录接口的 401 是凭据错误而非会话失效：不清会话、不跳转
-      if (path !== LOGIN_PATH) {
-        localStorage.removeItem('jwt_token')
-        localStorage.removeItem('user_info')
-        redirectToLogin()  // 已在登录页时 no-op（断掉整页刷新循环）
-      }
-      throw new ApiError(401, body ?? { error: 'unauthorized' })
+      // 响应体读取期间若超时，超时不得被当作 HTTP 401（契约 rest §1「客户端请求超时」）
+      if (timedOut) throw timeoutError
+      return { ok: false, status: 401, body }
     }
 
     if (!resp.ok) {
-      throw new ApiError(resp.status, await parse_error_body(resp))
+      const body = await parse_error_body(resp)
+      if (timedOut) throw timeoutError
+      throw new ApiError(resp.status, body)
     }
 
-    return await parse(resp)
+    return { ok: true, value: await parse(resp) }
   } catch (error) {
     // 自己的超时已 abort 过：把底层各种 abort 形态（`AbortError` / `AbortSignal` 取消）
     // 统一成有语义的 ApiTimeoutError，否则调用点只会看到 "The operation was aborted"。
@@ -170,6 +165,40 @@ async function requestParsed<T>(
     clearTimeout(timer)
     externalSignal?.removeEventListener('abort', onExternalAbort)
   }
+}
+
+/**
+ * 统一请求入口（#1182 重构）：首次 401 时——
+ * - 登录 / 刷新 / 登出端点自身 401 不刷新、不清会话、不跳转，直接抛 `ApiError(401, body)`
+ * - 其它路径先单飞调用 `refreshAccessToken()`：
+ *   - 刷新失败（invalid 已由共享模块清会话并跳 /login；transient 不清）：抛首次 401
+ *   - 刷新成功：用新访问令牌重试原请求**一次**；重试仍 401 → `expireSession()` 并抛重试的
+ *     `ApiError(401, body)`；重试其它失败（5xx / 超时 / abort）原样抛、不再刷新
+ * - 非 401 错误原样抛；每条请求最多 2 次原请求 + 1 次刷新（不无限重试）
+ */
+async function requestParsed<T>(
+  path: string,
+  options: RequestOptions,
+  parse: (resp: Response) => Promise<T> | T,
+): Promise<T> {
+  const first = await performFetch(path, options, parse)
+  if (first.ok) return first.value
+
+  const firstBody = first.body ?? { error: 'unauthorized' }
+  if (isAuthEndpoint(path)) {
+    throw new ApiError(401, firstBody)
+  }
+
+  const outcome = await refreshAccessToken()
+  if (!outcome.ok) {
+    throw new ApiError(401, firstBody)
+  }
+
+  const retry = await performFetch(path, options, parse)
+  if (retry.ok) return retry.value
+
+  expireSession()
+  throw new ApiError(401, retry.body ?? { error: 'unauthorized' })
 }
 
 /** 解析 JSON 响应体（204 No Content 返回 undefined，与既有 `api.*` 语义一致） */
@@ -189,7 +218,7 @@ async function request<T>(
 /**
  * 文本响应（#739）：{@link requestText} 的返回形状。
  *
- * 与 JSON 请求共用认证头、超时（含响应体读取）、401 会话失效与非 2xx 错误处理；唯一差异是
+ * 与 JSON 请求共用认证头、超时（含响应体读取）、401 刷新重试与非 2xx 错误处理；唯一差异是
  * 响应体不解析。`contentType` 让调用方能区分同一 200 下的「纯文本原文」与「降级 JSON 信封」
  * （结算单端点即如此：命中 = `text/plain`，交易库不可读 = `application/json`）。
  */

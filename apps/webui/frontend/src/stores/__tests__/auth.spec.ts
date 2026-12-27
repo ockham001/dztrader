@@ -4,6 +4,7 @@ import { useAuthStore } from '../auth'
 import { usersApi } from '@/api/users'
 import { authApi } from '@/api/auth'
 import { ApiError } from '@/api/client'
+import { cancelProactiveRefresh, storeTokenPair } from '@/api/authRefresh'
 import type { User } from '@/types/api'
 
 // Mock API module（auth store 的 refreshCurrentUser 走 usersApi.me；login 走 authApi.login）
@@ -11,11 +12,18 @@ vi.mock('@/api/users', () => ({
   usersApi: { me: vi.fn() },
 }))
 vi.mock('@/api/auth', () => ({
-  authApi: { login: vi.fn() },
+  authApi: { login: vi.fn(), logout: vi.fn() },
 }))
 
 const mockedUsersApi = vi.mocked(usersApi)
 const mockedAuthApi = vi.mocked(authApi)
+
+afterEach(() => {
+  cancelProactiveRefresh()
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  vi.useRealTimers()
+})
 
 function makeUser(overrides: Partial<User> = {}): User {
   return {
@@ -37,6 +45,7 @@ describe('useAuthStore.refreshCurrentUser（角色降级后前端缓存同步）
     setActivePinia(createPinia())
     localStorage.clear()
     mockedUsersApi.me.mockReset()
+    mockedAuthApi.logout.mockReset()
   })
   afterEach(() => {
     vi.clearAllMocks()
@@ -85,6 +94,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
     setActivePinia(createPinia())
     localStorage.clear()
     mockedAuthApi.login.mockReset()
+    mockedAuthApi.logout.mockReset()
   })
   afterEach(() => {
     vi.clearAllMocks()
@@ -111,6 +121,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
     expect(auth.loading).toBe(false)
     expect(auth.error).toBeNull()
     expect(localStorage.getItem('jwt_token')).toBe('jwt-1')
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-1')
     expect(JSON.parse(localStorage.getItem('user_info')!)).toEqual(user)
   })
 
@@ -129,6 +140,7 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
     expect(auth.token).toBe('existing-token')  // 失败不写 token
     expect(auth.loading).toBe(false)
     expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
   })
 
   it('login 无告警时：defaultPasswordWarning 为 null、mustChangePassword 为 false', async () => {
@@ -187,5 +199,185 @@ describe('useAuthStore.login / logout（主登录链路）', () => {
     expect(auth.isAuthenticated).toBe(false)
     expect(localStorage.getItem('jwt_token')).toBeNull()
     expect(localStorage.getItem('user_info')).toBeNull()
+  })
+})
+
+function b64url(value: unknown): string {
+  return btoa(JSON.stringify(value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function makeJwt(payload: { iat?: number; exp?: number; [key: string]: unknown }): string {
+  return `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url(payload)}.sig`
+}
+
+describe('useAuthStore 双令牌与刷新同步（#1182）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    mockedUsersApi.me.mockReset()
+    mockedAuthApi.login.mockReset()
+    mockedAuthApi.logout.mockReset()
+  })
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('logout 带 refresh_token：立即清 4 键与 reactive 态，并调用登出端点传 refresh_token', () => {
+    localStorage.setItem('jwt_token', 'jwt-1')
+    localStorage.setItem('refresh_token', 'refresh-1')
+    localStorage.setItem('user_info', JSON.stringify(makeUser()))
+    localStorage.setItem('must_change_password', '1')
+    mockedAuthApi.logout.mockResolvedValue({ ok: true })
+    const auth = useAuthStore()
+    auth.restoreUser()
+    auth.defaultPasswordWarning = 'some warning'
+
+    auth.logout()
+
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+    expect(localStorage.getItem('must_change_password')).toBeNull()
+    expect(auth.token).toBeNull()
+    expect(auth.user).toBeNull()
+    expect(auth.defaultPasswordWarning).toBeNull()
+    expect(auth.mustChangePassword).toBe(false)
+    expect(auth.isAuthenticated).toBe(false)
+    expect(mockedAuthApi.logout).toHaveBeenCalledWith('refresh-1')
+  })
+
+  it('logout 尽力而为：登出端点失败仍清本地 4 键与 reactive 态，无未处理拒绝', async () => {
+    localStorage.setItem('jwt_token', 'jwt-1')
+    localStorage.setItem('refresh_token', 'refresh-1')
+    localStorage.setItem('user_info', JSON.stringify(makeUser()))
+    localStorage.setItem('must_change_password', '1')
+    mockedAuthApi.logout.mockRejectedValue(new Error('network'))
+    const auth = useAuthStore()
+    auth.restoreUser()
+    expect(auth.user).not.toBeNull()
+
+    expect(() => auth.logout()).not.toThrow()
+
+    expect(auth.token).toBeNull()
+    expect(auth.user).toBeNull()
+    expect(auth.mustChangePassword).toBe(false)
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+    expect(localStorage.getItem('must_change_password')).toBeNull()
+    expect(mockedAuthApi.logout).toHaveBeenCalledWith('refresh-1')
+
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+
+  it('logout 无 refresh_token：不调用登出端点，仍清 4 键', () => {
+    localStorage.setItem('jwt_token', 'jwt-1')
+    localStorage.setItem('user_info', JSON.stringify(makeUser()))
+    localStorage.setItem('must_change_password', '1')
+    const auth = useAuthStore()
+    auth.restoreUser()
+
+    auth.logout()
+
+    expect(mockedAuthApi.logout).not.toHaveBeenCalled()
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+    expect(localStorage.getItem('must_change_password')).toBeNull()
+  })
+
+  it('页面刷新恢复：预置双令牌与用户信息 → 新 store 已登录，restoreUser 恢复 user 与 mustChangePassword', () => {
+    const user = makeUser({ username: 'alice', role: 'admin' })
+    localStorage.setItem('jwt_token', 'jwt-restored')
+    localStorage.setItem('refresh_token', 'refresh-restored')
+    localStorage.setItem('user_info', JSON.stringify(user))
+    localStorage.setItem('must_change_password', '1')
+
+    const auth = useAuthStore()
+
+    expect(auth.isAuthenticated).toBe(true)
+    expect(auth.token).toBe('jwt-restored')
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-restored')
+    auth.restoreUser()
+    expect(auth.user).toEqual(user)
+    expect(auth.mustChangePassword).toBe(true)
+  })
+
+  it('访问令牌已过期但刷新令牌仍在：不提前登出，立即静默刷新并同步新 token', async () => {
+    vi.useFakeTimers()
+    const nowSec = Math.floor(Date.now() / 1000)
+    const expiredJwt = makeJwt({ sub: 'alice', iat: nowSec - 7200, exp: nowSec - 3600 })
+    localStorage.setItem('jwt_token', expiredJwt)
+    localStorage.setItem('refresh_token', 'refresh-expired')
+    localStorage.setItem('user_info', JSON.stringify(makeUser()))
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/auth/refresh') {
+        return new Response(JSON.stringify({
+          token: 'jwt-fresh',
+          expires_in: 3600,
+          refresh_token: 'refresh-fresh',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const auth = useAuthStore()
+    expect(auth.isAuthenticated).toBe(true)
+    expect(auth.token).toBe(expiredJwt)
+
+    await vi.advanceTimersByTimeAsync(1)
+    for (let i = 0; i < 16; i += 1) await Promise.resolve()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/auth/refresh')
+    expect(localStorage.getItem('jwt_token')).toBe('jwt-fresh')
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-fresh')
+    expect(auth.token).toBe('jwt-fresh')
+    expect(auth.isAuthenticated).toBe(true)
+  })
+
+  it('storeTokenPair 写新 token 后 auth.token 同步为新值', () => {
+    localStorage.setItem('jwt_token', 'jwt-old')
+    localStorage.setItem('refresh_token', 'refresh-old')
+    const auth = useAuthStore()
+    expect(auth.token).toBe('jwt-old')
+
+    storeTokenPair({ token: 'jwt-new', expires_in: 3600, refresh_token: 'refresh-new' })
+
+    expect(auth.token).toBe('jwt-new')
+    expect(auth.isAuthenticated).toBe(true)
+  })
+
+  it('其它标签页写入新 jwt 的 storage 事件同步 auth.token', () => {
+    localStorage.setItem('jwt_token', 'jwt-old')
+    localStorage.setItem('refresh_token', 'refresh-old')
+    const auth = useAuthStore()
+    expect(auth.token).toBe('jwt-old')
+
+    localStorage.setItem('jwt_token', 'jwt-other-tab')
+    window.dispatchEvent(new StorageEvent('storage', { key: 'jwt_token', newValue: 'jwt-other-tab' }))
+
+    expect(auth.token).toBe('jwt-other-tab')
+  })
+
+  it('其它标签页登出（storage 事件 + 4 键被清）→ token/user/mustChangePassword 归零', () => {
+    localStorage.setItem('jwt_token', 'jwt-1')
+    localStorage.setItem('refresh_token', 'refresh-1')
+    localStorage.setItem('user_info', JSON.stringify(makeUser()))
+    localStorage.setItem('must_change_password', '1')
+    const auth = useAuthStore()
+    auth.restoreUser()
+    expect(auth.user).not.toBeNull()
+    expect(auth.mustChangePassword).toBe(true)
+
+    localStorage.clear()
+    window.dispatchEvent(new StorageEvent('storage', { key: null }))
+
+    expect(auth.token).toBeNull()
+    expect(auth.user).toBeNull()
+    expect(auth.mustChangePassword).toBe(false)
+    expect(auth.isAuthenticated).toBe(false)
   })
 })

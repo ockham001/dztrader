@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { settingsApi } from '@/api/settings'
 import type { EventShmConfigPatch } from '@/api/settings'
 import { usePending, PENDING_TIMEOUT } from '@/composables/usePending'
-import type { MasterSettingsView, WebuiSettingsView } from '@/types/api'
+import type { MasterSettingsView, WebuiSettingsUpdateBody, WebuiSettingsView } from '@/types/api'
 import type { ShmConfigView } from '@/types/mirror'
 
 // 系统设置 store: event_shm_config 镜像唯一写入点 (WS snapshot + 增量, 契约 shm),
@@ -79,7 +79,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function setWebui(body: { token_ttl_sec?: number; notify_cache_size?: number }): Promise<boolean> {
+  async function setWebui(body: WebuiSettingsUpdateBody): Promise<boolean> {
     // 仅 PUT 失败判定为保存失败; 回填镜像失败不影响保存成功
     try {
       await settingsApi.setWebui(body)

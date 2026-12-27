@@ -111,6 +111,7 @@ describe('SettingsView', () => {
     // WebUI tab 内容依赖 store.webui 存在（缺省显示"加载中..."），先赋镜像值
     store.webui = {
       server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+      refresh_ttl_sec: 604800,
       jwt_secret_set: true, notify_cache_size: 100,
     }
     const saveSpy = vi.spyOn(store, 'setWebui').mockResolvedValue(true)
@@ -121,23 +122,61 @@ describe('SettingsView', () => {
 
     const inputs = w.findAll('input[type="number"]')
     expect((inputs[0].element as HTMLInputElement).value).toBe('3600')
-    expect((inputs[1].element as HTMLInputElement).value).toBe('100')
+    expect((inputs[1].element as HTMLInputElement).value).toBe('604800')
+    expect((inputs[2].element as HTMLInputElement).value).toBe('100')
 
     await inputs[0].setValue('7200')
-    await inputs[1].setValue('200')
+    await inputs[2].setValue('200')
     const saveBtn = w.findAll('button').find(b => b.text().includes('保存配置'))
     await saveBtn!.trigger('click')
     await flushPromises()
 
-    expect(saveSpy).toHaveBeenCalledWith({ token_ttl_sec: 7200, notify_cache_size: 200 })
+    expect(saveSpy).toHaveBeenCalledWith({ token_ttl_sec: 7200, refresh_ttl_sec: 604800, notify_cache_size: 200 })
+  })
+
+  // #1182：刷新令牌有效期（契约 rest §2.7：默认 604800、范围 3600–2592000）
+  it('WebUI 页签渲染刷新令牌有效期控件（默认 604800、范围 3600–2592000）且仅改它即可保存', async () => {
+    const store = useSettingsStore()
+    store.webui = {
+      server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+      refresh_ttl_sec: 604800,
+      jwt_secret_set: true, notify_cache_size: 100,
+    }
+    const saveSpy = vi.spyOn(store, 'setWebui').mockResolvedValue(true)
+    const w = mount(SettingsView, { global: { stubs: sharedStubs } })
+    const webuiTab = w.findAll('button').find(b => b.text() === 'WebUI')
+    await webuiTab!.trigger('click')
+    await w.vm.$nextTick()
+
+    // 刷新令牌行紧跟在 Token 有效期行之后（数字输入下标 1）
+    const refreshInput = w.findAll('input[type="number"]')[1]
+    expect(refreshInput.attributes('min')).toBe('3600')
+    expect(refreshInput.attributes('max')).toBe('2592000')
+    expect((refreshInput.element as HTMLInputElement).value).toBe('604800')
+
+    const refreshLabel = w.findAll('label.cfg-label').find(l => l.text().trim() === '刷新令牌有效期(秒)')
+    expect(refreshLabel).toBeTruthy()
+    // a11y（#233）：label for 关联到同一输入框
+    expect(refreshLabel!.attributes('for')).toBe(refreshInput.attributes('id'))
+
+    // 仅改 refresh_ttl_sec → dirty 解除保存禁用，保存 payload 带新值
+    const saveBtn = w.find('[data-test="webui-save"]')
+    expect(saveBtn.attributes('disabled')).toBeDefined()
+    await refreshInput.setValue('86400')
+    expect(saveBtn.attributes('disabled')).toBeUndefined()
+
+    await saveBtn.trigger('click')
+    await flushPromises()
+    expect(saveSpy).toHaveBeenCalledWith({ token_ttl_sec: 3600, refresh_ttl_sec: 86400, notify_cache_size: 100 })
   })
 
   // #207 C1：无改动时保存按钮禁用且不发请求（旧实现只按 webuiSaving 禁用，能白点一次 PUT）
   describe('WebUI 保存的 dirty 判据（#207 C1）', () => {
-    function seedWebui(overrides: Partial<{ token_ttl_sec: number; notify_cache_size: number }> = {}) {
+    function seedWebui(overrides: Partial<{ token_ttl_sec: number; refresh_ttl_sec: number; notify_cache_size: number }> = {}) {
       const store = useSettingsStore()
       store.webui = {
         server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+        refresh_ttl_sec: 604800,
         jwt_secret_set: true, notify_cache_size: 100, ...overrides,
       }
       return store

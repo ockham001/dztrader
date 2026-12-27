@@ -113,12 +113,13 @@ async function confirmAddPreload(): Promise<void> {
 }
 
 // ===== WebUI tab =====
-const webuiForm = reactive({ token_ttl_sec: 3600, notify_cache_size: 100 })
+const webuiForm = reactive({ token_ttl_sec: 3600, refresh_ttl_sec: 604800, notify_cache_size: 100 })
 const webuiSaving = ref(false)
 
 watch(() => store.webui, (w) => {
   if (!w) return
   webuiForm.token_ttl_sec = w.token_ttl_sec
+  webuiForm.refresh_ttl_sec = w.refresh_ttl_sec
   webuiForm.notify_cache_size = w.notify_cache_size
 }, { immediate: true })
 
@@ -132,6 +133,7 @@ const webuiDirty = computed(() => {
   const w = store.webui
   if (!w) return false
   return Number(webuiForm.token_ttl_sec) !== w.token_ttl_sec
+    || Number(webuiForm.refresh_ttl_sec) !== w.refresh_ttl_sec
     || Number(webuiForm.notify_cache_size) !== w.notify_cache_size
 })
 
@@ -144,6 +146,7 @@ async function saveWebui(): Promise<void> {
   try {
     const ok = await store.setWebui({
       token_ttl_sec: Number(webuiForm.token_ttl_sec),
+      refresh_ttl_sec: Number(webuiForm.refresh_ttl_sec),
       notify_cache_size: Number(webuiForm.notify_cache_size),
     })
     // 成功不弹 toast（ADR 0080 决策 4：保存成功是纯「请求已发出」，不构成系统状态；
@@ -241,6 +244,10 @@ async function saveWebui(): Promise<void> {
         <div class="cfg-row">
           <label class="cfg-label" :for="fieldId('webui-token-ttl-sec')">Token 有效期(秒)</label>
           <div class="ds-input settings-view__num"><input :id="fieldId('webui-token-ttl-sec')" v-model.number="webuiForm.token_ttl_sec" type="number" min="60" max="604800" :disabled="webuiSaving"></div>
+        </div>
+        <div class="cfg-row">
+          <label class="cfg-label" :for="fieldId('webui-refresh-ttl-sec')">刷新令牌有效期(秒)</label>
+          <div class="ds-input settings-view__num"><input :id="fieldId('webui-refresh-ttl-sec')" v-model.number="webuiForm.refresh_ttl_sec" type="number" min="3600" max="2592000" :disabled="webuiSaving"></div>
         </div>
         <div class="cfg-row">
           <label class="cfg-label" :for="fieldId('webui-notify-cache-size')">Notify 缓存条数</label>

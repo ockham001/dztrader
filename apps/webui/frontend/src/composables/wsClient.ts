@@ -1,6 +1,7 @@
 import { ref, readonly } from 'vue'
 import type { Ref } from 'vue'
 import { redirectToLogin } from '@/api/client'
+import { readAccessToken } from '@/api/authRefresh'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useAuthStore } from '@/stores/auth'
 import type { WsDataByType, WsServerMessageType, WsServerMessage } from '@/types/ws'
@@ -45,7 +46,7 @@ const connectionState = ref<WsConnectionState>('disconnected')
 const lastError = ref<string | null>(null)
 
 function getToken(): string {
-  return localStorage.getItem('jwt_token') || ''
+  return readAccessToken() ?? ''
 }
 
 function buildUrl(): string {

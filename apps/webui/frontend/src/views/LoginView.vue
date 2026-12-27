@@ -3,6 +3,7 @@ import { ref, computed, onMounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { ApiError } from '@/api/client'
+import { USER_INFO_KEY } from '@/api/authRefresh'
 import { loginErrorText, lockedRemainingMinutes } from '@/composables/loginErrors'
 import ThemeDropdown from '@/components/layout/ThemeDropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
@@ -15,7 +16,7 @@ const auth = useAuthStore()
 const initialUsername = (() => {
   try {
     return sessionStorage.getItem('last_username')
-      || (JSON.parse(localStorage.getItem('user_info') || '{}')?.username ?? '')
+      || (JSON.parse(localStorage.getItem(USER_INFO_KEY) || '{}')?.username ?? '')
   } catch { return '' }
 })()
 const username = ref(initialUsername)
