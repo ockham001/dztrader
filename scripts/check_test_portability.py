@@ -38,6 +38,9 @@ check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
    纯字面量（含相邻字面量拼接）与绑定到纯字面量的变量算，字符串拼接 / 其它
    表达式不报。豁免同 #1086：命中行或紧邻上一行写
    `// NOLINT(fixed-kernel-name): <理由>`。
+   以命名常量表达的生产实例身份（如 `platform::SYSMON_INSTANCE_NAME`）不是
+   纯字面量、本规则不报；若该身份必须保持固定，请在调用行（或紧邻上一行）
+   显式写 `// NOLINT(fixed-kernel-name): <理由>` 留痕（#1205）。
 
 用法:
   python scripts/check_test_portability.py
@@ -234,6 +237,9 @@ _CPP_KEYWORDS = frozenset({
 })
 
 
+# 规则 4 专用的全文剥离/掩码：必须跨行配平 `cleanup_channel` / `Reader::create`
+# 等多行调用与列表，并正确处理字符串里的 `//`、`/*`。规则 1–3 沿用上方的逐行
+# `strip_comments`（行窗口匹配，行为保持兼容），两套不合并以免改变既有规则的判定面。
 def _strip_cpp_comments(lines: list[str]) -> list[str]:
     """跨行剥离 `//` 与 `/* ... */` 注释，保留字符串 / 字符字面量与行数。"""
     out: list[str] = []

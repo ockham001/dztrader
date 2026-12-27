@@ -257,6 +257,7 @@ protected:
         meta_ = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
         ASSERT_TRUE(meta_->add_reader(reader_name_, 0));
         // 生产链路由 master 注册子进程；本用例自建通道，必须自己把 runner 登记为订阅者。
+        // NOLINT(fixed-kernel-name): dzsysmon 生产实例名，须与子进程实例身份一致
         ASSERT_TRUE(meta_->add_reader(kInstanceName, 0));
         reader_ = std::make_unique<shm::Reader>(shm::Reader::create(meta_, reader_name_));
         writer_ = std::make_unique<shm::MultiWriter>(
