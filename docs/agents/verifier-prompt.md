@@ -169,6 +169,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
+- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 finding 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP，可用 `browser_run_code_unsafe` + `setContent` 注入仓库真实 CSS / 最小 DOM，或等价只读方式），最小片段与实测输出落 `.cache/<issue>/`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
 
 步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已确认哪几条 / 正在核什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
