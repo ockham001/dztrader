@@ -143,7 +143,8 @@ protected:
         // 交易日固定，避免断言随真实当天漂移。
         session_->set_trading_day(kDay);
         // 帧读取器必须在任何写帧动作之前创建（见成员注释）。
-        reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "scenario_reader"));
+        reader_.emplace(
+            shm::Reader::create(channel_name_, shm_dir_, channel_name_ + ".scenario_reader"));
     }
 
     void TearDown() override {

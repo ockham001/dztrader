@@ -201,7 +201,8 @@ protected:
         session_ = &harness_->session();
         session_->set_trading_day(kDay);
         // Reader 从创建时刻的写位置起读, 必须在第一条帧产生之前建好.
-        reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "val_reader"));
+        reader_.emplace(
+            shm::Reader::create(channel_name_, shm_dir_, channel_name_ + ".val_reader"));
     }
 
     void TearDown() override {

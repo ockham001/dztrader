@@ -78,7 +78,7 @@ using namespace std::chrono_literals;
 constexpr uint64_t kMB = 1024 * 1024;
 /// 进程身份 = `dzsysmon`（快照校验要求 `source == dzsysmon`，契约 sysmon §5）。
 /// 测试专用可执行文件在 tests/ 下输出为同名 `dzsysmon`（见 apps/sysmon/CMakeLists.txt）。
-constexpr const char* kInstanceName = "dzsysmon";
+constexpr const char* kInstanceName = platform::SYSMON_INSTANCE_NAME;
 /// 假传输的确定性偏差：服务端时间比本机快 50ms → `offset_ms` ≈ −50（本地慢）。
 constexpr double kFakeOffsetMs = -50.0;
 /// 允许的回调调度抖动（CI 负载下 io 线程可能延迟数毫秒；偏差 = −50 + 实际往返/2）。
@@ -257,6 +257,7 @@ protected:
         meta_ = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
         ASSERT_TRUE(meta_->add_reader(reader_name_, 0));
         // 生产链路由 master 注册子进程；本用例自建通道，必须自己把 runner 登记为订阅者。
+        // NOLINT(fixed-kernel-name): dzsysmon 生产实例名，须与子进程实例身份一致
         ASSERT_TRUE(meta_->add_reader(kInstanceName, 0));
         reader_ = std::make_unique<shm::Reader>(shm::Reader::create(meta_, reader_name_));
         writer_ = std::make_unique<shm::MultiWriter>(

@@ -66,10 +66,10 @@ protected:
         if (!meta_->add_writer("test_writer", 123)) {
             ADD_FAILURE() << "add_writer failed";
         }
-        if (!meta_->add_reader("test_reader", 123)) {
+        if (!meta_->add_reader(channel_name_ + ".test_reader", 123)) {
             ADD_FAILURE() << "add_reader failed";
         }
-        reader_ = std::make_shared<Reader>(Reader::create(meta_, "test_reader"));
+        reader_ = std::make_shared<Reader>(Reader::create(meta_, channel_name_ + ".test_reader"));
         writer_ = std::make_shared<MultiWriter>(MultiWriter::create(meta_, "test_writer"));
     }
 
@@ -77,7 +77,8 @@ protected:
         reader_.reset();
         writer_.reset();
         meta_.reset();
-        EXPECT_TRUE(dztrader::shm::test::cleanup_channel(channel_name_, shm_dir_, {"test_reader"}));
+        EXPECT_TRUE(dztrader::shm::test::cleanup_channel(channel_name_, shm_dir_,
+                                                         {channel_name_ + ".test_reader"}));
     }
 
     /// 写一个大帧 (payload 近半页): 连写两个即跨页, 使 writer/reader 停在第 1 页

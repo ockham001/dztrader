@@ -124,7 +124,7 @@ TEST_F(WriterTest, OpenFrameRejectsNonAlignedFrameSize) {
 TEST_F(WriterTest, PayloadDataIntegrity) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
     std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
@@ -204,7 +204,7 @@ TEST_F(WriterTest, SingleWriterPageIdAndOffsetAfterWrite) {
 TEST_F(WriterTest, NormalFrameIsNotPadding) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
     std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
@@ -276,7 +276,7 @@ TEST_F(WriterTest, MultiWriterWritesToStalePageAfterOtherWriterCrossPage) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     MultiWriter writer_a = MultiWriter::create(meta, "gw.a");
     MultiWriter writer_b = MultiWriter::create(meta, "gw.b");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;  // 整帧 64 字节
     const uint64_t page_size = 1 * MB;
@@ -320,7 +320,7 @@ TEST_F(WriterTest, MultiWriterWritesToStalePageAfterOtherWriterCrossPage) {
 
 TEST_F(WriterTest, CrossProcessWriteRead) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     boost::asio::io_context ctx;
     auto proc = spawn_helper(ctx, {"channel_writer_write", channel_name_, shm_dir_.string()});
@@ -341,7 +341,7 @@ TEST_F(WriterTest, CrossProcessWriteRead) {
 
 TEST_F(WriterTest, WriterCrashMidFrame) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     auto signal_file = shm_dir_ / "helper_open_frame";
     boost::asio::io_context ctx;
@@ -359,7 +359,7 @@ TEST_F(WriterTest, WriterCrashMidFrame) {
 
 TEST_F(WriterTest, ProcessRestartAfterCrash) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     {
         auto signal_file = shm_dir_ / "helper_open_frame_restart";
@@ -492,7 +492,7 @@ TEST_F(WriterTest, PageAwareCapWriteSucceeds) {
     // 页首 8B 通道头使整页帧跨入页 1 (填充页 0 剩余), Reader 跳过 INVALID_FILL 后读到该帧
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     MultiWriter writer = MultiWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t cap_len =
         static_cast<uint32_t>(1 * MB - sizeof(DzFrameHeader) - sizeof(DzExtInstFrameHeader));

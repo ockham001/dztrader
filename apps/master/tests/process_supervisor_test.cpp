@@ -205,8 +205,9 @@ protected:
     };
 
     shm::Reader make_event_reader(const std::string& reader_name) {
+        const std::string unique_name = reader_name + "_" + dztrader::test::unique_suffix();
         return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                   reader_name);
+                                   unique_name);
     }
 
     /// 排空事件通道, 只保留进程控制相关帧 (其余帧如订阅者更新直接丢弃)。
@@ -950,8 +951,9 @@ TEST_F(ProcessSupervisorTest, MdExitBroadcastsNotifyStopped) {
     supervisor.start_all();
 
     // 独立 reader 探测事件通道 (须在子进程退出前注册)
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "notify_stopped_probe");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "notify_stopped_probe_" + dztrader::test::unique_suffix());
 
     // 等子进程退出后 master 代发的 NOTIFY_MD_STOPPED; 超时只是上限
     bool saw_stopped = false;

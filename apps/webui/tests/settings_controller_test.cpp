@@ -70,7 +70,7 @@ protected:
             .prefetch_memory = false,
         };
         meta_ = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(cfg));
-        reader_ = Reader::create(meta_, "test_reader");
+        reader_ = Reader::create(meta_, channel_name_ + ".test_reader");
         // ShmWriter 注入共享 writer (唯一写入者), reader 观察写出的帧
         auto shm_writer = std::make_shared<ShmWriter>(
             std::make_shared<MultiWriter>(MultiWriter::create(meta_, "test_writer")));

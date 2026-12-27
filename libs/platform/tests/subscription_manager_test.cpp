@@ -65,7 +65,7 @@ protected:
         };
         meta_ = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(cfg));
         writer_ = MultiWriter::create(meta_, "test_writer");
-        reader_ = Reader::create(meta_, "test_reader");
+        reader_ = Reader::create(meta_, channel_name_ + ".test_reader");
         notify_ui_.emplace("test_md", *writer_);
         sm_.emplace("test_md", *writer_, *notify_ui_);
     }

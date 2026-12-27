@@ -184,7 +184,8 @@ protected:
         // 生产链路由 master 的 register_subscriber(entry.name) 注册子进程；本用例自建通道，
         // 所以必须自己把 dzsysmon 登记为订阅者——否则 notify_subscribers 不会唤醒它的命名
         // 信号量，SET_SYSMON_CONFIG 永远到不了目标进程（本用例初次失败的原因）。
-        ASSERT_TRUE(meta_->add_reader("dzsysmon", 0));
+        // NOLINT(fixed-kernel-name): dzsysmon 生产实例名，须与子进程实例身份一致
+        ASSERT_TRUE(meta_->add_reader(platform::SYSMON_INSTANCE_NAME, 0));
         reader_ = std::make_unique<shm::Reader>(shm::Reader::create(meta_, reader_name_));
         writer_ = std::make_unique<shm::MultiWriter>(
             shm::MultiWriter::create(meta_, "dzweb_e2e_" + unique_suffix()));

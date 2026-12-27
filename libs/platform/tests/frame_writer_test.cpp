@@ -50,7 +50,7 @@ protected:
         };
         meta_ = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(cfg));
         writer_ = MultiWriter::create(meta_, "test_writer");
-        reader_ = Reader::create(meta_, "test_reader");
+        reader_ = Reader::create(meta_, channel_name_ + ".test_reader");
     }
 
     void TearDown() override {
@@ -58,7 +58,8 @@ protected:
         writer_.reset();
         meta_.reset();
         EXPECT_TRUE(dztrader::shm::test::cleanup_channel(
-            channel_name_, shm_dir_, {"fw_test_ext_json_reader", "fw_test_ext_inst_json_reader"}));
+            channel_name_, shm_dir_,
+            {channel_name_ + ".ext_json_reader", channel_name_ + ".ext_inst_json_reader"}));
     }
 };
 
@@ -179,7 +180,7 @@ TEST_F(PlatformFrameWriterTest, WriteSetMdConfig) {
 // 回归: 曾缺失 notify, master/dzweb 阻塞在 NamedSemaphore::wait 收不到
 // REQUEST_PROCESS_CONTROL/RTN_PROCESS_STATUS, 进程控制请求无人处理
 TEST_F(PlatformFrameWriterTest, WriteExtJsonNotifiesSubscriber) {
-    const std::string reader_name = "fw_test_ext_json_reader";
+    const std::string reader_name = channel_name_ + ".ext_json_reader";
     dztrader::shm::NamedSemaphore::remove(reader_name);
     dztrader::shm::NamedSemaphore sem(reader_name);
     ASSERT_TRUE(meta_->add_reader(reader_name, /*pid=*/0));
@@ -197,7 +198,7 @@ TEST_F(PlatformFrameWriterTest, WriteExtJsonNotifiesSubscriber) {
 
 // 测试 write_ext_inst_json：含 instance_id 帧同样必须 notify
 TEST_F(PlatformFrameWriterTest, WriteExtInstJsonNotifiesSubscriber) {
-    const std::string reader_name = "fw_test_ext_inst_json_reader";
+    const std::string reader_name = channel_name_ + ".ext_inst_json_reader";
     dztrader::shm::NamedSemaphore::remove(reader_name);
     dztrader::shm::NamedSemaphore sem(reader_name);
     ASSERT_TRUE(meta_->add_reader(reader_name, /*pid=*/0));

@@ -170,9 +170,9 @@ protected:
         create_event_channel(home_ / "shm");
         create_md_channel(home_ / "shm");
         strategy_id_ = dztrader::this_process::exe_stem();  // 策略身份 = 测试 exe 名
-        probe_.emplace(
-            dztrader::shm::Reader::create(dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT),
-                                          home_ / "shm", "stg_demo_test_probe"));
+        probe_.emplace(dztrader::shm::Reader::create(
+            dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT), home_ / "shm",
+            "stg_demo_test_probe_" + std::to_string(dztrader::this_process::pid())));
         done_.store(false);
         // 防挂死兜底: 正常路径用例自行 quit/shutdown, 超时则定向 SHUTDOWN + 唤醒
         rescue_ = std::thread([this] {

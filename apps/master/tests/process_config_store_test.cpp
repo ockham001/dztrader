@@ -80,7 +80,7 @@ protected:
         };
         meta_ = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
         writer_ = shm::MultiWriter::create(meta_, "test_writer");
-        reader_ = shm::Reader::create(meta_, "test_reader");
+        reader_ = shm::Reader::create(meta_, channel_name_ + ".test_reader");
         store_.emplace(
             *writer_,
             [this](const std::string& name, const nlohmann::json& full) {
