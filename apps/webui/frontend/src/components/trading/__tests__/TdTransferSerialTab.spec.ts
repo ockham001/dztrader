@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import TdTransferSerialTab from '../TdTransferSerialTab.vue'
+import { useAuthStore } from '@/stores/auth'
 import { tdApi } from '@/api/td'
 import { ApiError } from '@/api/client'
 import { subscribeTdTransfer } from '@/composables/tdTransfer'
@@ -83,6 +85,10 @@ function deferred<T>() {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  // #1179：列宽持久化适配器缺省读 auth store（按用户命名空间），组件原先不依赖 pinia，
+  // 挂载前需要激活 Pinia；存量用例未登录 → 读写无后缀键。
+  setActivePinia(createPinia())
+  localStorage.clear()
 })
 
 afterEach(() => {
@@ -90,6 +96,7 @@ afterEach(() => {
   wrapper = null
   vi.useRealTimers()
   document.body.innerHTML = ''
+  localStorage.clear()
 })
 
 describe('TdTransferSerialTab · 加载与请求口径', () => {
@@ -335,5 +342,140 @@ describe('TdTransferSerialTab · 不注册任何 WS 订阅', () => {
     expect(subscribeTdTransfer).not.toHaveBeenCalled()
     expect(subscribeTdPasswordUpdate).not.toHaveBeenCalled()
     expect(registerHandler).not.toHaveBeenCalled()
+  })
+})
+
+describe('TdTransferSerialTab · 原生表格列宽（#1179，共享列宽引擎）', () => {
+  const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
+  const PAGE_ID = 'trading-accounts:transfer-serials'
+  const COLUMNS: Array<[string, string, number]> = [
+    ['time', '时间', 108],
+    ['direction', '方向', 170],
+    ['amount', '金额', 132],
+    ['status', '状态', 170],
+    ['bank_account', '银行账号', 148],
+    ['plate_serial', '平台流水号', 130],
+    ['bank_serial', '银行流水号', 130],
+    ['future_serial', '期货流水号', 130],
+    ['error_msg', '错误信息', 170],
+  ]
+
+  beforeEach(() => {
+    useAuthStore().user = {
+      id: 1,
+      username: 'tester',
+      display_name: 'Tester',
+      email: 'tester@example.com',
+      role: 'user',
+      status: 'online',
+      created_at: '2026-08-01',
+    }
+  })
+
+  function pageWidths(): Record<string, number> {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return {}
+    const parsed = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return parsed[PAGE_ID]?.widths ?? {}
+  }
+
+  function headerWidths(w: VueWrapper): string[] {
+    return w.findAll('thead th').map(th => (th.element as HTMLElement).style.width)
+  }
+
+  it('默认自适应宽度 + 手柄语义与同源宽度（11px 字体配置、20px 水平内边距手算字面量）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(available([serialRow()]))
+    const w = mountTab()
+    await flushPromises()
+
+    // 估算回落按 ASCII 8px / 非 ASCII 13px：
+    // time(time 88)：行 '09:30:00'=64 < 88 → 88+20=108
+    // direction/status/error_msg(text 150) → 170；amount(real 112) → 112+20=132
+    // bank_account(code 110)：'6222020200112233'=16×8=128 → 128+20=148
+    // plate/bank/future_serial(code 110)：表头 65 / 值 ≤ 48 → 110+20=130
+    expect(headerWidths(w)).toEqual(COLUMNS.map(([, , width]) => `${width}px`))
+    const row = w.find('[data-test="td-transfer-serial-row"]')
+    expect(row.findAll('td').map(td => (td.element as HTMLElement).style.width))
+      .toEqual(COLUMNS.map(([, , width]) => `${width}px`))
+
+    for (const [key, label, width] of COLUMNS) {
+      const handle = w.find(`[data-test="td-transfer-serial-resize-${key}"]`)
+      expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
+      expect(handle.attributes('role')).toBe('separator')
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-valuenow')).toBe(String(width))
+    }
+    w.unmount()
+  })
+
+  it('超 640 封顶 + title 全文；未截断格无 title；TableTextCell 内层 max-width = 列宽 - 20', async () => {
+    const longError = 'x'.repeat(90)
+    const base = serialRow()
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(available([
+      serialRow({ ext: { ...base.ext, error_msg: longError } }),
+    ]))
+    const w = mountTab()
+    await flushPromises()
+
+    expect(headerWidths(w)[8]).toBe('640px')
+    const errorCell = w.find('[data-test="td-transfer-serial-error-msg"]')
+    expect((errorCell.element as HTMLElement).style.width).toBe('640px')
+    expect(errorCell.attributes('title')).toBe(longError)
+    expect((errorCell.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+    expect(w.find('[data-test="td-transfer-serial-time"]').attributes('title')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('键盘 ArrowRight / ArrowLeft 覆盖 ±16px、夹 64–1200 并落盘到 transfer-serials 页条；重挂载仍生效', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(available([serialRow()]))
+    const w = mountTab()
+    await flushPromises()
+    const handle = () => w.find('[data-test="td-transfer-serial-resize-bank_account"]')
+    expect(pageWidths()).toEqual({})
+
+    await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[4]).toBe('164px')
+    expect((w.find('[data-test="td-transfer-serial-bank-account"]').element as HTMLElement).style.width)
+      .toBe('164px')
+    expect(handle().attributes('aria-valuenow')).toBe('164')
+    expect(pageWidths()).toEqual({ bank_account: 164 })
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    expect(stored[PAGE_ID]).toMatchObject({
+      version: 1,
+      order: COLUMNS.map(([key]) => key),
+    })
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(w)[4]).toBe('148px')
+    for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(w)[4]).toBe('64px')
+    for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[4]).toBe('1200px')
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(pageWidths()).toEqual({ bank_account: 1184 })
+    w.unmount()
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(available([serialRow()]))
+    const w2 = mountTab()
+    await flushPromises()
+    expect(headerWidths(w2)[4]).toBe('1184px')
+    expect(w2.find('[data-test="td-transfer-serial-resize-bank_account"]').attributes('aria-valuenow'))
+      .toBe('1184')
+    w2.unmount()
+  })
+
+  it('双击手柄清除该列覆盖：回到自适应、页条 widths 清空该 key', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(available([serialRow()]))
+    const w = mountTab()
+    await flushPromises()
+    await w.find('[data-test="td-transfer-serial-resize-time"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[0]).toBe('124px')
+    expect(pageWidths()).toEqual({ time: 124 })
+
+    await w.find('[data-test="td-transfer-serial-resize-time"]').trigger('dblclick')
+    expect(headerWidths(w)[0]).toBe('108px')
+    expect(pageWidths()).toEqual({})
+    expect(w.find('[data-test="td-transfer-serial-resize-time"]').attributes('aria-valuenow')).toBe('108')
+    w.unmount()
   })
 })

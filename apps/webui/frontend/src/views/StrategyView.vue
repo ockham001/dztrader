@@ -17,11 +17,21 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
 import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
 import { useFieldId } from '@/composables/useFieldId'
 import { isStrategyConfig } from '@/composables/processNaming'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
@@ -63,6 +73,41 @@ function kindText(item: StrategyItem): string {
 function pidText(pid: number): string {
   return pid > 0 ? String(pid) : '—'
 }
+
+// ===== 原生表格列宽（#1179 / ADR 0095）=====
+const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '策略 ID', kind: 'code' }
+const KIND_COLUMN: NativeTableColumn = { key: 'kind', label: '类型', kind: 'text' }
+const STATE_COLUMN: NativeTableColumn = { key: 'state', label: '状态', kind: 'text' }
+const PID_COLUMN: NativeTableColumn = { key: 'pid', label: 'PID', kind: 'integer' }
+const MESSAGE_COLUMN: NativeTableColumn = { key: 'message', label: '状态说明', kind: 'text' }
+const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 420 }
+
+/** 列顺序与表体一致：非管理员不含「操作」列（固定宽工具列） */
+const strategyColumns = computed<readonly NativeTableColumn[]>(() => (
+  isAdmin.value
+    ? [NAME_COLUMN, KIND_COLUMN, STATE_COLUMN, PID_COLUMN, MESSAGE_COLUMN, ACTIONS_COLUMN]
+    : [NAME_COLUMN, KIND_COLUMN, STATE_COLUMN, PID_COLUMN, MESSAGE_COLUMN]
+))
+
+function strategyCellText(item: StrategyItem, column: NativeTableColumn): string | readonly string[] {
+  switch (column.key) {
+    case 'name': return item.name
+    case 'kind': return item.kind === 'python' ? [kindText(item), 'Python SDK 未就绪'] : kindText(item)
+    case 'state': return stateDisplay(item).text
+    case 'pid': return pidText(item.pid)
+    case 'message': return item.message || '—'
+    default: return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, StrategyItem>({
+  pageId: 'strategy:list',
+  columns: strategyColumns,
+  loadedRows: () => strategies.value,
+  cellText: strategyCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 // ===== 启停 / 移除（#1007）=====
 function actionBusy(item: StrategyItem): boolean {
@@ -641,15 +686,95 @@ function closeConsoleSettings(): void {
     </div>
 
     <div v-if="strategies.length > 0" class="ds-card strategy-view__card">
-      <table class="ds-table" data-test="strategy-table">
+      <table class="ds-table strategy-view__table" data-test="strategy-table">
         <thead>
           <tr>
-            <th scope="col">策略 ID</th>
-            <th scope="col">类型</th>
-            <th scope="col">状态</th>
-            <th scope="col">PID</th>
-            <th scope="col">状态说明</th>
-            <th v-if="isAdmin" scope="col">操作</th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(NAME_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ NAME_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(NAME_COLUMN)"
+                :label="NAME_COLUMN.label"
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="strategy-resize-name"
+                @start="columnWidths.startResize($event, NAME_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, NAME_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(NAME_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(KIND_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(KIND_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ KIND_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(KIND_COLUMN)"
+                :label="KIND_COLUMN.label"
+                :width="columnWidths.columnWidthOf(KIND_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="strategy-resize-kind"
+                @start="columnWidths.startResize($event, KIND_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, KIND_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(KIND_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(STATE_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(STATE_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ STATE_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(STATE_COLUMN)"
+                :label="STATE_COLUMN.label"
+                :width="columnWidths.columnWidthOf(STATE_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="strategy-resize-state"
+                @start="columnWidths.startResize($event, STATE_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, STATE_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(STATE_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(PID_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(PID_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ PID_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(PID_COLUMN)"
+                :label="PID_COLUMN.label"
+                :width="columnWidths.columnWidthOf(PID_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="strategy-resize-pid"
+                @start="columnWidths.startResize($event, PID_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, PID_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(PID_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(MESSAGE_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(MESSAGE_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ MESSAGE_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(MESSAGE_COLUMN)"
+                :label="MESSAGE_COLUMN.label"
+                :width="columnWidths.columnWidthOf(MESSAGE_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="strategy-resize-message"
+                @start="columnWidths.startResize($event, MESSAGE_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, MESSAGE_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(MESSAGE_COLUMN)"
+              />
+            </th>
+            <th v-if="isAdmin" scope="col" :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -659,8 +784,20 @@ function closeConsoleSettings(): void {
             data-test="strategy-row"
             :data-strategy-name="item.name"
           >
-            <td data-test="strategy-name">{{ item.name }}</td>
-            <td>
+            <td
+              data-test="strategy-name"
+              :style="columnWidths.columnWidthStyle(NAME_COLUMN)"
+              :title="columnWidths.cellTitle(item.name, NAME_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ item.name }}</TableTextCell>
+            </td>
+            <td
+              :style="columnWidths.columnWidthStyle(KIND_COLUMN)"
+              :title="columnWidths.cellTitle(strategyCellText(item, KIND_COLUMN), KIND_COLUMN)"
+            >
               <div class="strategy-view__kind">
                 <span data-test="strategy-kind">{{ kindText(item) }}</span>
                 <span
@@ -672,7 +809,10 @@ function closeConsoleSettings(): void {
                 </span>
               </div>
             </td>
-            <td>
+            <td
+              :style="columnWidths.columnWidthStyle(STATE_COLUMN)"
+              :title="columnWidths.cellTitle(stateDisplay(item).text, STATE_COLUMN)"
+            >
               <span
                 class="ds-tag"
                 :class="stateTagClass(item)"
@@ -682,9 +822,27 @@ function closeConsoleSettings(): void {
                 {{ stateDisplay(item).text }}
               </span>
             </td>
-            <td data-test="strategy-pid">{{ pidText(item.pid) }}</td>
-            <td data-test="strategy-message">{{ item.message || '—' }}</td>
-            <td v-if="isAdmin" class="strategy-view__row-actions">
+            <td
+              data-test="strategy-pid"
+              :style="columnWidths.columnWidthStyle(PID_COLUMN)"
+              :title="columnWidths.cellTitle(pidText(item.pid), PID_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(PID_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ pidText(item.pid) }}</TableTextCell>
+            </td>
+            <td
+              data-test="strategy-message"
+              :style="columnWidths.columnWidthStyle(MESSAGE_COLUMN)"
+              :title="columnWidths.cellTitle(item.message || '—', MESSAGE_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(MESSAGE_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ item.message || '—' }}</TableTextCell>
+            </td>
+            <td v-if="isAdmin" class="strategy-view__row-actions" :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)">
               <button
                 type="button"
                 class="ds-btn ds-btn--secondary ds-btn--sm"
@@ -1402,6 +1560,17 @@ function closeConsoleSettings(): void {
 
 .strategy-view__card {
   overflow-x: auto;
+}
+
+/* #1179：原生 .ds-table 默认 width:100%; min-width:720px 会把列拉伸 / 撑破容器，
+   这里按列宽内容收缩（压过 .ds-table）并给表头手柄提供绝对定位锚点。 */
+.strategy-view__table {
+  width: max-content;
+  min-width: 0;
+}
+
+.strategy-view__table th {
+  position: relative;
 }
 
 .strategy-view__kind {

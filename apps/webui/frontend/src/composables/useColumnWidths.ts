@@ -51,6 +51,8 @@ export interface UseColumnWidthsOptions<T extends ColumnWidthMetadata, TRow = un
   headerFont?: string
   /** 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400） */
   cellFont?: string
+  /** 单元格水平内边距合计（px）；缺省 = 共享引擎 `COLUMN_CELL_HORIZONTAL_PADDING`（24） */
+  horizontalPadding?: number
   /** 读取当前覆盖（key → px）；调用方的响应式状态 */
   overrides: () => Readonly<Record<string, number>>
   /** 提交覆盖（persist=false 仅内存 / true 需落盘）；无变化时调用方应保持 no-op 语义 */
@@ -100,6 +102,7 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
   const measureText = options.measureText
   const headerFont = options.headerFont
   const cellFont = options.cellFont
+  const horizontalPadding = options.horizontalPadding
   const isResizing = ref(false)
 
   let session: ResizeSession | null = null
@@ -108,11 +111,13 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
   const adaptiveWidths = computed<ReadonlyMap<string, number>>(() => {
     if (cellText === undefined) {
       return computeAdaptiveColumnWidths(
-        columns.value, [] as readonly TRow[], () => '', { measureText, headerFont, cellFont },
+        columns.value, [] as readonly TRow[], () => '',
+        { measureText, headerFont, cellFont, horizontalPadding },
       )
     }
     return computeAdaptiveColumnWidths(
-      columns.value, loadedRows.value, cellText, { measureText, headerFont, cellFont },
+      columns.value, loadedRows.value, cellText,
+      { measureText, headerFont, cellFont, horizontalPadding },
     )
   })
 
@@ -120,7 +125,7 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
     const fromMap = adaptiveWidths.value.get(column.key)
     if (fromMap !== undefined) return fromMap
     // 不在当前列集合里的列（如已移除的列对象）：按自身元数据、无行兜底自适应
-    return adaptiveColumnWidth(column, [], { measureText, headerFont, cellFont })
+    return adaptiveColumnWidth(column, [], { measureText, headerFont, cellFont, horizontalPadding })
   }
 
   function columnWidthOf(column: T): number {

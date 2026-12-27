@@ -19,10 +19,12 @@
 import type { ComponentPublicInstance } from 'vue'
 import { computed, ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import Modal from '@/components/shared/Modal.vue'
 import MoreMenu from '@/components/shared/MoreMenu.vue'
 import type { MoreMenuItem } from '@/components/shared/MoreMenu.vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
 import TdAccountFormModal from '@/components/trading/TdAccountFormModal.vue'
 import TdAccountPasswordDialog from '@/components/trading/TdAccountPasswordDialog.vue'
 import TdAccountTransferDialog from '@/components/trading/TdAccountTransferDialog.vue'
@@ -42,8 +44,17 @@ import {
   isTdAccountReady,
   tdAccountStatusView,
 } from '@/composables/tdAccountSession'
+import { statusIndicatorText } from '@/composables/statusIndicatorText'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import {
   toastTdLogoutResult,
   toastTradingPausedResult,
@@ -578,6 +589,79 @@ function loginTimeText(row: TdAccountRow): string {
   return text === '' ? TD_UNAVAILABLE_TEXT : text
 }
 
+// ===== 原生表格列宽（#1179 / ADR 0095）=====
+const ACCOUNT_COLUMN: NativeTableColumn = {
+  key: 'account', label: '账户名称', kind: 'text', minWidth: 200,
+}
+const ENABLED_COLUMN: NativeTableColumn = { key: 'enabled', label: '启用', kind: 'text' }
+const STATUS_COLUMN: NativeTableColumn = {
+  key: 'status', label: '状态', kind: 'text', minWidth: 160,
+}
+const DAY_COLUMN: NativeTableColumn = { key: 'day', label: '交易日', kind: 'date', minWidth: 88 }
+const TIME_COLUMN: NativeTableColumn = { key: 'time', label: '登录时间', kind: 'time', minWidth: 72 }
+const ACTIONS_COLUMN: NativeTableColumn = {
+  key: 'actions', label: '操作', kind: 'text', fixedWidth: 360,
+}
+const ACCOUNT_COLUMNS: readonly NativeTableColumn[] = [
+  ACCOUNT_COLUMN, ENABLED_COLUMN, STATUS_COLUMN, DAY_COLUMN, TIME_COLUMN, ACTIONS_COLUMN,
+]
+
+/** 账户名称列展示文本：展示名、不同时账户 ID 副行、风控 / 暂停交易徽标（各行取最宽） */
+function accountCellText(row: TdAccountRow): readonly string[] {
+  const displayName = store.displayName(row.account_id)
+  const lines = [displayName]
+  if (displayName !== row.account_id) lines.push(row.account_id)
+  if (row.riskControlEnabled) lines.push('风控')
+  if (row.tradingPaused) lines.push('暂停交易')
+  return lines
+}
+
+function enabledCellText(row: TdAccountRow): string {
+  return row.enabled ? '已启用' : '已禁用'
+}
+
+/**
+ * 状态徽章文案：与模板 `StatusIndicator` 的 props 逐项一致（`v-bind="tdAccountStatusView(row)"`
+ * + 显式 `loading-text="登录中"` / `done-text="已登录"` / 默认 `failed-text="失败"`），经
+ * `statusIndicatorText` 同一份判定推导；测宽 / title 与实际徽章文案同源（#1175 单一口径）。
+ */
+function statusBadgeText(row: TdAccountRow): string {
+  return statusIndicatorText({
+    ...tdAccountStatusView(row),
+    loadingText: '登录中',
+    doneText: '已登录',
+    failedText: '失败',
+  })
+}
+
+/** 状态列展示文本：徽章文案、失败阶段、上次失败、结算单未确认（非空项各行取最宽） */
+function statusCellText(row: TdAccountRow): readonly string[] {
+  return [
+    statusBadgeText(row),
+    statusMetaText(row),
+    row.lastError ? lastErrorText(row.lastError) : '',
+    row.settlementUnconfirmed ? '结算单未确认' : '',
+  ].filter(line => line !== '')
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, TdAccountRow>({
+  pageId: 'trading-accounts:interface-accounts',
+  columns: ACCOUNT_COLUMNS,
+  loadedRows: () => props.tdInterface.accounts,
+  cellText: (row, column) => {
+    switch (column.key) {
+      case 'account': return accountCellText(row)
+      case 'enabled': return enabledCellText(row)
+      case 'status': return statusCellText(row)
+      case 'day': return tradingDayText(row)
+      case 'time': return loginTimeText(row)
+      default: return ''
+    }
+  },
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
 // ===== 修改密码（#931；契约 rest §2.9.18）与出入金（#932；契约 rest §2.9.19）=====
 
 /**
@@ -727,12 +811,101 @@ function closeTransferDialog(): void {
         <table class="ds-table td-card__table">
           <thead>
             <tr>
-              <th>账户名称</th>
-              <th>启用</th>
-              <th class="td-card__col-status">状态</th>
-              <th class="td-card__num td-card__col-day">交易日</th>
-              <th class="td-card__num td-card__col-time">登录时间</th>
-              <th class="td-card__col-actions">操作</th>
+              <th :style="columnWidths.columnWidthStyle(ACCOUNT_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(ACCOUNT_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ ACCOUNT_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(ACCOUNT_COLUMN)"
+                  :label="ACCOUNT_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(ACCOUNT_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="td-account-resize-account"
+                  @start="columnWidths.startResize($event, ACCOUNT_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, ACCOUNT_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(ACCOUNT_COLUMN)"
+                />
+              </th>
+              <th :style="columnWidths.columnWidthStyle(ENABLED_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(ENABLED_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ ENABLED_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(ENABLED_COLUMN)"
+                  :label="ENABLED_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(ENABLED_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="td-account-resize-enabled"
+                  @start="columnWidths.startResize($event, ENABLED_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, ENABLED_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(ENABLED_COLUMN)"
+                />
+              </th>
+              <th class="td-card__col-status" :style="columnWidths.columnWidthStyle(STATUS_COLUMN)">
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ STATUS_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(STATUS_COLUMN)"
+                  :label="STATUS_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="td-account-resize-status"
+                  @start="columnWidths.startResize($event, STATUS_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, STATUS_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(STATUS_COLUMN)"
+                />
+              </th>
+              <th
+                class="td-card__num td-card__col-day"
+                :style="columnWidths.columnWidthStyle(DAY_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(DAY_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ DAY_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(DAY_COLUMN)"
+                  :label="DAY_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(DAY_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="td-account-resize-day"
+                  @start="columnWidths.startResize($event, DAY_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, DAY_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(DAY_COLUMN)"
+                />
+              </th>
+              <th
+                class="td-card__num td-card__col-time"
+                :style="columnWidths.columnWidthStyle(TIME_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(TIME_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ TIME_COLUMN.label }}</TableTextCell>
+                <ColumnResizeHandle
+                  v-if="columnWidths.isColumnResizable(TIME_COLUMN)"
+                  :label="TIME_COLUMN.label"
+                  :width="columnWidths.columnWidthOf(TIME_COLUMN)"
+                  :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                  :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                  test-id="td-account-resize-time"
+                  @start="columnWidths.startResize($event, TIME_COLUMN)"
+                  @nudge="columnWidths.nudgeWidth($event, TIME_COLUMN)"
+                  @reset="columnWidths.resetColumnWidth(TIME_COLUMN)"
+                />
+              </th>
+              <th
+                class="td-card__col-actions"
+                :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)"
+              >操作</th>
             </tr>
           </thead>
           <tbody>
@@ -746,73 +919,114 @@ function closeTransferDialog(): void {
               }"
               :data-test="`td-account-row-${row.account_id}`"
             >
-              <td>
-                <div class="td-card__account-cell">
-                  <div class="td-card__account-names">
-                    <!-- 主显展示名（空名回落 id，ADR 0056 决策 3/9）；名字与 id 不同时 id 作副行小字保留可查 -->
-                    <span class="td-card__account-name" data-test="td-account-name">{{ store.displayName(row.account_id) }}</span>
+              <td
+                :style="columnWidths.columnWidthStyle(ACCOUNT_COLUMN)"
+                :title="columnWidths.cellTitle(accountCellText(row), ACCOUNT_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(ACCOUNT_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >
+                  <div class="td-card__account-cell">
+                    <div class="td-card__account-names">
+                      <!-- 主显展示名（空名回落 id，ADR 0056 决策 3/9）；名字与 id 不同时 id 作副行小字保留可查 -->
+                      <span class="td-card__account-name" data-test="td-account-name">{{ store.displayName(row.account_id) }}</span>
+                      <span
+                        v-if="store.displayName(row.account_id) !== row.account_id"
+                        class="td-card__account-id"
+                        data-test="td-account-id"
+                      >{{ row.account_id }}</span>
+                    </div>
+                    <span v-if="row.riskControlEnabled" class="ds-tag td-card__badge">风控</span>
+                    <!-- 暂停交易（#586 / 合规 5.5.1）：必须在账户行上可见——「这个账户为什么下不
+                         进单」的唯一答案在这里。文案用「暂停交易」而不是「已停用」：会话仍在线、
+                         撤单仍可用，说成停用会让用户以为要重新登录。 -->
                     <span
-                      v-if="store.displayName(row.account_id) !== row.account_id"
-                      class="td-card__account-id"
-                      data-test="td-account-id"
-                    >{{ row.account_id }}</span>
+                      v-if="row.tradingPaused"
+                      class="ds-tag td-card__badge td-card__badge--muted"
+                      data-test="td-account-paused"
+                      title="暂停交易：新报单被本地拒绝；撤单不受影响"
+                    >暂停交易</span>
                   </div>
-                  <span v-if="row.riskControlEnabled" class="ds-tag td-card__badge">风控</span>
-                  <!-- 暂停交易（#586 / 合规 5.5.1）：必须在账户行上可见——「这个账户为什么下不
-                       进单」的唯一答案在这里。文案用「暂停交易」而不是「已停用」：会话仍在线、
-                       撤单仍可用，说成停用会让用户以为要重新登录。 -->
-                  <span
-                    v-if="row.tradingPaused"
-                    class="ds-tag td-card__badge td-card__badge--muted"
-                    data-test="td-account-paused"
-                    title="暂停交易：新报单被本地拒绝；撤单不受影响"
-                  >暂停交易</span>
-                </div>
+                </TableTextCell>
               </td>
-              <td>
+              <td
+                :style="columnWidths.columnWidthStyle(ENABLED_COLUMN)"
+                :title="columnWidths.cellTitle(enabledCellText(row), ENABLED_COLUMN)"
+              >
                 <span class="ds-tag" :class="row.enabled ? '' : 'td-card__badge--muted'" data-test="td-account-enabled">
                   {{ row.enabled ? '已启用' : '已禁用' }}
                 </span>
               </td>
-              <td class="td-card__col-status">
-                <div class="td-card__status" :title="statusTitle(row)" data-test="td-account-status">
-                  <StatusIndicator
-                    v-bind="tdAccountStatusView(row)"
-                    :mini="true"
-                    loading-text="登录中"
-                    done-text="已登录"
-                    data-test="td-account-state"
-                  />
-                </div>
-                <!-- 失败态：保留阶段文案作为次级信息（#509 2a）——徽章只说「失败」，
-                     具体停在哪一段（认证失败/结算单确认失败…）由这一行回答 -->
-                <div
-                  v-if="statusMetaText(row)"
-                  class="td-card__account-meta"
-                  data-test="td-account-status-desc"
-                >{{ statusMetaText(row) }}</div>
-                <!-- 契约 td-status §2.5 前端义务③：持久展示上次登录链失败的原因 + 时间。
-                     失败停在失败态后 state/progress 都不会再变，这一行是用户事后回看的唯一入口；
-                     原因空时按 code 映射中文，绝不展示 snake_case 机器码。 -->
-                <div
-                  v-if="row.lastError"
-                  class="td-card__account-meta td-card__account-meta--warn"
-                  :title="lastErrorTitle(row.lastError)"
-                  :data-test="`td-last-error-${row.account_id}`"
-                >{{ lastErrorText(row.lastError) }}</div>
-                <!-- #790：本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）——两次
-                     结算确认尝试均无响应后继续登录链。与「上次失败」独立成行：前者是当前会话
-                     的降级（会话仍在运行、下单可能被拒），后者是历史失败原因，两者可同时存在。 -->
-                <div
-                  v-if="row.settlementUnconfirmed"
-                  class="td-card__account-meta td-card__account-meta--warn"
-                  title="本次登录未收到柜台结算单确认响应，下单可能被拒；下一次登录会重新确认"
-                  :data-test="`td-settlement-unconfirmed-${row.account_id}`"
-                >结算单未确认</div>
+              <td
+                class="td-card__col-status"
+                :style="columnWidths.columnWidthStyle(STATUS_COLUMN)"
+                :title="columnWidths.cellTitle(statusCellText(row), STATUS_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >
+                  <div class="td-card__status" :title="statusTitle(row)" data-test="td-account-status">
+                    <StatusIndicator
+                      v-bind="tdAccountStatusView(row)"
+                      :mini="true"
+                      loading-text="登录中"
+                      done-text="已登录"
+                      data-test="td-account-state"
+                    />
+                  </div>
+                  <!-- 失败态：保留阶段文案作为次级信息（#509 2a）——徽章只说「失败」，
+                       具体停在哪一段（认证失败/结算单确认失败…）由这一行回答 -->
+                  <div
+                    v-if="statusMetaText(row)"
+                    class="td-card__account-meta"
+                    data-test="td-account-status-desc"
+                  >{{ statusMetaText(row) }}</div>
+                  <!-- 契约 td-status §2.5 前端义务③：持久展示上次登录链失败的原因 + 时间。
+                       失败停在失败态后 state/progress 都不会再变，这一行是用户事后回看的唯一入口；
+                       原因空时按 code 映射中文，绝不展示 snake_case 机器码。 -->
+                  <div
+                    v-if="row.lastError"
+                    class="td-card__account-meta td-card__account-meta--warn"
+                    :title="lastErrorTitle(row.lastError)"
+                    :data-test="`td-last-error-${row.account_id}`"
+                  >{{ lastErrorText(row.lastError) }}</div>
+                  <!-- #790：本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）——两次
+                       结算确认尝试均无响应后继续登录链。与「上次失败」独立成行：前者是当前会话
+                       的降级（会话仍在运行、下单可能被拒），后者是历史失败原因，两者可同时存在。 -->
+                  <div
+                    v-if="row.settlementUnconfirmed"
+                    class="td-card__account-meta td-card__account-meta--warn"
+                    title="本次登录未收到柜台结算单确认响应，下单可能被拒；下一次登录会重新确认"
+                    :data-test="`td-settlement-unconfirmed-${row.account_id}`"
+                  >结算单未确认</div>
+                </TableTextCell>
               </td>
-              <td class="td-card__mono td-card__num td-card__col-day">{{ tradingDayText(row) }}</td>
-              <td class="td-card__mono td-card__num td-card__col-time">{{ loginTimeText(row) }}</td>
-              <td class="td-card__col-actions">
+              <td
+                class="td-card__mono td-card__num td-card__col-day"
+                :style="columnWidths.columnWidthStyle(DAY_COLUMN)"
+                :title="columnWidths.cellTitle(tradingDayText(row), DAY_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(DAY_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ tradingDayText(row) }}</TableTextCell>
+              </td>
+              <td
+                class="td-card__mono td-card__num td-card__col-time"
+                :style="columnWidths.columnWidthStyle(TIME_COLUMN)"
+                :title="columnWidths.cellTitle(loginTimeText(row), TIME_COLUMN)"
+              >
+                <TableTextCell
+                  :width="columnWidths.columnWidthOf(TIME_COLUMN)"
+                  :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                >{{ loginTimeText(row) }}</TableTextCell>
+              </td>
+              <td
+                class="td-card__col-actions"
+                :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)"
+              >
                 <div class="td-card__row-actions">
                   <!-- 会话控制（ADR 0051 决策 2：双按钮固定位置、始终渲染只切 disabled）：
                        登录仅在完全未登录可用，登出在任意非未登录态可用（含强制中断）。
@@ -1169,26 +1383,23 @@ function closeTransferDialog(): void {
   min-width: 0;
 }
 
+/* #1179：原生 .ds-table 默认 width:100%; min-width:720px 会拉伸列宽 / 撑破卡片，
+   按列宽内容收缩（压过 .ds-table）并给表头手柄提供绝对定位锚点。 */
 .td-card__table {
-  min-width: 100%;
+  width: max-content;
+  min-width: 0;
+}
+
+.td-card__table th {
+  position: relative;
 }
 
 .td-card__col-actions {
   text-align: right;
 }
 
-/* 状态 / 数值列的固定下限（#509 2c）：进度条 + 文案、YYYY-MM-DD 与 HH:MM:SS 都不逐字换行 */
-.td-card__col-status {
-  min-width: 160px;
-}
-
-.td-card__col-day {
-  min-width: 88px;
-}
-
-.td-card__col-time {
-  min-width: 72px;
-}
+/* 状态 / 数值列的最小宽（#509 2c）：进度条 + 文案、YYYY-MM-DD 与 HH:MM:SS 都不逐字换行。
+   #1179 起由列元数据 `minWidth` 承担（同一事实不留两处），模板 class 保留为样式钩子。 */
 
 /* 数值型列右对齐（DESIGN.md「表格」：数字列右对齐 + 等宽数字，与表头一致） */
 .td-card__num {
@@ -1209,6 +1420,7 @@ function closeTransferDialog(): void {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
+  min-width: 0;
 }
 
 /* 展示名主行 + 账户 ID 副行（ADR 0056 决策 9：主显 name，id 保留可查） */
@@ -1230,6 +1442,15 @@ function closeTransferDialog(): void {
   font-variant-numeric: tabular-nums;
 }
 
+/* #1179：账户名称 / ID 在窄列宽下省略（title 由 td 的 cellTitle 在截断时给出全文） */
+.td-card__account-name,
+.td-card__account-id {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .td-card__badge {
   font-size: var(--body-xs-font-size);
 }
@@ -1239,6 +1460,10 @@ function closeTransferDialog(): void {
 }
 
 .td-card__account-meta {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--body-xs-font-size);
   color: var(--text-tertiary);
 }

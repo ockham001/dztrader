@@ -19,10 +19,16 @@ import { COLUMN_CELL_HORIZONTAL_PADDING } from '@/composables/columnWidthEngine'
 const props = defineProps<{
   /** 该列当前生效宽度（px，与 th/td 的 `width` 同源：覆盖优先于自适应） */
   width: number
+  /**
+   * 单元格水平内边距合计（px）；缺省 `COLUMN_CELL_HORIZONTAL_PADDING`（24，仪表盘 / 交易
+   * 数据页口径）。原生 `.ds-table` 水平内边距 20px（`NATIVE_TABLE_CELL_HORIZONTAL_PADDING`，
+   * `--spacer-8` = 10px ×2）时传 20，使内层 `max-width = 列宽 - 20` 与实际内容宽一致（#1179）。
+   */
+  horizontalPadding?: number
 }>()
 
 const cellStyle = computed(() => ({
-  maxWidth: `${Math.max(0, props.width - COLUMN_CELL_HORIZONTAL_PADDING)}px`,
+  maxWidth: `${Math.max(0, props.width - (props.horizontalPadding ?? COLUMN_CELL_HORIZONTAL_PADDING))}px`,
 }))
 </script>
 

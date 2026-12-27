@@ -16,10 +16,21 @@
  */
 import { computed } from 'vue'
 import RiskCard from '@/components/risk/RiskCard.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
 import { useTdRiskStatsStore } from '@/stores/tdRiskStats'
 import { useTdStatsStore } from '@/stores/tdStats'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
+import type { TdRiskStatsAccount } from '@/types/api'
 
 const riskStore = useTdRiskStatsStore()
 const tdStats = useTdStatsStore()
@@ -60,6 +71,51 @@ const duplicateCancelText = computed<string>(() => countersPlaceholder.value
 const parentOrderText = computed<string>(() => countText(tdStats.values?.total_orders))
 
 const accountRows = computed(() => riskStore.accounts)
+
+// ===== #1179 列宽（共享引擎本地模式：只接列宽，列顺序由声明决定） =====
+const accountColumn: NativeTableColumn = { key: 'account', label: '账户', kind: 'text' }
+const orderColumn: NativeTableColumn = { key: 'order', label: '报单', kind: 'integer' }
+const cancelColumn: NativeTableColumn = { key: 'cancel', label: '撤单', kind: 'integer' }
+const duplicateOpenColumn: NativeTableColumn = { key: 'dup_open', label: '重复开仓', kind: 'integer' }
+const duplicateCloseColumn: NativeTableColumn = { key: 'dup_close', label: '重复平仓', kind: 'integer' }
+const duplicateCancelColumn: NativeTableColumn = { key: 'dup_cancel', label: '重复撤单', kind: 'integer' }
+const columns: readonly NativeTableColumn[] = [
+  accountColumn,
+  orderColumn,
+  cancelColumn,
+  duplicateOpenColumn,
+  duplicateCloseColumn,
+  duplicateCancelColumn,
+]
+
+/** 行 → 该列展示文本（与模板逐字一致） */
+function statsCellText(account: TdRiskStatsAccount, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'account':
+      return tdAccounts.displayName(account.account_id)
+    case 'order':
+      return String(account.order_count)
+    case 'cancel':
+      return String(account.cancel_count)
+    case 'dup_open':
+      return String(account.duplicate_open_count)
+    case 'dup_close':
+      return String(account.duplicate_close_count)
+    case 'dup_cancel':
+      return String(account.duplicate_cancel_count)
+    default:
+      return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, TdRiskStatsAccount>({
+  pageId: 'risk:stats-accounts',
+  columns,
+  loadedRows: accountRows,
+  cellText: statsCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 </script>
 
 <template>
@@ -154,12 +210,102 @@ const accountRows = computed(() => riskStore.accounts)
       >
         <thead>
           <tr>
-            <th>账户</th>
-            <th class="risk-stats__col-num">报单</th>
-            <th class="risk-stats__col-num">撤单</th>
-            <th class="risk-stats__col-num">重复开仓</th>
-            <th class="risk-stats__col-num">重复平仓</th>
-            <th class="risk-stats__col-num">重复撤单</th>
+            <th :style="columnWidths.columnWidthStyle(accountColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(accountColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ accountColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="accountColumn.label"
+                :width="columnWidths.columnWidthOf(accountColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-account"
+                @start="columnWidths.startResize($event, accountColumn)"
+                @nudge="columnWidths.nudgeWidth($event, accountColumn)"
+                @reset="columnWidths.resetColumnWidth(accountColumn)"
+              />
+            </th>
+            <th class="risk-stats__col-num" :style="columnWidths.columnWidthStyle(orderColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(orderColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ orderColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="orderColumn.label"
+                :width="columnWidths.columnWidthOf(orderColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-order"
+                @start="columnWidths.startResize($event, orderColumn)"
+                @nudge="columnWidths.nudgeWidth($event, orderColumn)"
+                @reset="columnWidths.resetColumnWidth(orderColumn)"
+              />
+            </th>
+            <th class="risk-stats__col-num" :style="columnWidths.columnWidthStyle(cancelColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(cancelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ cancelColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="cancelColumn.label"
+                :width="columnWidths.columnWidthOf(cancelColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-cancel"
+                @start="columnWidths.startResize($event, cancelColumn)"
+                @nudge="columnWidths.nudgeWidth($event, cancelColumn)"
+                @reset="columnWidths.resetColumnWidth(cancelColumn)"
+              />
+            </th>
+            <th class="risk-stats__col-num" :style="columnWidths.columnWidthStyle(duplicateOpenColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateOpenColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ duplicateOpenColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="duplicateOpenColumn.label"
+                :width="columnWidths.columnWidthOf(duplicateOpenColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-dup_open"
+                @start="columnWidths.startResize($event, duplicateOpenColumn)"
+                @nudge="columnWidths.nudgeWidth($event, duplicateOpenColumn)"
+                @reset="columnWidths.resetColumnWidth(duplicateOpenColumn)"
+              />
+            </th>
+            <th class="risk-stats__col-num" :style="columnWidths.columnWidthStyle(duplicateCloseColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateCloseColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ duplicateCloseColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="duplicateCloseColumn.label"
+                :width="columnWidths.columnWidthOf(duplicateCloseColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-dup_close"
+                @start="columnWidths.startResize($event, duplicateCloseColumn)"
+                @nudge="columnWidths.nudgeWidth($event, duplicateCloseColumn)"
+                @reset="columnWidths.resetColumnWidth(duplicateCloseColumn)"
+              />
+            </th>
+            <th class="risk-stats__col-num" :style="columnWidths.columnWidthStyle(duplicateCancelColumn)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateCancelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ duplicateCancelColumn.label }}</TableTextCell>
+              <ColumnResizeHandle
+                :label="duplicateCancelColumn.label"
+                :width="columnWidths.columnWidthOf(duplicateCancelColumn)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="risk-stats-resize-dup_cancel"
+                @start="columnWidths.startResize($event, duplicateCancelColumn)"
+                @nudge="columnWidths.nudgeWidth($event, duplicateCancelColumn)"
+                @reset="columnWidths.resetColumnWidth(duplicateCancelColumn)"
+              />
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -168,12 +314,65 @@ const accountRows = computed(() => riskStore.accounts)
             :key="account.account_id"
             :data-test="`risk-account-row-${account.account_id}`"
           >
-            <td>{{ tdAccounts.displayName(account.account_id) }}</td>
-            <td class="risk-stats__num-cell">{{ account.order_count }}</td>
-            <td class="risk-stats__num-cell">{{ account.cancel_count }}</td>
-            <td class="risk-stats__num-cell">{{ account.duplicate_open_count }}</td>
-            <td class="risk-stats__num-cell">{{ account.duplicate_close_count }}</td>
-            <td class="risk-stats__num-cell">{{ account.duplicate_cancel_count }}</td>
+            <td
+              :style="columnWidths.columnWidthStyle(accountColumn)"
+              :title="columnWidths.cellTitle(tdAccounts.displayName(account.account_id), accountColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(accountColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ tdAccounts.displayName(account.account_id) }}</TableTextCell>
+            </td>
+            <td
+              class="risk-stats__num-cell"
+              :style="columnWidths.columnWidthStyle(orderColumn)"
+              :title="columnWidths.cellTitle(String(account.order_count), orderColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(orderColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ account.order_count }}</TableTextCell>
+            </td>
+            <td
+              class="risk-stats__num-cell"
+              :style="columnWidths.columnWidthStyle(cancelColumn)"
+              :title="columnWidths.cellTitle(String(account.cancel_count), cancelColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(cancelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ account.cancel_count }}</TableTextCell>
+            </td>
+            <td
+              class="risk-stats__num-cell"
+              :style="columnWidths.columnWidthStyle(duplicateOpenColumn)"
+              :title="columnWidths.cellTitle(String(account.duplicate_open_count), duplicateOpenColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateOpenColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ account.duplicate_open_count }}</TableTextCell>
+            </td>
+            <td
+              class="risk-stats__num-cell"
+              :style="columnWidths.columnWidthStyle(duplicateCloseColumn)"
+              :title="columnWidths.cellTitle(String(account.duplicate_close_count), duplicateCloseColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateCloseColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ account.duplicate_close_count }}</TableTextCell>
+            </td>
+            <td
+              class="risk-stats__num-cell"
+              :style="columnWidths.columnWidthStyle(duplicateCancelColumn)"
+              :title="columnWidths.cellTitle(String(account.duplicate_cancel_count), duplicateCancelColumn)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(duplicateCancelColumn)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ account.duplicate_cancel_count }}</TableTextCell>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -263,7 +462,12 @@ const accountRows = computed(() => riskStore.accounts)
 }
 
 .risk-stats__table {
+  width: max-content;
   min-width: 0;
+}
+
+.risk-stats__table th {
+  position: relative;
 }
 
 .risk-stats__col-num,
