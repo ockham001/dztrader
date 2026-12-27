@@ -37,6 +37,18 @@ Json invalid_refresh_token_body() {
     return login_error_body("invalid_refresh_token", "invalid refresh token");
 }
 
+/// 字节序列 → 小写十六进制串（刷新令牌明文编码与 SHA-256 摘要共用）。
+std::string to_hex(const unsigned char* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+        out.push_back(kHex[data[i] & 0x0F]);
+    }
+    return out;
+}
+
 /// 生成刷新令牌明文：32 字节密码学随机数（RAND_bytes）→ 64 位小写 hex 高熵不透明串。
 /// 明文绝不落库、不进日志、不进错误消息（契约 rest §1「访问令牌与刷新令牌」/ ADR 0094）。
 std::string generate_refresh_token() {
@@ -45,14 +57,7 @@ std::string generate_refresh_token() {
     if (RAND_bytes(bytes, static_cast<int>(kRefreshTokenBytes)) != 1) {
         throw std::runtime_error("rand bytes failed");
     }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(kRefreshTokenBytes * 2);
-    for (const unsigned char b : bytes) {
-        out.push_back(kHex[(b >> 4) & 0x0F]);
-        out.push_back(kHex[b & 0x0F]);
-    }
-    return out;
+    return to_hex(bytes, kRefreshTokenBytes);
 }
 
 /// 刷新令牌存储哈希（契约 rest §2.1 `refresh_tokens.token_hash`）：SHA-256 小写 hex（64 位）。
@@ -63,14 +68,7 @@ std::string refresh_token_hash(const std::string& token) {
         digest_len != 32) {
         throw std::runtime_error("refresh token hash failed");
     }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (unsigned int i = 0; i < digest_len; ++i) {
-        out.push_back(kHex[(digest[i] >> 4) & 0x0F]);
-        out.push_back(kHex[digest[i] & 0x0F]);
-    }
-    return out;
+    return to_hex(digest, digest_len);
 }
 
 /// 解析刷新 / 登出共用的请求体（契约 rest §2.1）：必须是 JSON 对象且 `refresh_token` 字段

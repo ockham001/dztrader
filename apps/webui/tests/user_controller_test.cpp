@@ -222,6 +222,26 @@ TEST_F(UserControllerTest, UpdateDemotingAdminToUserKicksUser) {
     EXPECT_FALSE(repo_->validate_refresh_token("hash_admin_refresh", now).has_value());
 }
 
+TEST_F(UserControllerTest, UpdatePromotingUserToAdminBumpsVersionAndKicks) {
+    const auto before = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(before.has_value());
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    ASSERT_TRUE(repo_->insert_refresh_token("hash_user_promote_refresh", "regular",
+                                            before->token_version, now + 3600, now));
+    // 角色变化（含 user→admin 升权）同样作废既有会话并踢 WS，避免旧会话停在旧权限缓存
+    auto req = admin_req();
+    req->setBody(R"({"display_name":"Regular","email":"reg@test.com","role":"admin"})");
+    auto resp = invoke(&UserCtrl::update, req, user_id_);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    ASSERT_EQ(notifier_->kicked.size(), 1u);
+    EXPECT_EQ(notifier_->kicked[0], "regular");
+    const auto after = repo_->get_user_by_id(user_id_);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->role, "admin");
+    EXPECT_EQ(after->token_version, before->token_version + 1);
+    EXPECT_FALSE(repo_->validate_refresh_token("hash_user_promote_refresh", now).has_value());
+}
+
 TEST_F(UserControllerTest, UpdateKeepingNonAdminRoleDoesNotKick) {
     const auto before = repo_->get_user_by_id(user_id_);
     ASSERT_TRUE(before.has_value());

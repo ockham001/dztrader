@@ -266,7 +266,8 @@ public:
                               int64_t token_version,
                               int64_t expires_at,
                               int64_t created_at);
-    /// 按 `token_hash` 读回一行（含已吊销 / 已轮换行），供校验与测试断言。
+    /// 按 `token_hash` 读回一行（含已吊销 / 已轮换行）：持久层只读查询 API
+    /// （供状态核对与审计断言；有效令牌校验走 `validate_refresh_token`）。
     std::optional<RefreshTokenRow> get_refresh_token(const std::string& token_hash);
     /// 有效刷新令牌校验（契约 rest §2.1）：单条 SQL 一次检查全部条件——行存在、
     /// `revoked_at IS NULL`、`expires_at > now`（严格大于）、行 `token_version` 等于该用户

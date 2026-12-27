@@ -1356,7 +1356,9 @@ bool Repository::rotate_refresh_token(const std::string& old_hash,
                                       int64_t now) {
     std::scoped_lock lk(mutex_);
     // 单事务：旧行吊销 + 新行插入要么全生效要么全回滚，并发轮换同一令牌只有一个能成功
-    sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return false;
+    }
     const auto rollback = [this] { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); };
 
     sqlite3_stmt* stmt = nullptr;

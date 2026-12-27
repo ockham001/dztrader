@@ -227,7 +227,8 @@ void SettingsCtrl::set_webui(
         callback(error_response(drogon::k400BadRequest, "notify_cache_size must be <= 1000000"));
         return;
     }
-    // 持久化 + 热生效 (token_ttl_sec 运行期直接改共享持有者; notify_cache_size 重启生效)
+    // 持久化 + 热生效 (token_ttl_sec / refresh_ttl_sec 运行期直接改共享持有者；
+    // notify_cache_size 重启生效)
     try {
         save_webui_json(webui_config_path_, body);
     } catch (const std::exception& e) {
