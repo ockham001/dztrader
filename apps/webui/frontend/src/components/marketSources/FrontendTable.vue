@@ -40,7 +40,10 @@ const columns: readonly NativeTableColumn[] = [enabledColumn, addressColumn, lab
 
 const loadedRows = computed<BrokerFrontend[]>(() => props.broker.frontends)
 
-/** 行 → 该列展示文本（与模板逐字一致；控件 / 固定宽列不参与文本测宽） */
+/**
+ * 行 → 该列展示文本（与模板逐字一致）：地址列按 input 值测宽（带输入控件、声明 minWidth 260
+ * 不被压扁）；标签列按展示文本测宽；固定宽列（启用 / 操作）不参与文本测宽。
+ */
 function frontendCellText(fe: BrokerFrontend, column: NativeTableColumn): string {
   switch (column.key) {
     case 'address':

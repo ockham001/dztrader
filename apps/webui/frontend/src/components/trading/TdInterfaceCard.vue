@@ -44,6 +44,7 @@ import {
   isTdAccountReady,
   tdAccountStatusView,
 } from '@/composables/tdAccountSession'
+import { statusIndicatorText } from '@/composables/statusIndicatorText'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import {
@@ -619,10 +620,24 @@ function enabledCellText(row: TdAccountRow): string {
   return row.enabled ? '已启用' : '已禁用'
 }
 
-/** 状态列展示文本：状态文案、失败阶段、上次失败、结算单未确认（非空项各行取最宽） */
+/**
+ * 状态徽章文案：与模板 `StatusIndicator` 的 props 逐项一致（`v-bind="tdAccountStatusView(row)"`
+ * + 显式 `loading-text="登录中"` / `done-text="已登录"` / 默认 `failed-text="失败"`），经
+ * `statusIndicatorText` 同一份判定推导；测宽 / title 与实际徽章文案同源（#1175 单一口径）。
+ */
+function statusBadgeText(row: TdAccountRow): string {
+  return statusIndicatorText({
+    ...tdAccountStatusView(row),
+    loadingText: '登录中',
+    doneText: '已登录',
+    failedText: '失败',
+  })
+}
+
+/** 状态列展示文本：徽章文案、失败阶段、上次失败、结算单未确认（非空项各行取最宽） */
 function statusCellText(row: TdAccountRow): readonly string[] {
   return [
-    tdStateText(row.status?.state),
+    statusBadgeText(row),
     statusMetaText(row),
     row.lastError ? lastErrorText(row.lastError) : '',
     row.settlementUnconfirmed ? '结算单未确认' : '',

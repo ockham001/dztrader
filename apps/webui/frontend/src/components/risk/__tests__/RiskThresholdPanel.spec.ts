@@ -338,33 +338,43 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     expect(alertStateTd.find('[data-test="risk-reached-order"]').exists()).toBe(true)
   })
 
-  it('超 640 封顶 + title（阈值设置表）：长生效值 640px、该格 title 全文、内层 max-width 620px；短格无 title', () => {
-    const longValue = 'x'.repeat(90)
-    seedAccount({
-      order_count: longValue as unknown as number,
-      order_cancel_count: 20,
-      duplicate_count: 5,
-    })
+  it('截断才挂 title 全文（窄覆盖下）；未截断格不给 title；双击回自适应后 title 消失', async () => {
+    // 本面板两张表的可测文本只有固定短文案（指标名 / 未设置（不检查）/ 已达阈值 / 数值列），
+    // 生产数据不会自然超过 640px 上限；640 封顶与 title 判据由共享引擎 S3 用例覆盖，这里用
+    // 用户收窄覆盖到下限 64 验证「截断才给 title、未截断不给 title」在两张表都生效。
     const wrapper = mountPanel()
-    expect(headWidths(wrapper, 'risk-threshold-inputs')).toEqual(['170px', '200px', '640px'])
-    const longTd = wrapper.find('[data-test="risk-threshold-applied-order"]')
-    expect(longTd.attributes('title')).toBe(longValue)
-    expect((longTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
-    // 短生效值不截断 → 不挂 title
-    expect(wrapper.find('[data-test="risk-threshold-applied-order_cancel"]').attributes('title')).toBeUndefined()
-  })
+    const metricHandle = wrapper.find('[data-test="risk-threshold-input-resize-metric"]')
+    const stateHandle = wrapper.find('[data-test="risk-alert-resize-state"]')
 
-  it('超 640 封顶 + title（越限预警表）：长当前值 640px、该格 title 全文、内层 max-width 620px；短格无 title', () => {
-    const longValue = 'x'.repeat(90)
-    seedRiskStats({ order_count: longValue as unknown as number })
-    const wrapper = mountPanel()
-    expect(headWidths(wrapper, 'risk-alert-table')).toEqual(['170px', '640px', '170px', '170px'])
-    const longTd = wrapper.find('[data-test="risk-current-order"]')
-    expect(longTd.attributes('title')).toBe(longValue)
-    expect((longTd.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
-    // 短阈值 / 短状态格不截断 → 不挂 title
+    // 默认宽度（text 基线 150 + 20 = 170）下短文本不截断：不挂 title
+    expect(wrapper.find('[data-test="risk-threshold-row-order"]').findAll('td')[0].attributes('title'))
+      .toBeUndefined()
+    expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
+      .toBeUndefined()
+    expect((wrapper.find('[data-test="risk-threshold-applied-order"]')
+      .find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('96px')
+
+    // 指标列 170 → 64（夹下限）：可用内容宽 44 <「报单笔数」52 → 截断并挂 title 全文
+    for (let i = 0; i < 8; i += 1) await metricHandle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(headWidths(wrapper, 'risk-threshold-inputs')[0]).toBe('64px')
+    expect(wrapper.find('[data-test="risk-threshold-row-order"]').findAll('td')[0].attributes('title'))
+      .toBe('报单笔数')
+    // 未收窄的短生效值列（116）不截断：不挂 title
+    expect(wrapper.find('[data-test="risk-threshold-applied-order"]').attributes('title')).toBeUndefined()
+
+    // 越限预警状态列 170 → 64：可用 44 <「已达阈值」52 → 截断并挂 title 全文
+    for (let i = 0; i < 8; i += 1) await stateHandle.trigger('keydown', { key: 'ArrowLeft' })
+    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('64px')
+    expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
+      .toBe('已达阈值')
+    // 未收窄的阈值列（「未设置（不检查）」，170）不截断：不挂 title
     expect(wrapper.find('[data-test="risk-threshold-value-order"]').attributes('title')).toBeUndefined()
-    expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title')).toBeUndefined()
+
+    // 双击状态列手柄回自适应（170）→ 不再截断，title 消失
+    await stateHandle.trigger('dblclick')
+    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('170px')
+    expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
+      .toBeUndefined()
   })
 
   it('键盘改宽落盘各自页条；两张表 pageId 互不串台；夹 64–1200；重挂载仍生效', async () => {

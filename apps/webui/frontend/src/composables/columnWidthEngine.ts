@@ -67,8 +67,8 @@ export const NATIVE_TABLE_HEADER_FONT = '500 13px "SF Pro Text", "PingFang SC", 
 /**
  * 原生 `.ds-table` 单元格水平内边距合计（px）：`components.css` `.ds-table th, .ds-table td`
  * 的 `padding: var(--spacer-16) var(--spacer-8)`，而 `--spacer-8 = 10px`（design-tokens.css）
- * → 左右各 10px = 20px。原生表接入时把它传给 `horizontalPadding`（列宽公式与
- * `TableTextCell` 的 `max-width` 同源；实测见 `.cache/1179/layout-probe.json`）。
+ * → 左右各 10px = 20px。原生表接入时把它传给 `horizontalPadding`，列宽公式与
+ * `TableTextCell` 的 `max-width` 同源。
  */
 export const NATIVE_TABLE_CELL_HORIZONTAL_PADDING = 20
 

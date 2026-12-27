@@ -796,7 +796,7 @@ function closeConsoleSettings(): void {
             </td>
             <td
               :style="columnWidths.columnWidthStyle(KIND_COLUMN)"
-              :title="columnWidths.cellTitle(kindText(item), KIND_COLUMN)"
+              :title="columnWidths.cellTitle(strategyCellText(item, KIND_COLUMN), KIND_COLUMN)"
             >
               <div class="strategy-view__kind">
                 <span data-test="strategy-kind">{{ kindText(item) }}</span>
