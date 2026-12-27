@@ -8,7 +8,7 @@
 # 的真实验证面是下面这五件套）。5 轮就是 ~23 分钟纯浪费，而这只是**一张**票。
 #
 # 因此把前端验证面做成一个可单独调用的入口：
-#   - `gate.sh frontend`  → 内循环用（~55s），改一行看一眼
+#   - `gate.sh frontend`  → 内循环用（见 AGENTS.md §一.4，实测 ~85–100s），改一行看一眼
 #   - `gate.sh preflight` → 收尾用（仍含前端，无需额外跑本脚本）
 #
 # **本脚本是唯一实现**：preflight.sh 的 check_frontend 调它，gate.sh frontend 也调它。
