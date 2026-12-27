@@ -4,10 +4,12 @@
 #include <sqlite3.h>
 #include <dztrader/core/this_process.h>
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace dztrader::webui {
 namespace {
@@ -448,6 +450,203 @@ TEST(RepositoryLoginHistoryFilterTest, DaysFilterExcludesOldEntries) {
         EXPECT_EQ(wide.entries[0].username, "now");  // id DESC
         EXPECT_EQ(wide.entries[1].username, "old");
     }
+}
+
+// ---- 刷新令牌（契约 rest §2.1 `refresh_tokens` 表 / ADR 0094）----
+
+// `refresh_tokens` 表与索引存在（真实临时文件 DB 构造两次确认幂等），列名 / 类型 / 主键与契约一致
+TEST(RepositoryRefreshTokensSchemaTest, TableAndIndexExistAndSchemaIsIdempotent) {
+    struct TempDbFileGuard {
+        std::filesystem::path path;
+        ~TempDbFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    };
+    std::random_device rd;
+    TempDbFileGuard db_guard{std::filesystem::temp_directory_path() /
+                             ("dz_webui_repo_refresh_" +
+                              std::to_string(static_cast<uint32_t>(dztrader::this_process::pid())) +
+                              "_" + std::to_string(rd()))};
+    const auto& db_path = db_guard.path;
+    std::filesystem::remove_all(db_path);
+
+    // 同一库文件构造两次：run_schema 幂等（CREATE TABLE/INDEX IF NOT EXISTS），不报错
+    {
+        Repository first(db_path);
+    }
+    Repository second(db_path);
+
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(db_path.string().c_str(), &raw), SQLITE_OK);
+    struct ColumnInfo {
+        std::string name;
+        std::string type;
+        int pk = 0;
+    };
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(raw, "PRAGMA table_info(refresh_tokens)", -1, &stmt, nullptr),
+              SQLITE_OK);
+    std::vector<ColumnInfo> cols;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(stmt, 1);
+        const auto* type = sqlite3_column_text(stmt, 2);
+        cols.push_back(ColumnInfo{name ? reinterpret_cast<const char*>(name) : "",
+                                  type ? reinterpret_cast<const char*>(type) : "",
+                                  sqlite3_column_int(stmt, 5)});
+    }
+    sqlite3_finalize(stmt);
+    const std::vector<ColumnInfo> expected = {
+        {"token_hash", "TEXT", 1},    {"username", "TEXT", 0},      {"token_version", "INTEGER", 0},
+        {"expires_at", "INTEGER", 0}, {"created_at", "INTEGER", 0}, {"revoked_at", "INTEGER", 0},
+        {"replaced_by", "TEXT", 0},
+    };
+    ASSERT_EQ(cols.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(cols[i].name, expected[i].name) << i;
+        EXPECT_EQ(cols[i].type, expected[i].type) << i;
+        EXPECT_EQ(cols[i].pk, expected[i].pk) << i;
+    }
+
+    ASSERT_EQ(sqlite3_prepare_v2(raw, "PRAGMA index_list(refresh_tokens)", -1, &stmt, nullptr),
+              SQLITE_OK);
+    std::vector<std::string> indexes;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(stmt, 1);
+        indexes.emplace_back(name ? reinterpret_cast<const char*>(name) : "");
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(raw);
+    EXPECT_NE(std::find(indexes.begin(), indexes.end(), "idx_refresh_tokens_username"),
+              indexes.end());
+}
+
+TEST_F(RepositoryTest, InsertAndGetRefreshTokenRow) {
+    ASSERT_TRUE(repo_.insert_refresh_token("hash_1", "alice", 3, 2000, 1000));
+    auto row = repo_.get_refresh_token("hash_1");
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->token_hash, "hash_1");
+    EXPECT_EQ(row->username, "alice");
+    EXPECT_EQ(row->token_version, 3);
+    EXPECT_EQ(row->expires_at, 2000);
+    EXPECT_EQ(row->created_at, 1000);
+    EXPECT_FALSE(row->revoked_at.has_value());
+    EXPECT_FALSE(row->replaced_by.has_value());
+    EXPECT_FALSE(repo_.get_refresh_token("missing").has_value());
+}
+
+// 有效刷新令牌校验一次检查全部条件：存在 / 未吊销 / expires_at > now（严格）/ 版本一致 /
+// 用户存在且未禁用
+TEST_F(RepositoryTest, ValidateRefreshTokenChecksAllConditions) {
+    const int64_t uid = repo_.create_user("alice", "Alice", "", "AlicePass123!", "user");
+    ASSERT_TRUE(repo_.insert_refresh_token("hash_ok", "alice", 0, 2000, 100));
+    auto owner = repo_.validate_refresh_token("hash_ok", 1999);
+    ASSERT_TRUE(owner.has_value());
+    EXPECT_EQ(owner->user_id, uid);
+    EXPECT_EQ(owner->username, "alice");
+    EXPECT_EQ(owner->token_version, 0);
+    // 边界：expires_at == now 不满足严格大于
+    EXPECT_FALSE(repo_.validate_refresh_token("hash_ok", 2000).has_value());
+    // 未知行
+    EXPECT_FALSE(repo_.validate_refresh_token("unknown", 100).has_value());
+
+    // token_version 不符（版本自增后旧行失效）
+    ASSERT_TRUE(repo_.revoke_user_tokens(uid));
+    EXPECT_FALSE(repo_.validate_refresh_token("hash_ok", 1999).has_value());
+
+    // 行版本与用户当前版本一致但用户被禁用 → 仍拒绝
+    ASSERT_TRUE(repo_.insert_refresh_token("hash_disabled", "alice", 1, 2000, 100));
+    ASSERT_TRUE(repo_.validate_refresh_token("hash_disabled", 1999).has_value());
+    ASSERT_TRUE(repo_.update_user_status(uid, "disabled"));
+    EXPECT_FALSE(repo_.validate_refresh_token("hash_disabled", 1999).has_value());
+    ASSERT_TRUE(repo_.update_user_status(uid, "offline"));
+
+    // 用户不存在（孤儿行）→ 拒绝
+    ASSERT_TRUE(repo_.insert_refresh_token("hash_orphan", "ghost", 0, 2000, 100));
+    EXPECT_FALSE(repo_.validate_refresh_token("hash_orphan", 1999).has_value());
+
+    // 已吊销行 → 拒绝（alice 三行未吊销：hash_ok / hash_disabled / hash_revoked）
+    ASSERT_TRUE(repo_.insert_refresh_token("hash_revoked", "alice", 1, 2000, 100));
+    ASSERT_EQ(repo_.revoke_all_refresh_tokens("alice", 500), 3);
+    EXPECT_FALSE(repo_.validate_refresh_token("hash_revoked", 1999).has_value());
+}
+
+// 原子轮换：旧行置 revoked_at + replaced_by，新行沿用 username /
+// token_version；重复轮换失败且无副作用
+TEST_F(RepositoryTest, RotateRefreshTokenAtomically) {
+    const int64_t uid = repo_.create_user("bob", "Bob", "", "BobPass123!", "user");
+    const auto user = repo_.get_user_by_id(uid);
+    ASSERT_TRUE(user.has_value());
+    ASSERT_TRUE(repo_.insert_refresh_token("old_hash", "bob", user->token_version, 1000, 100));
+    ASSERT_TRUE(repo_.rotate_refresh_token("old_hash", "new_hash", 5000, 1500));
+
+    auto old_row = repo_.get_refresh_token("old_hash");
+    ASSERT_TRUE(old_row.has_value());
+    ASSERT_TRUE(old_row->revoked_at.has_value());
+    EXPECT_EQ(*old_row->revoked_at, 1500);
+    ASSERT_TRUE(old_row->replaced_by.has_value());
+    EXPECT_EQ(*old_row->replaced_by, "new_hash");
+
+    auto new_row = repo_.get_refresh_token("new_hash");
+    ASSERT_TRUE(new_row.has_value());
+    EXPECT_EQ(new_row->username, "bob");
+    EXPECT_EQ(new_row->token_version, user->token_version);
+    EXPECT_EQ(new_row->expires_at, 5000);
+    EXPECT_EQ(new_row->created_at, 1500);
+    EXPECT_FALSE(new_row->revoked_at.has_value());
+    EXPECT_FALSE(new_row->replaced_by.has_value());
+
+    // 旧行已吊销：再次轮换失败，不改写 replaced_by、不插入新行
+    EXPECT_FALSE(repo_.rotate_refresh_token("old_hash", "third_hash", 6000, 1600));
+    auto old_again = repo_.get_refresh_token("old_hash");
+    ASSERT_TRUE(old_again.has_value());
+    ASSERT_TRUE(old_again->replaced_by.has_value());
+    EXPECT_EQ(*old_again->replaced_by, "new_hash");
+    EXPECT_FALSE(repo_.get_refresh_token("third_hash").has_value());
+    // 未知旧行轮换失败
+    EXPECT_FALSE(repo_.rotate_refresh_token("missing_hash", "fourth_hash", 6000, 1600));
+    EXPECT_FALSE(repo_.get_refresh_token("fourth_hash").has_value());
+}
+
+// 全吊销只影响目标用户；已吊销行保留首次 revoked_at
+TEST_F(RepositoryTest, RevokeAllRefreshTokensIsScopedAndKeepsFirstTimestamp) {
+    const int64_t alice_id = repo_.create_user("alice", "Alice", "", "AlicePass123!", "user");
+    repo_.create_user("carol", "Carol", "", "CarolPass123!", "user");
+    const auto alice = repo_.get_user_by_id(alice_id);
+    ASSERT_TRUE(alice.has_value());
+    ASSERT_TRUE(repo_.insert_refresh_token("a1", "alice", alice->token_version, 5000, 100));
+    ASSERT_TRUE(repo_.insert_refresh_token("a2", "alice", alice->token_version, 5000, 100));
+    ASSERT_TRUE(repo_.insert_refresh_token("c1", "carol", 0, 5000, 100));
+
+    EXPECT_EQ(repo_.revoke_all_refresh_tokens("alice", 900), 2);
+    auto a1 = repo_.get_refresh_token("a1");
+    ASSERT_TRUE(a1.has_value());
+    ASSERT_TRUE(a1->revoked_at.has_value());
+    EXPECT_EQ(*a1->revoked_at, 900);
+    auto c1 = repo_.get_refresh_token("c1");
+    ASSERT_TRUE(c1.has_value());
+    EXPECT_FALSE(c1->revoked_at.has_value());
+
+    // 再次吊销不覆盖首次 revoked_at，且已吊销行不计入受影响行数
+    EXPECT_EQ(repo_.revoke_all_refresh_tokens("alice", 999), 0);
+    auto a1_again = repo_.get_refresh_token("a1");
+    ASSERT_TRUE(a1_again.has_value());
+    ASSERT_TRUE(a1_again->revoked_at.has_value());
+    EXPECT_EQ(*a1_again->revoked_at, 900);
+}
+
+// delete_user 清理该用户全部刷新令牌行，不影响其它用户
+TEST_F(RepositoryTest, DeleteUserCleansRefreshTokens) {
+    const int64_t uid = repo_.create_user("dave", "Dave", "", "DavePass123!", "user");
+    repo_.create_user("erin", "Erin", "", "ErinPass123!", "user");
+    ASSERT_TRUE(repo_.insert_refresh_token("d1", "dave", 0, 5000, 100));
+    ASSERT_TRUE(repo_.insert_refresh_token("d2", "dave", 0, 5000, 100));
+    ASSERT_TRUE(repo_.insert_refresh_token("e1", "erin", 0, 5000, 100));
+
+    ASSERT_TRUE(repo_.delete_user(uid));
+    EXPECT_FALSE(repo_.get_refresh_token("d1").has_value());
+    EXPECT_FALSE(repo_.get_refresh_token("d2").has_value());
+    EXPECT_TRUE(repo_.get_refresh_token("e1").has_value());
 }
 
 }  // anonymous namespace

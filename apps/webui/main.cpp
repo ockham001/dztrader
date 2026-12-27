@@ -387,8 +387,7 @@ int main(int argc, char* argv[]) {
         [jwt_secret, jwt_repo](const drogon::HttpRequestPtr& req, drogon::AdviceCallback&& cb,
                                const drogon::AdviceChainCallback& ccb) {
             const std::string& path = req->getPath();
-            if (path == "/api/login" || path == "/health" || path == "/api/system/info" ||
-                !path.starts_with("/api/")) {
+            if (dztrader::webui::is_jwt_advice_skip_path(path)) {
                 ccb();
                 return;
             }

@@ -98,6 +98,25 @@ struct UserPreferenceRow {
     std::string updated_at;
 };
 
+/// 刷新令牌持久化行（契约 rest §2.1 `refresh_tokens` 表）：`token_hash` 是明文令牌的
+/// SHA-256 十六进制摘要（64 字符），明文永不明文落库。时间戳均为绝对 Unix 秒。
+struct RefreshTokenRow {
+    std::string token_hash;
+    std::string username;
+    int64_t token_version = 0;
+    int64_t expires_at = 0;
+    int64_t created_at = 0;
+    std::optional<int64_t> revoked_at;
+    std::optional<std::string> replaced_by;
+};
+
+/// 有效刷新令牌校验通过后的归属信息（契约 rest §2.1 刷新校验）。
+struct RefreshTokenOwner {
+    int64_t user_id = 0;
+    std::string username;
+    int64_t token_version = 0;
+};
+
 /// Password hashing (PBKDF2-SHA256, format: pbkdf2_sha256$iterations$salt_hex$hash_hex).
 std::string hash_password(const std::string& password);
 bool verify_password(const std::string& password, const std::string& hash);
@@ -236,6 +255,36 @@ public:
                              const std::string& value_json,
                              int64_t version,
                              const std::string& updated_at);
+
+    // 刷新令牌（契约 rest §2.1 / ADR 0094）：platform.db 的 refresh_tokens 表。
+    // 明文令牌由控制器生成并只把 SHA-256 哈希交给持久层；本层不生成、不记录明文。
+
+    /// 插入一条刷新令牌行（`revoked_at` / `replaced_by` 为 NULL）。
+    /// @return true=已插入；插入失败抛 std::runtime_error
+    bool insert_refresh_token(const std::string& token_hash,
+                              const std::string& username,
+                              int64_t token_version,
+                              int64_t expires_at,
+                              int64_t created_at);
+    /// 按 `token_hash` 读回一行（含已吊销 / 已轮换行），供校验与测试断言。
+    std::optional<RefreshTokenRow> get_refresh_token(const std::string& token_hash);
+    /// 有效刷新令牌校验（契约 rest §2.1）：单条 SQL 一次检查全部条件——行存在、
+    /// `revoked_at IS NULL`、`expires_at > now`（严格大于）、行 `token_version` 等于该用户
+    /// 当前 `users.token_version`、用户存在且 `status != 'disabled'`。
+    /// @return 全部满足时返回归属信息；否则 nullopt
+    std::optional<RefreshTokenOwner> validate_refresh_token(const std::string& token_hash,
+                                                            int64_t now);
+    /// 原子轮换：单事务内把旧行置 `revoked_at = now` + `replaced_by = new_hash`
+    /// （`WHERE token_hash = ? AND revoked_at IS NULL`，受影响行数必须为 1，否则回滚返回
+    /// false），并以旧行的 `username` / `token_version` 插入新行
+    /// （`created_at = now`，`expires_at` 参数）。失败一律回滚。
+    bool rotate_refresh_token(const std::string& old_hash,
+                              const std::string& new_hash,
+                              int64_t expires_at,
+                              int64_t now);
+    /// 吊销该用户全部未吊销刷新令牌行（已吊销行保留首次 `revoked_at`）。
+    /// @return 受影响行数
+    int revoke_all_refresh_tokens(const std::string& username, int64_t now);
 
 private:
     sqlite3* db_ = nullptr;

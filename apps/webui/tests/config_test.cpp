@@ -81,6 +81,42 @@ TEST_F(WebuiConfigTest, MissingAuthSectionYieldsEmptySecretAndDefaultTtl) {
     auto cfg = load_webui_config(tmp_);
     EXPECT_TRUE(cfg.jwt_secret.empty());  // 缺失 auth 段 = 空密钥（加载器默认值）
     EXPECT_EQ(cfg.token_ttl_sec, 3600u);
+    EXPECT_EQ(cfg.refresh_ttl_sec, 604800u);
+}
+
+// 契约 rest §2.7：refresh_ttl_sec 缺省 604800s（7 天），显式配置按文件解析
+TEST_F(WebuiConfigTest, RefreshTtlDefaultsToSevenDays) {
+    write(R"({
+"server": {"listen": "0.0.0.0", "port": 8080},
+"auth": {"jwt_secret": "test_secret_key_at_least_32_chars_long", "token_ttl_sec": 3600}
+})");
+    auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.refresh_ttl_sec, 604800u);
+}
+
+TEST_F(WebuiConfigTest, ParsesExplicitRefreshTtl) {
+    write(R"({
+"server": {"listen": "0.0.0.0", "port": 8080},
+"auth": {"jwt_secret": "test_secret_key_at_least_32_chars_long", "refresh_ttl_sec": 123456}
+})");
+    auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.refresh_ttl_sec, 123456u);
+}
+
+// 默认生成配置包含 auth.refresh_ttl_sec 且等于结构体默认值
+TEST_F(WebuiConfigTest, GeneratedConfigIncludesRefreshTtlDefault) {
+    fs::remove(tmp_);
+    generate_default_config(tmp_);
+    std::ifstream ifs(tmp_);
+    ASSERT_TRUE(static_cast<bool>(ifs));
+    nlohmann::json data;
+    ifs >> data;
+    const dztrader::webui::WebuiConfig cfg{};
+    EXPECT_EQ(cfg.refresh_ttl_sec, 604800u);
+    ASSERT_TRUE(data["auth"].contains("refresh_ttl_sec"));
+    EXPECT_EQ(data["auth"]["refresh_ttl_sec"].get<uint32_t>(), cfg.refresh_ttl_sec);
+    const auto loaded = load_webui_config(tmp_);
+    EXPECT_EQ(loaded.refresh_ttl_sec, cfg.refresh_ttl_sec);
 }
 
 // ---- 监听地址回环判定（#201）----

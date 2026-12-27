@@ -472,6 +472,18 @@ bool Repository::delete_user(int64_t id) {
         sqlite3_step(prefs);
         sqlite3_finalize(prefs);
     }
+    // 刷新令牌同样以用户名为关联键（契约 rest §2.1）：删用户前先按 id 定位用户名清掉其
+    // 刷新令牌行，保证删除后无残留行（与上面 user_preferences 清理同一子查询口径）。
+    {
+        sqlite3_stmt* tokens = nullptr;
+        dz_prepare_v2(db_,
+                      "DELETE FROM refresh_tokens WHERE username = "
+                      "(SELECT username FROM users WHERE id = ?)",
+                      -1, &tokens, nullptr);
+        sqlite3_bind_int64(tokens, 1, id);
+        sqlite3_step(tokens);
+        sqlite3_finalize(tokens);
+    }
     sqlite3_stmt* stmt = nullptr;
     dz_prepare_v2(db_, "DELETE FROM users WHERE id = ?", -1, &stmt, nullptr);
     sqlite3_bind_int64(stmt, 1, id);
@@ -1242,6 +1254,181 @@ bool Repository::put_user_preference(const std::string& user_id,
     const int changes = sqlite3_changes(db_);
     sqlite3_finalize(stmt);
     return changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// 刷新令牌（契约 rest §2.1 / ADR 0094）
+// 持久层只按 token_hash（SHA-256 哈希）读写行，不接触明文令牌。
+// ---------------------------------------------------------------------------
+
+bool Repository::insert_refresh_token(const std::string& token_hash,
+                                      const std::string& username,
+                                      int64_t token_version,
+                                      int64_t expires_at,
+                                      int64_t created_at) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "INSERT INTO refresh_tokens "
+                  "(token_hash, username, token_version, expires_at, created_at) "
+                  "VALUES (?, ?, ?, ?, ?)",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, token_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, token_version);
+    sqlite3_bind_int64(stmt, 4, expires_at);
+    sqlite3_bind_int64(stmt, 5, created_at);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("insert refresh token failed: " + err);
+    }
+    sqlite3_finalize(stmt);
+    return true;
+}
+
+std::optional<RefreshTokenRow> Repository::get_refresh_token(const std::string& token_hash) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT token_hash, username, token_version, expires_at, created_at, "
+                  "revoked_at, replaced_by FROM refresh_tokens WHERE token_hash = ?",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, token_hash.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<RefreshTokenRow> result;
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        RefreshTokenRow row;
+        row.token_hash = col_text(stmt, 0);
+        row.username = col_text(stmt, 1);
+        row.token_version = sqlite3_column_int64(stmt, 2);
+        row.expires_at = sqlite3_column_int64(stmt, 3);
+        row.created_at = sqlite3_column_int64(stmt, 4);
+        if (sqlite3_column_type(stmt, 5) != SQLITE_NULL) {
+            row.revoked_at = sqlite3_column_int64(stmt, 5);
+        }
+        if (sqlite3_column_type(stmt, 6) != SQLITE_NULL) {
+            row.replaced_by = col_text(stmt, 6);
+        }
+        result = std::move(row);
+    } else if (rc != SQLITE_DONE) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("sqlite3_step failed: " + err);
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+std::optional<RefreshTokenOwner> Repository::validate_refresh_token(const std::string& token_hash,
+                                                                    int64_t now) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT u.id, rt.username, rt.token_version FROM refresh_tokens rt "
+                  "JOIN users u ON u.username = rt.username "
+                  "WHERE rt.token_hash = ? AND rt.revoked_at IS NULL AND rt.expires_at > ? "
+                  "AND rt.token_version = u.token_version AND u.status != 'disabled'",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, token_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now);
+    std::optional<RefreshTokenOwner> result;
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        RefreshTokenOwner owner;
+        owner.user_id = sqlite3_column_int64(stmt, 0);
+        owner.username = col_text(stmt, 1);
+        owner.token_version = sqlite3_column_int64(stmt, 2);
+        result = std::move(owner);
+    } else if (rc != SQLITE_DONE) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("sqlite3_step failed: " + err);
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+bool Repository::rotate_refresh_token(const std::string& old_hash,
+                                      const std::string& new_hash,
+                                      int64_t expires_at,
+                                      int64_t now) {
+    std::scoped_lock lk(mutex_);
+    // 单事务：旧行吊销 + 新行插入要么全生效要么全回滚，并发轮换同一令牌只有一个能成功
+    sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    const auto rollback = [this] { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); };
+
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "UPDATE refresh_tokens SET revoked_at = ?, replaced_by = ? "
+                  "WHERE token_hash = ? AND revoked_at IS NULL",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, now);
+    sqlite3_bind_text(stmt, 2, new_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, old_hash.c_str(), -1, SQLITE_TRANSIENT);
+    const int update_rc = sqlite3_step(stmt);
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    if (update_rc != SQLITE_DONE || changes != 1) {
+        rollback();
+        return false;
+    }
+
+    // 以旧行的 username / token_version 派生新行（契约 rest §2.1：同 token_version）
+    std::string username;
+    int64_t token_version = 0;
+    dz_prepare_v2(db_, "SELECT username, token_version FROM refresh_tokens WHERE token_hash = ?",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, old_hash.c_str(), -1, SQLITE_TRANSIENT);
+    const int select_rc = sqlite3_step(stmt);
+    if (select_rc == SQLITE_ROW) {
+        username = col_text(stmt, 0);
+        token_version = sqlite3_column_int64(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+    if (select_rc != SQLITE_ROW) {
+        rollback();
+        return false;
+    }
+
+    dz_prepare_v2(db_,
+                  "INSERT INTO refresh_tokens "
+                  "(token_hash, username, token_version, expires_at, created_at) "
+                  "VALUES (?, ?, ?, ?, ?)",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, new_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, token_version);
+    sqlite3_bind_int64(stmt, 4, expires_at);
+    sqlite3_bind_int64(stmt, 5, now);
+    const int insert_rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (insert_rc != SQLITE_DONE) {
+        rollback();
+        return false;
+    }
+
+    const int commit_rc = sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+    if (commit_rc != SQLITE_OK) {
+        rollback();
+        return false;
+    }
+    return true;
+}
+
+int Repository::revoke_all_refresh_tokens(const std::string& username, int64_t now) {
+    std::scoped_lock lk(mutex_);
+    const char* sql =
+        "UPDATE refresh_tokens SET revoked_at = ? WHERE username = ? AND revoked_at IS NULL";
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_, sql, -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, now);
+    sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes;
 }
 
 }  // namespace dztrader::webui

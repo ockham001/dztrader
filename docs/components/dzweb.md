@@ -102,7 +102,7 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 另有按用户偏好表 `user_preferences`（#859，契约 rest §2.13 / ADR 0084；`user_id` / `pref_key` / `value_json` /
 `version` / `updated_at`，主键 `(user_id, pref_key)`；表声明在 `apps/webui/user_preference_schema.h`，DDL 由
 `dbschema::build_schema_ddl` 机械生成）——`user_id` 的语义是 **JWT 主体**（当前实现 = 用户名），不是 `users.id`。
-另有刷新令牌表（目标口径，实现票 #1181；ADR 0094；服务端只存刷新令牌 SHA-256 哈希、永不明文落库）：启动时以 `CREATE TABLE IF NOT EXISTS` 幂等建表，字段 token_hash（主键）/ username / token_version / expires_at（绝对 Unix 秒）/ created_at / revoked_at（可空）/ replaced_by（可空），并在 username 上建索引 idx_refresh_tokens_username；表形态如下（新符号由 #1181 落地）：
+另有刷新令牌表（#1181，ADR 0094；服务端只存刷新令牌 SHA-256 哈希、永不明文落库）：启动时以 `CREATE TABLE IF NOT EXISTS` 幂等建表，字段 token_hash（主键）/ username / token_version / expires_at（绝对 Unix 秒）/ created_at / revoked_at（可空）/ replaced_by（可空），并在 username 上建索引 idx_refresh_tokens_username；表形态如下：
 
 ```sql
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(username);
 ```
 
-服务端刷新校验条件：行存在、revoked_at 为空（未吊销）、expires_at 大于当前时间（未过期）、行 token_version 等于该用户当前 `token_version`、用户存在且状态不是 disabled；任一不满足按刷新失败处理。失效联动：改密 / 管理员重置 / 禁用 / 角色降权（至少 admin→非 admin）/ 登出使 `users.token_version` 自增或吊销刷新行而令其失效；删除用户时清理其刷新令牌行（或使校验因用户不存在而失败）。
+服务端刷新校验条件：行存在、revoked_at 为空（未吊销）、expires_at 大于当前时间（未过期）、行 token_version 等于该用户当前 `token_version`、用户存在且状态不是 disabled；任一不满足按刷新失败处理。失效联动：改密 / 管理员重置 / 禁用 / 角色降权（至少 admin→非 admin）/ 登出使 `users.token_version` 自增或吊销刷新行而令其失效；删除用户时清理其刷新令牌行（`Repository::delete_user`）。
 批次头 12 列含映射期跳过统计承载列 `skipped_json`（#857，可空）与批次属主列 `created_by`（#838，
 可空）；`CREATE TABLE IF NOT EXISTS` 不会给已存在的旧库加列，`run_schema` 在建表后调
 `marketstore::migrate_import_batch_schema()` 按声明补列。
@@ -567,8 +567,8 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 | 项 | 现状 |
 |---|---|
 | 默认监听 | `server.listen = "0.0.0.0"` + `server.port = 8080`（`webui.json`，缺失时自动生成） |
-| 传输 | **无 TLS**：只有 `addListener`，不加载证书；口令 / 访问令牌 / 刷新令牌（目标口径，ADR 0094 / 实现票 #1181）/ REST / WS 全为明文 |
-| 凭证 | 访问令牌（JWT）与刷新令牌（目标口径，ADR 0094 / 实现票 #1181）由前端存 `localStorage`；默认管理员口令 `88888888` |
+| 传输 | **无 TLS**：只有 `addListener`，不加载证书；口令 / 访问令牌 / 刷新令牌 / REST / WS 全为明文 |
+| 凭证 | 访问令牌（JWT）与刷新令牌由前端存 `localStorage`；默认管理员口令 `88888888` |
 | 运行期可改 | **否**：`listen` / `port` 仅在启动时读取，改配置文件后重启生效（UI 上「不可变，改配置文件重启生效」标签准确） |
 | 启动告警 | 非回环监听时打一条 WARN（逐字文案见下方「告警日志」） |
 
@@ -609,14 +609,14 @@ webui management plane exposed to network | listen=0.0.0.0 port=8080 tls=disable
 | 口令强度 | 最小长度 **12**，纯长度策略（不强制复杂度）；**服务端强制**，前端只提示 | `password_policy.h` 的 `kMinPasswordLength` / `is_password_acceptable` |
 | 自助改密 | 必须校验**旧密码**；管理员重置**不需要**旧密码（admin 已鉴权，属正常设计） | `user_controller.cpp` `change_password` / `reset_password` |
 | 默认口令 | **保留** `88888888` + 首次登录强制改密（不改成安装随机生成） | `db_init.cpp` / `main.cpp` 启动时按实际 hash 置位 |
-| 会话吊销 | **token 版本号**：访问令牌（JWT）带 `ver` claim；改密 / 管理员重置 / 禁用时 `users.token_version` 自增（既有行为）；目标口径（ADR 0094 / 实现票 #1181）：角色降权（至少 admin→非 admin）与登出（持有效刷新令牌）也使 `users.token_version` 自增，刷新令牌随之整体失效（登出另吊销该用户全部刷新行并踢 WS；访问令牌失效表现为 WS auth failed、REST 401、刷新 401 invalid_refresh_token）；删除用户清理其刷新行 | `jwt.cpp` `jwt_sign`/`jwt_verify`、`session_guard.h` `check_session`、刷新令牌表（`platform.db`） |
+| 会话吊销 | **token 版本号**：访问令牌（JWT）带 `ver` claim；改密 / 管理员重置 / 禁用 / 角色降权（至少 admin→非 admin）/ 登出（持有效刷新令牌）使 `users.token_version` 自增，刷新令牌随之整体失效（登出另吊销该用户全部刷新行并踢 WS；访问令牌失效表现为 WS auth failed、REST 401、刷新 401 invalid_refresh_token）；删除用户清理其刷新行 | `jwt.cpp` `jwt_sign`/`jwt_verify`、`session_guard.h` `check_session`、刷新令牌表（`platform.db`） |
 
 要点：
 
 - **强度常量只有一处**：`kMinPasswordLength`。默认可令 `88888888` 只有 8 位，因此**改密后无法
   再设回默认口令**；旧实现里「改回默认口令 → 重置 ack 标志」的分支随之成为不可达代码并被删除。
 - **强制改密是后端门禁**：`must_change_password=1` 的账户除 `POST /api/auth/change-password`、
-  `GET /api/user/me` 与免鉴权跳过路径（刷新 / 登出；目标口径，实现票 #1181）外，全部 `/api/*` 回 403 `password_change_required`；WS 直接拒连。
+  `GET /api/user/me` 与免鉴权跳过路径（刷新 / 登出）外，全部 `/api/*` 回 403 `password_change_required`；WS 直接拒连。
   前端弹窗只是让路径可走完，**不是**安全边界（契约 rest §1）。
 - **自助改密会让当前会话失效**（后端自增 `token_version` 并踢掉该用户全部 WS 连接），
   前端改密成功后必须 `logout` 并回登录页——这是协议要求，不是体验细节。
@@ -636,13 +636,13 @@ webui management plane exposed to network | listen=0.0.0.0 port=8080 tls=disable
 `is_loopback_listen` 判的是「语义上是否仅本机可达」，**不**替代这项取值校验——本票不加启动前
 校验，写错仍然是启动失败（与改动前一致）。
 
-## 登录态续期与刷新令牌（目标口径；实现票 #1181，ADR 0094，契约 rest §1/§2.1/§2.7）
+## 登录态续期与刷新令牌（#1181，ADR 0094，契约 rest §1/§2.1/§2.7）
 
-**目标口径（实现票 #1181；ADR 0094）**：WebUI 在既有访问令牌（HS256 JWT，`sub` / `ver` / `exp`）之外成对签发刷新令牌。刷新令牌是服务端生成的高熵不透明随机串、不经 JWT 签名；服务端只在 `platform.db` 保存其 SHA-256 哈希与元数据（见「平台库（platform.db）建库」的刷新令牌表），永不明文落库、进日志或越过响应体泄露。
+**实现（#1181；ADR 0094）**：WebUI 在既有访问令牌（HS256 JWT，`sub` / `ver` / `exp`）之外成对签发刷新令牌。刷新令牌是服务端生成的高熵不透明随机串、不经 JWT 签名；服务端只在 `platform.db` 保存其 SHA-256 哈希与元数据（见「平台库（platform.db）建库」的刷新令牌表），永不明文落库、进日志或越过响应体泄露。
 
-- **登录响应**：`POST /api/login` 成功响应在现有字段外增加 refresh_token（字符串）与 refresh_expires_in（秒）；其余字段与错误形状不变。
-- **刷新端点**：新增 `POST /api/auth/refresh`（免 Bearer，加入全局 JWT advice 跳过路径）。请求体为 JSON 对象 `{ "refresh_token": "<string>" }`；非法 JSON / 非对象 / 字段缺失或类型错 → 400 `{"error":"bad request"}`（无 `code`）；刷新失败（未知、已轮换、过期、已吊销、token_version 不符、用户禁用 / 不存在）→ 401 `{"error":"invalid refresh token"}`，code 为 invalid_refresh_token；成功 → 200 返回 `{"token","expires_in","refresh_token","refresh_expires_in"}`，旧刷新令牌行标记 revoked_at 与 replaced_by、插入新行（同一 token_version）。
-- **登出端点**：新增 `POST /api/auth/logout`（免 Bearer，加入跳过路径）。请求体同刷新端点；即使令牌已失效也幂等回 200 `{"ok":true}`；若令牌有效则该用户 token_version 自增（全部既有访问令牌与刷新令牌失效）、吊销其全部刷新令牌行，并沿既有 `kick_user` 通道踢 WS 下线；请求体非对象 / 缺字段 / 类型错 → 400 `{"error":"bad request"}`。
-- **失效联动**：改密、管理员重置、禁用用户沿用既有 token_version 自增使刷新令牌失效；角色降权（至少 admin→非 admin）必须自增 token_version 并保留既有 `kick_user`；删除用户时清理其刷新行（或使校验因用户不存在而失败）。强制改密（`must_change_password`）门禁不作用于免鉴权跳过路径。
-- **配置**：`webui.json` 的 `[auth]` 新增 refresh_ttl_sec，默认 604800 秒（7 天）、允许范围 3600–2592000 秒（1 小时–30 天），默认配置生成包含该字段；`GET/PUT /api/settings/webui` 可读写 refresh_ttl_sec，与 `token_ttl_sec` 同类并热生效（下次签发 / 刷新按新值计算）；非法值按既有设置校验形状拒绝（400 无 `code`）。`token_ttl_sec` 保持默认 3600 秒、范围 60–604800 秒不变。
+- **登录响应**：`POST /api/login` 成功响应在既有字段外返回 refresh_token（字符串）与 refresh_expires_in（秒）；其余字段与错误形状不变。
+- **刷新端点**：`POST /api/auth/refresh`（免 Bearer，全局 JWT advice 跳过路径）。请求体为 JSON 对象 `{ "refresh_token": "<string>" }`；非法 JSON / 非对象 / 字段缺失或类型错 → 400 `{"error":"bad request"}`（无 `code`）；刷新失败（未知、已轮换、过期、已吊销、token_version 不符、用户禁用 / 不存在）→ 401 `{"error":"invalid refresh token"}`，code 为 invalid_refresh_token；成功 → 200 返回 `{"token","expires_in","refresh_token","refresh_expires_in"}`，旧刷新令牌行标记 revoked_at 与 replaced_by、插入新行（同一 token_version）。
+- **登出端点**：`POST /api/auth/logout`（免 Bearer，全局 JWT advice 跳过路径）。请求体同刷新端点；即使令牌已失效也幂等回 200 `{"ok":true}`；若令牌有效则该用户 token_version 自增（全部既有访问令牌与刷新令牌失效）、吊销其全部刷新令牌行，并沿既有 `kick_user` 通道踢 WS 下线；请求体非对象 / 缺字段 / 类型错 → 400 `{"error":"bad request"}`。
+- **失效联动**：改密、管理员重置、禁用用户沿用既有 token_version 自增使刷新令牌失效；角色降权（至少 admin→非 admin）自增 token_version 并保留既有 `kick_user`；删除用户时清理其刷新行（`Repository::delete_user`）。强制改密（`must_change_password`）门禁不作用于免鉴权跳过路径。
+- **配置**：`webui.json` 的 `[auth]` 含 refresh_ttl_sec，默认 604800 秒（7 天）、允许范围 3600–2592000 秒（1 小时–30 天），默认配置生成包含该字段；`GET/PUT /api/settings/webui` 读写 refresh_ttl_sec，与 `token_ttl_sec` 同类并热生效（下次签发 / 刷新按新值计算）；非法值按既有设置校验形状拒绝（400 无 `code`）。`token_ttl_sec` 保持默认 3600 秒、范围 60–604800 秒不变。
 - **前端**：访问令牌与刷新令牌都由前端存 `localStorage`；到期前静默刷新、REST 401 刷新重试与 WS `auth failed` 重连由共享刷新模块与 WS 客户端按契约 rest §1 / webui-ws 与 ADR 0094 实现，细节以契约为准，本节不重复。刷新 / 登出端点自身 401 不触发递归刷新；只有刷新失败（刷新令牌过期 / 被吊销 / 被拒）或刷新成功但重试仍 401 才清会话并跳登录页。

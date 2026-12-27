@@ -216,6 +216,7 @@ TEST_F(SettingsControllerTest, GetWebuiReturnsMasked) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     auto body = parse_body(resp);
     EXPECT_EQ(body["token_ttl_sec"], 3600);
+    EXPECT_EQ(body["refresh_ttl_sec"], 604800);
     EXPECT_EQ(body["server_port"], 8080);
     EXPECT_EQ(body["server_listen"], "0.0.0.0");
     EXPECT_EQ(body["notify_cache_size"], 100);
@@ -387,6 +388,104 @@ TEST_F(SettingsControllerTest, SetWebuiPersistsAndHotAppliesCacheSize) {
     std::ifstream ifs(webui_path_);
     auto disk = nlohmann::json::parse(ifs);
     EXPECT_EQ(disk["notify"]["cache_size"], 200);
+}
+
+// ---- refresh_ttl_sec（契约 rest §2.7）----
+
+// GET /api/settings/webui 含 refresh_ttl_sec，读共享持有者当前值
+TEST_F(SettingsControllerTest, GetWebuiIncludesRefreshTtl) {
+    auto resp = invoke(&SettingsCtrl::get_webui, admin_req());
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp)["refresh_ttl_sec"], 604800);
+
+    webui_cfg_->refresh_ttl_sec = 7200;
+    auto resp2 = invoke(&SettingsCtrl::get_webui, admin_req());
+    ASSERT_EQ(resp2->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp2)["refresh_ttl_sec"], 7200);
+}
+
+// 仅改 refresh_ttl_sec：不报 no editable field；持久化到 auth.refresh_ttl_sec 并热改共享 cfg
+TEST_F(SettingsControllerTest, SetWebuiRefreshTtlPersistsAndHotApplies) {
+    auto req = admin_req();
+    req->setBody(R"({"refresh_ttl_sec":7200})");
+    auto resp = invoke(&SettingsCtrl::set_webui, req);
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(webui_cfg_->refresh_ttl_sec, 7200u);
+    // 其它字段未被热改
+    EXPECT_EQ(webui_cfg_->token_ttl_sec, 3600u);
+    std::ifstream ifs(webui_path_);
+    auto disk = nlohmann::json::parse(ifs);
+    EXPECT_EQ(disk["auth"]["refresh_ttl_sec"], 7200);
+    EXPECT_EQ(disk["auth"]["token_ttl_sec"], 3600);
+    EXPECT_EQ(disk["auth"]["jwt_secret"], "secret");
+    EXPECT_EQ(disk["admin"]["username"], "admin");
+}
+
+// 边界值 3600 / 2592000 接受并热生效
+TEST_F(SettingsControllerTest, SetWebuiRefreshTtlAcceptsBoundaries) {
+    for (const uint32_t value : {3600u, 2592000u}) {
+        webui_cfg_->refresh_ttl_sec = 604800;
+        auto req = admin_req();
+        req->setBody(nlohmann::json{{"refresh_ttl_sec", value}}.dump());
+        auto resp = invoke(&SettingsCtrl::set_webui, req);
+        ASSERT_EQ(resp->getStatusCode(), drogon::k200OK) << value;
+        EXPECT_EQ(webui_cfg_->refresh_ttl_sec, value) << value;
+        std::ifstream ifs(webui_path_);
+        auto disk = nlohmann::json::parse(ifs);
+        EXPECT_EQ(disk["auth"]["refresh_ttl_sec"].get<uint32_t>(), value) << value;
+    }
+}
+
+// 越界 3599 / 2592001 → 400 精确文案、无 code，cfg 与文件均不变
+TEST_F(SettingsControllerTest, SetWebuiRejectsRefreshTtlOutOfRange) {
+    for (const char* body : {R"({"refresh_ttl_sec":3599})", R"({"refresh_ttl_sec":2592001})"}) {
+        auto req = admin_req();
+        req->setBody(body);
+        auto resp = invoke(&SettingsCtrl::set_webui, req);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << body;
+        const auto parsed = parse_body(resp);
+        EXPECT_EQ(parsed["error"].get<std::string>(), "refresh_ttl_sec must be in [3600, 2592000]")
+            << body;
+        EXPECT_FALSE(parsed.contains("code")) << body;
+        EXPECT_EQ(webui_cfg_->refresh_ttl_sec, 604800u) << body;
+        std::ifstream ifs(webui_path_);
+        auto disk = nlohmann::json::parse(ifs);
+        EXPECT_FALSE(disk["auth"].contains("refresh_ttl_sec")) << body;
+    }
+}
+
+// 非无符号整数 → 既有 invalid value: refresh_ttl_sec 形状（无 code），不热生效
+TEST_F(SettingsControllerTest, SetWebuiRejectsNonUnsignedRefreshTtl) {
+    for (const char* body : {R"({"refresh_ttl_sec":"7200"})", R"({"refresh_ttl_sec":-1})",
+                             R"({"refresh_ttl_sec":1.5})", R"({"refresh_ttl_sec":null})"}) {
+        auto req = admin_req();
+        req->setBody(body);
+        auto resp = invoke(&SettingsCtrl::set_webui, req);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << body;
+        const auto parsed = parse_body(resp);
+        EXPECT_EQ(parsed["error"].get<std::string>(), "invalid value: refresh_ttl_sec") << body;
+        EXPECT_FALSE(parsed.contains("code")) << body;
+        EXPECT_EQ(webui_cfg_->refresh_ttl_sec, 604800u) << body;
+    }
+}
+
+// 与其它字段混合且含非法值 / 非法 refresh 值 → 原子拒绝（磁盘与热生效均不变）
+TEST_F(SettingsControllerTest, SetWebuiRejectsMixedInvalidRefreshAtomically) {
+    for (const char* body : {R"({"token_ttl_sec":7200,"refresh_ttl_sec":3599})",
+                             R"({"refresh_ttl_sec":7200,"token_ttl_sec":30})",
+                             R"({"refresh_ttl_sec":7200,"notify_cache_size":2000000})"}) {
+        auto req = admin_req();
+        req->setBody(body);
+        auto resp = invoke(&SettingsCtrl::set_webui, req);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << body;
+        EXPECT_EQ(webui_cfg_->token_ttl_sec, 3600u) << body;
+        EXPECT_EQ(webui_cfg_->refresh_ttl_sec, 604800u) << body;
+        EXPECT_EQ(webui_cfg_->notify_cache_size, 100u) << body;
+        std::ifstream ifs(webui_path_);
+        auto disk = nlohmann::json::parse(ifs);
+        EXPECT_EQ(disk["auth"]["token_ttl_sec"], 3600) << body;
+        EXPECT_FALSE(disk["auth"].contains("refresh_ttl_sec")) << body;
+    }
 }
 
 TEST_F(SettingsControllerTest, GetMasterReadsSections) {
