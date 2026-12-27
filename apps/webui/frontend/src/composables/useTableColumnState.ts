@@ -379,7 +379,7 @@ export function tableColumnWidth(state: TableColumnState, column: TableColumnLik
 
 /** 组合式函数的输入 */
 export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = unknown> {
-  /** 页面标识（页面 + tab）：持久化分条的第一级键，交易数据页五表与仪表盘两表（#1122）互不串台 */
+  /** 页面标识（页面 + tab）：持久化分条的第一级键，交易数据页五表与仪表盘三表（#1122 / #1177）互不串台 */
   pageId: string
   /**
    * 当前表的列数组（声明顺序 = 默认顺序）。

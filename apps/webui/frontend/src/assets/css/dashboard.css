@@ -564,7 +564,7 @@
   text-align: center;
 }
 
-/* 详情列（默认隐藏，勾选后展开）：明细数字列，宽度不参与冻结列计算 */
+/* 多空持仓列（#1177：列设置默认隐藏，勾选后显示）：明细数字列，宽度不参与冻结列计算 */
 .position-detail-col { color: var(--text-secondary); }
 /* #1128：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示），用 token 着色、不裸写色值 */
 .position-diff-warning-icon {
@@ -674,7 +674,8 @@
    选择器必须是 (0,3,0)：上方 `.dashboard-panel .ds-table { width: 100% }`（0,2,0）会压过
    单类 `.dashboard-panel__table { width: max-content }`，所以这里同时重声明 `width`，
    否则表仍被撑满、窄表右侧不留空。整表窄于面板时右侧留空（不新增占位弹性列），宽于面板
-   时在 `.auto-scroll` 内横向滚动且首列 `.frozen` sticky 保持；不提供列宽拖拽。
+   时在 `.auto-scroll` 内横向滚动且首列 `.frozen` sticky 保持；#1177 起可调列按共享列宽引擎
+   自适应并挂共享列宽手柄（表头锚点 `dashboard-panel__th`，手柄在 components.css `.ds-col-resizer`）。
    资金 / 委托表尺寸规则不变。 */
 .dashboard-panel .ds-table.dashboard-panel__table--content {
   min-width: 0;
@@ -934,11 +935,11 @@
 }
 
 /* ===== 仪表盘列定制（#1122；契约 rest §4「列定制」/ DESIGN「Dashboard column customization」）=====
-   委托 / 资金两表接入列状态机制：表头带 `dashboard-panel__th`（共享列宽手柄的定位锚点）。
-   列宽手柄本身自 #1175 起是共享组件 `ColumnResizeHandle.vue` + components.css 的 `.ds-col-resizer`
-   （拖拽 / 键盘微调 / 双击重置），本文件不再定义仪表盘专用列宽手柄规则。持仓表不接入列定制；
-   本段不写任何持仓面板 / 持仓表的 resize 规则。非冻结表头用 relative 作绝对定位锚点；冻结首列
-   自身是 sticky（已形成定位包含块），不得被 relative 覆盖（否则首列不再吸左，压掉 #1121 规则）。 */
+   委托 / 资金两表（#1122）与持仓表（#1177）接入列状态机制：表头带 `dashboard-panel__th`
+   （共享列宽手柄的定位锚点）。列宽手柄本身自 #1175 起是共享组件 `ColumnResizeHandle.vue` +
+   components.css 的 `.ds-col-resizer`（拖拽 / 键盘微调 / 双击重置），三表共用同一组件，本文件
+   不定义仪表盘专用列宽手柄规则。非冻结表头用 relative 作绝对定位锚点；冻结首列自身是 sticky
+   （已形成定位包含块），不得被 relative 覆盖（否则首列不再吸左，压掉 #1121 规则）。 */
 .dashboard-panel .ds-table thead th.dashboard-panel__th {
   position: relative;
 }

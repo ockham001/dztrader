@@ -1095,6 +1095,62 @@ describe('#1175 defaultVisible 默认可见性', () => {
   })
 })
 
+// #1177：仪表盘持仓表的实际列集合——账户默认可见，12 个多空持仓列 defaultVisible=false。
+describe('#1177 仪表盘持仓表列集合（dashboard:positions）', () => {
+  const POSITION_PAGE = 'dashboard:positions'
+  const POSITION_DETAIL_KEYS = [
+    'longTotal', 'longToday', 'longYesterday', 'longFrozen', 'longOpenPrice', 'longPrice',
+    'shortTotal', 'shortToday', 'shortYesterday', 'shortFrozen', 'shortOpenPrice', 'shortPrice',
+  ] as const
+  const POSITION_COLUMNS: readonly TestColumn[] = [
+    { key: 'account', label: '账户', kind: 'code' },
+    ...POSITION_DETAIL_KEYS.map((key): TestColumn => (
+      { key, label: key, kind: key.endsWith('Price') ? 'real' : 'integer', defaultVisible: false }
+    )),
+  ]
+  const POSITION_ORDER = ['account', ...POSITION_DETAIL_KEYS]
+
+  it('默认状态：order 含 13 列，visible 仅账户列；多空列默认隐藏但仍可勾回', () => {
+    expect(defaultTableColumnState(POSITION_COLUMNS)).toEqual({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: POSITION_ORDER,
+      visible: ['account'],
+      widths: {},
+    })
+  })
+
+  it('恢复默认按 defaultVisible 收敛（已勾出的多空列重新隐藏）并返回上一状态供撤销', () => {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState({
+      pageId: POSITION_PAGE,
+      columns: POSITION_COLUMNS,
+      adapter,
+      isNarrow: () => false,
+    })
+    controller.setColumnVisible('longTotal', true)
+    controller.setColumnVisible('account', false)
+    controller.moveColumnUp('shortTotal')
+    const before = controller.state.value
+    expect(controller.visibleKeys.value).toEqual(['longTotal'])
+
+    const previous = controller.restoreDefaults()
+    expect(previous).toEqual(before)
+    expect(controller.state.value).toEqual(defaultTableColumnState(POSITION_COLUMNS))
+    expect(controller.visibleColumns.value.map(column => column.key)).toEqual(['account'])
+    // 默认顺序回到声明顺序（账户在前、随后多 6 列、空 6 列）
+    expect(controller.orderedColumns.value.map(column => column.key)).toEqual(POSITION_ORDER)
+
+    controller.applyState(previous)
+    expect(controller.visibleKeys.value).toEqual(['longTotal'])
+    expect(controller.orderedColumns.value.map(column => column.key)).toEqual([
+      'account', 'longTotal', 'longToday', 'longYesterday', 'longFrozen', 'longOpenPrice',
+      'shortTotal', 'longPrice', 'shortToday', 'shortYesterday', 'shortFrozen', 'shortOpenPrice',
+      'shortPrice',
+    ])
+  })
+})
+
 describe('#1175 fixedWidth 固定宽列', () => {
   const FIXED_COLUMNS: readonly TestColumn[] = [
     ...COLUMNS,

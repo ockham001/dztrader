@@ -147,4 +147,27 @@ describe('TdColumnSettingsDialog 列设置对话框（#854）', () => {
     expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)
     closed.unmount()
   })
+
+  it('defaultVisible=false 的列仍出现在面板行中且复选框未勾选（#1177：默认隐藏可勾回）；「恢复默认」仍只发事件', async () => {
+    const columns: readonly TdListColumn[] = [
+      { key: 'account', label: '账户', className: 'td-order__col', kind: 'code' },
+      { key: 'longTotal', label: '多总', className: 'td-order__col', kind: 'integer', defaultVisible: false },
+      { key: 'shortTotal', label: '空总', className: 'td-order__col', kind: 'integer', defaultVisible: false },
+    ]
+    const wrapper = mountDialog({ columns, visibleKeys: ['account'], narrowHiddenKeys: [] })
+    const rows = bodyDom().findAll('[data-test^="td-column-row-"]')
+    expect(rows.map(row => row.get('.td-columns__label').text())).toEqual(['账户', '多总', '空总'])
+    expect((bodyDom().get('[data-test="td-column-visible-account"]').element as HTMLInputElement).checked).toBe(true)
+    for (const key of ['longTotal', 'shortTotal']) {
+      expect(bodyDom().find(`[data-test="td-column-row-${key}"]`).exists()).toBe(true)
+      expect((bodyDom().get(`[data-test="td-column-visible-${key}"]`).element as HTMLInputElement).checked)
+        .toBe(false)
+    }
+    // 面板不隐藏隐藏列（否则用户勾不回来）；勾选只发事件，状态由列状态对象裁决
+    await bodyDom().get('[data-test="td-column-visible-longTotal"]').trigger('change')
+    expect(wrapper.emitted('toggle-visible')).toEqual([['longTotal']])
+    await bodyDom().get('[data-test="td-column-restore-defaults"]').trigger('click')
+    expect(wrapper.emitted('restore-defaults')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })
