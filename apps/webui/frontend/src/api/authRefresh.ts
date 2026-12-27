@@ -13,7 +13,7 @@
  * - `invalid`：仅刷新端点回 401（`invalid_refresh_token`）或本地无 refresh_token；
  *   模块统一 `expireSession()` 清会话并跳 `/login`
  * - `transient`：网络错误、超时、5xx、其它非 2xx、200 畸形体、写回前会话已变化；
- *   **不清会话**，下次 REST 401 再触发
+ *   **不清会话**，下次 REST 401 或 WS `auth failed` 再触发
  *
  * 多标签竞态（契约 rest §4）：每次刷新（含 401 后的二次尝试）都从 localStorage
  * 重读 `refresh_token`；401 时若发现它已被其它标签页轮换成新值，用新令牌重试一次。
@@ -155,7 +155,7 @@ async function runProactiveRefresh(): Promise<void> {
   // 令牌已被其它路径清理（登出 / 会话失效）时不再发起刷新
   if (!readRefreshToken()) return
   // 成功时由 storeTokenPair 重排下一次；invalid 已由模块内 expireSession；
-  // transient 不重排、不清会话——下次 REST 401 会再次触发
+  // transient 不重排、不清会话——下次 REST 401 或 WS auth failed 会再次触发
   await refreshAccessToken()
 }
 

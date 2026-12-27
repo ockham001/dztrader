@@ -26,7 +26,8 @@ const toast = useToastStore()
 // systemStore 拉取后端进程名（免认证接口），用于禁用自我日志 tail
 // 契约 rest §1「强制改密」：must_change_password 的账户 WS 一并被拒（auth failed），
 // wsClient 收到 auth failed 会先走共享静默刷新再重连（刷新端点对强制改密豁免，仍会
-// 签发令牌），若不拦截会在「被拒 → 刷新 → 重连 → 再被拒」间循环。因此强制改密期间
+// 签发令牌），刷新成功但重试仍被拒会 expireSession() 登出；不拦截会在
+// 「登录 → 强制改密弹窗 → 重连被拒 → 登出 → 重新登录」间反复。因此强制改密期间
 // **不建 WS 连接**，改密完成后由登录流程重新建连。
 function syncWsConnection(): void {
   if (auth.token && !auth.mustChangePassword) {

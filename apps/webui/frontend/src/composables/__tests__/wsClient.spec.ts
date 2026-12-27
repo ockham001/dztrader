@@ -1029,6 +1029,13 @@ describe('wsClient 连接生命周期与消息协议', () => {
   })
 
   it('error 消息只写 lastError，不进入业务 handler；未知 type 静默忽略', async () => {
+    localStorage.setItem('refresh_token', 'refresh-1')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    const store = useAuthStore()
+    store.restoreUser()
+    const logoutSpy = vi.spyOn(store, 'logout')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
     const { connect, registerHandler, useWebSocket } = await loadClient()
     const errorHandler = vi.fn()
     const unknownHandler = vi.fn()
@@ -1036,6 +1043,7 @@ describe('wsClient 连接生命周期与消息协议', () => {
     registerHandler('notify_ui', unknownHandler)
     connect()
     const ws = FakeWebSocket.instances[0]!
+    ws.simulateOpen()
 
     textMessage(ws, { type: 'error', payload: { message: 'bad json' } })
     expect(useWebSocket().lastError.value).toBe('bad json')
@@ -1043,6 +1051,16 @@ describe('wsClient 连接生命周期与消息协议', () => {
 
     textMessage(ws, { type: 'error', payload: { message: 'not auth failed' } })
     expect(useWebSocket().lastError.value).toBe('not auth failed')
+    await flushMicrotasks()
+    // 非精确匹配的 error 不得触发刷新 / 清理会话 / 断线（防止误判成认证失效）
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(logoutSpy).not.toHaveBeenCalled()
+    expect(localStorage.getItem('jwt_token')).toBe('test-token')
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-1')
+    expect(store.token).toBe('test-token')
+    expect(store.user).not.toBeNull()
+    expect(useWebSocket().connectionState.value).toBe('connected')
+    expect(FakeWebSocket.instances).toHaveLength(1)
 
     textMessage(ws, { type: 'not_a_real_type', data: { x: 1 } })
     expect(unknownHandler).not.toHaveBeenCalled()
