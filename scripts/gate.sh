@@ -16,7 +16,7 @@
 #   ./scripts/gate.sh build [--tail N] [build.sh 参数...]
 #   ./scripts/gate.sh test  [--tail N] [test.sh 参数...]
 #   ./scripts/gate.sh test --list                    # 直通 ctest -N，一行一个用例名
-#   ./scripts/gate.sh frontend       # 前端五件套（纯前端票的内循环入口，~55s；不收 --tail）
+#   ./scripts/gate.sh frontend       # 前端五件套（纯前端票的内循环入口，见 AGENTS.md §一.4，实测 ~85–100s；不收 --tail）
 #   ./scripts/gate.sh closing [--tail N]             # 代码票收尾整轮：build → test → preflight（首败即停）
 #   ./scripts/gate.sh preflight [--tail N] [preflight.sh 参数...]
 #                                   # 带 --only/--from 时是部分运行：不写放行槽位（见下）
@@ -1168,7 +1168,7 @@ case "$CMD" in
         #
         # **为什么要这个子命令**：#557 一张票经历了 5 轮「改 → gate build+test+preflight」，
         # 每轮 ~545s，其中 `gate test` 的 158–170s 跑 4815 个 ctest 用例——与前端改动零相关。
-        # 5 轮 ≈ 23 分钟纯浪费。本子命令把内循环压到 ~55s，收尾仍走 preflight（它已包含
+        # 5 轮 ≈ 23 分钟纯浪费。本子命令把内循环压到 ~85–100s（见 AGENTS.md §一.4），收尾仍走 preflight（它已包含
         # 同一份五件套，见 scripts/preflight.sh 的 check_frontend）。
         #
         # **不收参数**：它固定跑五件套。多余的参数一律报错而不是静默忽略——静默忽略会让
