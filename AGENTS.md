@@ -53,7 +53,7 @@
 
 **内循环按改动面选口子，不要每轮全量**（#557 复盘：一张前端票 5 轮门禁白花 ~23 min；#656–#659 复盘：只 #658 一票的 7 次全量构建就白付 ~46 min）：
 
-- 只改前端：`./scripts/gate.sh frontend`（~55s，前端五件套；收尾 `preflight` 已含同一份）。
+- 只改前端：`./scripts/gate.sh frontend`（前端五件套，实测 ~85–100s：vitest 单项约 55s、type-check / lint / lint:css / gen:types ~30s；#1174–#1219 实测 83–102s；收尾 `preflight` 已含同一份）。
 - 改头文件 / 单模块：`./scripts/gate.sh build --target <target>`——target 名 = 模块前缀 + 测试源文件名去 `.cpp`（保留 `_test`），命名规则见 [ticket-closeout](docs/agents/ticket-closeout.md) §2；实测同一头文件改动全量构建 363–423 s/次，定向 3 个测试 target **4 s**。
 - 只验某个 lib 的用例面：`./scripts/gate.sh test --test-name "<regex>"`（本仓 `gate test` 是全量，用例数以 `./scripts/gate.sh test --list` 现取为准；#640–#651 复盘实测：12 票跑了 38 次全量 `gate test`，其中 #646 只是 schema 声明搬迁、#640 只是单函数改名——两票的真实验证面只是三个 ctest 目录，全量每次白付 ~180 s）。
 - 局部检查：`./scripts/gate.sh preflight --only "<step>"`（部分运行**不写**放行槽位，只供内循环；整轮 `preflight` 只在收尾跑）。
