@@ -342,7 +342,7 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
     expect(store.effectiveAccounts).toEqual(['acc_b'])
   })
 
-  it('全选恢复：省略 accounts 参数（契约缺省 = 全部在线账户）', async () => {
+  it('全选恢复：省略 accounts 参数（契约缺省 = 全部范围内账户）', async () => {
     const store = await initialized()
 
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(
@@ -408,7 +408,7 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
     })
     expect(store.rows.map(r => r.account_id)).toEqual(['acc_a'])
 
-    // 全选恢复：省略 accounts（契约缺省 = 全部在线账户）
+    // 全选恢复：省略 accounts（契约缺省 = 全部范围内账户）
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
       position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
       position({ account_id: 'acc_b', instrument_id: 'ag2601' }),
