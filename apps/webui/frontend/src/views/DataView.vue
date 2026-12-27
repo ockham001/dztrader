@@ -45,13 +45,18 @@
  * #734 增补（表格可横滚 + 列宽自适应 / 拖拽 / 持久化 / 重置）：
  * - **表头 / 过滤行 / 数据行装进同一个横向滚动容器**（此前是三个兄弟节点，横向滚动时
  *   表头不跟滚、列会错位）：三者同属 `.data-view__scroll`，列宽由
- *   `composables/dataBrowserColumnWidths` 统一给出，逐列显式宽度保证三行对齐；
+ *   `composables/dataBrowserColumnWidths` 的 `useDataBrowserColumnWidths` 统一给出，
+ *   逐列显式宽度保证三行对齐；
  * - **首列（行选择列）横向冻结**：表头/过滤行原生 sticky `left: 0`，数据行（在
  *   RecycleScroller 子树里，sticky 会被祖先 overflow 截断）用 `--data-view-scroll-x`
  *   反向平移；三行都带同一固定宽度的选择列；
- * - **列宽自适应**：默认宽度按列类型 + 表头文本 + 主键徽标推算（见 composable 注释），
- *   拖动表头右边界可改宽，按「表名 + 列名」持久化到 localStorage（刷新后保持）；
- * - **重置列宽**：工具条入口清掉当前表的本地覆盖、回到默认自适应；
+ * - **列宽自适应（#1178 起走共享引擎）**：默认宽度按「表头 + 已加载行该列最宽值」实测并夹
+ *   64–640px（主键列的表头额外计入「主键」徽标 +28px）；拖动表头右边界 / 键盘
+ *   ArrowLeft·ArrowRight（±16px，覆盖 64–1200px）改宽，双击列边界只清该列覆盖；
+ * - **重置列宽**：工具条入口清掉当前表的全部覆盖、回到默认自适应；
+ * - **持久化（#1178）**：覆盖值按用户隔离写入本地键 `dztrader:table-column-state:v1:<user_id>`
+ *   的 `data-browser:<表名>` 页条（标准列状态对象的 `widths`；未知列忽略、新列回落默认）；
+ *   旧全局键 `dztrader:data-browser:column-widths:v1` 已退役（不读、不写、不迁移）；
  * - 竖向滚动仍由 `RecycleScroller` 承担（item-size 36 不变、handleScroll 逻辑不碰）。
  *
  * 为什么用 `scroll` + 150ms 防抖，而不用 RecycleScroller 的 `scroll-start`/`scroll-end`：
@@ -91,21 +96,29 @@
  *   全部加载完「已全部加载」）并显示「已加载 X / 共 N 行」；无 IntersectionObserver 时按钮兜底；
  * - 过滤 / 排序 / 删除后重置回第一页并清空选择（窄屏删除锚点传 0）；加载更多保留已选行；
  *   连续滚动 / 点击由 store 守卫去重，过期响应仍按请求序号丢弃。
+ *
+ * #1178 增补（数据浏览器列宽迁入共享列宽引擎 / ADR 0095）：
+ * - 列宽测量 / 拖拽 / 键盘 / 重置 / 截断 title 全部复用共享列宽引擎（`columnWidthEngine` +
+ *   `useColumnWidths`）与列状态本地存储 / 规范化（`useTableColumnState` +
+ *   `tableColumnStateSync.createUserScopedTableColumnStateAdapter`）；
+ * - 本页只消费列宽：列仍按 `store.columns` 声明顺序渲染，**不引入**列显隐 / 排序 UI 与列设置
+ *   对话框，也不使用 `useTableColumnState` 的 `orderedColumns` / `visibleColumns` 重排渲染；
+ * - 默认宽度按表头 11px/500 + 已加载行最宽值（单元格 12px/400 = `TRADING_COLUMN_CELL_FONT`）
+ *   实测并夹 64–640px；超 640 或过窄覆盖时数据单元格省略号 + `title` 全文（未截断不给 title）；
+ * - 表头列宽手柄改用共享 `ColumnResizeHandle`（`.ds-col-resizer`），DataView 不再自带 resizer
+ *   样式；数据行仍是 flex 行（单元格显式 px 宽 + 省略号，不引入 `TableTextCell`）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import DataSubNav from '@/components/data/DataSubNav.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
-import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
-  useTableColumnWidths,
-} from '@/composables/dataBrowserColumnWidths'
-import type { TableColumnWidthSpec } from '@/composables/dataBrowserColumnWidths'
+import { TRADING_COLUMN_CELL_FONT } from '@/composables/columnWidthEngine'
+import { useDataBrowserColumnWidths } from '@/composables/dataBrowserColumnWidths'
 import { isValidTradingDay } from '@/composables/importWizard'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
@@ -211,33 +224,33 @@ function handleSequentialMediaChange(event: MediaQueryListEvent): void {
 sequentialMediaQuery?.addEventListener('change', handleSequentialMediaChange)
 
 /**
- * 列宽（#734 / #793 共用实现）：默认自适应 + 拖拽覆盖 + 「页面 + 列名」localStorage 持久化。
+ * 列宽（#1178）：共享列宽引擎本地模式——默认自适应（表头 + 已加载行最宽值 + 列类型基线，
+ * 夹 64–640px；主键徽标 +28px 计入表头）+ 拖拽 / 键盘覆盖（64–1200px）+ 双击 /「重置列宽」
+ * 回自适应。覆盖值按用户隔离写入 `dztrader:table-column-state:v1:<user_id>` 的
+ * `data-browser:<表名>` 页条（标准列状态对象的 `widths`）；旧全局键已退役、不读不写不迁移。
  * 页面标识 = 当前表名（表名 / 列清单都来自 store，换表后宽度自动按新表的列元数据重算）；
- * 交易数据页四个列表 tab 消费同一个 composable，各传自己的页面标识（见其头注释）。
+ * 本页只消费列宽，不引入列显隐 / 排序 UI。
  */
 const {
-  widthOf: columnWidth,
+  columnWidthOf: columnWidth,
   columnWidthStyle,
+  cellTitle,
   hasOverrides: hasColumnWidthOverrides,
   isResizing: isColumnResizing,
   startResize: startColumnResize,
   nudgeWidth: nudgeColumnWidth,
+  resetColumnWidth,
   resetColumnWidths,
   dispose: disposeColumnWidths,
-} = useTableColumnWidths({ pageId: computed(() => store.selectedTableName) })
-
-/**
- * 列元数据 → 列宽推导入参（两个消费方的唯一差异面）：DB 列名即表头文本，
- * 主键徽标参与默认宽度（`autoColumnWidth`）。
- */
-function columnWidthSpec(column: DataBrowserColumn): TableColumnWidthSpec {
-  return {
-    id: column.name,
-    label: column.name,
-    kind: column.type,
-    primaryKey: column.primary_key,
-  }
-}
+} = useDataBrowserColumnWidths<DataBrowserColumn, DataBrowserRow>({
+  tableName: () => store.selectedTableName,
+  columns: () => store.columns,
+  loadedRows: computed<readonly DataBrowserRow[]>(
+    () => store.rows.flatMap(slot => (slot.row === null ? [] : [slot.row])),
+  ),
+  cellText: (row, column) => formatCell(row[column.name]),
+  cellFont: TRADING_COLUMN_CELL_FONT,
+})
 
 /**
  * 横向滚动容器引用：换表时把 scrollLeft 与 `--data-view-scroll-x` 一起清零——
@@ -962,13 +975,13 @@ onBeforeUnmount(() => {
             <Icon v-else name="Delete" :size="14" />
             {{ store.deletePending ? '删除中…' : '删除所选' }}
           </button>
-          <!-- 重置列宽（#734）：清掉当前表的本地覆盖、回到默认自适应；无覆盖时禁用 -->
+          <!-- 重置列宽（#734 / #1178）：清掉当前表的全部覆盖、回到共享引擎默认自适应；无覆盖时禁用 -->
           <button
             class="ds-btn ds-btn--secondary ds-btn--sm"
             type="button"
             data-test="data-reset-column-widths"
             :disabled="!hasColumnWidthOverrides"
-            title="清空当前表的列宽调整，恢复按类型/表头自适应"
+            title="清空当前表的列宽调整，恢复按表头与已加载行自适应"
             @click="resetColumnWidths"
           >重置列宽</button>
           <!-- 非 admin 的原因文案必须是**可见文本**，不能只靠 title 属性（契约 rest §4） -->
@@ -986,8 +999,9 @@ onBeforeUnmount(() => {
           data-test="data-rows-error"
         >{{ store.rowsError }}</div>
 
-        <!-- #734：表头 / 过滤行 / 数据行装进**同一个横向滚动容器**（此前是三个兄弟节点，
-             横向滚动时表头不跟滚）。列宽由 columnWidthStyle(columnWidthSpec(column)) 显式给出，三行逐列对齐；
+        <!-- #734 / #1178：表头 / 过滤行 / 数据行装进**同一个横向滚动容器**（此前是三个兄弟节点，
+             横向滚动时表头不跟滚）。列宽由 columnWidthStyle(column) 显式给出（共享列宽引擎：
+             表头 + 已加载行实测，夹 64–640px；覆盖 64–1200px），三行逐列对齐；
              首列（选择列）sticky left:0，横向滚动时冻结。 -->
         <div
           ref="gridScrollRef"
@@ -1002,13 +1016,14 @@ onBeforeUnmount(() => {
             <div class="data-view__columns" data-test="data-columns">
               <div class="data-view__select-cell" aria-hidden="true"></div>
               <!-- 表头单元格（#734 重构）：排序按钮与列宽手柄是**同级**，不再把
-                   role="button" 套在 role="separator" 外层（嵌套交互控件会破坏读屏语义） -->
+                   role="button" 套在 role="separator" 外层（嵌套交互控件会破坏读屏语义）。
+                   #1178：列宽手柄改用共享 ColumnResizeHandle（拖拽 / 键盘 / 双击重置同一份实现） -->
               <span
                 v-for="column in store.columns"
                 :key="column.name"
                 class="data-view__cell data-view__cell--head"
                 :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-                :style="columnWidthStyle(columnWidthSpec(column))"
+                :style="columnWidthStyle(column)"
               >
                 <span
                   class="data-view__head-button"
@@ -1030,26 +1045,16 @@ onBeforeUnmount(() => {
                     data-test="data-column-pk"
                     title="主键"
                     aria-label="主键"
-                  >主键</span></span><!-- #734 列宽拖拽手柄：绝对定位在表头右边界；mousedown 开始拖拽，
-                    ArrowLeft / ArrowRight 是拖拽的键盘等价入口（拖拽无键盘路径会被 a11y 审查拦），
-                    aria-valuenow 让读屏播报当前列宽（WAI-ARIA 对可聚焦 separator 的强制项） -->
-                <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：`role="separator"` 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft/Right -->
-                <span
-                  class="data-view__resizer"
-                  role="separator"
-                  aria-orientation="vertical"
-                  tabindex="0"
-                  :aria-label="`调整 ${column.name} 列宽`"
-                  :aria-valuenow="columnWidth(columnWidthSpec(column))"
-                  :aria-valuemin="COLUMN_MIN_WIDTH"
-                  :aria-valuemax="COLUMN_MAX_WIDTH"
-                  :data-test="`data-column-resize-${column.name}`"
-                  @mousedown.prevent.stop="startColumnResize($event, columnWidthSpec(column))"
-                  @click.stop
-                  @keydown.stop
-                  @keydown.left.prevent="nudgeColumnWidth($event, columnWidthSpec(column))"
-                  @keydown.right.prevent="nudgeColumnWidth($event, columnWidthSpec(column))"
-                ></span></span>
+                  >主键</span></span>
+                <ColumnResizeHandle
+                  :label="column.name"
+                  :width="columnWidth(column)"
+                  :test-id="`data-column-resize-${column.name}`"
+                  @start="startColumnResize($event, column)"
+                  @nudge="nudgeColumnWidth($event, column)"
+                  @reset="resetColumnWidth(column)"
+                />
+              </span>
             </div>
 
             <!-- 过滤行（#699 / #1074）：普通列一个运算符下拉 + 值输入框，日期列按列元数据
@@ -1062,7 +1067,7 @@ onBeforeUnmount(() => {
                 :key="column.name"
                 class="data-view__cell data-view__cell--filter"
                 :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-                :style="columnWidthStyle(columnWidthSpec(column))"
+                :style="columnWidthStyle(column)"
               >
                 <!-- 日期列（#1074 / 契约 rest §4）：不渲染运算符下拉，起始 / 结束上下两行；
                      格式 YYYY-MM-DD；datetime 列在输入处提示 UTC 日界（不做本地时区换算） -->
@@ -1187,8 +1192,8 @@ onBeforeUnmount(() => {
                       :key="column.name"
                       class="data-view__cell"
                       :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-                      :style="columnWidthStyle(columnWidthSpec(column))"
-                      :title="item.row !== null ? formatCell(item.row[column.name]) : undefined"
+                      :style="columnWidthStyle(column)"
+                      :title="item.row !== null ? cellTitle(formatCell(item.row[column.name]), column) : undefined"
                     >
                       <template v-if="item.row !== null">{{ formatCell(item.row[column.name]) }}</template>
                       <span v-else class="data-view__skeleton" data-test="data-skeleton" aria-hidden="true"></span>
@@ -1581,7 +1586,7 @@ onBeforeUnmount(() => {
 
 /* 表头可点排序（#699）：高度仍由 .data-view__columns 的 32px 决定，不在此改。
    #734：相对定位给列宽拖拽手柄做锚点；role="button" 下移到内层排序按钮，
-   与外层的 role="separator" 手柄成为同级（避免嵌套交互控件）。 */
+   与列宽手柄成为同级（#1178 起为共享 ColumnResizeHandle，避免嵌套交互控件）。 */
 .data-view__cell--head {
   position: relative;
   user-select: none;
@@ -1607,23 +1612,8 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-/* #734 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线。
-   宽度用 px 是布局尺寸（不属 token 红线覆盖的间距 / 圆角属性）。 */
-.data-view__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  border-right: 1px solid transparent;
-}
-
-.data-view__resizer:hover,
-.data-view__resizer:focus-visible {
-  border-right-color: var(--border-neutral-l3);
-  background: var(--bg-overlay-l1);
-}
+/* #1178：列宽手柄样式已收敛到共享 `.ds-col-resizer`（assets/css/components.css），
+   本页不再自带手柄规则；表头仍是手柄的定位锚点（见上）。 */
 
 /* 过滤行：与表头/数据行共用 flex 布局与 .data-view__cell 列宽，列对齐只靠这一份。
    单元格内「运算符 + 值」纵向排列：列宽 96–168px 时横排要同时塞下运算符与输入框，
@@ -1718,7 +1708,7 @@ onBeforeUnmount(() => {
   background: var(--bg-overlay-l1);
 }
 
-/* 列宽由 columnWidthStyle(columnWidthSpec(column)) 的行内 width 统一给出（表头/过滤行/数据行同源）：
+/* 列宽由 columnWidthStyle(column) 的行内 width 统一给出（表头/过滤行/数据行同源）：
    不再参与 flex 分配——`flex: 1 1 120px` 会把 15 列压扁成每列 94px（#734 AC1 的根因）。 */
 .data-view__cell {
   flex: 0 0 auto;

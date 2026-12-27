@@ -15,6 +15,8 @@
  *
  * 本地层**组合**既有的 `createTableColumnStateAdapter`（读写语义、写前重读、坏数据容错
  * 都只有那一份实现），本模块只在它外面加「按用户命名空间」与「远端上行 / 加载」。
+ * 只消费本地列宽的表（如数据浏览器 #1178）用同一份命名空间包装的
+ * {@link createUserScopedTableColumnStateAdapter}：不触碰服务端偏好、不提供 `watch`。
  */
 import { userPreferencesApi } from '@/api/preferences'
 import { useAuthStore } from '@/stores/auth'
@@ -50,6 +52,58 @@ function namespacedStorageKey(key: string, userId: number | string | null | unde
  */
 export function tableColumnStateStorageKey(userId?: number | string | null): string {
   return namespacedStorageKey(TABLE_COLUMN_STATE_STORAGE_KEY, userId)
+}
+
+/** 缺省用户 id 来源：auth store 的 `user.id`（未登录 / 未恢复时为空） */
+function defaultGetUserId(): () => number | string | null | undefined {
+  return () => useAuthStore().user?.id ?? null
+}
+
+/**
+ * 按用户命名空间的 storage 包装（同步适配器与纯本地适配器共用的唯一实现）：
+ * 对适配器读写的那个键追加 `:<user_id>`，未识别用户不追加；`null` 原样返回（不持久化）。
+ */
+function createUserScopedStorage(
+  storage: TableColumnStateStorage | null,
+  getUserId: () => number | string | null | undefined,
+): TableColumnStateStorage | null {
+  if (storage === null) return null
+  return {
+    getItem: key => storage.getItem(namespacedStorageKey(key, getUserId())),
+    setItem: (key, value) => {
+      storage.setItem(namespacedStorageKey(key, getUserId()), value)
+    },
+    removeItem: key => {
+      storage.removeItem(namespacedStorageKey(key, getUserId()))
+    },
+  }
+}
+
+/** 纯本地（按用户命名空间）列状态适配器的可选依赖（全部可注入，便于单测） */
+export interface UserScopedTableColumnStateAdapterOptions {
+  /** 本地存储；缺省 = window.localStorage，null = 不持久化（读恒 null、写 no-op） */
+  storage?: TableColumnStateStorage | null
+  /** 当前用户 id 来源；缺省 = auth store 的 `user.id`（未登录 / 未恢复时为空） */
+  getUserId?: () => number | string | null | undefined
+}
+
+/**
+ * 纯本地列状态适配器（#1178）：只做「按用户命名空间」的本地持久化
+ * （`dztrader:table-column-state:v1:<user_id>`；未识别用户回退无后缀键），
+ * 不触碰服务端偏好、不提供 `watch`。
+ *
+ * 数据浏览器这类「只消费列宽」的表格用它作缺省适配器；列宽只留本设备，
+ * 本地读写语义（写前重读、只替换当前页面、坏数据容错）复用
+ * {@link createTableColumnStateAdapter}，命名空间包装复用同步适配器同一份实现。
+ */
+export function createUserScopedTableColumnStateAdapter(
+  options: UserScopedTableColumnStateAdapterOptions = {},
+): TableColumnStateAdapter {
+  const storage = options.storage === undefined
+    ? defaultTableColumnStateStorage()
+    : options.storage
+  const getUserId = options.getUserId ?? defaultGetUserId()
+  return createTableColumnStateAdapter({ storage: createUserScopedStorage(storage, getUserId) })
 }
 
 /** 同步适配器的可选依赖（全部可注入，便于单测；生产只用默认值） */
@@ -105,24 +159,14 @@ export function createSyncedTableColumnStateAdapter(
   const storage = options.storage === undefined
     ? defaultTableColumnStateStorage()
     : options.storage
-  const getUserId = options.getUserId ?? (() => useAuthStore().user?.id ?? null)
+  const getUserId = options.getUserId ?? defaultGetUserId()
   const preferencesApi = options.api ?? userPreferencesApi
   const log = options.log ?? ((message: string, error: unknown): void => {
     console.warn(message, error)
   })
 
   // 命名空间包装：对适配器读写的那个键追加 `:<user_id>`，未识别用户不追加
-  const scopedStorage: TableColumnStateStorage | null = storage === null
-    ? null
-    : {
-        getItem: key => storage.getItem(namespacedStorageKey(key, getUserId())),
-        setItem: (key, value) => {
-          storage.setItem(namespacedStorageKey(key, getUserId()), value)
-        },
-        removeItem: key => {
-          storage.removeItem(namespacedStorageKey(key, getUserId()))
-        },
-      }
+  const scopedStorage = createUserScopedStorage(storage, getUserId)
 
   // 本地层复用生产适配器（组合，不复制它的读写语义）
   const local = createTableColumnStateAdapter({ storage: scopedStorage })

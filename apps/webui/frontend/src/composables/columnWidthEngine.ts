@@ -16,10 +16,10 @@
  *
  * ## 为什么纯函数层只有一份
  *
- * `dataBrowserColumnWidths.ts` 保留旧导出面服务数据浏览器（旧键与旧 composable 待 #1178 退役），
- * 但 `clampColumnWidth` / `autoColumnWidth` 已委托本模块；`useColumnWidths.ts`（拖拽 / 键盘 /
- * 重置）与 `useTableColumnState.ts`（顺序 / 显隐 / 持久化 / 同步）都消费同一份公式，不得再写
- * 第二套宽度算术。
+ * `dataBrowserColumnWidths.ts` 已随 #1178 改为共享引擎本地模式（`useDataBrowserColumnWidths`
+ * 组合本模块与 `useColumnWidths`，旧兼容层 / 旧全局键已退役）；`useColumnWidths.ts`（拖拽 /
+ * 键盘 / 重置）与 `useTableColumnState.ts`（顺序 / 显隐 / 持久化 / 同步）都消费同一份公式，
+ * 不得再写第二套宽度算术。
  */
 
 /** 列类型：决定默认基线宽度（**只影响缺省最小宽**，被拖拽覆盖后不再参与） */
