@@ -26,7 +26,8 @@ export const useAuthStore = defineStore('auth', () => {
   const defaultPasswordWarning = ref<string | null>(null)
   // 契约 rest §1「强制改密」：管理员重置过口令的账户登录后必须先改密。
   // 与 token 一起持久化：刷新页面后若不恢复，App.vue 会照常连 WS，而 WS 对强制改密账户
-  // 一律 auth failed → wsClient 误判会话失效 → 登出，用户被锁在「登录→弹窗→刷新→登出」里。
+  // 一律 auth failed（wsClient 先共享刷新再重连，刷新端点对强制改密豁免；刷新成功但
+  // 重试仍被拒即 expireSession 登出），用户会被反复退回登录页。
   const mustChangePassword = ref(localStorage.getItem(MUST_CHANGE_PASSWORD_KEY) === '1')
 
   const isAuthenticated = computed(() => !!token.value)

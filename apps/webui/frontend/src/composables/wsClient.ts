@@ -1,7 +1,7 @@
 import { ref, readonly } from 'vue'
 import type { Ref } from 'vue'
-import { redirectToLogin } from '@/api/client'
-import { readAccessToken } from '@/api/authRefresh'
+import { expireSession, readAccessToken, refreshAccessToken } from '@/api/authRefresh'
+import type { RefreshOutcome } from '@/api/authRefresh'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useAuthStore } from '@/stores/auth'
 import type { WsDataByType, WsServerMessageType, WsServerMessage } from '@/types/ws'
@@ -33,10 +33,20 @@ let reconnectAttempts = 0
 let seqCounter = 0
 let manualClose = false
 let lastPongAt = 0  // 最近一次收到 pong 的时刻（onopen 重置，探活基准）
+// auth failed 恢复流程进行中（共享刷新在飞）：恢复探活事件在此期间忽略
+let authRecoveryInProgress = false
+// 已为 auth failed 刷新成功并重连：若新连接再次 auth failed 说明刷新成功但重试仍被拒
+// （服务端在 open 之后才发 auth failed，故该标记保留过 onopen；普通 onclose / 探活重建 /
+// disconnect() 复位，避免久远失效的旧标记误伤后续会话）
+let refreshedForAuthFailed = false
+// document/window 恢复探活监听是否已绑定（幂等 guard，随 disconnect 解绑）
+let probeListenersBound = false
 
 const MAX_RECONNECT_ATTEMPTS = 5
 const HEARTBEAT_INTERVAL_MS = 30_000
 const RECONNECT_BASE_DELAY_MS = 3_000
+// 重连退避随机抖动上限：在基准延迟上叠加 [0, 50%) 随机量（random=0 退化为精确基准）
+const RECONNECT_JITTER_RATIO = 0.5
 const RECOVERY_DELAY_MS = 30_000
 const HEARTBEAT_STALE_MS = 2 * HEARTBEAT_INTERVAL_MS + 5_000
 // 半开连接探活阈值：超过此时长未收到 pong 判定连接死亡，主动 close 走重连。
@@ -76,19 +86,52 @@ function stopHeartbeat(): void {
   }
 }
 
+function clearReconnectTimers(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  if (recoveryTimer) {
+    clearTimeout(recoveryTimer)
+    recoveryTimer = null
+  }
+}
+
+/** 解绑旧 socket 的回调再关闭：防止旧连接的 onopen/onmessage/onerror/onclose 回写全局状态或再调度重连 */
+function detachAndCloseSocket(socket: WebSocket | null): void {
+  if (!socket) return
+  socket.onopen = null
+  socket.onmessage = null
+  socket.onerror = null
+  socket.onclose = null
+  try {
+    socket.close()
+  } catch {
+    // 已关闭 / 不可关闭的套接字：忽略
+  }
+}
+
 function scheduleReconnect(): void {
   if (manualClose) return
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
     connectionState.value = 'failed'
-    // 设计 §5.1：failed 终态 30s 后重置退避重试（7×24 下 dzweb 重启可自愈，无需人工刷新）
+    // 设计 §5.1：failed 终态 30s 后重置退避重试（7×24 下 dzweb 重启可自愈，无需人工刷新）。
+    // 契约 webui-ws §6：30s 恢复定时器是固定值，不加抖动。
     if (recoveryTimer) clearTimeout(recoveryTimer)
-    recoveryTimer = setTimeout(() => { reconnectAttempts = 0; connect() }, RECOVERY_DELAY_MS)
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null
+      reconnectAttempts = 0
+      connect()
+    }, RECOVERY_DELAY_MS)
     return
   }
-  const delay = RECONNECT_BASE_DELAY_MS * Math.pow(2, reconnectAttempts)
+  const baseDelay = RECONNECT_BASE_DELAY_MS * Math.pow(2, reconnectAttempts)
+  const delay = Math.floor(baseDelay * (1 + Math.random() * RECONNECT_JITTER_RATIO))
   reconnectAttempts++
   connectionState.value = 'reconnecting'
+  if (reconnectTimer) clearTimeout(reconnectTimer)
   reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
     connect()
   }, delay)
 }
@@ -110,6 +153,62 @@ function handleMessage(event: MessageEvent): void {
   }
 }
 
+/**
+ * auth failed 处理（契约 webui-ws §1/§6，ADR 0094）：先静默刷新一次再重连，
+ * 只有刷新失败（invalid）或刷新成功但重试仍被拒才清会话并跳登录。
+ * 普通连接关闭永不经过此路径（永不清会话）。
+ */
+async function handleAuthFailed(): Promise<void> {
+  if (authRecoveryInProgress) return
+  authRecoveryInProgress = true
+  try {
+    if (refreshedForAuthFailed) {
+      // 刷新成功后的新连接再次被拒：不再二次刷新，清会话并停止重连
+      refreshedForAuthFailed = false
+      expireSession()
+      disconnect()
+      return
+    }
+
+    // 立即静默关闭旧连接：停心跳、清重连/恢复定时器、解绑旧回调，防旧 onclose 再调度
+    stopHeartbeat()
+    clearReconnectTimers()
+    const oldSocket = ws
+    ws = null
+    detachAndCloseSocket(oldSocket)
+    connectionState.value = 'reconnecting'
+
+    let outcome: RefreshOutcome
+    try {
+      outcome = await refreshAccessToken()
+    } catch {
+      outcome = { ok: false, reason: 'transient' }
+    }
+
+    if (outcome.ok) {
+      if (manualClose) return
+      // 刷新成功后共享模块已写回新令牌并通知 auth store；用最新令牌立即重连
+      refreshedForAuthFailed = true
+      reconnectAttempts = 0
+      connect()
+      return
+    }
+
+    if (outcome.reason === 'invalid') {
+      // invalid：共享模块已 expireSession() 清会话并跳 /login；只停连。
+      // 不得再调 auth.logout()（会 POST /api/auth/logout 吊销刷新令牌）。
+      disconnect()
+      return
+    }
+
+    // transient：不清会话（localStorage / auth store 保持原样），按既有退避重连
+    refreshedForAuthFailed = false
+    scheduleReconnect()
+  } finally {
+    authRecoveryInProgress = false
+  }
+}
+
 function handleTextMessage(text: string): void {
   try {
     const msg = JSON.parse(text) as WsServerMessage
@@ -122,15 +221,12 @@ function handleTextMessage(text: string): void {
         ? String((msg.payload as { message: unknown }).message)
         : null
       if (message !== null) lastError.value = message
-      // 鉴权失败 = token 已失效：清会话（唯一实现 = auth store 的 logout）并断开连接，
-      // 然后回登录页。否则会陷在「连接被拒 → 退避重连 → 再被拒」的循环里，
-      // 且 /login 被路由守卫弹回面板（issue #118）。
+      // 鉴权失败 ≠ 普通关闭：先通过共享刷新模块静默刷新一次再重连（#1183，ADR 0094）；
+      // 刷新 invalid 由共享模块清会话并跳登录，刷新成功但重试仍被拒才在此处 expireSession。
       // 精确匹配：契约 webui-ws §1 该错误只有这一个固定字面量（无 code 字段），
       // 后面其它 error（bad json 等）文案里可能提到同样的词，不能误判。
       if (message === 'auth failed') {
-        useAuthStore().logout()
-        disconnect()
-        redirectToLogin()
+        void handleAuthFailed()
       }
       return
     }
@@ -141,20 +237,67 @@ function handleTextMessage(text: string): void {
   } catch { /* Ignore JSON parse errors */ }
 }
 
+function handleVisibilityChange(): void {
+  if (document.visibilityState === 'visible') {
+    handleRecoveryProbe()
+  }
+}
+
+function handleFocus(): void {
+  handleRecoveryProbe()
+}
+
+function handleOnline(): void {
+  handleRecoveryProbe()
+}
+
+function bindProbeListeners(): void {
+  if (probeListenersBound) return
+  probeListenersBound = true
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  window.addEventListener('focus', handleFocus)
+  window.addEventListener('online', handleOnline)
+}
+
+function unbindProbeListeners(): void {
+  if (!probeListenersBound) return
+  probeListenersBound = false
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  window.removeEventListener('focus', handleFocus)
+  window.removeEventListener('online', handleOnline)
+}
+
+/**
+ * 恢复探活（契约 webui-ws §6）：visibilitychange(visible) / focus / online 共用。
+ * 未 OPEN 或距上次 pong 超 HEARTBEAT_STALE_MS → 关闭旧连接、重置退避并立即重连；
+ * OPEN 且心跳陈旧（> HEARTBEAT_INTERVAL_MS）→ 立即补发一次 ping；心跳新鲜则无动作。
+ */
+function handleRecoveryProbe(): void {
+  if (authRecoveryInProgress || manualClose) return
+  const socket = ws
+  const now = Date.now()
+  if (!socket || socket.readyState !== WebSocket.OPEN || now - lastPongAt > HEARTBEAT_STALE_MS) {
+    stopHeartbeat()
+    clearReconnectTimers()
+    refreshedForAuthFailed = false
+    reconnectAttempts = 0
+    ws = null
+    detachAndCloseSocket(socket)
+    connect()
+    return
+  }
+  if (now - lastPongAt > HEARTBEAT_INTERVAL_MS) {
+    socket.send(JSON.stringify({ type: 'ping' }))
+  }
+}
+
 export function connect(): void {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return
   }
 
   // 清理可能遗留的重连/恢复定时器（failed 态 30s 恢复定时器与手动 connect 叠加会双建连）
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
-  if (recoveryTimer) {
-    clearTimeout(recoveryTimer)
-    recoveryTimer = null
-  }
+  clearReconnectTimers()
 
   manualClose = false
   const token = getToken()
@@ -164,18 +307,24 @@ export function connect(): void {
     return
   }
 
+  // 恢复探活监听跟随客户端生命周期：有 token 真正建连时幂等绑定，disconnect 解绑
+  bindProbeListeners()
+
   connectionState.value = reconnectAttempts > 0 ? 'reconnecting' : 'connecting'
 
+  let socket: WebSocket
   try {
-    ws = new WebSocket(buildUrl())
+    // 每次建连现读 localStorage 中的最新访问令牌构造 URL（重连 / 刷新后均取新值）
+    socket = new WebSocket(buildUrl())
   } catch {
     scheduleReconnect()
     return
   }
+  ws = socket
+  socket.binaryType = 'arraybuffer'
 
-  ws.binaryType = 'arraybuffer'
-
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return
     connectionState.value = 'connected'
     reconnectAttempts = 0
     lastError.value = null
@@ -193,21 +342,29 @@ export function connect(): void {
       console.warn('reconnect loadSources failed', err)
     })
     // 角色/状态同步：连接（含被踢后重连）成功后向后端拉取当前登录用户最新信息，
-    // 使 isAdmin 等缓存角色与服务端实时一致（角色降级时后端踢 WS 连接 → 重连即刷新）
+    // 使 isAdmin 等缓存角色与服务端实时一致（角色降级时后端踢 WS 连接 → 重连即刷新）；
+    // 401 由 client.ts 的共享刷新重试承接
     useAuthStore().refreshCurrentUser().catch((err: unknown) => {
       console.warn('refresh current user failed', err)
     })
   }
 
-  ws.onmessage = handleMessage
+  socket.onmessage = (event: MessageEvent) => {
+    if (ws !== socket) return
+    handleMessage(event)
+  }
 
-  ws.onerror = () => {
+  socket.onerror = () => {
+    if (ws !== socket) return
     lastError.value = 'WebSocket error'
   }
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return
     stopHeartbeat()
     ws = null
+    // 普通关闭不是认证失效：不清 localStorage / auth store / 不跳转，仅按退避重连
+    refreshedForAuthFailed = false
     if (!manualClose) {
       scheduleReconnect()
     } else {
@@ -219,19 +376,13 @@ export function connect(): void {
 export function disconnect(): void {
   manualClose = true
   stopHeartbeat()
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
-  if (recoveryTimer) {
-    clearTimeout(recoveryTimer)
-    recoveryTimer = null
-  }
+  clearReconnectTimers()
   reconnectAttempts = 0
-  if (ws) {
-    ws.close()
-    ws = null
-  }
+  refreshedForAuthFailed = false
+  unbindProbeListeners()
+  const socket = ws
+  ws = null
+  detachAndCloseSocket(socket)
   connectionState.value = 'disconnected'
 }
 
