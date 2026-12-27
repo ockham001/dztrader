@@ -8,6 +8,7 @@ import {
   redirectToLogin,
   requestText,
 } from '../client'
+import { clearAuthStorage } from '../authRefresh'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from '@/composables/tdAccountErrors'
 
 // 401 处理的三条回归线（issue #118）：
@@ -304,5 +305,334 @@ describe('api client requestText（#739 文本响应）', () => {
     await vi.advanceTimersByTimeAsync(API_TIMEOUT_MS)
 
     expect(await pending).toBeInstanceOf(ApiTimeoutError)
+  })
+})
+
+// 401 静默刷新与单次重试（#1182 / ADR 0094 / 契约 rest §1/§2.1/§4）：
+// 除登录 / 刷新 / 登出三端点外，REST 401 先单飞刷新一次，再用新访问令牌重试原请求一次；
+// 只有刷新失败（invalid）或重试仍 401 才清会话；刷新 transient 不清会话。
+describe('api client 401 刷新与重试（#1182）', () => {
+  afterEach(() => {
+    clearAuthStorage()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+    window.history.replaceState({}, '', '/')
+  })
+
+  type FetchCall = { url: string; init?: RequestInit }
+
+  function headerOf(init: RequestInit | undefined, name: string): string | null {
+    return new Headers(init?.headers).get(name)
+  }
+
+  function jsonResp(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  it('401 → 刷新成功 → 用新访问令牌重试原请求（保留 method/body）成功', async () => {
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    const calls: FetchCall[] = []
+    let orderCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') {
+        return jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' })
+      }
+      if (url === '/api/td/orders') {
+        orderCalls += 1
+        if (orderCalls === 1) return jsonResp(401, { error: 'invalid_token', detail: 'first' })
+        return jsonResp(200, { order_id: 'o-1' })
+      }
+      throw new Error(`unexpected url ${url}`)
+    }))
+
+    await expect(api.post('/api/td/orders', { account_id: 'a' })).resolves.toEqual({ order_id: 'o-1' })
+
+    expect(calls).toHaveLength(3)
+    expect(calls[0].url).toBe('/api/td/orders')
+    expect(calls[0].init?.method).toBe('POST')
+    expect(calls[0].init?.body).toBe('{"account_id":"a"}')
+    expect(headerOf(calls[0].init, 'authorization')).toBe('Bearer token-old')
+
+    expect(calls[1].url).toBe('/api/auth/refresh')
+    expect(calls[1].init?.method).toBe('POST')
+    expect(headerOf(calls[1].init, 'content-type')).toContain('application/json')
+    expect(headerOf(calls[1].init, 'authorization')).toBeNull()
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ refresh_token: 'rt-old' })
+
+    expect(calls[2].url).toBe('/api/td/orders')
+    expect(calls[2].init?.method).toBe('POST')
+    expect(calls[2].init?.body).toBe('{"account_id":"a"}')
+    expect(headerOf(calls[2].init, 'authorization')).toBe('Bearer token-new')
+
+    expect(localStorage.getItem('jwt_token')).toBe('token-new')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-new')
+  })
+
+  it('刷新 401（invalid_refresh_token）→ 清 4 键、抛原请求 401（保留原 body）、不重试原请求', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    localStorage.setItem('must_change_password', '1')
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') {
+        return jsonResp(401, { error: 'invalid refresh token', code: 'invalid_refresh_token' })
+      }
+      return jsonResp(401, { error: 'invalid_token', detail: 'first' })
+    }))
+
+    const error = await api.get('/api/td/orders').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect((error as ApiError).body).toEqual({ error: 'invalid_token', detail: 'first' })
+    expect(calls.map(call => call.url)).toEqual(['/api/td/orders', '/api/auth/refresh'])
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ refresh_token: 'rt-old' })
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+    expect(localStorage.getItem('must_change_password')).toBeNull()
+  })
+
+  it('刷新成功但重试仍 401 → 清会话并抛重试的 401；不第三次请求/不二次刷新', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    localStorage.setItem('must_change_password', '1')
+    const calls: FetchCall[] = []
+    let orderCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') {
+        return jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' })
+      }
+      orderCalls += 1
+      return jsonResp(401, { error: orderCalls === 1 ? 'first-401' : 'retry-401' })
+    }))
+
+    const error = await api.get('/api/td/orders').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect((error as ApiError).body).toEqual({ error: 'retry-401' })
+    expect(calls.map(call => call.url)).toEqual([
+      '/api/td/orders',
+      '/api/auth/refresh',
+      '/api/td/orders',
+    ])
+    expect(headerOf(calls[2].init, 'authorization')).toBe('Bearer token-new')
+    expect(orderCalls).toBe(2)
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+    expect(localStorage.getItem('must_change_password')).toBeNull()
+  })
+
+  it('刷新成功但重试返回 500 → 原样抛 500、不清会话、不再刷新/重试', async () => {
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    const calls: FetchCall[] = []
+    let orderCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') {
+        return jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' })
+      }
+      orderCalls += 1
+      if (orderCalls === 1) return jsonResp(401, { error: 'invalid_token' })
+      return jsonResp(500, { error: 'boom' })
+    }))
+
+    const error = await api.get('/api/td/orders').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(500)
+    expect((error as ApiError).body).toEqual({ error: 'boom' })
+    expect(calls.map(call => call.url)).toEqual([
+      '/api/td/orders',
+      '/api/auth/refresh',
+      '/api/td/orders',
+    ])
+    expect(localStorage.getItem('jwt_token')).toBe('token-new')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-new')
+    expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+  })
+
+  it('并发两个请求同时 401 → 只发一次刷新，两者各重试一次并成功', async () => {
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    const calls: FetchCall[] = []
+    const attempts = new Map<string, number>()
+    let resolveRefresh: (resp: Response) => void = () => {}
+    const refreshGate = new Promise<Response>(resolve => { resolveRefresh = resolve })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') return await refreshGate
+      const seen = (attempts.get(url) ?? 0) + 1
+      attempts.set(url, seen)
+      if (seen === 1) return jsonResp(401, { error: 'invalid_token' })
+      return jsonResp(200, { list: url })
+    }))
+
+    const first = api.get('/api/td/orders')
+    const second = api.get('/api/td/positions')
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    const refreshCalls = calls.filter(call => call.url === '/api/auth/refresh')
+    expect(refreshCalls).toHaveLength(1)
+
+    resolveRefresh(jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' }))
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { list: '/api/td/orders' },
+      { list: '/api/td/positions' },
+    ])
+
+    expect(calls.filter(call => call.url === '/api/auth/refresh')).toHaveLength(1)
+    expect(calls.filter(call => call.url === '/api/td/orders')).toHaveLength(2)
+    expect(calls.filter(call => call.url === '/api/td/positions')).toHaveLength(2)
+    const orderCalls = calls.filter(call => call.url === '/api/td/orders')
+    const positionCalls = calls.filter(call => call.url === '/api/td/positions')
+    expect(headerOf(orderCalls[0].init, 'authorization')).toBe('Bearer token-old')
+    expect(headerOf(orderCalls[1].init, 'authorization')).toBe('Bearer token-new')
+    expect(headerOf(positionCalls[0].init, 'authorization')).toBe('Bearer token-old')
+    expect(headerOf(positionCalls[1].init, 'authorization')).toBe('Bearer token-new')
+    expect(localStorage.getItem('jwt_token')).toBe('token-new')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-new')
+  })
+
+  it('刷新网络失败（fetch reject，transient）→ 不清会话，原请求抛首次 401，只刷新一次', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    localStorage.setItem('must_change_password', '1')
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') throw new TypeError('network down')
+      return jsonResp(401, { error: 'invalid_token', detail: 'first' })
+    }))
+
+    const error = await api.get('/api/td/orders').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect((error as ApiError).body).toEqual({ error: 'invalid_token', detail: 'first' })
+    expect(calls.map(call => call.url)).toEqual(['/api/td/orders', '/api/auth/refresh'])
+    expect(localStorage.getItem('jwt_token')).toBe('token-old')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-old')
+    expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+    expect(localStorage.getItem('must_change_password')).toBe('1')
+  })
+
+  it('刷新 500（transient）→ 不清会话，原请求抛首次 401，只刷新一次', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') return jsonResp(500, { error: 'internal' })
+      return jsonResp(401, { error: 'invalid_token', detail: 'first' })
+    }))
+
+    const error = await api.get('/api/td/orders').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect((error as ApiError).body).toEqual({ error: 'invalid_token', detail: 'first' })
+    expect(calls.map(call => call.url)).toEqual(['/api/td/orders', '/api/auth/refresh'])
+    expect(localStorage.getItem('jwt_token')).toBe('token-old')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-old')
+    expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+  })
+
+  it('/api/auth/refresh 自身 401 不递归刷新（fetch 只 1 次）', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    const fetchMock = vi.fn(async () => jsonResp(401, {
+      error: 'invalid refresh token',
+      code: 'invalid_refresh_token',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const error = await api.post('/api/auth/refresh', { refresh_token: 'rt-old' })
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect((error as ApiError).body).toEqual({
+      error: 'invalid refresh token',
+      code: 'invalid_refresh_token',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem('jwt_token')).toBe('token-old')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-old')
+    expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+  })
+
+  it('/api/auth/logout 自身 401 不递归刷新（fetch 只 1 次）', async () => {
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    const fetchMock = vi.fn(async () => jsonResp(401, {
+      error: 'invalid refresh token',
+      code: 'invalid_refresh_token',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const error = await api.post('/api/auth/logout', { refresh_token: 'rt-old' })
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem('jwt_token')).toBe('token-old')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-old')
+    expect(localStorage.getItem('user_info')).toBe('{"username":"admin"}')
+  })
+
+  it('requestText 401 同样走刷新并重试成功（与 JSON 同源）', async () => {
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    const calls: FetchCall[] = []
+    let textCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url === '/api/auth/refresh') {
+        return jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' })
+      }
+      textCalls += 1
+      if (textCalls === 1) return jsonResp(401, { error: 'invalid_token' })
+      return new Response('结算单正文', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      })
+    }))
+
+    const result = await requestText('/api/td/settlement_statements?account_id=acc_a')
+
+    expect(result).toEqual({ body: '结算单正文', contentType: 'text/plain; charset=utf-8' })
+    expect(calls.map(call => call.url)).toEqual([
+      '/api/td/settlement_statements?account_id=acc_a',
+      '/api/auth/refresh',
+      '/api/td/settlement_statements?account_id=acc_a',
+    ])
+    expect(headerOf(calls[2].init, 'authorization')).toBe('Bearer token-new')
+    expect(localStorage.getItem('jwt_token')).toBe('token-new')
+    expect(localStorage.getItem('refresh_token')).toBe('rt-new')
   })
 })

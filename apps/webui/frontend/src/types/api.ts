@@ -786,12 +786,14 @@ export interface WebuiSettingsView {
   server_listen: string
   server_port: number
   token_ttl_sec: number
+  refresh_ttl_sec: number
   jwt_secret_set: boolean
   notify_cache_size: number
 }
 
 export interface WebuiSettingsUpdateBody {
   token_ttl_sec?: number
+  refresh_ttl_sec?: number
   notify_cache_size?: number
 }
 

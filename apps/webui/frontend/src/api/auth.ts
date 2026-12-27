@@ -1,4 +1,5 @@
 import { api } from './client'
+import { LOGIN_PATH, LOGOUT_PATH } from './authRefresh'
 import type { LoginRequest, LoginResponse } from '@/types/api'
 
 export interface ChangePasswordResponse {
@@ -6,7 +7,10 @@ export interface ChangePasswordResponse {
 }
 
 export const authApi = {
-  login: (data: LoginRequest) => api.post<LoginResponse>('/api/login', data),
+  login: (data: LoginRequest) => api.post<LoginResponse>(LOGIN_PATH, data),
+  /** 登出（契约 rest §2.1）：带刷新令牌尽力调用；幂等 200 `{ok:true}` */
+  logout: (refreshToken: string) =>
+    api.post<{ ok: boolean }>(LOGOUT_PATH, { refresh_token: refreshToken }),
   /**
    * 自助改密（契约 rest §2.1）：必须同时提交 `old_password` 与新口令。
    * 契约 rest §1「会话吊销」：成功后本账户既有会话（含当前会话）全部失效，

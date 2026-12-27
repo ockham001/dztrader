@@ -67,10 +67,12 @@ async function ackDefaultPassword() {
 
 // 通知历史基线（契约 rest §2.6）：刷新后消息中心仍有内容。
 // WS 增量随连接建立后到达，REST 基线只拉一次；登录成功后才拉（未登录时接口 401）。
+// 按登录态**存在性**而非 token 值触发：静默刷新会换新访问令牌（auth.token 变串），
+// 不得因换串重复拉基线并 applyBaseline 覆盖 / 清空已读状态（#1182）。
 watch(
-  () => auth.token,
-  async (token) => {
-    if (!token) return
+  () => !!auth.token,
+  async (authenticated) => {
+    if (!authenticated) return
     try {
       const payloads = await notificationsApi.list()
       notify.applyBaseline(payloads)
