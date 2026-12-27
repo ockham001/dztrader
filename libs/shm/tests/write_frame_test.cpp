@@ -51,7 +51,7 @@ protected:
 TEST_F(WriteFrameTest, WriteFrameAlignedStruct) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     DzShmPreload preload{};
     preload.bytes = 4096;
@@ -73,7 +73,7 @@ TEST_F(WriteFrameTest, WriteFrameAlignedStruct) {
 TEST_F(WriteFrameTest, WriteFrameMultipleFrames) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     for (int i = 0; i < 5; ++i) {
         DzShmPreload preload{};
@@ -118,7 +118,7 @@ TEST_F(WriteFrameTest, ExtWritersReturnFalseWhenLargerThanPage) {
 TEST_F(WriteFrameTest, WriteExtFrameUnalignedPadsAndSetsSize) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const std::byte data[] = {std::byte{0xAA}, std::byte{0xBB}, std::byte{0xCC}};
     ASSERT_TRUE(writer.write_ext_frame(DZ_FRAME_UI_INPUT, data, sizeof(data)));
@@ -148,7 +148,7 @@ TEST_F(WriteFrameTest, WriteExtFrameUnalignedPadsAndSetsSize) {
 TEST_F(WriteFrameTest, WriteExtFrameBinaryAligned) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const std::byte data[] = {std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
                               std::byte{0x05}, std::byte{0x06}, std::byte{0x07}, std::byte{0x08}};
@@ -175,7 +175,7 @@ TEST_F(WriteFrameTest, WriteExtFrameBinaryAligned) {
 TEST_F(WriteFrameTest, WriteExtFrameBinaryUnaligned) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const std::byte data[] = {std::byte{0xAA}, std::byte{0xBB}, std::byte{0xCC}};
     ASSERT_TRUE(writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, "inst002", data, sizeof(data)));
@@ -206,7 +206,7 @@ TEST_F(WriteFrameTest, WriteExtFrameBinaryUnaligned) {
 TEST_F(WriteFrameTest, WriteExtFrameBinaryZeroSize) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     ASSERT_TRUE(writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, "inst003", nullptr, 0));
 
@@ -225,7 +225,7 @@ TEST_F(WriteFrameTest, WriteExtFrameBinaryZeroSize) {
 TEST_F(WriteFrameTest, WriteExtFrameStringAligned) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const char* str = "hello!";
     uint32_t str_len = 6;
@@ -252,7 +252,7 @@ TEST_F(WriteFrameTest, WriteExtFrameStringAligned) {
 TEST_F(WriteFrameTest, WriteExtFrameStringUnaligned) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const char* str = "abc";
     uint32_t str_len = 3;
@@ -278,7 +278,7 @@ TEST_F(WriteFrameTest, WriteExtFrameStringUnaligned) {
 TEST_F(WriteFrameTest, WriteExtFrameStdString) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     std::string msg = "test message from std::string";
     ASSERT_TRUE(writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, "inst006", to_bytes(msg.c_str()),
@@ -300,7 +300,7 @@ TEST_F(WriteFrameTest, WriteExtFrameStdString) {
 TEST_F(WriteFrameTest, WriteExtFrameInstanceIdTruncation) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     std::string long_id(100, 'X');
     const std::byte dummy = std::byte{0x42};
@@ -320,7 +320,7 @@ TEST_F(WriteFrameTest, WriteExtFrameInstanceIdTruncation) {
 TEST_F(WriteFrameTest, WriteExtFrameMixedTypes) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     DzShmPreload preload{};
     preload.bytes = 4096;
@@ -364,7 +364,7 @@ TEST_F(WriteFrameTest, WriteExtFrameMixedTypes) {
 TEST_F(WriteFrameTest, WriteExtFrameReservedZeroed) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const std::byte dummy = std::byte{0x01};
     ASSERT_TRUE(writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, "inst_res", &dummy, sizeof(dummy)));

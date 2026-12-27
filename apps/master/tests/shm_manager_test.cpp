@@ -89,8 +89,9 @@ TEST_F(ShmManagerTest, InitCreatesEventChannelAndRegistersMasterReader) {
 TEST_F(ShmManagerTest, SendShutdownWithTargetWritesInstFrame) {
     ShmManager mgr(make_default_shm_global(), cfg_path_);
 
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "shutdown_target_reader");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "shutdown_target_reader_" + dztrader::test::unique_suffix());
     mgr.send_shutdown("dzmd_ctp");
 
     int seen = 0;
@@ -270,7 +271,8 @@ TEST_F(ShmManagerTest, CreateMdChannelIsIdempotentWhileRunning) {
     auto* state = mgr.md_channel_state("md_running");
     ASSERT_NE(state, nullptr);
     ASSERT_EQ(state->last_page_size, 2u * 1024 * 1024);
-    ASSERT_TRUE(state->meta->add_reader("stg.alpha", /*pid=*/0));
+    const std::string reader_name = "stg.alpha_" + dztrader::test::unique_suffix();
+    ASSERT_TRUE(state->meta->add_reader(reader_name, /*pid=*/0));
 
     // 宣告就绪 (ready=true): 幂等早返回必须保留 ready, 复用路径会把 ready 复位为 false
     auto ready_meta =
@@ -292,7 +294,7 @@ TEST_F(ShmManagerTest, CreateMdChannelIsIdempotentWhileRunning) {
     auto meta = shm::ChannelMeta::open_only("md_running", dztrader::paths::shm());
     EXPECT_EQ(meta.page_size(), 2u * 1024 * 1024);
     auto names = meta.reader_names();
-    EXPECT_NE(std::find(names.begin(), names.end(), "stg.alpha"), names.end());
+    EXPECT_NE(std::find(names.begin(), names.end(), reader_name), names.end());
 
     // 回收 /dev/shm 内核命名对象 (新增通道名)
     mgr.release_all();
@@ -306,8 +308,8 @@ TEST_F(ShmManagerTest, CreateMdChannelIsIdempotentWhileRunning) {
 TEST_F(ShmManagerTest, EventMaintenanceTickWritesPreloadFrame) {
     ShmManager mgr(make_default_shm_global(), cfg_path_);
     // reader 注册在 tick 之前 (只看到注册后的帧)
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "preload_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "preload_probe_" + dztrader::test::unique_suffix());
 
     mgr.run_event_maintenance_tick();
 
@@ -340,8 +342,9 @@ TEST_F(ShmManagerTest, PreloadPointMatchWritesPreloadFrame) {
     std::ofstream(cfg_path_) << cfg.dump(2);
 
     ShmManager mgr(make_default_shm_global(), cfg_path_);
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "preload_point_probe");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "preload_point_probe_" + dztrader::test::unique_suffix());
 
     mgr.on_event_preload_points_tick();
 
@@ -363,8 +366,9 @@ TEST_F(ShmManagerTest, MasterHandlesSetLogLevelForSelf) {
     ShmManager mgr(make_default_shm_global(), cfg_path_);
 
     // 注册一个 reader 来观察 master 自己回写的 RTN_LOG_CONFIG
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "lvl_report_reader");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "lvl_report_reader_" + dztrader::test::unique_suffix());
 
     // 模拟 dzweb 写入 SET_LOG_CONFIG 帧 (target="dztraderd", 与 master exe stem 一致)
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
@@ -428,8 +432,9 @@ TEST_F(ShmManagerTest, SetShmConfigAppliesAndPersists) {
                           {"check_bytes", 2048}};
 
     // 注册 reader 观察 master 回写的 RTN_EVENT_SHM_CONFIG (reader 只能看到注册之后写入的帧)
-    shm::Reader rtn_reader = shm::Reader::create(shm::channel_name("dzevent"),
-                                                 dztrader::paths::shm(), "shm_report_reader");
+    shm::Reader rtn_reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "shm_report_reader_" + dztrader::test::unique_suffix());
     SPDLOG_INFO("bisect | stage=reader");
 
     // 用独立 MultiWriter 模拟 UI 写入 SET_EVENT_SHM_CONFIG 帧 (无 instance_id, DzExtFrameHeader)
@@ -709,7 +714,9 @@ protected:
     // ---- 帧驱动 helpers ----
     // 创建独立 reader (必须注册在写帧之前才能看到 master 的响应帧)
     shm::Reader create_reader(const std::string& suffix) {
-        return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), suffix);
+        const std::string reader_name = suffix + "_" + dztrader::test::unique_suffix();
+        return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                   reader_name);
     }
     // 创建独立 writer (模拟 dzweb 写请求帧)
     shm::MultiWriter create_writer(const std::string& suffix) {
@@ -2057,7 +2064,8 @@ TEST_F(ProcessControlFrameTest, PageSizeChangeResetsWhenNoRunningStrategy) {
         ASSERT_NE(state, nullptr);
         ASSERT_EQ(state->last_page_size, 2u * 1024 * 1024);
         // 预注册一个读者 (模拟策略 reader 残留)
-        (void)state->meta->add_reader("stg.alpha", /*pid=*/0);
+        const std::string reader_name = "stg.alpha_" + dztrader::test::unique_suffix();
+        (void)state->meta->add_reader(reader_name, /*pid=*/0);
     }
 
     // 改配置 page_size=3MB -> 无运行中策略 -> close + create 触发重置
@@ -2227,8 +2235,8 @@ TEST_F(ShmManagerTest, AccountStatusFrameBuildsMirror) {
     }
 
     // reader 必须注册在查询帧写入之前才能看到 master 的应答帧
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "mirror_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "mirror_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "CTP001");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2256,8 +2264,9 @@ TEST_F(ShmManagerTest, AccountStatusOfflineRemovesFromMirror) {
         mgr.drain_event_channel();
     }
 
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "offline_mirror_probe");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "offline_mirror_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "CTP001");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2283,8 +2292,8 @@ TEST_F(ShmManagerTest, QueryUnknownAccountGetsOfflineFallback) {
         mgr.drain_event_channel();
     }
 
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "fallback_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "fallback_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "UNKNOWN");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2312,8 +2321,8 @@ TEST_F(ShmManagerTest, FallbackEchoSkippedFromMirror) {
         mgr.drain_event_channel();
     }
 
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "echo_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "echo_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "CTP001");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2342,8 +2351,8 @@ TEST_F(ShmManagerTest, NotifyTdStoppedWritesOfflineAndClearsMirror) {
         mgr.drain_event_channel();
     }
 
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "td_stop_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "td_stop_probe_" + dztrader::test::unique_suffix());
     mgr.notify_td_stopped("dztd_ctp");
 
     // 逐账户 2 条 Offline 帧, gateway_name 为空串 (平台生成帧: 空串 ⇔ 平台生成, ADR 0058)
@@ -2385,8 +2394,8 @@ TEST_F(ShmManagerTest, ForgetTdAccountsClearsMirror) {
 
     mgr.forget_td_accounts("dztd_ctp");
 
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "forget_probe");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "forget_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "CTP001");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2414,8 +2423,9 @@ TEST_F(ShmManagerTest, QueryWithEmptyAccountGetsNoFallback) {
         mgr.drain_event_channel();
     }
 
-    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
-                                             "empty_query_probe");
+    shm::Reader reader =
+        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                            "empty_query_probe_" + dztrader::test::unique_suffix());
     write_query_account_status_frame(writer, "");
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
@@ -2448,8 +2458,8 @@ TEST_F(ShmManagerTest, StrategyConsoleConfigMissingSectionSelfHealsAndSnapshotRe
     EXPECT_TRUE(data.contains("master"));
     EXPECT_TRUE(data.contains("shm"));
 
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "console_start");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "console_start_" + dztrader::test::unique_suffix());
     mgr.report_full_snapshot();
     int count = 0;
     nlohmann::json last;
@@ -2502,8 +2512,8 @@ TEST_F(ShmManagerTest, StrategyConsoleConfigInvalidSectionSelfHealsDefaultsOnSta
     EXPECT_EQ(data["strategy_console"].size(), 4u);
 
     // 内存生效值也是默认值（快照 RTN 回全量默认值）
-    shm::Reader reader =
-        shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), "console_bad");
+    shm::Reader reader = shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(),
+                                             "console_bad_" + dztrader::test::unique_suffix());
     mgr.report_full_snapshot();
     int count = 0;
     nlohmann::json last;

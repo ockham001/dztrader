@@ -55,7 +55,7 @@ protected:
 
 TEST_F(ReaderTest, ReaderReturnsNullWhenNoNewData) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     EXPECT_EQ(reader.next_frame(), nullptr);
 }
@@ -63,7 +63,7 @@ TEST_F(ReaderTest, ReaderReturnsNullWhenNoNewData) {
 TEST_F(ReaderTest, ReaderReadsWrittenFrame) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     write_test_frame(writer, DZ_FRAME_TICK);
 
@@ -78,7 +78,7 @@ TEST_F(ReaderTest, ReaderReadsWrittenFrame) {
 TEST_F(ReaderTest, ReaderReadsMultipleFrames) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     const int num_frames = 5;
     for (int i = 0; i < num_frames; i++) {
@@ -100,7 +100,7 @@ TEST_F(ReaderTest, ReaderOnlyReadsNewDataAfterCreation) {
 
     write_test_frame(writer, DZ_FRAME_TICK);
 
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
     EXPECT_EQ(reader.next_frame(), nullptr);
 
     write_test_frame(writer, DZ_FRAME_TICK);
@@ -114,7 +114,7 @@ TEST_F(ReaderTest, ReaderOnlyReadsNewDataAfterCreation) {
 TEST_F(ReaderTest, ReaderCrossPageBoundary) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
@@ -141,7 +141,7 @@ TEST_F(ReaderTest, NextFrameBlockingRead) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     (void)meta->add_reader(channel_name_ + ".sub", 0);
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
     NamedSemaphore sem(channel_name_);
 
     std::atomic<bool> write_ok{false};
@@ -178,7 +178,7 @@ TEST_F(ReaderTest, ReaderSkipsInitialInvalidFill) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     write_test_frame(writer, DZ_FRAME_TICK);
 
@@ -195,7 +195,7 @@ TEST_F(ReaderTest, MultipleSubscribersIndependentReadPosition) {
 
     write_test_frame(writer, DZ_FRAME_TICK);
 
-    Reader late_reader = Reader::create(meta, "stg.test");
+    Reader late_reader = Reader::create(meta, channel_name_ + ".test_reader");
     EXPECT_EQ(late_reader.next_frame(), nullptr);
 
     write_test_frame(writer, DZ_FRAME_TICK);
@@ -208,7 +208,7 @@ TEST_F(ReaderTest, MultipleSubscribersIndependentReadPosition) {
 TEST_F(ReaderTest, CrossPageInvalidFillSkipped) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
@@ -237,14 +237,14 @@ TEST_F(ReaderTest, ReadPositionInitializesAtWritePosition) {
     write_test_frame(writer, DZ_FRAME_TICK);
 
     uint64_t write_pos = meta->next_write_pos()->load();
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
     EXPECT_EQ(reader.read_position(), write_pos);
 }
 
 TEST_F(ReaderTest, ReadPositionAdvancesAfterRead) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     write_test_frame(writer, DZ_FRAME_TICK);
 
@@ -257,7 +257,7 @@ TEST_F(ReaderTest, ReadPositionAdvancesAfterRead) {
 TEST_F(ReaderTest, CurrentPageIdUpdatesAfterCrossPage) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     EXPECT_EQ(reader.current_page_id(), 0u);
 
@@ -281,7 +281,7 @@ TEST_F(ReaderTest, CurrentPageIdUpdatesAfterCrossPage) {
 TEST_F(ReaderTest, NextFrameRawPointerParseable) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
     std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
@@ -304,7 +304,7 @@ TEST_F(ReaderTest, NextFrameRawPointerParseable) {
 
 TEST_F(ReaderTest, ReadPositionUnchangedWhenNoNewData) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
-    Reader reader = Reader::create(meta, "stg.test");
+    Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     uint64_t pos = reader.read_position();
     EXPECT_EQ(reader.next_frame(), nullptr);
@@ -316,6 +316,7 @@ TEST(ReaderReleaseTest, ReleaseOldPagesUpdatesIndex) {
     using namespace dztrader::shm::test;
     auto channel = unique_channel_name("dz_test_reader_rel");
     auto dir = test_shm_dir(channel);
+    const std::string reader_name = channel + ".t";
     ChannelConfig config{.channel_name = channel,
                          .shm_dir = dir,
                          .meta_file_size = 4 * MB,
@@ -324,19 +325,19 @@ TEST(ReaderReleaseTest, ReleaseOldPagesUpdatesIndex) {
                          .prefetch_memory = false};
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(config));
     meta->clear_readers();
-    (void)meta->add_reader("stg.t", 1234);
+    (void)meta->add_reader(reader_name, 1234);
 
     // 先推进 write position 到 page 2，使 reader 起始于 page 3。
     // 只读 reader (P2) 不创建页文件: 页 3 必须先存在 (写者推进 nwp 前必已创建,
     // 此处直接模拟该前提)。
     create_page_file(meta->page_dir(), 3, 1 * MB);
     meta->next_write_pos()->store(3 * 1 * MB, boost::memory_order_release);
-    auto reader = Reader::create(meta, "stg.t");
+    auto reader = Reader::create(meta, reader_name);
     reader.prefetch_pages(3);
     // 此时 reader index 仍为 0（未 release）
     EXPECT_EQ(meta->min_reader_page_index(), 0u);
     reader.release_old_pages();
     // release 后 index 抬高到 current_page_id
     EXPECT_GE(meta->min_reader_page_index(), 1u);
-    cleanup_channel(channel, dir, {"stg.t"});
+    cleanup_channel(channel, dir, {reader_name});
 }

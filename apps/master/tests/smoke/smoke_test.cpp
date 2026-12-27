@@ -541,8 +541,9 @@ protected:
                 auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), paths::shm());
                 writer_ = std::make_unique<shm::MultiWriter>(shm::MultiWriter::create(
                     std::make_shared<shm::ChannelMeta>(std::move(meta)), "smoke_writer"));
-                reader_ = std::make_unique<shm::Reader>(shm::Reader::create(
-                    shm::channel_name("dzevent"), paths::shm(), "smoke_reader"));
+                reader_ = std::make_unique<shm::Reader>(
+                    shm::Reader::create(shm::channel_name("dzevent"), paths::shm(),
+                                        "smoke_reader_" + std::to_string(this_process::pid())));
                 return true;
             } catch (const std::exception&) {
                 ioc_.run_for(5ms);  // 保持 io_context 推进 (子进程 spawn/管道回调)

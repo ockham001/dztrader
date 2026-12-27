@@ -9,6 +9,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/shm/frame_codec.h>
 #include <filesystem>
+#include "test_temp_dir.h"
 
 using namespace dztrader;
 
@@ -27,7 +28,8 @@ TEST(WsLogReportTest, ReaderReturnsRtnLogConfig) {
     (void)shm::ChannelMeta::open_or_create(evt_cfg);
 
     shm::Reader reader =
-        shm::Reader::create(dztrader::shm::channel_name("dzevent"), shm_dir, "test_report_reader");
+        shm::Reader::create(dztrader::shm::channel_name("dzevent"), shm_dir,
+                            "test_report_reader_" + dztrader::test::unique_suffix());
 
     auto meta = shm::ChannelMeta::open_only(dztrader::shm::channel_name("dzevent"), shm_dir);
     auto writer = shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)),

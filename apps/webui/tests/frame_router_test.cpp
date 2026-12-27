@@ -7,6 +7,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/core_data_type.h>
 #include <gtest/gtest.h>
+#include "test_temp_dir.h"
 #include <string>
 #include <vector>
 
@@ -37,8 +38,8 @@ std::pair<shm::FrameView, shm::Reader> write_bytes_and_read(DzFrameType type,
         .prefetch_memory = false,
     };
     (void)shm::ChannelMeta::open_or_create(evt_cfg);
-    auto reader =
-        shm::Reader::create(dztrader::shm::channel_name("dzevent"), shm_dir, "test_router_reader");
+    auto reader = shm::Reader::create(dztrader::shm::channel_name("dzevent"), shm_dir,
+                                      "test_router_reader_" + dztrader::test::unique_suffix());
     auto meta = shm::ChannelMeta::open_only(dztrader::shm::channel_name("dzevent"), shm_dir);
     auto writer = shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)),
                                            "test_router_writer");

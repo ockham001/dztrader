@@ -2,7 +2,7 @@
 """
 check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
 
-扫描 apps/、libs/ 与 strategies/ 下的测试文件，三条独立检查：
+扫描 apps/、libs/ 与 strategies/ 下的测试文件，四条独立检查：
 
 1. **禁止写死 POSIX 绝对路径**："/home/..."  "/Users/..."  "/root/..."
    这类字面量在 Linux 上能通过，在 Windows 上会被解析到当前盘符
@@ -27,6 +27,16 @@ check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
    （#886 / #1073：`SubscriberListTest` 固定 reader 名）。名字须由本进程唯一的
    `channel_name_` 派生（如 `channel_name_ + ".sync1"`）或进程唯一后缀；字符串拼接/变量
    不报。单个例外行内豁免：命中行或紧邻上一行写
+    `// NOLINT(fixed-kernel-name): <理由>`。
+
+4. **禁止固定 reader 名字面量**（#1205，#1086 同族）：`cleanup_channel(...,
+   { ... })` 第三参 reader 名列表里的纯字面量条目、`add_reader` 第一实参、
+   `Reader::create` 二参 / 三参重载的最后一个实参，以及变量名含 `reader`
+   （大小写不敏感）且以纯字面量绑定的声明 / 赋值。reader 名同样生成跨进程
+   命名对象（per-reader `NamedSemaphore` 等），`ctest -j` 并发时固定字面量会让
+   兄弟用例互踩。名字须由本进程唯一的 `channel_name_` 派生或进程唯一后缀；
+   纯字面量（含相邻字面量拼接）与绑定到纯字面量的变量算，字符串拼接 / 其它
+   表达式不报。豁免同 #1086：命中行或紧邻上一行写
    `// NOLINT(fixed-kernel-name): <理由>`。
 
 用法:
@@ -39,6 +49,7 @@ check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
 from __future__ import annotations
 
 import argparse
+import bisect
 import re
 import sys
 from pathlib import Path
@@ -192,6 +203,336 @@ def check_fixed_kernel_names(path: Path,
     return found
 
 
+# 固定 reader 名（#1205，#1086 同族）：reader 名同样进入跨进程命名空间（per-reader
+# NamedSemaphore 等），`ctest -j` 下兄弟用例会互踩。命中面：
+#   - `cleanup_channel(channel, dir, { ... })` 第三参 reader 名列表的纯字面量条目；
+#   - `add_reader(<reader>, ...)` 第一实参；
+#   - `Reader::create(..., <reader>)` 二参 / 三参重载的最后一个实参；
+#   - 变量名含 `reader`（大小写不敏感）且 RHS 为纯字面量的声明 / 赋值。
+# 纯字面量（含相邻字面量拼接）或绑定到纯字面量的变量算；`channel_name_ + ".x"`
+# 这类运行期拼接与其他表达式不算。豁免同 #1086：命中行或紧邻上一行写
+# `// NOLINT(fixed-kernel-name): <理由>`。
+_STRING_LITERAL_RE = re.compile(r'(?:u8|u|U|L)?"((?:\\.|[^"\\])*)"(?:sv)?')
+_IDENT_EXPR_RE = re.compile(r'^(?:this\s*->\s*)?([A-Za-z_]\w*)$')
+_ASSIGN_RE = re.compile(
+    r'(?<![\w!<>+\-*/%&|^=])'
+    r'(?:(?:this\s*->\s*)|(?:[A-Za-z_]\w*\s*::\s*))?'
+    r'([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*=(?!=)'
+)
+_BRACE_BIND_RE = re.compile(
+    r'(?<![\w!<>+\-*/%&|^=])'
+    r'(?:(?:this\s*->\s*)|(?:[A-Za-z_]\w*\s*::\s*))?'
+    r'([A-Za-z_]\w*)\s*\{'
+)
+_CLEANUP_CHANNEL_RE = re.compile(r'\bcleanup_channel\s*\(')
+_ADD_READER_RE = re.compile(r'\badd_reader\s*\(')
+_READER_CREATE_RE = re.compile(r'\bReader\s*::\s*create\s*\(')
+_CPP_KEYWORDS = frozenset({
+    "return", "case", "else", "do", "try", "catch", "throw", "new", "delete",
+    "sizeof", "alignof", "decltype", "if", "for", "while", "switch", "using",
+    "namespace", "class", "struct", "union", "enum", "extern",
+})
+
+
+def _strip_cpp_comments(lines: list[str]) -> list[str]:
+    """跨行剥离 `//` 与 `/* ... */` 注释，保留字符串 / 字符字面量与行数。"""
+    out: list[str] = []
+    in_block = False
+    for line in lines:
+        buf: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            two = line[i:i + 2]
+            if in_block:
+                if two == "*/":
+                    in_block = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if ch == '"' or (
+                    ch == "'"
+                    and not (i > 0 and (line[i - 1].isalnum() or line[i - 1] == "_"))):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                while i < n:
+                    c = line[i]
+                    buf.append(c)
+                    i += 1
+                    if c == "\\" and i < n:
+                        buf.append(line[i])
+                        i += 1
+                        continue
+                    if c == quote:
+                        break
+                continue
+            if two == "//":
+                break
+            if two == "/*":
+                in_block = True
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+        out.append("".join(buf))
+    return out
+
+
+def _mask_cpp_text(code: str) -> str:
+    """把字符串 / 字符字面量替换成等长空格，避免把字面量里的括号 / 逗号当语法。"""
+    out = list(code)
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == '"' or (
+                ch == "'"
+                and not (i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_"))):
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\n":
+                    break
+                if c == "\\" and i + 1 < n and code[i + 1] != "\n":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    continue
+                out[i] = " "
+                i += 1
+                if c == quote:
+                    break
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _pure_string_literal(expr: str) -> str | None:
+    """仅由字符串字面量（含相邻拼接，可跨行）组成时返回拼接值，否则 None。"""
+    i = 0
+    n = len(expr)
+    parts: list[str] = []
+    while True:
+        while i < n and expr[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        match = _STRING_LITERAL_RE.match(expr, i)
+        if match is None:
+            return None
+        parts.append(match.group(1))
+        i = match.end()
+    if not parts:
+        return None
+    return "".join(parts)
+
+
+def _match_close(text: str, open_idx: int) -> int | None:
+    opener = text[open_idx]
+    closer = {"(": ")", "{": "}", "[": "]"}[opener]
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _split_top_level(masked: str, start: int, end: int) -> list[tuple[int, int]]:
+    parts: list[tuple[int, int]] = []
+    depth = 0
+    seg = start
+    for i in range(start, end):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append((seg, i))
+            seg = i + 1
+    parts.append((seg, end))
+    return parts
+
+
+def _trim_slice(code: str, start: int, end: int) -> tuple[int, int]:
+    while start < end and code[start].isspace():
+        start += 1
+    while end > start and code[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def _resolve_expr(expr: str, bindings: dict[str, list[tuple[int, str | None]]],
+                  pos: int) -> str | None:
+    literal = _pure_string_literal(expr)
+    if literal is not None:
+        return literal
+    match = _IDENT_EXPR_RE.match(expr)
+    if match is None:
+        return None
+    entries = bindings.get(match.group(1))
+    if not entries:
+        return None
+    prior = [entry for entry in entries if entry[0] <= pos]
+    # 最近前序绑定（含非字面量绑定）决定该实参是否固定：后续派生赋值会覆盖
+    # 早先的固定字面量，不能跨作用域把派生调用误报成固定名。
+    return (max(prior) if prior else min(entries))[1]
+
+
+def _iter_call_args(masked: str, pattern: re.Pattern[str]):
+    for match in pattern.finditer(masked):
+        open_idx = match.end() - 1
+        close_idx = _match_close(masked, open_idx)
+        if close_idx is not None:
+            yield match.start(), open_idx, close_idx
+
+
+def check_fixed_reader_names(path: Path,
+                             lines: list[str]) -> list[tuple[int, str, str]]:
+    """固定 reader 名字面量（#1205）：reader 名是跨进程命名空间的固定资源。
+
+    对去掉注释后的全文做括号配平与顶层逗号切分，覆盖 clang-format 折行调用
+    与折行 reader 列表；纯字面量（含相邻字面量拼接）或绑定到纯字面量的变量
+    违规，`channel_name_ + ".x"` 这类运行期拼接与其他表达式不报。
+    """
+    raw_lines = lines
+    code_lines = _strip_cpp_comments(lines)
+    code = "\n".join(code_lines)
+    masked = _mask_cpp_text(code)
+
+    line_starts: list[int] = []
+    offset = 0
+    for line in code_lines:
+        line_starts.append(offset)
+        offset += len(line) + 1
+
+    def line_at(index: int) -> int:
+        return bisect.bisect_right(line_starts, index)
+
+    def is_exempt(hit_line: int, hit_end_line: int,
+                  call_start_line: int) -> bool:
+        candidates = {
+            max(1, hit_line - 1), hit_line, hit_end_line,
+            max(1, call_start_line - 1), call_start_line,
+        }
+        return any(
+            1 <= line_no <= len(raw_lines)
+            and KERNEL_NOLINT_MARKER in raw_lines[line_no - 1]
+            for line_no in candidates
+        )
+
+    bindings: dict[str, list[tuple[int, str | None]]] = {}
+    hits: list[tuple[int, str, str]] = []
+
+    def add_binding(var: str, literal: str | None, pos: int, start_line: int,
+                    end_line: int) -> None:
+        bindings.setdefault(var, []).append((pos, literal))
+        if literal is not None and "reader" in var.lower() and not is_exempt(
+                start_line, end_line, start_line):
+            hits.append((start_line, literal,
+                         raw_lines[start_line - 1].strip()))
+
+    # 变量绑定：文件内所有以纯字面量初始化的变量（不限于 reader 命名），
+    # 既用于规则 4 的 reader 命名判定，也用于解析 1/2/3 的实参。
+    for match in _ASSIGN_RE.finditer(masked):
+        rhs_start = match.end()
+        semi = masked.find(";", rhs_start, min(len(masked), rhs_start + 8192))
+        if semi < 0:
+            continue
+        literal = _pure_string_literal(code[rhs_start:semi])
+        add_binding(match.group(1), literal, match.start(1),
+                    line_at(match.start(1)), line_at(semi))
+
+    # 花括号直接初始化：`std::string reader_name{"literal"};`
+    for match in _BRACE_BIND_RE.finditer(masked):
+        var = match.group(1)
+        if var in _CPP_KEYWORDS:
+            continue
+        open_idx = match.end() - 1
+        close_idx = _match_close(masked, open_idx)
+        if close_idx is None:
+            continue
+        tail = close_idx + 1
+        while tail < len(masked) and masked[tail].isspace():
+            tail += 1
+        if tail >= len(masked) or masked[tail] != ";":
+            continue
+        literal = _pure_string_literal(code[open_idx + 1:close_idx])
+        if literal is None:
+            continue
+        add_binding(var, literal, match.start(1),
+                    line_at(match.start(1)), line_at(tail))
+
+    def record_expr(expr_start: int, expr_end: int,
+                    call_start_line: int) -> None:
+        expr_start, expr_end = _trim_slice(code, expr_start, expr_end)
+        if expr_end <= expr_start:
+            return
+        literal = _resolve_expr(code[expr_start:expr_end], bindings, expr_start)
+        if literal is None:
+            return
+        hit_line = line_at(expr_start)
+        end_line = line_at(expr_end - 1)
+        if is_exempt(hit_line, end_line, call_start_line):
+            return
+        hits.append((hit_line, literal, raw_lines[hit_line - 1].strip()))
+
+    # 1. cleanup_channel(channel, dir, { reader, ... })
+    for call_start, open_idx, close_idx in _iter_call_args(
+            masked, _CLEANUP_CHANNEL_RE):
+        args = _split_top_level(masked, open_idx + 1, close_idx)
+        if len(args) < 3:
+            continue
+        call_line = line_at(call_start)
+        arg_start, arg_end = _trim_slice(code, *args[2])
+        if arg_end <= arg_start or masked[arg_start] != "{":
+            continue
+        brace_close = _match_close(masked, arg_start)
+        if brace_close is None or brace_close != arg_end - 1:
+            continue
+        for entry_start, entry_end in _split_top_level(
+                masked, arg_start + 1, brace_close):
+            record_expr(entry_start, entry_end, call_line)
+
+    # 2. add_reader(reader, ...) 第一实参
+    for call_start, open_idx, close_idx in _iter_call_args(
+            masked, _ADD_READER_RE):
+        args = _split_top_level(masked, open_idx + 1, close_idx)
+        if not args:
+            continue
+        record_expr(args[0][0], args[0][1], line_at(call_start))
+
+    # 3. Reader::create(...) 二参 / 三参重载的最后一个实参
+    for call_start, open_idx, close_idx in _iter_call_args(
+            masked, _READER_CREATE_RE):
+        args: list[tuple[int, int]] = []
+        for start, end in _split_top_level(masked, open_idx + 1, close_idx):
+            if _trim_slice(code, start, end)[0] < _trim_slice(code, start, end)[1]:
+                args.append((start, end))
+        if len(args) in (2, 3):
+            record_expr(args[-1][0], args[-1][1], line_at(call_start))
+
+    seen: set[tuple[int, str]] = set()
+    unique: list[tuple[int, str, str]] = []
+    for hit_line, literal, source in sorted(hits, key=lambda item: item[0]):
+        key = (hit_line, literal)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((hit_line, literal, source))
+    return unique
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT,
@@ -205,6 +546,7 @@ def main() -> int:
     violations: list[tuple[Path, int, str]] = []
     fixed_temp: list[tuple[Path, int, str, str]] = []
     fixed_kernel: list[tuple[Path, int, str, str]] = []
+    fixed_reader: list[tuple[Path, int, str, str]] = []
     scanned = 0
     for path in sorted(set(iter_test_files(root))):
         scanned += 1
@@ -220,6 +562,8 @@ def main() -> int:
             fixed_temp.append((path, lineno, name, line))
         for lineno, name, line in check_fixed_kernel_names(path, lines):
             fixed_kernel.append((path, lineno, name, line))
+        for lineno, name, line in check_fixed_reader_names(path, lines):
+            fixed_reader.append((path, lineno, name, line))
 
     failed = False
     if violations:
@@ -248,11 +592,21 @@ def main() -> int:
               f"in {scanned} test files; see #1086 (NamedSemaphore literal name)")
         failed = True
 
+    if fixed_reader:
+        for path, lineno, name, line in fixed_reader:
+            rel = path.relative_to(root)
+            print(f"{rel}:{lineno}: fixed-name reader \"{name}\" collides under "
+                  f"ctest -j (derive from channel_name_ / process-unique suffix): {line}")
+        print(f"FAILED: {len(fixed_reader)} fixed-name reader name violation(s) "
+              f"in {scanned} test files; see #1205")
+        failed = True
+
     if failed:
         return 1
 
     print(f"OK: {scanned} test files scanned, no hardcoded POSIX home paths, "
-          f"no fixed-name temp paths, no fixed-name kernel objects")
+          f"no fixed-name temp paths, no fixed-name kernel objects, "
+          f"no fixed-name reader names")
     return 0
 
 
@@ -295,6 +649,47 @@ def selftest() -> int:
          '// NOLINT(fixed-kernel-name): fixture\nNamedSemaphore sem("sub_sync_1");', False),
         ("注释", '// NamedSemaphore sem("sub_sync_1");', False),
     ]
+    reader_cases = [
+        # (说明, 代码, 是否应报)
+        ("cleanup reader 列表字面量", 'cleanup_channel(channel_name_, shm_dir_, {"test_reader"});', True),
+        ("cleanup 列表混入字面量",
+         'cleanup_channel(channel_name_, shm_dir_, {channel_name_ + ".ok", "fixed_reader"});', True),
+        ("cleanup 折行列表",
+         'cleanup_channel(\n    channel_name_, shm_dir_,\n    {"fw_a_reader", "fw_b_reader"});', True),
+        ("add_reader 字面量", 'meta_->add_reader("test_reader", 0);', True),
+        ("add_reader 相邻字面量拼接", 'meta_->add_reader("fixed_" "reader", 0);', True),
+        ("Reader::create 两参字面量", 'Reader::create(meta_, "test_reader");', True),
+        ("Reader::create 三参字面量",
+         'auto r = Reader::create(channel_name_, shm_dir_, "cancel_reader");', True),
+        ("Reader::create 折行",
+         'auto r = Reader::create(\n    channel_name_, shm_dir_,\n    "cancel_reader");', True),
+        ("reader 变量固定字面量", 'const std::string reader_name = "fw_test_ext_json_reader";', True),
+        ("reader 成员固定字面量", 'ext_json_reader_name_ = "fw_test_ext_json_reader";', True),
+        ("固定变量传入 add_reader",
+         'const std::string probe_name = "fixed_reader";\nmeta_->add_reader(probe_name, 0);', True),
+        ("固定变量传入 Reader::create",
+         'const std::string probe_name = "fixed_reader";\nReader::create(meta_, probe_name);', True),
+        ("固定变量传入 cleanup 列表",
+         'const std::string probe_name = "fixed_reader";\n'
+         'cleanup_channel(channel_name_, shm_dir_, {probe_name});', True),
+        ("后续派生绑定覆盖固定字面量",
+         'const std::string probe_name = "fixed_reader";\n'
+         'probe_name = channel_name_ + ".ok";\n'
+         'Reader::create(meta_, probe_name);', False),
+        ("channel 派生 cleanup 列表",
+         'cleanup_channel(channel_name_, shm_dir_, {channel_name_ + ".ext_json_reader"});', False),
+        ("channel 派生 add_reader", 'meta_->add_reader(channel_name_ + ".reader", 0);', False),
+        ("channel 派生 Reader::create", 'Reader::create(meta_, channel_name_ + ".test_reader");', False),
+        ("变量实参 Reader::create", 'Reader::create(channel_name_, shm_dir_, reader_name_);', False),
+        ("拼接后缀（唯一）", 'const std::string reader_name = "fixed_" + suffix;', False),
+        ("拼接唯一 add_reader", 'meta_->add_reader("fixed_reader_" + unique_suffix(), 0);', False),
+        ("行内 NOLINT",
+         'const std::string reader_name = "fixed_reader";  // NOLINT(fixed-kernel-name): production name',
+         False),
+        ("上一行 NOLINT",
+         '// NOLINT(fixed-kernel-name): production name\nmeta_->add_reader("dzsysmon", 0);', False),
+        ("注释", '// meta_->add_reader("test_reader", 0);', False),
+    ]
     failures = 0
     for label, code, should_flag in temp_cases:
         lines = code.split("\n")
@@ -311,10 +706,18 @@ def selftest() -> int:
         if flagged != should_flag:
             print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
             failures += 1
+    for label, code, should_flag in reader_cases:
+        lines = code.split("\n")
+        hits = check_fixed_reader_names(Path("probe_test.cpp"), [""] + lines)
+        flagged = bool(hits)
+        if flagged != should_flag:
+            print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
+            failures += 1
     if failures:
         return 1
     print(f"selftest OK: {len(temp_cases)} temp-path cases + "
-          f"{len(kernel_cases)} kernel-object cases")
+          f"{len(kernel_cases)} kernel-object cases + "
+          f"{len(reader_cases)} fixed-reader-name cases")
     return 0
 
 

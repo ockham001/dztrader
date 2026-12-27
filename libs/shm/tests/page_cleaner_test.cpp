@@ -207,8 +207,9 @@ TEST_F(PageCleanerTest, CleanupRespectsReaderPageIndex) {
     meta_->next_write_pos()->store(3 * 1 * MB, boost::memory_order_release);
 
     meta_->clear_readers();
-    EXPECT_TRUE(meta_->add_reader("stg.slow", 1234));
-    meta_->set_reader_page_index("stg.slow", 1);  // reader 仍需 page 1
+    const std::string reader_name = channel_name_ + ".slow";
+    EXPECT_TRUE(meta_->add_reader(reader_name, 1234));
+    meta_->set_reader_page_index(reader_name, 1);  // reader 仍需 page 1
 
     CleanupPolicy policy{.max_page_count = 1, .max_page_age_hours = 0};
     PageCleaner cleaner(meta_, policy);

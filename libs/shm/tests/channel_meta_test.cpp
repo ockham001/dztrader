@@ -189,7 +189,7 @@ TEST_F(ChannelMetaTest, OpenOnlyNonCreatorCannotAddReader) {
     auto follower = ChannelMeta::open_only(channel_name_, shm_dir_);
 
     try {
-        (void)follower.add_reader("stg.x", 0);
+        (void)follower.add_reader(channel_name_ + ".x", 0);
         FAIL() << "add_reader should fail for a non-creator handle";
     } catch (const dztrader::Exception& e) {
         EXPECT_EQ(e.code(), DZ_EC_SHM_SUBSCRIBER_FAILED);
@@ -200,24 +200,25 @@ TEST_F(ChannelMetaTest, ReaderWriterMapAddRemoveSetIndex) {
     auto meta = ChannelMeta::open_or_create(config_);
     meta.clear_readers();
     meta.clear_writers();
+    const std::string reader_name = channel_name_ + ".r1";
 
-    EXPECT_TRUE(meta.add_reader("stg.r1", 1234));
-    EXPECT_FALSE(meta.add_reader("stg.r1", 1234));  // 重复
+    EXPECT_TRUE(meta.add_reader(reader_name, 1234));
+    EXPECT_FALSE(meta.add_reader(reader_name, 1234));  // 重复
     EXPECT_TRUE(meta.add_writer("gw.w1", 5678));
 
     EXPECT_EQ(meta.min_reader_page_index(), 0u);  // 初值 0
     EXPECT_EQ(meta.min_writer_page_index(), 0u);
 
-    meta.set_reader_page_index("stg.r1", 5);
+    meta.set_reader_page_index(reader_name, 5);
     meta.set_writer_page_index("gw.w1", 7);
     EXPECT_EQ(meta.min_reader_page_index(), 5u);
     EXPECT_EQ(meta.min_writer_page_index(), 7u);
 
     auto names = meta.reader_names();
     ASSERT_EQ(names.size(), 1u);
-    EXPECT_EQ(names[0], "stg.r1");
+    EXPECT_EQ(names[0], reader_name);
 
-    meta.remove_reader("stg.r1");
+    meta.remove_reader(reader_name);
     EXPECT_EQ(meta.min_reader_page_index(), UINT64_MAX);  // 空 map
 }
 

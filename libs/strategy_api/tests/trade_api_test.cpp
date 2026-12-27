@@ -75,7 +75,8 @@ protected:
         ctx_ = dz_init();
         ASSERT_NE(ctx_, nullptr) << "dz_init failed: " << dz_errmsg();
         probe_.emplace(Reader::create(dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT),
-                                      home_ + "/shm", "trade_test_probe"));
+                                      home_ + "/shm",
+                                      "trade_test_probe_" + dztrader::test::unique_suffix()));
     }
 
     void TearDown() override {

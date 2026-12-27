@@ -1510,9 +1510,9 @@ protected:
 
     /// @brief 打开 probe reader（须在 `start_strategy()` 之前调用，否则漏启动帧）
     void open_probe() {
-        probe_.emplace(
-            dztrader::shm::Reader::create(dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT),
-                                          home_ + "/shm", "bar_framework_test_probe"));
+        probe_.emplace(dztrader::shm::Reader::create(
+            dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT), home_ + "/shm",
+            "bar_framework_test_probe_" + dztrader::test::unique_suffix()));
     }
 
     /// @brief 在临时 home 下建一份真实行情库（#627/#650 生产数据源；master 建库同形）

@@ -65,7 +65,7 @@ struct ShmFixture {
                                      .prefetch_memory = false};
         meta = std::make_shared<shm::ChannelMeta>(shm::ChannelMeta::open_or_create(cfg));
         writer = shm::MultiWriter::create(meta, "test_writer");
-        reader = shm::Reader::create(meta, "test_reader");
+        reader = shm::Reader::create(meta, channel_name + ".test_reader");
     }
     ~ShmFixture() {
         reader.reset();

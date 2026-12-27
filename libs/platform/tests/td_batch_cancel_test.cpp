@@ -64,7 +64,7 @@ protected:
         };
         meta_ = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(cfg));
         writer_ = MultiWriter::create(meta_, "test_writer");
-        reader_ = Reader::create(meta_, "test_reader");
+        reader_ = Reader::create(meta_, channel_name_ + ".test_reader");
     }
 
     void TearDown() override {
@@ -73,7 +73,8 @@ protected:
         meta_.reset();
         // 内核命名对象（channel 的 meta/write mutex 与 reader semaphore）必须一并清理，
         // 否则同机反复跑会累积残留（与 `td_account_ops_test` / `risk_reject_test` 同一 helper）。
-        EXPECT_TRUE(dztrader::shm::test::cleanup_channel(channel_name_, shm_dir_, {"test_reader"}));
+        EXPECT_TRUE(dztrader::shm::test::cleanup_channel(channel_name_, shm_dir_,
+                                                         {channel_name_ + ".test_reader"}));
     }
 };
 

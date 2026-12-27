@@ -1121,7 +1121,7 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
 
     // Reader 从创建时刻起读：必须建在喂重放回报之前。
-    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "cancel_reader"));
+    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, channel_name_ + ".cancel_reader"));
     for (const TestLeg& leg : legs) {
         session_->on_rtn_order(
             make_rtn_order(leg.order_ref.c_str(), leg.order_sys_id.c_str(), 1, 1234));
@@ -1158,7 +1158,8 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
 
     // Reader 从创建时刻起读：必须建在喂重放回报之前。
-    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "external_reader"));
+    reader_.emplace(
+        shm::Reader::create(channel_name_, shm_dir_, channel_name_ + ".external_reader"));
     session_->on_rtn_order(make_rtn_order("000000000501", "    900501", 1, 1234));
     session_->flush_pending_order_reports_for_test();
     flush_persist();
@@ -1225,7 +1226,8 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
 
     // Reader 从创建时刻起读：必须建在喂重放回报之前（否则「0 帧」的断言是空转）。
-    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "cross_session_reader"));
+    reader_.emplace(
+        shm::Reader::create(channel_name_, shm_dir_, channel_name_ + ".cross_session_reader"));
 
     // ① 重放**第二会话**的委托：字段与它自己的落库基准逐项相等 → 必须 kSkip。
     //    单键映射下 ref 3 指向 order_id …，若指向 A 则这里匹配 A 的基准（状态 / 成交进度
