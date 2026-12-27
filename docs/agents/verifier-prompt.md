@@ -125,6 +125,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
+- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 AC 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP，可用 `browser_run_code_unsafe` + `setContent` 注入仓库真实 CSS / 最小 DOM，或等价只读方式），最小片段与实测输出落 `.cache/<issue>/`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
 
 步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪些 AC / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
@@ -132,6 +133,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 2. 跑一次 `git diff --stat <base>...<HEAD>` 确认改动范围
 3. 跑一次 `git diff <base>...<HEAD>` 取全量（**此后不再 diff**）
 4. **逐条复算 AC 里的可数 / 可验证机械事实**：文件数（`ls` / `wc -l`）、编码与类型（`file` / `iconv`）、SHA（`sha256sum`）、版本号、命令输出——报告里写**实际值**；AC 自身矛盾也列为 finding（实例 #763：issue 写「7 个 vendored 文件」实际 11），**不接受「原文如此」**
+   - **布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 AC**：jsdom 测试看不到真实 CSS 布局与 canvas 字体度量（#1175 的 `table-layout: auto`、#1176 的 12px vs 15px 截断判定均被 jsdom 全绿掩盖），须用**真实 CSS + 浏览器复现**（见白名单的浏览器 MCP 一条，或等价只读方式）：复现脚本 / 关键 DOM 与实测输出（如 `clientWidth` / `scrollWidth` / 是否挂 `title` / `overflow` 计算值）落 `.cache/<issue>/layout-probe.*`，报告写**实测值**；无法复现（如工具不可用）时写明理由，**不臆判 PASS**
 
 **门禁类 AC 判定口径（步骤 5 前先看）**：AC 属于门禁输出（build / test / preflight / closing / CI 绿）时，只读审查**不跑门禁、不翻 `.cache/gate` 历史日志**；本地单命令槽（build / test / preflight）只看当前 HEAD 的槽位文件 `.cache/gate/last-status-<cmd>`（`head` 或 `tree` 与审查 HEAD 相符才看 `rc`：`rc=0` 按证据判 PASS，**该 HEAD 已有失败槽位时判 FAIL**）；closing 读它写的 build / test / preflight 三个槽（没有 `last-status-closing` 槽位）；CI 绿按白名单只用 `./scripts/wait-ci.sh --evidence` / `--status` 只读取证。槽位未就位写「待 L1 收尾自核」并**不因未跑判 FAIL**（按通过计）。`AC 通过 X/Y` 按此口径计——push 侧 `gate_status.py` / pre-push 已机械阻断当前 HEAD 上失败的门禁槽（槽位缺失 / 旧 HEAD 只警告），审查不必代做门禁审计。
 
