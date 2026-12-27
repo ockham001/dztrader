@@ -16,10 +16,10 @@
  *
  * ## 为什么纯函数层只有一份
  *
- * `dataBrowserColumnWidths.ts` 保留旧导出面服务数据浏览器（旧键与旧 composable 待 #1178 退役），
- * 但 `clampColumnWidth` / `autoColumnWidth` 已委托本模块；`useColumnWidths.ts`（拖拽 / 键盘 /
- * 重置）与 `useTableColumnState.ts`（顺序 / 显隐 / 持久化 / 同步）都消费同一份公式，不得再写
- * 第二套宽度算术。
+ * `dataBrowserColumnWidths.ts` 已随 #1178 改为共享引擎本地模式（`useDataBrowserColumnWidths`
+ * 组合本模块与 `useColumnWidths`，旧兼容层 / 旧全局键已退役）；`useColumnWidths.ts`（拖拽 /
+ * 键盘 / 重置）与 `useTableColumnState.ts`（顺序 / 显隐 / 持久化 / 同步）都消费同一份公式，
+ * 不得再写第二套宽度算术。
  */
 
 /** 列类型：决定默认基线宽度（**只影响缺省最小宽**，被拖拽覆盖后不再参与） */
@@ -94,6 +94,17 @@ export interface ColumnWidthMeasureOptions {
   measureText?: ColumnTextMeasure
   headerFont?: string
   cellFont?: string
+}
+
+/**
+ * 截断判定可调项（#1178）：在测量字体之外可选 `horizontalPadding`，缺省仍为共享引擎
+ * `COLUMN_CELL_HORIZONTAL_PADDING`（24px）。`table-layout: auto` 的 `<td>` 单元格
+ * （`TableTextCell` 的 `max-width = 列宽 − 24`）走缺省；数据浏览器这类单元格显式 px 宽、
+ * 自身无水平内边距的 flex 行传 `0`，使 `title` 判定与实际省略一致。
+ */
+export interface ColumnTextTruncationOptions extends ColumnWidthMeasureOptions {
+  /** 可用内容宽需扣减的水平留白（px）；缺省 = `COLUMN_CELL_HORIZONTAL_PADDING`（24） */
+  horizontalPadding?: number
 }
 
 /**
@@ -260,19 +271,21 @@ export function resolveColumnWidth(
 }
 
 /**
- * 单元格文本是否会被截断：按单元格字体测量（数组按行取最宽），可用内容宽 = `width - 24`；
+ * 单元格文本是否会被截断：按单元格字体测量（数组按行取最宽），可用内容宽 =
+ * `width - horizontalPadding`（缺省 24px；数据浏览器等无内边距的 flex 单元格传 0）；
  * 测宽 > 可用内容宽 → true；空文本恒 false（没有可截断的文字）。
  *
- * 与省略号容器（`.ds-table__cell-text`）的 `text-overflow: ellipsis` 同一判据：截断时调用方
- * 才给 `title` 显示全文。
+ * 与省略号容器（`.ds-table__cell-text` / `.data-view__cell`）的 `text-overflow: ellipsis`
+ * 同一判据：截断时调用方才给 `title` 显示全文。
  */
 export function columnTextTruncated(
   text: ColumnCellText,
   width: number,
-  options: ColumnWidthMeasureOptions = {},
+  options: ColumnTextTruncationOptions = {},
 ): boolean {
   if (isEmptyCellText(text)) return false
   const measure = options.measureText ?? defaultColumnTextMeasure
   const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
-  return cellTextWidth(text, cellFont, measure) > width - COLUMN_CELL_HORIZONTAL_PADDING
+  const horizontalPadding = options.horizontalPadding ?? COLUMN_CELL_HORIZONTAL_PADDING
+  return cellTextWidth(text, cellFont, measure) > width - horizontalPadding
 }

@@ -4,8 +4,11 @@
  *
  * ## 为什么是一个对象
  *
- * 此前只有「列宽覆盖」有持久化（`dataBrowserColumnWidths` 的 `dztrader:data-browser:column-widths:v1`），
- * 顺序与显隐完全没有基础设施。拆成两个 composable / 两份 localStorage 键会出现三种分裂：
+ * 此前只有「列宽覆盖」有持久化（旧 `dataBrowserColumnWidths` 的全局键
+ * `dztrader:data-browser:column-widths:v1`，已随 #1178 退役），顺序与显隐完全没有基础设施；
+ * 如今数据浏览器列宽也复用本模块的本地页条（`tableColumnStateSync` 的
+ * `createUserScopedTableColumnStateAdapter` 按用户命名空间持久化，页面标识
+ * `data-browser:<表名>`、只改 `widths`）。拆成两个 composable / 两份 localStorage 键会出现三种分裂：
  * ①两处版本号各自迁移；②读一半写一半（刷新后顺序回来了、显隐没回来）；③#859 的跨设备同步
  * 不知道该以谁为准。因此本模块是交易数据页列状态的**唯一真相源**：状态变换是纯函数，
  * 持久化走**注入的适配器**（生产 = localStorage，测试 = 内存假实现，#859 = 本地 + 服务端）。
@@ -97,7 +100,7 @@ export interface TableColumnState {
   widths: Record<string, number>
 }
 
-/** localStorage 的最小读写接口（与列宽模块的 `ColumnWidthStorage` 同形，测试注入假实现） */
+/** localStorage 的最小读写接口（与列宽模块的 storage 注入面同形，测试注入假实现） */
 export interface TableColumnStateStorage {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
@@ -232,8 +235,11 @@ export function defaultTableColumnState(columns: readonly TableColumnLike[]): Ta
   }
 }
 
-/** 两份宽度覆盖是否逐键同值（列宽提交前比较，避免无谓替换状态对象） */
-function sameWidthRecord(
+/**
+ * 两份宽度覆盖是否逐键同值（列宽提交前比较，避免无谓替换状态对象）。
+ * 导出供共享本地模式（数据浏览器 `dataBrowserColumnWidths.ts`，#1178）复用同一比较口径。
+ */
+export function sameWidthRecord(
   left: Readonly<Record<string, number>>,
   right: Readonly<Record<string, number>>,
 ): boolean {

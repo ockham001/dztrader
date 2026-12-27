@@ -2,11 +2,11 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
 import type { Ref } from 'vue'
 import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
+  COLUMN_WIDTH_OVERRIDE_MAX as COLUMN_MAX_WIDTH,
+  COLUMN_WIDTH_OVERRIDE_MIN as COLUMN_MIN_WIDTH,
   COLUMN_WIDTH_STEP,
-  COLUMN_WIDTHS_STORAGE_KEY,
-} from '../dataBrowserColumnWidths'
+} from '../columnWidthEngine'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '../dataBrowserColumnWidths'
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
   TABLE_COLUMN_STATE_VERSION,
