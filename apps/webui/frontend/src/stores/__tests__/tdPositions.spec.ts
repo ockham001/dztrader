@@ -342,7 +342,7 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
     expect(store.effectiveAccounts).toEqual(['acc_b'])
   })
 
-  it('全选恢复：省略 accounts 参数（契约缺省 = 全部在线账户）', async () => {
+  it('全选恢复：省略 accounts 参数（契约缺省 = 全部范围内账户）', async () => {
     const store = await initialized()
 
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(
@@ -359,6 +359,67 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
       accounts: undefined,
     })
     expect(store.allAccountsSelected).toBe(true)
+  })
+
+  it('首帧先读筛选状态后首次切换即带 accounts 重拉（computed 必须追踪 accountFilter）', async () => {
+    const store = await initialized()
+    // 模拟页面首帧渲染：挂载即读 allAccountsSelected / effectiveAccounts，两者被 computed 缓存
+    //（#1184 实机现场：此前 filterTouched 为非响应式 let，computed 未追踪 accountFilter，首切不失效）
+    expect(store.allAccountsSelected).toBe(true)
+    expect(store.effectiveAccounts).toEqual(['acc_a', 'acc_b'])
+
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse(
+      [position({ account_id: 'acc_b', instrument_id: 'ag2601' })],
+      { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.setAccountFilter(['acc_b'])
+
+    // 第一次切换的请求就必须带 accounts（不是等到第二次切换才生效）
+    expect(tdApi.getPositions).toHaveBeenLastCalledWith({
+      limit: TD_POSITIONS_PAGE_SIZE,
+      accounts: ['acc_b'],
+    })
+    expect(store.allAccountsSelected).toBe(false)
+    expect(store.rows.map(r => r.account_id)).toEqual(['acc_b'])
+  })
+
+  it('首切生效后再次切换带新 accounts、全选恢复省略 accounts', async () => {
+    const store = await initialized()
+    // 首帧缓存
+    expect(store.allAccountsSelected).toBe(true)
+    expect(store.effectiveAccounts).toEqual(['acc_a', 'acc_b'])
+
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse(
+      [position({ account_id: 'acc_b', instrument_id: 'ag2601' })],
+      { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.setAccountFilter(['acc_b'])
+    expect(tdApi.getPositions).toHaveBeenLastCalledWith({
+      limit: TD_POSITIONS_PAGE_SIZE,
+      accounts: ['acc_b'],
+    })
+
+    // 再次切换：带新的选中集合重拉
+    vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse(
+      [position({ account_id: 'acc_a', instrument_id: 'rb2601' })],
+      { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.setAccountFilter(['acc_a'])
+    expect(tdApi.getPositions).toHaveBeenLastCalledWith({
+      limit: TD_POSITIONS_PAGE_SIZE,
+      accounts: ['acc_a'],
+    })
+    expect(store.rows.map(r => r.account_id)).toEqual(['acc_a'])
+
+    // 全选恢复：省略 accounts（契约缺省 = 全部范围内账户）
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
+      position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
+      position({ account_id: 'acc_b', instrument_id: 'ag2601' }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.selectAllAccounts()
+    expect(tdApi.getPositions).toHaveBeenLastCalledWith({
+      limit: TD_POSITIONS_PAGE_SIZE,
+      accounts: undefined,
+    })
+    expect(store.allAccountsSelected).toBe(true)
+    expect(store.rows).toHaveLength(2)
   })
 })
 

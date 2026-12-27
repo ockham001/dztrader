@@ -60,7 +60,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   const accounts = ref<string[]>([])
   /** 在线（Ready）账户集合（信封 online_accounts；仅用于离线判据兜底与推导全集，不是筛选上限） */
   const onlineAccounts = ref<string[]>([])
-  /** 用户选中的账户（默认全选；空 Set 且未改过筛选 = 全部在线账户） */
+  /** 用户选中的账户（默认全选；空 Set 且未改过筛选 = 全部范围内账户） */
   const accountFilter = ref<Set<string>>(new Set())
   /** 当前交易日（信封 trading_day；持仓行 date 是各账户锚点日，两者不同） */
   const tradingDay = ref<string | null>(null)
@@ -95,9 +95,13 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 筛选后实际参与查询的账户（空数组 = 全选 → 不传 accounts，契约 rest §2.9.2） */
   const effectiveAccounts = computed<string[]>(() => {
     const all = accounts.value
+    // 无条件读 `accountFilter.value` 建立响应式依赖（#1219）：`filterTouched` 是非响应式 let，
+    // 若只在 `if (!filterTouched)` 分支之后才读 `accountFilter.value`，首帧缓存全选后
+    // `setAccountFilter` 改选中集时 computed 不失效，首次切换会退化为无 accounts 请求、行不被过滤。
+    const chosen = accountFilter.value
     if (all.length === 0) return []
     if (!filterTouched) return [...all]
-    return [...accountFilter.value].filter(account => all.includes(account)).sort()
+    return [...chosen].filter(account => all.includes(account)).sort()
   })
 
   /** 是否全选（决定请求是否省略 accounts 参数） */
