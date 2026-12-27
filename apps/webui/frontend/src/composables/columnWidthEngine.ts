@@ -231,6 +231,10 @@ function isEmptyCellText(text: ColumnCellText): boolean {
 /**
  * 自适应列宽：固定宽列直接返回固定宽（只取整、不夹 64–640）；否则按
  * `max(表头宽 + extraHeaderWidth, 已加载行最宽值, 列最小宽) + 24` 再夹 64–640。
+ *
+ * 内容宽 + 内边距**向上取整**（不是四舍五入）：默认列宽的实际可用内容宽 = `width − padding`
+ * 必须 ≤ 测得的文本宽，否则小数测宽（如 canvas 的 137.27px）在 round 后会小于文本宽，
+ * 让列在默认宽度下根本没截断却被 `columnTextTruncated` 判成截断、挂上多余 `title`（#1180）。
  */
 export function adaptiveColumnWidth(
   column: ColumnWidthMetadata,
@@ -251,7 +255,7 @@ export function adaptiveColumnWidth(
     widest = Math.max(widest, cellTextWidth(cell, cellFont, measure))
   }
   const contentWidth = Math.max(headerWidth, widest, columnMinWidth(column))
-  return clampAdaptiveColumnWidth(contentWidth + horizontalPadding)
+  return clampAdaptiveColumnWidth(Math.ceil(contentWidth + horizontalPadding))
 }
 
 /**

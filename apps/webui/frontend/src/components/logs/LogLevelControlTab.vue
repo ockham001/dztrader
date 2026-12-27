@@ -5,6 +5,16 @@ import { useToastStore } from '@/stores/toast'
 import { useAuthStore } from '@/stores/auth'
 import Icon from '@/components/shared/Icon.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+} from '@/composables/columnWidthEngine'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import type { LogProcess } from '@/types/api'
 
@@ -13,6 +23,37 @@ const toast = useToastStore()
 const auth = useAuthStore()
 
 const isAdmin = () => auth.isAdmin
+
+// ===== 原生表格列宽（#1180 / ADR 0095）=====
+// 本表是 `.ds-table`（表头 13px/500，单元格缺省 15px/400），水平内边距 20px。
+// 「操作」是固定宽工具列（Dropdown + Flush + pending 文案），不参与自适应 / 拖拽 / 覆盖。
+// 固定宽取 320：真实浏览器实测最长状态（级别 warning 含圆点 + gap +「设置中...」）内容 280.43px
+// + 左右内边距 20px ≈ 300.43px；300 会被 auto 布局撑到 300.42，320 留出余量。
+const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '进程名', kind: 'code' }
+const TYPE_COLUMN: NativeTableColumn = { key: 'type', label: '类型', kind: 'text' }
+const LEVEL_COLUMN: NativeTableColumn = { key: 'level', label: '当前级别', kind: 'text' }
+const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 320 }
+const LEVEL_CONTROL_COLUMNS: readonly NativeTableColumn[] = [
+  NAME_COLUMN, TYPE_COLUMN, LEVEL_COLUMN, ACTIONS_COLUMN,
+]
+
+function levelControlCellText(proc: LogProcess, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'name': return proc.name
+    case 'type': return proc.type
+    case 'level': return proc.level
+    default: return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, LogProcess>({
+  pageId: 'logs:level-control',
+  columns: LEVEL_CONTROL_COLUMNS,
+  loadedRows: () => store.processes,
+  cellText: levelControlCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
 
 const levelItems: DropdownItem[] = LOG_LEVELS.map(lvl => ({
   value: lvl,
@@ -65,13 +106,61 @@ async function handleFlush(proc: LogProcess): Promise<void> {
 
     <!-- Process Table -->
     <div class="log-control__table-wrap">
-      <table class="ds-table">
+      <table class="ds-table log-control__table">
         <thead>
           <tr>
-            <th>进程名</th>
-            <th class="log-control__col-type">类型</th>
-            <th class="log-control__col-level">当前级别</th>
-            <th class="log-control__col-actions">操作</th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(NAME_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ NAME_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(NAME_COLUMN)"
+                :label="NAME_COLUMN.label"
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="log-level-resize-name"
+                @start="columnWidths.startResize($event, NAME_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, NAME_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(NAME_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(TYPE_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(TYPE_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ TYPE_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(TYPE_COLUMN)"
+                :label="TYPE_COLUMN.label"
+                :width="columnWidths.columnWidthOf(TYPE_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="log-level-resize-type"
+                @start="columnWidths.startResize($event, TYPE_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, TYPE_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(TYPE_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(LEVEL_COLUMN)">
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(LEVEL_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ LEVEL_COLUMN.label }}</TableTextCell>
+              <ColumnResizeHandle
+                v-if="columnWidths.isColumnResizable(LEVEL_COLUMN)"
+                :label="LEVEL_COLUMN.label"
+                :width="columnWidths.columnWidthOf(LEVEL_COLUMN)"
+                :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                test-id="log-level-resize-level"
+                @start="columnWidths.startResize($event, LEVEL_COLUMN)"
+                @nudge="columnWidths.nudgeWidth($event, LEVEL_COLUMN)"
+                @reset="columnWidths.resetColumnWidth(LEVEL_COLUMN)"
+              />
+            </th>
+            <th scope="col" :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -81,18 +170,38 @@ async function handleFlush(proc: LogProcess): Promise<void> {
             </td>
           </tr>
           <tr v-for="proc in store.processes" :key="proc.name">
-            <td>{{ proc.name }}</td>
-            <td>
+            <td
+              data-test="log-level-name"
+              :style="columnWidths.columnWidthStyle(NAME_COLUMN)"
+              :title="columnWidths.cellTitle(proc.name, NAME_COLUMN)"
+            >
+              <TableTextCell
+                :width="columnWidths.columnWidthOf(NAME_COLUMN)"
+                :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+              >{{ proc.name }}</TableTextCell>
+            </td>
+            <td
+              data-test="log-level-type"
+              :style="columnWidths.columnWidthStyle(TYPE_COLUMN)"
+              :title="columnWidths.cellTitle(proc.type, TYPE_COLUMN)"
+            >
               <span class="ds-tag">{{ proc.type }}</span>
             </td>
-            <td>
+            <td
+              data-test="log-level-level"
+              :style="columnWidths.columnWidthStyle(LEVEL_COLUMN)"
+              :title="columnWidths.cellTitle(proc.level, LEVEL_COLUMN)"
+            >
               <span class="ds-tag" :class="{
                 'ds-tag--success': proc.level === 'info',
                 'ds-tag--warning': proc.level === 'warning' || proc.level === 'debug',
                 'ds-tag--danger': proc.level === 'error' || proc.level === 'critical',
               }">{{ proc.level }}</span>
             </td>
-            <td>
+            <td
+              data-test="log-level-actions"
+              :style="columnWidths.columnWidthStyle(ACTIONS_COLUMN)"
+            >
               <div class="log-control__actions">
                 <template v-if="isStrategy(proc)">
                   <span class="log-control__strategy-hint">策略日志由策略自行管理</span>
@@ -179,19 +288,18 @@ async function handleFlush(proc: LogProcess): Promise<void> {
   border-radius: var(--radius-12);
 }
 
-/* #346：原模板静态 style 属性的列宽/空态归位。 */
-.log-control__col-type {
-  width: 100px;
+/* #1180：原生 .ds-table 默认 width:100%; min-width:720px 会把列拉伸 / 撑破容器，
+   这里按列宽内容收缩（压过 .ds-table）并给表头手柄提供绝对定位锚点。 */
+.log-control__table {
+  width: max-content;
+  min-width: 0;
 }
 
-.log-control__col-level {
-  width: 120px;
+.log-control__table th {
+  position: relative;
 }
 
-.log-control__col-actions {
-  width: 200px;
-}
-
+/* #346：原模板静态 style 属性的空态归位。 */
 .log-control__empty {
   text-align: center;
   color: var(--text-tertiary);

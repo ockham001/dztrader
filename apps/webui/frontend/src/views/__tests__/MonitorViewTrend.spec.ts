@@ -446,12 +446,18 @@ describe('MonitorView 响应式布局（#127：列数断点 + 无容器查询）
     expect(source).not.toContain('monitor-core-saturated')
   })
 
-  it('长 token 收口：挂载点 / 网卡名可断行，数字读数与标签不折（#321 / #450）', () => {
+  it('长 token 收口：挂载点 / 网卡名可断行，时钟主机名改省略号，数字读数与标签不折（#321 / #450 / #1180）', () => {
     // 挂载点与网卡名可任意长度：开 anywhere（同时收窄 min-content，避免窄屏横向溢出）
     for (const selector of ['.monitor-view__volume-mount', '.monitor-view__nic-name',
-      '.monitor-view__block-muted', '.monitor-view__clock-host']) {
+      '.monitor-view__block-muted']) {
       expect(ruleBody(selector), selector).toContain('overflow-wrap: anywhere')
     }
+    // #1180：时钟服务器表接入共享列宽后，主机名改走 TableTextCell 省略号 + title（不再折行）；
+    // 「采用」chip 留在 TableTextCell 外、不收缩，两者用 flex 保持同一行（不掉到第二行撑高该行）。
+    expect(ruleBody('.monitor-view__clock-host')).not.toContain('overflow-wrap')
+    expect(ruleBody('.monitor-view__clock-host-cell')).toContain('display: flex')
+    expect(ruleBody('.monitor-view__clock-host-cell .ds-table__cell-text')).toContain('min-width: 0')
+    expect(ruleBody('.monitor-view__clock-adopted')).toContain('flex: 0 0 auto')
     // 数字读数 / 百分比 / 状态标签**不折**：窄列里折成两行等于读错
     for (const selector of ['.monitor-view__volume-available', '.monitor-view__volume-percent',
       '.monitor-view__disk-io', '.monitor-view__disk-busy', '.monitor-view__disk-extra',

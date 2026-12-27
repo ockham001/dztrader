@@ -1,13 +1,23 @@
 <script setup lang="ts">
 import { computed, getCurrentInstance, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, type NavigationGuardNext, type Router } from 'vue-router'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
 import SysmonConfigTab from '@/components/sysmon/SysmonConfigTab.vue'
 import SysmonHistoryTab from '@/components/sysmon/SysmonHistoryTab.vue'
 import SysmonSparkline from '@/components/sysmon/SysmonSparkline.vue'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  columnTextTruncated,
+} from '@/composables/columnWidthEngine'
 import { PENDING_TIMEOUT } from '@/composables/usePending'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import { DISABLED_BY_CONFIG_TEXT, unavailableReasonText } from '@/composables/monitorAvailability'
 import {
   buildDiskRow,
@@ -789,6 +799,77 @@ const clockServerRows = computed(() => clockServers.value.map(server => ({
   // 次要列（RTT / stratum）在 <1024 收起，完整读数留在行 title 里（可见信息不丢）
   title: [server.host, ...clockServerCells(server).map(cell => `${cell.label} ${cell.value}`)].join(' · '),
 })))
+
+// ===== 原生表格列宽（#1180 / ADR 0095）=====
+// 本表字号 11px（--body-xs-font-size），不是 .ds-table 的 13/15：传本表实际字体与 20px 水平内边距
+// （10px×2）。表头是 400 sans（--body-xs-font-weight / --font-family-default）；单元格按列混合
+// 字体：主机名 mono 500（--font-family-mono / --body-xs-strong-font-weight）、数值 metric、
+// 状态 sans。单元格测宽统一按最宽的 mono 500 11px（主机名准确；数值 / 状态列保守高估，不会漏判
+// 截断），否则真实 canvas 按 11px sans 400 测长主机名会偏低、默认列宽下被截断却漏挂 title。
+const CLOCK_TABLE_HEADER_FONT = '400 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+const CLOCK_TABLE_CELL_FONT = '500 11px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+/**
+ * 行头「采用」chip 的测宽占位（chip 在 TableTextCell 外、由 flex 与主机名同行）：chip 实际宽
+ * ≈ 文本「采用」（12px×2=24）+ 左右 padding 20 + 边框 2 = 46，再加 flex gap 6 = 52px；按 mono 11px
+ * 测宽时「采用」22px + 3 个全角空格 33px = 55px 覆盖之（估算回落 26+39=65px 同样覆盖）。
+ */
+const CLOCK_ADOPTED_CHIP_MEASURE = '采用\u3000\u3000\u3000'
+
+// 主机名列是同格复合内容（mono 主机名 + 「采用」chip，chip 在 TableTextCell 外保持可见）：
+// 声明 minWidth 170 给「主机名 + chip」留出实际宽度，避免 chip 被挤到第二行或主机名在默认列宽下被硬切。
+const HOST_COLUMN: NativeTableColumn = { key: 'host', label: '服务器', kind: 'code', minWidth: 170 }
+const STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+const OFFSET_COLUMN: NativeTableColumn = { key: 'offset', label: '偏差', kind: 'real' }
+const BOUND_COLUMN: NativeTableColumn = { key: 'bound', label: '误差界', kind: 'real' }
+const RTT_COLUMN: NativeTableColumn = { key: 'rtt', label: 'RTT', kind: 'real' }
+const STRATUM_COLUMN: NativeTableColumn = { key: 'stratum', label: 'Stratum', kind: 'integer' }
+const CLOCK_SERVER_COLUMNS: readonly NativeTableColumn[] = [
+  HOST_COLUMN, STATUS_COLUMN, OFFSET_COLUMN, BOUND_COLUMN, RTT_COLUMN, STRATUM_COLUMN,
+]
+/** 数值列的 `cell.key`（`clockServerCells` 输出，已过滤 error）→ 列元数据；模板据此取列宽与 title 列 */
+const CLOCK_CELL_COLUMNS: Readonly<Record<string, NativeTableColumn>> = {
+  offset: OFFSET_COLUMN,
+  bound: BOUND_COLUMN,
+  rtt: RTT_COLUMN,
+  stratum: STRATUM_COLUMN,
+}
+
+type ClockServerRow = (typeof clockServerRows.value)[number]
+
+function clockServerCellText(row: ClockServerRow, column: NativeTableColumn): string {
+  switch (column.key) {
+    // 采用台的行头同时渲染主机名与「采用」chip：测宽计入 chip 占位（title 由 clockHostTitle 给真实文本）
+    case 'host': return row.adopted ? `${row.host}${CLOCK_ADOPTED_CHIP_MEASURE}` : row.host
+    case 'status': return row.statusText
+    case 'offset':
+    case 'bound':
+    case 'rtt':
+    case 'stratum':
+      return row.cells.find(cell => cell.key === column.key)?.value ?? ''
+    default: return ''
+  }
+}
+
+const columnWidths = useNativeTableColumnWidths<NativeTableColumn, ClockServerRow>({
+  pageId: 'monitor:clock-servers',
+  columns: CLOCK_SERVER_COLUMNS,
+  loadedRows: () => clockServerRows.value,
+  cellText: clockServerCellText,
+  headerFont: CLOCK_TABLE_HEADER_FONT,
+  cellFont: CLOCK_TABLE_CELL_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+/** 主机名列 `title`：截断判定用含 chip 占位的测量文本（与列宽同源），命中时返回真实文本 */
+function clockHostTitle(row: ClockServerRow): string | undefined {
+  const truncated = columnTextTruncated(
+    clockServerCellText(row, HOST_COLUMN),
+    columnWidths.columnWidthOf(HOST_COLUMN),
+    { cellFont: CLOCK_TABLE_CELL_FONT, horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  if (!truncated) return undefined
+  return row.adopted ? `${row.host} 采用` : row.host
+}
 // 「立即查询」：admin 可见（非 admin 渲染为 disabled 并给出原因，与网络开关同一口径）
 const canProbeClock = computed(() => auth.isAdmin)
 const clockProbePending = computed(() => sysmon.clockProbePending)
@@ -1909,49 +1990,199 @@ const cpuTrendAriaLabel = computed(() => {
           </p>
 
           <!-- 每台服务器：六列小表（11px 表头 tertiary）；失败台的四项测量写「不可用」而不是 0，
-               状态列给失败原因（warn 色），采用台标「采用」chip。 -->
-          <table v-if="clockServerRows.length > 0" class="monitor-view__clock-table">
-            <thead>
-              <tr>
-                <th scope="col" class="monitor-view__clock-th">服务器</th>
-                <th scope="col" class="monitor-view__clock-th">状态</th>
-                <th scope="col" class="monitor-view__clock-th monitor-view__clock-num">偏差</th>
-                <th scope="col" class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-bound">误差界</th>
-                <th scope="col" class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-rtt">RTT</th>
-                <th scope="col" class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-stratum">Stratum</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="server in clockServerRows"
-                :key="server.host"
-                class="monitor-view__clock-row"
-                :data-level="server.ok ? undefined : 'warn'"
-                data-test="monitor-clock-server"
-                :data-host="server.host"
-                :data-ok="server.ok"
-                :title="server.title"
-                :aria-label="server.title"
-              >
-                <th scope="row" class="monitor-view__clock-host">
-                  <span class="monitor-view__clock-host-name">{{ server.host }}</span>
-                  <span
-                    v-if="server.adopted"
-                    class="ds-tag ds-tag--success monitor-view__clock-adopted"
-                    data-test="monitor-clock-adopted"
-                  >采用</span>
-                </th>
-                <td class="monitor-view__clock-status" data-test="monitor-clock-server-status">{{ server.statusText }}</td>
-                <td
-                  v-for="cell in server.cells"
-                  :key="cell.key"
-                  class="monitor-view__clock-num"
-                  :class="`monitor-view__clock-col-${cell.key}`"
-                  :data-test="`monitor-clock-server-${cell.key}`"
-                >{{ cell.value }}</td>
-              </tr>
-            </tbody>
-          </table>
+               状态列给失败原因（warn 色），采用台标「采用」chip。表宽按列宽内容收缩（#1180）：
+               外层横向滚动容器保证窄屏可用；手柄 / 省略号 / title 接共享列宽引擎。 -->
+          <div v-if="clockServerRows.length > 0" class="monitor-view__clock-scroll">
+            <table class="monitor-view__clock-table">
+              <thead>
+                <tr>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th"
+                    :style="columnWidths.columnWidthStyle(HOST_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(HOST_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HOST_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(HOST_COLUMN)"
+                      :label="HOST_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(HOST_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-host"
+                      @start="columnWidths.startResize($event, HOST_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, HOST_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(HOST_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th"
+                    :style="columnWidths.columnWidthStyle(STATUS_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ STATUS_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(STATUS_COLUMN)"
+                      :label="STATUS_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-status"
+                      @start="columnWidths.startResize($event, STATUS_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, STATUS_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(STATUS_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th monitor-view__clock-num"
+                    :style="columnWidths.columnWidthStyle(OFFSET_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(OFFSET_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ OFFSET_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(OFFSET_COLUMN)"
+                      :label="OFFSET_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(OFFSET_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-offset"
+                      @start="columnWidths.startResize($event, OFFSET_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, OFFSET_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(OFFSET_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-bound"
+                    :style="columnWidths.columnWidthStyle(BOUND_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(BOUND_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ BOUND_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(BOUND_COLUMN)"
+                      :label="BOUND_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(BOUND_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-bound"
+                      @start="columnWidths.startResize($event, BOUND_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, BOUND_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(BOUND_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-rtt"
+                    :style="columnWidths.columnWidthStyle(RTT_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(RTT_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ RTT_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(RTT_COLUMN)"
+                      :label="RTT_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(RTT_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-rtt"
+                      @start="columnWidths.startResize($event, RTT_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, RTT_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(RTT_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    scope="col"
+                    class="monitor-view__clock-th monitor-view__clock-num monitor-view__clock-col-stratum"
+                    :style="columnWidths.columnWidthStyle(STRATUM_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(STRATUM_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ STRATUM_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="columnWidths.isColumnResizable(STRATUM_COLUMN)"
+                      :label="STRATUM_COLUMN.label"
+                      :width="columnWidths.columnWidthOf(STRATUM_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="monitor-clock-resize-stratum"
+                      @start="columnWidths.startResize($event, STRATUM_COLUMN)"
+                      @nudge="columnWidths.nudgeWidth($event, STRATUM_COLUMN)"
+                      @reset="columnWidths.resetColumnWidth(STRATUM_COLUMN)"
+                    />
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="server in clockServerRows"
+                  :key="server.host"
+                  class="monitor-view__clock-row"
+                  :data-level="server.ok ? undefined : 'warn'"
+                  data-test="monitor-clock-server"
+                  :data-host="server.host"
+                  :data-ok="server.ok"
+                  :title="server.title"
+                  :aria-label="server.title"
+                >
+                  <th
+                    scope="row"
+                    class="monitor-view__clock-host"
+                    :style="columnWidths.columnWidthStyle(HOST_COLUMN)"
+                    :title="clockHostTitle(server)"
+                  >
+                    <div class="monitor-view__clock-host-cell">
+                      <TableTextCell
+                        :width="columnWidths.columnWidthOf(HOST_COLUMN)"
+                        :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                      >{{ server.host }}</TableTextCell>
+                      <span
+                        v-if="server.adopted"
+                        class="ds-tag ds-tag--success monitor-view__clock-adopted"
+                        data-test="monitor-clock-adopted"
+                      >采用</span>
+                    </div>
+                  </th>
+                  <td
+                    class="monitor-view__clock-status"
+                    data-test="monitor-clock-server-status"
+                    :style="columnWidths.columnWidthStyle(STATUS_COLUMN)"
+                    :title="columnWidths.cellTitle(server.statusText, STATUS_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(STATUS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ server.statusText }}</TableTextCell>
+                  </td>
+                  <td
+                    v-for="cell in server.cells"
+                    :key="cell.key"
+                    class="monitor-view__clock-num"
+                    :class="`monitor-view__clock-col-${cell.key}`"
+                    :data-test="`monitor-clock-server-${cell.key}`"
+                    :style="columnWidths.columnWidthStyle(CLOCK_CELL_COLUMNS[cell.key])"
+                    :title="columnWidths.cellTitle(cell.value, CLOCK_CELL_COLUMNS[cell.key])"
+                  >
+                    <TableTextCell
+                      :width="columnWidths.columnWidthOf(CLOCK_CELL_COLUMNS[cell.key])"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ cell.value }}</TableTextCell>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
           <!-- 底部一行：同步服务明细；daemon_conflict 时追加 warn 文案（无冲突不写多余的否定句）。
                尚未探测 / 配置关闭时不渲染（首轮探测前 daemons 是空数组、不代表检测结果）。 -->
@@ -2878,14 +3109,22 @@ const cpuTrendAriaLabel = computed(() => {
   overflow-wrap: anywhere;
 }
 
+/* #1180：按列宽内容收缩（列宽由共享引擎按 11px 字体自适应 / 覆盖），横向滚动容器保证窄屏可用 */
+.monitor-view__clock-scroll {
+  overflow-x: auto;
+}
+
 .monitor-view__clock-table {
-  width: 100%;
+  width: max-content;
+  min-width: 0;
   border-collapse: collapse;
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }
 
+/* 表头手柄（.ds-col-resizer 绝对定位）的定位锚点 */
 .monitor-view__clock-th {
+  position: relative;
   padding: var(--spacer-2) var(--spacer-8);
   color: var(--text-tertiary);
   font-size: var(--body-xs-font-size);
@@ -2910,17 +3149,25 @@ const cpuTrendAriaLabel = computed(() => {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   font-weight: var(--body-xs-strong-font-weight);
-  overflow-wrap: anywhere;
 }
 
-.monitor-view__clock-host-name {
-  overflow-wrap: anywhere;
+/* 主机名走 TableTextCell 省略号；「采用」chip 在 TableTextCell 之外且不收缩（不被主机名省略吞掉），
+   两者用 flex 同行，避免 chip 掉到第二行把该行撑高。 */
+.monitor-view__clock-host-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-6);
+  min-width: 0;
+}
+
+.monitor-view__clock-host-cell .ds-table__cell-text {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* 「采用」chip：成功色 surface + on-surface 配对（契约 §2.9：聚合值来自这台） */
 .monitor-view__clock-adopted {
-  margin-left: var(--spacer-6);
-  vertical-align: middle;
+  flex: 0 0 auto;
 }
 
 .monitor-view__clock-status {

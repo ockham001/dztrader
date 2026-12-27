@@ -5,14 +5,26 @@ import Modal from '@/components/shared/Modal.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import SyncSelect from '@/components/shared/SyncSelect.vue'
+import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { sourceTypeText, sourceTypeClass } from '@/composables/useSourceType'
 import { useFieldId } from '@/composables/useFieldId'
 import { LOGIN_ERROR_TEXT, type LoginErrorCode } from '@/composables/loginErrors'
+import {
+  COLUMN_WIDTH_OVERRIDE_MAX,
+  COLUMN_WIDTH_OVERRIDE_MIN,
+  NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+  NATIVE_TABLE_HEADER_FONT,
+  columnTextTruncated,
+} from '@/composables/columnWidthEngine'
+import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
+import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import { useUserManagementStore, getAccessModeDescription } from '@/stores/userManagement'
 import { useToastStore } from '@/stores/toast'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import type { SelectItem } from '@/components/shared/SyncSelect.vue'
-import type { UserView } from '@/stores/userManagement'
+import type { IpEntryView, UserView } from '@/stores/userManagement'
+import type { LoginHistoryEntry } from '@/types/api'
 import {
   isPasswordAcceptable,
   MIN_PASSWORD_LENGTH,
@@ -372,6 +384,188 @@ function loginFailReason(reason?: string): string {
     : reason
 }
 
+// ===== 原生表格列宽（#1180 / ADR 0095）=====
+/**
+ * 头像 + 间距在复合列测宽里的占位前缀（#1175 委托表合约列图标占位先例）：
+ * 用户表 `.um-user-cell` = 24px 头像（`ds-avatar--sm`）+ 12px flex gap；登录历史头像是基础
+ * `.ds-avatar` 32px（仓库未定义 `ds-avatar--xs`）+ `.um-avatar` 10px margin-right。
+ * `TableTextCell` 只约束文本宽；若不把头像盒 + 间距计入测宽，默认列宽下文本会被头像挤裁，
+ * 而截断判定只看文本宽 → 判成未截断、漏挂 `title`（18 / 12 字符起即再现）。用非 ASCII 字形 +
+ * 空格保守覆盖 36 / 42px 占位（估算 4×13+8=60px，真实字体约 48px+），只用于测宽 / 截断判定，
+ * `title` 仍返回真实文本。
+ */
+const AVATAR_MEASURE_PREFIX = '◉◉◉◉ '
+// 用户表：操作列 = 5 个 24px 图标按钮 + 4px 间距 + 20px 内边距（固定 160，不参与自适应/拖拽）
+const USER_USERNAME_COLUMN: NativeTableColumn = {
+  key: 'username', label: '用户名', kind: 'text', minWidth: 200,
+}
+const USER_DISPLAY_NAME_COLUMN: NativeTableColumn = {
+  key: 'display_name', label: '显示名称', kind: 'text',
+}
+const USER_ROLE_COLUMN: NativeTableColumn = { key: 'role', label: '角色', kind: 'text' }
+const USER_STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+const USER_LAST_LOGIN_COLUMN: NativeTableColumn = {
+  key: 'last_login', label: '最后登录', kind: 'date',
+}
+const USER_ACTIONS_COLUMN: NativeTableColumn = {
+  key: 'actions', label: '操作', kind: 'text', fixedWidth: 160,
+}
+const USER_COLUMNS: readonly NativeTableColumn[] = [
+  USER_USERNAME_COLUMN,
+  USER_DISPLAY_NAME_COLUMN,
+  USER_ROLE_COLUMN,
+  USER_STATUS_COLUMN,
+  USER_LAST_LOGIN_COLUMN,
+  USER_ACTIONS_COLUMN,
+]
+
+/** 角色展示文案：测宽 / td title / 标签同源 */
+function roleText(u: UserView): string {
+  return u.role === 'admin' ? '管理员' : '普通用户'
+}
+
+/** 用户表列展示文本（与模板逐字一致；数组按行取最宽） */
+function userCellText(u: UserView, column: NativeTableColumn): string | readonly string[] {
+  switch (column.key) {
+    case 'username':
+      return [`${AVATAR_MEASURE_PREFIX}${u.username}`, `${AVATAR_MEASURE_PREFIX}${u.email}`]
+    case 'display_name': return u.display_name
+    case 'role': return roleText(u)
+    case 'status': return statusText(u.status)
+    case 'last_login': return u.last_login_at ?? '--'
+    default: return ''
+  }
+}
+
+const userColumnWidths = useNativeTableColumnWidths<NativeTableColumn, UserView>({
+  pageId: 'user-management:users',
+  columns: USER_COLUMNS,
+  loadedRows: () => store.users,
+  cellText: userCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+/**
+ * 用户名列 `title`：截断判定用含头像占位的测量文本（与列宽同源），命中时返回真实全文；
+ * 直接用 `cellTitle` 会把占位前缀带进 title 且漏算头像占位。
+ */
+function userUsernameTitle(u: UserView): string | undefined {
+  const truncated = columnTextTruncated(
+    userCellText(u, USER_USERNAME_COLUMN),
+    userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN),
+    { horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  return truncated ? [u.username, u.email].join(' ') : undefined
+}
+
+// 黑白名单：两表列定义相同、pageId 不同、loadedRows 各自独立（v-if/v-else 互斥渲染）
+/**
+ * 黑白名单 IP 列实际渲染为 `<code class="um-ip-code">`（`--code-editor-font-family` = 15px 等宽），
+ * 按缺省 15px sans 测宽会低估 IPv4 / IPv6 宽度并漏挂 `title`；两表统一传 15px 等宽字体测宽，
+ * 备注 / 添加方式（CJK 等宽 ≈ 同字号）与添加时间（等宽字符更宽）均为保守高估。
+ */
+const IP_TABLE_CELL_FONT = '400 15px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+const IP_ADDRESS_COLUMN: NativeTableColumn = { key: 'ip', label: 'IP 地址', kind: 'code' }
+const IP_SOURCE_COLUMN: NativeTableColumn = { key: 'source', label: '添加方式', kind: 'text' }
+const IP_REASON_COLUMN: NativeTableColumn = { key: 'reason', label: '备注', kind: 'text' }
+const IP_CREATED_AT_COLUMN: NativeTableColumn = {
+  key: 'created_at', label: '添加时间', kind: 'date',
+}
+const IP_ACTIONS_COLUMN: NativeTableColumn = {
+  key: 'actions', label: '操作', kind: 'text', fixedWidth: 80,
+}
+const IP_COLUMNS: readonly NativeTableColumn[] = [
+  IP_ADDRESS_COLUMN,
+  IP_SOURCE_COLUMN,
+  IP_REASON_COLUMN,
+  IP_CREATED_AT_COLUMN,
+  IP_ACTIONS_COLUMN,
+]
+
+/** 黑名单 / 白名单列展示文本（与模板逐字一致） */
+function ipCellText(entry: IpEntryView, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'ip': return entry.ip
+    case 'source': return sourceTypeText(entry.sourceType)
+    case 'reason': return entry.reason ?? '--'
+    case 'created_at': return entry.created_at
+    default: return ''
+  }
+}
+
+const blacklistColumnWidths = useNativeTableColumnWidths<NativeTableColumn, IpEntryView>({
+  pageId: 'user-management:blacklist',
+  columns: IP_COLUMNS,
+  loadedRows: () => store.blacklist,
+  cellText: ipCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  cellFont: IP_TABLE_CELL_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+const whitelistColumnWidths = useNativeTableColumnWidths<NativeTableColumn, IpEntryView>({
+  pageId: 'user-management:whitelist',
+  columns: IP_COLUMNS,
+  loadedRows: () => store.whitelist,
+  cellText: ipCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  cellFont: IP_TABLE_CELL_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+// 登录历史：6 列全可调（无固定列）
+const HISTORY_USER_COLUMN: NativeTableColumn = {
+  key: 'user', label: '用户', kind: 'text', minWidth: 140,
+}
+const HISTORY_TIME_COLUMN: NativeTableColumn = { key: 'time', label: '时间', kind: 'date' }
+const HISTORY_IP_COLUMN: NativeTableColumn = { key: 'ip', label: 'IP 地址', kind: 'code' }
+const HISTORY_DEVICE_COLUMN: NativeTableColumn = {
+  key: 'device', label: '设备 / 浏览器', kind: 'text',
+}
+const HISTORY_STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+const HISTORY_REASON_COLUMN: NativeTableColumn = { key: 'reason', label: '失败原因', kind: 'text' }
+const HISTORY_COLUMNS: readonly NativeTableColumn[] = [
+  HISTORY_USER_COLUMN,
+  HISTORY_TIME_COLUMN,
+  HISTORY_IP_COLUMN,
+  HISTORY_DEVICE_COLUMN,
+  HISTORY_STATUS_COLUMN,
+  HISTORY_REASON_COLUMN,
+]
+
+/** 登录历史列展示文本（与模板逐字一致） */
+function historyCellText(entry: LoginHistoryEntry, column: NativeTableColumn): string {
+  switch (column.key) {
+    case 'user': return `${AVATAR_MEASURE_PREFIX}${entry.username}`
+    case 'time': return toLocalTime(entry.created_at)
+    case 'ip': return entry.ip
+    case 'device': return parseDevice(entry.user_agent)
+    case 'status': return historyStatusText(entry.success)
+    case 'reason': return entry.success ? '' : loginFailReason(entry.reason)
+    default: return ''
+  }
+}
+
+const historyColumnWidths = useNativeTableColumnWidths<NativeTableColumn, LoginHistoryEntry>({
+  pageId: 'user-management:login-history',
+  columns: HISTORY_COLUMNS,
+  loadedRows: () => store.loginHistory,
+  cellText: historyCellText,
+  headerFont: NATIVE_TABLE_HEADER_FONT,
+  horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING,
+})
+
+/** 登录历史「用户」列 `title`：截断判定含头像占位（与列宽同源），命中时返回真实用户名 */
+function historyUserTitle(entry: LoginHistoryEntry): string | undefined {
+  const truncated = columnTextTruncated(
+    historyCellText(entry, HISTORY_USER_COLUMN),
+    historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN),
+    { horizontalPadding: NATIVE_TABLE_CELL_HORIZONTAL_PADDING },
+  )
+  return truncated ? entry.username : undefined
+}
+
 // 哨兵元素随数据加载/WS刷新动态出现（v-if），watch 确保挂载时重新挂载 observer
 watch(loginHistorySentinel, (el) => {
   if (el) setupLoginHistoryObserver()
@@ -443,42 +637,156 @@ onUnmounted(() => {
 
       <!-- ===== 4. User Table ===== -->
         <div class="ds-table-card">
-          <table class="ds-table">
+          <table class="ds-table um-users-table">
             <thead>
               <tr>
-                <th>用户名</th>
-                <th>显示名称</th>
-                <th>角色</th>
-                <th>状态</th>
-                <th>最后登录</th>
-                <th class="um-align-right">操作</th>
+                <th :style="userColumnWidths.columnWidthStyle(USER_USERNAME_COLUMN)">
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ USER_USERNAME_COLUMN.label }}</TableTextCell>
+                  <ColumnResizeHandle
+                    v-if="userColumnWidths.isColumnResizable(USER_USERNAME_COLUMN)"
+                    :label="USER_USERNAME_COLUMN.label"
+                    :width="userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN)"
+                    :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                    :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                    test-id="um-users-resize-username"
+                    @start="userColumnWidths.startResize($event, USER_USERNAME_COLUMN)"
+                    @nudge="userColumnWidths.nudgeWidth($event, USER_USERNAME_COLUMN)"
+                    @reset="userColumnWidths.resetColumnWidth(USER_USERNAME_COLUMN)"
+                  />
+                </th>
+                <th :style="userColumnWidths.columnWidthStyle(USER_DISPLAY_NAME_COLUMN)">
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_DISPLAY_NAME_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ USER_DISPLAY_NAME_COLUMN.label }}</TableTextCell>
+                  <ColumnResizeHandle
+                    v-if="userColumnWidths.isColumnResizable(USER_DISPLAY_NAME_COLUMN)"
+                    :label="USER_DISPLAY_NAME_COLUMN.label"
+                    :width="userColumnWidths.columnWidthOf(USER_DISPLAY_NAME_COLUMN)"
+                    :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                    :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                    test-id="um-users-resize-display_name"
+                    @start="userColumnWidths.startResize($event, USER_DISPLAY_NAME_COLUMN)"
+                    @nudge="userColumnWidths.nudgeWidth($event, USER_DISPLAY_NAME_COLUMN)"
+                    @reset="userColumnWidths.resetColumnWidth(USER_DISPLAY_NAME_COLUMN)"
+                  />
+                </th>
+                <th :style="userColumnWidths.columnWidthStyle(USER_ROLE_COLUMN)">
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_ROLE_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ USER_ROLE_COLUMN.label }}</TableTextCell>
+                  <ColumnResizeHandle
+                    v-if="userColumnWidths.isColumnResizable(USER_ROLE_COLUMN)"
+                    :label="USER_ROLE_COLUMN.label"
+                    :width="userColumnWidths.columnWidthOf(USER_ROLE_COLUMN)"
+                    :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                    :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                    test-id="um-users-resize-role"
+                    @start="userColumnWidths.startResize($event, USER_ROLE_COLUMN)"
+                    @nudge="userColumnWidths.nudgeWidth($event, USER_ROLE_COLUMN)"
+                    @reset="userColumnWidths.resetColumnWidth(USER_ROLE_COLUMN)"
+                  />
+                </th>
+                <th :style="userColumnWidths.columnWidthStyle(USER_STATUS_COLUMN)">
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_STATUS_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ USER_STATUS_COLUMN.label }}</TableTextCell>
+                  <ColumnResizeHandle
+                    v-if="userColumnWidths.isColumnResizable(USER_STATUS_COLUMN)"
+                    :label="USER_STATUS_COLUMN.label"
+                    :width="userColumnWidths.columnWidthOf(USER_STATUS_COLUMN)"
+                    :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                    :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                    test-id="um-users-resize-status"
+                    @start="userColumnWidths.startResize($event, USER_STATUS_COLUMN)"
+                    @nudge="userColumnWidths.nudgeWidth($event, USER_STATUS_COLUMN)"
+                    @reset="userColumnWidths.resetColumnWidth(USER_STATUS_COLUMN)"
+                  />
+                </th>
+                <th :style="userColumnWidths.columnWidthStyle(USER_LAST_LOGIN_COLUMN)">
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_LAST_LOGIN_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ USER_LAST_LOGIN_COLUMN.label }}</TableTextCell>
+                  <ColumnResizeHandle
+                    v-if="userColumnWidths.isColumnResizable(USER_LAST_LOGIN_COLUMN)"
+                    :label="USER_LAST_LOGIN_COLUMN.label"
+                    :width="userColumnWidths.columnWidthOf(USER_LAST_LOGIN_COLUMN)"
+                    :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                    :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                    test-id="um-users-resize-last_login"
+                    @start="userColumnWidths.startResize($event, USER_LAST_LOGIN_COLUMN)"
+                    @nudge="userColumnWidths.nudgeWidth($event, USER_LAST_LOGIN_COLUMN)"
+                    @reset="userColumnWidths.resetColumnWidth(USER_LAST_LOGIN_COLUMN)"
+                  />
+                </th>
+                <th class="um-align-right" :style="userColumnWidths.columnWidthStyle(USER_ACTIONS_COLUMN)">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="u in filteredUsers" :key="u.id" :class="{ 'um-user-row--disabled': u.status === 'disabled' }">
-                <td>
-                  <div class="um-user-cell">
-                    <span class="ds-avatar ds-avatar--sm">{{ avatarChar(u.display_name) }}</span>
-                    <div>
-                      <div class="um-user-cell__name">{{ u.username }}</div>
-                      <div class="um-user-cell__email">{{ u.email }}</div>
+                <td
+                  :style="userColumnWidths.columnWidthStyle(USER_USERNAME_COLUMN)"
+                  :title="userUsernameTitle(u)"
+                >
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_USERNAME_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >
+                    <div class="um-user-cell">
+                      <span class="ds-avatar ds-avatar--sm">{{ avatarChar(u.display_name) }}</span>
+                      <div class="um-user-cell__names">
+                        <div class="um-user-cell__name">{{ u.username }}</div>
+                        <div class="um-user-cell__email">{{ u.email }}</div>
+                      </div>
                     </div>
-                  </div>
+                  </TableTextCell>
                 </td>
-                <td>{{ u.display_name }}</td>
-                <td>
+                <td
+                  :style="userColumnWidths.columnWidthStyle(USER_DISPLAY_NAME_COLUMN)"
+                  :title="userColumnWidths.cellTitle(u.display_name, USER_DISPLAY_NAME_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_DISPLAY_NAME_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ u.display_name }}</TableTextCell>
+                </td>
+                <td
+                  :style="userColumnWidths.columnWidthStyle(USER_ROLE_COLUMN)"
+                  :title="userColumnWidths.cellTitle(roleText(u), USER_ROLE_COLUMN)"
+                >
                   <span class="ds-tag" :class="{ 'um-tag--admin': u.role === 'admin' }">
-                    {{ u.role === 'admin' ? '管理员' : '普通用户' }}
+                    {{ roleText(u) }}
                   </span>
                 </td>
-                <td>
+                <td
+                  :style="userColumnWidths.columnWidthStyle(USER_STATUS_COLUMN)"
+                  :title="userColumnWidths.cellTitle(statusText(u.status), USER_STATUS_COLUMN)"
+                >
                   <div class="um-status-cell">
                     <span class="status-dot" :class="statusDotClass(u.status)"></span>
                     <span>{{ statusText(u.status) }}</span>
                   </div>
                 </td>
-                <td class="um-tabular-nums">{{ u.last_login_at ?? '--' }}</td>
-                <td class="ds-table__actions">
+                <td
+                  class="um-tabular-nums"
+                  :style="userColumnWidths.columnWidthStyle(USER_LAST_LOGIN_COLUMN)"
+                  :title="userColumnWidths.cellTitle(u.last_login_at ?? '--', USER_LAST_LOGIN_COLUMN)"
+                >
+                  <TableTextCell
+                    :width="userColumnWidths.columnWidthOf(USER_LAST_LOGIN_COLUMN)"
+                    :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                  >{{ u.last_login_at ?? '--' }}</TableTextCell>
+                </td>
+                <td
+                  class="ds-table__actions"
+                  :style="userColumnWidths.columnWidthStyle(USER_ACTIONS_COLUMN)"
+                >
                   <div class="um-actions">
                     <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm" type="button" title="编辑" @click="openEditUserModal(u)">
                       <Icon name="edit" :size="14" />
@@ -598,23 +906,124 @@ onUnmounted(() => {
 
           <!-- Blacklist table -->
           <div v-if="bwTab === 'black'" class="ds-table-card">
-            <table class="ds-table">
+            <table class="ds-table um-ip-table">
               <thead>
                 <tr>
-                  <th>IP 地址</th>
-                  <th>添加方式</th>
-                  <th>备注</th>
-                  <th>添加时间</th>
-                  <th class="um-align-right">操作</th>
+                  <th :style="blacklistColumnWidths.columnWidthStyle(IP_ADDRESS_COLUMN)">
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_ADDRESS_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="blacklistColumnWidths.isColumnResizable(IP_ADDRESS_COLUMN)"
+                      :label="IP_ADDRESS_COLUMN.label"
+                      :width="blacklistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-blacklist-resize-ip"
+                      @start="blacklistColumnWidths.startResize($event, IP_ADDRESS_COLUMN)"
+                      @nudge="blacklistColumnWidths.nudgeWidth($event, IP_ADDRESS_COLUMN)"
+                      @reset="blacklistColumnWidths.resetColumnWidth(IP_ADDRESS_COLUMN)"
+                    />
+                  </th>
+                  <th :style="blacklistColumnWidths.columnWidthStyle(IP_SOURCE_COLUMN)">
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_SOURCE_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="blacklistColumnWidths.isColumnResizable(IP_SOURCE_COLUMN)"
+                      :label="IP_SOURCE_COLUMN.label"
+                      :width="blacklistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-blacklist-resize-source"
+                      @start="blacklistColumnWidths.startResize($event, IP_SOURCE_COLUMN)"
+                      @nudge="blacklistColumnWidths.nudgeWidth($event, IP_SOURCE_COLUMN)"
+                      @reset="blacklistColumnWidths.resetColumnWidth(IP_SOURCE_COLUMN)"
+                    />
+                  </th>
+                  <th :style="blacklistColumnWidths.columnWidthStyle(IP_REASON_COLUMN)">
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_REASON_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="blacklistColumnWidths.isColumnResizable(IP_REASON_COLUMN)"
+                      :label="IP_REASON_COLUMN.label"
+                      :width="blacklistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-blacklist-resize-reason"
+                      @start="blacklistColumnWidths.startResize($event, IP_REASON_COLUMN)"
+                      @nudge="blacklistColumnWidths.nudgeWidth($event, IP_REASON_COLUMN)"
+                      @reset="blacklistColumnWidths.resetColumnWidth(IP_REASON_COLUMN)"
+                    />
+                  </th>
+                  <th :style="blacklistColumnWidths.columnWidthStyle(IP_CREATED_AT_COLUMN)">
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_CREATED_AT_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="blacklistColumnWidths.isColumnResizable(IP_CREATED_AT_COLUMN)"
+                      :label="IP_CREATED_AT_COLUMN.label"
+                      :width="blacklistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-blacklist-resize-created_at"
+                      @start="blacklistColumnWidths.startResize($event, IP_CREATED_AT_COLUMN)"
+                      @nudge="blacklistColumnWidths.nudgeWidth($event, IP_CREATED_AT_COLUMN)"
+                      @reset="blacklistColumnWidths.resetColumnWidth(IP_CREATED_AT_COLUMN)"
+                    />
+                  </th>
+                  <th class="um-align-right" :style="blacklistColumnWidths.columnWidthStyle(IP_ACTIONS_COLUMN)">操作</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="entry in store.blacklist" :key="entry.id">
-                  <td><code class="um-ip-code">{{ entry.ip }}</code></td>
-                  <td><span :class="sourceTypeClass(entry.sourceType)">{{ sourceTypeText(entry.sourceType) }}</span></td>
-                  <td class="um-text-secondary">{{ entry.reason ?? '--' }}</td>
-                  <td class="um-tabular-nums">{{ entry.created_at }}</td>
-                  <td class="ds-table__actions">
+                  <td
+                    :style="blacklistColumnWidths.columnWidthStyle(IP_ADDRESS_COLUMN)"
+                    :title="blacklistColumnWidths.cellTitle(entry.ip, IP_ADDRESS_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    ><code class="um-ip-code">{{ entry.ip }}</code></TableTextCell>
+                  </td>
+                  <td
+                    :style="blacklistColumnWidths.columnWidthStyle(IP_SOURCE_COLUMN)"
+                    :title="blacklistColumnWidths.cellTitle(sourceTypeText(entry.sourceType), IP_SOURCE_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    ><span :class="sourceTypeClass(entry.sourceType)">{{ sourceTypeText(entry.sourceType) }}</span></TableTextCell>
+                  </td>
+                  <td
+                    class="um-text-secondary"
+                    :style="blacklistColumnWidths.columnWidthStyle(IP_REASON_COLUMN)"
+                    :title="blacklistColumnWidths.cellTitle(entry.reason ?? '--', IP_REASON_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.reason ?? '--' }}</TableTextCell>
+                  </td>
+                  <td
+                    class="um-tabular-nums"
+                    :style="blacklistColumnWidths.columnWidthStyle(IP_CREATED_AT_COLUMN)"
+                    :title="blacklistColumnWidths.cellTitle(entry.created_at, IP_CREATED_AT_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="blacklistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.created_at }}</TableTextCell>
+                  </td>
+                  <td
+                    class="ds-table__actions"
+                    :style="blacklistColumnWidths.columnWidthStyle(IP_ACTIONS_COLUMN)"
+                  >
                     <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm ds-btn--danger-icon" type="button"
                       :title="`删除 ${entry.ip}`" :aria-label="`从黑名单删除 ${entry.ip}`"
                       :disabled="entry.removePending" @click="handleRemoveIp('black', entry.id)">
@@ -632,23 +1041,124 @@ onUnmounted(() => {
 
           <!-- Whitelist table -->
           <div v-else class="ds-table-card">
-            <table class="ds-table">
+            <table class="ds-table um-ip-table">
               <thead>
                 <tr>
-                  <th>IP 地址</th>
-                  <th>添加方式</th>
-                  <th>备注</th>
-                  <th>添加时间</th>
-                  <th class="um-align-right">操作</th>
+                  <th :style="whitelistColumnWidths.columnWidthStyle(IP_ADDRESS_COLUMN)">
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_ADDRESS_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="whitelistColumnWidths.isColumnResizable(IP_ADDRESS_COLUMN)"
+                      :label="IP_ADDRESS_COLUMN.label"
+                      :width="whitelistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-whitelist-resize-ip"
+                      @start="whitelistColumnWidths.startResize($event, IP_ADDRESS_COLUMN)"
+                      @nudge="whitelistColumnWidths.nudgeWidth($event, IP_ADDRESS_COLUMN)"
+                      @reset="whitelistColumnWidths.resetColumnWidth(IP_ADDRESS_COLUMN)"
+                    />
+                  </th>
+                  <th :style="whitelistColumnWidths.columnWidthStyle(IP_SOURCE_COLUMN)">
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_SOURCE_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="whitelistColumnWidths.isColumnResizable(IP_SOURCE_COLUMN)"
+                      :label="IP_SOURCE_COLUMN.label"
+                      :width="whitelistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-whitelist-resize-source"
+                      @start="whitelistColumnWidths.startResize($event, IP_SOURCE_COLUMN)"
+                      @nudge="whitelistColumnWidths.nudgeWidth($event, IP_SOURCE_COLUMN)"
+                      @reset="whitelistColumnWidths.resetColumnWidth(IP_SOURCE_COLUMN)"
+                    />
+                  </th>
+                  <th :style="whitelistColumnWidths.columnWidthStyle(IP_REASON_COLUMN)">
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_REASON_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="whitelistColumnWidths.isColumnResizable(IP_REASON_COLUMN)"
+                      :label="IP_REASON_COLUMN.label"
+                      :width="whitelistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-whitelist-resize-reason"
+                      @start="whitelistColumnWidths.startResize($event, IP_REASON_COLUMN)"
+                      @nudge="whitelistColumnWidths.nudgeWidth($event, IP_REASON_COLUMN)"
+                      @reset="whitelistColumnWidths.resetColumnWidth(IP_REASON_COLUMN)"
+                    />
+                  </th>
+                  <th :style="whitelistColumnWidths.columnWidthStyle(IP_CREATED_AT_COLUMN)">
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ IP_CREATED_AT_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="whitelistColumnWidths.isColumnResizable(IP_CREATED_AT_COLUMN)"
+                      :label="IP_CREATED_AT_COLUMN.label"
+                      :width="whitelistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-whitelist-resize-created_at"
+                      @start="whitelistColumnWidths.startResize($event, IP_CREATED_AT_COLUMN)"
+                      @nudge="whitelistColumnWidths.nudgeWidth($event, IP_CREATED_AT_COLUMN)"
+                      @reset="whitelistColumnWidths.resetColumnWidth(IP_CREATED_AT_COLUMN)"
+                    />
+                  </th>
+                  <th class="um-align-right" :style="whitelistColumnWidths.columnWidthStyle(IP_ACTIONS_COLUMN)">操作</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="entry in store.whitelist" :key="entry.id">
-                  <td><code class="um-ip-code">{{ entry.ip }}</code></td>
-                  <td><span :class="sourceTypeClass(entry.sourceType)">{{ sourceTypeText(entry.sourceType) }}</span></td>
-                  <td class="um-text-secondary">{{ entry.reason ?? '--' }}</td>
-                  <td class="um-tabular-nums">{{ entry.created_at }}</td>
-                  <td class="ds-table__actions">
+                  <td
+                    :style="whitelistColumnWidths.columnWidthStyle(IP_ADDRESS_COLUMN)"
+                    :title="whitelistColumnWidths.cellTitle(entry.ip, IP_ADDRESS_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_ADDRESS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    ><code class="um-ip-code">{{ entry.ip }}</code></TableTextCell>
+                  </td>
+                  <td
+                    :style="whitelistColumnWidths.columnWidthStyle(IP_SOURCE_COLUMN)"
+                    :title="whitelistColumnWidths.cellTitle(sourceTypeText(entry.sourceType), IP_SOURCE_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_SOURCE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    ><span :class="sourceTypeClass(entry.sourceType)">{{ sourceTypeText(entry.sourceType) }}</span></TableTextCell>
+                  </td>
+                  <td
+                    class="um-text-secondary"
+                    :style="whitelistColumnWidths.columnWidthStyle(IP_REASON_COLUMN)"
+                    :title="whitelistColumnWidths.cellTitle(entry.reason ?? '--', IP_REASON_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.reason ?? '--' }}</TableTextCell>
+                  </td>
+                  <td
+                    class="um-tabular-nums"
+                    :style="whitelistColumnWidths.columnWidthStyle(IP_CREATED_AT_COLUMN)"
+                    :title="whitelistColumnWidths.cellTitle(entry.created_at, IP_CREATED_AT_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="whitelistColumnWidths.columnWidthOf(IP_CREATED_AT_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.created_at }}</TableTextCell>
+                  </td>
+                  <td
+                    class="ds-table__actions"
+                    :style="whitelistColumnWidths.columnWidthStyle(IP_ACTIONS_COLUMN)"
+                  >
                     <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm ds-btn--danger-icon" type="button"
                       :title="`删除 ${entry.ip}`" :aria-label="`从白名单删除 ${entry.ip}`"
                       :disabled="entry.removePending" @click="handleRemoveIp('white', entry.id)">
@@ -676,25 +1186,170 @@ onUnmounted(() => {
             <table class="ds-table um-history-table">
               <thead>
                 <tr>
-                  <th>用户</th>
-                  <th>时间</th>
-                  <th>IP 地址</th>
-                  <th>设备 / 浏览器</th>
-                  <th>状态</th>
-                  <th>失败原因</th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_USER_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_USER_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_USER_COLUMN)"
+                      :label="HISTORY_USER_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-user"
+                      @start="historyColumnWidths.startResize($event, HISTORY_USER_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_USER_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_USER_COLUMN)"
+                    />
+                  </th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_TIME_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_TIME_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_TIME_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_TIME_COLUMN)"
+                      :label="HISTORY_TIME_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_TIME_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-time"
+                      @start="historyColumnWidths.startResize($event, HISTORY_TIME_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_TIME_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_TIME_COLUMN)"
+                    />
+                  </th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_IP_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_IP_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_IP_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_IP_COLUMN)"
+                      :label="HISTORY_IP_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_IP_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-ip"
+                      @start="historyColumnWidths.startResize($event, HISTORY_IP_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_IP_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_IP_COLUMN)"
+                    />
+                  </th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_DEVICE_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_DEVICE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_DEVICE_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_DEVICE_COLUMN)"
+                      :label="HISTORY_DEVICE_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_DEVICE_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-device"
+                      @start="historyColumnWidths.startResize($event, HISTORY_DEVICE_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_DEVICE_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_DEVICE_COLUMN)"
+                    />
+                  </th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_STATUS_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_STATUS_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_STATUS_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_STATUS_COLUMN)"
+                      :label="HISTORY_STATUS_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_STATUS_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-status"
+                      @start="historyColumnWidths.startResize($event, HISTORY_STATUS_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_STATUS_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_STATUS_COLUMN)"
+                    />
+                  </th>
+                  <th :style="historyColumnWidths.columnWidthStyle(HISTORY_REASON_COLUMN)">
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ HISTORY_REASON_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      v-if="historyColumnWidths.isColumnResizable(HISTORY_REASON_COLUMN)"
+                      :label="HISTORY_REASON_COLUMN.label"
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_REASON_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="um-history-resize-reason"
+                      @start="historyColumnWidths.startResize($event, HISTORY_REASON_COLUMN)"
+                      @nudge="historyColumnWidths.nudgeWidth($event, HISTORY_REASON_COLUMN)"
+                      @reset="historyColumnWidths.resetColumnWidth(HISTORY_REASON_COLUMN)"
+                    />
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="entry in store.loginHistory" :key="entry.id">
-                  <td>
-                    <span class="ds-avatar ds-avatar--xs um-avatar">{{ avatarChar(entry.username) }}</span>
-                    {{ entry.username }}
+                  <td
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_USER_COLUMN)"
+                    :title="historyUserTitle(entry)"
+                  >
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_USER_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >
+                      <span class="ds-avatar ds-avatar--xs um-avatar">{{ avatarChar(entry.username) }}</span>
+                      {{ entry.username }}
+                    </TableTextCell>
                   </td>
-                  <td class="um-history-time">{{ toLocalTime(entry.created_at) }}</td>
-                  <td class="um-tabular-nums">{{ entry.ip }}</td>
-                  <td class="um-text-secondary">{{ parseDevice(entry.user_agent) }}</td>
-                  <td><span :class="historyStatusTag(entry.success)">{{ historyStatusText(entry.success) }}</span></td>
-                  <td class="um-text-secondary">{{ entry.success ? '' : loginFailReason(entry.reason) }}</td>
+                  <td
+                    class="um-history-time"
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_TIME_COLUMN)"
+                    :title="historyColumnWidths.cellTitle(toLocalTime(entry.created_at), HISTORY_TIME_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_TIME_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ toLocalTime(entry.created_at) }}</TableTextCell>
+                  </td>
+                  <td
+                    class="um-tabular-nums"
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_IP_COLUMN)"
+                    :title="historyColumnWidths.cellTitle(entry.ip, HISTORY_IP_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_IP_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.ip }}</TableTextCell>
+                  </td>
+                  <td
+                    class="um-text-secondary"
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_DEVICE_COLUMN)"
+                    :title="historyColumnWidths.cellTitle(parseDevice(entry.user_agent), HISTORY_DEVICE_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_DEVICE_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ parseDevice(entry.user_agent) }}</TableTextCell>
+                  </td>
+                  <td
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_STATUS_COLUMN)"
+                    :title="historyColumnWidths.cellTitle(historyStatusText(entry.success), HISTORY_STATUS_COLUMN)"
+                  >
+                    <span :class="historyStatusTag(entry.success)">{{ historyStatusText(entry.success) }}</span>
+                  </td>
+                  <td
+                    class="um-text-secondary"
+                    :style="historyColumnWidths.columnWidthStyle(HISTORY_REASON_COLUMN)"
+                    :title="historyColumnWidths.cellTitle(entry.success ? '' : loginFailReason(entry.reason), HISTORY_REASON_COLUMN)"
+                  >
+                    <TableTextCell
+                      :width="historyColumnWidths.columnWidthOf(HISTORY_REASON_COLUMN)"
+                      :horizontal-padding="NATIVE_TABLE_CELL_HORIZONTAL_PADDING"
+                    >{{ entry.success ? '' : loginFailReason(entry.reason) }}</TableTextCell>
+                  </td>
                 </tr>
                 <tr v-if="store.loginHistory.length === 0">
                   <td colspan="6" class="um-empty-cell">暂无登录记录</td>
@@ -1052,6 +1707,11 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: var(--spacer-10);
+  min-width: 0;
+}
+
+.um-user-cell__names {
+  min-width: 0;
 }
 
 .um-user-cell__name {
@@ -1061,6 +1721,15 @@ onUnmounted(() => {
 .um-user-cell__email {
   font-size: var(--body-sm-font-size);
   color: var(--text-tertiary);
+}
+
+/* #1180：用户名 / 邮箱两行在窄列宽下各自省略（title 由 td 的 cellTitle 在截断时给出全文） */
+.um-user-cell__name,
+.um-user-cell__email {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 管理员角色标签（原条件内联对象） */
@@ -1158,9 +1827,19 @@ onUnmounted(() => {
   overflow-x: auto;
 }
 
+/* #1180：原生 .ds-table 默认 width:100%; min-width:720px 会把列拉伸 / 撑破容器，
+   这里按列宽内容收缩（压过 .ds-table）并给表头手柄提供绝对定位锚点。 */
+.um-users-table,
+.um-ip-table,
 .um-history-table {
-  width: 100%;
-  table-layout: auto;
+  width: max-content;
+  min-width: 0;
+}
+
+.um-users-table th,
+.um-ip-table th,
+.um-history-table th {
+  position: relative;
 }
 
 .um-avatar {

@@ -204,3 +204,142 @@ describe('策略进程：日志由策略自行管理，不提供级别 / Flush �
     expect(row.findAll('button')).toHaveLength(0)
   })
 })
+
+describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎）', () => {
+  const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
+  const PAGE_ID = 'logs:level-control'
+  // 估算回落（jsdom）：ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽, kind 基线) + 20, 64, 640)
+  // name(code 110)：表头「进程名」=3×13=39；行 dztraderd=9×8=72 / dzweb=5×8=40 → 110+20=130
+  // type(text 150)：表头「类型」=2×13=26；行「内部」=2×13=26 → 150+20=170
+  // level(text 150)：表头「当前级别」=4×13=52；行 info=4×8=32 → 150+20=170
+  // actions 固定宽 320（不参与自适应 / 拖拽 / 覆盖；真实浏览器最长状态 warning（含圆点）+「设置中...」内容 280.43px）
+  const EXPECTED_WIDTHS = ['130px', '170px', '170px', '320px']
+
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  function pageWidths(): Record<string, number> {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return {}
+    const parsed = JSON.parse(raw) as Record<string, { widths?: Record<string, number> }>
+    return parsed[PAGE_ID]?.widths ?? {}
+  }
+
+  function headerWidths(wrapper: ReturnType<typeof mountPanel>): string[] {
+    return wrapper.findAll('thead th').map(th => (th.element as HTMLElement).style.width)
+  }
+
+  function rowCellWidths(wrapper: ReturnType<typeof mountPanel>, rowIndex = 0): string[] {
+    return wrapper.findAll('tbody tr')[rowIndex]!.findAll('td')
+      .map(td => (td.element as HTMLElement).style.width)
+  }
+
+  it('默认自适应宽度 + 手柄语义与同源宽度（手算 130/170/170/320）', async () => {
+    const w = mountPanel()
+    await flushPromises()
+
+    expect(w.find('table').classes()).toEqual(expect.arrayContaining(['ds-table', 'log-control__table']))
+    expect(headerWidths(w)).toEqual(EXPECTED_WIDTHS)
+    expect(rowCellWidths(w, 0)).toEqual(EXPECTED_WIDTHS)
+    expect(rowCellWidths(w, 1)).toEqual(EXPECTED_WIDTHS)
+
+    const handles: Array<[string, string, number]> = [
+      ['name', '进程名', 130],
+      ['type', '类型', 170],
+      ['level', '当前级别', 170],
+    ]
+    for (const [key, label, width] of handles) {
+      const handle = w.find(`[data-test="log-level-resize-${key}"]`)
+      expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
+      expect(handle.attributes('role')).toBe('separator')
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-valuenow')).toBe(String(width))
+    }
+    // 固定宽操作列：无手柄
+    const actionsTh = w.findAll('thead th')[3]!
+    expect(actionsTh.find('[role="separator"]').exists()).toBe(false)
+    expect(w.find('[data-test="log-level-resize-actions"]').exists()).toBe(false)
+    // 表头文本走 TableTextCell（内层 max-width = 列宽 - 20）
+    expect((w.findAll('thead th')[0]!.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth)
+      .toBe('110px')
+    w.unmount()
+  })
+
+  it('超 640 封顶 + title 全文；未截断格无 title；TableTextCell 内层 max-width = 列宽 - 20', async () => {
+    const longName = 'x'.repeat(90)
+    const w = mountPanel([proc(longName), proc('short')])
+    await flushPromises()
+
+    // 90 ASCII = 720 → +20 = 740 → clamp 640
+    expect(headerWidths(w)[0]).toBe('640px')
+    const rows = w.findAll('tbody tr')
+    const longCell = rows[0]!.findAll('td')[0]!
+    expect((longCell.element as HTMLElement).style.width).toBe('640px')
+    expect(longCell.attributes('title')).toBe(longName)
+    expect((longCell.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('620px')
+
+    // 短值不截断 → 不挂 title
+    const shortCell = rows[1]!.findAll('td')[0]!
+    expect(shortCell.attributes('title')).toBeUndefined()
+    // 类型 / 当前级别是 ds-tag 标签（不包 TableTextCell），短值未截断不挂 title
+    expect(rows[0]!.findAll('td')[1]!.find('.ds-table__cell-text').exists()).toBe(false)
+    expect(rows[0]!.findAll('td')[1]!.attributes('title')).toBeUndefined()
+    expect(rows[0]!.findAll('td')[2]!.attributes('title')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('键盘 ArrowRight / ArrowLeft 覆盖 ±16px、夹 64–1200 并落盘到 level-control 页条；重挂载仍生效', async () => {
+    const w = mountPanel()
+    await flushPromises()
+    const handle = () => w.find('[data-test="log-level-resize-name"]')
+    expect(pageWidths()).toEqual({})
+
+    await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[0]).toBe('146px')
+    expect((w.findAll('tbody tr')[0]!.findAll('td')[0]!.element as HTMLElement).style.width)
+      .toBe('146px')
+    expect(handle().attributes('aria-valuenow')).toBe('146')
+    expect(pageWidths()).toEqual({ name: 146 })
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    expect(stored[PAGE_ID]).toMatchObject({
+      version: 1,
+      order: ['name', 'type', 'level', 'actions'],
+      widths: { name: 146 },
+    })
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(w)[0]).toBe('130px')
+    for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(headerWidths(w)[0]).toBe('64px')
+    for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[0]).toBe('1200px')
+
+    await handle().trigger('keydown', { key: 'ArrowLeft' })
+    expect(pageWidths()).toEqual({ name: 1184 })
+    w.unmount()
+    const w2 = mountPanel()
+    await flushPromises()
+    expect(headerWidths(w2)[0]).toBe('1184px')
+    expect(w2.find('[data-test="log-level-resize-name"]').attributes('aria-valuenow')).toBe('1184')
+    w2.unmount()
+  })
+
+  it('双击手柄清除该列覆盖：回到自适应、页条 widths 清空该 key', async () => {
+    const w = mountPanel()
+    await flushPromises()
+    await w.find('[data-test="log-level-resize-type"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(headerWidths(w)[1]).toBe('186px')
+    expect(pageWidths()).toEqual({ type: 186 })
+
+    await w.find('[data-test="log-level-resize-type"]').trigger('dblclick')
+    expect(headerWidths(w)[1]).toBe('170px')
+    expect(pageWidths()).toEqual({})
+    expect(w.find('[data-test="log-level-resize-type"]').attributes('aria-valuenow')).toBe('170')
+    w.unmount()
+  })
+})

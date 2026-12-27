@@ -296,6 +296,24 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     expect(columnTextTruncated('x'.repeat(8), 100, { measureText: TEN_PER_CHAR })).toBe(true)
   })
 
+  it('默认列宽向上取整：小数测宽在默认宽度下不产生「未截断却挂 title」边界（#1180）', () => {
+    // 真实浏览器 canvas 测宽可能带小数（如 137.27px）：round 成 157 时可用宽 = 137 < 137.27，
+    // 列在默认宽度下并未截断却被 columnTextTruncated 判成截断。向上取整到 158 后可用宽 138 ≥ 137.27。
+    const fractional: ColumnTextMeasure = () => 137.27
+    const columnMeta = column({ key: 't', label: 't', kind: 'time' })
+    const width = adaptiveColumnWidth(columnMeta, ['x'], {
+      measureText: fractional,
+      horizontalPadding: 20,
+    })
+    expect(width).toBe(158)
+    expect(columnTextTruncated('x', width, { measureText: fractional, horizontalPadding: 20 })).toBe(false)
+    // 整数测宽（jsdom 估算回落）行为不变
+    expect(adaptiveColumnWidth(column({ key: 'i', label: 'i', kind: 'time' }), ['abcdefghij'], {
+      measureText: TEN_PER_CHAR,
+      horizontalPadding: 20,
+    })).toBe(100 + 20)
+  })
+
   it('固定宽列：直接返回固定宽（只取整、不夹 64–640、不参与自适应）', () => {
     const fixed = column({ key: 'select', label: '选择', kind: 'code', fixedWidth: 24 })
     expect(adaptiveColumnWidth(fixed, ['x'.repeat(200)], { measureText: TEN_PER_CHAR })).toBe(24)
