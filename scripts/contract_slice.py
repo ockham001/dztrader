@@ -11,6 +11,7 @@
   python3 scripts/contract_slice.py sysmon '§2.9 时钟偏差域（clock）'  # --outline 原样行
   python3 scripts/contract_slice.py sysmon '2.9 时钟偏差域（clock）'   # 同上（§ 可省略）
   python3 scripts/contract_slice.py md-config 数据结构     # 按标题名切（无编号契约）
+  python3 scripts/contract_slice.py dzweb 断线重连后的数据面恢复  # 标题唯一前缀（带动态后缀）
   python3 scripts/contract_slice.py md-config '# 数据结构' # --outline 无编号标题原样行
   python3 scripts/contract_slice.py ticket-closeout §1 §2  # 多节：按顺序拼接单节输出
   python3 scripts/contract_slice.py --list                 # 全部契约的编号标题
@@ -47,6 +48,10 @@
     （`md-config` / `md-status` / `process` / `shm` …），`§N` 无从下手而 AGENTS 又禁止
     对契约用 `sed -n`。参数直接写标题名（`md-config 数据结构`），编号前缀自动剥除
     （`第九节` 也能命中 `### 2.9 第九节`）；未知标题 exit 1 并列出候选标题。
+    匹配优先级（#1261）：归一化后**全等**（含空白折叠全等，大小写敏感）→ 归一化后
+    **唯一前缀**（输入是某标题的前缀且只命中一个标题；无编号标题常带括号注释/动态票号
+    后缀，按自然标题即可命中，如 `dzweb 断线重连后的数据面恢复`）。多个标题同前缀 →
+    exit 1 并列出候选（不猜、不做子串/模糊匹配）。
     **`§` 前缀表示「节号」语义**：`md-config §数据结构` 与 `md-config §7.x` 一样按写错的
     节号报错（exit 2）——不放宽 `§N` 的既有含义，避免把笔误当标题猜。以数字开头的标题
     暂不支持按名切（同样按写错的节号处理）
@@ -121,7 +126,7 @@ class UsageError(Exception):
 
 
 class SliceError(Exception):
-    """未知契约/未知节号/重复编号（exit 1），消息里已含候选提示。"""
+    """未知契约/未知节号/重复编号/标题前缀歧义（exit 1），消息里已含候选提示。"""
 
 
 class ContractDirError(Exception):
@@ -134,6 +139,10 @@ class UnknownSectionError(SliceError):
 
 class DuplicateSectionError(SliceError):
     """同一编号出现多次（含跨层级冲突）；不静默取第一个。"""
+
+
+class AmbiguousHeadingError(SliceError):
+    """标题前缀命中多个标题（歧义）；不猜第一个，列出候选让调用方消歧。"""
 
 
 class _Parser(argparse.ArgumentParser):
@@ -489,7 +498,15 @@ OUTLINE_FROM_STEM = "\x00outline-from-stem"
 
 
 def build_parser() -> _Parser:
-    parser = _Parser(prog="contract_slice.py", usage=USAGE, add_help=True)
+    parser = _Parser(
+        prog="contract_slice.py",
+        usage=USAGE,
+        add_help=True,
+        epilog=(
+            "标题名匹配优先级（依次尝试）：全等 → 空白折叠全等 → 唯一前缀"
+            "（输入是某标题前缀且只命中一个标题）；多个标题同前缀 exit 1 并列出候选。"
+        ),
+    )
     parser.add_argument(
         "stem",
         nargs="?",
@@ -500,7 +517,8 @@ def build_parser() -> _Parser:
         nargs="*",
         help=(
             "节号（§2.9 / 2.9）、--outline 原样行（§2.9 标题 / 2.9 标题 / # 标题）"
-            "或标题名（数据结构）；可给多个，按顺序拼接各节输出；见 --outline"
+            "或标题名（数据结构；匹配优先级见帮助末尾）；可给多个，按顺序拼接各节输出；"
+            "见 --outline"
         ),
     )
     parser.add_argument("--children", action="store_true", help="含子节（默认只切本节）")
@@ -609,15 +627,38 @@ def slice_by_title(text: str, title: str, include_children: bool) -> str:
     匹配规则（依次尝试，命中即止）：
       1. 标题文本全等（大小写敏感——契约标题是专有名词，`BrokerEntry` ≠ `brokerentry`）
       2. 忽略空白与全角/半角空格后全等
+      3. 归一化后的**唯一前缀**（#1261）：输入是某个标题的前缀且只命中一个标题；命中多个
+         标题时报歧义（exit 1 并列出候选），不猜也不做子串/模糊匹配。无编号标题常带括号
+         注释（票号/状态/范围），按自然标题即可命中。
     子节边界按 `#` 层数（无编号信息可用）：`--children` 时收到第一个同级或更高级标题为止，
     默认模式收到第一个任何标题为止。
     """
     rows = _iter_heading_lines(text)
     candidate = _normalize_title(title)
-    hits: list[tuple[int, str, int]] = []
-    for line_no, _line, heading_text, level in rows:
-        if _normalize_title(heading_text) == candidate:
-            hits.append((line_no, heading_text, level))
+    normalized_rows = [
+        (line_no, heading_text, level, _normalize_title(heading_text))
+        for line_no, _line, heading_text, level in rows
+    ]
+    hits: list[tuple[int, str, int]] = [
+        (line_no, heading_text, level)
+        for line_no, heading_text, level, normalized in normalized_rows
+        if normalized == candidate
+    ]
+    if not hits and candidate:
+        prefix_matches = [row for row in normalized_rows if row[3].startswith(candidate)]
+        if len(prefix_matches) > 1:
+            lines = ", ".join(str(row[0] + 1) for row in prefix_matches)
+            if len({row[3] for row in prefix_matches}) == 1:
+                raise DuplicateSectionError(
+                    f"duplicate heading '{title_of_heading(prefix_matches[0][1])}' "
+                    f"at lines {lines}; address it by number or rename"
+                )
+            titles = " | ".join(title_of_heading(row[1]) for row in prefix_matches)
+            raise AmbiguousHeadingError(
+                f"ambiguous heading prefix '{title}' at lines {lines}: {titles}; "
+                "address one by full title or number"
+            )
+        hits = [(row[0], row[1], row[2]) for row in prefix_matches]
     if not hits:
         return ""
     if len(hits) > 1:
@@ -907,6 +948,32 @@ def selftest() -> tuple[int, str, str]:
             "",
         ]
     )
+    prefixed = "\n".join(
+        [
+            "# 动态标题",
+            "",
+            "## 断线重连后的数据面恢复（ADR 0096，实现票 #1234–#1236）",
+            "",
+            "reconnect body",
+            "",
+            "## A. 前端（`apps/webui/frontend`）",
+            "",
+            "frontend body",
+            "",
+            "## A. 后端（`apps/webui`）",
+            "",
+            "backend body",
+            "",
+            "## 前端",
+            "",
+            "exact body",
+            "",
+            "## 前端（旧）",
+            "",
+            "old body",
+            "",
+        ]
+    )
     with tempfile.TemporaryDirectory(prefix="dz_contract_slice_") as tmp:
         docs_dir = Path(tmp) / "docs"
         contract_dir = docs_dir / "frame_contracts"
@@ -915,6 +982,7 @@ def selftest() -> tuple[int, str, str]:
         (contract_dir / "dup.md").write_text(duplicate, encoding="utf-8")
         (contract_dir / "fenced.md").write_text(fenced, encoding="utf-8")
         (contract_dir / "nested.md").write_text(nested, encoding="utf-8")
+        (contract_dir / "prefixed.md").write_text(prefixed, encoding="utf-8")
 
         # docs 夹具（#316 AC3）：临时目录里造 docs/agents 与 docs/components，
         # 不碰真实 docs/；`--docs-dir` 覆盖让 stem/path 寻址走这套夹具。
@@ -1106,6 +1174,32 @@ def selftest() -> tuple[int, str, str]:
         check("numeric-looking bad section still exits 2 (not treated as a title)",
               rc == 2 and "invalid section number" in err, f"rc={rc} err={err!r}")
 
+        # ---- #1261: 唯一前缀匹配（动态票号/括号后缀标题） ----
+        rc, out, err = run(["prefixed", "断线重连后的数据面恢复"], contract_dir, docs_dir)
+        check("unique title prefix matches suffixed heading",
+              rc == 0 and out.startswith("## 断线重连后的数据面恢复（")
+              and "reconnect body" in out, f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["prefixed", "A. 前端"], contract_dir, docs_dir)
+        check("title prefix matches heading with parentheses suffix",
+              rc == 0 and "frontend body" in out, f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["prefixed", "A."], contract_dir, docs_dir)
+        check("ambiguous title prefix exits 1 and lists candidates",
+              rc == 1 and out == "" and "ambiguous heading prefix" in err
+              and "A. 前端" in err and "A. 后端" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["prefixed", "前端"], contract_dir, docs_dir)
+        check("exact title match wins over prefix candidates",
+              rc == 0 and out.splitlines()[0] == "## 前端" and "exact body" in out
+              and "old body" not in out, f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["prefixed", "数据面恢复"], contract_dir, docs_dir)
+        check("substring is not a title prefix match",
+              rc == 1 and out == "" and "unknown heading" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
         rc, _out, err = run(["--outline", "sample", "§1"], contract_dir, docs_dir)
         check("--outline takes no positional arguments or --children", rc == 2
               and "positional" in err, f"rc={rc} err={err!r}")
@@ -1282,7 +1376,8 @@ def selftest() -> tuple[int, str, str]:
     return 0, (
         f"selftest OK: {total} cases "
         "(hit / children / unknown / duplicate / fence / list / outline / "
-        "outline-value-optional / title-slicing / outline-row / multi-section / root-doc)"
+        "outline-value-optional / title-slicing / title-prefix / outline-row / "
+        "multi-section / root-doc)"
     ), ""
 
 
