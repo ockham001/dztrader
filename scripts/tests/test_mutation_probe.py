@@ -1303,6 +1303,10 @@ class ChangedFromNewFile(unittest.TestCase):
         "}\n"
     )
 
+    def setUp(self):
+        # 干净 checkout 无 `.cache/`；显式建目录，不依赖兄弟用例残留（#1245 审查）。
+        (REPO_ROOT / ".cache").mkdir(exist_ok=True)
+
     def _git(self, repo: Path, *args: str) -> str:
         result = subprocess.run(
             ["git", "-C", str(repo), *args],
