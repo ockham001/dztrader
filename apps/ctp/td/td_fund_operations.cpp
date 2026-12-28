@@ -251,7 +251,7 @@ std::string FundOperations::request_transfer(const platform::DzTransferReq& req)
         // 同步返回码（-1 网络 / -2 未登录 / -3 流控）不是柜台裁决：不登记在途表。
         SPDLOG_WARN("td transfer send failed | account={} trade_code={} request_id={} ret={}",
                     account_id_, req.trade_code, req.request_id, ret);
-        return std::format("发送出入金请求失败（ret={}）", ret);
+        return std::format("发送出入金请求失败（返回码 {}）", ret);
     }
     transfer_pending_[ctp_request_id] = PendingTransfer{
         .platform_request_id = req.request_id,
@@ -317,7 +317,7 @@ std::string FundOperations::request_bank_balance(const platform::DzBankBalanceRe
         // 同步返回码（-1 网络 / -2 未登录 / -3 流控）不是柜台裁决：不登记在途、不定时。
         SPDLOG_WARN("td bank balance send failed | account={} request_id={} ret={}", account_id_,
                     req.request_id, ret);
-        return std::format("发送银行余额查询请求失败（ret={}）", ret);
+        return std::format("发送银行余额查询请求失败（返回码 {}）", ret);
     }
     bank_balance_pending_[ctp_request_id] = PendingBankBalance{
         .platform_request_id = req.request_id,
@@ -1092,7 +1092,7 @@ std::string FundOperations::request_password_update(const platform::DzPasswordUp
         SPDLOG_ERROR(
             "td password update send failed | account={} password_type={} request_id={} ret={}",
             account_id_, req.password_type, req.request_id, ret);
-        return std::format("发送改密请求失败（ret={}）", ret);
+        return std::format("发送改密请求失败（返回码 {}）", ret);
     }
     // 异步响应回来前登记完成（网关主线程同步调用 CTP，回调经 SPI 线程入队后由主循环分发）。
     password_pending_[ctp_request_id] = PendingPasswordUpdate{

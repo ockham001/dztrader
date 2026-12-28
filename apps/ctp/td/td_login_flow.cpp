@@ -879,7 +879,7 @@ void LoginFlow::req_login() {
         SPDLOG_ERROR("td req login failed | account={} ret={}", account_id_, ret);
         state_machine_.on_req_login();
         notify_login_failed(TdFailureCode::LoginSendFailed,
-                            std::format("发送登录请求失败（ret={}）", ret));
+                            std::format("发送登录请求失败（返回码 {}）", ret));
         return;
     }
     state_machine_.on_req_login();
@@ -956,7 +956,7 @@ void LoginFlow::send_settlement_confirm_request() {
         // 「柜台拒绝」并列为同一码 (用户看到的是同一件事: 这次确认被拒了)。
         // 看门狗由统一失败出口取消。
         notify_settlement_confirm_failed(TdFailureCode::SettlementRejected,
-                                         std::format("发送结算单确认请求失败（ret={}）", ret));
+                                         std::format("发送结算单确认请求失败（返回码 {}）", ret));
         return;
     }
     // #790 AC: 发送成功必须有日志 —— 出问题时据此区分「没发出」与「柜台没回」。
@@ -1043,7 +1043,7 @@ void LoginFlow::req_qry_instrument() {
         // instruments_rejected 的第一种来源 = 查询发送被拒 (契约 td-status §2.5)。
         SPDLOG_ERROR("td req qry instrument failed | account={} ret={}", account_id_, ret);
         notify_instruments_load_failed(TdFailureCode::InstrumentsRejected,
-                                       std::format("发送合约查询请求失败（ret={}）", ret));
+                                       std::format("发送合约查询请求失败（返回码 {}）", ret));
         return;
     }
     // I2: 排定 5 分钟超时, 防止 CTP 长期不回 is_last 导致卡死 (设计 §2.4.1)

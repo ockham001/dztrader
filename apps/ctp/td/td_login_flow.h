@@ -341,7 +341,7 @@ private:
     ///   `instruments_rejected` 覆盖三种来源 (查询发送被拒 / `OnRspError` 错误响应 /
     ///   `is_last` 带错误) —— 三者对用户是同一件事: 柜台侧拒绝了这次加载。
     /// @param reason 失败场景 (中文; 如「柜台拒绝，错误码 3：...」/「查询 5 分钟未收到最后一批
-    ///   响应」/「发送合约查询请求失败（ret=-2）」)。状态机拒绝转移 (此刻不在
+    ///   响应」/「发送合约查询请求失败（返回码 -2）」)。状态机拒绝转移 (此刻不在
     ///   LoadingInstruments) 时不推送, 见 push_notification 的 `!notif` 说明。
     /// @param error_id CTP ErrorID (仅柜台错误响应有意义, 其余传 0)
     void notify_instruments_load_failed(TdFailureCode code,

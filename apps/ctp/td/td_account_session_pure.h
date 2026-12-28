@@ -462,7 +462,7 @@ inline constexpr int kSettlementConfirmMaxAttempts = 2;
 /// 看门狗超时不再进失败态 (先重发一次, 两次皆无响应则继续登录并置 `settlement_unconfirmed`
 /// 标记), 因此不再有 `settlement_timeout` 文案分支。
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:结算单确认失败」/
-///   「发送结算单确认请求失败（ret=-1）」)
+///   「发送结算单确认请求失败（返回码 -1）」)
 /// @param lockout true = `last_error.error_id` 命中柜台锁号三码 (#808)。后段失败本不该带锁号,
 ///   但进程级标记按**五个失败态**的 `last_error.error_id` 观察 (#791 `TdLoginLockout`),
 ///   所以三个后段出口也收该参数: 两处判据同源, 才不会出现「标记已停自动恢复、文案却承诺

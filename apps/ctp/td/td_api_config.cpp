@@ -34,8 +34,8 @@ const char* config_op_label(TdConfigOp op) {
             return "移除账户";
         case TdConfigOp::SetExt:
             // SetExt 承载的是**全局层交易规则**（`ext.rules`），文案不能只说连接参数——
-            // 失败通知会让用户去改前置地址。
-            return "修改进程级配置";
+            // 失败通知会让用户去改连接地址。
+            return "修改全局配置";
         case TdConfigOp::SetQryIntervals:
             return "修改查询间隔";
         case TdConfigOp::SetProductRules:
@@ -285,18 +285,18 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
             SPDLOG_WARN("td config change rejected | reason=\"validate_error\" msg=\"{}\"",
                         outcome.detail);
             // 正文点名**校验范围**（用户据此去查哪些字段），具体哪条规则不过留在日志行。
-            notify_ui_.error("交易配置校验未通过，请检查账户与连接参数后重试");
+            notify_ui_.error("交易配置有误，请检查账户与连接参数后重试");
             report_config();
             return;
         case ConfigCommitResult::StateRejected:
-            // 正文沿用既有文案（用户据此知道先登出）：detail 是 account_id，不是日志形态。
-            notify_ui_.error(std::format("账户 {} 正在连接, 请先登出再修改配置", outcome.detail));
+            // 正文点名账户并提示先登出：detail 是 account_id，不是日志形态。
+            notify_ui_.error(std::format("账户 {} 尚未登出，请先登出再修改配置", outcome.detail));
             report_config();
             return;
         case ConfigCommitResult::SaveRejected:
             SPDLOG_ERROR("failed to persist td config, config unchanged | path={} error=\"{}\"",
                          config_path_.string(), outcome.detail);
-            notify_ui_.error("交易配置保存失败，已回滚为原有配置");
+            notify_ui_.error("交易配置保存失败，已保留原有配置");
             report_config();
             return;
         case ConfigCommitResult::Applied:

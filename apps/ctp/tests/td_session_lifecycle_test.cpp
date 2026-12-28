@@ -1238,7 +1238,7 @@ TEST_F(TdSessionLifecycleTest, IndependentVirtualClocksAndReturnCodes) {
     const auto& main_error = session_->state_machine().status().last_error;
     ASSERT_TRUE(main_error.has_value());
     EXPECT_EQ(main_error->code, "instruments_rejected");
-    EXPECT_EQ(main_error->message, "发送合约查询请求失败（ret=-1）");
+    EXPECT_EQ(main_error->message, "发送合约查询请求失败（返回码 -1）");
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     EXPECT_EQ(backend().user_login_requests[0].clock_ms, 5000)
         << "acc1's request timestamps must use acc1's virtual clock";

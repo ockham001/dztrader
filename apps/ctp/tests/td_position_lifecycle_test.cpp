@@ -2797,7 +2797,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQuerySendRejectionStopsAtFailedStageAn
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected instrument query must be visible";
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_NE(notifications_.front().message.find("发送合约查询请求失败（ret=-2）"),
+    EXPECT_NE(notifications_.front().message.find("发送合约查询请求失败（返回码 -2）"),
               std::string::npos)
         << notifications_.front().message;
     // ret = -3 (流控) 不算失败: 排 1.5s 重试, 不通知. 见下一例.
@@ -3317,7 +3317,7 @@ TEST_F(TdPositionLifecycleTest, LoginSendRejectedStopsAtLoginFailedAndNotifies) 
     ASSERT_TRUE(last_error.has_value()) << "the reason must reach the frontend via last_error";
     EXPECT_EQ(last_error->code, "login_send_failed");
     EXPECT_EQ(last_error->error_id, 0) << "a send ret code is not a CTP error id";
-    EXPECT_NE(last_error->message.find("ret=-3"), std::string::npos) << last_error->message;
+    EXPECT_NE(last_error->message.find("返回码 -3"), std::string::npos) << last_error->message;
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected send must reach the user";
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(timer_queue_.empty())

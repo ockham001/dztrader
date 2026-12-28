@@ -44,8 +44,8 @@ constexpr int kSqliteNotADb = 26;   ///< SQLITE_NOTADB（文件头非法，不�
 
 /// 通知正文（ADR 0060 决策 2/4：同一事件只有一个级别、一条可折叠的通知文案）。
 ///
-/// 两个库的文案必须**不同**：交易库持久化失败是「交易数据暂未落盘」，行情库是「合约字典
-/// 暂未落库」；分库后运维要能一眼判断该修哪个库（ADR 0073 决策 7 的同一口径——不复用一个
+/// 两个库的文案必须**不同**：交易库保存失败是「交易数据保存失败」，行情库是「合约字典
+/// 保存失败」；分库后运维要能一眼判断该修哪个库（ADR 0073 决策 7 的同一口径——不复用一个
 /// 枚举/文案承载两个库的语义）。正文是纯 prose（review-checklist §2.6）：路径与底层错误只
 /// 进日志，不进消息中心；指纹稳定由固定 prose 保证（不含会变的路径/错误串）。
 struct PersistRoleText {
@@ -57,19 +57,19 @@ struct PersistRoleText {
 
 constexpr PersistRoleText kTradeText{
     .db_name = "trade",
-    .failure = "交易库持久化失败，数据暂未落盘；正在自动重试",
-    .recovered = "交易库持久化已恢复，数据正常落盘",
-    .backlog = "交易库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
+    .failure = "交易数据保存失败，数据暂未入库；正在自动重试",
+    .recovered = "交易数据保存已恢复，数据正常入库",
+    .backlog = "交易数据保存积压，写入速度跟不上；正在继续排队，未丢数据",
 };
 
 /// 交易写入者独有的「坏库已重建」文案（行情写入者从不改名重建，没有对应文案）。
-constexpr const char* kTradeRebuiltText = "交易库损坏已重建，旧库已备份保留；数据正常落盘";
+constexpr const char* kTradeRebuiltText = "交易数据文件损坏已重建，旧文件已备份保留；数据正常入库";
 
 constexpr PersistRoleText kMarketText{
     .db_name = "market",
-    .failure = "行情库持久化失败，合约字典暂未落库；正在自动重试",
-    .recovered = "行情库持久化已恢复，合约字典正常落盘",
-    .backlog = "行情库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
+    .failure = "合约字典保存失败，暂未入库；正在自动重试",
+    .recovered = "合约字典保存已恢复，数据正常入库",
+    .backlog = "合约字典保存积压，写入速度跟不上；正在继续排队，未丢数据",
 };
 
 constexpr const PersistRoleText& role_text(PersistRole role) noexcept {
