@@ -2223,17 +2223,28 @@ onUnmounted(() => {
               role="alert"
               data-test="strategy-error"
             >
-              {{ strategiesStore.error }}
+              <span>{{ strategiesStore.error }}</span>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm"
+                data-test="strategy-retry-btn"
+                @click="strategiesStore.load()"
+              >
+                重试
+              </button>
             </div>
             <div
-              v-else-if="strategiesStore.loading && !strategiesStore.loaded"
+              v-if="strategiesStore.loading && !strategiesStore.loaded"
               class="dashboard-panel__row"
               role="status"
               data-test="strategy-loading"
             >
               正在加载策略…
             </div>
-            <template v-else>
+            <!-- #1234：错误块不得压掉可渲染列表（镜像优先）；空态只在无错误且无可见策略时出现 -->
+            <template
+              v-if="visibleStrategies.length > 0 || (!strategiesStore.error && !(strategiesStore.loading && !strategiesStore.loaded))"
+            >
               <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 提供；非管理员激活给可见无权限提示 -->
               <div
                 v-for="(strat, idx) in visibleStrategies"
@@ -2263,7 +2274,7 @@ onUnmounted(() => {
                 >{{ strategyDisplay(strat).text }}</span>
               </div>
               <div
-                v-if="visibleStrategies.length === 0"
+                v-if="visibleStrategies.length === 0 && !strategiesStore.error"
                 class="dashboard-panel__row"
                 data-test="strategy-empty"
               >

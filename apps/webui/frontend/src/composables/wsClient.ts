@@ -4,6 +4,7 @@ import { expireSession, readAccessToken, refreshAccessToken } from '@/api/authRe
 import type { RefreshOutcome } from '@/api/authRefresh'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useAuthStore } from '@/stores/auth'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import type { WsDataByType, WsServerMessageType, WsServerMessage } from '@/types/ws'
 
 export type WsConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'failed'
@@ -335,8 +336,8 @@ export function connect(): void {
     // 已承接配置镜像恢复与"清 pending"副作用，故不再需要：
     //   - refreshConfigs()（逐 source GET config 补拉 md_rtn_config）→ 冗余
     //   - marketSourcesApi.refresh()（触发后端 QUERY_ALL）→ 冗余
-    // 仅保留行情源列表 REST 拉取（快照 vs REST 职责分工 §5.1：列表以 DB 为真相源，
-    // snapshot 不重建列表）
+    // 行情源列表 REST 拉取保留（快照 vs REST 职责分工 §5.1：列表以 DB 为真相源，
+    // snapshot 不重建列表）；其余已初始化的 REST 基线由下方统一恢复入口重拉（ADR 0096）。
     const store = useMarketSourcesStore()
     store.loadSources().catch((err: unknown) => {
       console.warn('reconnect loadSources failed', err)
@@ -347,6 +348,10 @@ export function connect(): void {
     useAuthStore().refreshCurrentUser().catch((err: unknown) => {
       console.warn('refresh current user failed', err)
     })
+    // 数据面恢复统一入口（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条 / §6）：
+    // 重连成功 = 连接恢复 + 数据面恢复完成。已初始化的 REST 基线 store 在此统一重拉并清旧错，
+    // 未初始化（页面未打开）的数据源不请求；同一轮恢复重复触发由入口单飞合并。
+    void runDataRecovery()
   }
 
   socket.onmessage = (event: MessageEvent) => {

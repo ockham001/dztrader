@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { isStrategyConfig } from '@/composables/processNaming'
 import {
   strategyLoadErrorText,
@@ -24,6 +25,9 @@ import type {
 // - 列表数据源：REST GET /api/strategies（首次 / 刷新快照）+ process_config / process_status
 //   实时镜像（由 processStore 消费并持有）。本 store 不新建真相源：把 REST 快照与 processStore
 //   镜像合并成 `strategies`（按 name 升序），WS 状态/配置变化自动反映到列表。
+//   镜像即用、REST 作兜底（ADR 0096 决策 2 / 契约 webui-ws §5 第 26 条）：process_config 全量
+//   镜像到达即视为就绪（loaded）并清除旧 REST 错误；镜像就绪后一次 REST 失败不得遮住镜像数据；
+//   重连时由统一恢复入口补拉一次 REST 作刷新与无 WS 兜底。
 // - 策略条目唯一判据是 process_config 的 `category === 'strategy'`（不按名称前缀）。
 // - 注册 pending：POST /api/strategies 返回 202 {request_id} 仅记等待态；
 //   只有匹配当前 pending request_id 的 WS strategy_register_result 才清除等待态
@@ -207,8 +211,21 @@ export const useStrategiesStore = defineStore('strategies', () => {
   // ===== REST 列表快照 =====
   const items = ref<StrategyItem[]>([])
   const loading = ref(false)
-  const loaded = ref(false)
-  const error = ref<string | null>(null)
+  /** REST 基线最近一次加载成功 */
+  const restLoaded = ref(false)
+  /** REST 基线最近一次失败文案（镜像已就绪时由 error 计算属性屏蔽，不代表列表不可用） */
+  const restError = ref<string | null>(null)
+  /** 页面是否请求过列表（init 判定：曾加载过） */
+  const loadRequested = ref(false)
+
+  /** process_config 全量镜像已到达（策略列表的镜像真相源就绪） */
+  const mirrorReady = computed<boolean>(() => processStore.configsInitialized)
+  /** 策略列表就绪：REST 已加载 或 WS 镜像已到达（ADR 0096 决策 2） */
+  const loaded = computed<boolean>(() => restLoaded.value || mirrorReady.value)
+  /** 列表错误：镜像就绪后清除与之矛盾的旧 REST 错误，一次 REST 失败也不遮住镜像数据 */
+  const error = computed<string | null>(() => (mirrorReady.value ? null : restError.value))
+  /** 数据源是否已初始化（页面加载过或镜像已到达）：重连恢复入口据此决定是否重拉 */
+  const initialized = computed<boolean>(() => loadRequested.value || mirrorReady.value)
 
   /**
    * 合并后的策略列表（全部已注册策略，含 enabled=false，按 name 升序）。
@@ -241,17 +258,26 @@ export const useStrategiesStore = defineStore('strategies', () => {
   })
 
   async function load(): Promise<void> {
+    loadRequested.value = true
     loading.value = true
-    error.value = null
+    restError.value = null
     try {
       items.value = await strategiesApi.list()
-      loaded.value = true
+      restLoaded.value = true
     } catch (e: unknown) {
-      error.value = strategyLoadErrorText(e)
+      // 镜像已就绪时列表以镜像为准：REST 刷新失败不设置错误，不得遮住已恢复的镜像数据
+      if (!mirrorReady.value) restError.value = strategyLoadErrorText(e)
     } finally {
       loading.value = false
     }
   }
+
+  // 重连数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：已初始化时重拉列表 REST 一次
+  registerDataRecoverySource({
+    id: 'strategies',
+    isInitialized: () => initialized.value,
+    refresh: () => load(),
+  })
 
   // ===== 注册（POST /api/strategies + WS strategy_register_result）=====
   const registerSubmitting = ref(false)
@@ -778,6 +804,7 @@ export const useStrategiesStore = defineStore('strategies', () => {
     loading,
     loaded,
     error,
+    initialized,
     strategies,
     load,
     registerSubmitting,

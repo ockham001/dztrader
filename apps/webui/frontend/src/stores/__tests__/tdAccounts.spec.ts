@@ -26,6 +26,7 @@ import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { TD_ACCOUNT_ERROR_TEXT } from '@/composables/tdAccountErrors'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import { nonStrategyConfig } from '@/test-utils/processConfig'
 import type {
   TdAccountsDegradedResponse,
@@ -557,6 +558,32 @@ describe('useTdAccountsStore · 注册表（契约 rest §2.9.9）', () => {
 
     await store.handleDataChanged('td')
     expect(tdApi.listAccounts).toHaveBeenCalledTimes(1)
+  })
+
+  it('重连恢复入口：未初始化不请求；已初始化重拉注册表一次并清除旧错误', async () => {
+    // 未初始化（从未拉过注册表）→ 恢复入口不产生请求
+    const store = useTdAccountsStore()
+    await runDataRecovery()
+    expect(tdApi.listAccounts).not.toHaveBeenCalled()
+
+    // 首次加载失败：记录错误并进入已初始化（页面曾加载）
+    vi.mocked(tdApi.listAccounts).mockRejectedValueOnce(new Error('boom'))
+    await store.init()
+    expect(store.error).toBe('boom')
+    expect(store.initialized).toBe(true)
+
+    // 重连恢复：同一轮重复触发单飞，重拉注册表并清除旧错误
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    const first = runDataRecovery()
+    const second = runDataRecovery()
+    await Promise.all([first, second])
+
+    expect(tdApi.listAccounts).toHaveBeenCalledTimes(2)
+    expect(store.error).toBeNull()
+    expect(store.registry.map(e => e.account_id)).toEqual(['account_001'])
   })
 })
 

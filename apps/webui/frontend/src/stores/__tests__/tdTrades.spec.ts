@@ -351,6 +351,17 @@ describe('useTdTradesStore · 重置触发（日切 / data_changed / 重连 / se
     expect(store.rows.map(r => r.trade_id)).toEqual(['t7', 't6', 't5'])
   })
 
+  it('td_recent 空事件（无补发）也重拉 REST 基线并回到基线数据（#1234）', async () => {
+    const store = await initialized()
+    // 断线重连后建连补发环可能为空：空 events 不是「无信号」，基线仍须重拉
+    store.applyRecent({ events: [] })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(tdApi.getTrades).toHaveBeenCalledTimes(2)
+    expect(store.rows.map(r => r.trade_id)).toEqual(['t1'])
+    expect(store.error).toBeNull()
+  })
+
   it('未初始化时 td_recent / data_changed 不发起请求（页面未打开不产生基线流量）', async () => {
     const store = useTdTradesStore()
     store.applyRecent({ events: [{ type: 'td_trade_report', data: trade() }] })

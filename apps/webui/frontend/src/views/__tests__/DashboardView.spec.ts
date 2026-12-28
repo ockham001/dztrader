@@ -10,6 +10,7 @@ import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useNotifyStore } from '@/stores/notify'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
+import { useStrategiesStore } from '@/stores/strategies'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { useSystemAlertsStore } from '@/stores/systemAlerts'
@@ -29,6 +30,7 @@ import {
   COLUMN_WIDTH_STEP,
 } from '@/composables/columnWidthEngine'
 import { installViewport } from '@/test-utils/viewportStub'
+import { strategyConfig } from '@/test-utils/processConfig'
 import DashboardView from '../DashboardView.vue'
 import type {
   StrategyItem, TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse,
@@ -3801,7 +3803,7 @@ describe('DashboardView', () => {
     w2.unmount()
   })
 
-  it('策略面板加载中 / 加载失败态有可读文案', async () => {
+  it('策略面板加载中 / 加载失败态有可读文案；失败态带重试按钮可重拉', async () => {
     vi.mocked(strategiesApi.list).mockImplementation(() => new Promise<StrategyItem[]>(() => {}))
     const w = await mountDashboard()
     const loading = w.get('[data-test="strategy-loading"]')
@@ -3815,7 +3817,36 @@ describe('DashboardView', () => {
     expect(err.attributes('role')).toBe('alert')
     expect(err.text()).toContain('加载策略列表失败，请重试')
     expect(w2.find('[data-test="strategy-row"]').exists()).toBe(false)
+    // #1234：错误块带「重试」按钮（沿用既有 ds-btn 样式），点击调用 store.load() 重拉
+    const retry = w2.get('[data-test="strategy-retry-btn"]')
+    expect(retry.text()).toBe('重试')
+    expect(retry.classes()).toEqual(expect.arrayContaining(['ds-btn', 'ds-btn--secondary', 'ds-btn--sm']))
+    const callsBeforeRetry = vi.mocked(strategiesApi.list).mock.calls.length
+    vi.mocked(strategiesApi.list).mockResolvedValue([strategyItem('stg_retry', { enabled: true })])
+    await retry.trigger('click')
+    await flushPromises()
+    expect(vi.mocked(strategiesApi.list).mock.calls.length).toBe(callsBeforeRetry + 1)
+    expect(w2.find('[data-test="strategy-error"]').exists()).toBe(false)
+    expect(w2.find('[data-strategy-name="stg_retry"]').exists()).toBe(true)
     w2.unmount()
+  })
+
+  it('WS 快照带策略、列表 REST 失败：镜像策略行照常渲染且不显示列表错误（#1234）', async () => {
+    useProcessStore().applyProcessConfig({
+      stg_mirror: strategyConfig({ exe: '/data/stg_mirror', enabled: true }),
+    })
+    vi.mocked(strategiesApi.list).mockRejectedValue(new Error('boom'))
+    const w = await mountDashboard()
+    // 镜像已标记就绪时 onMounted 可能跳过 load；显式再调一次以真实覆盖 REST 失败路径
+    await useStrategiesStore().load()
+    await flushPromises()
+
+    const row = w.find('[data-strategy-name="stg_mirror"]')
+    expect(row.exists()).toBe(true)
+    expect(row.find('[data-test="strategy-row-title"]').text()).toBe('stg_mirror')
+    expect(w.find('[data-test="strategy-error"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-empty"]').exists()).toBe(false)
+    w.unmount()
   })
 
   it('available:false 时展示统一降级提示，不显示 0 冒充数据', async () => {
