@@ -388,12 +388,13 @@ const { columnSettingsOpen: positionColumnSettingsOpen, restoreColumnDefaults: r
   useTdColumnSettings(positionColumnState)
 
 /**
- * 空态行的 colspan：4 个固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓）+ 当前可见
- * 可调列（账户 + 多空持仓列）+ 管理员「操作」列；全隐藏时保底 1（colspan=0 非法）。
+ * 空态行的 colspan：固定核心列（`POSITION_CORE_COLUMNS`，合约代码 / 持仓差值 / 账户净仓 /
+ * 策略净仓）+ 当前可见可调列（账户 + 多空持仓列）+ 管理员「操作」列；全隐藏时保底 1
+ * （colspan=0 非法）。核心列数只从列定义取，不写死第二份数字。
  */
 const positionColumnCount = computed(() => Math.max(
   1,
-  4 + visiblePositionColumns.value.length + (isAdmin.value ? 1 : 0),
+  POSITION_CORE_COLUMNS.length + visiblePositionColumns.value.length + (isAdmin.value ? 1 : 0),
 ))
 
 /**

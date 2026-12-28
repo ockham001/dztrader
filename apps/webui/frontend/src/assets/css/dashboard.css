@@ -227,6 +227,18 @@
   white-space: nowrap;
 }
 
+/* #1231：持仓表水平内边距与共享列宽引擎 / TableTextCell 同源（--spacer-10 = 12px ×2 = 24px，
+   与 COLUMN_CELL_HORIZONTAL_PADDING 一致）。table-layout: auto 下，内容驱动 / 窄覆盖列的
+   min-content = 内容(min(文本宽, width − 内边距)) + 真实内边距；内边距大于引擎内边距时
+   列会被渲染成声明宽 + 超出量，双冻结列的 left 偏移（取引擎宽）就会与首列渲染宽错位重叠。
+   持仓表是首个双冻结列，先在本表对齐；不用 !important，靠 `.dashboard-panel--position`
+   叠加类把特异性抬到 (0,3,2) 压过表头 / 紧凑行两条基础 padding 规则。 */
+.dashboard-panel.dashboard-panel--position .ds-table thead th,
+.dashboard-panel.dashboard-panel--position .ds-table tbody td {
+  padding-left: var(--spacer-10);
+  padding-right: var(--spacer-10);
+}
+
 /* ===== 单元格对齐（仅面板内） ===== */
 .dashboard-panel .ds-table .cell-text { text-align: left; }
 .dashboard-panel .ds-table .cell-num {
@@ -236,7 +248,8 @@
 }
 
 /* ===== 冻结列（仅面板内） ===== */
-/* left: 0 原先是模板内联，sticky 定位靠它贴左；唯一位于最左侧，故固定 0。 */
+/* #1231：left 不再写死 0，由下方动态偏移契约（--frozen-column-offset，回退 0）给出；
+   首列偏移 0px，第二冻结列 = 首列当前引擎宽。 */
 /* 不在此设 background：冻结列背景由上方「面板内表格背景/边框覆盖」段的
    .dashboard-panel .ds-table th.frozen / td.frozen 给 var(--bg-card)。
    原始代码里这里是无前缀的 .ds-table th.frozen（特异性更低）写 bg-base-default，
@@ -246,9 +259,10 @@
    #1231：持仓表两列冻结 + 动态偏移契约——
    - `left` 不写死像素，由内联 `--frozen-column-offset` 给出（首列 0px / 回退 0；第 2 列 =
      首列渲染宽，随列宽引擎自适应 / 拖拽 / 键盘覆盖同步更新）；
-   - `box-sizing: border-box`：content-box 下声明宽度会被 padding 撑大（真实浏览器探针实测
-     120/140 渲染为 148/168，且 TableTextCell maxWidth=width-24 被撑大），border-box 下渲染
-     宽度精确等于声明宽度，第二列 left 才能与首列无缝衔接；
+   - `box-sizing: border-box`：content-box 会把水平 padding 加到声明宽度之外（声明宽不代表
+     渲染宽，冻结列 sticky left 与渲染宽必然错位）；border-box 下声明宽度即渲染宽度，配合本表
+     上方 #1231 的 24px 水平内边距与 TableTextCell `maxWidth = width − 24` 同源，第二列 left
+     才能与首列无缝衔接；
    - 层叠契约：thead 行 z-index 3 > 冻结 td z-index 2 > 普通 td；冻结表头格在表头上下文内
      z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）。 */
 .dashboard-panel .ds-table th.frozen,

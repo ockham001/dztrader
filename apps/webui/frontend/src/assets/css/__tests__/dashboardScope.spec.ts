@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss, { type Root, type Rule } from 'postcss'
 import { createMediaBlock, createStyleRuleBody } from '../../../components/trading/__tests__/styleRuleBody'
+import { COLUMN_CELL_HORIZONTAL_PADDING } from '../../../composables/columnWidthEngine'
 
 // dashboard.css 作用域护栏（#347）：
 // 本文件经 main.ts **全局**导入，且加载顺序在 components.css 之后（同特异性后者胜）。
@@ -25,6 +26,7 @@ const SOURCE = readFileSync(DASHBOARD_CSS, 'utf8')
 /** 共享列宽手柄 / 单元格省略号容器自 #1175 起定义在组件库样式（`.ds-*` 只允许在此定义） */
 const COMPONENTS_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'components.css')
 const COMPONENTS_SOURCE = readFileSync(COMPONENTS_CSS, 'utf8')
+const DESIGN_TOKENS_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'design-tokens.css')
 
 /** 仪表盘作用域前缀：本文件里 `dashboard-panel` / `dashboard-panel__msg-meta` 等 */
 const DASHBOARD_SCOPE = /\.dashboard-[a-z0-9-]+/
@@ -502,6 +504,22 @@ describe('#1231 持仓表双列冻结与表头层叠（CSS 规则文本）', () 
   it('首列强调字重规则仍在：.dashboard-panel__cell-strong 用 --font-weight-medium', () => {
     expect(declarationsBySelector('.dashboard-panel__cell-strong').get('font-weight'))
       .toBe('var(--font-weight-medium)')
+  })
+
+  it('持仓表水平内边距与共享引擎口径对齐：--spacer-10 ×2 = 24px，保证列渲染宽 = 声明宽、冻结 left 不重叠', () => {
+    for (const selector of [
+      '.dashboard-panel.dashboard-panel--position .ds-table thead th',
+      '.dashboard-panel.dashboard-panel--position .ds-table tbody td',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('padding-left')).toBe('var(--spacer-10)')
+      expect(decls.get('padding-right')).toBe('var(--spacer-10)')
+    }
+    // 与 TableTextCell 的 maxWidth = width − 24 同源：--spacer-10 必须确实是 12px
+    const tokens = readFileSync(DESIGN_TOKENS_CSS, 'utf8')
+    const match = /--spacer-10:\s*(\d+(?:\.\d+)?)px/.exec(tokens)
+    expect(match, 'design-tokens.css 缺 --spacer-10 定义').not.toBeNull()
+    expect(Number(match![1]) * 2).toBe(COLUMN_CELL_HORIZONTAL_PADDING)
   })
 })
 

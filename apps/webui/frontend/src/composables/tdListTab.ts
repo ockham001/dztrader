@@ -220,7 +220,10 @@ export interface TdListColumn {
   defaultVisible?: boolean
   /** 声明的最小列宽（px）：带输入控件的列声明最小控件宽；与类型基线取大（`columnMinWidth`） */
   minWidth?: number
-  /** 固定宽列（px）：工具列 / 固定核心列不参与自适应与拖拽，覆盖值忽略 / 丢弃（ADR 0095 决策 4） */
+  /**
+   * 固定宽列（px）：工具列 / 操作列不参与自适应与拖拽，覆盖值忽略 / 丢弃（ADR 0095 决策 4）；
+   * 固定核心列不声明 `fixedWidth`，走 `useTableColumnState` 的 `fixedCoreColumns`（自适应 / 可覆盖，#1231）
+   */
   fixedWidth?: number
   /** 表头额外宽度（px）：如表头主键徽标 / 图标占位；参与默认宽度测量 */
   extraHeaderWidth?: number
