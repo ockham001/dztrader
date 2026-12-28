@@ -1254,7 +1254,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateSyncSendFailureAndRspErrorPropagateFailu
         write_password_update_req(make_password_req("U", "secret", "SyncFailNewU931", 730)));
     ASSERT_TRUE(pump_until([this] {
         return password_update_rsp_frames().size() == 1 &&
-               !notify_ui_with_message("发送改密请求失败（ret=-1）").empty();
+               !notify_ui_with_message("发送改密请求失败（返回码 -1）").empty();
     }));
     int32_t failed_ctp_request_id = 0;
     {
@@ -1267,9 +1267,9 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateSyncSendFailureAndRspErrorPropagateFailu
         ASSERT_EQ(rsps.size(), 1u);
         EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
         EXPECT_EQ(rsps[0].value("error_id", -1), 1);
-        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送改密请求失败（ret=-1）");
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送改密请求失败（返回码 -1）");
         EXPECT_EQ(rsps[0].value("request_id", 0), 730);
-        const auto failures = notify_ui_with_message("发送改密请求失败（ret=-1）");
+        const auto failures = notify_ui_with_message("发送改密请求失败（返回码 -1）");
         ASSERT_EQ(failures.size(), 1u);
         EXPECT_EQ(failures[0].value("level", std::string()), "error");
         EXPECT_EQ(failures[0].value("popup", true), false);
@@ -2129,13 +2129,13 @@ TEST_F(TdApiAssemblyTest, TransferSyncSendFailureWritesLocalFailureRsp) {
     EXPECT_EQ(rsps[0].value("request_id", 0), 955);
     EXPECT_EQ(rsps[0].value("trade_code", std::string()), "202001");
     EXPECT_EQ(rsps[0].value("error_id", 0), 1);
-    EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送出入金请求失败（ret=-1）");
+    EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送出入金请求失败（返回码 -1）");
     EXPECT_EQ(rsps[0].value("trade_amount", 0.0), 400.0);
     const auto notify = notify_ui_frames().back();
     EXPECT_EQ(notify.value("level", std::string()), "error");
     EXPECT_EQ(notify.value("popup", true), false);
     EXPECT_EQ(notify.value("message", std::string()),
-              "交易账户 acc1 入金 400.00 元失败：发送出入金请求失败（ret=-1）");
+              "交易账户 acc1 入金 400.00 元失败：发送出入金请求失败（返回码 -1）");
     // 同步失败不登记在途：同业务键的迟到 RTN（回显 0）无法关联 → request_id=0。
     {
         auto guard = backend().lock();
@@ -2708,7 +2708,8 @@ TEST_F(TdApiAssemblyTest, BankBalanceSyncSendFailureWritesErrorOneAndAllowsRetry
         EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
         EXPECT_TRUE(rsps[0].at("bank_fetch_amount").is_null());
         EXPECT_EQ(rsps[0].value("error_id", 0), 1);
-        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送银行余额查询请求失败（ret=-1）");
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()),
+                  "发送银行余额查询请求失败（返回码 -1）");
         EXPECT_EQ(rsps[0].value("time", 0), -1);
         auto guard = backend().lock();
         EXPECT_EQ(backend().query_bank_balance_requests.size(), 1u);

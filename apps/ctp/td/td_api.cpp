@@ -753,14 +753,14 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
     if (cfg == nullptr) {
         SPDLOG_WARN("td connect rejected | reason=account_not_found account={}", account_id);
         if (user_initiated) {
-            notify_ui_.error(std::format("账户未配置: {}", account_id));
+            notify_ui_.error(std::format("未找到账户 {} 的配置", account_id));
         }
         return;
     }
     if (!cfg->enabled) {
         SPDLOG_WARN("td connect rejected | reason=account_disabled account={}", account_id);
         if (user_initiated) {
-            notify_ui_.error(std::format("账户已禁用: {}", account_id));
+            notify_ui_.error(std::format("账户 {} 已禁用", account_id));
         }
         return;
     }
@@ -781,7 +781,7 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
     if (front_addrs.empty()) {
         SPDLOG_WARN("td connect rejected | reason=no_frontends account={}", account_id);
         if (user_initiated) {
-            notify_ui_.error(std::format("账户无前置地址: {}", account_id));
+            notify_ui_.error(std::format("账户 {} 未配置交易柜台连接地址", account_id));
         }
         return;
     }
@@ -803,7 +803,8 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         if (user_initiated) {
             // 正文纯 prose（review-checklist §2.6）：ec.message() 是系统错误文本，
             // 在正文里像日志字段；具体路径与错误留在上面那行日志。
-            notify_ui_.error("账户登录所需的流目录创建失败，无法连接柜台");
+            notify_ui_.error(
+                std::format("账户 {} 登录所需本地目录创建失败，无法连接交易柜台", account_id));
         }
         return;
     }

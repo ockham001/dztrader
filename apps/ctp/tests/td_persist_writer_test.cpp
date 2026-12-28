@@ -1172,6 +1172,7 @@ TEST_F(TdPersistWriterTest, BatchTransactionAtomicOnFailure) {
     const std::vector<PersistNotification> errors = recorder_.notifications_at(DZ_NOTIFY_ERROR);
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_TRUE(errors.front().popup);
+    EXPECT_EQ(errors.front().message, "交易数据保存失败，数据暂未入库；正在自动重试");
 
     // 回滚: 同批 Order 不可见 (外部只读连接只见提交后状态).
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
@@ -1211,6 +1212,7 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     ASSERT_GE(errors.size(), 2u);
     EXPECT_EQ(errors[0].message, errors[1].message)
         << "same event must be foldable (identical text)";
+    EXPECT_EQ(errors[0].message, "交易数据保存失败，数据暂未入库；正在自动重试");
     // #539 M5 / review-checklist §2.6：通知正文是给用户看的**纯 prose**，不得内嵌日志形态
     // （`| path=… error="…"`）。路径与底层错误只留在日志行，正文只说明发生了什么。
     EXPECT_EQ(errors[0].message.find(" | "), std::string::npos)
@@ -1239,6 +1241,7 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     const std::vector<PersistNotification> infos = recorder_.notifications_at(DZ_NOTIFY_INFO);
     ASSERT_EQ(infos.size(), 1u);
     EXPECT_FALSE(infos.front().popup);
+    EXPECT_EQ(infos.front().message, "交易数据保存已恢复，数据正常入库");
     EXPECT_EQ(infos.front().message.find(" | "), std::string::npos)
         << "recovered notification body must be prose: " << infos.front().message;
     // 恢复后 ERROR 不再新增（failing_ 已复位；新增即状态机 bug）。
@@ -1298,6 +1301,7 @@ TEST_F(TdPersistWriterTest, BacklogThresholdWarnsOnce) {
     ASSERT_EQ(warns.size(), 1u);
     EXPECT_FALSE(warns.front().popup);
     EXPECT_FALSE(warns.front().message.empty());
+    EXPECT_EQ(warns.front().message, "交易数据保存积压，写入速度跟不上；正在继续排队，未丢数据");
     // #539 M5：积压告警同样是给用户看的 prose，不带 `| queued>=N` 这类日志字段。
     EXPECT_EQ(warns.front().message.find(" | "), std::string::npos)
         << "backlog notification body must be prose: " << warns.front().message;
@@ -1335,6 +1339,8 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
     // 重建事件 ERROR 通知 (ADR 0042 §3/§4: 坏库改名重建记 ERROR).
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
     EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
+    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message,
+              "交易数据文件损坏已重建，旧文件已备份保留；数据正常入库");
     // #539 M5：坏库重建也是用户可见通知，正文必须是纯 prose（路径/原因/备份名留日志）。
     EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message.find(" | "),
               std::string::npos)
@@ -2286,6 +2292,9 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
         << "a corrupt market db must degrade (no commit) while td does not rebuild it";
     EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
         << "premise: td must not quarantine/rebuild the corrupt market db";
+    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
+    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message,
+              "合约字典保存失败，暂未入库；正在自动重试");
 
     // 模拟 master 重建：坏文件被移走、新库由建库门面建出（td 不参与这一步）。
     // 删除用 poll-with-timeout（#694）：Writer 正对坏文件退避重连，Windows 上探测窗口内
@@ -2304,6 +2313,9 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
         << "the market writer must recover after master rebuilds the db";
     EXPECT_TRUE(writer.wait_flush(pending, std::chrono::milliseconds(0)))
         << "the backlog accumulated while the db was corrupt must be committed after recovery";
+    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_INFO, 1, std::chrono::seconds(5)));
+    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_INFO).front().message,
+              "合约字典保存已恢复，数据正常入库");
     writer.stop();
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);
 }

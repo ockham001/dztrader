@@ -1047,7 +1047,7 @@ void PositionBook::req_qry_investor_position_once() {
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
         on_position_query_attempt_failed(TdFailureCode::PositionRejected,
-                                         std::format("发送持仓查询请求失败（ret={}）", ret),
+                                         std::format("发送持仓查询请求失败（返回码 {}）", ret),
                                          std::format("ReqQryInvestorPosition ret={}", ret));
         return;
     }

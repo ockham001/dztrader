@@ -1507,8 +1507,8 @@ void OrderManager::check_replay_external_order(const OrderRecord& rpt) {
     }
     try {
         notify_(DZ_NOTIFY_ERROR,
-                std::format("外部单仅出现在登录重放中（实时流未推送，累计 {} 笔）：私有流可能不是"
-                            "投资者级或存在推送缺口，持仓偏差将持续到下次登录",
+                std::format("外部单仅出现在登录重放中（未收到实时回报，累计 {} 笔）：柜台推送可能"
+                            "不完整，持仓可能不准确，直到下次登录才会修正",
                             replay_external_missed_count_),
                 /*popup=*/false);
     } catch (const std::exception& e) {
