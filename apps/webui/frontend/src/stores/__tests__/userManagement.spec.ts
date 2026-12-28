@@ -299,4 +299,41 @@ describe('useUserManagementStore #1235 重连数据面恢复', () => {
     await store.loadMoreLoginHistory()
     expect(securityApi.loginHistory).toHaveBeenLastCalledWith(2, 10, 1)
   })
+
+  it('已加载后重连失败保留既有分区数据；首次加载失败保持既有清空语义', async () => {
+    vi.mocked(usersApi.list).mockResolvedValue({
+      users: [mockUser({ id: 5, username: 'keep' }) as never],
+      total: 1,
+    })
+    vi.mocked(securityApi.getConfig).mockResolvedValue(baseConfig)
+    vi.mocked(securityApi.listBlacklist).mockResolvedValue(baseBlack)
+    vi.mocked(securityApi.listWhitelist).mockResolvedValue(baseWhite)
+    vi.mocked(securityApi.loginHistory).mockResolvedValue({ entries: [], total: 0 })
+    const store = useUserManagementStore()
+    await store.loadAll()
+
+    // 重连刷新全部失败：已打开页面保留上一次可用分区数据，不清成空态
+    vi.mocked(usersApi.list).mockRejectedValue(new Error('network'))
+    vi.mocked(securityApi.getConfig).mockRejectedValue(new Error('network'))
+    vi.mocked(securityApi.listBlacklist).mockRejectedValue(new Error('network'))
+    vi.mocked(securityApi.listWhitelist).mockRejectedValue(new Error('network'))
+    vi.mocked(securityApi.loginHistory).mockRejectedValue(new Error('network'))
+    await runDataRecovery()
+
+    expect(store.users.map(user => user.username)).toEqual(['keep'])
+    expect(store.blacklist.map(entry => entry.ip)).toEqual(['1.1.1.1'])
+    expect(store.whitelist.map(entry => entry.ip)).toEqual(['2.2.2.2'])
+    expect(store.securityConfig.access_mode).toBe('auto')
+    expect(store.loading).toBe(false)
+
+    // 首次加载失败（此前从未初始化）：沿用既有「清空数据」语义
+    setActivePinia(createPinia())
+    const fresh = useUserManagementStore()
+    await fresh.loadAll()
+    expect(fresh.users).toEqual([])
+    expect(fresh.blacklist).toEqual([])
+    expect(fresh.whitelist).toEqual([])
+    expect(fresh.loginHistory).toEqual([])
+    expect(fresh.initialized).toBe(true)
+  })
 })

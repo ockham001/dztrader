@@ -305,6 +305,24 @@ async function loadProviders(): Promise<void> {
   }
 }
 
+/**
+ * 重连静默刷新提供商目录（#1235）：不置 `providersLoading`（否则模板会整块切到加载态，
+ * 卸载在途批次 / 表单 / 预览并丢本地状态），失败时保留既有目录与错误提示；成功时更新
+ * 目录并清 `providersError`（初次加载失败后可恢复）。
+ */
+async function refreshProvidersOnReconnect(): Promise<void> {
+  try {
+    const { providers: list } = await dataProvidersApi.getProviders()
+    providers.value = list
+    providersError.value = ''
+    if (!list.some(item => item.id === selectedProviderId.value)) {
+      selectedProviderId.value = list[0]?.id ?? ''
+    }
+  } catch {
+    // 静默刷新失败：保留既有目录 / 错误提示，不改页面状态
+  }
+}
+
 // ---- 批次状态应用 / 轮询 ----
 
 /**
@@ -705,13 +723,13 @@ let disposeRecovery: (() => void) | null = null
 
 onMounted(() => {
   // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
-  // 重拉提供商目录恢复 providersError；仅在轮询报错（pollError 非空）且批次在途时
-  // 触发一次 pollNow 恢复 pollError（健康轮询不额外查批次；不重置 phase/batch/表单草稿）。
+  // 静默重拉提供商目录恢复 providersError（不切整页加载态）；仅在轮询报错（pollError 非空）
+  // 且批次在途时触发一次 pollNow 恢复 pollError（健康轮询不额外查批次；不重置 phase/batch/表单草稿）。
   disposeRecovery = registerDataRecoverySource({
     id: 'data-import-wizard',
     isInitialized: () => initialized.value,
     refresh: async () => {
-      await loadProviders()
+      await refreshProvidersOnReconnect()
       if (
         activeBatchId.value !== null
         && pollError.value !== ''

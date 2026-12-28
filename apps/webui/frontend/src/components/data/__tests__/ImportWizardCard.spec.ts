@@ -1057,4 +1057,32 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(dataProvidersApi.getProviders).not.toHaveBeenCalled()
     expect(dataImportApi.getBatch).not.toHaveBeenCalled()
   })
+
+  it('已挂载重连静默刷新目录：不切加载态/不卸载在途面板，失败保留现有目录与面板（#1235）', async () => {
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+    expect(wrapper.find('[data-test="import-preview"]').exists()).toBe(true)
+
+    let resolveProviders!: (value: { providers: ProviderView[] }) => void
+    const pending = new Promise<{ providers: ProviderView[] }>(resolve => {
+      resolveProviders = resolve
+    })
+    vi.mocked(dataProvidersApi.getProviders).mockImplementationOnce(() => pending)
+    const recovery = runDataRecovery()
+    await nextTick()
+    expect(wrapper.find('[data-test="import-wizard-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-preview"]').exists()).toBe(true)
+    resolveProviders({ providers: [PROVIDER] })
+    await recovery
+    await settle()
+    expect(wrapper.find('[data-test="import-preview"]').exists()).toBe(true)
+
+    vi.mocked(dataProvidersApi.getProviders).mockRejectedValueOnce(new Error('network'))
+    await runDataRecovery()
+    await settle()
+    expect(wrapper.find('[data-test="import-wizard-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-wizard-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-preview"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

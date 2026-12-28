@@ -82,6 +82,9 @@ export const useUserManagementStore = defineStore('userManagement', () => {
   }
 
   async function loadAll(): Promise<void> {
+    // 首次加载失败沿用既有「清空数据让 UI 显示空状态」；已加载后的重连刷新失败保留既有分区数据
+    // （重连恢复只做重拉 + 清旧错，不把已打开页面清成空态）。
+    const reload = initialized.value
     initialized.value = true
     loading.value = true
     error.value = null
@@ -107,7 +110,8 @@ export const useUserManagementStore = defineStore('userManagement', () => {
       loginHistoryPage.value = 1
       loginHistoryHasMore.value = history.entries.length >= LOGIN_HISTORY_PAGE_SIZE
     } catch {
-      // 后台不可用：清空数据，让 UI 显示空状态
+      // 后台不可用：首次加载清空数据让 UI 显示空状态；重连刷新失败保留上一次可用分区数据
+      if (reload) return
       users.value = []
       blacklist.value = []
       whitelist.value = []

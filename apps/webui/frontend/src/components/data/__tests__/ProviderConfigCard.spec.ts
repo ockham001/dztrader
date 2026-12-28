@@ -539,4 +539,39 @@ describe('ProviderConfigCard（#1235 重连数据面恢复）', () => {
 
     expect(dataProvidersApi.getProviders).not.toHaveBeenCalled()
   })
+
+  it('已加载后重连静默刷新：不切加载态、保留展开与草稿；失败保留既有行（#1235）', async () => {
+    const wrapper = await mountLoadedCard()
+    await expandRow(wrapper, 0)
+    await row(wrapper, 0).get('[data-test="provider-endpoint-input"]').setValue('10.0.0.9:7001')
+
+    // 在途期间不切整页加载态、行仍在
+    const pending = deferred<{ providers: ProviderView[] }>()
+    vi.mocked(dataProvidersApi.getProviders).mockImplementationOnce(() => pending.promise)
+    const recovery = runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="provider-config-loading"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+
+    // 服务端元数据更新：行更新但展开态与未保存草稿保留
+    pending.resolve({
+      providers: [{ ...CONFIGURED_PROVIDER, name: '掘金量化（新）', status: 'unconfigured', config: null }],
+    })
+    await recovery
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('掘金量化（新）')
+    expect(wrapper.find('[data-test="provider-config-panel"]').exists()).toBe(true)
+    expect(endpointInput(wrapper, 0).value).toBe('10.0.0.9:7001')
+
+    // 刷新失败：保留既有行与草稿，不出现整页错误 / 加载态
+    vi.mocked(dataProvidersApi.getProviders).mockRejectedValueOnce(new Error('network'))
+    await runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="provider-config-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="provider-config-loading"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+    expect(endpointInput(wrapper, 0).value).toBe('10.0.0.9:7001')
+    wrapper.unmount()
+  })
 })
