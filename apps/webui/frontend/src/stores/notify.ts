@@ -227,6 +227,10 @@ export const useNotifyStore = defineStore('notify', () => {
    * - 匹配不到（新通知 / 冷却后的新 epoch）追加为新条目（未读）。
    */
   function mergeBaseline(payloads: NotifyUiPayload[]): void {
+    // 只与本次合并**开始前**已有的本地条目对齐：本轮刚追加的新条目不得再被后续基线条目
+    // 当成折叠候选（否则本地无该指纹且基线含两个 epoch 时，后一个 epoch 会把前一个改写成
+    // 折叠更新，少显示一条）。
+    const localCount = items.value.length
     const consumed = new Set<number>()
     for (const p of payloads) {
       const base = parsePayload(p)
@@ -234,7 +238,7 @@ export const useNotifyStore = defineStore('notify', () => {
 
       // 1) 精确 epoch 匹配：同指纹且时间戳相同 → 同一条，count 取 max，保持 id/顺序/已读
       let matched = -1
-      for (let i = 0; i < items.value.length; i++) {
+      for (let i = 0; i < localCount; i++) {
         if (consumed.has(i)) continue
         const local = items.value[i]
         if (foldKey(local) !== key) continue
@@ -252,7 +256,7 @@ export const useNotifyStore = defineStore('notify', () => {
 
       // 2) 断线期间被 dzweb 折叠更新的同 epoch：候选取未消费、不晚于基线中最新的一条
       let candidate = -1
-      for (let i = 0; i < items.value.length; i++) {
+      for (let i = 0; i < localCount; i++) {
         if (consumed.has(i)) continue
         const local = items.value[i]
         if (foldKey(local) !== key) continue

@@ -776,12 +776,28 @@ describe('LogViewerTab 重连 tail 补齐与恢复源注册（#1236）', () => {
     expect(logsApiMocks.content).not.toHaveBeenCalled()
   })
 
-  it('首连挂载时 tailEnabled 已开只订阅一次（不重复订阅）', async () => {
+  it('挂载时 tailEnabled 已开：onMounted 按当前文件订阅一次', async () => {
     const store = useLogsStore()
     store.selectedFile = '/logs/trade.log'
     store.tailEnabled = true
 
     const w = mount(LogViewerTab, { global: { stubs } })
+    expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribeLog).toHaveBeenCalledWith('/logs/trade.log')
+    w.unmount()
+  })
+
+  it('挂载后首次 onopen（统一入口触发）：tail 恢复源只重订阅一次，不重复叠加', async () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/trade.log'
+    store.tailEnabled = true
+    const w = mount(LogViewerTab, { global: { stubs } })
+    wsMocks.subscribeLog.mockClear()
+    logsApiMocks.files.mockClear()
+    logsApiMocks.content.mockClear()
+
+    await runDataRecovery()
+
     expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
     expect(wsMocks.subscribeLog).toHaveBeenCalledWith('/logs/trade.log')
     w.unmount()

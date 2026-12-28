@@ -677,4 +677,27 @@ describe('重连通知基线补拉（#1236）', () => {
     expect(store.initialized).toBe(false)
     expect(toastMocks.persistent).not.toHaveBeenCalled()
   })
+
+  it('本地无该指纹且基线含两个 epoch（新 epoch count>1）：两条都追加未读，不把旧 epoch 改写成新 epoch', () => {
+    const store = useNotifyStore()
+    store.push('无关本地条目', 'dzsysmon', 'info', false, 50, 1)
+    store.markAllRead()
+
+    store.mergeBaseline([
+      { source: 'dztd_ctp', level: 'error', message: '持久化失败', timestamp: 100, popup: false, count: 1 },
+      { source: 'dztd_ctp', level: 'error', message: '持久化失败', timestamp: 700, popup: false, count: 3 },
+    ])
+
+    expect(store.items).toHaveLength(3)
+    // 旧 epoch 原样保留为新条目（未被后续基线条目当成折叠候选改写）
+    expect(store.items[1]).toMatchObject({
+      source: 'dztd_ctp', message: '持久化失败', timestamp: 100 * 1000, count: 1, level: 'error',
+    })
+    // 新 epoch 单独一条，不并入刚追加的旧 epoch
+    expect(store.items[2]).toMatchObject({
+      source: 'dztd_ctp', message: '持久化失败', timestamp: 700 * 1000, count: 3, level: 'error',
+    })
+    expect(store.items[1].id).not.toBe(store.items[2].id)
+    expect(store.unreadCount).toBe(2)
+  })
 })
