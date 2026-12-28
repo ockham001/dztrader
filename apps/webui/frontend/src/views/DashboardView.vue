@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, type Ref } from 'vue'
+import { ref, computed, onMounted, onUnmounted, type Ref, type StyleValue } from 'vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
 import Icon from '@/components/shared/Icon.vue'
 import { processStateText, processStateColor } from '@/composables/useProcessState'
@@ -54,6 +54,7 @@ import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { notifyMetaText } from '@/composables/notifyMeta'
 import { useTableColumnState } from '@/composables/useTableColumnState'
+import { frozenColumnOffsetStyle, frozenColumnOffsets } from '@/composables/frozenColumns'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import { useTdColumnSettings } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
@@ -185,6 +186,8 @@ const visiblePositionRows = computed<DashboardPositionRow[]>(() => (
 // - 12 个多空列默认隐藏（`defaultVisible: false`），账户列默认可见；
 // - 固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓，及将来动态策略列）与管理员「操作」列
 //   在模板里硬编码，不进对话框、不可隐藏/排序；13 列只在核心列之后、操作列之前重排；
+//   #1231 起 4 个固定核心列通过 `fixedCoreColumns` 纳入同一共享列宽引擎（自适应 / 覆盖 /
+//   本地持久化 / 重置），并作为冻结前两列（合约代码 / 持仓差值）带动态偏移；
 // - 顺序 / 显隐走 useTableColumnState（#859 适配器：按用户跨设备同步），列宽只留本地；
 // - 列宽接入共享列宽引擎（#1175）：按表头 + 已加载持仓行（`positionRows`，含被「隐藏匹配行」
 //   隐藏的行）测宽并夹 64–640px；超 640px 截断省略 + title 全文；拖拽 / 键盘覆盖 64–1200px；
@@ -215,22 +218,86 @@ const POSITION_COLUMNS: readonly DashboardColumn[] = [
   }),
 ]
 
+/**
+ * 持仓表 4 个固定核心列（#1231）：顺序固定，硬编码渲染在可调 13 列之前；不进列设置、
+ * 不可隐藏 / 排序，但通过 `fixedCoreColumns` 纳入共享列宽引擎（自适应 / 覆盖 / 本地持久化 /
+ * 重置）。前两列同时 sticky（合约代码 `frozen`；持仓差值 `frozen frozen-last` + 动态 left
+ * 偏移 = 首列引擎宽度）。
+ */
+const POSITION_INSTRUMENT_COLUMN: DashboardColumn = {
+  key: 'instrument',
+  label: '合约代码',
+  className: 'cell-text dashboard-panel__cell-strong',
+  kind: 'code',
+}
+const POSITION_DIFF_COLUMN: DashboardColumn = {
+  key: 'diff',
+  label: '持仓差值',
+  className: 'cell-num',
+  kind: 'integer',
+}
+const POSITION_ACCOUNT_NET_COLUMN: DashboardColumn = {
+  key: 'accountNet',
+  label: '账户净仓',
+  className: 'cell-num',
+  kind: 'integer',
+}
+const POSITION_STRATEGY_NET_COLUMN: DashboardColumn = {
+  key: 'strategyNet',
+  label: '策略净仓',
+  className: 'cell-num',
+  kind: 'integer',
+}
+const POSITION_CORE_COLUMNS: readonly DashboardColumn[] = [
+  POSITION_INSTRUMENT_COLUMN,
+  POSITION_DIFF_COLUMN,
+  POSITION_ACCOUNT_NET_COLUMN,
+  POSITION_STRATEGY_NET_COLUMN,
+]
+/** 冻结前两列（渲染顺序）：首列偏移 0px，次列偏移 = 首列当前引擎宽度 */
+const POSITION_FROZEN_CORE_COLUMNS: readonly DashboardColumn[] = [
+  POSITION_INSTRUMENT_COLUMN,
+  POSITION_DIFF_COLUMN,
+]
+
 /** 持仓明细 key → `detailTexts` 下标（未知 key 返回 -1） */
 function positionDetailIndex(key: string): number {
   return (POSITION_DETAIL_KEYS as readonly string[]).indexOf(key)
 }
 
-/** 持仓单元格展示文本（与模板逐字一致；列宽测量与截断 title 共用同一份） */
+/**
+ * 持仓单元格展示文本（与模板逐字一致；列宽测量与截断 title 共用同一份）。
+ * #1231：覆盖 4 个固定核心列；差值列带预警图标时给测量占位（`✕` + 空格保守覆盖 12px 图标盒
+ * + gap，参考委托 `orderCellMeasureText` 的既有做法）。
+ */
 function positionCellText(row: DashboardPositionRow, column: DashboardColumn): ColumnCellText {
-  if (column.key === 'account') return tdAccountsStore.displayName(row.account_id)
-  const index = positionDetailIndex(column.key)
-  return index >= 0 ? (row.detailTexts[index] ?? '') : ''
+  switch (column.key) {
+    case 'instrument':
+      return row.instrument_id
+    case 'diff':
+      return row.diffWarning ? [row.diffText, `✕ ${row.diffText}`] : row.diffText
+    case 'accountNet':
+      return row.accountNetText
+    case 'strategyNet':
+      return row.strategyNetText
+    case 'account':
+      return tdAccountsStore.displayName(row.account_id)
+    default: {
+      const index = positionDetailIndex(column.key)
+      return index >= 0 ? (row.detailTexts[index] ?? '') : ''
+    }
+  }
 }
 
-/** 持仓表列状态（页面标识 dashboard:positions；与交易数据页、仪表盘资金 / 委托表偏好互不干扰） */
+/**
+ * 持仓表列状态（页面标识 dashboard:positions；与交易数据页、仪表盘资金 / 委托表偏好互不干扰）。
+ * #1231：4 个固定核心列经 `fixedCoreColumns` 纳入同一份 `widths` 状态（自适应 / 覆盖 / hydrate /
+ * 本地持久化），但不进 `orderedColumns` / `visibleColumns` / 列设置对话框。
+ */
 const positionColumnState = useTableColumnState<DashboardColumn, DashboardPositionRow>({
   pageId: 'dashboard:positions',
   columns: POSITION_COLUMNS,
+  fixedCoreColumns: POSITION_CORE_COLUMNS,
   adapter: createSyncedTableColumnStateAdapter(),
   loadedRows: positionRows,
   cellText: positionCellText,
@@ -256,6 +323,48 @@ const {
 } = positionColumnState
 
 /**
+ * 核心列冻结偏移（#1231）：按渲染顺序取冻结前两列当前引擎宽度，首列 0px、次列 = 首列宽。
+ * 用 computed 保证随自适应测量 / 拖拽 / 键盘覆盖立即更新（与表头 / 数据格 width 同源）。
+ */
+const positionFrozenOffsets = computed<number[]>(() => frozenColumnOffsets(
+  POSITION_FROZEN_CORE_COLUMNS.map(column => positionColumnWidthOf(column)),
+))
+
+/** 核心列表头 / 数据格内联样式：列宽来自共享引擎；冻结列另绑 `--frozen-column-offset` */
+function positionCoreColumnStyle(column: DashboardColumn): StyleValue[] {
+  const styles: StyleValue[] = [positionColumnStyleOf(column)]
+  const frozenIndex = POSITION_FROZEN_CORE_COLUMNS.indexOf(column)
+  if (frozenIndex >= 0) {
+    styles.push(frozenColumnOffsetStyle(positionFrozenOffsets.value[frozenIndex] ?? 0))
+  }
+  return styles
+}
+
+/**
+ * 核心列单元格 `title`（#1231）：差值列恒为 `row.diffTitle`（在模板里直接绑定，一字不改）；
+ * 合约代码仅在文本截断时给全文（未截断不给，保留行级 title）；账户净仓 / 策略净仓截断时给
+ * 全文、未截断时保留行模型既有 title（空则不给）。截断判定与模板渲染同一份引擎宽度。
+ */
+function positionCoreCellTitle(row: DashboardPositionRow, column: DashboardColumn): string | undefined {
+  if (column.key === 'instrument') {
+    return columnTextTruncated(row.instrument_id, positionColumnWidthOf(column))
+      ? cellTitleText(row.instrument_id)
+      : undefined
+  }
+  if (column.key === 'accountNet') {
+    return columnTextTruncated(row.accountNetText, positionColumnWidthOf(column))
+      ? cellTitleText(row.accountNetText)
+      : (row.accountNetTitle || undefined)
+  }
+  if (column.key === 'strategyNet') {
+    return columnTextTruncated(row.strategyNetText, positionColumnWidthOf(column))
+      ? cellTitleText(row.strategyNetText)
+      : (row.strategyNetTitle || undefined)
+  }
+  return undefined
+}
+
+/**
  * 持仓单元格 `title`：账户列恒为 `account_id`（ADR 0056 / #470 AC3：id 留在 title，不换成
  * 展示名，与资金表同口径）；其它列仅在文本被截断时给全文（未截断不给，避免压掉行级 title）。
  */
@@ -270,7 +379,7 @@ function positionCellClasses(row: DashboardPositionRow, column: DashboardColumn)
   return [column.className, row.kind === 'synthetic' && column.key !== 'account' ? 'cell-muted' : '']
 }
 
-/** 持仓表头类：`dashboard-panel__th` 是共享列宽手柄的定位锚点（核心列不参与，不加） */
+/** 可调列表头类：`dashboard-panel__th` 是共享列宽手柄的定位锚点（核心列在模板里硬编码同类） */
 function positionHeadClasses(column: DashboardColumn): (string | undefined)[] {
   return ['dashboard-panel__th', column.headerClassName]
 }
@@ -1378,10 +1487,81 @@ onUnmounted(() => {
             <table class="ds-table ds-table--dense dashboard-panel__table dashboard-panel__table--content">
               <thead class="dashboard-panel__thead">
                 <tr>
-                  <th class="frozen frozen-last">合约代码</th>
-                  <th>持仓差值</th>
-                  <th>账户净仓</th>
-                  <th>策略净仓</th>
+                  <!-- #1231：固定核心 4 列仍硬编码在前；前两列同时冻结（首列 left 0px，
+                       差值列 left = 首列当前引擎宽，均经 `--frozen-column-offset` 传入），
+                       4 列都挂共享列宽手柄锚点 `dashboard-panel__th` 并纳入列宽引擎。 -->
+                  <th
+                    class="frozen dashboard-panel__th"
+                    :style="positionCoreColumnStyle(POSITION_INSTRUMENT_COLUMN)"
+                    :title="POSITION_INSTRUMENT_COLUMN.label"
+                    data-test="dashboard-positions-head-instrument"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)">{{ POSITION_INSTRUMENT_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      :label="POSITION_INSTRUMENT_COLUMN.label"
+                      :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="dashboard-positions-resize-instrument"
+                      @start="startPositionColumnResize($event, POSITION_INSTRUMENT_COLUMN)"
+                      @nudge="nudgePositionColumnWidth($event, POSITION_INSTRUMENT_COLUMN)"
+                      @reset="resetPositionColumnWidth(POSITION_INSTRUMENT_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    class="frozen frozen-last dashboard-panel__th"
+                    :style="positionCoreColumnStyle(POSITION_DIFF_COLUMN)"
+                    :title="POSITION_DIFF_COLUMN.label"
+                    data-test="dashboard-positions-head-diff"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)">{{ POSITION_DIFF_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      :label="POSITION_DIFF_COLUMN.label"
+                      :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="dashboard-positions-resize-diff"
+                      @start="startPositionColumnResize($event, POSITION_DIFF_COLUMN)"
+                      @nudge="nudgePositionColumnWidth($event, POSITION_DIFF_COLUMN)"
+                      @reset="resetPositionColumnWidth(POSITION_DIFF_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    class="dashboard-panel__th"
+                    :style="positionCoreColumnStyle(POSITION_ACCOUNT_NET_COLUMN)"
+                    :title="POSITION_ACCOUNT_NET_COLUMN.label"
+                    data-test="dashboard-positions-head-accountNet"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)">{{ POSITION_ACCOUNT_NET_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      :label="POSITION_ACCOUNT_NET_COLUMN.label"
+                      :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="dashboard-positions-resize-accountNet"
+                      @start="startPositionColumnResize($event, POSITION_ACCOUNT_NET_COLUMN)"
+                      @nudge="nudgePositionColumnWidth($event, POSITION_ACCOUNT_NET_COLUMN)"
+                      @reset="resetPositionColumnWidth(POSITION_ACCOUNT_NET_COLUMN)"
+                    />
+                  </th>
+                  <th
+                    class="dashboard-panel__th"
+                    :style="positionCoreColumnStyle(POSITION_STRATEGY_NET_COLUMN)"
+                    :title="POSITION_STRATEGY_NET_COLUMN.label"
+                    data-test="dashboard-positions-head-strategyNet"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)">{{ POSITION_STRATEGY_NET_COLUMN.label }}</TableTextCell>
+                    <ColumnResizeHandle
+                      :label="POSITION_STRATEGY_NET_COLUMN.label"
+                      :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)"
+                      :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                      :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                      test-id="dashboard-positions-resize-strategyNet"
+                      @start="startPositionColumnResize($event, POSITION_STRATEGY_NET_COLUMN)"
+                      @nudge="nudgePositionColumnWidth($event, POSITION_STRATEGY_NET_COLUMN)"
+                      @reset="resetPositionColumnWidth(POSITION_STRATEGY_NET_COLUMN)"
+                    />
+                  </th>
                   <th
                     v-for="column in visiblePositionColumns"
                     :key="column.key"
@@ -1425,31 +1605,49 @@ onUnmounted(() => {
                   @dblclick="openPositionOrderTicket(row)"
                   @keydown.enter.self="openPositionOrderTicket(row)"
                 >
-                  <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">{{ row.instrument_id }}</td>
-                  <!-- #1128：策略净仓 / 持仓差值来自 system_alerts.positions（契约 webui-ws §2.6 /
-                       §5 第 25 条）；不可判定显示 —（不拿 0 冒充），非 0 差值带涨跌色与预警图标。 -->
                   <td
-                    class="cell-num"
+                    class="frozen cell-text dashboard-panel__cell-strong"
+                    :style="positionCoreColumnStyle(POSITION_INSTRUMENT_COLUMN)"
+                    :title="positionCoreCellTitle(row, POSITION_INSTRUMENT_COLUMN)"
+                    data-test="position-row-instrument"
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)">{{ row.instrument_id }}</TableTextCell>
+                  </td>
+                  <!-- #1128：策略净仓 / 持仓差值来自 system_alerts.positions（契约 webui-ws §2.6 /
+                       §5 第 25 条）；不可判定显示 —（不拿 0 冒充），非 0 差值带涨跌色与预警图标。
+                       #1231：预警图标改用内置纯叉号 Close（不用文本 ×）；差值列 title 保持
+                       `row.diffTitle` 一字不变。 -->
+                  <td
+                    class="frozen frozen-last cell-num"
                     :class="row.diffClass"
+                    :style="positionCoreColumnStyle(POSITION_DIFF_COLUMN)"
                     :title="row.diffTitle"
                     data-test="position-row-diff"
-                  ><span
-                    v-if="row.diffWarning"
-                    class="position-diff-warning-icon"
-                    data-test="position-row-diff-warning"
-                  ><Icon name="warning_line" :size="12" /></span>{{ row.diffText }}</td>
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)"><span
+                      v-if="row.diffWarning"
+                      class="position-diff-warning-icon"
+                      data-test="position-row-diff-warning"
+                    ><Icon name="Close" :size="12" /></span>{{ row.diffText }}</TableTextCell>
+                  </td>
                   <td
                     class="cell-num"
                     :class="row.accountNetClass"
-                    :title="row.accountNetTitle"
+                    :style="positionCoreColumnStyle(POSITION_ACCOUNT_NET_COLUMN)"
+                    :title="positionCoreCellTitle(row, POSITION_ACCOUNT_NET_COLUMN)"
                     data-test="position-row-net"
-                  >{{ row.accountNetText }}</td>
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)">{{ row.accountNetText }}</TableTextCell>
+                  </td>
                   <td
                     class="cell-num"
                     :class="row.strategyNetClass"
-                    :title="row.strategyNetTitle"
+                    :style="positionCoreColumnStyle(POSITION_STRATEGY_NET_COLUMN)"
+                    :title="positionCoreCellTitle(row, POSITION_STRATEGY_NET_COLUMN)"
                     data-test="position-row-strategy-net"
-                  >{{ row.strategyNetText }}</td>
+                  >
+                    <TableTextCell :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)">{{ row.strategyNetText }}</TableTextCell>
+                  </td>
                   <td
                     v-for="column in visiblePositionColumns"
                     :key="column.key"

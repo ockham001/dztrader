@@ -590,6 +590,7 @@ const RUNTIME_INJECTED: Record<string, string> = {
   '--disk-busy': 'views/MonitorView.vue 的 diskBusyStyle() 按每块盘的 utilization 注入忙碌条填充宽度（#450）——逐盘不同，只能运行时定',
   '--memory-seg': 'views/MonitorView.vue 的 memorySegmentStyle() 按内存组成带各段占比注入段宽（#363；#445 迁入内存卡）——逐段不同，只能运行时定',
   '--meter-fill': 'views/MonitorView.vue 的 meterFillStyle() 按交换使用率注入数字格细条宽度（#445 第四轮）——逐帧不同，只能运行时定',
+  '--frozen-column-offset': 'composables/frozenColumns.ts 的 frozenColumnOffsetStyle() 由 DashboardView.vue 持仓表核心列 th/td 的 :style 注入（#1231）——第 2 冻结列的 left 偏移随首列当前宽度运行时变化，CSS 只读 var(--frozen-column-offset, 0)',
 }
 
 /**

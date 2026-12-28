@@ -241,20 +241,29 @@
    .dashboard-panel .ds-table th.frozen / td.frozen 给 var(--bg-card)。
    原始代码里这里是无前缀的 .ds-table th.frozen（特异性更低）写 bg-base-default，
    因此上方的 bg-card 胜出；收进面板作用域后两者同特异性，若保留 bg-base-default
-   就会把冻结列刷成白底（#347 实测回归）。背景语义归属统一由上方那段决定。 */
+   就会把冻结列刷成白底（#347 实测回归）。背景语义归属统一由上方那段决定。
+
+   #1231：持仓表两列冻结 + 动态偏移契约——
+   - `left` 不写死像素，由内联 `--frozen-column-offset` 给出（首列 0px / 回退 0；第 2 列 =
+     首列渲染宽，随列宽引擎自适应 / 拖拽 / 键盘覆盖同步更新）；
+   - `box-sizing: border-box`：content-box 下声明宽度会被 padding 撑大（真实浏览器探针实测
+     120/140 渲染为 148/168，且 TableTextCell maxWidth=width-24 被撑大），border-box 下渲染
+     宽度精确等于声明宽度，第二列 left 才能与首列无缝衔接；
+   - 层叠契约：thead 行 z-index 3 > 冻结 td z-index 2 > 普通 td；冻结表头格在表头上下文内
+     z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）。 */
 .dashboard-panel .ds-table th.frozen,
 .dashboard-panel .ds-table td.frozen {
   position: sticky;
-  left: 0;
+  left: var(--frozen-column-offset, 0);
   z-index: 2;
   will-change: transform;
   flex-shrink: 0;
-  box-sizing: content-box;
+  box-sizing: border-box;
   min-width: -moz-max-content;
   min-width: -webkit-max-content;
   min-width: max-content;
 }
-.dashboard-panel .ds-table thead th.frozen { z-index: 3; }
+.dashboard-panel .ds-table thead th.frozen { z-index: 4; }
 .dashboard-panel .ds-table tbody td.frozen { min-width: inherit; }
 
 /* ===== 双行单元格 ===== */
@@ -566,7 +575,8 @@
 
 /* 多空持仓列（#1177：列设置默认隐藏，勾选后显示）：明细数字列，宽度不参与冻结列计算 */
 .position-detail-col { color: var(--text-secondary); }
-/* #1128：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示），用 token 着色、不裸写色值 */
+/* #1128 / #1231：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示；#1231 改用内置纯叉号
+   Close 图标，不用文本 ×），用 token 着色、不裸写色值 */
 .position-diff-warning-icon {
   display: inline-flex;
   align-items: center;
@@ -688,11 +698,12 @@
   table-layout: auto;
   white-space: nowrap;
 }
-/* 冻结表头（原内联 position:sticky / top:0 / z-index:1） */
+/* 冻结表头（原内联 position:sticky / top:0 / z-index:1；#1231 升至 3，压过冻结数据 td 的
+   z-index 2，避免纵向滚动时冻结数据行遮挡表头；冻结表头格自身在表头上下文内为 z-index 4） */
 .dashboard-panel__thead {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 3;
 }
 
 /* 面板内行结构（原内联 flex 列 + 1px 间隙 + 省略号） */
@@ -938,12 +949,13 @@
    委托 / 资金两表（#1122）与持仓表（#1177）接入列状态机制：表头带 `dashboard-panel__th`
    （共享列宽手柄的定位锚点）。列宽手柄本身自 #1175 起是共享组件 `ColumnResizeHandle.vue` +
    components.css 的 `.ds-col-resizer`（拖拽 / 键盘微调 / 双击重置），三表共用同一组件，本文件
-   不定义仪表盘专用列宽手柄规则。非冻结表头用 relative 作绝对定位锚点；冻结首列自身是 sticky
-   （已形成定位包含块），不得被 relative 覆盖（否则首列不再吸左，压掉 #1121 规则）。 */
+   不定义仪表盘专用列宽手柄规则。非冻结表头用 relative 作绝对定位锚点；冻结列（#1231 持仓表
+   前两列，后续 #1232 委托 / 资金固定核心首列）自身是 sticky（已形成定位包含块），不得被
+   relative 覆盖（否则冻结列不再吸左，压掉 #1121 / #1231 规则）。 */
 .dashboard-panel .ds-table thead th.dashboard-panel__th {
   position: relative;
 }
-/* 冻结首列（sticky）已形成定位包含块：重声明 sticky 压回上面的 relative（特异性更高） */
+/* 冻结列（sticky）已形成定位包含块：重声明 sticky 压回上面的 relative（特异性更高） */
 .dashboard-panel .ds-table thead th.dashboard-panel__th.frozen {
   position: sticky;
 }
