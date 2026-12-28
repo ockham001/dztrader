@@ -176,7 +176,7 @@ domain 清单与挂载实例：
 
 - dzweb 后台按触发源 + **5 秒滑动去抖** + **30 秒周期兜底** 做全量评估（启动后尽快完成首轮），全部在 dzweb 计算；触发表、去抖/兜底与逻辑持仓镜像/启动同步屏障见《帧契约：策略》与 ADR 0091。
 - 每次全量评估产生**完整替换载荷**；相对最近一次已发布载荷（忽略 `evaluated_at`）内容发生变化时更新镜像并广播完整载荷（`snapshot` 与增量同形状）；无变化不重复广播，镜像保持最近一次已发布载荷，`snapshot` 可恢复该载荷。
-- 检查键 `md` / `td` / `stg` 从非异常（`normal` / `unknown` / 未见）变为 `warn` 时，经既有 `notify_ui` 写一条记录（`source=dzweb`、`level=warning`、`popup=false`、`timestamp` 为当前 Unix 秒、可读中文概述）；连续 `warn` 不重复写，恢复后再次进入 `warn` 可再写，`unknown` 跃迁不写，不弹 toast。
+- 检查键 `md` / `td` / `stg` 从非异常（`normal` / `unknown` / 未见）变为 `warn` 时，经既有 `notify_ui` 写一条记录（`source=dzweb`、`level=warning`、`popup=false`、`timestamp` 为当前 Unix 秒、按《帧契约：UI 通知》「文案规范」写中文摘要：同类聚合、不带引导语，如 `交易账户登录未就绪：<账户 ID 列表> 已超过登录宽限期`、`策略持仓不匹配：账户 <账户 ID 列表> 共 <N> 个合约`）；连续 `warn` 不重复写，恢复后再次进入 `warn` 可再写，`unknown` 跃迁不写，不弹 toast。
 - 重连由 `snapshot` 恢复最近一份；本域不进 `td_recent`，不新增 REST 基线。
 
 **载荷（`data` / `snapshot` 域值）**：
@@ -188,7 +188,7 @@ domain 清单与挂载实例：
 | `positions_reason` | string | 否 | `positions_ready=false` 时的降级原因码（短机器码，说明未评估 / 逻辑持仓未就绪 / 交易库不可读等原因）；`positions_ready=true` 时省略 |
 | `checks` | object | 是 | `{ md, td, stg }`，三项始终出现；每项 `{ level, issues }` |
 | `checks.{md,td,stg}.level` | string | 是 | `"normal"` \| `"warn"` \| `"unknown"`；由该检查的 `issues` 聚合：任一 `warn` → `warn`；否则任一 `unknown` → `unknown`；否则 `normal`。`unknown` 不得冒充 `normal` |
-| `checks.{md,td,stg}.issues` | array\<object\> | 是 | 检查项列表；每项 `{ key, level, text }`：`key` = 稳定 `snake_case` 机器标识；`level` ∈ `"warn"` \| `"unknown"`；`text` = 可读中文展示文本（含账户/合约/预期/实际等必要字段） |
+| `checks.{md,td,stg}.issues` | array\<object\> | 是 | 检查项列表；每项 `{ key, level, text }`：`key` = 稳定 `snake_case` 机器标识；`level` ∈ `"warn"` \| `"unknown"`；`text` = 中文可读展示文案（遵守下方「文案规范」，保留账户 / 合约 / 预期 / 实际等排障细节） |
 | `positions` | array\<object\> | 是 | 持仓匹配项列表，按 `(account_id, instrument_id)` 升序；`positions_ready=false` 时可为空数组 |
 
 `positions[]` 条目：
@@ -209,6 +209,7 @@ domain 清单与挂载实例：
 - **降级**：交易库不可读/查询失败、逻辑持仓镜像未完成同步或尚未评估 → `positions_ready=false`（可带 `positions_reason`）、`positions` 为空数组、`checks.stg.level="unknown"`（附原因 issue），**不得伪造 0 或匹配**。
 - **`checks.md` / `checks.td`（登录窗口检查）**：仅当对应网关 `auto_login.enabled=true` 且本地时间在任一 `[login_time, logout_time)` 会话区间（含跨午夜 `[login_time, 24:00) ∪ [00:00, logout_time)`）内才检查；从当前区间 `login_time` 起 60 秒宽限；宽限后仍未就绪、区间内掉线/未 Ready → `warn`；进入登录失败态立即 `warn`（不等宽限）；区间外或 `enabled=false` → 无告警；TD 只检查启用账户；无可用排程/状态镜像或尚未完成首轮评估 → `unknown`。
 - **`checks.stg`（持仓匹配检查）**：存在 `mismatched` 项 → `warn` 并输出逐项可读 `issues`（账户/合约/实际净仓/策略净仓/差值等）；全部已评估项匹配 → `normal`；存在 `unknown`、逻辑持仓未就绪或 `positions_ready=false` 且无 `warn` → `unknown`。
+- **文案规范（#1229）**：`issues[].text` 必须是面向交易员 / 盯盘员的中文可读展示文案——中文自然句、状态用中文界面词（如加载合约、确认结算单、就绪），不得出现 `key=value` / `state=`、英文状态枚举、内部进程名（如网关进程名）或 `GLOSSARY.md` 的避免词；术语按 `GLOSSARY.md`（交易接口、行情源、交易账户、会话区间、登录宽限期、持仓差值、策略净仓等）；保留账户 ID、合约、状态中文名、进度当前 / 总、差值、失败原因等排障细节。未知级 issue 文本同规范（仍只进状态明细、不发通知）。`issues[].key` / `issues[].level` 与载荷结构不变（无新增帧类型、帧号或字段）。
 
 **前端消费**：新增 `system_alerts` store 消费 `snapshot` 的 `dztraderd.system_alerts` 与 `system_alerts` 增量消息，**全量替换**（幂等）；重连由 `snapshot` 恢复；首条到达前后端检查不参与（保持既有进程状态聚合）。顶栏 MD/TD/STG 合并规则与仪表盘持仓表消费义务见 §5 第 25 条；`positions` 字段是仪表盘「策略净仓 / 持仓差值」列的**唯一**数据来源，不改 `/api/td/positions` 行 schema（契约 rest §2.9.4 / §4）。
 
@@ -334,18 +335,28 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - **前端不重算**：检查级别、持仓匹配与差值全部由 dzweb 后台评估；顶栏 MD/TD/STG 在进程状态即时聚合（Running 正常 / Starting·Stopping 警告 / Stopped·Crashed 故障 / 无匹配进程未知）基础上合并对应 `checks.{md,td,stg}`，合并优先级 `danger > warn > unknown > normal`；后端检查 `unknown` 而进程正常时最终为 `unknown`，绝不冒充正常；三枚徽章可点击/键盘/触摸打开统一明细面板，列出进程问题与后端检查 `issues`（中文文案），`normal`/`unknown` 有可读说明，支持 Esc 关闭并把焦点还原到触发徽章。
     - **仪表盘持仓表**：`策略净仓` 显示 `strategy_net`、`持仓差值` 显示 `position_diff`，数据来源为 `system_alerts.positions`（不改 `/api/td/positions` 行 schema）；行集合 = 现有实际持仓分组行与 `system_alerts.positions` 的并集（仅策略逻辑非零时生成合成行，账户净仓为 0）；按 `(account_id, instrument_id)` 稳定排序；`positions_ready=false`、项 `status="unknown"` 或评估结果中缺失对应项时两列显示 `—`，不得显示 0 或宣称匹配；`positions` 中未包含的当前实际持仓行按未知显示；非 0 差值沿用既有涨跌色与预警图标，0 无标记，不新增锁仓标记。
 
+26. **重连后的数据面恢复**（#1229；§6；ADR 0096）：重连成功 = 连接恢复 + 数据面恢复完成。前端在连接恢复入口统一触发一次数据面恢复（不为每个组件各挂一份连接状态监听），约束如下：
+    - **已初始化 / 活跃 REST 基线重拉并清旧错**：策略列表、数据浏览器、系统设置、访问控制（用户 / 安全配置 / 黑名单 / 白名单 / 登录历史等）、监控历史 / 趋势、日志文件列表与当前内容、数据提供商 / 导入、交易数据页初始化、交易账户注册表等数据源，在自身已初始化（页面已打开 / 已有数据请求）时自动重拉并清除旧错误；未打开（未初始化）的页面不请求、不轮询；同一数据源在一次重连中只刷新一次；各 store 既有退避重试 / 轮询保留。
+    - **镜像即用、REST 兜底**：镜像域（含 `process_config` / `process_status` 派生的策略列表）到达即视为对应数据就绪，并清除与之矛盾的旧 REST 错误；一次 `GET /api/strategies` 失败不得遮住已恢复的镜像策略；重连后仍补拉一次策略列表 REST 作刷新与无 WS 兜底；策略卡片错误态提供「重试」。
+    - **交易记录**：委托 / 成交 / 持仓 / 资金已初始化 store 在 `snapshot` + `td_recent` 补发之后重拉 REST 基线（权威，第 7 条）；`td_recent` 为空（含 dzweb 重启后）仍以 REST 基线恢复。
+    - **通知基线补拉**：重连后重读 `GET /api/notifications`（契约 rest §2.6），把断线期间新产生的通知并入消息中心并标未读；本地已有通知保持原已读 / 未读状态；**不补发旧即时提示**（toast 仍只由实时通知触发）；消息中心必达面、去重 / 冷却与 100 条缓存 + dzweb 重启清空边界不变（契约 notify-ui）。
+    - **日志**：重连后刷新日志文件列表与当前查看文件内容；已打开的日志 tail 重载当前文件并重新订阅 tail，补齐断线期间写入的行（不得以重连时刻文件末尾为起点静默丢行）；未打开日志页不主动拉取。
+    - **策略控制台**：仍打开时重拉最新历史页并重新订阅 `subscribe_strategy_output`（§6）。
+
 ---
 
 ## 6. 重连语义
 
+- **重连成功 = 连接恢复 + 数据面恢复完成**（ADR 0096）：连接恢复 = `onopen`、按最新访问令牌恢复当前用户（遇 401 走共享刷新重试，契约 rest §1）、收到服务端重推的 `snapshot` 与一次 `td_recent`；数据面恢复 = §5 第 26 条的全部义务完成（已初始化 / 活跃 REST 基线重拉并清旧错、镜像即用、通知基线补发合并、已打开日志 tail 补齐、策略控制台重订阅）。
 - 客户端退避重连：指数退避并加随机抖动，3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。每次建连读取最新访问令牌。重连参数为实现细节，非协议。
 - 认证失效与普通关闭：`error` 消息 `auth failed` 视为认证失效，先尝试静默刷新一次（`POST /api/auth/refresh`）再重连；只有刷新失败（刷新令牌过期/吊销/被拒）或刷新成功但重试仍 401 才清会话并跳登录（契约 rest §1/§4，ADR 0094）。网络断开、服务端重启、浏览器休眠/页面隐藏导致的普通连接关闭**永不清会话**，按上条退避重连。
 - 恢复探活：注册 `visibilitychange`（转为 visible）、`focus`、`online` 监听——WS 未处于 OPEN 或距上次 pong 已超时，立即关闭旧连接并重置退避重连；WS 为 OPEN 但心跳陈旧则立即发一次 ping。监听器生命周期跟随 WS 客户端实例，不重复注册。
-- 重连成功（`onopen`）后：重置退避，并按最新访问令牌刷新当前用户（遇 401 走共享刷新重试，契约 rest §1）；服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
+- 连接恢复（`onopen`）后：重置退避，并按最新访问令牌刷新当前用户（遇 401 走共享刷新重试，契约 rest §1）；服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并按 §5 第 26 条完成数据面恢复——已初始化 / 活跃的 REST 基线重拉并清旧错（含行情源列表、策略列表、数据浏览器、系统设置、访问控制、监控历史 / 趋势、日志文件与内容、数据提供商 / 导入、交易数据页初始化、交易账户注册表等），通知基线补拉合并标未读且不补发旧即时提示，已打开日志 tail 重载补齐；交易数据基线（委托 / 成交 / 持仓 / 资金 / 统计，契约 rest §2.9）在 `td_recent` 补发后重拉（补发仅作加速、可为空，REST 基线为权威）。
 - 连接状态提示沿用现有 AppShell/Topbar 行为；重连/静默刷新期间不强制跳登录页。服务端不因客户端心跳缺失踢线不变（§1）。
-- 重连成功收到 `snapshot` 后：若策略控制台仍打开，须重拉最新历史页并重新发送 `subscribe_strategy_output`（旧连接的策略输出订阅不延续）；`strategy_console_config` 由快照全量补齐。
+- 连接恢复收到 `snapshot` 后：若策略控制台仍打开，须重拉最新历史页并重新发送 `subscribe_strategy_output`（旧连接的策略输出订阅不延续）；`strategy_console_config` 由快照全量补齐。
 - `system_alerts` 由 `snapshot` 的 `dztraderd.system_alerts` 全量恢复最近一份已发布载荷；该域没有 `td_recent` 式补发环，也不新增 REST 基线。
 - 镜像不被前端本地缓存：断连期间错过的增量消息由重连后的 `snapshot` 全量补齐。交易记录不在镜像中：断连期间错过的交易事件由 td_recent 补发 + REST 基线重拉收敛（补发有界，基线是权威）。
+- 既有退避重连、认证失效与普通关闭处理、恢复探活、令牌恢复与 `snapshot` + `td_recent` 语义保持（ADR 0094）；本次口径同步不新增、不修改任何帧类型、帧号或 payload 字段。
 
 ---
 
