@@ -81,8 +81,9 @@
  * - 过滤行不渲染运算符下拉，改为「起始 / 结束」上下两行 `YYYY-MM-DD` 输入框；两端空 =
  *   无日期条件、单起始 = `ge`、单结束 = `le`、两端 = `between`（闭区间）；
  * - 起始 > 结束 / 非法日历日 / 坏格式前端阻止提交（不发请求、保留上一次已提交过滤；
- *   后端 400 兜底）；`datetime` 列输入处提示 UTC 日界，发送值原样 `YYYY-MM-DD`（不做
- *   本地时区换算）。
+ *   后端 400 兜底）；`datetime` 列的 UTC 日界语义由占位符 `YYYY-MM-DD（UTC）` 与输入
+ *   的 `title` / `aria-label` 承担（#1230 去掉独立占行的可见 hint），发送值原样
+ *   `YYYY-MM-DD`（不做本地时区换算）。
  *
  * #1075 增补（窄屏顺序加载；契约 rest §2.11 / §2.11.1 / §4）：
  * - 窄屏 / 矮屏条件与布局同条件 `(max-width: 1024px), (max-height: 600px)`（dashboard.css）；
@@ -661,10 +662,17 @@ function dateFilterPlaceholder(column: DataBrowserColumn): string {
   return column.format === 'datetime' ? 'YYYY-MM-DD（UTC）' : 'YYYY-MM-DD'
 }
 
-/** 日期输入框可访问名称：含列名与「起始 / 结束」；`datetime` 列注明 UTC */
+/** 日期输入框可访问名称：含列名与「起始 / 结束」；`datetime` 列注明 UTC 日界（结束含当天全天） */
 function dateFilterLabel(column: DataBrowserColumn, bound: '起始' | '结束'): string {
-  const suffix = column.format === 'datetime' ? '（UTC）' : ''
+  const suffix = column.format === 'datetime' ? '（UTC 日界，结束含当天全天）' : ''
   return `${column.name} ${bound}日期${suffix}`
+}
+
+/** 日期输入框悬停说明：`datetime` 列注明 UTC 日界与结束含当天全天语义 */
+function dateFilterTitle(column: DataBrowserColumn): string {
+  return column.format === 'datetime'
+    ? '按 UTC 日界（结束含当天全天），格式 YYYY-MM-DD'
+    : '格式 YYYY-MM-DD'
 }
 
 /** 某列可用的运算符集合：text 6 种 / integer+real 7 种（契约 rest §2.11.3） */
@@ -1070,13 +1078,15 @@ onBeforeUnmount(() => {
                 :style="columnWidthStyle(column)"
               >
                 <!-- 日期列（#1074 / 契约 rest §4）：不渲染运算符下拉，起始 / 结束上下两行；
-                     格式 YYYY-MM-DD；datetime 列在输入处提示 UTC 日界（不做本地时区换算） -->
+                     格式 YYYY-MM-DD；datetime 列 UTC 日界语义由占位符与 title / aria-label
+                     承担（#1230 起不再渲染独立占行的 hint；不做本地时区换算） -->
                 <template v-if="isDateColumn(column)">
                   <span class="data-view__filter-dates">
                     <input
                       class="data-view__filter-input"
                       type="text"
                       :placeholder="dateFilterPlaceholder(column)"
+                      :title="dateFilterTitle(column)"
                       :data-test="`data-filter-date-start-${column.name}`"
                       :aria-label="dateFilterLabel(column, '起始')"
                       :value="filterInputFor(column).low"
@@ -1087,6 +1097,7 @@ onBeforeUnmount(() => {
                       class="data-view__filter-input"
                       type="text"
                       :placeholder="dateFilterPlaceholder(column)"
+                      :title="dateFilterTitle(column)"
                       :data-test="`data-filter-date-end-${column.name}`"
                       :aria-label="dateFilterLabel(column, '结束')"
                       :value="filterInputFor(column).high"
@@ -1094,11 +1105,6 @@ onBeforeUnmount(() => {
                       @keydown.enter.prevent="handleFilterCommitNow(column)"
                     >
                   </span>
-                  <span
-                    v-if="column.format === 'datetime'"
-                    class="data-view__filter-hint"
-                    :data-test="`data-filter-date-hint-${column.name}`"
-                  >按 UTC 日界（结束含当天全天）</span>
                 </template>
 
                 <template v-else>
@@ -1640,22 +1646,11 @@ onBeforeUnmount(() => {
 }
 
 /* 日期列（#1074）：起始 / 结束上下两行；输入外观沿用 .data-view__filter-input。
-   `flex: 0 0 auto` 覆盖横向 between 用的 `flex: 1 1 0`——列向 flex 下 basis:0 会把 24px 高压成 0。 */
+   基类输入 `flex: 0 0 auto`（#1230），列向 flex 下不被拉伸也不塌缩，保持 24px 高。 */
 .data-view__filter-dates {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-4);
-}
-
-.data-view__filter-dates .data-view__filter-input {
-  flex: 0 0 auto;
-}
-
-/* datetime 列的 UTC 提示（契约 rest §4）：小字 tertiary 色，不抢输入框主层级 */
-.data-view__filter-hint {
-  color: var(--text-tertiary);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
 }
 
 .data-view__filter-select {
@@ -1672,8 +1667,10 @@ onBeforeUnmount(() => {
   line-height: var(--body-xs-line-height);
 }
 
+/* 普通单值输入 / 日期输入固定在 24px 档，不在列向容器里 grow（#1230）；
+   只有 `between` 横向范围容器内的两输入由下方规则均分宽度。 */
 .data-view__filter-input {
-  flex: 1 1 0;
+  flex: 0 0 auto;
   width: 100%;
   height: 24px;
   min-width: 0;
@@ -1685,6 +1682,10 @@ onBeforeUnmount(() => {
   font-family: var(--body-base-font-family);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
+}
+
+.data-view__filter-range .data-view__filter-input {
+  flex: 1 1 0;
 }
 
 .data-view__body {
