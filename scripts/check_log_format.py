@@ -42,7 +42,7 @@ prose** —— 它是异常兜底日志格式串的 prose 部分；第二实参 
 （当前只有 `strategies/demo`），与 `libs/strategy_api`（header-only 框架）同属策略面的
 `std::cerr` 诊断出口——只扫前两者时，策略自己写的 stderr 文案不在门禁内（现状 2 处，均已
 合规；扩面是防回归，不是清债）。`strategies/demo/tests/` 同为扫描对象，但那里目前只有
-对输出文本的**断言**（`any_line("[error] ", "reason=…")`），不含日志调用站点，所以这层
+对输出文本的**断言**（如 `has_line("未知命令：bogus，输入 help 查看命令列表")`），不含日志调用站点，所以这层
 覆盖是「形态上在范围内」，不等于测试断言本身被校验。
 
 用法:

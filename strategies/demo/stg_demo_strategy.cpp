@@ -20,11 +20,11 @@ namespace dztrader::demo {
 
 namespace {
 
-/// UI 输出行格式: 行首 ASCII 类别标签 + key=value + 中文正文;
-/// 含空格的值加双引号。类别集见契约 strategy (UI_INPUT/OUTPUT_UI 无固定 schema,
-/// 格式由策略自行约定; 稳定锚点供测试/冒烟机器断言)。
+/// UI 输出格式: 中文自然句 / 对齐帮助列表; 无 [tag] 前缀、无 key=value、
+/// 无英文枚举括号。OUTPUT_UI 无固定 schema, 文本格式由策略自行约定;
+/// 中文句首锚点 (如「委托回报：」「策略身份：」) 供测试/冒烟机器断言。
 
-constexpr std::string_view kOrderUsage = "order <账户> <合约> <价格> <手数> [long|short]";
+constexpr std::string_view kOrderUsage = "order <账户> <合约> <价格> <手数> [买|卖]";
 
 /// 行情源名: SDK 不提供查询 API; master 注入 DZTRADER_MD_SOURCE,
 /// dz_init 成功即保证已注入且非空 (缺失/为空返回 DZ_EC_MD_SOURCE_NOT_CONFIGURED)。
@@ -77,12 +77,12 @@ bool parse_positive_size(std::string_view text, std::size_t& out) {
     return true;
 }
 
-/// 逗号连接 (instruments 列表输出)
-std::string join_csv(const std::vector<std::string>& parts) {
+/// 顿号连接 (instruments 列表输出)
+std::string join_list(const std::vector<std::string>& parts) {
     std::string joined;
     for (const auto& part : parts) {
         if (!joined.empty()) {
-            joined += ',';
+            joined += "、";
         }
         joined += part;
     }
@@ -125,61 +125,119 @@ std::string format_date(DzDate date) {
                        static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
 }
 
+/// 固定 2 位小数 + 千分位分组 (locale 无关: std::format 默认 C locale, 再手工插逗号)
+std::string format_grouped2(double value) {
+    const std::string fixed = std::format("{:.2f}", value);
+    const bool negative = !fixed.empty() && fixed.front() == '-';
+    const std::string_view body =
+        negative ? std::string_view(fixed).substr(1) : std::string_view(fixed);
+    const std::size_t dot = body.find('.');
+    const std::string_view integer = dot == std::string_view::npos ? body : body.substr(0, dot);
+    const std::string_view fraction =
+        dot == std::string_view::npos ? std::string_view{} : body.substr(dot);
+    std::string grouped;
+    grouped.reserve(fixed.size() + integer.size() / 3 + 1);
+    if (negative) {
+        grouped += '-';
+    }
+    const std::size_t head = integer.size() % 3;
+    for (std::size_t i = 0; i < integer.size(); ++i) {
+        if (i != 0 && i >= head && (i - head) % 3 == 0) {
+            grouped += ',';
+        }
+        grouped += integer[i];
+    }
+    grouped += fraction;
+    return grouped;
+}
+
+/// 委托/成交/下单句方向词
 const char* direction_name(DzDirection direction) {
     switch (direction) {
         case DZ_DIRECTION_LONG:
-            return "long(买)";
+            return "买入";
         case DZ_DIRECTION_SHORT:
-            return "short(卖)";
+            return "卖出";
         default:
-            return "net(净)";
+            return "净";
+    }
+}
+
+/// 持仓信息方向词
+const char* position_direction_name(DzDirection direction) {
+    switch (direction) {
+        case DZ_DIRECTION_LONG:
+            return "多";
+        case DZ_DIRECTION_SHORT:
+            return "空";
+        default:
+            return "净";
     }
 }
 
 const char* position_effect_name(DzPositionEffect effect) {
     switch (effect) {
         case DZ_POSITION_EFFECT_OPEN:
-            return "open(开仓)";
+            return "开仓";
         case DZ_POSITION_EFFECT_CLOSE:
-            return "close(平仓)";
+            return "平仓";
         case DZ_POSITION_EFFECT_CLOSE_TODAY:
-            return "close_today(平今)";
+            return "平今";
         case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
-            return "close_yestday(平昨)";
+            return "平昨";
         default:
-            return "auto(自动)";
+            return "自动";
     }
 }
 
 const char* order_status_name(DzOrderStatus status) {
     switch (status) {
         case DZ_ORDER_SUBMITTING:
-            return "SUBMITTING(提交中)";
+            return "已提交";
         case DZ_ORDER_NOT_TRADED:
-            return "NOT_TRADED(未成交)";
+            return "未成交";
         case DZ_ORDER_PART_TRADED:
-            return "PART_TRADED(部分成交)";
+            return "部分成交";
         case DZ_ORDER_ALL_TRADED:
-            return "ALL_TRADED(全部成交)";
+            return "已全部成交";
         case DZ_ORDER_CANCELLED:
-            return "CANCELLED(已撤销)";
+            return "已撤销";
         case DZ_ORDER_REJECTED:
-            return "REJECTED(拒单)";
+            return "已拒单";
         default:
-            return "UNKNOWN(未知)";
+            return "未知";
+    }
+}
+
+const char* price_type_name(DzPriceType price_type) {
+    switch (price_type) {
+        case DZ_PRICE_LIMIT:
+            return "限价";
+        case DZ_PRICE_MARKET:
+            return "市价";
+        case DZ_PRICE_STOP:
+            return "止损";
+        case DZ_PRICE_FAK:
+            return "FAK";
+        case DZ_PRICE_FOK:
+            return "FOK";
+        case DZ_PRICE_RFQ:
+            return "询价";
+        default:
+            return "未知";
     }
 }
 
 const char* account_state_name(DzAccountState state) {
     switch (state) {
         case DZ_ACCOUNT_OFFLINE:
-            return "offline(离线)";
+            return "离线";
         case DZ_ACCOUNT_LOGGING_IN:
-            return "logging_in(登录中)";
+            return "登录中";
         case DZ_ACCOUNT_READY:
-            return "ready(就绪)";
+            return "就绪";
         default:
-            return "unknown(未知)";
+            return "未知";
     }
 }
 
@@ -196,12 +254,38 @@ std::string format_price(double price) {
 }
 
 std::string format_tick_line(const DzTick& tick) {
-    return std::format(
-        "[tick] instrument={} time={} last={} volume={} bid1={}/{} ask1={}/{} "
-        "oi={} 缓存行情",
-        tick.instrument_id, format_time(tick.time, tick.subseconds), format_price(tick.last_price),
-        tick.volume, format_price(tick.bid_price[0]), tick.bid_volume[0],
-        format_price(tick.ask_price[0]), tick.ask_volume[0], tick.open_interest);
+    return std::format("行情 {} 时间 {} 最新价 {} 成交量 {} 买一 {}/{} 卖一 {}/{} 持仓量 {}",
+                       tick.instrument_id, format_time(tick.time, tick.subseconds),
+                       format_price(tick.last_price), tick.volume, format_price(tick.bid_price[0]),
+                       tick.bid_volume[0], format_price(tick.ask_price[0]), tick.ask_volume[0],
+                       tick.open_interest);
+}
+
+/// 显示宽度: ASCII 1 列、非 ASCII 2 列 (UTF-8 按码点计)
+std::size_t display_width(std::string_view text) {
+    std::size_t width = 0;
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if ((byte & 0xC0) == 0x80) {
+            continue;  // UTF-8 续字节不属于新码点
+        }
+        width += byte < 0x80 ? std::size_t{1} : std::size_t{2};
+    }
+    return width;
+}
+
+/// help 对齐行: `"  " + command` 补空格到 39 显示列 (超宽不补), 再拼 `"  " + desc`
+std::string format_help_line(std::string_view command, std::string_view description) {
+    constexpr std::size_t kCommandWidth = 39;
+    std::string line = "  ";
+    line += command;
+    const std::size_t width = display_width(line);
+    if (width < kCommandWidth) {
+        line.append(kCommandWidth - width, ' ');
+    }
+    line += "  ";
+    line += description;
+    return line;
 }
 
 }  // namespace
@@ -209,7 +293,7 @@ std::string format_tick_line(const DzTick& tick) {
 void DemoStrategy::on_start(DzContext* ctx) {
     ctx_ = ctx;
     emit_line(std::format(
-        "[ready] strategy={} md_source={} sdk={} home={} 示例策略就绪，输入 help 查看命令",
+        "策略就绪：策略 ID {}，行情源 {}，SDK 版本 {}，策略目录 {}，输入 help 查看命令列表",
         dz_strategy_id(ctx), md_source_name(), dz_version_string(), dz_strategy_home(ctx)));
 }
 
@@ -217,8 +301,8 @@ void DemoStrategy::on_stop() {
     if (ctx_ == nullptr) {
         return;
     }
-    emit_line(std::format("[stop] strategy={} reason={} 策略已停止", dz_strategy_id(ctx_),
-                          quit_ ? "self" : "shutdown"));
+    emit_line(std::format("策略已停止：策略 ID {}，原因：{}", dz_strategy_id(ctx_),
+                          quit_ ? "主动退出" : "收到停止指令"));
 }
 
 void DemoStrategy::on_ui_input(std::string_view data) { handle_command(data); }
@@ -236,42 +320,44 @@ void DemoStrategy::on_tick(const DzTick& tick) {
 }
 
 void DemoStrategy::on_order_report(const DzOrderReport& report) {
-    emit_line(std::format(
-        "[report] order_id={} strategy={} account={} instrument={} direction={} price_type={} "
-        "price={:.3f} volume={} traded={} status={} remark=\"{}\"",
-        report.order_id, report.strategy_id, report.account_id, report.instrument_id,
-        direction_name(report.direction), static_cast<int>(report.price_type), report.price,
-        report.volume, report.volume_traded, order_status_name(report.status), report.remark));
+    const std::string_view remark(report.remark);
+    const std::string id_note =
+        remark.empty() ? std::format("（委托号 {}）", report.order_id)
+                       : std::format("（委托号 {}，备注：{}）", report.order_id, remark);
+    emit_line(std::format("委托回报：账户 {} 合约 {} {}{} {:.3f}，{}/{} 手{}", report.account_id,
+                          report.instrument_id, direction_name(report.direction),
+                          price_type_name(report.price_type), report.price, report.volume_traded,
+                          report.volume, order_status_name(report.status)) +
+              id_note);
 }
 
 void DemoStrategy::on_trade_report(const DzTradeReport& report) {
-    emit_line(std::format(
-        "[trade] trade_id={} order_id={} account={} instrument={} direction={} effect={} "
-        "price={:.3f} volume={} 成交回报",
-        report.trade_id, report.order_id, report.account_id, report.instrument_id,
-        direction_name(report.direction), position_effect_name(report.position_effect),
-        report.price, report.volume));
+    emit_line(
+        std::format("成交回报：账户 {} 合约 {} {}{} {} 手，成交价 {:.3f}（成交号 {}，委托号 {}）",
+                    report.account_id, report.instrument_id, direction_name(report.direction),
+                    position_effect_name(report.position_effect), report.volume, report.price,
+                    report.trade_id, report.order_id));
 }
 
 void DemoStrategy::on_position_info(const DzPositionInfo& info) {
-    emit_line(std::format(
-        "[position] account={} instrument={} direction={} volume={} frozen={} price={:.3f} "
-        "持仓信息",
-        info.account_id, info.instrument_id, direction_name(info.direction), info.volume,
-        info.frozen_volume, info.price));
+    emit_line(std::format("持仓信息：账户 {} 合约 {} 持仓方向 {}，{} 手，冻结 {} 手，均价 {:.3f}",
+                          info.account_id, info.instrument_id,
+                          position_direction_name(info.direction), info.volume, info.frozen_volume,
+                          info.price));
 }
 
 void DemoStrategy::on_trading_account(const DzTradingAccount& account) {
-    emit_line(
-        std::format("[account] action=fund account={} balance={:.2f} available={:.2f} "
-                    "frozen={:.2f} margin={:.2f} commission={:.2f} 资金信息",
-                    account.account_id, account.balance, account.available, account.frozen,
-                    account.margin, account.commission));
+    emit_line(std::format("账户 {} 资金：权益 {}，可用 {}，冻结 {}，保证金 {}，手续费 {}",
+                          account.account_id, format_grouped2(account.balance),
+                          format_grouped2(account.available), format_grouped2(account.frozen),
+                          format_grouped2(account.margin), format_grouped2(account.commission)));
 }
 
 void DemoStrategy::on_account_status(const DzAccountStatus& status) {
-    emit_line(std::format("[account] action=status account={} gateway={} state={} date={}",
-                          status.account_id, status.gateway_name, account_state_name(status.state),
+    const std::string_view gateway(status.gateway_name);
+    const std::string_view gateway_text = gateway.empty() ? std::string_view("-") : gateway;
+    emit_line(std::format("账户状态：账户 {}，来源 {}，状态 {}，交易日 {}", status.account_id,
+                          gateway_text, account_state_name(status.state),
                           format_date(status.date)));
 }
 
@@ -284,8 +370,7 @@ void DemoStrategy::on_error(DzErrorCode errcode, std::string_view message) {
                   << '\n';
         return;
     }
-    emit_line(std::format("[error] source=engine errcode={} message=\"{}\" 引擎回调异常",
-                          static_cast<int>(errcode), message));
+    emit_line(std::format("引擎回调异常：{}（错误码 {}）", message, static_cast<int>(errcode)));
 }
 
 void DemoStrategy::handle_command(std::string_view input) {
@@ -294,7 +379,7 @@ void DemoStrategy::handle_command(std::string_view input) {
     }
     const std::vector<std::string_view> tokens = split_ws(input);
     if (tokens.empty()) {
-        emit_line("[error] reason=empty_command 空命令，输入 help 查看命令列表");
+        emit_line("空命令：输入 help 查看命令列表");
         return;
     }
     const std::string_view cmd = tokens.front();
@@ -314,7 +399,7 @@ void DemoStrategy::handle_command(std::string_view input) {
     } else if (cmd == "quit") {
         cmd_quit(args);
     } else {
-        emit_error(cmd, "unknown_command", "未知命令，输入 help 查看命令列表");
+        emit_line(std::format("未知命令：{}，输入 help 查看命令列表", cmd));
     }
 }
 
@@ -322,36 +407,42 @@ void DemoStrategy::cmd_help(std::span<const std::string_view> args) {
     if (emit_error_on_extra_args("help", args)) {
         return;
     }
-    static constexpr std::string_view kHelpLines[] = {
-        "[info] command=help desc=显示命令列表",
-        "[info] command=info desc=显示策略身份与运行环境",
-        "[info] command=\"md add <合约...>\" desc=增量订阅合约",
-        "[info] command=\"md del <合约...>\" desc=退订合约并清空该合约 tick 缓存",
-        "[info] command=\"md list\" desc=显示当前订阅集合",
-        "[info] command=\"md dump [n]\" desc=输出最近缓存 tick (每合约上限 100 条, "
-        "每合约时间正序, n 限制每合约条数)",
-        "[info] command=\"order <账户> <合约> <价格> <手数> [long|short]\" desc=下限价开仓单",
-        "[info] command=\"cancel <账户> <订单ID>\" desc=发送撤单请求",
-        "[info] command=\"account [账户]\" desc=查询账户登录状态 (缺省=全部账户)",
-        "[info] command=quit desc=退出策略 (exit 0)",
+    struct HelpEntry {
+        std::string_view command;
+        std::string_view description;
     };
-    for (const std::string_view line : kHelpLines) {
-        emit_line(line);
+    static constexpr HelpEntry kHelpEntries[] = {
+        {"help", "显示本帮助"},
+        {"info", "显示策略身份与运行环境"},
+        {"md list", "查看当前订阅合约"},
+        {"md add <合约...>", "订阅合约"},
+        {"md del <合约...>", "退订合约并清空行情缓存"},
+        {"md dump [n]", "查看缓存行情（每合约最多 n 条，时间正序）"},
+        {"order <账户> <合约> <价格> <手数> [买|卖]", "下限价开仓单"},
+        {"cancel <账户> <订单ID>", "撤单"},
+        {"account [账户]", "查询账户登录状态（不填为全部账户）"},
+        {"quit", "退出策略"},
+    };
+    std::string text = "可用命令：";
+    for (const HelpEntry& entry : kHelpEntries) {
+        text += '\n';
+        text += format_help_line(entry.command, entry.description);
     }
+    emit_line(text);  // help 单帧多行
 }
 
 void DemoStrategy::cmd_info(std::span<const std::string_view> args) {
     if (emit_error_on_extra_args("info", args)) {
         return;
     }
-    emit_line(std::format("[info] strategy={} md_source={} sdk={} home={} 示例策略身份",
+    emit_line(std::format("策略身份：策略 ID {}，行情源 {}，SDK 版本 {}，策略目录 {}",
                           dz_strategy_id(ctx_), md_source_name(), dz_version_string(),
                           dz_strategy_home(ctx_)));
 }
 
 void DemoStrategy::cmd_md(std::span<const std::string_view> args) {
     if (args.empty()) {
-        emit_error("md", "missing_subcommand", "缺少子命令，用法: md add|del|list|dump");
+        emit_line("缺少子命令：md，用法 md add|del|list|dump");
         return;
     }
     const std::string_view sub = args.front();
@@ -373,27 +464,25 @@ void DemoStrategy::cmd_md(std::span<const std::string_view> args) {
     }
     if (sub == "dump") {
         if (rest.size() > 1) {
-            emit_error("md dump", "unexpected_args", "用法: md dump [n]");
+            emit_line("参数过多：md dump，用法 md dump [n]");
             return;
         }
         std::size_t limit = 0;
         if (!rest.empty() && !parse_positive_size(rest.front(), limit)) {
-            emit_error("md dump", "invalid_count",
-                       std::format("n={} 条数必须为正整数", rest.front()));
+            emit_line(std::format("条数必须为正整数：{}", rest.front()));
             return;
         }
         emit_md_dump(limit);
         return;
     }
-    emit_error("md", "unknown_subcommand",
-               std::format("sub={} 子命令只支持 add|del|list|dump", sub));
+    emit_line(std::format("未知子命令：{}，md 仅支持 add、del、list、dump", sub));
 }
 
 void DemoStrategy::md_subscribe(std::span<const std::string_view> views, bool add) {
     const std::string_view action = add ? "add" : "del";
     const std::string cmd = std::format("md {}", action);
     if (views.empty()) {
-        emit_error(cmd, "missing_instrument", "缺少合约代码");
+        emit_line(std::format("缺少合约代码：{} 需要至少一个合约", cmd));
         return;
     }
     const std::vector<std::string> instruments = to_strings(views);
@@ -402,9 +491,8 @@ void DemoStrategy::md_subscribe(std::span<const std::string_view> views, bool ad
     const bool ok = add ? dz_subscribe(ctx_, pointers.data(), count, false)
                         : dz_unsubscribe(ctx_, pointers.data(), count);
     if (!ok) {
-        emit_error(
-            cmd, add ? "subscribe_failed" : "unsubscribe_failed",
-            std::format("errcode={} message=\"{}\"", static_cast<int>(dz_errcode()), dz_errmsg()));
+        emit_line(std::format("{}：{}（错误码 {}：{}）", add ? "订阅失败" : "退订失败",
+                              join_list(instruments), static_cast<int>(dz_errcode()), dz_errmsg()));
         return;
     }
     for (const auto& instrument : instruments) {
@@ -414,36 +502,35 @@ void DemoStrategy::md_subscribe(std::span<const std::string_view> views, bool ad
             tick_cache_.erase(instrument);
         }
     }
-    emit_line(std::format("[md] action={} count={} instruments={} {}", action, instruments.size(),
-                          join_csv(instruments), add ? "订阅请求已发送" : "退订请求已发送"));
+    emit_line(std::format("{}：{}（共 {} 个合约）", add ? "订阅请求已发送" : "退订请求已发送",
+                          join_list(instruments), instruments.size()));
 }
 
 void DemoStrategy::cmd_order(std::span<const std::string_view> args) {
     if (args.size() != 4 && args.size() != 5) {
-        emit_error("order", "invalid_arguments", std::format("usage=\"{}\"", kOrderUsage));
+        emit_line(std::format("参数错误：order 用法 {}", kOrderUsage));
         return;
     }
     const std::string account(args[0]);
     const std::string instrument(args[1]);
     double price = 0.0;
     if (!parse_double(args[2], price)) {
-        emit_error("order", "invalid_price", std::format("value={} 价格必须为数字", args[2]));
+        emit_line(std::format("价格必须为数字：{}", args[2]));
         return;
     }
     int64_t volume = 0;
     if (!parse_int64(args[3], volume) || volume <= 0 || volume > INT32_MAX) {
-        emit_error("order", "invalid_volume", std::format("value={} 手数必须为正整数", args[3]));
+        emit_line(std::format("手数必须为正整数：{}", args[3]));
         return;
     }
     DzDirection direction = DZ_DIRECTION_LONG;
     if (args.size() == 5) {
-        if (args[4] == "long") {
+        if (args[4] == "买" || args[4] == "long") {
             direction = DZ_DIRECTION_LONG;
-        } else if (args[4] == "short") {
+        } else if (args[4] == "卖" || args[4] == "short") {
             direction = DZ_DIRECTION_SHORT;
         } else {
-            emit_error("order", "invalid_direction",
-                       std::format("value={} 方向只能为 long 或 short", args[4]));
+            emit_line(std::format("方向必须为买或卖：{}", args[4]));
             return;
         }
     }
@@ -451,60 +538,55 @@ void DemoStrategy::cmd_order(std::span<const std::string_view> args) {
         dz_place_order(ctx_, account.c_str(), instrument.c_str(), direction, DZ_PRICE_LIMIT, price,
                        static_cast<DzVolume>(volume), DZ_POSITION_EFFECT_OPEN);
     if (order_id < 0) {
-        emit_error(
-            "order", "place_order_failed",
-            std::format("errcode={} message=\"{}\"", static_cast<int>(dz_errcode()), dz_errmsg()));
+        emit_line(std::format("下单失败：账户 {} 合约 {}（错误码 {}：{}）", account, instrument,
+                              static_cast<int>(dz_errcode()), dz_errmsg()));
         return;
     }
-    emit_line(
-        std::format("[order] action=order order_id={} account={} instrument={} "
-                    "direction={} price_type=limit price={:.3f} volume={} 开仓限价单已发送",
-                    order_id, account, instrument, direction_name(direction), price, volume));
+    emit_line(std::format("开仓限价单已发送：账户 {} 合约 {} {} {} 手，价格 {:.3f}（委托号 {}）",
+                          account, instrument, direction_name(direction), volume, price, order_id));
 }
 
 void DemoStrategy::cmd_cancel(std::span<const std::string_view> args) {
     if (args.size() != 2) {
-        emit_error("cancel", "invalid_arguments", "usage=\"cancel <账户> <订单ID>\"");
+        emit_line("参数错误：cancel 用法 cancel <账户> <订单ID>");
         return;
     }
     const std::string account(args[0]);
     int64_t order_id = 0;
     if (!parse_int64(args[1], order_id) || order_id < 0) {
-        emit_error("cancel", "invalid_order_id",
-                   std::format("value={} 订单ID 必须为非负整数", args[1]));
+        emit_line(std::format("订单ID 必须为非负整数：{}", args[1]));
         return;
     }
     if (!dz_cancel_order(ctx_, account.c_str(), static_cast<DzOrderId>(order_id))) {
-        emit_error(
-            "cancel", "cancel_failed",
-            std::format("errcode={} message=\"{}\"", static_cast<int>(dz_errcode()), dz_errmsg()));
+        emit_line(std::format("撤单失败：账户 {} 委托号 {}（错误码 {}：{}）", account, order_id,
+                              static_cast<int>(dz_errcode()), dz_errmsg()));
         return;
     }
-    emit_line(std::format("[order] action=cancel account={} order_id={} 撤单请求已发送", account,
-                          order_id));
+    emit_line(std::format("撤单请求已发送：账户 {}，委托号 {}", account, order_id));
 }
 
 void DemoStrategy::cmd_account(std::span<const std::string_view> args) {
     if (args.size() > 1) {
-        emit_error("account", "invalid_arguments", "usage=\"account [账户]\"");
+        emit_line("参数错误：account 用法 account [账户]");
         return;
     }
     const std::string account = args.empty() ? std::string{} : std::string(args.front());
     if (!dz_query_account_status(ctx_, account.empty() ? nullptr : account.c_str())) {
-        emit_error(
-            "account", "query_failed",
-            std::format("errcode={} message=\"{}\"", static_cast<int>(dz_errcode()), dz_errmsg()));
+        const std::string target =
+            account.empty() ? std::string("全部账户") : std::format("账户 {}", account);
+        emit_line(std::format("查询账户状态失败：{}（错误码 {}：{}）", target,
+                              static_cast<int>(dz_errcode()), dz_errmsg()));
         return;
     }
-    emit_line(std::format("[account] action=query account={} 查询已发送",
-                          account.empty() ? "all" : account));
+    emit_line(account.empty() ? std::string("账户状态查询已发送：全部账户")
+                              : std::format("账户状态查询已发送：账户 {}", account));
 }
 
 void DemoStrategy::cmd_quit(std::span<const std::string_view> args) {
     if (emit_error_on_extra_args("quit", args)) {
         return;
     }
-    emit_line("[info] action=quit 策略将退出");
+    emit_line("策略将退出");
     quit_ = true;  // 引擎每批事件泵后探测 should_exit, 进程以 exit 0 收尾
 }
 
@@ -513,23 +595,8 @@ bool DemoStrategy::emit_error_on_extra_args(std::string_view cmd,
     if (args.empty()) {
         return false;
     }
-    emit_error(cmd, "unexpected_args", "该命令不接受参数");
+    emit_line(std::format("命令不接受参数：{}", cmd));
     return true;
-}
-
-void DemoStrategy::emit_error(std::string_view cmd,
-                              std::string_view reason,
-                              std::string_view detail) {
-    // 含空格的命令名 (如 md add) 加双引号, 与 key=value 值含空格时的引用规则一致
-    const std::string cmd_field = cmd.find(' ') == std::string_view::npos
-                                      ? std::format("cmd={}", cmd)
-                                      : std::format("cmd=\"{}\"", cmd);
-    std::string line = std::format("[error] {} reason={}", cmd_field, reason);
-    if (!detail.empty()) {
-        line += ' ';
-        line += detail;
-    }
-    emit_line(line);
 }
 
 void DemoStrategy::emit_line(std::string_view line) {
@@ -552,8 +619,8 @@ void DemoStrategy::emit_md_list() {
     for (const auto& [instrument, cache] : tick_cache_) {
         instruments.push_back(instrument);
     }
-    emit_line(std::format("[md] action=list count={} instruments={} 当前订阅集合",
-                          instruments.size(), instruments.empty() ? "-" : join_csv(instruments)));
+    emit_line(std::format("当前订阅合约（共 {} 个）：{}", instruments.size(),
+                          instruments.empty() ? "无" : join_list(instruments)));
 }
 
 void DemoStrategy::emit_md_dump(std::size_t limit) {
@@ -564,10 +631,12 @@ void DemoStrategy::emit_md_dump(std::size_t limit) {
         instruments.push_back(instrument);
         total += (limit > 0 && cache.size() > limit) ? limit : cache.size();
     }
+    const std::string instrument_text = instruments.empty() ? "无" : join_list(instruments);
     // 每合约内按 (date,time,subseconds) 时间正序输出; limit>0 时取每合约最近 limit 条
     std::string text =
-        std::format("[md] action=dump limit={} count={} instruments={} 每合约时间正序", limit,
-                    total, instruments.empty() ? "-" : join_csv(instruments));
+        limit == 0 ? std::format("缓存行情（共 {} 条，每合约时间正序）：{}", total, instrument_text)
+                   : std::format("缓存行情（每合约最多 {} 条，共 {} 条，每合约时间正序）：{}",
+                                 limit, total, instrument_text);
     for (const auto& entry : tick_cache_) {
         const std::deque<DzTick>& cache = entry.second;
         if (cache.empty()) {

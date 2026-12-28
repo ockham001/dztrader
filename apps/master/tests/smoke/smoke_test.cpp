@@ -534,7 +534,7 @@ protected:
     /// 打开事件通道 writer/reader (master 启动后创建通道)。
     /// 5ms 快速轮询: 通道在 master 初始化时创建、早于子进程 spawn, 因此成功打开通常
     /// 早于策略启动; 但"打开即保证早于策略启动"并非硬契约 —— 极端调度下仍可能错过
-    /// 一次性的 [ready], 故 ready 断言失败时输出已收 OUTPUT_UI 行供诊断。
+    /// 一次性的 `策略就绪：` 横幅, 故就绪断言失败时输出已收 OUTPUT_UI 行供诊断。
     bool open_event_channel() {
         for (int i = 0; i < 4000; ++i) {  // 20s
             try {
@@ -1021,17 +1021,19 @@ protected:
         return line.has_value() && line->find(needle) != std::string::npos;
     }
 
-    /// 最近一条 [order] action=order 行的 order_id (nullopt = 未找到/解析失败)
+    /// 最近一条「开仓限价单已发送：」行的委托号 (nullopt = 未找到/解析失败)
     std::optional<int64_t> last_ui_order_id() const {
+        constexpr std::string_view kPrefix = "开仓限价单已发送：";
+        constexpr std::string_view kIdPrefix = "委托号 ";
         for (auto it = ui_lines_.rbegin(); it != ui_lines_.rend(); ++it) {
-            if (!it->starts_with("[order] ") || it->find("action=order") == std::string::npos) {
+            if (!it->starts_with(kPrefix)) {
                 continue;
             }
-            const auto pos = it->find(" order_id=");
+            const auto pos = it->find(kIdPrefix);
             if (pos == std::string::npos) {
                 return std::nullopt;
             }
-            std::size_t i = pos + 10;  // " order_id="
+            std::size_t i = pos + kIdPrefix.size();
             int64_t value = 0;
             bool any = false;
             while (i < it->size() && (*it)[i] >= '0' && (*it)[i] <= '9') {
@@ -1048,7 +1050,7 @@ protected:
     /// `paths::strategy_db()` 指向临时 home 的 `db/strategy.db` 且已由 master 启动期建库
     /// (`user_version == kStrategySchemaVersion`, `journal_mode=wal`, `strategy_io` 表与
     /// 两个索引齐全); 指定策略已有 `direction=in content="info"` 与
-    /// `direction=out` 含 `[info] ` + `strategy=<id>` 的记录, strategy_id 正确、ts 为正整数。
+    /// `direction=out` 含 `策略身份：` + `策略 ID <id>` 的记录, strategy_id 正确、ts 为正整数。
     /// 返回空串 = 通过，否则为失败描述 (便于 wait_until 轮询与 ASSERT 输出)。
     std::string check_strategy_io_db(std::string_view strategy_id) {
         const std::filesystem::path db_path = paths::strategy_db();
@@ -1081,7 +1083,7 @@ protected:
                 }
             }
             const std::string sid(strategy_id);
-            const std::string out_anchor = "strategy=" + sid;
+            const std::string out_anchor = "策略 ID " + sid;
             SQLite::Statement stmt(
                 db,
                 "SELECT id, strategy_id, direction, ts, content FROM strategy_io "
@@ -1103,7 +1105,7 @@ protected:
                 if (direction == "in" && content == "info") {
                     saw_in_info = true;
                 }
-                if (direction == "out" && content.find("[info] ") != std::string::npos &&
+                if (direction == "out" && content.find("策略身份：") != std::string::npos &&
                     content.find(out_anchor) != std::string::npos) {
                     saw_out_info = true;
                 }
@@ -1112,7 +1114,7 @@ protected:
                 return "strategy db missing direction=in content=info row";
             }
             if (!saw_out_info) {
-                return "strategy db missing direction=out [info] row for " + sid;
+                return "strategy db missing direction=out 策略身份 row for " + sid;
             }
         } catch (const std::exception& e) {
             return std::string("strategy db read failed: ") + e.what();
@@ -1487,10 +1489,10 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(strategy_running) << "stg_demo did not report Running within 30s";
     ASSERT_FALSE(saw_strategy_crashed) << "stg_demo crashed on master spawn";
 
-    // 1b-1. 就绪横幅: 启动后一次性的 [ready] 输出 (master 托管的常驻策略已进入事件循环)
-    ASSERT_TRUE(wait_until([&] { return pump_and_saw_ui_line("[ready] ", "strategy=stg_demo"); },
+    // 1b-1. 就绪横幅: 启动后一次性的 策略就绪： 输出 (master 托管的常驻策略已进入事件循环)
+    ASSERT_TRUE(wait_until([&] { return pump_and_saw_ui_line("策略就绪：", "策略 ID stg_demo"); },
                            5000, [] {}))
-        << "stg_demo did not emit [ready] banner\n"
+        << "stg_demo did not emit 策略就绪 banner\n"
         << dump_ui_lines();
 
     // 1b-2. UI 帧回路: Running 可能早于策略事件 reader 打开, 首帧有理论丢失窗口,
@@ -1498,14 +1500,14 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     bool info_ok = false;
     for (int i = 0; i < 60 && !info_ok; ++i) {
         ASSERT_TRUE(send_ui_input("info")) << "write UI_INPUT(info) failed";
-        info_ok = wait_until([&] { return pump_and_saw_ui_line("[info] ", "strategy=stg_demo"); },
+        info_ok = wait_until([&] { return pump_and_saw_ui_line("策略身份：", "策略 ID stg_demo"); },
                              500, [] {});
     }
     ASSERT_TRUE(info_ok) << "stg_demo did not answer info within 30s";
-    EXPECT_TRUE(saw_ui_line("[info] ", "md_source=dzmd_ctp")) << "info missing md_source";
+    EXPECT_TRUE(saw_ui_line("策略身份：", "行情源 dzmd_ctp")) << "info missing 行情源";
 
     // 1b-2b. 策略库落库 E2E (#1015 S4): master 在 io_context 解析 UI_INPUT / OUTPUT_UI
-    //        入队, 独立写线程落 strategy.db; 等待 info 输入与 [info] 输出记录可查。
+    //        入队, 独立写线程落 strategy.db; 等待 info 输入与 策略身份： 输出记录可查。
     ASSERT_TRUE(wait_until([&] { return check_strategy_io_db("stg_demo").empty(); }, 10000, [] {}))
         << "strategy db assertion failed: " << check_strategy_io_db("stg_demo");
 
@@ -1514,7 +1516,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until(
         [&] {
             (void)drain_available(*reader_);
-            const auto added = last_ui_line("[md] action=add");
+            const auto added = last_ui_line("订阅请求已发送：");
             return added.has_value() && added->find("IF2606") != std::string::npos &&
                    added->find("IF2609") != std::string::npos;
         },
@@ -1524,61 +1526,65 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until(
         [&] {
             (void)drain_available(*reader_);
-            // 只认最新一条 list 行: 之前的 [md] action=add 行也含合约名, 不能作证
-            const auto listed = last_ui_line("[md] action=list");
+            // 只认最新一条 list 行: 之前的 订阅请求已发送： 行也含合约名, 不能作证
+            const auto listed = last_ui_line("当前订阅合约");
             return listed.has_value() && listed->find("IF2606") != std::string::npos &&
                    listed->find("IF2609") != std::string::npos;
         },
         5000, [] {}))
         << "stg_demo md list missing subscribed instruments";
 
-    // 1b-4. 非法命令 -> [error] 行且进程不崩溃
+    // 1b-4. 非法命令 -> 中文错误句且进程不崩溃
     ASSERT_TRUE(send_ui_input("bogus")) << "write UI_INPUT(bogus) failed";
     ASSERT_TRUE(
-        wait_until([&] { return pump_and_saw_ui_line("[error] ", "cmd=bogus"); }, 5000, [] {}))
-        << "stg_demo did not answer invalid command with [error]";
+        wait_until([&] { return pump_and_saw_ui_line("未知命令：", "bogus"); }, 5000, [] {}))
+        << "stg_demo did not answer invalid command with 未知命令";
 
-    // 1b-5. 空账户拒单闭环 (UI 驱动): order -> [order] order_id -> td no_session 推
-    //       REJECTED 回报 (strategy_id 定向 stg_demo) -> 策略输出 [report] status=REJECTED(拒单)
+    // 1b-5. 空账户拒单闭环 (UI 驱动): order -> 开仓限价单已发送： 委托号 -> td no_session 推
+    //       拒单回报 (strategy_id 定向 stg_demo) -> 策略输出 委托回报： 已拒单 行
     // 注意: 本断言只在临时 home 的 TD 库为空 (账户无 seq 水位) 时成立; 真实环境有历史
     // 水位时 no_session 拒单 seq=0 会被 ingest 吞掉 —— 见 #13, 修复后本条应改为
     // 「预置历史水位」场景 (修复前保留空库前提, 不做假绿覆盖)。
     ASSERT_TRUE(send_ui_input("order CTP001 IF2606 100.0 1")) << "write UI_INPUT(order) failed";
-    ASSERT_TRUE(
-        wait_until([&] { return pump_and_saw_ui_line("[order] ", "action=order"); }, 10000, [] {}))
-        << "stg_demo did not output order_id for order command";
-    const auto order_id = last_ui_order_id();
-    ASSERT_TRUE(order_id.has_value()) << "cannot parse order_id from [order] output";
     ASSERT_TRUE(wait_until(
-        [&] { return pump_and_saw_ui_line("[report] ", "status=REJECTED(拒单)"); }, 15000, [] {}))
-        << "stg_demo did not output REJECTED order report";
+        [&] { return pump_and_saw_ui_line("开仓限价单已发送：", "账户 CTP001"); }, 10000, [] {}))
+        << "stg_demo did not output 开仓限价单已发送 for order command";
+    const auto order_id = last_ui_order_id();
+    ASSERT_TRUE(order_id.has_value()) << "cannot parse order_id from 开仓限价单已发送 output";
+    ASSERT_TRUE(
+        wait_until([&] { return pump_and_saw_ui_line("委托回报：", "拒单"); }, 15000, [] {}))
+        << "stg_demo did not output 拒单 委托回报";
+    EXPECT_TRUE(saw_ui_line("委托回报：", "委托号 " + std::to_string(*order_id)))
+        << dump_ui_lines();
 
     // 1b-6. cancel / account 有明确输出 (无连接账户: td 对撤单静默丢弃, 只断言请求回执)
     ASSERT_TRUE(send_ui_input("cancel CTP001 " + std::to_string(*order_id)))
         << "write UI_INPUT(cancel) failed";
-    ASSERT_TRUE(
-        wait_until([&] { return pump_and_saw_ui_line("[order] ", "action=cancel"); }, 5000, [] {}))
+    ASSERT_TRUE(wait_until(
+        [&] {
+            return pump_and_saw_ui_line("撤单请求已发送：", "委托号 " + std::to_string(*order_id));
+        },
+        5000, [] {}))
         << "stg_demo did not answer cancel";
     // 先排空并清掉查询前已收的输出行 (td 启动期/快照重推的 Offline 状态行不能当作
     // account 查询链路的证据), 再断言查询后的新增行
     (void)drain_available(*reader_);
     ui_lines_.clear();
     ASSERT_TRUE(send_ui_input("account CTP001")) << "write UI_INPUT(account) failed";
-    ASSERT_TRUE(
-        wait_until([&] { return pump_and_saw_ui_line("[account] ", "action=query"); }, 5000, [] {}))
+    ASSERT_TRUE(wait_until(
+        [&] { return pump_and_saw_ui_line("账户状态查询已发送：", "账户 CTP001"); }, 5000, [] {}))
         << "stg_demo did not answer account";
-    ASSERT_TRUE(wait_until([&] { return pump_and_saw_ui_line("[account] ", "action=status"); },
-                           5000, [] {}))
+    ASSERT_TRUE(wait_until([&] { return pump_and_saw_ui_line("账户状态：", "离线"); }, 5000, [] {}))
         << "stg_demo did not output account status for configured CTP001";
-    ASSERT_TRUE(last_ui_line("[account] action=status").has_value()) << dump_ui_lines();
-    EXPECT_TRUE(last_line_contains("[account] action=status", "account=CTP001")) << dump_ui_lines();
+    ASSERT_TRUE(last_ui_line("账户状态：").has_value()) << dump_ui_lines();
+    EXPECT_TRUE(last_line_contains("账户状态：", "账户 CTP001")) << dump_ui_lines();
 
     // 1b-7. 常驻性: 完成上述交互后策略仍处于 Running (未被交互/异常终止)
     ASSERT_TRUE(
         wait_until([&] { return drain_strategy_state("Running"); }, 5000, send_query_snapshot))
         << "stg_demo not Running before Stop";
 
-    // 1b-8. PROCESS_CONTROL 停止策略: master 发 SHUTDOWN -> 策略 on_stop 输出 [stop] 且
+    // 1b-8. PROCESS_CONTROL 停止策略: master 发 SHUTDOWN -> 策略 on_stop 输出 策略已停止： 且
     //       exit 0 -> master 推 Stopped (不能是 Crashed)
     ASSERT_TRUE(send_process_control(platform::ProcessAction::Stop, "stg_demo"))
         << "write REQUEST_PROCESS_CONTROL(Stop stg_demo) failed";
@@ -1592,8 +1598,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     EXPECT_TRUE(saw_terminal_stopped) << "no terminal Stopped (event-less) status";
     EXPECT_FALSE(saw_strategy_crashed) << "stg_demo crashed on Stop (must exit 0)";
     (void)drain_available(*reader_);
-    EXPECT_TRUE(saw_ui_line("[stop] ", "reason=shutdown"))
-        << "stg_demo did not output [stop] on shutdown";
+    EXPECT_TRUE(saw_ui_line("策略已停止：", "收到停止指令"))
+        << "stg_demo did not output 策略已停止 on shutdown";
     EXPECT_EQ(unexpected_ui_instance_count_, 0U)
         << "OUTPUT_UI frame with instance_id outside expected_ui_instances_ observed "
            "(identity boundary)";
@@ -1721,13 +1727,13 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
             if (direction == "in" && content == "info") {
                 saw_in = true;
             }
-            if (direction == "out" && content.find("[info] ") != std::string::npos &&
-                content.find("strategy=stg_demo") != std::string::npos) {
+            if (direction == "out" && content.find("策略身份：") != std::string::npos &&
+                content.find("策略 ID stg_demo") != std::string::npos) {
                 saw_out = true;
             }
         }
         EXPECT_TRUE(saw_in) << "console io missing direction=in content=info row";
-        EXPECT_TRUE(saw_out) << "console io missing direction=out [info] row";
+        EXPECT_TRUE(saw_out) << "console io missing direction=out 策略身份 row";
     }
 
     // ── 3e. AC1-3 REST 交易数据 (Bearer token) ───────────────────────────

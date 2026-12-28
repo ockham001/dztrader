@@ -5,11 +5,11 @@
  * 进程入口 (stg_demo.cpp) 只调用 dztrader::run_strategy; 本类不解析 argv、
  * 不做终端交互。master 托管启动后, UI 经 UI_INPUT 帧投递文本命令
  * (语法 `<命令> [参数...]`: 空白分词、命令小写、无引号), 策略把结果写成
- * OUTPUT_UI 帧文本行 —— 行首 ASCII 类别标签 + key=value + 中文正文;
- * md dump 为单帧多行 (逐 tick 一行), 其余命令单帧一行。
+ * OUTPUT_UI 帧文本行 —— 中文自然句 / 对齐帮助列表 (无 [tag] 前缀、无
+ * key=value、无英文枚举括号); help 与 md dump 为单帧多行, 其余命令/回报单帧一行。
  *
  * 命令集: help / info / md add|del|list|dump / order / cancel / account / quit。
- * 设计意图: 给外部策略作者一个可照抄的常驻策略骨架 —— on_start 打就绪横幅、
+ * 设计意图: 给外部策略作者一个可照抄的常驻策略骨架 —— on_start 打中文就绪横幅、
  * on_ui_input 解析命令、各回调把异步回报转成 UI 文本行、should_exit 响应 quit。
  */
 #ifndef DZTRADER_STRATEGIES_DEMO_STG_DEMO_STRATEGY_H_
@@ -55,7 +55,7 @@ public:
     bool should_exit() const noexcept { return quit_; }
 
 private:
-    /// 分词并分发一条 UI_INPUT 文本命令 (非法输入统一输出 error 行, 不抛异常)。
+    /// 分词并分发一条 UI_INPUT 文本命令 (非法输入统一输出中文错误句, 不抛异常)。
     void handle_command(std::string_view input);
     void cmd_help(std::span<const std::string_view> args);
     void cmd_info(std::span<const std::string_view> args);
@@ -67,10 +67,8 @@ private:
 
     /// md add/del 共用: 订阅 (add=true) 或退订 (add=false) 并维护 tick 缓存
     void md_subscribe(std::span<const std::string_view> instruments, bool add);
-    /// 无需参数的命令拒绝多余参数; 返回 true 表示已输出 error 行。
+    /// 无需参数的命令拒绝多余参数 (输出「命令不接受参数：...」); 返回 true 表示已输出。
     bool emit_error_on_extra_args(std::string_view cmd, std::span<const std::string_view> args);
-    /// 统一 error 行: `[error] cmd=... reason=... <detail>` (含空格的 cmd 加双引号)
-    void emit_error(std::string_view cmd, std::string_view reason, std::string_view detail = {});
     /// 写一个 OUTPUT_UI 帧 (文本行); ctx_ 未就绪时静默丢弃
     void emit_line(std::string_view line);
     void emit_md_list();
