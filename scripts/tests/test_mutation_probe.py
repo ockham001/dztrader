@@ -1547,7 +1547,8 @@ class JsTestPathValidation(unittest.TestCase):
 
     def test_root_prefixed_and_relative_paths_are_equivalent(self):
         runs = []
-        for given in ("src/foo.spec.ts", "apps/webui/frontend/src/foo.spec.ts"):
+        for given in ("src/foo.spec.ts", "apps/webui/frontend/src/foo.spec.ts",
+                      "src\\foo.spec.ts", "apps\\webui\\frontend\\src\\foo.spec.ts"):
             with self.subTest(given=given):
                 code, out, err, after, calls = self._run_probe(
                     given, baseline=True, create_test=True)
@@ -1558,7 +1559,9 @@ class JsTestPathValidation(unittest.TestCase):
                 self.assertEqual({test_file for test_file, _ in calls},
                                  {"src/foo.spec.ts"})
                 runs.append((code, out, err))
-        self.assertEqual(runs[0], runs[1], "两种写法行为应完全一致")
+        self.assertTrue(runs)
+        for run in runs[1:]:
+            self.assertEqual(runs[0], run, "两种写法行为应完全一致")
 
     def test_root_prefixed_missing_reports_canonical_path(self):
         code, out, err, after, calls = self._run_probe(
@@ -1571,7 +1574,8 @@ class JsTestPathValidation(unittest.TestCase):
         self.assertEqual(after, self.SOURCE)
 
     def test_paths_outside_frontend_base_are_rejected_before_baseline(self):
-        for bad in ("/etc/passwd", "../outside.spec.ts", "src/../../outside.spec.ts"):
+        for bad in ("/etc/passwd", "../outside.spec.ts", "src/../../outside.spec.ts",
+                    "C:/x.spec.ts", "C:\\x.spec.ts"):
             with self.subTest(path=bad):
                 code, out, err, after, calls = self._run_probe(bad, baseline=True)
                 self.assertEqual(code, 2)

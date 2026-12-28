@@ -1710,8 +1710,9 @@ def resolve_js_test_path(test_arg: str) -> str:
     """把 JS `--test` 参数归一化为相对 apps/webui/frontend 的 POSIX 路径（#1260）。
 
     接受两种写法：相对 frontend 基准（`src/...spec.ts`）与带仓根前缀
-    （`apps/webui/frontend/src/...spec.ts`）。绝对路径、空值或含 `..` 的越界路径
-    抛 ValueError（调用方按参数错误 exit 2）。只做路径归一化，不检查文件存在。
+    （`apps/webui/frontend/src/...spec.ts`）；反斜杠分隔符统一归一化为 `/`。
+    绝对路径、空值或含 `..` 的路径（防止越过 frontend 基准）抛 ValueError
+    （调用方按参数错误 exit 2）。只做路径归一化，不检查文件存在。
     """
     candidate = test_arg.strip().replace("\\", "/")
     base = FE_DIR_REL.as_posix()
