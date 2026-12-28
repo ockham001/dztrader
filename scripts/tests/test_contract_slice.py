@@ -720,6 +720,28 @@ class MiniContractTest(unittest.TestCase):
         self.assertIn("A. 前端（`apps/webui/frontend`）", result.stderr)
         self.assertIn("A. 后端（`apps/webui`）", result.stderr)
 
+    def test_prefix_matching_identical_duplicate_headings_reports_duplicate(self) -> None:
+        """前缀命中多个归一化后相同的标题 → 报重复（不指引去撞 duplicate 错误）。"""
+        self._write(
+            "duplicated",
+            [
+                "# 重复无编号标题",
+                "",
+                "## 前端（旧）",
+                "",
+                "first body",
+                "",
+                "## 前端（旧）",
+                "",
+                "second body",
+            ],
+        )
+        result = self._run("duplicated", "前端")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("duplicate heading '前端（旧）'", result.stderr)
+        self.assertIn("lines 3, 7", result.stderr)
+
     def test_exact_title_match_wins_over_prefix_candidates(self) -> None:
         self._write_title_prefix_fixture()
         result = self._run("headings", "前端")
@@ -791,8 +813,8 @@ class TitleMatchingHelpTest(unittest.TestCase):
     def test_help_documents_title_matching_priority(self) -> None:
         result = run_cli("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
-        for term in ("全等", "空白折叠", "唯一前缀"):
-            self.assertIn(term, result.stdout)
+        flat = " ".join(result.stdout.split())
+        self.assertIn("全等 → 空白折叠全等 → 唯一前缀", flat)
 
 
 class MiniDocsTargetTest(unittest.TestCase):

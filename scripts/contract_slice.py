@@ -645,19 +645,20 @@ def slice_by_title(text: str, title: str, include_children: bool) -> str:
         if normalized == candidate
     ]
     if not hits and candidate:
-        prefix_hits = [
-            (line_no, heading_text, level)
-            for line_no, heading_text, level, normalized in normalized_rows
-            if normalized.startswith(candidate)
-        ]
-        if len(prefix_hits) > 1:
-            lines = ", ".join(str(hit[0] + 1) for hit in prefix_hits)
-            titles = " | ".join(title_of_heading(hit[1]) for hit in prefix_hits)
+        prefix_matches = [row for row in normalized_rows if row[3].startswith(candidate)]
+        if len(prefix_matches) > 1:
+            lines = ", ".join(str(row[0] + 1) for row in prefix_matches)
+            if len({row[3] for row in prefix_matches}) == 1:
+                raise DuplicateSectionError(
+                    f"duplicate heading '{title_of_heading(prefix_matches[0][1])}' "
+                    f"at lines {lines}; address it by number or rename"
+                )
+            titles = " | ".join(title_of_heading(row[1]) for row in prefix_matches)
             raise AmbiguousHeadingError(
                 f"ambiguous heading prefix '{title}' at lines {lines}: {titles}; "
                 "address one by full title or number"
             )
-        hits = prefix_hits
+        hits = [(row[0], row[1], row[2]) for row in prefix_matches]
     if not hits:
         return ""
     if len(hits) > 1:
