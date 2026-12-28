@@ -125,7 +125,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
-- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 AC 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP），用 `browser_run_code_unsafe` 跑下面的**布局探针最小配方**；最小片段与实测输出落 `.cache/<issue>/layout-probe.*`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
+- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 AC 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP），用 `browser_run_code_unsafe` 跑下面的**布局探针最小配方**（或等价只读方式）；最小片段与实测输出落 `.cache/<issue>/layout-probe.*`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
   - **布局探针最小配方**（`browser_run_code_unsafe` 的函数体运行在只有 `page` 的 VM 里；两条已实证路径任选一条）：
     - 路线 A（`file://`）：仓内 `.cache/<issue>/probe.html` 用 `<link rel="stylesheet" href="file:///…/apps/webui/frontend/src/assets/css/design-tokens.css">`（theme / components / layout / dashboard 同法）引真实 CSS；代码写 `async (page) => { await page.goto('file:///…/.cache/<issue>/probe.html'); return page.evaluate(() => { /* 量 clientWidth / scrollWidth / title / overflow 等 */ }) }`。
     - 路线 B（`route`）：代码写 `async (page) => { await page.route('**/*', route => route.fulfill({ status: 200, contentType: 'text/html' | 'text/css', body | path })); await page.goto('http://probe.local/index.html'); return page.evaluate(() => { … }) }`——`body` 给最小 HTML（`<link rel="stylesheet" href="http://probe.local/dashboard.css">`），`path` 直接给真实 CSS 文件的绝对路径。
@@ -173,7 +173,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）
 - 允许（历史会话取证，只读）：按 `docs/agents/retro-evidence.md`（含 `python3 scripts/retro_extract.py`）
-- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 finding 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP），用 `browser_run_code_unsafe` 跑下面的**布局探针最小配方**；最小片段与实测输出落 `.cache/<issue>/layout-probe.*`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
+- 允许（仅布局 / 字体 / 截断 / 省略号 / `title` / 响应式断点类 finding 的只读复现）：浏览器 MCP 工具（仓库已装 Playwright MCP），用 `browser_run_code_unsafe` 跑下面的**布局探针最小配方**（或等价只读方式）；最小片段与实测输出落 `.cache/<issue>/layout-probe.*`；浏览器 MCP 不是 bash / gate，仍不跑构建 / 测试 / preflight
   - **布局探针最小配方**（`browser_run_code_unsafe` 的函数体运行在只有 `page` 的 VM 里；两条已实证路径任选一条）：
     - 路线 A（`file://`）：仓内 `.cache/<issue>/probe.html` 用 `<link rel="stylesheet" href="file:///…/apps/webui/frontend/src/assets/css/design-tokens.css">`（theme / components / layout / dashboard 同法）引真实 CSS；代码写 `async (page) => { await page.goto('file:///…/.cache/<issue>/probe.html'); return page.evaluate(() => { /* 量 clientWidth / scrollWidth / title / overflow 等 */ }) }`。
     - 路线 B（`route`）：代码写 `async (page) => { await page.route('**/*', route => route.fulfill({ status: 200, contentType: 'text/html' | 'text/css', body | path })); await page.goto('http://probe.local/index.html'); return page.evaluate(() => { … }) }`——`body` 给最小 HTML（`<link rel="stylesheet" href="http://probe.local/dashboard.css">`），`path` 直接给真实 CSS 文件的绝对路径。
