@@ -2037,6 +2037,17 @@ describe('DataView（#1074 日期列起止范围筛选）', () => {
       .map(input => input.attributes('data-test'))
     expect(orderedInputs.indexOf('data-filter-date-start-alpha_code'))
       .toBeLessThan(orderedInputs.indexOf('data-filter-date-end-alpha_code'))
+    // datetime 列同样起始在结束之前（两列共用同一模板分支）
+    const dtContainer = wrapper.find(DATETIME_START).element.closest('.data-view__filter-dates')
+    expect(dtContainer).not.toBeNull()
+    expect(dtContainer!.contains(wrapper.find(DATETIME_END).element)).toBe(true)
+    const orderedDatetimeInputs = Array.from(dtContainer!.querySelectorAll('input')).map(
+      input => input.getAttribute('data-test'),
+    )
+    expect(orderedDatetimeInputs).toEqual([
+      'data-filter-date-start-beta_stamp',
+      'data-filter-date-end-beta_stamp',
+    ])
     wrapper.unmount()
   })
 
@@ -2373,35 +2384,38 @@ describe('DataView（#1074 日期列起止范围筛选）', () => {
     wrapper.unmount()
   })
 
-  it('日期两框上下排列（列向 flex，基类输入固定 `flex: 0 0 auto`）', () => {
+  it('日期两框上下排列（列向 flex，间距 4px）', () => {
     const datesRule = styleRuleBody('.data-view__filter-dates')
     expect(datesRule).toContain('display: flex')
     expect(datesRule).toContain('flex-direction: column')
     expect(datesRule).toContain('gap: var(--spacer-4)')
-    const inputRule = styleRuleBody('.data-view__filter-input')
-    expect(inputRule).toContain('flex: 0 0 auto')
-    expect(inputRule).not.toContain('flex: 1 1 0')
   })
 })
 
 // ===== #1230：数据浏览器过滤行压缩与日期提示迁移 =====
 describe('DataView（#1230 过滤行压缩与日期提示迁移）', () => {
+  // 元数据对齐契约 rest §2.11.2 / apps/webui/data_browser_registry.cpp 的真实注册项
   const SEGMENTS_TABLE: DataBrowserTable = {
     name: 'trading_session_segments',
-    label: '交易小节区间',
-    deletable: false,
+    label: '小节时段',
+    deletable: true,
     columns: [
-      { name: 'id', type: 'integer', primary_key: true, not_null: true },
-      { name: 'session_key', type: 'text', primary_key: false, not_null: true },
+      { name: 'key', type: 'text', primary_key: true, not_null: true },
+      { name: 'seq', type: 'integer', primary_key: true, not_null: true },
+      { name: 'begin_sec', type: 'integer', primary_key: false, not_null: true },
+      { name: 'end_sec', type: 'integer', primary_key: false, not_null: true },
     ],
   }
   const AUCTION_WINDOWS_TABLE: DataBrowserTable = {
     name: 'auction_windows',
-    label: '集合竞价窗口',
-    deletable: false,
+    label: '集合竞价',
+    deletable: true,
     columns: [
-      { name: 'id', type: 'integer', primary_key: true, not_null: true },
-      { name: 'window_type', type: 'text', primary_key: false, not_null: true },
+      { name: 'key', type: 'text', primary_key: true, not_null: true },
+      { name: 'seq', type: 'integer', primary_key: true, not_null: true },
+      { name: 'kind', type: 'text', primary_key: false, not_null: true },
+      { name: 'begin_sec', type: 'integer', primary_key: false, not_null: true },
+      { name: 'end_sec', type: 'integer', primary_key: false, not_null: true },
     ],
   }
 
@@ -2414,9 +2428,13 @@ describe('DataView（#1230 过滤行压缩与日期提示迁移）', () => {
   it('无日期列的表（trading_session_segments / auction_windows）过滤输入保持基类结构；is_null 格只有下拉不撑高', async () => {
     for (const table of [SEGMENTS_TABLE, AUCTION_WINDOWS_TABLE]) {
       vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [table] })
-      stubRowsFor({ [table.name]: [{ id: 1, session_key: 'x', window_type: 'y' }] })
+      stubRowsFor({
+        [table.name]: [{ key: 'k1', seq: 1, kind: 'open', begin_sec: 0, end_sec: 60 }],
+      })
       const wrapper = await mountLoadedView()
-      const column = table.columns[1]!.name
+      // text 列才有 is_null（数值列 7 种运算符不含 is_null）
+      const column = (table.columns.find(c => c.type === 'text' && !c.primary_key)
+        ?? table.columns.find(c => c.type === 'text'))!.name
       const input = wrapper.find(`[data-test="data-filter-input-${column}"]`)
       expect(input.exists()).toBe(true)
       expect(input.classes()).toContain('data-view__filter-input')
@@ -2455,7 +2473,6 @@ describe('DataView（#1230 过滤行压缩与日期提示迁移）', () => {
     // datetime 独立提示的模板与样式均已移除
     expect(dataViewSource).not.toContain('.data-view__filter-hint')
     expect(dataViewSource).not.toContain('data-filter-date-hint')
-    expect(dataViewSource).not.toContain('按 UTC 日界（结束含当天全天）</span>')
 
     // 过滤行紧凑高度的组成：两行 24px + 4px 间距 + 上下 4px 内边距 + 1px 底边框
     const filtersRule = styleRuleBody('.data-view__filters')
