@@ -6,12 +6,34 @@ import { useSystemStore } from '@/stores/system'
 import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import * as logsApi from '@/api/logs'
-import type { LogFile, LogStats, LogAggregate, TimelineBucket } from '@/types/api'
+import { runDataRecovery } from '@/composables/dataRecovery'
+import type { LogFile, LogLine, LogContent, LogStats, LogAggregate, TimelineBucket } from '@/types/api'
 import { nonStrategyConfig, strategyConfig } from '@/test-utils/processConfig'
 
 const mkFile = (i: number): LogFile => ({
   name: `f${i}.log`, logger: 'dztraderd', size: 1, mtime: '', path: `/logs/f${i}.log`,
 })
+
+const mkLine = (n: number, over: Partial<LogLine> = {}): LogLine => ({
+  n,
+  ts: '2026-12-28T10:00:00.000000000+08:00',
+  level: 'info',
+  logger: 'dztraderd',
+  func: 'main',
+  file: 'main.cpp',
+  line: n,
+  pid: '1',
+  tid: '2',
+  msg: `line ${n}`,
+  raw: `line ${n}`,
+  parsed: true,
+  ...over,
+})
+
+/** 让出若干微任务，等 mock 的已决 Promise 链走完（本文件用 fake timers，不能用 setTimeout 版 flushPromises） */
+async function drainMicrotasks(): Promise<void> {
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
 
 // Mock the API module
 vi.mock('@/api/logs', () => ({
@@ -616,6 +638,213 @@ describe('useLogsStore', () => {
       // 结果属于 a.log：调用方据此判断「这份统计不能用于当前文件」
       expect(store.statsFile).toBe('a.log')
       expect(store.stats?.total).toBe(7)
+    })
+  })
+
+  // #1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条：重连后日志文件列表与当前文件内容刷新
+  describe('重连数据面恢复：日志列表与当前文件内容（#1236）', () => {
+    beforeEach(() => {
+      vi.mocked(logsApi.logsApi.files).mockReset()
+      vi.mocked(logsApi.logsApi.content).mockReset()
+    })
+
+    it('仅创建 store（未初始化）时 runDataRecovery 不请求 files/content', async () => {
+      const store = useLogsStore()
+      expect(store.initialized).toBe(false)
+      await runDataRecovery()
+      expect(logsApi.logsApi.files).not.toHaveBeenCalled()
+      expect(logsApi.logsApi.content).not.toHaveBeenCalled()
+    })
+
+    it('loadFiles 首次失败也算已初始化，重连仍刷新文件列表（未选文件不请求 content）', async () => {
+      vi.mocked(logsApi.logsApi.files).mockRejectedValueOnce(new Error('503'))
+      const store = useLogsStore()
+      await store.loadFiles(true)
+      expect(store.initialized).toBe(true)
+      expect(store.files).toEqual([])
+
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await runDataRecovery()
+      expect(logsApi.logsApi.files).toHaveBeenCalledTimes(2)
+      expect(store.files.map(f => f.path)).toEqual(['/logs/f1.log'])
+      expect(logsApi.logsApi.content).not.toHaveBeenCalled()
+    })
+
+    it('selectFile / refreshFiles / loadContent（有选中文件）的真实请求入口置 initialized；无选中文件的 loadContent 不置', async () => {
+      const empty = useLogsStore()
+      await empty.loadContent()
+      expect(empty.initialized).toBe(false)
+
+      vi.mocked(logsApi.logsApi.content).mockResolvedValue({ lines: [], total: 0 })
+      await empty.selectFile('/logs/f1.log', 'dztraderd')
+      expect(empty.initialized).toBe(true)
+
+      // 全新 store：refreshFiles 入口也算已初始化
+      setActivePinia(createPinia())
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const refreshed = useLogsStore()
+      expect(refreshed.initialized).toBe(false)
+      await refreshed.refreshFiles()
+      expect(refreshed.initialized).toBe(true)
+    })
+
+    it('已初始化后重连：保留已加载数量/筛选/选中，刷新列表并静默重载当前文件内容', async () => {
+      const store = useLogsStore()
+      const page1 = Array.from({ length: 30 }, (_, i) => mkFile(i))
+      const page2 = Array.from({ length: 5 }, (_, i) => mkFile(30 + i))
+      vi.mocked(logsApi.logsApi.files)
+        .mockResolvedValueOnce(page1)
+        .mockResolvedValueOnce(page2)
+      await store.loadFiles(true)
+      await store.loadFiles(false)
+      expect(store.files).toHaveLength(35)
+
+      store.fileLoggerFilter = 'dzweb'
+      store.fileDateFilter = '2026-12-28'
+      store.selectedFile = '/logs/f1.log'
+      store.selectedLogger = 'dzweb'
+      store.levelFilter = 'warning'
+      store.keyword = 'timeout'
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: [mkLine(1, { msg: 'old' })], total: 1 })
+      await store.loadContent()
+
+      const refreshed = [...page1, ...page2]
+      const newLines = [mkLine(1, { msg: 'old' }), mkLine(2, { msg: 'during disconnect' })]
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce(refreshed)
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: newLines, total: 2 })
+
+      await runDataRecovery()
+
+      expect(logsApi.logsApi.files).toHaveBeenLastCalledWith({
+        logger: 'dzweb', date: '2026-12-28', limit: 35, offset: 0,
+      })
+      expect(logsApi.logsApi.content).toHaveBeenLastCalledWith({
+        file: '/logs/f1.log', limit: 500, from_end: true, level: 'warning', keyword: 'timeout',
+      })
+      expect(store.files).toEqual(refreshed)
+      expect(store.lines).toEqual(newLines)
+      expect(store.totalLines).toBe(2)
+      expect(store.selectedFile).toBe('/logs/f1.log')
+      expect(store.fileLoggerFilter).toBe('dzweb')
+      expect(store.fileDateFilter).toBe('2026-12-28')
+      expect(store.levelFilter).toBe('warning')
+      expect(store.keyword).toBe('timeout')
+      expect(store.contentLoading).toBe(false)
+    })
+
+    it('重连时内容重载失败保留旧 lines/totalLines（不清空已显示数据）', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      store.selectedFile = '/logs/f1.log'
+      const oldLines = [mkLine(1, { msg: 'old' })]
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: oldLines, total: 7 })
+      await store.loadContent()
+
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      vi.mocked(logsApi.logsApi.content).mockRejectedValueOnce(new Error('503'))
+      await runDataRecovery()
+
+      expect(store.lines).toEqual(oldLines)
+      expect(store.totalLines).toBe(7)
+      expect(store.contentLoading).toBe(false)
+      expect(store.selectedFile).toBe('/logs/f1.log')
+    })
+
+    it('重连时列表刷新失败保留旧列表与选中，当前文件内容仍重载', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      store.selectedFile = '/logs/f1.log'
+      store.selectedLogger = 'dztraderd'
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: [mkLine(1)], total: 1 })
+      await store.loadContent()
+
+      vi.mocked(logsApi.logsApi.files).mockRejectedValueOnce(new Error('503'))
+      const newLines = [mkLine(1), mkLine(2, { msg: 'after reconnect' })]
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: newLines, total: 2 })
+      await runDataRecovery()
+
+      expect(store.files.map(f => f.path)).toEqual(['/logs/f1.log'])
+      expect(store.selectedFile).toBe('/logs/f1.log')
+      expect(store.selectedLogger).toBe('dztraderd')
+      expect(store.lines).toEqual(newLines)
+      expect(store.totalLines).toBe(2)
+      expect(logsApi.logsApi.content).toHaveBeenCalledTimes(2)
+    })
+
+    it('重连内容重载不置 contentLoading（静默刷新，不闪加载态）', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      store.selectedFile = '/logs/f1.log'
+      const oldLines = [mkLine(1)]
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: oldLines, total: 1 })
+      await store.loadContent()
+
+      let resolveContent!: (v: LogContent) => void
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      vi.mocked(logsApi.logsApi.content).mockImplementationOnce(
+        () => new Promise<LogContent>(res => { resolveContent = res }))
+      const recovery = runDataRecovery()
+      await drainMicrotasks()
+
+      expect(logsApi.logsApi.content).toHaveBeenCalledTimes(2)
+      expect(store.contentLoading).toBe(false)
+      expect(store.lines).toEqual(oldLines)
+
+      const newLines = [mkLine(1), mkLine(2)]
+      resolveContent({ lines: newLines, total: 2 })
+      await recovery
+      expect(store.contentLoading).toBe(false)
+      expect(store.lines).toEqual(newLines)
+      expect(store.totalLines).toBe(2)
+    })
+
+    it('未选文件时重连只刷新文件列表、不请求 content', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1), mkFile(2)])
+      await runDataRecovery()
+      expect(logsApi.logsApi.files).toHaveBeenCalledTimes(2)
+      expect(logsApi.logsApi.content).not.toHaveBeenCalled()
+      expect(store.files).toHaveLength(2)
+    })
+
+    it('refreshFiles 因选中文件消失清空 selectedFile 时重连不请求 content', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      store.selectedFile = '/logs/f1.log'
+      store.selectedLogger = 'dztraderd'
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: [mkLine(1)], total: 1 })
+      await store.loadContent()
+
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(2)])
+      vi.mocked(logsApi.logsApi.content).mockClear()
+      await runDataRecovery()
+
+      expect(store.files.map(f => f.path)).toEqual(['/logs/f2.log'])
+      expect(store.selectedFile).toBe('')
+      expect(store.selectedLogger).toBe('')
+      expect(logsApi.logsApi.content).not.toHaveBeenCalled()
+    })
+
+    it('同一轮重连单飞：并发 runDataRecovery 只刷新一次', async () => {
+      const store = useLogsStore()
+      vi.mocked(logsApi.logsApi.files).mockResolvedValueOnce([mkFile(1)])
+      await store.loadFiles(true)
+      store.selectedFile = '/logs/f1.log'
+      vi.mocked(logsApi.logsApi.content).mockResolvedValueOnce({ lines: [mkLine(1)], total: 1 })
+      await store.loadContent()
+
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([mkFile(1)])
+      vi.mocked(logsApi.logsApi.content).mockResolvedValue({ lines: [mkLine(1)], total: 1 })
+      await Promise.all([runDataRecovery(), runDataRecovery()])
+
+      expect(logsApi.logsApi.files).toHaveBeenCalledTimes(2)
+      expect(logsApi.logsApi.content).toHaveBeenCalledTimes(2)
     })
   })
 })

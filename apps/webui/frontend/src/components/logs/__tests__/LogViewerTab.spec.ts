@@ -12,6 +12,7 @@ import { SELF_LOG_TAIL_DISABLED_TEXT } from '@/composables/logTailNotice'
 import type { WsConnectionState } from '@/composables/wsClient'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { useToastStore } from '@/stores/toast'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import type { LogLine } from '@/types/api'
 // 样式规则文本断言与 DataSubNav / 交易数据四 tab 共用一份实现（#801/#846）
 import { createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
@@ -27,6 +28,19 @@ const wsMocks = vi.hoisted(() => ({
   unsubscribeLog: vi.fn(),
   state: {} as { ref?: Ref<WsConnectionState> },
 }))
+
+// #1236：日志 store 的重连恢复源会经 logsApi 重拉列表 / 内容，统一 mock 并提供安全的默认已决值
+const logsApiMocks = vi.hoisted(() => ({
+  files: vi.fn(),
+  content: vi.fn(),
+  stats: vi.fn(),
+  aggregate: vi.fn(),
+  timeline: vi.fn(),
+  setLevel: vi.fn(),
+  flush: vi.fn(),
+}))
+
+vi.mock('@/api/logs', () => ({ logsApi: logsApiMocks }))
 
 vi.mock('@/composables/wsClient', async () => {
   const { ref, readonly } = await import('vue')
@@ -52,6 +66,8 @@ vi.mock('vue-virtual-scroller', () => ({
   RecycleScroller: {
     name: 'RecycleScroller',
     props: ['items'],
+    // #1236：tail 重连刷新会在 nextTick 里 scrollToBottom；真实组件 expose 了 scrollToItem
+    methods: { scrollToItem() {} },
     // 逐项渲染并透传 slot props（复用真实组件 `<RecycleScroller v-slot="{ item }">` 的契约），
     // 否则行模板拿到 undefined——行渲染相关断言（如复制 #853）无法进行。
     template: '<div><div v-for="item in items" :key="item.n"><slot :item="item" /></div></div>',
@@ -68,12 +84,14 @@ const stubs = {
   },
 }
 
-/** 让断连→重连：connectionState 从 connected 走到 reconnecting 再回 connected，并等待 watch 触发 */
+/** 让断连→重连：connectionState 从 connected 走到 reconnecting 再回 connected，
+ *  并经统一重连数据面恢复入口触发（#1236：不再由组件各自 watch connectionState） */
 async function reconnect(): Promise<void> {
   wsMocks.state.ref!.value = 'reconnecting'
   await nextTick()
   wsMocks.state.ref!.value = 'connected'
   await nextTick()
+  await runDataRecovery()
   await flushPromises()
 }
 
@@ -86,6 +104,13 @@ const breakpointListeners = new Set<() => void>()
 beforeEach(() => {
   mockViewportWidth = 1200
   breakpointListeners.clear()
+  logsApiMocks.files.mockReset().mockResolvedValue([])
+  logsApiMocks.content.mockReset().mockResolvedValue({ lines: [], total: 0 })
+  logsApiMocks.stats.mockReset().mockResolvedValue({ by_level: {}, total: 0, timespan: '' })
+  logsApiMocks.aggregate.mockReset().mockResolvedValue([])
+  logsApiMocks.timeline.mockReset().mockResolvedValue([])
+  logsApiMocks.setLevel.mockReset().mockResolvedValue({ results: [] })
+  logsApiMocks.flush.mockReset().mockResolvedValue({ results: [] })
   vi.stubGlobal('matchMedia', (query: string) => ({
     media: query,
     get matches(): boolean {
@@ -609,6 +634,156 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
     await w.find('[data-test="log-copy-result"]').trigger('click')
     await flushPromises()
     expect(errSpy).toHaveBeenCalledWith('复制失败：浏览器不允许访问剪贴板')
+    w.unmount()
+  })
+})
+
+// #1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条：已打开日志 tail 的重连补齐
+describe('LogViewerTab 重连 tail 补齐与恢复源注册（#1236）', () => {
+  const logFile = {
+    name: 'trade.log',
+    logger: 'dztraderd',
+    size: 4096,
+    mtime: '2026-12-28 10:00:00',
+    path: '/logs/trade.log',
+  }
+  const mkLine = (n: number, over: Partial<LogLine> = {}): LogLine => ({
+    n,
+    ts: '2026-12-28T10:00:00.000000000+08:00',
+    level: 'info',
+    logger: 'dztraderd',
+    func: 'main',
+    file: 'main.cpp',
+    line: n,
+    pid: '1',
+    tid: '2',
+    msg: `line ${n}`,
+    raw: `line ${n}`,
+    parsed: true,
+    ...over,
+  })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    wsMocks.state.ref!.value = 'connected'
+    wsMocks.subscribeLog.mockClear()
+    wsMocks.unsubscribeLog.mockClear()
+  })
+
+  it('已打开 tail + 已加载当前文件：重连重订阅当前文件并静默重载内容，断线期间写入行可见', async () => {
+    const store = useLogsStore()
+    logsApiMocks.files.mockResolvedValue([logFile])
+    logsApiMocks.content.mockResolvedValue({ lines: [mkLine(1, { msg: 'before disconnect' })], total: 1 })
+    await store.loadFiles(true)
+    await store.selectFile('/logs/trade.log', 'dztraderd')
+    store.setTailEnabled(true)
+    expect(store.initialized).toBe(true)
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    // 首连 onMounted 订阅一次
+    expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribeLog).toHaveBeenLastCalledWith('/logs/trade.log')
+    wsMocks.subscribeLog.mockClear()
+    logsApiMocks.files.mockClear()
+    logsApiMocks.content.mockClear()
+
+    const linesAfter = [
+      mkLine(1, { msg: 'before disconnect' }),
+      mkLine(2, { msg: 'written while offline' }),
+    ]
+    logsApiMocks.files.mockResolvedValue([logFile])
+    logsApiMocks.content.mockResolvedValue({ lines: linesAfter, total: 2 })
+
+    await reconnect()
+
+    expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribeLog).toHaveBeenCalledWith('/logs/trade.log')
+    expect(logsApiMocks.files).toHaveBeenCalledTimes(1)
+    expect(logsApiMocks.files).toHaveBeenCalledWith({
+      logger: undefined, date: undefined, limit: 30, offset: 0,
+    })
+    expect(logsApiMocks.content).toHaveBeenCalledTimes(1)
+    expect(logsApiMocks.content).toHaveBeenCalledWith({
+      file: '/logs/trade.log', limit: 500, from_end: true,
+      level: 'info', keyword: undefined,
+    })
+    // 先重订阅、随后内容重载（logs 恢复源刷新列表后才静默重读内容），不重复发内容请求
+    expect(wsMocks.subscribeLog.mock.invocationCallOrder[0])
+      .toBeLessThan(logsApiMocks.content.mock.invocationCallOrder[0]!)
+    expect(store.lines).toEqual(linesAfter)
+    expect(store.totalLines).toBe(2)
+    expect(w.text()).toContain('written while offline')
+    w.unmount()
+  })
+
+  it('tail 未开（页面已初始化 + 当前文件已加载）：重连不重订阅，列表与内容仍刷新', async () => {
+    const store = useLogsStore()
+    logsApiMocks.files.mockResolvedValue([logFile])
+    logsApiMocks.content.mockResolvedValue({ lines: [mkLine(1)], total: 1 })
+    await store.loadFiles(true)
+    await store.selectFile('/logs/trade.log', 'dztraderd')
+    store.setTailEnabled(false)
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    wsMocks.subscribeLog.mockClear()
+    logsApiMocks.files.mockClear()
+    logsApiMocks.content.mockClear()
+
+    logsApiMocks.content.mockResolvedValue({
+      lines: [mkLine(1), mkLine(2, { msg: 'offline line' })],
+      total: 2,
+    })
+    await reconnect()
+
+    expect(wsMocks.subscribeLog).not.toHaveBeenCalled()
+    expect(logsApiMocks.files).toHaveBeenCalledTimes(1)
+    expect(logsApiMocks.content).toHaveBeenCalledTimes(1)
+    expect(store.lines).toHaveLength(2)
+    expect(w.text()).toContain('offline line')
+    w.unmount()
+  })
+
+  it('未打开日志页（store 未初始化、无 tail）：重连不请求日志接口也不订阅', async () => {
+    const store = useLogsStore()
+    expect(store.initialized).toBe(false)
+    expect(store.tailEnabled).toBe(false)
+
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(logsApiMocks.files).not.toHaveBeenCalled()
+    expect(logsApiMocks.content).not.toHaveBeenCalled()
+    expect(wsMocks.subscribeLog).not.toHaveBeenCalled()
+  })
+
+  it('卸载后注销组件恢复源：runDataRecovery 不再订阅或经该组件发起请求', async () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/trade.log'
+    store.tailEnabled = true
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
+    w.unmount()
+    wsMocks.subscribeLog.mockClear()
+    logsApiMocks.files.mockClear()
+    logsApiMocks.content.mockClear()
+
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(wsMocks.subscribeLog).not.toHaveBeenCalled()
+    expect(logsApiMocks.files).not.toHaveBeenCalled()
+    expect(logsApiMocks.content).not.toHaveBeenCalled()
+  })
+
+  it('首连挂载时 tailEnabled 已开只订阅一次（不重复订阅）', async () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/trade.log'
+    store.tailEnabled = true
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    expect(wsMocks.subscribeLog).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribeLog).toHaveBeenCalledWith('/logs/trade.log')
     w.unmount()
   })
 })

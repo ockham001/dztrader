@@ -5,6 +5,7 @@ import { useSystemStore } from '@/stores/system'
 import { useProcessStore } from '@/stores/process'
 import { processCategory } from '@/composables/processNaming'
 import { usePending } from '@/composables/usePending'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import type {
   LogFile, LogLine, LogStats, LogAggregate,
   TimelineBucket, LogProcess, LogLevel,
@@ -46,6 +47,9 @@ export const useLogsStore = defineStore('logs', () => {
   // 进程配置镜像（process_config）：策略条目以 `category == "strategy"` 为唯一判据（契约
   // process ProcessConfig，#1005），deriveType 据此推导「策略」；到达/变化时重算既有列表。
   const processStore = useProcessStore()
+
+  /// 是否已初始化（日志页曾加载 / 已有数据请求，首次失败也算）；未初始化不参与重连刷新（#1236）
+  const initialized = ref(false)
 
   // === Tab state ===
   const browserTab = ref<'viewer' | 'analysis'>('viewer')
@@ -127,6 +131,7 @@ export const useLogsStore = defineStore('logs', () => {
 
   // === Actions ===
   async function loadFiles(reset = false): Promise<void> {
+    initialized.value = true
     if (reset) {
       fileOffset.value = 0
       filesHasMore.value = true
@@ -175,6 +180,7 @@ export const useLogsStore = defineStore('logs', () => {
 
   /// 刷新文件列表，保持当前已加载数量和选中状态
   async function refreshFiles(): Promise<void> {
+    initialized.value = true
     const savedSelected = selectedFile.value
     const savedOffset = fileOffset.value
     const fetchLimit = Math.max(FILE_PAGE_SIZE, savedOffset)
@@ -202,22 +208,29 @@ export const useLogsStore = defineStore('logs', () => {
   }
 
   async function selectFile(path: string, logger: string): Promise<void> {
+    initialized.value = true
     selectedFile.value = path
     selectedLogger.value = logger
     await loadContent()
   }
 
+  /// 当前选中文件的内容查询参数（loadContent 与重连静默重载共用同一口径）
+  function contentQuery() {
+    return {
+      file: selectedFile.value,
+      limit: 500,
+      from_end: true,
+      level: levelFilter.value || undefined,
+      keyword: keyword.value || undefined,
+    }
+  }
+
   async function loadContent(): Promise<void> {
     if (!selectedFile.value) return
+    initialized.value = true
     contentLoading.value = true
     try {
-      const content = await logsApi.content({
-        file: selectedFile.value,
-        limit: 500,
-        from_end: true,
-        level: levelFilter.value || undefined,
-        keyword: keyword.value || undefined,
-      })
+      const content = await logsApi.content(contentQuery())
       lines.value = content.lines
       totalLines.value = content.total
     } catch {
@@ -225,6 +238,25 @@ export const useLogsStore = defineStore('logs', () => {
       totalLines.value = 0
     } finally {
       contentLoading.value = false
+    }
+  }
+
+  /// 重连数据面恢复（#1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  /// 先刷新文件列表（refreshFiles：保留已加载数量 / 筛选 / 选中，失败保留旧列表），
+  /// 再静默重读当前选中文件的内容：不置 contentLoading、失败保留旧 lines/totalLines
+  /// （与 #1235 静默刷新口径一致，不清空已显示数据）。
+  async function refreshOnReconnect(): Promise<void> {
+    await refreshFiles()
+    if (!selectedFile.value) return
+    const file = selectedFile.value
+    try {
+      const content = await logsApi.content(contentQuery())
+      // 请求在途期间选中被清空 / 切换：旧结果不覆盖当前查看内容
+      if (selectedFile.value !== file) return
+      lines.value = content.lines
+      totalLines.value = content.total
+    } catch {
+      // 失败保留旧 lines / totalLines
     }
   }
 
@@ -397,9 +429,17 @@ export const useLogsStore = defineStore('logs', () => {
     return !!pending[`logs:${name}:set_level`]
   }
 
+  // 重连数据面恢复（#1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 日志页已初始化（曾被打开 / 已发起过数据请求）时刷新列表与当前文件内容；未打开不请求。
+  registerDataRecoverySource({
+    id: 'logs',
+    isInitialized: () => initialized.value,
+    refresh: refreshOnReconnect,
+  })
+
   return {
     // State
-    browserTab, files, filesLoading, selectedFile, selectedLogger, fileLoggerFilter,
+    initialized, browserTab, files, filesLoading, selectedFile, selectedLogger, fileLoggerFilter,
     fileDateFilter,
     filesHasMore, lines, totalLines, contentLoading, levelFilter,
     keyword, tailEnabled, stats, statsFile, statsLoading, aggregate, aggregateLoading,

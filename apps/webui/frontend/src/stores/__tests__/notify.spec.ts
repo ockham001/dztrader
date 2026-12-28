@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useNotifyStore } from '../notify'
 import { useMarketSourcesStore } from '../marketSources'
+import { runDataRecovery } from '@/composables/dataRecovery'
+import type { NotifyUiPayload } from '@/types/mirror'
 
 // mock toast store：断言 push 的 toast 分发调用（error/warning/info/persistent）
 const toastMocks = vi.hoisted(() => ({
@@ -17,6 +19,14 @@ const toastMocks = vi.hoisted(() => ({
 }))
 vi.mock('../toast', () => ({
   useToastStore: () => toastMocks,
+}))
+
+// mock notifications API：重连通知基线补拉（#1236）
+const notifyApiMocks = vi.hoisted(() => ({
+  list: vi.fn(),
+}))
+vi.mock('@/api/notifications', () => ({
+  notificationsApi: { list: notifyApiMocks.list },
 }))
 
 describe('useNotifyStore', () => {
@@ -301,5 +311,370 @@ describe('useNotifyStore', () => {
     expect(store.items[0].timestamp).toBe(tsSec * 1000)
     store.push('本地时间消息')
     expect(store.items[1].timestamp).toBe(Date.parse('2026-10-19T12:00:00Z'))
+  })
+})
+
+// ===== #1236：断线重连后的通知基线补拉（ADR 0096 决策 4 / 契约 webui-ws §5 第 26 条）=====
+describe('重连通知基线补拉（#1236）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    toastMocks.error.mockClear()
+    toastMocks.warning.mockClear()
+    toastMocks.info.mockClear()
+    toastMocks.persistent.mockClear()
+    notifyApiMocks.list.mockReset()
+    notifyApiMocks.list.mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('登录 applyBaseline 既有语义不回归：重建列表 + 全已读 + 字段最小防御 + 不弹 toast', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-29T00:00:00Z'))
+    const store = useNotifyStore()
+    store.push('旧消息', 'dztd_ctp', 'error', true, 100, 1)
+    toastMocks.persistent.mockClear()
+
+    const malformed = {
+      source: 123,
+      level: 'bogus',
+      message: 456,
+      timestamp: 'not-a-number',
+      popup: 'yes',
+      count: 0,
+      account_id: 7,
+    } as unknown as NotifyUiPayload
+
+    store.applyBaseline([
+      { source: 'dztd_ctp', level: 'error', message: '历史错误', timestamp: 1700000000, popup: false, account_id: '00001', count: 2 },
+      { source: 'dzmd_ctp', level: 'warning', message: '历史警告', timestamp: 1700000100, popup: true, count: 5 },
+      malformed,
+    ])
+
+    expect(store.items).toHaveLength(3)
+    expect(store.items[0]).toMatchObject({
+      source: 'dztd_ctp', message: '历史错误', level: 'error',
+      timestamp: 1700000000 * 1000, popup: false, account_id: '00001', count: 2,
+    })
+    expect(store.items[1]).toMatchObject({
+      source: 'dzmd_ctp', message: '历史警告', level: 'warning',
+      timestamp: 1700000100 * 1000, popup: true, account_id: undefined, count: 5,
+    })
+    expect(store.items[2]).toMatchObject({
+      source: undefined, message: '', level: 'error',
+      timestamp: Date.parse('2026-12-29T00:00:00Z'), popup: false, account_id: undefined, count: 1,
+    })
+    expect(store.items.some(i => i.message === '旧消息')).toBe(false)
+    expect(store.unreadCount).toBe(0)
+    expect(store.initialized).toBe(true)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
+  })
+
+  it('mergeBaseline 追加断线新通知并未读；本地已有条目 id/顺序/已读状态保持；不弹 toast', () => {
+    const store = useNotifyStore()
+    store.push('本地已读', 'dzmd_ctp', 'warning', false, 200, 1)
+    store.push('本地未读', 'dztd_ctp', 'error', false, 100, 1, '00001')
+    store.markAllRead()
+    store.push('本地新未读', 'dzsysmon', 'info', false, 300, 1)
+    const idsBefore = store.items.map(i => i.id)
+    const snapshotBefore = store.items.map(i => ({ ...i }))
+    expect(store.unreadCount).toBe(1)
+    toastMocks.persistent.mockClear()
+    toastMocks.error.mockClear()
+    toastMocks.warning.mockClear()
+    toastMocks.info.mockClear()
+
+    store.mergeBaseline([
+      // 本地已有的条目（同 fingerprint 同 timestamp）不得重复并入、不得改已读状态
+      { source: 'dzmd_ctp', level: 'warning', message: '本地已读', timestamp: 200, popup: false, count: 1 },
+      { source: 'dztd_ctp', level: 'error', message: '本地未读', timestamp: 100, popup: false, account_id: '00001', count: 1 },
+      // 断线期间的新通知（popup=true 也不得补发旧即时提示）
+      { source: 'dztd_ctp', level: 'error', message: '断线新通知', timestamp: 400, popup: true, count: 1 },
+    ])
+
+    expect(store.items).toHaveLength(4)
+    expect(store.items.slice(0, 3).map(i => i.id)).toEqual(idsBefore)
+    expect(store.items.slice(0, 3)).toEqual(snapshotBefore)
+    expect(store.items[3]).toMatchObject({
+      source: 'dztd_ctp', message: '断线新通知', level: 'error',
+      timestamp: 400 * 1000, popup: true, count: 1,
+    })
+    expect(store.items[3].id).not.toBe(store.items[0].id)
+    expect(store.items[3].id).not.toBe(store.items[1].id)
+    expect(store.unreadCount).toBe(2) // 原未读保持 + 新条目未读
+    expect(store.initialized).toBe(true)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
+  })
+
+  it('连续两次 mergeBaseline 同一基线不重复并入；精确 epoch 匹配 count 取 max', () => {
+    const store = useNotifyStore()
+    store.push('折叠消息', 'dztd_ctp', 'warning', false, 100, 3)
+    store.markAllRead()
+    const payloads: NotifyUiPayload[] = [
+      { source: 'dztd_ctp', level: 'warning', message: '折叠消息', timestamp: 100, popup: false, count: 5 },
+      { source: 'dzmd_ctp', level: 'error', message: '新消息', timestamp: 200, popup: false, count: 1 },
+    ]
+
+    store.mergeBaseline(payloads)
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].count).toBe(5)
+    expect(store.unreadCount).toBe(1)
+    const ids = store.items.map(i => i.id)
+
+    store.mergeBaseline(payloads)
+    expect(store.items).toHaveLength(2)
+    expect(store.items.map(i => i.id)).toEqual(ids)
+    expect(store.items[0].count).toBe(5)
+    expect(store.unreadCount).toBe(1)
+  })
+
+  it('断线期间被 dzweb 折叠：同指纹 count/timestamp 就地更新，已读状态与顺序不变', () => {
+    const store = useNotifyStore()
+    store.push('平今仓位不足', 'dztd_ctp', 'warning', false, 100, 1)
+    store.markAllRead()
+    store.push('其它消息', 'dzmd_ctp', 'error', false, 120, 1)
+    const targetId = store.items[0].id
+    toastMocks.persistent.mockClear()
+
+    store.mergeBaseline([
+      { source: 'dztd_ctp', level: 'warning', message: '平今仓位不足', timestamp: 250, popup: true, count: 4 },
+    ])
+
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(targetId)
+    expect(store.items[0].count).toBe(4)
+    expect(store.items[0].timestamp).toBe(250 * 1000)
+    expect(store.items[0].message).toBe('平今仓位不足')
+    expect(store.unreadCount).toBe(1) // 已读的保持已读，其它本地未读保持
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+  })
+
+  it('多 epoch 同指纹：折叠更新落到最新 epoch，旧 epoch 保留，各自已读状态不变', () => {
+    const store = useNotifyStore()
+    store.push('持久化失败', 'dztd_ctp', 'error', false, 100, 5) // 旧 epoch，已读
+    store.markAllRead()
+    store.push('持久化失败', 'dztd_ctp', 'error', false, 700, 1) // 新 epoch，未读
+    const oldId = store.items[0].id
+    const newId = store.items[1].id
+    toastMocks.persistent.mockClear()
+
+    store.mergeBaseline([
+      // 断线期间新 epoch 又被折叠两次：必须更新最新 epoch 而非旧 epoch
+      { source: 'dztd_ctp', level: 'error', message: '持久化失败', timestamp: 730, popup: false, count: 3 },
+      // 缓存里旧 epoch 仍在（未变）
+      { source: 'dztd_ctp', level: 'error', message: '持久化失败', timestamp: 100, popup: false, count: 5 },
+    ])
+
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(oldId)
+    expect(store.items[0].timestamp).toBe(100 * 1000)
+    expect(store.items[0].count).toBe(5)
+    expect(store.items[1].id).toBe(newId)
+    expect(store.items[1].timestamp).toBe(730 * 1000)
+    expect(store.items[1].count).toBe(3)
+    expect(store.unreadCount).toBe(1)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+  })
+
+  it('冷却后的新 epoch（count=1、时间更晚）不并入旧 epoch：追加未读，旧条目保留', () => {
+    const store = useNotifyStore()
+    store.push('持久化失败', 'dztd_ctp', 'error', false, 100, 2)
+    store.markAllRead()
+    const oldId = store.items[0].id
+    toastMocks.persistent.mockClear()
+
+    store.mergeBaseline([
+      { source: 'dztd_ctp', level: 'error', message: '持久化失败', timestamp: 800, popup: true, count: 1 },
+    ])
+
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(oldId)
+    expect(store.items[0].timestamp).toBe(100 * 1000)
+    expect(store.items[0].count).toBe(2)
+    expect(store.items[1].message).toBe('持久化失败')
+    expect(store.items[1].timestamp).toBe(800 * 1000)
+    expect(store.items[1].count).toBe(1)
+    expect(store.unreadCount).toBe(1)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+  })
+
+  it('合并后超过 100 条上限：从最旧丢弃，新补拉条目保留且未读', () => {
+    const store = useNotifyStore()
+    for (let i = 0; i < 95; i++) {
+      store.push(`本地 ${i}`, 'dztd_ctp', 'info', false, 100 + i, 1)
+    }
+    store.markAllRead()
+    const payloads: NotifyUiPayload[] = []
+    for (let i = 0; i < 10; i++) {
+      payloads.push({
+        source: 'dzmd_ctp', level: 'warning', message: `断线 ${i}`,
+        timestamp: 1000 + i, popup: false, count: 1,
+      })
+    }
+
+    store.mergeBaseline(payloads)
+
+    expect(store.items).toHaveLength(100)
+    expect(store.items[0].message).toBe('本地 5')
+    expect(store.items[89].message).toBe('本地 94')
+    expect(store.items[90].message).toBe('断线 0')
+    expect(store.items[99].message).toBe('断线 9')
+    expect(store.unreadCount).toBe(10)
+
+    // 再合并一条已读本地条目的折叠更新：仍保持已读，新补拉条目仍未读
+    store.mergeBaseline([
+      { source: 'dztd_ctp', level: 'info', message: '本地 10', timestamp: 110, popup: false, count: 2 },
+    ])
+    expect(store.items).toHaveLength(100)
+    expect(store.items.find(i => i.message === '本地 10')?.count).toBe(2)
+    expect(store.unreadCount).toBe(10)
+  })
+
+  it('未初始化（刚建 store 未 applyBaseline/push）→ 重连恢复不调用 list', async () => {
+    const store = useNotifyStore()
+    expect(store.initialized).toBe(false)
+
+    await runDataRecovery()
+
+    expect(notifyApiMocks.list).not.toHaveBeenCalled()
+    expect(store.items).toHaveLength(0)
+  })
+
+  it('applyBaseline 后重连恢复：拉 list 并合并，新通知未读、既有已读保持、不弹 toast', async () => {
+    const store = useNotifyStore()
+    store.applyBaseline([
+      { source: 'dztd_ctp', level: 'error', message: '登录基线', timestamp: 100, popup: false, count: 1 },
+    ])
+    expect(store.unreadCount).toBe(0)
+    const baselineId = store.items[0].id
+    toastMocks.persistent.mockClear()
+
+    notifyApiMocks.list.mockResolvedValue([
+      { source: 'dztd_ctp', level: 'error', message: '登录基线', timestamp: 100, popup: false, count: 1 },
+      { source: 'dzmd_ctp', level: 'warning', message: '重连新通知', timestamp: 200, popup: true, count: 1 },
+    ])
+
+    await runDataRecovery()
+
+    expect(notifyApiMocks.list).toHaveBeenCalledTimes(1)
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(baselineId)
+    expect(store.items[0].message).toBe('登录基线')
+    expect(store.unreadCount).toBe(1)
+    expect(store.items[1]).toMatchObject({ message: '重连新通知', timestamp: 200 * 1000, count: 1 })
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+  })
+
+  it('收到 WS 增量（push）后已初始化：重连恢复拉 list 并把新通知并入', async () => {
+    const store = useNotifyStore()
+    store.push('实时通知', 'dztd_ctp', 'error', false, 100, 1)
+    const liveId = store.items[0].id
+    notifyApiMocks.list.mockResolvedValue([
+      { source: 'dztd_ctp', level: 'error', message: '实时通知', timestamp: 100, popup: false, count: 1 },
+      { source: 'dzmd_ctp', level: 'error', message: '断线通知', timestamp: 200, popup: false, count: 1 },
+    ])
+
+    await runDataRecovery()
+
+    expect(notifyApiMocks.list).toHaveBeenCalledTimes(1)
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(liveId)
+    expect(store.unreadCount).toBe(2)
+  })
+
+  it('clear() 登出清空后复位未初始化：重连恢复不请求', async () => {
+    const store = useNotifyStore()
+    store.applyBaseline([
+      { source: 'dztd_ctp', level: 'error', message: '历史', timestamp: 100, popup: false, count: 1 },
+    ])
+    store.clear()
+    expect(store.initialized).toBe(false)
+
+    await runDataRecovery()
+
+    expect(notifyApiMocks.list).not.toHaveBeenCalled()
+    expect(store.items).toHaveLength(0)
+  })
+
+  it('同一轮重连单飞：在途恢复不叠加 list 请求；结算后下一轮可再次补拉', async () => {
+    const store = useNotifyStore()
+    store.push('实时通知', 'dztd_ctp', 'error', false, 100, 1)
+
+    let resolveList!: (payloads: NotifyUiPayload[]) => void
+    notifyApiMocks.list.mockImplementation(
+      () => new Promise<NotifyUiPayload[]>((resolve) => { resolveList = resolve }),
+    )
+
+    const first = runDataRecovery()
+    const second = runDataRecovery()
+    expect(notifyApiMocks.list).toHaveBeenCalledTimes(1)
+
+    resolveList([
+      { source: 'dztd_ctp', level: 'error', message: '实时通知', timestamp: 100, popup: false, count: 1 },
+    ])
+    await Promise.all([first, second])
+
+    notifyApiMocks.list.mockResolvedValue([
+      { source: 'dztd_ctp', level: 'error', message: '实时通知', timestamp: 100, popup: false, count: 1 },
+      { source: 'dzmd_ctp', level: 'error', message: '第二轮新通知', timestamp: 300, popup: false, count: 1 },
+    ])
+    await runDataRecovery()
+
+    expect(notifyApiMocks.list).toHaveBeenCalledTimes(2)
+    expect(store.items).toHaveLength(2)
+    expect(store.unreadCount).toBe(2)
+  })
+
+  it('补拉失败：入口吞错（console.warn），不弹 toast、不清空本地通知、不影响已初始化', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const store = useNotifyStore()
+    store.push('实时通知', 'dztd_ctp', 'error', false, 100, 1)
+    store.markAllRead()
+    notifyApiMocks.list.mockRejectedValue(new Error('network down'))
+
+    await expect(runDataRecovery()).resolves.toBeUndefined()
+
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(store.items).toHaveLength(1)
+    expect(store.unreadCount).toBe(0)
+    expect(store.initialized).toBe(true)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
+  })
+
+  it('刷新在途期间登出 clear()：旧响应返回后不再并入（不复活已清空通知、不重新置已初始化）', async () => {
+    const store = useNotifyStore()
+    store.push('会话内通知', 'dztd_ctp', 'error', false, 100, 1)
+
+    let resolveList!: (payloads: NotifyUiPayload[]) => void
+    notifyApiMocks.list.mockImplementation(
+      () => new Promise<NotifyUiPayload[]>((resolve) => { resolveList = resolve }),
+    )
+    const pending = runDataRecovery()
+    expect(notifyApiMocks.list).toHaveBeenCalledTimes(1)
+
+    // 在途期间登出：清空消息中心并复位初始化
+    store.clear()
+
+    resolveList([
+      { source: 'dztd_ctp', level: 'error', message: '断线期间通知', timestamp: 200, popup: true, count: 1 },
+    ])
+    await pending
+
+    expect(store.items).toHaveLength(0)
+    expect(store.unreadCount).toBe(0)
+    expect(store.initialized).toBe(false)
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
   })
 })
