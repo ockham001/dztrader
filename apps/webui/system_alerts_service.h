@@ -25,8 +25,11 @@
  *   `positions_reason`；数据源只读交易库（`position_matching_source.h`，ADR 0043 不建镜像）；
  * - 状态跃迁：检查键 `md`/`td`/`stg` 的检查级别从非异常（`normal`/`unknown`/未见）变为
  *   `warn` 时，经既有 `notify_ui` 管线写一条（`source=dzweb`、`level=warning`、
- *   `popup=false`、当前 Unix 秒 `timestamp`、可读中文概述）；连续 `warn` 不重复，恢复后
- *   再次进入 `warn` 可再写，`unknown` 跃迁不写，不弹 toast、不改既有进程通知口径。
+ *   `popup=false`、当前 Unix 秒 `timestamp`、按《帧契约：UI 通知》文案规范的中文摘要：
+ *   TD/MD 登录失败与登录未就绪按固定顺序聚合、STG 账户列表与合约总数聚合、无旧前缀与
+ *   引导语），同一事件额外写一条结构化 WARN 日志（英文 `prose | k=v`，含全部 warn 级
+ *   issue 细节；不写中文通知正文）；连续 `warn` 不重复，恢复后再次进入 `warn` 可再写，
+ *   `unknown` 跃迁不写，不弹 toast、不改既有进程通知口径。
  *
  * 线程语义：正常运行期状态只在 IO 线程访问（`router.poster()` 投递的触发、定时器回调
  * 也经 poster 回到 IO 线程；生产主装配的调度器已包 `router.poster()`），不加锁；启动窗口

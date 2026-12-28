@@ -365,12 +365,16 @@ TEST(SystemAlertsChecksTest, MakeSystemAlertCheckAggregatesIssueLevels) {
 }
 
 TEST(SystemAlertsChecksTest, JsonSerializationMatchesContractShape) {
-    const SystemAlertIssue issue{"md_not_ready_dzmd_ctp", "warn", "行情网关 dzmd_ctp 未就绪"};
+    const SystemAlertIssue issue{
+        "md_not_ready_dzmd_ctp",
+        "warn",
+        "行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 3/10",
+    };
     const auto issue_json = system_alert_issue_to_json(issue);
     const nlohmann::json expected_issue_json = {
         {"key", "md_not_ready_dzmd_ctp"},
         {"level", "warn"},
-        {"text", "行情网关 dzmd_ctp 未就绪"},
+        {"text", "行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 3/10"},
     };
     EXPECT_EQ(issue_json, expected_issue_json);
     EXPECT_EQ(issue_json.size(), 3U);
@@ -378,7 +382,11 @@ TEST(SystemAlertsChecksTest, JsonSerializationMatchesContractShape) {
     EXPECT_EQ(issue_json["level"], "warn");
     EXPECT_EQ(issue_json["text"], issue.text);
 
-    const SystemAlertIssue second_issue{"td_account_not_ready_a1", "warn", "交易账户 a1 未就绪"};
+    const SystemAlertIssue second_issue{
+        "td_account_not_ready_a1",
+        "warn",
+        "交易账户 a1 在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前状态 登录中",
+    };
     const auto check = make_system_alert_check({issue, second_issue});
     const auto check_json = system_alert_check_to_json(check);
     const nlohmann::json expected_check_json = {
@@ -407,7 +415,9 @@ TEST(SystemAlertsChecksTest, MdEmptyGatewaysYieldsNoGatewayUnknown) {
     const auto check = evaluate_md_login_check({}, jan15(10, 0));
     expect_single_issue(check, "md_no_gateway", "unknown");
     ASSERT_EQ(check.issues.size(), 1U);
-    expect_text_contains(check.issues.front().text, {"未发现行情网关", "无法检查登录窗口"});
+    expect_text_contains(check.issues.front().text, {"未发现行情源，无法检查登录窗口"});
+    EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdAutoLoginMissingYieldsUnknown) {
@@ -415,7 +425,10 @@ TEST(SystemAlertsChecksTest, MdAutoLoginMissingYieldsUnknown) {
         {md_input("dzmd_ctp", std::nullopt, make_md_status_ok(), make_progress(0, 10, 10))},
         jan15(10, 0));
     expect_single_issue(check, "md_auto_login_missing_dzmd_ctp", "unknown");
-    expect_text_contains(check.issues.front().text, {"dzmd_ctp", "未上报自动登录配置"});
+    expect_text_contains(check.issues.front().text, {"行情源未上报自动登录配置，无法判断登录窗口"});
+    EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdAutoLoginInvalidYieldsUnknown) {
@@ -425,7 +438,11 @@ TEST(SystemAlertsChecksTest, MdAutoLoginInvalidYieldsUnknown) {
             {md_input("dzmd_ctp", config, make_md_status_ok(), make_progress(0, 10, 10))},
             jan15(10, 0));
         expect_single_issue(check, "md_auto_login_invalid_dzmd_ctp", "unknown");
-        expect_text_contains(check.issues.front().text, {"dzmd_ctp", "配置形态非法"});
+        expect_text_contains(check.issues.front().text,
+                             {"行情源自动登录配置格式异常，无法判断登录窗口"});
+        EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(check.issues.front().text.find("dzmd_ctp"), std::string::npos);
+        EXPECT_EQ(check.issues.front().text.find("行情网关"), std::string::npos);
     }
 }
 
@@ -516,7 +533,10 @@ TEST(SystemAlertsChecksTest, MdGraceBoundary59SecondsStaysSilentAnd60SecondsWarn
     EXPECT_EQ(warned.level, "warn");
     expect_text_contains(
         warned.issues.front().text,
-        {"dzmd_ctp", "08:30-15:00", "超过宽限期仍未就绪", "当前进度 3/10", "登录中"});
+        {"行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 3/10（登录中）"});
+    EXPECT_EQ(warned.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(warned.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(warned.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdAfterGraceNotReadyWarns) {
@@ -527,15 +547,23 @@ TEST(SystemAlertsChecksTest, MdAfterGraceNotReadyWarns) {
         {md_input("dzmd_ctp", login, make_md_status_ok(), make_progress(0, 10, 0))},
         jan15(8, 31, 0));
     expect_single_issue(disconnected, "md_not_ready_dzmd_ctp", "warn");
-    expect_text_contains(disconnected.issues.front().text,
-                         {"dzmd_ctp", "08:30-15:00", "当前进度 0/10"});
+    expect_text_contains(
+        disconnected.issues.front().text,
+        {"行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 0/10"});
+    EXPECT_EQ(disconnected.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(disconnected.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(disconnected.issues.front().text.find("行情网关"), std::string::npos);
 
     // 非确定进度（max == min）不算就绪
     const auto indeterminate = evaluate_md_login_check(
         {md_input("dzmd_ctp", login, make_md_status_ok(), make_progress(5, 5, 5))},
         jan15(8, 31, 0));
     expect_single_issue(indeterminate, "md_not_ready_dzmd_ctp", "warn");
-    expect_text_contains(indeterminate.issues.front().text, {"当前进度 5/5"});
+    expect_text_contains(indeterminate.issues.front().text,
+                         {"行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 5/5"});
+    EXPECT_EQ(indeterminate.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(indeterminate.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(indeterminate.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdLoginFailureWarnsImmediatelyInsideGrace) {
@@ -549,7 +577,10 @@ TEST(SystemAlertsChecksTest, MdLoginFailureWarnsImmediatelyInsideGrace) {
     expect_single_issue(inside_grace, "md_login_failed_dzmd_ctp", "warn");
     EXPECT_EQ(inside_grace.level, "warn");
     expect_text_contains(inside_grace.issues.front().text,
-                         {"dzmd_ctp", "08:30-15:00", "登录失败", "密码错误", "当前进度 3/10"});
+                         {"行情源在会话区间 08:30-15:00 内登录失败：密码错误（当前进度 3/10）"});
+    EXPECT_EQ(inside_grace.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(inside_grace.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(inside_grace.issues.front().text.find("行情网关"), std::string::npos);
 
     // elapsed 0 秒也不等宽限
     const auto at_start = evaluate_md_login_check({failed}, jan15(8, 30, 0));
@@ -558,7 +589,11 @@ TEST(SystemAlertsChecksTest, MdLoginFailureWarnsImmediatelyInsideGrace) {
     // 宽限外仍是失败态告警（不是 md_not_ready）
     const auto after_grace = evaluate_md_login_check({failed}, jan15(8, 31, 0));
     expect_single_issue(after_grace, "md_login_failed_dzmd_ctp", "warn");
-    expect_text_contains(after_grace.issues.front().text, {"密码错误"});
+    expect_text_contains(after_grace.issues.front().text,
+                         {"行情源在会话区间 08:30-15:00 内登录失败：密码错误（当前进度 3/10）"});
+    EXPECT_EQ(after_grace.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(after_grace.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(after_grace.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdLoginFailureCodeFallbackAndMinPositionIsNotFailure) {
@@ -579,9 +614,14 @@ TEST(SystemAlertsChecksTest, MdLoginFailureCodeFallbackAndMinPositionIsNotFailur
             jan15(8, 30, 5));
         expect_single_issue(mapped, "md_login_failed_dzmd_ctp", "warn");
         ASSERT_EQ(mapped.issues.size(), 1u);
-        expect_text_contains(mapped.issues.front().text, {chinese, "当前进度 5/10"});
+        expect_text_contains(
+            mapped.issues.front().text,
+            {"行情源在会话区间 08:30-15:00 内登录失败：" + chinese + "（当前进度 5/10）"});
         EXPECT_EQ(mapped.issues.front().text.find(code), std::string::npos) << code;
         EXPECT_EQ(mapped.issues.front().text.find("未知原因"), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("dzmd_ctp"), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("行情网关"), std::string::npos);
     }
     // 未知 code 回落固定兜底文案（不展示裸 code）
     const auto unknown_code = evaluate_md_login_check(
@@ -590,8 +630,12 @@ TEST(SystemAlertsChecksTest, MdLoginFailureCodeFallbackAndMinPositionIsNotFailur
         jan15(8, 30, 5));
     expect_single_issue(unknown_code, "md_login_failed_dzmd_ctp", "warn");
     ASSERT_EQ(unknown_code.issues.size(), 1u);
-    expect_text_contains(unknown_code.issues.front().text, {"登录失败"});
+    expect_text_contains(unknown_code.issues.front().text,
+                         {"行情源在会话区间 08:30-15:00 内登录失败：登录失败（当前进度 5/10）"});
     EXPECT_EQ(unknown_code.issues.front().text.find("some_future_code"), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("行情网关"), std::string::npos);
 
     // current == min（回落到未登录，如 connect_timeout）不是失败态：
     // 宽限内静默；宽限后转 md_not_ready 并带上 last_error 原因
@@ -604,7 +648,11 @@ TEST(SystemAlertsChecksTest, MdLoginFailureCodeFallbackAndMinPositionIsNotFailur
     const auto after_grace = evaluate_md_login_check({at_min}, jan15(8, 31, 0));
     expect_single_issue(after_grace, "md_not_ready_dzmd_ctp", "warn");
     expect_text_contains(after_grace.issues.front().text,
-                         {"dzmd_ctp", "08:30-15:00", "0/10", "连接超时"});
+                         {"行情源在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前进度 "
+                          "0/10；上次失败：连接超时"});
+    EXPECT_EQ(after_grace.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(after_grace.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(after_grace.issues.front().text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, MdStatusMissingOrInvalidYieldsUnknown) {
@@ -614,8 +662,13 @@ TEST(SystemAlertsChecksTest, MdStatusMissingOrInvalidYieldsUnknown) {
     const auto missing = evaluate_md_login_check(
         {md_input("dzmd_ctp", login, std::nullopt, make_progress(0, 10, 10))}, jan15(8, 30, 30));
     expect_single_issue(missing, "md_status_missing_dzmd_ctp", "unknown");
-    expect_text_contains(missing.issues.front().text,
-                         {"dzmd_ctp", "08:30-15:00", "缺少状态镜像", "当前状态未知"});
+    expect_text_contains(
+        missing.issues.front().text,
+        {"行情源在会话区间 08:30-15:00 内缺少状态信息，当前状态未知，无法确认登录结果"});
+    EXPECT_EQ(missing.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("行情网关"), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("状态镜像"), std::string::npos);
 
     // 非对象 / 缺 last_error / last_error 非 null 非对象 → unknown md_status_invalid
     const std::vector<nlohmann::json> invalid_statuses = {
@@ -632,8 +685,13 @@ TEST(SystemAlertsChecksTest, MdStatusMissingOrInvalidYieldsUnknown) {
         const auto invalid = evaluate_md_login_check(
             {md_input("dzmd_ctp", login, status, make_progress(0, 10, 10))}, jan15(8, 40, 0));
         expect_single_issue(invalid, "md_status_invalid_dzmd_ctp", "unknown");
-        expect_text_contains(invalid.issues.front().text,
-                             {"dzmd_ctp", "08:30-15:00", "状态镜像形态非法", "当前状态未知"});
+        expect_text_contains(
+            invalid.issues.front().text,
+            {"行情源在会话区间 08:30-15:00 内状态信息格式异常，当前状态未知，无法确认登录结果"});
+        EXPECT_EQ(invalid.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("dzmd_ctp"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("行情网关"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("状态镜像"), std::string::npos);
     }
 
     // last_error == null 与 last_error 对象均为合法状态镜像（分别在其他用例覆盖）
@@ -651,8 +709,13 @@ TEST(SystemAlertsChecksTest, MdProgressMissingOrInvalidYieldsUnknown) {
     const auto missing = evaluate_md_login_check(
         {md_input("dzmd_ctp", login, status_ok, std::nullopt)}, jan15(8, 30, 30));
     expect_single_issue(missing, "md_progress_missing_dzmd_ctp", "unknown");
-    expect_text_contains(missing.issues.front().text,
-                         {"dzmd_ctp", "08:30-15:00", "缺少会话进度镜像", "当前状态未知"});
+    expect_text_contains(
+        missing.issues.front().text,
+        {"行情源在会话区间 08:30-15:00 内缺少会话进度信息，当前状态未知，无法确认是否就绪"});
+    EXPECT_EQ(missing.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("行情网关"), std::string::npos);
+    EXPECT_EQ(missing.issues.front().text.find("进度镜像"), std::string::npos);
 
     // 非对象 / 缺 min/max/current / 非整数（字符串、浮点、布尔、null）→ unknown md_progress_invalid
     const std::vector<nlohmann::json> invalid_progresses = {
@@ -673,7 +736,12 @@ TEST(SystemAlertsChecksTest, MdProgressMissingOrInvalidYieldsUnknown) {
             {md_input("dzmd_ctp", login, status_ok, progress)}, jan15(8, 40, 0));
         expect_single_issue(invalid, "md_progress_invalid_dzmd_ctp", "unknown");
         expect_text_contains(invalid.issues.front().text,
-                             {"dzmd_ctp", "08:30-15:00", "会话进度镜像形态非法", "当前状态未知"});
+                             {"行情源在会话区间 08:30-15:00 "
+                              "内会话进度信息格式异常，当前状态未知，无法确认是否就绪"});
+        EXPECT_EQ(invalid.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("dzmd_ctp"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("行情网关"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("进度镜像"), std::string::npos);
     }
 }
 
@@ -731,7 +799,9 @@ TEST(SystemAlertsChecksTest, TdEmptyGatewaysYieldsNoGatewayUnknown) {
     const auto check = evaluate_td_login_check({}, jan15(10, 0));
     expect_single_issue(check, "td_no_gateway", "unknown");
     ASSERT_EQ(check.issues.size(), 1U);
-    expect_text_contains(check.issues.front().text, {"未发现交易网关", "无法检查登录窗口"});
+    expect_text_contains(check.issues.front().text, {"未发现交易接口，无法检查登录窗口"});
+    EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("交易网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdAutoLoginMissingYieldsUnknown) {
@@ -742,7 +812,11 @@ TEST(SystemAlertsChecksTest, TdAutoLoginMissingYieldsUnknown) {
                                                make_last_error("auth_rejected", "认证被拒")))})},
         jan15(10, 0));
     expect_single_issue(check, "td_auto_login_missing_dztd_ctp", "unknown");
-    expect_text_contains(check.issues.front().text, {"dztd_ctp", "未上报自动登录配置"});
+    expect_text_contains(check.issues.front().text,
+                         {"交易接口未上报自动登录配置，无法判断登录窗口"});
+    EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues.front().text.find("交易网关"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdAutoLoginInvalidYieldsUnknown) {
@@ -756,7 +830,11 @@ TEST(SystemAlertsChecksTest, TdAutoLoginInvalidYieldsUnknown) {
                                            make_last_error("auth_rejected", "认证被拒")))})},
             jan15(10, 0));
         expect_single_issue(check, "td_auto_login_invalid_dztd_ctp", "unknown");
-        expect_text_contains(check.issues.front().text, {"dztd_ctp", "配置形态非法"});
+        expect_text_contains(check.issues.front().text,
+                             {"交易接口自动登录配置格式异常，无法判断登录窗口"});
+        EXPECT_EQ(check.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(check.issues.front().text.find("dztd_ctp"), std::string::npos);
+        EXPECT_EQ(check.issues.front().text.find("交易网关"), std::string::npos);
     }
 }
 
@@ -826,6 +904,10 @@ TEST(SystemAlertsChecksTest, TdFailureStatesWarnImmediatelyInsideGrace) {
         "AuthFailed",          "LoginFailed", "SettlementConfirmFailed", "InstrumentsLoadFailed",
         "PositionQueryFailed",
     };
+    const std::vector<std::string> failed_state_texts = {
+        "认证失败", "登录失败", "结算单确认失败", "合约加载失败", "持仓查询失败",
+    };
+    ASSERT_EQ(failed_states.size(), failed_state_texts.size());
     TdLoginCheckInput gateway =
         td_gateway("dztd_ctp", make_auto_login(true, {{"08:30", "15:00"}}), {});
     for (std::size_t i = 0; i < failed_states.size(); ++i) {
@@ -845,8 +927,14 @@ TEST(SystemAlertsChecksTest, TdFailureStatesWarnImmediatelyInsideGrace) {
         const auto& issue = inside_grace.issues[i];
         EXPECT_EQ(issue.key, "td_account_login_failed_" + account_id);
         EXPECT_EQ(issue.level, "warn");
-        expect_text_contains(issue.text, {account_id, "dztd_ctp", failed_states[i], "08:30-15:00",
-                                          "柜台拒绝登录", "3/10"});
+        expect_text_contains(
+            issue.text,
+            {"交易账户 " + account_id + " 在会话区间 08:30-15:00 内登录失败：当前状态 " +
+             failed_state_texts[i] + "，原因：柜台拒绝登录（进度 3/10）"});
+        EXPECT_EQ(issue.text.find("state="), std::string::npos);
+        EXPECT_EQ(issue.text.find("dztd_ctp"), std::string::npos);
+        EXPECT_EQ(issue.text.find("交易网关"), std::string::npos);
+        EXPECT_EQ(issue.text.find(failed_states[i]), std::string::npos);
     }
 
     // 宽限外仍是失败态告警（不是 td_account_not_ready）
@@ -867,7 +955,12 @@ TEST(SystemAlertsChecksTest, TdFailureStatesWarnImmediatelyInsideGrace) {
         jan15(8, 30, 5));
     expect_single_issue(online_but_failed, "td_account_login_failed_90001", "warn");
     expect_text_contains(online_but_failed.issues.front().text,
-                         {"90001", "dztd_ctp", "AuthFailed", "08:30-15:00", "认证被拒"});
+                         {"交易账户 90001 在会话区间 08:30-15:00 内登录失败：当前状态 "
+                          "认证失败，原因：认证被拒（进度 3/10）"});
+    EXPECT_EQ(online_but_failed.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(online_but_failed.issues.front().text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(online_but_failed.issues.front().text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(online_but_failed.issues.front().text.find("AuthFailed"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
@@ -894,15 +987,32 @@ TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
 
     EXPECT_EQ(check.issues[0].key, "td_account_login_failed_a1");
     expect_text_contains(check.issues[0].text,
-                         {"a1", "LoginFailed", "登录超时（10 秒内未收到响应）"});
+                         {"交易账户 a1 在会话区间 08:30-15:00 内登录失败：当前状态 "
+                          "登录失败，原因：登录超时（10 秒内未收到响应）（进度 5/10）"});
     EXPECT_EQ(check.issues[0].text.find("login_timeout"), std::string::npos);
     EXPECT_EQ(check.issues[0].text.find("未知原因"), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("LoginFailed"), std::string::npos);
 
     EXPECT_EQ(check.issues[1].key, "td_account_login_failed_a2");
-    expect_text_contains(check.issues[1].text, {"a2", "AuthFailed", "认证失败原因"});
+    expect_text_contains(check.issues[1].text,
+                         {"交易账户 a2 在会话区间 08:30-15:00 内登录失败：当前状态 "
+                          "认证失败，原因：认证失败原因（进度 3/10）"});
+    EXPECT_EQ(check.issues[1].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("AuthFailed"), std::string::npos);
 
     EXPECT_EQ(check.issues[2].key, "td_account_login_failed_a3");
-    expect_text_contains(check.issues[2].text, {"a3", "SettlementConfirmFailed", "未知原因"});
+    expect_text_contains(check.issues[2].text,
+                         {"交易账户 a3 在会话区间 08:30-15:00 内登录失败：当前状态 "
+                          "结算单确认失败，原因：未知原因（进度 7/10）"});
+    EXPECT_EQ(check.issues[2].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("SettlementConfirmFailed"), std::string::npos);
 
     // 全部 TD 失败码按固定中文文案映射（契约 td-status §2.5：不得展示裸 code）
     const std::vector<std::pair<std::string, std::string>> td_codes = {
@@ -930,8 +1040,15 @@ TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
             jan15(8, 30, 5));
         expect_single_issue(mapped, "td_account_login_failed_a1", "warn");
         ASSERT_EQ(mapped.issues.size(), 1u);
-        expect_text_contains(mapped.issues.front().text, {chinese});
+        expect_text_contains(
+            mapped.issues.front().text,
+            {"交易账户 a1 在会话区间 08:30-15:00 内登录失败：当前状态 登录失败，原因：" + chinese +
+             "（进度 5/10）"});
         EXPECT_EQ(mapped.issues.front().text.find(code), std::string::npos) << code;
+        EXPECT_EQ(mapped.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("dztd_ctp"), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("交易网关"), std::string::npos);
+        EXPECT_EQ(mapped.issues.front().text.find("LoginFailed"), std::string::npos);
     }
     // 未知 code 回落固定兜底文案（不展示裸 code）
     const auto unknown_code = evaluate_td_login_check(
@@ -942,8 +1059,14 @@ TEST(SystemAlertsChecksTest, TdFailureReasonFallsBackToCodeAndUnknown) {
         jan15(8, 30, 5));
     expect_single_issue(unknown_code, "td_account_login_failed_a1", "warn");
     ASSERT_EQ(unknown_code.issues.size(), 1u);
-    expect_text_contains(unknown_code.issues.front().text, {"交易登录链失败"});
+    expect_text_contains(unknown_code.issues.front().text,
+                         {"交易账户 a1 在会话区间 08:30-15:00 内登录失败：当前状态 "
+                          "登录失败，原因：交易登录链失败（进度 5/10）"});
     EXPECT_EQ(unknown_code.issues.front().text.find("some_future_code"), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(unknown_code.issues.front().text.find("LoginFailed"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdWithinGraceNotReadyYieldsNoIssues) {
@@ -981,7 +1104,12 @@ TEST(SystemAlertsChecksTest, TdGraceBoundary59SecondsStaysSilentAnd60SecondsWarn
     expect_single_issue(warned, "td_account_not_ready_90001", "warn");
     EXPECT_EQ(warned.level, "warn");
     expect_text_contains(warned.issues.front().text,
-                         {"90001", "dztd_ctp", "08:30-15:00", "LoggingIn", "5/10"});
+                         {"交易账户 90001 在会话区间 08:30-15:00 "
+                          "内已超过登录宽限期仍未就绪：当前状态 登录中（进度 5/10）"});
+    EXPECT_EQ(warned.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(warned.issues.front().text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(warned.issues.front().text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(warned.issues.front().text.find("LoggingIn"), std::string::npos);
 }
 
 TEST(SystemAlertsChecksTest, TdAfterGraceNotReadyWarns) {
@@ -1006,16 +1134,37 @@ TEST(SystemAlertsChecksTest, TdAfterGraceNotReadyWarns) {
     EXPECT_EQ(check.level, "warn");
 
     EXPECT_EQ(check.issues[0].key, "td_account_not_ready_90001");
-    expect_text_contains(
-        check.issues[0].text,
-        {"90001", "dztd_ctp", "08:30-15:00", "超过宽限期仍未就绪", "state=Disconnected", "1/10"});
+    expect_text_contains(check.issues[0].text,
+                         {"交易账户 90001 在会话区间 08:30-15:00 "
+                          "内已超过登录宽限期仍未就绪：当前状态 连接断开（进度 1/10）"});
+    EXPECT_EQ(check.issues[0].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[0].text.find("Disconnected"), std::string::npos);
     EXPECT_EQ(check.issues[1].key, "td_account_not_ready_90002");
-    expect_text_contains(check.issues[1].text, {"90002", "state=Idle", "0/10"});
+    expect_text_contains(check.issues[1].text,
+                         {"交易账户 90002 在会话区间 08:30-15:00 "
+                          "内已超过登录宽限期仍未就绪：当前状态 未启动（进度 0/10）"});
+    EXPECT_EQ(check.issues[1].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[1].text.find("Idle"), std::string::npos);
     EXPECT_EQ(check.issues[2].key, "td_account_not_ready_90003");
-    expect_text_contains(check.issues[2].text, {"90003", "state=LoadingInstruments", "8/10"});
+    expect_text_contains(check.issues[2].text,
+                         {"交易账户 90003 在会话区间 08:30-15:00 "
+                          "内已超过登录宽限期仍未就绪：当前状态 加载合约（进度 8/10）"});
+    EXPECT_EQ(check.issues[2].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[2].text.find("LoadingInstruments"), std::string::npos);
     EXPECT_EQ(check.issues[3].key, "td_account_not_ready_90004");
-    expect_text_contains(check.issues[3].text,
-                         {"90004", "dztd_ctp", "08:30-15:00", "state=LoggingIn"});
+    expect_text_contains(
+        check.issues[3].text,
+        {"交易账户 90004 在会话区间 08:30-15:00 内已超过登录宽限期仍未就绪：当前状态 登录中"});
+    EXPECT_EQ(check.issues[3].text.find("state="), std::string::npos);
+    EXPECT_EQ(check.issues[3].text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(check.issues[3].text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(check.issues[3].text.find("LoggingIn"), std::string::npos);
     EXPECT_EQ(check.issues[3].text.find("/10"), std::string::npos);
 }
 
@@ -1027,8 +1176,13 @@ TEST(SystemAlertsChecksTest, TdStatusMissingOrInvalidYieldsUnknown) {
         td_gateway("dztd_ctp", login, {td_account("90001", true, false, std::nullopt)});
     const auto missing_early = evaluate_td_login_check({missing}, jan15(8, 30, 30));
     expect_single_issue(missing_early, "td_account_status_missing_90001", "unknown");
-    expect_text_contains(missing_early.issues.front().text,
-                         {"90001", "dztd_ctp", "08:30-15:00", "缺少状态镜像", "当前状态未知"});
+    expect_text_contains(
+        missing_early.issues.front().text,
+        {"交易账户 90001 在会话区间 08:30-15:00 内缺少状态信息，当前状态未知，无法确认登录结果"});
+    EXPECT_EQ(missing_early.issues.front().text.find("state="), std::string::npos);
+    EXPECT_EQ(missing_early.issues.front().text.find("dztd_ctp"), std::string::npos);
+    EXPECT_EQ(missing_early.issues.front().text.find("交易网关"), std::string::npos);
+    EXPECT_EQ(missing_early.issues.front().text.find("状态镜像"), std::string::npos);
 
     // 宽限外仍为 unknown missing（不是 not_ready）
     const auto missing_late = evaluate_td_login_check({missing}, jan15(8, 31, 0));
@@ -1057,8 +1211,13 @@ TEST(SystemAlertsChecksTest, TdStatusMissingOrInvalidYieldsUnknown) {
             {td_gateway("dztd_ctp", login, {td_account("90001", true, false, status)})},
             jan15(8, 30, 30));
         expect_single_issue(invalid, "td_account_status_invalid_90001", "unknown");
-        expect_text_contains(invalid.issues.front().text, {"90001", "dztd_ctp", "08:30-15:00",
-                                                           "状态镜像形态非法", "当前状态未知"});
+        expect_text_contains(invalid.issues.front().text,
+                             {"交易账户 90001 在会话区间 08:30-15:00 "
+                              "内状态信息格式异常，当前状态未知，无法确认登录结果"});
+        EXPECT_EQ(invalid.issues.front().text.find("state="), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("dztd_ctp"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("交易网关"), std::string::npos);
+        EXPECT_EQ(invalid.issues.front().text.find("状态镜像"), std::string::npos);
     }
 }
 
@@ -1114,6 +1273,67 @@ TEST(SystemAlertsChecksTest, TdMultiAccountAndGatewayIssuesFollowInputOrderAndAg
         },
         jan15(8, 31, 0));
     expect_no_issues(normal_case);
+}
+
+TEST(SystemAlertsChecksTest, TdStateEnumsMapToChineseWordsAndUnknownFallsBack) {
+    const auto login = make_auto_login(true, {{"08:30", "15:00"}});
+    struct StateCase {
+        std::string state;
+        std::string chinese;
+        bool failed = false;
+    };
+    // Ready 不进入 issue 文案（命中即视为就绪），其余 16 态覆盖中文映射。
+    const std::vector<StateCase> cases = {
+        {"Idle", "未启动", false},
+        {"Connecting", "连接中", false},
+        {"Connected", "已连接", false},
+        {"Authenticating", "认证中", false},
+        {"AuthFailed", "认证失败", true},
+        {"Authenticated", "已认证", false},
+        {"LoggingIn", "登录中", false},
+        {"LoginFailed", "登录失败", true},
+        {"LoggedIn", "已登录", false},
+        {"Confirming", "确认结算单", false},
+        {"SettlementConfirmFailed", "结算单确认失败", true},
+        {"LoadingInstruments", "加载合约", false},
+        {"InstrumentsLoadFailed", "合约加载失败", true},
+        {"PositionQueryFailed", "持仓查询失败", true},
+        {"QueryingSettlement", "查询结算单", false},
+        {"Disconnected", "连接断开", false},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.state);
+        const auto check = evaluate_td_login_check(
+            {td_gateway(
+                "dztd_ctp", login,
+                {td_account("90001", true, false, make_td_status(item.state, 5, 10, nullptr))})},
+            jan15(8, 31, 0));
+        expect_single_issue(
+            check, item.failed ? "td_account_login_failed_90001" : "td_account_not_ready_90001",
+            "warn");
+        const std::string& text = check.issues.front().text;
+        expect_text_contains(text, {item.chinese});
+        EXPECT_NE(text.find("当前状态 " + item.chinese), std::string::npos) << text;
+        EXPECT_EQ(text.find(item.state), std::string::npos) << text;
+        EXPECT_EQ(text.find("state="), std::string::npos) << text;
+    }
+
+    // 未知（未来新增）状态值：回落中文兜底，不泄漏英文枚举
+    const auto unknown_state = evaluate_td_login_check(
+        {td_gateway(
+            "dztd_ctp", login,
+            {td_account("90001", true, false, make_td_status("SomeFutureState", 5, 10, nullptr))})},
+        jan15(8, 31, 0));
+    expect_single_issue(unknown_state, "td_account_not_ready_90001", "warn");
+    expect_text_contains(unknown_state.issues.front().text, {"当前状态 未知状态"});
+    EXPECT_EQ(unknown_state.issues.front().text.find("SomeFutureState"), std::string::npos);
+
+    // Ready 命中就绪分支：不产生 issue
+    const auto ready = evaluate_td_login_check(
+        {td_gateway("dztd_ctp", login,
+                    {td_account("90001", true, false, make_td_status("Ready", 10, 10, nullptr))})},
+        jan15(8, 31, 0));
+    expect_no_issues(ready);
 }
 
 }  // namespace

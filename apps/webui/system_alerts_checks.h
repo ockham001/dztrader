@@ -25,8 +25,12 @@
  * - TD 只检查启用账户（`enabled=true`）；禁用账户跳过。
  * - 无可用排程/状态镜像、或网关集合为空 → `unknown`，不伪装正常。
  * - `issues` 的 `key` 为稳定 `snake_case` 机器标识（按网关/账户冻结在 key 里），`text`
- *   为可读中文说明（含网关/账户/会话区间/当前状态/失败原因）；`level` 仅 `"warn"` 或
- *   `"unknown"`。
+ *   为面向交易员的中文可读说明（#1237 文案规范：中文自然句、状态用中文界面词、使用
+ *   「交易接口 / 行情源 / 会话区间 / 登录宽限期」术语，不出现 `state=` / 英文状态枚举 /
+ *   网关进程名 / 机器结构；保留账户 ID、会话区间、状态中文名、进度当前/总、失败原因）；
+ *   `level` 仅 `"warn"` 或 `"unknown"`。
+ * - `detail` 是内部结构化排障细节（不序列化进 `system_alerts` 载荷）：服务侧据此聚合
+ *   通知摘要并在首次转入 warn 时写结构化 WARN 日志。
  */
 
 #include <nlohmann/json.hpp>
@@ -44,11 +48,29 @@ inline constexpr std::int64_t kLoginWindowGraceSeconds = 60;
 inline constexpr const char* kMdIssueNoGateway = "md_no_gateway";
 inline constexpr const char* kTdIssueNoGateway = "td_no_gateway";
 
+/// 检查项结构化排障细节（不进入 WS 载荷；供通知摘要聚合与首次转入 warn 的 WARN 日志消费）。
+struct SystemAlertIssueDetail {
+    std::string gateway;        ///< MD/TD 网关（行情源/交易接口）进程名
+    std::string account_id;     ///< TD 账户 ID / STG 账户 ID
+    std::string instrument_id;  ///< STG 合约代码
+    std::string state;          ///< TD 英文细状态（日志用）
+    std::string stage;          ///< MD 登录进度说明（progress.desc）
+    std::string error_code;     ///< last_error.code 原文（日志用）
+    std::string error_message;  ///< last_error.message 原文（日志用；可能为空）
+    std::optional<std::int64_t> progress_current;
+    std::optional<std::int64_t> progress_max;
+    std::optional<std::int64_t> actual_net;
+    std::optional<std::int64_t> strategy_net;
+    std::optional<std::int64_t> position_diff;
+    bool unknown_direction = false;  ///< STG 未知方向保守判不匹配
+};
+
 /// 检查项（`checks.{md,td,stg}.issues[]` 元素）。
 struct SystemAlertIssue {
-    std::string key;    ///< 稳定 snake_case 机器标识
-    std::string level;  ///< "warn" 或 "unknown"
-    std::string text;   ///< 可读中文展示文本
+    std::string key;                     ///< 稳定 snake_case 机器标识
+    std::string level;                   ///< "warn" 或 "unknown"
+    std::string text;                    ///< 可读中文展示文本
+    SystemAlertIssueDetail detail = {};  ///< 结构化排障细节（不序列化进载荷）
 };
 
 /// 单个检查（`checks.md` / `checks.td` / `checks.stg`）。

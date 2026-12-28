@@ -61,7 +61,7 @@ describe('wsHandlers · system_alerts（#1127，契约 webui-ws §2.6）', () =>
         md: { level: 'normal', issues: [] },
         td: {
           level: 'warn',
-          issues: [{ key: 'td_not_ready', level: 'warn', text: '交易网关未就绪' }],
+          issues: [{ key: 'td_not_ready', level: 'warn', text: '交易账户登录未就绪' }],
         },
         stg: {
           level: 'unknown',
@@ -121,7 +121,7 @@ describe('wsHandlers · system_alerts（#1127，契约 webui-ws §2.6）', () =>
       checks: {
         md: {
           level: 'warn',
-          issues: [{ key: 'md_not_ready', level: 'warn', text: '行情网关未就绪' }],
+          issues: [{ key: 'md_not_ready', level: 'warn', text: '行情源登录未就绪' }],
         },
         td: { level: 'normal', issues: [] },
         stg: { level: 'normal', issues: [] },
@@ -158,7 +158,7 @@ describe('wsHandlers · system_alerts（#1127，契约 webui-ws §2.6）', () =>
       evaluated_at: 1_700_000_000_000,
       checks: {
         md: { level: 'normal', issues: [] },
-        td: { level: 'warn', issues: [{ key: 'td_not_ready', level: 'warn', text: '交易网关未就绪' }] },
+        td: { level: 'warn', issues: [{ key: 'td_not_ready', level: 'warn', text: '交易账户登录未就绪' }] },
         stg: { level: 'normal', issues: [] },
       },
     })
@@ -169,7 +169,7 @@ describe('wsHandlers · system_alerts（#1127，契约 webui-ws §2.6）', () =>
       evaluated_at: 1_700_000_010_000,
       checks: {
         md: { level: 'normal', issues: [] },
-        td: { level: 'unknown', issues: [{ key: 'td_unknown', level: 'unknown', text: '无交易状态镜像' }] },
+        td: { level: 'unknown', issues: [{ key: 'td_unknown', level: 'unknown', text: '缺少状态信息' }] },
         stg: { level: 'normal', issues: [] },
       },
     })
@@ -177,7 +177,7 @@ describe('wsHandlers · system_alerts（#1127，契约 webui-ws §2.6）', () =>
     expect(store.payload).toEqual(restored)
     expect(store.payload?.checks.td.level).toBe('unknown')
     expect(store.payload?.checks.td.issues).toEqual([
-      { key: 'td_unknown', level: 'unknown', text: '无交易状态镜像' },
+      { key: 'td_unknown', level: 'unknown', text: '缺少状态信息' },
     ])
     expect(store.payload).not.toHaveProperty('positions_reason')
   })
