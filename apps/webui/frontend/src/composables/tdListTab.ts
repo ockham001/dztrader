@@ -201,8 +201,9 @@ export interface TdListColumn {
   className: string
   kind: ColumnWidthKind
   /**
-   * 该列在窄屏（<768，即 md 档以下）**默认不渲染**、只在导出里保留（#848）；账户 ID 列的
-   * 表格内查看入口见 #889（`TdAccountCell` 详情弹窗），本标记仍只控制渲染。
+   * 该列在窄屏（<768，即 md 档以下）**默认不渲染**、只在导出里保留（#848）；通用渲染规则
+   * 保留在 `useTableColumnState`，但 #1233 起交易数据页五表（含账户 ID 列）不再声明它。
+   * 账户 ID 列的表格内查看入口见 #889（`TdAccountCell` 详情弹窗），本标记仍只控制渲染。
    *
    * 语义是「窄屏档的默认可见性」，与用户的显隐偏好是两层（显隐偏好存在列状态对象的
    * `visible` 里：#854）：窄屏隐藏**只影响渲染**——导出层（`exportColumnsFromTable`）

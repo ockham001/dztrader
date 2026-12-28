@@ -301,13 +301,13 @@ function fundDate(row: TdTradingAccountRow): string {
  * 本地按用户持久化，双击 / 重置回自适应；行首选择列固定 24px、不参与（工具列，不在本数组里）。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
- * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
- * 表格内仍可点账户名称查看该行账户 ID（#889，`TdAccountCell`），看 ID 不需要导出。
+ * 不丢）与既有历史口径（`account_name`，未起名回落 id）。#1233 起 ID 列不再声明 `hiddenBelow`，
+ * 任何宽度都默认渲染；表格内仍可点账户名称查看该行账户 ID（#889，`TdAccountCell`）。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-fund__col td-fund__col--date', kind: 'date' },
   { key: 'account', label: '账户名称', className: 'td-fund__col td-fund__col--account', kind: 'code' },
-  { key: 'accountId', label: '账户 ID', className: 'td-fund__col td-fund__col--account-id', kind: 'code', hiddenBelow: 'md' },
+  { key: 'accountId', label: '账户 ID', className: 'td-fund__col td-fund__col--account-id', kind: 'code' },
   { key: 'balance', label: '权益', className: 'td-fund__col td-fund__col--money', kind: 'real' },
   { key: 'available', label: '可用', className: 'td-fund__col td-fund__col--money', kind: 'real' },
   { key: 'frozen', label: '冻结', className: 'td-fund__col td-fund__col--money', kind: 'real' },
@@ -324,8 +324,8 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
 
 /**
  * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
- * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
- * `@media` 规则——隐藏只影响渲染，导出恒为全列。
+ * `hiddenBelow: 'md'` 的通用窄屏渲染规则仍由状态对象按 `useBreakpoint` 的 md 档计算
+ * （#1233 起交易数据页五表不再声明它）；隐藏只影响渲染，导出恒为全列。
  */
 const columnState = useTableColumnState<TdListColumn, TdTradingAccountRow>({
   pageId: COLUMN_STATE_PAGE_ID,
@@ -736,7 +736,7 @@ watch(filterAccountOptions, options => {
       @restore-defaults="restoreColumnDefaults"
     />
 
-    <!-- 账户详情（#889）：窄屏账户 ID 列隐藏后，账户名称单元格的表格内查看路径 -->
+    <!-- 账户详情（#889）：账户名称单元格的表格内查看路径（#1233 起窄屏也直接渲染 ID 列） -->
     <TdAccountDetailDialog :target="accountDetail" @close="accountDetail = null" />
   </div>
 </template>

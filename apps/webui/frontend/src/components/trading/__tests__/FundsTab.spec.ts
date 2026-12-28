@@ -622,37 +622,38 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，数据仍在 DOM 里', async () => {
+  it('窄屏（<768）与宽屏一致渲染账户 ID 列（不再声明 hiddenBelow）；数据仍在 DOM 里', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const headerLabels = (wrapper: ReturnType<typeof mount>): string[] =>
+      wrapper.findAll('.td-funds__header .td-fund__col--head').map(cell => cell.text())
 
-    // 宽屏（1024）：hiddenBelow 列正常渲染
+    // 宽屏（1024）
     const wide = mount(FundsTab, { props: props() })
     await flushPromises()
     expect(wide.find('.td-funds__header .td-fund__col--account-id').exists()).toBe(true)
     const wideCell = wide.find('.td-fund .td-fund__col--account-id').element as HTMLElement
     expect(wideCell.style.display).not.toBe('none')
-    expect(wide.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(10)
+    const wideLabels = headerLabels(wide)
+    expect(wideLabels).toHaveLength(10)
     wide.unmount()
 
-    // 窄屏（500）：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#858 取代了
-    // @media + 类名那一代），表头不渲染该列、数据行单元格 display:none；保留账户名称列。
-    // 比原来强在哪：旧用例断言的是渲染类名 + `@media` 规则文本（间接证明 CSS 会生效），
-    // 现在直接断言宽 / 窄两种视口下真实的表头与数据行渲染结果（表头少一列、数据行单元格
-    // display:none 且值仍在 DOM），不再依赖样式文本。
+    // 窄屏（500）：#1233 起五表账户 ID 列不再声明 hiddenBelow，任何宽度都渲染账户名称 + 账户 ID 两列，
+    // 表头列数 / 顺序与宽屏一致
     installViewport(500)
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
     const narrow = mount(FundsTab, { props: props() })
     await flushPromises()
-    expect(narrow.find('.td-funds__header .td-fund__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-funds__header .td-fund__col--account-id').exists()).toBe(true)
     expect(narrow.find('.td-funds__header .td-fund__col--account').exists()).toBe(true)
-    const hiddenCell = narrow.find('.td-fund .td-fund__col--account-id').element as HTMLElement
-    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据；导出恒为全列（见上方导出用例）
-    expect(hiddenCell.textContent).toBe('acc_a')
-    expect(hiddenCell.style.display).toBe('none')
+    const idCell = narrow.find('.td-fund .td-fund__col--account-id').element as HTMLElement
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
     const nameCell = narrow.find('.td-fund .td-fund__col--account').element as HTMLElement
     expect(nameCell.style.display).not.toBe('none')
-    // 表头 9 列：账户名称仍在，账户 ID 不在
-    expect(narrow.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(9)
+    // 表头列数与顺序和宽屏完全一致（账户名称、账户 ID 都在）
+    expect(headerLabels(narrow)).toEqual(wideLabels)
+    expect(headerLabels(narrow)).toContain('账户名称')
+    expect(headerLabels(narrow)).toContain('账户 ID')
     narrow.unmount()
   })
 
