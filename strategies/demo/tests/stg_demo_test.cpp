@@ -109,17 +109,18 @@ std::vector<std::string> split_lines(const std::string& text) {
     return lines;
 }
 
-/// 在 "key=123" 中取数值 (仅演示测试用; key 已含前导空格/等号由调用方给全)
-std::optional<int64_t> find_key_number(std::string_view text, std::string_view key) {
-    const std::size_t pos = text.find(key);
+/// 从 md dump 头行解析「共 N 条」(如 `缓存行情（共 2 条，每合约时间正序）：...`)
+std::optional<int64_t> find_dump_count(std::string_view frame) {
+    const std::string_view key = "共 ";
+    const std::size_t pos = frame.find(key);
     if (pos == std::string_view::npos) {
         return std::nullopt;
     }
     std::size_t i = pos + key.size();
     int64_t value = 0;
     bool any = false;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-        value = value * 10 + (text[i] - '0');
+    while (i < frame.size() && frame[i] >= '0' && frame[i] <= '9') {
+        value = value * 10 + (frame[i] - '0');
         ++i;
         any = true;
     }
@@ -129,9 +130,9 @@ std::optional<int64_t> find_key_number(std::string_view text, std::string_view k
     return value;
 }
 
-/// 取 " time=HH:MM:SS.uuuuuu" 的值 (定长 15 字符)
+/// 取 " 时间 HH:MM:SS.uuuuuu" 的值 (定长 15 字符)
 std::optional<std::string> find_tick_time(std::string_view line) {
-    const std::string_view key = " time=";
+    const std::string_view key = " 时间 ";
     const std::size_t pos = line.find(key);
     if (pos == std::string_view::npos || pos + key.size() + 15 > line.size()) {
         return std::nullopt;
@@ -271,7 +272,8 @@ protected:
             exit_code_ = dztrader::run_strategy(strategy_);
             done_.store(true);
         });
-        return wait_until([this] { return any_line("[ready] ", "strategy=" + strategy_id_); }, 10s);
+        return wait_until([this] { return any_line("策略就绪：", "策略 ID " + strategy_id_); },
+                          10s);
     }
 
     void join_strategy() {
@@ -374,6 +376,56 @@ protected:
         return false;
     }
 
+    /// 任一行是否含 needle
+    bool any_text(std::string_view needle) const {
+        for (const auto& line : output_lines_) {
+            if (line.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 是否存在整行精确等于 exact 的文本行
+    bool has_line(std::string_view exact) const {
+        for (const auto& line : output_lines_) {
+            if (std::string_view(line) == exact) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 是否存在整帧精确等于 exact 的 OUTPUT_UI 文本
+    bool has_frame(std::string_view exact) const {
+        for (const auto& frame : output_frames_) {
+            if (std::string_view(frame) == exact) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 全部输出行是否均无旧格式痕迹: 无 `=`、不以 `[` 开头、无英文枚举括号形态
+    bool no_legacy_output() const {
+        static constexpr std::string_view kLegacyEnumForms[] = {
+            "(买)",     "(卖)",     "(拒单)",     "(离线)",     "(登录中)", "(就绪)",
+            "(未知)",   "(开仓)",   "(平仓)",     "(平今)",     "(平昨)",   "(自动)",
+            "(提交中)", "(未成交)", "(部分成交)", "(全部成交)", "(已撤销)",
+        };
+        for (const auto& line : output_lines_) {
+            if (line.find('=') != std::string::npos || line.starts_with("[")) {
+                return false;
+            }
+            for (const std::string_view form : kLegacyEnumForms) {
+                if (line.find(form) != std::string::npos) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /// 最近一条以 prefix 开头的行是否含 needle (用于"最新输出"断言)
     bool last_line_contains(std::string_view prefix, std::string_view needle) const {
         for (auto it = output_lines_.rbegin(); it != output_lines_.rend(); ++it) {
@@ -419,8 +471,7 @@ protected:
             const bool got = wait_until(
                 [&] {
                     for (std::size_t i = before; i < output_frames_.size(); ++i) {
-                        if (output_frames_[i].starts_with("[md] action=dump") &&
-                            pred(output_frames_[i])) {
+                        if (output_frames_[i].starts_with("缓存行情") && pred(output_frames_[i])) {
                             out = output_frames_[i];
                             return true;
                         }
@@ -478,7 +529,8 @@ protected:
 
     void inject_order_report(DzOrderId order_id,
                              DzOrderStatus status,
-                             std::string_view strategy_override = {}) {
+                             std::string_view strategy_override = {},
+                             std::string_view remark = {}) {
         dztrader::shm::MultiWriter writer =
             dztrader::shm::MultiWriter::create(open_event_meta(), "stg_demo_test_writer");
         DzOrderReport report{};
@@ -488,6 +540,9 @@ protected:
         dztrader::copy_string(report.strategy_id, report_strategy.c_str(), true);
         dztrader::copy_string(report.account_id, "CTP001", true);
         dztrader::copy_string(report.instrument_id, "IF2606", true);
+        if (!remark.empty()) {
+            dztrader::copy_string(report.remark, std::string(remark).c_str(), true);
+        }
         report.direction = DZ_DIRECTION_SHORT;
         report.price_type = DZ_PRICE_LIMIT;
         report.position_effect = DZ_POSITION_EFFECT_OPEN;
@@ -558,12 +613,27 @@ protected:
         wake_strategy();
     }
 
-    /// 最后一条 [order] action=order 行的 order_id
+    /// 最近一条「开仓限价单已发送：」行的委托号
     std::optional<int64_t> last_order_id() const {
+        constexpr std::string_view kPrefix = "开仓限价单已发送：";
+        constexpr std::string_view kIdPrefix = "（委托号 ";
         for (auto it = output_lines_.rbegin(); it != output_lines_.rend(); ++it) {
-            if (it->starts_with("[order] ") && it->find("action=order") != std::string::npos) {
-                return find_key_number(*it, " order_id=");
+            if (!it->starts_with(kPrefix)) {
+                continue;
             }
+            const std::size_t pos = it->find(kIdPrefix);
+            if (pos == std::string::npos) {
+                return std::nullopt;
+            }
+            std::size_t i = pos + kIdPrefix.size();
+            int64_t value = 0;
+            bool any = false;
+            while (i < it->size() && (*it)[i] >= '0' && (*it)[i] <= '9') {
+                value = value * 10 + ((*it)[i] - '0');
+                ++i;
+                any = true;
+            }
+            return any ? std::optional<int64_t>(value) : std::nullopt;
         }
         return std::nullopt;
     }
@@ -572,12 +642,12 @@ protected:
     std::vector<std::string> last_dump_tick_times(std::string_view instrument) const {
         std::vector<std::string> times;
         for (const auto& frame : output_frames_) {
-            if (!frame.starts_with("[md] action=dump")) {
+            if (!frame.starts_with("缓存行情")) {
                 continue;
             }
             times.clear();
             for (auto& line : split_lines(frame)) {
-                const std::string needle = "[tick] instrument=" + std::string(instrument);
+                const std::string needle = "行情 " + std::string(instrument) + " 时间 ";
                 if (!line.starts_with(needle)) {
                     continue;
                 }
@@ -612,30 +682,32 @@ protected:
 
 TEST_F(StgDemoTest, ReadyBannerAndInfoExposeIdentity) {
     ASSERT_TRUE(start_strategy()) << dump_output();
-    // ready 横幅: 行首 ASCII 类别标签 + 身份 key=value + help 提示
+    // ready 横幅: 中文就绪句 + 策略 ID / 行情源 / SDK 版本 / 策略目录 + help 提示
     bool ready_ok = false;
     for (const auto& line : output_lines_) {
-        if (!line.starts_with("[ready] ")) {
+        if (!line.starts_with("策略就绪：")) {
             continue;
         }
-        ready_ok = line.find("strategy=" + strategy_id_) != std::string::npos &&
-                   line.find("md_source=test_md") != std::string::npos &&
-                   line.find("sdk=") != std::string::npos && line.find("help") != std::string::npos;
+        ready_ok = line.find("策略 ID " + strategy_id_) != std::string::npos &&
+                   line.find("行情源 test_md") != std::string::npos &&
+                   line.find("SDK 版本 ") != std::string::npos &&
+                   line.find("策略目录 ") != std::string::npos &&
+                   line.find("help") != std::string::npos;
     }
     EXPECT_TRUE(ready_ok) << dump_output();
 
     send_command("info");
-    ASSERT_TRUE(wait_until([&] { return count_lines("[info] ", "strategy=") >= 1; }))
+    ASSERT_TRUE(wait_until([&] { return any_line("策略身份：", "策略 ID " + strategy_id_); }))
         << dump_output();
-    // 只认最新一条 info 行, 且 strategy 值必须是本策略 ID
-    EXPECT_TRUE(last_line_contains("[info] ", "strategy=" + strategy_id_)) << dump_output();
-    EXPECT_TRUE(last_line_contains("[info] ", "md_source=test_md")) << dump_output();
-    EXPECT_TRUE(last_line_contains("[info] ", "home=")) << dump_output();
+    // 只认最新一条 info 行, 且身份字段必须是本策略
+    EXPECT_TRUE(last_line_contains("策略身份：", "策略 ID " + strategy_id_)) << dump_output();
+    EXPECT_TRUE(last_line_contains("策略身份：", "行情源 test_md")) << dump_output();
+    EXPECT_TRUE(last_line_contains("策略身份：", "策略目录 ")) << dump_output();
 
     // on_start 不自动订阅: 初始订阅集合为空
     send_command("md list");
-    ASSERT_TRUE(wait_until([&] { return any_line("[md] ", "action=list"); })) << dump_output();
-    EXPECT_TRUE(last_line_contains("[md] action=list", "count=0")) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_text("当前订阅合约（共 0 个）：无"); }))
+        << dump_output();
 }
 
 // ── help 命令列表 ──
@@ -643,76 +715,88 @@ TEST_F(StgDemoTest, ReadyBannerAndInfoExposeIdentity) {
 TEST_F(StgDemoTest, HelpListsEveryCommand) {
     ASSERT_TRUE(start_strategy()) << dump_output();
     send_command("help");
-    ASSERT_TRUE(wait_until([&] { return count_lines("[info] ", "command=") >= 10; }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_text("可用命令："); })) << dump_output();
+    // 整帧精确相等: 10 条命令与参数语法按显示宽度 39 列对齐
+    const std::string expected_help =
+        "可用命令：\n"
+        "  help                                   显示本帮助\n"
+        "  info                                   显示策略身份与运行环境\n"
+        "  md list                                查看当前订阅合约\n"
+        "  md add <合约...>                       订阅合约\n"
+        "  md del <合约...>                       退订合约并清空行情缓存\n"
+        "  md dump [n]                            查看缓存行情（每合约最多 n 条，时间正序）\n"
+        "  order <账户> <合约> <价格> <手数> [买|卖]  下限价开仓单\n"
+        "  cancel <账户> <订单ID>                 撤单\n"
+        "  account [账户]                         查询账户登录状态（不填为全部账户）\n"
+        "  quit                                   退出策略";
+    EXPECT_TRUE(has_frame(expected_help)) << dump_output();
     for (const std::string_view command : {"help", "info", "md add", "md del", "md list", "md dump",
                                            "order", "cancel", "account", "quit"}) {
-        EXPECT_TRUE(any_line("[info] command=", command))
-            << "missing help line for: " << command << "\n"
-            << dump_output();
+        EXPECT_TRUE(any_text(command)) << "missing help line for: " << command << "\n"
+                                       << dump_output();
     }
+    EXPECT_TRUE(any_text("order <账户> <合约> <价格> <手数> [买|卖]")) << dump_output();
+    EXPECT_FALSE(any_text("[info]")) << dump_output();
+    EXPECT_FALSE(any_text("command=")) << dump_output();
+    EXPECT_FALSE(any_text("desc=")) << dump_output();
 }
 
-// ── 非法命令/参数: error 行且进程不崩溃 ──
+// ── 非法命令/参数: 中文错误句且进程不崩溃 ──
 
 TEST_F(StgDemoTest, InvalidInputEmitsErrorButKeepsRunning) {
     ASSERT_TRUE(start_strategy()) << dump_output();
 
     send_command("");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=empty_command"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("空命令：输入 help 查看命令列表"); }))
         << dump_output();
 
     send_command("md");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=missing_subcommand"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("缺少子命令：md，用法 md add|del|list|dump"); }))
         << dump_output();
 
     send_command("bogus");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "cmd=bogus"); })) << dump_output();
-    EXPECT_TRUE(any_line("[error] ", "reason=unknown_command")) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("未知命令：bogus，输入 help 查看命令列表"); }))
+        << dump_output();
 
     send_command("md add");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=missing_instrument"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("缺少合约代码：md add 需要至少一个合约"); }))
         << dump_output();
 
     send_command("md dump abc");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_count"); }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("条数必须为正整数：abc"); })) << dump_output();
 
     send_command("order CTP001 IF2606 notanumber 1");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_price"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("价格必须为数字：notanumber"); }))
         << dump_output();
 
     send_command("order CTP001 IF2606 100 1 sideways");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_direction"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("方向必须为买或卖：sideways"); }))
         << dump_output();
 
     send_command("order CTP001 IF2606 100 0");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_volume"); }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("手数必须为正整数：0"); })) << dump_output();
 
     send_command("order CTP001 IF2606 100 1 long extra");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_arguments"); }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] {
+        return has_line("参数错误：order 用法 order <账户> <合约> <价格> <手数> [买|卖]");
+    })) << dump_output();
 
     send_command("info extra");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=unexpected_args"); }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("命令不接受参数：info"); })) << dump_output();
 
     send_command("md dump 0");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_count"); }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("条数必须为正整数：0"); })) << dump_output();
 
     send_command("md dump -1");
-    ASSERT_TRUE(wait_until([&] { return count_lines("[error] ", "reason=invalid_count") >= 2; }))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("条数必须为正整数：-1"); })) << dump_output();
 
     send_command("cancel CTP001 notanumber");
-    ASSERT_TRUE(wait_until([&] { return any_line("[error] ", "reason=invalid_order_id"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("订单ID 必须为非负整数：notanumber"); }))
         << dump_output();
 
     // 进程仍响应: 非法输入不破坏事件循环
     send_command("info");
-    ASSERT_TRUE(wait_until([&] { return count_lines("[info] ", "strategy=") >= 1; }))
+    ASSERT_TRUE(wait_until([&] { return any_line("策略身份：", "策略 ID " + strategy_id_); }))
         << dump_output();
 }
 
@@ -725,20 +809,20 @@ TEST_F(StgDemoTest, UnsubscribedInstrumentTicksAreNotCached) {
     push_ticks_descending("IF9999", 3);
     std::string dump;
     ASSERT_TRUE(request_dump_until(
-        "md dump", [](const std::string& frame) { return find_key_number(frame, " count=") == 0; },
-        dump))
+        "md dump", [](const std::string& frame) { return find_dump_count(frame) == 0; }, dump))
         << dump_output();
-    EXPECT_EQ(dump.find("instrument=IF9999"), std::string::npos) << dump;
+    EXPECT_EQ(dump, "缓存行情（共 0 条，每合约时间正序）：无") << dump;
+    EXPECT_EQ(dump.find("IF9999"), std::string::npos) << dump;
 
     // 退订一个从未订阅的合约: 仍写退订请求并回执, 订阅集合保持为空
     send_command("md del IF9999");
     ASSERT_TRUE(wait_until([&] {
-        return last_line_contains("[md] action=del", "IF9999") &&
+        return last_line_contains("退订请求已发送：", "IF9999") &&
                saw_subscribe_action(dztrader::SubscribeAction::Unsubscribe, "IF9999");
     })) << dump_output();
     send_command("md list");
-    ASSERT_TRUE(wait_until([&] { return any_line("[md] ", "action=list"); })) << dump_output();
-    EXPECT_TRUE(last_line_contains("[md] action=list", "count=0")) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_text("当前订阅合约（共 0 个）：无"); }))
+        << dump_output();
 }
 
 // ── CTP DBL_MAX 哨兵价格 → "-" (不输出 300+ 位数字) ──
@@ -746,16 +830,16 @@ TEST_F(StgDemoTest, UnsubscribedInstrumentTicksAreNotCached) {
 TEST_F(StgDemoTest, SentinelPricesRenderAsDash) {
     ASSERT_TRUE(start_strategy()) << dump_output();
     send_command("md add IF2606");
-    ASSERT_TRUE(wait_until([&] { return any_line("[md] ", "action=add"); })) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_line("订阅请求已发送：", "IF2606"); }))
+        << dump_output();
     push_sentinel_price_tick();
 
     std::string dump;
     ASSERT_TRUE(request_dump_until(
-        "md dump 1",
-        [](const std::string& frame) { return find_key_number(frame, " count=") == 1; }, dump))
+        "md dump 1", [](const std::string& frame) { return find_dump_count(frame) == 1; }, dump))
         << dump_output();
-    EXPECT_NE(dump.find("bid1=-/7"), std::string::npos) << dump;
-    EXPECT_NE(dump.find("ask1=-/8"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("买一 -/7"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("卖一 -/8"), std::string::npos) << dump;
     EXPECT_EQ(dump.find("1.79769"), std::string::npos) << dump;
 }
 
@@ -767,8 +851,7 @@ TEST_F(StgDemoTest, MdCacheDumpAndDelLifecycle) {
 
     send_command("md add IF2606 IF2609");
     ASSERT_TRUE(wait_until([&] {
-        return any_line("[md] ", "action=add") && any_line("[md] ", "IF2606") &&
-               any_line("[md] ", "IF2609");
+        return any_line("订阅请求已发送：", "IF2606") && any_line("订阅请求已发送：", "IF2609");
     })) << dump_output();
     // 帧边界: 订阅请求已写出 (md add 不只是本地状态)
     ASSERT_TRUE(wait_until([&] {
@@ -778,10 +861,10 @@ TEST_F(StgDemoTest, MdCacheDumpAndDelLifecycle) {
     EXPECT_TRUE(subscribe_identity_all_valid()) << dump_output();
 
     send_command("md list");
-    ASSERT_TRUE(wait_until([&] { return any_line("[md] ", "action=list"); })) << dump_output();
-    // 只看最新一条 list 行 (之前的 add 行也含合约名, 不能用来证明 list 正确)
-    EXPECT_TRUE(last_line_contains("[md] action=list", "IF2606")) << dump_output();
-    EXPECT_TRUE(last_line_contains("[md] action=list", "IF2609")) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_line("当前订阅合约", "共 2 个"); })) << dump_output();
+    // 只看最新一条 list 行 (之前的订阅回执行也含合约名, 不能用来证明 list 正确)
+    EXPECT_TRUE(last_line_contains("当前订阅合约", "IF2606")) << dump_output();
+    EXPECT_TRUE(last_line_contains("当前订阅合约", "IF2609")) << dump_output();
 
     // IF2606 注入 kCap+5 条 (时间逆序), 验证每合约上限 100 的环形淘汰 + dump 重排
     push_ticks_descending("IF2606", kCap + 5);
@@ -789,8 +872,7 @@ TEST_F(StgDemoTest, MdCacheDumpAndDelLifecycle) {
 
     std::string dump;
     ASSERT_TRUE(request_dump_until(
-        "md dump",
-        [kCap](const std::string& frame) { return find_key_number(frame, " count=") == kCap + 5; },
+        "md dump", [kCap](const std::string& frame) { return find_dump_count(frame) == kCap + 5; },
         dump))
         << dump_output();
     // 最旧 5 条按到达顺序被挤掉: IF2606 保留时间 0..99, dump 输出必须时间正序
@@ -803,11 +885,12 @@ TEST_F(StgDemoTest, MdCacheDumpAndDelLifecycle) {
     ASSERT_EQ(other_times.size(), 5U) << dump;
     EXPECT_TRUE(std::is_sorted(other_times.begin(), other_times.end())) << dump;
 
-    // n 限制每合约最近 n 条: 两合约各 3 条 → 单帧 count=6, IF2606 为 97/98/99 秒
+    // n 限制每合约最近 n 条: 两合约各 3 条 → 单帧共 6 条, IF2606 为 97/98/99 秒
     ASSERT_TRUE(request_dump_until(
-        "md dump 3",
-        [](const std::string& frame) { return find_key_number(frame, " count=") == 6; }, dump))
+        "md dump 3", [](const std::string& frame) { return find_dump_count(frame) == 6; }, dump))
         << dump_output();
+    EXPECT_NE(dump.find("每合约最多 3 条"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("共 6 条"), std::string::npos) << dump;
     const std::vector<std::string> last3 = last_dump_tick_times("IF2606");
     ASSERT_EQ(last3.size(), 3U) << dump;
     EXPECT_EQ(last3[0], "00:01:37.000000") << dump;
@@ -817,22 +900,22 @@ TEST_F(StgDemoTest, MdCacheDumpAndDelLifecycle) {
     // del: 退订帧已写出 + 丢弃该合约缓存; 其他合约缓存保留
     send_command("md del IF2606");
     ASSERT_TRUE(wait_until([&] {
-        return any_line("[md] ", "action=del") &&
+        return last_line_contains("退订请求已发送：", "IF2606") &&
                saw_subscribe_action(dztrader::SubscribeAction::Unsubscribe, "IF2606");
     })) << dump_output();
     ASSERT_TRUE(request_dump_until(
-        "md dump", [](const std::string& frame) { return find_key_number(frame, " count=") == 5; },
-        dump))
+        "md dump", [](const std::string& frame) { return find_dump_count(frame) == 5; }, dump))
         << dump_output();
-    EXPECT_EQ(dump.find("instrument=IF2606"), std::string::npos) << dump;
-    EXPECT_NE(dump.find("instrument=IF2609"), std::string::npos) << dump;
+    EXPECT_EQ(dump.find("IF2606"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("IF2609"), std::string::npos) << dump;
 
     send_command("md list");
     ASSERT_TRUE(wait_until([&] {
-        return count_lines("[md] ", "action=list") >= 2 &&
-               !last_line_contains("[md] action=list", "IF2606") &&
-               last_line_contains("[md] action=list", "IF2609");
+        return count_lines("当前订阅合约", "（共 1 个）") >= 1 &&
+               !last_line_contains("当前订阅合约", "IF2606") &&
+               last_line_contains("当前订阅合约", "IF2609");
     })) << dump_output();
+    EXPECT_TRUE(last_line_contains("当前订阅合约", "（共 1 个）：IF2609")) << dump_output();
 }
 
 // ── order / cancel / account 命令 + 回报帧转文本行 ──
@@ -841,58 +924,176 @@ TEST_F(StgDemoTest, TradingCommandsAndReportsBecomeUiLines) {
     ASSERT_TRUE(start_strategy()) << dump_output();
 
     send_command("order CTP001 IF2606 100.5 2 short");
-    ASSERT_TRUE(wait_until([&] { return any_line("[order] ", "action=order"); })) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return any_line("开仓限价单已发送：", "账户 CTP001"); }))
+        << dump_output();
     ASSERT_TRUE(last_order_id().has_value()) << dump_output();
     const int64_t order_id = *last_order_id();
-    EXPECT_TRUE(any_line("[order] ", "direction=short(卖)")) << dump_output();
-
-    // 空账户拒单回报 (basic 帧, strategy_id 定向本策略) → report 文本行带枚举锚点
-    inject_order_report(static_cast<DzOrderId>(order_id), DZ_ORDER_REJECTED);
-    ASSERT_TRUE(wait_until([&] { return any_line("[report] ", "status=REJECTED(拒单)"); }))
+    EXPECT_TRUE(
+        has_line("开仓限价单已发送：账户 CTP001 合约 IF2606 卖出 2 手，价格 100.500（委托号 " +
+                 std::to_string(order_id) + "）"))
         << dump_output();
-    EXPECT_TRUE(any_line("[report] ", "order_id=" + std::to_string(order_id))) << dump_output();
-    EXPECT_TRUE(any_line("[report] ", "traded=0")) << dump_output();
 
-    // 定向过滤负例: 他策略的 ORDER_REPORT 不得转成本策略的 [report] 行
+    // 空账户拒单回报 (basic 帧, strategy_id 定向本策略) → 中文委托回报行
+    inject_order_report(static_cast<DzOrderId>(order_id), DZ_ORDER_REJECTED);
+    const std::string rejected_line =
+        "委托回报：账户 CTP001 合约 IF2606 卖出限价 100.500，0/2 手已拒单（委托号 " +
+        std::to_string(order_id) + "）";
+    ASSERT_TRUE(wait_until([&] { return has_line(rejected_line); })) << dump_output();
+
+    // 定向过滤负例: 他策略的 ORDER_REPORT 不得转成本策略的委托回报行
     inject_order_report(static_cast<DzOrderId>(order_id) + 1, DZ_ORDER_REJECTED, "other_strategy");
     send_command("info");  // 握手: 确保事件泵已处理注入帧
-    ASSERT_TRUE(wait_until([&] { return any_line("[info] ", "strategy=" + strategy_id_); }))
+    ASSERT_TRUE(wait_until([&] { return any_line("策略身份：", "策略 ID " + strategy_id_); }))
         << dump_output();
-    EXPECT_TRUE(!any_line("[report] ", "order_id=" + std::to_string(order_id + 1)))
+    EXPECT_EQ(count_lines("委托回报：", "委托号 " + std::to_string(order_id + 1)), 0U)
         << dump_output();
 
-    // 成交/持仓/资金异步推送 → 各自的文本行 (父 spec 保留的调试能力)
+    // 成交/持仓/资金异步推送 → 各自的中文自然句 (父 spec 保留的调试能力)
     inject_trade_report(static_cast<DzOrderId>(order_id), "T0001", 2);
-    ASSERT_TRUE(wait_until([&] { return any_line("[trade] ", "trade_id=T0001"); }))
-        << dump_output();
-    EXPECT_TRUE(any_line("[trade] ", "price=100.500")) << dump_output();
+    const std::string trade_line =
+        "成交回报：账户 CTP001 合约 IF2606 卖出开仓 1 手，成交价 100.500（成交号 T0001，委托号 " +
+        std::to_string(order_id) + "）";
+    ASSERT_TRUE(wait_until([&] { return has_line(trade_line); })) << dump_output();
     inject_position_info(3);
-    ASSERT_TRUE(wait_until([&] { return any_line("[position] ", "volume=3"); })) << dump_output();
-    EXPECT_TRUE(any_line("[position] ", "instrument=IF2606")) << dump_output();
+    ASSERT_TRUE(wait_until([&] {
+        return has_line(
+            "持仓信息：账户 CTP001 合约 IF2606 持仓方向 空，3 手，冻结 1 手，均价 100.500");
+    })) << dump_output();
     inject_trading_account(12345.0, 4);
-    ASSERT_TRUE(wait_until([&] { return any_line("[account] ", "action=fund"); })) << dump_output();
-    EXPECT_TRUE(any_line("[account] ", "balance=12345.00")) << dump_output();
+    ASSERT_TRUE(wait_until([&] {
+        return has_line(
+            "账户 CTP001 资金：权益 12,345.00，可用 12,245.00，冻结 0.00，保证金 100.00，手续费 "
+            "0.00");
+    })) << dump_output();
 
     send_command("cancel CTP001 " + std::to_string(order_id));
-    ASSERT_TRUE(wait_until([&] { return any_line("[order] ", "action=cancel"); })) << dump_output();
-    EXPECT_TRUE(last_line_contains("[order] action=cancel", "order_id=" + std::to_string(order_id)))
-        << dump_output();
+    ASSERT_TRUE(wait_until([&] {
+        return has_line("撤单请求已发送：账户 CTP001，委托号 " + std::to_string(order_id));
+    })) << dump_output();
 
     send_command("account CTP001");
-    ASSERT_TRUE(wait_until([&] { return any_line("[account] ", "action=query"); }))
+    ASSERT_TRUE(wait_until([&] { return has_line("账户状态查询已发送：账户 CTP001"); }))
         << dump_output();
     send_command("account");
-    ASSERT_TRUE(wait_until([&] { return any_line("[account] ", "account=all"); })) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("账户状态查询已发送：全部账户"); }))
+        << dump_output();
 
-    // 账户状态广播帧 → account status 文本行
+    // 账户状态广播帧 → 中文账户状态行
     DzAccountStatus status{};
     dztrader::copy_string(status.account_id, "CTP001", true);
     dztrader::copy_string(status.gateway_name, "dztd_ctp", true);
     status.state = DZ_ACCOUNT_OFFLINE;
     inject_account_status(status);
-    ASSERT_TRUE(wait_until([&] { return any_line("[account] ", "state=offline(离线)"); }))
+    ASSERT_TRUE(wait_until([&] {
+        return has_line("账户状态：账户 CTP001，来源 dztd_ctp，状态 离线，交易日 -");
+    })) << dump_output();
+}
+
+// ── order 方向输入: 中文买/卖、缺省默认买、兼容 long/short 别名 ──
+
+TEST_F(StgDemoTest, OrderDirectionsAcceptChineseAndAliases) {
+    ASSERT_TRUE(start_strategy()) << dump_output();
+    struct DirectionCase {
+        std::string_view suffix;
+        std::string_view direction;
+    };
+    constexpr DirectionCase kCases[] = {
+        {"", "买入"}, {" 买", "买入"}, {" 卖", "卖出"}, {" long", "买入"}, {" short", "卖出"},
+    };
+    std::size_t seen_orders = 0;
+    int64_t previous_id = -1;
+    for (const auto& item : kCases) {
+        send_command("order CTP001 IF2606 100.5 1" + std::string(item.suffix));
+        ASSERT_TRUE(wait_until([&] {
+            return count_lines("开仓限价单已发送：", "委托号") > seen_orders;
+        })) << dump_output();
+        ++seen_orders;
+        const auto order_id = last_order_id();
+        ASSERT_TRUE(order_id.has_value()) << dump_output();
+        if (previous_id >= 0) {
+            EXPECT_GT(*order_id, previous_id) << dump_output();
+        }
+        previous_id = *order_id;
+        EXPECT_TRUE(has_line("开仓限价单已发送：账户 CTP001 合约 IF2606 " +
+                             std::string(item.direction) + " 1 手，价格 100.500（委托号 " +
+                             std::to_string(*order_id) + "）"))
+            << dump_output();
+    }
+
+    send_command("order CTP001 IF2606 100.5 1 sideways");
+    ASSERT_TRUE(wait_until([&] { return has_line("方向必须为买或卖：sideways"); }))
         << dump_output();
-    EXPECT_TRUE(any_line("[account] ", "action=status")) << dump_output();
+}
+
+// ── 全链路输出不含旧格式: 无 [tag] 前缀、无 key=value、无英文枚举括号 ──
+
+TEST_F(StgDemoTest, AllOutputAvoidsLegacyTagsAndKeyValue) {
+    ASSERT_TRUE(start_strategy()) << dump_output();
+
+    send_command("info");
+    ASSERT_TRUE(wait_until([&] { return any_line("策略身份：", "策略 ID " + strategy_id_); }))
+        << dump_output();
+    send_command("help");
+    ASSERT_TRUE(wait_until([&] { return any_text("可用命令："); })) << dump_output();
+    send_command("md add IF2606");
+    ASSERT_TRUE(wait_until([&] { return any_line("订阅请求已发送：", "IF2606"); }))
+        << dump_output();
+    push_ticks_descending("IF2606", 2);
+    std::string dump;
+    ASSERT_TRUE(request_dump_until(
+        "md dump", [](const std::string& frame) { return find_dump_count(frame) == 2; }, dump))
+        << dump_output();
+    send_command("md list");
+    ASSERT_TRUE(wait_until([&] { return any_line("当前订阅合约", "IF2606"); })) << dump_output();
+
+    send_command("order CTP001 IF2606 100.5 2 short");
+    ASSERT_TRUE(wait_until([&] { return any_line("开仓限价单已发送：", "委托号"); }))
+        << dump_output();
+    const auto order_id = last_order_id();
+    ASSERT_TRUE(order_id.has_value()) << dump_output();
+
+    // 带备注的拒单回报
+    inject_order_report(static_cast<DzOrderId>(*order_id), DZ_ORDER_REJECTED, {}, "账户未连接");
+    const std::string remark_line =
+        "委托回报：账户 CTP001 合约 IF2606 卖出限价 100.500，0/2 手已拒单（委托号 " +
+        std::to_string(*order_id) + "，备注：账户未连接）";
+    ASSERT_TRUE(wait_until([&] { return has_line(remark_line); })) << dump_output();
+
+    inject_trade_report(static_cast<DzOrderId>(*order_id), "T0001", 2);
+    ASSERT_TRUE(wait_until([&] { return any_line("成交回报：", "成交号 T0001"); }))
+        << dump_output();
+    inject_position_info(3);
+    ASSERT_TRUE(wait_until([&] { return any_line("持仓信息：", "持仓方向 空"); })) << dump_output();
+    inject_trading_account(12345.0, 4);
+    ASSERT_TRUE(wait_until([&] { return any_line("账户 CTP001 资金：", "权益 12,345.00"); }))
+        << dump_output();
+
+    DzAccountStatus status{};
+    dztrader::copy_string(status.account_id, "CTP001", true);
+    dztrader::copy_string(status.gateway_name, "dztd_ctp", true);
+    status.state = DZ_ACCOUNT_OFFLINE;
+    inject_account_status(status);
+    ASSERT_TRUE(wait_until([&] { return any_line("账户状态：", "离线"); })) << dump_output();
+
+    send_command("cancel CTP001 " + std::to_string(*order_id));
+    ASSERT_TRUE(wait_until([&] { return any_line("撤单请求已发送：", "委托号"); }))
+        << dump_output();
+    send_command("account CTP001");
+    ASSERT_TRUE(wait_until([&] { return has_line("账户状态查询已发送：账户 CTP001"); }))
+        << dump_output();
+    send_command("account");
+    ASSERT_TRUE(wait_until([&] { return has_line("账户状态查询已发送：全部账户"); }))
+        << dump_output();
+
+    send_command("quit");
+    ASSERT_TRUE(wait_until([&] { return has_line("策略将退出"); })) << dump_output();
+    join_strategy();
+    pump_output();
+    EXPECT_EQ(exit_code_, 0) << dump_output();
+    EXPECT_TRUE(has_line("策略已停止：策略 ID " + strategy_id_ + "，原因：主动退出"))
+        << dump_output();
+
+    EXPECT_TRUE(no_legacy_output()) << dump_output();
 }
 
 // ── quit 自主退出: exit 0 + on_stop 收尾输出 ──
@@ -900,11 +1101,12 @@ TEST_F(StgDemoTest, TradingCommandsAndReportsBecomeUiLines) {
 TEST_F(StgDemoTest, QuitExitsZeroWithStopOutput) {
     ASSERT_TRUE(start_strategy()) << dump_output();
     send_command("quit");
-    ASSERT_TRUE(wait_until([&] { return any_line("[info] ", "action=quit"); })) << dump_output();
+    ASSERT_TRUE(wait_until([&] { return has_line("策略将退出"); })) << dump_output();
     join_strategy();
     pump_output();
     EXPECT_EQ(exit_code_, 0) << dump_output();
-    EXPECT_TRUE(any_line("[stop] ", "reason=self")) << dump_output();
+    EXPECT_TRUE(has_line("策略已停止：策略 ID " + strategy_id_ + "，原因：主动退出"))
+        << dump_output();
 }
 
 // ── dz_init 失败: 无会话的 on_error 经 SDK 诊断通道保留错误 (不再只剩退出码) ──
@@ -986,7 +1188,8 @@ TEST_F(StgDemoTest, ShutdownFrameExitsZeroWithStopOutput) {
     join_strategy();
     pump_output();
     EXPECT_EQ(exit_code_, 0) << dump_output();
-    EXPECT_TRUE(any_line("[stop] ", "reason=shutdown")) << dump_output();
+    EXPECT_TRUE(has_line("策略已停止：策略 ID " + strategy_id_ + "，原因：收到停止指令"))
+        << dump_output();
 }
 
 }  // namespace
