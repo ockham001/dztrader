@@ -6,6 +6,8 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
 
 产出 `.cache/retro/<session-id>-digest.md`，含：轮次墙钟、人工消息、审批、工具失败、
 >=60s 长作业、子代理调用、工具计数、LLM 重试——按复盘候选归类前的原始证据。
+子代理会话的 digest 头部额外输出 `label`（`subagent/descriptor` 的 `data.label`）与
+`parentSession`（`session` 首事件顶层字段）；字段缺失时保持原输出（#1250）。
 
 工具失败有两类来源（#284 复盘 AC8）：
   failures        `message.isError == true` 的工具结果（原有口径）。
@@ -809,6 +811,15 @@ def extract(path: Path, decompose: bool = False) -> str:
             turns[-1][2] = ts
 
     out: list[str] = [f"# retro digest: {path.parent.name}", ""]
+    # 会话元数据在首条 `session` 事件的顶层（`parentSession` 不在 `.data` 下）；子代理会话
+    # 的 `label` 来自 `subagent/descriptor` 的 `data.label`，主会话没有这两个字段（#1250）。
+    descriptor_event = next((event for event in events if event.get("type") == "subagent/descriptor"), {})
+    parent_session = events[0].get("parentSession")
+    descriptor_label = (descriptor_event.get("data") or {}).get("label")
+    if isinstance(descriptor_label, str) and descriptor_label:
+        out.append(f"- label: {descriptor_label}")
+    if isinstance(parent_session, str) and parent_session:
+        out.append(f"- parentSession: {parent_session}")
     out.append(
         f"- events={len(events)} tool_calls={sum(tools.values())} human_msgs={len(human)} "
         f"turns={len(turns)} approvals={len(approvals)} llm_retry={sum(retries.values())}"

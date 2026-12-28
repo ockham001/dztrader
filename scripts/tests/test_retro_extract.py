@@ -395,6 +395,80 @@ def _assistant(turn: int, step: int, time_ms: int) -> dict:
     return _event("assistant/message", time_ms, turn=turn, step=step, message={"content": []})
 
 
+class DigestHeaderSessionFieldsTest(unittest.TestCase):
+    """digest 头部自描述：子代理会话输出 label / parentSession，主会话保持原输出（#1250）。"""
+
+    def setUp(self) -> None:
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd CLI not installed; the end-to-end digest test needs it")
+        self.tmp = Path(tempfile.mkdtemp(prefix="dz_retro_header_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_session(self, events: list[dict]) -> Path:
+        raw = self.tmp / "session.v4.jsonl"
+        raw.write_text("\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8")
+        packed = self.tmp / "session.v4.jsonl.zstd"
+        subprocess.run(
+            ["zstd", "-q", "-f", str(raw), "-o", str(packed)],
+            check=True,
+            capture_output=True,
+        )
+        return packed
+
+    def test_subagent_header_carries_label_and_parent_session(self) -> None:
+        packed = self._write_session(
+            [
+                {
+                    "type": "session",
+                    "id": "3409c06b-593f-4423-acf7-c473e7be650c",
+                    "cwd": "/data/projects/dztrader",
+                    "parentSession": "session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179",
+                    "origin": "subagent",
+                    "delegationDepth": 1,
+                },
+                {
+                    "type": "subagent/descriptor",
+                    "time": 1,
+                    "data": {
+                        "version": 3,
+                        "mode": "continuable",
+                        "provider": "spawn",
+                        "label": "实现 #1245 脚本修复",
+                    },
+                },
+            ]
+        )
+        header = retro_extract.extract(packed).split("\n## ", 1)[0]
+        self.assertIn("- label: 实现 #1245 脚本修复", header)
+        self.assertIn("- parentSession: session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179", header)
+
+    def test_main_session_header_keeps_existing_output(self) -> None:
+        packed = self._write_session(
+            [
+                {
+                    "type": "session",
+                    "id": "session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179",
+                    "cwd": "/data/projects/dztrader",
+                    "parentSession": None,
+                    "origin": None,
+                    "delegationDepth": 0,
+                }
+            ]
+        )
+        header = retro_extract.extract(packed).split("\n## ", 1)[0]
+        self.assertEqual(
+            header,
+            f"# retro digest: {self.tmp.name}\n\n"
+            "- events=1 tool_calls=0 human_msgs=0 turns=0 approvals=0 llm_retry=0\n"
+            "- tools: {}\n"
+            "- command patterns: {}\n"
+            "- hand-written CI polling: 0 (wait-ci calls: 0)\n"
+            "- retries: {}\n",
+        )
+
+
 class DecomposeTest(unittest.TestCase):
     """`--decompose` 的三态：单 turn / 多 turn 含轮间 idle / 含 ask 阻塞（#309 AC9）。
 

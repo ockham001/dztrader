@@ -44,8 +44,9 @@ ls "$BASE"        # 每个目录一个会话（含主会话与子代理会话）
 
 | `type` | 关键字段 | 用途 |
 |---|---|---|
-| `session` | `id` / `createdAt` / `cwd` / `parentSession` / `origin` | 会话元数据（parentSession 可区分主会话/子代理） |
-| `session/title` | `data.title` | 会话标题（常用于把票号映射到会话） |
+| `session` | `id` / `createdAt` / `cwd` / `parentSession` / `origin` / `delegationDepth` | 会话元数据（**字段在事件顶层，不是 `.data` 下**；`parentSession` 可区分主会话/子代理，子代理 L1 / L2 的 `delegationDepth` 为 1 / 2） |
+| `subagent/descriptor` | `data.label` | 子代理会话的派发描述（如「实现 #1245 脚本修复」「Spec 轴独立审查」）；子代理无 `session/title`，按票定位靠它 + `session.parentSession`（见 §3） |
+| `session/title` | `data.title` | 会话标题（常用于把票号映射到主会话；子代理会话没有该事件） |
 | `user/message` | `data.source.kind`（`user`/`subagent`/…）、`data.content[].text` | 人工消息 vs 子代理回报 |
 | `assistant/message` | `data.message.content[]`（`text` / `tool-call`） | 助手文本与工具调用（`tool-call.arguments` 是 JSON 字符串） |
 | `tool/result` | `data.message.content[].text`、`toolCallId` | 工具输出（bash 输出里含 `[exit code: N]`） |
@@ -54,6 +55,8 @@ ls "$BASE"        # 每个目录一个会话（含主会话与子代理会话）
 | `step/start`、`turn/start` | — | 统计步骤/轮次 |
 
 ## 3. 按票号找到对应会话
+
+### 主会话：`session/title` 与首条 human 消息
 
 优先看 `session/title` 与首条 human 消息：
 
@@ -64,7 +67,7 @@ zstd -dc "$f" | jq -r 'select(.type=="session/title") | .data.title'
 zstd -dc "$f" | jq -r 'select(.type=="user/message" and .data.source.kind=="user") | .data.content[]? | select(.type=="text") | .text' | head -3
 ```
 
-一次扫全部会话的标题：
+一次扫全部主会话的标题（子代理会话没有 `session/title`，循环对它们无输出）：
 
 ```bash
 for d in "$BASE"/*/; do
@@ -72,6 +75,63 @@ for d in "$BASE"/*/; do
     | jq -r --arg id "$(basename "$d")" 'select(.type=="session/title") | "\($id)\t\(.data.title)"'
 done
 ```
+
+### 子代理会话：`parentSession` + `subagent/descriptor` 的 `data.label`
+
+子代理会话（L1 / L2）**既没有 `session/title`，也没有首条 human 消息**（`user/message` 的 `source.kind` 只有 `agent-instructions` / `agent-message` / `runtime-context` / `subagent-settled` 等，没有 `user`），上面的 title / human 配方对它们全部失效。按票定位改用：
+
+- `session` 首事件**顶层**的 `parentSession`（不是 `.data.parentSession`——取错会全部得到 `-`）：L1 的 parent 是主会话（`session-<uuid>`），L2 的 parent 是 L1（无 `session-` 前缀），`delegationDepth` 分别为 1 / 2；可再结合同层的 `createdAt` 排序。
+- `subagent/descriptor` 事件的 `data.label`（派发时的描述，如「实现 #1245 脚本修复」「Spec 轴独立审查」）。
+
+一条循环覆盖 `$BASE/*/session.v4.jsonl.zstd`，输出 `<session-id>\tparent=\tlabel=`（字段缺省输出 `-`）：
+
+```bash
+sessions_map() {
+  for f in "$BASE"/*/session.v4.jsonl.zstd; do
+    [ -f "$f" ] || continue
+    sid=$(basename "$(dirname "$f")")
+    zstd -dc "$f" 2>/dev/null | jq -nr --arg sid "$sid" '
+      first(inputs) as $s |
+      if ($s.parentSession // "") == "" then
+        "\($sid)\tparent=-\tlabel=-"
+      else
+        "\($sid)\tparent=\($s.parentSession)\tlabel=\(first(inputs | select(.type=="subagent/descriptor") | .data.label) // "-")"
+      end'
+  done
+}
+sessions_map
+```
+
+- `session-` 前缀目录：主会话，无 `parentSession` / descriptor，输出 `parent=- label=-`，仍按上面的 title / human 配方定位。
+- 无前缀目录：子代理会话，`parent=` 指向派发它的会话，`label=` 是派发描述；**判据是 `session` 事件有无 `parentSession`，不是目录前缀**——实测也有 `origin=side` 的 `session-` 前缀目录带 `parentSession`。
+
+真实例子（2026-12-28，`$BASE=~/.dsh/sessions/--data-projects-dztrader--/`）：
+
+| 形态 | session-id | 定位证据 |
+|---|---|---|
+| 主会话 | `session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179` | `session/title` 有值（如 `/implement /retro #1228到 #1240 按`），首条 human 消息为 `/implement /retro` + `#1228到 #1240`；循环输出 `parent=- label=-` |
+| L1 | `3409c06b-593f-4423-acf7-c473e7be650c` | `parent=session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179`、`label=实现 #1245 脚本修复`（`delegationDepth=1`） |
+| L2 | `97183462-fa56-409e-96f2-dffae7b5fae5` | `parent=033c3e95-9102-4047-a28f-18a8dfbc6980`、`label=Spec 轴独立审查`（`delegationDepth=2`）；其 parent 是 L1 `033c3e95…`（`label=实现 #1233 交易数据页`，`parent=session-8f4b2ccd…`） |
+
+只看某个主会话派生的全部子代理会话（L1 + L2，沿 `parent=` 递归展开）：
+
+```bash
+MAIN=session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179
+sessions_map | awk -F'\t' -v main="parent=$MAIN" '
+  { line[NR]=$0; id[NR]=$1; par[NR]=$2 }
+  END {
+    want[main]=1
+    do {
+      changed=0
+      for (i=1;i<=NR;i++)
+        if (!seen[i] && (par[i] in want)) {
+          seen[i]=1; print line[i]; want["parent=" id[i]]=1; changed=1
+        }
+    } while (changed)
+  }'
+```
+
+digest 头部自描述：`retro_extract.py` 对子代理会话在 `# retro digest` 头额外输出 `label` / `parentSession` 两行（主会话无这两个字段时保持原输出），`--session` 也能直接对子代理会话出 digest。
 
 ## 4. 提取成时间线/摘要
 
