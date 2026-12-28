@@ -5,7 +5,7 @@
 #   ./scripts/ci-log.sh <run-id|run-url>          # 自动找失败 job；先试 artifact，再回退 job 日志
 #   ./scripts/ci-log.sh --run <run-id|run-url>    # 同上（显式形态，便于脚本化/提示语引用）
 #   ./scripts/ci-log.sh --job <job-id>            # 直接分析指定 job
-#   ./scripts/ci-log.sh <run-id> --json           # 机器可读（run/job/失败 step/命中行），供 agent 消费
+#   ./scripts/ci-log.sh <run-id> --json           # 机器可读（run/attempt/job/失败 step/命中行），供 agent 消费
 #   ./scripts/ci-log.sh <run-id> --print-full     # 额外打印完整日志
 #   ./scripts/ci-log.sh <run-id> --context 12     # 错误行前后各 12 行（默认 8）
 #   ./scripts/ci-log.sh <run-id> --refresh        # 忽略 .cache/ci 中已下载的 artifact/日志，重新拉
@@ -16,6 +16,7 @@
 # artifact 缓存按 run id + attempt 分键（#1259）：.cache/ci/run-<id>-attempt-<n>-artifact/<name>。
 # GitHub rerun 后 run id 不变、attempt 递增；默认读取当前 attempt 的 artifact，不再复用旧
 # attempt 的证据（#1236 实测：rerun 后默认调用仍命中 attempt 1 缓存），`--refresh` 仍强制重拉。
+# 旧版无 attempt 键的 run-<id>-artifact/ 缓存不再命中（可手工清理）。
 #
 # artifact 扫描降噪（#939，run 49829904236 实测）：扫描前跳过 0 字节文件与 *.stamp（ctest
 # 的 LastTestRun 标记；该 run 的 artifact 有 1,395 / 1,610 个，逐个扫会各打一行 "no known
@@ -99,7 +100,7 @@ META_JOB_NAME="${CI_LOG_META_JOB:-CI gate (required)}"
 RUN_STATUS=""
 RUN_ID=""
 RUN_CONCLUSION=""
-RUN_ATTEMPT=1
+RUN_ATTEMPT=""
 ARTIFACT_COUNT=0
 ARTIFACT_BYTES=0
 ARTIFACT_MATCHES=0
@@ -489,8 +490,9 @@ selftest_evidence() {
         rm -f "$tmp/calls" "$tmp/out" "$tmp/err"
     }
     _f_run_state() { # <status> <conclusion> [attempt]
-        # 假 gh 不执行 jq：这里写的是 `run view ... --json ... --jq ...` 之后的 TSV。
-        # attempt 省略时保持旧夹具的 2 列形态，生产脚本按空值回落到 attempt 1。
+        # 假 gh 不执行 jq：这里写的是 `run view ... --json ... --jq ...` 之后的 TSV
+        # （status\tconclusion\tattempt）。attempt 省略时保持旧夹具 2 列形态，脚本按空列
+        # 回落到 attempt 1。
         if [ -n "${3:-}" ]; then
             printf '%s\t%s\t%s\n' "$1" "$2" "$3" >"$FAKE_GH_RUN_TSV"
         else
@@ -1038,11 +1040,26 @@ PY
     _want_out "reuse artifact: last-test-log-linux"
     _want_out "run-47146065653-attempt-2-artifact/last-test-log-linux"
     _want_no_call "run download"
+    _f_run 47146065653 --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["attempt"] == 2, doc
+assert doc["conclusion"] == "failure", doc
+assert any("SubscriberListTest.SyncAfterClearPicksUpNewSubscribers" in t for t in doc["failed_tests"]), doc
+assert not any("AttemptOneStaleTest" in t for t in doc["failed_tests"]), doc
+PY
+    then
+        _fail "--json attempt 2 output is not the expected JSON: $(head -c 300 "$tmp/jsonerr" | tr '\n' ' ')"
+    fi
     _end
 
     # ---- 夹具 13b：--refresh 仍强制重拉（即使当前 attempt 已有缓存）-------------------
     _begin "--refresh still refetches the current attempt artifact (#1259)"
-    _f_run_state completed failure
+    _f_run_state completed failure 1
     _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
     _f_artifact last-test-log-linux 376692
     _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
@@ -1057,6 +1074,43 @@ PY
     _want_out "artifact: last-test-log-linux"
     _want_no_out "reuse artifact"
     _want_call "run download 47146065653 --name last-test-log-linux"
+    _end
+
+    # ---- 夹具 13c：in_progress 的 conclusion 为空时 attempt 不被空列挤掉（#1259）---------
+    # 生产 @tsv 为 `in_progress\t\t2`：旧解析用 IFS=$'\t' read 会把连续 tab 折叠，attempt 2
+    # 左移进 conclusion、attempt 回落 1，rerun 中（attempt≥2 且 conclusion 空）仍命中
+    # attempt 1 缓存。夹具断言 attempts 保持 2、conclusion 保持空、不复用 attempt 1 缓存。
+    _begin "in_progress attempt 2 with empty conclusion keeps attempt and refetches artifact (#1259)"
+    _f_run_state in_progress "" 2
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    mkdir -p "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux"
+    _write_stale_attempt_log \
+        "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux/LastTest.log" \
+        "AttemptOneStaleTest.InProgressStaleCache"
+    _f_run 47146065653 --force
+    _want_rc 1
+    _want_out "run 47146065653 attempt 2"
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_out "AttemptOneStaleTest"
+    _want_call "run download 47146065653 --name last-test-log-linux"
+    _f_run 47146065653 --force --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["attempt"] == 2, doc
+assert doc["status"] == "in_progress", doc
+assert doc["conclusion"] == "", doc
+assert any("SubscriberListTest.SyncAfterClearPicksUpNewSubscribers" in t for t in doc["failed_tests"]), doc
+assert not any("AttemptOneStaleTest" in t for t in doc["failed_tests"]), doc
+PY
+    then
+        _fail "--json in_progress attempt 2 output is not the expected JSON: $(head -c 300 "$tmp/jsonerr" | tr '\n' ' ')"
+    fi
     _end
 
     if [ "$fails" -ne 0 ]; then
@@ -1636,6 +1690,8 @@ doc = {
     if (work / "hints.txt").is_file()
     else [],
 }
+if meta.get("attempt", "").isdigit():
+    doc["attempt"] = int(meta["attempt"])
 print(json.dumps(doc, ensure_ascii=False, indent=2))
 PY
 }
@@ -1646,6 +1702,7 @@ finalize() { # <rc> <verdict>
     record_meta run "$RUN_ID"
     record_meta status "$RUN_STATUS"
     record_meta conclusion "$RUN_CONCLUSION"
+    [ -n "$RUN_ATTEMPT" ] && record_meta attempt "$RUN_ATTEMPT"
     record_meta artifact_count "$ARTIFACT_COUNT"
     record_meta artifact_bytes "$ARTIFACT_BYTES"
     record_meta min_artifact_bytes "$MIN_ARTIFACT_BYTES"
@@ -1737,8 +1794,12 @@ if [ -z "$STATUS_LINE" ]; then
     echo "error: cannot read run $RUN_ID (invalid id or API error)" >&2
     exit 2
 fi
-IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION RUN_ATTEMPT <<<"$STATUS_LINE"
-RUN_CONCLUSION="${RUN_CONCLUSION:-}"
+# @tsv 第二列 conclusion 可能为空（in_progress / conclusion=null）。不用 IFS=$'\t' read：
+# IFS 空白（tab）会把连续分隔符折叠，`status\t\t2` 的 attempt 会左移进 conclusion；按列 cut
+# 保留空列，attempt 仍从第 3 列取。
+RUN_STATUS="$(printf '%s\n' "$STATUS_LINE" | cut -f1)"
+RUN_CONCLUSION="$(printf '%s\n' "$STATUS_LINE" | cut -f2)"
+RUN_ATTEMPT="$(printf '%s\n' "$STATUS_LINE" | cut -f3)"
 case "$RUN_ATTEMPT" in
     ''|*[!0-9]*|0) RUN_ATTEMPT=1 ;;
 esac
