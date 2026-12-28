@@ -6,6 +6,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useLogsStore } from '@/stores/logs'
 import { useSystemStore } from '@/stores/system'
+import * as logsApi from '@/api/logs'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import LogsView from '../LogsView.vue'
 // @media 整段规则文本断言与 DataSubNav / ImportWizardCard 共用一份实现（#846 的 createMediaBlock；
 // 交易数据四 tab 自 #858 起窄屏改走 useBreakpoint 行为分支，不再做 @media 规则文本断言）
@@ -28,6 +30,19 @@ vi.mock('@/composables/wsClient', () => ({
     subscribeLog: vi.fn(),
     unsubscribeLog: vi.fn(),
   }),
+}))
+
+// #1236：真实 loadFiles / 重连刷新会经 logsApi 发请求，mock 掉避免触真实 HTTP
+vi.mock('@/api/logs', () => ({
+  logsApi: {
+    files: vi.fn().mockResolvedValue([]),
+    content: vi.fn().mockResolvedValue({ lines: [], total: 0 }),
+    stats: vi.fn(),
+    aggregate: vi.fn(),
+    timeline: vi.fn(),
+    setLevel: vi.fn(),
+    flush: vi.fn(),
+  },
 }))
 
 // stub 重子组件与共享组件（各自已有独立测试）
@@ -276,5 +291,79 @@ describe('LogsView 窄屏筛选归属与文件列表空态（#853）', () => {
     expect(empty.text()).toContain('暂无日志文件')
     expect(empty.text()).not.toContain('筛选')
     expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选')).toBeUndefined()
+  })
+})
+
+// #1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条：日志页初始化与重连刷新
+describe('LogsView 重连数据面恢复（#1236）', () => {
+  const fileA = { name: 'a.log', logger: 'dzweb', size: 1024, mtime: '2026-12-28 10:00:00', path: '/logs/a.log' }
+  const fileB = { name: 'b.log', logger: 'dzweb', size: 2048, mtime: '2026-12-28 10:05:00', path: '/logs/b.log' }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(logsApi.logsApi.files).mockReset()
+    vi.mocked(logsApi.logsApi.content).mockReset()
+    vi.mocked(logsApi.logsApi.files).mockResolvedValue([fileA])
+    vi.mocked(logsApi.logsApi.content).mockResolvedValue({ lines: [], total: 0 })
+    vi.spyOn(useSystemStore(), 'init').mockResolvedValue()
+  })
+
+  it('未挂载日志页（store 未初始化）时 runDataRecovery 不请求日志接口', async () => {
+    const store = useLogsStore()
+    expect(store.initialized).toBe(false)
+    await runDataRecovery()
+    expect(logsApi.logsApi.files).not.toHaveBeenCalled()
+    expect(logsApi.logsApi.content).not.toHaveBeenCalled()
+  })
+
+  it('日志页挂载（真实 loadFiles 路径）后已初始化，重连重新拉取文件列表并更新界面', async () => {
+    const store = useLogsStore()
+    const w = mount(LogsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+
+    expect(store.initialized).toBe(true)
+    expect(store.files.map(f => f.path)).toEqual(['/logs/a.log'])
+    expect(logsApi.logsApi.files).toHaveBeenCalledTimes(1)
+
+    vi.mocked(logsApi.logsApi.files).mockResolvedValue([fileA, fileB])
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(logsApi.logsApi.files).toHaveBeenCalledTimes(2)
+    expect(store.files.map(f => f.path)).toEqual(['/logs/a.log', '/logs/b.log'])
+    expect(w.findAll('.log-browser__file-item')).toHaveLength(2)
+    w.unmount()
+  })
+
+  it('打开文件后重连：刷新列表并重载当前文件内容', async () => {
+    const store = useLogsStore()
+    const w = mount(LogsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+
+    vi.mocked(logsApi.logsApi.content).mockResolvedValue({
+      lines: [{
+        n: 1, ts: '2026-12-28T10:00:00.000000000+08:00', level: 'info', logger: 'dzweb',
+        func: 'f', file: 'a.cpp', line: 1, pid: '1', tid: '2', msg: 'old', raw: 'old', parsed: true,
+      }],
+      total: 1,
+    })
+    await store.selectFile('/logs/a.log', 'dzweb')
+    expect(logsApi.logsApi.content).toHaveBeenCalledTimes(1)
+
+    vi.mocked(logsApi.logsApi.content).mockResolvedValue({
+      lines: [{
+        n: 2, ts: '2026-12-28T10:01:00.000000000+08:00', level: 'info', logger: 'dzweb',
+        func: 'f', file: 'a.cpp', line: 2, pid: '1', tid: '2', msg: 'offline', raw: 'offline', parsed: true,
+      }],
+      total: 2,
+    })
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(logsApi.logsApi.files).toHaveBeenCalledTimes(2)
+    expect(logsApi.logsApi.content).toHaveBeenCalledTimes(2)
+    expect(store.lines.map(l => l.msg)).toEqual(['offline'])
+    expect(store.totalLines).toBe(2)
+    w.unmount()
   })
 })

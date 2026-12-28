@@ -1,5 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { notificationsApi } from '@/api/notifications'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useToastStore } from '@/stores/toast'
 import type { NotifyUiPayload } from '@/types/mirror'
 
@@ -44,6 +46,32 @@ function foldKey(item: {
   return `${item.source ?? ''}\x1f${item.level}\x1f${item.account_id ?? ''}\x1f${item.message}`
 }
 
+/** 契约 payload 的字段最小防御解析（applyBaseline 与 mergeBaseline 同口径） */
+interface ParsedNotifyPayload {
+  source?: string
+  message: string
+  level: NotifyLevel
+  timestamp: number
+  popup: boolean
+  account_id?: string
+  count: number
+}
+
+function parsePayload(p: NotifyUiPayload): ParsedNotifyPayload {
+  const rawLevel: unknown = p.level
+  const level: NotifyLevel =
+    rawLevel === 'info' ? 'info' : rawLevel === 'warning' ? 'warning' : 'error'
+  return {
+    source: typeof p.source === 'string' ? p.source : undefined,
+    message: typeof p.message === 'string' ? p.message : '',
+    level,
+    timestamp: typeof p.timestamp === 'number' ? p.timestamp * 1000 : Date.now(),
+    popup: p.popup === true,
+    account_id: typeof p.account_id === 'string' ? p.account_id : undefined,
+    count: typeof p.count === 'number' && p.count > 0 ? p.count : 1,
+  }
+}
+
 /**
  * notify_ui 统一分发（契约 notify-ui / ADR 0080）。
  *
@@ -59,6 +87,18 @@ function foldKey(item: {
  */
 export const useNotifyStore = defineStore('notify', () => {
   const items = ref<NotifyItem[]>([])
+  /**
+   * 是否已初始化（重连数据面恢复判定，#1236 / 契约 webui-ws §5 第 26 条）：
+   * applyBaseline / push（收到 WS 增量）/ 重连合并成功置 true；clear（登出清空）复位 false。
+   * 从未登录 / 从未拉过基线 / 从未收到通知时为 false → 重连不请求基线。
+   */
+  const initialized = ref(false)
+  /**
+   * 会话代际：登录基线重建（applyBaseline）与登出清空（clear）时推进。
+   * 重连补拉是异步的——响应回来时代际已变（期间登出或重新拉基线）就丢弃旧响应，
+   * 避免已清空的消息中心被旧响应复活，或旧会话基线覆盖新基线。
+   */
+  let generation = 0
   /**
    * 已读条目的 id 集合（纯前端内存，刷新后清零）。
    *
@@ -99,6 +139,7 @@ export const useNotifyStore = defineStore('notify', () => {
     accountId?: string,
   ): void {
     if (!message) return // 空消息不提示不缓存
+    initialized.value = true
     const lv = level ?? 'error'
     const ts = timestamp === undefined ? Date.now() : timestamp * 1000
     const foldedCount = count && count > 0 ? count : 1
@@ -154,21 +195,12 @@ export const useNotifyStore = defineStore('notify', () => {
    * 可能先于前端部署，缺字段不得让消息中心整块崩掉。
    */
   function applyBaseline(payloads: NotifyUiPayload[]): void {
+    generation++
     items.value = []
     for (const p of payloads) {
-      const rawLevel: unknown = p.level
-      const level: NotifyLevel =
-        rawLevel === 'info' ? 'info' : rawLevel === 'warning' ? 'warning' : 'error'
-      const ts = typeof p.timestamp === 'number' ? p.timestamp * 1000 : Date.now()
       items.value.push({
         id: nextId(),
-        source: typeof p.source === 'string' ? p.source : undefined,
-        message: typeof p.message === 'string' ? p.message : '',
-        level,
-        timestamp: ts,
-        popup: p.popup === true,
-        account_id: typeof p.account_id === 'string' ? p.account_id : undefined,
-        count: typeof p.count === 'number' && p.count > 0 ? p.count : 1,
+        ...parsePayload(p),
       })
     }
     if (items.value.length > MAX_ITEMS) {
@@ -176,6 +208,81 @@ export const useNotifyStore = defineStore('notify', () => {
     }
     // 基线视为已读：用户刚打开页面，不把历史全算成未读
     readIds.value = new Set(items.value.map(i => i.id))
+    initialized.value = true
+  }
+
+  /**
+   * 重连后把 GET /api/notifications 的基线合并进当前列表（#1236 / 契约 rest §2.6）。
+   *
+   * 与登录时的 applyBaseline 语义不同：这里**不重建列表、不把已有条目全标已读**——
+   * 本地已有条目的 id、顺序、已读 / 未读状态保持不变；断线期间新产生的通知追加在末尾
+   * 并保持未读；也不补发任何常驻 toast（toast 仍只由实时 push 触发）。
+   *
+   * 合并按折叠身份（foldKey）+ 毫秒时间戳对齐，每条本地条目在一次合并中最多消费一次：
+   * - 同指纹同时间戳 = 同一 epoch，count 取 max（防乱序回退）；
+   * - 同指纹、基线 count > 候选本地 count 且基线 timestamp >= 候选本地 timestamp（候选 =
+   *   未消费、timestamp <= 基线 timestamp 中最新者）= 同一 epoch 被 dzweb 折叠更新，就地
+   *   更新 count/timestamp（保持 id、顺序、已读状态；多 epoch 并存时不会把新 epoch 错并进
+   *   旧条目）；
+   * - 匹配不到（新通知 / 冷却后的新 epoch）追加为新条目（未读）。
+   */
+  function mergeBaseline(payloads: NotifyUiPayload[]): void {
+    // 只与本次合并**开始前**已有的本地条目对齐：本轮刚追加的新条目不得再被后续基线条目
+    // 当成折叠候选（否则本地无该指纹且基线含两个 epoch 时，后一个 epoch 会把前一个改写成
+    // 折叠更新，少显示一条）。
+    const localCount = items.value.length
+    const consumed = new Set<number>()
+    for (const p of payloads) {
+      const base = parsePayload(p)
+      const key = foldKey(base)
+
+      // 1) 精确 epoch 匹配：同指纹且时间戳相同 → 同一条，count 取 max，保持 id/顺序/已读
+      let matched = -1
+      for (let i = 0; i < localCount; i++) {
+        if (consumed.has(i)) continue
+        const local = items.value[i]
+        if (foldKey(local) !== key) continue
+        if (local.timestamp === base.timestamp) {
+          matched = i
+          break
+        }
+      }
+      if (matched >= 0) {
+        consumed.add(matched)
+        const local = items.value[matched]
+        local.count = Math.max(local.count, base.count)
+        continue
+      }
+
+      // 2) 断线期间被 dzweb 折叠更新的同 epoch：候选取未消费、不晚于基线中最新的一条
+      let candidate = -1
+      for (let i = 0; i < localCount; i++) {
+        if (consumed.has(i)) continue
+        const local = items.value[i]
+        if (foldKey(local) !== key) continue
+        if (local.timestamp > base.timestamp) continue
+        if (candidate < 0 || local.timestamp > items.value[candidate].timestamp) {
+          candidate = i
+        }
+      }
+      if (candidate >= 0 && base.count > items.value[candidate].count) {
+        consumed.add(candidate)
+        const local = items.value[candidate]
+        local.count = base.count
+        local.timestamp = base.timestamp
+        continue
+      }
+
+      // 3) 新通知 / 冷却后的新 epoch：追加在末尾，未读（不写 readIds、不弹 toast）
+      items.value.push({
+        id: nextId(),
+        ...base,
+      })
+    }
+    if (items.value.length > MAX_ITEMS) {
+      items.value.splice(0, items.value.length - MAX_ITEMS)
+    }
+    initialized.value = true
   }
 
   /** 全部标为已读 */
@@ -184,9 +291,27 @@ export const useNotifyStore = defineStore('notify', () => {
   }
 
   function clear(): void {
+    generation++
     items.value = []
     readIds.value = new Set()
+    initialized.value = false
   }
 
-  return { items, recent, unreadCount, push, applyBaseline, markAllRead, clear }
+  // 重连数据面恢复（#1236 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条 / 契约 rest §2.6）：
+  // 已初始化时重读通知基线并走合并路径（不重建列表、不清已读、不补发旧 toast）。
+  registerDataRecoverySource({
+    id: 'notify',
+    isInitialized: () => initialized.value,
+    refresh: async () => {
+      const startedAt = generation
+      const payloads = await notificationsApi.list()
+      if (startedAt !== generation) return // 在途期间登出 / 重拉登录基线：旧响应作废
+      mergeBaseline(payloads)
+    },
+  })
+
+  return {
+    items, recent, unreadCount, initialized,
+    push, applyBaseline, mergeBaseline, markAllRead, clear,
+  }
 })
