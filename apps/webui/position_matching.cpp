@@ -26,30 +26,48 @@ SystemAlertIssue mismatch_issue(const PositionMatch& match) {
     const std::int64_t actual_net = match.actual_net.value_or(0);
     const std::int64_t diff = match.position_diff.value_or(0);
     const char* side = diff > 0 ? "需买" : "需卖";
+    SystemAlertIssueDetail detail;
+    detail.account_id = match.account_id;
+    detail.instrument_id = match.instrument_id;
+    detail.actual_net = actual_net;
+    detail.strategy_net = match.strategy_net;
+    detail.position_diff = diff;
     return SystemAlertIssue{
         "stg_position_mismatch_" + match.account_id + "_" + match.instrument_id,
         "warn",
         std::format("账户 {} 合约 {} 持仓不匹配：实际净仓 {}，策略净仓 {}，差值 {}（{}）",
                     match.account_id, match.instrument_id, actual_net, match.strategy_net, diff,
                     side),
+        std::move(detail),
     };
 }
 
 SystemAlertIssue unknown_direction_issue(const PositionMatch& match) {
+    SystemAlertIssueDetail detail;
+    detail.account_id = match.account_id;
+    detail.instrument_id = match.instrument_id;
+    detail.strategy_net = match.strategy_net;
+    detail.unknown_direction = true;
     return SystemAlertIssue{
         "stg_position_unknown_direction_" + match.account_id + "_" + match.instrument_id,
         "warn",
         std::format("账户 {} 合约 {} 存在未知方向持仓，实际净仓不可判定，策略净仓 {}，差值不可判定",
                     match.account_id, match.instrument_id, match.strategy_net),
+        std::move(detail),
     };
 }
 
 SystemAlertIssue unknown_position_issue(const PositionMatch& match) {
+    SystemAlertIssueDetail detail;
+    detail.account_id = match.account_id;
+    detail.instrument_id = match.instrument_id;
+    detail.strategy_net = match.strategy_net;
     return SystemAlertIssue{
         "stg_position_unknown_" + match.account_id + "_" + match.instrument_id,
         "unknown",
-        std::format("账户 {} 合约 {} 无持仓快照，实际净仓不可判定，策略净仓 {}，差值不可判定",
+        std::format("账户 {} 合约 {} 无当日持仓数据，实际净仓不可判定，策略净仓 {}，差值不可判定",
                     match.account_id, match.instrument_id, match.strategy_net),
+        std::move(detail),
     };
 }
 

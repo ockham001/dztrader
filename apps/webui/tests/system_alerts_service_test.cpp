@@ -6,8 +6,10 @@
  * 载荷（evaluated_at / positions_ready / positions_reason / checks 三项 / positions）、
  * 持仓匹配集成（真 schema trade.db 数据源、逻辑未就绪与交易库不可读降级、真实
  * positions / checks.stg 输出、镜像更新与 WS 全量广播、内容不变不重播）、检查级别跃迁
- * 通知（非 warn → warn 一条、连续 warn 不重复、恢复后可再写、unknown 不写、message 为
- * 前缀 + 本轮 warn issues text 用「；」连接、无 notify 降级）、MD/TD 输入收集与登录窗口
+ * 通知（非 warn → warn 一条、连续 warn 不重复、恢复后可再写、unknown 不写；message 按
+ * 中文摘要模板聚合：TD/MD 登录失败 → 未就绪、STG 账户 + 合约数、无旧前缀与引导语；无
+ * notify 降级）、首次转入 warn 的结构化 WARN 日志（英文 `prose | k=v`，含全部 warn issue
+ * 细节、持续 warn 不重复、unknown 不写、既有 INFO/DEBUG 保留）、MD/TD 输入收集与登录窗口
  * 检查、触发帧集合与 FrameRouter 观察者。
  */
 
@@ -30,6 +32,8 @@
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +45,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,6 +102,70 @@ public:
 private:
     std::vector<int> delays_;
     std::vector<std::function<void()>> pending_;
+};
+
+/// 捕获日志级别与文本的测试 sink：断言首次转入 warn 的结构化 WARN 日志。
+class LevelTextCapturingSink : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    struct Entry {
+        spdlog::level::level_enum level = spdlog::level::info;
+        std::string text;
+    };
+    std::vector<Entry> entries;
+
+protected:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        entries.push_back(
+            {.level = msg.level, .text = std::string(msg.payload.data(), msg.payload.size())});
+    }
+    void flush_() override {}
+};
+
+/// 安装捕获 sink 为默认 logger 的 RAII 守卫（析构恢复原 logger；ASSERT 提前返回也安全）。
+class ScopedLogCapture {
+public:
+    ScopedLogCapture() {
+        sink_ = std::make_shared<LevelTextCapturingSink>();
+        logger_ = std::make_shared<spdlog::logger>("system_alerts_test_sink", sink_);
+        logger_->set_level(spdlog::level::trace);
+        previous_ = spdlog::default_logger();
+        spdlog::set_default_logger(logger_);
+    }
+    ~ScopedLogCapture() { spdlog::set_default_logger(previous_); }
+    ScopedLogCapture(const ScopedLogCapture&) = delete;
+    ScopedLogCapture& operator=(const ScopedLogCapture&) = delete;
+
+    [[nodiscard]] const std::vector<LevelTextCapturingSink::Entry>& entries() const noexcept {
+        return sink_->entries;
+    }
+
+    /// 指定级别的日志文本（按产生顺序）。
+    [[nodiscard]] std::vector<std::string> texts(spdlog::level::level_enum level) const {
+        std::vector<std::string> result;
+        for (const auto& entry : entries()) {
+            if (entry.level == level) {
+                result.push_back(entry.text);
+            }
+        }
+        return result;
+    }
+
+    /// 指定级别且包含 needle 的日志条数。
+    [[nodiscard]] std::size_t count_containing(spdlog::level::level_enum level,
+                                               std::string_view needle) const {
+        std::size_t count = 0;
+        for (const auto& entry : entries()) {
+            if (entry.level == level && entry.text.find(needle) != std::string::npos) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+private:
+    std::shared_ptr<LevelTextCapturingSink> sink_;
+    std::shared_ptr<spdlog::logger> logger_;
+    std::shared_ptr<spdlog::logger> previous_;
 };
 
 /// 本地时间（进程本地时区）→ Unix 秒；登录窗口检查按进程本地时区换算。
@@ -740,9 +809,9 @@ TEST(SystemAlertsServiceTest, MdTransitionNotifiesOnceAndRepeatsAfterRecovery) {
     EXPECT_FALSE(first.contains("account_id"));
     EXPECT_FALSE(first.contains("count"));
     const std::string first_message = first.value("message", std::string());
-    EXPECT_FALSE(first_message.empty());
-    EXPECT_EQ(first_message.rfind("行情网关（MD）检查异常：", 0), 0u);
-    EXPECT_NE(first_message.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(first_message, "行情源登录未就绪：dzmd_ctp 已超过登录宽限期");
+    EXPECT_EQ(first_message.find("检查异常"), std::string::npos);
+    EXPECT_EQ(first_message.find("state="), std::string::npos);
     ASSERT_EQ(h.ws.messages.size(), 1u);
     EXPECT_EQ(h.ws.messages[0].data.at("checks").at("md").at("level").get<std::string>(), "warn");
 
@@ -777,9 +846,8 @@ TEST(SystemAlertsServiceTest, MdTransitionNotifiesOnceAndRepeatsAfterRecovery) {
     EXPECT_EQ(h.notifications[1].value("level", std::string()), "warning");
     EXPECT_FALSE(h.notifications[1].value("popup", true));
     EXPECT_EQ(h.notifications[1].value("timestamp", std::int64_t{0}), h.clock_ms / 1000);
-    EXPECT_EQ(
-        h.notifications[1].value("message", std::string()).rfind("行情网关（MD）检查异常：", 0),
-        0u);
+    EXPECT_EQ(h.notifications[1].value("message", std::string()),
+              "行情源登录未就绪：dzmd_ctp、dzmd_ctp2 已超过登录宽限期");
 }
 
 TEST(SystemAlertsServiceTest, TdTransitionHandlesNormalUnknownWarnAndRecovery) {
@@ -822,9 +890,10 @@ TEST(SystemAlertsServiceTest, TdTransitionHandlesNormalUnknownWarnAndRecovery) {
     EXPECT_FALSE(first.contains("account_id"));
     EXPECT_FALSE(first.contains("count"));
     const std::string first_message = first.value("message", std::string());
-    EXPECT_FALSE(first_message.empty());
-    EXPECT_EQ(first_message.rfind("交易网关（TD）检查异常：", 0), 0u);
-    EXPECT_NE(first_message.find("acc_a"), std::string::npos);
+    EXPECT_EQ(first_message, "交易账户登录未就绪：acc_a 已超过登录宽限期");
+    EXPECT_EQ(first_message.find("检查异常"), std::string::npos);
+    EXPECT_EQ(first_message.find("state="), std::string::npos);
+    EXPECT_EQ(first_message.find("dztd_ctp"), std::string::npos);
 
     // 连续 warn 但内容变化（状态变化）：不重复写
     h.mirror.update("acc_a", "td_status", td_status_json("Connecting"));
@@ -860,9 +929,68 @@ TEST(SystemAlertsServiceTest, TdTransitionHandlesNormalUnknownWarnAndRecovery) {
     h.service->evaluate_now();
     EXPECT_EQ(td_level(), "warn");
     ASSERT_EQ(h.notifications.size(), 3u);
+    EXPECT_EQ(h.notifications[2].value("message", std::string()),
+              "交易账户登录未就绪：acc_a 已超过登录宽限期");
+}
+
+TEST(SystemAlertsServiceTest, TdSummaryMatchesNotReadyExampleAndSortsAccounts) {
+    Harness h;
+    set_process_configs(h, {"dztd_ctp"});
+    set_accounts(h, "dztd_ctp", {{"21050", true}, {"116949", true}, {"147790", true}});
+    h.mirror.update("dztd_ctp", "auto_login", auto_login_config(true));
+    for (const char* account : {"21050", "116949", "147790"}) {
+        h.mirror.update(account, "td_status", td_status_json("LoggingIn", account));
+    }
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
+    const std::string message = h.notifications[0].value("message", std::string());
+    // spec #1228 甲版示例逐字一致
+    EXPECT_EQ(message, "交易账户登录未就绪：116949、147790、21050 已超过登录宽限期");
+    EXPECT_EQ(message.find("检查异常"), std::string::npos);
+    EXPECT_EQ(message.find("state="), std::string::npos);
+    EXPECT_EQ(message.find("dztd_ctp"), std::string::npos);
+}
+
+TEST(SystemAlertsServiceTest, TdSummaryJoinsFailedBeforeNotReadyWithSortedAccounts) {
+    Harness h;
+    set_process_configs(h, {"dztd_ctp"});
+    set_accounts(h, "dztd_ctp",
+                 {{"21051", true}, {"21050", true}, {"147790", true}, {"116949", true}});
+    h.mirror.update("dztd_ctp", "auto_login", auto_login_config(true));
+    for (const char* account : {"21050", "116949"}) {
+        auto status = td_status_json("AuthFailed", account);
+        status["last_error"] = nlohmann::json{{"code", "auth_rejected"}, {"message", "认证被拒"}};
+        h.mirror.update(account, "td_status", status);
+    }
+    for (const char* account : {"147790", "21051"}) {
+        h.mirror.update(account, "td_status", td_status_json("LoggingIn", account));
+    }
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
     EXPECT_EQ(
-        h.notifications[2].value("message", std::string()).rfind("交易网关（TD）检查异常：", 0),
-        0u);
+        h.notifications[0].value("message", std::string()),
+        "交易账户登录失败：116949、21050；交易账户登录未就绪：147790、21051 已超过登录宽限期");
+}
+
+TEST(SystemAlertsServiceTest, MdSummaryJoinsFailedBeforeNotReadyWithSortedSources) {
+    Harness h;
+    set_process_configs(h, {"dzmd_ok", "dzmd_bad2", "dzmd_bad"});
+    for (const char* gateway : {"dzmd_ok", "dzmd_bad", "dzmd_bad2"}) {
+        h.mirror.update(gateway, "auto_login", auto_login_config(true));
+    }
+    h.mirror.update("dzmd_ok", "md_status", md_ok_status());
+    h.mirror.update("dzmd_ok", "progress", md_progress(0, 10, 5, "登录中"));
+    for (const char* gateway : {"dzmd_bad", "dzmd_bad2"}) {
+        h.mirror.update(gateway, "md_status", md_failed_status());
+        h.mirror.update(gateway, "progress", md_progress(0, 10, 3, "登录中"));
+    }
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
+    EXPECT_EQ(h.notifications[0].value("message", std::string()),
+              "行情源登录失败：dzmd_bad、dzmd_bad2；行情源登录未就绪：dzmd_ok 已超过登录宽限期");
 }
 
 TEST(SystemAlertsServiceTest, StgWarnTransitionNotifiesOnceRepeatsAfterRecoveryAndJoinsTexts) {
@@ -874,7 +1002,7 @@ TEST(SystemAlertsServiceTest, StgWarnTransitionNotifiesOnceRepeatsAfterRecoveryA
         {.account_id = "acc_a", .instrument_id = "rb2610", .direction = -1, .volume = 1});
     h.sync_logical_positions();
 
-    // 两处不匹配 → stg warn；首次进入 warn 写一条，message = 前缀 + warn texts 用「；」连接
+    // 两处不匹配 → stg warn；首次进入 warn 写一条，摘要聚合为账户 + 合约数（无旧前缀）
     h.service->evaluate_now();
     const auto& stg = h.service->last_published()->at("checks").at("stg");
     EXPECT_EQ(stg.at("level").get<std::string>(), "warn");
@@ -889,9 +1017,7 @@ TEST(SystemAlertsServiceTest, StgWarnTransitionNotifiesOnceRepeatsAfterRecoveryA
     EXPECT_EQ(issue1.at("key").get<std::string>(), "stg_position_mismatch_acc_a_rb2610");
     EXPECT_EQ(issue1.at("level").get<std::string>(), "warn");
     EXPECT_NE(issue1.at("text").get<std::string>().find("实际净仓 -1"), std::string::npos);
-    const std::string expected_message = "策略持仓检查异常：" +
-                                         issue0.at("text").get<std::string>() + "；" +
-                                         issue1.at("text").get<std::string>();
+    const std::string expected_message = "策略持仓不匹配：账户 acc_a 共 2 个合约";
 
     ASSERT_EQ(h.notifications.size(), 1u);
     const auto& first = h.notifications[0];
@@ -942,8 +1068,7 @@ TEST(SystemAlertsServiceTest, StgWarnTransitionNotifiesOnceRepeatsAfterRecoveryA
     EXPECT_EQ(second.value("level", std::string()), "warning");
     EXPECT_FALSE(second.value("popup", true));
     EXPECT_EQ(second.value("timestamp", std::int64_t{0}), h.clock_ms / 1000);
-    EXPECT_EQ(second.value("message", std::string()),
-              "策略持仓检查异常：" + warn_stg.at("issues")[0].at("text").get<std::string>());
+    EXPECT_EQ(second.value("message", std::string()), "策略持仓不匹配：账户 acc_a 共 1 个合约");
 }
 
 TEST(SystemAlertsServiceTest, StgUnknownPositionDoesNotNotifyAndUnknownToWarnWritesOnce) {
@@ -969,7 +1094,7 @@ TEST(SystemAlertsServiceTest, StgUnknownPositionDoesNotNotifyAndUnknownToWarnWri
     ASSERT_NE(unknown_issue, nullptr);
     EXPECT_EQ(unknown_issue->at("level").get<std::string>(), "unknown");
     EXPECT_TRUE(h.notifications.empty());
-    EXPECT_FALSE(notification_mentions(h.notifications, "策略持仓检查异常"));
+    EXPECT_FALSE(notification_mentions(h.notifications, "策略持仓不匹配"));
 
     // unknown → warn：账户出现快照且不匹配，写一条通知
     h.insert_position(
@@ -981,7 +1106,7 @@ TEST(SystemAlertsServiceTest, StgUnknownPositionDoesNotNotifyAndUnknownToWarnWri
     ASSERT_TRUE(has_issue(warn_stg, "stg_position_mismatch_acc_no_snapshot_rb2601"));
     ASSERT_EQ(h.notifications.size(), 1u);
     EXPECT_EQ(h.notifications[0].value("message", std::string()),
-              "策略持仓检查异常：" + warn_stg.at("issues")[0].at("text").get<std::string>());
+              "策略持仓不匹配：账户 acc_no_snapshot 共 1 个合约");
 }
 
 TEST(SystemAlertsServiceTest, StgMixedWarnAndUnknownAggregatesWarnAndNotifiesWarnTextOnly) {
@@ -1007,8 +1132,179 @@ TEST(SystemAlertsServiceTest, StgMixedWarnAndUnknownAggregatesWarnAndNotifiesWar
     EXPECT_EQ(stg.at("issues")[1].at("level").get<std::string>(), "unknown");
     ASSERT_EQ(h.notifications.size(), 1u);
     const std::string message = h.notifications[0].value("message", std::string());
-    EXPECT_EQ(message, "策略持仓检查异常：" + stg.at("issues")[0].at("text").get<std::string>());
+    EXPECT_EQ(message, "策略持仓不匹配：账户 acc_a 共 1 个合约");
+    EXPECT_EQ(message.find("acc_old"), std::string::npos);
     EXPECT_EQ(message.find(stg.at("issues")[1].at("text").get<std::string>()), std::string::npos);
+}
+
+TEST(SystemAlertsServiceTest, StgSummaryMatchesExactExampleWithSevenContracts) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"116949", true}});
+    for (int i = 0; i < 7; ++i) {
+        h.insert_position({.account_id = "116949",
+                           .instrument_id = "rb260" + std::to_string(i + 1),
+                           .direction = 1,
+                           .volume = 1});
+    }
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
+    // spec #1228 甲版示例逐字一致
+    EXPECT_EQ(h.notifications[0].value("message", std::string()),
+              "策略持仓不匹配：账户 116949 共 7 个合约");
+}
+
+TEST(SystemAlertsServiceTest, StgSummaryAggregatesSortedAccountsAndTotalContractCount) {
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"147790", true}, {"116949", true}});
+    h.insert_position(
+        {.account_id = "147790", .instrument_id = "rb2601", .direction = 1, .volume = 1});
+    h.insert_position(
+        {.account_id = "147790", .instrument_id = "rb2602", .direction = 1, .volume = 1});
+    h.insert_position(
+        {.account_id = "116949", .instrument_id = "rb2601", .direction = 1, .volume = 1});
+    h.sync_logical_positions();
+    h.service->evaluate_now();
+
+    ASSERT_EQ(h.notifications.size(), 1u);
+    EXPECT_EQ(h.notifications[0].value("message", std::string()),
+              "策略持仓不匹配：账户 116949、147790 共 3 个合约");
+}
+
+TEST(SystemAlertsServiceTest, FirstMdWarnTransitionWritesStructuredWarnLogOnceWithDetails) {
+    ScopedLogCapture logs;
+    Harness h;
+    set_process_configs(h, {"dzmd_ctp"});
+    h.mirror.update("dzmd_ctp", "auto_login", auto_login_config(true));
+    h.mirror.update("dzmd_ctp", "md_status", md_failed_status());
+    h.mirror.update("dzmd_ctp", "progress", md_progress(0, 10, 5, "登录中"));
+    h.service->evaluate_now();
+
+    const std::string needle = "system alerts check entered warn";
+    ASSERT_EQ(logs.count_containing(spdlog::level::warn, needle), 1u);
+    std::string line;
+    for (const auto& entry : logs.entries()) {
+        if (entry.level == spdlog::level::warn && entry.text.find(needle) != std::string::npos) {
+            line = entry.text;
+            break;
+        }
+    }
+    EXPECT_NE(line.find("check=md"), std::string::npos) << line;
+    EXPECT_NE(line.find("warn_count=1"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_key=md_login_failed_dzmd_ctp"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_gateway=dzmd_ctp"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_progress=5/10"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_stage=\"登录中\""), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_error_code=login_rejected"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_error_message=\"登录被拒\""), std::string::npos) << line;
+    // 不写中文通知正文；既有 INFO 日志保留
+    EXPECT_EQ(line.find("行情源登录失败："), std::string::npos) << line;
+    EXPECT_EQ(line.find("检查异常"), std::string::npos) << line;
+    EXPECT_EQ(
+        logs.count_containing(spdlog::level::info, "system alerts transition notified | check=md"),
+        1u);
+    EXPECT_GE(logs.count_containing(spdlog::level::info, "system alerts published |"), 1u);
+
+    // 连续 warn（内容变化）不重复写；恢复后再进入 warn 再写一条
+    h.mirror.update("dzmd_ctp", "progress", md_progress(0, 10, 6, "登录中"));
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(logs.count_containing(spdlog::level::warn, needle), 1u);
+
+    h.mirror.update("dzmd_ctp", "auto_login", auto_login_config(false));
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    h.mirror.update("dzmd_ctp", "auto_login", auto_login_config(true));
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(logs.count_containing(spdlog::level::warn, needle), 2u);
+}
+
+TEST(SystemAlertsServiceTest, WarnLogContainsAllTdWarnIssuesAndUnknownWritesNone) {
+    ScopedLogCapture logs;
+    Harness h;
+    const std::string needle = "system alerts check entered warn";
+    // 仅 unknown（缺 auto_login）时不写 WARN 日志
+    set_process_configs(h, {"dztd_missing"});
+    h.service->evaluate_now();
+    EXPECT_EQ(logs.count_containing(spdlog::level::warn, needle), 0u);
+
+    // TD 两个 warn 账户（失败 + 未就绪）另加一个 unknown 网关：日志只含 warn issues
+    h.mirror.update("dztd_missing", "auto_login", auto_login_config(false));
+    set_accounts(h, "dztd_ctp", {{"acc_fail", true}, {"acc_nd", true}});
+    h.mirror.update("dztd_ctp", "auto_login", auto_login_config(true));
+    auto failed = td_status_json("LoginFailed", "acc_fail");
+    failed["last_error"] = nlohmann::json{{"code", "login_rejected"}, {"message", "登录被拒"}};
+    failed["progress_current"] = 5;
+    h.mirror.update("acc_fail", "td_status", failed);
+    auto not_ready = td_status_json("LoggingIn", "acc_nd");
+    not_ready["progress_current"] = 5;
+    h.mirror.update("acc_nd", "td_status", not_ready);
+    set_process_configs(h, {"dztd_ctp", "dztd_unknown"});
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+
+    ASSERT_EQ(logs.count_containing(spdlog::level::warn, needle), 1u);
+    std::string line;
+    for (const auto& entry : logs.entries()) {
+        if (entry.level == spdlog::level::warn && entry.text.find(needle) != std::string::npos) {
+            line = entry.text;
+            break;
+        }
+    }
+    EXPECT_NE(line.find("check=td"), std::string::npos) << line;
+    EXPECT_NE(line.find("warn_count=2"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_key=td_account_login_failed_acc_fail"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_account=acc_fail"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_state=LoginFailed"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_progress=5/10"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_error_code=login_rejected"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_error_message=\"登录被拒\""), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_1_key=td_account_not_ready_acc_nd"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_1_account=acc_nd"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_1_state=LoggingIn"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_1_progress=5/10"), std::string::npos) << line;
+    EXPECT_EQ(line.find("td_auto_login_missing"), std::string::npos) << line;
+    EXPECT_EQ(line.find("交易账户登录未就绪："), std::string::npos) << line;
+    EXPECT_EQ(line.find("检查异常"), std::string::npos) << line;
+}
+
+TEST(SystemAlertsServiceTest, FirstStgWarnWritesStructuredWarnLogWithPositionDetails) {
+    ScopedLogCapture logs;
+    Harness h;
+    set_accounts(h, "dztd_ctp", {{"acc_a", true}});
+    h.insert_position(
+        {.account_id = "acc_a", .instrument_id = "rb2601", .direction = 1, .volume = 2});
+    h.sync_logical_positions();
+    h.apply_strategy_position("strat_a", "acc_a", "rb2601", 5);
+    h.service->evaluate_now();
+
+    const std::string needle = "system alerts check entered warn";
+    ASSERT_EQ(logs.count_containing(spdlog::level::warn, needle), 1u);
+    std::string line;
+    for (const auto& entry : logs.entries()) {
+        if (entry.level == spdlog::level::warn && entry.text.find(needle) != std::string::npos) {
+            line = entry.text;
+            break;
+        }
+    }
+    EXPECT_NE(line.find("check=stg"), std::string::npos) << line;
+    EXPECT_NE(line.find("warn_count=1"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_key=stg_position_mismatch_acc_a_rb2601"), std::string::npos)
+        << line;
+    EXPECT_NE(line.find("issue_0_account=acc_a"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_instrument=rb2601"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_actual_net=2"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_strategy_net=5"), std::string::npos) << line;
+    EXPECT_NE(line.find("issue_0_position_diff=3"), std::string::npos) << line;
+    EXPECT_EQ(line.find("策略持仓不匹配"), std::string::npos) << line;
+    EXPECT_EQ(line.find("检查异常"), std::string::npos) << line;
+
+    // 持续 warn 且内容不变：不重复写
+    h.clock_ms += 1000;
+    h.service->evaluate_now();
+    EXPECT_EQ(logs.count_containing(spdlog::level::warn, needle), 1u);
 }
 
 TEST(SystemAlertsServiceTest, StgUnknownWhenTradeDbUnavailableAndNeverFakesMatching) {
@@ -1105,7 +1401,11 @@ TEST(SystemAlertsServiceTest, MdCheckWarnsInWindowAfterGraceWhenNotReady) {
     EXPECT_EQ(issue->value("level", std::string()), "warn");
     const std::string text = issue->value("text", std::string());
     EXPECT_FALSE(text.empty());
-    EXPECT_NE(text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_NE(text.find("行情源在会话区间 09:30-15:00 内已超过登录宽限期仍未就绪"),
+              std::string::npos);
+    EXPECT_NE(text.find("当前进度 5/10（登录中）"), std::string::npos);
+    EXPECT_EQ(text.find("dzmd_ctp"), std::string::npos);
+    EXPECT_EQ(text.find("行情网关"), std::string::npos);
 }
 
 TEST(SystemAlertsServiceTest, MdCheckWarnsImmediatelyOnLoginFailureWithinGrace) {
@@ -1211,7 +1511,11 @@ TEST(SystemAlertsServiceTest, TdCheckWarnsImmediatelyOnFailedStateWithinGrace) {
     const auto* issue = find_issue(td, "td_account_login_failed_acc_a");
     ASSERT_NE(issue, nullptr);
     EXPECT_EQ(issue->value("level", std::string()), "warn");
-    EXPECT_NE(issue->value("text", std::string()).find("acc_a"), std::string::npos);
+    const std::string text = issue->value("text", std::string());
+    EXPECT_NE(text.find("交易账户 acc_a 在会话区间 09:30-15:00 内登录失败"), std::string::npos);
+    EXPECT_NE(text.find("当前状态 登录失败"), std::string::npos);
+    EXPECT_EQ(text.find("state="), std::string::npos);
+    EXPECT_EQ(text.find("dztd_ctp"), std::string::npos);
 }
 
 TEST(SystemAlertsServiceTest, CollectsGatewaysFromProcessConfigsMirrorDomainsAndRegistry) {

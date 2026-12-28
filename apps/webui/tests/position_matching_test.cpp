@@ -348,7 +348,7 @@ TEST(PositionMatchingTest, NoSnapshotAccountWithStrategyIsUnknown) {
     EXPECT_EQ(result.stg.issues[0].level, "unknown");
     EXPECT_NE(result.stg.issues[0].text.find("账户 acc_old"), std::string::npos);
     EXPECT_NE(result.stg.issues[0].text.find("合约 rb2601"), std::string::npos);
-    EXPECT_NE(result.stg.issues[0].text.find("无持仓快照"), std::string::npos);
+    EXPECT_NE(result.stg.issues[0].text.find("无当日持仓数据"), std::string::npos);
     EXPECT_NE(result.stg.issues[0].text.find("不可判定"), std::string::npos);
     EXPECT_NE(result.stg.issues[0].text.find("策略净仓 2"), std::string::npos);
     EXPECT_EQ(result.stg.issues[0].text.find("null"), std::string::npos);

@@ -58,7 +58,7 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
         md: makeCheck({ level: 'normal' }),
         td: makeCheck({
           level: 'warn',
-          issues: [{ key: 'td_not_ready', level: 'warn', text: '交易网关未就绪' }],
+          issues: [{ key: 'td_not_ready', level: 'warn', text: '交易账户登录未就绪' }],
         }),
         stg: makeCheck({
           level: 'unknown',
@@ -94,7 +94,7 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
     expect(store.payload?.checks.md).toEqual({ level: 'normal', issues: [] })
     expect(store.payload?.checks.td.level).toBe('warn')
     expect(store.payload?.checks.td.issues).toEqual([
-      { key: 'td_not_ready', level: 'warn', text: '交易网关未就绪' },
+      { key: 'td_not_ready', level: 'warn', text: '交易账户登录未就绪' },
     ])
     expect(store.payload?.checks.stg.level).toBe('unknown')
     expect(store.payload?.checks.stg.issues).toEqual([
@@ -149,11 +149,11 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
       checks: makeChecks({
         md: makeCheck({
           level: 'warn',
-          issues: [{ key: 'md_not_ready', level: 'warn', text: '行情网关未就绪' }],
+          issues: [{ key: 'md_not_ready', level: 'warn', text: '行情源登录未就绪' }],
         }),
         td: makeCheck({
           level: 'unknown',
-          issues: [{ key: 'td_unknown', level: 'unknown', text: '无交易状态镜像' }],
+          issues: [{ key: 'td_unknown', level: 'unknown', text: '缺少状态信息' }],
         }),
         stg: makeCheck({
           level: 'unknown',
@@ -197,7 +197,7 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
       checks: makeChecks({
         stg: makeCheck({
           level: 'warn',
-          issues: [{ key: 'stg_mismatch', level: 'warn', text: '持仓不匹配' }],
+          issues: [{ key: 'stg_mismatch', level: 'warn', text: '策略持仓不匹配：账户 acc_a 共 1 个合约' }],
         }),
       }),
     })
@@ -243,8 +243,8 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
         td: makeCheck({
           level: 'warn',
           issues: [
-            { key: 'td_not_ready', level: 'warn', text: '交易网关未就绪' },
-            { key: 'td_unknown', level: 'unknown', text: '无账户状态镜像' },
+            { key: 'td_not_ready', level: 'warn', text: '交易账户登录未就绪' },
+            { key: 'td_unknown', level: 'unknown', text: '缺少状态信息' },
           ],
         }),
         stg: makeCheck({
