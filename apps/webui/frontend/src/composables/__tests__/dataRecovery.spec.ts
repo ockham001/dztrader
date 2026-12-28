@@ -91,4 +91,18 @@ describe('dataRecovery 统一重连数据面恢复入口', () => {
     await runDataRecovery()
     expect(second).toHaveBeenCalledTimes(1)
   })
+
+  it('isInitialized 抛错视为未初始化：不调用 refresh，入口不 reject', async () => {
+    const { registerDataRecoverySource, runDataRecovery } = await load()
+    const refresh = vi.fn()
+    registerDataRecoverySource({
+      id: 'broken-init',
+      isInitialized: () => { throw new Error('init boom') },
+      refresh,
+    })
+
+    await expect(runDataRecovery()).resolves.toBeUndefined()
+
+    expect(refresh).not.toHaveBeenCalled()
+  })
 })

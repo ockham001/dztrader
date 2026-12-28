@@ -6,7 +6,8 @@
  * 会重复请求、漏判初始化、且难以收敛。这里只做三件事：
  * - 注册：各 store / 组件声明数据源身份、已初始化判定与刷新回调（ADR 0096 决策 1）；
  * - 触发：WS `onopen` 调用 `runDataRecovery()` 触发一次（重连成功 = 连接恢复 + 数据面恢复）；
- * - 单飞：同一次恢复被重复触发、或同一数据源上一轮刷新仍在途时只执行一次，避免请求风暴。
+ * - 单飞：同一数据源上一轮刷新仍在途时复用同一 Promise（并发触发不叠加请求），
+ *   避免请求风暴；各数据源互相独立，一个数据源挂起不阻塞其它数据源。
  *
  * 只执行「已初始化」数据源：未打开过的页面不产生请求（契约 webui-ws §5 第 26 条）。
  * 单个数据源失败只记录告警，不阻断其它数据源，也不改变各 store 既有错误态 / 退避重试。
@@ -23,8 +24,6 @@ export interface DataRecoverySource {
 const sources = new Map<string, DataRecoverySource>()
 /** 每个数据源在途的刷新（单飞：上一轮未结算前不叠加新请求） */
 const inFlight = new Map<string, Promise<void>>()
-/** 当前恢复周期：并发触发合并为同一轮 */
-let activeRun: Promise<void> | null = null
 
 export function registerDataRecoverySource(source: DataRecoverySource): () => void {
   sources.set(source.id, source)
@@ -62,18 +61,10 @@ function isReady(source: DataRecoverySource): boolean {
 }
 
 export function runDataRecovery(): Promise<void> {
-  if (activeRun) return activeRun
   const pending: Promise<void>[] = []
   for (const source of [...sources.values()]) {
     if (!isReady(source)) continue
     pending.push(refreshSource(source))
   }
-  let run: Promise<void> | null = null
-  run = Promise.all(pending)
-    .then(() => undefined)
-    .finally(() => {
-      if (activeRun === run) activeRun = null
-    })
-  activeRun = run
-  return run
+  return Promise.all(pending).then(() => undefined)
 }

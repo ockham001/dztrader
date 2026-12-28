@@ -671,8 +671,8 @@ describe('wsClient 连接生命周期与消息协议', () => {
     const { registerDataRecoverySource } = await import('@/composables/dataRecovery')
     const ready = vi.fn()
     const cold = vi.fn()
-    registerDataRecoverySource({ id: 'test-ready', isInitialized: () => true, refresh: ready })
-    registerDataRecoverySource({ id: 'test-cold', isInitialized: () => false, refresh: cold })
+    const offReady = registerDataRecoverySource({ id: 'test-ready', isInitialized: () => true, refresh: ready })
+    const offCold = registerDataRecoverySource({ id: 'test-cold', isInitialized: () => false, refresh: cold })
 
     const client = useWebSocket()
     client.connect()
@@ -694,6 +694,8 @@ describe('wsClient 连接生命周期与消息协议', () => {
     second.simulateOpen()
     expect(ready).toHaveBeenCalledTimes(2)
     expect(cold).not.toHaveBeenCalled()
+    offReady()
+    offCold()
   })
 
   it('onopen 触发 /api/user/me 401：经共享刷新重试一次成功并更新 auth.user', async () => {

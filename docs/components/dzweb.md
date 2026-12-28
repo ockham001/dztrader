@@ -655,7 +655,7 @@ webui management plane exposed to network | listen=0.0.0.0 port=8080 tls=disable
 ## 断线重连后的数据面恢复（#1229 前置口径，ADR 0096，契约 webui-ws §5 第 26 条 / §6；实现票 #1234–#1236，#1234 已落地）
 
 - **重连成功定义**：WS 重连成功 = 连接恢复 + 数据面恢复完成（ADR 0096 决策 1）。连接层（退避 / 探活 / 令牌恢复 / `snapshot` + `td_recent`）沿用 ADR 0094 与「登录态续期与刷新令牌」节，保持不变。
-- **统一恢复入口**：连接恢复路径触发一次统一的数据面恢复入口；各 REST 基线 store 注册刷新回调，只在自身已初始化（页面已打开 / 已有数据请求）时执行；未打开的页面不请求、不轮询；同一次重连同一数据源只刷新一次；各 store 既有退避重试 / 轮询保留。不新增后端端点、帧、配置项或服务端每连接出站缓冲。实现落点：`apps/webui/frontend/src/composables/dataRecovery.ts` 的 `registerDataRecoverySource`（注册已初始化数据源的 `id` / `isInitialized` / `refresh`）与 `runDataRecovery`（WS `onopen` 触发，同一次恢复对同一数据源单飞一次）；策略卡片重试按钮、策略/交易账户恢复与交易四类基线回归已落地（#1234 已落地）。
+- **统一恢复入口**：连接恢复路径触发一次统一的数据面恢复入口；各 REST 基线 store 注册刷新回调，只在自身已初始化（页面已打开 / 已有数据请求）时执行；未打开的页面不请求、不轮询；同一次重连同一数据源只刷新一次；各 store 既有退避重试 / 轮询保留。不新增后端端点、帧、配置项或服务端每连接出站缓冲。实现落点：`apps/webui/frontend/src/composables/dataRecovery.ts` 的 `registerDataRecoverySource`（注册已初始化数据源的 `id` / `isInitialized` / `refresh`）与 `runDataRecovery`（WS `onopen` 触发，同一次恢复对同一数据源单飞一次）；策略卡片重试按钮、策略/交易账户恢复与交易四类基线回归（#1234 已落地）。
 - **恢复范围**：策略列表、数据浏览器、系统设置、访问控制（用户 / 安全配置 / 黑名单 / 白名单 / 登录历史等）、监控历史 / 趋势、日志文件列表与当前内容、数据提供商 / 导入、交易数据页初始化、交易账户注册表等已初始化 / 活跃 REST 基线重拉并清除旧错误；未打开页面不请求；仪表盘策略卡片错误态提供「重试」。
 - **镜像即用、REST 兜底**：进程 / 策略配置与状态镜像到达即视为对应数据就绪；策略列表以 `process_config` / `process_status` 镜像到达即可渲染并清除与之矛盾的旧 REST 错误，一次 `GET /api/strategies` 失败不得遮住已恢复的镜像数据；重连后仍补拉一次列表 REST 作刷新与无 WS 兜底（`GET /api/strategies` 只是镜像投影，见「策略管理」节）（#1234 已落地）。
 - **交易记录不镜像（ADR 0043 / ADR 0096 决策 3）**：委托 / 成交 / 持仓 / 资金保持 REST 直查交易库为权威；重连收到 `snapshot` 与每在线账户有界 `td_recent` 后，已初始化 store 先合并补发（仅加速、可为空，dzweb 重启清空）再重拉 REST 基线（持仓 / 资金按账户锚点日取快照）；不新增每连接出站缓冲、消息确认或 seq 续传，也不把交易记录做成 dzweb 镜像（#1234 已落地）。
