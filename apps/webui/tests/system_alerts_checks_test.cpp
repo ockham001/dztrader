@@ -1275,5 +1275,66 @@ TEST(SystemAlertsChecksTest, TdMultiAccountAndGatewayIssuesFollowInputOrderAndAg
     expect_no_issues(normal_case);
 }
 
+TEST(SystemAlertsChecksTest, TdStateEnumsMapToChineseWordsAndUnknownFallsBack) {
+    const auto login = make_auto_login(true, {{"08:30", "15:00"}});
+    struct StateCase {
+        std::string state;
+        std::string chinese;
+        bool failed = false;
+    };
+    // Ready 不进入 issue 文案（命中即视为就绪），其余 16 态覆盖中文映射。
+    const std::vector<StateCase> cases = {
+        {"Idle", "未启动", false},
+        {"Connecting", "连接中", false},
+        {"Connected", "已连接", false},
+        {"Authenticating", "认证中", false},
+        {"AuthFailed", "认证失败", true},
+        {"Authenticated", "已认证", false},
+        {"LoggingIn", "登录中", false},
+        {"LoginFailed", "登录失败", true},
+        {"LoggedIn", "已登录", false},
+        {"Confirming", "确认结算单", false},
+        {"SettlementConfirmFailed", "结算单确认失败", true},
+        {"LoadingInstruments", "加载合约", false},
+        {"InstrumentsLoadFailed", "合约加载失败", true},
+        {"PositionQueryFailed", "持仓查询失败", true},
+        {"QueryingSettlement", "查询结算单", false},
+        {"Disconnected", "连接断开", false},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.state);
+        const auto check = evaluate_td_login_check(
+            {td_gateway(
+                "dztd_ctp", login,
+                {td_account("90001", true, false, make_td_status(item.state, 5, 10, nullptr))})},
+            jan15(8, 31, 0));
+        expect_single_issue(
+            check, item.failed ? "td_account_login_failed_90001" : "td_account_not_ready_90001",
+            "warn");
+        const std::string& text = check.issues.front().text;
+        expect_text_contains(text, {item.chinese});
+        EXPECT_NE(text.find("当前状态 " + item.chinese), std::string::npos) << text;
+        EXPECT_EQ(text.find(item.state), std::string::npos) << text;
+        EXPECT_EQ(text.find("state="), std::string::npos) << text;
+    }
+
+    // 未知（未来新增）状态值：回落中文兜底，不泄漏英文枚举
+    const auto unknown_state = evaluate_td_login_check(
+        {td_gateway(
+            "dztd_ctp", login,
+            {td_account("90001", true, false, make_td_status("SomeFutureState", 5, 10, nullptr))})},
+        jan15(8, 31, 0));
+    expect_single_issue(unknown_state, "td_account_not_ready_90001", "warn");
+    expect_text_contains(unknown_state.issues.front().text, {"当前状态 未知状态"});
+    EXPECT_EQ(unknown_state.issues.front().text.find("SomeFutureState"), std::string::npos);
+
+    // Ready 命中就绪分支：不产生 issue
+    const auto ready = evaluate_td_login_check(
+        {td_gateway("dztd_ctp", login,
+                    {td_account("90001", true, false, make_td_status("Ready", 10, 10, nullptr))})},
+        jan15(8, 31, 0));
+    expect_no_issues(ready);
+}
+
 }  // namespace
 }  // namespace dztrader::webui

@@ -197,7 +197,11 @@ describe('useSystemAlertsStore（#1127，契约 webui-ws §2.6）', () => {
       checks: makeChecks({
         stg: makeCheck({
           level: 'warn',
-          issues: [{ key: 'stg_mismatch', level: 'warn', text: '策略持仓不匹配：账户 acc_a 共 1 个合约' }],
+          issues: [{
+            key: 'stg_mismatch',
+            level: 'warn',
+            text: '账户 acc_a 合约 rb2601 持仓不匹配：实际净仓 2，策略净仓 5，差值 3（需买）',
+          }],
         }),
       }),
     })

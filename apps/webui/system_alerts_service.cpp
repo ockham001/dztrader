@@ -105,80 +105,51 @@ std::string key_suffix(const std::string& key, std::string_view prefix) {
     return has_prefix(key, prefix) ? key.substr(prefix.size()) : std::string();
 }
 
-/// MD 通知摘要（#1237 / spec #1228）：登录失败 → 登录未就绪，固定顺序用「；」连接；
-/// 行情源名升序、顿号分隔。
-std::string md_warn_summary(const SystemAlertCheck& check) {
-    std::vector<std::string> failed;
-    std::vector<std::string> not_ready;
-    for (const auto& issue : check.issues) {
-        if (issue.level != "warn") {
-            continue;
-        }
-        if (has_prefix(issue.key, "md_login_failed_")) {
-            const std::string gateway = !issue.detail.gateway.empty()
-                                            ? issue.detail.gateway
-                                            : key_suffix(issue.key, "md_login_failed_");
-            if (!gateway.empty()) {
-                failed.push_back(gateway);
-            }
-        } else if (has_prefix(issue.key, "md_not_ready_")) {
-            const std::string gateway = !issue.detail.gateway.empty()
-                                            ? issue.detail.gateway
-                                            : key_suffix(issue.key, "md_not_ready_");
-            if (!gateway.empty()) {
-                not_ready.push_back(gateway);
-            }
-        }
-    }
-    std::string summary;
-    if (!failed.empty()) {
-        summary += "行情源登录失败：" + join_values(sorted_unique(std::move(failed)), "、");
-    }
-    if (!not_ready.empty()) {
-        if (!summary.empty()) {
-            summary += "；";
-        }
-        summary += "行情源登录未就绪：" + join_values(sorted_unique(std::move(not_ready)), "、") +
-                   " 已超过登录宽限期";
-    }
-    return summary;
-}
+/// 登录类检查（MD/TD）摘要参数：issue key 前缀、主题词与标识取自 detail 的哪一侧。
+struct LoginWarnSummarySpec {
+    std::string_view failed_prefix;
+    std::string_view not_ready_prefix;
+    std::string_view subject;
+    bool id_from_gateway = false;
+};
 
-/// TD 通知摘要（#1237 / spec #1228）：登录失败 → 登录未就绪，固定顺序用「；」连接；
-/// 账户 ID 升序、顿号分隔。
-std::string td_warn_summary(const SystemAlertCheck& check) {
+/// 登录类检查通知摘要（#1237 / spec #1228）：登录失败 → 登录未就绪，固定顺序用「；」连接；
+/// 行情源名 / 账户 ID 升序去重、顿号分隔。
+std::string login_warn_summary(const SystemAlertCheck& check, const LoginWarnSummarySpec& spec) {
+    const auto id_of = [&spec](const SystemAlertIssue& issue, std::string_view prefix) {
+        const std::string& detail_id =
+            spec.id_from_gateway ? issue.detail.gateway : issue.detail.account_id;
+        return !detail_id.empty() ? detail_id : key_suffix(issue.key, prefix);
+    };
     std::vector<std::string> failed;
     std::vector<std::string> not_ready;
     for (const auto& issue : check.issues) {
         if (issue.level != "warn") {
             continue;
         }
-        if (has_prefix(issue.key, "td_account_login_failed_")) {
-            const std::string account = !issue.detail.account_id.empty()
-                                            ? issue.detail.account_id
-                                            : key_suffix(issue.key, "td_account_login_failed_");
-            if (!account.empty()) {
-                failed.push_back(account);
+        if (has_prefix(issue.key, spec.failed_prefix)) {
+            const std::string id = id_of(issue, spec.failed_prefix);
+            if (!id.empty()) {
+                failed.push_back(id);
             }
-        } else if (has_prefix(issue.key, "td_account_not_ready_")) {
-            const std::string account = !issue.detail.account_id.empty()
-                                            ? issue.detail.account_id
-                                            : key_suffix(issue.key, "td_account_not_ready_");
-            if (!account.empty()) {
-                not_ready.push_back(account);
+        } else if (has_prefix(issue.key, spec.not_ready_prefix)) {
+            const std::string id = id_of(issue, spec.not_ready_prefix);
+            if (!id.empty()) {
+                not_ready.push_back(id);
             }
         }
     }
     std::string summary;
     if (!failed.empty()) {
-        summary += "交易账户登录失败：" + join_values(sorted_unique(std::move(failed)), "、");
+        summary += std::string(spec.subject) + "登录失败：" +
+                   join_values(sorted_unique(std::move(failed)), "、");
     }
     if (!not_ready.empty()) {
         if (!summary.empty()) {
             summary += "；";
         }
-        summary += "交易账户登录未就绪：" + join_values(sorted_unique(std::move(not_ready)), "、") +
-                   " 已超过登录宽限期";
+        summary += std::string(spec.subject) + "登录未就绪：" +
+                   join_values(sorted_unique(std::move(not_ready)), "、") + " 已超过登录宽限期";
     }
     return summary;
 }
@@ -206,10 +177,11 @@ std::string stg_warn_summary(const SystemAlertCheck& check) {
 
 std::string warn_summary(std::string_view check_key, const SystemAlertCheck& check) {
     if (check_key == "md") {
-        return md_warn_summary(check);
+        return login_warn_summary(check, {"md_login_failed_", "md_not_ready_", "行情源", true});
     }
     if (check_key == "td") {
-        return td_warn_summary(check);
+        return login_warn_summary(
+            check, {"td_account_login_failed_", "td_account_not_ready_", "交易账户", false});
     }
     if (check_key == "stg") {
         return stg_warn_summary(check);

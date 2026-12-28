@@ -187,6 +187,15 @@ TEST(PositionMatchingTest, DiffSignAndZeroTolerance) {
     EXPECT_NE(buy_issue->text.find("策略净仓 5"), std::string::npos);
     EXPECT_NE(buy_issue->text.find("差值 3"), std::string::npos);
     EXPECT_NE(buy_issue->text.find("需买"), std::string::npos);
+    EXPECT_EQ(buy_issue->detail.account_id, "acc_a");
+    EXPECT_EQ(buy_issue->detail.instrument_id, "rb2601");
+    ASSERT_TRUE(buy_issue->detail.actual_net.has_value());
+    EXPECT_EQ(*buy_issue->detail.actual_net, 2);
+    ASSERT_TRUE(buy_issue->detail.strategy_net.has_value());
+    EXPECT_EQ(*buy_issue->detail.strategy_net, 5);
+    ASSERT_TRUE(buy_issue->detail.position_diff.has_value());
+    EXPECT_EQ(*buy_issue->detail.position_diff, 3);
+    EXPECT_FALSE(buy_issue->detail.unknown_direction);
     const SystemAlertIssue* sell_issue =
         find_issue(result.stg, "stg_position_mismatch_acc_a_rb2602");
     ASSERT_NE(sell_issue, nullptr);
@@ -315,6 +324,13 @@ TEST(PositionMatchingTest, UnknownAndUnrecognizedDirectionsAreConservativeMismat
     EXPECT_NE(unknown_direction_issue->text.find("不可判定"), std::string::npos);
     EXPECT_NE(unknown_direction_issue->text.find("策略净仓 3"), std::string::npos);
     EXPECT_EQ(unknown_direction_issue->text.find("null"), std::string::npos);
+    EXPECT_EQ(unknown_direction_issue->detail.account_id, "acc_a");
+    EXPECT_EQ(unknown_direction_issue->detail.instrument_id, "rb2601");
+    ASSERT_TRUE(unknown_direction_issue->detail.strategy_net.has_value());
+    EXPECT_EQ(*unknown_direction_issue->detail.strategy_net, 3);
+    EXPECT_FALSE(unknown_direction_issue->detail.actual_net.has_value());
+    EXPECT_FALSE(unknown_direction_issue->detail.position_diff.has_value());
+    EXPECT_TRUE(unknown_direction_issue->detail.unknown_direction);
     EXPECT_FALSE(find_issue(result.stg, "stg_position_mismatch_acc_a_rb2601") != nullptr);
 }
 
@@ -352,6 +368,13 @@ TEST(PositionMatchingTest, NoSnapshotAccountWithStrategyIsUnknown) {
     EXPECT_NE(result.stg.issues[0].text.find("不可判定"), std::string::npos);
     EXPECT_NE(result.stg.issues[0].text.find("策略净仓 2"), std::string::npos);
     EXPECT_EQ(result.stg.issues[0].text.find("null"), std::string::npos);
+    EXPECT_EQ(result.stg.issues[0].detail.account_id, "acc_old");
+    EXPECT_EQ(result.stg.issues[0].detail.instrument_id, "rb2601");
+    ASSERT_TRUE(result.stg.issues[0].detail.strategy_net.has_value());
+    EXPECT_EQ(*result.stg.issues[0].detail.strategy_net, 2);
+    EXPECT_FALSE(result.stg.issues[0].detail.actual_net.has_value());
+    EXPECT_FALSE(result.stg.issues[0].detail.position_diff.has_value());
+    EXPECT_FALSE(result.stg.issues[0].detail.unknown_direction);
 }
 
 TEST(PositionMatchingTest, NoSnapshotAndNoStrategyProducesNoRow) {
