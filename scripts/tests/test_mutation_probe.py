@@ -1278,6 +1278,111 @@ class ResolveFocusOptions(unittest.TestCase):
         self.assertEqual(ranges, [(10, 25), (30, 40)])
         self.assertEqual(note, "--changed-from HEAD~1")
 
+    def test_changed_from_untracked_workspace_file_focuses_whole_file(self):
+        """#1245：未跟踪新文件不在 git diff 里，整文件即改动范围（不再 0 候选）。"""
+        cache_root = REPO_ROOT / ".cache"
+        cache_root.mkdir(exist_ok=True)
+        source = "export function f(x: number): boolean {\n  return x === 2\n}\n"
+        with tempfile.TemporaryDirectory(dir=cache_root) as d:
+            src = Path(d) / "new_untracked.ts"
+            src.write_text(source, encoding="utf-8")
+            ranges, note = mutation_probe.resolve_focus(None, "HEAD", src)
+        self.assertEqual(ranges, [(1, 3)])
+        self.assertEqual(note, "--changed-from HEAD")
+
+
+class ChangedFromNewFile(unittest.TestCase):
+    """#1245：源文件在 `<ref>` 中不存在（新建 / untracked）时整文件视为改动范围。"""
+
+    SOURCE = (
+        "export function f(x: number): boolean {\n"
+        "  if (x > 1) {\n"
+        "    return true\n"
+        "  }\n"
+        "  return x === 2\n"
+        "}\n"
+    )
+
+    def setUp(self):
+        # 干净 checkout 无 `.cache/`；显式建目录，不依赖兄弟用例残留（#1245 审查）。
+        (REPO_ROOT / ".cache").mkdir(exist_ok=True)
+
+    def _git(self, repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip()
+
+    def _init_repo(self, repo: Path) -> str:
+        self._git(repo, "init", "-q")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / "base.ts").write_text(
+            "export function base(x: number): boolean {\n"
+            "  return x === 1\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self._git(repo, "add", "base.ts")
+        self._git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+        return self._git(repo, "rev-parse", "HEAD")
+
+    def _with_repo_root(self, repo: Path, fn):
+        original_root = mutation_probe.REPO_ROOT
+        mutation_probe.REPO_ROOT = repo
+        try:
+            return fn()
+        finally:
+            mutation_probe.REPO_ROOT = original_root
+
+    def test_untracked_new_file_treats_whole_file_as_changed(self):
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / ".cache") as d:
+            repo = Path(d)
+            base = self._init_repo(repo)
+            src = repo / "new_untracked.ts"
+            src.write_text(self.SOURCE, encoding="utf-8")
+            ranges = self._with_repo_root(
+                repo,
+                lambda: mutation_probe.changed_ranges_from_git(base, src),
+            )
+            resolved = self._with_repo_root(
+                repo,
+                lambda: mutation_probe.resolve_focus(None, base, src),
+            )
+        self.assertEqual(ranges, [(1, 6)])
+        self.assertEqual(resolved, ([(1, 6)], f"--changed-from {base}"))
+
+    def test_tracked_new_file_uses_full_added_range(self):
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / ".cache") as d:
+            repo = Path(d)
+            base = self._init_repo(repo)
+            src = repo / "new_tracked.ts"
+            src.write_text(self.SOURCE, encoding="utf-8")
+            self._git(repo, "add", "new_tracked.ts")
+            ranges = self._with_repo_root(
+                repo,
+                lambda: mutation_probe.changed_ranges_from_git(base, src),
+            )
+        self.assertEqual(ranges, [(1, 6)])
+
+    def test_existing_tracked_file_keeps_diff_only_ranges(self):
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / ".cache") as d:
+            repo = Path(d)
+            base = self._init_repo(repo)
+            src = repo / "base.ts"
+            src.write_text(
+                "export function base(x: number): boolean {\n"
+                "  return x !== 1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ranges = self._with_repo_root(
+                repo,
+                lambda: mutation_probe.changed_ranges_from_git(base, src),
+            )
+        self.assertEqual(ranges, [(2, 2)])
+
 
 class JsFocusProbeOutput(unittest.TestCase):
     """#1191：JS 分支聚焦输出、0 候选提示与默认输出不变（不跑 vitest）。"""
@@ -1347,6 +1452,15 @@ class JsFocusProbeOutput(unittest.TestCase):
         self.assertNotIn("  [1/5]", out)
         self.assertNotIn("L3 ", out)
         self.assertEqual(len(calls), 1)
+        self.assertEqual(after, self.SOURCE)
+
+    def test_whole_file_focus_keeps_all_candidates(self):
+        """#1245：新建 untracked 文件的整文件行段进入聚焦后不再报 0 候选。"""
+        code, out, err, after, calls = self._run_probe(focus_ranges=[(1, 6)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("  focus: L1-6 candidates=5 will_try=5", out)
+        self.assertNotIn("matched 0 of", err)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(after, self.SOURCE)
 
     def test_zero_candidates_in_focus_warns_before_baseline_and_exits_2(self):

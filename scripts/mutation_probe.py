@@ -51,7 +51,8 @@
         [--build-dir <dir>] [--max N] [--baseline]
 
 聚焦改动区域（#1191，两分支通用）：`--lines START-END`（可重复/逗号分隔/单行 `N`）或
-`--changed-from <ref>`（按 `git diff -U0 <ref> -- <源文件>` 推导；与 `--lines` 并集）。
+`--changed-from <ref>`（按 `git diff -U0 <ref> -- <源文件>` 推导；与 `--lines` 并集；
+源文件在 `<ref>` 中不存在（新建 / untracked）时整文件视为改动范围，#1245）。
 聚焦时在 baseline 前打印 `focus: <行段> candidates=N will_try=M`；范围内 0 候选给出
 明确提示并 exit 2（不能据此判定判别力）。参数细节见 `--help`。
 
@@ -941,7 +942,13 @@ def candidate_plan_lines(*, total_candidates: int,
 
 
 def changed_ranges_from_git(ref: str, src: Path) -> list[tuple[int, int]]:
-    """`git diff -U0 <ref> -- <source>` 取新文件行段；无法解析 ref 时抛 ValueError。"""
+    """`git diff -U0 <ref> -- <source>` 取新文件行段；无法解析 ref 时抛 ValueError。
+
+    untracked / 新建文件在 `<ref>` 中不存在，git diff 不会产生 hunk（#1245）：
+    diff 成功但无行段时，用 `git cat-file -e <ref>:<repo_path>` 判断文件是否已在
+    基线中——不存在则整文件即改动范围 `[(1, line_count)]`（空文件仍返回空列表），
+    存在则保持返回空列表（删除 hunk 等未改动行为不变）。
+    """
     try:
         repo_path = src.resolve().relative_to(REPO_ROOT)
     except (OSError, ValueError):
@@ -955,7 +962,17 @@ def changed_ranges_from_git(ref: str, src: Path) -> list[tuple[int, int]]:
         detail = detail_lines[-1] if detail_lines else ""
         suffix = f": {detail}" if detail else f" (git diff exited {result.returncode})"
         raise ValueError(f"cannot resolve --changed-from {ref}{suffix}")
-    return changed_line_ranges(result.stdout)
+    ranges = changed_line_ranges(result.stdout)
+    if ranges:
+        return ranges
+    exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{ref}:{repo_path.as_posix()}"],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    if exists.returncode == 0:
+        return []
+    line_count = len(src.read_text(encoding="utf-8", errors="replace").splitlines())
+    return [(1, line_count)] if line_count > 0 else []
 
 
 def resolve_focus(lines_option: list[str] | None, changed_from: str | None,
@@ -1597,7 +1614,8 @@ def main() -> int:
                     help="只探测指定行段的候选（可重复；逗号分隔；支持 N 与 START-END，"
                          "如 766-781 或 766-781,800）")
     ap.add_argument("--changed-from", metavar="REF",
-                    help="只探测 git diff <REF> 改动的行（与 --lines 同时给时取并集）")
+                    help="只探测 git diff <REF> 改动的行（与 --lines 同时给时取并集）；"
+                         "源文件在 <REF> 中不存在（新建/untracked）时整文件聚焦")
     args = ap.parse_args()
 
     src = Path(args.source)
