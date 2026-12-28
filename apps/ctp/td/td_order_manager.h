@@ -350,6 +350,10 @@ private:
     /// 下单拒单站点一律字面 `/*popup=*/` + `true`（常驻 toast，不再按错误码/文本分类），
     /// 撤单被拒站点 `/*popup=*/false`（只进消息中心）。payload 的 `account_id` 由组合根
     /// （TdApi 构造 AccountSession 时传入的 lambda）写入，会话内不需要重复携带。
+    /// **账户阶段门（#1226 / ADR 0093 Amend）**：只有账户当前处于 `Ready` 后收到的拒单
+    /// 才产生通知；未 `Ready`（登录链中间态 / 断线 / 失败态）时抑制 `NOTIFY_UI` 并记一条
+    /// DEBUG（账户、当前状态、popup），既有 WARN / ERROR 日志与委托回报处理不变。判据只看
+    /// 当前状态，不追溯事件来源（重放迟到至 `Ready` 后按实时事件处理）。
     /// 去重折叠由 dzweb 统一做（ADR 0060 决策 4），本函数不限频。异常不逃逸（通知是辅助通道）。
     ///
     /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）

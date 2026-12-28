@@ -154,6 +154,9 @@ protected:
     /// 把测试后端当前待交付回调全部按 CTP SPI 虚方法交给真实 `TdSpi`（按虚拟到期顺序）。
     /// 需在 `spi() != nullptr` 后调用；返回交付条数。
     std::size_t deliver_pending_callbacks();
+    /// 只交付一条待处理回调给真实 `TdSpi`（不按虚拟到期时刻过滤）；无回调或 `spi()` 为空
+    /// 时返回 false。供需要停在登录链中间态（如 Confirming）的用例逐步推进。
+    bool deliver_next_callback();
 
     /// 有界条件等待：每轮先 `drain_frames()` 再判谓词；未成立时在观察者信号量上有界等待
     /// 到新帧（最多 `min(剩余预算, 5ms)`，无 `sleep_for`）。返回最终谓词结果。
@@ -945,16 +948,24 @@ inline bool TdApiAssemblyFixture::write_bank_balance_req(const platform::DzBankB
 }
 
 inline std::size_t TdApiAssemblyFixture::deliver_pending_callbacks() {
-    CThostFtdcTraderSpi* spi_ptr = spi();
-    if (spi_ptr == nullptr) {
-        return 0;
-    }
     std::size_t delivered = 0;
-    while (auto callback = backend().take_next_callback(std::numeric_limits<std::int64_t>::max())) {
-        deliver_fake_callback_to_spi(*spi_ptr, *callback);
+    while (deliver_next_callback()) {
         ++delivered;
     }
     return delivered;
+}
+
+inline bool TdApiAssemblyFixture::deliver_next_callback() {
+    CThostFtdcTraderSpi* spi_ptr = spi();
+    if (spi_ptr == nullptr) {
+        return false;
+    }
+    auto callback = backend().take_next_callback(std::numeric_limits<std::int64_t>::max());
+    if (!callback.has_value()) {
+        return false;
+    }
+    deliver_fake_callback_to_spi(*spi_ptr, *callback);
+    return true;
 }
 
 inline std::optional<nlohmann::json> TdApiAssemblyFixture::latest_td_status(

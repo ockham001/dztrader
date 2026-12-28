@@ -1317,6 +1317,14 @@ void OrderManager::notify_order_rejected(const std::string& message, bool popup)
     if (!notify_) {
         return;  // 未注入（测试 / 无 UI）：仅少一条通知，不产生日志噪音
     }
+    // 账户阶段门（#1226 / ADR 0093 Amend）：只有账户当前处于 Ready 后收到的拒单才产生通知；
+    // 登录链未 Ready 期间（中间态 / 断线 / 失败态）的拒单与撤单错误只留既有日志与委托回报，
+    // 不产生 NOTIFY_UI。判据只看当前状态，不追溯事件来源（重放迟到至 Ready 后按实时事件处理）。
+    if (!is_ready()) {
+        spdlog::debug("td order rejected notify suppressed | account={} state={} popup={}",
+                      account_id_, magic_enum::enum_name(state_machine_.state()), popup);
+        return;
+    }
     try {
         notify_(DZ_NOTIFY_WARN, message, popup);
     } catch (const std::exception& e) {

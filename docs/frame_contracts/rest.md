@@ -705,17 +705,17 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 **响应**：200 `{"ok":true,"order_id":<平台分配的委托编号>}`——`order_id` 是该笔委托的平台身份，前端据此把随后到达的 `td_order_report` 与本次提交关联。响应**只表示已写入事件通道**，不代表柜台已接受：接受/拒绝都经 WS `td_order_report` 异步到达（`status=Rejected`，原因在 `remark`）。
 
-**拒单的两条路径**（前端须区别对待，但**只能靠可观察信号**；ADR 0093）：
+**拒单的两条路径**（前端须区别对待，但**只能靠可观察信号**；ADR 0093 / Amend #1226）：
 
-- **柜台 / 交易所拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，只要 `ErrorID != 0`，如「平今仓位不足」）→ 除定位成功时沿用既有 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）外，**一律**写 `NOTIFY_UI`（`WARNING`、`popup=true`：消息中心 + 常驻 toast；既有链路，契约 notify-ui / ADR 0093，本端点不新增通知）。正文为纯 prose、以 `下单被拒：` 开头，含账户展示名（缺失回落账户 ID）、可得的合约与订单引用、`错误码 {ErrorID}：{ErrorMsg 原文}`（不做错误码分类 / 翻译）。定位不到本地委托（含 `OrderRef` 唯一匹配失败）或 `input_order` 缺失时**仍发通知**但不写委托行；`rsp_info` 缺失或 `ErrorID == 0` 静默；内部告警（如 `order_ref not found`、`no input_order`）只写日志。
+- **柜台 / 交易所拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，只要 `ErrorID != 0`，如「平今仓位不足」）→ **账户处于 `Ready` 时**写 `NOTIFY_UI`（`WARNING`、`popup=true`：消息中心 + 常驻 toast；既有链路，契约 notify-ui / ADR 0093，本端点不新增通知）；登录链未 `Ready` 期间（含断线重连重放）不产生 `NOTIFY_UI`，只留日志与委托回报处理（契约 notify-ui 账户阶段门 / ADR 0093 Amend #1226）。定位成功时沿用既有 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）。通知正文为纯 prose、以 `下单被拒：` 开头，含账户展示名（缺失回落账户 ID）、可得的合约与订单引用、`错误码 {ErrorID}：{ErrorMsg 原文}`（不做错误码分类 / 翻译）。定位不到本地委托（含 `OrderRef` 唯一匹配失败）或 `input_order` 缺失时在 `Ready` 后**仍发通知**但不写委托行；未 `Ready` 时零通知且同样不造委托行；`rsp_info` 缺失或 `ErrorID == 0` 静默；内部告警（如 `order_ref not found`、`no input_order`）只写日志。
 - **网关本地拒单**（`place_order` 出账前校验：不支持的枚举、未就绪、未知合约、风控、AUTO 顺序表非法或合约被 fail-closed 覆盖、规划失败）→ 只推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`），**不进消息中心**、不发 toast。
-- **撤单被拒**（`on_rsp_order_action` / `on_err_rtn_order_action`，`ErrorID != 0`）→ 保持既有 `popup=false`，只进消息中心、不弹 toast（见 §2.9.13）。
-- **前端无法从回报里区分这两类**：`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里）。可观察判据只有两条——**该 `order_id` 收到了 `status=Rejected` 的回报**（两类都会给），以及**消息中心是否出现对应通知**（柜台 / 交易所拒单有、本地拒单无）。因此前端文案应是「委托被拒：<`remark` 原因>」，不要试图标注「柜台拒绝 / 网关拒绝」；也不得只盯消息中心判断拒单，本地拒单不会出现在那里。
+- **撤单被拒**（`on_rsp_order_action` / `on_err_rtn_order_action`，`ErrorID != 0`）→ 账户 `Ready` 时保持既有 `popup=false`，只进消息中心、不弹 toast（见 §2.9.13）；未 `Ready` 时只留日志、不产生通知（ADR 0093 Amend #1226）。
+- **前端无法从回报里区分这两类**：`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里）。可观察判据只有两条——**该 `order_id` 收到了 `status=Rejected` 的回报**（两类都会给），以及**消息中心是否出现对应通知**（账户 `Ready` 后收到的柜台 / 交易所拒单有、本地拒单无；未 `Ready` 期间被抑制的拒单也不能据此判）。因此前端文案应是「委托被拒：<`remark` 原因>」，不要试图标注「柜台拒绝 / 网关拒绝」；也不得只盯消息中心判断拒单，本地拒单不会出现在那里。
 
 **约束**：
 
 - **不等待柜台结果、不查库、不返回新鲜委托行**（避免 REST 长挂）。委托出现在委托列表（§2.9.3）的时机 = 回报落库后，即前端下次拉基线或 WS 增量到达时。
-- **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，被拒进消息中心并弹常驻 toast；郑商所对价格按 tick 静默截取是已知限制。
+- **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，账户 `Ready` 后收到的柜台拒单进消息中心并弹常驻 toast（未 `Ready` 期间只留日志）；郑商所对价格按 tick 静默截取是已知限制。
 - **价格的服务端口径是「有限数字」，下单板（`#554`）在提交前额外要求 `price > 0` 且为十进制手输**：这是**客户端保持更严**的防呆（0/负价这类请求没有任何合法的限价单语义，柜台必然拒），不是协议差异——服务端校验不因此收紧，其它客户端按本节的「有限数字」口径仍合法。前端也不做 tick / 涨跌停校验（同上一条）。
 - **未知合约**由 td 网关在发单前本地拒单（`status=Rejected`，`remark` 含「未知合约」）——那是网关侧的业务拒单，不是平台预检失败，不进消息中心、不弹 toast（见「拒单的两条路径」）。
 - **策略标识表达归属，不表达来源**：以某个运行中策略的策略 ID 下单时，该策略进程会收到这笔它没下的 `ORDER_REPORT`（SDK 按 `strategy_id` 精确匹配投递）。BarStrategy v1 忽略全部回报；自定义策略若把 `order_report` 当「我的单确认」处理会误判——已知限制，记录于 ADR 0066。
@@ -767,7 +767,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 - **不等待柜台结果、不查库、不返回新鲜委托行**（避免 REST 长挂）；委托状态变化出现在委托列表（§2.9.3）的时机 = 回报落库后，即前端下次拉基线或 WS 增量到达时。
 - **不幂等**：重复提交产生多次柜台撤单尝试（平台不做去重；`order_id` 复用，不分配新编号）。**入口开放与撤单动作是两个判定，都是前端义务**：撤单入口只对**非终态**开放（四个终态 `AllTraded` / `Cancelled` / `Rejected` / `PartTradedCancelled` 不提供入口）；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded` 开放（`Unknown` 可打开窗口但只展示原因、不给提交按钮）；来源不参与以上任何判定（契约 webui-ws §5 第 18 条）；本端点不校验委托状态。
-- **撤单被柜台拒绝**（`on_rsp_order_action` / `on_err_rtn_order_action`，如「已成交」「不允许撤单」）→ 委托状态**不变**、不推 `ORDER_REPORT`，只记 WARN + 写 `NOTIFY_UI` 进消息中心（`popup=false`，不弹 toast；既有链路，契约 notify-ui，本端点不新增通知）。网关本地失败（无定位上下文 / 公共必填缺失）→ 只记日志，不回报、不进消息中心（契约 td-order）。
+- **撤单被柜台拒绝**（`on_rsp_order_action` / `on_err_rtn_order_action`，如「已成交」「不允许撤单」）→ 委托状态**不变**、不推 `ORDER_REPORT`，只记 WARN + 在账户 `Ready` 时写 `NOTIFY_UI` 进消息中心（`popup=false`，不弹 toast；既有链路，契约 notify-ui，本端点不新增通知）；未 `Ready` 时只记 WARN、不产生通知（ADR 0093 Amend #1226）。网关本地失败（无定位上下文 / 公共必填缺失）→ 只记日志，不回报、不进消息中心（契约 td-order）。
 - 与 §2.9.8 降级无关（不读交易库）。
 - 本端点是**唯一**的 WebUI 手工撤单入口；dzweb 是 `TD_ORDER_CANCEL_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
 
@@ -1910,8 +1910,8 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
   - 账户表单字段按网关的 `interface_type`（从 `instance_id` 派生，契约 td-config §1）选择；不展示明文密码（回报中恒为 `"****"`）。
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
-  - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（柜台拒单进消息中心 + 常驻 toast，正文带 CTP 错误码与原文；契约 notify-ui）。
-  - **手工撤单**（§2.9.13）：仅 admin 可见入口；撤单入口只对**非终态**开放（四个终态不提供入口；`Unknown` 可打开窗口但只展示原因、不给提交按钮；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded`）；来源不参与判定——外部单同等可撤（契约 webui-ws §5 第 18 条）；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与没有任何撤单定位上下文的委托不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心（`popup=false`，不弹 toast）、委托状态不变。
+  - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（账户 `Ready` 后收到的柜台拒单进消息中心 + 常驻 toast，正文带 CTP 错误码与原文；登录重放等未 `Ready` 期间的拒单不产生通知；契约 notify-ui）。
+  - **手工撤单**（§2.9.13）：仅 admin 可见入口；撤单入口只对**非终态**开放（四个终态不提供入口；`Unknown` 可打开窗口但只展示原因、不给提交按钮；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded`）；来源不参与判定——外部单同等可撤（契约 webui-ws §5 第 18 条）；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与没有任何撤单定位上下文的委托不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝时账户 `Ready` 后只进消息中心（`popup=false`，不弹 toast），未 `Ready` 期间只记日志不发通知（契约 notify-ui 账户阶段门）、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
 - **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除确认框只展示中性通用提示（**不得**声称「删除后不可撤销」——对 `instruments` 两种来源都不严格成立：td 行会被写回、导入的退市行要重新导入才恢复），不得按表名硬编码逐表语义文案。

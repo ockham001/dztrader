@@ -32,6 +32,7 @@
 - 发送侧 fire-and-forget：写入失败仅记日志，无重试、无反馈
 - **同一事件只有一个级别**：禁止同一事件既发 `warning` 又发 `error`。持续故障靠 `count` 折叠表达，不靠降级级别（ADR 0060 决策 2）
 - 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：明细见下面「toast 白名单」表；其余通知 `popup=false`、只进消息中心
+- **拒单通知的账户阶段门（#1226 / ADR 0093 Amend）**：只有账户当前处于 `Ready` 后收到的 CTP 拒单回调才产生通知；登录链未 `Ready` 期间（`Confirming` / `LoadingInstruments` / `QueryingSettlement` 等中间态、断线后的 `Disconnected` / `Idle` / `Connecting`、登录失败态等）的四类拒单回调（`OnRspOrderInsert` / `OnErrRtnOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderAction`，`ErrorID != 0`）**不产生 `NOTIFY_UI`**，只留既有 ERROR/WARN 日志与委托回报处理。判据只看账户当前状态是否为 `Ready`，不追溯事件来源（重放迟到至 `Ready` 后到达则按实时事件处理）
 
 **dzweb 处理**：
 - 收到后 WS 广播（消息名 `notify_ui`，见契约 webui-ws）
@@ -82,21 +83,21 @@ git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 
 ### 表 B：下单拒单与撤单被拒站点（ADR 0093）
 
-ADR 0093 起，**所有 CTP 下单拒单一律 `popup=true`**（消息中心必达 + 常驻 toast），不按错误码或原因文本区分；撤单被拒维持 `popup=false`（只进消息中心）。站点按函数与分支登记（下单拒单通知站点均以字面 `/*popup=*/true` 标记，进入上面的 grep 结果）：
+ADR 0093 起，**账户 `Ready` 后收到的所有 CTP 下单拒单一律 `popup=true`**（消息中心必达 + 常驻 toast），不按错误码或原因文本区分；撤单被拒维持 `popup=false`（只进消息中心）。**账户阶段门（#1226）**：只有账户处于 `Ready` 后收到的拒单才产生通知；登录链未 `Ready` 期间的拒单 / 撤单错误（四类回调且 `ErrorID != 0`）不产生 `NOTIFY_UI`，只留日志与委托回报（能定位本地委托的下单拒单照旧写 `Rejected` 委托行、释放预冻结、按既有路径推帧落库；查不到本地委托或缺失 `input_order` 仍只记既有 WARN / ERROR、不造委托行）。站点按函数与分支登记（下单拒单通知站点均以字面 `/*popup=*/true` 标记，进入上面的 grep 结果）：
 
 | 站点（函数 / 分支） | 路径与语义 | `popup` | 进入字面 grep |
 |---|---|---|---|
-| B1 `OrderManager::on_rsp_order_insert` · `input_order` 缺失（`apps/ctp/td/td_order_manager.cpp`） | `OnRspOrderInsert` 同步拒单：`rsp_info` 存在且 `ErrorID != 0` 时仍发通知（不填合约/订单引用）、不写委托回报；`rsp_info` 缺失或 `ErrorID == 0` 不发通知 | `true` | 进入（1 处） |
-| B2 `OrderManager::on_rsp_order_insert` · 定位失败（无匹配 / 多义） | 查不到本地委托时发通知（带可得合约/订单引用）、不写委托回报、不释放预冻结；`rsp_info` 缺失或 `ErrorID == 0` 不发通知 | `true` | 进入（1 处） |
-| B3 `OrderManager::on_rsp_order_insert` · 定位成功 | 当前会话坐标或跨会话唯一匹配回落命中：照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)` | `true` | 进入（1 处） |
-| B4 `OrderManager::on_err_rtn_order_insert` · `input_order` 缺失（同上） | `OnErrRtnOrderInsert` 交易所异步拒单（`ErrorID != 0`）：仍发通知（不填合约/订单引用）、不写委托回报 | `true` | 进入（1 处） |
-| B5 `OrderManager::on_err_rtn_order_insert` · 定位失败（无匹配 / 多义） | 查不到本地委托（含唯一匹配失败）时发通知、不写委托回报、不释放预冻结 | `true` | 进入（1 处） |
-| B6 `OrderManager::on_err_rtn_order_insert` · 定位成功 | 当前会话坐标或跨会话唯一匹配回落命中：照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)` | `true` | 进入（1 处） |
-| B7 `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | `OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）：`notify_order_rejected(..., /*popup=*/false)`，只进消息中心 | `false` | 显式豁免，不参与 |
+| B1 `OrderManager::on_rsp_order_insert` · `input_order` 缺失（`apps/ctp/td/td_order_manager.cpp`） | 仅账户 `Ready` 时：`OnRspOrderInsert` 同步拒单在 `rsp_info` 存在且 `ErrorID != 0` 时仍发通知（不填合约/订单引用）、不写委托回报；`rsp_info` 缺失或 `ErrorID == 0` 不发通知；未 `Ready` 时整个分支不发通知（日志照旧） | `true` | 进入（1 处） |
+| B2 `OrderManager::on_rsp_order_insert` · 定位失败（无匹配 / 多义） | 仅账户 `Ready` 时：查不到本地委托发通知（带可得合约/订单引用）、不写委托回报、不释放预冻结；`rsp_info` 缺失或 `ErrorID == 0` 不发通知；未 `Ready` 时只留日志、不通知 | `true` | 进入（1 处） |
+| B3 `OrderManager::on_rsp_order_insert` · 定位成功 | 仅账户 `Ready` 时：当前会话坐标或跨会话唯一匹配回落命中，照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)`；未 `Ready` 时照旧写委托回报、释放预冻结、推帧落库，但不发通知 | `true` | 进入（1 处） |
+| B4 `OrderManager::on_err_rtn_order_insert` · `input_order` 缺失（同上） | 仅账户 `Ready` 时：`OnErrRtnOrderInsert` 交易所异步拒单（`ErrorID != 0`）仍发通知（不填合约/订单引用）、不写委托回报；未 `Ready` 时只留日志、不通知 | `true` | 进入（1 处） |
+| B5 `OrderManager::on_err_rtn_order_insert` · 定位失败（无匹配 / 多义） | 仅账户 `Ready` 时：查不到本地委托（含唯一匹配失败）发通知、不写委托回报、不释放预冻结；未 `Ready` 时只留日志、不通知 | `true` | 进入（1 处） |
+| B6 `OrderManager::on_err_rtn_order_insert` · 定位成功 | 仅账户 `Ready` 时：当前会话坐标或跨会话唯一匹配回落命中，照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)`；未 `Ready` 时照旧写委托回报、释放预冻结、推帧落库，但不发通知 | `true` | 进入（1 处） |
+| B7 `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | 仅账户 `Ready` 时：`OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）调 `notify_order_rejected(..., /*popup=*/false)`，只进消息中心；未 `Ready` 时只留日志、不通知 | `false` | 显式豁免，不参与 |
 
 **计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **22** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）；撤单被拒站点是 `/*popup=*/false` 显式豁免，不参与正向计数。
 
-边界（ADR 0093 决策 4）：平台本地拒单（校验 / 风控 / 无会话 / 发送失败等）不新增 `NOTIFY_UI`；内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。
+边界（ADR 0093 决策 4）：平台本地拒单（校验 / 风控 / 无会话 / 发送失败等）不新增 `NOTIFY_UI`；内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。以上拒单通知均受账户阶段门约束：只有账户当前处于 `Ready` 后收到的拒单回调才产生通知；未 `Ready` 期间只留日志与委托回报（#1226）。
 
 **前端义务**：
 - **消息中心是必达面**：所有 `NOTIFY_UI` 一律进入消息中心（及未读计数），与 `popup` 取值无关

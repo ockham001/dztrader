@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -67,9 +68,14 @@ private:
 
 class ScopedDefaultLoggerSink {
 public:
-    ScopedDefaultLoggerSink()
+    explicit ScopedDefaultLoggerSink(bool enable_debug = false)
         : sink_(std::make_shared<MemoryLogSink>()) {
         if (auto logger = spdlog::default_logger()) {
+            previous_level_ = logger->level();
+            if (enable_debug) {
+                logger->set_level(spdlog::level::debug);
+                level_changed_ = true;
+            }
             logger->sinks().push_back(sink_);
         }
     }
@@ -77,6 +83,9 @@ public:
         if (auto logger = spdlog::default_logger()) {
             auto& sinks = logger->sinks();
             sinks.erase(std::remove(sinks.begin(), sinks.end(), sink_), sinks.end());
+            if (level_changed_) {
+                logger->set_level(previous_level_);
+            }
         }
     }
     ScopedDefaultLoggerSink(const ScopedDefaultLoggerSink&) = delete;
@@ -85,6 +94,8 @@ public:
 
 private:
     std::shared_ptr<MemoryLogSink> sink_;
+    spdlog::level::level_enum previous_level_ = spdlog::level::info;
+    bool level_changed_ = false;
 };
 
 class TdApiAssemblyTest : public TdApiAssemblyFixture {
@@ -665,6 +676,81 @@ TEST_F(TdApiAssemblyTest, OrderRejectNotifyCarriesAccountIdPopupAndRawErrorThrou
 
     const auto notifies = notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 1);
+    const auto& n = notifies.back();
+    EXPECT_EQ(n.value("level", std::string()), "warning");
+    EXPECT_TRUE(n.value("popup", false));
+    EXPECT_EQ(n.value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(n.value("message", std::string()),
+              "下单被拒：账户 acc1 错误码 50：close today position insufficient");
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, NonReadyOrderRejectSuppressesNotifyUntilReadyThroughTdApi) {
+    // #1226 账户阶段门：真实 TdSpi → 事件队列 → TdApi 路径下，登录链未 Ready（Confirming）
+    // 收到 OnErrRtnOrderInsert 不产生 NOTIFY_UI 帧（只留既有 ERROR 日志与 DEBUG 抑制留痕）；
+    // 进入 Ready 后再注入同一拒单，产生一条带 account_id、popup=true 与原始错误文本的通知帧。
+    ScopedDefaultLoggerSink log_sink(/*enable_debug=*/true);
+    ASSERT_TRUE(write_connect_frame());
+    ASSERT_TRUE(wait_until([this] { return spi() != nullptr && latest_td_state() == "Connecting"; },
+                           std::chrono::seconds(20)));
+    ASSERT_NE(spi(), nullptr);
+    spi()->OnFrontConnected();
+    // 逐条交付认证 / 登录响应，停在 Confirming（结算确认响应尚未交付）。
+    for (int step = 0; step < 8 && latest_td_state() != "Confirming"; ++step) {
+        ASSERT_TRUE(wait_until([this] { return backend().pending_callback_count() > 0; }))
+            << "login chain response callback must be pending, state=" << latest_td_state();
+        const std::string before = latest_td_state();
+        ASSERT_TRUE(deliver_next_callback()) << "login chain response callback must be deliverable";
+        ASSERT_TRUE(wait_until([this, before] { return latest_td_state() != before; }))
+            << "callback must advance the state past " << before;
+    }
+    ASSERT_EQ(latest_td_state(), "Confirming")
+        << "login chain must stop at Confirming before delivering settlement confirm response";
+
+    drain_frames();
+    const std::size_t notify_before = notify_ui_frames().size();
+    CThostFtdcRspInfoField rsp = make_rsp_info(50, "close today position insufficient");
+
+    // 登录链尚未 Ready（Confirming）：异步下单错误回报不得产生 NOTIFY_UI 帧。
+    ASSERT_TRUE(spi() != nullptr);
+    spi()->OnErrRtnOrderInsert(nullptr, &rsp);
+    ASSERT_TRUE(wait_until([this, &log_sink] {
+        return log_sink.text().find(
+                   "td order rejected notify suppressed | account=acc1 state=Confirming "
+                   "popup=true") != std::string::npos;
+    })) << log_sink.text();
+    drain_frames();
+    EXPECT_EQ(notify_ui_frames().size(), notify_before)
+        << "non-Ready reject must not produce NOTIFY_UI through TdApi";
+    EXPECT_EQ(latest_td_state(), "Confirming");
+    const std::string non_ready_logs = log_sink.text();
+    EXPECT_NE(non_ready_logs.find("td err rtn order insert | account=acc1 error_id=50 "
+                                  "error_msg=\"close today position insufficient\""),
+              std::string::npos)
+        << "existing TdSpi ERROR log must stay";
+    EXPECT_NE(non_ready_logs.find("td err rtn order insert, no input_order | account=acc1 "
+                                  "error_id=50 error=\"close today position insufficient\""),
+              std::string::npos)
+        << "existing OrderManager ERROR log must stay";
+    EXPECT_NE(non_ready_logs.find(
+                  "td order rejected notify suppressed | account=acc1 state=Confirming popup=true"),
+              std::string::npos)
+        << "suppression must leave a DEBUG trace with account, state and popup";
+
+    // 交付结算确认响应并收完登录链，进入 Ready 后再注入同一拒单 → 产生一条通知帧。
+    ASSERT_TRUE(wait_until([this] { return backend().pending_callback_count() > 0; }))
+        << "settlement confirm response must be pending";
+    ASSERT_TRUE(deliver_next_callback()) << "settlement confirm response must be deliverable";
+    ASSERT_TRUE(pump_callbacks_until_ready()) << latest_td_state();
+    drain_frames();
+    const std::size_t notify_ready_before = notify_ui_frames().size();
+    ASSERT_TRUE(spi() != nullptr);
+    spi()->OnErrRtnOrderInsert(nullptr, &rsp);
+    ASSERT_TRUE(wait_until([this, notify_ready_before] {
+        return notify_ui_frames().size() == notify_ready_before + 1;
+    })) << "real OnErrRtnOrderInsert must produce a NOTIFY_UI frame once Ready";
+    const auto notifies = notify_ui_frames();
+    ASSERT_EQ(notifies.size(), notify_ready_before + 1);
     const auto& n = notifies.back();
     EXPECT_EQ(n.value("level", std::string()), "warning");
     EXPECT_TRUE(n.value("popup", false));

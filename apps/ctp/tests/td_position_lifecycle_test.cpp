@@ -3892,6 +3892,9 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 //   4. on_err_rtn_order_action    撤单被拒（错误回报）
 //
 // 驱动方式:
+// - #1226 账户阶段门：只有账户 Ready 后收到的拒单才产生通知；本节每条用例先
+//   `enter_ready_for_test()`，验证的是 Ready 后的通知行为（非 Ready 抑制由
+//   TdOrderReportTest / TdApiAssemblyTest 覆盖）。
 // - 下单被拒两路先按当前会话 OrderRef 查本地单，查不到再按跨会话唯一匹配回落；
 //   定位失败只发通知、不写委托回报、不释放预冻结（本夹具用 seed 注入映射）。
 // - 撤单被拒两路不查表，只看 rsp_info->ErrorID != 0。
@@ -3924,6 +3927,7 @@ static CThostFtdcRspInfoField rsp_error(int error_id, const char* message) {
 TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesWithDisplayNameAndPopup) {
     // 路径 1: OnRspOrderInsert（柜台同步拒绝，如「平今仓位不足」）。
     constexpr const char* kOrderRef = "000000000042";
+    session_->enter_ready_for_test();
     // 展示名带首尾空白：正文必须用 trim 后的名字（ADR 0056 决策 3/4）。
     session_->set_account_display_name("  主力账户\t");
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/42);
@@ -3957,6 +3961,7 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesWithDisplayNameAndPop
 TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesWithFallbackNameAndPopup) {
     // 路径 2: OnErrRtnOrderInsert（交易所拒单，设计 §11.1）。
     constexpr const char* kOrderRef = "000000000043";
+    session_->enter_ready_for_test();
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/43);
 
     OnErrRtnOrderInsertField f{};
@@ -3981,6 +3986,7 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesWithFallbackNam
 
 TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesWithoutPopup) {
     // 路径 3: OnRspOrderAction（撤单同步拒绝）。撤单被拒不改订单状态，但必须让用户看到。
+    session_->enter_ready_for_test();
     OnRspOrderActionField f{};
     CThostFtdcInputOrderActionField action{};
     std::strcpy(action.OrderRef, "000000000044");
@@ -4002,6 +4008,7 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesWithoutPopup) {
 
 TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesWithoutPopup) {
     // 路径 4: OnErrRtnOrderAction（撤单错误回报）。
+    session_->enter_ready_for_test();
     OnErrRtnOrderActionField f{};
     CThostFtdcOrderActionField action{};
     std::strcpy(action.OrderRef, "000000000045");
@@ -4021,6 +4028,7 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesWithoutPopup) {
 
 TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionStillNotifiesWithoutOrderRow) {
     // ADR 0093 决策 3：查不到本地单的拒单也必须通知（不再只剩日志），但不写委托回报行。
+    session_->enter_ready_for_test();
     OnRspOrderInsertField f{};
     f.input_order = rejected_input_order("cu2412", "000000009999");
     f.rsp_info = rsp_error(30, "unknown order ref");
@@ -4041,6 +4049,7 @@ TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionStillNotifiesWithoutOrde
 TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectAlsoPopsUp) {
     // ADR 0093 决策 1：不再按错误码分类，普通错误码（16）同样常驻 toast。
     constexpr const char* kOrderRef = "000000000048";
+    session_->enter_ready_for_test();
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/48);
 
     OnRspOrderInsertField f{};
@@ -4062,6 +4071,7 @@ TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectAlsoPopsUp) {
 
 TEST_F(TdPositionLifecycleTest, OrderInsertRejectWithoutInputOrderStillNotifies) {
     // ADR 0093 决策 3：rsp_info 非零但 input_order 缺失 → 仍通知，不填合约/订单引用占位。
+    session_->enter_ready_for_test();
     OnRspOrderInsertField f{};
     f.rsp_info = rsp_error(50, "missing input order");
     f.account_id = "acc1";
@@ -4077,6 +4087,7 @@ TEST_F(TdPositionLifecycleTest, OrderInsertRejectWithoutInputOrderStillNotifies)
 }
 
 TEST_F(TdPositionLifecycleTest, ErrRtnOrderInsertRejectWithoutInputOrderStillNotifies) {
+    session_->enter_ready_for_test();
     OnErrRtnOrderInsertField f{};
     f.rsp_info = rsp_error(51, "missing input order");
     f.account_id = "acc1";
@@ -4093,8 +4104,10 @@ TEST_F(TdPositionLifecycleTest, ErrRtnOrderInsertRejectWithoutInputOrderStillNot
 
 TEST_F(TdPositionLifecycleTest, OrderInsertWithoutRspInfoOrZeroErrorDoesNotNotify) {
     // rsp_info 缺失或 ErrorID == 0：不产生通知（通知不变量只在 rsp_info 存在且非零时成立）；
-    // 缺 rsp_info 的既有失败口径（按 -1 写 REJECTED 委托）不变。
+    // 缺 rsp_info 的既有失败口径（按 -1 写 REJECTED 委托）不变。先进入 Ready，确保静默
+    // 来自 ErrorID 判据而不是账户阶段门。
     constexpr const char* kOrderRef = "000000000049";
+    session_->enter_ready_for_test();
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/49);
 
     OnRspOrderInsertField zero{};
