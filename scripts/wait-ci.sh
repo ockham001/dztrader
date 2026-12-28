@@ -74,7 +74,8 @@
 #                                             # 但已有 failed job 的 run；--pr/--sha/--branch
 #                                             # 都走这条，#939）→ 等 run 结束 → 只重跑失败
 #                                             # job → 再等到结论；重跑绿时打印 flaky 登记
-#                                             # 提示。无法解析（无失败 run / 无 failed job）
+#                                             # 提示，并提示新 attempt 的 ci-log 缓存按
+#                                             # attempt 分键（#1259）。无法解析（无失败 run / 无 failed job）
 #                                             # 时 exit 2，并给出可执行下一步（--run <id>
 #                                             # / --sha <head>）。--run <id> 直传时跳过解析。
 #   ./scripts/wait-ci.sh --status --pr <n>    # **单次快照**，立即返回：
@@ -1304,6 +1305,7 @@ EOF
     _wrun --rerun-failed --pr 937
     _want_rc 0
     _want_out "waiting for run 800 to finish before rerunning failed jobs..."
+    _want_out "ci-log.sh caches artifacts per attempt"
     _want_call "run rerun 800 --failed"
     _want_no_call "run rerun 900"
     _want_no_call "run view 900"
@@ -3152,6 +3154,7 @@ rerun_failed() {
         echo "hint: rerun green on the same commit -> the first attempt's failure was likely flaky;"
         echo "      record the test + both attempt links in docs/agents/flaky-tests.md"
     fi
+    echo "hint: new attempt of run $rid; ci-log.sh caches artifacts per attempt (--refresh forces a refetch)"
     return "$rerun_rc"
 }
 

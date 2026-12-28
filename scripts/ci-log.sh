@@ -13,6 +13,10 @@
 #   ./scripts/ci-log.sh <run-id> --force          # run 未完成时也尝试（默认直接报错退出）
 #   ./scripts/ci-log.sh --selftest                # 夹具自测（不联网、不需要 gh）
 #
+# artifact 缓存按 run id + attempt 分键（#1259）：.cache/ci/run-<id>-attempt-<n>-artifact/<name>。
+# GitHub rerun 后 run id 不变、attempt 递增；默认读取当前 attempt 的 artifact，不再复用旧
+# attempt 的证据（#1236 实测：rerun 后默认调用仍命中 attempt 1 缓存），`--refresh` 仍强制重拉。
+#
 # artifact 扫描降噪（#939，run 49829904236 实测）：扫描前跳过 0 字节文件与 *.stamp（ctest
 # 的 LastTestRun 标记；该 run 的 artifact 有 1,395 / 1,610 个，逐个扫会各打一行 "no known
 # error pattern" 标题，单次输出 3,312 行 / 380 KB），只对日志类文件（LastTest.log / *.log /
@@ -60,7 +64,8 @@
 #   CI_LOG_OUT                缓存目录（默认 <repo>/.cache/ci；selftest/隔离验证可覆盖）
 #   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
 #
-# 日志/artifact 落 .cache/ci/（已 gitignore）。`--json` 需要 python3。
+# 日志/artifact 落 .cache/ci/（已 gitignore）；artifact 按 run id + attempt 分键
+# （run-<id>-attempt-<n>-artifact/，rerun 后默认取当前 attempt，#1259）。`--json` 需要 python3。
 # 退出码: 0=run/job 全绿（无失败 job，无需分析）
 #         1=失败 run/job 且已定位失败证据（artifact 或 job 日志）
 #         2=参数/环境/API 错误（含 run 未完成且无证据）
@@ -94,6 +99,7 @@ META_JOB_NAME="${CI_LOG_META_JOB:-CI gate (required)}"
 RUN_STATUS=""
 RUN_ID=""
 RUN_CONCLUSION=""
+RUN_ATTEMPT=1
 ARTIFACT_COUNT=0
 ARTIFACT_BYTES=0
 ARTIFACT_MATCHES=0
@@ -383,6 +389,8 @@ CASES
 #   artifact 降噪（#939：.stamp 跳过、无模式尾部排在 failed-tests 之后）；
 #   #1086 形态（LastTest.log 只有通过日志 + CTestCostData.txt 累积 + LastTestsFailed.log
 #   一行 `<num>:<TestName>` → failed tests 置顶、无 CTestCostData 尾部、exit 1）。
+#   #1259 形态（缓存来自 attempt 1、run 当前 attempt 2 → 不复用旧 attempt 缓存，重拉当前
+#   attempt；同 attempt 复用与 --refresh 强制重拉保持成立）。
 # 判据是**退出码 + stdout 关键行 + 是否调用日志端点**（快路径不得拉大日志）。不联网。
 FAKE_GH_BODY='
 {
@@ -480,8 +488,14 @@ selftest_evidence() {
         mkdir -p "$tmp/artifacts" "$tmp/joblogs" "$tmp/jobmeta"
         rm -f "$tmp/calls" "$tmp/out" "$tmp/err"
     }
-    _f_run_state() { # <status> <conclusion>
-        printf '%s\t%s\n' "$1" "$2" >"$FAKE_GH_RUN_TSV"
+    _f_run_state() { # <status> <conclusion> [attempt]
+        # 假 gh 不执行 jq：这里写的是 `run view ... --json ... --jq ...` 之后的 TSV。
+        # attempt 省略时保持旧夹具的 2 列形态，生产脚本按空值回落到 attempt 1。
+        if [ -n "${3:-}" ]; then
+            printf '%s\t%s\t%s\n' "$1" "$2" "$3" >"$FAKE_GH_RUN_TSV"
+        else
+            printf '%s\t%s\n' "$1" "$2" >"$FAKE_GH_RUN_TSV"
+        fi
     }
     _f_job() { # <id> <name> <state> <failed_step>
         printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "https://example.invalid/job/$1" >>"$FAKE_GH_JOBS_TSV"
@@ -584,6 +598,16 @@ EOF
         while [ "$(wc -c <"$1")" -lt 4096 ]; do
             printf 'filler line for artifact size\n' >>"$1"
         done
+    }
+    _write_stale_attempt_log() { # <file> <stale-test-name>
+        cat >"$1" <<EOF
+Start testing: Dec 28 17:05 Coordinated Universal Time
+----------------------------------------------------------
+255/256 Test #255: $2 ....***Failed    1.00 sec
+The following tests FAILED:
+	255 - $2 (Failed) fast
+Errors while running CTest
+EOF
     }
     _write_windows_joblog() { # <file>
         cat >"$1" <<'EOF'
@@ -982,6 +1006,59 @@ PY
     fi
     _end
 
+    # ---- 夹具 13：rerun 后 attempt 2 不复用 attempt 1 的 artifact 缓存（#1259）--------
+    # GitHub rerun 后 run id 不变、attempt 递增；旧版缓存键只有 run id
+    # （run-<id>-artifact/<name>），会把 attempt 1 的失败证据当成当前失败输出。
+    # 夹具同时预置旧版 legacy 缓存与 attempt-1 分键缓存（内容带 attempt 1 标记用例），
+    # 当前 attempt=2 时必须重拉 attempt 2 的 artifact；同 attempt 的第二次调用仍复用缓存。
+    _begin "attempt change: rerun attempt 2 refetches artifact instead of reusing attempt 1 cache (#1259)"
+    _f_run_state completed failure 2
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    mkdir -p "$tmp/ciout/run-47146065653-artifact/last-test-log-linux"
+    _write_stale_attempt_log "$tmp/ciout/run-47146065653-artifact/last-test-log-linux/LastTest.log" \
+        "AttemptOneStaleTest.CacheFromOldAttempt"
+    mkdir -p "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux"
+    _write_stale_attempt_log \
+        "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux/LastTest.log" \
+        "AttemptOneStaleTest.CacheFromOldAttemptKeyed"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_out "artifact: last-test-log-linux"
+    _want_no_out "AttemptOneStaleTest"
+    _want_no_out "reuse artifact"
+    _want_call "run view 47146065653 --json status,conclusion,attempt"
+    _want_call "run download 47146065653 --name last-test-log-linux"
+    # 同一 attempt 的第二次调用：命中 attempt 2 缓存并复用，不重复下载。
+    : >"$tmp/calls"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "reuse artifact: last-test-log-linux"
+    _want_out "run-47146065653-attempt-2-artifact/last-test-log-linux"
+    _want_no_call "run download"
+    _end
+
+    # ---- 夹具 13b：--refresh 仍强制重拉（即使当前 attempt 已有缓存）-------------------
+    _begin "--refresh still refetches the current attempt artifact (#1259)"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    mkdir -p "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux"
+    _write_stale_attempt_log \
+        "$tmp/ciout/run-47146065653-attempt-1-artifact/last-test-log-linux/LastTest.log" \
+        "AttemptOneStaleTest.RefreshIgnoresCache"
+    _f_run 47146065653 --refresh
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_out "AttemptOneStaleTest"
+    _want_out "artifact: last-test-log-linux"
+    _want_no_out "reuse artifact"
+    _want_call "run download 47146065653 --name last-test-log-linux"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d evidence case(s) failed\n' "$fails" >&2
         return 1
@@ -1206,6 +1283,7 @@ is_artifact_log_file() { # <file>
 # ---- artifact 快路径 --------------------------------------------------------
 
 # 列出并扫描 artifact。有失败证据返回 0；否则返回 1 并把原因写进 ARTIFACT_REASON。
+# 缓存目录按 RUN_ID + RUN_ATTEMPT 分键（#1259），旧 attempt 的缓存不会命中当前调用。
 # #597 起 artifact 名带分片后缀，且 Linux 侧命名是 `linux-last-test-log-<shard>` /
 # `linux-smoke-last-test-log` —— 旧的 `^前缀` 匹配只能取到 Windows 分片，这里改成
 # `(^|-)前缀(-|$)`，把两种前缀都收进来（否则又退化成拉 14 MB 日志）。
@@ -1232,7 +1310,7 @@ analyze_artifacts() {
         case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
         ARTIFACT_COUNT=$((ARTIFACT_COUNT + 1))
         ARTIFACT_BYTES=$((ARTIFACT_BYTES + bytes))
-        dir="$OUTDIR/run-${RUN_ID}-artifact/$name"
+        dir="$OUTDIR/run-${RUN_ID}-attempt-${RUN_ATTEMPT}-artifact/$name"
         if [ "$REFRESH" -eq 0 ] && [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
             say "reuse artifact: $name ($bytes bytes) -> $dir"
         else
@@ -1653,14 +1731,18 @@ case "$RUN_ID" in
         ;;
 esac
 
-STATUS_LINE="$("$GH_BIN" run view "$RUN_ID" --json status,conclusion \
-    --jq '[.status, (.conclusion // "")] | @tsv' 2>/dev/null)" || STATUS_LINE=""
+STATUS_LINE="$("$GH_BIN" run view "$RUN_ID" --json status,conclusion,attempt \
+    --jq '[.status, (.conclusion // ""), (.attempt // 1)] | @tsv' 2>/dev/null)" || STATUS_LINE=""
 if [ -z "$STATUS_LINE" ]; then
     echo "error: cannot read run $RUN_ID (invalid id or API error)" >&2
     exit 2
 fi
-IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION <<<"$STATUS_LINE"
+IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION RUN_ATTEMPT <<<"$STATUS_LINE"
 RUN_CONCLUSION="${RUN_CONCLUSION:-}"
+case "$RUN_ATTEMPT" in
+    ''|*[!0-9]*|0) RUN_ATTEMPT=1 ;;
+esac
+say "run $RUN_ID attempt $RUN_ATTEMPT"
 if [ "$RUN_STATUS" != "completed" ]; then
     note "ci-log: run $RUN_ID is still $RUN_STATUS; failed-job logs may be incomplete"
 fi
