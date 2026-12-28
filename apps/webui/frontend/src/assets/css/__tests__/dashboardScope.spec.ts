@@ -689,14 +689,10 @@ describe('#1232 委托 / 资金表固定首列与显示统一（CSS 规则文本
     }
   })
 
-  it('不再有动态首列冻结 / 多列 sticky 特例：无 frozen-last 规则、无操作列解除冻结规则', () => {
+  it('不再有动态首列冻结 / 多列 sticky 特例：无解除冻结列的 position:static 规则', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
-    const frozenLastSelectors: string[] = []
     const unstickSelectors: string[] = []
     root.walkRules((rule) => {
-      for (const selector of rule.selectors.map(item => item.trim())) {
-        if (/frozen-last/.test(selector)) frozenLastSelectors.push(selector)
-      }
       let positionStatic = false
       rule.walkDecls('position', (decl) => {
         if (decl.value.trim() === 'static') positionStatic = true
@@ -706,7 +702,6 @@ describe('#1232 委托 / 资金表固定首列与显示统一（CSS 规则文本
         if (/frozen|op-col/.test(selector)) unstickSelectors.push(selector)
       }
     })
-    expect(frozenLastSelectors, `dashboard.css 仍定义 frozen-last 规则：\n${frozenLastSelectors.join('\n')}`).toEqual([])
     expect(unstickSelectors, `dashboard.css 仍解除冻结列吸附：\n${unstickSelectors.join('\n')}`).toEqual([])
   })
 

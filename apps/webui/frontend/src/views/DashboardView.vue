@@ -651,11 +651,11 @@ const {
 
 /**
  * 资金单元格 `title`：固定核心首列「账户」恒为 `account_id`（ADR 0056 / #470 AC3：id 留在
- * title，不换成展示名；空则保留原值）；其它列仅在文本被截断时给全文（未截断不给 title，
- * 避免压掉行级 title / 无谓悬停）。
+ * title，不换成展示名；空不给 title，避免空串 title 属性）；其它列仅在文本被截断时给全文
+ * （未截断不给 title，避免压掉行级 title / 无谓悬停）。
  */
 function fundCellTitle(row: FundPanelRow, column: DashboardColumn): string | undefined {
-  if (column.key === 'fundAccount') return row.account_id
+  if (column.key === 'fundAccount') return row.account_id || undefined
   const text = fundCellText(row, column)
   return columnTextTruncated(text, fundColumnWidthOf(column)) ? cellTitleText(text) : undefined
 }
@@ -987,8 +987,8 @@ function orderCellText(ord: OrderPanelRow, column: DashboardColumn): ColumnCellT
  *
  * 「合约」列单元格实际是 `order-status-icon`（CSS 固定 12px 盒）+ 空格 + 合约文本；测量时
  * 用「字形 + 两个空格」保守覆盖图标盒 + 15px 字体的空格（`✓`/`✗`/`◷` 均为非 ASCII → 估算
- * 13px + 2×8px，浏览器 canvas 也 ≥ 实测图标 + 空格宽），避免把列移出冻结首列 / 窄覆盖后
- * 实际已省略却判成未截断而漏给 `title`（#1175 审查 finding）。
+ * 13px + 2×8px，浏览器 canvas 也 ≥ 实测图标 + 空格宽），避免窄覆盖后
+ * 实际已省略却判成未截断而漏给 `title`（#1175 审查 finding；#1232 起核心首列不可移出）。
  */
 function orderCellMeasureText(ord: OrderPanelRow, column: DashboardColumn): ColumnCellText {
   if (column.key === 'orderContract') return `${orderStatusIconGlyph(ord.icon)}  ${ord.contract}`
