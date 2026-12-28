@@ -16,6 +16,7 @@ import {
 } from '@/composables/sysmonSparkline'
 import { makeSysmonSnapshot } from '@/test-utils/sysmonSnapshot'
 import type { SysmonHistoryAvailable, SysmonHistoryResponse } from '@/types/api'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 vi.mock('@/api/sysmon', () => ({
   sysmonApi: { getSnapshot: vi.fn(), getConfig: vi.fn(), getHistory: vi.fn() },
@@ -603,5 +604,50 @@ describe('useSysmonTrendStore：单指标补拉降级保留上一轮序列（#14
       { ts: FIXTURE_SEC, value: 0.42 },
     ])
     expect(trend.windowOf('cpu.usage_ratio').stale).toBe(false)
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('useSysmonTrendStore #1235 重连数据面恢复', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.spyOn(Date, 'now').mockReturnValue(NOW_SEC * 1000)
+  })
+
+  it('仅实例化未 init → 重连不查询', async () => {
+    useSysmonTrendStore()
+
+    await runDataRecovery()
+
+    expect(sysmonApi.getHistory).not.toHaveBeenCalled()
+  })
+
+  it('init 后重连再次发起三指标 getHistory 并更新序列', async () => {
+    mockFullWindow()
+    const trend = useSysmonTrendStore()
+    await trend.init()
+    expect(trend.initialized).toBe(true)
+    expect(sysmonApi.getHistory).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(sysmonApi.getHistory).mock.calls.map(call => call[0]?.metric))
+      .toEqual([...SYSMON_TREND_METRIC_KEYS])
+
+    // 重连后历史返回更晚桶的新值
+    vi.mocked(sysmonApi.getHistory).mockImplementation((params = {}) => {
+      const from = params.from ?? NOW_SEC - SPARKLINE_WINDOW_SEC
+      const to = params.to ?? NOW_SEC
+      return Promise.resolve(makeWindowed(params.metric ?? 'cpu.usage_ratio', { from, to }, [
+        { ts: from + 180, avg: 0.9 },
+      ]))
+    })
+
+    await runDataRecovery()
+
+    expect(sysmonApi.getHistory).toHaveBeenCalledTimes(6)
+    expect(vi.mocked(sysmonApi.getHistory).mock.calls.slice(3).map(call => call[0]?.metric))
+      .toEqual([...SYSMON_TREND_METRIC_KEYS])
+    for (const key of SYSMON_TREND_METRIC_KEYS) {
+      expect(trend.seriesOf(key).some(point => point.value === 0.9), key).toBe(true)
+    }
   })
 })

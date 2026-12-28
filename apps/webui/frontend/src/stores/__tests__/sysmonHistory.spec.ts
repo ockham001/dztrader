@@ -9,6 +9,7 @@ import {
 } from '../sysmonHistory'
 import { sysmonApi } from '@/api/sysmon'
 import type { SysmonHistoryAvailable, SysmonHistoryResponse } from '@/types/api'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 vi.mock('@/api/sysmon', () => ({
   sysmonApi: { getSnapshot: vi.fn(), setConfig: vi.fn(), getHistory: vi.fn() },
@@ -273,5 +274,57 @@ describe('历史视图的选项常量', () => {
     for (const reason of ['not_found', 'schema_mismatch', 'open_failed'] as const) {
       expect(historyUnavailableText(reason).length).toBeGreaterThan(0)
     }
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('useSysmonHistoryStore #1235 重连数据面恢复', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('仅实例化未 load → 重连不查询', async () => {
+    useSysmonHistoryStore()
+
+    await runDataRecovery()
+
+    expect(sysmonApi.getHistory).not.toHaveBeenCalled()
+  })
+
+  it('load 后重连按当前 metric/range/level 重拉', async () => {
+    vi.mocked(sysmonApi.getHistory).mockResolvedValue(makeAvailable())
+    const store = useSysmonHistoryStore()
+    await store.load()
+    expect(store.initialized).toBe(true)
+    await store.setMetric(SYSMON_HISTORY_METRICS[1].key)
+    await store.setRange(SYSMON_HISTORY_RANGES[0].seconds)
+    await store.setLevel('minute')
+    expect(sysmonApi.getHistory).toHaveBeenCalledTimes(4)
+
+    await runDataRecovery()
+
+    expect(sysmonApi.getHistory).toHaveBeenCalledTimes(5)
+    const params = vi.mocked(sysmonApi.getHistory).mock.calls[4][0]
+    expect(params?.metric).toBe(SYSMON_HISTORY_METRICS[1].key)
+    expect(params?.level).toBe('minute')
+    expect(params?.from).toBe((params?.to ?? 0) - SYSMON_HISTORY_RANGES[0].seconds)
+  })
+
+  it('失败（state=idle + error）后重连成功恢复 response/state 并清 error', async () => {
+    vi.mocked(sysmonApi.getHistory).mockRejectedValue(new Error('HTTP 500'))
+    const store = useSysmonHistoryStore()
+    await store.load()
+    expect(store.state).toBe('idle')
+    expect(store.error).toBe('HTTP 500')
+    expect(store.response).toBeNull()
+
+    vi.mocked(sysmonApi.getHistory).mockResolvedValue(makeAvailable())
+    await runDataRecovery()
+
+    expect(store.state).toBe('ready')
+    expect(store.response).not.toBeNull()
+    expect(store.error).toBeNull()
+    expect(store.points).toHaveLength(2)
   })
 })

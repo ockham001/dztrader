@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { sysmonApi } from '@/api/sysmon'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import type {
   SysmonHistoryGap,
   SysmonHistoryLevel,
@@ -97,6 +98,8 @@ export function historyUnavailableText(reason: SysmonHistoryUnavailableReason): 
  * 渲染来源，实时 store 仍在后台接收 `sysmon_snapshot`，切回实时视图立刻是最新数据。
  */
 export const useSysmonHistoryStore = defineStore('sysmonHistory', () => {
+  /** 是否已发起过历史查询（#1235 重连恢复判定） */
+  const initialized = ref(false)
   /** 已生效的查询参数（视图控件绑定这些值） */
   const metricKey = ref<string>(SYSMON_HISTORY_METRICS[0].key)
   const rangeSeconds = ref<number>(6 * 3600)
@@ -189,6 +192,7 @@ export const useSysmonHistoryStore = defineStore('sysmonHistory', () => {
    * - 过期响应（期间又发了新查询）直接丢弃，不覆盖新结果。
    */
   async function load(): Promise<void> {
+    initialized.value = true
     const seq = ++requestSeq
     state.value = 'loading'
     error.value = null
@@ -215,6 +219,14 @@ export const useSysmonHistoryStore = defineStore('sysmonHistory', () => {
       state.value = 'idle'
     }
   }
+
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时按当前 metricKey / rangeSeconds / level 重拉历史（清旧错误）。
+  registerDataRecoverySource({
+    id: 'sysmon-history',
+    isInitialized: () => initialized.value,
+    refresh: () => load(),
+  })
 
   /** 切换指标后重新查询（视图控件 onchange 调用） */
   async function setMetric(key: string): Promise<void> {
@@ -248,6 +260,7 @@ export const useSysmonHistoryStore = defineStore('sysmonHistory', () => {
   }
 
   return {
+    initialized,
     metricKey,
     rangeSeconds,
     level,

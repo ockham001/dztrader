@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import TradingDataView from '../TradingDataView.vue'
 import { __resetTdStatsSchedulerForTests } from '@/stores/tdStats'
 import { __resetTdBatchSchedulerForTests } from '@/stores/tdTrades'
 import { installViewport } from '@/test-utils/viewportStub'
 import { tdApi } from '@/api/td'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 // #737：交易数据页首先是**历史查询入口**——先拉「有数据的交易日」与「交易库中出现过的账户」，
 // 默认选最近一个交易日，再把 date/accountOptions 下发给各 tab（tab 内部走 REST 直查）。
@@ -441,5 +443,165 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
       accounts: undefined,
     })
     wrapper.unmount()
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('TradingDataView（#1235 重连数据面恢复）', () => {
+  function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(r => { resolve = r })
+    return { promise, resolve }
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdStatsSchedulerForTests()
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    mockHistoryReady()
+    installViewport(1024)
+    vi.mocked(tdApi.getStats).mockResolvedValue({
+      available: true as const,
+      trading_day: '20261009',
+      online_accounts: ['acc_a'],
+      stats: { total_orders: 1240, total_volume: 2480, unfilled_orders: 12, unfilled_volume: 21 },
+    })
+    vi.mocked(tdApi.getTrades).mockResolvedValue({
+      available: true as const,
+      trading_day: '20261009',
+      online_accounts: ['acc_a'],
+      items: [],
+      next_cursor: null,
+    })
+    vi.mocked(tdApi.getTransfers).mockResolvedValue({
+      available: true as const,
+      trading_day: '20261009',
+      online_accounts: ['acc_a'],
+      items: [],
+      next_cursor: null,
+    })
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({ available: true, accounts: [] })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdStatsSchedulerForTests()
+    __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
+  })
+
+  it('mount ready 后 runDataRecovery 重拉历史端点、tab 不卸载、数据更新且保留已选交易日', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+    expect(tdApi.getHistoryDays).toHaveBeenCalledTimes(1)
+    expect(tdApi.getHistoryAccounts).toHaveBeenCalledTimes(1)
+
+    // 用户切到历史交易日 10-08：重连后应保留该选择
+    await selectDay(wrapper, 1)
+    expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261008')
+    const ordersEl = wrapper.find('.orders-tab-stub').element
+
+    // 重连：历史端点的回包先挂住，验证期间 tab 保持挂载（不得走会置 loadingHistory 的路径）
+    const days = deferred<Awaited<ReturnType<typeof tdApi.getHistoryDays>>>()
+    const accounts = deferred<Awaited<ReturnType<typeof tdApi.getHistoryAccounts>>>()
+    vi.mocked(tdApi.getHistoryDays).mockImplementation(() => days.promise)
+    vi.mocked(tdApi.getHistoryAccounts).mockImplementation(() => accounts.promise)
+    const recovery = runDataRecovery()
+    await nextTick()
+    expect(wrapper.find('[data-test="td-history-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
+    expect(wrapper.find('.orders-tab-stub').element).toBe(ordersEl)
+
+    days.resolve({ available: true, trading_day: '20261010', days: ['20261010', '20261008'] })
+    accounts.resolve({
+      available: true,
+      accounts: [{ account_id: 'acc_new', account_name: '新账户', deleted: false }],
+    })
+    await recovery
+    await flushPromises()
+
+    expect(tdApi.getHistoryDays).toHaveBeenCalledTimes(2)
+    expect(tdApi.getHistoryAccounts).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.orders-tab-stub').element).toBe(ordersEl)
+    expect(wrapper.find('.funds-tab-stub').attributes('data-today')).toBe('20261010')
+    // 旧选择仍在新的 days 中 → 保留（不跳到 days[0] 2026-10-10）
+    expect(wrapper.find('.ds-dropdown__trigger-label').text()).toBe('2026-10-08')
+    expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261008')
+    wrapper.unmount()
+  })
+
+  it('初始错误态后重连成功恢复：在途保留错误态，成功后清除并出现交易日选择器与 tab', async () => {
+    vi.mocked(tdApi.getHistoryDays).mockRejectedValue(new Error('network down'))
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-history-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
+
+    const days = deferred<Awaited<ReturnType<typeof tdApi.getHistoryDays>>>()
+    const accounts = deferred<Awaited<ReturnType<typeof tdApi.getHistoryAccounts>>>()
+    vi.mocked(tdApi.getHistoryDays).mockImplementation(() => days.promise)
+    vi.mocked(tdApi.getHistoryAccounts).mockImplementation(() => accounts.promise)
+    const recovery = runDataRecovery()
+    await nextTick()
+    // 静默刷新在途期间保留旧错误提示，不闪空态、不置整页 loading
+    expect(wrapper.find('[data-test="td-history-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-history-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
+
+    days.resolve({ available: true, trading_day: '20261009', days: ['20261009'] })
+    accounts.resolve({
+      available: true,
+      accounts: [{ account_id: 'acc_a', account_name: '主账户', deleted: false }],
+    })
+    await recovery
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="td-history-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-history-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('.ds-dropdown__trigger-label').text()).toBe('2026-10-09')
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
+    expect(wrapper.find('.orders-tab-stub').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('已就绪后重连刷新失败/降级仍保留 tab 与旧数据（不回落整页错误/降级态）', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+    const ordersEl = wrapper.find('.orders-tab-stub').element
+
+    vi.mocked(tdApi.getHistoryDays).mockRejectedValue(new Error('network down'))
+    await runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-history-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-history-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('.orders-tab-stub').exists()).toBe(true)
+    expect(wrapper.find('.orders-tab-stub').element).toBe(ordersEl)
+    expect(wrapper.find('.funds-tab-stub').attributes('data-today')).toBe('20261009')
+    expect(wrapper.find('.ds-dropdown__trigger-label').text()).toBe('2026-10-09')
+
+    // 降级响应（available:false）同样保留既有数据与 tab
+    vi.mocked(tdApi.getHistoryDays).mockResolvedValue({ available: false, reason: 'not_found' })
+    await runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-history-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('.orders-tab-stub').exists()).toBe(true)
+    expect(wrapper.find('.funds-tab-stub').attributes('data-today')).toBe('20261009')
+    wrapper.unmount()
+  })
+
+  it('卸载后 runDataRecovery 不再请求历史端点', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+    expect(tdApi.getHistoryDays).toHaveBeenCalledTimes(1)
+    expect(tdApi.getHistoryAccounts).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.mocked(tdApi.getHistoryDays).mockClear()
+    vi.mocked(tdApi.getHistoryAccounts).mockClear()
+
+    await runDataRecovery()
+
+    expect(tdApi.getHistoryDays).not.toHaveBeenCalled()
+    expect(tdApi.getHistoryAccounts).not.toHaveBeenCalled()
   })
 })

@@ -14,6 +14,7 @@ import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { TABLE_COLUMN_STATE_STORAGE_KEY } from '@/composables/useTableColumnState'
 import { useAuthStore } from '@/stores/auth'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserRow, DataBrowserTable } from '@/types/dataBrowser'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
@@ -3137,5 +3138,48 @@ describe('DataView（#1075 窄屏顺序加载）', () => {
     expect(bodyRule).toContain('overflow: visible')
 
     expect(styleRuleBody('.data-view--sequential .data-view__scroller')).toContain('height: auto')
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('DataView（#1235 重连数据面恢复）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubRowsByTable()
+  })
+
+  it('mount 后 runDataRecovery 重拉表清单与当前行，错误 UI 清除且数据恢复', async () => {
+    const wrapper = await mountLoadedView()
+    expect(dataBrowserApi.tables).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="data-total"]').text()).toBe('共 1000 行')
+
+    // 连接中断：下一次表清单请求失败 → 页面出现错误条
+    vi.mocked(dataBrowserApi.tables).mockRejectedValueOnce(new Error('network'))
+    await useDataBrowserStore().init()
+    await flushAsync()
+    expect(wrapper.find('[data-test="data-tables-error"]').exists()).toBe(true)
+
+    // 重连恢复：表清单与行数据更新，旧错误清除
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({
+      available: true,
+      total: 3,
+      items: Array.from({ length: 3 }, (_, i) => ({
+        instrument_id: `fresh-${i}`,
+        contract_size: i,
+      })),
+    })
+    await runDataRecovery()
+    await flushAsync()
+
+    expect(dataBrowserApi.tables).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-test="data-tables-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-total"]').text()).toBe('共 3 行')
+    expect(wrapper.text()).toContain('fresh-0')
+    wrapper.unmount()
   })
 })

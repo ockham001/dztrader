@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { settingsApi } from '@/api/settings'
 import type { EventShmConfigPatch } from '@/api/settings'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { usePending, PENDING_TIMEOUT } from '@/composables/usePending'
 import type { MasterSettingsView, WebuiSettingsUpdateBody, WebuiSettingsView } from '@/types/api'
 import type { ShmConfigView } from '@/types/mirror'
@@ -19,6 +20,8 @@ export const EVENT_SHM_TIMEOUT_MS = 10_000
 export const settingsPending = usePending()
 
 export const useSettingsStore = defineStore('settings', () => {
+  /** 是否发起过 master / webui 任一配置加载（#1235 重连恢复判定） */
+  const initialized = ref(false)
   const eventShmConfig = ref<ShmConfigView | null>(null)
   const master = ref<MasterSettingsView | null>(null)
   const webui = ref<WebuiSettingsView | null>(null)
@@ -64,6 +67,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function loadMaster(): Promise<void> {
+    initialized.value = true
     try {
       master.value = await settingsApi.getMaster()
     } catch {
@@ -72,6 +76,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function loadWebui(): Promise<void> {
+    initialized.value = true
     try {
       webui.value = await settingsApi.getWebui()
     } catch {
@@ -94,8 +99,18 @@ export const useSettingsStore = defineStore('settings', () => {
     return true
   }
 
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时重拉 master 与 webui 两个端点（未发起过加载的 store 不请求）。
+  registerDataRecoverySource({
+    id: 'settings',
+    isInitialized: () => initialized.value,
+    refresh: async () => {
+      await Promise.all([loadMaster(), loadWebui()])
+    },
+  })
+
   return {
-    eventShmConfig, master, webui, eventShmPending,
+    initialized, eventShmConfig, master, webui, eventShmPending,
     applyEventShmConfig, setEventShmConfig, loadMaster, loadWebui, setWebui,
   }
 })

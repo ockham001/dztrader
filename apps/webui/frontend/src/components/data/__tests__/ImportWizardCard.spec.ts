@@ -11,6 +11,7 @@ import { dataImportApi } from '@/api/dataImport'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { useDataImportStore } from '@/stores/dataImport'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import { useToastStore } from '@/stores/toast'
 import type { ProviderView } from '@/types/dataProvider'
 import type {
@@ -968,5 +969,92 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(dialog.text()).toContain('不能取消')
     expect(wrapper.find('[data-test="import-cancelled"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  // ---- #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条） ----
+
+  it('mount 后 runDataRecovery 重拉提供商目录并更新界面（#1235）', async () => {
+    const wrapper = await mountWizard()
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(1)
+
+    const other: ProviderView = { ...PROVIDER, id: 'gm2', name: '新提供商' }
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [other] })
+    await runDataRecovery()
+    await settle()
+
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('新提供商')
+    wrapper.unmount()
+  })
+
+  it('提供商目录读取失败（providersError）后重连恢复并清除错误（#1235）', async () => {
+    vi.mocked(dataProvidersApi.getProviders).mockRejectedValueOnce(
+      new ApiError(500, { error: 'boom' }),
+    )
+    const wrapper = await mountWizard()
+    expect(wrapper.find('[data-test="import-wizard-load-error"]').exists()).toBe(true)
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(1)
+
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [PROVIDER] })
+    await runDataRecovery()
+    await settle()
+
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="import-wizard-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-panel-provider"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('轮询连续失败停止后重连触发 getBatch 并清除 pollError（健康时不额外查批次）（#1235）', async () => {
+    let attempts = 0
+    vi.mocked(dataImportApi.getBatch).mockImplementation(() => {
+      attempts += 1
+      if (attempts <= 5) {
+        return Promise.reject(new ApiError(503, {
+          error: 'staging unavailable',
+          code: 'staging_unavailable',
+        }))
+      }
+      return Promise.resolve(readyDetail())
+    })
+    const wrapper = await mountWizard()
+    await completeForm(wrapper)
+    await wrapper.get('[data-test="import-fetch"]').trigger('click')
+    for (let i = 0; i < 30; i += 1) {
+      await tick(5)
+      await settle()
+      if (wrapper.text().includes('已停止自动刷新')) break
+    }
+    expect(wrapper.text()).toContain('已停止自动刷新')
+    expect(attempts).toBe(5)
+
+    await runDataRecovery()
+    await tick(5)
+    await settle()
+
+    expect(attempts).toBe(6)
+    expect(wrapper.find('[data-test="import-preview"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('查询批次状态失败')
+
+    // 预览就绪（pollError 已清）后再次重连：只重拉目录，不多发 getBatch
+    await runDataRecovery()
+    await settle()
+    expect(attempts).toBe(6)
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('卸载后 runDataRecovery 不再请求提供商目录或批次（#1235）', async () => {
+    const wrapper = await mountWizard()
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.mocked(dataProvidersApi.getProviders).mockClear()
+    vi.mocked(dataImportApi.getBatch).mockClear()
+
+    await runDataRecovery()
+    await tick(5)
+
+    expect(dataProvidersApi.getProviders).not.toHaveBeenCalled()
+    expect(dataImportApi.getBatch).not.toHaveBeenCalled()
   })
 })

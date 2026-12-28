@@ -36,6 +36,7 @@ import ImportPreviewPanel from './ImportPreviewPanel.vue'
 import { ApiError } from '@/api/client'
 import { dataImportApi } from '@/api/dataImport'
 import { dataProvidersApi } from '@/api/dataProviders'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useFieldId } from '@/composables/useFieldId'
 import {
   batchStatusLabel,
@@ -118,6 +119,8 @@ const importStore = useDataImportStore()
 const providersLoading = ref(true)
 const providersError = ref('')
 const providers = ref<ProviderView[]>([])
+/** 是否已发起过提供商目录加载（#1235 重连恢复判定） */
+const initialized = ref(false)
 /** 当前选中的提供商 id；目录只有一家（v1 = gm）时自动选中，减少无意义点击 */
 const selectedProviderId = ref('')
 
@@ -285,6 +288,7 @@ function providerLoadErrorText(error: unknown): string {
 }
 
 async function loadProviders(): Promise<void> {
+  initialized.value = true
   providersLoading.value = true
   providersError.value = ''
   try {
@@ -696,7 +700,27 @@ function restartAfterReconcile(): void {
   backToForm(false)
 }
 
+/** 重连数据面恢复注销函数（#1235：组件卸载后不再触发刷新） */
+let disposeRecovery: (() => void) | null = null
+
 onMounted(() => {
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 重拉提供商目录恢复 providersError；仅在轮询报错（pollError 非空）且批次在途时
+  // 触发一次 pollNow 恢复 pollError（健康轮询不额外查批次；不重置 phase/batch/表单草稿）。
+  disposeRecovery = registerDataRecoverySource({
+    id: 'data-import-wizard',
+    isInitialized: () => initialized.value,
+    refresh: async () => {
+      await loadProviders()
+      if (
+        activeBatchId.value !== null
+        && pollError.value !== ''
+        && (phase.value === 'polling' || phase.value === 'submitting' || phase.value === 'unconfirmed')
+      ) {
+        pollNow()
+      }
+    },
+  })
   void (async () => {
     await loadProviders()
     if (providers.value.length > 0) await resumeInFlightBatch()
@@ -704,6 +728,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposeRecovery?.()
+  disposeRecovery = null
   disposed = true
   clearPollTimer()
 })

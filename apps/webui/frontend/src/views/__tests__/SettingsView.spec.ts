@@ -4,6 +4,17 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
 import SettingsView from '../SettingsView.vue'
+import { settingsApi } from '@/api/settings'
+import { runDataRecovery } from '@/composables/dataRecovery'
+
+vi.mock('@/api/settings', () => ({
+  settingsApi: {
+    getMaster: vi.fn(),
+    getWebui: vi.fn(),
+    setEventShmConfig: vi.fn(),
+    setWebui: vi.fn(),
+  },
+}))
 
 // stub 子组件：避免 Modal/TimePicker/Icon 渲染细节
 const sharedStubs = {
@@ -232,5 +243,46 @@ describe('SettingsView', () => {
       expect(w.find('[data-test="webui-save"]').exists()).toBe(false)
       expect(saveSpy).not.toHaveBeenCalled()
     })
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('SettingsView（#1235 重连数据面恢复）', () => {
+  it('管理员 mount 后 runDataRecovery 重拉 master/webui 两个端点并更新展示', async () => {
+    // 不使用前置 spy：走真实 loadMaster/loadWebui（端点为 mock），以走通恢复注册与刷新
+    setActivePinia(createPinia())
+    useAuthStore().user = { id: 1, username: 'admin', role: 'admin' } as never
+    vi.mocked(settingsApi.getMaster).mockResolvedValue({
+      single_stop_timeout_sec: 5, cleanup_max_page_count: 100,
+      cleanup_max_page_age_hours: 12, meta_file_size: 2048,
+    })
+    vi.mocked(settingsApi.getWebui).mockResolvedValue({
+      server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+      refresh_ttl_sec: 604800, jwt_secret_set: true, notify_cache_size: 100,
+    })
+    const w = mount(SettingsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+    expect(settingsApi.getMaster).toHaveBeenCalledTimes(1)
+    expect(settingsApi.getWebui).toHaveBeenCalledTimes(1)
+
+    vi.mocked(settingsApi.getMaster).mockResolvedValue({
+      single_stop_timeout_sec: 7, cleanup_max_page_count: 100,
+      cleanup_max_page_age_hours: 12, meta_file_size: 2048,
+    })
+    vi.mocked(settingsApi.getWebui).mockResolvedValue({
+      server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 7200,
+      refresh_ttl_sec: 604800, jwt_secret_set: true, notify_cache_size: 100,
+    })
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(settingsApi.getMaster).toHaveBeenCalledTimes(2)
+    expect(settingsApi.getWebui).toHaveBeenCalledTimes(2)
+    expect(useSettingsStore().master?.single_stop_timeout_sec).toBe(7)
+    const webuiTab = w.findAll('button').find(b => b.text().trim() === 'WebUI')!
+    await webuiTab.trigger('click')
+    await w.vm.$nextTick()
+    expect((w.findAll('input[type="number"]')[0].element as HTMLInputElement).value).toBe('7200')
+    w.unmount()
   })
 })

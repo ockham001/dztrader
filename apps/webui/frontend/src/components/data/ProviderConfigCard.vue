@@ -27,10 +27,11 @@
  *
  * 读失败可重试：展示行内错误 + 「重试」按钮（GET 是幂等读，重试成功后渲染目录）。
  */
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { dataProvidersApi } from '@/api/dataProviders'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useFieldId } from '@/composables/useFieldId'
 import { DATA_PROVIDER_STATUS_META } from '@/types/dataProvider'
 import type { DataProviderStatus, ProviderView } from '@/types/dataProvider'
@@ -60,6 +61,8 @@ const fieldId = useFieldId()
 const loading = ref(true)
 const loadError = ref('')
 const rows = ref<ProviderRow[]>([])
+/** 是否已发起过提供商目录加载（#1235 重连恢复判定） */
+const initialized = ref(false)
 
 function statusMeta(status: DataProviderStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
   return DATA_PROVIDER_STATUS_META[status]
@@ -125,6 +128,7 @@ function providerSaveErrorText(error: unknown): string {
 
 /** 拉取提供商目录并重建行状态（挂载与「重试」共用；GET 幂等，可反复调用） */
 async function load(): Promise<void> {
+  initialized.value = true
   loading.value = true
   loadError.value = ''
   try {
@@ -195,7 +199,24 @@ function selectTokenText(event: FocusEvent): void {
   input?.select()
 }
 
-onMounted(() => { void load() })
+/** 重连数据面恢复注销函数（#1235：组件卸载后不再触发刷新） */
+let disposeRecovery: (() => void) | null = null
+
+onMounted(() => {
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时重拉提供商目录并清旧错误 / 重建行。
+  disposeRecovery = registerDataRecoverySource({
+    id: 'data-provider-config',
+    isInitialized: () => initialized.value,
+    refresh: () => load(),
+  })
+  void load()
+})
+
+onBeforeUnmount(() => {
+  disposeRecovery?.()
+  disposeRecovery = null
+})
 </script>
 
 <template>

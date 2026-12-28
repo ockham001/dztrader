@@ -43,6 +43,7 @@ import TradingDaySelect from '@/components/trading/TradingDaySelect.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { TD_DEGRADED_REASON_TEXT } from '@/composables/tdListStore'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 
 /** 历史端点降级原因文案（五码 + 账户注册表未装配；`no_gateway_snapshot` 只在 accounts 出现） */
@@ -80,6 +81,8 @@ const loadingHistory = ref(true)
 const degradedText = ref<string | null>(null)
 /** HTTP/网络错误文案（非 null = 页面级错误态，不挂 tab） */
 const historyError = ref<string | null>(null)
+/** 是否已发起过历史 bootstrap（#1235 重连恢复判定：首次加载失败也算） */
+const historyInitialized = ref(false)
 
 /** 页面就绪：可挂载交易日选择器与列表 tab */
 const ready = computed<boolean>(() => (
@@ -98,43 +101,114 @@ const statsVisible = computed<boolean>(() => (
   currentTradingDay.value !== null && selectedDate.value === currentTradingDay.value
 ))
 
+/** 历史 bootstrap 取数结果（#1235：loadHistory 与重连静默刷新共用同一份取数与判定） */
+type HistoryBootstrapResult =
+  | { status: 'ok'; tradingDay: string | null; days: string[]; accounts: TdHistoryAccountEntry[] }
+  | { status: 'degraded'; text: string; tradingDay?: string | null; days?: string[] }
+  | { status: 'error'; text: string }
+
 /**
- * 拉历史 bootstrap（挂载 + 重试按钮共用）：
- * 两个端点 `Promise.all`——日期选择器与账户筛选项是同一屏的两块事实，分两轮到达会闪。
- * `available:false` 是**降级**（200 信封，不是 HTTP 错误），单独呈现 + 重试。
+ * 取历史 bootstrap 两个端点（`Promise.all`——日期选择器与账户筛选项是同一屏的两块事实，
+ * 分两轮到达会闪）。`available:false` 是**降级**（200 信封，不是 HTTP 错误），与 HTTP/网络
+ * 失败分开返回；成功时不在这里写页面状态（由调用方决定何时应用）。
  */
-async function loadHistory(): Promise<void> {
-  loadingHistory.value = true
-  degradedText.value = null
-  historyError.value = null
+async function fetchHistoryBootstrap(): Promise<HistoryBootstrapResult> {
   try {
     const [daysResponse, accountsResponse] = await Promise.all([
       tdApi.getHistoryDays(),
       tdApi.getHistoryAccounts(),
     ])
     if (daysResponse.available === false) {
-      degradedText.value = historyDegradedText(daysResponse.reason)
-      return
+      return { status: 'degraded', text: historyDegradedText(daysResponse.reason) }
     }
-    currentTradingDay.value = daysResponse.trading_day
-    historyDays.value = daysResponse.days
     if (accountsResponse.available === false) {
-      // 注册表不可用时 `deleted` 不可信（契约 rest §2.9.16）：整体降级，不伪造账户列表
-      degradedText.value = historyDegradedText(accountsResponse.reason)
-      return
+      // 注册表不可用时 `deleted` 不可信（契约 rest §2.9.16）：整体降级，不伪造账户列表。
+      // 与既有 loadHistory 行为一致：交易日端点已取到先写入，再整体呈现降级态。
+      return {
+        status: 'degraded',
+        text: historyDegradedText(accountsResponse.reason),
+        tradingDay: daysResponse.trading_day,
+        days: daysResponse.days,
+      }
     }
-    historyAccounts.value = accountsResponse.accounts
-    // 默认选中最近一个有数据的交易日；重试后若旧选择仍有效则保留（不打断用户的选择）
-    const days = daysResponse.days
-    const previous = selectedDate.value
-    selectedDate.value = previous !== null && days.includes(previous)
-      ? previous
-      : (days[0] ?? null)
+    return {
+      status: 'ok',
+      tradingDay: daysResponse.trading_day,
+      days: daysResponse.days,
+      accounts: accountsResponse.accounts,
+    }
   } catch (e) {
-    historyError.value = e instanceof Error ? e.message : String(e)
+    return { status: 'error', text: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** 应用成功的 bootstrap 结果（默认选最近一个交易日；旧选择仍有效时保留，不打断用户选择） */
+function applyHistoryBootstrap(
+  result: Extract<HistoryBootstrapResult, { status: 'ok' }>,
+): void {
+  currentTradingDay.value = result.tradingDay
+  historyDays.value = result.days
+  historyAccounts.value = result.accounts
+  const previous = selectedDate.value
+  selectedDate.value = previous !== null && result.days.includes(previous)
+    ? previous
+    : (result.days[0] ?? null)
+}
+
+/** 应用失败/降级结果（与既有 loadHistory 行为一致：降级只写页面级降级态，不清已取到的交易日） */
+function applyHistoryFailure(
+  result: Exclude<HistoryBootstrapResult, { status: 'ok' }>,
+): void {
+  if (result.status === 'degraded') {
+    // 账户注册表不可用时交易日已取到（daysResponse 可用）：保持既有行为先写入再降级
+    if (result.days !== undefined && result.tradingDay !== undefined) {
+      currentTradingDay.value = result.tradingDay
+      historyDays.value = result.days
+    }
+    degradedText.value = result.text
+    return
+  }
+  historyError.value = result.text
+}
+
+/**
+ * 拉历史 bootstrap（挂载 + 重试按钮共用）：
+ * 置整页加载态（模板据此卸载/重挂 tab）；`available:false` 单独呈现降级 + 重试。
+ */
+async function loadHistory(): Promise<void> {
+  historyInitialized.value = true
+  loadingHistory.value = true
+  degradedText.value = null
+  historyError.value = null
+  try {
+    const result = await fetchHistoryBootstrap()
+    if (result.status === 'ok') applyHistoryBootstrap(result)
+    else applyHistoryFailure(result)
   } finally {
     loadingHistory.value = false
   }
+}
+
+/**
+ * 重连静默刷新（#1235）：**不置 `loadingHistory`**（模板 `v-if="loadingHistory"` 会卸载全部
+ * tab，重挂会重发各 tab 请求并丢本地状态）。成功时清旧错误并按与 loadHistory 相同的规则
+ * 应用；页面此前已就绪而本次失败/降级时保留既有数据与 tabs（不回落整页错误/降级态，也不
+ * 在请求在途期间先清错，避免降级态因旧数据尚在而短暂满足 ready 挂载 tab）；此前未就绪
+ * （错误/降级/空态）则清旧错误后按既有页面级错误/降级态展示。
+ */
+async function refreshHistory(): Promise<void> {
+  const wasReady = ready.value
+  const result = await fetchHistoryBootstrap()
+  if (result.status === 'ok') {
+    degradedText.value = null
+    historyError.value = null
+    applyHistoryBootstrap(result)
+    return
+  }
+  if (wasReady) return
+  degradedText.value = null
+  historyError.value = null
+  applyHistoryFailure(result)
 }
 
 /** 日期选择器变更：只改页面状态，两个 tab 各自 watch props 后按新作用域重拉 */
@@ -216,11 +290,24 @@ const TAB_DEFS = computed<TradingDataTabDef[]>(() => [
 /** 当前 tab（委托默认，design §4.1） */
 const tab = ref<string>('orders')
 
+/** 重连数据面恢复注销函数（#1235：离开页面后不再触发历史刷新） */
+let disposeHistoryRecovery: (() => void) | null = null
+
 onMounted(() => {
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：重拉历史 bootstrap。
+  disposeHistoryRecovery = registerDataRecoverySource({
+    id: 'trading-data-history',
+    isInitialized: () => historyInitialized.value,
+    refresh: () => refreshHistory(),
+  })
   void loadHistory()
   void tdAccounts.init()
 })
-onBeforeUnmount(() => { tdAccounts.dispose() })
+onBeforeUnmount(() => {
+  disposeHistoryRecovery?.()
+  disposeHistoryRecovery = null
+  tdAccounts.dispose()
+})
 </script>
 
 <template>

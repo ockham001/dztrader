@@ -4,6 +4,7 @@ import { useUserManagementStore } from '../userManagement'
 import { usersApi } from '@/api/users'
 import { securityApi } from '@/api/security'
 import type { SecurityConfig } from '@/types/api'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 // P3 任务6：userManagement 原型残留清理。
 // 目标：createUser 失败不再本地插假用户（Date.now() id）/removeUser 不再乐观先删后调 API
@@ -197,5 +198,105 @@ describe('useUserManagementStore (P3 任务6 原型残留清理)', () => {
       await p
       expect(store.securityConfig.lockoutPending).toBe(false)
     })
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('useUserManagementStore #1235 重连数据面恢复', () => {
+  const baseConfig: SecurityConfig = {
+    login_lockout_enabled: false,
+    access_mode: 'auto',
+    max_failed_attempts: 5,
+    lockout_duration_sec: 1800,
+  }
+  const baseBlack = [{
+    id: 1, ip: '1.1.1.1', reason: 'manual', source: 'manual', created_at: '2026-01-01',
+  }]
+  const baseWhite = [{
+    id: 2, ip: '2.2.2.2', reason: 'auto', source: 'auto', created_at: '2026-01-01',
+  }]
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('仅实例化（未 loadAll）→ 重连不请求任何访问控制端点', async () => {
+    useUserManagementStore()
+
+    await runDataRecovery()
+
+    expect(usersApi.list).not.toHaveBeenCalled()
+    expect(securityApi.getConfig).not.toHaveBeenCalled()
+    expect(securityApi.listBlacklist).not.toHaveBeenCalled()
+    expect(securityApi.listWhitelist).not.toHaveBeenCalled()
+    expect(securityApi.loginHistory).not.toHaveBeenCalled()
+  })
+
+  it('loadAll 后重连重拉全部 5 个端点并刷新五个分区、重置登录历史分页、清除 error', async () => {
+    const page1 = Array.from({ length: 10 }, (_, i) => ({
+      id: i + 1, username: 'alice', ip: '1.1.1.1', success: true, created_at: '2026-01-01',
+    }))
+    vi.mocked(usersApi.list).mockResolvedValue({ users: [mockUser() as never], total: 1 })
+    vi.mocked(securityApi.getConfig).mockResolvedValue(baseConfig)
+    vi.mocked(securityApi.listBlacklist).mockResolvedValue(baseBlack)
+    vi.mocked(securityApi.listWhitelist).mockResolvedValue(baseWhite)
+    vi.mocked(securityApi.loginHistory).mockResolvedValue({ entries: page1, total: 20 })
+
+    const store = useUserManagementStore()
+    await store.loadAll()
+    expect(store.initialized).toBe(true)
+
+    // 翻到第 2 页：制造 loginHistoryPage = 2
+    vi.mocked(securityApi.loginHistory).mockResolvedValueOnce({
+      entries: [{ id: 20, username: 'alice', ip: '1.1.1.1', success: true, created_at: '2026-01-01' }],
+      total: 20,
+    })
+    await store.loadMoreLoginHistory()
+    expect(store.loginHistory).toHaveLength(11)
+
+    // 失败 mutation 置 error
+    vi.mocked(usersApi.create).mockRejectedValue(new Error('boom'))
+    const ok = await store.createUser({
+      username: 'ghost', display_name: 'Ghost', email: '',
+      password: 'p', role: 'user',
+    })
+    expect(ok).toBe(false)
+    expect(store.error).toBe('创建用户失败')
+
+    // 重连后服务端数据更新
+    const freshHistory = Array.from({ length: 10 }, (_, i) => ({
+      id: 100 + i, username: 'bob', ip: '9.9.9.9', success: true, created_at: '2026-01-02',
+    }))
+    vi.mocked(usersApi.list).mockResolvedValue({ users: [mockUser({ id: 8, username: 'bob' }) as never], total: 1 })
+    vi.mocked(securityApi.getConfig).mockResolvedValue({
+      ...baseConfig, login_lockout_enabled: true, access_mode: 'whitelist', max_failed_attempts: 9,
+    })
+    vi.mocked(securityApi.listBlacklist).mockResolvedValue([{ ...baseBlack[0], id: 3, ip: '9.9.9.9' }])
+    vi.mocked(securityApi.listWhitelist).mockResolvedValue([{ ...baseWhite[0], id: 4, ip: '8.8.8.8' }])
+    vi.mocked(securityApi.loginHistory).mockResolvedValue({ entries: freshHistory, total: 40 })
+
+    await runDataRecovery()
+
+    expect(usersApi.list).toHaveBeenCalledTimes(2)
+    expect(securityApi.getConfig).toHaveBeenCalledTimes(2)
+    expect(securityApi.listBlacklist).toHaveBeenCalledTimes(2)
+    expect(securityApi.listWhitelist).toHaveBeenCalledTimes(2)
+    // 登录历史第 1 页（分页重置为 1）
+    expect(vi.mocked(securityApi.loginHistory).mock.calls.map(call => call[0])).toEqual([1, 2, 1])
+    expect(store.users.map(user => user.username)).toEqual(['bob'])
+    expect(store.blacklist.map(entry => entry.ip)).toEqual(['9.9.9.9'])
+    expect(store.whitelist.map(entry => entry.ip)).toEqual(['8.8.8.8'])
+    expect(store.loginHistory.map(entry => entry.id)).toEqual(freshHistory.map(entry => entry.id))
+    expect(store.securityConfig.login_lockout_enabled).toBe(true)
+    expect(store.securityConfig.access_mode).toBe('whitelist')
+    expect(store.securityConfig.max_failed_attempts).toBe(9)
+    expect(store.error).toBeNull()
+    expect(store.loginHistoryHasMore).toBe(true)
+
+    // 分页确实回到第 1 页：再次加载更多应请求第 2 页
+    vi.mocked(securityApi.loginHistory).mockResolvedValue({ entries: [], total: 40 })
+    await store.loadMoreLoginHistory()
+    expect(securityApi.loginHistory).toHaveBeenLastCalledWith(2, 10, 1)
   })
 })
