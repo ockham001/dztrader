@@ -75,7 +75,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 本票触及的 `docs/frame_contracts/<topic>.md`（用 `contract_slice.py` 按节取，不要整份读）
 
 **测试有没有判别力 → 跑一次变异探针**（本票新增 / 改动的**纯函数或判据常量**才需要，纯文档/配置改动直接跳过并写一句「不适用」）。「全绿」不等于测试能抓到错——#557 首版 2404 例全绿 + 三槽门禁全绿，6 轮审查仍挖出 8 个真缺陷，第 5 轮原话：*"Gates green — both defects are behavioral, not caught by the suite."* 用法：
-- JS / TS 侧：`python3 scripts/mutation_probe.py <源文件> --test <测试文件> --baseline`（只支持纯 `.ts` / `.js` / `.tsx` 模块，`.vue` / `.svelte` SFC 不支持——直接 exit 2，跳过并在报告说明）
+- JS / TS 侧：`python3 scripts/mutation_probe.py <源文件> --test <测试文件，相对 apps/webui/frontend> --baseline`（`--test` 相对 `apps/webui/frontend`，也可带 `apps/webui/frontend/` 仓根前缀；只支持纯 `.ts` / `.js` / `.tsx` 模块，`.vue` / `.svelte` SFC 不支持——直接 exit 2，跳过并在报告说明）
 - C++ 侧：`python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake 测试 target> --baseline`
 - **聚焦改动区域**（#1191）：改动只在文件后半段时不要靠放大 `--max` 硬扛——用 `--lines START-END` 或 `--changed-from <ref>` 只尝试与改动行段相交的候选（C++ 与 JS/TS 通用；输出在 baseline 前报告 `focus: <行段> candidates=N will_try=M`，范围内 0 候选会明确提示不能据此判定判别力；参数细节以 `--help` 为准）。
 - 判读口径、`--filter`、输出怎么读见 review-checklist 文档 §2.2（`python3 scripts/contract_slice.py docs/agents/review-checklist.md §2.2`）。

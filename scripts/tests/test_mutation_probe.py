@@ -1073,6 +1073,7 @@ class JsZeroEffectiveMutants(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=cache_root) as d:
             root = Path(d)
             (root / "node_modules").mkdir()
+            (root / "dummy.spec.ts").write_text("", encoding="utf-8")
             src = root / "logic.ts"
             src.write_text(self.SOURCE, encoding="utf-8")
             args = argparse.Namespace(test="dummy.spec.ts", max=15, baseline=False,
@@ -1403,6 +1404,7 @@ class JsFocusProbeOutput(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=cache_root) as d:
             root = Path(d)
             (root / "node_modules").mkdir()
+            (root / "dummy.spec.ts").write_text("", encoding="utf-8")
             src = root / "logic.ts"
             src.write_text(self.SOURCE, encoding="utf-8")
             args = argparse.Namespace(
@@ -1473,6 +1475,151 @@ class JsFocusProbeOutput(unittest.TestCase):
         self.assertEqual(calls, [], "0 候选时不应跑 baseline / vitest")
         self.assertEqual(after, self.SOURCE)
         self.assertIn("no candidates", err)
+
+
+class JsTestPathValidation(unittest.TestCase):
+    """#1260：--test 路径在 baseline 前校验；仓根前缀与相对 frontend 的写法等价。"""
+
+    SOURCE = (
+        "export function f(x: number): boolean {\n"
+        "  if (x > 1) return true\n"
+        "  return x !== 0\n"
+        "}\n"
+    )
+
+    def _run_probe(self, test_arg: str, *, baseline: bool = False,
+                   create_test: bool = False):
+        cache_root = REPO_ROOT / ".cache"
+        cache_root.mkdir(exist_ok=True)
+        calls: list[tuple[str, int]] = []
+        with tempfile.TemporaryDirectory(dir=cache_root) as d:
+            root = Path(d)
+            (root / "node_modules").mkdir()
+            src = root / "logic.ts"
+            src.write_text(self.SOURCE, encoding="utf-8")
+            if create_test:
+                target = root / "src" / "foo.spec.ts"
+                target.parent.mkdir(parents=True)
+                target.write_text("export {}\n", encoding="utf-8")
+            args = argparse.Namespace(
+                test=test_arg, max=15, baseline=baseline, per_test_timeout=1,
+                focus_ranges=None, focus_note=None,
+            )
+            old_fe = mutation_probe.FE_DIR
+            old_valid = mutation_probe._is_syntactically_valid
+            old_suite = mutation_probe.run_suite
+            mutation_probe.FE_DIR = root
+            mutation_probe._is_syntactically_valid = lambda _source: True
+
+            def fake_suite(test_file: str, timeout: int) -> bool:
+                calls.append((test_file, timeout))
+                return True
+
+            mutation_probe.run_suite = fake_suite
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = mutation_probe.run_js_probe(args, src)
+            finally:
+                mutation_probe.FE_DIR = old_fe
+                mutation_probe._is_syntactically_valid = old_valid
+                mutation_probe.run_suite = old_suite
+            # 临时目录名每次不同，输出比对前统一遮掉，只比较行为。
+            rel_root = root.relative_to(REPO_ROOT).as_posix()
+
+            def masked(text: str) -> str:
+                return text.replace(str(root), "<ROOT>").replace(rel_root, "<ROOT>")
+
+            return (code, masked(out.getvalue()), masked(err.getvalue()),
+                    src.read_text(encoding="utf-8"), calls)
+
+    def test_missing_test_file_exits_2_before_baseline(self):
+        code, out, err, after, calls = self._run_probe(
+            "src/missing.spec.ts", baseline=True)
+        self.assertEqual(code, 2)
+        self.assertIn("--test", err)
+        self.assertIn("relative to apps/webui/frontend", err)
+        self.assertIn("apps/webui/frontend/src/missing.spec.ts", err)
+        self.assertNotIn("baseline is red", out + err)
+        self.assertNotIn("baseline:", out)
+        self.assertEqual(calls, [], "测试文件不存在时不应跑 baseline / vitest")
+        self.assertEqual(after, self.SOURCE)
+
+    def test_root_prefixed_and_relative_paths_are_equivalent(self):
+        runs = []
+        for given in ("src/foo.spec.ts", "apps/webui/frontend/src/foo.spec.ts",
+                      "src\\foo.spec.ts", "apps\\webui\\frontend\\src\\foo.spec.ts"):
+            with self.subTest(given=given):
+                code, out, err, after, calls = self._run_probe(
+                    given, baseline=True, create_test=True)
+                self.assertEqual(code, 0, err)
+                self.assertIn("  test: apps/webui/frontend/src/foo.spec.ts", out)
+                self.assertEqual(after, self.SOURCE)
+                self.assertTrue(calls, "应跑 baseline 与变异轮")
+                self.assertEqual({test_file for test_file, _ in calls},
+                                 {"src/foo.spec.ts"})
+                runs.append((code, out, err))
+        self.assertTrue(runs)
+        for run in runs[1:]:
+            self.assertEqual(runs[0], run, "两种写法行为应完全一致")
+
+    def test_root_prefixed_missing_reports_canonical_path(self):
+        code, out, err, after, calls = self._run_probe(
+            "apps/webui/frontend/src/missing.spec.ts", baseline=True)
+        self.assertEqual(code, 2)
+        self.assertIn("apps/webui/frontend/src/missing.spec.ts", err)
+        self.assertIn("relative to apps/webui/frontend", err)
+        self.assertNotIn("baseline is red", out + err)
+        self.assertEqual(calls, [])
+        self.assertEqual(after, self.SOURCE)
+
+    def test_paths_outside_frontend_base_are_rejected_before_baseline(self):
+        for bad in ("/etc/passwd", "../outside.spec.ts", "src/../../outside.spec.ts",
+                    "C:/x.spec.ts", "C:\\x.spec.ts"):
+            with self.subTest(path=bad):
+                code, out, err, after, calls = self._run_probe(bad, baseline=True)
+                self.assertEqual(code, 2)
+                self.assertIn("--test", err)
+                self.assertIn("relative to apps/webui/frontend", err)
+                self.assertNotIn("baseline is red", out + err)
+                self.assertEqual(calls, [])
+                self.assertEqual(after, self.SOURCE)
+
+
+class JsTestPathCli(unittest.TestCase):
+    """#1260：CLI 传错 --test 时在 vitest 前 exit 2，不再误报 baseline red。"""
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"), *argv],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+
+    def test_missing_test_path_exits_2_with_clear_error(self):
+        result = self._run([
+            "apps/webui/frontend/src/composables/orderReprice.ts",
+            "--test",
+            "apps/webui/frontend/src/composables/__tests__/no-such-1260.spec.ts",
+            "--baseline",
+        ])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--test", result.stderr)
+        self.assertIn("relative to apps/webui/frontend", result.stderr)
+        self.assertIn(
+            "apps/webui/frontend/src/composables/__tests__/no-such-1260.spec.ts",
+            result.stderr,
+        )
+        self.assertNotIn("baseline is red", result.stdout + result.stderr)
+        self.assertNotIn("baseline:", result.stdout)
+        self.assertNotIn("全部变异被杀死", result.stdout)
+
+    def test_help_documents_test_path_base_and_prefix(self):
+        result = self._run(["--help"])
+        self.assertEqual(result.returncode, 0)
+        # argparse 会按宽度折行，先合并空白再断言短语，避免断言受折行位置影响。
+        help_text = " ".join(result.stdout.split())
+        self.assertIn("相对 apps/webui/frontend", help_text)
+        self.assertIn("apps/webui/frontend/ 前缀", help_text)
 
 
 class FocusCliValidation(unittest.TestCase):

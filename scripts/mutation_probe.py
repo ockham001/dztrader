@@ -22,6 +22,7 @@
 对指定文件的**判定类 token**做确定性变异（不改语义等价的地方），每变异一次跑一次
 相关测试文件，统计「存活变异」（测试没抓到）与「被杀死」（测试抓到了）：
 
+    # --test 相对 apps/webui/frontend；也接受 apps/webui/frontend/ 前缀的仓根相对路径
     python3 scripts/mutation_probe.py src/composables/orderReprice.ts \\
         --test src/composables/__tests__/orderReprice.spec.ts --max 20
 
@@ -44,6 +45,7 @@
 ## 用法
 
     # JS/TS（默认）——只支持纯 .ts/.js/.tsx 模块；.vue/.svelte SFC 直接 exit 2
+    # --test 相对 apps/webui/frontend；也接受带 apps/webui/frontend/ 前缀的仓根相对路径
     python3 scripts/mutation_probe.py <源文件> --test <测试文件> [--max N] [--baseline]
 
     # C++（#684）
@@ -76,8 +78,9 @@ JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）�
 ## 退出码
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
-    2 = 参数/环境错误，基线测试不绿，源文件是 .vue/.svelte SFC（不支持），
-        或 JS 分支 0 个有效变异（无结论），或聚焦范围内 0 候选（无结论）
+    2 = 参数/环境错误，基线测试不绿，--test 指向的测试文件不存在或写法无效，
+        源文件是 .vue/.svelte SFC（不支持），或 JS 分支 0 个有效变异（无结论），
+        或聚焦范围内 0 候选（无结论）
     3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
@@ -119,10 +122,11 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FE_DIR = REPO_ROOT / "apps" / "webui" / "frontend"
+FE_DIR_REL = Path("apps") / "webui" / "frontend"
+FE_DIR = REPO_ROOT / FE_DIR_REL
 @dataclass(frozen=True)
 class Mutation:
     """一处可变异点：原文片段 → 变异片段。"""
@@ -1591,8 +1595,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="变异探针：改坏实现，看测试抓不抓得到（JS/TS 路径只支持纯 .ts/.js/.tsx "
                     "模块，不支持 .vue/.svelte SFC，遇到 SFC 直接 exit 2）",
-        epilog="JS/TS 用法: mutation_probe.py <源文件(.ts/.js/.tsx)> --test <测试文件> "
-               "[--baseline]（SFC 不支持，直接 exit 2）\n"
+        epilog="JS/TS 用法: mutation_probe.py <源文件(.ts/.js/.tsx)> "
+               "--test <测试文件，相对 apps/webui/frontend；也可带 apps/webui/frontend/ "
+               "前缀，自动归一化> [--baseline]（SFC 不支持，直接 exit 2）\n"
                "C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
                "[--build-dir build/linux/x86_64/Release]\n"
                "聚焦改动区域（两分支通用）: --lines START-END 或 --changed-from <ref> "
@@ -1601,7 +1606,8 @@ def main() -> int:
     ap.add_argument("source", help="要变异的源文件（相对仓库根或绝对路径）")
     ap.add_argument("--lang", choices=("js", "cpp"), default="js",
                     help="目标语言（默认 js，行为与 #684 之前一致）")
-    ap.add_argument("--test", help="对应的测试文件（JS 侧必填；相对 apps/webui/frontend）")
+    ap.add_argument("--test", help="对应的测试文件（JS 侧必填；相对 apps/webui/frontend；"
+                                   "也接受带 apps/webui/frontend/ 前缀的仓根相对路径）")
     ap.add_argument("--target", help="C++ 侧的 cmake 测试 target（如 dzsysmon_config_test）")
     ap.add_argument("--build-dir",
                     help="C++ 侧构建目录（默认探测 build/*/x86_64/Release）")
@@ -1643,7 +1649,8 @@ def main() -> int:
 
     if not args.test:
         print("error: --test is required for the JS/TS path", file=sys.stderr)
-        print("usage: mutation_probe.py <源文件> --test <测试文件> [--baseline]", file=sys.stderr)
+        print("usage: mutation_probe.py <源文件> --test <测试文件，相对 apps/webui/frontend> "
+              "[--baseline]", file=sys.stderr)
         return 2
     return run_js_probe(args, src)
 
@@ -1699,13 +1706,56 @@ def _js_pre_result_note(*, syntax_checked: int, syntax_unavailable: int,
     return None
 
 
+def resolve_js_test_path(test_arg: str) -> str:
+    """把 JS `--test` 参数归一化为相对 apps/webui/frontend 的 POSIX 路径（#1260）。
+
+    接受两种写法：相对 frontend 基准（`src/...spec.ts`）与带仓根前缀
+    （`apps/webui/frontend/src/...spec.ts`）；反斜杠分隔符统一归一化为 `/`。
+    绝对路径、空值或含 `..` 的路径（防止越过 frontend 基准）抛 ValueError
+    （调用方按参数错误 exit 2）。只做路径归一化，不检查文件存在。
+    """
+    candidate = test_arg.strip().replace("\\", "/")
+    base = FE_DIR_REL.as_posix()
+    if not candidate:
+        raise ValueError(f"--test is empty; expected a path relative to {base}")
+    while candidate.startswith("./"):
+        candidate = candidate[2:]
+    prefix = base + "/"
+    if candidate.startswith(prefix):
+        candidate = candidate[len(prefix):]
+    if candidate.startswith("/") or (len(candidate) > 1 and candidate[1] == ":"):
+        raise ValueError(f"--test must be relative to {base}: {test_arg!r}")
+    normalized = PurePosixPath(candidate)
+    if not normalized.parts or ".." in normalized.parts:
+        raise ValueError(f"--test must be relative to {base}: {test_arg!r}")
+    return normalized.as_posix()
+
+
 def run_js_probe(args: argparse.Namespace, src: Path) -> int:
-    """JS/TS 分支（#1087：SFC 在一切之前拒绝、0 有效变异 exit 2；其余同 #684 之前）。"""
+    """JS/TS 分支（#1087：SFC 在一切之前拒绝、0 有效变异 exit 2；#1260：--test
+    路径先归一化并校验存在；其余同 #684 之前）。
+    """
     original_text = src.read_text(encoding="utf-8")
     # SFC 拒绝必须在 node_modules 检查与 baseline 之前（#1087）。
     sfc_reason = _sfc_unsupported_reason(src, original_text)
     if sfc_reason is not None:
         print(f"error: {sfc_reason}", file=sys.stderr)
+        return 2
+
+    # --test 路径校验同样在 node_modules 检查与 baseline 之前（#1260）：传错路径时
+    # 直接报参数错误，不能等到 vitest 基线变红再报误导性的「baseline is red」。
+    try:
+        test_rel = resolve_js_test_path(args.test)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    test_file = FE_DIR / test_rel
+    if not test_file.is_file():
+        print(f"error: test file not found: {FE_DIR_REL.as_posix()}/{test_rel} "
+              f"(resolved to {test_file})", file=sys.stderr)
+        print(f"hint: --test is relative to {FE_DIR_REL.as_posix()}; pass "
+              f"\"{test_rel}\" or \"{FE_DIR_REL.as_posix()}/{test_rel}\"",
+              file=sys.stderr)
         return 2
 
     if not (FE_DIR / "node_modules").is_dir():
@@ -1729,7 +1779,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
             total_candidates=len(mutations), focus_ranges=focus_ranges,
             focused_count=len(focused), will_try=will_try, focus_note=focus_note):
         print(line)
-    print(f"  test: apps/webui/frontend/{args.test}")
+    print(f"  test: {FE_DIR_REL.as_posix()}/{test_rel}")
     if focus_ranges is not None and not focused:
         print(FOCUS_EMPTY_MESSAGE)
         print(focus_empty_error(len(mutations)), file=sys.stderr)
@@ -1738,7 +1788,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
 
     if args.baseline:
         print("  baseline: running on unmodified source ...", end=" ", flush=True)
-        if not run_suite(args.test, args.per_test_timeout):
+        if not run_suite(test_rel, args.per_test_timeout):
             print("RED")
             print("error: baseline is red; a surviving mutant would prove nothing", file=sys.stderr)
             return 2
@@ -1773,7 +1823,7 @@ def run_js_probe(args: argparse.Namespace, src: Path) -> int:
 
         src.write_text(mutated_text, encoding="utf-8")
         try:
-            green = run_suite(args.test, args.per_test_timeout)
+            green = run_suite(test_rel, args.per_test_timeout)
         except subprocess.TimeoutExpired:
             green = False
         finally:
