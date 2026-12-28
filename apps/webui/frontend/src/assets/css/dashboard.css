@@ -199,12 +199,16 @@
    靠上方 .dashboard-panel .ds-table thead th（特异性更高）压住才没生效；收进面板
    作用域后两者同特异性，后出现的这条会覆盖掉上方规则 —— 表头背景与分割线颜色改由
    这里决定（#347 实测：分割线 #F5F5F5 → #E5E5E5）。同一属性只能保留一处定义。 */
+/* #1232：三表（持仓 / 资金 / 委托）水平内边距统一 12px×2 = 24px（--spacer-10 ×2 =
+   COLUMN_CELL_HORIZONTAL_PADDING，与 TableTextCell 的 maxWidth = 列宽 − 24 同源），
+   table-layout: auto 下声明宽才等于渲染宽、冻结列 left 偏移不与首列渲染宽错位。
+   此前持仓表的 `.dashboard-panel--position` 特例覆盖随 #1232 删除，三表共用本规则。 */
 .dashboard-panel .ds-table thead th {
   font-weight: var(--body-xs-strong-font-weight);
   font-size: var(--body-xs-strong-font-size);
   color: var(--text-secondary);
   white-space: nowrap;
-  padding: 0 var(--spacer-12);
+  padding: 0 var(--spacer-10);
   height: 28px;
   text-align: left;
   text-transform: none;
@@ -217,26 +221,14 @@
    border-neutral-l1 就会把分割线颜色换掉（#347 视觉回归）。分割线颜色统一由
    上方「面板内表格背景/边框覆盖」段决定。 */
 .dashboard-panel .ds-table--dense tbody td {
-  padding: var(--spacer-6) var(--spacer-12);
+  padding: var(--spacer-6) var(--spacer-10);
   white-space: nowrap;
 }
 
 /* 正常行间距 — 资金表（仅面板内） */
 .dashboard-panel .ds-table--normal tbody td {
-  padding: var(--spacer-6) var(--spacer-12);
+  padding: var(--spacer-6) var(--spacer-10);
   white-space: nowrap;
-}
-
-/* #1231：持仓表水平内边距与共享列宽引擎 / TableTextCell 同源（--spacer-10 = 12px ×2 = 24px，
-   与 COLUMN_CELL_HORIZONTAL_PADDING 一致）。table-layout: auto 下，内容驱动 / 窄覆盖列的
-   min-content = 内容(min(文本宽, width − 内边距)) + 真实内边距；内边距大于引擎内边距时
-   列会被渲染成声明宽 + 超出量，双冻结列的 left 偏移（取引擎宽）就会与首列渲染宽错位重叠。
-   持仓表是首个双冻结列，先在本表对齐；不用 !important，靠 `.dashboard-panel--position`
-   叠加类把特异性抬到 (0,3,2) 压过表头 / 紧凑行两条基础 padding 规则。 */
-.dashboard-panel.dashboard-panel--position .ds-table thead th,
-.dashboard-panel.dashboard-panel--position .ds-table tbody td {
-  padding-left: var(--spacer-10);
-  padding-right: var(--spacer-10);
 }
 
 /* ===== 单元格对齐（仅面板内） ===== */
@@ -256,13 +248,14 @@
    因此上方的 bg-card 胜出；收进面板作用域后两者同特异性，若保留 bg-base-default
    就会把冻结列刷成白底（#347 实测回归）。背景语义归属统一由上方那段决定。
 
-   #1231：持仓表两列冻结 + 动态偏移契约——
+   #1231 / #1232：持仓表两列冻结（动态偏移）；委托「合约」/ 资金「账户」固定核心首列单列
+   冻结（不绑 `--frozen-column-offset`，回退 0 即吸左）——
    - `left` 不写死像素，由内联 `--frozen-column-offset` 给出（首列 0px / 回退 0；第 2 列 =
      首列渲染宽，随列宽引擎自适应 / 拖拽 / 键盘覆盖同步更新）；
    - `box-sizing: border-box`：content-box 会把水平 padding 加到声明宽度之外（声明宽不代表
-     渲染宽，冻结列 sticky left 与渲染宽必然错位）；border-box 下声明宽度即渲染宽度，配合本表
-     上方 #1231 的 24px 水平内边距与 TableTextCell `maxWidth = width − 24` 同源，第二列 left
-     才能与首列无缝衔接；
+     渲染宽，冻结列 sticky left 与渲染宽必然错位）；border-box 下声明宽度即渲染宽度，配合上方
+     #1232 三表共享的 24px 水平内边距与 TableTextCell `maxWidth = width − 24` 同源，第二列
+     left 才能与首列无缝衔接；
    - 层叠契约：thead 行 z-index 3 > 冻结 td z-index 2 > 普通 td；冻结表头格在表头上下文内
      z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）。 */
 .dashboard-panel .ds-table th.frozen,
@@ -376,13 +369,6 @@
   .dashboard-panel--position .dashboard-panel__op-col,
   .dashboard-panel--orders .dashboard-panel__op-col {
     display: table-cell;
-  }
-  /* #1122：委托表把「操作」列排到首位且触摸主指针下它实际显示为首列时，由操作列承担首列
-     吸附；紧随其后的备选冻结列（DashboardView 同时标了 frozen）解除吸附，避免两列叠在 left:0 */
-  .dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen,
-  .dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen {
-    position: static;
-    z-index: auto;
   }
 }
 
@@ -815,10 +801,6 @@
    天然胜出，改类名后必须显式补前缀（#346 实测：不补则颜色回落到 --text-secondary）。 */
 .dashboard-panel .ds-table td.cell-text--secondary { color: var(--text-secondary); }
 .dashboard-panel .ds-table td.cell-muted { color: var(--text-tertiary); }
-/* 均价列原内联是 `avgPrice === '--' ? tertiary : 'inherit'`：非占位符时显式 inherit，
-   绕开 .ds-table td 的 --text-secondary。取值不变、只搬家（#346）。
-   特异性必须 ≥ `.ds-table td`（0,1,1），否则会被组件库的 td 颜色规则压回去。 */
-.dashboard-panel .ds-table td.cell-inherit { color: inherit; }
 /* 居中单元格。必须带 .dashboard- 前缀作用域：本文件经 main.ts 全局导入，
    无前缀的通用类名会外溢到其它视图（#347 的同类教训，见本文件表格段注释）。 */
 .dashboard-panel .ds-table td.cell-center { text-align: center; }
@@ -963,9 +945,9 @@
    委托 / 资金两表（#1122）与持仓表（#1177）接入列状态机制：表头带 `dashboard-panel__th`
    （共享列宽手柄的定位锚点）。列宽手柄本身自 #1175 起是共享组件 `ColumnResizeHandle.vue` +
    components.css 的 `.ds-col-resizer`（拖拽 / 键盘微调 / 双击重置），三表共用同一组件，本文件
-   不定义仪表盘专用列宽手柄规则。非冻结表头用 relative 作绝对定位锚点；冻结列（#1231 持仓表
-   前两列，后续 #1232 委托 / 资金固定核心首列）自身是 sticky（已形成定位包含块），不得被
-   relative 覆盖（否则冻结列不再吸左，压掉 #1121 / #1231 规则）。 */
+    不定义仪表盘专用列宽手柄规则。非冻结表头用 relative 作绝对定位锚点；冻结列（#1231 持仓表
+    前两列、#1232 委托合约 / 资金账户固定核心首列）自身是 sticky（已形成定位包含块），不得
+    被 relative 覆盖（否则冻结列不再吸左，压掉 #1121 / #1231 规则）。 */
 .dashboard-panel .ds-table thead th.dashboard-panel__th {
   position: relative;
 }

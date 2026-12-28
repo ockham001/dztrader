@@ -443,17 +443,30 @@ describe('DashboardView', () => {
   // ===== #1122：仪表盘委托 / 资金表列定制（父票 #1117；契约 rest §4「列定制」）=====
   // #1177：持仓表列定制并入本 describe（复用列设置 / 同步 helper 与独立测宽 oracle）
   describe('#1122 仪表盘列定制（委托 / 资金两表；#1177 持仓表并入）', () => {
-    /** 声明顺序（= 默认生效顺序）；「操作」列仅 admin 时进入可用列集合、追加末位 */
+    /**
+     * 声明顺序（= 默认生效顺序）；「操作」列仅 admin 时进入可用列集合、追加末位。
+     * #1232：委托「合约」（`orderContract`）与资金「账户」（`fundAccount`）是固定核心首列
+     * （不进对话框 / order / visible），可调列各自 8 列。
+     */
     const ORDERS_KEYS = [
-      'contract', 'source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status',
+      'source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status',
     ]
     const ORDERS_KEYS_ADMIN = [...ORDERS_KEYS, 'action']
-    const ORDERS_LABELS = ['合约', '来源', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态']
+    const ORDERS_LABELS = ['来源', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态']
     const ORDERS_LABELS_ADMIN = [...ORDERS_LABELS, '操作']
+    const ORDER_CORE_HEAD_KEYS = ['orderContract'] as const
+    /** 含固定核心首列的完整表头 / 单元格 key 与标签（订单：合约在最前） */
+    const ORDER_HEAD_KEYS = ['orderContract', ...ORDERS_KEYS]
+    const ORDER_HEAD_KEYS_ADMIN = [...ORDER_HEAD_KEYS, 'action']
+    const ORDER_HEAD_LABELS = ['合约', ...ORDERS_LABELS]
+    const ORDER_HEAD_LABELS_ADMIN = [...ORDER_HEAD_LABELS, '操作']
     const FUNDS_KEYS = [
-      'account', 'status', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+      'status', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
     ]
-    const FUNDS_LABELS = ['账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金']
+    const FUNDS_LABELS = ['状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金']
+    const FUND_CORE_HEAD_KEYS = ['fundAccount'] as const
+    const FUND_HEAD_KEYS = ['fundAccount', ...FUNDS_KEYS]
+    const FUND_HEAD_LABELS = ['账户', ...FUNDS_LABELS]
     /** 仪表盘三表（资金 / 委托 / 持仓）没有导出：传入不含「导出」承诺的引导文案（L1 约定原文） */
     const DASHBOARD_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
 
@@ -465,22 +478,44 @@ describe('DashboardView', () => {
     }
 
     /**
-     * 持仓表固定核心 4 列 key（#1231）：核心列表头也带 `dashboard-positions-head-<key>` 钩子，
-     * 但它们不在可调列顺序 / 列设置里，`headKeys(..., 'positions')` 只返回可调列生效顺序。
+     * 三表固定核心列 key：核心列也带 `dashboard-<panel>-head-<key>` 钩子，但它们不在可调列
+     * 顺序 / 列设置里，`headKeys(..., panel)` 只返回可调列生效顺序（#1231 持仓 4 列；
+     * #1232 委托「合约」/ 资金「账户」各 1 列）。
      */
-    const POSITION_CORE_HEAD_KEYS: readonly string[] = ['instrument', 'diff', 'accountNet', 'strategyNet']
+    const CORE_HEAD_KEYS: Record<Panel, readonly string[]> = {
+      positions: ['instrument', 'diff', 'accountNet', 'strategyNet'],
+      orders: ORDER_CORE_HEAD_KEYS,
+      funds: FUND_CORE_HEAD_KEYS,
+    }
 
-    /** 当前生效顺序的可调表头 key（按 DOM 顺序读表头钩子；持仓表排除固定核心列） */
+    /** 当前生效顺序的可调表头 key（按 DOM 顺序读表头钩子；排除固定核心列） */
     function headKeys(wrapper: DashboardWrapper, panel: Panel): string[] {
       const prefix = `dashboard-${panel}-head-`
       const panelClass = panelClassOf(panel)
       return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="${prefix}"]`)
         .map(th => (th.attributes('data-test') ?? '').replace(prefix, ''))
-        .filter(key => !(panel === 'positions' && POSITION_CORE_HEAD_KEYS.includes(key)))
+        .filter(key => !CORE_HEAD_KEYS[panel].includes(key))
     }
 
-    /** 表头可见文本（resizer 无文本，应只有列标签本身） */
+    /** 含固定核心列的完整表头 key（按 DOM 顺序） */
+    function allHeadKeys(wrapper: DashboardWrapper, panel: Panel): string[] {
+      const prefix = `dashboard-${panel}-head-`
+      const panelClass = panelClassOf(panel)
+      return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="${prefix}"]`)
+        .map(th => (th.attributes('data-test') ?? '').replace(prefix, ''))
+    }
+
+    /** 表头可见文本（resizer 无文本，应只有列标签本身；排除固定核心列） */
     function headLabels(wrapper: DashboardWrapper, panel: Panel): string[] {
+      const panelClass = panelClassOf(panel)
+      const prefix = `dashboard-${panel}-head-`
+      return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="${prefix}"]`)
+        .filter(th => !CORE_HEAD_KEYS[panel].includes((th.attributes('data-test') ?? '').replace(prefix, '')))
+        .map(th => th.text())
+    }
+
+    /** 含固定核心列的完整表头可见文本（按 DOM 顺序） */
+    function allHeadLabels(wrapper: DashboardWrapper, panel: Panel): string[] {
       const panelClass = panelClassOf(panel)
       return wrapper.findAll(`.dashboard-panel--${panelClass} thead th[data-test^="dashboard-${panel}-head-"]`)
         .map(th => th.text())
@@ -491,6 +526,14 @@ describe('DashboardView', () => {
     type RowWrapper = Omit<DOMWrapper<Element>, 'exists'>
 
     function rowCellKeys(row: RowWrapper, panel: Panel): string[] {
+      const prefix = `dashboard-${panel}-cell-`
+      return row.findAll(`td[data-test^="${prefix}"]`)
+        .map(td => (td.attributes('data-test') ?? '').replace(prefix, ''))
+        .filter(key => !CORE_HEAD_KEYS[panel].includes(key))
+    }
+
+    /** 含固定核心列的完整数据行单元格 key（按 DOM 顺序） */
+    function allRowCellKeys(row: RowWrapper, panel: Panel): string[] {
       const prefix = `dashboard-${panel}-cell-`
       return row.findAll(`td[data-test^="${prefix}"]`)
         .map(td => (td.attributes('data-test') ?? '').replace(prefix, ''))
@@ -623,14 +666,17 @@ describe('DashboardView', () => {
 
       expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
       expect(headLabels(w, 'orders')).toEqual(ORDERS_LABELS_ADMIN)
+      expect(allHeadKeys(w, 'orders')).toEqual(ORDER_HEAD_KEYS_ADMIN)
+      expect(allHeadLabels(w, 'orders')).toEqual(ORDER_HEAD_LABELS_ADMIN)
       for (const orderRow of rows) {
         expect(rowCellKeys(orderRow, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
+        expect(allRowCellKeys(orderRow, 'orders')).toEqual(ORDER_HEAD_KEYS_ADMIN)
       }
-      expect(cell(row, 'orders', 'contract').text()).toContain('rb2601')
-      expect(cell(row, 'orders', 'contract').find('.order-status-icon').exists()).toBe(true)
+      expect(cell(row, 'orders', 'orderContract').text()).toContain('rb2601')
+      expect(cell(row, 'orders', 'orderContract').find('.order-status-icon').exists()).toBe(true)
 
-      const labels = new Map(ORDERS_KEYS_ADMIN.map((key, index) => [key, ORDERS_LABELS_ADMIN[index]!]))
-      for (const key of ORDERS_KEYS_ADMIN) {
+      const labels = new Map(ORDER_HEAD_KEYS_ADMIN.map((key, index) => [key, ORDER_HEAD_LABELS_ADMIN[index]!]))
+      for (const key of ORDER_HEAD_KEYS_ADMIN) {
         const th = w.get(`[data-test="dashboard-orders-head-${key}"]`)
         const label = labels.get(key)!
         // th.text() 只有列标签（resizer 是空 span，不得把文本混进表头文案）
@@ -653,19 +699,26 @@ describe('DashboardView', () => {
         }
       }
 
-      // 首列 frozen 跟随当前第一个可见列：默认是合约列（表头 + 数据单元格）
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(row, 'orders', 'contract').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      for (const key of ORDERS_KEYS_ADMIN.slice(1)) {
+      // #1232：固定核心首列「合约」始终 frozen（单列冻结 → 不带 frozen-last、不绑动态偏移变量）；
+      // 其余可调列（含排到首位的操作列）一律不冻结
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes()).not.toContain('frozen-last')
+      expect(cell(row, 'orders', 'orderContract').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'cell-text', 'dashboard-panel__cell-strong']))
+      expect(cell(row, 'orders', 'orderContract').classes()).not.toContain('frozen-last')
+      expect((w.get('[data-test="dashboard-orders-head-orderContract"]').element as HTMLElement).style
+        .getPropertyValue('--frozen-column-offset')).toBe('')
+      expect((cell(row, 'orders', 'orderContract').element as HTMLElement).style
+        .getPropertyValue('--frozen-column-offset')).toBe('')
+      for (const key of ORDERS_KEYS_ADMIN) {
         expect(w.get(`[data-test="dashboard-orders-head-${key}"]`).classes()).not.toContain('frozen')
         expect(cell(row, 'orders', key).classes()).not.toContain('frozen')
       }
       w.unmount()
     })
 
-    it('资金表数据驱动：表头 / 数据单元格按列定义渲染（key、标签、列宽手柄、首列冻结）', async () => {
+    it('资金表数据驱动：表头 / 数据单元格按列定义渲染（key、标签、列宽手柄、固定首列冻结）', async () => {
       vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
         account({ account_id: 'acc_a' }),
         account({ account_id: 'acc_b', seq: 11 }),
@@ -677,15 +730,19 @@ describe('DashboardView', () => {
 
       expect(headKeys(w, 'funds')).toEqual(FUNDS_KEYS)
       expect(headLabels(w, 'funds')).toEqual(FUNDS_LABELS)
+      expect(allHeadKeys(w, 'funds')).toEqual(FUND_HEAD_KEYS)
+      expect(allHeadLabels(w, 'funds')).toEqual(FUND_HEAD_LABELS)
       for (const fundRowEl of rows) {
         expect(rowCellKeys(fundRowEl, 'funds')).toEqual(FUNDS_KEYS)
+        expect(allRowCellKeys(fundRowEl, 'funds')).toEqual(FUND_HEAD_KEYS)
       }
-      expect(cell(row, 'funds', 'account').text()).toBe('acc_a')
+      expect(cell(row, 'funds', 'fundAccount').text()).toBe('acc_a')
+      expect(cell(row, 'funds', 'fundAccount').attributes('title')).toBe('acc_a')
       // 状态列仍是既有 StatusIndicator（fund-status 钩子保留）
       expect(cell(row, 'funds', 'status').find('[data-test="fund-status"]').exists()).toBe(true)
 
-      const labels = new Map(FUNDS_KEYS.map((key, index) => [key, FUNDS_LABELS[index]!]))
-      for (const key of FUNDS_KEYS) {
+      const labels = new Map(FUND_HEAD_KEYS.map((key, index) => [key, FUND_HEAD_LABELS[index]!]))
+      for (const key of FUND_HEAD_KEYS) {
         const th = w.get(`[data-test="dashboard-funds-head-${key}"]`)
         const label = labels.get(key)!
         expect(th.text()).toBe(label)
@@ -705,11 +762,18 @@ describe('DashboardView', () => {
         }
       }
 
-      expect(w.get('[data-test="dashboard-funds-head-account"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(row, 'funds', 'account').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      for (const key of FUNDS_KEYS.slice(1)) {
+      // #1232：固定核心首列「账户」始终 frozen（单列冻结 → 不带 frozen-last、不绑动态偏移变量）
+      expect(w.get('[data-test="dashboard-funds-head-fundAccount"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(w.get('[data-test="dashboard-funds-head-fundAccount"]').classes()).not.toContain('frozen-last')
+      expect(cell(row, 'funds', 'fundAccount').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'cell-text', 'dashboard-panel__cell-strong']))
+      expect(cell(row, 'funds', 'fundAccount').classes()).not.toContain('frozen-last')
+      expect((w.get('[data-test="dashboard-funds-head-fundAccount"]').element as HTMLElement).style
+        .getPropertyValue('--frozen-column-offset')).toBe('')
+      expect((cell(row, 'funds', 'fundAccount').element as HTMLElement).style
+        .getPropertyValue('--frozen-column-offset')).toBe('')
+      for (const key of FUNDS_KEYS) {
         expect(w.get(`[data-test="dashboard-funds-head-${key}"]`).classes()).not.toContain('frozen')
         expect(cell(row, 'funds', key).classes()).not.toContain('frozen')
       }
@@ -794,7 +858,7 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('上移 / 下移：对话框 / 表头 / 数据行 DOM 顺序同步；首列 frozen 跟随当前第一个可见列', async () => {
+    it('上移 / 下移：对话框 / 表头 / 数据行 DOM 顺序同步（固定核心首列始终在最前且冻结）', async () => {
       const w = await mountWithRows()
       const row = w.get('[data-test="dashboard-order-row"]')
       await openSettings(w, 'orders')
@@ -803,11 +867,13 @@ describe('DashboardView', () => {
       await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
       await nextTick()
       const priceUp = [
-        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+        'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
       ]
       expect(dialogColumnKeys()).toEqual(priceUp)
       expect(headKeys(w, 'orders')).toEqual(priceUp)
       expect(rowCellKeys(row, 'orders')).toEqual(priceUp)
+      expect(allHeadKeys(w, 'orders')).toEqual(['orderContract', ...priceUp])
+      expect(allRowCellKeys(row, 'orders')).toEqual(['orderContract', ...priceUp])
 
       // 下移回原位
       await bodyDom().get('[data-test="td-column-down-price"]').trigger('click')
@@ -816,61 +882,50 @@ describe('DashboardView', () => {
       expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
       expect(rowCellKeys(row, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
 
-      // 来源上移到首位：frozen frozen-last 从合约列转到来源列（表头 + 数据单元格同步）
-      await bodyDom().get('[data-test="td-column-up-source"]').trigger('click')
+      // 账户上移到可调列首位：核心合约列仍在最前且冻结，可调列不冻结（无动态首列冻结）
+      await bodyDom().get('[data-test="td-column-up-account"]').trigger('click')
       await nextTick()
-      const sourceFirst = [
-        'source', 'contract', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action',
+      const accountFirst = [
+        'account', 'source', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action',
       ]
-      expect(headKeys(w, 'orders')).toEqual(sourceFirst)
-      expect(rowCellKeys(row, 'orders')).toEqual(sourceFirst)
-      expect(w.get('[data-test="dashboard-orders-head-source"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(row, 'orders', 'source').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes()).not.toContain('frozen')
-      expect(cell(row, 'orders', 'contract').classes()).not.toContain('frozen')
+      expect(headKeys(w, 'orders')).toEqual(accountFirst)
+      expect(rowCellKeys(row, 'orders')).toEqual(accountFirst)
+      expect(allHeadKeys(w, 'orders')).toEqual(['orderContract', ...accountFirst])
+      expect(w.get('[data-test="dashboard-orders-head-account"]').classes()).not.toContain('frozen')
+      expect(cell(row, 'orders', 'account').classes()).not.toContain('frozen')
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(cell(row, 'orders', 'orderContract').classes()).toContain('frozen')
 
-      // 下移恢复：冻结回到合约列
-      await bodyDom().get('[data-test="td-column-down-source"]').trigger('click')
+      // 下移恢复
+      await bodyDom().get('[data-test="td-column-down-account"]').trigger('click')
       await nextTick()
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-
-      // 隐藏当前首列：frozen frozen-last 跟随到下一个第一个可见列（来源）
-      await bodyDom().get('[data-test="td-column-visible-contract"]').trigger('change')
-      await nextTick()
-      expect(headKeys(w, 'orders')[0]).toBe('source')
-      expect(w.get('[data-test="dashboard-orders-head-source"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(row, 'orders', 'source').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      await bodyDom().get('[data-test="td-column-visible-contract"]').trigger('change')
-      await nextTick()
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS_ADMIN)
       await closeSettings()
 
-      // 资金表同样按生效顺序重排（状态上移到首位）
+      // 资金表同样按生效顺序重排（权益上移到首位）：核心账户列仍在最前且冻结
       await openSettings(w, 'funds')
-      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await bodyDom().get('[data-test="td-column-up-balance"]').trigger('click')
       await nextTick()
-      const fundsStatusFirst = [
-        'status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+      const fundsBalanceFirst = [
+        'balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
       ]
-      expect(dialogColumnKeys()).toEqual(fundsStatusFirst)
-      expect(headKeys(w, 'funds')).toEqual(fundsStatusFirst)
+      expect(dialogColumnKeys()).toEqual(fundsBalanceFirst)
+      expect(headKeys(w, 'funds')).toEqual(fundsBalanceFirst)
       const fundRowEl = fundRow(w, 'acc_a')
-      expect(rowCellKeys(fundRowEl, 'funds')).toEqual(fundsStatusFirst)
-      expect(w.get('[data-test="dashboard-funds-head-status"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(fundRowEl, 'funds', 'status').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(rowCellKeys(fundRowEl, 'funds')).toEqual(fundsBalanceFirst)
+      expect(allHeadKeys(w, 'funds')).toEqual(['fundAccount', ...fundsBalanceFirst])
+      expect(allRowCellKeys(fundRowEl, 'funds')).toEqual(['fundAccount', ...fundsBalanceFirst])
+      expect(w.get('[data-test="dashboard-funds-head-balance"]').classes()).not.toContain('frozen')
+      expect(cell(fundRowEl, 'funds', 'balance').classes()).not.toContain('frozen')
+      expect(w.get('[data-test="dashboard-funds-head-fundAccount"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(cell(fundRowEl, 'funds', 'fundAccount').classes()).toContain('frozen')
       await closeSettings()
       w.unmount()
     })
 
-    it('操作列排到首位：实际渲染首列（下一列）仍冻结；下移回第二位后只有首列冻结', async () => {
+    it('操作列排到可调列首位：始终渲染在固定核心列之后且不冻结（不再有下一列备选冻结）', async () => {
       const w = await mountWithRows()
       const row = w.get('[data-test="dashboard-order-row"]')
       await openSettings(w, 'orders')
@@ -881,27 +936,30 @@ describe('DashboardView', () => {
       const actionFirst = ['action', ...ORDERS_KEYS]
       expect(headKeys(w, 'orders')).toEqual(actionFirst)
       expect(rowCellKeys(row, 'orders')).toEqual(actionFirst)
-      // 操作列本身（粗指针下才是实际首列）与紧随其后的备选列同时标冻结；CSS 在 coarse 下
-      // 解除下一列的吸附（dashboardScope.spec 断言），fine pointer 下操作列隐藏、下一列吸左。
+      expect(allHeadKeys(w, 'orders')).toEqual(['orderContract', ...actionFirst])
+      expect(allRowCellKeys(row, 'orders')).toEqual(['orderContract', ...actionFirst])
+      // 操作列排可调列首位也不冻结；核心合约列始终是唯一冻结首列
       expect(w.get('[data-test="dashboard-orders-head-action"]').classes())
-        .toEqual(expect.arrayContaining(['dashboard-panel__op-col', 'frozen', 'frozen-last']))
-      expect(cell(row, 'orders', 'action').classes())
-        .toEqual(expect.arrayContaining(['dashboard-panel__op-col', 'frozen', 'frozen-last']))
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      expect(cell(row, 'orders', 'contract').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
-      for (const key of ORDERS_KEYS.slice(1)) {
+        .toEqual(expect.arrayContaining(['dashboard-panel__op-col']))
+      expect(w.get('[data-test="dashboard-orders-head-action"]').classes()).not.toContain('frozen')
+      expect(cell(row, 'orders', 'action').classes()).toContain('dashboard-panel__op-col')
+      expect(cell(row, 'orders', 'action').classes()).not.toContain('frozen')
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(cell(row, 'orders', 'orderContract').classes()).toContain('frozen')
+      for (const key of ORDERS_KEYS) {
         expect(w.get(`[data-test="dashboard-orders-head-${key}"]`).classes()).not.toContain('frozen')
         expect(cell(row, 'orders', key).classes()).not.toContain('frozen')
       }
 
-      // 操作列下移到第二位：冻结回到唯一首列 contract，操作列不再冻结
+      // 操作列下移一位：仍在可调列内移动，不冻结；核心列不受影响
       await bodyDom().get('[data-test="td-column-down-action"]').trigger('click')
       await nextTick()
-      expect(headKeys(w, 'orders')).toEqual(['contract', 'action', ...ORDERS_KEYS.slice(1)])
-      expect(w.get('[data-test="dashboard-orders-head-contract"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      expect(headKeys(w, 'orders')).toEqual([ORDERS_KEYS[0], 'action', ...ORDERS_KEYS.slice(1)])
+      expect(allHeadKeys(w, 'orders'))
+        .toEqual(['orderContract', ORDERS_KEYS[0], 'action', ...ORDERS_KEYS.slice(1)])
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
       expect(w.get('[data-test="dashboard-orders-head-action"]').classes()).not.toContain('frozen')
       expect(cell(row, 'orders', 'action').classes()).not.toContain('frozen')
       await closeSettings()
@@ -924,7 +982,7 @@ describe('DashboardView', () => {
       expect(stored['dashboard:orders']).toMatchObject({
         version: TABLE_COLUMN_STATE_VERSION,
         order: [
-          'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+          'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
         ],
       })
       expect(stored['dashboard:orders']!.visible).not.toContain('time')
@@ -937,7 +995,7 @@ describe('DashboardView', () => {
 
       const refreshed = await mountWithRows()
       expect(headKeys(refreshed, 'orders')).toEqual([
-        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'status', 'action',
+        'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'status', 'action',
       ])
       expect(refreshed.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
       expect(headKeys(refreshed, 'funds')).toEqual(FUNDS_KEYS.filter(key => key !== 'margin'))
@@ -979,7 +1037,7 @@ describe('DashboardView', () => {
       await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
       await nextTick()
       const movedOrder = [
-        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+        'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
       ]
       const movedVisible = movedOrder.filter(key => key !== 'time')
       expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeUndefined()
@@ -1034,7 +1092,7 @@ describe('DashboardView', () => {
       await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
       await nextTick()
       const previousOrder = [
-        'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+        'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
       ]
       const previousVisible = previousOrder.filter(key => key !== 'time')
       expect(dialogColumnKeys()).toEqual(previousOrder)
@@ -1097,10 +1155,10 @@ describe('DashboardView', () => {
       expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(widerBalanceWidth)
       await openSettings(w, 'funds')
       await bodyDom().get('[data-test="td-column-visible-flow"]').trigger('change')
-      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await bodyDom().get('[data-test="td-column-up-balance"]').trigger('click')
       await nextTick()
       const previousOrder = [
-        'status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+        'balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
       ]
       const previousVisible = previousOrder.filter(key => key !== 'flow')
       expect(dialogColumnKeys()).toEqual(previousOrder)
@@ -1188,7 +1246,7 @@ describe('DashboardView', () => {
       expect(ordersEntry).toMatchObject({
         version: TABLE_COLUMN_STATE_VERSION,
         order: [
-          'contract', 'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
+          'source', 'account', 'direction', 'price', 'filled', 'avgPrice', 'time', 'status', 'action',
         ],
       })
       expect(ordersEntry!.visible).not.toContain('source')
@@ -1196,7 +1254,7 @@ describe('DashboardView', () => {
 
       await openSettings(w, 'funds')
       await bodyDom().get('[data-test="td-column-visible-margin"]').trigger('change')
-      await bodyDom().get('[data-test="td-column-up-status"]').trigger('click')
+      await bodyDom().get('[data-test="td-column-up-balance"]').trigger('click')
       await nextTick()
       await closeSettings()
       await flushPromises()
@@ -1210,7 +1268,7 @@ describe('DashboardView', () => {
       expect(map['dashboard:orders']).toEqual(ordersEntry)
       expect(map['dashboard:funds']).toMatchObject({
         version: TABLE_COLUMN_STATE_VERSION,
-        order: ['status', 'account', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow'],
+        order: ['balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow'],
       })
       expect(map['dashboard:funds']!.visible).not.toContain('margin')
       // 整份键里只有两表各自的条 + 预置的五条 trading-data 条（既不新增也不改写交易数据页偏好）
@@ -1227,7 +1285,7 @@ describe('DashboardView', () => {
     it('登录用户同步（委托表）：GET hydrate 应用远端顺序 / 显隐并保留本地列宽，回声不 PUT；修改只上行 order / visible', async () => {
       loginAs(7)
       const remoteOrder = [
-        'price', 'contract', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action',
+        'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action',
       ]
       const remoteVisible = remoteOrder.filter(key => key !== 'time')
       // 本地已有列宽覆盖（列宽仅本地：hydrate 合并远端顺序 / 显隐时不得清掉）
@@ -1248,8 +1306,11 @@ describe('DashboardView', () => {
       // 远端顺序 / 显隐生效（经 hydrate 同一套规范化）
       expect(headKeys(w, 'orders')).toEqual(remoteVisible)
       expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
-      expect(w.get('[data-test="dashboard-orders-head-price"]').classes())
-        .toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
+      // #1232：固定核心首列「合约」始终在最前且冻结；远端顺序只作用于可调列
+      expect(allHeadKeys(w, 'orders')[0]).toBe('orderContract')
+      expect(w.get('[data-test="dashboard-orders-head-orderContract"]').classes())
+        .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+      expect(w.get('[data-test="dashboard-orders-head-price"]').classes()).not.toContain('frozen')
       // 本地列宽保留（远端只下发 order / visible）
       expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(142)
       expect((cell(w.get('[data-test="dashboard-order-row"]'), 'orders', 'price').element as HTMLElement).style.width)
@@ -1264,11 +1325,11 @@ describe('DashboardView', () => {
       })
       expect(stateMap()['dashboard:orders']).toBeUndefined()
 
-      // 上移「合约」列：只上行 order / visible，不含 widths
+      // 上移「来源」列：只上行 order / visible，不含 widths
       await openSettings(w, 'orders')
-      await bodyDom().get('[data-test="td-column-up-contract"]').trigger('click')
+      await bodyDom().get('[data-test="td-column-up-source"]').trigger('click')
       await flushPromises()
-      const movedOrder = ['contract', 'price', ...remoteOrder.slice(2)]
+      const movedOrder = ['source', 'price', ...remoteOrder.slice(2)]
       const movedVisible = movedOrder.filter(key => remoteVisible.includes(key))
       expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
       const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
@@ -1295,7 +1356,7 @@ describe('DashboardView', () => {
     it('登录用户同步（资金表）：远端顺序 / 显隐生效，修改只上行 dashboard:funds 的 order / visible', async () => {
       loginAs(7)
       const remoteOrder = [
-        'balance', 'account', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+        'balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
       ]
       const remoteVisible = remoteOrder.filter(key => key !== 'flow')
       mockRemote({ 'dashboard:funds': { order: remoteOrder, visible: remoteVisible } })
@@ -1330,7 +1391,7 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('非 admin 挂载：默认 9 列（无操作列），对话框 / 表头 / 数据行都没有 action', async () => {
+    it('非 admin 挂载：默认 8 个可调列（无操作列）+ 固定核心首列，对话框 / 表头 / 数据行都没有 action', async () => {
       useAuthStore().user!.role = 'user'
       const w = await mountWithRows()
       expect(headKeys(w, 'orders')).toEqual(ORDERS_KEYS)
@@ -1395,8 +1456,8 @@ describe('DashboardView', () => {
       const initialRows = w.findAll('[data-test="dashboard-order-row"]')
       expect(initialRows).toHaveLength(2)
       // sort_key 降序：42 在前（挂单），43 在后（终态）
-      expect(cell(initialRows[0]!, 'orders', 'contract').find('.order-status-icon--pending').exists()).toBe(true)
-      expect(cell(initialRows[1]!, 'orders', 'contract').find('.order-status-icon--filled').exists()).toBe(true)
+      expect(cell(initialRows[0]!, 'orders', 'orderContract').find('.order-status-icon--pending').exists()).toBe(true)
+      expect(cell(initialRows[1]!, 'orders', 'orderContract').find('.order-status-icon--filled').exists()).toBe(true)
       expect(initialRows[0]!.attributes('title')).toBe('双击或按 Enter 撤单')
       expect(initialRows[0]!.attributes('tabindex')).toBe('0')
       expect(initialRows[1]!.attributes('title')).toBeUndefined()
@@ -1465,8 +1526,8 @@ describe('DashboardView', () => {
       const w = await mountDashboard()
 
       const online = fundRow(w, 'acc_a')
-      expect(cell(online, 'funds', 'account').text()).toBe('主账户')
-      expect(cell(online, 'funds', 'account').attributes('title')).toBe('acc_a')
+      expect(cell(online, 'funds', 'fundAccount').text()).toBe('主账户')
+      expect(cell(online, 'funds', 'fundAccount').attributes('title')).toBe('acc_a')
       const statusCell = cell(online, 'funds', 'status')
       expect(statusCell.find('[data-test="fund-status"]').classes()).toContain('ds-status--done')
       expect(statusCell.find('.ds-status__text').text()).toBe('已登录')
@@ -1543,9 +1604,9 @@ describe('DashboardView', () => {
       it('内容自适应默认宽度：表头 + 已加载行最宽值按类型基线（资金 / 委托两表各自测量）', async () => {
         const w = await mountWithRows()
 
-        // 委托（两行：rb2601 / ag2602；价格 3500.0；时间 10:00:00）
-        expect(headWidth(w, 'orders', 'contract')).toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
-        expect(headWidth(w, 'orders', 'contract')).toBe(110 + 24)
+        // 委托（两行：rb2601 / ag2602；价格 3500.0；时间 10:00:00）；#1232 合约是固定核心首列
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(110 + 24)
         expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', 'text', ['/manual', '/manual']))
         expect(headWidth(w, 'orders', 'source')).toBe(150 + 24)
         expect(headWidth(w, 'orders', 'price')).toBe(expectedAdaptiveWidth('价格', 'real', ['3500.0']))
@@ -1555,10 +1616,10 @@ describe('DashboardView', () => {
         expect(headWidth(w, 'orders', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未成交', '全部成交']))
         expect(headWidth(w, 'orders', 'status')).toBe(96 + 24)
 
-        // 资金（两行 acc_a / acc_b；权益 1,234,567.89；出入金「入 +50,000.00 / 出 -1,234.50」）
+        // 资金（两行 acc_a / acc_b；权益 1,234,567.89；出入金「入 +50,000.00 / 出 -1,234.50」）；#1232 账户是固定核心首列
         const flowText = '入 +50,000.00 / 出 -1,234.50'
-        expect(headWidth(w, 'funds', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
-        expect(headWidth(w, 'funds', 'account')).toBe(110 + 24)
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(110 + 24)
         expect(headWidth(w, 'funds', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未启动', '未启动']))
         expect(headWidth(w, 'funds', 'status')).toBe(96 + 24)
         expect(headWidth(w, 'funds', 'balance'))
@@ -1568,13 +1629,13 @@ describe('DashboardView', () => {
           .toBe(expectedAdaptiveWidth('出入金', 'text', [flowText, flowText]))
         expect(headWidth(w, 'funds', 'flow')).toBe(218 + 24)
 
-        // 所有默认宽度都落在自适应区间 64–640
-        for (const key of FUNDS_KEYS) {
+        // 所有默认宽度（含固定核心首列）都落在自适应区间 64–640
+        for (const key of FUND_HEAD_KEYS) {
           const width = headWidth(w, 'funds', key)
           expect(width, `funds/${key}`).toBeGreaterThanOrEqual(64)
           expect(width, `funds/${key}`).toBeLessThanOrEqual(640)
         }
-        for (const key of ORDERS_KEYS_ADMIN) {
+        for (const key of ORDER_HEAD_KEYS_ADMIN) {
           const width = headWidth(w, 'orders', key)
           expect(width, `orders/${key}`).toBeGreaterThanOrEqual(64)
           expect(width, `orders/${key}`).toBeLessThanOrEqual(640)
@@ -1616,7 +1677,7 @@ describe('DashboardView', () => {
         expect(sourceCell.find('.ds-table__cell-text').text()).toBe(longSource)
         expect(sourceCell.attributes('title')).toBe(longSource)
         // 未截断的列不给 td title（否则会压掉行级 title）
-        expect(cell(row, 'orders', 'contract').attributes('title')).toBeUndefined()
+        expect(cell(row, 'orders', 'orderContract').attributes('title')).toBeUndefined()
         expect(cell(row, 'orders', 'price').attributes('title')).toBeUndefined()
         expect(cell(row, 'orders', 'status').attributes('title')).toBeUndefined()
         // 操作列永不给 td title（按钮自带 title / 可访问名）
@@ -1647,9 +1708,9 @@ describe('DashboardView', () => {
         expect(statusCell.find('.ds-table__cell-text').exists()).toBe(true)
         expect(statusCell.attributes('title')).toBe(longDesc)
 
-        // 账户列：展示名 80 全角 → 封顶 640；title 仍是 account_id（ADR 0056 / #470 AC3）
-        expect(headWidth(w, 'funds', 'account')).toBe(640)
-        const accountCell = cell(row, 'funds', 'account')
+        // 固定核心首列「账户」：展示名 80 全角 → 封顶 640；title 仍是 account_id（ADR 0056 / #470 AC3）
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(640)
+        const accountCell = cell(row, 'funds', 'fundAccount')
         expect(accountCell.find('.ds-table__cell-text').text()).toBe(longName)
         expect(accountCell.attributes('title')).toBe('acc_a')
 
@@ -1781,9 +1842,9 @@ describe('DashboardView', () => {
         await flushPromises()
         await nextTick()
         // 覆盖列 source 保持 360（自适应已涨到 50 字符 400 + 24 = 424）；
-        // 未覆盖列 contract 跟随新数据涨到 30 字符 240 + 图标占位 29 + 24 = 293
+        // 未覆盖的固定核心列「合约」跟随新数据涨到 30 字符 240 + 图标占位 29 + 24 = 293
         expect(headWidth(w, 'orders', 'source')).toBe(360)
-        expect(headWidth(w, 'orders', 'contract')).toBe(293)
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(293)
         expect(headWidth(w, 'orders', 'price')).toBe(136)
         expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 360 })
         w.unmount()
@@ -1797,9 +1858,9 @@ describe('DashboardView', () => {
         const w = await mountDashboard()
 
         // 70 ASCII × 8 = 560 + 图标保守占位 29 + 内边距 24 = 613（未封顶；不含图标会是 584）
-        expect(headWidth(w, 'orders', 'contract')).toBe(613)
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(613)
         const row = w.get('[data-test="dashboard-order-row"]')
-        const contractCell = cell(row, 'orders', 'contract')
+        const contractCell = cell(row, 'orders', 'orderContract')
         expect(contractCell.find('.order-status-icon').text()).toBe('◷')
         // 默认宽度 = 内容 + 内边距 → 文本恰好放下，不截断 → 无 td title（行级 title 仍生效）
         expect(contractCell.attributes('title')).toBeUndefined()
@@ -1807,15 +1868,15 @@ describe('DashboardView', () => {
         w.unmount()
       })
 
-      it('合约列移出首列 + 窄覆盖：实际已省略时 title 给合约全文（修 #1175 Standards BLOCKING）', async () => {
-        // 预置：source 排首列、contract 排第二列；contract 覆盖 64px（窄于图标 + 合约文本）
-        const movedOrder = ['source', 'contract', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action']
+      it('固定核心合约列窄覆盖：实际已省略时 title 给合约全文（核心列不可移出首列，#1232）', async () => {
+        // 预置：可调列 source 排首位；固定核心合约列覆盖 64px（窄于图标 + 合约文本）
+        const movedOrder = ['source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status', 'action']
         localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
           'dashboard:orders': {
             version: TABLE_COLUMN_STATE_VERSION,
             order: movedOrder,
             visible: movedOrder,
-            widths: { contract: COLUMN_WIDTH_OVERRIDE_MIN },
+            widths: { orderContract: COLUMN_WIDTH_OVERRIDE_MIN },
           },
         }))
         vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
@@ -1825,8 +1886,9 @@ describe('DashboardView', () => {
         const w = await mountDashboard()
 
         expect(headKeys(w, 'orders')).toEqual(movedOrder)
+        expect(allHeadKeys(w, 'orders')).toEqual(['orderContract', ...movedOrder])
         const row = w.get('[data-test="dashboard-order-row"]')
-        const contractCell = cell(row, 'orders', 'contract')
+        const contractCell = cell(row, 'orders', 'orderContract')
         expect((contractCell.element as HTMLElement).style.width).toBe(`${COLUMN_WIDTH_OVERRIDE_MIN}px`)
         // 实际内容：图标 12px + 空格 + 'rb2601' 48px = ~64px > 64 - 24 = 40px → 省略；title 给合约全文
         expect(contractCell.find('.order-status-icon').exists()).toBe(true)
@@ -1846,25 +1908,25 @@ describe('DashboardView', () => {
         ]))
         const w = await mountDashboard()
 
-        expect(headWidth(w, 'orders', 'contract')).toBe(640)
-        const contractCell = cell(w.get('[data-test="dashboard-order-row"]'), 'orders', 'contract')
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(640)
+        const contractCell = cell(w.get('[data-test="dashboard-order-row"]'), 'orders', 'orderContract')
         expect(contractCell.attributes('title')).toBe(longContract)
 
         // 内层文本容器由 TableTextCell 给出 max-width = 列宽 - 24（表头与数据单元格同源）
-        for (const key of ORDERS_KEYS_ADMIN) {
+        for (const key of ORDER_HEAD_KEYS_ADMIN) {
           const width = headWidth(w, 'orders', key)
           const headWrap = w.get(`[data-test="dashboard-orders-head-${key}"] .ds-table__cell-text`)
           expect((headWrap.element as HTMLElement).style.maxWidth, `orders/${key}`).toBe(`${width - 24}px`)
           const cellWrap = cell(w.get('[data-test="dashboard-order-row"]'), 'orders', key).find('.ds-table__cell-text')
           expect((cellWrap.element as HTMLElement).style.maxWidth, `orders/${key} cell`).toBe(`${width - 24}px`)
         }
-        expect((w.get('[data-test="dashboard-orders-head-contract"] .ds-table__cell-text').element as HTMLElement).style.maxWidth)
+        expect((w.get('[data-test="dashboard-orders-head-orderContract"] .ds-table__cell-text').element as HTMLElement).style.maxWidth)
           .toBe('616px')
         // 表头 title 恒给列标签全文（覆盖窄于表头 / 表头省略时悬停可见）
-        expect(w.get('[data-test="dashboard-orders-head-contract"]').attributes('title')).toBe('合约')
+        expect(w.get('[data-test="dashboard-orders-head-orderContract"]').attributes('title')).toBe('合约')
 
         // 资金表同样：表头与单元格内层 max-width = 列宽 - 24
-        for (const key of FUNDS_KEYS) {
+        for (const key of FUND_HEAD_KEYS) {
           const width = headWidth(w, 'funds', key)
           const headWrap = w.get(`[data-test="dashboard-funds-head-${key}"] .ds-table__cell-text`)
           expect((headWrap.element as HTMLElement).style.maxWidth, `funds/${key}`).toBe(`${width - 24}px`)
@@ -1895,6 +1957,470 @@ describe('DashboardView', () => {
         expect(headWidth(w, 'orders', 'price')).toBe(136 + COLUMN_WIDTH_STEP)
         expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
         w.unmount()
+      })
+    })
+
+    // ===== #1232：委托 / 资金表固定核心首列与显示统一（父 spec #1228）=====
+    describe('#1232 委托 / 资金表固定核心首列与显示统一', () => {
+      function seedDashboardStates(states: Record<string, unknown>): void {
+        localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify(states))
+      }
+
+      it('委托「合约」为固定核心首列：不进对话框、不可隐藏 / 排序、始终冻结，表头 / 字体与持仓合约代码列一致，状态图标留在格内', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+        const w = await mountWithRows()
+        const row = w.get('[data-test="dashboard-order-row"]')
+        const coreHead = w.get('[data-test="dashboard-orders-head-orderContract"]')
+        const coreCell = cell(row, 'orders', 'orderContract')
+
+        // 核心首列 = 首列 th / 首列 td，始终 frozen（单列冻结：不带 frozen-last、不绑动态偏移变量）
+        expect(w.get('.dashboard-panel--orders thead tr').findAll('th')[0]!.attributes('data-test'))
+          .toBe('dashboard-orders-head-orderContract')
+        expect(row.findAll('td')[0]!.attributes('data-test')).toBe('dashboard-orders-cell-orderContract')
+        expect(coreHead.classes()).toEqual(expect.arrayContaining(['dashboard-panel__th', 'frozen']))
+        expect(coreHead.classes()).not.toContain('frozen-last')
+        expect(coreCell.classes()).toContain('frozen')
+        expect(coreCell.classes()).not.toContain('frozen-last')
+        expect((coreHead.element as HTMLElement).style.getPropertyValue('--frozen-column-offset')).toBe('')
+        expect((coreCell.element as HTMLElement).style.getPropertyValue('--frozen-column-offset')).toBe('')
+        expect(coreHead.text()).toBe('合约')
+        expect(coreHead.attributes('title')).toBe('合约')
+
+        // 字体与持仓「合约代码」固定核心首列一致（同一组类：frozen + cell-text + dashboard-panel__cell-strong）
+        const positionCell = w.get('[data-test="position-row-instrument"]')
+        expect(coreCell.classes()).toEqual(positionCell.classes())
+        expect(coreCell.classes()).toEqual(expect.arrayContaining(['cell-text', 'dashboard-panel__cell-strong']))
+
+        // 状态图标（既有 ✓ / ✗ / ◷ 映射）仍在合约单元格内
+        expect(coreCell.find('.order-status-icon').exists()).toBe(true)
+        expect(coreCell.find('.order-status-icon').text()).toBe('◷')
+        expect(coreCell.text()).toContain('rb2601')
+
+        // 不进列设置对话框：不可隐藏 / 排序（新 key 与旧 key 都不出现）
+        await openSettings(w, 'orders')
+        expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
+        expect(dialogColumnLabels()).toEqual(ORDERS_LABELS_ADMIN)
+        expect(dialogColumnLabels()).not.toContain('合约')
+        for (const key of ['orderContract', 'contract']) {
+          expect(dialogColumnKeys()).not.toContain(key)
+          expect(bodyDom().find(`[data-test="td-column-row-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-visible-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-up-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-down-${key}"]`).exists()).toBe(false)
+        }
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('委托「账户」可调列显示账户名称（空回落 ID）并悬停 title 账户 ID；均价去 cell-inherit；语义色 / 弱化保留', async () => {
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [
+            { account_id: 'acc_a', account_name: '主账户', gateway: 'dztd_ctp', enabled: true },
+            { account_id: 'acc_b', account_name: '', gateway: 'dztd_ctp', enabled: true },
+          ],
+        })
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({
+            order_id: 51, account_id: 'acc_a', sort_key: '004', status: 'AllTraded', volume_traded: 10,
+            avg_price: 3501.5, direction: 'Long',
+          }),
+          order({ order_id: 52, account_id: 'acc_b', sort_key: '003', status: 'NotTraded', direction: 'Short' }),
+          order({ order_id: 53, account_id: '', sort_key: '002', status: 'Cancelled', direction: 'Net' }),
+          order({ order_id: 54, account_id: 'acc_a', sort_key: '001', status: 'Rejected', direction: 'Unknown' }),
+        ], { online_accounts: ['acc_a', 'acc_b'] }))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([account()]))
+        const w = await mountDashboard()
+        const rows = w.findAll('[data-test="dashboard-order-row"]')
+        expect(rows).toHaveLength(4)
+        // sort_key 降序 → 51 (acc_a/主账户) / 52 (acc_b/无名字) / 53 (无 account_id) / 54 (acc_a)
+        const [r51, r52, r53, r54] = rows
+
+        // 账户名称展示：有展示名显示名称、空名回落 account_id；无 account_id 保留占位「—」；
+        // 有值时悬停 title 恒为账户 ID，不给 title 时不得压掉行级 title
+        expect(cell(r51!, 'orders', 'account').text()).toBe('主账户')
+        expect(cell(r51!, 'orders', 'account').attributes('title')).toBe('acc_a')
+        expect(cell(r52!, 'orders', 'account').text()).toBe('acc_b')
+        expect(cell(r52!, 'orders', 'account').attributes('title')).toBe('acc_b')
+        expect(r52!.attributes('title')).toBe('双击或按 Enter 撤单')
+        expect(cell(r53!, 'orders', 'account').text()).toBe('—')
+        expect(cell(r53!, 'orders', 'account').attributes('title')).toBeUndefined()
+        expect(cell(r54!, 'orders', 'account').text()).toBe('主账户')
+        expect(cell(r54!, 'orders', 'account').attributes('title')).toBe('acc_a')
+
+        // 「账户」仍是可调列：在列设置里、可显隐
+        await openSettings(w, 'orders')
+        expect(dialogColumnKeys()).toContain('account')
+        expect(dialogColumnLabels()).toContain('账户')
+        expect((bodyDom().get('[data-test="td-column-visible-account"]').element as HTMLInputElement).checked).toBe(true)
+        await closeSettings()
+
+        // 「均价」去掉 cell-inherit 深色例外：有值 / 占位都不带；占位仍弱化
+        const priced = cell(r51!, 'orders', 'avgPrice')
+        expect(priced.text()).toBe('3501.5')
+        expect(priced.classes()).toContain('cell-num')
+        expect(priced.classes()).not.toContain('cell-inherit')
+        expect(priced.classes()).not.toContain('cell-muted')
+        const placeholder = cell(r52!, 'orders', 'avgPrice')
+        expect(placeholder.text()).toBe('—')
+        expect(placeholder.classes()).toContain('cell-muted')
+        expect(placeholder.classes()).not.toContain('cell-inherit')
+
+        // 其余数据格普通字体（无 dashboard-panel__cell-strong）+ 语义类保留
+        for (const key of ['source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status']) {
+          for (const row of rows) {
+            expect(cell(row, 'orders', key).classes(), `orders/${key}`).not.toContain('cell-inherit')
+            expect(cell(row, 'orders', key).classes(), `orders/${key}`).not.toContain('dashboard-panel__cell-strong')
+          }
+        }
+        expect(cell(r51!, 'orders', 'direction').classes()).toContain('trade-buy')
+        expect(cell(r52!, 'orders', 'direction').classes()).toContain('trade-sell')
+        expect(cell(r53!, 'orders', 'direction').classes()).toContain('cell-muted')
+        expect(cell(r53!, 'orders', 'direction').classes()).not.toContain('trade-buy')
+        expect(cell(r54!, 'orders', 'direction').classes()).toContain('cell-muted')
+        expect(cell(r51!, 'orders', 'source').classes()).toContain('cell-text--secondary')
+        expect(cell(r51!, 'orders', 'account').classes()).toContain('cell-text--secondary')
+        expect(cell(r51!, 'orders', 'status').find('.ds-tag').exists()).toBe(true)
+        expect(r53!.classes()).toContain('order-row--cancelled')
+        expect(r54!.classes()).toContain('order-row--rejected')
+        w.unmount()
+      })
+
+      it('资金「账户」为固定核心首列：不进对话框、始终冻结，账户名称 + title ID、字体一致；其余 8 列可调且无动态冻结', async () => {
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [
+            { account_id: 'acc_a', account_name: '主账户', gateway: 'dztd_ctp', enabled: true },
+            { account_id: 'acc_b', account_name: '', gateway: 'dztd_ctp', enabled: true },
+          ],
+        })
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a' }),
+          account({ account_id: 'acc_b', seq: 11 }),
+        ], { online_accounts: ['acc_a', 'acc_b'] }))
+        const w = await mountDashboard()
+        const rowA = fundRow(w, 'acc_a')
+        const rowB = fundRow(w, 'acc_b')
+        const coreHead = w.get('[data-test="dashboard-funds-head-fundAccount"]')
+        const coreCellA = cell(rowA, 'funds', 'fundAccount')
+
+        // 首列 th / td，始终 frozen（单列冻结，不带 frozen-last / 动态偏移）
+        expect(w.get('.dashboard-panel--fund thead tr').findAll('th')[0]!.attributes('data-test'))
+          .toBe('dashboard-funds-head-fundAccount')
+        expect(rowA.findAll('td')[0]!.attributes('data-test')).toBe('dashboard-funds-cell-fundAccount')
+        expect(coreHead.text()).toBe('账户')
+        expect(coreHead.attributes('title')).toBe('账户')
+        expect(coreHead.classes()).toEqual(expect.arrayContaining(['dashboard-panel__th', 'frozen']))
+        expect(coreHead.classes()).not.toContain('frozen-last')
+        expect(coreCellA.classes()).toEqual(expect.arrayContaining(['frozen', 'cell-text', 'dashboard-panel__cell-strong']))
+        expect(coreCellA.classes()).not.toContain('frozen-last')
+        expect((coreHead.element as HTMLElement).style.getPropertyValue('--frozen-column-offset')).toBe('')
+        expect((coreCellA.element as HTMLElement).style.getPropertyValue('--frozen-column-offset')).toBe('')
+
+        // 值显示账户名称（空回落账户 ID），title 恒为账户 ID
+        expect(coreCellA.text()).toBe('主账户')
+        expect(coreCellA.attributes('title')).toBe('acc_a')
+        expect(cell(rowB, 'funds', 'fundAccount').text()).toBe('acc_b')
+        expect(cell(rowB, 'funds', 'fundAccount').attributes('title')).toBe('acc_b')
+
+        // 其余 8 列可调：对话框 / 标签不含固定核心列；新 / 旧 key 都不出现
+        await openSettings(w, 'funds')
+        expect(dialogColumnKeys()).toEqual(FUNDS_KEYS)
+        expect(dialogColumnLabels()).toEqual(FUNDS_LABELS)
+        expect(dialogColumnLabels()).not.toContain('账户')
+        for (const key of ['fundAccount', 'account']) {
+          expect(dialogColumnKeys()).not.toContain(key)
+          expect(bodyDom().find(`[data-test="td-column-row-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-visible-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-up-${key}"]`).exists()).toBe(false)
+          expect(bodyDom().find(`[data-test="td-column-down-${key}"]`).exists()).toBe(false)
+        }
+        // 上移「权益」到可调列首位：核心账户列仍在最前且冻结；可调列不再动态冻结
+        await bodyDom().get('[data-test="td-column-up-balance"]').trigger('click')
+        await nextTick()
+        expect(allHeadKeys(w, 'funds')).toEqual([
+          'fundAccount', 'balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+        ])
+        expect(allRowCellKeys(rowA, 'funds')).toEqual([
+          'fundAccount', 'balance', 'status', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow',
+        ])
+        expect(w.get('[data-test="dashboard-funds-head-balance"]').classes()).not.toContain('frozen')
+        expect(cell(rowA, 'funds', 'balance').classes()).not.toContain('frozen')
+        expect(w.get('[data-test="dashboard-funds-head-fundAccount"]').classes())
+          .toEqual(expect.arrayContaining(['frozen', 'dashboard-panel__th']))
+        expect(cell(rowA, 'funds', 'fundAccount').classes()).toContain('frozen')
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('固定核心首列接入列宽引擎：自适应 / 截断 title / 拖拽与键盘覆盖 / 本地按用户持久化 / 重置列宽，且不上行 widths', async () => {
+        loginAs(7)
+        const longContract = 'IF2601'.repeat(17) // 102 ASCII = 816
+        const longName = '超长账户展示名称'.repeat(10) // 80 全角 = 1040
+        vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+          order({ order_id: 51, instrument_id: longContract, status: 'AllTraded', volume_traded: 10, sort_key: '002' }),
+          order({ order_id: 52, instrument_id: 'rb2601', status: 'NotTraded', sort_key: '001' }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+          [account({ account_id: 'acc_a' })], { online_accounts: ['acc_a'] }))
+        seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 10 })
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [{ account_id: 'acc_a', account_name: longName, gateway: 'dztd_ctp', enabled: true }],
+        })
+        // 登录用户 7 → 本地页条键带 `:7` 后缀（两表预置 order / visible 基线：列宽写入只见
+        // widths 变化，不触发首笔默认 order/visible 上行）
+        localStorage.setItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`, JSON.stringify({
+          'dashboard:orders': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: ORDERS_KEYS_ADMIN,
+            visible: ORDERS_KEYS_ADMIN,
+            widths: { orderContract: 5000 },
+          },
+          'dashboard:funds': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: FUNDS_KEYS,
+            visible: FUNDS_KEYS,
+            widths: {},
+          },
+        }))
+        const w = await mountDashboard()
+        await flushPromises()
+        await nextTick()
+        const orderRows = w.findAll('[data-test="dashboard-order-row"]')
+        expect(orderRows).toHaveLength(2)
+        const longRow = orderRows[0]!
+        const shortRow = orderRows[1]!
+        const orderHead = w.get('[data-test="dashboard-orders-head-orderContract"]')
+        const longCell = cell(longRow, 'orders', 'orderContract')
+
+        // 预置超上限覆盖 5000 → normalize 夹到 1200；th / td / aria-valuenow 同源
+        expect(COLUMN_WIDTH_OVERRIDE_MAX).toBe(1200)
+        expect(pxOf(orderHead)).toBe(1200)
+        expect(pxOf(longCell)).toBe(1200)
+        expect(w.get('[data-test="dashboard-orders-resize-orderContract"]').attributes('aria-valuenow')).toBe('1200')
+        // 1200 宽下长合约不截断 → 无 td title；未截断短合约也不给 title（行级 title 保留）
+        expect(longCell.attributes('title')).toBeUndefined()
+        expect(cell(shortRow, 'orders', 'orderContract').attributes('title')).toBeUndefined()
+        expect(shortRow.attributes('title')).toBe('双击或按 Enter 撤单')
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+        // 资金固定核心首列自适应：长展示名 → 封顶 640；title 恒为账户 ID（即使展示名截断）
+        const fundRowEl = fundRow(w, 'acc_a')
+        const fundHead = w.get('[data-test="dashboard-funds-head-fundAccount"]')
+        const fundCell = cell(fundRowEl, 'funds', 'fundAccount')
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(640)
+        expect(pxOf(fundCell)).toBe(640)
+        expect((fundHead.get('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('616px')
+        expect((fundCell.get('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('616px')
+        expect(fundCell.get('.ds-table__cell-text').text()).toBe(longName)
+        expect(fundCell.attributes('title')).toBe('acc_a')
+        expect(w.get('[data-test="dashboard-funds-resize-fundAccount"]').attributes('aria-valuenow')).toBe('640')
+
+        // 双击核心列手柄：清覆盖回自适应（长合约 816 + 图标占位 29 + 24 → 封顶 640），截断给全文 title
+        await w.get('[data-test="dashboard-orders-resize-orderContract"]').trigger('dblclick')
+        await flushPromises()
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(640)
+        expect(pxOf(cell(longRow, 'orders', 'orderContract'))).toBe(640)
+        expect(cell(longRow, 'orders', 'orderContract').attributes('title')).toBe(longContract)
+        expect(cell(shortRow, 'orders', 'orderContract').attributes('title')).toBeUndefined()
+        expect(shortRow.attributes('title')).toBe('双击或按 Enter 撤单')
+        expect(stateMap(':7')['dashboard:orders']!.widths).toEqual({})
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+        // 键盘覆盖：ArrowRight +16 落盘到用户页条 widths；不上行
+        await w.get('[data-test="dashboard-orders-resize-orderContract"]').trigger('keydown', { key: 'ArrowRight' })
+        await flushPromises()
+        const widened = 640 + COLUMN_WIDTH_STEP
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(widened)
+        expect(pxOf(cell(longRow, 'orders', 'orderContract'))).toBe(widened)
+        expect(w.get('[data-test="dashboard-orders-resize-orderContract"]').attributes('aria-valuenow')).toBe(String(widened))
+        expect(stateMap(':7')['dashboard:orders']!.widths).toEqual({ orderContract: widened })
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+        // 拖拽核心列到下限 64（clamp 64–1200），落盘
+        const orderResizer = w.get('[data-test="dashboard-orders-resize-orderContract"]')
+        orderResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: -10_000 }))
+        await nextTick()
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(COLUMN_WIDTH_OVERRIDE_MIN)
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        expect(stateMap(':7')['dashboard:orders']!.widths).toEqual({ orderContract: COLUMN_WIDTH_OVERRIDE_MIN })
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+        // 「重置列宽」可用并覆盖固定核心列：回自适应、widths 清空、order/visible 保留且不含核心 key
+        await openSettings(w, 'orders')
+        expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeUndefined()
+        await bodyDom().get('[data-test="td-column-reset-widths"]').trigger('click')
+        await flushPromises()
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(640)
+        expect(stateMap(':7')['dashboard:orders']!.widths).toEqual({})
+        const persistedOrders = stateMap(':7')['dashboard:orders']!
+        expect(persistedOrders.order).toEqual(ORDERS_KEYS_ADMIN)
+        expect(persistedOrders.visible).toEqual(ORDERS_KEYS_ADMIN)
+        expect(persistedOrders.order).not.toContain('orderContract')
+        expect(persistedOrders.visible).not.toContain('orderContract')
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        await closeSettings()
+
+        // 资金核心列：键盘 ArrowLeft -16；拖拽到上限 1200；双击回自适应
+        await w.get('[data-test="dashboard-funds-resize-fundAccount"]').trigger('keydown', { key: 'ArrowLeft' })
+        await flushPromises()
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(640 - COLUMN_WIDTH_STEP)
+        expect(stateMap(':7')['dashboard:funds']!.widths).toEqual({ fundAccount: 640 - COLUMN_WIDTH_STEP })
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        const fundResizer = w.get('[data-test="dashboard-funds-resize-fundAccount"]')
+        fundResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 10_000 }))
+        await nextTick()
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(COLUMN_WIDTH_OVERRIDE_MAX)
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        expect((stateMap(':7')['dashboard:funds']!.widths as Record<string, number>).fundAccount)
+          .toBe(COLUMN_WIDTH_OVERRIDE_MAX)
+        await w.get('[data-test="dashboard-funds-resize-fundAccount"]').trigger('dblclick')
+        await flushPromises()
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(640)
+        expect(stateMap(':7')['dashboard:funds']!.widths).toEqual({})
+
+        // 核心列宽只留本地：随后一次显隐修改只上行 order / visible（不含 widths / 核心 key）
+        await w.get('[data-test="dashboard-funds-resize-fundAccount"]').trigger('keydown', { key: 'ArrowRight' })
+        await flushPromises()
+        expect(stateMap(':7')['dashboard:funds']!.widths).toEqual({ fundAccount: 640 + COLUMN_WIDTH_STEP })
+        await openSettings(w, 'funds')
+        await bodyDom().get('[data-test="td-column-visible-flow"]').trigger('change')
+        await flushPromises()
+        expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+        const [putKey, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [string, Record<string, unknown>]
+        expect(putKey).toBe('table-column-state')
+        expect(patch).toEqual({
+          'dashboard:funds': {
+            order: FUNDS_KEYS,
+            visible: FUNDS_KEYS.filter(key => key !== 'flow'),
+          },
+        })
+        expect(JSON.stringify(patch)).not.toContain('widths')
+        expect(JSON.stringify(patch)).not.toContain('fundAccount')
+        expect(stateMap(':7')['dashboard:funds']!.widths).toEqual({ fundAccount: 640 + COLUMN_WIDTH_STEP })
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('旧列状态兼容：旧 contract / account 键在 order / visible / widths 按未知列丢弃，其余偏好保留，更新后落盘不含旧键', async () => {
+        seedDashboardStates({
+          'dashboard:orders': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: ['contract', 'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action'],
+            visible: ['contract', 'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'status', 'action'],
+            widths: { contract: 500, price: 142, ghost: 999 },
+          },
+          'dashboard:funds': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: ['account', 'status', 'balance', 'available', 'frozen', 'margin', 'commission', 'withdraw', 'flow'],
+            visible: ['account', 'status', 'balance', 'margin', 'commission', 'withdraw', 'flow'],
+            widths: { account: 500, balance: 200, ghost: 888 },
+          },
+        })
+        const w = await mountWithRows()
+        await flushPromises()
+
+        // 委托：旧 contract 在 order / visible / widths 丢弃；其余可调列顺序 / 显隐 / 列宽保留
+        expect(headKeys(w, 'orders')).toEqual([
+          'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'status', 'action',
+        ])
+        expect(allHeadKeys(w, 'orders')).toEqual([
+          'orderContract', 'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'status', 'action',
+        ])
+        expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
+        expect(w.find('[data-test="dashboard-orders-head-contract"]').exists()).toBe(false)
+        expect(pxOf(w.get('[data-test="dashboard-orders-head-orderContract"]')))
+          .toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
+        expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(142)
+
+        // 资金：旧 account 在 order / visible / widths 丢弃；其余可调列顺序 / 显隐 / 列宽保留
+        expect(headKeys(w, 'funds')).toEqual(['status', 'balance', 'margin', 'commission', 'withdraw', 'flow'])
+        expect(allHeadKeys(w, 'funds')).toEqual([
+          'fundAccount', 'status', 'balance', 'margin', 'commission', 'withdraw', 'flow',
+        ])
+        expect(w.find('[data-test="dashboard-funds-head-account"]').exists()).toBe(false)
+        expect(headWidth(w, 'funds', 'fundAccount'))
+          .toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
+        expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(200)
+
+        // 列设置对话框仍列出全部可调列（旧偏好顺序保留），不含旧 / 新核心 key
+        await openSettings(w, 'orders')
+        expect(dialogColumnKeys()).toEqual([
+          'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action',
+        ])
+        expect(dialogColumnLabels()).not.toContain('合约')
+        await closeSettings()
+        await openSettings(w, 'funds')
+        expect(dialogColumnKeys()).toEqual(FUNDS_KEYS)
+        expect(dialogColumnLabels()).not.toContain('账户')
+        await closeSettings()
+
+        // 触发一次写盘（键盘微调两表各一列）：规范化后的状态落盘，旧键彻底消失
+        await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        const map = stateMap()
+        const ordersEntry = map['dashboard:orders']!
+        expect(ordersEntry.order).toEqual([
+          'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status', 'action',
+        ])
+        expect(ordersEntry.visible).toEqual([
+          'price', 'source', 'account', 'direction', 'filled', 'avgPrice', 'status', 'action',
+        ])
+        expect(ordersEntry.widths).toEqual({ price: 142 + COLUMN_WIDTH_STEP })
+        expect(JSON.stringify(ordersEntry)).not.toContain('contract')
+        expect(JSON.stringify(ordersEntry)).not.toContain('ghost')
+        const fundsEntry = map['dashboard:funds']!
+        expect(fundsEntry.order).toEqual(FUNDS_KEYS)
+        expect(fundsEntry.visible).toEqual(['status', 'balance', 'margin', 'commission', 'withdraw', 'flow'])
+        expect(fundsEntry.widths).toEqual({ balance: 200 + COLUMN_WIDTH_STEP })
+        expect(JSON.stringify(fundsEntry)).not.toContain('account')
+        expect(JSON.stringify(fundsEntry)).not.toContain('ghost')
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        w.unmount()
+      })
+
+      it('空态 colspan = 固定核心列 + 可见可调列（核心列不参与隐藏）；全部可调列隐藏时仅核心列渲染、保底 1、无多列 sticky', async () => {
+        seedDashboardStates({
+          'dashboard:orders': {
+            version: TABLE_COLUMN_STATE_VERSION, order: ORDERS_KEYS_ADMIN, visible: [], widths: {},
+          },
+          'dashboard:funds': {
+            version: TABLE_COLUMN_STATE_VERSION, order: FUNDS_KEYS, visible: [], widths: {},
+          },
+        })
+        const w = await mountDashboard()
+        // 空行：colspan = 1 核心列 + 0 可调列 = 1（保底 1，核心列不可隐藏）
+        expect(w.get('[data-test="orders-empty"]').attributes('colspan')).toBe('1')
+        expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('1')
+        expect(allHeadKeys(w, 'orders')).toEqual(['orderContract'])
+        expect(allHeadKeys(w, 'funds')).toEqual(['fundAccount'])
+        expect(w.find('[data-test="dashboard-orders-head-source"]').exists()).toBe(false)
+        expect(w.find('[data-test="dashboard-funds-head-status"]').exists()).toBe(false)
+        for (const selector of ['.dashboard-panel--orders', '.dashboard-panel--fund']) {
+          const panelEl = w.get(selector)
+          expect(panelEl.findAll('thead th.frozen')).toHaveLength(1)
+          expect(panelEl.findAll('.frozen-last')).toHaveLength(0)
+        }
+        w.unmount()
+
+        // 有行 + 全部可调列隐藏：数据行只剩核心首列，仍冻结
+        const w2 = await mountWithRows()
+        const orderRow = w2.get('[data-test="dashboard-order-row"]')
+        expect(allRowCellKeys(orderRow, 'orders')).toEqual(['orderContract'])
+        expect(orderRow.findAll('td')).toHaveLength(1)
+        expect(cell(orderRow, 'orders', 'orderContract').classes()).toContain('frozen')
+        const fundRowEl = fundRow(w2, 'acc_a')
+        expect(allRowCellKeys(fundRowEl, 'funds')).toEqual(['fundAccount'])
+        expect(fundRowEl.findAll('td')).toHaveLength(1)
+        expect(cell(fundRowEl, 'funds', 'fundAccount').classes()).toContain('frozen')
+        w2.unmount()
       })
     })
 
