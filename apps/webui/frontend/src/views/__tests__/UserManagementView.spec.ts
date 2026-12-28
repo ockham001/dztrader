@@ -7,6 +7,8 @@ import { useToastStore } from '@/stores/toast'
 import type { IpEntryView, UserView } from '@/stores/userManagement'
 import type { LoginHistoryEntry } from '@/types/api'
 import { usersApi } from '@/api/users'
+import { securityApi } from '@/api/security'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import UserManagementView from '../UserManagementView.vue'
 
 // jsdom 缺 IntersectionObserver（登录历史无限滚动用）
@@ -937,6 +939,42 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(store.users.map(u => u.username)).toEqual(['alice'])
     expect(w.findAll('.um-users-table tbody tr')).toHaveLength(1)
     expect(w.findAll('.um-users-table tbody tr')[0]!.text()).toContain('alice')
+    w.unmount()
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('UserManagementView（#1235 重连数据面恢复）', () => {
+  it('mount 后 runDataRecovery 重拉访问控制端点并刷新用户展示', async () => {
+    setActivePinia(createPinia())
+    vi.spyOn(usersApi, 'list').mockResolvedValue({
+      users: [fakeUser(1, 'alice')],
+      total: 1,
+    })
+    vi.spyOn(securityApi, 'getConfig').mockResolvedValue({
+      login_lockout_enabled: false,
+      access_mode: 'auto',
+      max_failed_attempts: 5,
+      lockout_duration_sec: 1800,
+    })
+    vi.spyOn(securityApi, 'listBlacklist').mockResolvedValue([])
+    vi.spyOn(securityApi, 'listWhitelist').mockResolvedValue([])
+    vi.spyOn(securityApi, 'loginHistory').mockResolvedValue({ entries: [], total: 0 })
+
+    const w = mount(UserManagementView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+    expect(usersApi.list).toHaveBeenCalledTimes(1)
+    expect(w.text()).toContain('alice')
+
+    vi.mocked(usersApi.list).mockResolvedValue({
+      users: [fakeUser(2, 'bob')],
+      total: 1,
+    })
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(usersApi.list).toHaveBeenCalledTimes(2)
+    expect(w.text()).toContain('bob')
     w.unmount()
   })
 })

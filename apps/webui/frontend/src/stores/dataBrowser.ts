@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { DATA_BROWSER_PAGE_SIZE, dataBrowserApi } from '@/api/dataBrowser'
 import { ApiError } from '@/api/client'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import {
   DATA_BROWSER_REASON_TEXT,
   dataBrowserDegradedText,
@@ -64,6 +65,8 @@ export const DATA_BROWSER_TIMEOUT_TEXT = '排序太慢，请先加过滤'
  * - 5 s 超时（504）文案是「排序太慢，请先加过滤」（契约原文），其余错误保留原文案。
  */
 export const useDataBrowserStore = defineStore('dataBrowser', () => {
+  /** 是否已发起过首次加载（#1235 重连恢复判定：首次加载失败也算已初始化） */
+  const initialized = ref(false)
   // ===== 表注册表 =====
   const tables = ref<DataBrowserTable[]>([])
   const tablesLoading = ref(false)
@@ -529,6 +532,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
    * 再次调用时保留当前选择（表仍存在时），重拉表清单与当前表第一页。
    */
   async function init(): Promise<void> {
+    initialized.value = true
     tablesLoading.value = true
     tablesError.value = ''
     try {
@@ -549,8 +553,17 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     }
   }
 
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时重拉表清单与当前表第一页（保留选中表 / 排序 / 过滤，并清旧错误）。
+  registerDataRecoverySource({
+    id: 'data-browser',
+    isInitialized: () => initialized.value,
+    refresh: () => init(),
+  })
+
   return {
     // state
+    initialized,
     tables, tablesLoading, tablesError, selectedTableName,
     rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,

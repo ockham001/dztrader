@@ -27,10 +27,11 @@
  *
  * 读失败可重试：展示行内错误 + 「重试」按钮（GET 是幂等读，重试成功后渲染目录）。
  */
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { dataProvidersApi } from '@/api/dataProviders'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useFieldId } from '@/composables/useFieldId'
 import { DATA_PROVIDER_STATUS_META } from '@/types/dataProvider'
 import type { DataProviderStatus, ProviderView } from '@/types/dataProvider'
@@ -60,6 +61,8 @@ const fieldId = useFieldId()
 const loading = ref(true)
 const loadError = ref('')
 const rows = ref<ProviderRow[]>([])
+/** 是否已发起过提供商目录加载（#1235 重连恢复判定） */
+const initialized = ref(false)
 
 function statusMeta(status: DataProviderStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
   return DATA_PROVIDER_STATUS_META[status]
@@ -125,6 +128,7 @@ function providerSaveErrorText(error: unknown): string {
 
 /** 拉取提供商目录并重建行状态（挂载与「重试」共用；GET 幂等，可反复调用） */
 async function load(): Promise<void> {
+  initialized.value = true
   loading.value = true
   loadError.value = ''
   try {
@@ -135,6 +139,37 @@ async function load(): Promise<void> {
     loadError.value = providerLoadErrorText(error)
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * 重连静默刷新（#1235）：不置 `loading`、不清空既有行。成功时按服务端目录更新行——
+ * 已有行保留展开态 / 草稿 / 保存反馈（正在保存的行整体不动），仅未改动的字段跟随服务端
+ * 最新值，并清掉旧错误（初次加载失败后可恢复）；失败时保留既有界面（已加载的行或旧错误
+ * 提示），不把已挂载页面切到加载中 / 整页错误。
+ */
+async function refreshOnReconnect(): Promise<void> {
+  try {
+    const { providers } = await dataProvidersApi.getProviders()
+    const existing = new Map(rows.value.map(row => [row.provider.id, row]))
+    rows.value = providers.map(provider => {
+      const row = existing.get(provider.id)
+      if (row === undefined) return createRow(provider)
+      if (row.saving) return row
+      const prevEndpoint = row.provider.config?.endpoint ?? ''
+      const nextEndpoint = provider.config?.endpoint ?? ''
+      const nextToken = provider.config?.token ?? ''
+      const endpointUnchanged = row.endpointInput === prevEndpoint
+      const tokenUnchanged = row.tokenInput === row.maskedToken
+      row.provider = provider
+      if (endpointUnchanged) row.endpointInput = nextEndpoint
+      if (tokenUnchanged) row.tokenInput = nextToken
+      row.maskedToken = nextToken
+      return row
+    })
+    loadError.value = ''
+  } catch {
+    // 静默刷新失败：保留现有行 / 错误提示，不改页面状态
   }
 }
 
@@ -195,7 +230,24 @@ function selectTokenText(event: FocusEvent): void {
   input?.select()
 }
 
-onMounted(() => { void load() })
+/** 重连数据面恢复注销函数（#1235：组件卸载后不再触发刷新） */
+let disposeRecovery: (() => void) | null = null
+
+onMounted(() => {
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时静默重拉提供商目录并清旧错误（不重置行编辑态 / 不切整页加载或错误态）。
+  disposeRecovery = registerDataRecoverySource({
+    id: 'data-provider-config',
+    isInitialized: () => initialized.value,
+    refresh: () => refreshOnReconnect(),
+  })
+  void load()
+})
+
+onBeforeUnmount(() => {
+  disposeRecovery?.()
+  disposeRecovery = null
+})
 </script>
 
 <template>

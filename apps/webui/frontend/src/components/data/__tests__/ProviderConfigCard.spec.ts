@@ -7,6 +7,7 @@ import ProviderConfigCard from '../ProviderConfigCard.vue'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { useToastStore } from '@/stores/toast'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import type {
   DataProviderStatus,
   ProviderConfigView,
@@ -476,6 +477,101 @@ describe('ProviderConfigCard（#851 按服务端目录逐行渲染凭据配置�
     await flushPromises()
     expect(row(wrapper, 0).get('[data-test="provider-save"]').attributes('disabled')).toBeUndefined()
     expect(row(wrapper, 0).get('[data-test="provider-save-status"]').text()).toBe('已保存')
+    wrapper.unmount()
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('ProviderConfigCard（#1235 重连数据面恢复）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(dataProvidersApi.getProviders).mockReset()
+    vi.mocked(dataProvidersApi.updateProvider).mockReset()
+    stubLoad()
+    stubSave()
+  })
+
+  it('mount 后 runDataRecovery 重拉提供商目录并更新行渲染', async () => {
+    const wrapper = await mountLoadedCard()
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({
+      providers: [ALPHA_PROVIDER, BETA_PROVIDER],
+    })
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(2)
+    expect(wrapper.text()).toContain('Alpha 数据源')
+    expect(wrapper.text()).toContain('Beta 数据源')
+    wrapper.unmount()
+  })
+
+  it('首次失败（loadError + 重试按钮）→ 重连成功恢复错误清除与行渲染', async () => {
+    vi.mocked(dataProvidersApi.getProviders).mockRejectedValueOnce(
+      new ApiError(500, { error: 'provider config failed', code: 'provider_config_failed' }),
+    )
+    const wrapper = await mountLoadedCard()
+    expect(wrapper.find('[data-test="provider-config-load-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="provider-config-retry"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(0)
+
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [CONFIGURED_PROVIDER] })
+    await runDataRecovery()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="provider-config-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="provider-config-retry"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('掘金量化')
+    wrapper.unmount()
+  })
+
+  it('unmount 后 runDataRecovery 不再调用 getProviders', async () => {
+    const wrapper = await mountLoadedCard()
+    expect(dataProvidersApi.getProviders).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+
+    vi.mocked(dataProvidersApi.getProviders).mockClear()
+    await runDataRecovery()
+
+    expect(dataProvidersApi.getProviders).not.toHaveBeenCalled()
+  })
+
+  it('已加载后重连静默刷新：不切加载态、保留展开与草稿；失败保留既有行（#1235）', async () => {
+    const wrapper = await mountLoadedCard()
+    await expandRow(wrapper, 0)
+    await row(wrapper, 0).get('[data-test="provider-endpoint-input"]').setValue('10.0.0.9:7001')
+
+    // 在途期间不切整页加载态、行仍在
+    const pending = deferred<{ providers: ProviderView[] }>()
+    vi.mocked(dataProvidersApi.getProviders).mockImplementationOnce(() => pending.promise)
+    const recovery = runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="provider-config-loading"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+
+    // 服务端元数据更新：行更新但展开态与未保存草稿保留
+    pending.resolve({
+      providers: [{ ...CONFIGURED_PROVIDER, name: '掘金量化（新）', status: 'unconfigured', config: null }],
+    })
+    await recovery
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('掘金量化（新）')
+    expect(wrapper.find('[data-test="provider-config-panel"]').exists()).toBe(true)
+    expect(endpointInput(wrapper, 0).value).toBe('10.0.0.9:7001')
+
+    // 刷新失败：保留既有行与草稿，不出现整页错误 / 加载态
+    vi.mocked(dataProvidersApi.getProviders).mockRejectedValueOnce(new Error('network'))
+    await runDataRecovery()
+    await flushPromises()
+    expect(wrapper.find('[data-test="provider-config-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="provider-config-loading"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(1)
+    expect(endpointInput(wrapper, 0).value).toBe('10.0.0.9:7001')
     wrapper.unmount()
   })
 })

@@ -14,6 +14,7 @@ import type {
   DataBrowserRowsDegraded,
   DataBrowserTable,
 } from '@/types/dataBrowser'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 vi.mock('@/api/dataBrowser', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/dataBrowser')>()
@@ -805,5 +806,79 @@ describe('useDataBrowserStore #700 删除行', () => {
     vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 1, items: [] })
     await store.init()
     expect(store.primaryKeyColumns.map(column => column.name)).toEqual(['key', 'seq'])
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('useDataBrowserStore #1235 重连数据面恢复', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue(availableRows(1000, 0, 200))
+  })
+
+  it('仅创建 store 未 init → 重连不请求 tables/rows', async () => {
+    useDataBrowserStore()
+
+    await runDataRecovery()
+
+    expect(dataBrowserApi.tables).not.toHaveBeenCalled()
+    expect(dataBrowserApi.rows).not.toHaveBeenCalled()
+  })
+
+  it('init 首次失败仍算已初始化 → 重连成功恢复表清单/行并清除 tablesError', async () => {
+    vi.mocked(dataBrowserApi.tables).mockRejectedValueOnce(new Error('network'))
+    const store = useDataBrowserStore()
+
+    await store.init()
+    expect(store.initialized).toBe(true)
+    expect(store.tablesError).toBe('数据表清单加载失败')
+    expect(store.tables).toHaveLength(0)
+    expect(dataBrowserApi.rows).not.toHaveBeenCalled()
+
+    await runDataRecovery()
+
+    expect(dataBrowserApi.tables).toHaveBeenCalledTimes(2)
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(1)
+    expect(store.tablesError).toBe('')
+    expect(store.tables).toHaveLength(2)
+    expect(store.selectedTableName).toBe('instruments')
+    expect(store.rowsError).toBe('')
+    expect(store.rows[0].row).toEqual({ instrument_id: 'rb0', contract_size: 0 })
+  })
+
+  it('已有非默认 sort/filters 与选中表时重连按当前查询重拉、错误清除', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.selectTable('trading_sessions')
+    await store.setSort('label')
+    await store.setFilter('label', 'contains', 'x')
+    // 制造行错误（最新一次查询失败）
+    vi.mocked(dataBrowserApi.rows).mockRejectedValueOnce(new Error('boom'))
+    await store.loadRows(400)
+    expect(store.rowsError).toBe('行数据加载失败')
+    // 再制造表清单错误（重连前页面同时持有旧错误）
+    vi.mocked(dataBrowserApi.tables).mockRejectedValueOnce(new Error('down'))
+    await store.init()
+    expect(store.tablesError).toBe('数据表清单加载失败')
+    expect(store.rowsError).toBe('行数据加载失败')
+
+    await runDataRecovery()
+
+    expect(dataBrowserApi.tables).toHaveBeenCalledTimes(3)
+    expect(store.tablesError).toBe('')
+    expect(store.rowsError).toBe('')
+    expect(store.selectedTableName).toBe('trading_sessions')
+    expect(store.sort).toEqual({ column: 'label', dir: 'asc' })
+    expect(store.filters).toEqual([{ column: 'label', op: 'contains', value: 'x' }])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'trading_sessions',
+      offset: 0,
+      limit: 200,
+      sort: 'label',
+      dir: 'asc',
+      filters: [{ column: 'label', op: 'contains', value: 'x' }],
+    })
   })
 })

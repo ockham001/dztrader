@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { usersApi } from '@/api/users'
 import { securityApi } from '@/api/security'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import type { User, SecurityConfig, IpEntry, LoginHistoryEntry } from '@/types/api'
 
 // 同步类操作 pending 最小持续时间（ms），避免网络过快时 spinner 一闪而过
@@ -51,6 +52,8 @@ function defaultSecurityConfig(): SecurityConfigView {
 }
 
 export const useUserManagementStore = defineStore('userManagement', () => {
+  /** 是否已发起过全量加载（#1235 重连恢复判定：未 loadAll 的实例不请求） */
+  const initialized = ref(false)
   const users = ref<UserView[]>([])
   const blacklist = ref<IpEntryView[]>([])
   const whitelist = ref<IpEntryView[]>([])
@@ -79,6 +82,10 @@ export const useUserManagementStore = defineStore('userManagement', () => {
   }
 
   async function loadAll(): Promise<void> {
+    // 首次加载失败沿用既有「清空数据让 UI 显示空状态」；已加载后的重连刷新失败保留既有分区数据
+    // （重连恢复只做重拉 + 清旧错，不把已打开页面清成空态）。
+    const reload = initialized.value
+    initialized.value = true
     loading.value = true
     error.value = null
     try {
@@ -103,7 +110,8 @@ export const useUserManagementStore = defineStore('userManagement', () => {
       loginHistoryPage.value = 1
       loginHistoryHasMore.value = history.entries.length >= LOGIN_HISTORY_PAGE_SIZE
     } catch {
-      // 后台不可用：清空数据，让 UI 显示空状态
+      // 后台不可用：首次加载清空数据让 UI 显示空状态；重连刷新失败保留上一次可用分区数据
+      if (reload) return
       users.value = []
       blacklist.value = []
       whitelist.value = []
@@ -114,6 +122,14 @@ export const useUserManagementStore = defineStore('userManagement', () => {
       loading.value = false
     }
   }
+
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时重拉全部 5 个端点（五个分区 + 登录历史第 1 页），refreshByScope / data_changed 行为不变。
+  registerDataRecoverySource({
+    id: 'user-management',
+    isInitialized: () => initialized.value,
+    refresh: () => loadAll(),
+  })
 
   // 多设备同步：收到 WS data_changed 推送时按 scope 刷新对应数据
   // 保留 pending/error 等 view state，避免打断正在进行的本地操作
@@ -352,6 +368,7 @@ export const useUserManagementStore = defineStore('userManagement', () => {
   }
 
   return {
+    initialized,
     users,
     blacklist,
     whitelist,

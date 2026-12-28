@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 import { sysmonApi } from '@/api/sysmon'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import {
   SPARKLINE_BUCKET_SEC,
   SPARKLINE_MAX_POINTS,
@@ -93,6 +94,8 @@ const EMPTY_STATE: TrendSeriesState = {
  */
 export const useSysmonTrendStore = defineStore('sysmonTrend', () => {
   const sysmon = useSysmonStore()
+  /** 是否进入过监控页并触发过历史补拉（#1235 重连恢复判定） */
+  const initialized = ref(false)
 
   /**
    * 指标键 → 当前实时值：与监控页展示的数字取自**同一个** store computed，这样 sparkline 末点
@@ -174,10 +177,19 @@ export const useSysmonTrendStore = defineStore('sysmonTrend', () => {
    *（离开页面再回来会重试，历史库可能在运行期才建立）。
    */
   async function init(): Promise<void> {
+    initialized.value = true
     if (inFlight) return inFlight
     inFlight = loadHistory().finally(() => { inFlight = null })
     return inFlight
   }
+
+  // 重连数据面恢复（#1235 / ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：
+  // 已初始化时再次补拉三指标历史（沿用 inFlight 单飞与静默降级语义）。
+  registerDataRecoverySource({
+    id: 'sysmon-trend',
+    isInitialized: () => initialized.value,
+    refresh: () => init(),
+  })
 
   /** 补拉一次历史（`init` 的实体；失败静默降级，见上） */
   async function loadHistory(): Promise<void> {
@@ -228,6 +240,7 @@ export const useSysmonTrendStore = defineStore('sysmonTrend', () => {
   }
 
   return {
+    initialized,
     seriesOf,
     windowOf,
     init,

@@ -4,6 +4,7 @@ import { useSettingsStore, settingsPending, EVENT_SHM_KEY, EVENT_SHM_TIMEOUT_MS 
 import { PENDING_TIMEOUT } from '@/composables/usePending'
 import { useToastStore } from '@/stores/toast'
 import { settingsApi } from '@/api/settings'
+import { runDataRecovery } from '@/composables/dataRecovery'
 
 // Mock API module（settings store 的所有操作走 settingsApi）
 vi.mock('@/api/settings', () => ({
@@ -230,5 +231,75 @@ describe('useSettingsStore', () => {
       expect(settingsApi.getWebui).not.toHaveBeenCalled()
       expect(store.webui?.token_ttl_sec).toBe(3600)
     })
+  })
+})
+
+// ===== #1235：断线重连后的数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）=====
+describe('useSettingsStore #1235 重连数据面恢复', () => {
+  const masterView = {
+    single_stop_timeout_sec: 5, cleanup_max_page_count: 100, cleanup_max_page_age_hours: 12, meta_file_size: 2097152,
+  }
+  const webuiView = {
+    server_listen: '0.0.0.0', server_port: 8080, token_ttl_sec: 3600,
+    refresh_ttl_sec: 604800, jwt_secret_set: true, notify_cache_size: 100,
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    settingsPending.__resetForTests()
+    vi.clearAllMocks()
+  })
+
+  it('仅实例化不请求（未调用 load 前不算已初始化）', async () => {
+    const store = useSettingsStore()
+    expect(store.initialized).toBe(false)
+
+    await runDataRecovery()
+
+    expect(settingsApi.getMaster).not.toHaveBeenCalled()
+    expect(settingsApi.getWebui).not.toHaveBeenCalled()
+  })
+
+  it('调用任一 load 后重连重拉两个端点并更新 master/webui', async () => {
+    vi.mocked(settingsApi.getMaster).mockResolvedValue(masterView)
+    vi.mocked(settingsApi.getWebui).mockResolvedValue(webuiView)
+    const store = useSettingsStore()
+
+    await store.loadMaster()  // 只发起一个 load 也算已初始化
+    expect(store.initialized).toBe(true)
+    expect(settingsApi.getMaster).toHaveBeenCalledTimes(1)
+    expect(settingsApi.getWebui).not.toHaveBeenCalled()
+
+    const nextMaster = { ...masterView, single_stop_timeout_sec: 9 }
+    const nextWebui = { ...webuiView, token_ttl_sec: 7200 }
+    vi.mocked(settingsApi.getMaster).mockResolvedValue(nextMaster)
+    vi.mocked(settingsApi.getWebui).mockResolvedValue(nextWebui)
+
+    await runDataRecovery()
+
+    expect(settingsApi.getMaster).toHaveBeenCalledTimes(2)
+    expect(settingsApi.getWebui).toHaveBeenCalledTimes(1)
+    expect(store.master).toEqual(nextMaster)
+    expect(store.webui).toEqual(nextWebui)
+  })
+
+  it('前次失败（值为 null）后重连成功恢复数据', async () => {
+    vi.mocked(settingsApi.getMaster).mockRejectedValue(new Error('503'))
+    vi.mocked(settingsApi.getWebui).mockRejectedValue(new Error('503'))
+    const store = useSettingsStore()
+
+    await store.loadMaster()
+    await store.loadWebui()
+    expect(store.master).toBeNull()
+    expect(store.webui).toBeNull()
+    expect(store.initialized).toBe(true)
+
+    vi.mocked(settingsApi.getMaster).mockResolvedValue(masterView)
+    vi.mocked(settingsApi.getWebui).mockResolvedValue(webuiView)
+
+    await runDataRecovery()
+
+    expect(store.master).toEqual(masterView)
+    expect(store.webui).toEqual(webuiView)
   })
 })
