@@ -213,13 +213,15 @@ class MaskedFailureLineTest(unittest.TestCase):
         )
 
 
-class ExtractMaskedFailuresTest(unittest.TestCase):
-    """端到端：只有命令类工具的失败证据进 digest。"""
+class SessionLogTestBase(unittest.TestCase):
+    """把事件列表压成 `session.v4.jsonl.zstd` 的公共夹具（需要 zstd CLI）。"""
+
+    _tmp_prefix = "dz_retro_extract_test_"
 
     def setUp(self) -> None:
         if shutil.which("zstd") is None:
             self.skipTest("zstd CLI not installed; the end-to-end digest test needs it")
-        self.tmp = Path(tempfile.mkdtemp(prefix="dz_retro_extract_test_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix=self._tmp_prefix))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -234,6 +236,10 @@ class ExtractMaskedFailuresTest(unittest.TestCase):
             capture_output=True,
         )
         return packed
+
+
+class ExtractMaskedFailuresTest(SessionLogTestBase):
+    """端到端：只有命令类工具的失败证据进 digest。"""
 
     @staticmethod
     def _call(call_id: str, name: str, command: str) -> dict:
@@ -393,6 +399,103 @@ def _tool_result(call_id: str, time_ms: int, turn: int) -> dict:
 
 def _assistant(turn: int, step: int, time_ms: int) -> dict:
     return _event("assistant/message", time_ms, turn=turn, step=step, message={"content": []})
+
+
+class DigestHeaderSessionFieldsTest(SessionLogTestBase):
+    """digest 头部自描述：子代理会话输出 label / parentSession，主会话保持原输出（#1250）。"""
+
+    _tmp_prefix = "dz_retro_header_"
+
+    def test_subagent_header_carries_label_and_parent_session(self) -> None:
+        packed = self._write_session(
+            [
+                {
+                    "type": "session",
+                    "id": "3409c06b-593f-4423-acf7-c473e7be650c",
+                    "cwd": "/data/projects/dztrader",
+                    "parentSession": "session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179",
+                    "origin": "subagent",
+                    "delegationDepth": 1,
+                },
+                {
+                    "type": "subagent/descriptor",
+                    "time": 1,
+                    "data": {
+                        "version": 3,
+                        "mode": "continuable",
+                        "provider": "spawn",
+                        "label": "实现 #1245 脚本修复",
+                    },
+                },
+            ]
+        )
+        header = retro_extract.extract(packed).split("\n## ", 1)[0]
+        self.assertIn("- label: 实现 #1245 脚本修复", header)
+        self.assertIn("- parentSession: session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179", header)
+
+    def test_parent_session_without_descriptor_prints_only_parent_session(self) -> None:
+        # origin=side 的侧会话：session- 前缀、带 parentSession、无 descriptor（实测存在）。
+        packed = self._write_session(
+            [
+                {
+                    "type": "session",
+                    "id": "session-3781b608-c5e9-42ab-8515-c61fc97e001a",
+                    "parentSession": "session-7a601934-7fb2-40bc-926b-764465231b60",
+                    "origin": "side",
+                    "delegationDepth": 0,
+                }
+            ]
+        )
+        header = retro_extract.extract(packed).split("\n## ", 1)[0]
+        self.assertIn("- parentSession: session-7a601934-7fb2-40bc-926b-764465231b60", header)
+        self.assertNotIn("- label:", header)
+
+    def test_empty_or_non_string_label_is_omitted(self) -> None:
+        for label in ("", None, 7):
+            with self.subTest(label=label):
+                packed = self._write_session(
+                    [
+                        {
+                            "type": "session",
+                            "id": "3409c06b-593f-4423-acf7-c473e7be650c",
+                            "parentSession": "session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179",
+                            "origin": "subagent",
+                            "delegationDepth": 1,
+                        },
+                        {
+                            "type": "subagent/descriptor",
+                            "time": 1,
+                            "data": {"label": label},
+                        },
+                    ]
+                )
+                header = retro_extract.extract(packed).split("\n## ", 1)[0]
+                self.assertIn("- parentSession: session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179", header)
+                self.assertNotIn("- label:", header)
+
+    def test_main_session_header_keeps_existing_output(self) -> None:
+        packed = self._write_session(
+            [
+                {
+                    "type": "session",
+                    "id": "session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179",
+                    "cwd": "/data/projects/dztrader",
+                    "parentSession": None,
+                    "origin": None,
+                    "delegationDepth": 0,
+                }
+            ]
+        )
+        header = retro_extract.extract(packed).split("\n## ", 1)[0]
+        self.assertEqual(
+            header,
+            f"# retro digest: {self.tmp.name}\n\n"
+            "- events=1 tool_calls=0 human_msgs=0 turns=0 approvals=0 llm_retry=0\n"
+            "- tools: {}\n"
+            "- command patterns: {}\n"
+            "- hand-written CI polling: 0 (wait-ci calls: 0)\n"
+            "- retries: {}\n",
+        )
 
 
 class DecomposeTest(unittest.TestCase):
