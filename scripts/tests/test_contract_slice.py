@@ -18,6 +18,9 @@
   - docs 目标（`docs/agents/*.md`）既能 `--outline` 也能按节切
   - section 参数接受 `--outline` 原样行（`§N 标题` / `N 标题` / `# 标题`）与多节参数
     （按顺序拼接单节输出、全有或全无；#941）
+  - 无编号标题匹配（#1261）：全等/空白折叠全等优先；唯一前缀回退命中带动态后缀的标题
+    （如 `断线重连后的数据面恢复（ADR 0096…）`）；多个标题同前缀 exit 1 并列出候选；
+    不做子串/模糊匹配
 
 真实契约取自 `docs/frame_contracts/`（只读）；边界用例在临时目录构造 mini 契约，
 经 `--contract-dir` 专用参数驱动，不碰工作区。
@@ -658,6 +661,138 @@ class MiniContractTest(unittest.TestCase):
         self.assertEqual(selftest.returncode, 2)
         self.assertEqual(selftest.stdout, "")
         self.assertIn("takes no other arguments", selftest.stderr)
+
+    def _write_title_prefix_fixture(self) -> None:
+        self._write(
+            "headings",
+            [
+                "# 动态标题",
+                "",
+                "## 断线重连后的数据面恢复（ADR 0096，实现票 #1234–#1236）",
+                "",
+                "reconnect body",
+                "",
+                "## A. 前端（`apps/webui/frontend`）",
+                "",
+                "frontend body",
+                "",
+                "## A. 后端（`apps/webui`）",
+                "",
+                "backend body",
+                "",
+                "## 前端",
+                "",
+                "exact body",
+                "",
+                "## 前端（旧）",
+                "",
+                "suffixed exact body",
+                "",
+                "## 2.9 第九节（含子节）",
+                "",
+                "numbered body",
+            ],
+        )
+
+    def test_unique_title_prefix_matches_suffixed_heading(self) -> None:
+        """#1261：无编号标题带动态括号后缀时，按自然标题前缀即可切到。"""
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "断线重连后的数据面恢复")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            result.stdout.startswith("## 断线重连后的数据面恢复（"), result.stdout
+        )
+        self.assertIn("reconnect body", result.stdout)
+
+    def test_unique_title_prefix_folds_whitespace(self) -> None:
+        """前缀比较同样经过空白折叠（含全角空格）。"""
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "A.\u3000前端")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("frontend body", result.stdout)
+
+    def test_ambiguous_title_prefix_exits_1_and_lists_candidates(self) -> None:
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "A.")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "", "ambiguous prefix must not slice anything")
+        self.assertIn("ambiguous heading prefix", result.stderr)
+        self.assertIn("A. 前端（`apps/webui/frontend`）", result.stderr)
+        self.assertIn("A. 后端（`apps/webui`）", result.stderr)
+
+    def test_exact_title_match_wins_over_prefix_candidates(self) -> None:
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "前端")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], "## 前端")
+        self.assertIn("exact body", result.stdout)
+        self.assertNotIn("suffixed exact body", result.stdout)
+
+    def test_title_substring_is_not_a_prefix_match(self) -> None:
+        """只做前缀匹配：标题中段/后缀命中不算，不做模糊搜索。"""
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "数据面恢复")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown heading", result.stderr)
+        self.assertIn("断线重连后的数据面恢复", result.stderr)
+
+    def test_title_prefix_strips_number_prefix_from_heading(self) -> None:
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "第九节")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("numbered body", result.stdout)
+
+    def test_multi_section_accepts_unique_prefix_titles(self) -> None:
+        self._write_title_prefix_fixture()
+        first = self._run("headings", "断线重连后的数据面恢复")
+        second = self._run("headings", "前端")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        multi = self._run("headings", "断线重连后的数据面恢复", "前端")
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, first.stdout + second.stdout)
+
+    def test_multi_section_ambiguous_prefix_leaves_stdout_empty(self) -> None:
+        self._write_title_prefix_fixture()
+        result = self._run("headings", "断线重连后的数据面恢复", "A")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "", "all-or-nothing: no partial slices on stdout")
+        self.assertIn("ambiguous heading prefix", result.stderr)
+
+
+class RealTitlePrefixTest(unittest.TestCase):
+    """#1261 AC：真实文档的带后缀无编号标题按自然标题前缀切到正确一节。"""
+
+    def test_dzweb_reconnect_heading_prefix(self) -> None:
+        result = run_cli("dzweb", "断线重连后的数据面恢复")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            result.stdout.startswith("## 断线重连后的数据面恢复"), result.stdout
+        )
+        self.assertNotIn("unknown heading", result.stderr)
+
+    def test_development_checklist_frontend_prefix(self) -> None:
+        result = run_cli("docs/development-checklist.md", "A. 前端")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("## A. 前端"), result.stdout)
+        self.assertNotIn("unknown heading", result.stderr)
+
+    def test_development_checklist_single_letter_prefix(self) -> None:
+        for arg, expected in (("A", "## A. 前端"), ("C", "## C. 提交前")):
+            result = run_cli("docs/development-checklist.md", arg)
+            self.assertEqual(result.returncode, 0, (arg, result.stderr))
+            self.assertTrue(result.stdout.startswith(expected), (arg, result.stdout))
+
+
+class TitleMatchingHelpTest(unittest.TestCase):
+    """#1261 AC：`--help` 说明标题匹配优先级（全等 → 空白折叠 → 唯一前缀）。"""
+
+    def test_help_documents_title_matching_priority(self) -> None:
+        result = run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for term in ("全等", "空白折叠", "唯一前缀"):
+            self.assertIn(term, result.stdout)
 
 
 class MiniDocsTargetTest(unittest.TestCase):
