@@ -272,8 +272,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
     const nameCell = wrapper.find('.stub-row .td-trade__col--account')
     expect(nameCell.text()).toBe('主账户')
-    // #848：账户 ID 从悬停 title 提升为独立列（可复制；窄屏收起改由列状态对象按 md 档裁决，
-    // 不再有静态类名可断言——真实渲染断言见下方窄屏用例，比原来的类名断言更强）
+    // #848：账户 ID 从悬停 title 提升为独立列（可复制）；#1233 起任何宽度都默认渲染
     const idCell = wrapper.find('.stub-row .td-trade__col--account-id')
     expect(idCell.text()).toBe('acc_a')
 
@@ -1092,36 +1091,31 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，导出恒全列（见导出用例）', async () => {
-    // 宽屏：hiddenBelow 列正常渲染
+  it('窄屏（<768）与宽屏一致渲染账户 ID 列（不再声明 hiddenBelow）；导出恒全列（见导出用例）', async () => {
+    // 宽屏（1024）
     const wide = await mountLoaded()
     expect(wide.find('.td-trades__header .td-trade__col--account-id').exists()).toBe(true)
     const wideCell = wide.find('.stub-row .td-trade__col--account-id').element as HTMLElement
     expect(wideCell.style.display).not.toBe('none')
-    expect(headerColumnKeys(wide)).toHaveLength(13)
+    const wideKeys = headerColumnKeys(wide)
+    expect(wideKeys).toHaveLength(13)
     wide.unmount()
 
-    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（机制 #854、本表 #858 接入，
-    // 取代了 @media 类），
-    // 表头不渲染该列、数据行单元格 display:none；保留账户名称列。
-    // 比原来强在哪：原来只断言静态类名 + @media 规则文本（CSS 是否真生效无法验证），
-    // 现在直接在窄屏视口下重新挂载，断言表头「不渲染」与数据行单元格「不显示但值不删」。
+    // 窄屏（500）：#1233 起五表账户 ID 列不再声明 hiddenBelow，任何宽度都渲染账户名称 + 账户 ID 两列，
+    // 表头列数 / 顺序与宽屏一致
     installViewport(500)
     const narrow = await mountLoaded()
-    expect(narrow.find('.td-trades__header .td-trade__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-trades__header .td-trade__col--account-id').exists()).toBe(true)
     expect(narrow.find('.td-trades__header .td-trade__col--account').exists()).toBe(true)
-    const hiddenCell = narrow.find('.stub-row .td-trade__col--account-id').element as HTMLElement
-    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据
-    expect(hiddenCell.textContent).toBe('acc_a')
-    expect(hiddenCell.style.display).toBe('none')
+    const idCell = narrow.find('.stub-row .td-trade__col--account-id').element as HTMLElement
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
     const nameCell = narrow.find('.stub-row .td-trade__col--account').element as HTMLElement
     expect(nameCell.style.display).not.toBe('none')
-
-    // 隐藏只影响渲染：表头少一列（12），数据行单元格仍在；导出按同一份列数组派生 → CSV
-    // 恒含 13 列（「账户名称」「账户 ID」都在，见导出用例的等值断言）
-    expect(headerColumnKeys(narrow)).toHaveLength(12)
+    // 表头列数与顺序和宽屏完全一致（账户名称、账户 ID 都在）
+    expect(headerColumnKeys(narrow)).toEqual(wideKeys)
     expect(headerColumnKeys(narrow)).toContain('account')
-    expect(headerColumnKeys(narrow)).not.toContain('accountId')
+    expect(headerColumnKeys(narrow)).toContain('accountId')
     narrow.unmount()
   })
 

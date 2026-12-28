@@ -177,12 +177,12 @@ function transferKey(row: TdTransferSerialRow): string {
 /**
  * 表格列（#935）：**不含交易日列**（交易日由页面顶部选择器表达）。公共字段 + 常见 CTP 明细；
  * `ext` 各列一律经 `tdTransferSerialExtText` 安全取值。账户拆成「账户名称」+「账户 ID」两列，
- * ID 列窄屏（<768）默认不渲染（与委托/成交同一机制）。
+ * #1233 起 ID 列不再声明 `hiddenBelow`，任何宽度都默认渲染（与其余四表同一口径）。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'time', label: '时间', className: 'td-transfer__col td-transfer__col--time', kind: 'time' },
   { key: 'account', label: '账户名称', className: 'td-transfer__col td-transfer__col--account', kind: 'code' },
-  { key: 'accountId', label: '账户 ID', className: 'td-transfer__col td-transfer__col--account-id', kind: 'code', hiddenBelow: 'md' },
+  { key: 'accountId', label: '账户 ID', className: 'td-transfer__col td-transfer__col--account-id', kind: 'code' },
   { key: 'direction', label: '方向', className: 'td-transfer__col td-transfer__col--direction', kind: 'integer' },
   { key: 'amount', label: '金额', className: 'td-transfer__col td-transfer__col--amount', kind: 'real' },
   { key: 'status', label: '状态', className: 'td-transfer__col td-transfer__col--status', kind: 'integer' },
@@ -567,7 +567,7 @@ watch(filterAccountOptions, options => {
       @restore-defaults="restoreColumnDefaults"
     />
 
-    <!-- 账户详情：窄屏账户 ID 列隐藏后，账户名称单元格的表格内查看路径 -->
+    <!-- 账户详情：账户名称单元格的表格内查看路径（#1233 起窄屏也直接渲染 ID 列） -->
     <TdAccountDetailDialog :target="accountDetail" @close="accountDetail = null" />
   </div>
 </template>

@@ -787,6 +787,34 @@ describe('TransfersTab · 列设置与列宽持久化', () => {
     return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:transfers']
   }
 
+  it('窄屏（<768）与宽屏一致渲染账户 ID 列（不再声明 hiddenBelow）', async () => {
+    // 宽屏（1024）
+    const wide = await mountLoaded()
+    expect(wide.find('.td-transfers__header .td-transfer__col--account-id').exists()).toBe(true)
+    const wideCell = wide.find('.stub-row .td-transfer__col--account-id').element as HTMLElement
+    expect(wideCell.style.display).not.toBe('none')
+    const wideKeys = headerColumnKeys(wide)
+    expect(wideKeys).toHaveLength(13)
+    wide.unmount()
+
+    // 窄屏（500）：#1233 起五表账户 ID 列不再声明 hiddenBelow，任何宽度都渲染账户名称 + 账户 ID 两列，
+    // 表头列数 / 顺序与宽屏一致
+    installViewport(500)
+    const narrow = await mountLoaded()
+    expect(narrow.find('.td-transfers__header .td-transfer__col--account-id').exists()).toBe(true)
+    expect(narrow.find('.td-transfers__header .td-transfer__col--account').exists()).toBe(true)
+    const idCell = narrow.find('.stub-row .td-transfer__col--account-id').element as HTMLElement
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
+    const nameCell = narrow.find('.stub-row .td-transfer__col--account').element as HTMLElement
+    expect(nameCell.style.display).not.toBe('none')
+    // 表头列数与顺序和宽屏完全一致（账户名称、账户 ID 都在）
+    expect(headerColumnKeys(narrow)).toEqual(wideKeys)
+    expect(headerColumnKeys(narrow)).toContain('account')
+    expect(headerColumnKeys(narrow)).toContain('accountId')
+    narrow.unmount()
+  })
+
   it('列设置打开：面板行 = 生效顺序的全部列；取消勾选一列立即隐藏，写入 trading-data:transfers', async () => {
     const wrapper = await mountLoaded()
     expect(bodyDom().find('[role="dialog"]').exists()).toBe(false)

@@ -286,10 +286,9 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
     const nameCell = wrapper.find('.stub-row .td-order__col--account')
     expect(nameCell.text()).toBe('主账户')
-    // #848：账户 ID 从悬停 title 提升为独立列（可复制、窄屏收起）；过滤/请求参数始终是 id
+    // #848：账户 ID 从悬停 title 提升为独立列（可复制）；#1233 起任何宽度都默认渲染；过滤/请求参数始终是 id
     const idCell = wrapper.find('.stub-row .td-order__col--account-id')
     expect(idCell.text()).toBe('acc_a')
-    // #854：ID 列默认渲染（窄屏默认隐藏由列状态对象计算，见下方窄屏用例）；
     // 两列相邻且名称在前（生效顺序由列状态对象给出，数据行靠 flex order 对齐表头）
     expect((idCell.element as HTMLElement).style.display).not.toBe('none')
     expect((nameCell.element as HTMLElement).style.display).not.toBe('none')
@@ -307,7 +306,7 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     wrapper.unmount()
   })
 
-  it('窄屏（<768）账户 ID 列隐藏后，仍可在表格内点账户名称查看该行账户 ID（#889，端到端）', async () => {
+  it('窄屏（<768）仍渲染账户 ID 列，且仍可在表格内点账户名称查看该行账户 ID（#889 / #1233，端到端）', async () => {
     // 名称与 ID 必须取不同值：证明入口取的是展示名、弹窗 ID 取的是行内 account_id（不是同一个值）
     useTdAccountsStore().applyTdConfig('dztd_ctp', {
       qry_min_interval_ms: 1100,
@@ -317,10 +316,11 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     installViewport(500)
     const wrapper = await mountLoaded()
 
-    // 既有决策不变：窄屏不渲染账户 ID 列（表头消失、数据行单元格 display:none）
-    expect(wrapper.find('.td-orders__header .td-order__col--account-id').exists()).toBe(false)
-    const hiddenIdCell = wrapper.find('.stub-row .td-order__col--account-id').element as HTMLElement
-    expect(hiddenIdCell.style.display).toBe('none')
+    // #1233：账户 ID 列不再声明 hiddenBelow——窄屏同样渲染表头与数据行
+    expect(wrapper.find('.td-orders__header .td-order__col--account-id').exists()).toBe(true)
+    const idCell = wrapper.find('.stub-row .td-order__col--account-id').element as HTMLElement
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
 
     // 账户名称单元格 = 共享详情入口（原生按钮，读屏名称含「账户 ID」）
     const nameCell = wrapper.get('.stub-row .td-order__col--account')
@@ -967,33 +967,31 @@ describe('OrdersTab（#793 列宽与横向滚动）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，导出列不受影响', async () => {
-    // 宽屏：hiddenBelow 列正常渲染
+  it('窄屏（<768）与宽屏一致渲染账户 ID 列（不再声明 hiddenBelow）；导出恒全列（见导出用例）', async () => {
+    // 宽屏（1024）
     const wide = await mountLoaded()
     expect(wide.find('.td-orders__header .td-order__col--account-id').exists()).toBe(true)
     const wideCell = wide.find('.stub-row .td-order__col--account-id').element as HTMLElement
     expect(wideCell.style.display).not.toBe('none')
-    expect(headerColumnKeys(wide)).toHaveLength(15)
+    const wideKeys = headerColumnKeys(wide)
+    expect(wideKeys).toHaveLength(15)
     wide.unmount()
 
-    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#854 取代了 @media 类），
-    // 表头不渲染该列、数据行单元格 display:none；保留账户名称列
+    // 窄屏（500）：#1233 起五表账户 ID 列不再声明 hiddenBelow，任何宽度都渲染账户名称 + 账户 ID 两列，
+    // 表头列数 / 顺序与宽屏一致
     installViewport(500)
     const narrow = await mountLoaded()
-    expect(narrow.find('.td-orders__header .td-order__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-orders__header .td-order__col--account-id').exists()).toBe(true)
     expect(narrow.find('.td-orders__header .td-order__col--account').exists()).toBe(true)
-    const hiddenCell = narrow.find('.stub-row .td-order__col--account-id').element as HTMLElement
-    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据
-    expect(hiddenCell.textContent).toBe('acc_a')
-    expect(hiddenCell.style.display).toBe('none')
+    const idCell = narrow.find('.stub-row .td-order__col--account-id').element as HTMLElement
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
     const nameCell = narrow.find('.stub-row .td-order__col--account').element as HTMLElement
     expect(nameCell.style.display).not.toBe('none')
-
-    // 隐藏只影响渲染：表头少一列（14），数据行单元格仍在；导出按同一份列数组派生 → CSV
-    // 恒含 15 列（「账户名称」「账户 ID」都在，见导出用例的等值断言）
-    expect(headerColumnKeys(narrow)).toHaveLength(14)
+    // 表头列数与顺序和宽屏完全一致（账户名称、账户 ID 都在）
+    expect(headerColumnKeys(narrow)).toEqual(wideKeys)
     expect(headerColumnKeys(narrow)).toContain('account')
-    expect(headerColumnKeys(narrow)).not.toContain('accountId')
+    expect(headerColumnKeys(narrow)).toContain('accountId')
     narrow.unmount()
   })
 

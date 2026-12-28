@@ -706,36 +706,32 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，导出列不受影响', async () => {
-    // 宽屏：hiddenBelow 列正常渲染
+  it('窄屏（<768）与宽屏一致渲染账户 ID 列（不再声明 hiddenBelow）；导出恒全列（见导出用例）', async () => {
+    // 宽屏（1024）
     const wide = await mountLoaded()
     expect(wide.find('.td-positions__header .td-position__col--account-id').exists()).toBe(true)
     const wideCell = wide.find('.stub-row .td-position__col--account-id').element as HTMLElement
     expect(wideCell.style.display).not.toBe('none')
-    expect(positionsHeaderKeys(wide)).toHaveLength(12)
+    const wideKeys = positionsHeaderKeys(wide)
+    expect(wideKeys).toHaveLength(12)
     wide.unmount()
 
-    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#854 取代了 @media 类），
-    // 表头不渲染该列、数据行单元格 display:none；保留账户名称列。
-    // 比原来强在哪：原来只断言类名与 @media 规则文本（把 CSS 规则删掉照样绿），现在断言
-    // 渲染结果本身——表头列数 12→11、数据行单元格真的 display:none，断的是用户看到的行为。
+    // 窄屏（500）：#1233 起五表账户 ID 列不再声明 hiddenBelow，任何宽度都渲染账户名称 + 账户 ID 两列，
+    // 表头列数 / 顺序与宽屏一致
     installViewport(500)
     const narrow = await mountLoaded()
-    expect(narrow.find('.td-positions__header .td-position__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-positions__header .td-position__col--account-id').exists()).toBe(true)
     expect(narrow.find('.td-positions__header .td-position__col--account').exists()).toBe(true)
-    const hiddenCell = narrow.find('.stub-row .td-position__col--account-id')
+    const idCell = narrow.find('.stub-row .td-position__col--account-id')
       .element as HTMLElement
-    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据
-    expect(hiddenCell.textContent).toBe('acc_a')
-    expect(hiddenCell.style.display).toBe('none')
+    expect(idCell.textContent).toBe('acc_a')
+    expect(idCell.style.display).not.toBe('none')
     const nameCell = narrow.find('.stub-row .td-position__col--account').element as HTMLElement
     expect(nameCell.style.display).not.toBe('none')
-
-    // 隐藏只影响渲染：表头少一列（11），数据行单元格仍在；导出按同一份列数组派生 → CSV
-    // 恒含 12 列（「账户名称」「账户 ID」都在，见上方导出用例的逐字等值断言）
-    expect(positionsHeaderKeys(narrow)).toHaveLength(11)
+    // 表头列数与顺序和宽屏完全一致（账户名称、账户 ID 都在）
+    expect(positionsHeaderKeys(narrow)).toEqual(wideKeys)
     expect(positionsHeaderKeys(narrow)).toContain('account')
-    expect(positionsHeaderKeys(narrow)).not.toContain('accountId')
+    expect(positionsHeaderKeys(narrow)).toContain('accountId')
     narrow.unmount()
   })
 
