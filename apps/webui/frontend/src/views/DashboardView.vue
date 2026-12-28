@@ -530,8 +530,9 @@ const fundAggregate = computed<string>(() => (
 // useTdColumnSettings（与交易数据页同一份，不另写）。
 // #1175 起列宽接入共享列宽引擎：默认宽度按「表头 + 已加载资金行（含 has_data:false 占位行）」
 // 测量并夹 64–640px；超过 640px 截断省略 + title 全文；拖拽 / 键盘覆盖 64–1200px；双击手柄
-// 清除该列覆盖回到自适应。`cellText` 与模板逐字一致（account 展示名 / status 文案 / 金额）。
-// 资金表 #1121 起没有行内「操作」列，列定义就是剩余 9 列（不复活已删操作列）。
+// 清除该列覆盖回到自适应。`cellText` 与模板逐字一致（账户展示名 / status 文案 / 金额）。
+// #1121 起资金表没有行内「操作」列；#1232 起「账户」移出可调列，成为固定核心首列（不进列设置、
+// 不可隐藏 / 排序、始终冻结，经 `fixedCoreColumns` 纳入共享列宽引擎），可调列 8 列。
 
 /** 资金面板行视图模型（store 行 + 登录态 + 结算单未确认标记 + 在线判据；见 `fundRowsView`） */
 interface FundPanelRow extends TdTradingAccountRow {
@@ -567,7 +568,7 @@ function fundStatusText(login: TdAccountStatusView): string {
 /** 资金单元格展示文本（与模板逐字一致；状态列含「结算单未确认」第二行时返回数组按行取最宽） */
 function fundCellText(row: FundPanelRow, column: DashboardColumn): ColumnCellText {
   switch (column.key) {
-    case 'account':
+    case 'fundAccount':
       return tdAccountsStore.displayName(row.account_id)
     case 'status': {
       const status = fundStatusText(row.login)
@@ -592,9 +593,23 @@ function fundCellText(row: FundPanelRow, column: DashboardColumn): ColumnCellTex
   }
 }
 
-/** 资金表列（默认顺序 = 声明顺序；label 即表头文本，kind 决定缺省最小宽） */
+/**
+ * 资金表固定核心首列（#1232）：key 用新 `fundAccount` 而非旧可调列 `account`——旧持久化状态
+ * 里的 `account` 必须在 order / visible / widths 三处都按既有「未知列忽略」规则丢弃
+ * （沿用旧 key 会让 normalize 的 widths 集合保留旧 `widths.account`）。不进列设置、不可隐藏 /
+ * 排序、始终冻结（单列冻结 → left 回退 0，不绑 `--frozen-column-offset`），但经
+ * `fixedCoreColumns` 纳入共享列宽引擎（自适应 / 覆盖 / 本地持久化 / 重置）。
+ */
+const FUND_CORE_COLUMN: DashboardColumn = {
+  key: 'fundAccount',
+  label: '账户',
+  className: 'cell-text dashboard-panel__cell-strong',
+  kind: 'code',
+}
+const FUND_CORE_COLUMNS: readonly DashboardColumn[] = [FUND_CORE_COLUMN]
+
+/** 资金表可调列（默认顺序 = 声明顺序；label 即表头文本，kind 决定缺省最小宽） */
 const FUND_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'account', label: '账户', className: 'cell-text dashboard-panel__cell-strong', kind: 'code' },
   { key: 'status', label: '状态', className: 'cell-center', kind: 'integer' },
   { key: 'balance', label: '权益', className: 'cell-num', kind: 'real' },
   { key: 'available', label: '可用', className: 'cell-num', kind: 'real' },
@@ -609,6 +624,7 @@ const FUND_COLUMNS: readonly DashboardColumn[] = [
 const fundColumnState = useTableColumnState<DashboardColumn, FundPanelRow>({
   pageId: 'dashboard:funds',
   columns: FUND_COLUMNS,
+  fixedCoreColumns: FUND_CORE_COLUMNS,
   adapter: createSyncedTableColumnStateAdapter(),
   loadedRows: fundRowsView,
   cellText: fundCellText,
@@ -634,11 +650,12 @@ const {
 } = fundColumnState
 
 /**
- * 资金单元格 `title`：账户列恒为 `account_id`（ADR 0056 / #470 AC3：id 留在 title，不换成
- * 展示名）；其它列仅在文本被截断时给全文（未截断不给 title，避免压掉行级 title / 无谓悬停）。
+ * 资金单元格 `title`：固定核心首列「账户」恒为 `account_id`（ADR 0056 / #470 AC3：id 留在
+ * title，不换成展示名；空则保留原值）；其它列仅在文本被截断时给全文（未截断不给 title，
+ * 避免压掉行级 title / 无谓悬停）。
  */
 function fundCellTitle(row: FundPanelRow, column: DashboardColumn): string | undefined {
-  if (column.key === 'account') return row.account_id
+  if (column.key === 'fundAccount') return row.account_id
   const text = fundCellText(row, column)
   return columnTextTruncated(text, fundColumnWidthOf(column)) ? cellTitleText(text) : undefined
 }
@@ -646,8 +663,14 @@ function fundCellTitle(row: FundPanelRow, column: DashboardColumn): string | und
 const { columnSettingsOpen: fundColumnSettingsOpen, restoreColumnDefaults: restoreFundColumnDefaults } =
   useTdColumnSettings(fundColumnState)
 
-/** 空态行 colspan = 当前可见列数（隐藏列不渲染；全隐藏时保底 1，colspan=0 非法） */
-const fundEmptyColspan = computed(() => Math.max(1, visibleFundColumns.value.length))
+/**
+ * 空态行 colspan = 固定核心列（`FUND_CORE_COLUMNS`，账户）+ 当前可见可调列；可调列全隐藏
+ * 时仍有核心列，保底 1（colspan=0 非法）。核心列数只从列定义取，不写死第二份数字。
+ */
+const fundEmptyColspan = computed(() => Math.max(
+  1,
+  FUND_CORE_COLUMNS.length + visibleFundColumns.value.length,
+))
 
 /**
  * 仪表盘三表（资金 / 委托 / 持仓）共用的列设置入口 / 面板文案（#1122 / #1177）：
@@ -658,38 +681,16 @@ const COLUMN_SETTINGS_ARIA_LABEL = '列设置：显示与顺序'
 const DASHBOARD_COLUMN_SETTINGS_INTRO = '勾选决定显示哪些列，用上移 / 下移调整顺序；修改立即生效。'
 
 /**
- * 当前列是否承担「首列冻结」（sticky left:0）：
- *
- * 委托表的「操作」列在精细指针桌面被 CSS 隐藏（#1076），只有 `(pointer: coarse)` 才
- * 真正显示为首列。若用户把它排到首位（`canCancel` 的可用列），fine pointer 下实际渲染的
- * 首列是紧随其后的列，因此首位是 `action` 时同时标记下一列；CSS 在 `(pointer: coarse)`
- * 下解除下一列的吸附（两列同贴 left:0 会叠在一起），见 dashboard.css「行操作列指针矩阵」。
+ * 可调列表头类：列宽手柄锚点 `dashboard-panel__th` + 列声明的表头类（#1232：委托 / 资金两表
+ * 不再做动态首列冻结，冻结只属于硬编码在前的固定核心首列，可调列永不 sticky）。
  */
-function isFrozenColumn(index: number, columns: readonly DashboardColumn[]): boolean {
-  if (index === 0) return true
-  return index === 1 && columns[0]?.key === 'action'
-}
-
-/** 表头类：首列冻结（按实际渲染首列）+ 列宽手柄锚点 + 列声明的表头类 */
 function columnHeadClasses(
   column: DashboardColumn,
-  index: number,
-  columns: readonly DashboardColumn[],
 ): (string | false | undefined)[] {
   return [
-    isFrozenColumn(index, columns) ? 'frozen frozen-last' : '',
     'dashboard-panel__th',
     column.headerClassName,
   ]
-}
-
-/** 资金数据单元格类：首列冻结 + 列声明的单元格语义类 */
-function fundCellClasses(
-  column: DashboardColumn,
-  index: number,
-  columns: readonly DashboardColumn[],
-): (string | false)[] {
-  return [isFrozenColumn(index, columns) ? 'frozen frozen-last' : '', column.className]
 }
 
 // === 交易面板空态状态机（#358，契约 webui-ws §5 第 13 条；#736 增「无在线账户」态）===
@@ -880,6 +881,9 @@ interface OrderPanelRow {
   contract: string
   icon: OrderStatusVisual['icon']
   source: string
+  /** 账户 ID 原值（`account` 展示名称的悬停 title；空则不给 title） */
+  accountId: string
+  /** 账户展示名称（空回落账户 ID；无 account_id 保留占位） */
   account: string
   direction: TdOrderRow['direction']
   filled: string
@@ -914,6 +918,9 @@ const canCancel = cancelDialog.canCancel
 // 委托表与资金表各自的页面标识互不干扰，也不影响交易数据页四表偏好。
 // #1175 起列宽接入共享列宽引擎：`loadedRows` = `orderRows`（**不是** `visibleOrderRows`——不随
 // 「仅挂单」过滤抖动，虚拟/过滤表只按已加载行集合测量）；`cellText` 与模板逐字一致。
+// #1232：「合约」移出可调列，成为固定核心首列（不进列设置、不可隐藏 / 排序、始终冻结；
+// 经 `fixedCoreColumns` 纳入共享列宽引擎）；可调列为剩余 8 列 + admin 时的「操作」列，
+// 两表都不再做动态首列冻结（冻结只属于固定核心首列）。
 
 /** 委托面板行视图模型（契约行 → 表格展示串；`orderRows` 逐行投影，见下） */
 const orderRows = computed<OrderPanelRow[]>(() =>
@@ -924,7 +931,8 @@ const orderRows = computed<OrderPanelRow[]>(() =>
       contract: row.instrument_id || PLACEHOLDER,
       icon: visual.icon,
       source: row.strategy_id || PLACEHOLDER,
-      account: row.account_id || PLACEHOLDER,
+      accountId: row.account_id,
+      account: row.account_id ? tdAccountsStore.displayName(row.account_id) : PLACEHOLDER,
       // 方向保留契约原始枚举（Long/Short/Net/Unknown）：文案与颜色类各自由单源纯函数给出
       // （tdDirectionText / tdDirectionColorClass，#792——本视图不再自建 buy/sell/none 映射）
       direction: row.direction,
@@ -949,7 +957,7 @@ function orderStatusIconGlyph(icon: OrderPanelRow['icon']): string {
 /** 委托单元格展示文本（与模板逐字一致；操作列 = 按钮文案「撤单」） */
 function orderCellText(ord: OrderPanelRow, column: DashboardColumn): ColumnCellText {
   switch (column.key) {
-    case 'contract':
+    case 'orderContract':
       return ord.contract
     case 'source':
       return ord.source
@@ -983,13 +991,27 @@ function orderCellText(ord: OrderPanelRow, column: DashboardColumn): ColumnCellT
  * 实际已省略却判成未截断而漏给 `title`（#1175 审查 finding）。
  */
 function orderCellMeasureText(ord: OrderPanelRow, column: DashboardColumn): ColumnCellText {
-  if (column.key === 'contract') return `${orderStatusIconGlyph(ord.icon)}  ${ord.contract}`
+  if (column.key === 'orderContract') return `${orderStatusIconGlyph(ord.icon)}  ${ord.contract}`
   return orderCellText(ord, column)
 }
 
-/** 委托表静态列（默认顺序 = 声明顺序；`操作` 列按 canCancel 动态追加在末尾） */
+/**
+ * 委托表固定核心首列（#1232）：key 用新 `orderContract` 而非旧可调列 `contract`——旧持久化
+ * 状态里的 `contract` 必须在 order / visible / widths 三处都按既有「未知列忽略」规则丢弃
+ * （沿用旧 key 会让 normalize 的 widths 集合保留旧 `widths.contract`）。固定核心首列硬编码
+ * 渲染在可调列之前，不进列设置、不可隐藏 / 排序、始终冻结（单列冻结 → left 回退 0，不绑
+ * `--frozen-column-offset`），经 `fixedCoreColumns` 纳入共享列宽引擎。
+ */
+const ORDER_CORE_COLUMN: DashboardColumn = {
+  key: 'orderContract',
+  label: '合约',
+  className: 'cell-text dashboard-panel__cell-strong',
+  kind: 'code',
+}
+const ORDER_CORE_COLUMNS: readonly DashboardColumn[] = [ORDER_CORE_COLUMN]
+
+/** 委托表可调静态列（默认顺序 = 声明顺序；`操作` 列按 canCancel 动态追加在末尾） */
 const ORDER_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'contract', label: '合约', className: 'cell-text dashboard-panel__cell-strong', kind: 'code' },
   { key: 'source', label: '来源', className: 'cell-text cell-text--secondary', kind: 'text' },
   { key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code' },
   { key: 'direction', label: '买卖', className: 'cell-text', kind: 'integer' },
@@ -1009,7 +1031,7 @@ const ORDER_ACTION_COLUMN: DashboardColumn = {
   kind: 'integer',
 }
 
-/** 当前可用列集合：静态 9 列 + 仅 admin 时的「操作」列（响应式来源，见文件头 #1122 注释） */
+/** 当前可用列集合：静态 8 列 + 仅 admin 时的「操作」列（响应式来源，见文件头 #1122 注释） */
 const orderColumns = computed<readonly DashboardColumn[]>(() => (
   canCancel.value ? [...ORDER_COLUMNS, ORDER_ACTION_COLUMN] : ORDER_COLUMNS
 ))
@@ -1017,6 +1039,7 @@ const orderColumns = computed<readonly DashboardColumn[]>(() => (
 const orderColumnState = useTableColumnState<DashboardColumn, OrderPanelRow>({
   pageId: 'dashboard:orders',
   columns: orderColumns,
+  fixedCoreColumns: ORDER_CORE_COLUMNS,
   adapter: createSyncedTableColumnStateAdapter(),
   loadedRows: orderRows,
   cellText: orderCellMeasureText,
@@ -1045,32 +1068,41 @@ const { columnSettingsOpen: orderColumnSettingsOpen, restoreColumnDefaults: rest
   useTdColumnSettings(orderColumnState)
 
 /**
- * 委托单元格 `title`：仅文本被截断时给全文；「操作」列永不给 title（按钮自带 `title` /
- * 可访问名）。未截断不给 td title——否则会压掉行级 `title`（双击或按 Enter 撤单）。
- * 截断判据用 {@link orderCellMeasureText}（含合约列图标占位），title 文本用
- * {@link orderCellText}（数据全文，图标是装饰性字形不进 title）。
+ * 委托单元格 `title`：「账户」列恒为账户 ID（空不给 title，避免压掉行级 title）；
+ * 「操作」列永不给 title（按钮自带 `title` / 可访问名）；其它列仅在文本被截断时给全文——
+ * 未截断不给 td title，否则会压掉行级 `title`（双击或按 Enter 撤单）。截断判据用
+ * {@link orderCellMeasureText}（含合约列图标占位），title 文本用 {@link orderCellText}
+ * （数据全文，图标是装饰性字形不进 title）。
  */
 function orderCellTitle(ord: OrderPanelRow, column: DashboardColumn): string | undefined {
   if (column.key === 'action') return undefined
+  if (column.key === 'account') return ord.accountId || undefined
   if (!columnTextTruncated(orderCellMeasureText(ord, column), orderColumnWidthOf(column))) return undefined
   return cellTitleText(orderCellText(ord, column))
 }
 
-/** 空态行 colspan = 当前可见列数（admin 默认 10 / 非 admin 9；隐藏列后递减；保底 1） */
-const orderEmptyColspan = computed(() => Math.max(1, visibleOrderColumns.value.length))
+/**
+ * 空态行 colspan = 固定核心列（`ORDER_CORE_COLUMNS`，合约）+ 当前可见可调列（admin 默认
+ * 1 + 8 + 1 = 10 / 非 admin 9）；可调列隐藏后递减，核心列不参与隐藏；保底 1。
+ */
+const orderEmptyColspan = computed(() => Math.max(
+  1,
+  ORDER_CORE_COLUMNS.length + visibleOrderColumns.value.length,
+))
 
-/** 委托数据单元格类：首列冻结 + 列声明类 + 既有方向 / 均价的条件色类（不回归） */
+/**
+ * 委托可调数据单元格类：列声明类 + 既有方向 / 均价的条件色类（不回归）。#1232：均价列去掉
+ * `cell-inherit` 深色例外（只在占位「—」时弱化），其余数据格统一普通字重 / 同一文字色；
+ * 可调列不再承接冻结（固定核心首列在模板里硬编码 `frozen`）。
+ */
 function orderCellClasses(
   ord: OrderPanelRow,
   column: DashboardColumn,
-  index: number,
-  columns: readonly DashboardColumn[],
 ): (string | false | undefined)[] {
   return [
-    isFrozenColumn(index, columns) ? 'frozen frozen-last' : '',
     column.className,
     column.key === 'direction' ? (tdDirectionColorClass(ord.direction) || 'cell-muted') : '',
-    column.key === 'avgPrice' ? (ord.avgPrice === '—' ? 'cell-muted' : 'cell-inherit') : '',
+    column.key === 'avgPrice' ? (ord.avgPrice === '—' ? 'cell-muted' : '') : '',
   ]
 }
 
@@ -1766,15 +1798,34 @@ onUnmounted(() => {
               <span>{{ fundUnknownBanner }}</span>
             </div>
             <div class="auto-scroll">
-              <!-- #1122：表头与数据单元格都由 FUND_COLUMNS 驱动（顺序 / 显隐 / 列宽同源）。
-                   隐藏列不渲染（只遍历 visibleFundColumns），列宽手柄同时作用于表头与数据单元格。 -->
+              <!-- #1122：可调表头与数据单元格都由 FUND_COLUMNS 驱动（顺序 / 显隐 / 列宽同源）。
+                   #1232：固定核心首列「账户」硬编码在可调列之前（不进对话框、不可隐藏 / 排序、
+                   始终冻结，挂列宽手柄锚点并纳入共享列宽引擎）；隐藏可调列不渲染。 -->
               <table class="ds-table ds-table--normal dashboard-panel__table">
                 <thead class="dashboard-panel__thead">
                   <tr>
                     <th
-                      v-for="(column, index) in visibleFundColumns"
+                      class="frozen dashboard-panel__th"
+                      :style="fundColumnStyleOf(FUND_CORE_COLUMN)"
+                      :title="FUND_CORE_COLUMN.label"
+                      data-test="dashboard-funds-head-fundAccount"
+                    >
+                      <TableTextCell :width="fundColumnWidthOf(FUND_CORE_COLUMN)">{{ FUND_CORE_COLUMN.label }}</TableTextCell>
+                      <ColumnResizeHandle
+                        :label="FUND_CORE_COLUMN.label"
+                        :width="fundColumnWidthOf(FUND_CORE_COLUMN)"
+                        :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                        :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                        test-id="dashboard-funds-resize-fundAccount"
+                        @start="startFundColumnResize($event, FUND_CORE_COLUMN)"
+                        @nudge="nudgeFundColumnWidth($event, FUND_CORE_COLUMN)"
+                        @reset="resetFundColumnWidth(FUND_CORE_COLUMN)"
+                      />
+                    </th>
+                    <th
+                      v-for="column in visibleFundColumns"
                       :key="column.key"
-                      :class="columnHeadClasses(column, index, visibleFundColumns)"
+                      :class="columnHeadClasses(column)"
                       :style="fundColumnStyleOf(column)"
                       :data-test="`dashboard-funds-head-${column.key}`"
                       :title="column.label"
@@ -1806,18 +1857,25 @@ onUnmounted(() => {
                     :title="row.has_data ? undefined : '该账户无资金记录'"
                   >
                     <td
-                      v-for="(column, index) in visibleFundColumns"
+                      class="frozen cell-text dashboard-panel__cell-strong"
+                      :style="fundCellStyle(FUND_CORE_COLUMN.key)"
+                      :title="fundCellTitle(row, FUND_CORE_COLUMN)"
+                      data-test="dashboard-funds-cell-fundAccount"
+                    >
+                      <TableTextCell :width="fundColumnWidthOf(FUND_CORE_COLUMN)">{{ tdAccountsStore.displayName(row.account_id) }}</TableTextCell>
+                    </td>
+                    <td
+                      v-for="column in visibleFundColumns"
                       :key="column.key"
-                      :class="fundCellClasses(column, index, visibleFundColumns)"
+                      :class="column.className"
                       :style="fundCellStyle(column.key)"
                       :data-test="`dashboard-funds-cell-${column.key}`"
                       :title="fundCellTitle(row, column)"
                     >
                       <TableTextCell :width="fundColumnWidthOf(column)">
-                        <template v-if="column.key === 'account'">{{ tdAccountsStore.displayName(row.account_id) }}</template>
                         <!-- 状态列 = 登录态（#509）：与交易账户页同一 StatusIndicator；
                              「在线/离线」不再作为界面词出现（它是登录态的另一种说法） -->
-                        <template v-else-if="column.key === 'status'">
+                        <template v-if="column.key === 'status'">
                           <StatusIndicator
                             :current="row.login.current"
                             :max="row.login.max"
@@ -1855,7 +1913,8 @@ onUnmounted(() => {
                        #792 删除了「数据日期」列（colspan 11 → 10）；#1121 删除「操作」列与
                        逐行刷新入口（colspan 10 → 9，刷新入口移到标题行「刷新全部在线账户」），
                        且本面板不再进入「无在线账户」态（离线账户有快照就照常显示行）。
-                       #1122：colspan 跟随当前可见列数（隐藏列后同步递减）。 -->
+                       #1122：colspan 跟随当前可见列数；#1232：固定核心首列（账户）恒参与计算且
+                       不可隐藏，可调列隐藏后递减（默认 1 + 8 = 9）。 -->
                   <tr v-if="fundsStore.rows.length === 0">
                     <td :colspan="fundEmptyColspan" class="dashboard-fund-empty" data-test="fund-empty">{{ fundEmptyText }}</td>
                   </tr>
@@ -1950,8 +2009,11 @@ onUnmounted(() => {
               {{ ordersStore.error }}
             </div>
             <div class="auto-scroll">
-              <!-- #1122：表头与数据单元格都由 ORDER_COLUMNS（+ admin 时的操作列）驱动，
-                   顺序 / 显隐 / 列宽同源；隐藏列不渲染。行内「撤单」入口（仅 admin，且仅非终态行）：
+              <!-- #1122：可调表头与数据单元格都由 ORDER_COLUMNS（+ admin 时的操作列）驱动，
+                   顺序 / 显隐 / 列宽同源；隐藏列不渲染。
+                   #1232：固定核心首列「合约」硬编码在可调列之前（不进对话框、不可隐藏 / 排序、
+                   始终冻结，挂列宽手柄锚点并纳入共享列宽引擎）；状态图标仍留在合约格内。
+                   行内「撤单」入口（仅 admin，且仅非终态行）：
                    双击不可键盘化，因此除 tabindex+Enter 外另给一个可被发现的操作列。终态行的这一格
                    留空（#788）；#1076 整列加 `dashboard-panel__op-col` 钩子，精细指针桌面隐藏、
                    触摸主指针显示。 -->
@@ -1959,9 +2021,27 @@ onUnmounted(() => {
                 <thead class="dashboard-panel__thead">
                   <tr>
                     <th
-                      v-for="(column, index) in visibleOrderColumns"
+                      class="frozen dashboard-panel__th"
+                      :style="orderColumnStyleOf(ORDER_CORE_COLUMN)"
+                      :title="ORDER_CORE_COLUMN.label"
+                      data-test="dashboard-orders-head-orderContract"
+                    >
+                      <TableTextCell :width="orderColumnWidthOf(ORDER_CORE_COLUMN)">{{ ORDER_CORE_COLUMN.label }}</TableTextCell>
+                      <ColumnResizeHandle
+                        :label="ORDER_CORE_COLUMN.label"
+                        :width="orderColumnWidthOf(ORDER_CORE_COLUMN)"
+                        :min="COLUMN_WIDTH_OVERRIDE_MIN"
+                        :max="COLUMN_WIDTH_OVERRIDE_MAX"
+                        test-id="dashboard-orders-resize-orderContract"
+                        @start="startOrderColumnResize($event, ORDER_CORE_COLUMN)"
+                        @nudge="nudgeOrderColumnWidth($event, ORDER_CORE_COLUMN)"
+                        @reset="resetOrderColumnWidth(ORDER_CORE_COLUMN)"
+                      />
+                    </th>
+                    <th
+                      v-for="column in visibleOrderColumns"
                       :key="column.key"
-                      :class="columnHeadClasses(column, index, visibleOrderColumns)"
+                      :class="columnHeadClasses(column)"
                       :style="orderColumnStyleOf(column)"
                       :data-test="`dashboard-orders-head-${column.key}`"
                       :title="column.label"
@@ -2001,18 +2081,25 @@ onUnmounted(() => {
                     @keydown.enter.self.prevent="ord.openable && openCancelDialog(ord.orderId)"
                   >
                     <td
-                      v-for="(column, index) in visibleOrderColumns"
+                      class="frozen cell-text dashboard-panel__cell-strong"
+                      :style="orderCellStyle(ORDER_CORE_COLUMN.key)"
+                      :title="orderCellTitle(ord, ORDER_CORE_COLUMN)"
+                      data-test="dashboard-orders-cell-orderContract"
+                    >
+                      <TableTextCell :width="orderColumnWidthOf(ORDER_CORE_COLUMN)">
+                        <span class="order-status-icon" :class="`order-status-icon--${ord.icon}`">{{ orderStatusIconGlyph(ord.icon) }}</span> {{ ord.contract }}
+                      </TableTextCell>
+                    </td>
+                    <td
+                      v-for="column in visibleOrderColumns"
                       :key="column.key"
-                      :class="orderCellClasses(ord, column, index, visibleOrderColumns)"
+                      :class="orderCellClasses(ord, column)"
                       :style="orderCellStyle(column.key)"
                       :data-test="`dashboard-orders-cell-${column.key}`"
                       :title="orderCellTitle(ord, column)"
                     >
                       <TableTextCell :width="orderColumnWidthOf(column)">
-                        <template v-if="column.key === 'contract'">
-                          <span class="order-status-icon" :class="`order-status-icon--${ord.icon}`">{{ orderStatusIconGlyph(ord.icon) }}</span> {{ ord.contract }}
-                        </template>
-                        <template v-else-if="column.key === 'source'">{{ ord.source }}</template>
+                        <template v-if="column.key === 'source'">{{ ord.source }}</template>
                         <template v-else-if="column.key === 'account'">{{ ord.account }}</template>
                         <template v-else-if="column.key === 'direction'">{{ tdDirectionText(ord.direction) }}</template>
                         <template v-else-if="column.key === 'filled'">{{ ord.filled }}</template>
@@ -2039,7 +2126,8 @@ onUnmounted(() => {
                   </tr>
                   <!-- 空态：六态互斥（降级 / 加载中 / 加载失败 / 无在线账户 / 委托未知 / 暂无委托），
                        与持仓/资金面板同一判定逻辑；不显示假数据（#530 M2）。
-                       #1122：colspan 跟随当前可见列数（admin 默认 10 / 非 admin 9；隐藏列后递减）。 -->
+                       #1122：colspan 跟随当前可见列数；#1232：固定核心首列（合约）恒参与计算且
+                       不可隐藏，可调列隐藏后递减（admin 默认 1 + 8 + 1 = 10 / 非 admin 9）。 -->
                   <tr v-if="visibleOrderRows.length === 0">
                     <td :colspan="orderEmptyColspan" class="cell-muted cell-center" data-test="orders-empty">
                       {{ orderEmptySlotText }}

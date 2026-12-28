@@ -506,15 +506,27 @@ describe('#1231 持仓表双列冻结与表头层叠（CSS 规则文本）', () 
       .toBe('var(--font-weight-medium)')
   })
 
-  it('持仓表水平内边距与共享引擎口径对齐：--spacer-10 ×2 = 24px，保证列渲染宽 = 声明宽、冻结 left 不重叠', () => {
-    for (const selector of [
-      '.dashboard-panel.dashboard-panel--position .ds-table thead th',
-      '.dashboard-panel.dashboard-panel--position .ds-table tbody td',
-    ]) {
-      const decls = declarationsBySelector(selector)
-      expect(decls.get('padding-left')).toBe('var(--spacer-10)')
-      expect(decls.get('padding-right')).toBe('var(--spacer-10)')
-    }
+  it('三表水平内边距与共享引擎口径对齐：共享基础规则 --spacer-10 ×2 = 24px（无面板特例覆盖）', () => {
+    // #1232：24px 口径收进三表共享基础规则（表头 / dense / normal 数据格），不再靠
+    // `.dashboard-panel--position` 特例叠加；持仓表渲染值不变，委托 / 资金表同源对齐。
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('padding'))
+      .toBe('0 var(--spacer-10)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table--dense tbody td').get('padding'))
+      .toBe('var(--spacer-6) var(--spacer-10)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table--normal tbody td').get('padding'))
+      .toBe('var(--spacer-6) var(--spacer-10)')
+    // 特例覆盖已删除：任何带 `.dashboard-panel--position` 的表格规则都不得再声明 padding
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const positionPaddingRules: string[] = []
+    root.walkRules((rule) => {
+      for (const selector of rule.selectors.map(item => item.trim())) {
+        if (!/dashboard-panel--position/.test(selector) || !/\.ds-table/.test(selector)) continue
+        rule.walkDecls(/^padding(-left|-right|-inline(-start|-end))?$/, (decl) => {
+          positionPaddingRules.push(`${selector} { ${decl.prop}: ${decl.value} }`)
+        })
+      }
+    })
+    expect(positionPaddingRules, `持仓面板仍有表格内边距特例覆盖：\n${positionPaddingRules.join('\n')}`).toEqual([])
     // 与 TableTextCell 的 maxWidth = width − 24 同源：--spacer-10 必须确实是 12px
     const tokens = readFileSync(DESIGN_TOKENS_CSS, 'utf8')
     const match = /--spacer-10:\s*(\d+(?:\.\d+)?)px/.exec(tokens)
@@ -637,7 +649,7 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
     expect(resizerImportant, '共享列宽手柄规则出现 !important').toBe(0)
   })
 
-  it('操作列排首位 + 触摸主指针：仅 pointer: coarse 内解除备选冻结列吸附（由操作列承担吸左）', () => {
+  it('#1232：触摸主指针块不再解除备选冻结列吸附（动态首列冻结 / 操作列排首位双冻结已移除）', () => {
     const block = mediaBlock('(pointer: coarse)')
     const coarseRoot = postcss.parse(`@media (pointer: coarse) {${block}}`)
     const unstickSelectors: string[] = []
@@ -649,12 +661,75 @@ describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () 
       if (!positionStatic) return
       unstickSelectors.push(...rule.selectors.map(selector => selector.trim()))
     })
-    expect(unstickSelectors).toEqual(expect.arrayContaining([
-      '.dashboard-panel--orders .ds-table thead th.dashboard-panel__op-col:first-child ~ th.frozen',
-      '.dashboard-panel--orders .ds-table tbody td.dashboard-panel__op-col:first-child ~ td.frozen',
-    ]))
-    // 该解除只在 pointer: coarse 媒体块内；其它媒体块不碰操作列（既有守卫仍绿）
+    expect(unstickSelectors, `pointer: coarse 仍保留冻结解除规则：\n${unstickSelectors.join('\n')}`).toEqual([])
+    // 操作列在粗指针下的显隐规则仍在（display: table-cell 只属于操作列）
+    expect(block).toContain(ORDERS_OP_COL)
+    expect(block).toContain('display: table-cell')
+    // 旧解除选择器已从整份 CSS 删除（不仅是不在媒体块内）
+    expect(SOURCE).not.toContain('.dashboard-panel__op-col:first-child ~ th.frozen')
+    expect(SOURCE).not.toContain('.dashboard-panel__op-col:first-child ~ td.frozen')
+    // 其它媒体块仍不碰操作列（既有守卫仍绿）
     expect(opColInNonCoarseMediaSelectors(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))).toEqual([])
+  })
+})
+
+// #1232：委托 / 资金表固定核心首列与显示统一（父 spec #1228）。jsdom 无布局引擎，CSS 侧
+// 只断言规则形态：单列冻结回退 0 偏移、无第二列冻结 / 解除规则、均价深色例外移除、三表统一 24px。
+describe('#1232 委托 / 资金表固定首列与显示统一（CSS 规则文本）', () => {
+  it('冻结规则回退 0 偏移（单列冻结不需内联变量）：th / td.frozen 仍 sticky + left var(--frozen-column-offset, 0)', () => {
+    for (const selector of [
+      '.dashboard-panel .ds-table th.frozen',
+      '.dashboard-panel .ds-table td.frozen',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('position')).toBe('sticky')
+      // 单列冻结（委托合约 / 资金账户）不绑 --frozen-column-offset，回退 0 即吸左
+      expect(decls.get('left')).toBe('var(--frozen-column-offset, 0)')
+      expect(decls.get('left')).not.toMatch(/^\d+(\.\d+)?px$/)
+    }
+  })
+
+  it('不再有动态首列冻结 / 多列 sticky 特例：无 frozen-last 规则、无操作列解除冻结规则', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const frozenLastSelectors: string[] = []
+    const unstickSelectors: string[] = []
+    root.walkRules((rule) => {
+      for (const selector of rule.selectors.map(item => item.trim())) {
+        if (/frozen-last/.test(selector)) frozenLastSelectors.push(selector)
+      }
+      let positionStatic = false
+      rule.walkDecls('position', (decl) => {
+        if (decl.value.trim() === 'static') positionStatic = true
+      })
+      if (!positionStatic) return
+      for (const selector of rule.selectors.map(item => item.trim())) {
+        if (/frozen|op-col/.test(selector)) unstickSelectors.push(selector)
+      }
+    })
+    expect(frozenLastSelectors, `dashboard.css 仍定义 frozen-last 规则：\n${frozenLastSelectors.join('\n')}`).toEqual([])
+    expect(unstickSelectors, `dashboard.css 仍解除冻结列吸附：\n${unstickSelectors.join('\n')}`).toEqual([])
+  })
+
+  it('均价列 cell-inherit 深色例外移除；普通缩字 / 弱化 / 首列强调字重规则保留', () => {
+    expect(SOURCE).not.toContain('cell-inherit')
+    // 其余数据格统一走普通文字色 / 弱化 / 次要色；首列强调字重（500）保留
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.cell-muted').get('color'))
+      .toBe('var(--text-tertiary)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.cell-text--secondary').get('color'))
+      .toBe('var(--text-secondary)')
+    expect(declarationsBySelector('.dashboard-panel__cell-strong').get('font-weight'))
+      .toBe('var(--font-weight-medium)')
+  })
+
+  it('三表共享 24px 水平内边距基础规则（thead / dense / normal），委托 / 资金不再依赖面板特例', () => {
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('padding'))
+      .toBe('0 var(--spacer-10)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table--dense tbody td').get('padding'))
+      .toBe('var(--spacer-6) var(--spacer-10)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table--normal tbody td').get('padding'))
+      .toBe('var(--spacer-6) var(--spacer-10)')
+    // 基础规则里不得再出现旧的 --spacer-12 水平内边距
+    expect(SOURCE).not.toMatch(/\.dashboard-panel \.ds-table(?: thead th|--dense tbody td|--normal tbody td)[^}]*--spacer-12/s)
   })
 })
 
