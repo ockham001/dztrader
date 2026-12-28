@@ -26,6 +26,7 @@ import {
   tdAccountErrorText,
   tdAccountServerErrorText,
 } from '@/composables/tdAccountErrors'
+import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
 import { useTdOrdersStore } from '@/stores/tdOrders'
@@ -1447,6 +1448,14 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       if (seq === requestSeq) initialized.value = true
     }
   }
+
+  // 重连数据面恢复（ADR 0096 决策 1 / 契约 webui-ws §5 第 26 条）：已初始化的注册表重拉并清旧错误。
+  // 未初始化（页面从未加载）不请求；既有失败退避重试与 data_changed 行为保持不变。
+  registerDataRecoverySource({
+    id: 'td-accounts',
+    isInitialized: () => initialized.value,
+    refresh: () => loadRegistry(),
+  })
 
   /**
    * 页面挂载：重拉注册表（store 是单例，离开期间 `data_changed` 可能已被漏掉，旧投影不可信）。

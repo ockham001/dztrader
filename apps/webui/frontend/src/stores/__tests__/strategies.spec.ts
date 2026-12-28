@@ -5,6 +5,7 @@ import { flushPromises } from '@vue/test-utils'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { useProcessStore } from '@/stores/process'
+import { runDataRecovery } from '@/composables/dataRecovery'
 import {
   STRATEGY_ACTION_TIMEOUT_MS,
   STRATEGY_REMOVE_FAILED_TEXT,
@@ -891,5 +892,66 @@ describe('useStrategiesStore · 动作 event 对账（契约 webui-ws §5 第 1 
     process.applyProcessStatus({ name: 'other', state: 'Running', pid: 3 })
     await nextTick()
     expect(store.pendingActions).toEqual({ stg_a: 'start', stg_b: 'stop' })
+  })
+})
+
+describe('useStrategiesStore · 镜像优先与重连恢复（ADR 0096 决策 2 / 契约 webui-ws §5 第 26 条）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it('process_config 镜像到达即就绪：无需 REST 列表即可渲染，loaded=true、无错误', () => {
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+
+    process.applyProcessConfig({ stg_mirror: strategyConfig({ enabled: true }) })
+
+    expect(strategiesApi.list).not.toHaveBeenCalled()
+    expect(store.loaded).toBe(true)
+    expect(store.error).toBeNull()
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_mirror'])
+  })
+
+  it('镜像到达清除旧 REST 列表错误；镜像就绪后一次 GET /api/strategies 失败不再遮住镜像数据', async () => {
+    vi.mocked(strategiesApi.list).mockRejectedValueOnce(new ApiError(503, { error: 'shm writer not available' }))
+    const store = useStrategiesStore()
+    const process = useProcessStore()
+
+    await store.load()
+    expect(store.error).toBe('加载策略列表失败，请重试')
+    expect(store.loaded).toBe(false)
+
+    // WS 镜像到达：旧 REST 错误立即清除，列表以镜像为准可渲染
+    process.applyProcessConfig({ stg_mirror: strategyConfig({ enabled: true }) })
+    await nextTick()
+    expect(store.error).toBeNull()
+    expect(store.loaded).toBe(true)
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_mirror'])
+
+    // 镜像已到达后的 REST 刷新失败：不重新设置错误、不遮住镜像策略
+    vi.mocked(strategiesApi.list).mockRejectedValueOnce(new ApiError(503, { error: 'shm writer not available' }))
+    await store.load()
+    expect(store.error).toBeNull()
+    expect(store.loaded).toBe(true)
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_mirror'])
+  })
+
+  it('未初始化不产生恢复请求；已初始化（页面加载过）后重连恢复重拉策略列表 REST 一次', async () => {
+    // 未初始化：store 已创建但从未加载、镜像也未到达 → 恢复入口不请求
+    const store = useStrategiesStore()
+    await runDataRecovery()
+    expect(strategiesApi.list).not.toHaveBeenCalled()
+
+    // 页面加载过（已初始化）→ 重连恢复重拉 REST 一次
+    vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_rest')])
+    await store.load()
+    expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+
+    vi.mocked(strategiesApi.list).mockClear()
+    vi.mocked(strategiesApi.list).mockResolvedValue([item('stg_rest'), item('stg_new')])
+    await runDataRecovery()
+    expect(strategiesApi.list).toHaveBeenCalledTimes(1)
+    expect(store.strategies.map(s => s.name)).toEqual(['stg_new', 'stg_rest'])
   })
 })

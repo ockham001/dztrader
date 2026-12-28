@@ -666,6 +666,38 @@ describe('wsClient 连接生命周期与消息协议', () => {
     expect(FakeWebSocket.instances).toHaveLength(3)
   })
 
+  it('onopen 触发统一数据面恢复入口：只刷新已初始化数据源、同一次连接只触发一次、重连再次触发', async () => {
+    const { useWebSocket } = await loadClient()
+    const { registerDataRecoverySource } = await import('@/composables/dataRecovery')
+    const ready = vi.fn()
+    const cold = vi.fn()
+    const offReady = registerDataRecoverySource({ id: 'test-ready', isInitialized: () => true, refresh: ready })
+    const offCold = registerDataRecoverySource({ id: 'test-cold', isInitialized: () => false, refresh: cold })
+
+    const client = useWebSocket()
+    client.connect()
+    const first = FakeWebSocket.instances[0]!
+    first.simulateOpen()
+    expect(ready).toHaveBeenCalledTimes(1)
+    expect(cold).not.toHaveBeenCalled()
+    // 既有 onopen 行为（行情源列表、当前用户）保持
+    expect(useMarketSourcesStore().loadSources).toHaveBeenCalledTimes(1)
+    expect(useAuthStore().refreshCurrentUser).toHaveBeenCalledTimes(1)
+
+    // 同一次连接只触发一次数据面恢复
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ready).toHaveBeenCalledTimes(1)
+
+    first.serverClose()
+    await vi.advanceTimersByTimeAsync(3_000)
+    const second = FakeWebSocket.instances[1]!
+    second.simulateOpen()
+    expect(ready).toHaveBeenCalledTimes(2)
+    expect(cold).not.toHaveBeenCalled()
+    offReady()
+    offCold()
+  })
+
   it('onopen 触发 /api/user/me 401：经共享刷新重试一次成功并更新 auth.user', async () => {
     localStorage.setItem('refresh_token', 'refresh-1')
     localStorage.setItem('user_info', '{"username":"stale"}')

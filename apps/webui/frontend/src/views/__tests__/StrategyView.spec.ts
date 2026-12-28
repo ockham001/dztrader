@@ -318,6 +318,19 @@ describe('StrategyView · 列表、状态与权限（#1006，契约 rest §2.14 
     expect(w2.find('[data-strategy-name="stg_recovered"]').exists()).toBe(true)
     w2.unmount()
   })
+
+  it('WS 镜像已带策略、列表 REST 失败：镜像策略照常渲染且不显示列表错误（#1234）', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      stg_mirror: configFor('stg_mirror', { enabled: true }),
+    })
+    vi.mocked(strategiesApi.list).mockRejectedValue(new ApiError(500, { error: 'boom' }))
+    const w = await mountView(true)
+
+    expect(row(w, 'stg_mirror').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-load-error"]').exists()).toBe(false)
+    w.unmount()
+  })
 })
 
 describe('StrategyView · 管理员添加策略（注册等待 / 成功 / 失败）', () => {

@@ -330,6 +330,17 @@ describe('useTdTradingAccountsStore · 重置触发（td_recent / data_changed�
     expect(store.rows[0].balance).toBe(200)
   })
 
+  it('td_recent 空事件（无补发）也走基线重拉并回到基线数据（#1234）', async () => {
+    const store = await initialized()
+    // 断线重连后建连补发环可能为空：空 events 不是「无信号」，基线仍须重拉
+    store.applyRecent({ events: [] })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(tdApi.getTradingAccounts).toHaveBeenCalledTimes(2)
+    expect(store.rows.map(row => row.account_id)).toEqual(['acc_a'])
+    expect(store.error).toBeNull()
+  })
+
   it('data_changed{scope:"td"} → 先清空再重拉基线', async () => {
     const store = await initialized()
     let rowsAtReloadRequest: number | null = null
