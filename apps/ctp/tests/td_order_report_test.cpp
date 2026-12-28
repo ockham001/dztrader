@@ -951,6 +951,244 @@ TEST_F(TdOrderReportTest, ErrRtnOrderActionInjectedNotifiesAndZeroErrorStaysSile
 }
 
 // ============================================================================
+// 3.5 登录阶段门（#1226 / ADR 0093 Amend）：仅账户 Ready 后收到的拒单才通知
+// ============================================================================
+
+TEST_F(TdOrderReportTest, NonReadyFourRejectCallbacksProduceNoNotification) {
+    // #1226 账户阶段门：账户尚未 Ready（初始 Idle、登录链各中间态、登录失败态）时，
+    // 四类拒单回调（ErrorID != 0）一律不产生 NOTIFY_UI、不写委托行、不推帧。
+    CThostFtdcInputOrderField input{};
+    std::strcpy(input.InstrumentID, "IF2506");
+    std::strcpy(input.ExchangeID, "CFFEX");
+    std::strcpy(input.OrderRef, "000009999999");
+    input.Direction = THOST_FTDC_D_Buy;
+    input.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    input.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    input.LimitPrice = 3900.0;
+    input.VolumeTotalOriginal = 1;
+
+    CThostFtdcInputOrderActionField input_action{};
+    std::strcpy(input_action.InstrumentID, "IF2506");
+    std::strcpy(input_action.ExchangeID, "CFFEX");
+    std::strcpy(input_action.OrderRef, "000009999999");
+
+    CThostFtdcOrderActionField order_action{};
+    std::strcpy(order_action.InstrumentID, "IF2506");
+    std::strcpy(order_action.ExchangeID, "CFFEX");
+    std::strcpy(order_action.OrderRef, "000009999999");
+
+    FakeCallback rsp_insert;
+    rsp_insert.kind = FakeCallbackKind::kRspOrderInsert;
+    rsp_insert.input_order = input;
+    rsp_insert.rsp_info = rsp_info(30, "rsp reject");
+
+    FakeCallback err_insert;
+    err_insert.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    err_insert.input_order = input;
+    err_insert.rsp_info = rsp_info(16, "err rtn reject");
+
+    FakeCallback rsp_action;
+    rsp_action.kind = FakeCallbackKind::kRspOrderAction;
+    rsp_action.input_order_action = input_action;
+    rsp_action.rsp_info = rsp_info(25, "rsp cancel reject");
+
+    FakeCallback err_action;
+    err_action.kind = FakeCallbackKind::kErrRtnOrderAction;
+    err_action.order_action = order_action;
+    err_action.rsp_info = rsp_info(26, "err rtn cancel reject");
+
+    auto inject_all = [&] {
+        for (const FakeCallback& callback : {rsp_insert, err_insert, rsp_action, err_action}) {
+            backend().inject_callback(callback);
+            ASSERT_EQ(pump_all(), 1u);
+            flush_order_reports();
+        }
+    };
+
+    // 初始 Idle（本地无委托映射 → 走查不到 / 缺 input_order 分支，仍只留日志）。
+    ASSERT_EQ(session_->state(), TdState::Idle);
+    notifications_.clear();
+    (void)take_frames();
+    inject_all();
+    EXPECT_TRUE(notifications_.empty()) << "state=0 (Idle)";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+
+    for (const TdState state :
+         {TdState::Connecting, TdState::Authenticating, TdState::Authenticated, TdState::LoggedIn,
+          TdState::Confirming, TdState::LoadingInstruments, TdState::QueryingSettlement}) {
+        session_->advance_login_chain_for_test(state);
+        ASSERT_EQ(session_->state(), state);
+        notifications_.clear();
+        (void)take_frames();
+        inject_all();
+        EXPECT_TRUE(notifications_.empty()) << "state=" << static_cast<int>(state);
+        EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+        EXPECT_TRUE(order_reports_of(take_frames()).empty());
+    }
+
+    // 登录失败态：真实登录链失败后的拒单回调同样零通知；登录失败通知本身不受影响。
+    backend().push_step(FakeRequestKind::kUserLogin, FakeStep::reject(3, "bad password"));
+    session_->advance_login_chain_for_test(TdState::Connected);
+    session_->request_authenticate_for_test();
+    ASSERT_TRUE(pump_until([this] { return session_->state() == TdState::LoginFailed; }))
+        << "login rejection must stop at LoginFailed";
+    ASSERT_FALSE(notifications_.empty())
+        << "login chain failure notification must not be affected by the reject gate";
+    notifications_.clear();
+    (void)take_frames();
+    inject_all();
+    EXPECT_TRUE(notifications_.empty()) << "state=LoginFailed";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+}
+
+TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsNotify) {
+    // 盘中重连重放期（QueryingSettlement，未 Ready）：查不到本地委托 / 缺失 input_order 的
+    // 拒单只留 WARN / ERROR、零通知、不造委托行、不释放既有预冻结；能定位本地委托的两路
+    // 下单拒单（OnRspOrderInsert / OnErrRtnOrderInsert）照旧写 Rejected 行、释放预冻结、
+    // 分配 seq、推帧并落库，但不发通知。
+    ready_with_login();
+    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 202));
+    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 203));
+    ASSERT_EQ(backend().order_insert_requests.size(), 2u);
+    const CThostFtdcInputOrderField sent_sync = backend().order_insert_requests[0].field;
+    const CThostFtdcInputOrderField sent_async = backend().order_insert_requests[1].field;
+    // 柜台受理挂单：落库两条活动委托行，供重连后的登录日装载与活动腿冻结重建使用。
+    backend().inject_rtn_order(
+        order_report_for_input(sent_sync, THOST_FTDC_OST_NoTradeQueueing, 0, "    900202"));
+    backend().inject_rtn_order(
+        order_report_for_input(sent_async, THOST_FTDC_OST_NoTradeQueueing, 0, "    900203"));
+    ASSERT_EQ(pump_all(), 2u);
+    flush_order_reports();
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"), DZ_ORDER_NOT_TRADED);
+    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_NOT_TRADED);
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    const int64_t seq_before_sync = current_seq(202);
+    const int64_t seq_before_async = current_seq(203);
+    ASSERT_GT(seq_before_sync, 0);
+    ASSERT_GT(seq_before_async, 0);
+    (void)take_frames();
+    notifications_.clear();
+
+    // 断线重连：重走登录链停在 QueryingSettlement（尚未 Ready）；持仓查询已重建活动腿冻结。
+    backend().inject_front_disconnected(3);
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(session_->state(), TdState::Disconnected);
+    backend().inject_front_connected();
+    ASSERT_TRUE(pump_until([this] { return session_->state() == TdState::QueryingSettlement; }))
+        << "reconnect login chain must stop at QueryingSettlement";
+    ASSERT_FALSE(session_->is_ready());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
+        << "reconnect position snapshot must rebuild the active leg pre-freeze";
+    notifications_.clear();
+    (void)take_frames();
+
+    // 查不到本地委托：只留 WARN、零通知、不造委托行、不释放既有预冻结。
+    CThostFtdcInputOrderField unknown_input = sent_sync;
+    std::strcpy(unknown_input.OrderRef, "000009999999");
+    FakeCallback unknown;
+    unknown.kind = FakeCallbackKind::kRspOrderInsert;
+    unknown.input_order = unknown_input;
+    unknown.rsp_info = rsp_info(30, "unknown order ref");
+    backend().inject_callback(unknown);
+    ASSERT_TRUE(pump_one());
+    flush_order_reports();
+    EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
+    EXPECT_TRUE(notifications_.empty());
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+
+    // 缺失 input_order（同步路径）：只留 ERROR、零通知、不造行、不释放既有预冻结。
+    FakeCallback no_input;
+    no_input.kind = FakeCallbackKind::kRspOrderInsert;
+    no_input.rsp_info = rsp_info(30, "missing input order");
+    backend().inject_callback(no_input);
+    ASSERT_TRUE(pump_one());
+    flush_order_reports();
+    EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
+    EXPECT_TRUE(notifications_.empty());
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+
+    // 缺失 input_order（异步路径）：同样只留 ERROR、零通知、不造行、不释放既有预冻结。
+    FakeCallback async_no_input;
+    async_no_input.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    async_no_input.rsp_info = rsp_info(16, "missing input order");
+    backend().inject_callback(async_no_input);
+    ASSERT_TRUE(pump_one());
+    flush_order_reports();
+    EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
+    EXPECT_TRUE(notifications_.empty());
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
+    EXPECT_TRUE(order_reports_of(take_frames()).empty());
+
+    // OnRspOrderInsert 能定位本地委托：照旧写 Rejected 行、释放预冻结、分配 seq、推帧并落库。
+    FakeCallback replay_sync;
+    replay_sync.kind = FakeCallbackKind::kRspOrderInsert;
+    replay_sync.input_order = sent_sync;
+    replay_sync.rsp_info = rsp_info(30, "login replay sync reject");
+    backend().inject_callback(replay_sync);
+    ASSERT_TRUE(pump_one());
+    flush_order_reports();
+    flush_persist();
+    EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
+    EXPECT_TRUE(notifications_.empty()) << "non-Ready reject must not produce NOTIFY_UI";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=202"),
+              30);
+    EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders WHERE order_id=202"),
+              "login replay sync reject");
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
+        << "replay rejection must release the pre-freeze rebuilt from the active leg";
+    const int64_t seq_after_sync = current_seq(202);
+    EXPECT_GT(seq_after_sync, seq_before_sync);
+    const Frames sync_frames = take_frames();
+    const auto sync_orders = order_reports_of(sync_frames);
+    ASSERT_EQ(sync_orders.size(), 1u);
+    EXPECT_EQ(sync_orders.front().order_id, 202);
+    EXPECT_EQ(sync_orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(sync_orders.front().seq, static_cast<uint64_t>(seq_after_sync));
+    const auto pos = dztrader::test::last_position_frame(sync_frames, "IF2506", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_EQ(pos->frozen_volume, 0);
+
+    // OnErrRtnOrderInsert 能定位本地委托：同样写 Rejected 行、分配 seq、推帧并落库。
+    FakeCallback replay_async;
+    replay_async.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    replay_async.input_order = sent_async;
+    replay_async.rsp_info = rsp_info(16, "login replay async reject");
+    backend().inject_callback(replay_async);
+    ASSERT_TRUE(pump_one());
+    flush_order_reports();
+    flush_persist();
+    EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
+    EXPECT_TRUE(notifications_.empty()) << "non-Ready reject must not produce NOTIFY_UI";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=203"),
+              16);
+    EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders WHERE order_id=203"),
+              "login replay async reject");
+    const int64_t seq_after_async = current_seq(203);
+    EXPECT_GT(seq_after_async, seq_before_async);
+    const Frames async_frames = take_frames();
+    const auto async_orders = order_reports_of(async_frames);
+    ASSERT_EQ(async_orders.size(), 1u);
+    EXPECT_EQ(async_orders.front().order_id, 203);
+    EXPECT_EQ(async_orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(async_orders.front().seq, static_cast<uint64_t>(seq_after_async));
+}
+
+// ============================================================================
 // 4. 实时委托回报生命周期（OnRtnOrder）
 // ============================================================================
 
