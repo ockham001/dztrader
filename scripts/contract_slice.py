@@ -18,6 +18,7 @@
   python3 scripts/contract_slice.py sysmon --outline       # 同上（值可省略，#480）
   python3 scripts/contract_slice.py --outline ticket-closeout          # docs stem
   python3 scripts/contract_slice.py --outline docs/agents/ticket-closeout.md  # 仓库相对路径
+  python3 scripts/contract_slice.py DESIGN --outline       # 仓库根 .md 文档 stem（#1245）
   python3 scripts/contract_slice.py ticket-closeout §1     # docs 目标也能切
   python3 scripts/contract_slice.py --selftest             # 临时目录自测，不碰真实契约
 
@@ -53,9 +54,11 @@
     切片报错并列出全部行号，`--list` 也标出该编号
   - 未知契约 / 未知节号 exit 1 并给候选；参数或环境错误 exit 2
   - `--contract-dir` 只供 selftest/unittest 驱动临时契约；日常用默认目录
-  - **目标寻址**：`stem` 可以是契约 stem、docs 文档 stem 或仓库相对 `.md` 路径。
+  - **目标寻址**：`stem` 可以是契约 stem、docs 文档 stem、仓库根目录 `.md` 文档 stem
+    （`DESIGN.md` / `AGENTS.md` / `GLOSSARY.md` / `README.md` 等）或仓库相对 `.md` 路径。
     解析顺序：契约 stem 命中优先；否则在 `docs/agents/<stem>.md`、`docs/components/<stem>.md`
-    里找，多个命中 → exit 1 并列出候选；未知 → exit 1 给候选（契约 stem + docs stem）。
+    与仓库根顶层 `*.md`（`docs_dir.parent`，#1245）里找，多个命中（含 docs 与根同名）→
+    exit 1 并列出全部候选；未知 → exit 1 给候选（契约 stem + docs stem + 根文档 stem）。
     含 `/` 或以 `.md` 结尾的目标按**路径**解析（必须是仓库内已存在的 .md 文件）；
     不存在 / 绝对路径 / 目录 → exit 2。`--outline` 与 `--list`、位置 section 参数互斥 (#316 AC3)
   - `--outline [<target>]` 输出与 `--list` 单份块**同一形状**：首行 `<stem> (<相对路径>)`，
@@ -237,6 +240,20 @@ def docs_paths(docs_dir: Path) -> dict[str, list[Path]]:
     return found
 
 
+def root_doc_paths(root: Path) -> dict[str, Path]:
+    """仓库根目录顶层 `*.md` 文档 stem → 路径（#1245：DESIGN.md / AGENTS.md 等）。
+
+    `root` 是 `docs_dir.parent`（默认仓库根）；只取顶层文件，忽略目录。
+    `docs_paths` 排除的是 `docs/` 子目录里的 README 目录地图；根 README.md 是
+    项目简介，按 issue 要求纳入目标寻址。
+    """
+    return {
+        path.stem: path
+        for path in sorted(root.glob("*.md"))
+        if path.is_file()
+    }
+
+
 def _looks_like_path(raw: str) -> bool:
     """含 `/` 或以 `.md` 结尾的目标按路径解析，其余按 stem 解析。"""
     return "/" in raw or raw.endswith(".md")
@@ -268,10 +285,15 @@ def _resolve_path_target(raw: str, root: Path) -> Target:
 
 
 def unknown_target_message(
-    raw: str, contracts: dict[str, Path], docs: dict[str, list[Path]]
+    raw: str,
+    contracts: dict[str, Path],
+    docs: dict[str, list[Path]],
+    root_docs: dict[str, Path] | None = None,
 ) -> str:
-    """未知目标的候选提示；候选集合 = 契约 stem + docs/agents + docs/components 的 stem。"""
+    """未知目标的候选提示；候选集合 = 契约 stem + docs stem + 仓库根文档 stem（#1245）。"""
     universe = list(contracts) + list(docs)
+    if root_docs:
+        universe.extend(stem for stem in root_docs if stem not in universe)
     suggestions = difflib.get_close_matches(raw, universe, n=5, cutoff=0.5)
     hint = ",".join(suggestions) if suggestions else ",".join(universe)
     return f"unknown contract or document | target={raw} candidates={hint}"
@@ -280,9 +302,10 @@ def unknown_target_message(
 def resolve_target(raw: str, contract_dir: Path, docs_dir: Path) -> Target:
     """把 CLI 目标解析成文件路径。
 
-    解析顺序（#316 AC3）：含 `/` 或 `.md` 后缀 → 仓库相对路径；否则**契约 stem 命中
-    优先**，再退到 `docs/agents/<stem>.md`、`docs/components/<stem>.md`。docs 同名多命中
-    报歧义（exit 1，SliceError）；完全未知报候选（exit 1）。用法错误是 UsageError（exit 2）。
+    解析顺序（#316 AC3 / #1245）：含 `/` 或 `.md` 后缀 → 仓库相对路径；否则**契约 stem
+    命中优先**，再退到 `docs/agents/<stem>.md`、`docs/components/<stem>.md` 与仓库根
+    顶层 `*.md`（`docs_dir.parent`）。同名多命中（含 docs 与根文档同名）报歧义
+    （exit 1，SliceError）；完全未知报候选（exit 1）。用法错误是 UsageError（exit 2）。
 
     仓库根取 `docs_dir.parent`：`--docs-dir` 夹具因此可以把路径目标也锁在临时目录里，
     不让用例有机会写到真实仓库。
@@ -294,13 +317,18 @@ def resolve_target(raw: str, contract_dir: Path, docs_dir: Path) -> Target:
     path = contracts.get(raw)
     if path is not None:
         return Target(path=path, stem=raw)
-    hits = docs_paths(docs_dir).get(raw, [])
+    docs = docs_paths(docs_dir)
+    root_docs = root_doc_paths(root)
+    hits = list(docs.get(raw, []))
+    root_hit = root_docs.get(raw)
+    if root_hit is not None:
+        hits.append(root_hit)
     if len(hits) > 1:
         listing = ", ".join(str(_relative(hit, root)) for hit in hits)
         raise SliceError(f"ambiguous target | target={raw} candidates={listing}")
     if hits:
         return Target(path=hits[0], stem=raw)
-    raise SliceError(unknown_target_message(raw, contracts, docs_paths(docs_dir)))
+    raise SliceError(unknown_target_message(raw, contracts, docs, root_docs))
 
 
 def _depth(number: str) -> int:
@@ -462,7 +490,11 @@ OUTLINE_FROM_STEM = "\x00outline-from-stem"
 
 def build_parser() -> _Parser:
     parser = _Parser(prog="contract_slice.py", usage=USAGE, add_help=True)
-    parser.add_argument("stem", nargs="?", help="契约 stem / docs stem / 仓库相对 .md 路径")
+    parser.add_argument(
+        "stem",
+        nargs="?",
+        help="契约 stem / docs stem / 仓库根 .md stem / 仓库相对 .md 路径",
+    )
     parser.add_argument(
         "section",
         nargs="*",
@@ -479,7 +511,8 @@ def build_parser() -> _Parser:
         nargs="?",
         const=OUTLINE_FROM_STEM,
         help=(
-            "列出单个目标的节大纲（契约 stem / docs stem / 仓库相对 .md 路径）。"
+            "列出单个目标的节大纲（契约 stem / docs stem / 仓库根 .md stem / "
+            "仓库相对 .md 路径）。"
             "值可省略：`<stem> --outline` 等价于 `--outline <stem>`"
         ),
     )
@@ -492,7 +525,8 @@ def build_parser() -> _Parser:
     parser.add_argument(
         "--docs-dir",
         type=Path,
-        help="docs 根目录覆盖（默认 docs/；其下 agents/ 与 components/ 参与目标寻址）",
+        help="docs 根目录覆盖（默认 docs/；其下 agents/ 与 components/ 以及父目录"
+             "（仓库根）顶层 *.md 参与目标寻址）",
     )
     return parser
 
@@ -907,6 +941,7 @@ def selftest() -> tuple[int, str, str]:
             ]
         )
         plain = "\n".join(["# 无编号文档", "", "## 标题没有编号", "", "body", ""])
+        rootdoc = "\n".join(["# 根文档", "", "## 1. 根节", "", "root body", ""])
         agents_dir = docs_dir / "agents"
         components_dir = docs_dir / "components"
         agents_dir.mkdir(parents=True)
@@ -915,6 +950,8 @@ def selftest() -> tuple[int, str, str]:
         (agents_dir / "plain.md").write_text(plain, encoding="utf-8")
         (agents_dir / "shared.md").write_text(guide, encoding="utf-8")
         (components_dir / "shared.md").write_text(guide, encoding="utf-8")
+        # #1245：仓库根（docs_dir.parent）顶层 *.md 文档也按 stem 寻址。
+        (Path(tmp) / "rootdoc.md").write_text(rootdoc, encoding="utf-8")
 
         rc, out, err = run(["sample", "§2.9"], contract_dir, docs_dir)
         expected = "### 2.9 第九节\n\nbody nine"
@@ -1004,6 +1041,29 @@ def selftest() -> tuple[int, str, str]:
         rc, out, err = run(["docs/agents/guide.md", "§1", "--children"], contract_dir, docs_dir)
         check("docs path target slices by number", rc == 0 and "sub start body" in out,
               f"rc={rc} out={out!r} err={err!r}")
+
+        # ---- #1245: 仓库根顶层 *.md 文档按 stem 寻址 ----
+        rc, root_outline, err = run(["--outline", "rootdoc"], contract_dir, docs_dir)
+        check("--outline resolves a root doc stem", rc == 0
+              and root_outline.splitlines()[0] == "rootdoc (rootdoc.md)"
+              and "§1 根节" in root_outline,
+              f"rc={rc} out={root_outline!r} err={err!r}")
+
+        rc, root_path_outline, err = run(
+            ["--outline", "rootdoc.md"], contract_dir, docs_dir
+        )
+        check("root doc path target matches stem outline",
+              rc == 0 and root_path_outline == root_outline,
+              f"rc={rc} out={root_path_outline!r} err={err!r}")
+
+        rc, out, err = run(["rootdoc", "§1"], contract_dir, docs_dir)
+        check("root doc stem slices by number", rc == 0 and "root body" in out,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, _out, err = run(["--outline", "zzz-not-a-doc"], contract_dir, docs_dir)
+        check("unknown target candidates include root doc stems", rc == 1
+              and "candidates=" in err and "rootdoc" in err,
+              f"rc={rc} err={err!r}")
 
         rc, out, err = run(["guide", "§1"], contract_dir, docs_dir)
         check("docs stem target slices by number", rc == 0 and "start body" in out
@@ -1222,7 +1282,7 @@ def selftest() -> tuple[int, str, str]:
     return 0, (
         f"selftest OK: {total} cases "
         "(hit / children / unknown / duplicate / fence / list / outline / "
-        "outline-value-optional / title-slicing / outline-row / multi-section)"
+        "outline-value-optional / title-slicing / outline-row / multi-section / root-doc)"
     ), ""
 
 

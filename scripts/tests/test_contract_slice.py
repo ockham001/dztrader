@@ -172,6 +172,36 @@ class OutlineTest(unittest.TestCase):
         self.assertEqual(result.stdout, "", "diagnostics must not pollute stdout")
         self.assertIn("candidates=", result.stderr)
 
+    def test_outline_root_doc_stem_matches_path(self) -> None:
+        """#1245：仓根 `.md` 文档可按 stem 寻址，`DESIGN` 与 `DESIGN.md` 输出一致。"""
+        stem_result = run_cli("DESIGN", "--outline")
+        path_result = run_cli("DESIGN.md", "--outline")
+        self.assertEqual(stem_result.returncode, 0, stem_result.stderr)
+        self.assertEqual(path_result.returncode, 0, path_result.stderr)
+        self.assertTrue(
+            stem_result.stdout.splitlines()[0].startswith("DESIGN (DESIGN.md)"),
+            stem_result.stdout.splitlines()[0],
+        )
+        self.assertEqual(stem_result.stdout, path_result.stdout)
+        self.assertIn("# Overview", stem_result.stdout)
+
+    def test_root_doc_stem_slices_by_title(self) -> None:
+        """仓根无编号文档（DESIGN.md）可经 stem 按标题名切节。"""
+        stem_result = run_cli("DESIGN", "Overview")
+        path_result = run_cli("DESIGN.md", "Overview")
+        self.assertEqual(stem_result.returncode, 0, stem_result.stderr)
+        self.assertEqual(stem_result.stdout, path_result.stdout)
+        self.assertIn("Overview", stem_result.stdout)
+
+    def test_unknown_stem_candidates_include_root_docs(self) -> None:
+        """未知目标的候选必须含仓根 `.md` 文档（否则 `DESIGN` 报错时仍看不出它可用）。"""
+        result = run_cli("--outline", "zzz-not-a-doc")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("candidates=", result.stderr)
+        for root_stem in ("DESIGN", "GLOSSARY", "README", "AGENTS"):
+            self.assertIn(root_stem, result.stderr)
+
     def test_list_with_stem_points_at_outline(self) -> None:
         """`sysmon --list` 曾是最常见的误用（#316 AC3 要消灭它）：报错必须指路 `--outline`。"""
         result = run_cli("--list", "sysmon")
@@ -663,6 +693,20 @@ class MiniDocsTargetTest(unittest.TestCase):
         agents.joinpath("sample.md").write_text(
             "## 1. 文档节\n\ndocs body\n", encoding="utf-8"
         )
+        # #1245：仓库根目录 `.md` 文档（`docs_dir.parent` 下的 `*.md`）同样按 stem 寻址。
+        root_dir = Path(self.tmp.name)
+        root_dir.joinpath("DESIGN.md").write_text(
+            "## 1. 根文档节\n\nroot doc body\n", encoding="utf-8"
+        )
+        root_dir.joinpath("sample.md").write_text(
+            "## 1. 根同名节\n\nroot sample body\n", encoding="utf-8"
+        )
+        root_dir.joinpath("collide.md").write_text(
+            "## 1. 根歧义节\n\nroot collide body\n", encoding="utf-8"
+        )
+        agents.joinpath("collide.md").write_text(
+            "## 1. 文档歧义节\n\ndocs collide body\n", encoding="utf-8"
+        )
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -719,6 +763,43 @@ class MiniDocsTargetTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("frame_contracts/sample.md", result.stdout)
         self.assertNotIn("docs/agents/sample.md", result.stdout)
+
+    def test_outline_root_doc_stem_and_path_match(self) -> None:
+        stem_result = self._run("--outline", "DESIGN")
+        path_result = self._run("--outline", "DESIGN.md")
+        self.assertEqual(stem_result.returncode, 0, stem_result.stderr)
+        self.assertEqual(path_result.returncode, 0, path_result.stderr)
+        self.assertTrue(
+            stem_result.stdout.splitlines()[0].startswith("DESIGN (DESIGN.md)"),
+            stem_result.stdout.splitlines()[0],
+        )
+        self.assertIn("§1 根文档节", stem_result.stdout)
+        self.assertEqual(stem_result.stdout, path_result.stdout)
+
+    def test_root_doc_stem_slices_by_number(self) -> None:
+        result = self._run("DESIGN", "§1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("root doc body", result.stdout)
+
+    def test_ambiguous_stem_across_docs_and_root_lists_candidates(self) -> None:
+        result = self._run("--outline", "collide")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("ambiguous", result.stderr)
+        self.assertIn("docs/agents/collide.md", result.stderr)
+        self.assertIn("collide.md", result.stderr)
+
+    def test_contract_stem_wins_over_root_doc_stem(self) -> None:
+        result = self._run("--outline", "sample")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines()[0], "sample (docs/frame_contracts/sample.md)"
+        )
+
+    def test_unknown_stem_candidates_include_root_docs_from_fixture(self) -> None:
+        result = self._run("--outline", "zzz-not-a-doc")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("candidates=", result.stderr)
+        self.assertIn("DESIGN", result.stderr)
 
     def test_plain_outline_row_slices_by_title(self) -> None:
         raw = self._run("plain", "# 标题没编号")
