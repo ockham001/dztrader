@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
-import type { Ref } from 'vue'
+import type { MaybeRefOrGetter, Ref } from 'vue'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX as COLUMN_MAX_WIDTH,
   COLUMN_WIDTH_OVERRIDE_MIN as COLUMN_MIN_WIDTH,
@@ -1412,5 +1412,412 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     // 无覆盖时再重置 = no-op（不再写存储）
     controller.resetColumnWidth(dateColumn)
     expect(storage.writes).toBe(2)
+  })
+})
+
+describe('#1231 固定核心列纳入列宽引擎', () => {
+  const CORE_PAGE = 'dashboard:positions'
+  const CORE_COLUMNS: readonly TestColumn[] = [
+    { key: 'contract', label: '合约代码', kind: 'code' },
+    { key: 'positionDelta', label: '持仓差值', kind: 'integer' },
+    { key: 'accountNet', label: '账户净仓', kind: 'integer' },
+    { key: 'strategyNet', label: '策略净仓', kind: 'integer' },
+  ]
+  const FIXED_COLUMNS: readonly TestColumn[] = [
+    ...COLUMNS,
+    { key: 'select', label: '选择', kind: 'code', fixedWidth: 24 },
+  ]
+
+  interface TestRow {
+    id: number
+    cells: Record<string, string>
+  }
+  /** 独立 oracle：每字符 10px；自适应 = clamp(max(表头, 行最宽, 类型基线) + 24, 64, 640) */
+  const measure = (text: string): number => text.length * 10
+  const ROWS: readonly TestRow[] = [
+    {
+      id: 1,
+      cells: {
+        contract: 'IF2406',
+        positionDelta: '12345',
+        accountNet: '9'.repeat(70),
+        strategyNet: 'x'.repeat(25),
+      },
+    },
+    {
+      id: 2,
+      cells: {
+        contract: 'RB2501_LONG_NAME',
+        positionDelta: '1',
+        accountNet: '0',
+        strategyNet: 'abc',
+      },
+    },
+  ]
+  /** 核心列自适应 oracle（ROWS）：184 / 120 / 640（行最宽 700+24 封顶）/ 274 */
+  const CORE_WIDTHS = [184, 120, 640, 274] as const
+  /** 无行数据 oracle（表头 + 类型基线）：contract code 110+24；其余 integer 96+24 */
+  const CORE_WIDTHS_NO_ROWS = [134, 120, 120, 120] as const
+
+  const arrow = (key: 'ArrowLeft' | 'ArrowRight'): KeyboardEvent => (
+    { key, preventDefault: vi.fn() } as unknown as KeyboardEvent
+  )
+
+  function setupCore(options: {
+    storage?: MemoryStorage
+    columns?: MaybeRefOrGetter<readonly TestColumn[]>
+    fixedCoreColumns?: MaybeRefOrGetter<readonly TestColumn[]>
+    rows?: MaybeRefOrGetter<readonly TestRow[]>
+  } = {}) {
+    const storage = options.storage ?? new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: CORE_PAGE,
+      columns: options.columns ?? COLUMNS,
+      fixedCoreColumns: options.fixedCoreColumns ?? CORE_COLUMNS,
+      adapter,
+      isNarrow: () => false,
+      loadedRows: options.rows ?? [],
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      measureText: measure,
+    })
+    return { storage, adapter, controller }
+  }
+
+  it('normalizeTableColumnState 3 参：保留核心列 widths（夹 64–1200），丢弃未知 / 固定宽列覆盖；核心 key 在 order/visible 被忽略', () => {
+    const raw = {
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: [...CORE_COLUMNS.map(column => column.key), ...FIXED_COLUMNS.map(column => column.key), 'ghost'],
+      visible: ['contract', 'positionDelta', ...FIXED_COLUMNS.map(column => column.key), 'ghost'],
+      widths: {
+        contract: 200,
+        positionDelta: 12,
+        accountNet: 5000,
+        strategyNet: 320,
+        select: 300,
+        ghost: 400,
+        date: 180,
+      },
+    }
+    const state = normalizeTableColumnState(raw, FIXED_COLUMNS, CORE_COLUMNS)
+    expect(state.widths).toEqual({
+      contract: 200,
+      positionDelta: COLUMN_MIN_WIDTH,
+      accountNet: COLUMN_MAX_WIDTH,
+      strategyNet: 320,
+      date: 180,
+    })
+    expect(state.widths).not.toHaveProperty('select')
+    expect(state.widths).not.toHaveProperty('ghost')
+    const adjustableKeys = FIXED_COLUMNS.map(column => column.key)
+    expect(state.order).toEqual(adjustableKeys)
+    expect(state.visible).toEqual(adjustableKeys)
+    for (const column of CORE_COLUMNS) {
+      expect(state.order).not.toContain(column.key)
+      expect(state.visible).not.toContain(column.key)
+    }
+  })
+
+  it('2 参 normalize 行为不变：核心列 key 在 order/visible/widths 按未知列丢弃；第 3 参下 defaultVisible 等行为不变', () => {
+    const raw = {
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: ['contract', ...COLUMNS.map(column => column.key)],
+      visible: ['contract', ...COLUMNS.map(column => column.key)],
+      widths: { contract: 200, date: 180, unknown: 300 },
+    }
+    const twoArg = normalizeTableColumnState(raw, COLUMNS)
+    expect(twoArg.order).toEqual(COLUMNS.map(column => column.key))
+    expect(twoArg.visible).toEqual(COLUMNS.map(column => column.key))
+    expect(twoArg.widths).toEqual({ date: 180 })
+    expect(normalizeTableColumnState(raw, COLUMNS, [])).toEqual(twoArg)
+
+    const extraHidden: TestColumn = { key: 'extraHidden', label: '新增隐藏', kind: 'text', defaultVisible: false }
+    const extraVisible: TestColumn = { key: 'extraVisible', label: '新增可见', kind: 'text' }
+    const withExtras = [...COLUMNS, extraHidden, extraVisible]
+    const withCore = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: COLUMNS.map(column => column.key),
+      visible: ['date'],
+      widths: { contract: 200 },
+    }, withExtras, CORE_COLUMNS)
+    expect(withCore.order).toEqual([...COLUMNS.map(column => column.key), 'extraHidden', 'extraVisible'])
+    expect(withCore.visible).toEqual(['date', 'extraVisible'])
+    expect(withCore.widths).toEqual({ contract: 200 })
+  })
+
+  it('控制器：核心列自适应宽度按表头 / 行最宽 / 类型基线夹 64–640（loadedRows + cellText + 注入 measure）', () => {
+    const { controller } = setupCore({ rows: ROWS })
+    expect(CORE_COLUMNS.map(column => controller.adaptiveWidthOf(column))).toEqual([...CORE_WIDTHS])
+    expect(CORE_COLUMNS.map(column => controller.columnWidthOf(column))).toEqual([...CORE_WIDTHS])
+    const noRows = setupCore({ rows: [] }).controller
+    expect(CORE_COLUMNS.map(column => noRows.adaptiveWidthOf(column)))
+      .toEqual([...CORE_WIDTHS_NO_ROWS])
+    expect(CORE_COLUMNS.map(column => noRows.columnWidthOf(column)))
+      .toEqual([...CORE_WIDTHS_NO_ROWS])
+  })
+
+  it('控制器：核心列 style 仅 width（无 order / display）、isColumnVisible 恒 true；不进 orderedColumns / visibleColumns / visibleKeys / 列设置动作', () => {
+    const { controller } = setupCore({ rows: ROWS })
+    const contract = CORE_COLUMNS[0]!
+    const accountNet = CORE_COLUMNS[2]!
+    expect(controller.columnStyleOf(contract)).toEqual({ width: '184px' })
+    expect(controller.cellStyle(contract.key)).toEqual({ width: '184px' })
+    expect(controller.columnStyleOf(accountNet)).toEqual({ width: '640px' })
+    expect(controller.cellStyle(accountNet.key)).toEqual({ width: '640px' })
+    expect(controller.cellStyle(contract.key)).not.toHaveProperty('order')
+    expect(controller.cellStyle(contract.key)).not.toHaveProperty('display')
+    expect(controller.columnStyleOf(contract)).not.toHaveProperty('order')
+    expect(controller.columnStyleOf(contract)).not.toHaveProperty('display')
+    for (const column of CORE_COLUMNS) {
+      expect(controller.isColumnVisible(column.key)).toBe(true)
+    }
+    expect(controller.isColumnVisible('ghost')).toBe(false)
+    expect(() => controller.cellStyle('ghost')).toThrow('unknown column: ghost')
+
+    const adjustableKeys = COLUMNS.map(column => column.key)
+    expect(controller.state.value.order).toEqual(adjustableKeys)
+    expect(controller.state.value.visible).toEqual(adjustableKeys)
+    expect(controller.orderedColumns.value.map(column => column.key)).toEqual(adjustableKeys)
+    expect(controller.visibleColumns.value.map(column => column.key)).toEqual(adjustableKeys)
+    expect(controller.visibleKeys.value).toEqual(adjustableKeys)
+    expect(controller.narrowHiddenKeys.value).toEqual(['accountId'])
+    for (const column of CORE_COLUMNS) {
+      expect(controller.state.value.order).not.toContain(column.key)
+      expect(controller.state.value.visible).not.toContain(column.key)
+    }
+
+    // 隐藏可调列不影响核心列渲染；核心列不能通过列设置动作改显隐 / 排序
+    controller.setColumnVisible('date', false)
+    expect(controller.isColumnVisible(contract.key)).toBe(true)
+    expect(controller.cellStyle(contract.key)).toEqual({ width: '184px' })
+    expect(controller.isColumnVisible('date')).toBe(false)
+    expect(controller.cellStyle('date')).toEqual({ display: 'none' })
+    const orderBefore = [...controller.state.value.order]
+    controller.moveColumnUp(contract.key)
+    controller.setColumnVisible(contract.key, false)
+    expect(controller.state.value.order).toEqual(orderBefore)
+    expect(controller.isColumnVisible(contract.key)).toBe(true)
+  })
+
+  it('核心列可键盘微调 / 拖拽覆盖：nudge 返回 true、±16、startColumnResize 进入会话、widths 只本地持久化', () => {
+    const { storage, controller } = setupCore({ rows: ROWS })
+    const contract = CORE_COLUMNS[0]!
+    storage.writes = 0
+
+    expect(controller.hasWidthOverrides.value).toBe(false)
+    expect(controller.nudgeColumnWidth(arrow('ArrowRight'), contract)).toBe(true)
+    expect(controller.columnWidthOf(contract)).toBe(184 + COLUMN_WIDTH_STEP)
+    expect(controller.state.value.widths).toEqual({ contract: 200 })
+    expect(controller.hasWidthOverrides.value).toBe(true)
+    expect(storage.writes).toBe(1)
+    const saved = JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')
+    expect(saved[CORE_PAGE].widths).toEqual({ contract: 200 })
+
+    expect(controller.nudgeColumnWidth(arrow('ArrowLeft'), contract)).toBe(true)
+    expect(controller.columnWidthOf(contract)).toBe(184)
+
+    // startColumnResize 对核心列不是固定宽 no-op：进入拖拽会话
+    const down = new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true, cancelable: true })
+    controller.startColumnResize(down, contract)
+    expect(controller.isColumnResizing.value).toBe(true)
+    expect(down.defaultPrevented).toBe(true)
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 150 }))
+    expect(controller.columnWidthOf(contract)).toBe(184 + 50)
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(controller.isColumnResizing.value).toBe(false)
+    expect(controller.state.value.widths).toEqual({ contract: 234 })
+    expect(JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')[CORE_PAGE].widths)
+      .toEqual({ contract: 234 })
+  })
+
+  it('核心列覆盖计入 hasWidthOverrides；resetColumnWidth / resetColumnWidths / restoreDefaults 清理核心与可调覆盖', () => {
+    const { storage, controller } = setupCore({ rows: ROWS })
+    const contract = CORE_COLUMNS[0]!
+    const date = COLUMNS[0]!
+    expect(controller.hasWidthOverrides.value).toBe(false)
+
+    controller.nudgeColumnWidth(arrow('ArrowRight'), contract)
+    expect(controller.state.value.widths).toEqual({ contract: 200 })
+    expect(controller.hasWidthOverrides.value).toBe(true)
+    storage.writes = 0
+    controller.resetColumnWidth(contract)
+    expect(controller.state.value.widths).toEqual({})
+    expect(controller.columnWidthOf(contract)).toBe(184)
+    expect(controller.hasWidthOverrides.value).toBe(false)
+    expect(storage.writes).toBe(1)
+    expect(JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')[CORE_PAGE].widths).toEqual({})
+
+    // resetColumnWidths：核心 + 可调覆盖一起清空
+    controller.nudgeColumnWidth(arrow('ArrowRight'), contract)
+    controller.nudgeColumnWidth(arrow('ArrowRight'), date)
+    expect(controller.state.value.widths).toEqual({ contract: 200, date: 144 })
+    controller.resetColumnWidths()
+    expect(controller.state.value.widths).toEqual({})
+    expect(controller.columnWidthOf(contract)).toBe(184)
+    expect(controller.columnWidthOf(date)).toBe(128)
+    expect(controller.hasWidthOverrides.value).toBe(false)
+    expect(JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')[CORE_PAGE].widths).toEqual({})
+
+    // restoreDefaults：清空核心覆盖并恢复默认顺序 / 显隐
+    controller.nudgeColumnWidth(arrow('ArrowRight'), contract)
+    controller.nudgeColumnWidth(arrow('ArrowRight'), date)
+    controller.moveColumnDown('date')
+    controller.setColumnVisible('time', false)
+    const before = controller.state.value
+    const previous = controller.restoreDefaults()
+    expect(previous).toEqual(before)
+    expect(controller.state.value).toEqual(defaultTableColumnState(COLUMNS))
+    expect(controller.state.value.widths).toEqual({})
+    expect(controller.columnWidthOf(contract)).toBe(184)
+    expect(controller.hasWidthOverrides.value).toBe(false)
+  })
+
+  it('初始化 / hydrate：远端 raw（order/visible + 本地 widths）按 3 参 normalize 保留合法核心 widths、丢弃未知 / 固定宽 key', () => {
+    const storage = new MemoryStorage()
+    storage.seed(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+      [CORE_PAGE]: {
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: ['contract', ...FIXED_COLUMNS.map(column => column.key), 'ghost'],
+        visible: ['contract', ...FIXED_COLUMNS.map(column => column.key), 'ghost'],
+        widths: { contract: 236, select: 300, ghost: 400, date: 180 },
+      },
+    }))
+    let onRemote: ((raw: unknown) => void) | undefined
+    const local = createTableColumnStateAdapter({ storage })
+    const watchAdapter: TableColumnStateAdapter = {
+      read: pageId => local.read(pageId),
+      write: (pageId, state) => local.write(pageId, state),
+      watch: (_pageId, callback) => {
+        onRemote = callback
+        return () => {}
+      },
+    }
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: CORE_PAGE,
+      columns: FIXED_COLUMNS,
+      fixedCoreColumns: CORE_COLUMNS,
+      adapter: watchAdapter,
+      isNarrow: () => false,
+      loadedRows: [],
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      measureText: measure,
+    })
+    const adjustableKeys = FIXED_COLUMNS.map(column => column.key)
+    expect(controller.state.value.widths).toEqual({ contract: 236, date: 180 })
+    expect(controller.state.value.order).toEqual(adjustableKeys)
+    expect(controller.state.value.visible).toEqual(adjustableKeys)
+    expect(controller.columnWidthOf(CORE_COLUMNS[0]!)).toBe(236)
+
+    // 远端到达（sync 适配器组装 order/visible + 本地 widths）：order/visible 生效、核心 widths 保留
+    onRemote!({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: ['contract', ...FIXED_COLUMNS.map(column => column.key).reverse()],
+      visible: ['price', 'select', 'contract'],
+      widths: { contract: 236, select: 300, ghost: 400, date: 180 },
+    })
+    const reversed = FIXED_COLUMNS.map(column => column.key).reverse()
+    expect(controller.state.value.order).toEqual(reversed)
+    expect(controller.state.value.visible).toEqual(['select', 'price'])
+    expect(controller.state.value.widths).toEqual({ contract: 236, date: 180 })
+    expect(controller.orderedColumns.value.map(column => column.key)).toEqual(reversed)
+  })
+
+  it('applyState：按 3 参 normalize 保留核心 widths、丢弃未知 key，核心 key 不进 order/visible', () => {
+    const { controller } = setupCore({ rows: [] })
+    const reversed = COLUMNS.map(column => column.key).reverse()
+    controller.applyState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: [...reversed, 'contract'],
+      visible: ['price', 'contract'],
+      widths: { contract: 260, unknown: 300, date: 170 },
+    })
+    expect(controller.state.value.order).toEqual(reversed)
+    expect(controller.state.value.visible).toEqual(['price'])
+    expect(controller.state.value.widths).toEqual({ contract: 260, date: 170 })
+    expect(controller.columnWidthOf(CORE_COLUMNS[0]!)).toBe(260)
+    expect(controller.cellStyle(CORE_COLUMNS[0]!.key)).toEqual({ width: '260px' })
+  })
+
+  it('watch：可调列集合变化不影响核心列 widths、核心列不混入 order/visible；核心列集合变化也收敛', async () => {
+    const storage = new MemoryStorage()
+    const columns = ref<readonly TestColumn[]>(COLUMNS)
+    const core = ref<readonly TestColumn[]>(CORE_COLUMNS)
+    const rows = ref<readonly TestRow[]>(ROWS)
+    const adapter = createTableColumnStateAdapter({ storage })
+    const controller = useTableColumnState<TestColumn, TestRow>({
+      pageId: CORE_PAGE,
+      columns,
+      fixedCoreColumns: core,
+      adapter,
+      isNarrow: () => false,
+      loadedRows: rows,
+      cellText: (row, column) => row.cells[column.key] ?? '',
+      measureText: measure,
+    })
+    const contract = CORE_COLUMNS[0]!
+    controller.nudgeColumnWidth(arrow('ArrowRight'), contract)
+    expect(controller.state.value.widths).toEqual({ contract: 200 })
+    const stored = storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)
+
+    // 新增可调列：核心列 widths 保留，核心列不混入 order / visible
+    const extra: TestColumn = { key: 'extra', label: '附加列', kind: 'text' }
+    columns.value = [...COLUMNS, extra]
+    await nextTick()
+    expect(controller.state.value.widths).toEqual({ contract: 200 })
+    expect(controller.state.value.order).toEqual([...COLUMNS.map(column => column.key), 'extra'])
+    expect(controller.state.value.visible).toEqual([...COLUMNS.map(column => column.key), 'extra'])
+    for (const column of CORE_COLUMNS) {
+      expect(controller.state.value.order).not.toContain(column.key)
+      expect(controller.state.value.visible).not.toContain(column.key)
+    }
+    expect(controller.columnWidthOf(contract)).toBe(200)
+    // 列集合收敛不落盘
+    expect(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(stored)
+
+    // 移除可调列：核心列 widths 仍在；被移除列从 order / visible 丢弃
+    const kept = COLUMNS.filter(column => column.key !== 'time')
+    columns.value = kept
+    await nextTick()
+    expect(controller.state.value.widths).toEqual({ contract: 200 })
+    expect(controller.state.value.order).toEqual(kept.map(column => column.key))
+    expect(controller.state.value.visible).toEqual(kept.map(column => column.key))
+    expect(controller.isColumnVisible(contract.key)).toBe(true)
+
+    // 固定核心列集合变化：被移除核心列的 widths 经同一套 normalize 丢弃
+    core.value = CORE_COLUMNS.slice(1)
+    await nextTick()
+    expect(controller.state.value.widths).toEqual({})
+    expect(controller.state.value.order).toEqual(kept.map(column => column.key))
+    expect(controller.hasWidthOverrides.value).toBe(false)
+  })
+
+  it('核心列与可调列同 key 时以可调列为准：不重复、按可调列显隐与 order，自适应仍用可调列元数据', () => {
+    const sharedCore: readonly TestColumn[] = [{ key: 'date', label: '日期核心', kind: 'date' }]
+    const { controller } = setupCore({ fixedCoreColumns: sharedCore, rows: [] })
+    expect(controller.state.value.order).toEqual(COLUMNS.map(column => column.key))
+    expect(controller.state.value.visible).toEqual(COLUMNS.map(column => column.key))
+    expect(controller.cellStyle('date')).toEqual({ width: '128px', order: 1 })
+    expect(controller.isColumnVisible('date')).toBe(true)
+    controller.setColumnVisible('date', false)
+    expect(controller.isColumnVisible('date')).toBe(false)
+    expect(controller.cellStyle('date')).toEqual({ display: 'none' })
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+  })
+
+  it('setTableColumnWidth 第 4 参 fixedCoreKeys：可写核心 key（clamp 64–1200）；未传时核心 / 未知 key 仍 no-op', () => {
+    const base = defaultTableColumnState(COLUMNS)
+    const coreKeys = CORE_COLUMNS.map(column => column.key)
+    expect(setTableColumnWidth(base, 'contract', 300, coreKeys)).toEqual({
+      ...base,
+      widths: { contract: 300 },
+    })
+    expect(setTableColumnWidth(base, 'contract', 5000, coreKeys).widths)
+      .toEqual({ contract: COLUMN_MAX_WIDTH })
+    expect(setTableColumnWidth(base, 'contract', 10, coreKeys).widths)
+      .toEqual({ contract: COLUMN_MIN_WIDTH })
+    expect(setTableColumnWidth(base, 'contract', 300)).toBe(base)
+    expect(setTableColumnWidth(base, 'contract', 300, ['positionDelta'])).toBe(base)
+    expect(setTableColumnWidth(base, 'date', 200).widths).toEqual({ date: 200 })
+    expect(setTableColumnWidth(base, 'ghost', 300, coreKeys)).toBe(base)
   })
 })

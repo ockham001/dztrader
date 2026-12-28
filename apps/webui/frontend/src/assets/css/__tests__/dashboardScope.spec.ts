@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss, { type Root, type Rule } from 'postcss'
 import { createMediaBlock, createStyleRuleBody } from '../../../components/trading/__tests__/styleRuleBody'
+import { COLUMN_CELL_HORIZONTAL_PADDING } from '../../../composables/columnWidthEngine'
 
 // dashboard.css 作用域护栏（#347）：
 // 本文件经 main.ts **全局**导入，且加载顺序在 components.css 之后（同特异性后者胜）。
@@ -25,6 +26,7 @@ const SOURCE = readFileSync(DASHBOARD_CSS, 'utf8')
 /** 共享列宽手柄 / 单元格省略号容器自 #1175 起定义在组件库样式（`.ds-*` 只允许在此定义） */
 const COMPONENTS_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'components.css')
 const COMPONENTS_SOURCE = readFileSync(COMPONENTS_CSS, 'utf8')
+const DESIGN_TOKENS_CSS = join(fileURLToPath(import.meta.url), '..', '..', 'design-tokens.css')
 
 /** 仪表盘作用域前缀：本文件里 `dashboard-panel` / `dashboard-panel__msg-meta` 等 */
 const DASHBOARD_SCOPE = /\.dashboard-[a-z0-9-]+/
@@ -347,15 +349,15 @@ describe('#1121 持仓表按内容定宽与资金标题行批量刷新（CSS 规
     expect(stretch).not.toContain('min-width: 0')
   })
 
-  it('首列冻结仍在：th / td.frozen position: sticky + left: 0，表头 z-index 规则仍在', () => {
+  it('首列冻结仍在：th / td.frozen position: sticky + left 动态偏移，表头 z-index 规则仍在', () => {
     const th = declarationsBySelector('.dashboard-panel .ds-table th.frozen')
     expect(th.get('position')).toBe('sticky')
-    expect(th.get('left')).toBe('0')
+    expect(th.get('left')).toBe('var(--frozen-column-offset, 0)')
     const td = declarationsBySelector('.dashboard-panel .ds-table td.frozen')
     expect(td.get('position')).toBe('sticky')
-    expect(td.get('left')).toBe('0')
+    expect(td.get('left')).toBe('var(--frozen-column-offset, 0)')
     const theadFrozen = declarationsBySelector('.dashboard-panel .ds-table thead th.frozen')
-    expect(theadFrozen.get('z-index')).toBe('3')
+    expect(theadFrozen.get('z-index')).toBe('4')
   })
 
   it('横滚容器保持：.auto-scroll overflow: auto，持仓面板 auto-scroll 规则仍在', () => {
@@ -437,18 +439,102 @@ describe('#1128 持仓差值涨跌色与预警样式（CSS 规则文本）', () 
   })
 })
 
+// #1231：持仓表两列冻结 + 表头层叠 + 动态偏移 + Close 图标（父 spec #1228 / issue #1231）。
+// jsdom 无布局引擎，规则形态只能对 dashboard.css 做选择器 / 声明断言；模板类与偏移变量行为在
+// DashboardView.spec.ts 覆盖。
+describe('#1231 持仓表双列冻结与表头层叠（CSS 规则文本）', () => {
+  it('冻结列：sticky + left 走 --frozen-column-offset 变量（无硬编码像素）+ z-index 2 + border-box', () => {
+    for (const selector of [
+      '.dashboard-panel .ds-table th.frozen',
+      '.dashboard-panel .ds-table td.frozen',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('position')).toBe('sticky')
+      expect(decls.get('left')).toBe('var(--frozen-column-offset, 0)')
+      // 不写死像素：left 只能是变量引用（0 只是变量缺省回退）
+      expect(decls.get('left')).not.toMatch(/^\d+(\.\d+)?px$/)
+      expect(decls.get('z-index')).toBe('2')
+      expect(decls.get('box-sizing')).toBe('border-box')
+    }
+  })
+
+  it('表头层叠：thead 行 z-index 3 压过冻结 td z-index 2；冻结表头格 z-index 4 为表头上下文内最高', () => {
+    const thead = declarationsBySelector('.dashboard-panel__thead')
+    expect(thead.get('position')).toBe('sticky')
+    expect(thead.get('top')).toBe('0')
+    expect(thead.get('z-index')).toBe('3')
+    const frozenTdZ = Number(declarationsBySelector('.dashboard-panel .ds-table td.frozen').get('z-index'))
+    const theadZ = Number(thead.get('z-index'))
+    const frozenThZ = Number(declarationsBySelector('.dashboard-panel .ds-table thead th.frozen').get('z-index'))
+    expect(frozenTdZ).toBe(2)
+    expect(theadZ).toBeGreaterThan(frozenTdZ)
+    expect(frozenThZ).toBe(4)
+    expect(frozenThZ).toBeGreaterThan(theadZ)
+    // 非冻结表头锚点不设 z-index（不会压过冻结表头格）
+    const anchor = declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th')
+    expect(anchor.get('z-index')).toBeUndefined()
+    expect(frozenThZ).toBeGreaterThan(Number(anchor.get('z-index') ?? 0))
+  })
+
+  it('冻结列背景不透明：th.frozen / td.frozen 仍为 var(--bg-card)', () => {
+    for (const selector of [
+      '.dashboard-panel .ds-table th.frozen',
+      '.dashboard-panel .ds-table td.frozen',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('background')).toBe('var(--bg-card)')
+      expect(decls.get('background')).not.toContain('transparent')
+    }
+  })
+
+  it('差值预警图标样式保留：警示色 token + inline-flex + margin-right；涨跌 / 警示色规则保留', () => {
+    const icon = declarationsBySelector('.position-diff-warning-icon')
+    expect(icon.get('display')).toBe('inline-flex')
+    expect(icon.get('align-items')).toBe('center')
+    expect(icon.get('margin-right')).toBe('var(--spacer-2)')
+    expect(icon.get('color')).toBe('var(--status-warning-default)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-pos').get('color'))
+      .toBe('var(--color-rise)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.diff-neg').get('color'))
+      .toBe('var(--color-fall)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table td.position-diff-warning').get('color'))
+      .toBe('var(--status-warning-default)')
+  })
+
+  it('首列强调字重规则仍在：.dashboard-panel__cell-strong 用 --font-weight-medium', () => {
+    expect(declarationsBySelector('.dashboard-panel__cell-strong').get('font-weight'))
+      .toBe('var(--font-weight-medium)')
+  })
+
+  it('持仓表水平内边距与共享引擎口径对齐：--spacer-10 ×2 = 24px，保证列渲染宽 = 声明宽、冻结 left 不重叠', () => {
+    for (const selector of [
+      '.dashboard-panel.dashboard-panel--position .ds-table thead th',
+      '.dashboard-panel.dashboard-panel--position .ds-table tbody td',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('padding-left')).toBe('var(--spacer-10)')
+      expect(decls.get('padding-right')).toBe('var(--spacer-10)')
+    }
+    // 与 TableTextCell 的 maxWidth = width − 24 同源：--spacer-10 必须确实是 12px
+    const tokens = readFileSync(DESIGN_TOKENS_CSS, 'utf8')
+    const match = /--spacer-10:\s*(\d+(?:\.\d+)?)px/.exec(tokens)
+    expect(match, 'design-tokens.css 缺 --spacer-10 定义').not.toBeNull()
+    expect(Number(match![1]) * 2).toBe(COLUMN_CELL_HORIZONTAL_PADDING)
+  })
+})
+
 // #1122：仪表盘委托 / 资金表列定制（父 spec #1117）。仪表盘两表改为数据驱动 + 可选列宽
 // 微调后，表头单元格需要定位锚点（position: relative）；列宽手柄自 #1175 起改由共享组件
 // `ColumnResizeHandle.vue` 承担，样式在 components.css 的 `.ds-col-resizer`（dashboard.css
 // 不再定义仪表盘专用 resizer）。jsdom 无布局引擎，只能对规则体 / 声明做断言。
 describe('#1122 仪表盘列宽手柄与表头锚点（CSS 规则文本）', () => {
-  it('表头单元格是列宽手柄的定位锚点：th.dashboard-panel__th position: relative；冻结首列仍 sticky + left: 0', () => {
+  it('表头单元格是列宽手柄的定位锚点：th.dashboard-panel__th position: relative；冻结列仍 sticky + left 动态偏移', () => {
     // 契约选择器：表头锚点 position: relative（冻结首列需保持 sticky 定位包含块）
     expect(declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th').get('position'))
       .toBe('relative')
     const frozen = declarationsBySelector('.dashboard-panel .ds-table th.frozen')
     expect(frozen.get('position')).toBe('sticky')
-    expect(frozen.get('left')).toBe('0')
+    expect(frozen.get('left')).toBe('var(--frozen-column-offset, 0)')
     // 冻结表头带 dashboard-panel__th 时不得被锚点 relative 覆盖（否则首列不再吸左）
     const frozenAnchor = declarationsBySelector('.dashboard-panel .ds-table thead th.dashboard-panel__th.frozen')
     expect(frozenAnchor.get('position')).toBe('sticky')

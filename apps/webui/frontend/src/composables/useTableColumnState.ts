@@ -38,6 +38,15 @@
  * `widths` 的持久化与生命周期（同一状态对象、同一版本号）。固定宽列（`fixedWidth`）忽略并
  * 丢弃覆盖；「重置列宽」= 清空 widths。
  *
+ * ## 固定核心列（#1231）
+ *
+ * 持仓表的 4 个固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓）通过 `fixedCoreColumns`
+ * 纳入同一状态对象的 `widths`：自适应宽度、拖拽 / 键盘覆盖、单列 / 全部重置都走共享列宽引擎，
+ * 宽度覆盖只存浏览器本地（同一 `dztrader:table-column-state:v1:<user_id>` 页条状态对象，不上行）。
+ * 它们**不进入** `order` / `visible` / 列设置：不可隐藏 / 排序，`orderedColumns` / `visibleColumns` /
+ * `visibleKeys` 仍只含可调列 `columns`。`fixedWidth` 是另一套语义（固定窄宽、禁拖拽、丢弃覆盖），
+ * 不要用它表达固定核心列；#1232 的委托 / 资金表复用同一机制（配合 `frozenColumns.ts` 偏移 helper）。
+ *
  * ## 与 #858 / #859 的接缝
  *
  * - #858：三张表各自 `useTableColumnState({ pageId: 'trading-data:<tab>', columns })`，
@@ -92,11 +101,11 @@ export interface TableColumnLike extends ColumnWidthMetadata {
 export interface TableColumnState {
   /** 结构版本号：整个对象只有一个，加载时不符即回落默认 */
   version: number
-  /** 生效顺序（含隐藏列）；恒为当前列数组 key 的一个排列 */
+  /** 生效顺序（只含可调列，含隐藏列）；恒为 columns key 的一个排列（固定核心列不进 order） */
   order: string[]
   /** 用户偏好可见的列（恒为 order 的子序列）；`hiddenBelow` 的窄屏默认隐藏不写进来 */
   visible: string[]
-  /** 用户覆盖的列宽（key → px）；空对象 = 全部走默认自适应宽度 */
+  /** 用户覆盖的列宽（key → px，含固定核心列 key，只存本地不上行）；空对象 = 全部走默认自适应宽度 */
   widths: Record<string, number>
 }
 
@@ -223,7 +232,8 @@ function widthRecord(value: unknown): Record<string, number> {
 
 /**
  * 默认列状态：声明顺序 + 默认可见（`defaultVisible !== false`；含 hiddenBelow 列，窄屏规则在
- * 渲染层）+ 无宽度覆盖。`order` 仍含全部列（隐藏列可被用户勾回）。
+ * 渲染层）+ 无宽度覆盖。`order` 仍含全部列（隐藏列可被用户勾回）；固定核心列（#1231）
+ * 不进入 order / visible，故默认状态只覆盖可调列。
  */
 export function defaultTableColumnState(columns: readonly TableColumnLike[]): TableColumnState {
   const order = columns.map(column => column.key)
@@ -270,6 +280,9 @@ function sameTableColumnState(left: TableColumnState, right: TableColumnState): 
  *   `defaultVisible`（缺省 true）决定可见性
  * - 表示层收敛：visible 恒为 order 的子序列，`widths` 只保留当前列的 key；固定宽列
  *   （`fixedWidth`）的宽度条目直接丢弃（固定列不参与覆盖）
+ * - 固定核心列（#1231，第 3 参）：只纳入 `widths`（与可调列同口径，固定宽列仍丢弃覆盖），
+ *   `order` / `visible` 仍只认可调列 `columns`——持久化里出现核心列 key 一律按未知列丢弃；
+ *   2 参调用（缺省 `fixedCoreColumns = []`）行为不变
  * - `visible` 字段缺失 / 非数组（旧版本或手改坏）→ 显隐不可信，回落**默认可见性**
  *   （`defaultVisible !== false` 的列；不是「全部可见」）：把坏字段解读成「用户隐藏了全部列」
  *   会让表格一列都不渲染，比回到出厂更糟
@@ -277,6 +290,7 @@ function sameTableColumnState(left: TableColumnState, right: TableColumnState): 
 export function normalizeTableColumnState(
   raw: unknown,
   columns: readonly TableColumnLike[],
+  fixedCoreColumns: readonly TableColumnLike[] = [],
 ): TableColumnState {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return defaultTableColumnState(columns)
@@ -286,6 +300,10 @@ export function normalizeTableColumnState(
 
   const columnByKey = new Map(columns.map(column => [column.key, column]))
   const knownKeys = new Set(columnByKey.keys())
+  // 宽度集合 = 可调列 ∪ 固定核心列（同 key 时以可调列为准）
+  const widthColumnByKey = new Map<string, TableColumnLike>()
+  for (const column of fixedCoreColumns) widthColumnByKey.set(column.key, column)
+  for (const column of columns) widthColumnByKey.set(column.key, column)
   const defaultVisibleKeys = new Set(
     columns.filter(column => column.defaultVisible !== false).map(column => column.key),
   )
@@ -297,7 +315,7 @@ export function normalizeTableColumnState(
 
   const widths: Record<string, number> = {}
   for (const [key, width] of Object.entries(widthRecord(record.widths))) {
-    const column = columnByKey.get(key)
+    const column = widthColumnByKey.get(key)
     if (column === undefined) continue
     if (fixedColumnWidth(column) !== null) continue
     widths[key] = width
@@ -362,13 +380,19 @@ export function setTableColumnVisibility(
   }
 }
 
-/** 写一列的宽度覆盖（clamp 后存储）；未知列不写入 */
+/**
+ * 写一列的宽度覆盖（clamp 后存储）；未知列不写入。
+ *
+ * `fixedCoreKeys`（#1231）：固定核心列的 key 列表——它们不在 `state.order` 里，但属于
+ * 共享列宽引擎的宽度集合，允许写入 `widths`（缺省 `[]` 时行为不变）。
+ */
 export function setTableColumnWidth(
   state: TableColumnState,
   key: string,
   width: number,
+  fixedCoreKeys: readonly string[] = [],
 ): TableColumnState {
-  if (orderIndex(state, key) < 0) return state
+  if (orderIndex(state, key) < 0 && !fixedCoreKeys.includes(key)) return state
   return { ...state, widths: { ...state.widths, [key]: clampColumnWidthOverride(width) } }
 }
 
@@ -378,7 +402,7 @@ export function clearTableColumnWidths(state: TableColumnState): TableColumnStat
   return { ...state, widths: {} }
 }
 
-/** 某列当前宽度：固定宽 > 用户覆盖（clamp 64–1200）> 自适应（无行数据时按表头 + 类型基线） */
+/** 某列当前宽度：固定宽 > 用户覆盖（clamp 64–1200，含固定核心列）> 自适应（无行数据时按表头 + 类型基线） */
 export function tableColumnWidth(state: TableColumnState, column: TableColumnLike): number {
   return resolveColumnWidth(column, state.widths[column.key], adaptiveColumnWidth(column, []))
 }
@@ -394,6 +418,13 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
    * 动态出现）都接受：变化时按 `normalizeTableColumnState` 收敛内存状态，不落盘、不上行。
    */
   columns: MaybeRefOrGetter<readonly T[]>
+  /**
+   * 固定核心列（#1231）：不进入 order / visible / 列设置、不可隐藏或排序，但纳入共享列宽引擎
+   * （自适应宽度按核心 + 可调全部列测量，拖拽 / 键盘覆盖写同一状态对象的 widths，只存本地不上行）。
+   *
+   * 缺省 = 无固定核心列。同 key 时以可调列 `columns` 为准。#1232 委托 / 资金表复用同一机制。
+   */
+  fixedCoreColumns?: MaybeRefOrGetter<readonly T[]>
   /** 持久化适配器（#859 注入点）；缺省 = localStorage */
   adapter?: TableColumnStateAdapter
   /** 是否窄屏（<md）；缺省 = 断点单源 `useBreakpoint().isMobile`（测试注入） */
@@ -420,7 +451,7 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
 export interface TableColumnStateController<T extends TableColumnLike> {
   /** 生效状态（持久化的唯一对象）；改状态请走下面的动作 */
   state: Ref<TableColumnState>
-  /** 生效顺序的全部列（含隐藏列），元素是调用方的列对象 */
+  /** 生效顺序的全部可调列（含隐藏列），元素是调用方的列对象；固定核心列（#1231）不进 order / 列设置 */
   orderedColumns: ComputedRef<readonly T[]>
   /** 当前视口下**实际渲染**的列（用户可见 ∩ 非窄屏隐藏） */
   visibleColumns: ComputedRef<readonly T[]>
@@ -428,19 +459,19 @@ export interface TableColumnStateController<T extends TableColumnLike> {
   visibleKeys: ComputedRef<readonly string[]>
   /** 声明了 `hiddenBelow` 的列 key（面板据此提示「窄屏下不显示」） */
   narrowHiddenKeys: ComputedRef<readonly string[]>
-  /** 该列当前是否渲染 */
+  /** 该列当前是否渲染（可调列按可见性，固定核心列恒 true，未知列 false） */
   isColumnVisible: (key: string) => boolean
-  /** 该列自适应宽度（px，不受用户覆盖影响）：表头测量 / 调试用 */
+  /** 该列自适应宽度（px，不受用户覆盖影响；含固定核心列）：表头测量 / 调试用 */
   adaptiveWidthOf: (column: T) => number
-  /** 该列当前宽度（px）：表头 `aria-valuenow` 与行内宽度同源 */
+  /** 该列当前宽度（px，含固定核心列）：表头 `aria-valuenow` 与行内宽度同源 */
   columnWidthOf: (column: T) => number
-  /** 表头单元格 style（宽度 + flex order） */
+  /** 表头单元格 style（可调列：宽度 + flex order；固定核心列：仅宽度） */
   columnStyleOf: (column: T) => CSSProperties
-  /** 数据行单元格 style；隐藏列返回 `display: none`，列 key 未知是编程错误 */
+  /** 数据行单元格 style；可调列隐藏返回 `display: none`，固定核心列恒 `{ width }`，列 key 未知是编程错误 */
   cellStyle: (key: string) => CSSProperties
   /** 是否正在拖拽列宽（视图据此切换光标、禁掉文本选择） */
   isColumnResizing: Ref<boolean>
-  /** 当前是否有任何宽度覆盖（「重置列宽」按钮的禁用依据） */
+  /** 当前是否有任何宽度覆盖（含固定核心列；「重置列宽」按钮的禁用依据） */
   hasWidthOverrides: ComputedRef<boolean>
   startColumnResize: (event: MouseEvent, column: T) => void
   nudgeColumnWidth: (event: KeyboardEvent, column: T) => boolean
@@ -472,12 +503,31 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
   const isNarrow = options.isNarrow ?? (() => breakpoint!.isMobile.value)
   /** 当前可用列（静态数组时是同一个常量数组；响应式来源时随依赖变更） */
   const columns = computed<readonly T[]>(() => toValue(options.columns))
+  /** 固定核心列（#1231）：不进 order / visible，只纳入共享列宽引擎与 widths */
+  const fixedCoreColumns = computed<readonly T[]>(() => (
+    options.fixedCoreColumns === undefined ? [] : toValue(options.fixedCoreColumns)
+  ))
+  /** 共享列宽引擎的列集合：核心列在前、可调列在后（key 去重，同 key 以可调列为准） */
+  const widthColumns = computed<readonly T[]>(() => {
+    const adjustableKeys = new Set(columns.value.map(column => column.key))
+    return [
+      ...fixedCoreColumns.value.filter(column => !adjustableKeys.has(column.key)),
+      ...columns.value,
+    ]
+  })
   const columnByKey = computed<ReadonlyMap<string, T>>(
     () => new Map(columns.value.map(column => [column.key, column])),
   )
+  /** 全部列（核心 + 可调）的索引：宽度 / style / isColumnVisible 用；同 key 以可调列为准 */
+  const widthColumnByKey = computed<ReadonlyMap<string, T>>(() => {
+    const map = new Map<string, T>()
+    for (const column of fixedCoreColumns.value) map.set(column.key, column)
+    for (const column of columns.value) map.set(column.key, column)
+    return map
+  })
 
   const state = ref<TableColumnState>(
-    normalizeTableColumnState(adapter.read(options.pageId), columns.value),
+    normalizeTableColumnState(adapter.read(options.pageId), columns.value, fixedCoreColumns.value),
   )
 
   /**
@@ -488,7 +538,7 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
    * 跨设备同步，远端注入顺序 / 显隐时保留本地宽度）；`persist === true` 时写一次适配器。
    */
   const widthController = useColumnWidths<T, TRow>({
-    columns: () => columns.value,
+    columns: () => widthColumns.value,
     loadedRows: options.loadedRows,
     cellText: options.cellText,
     measureText: options.measureText,
@@ -552,7 +602,9 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
   ))
 
   function isColumnVisible(key: string): boolean {
-    return visibleOrder.value.has(key)
+    if (columnByKey.value.has(key)) return visibleOrder.value.has(key)
+    // 固定核心列恒渲染（不进 order / visible）；未知列 false
+    return widthColumnByKey.value.has(key)
   }
 
   function adaptiveWidthOf(column: T): number {
@@ -564,8 +616,12 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
   }
 
   function cellStyle(key: string): CSSProperties {
-    const column = columnByKey.value.get(key)
+    const column = widthColumnByKey.value.get(key)
     if (column === undefined) throw new Error(`unknown column: ${key}`)
+    if (!columnByKey.value.has(key)) {
+      // 固定核心列（#1231）：恒渲染、不参与 flex order / 显隐，只有宽度
+      return { width: `${columnWidthOf(column)}px` }
+    }
     const order = visibleOrder.value.get(key)
     if (order === undefined) return { display: 'none' }
     return { width: `${columnWidthOf(column)}px`, order }
@@ -630,13 +686,13 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
   }
 
   function applyState(next: TableColumnState): void {
-    commit(normalizeTableColumnState(next, columns.value))
+    commit(normalizeTableColumnState(next, columns.value, fixedCoreColumns.value))
   }
 
   function hydrate(raw: unknown): void {
     applyingRemote = true
     try {
-      commit(normalizeTableColumnState(raw, columns.value))
+      commit(normalizeTableColumnState(raw, columns.value, fixedCoreColumns.value))
     } finally {
       applyingRemote = false
     }
@@ -646,8 +702,9 @@ export function useTableColumnState<T extends TableColumnLike, TRow = unknown>(
   // 收敛内存状态：新增列追加到末尾并默认可见、消失列从 order / visible / widths 丢弃。
   // 这是渲染层可用性变化，不是用户改列：不标记 userChangedColumns、不写存储、不上行
   // （否则换角色就会把「操作」列的可见性当成用户偏好推到服务端）。
-  watch(columns, (next) => {
-    const reconciled = normalizeTableColumnState(state.value, next)
+  // #1231：固定核心列集合也走同一套收敛（核心列 width 只在仍是核心列时保留，不混入 order/visible）。
+  watch([columns, fixedCoreColumns], ([nextColumns, nextFixedCoreColumns]) => {
+    const reconciled = normalizeTableColumnState(state.value, nextColumns, nextFixedCoreColumns)
     if (sameTableColumnState(reconciled, state.value)) return
     state.value = reconciled
   })
