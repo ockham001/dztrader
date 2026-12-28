@@ -530,7 +530,10 @@ protected:
     void inject_order_report(DzOrderId order_id,
                              DzOrderStatus status,
                              std::string_view strategy_override = {},
-                             std::string_view remark = {}) {
+                             std::string_view remark = {},
+                             DzPriceType price_type = DZ_PRICE_LIMIT,
+                             DzDirection direction = DZ_DIRECTION_SHORT,
+                             uint64_t seq = 1) {
         dztrader::shm::MultiWriter writer =
             dztrader::shm::MultiWriter::create(open_event_meta(), "stg_demo_test_writer");
         DzOrderReport report{};
@@ -543,19 +546,22 @@ protected:
         if (!remark.empty()) {
             dztrader::copy_string(report.remark, std::string(remark).c_str(), true);
         }
-        report.direction = DZ_DIRECTION_SHORT;
-        report.price_type = DZ_PRICE_LIMIT;
+        report.direction = direction;
+        report.price_type = price_type;
         report.position_effect = DZ_POSITION_EFFECT_OPEN;
         report.status = status;
         report.price = 100.5;
         report.volume = 2;
-        report.seq = 1;
+        report.seq = seq;
         EXPECT_TRUE(writer.write_frame(DZ_FRAME_ORDER_REPORT, report));
         writer.notify_subscribers();
         wake_strategy();
     }
 
-    void inject_trade_report(DzOrderId order_id, std::string_view trade_id, uint64_t seq) {
+    void inject_trade_report(DzOrderId order_id,
+                             std::string_view trade_id,
+                             uint64_t seq,
+                             DzPositionEffect effect = DZ_POSITION_EFFECT_OPEN) {
         dztrader::shm::MultiWriter writer =
             dztrader::shm::MultiWriter::create(open_event_meta(), "stg_demo_test_writer");
         DzTradeReport report{};
@@ -568,20 +574,20 @@ protected:
         report.price = 100.5;
         report.volume = 1;
         report.direction = DZ_DIRECTION_SHORT;
-        report.position_effect = DZ_POSITION_EFFECT_OPEN;
+        report.position_effect = effect;
         report.seq = seq;
         EXPECT_TRUE(writer.write_frame(DZ_FRAME_TRADE_REPORT, report));
         writer.notify_subscribers();
         wake_strategy();
     }
 
-    void inject_position_info(uint64_t seq) {
+    void inject_position_info(uint64_t seq, DzDirection direction = DZ_DIRECTION_SHORT) {
         dztrader::shm::MultiWriter writer =
             dztrader::shm::MultiWriter::create(open_event_meta(), "stg_demo_test_writer");
         DzPositionInfo info{};
         dztrader::copy_string(info.account_id, "CTP001", true);
         dztrader::copy_string(info.instrument_id, "IF2606", true);
-        info.direction = DZ_DIRECTION_SHORT;
+        info.direction = direction;
         info.volume = 3;
         info.frozen_volume = 1;
         info.price = 100.5;
@@ -716,7 +722,7 @@ TEST_F(StgDemoTest, HelpListsEveryCommand) {
     ASSERT_TRUE(start_strategy()) << dump_output();
     send_command("help");
     ASSERT_TRUE(wait_until([&] { return any_text("可用命令："); })) << dump_output();
-    // 整帧精确相等: 10 条命令与参数语法按显示宽度 39 列对齐
+    // 整帧精确相等: 命令字段补到 39 显示列 (超宽 order 行 43 列不补), 后接 2 空格 + 说明
     const std::string expected_help =
         "可用命令：\n"
         "  help                                   显示本帮助\n"
@@ -1094,6 +1100,132 @@ TEST_F(StgDemoTest, AllOutputAvoidsLegacyTagsAndKeyValue) {
         << dump_output();
 
     EXPECT_TRUE(no_legacy_output()) << dump_output();
+}
+
+// ── 异步回报的枚举中文化标签与资金千分位边界 ──
+
+TEST_F(StgDemoTest, AsyncReportChineseEnumLabelsAndNumberGrouping) {
+    ASSERT_TRUE(start_strategy()) << dump_output();
+
+    struct StatusCase {
+        DzOrderStatus status;
+        std::string_view text;
+    };
+    constexpr StatusCase kStatusCases[] = {
+        {DZ_ORDER_SUBMITTING, "0/2 手已提交"},    {DZ_ORDER_NOT_TRADED, "0/2 手未成交"},
+        {DZ_ORDER_PART_TRADED, "0/2 手部分成交"}, {DZ_ORDER_ALL_TRADED, "0/2 手已全部成交"},
+        {DZ_ORDER_CANCELLED, "0/2 手已撤销"},     {DZ_ORDER_REJECTED, "0/2 手已拒单"},
+        {DZ_ORDER_UNKNOWN, "0/2 手未知"},
+    };
+    int64_t next_order_id = 100;
+    // TD ingest 门按账户 seq 单调准入: 本用例所有帧共用连续递增 seq 避免重复/断档
+    uint64_t next_seq = 1;
+    for (const auto& item : kStatusCases) {
+        inject_order_report(static_cast<DzOrderId>(next_order_id++), item.status, {}, {},
+                            DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, next_seq++);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+
+    struct PriceTypeCase {
+        DzPriceType price_type;
+        std::string_view text;
+    };
+    constexpr PriceTypeCase kPriceTypeCases[] = {
+        {DZ_PRICE_LIMIT, "卖出限价 100.500"},   {DZ_PRICE_MARKET, "卖出市价 100.500"},
+        {DZ_PRICE_STOP, "卖出止损 100.500"},    {DZ_PRICE_FAK, "卖出FAK 100.500"},
+        {DZ_PRICE_FOK, "卖出FOK 100.500"},      {DZ_PRICE_RFQ, "卖出询价 100.500"},
+        {DZ_PRICE_UNKNOWN, "卖出未知 100.500"},
+    };
+    for (const auto& item : kPriceTypeCases) {
+        inject_order_report(static_cast<DzOrderId>(next_order_id++), DZ_ORDER_NOT_TRADED, {}, {},
+                            item.price_type, DZ_DIRECTION_SHORT, next_seq++);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+
+    struct DirectionCase {
+        DzDirection direction;
+        std::string_view text;
+    };
+    constexpr DirectionCase kDirectionCases[] = {
+        {DZ_DIRECTION_LONG, "合约 IF2606 买入限价 100.500"},
+        {DZ_DIRECTION_SHORT, "合约 IF2606 卖出限价 100.500"},
+        {DZ_DIRECTION_NET, "合约 IF2606 净限价 100.500"},
+    };
+    for (const auto& item : kDirectionCases) {
+        inject_order_report(static_cast<DzOrderId>(next_order_id++), DZ_ORDER_NOT_TRADED, {}, {},
+                            DZ_PRICE_LIMIT, item.direction, next_seq++);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+
+    struct EffectCase {
+        DzPositionEffect effect;
+        std::string_view text;
+    };
+    constexpr EffectCase kEffectCases[] = {
+        {DZ_POSITION_EFFECT_OPEN, "卖出开仓 1 手"},
+        {DZ_POSITION_EFFECT_CLOSE, "卖出平仓 1 手"},
+        {DZ_POSITION_EFFECT_CLOSE_TODAY, "卖出平今 1 手"},
+        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, "卖出平昨 1 手"},
+        {DZ_POSITION_EFFECT_AUTO, "卖出自动 1 手"},
+    };
+    std::size_t trade_index = 0;
+    for (const auto& item : kEffectCases) {
+        inject_trade_report(static_cast<DzOrderId>(next_order_id),
+                            "T" + std::to_string(++trade_index), next_seq++, item.effect);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+    // 未知开平与 AUTO 同落入「自动」 (与旧实现 default 一致)
+    inject_trade_report(static_cast<DzOrderId>(next_order_id), "T99", next_seq++,
+                        DZ_POSITION_EFFECT_UNKNOWN);
+    ASSERT_TRUE(wait_until([&] { return count_lines("成交回报：", "卖出自动 1 手") >= 2; }))
+        << dump_output();
+
+    struct PositionCase {
+        DzDirection direction;
+        std::string_view text;
+    };
+    constexpr PositionCase kPositionCases[] = {
+        {DZ_DIRECTION_LONG, "持仓方向 多，3 手"},
+        {DZ_DIRECTION_SHORT, "持仓方向 空，3 手"},
+        {DZ_DIRECTION_NET, "持仓方向 净，3 手"},
+    };
+    for (const auto& item : kPositionCases) {
+        inject_position_info(next_seq++, item.direction);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+
+    struct AccountStateCase {
+        DzAccountState state;
+        std::string_view text;
+    };
+    constexpr AccountStateCase kAccountStateCases[] = {
+        {DZ_ACCOUNT_OFFLINE, "状态 离线，交易日 -"},
+        {DZ_ACCOUNT_LOGGING_IN, "状态 登录中，交易日 -"},
+        {DZ_ACCOUNT_READY, "状态 就绪，交易日 -"},
+        {static_cast<DzAccountState>(99), "状态 未知，交易日 -"},
+    };
+    for (const auto& item : kAccountStateCases) {
+        DzAccountStatus status{};
+        dztrader::copy_string(status.account_id, "CTP001", true);
+        dztrader::copy_string(status.gateway_name, "dztd_ctp", true);
+        status.state = item.state;
+        inject_account_status(status);
+        ASSERT_TRUE(wait_until([&] { return any_text(item.text); })) << dump_output();
+    }
+
+    // 资金千分位: 负数与多级分组
+    inject_trading_account(-1234.5, next_seq++);
+    ASSERT_TRUE(wait_until([&] {
+        return has_line(
+            "账户 CTP001 资金：权益 -1,234.50，可用 -1,334.50，冻结 0.00，保证金 100.00，手续费 "
+            "0.00");
+    })) << dump_output();
+    inject_trading_account(9684179.38, next_seq++);
+    ASSERT_TRUE(wait_until([&] {
+        return has_line(
+            "账户 CTP001 资金：权益 9,684,179.38，可用 9,684,079.38，冻结 0.00，保证金 100.00，"
+            "手续费 0.00");
+    })) << dump_output();
 }
 
 // ── quit 自主退出: exit 0 + on_stop 收尾输出 ──
