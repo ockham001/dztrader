@@ -289,7 +289,7 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
             report_config();
             return;
         case ConfigCommitResult::StateRejected:
-            // 正文沿用既有文案（用户据此知道先登出）：detail 是 account_id，不是日志形态。
+            // 正文点名账户并提示先登出：detail 是 account_id，不是日志形态。
             notify_ui_.error(std::format("账户 {} 尚未登出，请先登出再修改配置", outcome.detail));
             report_config();
             return;
