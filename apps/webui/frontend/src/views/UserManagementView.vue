@@ -402,8 +402,15 @@ const USER_USERNAME_COLUMN: NativeTableColumn = {
 const USER_DISPLAY_NAME_COLUMN: NativeTableColumn = {
   key: 'display_name', label: '显示名称', kind: 'text',
 }
-const USER_ROLE_COLUMN: NativeTableColumn = { key: 'role', label: '角色', kind: 'text' }
-const USER_STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+// 角色列渲染「管理员 / 普通用户」`.ds-tag`（4 个汉字 + 22px 标签装饰 ≈ 70px）→ 80；
+// 状态列渲染状态点 8px + gap 6px + 文案（最长「已禁用」45px）≈ 59px → 64。
+// 均 ≤ text 基线 150，本票宽度不变。
+const USER_ROLE_COLUMN: NativeTableColumn = {
+  key: 'role', label: '角色', kind: 'text', minWidth: 80,
+}
+const USER_STATUS_COLUMN: NativeTableColumn = {
+  key: 'status', label: '状态', kind: 'text', minWidth: 64,
+}
 const USER_LAST_LOGIN_COLUMN: NativeTableColumn = {
   key: 'last_login', label: '最后登录', kind: 'date',
 }
@@ -467,7 +474,10 @@ function userUsernameTitle(u: UserView): string | undefined {
  */
 const IP_TABLE_CELL_FONT = '400 15px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace'
 const IP_ADDRESS_COLUMN: NativeTableColumn = { key: 'ip', label: 'IP 地址', kind: 'code' }
-const IP_SOURCE_COLUMN: NativeTableColumn = { key: 'source', label: '添加方式', kind: 'text' }
+// 添加方式列渲染「自动 / 手动」`.ds-tag`（2 个汉字 + 22px 标签装饰 ≈ 46px）→ 64。
+const IP_SOURCE_COLUMN: NativeTableColumn = {
+  key: 'source', label: '添加方式', kind: 'text', minWidth: 64,
+}
 const IP_REASON_COLUMN: NativeTableColumn = { key: 'reason', label: '备注', kind: 'text' }
 const IP_CREATED_AT_COLUMN: NativeTableColumn = {
   key: 'created_at', label: '添加时间', kind: 'date',
@@ -523,7 +533,10 @@ const HISTORY_IP_COLUMN: NativeTableColumn = { key: 'ip', label: 'IP 地址', ki
 const HISTORY_DEVICE_COLUMN: NativeTableColumn = {
   key: 'device', label: '设备 / 浏览器', kind: 'text',
 }
-const HISTORY_STATUS_COLUMN: NativeTableColumn = { key: 'status', label: '状态', kind: 'text' }
+// 状态列渲染「成功 / 失败」`.ds-tag`（2 个汉字 + 22px 标签装饰 ≈ 46px）→ 64。
+const HISTORY_STATUS_COLUMN: NativeTableColumn = {
+  key: 'status', label: '状态', kind: 'text', minWidth: 64,
+}
 const HISTORY_REASON_COLUMN: NativeTableColumn = { key: 'reason', label: '失败原因', kind: 'text' }
 const HISTORY_COLUMNS: readonly NativeTableColumn[] = [
   HISTORY_USER_COLUMN,

@@ -302,7 +302,9 @@ const inputWidths = useNativeTableColumnWidths<NativeTableColumn, RiskMetric>({
 const alertMetricColumn: NativeTableColumn = { key: 'metric', label: '指标', kind: 'text' }
 const alertCurrentColumn: NativeTableColumn = { key: 'current', label: '当前值', kind: 'integer' }
 const alertThresholdColumn: NativeTableColumn = { key: 'threshold', label: '阈值', kind: 'text' }
-const alertStateColumn: NativeTableColumn = { key: 'state', label: '状态', kind: 'text' }
+// 状态列渲染「已达阈值」`.ds-tag` 标签（4 个汉字 + 22px 标签装饰 ≈ 70px）：显式最小宽
+// 保证去掉类型基线（#1273）后标签不被裁剪；80 ≤ text 基线 150，本票宽度不变。
+const alertStateColumn: NativeTableColumn = { key: 'state', label: '状态', kind: 'text', minWidth: 80 }
 const alertColumns: readonly NativeTableColumn[] = [
   alertMetricColumn,
   alertCurrentColumn,
