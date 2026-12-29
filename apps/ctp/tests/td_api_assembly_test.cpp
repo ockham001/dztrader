@@ -700,7 +700,8 @@ TEST_F(TdApiAssemblyTest, NonReadyOrderRejectSuppressesNotifyUntilReadyThroughTd
     // 状态帧由 TdApi 工作线程在事件批处理后统一发布，旧写法只等「状态有变化 / 尚未
     // Confirming」会被中间态帧满足，进而在帧仍滞后时把下一条回调（尤其结算确认响应）
     // 提前交给 TdSpi，使注入拒单时状态已越到 LoadingInstruments（#1286 / 同族 #1236）。
-    // 夹具配置 auth_code 非空（见 SetUp），登录链必经 Authenticating -> LoggingIn。
+    // 夹具配置 auth_code 非空（见 SetUp），登录链会依次到达 Authenticating / LoggingIn /
+    // Confirming。
     ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Authenticating"; }))
         << "login chain must wait for authenticate response in Authenticating, state="
         << latest_td_state();
