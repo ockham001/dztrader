@@ -153,6 +153,7 @@ add_executable(dzmd_ctp
     md/md_state.cpp
     common/trading_calendar.cpp
     common/gateway_identity.cpp
+    common/gateway_process.cpp
 )
 target_include_directories(dzmd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dzmd_ctp PRIVATE dzlog dzshm dzcore dzplatform_headers dzmd_ctp_api)
@@ -224,6 +225,7 @@ set(DZTD_CTP_SOURCES
     td/td_query_lane.cpp
     common/trading_calendar.cpp
     common/gateway_identity.cpp
+    common/gateway_process.cpp
 )
 add_executable(dztd_ctp ${DZTD_CTP_SOURCES})
 target_include_directories(dztd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

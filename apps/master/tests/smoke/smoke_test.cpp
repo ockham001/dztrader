@@ -1870,7 +1870,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     // 快照才可能被处理，因此 Crashed 先于快照 Stopped，会被其之前/同一轮的 drain 消费；
     // 只在 Stopped 之后单独开窗会因 Crashed 已消费而恒真（审查 P1 指出的空守卫）。
     // 守卫实现不依赖该先后（逐轮记录），并在收尾留 1s 晚到观察窗。
-    // 修复见 apps/ctp/{td,md}/*_main.cpp 里 spdlog::shutdown() 前的 api.reset()。
+    // 修复见 apps/ctp/common/gateway_process.h 里 spdlog::shutdown() 前的 api.reset()。
     std::set<std::string> crashed_gateways;
     const auto drain_status = [&](std::string_view wait_stopped_for) {
         bool stopped = false;
@@ -1911,8 +1911,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         crashed_list += (crashed_list.empty() ? "" : ",") + gateway;
     }
     EXPECT_FALSE(crashed_on_shutdown)
-        << "gateway reported Crashed on graceful SHUTDOWN (must exit 0; check *_main.cpp "
-           "spdlog::shutdown ordering) | crashed="
+        << "gateway reported Crashed on graceful SHUTDOWN (must exit 0; check shared gateway "
+           "process shell spdlog::shutdown ordering) | crashed="
         << crashed_list;
 
     // 5. 终止 master (master 常驻无自退出协议, 与 run-dev -Stop 同策略: 强杀)
