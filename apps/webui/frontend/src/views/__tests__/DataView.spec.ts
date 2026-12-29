@@ -1267,29 +1267,36 @@ describe('DataView（#734 列宽与横向滚动）', () => {
       cell => Number.parseFloat((cell.element as HTMLElement).style.width),
     )
     const headerWidths = widthOf(headers)
-    // #1178：默认宽度按「表头 + 已加载行最宽值 + 列类型基线」实测并夹 64–640：
-    // 11 个 text 列（表头 <= 120、行值 <= 144、text 基线 150）→ 150 + 24 = 174；
-    // 4 个 real 列（表头 <= 104、行值为数字、real 基线 112）→ 112 + 24 = 136。
-    const expectedWidths = INSTRUMENT_COLUMNS.map(column => (column.type === 'text' ? 174 : 136))
+    // 新口径：max(表头 + 主键徽标 28, 已加载行最宽值, 显式 minWidth 96) + 24 内边距，夹 64–640；
+    // 列类型不参与宽度。逐列手算：
+    // instrument_id 表头 13×8+28=132（行最宽 16×8=128）→ 156；
+    // exchange_id 行 14×8=112 → 136；instrument_name 行 18×8=144 → 168；
+    // product_class 行 16×8=128 → 152；product_id 行 13×8=104 → 128；
+    // contract_size 表头 13×8=104 → 128；step_size / price_tick 按 minWidth 96 → 120；
+    // list_date 行 12×8=96 → 120；last_trade_date 行 18×8=144 → 168；
+    // option_type 行 14×8=112 → 136；option_strike 表头 104 → 128；
+    // underlying_id 行 16×8=128 → 152；updated_at 行 13×8=104 → 128；
+    // gateway 行 10×8=80 < 96 → 120。
+    const expectedWidths = [156, 136, 168, 152, 128, 128, 120, 120, 120, 168, 136, 128, 152, 128, 120]
     expect(headerWidths).toEqual(expectedWidths)
     // 每列都有正宽度：不再被 flex: 1 1 120px 压扁（AC1）
     for (const width of headerWidths) {
       expect(width).toBeGreaterThanOrEqual(64)
       expect(width).toBeLessThanOrEqual(640)
     }
-    // 15 列总宽 = 11×174 + 4×136 = 2458 > 页面上限 1600px：横向滚动必然出现（AC1）
-    expect(headerWidths.reduce((sum, width) => sum + width, 0)).toBe(2458)
+    // 15 列总宽 = 2060 > 页面上限 1600px：横向滚动必然出现（AC1）
+    expect(headerWidths.reduce((sum, width) => sum + width, 0)).toBe(2060)
     // 15 列总宽 > 页面上限 1600px：横向滚动必然出现（AC1）
     expect(headerWidths.reduce((sum, width) => sum + width, 0)).toBeGreaterThan(1600)
     // 过滤行与数据行逐列同宽（AC2：列始终对齐）
     expect(widthOf(filterCells)).toEqual(headerWidths)
     expect(widthOf(rowCells)).toEqual(headerWidths)
 
-    // 按列类型自适应：文本列（instrument_id）比数值列（contract_size）宽（AC4）
+    // 内容驱动：主键文本列（instrument_id 表头+徽标 132）比数值列（contract_size 表头 104）宽（AC4）
     const textWidth = headerWidths[INSTRUMENT_COLUMNS.findIndex(column => column.name === 'instrument_id')]
     const numberWidth = headerWidths[INSTRUMENT_COLUMNS.findIndex(column => column.name === 'contract_size')]
-    expect(textWidth).toBe(174)
-    expect(numberWidth).toBe(136)
+    expect(textWidth).toBe(156)
+    expect(numberWidth).toBe(128)
     expect(textWidth).toBeGreaterThan(numberWidth)
     wrapper.unmount()
   })
@@ -1334,8 +1341,8 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
     expect(resizer.exists()).toBe(true)
     const startWidth = Number.parseFloat((header.element as HTMLElement).style.width)
-    // #1178：instrument_id 按表头 104 + 主键徽标 28 与 text 基线 150 取大后 + 24 内边距
-    expect(startWidth).toBe(174)
+    // #1178：instrument_id 表头 13×8=104 + 主键徽标 28 = 132（行最宽 16×8=128，minWidth 96）→ 132+24=156
+    expect(startWidth).toBe(156)
     const userKey = stateStorageKey(1)
     expect(userKey).toBe('dztrader:table-column-state:v1:1')
 
@@ -1403,7 +1410,7 @@ describe('DataView（#734 列宽与横向滚动）', () => {
 
     const header = wrapper.find('[data-test="data-columns"] .data-view__cell')
     const autoWidth = Number.parseFloat((header.element as HTMLElement).style.width)
-    expect(autoWidth).toBe(174)
+    expect(autoWidth).toBe(156)
     const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
     resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 150 }))
@@ -1435,9 +1442,9 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     const headerWidth = Number.parseFloat(
       (wrapper.find('[data-test="data-columns"] .data-view__cell').element as HTMLElement).style.width,
     )
-    expect(headerWidth).toBe(174)
+    expect(headerWidth).toBe(156)
     // 可聚焦 separator 必须能播报当前值 / 边界（WAI-ARIA 1.2）
-    expect(resizer.attributes('aria-valuenow')).toBe('174')
+    expect(resizer.attributes('aria-valuenow')).toBe('156')
     // #1178：覆盖区间由共享手柄默认值提供（64–1200）
     expect(resizer.attributes('aria-valuemin')).toBe('64')
     expect(resizer.attributes('aria-valuemax')).toBe('1200')
@@ -1447,7 +1454,7 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     // 键盘微调后 aria-valuenow 同步（读屏用户能感知宽度变化）
     resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     await nextTick()
-    expect(resizer.attributes('aria-valuenow')).toBe('190')
+    expect(resizer.attributes('aria-valuenow')).toBe('172')
     wrapper.unmount()
   })
 
@@ -1487,7 +1494,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     localStorage.clear()
   })
 
-  it('默认宽度按表头 / 已加载行 / 列类型基线实测并夹 64–640（主键徽标 +28 与 kind=column.type 参与）', async () => {
+  it('默认宽度按表头 / 已加载行 / 显式 minWidth 实测并夹 64–640（主键徽标 +28 参与；列类型不参与宽度）', async () => {
     const columns = [
       probeColumn('txt_probe', 'text'),
       probeColumn('num_probe', 'real'),
@@ -1505,7 +1512,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
       num_probe: '1',
       int_probe: '1',
       header_long_col_name: '1',
-      // 26 个 ASCII = 208px（压过 96px 表头与 112px real 基线）
+      // 26 个 ASCII = 208px（压过 96px 表头与显式 minWidth 96）
       row_wide_col: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
       // 14 个全角字符（成交均价合计金额（含手续费））= 182px
       cjk_col_wide: '成交均价合计金额（含手续费）',
@@ -1515,10 +1522,12 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
       no_flag_column_name: '1',
     }])
 
-    // 逐列字面量（jsdom 估算 8px/ASCII、13px/非 ASCII + 24 内边距）：
-    // text/real/integer 基线 150/112/96；表头 20 字符 = 160 > 112；行 208；CJK 182；640 封顶；
-    // 主键徽标 +28：152 + 28 = 180 → 204（非主键 152 → 176）。
-    expect(headerWidthsOf(wrapper)).toEqual([174, 136, 120, 184, 232, 206, 640, 204, 176])
+    // 逐列字面量（jsdom 估算 8px/ASCII、13px/非 ASCII + 24 内边距；列类型不参与宽度）：
+    // txt_probe / num_probe / int_probe 均按显式 minWidth 96 → 96+24=120；
+    // header_long_col_name 表头 20×8=160 → 184；row_wide_col 行 208 → 232；
+    // cjk_col_wide 行 14×13=182 → 206；capped_col 行 800+24 封顶 640；
+    // pk_flag_column_name 表头 19×8+28=180 → 204（非主键 no_flag_column_name 19×8=152 → 176）。
+    expect(headerWidthsOf(wrapper)).toEqual([120, 120, 120, 184, 232, 206, 640, 204, 176])
     for (const name of columns.map(column => column.name)) {
       const width = headerWidthByName(wrapper, table, name)
       expect(width).toBeGreaterThanOrEqual(64)
@@ -1593,17 +1602,17 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     const widthOfHeader = () => Number.parseFloat(
       (wrapper.find('[data-test="data-columns"] .data-view__cell').element as HTMLElement).style.width,
     )
-    expect(widthOfHeader()).toBe(174)
+    expect(widthOfHeader()).toBe(156)
 
     resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     await nextTick()
-    expect(widthOfHeader()).toBe(190)
+    expect(widthOfHeader()).toBe(172)
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ instrument_id: 190 })
+      .toEqual({ instrument_id: 172 })
 
     resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
     await nextTick()
-    expect(widthOfHeader()).toBe(174)
+    expect(widthOfHeader()).toBe(156)
 
     for (let i = 0; i < 20; i += 1) {
       resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
@@ -1627,7 +1636,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     ])
     const headers = () => cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')
     const resizer = (name: string) => wrapper.find(`[data-test="data-column-resize-${name}"]`)
-    expect(headers()).toEqual([174, 136])
+    expect(headers()).toEqual([156, 128])
 
     // 两列都改宽：拖拽 instrument_id +40；键盘 contract_size +16
     resizer('instrument_id').element.dispatchEvent(
@@ -1639,22 +1648,22 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
       new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
     )
     await nextTick()
-    expect(headers()).toEqual([214, 152])
+    expect(headers()).toEqual([196, 144])
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ instrument_id: 214, contract_size: 152 })
+      .toEqual({ instrument_id: 196, contract_size: 144 })
 
     // 双击 instrument_id 手柄（dblclick）：只清该列覆盖，另一列覆盖保留
     resizer('instrument_id').element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
     await nextTick()
-    expect(headers()).toEqual([174, 152])
+    expect(headers()).toEqual([156, 144])
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ contract_size: 152 })
+      .toEqual({ contract_size: 144 })
     expect(wrapper.find('[data-test="data-reset-column-widths"]').attributes('disabled')).toBeUndefined()
 
     // 「重置列宽」：清空当前表全部覆盖，按钮恢复禁用
     await wrapper.find('[data-test="data-reset-column-widths"]').trigger('click')
     await nextTick()
-    expect(headers()).toEqual([174, 136])
+    expect(headers()).toEqual([156, 128])
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
       .toEqual({})
     expect(wrapper.find('[data-test="data-reset-column-widths"]').attributes('disabled')).toBeDefined()
@@ -1672,14 +1681,14 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     window.dispatchEvent(new MouseEvent('mouseup'))
     await nextTick()
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ instrument_id: 214 })
+      .toEqual({ instrument_id: 196 })
     expect(localStorage.getItem(stateStorageKey(2))).toBeNull()
     wrapper.unmount()
 
     // 同一浏览器换用户 2 后重新挂载：看不到用户 1 的列宽
     auth.user = { ...auth.user!, id: 2 }
     const second = await mountLoadedView()
-    expect(headerWidthByName(second, INSTRUMENTS, 'instrument_id')).toBe(174)
+    expect(headerWidthByName(second, INSTRUMENTS, 'instrument_id')).toBe(156)
     expect(second.find('[data-test="data-reset-column-widths"]').attributes('disabled')).toBeDefined()
 
     // 用户 2 拖 contract_size：只写 :2 键，用户 1 的 :1 键不变
@@ -1689,9 +1698,9 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     window.dispatchEvent(new MouseEvent('mouseup'))
     await nextTick()
     expect(JSON.parse(localStorage.getItem(stateStorageKey(2)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ contract_size: 156 })
+      .toEqual({ contract_size: 148 })
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')['data-browser:instruments'].widths)
-      .toEqual({ instrument_id: 214 })
+      .toEqual({ instrument_id: 196 })
     second.unmount()
   })
 
@@ -1701,7 +1710,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     const wrapper = await mountTable(INSTRUMENTS, [
       { instrument_id: 'row-0', contract_size: 0 },
     ])
-    expect(headerWidthByName(wrapper, INSTRUMENTS, 'instrument_id')).toBe(174) // 不是旧键的 300
+    expect(headerWidthByName(wrapper, INSTRUMENTS, 'instrument_id')).toBe(156) // 不是旧键的 300
     expect(localStorage.getItem(stateStorageKey(1))).toBeNull()
 
     const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
@@ -1709,13 +1718,13 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
     await nextTick()
-    expect(headerWidthByName(wrapper, INSTRUMENTS, 'instrument_id')).toBe(214)
+    expect(headerWidthByName(wrapper, INSTRUMENTS, 'instrument_id')).toBe(196)
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')).toEqual({
       'data-browser:instruments': {
         version: 1,
         order: ['instrument_id', 'contract_size'],
         visible: ['instrument_id', 'contract_size'],
-        widths: { instrument_id: 214 },
+        widths: { instrument_id: 196 },
       },
     })
     // 旧键原样保留（不迁移、不改写、不清除），也没有把 300 搬进新键
@@ -1735,8 +1744,8 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     const wrapper = await mountTable(INSTRUMENTS, [
       { instrument_id: 'row-0', contract_size: 0 },
     ])
-    // 当前只剩两列：instrument_id 用覆盖 250；contract_size 是新列 → 自适应 136；已消失列不生效
-    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([250, 136])
+    // 当前只剩两列：instrument_id 用覆盖 250；contract_size 是新列 → 自适应 128（表头 13×8=104 + 24）；已消失列不生效
+    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([250, 128])
 
     const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
     resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
@@ -1774,7 +1783,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
     await nextTick()
-    expect(headerWidthByName(wrapper, WIDE_INSTRUMENTS, 'instrument_id')).toBe(214)
+    expect(headerWidthByName(wrapper, WIDE_INSTRUMENTS, 'instrument_id')).toBe(196)
 
     // 切到 trading_sessions
     await wrapper.find('.ds-dropdown__trigger').trigger('click')
@@ -1783,8 +1792,9 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     await option!.trigger('click')
     await flushAsync()
 
-    // 小节两列都用它自己的自适应宽度（key/label 均为 text 基线 150 + 24），不读 instruments 的 214
-    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([174, 174])
+    // 小节两列都用它自己的自适应宽度（key 表头 3×8+主键徽标 28=52、label 表头 40 / 行 50，均取 minWidth 96
+    // → 96+24=120），不读 instruments 的 196
+    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([120, 120])
     expect(wrapper.find('[data-test="data-reset-column-widths"]').attributes('disabled')).toBeDefined()
     expect(Object.keys(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')))
       .toEqual(['data-browser:instruments'])
@@ -1793,19 +1803,19 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     const sessionsResizer = wrapper.find('[data-test="data-column-resize-key"]')
     sessionsResizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     await nextTick()
-    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([190, 174])
+    expect(cellWidthsIn(wrapper, '[data-test="data-columns"] .data-view__cell')).toEqual([136, 120])
     expect(JSON.parse(localStorage.getItem(stateStorageKey(1)) ?? '{}')).toEqual({
       'data-browser:instruments': {
         version: 1,
         order: INSTRUMENT_COLUMNS.map(column => column.name),
         visible: INSTRUMENT_COLUMNS.map(column => column.name),
-        widths: { instrument_id: 214 },
+        widths: { instrument_id: 196 },
       },
       'data-browser:trading_sessions': {
         version: 1,
         order: ['key', 'label'],
         visible: ['key', 'label'],
-        widths: { key: 190 },
+        widths: { key: 136 },
       },
     })
 
@@ -1815,7 +1825,7 @@ describe('DataView（#1178 数据浏览器列宽迁入共享引擎）', () => {
     expect(back, '下拉里缺少 instruments 选项').toBeTruthy()
     await back!.trigger('click')
     await flushAsync()
-    expect(headerWidthByName(wrapper, WIDE_INSTRUMENTS, 'instrument_id')).toBe(214)
+    expect(headerWidthByName(wrapper, WIDE_INSTRUMENTS, 'instrument_id')).toBe(196)
     wrapper.unmount()
   })
 

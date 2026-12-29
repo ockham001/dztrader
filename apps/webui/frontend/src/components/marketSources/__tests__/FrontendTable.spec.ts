@@ -178,14 +178,14 @@ describe('FrontendTable · 列宽接入共享列宽引擎（#1179）', () => {
     localStorage.clear()
   })
 
-  it('默认自适应宽度：启用 60 / 地址 280（minWidth 260 + 20）/ 标签 130（code 110 + 20）/ 操作 90', () => {
+  it('默认自适应宽度：启用 60 / 地址 280（minWidth 260 + 20）/ 标签 64（表头/行 26 + 20 = 46，夹下限）/ 操作 90', () => {
     const w = mountTable()
     // 表头与数据格同源
-    expect(headWidths(w)).toEqual(['60px', '280px', '130px', '90px'])
-    expect(rowWidths(w)).toEqual(['60px', '280px', '130px', '90px'])
+    expect(headWidths(w)).toEqual(['60px', '280px', '64px', '90px'])
+    expect(rowWidths(w)).toEqual(['60px', '280px', '64px', '90px'])
     // 共享手柄 aria-valuenow 与列宽同源
     expect(w.find('[data-test="front-table-resize-address"]').attributes('aria-valuenow')).toBe('280')
-    expect(w.find('[data-test="front-table-resize-label"]').attributes('aria-valuenow')).toBe('130')
+    expect(w.find('[data-test="front-table-resize-label"]').attributes('aria-valuenow')).toBe('64')
   })
 
   it('固定列（启用 60 / 操作 90）无手柄、不包文本容器；控件列地址不被压扁（≥ 280）', () => {
@@ -233,15 +233,15 @@ describe('FrontendTable · 列宽接入共享列宽引擎（#1179）', () => {
     const handle = w.find('[data-test="front-table-resize-label"]')
 
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(handle.attributes('aria-valuenow')).toBe('146')
-    expect(headWidths(w)).toEqual(['60px', '280px', '146px', '90px'])
-    expect(rowWidths(w)).toEqual(['60px', '280px', '146px', '90px'])
-    expect(storedWidths()).toEqual({ label: 146 })
+    expect(handle.attributes('aria-valuenow')).toBe('80')
+    expect(headWidths(w)).toEqual(['60px', '280px', '80px', '90px'])
+    expect(rowWidths(w)).toEqual(['60px', '280px', '80px', '90px'])
+    expect(storedWidths()).toEqual({ label: 80 })
 
     await handle.trigger('keydown', { key: 'ArrowLeft' })
-    expect(handle.attributes('aria-valuenow')).toBe('130')
-    expect(headWidths(w)[2]).toBe('130px')
-    expect(storedWidths()).toEqual({ label: 130 })
+    expect(handle.attributes('aria-valuenow')).toBe('64')
+    expect(headWidths(w)[2]).toBe('64px')
+    expect(storedWidths()).toEqual({ label: 64 })
 
     // 连续触发夹 64–1200
     for (let i = 0; i < 10; i += 1) await handle.trigger('keydown', { key: 'ArrowLeft' })
@@ -259,17 +259,17 @@ describe('FrontendTable · 列宽接入共享列宽引擎（#1179）', () => {
     expect(w2.find('[data-test="front-table-resize-label"]').attributes('aria-valuenow')).toBe('1200')
   })
 
-  it('双击手柄重置：宽度回自适应 130px、页条 widths 清空该 key', async () => {
+  it('双击手柄重置：宽度回自适应 64px、页条 widths 清空该 key', async () => {
     const w = mountTable()
     const handle = w.find('[data-test="front-table-resize-label"]')
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(headWidths(w)[2]).toBe('146px')
-    expect(storedWidths()).toEqual({ label: 146 })
+    expect(headWidths(w)[2]).toBe('80px')
+    expect(storedWidths()).toEqual({ label: 80 })
 
     await handle.trigger('dblclick')
-    expect(headWidths(w)[2]).toBe('130px')
-    expect(rowWidths(w)[2]).toBe('130px')
-    expect(handle.attributes('aria-valuenow')).toBe('130')
+    expect(headWidths(w)[2]).toBe('64px')
+    expect(rowWidths(w)[2]).toBe('64px')
+    expect(handle.attributes('aria-valuenow')).toBe('64')
     expect(storedWidths()).toEqual({})
   })
 })

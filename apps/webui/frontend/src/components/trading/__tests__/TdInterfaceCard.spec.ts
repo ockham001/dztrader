@@ -1890,10 +1890,10 @@ describe('TdInterfaceCard · 账户表原生列宽（#1179，共享列宽引擎�
   const PAGE_ID = 'trading-accounts:interface-accounts'
   const COLUMNS: Array<[string, string, number]> = [
     ['account', '账户名称', 220],
-    ['enabled', '启用', 170],
+    ['enabled', '启用', 84],
     ['status', '状态', 180],
-    ['day', '交易日', 124],
-    ['time', '登录时间', 108],
+    ['day', '交易日', 108],
+    ['time', '登录时间', 92],
     ['actions', '操作', 360],
   ]
 
@@ -1932,11 +1932,11 @@ describe('TdInterfaceCard · 账户表原生列宽（#1179，共享列宽引擎�
     const store = await prepare({ accounts: ['account_001'] })
     const { wrapper } = mountCard(store)
 
-    // account(text, minWidth 200)：表头「账户名称」=52 / 值 account_001=11×8=88 → 200+20=220
-    // enabled(text 150)：表头 26 / 值「已启用」=39 → 150+20=170
-    // status(text, minWidth 160)：值「—」=13 → 160+20=180
-    // day(date 104, minWidth 88)：表头 39 / 值 13 → 104+20=124
-    // time(time 88, minWidth 72)：表头「登录时间」=52 / 值 13 → 88+20=108；actions 固定 360
+    // account(minWidth 200)：表头「账户名称」=52 / 值 account_001=11×8=88 → 200+20=220
+    // enabled(minWidth 64)：表头 26 / 值「已启用」=39 → max(26, 39, 64)+20=84
+    // status(minWidth 160)：表头 26 / 值「—」=13 → 160+20=180
+    // day(minWidth 88)：表头 39 / 值 13 → 88+20=108
+    // time(minWidth 72)：表头「登录时间」=52 / 值 13 → 72+20=92；actions 固定 360
     const expected = COLUMNS.map(([, , width]) => `${width}px`)
     expect(headerWidths(wrapper)).toEqual(expected)
     expect(cellWidths(wrapper)).toEqual(expected)
@@ -1991,10 +1991,10 @@ describe('TdInterfaceCard · 账户表原生列宽（#1179，共享列宽引擎�
     expect(pageWidths()).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(wrapper)[3]).toBe('140px')
-    expect(cellWidths(wrapper)[3]).toBe('140px')
-    expect(handle().attributes('aria-valuenow')).toBe('140')
-    expect(pageWidths()).toEqual({ day: 140 })
+    expect(headerWidths(wrapper)[3]).toBe('124px')
+    expect(cellWidths(wrapper)[3]).toBe('124px')
+    expect(handle().attributes('aria-valuenow')).toBe('124')
+    expect(pageWidths()).toEqual({ day: 124 })
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
     expect(stored[PAGE_ID]).toMatchObject({
       version: 1,
@@ -2002,7 +2002,7 @@ describe('TdInterfaceCard · 账户表原生列宽（#1179，共享列宽引擎�
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(wrapper)[3]).toBe('124px')
+    expect(headerWidths(wrapper)[3]).toBe('108px')
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(wrapper)[3]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })

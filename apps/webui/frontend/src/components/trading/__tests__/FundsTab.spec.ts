@@ -955,7 +955,7 @@ describe('FundsTab 共享列宽引擎（内容自适应 / 截断 title / 双击�
   }
 
   it('默认宽度按已加载行内容自适应：长 account_id 撑开「账户 ID」列，超 640 夹到 640px', async () => {
-    // 40*8 + 24 = 344（表头 / 数据行同源，不被 kind=code 的 110 基线压住）
+    // 40*8 + 24 = 344（表头 / 数据行同源；列类型不参与宽度）
     const forty = 'a'.repeat(40)
     const wide = await mountWithRows([fund({ account_id: forty })])
     expect(widthOf(wide, '.td-funds__header .td-fund__col--account-id')).toBe('344px')

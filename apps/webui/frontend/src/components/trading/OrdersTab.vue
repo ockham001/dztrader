@@ -237,8 +237,8 @@ function refresh(): void {
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-order__col td-order__col--date', kind: 'date' },
   { key: 'time', label: '时间', className: 'td-order__col td-order__col--time', kind: 'time' },
-  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式最小宽
-  // （64 ≤ code 基线 110，本票宽度不变）。
+  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式 minWidth
+  // （显式 minWidth 是唯一列最小宽来源，列类型不参与宽度）。
   { key: 'account', label: '账户名称', className: 'td-order__col td-order__col--account', kind: 'code', minWidth: 64 },
   { key: 'accountId', label: '账户 ID', className: 'td-order__col td-order__col--account-id', kind: 'code' },
   { key: 'instrument', label: '合约', className: 'td-order__col td-order__col--instrument', kind: 'code' },
@@ -249,7 +249,7 @@ const COLUMNS: TdListColumn[] = [
   { key: 'volume', label: '数量', className: 'td-order__col td-order__col--volume', kind: 'integer' },
   { key: 'traded', label: '已成交', className: 'td-order__col td-order__col--volume', kind: 'integer' },
   { key: 'avg', label: '成交均价', className: 'td-order__col td-order__col--price', kind: 'real' },
-  // 状态列渲染 `.ds-tag` 标签（22px 内边距/边框）：复合列显式最小宽（64 ≤ integer 基线 96）。
+  // 状态列渲染 `.ds-tag` 标签（22px 内边距/边框）：复合列显式 minWidth（唯一列最小宽来源，列类型不参与宽度）。
   { key: 'status', label: '状态', className: 'td-order__col td-order__col--status', kind: 'integer', minWidth: 64 },
   { key: 'orderId', label: '委托号', className: 'td-order__col td-order__col--order-id', kind: 'integer' },
   { key: 'strategy', label: '策略', className: 'td-order__col td-order__col--strategy', kind: 'code' },

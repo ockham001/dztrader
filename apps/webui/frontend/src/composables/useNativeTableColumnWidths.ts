@@ -5,9 +5,9 @@
  * ## 口径
  * - 只接列宽（本地模式）：**无列设置对话框、无显隐 / 排序**；列始终按调用方声明的 `columns`
  *   顺序渲染。八张数据密集表仍走 `useTableColumnState`（顺序 / 显隐 / 同步）。
- * - 默认宽度 = 共享引擎 `adaptiveColumnWidth`：表头 + 已加载行该列最宽值 + 列类型基线与
- *   `minWidth`，再夹 64–640px；固定宽列（工具列 / 固定列）直接返回 `fixedWidth`，不参与自适应、
- *   拖拽与覆盖。
+ * - 默认宽度 = 共享引擎 `adaptiveColumnWidth`：clamp(ceil(max(表头宽 + extraHeaderWidth,
+ *   已加载行该列最宽值, 显式 minWidth) + 水平内边距), 64, 640)；列类型 `kind` 只作元数据、
+ *   不参与宽度；固定宽列（工具列 / 固定列）直接返回 `fixedWidth`，不参与自适应、拖拽与覆盖。
  * - 用户覆盖 = 拖拽 / 键盘微调（±16px，64–1200px），覆盖优先于自适应且不随新数据变化；双击
  *   列边界（`resetColumnWidth`）清该列覆盖、`resetColumnWidths` 清当前表全部覆盖。
  * - 数据单元格 `title` 与测宽同源：`columnTextTruncated` 按 `horizontalPadding` 判定（原生
@@ -43,7 +43,7 @@ import type {
 } from './useTableColumnState'
 import { createUserScopedTableColumnStateAdapter } from './tableColumnStateSync'
 
-/** 原生表格列元数据：`key` / `label` / `kind` 必有（满足规范化与测宽），其余可选 */
+/** 原生表格列元数据：`key` / `label` / `kind` 必有（`kind` 仅类型元数据、不参与测宽），其余可选 */
 export interface NativeTableColumn extends TableColumnLike {
   key: string
   label: string
@@ -56,7 +56,7 @@ export interface UseNativeTableColumnWidthsOptions<TColumn extends NativeTableCo
   pageId: string
   /** 当前表的列数组（声明顺序 = 渲染顺序）；列集合变化时先结束拖拽再重载当前页条 */
   columns: MaybeRefOrGetter<readonly TColumn[]>
-  /** 已加载行集合（**不按可见行**；缺省 = 无行，只按表头 + 类型基线） */
+  /** 已加载行集合（**不按可见行**；缺省 = 无行，只按表头 + 显式 minWidth） */
   loadedRows?: MaybeRefOrGetter<readonly TRow[]>
   /** 行 → 该列展示文本（与模板逐字一致；数组按行取最宽）；缺省 = 不测量行内容 */
   cellText?: (row: TRow, column: TColumn) => ColumnCellText

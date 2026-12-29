@@ -404,7 +404,7 @@ const USER_DISPLAY_NAME_COLUMN: NativeTableColumn = {
 }
 // 角色列渲染「管理员 / 普通用户」`.ds-tag`（4 个汉字 + 22px 标签装饰 ≈ 70px）→ 80；
 // 状态列渲染状态点 8px + gap 6px + 文案（最长「已禁用」45px）≈ 59px → 64。
-// 均 ≤ text 基线 150，本票宽度不变。
+// 显式 minWidth 是唯一列最小宽来源，列类型不参与宽度。
 const USER_ROLE_COLUMN: NativeTableColumn = {
   key: 'role', label: '角色', kind: 'text', minWidth: 80,
 }

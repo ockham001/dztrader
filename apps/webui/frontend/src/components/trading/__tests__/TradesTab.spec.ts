@@ -1196,7 +1196,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
   }
 
   it('默认宽按已加载行内容实测：40 字符策略 344px、80 字符策略夹到 640px（表头与数据行同宽）', async () => {
-    // 40 个 ASCII 字符 = 40 × 8px；+24 内边距 = 344px（远大于策略列 kind code 基线 110）
+    // 40 个 ASCII 字符 = 40 × 8px；+24 内边距 = 344px（表头 26 不占优）
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
       trade({ trade_id: 't1', strategy_id: 's'.repeat(40) }),
     ]))
@@ -1205,8 +1205,8 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
 
     expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(344)
     expect(cellWidth(wrapper.element, '.stub-row .td-trade__col--strategy')).toBe(344)
-    // 同源口径：未超过 kind 基线的列仍按「表头 / 行内容 / 基线」取大 + 24（日期列 max(26, 80, 104)+24）
-    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--date')).toBe(128)
+    // 同源口径：日期列 max(表头 26, 行内容 80) + 24 = 104
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--date')).toBe(104)
     wrapper.unmount()
 
     // 80 个 ASCII 字符 = 640px；+24 = 664px → 夹到上限 640px
@@ -1265,14 +1265,14 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
   it('双击列边界清除该列覆盖 → 回到自适应宽度，localStorage widths 清空', async () => {
     const wrapper = await mountLoaded()
     const adaptiveWidth = cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')
-    // 策略内容 stg_demo（8 ASCII = 64px）未超过 kind code 基线 110 → 110 + 24 = 134px
-    expect(adaptiveWidth).toBe(134)
+    // 策略内容 stg_demo（8 ASCII = 64px）> 表头 26 → 64 + 24 = 88px
+    expect(adaptiveWidth).toBe(88)
 
     const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
     await resizer.trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
-    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(150)
-    expect(storedTradesWidths()).toEqual({ strategy: 150 })
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(104)
+    expect(storedTradesWidths()).toEqual({ strategy: 104 })
 
     // 双击同一手柄：清除该列覆盖，回到自适应宽度并立即持久化
     await resizer.trigger('dblclick')
@@ -1289,15 +1289,15 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
-    // 拖拽策略列：自适应 134px → 松手覆盖 200px（+66）
+    // 拖拽策略列：自适应 88px → 松手覆盖 154px（+66）
     const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
     resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 166 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
     await nextTick()
-    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(200)
-    // 交易所列此刻按短内容 'SHFE' 取 kind code 基线：110 + 24 = 134px
-    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--exchange')).toBe(134)
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(154)
+    // 交易所列此刻按短内容 'SHFE'：max(表头 39, 值 32) + 24 = 63 → 夹下限 64px
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--exchange')).toBe(64)
 
     // 新数据（切换交易日重拉）：策略 80 字符（自适应 640）、交易所 30 字符（自适应 264）
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
@@ -1311,9 +1311,9 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     await flushPromises()
 
     // 有覆盖的列保持覆盖值，不被新内容拉宽
-    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(200)
-    expect(cellWidth(wrapper.element, '.stub-row .td-trade__col--strategy')).toBe(200)
-    // 无覆盖列随新内容自适应：30 个 ASCII 字符 240px > kind 基线 110 → 240 + 24 = 264px
+    expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')).toBe(154)
+    expect(cellWidth(wrapper.element, '.stub-row .td-trade__col--strategy')).toBe(154)
+    // 无覆盖列随新内容自适应：30 个 ASCII 字符 240px + 24 = 264px
     expect(cellWidth(wrapper.element, '.td-trades__header .td-trade__col--exchange')).toBe(264)
     wrapper.unmount()
   })

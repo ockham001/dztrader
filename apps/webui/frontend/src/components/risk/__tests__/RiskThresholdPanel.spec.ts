@@ -306,17 +306,18 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     seedRiskStats()
   })
 
-  it('默认自适应宽度：阈值设置 [170, 200, 116]、越限预警 [170, 116, 170, 170]；表头与数据格同源', () => {
+  it('默认自适应宽度：阈值设置 [98, 200, 64]、越限预警 [98, 64, 64, 100]；表头与数据格同源', () => {
     const wrapper = mountPanel()
-    // 阈值设置：指标 text 150+20；阈值列 integer 但 minWidth 180 → 200；生效值 integer 96+20
-    expect(headWidths(wrapper, 'risk-threshold-inputs')).toEqual(['170px', '200px', '116px'])
-    expect(rowWidths(wrapper, 'risk-threshold-row-order')).toEqual(['170px', '200px', '116px'])
-    // 越限预警：指标 text 170；当前值 integer 116；阈值 text 170；状态 text 170
-    expect(headWidths(wrapper, 'risk-alert-table')).toEqual(['170px', '116px', '170px', '170px'])
-    expect(rowWidths(wrapper, 'risk-alert-row-order')).toEqual(['170px', '116px', '170px', '170px'])
+    // 阈值设置：指标列 max(表头 26, 最长指标「重复报单笔数」78) + 20 = 98；阈值列显式 minWidth 180 → 200；
+    // 生效值列 表头「生效值」39 + 20 = 59 → 夹下限 64
+    expect(headWidths(wrapper, 'risk-threshold-inputs')).toEqual(['98px', '200px', '64px'])
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')).toEqual(['98px', '200px', '64px'])
+    // 越限预警：指标 98；当前值 表头 39 + 20 → 64；阈值 表头 26 + 20 → 64；状态列显式 minWidth 80 → 100
+    expect(headWidths(wrapper, 'risk-alert-table')).toEqual(['98px', '64px', '64px', '100px'])
+    expect(rowWidths(wrapper, 'risk-alert-row-order')).toEqual(['98px', '64px', '64px', '100px'])
     // 共享手柄 aria-valuenow 与列宽同源
     expect(wrapper.find('[data-test="risk-threshold-input-resize-threshold"]').attributes('aria-valuenow')).toBe('200')
-    expect(wrapper.find('[data-test="risk-alert-resize-current"]').attributes('aria-valuenow')).toBe('116')
+    expect(wrapper.find('[data-test="risk-alert-resize-current"]').attributes('aria-valuenow')).toBe('64')
     // 每列一个手柄；既有 class 保留
     expect(wrapper.findAll('[data-test="risk-threshold-inputs"] thead th [role="separator"]')).toHaveLength(3)
     expect(wrapper.findAll('[data-test="risk-alert-table"] thead th [role="separator"]')).toHaveLength(4)
@@ -346,33 +347,33 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     const metricHandle = wrapper.find('[data-test="risk-threshold-input-resize-metric"]')
     const stateHandle = wrapper.find('[data-test="risk-alert-resize-state"]')
 
-    // 默认宽度（text 基线 150 + 20 = 170）下短文本不截断：不挂 title
+    // 默认宽度（指标 98 / 状态 100）下短文本不截断：不挂 title
     expect(wrapper.find('[data-test="risk-threshold-row-order"]').findAll('td')[0].attributes('title'))
       .toBeUndefined()
     expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
       .toBeUndefined()
     expect((wrapper.find('[data-test="risk-threshold-applied-order"]')
-      .find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('96px')
+      .find('.ds-table__cell-text').element as HTMLElement).style.maxWidth).toBe('44px')
 
-    // 指标列 170 → 64（夹下限）：可用内容宽 44 <「报单笔数」52 → 截断并挂 title 全文
+    // 指标列 98 → 64（夹下限）：可用内容宽 44 <「报单笔数」52 → 截断并挂 title 全文
     for (let i = 0; i < 8; i += 1) await metricHandle.trigger('keydown', { key: 'ArrowLeft' })
     expect(headWidths(wrapper, 'risk-threshold-inputs')[0]).toBe('64px')
     expect(wrapper.find('[data-test="risk-threshold-row-order"]').findAll('td')[0].attributes('title'))
       .toBe('报单笔数')
-    // 未收窄的短生效值列（116）不截断：不挂 title
+    // 未收窄的短生效值列（64）不截断：不挂 title
     expect(wrapper.find('[data-test="risk-threshold-applied-order"]').attributes('title')).toBeUndefined()
 
-    // 越限预警状态列 170 → 64：可用 44 <「已达阈值」52 → 截断并挂 title 全文
+    // 越限预警状态列 100 → 64：可用 44 <「已达阈值」52 → 截断并挂 title 全文
     for (let i = 0; i < 8; i += 1) await stateHandle.trigger('keydown', { key: 'ArrowLeft' })
     expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('64px')
     expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
       .toBe('已达阈值')
-    // 未收窄的阈值列（「未设置（不检查）」，170）不截断：不挂 title
+    // 未收窄的阈值列（64）不截断：不挂 title
     expect(wrapper.find('[data-test="risk-threshold-value-order"]').attributes('title')).toBeUndefined()
 
-    // 双击状态列手柄回自适应（170）→ 不再截断，title 消失
+    // 双击状态列手柄回自适应（100）→ 不再截断，title 消失
     await stateHandle.trigger('dblclick')
-    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('170px')
+    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('100px')
     expect(wrapper.find('[data-test="risk-alert-row-order"]').findAll('td')[3].attributes('title'))
       .toBeUndefined()
   })
@@ -382,31 +383,31 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     const inputHandle = wrapper.find('[data-test="risk-threshold-input-resize-metric"]')
     const alertHandle = wrapper.find('[data-test="risk-alert-resize-state"]')
 
-    // 阈值设置表：170 → 186
+    // 阈值设置表：98 → 114
     await inputHandle.trigger('keydown', { key: 'ArrowRight' })
-    expect(inputHandle.attributes('aria-valuenow')).toBe('186')
-    expect(headWidths(wrapper, 'risk-threshold-inputs')[0]).toBe('186px')
-    expect(rowWidths(wrapper, 'risk-threshold-row-order')[0]).toBe('186px')
-    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('114')
+    expect(headWidths(wrapper, 'risk-threshold-inputs')[0]).toBe('114px')
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')[0]).toBe('114px')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 114 })
     // 另一张表未受影响、也还没写自己的页条
-    expect(headWidths(wrapper, 'risk-alert-table')[0]).toBe('170px')
+    expect(headWidths(wrapper, 'risk-alert-table')[0]).toBe('98px')
     expect(storedPage(ALERT_PAGE)).toBeUndefined()
 
-    // 越限预警表：状态列 170 → 186，写自己的页条
+    // 越限预警表：状态列 100 → 116，写自己的页条
     await alertHandle.trigger('keydown', { key: 'ArrowRight' })
-    expect(alertHandle.attributes('aria-valuenow')).toBe('186')
-    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('186px')
-    expect(rowWidths(wrapper, 'risk-alert-row-order')[3]).toBe('186px')
-    expect(storedWidths(ALERT_PAGE)).toEqual({ state: 186 })
-    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+    expect(alertHandle.attributes('aria-valuenow')).toBe('116')
+    expect(headWidths(wrapper, 'risk-alert-table')[3]).toBe('116px')
+    expect(rowWidths(wrapper, 'risk-alert-row-order')[3]).toBe('116px')
+    expect(storedWidths(ALERT_PAGE)).toEqual({ state: 116 })
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 114 })
 
-    // ArrowLeft 收窄再 ArrowRight 加回（覆盖值 186 与自适应 170 不同，便于验证重挂载）
+    // ArrowLeft 收窄再 ArrowRight 加回（覆盖值 114 与自适应 98 不同，便于验证重挂载）
     await inputHandle.trigger('keydown', { key: 'ArrowLeft' })
-    expect(inputHandle.attributes('aria-valuenow')).toBe('170')
-    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 170 })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('98')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 98 })
     await inputHandle.trigger('keydown', { key: 'ArrowRight' })
-    expect(inputHandle.attributes('aria-valuenow')).toBe('186')
-    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 186 })
+    expect(inputHandle.attributes('aria-valuenow')).toBe('114')
+    expect(storedWidths(INPUT_PAGE)).toEqual({ metric: 114 })
 
     // 连续触发夹 64–1200（越限预警状态列）
     for (let i = 0; i < 10; i += 1) await alertHandle.trigger('keydown', { key: 'ArrowLeft' })
@@ -419,8 +420,8 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     // 重挂载后两张表的覆盖都仍生效
     wrapper.unmount()
     const w2 = mountPanel()
-    expect(headWidths(w2, 'risk-threshold-inputs')[0]).toBe('186px')
-    expect(rowWidths(w2, 'risk-threshold-row-order')[0]).toBe('186px')
+    expect(headWidths(w2, 'risk-threshold-inputs')[0]).toBe('114px')
+    expect(rowWidths(w2, 'risk-threshold-row-order')[0]).toBe('114px')
     expect(headWidths(w2, 'risk-alert-table')[3]).toBe('1200px')
     expect(rowWidths(w2, 'risk-alert-row-order')[3]).toBe('1200px')
   })
@@ -429,18 +430,18 @@ describe('RiskThresholdPanel · 列宽接入共享列宽引擎（#1179）', () =
     const wrapper = mountPanel()
     const inputHandle = wrapper.find('[data-test="risk-threshold-input-resize-applied"]')
     const alertHandle = wrapper.find('[data-test="risk-alert-resize-current"]')
-    await inputHandle.trigger('keydown', { key: 'ArrowRight' }) // 116 → 132
-    await alertHandle.trigger('keydown', { key: 'ArrowRight' }) // 116 → 132
-    expect(storedWidths(INPUT_PAGE)).toEqual({ applied: 132 })
-    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 132 })
+    await inputHandle.trigger('keydown', { key: 'ArrowRight' }) // 64 → 80
+    await alertHandle.trigger('keydown', { key: 'ArrowRight' }) // 64 → 80
+    expect(storedWidths(INPUT_PAGE)).toEqual({ applied: 80 })
+    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 80 })
 
     await inputHandle.trigger('dblclick')
-    expect(headWidths(wrapper, 'risk-threshold-inputs')[2]).toBe('116px')
-    expect(rowWidths(wrapper, 'risk-threshold-row-order')[2]).toBe('116px')
-    expect(inputHandle.attributes('aria-valuenow')).toBe('116')
+    expect(headWidths(wrapper, 'risk-threshold-inputs')[2]).toBe('64px')
+    expect(rowWidths(wrapper, 'risk-threshold-row-order')[2]).toBe('64px')
+    expect(inputHandle.attributes('aria-valuenow')).toBe('64')
     expect(storedWidths(INPUT_PAGE)).toEqual({})
     // 另一张表不受影响
-    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 132 })
-    expect(headWidths(wrapper, 'risk-alert-table')[1]).toBe('132px')
+    expect(storedWidths(ALERT_PAGE)).toEqual({ current: 80 })
+    expect(headWidths(wrapper, 'risk-alert-table')[1]).toBe('80px')
   })
 })

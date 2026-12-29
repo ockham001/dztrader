@@ -190,14 +190,14 @@ describe('RiskStatsPanel · 列宽接入共享列宽引擎（#1179）', () => {
     vi.resetAllMocks()
   })
 
-  it('默认自适应宽度：账户 170（text 基线 150 + 20）、五个数字列 116（integer 96 + 20）；表头与数据格同源', () => {
+  it('默认自适应宽度：账户 64（表头 26 / 值 acc_a 40 → 60 夹下限）、报单/撤单 64、重复开仓/平仓/撤单 72（均按表头 + 20 算）；表头与数据格同源', () => {
     seedAvailable()
     const wrapper = mountPanel()
-    expect(headWidths(wrapper)).toEqual(['170px', '116px', '116px', '116px', '116px', '116px'])
-    expect(rowWidths(wrapper)).toEqual(['170px', '116px', '116px', '116px', '116px', '116px'])
+    expect(headWidths(wrapper)).toEqual(['64px', '64px', '64px', '72px', '72px', '72px'])
+    expect(rowWidths(wrapper)).toEqual(['64px', '64px', '64px', '72px', '72px', '72px'])
     // 六列全部可调：共享手柄 aria-valuenow 与列宽同源
-    expect(wrapper.find('[data-test="risk-stats-resize-account"]').attributes('aria-valuenow')).toBe('170')
-    expect(wrapper.find('[data-test="risk-stats-resize-order"]').attributes('aria-valuenow')).toBe('116')
+    expect(wrapper.find('[data-test="risk-stats-resize-account"]').attributes('aria-valuenow')).toBe('64')
+    expect(wrapper.find('[data-test="risk-stats-resize-order"]').attributes('aria-valuenow')).toBe('64')
     expect(wrapper.findAll('thead th [role="separator"]')).toHaveLength(6)
     // 既有 class / data-test 保留
     expect(wrapper.findAll('thead th.risk-stats__col-num')).toHaveLength(5)
@@ -215,7 +215,7 @@ describe('RiskStatsPanel · 列宽接入共享列宽引擎（#1179）', () => {
     store.totals = values
     const wrapper = mountPanel()
 
-    expect(headWidths(wrapper)).toEqual(['640px', '116px', '116px', '116px', '116px', '116px'])
+    expect(headWidths(wrapper)).toEqual(['640px', '64px', '64px', '72px', '72px', '72px'])
     const row = wrapper.find(`[data-test="risk-account-row-${LONG_ACCOUNT}"]`)
     const accountTd = row.findAll('td')[0]
     expect(accountTd.attributes('title')).toBe(LONG_ACCOUNT)
@@ -230,15 +230,15 @@ describe('RiskStatsPanel · 列宽接入共享列宽引擎（#1179）', () => {
     const handle = wrapper.find('[data-test="risk-stats-resize-order"]')
 
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(handle.attributes('aria-valuenow')).toBe('132')
-    expect(headWidths(wrapper)[1]).toBe('132px')
-    expect(rowWidths(wrapper)[1]).toBe('132px')
-    expect(storedWidths()).toEqual({ order: 132 })
+    expect(handle.attributes('aria-valuenow')).toBe('80')
+    expect(headWidths(wrapper)[1]).toBe('80px')
+    expect(rowWidths(wrapper)[1]).toBe('80px')
+    expect(storedWidths()).toEqual({ order: 80 })
 
     await handle.trigger('keydown', { key: 'ArrowLeft' })
-    expect(handle.attributes('aria-valuenow')).toBe('116')
-    expect(rowWidths(wrapper)[1]).toBe('116px')
-    expect(storedWidths()).toEqual({ order: 116 })
+    expect(handle.attributes('aria-valuenow')).toBe('64')
+    expect(rowWidths(wrapper)[1]).toBe('64px')
+    expect(storedWidths()).toEqual({ order: 64 })
 
     // 连续触发夹 64–1200
     for (let i = 0; i < 10; i += 1) await handle.trigger('keydown', { key: 'ArrowLeft' })
@@ -256,18 +256,18 @@ describe('RiskStatsPanel · 列宽接入共享列宽引擎（#1179）', () => {
     expect(w2.find('[data-test="risk-stats-resize-order"]').attributes('aria-valuenow')).toBe('1200')
   })
 
-  it('双击手柄重置：宽度回自适应 116px、页条 widths 清空该 key', async () => {
+  it('双击手柄重置：宽度回自适应 64px、页条 widths 清空该 key', async () => {
     seedAvailable()
     const wrapper = mountPanel()
     const handle = wrapper.find('[data-test="risk-stats-resize-order"]')
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(headWidths(wrapper)[1]).toBe('132px')
-    expect(storedWidths()).toEqual({ order: 132 })
+    expect(headWidths(wrapper)[1]).toBe('80px')
+    expect(storedWidths()).toEqual({ order: 80 })
 
     await handle.trigger('dblclick')
-    expect(headWidths(wrapper)[1]).toBe('116px')
-    expect(rowWidths(wrapper)[1]).toBe('116px')
-    expect(handle.attributes('aria-valuenow')).toBe('116')
+    expect(headWidths(wrapper)[1]).toBe('64px')
+    expect(rowWidths(wrapper)[1]).toBe('64px')
+    expect(handle.attributes('aria-valuenow')).toBe('64')
     expect(storedWidths()).toEqual({})
   })
 })

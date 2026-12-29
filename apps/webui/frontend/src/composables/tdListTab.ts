@@ -186,14 +186,13 @@ export function refreshTdList(store: TdListTabStore): void {
  * 表格列描述（表头与行共用同一组类）。
  *
  * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不承载列宽**：列宽自 #1175
- * 起由共享列宽引擎 `composables/columnWidthEngine` 的默认公式给出（表头 + 已加载行最宽值，
- * 夹 64–640px；未接行测量的表缺省按 `kind` 类型基线 + 表头），由列状态对象
- * `composables/useTableColumnState`（经 `composables/useColumnWidths`）叠加用户拖拽 / 键盘
- * 覆盖（64–1200px）；表头与数据行同源（同一个 `cellStyle()` 同时给宽度与 flex order），
- * 拖拽改宽时两处一起变。
+ * 起由共享列宽引擎 `composables/columnWidthEngine` 的默认公式给出（clamp(ceil(max(表头宽 +
+ * extraHeaderWidth, 已加载行最宽值, 显式 minWidth) + 内边距), 64–640px)；未接行测量的表缺省
+ * 只按表头 + 显式 `minWidth`），由列状态对象 `composables/useTableColumnState`（经
+ * `composables/useColumnWidths`）叠加用户拖拽 / 键盘覆盖（64–1200px）；表头与数据行同源
+ * （同一个 `cellStyle()` 同时给宽度与 flex order），拖拽改宽时两处一起变。
  *
- * `kind` 是列宽推导的**类型基线**（`COLUMN_KIND_MIN_WIDTHS`，见 `columnWidthEngine`），
- * 与行内容无关。
+ * `kind` 是列类型元数据（保留类型信息），不参与默认宽 / 最小宽计算（#1275）。
  */
 export interface TdListColumn {
   key: string
@@ -219,7 +218,7 @@ export interface TdListColumn {
    * `defaultVisible=false` 默认隐藏。
    */
   defaultVisible?: boolean
-  /** 声明的最小列宽（px）：带输入控件的列声明最小控件宽；与类型基线取大（`columnMinWidth`） */
+  /** 显式最小列宽（px）：唯一列最小宽来源（缺省 0）；带输入控件 / 复合渲染的列声明；列类型不参与 */
   minWidth?: number
   /**
    * 固定宽列（px）：工具列 / 操作列不参与自适应与拖拽，覆盖值忽略 / 丢弃（ADR 0095 决策 4）；

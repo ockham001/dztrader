@@ -31,7 +31,7 @@ const isAdmin = () => auth.isAdmin
 // + 左右内边距 20px ≈ 300.43px；300 会被 auto 布局撑到 300.42，320 留出余量。
 const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '进程名', kind: 'code' }
 // 类型 / 当前级别渲染 `.ds-tag` 标签（12px 字号 + 10px 左右内边距 + 1px 边框 ≈ 22px 装饰宽）：
-// 显式最小宽保证去掉类型基线（#1273）后标签不被裁剪；均不大于 text 基线 150，本票宽度不变。
+// 显式 minWidth 是唯一列最小宽来源（列类型不参与宽度），保证标签不被裁剪。
 // 「系统监控」4 个汉字标签约 70px → 80；最长级别「critical」12px 实际标签约 74px、15px 估算
 // 测宽 64 + 22px 装饰 = 86px → 88。
 const TYPE_COLUMN: NativeTableColumn = { key: 'type', label: '类型', kind: 'text', minWidth: 80 }

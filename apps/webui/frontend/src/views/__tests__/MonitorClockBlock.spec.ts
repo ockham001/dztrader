@@ -169,28 +169,28 @@ describe('时钟块 · 只属于本页（不越界到顶栏 / 无历史曲线）
 describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () => {
   const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
   const PAGE_ID = 'monitor:clock-servers'
-  // 手算依据（estimateTextWidth 回落：ASCII 8px / 非 ASCII 13px；kind 基线 code 110 / text 150 /
-  // real 112 / integer 96；+20 水平内边距；夹 64–640）。SYSMON_CLOCK_LIVE 三台（store 按 host 升序：
+  // 手算依据（estimateTextWidth 回落：ASCII 8px / 非 ASCII 13px；显式 minWidth 为唯一最小宽来源，
+  // 列类型不参与宽度；+20 水平内边距；夹 64–640）。SYSMON_CLOCK_LIVE 三台（store 按 host 升序：
   // cn.pool.ntp.org 失败、ntp.aliyun.com / ntp.tencent.com 成功）：
-  // host(code 110 / minWidth 170)：表头「服务器」3×13=39；值 'cn.pool.ntp.org' 15×8=120
+  // host（显式 minWidth 170）：表头「服务器」3×13=39；值 'cn.pool.ntp.org' 15×8=120
   //   （'ntp.tencent.com' 同为 120）；采用台测宽 = 'ntp.aliyun.com' 14×8=112 + 采用 2×13=26
   //   + 3 个全角空格 3×13=39（覆盖 chip padding/border + flex gap）= 177；
   //   max(39,177,170)+20 = 197（title 判定同源，命中时返回 'host 采用' 真实文本）
-  // status(text 150)：表头「状态」2×13=26；状态文案「正常」=26、「超时未响应」=5×13=65
-  //   → max(26,65,150)+20 = 170
-  // offset(real 112)：表头「偏差」26；值 '+12.5 ms' 8×8=64（失败台「不可用」=39）
-  //   → max(26,64,112)+20 = 132
-  // bound(real 112)：表头「误差界」3×13=39；值 '18.3 ms' 7×8=56 → max(39,56,112)+20 = 132
-  // rtt(real 112)：表头 'RTT' 3×8=24；值 '24.1 ms' 7×8=56 → max(24,56,112)+20 = 132
-  // stratum(integer 96)：表头 'Stratum' 7×8=56；值 '2'/'3'=8、「不可用」=39
-  //   → max(56,39,96)+20 = 116
+  // status：表头「状态」2×13=26；状态文案「正常」=26、「超时未响应」=5×13=65
+  //   → max(26,65,0)+20 = 85
+  // offset：表头「偏差」26；值 '+12.5 ms' 8×8=64（失败台「不可用」=39）
+  //   → max(26,64,0)+20 = 84
+  // bound：表头「误差界」3×13=39；值 '18.3 ms' 7×8=56 → max(39,56,0)+20 = 76
+  // rtt：表头 'RTT' 3×8=24；值 '24.1 ms' 7×8=56 → max(24,56,0)+20 = 76
+  // stratum：表头 'Stratum' 7×8=56；值 '2'/'3'=8、「不可用」=39
+  //   → max(56,39,0)+20 = 76
   const COLUMNS: Array<[string, string, number]> = [
     ['host', '服务器', 197],
-    ['status', '状态', 170],
-    ['offset', '偏差', 132],
-    ['bound', '误差界', 132],
-    ['rtt', 'RTT', 132],
-    ['stratum', 'Stratum', 116],
+    ['status', '状态', 85],
+    ['offset', '偏差', 84],
+    ['bound', '误差界', 76],
+    ['rtt', 'RTT', 76],
+    ['stratum', 'Stratum', 76],
   ]
 
   beforeEach(() => {
@@ -276,7 +276,7 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
     vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot({ clock }))
     const w = await mountView()
 
-    // host(code 110)：90 个 x 按 ASCII 8px = 720 > 可容纳 620 → 720+20=740 封顶 640
+    // host（minWidth 170）：90 个 x 按 ASCII 8px = 720 > 可容纳 620 → 720+20=740 封顶 640
     expect(headerWidths(w)[0]).toBe('640px')
     const longRow = row(w, longHost)
     const hostTh = longRow.find('th.monitor-view__clock-host')
@@ -360,8 +360,8 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
     vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot({ clock: SYSMON_CLOCK_LIVE }))
     const w = await mountView()
     await w.find('[data-test="monitor-clock-resize-status"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[1]).toBe('186px')
-    expect(pageWidths()).toEqual({ status: 186 })
+    expect(headerWidths(w)[1]).toBe('101px')
+    expect(pageWidths()).toEqual({ status: 101 })
 
     // 新快照给 30 个 x 的失败原因（status 自适应应变为 30×8+20=260）；已有覆盖仍优先
     useSysmonStore().applySnapshot(makeSysmonSnapshot({
@@ -374,9 +374,9 @@ describe('时钟块 · 原生表格列宽（#1180，共享列宽引擎）', () =
       },
     }))
     await flushPromises()
-    expect(headerWidths(w)[1]).toBe('186px')
+    expect(headerWidths(w)[1]).toBe('101px')
     expect((row(w, 'bad.example').find('[data-test="monitor-clock-server-status"]').element as HTMLElement).style.width)
-      .toBe('186px')
+      .toBe('101px')
 
     await w.find('[data-test="monitor-clock-resize-status"]').trigger('dblclick')
     expect(headerWidths(w)[1]).toBe('260px')

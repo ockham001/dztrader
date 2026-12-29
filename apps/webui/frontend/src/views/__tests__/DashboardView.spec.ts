@@ -610,23 +610,24 @@ describe('DashboardView', () => {
       return Number.parseFloat((el.element as HTMLElement).style.width)
     }
 
-    /** 独立 oracle 的列类型基线（与契约 rest §4 / 既有基线同值；不调用被测实现） */
-    const KIND_MIN: Record<string, number> = {
-      text: 150, code: 110, real: 112, integer: 96, date: 104, time: 88,
-    }
-
     /**
-     * 独立 oracle：确定性估算（ASCII 8px / 非 ASCII 13px）+ 24px 内边距，夹 64–640。
+     * 独立 oracle：确定性估算（ASCII 8px / 非 ASCII 13px）+ 24px 内边距，夹 64–640；
+     * 内容宽 = max(表头宽 + extraHeaderWidth, 行最宽值, 显式 minWidth)，列类型不参与。
      * 不 import 引擎的测量 / clamp 函数——期望值由测试自身按契约公式独立算出。
      */
-    function expectedAdaptiveWidth(label: string, kind: string, values: readonly string[]): number {
+    function expectedAdaptiveWidth(
+      label: string,
+      values: readonly string[],
+      minWidth = 0,
+      extraHeaderWidth = 0,
+    ): number {
       const textWidth = (text: string): number => {
         let width = 0
         for (const char of text) width += (char.codePointAt(0) ?? 0) > 0x7f ? 13 : 8
         return width
       }
-      const widest = Math.max(textWidth(label), ...values.map(textWidth), KIND_MIN[kind]!)
-      return Math.min(640, Math.max(64, Math.round(widest + 24)))
+      const widest = Math.max(textWidth(label) + extraHeaderWidth, ...values.map(textWidth), minWidth)
+      return Math.min(640, Math.max(64, Math.ceil(widest + 24)))
     }
 
     /** 表头列宽（px，来自 style.width；与 aria-valuenow / 数据单元格同源） */
@@ -1603,32 +1604,36 @@ describe('DashboardView', () => {
 
     // ===== #1175：资金 / 委托两表接入共享列宽引擎（内容自适应 + 上限省略 + 覆盖 + 双击重置）=====
     describe('#1175 共享列宽引擎接入（资金 / 委托两表）', () => {
-      it('内容自适应默认宽度：表头 + 已加载行最宽值按类型基线（资金 / 委托两表各自测量）', async () => {
+      it('内容自适应默认宽度：表头 + 已加载行最宽值 + 显式 minWidth（资金 / 委托两表各自测量）', async () => {
         const w = await mountWithRows()
 
         // 委托（两行：rb2601 / ag2602；价格 3500.0；时间 10:00:00）；#1232 合约是固定核心首列
-        expect(headWidth(w, 'orders', 'orderContract')).toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
-        expect(headWidth(w, 'orders', 'orderContract')).toBe(110 + 24)
-        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', 'text', ['/manual', '/manual']))
-        expect(headWidth(w, 'orders', 'source')).toBe(150 + 24)
-        expect(headWidth(w, 'orders', 'price')).toBe(expectedAdaptiveWidth('价格', 'real', ['3500.0']))
-        expect(headWidth(w, 'orders', 'price')).toBe(112 + 24)
-        expect(headWidth(w, 'orders', 'time')).toBe(expectedAdaptiveWidth('时间', 'time', ['10:00:00']))
-        expect(headWidth(w, 'orders', 'time')).toBe(88 + 24)
-        expect(headWidth(w, 'orders', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未成交', '全部成交']))
-        expect(headWidth(w, 'orders', 'status')).toBe(96 + 24)
+        // 合约测量含状态图标占位：'◷  rb2601' / '✓  ag2602' 各 77px → 77 + 24
+        expect(headWidth(w, 'orders', 'orderContract'))
+          .toBe(expectedAdaptiveWidth('合约', ['◷  rb2601', '✓  ag2602']))
+        expect(headWidth(w, 'orders', 'orderContract')).toBe(77 + 24)
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', ['/manual', '/manual']))
+        expect(headWidth(w, 'orders', 'source')).toBe(56 + 24)
+        expect(headWidth(w, 'orders', 'price')).toBe(expectedAdaptiveWidth('价格', ['3500.0']))
+        expect(headWidth(w, 'orders', 'price')).toBe(48 + 24)
+        expect(headWidth(w, 'orders', 'time')).toBe(expectedAdaptiveWidth('时间', ['10:00:00']))
+        expect(headWidth(w, 'orders', 'time')).toBe(64 + 24)
+        expect(headWidth(w, 'orders', 'status'))
+          .toBe(expectedAdaptiveWidth('状态', ['未成交', '全部成交'], 64))
+        expect(headWidth(w, 'orders', 'status')).toBe(88)
 
         // 资金（两行 acc_a / acc_b；权益 1,234,567.89；出入金「入 +50,000.00 / 出 -1,234.50」）；#1232 账户是固定核心首列
         const flowText = '入 +50,000.00 / 出 -1,234.50'
-        expect(headWidth(w, 'funds', 'fundAccount')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
-        expect(headWidth(w, 'funds', 'fundAccount')).toBe(110 + 24)
-        expect(headWidth(w, 'funds', 'status')).toBe(expectedAdaptiveWidth('状态', 'integer', ['未启动', '未启动']))
-        expect(headWidth(w, 'funds', 'status')).toBe(96 + 24)
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b']))
+        expect(headWidth(w, 'funds', 'fundAccount')).toBe(64)
+        expect(headWidth(w, 'funds', 'status'))
+          .toBe(expectedAdaptiveWidth('状态', ['未启动', '未启动'], 64))
+        expect(headWidth(w, 'funds', 'status')).toBe(88)
         expect(headWidth(w, 'funds', 'balance'))
-          .toBe(expectedAdaptiveWidth('权益', 'real', ['1,234,567.89', '1,234,567.89']))
-        expect(headWidth(w, 'funds', 'balance')).toBe(112 + 24)
+          .toBe(expectedAdaptiveWidth('权益', ['1,234,567.89', '1,234,567.89']))
+        expect(headWidth(w, 'funds', 'balance')).toBe(96 + 24)
         expect(headWidth(w, 'funds', 'flow'))
-          .toBe(expectedAdaptiveWidth('出入金', 'text', [flowText, flowText]))
+          .toBe(expectedAdaptiveWidth('出入金', [flowText, flowText]))
         expect(headWidth(w, 'funds', 'flow')).toBe(218 + 24)
 
         // 所有默认宽度（含固定核心首列）都落在自适应区间 64–640
@@ -1652,12 +1657,12 @@ describe('DashboardView', () => {
         vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
         const w = await mountDashboard()
 
-        // 来源列：行值 30 字符 = 240 > text 基线 150 → 240 + 24 = 264
+        // 来源列：行值 30 字符 = 240 > 表头 26 → 240 + 24 = 264
         expect(headWidth(w, 'orders', 'source')).toBe(264)
-        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', 'text', ['x'.repeat(30)]))
-        // 未受影响的列保持按自身内容 / 类型基线
-        expect(headWidth(w, 'orders', 'price')).toBe(136)
-        expect(headWidth(w, 'orders', 'time')).toBe(112)
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', ['x'.repeat(30)]))
+        // 未受影响的列同样只按表头 / 行内容定宽（不带类型基线）
+        expect(headWidth(w, 'orders', 'price')).toBe(48 + 24)
+        expect(headWidth(w, 'orders', 'time')).toBe(64 + 24)
         w.unmount()
       })
 
@@ -1746,22 +1751,22 @@ describe('DashboardView', () => {
         // 数组 ['已登录', '结算单未确认']：最宽行 6 全角 = 78 > 可用内容宽 40 → 截断
         expect(statusCell.attributes('title')).toBe('已登录 结算单未确认')
         expect(statusCell.find('[data-test="fund-settlement-unconfirmed"]').exists()).toBe(true)
-        // 未覆盖列仍按自适应默认宽度（覆盖只作用于该列）
-        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        // 未覆盖列仍按自适应默认宽度（覆盖只作用于该列）：权益 12 字符 96 + 24
+        expect(headWidth(w, 'funds', 'balance')).toBe(120)
         w.unmount()
       })
 
       it('拖拽 / 键盘覆盖 64–1200 并落盘（拖动中只改内存）；双击手柄只清该列覆盖回到自适应并立即持久化', async () => {
         const w = await mountWithRows()
         const priceStart = headWidth(w, 'orders', 'price')
-        expect(priceStart).toBe(136)
+        expect(priceStart).toBe(72)
         const priceResizer = w.get('[data-test="dashboard-orders-resize-price"]')
 
         // 先给「来源」一个键盘覆盖（对照：双击价格列不得清掉它）
         await w.get('[data-test="dashboard-orders-resize-source"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
-        expect(headWidth(w, 'orders', 'source')).toBe(174 + COLUMN_WIDTH_STEP)
-        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+        expect(headWidth(w, 'orders', 'source')).toBe(80 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 80 + COLUMN_WIDTH_STEP })
 
         // 真实鼠标拖拽：拖动中只改内存（存储未变），表头与数据单元格同步变宽
         const storedBeforeDrag = localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)
@@ -1777,7 +1782,7 @@ describe('DashboardView', () => {
         window.dispatchEvent(new MouseEvent('mouseup'))
         await nextTick()
         expect(stateMap()['dashboard:orders']!.widths).toEqual({
-          source: 174 + COLUMN_WIDTH_STEP,
+          source: 80 + COLUMN_WIDTH_STEP,
           price: priceStart + 60,
         })
 
@@ -1799,16 +1804,16 @@ describe('DashboardView', () => {
         await nextTick()
         expect(headWidth(w, 'orders', 'price')).toBe(COLUMN_WIDTH_OVERRIDE_MIN)
 
-        // 双击手柄 → 只清 price 覆盖、回到自适应 136，source 覆盖保留，立即落盘
+        // 双击手柄 → 只清 price 覆盖、回到自适应 72，source 覆盖保留，立即落盘
         await priceResizer.trigger('dblclick')
         await nextTick()
         expect(headWidth(w, 'orders', 'price')).toBe(priceStart)
-        expect(headWidth(w, 'orders', 'source')).toBe(174 + COLUMN_WIDTH_STEP)
-        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+        expect(headWidth(w, 'orders', 'source')).toBe(80 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 80 + COLUMN_WIDTH_STEP })
         // 双击已无覆盖的列是 no-op（不写坏状态）
         await priceResizer.trigger('dblclick')
         await nextTick()
-        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 174 + COLUMN_WIDTH_STEP })
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 80 + COLUMN_WIDTH_STEP })
         w.unmount()
       })
 
@@ -1847,7 +1852,7 @@ describe('DashboardView', () => {
         // 未覆盖的固定核心列「合约」跟随新数据涨到 30 字符 240 + 图标占位 29 + 24 = 293
         expect(headWidth(w, 'orders', 'source')).toBe(360)
         expect(headWidth(w, 'orders', 'orderContract')).toBe(293)
-        expect(headWidth(w, 'orders', 'price')).toBe(136)
+        expect(headWidth(w, 'orders', 'price')).toBe(72)
         expect(stateMap()['dashboard:orders']!.widths).toEqual({ source: 360 })
         w.unmount()
       })
@@ -1940,24 +1945,24 @@ describe('DashboardView', () => {
 
       it('两表列宽互不串台：委托覆盖不影响资金自适应与持久化条目；各自双击重置只清自己的覆盖', async () => {
         const w = await mountWithRows()
-        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        expect(headWidth(w, 'funds', 'balance')).toBe(120)
         await w.get('[data-test="dashboard-orders-resize-price"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
-        expect(headWidth(w, 'orders', 'price')).toBe(136 + COLUMN_WIDTH_STEP)
-        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        expect(headWidth(w, 'orders', 'price')).toBe(72 + COLUMN_WIDTH_STEP)
+        expect(headWidth(w, 'funds', 'balance')).toBe(120)
         expect(stateMap()['dashboard:funds']).toBeUndefined()
-        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 72 + COLUMN_WIDTH_STEP })
 
         await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
-        expect(stateMap()['dashboard:funds']!.widths).toEqual({ balance: 136 + COLUMN_WIDTH_STEP })
+        expect(stateMap()['dashboard:funds']!.widths).toEqual({ balance: 120 + COLUMN_WIDTH_STEP })
         await w.get('[data-test="dashboard-funds-resize-balance"]').trigger('dblclick')
         await nextTick()
-        expect(headWidth(w, 'funds', 'balance')).toBe(136)
+        expect(headWidth(w, 'funds', 'balance')).toBe(120)
         expect(stateMap()['dashboard:funds']!.widths).toEqual({})
         // 资金表的双击重置不碰委托表覆盖
-        expect(headWidth(w, 'orders', 'price')).toBe(136 + COLUMN_WIDTH_STEP)
-        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+        expect(headWidth(w, 'orders', 'price')).toBe(72 + COLUMN_WIDTH_STEP)
+        expect(stateMap()['dashboard:orders']!.widths).toEqual({ price: 72 + COLUMN_WIDTH_STEP })
         w.unmount()
       })
     })
@@ -2337,7 +2342,7 @@ describe('DashboardView', () => {
         expect(w.find('[data-test="dashboard-orders-head-time"]').exists()).toBe(false)
         expect(w.find('[data-test="dashboard-orders-head-contract"]').exists()).toBe(false)
         expect(pxOf(w.get('[data-test="dashboard-orders-head-orderContract"]')))
-          .toBe(expectedAdaptiveWidth('合约', 'code', ['rb2601', 'ag2602']))
+          .toBe(expectedAdaptiveWidth('合约', ['◷  rb2601', '✓  ag2602']))
         expect(pxOf(w.get('[data-test="dashboard-orders-head-price"]'))).toBe(142)
 
         // 资金：旧 account 在 order / visible / widths 丢弃；其余可调列顺序 / 显隐 / 列宽保留
@@ -2347,7 +2352,7 @@ describe('DashboardView', () => {
         ])
         expect(w.find('[data-test="dashboard-funds-head-account"]').exists()).toBe(false)
         expect(headWidth(w, 'funds', 'fundAccount'))
-          .toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a', 'acc_b']))
+          .toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b']))
         expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(200)
 
         // 列设置对话框仍列出全部可调列（旧偏好顺序保留），不含旧 / 新核心 key
@@ -2611,7 +2616,7 @@ describe('DashboardView', () => {
       it('恢复默认 + toast 撤销：恢复默认立即回默认（仅账户可见 / 顺序默认 / 宽度清空），撤销回到恢复前', async () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
         const w = await mountDashboard()
-        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a']))
+        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', ['acc_a']))
 
         await openSettings(w, 'positions')
         await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
@@ -2623,7 +2628,7 @@ describe('DashboardView', () => {
         expect(dialogColumnKeys()).toEqual(previousOrder)
         await closeSettings()
 
-        const defaultLongTotalWidth = expectedAdaptiveWidth('多总', 'integer', ['2'])
+        const defaultLongTotalWidth = expectedAdaptiveWidth('多总', ['2'])
         await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
         const widerLongTotalWidth = defaultLongTotalWidth + COLUMN_WIDTH_STEP
@@ -2638,7 +2643,7 @@ describe('DashboardView', () => {
         expect(dialogColumnLabels()).toEqual([...POSITION_COLUMN_LABELS])
         expect(headKeys(w, 'positions')).toEqual(['account'])
         expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
-        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', 'code', ['acc_a']))
+        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', ['acc_a']))
         expect(stateMap()['dashboard:positions']).toMatchObject({
           version: TABLE_COLUMN_STATE_VERSION,
           order: [...POSITION_COLUMN_KEYS],
@@ -2671,8 +2676,9 @@ describe('DashboardView', () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
         const w = await mountDashboard()
         await flushPromises()
-        const adaptive = expectedAdaptiveWidth('多总', 'integer', ['2'])
-        expect(adaptive).toBe(120)
+        const adaptive = expectedAdaptiveWidth('多总', ['2'])
+        // 表头「多总」26px + 24 内边距 = 50 → 64 下限
+        expect(adaptive).toBe(64)
         await openSettings(w, 'positions')
         await togglePositionColumnsInDialog(['longTotal'])
         await flushPromises()
@@ -2736,13 +2742,15 @@ describe('DashboardView', () => {
         expect(accountCell.attributes('title')).toBe('acc_a')
         expect(row.findAll('td')[4]!.attributes('data-test')).toBe('dashboard-positions-cell-account')
 
-        // 关键列按独立 oracle 断言（integer 96 / real 112 基线 + 24 内边距）
-        expect(headWidth(w, 'positions', 'longTotal')).toBe(expectedAdaptiveWidth('多总', 'integer', ['5']))
-        expect(headWidth(w, 'positions', 'longTotal')).toBe(120)
-        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(expectedAdaptiveWidth('多开仓均价', 'real', ['3488.3']))
-        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(136)
-        expect(headWidth(w, 'positions', 'shortPrice')).toBe(expectedAdaptiveWidth('空持仓均价', 'real', ['3500']))
-        expect(headWidth(w, 'positions', 'shortPrice')).toBe(136)
+        // 关键列按独立 oracle 断言（只按表头 + 行内容，无类型基线）
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(expectedAdaptiveWidth('多总', ['5']))
+        // 表头 26 + 24 = 50 → 64 下限
+        expect(headWidth(w, 'positions', 'longTotal')).toBe(64)
+        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(expectedAdaptiveWidth('多开仓均价', ['3488.3']))
+        // 表头 5 汉字 65 + 24 = 89
+        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(89)
+        expect(headWidth(w, 'positions', 'shortPrice')).toBe(expectedAdaptiveWidth('空持仓均价', ['3500']))
+        expect(headWidth(w, 'positions', 'shortPrice')).toBe(89)
 
         const allHeads = w.get('.dashboard-panel--position thead tr').findAll('th')
         expect(allHeads).toHaveLength(18)
@@ -2786,7 +2794,7 @@ describe('DashboardView', () => {
         await openSettings(w, 'positions')
         await togglePositionColumnsInDialog(['longTotal'])
         await closeSettings()
-        const expected = expectedAdaptiveWidth('多总', 'integer', ['2', '123456789012345'])
+        const expected = expectedAdaptiveWidth('多总', ['2', '123456789012345'])
         expect(expected).toBe(144)
         expect(headWidth(w, 'positions', 'longTotal')).toBe(expected)
         expect(w.get('.dashboard-panel--position').text()).toContain('ag2601')
@@ -2824,7 +2832,7 @@ describe('DashboardView', () => {
         // 加宽只本地写，不上行
         vi.mocked(userPreferencesApi.put).mockClear()
         await closeSettings()
-        const adaptive = expectedAdaptiveWidth('多总', 'integer', ['2'])
+        const adaptive = expectedAdaptiveWidth('多总', ['2'])
         await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
@@ -2880,9 +2888,6 @@ describe('DashboardView', () => {
       const CORE_KEYS = ['instrument', 'diff', 'accountNet', 'strategyNet'] as const
       type CoreKey = (typeof CORE_KEYS)[number]
       const CORE_LABELS = ['合约代码', '持仓差值', '账户净仓', '策略净仓'] as const
-      const CORE_KINDS: Record<CoreKey, string> = {
-        instrument: 'code', diff: 'integer', accountNet: 'integer', strategyNet: 'integer',
-      }
       /** 核心列数据格 data-test 钩子（保持既有稳定选择器） */
       const CORE_CELL_TEST_IDS: Record<CoreKey, string> = {
         instrument: 'position-row-instrument',
@@ -2891,9 +2896,9 @@ describe('DashboardView', () => {
         strategyNet: 'position-row-strategy-net',
       }
 
-      /** 独立 oracle：按表头 + 行文本 + 列类型基线（复用 expectedAdaptiveWidth，不调用引擎新函数） */
+      /** 独立 oracle：按表头 + 行文本 + 显式 minWidth（复用 expectedAdaptiveWidth，不调用引擎新函数） */
       function expectedCoreWidth(key: CoreKey, values: readonly string[]): number {
-        return expectedAdaptiveWidth(CORE_LABELS[CORE_KEYS.indexOf(key)], CORE_KINDS[key], values)
+        return expectedAdaptiveWidth(CORE_LABELS[CORE_KEYS.indexOf(key)], values)
       }
 
       function cssOf(el: RowWrapper): CSSStyleDeclaration {
@@ -2965,46 +2970,48 @@ describe('DashboardView', () => {
 
         // 默认自适应宽度（字面 + 独立 oracle）
         const instrumentWidth = headWidth(w, 'positions', 'instrument')
-        expect(expectedCoreWidth('instrument', ['rb2601'])).toBe(134)
-        expect(instrumentWidth).toBe(134)
-        expect(pxOf(headOf(w, 'instrument'))).toBe(134)
-        expect(pxOf(coreCell(row, 'instrument'))).toBe(134)
-        expect(expectedCoreWidth('diff', ['0'])).toBe(120)
-        expect(headWidth(w, 'positions', 'diff')).toBe(120)
-        expect(pxOf(headOf(w, 'diff'))).toBe(120)
-        expect(pxOf(coreCell(row, 'diff'))).toBe(120)
+        // 表头「合约代码」52 / 值 'rb2601' 48 → max 52 + 24 = 76
+        expect(expectedCoreWidth('instrument', ['rb2601'])).toBe(76)
+        expect(instrumentWidth).toBe(76)
+        expect(pxOf(headOf(w, 'instrument'))).toBe(76)
+        expect(pxOf(coreCell(row, 'instrument'))).toBe(76)
+        // 表头「持仓差值」52 / 值 '0' 8 → max 52 + 24 = 76
+        expect(expectedCoreWidth('diff', ['0'])).toBe(76)
+        expect(headWidth(w, 'positions', 'diff')).toBe(76)
+        expect(pxOf(headOf(w, 'diff'))).toBe(76)
+        expect(pxOf(coreCell(row, 'diff'))).toBe(76)
         // 内联偏移变量：首列 0px、第二列 = 首列当前引擎宽；非冻结核心列不绑偏移变量
         expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
         expect(offsetOf(coreCell(row, 'instrument'))).toBe('0px')
-        expect(offsetOf(headOf(w, 'diff'))).toBe('134px')
-        expect(offsetOf(coreCell(row, 'diff'))).toBe('134px')
+        expect(offsetOf(headOf(w, 'diff'))).toBe('76px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('76px')
         expect(offsetOf(headOf(w, 'accountNet'))).toBe('')
         expect(offsetOf(coreCell(row, 'accountNet'))).toBe('')
         // 表头 title 为列标签
         expect(headOf(w, 'instrument').attributes('title')).toBe('合约代码')
         expect(headOf(w, 'diff').attributes('title')).toBe('持仓差值')
 
-        // 键盘加宽首列 +16：首列宽 150，第二列偏移变量立即等于新宽，第二列自身宽度不变
+        // 键盘加宽首列 +16：首列宽 92，第二列偏移变量立即等于新宽，第二列自身宽度不变
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
         const widened = instrumentWidth + COLUMN_WIDTH_STEP
-        expect(widened).toBe(150)
-        expect(headWidth(w, 'positions', 'instrument')).toBe(150)
-        expect(pxOf(headOf(w, 'instrument'))).toBe(150)
-        expect(pxOf(coreCell(row, 'instrument'))).toBe(150)
+        expect(widened).toBe(92)
+        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
+        expect(pxOf(headOf(w, 'instrument'))).toBe(92)
+        expect(pxOf(coreCell(row, 'instrument'))).toBe(92)
         expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
-        expect(offsetOf(headOf(w, 'diff'))).toBe('150px')
-        expect(offsetOf(coreCell(row, 'diff'))).toBe('150px')
-        expect(headWidth(w, 'positions', 'diff')).toBe(120)
-        expect(pxOf(headOf(w, 'diff'))).toBe(120)
+        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('92px')
+        expect(headWidth(w, 'positions', 'diff')).toBe(76)
+        expect(pxOf(headOf(w, 'diff'))).toBe(76)
         // sticky 类仍在
         expect(headOf(w, 'instrument').classes()).toContain('frozen')
         expect(headOf(w, 'diff').classes()).toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
         expect(coreCell(row, 'diff').classes()).toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
         expect(coreCell(row, 'instrument').classes()).toContain('frozen')
         // aria-valuenow 与渲染宽同源
-        expect(w.get('[data-test="dashboard-positions-resize-instrument"]').attributes('aria-valuenow')).toBe('150')
-        expect(w.get('[data-test="dashboard-positions-resize-diff"]').attributes('aria-valuenow')).toBe('120')
+        expect(w.get('[data-test="dashboard-positions-resize-instrument"]').attributes('aria-valuenow')).toBe('92')
+        expect(w.get('[data-test="dashboard-positions-resize-diff"]').attributes('aria-valuenow')).toBe('76')
         w.unmount()
       })
 
@@ -3247,10 +3254,10 @@ describe('DashboardView', () => {
         const w = await mountDashboard()
         const row = w.get('[data-test="position-row"]')
         const expectations: Record<CoreKey, { values: string[]; width: number }> = {
-          instrument: { values: ['rb2601'], width: 134 },
-          diff: { values: ['0'], width: 120 },
-          accountNet: { values: ['+2'], width: 120 },
-          strategyNet: { values: ['+2'], width: 120 },
+          instrument: { values: ['rb2601'], width: 76 },
+          diff: { values: ['0'], width: 76 },
+          accountNet: { values: ['+2'], width: 76 },
+          strategyNet: { values: ['+2'], width: 76 },
         }
         for (const key of CORE_KEYS) {
           const expected = expectedCoreWidth(key, expectations[key]!.values)
@@ -3291,10 +3298,10 @@ describe('DashboardView', () => {
         await flushPromises()
         const row = w.get('[data-test="position-row"]')
         const expectedWidths: Record<CoreKey, number> = {
-          instrument: 150,
-          diff: 136,
-          accountNet: 136,
-          strategyNet: 136,
+          instrument: 92,
+          diff: 92,
+          accountNet: 92,
+          strategyNet: 92,
         }
         for (const key of CORE_KEYS) {
           const adaptive = headWidth(w, 'positions', key)
@@ -3311,7 +3318,7 @@ describe('DashboardView', () => {
           expect(userPreferencesApi.put).not.toHaveBeenCalled()
         }
         expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({
-          instrument: 150, diff: 136, accountNet: 136, strategyNet: 136,
+          instrument: 92, diff: 92, accountNet: 92, strategyNet: 92,
         })
 
         // ArrowLeft 收窄到覆盖下限 64（再按仍停在下限）
@@ -3324,7 +3331,7 @@ describe('DashboardView', () => {
         expect((stateMap(':7')['dashboard:positions']!.widths as Record<string, number>).diff).toBe(64)
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
         // 第二列自身覆盖 64 不影响其冻结偏移（仍等于首列有效宽 150）
-        expect(offsetOf(headOf(w, 'diff'))).toBe('150px')
+        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
         w.unmount()
       })
 
@@ -3349,11 +3356,11 @@ describe('DashboardView', () => {
       it('覆盖优先且不随新数据变化；双击手柄恢复自适应按新数据重算，偏移变量跟随', async () => {
         mockMatchedPosition()
         const w = await mountDashboard()
-        expect(headWidth(w, 'positions', 'instrument')).toBe(134)
+        expect(headWidth(w, 'positions', 'instrument')).toBe(76)
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
-        expect(headWidth(w, 'positions', 'instrument')).toBe(150)
-        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 150 })
+        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
+        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 92 })
 
         const longInstrument = 'IF2601'.repeat(17)
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
@@ -3370,10 +3377,10 @@ describe('DashboardView', () => {
         await useTdPositionsStore().resetAndReload()
         await flushPromises()
         await nextTick()
-        // 覆盖优先：新数据自适应已到上限 640，但首列保持覆盖 150；第二列偏移跟随首列有效宽
-        expect(headWidth(w, 'positions', 'instrument')).toBe(150)
-        expect(offsetOf(headOf(w, 'diff'))).toBe('150px')
-        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 150 })
+        // 覆盖优先：新数据自适应已到上限 640，但首列保持覆盖 92；第二列偏移跟随首列有效宽
+        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
+        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
+        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 92 })
 
         // 双击手柄清覆盖 → 回到新数据自适应 640，偏移变量同步
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('dblclick')
@@ -3414,11 +3421,11 @@ describe('DashboardView', () => {
         await closeSettings()
 
         // 仅核心列（差值）覆盖：键盘 ArrowRight
-        expect(headWidth(w, 'positions', 'diff')).toBe(120)
+        expect(headWidth(w, 'positions', 'diff')).toBe(76)
         await w.get('[data-test="dashboard-positions-resize-diff"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
-        expect(headWidth(w, 'positions', 'diff')).toBe(136)
-        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ diff: 136 })
+        expect(headWidth(w, 'positions', 'diff')).toBe(92)
+        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ diff: 92 })
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
 
         // 只有核心列覆盖时「重置列宽」可用；点击清空核心覆盖
@@ -3427,7 +3434,7 @@ describe('DashboardView', () => {
         expect(resetButton.attributes('disabled')).toBeUndefined()
         await resetButton.trigger('click')
         await flushPromises()
-        expect(headWidth(w, 'positions', 'diff')).toBe(120)
+        expect(headWidth(w, 'positions', 'diff')).toBe(76)
         expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({})
         // 顺序 / 显隐保留；核心列 key 始终不在 order / visible
         expect(headKeys(w, 'positions')).toEqual(['account', 'longTotal'])
@@ -3512,6 +3519,59 @@ describe('DashboardView', () => {
         expect(coreCell(row, 'diff').attributes('title')).toBe('策略净仓与账户净仓匹配（持仓差值 0）')
         expect(coreCell(row, 'instrument').attributes('title')).toBeUndefined()
         w.unmount()
+      })
+
+      it('截图场景回归（#1275）：持仓 5 个可见列按内容公式定宽、旧下限消失、冻结偏移与 max-width 同源', async () => {
+        // 非 admin：默认可见 5 列 = 合约代码 / 持仓差值 / 账户净仓 / 策略净仓 / 账户
+        useAuthStore().user!.role = 'user'
+        mockMatchedPosition()
+        const w = await mountDashboard()
+        const row = w.get('[data-test="position-row"]')
+        const keys = ['instrument', 'diff', 'accountNet', 'strategyNet', 'account'] as const
+        const expected = [76, 76, 76, 76, 64]
+        expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(5)
+
+        const widths = keys.map(key => headWidth(w, 'positions', key))
+        expect(widths).toEqual(expected)
+        // 4 × 76 + 64 = 368（工单里的「364」是算术笔误；账户名场景 434 = 368 + 66 与 per-column 值一致）
+        expect(widths.reduce((sum, width) => sum + width, 0)).toBe(368)
+        // 不再出现旧的类型基线渲染下限 134 / 120 / 120 / 120 / 134
+        expect(widths).not.toEqual([134, 120, 120, 120, 134])
+
+        for (const [index, key] of keys.entries()) {
+          const width = expected[index]!
+          const th = w.get(`[data-test="dashboard-positions-head-${key}"]`)
+          const td = key === 'account' ? cell(row, 'positions', 'account') : coreCell(row, key)
+          expect(cssOf(th).width).toBe(`${width}px`)
+          expect(cssOf(td).width).toBe(`${width}px`)
+          expect((th.get('.ds-table__cell-text').element as HTMLElement).style.maxWidth)
+            .toBe(`${width - 24}px`)
+          expect((td.get('.ds-table__cell-text').element as HTMLElement).style.maxWidth)
+            .toBe(`${width - 24}px`)
+        }
+        // 固定核心列冻结偏移跟随首列新宽度（不写死旧下限 134px）
+        expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
+        expect(offsetOf(headOf(w, 'diff'))).toBe('76px')
+        expect(offsetOf(coreCell(row, 'instrument'))).toBe('0px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('76px')
+        w.unmount()
+
+        // 账户展示名 simnow模拟-ocm：账户列 106 + 24 = 130，5 列合计 434
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: [{
+            account_id: 'acc_a', account_name: 'simnow模拟-ocm', gateway: 'dztd_ctp', enabled: true,
+          }],
+        })
+        mockMatchedPosition()
+        const w2 = await mountDashboard()
+        const namedRow = w2.get('[data-test="position-row"]')
+        const namedWidths = keys.map(key => headWidth(w2, 'positions', key))
+        expect(namedWidths).toEqual([76, 76, 76, 76, 130])
+        expect(namedWidths.reduce((sum, width) => sum + width, 0)).toBe(434)
+        expect(cell(namedRow, 'positions', 'account').text()).toBe('simnow模拟-ocm')
+        expect(offsetOf(headOf(w2, 'diff'))).toBe('76px')
+        w2.unmount()
       })
     })
   })

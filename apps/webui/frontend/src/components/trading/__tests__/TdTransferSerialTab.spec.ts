@@ -349,15 +349,15 @@ describe('TdTransferSerialTab · 原生表格列宽（#1179，共享列宽引擎
   const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
   const PAGE_ID = 'trading-accounts:transfer-serials'
   const COLUMNS: Array<[string, string, number]> = [
-    ['time', '时间', 108],
-    ['direction', '方向', 170],
-    ['amount', '金额', 132],
-    ['status', '状态', 170],
+    ['time', '时间', 84],
+    ['direction', '方向', 64],
+    ['amount', '金额', 116],
+    ['status', '状态', 64],
     ['bank_account', '银行账号', 148],
-    ['plate_serial', '平台流水号', 130],
-    ['bank_serial', '银行流水号', 130],
-    ['future_serial', '期货流水号', 130],
-    ['error_msg', '错误信息', 170],
+    ['plate_serial', '平台流水号', 85],
+    ['bank_serial', '银行流水号', 85],
+    ['future_serial', '期货流水号', 85],
+    ['error_msg', '错误信息', 98],
   ]
 
   beforeEach(() => {
@@ -388,11 +388,13 @@ describe('TdTransferSerialTab · 原生表格列宽（#1179，共享列宽引擎
     const w = mountTab()
     await flushPromises()
 
-    // 估算回落按 ASCII 8px / 非 ASCII 13px：
-    // time(time 88)：行 '09:30:00'=64 < 88 → 88+20=108
-    // direction/status/error_msg(text 150) → 170；amount(real 112) → 112+20=132
-    // bank_account(code 110)：'6222020200112233'=16×8=128 → 128+20=148
-    // plate/bank/future_serial(code 110)：表头 65 / 值 ≤ 48 → 110+20=130
+    // 估算回落按 ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽) + 20, 64, 640)（均无显式 minWidth）
+    // time：表头 26 / 行 '09:30:00'=64 → 64+20=84
+    // direction / status：表头 26 / 行「入金」「有效」=26 → 26+20=46 → 夹下限 64
+    // amount：行 '1,234,567.89'=12×8=96 → 96+20=116
+    // bank_account：'6222020200112233'=16×8=128 → 128+20=148
+    // plate/bank/future_serial：表头 5×13=65 / 值 ≤ 48 → 65+20=85
+    // error_msg：行「银行返回错误」=6×13=78 → 78+20=98
     expect(headerWidths(w)).toEqual(COLUMNS.map(([, , width]) => `${width}px`))
     const row = w.find('[data-test="td-transfer-serial-row"]')
     expect(row.findAll('td').map(td => (td.element as HTMLElement).style.width))
@@ -469,13 +471,13 @@ describe('TdTransferSerialTab · 原生表格列宽（#1179，共享列宽引擎
     const w = mountTab()
     await flushPromises()
     await w.find('[data-test="td-transfer-serial-resize-time"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[0]).toBe('124px')
-    expect(pageWidths()).toEqual({ time: 124 })
+    expect(headerWidths(w)[0]).toBe('100px')
+    expect(pageWidths()).toEqual({ time: 100 })
 
     await w.find('[data-test="td-transfer-serial-resize-time"]').trigger('dblclick')
-    expect(headerWidths(w)[0]).toBe('108px')
+    expect(headerWidths(w)[0]).toBe('84px')
     expect(pageWidths()).toEqual({})
-    expect(w.find('[data-test="td-transfer-serial-resize-time"]').attributes('aria-valuenow')).toBe('108')
+    expect(w.find('[data-test="td-transfer-serial-resize-time"]').attributes('aria-valuenow')).toBe('84')
     w.unmount()
   })
 })

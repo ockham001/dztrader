@@ -1093,7 +1093,7 @@ describe('OrdersTab（#1176 共享列宽引擎）', () => {
   }
 
   it('内容自适应默认宽：表头与数据行按已加载行最宽值测宽（40 字符 → 344px），超 640 夹到 640px', async () => {
-    // 40 个 ASCII 字符：40 * 8 + 24 = 344，超过 strategy 列的 kind=code 基线（110）
+    // 40 个 ASCII 字符：40 * 8 + 24 = 344（表头 26 不占优）
     const forty = 's'.repeat(40)
     const wrapper = await mountRows([row({ order_id: 1, strategy_id: forty })])
     expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('344px')
@@ -1134,21 +1134,21 @@ describe('OrdersTab（#1176 共享列宽引擎）', () => {
 
   it('双击列边界重置：清除覆盖、宽度回自适应、持久化 widths 清空', async () => {
     const wrapper = await mountLoaded()
-    // 默认两行 strategy = 'stg_demo'（8 ASCII = 64）；max(表头 26, 64, code 基线 110) + 24 = 134
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
-    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('134px')
+    // 默认两行 strategy = 'stg_demo'（8 ASCII = 64）；max(表头 26, 64) + 24 = 88
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('88px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('88px')
 
     const handle = wrapper.find('[data-test="td-orders-resize-strategy"]')
     await handle.trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
-    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('150px')
-    expect(storedOrdersState().widths).toEqual({ strategy: 150 })
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('104px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('104px')
+    expect(storedOrdersState().widths).toEqual({ strategy: 104 })
 
     await wrapper.find('[data-test="td-orders-resize-strategy"]').trigger('dblclick')
     await nextTick()
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
-    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('134px')
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('88px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('88px')
     expect(storedOrdersState().widths).toEqual({})
     wrapper.unmount()
   })
@@ -1159,14 +1159,14 @@ describe('OrdersTab（#1176 共享列宽引擎）', () => {
     ]))
     const wrapper = mount(OrdersTab, { props: props() })
     await flushPromises()
-    // 两列都走 kind=code 基线 110 + 24 = 134
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('134px')
-    expect(headerWidthOf(wrapper, '.td-order__col--instrument')).toBe('134px')
+    // strategy：max(表头 26, 'stg_demo' 64) + 24 = 88；instrument：max(表头 26, 'rb2601' 48) + 24 = 72
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('88px')
+    expect(headerWidthOf(wrapper, '.td-order__col--instrument')).toBe('72px')
 
-    // 键盘覆盖 strategy：134 + 16 = 150
+    // 键盘覆盖 strategy：88 + 16 = 104
     await wrapper.find('[data-test="td-orders-resize-strategy"]').trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('104px')
 
     // 切换交易日触发重拉，新数据更长：strategy 80 字符（自适应应夹 640）、instrument 40 字符（344）
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
@@ -1177,9 +1177,9 @@ describe('OrdersTab（#1176 共享列宽引擎）', () => {
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
 
     // 已覆盖列不被新内容自适应拉宽
-    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('150px')
-    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('150px')
-    expect(storedOrdersState().widths).toEqual({ strategy: 150 })
+    expect(headerWidthOf(wrapper, '.td-order__col--strategy')).toBe('104px')
+    expect(rowCell(wrapper, '.td-order__col--strategy').style.width).toBe('104px')
+    expect(storedOrdersState().widths).toEqual({ strategy: 104 })
     // 未覆盖列随新内容重新测宽：40 * 8 + 24 = 344
     expect(headerWidthOf(wrapper, '.td-order__col--instrument')).toBe('344px')
     expect(rowCell(wrapper, '.td-order__col--instrument').style.width).toBe('344px')

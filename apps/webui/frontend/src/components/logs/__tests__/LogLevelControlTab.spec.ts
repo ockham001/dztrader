@@ -208,12 +208,13 @@ describe('策略进程：日志由策略自行管理，不提供级别 / Flush �
 describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎）', () => {
   const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
   const PAGE_ID = 'logs:level-control'
-  // 估算回落（jsdom）：ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽, kind 基线) + 20, 64, 640)
-  // name(code 110)：表头「进程名」=3×13=39；行 dztraderd=9×8=72 / dzweb=5×8=40 → 110+20=130
-  // type(text 150)：表头「类型」=2×13=26；行「内部」=2×13=26 → 150+20=170
-  // level(text 150)：表头「当前级别」=4×13=52；行 info=4×8=32 → 150+20=170
+  // 估算回落（jsdom）：ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽, 显式 minWidth) + 20, 64, 640)
+  // （列类型不参与宽度）
+  // name（无 minWidth）：表头「进程名」=3×13=39；行 dztraderd=9×8=72 / dzweb=5×8=40 → max(39, 72)+20=92
+  // type（minWidth 80）：表头「类型」=2×13=26；行「内部」=2×13=26 → 80+20=100
+  // level（minWidth 88）：表头「当前级别」=4×13=52；行 info=4×8=32 → 88+20=108
   // actions 固定宽 320（不参与自适应 / 拖拽 / 覆盖；真实浏览器最长状态 warning（含圆点）+「设置中...」内容 280.43px）
-  const EXPECTED_WIDTHS = ['130px', '170px', '170px', '320px']
+  const EXPECTED_WIDTHS = ['92px', '100px', '108px', '320px']
 
   beforeEach(() => {
     localStorage.clear()
@@ -239,7 +240,7 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
       .map(td => (td.element as HTMLElement).style.width)
   }
 
-  it('默认自适应宽度 + 手柄语义与同源宽度（手算 130/170/170/320）', async () => {
+  it('默认自适应宽度 + 手柄语义与同源宽度（手算 92/100/108/320）', async () => {
     const w = mountPanel()
     await flushPromises()
 
@@ -249,9 +250,9 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
     expect(rowCellWidths(w, 1)).toEqual(EXPECTED_WIDTHS)
 
     const handles: Array<[string, string, number]> = [
-      ['name', '进程名', 130],
-      ['type', '类型', 170],
-      ['level', '当前级别', 170],
+      ['name', '进程名', 92],
+      ['type', '类型', 100],
+      ['level', '当前级别', 108],
     ]
     for (const [key, label, width] of handles) {
       const handle = w.find(`[data-test="log-level-resize-${key}"]`)
@@ -266,7 +267,7 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
     expect(w.find('[data-test="log-level-resize-actions"]').exists()).toBe(false)
     // 表头文本走 TableTextCell（内层 max-width = 列宽 - 20）
     expect((w.findAll('thead th')[0]!.find('.ds-table__cell-text').element as HTMLElement).style.maxWidth)
-      .toBe('110px')
+      .toBe('72px')
     w.unmount()
   })
 
@@ -300,20 +301,20 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
     expect(pageWidths()).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[0]).toBe('146px')
+    expect(headerWidths(w)[0]).toBe('108px')
     expect((w.findAll('tbody tr')[0]!.findAll('td')[0]!.element as HTMLElement).style.width)
-      .toBe('146px')
-    expect(handle().attributes('aria-valuenow')).toBe('146')
-    expect(pageWidths()).toEqual({ name: 146 })
+      .toBe('108px')
+    expect(handle().attributes('aria-valuenow')).toBe('108')
+    expect(pageWidths()).toEqual({ name: 108 })
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
     expect(stored[PAGE_ID]).toMatchObject({
       version: 1,
       order: ['name', 'type', 'level', 'actions'],
-      widths: { name: 146 },
+      widths: { name: 108 },
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(w)[0]).toBe('130px')
+    expect(headerWidths(w)[0]).toBe('92px')
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w)[0]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
@@ -333,13 +334,13 @@ describe('LogLevelControlTab · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountPanel()
     await flushPromises()
     await w.find('[data-test="log-level-resize-type"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[1]).toBe('186px')
-    expect(pageWidths()).toEqual({ type: 186 })
+    expect(headerWidths(w)[1]).toBe('116px')
+    expect(pageWidths()).toEqual({ type: 116 })
 
     await w.find('[data-test="log-level-resize-type"]').trigger('dblclick')
-    expect(headerWidths(w)[1]).toBe('170px')
+    expect(headerWidths(w)[1]).toBe('100px')
     expect(pageWidths()).toEqual({})
-    expect(w.find('[data-test="log-level-resize-type"]').attributes('aria-valuenow')).toBe('170')
+    expect(w.find('[data-test="log-level-resize-type"]').attributes('aria-valuenow')).toBe('100')
     w.unmount()
   })
 })

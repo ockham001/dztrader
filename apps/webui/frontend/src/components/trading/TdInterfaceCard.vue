@@ -593,8 +593,8 @@ function loginTimeText(row: TdAccountRow): string {
 const ACCOUNT_COLUMN: NativeTableColumn = {
   key: 'account', label: '账户名称', kind: 'text', minWidth: 200,
 }
-// 启用列渲染「已启用 / 已禁用」`.ds-tag` 标签（3 个汉字 + 22px 标签装饰 ≈ 58px）：显式最小宽
-// 保证去掉类型基线（#1273）后标签不被裁剪；64 ≤ text 基线 150，本票宽度不变。
+// 启用列渲染「已启用 / 已禁用」`.ds-tag` 标签（3 个汉字 + 22px 标签装饰 ≈ 58px）：显式 minWidth
+// 是唯一列最小宽来源（列类型不参与宽度），保证标签不被裁剪。
 const ENABLED_COLUMN: NativeTableColumn = { key: 'enabled', label: '启用', kind: 'text', minWidth: 64 }
 const STATUS_COLUMN: NativeTableColumn = {
   key: 'status', label: '状态', kind: 'text', minWidth: 160,

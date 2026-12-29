@@ -67,13 +67,14 @@ afterEach(() => {
 describe('LogAnalysisTab · 原生表格列宽（#1180，共享列宽引擎）', () => {
   const STORAGE_KEY = 'dztrader:table-column-state:v1:1'
   const PAGE_ID = 'logs:error-aggregate'
-  // 估算回落（jsdom）：ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽, kind 基线) + 20, 64, 640)
-  // msg_pattern(code 110)：表头「错误模板」=4×13=52；行 'timeout'=7×8=56 → 110+20=130
-  // count(integer 96)：表头「次数」=2×13=26；行 '3'=8 → 96+20=116
-  // first_ts / last_ts(date 104)：表头「首次时间/末次时间」=4×13=52；
-  //   substring(0, 19) 为 19 个 ASCII 字符 = 152 → 152+20=172（kind 基线 104 不占优）
+  // 估算回落（jsdom）：ASCII 8px / 非 ASCII 13px；列宽 = clamp(max(表头, 行最宽, 显式 minWidth) + 20, 64, 640)
+  // （列类型不参与宽度；msg_pattern / count / first_ts / last_ts 均未声明 minWidth）
+  // msg_pattern：表头「错误模板」=4×13=52；行 'timeout'=7×8=56 → max(52, 56)+20=76
+  // count：表头「次数」=2×13=26；行 '3'=8 → max(26, 8)+20=46 → 夹下限 64
+  // first_ts / last_ts：表头「首次时间/末次时间」=4×13=52；
+  //   substring(0, 19) 为 19 个 ASCII 字符 = 152 → 152+20=172
   // actions 固定宽 120（不参与自适应 / 拖拽 / 覆盖）
-  const EXPECTED_WIDTHS = ['130px', '116px', '172px', '172px', '120px']
+  const EXPECTED_WIDTHS = ['76px', '64px', '172px', '172px', '120px']
 
   function pageWidths(): Record<string, number> {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -92,7 +93,7 @@ describe('LogAnalysisTab · 原生表格列宽（#1180，共享列宽引擎）',
       .findAll('td').map(td => (td.element as HTMLElement).style.width)
   }
 
-  it('默认自适应宽度 + 手柄语义与同源宽度（手算 130/116/172/172/120）', async () => {
+  it('默认自适应宽度 + 手柄语义与同源宽度（手算 76/64/172/172/120）', async () => {
     const w = mountAnalysis()
     await flushPromises()
 
@@ -101,8 +102,8 @@ describe('LogAnalysisTab · 原生表格列宽（#1180，共享列宽引擎）',
     expect(rowCellWidths(w, 0)).toEqual(EXPECTED_WIDTHS)
 
     const handles: Array<[string, string, number]> = [
-      ['msg_pattern', '错误模板', 130],
-      ['count', '次数', 116],
+      ['msg_pattern', '错误模板', 76],
+      ['count', '次数', 64],
       ['first_ts', '首次时间', 172],
       ['last_ts', '末次时间', 172],
     ]
@@ -155,20 +156,20 @@ describe('LogAnalysisTab · 原生表格列宽（#1180，共享列宽引擎）',
     expect(pageWidths()).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w)[1]).toBe('132px')
+    expect(headerWidths(w)[1]).toBe('80px')
     expect((w.findAll('tbody tr')[0]!.findAll('td')[1]!.element as HTMLElement).style.width)
-      .toBe('132px')
-    expect(handle().attributes('aria-valuenow')).toBe('132')
-    expect(pageWidths()).toEqual({ count: 132 })
+      .toBe('80px')
+    expect(handle().attributes('aria-valuenow')).toBe('80')
+    expect(pageWidths()).toEqual({ count: 80 })
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
     expect(stored[PAGE_ID]).toMatchObject({
       version: 1,
       order: ['msg_pattern', 'count', 'first_ts', 'last_ts', 'actions'],
-      widths: { count: 132 },
+      widths: { count: 80 },
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(w)[1]).toBe('116px')
+    expect(headerWidths(w)[1]).toBe('64px')
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w)[1]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })

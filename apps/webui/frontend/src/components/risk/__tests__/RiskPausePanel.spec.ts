@@ -212,13 +212,13 @@ describe('RiskPausePanel · 列宽接入共享列宽引擎（#1179）', () => {
     seedAccount()
   })
 
-  it('默认自适应宽度：账户 180（minWidth 160 + 20）/ 会话状态 170（text 150 + 20）/ 暂停交易 240（minWidth 220 + 20）/ 强制登出 120（固定）', () => {
+  it('默认自适应宽度：账户 180（minWidth 160 + 20）/ 会话状态 72（表头 52 / 值 26 → 52 + 20）/ 暂停交易 240（minWidth 220 + 20）/ 强制登出 120（固定）', () => {
     const wrapper = mountPanel()
-    expect(headWidths(wrapper)).toEqual(['180px', '170px', '240px', '120px'])
-    expect(rowWidths(wrapper)).toEqual(['180px', '170px', '240px', '120px'])
+    expect(headWidths(wrapper)).toEqual(['180px', '72px', '240px', '120px'])
+    expect(rowWidths(wrapper)).toEqual(['180px', '72px', '240px', '120px'])
     // 三列可调（aria-valuenow 与列宽同源）、强制登出固定列无手柄
     expect(wrapper.find('[data-test="risk-pause-resize-account"]').attributes('aria-valuenow')).toBe('180')
-    expect(wrapper.find('[data-test="risk-pause-resize-state"]').attributes('aria-valuenow')).toBe('170')
+    expect(wrapper.find('[data-test="risk-pause-resize-state"]').attributes('aria-valuenow')).toBe('72')
     expect(wrapper.find('[data-test="risk-pause-resize-pause"]').attributes('aria-valuenow')).toBe('240')
     expect(wrapper.findAll('thead th [role="separator"]')).toHaveLength(3)
     const ths = wrapper.findAll('thead th')
@@ -246,7 +246,7 @@ describe('RiskPausePanel · 列宽接入共享列宽引擎（#1179）', () => {
   it('超 640 封顶 + title：长账户名列 640px、该格 title 全文、内层 max-width 620px；短状态格无 title', () => {
     seedLongAccountName(LONG_NAME)
     const wrapper = mountPanel()
-    expect(headWidths(wrapper)).toEqual(['640px', '170px', '240px', '120px'])
+    expect(headWidths(wrapper)).toEqual(['640px', '72px', '240px', '120px'])
     const row = wrapper.find('[data-test="risk-pause-row-acc_a"]')
     const accountTd = row.findAll('td')[0]
     expect(accountTd.attributes('title')).toBe(LONG_NAME)
@@ -263,15 +263,15 @@ describe('RiskPausePanel · 列宽接入共享列宽引擎（#1179）', () => {
     const handle = wrapper.find('[data-test="risk-pause-resize-state"]')
 
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(handle.attributes('aria-valuenow')).toBe('186')
-    expect(headWidths(wrapper)[1]).toBe('186px')
-    expect(rowWidths(wrapper)[1]).toBe('186px')
-    expect(storedWidths()).toEqual({ state: 186 })
+    expect(handle.attributes('aria-valuenow')).toBe('88')
+    expect(headWidths(wrapper)[1]).toBe('88px')
+    expect(rowWidths(wrapper)[1]).toBe('88px')
+    expect(storedWidths()).toEqual({ state: 88 })
 
     await handle.trigger('keydown', { key: 'ArrowLeft' })
-    expect(handle.attributes('aria-valuenow')).toBe('170')
-    expect((wrapper.find('[data-test="risk-pause-state-acc_a"]').element as HTMLElement).style.width).toBe('170px')
-    expect(storedWidths()).toEqual({ state: 170 })
+    expect(handle.attributes('aria-valuenow')).toBe('72')
+    expect((wrapper.find('[data-test="risk-pause-state-acc_a"]').element as HTMLElement).style.width).toBe('72px')
+    expect(storedWidths()).toEqual({ state: 72 })
 
     // 连续触发夹 64–1200
     for (let i = 0; i < 10; i += 1) await handle.trigger('keydown', { key: 'ArrowLeft' })
@@ -289,17 +289,17 @@ describe('RiskPausePanel · 列宽接入共享列宽引擎（#1179）', () => {
     expect(w2.find('[data-test="risk-pause-resize-state"]').attributes('aria-valuenow')).toBe('1200')
   })
 
-  it('双击手柄重置：宽度回自适应 170px、页条 widths 清空该 key', async () => {
+  it('双击手柄重置：宽度回自适应 72px、页条 widths 清空该 key', async () => {
     const wrapper = mountPanel()
     const handle = wrapper.find('[data-test="risk-pause-resize-state"]')
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(headWidths(wrapper)[1]).toBe('186px')
-    expect(storedWidths()).toEqual({ state: 186 })
+    expect(headWidths(wrapper)[1]).toBe('88px')
+    expect(storedWidths()).toEqual({ state: 88 })
 
     await handle.trigger('dblclick')
-    expect(headWidths(wrapper)[1]).toBe('170px')
-    expect(rowWidths(wrapper)[1]).toBe('170px')
-    expect(handle.attributes('aria-valuenow')).toBe('170')
+    expect(headWidths(wrapper)[1]).toBe('72px')
+    expect(rowWidths(wrapper)[1]).toBe('72px')
+    expect(handle.attributes('aria-valuenow')).toBe('72')
     expect(storedWidths()).toEqual({})
   })
 })
