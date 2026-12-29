@@ -1091,6 +1091,42 @@ class SessionMapTest(SessionLogTestBase):
             ],
         )
 
+    def test_cli_map_passes_since_and_children_filters(self) -> None:
+        now = 2_000_000_000.0
+        cutoff = now - 600
+        self._make_session("main", mtime=cutoff - 100)
+        self._make_session(
+            "l1", mtime=cutoff, parent="main", label="L1", has_descriptor=True
+        )
+        self._make_session(
+            "l2", mtime=cutoff + 1, parent="l1", label="L2", has_descriptor=True
+        )
+        self._make_session(
+            "l1-old", mtime=cutoff - 1, parent="main", label="L1-old",
+            has_descriptor=True,
+        )
+        printed: list[str] = []
+        with mock.patch.object(
+            retro_extract.sys,
+            "argv",
+            ["retro_extract.py", "--map", "--since", "10", "--children", "main"],
+        ), mock.patch.object(
+            retro_extract, "sessions_root", return_value=self.root
+        ), mock.patch.object(
+            retro_extract.time, "time", return_value=now
+        ), mock.patch(
+            "builtins.print", side_effect=lambda line: printed.append(line)
+        ):
+            rc = retro_extract.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            printed,
+            [
+                "l2\tparent=l1\tlabel=L2",
+                "l1\tparent=main\tlabel=L1",
+            ],
+        )
+
 
 class SessionMapCliTest(unittest.TestCase):
     """`--map` / `--since` / `--children` 的 CLI 参数错误一律 argparse exit 2（#1284）。"""

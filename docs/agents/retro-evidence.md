@@ -89,7 +89,7 @@ done
 python3 scripts/retro_extract.py --map --since 30
 ```
 
-- **先过滤再扫描**：本 cwd 有 2k+（2026-12-30 实测 2,262）个会话目录，旧版内联 shell 循环（全量 `zstd -dc` + `jq`）实测 **73s**、输出 >100 KB。`--since <minutes>` 只对 `session.v4.jsonl.zstd` 的 mtime `>= now - minutes*60`（含边界）的会话启动 zstd，元数据流式读到首个 `session` 事件与 `subagent/descriptor` 即停（通常前 2 个事件）；窗口外文件不启动 zstd、不读取。
+- **先过滤再扫描**：本 cwd 有 2k+（2026-12-30 Linux x86_64 单次全量统计 2,262）个会话目录，旧版内联 shell 循环（全量 `zstd -dc` + `jq`，逐个会话一次）同机单次全量实测 **73s**、输出 >100 KB（取证见 2026-12-30 wave1 retro 报告 §2 C-1，属本机材料）；新入口 `--map --since 30` 同机实测 0.12s（只扫到 4 个近期会话）。`--since <minutes>` 只对 `session.v4.jsonl.zstd` 的 mtime `>= now - minutes*60`（含边界）的会话启动 zstd，元数据流式读到首个 `session` 事件与 `subagent/descriptor` 即停（通常前 2 个事件）；窗口外文件不启动 zstd、不读取。
 - `--map` **不带过滤 = 全部会话**（输出字段与旧 §3 内联 shell 循环口径一致，但全量扫描可能较慢）；排序按会话文件 mtime 降序、mtime 相同按 session-id 升序。
 - 输出口径：`parent` 取首个 `session` 事件顶层 `parentSession`（不是 `.data.parentSession`——取错会全部得到 `-`）；`label` 取 `subagent/descriptor` 的 `data.label`；缺失/空/非字符串为 `-`。`origin=side` 侧会话有 `parent` 但无 descriptor → `label=-`。
 - `session-` 前缀目录：多数是主会话（`origin=null`、无 `parentSession`，输出 `parent=- label=-`，仍按上面的 title / human 配方定位）；**前缀不是判据**——实测有 `origin=side` 的 `session-` 前缀侧会话（如 `session-3781b608-c5e9-42ab-8515-c61fc97e001a`），带 `parentSession` 但无 `subagent/descriptor`（输出 `parent=session-7a601934-7fb2-40bc-926b-764465231b60 label=-`），它不是子代理。

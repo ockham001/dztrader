@@ -56,7 +56,7 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
   `session` 事件顶层 `parentSession`（缺失/空为 `-`），`label` 取
   `subagent/descriptor` 的 `data.label`（缺失/空/非字符串为 `-`）；字段里的
   `\t` / `\r` / `\n` 归一为空格。按会话文件 mtime 降序排序，mtime 相同按会话目录名
-  升序。--map 不带过滤 = 列出全部会话（等价旧 §3 sessions_map 口径；可能较慢）；
+  升序。--map 不带过滤 = 列出全部会话（等价旧 §3 内联 shell 循环口径；可能较慢）；
   --since <分钟> 只用 stat/mtime 过滤，`mtime >= now - N*60`（含边界）才解压读取；
   --children <session-id> 只输出该会话的递归后代（不含自己，沿 `parentSession`
   展开；只纳入 descriptor label 非 `-` 的会话，无 descriptor 的 side 会话不计入、
@@ -319,7 +319,8 @@ def _normalize_tsv_field(value: object) -> str:
 
 
 def _read_session_metadata(path: Path) -> tuple[str, str] | None:
-    """流式读单个会话的 `(parent, label)`；损坏/无 session 头返回 None（跳过该行）。
+    """流式读单个会话的 `(parent, label)`；无 session 头、或在读完所需元数据前 zstd
+    报错时返回 None（跳过该行）；所需元数据已读到后提前停止，不检查后续截断。
 
     只读到首个 `session` 事件与 `subagent/descriptor` 为止（通常前 2 行）：主会话
     （无 `parentSession`）首行即停；子代理通常第二行就是 descriptor。窗口外文件在
@@ -372,7 +373,7 @@ def _read_session_metadata(path: Path) -> tuple[str, str] | None:
         returncode = proc.wait()
         proc.stdout.close()
     if not stopped_early and returncode != 0:
-        return None  # zstd 报错（损坏/截断）：跳过该行，不使整次 map 失败
+        return None  # 读完所需元数据前 zstd 报错（损坏/截断）：跳过该行，不使整次 map 失败
     if not seen_session:
         return None
     return parent, label
@@ -430,7 +431,8 @@ def session_map(
       只纳入 label 非 `-` 的会话，无 descriptor 的 `origin=side` 会话不计入、也不桥接。
       SID 接受 session-id 或会话目录/文件路径。与 `since_minutes` 同给时只在时间窗
       候选内递归（窗口外的中间节点会断开链）。
-    - 两者都不传：列出全部会话（全量扫描可能较慢）。单个文件损坏/不可解析只跳过该行。
+    - 两者都不传：列出全部会话（全量扫描可能较慢）。单个文件无 session 头，或在读完
+      所需元数据前 zstd 报错（损坏/截断），只跳过该行；已读到所需元数据后提前停止。
     """
     if shutil.which("zstd") is None:
         die("zstd CLI not found; install zstd to extract DSH session logs")
