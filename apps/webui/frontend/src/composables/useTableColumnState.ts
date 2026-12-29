@@ -82,7 +82,8 @@ export const TABLE_COLUMN_STATE_STORAGE_KEY = 'dztrader:table-column-state:v1'
 export const TABLE_COLUMN_STATE_VERSION = 1
 
 /**
- * 列的最小面：顺序 / 显隐 / 宽度都只依赖这三项 + 窄屏默认可见性。
+ * 列的最小面：顺序 / 显隐依赖 `key`（及窄屏默认可见性），宽度依赖 `key` / `label` /
+ * 显式 `minWidth`；`kind` 仅类型元数据、不参与宽度计算。
  *
  * 泛型参数让调用方保留自己的列对象（`TdListColumn` 的 `className` 等渲染字段），
  * 本模块不复制列定义。

@@ -43,7 +43,7 @@ import type {
 } from './useTableColumnState'
 import { createUserScopedTableColumnStateAdapter } from './tableColumnStateSync'
 
-/** 原生表格列元数据：`key` / `label` / `kind` 必有（满足规范化与测宽），其余可选 */
+/** 原生表格列元数据：`key` / `label` / `kind` 必有（`kind` 仅类型元数据、不参与测宽），其余可选 */
 export interface NativeTableColumn extends TableColumnLike {
   key: string
   label: string
