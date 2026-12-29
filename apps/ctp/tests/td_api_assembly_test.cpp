@@ -696,14 +696,26 @@ TEST_F(TdApiAssemblyTest, NonReadyOrderRejectSuppressesNotifyUntilReadyThroughTd
     ASSERT_NE(spi(), nullptr);
     spi()->OnFrontConnected();
     // 逐条交付认证 / 登录响应，停在 Confirming（结算确认响应尚未交付）。
-    for (int step = 0; step < 8 && latest_td_state() != "Confirming"; ++step) {
-        ASSERT_TRUE(wait_until([this] { return backend().pending_callback_count() > 0; }))
-            << "login chain response callback must be pending, state=" << latest_td_state();
-        const std::string before = latest_td_state();
-        ASSERT_TRUE(deliver_next_callback()) << "login chain response callback must be deliverable";
-        ASSERT_TRUE(wait_until([this, before] { return latest_td_state() != before; }))
-            << "callback must advance the state past " << before;
-    }
+    // 每条响应只在状态帧已到达「等待该响应」的状态后交付，再显式等待下一目标状态：
+    // 状态帧由 TdApi 工作线程在事件批处理后统一发布，旧写法只等「状态有变化 / 尚未
+    // Confirming」会被中间态帧满足，进而在帧仍滞后时把下一条回调（尤其结算确认响应）
+    // 提前交给 TdSpi，使注入拒单时状态已越到 LoadingInstruments（#1286 / 同族 #1236）。
+    // 夹具配置 auth_code 非空（见 SetUp），登录链必经 Authenticating -> LoggingIn。
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Authenticating"; }))
+        << "login chain must wait for authenticate response in Authenticating, state="
+        << latest_td_state();
+    ASSERT_TRUE(wait_until([this] { return backend().pending_callback_count() > 0; }))
+        << "authenticate response callback must be pending, state=" << latest_td_state();
+    ASSERT_TRUE(deliver_next_callback()) << "authenticate response callback must be deliverable";
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "LoggingIn"; }))
+        << "login chain must wait for login response in LoggingIn, state=" << latest_td_state();
+    ASSERT_TRUE(wait_until([this] { return backend().pending_callback_count() > 0; }))
+        << "login response callback must be pending, state=" << latest_td_state();
+    ASSERT_TRUE(deliver_next_callback()) << "login response callback must be deliverable";
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Confirming"; }))
+        << "login chain must stop at Confirming before delivering settlement confirm response, "
+           "state="
+        << latest_td_state();
     ASSERT_EQ(latest_td_state(), "Confirming")
         << "login chain must stop at Confirming before delivering settlement confirm response";
 
