@@ -203,7 +203,9 @@ function tradeKey(row: TdTradeRow): string {
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-trade__col td-trade__col--date', kind: 'date' },
   { key: 'time', label: '时间', className: 'td-trade__col td-trade__col--time', kind: 'time' },
-  { key: 'account', label: '账户名称', className: 'td-trade__col td-trade__col--account', kind: 'code' },
+  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式最小宽
+  // （64 ≤ code 基线 110，本票宽度不变）。
+  { key: 'account', label: '账户名称', className: 'td-trade__col td-trade__col--account', kind: 'code', minWidth: 64 },
   { key: 'accountId', label: '账户 ID', className: 'td-trade__col td-trade__col--account-id', kind: 'code' },
   { key: 'instrument', label: '合约', className: 'td-trade__col td-trade__col--instrument', kind: 'code' },
   { key: 'exchange', label: '交易所', className: 'td-trade__col td-trade__col--exchange', kind: 'code' },

@@ -136,13 +136,14 @@ describe('导出的常量与页面标识（#1178）', () => {
 })
 
 describe('dataBrowserColumnWidthMetadata 列元数据（#1178）', () => {
-  it('key/label 取列名、kind 取列类型、主键徽标额外 +28', () => {
+  it('key/label 取列名、kind 取列类型、过滤行控件最小宽 96、主键徽标额外 +28', () => {
     expect(dataBrowserColumnWidthMetadata({
       name: 'instrument_id', type: 'text', primary_key: true,
     })).toEqual({
       key: 'instrument_id',
       label: 'instrument_id',
       kind: 'text',
+      minWidth: 96,
       extraHeaderWidth: 28,
     })
     expect(dataBrowserColumnWidthMetadata({
@@ -151,6 +152,7 @@ describe('dataBrowserColumnWidthMetadata 列元数据（#1178）', () => {
       key: 'contract_size',
       label: 'contract_size',
       kind: 'real',
+      minWidth: 96,
       extraHeaderWidth: 0,
     })
     expect(dataBrowserColumnWidthMetadata({

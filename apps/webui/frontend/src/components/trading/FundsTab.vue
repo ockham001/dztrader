@@ -306,7 +306,9 @@ function fundDate(row: TdTradingAccountRow): string {
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-fund__col td-fund__col--date', kind: 'date' },
-  { key: 'account', label: '账户名称', className: 'td-fund__col td-fund__col--account', kind: 'code' },
+  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式最小宽
+  // （64 ≤ code 基线 110，本票宽度不变）。
+  { key: 'account', label: '账户名称', className: 'td-fund__col td-fund__col--account', kind: 'code', minWidth: 64 },
   { key: 'accountId', label: '账户 ID', className: 'td-fund__col td-fund__col--account-id', kind: 'code' },
   { key: 'balance', label: '权益', className: 'td-fund__col td-fund__col--money', kind: 'real' },
   { key: 'available', label: '可用', className: 'td-fund__col td-fund__col--money', kind: 'real' },
