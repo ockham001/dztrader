@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <memory>
 
+#include "common/gateway_identity.h"
 #include "md/md_api.h"
 
 using namespace dztrader;
@@ -47,29 +48,33 @@ int main(int argc, char* argv[]) {
             recover = true;
         }
     }
-    // 网关名 = 可执行文件名 (不含扩展名), 用于 logger 名 / 配置文件名 / SHM 通道命名。
-    // 重命名 exe (如 dzmd_ctp_2) 即自动作为新网关, 无需命令行参数。
+    // 网关实例身份 = 可执行文件名 (不含扩展名) 派生, 用于 logger 名 / 配置文件名 / SHM
+    // 通道命名。重命名 exe (如 dzmd_ctp_02) 即自动作为新网关, 无需命令行参数;
+    // 名字不符合《帧契约：general》§5 命名约束时启动失败。
     const auto& exe_stem = dztrader::this_process::exe_stem();
-    const std::string name = exe_stem;
+    GatewayNameError id_error;
+    const auto identity_opt = GatewayIdentity::derive(exe_stem, paths::home(), id_error);
+    if (!identity_opt) {
+        SPDLOG_ERROR("gateway instance name invalid | name=\"{}\" error=\"{}\"", exe_stem,
+                     id_error.message);
+        return 1;
+    }
+    const GatewayIdentity& identity = *identity_opt;
 
     // flow 目录: $DZTRADER_HOME/flow/<name>/, 隔离每个网关的 CTP 流文件
-    std::filesystem::path flow_dir = paths::home() / "flow" / name;
     std::error_code mk_ec;
-    std::filesystem::create_directories(flow_dir, mk_ec);
+    std::filesystem::create_directories(identity.flow_dir(), mk_ec);
     if (mk_ec) {
-        SPDLOG_ERROR("create flow dir failed | path={} error=\"{}\"", flow_dir.string(),
+        SPDLOG_ERROR("create flow dir failed | path={} error=\"{}\"", identity.flow_dir().string(),
                      dztrader::to_utf8_from_system(mk_ec.message()));
         return 1;
     }
 
-    // 配置文件路径: $DZTRADER_HOME/configs/<name>.json
-    auto cfg_path = paths::configs() / (name + ".json");
-
     // 1. 加载 log section 为 JSON (不依赖 struct LogConfig, 启动期只需 level/flush_on 字符串)
-    //    log_config_ 在 MdApi 构造体内从 cfg_path 的 "log" section 自行加载 (失败用默认值自愈)
+    //    log_config_ 在 MdApi 构造体内从配置文件的 "log" section 自行加载 (失败用默认值自愈)
     nlohmann::json log_json;
     try {
-        log_json = dztrader::core::load_json_section<nlohmann::json>(cfg_path, "log");
+        log_json = dztrader::core::load_json_section<nlohmann::json>(identity.config_path(), "log");
     } catch (const std::exception& e) {
         SPDLOG_ERROR("log config load failed | error=\"{}\"", e.what());
         return 1;
@@ -82,7 +87,8 @@ int main(int argc, char* argv[]) {
         log_level = log_json.value("level", log_level);
         log_flush_on = log_json.value("flush_on", log_flush_on);
     } else {
-        SPDLOG_WARN("log config missing, using defaults | path={}", cfg_path.string());
+        SPDLOG_WARN("log config missing, using defaults | path={}",
+                    identity.config_path().string());
     }
     // 统一用 LogConfig::parse_level 校验 (与 master main.cpp 一致), 非法回落 info
     auto lvl = dztrader::platform::LogConfig::parse_level(log_level).value_or(spdlog::level::info);
@@ -90,7 +96,7 @@ int main(int argc, char* argv[]) {
         dztrader::platform::LogConfig::parse_level(log_flush_on).value_or(spdlog::level::info);
 
     dztrader::log::LoggerSetup setup{
-        .logger_name = name,
+        .logger_name = identity.logger_name(),
         .log_dir = paths::logs(),
         .level = lvl,
         .flush_level = flush_lvl,
@@ -98,7 +104,7 @@ int main(int argc, char* argv[]) {
     };
     dztrader::log::set_default_logger(setup);
 
-    SPDLOG_INFO("start | name={} flow={}", name, flow_dir.string());
+    SPDLOG_INFO("start | name={} flow={}", identity.name(), identity.flow_dir().string());
 
     // 2. md config 已在 MdApi 构造函数体内由 ctp_md_config_.load() 加载 (md_api.cpp), 无需外部加载
 
@@ -112,11 +118,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 4. 构造共用信号量 (名字 = reader_name = name, 无 pid 后缀)
+    // 4. 构造共用信号量 (名字 = reader_name = 实例名, 无 pid 后缀)
     // master 的 make_subscriber_name 用 entry.name (= exe_stem) 构造订阅者名,
     // dzmd_ctp 的 reader_name 必须与之一致, master 的 notify_subscribers 才能 notify 到
     // 该信号量同时被 SPI 线程的 push 通知, 主线程 wait 它即可响应两种事件源
-    std::string reader_name = name;
+    const std::string& reader_name = identity.reader_name();
     auto event_sem = std::make_shared<shm::NamedSemaphore>(reader_name);
 
     // 注册信号处理: SIGTERM/SIGINT 触发优雅退出
@@ -131,8 +137,8 @@ int main(int argc, char* argv[]) {
     // md_shm_config_)
     std::unique_ptr<MdApi> api;
     try {
-        api = std::make_unique<MdApi>(name, paths::shm(), event_meta, event_queue, flow_dir,
-                                      reader_name, cfg_path);
+        api = std::make_unique<MdApi>(identity.name(), paths::shm(), event_meta, event_queue,
+                                      identity.flow_dir(), reader_name, identity.config_path());
     } catch (const std::exception& e) {
         SPDLOG_CRITICAL("md api init failed | error=\"{}\"", e.what());
         return 1;

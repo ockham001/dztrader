@@ -152,6 +152,7 @@ add_executable(dzmd_ctp
     md/md_spi.cpp
     md/md_state.cpp
     common/trading_calendar.cpp
+    common/gateway_identity.cpp
 )
 target_include_directories(dzmd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dzmd_ctp PRIVATE dzlog dzshm dzcore dzplatform_headers dzmd_ctp_api)
@@ -222,6 +223,7 @@ set(DZTD_CTP_SOURCES
     td/td_query_pacer.cpp
     td/td_query_lane.cpp
     common/trading_calendar.cpp
+    common/gateway_identity.cpp
 )
 add_executable(dztd_ctp ${DZTD_CTP_SOURCES})
 target_include_directories(dztd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -620,3 +622,13 @@ target_include_directories(dzctp_td_live_frame_build_test PRIVATE ${CMAKE_CURREN
 # 只链实际用到的: 纯函数 + gtest。不复制 glob 循环里的 spdlog/nlohmann/magic_enum，
 # 也不需要 -Wno-missing-field-initializers（本文件无指定初始化器）。
 target_link_libraries(dzctp_td_live_frame_build_test PRIVATE dzcore GTest::gtest)
+
+# 网关实例身份/命名校验纯函数单测（#1280）：无需 SHM / CTP / DZTRADER_HOME 环境。
+dz_add_test(dzctp_gateway_identity_test
+    SOURCES
+        tests/gateway_identity_test.cpp
+        tests/test_main.cpp
+        common/gateway_identity.cpp
+    LABELS fast)
+target_include_directories(dzctp_gateway_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(dzctp_gateway_identity_test PRIVATE dzcore dzprocess GTest::gtest)
