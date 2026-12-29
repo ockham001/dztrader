@@ -110,7 +110,7 @@ public:
     /// 设置 --recover 标志: 启动时若在会话区间内则对所有 enabled 账户补登
     void set_recover(bool r) { recover_ = r; }
 
-    /// 设置外部 shutdown 标志指针 (由 td_main.cpp 信号处理器置位)。
+    /// 设置外部 shutdown 标志指针 (由共享进程壳信号处理器置位)。
     /// 必须在 run() 前调用。
     void set_external_shutdown_flag(std::atomic<bool>* flag) { external_shutdown_flag_ = flag; }
 
@@ -351,7 +351,7 @@ private:
     bool running_ = false;  ///< 主循环运行中
     bool started_ = false;  ///< run() 是否已完成初始化 (防重入重复广播)
     bool recover_ = false;  ///< --recover 标志: 崩溃恢复启动, 补登
-    /// 外部 shutdown 标志 (由 td_main.cpp 的信号处理器置位)。
+    /// 外部 shutdown 标志 (由共享进程壳的信号处理器置位)。
     /// run() 主循环检查此标志, 若置位则调用 handle_shutdown() 优雅退出。
     std::atomic<bool>* external_shutdown_flag_ = nullptr;
 };

@@ -69,7 +69,7 @@
 
 ## 退出与关停
 
-- **必须先析构 `MdApi` 再 `spdlog::shutdown()`**（`md_main.cpp` 显式 `api.reset()`）：`~MdApi` 会打日志（入口的关停锚点；异常路径的 `Release()` 抛出 catch 与 drain Unknown 事件），而 shutdown 之后 default logger 为 null → SIGSEGV（退出码 11），master 会把正常关停误报 `Crashed` 并弹「child crashed」（与 #440 的 td 侧同型，#449 对齐修复）。`SmokeTest` 的 Crashed 回归守卫同时覆盖 `dzmd_ctp` / `dztd_ctp`：逐轮 drain 记录、收尾留 1s 晚到观察窗，删掉 `api.reset()` 即变红。
+- **必须先析构 `MdApi` 再 `spdlog::shutdown()`**（共享冷路径进程壳 `apps/ctp/common/gateway_process.h` 负责关停顺序：先 `api.reset()` 再 `spdlog::shutdown()`）：`~MdApi` 会打日志（入口的关停锚点；异常路径的 `Release()` 抛出 catch 与 drain Unknown 事件），而 shutdown 之后 default logger 为 null → SIGSEGV（退出码 11），master 会把正常关停误报 `Crashed` 并弹「child crashed」（与 #440 的 td 侧同型，#449 对齐修复）。`SmokeTest` 的 Crashed 回归守卫同时覆盖 `dzmd_ctp` / `dztd_ctp`：逐轮 drain 记录、收尾留 1s 晚到观察窗，删掉壳里的 `api.reset()` 即变红。
 
 ## 测试接缝
 
