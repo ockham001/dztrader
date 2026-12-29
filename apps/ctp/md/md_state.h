@@ -84,8 +84,11 @@ struct MdStatus {
     // RTN_PROGRESS payload 由 report_progress() 从 progress_* 字段读取
 };
 
-/// 将 CTP 断线原因码转为可读字符串。
+/// 将 CTP 断线原因码转为英文可读字符串（日志用）。
 std::string disconnect_reason_str(int reason);
+
+/// 将 CTP 断线原因码转为用户可见中文描述（契约 notify-ui 文案规范）。
+std::string disconnect_reason_label(int reason);
 
 /// 解析交易日字符串 "YYYYMMDD" 为自 epoch 以来的天数。
 /// @throws std::runtime_error 格式非法时抛出

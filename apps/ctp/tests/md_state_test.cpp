@@ -95,7 +95,29 @@ TEST_F(MdStateMachineTest, FrontDisconnectedFromNonIdleTransitionsToDisconnected
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN);
     EXPECT_FALSE((*notif)["popup"].get<bool>());
-    EXPECT_TRUE((*notif)["message"].get<std::string>().find("行情断开:") != std::string::npos);
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情断开：网络读取失败");
+}
+
+TEST_F(MdStateMachineTest, FrontDisconnectedReasonsUseChineseDescriptions) {
+    struct Case {
+        int reason;
+        const char* message;
+    };
+    const Case cases[] = {
+        {0x1001, "行情断开：网络读取失败"},   {0x1002, "行情断开：网络写入失败"},
+        {0x2001, "行情断开：心跳接收超时"},   {0x2002, "行情断开：心跳发送失败"},
+        {0x2003, "行情断开：收到无效数据包"}, {9999, "行情断开：未知原因（原因码 9999）"},
+    };
+    for (const auto& c : cases) {
+        MdStateMachine machine;
+        machine.on_connect();
+        machine.on_front_connected();
+        auto notif = machine.on_front_disconnected(c.reason);
+        ASSERT_TRUE(notif.has_value()) << c.reason;
+        EXPECT_EQ((*notif)["message"].get<std::string>(), c.message) << c.reason;
+        EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN) << c.reason;
+        EXPECT_FALSE((*notif)["popup"].get<bool>()) << c.reason;
+    }
 }
 
 TEST_F(MdStateMachineTest, FrontDisconnectedFromIdleIgnored) {
@@ -193,7 +215,7 @@ TEST_F(MdStateMachineTest, LoginRejectedTransitionsToLoginFailedWithReason) {
     EXPECT_EQ(sm.status().last_error->error_id, 3);
     EXPECT_GT(sm.status().last_error->timestamp, 0);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败: CTP:不合法的登录");
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败：CTP:不合法的登录");
     EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_ERROR);
     EXPECT_TRUE((*notif)["popup"].get<bool>());
 }
@@ -210,7 +232,7 @@ TEST_F(MdStateMachineTest, LoginRejectedWithoutMessageKeepsEmptyDetail) {
     EXPECT_EQ(sm.status().last_error->error_id, 7);
     ASSERT_TRUE(notif.has_value());
     // 即时通知仍带错误码兜底（通知是展示文案，不是持久字段）
-    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败: 错误码 7");
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败：错误码 7");
 }
 
 TEST_F(MdStateMachineTest, LoginTimeoutRecordsReason) {
@@ -224,7 +246,7 @@ TEST_F(MdStateMachineTest, LoginTimeoutRecordsReason) {
     EXPECT_EQ(sm.status().last_error->code, "login_timeout");
     EXPECT_EQ(sm.status().last_error->error_id, 0);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录超时: 10 秒内未收到登录响应");
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录超时：10 秒内未收到登录响应");
 }
 
 TEST_F(MdStateMachineTest, LoginParseErrorTransitionsToLoginFailed) {
@@ -244,7 +266,7 @@ TEST_F(MdStateMachineTest, LoginParseErrorTransitionsToLoginFailed) {
     ASSERT_TRUE(sm.status().last_error.has_value());
     EXPECT_EQ(sm.status().last_error->code, "login_parse_error");
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败: 登录响应解析失败");
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败：登录响应解析失败");
     EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_ERROR);
     EXPECT_TRUE((*notif)["popup"].get<bool>());
 }
@@ -346,7 +368,7 @@ TEST_F(MdStateMachineTest, ConnectTimeoutRecordsReasonAndReturnsToIdle) {
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN);
     EXPECT_FALSE((*notif)["popup"].get<bool>());
-    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情连接超时: 30 秒内未连接上前置");
+    EXPECT_EQ((*notif)["message"].get<std::string>(), "行情连接超时：30 秒内未连接上前置");
     ASSERT_TRUE(sm.status().last_error.has_value());
     EXPECT_EQ(sm.status().last_error->code, "connect_timeout");
     EXPECT_EQ(sm.status().last_error->error_id, 0);
@@ -499,6 +521,18 @@ TEST(DisconnectReasonStrTest, KnownReasons) {
 TEST(DisconnectReasonStrTest, UnknownReason) {
     auto result = disconnect_reason_str(9999);
     EXPECT_TRUE(result.find("unknown") != std::string::npos);
+}
+
+TEST(DisconnectReasonLabelTest, KnownReasons) {
+    EXPECT_EQ(disconnect_reason_label(0x1001), "网络读取失败");
+    EXPECT_EQ(disconnect_reason_label(0x1002), "网络写入失败");
+    EXPECT_EQ(disconnect_reason_label(0x2001), "心跳接收超时");
+    EXPECT_EQ(disconnect_reason_label(0x2002), "心跳发送失败");
+    EXPECT_EQ(disconnect_reason_label(0x2003), "收到无效数据包");
+}
+
+TEST(DisconnectReasonLabelTest, UnknownReason) {
+    EXPECT_EQ(disconnect_reason_label(9999), "未知原因（原因码 9999）");
 }
 
 TEST(TradingDayToDaysTest, ValidDate) {

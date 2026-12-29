@@ -87,7 +87,7 @@ TEST_F(MdLoginChainTest, FactoryReturningNullFailsWithoutFallback) {
     ASSERT_TRUE(progress.is_object());
     EXPECT_EQ(progress.value("current", -1), 0);
     EXPECT_EQ(progress.value("desc", std::string{}), "未登录");
-    EXPECT_TRUE(has_notification("error", "创建 CTP API 失败", false));
+    EXPECT_TRUE(has_notification("error", "行情登录失败：无法创建行情接口", false));
 }
 
 TEST_F(MdLoginChainTest, LoginSuccessEmitsCredentialsStatusAndProgress) {
@@ -130,6 +130,18 @@ TEST_F(MdLoginChainTest, LoginSuccessEmitsCredentialsStatusAndProgress) {
     EXPECT_TRUE(has_notification("info", "行情登录成功", false));
 }
 
+TEST_F(MdLoginChainTest, ConnectRejectedWhenNoEnabledFrontendNotifiesChineseReason) {
+    seed_.frontend_enabled = false;
+    start_gateway();
+    ASSERT_TRUE(write_request_md_connect());
+
+    ASSERT_TRUE(wait_until([this] {
+        return has_notification("warning", "行情登录失败：当前经纪商无可用前置地址", false);
+    }));
+    EXPECT_EQ(factory_calls(), 0);
+    EXPECT_FALSE(init_called());
+}
+
 TEST_F(MdLoginChainTest, LoginRejectedEntersFailureStateAndRetrySucceeds) {
     start_gateway();
     ASSERT_TRUE(connect_and_wait_api_ready());
@@ -156,7 +168,7 @@ TEST_F(MdLoginChainTest, LoginRejectedEntersFailureStateAndRetrySucceeds) {
     const auto progress = latest_progress();
     EXPECT_EQ(progress.value("current", -1), 3);
     EXPECT_EQ(progress.value("desc", std::string{}), "登录失败");
-    EXPECT_TRUE(has_notification("error", "bad password", true));
+    EXPECT_TRUE(has_notification("error", "行情登录失败：bad password", true));
 
     // 登录失败态保留前置连接：再次 REQUEST_MD_CONNECT 直接重登并清空 last_error。
     ASSERT_TRUE(write_request_md_connect());
@@ -190,7 +202,7 @@ TEST_F(MdLoginChainTest, LoginTimeoutFailsAtLoginStage) {
     const auto progress = latest_progress();
     EXPECT_EQ(progress.value("current", -1), 3);
     EXPECT_EQ(progress.value("desc", std::string{}), "登录失败");
-    EXPECT_TRUE(has_notification("error", "行情登录超时", true));
+    EXPECT_TRUE(has_notification("error", "行情登录超时：10 秒内未收到登录响应", true));
 }
 
 TEST_F(MdLoginChainTest, ConnectTimeoutFailsToIdleAndReleasesApi) {
@@ -215,7 +227,7 @@ TEST_F(MdLoginChainTest, ConnectTimeoutFailsToIdleAndReleasesApi) {
     const auto progress = latest_progress();
     EXPECT_EQ(progress.value("current", -1), 0);
     EXPECT_EQ(progress.value("desc", std::string{}), "未登录");
-    EXPECT_TRUE(has_notification("warning", "行情连接超时", false));
+    EXPECT_TRUE(has_notification("warning", "行情连接超时：30 秒内未连接上前置", false));
 }
 
 TEST_F(MdLoginChainTest, LoginParseFailureInvalidTradingDay) {
@@ -238,7 +250,7 @@ TEST_F(MdLoginChainTest, LoginParseFailureInvalidTradingDay) {
     const auto progress = latest_progress();
     EXPECT_EQ(progress.value("current", -1), 3);
     EXPECT_EQ(progress.value("desc", std::string{}), "登录失败");
-    EXPECT_TRUE(has_notification("error", "行情登录失败", true));
+    EXPECT_TRUE(has_notification("error", "行情登录失败：登录响应交易日解析失败", true));
 }
 
 TEST_F(MdLoginChainTest, LoginParseFailureMissingRspInfo) {
@@ -289,7 +301,7 @@ TEST_F(MdLoginChainTest, SyncLoginReturnCodeFailureKeepsConnectedAndRetries) {
     EXPECT_EQ(pending_callback_count(), 0u);
 
     ASSERT_TRUE(wait_until(
-        [this] { return has_notification("warning", "行情登录请求失败: 返回码 -1", false); }));
+        [this] { return has_notification("warning", "行情登录请求失败：返回码 -1", false); }));
     const auto progress = latest_progress();
     EXPECT_EQ(progress.value("current", -1), 2);
     EXPECT_EQ(progress.value("desc", std::string{}), "已连接");
@@ -300,6 +312,18 @@ TEST_F(MdLoginChainTest, SyncLoginReturnCodeFailureKeepsConnectedAndRetries) {
         [this] { return login_requests().size() == 2 && pending_callback_count() > 0; }));
     pump_all();
     ASSERT_TRUE(wait_until([this] { return is_logged_in(); }));
+}
+
+TEST_F(MdLoginChainTest, ConfigChangeRejectedWhileSessionActiveNotifiesLogoutHint) {
+    start_gateway();
+    ASSERT_TRUE(connect_and_wait_api_ready());
+    refresh_event_subscribers();
+    ASSERT_TRUE(platform::write_ext_inst_json_obj(
+        *event_writer_, DZ_FRAME_SET_MD_CONFIG, gateway_name(),
+        nlohmann::json{{"op", "SetCurrentBroker"}, {"params", {{"name", kBrokerName}}}}));
+
+    ASSERT_TRUE(wait_until(
+        [this] { return has_notification("error", "请先登出行情源再修改连接配置", false); }));
 }
 
 TEST_F(MdLoginChainTest, FrontDisconnectedReconnectRelogsIn) {
@@ -320,7 +344,7 @@ TEST_F(MdLoginChainTest, FrontDisconnectedReconnectRelogsIn) {
     EXPECT_FALSE(status.value("login_time", std::string{}).empty());
     EXPECT_EQ(status.value("subscribed_count", -1), 0);
     EXPECT_TRUE(status["last_error"].is_null());
-    EXPECT_TRUE(has_notification("warning", "行情断开: network read failed", false));
+    EXPECT_TRUE(has_notification("warning", "行情断开：网络读取失败", false));
 
     backend().inject_front_connected();
     ASSERT_TRUE(pump_one());
