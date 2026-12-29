@@ -20,11 +20,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -211,6 +213,173 @@ class MaskedFailureLineTest(unittest.TestCase):
             )[0],
             "rc!=0",
         )
+
+    # #1284：本波 retro #1 实测误报的 5 条只读复合命令（原命令 + 命中的输出行）。
+    COMPOSITE_READ_ONLY_COMMANDS = (
+        (
+            """sed -n '160,260p' docs/agents/retro-evidence.md; echo "---"; """
+            """python3 scripts/retro_extract.py --help 2>&1 | head -40""",
+            "`FAILED` / `FAIL:` 仍照常计入。\n",
+        ),
+        (
+            """cd /data/projects/dztrader
+git branch --show-current; git status --porcelain | head; git log --oneline -4
+mkdir -p .cache
+echo "--- last gate slots ---"; ls -lt .cache/gate/ | head -8
+echo "--- latest gate status ---"; for f in .cache/gate/last-status-*; do echo "$f: $(cat $f 2>/dev/null)"; done
+gh issue view 1280 --json state -q .state
+ls -t .cache/handoff/ | head -3""",
+            "rc=3\n",
+        ),
+        (
+            r"""cd /data/projects/dztrader
+echo "--- docs refs to main files ---"; git grep -ln "md_main.cpp\|td_main.cpp" -- docs/ apps/ctp/CMakeLists.txt | head
+git grep -n "md_main.cpp\|td_main.cpp" -- docs/ | head -20
+echo "--- ledger 1281 ---"; python3 scripts/check_ledger.py --issue 1281 --authorization
+echo "--- 1281 blockers/state ---"; gh issue view 1281 --json state -q .state
+echo "--- common files now ---"; ls apps/ctp/common
+echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.md""",
+            "rc=1\n",
+        ),
+        (
+            """sed -n '1,120p' docs/agents/flaky-tests.md 2>/dev/null """
+            """|| read -r docs/agents/flaky-tests.md""",
+            "FAILED tests/x.py::test_a\n",
+        ),
+        (
+            """ls -la .cache/gate/last-status-* 2>&1; echo "=== contents ==="; """
+            """for f in .cache/gate/last-status-*; do [ -f "$f" ] && echo "--- $f" """
+            """&& cat "$f"; done 2>/dev/null""",
+            "rc=3\n",
+        ),
+    )
+
+    def test_composite_read_only_commands_are_exempt(self) -> None:
+        for command, output in self.COMPOSITE_READ_ONLY_COMMANDS:
+            with self.subTest(command=command.splitlines()[0]):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+                self.assertIsNone(retro_extract.masked_failure_line(output, command))
+
+    def test_read_only_composite_does_not_exempt_gate_or_writes(self) -> None:
+        commands = (
+            "for f in .cache/gate/last-status-*; do ./scripts/gate.sh test; done",
+            "mkdir -p .cache; ./scripts/gate.sh build",
+            "python3 scripts/retro_extract.py --help && ./scripts/gate.sh test",
+            'for f in .cache/gate/last-status-*; do [ -f "$f" ] && ./scripts/gate.sh build; done',
+            "if [ -f .cache/x ]; then ./scripts/preflight.sh --c-only; fi",
+            "cat docs/agents/retro-evidence.md > .cache/out.txt",
+            "git branch -D x",
+            "git branch -d x",
+            "git branch -m old new",
+            "git branch -c old new",
+            "git branch --delete x",
+            "git branch --set-upstream-to=origin/main x",
+            "git branch --unset-upstream",
+            "git branch -f x",
+            "git branch --force x",
+            "git branch new-branch",
+            "git log --output=.cache/log.txt",
+            "git checkout main",
+            "git reset --hard HEAD",
+            "git add scripts/retro_extract.py",
+            "mkdir -p build",
+            "mkdir -p /tmp/x",
+            "mkdir .cache",
+            "mkdir -p .cache /tmp/x",
+            "mkdir -p .cache/../build",
+            "mkdir --parents .cache",
+            "python3 -c 'print(1)' --help",
+            "./scripts/gate.sh --help",
+            "python3 scripts/gate.sh --help",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+
+    def test_read_only_composite_still_captures_real_failures(self) -> None:
+        commands = (
+            "for f in .cache/gate/last-status-*; do ./scripts/gate.sh test; done",
+            "mkdir -p .cache; ./scripts/gate.sh build",
+            "python3 scripts/retro_extract.py --help && ./scripts/gate.sh test",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    retro_extract.masked_failure_line("rc=1\n", command)[0], "rc!=0"
+                )
+                self.assertEqual(
+                    retro_extract.masked_failure_line("FAILED tests/x.py::test_a\n", command)[0],
+                    "FAILED",
+                )
+        # 读日志 / CI artifact 的只读复合循环里 FAILED 仍要补捞实红。
+        self.assertEqual(
+            retro_extract.masked_failure_line(
+                "FAILED tests/x.py::test_a\n",
+                'for f in .cache/ci/1/log.txt; do [ -f "$f" ] && cat "$f"; done',
+            )[0],
+            "FAILED",
+        )
+
+    def test_git_status_log_and_branch_status_queries_are_read_only(self) -> None:
+        for command in (
+            "git branch",
+            "git branch --show-current",
+            "git branch -a",
+            "git branch --list",
+            "git status --porcelain",
+            "git log --oneline -4",
+            "git grep -n foo -- docs/",
+            "git show HEAD:README.md",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+
+    def test_mkdir_only_cache_scaffold_with_parents_is_exempt(self) -> None:
+        for command in (
+            "mkdir -p .cache",
+            "mkdir -p .cache/retro",
+            "mkdir -p .cache/a/b",
+            "mkdir -pv .cache",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+
+    def test_python_help_exemption_rejects_inline_code_and_shell_gates(self) -> None:
+        for command in (
+            "python3 scripts/retro_extract.py --help",
+            "python3 scripts/retro_extract.py -h",
+            "./scripts/retro_extract.py --help",
+            "python3 scripts/check_ledger.py --issue 1284 --authorization",
+            "./scripts/check_ledger.py --issue 1284 --authorization",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        for command in (
+            "python3 scripts/retro_extract.py",
+            "python3 -c 'print(1)'",
+            "python3 -c 'print(1)' --help",
+            "./scripts/gate.sh --help",
+            "bash scripts/gate.sh --help",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+
+    def test_control_structure_bodies_are_checked_segmentwise(self) -> None:
+        for command in (
+            'for f in .cache/gate/last-status-*; do [ -f "$f" ] && cat "$f"; done 2>/dev/null',
+            "if [ -f .cache/x ]; then echo yes; fi",
+            'for f in a b; do echo "$f"; done',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        for command in (
+            "for f in a b; do ./scripts/gate.sh test; done",
+            "if [ -f .cache/x ]; then ./scripts/gate.sh build; fi",
+            'for f in a b; do [ -f "$f" ] && rm "$f"; done',
+            "for f in a b; do mkdir -p build; done",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
 
 
 class SessionLogTestBase(unittest.TestCase):
@@ -687,6 +856,312 @@ class DecomposeTest(unittest.TestCase):
             self.assertIn("## decompose (turn wall clock)", decomposed)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class SessionMapTest(SessionLogTestBase):
+    """`session_map` / `--map` 会话映射：全量、mtime 窗口与 children 递归（#1284）。"""
+
+    _tmp_prefix = "dz_retro_map_"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = self.tmp / "project"
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _make_session(
+        self,
+        sid: str,
+        *,
+        mtime: float,
+        parent: str | None = None,
+        label: object = None,
+        has_descriptor: bool = False,
+        corrupt: bool = False,
+    ) -> Path:
+        session_dir = self.root / sid
+        session_dir.mkdir(parents=True, exist_ok=True)
+        packed = session_dir / "session.v4.jsonl.zstd"
+        if corrupt:
+            packed.write_bytes(b"this is not a zstd frame")
+        else:
+            header: dict = {"type": "session", "id": sid, "data": {}}
+            if parent is not None:
+                header["parentSession"] = parent
+            events: list[dict] = [header]
+            if has_descriptor:
+                events.append(
+                    {"type": "subagent/descriptor", "time": 1, "data": {"label": label}}
+                )
+            raw = session_dir / "session.v4.jsonl"
+            raw.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            subprocess.run(
+                ["zstd", "-q", "-f", str(raw), "-o", str(packed)],
+                check=True,
+                capture_output=True,
+            )
+            raw.unlink()
+        os.utime(packed, (mtime, mtime))
+        return packed
+
+    def test_map_lists_all_sessions_including_main_subagents_and_side(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session("session-main", mtime=now - 100)
+        self._make_session(
+            "sub-l1", mtime=now - 50, parent="session-main", label="实现 #1284",
+            has_descriptor=True,
+        )
+        self._make_session(
+            "sub-l2", mtime=now - 10, parent="sub-l1", label="Spec 轴独立审查",
+            has_descriptor=True,
+        )
+        self._make_session("session-side", mtime=now - 70, parent="session-main")
+        self.assertEqual(
+            retro_extract.session_map(self.root, now=now),
+            [
+                "sub-l2\tparent=sub-l1\tlabel=Spec 轴独立审查",
+                "sub-l1\tparent=session-main\tlabel=实现 #1284",
+                "session-side\tparent=session-main\tlabel=-",
+                "session-main\tparent=-\tlabel=-",
+            ],
+        )
+
+    def test_map_sorts_by_mtime_desc_then_session_id(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session(
+            "b-session", mtime=now - 5, parent="m", label="b", has_descriptor=True
+        )
+        self._make_session(
+            "a-session", mtime=now - 5, parent="m", label="a", has_descriptor=True
+        )
+        self._make_session(
+            "new-session", mtime=now - 1, parent="m", label="new", has_descriptor=True
+        )
+        lines = retro_extract.session_map(self.root, now=now)
+        self.assertEqual(
+            [line.split("\t")[0] for line in lines],
+            ["new-session", "a-session", "b-session"],
+        )
+
+    def test_map_normalizes_tsv_control_characters_and_bad_labels(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session(
+            "sub-weird", mtime=now - 3, parent="main\tx", label="a\tb\nc\r",
+            has_descriptor=True,
+        )
+        self._make_session(
+            "sub-none-label", mtime=now - 2, parent="main", label=None, has_descriptor=True
+        )
+        self._make_session(
+            "sub-int-label", mtime=now - 1, parent="main", label=7, has_descriptor=True
+        )
+        self.assertEqual(
+            retro_extract.session_map(self.root, now=now),
+            [
+                "sub-int-label\tparent=main\tlabel=-",
+                "sub-none-label\tparent=main\tlabel=-",
+                "sub-weird\tparent=main x\tlabel=a b c",
+            ],
+        )
+
+    def test_since_filters_by_mtime_before_decompression(self) -> None:
+        now = 2_000_000_000.0
+        cutoff = now - 600  # 10 分钟窗口，边界含等于
+        boundary = self._make_session(
+            "in-boundary", mtime=cutoff, parent="main-boundary", label="boundary",
+            has_descriptor=True,
+        )
+        recent = self._make_session(
+            "in-recent", mtime=cutoff + 120, parent="main-recent", label="recent",
+            has_descriptor=True,
+        )
+        self._make_session(
+            "out-old", mtime=cutoff - 1, parent="main-old", label="old", has_descriptor=True
+        )
+        self._make_session("out-corrupt", mtime=cutoff - 1, corrupt=True)
+
+        calls: list[list[str]] = []
+        real_popen = subprocess.Popen
+
+        def recording_popen(args, *rest, **kwargs):
+            calls.append(list(args))
+            return real_popen(args, *rest, **kwargs)
+
+        with mock.patch.object(
+            retro_extract.subprocess, "Popen", side_effect=recording_popen
+        ):
+            lines = retro_extract.session_map(self.root, since_minutes=10, now=now)
+        self.assertEqual(
+            lines,
+            [
+                "in-recent\tparent=main-recent\tlabel=recent",
+                "in-boundary\tparent=main-boundary\tlabel=boundary",
+            ],
+        )
+        # 窗口外（含损坏文件）不得被 zstd 读取：过滤在解压前由 stat/mtime 完成。
+        read_paths = {args[-1] for args in calls if args and args[0] == "zstd"}
+        self.assertEqual(read_paths, {str(boundary), str(recent)})
+
+    def test_map_skips_corrupt_session_without_failing(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session("valid", mtime=now - 10)
+        self._make_session("broken", mtime=now - 5, corrupt=True)
+        self.assertEqual(
+            retro_extract.session_map(self.root, now=now),
+            ["valid\tparent=-\tlabel=-"],
+        )
+
+    def test_children_recurses_only_descriptor_labelled_descendants(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session("main", mtime=now - 100)
+        self._make_session(
+            "l1", mtime=now - 90, parent="main", label="实现", has_descriptor=True
+        )
+        self._make_session(
+            "l2", mtime=now - 80, parent="l1", label="审查", has_descriptor=True
+        )
+        self._make_session("side", mtime=now - 70, parent="main")  # label=- 不计入也不桥接
+        self._make_session(
+            "side-child", mtime=now - 60, parent="side", label="side 之后",
+            has_descriptor=True,
+        )
+        self._make_session(
+            "unrelated", mtime=now - 50, parent="other", label="无关", has_descriptor=True
+        )
+        self._make_session("main2", mtime=now - 40)
+        self.assertEqual(
+            retro_extract.session_map(self.root, children="main", now=now),
+            [
+                "l2\tparent=l1\tlabel=审查",
+                "l1\tparent=main\tlabel=实现",
+            ],
+        )
+        self.assertEqual(
+            retro_extract.session_map(self.root, children="l1", now=now),
+            ["l2\tparent=l1\tlabel=审查"],
+        )
+        self.assertEqual(retro_extract.session_map(self.root, children="main2", now=now), [])
+        self.assertEqual(
+            retro_extract.session_map(self.root, children="does-not-exist", now=now), []
+        )
+
+    def test_children_accepts_directory_and_file_paths(self) -> None:
+        now = 2_000_000_000.0
+        self._make_session("main", mtime=now - 100)
+        self._make_session(
+            "l1", mtime=now - 90, parent="main", label="实现", has_descriptor=True
+        )
+        expected = ["l1\tparent=main\tlabel=实现"]
+        for sid in (
+            "main",
+            str(self.root / "main"),
+            str(self.root / "main") + "/",
+            str(self.root / "main" / "session.v4.jsonl.zstd"),
+        ):
+            with self.subTest(sid=sid):
+                self.assertEqual(
+                    retro_extract.session_map(self.root, children=sid, now=now), expected
+                )
+
+    def test_since_and_children_only_walk_within_window(self) -> None:
+        now = 2_000_000_000.0
+        cutoff = now - 600
+        self._make_session("main", mtime=cutoff - 100)
+        self._make_session(
+            "l1-old", mtime=cutoff - 1, parent="main", label="L1", has_descriptor=True
+        )
+        self._make_session(
+            "l2-new", mtime=cutoff + 10, parent="l1-old", label="L2", has_descriptor=True
+        )
+        # 窗口外中间节点断开链：L2 在窗口内但父节点不在窗口内 → 不可达。
+        self.assertEqual(
+            retro_extract.session_map(self.root, since_minutes=10, children="main", now=now),
+            [],
+        )
+        self._make_session(
+            "l1-new", mtime=cutoff, parent="main", label="L1新", has_descriptor=True
+        )
+        self._make_session(
+            "l2-new2", mtime=cutoff + 5, parent="l1-new", label="L2新", has_descriptor=True
+        )
+        self.assertEqual(
+            retro_extract.session_map(self.root, since_minutes=10, children="main", now=now),
+            [
+                "l2-new2\tparent=l1-new\tlabel=L2新",
+                "l1-new\tparent=main\tlabel=L1新",
+            ],
+        )
+
+    def test_cli_map_passes_since_and_children_filters(self) -> None:
+        now = 2_000_000_000.0
+        cutoff = now - 600
+        self._make_session("main", mtime=cutoff - 100)
+        self._make_session(
+            "l1", mtime=cutoff, parent="main", label="L1", has_descriptor=True
+        )
+        self._make_session(
+            "l2", mtime=cutoff + 1, parent="l1", label="L2", has_descriptor=True
+        )
+        self._make_session(
+            "l1-old", mtime=cutoff - 1, parent="main", label="L1-old",
+            has_descriptor=True,
+        )
+        printed: list[str] = []
+        with mock.patch.object(
+            retro_extract.sys,
+            "argv",
+            ["retro_extract.py", "--map", "--since", "10", "--children", "main"],
+        ), mock.patch.object(
+            retro_extract, "sessions_root", return_value=self.root
+        ), mock.patch.object(
+            retro_extract.time, "time", return_value=now
+        ), mock.patch(
+            "builtins.print", side_effect=lambda line: printed.append(line)
+        ):
+            rc = retro_extract.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            printed,
+            [
+                "l2\tparent=l1\tlabel=L2",
+                "l1\tparent=main\tlabel=L1",
+            ],
+        )
+
+
+class SessionMapCliTest(unittest.TestCase):
+    """`--map` / `--since` / `--children` 的 CLI 参数错误一律 argparse exit 2（#1284）。"""
+
+    _script = REPO_ROOT / "scripts" / "retro_extract.py"
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(self._script), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_since_and_children_require_map_and_positive_minutes(self) -> None:
+        cases = (
+            (),
+            ("--latest", "--since", "5"),
+            ("--latest", "--children", "sid"),
+            ("--all", "--since", "5"),
+            ("--map", "--since", "0"),
+            ("--map", "--since", "-1"),
+            ("--map", "--since", "abc"),
+            ("--map", "--children", "sid", "--latest"),
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                result = self._run(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("usage:", result.stderr)
+
+    def test_help_lists_map_options(self) -> None:
+        result = self._run("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for flag in ("--map", "--since", "--children"):
+            self.assertIn(flag, result.stdout)
 
 
 if __name__ == "__main__":

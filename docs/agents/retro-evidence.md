@@ -82,25 +82,16 @@ done
 - `session` 首事件**顶层**的 `parentSession`（不是 `.data.parentSession`——取错会全部得到 `-`）：L1 的 parent 是主会话（`session-<uuid>`），L2 的 parent 是 L1，`delegationDepth` 分别为 1 / 2；可再结合同层的 `createdAt` 排序。
 - `subagent/descriptor` 事件的 `data.label`（派发时的描述，如「实现 #1245 脚本修复」「Spec 轴独立审查」）。
 
-一条循环覆盖 `$BASE/*/session.v4.jsonl.zstd`，输出 `<session-id>\tparent=\tlabel=`（字段缺省输出 `-`）：
+`scripts/retro_extract.py --map` 只读列出会话映射（不依赖 jq，覆盖 `$BASE/*/session.v4.jsonl.zstd`），输出每行 `<session-id>\tparent=<parent|->\tlabel=<label|->`（字段缺失/空/非字符串输出 `-`，字段内 `\t` `\r` `\n` 归一为空格）：
 
 ```bash
-sessions_map() {
-  for f in "$BASE"/*/session.v4.jsonl.zstd; do
-    [ -f "$f" ] || continue
-    sid=$(basename "$(dirname "$f")")
-    zstd -dc "$f" 2>/dev/null | jq -nr --arg sid "$sid" '
-      first(inputs) as $s |
-      if ($s.parentSession // "") == "" then
-        "\($sid)\tparent=-\tlabel=-"
-      else
-        "\($sid)\tparent=\($s.parentSession)\tlabel=\(first(inputs | select(.type=="subagent/descriptor") | .data.label) // "-")"
-      end'
-  done
-}
-sessions_map
+# 先按近时过滤：只扫最近 30 分钟有更新的会话（文件 mtime 窗口，含边界；过滤在解压前完成）
+python3 scripts/retro_extract.py --map --since 30
 ```
 
+- **先过滤再扫描**：本 cwd 有 2k+（2026-12-30 Linux x86_64 单次全量统计 2,262）个会话目录，旧版内联 shell 循环（全量 `zstd -dc` + `jq`，逐个会话一次）同机单次全量实测 **73s**、输出 >100 KB（取证见 2026-12-30 wave1 retro 报告 §2 C-1，属本机材料）；新入口 `--map --since 30` 同机实测 0.12s（只扫到 4 个近期会话）。`--since <minutes>` 只对 `session.v4.jsonl.zstd` 的 mtime `>= now - minutes*60`（含边界）的会话启动 zstd，元数据流式读到首个 `session` 事件与 `subagent/descriptor` 即停（通常前 2 个事件）；窗口外文件不启动 zstd、不读取。
+- `--map` **不带过滤 = 全部会话**（输出字段与旧 §3 内联 shell 循环口径一致，但全量扫描可能较慢）；排序按会话文件 mtime 降序、mtime 相同按 session-id 升序。
+- 输出口径：`parent` 取首个 `session` 事件顶层 `parentSession`（不是 `.data.parentSession`——取错会全部得到 `-`）；`label` 取 `subagent/descriptor` 的 `data.label`；缺失/空/非字符串为 `-`。`origin=side` 侧会话有 `parent` 但无 descriptor → `label=-`。
 - `session-` 前缀目录：多数是主会话（`origin=null`、无 `parentSession`，输出 `parent=- label=-`，仍按上面的 title / human 配方定位）；**前缀不是判据**——实测有 `origin=side` 的 `session-` 前缀侧会话（如 `session-3781b608-c5e9-42ab-8515-c61fc97e001a`），带 `parentSession` 但无 `subagent/descriptor`（输出 `parent=session-7a601934-7fb2-40bc-926b-764465231b60 label=-`），它不是子代理。
 - 无前缀目录：子代理会话（`origin=subagent`、`delegationDepth` 1 / 2、带 `subagent/descriptor`）：`parent=` 指向派发它的会话（L1 → 主会话，L2 → L1），`label=` 是派发描述。
 - 判据是 `session` 首事件顶层字段：**子代理 = `origin=subagent`**（有 descriptor、`delegationDepth` 1 / 2）；`origin=null` 是主会话、`origin=side` 是侧会话，后两者都不是子代理。不要只看目录前缀，也不要只看 `parentSession` 非空。
@@ -109,27 +100,20 @@ sessions_map
 
 | 形态 | session-id | 定位证据 |
 |---|---|---|
-| 主会话 | `session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179` | `session/title` 有值（如 `/implement /retro #1228到 #1240 按`），首条 human 消息为 `/implement /retro` + `#1228到 #1240`；循环输出 `parent=- label=-` |
+| 主会话 | `session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179` | `session/title` 有值（如 `/implement /retro #1228到 #1240 按`），首条 human 消息为 `/implement /retro` + `#1228到 #1240`；`--map` 输出 `parent=- label=-` |
 | L1 | `3409c06b-593f-4423-acf7-c473e7be650c` | `parent=session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179`、`label=实现 #1245 脚本修复`（`delegationDepth=1`） |
 | L2 | `97183462-fa56-409e-96f2-dffae7b5fae5` | `parent=033c3e95-9102-4047-a28f-18a8dfbc6980`、`label=Spec 轴独立审查`（`delegationDepth=2`）；其 parent 是 L1 `033c3e95…`（`label=实现 #1233 交易数据页`，`parent=session-8f4b2ccd…`） |
 
-只看某个会话派生的全部子代理会话（L1 + L2，沿 `parent=` 递归展开；有 descriptor 的才计入，`label=-` 的 `origin=side` 侧会话不在内）：
+只看某个会话派生的全部子代理会话（L1 + L2，沿 `parentSession` 递归展开；只纳入有 descriptor label 的会话，`label=-` 的 `origin=side` 侧会话既不计入也不作为桥接节点；不含 `SID` 自己）：
 
 ```bash
 MAIN=session-8f4b2ccd-d67b-40de-93fe-6c344c2ad179
-sessions_map | awk -F'\t' -v main="parent=$MAIN" '
-  { line[NR]=$0; id[NR]=$1; par[NR]=$2; lbl[NR]=$3 }
-  END {
-    want[main]=1
-    do {
-      changed=0
-      for (i=1;i<=NR;i++)
-        if (!seen[i] && (par[i] in want) && lbl[i] != "label=-") {
-          seen[i]=1; print line[i]; want["parent=" id[i]]=1; changed=1
-        }
-    } while (changed)
-  }'
+python3 scripts/retro_extract.py --map --children "$MAIN"
 ```
+
+- `--children` 的 SID 接受完整 session-id，或会话目录/文件路径（归一到目录名）；无后代时输出为空、退出 0。
+- `--since` 与 `--children` 同给时，先在时间窗内扫描候选，再在窗口内递归——窗口外的中间节点会断开链。
+- 不带 `--since` 时先全量扫描再按 parent 链递归（可能较慢）；`--since` 窗口同样按文件 mtime（含边界）过滤。
 
 digest 头部自描述：`retro_extract.py` 对带 `parentSession` / descriptor 的会话在 `# retro digest` 头额外输出 `- label:` / `- parentSession:`（对应字段缺失时省略，主会话两者都无故输出不变），`--session` 也能直接对子代理会话出 digest。
 
@@ -196,7 +180,7 @@ done < <(find "$BASE" -maxdepth 2 -path '*/session-*/session.v4.jsonl.zstd' -pri
 `## masked failures` 只收**交付面**的实红（`isError` 为 false、但输出里有 `rc=[1-9]` / `FAILED` / `FAIL:` / 行首 `error:`）。四类不算：
 
 - **`--selftest` 命令整条跳过**：每个检查器都有「必须拒绝」的自测（`review_marker.py --selftest` 预期打印 `-> refuse -> rc=3`）。#413 的 digest 3/3 条全是这种预期输出——逐条排除本身就要花掉复盘的注意力。输出行以 `selftest` 开头的同样忽略。
-- **只读命令的 `rc=[1-9]` / 行首 `error:` 不计**：`sed -n` / `cat` / `grep` / `git show` / `contract_slice.py` 的输出是被引用的文本（#412 的一条就是 `sed` 读到 preflight 注释里的 `rc!=0`）。
+- **只读命令的 `rc=[1-9]` / 行首 `error:` 不计**：`sed -n` / `cat` / `grep` / `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询的输出是被引用的文本（#412 的一条就是 `sed` 读到 preflight 注释里的 `rc!=0`）。#1284 起，常见**无害只读复合命令**同样整体豁免、不再产生 masked failure：`for …; do …; done` / `if …; then …; fi` 控制词（循环/分支体逐段判定，体里出现门禁/写命令仍整体非只读）、`[` / `test` / `read` 内置命令、`||` / `&&` 每段只读、`python3 <script.py> --help` 与直接 `*.py --help`（拒绝 `python3 -c …` 与 `gate.sh` 等 shell 门禁脚本的 `--help`）、仅 `mkdir -p .cache` / `mkdir -p .cache/<子树>` 的脚手架、`git status` / `git log` / `git branch --show-current` 等只读状态查询（`git branch -d/-D/-m/-M/-c/-C/--delete/--move/--copy/--set-upstream-to/--unset-upstream/-f/--force` 等写形态仍非只读）。写命令/门禁命令（`gate.sh build|test`）、读日志/CI artifact 的 `FAILED` / `FAIL:`、写文件重定向（`>` / `>>`，安全的 `2>/dev/null` / `2>&1` 除外）、`--selftest` / `DZ_EXPECT_RED=1` 口径不变。
 - **读源码/文档的只读命令连 `FAILED` / `FAIL:` 也不计**（#676 复盘 #656–#659）：`sed -n … scripts/check_docs_links.py` 读到 `print(f"FAIL: ...")`、`cat docs/agents/retro-evidence.md` 读到本节的 `FAILED`，都不是失败——#657 digest 2 条、#659 digest 1 条全是这种。**但读日志/CI artifact 仍照常计入**（`.log` / `LastTest` / `Testing/Temporary` / `.cache/ci` / artifact 路径、`cat log.txt`）：那才是管道吞掉退出码时补捞实红的证据来源。
 - **反向验证用 `DZ_EXPECT_RED=1` 标注**：拿旧代码跑一遍、确认新测试真的会红，是**有意取到的证据**，不是交付失败。命令前加 `DZ_EXPECT_RED=1`，条目仍进 digest 但带 `expected=expect-red`（#411 的「旧代码测试失败」就是这种）。不标注就只能靠人读 digest 判断。
 
