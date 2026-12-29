@@ -282,7 +282,7 @@ void TdApi::run() {
             handle_shutdown();
         }
     }
-    SPDLOG_INFO("dztd_ctp run loop exited");
+    SPDLOG_INFO("{} run loop exited", name_);
 }
 
 void TdApi::drain_event_queue() {

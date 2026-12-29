@@ -76,6 +76,21 @@
 - 假 `MdApi` 链接期替身（`apps/ctp/tests/fake_ctp/fake_md_api.*`，ADR 0085 Amend / #1129）：以真实 `ThostFtdcMdApi.h` 为编译契约，7 个生产实际调用的方法手写、其余 8 个纯虚方法由 `scripts/gen_fake_ctp_stubs.py` 生成 stub；定义静态 `CreateFtdcMdApi` / `GetApiVersion` 并绑定测试后端。仅在 md 测试目标链接，不 install、不进生产；生产 `dzmd_ctp` 仍链真实 `dzmd_ctp_api`（`thostmduserapi_se`）。
 - 生产 `MdApi` 只增加可选工厂缝（构造末尾 `MdApiFactory` 默认空）：空工厂走真实 `CThostFtdcMdApi::CreateFtdcMdApi(flow_dir)`，非空在 `connect()` 唯一创建点调用，返回 `nullptr` 按创建失败处理、不回退真实库；另有仅测试使用的 `set_connect_timeout_for_test` / `set_login_timeout_for_test`（默认 30s/10s 不变）。
 
+## 实例身份与改名/多实例
+
+- **身份派生**：实例名由可执行文件名（去掉启动扩展名 `exe_stem`）在运行时派生，不提供 `--name` 覆盖；命名约束（行情网关前缀必须为 `dzmd_`、第一段保留 `ctp`、若带 `_` 后缀则后缀非空且仅 `[A-Za-z0-9_-]`、总长 ≤ 63 字节、拒绝 `.` / 空白 / 路径分隔符）见总则 §5。非法名字启动即失败并输出明确原因（不静默截断），退出码为启动失败的 1；`--recover` 与既有启动/关停语义不变（自动重启仍追加 `--recover`，正常退出仍打印 `stop` 并返回 0）。
+- **改名即新实例**：新名字对应新的 `$DZTRADER_HOME/configs/<name>.json` 与新的 flow 目录 `$DZTRADER_HOME/flow/<name>`；**不自动复制配置、不自动迁移 flow、不自动回退旧名字**。需要沿用旧配置时显式把旧文件复制为 `$DZTRADER_HOME/configs/<name>.json` 并编辑必要字段；新配置缺失时按既有默认值自愈语义启动，新 flow 目录启动时按实例名创建。
+- **操作清单**：
+  1. **复制 exe 与运行库**：新 exe 放在 App Root 或其一层的可执行文件扫描位置（根目录 + 一级子目录，根目录优先、同 stem 去重），保留可执行位；Linux 下必须真复制而非符号链接（`/proc/self/exe` 会解析到链接目标，实例身份回落到旧名字）。CTP 运行库（Linux `.so` / Windows `.dll`）必须与 exe 同目录，只复制 exe 会加载失败。
+  2. **master 动态注册与启动**：master 不会自动启动只有二进制的新名字，首次需经 WebUI（添加/启动行情源）或 `REQUEST_PROCESS_CONTROL` 的 `Start` 动态注册并启动（master 按新实例名创建 md 通道）；旧 `$DZTRADER_HOME/configs/dztraderd.json` 条目需移除或替换，避免 master 重启后仍尝试旧可执行文件。
+  3. **策略行情源绑定**：策略配置 `md_source` 需同步更新为新实例名（必须是已注册行情源），不改则策略仍指向旧行情源（旧源不存在时保持 pending，不会自动切到新实例）；日志名、event reader 名、命名信号量名与 md 通道名均随实例名变化，不继承旧名字。
+  4. **命名限制**：遵守总则 §5 的前缀、`ctp` 第一段、后缀字符集、63 字节上限与禁用字符规则；常见合法/非法名字示例见下。
+
+```text
+合法：dzmd_ctp、dzmd_ctp_02、dztd_ctp、dztd_ctp_v769、dztd_ctp_tts
+非法：dzmd_ctp_v7.6.9（点号，拒绝而非截断）、dzmd_v769_ctp（第一段不是 ctp）；td 侧同型非法例：dztd_ctp_v7.6.9、dztd_v769_ctp
+```
+
 ## 设计原则
 
 - **锁选型对齐并发模型**：单写者用轻量自旋锁（进程内跨线程互斥）；多写者用崩溃安全的进程锁（跨进程互斥）；读取端无锁。锁不跨出通道边界。

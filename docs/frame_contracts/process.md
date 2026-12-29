@@ -294,7 +294,7 @@
 ```json
 {
   "dzmd_ctp": {
-    "args": ["--name", "dzmd_ctp"],
+    "args": [],
     "env": {},
     "restart": {"enabled": true, "max_attempts": 5, "backoff_sec": 5},
     "display_name": "CTP行情源"

@@ -456,6 +456,22 @@ ERROR + 常驻 toast 通知（ADR 0042 决策 5）。因此 **Ready 的语义是
 - `OrderIdMeta` 只保留 `open_or_create` / `generate` / `ensure_at_least` / `current`（#245 收口；旧 `open_only` / `order_id()` / `name()` 已删除）。
 - 柜台外部标识（CTP `order_ref` / FrontID / SessionID / OrderSysID 等）只作为 `ext` 中的**引用**：用于登录重放匹配（`order_ref`）、撤单定位（`order_ref` / `order_sys_id`）、排查对账；不建唯一约束、不参与 upsert 键 / 去重，任何路径不得用它反改 `order_id`（ADR 0041 决策 6 / ADR 0045）。
 
+## 实例身份与改名/多实例
+
+- **身份派生**：实例名由可执行文件名（去掉启动扩展名 `exe_stem`）在运行时派生，不提供 `--name` 覆盖；命名约束（交易网关前缀必须为 `dztd_`、第一段保留 `ctp`、若带 `_` 后缀则后缀非空且仅 `[A-Za-z0-9_-]`、总长 ≤ 63 字节、拒绝 `.` / 空白 / 路径分隔符）见总则 §5。非法名字启动即失败并输出明确原因（不静默截断），退出码为启动失败的 1；`--recover` 与既有启动/关停语义不变（自动重启仍追加 `--recover`，正常退出仍打印 `stop` 并返回 0）。TTS 变体 `dztd_ctp_tts` 同样遵循该规则。
+- **改名即新实例**：新名字对应新的 `$DZTRADER_HOME/configs/<name>.json` 与新的 flow 根目录 `$DZTRADER_HOME/flow/<name>`（每账户默认子目录 `flow/<name>/<account_id>`，账户显式配置 `ext.flow_dir` 时以该目录为准）；**不自动复制配置、不自动迁移 flow、不自动回退旧名字**。配置缺失时按既有契约自愈为空账户默认配置；需要沿用账户时显式复制旧配置为新名字的配置文件并编辑（同时处理下列 `account_id` 与 `ext.flow_dir` 约束）。
+- **操作清单**：
+  1. **复制 exe 与运行库**：新 exe 放在 App Root 或其一层的可执行文件扫描位置（根目录 + 一级子目录，根目录优先、同 stem 去重），保留可执行位；Linux 下必须真复制而非符号链接（`/proc/self/exe` 会解析到链接目标，实例身份回落到旧名字）。CTP 运行库（Linux `.so` / Windows `.dll`）必须与 exe 同目录；`dztd_ctp_tts` 使用自己的子目录布局，复制新实例时连同该目录的 exe 与运行库一起复制。
+  2. **master 动态注册与启动**：master 不会自动启动只有二进制的新名字，首次需经 WebUI（交易接口页添加/启动）或 `REQUEST_PROCESS_CONTROL` 的 `Start` 动态注册并启动；旧 `$DZTRADER_HOME/configs/dztraderd.json` 条目需移除或替换，避免 master 重启后仍尝试旧可执行文件。
+  3. **账户唯一性与重复下单风险**：本进程只校验自身配置内 `account_id` 重复，跨网关唯一性由 dzweb 校验（手工复制配置文件可绕过）；**不要**把同一份含账户的配置复制给两个并行 td 实例——同一 `account_id` 并行登录会绕过全局唯一约束，并在帧路由层导致重复下单。新实例应从空账户开始，或只保留不与其它实例冲突的账户。
+  4. **`ext.flow_dir` 不得共享**：两个实例不得指向同一个 `ext.flow_dir`；默认（留空）按实例名自动构造 `$DZTRADER_HOME/flow/<name>/<account_id>/`，复制配置后已显式配置的 `ext.flow_dir` 必须改为独立目录或清空。
+  5. **命名限制**：遵守总则 §5 的前缀、`ctp` 第一段、后缀字符集、63 字节上限与禁用字符规则；常见合法/非法名字示例见下。
+
+```text
+合法：dztd_ctp、dztd_ctp_v769、dztd_ctp_tts（md 侧同类：dzmd_ctp、dzmd_ctp_02）
+非法：dztd_ctp_v7.6.9（点号，拒绝而非截断）、dztd_v769_ctp（第一段不是 ctp）
+```
+
 ## 设计原则
 
 - **锁选型对齐并发模型**：单写者用轻量自旋锁（进程内跨线程互斥）；多写者用崩溃安全的进程锁（跨进程互斥）；读取端无锁。锁不跨出通道边界。

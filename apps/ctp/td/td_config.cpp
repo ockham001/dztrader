@@ -69,7 +69,7 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
     //   抛异常，由启动方致命退出（账户连接参数是运维资产，静默回落默认值会把账户配置清空
     //   且无法与"本来就空"区分；读失败也不能当缺失自愈，否则会把原文件覆盖成默认值）
     if (!std::filesystem::exists(path)) {
-        SPDLOG_WARN("dztd_ctp config not found, using defaults | path={}", path.string());
+        SPDLOG_WARN("td config not found, using defaults | path={}", path.string());
         TdConfig defaults;
         repair_file(defaults, path, section);
         return defaults;
@@ -79,27 +79,27 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         // ifs 必须在 repair_file 之前析构：Windows 上 rename 无法替换仍被打开的文件
         std::ifstream ifs(path);
         if (!ifs) {
-            throw std::runtime_error(std::format(
-                "dztd_ctp config unreadable | path={} error=\"open failed\"", path.string()));
+            throw std::runtime_error(
+                std::format("td config unreadable | path={} error=\"open failed\"", path.string()));
         }
         try {
             ifs >> full;
         } catch (const nlohmann::json::parse_error& e) {
             if (ifs.bad()) {
                 // 流读错误可能被解析器包装成 parse_error：按不可用处理，不写回。
-                throw std::runtime_error(std::format(
-                    "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+                throw std::runtime_error(std::format("td config unreadable | path={} error=\"{}\"",
+                                                     path.string(), e.what()));
             }
-            throw std::runtime_error(std::format(
-                "dztd_ctp config parse failed | path={} error=\"{}\"", path.string(), e.what()));
+            throw std::runtime_error(std::format("td config parse failed | path={} error=\"{}\"",
+                                                 path.string(), e.what()));
         } catch (const std::exception& e) {
-            throw std::runtime_error(std::format(
-                "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+            throw std::runtime_error(std::format("td config unreadable | path={} error=\"{}\"",
+                                                 path.string(), e.what()));
         }
     }
     if (!full.is_object() || !full.contains(section)) {
-        SPDLOG_WARN("dztd_ctp config section missing, using defaults | path={} section={}",
-                    path.string(), section);
+        SPDLOG_WARN("td config section missing, using defaults | path={} section={}", path.string(),
+                    section);
         TdConfig defaults;
         repair_file(defaults, path, section);
         return defaults;
@@ -110,7 +110,7 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         // 按契约 §6「内容非法」致命退出——未知字段本会按总则 §8 静默忽略，但那样旧账户会以
         // 自造 id 启动、登录必失败且无从区分「本来就没配」；删掉 td section 可自愈重生成。
         throw std::runtime_error(
-            std::format("dztd_ctp config invalid | path={} reason=\"removed field ext.user_id\" "
+            std::format("td config invalid | path={} reason=\"removed field ext.user_id\" "
                         "account_id=\"{}\"",
                         path.string(), *legacy_account));
     }
@@ -122,9 +122,9 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         // 注意：**旧扁平格式不走这条**——未知字段按总则 §8 忽略，解码成功但账户 ext 为空，
         // 由 validate() 的 `broker_id empty` 拒绝，同样致命（td_main 对两者一视同仁）。
         throw std::runtime_error(
-            std::format("dztd_ctp config invalid | path={} error=\"{}\"", path.string(), e.what()));
+            std::format("td config invalid | path={} error=\"{}\"", path.string(), e.what()));
     }
-    SPDLOG_INFO("dztd_ctp config loaded | path={} accounts={}", path.string(), cfg.accounts.size());
+    SPDLOG_INFO("td config loaded | path={} accounts={}", path.string(), cfg.accounts.size());
     return cfg;
 }
 
@@ -134,10 +134,9 @@ void TdConfig::repair_file(const TdConfig& defaults,
     // 自愈写文件失败不阻断启动（§6）：内存里已有可用默认值。
     try {
         defaults.save(path, section);
-        SPDLOG_INFO("dztd_ctp config repaired | path={} section={}", path.string(), section);
+        SPDLOG_INFO("td config repaired | path={} section={}", path.string(), section);
     } catch (const std::exception& e) {
-        SPDLOG_ERROR("dztd_ctp config repair failed | path={} error=\"{}\"", path.string(),
-                     e.what());
+        SPDLOG_ERROR("td config repair failed | path={} error=\"{}\"", path.string(), e.what());
     }
 }
 

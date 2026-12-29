@@ -171,7 +171,7 @@ void MdApi::run() {
             handle_shutdown();
         }
     }
-    SPDLOG_INFO("dzmd_ctp run loop exited");
+    SPDLOG_INFO("{} run loop exited", name_);
 }
 
 void MdApi::dispatch_ctp_event(Event& event) {
