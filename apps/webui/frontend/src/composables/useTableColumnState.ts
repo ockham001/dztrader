@@ -31,9 +31,10 @@
  * ## 列宽（#1175 引擎化）
  *
  * `widths` 只存**用户覆盖**（key → px，范围 64–1200），默认宽度由共享引擎
- * `columnWidthEngine` 计算：传了 `loadedRows` / `cellText` 时按「表头 + 已加载行该列最宽值」
- * 测量并夹 64–640；未传时只按表头 + 类型基线（仅表头、不测行内容）。交易数据页五表与仪表盘
- * 资金 / 委托两表均已传 `loadedRows` / `cellText`（#1176 起五表接入按已加载行测宽）。
+ * `columnWidthEngine` 计算：`clamp(ceil(max(表头宽 + extraHeaderWidth, 已加载行该列最宽值,
+ * 显式 minWidth) + 内边距), 64–640)`；列类型 `kind` 只作元数据，不参与默认宽 / 最小宽计算；
+ * 未传 `loadedRows` / `cellText` 时只按表头 + 显式 `minWidth`（不测行内容）。交易数据页五表与
+ * 仪表盘资金 / 委托两表均已传 `loadedRows` / `cellText`（#1176 起五表接入按已加载行测宽）。
  * 拖拽 / 键盘 / 重置 / 自适应宽度由 `useColumnWidths` 统一实现，本模块只持有
  * `widths` 的持久化与生命周期（同一状态对象、同一版本号）。固定宽列（`fixedWidth`）忽略并
  * 丢弃覆盖；「重置列宽」= 清空 widths。
@@ -402,7 +403,7 @@ export function clearTableColumnWidths(state: TableColumnState): TableColumnStat
   return { ...state, widths: {} }
 }
 
-/** 某列当前宽度：固定宽 > 用户覆盖（clamp 64–1200，含固定核心列）> 自适应（无行数据时按表头 + 类型基线） */
+/** 某列当前宽度：固定宽 > 用户覆盖（clamp 64–1200，含固定核心列）> 自适应（无行数据时只按表头 + 显式 minWidth） */
 export function tableColumnWidth(state: TableColumnState, column: TableColumnLike): number {
   return resolveColumnWidth(column, state.widths[column.key], adaptiveColumnWidth(column, []))
 }
@@ -431,7 +432,7 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
   isNarrow?: () => boolean
   /**
    * 已加载行集合（#1175）：自适应列宽只按它测量、**不按可见行**（虚拟表滚动不抖动）；
-   * 缺省 = 无行，只按表头 + 列类型基线。
+   * 缺省 = 无行，只按表头 + 显式 minWidth。
    */
   loadedRows?: MaybeRefOrGetter<readonly TRow[]>
   /** 行 → 该列展示文本（与模板逐字一致；状态列等可返回数组按行取最宽）；缺省 = 不测量行内容 */

@@ -30,7 +30,8 @@ vi.mock('@/api/preferences', () => ({
 // 页面标识 `data-browser:<表名>`），读时经 `normalizeTableColumnState` 规范化。
 //
 // 断言口径：期望宽度用真实公式的手算字面量（jsdom 估算 8px/ASCII、13px/非 ASCII，
-// 内容 + 24px 内边距，夹 64–640）或注入独立 oracle，不照抄实现。
+// 内容宽 = max(表头 + extraHeaderWidth, 已加载行最宽值, 显式 minWidth) + 24px 内边距，
+// 夹 64–640；列类型不参与宽度）或注入独立 oracle，不照抄实现。
 
 const STATE_KEY = 'dztrader:table-column-state:v1'
 const LEGACY_WIDTH_KEY = 'dztrader:data-browser:column-widths:v1'
@@ -161,10 +162,10 @@ describe('dataBrowserColumnWidthMetadata 列元数据（#1178）', () => {
   })
 })
 
-// ===== 默认宽度：表头 + 已加载行最宽值 + 类型基线，夹 64–640 =====
+// ===== 默认宽度：表头 + 已加载行最宽值 + 显式 minWidth，夹 64–640 =====
 
 describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
-  it('按表头 / 已加载行最宽值 / 列类型基线测量，超 640 封顶', () => {
+  it('按表头 / 已加载行最宽值 / 显式 minWidth 测量（列类型不参与），超 640 封顶', () => {
     const probeColumns: DataBrowserWidthColumn[] = [
       col('txt_probe', 'text'),
       col('num_probe', 'real'),
@@ -181,7 +182,7 @@ describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
       num_probe: '1',
       int_probe: '1',
       header_long_col_name: '1',
-      // 26 个 ASCII = 208px（远宽于 96px 表头与 112px real 基线）
+      // 26 个 ASCII = 208px（远宽于 12 字符表头 96px 与显式 minWidth 96px）
       row_wide_col: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
       // 14 个全角字符（成交均价合计金额（含手续费））= 182px
       cjk_col_wide: '成交均价合计金额（含手续费）',
@@ -199,19 +200,19 @@ describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
       adapter: createTableColumnStateAdapter({ storage }),
     })
 
-    // 列类型基线：text 150 / real 112 / integer 96（表头仅 9 字符 = 72px，未超过基线）
-    expect(widths.columnWidthOf(probeColumns[0]!)).toBe(174) // 150 + 24
-    expect(widths.columnWidthOf(probeColumns[1]!)).toBe(136) // 112 + 24
+    // 列类型不参与：表头 9 字符 = 72px < 显式 minWidth 96 → 96 + 24
+    expect(widths.columnWidthOf(probeColumns[0]!)).toBe(120) // 96 + 24
+    expect(widths.columnWidthOf(probeColumns[1]!)).toBe(120) // 96 + 24
     expect(widths.columnWidthOf(probeColumns[2]!)).toBe(120) // 96 + 24
-    // 表头 20 字符 = 160px > real 基线 → 160 + 24
+    // 表头 20 字符 = 160px > 显式 minWidth 96 → 160 + 24
     expect(widths.columnWidthOf(probeColumns[3]!)).toBe(184)
-    // 已加载行最宽值 208px（ASCII 8px）压过表头与基线 → 208 + 24
+    // 已加载行最宽值 208px（ASCII 8px）压过表头与显式 minWidth → 208 + 24
     expect(widths.columnWidthOf(probeColumns[4]!)).toBe(232)
     // 非 ASCII 13px/字符：182px → 182 + 24
     expect(widths.columnWidthOf(probeColumns[5]!)).toBe(206)
     // 超 640 封顶（824 → 640）
     expect(widths.columnWidthOf(probeColumns[6]!)).toBe(640)
-    // 主键徽标 +28：同长 19 字符表头 152px，real 主键 180 + 24 = 204；非主键 152 + 24 = 176
+    // 主键徽标 +28：同长 19 字符表头 152px，主键 152 + 28 = 180 > 显式 minWidth 96 → 180 + 24 = 204；非主键 152 + 24 = 176
     expect(widths.columnWidthOf(probeColumns[7]!)).toBe(204)
     expect(widths.columnWidthOf(probeColumns[8]!)).toBe(176)
     expect(widths.columnWidthOf(probeColumns[7]!) - widths.columnWidthOf(probeColumns[8]!)).toBe(28)
@@ -221,22 +222,22 @@ describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
       expect(width).toBeGreaterThanOrEqual(64)
       expect(width).toBeLessThanOrEqual(640)
     }
-    expect(widths.columnWidthStyle(probeColumns[0]!)).toEqual({ width: '174px' })
+    expect(widths.columnWidthStyle(probeColumns[0]!)).toEqual({ width: '120px' })
     expect(widths.hasOverrides.value).toBe(false)
     expect(storage.raw(STATE_KEY)).toBeUndefined()
   })
 
-  it('无 loadedRows / cellText 时只按表头 + 列类型基线（不测行内容）', () => {
+  it('无 loadedRows / cellText 时只按表头 + 显式 minWidth（不测行内容，列类型不参与）', () => {
     const storage = new MemoryStorage()
     const widths = useDataBrowserColumnWidths({
       tableName: 'width_probe',
       columns: INSTRUMENT_COLUMNS,
       adapter: createTableColumnStateAdapter({ storage }),
     })
-    // instrument_id：表头 13 字符 104 + 主键徽标 28 = 132 < text 基线 150 → 174
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(174)
-    // contract_size：表头 104 < real 基线 112 → 136
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[1]!)).toBe(136)
+    // instrument_id：表头 13 字符 104 + 主键徽标 28 = 132 > 显式 minWidth 96 → 132 + 24 = 156
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(156)
+    // contract_size：表头 104 > 显式 minWidth 96 → 104 + 24 = 128
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[1]!)).toBe(128)
   })
 
   it('measureText / headerFont / cellFont 注入：表头与单元格分别用各自字体测宽', () => {
@@ -257,7 +258,7 @@ describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
       cellFont: '400 12px Probe',
       adapter: createTableColumnStateAdapter({ storage }),
     })
-    // 表头 'h' = 20px；单元格 10 字符 × 10px = 100px > time 基线 88 → 100 + 24
+    // 表头 'h' = 20px；单元格 10 字符 × 10px = 100px > 显式 minWidth 96（列类型不参与）→ 100 + 24
     expect(widths.columnWidthOf(probe)).toBe(124)
     expect(measureText).toHaveBeenCalledWith('h', '500 14px HeaderProbe')
     expect(measureText).toHaveBeenCalledWith('abcdefghij', '400 12px Probe')
@@ -274,16 +275,16 @@ describe('useDataBrowserColumnWidths 默认自适应宽度（#1178）', () => {
       cellText: cellTextOf,
       adapter: createTableColumnStateAdapter({ storage }),
     })
-    expect(widths.columnWidthOf(columns[0]!)).toBe(174) // text 基线 150 + 24
-    expect(widths.columnWidthOf(columns[1]!)).toBe(136) // real 基线 112 + 24
+    expect(widths.columnWidthOf(columns[0]!)).toBe(120) // 显式 minWidth 96 + 24
+    expect(widths.columnWidthOf(columns[1]!)).toBe(120) // 显式 minWidth 96 + 24
 
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), columns[0]!)
-    expect(widths.columnWidthOf(columns[0]!)).toBe(190)
+    expect(widths.columnWidthOf(columns[0]!)).toBe(136)
 
     rows.value = [{ a: 'x'.repeat(100), b: 'y'.repeat(50) }]
     await nextTick()
     // 覆盖不受新数据影响（若是自适应会被 100 字符撑到 640）
-    expect(widths.columnWidthOf(columns[0]!)).toBe(190)
+    expect(widths.columnWidthOf(columns[0]!)).toBe(136)
     // 未覆盖列按新行最宽值重算：50 个 ASCII = 400px → 400 + 24
     expect(widths.columnWidthOf(columns[1]!)).toBe(424)
     expect(widths.hasOverrides.value).toBe(true)
@@ -320,9 +321,9 @@ describe('useDataBrowserColumnWidths cellTitle 截断判定（#1178）', () => {
     expect(widths.cellTitle('', t)).toBeUndefined()
     expect(measureText).toHaveBeenCalledWith('abcdefg', '400 12px Probe')
 
-    // 清掉覆盖后按自适应宽度（real 基线 112 + 24 = 136）：7 字符 70px 不再截断
+    // 清掉覆盖后按自适应宽度（显式 minWidth 96 + 24 = 120）：7 字符 70px 不再截断
     widths.resetColumnWidth(t)
-    expect(widths.columnWidthOf(t)).toBe(136)
+    expect(widths.columnWidthOf(t)).toBe(120)
     expect(widths.cellTitle('abcdefg', t)).toBeUndefined()
   })
 })
@@ -332,14 +333,14 @@ describe('useDataBrowserColumnWidths cellTitle 截断判定（#1178）', () => {
 describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#1178）', () => {
   it('拖拽：拖动中只改内存不落盘，松手写新键标准页条结构；鼠标抬起后解除监听', () => {
     const { storage, widths, instrumentId } = instrumentSetup()
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
     expect(widths.hasOverrides.value).toBe(false)
 
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), instrumentId)
     expect(widths.isResizing.value).toBe(true)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
     // 拖动中（未松手）宽度已变，但不写存储
-    expect(widths.columnWidthOf(instrumentId)).toBe(214)
+    expect(widths.columnWidthOf(instrumentId)).toBe(196)
     expect(storage.raw(STATE_KEY)).toBeUndefined()
     expect(storage.raw(LEGACY_WIDTH_KEY)).toBeUndefined()
 
@@ -348,12 +349,12 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     expect(widths.hasOverrides.value).toBe(true)
     expect(storage.keys()).toEqual([STATE_KEY])
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')).toEqual({
-      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 214 }),
+      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 196 }),
     })
 
     // 鼠标抬起后解除监听：后续 mousemove 不再改宽度
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 400 }))
-    expect(widths.columnWidthOf(instrumentId)).toBe(214)
+    expect(widths.columnWidthOf(instrumentId)).toBe(196)
   })
 
   it('拖拽宽度夹在 64–1200；非左键按下不进入拖拽', () => {
@@ -362,7 +363,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 2 }), instrumentId)
     expect(widths.isResizing.value).toBe(false)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 500 }))
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
 
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), instrumentId)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: -10_000 }))
@@ -377,7 +378,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     const { storage, widths, instrumentId } = instrumentSetup()
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), instrumentId)
     window.dispatchEvent(new MouseEvent('mouseup'))
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
     expect(widths.hasOverrides.value).toBe(false)
     expect(storage.raw(STATE_KEY)).toBeUndefined()
   })
@@ -387,16 +388,16 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     const right = new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true })
     expect(widths.nudgeWidth(right, instrumentId)).toBe(true)
     expect(right.defaultPrevented).toBe(true)
-    expect(widths.columnWidthOf(instrumentId)).toBe(190)
+    expect(widths.columnWidthOf(instrumentId)).toBe(172)
     expect(widths.hasOverrides.value).toBe(true)
-    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ instrument_id: 190 })
+    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ instrument_id: 172 })
 
     expect(widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowLeft' }), instrumentId)).toBe(true)
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
-    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ instrument_id: 174 })
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
+    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ instrument_id: 156 })
 
     expect(widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowUp' }), instrumentId)).toBe(false)
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
   })
 
   it('键盘微调夹在 64–1200', () => {
@@ -418,17 +419,17 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), contractSize)
-    expect(widths.columnWidthOf(instrumentId)).toBe(234)
-    expect(widths.columnWidthOf(contractSize)).toBe(152)
+    expect(widths.columnWidthOf(instrumentId)).toBe(216)
+    expect(widths.columnWidthOf(contractSize)).toBe(144)
 
     widths.resetColumnWidth(instrumentId)
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
-    expect(widths.columnWidthOf(contractSize)).toBe(152)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
+    expect(widths.columnWidthOf(contractSize)).toBe(144)
     expect(widths.hasOverrides.value).toBe(true)
-    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ contract_size: 152 })
+    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ contract_size: 144 })
 
     widths.resetColumnWidth(contractSize)
-    expect(widths.columnWidthOf(contractSize)).toBe(136)
+    expect(widths.columnWidthOf(contractSize)).toBe(128)
     expect(widths.hasOverrides.value).toBe(false)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({})
 
@@ -446,8 +447,8 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     expect(widths.hasOverrides.value).toBe(true)
 
     widths.resetColumnWidths()
-    expect(widths.columnWidthOf(instrumentId)).toBe(174)
-    expect(widths.columnWidthOf(contractSize)).toBe(136)
+    expect(widths.columnWidthOf(instrumentId)).toBe(156)
+    expect(widths.columnWidthOf(contractSize)).toBe(128)
     expect(widths.hasOverrides.value).toBe(false)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({})
   })
@@ -456,10 +457,10 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     const storage = new MemoryStorage()
     const first = instrumentSetup(storage)
     first.widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), first.contractSize)
-    expect(first.widths.columnWidthOf(first.contractSize)).toBe(152)
+    expect(first.widths.columnWidthOf(first.contractSize)).toBe(144)
 
     const refreshed = instrumentSetup(storage)
-    expect(refreshed.widths.columnWidthOf(refreshed.contractSize)).toBe(152)
+    expect(refreshed.widths.columnWidthOf(refreshed.contractSize)).toBe(144)
     expect(refreshed.widths.hasOverrides.value).toBe(true)
   })
 
@@ -467,13 +468,13 @@ describe('useDataBrowserColumnWidths 拖拽 / 键盘 / 重置 / 持久化（#117
     const { storage, widths, instrumentId } = instrumentSetup()
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), instrumentId)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
-    expect(widths.columnWidthOf(instrumentId)).toBe(214)
+    expect(widths.columnWidthOf(instrumentId)).toBe(196)
 
     widths.dispose()
     expect(widths.isResizing.value).toBe(false)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 400 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
-    expect(widths.columnWidthOf(instrumentId)).toBe(214)
+    expect(widths.columnWidthOf(instrumentId)).toBe(196)
     expect(storage.raw(STATE_KEY)).toBeUndefined()
   })
 })
@@ -494,8 +495,8 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
     const { widths, instrumentId, contractSize } = instrumentSetup(storage)
 
     expect(widths.columnWidthOf(instrumentId)).toBe(250)
-    // contract_size 是新列（持久化里没有）→ 回落默认自适应 136；已消失列不生效
-    expect(widths.columnWidthOf(contractSize)).toBe(136)
+    // contract_size 是新列（持久化里没有）→ 回落默认自适应 128；已消失列不生效
+    expect(widths.columnWidthOf(contractSize)).toBe(128)
     expect(widths.hasOverrides.value).toBe(true)
 
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), instrumentId)
@@ -515,7 +516,7 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
       },
     }))
     const stale = instrumentSetup(staleStorage)
-    expect(stale.widths.columnWidthOf(stale.instrumentId)).toBe(174)
+    expect(stale.widths.columnWidthOf(stale.instrumentId)).toBe(156)
     expect(stale.widths.hasOverrides.value).toBe(false)
 
     const badStorage = new MemoryStorage()
@@ -530,7 +531,7 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
     const bad = instrumentSetup(badStorage)
     expect(bad.widths.columnWidthOf(bad.instrumentId)).toBe(1200)
     // 非数字宽度被丢弃 → 回到自适应
-    expect(bad.widths.columnWidthOf(bad.contractSize)).toBe(136)
+    expect(bad.widths.columnWidthOf(bad.contractSize)).toBe(128)
   })
 
   it('旧全局键预置不读入、不迁移旧值、不写旧键；只写新键', () => {
@@ -539,14 +540,14 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
     storage.seed(LEGACY_WIDTH_KEY, legacyRaw)
     const { widths, instrumentId } = instrumentSetup(storage)
 
-    expect(widths.columnWidthOf(instrumentId)).toBe(174) // 不是旧键的 300
+    expect(widths.columnWidthOf(instrumentId)).toBe(156) // 不是旧键的 300
     expect(widths.hasOverrides.value).toBe(false)
 
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), instrumentId)
-    expect(widths.columnWidthOf(instrumentId)).toBe(190)
+    expect(widths.columnWidthOf(instrumentId)).toBe(172)
     expect(storage.raw(LEGACY_WIDTH_KEY)).toBe(legacyRaw)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')).toEqual({
-      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 190 }),
+      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 172 }),
     })
     expect(storage.keys().sort()).toEqual([LEGACY_WIDTH_KEY, STATE_KEY].sort())
   })
@@ -566,9 +567,9 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
       adapter: adapter(),
     })
     first.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), INSTRUMENT_COLUMNS[0]!)
-    expect(first.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
+    expect(first.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
     expect(JSON.parse(storage.raw(`${STATE_KEY}:1`) ?? '{}')[PAGE].widths)
-      .toEqual({ instrument_id: 190 })
+      .toEqual({ instrument_id: 172 })
     expect(storage.raw(`${STATE_KEY}:2`)).toBeUndefined()
     expect(storage.raw(STATE_KEY)).toBeUndefined()
     expect(storage.raw(LEGACY_WIDTH_KEY)).toBeUndefined()
@@ -581,15 +582,15 @@ describe('useDataBrowserColumnWidths 持久化归一化与旧键退役（#1178�
       cellText: cellTextOf,
       adapter: adapter(),
     })
-    expect(second.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(174)
+    expect(second.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(156)
     expect(second.hasOverrides.value).toBe(false)
     second.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), INSTRUMENT_COLUMNS[1]!)
-    expect(second.columnWidthOf(INSTRUMENT_COLUMNS[1]!)).toBe(152)
+    expect(second.columnWidthOf(INSTRUMENT_COLUMNS[1]!)).toBe(144)
     expect(JSON.parse(storage.raw(`${STATE_KEY}:2`) ?? '{}')[PAGE].widths)
-      .toEqual({ contract_size: 152 })
+      .toEqual({ contract_size: 144 })
     // 用户 1 的列宽不被用户 2 覆盖
     expect(JSON.parse(storage.raw(`${STATE_KEY}:1`) ?? '{}')[PAGE].widths)
-      .toEqual({ instrument_id: 190 })
+      .toEqual({ instrument_id: 172 })
   })
 })
 
@@ -609,7 +610,7 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
       adapter: createTableColumnStateAdapter({ storage }),
     })
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), INSTRUMENT_COLUMNS[0]!)
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
     expect(widths.hasOverrides.value).toBe(true)
 
     tableName.value = 'trading_sessions'
@@ -617,18 +618,18 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
     rows.value = SESSION_ROWS
     await nextTick()
     // sessions 用它自己的默认宽度，不读 instruments 的覆盖
-    expect(widths.columnWidthOf(SESSION_COLUMNS[0]!)).toBe(174)
-    expect(widths.columnWidthOf(SESSION_COLUMNS[1]!)).toBe(174)
+    expect(widths.columnWidthOf(SESSION_COLUMNS[0]!)).toBe(120)
+    expect(widths.columnWidthOf(SESSION_COLUMNS[1]!)).toBe(120)
     expect(widths.hasOverrides.value).toBe(false)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')).toEqual({
-      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 190 }),
+      [PAGE]: columnState(['instrument_id', 'contract_size'], { instrument_id: 172 }),
     })
 
     tableName.value = 'instruments'
     columns.value = INSTRUMENT_COLUMNS
     rows.value = INSTRUMENT_ROWS
     await nextTick()
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
     expect(widths.hasOverrides.value).toBe(true)
   })
 
@@ -643,22 +644,22 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
       adapter: createTableColumnStateAdapter({ storage }),
     })
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), INSTRUMENT_COLUMNS[0]!)
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
 
     const extraColumn = col('extra_col', 'real')
     columns.value = [...INSTRUMENT_COLUMNS, extraColumn]
     await nextTick()
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
-    // 新增列不在持久化里 → 回落自适应（real 基线 112 + 24）
-    expect(widths.columnWidthOf(extraColumn)).toBe(136)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
+    // 新增列不在持久化里 → 回落自适应（显式 minWidth 96 + 24）
+    expect(widths.columnWidthOf(extraColumn)).toBe(120)
 
     columns.value = [INSTRUMENT_COLUMNS[0]!]
     await nextTick()
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(190)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(172)
     // 写回按当前列集合归一化：contract_size 已从 order / visible / widths 丢弃
     widths.nudgeWidth(new KeyboardEvent('keydown', { key: 'ArrowRight' }), INSTRUMENT_COLUMNS[0]!)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')).toEqual({
-      [PAGE]: columnState(['instrument_id'], { instrument_id: 206 }),
+      [PAGE]: columnState(['instrument_id'], { instrument_id: 188 }),
     })
   })
 
@@ -676,7 +677,7 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
       cellText: cellTextOf,
       adapter: createTableColumnStateAdapter({ storage }),
     })
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(174)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(156)
     expect(widths.hasOverrides.value).toBe(false)
 
     const before = storage.raw(STATE_KEY)
@@ -703,7 +704,7 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
     })
     widths.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), INSTRUMENT_COLUMNS[0]!)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
-    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(214)
+    expect(widths.columnWidthOf(INSTRUMENT_COLUMNS[0]!)).toBe(196)
     expect(widths.isResizing.value).toBe(true)
 
     tableName.value = 'trading_sessions'
@@ -713,7 +714,7 @@ describe('useDataBrowserColumnWidths 切表与生命周期（#1178）', () => {
     expect(widths.isResizing.value).toBe(false)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 400 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
-    expect(widths.columnWidthOf(SESSION_COLUMNS[0]!)).toBe(174)
+    expect(widths.columnWidthOf(SESSION_COLUMNS[0]!)).toBe(120)
     expect(storage.raw(STATE_KEY)).toBeUndefined()
   })
 })

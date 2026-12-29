@@ -4,11 +4,13 @@
  *
  * ## 口径（三条）
  *
- * 1. **默认（自适应）宽度**：`clamp(max(表头宽, 已加载行该列最宽值, 列最小宽) + 内边距, 64px, 640px)`。
+ * 1. **默认（自适应）宽度**：`clamp(ceil(max(表头宽 + extraHeaderWidth, 已加载行该列最宽值, 显式 minWidth)
+ *    + 内边距), 64px, 640px)`。
  *    - 只按传入的**已加载行集合**测量、不按可见行（虚拟表滚动时列宽不抖动）；
  *    - 浏览器用 canvas `measureText` 按表格实际字体测量；无 canvas 环境（jsdom / SSR）回落
  *      `estimateTextWidth` 的确定性估算（ASCII 8px、非 ASCII 13px），保证单测与旧行为数值一致；
- *    - 列最小宽 = `max(声明 minWidth, 列 kind 的类型基线)`：无行数据时默认宽度与既有行为一致。
+ *    - 列最小宽 = 显式声明的 `minWidth`（缺省 0）；列类型 `kind` 只作列元数据保留，
+ *      不参与默认宽 / 最小宽计算（无行数据时只按表头 + 显式 `minWidth`）。
  * 2. **用户覆盖**：范围 `clamp(64px, 1200px)`（`COLUMN_WIDTH_OVERRIDE_MIN/MAX`），步长 16px；
  *    覆盖优先于自适应，且不随新数据变化（覆盖只由拖拽 / 键盘 / 重置改变）。
  * 3. **固定宽列**：声明有效 `fixedWidth` 的列（工具列 / 操作列）直接返回该宽度（只取整、
@@ -23,7 +25,7 @@
  * 不得再写第二套宽度算术。
  */
 
-/** 列类型：决定默认基线宽度（**只影响缺省最小宽**，被拖拽覆盖后不再参与） */
+/** 列类型元数据：保留类型信息，不参与默认宽 / 最小宽计算（#1275） */
 export type ColumnWidthKind = 'text' | 'code' | 'integer' | 'real' | 'date' | 'time'
 
 /** 自适应宽度下限（px）：再窄连「主键」徽标和 4 个汉字都放不下 */
@@ -38,16 +40,6 @@ export const COLUMN_WIDTH_OVERRIDE_MAX = 1200
 export const COLUMN_WIDTH_STEP = 16
 /** 单元格左右留白（由列宽承担：`内容宽 + 24`） */
 export const COLUMN_CELL_HORIZONTAL_PADDING = 24
-
-/** 各列类型的缺省最小宽度（短表头 / 无行数据时的默认宽度由它兜底，沿用既有基线） */
-export const COLUMN_KIND_MIN_WIDTHS: Readonly<Record<ColumnWidthKind, number>> = {
-  text: 150,
-  code: 110,
-  real: 112,
-  integer: 96,
-  date: 104,
-  time: 88,
-}
 
 /** 仪表盘表头字体（11px / 500；与 dashboard.css 表头渲染一致） */
 export const DEFAULT_COLUMN_HEADER_FONT = '500 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
@@ -83,7 +75,8 @@ const COLUMN_TEXT_MEASURE_CACHE_LIMIT = 4096
 /**
  * 列宽推导的输入（与具体页面无关的列元数据）：
  * - `key` 是持久化身份（页面内唯一）；`label` 是表头文本（参与默认宽度测量）；
- * - `kind` 决定缺省最小宽；`minWidth` 声明最小控件宽；`fixedWidth` 固定宽（工具列 / 固定列）；
+ * - `kind` 是列类型元数据（不参与列宽算术）；`minWidth` 是唯一列最小宽来源；
+ *   `fixedWidth` 固定宽（工具列 / 固定列）；
  * - `extraHeaderWidth` 给表头追加额外宽度（如数据浏览器的主键徽标）；
  * - `defaultVisible` 缺省 true，决定默认状态与规范化里新列 / 缺失列的可见性。
  */
@@ -201,12 +194,9 @@ export function fixedColumnWidth(column: ColumnWidthMetadata): number | null {
   return Math.round(fixed)
 }
 
-/** 列的最小宽 = max(声明 minWidth, 列 kind 的类型基线)；两者都没有 = 0 */
+/** 列的最小宽 = 显式声明的 `minWidth`（缺省 0）；列类型 `kind` 不参与 */
 export function columnMinWidth(column: ColumnWidthMetadata): number {
-  const declared = column.minWidth ?? 0
-  const kind = column.kind
-  const kindMin = kind === undefined ? 0 : COLUMN_KIND_MIN_WIDTHS[kind]
-  return Math.max(declared, kindMin)
+  return column.minWidth ?? 0
 }
 
 /** 单元格文本按行取最宽（数组 = 多行，取最宽那一行；字符串即单行） */
@@ -231,7 +221,7 @@ function isEmptyCellText(text: ColumnCellText): boolean {
 
 /**
  * 自适应列宽：固定宽列直接返回固定宽（只取整、不夹 64–640）；否则按
- * `max(表头宽 + extraHeaderWidth, 已加载行最宽值, 列最小宽) + 24` 再夹 64–640。
+ * `clamp(ceil(max(表头宽 + extraHeaderWidth, 已加载行最宽值, 显式 minWidth) + 内边距), 64, 640)`。
  *
  * 内容宽 + 内边距**向上取整**（不是四舍五入）：默认列宽的实际可用内容宽 = `width − padding`
  * 必须 ≤ 测得的文本宽，否则小数测宽（如 canvas 的 137.27px）在 round 后会小于文本宽，

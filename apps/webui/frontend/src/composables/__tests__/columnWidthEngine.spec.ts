@@ -5,7 +5,6 @@ import {
   ADAPTIVE_COLUMN_WIDTH_MAX,
   ADAPTIVE_COLUMN_WIDTH_MIN,
   COLUMN_CELL_HORIZONTAL_PADDING,
-  COLUMN_KIND_MIN_WIDTHS,
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   COLUMN_WIDTH_STEP,
@@ -33,7 +32,8 @@ import { useColumnWidths } from '../useColumnWidths'
 
 // 共享列宽引擎（#1175 / ADR 0095）：纯函数测量 / 规范化 / 截断判定 + 受控 composable。
 // 判定重点：
-// - 自适应公式 = clamp(max(表头, 已加载行该列最宽值, 列最小宽) + 24, 64, 640)；只按传入行集合；
+// - 自适应公式 = clamp(ceil(max(表头 + extraHeaderWidth, 已加载行该列最宽值, 显式 minWidth) + 内边距), 64, 640)；
+//   kind 不参与宽度算术，只按传入行集合；
 // - 固定宽列不参与自适应 / 拖拽 / 覆盖；覆盖区间 64–1200 优先于自适应；
 // - 测量函数可注入（单测用独立 oracle：每字符 10px），无 canvas 环境（jsdom）确定性估算回落；
 // - 截断判定 = 测宽 > 可用内容宽（width - 24），空文本恒 false。
@@ -66,12 +66,6 @@ describe('columnWidthEngine 常量与默认字体', () => {
     expect(COLUMN_WIDTH_OVERRIDE_MAX).toBe(1200)
     expect(COLUMN_WIDTH_STEP).toBe(16)
     expect(COLUMN_CELL_HORIZONTAL_PADDING).toBe(24)
-  })
-
-  it('列类型基线沿用既有数值（无行数据时默认宽度与既有行为一致）', () => {
-    expect(COLUMN_KIND_MIN_WIDTHS).toEqual({
-      text: 150, code: 110, real: 112, integer: 96, date: 104, time: 88,
-    })
   })
 
   it('默认字体对应仪表盘表头 11px/500、单元格 15px/400', () => {
@@ -197,16 +191,14 @@ describe('clampAdaptiveColumnWidth / clampColumnWidthOverride 规范化', () => 
 })
 
 describe('columnMinWidth / fixedColumnWidth', () => {
-  it('列最小宽 = max(声明 minWidth, kind 类型基线)；都没有 = 0', () => {
-    expect(columnMinWidth(column({ key: 'a' }))).toBe(150)
-    expect(columnMinWidth(column({ key: 'a', kind: 'code' }))).toBe(110)
-    expect(columnMinWidth(column({ key: 'a', kind: 'time' }))).toBe(88)
+  it('列最小宽 = 显式声明的 minWidth（缺省 0）；列类型 kind 不参与', () => {
+    expect(columnMinWidth(column({ key: 'a' }))).toBe(0)
+    expect(columnMinWidth(column({ key: 'a', kind: 'code' }))).toBe(0)
+    expect(columnMinWidth(column({ key: 'a', kind: 'time' }))).toBe(0)
     expect(columnMinWidth({ key: 'a', label: 'a' })).toBe(0)
     expect(columnMinWidth({ key: 'a', label: 'a', minWidth: 60 })).toBe(60)
-    // 声明的 minWidth 比类型基线大时取声明值
     expect(columnMinWidth({ key: 'a', label: 'a', kind: 'integer', minWidth: 160 })).toBe(160)
-    // 声明值比类型基线小仍取类型基线（max）
-    expect(columnMinWidth({ key: 'a', label: 'a', kind: 'code', minWidth: 40 })).toBe(110)
+    expect(columnMinWidth({ key: 'a', label: 'a', kind: 'code', minWidth: 40 })).toBe(40)
   })
 
   it('合法固定宽：有限且 > 0 → 取整；未声明 / NaN / 0 / 负数 = null', () => {
@@ -220,16 +212,27 @@ describe('columnMinWidth / fixedColumnWidth', () => {
 })
 
 describe('adaptiveColumnWidth 默认宽度公式', () => {
-  it('无行数据：只按表头 + 类型基线（短表头 = 类型基线 + 24）', () => {
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'text' }), [], { measureText: TEN_PER_CHAR })).toBe(150 + 24)
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'code' }), [], { measureText: TEN_PER_CHAR })).toBe(110 + 24)
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'real' }), [], { measureText: TEN_PER_CHAR })).toBe(112 + 24)
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'integer' }), [], { measureText: TEN_PER_CHAR })).toBe(96 + 24)
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'date' }), [], { measureText: TEN_PER_CHAR })).toBe(104 + 24)
-    expect(adaptiveColumnWidth(column({ key: 'a', kind: 'time' }), [], { measureText: TEN_PER_CHAR })).toBe(88 + 24)
+  it('kind 无关：同一表头 / 行值下不同列类型得到相同宽度', () => {
+    const kinds: readonly ColumnWidthKind[] = ['text', 'code', 'integer', 'real', 'date', 'time']
+    for (const kind of kinds) {
+      expect(adaptiveColumnWidth(
+        column({ key: 'a', label: 'abcdefghij', kind }),
+        ['x'.repeat(20)],
+        { measureText: TEN_PER_CHAR },
+      )).toBe(200 + 24)
+    }
   })
 
-  it('表头参与：长表头超过类型基线时把列撑宽（表头 20 字符 = 200 + 24）', () => {
+  it('无行数据：只按表头 + 显式 minWidth；短表头夹到 64', () => {
+    expect(adaptiveColumnWidth(column({ key: 'a', label: 'a', kind: 'text' }), [], { measureText: TEN_PER_CHAR })).toBe(64)
+    expect(adaptiveColumnWidth(column({ key: 'b', label: 'b', kind: 'code' }), [], { measureText: TEN_PER_CHAR })).toBe(64)
+    expect(adaptiveColumnWidth(column({ key: 'c', label: 'h'.repeat(20), kind: 'date' }), [], { measureText: TEN_PER_CHAR }))
+      .toBe(200 + 24)
+    expect(adaptiveColumnWidth(column({ key: 'd', label: 'a', kind: 'integer', minWidth: 180 }), [], { measureText: TEN_PER_CHAR }))
+      .toBe(180 + 24)
+  })
+
+  it('表头参与：长表头把列撑宽（表头 20 字符 = 200 + 24）', () => {
     const wideLabel = adaptiveColumnWidth(
       column({ key: 'a', label: 'h'.repeat(20), kind: 'code' }),
       [],
@@ -238,9 +241,10 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     expect(wideLabel).toBe(200 + 24)
   })
 
-  it('已加载行最宽值参与：超过表头与类型基线时按行值 + 24', () => {
+  it('已加载行最宽值参与：超过表头时按行值 + 24', () => {
     const columnMeta = column({ key: 'a', label: '短', kind: 'code' })
-    expect(adaptiveColumnWidth(columnMeta, ['abcdefghij'], { measureText: TEN_PER_CHAR })).toBe(110 + 24)
+    // '短' 10；行 'abcdefghij' 100 → max(10, 100) + 24
+    expect(adaptiveColumnWidth(columnMeta, ['abcdefghij'], { measureText: TEN_PER_CHAR })).toBe(100 + 24)
     expect(adaptiveColumnWidth(columnMeta, ['a', 'x'.repeat(20), 'bx'], { measureText: TEN_PER_CHAR }))
       .toBe(200 + 24)
   })
@@ -248,10 +252,10 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
   it('数组单元格按行取最宽（不累加）', () => {
     const columnMeta = column({ key: 'a', label: '状态', kind: 'integer' })
     const values: ColumnCellText[] = [['已登录', '结算单未确认'], ['未启动']]
-    // 最宽行 = '结算单未确认' 6 字符 = 60 → max(60, 类型基线 96) + 24
+    // 表头 '状态' 20；最宽行 = '结算单未确认' 6 字符 = 60 → max(20, 60) + 24
     expect(adaptiveColumnWidth(columnMeta, values, { measureText: TEN_PER_CHAR }))
-      .toBe(96 + 24)
-    // 行内一行超过基线时按最宽行
+      .toBe(60 + 24)
+    // 行内一行超过表头时按最宽行
     expect(adaptiveColumnWidth(columnMeta, [['abc', 'x'.repeat(20)]], { measureText: TEN_PER_CHAR }))
       .toBe(200 + 24)
   })
@@ -261,7 +265,7 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR })).toBe(640)
     expect(adaptiveColumnWidth(column({ key: 'b', label: 'b' }), ['x'.repeat(200)], { measureText: TEN_PER_CHAR }))
       .toBe(640)
-    // 刚好 616 + 24 = 640 不触发上限截断
+    // 接近上限：610 + 24 = 634 不触发封顶
     expect(adaptiveColumnWidth(column({ key: 'c', label: 'c' }), ['x'.repeat(61)], { measureText: TEN_PER_CHAR }))
       .toBe(610 + 24)
   })
@@ -270,23 +274,37 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     const base = column({ key: 'a', label: 'h'.repeat(10), kind: 'code' })
     const plain = adaptiveColumnWidth(base, [], { measureText: TEN_PER_CHAR })
     const withBadge = adaptiveColumnWidth({ ...base, extraHeaderWidth: 28 }, [], { measureText: TEN_PER_CHAR })
-    expect(plain).toBe(110 + 24)
+    expect(plain).toBe(100 + 24)
     expect(withBadge).toBe(100 + 28 + 24)
   })
 
-  it('声明 minWidth 大时提高内容宽（minWidth 优先于类型基线）', () => {
+  it('显式 minWidth 抬高内容宽；它是唯一最小宽来源（kind 不参与取大）', () => {
     const columnMeta = column({ key: 'a', label: 'a', kind: 'integer', minWidth: 180 })
     expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR })).toBe(180 + 24)
+    // minWidth 小于表头 / 行值时不影响内容宽
+    expect(adaptiveColumnWidth(
+      column({ key: 'b', label: 'h'.repeat(20), kind: 'code', minWidth: 40 }),
+      [],
+      { measureText: TEN_PER_CHAR },
+    )).toBe(200 + 24)
+    // 显式 minWidth 40 + 24 = 64：只由 minWidth 托底
+    expect(adaptiveColumnWidth(
+      column({ key: 'c', label: 'a', kind: 'integer', minWidth: 40 }),
+      [],
+      { measureText: TEN_PER_CHAR },
+    )).toBe(64)
   })
 
   it('horizontalPadding 可覆盖内边距（原生 .ds-table 20px）：表头 / 行宽与截断判定同源', () => {
-    const columnMeta = column({ key: 'a', label: '短', kind: 'text' })
+    const columnMeta = column({ key: 'a', label: '短', kind: 'text', minWidth: 100 })
     expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR, horizontalPadding: 20 }))
-      .toBe(150 + 20)
-    expect(adaptiveColumnWidth(columnMeta, ['x'.repeat(20)], {
+      .toBe(100 + 20)
+    // 缺省 24
+    expect(adaptiveColumnWidth(columnMeta, [], { measureText: TEN_PER_CHAR })).toBe(100 + 24)
+    expect(adaptiveColumnWidth(columnMeta, ['x'.repeat(40)], {
       measureText: TEN_PER_CHAR,
       horizontalPadding: 20,
-    })).toBe(200 + 20)
+    })).toBe(400 + 20)
     // 截断判定沿用同一内边距：width 100 - 20 = 80，8 字符 80 不截断
     expect(columnTextTruncated('x'.repeat(8), 100, { measureText: TEN_PER_CHAR, horizontalPadding: 20 }))
       .toBe(false)
@@ -320,9 +338,9 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
     const wideFixed = column({ key: 'core', label: '合约代码', kind: 'text', fixedWidth: 900 })
     expect(adaptiveColumnWidth(wideFixed, [], { measureText: TEN_PER_CHAR })).toBe(900)
     expect(adaptiveColumnWidth({ ...fixed, fixedWidth: 36.6 }, [], { measureText: TEN_PER_CHAR })).toBe(37)
-    // 非法固定宽（NaN）回退普通自适应公式
+    // 非法固定宽（NaN）回退普通自适应公式：label '选择' 20 + 24 → 44 → 夹到 64
     expect(adaptiveColumnWidth({ ...fixed, fixedWidth: Number.NaN }, [], { measureText: TEN_PER_CHAR }))
-      .toBe(110 + 24)
+      .toBe(64)
   })
 
   it('测量接收表头 / 单元格字体（默认取仪表盘字体；可覆盖）', () => {
@@ -351,9 +369,9 @@ describe('adaptiveColumnWidth 默认宽度公式', () => {
 
   it('缺省测量（jsdom 估算回落）与独立估算 oracle 一致', () => {
     const columnMeta = column({ key: 'a', label: '账户', kind: 'code' })
-    // 表头 '账户' = 26 < 110 → 110 + 24；行值 'acc_a' 40 / '超长账户名' 65 均 < 110
-    expect(adaptiveColumnWidth(columnMeta, ['acc_a', '超长账户名'])).toBe(134)
-    // 行值 'x'.repeat(80) = 640 > 110 → 640 + 24 = 664 → 封顶 640
+    // 表头 '账户' = 26；行值 'acc_a' 40 / '超长账户名' 65 → max(26, 40, 65) + 24 = 89
+    expect(adaptiveColumnWidth(columnMeta, ['acc_a', '超长账户名'])).toBe(89)
+    // 行值 'x'.repeat(80) = 640 → 640 + 24 = 664 → 封顶 640
     expect(adaptiveColumnWidth(columnMeta, ['x'.repeat(80)])).toBe(640)
   })
 })
@@ -374,9 +392,9 @@ describe('computeAdaptiveColumnWidths 批量计算（只按传入的已加载行
       measureText: TEN_PER_CHAR,
     })
     expect([...widths.keys()]).toEqual(['date', 'account', 'select'])
-    // date: 行 '2026-12-27' 10 字符 = 100 < 104 基线 → 104 + 24
-    expect(widths.get('date')).toBe(104 + 24)
-    // account: 行 20 字符 = 200 > 110 → 200 + 24
+    // date: 表头 '日期' 20；行 '2026-12-27' 10 字符 = 100 → 100 + 24
+    expect(widths.get('date')).toBe(100 + 24)
+    // account: 表头 20；行 20 字符 = 200 → 200 + 24
     expect(widths.get('account')).toBe(200 + 24)
     expect(widths.get('select')).toBe(24)
   })
@@ -386,15 +404,17 @@ describe('computeAdaptiveColumnWidths 批量计算（只按传入的已加载行
     const subsetWidths = computeAdaptiveColumnWidths(columns, subset, (row, col) => row.cells[col.key] ?? '', {
       measureText: TEN_PER_CHAR,
     })
-    expect(subsetWidths.get('account')).toBe(110 + 24)
+    // 表头 '账户' 20；子集行 'acc_a' 5 字符 = 50 → 50 + 24
+    expect(subsetWidths.get('account')).toBe(50 + 24)
     const emptyWidths = computeAdaptiveColumnWidths<TestColumn, TestRow>(
       columns,
       [],
       (row, col) => row.cells[col.key] ?? '',
       { measureText: TEN_PER_CHAR },
     )
-    expect(emptyWidths.get('account')).toBe(110 + 24)
-    expect(emptyWidths.get('date')).toBe(104 + 24)
+    // 无行数据：只按表头（20）+ 24 → 44 → 夹到 64
+    expect(emptyWidths.get('account')).toBe(64)
+    expect(emptyWidths.get('date')).toBe(64)
   })
 
   it('cellText 收到 (row, column) 并以列元数据测量（列集合变化 → 结果随之变化）', () => {
@@ -410,15 +430,16 @@ describe('computeAdaptiveColumnWidths 批量计算（只按传入的已加载行
       [1, 'account'], [2, 'account'],
       [1, 'select'], [2, 'select'],
     ])
-    // 'acct-1' 6 字符 = 60 < 110 → 110 + 24
-    expect(widths.get('account')).toBe(110 + 24)
+    // 表头 20；'acct-1' 6 字符 = 60 → 60 + 24
+    expect(widths.get('account')).toBe(60 + 24)
 
     const longerColumns: readonly TestColumn[] = [
       ...columns,
       { key: 'extra', label: '附加列', kind: 'text' },
     ]
     const longer = computeAdaptiveColumnWidths(longerColumns, rows, () => '', { measureText: TEN_PER_CHAR })
-    expect(longer.get('extra')).toBe(150 + 24)
+    // 表头 '附加列' 30 + 24 = 54 → 夹到 64
+    expect(longer.get('extra')).toBe(64)
   })
 })
 
@@ -534,9 +555,10 @@ describe('useColumnWidths 共享列宽 composable', () => {
 
   it('自适应宽度按 columns + loadedRows 计算一次；computed 结果随行 / 列变化重算', () => {
     const { controller, rowsRef, columnsRef } = setup()
-    expect(controller.adaptiveWidthOf(COLUMNS[0]!)).toBe(104 + 24)
-    // price 行值 '1' 太短 → 基线 112 + 24
-    expect(controller.adaptiveWidthOf(COLUMNS[1]!)).toBe(112 + 24)
+    // date 表头 '日期' 20 + 24 = 44 → 夹到 64（无 date 行值）
+    expect(controller.adaptiveWidthOf(COLUMNS[0]!)).toBe(64)
+    // price 表头 '价格' 20；行值 '1' / '2' 均 10 → 20 + 24 = 44 → 夹到 64
+    expect(controller.adaptiveWidthOf(COLUMNS[1]!)).toBe(64)
     expect(controller.adaptiveWidths.value.get('select')).toBe(24)
 
     // 新数据到达：更长的 price 值把自适应该列撑宽
@@ -545,13 +567,13 @@ describe('useColumnWidths 共享列宽 composable', () => {
 
     // 列集合变化：新增列 / 标签变长时重算
     columnsRef.value = [...COLUMNS, { key: 'extra', label: '附加', kind: 'text' }]
-    expect(controller.adaptiveWidths.value.get('extra')).toBe(150 + 24)
+    expect(controller.adaptiveWidths.value.get('extra')).toBe(64)
   })
 
   it('columnWidthOf：覆盖优先于自适应，固定宽列压过覆盖', () => {
     const { controller } = setup({ initial: { price: 260, select: 300 } })
     expect(controller.columnWidthOf(COLUMNS[1]!)).toBe(260)
-    expect(controller.adaptiveWidthOf(COLUMNS[1]!)).toBe(112 + 24)
+    expect(controller.adaptiveWidthOf(COLUMNS[1]!)).toBe(64)
     // 固定宽列忽略覆盖
     expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(24)
     expect(controller.hasOverrides.value).toBe(true)
@@ -583,7 +605,7 @@ describe('useColumnWidths 共享列宽 composable', () => {
   it('拖动中只更新内存（persist=false）且宽度 clamp 64–1200；松手落盘 persist=true', () => {
     const { controller, overrides, commits } = setup()
     const price = COLUMNS[1]!
-    const start = controller.columnWidthOf(price) // 112 + 24
+    const start = controller.columnWidthOf(price) // 64
     controller.startResize(mouseDown(100), price)
 
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
@@ -622,7 +644,7 @@ describe('useColumnWidths 共享列宽 composable', () => {
   it('键盘 ArrowRight / ArrowLeft ±16px 立即 persist；其它键与固定宽列返回 false', () => {
     const { controller, commits } = setup()
     const price = COLUMNS[1]!
-    const start = controller.columnWidthOf(price) // 136
+    const start = controller.columnWidthOf(price) // 64
 
     const right = keydown('ArrowRight')
     expect(controller.nudgeWidth(right, price)).toBe(true)
@@ -661,7 +683,7 @@ describe('useColumnWidths 共享列宽 composable', () => {
     controller.resetWidth(COLUMNS[1]!)
     expect(overrides.value).toEqual({ date: 160 })
     expect(commits).toEqual([{ next: { date: 160 }, persist: true }])
-    expect(controller.columnWidthOf(COLUMNS[1]!)).toBe(112 + 24)
+    expect(controller.columnWidthOf(COLUMNS[1]!)).toBe(64)
 
     commits.length = 0
     controller.resetWidth(COLUMNS[1]!)

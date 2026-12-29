@@ -1964,18 +1964,21 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
     const w = await mountView(true)
 
-    // name(code 110)：行最宽 custom_alpha/stg_disabled = 12×8=96 < 110 → 110+20=130
-    // kind(text 150)：Python SDK 未就绪 = 6×8+8+3×8+8+3×13=127 < 150 → 150+20=170
-    // state / message(text 150) = 170；pid(integer 96) = 96+20=116；actions 固定 420
-    expect(headerStyles(w)).toEqual(['130px', '170px', '170px', '116px', '170px', '420px'])
-    expect(cellStyles(w, 'custom_alpha')).toEqual(['130px', '170px', '170px', '116px', '170px', '420px'])
+    // 新口径：显式 minWidth 是唯一最小宽来源，列类型 kind 不参与宽度
+    // name：表头「策略 ID」=2×13+8+2×8=50；行最宽 custom_alpha/stg_disabled=12×8=96；minWidth 0 → 96+20=116
+    // kind：表头「类型」=2×13=26；行最宽「Python SDK 未就绪」=6×8+8+3×8+8+3×13=127；minWidth 140 → 140+20=160
+    // state：minWidth 148（行文案均小于 148）→ 148+20=168
+    // pid：表头 'PID'=3×8=24；行最宽 '4321'=4×8=32 → 32+20=52 夹到下限 64
+    // message：表头「状态说明」=4×13=52；行最宽 'running ok'=10×8=80 → 80+20=100；actions 固定 420
+    expect(headerStyles(w)).toEqual(['116px', '160px', '168px', '64px', '100px', '420px'])
+    expect(cellStyles(w, 'custom_alpha')).toEqual(['116px', '160px', '168px', '64px', '100px', '420px'])
 
     const expectedHandles: Array<[string, string, number]> = [
-      ['name', '策略 ID', 130],
-      ['kind', '类型', 170],
-      ['state', '状态', 170],
-      ['pid', 'PID', 116],
-      ['message', '状态说明', 170],
+      ['name', '策略 ID', 116],
+      ['kind', '类型', 160],
+      ['state', '状态', 168],
+      ['pid', 'PID', 64],
+      ['message', '状态说明', 100],
     ]
     for (const [key, label, width] of expectedHandles) {
       const handle = w.find(`[data-test="strategy-resize-${key}"]`)
@@ -2016,11 +2019,11 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     expect(pageWidths()).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerStyles(w)[3]).toBe('132px')
+    expect(headerStyles(w)[3]).toBe('80px')
     expect((row(w, 'stg_beta').find('[data-test="strategy-pid"]').element as HTMLElement).style.width)
-      .toBe('132px')
-    expect(handle().attributes('aria-valuenow')).toBe('132')
-    expect(pageWidths()).toEqual({ pid: 132 })
+      .toBe('80px')
+    expect(handle().attributes('aria-valuenow')).toBe('80')
+    expect(pageWidths()).toEqual({ pid: 80 })
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
     expect(stored[PAGE_ID]).toMatchObject({
       version: 1,
@@ -2028,7 +2031,7 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerStyles(w)[3]).toBe('116px')
+    expect(headerStyles(w)[3]).toBe('64px')
     // 连续 ArrowLeft 夹到 64；连续 ArrowRight 夹到 1200
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerStyles(w)[3]).toBe('64px')
@@ -2050,13 +2053,13 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
     const w = await mountView(true)
     await w.find('[data-test="strategy-resize-name"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerStyles(w)[0]).toBe('146px')
-    expect(pageWidths()).toEqual({ name: 146 })
+    expect(headerStyles(w)[0]).toBe('132px')
+    expect(pageWidths()).toEqual({ name: 132 })
 
     await w.find('[data-test="strategy-resize-name"]').trigger('dblclick')
-    expect(headerStyles(w)[0]).toBe('130px')
+    expect(headerStyles(w)[0]).toBe('116px')
     expect(pageWidths()).toEqual({})
-    expect(w.find('[data-test="strategy-resize-name"]').attributes('aria-valuenow')).toBe('130')
+    expect(w.find('[data-test="strategy-resize-name"]').attributes('aria-valuenow')).toBe('116')
     w.unmount()
   })
 
@@ -2072,7 +2075,7 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
 
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
     const readonly = await mountView(false)
-    expect(headerStyles(readonly)).toEqual(['130px', '170px', '170px', '116px', '170px'])
+    expect(headerStyles(readonly)).toEqual(['116px', '160px', '168px', '64px', '100px'])
     expect(readonly.findAll('[data-test="strategy-table"] [role="separator"]')).toHaveLength(5)
     readonly.unmount()
   })

@@ -181,8 +181,8 @@ function transferKey(row: TdTransferSerialRow): string {
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'time', label: '时间', className: 'td-transfer__col td-transfer__col--time', kind: 'time' },
-  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式最小宽
-  // （64 ≤ code 基线 110，本票宽度不变）。
+  // 账户名称列是 `TdAccountCell` 按钮（名称 + 12px 信息图标 + 4px gap）：复合列显式 minWidth
+  // （显式 minWidth 是唯一列最小宽来源，列类型不参与宽度）。
   { key: 'account', label: '账户名称', className: 'td-transfer__col td-transfer__col--account', kind: 'code', minWidth: 64 },
   { key: 'accountId', label: '账户 ID', className: 'td-transfer__col td-transfer__col--account-id', kind: 'code' },
   { key: 'direction', label: '方向', className: 'td-transfer__col td-transfer__col--direction', kind: 'integer' },

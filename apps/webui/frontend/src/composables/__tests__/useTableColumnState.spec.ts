@@ -405,7 +405,7 @@ describe('列宽变换与默认宽度', () => {
     expect(setTableColumnWidth(base, 'date', 212.6).widths.date).toBe(213)
   })
 
-  it('未覆盖的列返回类型基线自适应宽度；覆盖后返回覆盖值', () => {
+  it('未覆盖的列返回默认自适应宽度；覆盖后返回覆盖值', () => {
     const dateColumn = COLUMNS[0]!
     const auto = tableColumnWidth(base, dateColumn)
     expect(auto).toBeGreaterThan(0)
@@ -1231,7 +1231,7 @@ describe('#1175 fixedWidth 固定宽列', () => {
       { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
       dateColumn,
     )).toBe(true)
-    expect(controller.state.value.widths).toEqual({ date: 104 + 24 + COLUMN_WIDTH_STEP })
+    expect(controller.state.value.widths).toEqual({ date: 64 + COLUMN_WIDTH_STEP })
   })
 })
 
@@ -1240,7 +1240,7 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     id: number
     cells: Record<string, string>
   }
-  /** 独立 oracle：每字符 10px；列宽 = clamp(max(表头, 行最宽, 类型基线) + 24, 64, 640) */
+  /** 独立 oracle：每字符 10px；列宽 = clamp(max(表头, 行最宽, 显式 minWidth) + 24, 64, 640) */
   const measure = (text: string): number => text.length * 10
 
   function setupAdaptive(columns: Ref<readonly TestColumn[]>, rows: Ref<readonly TestRow[]>) {
@@ -1258,15 +1258,15 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     return { storage, controller }
   }
 
-  it('无行数据：按表头 + 类型基线（日期 104+24 / 时间 88+24 / 账户 code 110+24 / 价格 real 112+24）', () => {
+  it('无行数据：按表头 + 显式 minWidth（列类型不参与；日期/时间/价格 20+24 夹 64，账户名称 40+24=64，账户 ID 50+24=74）', () => {
     const columns = ref<readonly TestColumn[]>(COLUMNS)
     const rows = ref<readonly TestRow[]>([])
     const { controller } = setupAdaptive(columns, rows)
     expect(COLUMNS.map(column => controller.columnWidthOf(column))).toEqual([
-      128, 112, 134, 134, 136,
+      64, 64, 64, 74, 64,
     ])
     expect(COLUMNS.map(column => controller.adaptiveWidthOf(column))).toEqual([
-      128, 112, 134, 134, 136,
+      64, 64, 64, 74, 64,
     ])
   })
 
@@ -1277,24 +1277,24 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
       { id: 2, cells: { price: 'x'.repeat(20), account: 'acc_b' } },
     ])
     const { controller } = setupAdaptive(columns, rows)
-    // price：行最宽 20 字符 = 200 > real 基线 112 → 200 + 24
+    // price：行最宽 20 字符 = 200 > 表头 20 → 200 + 24
     expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(224)
-    // account：行值 5 字符 = 50 < code 基线 110 → 134
-    expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(134)
-    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+    // account：行值 5 字符 = 50 > 表头 40 → 50 + 24 = 74
+    expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(74)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(64)
   })
 
   it('loadedRows 变化 → 自适应重算（只按已加载行集合）', async () => {
     const columns = ref<readonly TestColumn[]>(COLUMNS)
     const rows = ref<readonly TestRow[]>([{ id: 1, cells: { price: '1' } }])
     const { controller } = setupAdaptive(columns, rows)
-    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(136)
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(64)
 
     rows.value = [{ id: 1, cells: { price: 'x'.repeat(30) } }]
     await nextTick()
     expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(300 + 24)
     expect(controller.adaptiveWidthOf(COLUMNS[4]!)).toBe(300 + 24)
-    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(64)
   })
 
   it('覆盖优先于自适应且不随新数据变化（新数据只撑宽未覆盖列）', async () => {
@@ -1306,17 +1306,17 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
       { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
       priceColumn,
     )
-    expect(controller.columnWidthOf(priceColumn)).toBe(136 + COLUMN_WIDTH_STEP)
+    expect(controller.columnWidthOf(priceColumn)).toBe(64 + COLUMN_WIDTH_STEP)
     const storedAfterNudge = storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY)
-    expect(JSON.parse(storedAfterNudge ?? '{}')[PAGE].widths).toEqual({ price: 136 + COLUMN_WIDTH_STEP })
+    expect(JSON.parse(storedAfterNudge ?? '{}')[PAGE].widths).toEqual({ price: 64 + COLUMN_WIDTH_STEP })
     storage.writes = 0
 
-    // 新数据到达：自适应涨到 300 + 24，覆盖值仍是 152
+    // 新数据到达：自适应涨到 300 + 24，覆盖值仍是 80
     rows.value = [{ id: 2, cells: { price: 'x'.repeat(30), account: 'x'.repeat(20) } }]
     await nextTick()
     expect(controller.adaptiveWidthOf(priceColumn)).toBe(324)
-    expect(controller.columnWidthOf(priceColumn)).toBe(136 + COLUMN_WIDTH_STEP)
-    // account 未被覆盖 → 跟随新数据从 134 涨到 224
+    expect(controller.columnWidthOf(priceColumn)).toBe(64 + COLUMN_WIDTH_STEP)
+    // account 未被覆盖 → 跟随新数据从 64 涨到 224
     expect(controller.columnWidthOf(COLUMNS[2]!)).toBe(224)
     // 覆盖不因数据变化重写存储
     expect(storage.writes).toBe(0)
@@ -1342,7 +1342,7 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
       },
     })
     // 触发一次自适应计算：表头文本走 headerFont、已加载行文本走 cellFont
-    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(64)
     expect(seen.find(entry => entry.text === '日期')?.font).toBe('500 11px test-header')
     expect(seen.find(entry => entry.text === '1')?.font).toBe('400 12px test-cell')
   })
@@ -1355,9 +1355,9 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     const extra: TestColumn = { key: 'extra', label: '附加列', kind: 'text' }
     columns.value = [...COLUMNS, extra]
     await nextTick()
-    // 新列：表头 3 字符 = 30 < text 基线 150 → 174；既有列宽度不变
-    expect(controller.columnWidthOf(extra)).toBe(174)
-    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(136)
+    // 新列：表头 3 字符 = 30 + 24 = 54 → 夹到下限 64（列类型不参与）；既有列宽度不变
+    expect(controller.columnWidthOf(extra)).toBe(64)
+    expect(controller.columnWidthOf(COLUMNS[4]!)).toBe(64)
   })
 
   it('resetColumnWidth 单列清除：只清该列覆盖并落盘，保留其它覆盖、顺序与显隐', () => {
@@ -1378,7 +1378,7 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
       { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
       column,
     )
-    nudge(dateColumn) // 128 → 144
+    nudge(dateColumn) // 64 → 80（表头 20 + 24 = 44 夹到下限 64）
     nudge(priceColumn) // 224 → 240
     controller.moveColumnUp('price')
     controller.setColumnVisible('time', false)
@@ -1388,9 +1388,9 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
 
     controller.resetColumnWidth(priceColumn)
     // 只清 price 的覆盖：回到自适应 224；date 覆盖保留
-    expect(controller.state.value.widths).toEqual({ date: 144 })
+    expect(controller.state.value.widths).toEqual({ date: 80 })
     expect(controller.columnWidthOf(priceColumn)).toBe(224)
-    expect(controller.columnWidthOf(dateColumn)).toBe(144)
+    expect(controller.columnWidthOf(dateColumn)).toBe(80)
     expect(controller.hasWidthOverrides.value).toBe(true)
     expect(controller.state.value.order).toEqual(movedOrder)
     expect(controller.state.value.visible).toEqual(movedVisible)
@@ -1399,7 +1399,7 @@ describe('#1175 共享引擎按已加载行测宽（loadedRows + cellText + 注�
     expect(saved[PAGE]).toMatchObject({
       order: movedOrder,
       visible: movedVisible,
-      widths: { date: 144 },
+      widths: { date: 80 },
     })
 
     // 清除最后一列覆盖 → 覆盖为空、hasWidthOverrides false
@@ -1432,7 +1432,7 @@ describe('#1231 固定核心列纳入列宽引擎', () => {
     id: number
     cells: Record<string, string>
   }
-  /** 独立 oracle：每字符 10px；自适应 = clamp(max(表头, 行最宽, 类型基线) + 24, 64, 640) */
+  /** 独立 oracle：每字符 10px；自适应 = clamp(max(表头, 行最宽, 显式 minWidth) + 24, 64, 640) */
   const measure = (text: string): number => text.length * 10
   const ROWS: readonly TestRow[] = [
     {
@@ -1454,10 +1454,10 @@ describe('#1231 固定核心列纳入列宽引擎', () => {
       },
     },
   ]
-  /** 核心列自适应 oracle（ROWS）：184 / 120 / 640（行最宽 700+24 封顶）/ 274 */
-  const CORE_WIDTHS = [184, 120, 640, 274] as const
-  /** 无行数据 oracle（表头 + 类型基线）：contract code 110+24；其余 integer 96+24 */
-  const CORE_WIDTHS_NO_ROWS = [134, 120, 120, 120] as const
+  /** 核心列自适应 oracle（ROWS）：184（合约 160+24）/ 74（持仓差值 50+24）/ 640（行最宽 700+24 封顶）/ 274（策略净仓 250+24） */
+  const CORE_WIDTHS = [184, 74, 640, 274] as const
+  /** 无行数据 oracle（只按表头，列类型不参与）：四列表头均 40+24=64 */
+  const CORE_WIDTHS_NO_ROWS = [64, 64, 64, 64] as const
 
   const arrow = (key: 'ArrowLeft' | 'ArrowRight'): KeyboardEvent => (
     { key, preventDefault: vi.fn() } as unknown as KeyboardEvent
@@ -1545,7 +1545,7 @@ describe('#1231 固定核心列纳入列宽引擎', () => {
     expect(withCore.widths).toEqual({ contract: 200 })
   })
 
-  it('控制器：核心列自适应宽度按表头 / 行最宽 / 类型基线夹 64–640（loadedRows + cellText + 注入 measure）', () => {
+  it('控制器：核心列自适应宽度按表头 / 行最宽 / 显式 minWidth 夹 64–640（loadedRows + cellText + 注入 measure）', () => {
     const { controller } = setupCore({ rows: ROWS })
     expect(CORE_COLUMNS.map(column => controller.adaptiveWidthOf(column))).toEqual([...CORE_WIDTHS])
     expect(CORE_COLUMNS.map(column => controller.columnWidthOf(column))).toEqual([...CORE_WIDTHS])
@@ -1650,11 +1650,11 @@ describe('#1231 固定核心列纳入列宽引擎', () => {
     // resetColumnWidths：核心 + 可调覆盖一起清空
     controller.nudgeColumnWidth(arrow('ArrowRight'), contract)
     controller.nudgeColumnWidth(arrow('ArrowRight'), date)
-    expect(controller.state.value.widths).toEqual({ contract: 200, date: 144 })
+    expect(controller.state.value.widths).toEqual({ contract: 200, date: 80 })
     controller.resetColumnWidths()
     expect(controller.state.value.widths).toEqual({})
     expect(controller.columnWidthOf(contract)).toBe(184)
-    expect(controller.columnWidthOf(date)).toBe(128)
+    expect(controller.columnWidthOf(date)).toBe(64)
     expect(controller.hasWidthOverrides.value).toBe(false)
     expect(JSON.parse(storage.raw(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')[CORE_PAGE].widths).toEqual({})
 
@@ -1792,16 +1792,18 @@ describe('#1231 固定核心列纳入列宽引擎', () => {
   })
 
   it('核心列与可调列同 key 时以可调列为准：不重复、按可调列显隐与 order，自适应仍用可调列元数据', () => {
-    const sharedCore: readonly TestColumn[] = [{ key: 'date', label: '日期核心', kind: 'date' }]
+    // 核心列标签 8 字符 = 80 + 24 = 104，可调列「日期」2 字符 = 20 + 24 → 64；
+    // 若误用核心列元数据会得到 104，可区分
+    const sharedCore: readonly TestColumn[] = [{ key: 'date', label: '日期核心日期核心', kind: 'date' }]
     const { controller } = setupCore({ fixedCoreColumns: sharedCore, rows: [] })
     expect(controller.state.value.order).toEqual(COLUMNS.map(column => column.key))
     expect(controller.state.value.visible).toEqual(COLUMNS.map(column => column.key))
-    expect(controller.cellStyle('date')).toEqual({ width: '128px', order: 1 })
+    expect(controller.cellStyle('date')).toEqual({ width: '64px', order: 1 })
     expect(controller.isColumnVisible('date')).toBe(true)
     controller.setColumnVisible('date', false)
     expect(controller.isColumnVisible('date')).toBe(false)
     expect(controller.cellStyle('date')).toEqual({ display: 'none' })
-    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(128)
+    expect(controller.columnWidthOf(COLUMNS[0]!)).toBe(64)
   })
 
   it('setTableColumnWidth 第 4 参 fixedCoreKeys：可写核心 key（clamp 64–1200）；未传时核心 / 未知 key 仍 no-op', () => {

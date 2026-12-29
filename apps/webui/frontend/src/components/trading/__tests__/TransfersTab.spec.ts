@@ -934,7 +934,7 @@ describe('TransfersTab · 列宽引擎接入', () => {
 
     const header = wrapper.get('.td-transfers__header .td-transfer__col--error-msg')
     const cell = wrapper.get('.stub-row .td-transfer__col--error-msg')
-    // 显示文本来自 ext.error_msg（而非任何基线占位）
+    // 显示文本来自 ext.error_msg（而非表头或列类型占位）
     expect(header.text()).toBe('错误信息')
     expect(cell.text()).toBe(text40)
     // 40 字符 * 8px + 24 = 344px；表头与数据行同宽
@@ -987,32 +987,32 @@ describe('TransfersTab · 列宽引擎接入', () => {
   it('双击列边界清除覆盖回到自适应值，localStorage 的 widths 清空为 {}', async () => {
     const wrapper = await mountLoaded()
     const timeHeader = () => wrapper.get('.td-transfers__header .td-transfer__col--time')
-    // 自适应：时间列 max(表头 26, '09:30:00' 64, kind time 基线 88) + 24 = 112px
-    expect((timeHeader().element as HTMLElement).style.width).toBe('112px')
+    // 自适应：时间列 max(表头 26, '09:30:00' 64) + 24 = 88px
+    expect((timeHeader().element as HTMLElement).style.width).toBe('88px')
 
     await wrapper.get('[data-test="td-transfers-resize-time"]').trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
-    expect((timeHeader().element as HTMLElement).style.width).toBe('128px')
-    expect(storedTransfersState().widths).toEqual({ time: 128 })
+    expect((timeHeader().element as HTMLElement).style.width).toBe('104px')
+    expect(storedTransfersState().widths).toEqual({ time: 104 })
 
     await wrapper.get('[data-test="td-transfers-resize-time"]').trigger('dblclick')
     await nextTick()
-    expect((timeHeader().element as HTMLElement).style.width).toBe('112px')
+    expect((timeHeader().element as HTMLElement).style.width).toBe('88px')
     expect(storedTransfersState().widths).toEqual({})
     wrapper.unmount()
   })
 
   it('用户覆盖不随新数据变化；无覆盖列随新内容重新自适应', async () => {
     const wrapper = await mountLoaded()
-    // 挂载 fixture：errorMsg max(表头 52, '银行返回错误' 78, kind text 基线 150) + 24 = 174px
-    // bankAccount max(表头 52, 16 字符 128, kind code 基线 110) + 24 = 152px
-    expect(headerWidth(wrapper, 'error-msg')).toBe('174px')
+    // 挂载 fixture：errorMsg max(表头 52, '银行返回错误' 78) + 24 = 102px
+    // bankAccount max(表头 52, 16 字符 128) + 24 = 152px
+    expect(headerWidth(wrapper, 'error-msg')).toBe('102px')
     expect(headerWidth(wrapper, 'bank-account')).toBe('152px')
 
-    // 给 errorMsg 做一次键盘覆盖（174 + 16 = 190），bankAccount 保持无覆盖
+    // 给 errorMsg 做一次键盘覆盖（102 + 16 = 118），bankAccount 保持无覆盖
     await wrapper.get('[data-test="td-transfers-resize-errorMsg"]').trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
-    expect(headerWidth(wrapper, 'error-msg')).toBe('190px')
+    expect(headerWidth(wrapper, 'error-msg')).toBe('118px')
 
     // 刷新拿到更长内容：errorMsg 80 字符（自适应本会到 640），bankAccount 50 字符（自适应 424）
     vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
@@ -1028,10 +1028,10 @@ describe('TransfersTab · 列宽引擎接入', () => {
     await flushPromises()
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
 
-    // 覆盖列仍等于覆盖值 190px（表头与数据行一致），不被新内容自适应拉宽
-    expect(headerWidth(wrapper, 'error-msg')).toBe('190px')
+    // 覆盖列仍等于覆盖值 118px（表头与数据行一致），不被新内容自适应拉宽
+    expect(headerWidth(wrapper, 'error-msg')).toBe('118px')
     expect((wrapper.get('.stub-row .td-transfer__col--error-msg').element as HTMLElement).style.width)
-      .toBe('190px')
+      .toBe('118px')
     // 无覆盖列随新内容重新自适应：50 字符 * 8px + 24 = 424px
     expect(headerWidth(wrapper, 'bank-account')).toBe('424px')
     expect((wrapper.get('.stub-row .td-transfer__col--bank-account').element as HTMLElement).style.width)

@@ -1053,7 +1053,7 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     ]))
     const forty = mount(PositionsTab, { props: LIST_PROPS })
     await flushPromises()
-    // 40 个 ASCII * 8px + 24px 内边距 = 344px（超过 kind='code' 基线 110 + 24 = 134px）
+    // 40 个 ASCII * 8px + 24px 内边距 = 344px（表头 26 / 无显式 minWidth，均不占优）
     expect(headerWidthOf(forty, '.td-positions__header .td-position__col--instrument')).toBe('344px')
     expect(headerWidthOf(forty, '.stub-row .td-position__col--instrument')).toBe('344px')
     forty.unmount()
@@ -1103,21 +1103,21 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     const wrapper = await mountLoaded()
     const dateHeader = (): HTMLElement =>
       wrapper.find('.td-positions__header .td-position__col--date').element as HTMLElement
-    // 日期列自适应宽度：max(表头 26, 行文本 80, kind='date' 基线 104) + 24 = 128px
-    expect(dateHeader().style.width).toBe('128px')
+    // 日期列自适应宽度：max(表头 26, 行文本 80) + 24 = 104px
+    expect(dateHeader().style.width).toBe('104px')
 
     const handle = wrapper.find('[data-test="td-positions-resize-date"]')
     expect(handle.attributes('aria-valuemin')).toBe('64')
     expect(handle.attributes('aria-valuemax')).toBe('1200')
-    expect(handle.attributes('aria-valuenow')).toBe('128')
+    expect(handle.attributes('aria-valuenow')).toBe('104')
     await handle.trigger('keydown', { key: 'ArrowRight' })
-    expect(dateHeader().style.width).toBe('144px')
-    expect(handle.attributes('aria-valuenow')).toBe('144')
-    expect(storedPositionsState()!.widths).toEqual({ date: 144 })
+    expect(dateHeader().style.width).toBe('120px')
+    expect(handle.attributes('aria-valuenow')).toBe('120')
+    expect(storedPositionsState()!.widths).toEqual({ date: 120 })
 
     await handle.trigger('dblclick')
-    expect(dateHeader().style.width).toBe('128px')
-    expect(handle.attributes('aria-valuenow')).toBe('128')
+    expect(dateHeader().style.width).toBe('104px')
+    expect(handle.attributes('aria-valuenow')).toBe('104')
     expect(storedPositionsState()!.widths).toEqual({})
     wrapper.unmount()
   })
@@ -1130,14 +1130,15 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     const widthOf = (key: string): string =>
       (wrapper.find(`.td-positions__header .td-position__col--${key}`).element as HTMLElement).style.width
 
-    // 默认短值：instrument / exchange（kind='code' 基线 110 + 24）都是 134px
-    expect(widthOf('instrument')).toBe('134px')
-    expect(widthOf('exchange')).toBe('134px')
+    // 默认短值：instrument = max(表头 26, 'rb2601' 48) + 24 = 72px；
+    // exchange = max(表头 39, 'SHFE' 32) + 24 = 63 → 夹下限 64px
+    expect(widthOf('instrument')).toBe('72px')
+    expect(widthOf('exchange')).toBe('64px')
 
-    // 键盘 ArrowRight 覆盖 instrument → 134 + 16 = 150px
+    // 键盘 ArrowRight 覆盖 instrument → 72 + 16 = 88px
     await wrapper.find('[data-test="td-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(widthOf('instrument')).toBe('150px')
-    expect(storedPositionsState()!.widths).toEqual({ instrument: 150 })
+    expect(widthOf('instrument')).toBe('88px')
+    expect(storedPositionsState()!.widths).toEqual({ instrument: 88 })
 
     // 切交易日重拉：两列内容都变长（若重新自适应，两列都会到 344px）
     vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([
@@ -1151,10 +1152,10 @@ describe('PositionsTab 共享列宽引擎（#1176）', () => {
     await flushPromises()
 
     // 覆盖列保持用户覆盖值（不被新内容的 344px 拉宽）
-    expect(widthOf('instrument')).toBe('150px')
+    expect(widthOf('instrument')).toBe('88px')
     // 未覆盖列按新的已加载行内容重新测宽：40 * 8 + 24 = 344px
     expect(widthOf('exchange')).toBe('344px')
-    expect(storedPositionsState()!.widths).toEqual({ instrument: 150 })
+    expect(storedPositionsState()!.widths).toEqual({ instrument: 88 })
     wrapper.unmount()
   })
 

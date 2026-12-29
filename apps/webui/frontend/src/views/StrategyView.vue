@@ -77,8 +77,8 @@ function pidText(pid: number): string {
 // ===== 原生表格列宽（#1179 / ADR 0095）=====
 const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '策略 ID', kind: 'code' }
 // 类型列在 Python 行第二行渲染「Python SDK 未就绪」`.ds-tag`（约 130px）；
-// 状态列渲染状态 `.ds-tag`，最长「启动中（等待行情源）」约 142px。显式最小宽保证去掉类型基线
-// （#1273）后标签不被裁剪；两者分别 140 / 148 ≤ text 基线 150，本票宽度不变。
+// 状态列渲染状态 `.ds-tag`，最长「启动中（等待行情源）」约 142px。显式 minWidth 是唯一列最小宽
+// 来源（列类型不参与宽度），保证标签不被裁剪：类型 140 / 状态 148。
 const KIND_COLUMN: NativeTableColumn = { key: 'kind', label: '类型', kind: 'text', minWidth: 140 }
 const STATE_COLUMN: NativeTableColumn = { key: 'state', label: '状态', kind: 'text', minWidth: 148 }
 const PID_COLUMN: NativeTableColumn = { key: 'pid', label: 'PID', kind: 'integer' }

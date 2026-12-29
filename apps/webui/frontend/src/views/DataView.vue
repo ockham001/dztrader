@@ -225,9 +225,10 @@ function handleSequentialMediaChange(event: MediaQueryListEvent): void {
 sequentialMediaQuery?.addEventListener('change', handleSequentialMediaChange)
 
 /**
- * 列宽（#1178）：共享列宽引擎本地模式——默认自适应（表头 + 已加载行最宽值 + 列类型基线，
- * 夹 64–640px；主键徽标 +28px 计入表头）+ 拖拽 / 键盘覆盖（64–1200px）+ 双击 /「重置列宽」
- * 回自适应。覆盖值按用户隔离写入 `dztrader:table-column-state:v1:<user_id>` 的
+ * 列宽（#1178）：共享列宽引擎本地模式——默认自适应（clamp(ceil(max(表头宽 + extraHeaderWidth,
+ * 已加载行最宽值, 显式 minWidth) + 水平内边距), 64–640px)；主键徽标 +28px 计入表头；列类型
+ * `kind` 只作元数据、不参与宽度）+ 拖拽 / 键盘覆盖（64–1200px）+ 双击 /「重置列宽」回自适应。
+ * 覆盖值按用户隔离写入 `dztrader:table-column-state:v1:<user_id>` 的
  * `data-browser:<表名>` 页条（标准列状态对象的 `widths`）；旧全局键已退役、不读不写不迁移。
  * 页面标识 = 当前表名（表名 / 列清单都来自 store，换表后宽度自动按新表的列元数据重算）；
  * 本页只消费列宽，不引入列显隐 / 排序 UI。

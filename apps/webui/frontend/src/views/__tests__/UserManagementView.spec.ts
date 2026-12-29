@@ -423,13 +423,14 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // username(text, minWidth 200)：表头「用户名」=3×13=39；alice@x.com=11×8=88 + 头像占位前缀 60 = 148 < 200
+    // 新口径：显式 minWidth 是唯一最小宽来源，列类型不参与宽度
+    // username（显式 minWidth 200）：表头「用户名」=3×13=39；alice@x.com=11×8=88 + 头像占位前缀 60 = 148 < 200
     //   → 200+20=220（占位前缀 `◉◉◉◉ ` 覆盖 24px 头像 + 12px gap，避免文本被头像挤裁而漏判截断）
-    // display_name(text 150)：表头「显示名称」=4×13=52；alice=5×8=40 → 150+20=170
-    // role(text 150)：管理员=3×13=39 / 普通用户=4×13=52 → 170
-    // status(text 150)：离线=2×13=26 → 170
-    // last_login(date 104)：表头「最后登录」=4×13=52；2026-08-21 10:00:00=19×8=152 → 152+20=172；actions 固定 160
-    const expected = ['220px', '170px', '170px', '170px', '172px', '160px']
+    // display_name：表头「显示名称」=4×13=52；alice=5×8=40 → 52+20=72
+    // role（显式 minWidth 80）：管理员=3×13=39 / 普通用户=4×13=52 → 80+20=100
+    // status（显式 minWidth 64）：离线=2×13=26 → 64+20=84
+    // last_login：表头「最后登录」=4×13=52；2026-08-21 10:00:00=19×8=152 → 152+20=172；actions 固定 160
+    const expected = ['220px', '72px', '100px', '84px', '172px', '160px']
     expect(headerWidths(w, '.um-users-table')).toEqual(expected)
     const rows = w.findAll('.um-users-table tbody tr')
     expect(rows).toHaveLength(2)
@@ -438,9 +439,9 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
 
     const handles: Array<[string, string, number]> = [
       ['username', '用户名', 220],
-      ['display_name', '显示名称', 170],
-      ['role', '角色', 170],
-      ['status', '状态', 170],
+      ['display_name', '显示名称', 72],
+      ['role', '角色', 100],
+      ['status', '状态', 84],
       ['last_login', '最后登录', 172],
     ]
     for (const [key, label, width] of handles) {
@@ -567,19 +568,20 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // ip(code 110)：表头「IP 地址」=8+8+8+13+13=50；192.168.1.10=12×8=96 → 110+20=130
-    // source(text 150)：表头「添加方式」=4×13=52；手动=2×13=26 → 170
-    // reason(text 150)：表头「备注」=2×13=26；批量导入=4×13=52 → 170
-    // created_at(date 104)：表头「添加时间」=4×13=52；2026-08-21 10:00:00=19×8=152 → 152+20=172
+    // 新口径：显式 minWidth 是唯一最小宽来源，列类型不参与宽度
+    // ip：表头「IP 地址」=8+8+8+13+13=50；192.168.1.10=12×8=96 → 96+20=116
+    // source（显式 minWidth 64）：表头「添加方式」=4×13=52；手动=2×13=26 → 64+20=84
+    // reason：表头「备注」=2×13=26；批量导入=4×13=52 → 52+20=72
+    // created_at：表头「添加时间」=4×13=52；2026-08-21 10:00:00=19×8=152 → 152+20=172
     // actions 固定 80
-    const expected = ['130px', '170px', '170px', '172px', '80px']
+    const expected = ['116px', '84px', '72px', '172px', '80px']
     expect(headerWidths(w, '.um-ip-table')).toEqual(expected)
     expect(cellWidths(w.findAll('.um-ip-table tbody tr')[0]!)).toEqual(expected)
 
     const handles: Array<[string, string, number]> = [
-      ['ip', 'IP 地址', 130],
-      ['source', '添加方式', 170],
-      ['reason', '备注', 170],
+      ['ip', 'IP 地址', 116],
+      ['source', '添加方式', 84],
+      ['reason', '备注', 72],
       ['created_at', '添加时间', 172],
     ]
     for (const [key, label, width] of handles) {
@@ -604,29 +606,30 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     await flushPromises()
 
     await w.find('[data-test="um-blacklist-resize-ip"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 146 })
+    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 132 })
     expect(pageWidths(WHITELIST_PAGE)).toEqual({})
 
     const whiteTab = w.findAll('button.ds-tab').find(b => b.text().includes('白名单'))!
     await whiteTab.trigger('click')
     await w.vm.$nextTick()
 
-    // 白名单默认宽度不受黑名单覆盖影响：ip 130 / source 170 / reason 170 / created_at 172 / actions 80
-    const expected = ['130px', '170px', '170px', '172px', '80px']
+    // 白名单默认宽度不受黑名单覆盖影响：ip(10.0.0.8=64→84) / source(84) / reason(办公网 39+20=59 夹到 64) /
+    // created_at 172 / actions 80
+    const expected = ['84px', '84px', '64px', '172px', '80px']
     expect(headerWidths(w, '.um-ip-table')).toEqual(expected)
     expect(cellWidths(w.findAll('.um-ip-table tbody tr')[0]!)).toEqual(expected)
-    expect(w.find('[data-test="um-whitelist-resize-ip"]').attributes('aria-valuenow')).toBe('130')
+    expect(w.find('[data-test="um-whitelist-resize-ip"]').attributes('aria-valuenow')).toBe('84')
     expect(w.find('[data-test="um-blacklist-resize-ip"]').exists()).toBe(false)
     expect(w.find('[data-test="um-whitelist-resize-actions"]').exists()).toBe(false)
 
     await w.find('[data-test="um-whitelist-resize-reason"]').trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w, '.um-ip-table')[2]).toBe('186px')
-    expect(pageWidths(WHITELIST_PAGE)).toEqual({ reason: 186 })
-    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 146 })
+    expect(headerWidths(w, '.um-ip-table')[2]).toBe('80px')
+    expect(pageWidths(WHITELIST_PAGE)).toEqual({ reason: 80 })
+    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 132 })
     expect(pageState(WHITELIST_PAGE)).toMatchObject({
       version: 1,
       order: ['ip', 'source', 'reason', 'created_at', 'actions'],
-      widths: { reason: 186 },
+      widths: { reason: 80 },
     })
     w.unmount()
   })
@@ -664,7 +667,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // ip(code 110)：表头 50；IPv6 39×8=312 > 110 → 312+20=332；等宽字体在真实浏览器按同字体测宽后同样贴合
+    // ip（minWidth 0）：表头 50；IPv6 39×8=312 → 312+20=332；等宽字体在真实浏览器按同字体测宽后同样贴合
     expect(headerWidths(w, '.um-ip-table')[0]).toBe('332px')
     const rows = w.findAll('.um-ip-table tbody tr')
     const ipCell = () => rows[0]!.findAll('td')[0]!
@@ -705,15 +708,15 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(pageWidths(BLACKLIST_PAGE)).toEqual({})
 
     await blackHandle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w, '.um-ip-table')[0]).toBe('146px')
-    expect(blackHandle().attributes('aria-valuenow')).toBe('146')
-    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 146 })
+    expect(headerWidths(w, '.um-ip-table')[0]).toBe('132px')
+    expect(blackHandle().attributes('aria-valuenow')).toBe('132')
+    expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 132 })
     expect(pageState(BLACKLIST_PAGE)).toMatchObject({
       version: 1,
       order: ['ip', 'source', 'reason', 'created_at', 'actions'],
     })
     await blackHandle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(w, '.um-ip-table')[0]).toBe('130px')
+    expect(headerWidths(w, '.um-ip-table')[0]).toBe('116px')
     for (let i = 0; i < 10; i += 1) await blackHandle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w, '.um-ip-table')[0]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await blackHandle().trigger('keydown', { key: 'ArrowRight' })
@@ -727,7 +730,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(headerWidths(w2, '.um-ip-table')[0]).toBe('1184px')
     expect(w2.find('[data-test="um-blacklist-resize-ip"]').attributes('aria-valuenow')).toBe('1184')
     await w2.find('[data-test="um-blacklist-resize-ip"]').trigger('dblclick')
-    expect(headerWidths(w2, '.um-ip-table')[0]).toBe('130px')
+    expect(headerWidths(w2, '.um-ip-table')[0]).toBe('116px')
     expect(pageWidths(BLACKLIST_PAGE)).toEqual({})
     w2.unmount()
 
@@ -738,8 +741,8 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     await w3.vm.$nextTick()
     const whiteHandle = () => w3.find('[data-test="um-whitelist-resize-reason"]')
     await whiteHandle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w3, '.um-ip-table')[2]).toBe('186px')
-    expect(pageWidths(WHITELIST_PAGE)).toEqual({ reason: 186 })
+    expect(headerWidths(w3, '.um-ip-table')[2]).toBe('80px')
+    expect(pageWidths(WHITELIST_PAGE)).toEqual({ reason: 80 })
     expect(pageWidths(BLACKLIST_PAGE)).toEqual({})
     for (let i = 0; i < 10; i += 1) await whiteHandle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w3, '.um-ip-table')[2]).toBe('64px')
@@ -755,7 +758,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     await w4.vm.$nextTick()
     expect(headerWidths(w4, '.um-ip-table')[2]).toBe('1184px')
     await w4.find('[data-test="um-whitelist-resize-reason"]').trigger('dblclick')
-    expect(headerWidths(w4, '.um-ip-table')[2]).toBe('170px')
+    expect(headerWidths(w4, '.um-ip-table')[2]).toBe('64px')
     expect(pageWidths(WHITELIST_PAGE)).toEqual({})
     w4.unmount()
   })
@@ -766,14 +769,15 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // user(text, minWidth 140；type 基线 150 更大)：表头「用户」=2×13=26；alice=5×8=40 + 头像占位前缀 60
-    //   = 100 < 150 → 150+20=170（前缀覆盖 32px 基础 .ds-avatar + 10px .um-avatar margin）
-    // time(date 104)：2026-08-21 10:00:00=19×8=152 → 152+20=172
-    // ip(code 110)：表头「IP 地址」=50；1.2.3.4=7×8=56 → 110+20=130
-    // device(text 150)：表头「设备 / 浏览器」=2×13+3×8+3×13=89；Chrome / Windows 10/11=22×8=176 → 176+20=196
-    // status(text 150)：成功 / 失败=2×13=26 → 170
-    // reason(text 150)：表头「失败原因」=4×13=52；用户名或密码错误=8×13=104 → 170
-    const expected = ['170px', '172px', '130px', '196px', '170px', '170px']
+    // 新口径：显式 minWidth 是唯一最小宽来源，列类型不参与宽度
+    // user（显式 minWidth 140）：表头「用户」=2×13=26；alice=5×8=40 + 头像占位前缀 60
+    //   = 100 < 140 → 140+20=160（前缀覆盖 32px 基础 .ds-avatar + 10px .um-avatar margin）
+    // time：2026-08-21 10:00:00=19×8=152 → 152+20=172
+    // ip：表头「IP 地址」=50；1.2.3.4=7×8=56 → 56+20=76
+    // device：表头「设备 / 浏览器」=2×13+3×8+3×13=89；Chrome / Windows 10/11=22×8=176 → 176+20=196
+    // status（显式 minWidth 64）：成功 / 失败=2×13=26 → 64+20=84
+    // reason：表头「失败原因」=4×13=52；用户名或密码错误=8×13=104 → 104+20=124
+    const expected = ['160px', '172px', '76px', '196px', '84px', '124px']
     expect(headerWidths(w, '.um-history-table')).toEqual(expected)
     const rows = w.findAll('.um-history-table tbody tr')
     expect(rows).toHaveLength(2)
@@ -781,12 +785,12 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(cellWidths(rows[1]!)).toEqual(expected)
 
     const handles: Array<[string, string, number]> = [
-      ['user', '用户', 170],
+      ['user', '用户', 160],
       ['time', '时间', 172],
-      ['ip', 'IP 地址', 130],
+      ['ip', 'IP 地址', 76],
       ['device', '设备 / 浏览器', 196],
-      ['status', '状态', 170],
-      ['reason', '失败原因', 170],
+      ['status', '状态', 84],
+      ['reason', '失败原因', 124],
     ]
     for (const [key, label, width] of handles) {
       const handle = w.find(`[data-test="um-history-resize-${key}"]`)
@@ -811,17 +815,17 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(pageWidths(HISTORY_PAGE)).toEqual({})
 
     await handle().trigger('keydown', { key: 'ArrowRight' })
-    expect(headerWidths(w, '.um-history-table')[0]).toBe('186px')
-    expect(cellWidths(w.findAll('.um-history-table tbody tr')[0]!)[0]).toBe('186px')
-    expect(handle().attributes('aria-valuenow')).toBe('186')
-    expect(pageWidths(HISTORY_PAGE)).toEqual({ user: 186 })
+    expect(headerWidths(w, '.um-history-table')[0]).toBe('176px')
+    expect(cellWidths(w.findAll('.um-history-table tbody tr')[0]!)[0]).toBe('176px')
+    expect(handle().attributes('aria-valuenow')).toBe('176')
+    expect(pageWidths(HISTORY_PAGE)).toEqual({ user: 176 })
     expect(pageState(HISTORY_PAGE)).toMatchObject({
       version: 1,
       order: ['user', 'time', 'ip', 'device', 'status', 'reason'],
     })
 
     await handle().trigger('keydown', { key: 'ArrowLeft' })
-    expect(headerWidths(w, '.um-history-table')[0]).toBe('170px')
+    expect(headerWidths(w, '.um-history-table')[0]).toBe('160px')
     for (let i = 0; i < 10; i += 1) await handle().trigger('keydown', { key: 'ArrowLeft' })
     expect(headerWidths(w, '.um-history-table')[0]).toBe('64px')
     for (let i = 0; i < 80; i += 1) await handle().trigger('keydown', { key: 'ArrowRight' })
@@ -835,9 +839,9 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(headerWidths(w2, '.um-history-table')[0]).toBe('1184px')
     expect(w2.find('[data-test="um-history-resize-user"]').attributes('aria-valuenow')).toBe('1184')
     await w2.find('[data-test="um-history-resize-user"]').trigger('dblclick')
-    expect(headerWidths(w2, '.um-history-table')[0]).toBe('170px')
+    expect(headerWidths(w2, '.um-history-table')[0]).toBe('160px')
     expect(pageWidths(HISTORY_PAGE)).toEqual({})
-    expect(w2.find('[data-test="um-history-resize-user"]').attributes('aria-valuenow')).toBe('170')
+    expect(w2.find('[data-test="um-history-resize-user"]').attributes('aria-valuenow')).toBe('160')
     w2.unmount()
   })
 
@@ -884,12 +888,12 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     const w = mountView()
     await flushPromises()
 
-    // name58：58×8=464 + 头像占位 60 = 524 > text 基线 150 → 524+20=544；
+    // name58：58×8=464 + 头像占位 60 = 524 > 显式 minWidth 140 → 524+20=544；
     // 可用 524 = 测量宽（严格不大于）→ 不挂 title；真实内容 32+10+464=506 ≤ 524
     expect(headerWidths(w, '.um-history-table')[0]).toBe('544px')
     const rows = w.findAll('.um-history-table tbody tr')
     expect(rows[1]!.findAll('td')[0]!.attributes('title')).toBeUndefined()
-    // name12：12×8=96 + 60 = 156 > 150 → 156+20=176（旧实现按 150 基线取 170，真实内容被头像挤裁）
+    // name12：12×8=96 + 60 = 156 > 显式 minWidth 140 → 156+20=176（content 驱动不再被最小宽 140 压住）
     store.loginHistory = [
       { id: 1, username: name12, ip: '1.2.3.4', success: true, created_at: '2026-08-21 10:00:00' },
     ]
@@ -916,7 +920,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(filteredRows[0]!.text()).toContain('bob')
     expect(filteredRows[0]!.text()).not.toContain('alice')
     // 过滤后的行仍带列宽（含固定操作列 160）
-    expect(cellWidths(filteredRows[0]!)).toEqual(['220px', '170px', '170px', '170px', '172px', '160px'])
+    expect(cellWidths(filteredRows[0]!)).toEqual(['220px', '72px', '100px', '84px', '172px', '160px'])
 
     // 清空搜索后走删除确认流程
     await search.setValue('')

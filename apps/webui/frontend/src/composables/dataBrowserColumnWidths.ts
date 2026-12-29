@@ -3,8 +3,9 @@
  * 引擎 → #1178 数据浏览器迁入引擎并退役旧键 / ADR 0095）：
  *
  * ## 口径（#1178）
- * - 默认宽度 = 共享引擎公式 `adaptiveColumnWidth`：表头 + 已加载行该列最宽值 + 列类型基线，
- *   夹 64–640px；主键列的表头额外 +28px（「主键」徽标参与表头测量）；
+ * - 默认宽度 = 共享引擎公式 `adaptiveColumnWidth`：clamp(ceil(max(表头宽 + 表头额外宽,
+ *   已加载行该列最宽值, 显式 minWidth) + 水平内边距), 64, 640)；列类型 `kind` 只作元数据、
+ *   不参与宽度；主键列的表头额外 +28px（「主键」徽标参与表头测量）；
  * - 用户覆盖 = 拖拽 / 键盘微调（±16px，64–1200px），覆盖优先于自适应且不随新数据变化；
  *   双击列边界清单列覆盖、`resetColumnWidths` 清当前表全部覆盖；
  * - 数据单元格 `title` 与测宽同字体判定（`columnTextTruncated` + `horizontalPadding: 0`：本页
@@ -68,8 +69,8 @@ export const DATA_BROWSER_PK_BADGE_WIDTH = 28
 /**
  * 数据浏览器列的过滤行控件最小宽（px）：过滤行与表头 / 数据行同列宽，每列含运算符下拉 +
  * 值输入（日期列为起止两个输入，见 `DataView.vue` 的 `.data-view__cell--filter`）。96 与
- * 过滤行 96–168px 的既有设计区间一致；≤ text 150 / real 112 / integer 96 基线，本票不改变
- * 当前默认宽度（#1273 去掉类型基线后控件仍不被挤压 / 裁剪）。
+ * 过滤行 96–168px 的既有设计区间一致；显式 `minWidth` 是唯一列最小宽来源（列类型不参与宽度），
+ * 过滤控件不被挤压 / 裁剪。
  */
 export const DATA_BROWSER_FILTER_COLUMN_MIN_WIDTH = 96
 
@@ -98,7 +99,7 @@ function columnMetadataFor(column: DataBrowserWidthColumn): BrowserColumnMetadat
 
 /**
  * 列元数据 → 共享引擎列宽元数据：key / label 取列名（DB 列名即表头文本）、
- * kind 取列类型（决定缺省最小宽基线）、过滤行控件最小宽 96px、主键徽标参与表头测量（+28px）。
+ * kind 取列类型（列类型元数据，不参与宽度计算）、过滤行控件显式最小宽 96px、主键徽标参与表头测量（+28px）。
  */
 export function dataBrowserColumnWidthMetadata(column: DataBrowserWidthColumn): ColumnWidthMetadata {
   return columnMetadataFor(column)
@@ -110,7 +111,7 @@ export interface UseDataBrowserColumnWidthsOptions<TColumn extends DataBrowserWi
   tableName: MaybeRefOrGetter<string>
   /** 当前表的列数组（声明顺序 = 渲染顺序；响应式来源变化时重载当前页条） */
   columns: MaybeRefOrGetter<readonly TColumn[]>
-  /** 已加载行集合（**不按可见行**；缺省 = 无行，只按表头 + 类型基线） */
+  /** 已加载行集合（**不按可见行**；缺省 = 无行，只按表头 + 显式 minWidth） */
   loadedRows?: MaybeRefOrGetter<readonly TRow[]>
   /** 行 → 该列展示文本（与模板逐字一致；缺省 = 不测量行内容） */
   cellText?: (row: TRow, column: TColumn) => ColumnCellText

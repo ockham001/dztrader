@@ -41,7 +41,7 @@ import type {
 export interface UseColumnWidthsOptions<T extends ColumnWidthMetadata, TRow = unknown> {
   /** 当前表的列数组（声明顺序；响应式来源变化时自适应宽度重算） */
   columns: MaybeRefOrGetter<readonly T[]>
-  /** 已加载行集合（**不按可见行**；虚拟表避免滚动时列宽抖动）；缺省 = 无行（只按表头 + 类型基线） */
+  /** 已加载行集合（**不按可见行**；虚拟表避免滚动时列宽抖动）；缺省 = 无行（只按表头 + 显式 minWidth） */
   loadedRows?: MaybeRefOrGetter<readonly TRow[]>
   /** 行 → 该列展示文本（与模板逐字一致）；缺省 = 不测量行内容 */
   cellText?: (row: TRow, column: T) => ColumnCellText
@@ -107,7 +107,7 @@ export function useColumnWidths<T extends ColumnWidthMetadata, TRow = unknown>(
 
   let session: ResizeSession | null = null
 
-  /** 各列自适应宽度：只按已加载行集合测量（无 cellText / 无行时只按表头 + 类型基线） */
+  /** 各列自适应宽度：只按已加载行集合测量（无 cellText / 无行时只按表头 + 显式 minWidth；列类型不参与） */
   const adaptiveWidths = computed<ReadonlyMap<string, number>>(() => {
     if (cellText === undefined) {
       return computeAdaptiveColumnWidths(

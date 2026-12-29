@@ -28,7 +28,8 @@ vi.mock('@/api/preferences', () => ({
 // （`useColumnWidths`），持久化并入 `useTableColumnState` 的标准页条对象
 // （`dztrader:table-column-state:v1:<user_id>`，页面标识 = 调用方声明的 pageId）。
 //
-// 断言口径：期望宽度用独立 oracle（每字符 10px）手算字面量或真实估算公式（8px / 13px），
+// 断言口径：期望宽度用独立 oracle（每字符 10px）手算字面量（max(表头, 已加载行最宽值,
+// 显式 minWidth) + 水平内边距，夹 64–640；列类型不参与）或真实估算公式（8px / 13px），
 // 不调用被测实现算期望值。
 
 const STATE_KEY = 'dztrader:table-column-state:v1'
@@ -132,20 +133,21 @@ describe('useNativeTableColumnWidths 默认适配与列元数据（#1179）', ()
     expect(NATIVE_TABLE_CELL_HORIZONTAL_PADDING).toBe(20)
   })
 
-  it('默认宽度 = max(表头, 已加载行最宽值, 列最小宽) + 水平内边距，夹 64–640', () => {
-    // 缺省 horizontalPadding = 24：account 行最宽 40 字符 = 400 > 150 → 400 + 24
+  it('默认宽度 = max(表头, 已加载行最宽值, 显式 minWidth) + 水平内边距，夹 64–640', () => {
+    // 缺省 horizontalPadding = 24：account 行最宽 40 字符 = 400（表头仅 2 字符 = 20，无显式 minWidth）→ 400 + 24
     expect(setup().widths.columnWidthOf(COLUMNS[0]!)).toBe(400 + 24)
-    // orders：integer 基线 96 + 24；行 '123' 仅 30
-    expect(setup().widths.columnWidthOf(COLUMNS[1]!)).toBe(96 + 24)
+    // orders：行最宽 30（'123'）+ 24 = 54 → 夹到下限 64（列类型不参与宽度）
+    expect(setup().widths.columnWidthOf(COLUMNS[1]!)).toBe(64)
   })
 
   it('horizontalPadding 传 20（原生 .ds-table 10px×2）时按 20 加内边距', () => {
     const { widths } = setup({ horizontalPadding: 20 })
     expect(widths.columnWidthOf(COLUMNS[0]!)).toBe(400 + 20)
-    expect(widths.columnWidthOf(COLUMNS[1]!)).toBe(96 + 20)
+    // orders：行最宽 30 + 20 = 50 → 夹到下限 64
+    expect(widths.columnWidthOf(COLUMNS[1]!)).toBe(64)
   })
 
-  it('表头 / 行值超过 640 时封顶 640；minWidth 声明提高下限', () => {
+  it('表头 / 行值超过 640 时封顶 640；显式 minWidth 声明提高下限', () => {
     const columns: readonly NativeTableColumn[] = [
       col('long', { label: '超长列', kind: 'text' }),
       col('input', { label: '阈值', kind: 'integer', minWidth: 200 }),
@@ -196,32 +198,27 @@ describe('useNativeTableColumnWidths cellTitle 截断判定（#1179）', () => {
   }
 
   it('按水平内边距判定：可用内容宽 = 列宽 - 20，8 字符（80px）不挂 title、9 字符截断才挂', () => {
-    // 8 字符 → 内容 80 但 kind text 基线 150 → 宽度 150 + 20 = 170；可用内容宽 150
+    // 8 字符 → 内容 80（表头 4 字符 = 40，无显式 minWidth）→ 宽度 80 + 20 = 100；可用内容宽 80
     const fits = titleWidths(20, 'x'.repeat(8))
-    expect(fits.width).toBe(170)
+    expect(fits.width).toBe(100)
     expect(fits.widths.cellTitle(fits.text, textColumn)).toBeUndefined()
 
-    // 手动收窄覆盖到 106（170 - 4×16）：可用内容宽 = 106 - 20 = 86 → 8 字符不截断、9 字符截断
-    let width = fits.widths.columnWidthOf(textColumn)
-    while (width > 106) {
-      fits.widths.nudgeWidth(keydown('ArrowLeft'), textColumn)
-      width = fits.widths.columnWidthOf(textColumn)
-    }
-    expect(width).toBe(106)
+    // 100 已是该内容下的自适应宽度（可用内容宽 = 100 - 20 = 80，恰好放下 8 字符）→ 8 字符不截断、9 字符截断
+    expect(fits.widths.columnWidthOf(textColumn)).toBe(100)
     expect(fits.widths.cellTitle('x'.repeat(8), textColumn)).toBeUndefined()
     expect(fits.widths.cellTitle('x'.repeat(9), textColumn)).toBe('x'.repeat(9))
   })
 
-  it('缺省 horizontalPadding 24：同一 width 100 下 8 字符（80 > 76）即截断挂 title', () => {
+  it('缺省 horizontalPadding 24：收窄到下限 64 后可用内容宽 40，8 字符（80 > 40）即截断挂 title', () => {
     const { widths, width, text } = titleWidths(undefined, 'x'.repeat(8))
-    expect(width).toBe(174)
-    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 174 → 158
-    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 158 → 142
-    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 142 → 126
-    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 126 → 110
-    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 110 → 94
-    // 94 - 24 = 70 < 80 → 截断
-    expect(widths.columnWidthOf(textColumn)).toBe(94)
+    expect(width).toBe(104)
+    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 104 → 88
+    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 88 → 72
+    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 72 → 64
+    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 64 已到覆盖下限 → 保持 64
+    widths.nudgeWidth(keydown('ArrowLeft'), textColumn) // 保持 64
+    // 64 - 24 = 40 < 80 → 截断
+    expect(widths.columnWidthOf(textColumn)).toBe(64)
     expect(widths.cellTitle(text, textColumn)).toBe('x'.repeat(8))
   })
 
@@ -238,8 +235,8 @@ describe('useNativeTableColumnWidths cellTitle 截断判定（#1179）', () => {
       adapter: createTableColumnStateAdapter({ storage: new MemoryStorage() }),
     })
     for (let i = 0; i < 5; i += 1) widths.nudgeWidth(keydown('ArrowLeft'), textColumn)
-    expect(widths.columnWidthOf(textColumn)).toBe(90) // 170 - 5×16
-    // 90 - 20 = 70：'ab' 不截断，'x'.repeat(9) 截断
+    expect(widths.columnWidthOf(textColumn)).toBe(64) // 100 - 5×16 = 20 → 夹到覆盖下限 64
+    // 64 - 20 = 44：'ab' 不截断，'x'.repeat(9) 截断
     expect(widths.cellTitle(['ab', 'cd'], textColumn)).toBeUndefined()
     expect(widths.cellTitle(['ab', 'x'.repeat(9)], textColumn)).toBe(`ab ${'x'.repeat(9)}`)
     expect(widths.cellTitle('', textColumn)).toBeUndefined()
@@ -250,23 +247,23 @@ describe('useNativeTableColumnWidths cellTitle 截断判定（#1179）', () => {
 describe('useNativeTableColumnWidths 覆盖 / 重置 / 持久化（#1179）', () => {
   it('键盘 ArrowRight / ArrowLeft ±16px、夹 64–1200 并立即落盘到 pageId 页条', () => {
     const { widths, storage, orders } = setup({ horizontalPadding: 20 })
-    // integer 96 + 20 = 116
-    expect(widths.columnWidthOf(orders)).toBe(116)
+    // orders：行最宽 30 + 20 = 50 → 夹到下限 64（列类型不参与宽度）
+    expect(widths.columnWidthOf(orders)).toBe(64)
     expect(widths.nudgeWidth(keydown('ArrowRight'), orders)).toBe(true)
-    expect(widths.columnWidthOf(orders)).toBe(132)
+    expect(widths.columnWidthOf(orders)).toBe(80)
     expect(widths.hasOverrides.value).toBe(true)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')).toEqual({
       [PAGE]: {
         version: 1,
         order: ['account', 'orders', 'actions'],
         visible: ['account', 'orders', 'actions'],
-        widths: { orders: 132 },
+        widths: { orders: 80 },
       },
     })
     // 其它键不消费
     expect(widths.nudgeWidth(keydown('Enter'), orders)).toBe(false)
     expect(widths.nudgeWidth(keydown('ArrowLeft'), orders)).toBe(true)
-    expect(widths.columnWidthOf(orders)).toBe(116)
+    expect(widths.columnWidthOf(orders)).toBe(64)
     // 夹紧到下限 64：连续 ArrowLeft
     for (let i = 0; i < 20; i += 1) widths.nudgeWidth(keydown('ArrowLeft'), orders)
     expect(widths.columnWidthOf(orders)).toBe(64)
@@ -308,12 +305,12 @@ describe('useNativeTableColumnWidths 覆盖 / 重置 / 持久化（#1179）', ()
     expect(widths.hasOverrides.value).toBe(true)
     widths.resetColumnWidth(account)
     expect(widths.columnWidthOf(account)).toBe(420)
-    expect(widths.columnWidthOf(orders)).toBe(132)
-    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ orders: 132 })
+    expect(widths.columnWidthOf(orders)).toBe(80)
+    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ orders: 80 })
     expect(widths.hasOverrides.value).toBe(true)
 
     widths.resetColumnWidths()
-    expect(widths.columnWidthOf(orders)).toBe(116)
+    expect(widths.columnWidthOf(orders)).toBe(64)
     expect(widths.hasOverrides.value).toBe(false)
     expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({})
     // 无覆盖时重置 no-op（不抛错、状态不变）
@@ -363,7 +360,7 @@ describe('useNativeTableColumnWidths 覆盖 / 重置 / 持久化（#1179）', ()
     })
     first.nudgeWidth(keydown('ArrowRight'), COLUMNS[1]!)
     expect(JSON.parse(storage.raw(tableColumnStateStorageKey(1)) ?? '{}')[PAGE].widths)
-      .toEqual({ orders: 132 })
+      .toEqual({ orders: 80 })
     expect(storage.raw(tableColumnStateStorageKey(2))).toBeUndefined()
     expect(storage.raw(STATE_KEY)).toBeUndefined()
 
@@ -377,14 +374,14 @@ describe('useNativeTableColumnWidths 覆盖 / 重置 / 持久化（#1179）', ()
       horizontalPadding: 20,
       adapter: adapter(),
     })
-    expect(second.columnWidthOf(COLUMNS[1]!)).toBe(116)
+    expect(second.columnWidthOf(COLUMNS[1]!)).toBe(64)
     expect(second.hasOverrides.value).toBe(false)
     second.nudgeWidth(keydown('ArrowRight'), COLUMNS[0]!)
     expect(JSON.parse(storage.raw(tableColumnStateStorageKey(2)) ?? '{}')[PAGE].widths)
       .toEqual({ account: 436 })
     // 用户 1 的覆盖保持不动
     expect(JSON.parse(storage.raw(tableColumnStateStorageKey(1)) ?? '{}')[PAGE].widths)
-      .toEqual({ orders: 132 })
+      .toEqual({ orders: 80 })
     // 本地模式不碰服务端偏好
     expect(userPreferencesApi.get).not.toHaveBeenCalled()
     expect(userPreferencesApi.put).not.toHaveBeenCalled()
@@ -417,10 +414,11 @@ describe('useNativeTableColumnWidths 响应式列集合与生命周期（#1179�
     expect(widths.hasOverrides.value).toBe(false)
     expect(widths.columnWidthOf(COLUMNS[0]!)).toBe(420)
     const extra = columns.value[2]!
-    expect(widths.columnWidthOf(extra)).toBe(110 + 20)
+    // 新增列：表头 3 字符 30 + 20 = 50 → 夹到下限 64（列类型 code 不参与宽度）
+    expect(widths.columnWidthOf(extra)).toBe(64)
     // 重新写入新列：页条只保留当前列 key
     widths.nudgeWidth(keydown('ArrowRight'), extra)
-    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ extra: 146 })
+    expect(JSON.parse(storage.raw(STATE_KEY) ?? '{}')[PAGE].widths).toEqual({ extra: 80 })
   })
 
   it('dispose 结束半途拖拽并解除 window 监听；onScopeDispose 自动释放', async () => {
