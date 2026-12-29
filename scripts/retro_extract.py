@@ -18,11 +18,17 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
                   该小节与 `## failures` 分开，不改变原有小节与格式；`isError == true`
                   的结果不进本小节（已在 failures 里，避免同一事件记两次）。
   只读命令豁免（#316 AC6 / #424 AC5）`sed -n` / `cat` / `grep` / `git grep` / `gh issue view` /
-                  `git show` / `contract_slice.py` 的输出是被引用的**内容**（契约 payload
+                  `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询的输出是被引用的**内容**（契约 payload
                   表、前端 TS 源码、preflight 脚本里的 `rc!=0` 注释），这些命令的行首
-                  `error:` **与 `rc=[1-9]` 都不计**；`FAILED` / `FAIL:` 仍照常计入（管道吞掉
-                  退出码时还要靠它们补捞实红）。判定用命令文本，复合命令要求每一段都是
-                  只读/无害片段。
+                  `error:` **与 `rc=[1-9]` 都不计**；读源码/文档时 `FAILED` / `FAIL:` 也不计，
+                  读日志/CI artifact 时仍照常计入（管道吞掉退出码时还要靠它们补捞实红）。
+                  判定用命令文本，复合命令要求每一段都是只读/无害片段；常见无害复合形态
+                  （#1284）同样豁免：`for …; do …; done` / `if …; then …; fi` 的控制词
+                  （循环/分支体按普通段逐段判定，体里出现门禁/写命令仍整体非只读）、
+                  `[` / `test` / `read` 内置命令、`||` / `&&` 每段只读、`*.py --help`
+                  （拒绝 `python3 -c` 与 `gate.sh` 等 shell 门禁脚本的 `--help`）、仅
+                  `mkdir -p .cache` 的脚手架，以及 `git status` / `git log` /
+                  `git branch --show-current` 这类只读状态查询。
   类型声明豁免（#316 AC6，与命令类型无关）`error: string | null`、`error: ok ? null : ...`
                   这类「声明形状」来自契约/源码内容，同样不计入；只认有限形状，
                   `error: boom` / `error: disk full` 仍是失败。
@@ -41,6 +47,22 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
   python3 scripts/retro_extract.py --all --recent 5        # 最近 5 个主会话逐个出 digest
   python3 scripts/retro_extract.py --latest --out .cache/retro
   python3 scripts/retro_extract.py --latest --decompose    # 追加 turn 内墙钟分解小节
+  python3 scripts/retro_extract.py --map                   # 全部会话映射（全量扫描，可能慢）
+  python3 scripts/retro_extract.py --map --since 30        # 仅最近 30 分钟内有更新的会话
+  python3 scripts/retro_extract.py --map --children <sid>  # 某会话的递归子代理后代
+
+会话映射（--map，只读、只用标准库 + zstd CLI，不解压窗口外会话）:
+  输出每行 `<session-id>\tparent=<parent|->\tlabel=<label|->`：`parent` 取首个
+  `session` 事件顶层 `parentSession`（缺失/空为 `-`），`label` 取
+  `subagent/descriptor` 的 `data.label`（缺失/空/非字符串为 `-`）；字段里的
+  `\t` / `\r` / `\n` 归一为空格。按会话文件 mtime 降序排序，mtime 相同按会话目录名
+  升序。--map 不带过滤 = 列出全部会话（等价旧 §3 sessions_map 口径；可能较慢）；
+  --since <分钟> 只用 stat/mtime 过滤，`mtime >= now - N*60`（含边界）才解压读取；
+  --children <session-id> 只输出该会话的递归后代（不含自己，沿 `parentSession`
+  展开；只纳入 descriptor label 非 `-` 的会话，无 descriptor 的 side 会话不计入、
+  也不作为桥接节点），SID 接受 session-id 或会话目录/文件路径；--since 与
+  --children 同给时只在时间窗内候选里递归（窗口外的中间节点会断开链）。
+  --since / --children 只允许与 --map 同用；参数非法由 argparse 报错 exit 2。
 
 墙钟分解口径（--decompose，只追加 `## decompose` 小节，不改变原有输出）:
   turn_wall = model_gen + tool_exec + idle      守恒关系，每个事件只计一次
@@ -64,10 +86,13 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 LONG_JOB_SEC = 60
@@ -137,21 +162,50 @@ EXPECTED_RED_SELFTEST = "selftest"
 EXPECTED_RED_REVERSE = "expect-red"
 
 # 只读命令豁免（#316 AC6 / #424 AC5）：`sed -n` / `cat` / `grep` / `git grep` / `gh issue view` /
-# `git show` / `contract_slice.py` 的输出是**被引用的内容**（契约 payload 表、前端 TS 源码、
-# preflight 脚本里写着 `rc!=0` 的注释行），其中的行首 `error:` 与 `rc=[1-9]` 都不是本次调用的
-# 失败；`FAILED` / `FAIL:` 仍照常计入（管道会吞掉退出码，实红还要靠它们补捞）。判定用命令
-# 文本：复合命令与管道要求**每一段**都属于只读集合或无害管道工具（cd / echo / head / tail /
-# wc / ls ...）。
+# `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询的输出是**被引用的内容**（契约
+# payload 表、前端 TS 源码、preflight 脚本里写着 `rc!=0` 的注释行），其中的行首 `error:` 与
+# `rc=[1-9]` 都不是本次调用的失败；读源码/文档时 `FAILED` / `FAIL:` 也不计，读日志/CI artifact
+# 时仍照常计入（管道会吞掉退出码，实红还要靠它们补捞）。判定用命令文本：复合命令与管道要求
+# **每一段**都属于只读集合或无害工具（cd / echo / head / tail / wc / ls ...）。
+# #1284：无害只读复合命令同样豁免——`for …; do …; done` / `if …; then …; fi` 控制词（体段
+# 逐段判定，体里出现门禁/写命令仍整体非只读）、`[` / `test` / `read` 内置命令、`||` / `&&`
+# 每段只读、`*.py --help`（拒绝 `python3 -c` 与 `gate.sh` 等 shell 门禁脚本的 `--help`）、
+# 仅 `mkdir -p .cache` 的脚手架，以及 `git status` / `git log` / `git branch --show-current`
+# 这类只读状态查询。
 READ_ONLY_SEGMENT_HEADS = frozenset(
     {
         "cat", "grep", "rg", "head", "tail", "wc", "ls", "echo", "printf",
-        "cd", "pwd", "sort", "uniq", "cut", "stat", "true",
+        "cd", "pwd", "sort", "uniq", "cut", "stat", "true", "read", "[", "test",
     }
 )
-READ_ONLY_GIT_SUBCOMMANDS = frozenset({"grep", "show"})
+READ_ONLY_GIT_SUBCOMMANDS = frozenset({"grep", "show", "status", "log"})
 READ_ONLY_GH_SUBCOMMANDS = frozenset({"issue", "run", "pr"})
 READ_ONLY_GH_ACTIONS = frozenset({"view", "list", "list-files", "download"})
 _CONTRACT_SLICE_SCRIPT = "contract_slice.py"
+_CHECK_LEDGER_SCRIPT = "check_ledger.py"
+# 控制结构关键字（#1284）：`for` 头部无害；`do` / `then` / `else` / `elif` / `if` 剥离后
+# 继续按普通段递归判定体命令；`done` / `fi` 只有不带其它参数（安全重定向已剥离）时豁免。
+_SHELL_PREFIX_KEYWORDS = frozenset({"do", "then", "else", "elif", "if"})
+_SHELL_CLOSING_KEYWORDS = frozenset({"done", "fi"})
+_SHELL_FOR_KEYWORD = "for"
+# `git branch` 的写形态（#1284）：出现任一即整段非只读；只放行显式列出的展示选项。
+_GIT_BRANCH_WRITE_OPTS = frozenset(
+    {
+        "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--force", "--delete",
+        "--move", "--copy", "--set-upstream-to", "--unset-upstream",
+        "--edit-description", "--create-reflog",
+    }
+)
+_GIT_BRANCH_READ_ONLY_OPTS = frozenset(
+    {
+        "--show-current", "--list", "-l", "-a", "--all", "-r", "--remotes",
+        "-v", "-vv", "--verbose", "--no-color", "--color", "--no-column",
+        "--column", "--no-abbrev", "--abbrev", "-i", "--ignore-case",
+    }
+)
+_SAFE_REDIRECT_RE = re.compile(r"^\d*>{1,2}(?:&\d+|/dev/null)$")
+_SAFE_REDIRECT_OP_RE = re.compile(r"^\d*>{1,2}$")
+_SAFE_REDIRECT_TARGET_RE = re.compile(r"^(?:&\d+|/dev/null)$")
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # 类型声明豁免（#316 AC6，与命令类型无关）：`error: string | null`、`error: ok ? null : ...`
@@ -253,6 +307,161 @@ def load_events(path: Path) -> list[dict]:
     return events
 
 
+_SESSION_FILE = "session.v4.jsonl.zstd"
+
+
+def _normalize_tsv_field(value: object) -> str:
+    """映射输出字段归一：非字符串/空 → `-`；`\\t` `\\r` `\\n` 变空格保证 TSV 行完整。"""
+    if not isinstance(value, str):
+        return "-"
+    cleaned = value.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    return cleaned or "-"
+
+
+def _read_session_metadata(path: Path) -> tuple[str, str] | None:
+    """流式读单个会话的 `(parent, label)`；损坏/无 session 头返回 None（跳过该行）。
+
+    只读到首个 `session` 事件与 `subagent/descriptor` 为止（通常前 2 行）：主会话
+    （无 `parentSession`）首行即停；子代理通常第二行就是 descriptor。窗口外文件在
+    调用方已按 mtime 过滤，不会启动 zstd。父会话为 `-` 时按旧 §3 配方不再找
+    descriptor（`label=-`）。
+    """
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        die("zstd CLI not found; install zstd to extract DSH session logs")
+    assert proc.stdout is not None
+    parent = "-"
+    label = "-"
+    seen_session = False
+    descriptor_seen = False
+    stopped_early = False
+    try:
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if kind == "session" and not seen_session:
+                parent = _normalize_tsv_field(event.get("parentSession"))
+                seen_session = True
+                if parent == "-" or descriptor_seen:
+                    stopped_early = True
+                    break
+            elif kind == "subagent/descriptor" and not descriptor_seen:
+                data = event.get("data")
+                if isinstance(data, dict):
+                    label = _normalize_tsv_field(data.get("label"))
+                descriptor_seen = True
+                if seen_session:
+                    stopped_early = True
+                    break
+    finally:
+        if stopped_early and proc.poll() is None:
+            proc.kill()
+        returncode = proc.wait()
+        proc.stdout.close()
+    if not stopped_early and returncode != 0:
+        return None  # zstd 报错（损坏/截断）：跳过该行，不使整次 map 失败
+    if not seen_session:
+        return None
+    return parent, label
+
+
+def _normalize_session_id(raw: str) -> str:
+    """`--children` 的 SID 归一：接受 session-id，或会话目录/文件路径 → 目录名。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    path = Path(text)
+    if path.name == _SESSION_FILE:
+        return path.parent.name
+    return path.name
+
+
+def _children_rows(
+    rows: list[tuple[str, str, str]], children: str
+) -> list[tuple[str, str, str]]:
+    """沿 `parentSession` 递归保留 `children` 的后代（不含自己，只走 label 非 `-` 的节点）。"""
+    target = _normalize_session_id(children)
+    by_parent: dict[str, list[tuple[str, str, str]]] = collections.defaultdict(list)
+    for row in rows:
+        by_parent[row[1]].append(row)
+    keep: set[str] = set()
+    visited: set[str] = {target}
+    frontier = [target]
+    while frontier:
+        current = frontier.pop(0)
+        for sid, _parent, label in by_parent.get(current, []):
+            if sid in visited or label == "-":
+                continue  # side / 无 descriptor 的会话不计入，也不作为桥接节点
+            visited.add(sid)
+            keep.add(sid)
+            frontier.append(sid)
+    return [row for row in rows if row[0] in keep]
+
+
+def session_map(
+    root: Path,
+    *,
+    since_minutes: int | None = None,
+    children: str | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """只读会话映射，每行 `<session-id>\\tparent=<parent|->\\tlabel=<label|->`（#1284）。
+
+    扫描 `root/*/session.v4.jsonl.zstd`，按会话文件 mtime 降序、mtime 相同按 session-id
+    升序输出；`parent` 取首个 `session` 事件顶层 `parentSession`，`label` 取
+    `subagent/descriptor` 的 `data.label`（缺失/空/非字符串 → `-`）。
+
+    - `since_minutes`：只用 stat/mtime 过滤（`mtime >= now - N*60`，含边界），窗口外
+      会话在解压前被排除（不启动 zstd）。`now` 默认 `time.time()`（测试传固定值）。
+    - `children`：扫描后只保留该会话沿 `parentSession` 递归展开的后代（不含自己）；
+      只纳入 label 非 `-` 的会话，无 descriptor 的 `origin=side` 会话不计入、也不桥接。
+      SID 接受 session-id 或会话目录/文件路径。与 `since_minutes` 同给时只在时间窗
+      候选内递归（窗口外的中间节点会断开链）。
+    - 两者都不传：列出全部会话（全量扫描可能较慢）。单个文件损坏/不可解析只跳过该行。
+    """
+    if shutil.which("zstd") is None:
+        die("zstd CLI not found; install zstd to extract DSH session logs")
+    if not root.is_dir():
+        return []
+    now_ts = time.time() if now is None else now
+    cutoff = None if since_minutes is None else now_ts - since_minutes * 60.0
+    entries: list[tuple[float, str, Path]] = []
+    for session_file in root.glob(f"*/{_SESSION_FILE}"):
+        if not session_file.is_file():
+            continue
+        try:
+            mtime = session_file.stat().st_mtime
+        except OSError:
+            continue
+        if cutoff is not None and mtime < cutoff:
+            continue  # 窗口外：按 stat/mtime 排除，不启动 zstd
+        entries.append((mtime, session_file.parent.name, session_file))
+    entries.sort(key=lambda item: (-item[0], item[1]))
+    rows: list[tuple[str, str, str]] = []
+    for _mtime, sid, session_file in entries:
+        metadata = _read_session_metadata(session_file)
+        if metadata is None:
+            continue
+        parent, label = metadata
+        rows.append((sid, parent, label))
+    if children is not None:
+        rows = _children_rows(rows, children)
+    return [f"{sid}\tparent={parent}\tlabel={label}" for sid, parent, label in rows]
+
+
 def content_text(content: list | None) -> str:
     return "\n".join(
         part.get("text", "")
@@ -345,17 +554,80 @@ def _has_write_redirect(segment: str) -> bool:
     return False
 
 
-def _segment_is_read_only(segment: str) -> bool:
-    """单个命令段是否只读/无害：头命令在只读集合内，且没有写重定向与就地修改。"""
-    try:
-        tokens = shlex.split(segment.strip(), posix=True)
-    except ValueError:
-        tokens = segment.split()
+def _is_safe_redirect_token(token: str) -> bool:
+    """单个 token 是否是安全重定向（`2>/dev/null` / `2>&1` 等，不产生文件写入）。"""
+    return bool(_SAFE_REDIRECT_RE.match(token))
+
+
+def _strip_safe_redirect_tokens(tokens: list[str]) -> list[str]:
+    """剥掉已确认安全的重定向 token（兼容 `2>/dev/null` 与 `2> /dev/null` 两种写法）。"""
+    cleaned: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if _is_safe_redirect_token(token):
+            index += 1
+            continue
+        if (
+            _SAFE_REDIRECT_OP_RE.match(token)
+            and index + 1 < len(tokens)
+            and _SAFE_REDIRECT_TARGET_RE.match(tokens[index + 1])
+        ):
+            index += 2
+            continue
+        cleaned.append(token)
+        index += 1
+    return cleaned
+
+
+def _is_cache_target(target: str) -> bool:
+    """`mkdir` 目标是否仅 `.cache` 或其子树（归一路径，拒绝 `.cache/../x` 与绝对路径）。"""
+    normalized = posixpath.normpath(target)
+    return normalized == ".cache" or normalized.startswith(".cache/")
+
+
+def _mkdir_is_cache_scaffold(args: list[str]) -> bool:
+    """只放行 `mkdir -p .cache` / `mkdir -p .cache/<sub>` 这类无害脚手架。"""
+    parents = False
+    targets: list[str] = []
+    for arg in args:
+        if arg.startswith("-") and arg != "-":
+            if arg.startswith("--"):
+                return False
+            letters = arg[1:]
+            if not letters or any(ch not in "pv" for ch in letters):
+                return False
+            if "p" in letters:
+                parents = True
+        else:
+            targets.append(arg)
+    return parents and bool(targets) and all(_is_cache_target(target) for target in targets)
+
+
+def _git_branch_is_read_only(args: list[str]) -> bool:
+    """`git branch` 只放行只读展示形态（`--show-current` 等），任何写选项/位置参数都拒绝。"""
+    for arg in args:
+        if arg.split("=", 1)[0] in _GIT_BRANCH_WRITE_OPTS:
+            return False
+    if not args:
+        return True
+    return all(arg in _GIT_BRANCH_READ_ONLY_OPTS for arg in args)
+
+
+def _tokens_are_read_only(tokens: list[str]) -> bool:
     while len(tokens) > 1 and _ASSIGNMENT_RE.match(tokens[0]):
         tokens = tokens[1:]  # 去掉前置 VAR=value，只看真正的命令
+    tokens = _strip_safe_redirect_tokens(tokens)
     if not tokens:
         return True
     head, args = tokens[0], tokens[1:]
+    if head in _SHELL_PREFIX_KEYWORDS:
+        # do / then / else / elif / if：体段在同一段内时继续递归判定（#1284）。
+        return _tokens_are_read_only(args)
+    if head in _SHELL_CLOSING_KEYWORDS:
+        return not args  # done / fi 只允许裸结束词（安全重定向已在上面剥离）
+    if head == _SHELL_FOR_KEYWORD:
+        return True  # for 头部本身无害；循环体在后续段逐段判定
     if head in READ_ONLY_SEGMENT_HEADS:
         return True
     if head == "sed":
@@ -366,27 +638,56 @@ def _segment_is_read_only(segment: str) -> bool:
             arg == "-n" or (arg.startswith("-") and not arg.startswith("--") and "n" in arg[1:])
             for arg in args
         )
+    if head == "mkdir":
+        return _mkdir_is_cache_scaffold(args)
     if head == "git":
-        return any(arg in READ_ONLY_GIT_SUBCOMMANDS for arg in args[:2])
+        if args and args[0] == "branch":
+            return _git_branch_is_read_only(args[1:])
+        if any(arg in READ_ONLY_GIT_SUBCOMMANDS for arg in args[:2]):
+            if any(
+                arg == "--output" or arg.startswith("--output=") for arg in args
+            ):
+                return False  # `git log/show --output=<file>` 会写文件，不豁免
+            return True
+        return False
     if head == "gh":
         return any(arg in READ_ONLY_GH_SUBCOMMANDS for arg in args[:2]) and any(
             arg in READ_ONLY_GH_ACTIONS for arg in args
         )
-    # `contract_slice.py` 只有作为解释器脚本（`python3 scripts/contract_slice.py ...`）
-    # 或直接执行（`./scripts/contract_slice.py ...`）时才算只读；别让 `rm x contract_slice.py`
-    # 之类因为末位参数同名被误判。
-    if Path(head).name == _CONTRACT_SLICE_SCRIPT:
+    # `contract_slice.py` / 只读 `check_ledger.py` 只有作为解释器脚本或直接执行时才算只读；
+    # 别让 `rm x contract_slice.py` 之类因为末位参数同名被误判。
+    script_name = Path(head).name
+    if script_name in (_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT):
         return True
     if head in ("python", "python3") and args:
-        return Path(args[0]).name == _CONTRACT_SLICE_SCRIPT
+        python_script = Path(args[0]).name
+        if python_script in (_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT):
+            return True
+        # `--help` 只豁免 `.py` 脚本；`python3 -c ...` 与 shell 门禁脚本不豁免（#1284）。
+        return python_script.endswith(".py") and (
+            "--help" in args[1:] or "-h" in args[1:]
+        )
+    if script_name.endswith(".py") and ("--help" in args or "-h" in args):
+        return True
     return False
+
+
+def _segment_is_read_only(segment: str) -> bool:
+    """单个命令段是否只读/无害：头命令在只读集合内，且没有写重定向与就地修改。"""
+    try:
+        tokens = shlex.split(segment.strip(), posix=True)
+    except ValueError:
+        tokens = segment.split()
+    return _tokens_are_read_only(tokens)
 
 
 def is_read_only_command(command: str) -> bool:
     """命令文本是否整体只读（#316 AC6）：`sed -n` / `cat` / `grep` / `git grep` /
-    `gh issue view` / `git show` / `contract_slice.py`，以及 cd / echo / head / tail
-    这类不产生「调用失败」的管道与复合命令片段。管道与 `&&` / `;` 复合命令要求
-    **每一段**都只读；任何一段是门禁 / 构建 / 写文件就整体不算只读。
+    `gh issue view` / `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询，
+    以及 cd / echo / head / tail 这类不产生「调用失败」的管道与复合命令片段。管道与
+    `&&` / `||` / `;` 复合命令要求**每一段**都只读；控制结构（`for`/`do`/`done`、
+    `if`/`then`/`fi`）的体段逐段判定；任何一段是门禁 / 构建 / 写文件就整体不算只读
+    （#1284 只扩展常见无害只读复合形态，不放宽写命令与门禁命令）。
 
     空命令返回 False（无信息）：如 `job_output` 的 result 只带 job id，宁可保留原口径。
     """
@@ -890,12 +1191,50 @@ def write_digest(path: Path, out_dir: Path, decompose: bool = False) -> Path:
     return target
 
 
+def _positive_minutes(value: str) -> int:
+    """`--since` 的正整数分钟数参数（非法/非正 → argparse error exit 2）。"""
+    try:
+        minutes = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from exc
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer: {value!r}")
+    return minutes
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="DSH 会话日志 → 复盘 digest（只读）")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--session", type=Path, help="指定 session.v4.jsonl.zstd 路径")
     source.add_argument("--latest", action="store_true", help="本 cwd 最新主会话")
     source.add_argument("--all", action="store_true", help="本 cwd 最近 N 个主会话")
+    source.add_argument(
+        "--map",
+        action="store_true",
+        help=(
+            "列出会话映射：每行 <session-id>\\tparent=<parent|->\\tlabel=<label|->"
+            "（按文件 mtime 降序、session-id 升序；不带过滤=全部会话，可能较慢）"
+        ),
+    )
+    parser.add_argument(
+        "--since",
+        type=_positive_minutes,
+        default=None,
+        metavar="MINUTES",
+        help=(
+            "仅与 --map 同用：只列 session.v4.jsonl.zstd 的 mtime >= now - MINUTES*60"
+            "（含边界）的会话，过滤在解压前完成"
+        ),
+    )
+    parser.add_argument(
+        "--children",
+        default=None,
+        metavar="SESSION_ID",
+        help=(
+            "仅与 --map 同用：只输出该会话沿 parentSession 递归的后代（不含自己；"
+            "只纳入 descriptor label 非 - 的会话。与 --since 同给时只在时间窗内递归）"
+        ),
+    )
     parser.add_argument("--recent", type=int, default=5, help="--all 时处理最近几个（默认 5）")
     parser.add_argument("--out", type=Path, default=Path(".cache/retro"), help="输出目录（默认 .cache/retro）")
     parser.add_argument(
@@ -904,6 +1243,17 @@ def main() -> int:
         help="追加 turn 内墙钟分解（模型生成 / 工具执行 / idle，ask 与等待型工具单列）",
     )
     args = parser.parse_args()
+
+    if args.since is not None and not args.map:
+        parser.error("--since is only valid with --map")
+    if args.children is not None and not args.map:
+        parser.error("--children is only valid with --map")
+    if args.map:
+        for line in session_map(
+            sessions_root(), since_minutes=args.since, children=args.children
+        ):
+            print(line)
+        return 0
 
     if args.session:
         write_digest(args.session, args.out, decompose=args.decompose)
