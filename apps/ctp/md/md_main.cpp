@@ -53,7 +53,8 @@ int main(int argc, char* argv[]) {
     // 名字不符合《帧契约：general》§5 命名约束时启动失败。
     const auto& exe_stem = dztrader::this_process::exe_stem();
     GatewayNameError id_error;
-    const auto identity_opt = GatewayIdentity::derive(exe_stem, paths::home(), id_error);
+    const auto identity_opt =
+        GatewayIdentity::derive(exe_stem, paths::home(), GatewayInterface::Md, id_error);
     if (!identity_opt) {
         SPDLOG_ERROR("gateway instance name invalid | name=\"{}\" error=\"{}\"", exe_stem,
                      id_error.message);
@@ -69,6 +70,10 @@ int main(int argc, char* argv[]) {
                      dztrader::to_utf8_from_system(mk_ec.message()));
         return 1;
     }
+
+    // 确保 $DZTRADER_HOME/configs 目录存在（旧实现经 paths::configs() 间接创建；
+    // 缺配置自愈写回依赖父目录已存在），路径本身仍由 identity 统一派生。
+    paths::configs();
 
     // 1. 加载 log section 为 JSON (不依赖 struct LogConfig, 启动期只需 level/flush_on 字符串)
     //    log_config_ 在 MdApi 构造体内从配置文件的 "log" section 自行加载 (失败用默认值自愈)

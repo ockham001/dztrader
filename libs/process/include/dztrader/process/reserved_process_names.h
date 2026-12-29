@@ -5,10 +5,11 @@
  * @file reserved_process_names.h
  * @brief 系统保留进程名/前缀的唯一登记表（契约 general §5 / 契约 process）
  *
- * 三个消费方共用这一张表（唯一字面真相源）：
+ * 四个消费方共用这一张表（唯一字面真相源）：
  * - 策略 ID 校验（libs/platform，`validate_strategy_id`）
  * - exe 扫描器（libs/process，`parse_gateway_binary`）
  * - 账户 ID 的进程名保留判断（apps/webui，`TdAccountCtrl::is_registered_process_name`）
+ * - CTP 网关实例名/前缀校验（apps/ctp/common，`GatewayIdentity`）
  *
  * 表放在 libs/process 而非 libs/platform：扫描器位于 libs/process 内部且不能反向依赖
  * platform；platform 可包含本头文件。entry 记录扫描器类别（`ProcessKind`），
@@ -37,7 +38,7 @@ struct ReservedProcessName {
 };
 
 /// 系统保留进程名/前缀表（契约 general §5：`dztraderd` / `dzweb` / `dzsysmon` 与
-/// `dzmd_` / `dztd_`）。新增条目自动被遍历全表的测试与三个消费方覆盖。
+/// `dzmd_` / `dztd_`）。新增条目自动被遍历全表的测试与四个消费方覆盖。
 inline constexpr ReservedProcessName kReservedProcessNames[] = {
     {"dztraderd", ReservedNameMatch::Exact, ProcessKind::Unknown},
     {"dzweb", ReservedNameMatch::Exact, ProcessKind::WebUI},
