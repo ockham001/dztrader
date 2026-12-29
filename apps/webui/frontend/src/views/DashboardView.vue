@@ -610,7 +610,9 @@ const FUND_CORE_COLUMNS: readonly DashboardColumn[] = [FUND_CORE_COLUMN]
 
 /** 资金表可调列（默认顺序 = 声明顺序；label 即表头文本，kind 决定缺省最小宽） */
 const FUND_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'status', label: '状态', className: 'cell-center', kind: 'integer' },
+  // 状态列渲染 `StatusIndicator`（mini 徽章约 42px，loading 进度条 48px）：显式最小宽
+  // 保证去掉类型基线（#1273）后控件不被挤压；64 ≤ integer 基线 96，本票不改变当前宽度。
+  { key: 'status', label: '状态', className: 'cell-center', kind: 'integer', minWidth: 64 },
   { key: 'balance', label: '权益', className: 'cell-num', kind: 'real' },
   { key: 'available', label: '可用', className: 'cell-num', kind: 'real' },
   { key: 'frozen', label: '冻结', className: 'cell-num', kind: 'real' },
@@ -1019,7 +1021,9 @@ const ORDER_COLUMNS: readonly DashboardColumn[] = [
   { key: 'price', label: '价格', className: 'cell-num', kind: 'real' },
   { key: 'avgPrice', label: '均价', className: 'cell-num', kind: 'real' },
   { key: 'time', label: '时间', className: 'cell-num', kind: 'time' },
-  { key: 'status', label: '状态', className: 'cell-text', kind: 'integer' },
+  // 状态列渲染 `.ds-tag` 药丸（10px 字号 + 6px 左右内边距）：短状态也需保留药丸宽度；
+  // 64 ≤ integer 基线 96，本票不改变当前默认宽。
+  { key: 'status', label: '状态', className: 'cell-text', kind: 'integer', minWidth: 64 },
 ]
 
 /** 「操作」列（行内撤单入口；仅 admin 时进入可用列集合，表头 / 数据单元格同带 op-col 钩子） */
@@ -1029,6 +1033,9 @@ const ORDER_ACTION_COLUMN: DashboardColumn = {
   className: 'cell-center dashboard-panel__op-col',
   headerClassName: 'dashboard-panel__op-col',
   kind: 'integer',
+  // 「撤单」按钮（`ds-btn--sm` 约 44px）：显式最小宽保证按钮不被挤压；64 ≤ integer 基线 96，
+  // 本票不改变当前默认宽。
+  minWidth: 64,
 }
 
 /** 当前可用列集合：静态 8 列 + 仅 admin 时的「操作」列（响应式来源，见文件头 #1122 注释） */

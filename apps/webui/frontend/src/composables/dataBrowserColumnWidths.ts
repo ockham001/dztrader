@@ -66,6 +66,14 @@ export function dataBrowserPageId(tableName: string): string {
 export const DATA_BROWSER_PK_BADGE_WIDTH = 28
 
 /**
+ * 数据浏览器列的过滤行控件最小宽（px）：过滤行与表头 / 数据行同列宽，每列含运算符下拉 +
+ * 值输入（日期列为起止两个输入，见 `DataView.vue` 的 `.data-view__cell--filter`）。96 与
+ * 过滤行 96–168px 的既有设计区间一致；≤ text 150 / real 112 / integer 96 基线，本票不改变
+ * 当前默认宽度（#1273 去掉类型基线后控件仍不被挤压 / 裁剪）。
+ */
+export const DATA_BROWSER_FILTER_COLUMN_MIN_WIDTH = 96
+
+/**
  * 数据浏览器列元数据：`DataBrowserColumn` 结构上可赋给它
  * （`type` 是 `ColumnWidthKind` 的子集 `text` / `integer` / `real`）。
  */
@@ -83,13 +91,14 @@ function columnMetadataFor(column: DataBrowserWidthColumn): BrowserColumnMetadat
     key: column.name,
     label: column.name,
     kind: column.type,
+    minWidth: DATA_BROWSER_FILTER_COLUMN_MIN_WIDTH,
     extraHeaderWidth: column.primary_key ? DATA_BROWSER_PK_BADGE_WIDTH : 0,
   }
 }
 
 /**
  * 列元数据 → 共享引擎列宽元数据：key / label 取列名（DB 列名即表头文本）、
- * kind 取列类型（决定缺省最小宽基线）、主键徽标参与表头测量（+28px）。
+ * kind 取列类型（决定缺省最小宽基线）、过滤行控件最小宽 96px、主键徽标参与表头测量（+28px）。
  */
 export function dataBrowserColumnWidthMetadata(column: DataBrowserWidthColumn): ColumnWidthMetadata {
   return columnMetadataFor(column)

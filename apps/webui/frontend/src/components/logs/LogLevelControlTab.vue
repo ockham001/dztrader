@@ -30,8 +30,12 @@ const isAdmin = () => auth.isAdmin
 // 固定宽取 320：真实浏览器实测最长状态（级别 warning 含圆点 + gap +「设置中...」）内容 280.43px
 // + 左右内边距 20px ≈ 300.43px；300 会被 auto 布局撑到 300.42，320 留出余量。
 const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '进程名', kind: 'code' }
-const TYPE_COLUMN: NativeTableColumn = { key: 'type', label: '类型', kind: 'text' }
-const LEVEL_COLUMN: NativeTableColumn = { key: 'level', label: '当前级别', kind: 'text' }
+// 类型 / 当前级别渲染 `.ds-tag` 标签（12px 字号 + 10px 左右内边距 + 1px 边框 ≈ 22px 装饰宽）：
+// 显式最小宽保证去掉类型基线（#1273）后标签不被裁剪；均不大于 text 基线 150，本票宽度不变。
+// 「系统监控」4 个汉字标签约 70px → 80；最长级别「critical」12px 实际标签约 74px、15px 估算
+// 测宽 64 + 22px 装饰 = 86px → 88。
+const TYPE_COLUMN: NativeTableColumn = { key: 'type', label: '类型', kind: 'text', minWidth: 80 }
+const LEVEL_COLUMN: NativeTableColumn = { key: 'level', label: '当前级别', kind: 'text', minWidth: 88 }
 const ACTIONS_COLUMN: NativeTableColumn = { key: 'actions', label: '操作', kind: 'text', fixedWidth: 320 }
 const LEVEL_CONTROL_COLUMNS: readonly NativeTableColumn[] = [
   NAME_COLUMN, TYPE_COLUMN, LEVEL_COLUMN, ACTIONS_COLUMN,
