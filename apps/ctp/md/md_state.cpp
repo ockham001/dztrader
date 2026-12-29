@@ -15,6 +15,28 @@ namespace {
 /// 当前 Unix 秒级时间戳（契约 md-status last_error.timestamp）
 int64_t now_epoch_seconds() { return static_cast<int64_t>(std::time(nullptr)); }
 
+/// CTP 断线原因码的英文日志描述与用户可见中文描述（契约 notify-ui 文案规范）。
+struct DisconnectReasonText {
+    const char* log;
+    const char* label;
+};
+
+std::optional<DisconnectReasonText> known_disconnect_reason(int reason) {
+    switch (reason) {
+        case 0x1001:
+            return DisconnectReasonText{"network read failed", "网络读取失败"};
+        case 0x1002:
+            return DisconnectReasonText{"network write failed", "网络写入失败"};
+        case 0x2001:
+            return DisconnectReasonText{"heartbeat receive timeout", "心跳接收超时"};
+        case 0x2002:
+            return DisconnectReasonText{"heartbeat send failed", "心跳发送失败"};
+        case 0x2003:
+            return DisconnectReasonText{"invalid packet received", "收到无效数据包"};
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 // --- 工具函数 (无 CTP 依赖) ---
@@ -34,20 +56,17 @@ const char* md_failure_code_str(MdFailureCode code) {
 }
 
 std::string disconnect_reason_str(int reason) {
-    switch (reason) {
-        case 0x1001:
-            return "network read failed";
-        case 0x1002:
-            return "network write failed";
-        case 0x2001:
-            return "heartbeat receive timeout";
-        case 0x2002:
-            return "heartbeat send failed";
-        case 0x2003:
-            return "invalid packet received";
-        default:
-            return std::format("unknown: {}", reason);
+    if (auto text = known_disconnect_reason(reason)) {
+        return text->log;
     }
+    return std::format("unknown: {}", reason);
+}
+
+std::string disconnect_reason_label(int reason) {
+    if (auto text = known_disconnect_reason(reason)) {
+        return text->label;
+    }
+    return std::format("未知原因（原因码 {}）", reason);
 }
 
 int32_t trading_day_to_days(const char* s) {
@@ -107,7 +126,7 @@ std::optional<nlohmann::json> MdStateMachine::on_connect_timeout() {
     set_state(MdState::Idle);
     SPDLOG_WARN("connect timeout | state=Idle");
     return nlohmann::json{
-        {"level", DZ_NOTIFY_WARN}, {"message", "行情连接超时: " + detail}, {"popup", false}};
+        {"level", DZ_NOTIFY_WARN}, {"message", "行情连接超时：" + detail}, {"popup", false}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_disconnect() {
@@ -135,7 +154,7 @@ std::optional<nlohmann::json> MdStateMachine::on_front_disconnected(int reason) 
     }
     set_state(MdState::Disconnected);
     return nlohmann::json{{"level", DZ_NOTIFY_WARN},
-                          {"message", "行情断开: " + disconnect_reason_str(reason)},
+                          {"message", "行情断开：" + disconnect_reason_label(reason)},
                           {"popup", false}};
 }
 
@@ -184,7 +203,7 @@ std::optional<nlohmann::json> MdStateMachine::on_login_failed(MdFailureCode code
     SPDLOG_ERROR("login failed | code={} error_id={}", md_failure_code_str(code), error_id);
     // 通知文案带具体原因（契约 notify-ui message 为自由文本）；无 CTP 原文时用错误码兜底
     const std::string prefix =
-        code == MdFailureCode::LoginTimeout ? "行情登录超时: " : "行情登录失败: ";
+        code == MdFailureCode::LoginTimeout ? "行情登录超时：" : "行情登录失败：";
     const std::string detail = message.empty() ? std::format("错误码 {}", error_id) : message;
     return nlohmann::json{
         {"level", DZ_NOTIFY_ERROR}, {"message", prefix + detail}, {"popup", /*popup=*/true}};

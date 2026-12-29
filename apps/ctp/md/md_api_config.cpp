@@ -50,7 +50,7 @@ void MdApi::apply_config_change(const dztrader::platform::CtpMdConfigOpReq& req)
                     magic_enum::enum_name(state_machine_.state()));
         // 契约 md-config: 状态保护拒绝属失败, 必须 NOTIFY_UI 错误级别弹窗 + 回 RTN (旧值, 无 error
         // 字段)
-        notify_ui_.error("请先断开行情再修改连接配置");
+        notify_ui_.error("请先登出行情源再修改连接配置");
         report_config();
         return;
     }

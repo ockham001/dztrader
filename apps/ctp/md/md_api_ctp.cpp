@@ -48,7 +48,7 @@ void MdApi::connect(bool user_initiated) {
 
     if (ctp_md_config_.config().current_broker_name.empty()) {
         SPDLOG_WARN("connect rejected | reason=\"no_current_broker\"");
-        if (user_initiated) notify_ui_.warn("行情登录失败: 未配置当前经纪商");
+        if (user_initiated) notify_ui_.warn("行情登录失败：未配置当前经纪商");
         return;
     }
 
@@ -56,7 +56,7 @@ void MdApi::connect(bool user_initiated) {
     if (current_broker == nullptr) {
         SPDLOG_WARN("connect rejected | reason=\"current_broker_not_found\" value=\"{}\"",
                     ctp_md_config_.config().current_broker_name);
-        if (user_initiated) notify_ui_.warn("行情登录失败: 当前经纪商不存在");
+        if (user_initiated) notify_ui_.warn("行情登录失败：当前经纪商不存在");
         return;
     }
 
@@ -71,7 +71,7 @@ void MdApi::connect(bool user_initiated) {
     if (!has_enabled) {
         SPDLOG_WARN("connect rejected | reason=\"no_enabled_frontend\" broker=\"{}\"",
                     current_broker->name);
-        if (user_initiated) notify_ui_.warn("行情登录失败: 当前经纪商无可用前置地址");
+        if (user_initiated) notify_ui_.warn("行情登录失败：当前经纪商无可用前置地址");
         return;
     }
 
@@ -81,7 +81,7 @@ void MdApi::connect(bool user_initiated) {
                         : CThostFtdcMdApi::CreateFtdcMdApi(flow_dir_.string().c_str());
     if (api_ == nullptr) {
         SPDLOG_ERROR("create api failed");
-        if (user_initiated) notify_ui_.error("行情登录失败: 创建 CTP API 失败");
+        if (user_initiated) notify_ui_.error("行情登录失败：无法创建行情接口");
         return;
     }
     api_->RegisterSpi(&spi_);
@@ -161,7 +161,7 @@ void MdApi::req_user_login(bool user_initiated) {
         // 自动调度/重连补登路径只记日志避免重复打扰。状态未转移，仍在 Connected/LoginFailed，
         // 可由自动调度或用户重试
         if (user_initiated) {
-            notify_ui_.warn("行情登录请求失败: 返回码 " + std::to_string(ret));
+            notify_ui_.warn("行情登录请求失败：返回码 " + std::to_string(ret));
         }
         return;
     }
