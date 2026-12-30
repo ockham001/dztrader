@@ -883,7 +883,7 @@ describe('TransfersTab · 列设置与列宽持久化', () => {
     const resizer = wrapper.get('[data-test="td-transfers-resize-amount"]')
     expect(resizer.attributes('role')).toBe('separator')
     expect(resizer.attributes('tabindex')).toBe('0')
-    expect(resizer.attributes('aria-label')).toBe('调整 金额 列宽')
+    expect(resizer.attributes('aria-label')).toBe('调整 金额 列宽，双击恢复自动列宽')
     expect(resizer.attributes('aria-valuenow')).toBeTruthy()
     expect(resizer.attributes('aria-valuemin')).toBeTruthy()
     expect(resizer.attributes('aria-valuemax')).toBeTruthy()

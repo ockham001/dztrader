@@ -111,7 +111,7 @@ describe('LogAnalysisTab · 原生表格列宽（#1180，共享列宽引擎）',
       const handle = w.find(`[data-test="log-analysis-resize-${key}"]`)
       expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
       expect(handle.attributes('role')).toBe('separator')
-      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
       expect(handle.attributes('aria-valuenow')).toBe(String(width))
     }
     // 固定宽操作列：无手柄、不包 TableTextCell

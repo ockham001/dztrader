@@ -49,7 +49,7 @@ export interface UseColumnWidthsOptions<T extends ColumnWidthMetadata, TRow = un
   measureText?: ColumnTextMeasure
   /** 表头字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_HEADER_FONT`（11px / 500） */
   headerFont?: string
-  /** 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400） */
+  /** 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）；列元数据 `cellFont` 优先于此值（#1304） */
   cellFont?: string
   /** 单元格水平内边距合计（px）；缺省 = 共享引擎 `COLUMN_CELL_HORIZONTAL_PADDING`（24） */
   horizontalPadding?: number

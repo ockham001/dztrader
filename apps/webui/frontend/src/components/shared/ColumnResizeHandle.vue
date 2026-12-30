@@ -8,6 +8,8 @@
  * - `nudge`（ArrowLeft / ArrowRight，`.prevent`）：键盘微调 ±16px（外层保留 keydown.stop）；
  * - `reset`（dblclick，`.prevent.stop`）：清除该列覆盖、回到自适应。
  * 另带 `click.stop`，防止点击手柄冒泡触发表头排序。
+ * 悬停 `title` 与可访问名都说明「双击恢复自动列宽」（#1304）：双击本身仍是清覆盖回自适应，
+ * 该列无覆盖时为 no-op（由调用方的受控 composable 裁决）。
  *
  * 样式只在 `assets/css/components.css` 的 `.ds-col-resizer` 定义（`.ds-*` 只允许在
  * assets/css 定义；本组件无 scoped 样式）。`role="separator"` 是可调列宽的 WAI-ARIA 语义，
@@ -19,7 +21,7 @@ import {
 } from '@/composables/columnWidthEngine'
 
 withDefaults(defineProps<{
-  /** 列标签（表头文本）：用于可访问名「调整 <label> 列宽」 */
+  /** 列标签（表头文本）：用于可访问名 / 悬停提示「调整 <label> 列宽，双击恢复自动列宽」 */
   label: string
   /** 当前列宽（px）：`aria-valuenow` 与表头 / 数据单元格宽度同源 */
   width: number
@@ -48,7 +50,8 @@ const emit = defineEmits<{
     role="separator"
     aria-orientation="vertical"
     tabindex="0"
-    :aria-label="`调整 ${label} 列宽`"
+    :aria-label="`调整 ${label} 列宽，双击恢复自动列宽`"
+    :title="`调整 ${label} 列宽，双击恢复自动列宽`"
     :aria-valuenow="width"
     :aria-valuemin="min"
     :aria-valuemax="max"
