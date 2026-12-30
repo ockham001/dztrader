@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）与 R6（#908）
+"""tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）、R10（#1308）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
 显式丢弃则退出 0；R9 则在真实文件输入下报 `文件:行号: R9:`（同一函数内层块局部变量
-遮蔽外层局部），修复后形态退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
+遮蔽外层局部），修复后形态退出 0；R10 在 CMake 文件输入下报非法 MSVC 告警开关
+`/w4062`（`文件:行号: R10:`），合法形态退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
 这一层补的是参数接线、输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」
 这类真实故障）。
 
@@ -28,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 20
+EXPECTED_SELFTEST_CASES = 31
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -163,6 +164,88 @@ class MsvcHazardR9Test(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("R9:", result.stdout)
+
+
+class MsvcHazardR10Test(unittest.TestCase):
+    """R10 rejects invalid MSVC warning switches in add/target_compile_options (#1308)."""
+
+    def _run_cmake(self, content: str,
+                   relpath: str = "CMakeLists.txt") -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r10_") as tmp:
+            path = Path(tmp) / relpath
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            return run_checker(relpath, cwd=Path(tmp))
+
+    def test_invalid_four_digit_switch_is_reported(self):
+        result = self._run_cmake(
+            "project(demo)\n"
+            "if(MSVC)\n"
+            "    add_compile_options(/w4062)\n"
+            "endif()\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CMakeLists.txt:3: R10:", result.stdout)
+        self.assertIn("/w4062", result.stdout)
+        self.assertIn("/w4<nnnn>", result.stdout)
+        self.assertIn("/w1<nnnn>", result.stdout)
+
+    def test_target_compile_options_invalid_switch_is_reported(self):
+        result = self._run_cmake(
+            "add_library(demo STATIC demo.cpp)\n"
+            "target_compile_options(demo PRIVATE /w4062)\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CMakeLists.txt:2: R10:", result.stdout)
+        self.assertIn("target_compile_options", result.stdout)
+
+    def test_legal_warning_switches_are_clean(self):
+        result = self._run_cmake(
+            "add_compile_options(/w /Wall /W0 /W1 /W2 /W3 /W4 /WX "
+            "/w44062 /w14062 /wd4702 /we4458 /wo2268 /wv:18)\n"
+            "target_compile_options(demo PRIVATE /wd4702)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R10:", result.stdout)
+
+    def test_invalid_switch_in_generator_expression_is_reported(self):
+        result = self._run_cmake(
+            "add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/w4062>)\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CMakeLists.txt:1: R10:", result.stdout)
+        self.assertIn("/w4062", result.stdout)
+
+    def test_quoted_invalid_switch_is_reported(self):
+        result = self._run_cmake('add_compile_options("/w4062")\n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CMakeLists.txt:1: R10:", result.stdout)
+        self.assertIn("/w4062", result.stdout)
+
+    def test_generator_expression_with_legal_switch_is_clean(self):
+        result = self._run_cmake(
+            "add_compile_options($<$<CONFIG:Release>:/WX>)\n"
+            "add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/w44062>)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("R10:", result.stdout)
+
+    def test_commented_invalid_switch_is_not_reported(self):
+        result = self._run_cmake(
+            "# add_compile_options(/w4062)\n"
+            "add_compile_options(/W4)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("R10:", result.stdout)
+
+    def test_other_cmake_commands_are_out_of_scope(self):
+        result = self._run_cmake(
+            'set(CMAKE_CXX_FLAGS "/w4062")\n'
+            "message(STATUS /w4062)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("R10:", result.stdout)
+
+    def test_cmake_module_file_is_scanned(self):
+        result = self._run_cmake(
+            "add_compile_options(/w4062)\n",
+            relpath="cmake/helpers.cmake")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cmake/helpers.cmake:1: R10:", result.stdout)
 
 
 if __name__ == "__main__":
