@@ -954,6 +954,9 @@ void TdApi::on_order_req(const shm::FrameView& view) {
         SPDLOG_WARN("td order req rejected | reason=no_session account={} order_id={}",
                     req.account_id, req.order_id);
         const std::string account_id(req.account_id);
+        const auto* const cfg = find_account_in(config_, req.account_id);
+        const std::string display_name =
+            account_display_name(account_id, cfg != nullptr ? cfg->account_name : std::string{});
         try {
             // date/time 用本地自然日/本地秒 (无会话时无交易日可用 — 已知限制, 组件文档登记).
             const auto now = std::chrono::system_clock::now();
@@ -977,6 +980,12 @@ void TdApi::on_order_req(const shm::FrameView& view) {
             SPDLOG_ERROR("td no_session reject failed | account={} order_id={} error=\"{}\"",
                          account_id, req.order_id, e.what());
         }
+        // 补齐无会话下单失败的 NOTIFY_UI（ADR 0098 决策 3/4；#1310）：既有 ORDER_REPORT
+        // 拒绝帧与落库保持不变；本地状态校验类 popup=false 只进消息中心，payload 显式带
+        // account_id（此路径没有会话侧 notify lambda 注入账户维度）。
+        notify_ui_.warn(order_failed_message(display_name, account_id, req.instrument_id,
+                                             req.order_id, {}, "账户未连接"),
+                        /*popup=*/false, account_id);
         return;
     }
     try {

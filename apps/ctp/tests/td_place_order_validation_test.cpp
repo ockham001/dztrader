@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <set>
@@ -474,6 +475,21 @@ protected:
         f.request_id = 0;
         f.account_id = "acc1";
         return f;
+    }
+
+    /// 断言下单失败补齐的 `NOTIFY_UI` 通知（ADR 0098 决策 3/4；#1310）：
+    /// 恰好一条、级别 WARN、popup 与产生侧声明一致，正文含全部给定片段。
+    void expect_single_warn_notification(bool expected_popup,
+                                         std::initializer_list<std::string> fragments) {
+        ASSERT_EQ(notifications_.size(), 1u)
+            << "each order failure path must produce exactly one NOTIFY_UI notification";
+        const Notification& n = notifications_.front();
+        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_EQ(n.popup, expected_popup);
+        for (const std::string& fragment : fragments) {
+            EXPECT_NE(n.message.find(fragment), std::string::npos)
+                << "missing fragment \"" << fragment << "\" in notification: " << n.message;
+        }
     }
 };
 
@@ -927,11 +943,13 @@ TEST_F(TdPlaceOrderValidationTest, ManualAttributionOrderIsReportedAndCancellabl
 
 TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
     enter_ready_with_instrument();
+    session_->set_account_display_name("测试账户");
     // -1 = 网络失败：请求是否已到柜台不确定（不是「确定没发出去」的本地拒绝），所以映射必须
     // 回滚 —— 迟到的柜台回报要按外部单处理，绝不能错认成本地这笔已拒的委托。
     backend().order_insert_return_code = -1;
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, /*order_id=*/520);
+    notifications_.clear();
     session_->place_order(req);
     ASSERT_EQ(sent_orders().size(), 1u) << "the request was attempted; only the send result failed";
     // 模拟柜台仍接受了这笔单并回报（网络失败时可能发生）。
@@ -961,6 +979,20 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
                          std::to_string(req.order_id) + " AND strategy_id = 'strat1'"),
               1)
         << "the only local row for this order_id must be the local reject report";
+
+    // #1310 / ADR 0098：整笔发送失败补齐 NOTIFY_UI（popup=true，中文自然句写接口返回码与
+    // 失败 leg 的订单引用；ORDER_REPORT.remark 的既有「CTP 下单失败: ret=...」机读形态
+    // 保留在帧/落库侧，不直接进通知正文——notify-ui 文案规范）。
+    const std::string failed_ref = std::to_string(std::stoi(sent_orders().front().field.OrderRef));
+    expect_single_warn_notification(
+        /*expected_popup=*/true, {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 520",
+                                  "订单引用 " + failed_ref, "委托发送失败", "接口返回 -1"});
+    EXPECT_EQ(notifications_.front().message.find("ret="), std::string::npos)
+        << "notification prose must not expose key=value shapes: "
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("CTP 下单失败"), std::string::npos)
+        << "notification prose must not reuse the ORDER_REPORT remark machine text: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) {
@@ -969,13 +1001,17 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) 
     //
     // #907: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
     // 而不是夹具里经工厂注入了假 CTP 库的会话——夹具会话有 api_ 会把这条路径绕过去。
-    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
-                        timer_queue_);
+    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+                        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
+                        [this](DzNotifyLevel level, const std::string& message, bool popup) {
+                            notifications_.push_back(Notification{level, message, popup});
+                        });
     bare.set_trading_day(kDay);
     bare.on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2));
     bare.enter_ready_for_test();
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/530);
+    notifications_.clear();
     bare.place_order(req);
     flush_persist();
 
@@ -992,6 +1028,11 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) 
     const auto& rpt = view.payload<DzOrderReport>();
     EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
     EXPECT_EQ(std::string(rpt.remark), "交易接口未初始化");
+
+    // #1310 / ADR 0098：`api_` 未初始化（本地状态校验类）也补齐一条 WARN、不弹窗通知。
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "acc1", "合约 IF2506", "订单号 530", "交易接口未初始化"});
 }
 
 TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
@@ -1049,10 +1090,12 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     // + `ORDER_REPORT.remark`），并同时证明委托确实没发出去（ADR 0070 决策 5 的留证物要求）。
     // 打开风控 + tick=0.3：3900.05 不在整数倍网格上，触发 price_tick 规则。
     enter_ready_with_instrument(/*price_tick=*/0.3);
+    session_->set_account_display_name("测试账户");
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
     DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/610);
     req.price = 3900.05;
+    notifications_.clear();
     session_->place_order(req);
     flush_persist();
 
@@ -1082,6 +1125,14 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
               static_cast<int>(DZ_ORDER_REJECTED));
     EXPECT_EQ(scalar_text("SELECT remark FROM orders WHERE order_id = 610").rfind("风控拒绝: ", 0),
               0u);
+
+    // #1310 / ADR 0098：风控拦截补齐 NOTIFY_UI（popup=true）；一条、不重复，既有 RISK_REJECT
+    // 帧与拒单行（上面已断言）保持不变。
+    expect_single_warn_notification(/*expected_popup=*/true,
+                                    {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 610",
+                                     "风控拒绝", "不是最小变动价位"});
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "risk rejection must still persist exactly one local reject row";
 }
 
 TEST_F(TdPlaceOrderValidationTest, RiskDisabledSkipsEveryInterceptionRule) {
@@ -1891,6 +1942,7 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     // `PART_TRADED_CANCELLED`。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
+    session_->set_account_display_name("测试账户");
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
@@ -1913,6 +1965,7 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     req.direction = DZ_DIRECTION_SHORT;
     req.price_type = DZ_PRICE_LIMIT;
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    notifications_.clear();
     session_->place_order(req);
     session_->flush_pending_order_reports_for_test();
     flush_persist();
@@ -1941,6 +1994,14 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 10)
         << "parent volume stays the original order volume";
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 3) << "Σ leg fills";
+
+    // #1310 / ADR 0098：部分 leg 发送失败补齐 NOTIFY_UI（popup=true），正文带失败 leg 的
+    // 订单引用与「已发出 / 计划」计数；仍不推整笔拒单帧（上面的既有断言继续钉住）。
+    const std::string failed_ref = std::to_string(std::stoi(sent_orders()[1].field.OrderRef));
+    expect_single_warn_notification(
+        /*expected_popup=*/true,
+        {"下单失败", "测试账户", "acc1", "合约 rb2701", "订单号 712", "订单引用 " + failed_ref,
+         "部分委托发送失败", "已发出 1 笔 / 计划 3 笔", "接口返回 -1"});
 }
 
 TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
@@ -2021,6 +2082,7 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     // （ADR 0067 决策 6），成交彻底丢失。因此只有「一条都没发出去」才整笔拒单。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
+    session_->set_account_display_name("测试账户");
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
@@ -2043,6 +2105,7 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     req.direction = DZ_DIRECTION_SHORT;
     req.price_type = DZ_PRICE_LIMIT;
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    notifications_.clear();
     session_->place_order(req);
     session_->flush_pending_order_reports_for_test();
     flush_persist();
@@ -2071,6 +2134,13 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     // ④ 满成判据用 Σ leg 委托量（失败那条已移出计划集）：仅剩的 leg 全成 → 父单全部成交。
     EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED)
         << "a dropped (send-failed) leg must not count towards the sum of leg volume";
+
+    // #1310 / ADR 0098：2 leg 的部分发送失败同样补齐一条 NOTIFY_UI（popup=true）。
+    const std::string failed_ref = std::to_string(std::stoi(sent_orders()[1].field.OrderRef));
+    expect_single_warn_notification(
+        /*expected_popup=*/true,
+        {"下单失败", "测试账户", "acc1", "合约 rb2701", "订单号 710", "订单引用 " + failed_ref,
+         "部分委托发送失败", "已发出 1 笔 / 计划 2 笔", "接口返回 -1"});
 }
 
 TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoEffect) {
@@ -3005,6 +3075,125 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/933));
     EXPECT_EQ(session_->compliance_counters().cancel_count, 4);
     EXPECT_EQ(session_->compliance_counters().duplicate_cancel_count, 1);
+}
+
+// ============================================================================
+// #1310 / ADR 0098：下单失败补齐 `NOTIFY_UI`（本地拒单 / 风控 / 发送失败）
+//
+// 判据口径：每条失败路径恰好一条 `NOTIFY_UI`（经既有 notify 夹具捕获），级别固定 WARN；
+// popup 按产生侧显式声明——本地输入/状态校验类 false（只进消息中心），风控拦截与发送失败
+// true（常驻 toast）。正文必须带账户展示名/账户 ID、合约、订单号与原因关键词。既有
+// ORDER_REPORT(REJECTED) 与落库语义由上面各用例继续钉住，这些用例只补通知断言。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeEmitsWarnNotificationWithoutPopup) {
+    session_->set_account_display_name("测试账户");
+    for (DzPriceType pt :
+         {DZ_PRICE_STOP, DZ_PRICE_RFQ, DZ_PRICE_UNKNOWN, static_cast<DzPriceType>(99)}) {
+        notifications_.clear();
+        session_->place_order(make_req(pt));
+        expect_single_warn_notification(
+            /*expected_popup=*/false,
+            {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 42", "不支持的价格类型"});
+    }
+}
+
+TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectEmitsWarnNotificationWithoutPopup) {
+    session_->set_account_display_name("测试账户");
+    notifications_.clear();
+    session_->place_order(
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_UNKNOWN, /*order_id=*/100));
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 100", "不支持的开平标志"});
+}
+
+TEST_F(TdPlaceOrderValidationTest, UnsupportedDirectionEmitsWarnNotificationWithoutPopup) {
+    session_->set_account_display_name("测试账户");
+    notifications_.clear();
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_UNKNOWN, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/201));
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 201", "不支持的方向"});
+}
+
+TEST_F(TdPlaceOrderValidationTest, NotReadyRejectionEmitsWarnNotificationWithoutPopup) {
+    ASSERT_EQ(session_->state(), TdState::Idle);
+    session_->set_account_display_name("测试账户");
+    notifications_.clear();
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/631));
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 631", "交易未就绪"});
+    EXPECT_EQ(notifications_.front().message.find("Idle"), std::string::npos)
+        << "notification prose must not expose the English state enum: "
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("交易未就绪:"), std::string::npos)
+        << "notification prose must not reuse the ORDER_REPORT remark machine text: "
+        << notifications_.front().message;
+}
+
+TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectionEmitsWarnNotificationWithoutPopup) {
+    enter_ready_with_instrument();
+    session_->set_account_display_name("测试账户");
+    session_->set_trading_paused(true);
+    notifications_.clear();
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/632));
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 632", "账户已暂停交易"});
+}
+
+TEST_F(TdPlaceOrderValidationTest, UnknownInstrumentRejectionEmitsWarnNotificationWithoutPopup) {
+    enter_ready_with_instrument();
+    session_->set_account_display_name("测试账户");
+    notifications_.clear();
+    DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/633);
+    std::strcpy(req.instrument_id, "AG9999");
+    session_->place_order(req);
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "测试账户", "acc1", "合约 AG9999", "订单号 633", "未知合约"});
+}
+
+TEST_F(TdPlaceOrderValidationTest, InvalidAutoRulesPlanFailureEmitsWarnNotificationWithoutPopup) {
+    enter_ready_with_instrument();
+    session_->set_account_display_name("测试账户");
+    TradingRulesLayer global;
+    global.auto_sequence =
+        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE_TODAY};
+    session_->set_trading_rules(std::make_shared<const TradingRulesSnapshot>(
+        global, TradingRulesLayerMap{}, TradingRulesLayerMap{}, /*account_risk_enabled=*/false));
+    notifications_.clear();
+    session_->place_order(
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/634));
+    expect_single_warn_notification(/*expected_popup=*/false,
+                                    {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 634",
+                                     "下单规划失败", "AUTO 顺序表非法"});
+}
+
+TEST_F(TdPlaceOrderValidationTest, OptionAutoPlanFailureEmitsWarnNotificationWithoutPopup) {
+    dztrader::ctp::test::InstrumentRowSeed seed;
+    seed.instrument = "IO2609";
+    seed.exchange_id = "CFFEX";
+    seed.product_id = "IO";
+    seed.product_class = THOST_FTDC_PC_Options;
+    seed.price_tick = 0.2;
+    session_->on_rsp_qry_instrument(dztrader::ctp::test::make_instrument_row(seed));
+    session_->enter_ready_for_test();
+    session_->set_account_display_name("测试账户");
+    notifications_.clear();
+    DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/635);
+    std::strcpy(req.instrument_id, "IO2609");
+    session_->place_order(req);
+    expect_single_warn_notification(/*expected_popup=*/false,
+                                    {"下单失败", "测试账户", "acc1", "合约 IO2609", "订单号 635",
+                                     "下单规划失败", "期权合约不支持 AUTO"});
 }
 
 }  // namespace

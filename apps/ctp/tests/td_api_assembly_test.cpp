@@ -773,6 +773,151 @@ TEST_F(TdApiAssemblyTest, NonReadyOrderRejectSuppressesNotifyUntilReadyThroughTd
     shutdown_via_frame_and_join();
 }
 
+TEST_F(TdApiAssemblyTest, NoSessionOrderReqEmitsWarnNotifyWithAccountIdAndKeepsRejectRow) {
+    // #1310 / ADR 0098：账户已配置但无运行中会话时收到 TD_ORDER_REQ——既有 ORDER_REPORT
+    // 拒绝帧与落库（「账户未连接」）保持不动，同时补齐一条 NOTIFY_UI：WARNING、popup=false
+    // （本地状态类只进消息中心）、payload 显式带 account_id，正文含账户/合约/订单号/原因；
+    // 通知恰好 1 条，不伪造额外委托行（orders 该 order_id 仅 1 行）。
+    const std::size_t notify_before = notify_ui_frames().size();
+    const std::size_t report_before = order_report_frames().size();
+
+    ASSERT_TRUE(write_order_req(test::make_order_req(9001, 1)));
+    ASSERT_TRUE(wait_until([this, report_before] {
+        return order_report_frames().size() == report_before + 1;
+    })) << "no-session TD_ORDER_REQ must keep emitting the existing ORDER_REPORT reject frame";
+    ASSERT_TRUE(
+        wait_until([this, notify_before] { return notify_ui_frames().size() == notify_before + 1; },
+                   std::chrono::seconds(10)))
+        << "no-session TD_ORDER_REQ must additionally emit one NOTIFY_UI frame (#1310)";
+
+    const auto notifies = notify_ui_frames();
+    ASSERT_EQ(notifies.size(), notify_before + 1)
+        << "each no-session order reject must produce exactly one notification";
+    const auto& n = notifies.back();
+    EXPECT_EQ(n.value("level", std::string()), "warning");
+    EXPECT_FALSE(n.value("popup", true));
+    EXPECT_EQ(n.value("account_id", std::string()), kAccountId);
+    const std::string message = n.value("message", std::string());
+    EXPECT_NE(message.find("下单失败"), std::string::npos) << message;
+    EXPECT_NE(message.find("账户 acc1"), std::string::npos) << message;
+    EXPECT_NE(message.find("IF2506"), std::string::npos) << message;
+    EXPECT_NE(message.find("9001"), std::string::npos) << message;
+    EXPECT_NE(message.find("账户未连接"), std::string::npos) << message;
+    EXPECT_EQ(message.find("（acc1）"), std::string::npos)
+        << "display name falls back to account id, so it must not be repeated: " << message;
+
+    const auto reports = order_report_frames();
+    ASSERT_EQ(reports.size(), report_before + 1)
+        << "the no-session reject must not fabricate extra order reports";
+    const auto& report = reports.back();
+    EXPECT_EQ(report.order_id, 9001);
+    EXPECT_EQ(report.status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(std::string(report.remark), "账户未连接");
+
+    // 既有语义：无会话拒单仍落 orders 一行（status=REJECTED、remark=账户未连接）。
+    ASSERT_TRUE(wait_until([this] {
+        return scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=9001") == 1;
+    })) << "the existing no-session reject row must still be persisted";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=9001"), 1)
+        << "a reject must not fabricate an extra order row";
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_text("SELECT remark FROM orders WHERE order_id=9001"), "账户未连接");
+    EXPECT_EQ(notify_ui_frames().size(), notify_before + 1)
+        << "persistence must not emit a second notification";
+
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, UnmatchedRspErrorLogsStateAndDoesNotNotify) {
+    // #1310 / ADR 0098 决策 5：OnRspError 未匹配请求只补可检索 WARN（账户/状态/请求号/
+    // 错误码/原文），本轮不发 NOTIFY_UI（实盘确认存在可捕获原因后再评估）。
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    ScopedDefaultLoggerSink log_sink;
+    drain_frames();
+    const std::size_t notify_before = notify_ui_frames().size();
+
+    CThostFtdcRspInfoField rsp = make_rsp_info(77, "unmatched request detail");
+    ASSERT_NE(spi(), nullptr);
+    spi()->OnRspError(&rsp, /*request_id=*/424242, /*bIsLast=*/true);
+    ASSERT_TRUE(wait_until([this, &log_sink] {
+        return log_sink.text().find(
+                   "td rsp error unmatched | account=acc1 state=Ready request_id=424242 "
+                   "error_id=77") != std::string::npos;
+    })) << log_sink.text();
+    const std::string logs = log_sink.text();
+    EXPECT_NE(logs.find("error=\"unmatched request detail\""), std::string::npos) << logs;
+    drain_frames();
+    EXPECT_EQ(notify_ui_frames().size(), notify_before)
+        << "unmatched OnRspError must not produce NOTIFY_UI";
+    EXPECT_EQ(latest_td_state(), "Ready") << "unmatched error response must not disturb Ready";
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, StaleGenerationRspErrorLogsWarnWithoutNotify) {
+    // #1310：断线让 generation 前进而查询代际仍是旧快照，迟到 OnRspError 仍被代际守卫丢弃
+    // （不路由、不落库），但补一条可检索 WARN（账户/状态/请求号/错误码/原文），不发通知。
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    ScopedDefaultLoggerSink log_sink;
+    ASSERT_NE(spi(), nullptr);
+    spi()->OnFrontDisconnected(/*reason=*/0);
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Disconnected"; }))
+        << latest_td_state();
+    drain_frames();
+    const std::size_t notify_before = notify_ui_frames().size();
+
+    CThostFtdcRspInfoField rsp = make_rsp_info(77, "stale generation detail");
+    spi()->OnRspError(&rsp, /*request_id=*/424243, /*bIsLast=*/true);
+    ASSERT_TRUE(wait_until([this, &log_sink] {
+        return log_sink.text().find(
+                   "td rsp error stale generation | account=acc1 "
+                   "state=Disconnected request_id=424243 error_id=77") != std::string::npos;
+    })) << log_sink.text();
+    const std::string logs = log_sink.text();
+    EXPECT_NE(logs.find("error=\"stale generation detail\""), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("td rsp error unmatched"), std::string::npos)
+        << "a stale-generation error must be dropped by the guard, not routed as unmatched";
+    drain_frames();
+    EXPECT_EQ(notify_ui_frames().size(), notify_before)
+        << "stale-generation OnRspError must not produce NOTIFY_UI";
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, RtnOrderStatusMsgLogsWarnWithoutNotify) {
+    // #1310 / ADR 0098 决策 5：OnRtnOrder 的 StatusMsg 只补可检索 WARN（账户/订单号/订单
+    // 引用/状态名/原文），本轮不为其发 NOTIFY_UI；既有 ORDER_REPORT 仍照常写出。
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    ScopedDefaultLoggerSink log_sink;
+    drain_frames();
+    const std::size_t notify_before = notify_ui_frames().size();
+    const std::size_t report_before = order_report_frames().size();
+
+    CThostFtdcOrderField order = test::make_external_rtn_order(
+        "000000000077", "    900077", THOST_FTDC_OST_NoTradeQueueing, 1, 0);
+    std::strcpy(order.StatusMsg, "exchange status detail");
+    ASSERT_NE(spi(), nullptr);
+    spi()->OnRtnOrder(&order);
+    ASSERT_TRUE(wait_until([this, report_before] {
+        return order_report_frames().size() == report_before + 1;
+    })) << "OnRtnOrder must still produce the ORDER_REPORT frame";
+    const auto reports = order_report_frames();
+    ASSERT_FALSE(reports.empty());
+    const int64_t new_order_id = reports.back().order_id;
+    ASSERT_TRUE(wait_until([this, &log_sink, new_order_id] {
+        return log_sink.text().find("td rtn order status msg | account=acc1 order_id=" +
+                                    std::to_string(new_order_id)) != std::string::npos;
+    })) << log_sink.text();
+    const std::string logs = log_sink.text();
+    EXPECT_NE(logs.find(" order_id=" + std::to_string(new_order_id) +
+                        " order_ref=000000000077 status=NotTraded "
+                        "detail=\"exchange status detail\""),
+              std::string::npos)
+        << logs;
+    drain_frames();
+    EXPECT_EQ(notify_ui_frames().size(), notify_before)
+        << "StatusMsg diagnostic log must not emit NOTIFY_UI";
+    shutdown_via_frame_and_join();
+}
+
 // ============================================================================
 // #931 交易账户修改密码（契约 td-account-ops）装配用例
 // ============================================================================

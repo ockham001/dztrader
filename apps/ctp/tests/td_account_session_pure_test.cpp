@@ -1498,3 +1498,41 @@ TEST(TransferNotificationTest, RepealAndManualRepealMessagesMatchContractWording
     EXPECT_EQ(transfer_manual_repeal_failed_message("主账户", "202002", std::nullopt, "rejected"),
               "交易账户 主账户 出金 手工冲正失败：rejected");
 }
+
+// ============================================================================
+// 下单失败通知正文（ADR 0098 决策 3/4；#1310）
+// ============================================================================
+
+TEST(OrderFailedMessageTest, CarriesDisplayNameAccountIdContractOrderAndReason) {
+    // 展示名与账户 ID 不同：括注账户 ID；全字段按固定顺序拼接。
+    const std::string message =
+        order_failed_message("测试账户", "acc1", "IF2506", 42, "000000000002", "部分委托发送失败");
+    EXPECT_EQ(message,
+              "下单失败：账户 测试账户（acc1） 合约 IF2506 订单号 42 订单引用 000000000002："
+              "部分委托发送失败");
+}
+
+TEST(OrderFailedMessageTest, DoesNotRepeatAccountIdWhenEqualToDisplayName) {
+    // 未配置展示名（回落账户 ID）→ 不括注（避免「账户 acc1（acc1）」）。
+    const std::string message =
+        order_failed_message("acc1", "acc1", "IF2506", 9001, "", "账户未连接");
+    EXPECT_EQ(message, "下单失败：账户 acc1 合约 IF2506 订单号 9001：账户未连接");
+    EXPECT_EQ(message.find("（acc1）"), std::string::npos) << message;
+}
+
+TEST(OrderFailedMessageTest, OmitsEmptyFieldsAndZeroOrderId) {
+    // 合约/订单号/订单引用不可得（或订单号为 0）时不填占位，仅保留账户与原因。
+    EXPECT_EQ(order_failed_message("acc1", "acc1", "", 0, "", "交易未就绪"),
+              "下单失败：账户 acc1：交易未就绪");
+    EXPECT_EQ(order_failed_message("主力", "960390088", "", 0, "", "AUTO 顺序表非法"),
+              "下单失败：账户 主力（960390088）：AUTO 顺序表非法");
+}
+
+TEST(OrderFailedMessageTest, CarriesPartialMappingFailureReason) {
+    const std::string message =
+        order_failed_message("主力账户", "acc1", "rb2701", 712, "2",
+                             "部分委托无法映射为柜台委托（已发出 1 笔 / 计划 3 笔）");
+    EXPECT_EQ(message,
+              "下单失败：账户 主力账户（acc1） 合约 rb2701 订单号 712 订单引用 2："
+              "部分委托无法映射为柜台委托（已发出 1 笔 / 计划 3 笔）");
+}

@@ -38,3 +38,16 @@ Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。部分
 - 文档：契约 `notify-ui`（`recent`、折叠规则、补齐范围与 popup 原则、白名单表说明）、`webui-ws`（`notify_ui` 载荷）、`rest` §2.6 / §4（消息中心展示、下单板不再派生 toast、手工下单说明）；`DESIGN.md`（下单板反馈段落、消息折叠展示）；`GLOSSARY.md`（UI 通知 / 即时提示 / 通知去重）；`docs/components/dzweb.md`（`NotifyCache` / `NotifyDomainService` / 前端通知展示）。
 - 实现票：#1310（补齐失败通知与诊断日志）、#1311（收口 `ORDER_REPORT` 与删除下单板派生 toast）、#1312（`recent` 折叠明细与前端展示）。
 - 测试接缝：`notify_cache_test`、`notify_domain_service_test`、`notify_controller_test`（新增）、`td_place_order_validation_test` / `td_order_report_test` / `td_api_assembly_test`、前端 `notify.spec` / `NotifyDrawer.spec` / `AppNotifyPopup.spec` / `wsHandlersNotifyUi.spec` / `OrderTicketPanel.spec`；真实双 toast 与折叠展开为真栈验收（⏳）。
+
+## Amend (#1310)
+
+**落地口径（#1310 实现票，2026-12-31；不改本 ADR 原文）**：
+
+- **通知出口拆分**：既有 `OrderManager::notify_order_rejected`（WARN、含 `## Amend (#1225)` 的 `Ready` 阶段门）原样保留，只服务四类 CTP 拒单 / 撤单回调（`OnRspOrderInsert` / `OnErrRtnOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderAction`）；新增 `OrderManager::notify_order_failed`（WARN、**不设**账户阶段门）服务 #1310 补齐路径（本地拒单 / 整笔发送失败 / 部分 leg 发送失败 / 风控拦截 / 无会话）。#1225 阶段门未重开。
+- **补齐站点与 popup 分类**（白名单 22 → 25，新增表 C；逐站点登记见契约 notify-ui「toast 白名单」表 C）：
+  - `/*popup=*/true` 3 处：风控拦截（`reject_order(req, "风控拒绝: ...", /*popup=*/true)`，仍写 `DZ_FRAME_TD_RISK_REJECT`，通知只经统一出口发一次、不重复）、整笔 `ReqOrderInsert` 返回非 0（`reject_order(req, "CTP 下单失败: ret=...", /*popup=*/true, <失败 leg OrderRef>, "委托发送失败：接口返回 <ret>")`——remark 保留既有机器文本，通知正文按契约文案规范用中文自然句）、部分 leg 发送失败（`notify_order_failed(..., /*popup=*/true)`）；
+  - 默认 `popup=false`（显式 `/*popup=*/false`，不进正向计数）：不支持的枚举、未就绪、暂停交易、未知合约、规划失败 / 空规划、`api_` 未初始化、整笔与部分 leg 映射失败；无会话路径由 `TdApi::on_order_req` 发 `notify_ui_.warn(..., /*popup=*/false, account_id)`（显式带 `account_id`、原因「账户未连接」）。
+- **统一出口与消息字段**：`reject_order(req, reason, popup, order_ref = {}, notification_reason = {})` 在既有 `ORDER_REPORT(REJECTED)` + 落库（try/catch）之后发恰好一条通知；新增纯函数 `order_failed_message(display_name, account_id, instrument_id, order_id, order_ref, reason)`，正文「下单失败：账户 <展示名>[（<账户ID>）] 合约 <合约> 订单号 <id> 订单引用 <ref>：<原因>」（可得则得）；未就绪与整笔发送失败的通知原因用用户可读中文（「交易未就绪」/「委托发送失败：接口返回 <ret>」），remark 保留既有机器文本，不把英文状态枚举 / `key=value` 带进通知正文（notify-ui 文案规范）；既有 `order_rejected_message` 与 CTP 拒单文案逐字不变；级别统一 `WARNING`。
+- **不伪造行**：查不到本地委托的 CTP 拒单仍不写 `ORDER_REPORT` / 订单行；部分 leg 发送 / 映射失败不推整笔 `REJECTED` 帧（既有语义），只发一条通知；本地拒单 / 无会话的 `REJECTED` 行是既有语义。部分 leg 映射失败分支为防御路径（公开 `place_order` 前置枚举闸门与 `to_input_order_field` 判定集相同），其通知与部分发送失败共用出口形态，文案由纯函数单测覆盖，不为测试开后门。
+- **诊断日志**（决策 5 落地，本轮仍不发通知）：`OnRspError` 未匹配记 WARN `td rsp error unmatched`（`account` / `state` / `request_id` / `error_id` / `error`）；`OnRspError` 旧代际迟到记 WARN `td rsp error stale generation`（同字段）；`OnRtnOrder.StatusMsg` 非空记 WARN `td rtn order status msg`（`account` / `order_id` / `order_ref` / `status` / `detail`）；三者均不产生 `NOTIFY_UI`。
+- **契约与组件文档同步**：notify-ui（表 C、计数 25、补齐说明与实盘取证项改为已落地）、td-risk-reject（#1310 已落地措辞）、td-order（核对 AUTO fail-closed 与无会话拒单通知表述，已与契约一致、无需改动）、dztd_ctp（补齐通知、暂停 / 风控 / 无会话、诊断日志）。白名单增删仍由用户决定。

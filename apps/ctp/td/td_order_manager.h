@@ -354,11 +354,26 @@ private:
     /// 才产生通知；未 `Ready`（登录链中间态 / 断线 / 失败态）时抑制 `NOTIFY_UI` 并记一条
     /// DEBUG（账户、当前状态、popup），既有 WARN / ERROR 日志与委托回报处理不变。判据只看
     /// 当前状态，不追溯事件来源（重放迟到至 `Ready` 后按实时事件处理）。
+    /// **与 `notify_order_failed` 的分工（ADR 0098 决策 3/4）**：本函数保留账户阶段门，
+    /// 只服务 `OnRspOrderInsert` / `OnErrRtnOrderInsert` 与撤单被拒四条 CTP 回调路径；本地
+    /// 拒单、发送失败、风控拦截与无会话失败走 `notify_order_failed`（不设阶段门）。
     /// 去重折叠由 dzweb 统一做（ADR 0060 决策 4），本函数不限频。异常不逃逸（通知是辅助通道）。
     ///
     /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
     /// @param popup 是否出常驻 toast（false = 只进消息中心）
     void notify_order_rejected(const std::string& message, bool popup);
+
+    /// 下单失败补齐通知统一出口（ADR 0098 决策 3/4；#1310）：级别固定 WARN。
+    ///
+    /// **不设账户阶段门**——#1225 的 Ready 阶段门只属于四类 CTP 拒单回调
+    /// （`notify_order_rejected`）；本地拒单 / 风控拦截 / 发送失败在未 Ready 时也必须进消息
+    /// 中心。是否出常驻 toast 由产生侧显式声明：风控拦截与发送失败用 `popup` 正向字面标记
+    /// （`true` 前放标记注释），本地输入/状态校验类用负向标记 `false`（只进消息中心）。
+    /// 异常不逃逸（通知是辅助通道），失败记 ERROR 日志。
+    ///
+    /// @param message 已拼好的中文通知正文（`order_failed_message` 的返回值，纯 prose）
+    /// @param popup 是否出常驻 toast（false = 只进消息中心）
+    void notify_order_failed(const std::string& message, bool popup);
 
     /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
     void write_order_rpt(const DzOrderReport& rpt);
@@ -367,9 +382,19 @@ private:
     void write_trade_rpt(const DzTradeReport& rpt);
 
     /// C3: 推拒绝订单回报到 SHM (status=REJECTED), 让策略进程感知拒单.
+    /// 落帧 / 落库完成（或异常兜底）后经 `notify_order_failed` 补发恰好一条 `NOTIFY_UI`
+    /// （ADR 0098 决策 3/4；在 try/catch 之后发，异常不丢通知）。
     /// @param req 原始下单请求 (含 order_id / instrument_id / direction 等)
-    /// @param reason 拒绝原因 (中文, 写入 remark 字段)
-    void reject_order(const DzOrderReq& req, const std::string& reason);
+    /// @param reason 拒绝原因 (中文, 写入 remark 字段与通知正文)
+    /// @param popup 是否出常驻 toast（产生侧显式声明；本地校验类 false）
+    /// @param order_ref 通知正文的订单引用（可得时填；不写入 remark / 落库）
+    /// @param notification_reason 通知正文的用户可读原因（空 = 复用 reason；remark 保留
+    ///   机读形态时用它换成不含英文状态枚举 / key=value 的自然句，见 notify-ui 文案规范）
+    void reject_order(const DzOrderReq& req,
+                      const std::string& reason,
+                      bool popup,
+                      std::string_view order_ref = {},
+                      std::string_view notification_reason = {});
 
     /// C3: 推风控拒绝帧到 SHM (DZ_FRAME_TD_RISK_REJECT, 设计 §8.2)
     void write_risk_reject(const std::string& account_id,

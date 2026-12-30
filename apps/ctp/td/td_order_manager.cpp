@@ -48,6 +48,32 @@ std::string compliance_alert_message(const ComplianceAlert& alert) {
     return {};
 }
 
+/// 委托状态名（日志用）。`DzOrderStatus` 是 `int8_t` 别名而非 enum，无法用
+/// `magic_enum::enum_name`；名称与 webui 契约枚举风格一致（Submitting / NotTraded / ...）。
+/// 与 webui 侧 td_row_json.cpp 的 status_text 是同一张表（同一事实两处定义，受 #1310
+/// 写作用域限制未动 libs/core）；收敛方向：后续票迁入
+/// libs/core/include/dztrader/order_status.h 后两处共用。
+const char* order_status_name(DzOrderStatus status) noexcept {
+    switch (status) {
+        case DZ_ORDER_SUBMITTING:
+            return "Submitting";
+        case DZ_ORDER_NOT_TRADED:
+            return "NotTraded";
+        case DZ_ORDER_PART_TRADED:
+            return "PartTraded";
+        case DZ_ORDER_ALL_TRADED:
+            return "AllTraded";
+        case DZ_ORDER_CANCELLED:
+            return "Cancelled";
+        case DZ_ORDER_REJECTED:
+            return "Rejected";
+        case DZ_ORDER_PART_TRADED_CANCELLED:
+            return "PartTradedCancelled";
+        default:
+            return "Unknown";
+    }
+}
+
 /// 拒单路径 (on_rsp_order_insert / on_err_rtn_order_insert) 的输入枚举映射.
 /// 未知的开平/价格类型/方向一律落成对应的 UNKNOWN 并登记到 `unknown`: 这两条路径构造的是
 /// 本地拒单回报, 把不认识的值兜成 Open/Limit/Sell 会让下游看到一张「正常」的委托——
@@ -482,6 +508,16 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
             rpt.volume_canceled = std::max(0, rpt.base.volume - rpt.base.volume_traded);
         }
 
+        // #1310 / ADR 0098 决策 5：OnRtnOrder 的 StatusMsg 只补可检索 WARN 诊断日志（账户、
+        // 订单号、订单引用、状态名与原文），本轮不发 NOTIFY_UI（实盘样本验证后再评估）。
+        if (f.order.StatusMsg[0] != '\0') {
+            SPDLOG_WARN(
+                "td rtn order status msg | account={} order_id={} order_ref={} status={} "
+                "detail=\"{}\"",
+                account_id_, rpt.base.order_id, f.order.OrderRef,
+                order_status_name(rpt.base.status), dztrader::to_utf8_from_gbk(f.order.StatusMsg));
+        }
+
         // ② 重放过滤器: 按 order_id 定位基准, 比对字段集 (spec §4.1).
         //    基准未装载时 (兜底默认构造) 直接放行, 避免误吞.
         bool outdated = false;
@@ -698,7 +734,8 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
             "td place_order rejected: unsupported price type | account={} order_id={} "
             "price_type={}",
             account_id_, req.order_id, static_cast<int>(req.price_type));
-        reject_order(req, std::format("不支持的价格类型: {}", static_cast<int>(req.price_type)));
+        reject_order(req, std::format("不支持的价格类型: {}", static_cast<int>(req.price_type)),
+                     /*popup=*/false);
         return true;
     }
     // AUTO 是合法出账值（#580 起由规划层解析成实际开平），所以它进允许集；UNKNOWN 与超界值
@@ -713,7 +750,8 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
             "order_id={} position_effect={}",
             account_id_, req.order_id, static_cast<int>(req.position_effect));
         reject_order(req,
-                     std::format("不支持的开平标志: {}", static_cast<int>(req.position_effect)));
+                     std::format("不支持的开平标志: {}", static_cast<int>(req.position_effect)),
+                     /*popup=*/false);
         return true;
     }
     // `DzOrderReq.direction` 只允许 LONG/SHORT: 报单方向必须明确买或卖, 没有第三种可能.
@@ -726,7 +764,8 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
             "td place_order rejected: unsupported direction | account={} order_id={} "
             "direction={}",
             account_id_, req.order_id, static_cast<int>(req.direction));
-        reject_order(req, std::format("不支持的方向: {}", static_cast<int>(req.direction)));
+        reject_order(req, std::format("不支持的方向: {}", static_cast<int>(req.direction)),
+                     /*popup=*/false);
         return true;
     }
     return false;
@@ -775,7 +814,8 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
         SPDLOG_WARN("td place_order rejected, not ready | account={} state={}", account_id_,
                     magic_enum::enum_name(state_machine_.state()));
         reject_order(req,
-                     std::format("交易未就绪: {}", magic_enum::enum_name(state_machine_.state())));
+                     std::format("交易未就绪: {}", magic_enum::enum_name(state_machine_.state())),
+                     /*popup=*/false, {}, "交易未就绪");
         return;
     }
     // 暂停交易（#586 / 合规文档 5.5.1 条 / ADR 0070 决策 7）：只拦报单，**不拦撤单**。
@@ -791,14 +831,14 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
     if (trading_paused_) {
         SPDLOG_WARN("td place_order rejected: trading paused | account={} order_id={}", account_id_,
                     req.order_id);
-        reject_order(req, "账户已暂停交易");
+        reject_order(req, "账户已暂停交易", /*popup=*/false);
         return;
     }
     auto it = instrument_exchange_map_.find(req.instrument_id);
     if (it == instrument_exchange_map_.end()) {
         SPDLOG_WARN("td place_order rejected: instrument not found | account={} instrument={}",
                     account_id_, req.instrument_id);
-        reject_order(req, std::format("未知合约: {}", req.instrument_id));
+        reject_order(req, std::format("未知合约: {}", req.instrument_id), /*popup=*/false);
         return;
     }
     // 持仓快照只查一次: 拆单规划要用 (#576 不新增热路径查找).
@@ -823,7 +863,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
     if (auto rej = check_order_risk(req, risk_ctx)) {
         SPDLOG_WARN("td place_order rejected by risk gate | account={} rule={} reason={}",
                     account_id_, rej->rule_name, rej->reason);
-        reject_order(req, std::format("风控拒绝: {}", rej->reason));
+        reject_order(req, std::format("风控拒绝: {}", rej->reason), /*popup=*/true);
         write_risk_reject(account_id_, rej->rule_name, rej->reason);
         return;
     }
@@ -843,7 +883,8 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
     if (plan.plan_error != PlanError::None) {
         SPDLOG_WARN("td place_order rejected: order plan failed | account={} order_id={} reason={}",
                     account_id_, req.order_id, plan_error_code(plan.plan_error));
-        reject_order(req, std::format("下单规划失败: {}", plan_error_remark(plan.plan_error)));
+        reject_order(req, std::format("下单规划失败: {}", plan_error_remark(plan.plan_error)),
+                     /*popup=*/false);
         return;
     }
     if (plan.leg_count == 0) {
@@ -851,7 +892,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
         // 静默空转会让调用方看到「委托被接受」而柜台一笔都没收到。
         SPDLOG_ERROR("td place_order rejected: empty order plan | account={} order_id={}",
                      account_id_, req.order_id);
-        reject_order(req, "下单规划为空");
+        reject_order(req, "下单规划为空", /*popup=*/false);
         return;
     }
     // 发单点前判空（与 cancel_order 同形态）：api_ 只能由 open() 创建；缺 api_ 时
@@ -859,7 +900,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
     if (api_ == nullptr) {
         SPDLOG_ERROR("td place_order failed: api is null | account={} order_id={}", account_id_,
                      req.order_id);
-        reject_order(req, "交易接口未初始化");
+        reject_order(req, "交易接口未初始化", /*popup=*/false);
         return;
     }
 
@@ -913,13 +954,22 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
             drop_planned_legs_from(req.order_id, first_order_ref, i, plan.leg_count);
             if (sent_legs == 0) {
                 rollback_parent_mappings(req.order_id);
-                reject_order(req, "无法映射为柜台委托");
+                reject_order(req, "无法映射为柜台委托", /*popup=*/false);
                 return;
             }
             SPDLOG_ERROR(
                 "td place_order partially unmappable | account={} order_id={} sent_legs={} "
                 "planned_legs={}",
                 account_id_, req.order_id, sent_legs, plan.leg_count);
+            // #1310 / ADR 0098 决策 3：部分 leg 映射失败不推整笔拒单帧（既有行为），补发一条
+            // 非弹窗通知（本地失败类只进消息中心），带失败 leg 的订单引用与已发出/计划计数。
+            notify_order_failed(
+                order_failed_message(
+                    account_display_name(account_id_, account_name_), account_id_,
+                    req.instrument_id, req.order_id, std::to_string(order_ref_),
+                    std::format("部分委托无法映射为柜台委托（已发出 {} 笔 / 计划 {} 笔）",
+                                sent_legs, plan.leg_count)),
+                /*popup=*/false);
             return;
         }
         // BrokerID 单独填 (CTP 要求, to_input_order_field 不填)
@@ -992,7 +1042,10 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
             if (!any_leg_sent) {
                 // 一条都没发出去：父单级登记一并回滚，整笔拒单（与 #580 起的行为一致）。
                 rollback_parent_mappings(req.order_id);
-                reject_order(req, std::format("CTP 下单失败: ret={}", ret));
+                // remark 保留既有「CTP 下单失败: ret=<ret>」机读形态；通知正文按 notify-ui
+                // 文案规范用中文自然句，并带可得的失败 leg 订单引用（#1310）。
+                reject_order(req, std::format("CTP 下单失败: ret={}", ret), /*popup=*/true,
+                             order_ref_str, std::format("委托发送失败：接口返回 {}", ret));
                 return;
             }
             // **部分 leg 已发出**（多 leg 拆单的失败面）：绝不能整笔拒单。
@@ -1009,6 +1062,15 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
                 "td req order insert partially failed | account={} ret={} order_id={} "
                 "order_ref={} sent_legs={} planned_legs={}",
                 account_id_, ret, req.order_id, order_ref_, sent_legs, plan.leg_count);
+            // #1310 / ADR 0098 决策 3/4：部分 leg 发送失败不推整笔拒单帧（既有行为），补发一条
+            // 常驻 toast 通知：最终未全部发出属业务失败，带失败 leg 引用与返回码。
+            notify_order_failed(
+                order_failed_message(
+                    account_display_name(account_id_, account_name_), account_id_,
+                    req.instrument_id, req.order_id, order_ref_str,
+                    std::format("部分委托发送失败（已发出 {} 笔 / 计划 {} 笔）：接口返回 {}",
+                                sent_legs, plan.leg_count, ret)),
+                /*popup=*/true);
             return;
         }
         ++sent_legs;
@@ -1336,6 +1398,26 @@ void OrderManager::notify_order_rejected(const std::string& message, bool popup)
     }
 }
 
+void OrderManager::notify_order_failed(const std::string& message, bool popup) {
+    // 下单失败补齐通知（ADR 0098 决策 3/4；#1310）：级别 WARN。本地拒单 / 风控拦截 / 发送
+    // 失败都经这里；**不设账户阶段门**——#1225 的 Ready 阶段门只属于四类 CTP 拒单回调
+    // （`notify_order_rejected`），本地校验失败在未 Ready 时也要进消息中心。`popup` 由产生侧
+    // 显式声明（风控拦截与发送失败 true，本地输入/状态校验类 false）。去重折叠由 dzweb 统一
+    // 做（ADR 0060 决策 4），不限频。通知是辅助通道：失败只记日志，不得让主循环抛出。
+    if (!notify_) {
+        return;  // 未注入（测试 / 无 UI）：仅少一条通知，不产生日志噪音
+    }
+    try {
+        notify_(DZ_NOTIFY_WARN, message, popup);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td order failed notify failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    } catch (...) {
+        SPDLOG_ERROR("td order failed notify failed | account={} error=unknown_exception",
+                     account_id_);
+    }
+}
+
 // ============================================================================
 // 待推队列 / 重推 / 帧写出 / 落库
 // ============================================================================
@@ -1400,7 +1482,11 @@ void OrderManager::report_unknown_enums(const UnknownEnumSink& unknown) {
                              unknown_enum_last_report_s_, notify_, unknown_enum_report_interval_s_);
 }
 
-void OrderManager::reject_order(const DzOrderReq& req, const std::string& reason) {
+void OrderManager::reject_order(const DzOrderReq& req,
+                                const std::string& reason,
+                                bool popup,
+                                std::string_view order_ref,
+                                std::string_view notification_reason) {
     // C3: 推 REJECTED 回报让策略进程感知, 避免静默丢单 (设计 §11.1)
     // 异常不传播, 仅记日志 (符合 "宁肯乱码也不能崩溃")
     try {
@@ -1455,6 +1541,15 @@ void OrderManager::reject_order(const DzOrderReq& req, const std::string& reason
         SPDLOG_ERROR("td reject_order failed | account={} order_id={} error=\"{}\"", account_id_,
                      req.order_id, e.what());
     }
+    // #1310 / ADR 0098 决策 3/4：每条本地拒单恰好一条 NOTIFY_UI。放在 try/catch **之后**，
+    // 保证落帧/落库异常也不丢通知；正文由纯函数拼装（账户展示名/ID、合约、订单号、可得
+    // 订单引用与用户可读原因；remark 的机读形态不直接进通知正文，见 notify-ui 文案规范）。
+    const std::string_view notify_reason =
+        notification_reason.empty() ? std::string_view(reason) : notification_reason;
+    notify_order_failed(
+        order_failed_message(account_display_name(account_id_, account_name_), account_id_,
+                             req.instrument_id, req.order_id, order_ref, notify_reason),
+        popup);
 }
 
 void OrderManager::write_risk_reject(const std::string& account_id,

@@ -32,9 +32,9 @@
 }
 ```
 
-**时序**：无 RTN。风控门拒绝后 td 走本地拒单路径：产生拒单终态的 `ORDER_REPORT`（契约 td-data-sync）并额外写本帧，并按 ADR 0098 / 契约 notify-ui 至少产生一条 `NOTIFY_UI`（风控拦截一条、不重复；popup 原则与白名单站点登记见 notify-ui，实现票 #1310）；**不向 CTP 发送**委托请求（设计 §8.2）
+**时序**：无 RTN。风控门拒绝后 td 走本地拒单路径：产生拒单终态的 `ORDER_REPORT`（契约 td-data-sync）并额外写本帧；用户可见通知按 ADR 0098 / 契约 notify-ui 走 `NOTIFY_UI`（#1310 已落地：由统一出口 `OrderManager::reject_order(..., /*popup=*/true)` 在既有 `ORDER_REPORT(REJECTED)` + 落库后发恰好一条 WARNING、`popup=true` 通知，一条不重复；本帧写入本身不发通知；逐站点登记见契约 notify-ui「toast 白名单」表 C C1）；**不向 CTP 发送**委托请求（设计 §8.2）
 
-**镜像与前端义务**：本帧的 dzweb 镜像 domain、WS 消息与前端展示均未接线（见"实现状态"）；风控拒绝的用户可见通知按 ADR 0098 / 契约 notify-ui 走 `NOTIFY_UI`（#1310 落地），不新建本帧的镜像/WS 展示
+**镜像与前端义务**：本帧的 dzweb 镜像 domain、WS 消息与前端展示均未接线（见"实现状态"）；风控拒绝的用户可见通知按 ADR 0098 / 契约 notify-ui 走 `NOTIFY_UI`（#1310 已落地），帧本身不新建镜像/WS 展示
 
 **约束**：
 - 本帧不含 `order_id`/`instrument_id`，UI 无法关联具体被拒委托（当前语义；扩展需改 schema 与契约）
