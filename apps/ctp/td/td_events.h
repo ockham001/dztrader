@@ -453,7 +453,7 @@ inline void TdEvent::delete_data() noexcept {
     void* const payload = data;
     data = nullptr;
     // 无 default: 新增 TdEventType 成员未补 case 时, GCC/Clang 的 -Wswitch (-Wall) 与
-    // MSVC C4062 (/w4062) 在 Release (-Werror / /WX) 下编译失败 (#1296 / ADR 0097 Amend).
+    // MSVC C4062 (/w44062) 在 Release (-Werror / /WX) 下编译失败 (#1296 / ADR 0097 Amend).
     switch (type) {
         case TdEventType::OnFrontConnected:
             delete static_cast<OnTdFrontConnectedField*>(payload);  // NOLINT

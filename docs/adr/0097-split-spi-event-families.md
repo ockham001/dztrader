@@ -33,6 +33,6 @@ Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）�
 
 ## Amend (#1296)
 
-**Decision 4 的编译期穷尽检查由 #1296 落地**：`MdEvent::delete_data()` 与 `TdEvent::delete_data()` 的 `switch` 去掉 `default`，显式列出各自全部枚举成员（可入队成员释放对应 `*Field` 并返回；未入队/预留成员与 `Unknown` 不释放），`switch` 之后统一处理未命中任何 `case` 的非法枚举数值（不释放、置空 `data`、非空时记日志，行为与改动前一致）。新增 `MdEventType` / `TdEventType` 成员而释放分支未补时，GCC/Clang 的 `-Wswitch`（来自既有 `-Wall`）与 MSVC 的 C4062（`apps/ctp/CMakeLists.txt` 以 `/w4062` 启用）在 Release（`-Werror` / `/WX`）下编译失败，两侧一致；不新增其它告警选项、不关闭既有 `-Wall -Wextra -Wpedantic -Wconversion`。
+**Decision 4 的编译期穷尽检查由 #1296 落地**：`MdEvent::delete_data()` 与 `TdEvent::delete_data()` 的 `switch` 去掉 `default`，显式列出各自全部枚举成员（可入队成员释放对应 `*Field` 并返回；未入队/预留成员与 `Unknown` 不释放），`switch` 之后统一处理未命中任何 `case` 的非法枚举数值（不释放、置空 `data`、非空时记日志，行为与改动前一致）。新增 `MdEventType` / `TdEventType` 成员而释放分支未补时，GCC/Clang 的 `-Wswitch`（来自既有 `-Wall`）与 MSVC 的 C4062（`apps/ctp/CMakeLists.txt` 以 `/w44062` 按其默认 level 4 启用，Debug 仍仅告警）在 Release（`-Werror` / `/WX`）下编译失败，两侧一致；除 MSVC 的 `/w44062` 外不新增告警选项，不关闭既有 `-Wall -Wextra -Wpedantic -Wconversion`。
 
-**为什么不用 `-Wswitch-enum`**：GCC/Clang 的 `-Wswitch-enum` 在保留 `default` 时也会对未列举成员报警，但它会波及仓内其它带 `default` 的 `switch`（目标级或全局开启都会引入无关告警面），且 MSVC 对应的 C4061 与去掉 `default` 后的 C4062 都默认关闭、仍需显式开关；去掉 `default` 只需补齐 `case`，GCC/Clang 不新增任何编译选项，MSVC 仅以 `/w4062` 对齐同一语义。本 Amend 不改变 Decision 1–4 的决策内容。
+**为什么不用 `-Wswitch-enum`**：GCC/Clang 的 `-Wswitch-enum` 在保留 `default` 时也会对未列举成员报警，但它会波及仓内其它带 `default` 的 `switch`（目标级或全局开启都会引入无关告警面），且 MSVC 对应的 C4061 与去掉 `default` 后的 C4062 都默认关闭、仍需显式开关；去掉 `default` 只需补齐 `case`，GCC/Clang 不新增任何编译选项，MSVC 仅以 `/w44062` 对齐同一语义。本 Amend 不改变 Decision 1–4 的决策内容。

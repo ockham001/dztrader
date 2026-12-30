@@ -7,11 +7,12 @@
 # ============================================================
 
 # 事件释放 switch 编译期穷尽检查 (#1296 / ADR 0097 Amend): MSVC 的 C4062 (无 default 时
-# 漏枚举成员) 默认关闭, 显式启用使 Release 的 /WX 在新增事件枚举成员漏改
-# MdEvent::delete_data / TdEvent::delete_data 时编译失败; GCC/Clang 由既有 -Wall 中的
-# -Wswitch 覆盖. 两处 delete_data 的 switch 不得加回 default.
+# 漏枚举成员) 默认关闭, 以 /w44062 按其默认 level 4 启用 (Release 的 /WX 使其致命,
+# Debug 仍仅告警), 新增事件枚举成员漏改 MdEvent::delete_data / TdEvent::delete_data 时
+# 编译失败; GCC/Clang 由既有 -Wall 中的 -Wswitch 覆盖. 两处 delete_data 的 switch 不得
+# 加回 default.
 if(MSVC)
-    add_compile_options(/w4062)
+    add_compile_options(/w44062)
 endif()
 
 # 平台相关 CTP 目录
