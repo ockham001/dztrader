@@ -68,7 +68,6 @@
 #include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
 
-#include "common/ctp_events.h"
 #include "fake_ctp/fake_ctp_backend.h"
 #include "fake_ctp/fake_trader_api.h"
 #include "persist_writers_fixture.h"
@@ -96,7 +95,7 @@ protected:
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
     dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
-    MpmcQueuePtr queue_;
+    TdMpmcQueuePtr queue_;
     std::unique_ptr<test::TestHarness> harness_;
     AccountSession* session_ = nullptr;  ///< 便捷访问；生命周期由 harness_ 持有
     /// 重放识别回归用例用：从创建时刻起读帧（在喂重放回报之前创建）。
@@ -136,7 +135,7 @@ protected:
         order_id_meta_ = std::make_unique<shm::OrderIdMeta>(
             shm::OrderIdMeta::open_or_create("dz_order_id_cancel_test", shm_dir_));
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
-        queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
+        queue_ = std::make_shared<TdMpmcQueue>(sem_.get(), 1024);
 
         writers_.start(dir_);
 

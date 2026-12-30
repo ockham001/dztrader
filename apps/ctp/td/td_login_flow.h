@@ -44,7 +44,6 @@
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/data_type.h>
 
-#include "common/ctp_events.h"
 #include "td/td_account_session_pure.h"
 #include "td/td_ctp_mapping.h"
 #include "td/td_day_load.h"
@@ -91,7 +90,7 @@ public:
         uint64_t& generation;                     ///< 会话代际（定时器回调失效 / 响应接受判据）
         std::shared_ptr<void>& alive_token;       ///< 存活令牌（logout erase 后回调失效）
         CThostFtdcTraderApi*& api;                ///< 会话当前 API（open/disconnect 会改）
-        MpmcQueuePtr event_queue;                 ///< SPI -> 主线程事件队列（TdSpi 用）
+        TdMpmcQueuePtr event_queue;               ///< SPI -> 主线程事件队列（TdSpi 用）
         TraderApiFactory api_factory;             ///< CTP API 工厂缝（ADR 0085 决策 2）
         dztrader::core::TimerQueue& timer_queue;  ///< 登录链定时器
         TdStateMachine& state_machine;            ///< 共享状态机（登录阶段推进 / 失败态）
@@ -446,7 +445,7 @@ private:
     uint64_t& generation_;
     std::shared_ptr<void>& alive_token_;
     CThostFtdcTraderApi*& api_;
-    MpmcQueuePtr event_queue_;
+    TdMpmcQueuePtr event_queue_;
     TraderApiFactory api_factory_;
     dztrader::core::TimerQueue& timer_queue_;
     TdStateMachine& state_machine_;

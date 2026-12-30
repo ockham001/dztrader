@@ -401,7 +401,7 @@ foreach(testfile ${TD_CTP_TESTS})
     # 「只用厂商头」（dztd_ctp_headers）、「真实运行库」（dztd_ctp_api）与
     # 「假 CTP 库」（dztd_ctp_fake）分开，同时让 scripts/check_ctp_link_split.py
     # 能静态解析每个目标的实际链接面。
-    # td_events_test 还需要 dzshm 头 (ctp_events.h include dztrader/shm/named_semaphore.h)
+    # td_events_test 还需要 dzshm 头 (event_queue.h include dztrader/shm/named_semaphore.h)
     if(testname STREQUAL "td_events_test")
         target_link_libraries(dztd_ctp_${testname} PRIVATE dzshm)
     endif()

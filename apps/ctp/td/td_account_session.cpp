@@ -23,7 +23,7 @@ AccountSession::AccountSession(std::string account_id,
                                shm::OrderIdMeta& order_id_meta,
                                shm::MultiWriter& event_writer,
                                PersistWriters persist_writers,
-                               const MpmcQueuePtr& event_queue,
+                               const TdMpmcQueuePtr& event_queue,
                                dztrader::core::TimerQueue& timer_queue,
                                std::function<void(DzAccountState)> account_state_cb,
                                AccountSeqAllocator* seq_allocator,
@@ -293,20 +293,6 @@ void AccountSession::set_trading_day(int32_t trading_day) {
 void AccountSession::repush_last_records() {
     // 实现位于 OrderManager（#979）；本入口薄转发。
     order_manager_.repush_last_records();
-}
-
-void AccountSession::delete_event(Event& event) noexcept {
-    if (event.data == nullptr) return;
-    // td 关心的事件走 td_delete_event_data:
-    //   - td 类型 (>=100)
-    //   - OnFrontConnected / OnFrontDisconnected (td 进程用 td 版本 Field, 不可走 md 路径)
-    // 其他 md 类型 (3, 4-13) 走 Event::delete_data (md 内联)
-    if (static_cast<int16_t>(event.type) >= 100 || event.type == EventType::OnFrontConnected ||
-        event.type == EventType::OnFrontDisconnected) {
-        td_delete_event_data(event);
-    } else {
-        event.delete_data();
-    }
 }
 
 // ============================================================================

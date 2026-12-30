@@ -72,7 +72,7 @@ protected:
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
     TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
-    MpmcQueuePtr queue_;
+    TdMpmcQueuePtr queue_;
     /// 登录日装载（load_trading_day_baseline）要读交易库（ADR 0045 决策 5）。
     std::unique_ptr<SQLite::Database> read_db_;
 
@@ -129,7 +129,7 @@ protected:
         order_id_meta_ = std::make_unique<shm::OrderIdMeta>(
             shm::OrderIdMeta::open_or_create("dz_order_id_scenario_test", shm_dir_));
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
-        queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
+        queue_ = std::make_shared<TdMpmcQueue>(sem_.get(), 1024);
 
         writers_.start(dir_);
         db_path_ = writers_.trade_db_path();

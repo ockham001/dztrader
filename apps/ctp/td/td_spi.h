@@ -16,14 +16,13 @@
 
 #include <ThostFtdcTraderApi.h>
 
-#include "common/ctp_events.h"
 #include "td/td_events.h"  // OnRspAuthenticateField/OnRtnOrderField 等 td 事件结构
 
 namespace dztrader::ctp {
 
 class TdSpi : public CThostFtdcTraderSpi {
 public:
-    TdSpi(std::string account_id, const MpmcQueuePtr& event_queue);
+    TdSpi(std::string account_id, const TdMpmcQueuePtr& event_queue);
     // CThostFtdcTraderSpi 无虚析构函数, 不能用 override; 但本类通过 unique_ptr<TdSpi>
     // 静态销毁, 析构函数正确调用, 不存在切片风险
     ~TdSpi() = default;
@@ -158,7 +157,7 @@ public:
 
 private:
     std::string account_id_;
-    MpmcQueuePtr event_queue_;
+    TdMpmcQueuePtr event_queue_;
 };
 
 }  // namespace dztrader::ctp

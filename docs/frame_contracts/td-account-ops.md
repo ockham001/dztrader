@@ -290,7 +290,7 @@
 
 > **实现状态**：已由 #936 交付。10 个无本地请求的 CTP 回调作为外部资金变化事件源全量接入；不新增帧，不改本契约既有七帧语义。
 
-- **接入清单（`EventType` 131–140 追加编号；SPI 接线 → 事件队列 → td 会话收口）**：
+- **接入清单（`TdEventType` 131–140 追加编号；SPI 接线 → 事件队列 → td 会话收口）**：
   - 2 个银行发起转账：`OnRtnFromBankToFutureByBank`（131）、`OnRtnFromFutureToBankByBank`（132）；
   - 6 个冲正结果：`OnRtnRepealFromBankToFutureByBank`（133）、`OnRtnRepealFromFutureToBankByBank`（134）、`OnRtnRepealFromBankToFutureByFuture`（135）、`OnRtnRepealFromFutureToBankByFuture`（136）、`OnRtnRepealFromBankToFutureByFutureManual`（137）、`OnRtnRepealFromFutureToBankByFutureManual`（138）；
   - 2 个手工冲正错误：`OnErrRtnRepealBankToFutureByFutureManual`（139）、`OnErrRtnRepealFutureToBankByFutureManual`（140）。
