@@ -20,7 +20,6 @@
  * - 大小写折叠仅 A–Z → a–z（自己实现，不用会折叠非 ASCII 的 `toLowerCase()`）。
  */
 import { utf8Bytes } from './byteLength'
-import { processCategory } from './processNaming'
 
 /** 手工单默认且唯一合法的保留策略 ID（`DZ_STRATEGY_ID_MANUAL` 的前端对照） */
 export const MANUAL_STRATEGY_ID = '/manual'
@@ -160,7 +159,10 @@ export function registeredStrategyIds(
 ): string[] {
   const ids: string[] = []
   for (const [name, config] of Object.entries(configs)) {
-    if (processCategory(name, config) === 'strategy') ids.push(name)
+    // 判据与后端 `platform::is_strategy_process_config` 同源：对象且 category == "strategy"
+    // （不校验完整策略配置形状——后端规范化也只看 category，避免畸形镜像条目前后端分叉）。
+    if (typeof config === 'object' && config !== null && !Array.isArray(config)
+      && (config as { category?: unknown }).category === 'strategy') ids.push(name)
   }
   return ids.sort()
 }

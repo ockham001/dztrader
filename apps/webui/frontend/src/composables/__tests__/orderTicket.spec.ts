@@ -474,16 +474,17 @@ describe('strategyIdRule（策略 ID 命名规则前端镜像，ADR 0100）', ()
 })
 
 describe('registeredStrategyIds（全部已注册策略，不限运行态）', () => {
-  it('只取 category == strategy 的全部条目键名（含未运行），排除非策略与畸形条目', () => {
+  it('只取 category == strategy 的全部条目键名（含未运行；判据与后端 is_strategy_process_config 同源，不要求完整形状）', () => {
     const ids = registeredStrategyIds({
       stg_stopped: strategyConfig(),
       demo_0: strategyConfig(),
       stg_running: strategyConfig({ enabled: true }),
+      half: { category: 'strategy' },
       dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }),
       dztraderd: nonStrategyConfig(),
       malformed: { category: 'other' },
     })
-    expect(ids).toEqual(['demo_0', 'stg_running', 'stg_stopped'])
+    expect(ids).toEqual(['demo_0', 'half', 'stg_running', 'stg_stopped'])
   })
 
   it('空镜像 → 空数组', () => {

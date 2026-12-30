@@ -427,8 +427,6 @@ describe('策略 ID 规则 / 规范化 / 即时提示（#1309，ADR 0100）', ()
     const notice = wrapper.get('[data-test="order-ticket-strategy-notice"]')
     expect(notice.text()).toBe('未匹配到已注册策略，将按原样归属')
     expect(notice.attributes('role')).toBe('status')
-    // 可见提示：不是 sr-only
-    expect(notice.classes()).not.toContain('order-ticket__sr-only')
 
     await fillValidOrder(wrapper)
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()

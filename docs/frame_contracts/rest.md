@@ -717,13 +717,13 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 | position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**本端点不接受** `Auto` / `Unknown`）：运维态手工单 v1 只出显式开平（ADR 0066）。**AUTO 在 td 网关侧已支持**——策略经 `TD_ORDER_REQ` 帧发 `Auto` 时由 td 按 AUTO 顺序表解析；**AUTO 特有**的本地拒单条件是合约被 fail-closed 覆盖（组合/套利、期权、TAS、未识别产品类型）或顺序表配置非法，未就绪 / 未知合约 / 未识别枚举 / 规划失败等**通用**本地拒单条件见同节「拒单的两条路径」（解析规则与代价见契约 td-order「AUTO 开平解析与父单拆单」、ADR 0069）；本端点不开放它属端点范围，不是 td 能力缺失 |
 | price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |
 | volume | number | 是 | 手数，正整数（≤ `DzVolume` 上限） |
-| strategy_id | string | 否 | 策略标识 = 订单**归属**。**缺省**（字段缺失）→ 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；**显式空串** → 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`），空串只来自 #787 之前落库、无归属字段的历史行（改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单，下单板空值归一为 `/manual`）。手输非空值：只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值；非保留值须通过策略 ID 命名规则；按 ASCII 小写匹配已注册策略并规范化为注册表规范 ID，未匹配但合法则原样归属；非法 → 400 `invalid_strategy_id`。完整规则见下「`strategy_id` 规则」（ADR 0100） |
+| strategy_id | string | 否 | 策略标识 = 订单**归属**。**缺省**（字段缺失）→ 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；**显式空串** → 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`），仅作历史透传（#787 之前落库、无归属字段的历史行与历史 `/external` 行的改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单，下单板空值归一为 `/manual`）。手输非空值：只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值；非保留值须通过策略 ID 命名规则；按 ASCII 小写匹配已注册策略并规范化为注册表规范 ID，未匹配但合法则原样归属；非法 → 400 `invalid_strategy_id`。改价重报历史 `/external` 行以显式空串携带（服务端归一为 `/external`），不发送字面 `/external`（见 §4 改价、契约 webui-ws §5 第 19 条）。完整规则见下「`strategy_id` 规则」（ADR 0100） |
 
 字段超长**一律 400，不静默截断**（截断会静默改掉订单归属或合约，属于把错误数据当正确数据）。
 
 **`strategy_id` 规则**（ADR 0100；#1309 已落地；前后端同规则、后端权威）：
 
-- **缺省 / 显式空串**：字段缺失 → `/manual`；显式空串 → `/external`（仅历史空归属行改价重报的透传，不来自下单板；下单板空值归一为 `/manual`）。历史 `/external`、`/sync` 等行展示与导出原样保留，不提供历史策略候选。
+- **缺省 / 显式空串**：字段缺失 → `/manual`；显式空串 → `/external`（历史透传：历史空归属行与历史 `/external` 行的改价重报以显式空串携带、归一为 `/external`，不来自下单板；下单板空值归一为 `/manual`）。历史 `/external`、`/sync` 等行展示与导出原样保留，不提供历史策略候选；`/sync` 目前无生产者（契约 td-order），其历史行不具该透传通道，重报按手输规则拒绝（400 `invalid_strategy_id`，不改写归属）。
 - **保留值与合法性**：手输值只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值。非保留值必须通过策略 ID 命名规则（与注册同源，唯一真相源为契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界）：1–63 字节（`DzStrategyId` 容量 − 1）；仅 ASCII 字母 / 数字 / `_` / `-` / `.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头 / 结尾与连续 `..`；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名 / 前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，单一平台登记表，`stg.` 开头按普通合法策略 ID 处理）。
 - **大小写匹配与规范化**：非保留输入先按 ASCII 小写（仅 A–Z 折叠）在已注册策略集合中查找；命中唯一策略则以注册表规范 ID 写入订单请求 / 帧 / 落库 / 回报（如输入 Demo_0、注册表为 demo_0 → 落为 demo_0）；未命中且语法合法则允许原样作为归属（下单板即时提示「未匹配到已注册策略，将按原样归属」，§4）；不得因大小写命中而接受非法字符。
 - **错误**：`strategy_id` 非 string 属请求体形状错误（400 `bad request` 不带 `code`）；类型正确但值非法（保留值 / 非法字符或结构 / 超长 / Windows 设备名 / 系统保留名或前缀）→ 400 `{"error":"invalid strategy id","code":"invalid_strategy_id"}`（预检校验，不写帧）；与 `POST /api/strategies` 的 `invalid_strategy_id` 同码同规则（§2.14 错误表）。

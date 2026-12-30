@@ -69,7 +69,8 @@ export type OrderRepriceAvailability =
  * 一笔委托能否改价 + 不能改的原因（票面 AC：已撤 / 全部成交 / 废单 / 未知不提供改价入口）。
  *
  * **来源（`strategy_id`）不参与判定**（#788）：外部委托与平台本地委托一视同仁，能不能改价只由
- * 状态与未成交余量决定；原委托的归属按 {@link toRepriceOrderBody} 原样透传给新单。
+ * 状态与未成交余量决定；原委托的归属按 {@link toRepriceOrderBody} 沿用到新单
+ * （`/external` 以显式空串透传、服务端归一为 `/external`，#1309）。
  *
  * `Submitting` 比 `NotTraded` 少一档的理由：票面把改价限定在「未成交或部分成交」——
  * 提交中的单还没有任何回报状态可依赖，操作者看到的价格/成交量都可能是错的，此时按它算出的
@@ -147,6 +148,10 @@ export function isFrameNotWrittenStatus(status: number | undefined): boolean {
  * 余量为 0 时抛错而不是报一笔 0 手单：`volume: 0` 没有任何合法的限价单语义（柜台必然拒），
  * 而「静默改成 1 手」会把一次改价变成一次加仓——两者都比抛错糟。调用方必须先过
  * {@link orderRepriceAvailability}，这里的抛错是防线而不是常规路径。
+ *
+ * 策略标识沿用原委托归属：`/manual` 仍发 `/manual`、旧空串仍发空串；历史 `/external`
+ * 行以**显式空串**携带（契约 rest §2.9.12 拒绝手输字面 `/external`，#1309），由服务端按
+ * 历史透传归一为 `/external`（#801/#786），归属不变。不省略该字段（缺省会回落 `/manual`）。
  */
 export function toRepriceOrderBody(order: TdOrderRow, price: number): TdPlaceOrderBody {
   const volume = orderRepriceRemainingVolume(order)
@@ -162,10 +167,11 @@ export function toRepriceOrderBody(order: TdOrderRow, price: number): TdPlaceOrd
     position_effect: order.position_effect as TdPlaceOrderBody['position_effect'],
     price,
     volume,
-    // 策略标识**原样透传**（票面：#788 AC「外部单改价归属不变」）。`/external` 保持
-    // `/external`、`/manual` 保持 `/manual`、空串保持空串——前端不做任何归一化或回落；
-    // 服务端把显式空串归一为 `/external`（历史空归属行改价重报，#801/#786），不回落成手工单。
-    strategy_id: order.strategy_id,
+    // 策略标识沿用原委托归属（票面：#788 AC「外部单改价归属不变」）。`/manual` 保持
+    // `/manual`、空串保持空串；历史 `/external` 行以**显式空串**携带——契约 rest §2.9.12
+    // 拒绝手输字面 `/external`（#1309），显式空串由服务端按历史透传归一为 `/external`
+    // （#801/#786），归属不变；前端不做缺省回落（省略字段会被服务端回落成 `/manual`）。
+    strategy_id: order.strategy_id === '/external' ? '' : order.strategy_id,
   }
 }
 

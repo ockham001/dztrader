@@ -295,11 +295,13 @@ public:
     /// 匹配进程镜像的已注册策略（`category=="strategy"`，`platform::is_strategy_process_config`
     /// 唯一判据），唯一命中时以注册表规范 ID 写入帧与日志，未命中保持原样；规范化前已
     /// 完成语法校验，不会因大小写命中接受非法字符；保留值不做匹配。
-    /// 预检（失败不写帧、不消耗 `order_id`）：admin(403 `admin_required`) → body/字段与
-    /// `strategy_id` 语义（400 / 400+`invalid_strategy_id`）→ 装配(503
-    /// `td domain unavailable`) → 账户在线守卫（404/409/503，与刷新端点同一实现）→
-    /// 委托编号 → 写帧(503 `shm write failed`)。成功 200 `{"ok":true,"order_id":…}` 只表示
-    /// 已写入事件通道，柜台接受/拒绝经 WS `td_order_report` 异步到达。
+    /// 预检：admin(403 `admin_required`) → body/字段与 `strategy_id` 语义（400 /
+    /// 400+`invalid_strategy_id`）→ 装配(503 `td domain unavailable`) → 账户在线守卫
+    /// （404/409/503，与刷新端点同一实现）→ 委托编号分配（`order_id_meta_` 未装配 →
+    /// 503 `shm writer not available`，不分配）→ 写帧(503 `shm write failed`)。预检 1–5
+    /// 失败不写帧且不消耗 `order_id`；写帧失败时 `order_id` 已消耗、不回收（计数器只增不减，
+    /// 空洞无害）。成功 200 `{"ok":true,"order_id":…}` 只表示已写入事件通道，柜台接受 / 拒绝
+    /// 经 WS `td_order_report` 异步到达。
     void place_order(const drogon::HttpRequestPtr& req,
                      std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
