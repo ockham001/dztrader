@@ -65,7 +65,7 @@ import {
   DASHBOARD_CORE_COLUMN_CELL_FONT,
   columnTextTruncated,
 } from '@/composables/columnWidthEngine'
-import type { ColumnCellText } from '@/composables/columnWidthEngine'
+import type { ColumnCellText, ColumnWidthMetadata } from '@/composables/columnWidthEngine'
 import type { TdOrderRow } from '@/types/generated'
 import type { StrategyItem, TdTradingAccountRow } from '@/types/api'
 
@@ -77,14 +77,9 @@ import type { StrategyItem, TdTradingAccountRow } from '@/types/api'
  * 列顺序 / 显隐 / 宽度全部由 `useTableColumnState` 裁决，表头与数据单元格同一份来源
  * （`columnStyleOf` / `cellStyle`），本视图不持久化第二份列状态。
  */
-interface DashboardColumn extends TdListColumn {
+interface DashboardColumn extends TdListColumn, Pick<ColumnWidthMetadata, 'cellFont'> {
   /** 表头附加类（不把数据单元格的对齐类带进表头） */
   headerClassName?: string
-  /**
-   * 该列单元格的实际测量字体（#1304；缺省 = 共享引擎 15px/400）。核心首列实际渲染为 500
-   * 字重（`.dashboard-panel__cell-strong`），测宽与截断 `title` 判定必须按 500 字体同源。
-   */
-  cellFont?: string
 }
 
 const marketSourcesStore = useMarketSourcesStore()

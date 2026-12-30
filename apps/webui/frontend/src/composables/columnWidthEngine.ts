@@ -116,6 +116,7 @@ export type ColumnTextMeasure = (text: string, font: string) => number
 export interface ColumnWidthMeasureOptions {
   measureText?: ColumnTextMeasure
   headerFont?: string
+  /** 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）。列元数据 `cellFont` 优先于此值（#1304） */
   cellFont?: string
   /**
    * 单元格水平内边距合计（px，计入默认列宽与可用内容宽）。缺省
