@@ -101,7 +101,8 @@ R10 invalid MSVC warning-switch syntax in add_compile_options / target_compile_o
     `add_compile_options(/w4062)` where `/w44062` was meant: that token lacks the
     warning-level digit and is not valid MSVC syntax. R10 rejects `/w` + four digits
     (and other malformed warning-switch shapes) in add_compile_options() /
-    target_compile_options() calls across tracked CMakeLists.txt and *.cmake,
+    target_compile_options() calls (matched case-insensitively, as CMake does)
+    across tracked CMakeLists.txt and *.cmake,
     naming the token and the `/w4<nnnn>` / `/w1<nnnn>` fixes. The rule checks the
     switch syntax only -- it does not validate warning numbers, other compiler
     flags, or replace the Windows CI compile. Known approximations: only those two
@@ -479,7 +480,8 @@ def check_output_name_collision(path, text):
 
 
 # R10: MSVC warning-switch grammar for add_compile_options / target_compile_options.
-R10_CALL_RE = re.compile(r'\b(add_compile_options|target_compile_options)\s*\(')
+R10_CALL_RE = re.compile(r'\b(add_compile_options|target_compile_options)\s*\(',
+                         re.IGNORECASE)
 R10_SWITCH_RE = re.compile(r'(?:^|[\s"(;:>,])(/(?:w|W)[^\s()";>,]*)')
 R10_LEGAL_LOWER = (
     re.compile(r'^/w$'),             # all warnings off
@@ -502,8 +504,7 @@ def _r10_invalid_switch(token):
         # Only flag warning-switch-looking tokens; paths such as /work stay ignored.
         if len(token) > 2 and token[2].isdigit():
             return True
-        if len(token) > 2 and token[2] in "deo" and (
-                len(token) == 3 or not token[3].isdigit()):
+        if len(token) == 3 and token[2] in "deo":
             return True
         return token in ("/wv", "/wv:")
     if token.startswith("/W"):
@@ -2017,6 +2018,22 @@ message(STATUS /w4062)
 message("see add_compile_options(/w4062)")
 """
     run_r10_case("r10_command_text_in_string_negative", r10_quoted_command, [])
+
+    r10_uppercase_commands = """\
+ADD_COMPILE_OPTIONS(/w4062)
+TARGET_COMPILE_OPTIONS(demo PRIVATE /w4062)
+"""
+    run_r10_case(
+        "r10_uppercase_commands_invalid",
+        r10_uppercase_commands,
+        [1, 2],
+        expect_in_message=("/w4062", "ADD_COMPILE_OPTIONS",
+                           "TARGET_COMPILE_OPTIONS"))
+
+    r10_path_like = """\
+add_compile_options(/work /web)
+"""
+    run_r10_case("r10_path_like_tokens_negative", r10_path_like, [])
 
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)

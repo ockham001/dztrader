@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 31
+EXPECTED_SELFTEST_CASES = 33
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -224,6 +224,7 @@ class MsvcHazardR10Test(unittest.TestCase):
             "add_compile_options($<$<CONFIG:Release>:/WX>)\n"
             "add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/w44062>)\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
         self.assertNotIn("R10:", result.stdout)
 
     def test_commented_invalid_switch_is_not_reported(self):
@@ -231,6 +232,7 @@ class MsvcHazardR10Test(unittest.TestCase):
             "# add_compile_options(/w4062)\n"
             "add_compile_options(/W4)\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
         self.assertNotIn("R10:", result.stdout)
 
     def test_other_cmake_commands_are_out_of_scope(self):
@@ -238,6 +240,7 @@ class MsvcHazardR10Test(unittest.TestCase):
             'set(CMAKE_CXX_FLAGS "/w4062")\n'
             "message(STATUS /w4062)\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
         self.assertNotIn("R10:", result.stdout)
 
     def test_cmake_module_file_is_scanned(self):
@@ -246,6 +249,22 @@ class MsvcHazardR10Test(unittest.TestCase):
             relpath="cmake/helpers.cmake")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("cmake/helpers.cmake:1: R10:", result.stdout)
+
+    def test_uppercase_cmake_command_invalid_switch_is_reported(self):
+        result = self._run_cmake(
+            "ADD_COMPILE_OPTIONS(/w4062)\n"
+            "TARGET_COMPILE_OPTIONS(demo PRIVATE /w4062)\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CMakeLists.txt:1: R10:", result.stdout)
+        self.assertIn("CMakeLists.txt:2: R10:", result.stdout)
+        self.assertIn("ADD_COMPILE_OPTIONS", result.stdout)
+        self.assertIn("TARGET_COMPILE_OPTIONS", result.stdout)
+
+    def test_path_like_tokens_are_not_reported(self):
+        result = self._run_cmake("add_compile_options(/work /web)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R10:", result.stdout)
 
 
 if __name__ == "__main__":
