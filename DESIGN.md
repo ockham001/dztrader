@@ -439,7 +439,7 @@ The shared `FloatingWindow`'s second admin workspace (ADR 0099), replacing the r
 
 ### Strategy management form
 
-The add / edit strategy dialog does not ask for **策略 ID** or **类型**: both are derived server-side from the entry filename (see contract process). The edit dialog shows them read-only. The form keeps 入口路径, 工作目录, 启动参数, 环境变量, 可选路径 fields, with these rules:
+The add / edit strategy dialog does not ask for **策略 ID** or **类型**: both are derived server-side from the entry filename (see contract process). The edit dialog shows them read-only — the name field labelled 策略ID and the type rendered as its display value (二进制可执行文件 / Python 脚本, contract rest §4; API / storage still `native` / `python`). The form keeps 入口路径, 工作目录, 启动参数, 环境变量, 可选路径 fields, with these rules:
 
 - **Python 解释器** is rendered only when the derived kind is python (`.py`, case-insensitive); it is absent for native entries and the value is cleared/ignored if the path changes to native. Blank means automatic resolution.
 - **行情源** is a dropdown over registered `dzmd_*` sources, not free text. A registered-but-stopped source is selectable and carries an inline warning that starting the strategy will wait for it to become ready; an edit dialog keeps an unregistered legacy value as a warned option so opening it cannot silently drop the value. The backend still rejects unregistered sources on registration/update.

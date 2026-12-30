@@ -187,11 +187,11 @@ describe('StrategyView · 列表、状态与权限（#1006，契约 rest §2.14 
     expect(w.findAll('[data-test="strategy-name"]').map(e => e.text()))
       .toEqual(['custom_alpha', 'stg_beta', 'stg_disabled'])
     // Python 策略标注「Python SDK 未就绪」
-    expect(row(w, 'custom_alpha').find('[data-test="strategy-kind"]').text()).toBe('Python')
+    expect(row(w, 'custom_alpha').find('[data-test="strategy-kind"]').text()).toBe('Python 脚本')
     expect(row(w, 'custom_alpha').find('[data-test="strategy-python-not-ready"]').text())
       .toBe('Python SDK 未就绪')
     expect(row(w, 'stg_beta').find('[data-test="strategy-python-not-ready"]').exists()).toBe(false)
-    expect(row(w, 'stg_beta').find('[data-test="strategy-kind"]').text()).toBe('原生')
+    expect(row(w, 'stg_beta').find('[data-test="strategy-kind"]').text()).toBe('二进制可执行文件')
     // enabled=false 的策略也在列表中
     expect(row(w, 'stg_disabled').find('[data-test="strategy-state"]').text()).toBe('已停止')
     // 管理员可见操作入口
@@ -283,7 +283,7 @@ describe('StrategyView · 列表、状态与权限（#1006，契约 rest §2.14 
     expect(w.find('[data-test="strategy-edit-btn"]').exists()).toBe(false)
     // 没有任何添加/编辑入口按钮，且表格不含操作列
     expect(w.findAll('button').some(b => b.text().includes('添加策略') || b.text().includes('编辑元数据'))).toBe(false)
-    expect(w.findAll('th').map(t => t.text())).toEqual(['策略 ID', '类型', '状态', 'PID', '状态说明'])
+    expect(w.findAll('th').map(t => t.text())).toEqual(['策略ID', '类型', '状态', 'PID', '状态说明'])
     expect(w.find('[data-test="strategy-readonly-note"]').text()).toBe('仅管理员可添加或编辑策略')
     w.unmount()
   })
@@ -719,7 +719,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     const modal = w.find('.modal-stub')
     expect(modal.exists()).toBe(true)
     const labels = modal.findAll('label').map(l => l.text().trim())
-    expect(labels).not.toContain('策略 ID *')
+    expect(labels).not.toContain('策略ID *')
     expect(labels).not.toContain('类型')
     expect(labels).toContain('入口路径 *')
     expect(labels).toContain('行情源 *')
@@ -729,7 +729,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect(mdSource.classes()).toContain('ds-select')
     expect(modal.findAll('select')).toHaveLength(1)
     expect(modal.find('input[placeholder="例如：stg_demo"]').exists()).toBe(false)
-    expect(modal.text()).not.toContain('策略 ID *')
+    expect(modal.text()).not.toContain('策略ID *')
 
     const note = modal.find('[data-test="add-derived-note"]')
     expect(note.exists()).toBe(true)
@@ -767,7 +767,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     await row(w, 'custom_alpha').find('[data-test="strategy-edit-btn"]').trigger('click')
     await nextTick()
 
-    const nameInput = control(w, '策略 ID')
+    const nameInput = control(w, '策略ID')
     const exeInput = control(w, '入口路径')
     const kindInput = control(w, '类型')
     expect(nameInput.attributes('disabled')).toBeDefined()
@@ -775,7 +775,7 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
     expect(kindInput.attributes('disabled')).toBeDefined()
     expect((nameInput.element as HTMLInputElement).value).toBe('custom_alpha')
     expect((exeInput.element as HTMLInputElement).value).toBe('/data/custom_alpha')
-    expect((kindInput.element as HTMLInputElement).value).toBe('python')
+    expect((kindInput.element as HTMLInputElement).value).toBe('Python 脚本')
     const note = w.find('[data-test="edit-derived-note"]').text()
     expect(note).toContain('策略 ID 与类型由后端根据入口文件名派生')
     expect(note).toContain('入口路径只读且不可修改')
@@ -822,12 +822,12 @@ describe('StrategyView · 策略身份由入口文件名派生（#1072，契约 
   it('⑤ 列表仍显示策略 ID / 类型列与「Python SDK 未就绪」标记', async () => {
     const w = await mountView(true)
     expect(w.findAll('[data-test="strategy-table"] th').map(t => t.text()))
-      .toEqual(['策略 ID', '类型', '状态', 'PID', '状态说明', '操作'])
+      .toEqual(['策略ID', '类型', '状态', 'PID', '状态说明', '操作'])
     expect(row(w, 'custom_alpha').find('[data-test="strategy-name"]').text()).toBe('custom_alpha')
-    expect(row(w, 'custom_alpha').find('[data-test="strategy-kind"]').text()).toBe('Python')
+    expect(row(w, 'custom_alpha').find('[data-test="strategy-kind"]').text()).toBe('Python 脚本')
     expect(row(w, 'custom_alpha').find('[data-test="strategy-python-not-ready"]').text())
       .toBe('Python SDK 未就绪')
-    expect(row(w, 'stg_beta').find('[data-test="strategy-kind"]').text()).toBe('原生')
+    expect(row(w, 'stg_beta').find('[data-test="strategy-kind"]').text()).toBe('二进制可执行文件')
     expect(row(w, 'stg_beta').find('[data-test="strategy-python-not-ready"]').exists()).toBe(false)
     w.unmount()
   })
@@ -848,7 +848,7 @@ describe('StrategyView · 管理员编辑元数据（PATCH + process_config 生�
     await nextTick()
     expect(w.find('.modal-stub').exists()).toBe(true)
 
-    const nameInput = control(w, '策略 ID')
+    const nameInput = control(w, '策略ID')
     const exeInput = control(w, '入口路径')
     const kindInput = control(w, '类型')
     expect(nameInput.attributes('disabled')).toBeDefined()
@@ -856,7 +856,7 @@ describe('StrategyView · 管理员编辑元数据（PATCH + process_config 生�
     expect(kindInput.attributes('disabled')).toBeDefined()
     expect((nameInput.element as HTMLInputElement).value).toBe('stg_beta')
     expect((exeInput.element as HTMLInputElement).value).toBe('/data/stg_beta')
-    expect((kindInput.element as HTMLInputElement).value).toBe('native')
+    expect((kindInput.element as HTMLInputElement).value).toBe('二进制可执行文件')
 
     await control(w, '行情源 *').setValue('dzmd_xtp')
     await control(w, '日志目录').setValue('')  // 空串表达清除
@@ -1965,7 +1965,7 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     const w = await mountView(true)
 
     // 新口径：显式 minWidth 是唯一最小宽来源，列类型 kind 不参与宽度
-    // name：表头「策略 ID」=2×13+8+2×8=50；行最宽 custom_alpha/stg_disabled=12×8=96；minWidth 0 → 96+20=116
+    // name：表头「策略ID」=2×13+2×8=42；行最宽 custom_alpha/stg_disabled=12×8=96；minWidth 0 → 96+20=116
     // kind：表头「类型」=2×13=26；行最宽「Python SDK 未就绪」=6×8+8+3×8+8+3×13=127；minWidth 140 → 140+20=160
     // state：minWidth 148（行文案均小于 148）→ 148+20=168
     // pid：表头 'PID'=3×8=24；行最宽 '4321'=4×8=32 → 32+20=52 夹到下限 64
@@ -1974,7 +1974,7 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     expect(cellStyles(w, 'custom_alpha')).toEqual(['116px', '160px', '168px', '64px', '100px', '420px'])
 
     const expectedHandles: Array<[string, string, number]> = [
-      ['name', '策略 ID', 116],
+      ['name', '策略ID', 116],
       ['kind', '类型', 160],
       ['state', '状态', 168],
       ['pid', 'PID', 64],

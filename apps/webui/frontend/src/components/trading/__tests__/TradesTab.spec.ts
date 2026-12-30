@@ -195,7 +195,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     const header = wrapper.find('[data-test="td-trades-header"]').text()
     // #793：新增日期 / 交易所 / 成交编号列，「成交价 / 成交量」改名「价格 / 数量」
     // #848：账户拆成「账户名称」+「账户 ID」（不再是单个「账户」标签）
-    const headerLabels = ['日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向', '开平', '价格', '数量', '成交编号', '委托号', '策略']
+    const headerLabels = ['日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向', '开平', '价格', '数量', '成交编号', '委托号', '策略ID']
     for (const label of headerLabels) {
       expect(header).toContain(label)
     }
@@ -656,7 +656,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       // 导出映射：列 = 当前生效顺序的全列（默认态 = 声明顺序），标签直接取列数组；3 行数据（跨两页）。
       // 这条字面量断言同时钉住「导出映射逐列都有取值函数」——任一列漏写会在 setup 期抛错（见
       // 组件内 `void EXPORT_COLUMNS.value` 的挂载期校验），本行再钉住中文标签与顺序。
-      expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
+      expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略ID')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
       // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
@@ -787,7 +787,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户名称\t账户 ID\t合约\t交易所\t方向\t开平\t价格\t数量\t成交编号\t委托号\t策略')
+      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户名称\t账户 ID\t合约\t交易所\t方向\t开平\t价格\t数量\t成交编号\t委托号\t策略ID')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
       expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -981,7 +981,7 @@ describe('TradesTab（#858 列状态：同一入口 + 同一面板）', () => {
     // 顺序 = 生效顺序（价格已上移到方向之后）；恒 13 列（被隐藏的「时间」仍在导出里）
     expect(labels).toEqual([
       '日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向',
-      '价格', '开平', '数量', '成交编号', '委托号', '策略',
+      '价格', '开平', '数量', '成交编号', '委托号', '策略ID',
     ])
     expect(labels).toHaveLength(13)
     wrapper.unmount()
@@ -1196,7 +1196,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
   }
 
   it('默认宽按已加载行内容实测：40 字符策略 344px、80 字符策略夹到 640px（表头与数据行同宽）', async () => {
-    // 40 个 ASCII 字符 = 40 × 8px；+24 内边距 = 344px（表头 26 不占优）
+    // 40 个 ASCII 字符 = 40 × 8px；+24 内边距 = 344px（表头 42 不占优）
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
       trade({ trade_id: 't1', strategy_id: 's'.repeat(40) }),
     ]))
@@ -1265,7 +1265,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
   it('双击列边界清除该列覆盖 → 回到自适应宽度，localStorage widths 清空', async () => {
     const wrapper = await mountLoaded()
     const adaptiveWidth = cellWidth(wrapper.element, '.td-trades__header .td-trade__col--strategy')
-    // 策略内容 stg_demo（8 ASCII = 64px）> 表头 26 → 64 + 24 = 88px
+    // 策略ID列内容 stg_demo（8 ASCII = 64px）> 表头 42 → 64 + 24 = 88px
     expect(adaptiveWidth).toBe(88)
 
     const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
@@ -1289,7 +1289,7 @@ describe('TradesTab（#1176 列宽引擎：已加载行测宽 / 截断 title / �
     const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
-    // 拖拽策略列：自适应 88px → 松手覆盖 154px（+66）
+    // 拖拽策略ID列：自适应 88px → 松手覆盖 154px（+66）
     const resizer = wrapper.find('[data-test="td-trades-resize-strategy"]')
     resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 166 }))

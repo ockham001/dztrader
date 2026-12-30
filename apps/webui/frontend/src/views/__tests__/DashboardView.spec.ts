@@ -454,7 +454,7 @@ describe('DashboardView', () => {
       'source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status',
     ]
     const ORDERS_KEYS_ADMIN = [...ORDERS_KEYS, 'action']
-    const ORDERS_LABELS = ['来源', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态']
+    const ORDERS_LABELS = ['策略ID', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态']
     const ORDERS_LABELS_ADMIN = [...ORDERS_LABELS, '操作']
     const ORDER_CORE_HEAD_KEYS = ['orderContract'] as const
     /** 含固定核心首列的完整表头 / 单元格 key 与标签（订单：合约在最前） */
@@ -1330,7 +1330,7 @@ describe('DashboardView', () => {
       })
       expect(stateMap()['dashboard:orders']).toBeUndefined()
 
-      // 上移「来源」列：只上行 order / visible，不含 widths
+      // 上移「策略ID」列：只上行 order / visible，不含 widths
       await openSettings(w, 'orders')
       await bodyDom().get('[data-test="td-column-up-source"]').trigger('click')
       await flushPromises()
@@ -1477,7 +1477,7 @@ describe('DashboardView', () => {
       await pendingOnly.setValue(false)
       expect(w.findAll('[data-test="dashboard-order-row"]')).toHaveLength(2)
 
-      // 隐藏「来源」+ 价格上移后：title / 操作入口保持，双击与 Enter 仍打开撤单对话框
+      // 隐藏「策略ID」+ 价格上移后：title / 操作入口保持，双击与 Enter 仍打开撤单对话框
       await openSettings(w, 'orders')
       await bodyDom().get('[data-test="td-column-visible-source"]').trigger('change')
       await bodyDom().get('[data-test="td-column-up-price"]').trigger('click')
@@ -1614,7 +1614,7 @@ describe('DashboardView', () => {
         expect(headWidth(w, 'orders', 'orderContract'))
           .toBe(expectedAdaptiveWidth('合约', ['◷  rb2601', '✓  ag2602']))
         expect(headWidth(w, 'orders', 'orderContract')).toBe(77 + 24)
-        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', ['/manual', '/manual']))
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('策略ID', ['/manual', '/manual']))
         expect(headWidth(w, 'orders', 'source')).toBe(56 + 24)
         expect(headWidth(w, 'orders', 'price')).toBe(expectedAdaptiveWidth('价格', ['3500.0']))
         expect(headWidth(w, 'orders', 'price')).toBe(48 + 24)
@@ -1659,9 +1659,9 @@ describe('DashboardView', () => {
         vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([]))
         const w = await mountDashboard()
 
-        // 来源列：行值 30 字符 = 240 > 表头 26 → 240 + 24 = 264
+        // 策略ID列：行值 30 字符 = 240 > 表头 42 → 240 + 24 = 264
         expect(headWidth(w, 'orders', 'source')).toBe(264)
-        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('来源', ['x'.repeat(30)]))
+        expect(headWidth(w, 'orders', 'source')).toBe(expectedAdaptiveWidth('策略ID', ['x'.repeat(30)]))
         // 未受影响的列同样只按表头 / 行内容定宽（不带类型基线）
         expect(headWidth(w, 'orders', 'price')).toBe(48 + 24)
         expect(headWidth(w, 'orders', 'time')).toBe(64 + 24)
@@ -1764,7 +1764,7 @@ describe('DashboardView', () => {
         expect(priceStart).toBe(72)
         const priceResizer = w.get('[data-test="dashboard-orders-resize-price"]')
 
-        // 先给「来源」一个键盘覆盖（对照：双击价格列不得清掉它）
+        // 先给「策略ID」一个键盘覆盖（对照：双击价格列不得清掉它）
         await w.get('[data-test="dashboard-orders-resize-source"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
         expect(headWidth(w, 'orders', 'source')).toBe(80 + COLUMN_WIDTH_STEP)
@@ -2488,7 +2488,7 @@ describe('DashboardView', () => {
           const fundRowEl = fundRow(w, 'acc_a')
           expect(cell(fundRowEl, 'funds', 'fundAccount').get('.ds-table__cell-text').text()).toBe(longText)
           expect(cell(fundRowEl, 'funds', 'fundAccount').attributes('title')).toBe('acc_a')
-          // 400 普通列仍按 400 测宽：来源列 30 ASCII = 240 + 24 = 264（若误用 500 会变成 384）
+          // 400 普通列仍按 400 测宽：策略ID列 30 ASCII = 240 + 24 = 264（若误用 500 会变成 384）
           expect(headWidth(w, 'orders', 'source')).toBe(264)
           w.unmount()
         } finally {

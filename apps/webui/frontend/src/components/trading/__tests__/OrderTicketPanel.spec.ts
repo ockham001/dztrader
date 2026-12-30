@@ -268,10 +268,10 @@ describe('表单字段与默认值（#554 AC：字段完整、默认值、无自
 })
 
 describe('终端式逐行布局（#554 用户第二轮验收：参考交易终端截图）', () => {
-  it('行序为 账户/策略/合约/买卖/开平/数量/价格（左标签 + 右控件），行情梯同序五行', async () => {
+  it('行序为 账户/策略ID/合约/买卖/开平/数量/价格（左标签 + 右控件），行情梯同序五行', async () => {
     const wrapper = await mountPanel()
     expect(wrapper.findAll('.order-ticket__label').map(node => node.text()))
-      .toEqual(['账户', '策略', '合约', '买卖', '开平', '数量', '价格'])
+      .toEqual(['账户', '策略ID', '合约', '买卖', '开平', '数量', '价格'])
     // 行情梯五格与「合约…价格」五行一一对应（顺序即视觉顺序）
     expect(wrapper.get('[data-test="order-ticket-quotes"]').findAll('.order-ticket__quote-label')
       .map(node => node.text())).toEqual(['涨停', '卖一', '最新', '买一', '跌停'])

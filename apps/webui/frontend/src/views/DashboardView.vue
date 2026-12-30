@@ -1018,7 +1018,7 @@ const ORDER_CORE_COLUMNS: readonly DashboardColumn[] = [ORDER_CORE_COLUMN]
 
 /** 委托表可调静态列（默认顺序 = 声明顺序；`操作` 列按 canCancel 动态追加在末尾） */
 const ORDER_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'source', label: '来源', className: 'cell-text cell-text--secondary', kind: 'text' },
+  { key: 'source', label: '策略ID', className: 'cell-text cell-text--secondary', kind: 'text' },
   { key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code' },
   { key: 'direction', label: '买卖', className: 'cell-text', kind: 'integer' },
   { key: 'filled', label: '已成/总', className: 'cell-num', kind: 'integer' },

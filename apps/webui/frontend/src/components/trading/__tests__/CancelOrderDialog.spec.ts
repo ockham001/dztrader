@@ -64,6 +64,9 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     expect(text).toContain('部分成交')
     expect(text).toContain('stg_demo')
     expect(text).toContain('42')
+    // #1306：归属字段标签统一「策略ID」（旧标签「策略」不再出现）
+    const strategyFact = bodyDom().get('[data-test="cancel-order-strategy"]').element.closest('.cancel-order__fact')
+    expect(strategyFact?.querySelector('.cancel-order__key')?.textContent).toBe('策略ID')
     wrapper.unmount()
   })
 
