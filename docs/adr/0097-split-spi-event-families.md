@@ -24,3 +24,9 @@ Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）�
 - 正面：两域事件各自自洽，新增事件只改本域；同值跨载荷的歧义消失；交易接口侧不再经 common 头拉入行情 API 头；热路径不变（节点 16 字节、每事件一次 new/delete、释放 switch 规模不变）。
 - 负面/成本：一次性机械重构面约 231 处 `EventType` 引用（md 19 / td 131 / common 14 / tests 67）、23 个源文件；`apps/ctp/md/` 改动受生产锁门禁，需事先确认并写 md-lock 标记。当前态文档 `docs/components/dztd_ctp.md` 与 `docs/frame_contracts/td-account-ops.md` 的 `EventType` 编号说明同步改为 `TdEventType`；已 Accepted 的 ADR 0092 保持原文。
 - 测试：`td_events_test` 的数值断言保留；补 `OnRspQrySettlementInfo` 与自动覆盖校验，防止后续新增枚举漏释放用例。
+
+## Amend (#1293)
+
+**Decision 4 的测试落地由 #1293 交付**：`td_events_test` 补 `OnRspQrySettlementInfo` 的“恰好释放一次”用例；新增镜像 `md_events_test` 目标（`dzmd_ctp_md_events_test`）覆盖全部可入队行情源事件与 `Unknown`，只依赖事件头与 CTP 厂商头，不依赖生产 `MdApi` 源码。两侧事件测试均以 `magic_enum::enum_names` 全集做枚举覆盖校验，并显式归类未入队/预留成员（交易接口 `Unknown`；行情源 `Unknown`、`OnRspQueryMulticastInstrument`、`OnRspSubForQuoteSp`、`OnRspUnsubForQuoteSp`、`OnRtnDepthMarketData`、`OnRtnForQuoteResp`），新增枚举成员未归类即测试失败。
+
+本 Amend 只记录 Decision 4 的测试落地与显式归类清单，不改变 Decision 1–4 的决策内容；编译期穷尽检查仍按 Decision 4 另开票。

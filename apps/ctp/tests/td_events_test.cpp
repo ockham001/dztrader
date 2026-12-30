@@ -1,9 +1,33 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <magic_enum/magic_enum.hpp>
+
+namespace dztrader::ctp {
+enum class TdEventType : int16_t;
+}  // namespace dztrader::ctp
+
+// magic_enum 默认枚举值上限 127, 而 TdEventType 含 128–141; 只在本测试 TU 放大该枚举
+// 反射范围, 使 enum_names 覆盖全集 (不改生产头). 上限留出后续编号余量, 新增编号超过
+// 上限时需同步提高, 否则覆盖校验会漏检.
+namespace magic_enum::customize {
+template <>
+struct enum_range<dztrader::ctp::TdEventType> {
+    static constexpr int min = 0;
+    static constexpr int max = 1024;
+};
+}  // namespace magic_enum::customize
 
 #include "td/td_events.h"
 
@@ -56,6 +80,145 @@ void tracked_free(void* p) noexcept {
         g_delete_calls.fetch_add(1, std::memory_order_relaxed);
     }
     std::free(p);
+}
+
+template <typename Field>
+void check_td_release(TdEventType type) {
+    expect_freed_exactly_once<Field>(type);
+}
+
+struct TdReleaseCase {
+    TdEventType type;
+    void (*check)(TdEventType);
+};
+
+// 释放用例的唯一真相源: 每个可入队并被 TdEvent::delete_data 释放的 TdEventType 在此
+// 登记对应 Field. TdDeleteEventDataAllTdTypes 逐项执行本表, TdEventTypeCoverage 用
+// 本表名称与 magic_enum::enum_names 全集比对 — 新增枚举成员未归类即测试失败.
+constexpr std::array<TdReleaseCase, 40> kTdReleaseCases{{
+    // 值 1/2: td 版本 Field 含 account_id, 与行情源侧同名枚举值对应 Field 分离.
+    {TdEventType::OnFrontConnected, &check_td_release<OnTdFrontConnectedField>},
+    {TdEventType::OnFrontDisconnected, &check_td_release<OnTdFrontDisconnectedField>},
+    {TdEventType::OnRspAuthenticate, &check_td_release<OnRspAuthenticateField>},
+    {TdEventType::OnRspTdUserLogin, &check_td_release<OnRspTdUserLoginField>},
+    {TdEventType::OnRspSettlementInfoConfirm, &check_td_release<OnRspSettlementInfoConfirmField>},
+    {TdEventType::OnRspQryInstrument, &check_td_release<OnRspQryInstrumentField>},
+    {TdEventType::OnRspQryTradingAccount, &check_td_release<OnRspQryTradingAccountField>},
+    {TdEventType::OnRspQryInvestorPosition, &check_td_release<OnRspQryInvestorPositionField>},
+    {TdEventType::OnRspQryInvestorPositionDetail,
+     &check_td_release<OnRspQryInvestorPositionDetailField>},
+    {TdEventType::OnRspQrySettlementInfo, &check_td_release<OnRspQrySettlementInfoField>},
+    {TdEventType::OnRspQryOrder, &check_td_release<OnRspQryOrderField>},
+    {TdEventType::OnRspQryTransferSerial, &check_td_release<OnRspQryTransferSerialField>},
+    {TdEventType::OnRtnOrder, &check_td_release<OnRtnOrderField>},
+    {TdEventType::OnRtnTrade, &check_td_release<OnRtnTradeField>},
+    {TdEventType::OnRspOrderInsert, &check_td_release<OnRspOrderInsertField>},
+    {TdEventType::OnRspOrderAction, &check_td_release<OnRspOrderActionField>},
+    {TdEventType::OnErrRtnOrderInsert, &check_td_release<OnErrRtnOrderInsertField>},
+    {TdEventType::OnErrRtnOrderAction, &check_td_release<OnErrRtnOrderActionField>},
+    {TdEventType::OnRspFromBankToFutureByFuture,
+     &check_td_release<OnRspFromBankToFutureByFutureField>},
+    {TdEventType::OnRtnFromBankToFutureByFuture,
+     &check_td_release<OnRtnFromBankToFutureByFutureField>},
+    {TdEventType::OnRspFromFutureToBankByFuture,
+     &check_td_release<OnRspFromFutureToBankByFutureField>},
+    {TdEventType::OnRtnFromFutureToBankByFuture,
+     &check_td_release<OnRtnFromFutureToBankByFutureField>},
+    {TdEventType::OnErrRtnBankToFutureByFuture,
+     &check_td_release<OnErrRtnBankToFutureByFutureField>},
+    {TdEventType::OnErrRtnFutureToBankByFuture,
+     &check_td_release<OnErrRtnFutureToBankByFutureField>},
+    {TdEventType::OnRspQueryBankAccountMoneyByFuture,
+     &check_td_release<OnRspQueryBankAccountMoneyByFutureField>},
+    {TdEventType::OnRtnQueryBankBalanceByFuture,
+     &check_td_release<OnRtnQueryBankBalanceByFutureField>},
+    {TdEventType::OnErrRtnQueryBankBalanceByFuture,
+     &check_td_release<OnErrRtnQueryBankBalanceByFutureField>},
+    {TdEventType::OnRtnFromBankToFutureByBank, &check_td_release<OnRtnFromBankToFutureByBankField>},
+    {TdEventType::OnRtnFromFutureToBankByBank, &check_td_release<OnRtnFromFutureToBankByBankField>},
+    {TdEventType::OnRtnRepealFromBankToFutureByBank,
+     &check_td_release<OnRtnRepealFromBankToFutureByBankField>},
+    {TdEventType::OnRtnRepealFromFutureToBankByBank,
+     &check_td_release<OnRtnRepealFromFutureToBankByBankField>},
+    {TdEventType::OnRtnRepealFromBankToFutureByFuture,
+     &check_td_release<OnRtnRepealFromBankToFutureByFutureField>},
+    {TdEventType::OnRtnRepealFromFutureToBankByFuture,
+     &check_td_release<OnRtnRepealFromFutureToBankByFutureField>},
+    {TdEventType::OnRtnRepealFromBankToFutureByFutureManual,
+     &check_td_release<OnRtnRepealFromBankToFutureByFutureManualField>},
+    {TdEventType::OnRtnRepealFromFutureToBankByFutureManual,
+     &check_td_release<OnRtnRepealFromFutureToBankByFutureManualField>},
+    {TdEventType::OnErrRtnRepealBankToFutureByFutureManual,
+     &check_td_release<OnErrRtnRepealBankToFutureByFutureManualField>},
+    {TdEventType::OnErrRtnRepealFutureToBankByFutureManual,
+     &check_td_release<OnErrRtnRepealFutureToBankByFutureManualField>},
+    {TdEventType::OnRspUserPasswordUpdate, &check_td_release<OnRspUserPasswordUpdateField>},
+    {TdEventType::OnRspTradingAccountPasswordUpdate,
+     &check_td_release<OnRspTradingAccountPasswordUpdateField>},
+    {TdEventType::OnRspErrorTd, &check_td_release<OnRspErrorTdField>},
+}};
+
+// 未纳入释放用例的 TdEventType: 仅 Unknown (delete_data 无法确定构造类型, 只记日志不释放).
+constexpr std::array<TdEventType, 1> kTdExcludedTypes{TdEventType::Unknown};
+
+std::string join_names(const std::vector<std::string_view>& names) {
+    std::string joined;
+    for (std::string_view name : names) {
+        if (!joined.empty()) {
+            joined += ", ";
+        }
+        joined += name;
+    }
+    return joined;
+}
+
+/// 枚举覆盖校验: 已测释放类型 + 显式未入队/预留类型必须恰好覆盖 enum_names 全集.
+template <std::size_t N>
+void expect_enum_fully_classified(std::string_view enum_label,
+                                  const std::array<std::string_view, N>& all_names,
+                                  const std::vector<std::string_view>& covered_names,
+                                  const std::vector<std::string_view>& excluded_names) {
+    std::vector<std::string_view> actual(all_names.begin(), all_names.end());
+    std::vector<std::string_view> covered = covered_names;
+    std::vector<std::string_view> excluded = excluded_names;
+    std::sort(actual.begin(), actual.end());
+    std::sort(covered.begin(), covered.end());
+    std::sort(excluded.begin(), excluded.end());
+
+    EXPECT_EQ(std::adjacent_find(covered.begin(), covered.end()), covered.end())
+        << enum_label << ": duplicate covered members";
+    EXPECT_EQ(std::adjacent_find(excluded.begin(), excluded.end()), excluded.end())
+        << enum_label << ": duplicate excluded members";
+
+    std::vector<std::string_view> overlap;
+    std::set_intersection(covered.begin(), covered.end(), excluded.begin(), excluded.end(),
+                          std::back_inserter(overlap));
+    EXPECT_TRUE(overlap.empty()) << enum_label
+                                 << ": both covered and excluded: " << join_names(overlap);
+
+    std::vector<std::string_view> not_covered;
+    std::set_difference(actual.begin(), actual.end(), covered.begin(), covered.end(),
+                        std::back_inserter(not_covered));
+    std::vector<std::string_view> unclassified;
+    std::set_difference(not_covered.begin(), not_covered.end(), excluded.begin(), excluded.end(),
+                        std::back_inserter(unclassified));
+    EXPECT_TRUE(unclassified.empty())
+        << enum_label << ": unclassified member(s): " << join_names(unclassified);
+
+    std::vector<std::string_view> covered_unknown;
+    std::set_difference(covered.begin(), covered.end(), actual.begin(), actual.end(),
+                        std::back_inserter(covered_unknown));
+    std::vector<std::string_view> excluded_unknown;
+    std::set_difference(excluded.begin(), excluded.end(), actual.begin(), actual.end(),
+                        std::back_inserter(excluded_unknown));
+    std::vector<std::string_view> stale = covered_unknown;
+    stale.insert(stale.end(), excluded_unknown.begin(), excluded_unknown.end());
+    EXPECT_TRUE(stale.empty()) << enum_label << ": entries not in enum: " << join_names(stale);
+
+    std::vector<std::string_view> classified;
+    std::set_union(covered.begin(), covered.end(), excluded.begin(), excluded.end(),
+                   std::back_inserter(classified));
+    EXPECT_EQ(classified, actual) << enum_label << ": coverage mismatch";
 }
 
 }  // namespace
@@ -246,6 +409,11 @@ TEST(TdEventsTest, TdDeleteEventDataOnRtnOrder) {
     expect_freed_exactly_once<OnRtnOrderField>(TdEventType::OnRtnOrder);
 }
 
+TEST(TdEventsTest, TdDeleteEventDataOnRspQrySettlementInfo) {
+    // 人工清单曾漏掉 122 (#739 引入); 恰好释放一次, 漏 case 会泄漏.
+    expect_freed_exactly_once<OnRspQrySettlementInfoField>(TdEventType::OnRspQrySettlementInfo);
+}
+
 TEST(TdEventsTest, TdDeleteEventDataOnUnknown) {
     TdEvent e{};
     e.type = TdEventType::Unknown;
@@ -256,68 +424,9 @@ TEST(TdEventsTest, TdDeleteEventDataOnUnknown) {
 
 // 所有 TD 类型均恰好释放一次 (批量验证; 漏 case 会泄漏并在此失败)
 TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
-    expect_freed_exactly_once<OnRspAuthenticateField>(TdEventType::OnRspAuthenticate);
-    expect_freed_exactly_once<OnRspTdUserLoginField>(TdEventType::OnRspTdUserLogin);
-    expect_freed_exactly_once<OnRspSettlementInfoConfirmField>(
-        TdEventType::OnRspSettlementInfoConfirm);
-    expect_freed_exactly_once<OnRspQryInstrumentField>(TdEventType::OnRspQryInstrument);
-    expect_freed_exactly_once<OnRspQryTradingAccountField>(TdEventType::OnRspQryTradingAccount);
-    expect_freed_exactly_once<OnRspQryInvestorPositionField>(TdEventType::OnRspQryInvestorPosition);
-    expect_freed_exactly_once<OnRspQryInvestorPositionDetailField>(
-        TdEventType::OnRspQryInvestorPositionDetail);
-    expect_freed_exactly_once<OnRspQryOrderField>(TdEventType::OnRspQryOrder);
-    // #933 新事件类型：delete_data 必须恰好释放一次。
-    expect_freed_exactly_once<OnRspQryTransferSerialField>(TdEventType::OnRspQryTransferSerial);
-    expect_freed_exactly_once<OnRtnOrderField>(TdEventType::OnRtnOrder);
-    expect_freed_exactly_once<OnRtnTradeField>(TdEventType::OnRtnTrade);
-    expect_freed_exactly_once<OnRspOrderInsertField>(TdEventType::OnRspOrderInsert);
-    expect_freed_exactly_once<OnRspOrderActionField>(TdEventType::OnRspOrderAction);
-    expect_freed_exactly_once<OnErrRtnOrderInsertField>(TdEventType::OnErrRtnOrderInsert);
-    expect_freed_exactly_once<OnErrRtnOrderActionField>(TdEventType::OnErrRtnOrderAction);
-    expect_freed_exactly_once<OnRspFromBankToFutureByFutureField>(
-        TdEventType::OnRspFromBankToFutureByFuture);
-    expect_freed_exactly_once<OnRtnFromBankToFutureByFutureField>(
-        TdEventType::OnRtnFromBankToFutureByFuture);
-    expect_freed_exactly_once<OnRspFromFutureToBankByFutureField>(
-        TdEventType::OnRspFromFutureToBankByFuture);
-    expect_freed_exactly_once<OnRtnFromFutureToBankByFutureField>(
-        TdEventType::OnRtnFromFutureToBankByFuture);
-    expect_freed_exactly_once<OnErrRtnBankToFutureByFutureField>(
-        TdEventType::OnErrRtnBankToFutureByFuture);
-    expect_freed_exactly_once<OnErrRtnFutureToBankByFutureField>(
-        TdEventType::OnErrRtnFutureToBankByFuture);
-    // #934 银行余额查询三事件：delete_data 必须恰好释放一次。
-    expect_freed_exactly_once<OnRspQueryBankAccountMoneyByFutureField>(
-        TdEventType::OnRspQueryBankAccountMoneyByFuture);
-    expect_freed_exactly_once<OnRtnQueryBankBalanceByFutureField>(
-        TdEventType::OnRtnQueryBankBalanceByFuture);
-    expect_freed_exactly_once<OnErrRtnQueryBankBalanceByFutureField>(
-        TdEventType::OnErrRtnQueryBankBalanceByFuture);
-    // #936 银行发起/冲正 10 事件：delete_data 必须恰好释放一次。
-    expect_freed_exactly_once<OnRtnFromBankToFutureByBankField>(
-        TdEventType::OnRtnFromBankToFutureByBank);
-    expect_freed_exactly_once<OnRtnFromFutureToBankByBankField>(
-        TdEventType::OnRtnFromFutureToBankByBank);
-    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByBankField>(
-        TdEventType::OnRtnRepealFromBankToFutureByBank);
-    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByBankField>(
-        TdEventType::OnRtnRepealFromFutureToBankByBank);
-    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureField>(
-        TdEventType::OnRtnRepealFromBankToFutureByFuture);
-    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureField>(
-        TdEventType::OnRtnRepealFromFutureToBankByFuture);
-    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureManualField>(
-        TdEventType::OnRtnRepealFromBankToFutureByFutureManual);
-    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureManualField>(
-        TdEventType::OnRtnRepealFromFutureToBankByFutureManual);
-    expect_freed_exactly_once<OnErrRtnRepealBankToFutureByFutureManualField>(
-        TdEventType::OnErrRtnRepealBankToFutureByFutureManual);
-    expect_freed_exactly_once<OnErrRtnRepealFutureToBankByFutureManualField>(
-        TdEventType::OnErrRtnRepealFutureToBankByFutureManual);
-    expect_freed_exactly_once<OnRspUserPasswordUpdateField>(TdEventType::OnRspUserPasswordUpdate);
-    expect_freed_exactly_once<OnRspTradingAccountPasswordUpdateField>(
-        TdEventType::OnRspTradingAccountPasswordUpdate);
-    expect_freed_exactly_once<OnRspErrorTdField>(TdEventType::OnRspErrorTd);
+    for (const auto& release_case : kTdReleaseCases) {
+        release_case.check(release_case.type);
+    }
 }
 
 // td 版本 FrontConnected/Disconnected (含 account_id) 由 TdEvent::delete_data 释放,
@@ -325,4 +434,25 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
 TEST(TdEventsTest, TdDeleteEventDataFrontConnectedAndDisconnected) {
     expect_freed_exactly_once<OnTdFrontConnectedField>(TdEventType::OnFrontConnected);
     expect_freed_exactly_once<OnTdFrontDisconnectedField>(TdEventType::OnFrontDisconnected);
+}
+
+// 枚举覆盖校验: 释放用例表 + 显式未入队成员必须恰好覆盖 TdEventType 全集;
+// 新增枚举成员未加入 kTdReleaseCases 或 kTdExcludedTypes 时此用例失败.
+TEST(TdEventsTest, TdEventTypeCoverage) {
+    std::vector<std::string_view> covered_names;
+    covered_names.reserve(kTdReleaseCases.size());
+    for (const auto& release_case : kTdReleaseCases) {
+        const std::string_view name = magic_enum::enum_name(release_case.type);
+        ASSERT_FALSE(name.empty()) << "type=" << static_cast<int>(release_case.type);
+        covered_names.push_back(name);
+    }
+    std::vector<std::string_view> excluded_names;
+    excluded_names.reserve(kTdExcludedTypes.size());
+    for (TdEventType type : kTdExcludedTypes) {
+        const std::string_view name = magic_enum::enum_name(type);
+        ASSERT_FALSE(name.empty()) << "type=" << static_cast<int>(type);
+        excluded_names.push_back(name);
+    }
+    expect_enum_fully_classified("TdEventType", magic_enum::enum_names<TdEventType>(),
+                                 covered_names, excluded_names);
 }
