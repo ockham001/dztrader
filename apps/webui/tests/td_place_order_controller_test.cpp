@@ -114,6 +114,16 @@ protected:
         test::mark_td_account_ready(*domain_, account_id);
     }
 
+    /// 播种已注册策略（共享实现见 td_write_endpoint_fixture.h；须在 prime_gateway 之后调用）。
+    void register_strategy(const std::string& id) {
+        test::register_td_strategy(*process_mirror_, id);
+    }
+
+    /// 播种非策略进程条目（无 category）：不得参与手工单 `strategy_id` 大小写匹配。
+    void register_non_strategy_process(const std::string& name) {
+        test::register_td_non_strategy_process(*process_mirror_, name);
+    }
+
     /// 全部预检通过的场景（成功路径的基线）。
     void prime_ready_account() {
         prime_gateway("dztd_ctp");
@@ -151,6 +161,20 @@ protected:
 
     static nlohmann::json parse_body(const drogon::HttpResponsePtr& resp) {
         return nlohmann::json::parse(resp->getBody());
+    }
+
+    /// 契约 rest §2.9.12 / ADR 0100：`strategy_id` 语义非法 → 400 精确错误体 + code，
+    /// 不写帧、不消耗 `order_id`。
+    void expect_invalid_strategy_id(const nlohmann::json& body) {
+        const nlohmann::json expected = {{"error", "invalid strategy id"},
+                                         {"code", "invalid_strategy_id"}};
+        const auto order_id_before = order_id_meta_->current();
+        auto resp = invoke(req_with_body("admin", body));
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
+        EXPECT_EQ(parse_body(resp), expected);
+        EXPECT_EQ(order_id_meta_->current(), order_id_before);
+        EXPECT_FALSE(shm_.has_any_frame());
     }
 
     /// 从真通道读第一帧 `TD_ORDER_REQ` 并解码 payload（basic 帧，无 instance_id）。
@@ -235,6 +259,226 @@ TEST_F(TdPlaceOrderControllerTest, EmptyStrategyIdNormalizesToExternalForHistori
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
     EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+}
+
+// ============================================================================
+// strategy_id 规则（契约 rest §2.9.12「strategy_id 规则」/ ADR 0100）：
+// 保留值、命名规则、已注册策略大小写规范化
+// ============================================================================
+
+TEST_F(TdPlaceOrderControllerTest, ExplicitManualStrategyIdIsAcceptedAsReservedValue) {
+    prime_ready_account();
+    auto body = valid_body();
+    body["strategy_id"] = "/manual";
+
+    auto resp = invoke(req_with_body("admin", body));
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto frame = capture_order_frame();
+    ASSERT_TRUE(frame.found);
+    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+}
+
+TEST_F(TdPlaceOrderControllerTest, LegalUnregisteredStrategyIdsAreWrittenVerbatim) {
+    prime_ready_account();
+    const std::string max_length_id(63, 'a');  // DzStrategyId 容量 64 → 63 字节合法
+    const std::string cases[] = {"stg_demo", "Alpha-2", "stg.demo-2", max_length_id, "stg.foo"};
+    for (const auto& strategy_id : cases) {
+        SCOPED_TRACE("strategy_id=" + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        auto resp = invoke(req_with_body("admin", body));
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+        const auto frame = capture_order_frame();
+        ASSERT_TRUE(frame.found);
+        EXPECT_EQ(std::string(frame.payload.strategy_id), strategy_id);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, RegisteredStrategyIdCaseVariantsNormalizeToCanonicalId) {
+    prime_ready_account();
+    register_strategy("demo_0");
+    for (const char* input : {"Demo_0", "DEMO_0"}) {
+        SCOPED_TRACE(std::string("input=") + input);
+        auto body = valid_body();
+        body["strategy_id"] = input;
+        auto resp = invoke(req_with_body("admin", body));
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+        const auto frame = capture_order_frame();
+        ASSERT_TRUE(frame.found);
+        EXPECT_STREQ(frame.payload.strategy_id, "demo_0");
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, MultipleRegisteredStrategiesNormalizeCaseVariant) {
+    prime_ready_account();
+    register_strategy("demo_0");
+    register_strategy("other_stg");
+    const std::pair<const char*, const char*> cases[] = {{"Other_Stg", "other_stg"},
+                                                         {"DEMO_0", "demo_0"}};
+    for (const auto& [input, canonical] : cases) {
+        SCOPED_TRACE(std::string("input=") + input);
+        auto body = valid_body();
+        body["strategy_id"] = input;
+        auto resp = invoke(req_with_body("admin", body));
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+        const auto frame = capture_order_frame();
+        ASSERT_TRUE(frame.found);
+        EXPECT_STREQ(frame.payload.strategy_id, canonical);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, AmbiguousCaseInsensitiveRegisteredStrategiesKeepRequestedId) {
+    prime_ready_account();
+    // 既有全局大小写不敏感唯一性正常不会让两个查重键相同的条目共存；一旦镜像出现，
+    // 规范化必须保持请求原样（不任选一个）。
+    register_strategy("demo_0");
+    register_strategy("Demo_0");
+    auto body = valid_body();
+    body["strategy_id"] = "DEMO_0";
+
+    auto resp = invoke(req_with_body("admin", body));
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto frame = capture_order_frame();
+    ASSERT_TRUE(frame.found);
+    EXPECT_STREQ(frame.payload.strategy_id, "DEMO_0");
+}
+
+TEST_F(TdPlaceOrderControllerTest,
+       UnregisteredLegalStrategyIdStaysVerbatimWhenStrategiesRegistered) {
+    prime_ready_account();
+    register_strategy("demo_0");
+    auto body = valid_body();
+    body["strategy_id"] = "gamma_1";  // 合法但未注册 → 原样归属
+
+    auto resp = invoke(req_with_body("admin", body));
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto frame = capture_order_frame();
+    ASSERT_TRUE(frame.found);
+    EXPECT_STREQ(frame.payload.strategy_id, "gamma_1");
+}
+
+TEST_F(TdPlaceOrderControllerTest, NonStrategyProcessConfigDoesNotNormalizeStrategyId) {
+    prime_ready_account();
+    // 无 category 的非策略进程条目即使名字大小写命中也不得参与匹配（唯一判据
+    // category=="strategy"）
+    register_non_strategy_process("nons");
+    auto body = valid_body();
+    body["strategy_id"] = "NONS";
+
+    auto resp = invoke(req_with_body("admin", body));
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto frame = capture_order_frame();
+    ASSERT_TRUE(frame.found);
+    EXPECT_STREQ(frame.payload.strategy_id, "NONS");
+}
+
+TEST_F(TdPlaceOrderControllerTest, ReservedAndSlashPrefixedStrategyIdsReturnInvalidStrategyId) {
+    prime_ready_account();
+    for (const char* strategy_id : {"/external", "/sync", "/MANUAL", "/foo", "/manual/x"}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, IllegalCharactersInStrategyIdReturnInvalidStrategyId) {
+    prime_ready_account();
+    for (const char* strategy_id : {"bad id", "bad/path", "bad\\id", "a@b", "策略"}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, IllegalSegmentsInStrategyIdReturnInvalidStrategyId) {
+    prime_ready_account();
+    for (const char* strategy_id : {".", "..", ".foo", "foo.", "a..b", "-foo", "foo_", "a._b"}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, WindowsDeviceNameStrategyIdsReturnInvalidStrategyId) {
+    prime_ready_account();
+    for (const char* strategy_id : {"con", "CON.x", "com1", "lpt9.x"}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, ReservedProcessNameStrategyIdsReturnInvalidStrategyId) {
+    prime_ready_account();
+    for (const char* strategy_id : {"dzweb", "DZWEB", "dztraderd", "dzmd_x", "dztd_x"}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, IllegalCharactersAreRejectedEvenWhenCaseNormalizationMatches) {
+    prime_ready_account();
+    register_strategy("demo_0");
+    // 不得因大小写命中而接受非法字符（先语法校验，后匹配）
+    for (const char* strategy_id : {"Demo_0!", "Demo_0 "}) {
+        SCOPED_TRACE(std::string("strategy_id=") + strategy_id);
+        auto body = valid_body();
+        body["strategy_id"] = strategy_id;
+        expect_invalid_strategy_id(body);
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, NonStringStrategyIdReturnsBadRequestWithoutCode) {
+    prime_ready_account();
+    const nlohmann::json values[] = {nlohmann::json(123), nlohmann::json(nullptr),
+                                     nlohmann::json::array({"x"}), nlohmann::json(true)};
+    for (const auto& value : values) {
+        SCOPED_TRACE(value.dump());
+        auto body = valid_body();
+        body["strategy_id"] = value;
+        const nlohmann::json expected = {{"error", "bad request"}};
+        const auto order_id_before = order_id_meta_->current();
+        auto resp = invoke(req_with_body("admin", body));
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
+        EXPECT_EQ(parse_body(resp), expected);
+        EXPECT_EQ(order_id_meta_->current(), order_id_before);
+        EXPECT_FALSE(shm_.has_any_frame());
+    }
+}
+
+TEST_F(TdPlaceOrderControllerTest, ShapeErrorPrecedesInvalidStrategyId) {
+    prime_ready_account();
+    auto body = valid_body();
+    body["strategy_id"] = "/external";
+    body.erase("price");  // 形状错误（缺必填字段）优先于 strategy_id 语义错误
+
+    const nlohmann::json expected = {{"error", "bad request"}};
+    const auto order_id_before = order_id_meta_->current();
+    auto resp = invoke(req_with_body("admin", body));
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
+    EXPECT_EQ(parse_body(resp), expected);
+    EXPECT_EQ(order_id_meta_->current(), order_id_before);
+    EXPECT_FALSE(shm_.has_any_frame());
 }
 
 TEST_F(TdPlaceOrderControllerTest, ShortAndCloseVariantsMapToFrameEnums) {
@@ -407,21 +651,32 @@ TEST_F(TdPlaceOrderControllerTest, NonFinitePriceReturns400) {
 
 TEST_F(TdPlaceOrderControllerTest, OverlongStringsReturn400WithoutTruncation) {
     prime_ready_account();
-    // 超出 DzInstrumentId（88）/ DzStrategyId（64）/ DzAccountId（32）容量 → 400，
-    // **不得静默截断**（截断会静默改掉合约或订单归属）
+    // 超出 DzInstrumentId（88）/ DzAccountId（32）容量 → 400 不带 code，
+    // **不得静默截断**（截断会静默改掉合约或账户）。
+    // strategy_id 超长（>63）走 invalid_strategy_id 语义错误，见下条用例。
     const std::pair<const char*, std::string> cases[] = {
         {"instrument_id", std::string(sizeof(DzInstrumentId), 'x')},
-        {"strategy_id", std::string(sizeof(DzStrategyId), 'x')},
         {"account_id", std::string(sizeof(DzAccountId), 'x')},
     };
     for (const auto& [field, value] : cases) {
+        SCOPED_TRACE(std::string("field=") + field);
         auto body = valid_body();
         body[field] = value;
         auto resp = invoke(req_with_body("admin", body));
-        ASSERT_NE(resp, nullptr) << "field=" << field;
-        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << "field=" << field;
-        EXPECT_FALSE(shm_.has_any_frame()) << "field=" << field;
+        ASSERT_NE(resp, nullptr);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
+        EXPECT_EQ(parse_body(resp), nlohmann::json({{"error", "bad request"}}));
+        EXPECT_FALSE(shm_.has_any_frame());
     }
+}
+
+// 契约 rest §2.9.12：strategy_id 超长（>63 字节）是语义错误 → 400 invalid_strategy_id，
+// **不是**形状错误 `bad request`；不得静默截断。
+TEST_F(TdPlaceOrderControllerTest, OverlongStrategyIdReturnsInvalidStrategyId) {
+    prime_ready_account();
+    auto body = valid_body();
+    body["strategy_id"] = std::string(sizeof(DzStrategyId), 'a');  // 64 字节
+    expect_invalid_strategy_id(body);
 }
 
 // ============================================================================
@@ -531,6 +786,18 @@ TEST_F(TdPlaceOrderControllerTest, BodyValidationPrecedesAccountGuard) {
     ASSERT_NE(resp, nullptr);
     EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
     EXPECT_FALSE(shm_.has_any_frame());
+}
+
+// 预检顺序（契约 rest §2.9.12 预检 2/4）：`strategy_id` 语义校验先于账户在线守卫——
+// 非法 strategy_id + 未登记账户 → 400 invalid_strategy_id（不写帧、不消耗 order_id），
+// 而不是 404 account_not_found。
+TEST_F(TdPlaceOrderControllerTest, InvalidStrategyIdPrecedesAccountGuard) {
+    prime_gateway("dztd_ctp");
+    registry_->note_config_frame_received();  // 注册表可用但不含 acc_a
+    auto body = valid_body();
+    body["strategy_id"] = "/external";
+
+    expect_invalid_strategy_id(body);
 }
 
 }  // namespace

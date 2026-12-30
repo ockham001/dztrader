@@ -721,7 +721,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 字段超长**一律 400，不静默截断**（截断会静默改掉订单归属或合约，属于把错误数据当正确数据）。
 
-**`strategy_id` 规则**（ADR 0100；实现票 #1309；前后端同规则、后端权威）：
+**`strategy_id` 规则**（ADR 0100；#1309 已落地；前后端同规则、后端权威）：
 
 - **缺省 / 显式空串**：字段缺失 → `/manual`；显式空串 → `/external`（仅历史空归属行改价重报的透传，不来自下单板；下单板空值归一为 `/manual`）。历史 `/external`、`/sync` 等行展示与导出原样保留，不提供历史策略候选。
 - **保留值与合法性**：手输值只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值。非保留值必须通过策略 ID 命名规则（与注册同源，唯一真相源为契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界）：1–63 字节（`DzStrategyId` 容量 − 1）；仅 ASCII 字母 / 数字 / `_` / `-` / `.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头 / 结尾与连续 `..`；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名 / 前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，单一平台登记表，`stg.` 开头按普通合法策略 ID 处理）。

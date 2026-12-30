@@ -16,11 +16,21 @@ import {
   orderTicketPlaceErrorText,
   orderTicketRejectedText,
   orderTicketStrategyCandidates,
+  orderTicketStrategyNotice,
   orderTicketValidationError,
   parseTicketPrice,
   parseTicketVolume,
   toPlaceOrderBody,
 } from '../orderTicket'
+import {
+  STRATEGY_ID_UNMATCHED_NOTICE,
+  asciiLower,
+  isValidStrategyId,
+  registeredStrategyIds,
+  resolveManualOrderStrategyId,
+  strategyIdUnmatchedNotice,
+  validateStrategyIdReason,
+} from '../strategyIdRule'
 import { ACCOUNT_ID_MAX_BYTES } from '../byteLength'
 import type { OrderTicketDraft } from '../orderTicket'
 import type { TdOrderRow, TdPositionRow } from '@/types/api'
@@ -245,16 +255,66 @@ describe('orderTicketValidationError（字段校验）', () => {
       .toBe(`手数不能超过 ${VOLUME_MAX}`)
   })
 
-  it(`策略标识按字节计，超过 ${STRATEGY_ID_MAX_BYTES} 字节 → 不可提交`, () => {
+  it(`策略ID 按字节计，超过 ${STRATEGY_ID_MAX_BYTES} 字节 → 不可提交（给出上限与当前字节数）`, () => {
     const tooLong = 'x'.repeat(STRATEGY_ID_MAX_BYTES + 1)
     expect(orderTicketValidationError(draft({ strategy_id: tooLong }), ready()))
-      .toContain('策略标识不能超过')
+      .toBe(`策略ID 不能超过 ${STRATEGY_ID_MAX_BYTES} 字节（当前 ${STRATEGY_ID_MAX_BYTES + 1}）`)
     expect(orderTicketValidationError(
       draft({ strategy_id: 'x'.repeat(STRATEGY_ID_MAX_BYTES) }), ready())).toBe('')
   })
 
-  it('空策略标识合法（服务端回落 /manual）', () => {
+  it('空策略 ID 合法（下单板提交时归一为 /manual）', () => {
     expect(orderTicketValidationError(draft({ strategy_id: '' }), ready())).toBe('')
+    expect(orderTicketValidationError(draft({ strategy_id: '   ' }), ready())).toBe('')
+  })
+
+  it('保留值：/manual 合法；/external、/sync、/MANUAL、/foo、/manual/x 均非法且原因可读', () => {
+    expect(orderTicketValidationError(draft({ strategy_id: '/manual' }), ready())).toBe('')
+    for (const raw of ['/external', '/sync', '/MANUAL', '/foo', '/manual/x']) {
+      const reason = orderTicketValidationError(draft({ strategy_id: raw }), ready())
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('/manual')
+    }
+  })
+
+  it('非法字符（空格 / 路径分隔符 / @ / 中文）→ 不可提交且原因可读', () => {
+    for (const raw of ['bad name', 'bad/path', 'bad\\path', '@', '中文']) {
+      const reason = orderTicketValidationError(draft({ strategy_id: raw }), ready())
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('非法字符')
+    }
+  })
+
+  it('分段规则：. / .. / .foo / foo. / a..b / -foo / foo_ / a._b 均非法', () => {
+    for (const raw of ['.', '..', '.foo', 'foo.', 'a..b', '-foo', 'foo_', 'a._b']) {
+      const reason = orderTicketValidationError(draft({ strategy_id: raw }), ready())
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('分段')
+    }
+  })
+
+  it('首段 Windows 设备名非法（con / CON.x / com1 / lpt9.x），普通名字合法', () => {
+    for (const raw of ['con', 'CON.x', 'com1', 'lpt9.x', 'AUX', 'PRN']) {
+      const reason = orderTicketValidationError(draft({ strategy_id: raw }), ready())
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('Windows 设备名')
+    }
+    for (const raw of ['console', 'com0', 'com10', 'stg.con', 'xxx.con']) {
+      expect(orderTicketValidationError(draft({ strategy_id: raw }), ready()),
+        `raw=${JSON.stringify(raw)}`).toBe('')
+    }
+  })
+
+  it('系统保留进程名 / 前缀非法；stg.foo、dzweb2 等普通 ID 合法', () => {
+    for (const raw of ['dzweb', 'DZWEB', 'dztraderd', 'dzmd_x', 'dztd_x']) {
+      const reason = orderTicketValidationError(draft({ strategy_id: raw }), ready())
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('保留进程名')
+    }
+    for (const raw of ['stg.foo', 'stg.demo-2', 'dzweb2', 'ghost_1']) {
+      expect(orderTicketValidationError(draft({ strategy_id: raw }), ready()),
+        `raw=${JSON.stringify(raw)}`).toBe('')
+    }
   })
 })
 
@@ -309,9 +369,142 @@ describe('toPlaceOrderBody（草稿 → 契约请求体）', () => {
       .toBe('not-exist-strategy')
   })
 
+  it('已注册大小写变体 → 注册表规范 ID；未注册合法值原样；/manual 不变', () => {
+    expect(toPlaceOrderBody(draft({ strategy_id: 'Demo_0' }), ['demo_0']).strategy_id)
+      .toBe('demo_0')
+    expect(toPlaceOrderBody(draft({ strategy_id: 'DEMO_0' }), ['demo_0']).strategy_id)
+      .toBe('demo_0')
+    expect(toPlaceOrderBody(draft({ strategy_id: '  Demo_0  ' }), ['demo_0']).strategy_id)
+      .toBe('demo_0')
+    expect(toPlaceOrderBody(draft({ strategy_id: 'Other_Stg' }), ['other_stg', 'demo_0']).strategy_id)
+      .toBe('other_stg')
+    // 未注册的合法 ID 允许原样归属
+    expect(toPlaceOrderBody(draft({ strategy_id: 'Ghost_1' }), ['demo_0']).strategy_id)
+      .toBe('Ghost_1')
+    // 保留值不做大小写规范化
+    expect(toPlaceOrderBody(draft({ strategy_id: '/manual' }), ['demo_0']).strategy_id)
+      .toBe('/manual')
+  })
+
+  it('省略已注册集合参数时未命中一律原样（向后兼容）', () => {
+    expect(toPlaceOrderBody(draft({ strategy_id: 'Demo_0' })).strategy_id).toBe('Demo_0')
+    expect(toPlaceOrderBody(draft({ strategy_id: '' })).strategy_id).toBe('/manual')
+  })
+
   it('非法价格 / 手数抛异常，不静默提交 0（那等于凭空造一笔废单）', () => {
     expect(() => toPlaceOrderBody(draft({ price: 'abc' }))).toThrow()
     expect(() => toPlaceOrderBody(draft({ volume: '0' }))).toThrow()
+  })
+})
+
+describe('strategyIdRule（策略 ID 命名规则前端镜像，ADR 0100）', () => {
+  it('asciiLower 只折叠 ASCII A–Z，不折叠非 ASCII', () => {
+    expect(asciiLower('A_1')).toBe('a_1')
+    expect(asciiLower('A')).toBe('a')
+    expect(asciiLower('Demo_0')).toBe('demo_0')
+    expect(asciiLower('DZMD_X')).toBe('dzmd_x')
+    expect(asciiLower('ÄÖÜ')).toBe('ÄÖÜ')
+    expect(asciiLower('İ')).toBe('İ')
+    expect(asciiLower('中文')).toBe('中文')
+  })
+
+  it('validateStrategyIdReason：空串与 /manual 合法；非法命名 / 保留值 / 超长返回含「策略ID」的原因', () => {
+    expect(validateStrategyIdReason('')).toBe('')
+    expect(validateStrategyIdReason('   ')).toBe('')
+    expect(validateStrategyIdReason('/manual')).toBe('')
+    const invalid = [
+      '/external', '/sync', '/MANUAL', '/foo', '/manual/x',
+      'bad name', 'bad/path', 'bad\\path', '@', '中文',
+      '.', '..', '.foo', 'foo.', 'a..b', '-foo', 'foo_', 'a._b',
+      'con', 'CON.x', 'com1', 'lpt9.x', 'AUX', 'PRN',
+      'dzweb', 'DZWEB', 'dztraderd', 'dzmd_x', 'dztd_x',
+    ]
+    for (const raw of invalid) {
+      const reason = validateStrategyIdReason(raw)
+      expect(reason, `raw=${JSON.stringify(raw)}`).not.toBe('')
+      expect(reason, `raw=${JSON.stringify(raw)}`).toContain('策略ID')
+    }
+    const valid = [
+      'stg.foo', 'stg.demo-2', 'console', 'com0', 'com10',
+      'stg.con', 'xxx.con', 'dzweb2', 'x'.repeat(STRATEGY_ID_MAX_BYTES),
+    ]
+    for (const raw of valid) {
+      expect(validateStrategyIdReason(raw), `raw=${JSON.stringify(raw)}`).toBe('')
+    }
+    expect(validateStrategyIdReason('x'.repeat(STRATEGY_ID_MAX_BYTES + 1)))
+      .toBe(`策略ID 不能超过 ${STRATEGY_ID_MAX_BYTES} 字节（当前 ${STRATEGY_ID_MAX_BYTES + 1}）`)
+  })
+
+  it('isValidStrategyId：命名规则自身判空非法；/manual 合法，其余 / 开头非法', () => {
+    expect(isValidStrategyId('')).toBe(false)
+    expect(isValidStrategyId('   ')).toBe(false)
+    expect(isValidStrategyId('/manual')).toBe(true)
+    expect(isValidStrategyId('/external')).toBe(false)
+    expect(isValidStrategyId('stg.foo')).toBe(true)
+    expect(isValidStrategyId('con')).toBe(false)
+    expect(isValidStrategyId('x'.repeat(STRATEGY_ID_MAX_BYTES + 1))).toBe(false)
+  })
+
+  it('resolveManualOrderStrategyId：空值 → /manual；注册表大小写命中 → 规范 ID；未命中 / 多命中 / 非法 → 原样', () => {
+    expect(resolveManualOrderStrategyId('', ['demo_0'])).toBe('/manual')
+    expect(resolveManualOrderStrategyId('   ', ['demo_0'])).toBe('/manual')
+    expect(resolveManualOrderStrategyId('/manual', ['demo_0'])).toBe('/manual')
+    expect(resolveManualOrderStrategyId('Demo_0', ['demo_0'])).toBe('demo_0')
+    expect(resolveManualOrderStrategyId('DEMO_0', ['demo_0'])).toBe('demo_0')
+    expect(resolveManualOrderStrategyId('  Demo_0  ', ['demo_0'])).toBe('demo_0')
+    expect(resolveManualOrderStrategyId('Other_Stg', ['other_stg', 'demo_0'])).toBe('other_stg')
+    expect(resolveManualOrderStrategyId('Ghost_1', ['demo_0'])).toBe('Ghost_1')
+    // 多命中（正常注册表不会出现）→ 原值
+    expect(resolveManualOrderStrategyId('Demo_0', ['demo_0', 'DEMO_0'])).toBe('Demo_0')
+    // 非法值不得因大小写命中被放行
+    expect(resolveManualOrderStrategyId('Demo 0', ['demo_0'])).toBe('Demo 0')
+  })
+
+  it('strategyIdUnmatchedNotice：仅非空、合法、非保留且未命中时返回精确提示', () => {
+    expect(strategyIdUnmatchedNotice('Ghost_1', ['demo_0'])).toBe('未匹配到已注册策略，将按原样归属')
+    expect(STRATEGY_ID_UNMATCHED_NOTICE).toBe('未匹配到已注册策略，将按原样归属')
+    expect(strategyIdUnmatchedNotice('  Ghost_1  ', [])).toBe(STRATEGY_ID_UNMATCHED_NOTICE)
+    expect(strategyIdUnmatchedNotice('Demo_0', ['demo_0'])).toBe('')
+    expect(strategyIdUnmatchedNotice('/manual', ['demo_0'])).toBe('')
+    expect(strategyIdUnmatchedNotice('', ['demo_0'])).toBe('')
+    expect(strategyIdUnmatchedNotice('   ', ['demo_0'])).toBe('')
+    expect(strategyIdUnmatchedNotice('/external', ['demo_0'])).toBe('')
+    expect(strategyIdUnmatchedNotice('bad name', ['demo_0'])).toBe('')
+  })
+})
+
+describe('registeredStrategyIds（全部已注册策略，不限运行态）', () => {
+  it('只取 category == strategy 的全部条目键名（含未运行），排除非策略与畸形条目', () => {
+    const ids = registeredStrategyIds({
+      stg_stopped: strategyConfig(),
+      demo_0: strategyConfig(),
+      stg_running: strategyConfig({ enabled: true }),
+      dztd_ctp: nonStrategyConfig({ display_name: 'CTP 交易接口' }),
+      dztraderd: nonStrategyConfig(),
+      malformed: { category: 'other' },
+    })
+    expect(ids).toEqual(['demo_0', 'stg_running', 'stg_stopped'])
+  })
+
+  it('空镜像 → 空数组', () => {
+    expect(registeredStrategyIds({})).toEqual([])
+  })
+})
+
+describe('orderTicketStrategyNotice（策略 ID 即时提示）', () => {
+  it('合法但未匹配已注册策略 → 精确提示文本', () => {
+    expect(orderTicketStrategyNotice(draft({ strategy_id: 'Ghost_1' }), ['demo_0']))
+      .toBe('未匹配到已注册策略，将按原样归属')
+    expect(orderTicketStrategyNotice('  Ghost_1  ', [])).toBe('未匹配到已注册策略，将按原样归属')
+  })
+
+  it('已匹配（含大小写变体）、/manual、空串、非法值 → 空串（非法值由校验行提示）', () => {
+    expect(orderTicketStrategyNotice(draft({ strategy_id: 'Demo_0' }), ['demo_0'])).toBe('')
+    expect(orderTicketStrategyNotice(draft({ strategy_id: '/manual' }), ['demo_0'])).toBe('')
+    expect(orderTicketStrategyNotice(draft({ strategy_id: '' }), ['demo_0'])).toBe('')
+    expect(orderTicketStrategyNotice(draft({ strategy_id: '   ' }), ['demo_0'])).toBe('')
+    expect(orderTicketStrategyNotice(draft({ strategy_id: '/external' }), ['demo_0'])).toBe('')
+    expect(orderTicketStrategyNotice(draft({ strategy_id: 'bad name' }), ['demo_0'])).toBe('')
   })
 })
 
@@ -471,6 +664,15 @@ describe('orderTicketPlaceErrorText（提交失败的可读原因）', () => {
     // 强制改密门禁也是 403：不按 code 单列会被误说成「需要管理员权限」
     expect(orderTicketPlaceErrorText(new ApiError(403, { error: 'password change required', code: 'password_change_required' })))
       .toBe('需要先完成强制修改密码')
+  })
+
+  it('invalid_strategy_id（400 预检拒绝）按 code 单列，不落入通用 400 文案', () => {
+    expect(orderTicketPlaceErrorText(
+      new ApiError(400, { error: 'invalid strategy id', code: 'invalid_strategy_id' }),
+    )).toBe('策略ID 非法，请检查后重新提交')
+    // 不带 code 的 400 仍是请求无法解释
+    expect(orderTicketPlaceErrorText(new ApiError(400, { error: 'bad request' })))
+      .toBe('请求参数不合法（已阻止，请检查表单）')
   })
 
   it('不带 code 的基础设施失败按 HTTP 状态给出可读原因', () => {

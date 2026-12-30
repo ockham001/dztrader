@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -15,6 +16,8 @@
 #include <dztrader/core/core_struct.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/data_type.h>
+#include <dztrader/platform/strategy_identity.h>
+#include <dztrader/platform/strategy_register.h>
 #include <dztrader/platform/td_account_ops.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -36,7 +39,22 @@ struct TdPlaceOrderInput {
     DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;
     double price = 0.0;
     DzVolume volume = 0;
-    std::string strategy_id;  ///< 缺省 /manual、空串 /external（#801）
+    std::string strategy_id;  ///< 缺省 /manual、空串 /external（#801）；非保留值已通过命名规则校验
+};
+
+/// 契约 rest §2.9.12 请求体解析的失败类别（ADR 0100）：区分「请求无法解释」的形状错误
+/// （400 不带 code）与 `strategy_id` 语义非法（400 `invalid_strategy_id`，带 code）。
+enum class TdPlaceOrderParseError : std::uint8_t {
+    None,               ///< 解析成功，{@link TdPlaceOrderParseResult::input} 有效
+    BadRequest,         ///< 字段缺失 / 类型不符 / 取值非法 / 超长 → 400 `bad request`
+    InvalidStrategyId,  ///< `strategy_id` 保留值 / 命名规则失败 → 400 `invalid_strategy_id`
+};
+
+/// 契约 rest §2.9.12 请求体解析结果：形状错误（`BadRequest`）优先于 `strategy_id` 语义错误
+/// （`InvalidStrategyId`）——全部字段校验通过之后才做 `strategy_id` 语义校验。
+struct TdPlaceOrderParseResult {
+    std::optional<TdPlaceOrderInput> input;  ///< 仅 `error == None` 时有值
+    TdPlaceOrderParseError error = TdPlaceOrderParseError::BadRequest;
 };
 
 /// 契约 §2.9.3 的 PascalCase 出账方向 → `DzDirection`。
@@ -77,19 +95,23 @@ std::optional<std::string> read_bounded_string(const nlohmann::json& body,
     return value;
 }
 
-/// 契约 rest §2.9.12 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
+/// 契约 rest §2.9.12 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → 400 `bad request`
+/// （不带 code）；`strategy_id` 语义非法 → 400 `invalid_strategy_id`（ADR 0100）。
 /// `strategy_id` 选填：缺省 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；显式空串 →
-/// 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报，#801/#786）。
-std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& body) {
+/// 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报，#801/#786）；非空值
+/// 只允许精确 `/manual` 作为保留值，其余 `/` 开头一律 `InvalidStrategyId`，非保留值必须通过
+/// `platform::validate_strategy_id`（1–63 字节 / 字符 / 分段 / Windows 设备名 / 系统保留名）。
+/// 大小写匹配与规范化不在这里做（需要进程镜像；见 {@link match_registered_strategy_id}）。
+TdPlaceOrderParseResult parse_place_order_body(const nlohmann::json& body) {
     if (!body.is_object()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     TdPlaceOrderInput input;
     const auto account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
     const auto instrument_id =
         read_bounded_string(body, "instrument_id", sizeof(DzInstrumentId) - 1);
     if (!account_id.has_value() || !instrument_id.has_value()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     input.account_id = *account_id;
     input.instrument_id = *instrument_id;
@@ -98,12 +120,12 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
     const auto effect_it = body.find("position_effect");
     if (direction_it == body.end() || !direction_it->is_string() || effect_it == body.end() ||
         !effect_it->is_string()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     const auto direction = parse_order_direction(direction_it->get<std::string>());
     const auto position_effect = parse_order_position_effect(effect_it->get<std::string>());
     if (!direction.has_value() || !position_effect.has_value()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     input.direction = *direction;
     input.position_effect = *position_effect;
@@ -111,11 +133,11 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
     // price：必须是有限数字（NaN / Inf 无法序列化进帧，也不是合法委托价）
     const auto price_it = body.find("price");
     if (price_it == body.end() || !price_it->is_number()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     input.price = price_it->get<double>();
     if (!std::isfinite(input.price)) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
 
     // volume：正整数（0 手与负数手都是废单），且不超过 `DzVolume` 上限。
@@ -123,37 +145,79 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
     // 不是「JSON 整数类型」；按类型拒会让 `2.0` 这种等价写法得到莫名其妙的 400。
     const auto volume_it = body.find("volume");
     if (volume_it == body.end() || !volume_it->is_number()) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     const double volume_value = volume_it->get<double>();
     if (!std::isfinite(volume_value) || volume_value <= 0.0 ||
         std::floor(volume_value) != volume_value ||
         volume_value > static_cast<double>(std::numeric_limits<DzVolume>::max())) {
-        return std::nullopt;
+        return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     input.volume = static_cast<DzVolume>(volume_value);
 
-    // strategy_id：选填。**缺省** → 保留值 `/manual`（手工单默认归属）；**显式空串** →
-    // 保留值 `/external`（#801/#786：空串只可能来自 #787 之前落库、无归属字段的历史行——
-    // 改价重报原样透传原归属，服务端不得把它回落成手工单）；非 string 或超长 → 400。
+    // strategy_id（契约 rest §2.9.12「`strategy_id` 规则」/ ADR 0100）：
+    // - **缺省** → 保留值 `/manual`（手工单默认归属）；
+    // - **显式空串** → 保留值 `/external`（#801/#786：空串只可能来自 #787 之前落库、无归属
+    //   字段的历史行——改价重报原样透传原归属，服务端不得把它回落成手工单）；
+    // - **非 string** → 形状错误 400（不带 code）；
+    // - **非空手输值**：只允许精确字面 `/manual` 作为保留值（大小写敏感：`/MANUAL` 拒绝）；
+    //   其余任何 `/` 开头值（`/external`、`/sync`、`/foo`、`/manual/x`）与未通过共享命名规则的
+    //   值（非法字符 / 非法分段 / Windows 设备名 / 系统保留名或前缀 / 超长 >63 字节）→
+    //   400 `invalid_strategy_id`（语义错误，不是形状错误）。
     const auto strategy_it = body.find("strategy_id");
     if (strategy_it == body.end()) {
         input.strategy_id = DZ_STRATEGY_ID_MANUAL;
     } else {
         if (!strategy_it->is_string()) {
-            return std::nullopt;
+            return {std::nullopt, TdPlaceOrderParseError::BadRequest};
         }
-        if (strategy_it->get<std::string>().empty()) {
+        std::string value = strategy_it->get<std::string>();
+        if (value.empty()) {
             input.strategy_id = DZ_STRATEGY_ID_EXTERNAL;
+        } else if (value == DZ_STRATEGY_ID_MANUAL) {
+            input.strategy_id = DZ_STRATEGY_ID_MANUAL;
+        } else if (value.front() == '/') {
+            return {std::nullopt, TdPlaceOrderParseError::InvalidStrategyId};
+        } else if (platform::validate_strategy_id(value).has_value()) {
+            return {std::nullopt, TdPlaceOrderParseError::InvalidStrategyId};
         } else {
-            auto value = read_bounded_string(body, "strategy_id", sizeof(DzStrategyId) - 1);
-            if (!value.has_value()) {
-                return std::nullopt;
-            }
-            input.strategy_id = *value;
+            input.strategy_id = std::move(value);
         }
     }
-    return input;
+    return {std::move(input), TdPlaceOrderParseError::None};
+}
+
+/// 契约 rest §2.9.12「大小写匹配与规范化」（ADR 0100 决策 4）：按 ASCII 小写查重键
+/// （`platform::strategy_id_lookup_key`，仅 A–Z 折叠）在进程镜像的已注册策略集合中查找，
+/// 唯一命中时返回注册表规范 ID（镜像键名）；未命中 / 镜像未装配或不可用 / 非对象 /
+/// 多于一个命中均返回 nullopt（调用方保持请求原样）。
+/// 只认策略条目（`category=="strategy"`，`platform::is_strategy_process_config` 唯一判据），
+/// 非策略进程条目不得参与匹配。**调用方必须先做语法校验**：不得因大小写命中接受非法字符。
+std::optional<std::string> match_registered_strategy_id(const ProcessMirror* process_mirror,
+                                                        std::string_view requested) {
+    if (process_mirror == nullptr) {
+        return std::nullopt;
+    }
+    const auto configs = process_mirror->get_all_process_configs();
+    if (!configs.has_value() || !configs->is_object()) {
+        return std::nullopt;
+    }
+    const std::string lookup_key = platform::strategy_id_lookup_key(requested);
+    std::optional<std::string> matched;
+    for (auto it = configs->begin(); it != configs->end(); ++it) {
+        if (!platform::is_strategy_process_config(it.value())) {
+            continue;
+        }
+        if (platform::strategy_id_lookup_key(it.key()) != lookup_key) {
+            continue;
+        }
+        if (matched.has_value()) {
+            // 多于一个命中：保持原样（既有全局大小写不敏感唯一性保证此分支不可达）
+            return std::nullopt;
+        }
+        matched = it.key();
+    }
+    return matched;
 }
 
 /// 契约 rest §2.9.13 路径参数 `order_id`：平台委托编号，必须是正整数（值域 `DzOrderId` =
@@ -968,24 +1032,44 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    // 预检 2：请求体形状与字段校验（契约 rest §2.9.12 字段表）。不合法 → 400 不带 code：
-    // 这是「请求无法解释」，不是业务预检拒绝。
-    const auto input = parse_place_order_body(body);
-    if (!input.has_value()) {
+    // 预检 2：请求体形状与字段校验（契约 rest §2.9.12 字段表）。形状错误 → 400 不带 code：
+    // 这是「请求无法解释」；`strategy_id` 语义非法 → 400 `invalid_strategy_id`（ADR 0100，
+    // 与 `POST /api/strategies` 同码同规则）。两类都在账户在线守卫之前拒绝：不写帧、不消耗
+    // `order_id`。
+    const auto parsed = parse_place_order_body(body);
+    if (parsed.error == TdPlaceOrderParseError::InvalidStrategyId) {
+        SPDLOG_WARN("td place order rejected: invalid strategy id");
+        callback(
+            error_with_code(drogon::k400BadRequest, "invalid strategy id", "invalid_strategy_id"));
+        return;
+    }
+    if (parsed.error != TdPlaceOrderParseError::None || !parsed.input.has_value()) {
         SPDLOG_WARN("td place order rejected: bad request body");
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
+    // 大小写规范化（契约 rest §2.9.12「大小写匹配与规范化」/ ADR 0100 决策 4）：非保留值在
+    // 解析阶段已通过共享命名规则校验，这里按 ASCII 小写匹配已注册策略集合，唯一命中则以
+    // 注册表规范 ID 覆盖（帧与日志都用规范化后的 ID）；未命中 / 镜像不可用保持原样。
+    // 保留值 `/manual`、`/external` 不做匹配。
+    TdPlaceOrderInput input = *parsed.input;
+    if (input.strategy_id != DZ_STRATEGY_ID_MANUAL &&
+        input.strategy_id != DZ_STRATEGY_ID_EXTERNAL) {
+        if (const auto canonical =
+                match_registered_strategy_id(process_mirror_.get(), input.strategy_id);
+            canonical.has_value()) {
+            input.strategy_id = *canonical;
+        }
+    }
     if (!domain_) {
         // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
-        SPDLOG_ERROR("td place order rejected: td domain not wired | account={}",
-                     input->account_id);
+        SPDLOG_ERROR("td place order rejected: td domain not wired | account={}", input.account_id);
         callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
         return;
     }
     // 预检 4（§2.9.12）：账户在线守卫（与资金刷新端点**同一实现** + 同一套错误映射，
     // 契约 rest §2.9.11 与 §2.9.12 明确要求不得出现第二套判定）。
-    if (auto err = check_account_online(input->account_id, "td place order rejected");
+    if (auto err = check_account_online(input.account_id, "td place order rejected");
         err != nullptr) {
         callback(err);
         return;
@@ -994,7 +1078,7 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     // 计数器未装配即视同写通道不可用：**503，不降级到本地分配**（契约 rest §2.9.12）。
     if (!order_id_meta_) {
         SPDLOG_ERROR("td place order rejected: order id meta not available | account={}",
-                     input->account_id);
+                     input.account_id);
         callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
         return;
     }
@@ -1004,20 +1088,20 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     // remark 留空（产品明确不要备注字段）。
     DzOrderReq order_req{};
     order_req.order_id = order_id;
-    copy_string(order_req.strategy_id, input->strategy_id.c_str(), true);
-    copy_string(order_req.account_id, input->account_id.c_str(), true);
-    copy_string(order_req.instrument_id, input->instrument_id.c_str(), true);
+    copy_string(order_req.strategy_id, input.strategy_id.c_str(), true);
+    copy_string(order_req.account_id, input.account_id.c_str(), true);
+    copy_string(order_req.instrument_id, input.instrument_id.c_str(), true);
     order_req.remark[0] = '\0';
-    order_req.price = input->price;
-    order_req.volume = input->volume;
-    order_req.direction = input->direction;
+    order_req.price = input.price;
+    order_req.volume = input.volume;
+    order_req.direction = input.direction;
     order_req.price_type = DZ_PRICE_LIMIT;
-    order_req.position_effect = input->position_effect;
+    order_req.position_effect = input.position_effect;
 
     // 预检 6：写帧失败 → 503（不带 code）。order_id 已消耗，不回收——计数器只增不减
     // 是既有语义（ADR 0041 §6），空洞无害。
     if (!shm_writer_->write_td_order_req(order_req)) {
-        SPDLOG_ERROR("td place order dispatch failed | account={} order_id={}", input->account_id,
+        SPDLOG_ERROR("td place order dispatch failed | account={} order_id={}", input.account_id,
                      order_id);
         callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
         return;
@@ -1025,8 +1109,8 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     SPDLOG_INFO(
         "td place order dispatched | account={} order_id={} instrument={} direction={} "
         "position_effect={} price={} volume={} strategy={}",
-        input->account_id, order_id, input->instrument_id, static_cast<int>(input->direction),
-        static_cast<int>(input->position_effect), input->price, input->volume, input->strategy_id);
+        input.account_id, order_id, input.instrument_id, static_cast<int>(input.direction),
+        static_cast<int>(input.position_effect), input.price, input.volume, input.strategy_id);
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"order_id", order_id}}));
 }
 
