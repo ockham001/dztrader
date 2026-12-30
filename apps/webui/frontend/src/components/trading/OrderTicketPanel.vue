@@ -235,7 +235,7 @@ const submitClass = computed<string>(() => (
     : 'order-ticket__submit order-ticket__submit--sell'
 ))
 
-/** 最近一次提交的 order_id（超时后迟到的回报仍能认领，只用于提示拒单） */
+/** 最近一次提交的 order_id（超时后迟到的回报仍能认领，只用于结束等待态、不派生 toast） */
 const lastOrderId = ref<number | null>(null)
 
 /**
