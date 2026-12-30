@@ -387,7 +387,14 @@ private:
     /// @param req 原始下单请求 (含 order_id / instrument_id / direction 等)
     /// @param reason 拒绝原因 (中文, 写入 remark 字段与通知正文)
     /// @param popup 是否出常驻 toast（产生侧显式声明；本地校验类 false）
-    void reject_order(const DzOrderReq& req, const std::string& reason, bool popup);
+    /// @param order_ref 通知正文的订单引用（可得时填；不写入 remark / 落库）
+    /// @param notification_reason 通知正文的用户可读原因（空 = 复用 reason；remark 保留
+    ///   机读形态时用它换成不含英文状态枚举 / key=value 的自然句，见 notify-ui 文案规范）
+    void reject_order(const DzOrderReq& req,
+                      const std::string& reason,
+                      bool popup,
+                      std::string_view order_ref = {},
+                      std::string_view notification_reason = {});
 
     /// C3: 推风控拒绝帧到 SHM (DZ_FRAME_TD_RISK_REJECT, 设计 §8.2)
     void write_risk_reject(const std::string& account_id,

@@ -980,10 +980,19 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
               1)
         << "the only local row for this order_id must be the local reject report";
 
-    // #1310 / ADR 0098：整笔发送失败补齐 NOTIFY_UI（popup=true，柜台返回码写进正文）。
+    // #1310 / ADR 0098：整笔发送失败补齐 NOTIFY_UI（popup=true，中文自然句写接口返回码与
+    // 失败 leg 的订单引用；ORDER_REPORT.remark 的既有「CTP 下单失败: ret=...」机读形态
+    // 保留在帧/落库侧，不直接进通知正文——notify-ui 文案规范）。
+    const std::string failed_ref = std::to_string(std::stoi(sent_orders().front().field.OrderRef));
     expect_single_warn_notification(
-        /*expected_popup=*/true,
-        {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 520", "CTP 下单失败", "ret=-1"});
+        /*expected_popup=*/true, {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 520",
+                                  "订单引用 " + failed_ref, "委托发送失败", "接口返回 -1"});
+    EXPECT_EQ(notifications_.front().message.find("ret="), std::string::npos)
+        << "notification prose must not expose key=value shapes: "
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("CTP 下单失败"), std::string::npos)
+        << "notification prose must not reuse the ORDER_REPORT remark machine text: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) {
@@ -992,13 +1001,17 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) 
     //
     // #907: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
     // 而不是夹具里经工厂注入了假 CTP 库的会话——夹具会话有 api_ 会把这条路径绕过去。
-    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
-                        timer_queue_);
+    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+                        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
+                        [this](DzNotifyLevel level, const std::string& message, bool popup) {
+                            notifications_.push_back(Notification{level, message, popup});
+                        });
     bare.set_trading_day(kDay);
     bare.on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2));
     bare.enter_ready_for_test();
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/530);
+    notifications_.clear();
     bare.place_order(req);
     flush_persist();
 
@@ -1015,6 +1028,11 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) 
     const auto& rpt = view.payload<DzOrderReport>();
     EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
     EXPECT_EQ(std::string(rpt.remark), "交易接口未初始化");
+
+    // #1310 / ADR 0098：`api_` 未初始化（本地状态校验类）也补齐一条 WARN、不弹窗通知。
+    expect_single_warn_notification(
+        /*expected_popup=*/false,
+        {"下单失败", "acc1", "合约 IF2506", "订单号 530", "交易接口未初始化"});
 }
 
 TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
@@ -3109,6 +3127,12 @@ TEST_F(TdPlaceOrderValidationTest, NotReadyRejectionEmitsWarnNotificationWithout
     expect_single_warn_notification(
         /*expected_popup=*/false,
         {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 631", "交易未就绪"});
+    EXPECT_EQ(notifications_.front().message.find("Idle"), std::string::npos)
+        << "notification prose must not expose the English state enum: "
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("交易未就绪:"), std::string::npos)
+        << "notification prose must not reuse the ORDER_REPORT remark machine text: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectionEmitsWarnNotificationWithoutPopup) {

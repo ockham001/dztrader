@@ -50,6 +50,9 @@ std::string compliance_alert_message(const ComplianceAlert& alert) {
 
 /// 委托状态名（日志用）。`DzOrderStatus` 是 `int8_t` 别名而非 enum，无法用
 /// `magic_enum::enum_name`；名称与 webui 契约枚举风格一致（Submitting / NotTraded / ...）。
+/// 与 webui 侧 td_row_json.cpp 的 status_text 是同一张表（同一事实两处定义，受 #1310
+/// 写作用域限制未动 libs/core）；收敛方向：后续票迁入
+/// libs/core/include/dztrader/order_status.h 后两处共用。
 const char* order_status_name(DzOrderStatus status) noexcept {
     switch (status) {
         case DZ_ORDER_SUBMITTING:
@@ -812,7 +815,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
                     magic_enum::enum_name(state_machine_.state()));
         reject_order(req,
                      std::format("交易未就绪: {}", magic_enum::enum_name(state_machine_.state())),
-                     /*popup=*/false);
+                     /*popup=*/false, {}, "交易未就绪");
         return;
     }
     // 暂停交易（#586 / 合规文档 5.5.1 条 / ADR 0070 决策 7）：只拦报单，**不拦撤单**。
@@ -1039,7 +1042,10 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
             if (!any_leg_sent) {
                 // 一条都没发出去：父单级登记一并回滚，整笔拒单（与 #580 起的行为一致）。
                 rollback_parent_mappings(req.order_id);
-                reject_order(req, std::format("CTP 下单失败: ret={}", ret), /*popup=*/true);
+                // remark 保留既有「CTP 下单失败: ret=<ret>」机读形态；通知正文按 notify-ui
+                // 文案规范用中文自然句，并带可得的失败 leg 订单引用（#1310）。
+                reject_order(req, std::format("CTP 下单失败: ret={}", ret), /*popup=*/true,
+                             order_ref_str, std::format("委托发送失败：接口返回 {}", ret));
                 return;
             }
             // **部分 leg 已发出**（多 leg 拆单的失败面）：绝不能整笔拒单。
@@ -1476,7 +1482,11 @@ void OrderManager::report_unknown_enums(const UnknownEnumSink& unknown) {
                              unknown_enum_last_report_s_, notify_, unknown_enum_report_interval_s_);
 }
 
-void OrderManager::reject_order(const DzOrderReq& req, const std::string& reason, bool popup) {
+void OrderManager::reject_order(const DzOrderReq& req,
+                                const std::string& reason,
+                                bool popup,
+                                std::string_view order_ref,
+                                std::string_view notification_reason) {
     // C3: 推 REJECTED 回报让策略进程感知, 避免静默丢单 (设计 §11.1)
     // 异常不传播, 仅记日志 (符合 "宁肯乱码也不能崩溃")
     try {
@@ -1532,10 +1542,13 @@ void OrderManager::reject_order(const DzOrderReq& req, const std::string& reason
                      req.order_id, e.what());
     }
     // #1310 / ADR 0098 决策 3/4：每条本地拒单恰好一条 NOTIFY_UI。放在 try/catch **之后**，
-    // 保证落帧/落库异常也不丢通知；正文由纯函数拼装（账户展示名/ID、合约、订单号与原因）。
+    // 保证落帧/落库异常也不丢通知；正文由纯函数拼装（账户展示名/ID、合约、订单号、可得
+    // 订单引用与用户可读原因；remark 的机读形态不直接进通知正文，见 notify-ui 文案规范）。
+    const std::string_view notify_reason =
+        notification_reason.empty() ? std::string_view(reason) : notification_reason;
     notify_order_failed(
         order_failed_message(account_display_name(account_id_, account_name_), account_id_,
-                             req.instrument_id, req.order_id, {}, reason),
+                             req.instrument_id, req.order_id, order_ref, notify_reason),
         popup);
 }
 

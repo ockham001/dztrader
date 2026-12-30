@@ -899,12 +899,16 @@ TEST_F(TdApiAssemblyTest, RtnOrderStatusMsgLogsWarnWithoutNotify) {
     ASSERT_TRUE(wait_until([this, report_before] {
         return order_report_frames().size() == report_before + 1;
     })) << "OnRtnOrder must still produce the ORDER_REPORT frame";
-    ASSERT_TRUE(wait_until([this, &log_sink] {
-        return log_sink.text().find("td rtn order status msg | account=acc1 order_id=") !=
-               std::string::npos;
+    const auto reports = order_report_frames();
+    ASSERT_FALSE(reports.empty());
+    const int64_t new_order_id = reports.back().order_id;
+    ASSERT_TRUE(wait_until([this, &log_sink, new_order_id] {
+        return log_sink.text().find("td rtn order status msg | account=acc1 order_id=" +
+                                    std::to_string(new_order_id)) != std::string::npos;
     })) << log_sink.text();
     const std::string logs = log_sink.text();
-    EXPECT_NE(logs.find(" order_ref=000000000077 status=NotTraded "
+    EXPECT_NE(logs.find(" order_id=" + std::to_string(new_order_id) +
+                        " order_ref=000000000077 status=NotTraded "
                         "detail=\"exchange status detail\""),
               std::string::npos)
         << logs;
