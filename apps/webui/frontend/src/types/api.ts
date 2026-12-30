@@ -350,8 +350,12 @@ export interface TdBankBalanceResponse {
  * - 字符串字段超长服务端一律 400（不静默截断），前端提交前按字节校验；
  * - `strategy_id` 表达**归属**而非来源：缺省由服务端回落保留值 `/manual`；显式空串
  *   （#787 之前落库、无归属字段的历史行在改价重报时原样透传）由服务端归一为 `/external`
- *   （#801/#786：不回落成手工单）。任意文本（含不存在的策略 ID）都合法，副作用见契约
- *   §2.9.12「约束」。
+ *   （#801/#786：不回落成手工单）。手输只允许 `/manual` 作为保留值，其他 `/` 开头值拒绝
+ *   （`/external`、`/sync` 等）；非保留值须通过策略 ID 命名规则（1–63 字节，仅 ASCII
+ *   字母 / 数字 / `_` / `-` / `.`，`.` 分段且段首尾字母数字，首段不得是 Windows 设备名，
+ *   不得等于或命中系统保留进程名 / 前缀 `dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`；
+ *   ADR 0100）；合法但未注册的 ID 可原样归属，按 ASCII 小写唯一命中已注册策略时规范化为
+ *   注册表规范 ID；副作用见契约 §2.9.12「约束」。
  */
 export interface TdPlaceOrderBody {
   account_id: string

@@ -19,6 +19,10 @@
  *
  * 这些是自由函数而非 fixture 基类：用例的 fixture 各自还持有别的成员（SHM 通道、
  * Repository…），要求它们继承共同基类会把不相关的依赖耦合进来。调用方把仓储指针传进来。
+ *
+ * 已注册策略播种（{@link register_td_strategy} / {@link register_td_non_strategy_process}）
+ * 同样只有这一份：手工下单 §2.9.12 的 `strategy_id` 大小写规范化按进程镜像的
+ * `category=="strategy"` 条目匹配（ADR 0100），用例要用合法契约形状的策略条目构造。
  */
 
 #include <dztrader/core/core_data_type.h>
@@ -65,6 +69,49 @@ inline void prime_td_gateway_stopped(webui::ProcessMirror& process_mirror,
     status.name = gateway;
     status.state = dztrader::platform::ChildState::Stopped;
     process_mirror.update_status(gateway, status);
+}
+
+/// 契约 process 要求的策略进程配置条目（`category=="strategy"` + 策略必填字段：
+/// `exe` / `kind` / `work_dir` / `md_source` / `enabled`，加上 args / env / restart）。
+/// `kind` 与 `exe` 扩展名一致（无 `.py` → native）。
+inline nlohmann::json td_strategy_process_config_entry(const std::string& id) {
+    auto entry = td_gateway_process_config_entry();
+    entry["category"] = "strategy";
+    entry["exe"] = "/opt/strategies/" + id;
+    entry["kind"] = "native";
+    entry["work_dir"] = "/opt/strategies";
+    entry["md_source"] = "dzmd_ctp";
+    entry["enabled"] = false;
+    return entry;
+}
+
+/// 合并写入单个进程配置条目。`ProcessMirror::update_process_configs` 是**全量覆盖**：
+/// 必须先把现有条目读出来合并再写回，不能把 `prime_td_gateway_running` 写入的网关配置
+/// 覆盖掉（既有的 `prime_td_gateway_running` 仍是全量覆盖，故调用顺序应先 prime_gateway
+/// 再注册策略）。
+inline void merge_td_process_config(webui::ProcessMirror& process_mirror,
+                                    const std::string& name,
+                                    const nlohmann::json& entry) {
+    nlohmann::json configs = nlohmann::json::object();
+    if (const auto existing = process_mirror.get_all_process_configs();
+        existing.has_value() && existing->is_object()) {
+        configs = *existing;
+    }
+    configs[name] = entry;
+    process_mirror.update_process_configs(configs);
+}
+
+/// 播种已注册策略（契约 process 的合法策略条目）：供手工下单 §2.9.12 `strategy_id`
+/// 大小写规范化用例（ADR 0100）使用。**先 `prime_td_gateway_running` 再调用本函数**。
+inline void register_td_strategy(webui::ProcessMirror& process_mirror, const std::string& id) {
+    merge_td_process_config(process_mirror, id, td_strategy_process_config_entry(id));
+}
+
+/// 播种非策略进程条目（无 `category`，不是 `category=="strategy"`）：不得参与手工单
+/// `strategy_id` 的大小写匹配（唯一判据 `platform::is_strategy_process_config`）。
+inline void register_td_non_strategy_process(webui::ProcessMirror& process_mirror,
+                                             const std::string& name) {
+    merge_td_process_config(process_mirror, name, td_gateway_process_config_entry());
 }
 
 /// 账户写进注册表并标记「收到过配置帧」（等价收到配置帧，契约 td-config §5）——

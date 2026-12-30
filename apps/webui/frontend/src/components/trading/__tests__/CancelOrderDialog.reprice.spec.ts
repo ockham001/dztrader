@@ -179,7 +179,7 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     wrapper.unmount()
   })
 
-  it('外部单改价：新单归属原样透传 /external（#788 AC）', async () => {
+  it('外部单改价：重报以显式空串携带原归属（服务端归一为 /external；#788 AC / #1309）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
     const external = makeTdOrderRow({
@@ -196,7 +196,7 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     await flushPromises()
 
     expect(tdApi.placeOrder).toHaveBeenCalledWith(expect.objectContaining({
-      strategy_id: '/external',
+      strategy_id: '',
       volume: 3,
       price: 3600.5,
     }))

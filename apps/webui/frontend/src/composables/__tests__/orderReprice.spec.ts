@@ -129,20 +129,25 @@ describe('新单请求体（票面：其余字段沿用原委托，只有价格�
     })
   })
 
-  it.each(['/external', '/manual', 'stg_demo', ''] as const)(
-    '归属原样透传（#788 AC）：strategy_id=%j 不被归一化',
-    (strategy_id) => {
+  it.each([
+    ['/external', ''],
+    ['/manual', '/manual'],
+    ['stg_demo', 'stg_demo'],
+    ['', ''],
+  ] as const)(
+    '重报请求体沿用原委托归属（#788 AC；#1309）：strategy_id=%j → 线上 %j',
+    (strategy_id, expected) => {
       const body = toRepriceOrderBody(makeTdOrderRow({ strategy_id }), 3600.5)
-      expect(body.strategy_id).toBe(strategy_id)
+      expect(body.strategy_id).toBe(expected)
     },
   )
 
-  it('外部单改价的新单仍是 /external，本地单仍是 /manual（归属不因改价而变）', () => {
+  it('外部单改价以显式空串携带（服务端归一为 /external），本地单仍发 /manual（归属不因改价而变）', () => {
     const external = toRepriceOrderBody(
       makeTdOrderRow({ strategy_id: '/external', volume: 5, volume_traded: 2 }),
       3600.5,
     )
-    expect(external.strategy_id).toBe('/external')
+    expect(external.strategy_id).toBe('')
     expect(external.volume).toBe(3)
 
     const manual = toRepriceOrderBody(

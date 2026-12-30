@@ -58,12 +58,14 @@ import {
   orderTicketPlaceErrorText,
   orderTicketRejectedText,
   orderTicketStrategyCandidates,
+  orderTicketStrategyNotice,
   orderTicketValidationError,
   toPlaceOrderBody,
   type OrderTicketDraft,
   type TicketDirection,
   type TicketPositionEffect,
 } from '@/composables/orderTicket'
+import { registeredStrategyIds } from '@/composables/strategyIdRule'
 import {
   useOrderTicket,
   subscribeOrderTicketReport,
@@ -149,6 +151,20 @@ const exchange = computed<string | null>(() => (
 /** 策略候选 = 运行中策略条目（process_config `category == "strategy"`）的 name（策略 ID） */
 const strategyCandidates = computed<string[]>(() => (
   orderTicketStrategyCandidates(processStore.statuses, processStore.configs)
+))
+
+/** 全部已注册策略 ID（含未运行；只用于大小写规范化，不进入运行中候选） */
+const allRegisteredStrategyIds = computed<string[]>(() => (
+  registeredStrategyIds(processStore.configs)
+))
+
+/**
+ * 策略 ID 即时提示（契约 rest §4 / webui-ws §5 第 27 条）：合法但未匹配已注册策略时
+ * 显示「未匹配到已注册策略，将按原样归属」；`/manual`、空值、已命中（含大小写变体）
+ * 与非法值不显示（非法值由既有校验行提示）。不等 `touched`，输入即反馈。
+ */
+const strategyNotice = computed<string>(() => (
+  orderTicketStrategyNotice(draft.value, allRegisteredStrategyIds.value)
 ))
 
 /**
@@ -280,7 +296,7 @@ async function submit(): Promise<void> {
   earlyReports.clear()
   submitting.value = true
   try {
-    const response = await tdApi.placeOrder(toPlaceOrderBody(draft.value))
+    const response = await tdApi.placeOrder(toPlaceOrderBody(draft.value, allRegisteredStrategyIds.value))
     // 表单内容保留（票面：便于连续下几笔相似的单）；等待态挂在这笔的 order_id 上
     lastOrderId.value = response.order_id
     pendingOrderId.value = response.order_id
@@ -540,6 +556,14 @@ function onFormKeydown(event: KeyboardEvent): void {
       data-test="order-ticket-validation"
     >{{ validationError }}</p>
 
+    <!-- 策略 ID 未匹配提示（契约 rest §4）：合法但未注册属允许原样归属，不阻止提交，只可见提示 -->
+    <p
+      v-if="strategyNotice"
+      class="order-ticket__strategy-notice"
+      role="status"
+      data-test="order-ticket-strategy-notice"
+    >{{ strategyNotice }}</p>
+
     <!-- 提交结果行（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息，
          走常驻行内文本而不是瞬态 toast。回报结果（拒单 / 超时）仍走 toast。 -->
     <p
@@ -738,6 +762,14 @@ function onFormKeydown(event: KeyboardEvent): void {
 .order-ticket__validation {
   margin: 0;
   color: var(--status-warning-default);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+/* ===== 策略 ID 未匹配提示（合法但未注册，允许按原样归属；不阻止提交）===== */
+.order-ticket__strategy-notice {
+  margin: 0;
+  color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }

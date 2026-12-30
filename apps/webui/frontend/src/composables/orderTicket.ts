@@ -3,7 +3,7 @@
  *
  * 全部是无状态纯函数：平仓预填、字段校验、账户可用性、提交按钮的动作摘要、提交失败文案、
  * 合约/策略候选与交易所推断。组件只负责渲染与把用户输入拼成 `OrderTicketDraft`，所有判定都在
- * 这里——这样预填规则（净持仓正/负/0/锁仓）、非法输入（空价格、小数手数、超长策略标识）这类
+ * 这里——这样预填规则（净持仓正/负/0/锁仓）、非法输入（空价格、小数手数、非法策略 ID）这类
  * 只在特定数据下复现的分支都能在 jsdom 里逐条断言。
  *
  * ## 与用户 8080 验收反馈的关系（2026-12-01）
@@ -22,7 +22,7 @@
  *
  * ## 与后端校验的分工（契约 rest §2.9.12「约束」）
  *
- * 前端只挡**字段自身可判定**的错误（空、格式、字节上限、正整数），不复制柜台的业务校验：
+ * 前端只挡**字段自身可判定**的错误（空、格式、字节上限、策略 ID 命名规则、正整数），不复制柜台的业务校验：
  * 不做 tick / 最小变动价位 / 涨跌停校验，不做今昨可平量校验，未知合约也照样提交——
  * 这些全部由柜台裁决（被拒经 `td_order_report` 的 `Rejected` 回报呈现）。
  */
@@ -40,13 +40,20 @@ import { tdPositionEffectText } from './tdOrderView'
 import { tdSessionState, type TdSessionState } from './tdAccountSession'
 import { ApiTimeoutError } from '@/api/client'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
+import {
+  MANUAL_STRATEGY_ID,
+  resolveManualOrderStrategyId,
+  strategyIdUnmatchedNotice,
+  validateStrategyIdReason,
+} from './strategyIdRule'
 
 /**
  * 手工单默认策略标识（契约 td-order「来源标识」；`DZ_STRATEGY_ID_MANUAL` 的前端对照）。
  * 服务端只对「缺省」（请求体不含该键）回落同一保留值；显式空串按历史空归属行归一为
- * `/external`（#801/#786）。前端显式填它只是为了让用户在提交前看得见归属。
+ * `/external`（#801/#786）。下单板在提交前就把空值归一为 `/manual`（#1309）。
+ * 策略 ID 规则的唯一前端真相源在 `strategyIdRule`，这里重导出以保持既有导入路径。
  */
-export const MANUAL_STRATEGY_ID = '/manual'
+export { MANUAL_STRATEGY_ID, STRATEGY_ID_MAX_BYTES } from './strategyIdRule'
 
 /** 出账方向：只有 Long / Short 能报单（契约 rest §2.9.12 请求体；`Net`/`Unknown` 不是出账方向） */
 export type TicketDirection = Extract<TdDirection, 'Long' | 'Short'>
@@ -135,8 +142,6 @@ export function closePrefillFromPosition(input: PositionPrefillInput): OrderTick
 
 /** 合约代码上限 = `sizeof(DzInstrumentId) - 1` */
 export const INSTRUMENT_ID_MAX_BYTES = 87
-/** 策略标识上限 = `sizeof(DzStrategyId) - 1` */
-export const STRATEGY_ID_MAX_BYTES = 63
 /**
  * 手数上限 = `DzVolume`（int32 正上限）。
  * 与后端 `parse_place_order_body` 的 `numeric_limits<DzVolume>::max()` 同源；
@@ -199,9 +204,8 @@ export function orderTicketValidationError(
   }
 
   const strategy = draft.strategy_id.trim()
-  if (utf8Bytes(strategy) > STRATEGY_ID_MAX_BYTES) {
-    return `策略标识不能超过 ${STRATEGY_ID_MAX_BYTES} 字节（当前 ${utf8Bytes(strategy)}）`
-  }
+  const strategyReason = validateStrategyIdReason(strategy)
+  if (strategyReason !== '') return strategyReason
   return ''
 }
 
@@ -234,8 +238,15 @@ export function orderTicketActionSummary(draft: OrderTicketDraft): string {
  *
  * **只在 {@link orderTicketValidationError} 返回空串后调用**：解析失败时抛异常而不是静默
  * 塞 0（把非法价格当 0 报给柜台等于凭空造一笔废单）。
+ *
+ * 策略 ID 规范化（契约 rest §2.9.12「大小写匹配与规范化」；ADR 0100）：空串 / 纯空白归一为
+ * `/manual`；非保留合法值按 ASCII 小写唯一命中 `registered_strategy_ids` 时提交注册表规范 ID，
+ * 未命中或非法值 `trim()` 后原样。省略第二个参数时未命中一律原样（向后兼容既有调用）。
  */
-export function toPlaceOrderBody(draft: OrderTicketDraft): TdPlaceOrderBody {
+export function toPlaceOrderBody(
+  draft: OrderTicketDraft,
+  registered_strategy_ids: readonly string[] = [],
+): TdPlaceOrderBody {
   const price = parseTicketPrice(draft.price)
   const volume = parseTicketVolume(draft.volume)
   if (price === null) throw new Error('invalid order ticket price')
@@ -248,8 +259,21 @@ export function toPlaceOrderBody(draft: OrderTicketDraft): TdPlaceOrderBody {
     position_effect: draft.position_effect,
     price,
     volume,
-    strategy_id: strategy === '' ? MANUAL_STRATEGY_ID : strategy,
+    strategy_id: resolveManualOrderStrategyId(strategy, registered_strategy_ids),
   }
+}
+
+/**
+ * 下单板策略 ID 即时提示（契约 rest §4 / 契约 webui-ws §5 第 27 条）：
+ * 合法但未匹配已注册策略时返回精确文本 `未匹配到已注册策略，将按原样归属`；
+ * `/manual`、空值、已匹配（含大小写变体命中）与非法值返回空串（非法值由校验行提示）。
+ */
+export function orderTicketStrategyNotice(
+  draft_or_raw: Pick<OrderTicketDraft, 'strategy_id'> | string,
+  registered_strategy_ids: readonly string[] = [],
+): string {
+  const raw = typeof draft_or_raw === 'string' ? draft_or_raw : draft_or_raw.strategy_id
+  return strategyIdUnmatchedNotice(raw.trim(), registered_strategy_ids)
 }
 
 // ===== 账户下拉（就绪账户可选；未就绪账户一并列出并标原因，禁用不可选）=====
@@ -397,7 +421,7 @@ export function orderTicketRejectedText(row: TdOrderRow): string {
  *
  * 分支只认契约 rest §1 登记的 `code`（禁止解析 `error` 文本）与 HTTP 状态码：
  * - `admin_required`（403）/ `account_not_found`（404）/ `gateway_not_running`（409）/
- *   `account_offline`（409）是预检拒绝；
+ *   `account_offline`（409）/ `invalid_strategy_id`（400）是预检拒绝；
  * - `password_change_required`（403）是强制改密门禁（契约 rest §1），与权限无关——不单列
  *   就会落进「需要管理员权限」这条错误结论；
  * - 400 是请求无法解释（本应在表单里被拦住，走到这里说明前后端校验漂移）；
@@ -414,6 +438,9 @@ export function orderTicketPlaceErrorText(error: unknown): string {
   if (code === 'account_not_found') return '交易账户不存在（可能已被删除）'
   if (code === 'gateway_not_running') return '交易网关未运行'
   if (code === 'account_offline') return '交易账户未就绪（未登录或离线）'
+  // 策略 ID 非法（400 `invalid_strategy_id`，契约 rest §2.9.12 / §4、webui-ws §5 第 27 条）：
+  // 预检拒绝，按 code 单列，必须先于通用 `status === 400` 分支。
+  if (code === 'invalid_strategy_id') return '策略ID 非法，请检查后重新提交'
   // **超时单独一档**（#572）：与撤单同一理由——请求已发出，服务端可能已经受理这笔单。
   // 说成「提交失败」会让操作者再下一笔，变成两笔真实委托。
   if (error instanceof ApiTimeoutError) {

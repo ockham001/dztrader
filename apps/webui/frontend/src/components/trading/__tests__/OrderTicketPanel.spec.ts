@@ -364,7 +364,7 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
     expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toContain('交易所')
   })
 
-  it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {
+  it('策略 ID 可手输合法 ID，候选只来自运行中策略进程', async () => {
     const process = useProcessStore()
     process.applyProcessConfig({
       dztd_ctp: nonStrategyConfig(),
@@ -383,9 +383,11 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
     expect(candidates).toEqual(['stg_demo'])
 
     await input.setValue('stg_demo')
+    // 已注册精确命中：不显示未匹配提示
+    expect(wrapper.find('[data-test="order-ticket-strategy-notice"]').exists()).toBe(false)
     await fillValidOrder(wrapper)
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    // 自定义策略标识原样提交（不校验策略是否存在）
+    // 合法策略 ID 原样提交（已注册精确命中；候选只列运行中策略，手输不限于候选）
     expect(vi.mocked(tdApi.placeOrder).mock.calls[0][0].strategy_id).toBe('stg_demo')
   })
 
@@ -406,6 +408,98 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
     const quotesHintId = quotes.attributes('aria-describedby')!
     expect(quotesHintId).toBeTruthy()
     expect(wrapper.get(`#${quotesHintId}`).text()).toContain('本系统未接入行情数据')
+  })
+})
+
+describe('策略 ID 规则 / 规范化 / 即时提示（#1309，ADR 0100）', () => {
+  it('默认 /manual 不显示未匹配提示', async () => {
+    const wrapper = await mountPanel()
+    expect((wrapper.get('[data-test="order-ticket-strategy"]').element as HTMLInputElement).value)
+      .toBe('/manual')
+    expect(wrapper.find('[data-test="order-ticket-strategy-notice"]').exists()).toBe(false)
+  })
+
+  it('未注册的合法策略 ID：显示精确提示、仍可提交、body 原样', async () => {
+    const wrapper = await mountPanel()
+    const input = wrapper.get('[data-test="order-ticket-strategy"]')
+    await input.setValue('Ghost_1')
+
+    const notice = wrapper.get('[data-test="order-ticket-strategy-notice"]')
+    expect(notice.text()).toBe('未匹配到已注册策略，将按原样归属')
+    expect(notice.attributes('role')).toBe('status')
+
+    await fillValidOrder(wrapper)
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(tdApi.placeOrder).mock.calls[0][0].strategy_id).toBe('Ghost_1')
+  })
+
+  it('已注册策略（含非 Running）的大小写变体：不显示提示，提交注册表规范 ID', async () => {
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      dztd_ctp: nonStrategyConfig(),
+      demo_0: strategyConfig(),
+    })
+    process.statuses = {
+      ...process.statuses,
+      demo_0: { name: 'demo_0', state: 'Stopped', pid: 0 },
+    }
+    const wrapper = await mountPanel()
+    const input = wrapper.get('[data-test="order-ticket-strategy"]')
+    // 已注册但不运行：不进入运行中候选，仍参与大小写规范化
+    const candidates = wrapper.find(`#${input.attributes('list')}`).findAll('option')
+      .map(option => option.attributes('value'))
+    expect(candidates).toEqual([])
+
+    await input.setValue('Demo_0')
+    expect(wrapper.find('[data-test="order-ticket-strategy-notice"]').exists()).toBe(false)
+
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(tdApi.placeOrder).mock.calls[0][0].strategy_id).toBe('demo_0')
+  })
+
+  it('非法保留值 /external：显示校验错误、提交按钮禁用、不发请求、不显示未匹配提示', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('[data-test="order-ticket-strategy"]').setValue('/external')
+    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
+    const validation = wrapper.get('[data-test="order-ticket-validation"]').text()
+    expect(validation).toContain('策略ID')
+    expect(validation).toContain('/manual')
+    expect(wrapper.find('[data-test="order-ticket-strategy-notice"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(tdApi.placeOrder).not.toHaveBeenCalled()
+  })
+
+  it('清空策略输入：提交 body 为 /manual，且不显示提示', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.get('[data-test="order-ticket-strategy"]').setValue('')
+    await fillValidOrder(wrapper)
+    expect(wrapper.find('[data-test="order-ticket-strategy-notice"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="order-ticket-validation"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(tdApi.placeOrder).mock.calls[0][0].strategy_id).toBe('/manual')
+  })
+
+  it('提交失败 invalid_strategy_id → toast 给出策略 ID 非法文案', async () => {
+    vi.mocked(tdApi.placeOrder).mockRejectedValue(
+      new ApiError(400, { error: 'invalid strategy id', code: 'invalid_strategy_id' }),
+    )
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(toastMessages()).toContain('策略ID 非法，请检查后重新提交')
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
   })
 })
 

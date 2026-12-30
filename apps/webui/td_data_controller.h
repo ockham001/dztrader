@@ -96,9 +96,12 @@ public:
     ///        实时列表的账户范围来源**——#792 起读它的（已被 `main` 按已注册网关 prune 的）
     ///        投影，与交易账户页同源）。nullptr = 未装配 → 该范围回退到在线（Ready）集合
     ///        （与注册表不可用时同一降级口径）
-    /// @param process_mirror 进程镜像（写端点预检：网关是否已注册且 Running；**不参与**
-    ///        持仓/资金的范围判定——网关移除时由 `main` prune 注册表投影，见
-    ///        {@link dashboard_account_scope}）。nullptr = 未装配 → 写端点预检降级
+    /// @param process_mirror 进程镜像（写端点预检：网关是否已注册且 Running；手工下单
+    ///        `strategy_id` 大小写规范化：按 ASCII 小写匹配 `category=="strategy"` 的已注册
+    ///        策略条目并取注册表规范 ID，未命中 / 未装配 / 不可用保持原样，见
+    ///        {@link place_order}；**不参与**持仓/资金的范围判定——网关移除时由 `main`
+    ///        prune 注册表投影，见 {@link dashboard_account_scope}）。nullptr = 未装配 →
+    ///        写端点预检降级
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`、批量撤单写
     ///        `TD_BATCH_CANCEL_REQ`、改密端点写 `TD_PASSWORD_UPDATE_REQ`、转账端点写
@@ -280,10 +283,25 @@ public:
 
     /// POST `/api/td/orders`（契约 rest §2.9.12）：手工下单（**仅 admin**），只发限价单。
     /// body `{account_id, instrument_id, direction, position_effect, price, volume,
-    /// strategy_id?}`；`strategy_id` 缺省 = `/manual`、显式空串 = `/external`（#801）。
-    /// 预检：admin(403 `admin_required`) → body/字段(400) → 账户在线守卫（404/409/503，与
-    /// 刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true,"order_id":…}` 只表示已写入
-    /// 事件通道，柜台接受/拒绝经 WS `td_order_report` 异步到达。
+    /// strategy_id?}`。`strategy_id` 规则见契约 rest §2.9.12「`strategy_id` 规则」与
+    /// ADR 0100：缺省 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；显式空串 → 保留值
+    /// `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报原样透传，#801）；
+    /// 非空输入只允许精确 `/manual` 作为保留值（大小写敏感，拒绝 `/external`、`/sync`
+    /// 及其他任何 `/` 开头值），其余必须通过共享策略 ID 命名规则
+    /// （`platform::validate_strategy_id`：1–63 字节 / 字符 / 分段 / Windows 设备名 /
+    /// 系统保留名或前缀）。语义非法 → 400 `{"error":"invalid strategy id",
+    /// "code":"invalid_strategy_id"}`；非 string 属请求体形状错误（400 `bad request`
+    /// 不带 code）；形状错误优先于 `strategy_id` 语义错误。非保留合法值按 ASCII 小写
+    /// 匹配进程镜像的已注册策略（`category=="strategy"`，`platform::is_strategy_process_config`
+    /// 唯一判据），唯一命中时以注册表规范 ID 写入帧与日志，未命中保持原样；规范化前已
+    /// 完成语法校验，不会因大小写命中接受非法字符；保留值不做匹配。
+    /// 预检：admin(403 `admin_required`) → body/字段与 `strategy_id` 语义（400 /
+    /// 400+`invalid_strategy_id`）→ 装配(503 `td domain unavailable`) → 账户在线守卫
+    /// （404/409/503，与刷新端点同一实现）→ 委托编号分配（`order_id_meta_` 未装配 →
+    /// 503 `shm writer not available`，不分配）→ 写帧(503 `shm write failed`)。预检 1–5
+    /// 失败不写帧且不消耗 `order_id`；写帧失败时 `order_id` 已消耗、不回收（计数器只增不减，
+    /// 空洞无害）。成功 200 `{"ok":true,"order_id":…}` 只表示已写入事件通道，柜台接受 / 拒绝
+    /// 经 WS `td_order_report` 异步到达。
     void place_order(const drogon::HttpRequestPtr& req,
                      std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
