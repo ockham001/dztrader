@@ -62,7 +62,7 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 - **显式开平标志完全不经过 AUTO 规则**：`Open` / `Close` / `CloseToday` / `CloseYesterday` 直通为单 leg（ADR 0069 决策 12）；显式 `CloseToday` 发到不支持今昨的合约上仍原样发送（柜台权威语义，由柜台静默转普通平仓），本平台不拦截、不改写。
 - **规划层不按可用量拒单**：仓位不足由柜台裁决或由表尾开仓接住，规划不额外拦。**AUTO 没有启用开关**（ADR 0069 决策 5）——不想用 AUTO 的调用方在策略层显式指定开平即可。
 
-**fail-closed 本地拒单**（ADR 0069 决策 11）：下列情形 AUTO **本地拒单**（推 `ORDER_REPORT(status=Rejected)`，`remark` 原因按类别可区分），不退化为任何猜测行为——猜错的方向是把平仓变成开仓，凭空放大敞口：
+**fail-closed 本地拒单**（ADR 0069 决策 11）：下列情形 AUTO **本地拒单**（推 `ORDER_REPORT(status=Rejected)`，`remark` 原因按类别可区分；并按 ADR 0098 / 契约 notify-ui 至少产生一条 `NOTIFY_UI`，本地输入 / 状态校验类默认 `popup=false`），不退化为任何猜测行为——猜错的方向是把平仓变成开仓，凭空放大敞口：
 
 - 组合 / 套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计，拆单会得出「全部开仓」的错误结论；
 - 期权合约；
@@ -102,8 +102,7 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
   体现（见下方「撤单结果」）。
 - **选择规则**：只看定位字段——`OrderSysID` 非空即走方式 A；否则三元组齐（`FrontID` / `SessionID` /
   `OrderRef` 都有）走方式 B；两者都不可用 → 网关**本地失败**：不发柜台请求、记 ERROR（含各定位
-  字段现场），**不产生 `ORDER_REPORT`**，也不进消息中心（消息中心只承接柜台侧拒绝，见《帧契约：
-  通知 UI》）。
+  字段现场），**不产生 `ORDER_REPORT`**，也不产生 `NOTIFY_UI`（撤单本地失败不进消息中心；消息中心同时承接下单本地拒单等其他通知，见《帧契约：通知 UI》与 ADR 0098）。
 - **按回报原样拷贝**：`OrderSysID` / `OrderRef` 必须与柜台回报的字符串**逐字节一致**（含前导空格），
   不可增减、不可重新格式化；否则柜台定位不到该笔委托。
 - **必填字段义务**（两条定位方式共同的「公共必填」）：`BrokerID` / `InvestorID` / `UserID` /
@@ -178,9 +177,9 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 ## 时序与触发
 
 - **响应**：无同步响应帧。下单/撤单结果由 `DZ_FRAME_ORDER_REPORT`（含 `REJECTED` 状态）异步推送，该帧契约见《帧契约：TD 数据同步》。`ORDER_REPORT`/`TRADE_REPORT` 的 `strategy_id`：本地单由 td 网关按下单 `DzOrderReq.strategy_id` 回填（td 侧 OrderRefMap 按 `DzOrderId` 关联）；**外部单在帧构造时即写保留值 `/external`**，与落库取同一个值——推帧与重新拉取的 REST 基线不存在空串/有值之差，消费端不需要刷新页面（#787）。
-- **来源标识（保留策略标识）**：非任何策略所下的订单用 `DzStrategyId` 保留值表达——外部单 `/external`、平台手工单 `/manual`、一键同步单 `/sync`（**不再用空串**）；`orders.strategy_id` 原样落库（ADR 0041）。保留值以 `/` 开头，与策略 ID 天然不冲突（策略 ID 不含路径分隔符、不以 `/` 开头）。dzweb 手工单缺省用 `/manual`，但**允许客户端改写为任意文本**（包括运行中策略的策略 ID）——该字段表达**归属**而非来源，副作用见上节「dzweb 作为发送方」。
+- **来源标识（保留策略标识）**：非任何策略所下的订单用 `DzStrategyId` 保留值表达——外部单 `/external`、平台手工单 `/manual`、一键同步单 `/sync`（**不再用空串**）；`orders.strategy_id` 原样落库（ADR 0041）。保留值以 `/` 开头，与策略 ID 天然不冲突（策略 ID 不含路径分隔符、不以 `/` 开头）。dzweb 手工单缺省用 `/manual`，客户端可提交保留值 `/manual` 或符合策略 ID 命名规则的值（包括运行中策略的策略 ID、未命中的合法 ID 原样归属；拒绝 `/external`、`/sync` 及其他 `/` 开头值；按 ASCII 小写匹配已注册策略时规范化为注册表规范 ID；完整规则见契约 rest §2.9.12 / ADR 0100）——该字段表达**归属**而非来源，副作用见上节「dzweb 作为发送方」。
 - **策略过滤**：策略 SDK 按 `strategy_id` == 本策略策略 ID 的定向过滤（契约 strategy）；保留策略标识不等于任何策略 ID，**不参与策略过滤**——一律拦截、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度中。
-- **拒绝行为**：`account_id` 不在本进程配置 → 静默丢弃（DEBUG 日志，不回报）；账户已配置但**当前无运行会话** → 推 `ORDER_REPORT`（`status=REJECTED`），**分配账户级 `seq` 并落库**（#13）——`seq=0` 的帧会被消费端水位当作"快照已含"静默吞掉，既送不到策略、也进不了委托列表。无会话时没有会话交易日可用，`date` / `time` 取本地自然日与本地时钟秒（已知限制）。dzweb 发出的手工单走同一套拒绝行为：**平台侧已预检在线**（契约 rest §2.9.12 预检 3），因此「无会话」窗口只可能出现在预检通过后会话恰好断开（td 仍按上句推拒单，不会静默丢单）。
+- **拒绝行为**：`account_id` 不在本进程配置 → 静默丢弃（DEBUG 日志，不回报）；账户已配置但**当前无运行会话** → 推 `ORDER_REPORT`（`status=REJECTED`），**分配账户级 `seq` 并落库**（#13）——`seq=0` 的帧会被消费端水位当作"快照已含"静默吞掉，既送不到策略、也进不了委托列表。无会话时没有会话交易日可用，`date` / `time` 取本地自然日与本地时钟秒（已知限制）。dzweb 发出的手工单走同一套拒绝行为：**平台侧已预检在线**（契约 rest §2.9.12 预检 3），因此「无会话」窗口只可能出现在预检通过后会话恰好断开（td 仍按上句推拒单，不会静默丢单；并按 ADR 0098 / 契约 notify-ui 至少产生一条 `NOTIFY_UI`，本地输入 / 状态校验类默认 `popup=false`）。
 - **触发场景**：策略主动下单/撤单，以及 dzweb 手工下单（契约 rest §2.9.12）与手工撤单（契约 rest §2.9.13）；本契约不响应 `QUERY_FULL_SNAPSHOT`。
 
 ## 镜像

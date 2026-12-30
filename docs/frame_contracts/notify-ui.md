@@ -18,32 +18,54 @@
 |------|------|------|
 | `source` | string | 通知来源（进程名或策略 ID，总则 §5 身份边界） |
 | `level` | string | 级别：`"info"`/`"warning"`/`"error"`（与《帧契约：日志》的 log level 规范全称一致） |
-| `message` | string | 通知正文 |
-| `timestamp` | time_t | Unix 秒级时间戳 |
+| `message` | string | 通知正文；折叠条目的顶层 `message` 保持首条事件正文（主展示取 `recent` 最新一条，见「前端义务」） |
+| `timestamp` | time_t | Unix 秒级时间戳；折叠条目的顶层 `timestamp` 更新为最近一次事件时间 |
 | `popup` | bool | **唯一判据：是否出常驻 toast**（不自动消失、需用户手动关闭、不遮挡）；默认 false = 只进消息中心。见「前端义务」 |
 | `account_id` | string | **可选**。账户维度（产生该通知的账户 ID）；缺失 = 与账户无关的进程级通知。非空时参与 dzweb 折叠指纹，避免不同账户的同类消息被折叠成一条（ADR 0080 决策 7） |
-| `count` | int | 可选，默认 `1`。同一事件被去重折叠的次数；`1` 表示未折叠。**由 dzweb 填**（发送侧不填），见「dzweb 处理」 |
+| `count` | int | 可选，默认 `1`。同一事件被去重折叠的次数；`1` 表示未折叠，可大于 `recent.length`（更早事件已按上限丢弃）。**由 dzweb 填**（发送侧不填），见「dzweb 处理」 |
+| `recent` | array\<object\> | **可选**。折叠明细，最多 **20** 项，按发生时间**升序**（最旧在前、最新在末）；每项 `{ "timestamp": <Unix 秒 int>, "message": <该次原始 message string> }`（可预留可选扩展字段，不强制结构化业务字段）。**由 dzweb 折叠漏斗填写**（发送侧不填）；未折叠条目可缺省；`count > 1` 时必须存在。`count` 可大于 `recent.length`，见「dzweb 处理」/「前端义务」（ADR 0098 决策 6；实现票 #1312） |
 
 **时序**：无 RTN
 
 **约束**：
 - 纯通知：**不携带任何 pending 清除语义**——前端仅显示消息，不清除任何进行中的请求状态
-- `source` 在 payload，不在帧头；dzweb 收到后直接转发 payload，不注入/改写 `source`（`count` 除外，它是 dzweb 的唯一写入字段；`account_id` 由发送侧写）
+- `source` 在 payload，不在帧头；dzweb 收到后直接转发 payload，不注入/改写 `source`（`count` 与折叠时的 `recent` 除外，它们是 dzweb 折叠漏斗的写入字段；`account_id` 由发送侧写）
 - 发送侧 fire-and-forget：写入失败仅记日志，无重试、无反馈
 - **同一事件只有一个级别**：禁止同一事件既发 `warning` 又发 `error`。持续故障靠 `count` 折叠表达，不靠降级级别（ADR 0060 决策 2）
 - 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：明细见下面「toast 白名单」表；其余通知 `popup=false`、只进消息中心
-- **拒单通知的账户阶段门（#1226 / ADR 0093 Amend）**：只有账户当前处于 `Ready` 后收到的 CTP 拒单回调才产生通知；登录链未 `Ready` 期间（`Confirming` / `LoadingInstruments` / `QueryingSettlement` 等中间态、断线后的 `Disconnected` / `Idle` / `Connecting`、登录失败态等）的四类拒单回调（`OnRspOrderInsert` / `OnErrRtnOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderAction`，`ErrorID != 0`）**不产生 `NOTIFY_UI`**，只留既有 ERROR/WARN 日志与委托回报处理。判据只看账户当前状态是否为 `Ready`，不追溯事件来源（重放迟到至 `Ready` 后到达则按实时事件处理）
+- **拒单通知的账户阶段门（#1226 / ADR 0093 Amend #1225；ADR 0098 决策 2 保留）**：只有账户当前处于 `Ready` 后收到的 CTP 拒单回调才产生通知；登录链未 `Ready` 期间（`Confirming` / `LoadingInstruments` / `QueryingSettlement` 等中间态、断线后的 `Disconnected` / `Idle` / `Connecting`、登录失败态等）的四类拒单回调（`OnRspOrderInsert` / `OnErrRtnOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderAction`，`ErrorID != 0`）**不产生 `NOTIFY_UI`**，只留既有 ERROR/WARN 日志与委托回报处理。判据只看账户当前状态是否为 `Ready`，不追溯事件来源（重放迟到至 `Ready` 后到达则按实时事件处理）
+
+## 消息来源与下单失败补齐（ADR 0098；实现票 #1310 / #1311）
+
+**来源规则（决策 1）**：后端主动推送 / 异步发生的业务失败一律经 `NOTIFY_UI`（必进消息中心；`popup` 只决定是否常驻 toast）。`ORDER_REPORT` 是**数据面**，只更新委托状态与关闭下单板等待态，不再驱动前端 toast；下单板不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生本地「委托被拒」toast，前端不得再从 `remark` 拼后端失败提示。纯前端校验、请求-响应失败与等待态超时等本地即时反馈保留。
+
+**补齐范围（决策 3，#1310 实现，契约先行定义）**：以下此前后端只写日志 / 只推 `ORDER_REPORT` / 只走风险帧的下单失败，都至少产生一条 `NOTIFY_UI`（须带可得定位字段：账户展示名 / 账户 ID、合约、订单引用 / 订单编号、错误码 / 原因，能得则得）：
+
+- `ReqOrderInsert` 返回非 0（整笔与部分 leg）；
+- 部分 leg 发送 / 映射失败；
+- 风控拦截（接线既有 `TD_RISK_REJECT` 或统一出口，**一条、不重复**）；
+- 本地拒单：不支持的枚举、未知合约、暂停交易、字段不支持、规划 / 映射失败、无会话等。
+
+**popup 原则（决策 4）**：柜台 / 交易所拒单、`ReqOrderInsert` 发送失败（含部分 leg）、风控拦截、最终没发出 / 被拒的业务结果可 `popup=true`；本地输入 / 状态校验类（未知合约、暂停交易、字段不支持、规划 / 映射失败等）默认 `popup=false`，只进消息中心。每个产生侧显式声明（沿用 `/*popup=*/true` 标记与白名单逐站点登记，见「toast 白名单」）；具体逐站点在 #1310 落地，白名单表与当前树计数在 #1310 落地时同步更新。
+
+**不伪造委托**：定位不到本地委托时**不伪造 `ORDER_REPORT` 委托回报行、不伪造订单**（与 B1/B2/B4/B5 既有口径一致）。
+
+**保留的账户阶段门**：ADR 0093 决策 1/2/3 与 `## Amend (#1225)` 的账户阶段门全部保留——非 `Ready` 期间不产生 `NOTIFY_UI`，只留日志与委托回报；#1303 / #1310 不重开该门（ADR 0098 决策 2）。撤单被拒维持 `popup=false` 只进消息中心。
+
+**实盘取证项（决策 5）**：`OnRspError` 未匹配请求与 `OnRtnOrder.StatusMsg` 本轮只补可检索的 WARN / ERROR 诊断日志与样本，**不立即发通知**；实盘确认存在可捕获的错误原因后再评估是否补通知。
+
+**取代关系**：ADR 0098 部分取代 ADR 0093 决策 4（平台本地拒单不再是「不新增 `NOTIFY_UI`」）与 ADR 0080 决策 3 的白名单范围（新增下单失败补齐类别及 popup 原则）；ADR 0080 决策 1/2、ADR 0093 决策 1/2/3 与 #1225 阶段门保留。本轮不改现有归一化指纹、不引入显式去重键。
 
 **dzweb 处理**：
 - 收到后 WS 广播（消息名 `notify_ui`，见契约 webui-ws）
 - 存入最近通知环形缓存（供前端查询历史通知，条数可配）；**不进镜像**（不在 snapshot 中）
 - 解析失败仅记日志丢弃（防御性，不广播）
-- **合并去重**（唯一漏斗，ADR 0060 决策 4）：指纹 = `source + level + account_id + 归一化文本`，归一化 = 抠掉订单号 / 时间戳 / 价格等动态值；`account_id` 缺失或空串时该段为空（与不含该维度时等价）。同一指纹在**冷却**内合并为一条并 `count++`、**不重复广播**，只就地更新该条的 `count` 与 `timestamp` 后广播一次；冷却内重复**更新最后发生时间**；同一指纹经**冷却**（`age >= cooldown`）后才允许作为新条目重新出现。**冷却时长可配**（`webui.json` 的 `notify.dedup_cooldown_sec`，默认 600s；`<= 0` 表示关闭去重）。**冷却必须大于产生侧的持续故障通知间隔**（td 持久化故障为每 5 分钟一次，契约 td-data-sync §4）——两者相等时每条通知都跨冷却被判成新条目，`count` 永远累加不起来（ADR 0061 / #530）。
+- **合并去重**（唯一漏斗，ADR 0060 决策 4；折叠明细 ADR 0098 决策 6，实现票 #1312）：指纹 = `source + level + account_id + 归一化文本`，归一化 = 抠掉订单号 / 时间戳 / 价格等动态值；`account_id` 缺失或空串时该段为空（与不含该维度时等价）。同一指纹在**冷却**内合并为一条并 `count++`、把本次 `{timestamp, message}` 追加进 `recent`（按发生时间升序、只保留最近 20 条并丢弃最旧）、把顶层 `timestamp` 更新为最近一次事件时间、**不重复广播**，只就地更新后广播一次；顶层 `message` 始终保持首条事件正文（`foldKey` / 基线合并沿用首条对齐）；`count` 可大于 `recent.length`；`recent` 只由 dzweb 折叠漏斗写入（发送侧不填），未折叠条目可缺省、`count > 1` 时必须存在；冷却内重复**更新最后发生时间**；同一指纹经**冷却**（`age >= cooldown`）后才允许作为新条目重新出现。**冷却时长可配**（`webui.json` 的 `notify.dedup_cooldown_sec`，默认 600s；`<= 0` 表示关闭去重）。**冷却必须大于产生侧的持续故障通知间隔**（td 持久化故障为每 5 分钟一次，契约 td-data-sync §4）——两者相等时每条通知都跨冷却被判成新条目，`count` 永远累加不起来（ADR 0061 / #530）。
   **只有一个时间参数**：历史实现另有一个「窗口」（`dedup_window_sec`），但它只参与 `<=0` 的开关判定、从未参与 `age` 比较，填任何值行为都相同；该参数已删除，折叠判据只有冷却（ADR 0064 / #539 M1）。
   **冷却的判据是 payload 自带的 `timestamp`（发送方产生事件的时间），不是 dzweb 收到的时间**——转发有延迟或积压时按收到时间判会把「同一事件跨冷却」误判进冷却内。`timestamp` 缺失或非整数时回退为 dzweb 当前时间。
   缓存上限（`notify.cache_size`）淘汰优先于冷却：某条被挤出缓存后，同指纹下次出现按**新事件**处理（`count` 从 1 重建）。
 - 「已转发」轨迹日志用 DEBUG：转发不是独立事件，不得以 `warning` 形态再报一次（ADR 0060 决策 5）
-- 广播的 payload 必须**含补齐后的 `count`**（未折叠时 `count=1`）：首条与折叠后的形状一致，REST 基线与 WS 增量同形，前端无需区分两条路径
+- 广播的 payload 必须**含补齐后的 `count`**（未折叠时 `count=1`）与折叠时的 `recent`（未折叠条目可缺省；`count > 1` 时必须存在）：首条与折叠后的形状一致，REST 基线与 WS 增量同形（含可选 `recent`），前端无需区分两条路径、不保留两套解析
 - `account_id` 原样透传（不注入、不改写）：缓存条目与 REST 基线 / WS 增量同形
 
 ## 文案规范
@@ -61,6 +83,8 @@
 
 白名单 = **当前树 22 处字面站点**（表 A 16 处 + 表 B 下单拒单 6 处：两函数 × 三条分支，逐条登记）+ **撤单被拒显式豁免**（表 B 末行 `/*popup=*/false`，不参与正向计数）。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3；CTP 下单拒单一律 `popup=true`、不按错误码/原因文本区分，部分取代 ADR 0080 决策 3 的「资金不足类拒单」一句，见 ADR 0093）；白名单的增删仍由用户决定，本表随实现同步维护。
 
+> **#1310 补齐站点说明**：ADR 0098 补齐的下单失败 / 风控 / 本地拒单通知站点尚未落地；当前树计数仍保持 22 处（表 A / 表 B 现状不在本票预改）。#1310 落地时按「消息来源与下单失败补齐」的 popup 原则逐站点登记并同步更新表 A / 表 B 与计数；其中 `popup=true` 的新增站点仍写成 `/*popup=*/true` 标记形态，默认 `popup=false` 的本地校验类站点不进入正向表。
+
 ### 可审查的写法（唯一）
 
 白名单站点一律写成 `/*popup=*/true` 标记形态（`true` 前放该注释），于是：
@@ -69,7 +93,7 @@
 git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 ```
 
-命中数**恰好等于字面站点总数**（表 A 16 处 + 表 B 下单拒单 6 处 = 22；计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——即使按最宽模式 `popup[^;]*true` 也会漏掉位置实参（其 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖行内含 `popup` 的少数站点。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
+命中数**恰好等于字面站点总数**（表 A 16 处 + 表 B 下单拒单 6 处 = 22；计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——即使按最宽模式 `popup[^;]*true` 也会漏掉位置实参（其 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖行内含 `popup` 的少数站点。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。补齐范围（#1310）的 `popup=true` 站点沿用同一 `/*popup=*/true` 标记形态并逐站点登记入表；默认 `popup=false` 的本地校验类站点不参与正向计数。
 
 ### 表 A：既有字面站点（当前 16 处）
 
@@ -106,15 +130,17 @@ ADR 0093 起，**账户 `Ready` 后收到的所有 CTP 下单拒单一律 `popup
 | B6 `OrderManager::on_err_rtn_order_insert` · 定位成功 | 仅账户 `Ready` 时：当前会话坐标或跨会话唯一匹配回落命中，照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)`；未 `Ready` 时照旧写委托回报、释放预冻结、推帧落库，但不发通知 | `true` | 进入（1 处） |
 | B7 `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | 仅账户 `Ready` 时：`OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）调 `notify_order_rejected(..., /*popup=*/false)`，只进消息中心；未 `Ready` 时只留日志、不通知 | `false` | 显式豁免，不参与 |
 
-**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **22** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）；撤单被拒站点是 `/*popup=*/false` 显式豁免，不参与正向计数。
+**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **22** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）；撤单被拒站点是 `/*popup=*/false` 显式豁免，不参与正向计数。#1310 落地补齐站点后本表与计数同步更新（补齐站点仍以 `/*popup=*/true` 标记形态逐站点登记）。
 
-边界（ADR 0093 决策 4）：平台本地拒单（校验 / 风控 / 无会话 / 发送失败等）不新增 `NOTIFY_UI`；内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。以上拒单通知均受账户阶段门约束：只有账户当前处于 `Ready` 后收到的拒单回调才产生通知；未 `Ready` 期间只留日志与委托回报（#1226）。
+边界（ADR 0098 部分取代 ADR 0093 决策 4）：平台本地拒单（`ReqOrderInsert` 返回非 0 整笔 / 部分 leg、部分 leg 发送 / 映射失败、风控拦截、本地校验 / 无会话 / 发送失败等）**至少产生一条 `NOTIFY_UI`**（见「消息来源与下单失败补齐」与 ADR 0098 决策 3）；本地输入 / 状态校验类默认 `popup=false` 只进消息中心，最终没发出 / 被拒的业务结果可 `popup=true`。内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。以上拒单通知均受账户阶段门约束：只有账户当前处于 `Ready` 后收到的拒单回调才产生通知；未 `Ready` 期间只留日志与委托回报（#1226 / ADR 0093 Amend #1225，ADR 0098 决策 2 保留）。
 
 **前端义务**：
 - **消息中心是必达面**：所有 `NOTIFY_UI` 一律进入消息中心（及未读计数），与 `popup` 取值无关
 - `popup=true` 时必须出**常驻** toast（不自动消失，直到用户确认或关闭），**不得以全屏遮罩、居中模态等阻断操作的形态呈现**（ADR 0060 决策 3）
 - `popup=false` 时**只进消息中心，不出任何 toast**（不再有「按级别短暂呈现」这条路径；ADR 0080 决策 1）
 - 显示内容以 payload 为准，不得依赖缓存顺序重建状态
-- `count > 1` 时应就地更新已有条目的计数，不得新增一条；`account_id` 相同的同类消息才可就地更新（不同账户的同类消息是不同条目）
+- `count > 1` 时应就地更新已有条目的计数与折叠明细（以服务端折叠结果为唯一来源，不自行累加），不得新增一条；`account_id` 相同的同类消息才可就地更新（不同账户的同类消息是不同条目）
 - 折叠去重的唯一精算点是 dzweb（契约 webui-ws / rest 的基线 + 增量同形）：前端自定义折叠只能作为渲染层的同 identity 合并，不得改变 `count` 语义
 - **重连后通知基线补拉（ADR 0096）**：WS 重连成功后前端重读 `GET /api/notifications`（契约 rest §2.6），把断线期间新产生的通知并入消息中心并标未读；本地已有通知保持原已读 / 未读状态（不因重拉被清空或全部置已读）；**不补发旧即时提示**（toast 仍只由实时通知触发，消息中心必达面与 `popup` 语义不变）；同一通知按既有去重 / 折叠结果合并（契约 webui-ws §5 第 26 条 / §6）
+- **折叠最近明细展示（ADR 0098 决策 7）**：消息中心与仪表盘消息面板的主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）时回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 仍**不重复弹 toast**（冷却内合并只就地更新）。顶层 `message` 保持首条正文、顶层 `timestamp` 为最近事件时间，仅作回落 / 数据字段；REST `/api/notifications` 与 WS `notify_ui` 同形（含 `recent`），前端不保留两套解析。
+- **反馈来源边界（ADR 0098 决策 1）**：`ORDER_REPORT` 只更新委托状态与关闭下单板等待态，**不派生任何 toast**（删除下单板由 `ORDER_REPORT(Rejected)` 派生的「委托被拒」本地 toast，也不得从 `remark` 现拼提示）；后端异步失败以 `NOTIFY_UI` 进入消息中心，`popup` 仅决定是否常驻 toast；纯前端校验、请求-响应失败与等待态超时等本地即时反馈保留。
