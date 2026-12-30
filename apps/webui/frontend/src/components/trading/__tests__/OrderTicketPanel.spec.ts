@@ -14,6 +14,7 @@ import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
 import { useToastStore } from '@/stores/toast'
+import { useNotifyStore } from '@/stores/notify'
 import {
   ORDER_TICKET_REPORT_TIMEOUT_MS,
   ORDER_TICKET_REPORT_TIMEOUT_TEXT,
@@ -601,7 +602,7 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('3')
   })
 
-  it('收到同一 order_id 的回报后退出等待态（非拒单不打扰）', async () => {
+  it('收到同一 order_id 的回报后退出等待态；ORDER_REPORT 不自行 toast（ADR 0098）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper)
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
@@ -612,7 +613,7 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await nextTick()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(toastMessages().some(message => message.includes('委托被拒'))).toBe(false)
+    expect(toastMessages()).toEqual([])
   })
 
   it('别的 order_id 的回报不清等待态（只关联自己那笔）', async () => {
@@ -654,7 +655,7 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('2')
   })
 
-  it('柜台/网关拒单的回报给出 remark 原因（toast，不标注拒单来源）', async () => {
+  it('柜台/网关拒单的回报只收口等待态，不派生本地 toast（ADR 0098 / #1311）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper)
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
@@ -664,7 +665,42 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await nextTick()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(toastMessages()).toContain('委托被拒：平今仓位不足')
+    // 拒单是数据事实（委托列表是权威）；用户可见失败提示只来自 NOTIFY_UI，不再由 remark 现拼 toast
+    expect(toastMessages()).toEqual([])
+  })
+
+  it('超时之后迟到的拒单回报只收口等待态，不补发派生 toast', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(toastMessages()).toEqual([ORDER_TICKET_REPORT_TIMEOUT_TEXT])
+
+    notifyOrderTicketReport(order({ order_id: 42, status: 'Rejected', remark: '平今仓位不足' }))
+    await nextTick()
+    expect(toastMessages()).toEqual([ORDER_TICKET_REPORT_TIMEOUT_TEXT])
+  })
+
+  it('同一笔 CTP 拒单：NOTIFY_UI 一条常驻 toast，ORDER_REPORT 不再追加，无双 toast（ADR 0098）', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+
+    const notice = '下单被拒：账户 主账户 合约 rb2701 订单引用 42：错误码 31：平今仓位不足'
+    useNotifyStore().push(notice, 'td', 'warning', true)
+    await nextTick()
+    expect(toastMessages()).toEqual([notice])
+
+    notifyOrderTicketReport(order({ order_id: 42, status: 'Rejected', remark: '平今仓位不足' }))
+    await nextTick()
+
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(toastMessages()).toEqual([notice])
   })
 
   it('回报先于 HTTP 响应到达时也直接收口，不白等到超时（fire-and-forget 的竞态）', async () => {

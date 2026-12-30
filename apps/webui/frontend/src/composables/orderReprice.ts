@@ -249,8 +249,9 @@ export type RepriceState =
    *
    * 与 `reported` 分开而不是塞进 `failed`：撤单本身是成功的，两条失败轴不同。票面要求展示
    * 新委托编号，此时编号依然要显示——操作者要凭它去消息中心/委托列表追这笔废单。
+   * 原因不来自 `ORDER_REPORT` 的 `remark`（失败提示统一来自 `NOTIFY_UI`，ADR 0098 / #1311）。
    */
-  | { stage: 'reported_rejected'; new_order_id: number; detail: string }
+  | { stage: 'reported_rejected'; new_order_id: number }
   /**
    * 新单已提交，但**没等到它的委托回报**（契约 webui-ws §5 第 17 条的超时兜底，建议 5s）。
    *
@@ -290,7 +291,7 @@ export type RepriceEvent =
   | { type: 'cancel_lapsed'; detail: string }
   | { type: 'begin_report' }
   | { type: 'report_accepted'; new_order_id: number }
-  | { type: 'report_rejected'; detail: string }
+  | { type: 'report_rejected' }
   | { type: 'report_unconfirmed' }
   | { type: 'report_timeout'; remaining_volume: number }
   | { type: 'report_accepted_late'; new_order_id: number }
@@ -357,7 +358,7 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
     case 'reported':
       switch (event.type) {
         case 'report_rejected':
-          return { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
+          return { stage: 'reported_rejected', new_order_id: state.new_order_id }
         case 'report_unconfirmed':
           return { stage: 'reported_unconfirmed', new_order_id: state.new_order_id }
         default:
@@ -381,7 +382,7 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
     case 'reported_unconfirmed':
       // 超时之后迟到的回报仍能改判：被拒就该如实说被拒，其余（接受/成交）维持未确认即可。
       return event.type === 'report_rejected'
-        ? { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
+        ? { stage: 'reported_rejected', new_order_id: state.new_order_id }
         : state
     case 'reported_rejected':
       return state
@@ -468,7 +469,7 @@ export function repriceStageText(state: RepriceState): string {
     case 'reported':
       return `新单已提交，委托编号 ${state.new_order_id}`
     case 'reported_rejected':
-      return `新单（委托编号 ${state.new_order_id}）被拒：${state.detail}。`
+      return `新单（委托编号 ${state.new_order_id}）被拒。`
         + '原委托已撤销，余量没有挂出，需要时请重下一笔'
     case 'reported_unconfirmed':
       return `新单已提交（委托编号 ${state.new_order_id}），但委托回报未到，`

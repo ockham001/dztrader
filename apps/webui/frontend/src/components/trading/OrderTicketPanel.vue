@@ -14,8 +14,8 @@
  * - 方向改成**红（买）/ 绿（卖）单选按钮**，提交按钮跟随方向同色；
  * - 右列加**行情梯**（涨停 / 卖一 / 最新 / 买一 / 跌停，与「合约…价格」五行对齐）：本系统
  *   未接入行情，值恒为占位「—」，位置留给后续行情接入，不编造数据；
- * - 去掉平昨提示、价格小数位参考、持仓截面整块与常驻状态行；回报结果走**瞬态 toast**
- *   （成功/拒单/超时），面板本身保持干净；
+ * - 去掉平昨提示、价格小数位参考、持仓截面整块与常驻状态行；提交回执（委托编号）走常驻
+ *   行内文本，等待超时走瞬态 toast，回报只更新等待态、不派生 toast（ADR 0080 / ADR 0098）；
  * - 布局改为交易终端式「左标签 + 右控件 + 右侧行情梯」；浮窗宽度 400（高度仍由内容决定，
  *   `ORDER_TICKET_WINDOW_SIZE` 只提供夹屏标称高度）。
  * 决策记录见 issue #554 的验收反馈评论。
@@ -26,7 +26,7 @@
  * - **不自动提交**：双击持仓行只预填（见 `closePrefillFromPosition`），提交只走按钮——
  *   字段内按 Enter 被显式拦下（见 `onFormKeydown`），不让「输入法候选确认」变成一笔真单；
  * - **不做 tick / 最小变动价位校验**：价格与手数只做「能不能构成一笔合法请求」的校验，
- *   业务合法性交柜台裁决（被拒经回报 `remark` 呈现）；
+ *   业务合法性交柜台裁决（拒单以回报 `Rejected` 状态为数据事实，用户可见提示来自 `NOTIFY_UI`）；
  * - **提交后表单保留**：便于连续下几笔相似的单；按钮进入等待态直到该 `order_id` 的回报
  *   到达或 5s 超时（超时只提示未确认，**不得**说成失败）；
  * - **合约候选自己拉**：打开时拉一次持仓 + 委托列表推导候选与交易所，**不订阅推送、
@@ -56,7 +56,6 @@ import {
   orderTicketExchangeFor,
   orderTicketInstrumentCandidates,
   orderTicketPlaceErrorText,
-  orderTicketRejectedText,
   orderTicketStrategyCandidates,
   orderTicketStrategyNotice,
   orderTicketValidationError,
@@ -243,8 +242,9 @@ const lastOrderId = ref<number | null>(null)
  * 提交结果行（空串 = 不显示）：「已提交，委托编号 N」。
  *
  * ADR 0080 决策 4：委托编号是用户必须留存/核对的信息（对账、报柜台），瞬态 toast 会自己
- * 消失，因此用**常驻行内文本**。回报本身的结果（拒单 / 超时）仍走 toast——那是事件而不是
- * 提交回执。下一次提交/换合约重置时清空（见 `watch(ticket.prefill)` 与提交失败分支）。
+ * 消失，因此用**常驻行内文本**。等待回报超时仍走本地 toast；回报本身（含拒单）只更新等待
+ * 态、不派生 toast——失败提示统一来自 `NOTIFY_UI`（ADR 0098 / #1311），委托列表是权威。
+ * 下一次提交/换合约重置时清空（见 `watch(ticket.prefill)` 与提交失败分支）。
  */
 const submitResultText = ref('')
 
@@ -267,18 +267,20 @@ function clearReportTimer(): void {
   }
 }
 
-/** 用一条已确认属于本笔的回报退出等待态；拒单才提示（其余不打扰，委托列表是权威） */
-function settleWithReport(row: TdOrderRow): void {
+/**
+ * 用一条已确认属于本笔的回报退出等待态（契约 webui-ws §5 第 17 条）。
+ *
+ * `ORDER_REPORT` 是数据面，只负责关闭等待态；不读取 `remark`、不生成 toast（ADR 0098 / #1311）。
+ */
+function settleWithReport(): void {
   clearReportTimer()
   pendingOrderId.value = null
-  const rejected = orderTicketRejectedText(row)
-  if (rejected !== '') toast.error(rejected)
 }
 
 /** 收到该 order_id 的回报：退出等待态（契约 webui-ws §5 第 17 条） */
 function onOrderReport(row: TdOrderRow): void {
   if (pendingOrderId.value !== null) {
-    if (row.order_id === pendingOrderId.value) settleWithReport(row)
+    if (row.order_id === pendingOrderId.value) settleWithReport()
     return
   }
   // 还在等 HTTP 响应：先记下来，响应到达时按 order_id 认领（见 earlyReports）
@@ -286,8 +288,8 @@ function onOrderReport(row: TdOrderRow): void {
     earlyReports.set(row.order_id, row)
     return
   }
-  // 超时之后迟到的回报：仍认领（只可能来自最近一次提交），拒单照样提示
-  if (lastOrderId.value !== null && row.order_id === lastOrderId.value) settleWithReport(row)
+  // 超时之后迟到的回报：仍认领（只可能来自最近一次提交），只收尾等待态、不派生 toast
+  if (lastOrderId.value !== null && row.order_id === lastOrderId.value) settleWithReport()
 }
 
 async function submit(): Promise<void> {
@@ -304,13 +306,13 @@ async function submit(): Promise<void> {
     earlyReports.delete(response.order_id)
     if (early) {
       // 回报先到：直接收口，不再等 5s
-      settleWithReport(early)
+      settleWithReport()
       return
     }
     // 即时反馈走**常驻行内结果行**（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息
     // （要拿去对账、报给柜台），瞬态 toast 会自己消失——
     // 面板 2026-12-01 验收时去掉的是「常驻状态行承载回报结果」，不是「不显示委托编号」；
-    // 回报结果仍走 toast（拒单 / 超时是事件，不是提交回执）。
+    // 等待回报超时仍走本地 toast；回报结果只更新等待态、不派生 toast（ADR 0098 / #1311）。
     submitResultText.value = `已提交，委托编号 ${response.order_id}`
     clearReportTimer()
     reportTimer = setTimeout(() => {
@@ -565,7 +567,7 @@ function onFormKeydown(event: KeyboardEvent): void {
     >{{ strategyNotice }}</p>
 
     <!-- 提交结果行（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息，
-         走常驻行内文本而不是瞬态 toast。回报结果（拒单 / 超时）仍走 toast。 -->
+         走常驻行内文本而不是瞬态 toast。等待回报超时仍走本地 toast；回报不派生 toast（ADR 0098）。 -->
     <p
       v-if="submitResultText"
       class="order-ticket__result"
