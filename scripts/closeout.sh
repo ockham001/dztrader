@@ -12,7 +12,9 @@
 #          承诺语气指向本票即拒绝——与全仓台账共用 PROMISE_RES；不加 --closing 的
 #          `--issue <n>` 开工检查不变）
 #   [2/6] 合并授权：python3 scripts/check_ledger.py --issue <n> --authorization
-#         → auto / manual。无法识别即拒绝（补救：写 `- **合并授权**：auto|manual`）
+#         → auto / manual / not_required。not_required（spec 母票的「不需要」，无 PR 落地）
+#         显式拒绝且绝不 arm；无法识别即拒绝（补救：写 `- **合并授权**：auto|manual`；
+#         spec 母票写 `- **合并授权**：不需要（母票无 PR，不以合并落地）`）
 #   [3/6] 前置：当前分支必须匹配 `<type>/issue-<n>-<slug>`；工作区必须干净（--dry-run 只提示）；
 #         PR 标题/正文守卫先跑（失败时不 push）；标题按**squash 形态**校验（标题 +
 #         ` (#<PR>)` ≤72，见下）；查已有 PR（可重入，复用路径同样校验标题）
@@ -265,13 +267,16 @@ FAKE_GIT
     printf 'Part of #999\n\n正文里没有 closing keyword。\n' >"$tmp/pr-body.md"
     printf '关闭评论草稿\n' >"$tmp/close.md"
 
-    # issue 夹具：auto / manual / 缺拍板记录 / AC 未勾。
+    # issue 夹具：auto / manual / 缺拍板记录 / AC 未勾 / spec 母票 not_required。
     printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
         "body":"## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n",
         "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-auto.json"
     printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
         "body":"## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n- **合并授权**：manual\n",
         "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-manual.json"
+    printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
+        "body":"## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n- **合并授权**：不需要（母票无 PR，不以合并落地）\n",
+        "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-not-required.json"
     printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
         "body":"## 验收标准\n\n- [x] 第一条\n","labels":[{"name":"ready-for-agent"}]}' \
         >"$tmp/issue-no-ledger.json"
@@ -387,6 +392,18 @@ FAKE_GIT
     SE_ISSUE_JSON="issue-unticked.json"
     _se_write_markers
     _se_case "R6 AC 未勾 → 不 push 不 merge" 1 0 0 0 "${PR_ARGS[@]}"
+
+    # #1298：spec 母票的「不需要」解析为 not_required —— closeout 显式拒绝且绝不 arm。
+    SE_ISSUE_JSON="issue-not-required.json"
+    _se_write_markers
+    _se_case "not_required 授权（spec 母票）→ 显式拒绝且绝不 arm" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q "not_required" "$tmp/err" && grep -q "spec 母票" "$tmp/err" &&
+        grep -q "ticket-closeout" "$tmp/err"; then
+        echo "selftest ok [not_required 拒绝文案给 spec 母票收口路径]"
+    else
+        echo "selftest FAIL [not_required 拒绝文案必须含 not_required / spec 母票 / ticket-closeout]" >&2
+        fails=$((fails + 1))
+    fi
 
     SE_ISSUE_JSON="issue-auto.json"
     _se_clear_markers
@@ -847,14 +864,27 @@ if ! "$PY" "$LEDGER_CHECK" --issue "$ISSUE" --strict --closing; then
 fi
 
 # ---------------------------------------------------------------------------
-# [2/6] 合并授权（auto / manual）——closeout 据此决定 arm 与否
+# [2/6] 合并授权（auto / manual / not_required）——closeout 据此决定 arm 与否
 # ---------------------------------------------------------------------------
 echo "[2/6] 合并授权解析"
 if ! AUTHORIZATION="$("$PY" "$LEDGER_CHECK" --issue "$ISSUE" --authorization 2>"$TMP_ERR")"; then
     cat "$TMP_ERR" >&2
     refuse "step 2/6 (authorization)" \
         "issue #$ISSUE 的拍板记录没有机器可读的合并授权。" \
-        "补 '- **合并授权**：auto'（CI 绿 + 双轴审查通过即合并关单）或 '- **合并授权**：manual'。" \
+        "补 '- **合并授权**：auto'（CI 绿 + 双轴审查通过即合并关单）或 '- **合并授权**：manual'；" \
+        "spec 母票（无 PR 落地）写 '- **合并授权**：不需要（母票无 PR，不以合并落地）'。" \
+        "nothing was pushed, no PR was created"
+fi
+if [ "$AUTHORIZATION" = "not_required" ]; then
+    # #1298：spec 母票的「不需要」解析为 not_required；closeout 服务 PR 类票，显式拒绝且绝不 arm。
+    refuse "step 2/6 (authorization)" \
+        "issue #$ISSUE 的合并授权是 not_required（spec 母票无 PR，不以合并落地）。" \
+        "spec 母票不走 closeout.sh：按 ticket-closeout §6「spec 母票收口」手工评论 + 勾选 + 关单。" \
+        "nothing was pushed, no PR was created"
+fi
+if [ "$AUTHORIZATION" != "auto" ] && [ "$AUTHORIZATION" != "manual" ]; then
+    refuse "step 2/6 (authorization)" \
+        "unexpected merge authorization '$AUTHORIZATION' for issue #$ISSUE (expected auto / manual)." \
         "nothing was pushed, no PR was created"
 fi
 echo "closeout: merge authorization = $AUTHORIZATION"
@@ -1076,6 +1106,10 @@ if [ "$AUTHORIZATION" = "manual" ] || [ "$NO_MERGE" -eq 1 ]; then
     reason="authorization=manual"
     [ "$NO_MERGE" -eq 1 ] && reason="--no-merge"
     echo "closeout: auto-merge NOT armed ($reason); review and merge the PR yourself"
+elif [ "$AUTHORIZATION" != "auto" ]; then
+    # 纵深防御（#1298）：只有 auto 允许 arm；not_required 已在第 2 步拒绝，此处兜底绝不 arm。
+    echo "closeout: auto-merge NOT armed (authorization=$AUTHORIZATION); spec 母票不走 closeout.sh" >&2
+    exit 1
 elif [ "$DRY_RUN" -eq 1 ]; then
     # 新 PR 的 arm 由 pr-create 完成（上面已打印计划）；复用 PR 才在 closeout 里 arm。
     if [ -n "$EXISTING_PR" ]; then
