@@ -708,16 +708,16 @@ check_pr_create() {
     # （与 push-ticket.sh 同构）；#617 又加了 `--auto-merge`（读拍板记录的合并授权后
     # arm `gh pr merge --auto --squash`，仓库未开 allow_auto_merge 时给可操作错误）。
     # selftest 用假 gh 覆盖「合法建 PR / closing keyword 拒建且不调 gh / 缺参数 /
-    # auto 授权 arm / manual 不 arm / 未开 auto-merge 报可操作错误」，不联网、不碰工作区。
+    # auto 授权 arm / manual 不 arm / not_required 拒绝且不建 PR / 未开 auto-merge 报可操作错误」，不联网、不碰工作区。
     "$ROOT/scripts/pr-create.sh" --selftest
 }
 
 check_closeout() {
     # 收尾唯一入口（#617）：#574–#588 复盘的根因是「规则与脚本都在，但没串成动作点」——
     # 13 张实现票 11 张缺拍板记录、14 票只有 1 次 auto-merge、review marker 手工写。
-    # closeout.sh 串行做：票级台账(R4/R6 + 收尾期悬空承诺预检) → 合并授权(auto/manual) →
+    # closeout.sh 串行做：票级台账(R4/R6 + 收尾期悬空承诺预检) → 合并授权(auto/manual/not_required) →
     # 工作区/PR 守卫 → 验证标记（--review-axes 在最终 HEAD 统一写）→ push-ticket →
-    # pr-create → arm auto-merge。
+    # pr-create → arm auto-merge（not_required 在第 2 步显式拒绝、绝不 arm）。
     # selftest 在临时仓库里用假 gh/git 覆盖 R4/R6/收尾期悬空承诺拒绝时不 push/不 merge、
     # 正常顺序 push→PR→merge、--no-merge 与 manual 不 arm、--dry-run 无写操作、已有 PR 复用。
     "$ROOT/scripts/closeout.sh" --selftest

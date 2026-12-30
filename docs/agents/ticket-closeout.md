@@ -8,7 +8,7 @@
 ## 开工前置（实现前）
 
 1. **票级台账先看一眼**（#617）：`python3 scripts/check_ledger.py --issue <n>`（R4 拍板记录 + R6 未勾 AC）。开票已由 `scripts/issue-create.sh` 强制正文带非空 `## 拍板记录` + AC；若这张票仍缺（历史票 / 手工建的票），按下面处理，**不要拖到收尾**：
-   - 缺 `## 拍板记录` 或没有机器可读的 `- **合并授权**：auto|manual` → **开工前问一次**（用户刚发 `/implement #NNN`，在线概率最高），或请用户/自己补写该段；
+   - 缺 `## 拍板记录` 或没有机器可读的 `- **合并授权**：auto|manual`（spec 母票无 PR 落地写 `- **合并授权**：不需要（母票无 PR，不以合并落地）`，解析为 `not_required`，见 §6）→ **开工前问一次**（用户刚发 `/implement #NNN`，在线概率最高），或请用户/自己补写该段；
    - **禁止拖到 PR 创建后再问**——#574–#588 波夜间四票的 ask 合计 45.7 ks = 74% 墙钟，全是「PR 建好了才问合并授权」（#617 复盘）。缺段时 `closeout.sh` 会在第 1 步机器拒绝（exit 1），并把补救文案打出来。
 2. **对照全部前置票的实际交付**（读前置票 issue 的关闭评论 / 对应 commit），把本票 AC 中**已交付 / 已变更**的项以 **issue 评论**记录（**不删除原文 AC**），实现只做剩余部分。判据：本票 AC 不再重复交付前置票已完成项，后续会话无需逐条比对（反例：**#245** 的 AC 已被 **#244** commit `3d4dd80` 全部交付，issue 却无记录，后续会话重复比对）。
 
@@ -140,7 +140,7 @@
 `closeout.sh` 串行做（任一步失败立即中止、非 0 退出，后续不执行）：
 
 1. **票级台账** `check_ledger.py --issue <n> --strict --closing`（R4 拍板记录三态 / R6 未勾 AC / 收尾期悬空承诺预检 #1054：活跃文档里仍以承诺语气指向本票 #n 的行，如「后续票……已由 #n 落地」——失败打印补救文案并提示提交前改为「已交付 / 现状描述」，**不 push、不建 PR**；不加 `--closing` 的 `--issue <n>` 开工检查不变，仍只做 R4/R6）；
-2. **合并授权** `check_ledger.py --issue <n> --authorization` → `auto` / `manual`（缺或无法识别即拒绝，补救见 §开工前置）；
+2. **合并授权** `check_ledger.py --issue <n> --authorization` → `auto` / `manual` / `not_required`（`not_required` 是 spec 母票的 `不需要`，**显式拒绝且绝不 arm**，spec 母票不走 `closeout.sh`，见 §6「spec 母票收口」；缺或无法识别即拒绝，补救见 §开工前置）；
 3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净、**PR 标题/正文守卫先跑**（前缀 / 长度按 squash 形态折算后 ≤72、见 §6 / 无 closing keyword；复用已有 PR 时按 gh 上的实际标题同样校验；失败**不 push**）、查已有 PR（可重入）；
 4. **验证标记**：`--review-axes` 在最终 HEAD 写两个轴的 marker；不给该参数则要求双轴标记已在 HEAD（§1 第 15 条）；
 5. **push**：内部调 `push-ticket.sh <n> -u origin <branch>`（`check-push-scope` → 双轴 marker 严格判定 → `md_lock_marker` → `git push`；逃生口 `DZ_ALLOW_UNREVIEWED_PUSH` / `DZ_ALLOW_MD_LOCK` 仅真故障时用）；
@@ -175,7 +175,7 @@ git fetch origin main:main && git switch main
 git merge-base --is-ancestor <merge-commit> main && echo merged
 ```
 
-- **合并授权只有一种来源**：issue `## 拍板记录` 的 `- **合并授权**：auto|manual`（`python3 scripts/check_ledger.py --issue <n> --authorization` 机器解析）。`auto` =「CI 绿 + 双轴审查通过即合并关单」，是**默认形态**；`manual` =「先不合并，PR 留给我审」。授权必须在**建票时**写进正文（`issue-create.sh` 强制该段）；历史票缺段时按 §开工前置 处理——**开工前问一次**或补写，**禁止**在 PR 创建后才问（#617 复盘：夜间四票 ask 合计 45.7 ks = 74% 墙钟）。
+- **合并授权只有一种来源**：issue `## 拍板记录` 的 `- **合并授权**：auto|manual`（`python3 scripts/check_ledger.py --issue <n> --authorization` 机器解析）。`auto` =「CI 绿 + 双轴审查通过即合并关单」，是**默认形态**；`manual` =「先不合并，PR 留给我审」；spec 母票无 PR 落地写 `不需要` → `not_required`（`closeout.sh` 显式拒绝且绝不 arm）。授权必须在**建票时**写进正文（`issue-create.sh` 强制该段）；历史票缺段时按 §开工前置 处理——**开工前问一次**或补写，**禁止**在 PR 创建后才问（#617 复盘：夜间四票 ask 合计 45.7 ks = 74% 墙钟）。
 - **main 的 required check 是 `CI gate (required)`（#596，已 apply）**：由 `ci.yml` 的 `ci-gate` job 上报，是唯一 required 上下文；判定规则在 `scripts/ci_gate.py`（矩阵 + `--selftest`，preflight 覆盖），三处定义（脚本矩阵 / `ci-gate.needs` 与 `name` / ruleset 的 required context）由 `scripts/check_ci_gate_wiring.py` 机械校验。**合并被 GitHub 拦住时先看它**（`gh pr view <PR#> --json statusCheckRollup`）：`FAILURE` 表示某条验证面实际没跑成，**不要用 admin 绕过**，先修红；`PENDING` 表示 `ci-gate` 还没跑完或没触发。
   - **「CI 全绿但 PR 一直 BLOCKED」的处置**（#596 预警，社区有多例）：同一 head sha 上若 `ci-gate` 并存 `cancelled` 与 `success` 两条 check-run，required 判定可能长期不认 success。先取证：
     ```bash
@@ -279,17 +279,30 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 关闭后检查下游依赖是否解除：`gh issue view <child> --json blockedBy`（返回 `{nodes:[],totalCount}`，用 `.blockedBy.nodes[]`；或 `gh api repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by` 拿数组），或在票的报告里写清"#X 的 blocked_by 从 N → 0"。
 
-**关完这张票再跑一次** `./scripts/gate.sh ledger`：若它以「spec 母票可收口」点名某张 spec 母票（标题 `[spec]` 或 `spec:`），说明刚关的这张就是最后一张子票 → 立刻按 §6「spec 母票收口」处置母票，**不要留到下一波**（#41、#153 都是这样空挂的）。
+**关完这张票再跑一次** `./scripts/gate.sh ledger`：若它以「spec 母票可收口」点名某张 spec 母票（标题 `[spec]` 或 `spec:`），说明刚关的这张就是最后一张子票。此时按母票的**母票收口声明**分两种时点（#1298，2026-12-30 #1291 波次最终 retro C-1）：
 
-> **口径澄清（#289 AC8）**：子票正文里常见的「本票不关闭母票 / 母票另行收口」**只约束子票自己的动作**，不改变上面这条流水线——刚关的子票如果就是最后一张，母票仍要按台账指引处理。反过来也别把它读成「母票不能由本会话关」：#253 为这句读了 8 段正文、花 4–5min 推理还提了一次人工问题，最终结论就是本条。**判断依据只有台账点名**，不看子票正文怎么写。
+- **默认（未声明，或 `## 拍板记录` 写 `- **母票收口**：末张子票 L1`）**：最后一张子票的 L1 **立刻**按 §6「spec 母票收口」处置母票，**不要留到下一波**（#41、#153 都是这样空挂的）。
+- **声明 Lead（母票 `## 拍板记录` 写 `- **母票收口**：Lead（最终 retro 后）`）**：最后一张子票的 L1 **不要**自己勾选 / 评论 / 关闭母票；只在关闭评论、最终报告与 handoff 记「spec 母票 #N 待 Lead 在最终 retro 无新票后收口」。Lead 在最终 retro 无新票后按 §6 手工收口母票。`gate.sh ledger` 对声明 Lead 的母票只输出 `[INFO]` 不报 ERROR（exit 0），不要把它当成可以自行关闭的理由；未声明或写 `末张子票 L1` 的保持 ERROR。
+- **Lead 派末张子票时的义务**：retro 先行波次（最终 retro 可能再开票）必须在母票 `## 拍板记录` 写上述声明，或在派发 prompt 的「母票收口声明」槽位写 `Lead（最终 retro 后）`（[orchestration.md](orchestration.md) §3 主模板）；子票 L1 看到任一处声明即不自行关闭母票。
+
+> **口径澄清（#289 AC8，经 #1298 修订）**：子票正文里常见的「本票不关闭母票 / 母票另行收口」**只约束子票自己的动作**，不改变默认流水线——未声明 `母票收口：Lead` 时，刚关的子票如果就是最后一张，母票仍要按台账指引处理。反过来也别把它读成「母票不能由本会话关」：#253 为这句读了 8 段正文、花 4–5min 推理还提了一次人工问题，最终结论就是本条。**判断依据是台账点名 + 母票的 `母票收口` 声明**：声明 `Lead` 时子票 L1 只交 Lead，不得自行关闭；未声明 / `末张子票 L1` 时默认由末张子票 L1 收口。
 
 ### spec 母票收口（子票全部关闭后）
 
 实现票逐张关闭不等于 spec 收口。spec 母票（标题 `[spec]` 或 `spec:`，判据在 `check_ledger.py` 的 `is_spec_mother_title`）必须在子票全部关闭后单独处置：
 
-0. **先跑台账体检**：`./scripts/gate.sh ledger`（默认 `--strict`，error 级即退出 1），按报告清掉悬空承诺（docs 里指向已关闭票的「后续票」）与过期的 `needs-triage`，再开始收口。
-1. **清点差异**：逐条核对 spec 的用户故事 / 实现决策，分成三类——已交付（给出票号）、已被后续决策推翻或收窄（引用 ADR / spec / PR，并在母票留评论）、不跟踪（写明理由，遵守 §0「不跟踪的写明不跟踪理由」）。
-2. **写收口评论**：沿用 §6 模板（交付 / 已知限制 / 提交 / CI / PR / 验证 / 审查），另加「spec 逐条符合性」与差异清单——最后一张收口复核子票已在母票留下逐条 AC 证据 / 完整符合性表时，按下面「收口复核证据的复用与增量核对」引用它并做增量核对，不重抄整张表；参考 #120 的关闭评论。
+**收口时点声明（#1298）**：母票正文 `## 拍板记录` 支持机器可读字段 `- **母票收口**：Lead（最终 retro 后）`（与 `合并授权` 同段同风格）。声明 `Lead` 时，最后一张子票 L1 **不自行勾选 / 评论 / 关闭母票**，只交 Lead 在最终 retro 无新票后按本节手工收口；**未声明或写 `- **母票收口**：末张子票 L1` = 默认**（最后一张子票 L1 收完最后一票立即按本节收口）。`check_ledger.py` / `gate.sh ledger` 全仓体检只对声明 `Lead` 的母票豁免「spec 母票可收口」ERROR（输出 `[INFO]`，exit 0），默认形态仍 ERROR。Lead 在 retro 先行波次派末张子票时，须把该声明写进母票正文 `## 拍板记录`（**机器豁免只认母票正文**；`check_ledger.py` 不读派发 prompt），并在派发 prompt 的「母票收口声明」槽位同步写明（[orchestration.md](orchestration.md) §3 主模板）。只写 prompt 槽位而未写正文时 `gate.sh ledger` 仍报 ERROR（exit 1）——子票 L1 仍不自行关闭母票，回报 Lead 补正文声明后再由 Lead 收口。母票标准的两行机器可读字段：
+
+```markdown
+## 拍板记录
+
+- **母票收口**：Lead（最终 retro 后）
+- **合并授权**：不需要（母票无 PR，不以合并落地）
+```
+
+0. **先跑台账体检**：`./scripts/gate.sh ledger`（默认 `--strict`，error 级即退出 1），按报告清掉悬空承诺（docs 里指向已关闭票的「后续票」）与过期的 `needs-triage`，再开始收口；`[INFO] spec 母票声明由 Lead 收口` 是提示而非 ERROR，确认母票收口时点与声明一致。
+1. **清点差异**：逐条核对 **ADR 每条决策 + spec 的 Implementation Decisions / Testing Decisions / Out of Scope**（以及相关契约声称行为），分成三类——已交付（给出票号 / 提交 / 测试）、已被后续决策推翻或收窄（引用 ADR / spec / PR，并在母票留评论）、不跟踪（写明理由，遵守 §0「不跟踪的写明不跟踪理由」）。
+2. **写收口评论**：沿用 §6 模板（交付 / 已知限制 / 提交 / CI / PR / 验证 / 审查），另加「spec 逐条符合性」与差异清单，并满足下面「收口评论四要素（#1298）」的四项；最后一张收口复核子票已在母票留下逐条 AC 证据 / 完整符合性表时，按下面「收口复核证据的复用与增量核对」引用它并做增量核对，不重抄整张表；参考 #120 的关闭评论。
 3. **关闭母票**：**两步走**——先 `gh issue comment <spec> --body-file <收口评论文件>`，再 `gh issue close <spec>`（与 §6 同一理由：`gh issue close --comment` 在 issue 已被 auto-close 时静默丢评论）。母票不作为长期真相源留在 backlog——真相源是契约 / ADR / 文档；遗留的 `ready-for-agent` 等标签会让后续 agent 把已完成的 spec 当成待实现任务。
 4. **先有票再关**：仍想做的事必须先有票（或明确的 out-of-scope 记录），否则不允许关闭母票。
 
@@ -297,9 +310,27 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 - **勾 AC**：按 §6「关闭前勾选验收标准」直接改 issue 正文（`gh issue edit <spec> --body-file <已勾副本>` 或网页），只勾有证据的、真机或待证项保留 `- [ ] ⏳`——R6 会回溯最近 7 天关闭的票（母票同样在内），别留未勾且未标 `⏳` 的项。
 - **验证标记不适用**：`.cache/review/<spec>-*.done` 是 PR 收尾物证，母票没有 PR，不写、也不在报告里声称有。
-- **合并授权写「不需要」**：母票正文的 `## 拍板记录` 里合并授权一行写 `不需要（母票无 PR，不以合并落地）`，避免 `check_ledger.py --authorization` 的语义被误读成 manual 空等。
+- **合并授权写「不需要」**：母票正文的 `## 拍板记录` 里合并授权一行写 `不需要（母票无 PR，不以合并落地）`；`check_ledger.py --authorization` 解析为 `not_required`（不是 `unrecognized`；#1298），`closeout.sh` 与 `pr-create.sh --auto-merge` 对 `not_required` 显式拒绝且绝不 arm auto-merge——母票不走 `closeout.sh`。
 - **评论与关单仍按 §6 两步走**：先 `gh issue comment`，再 `gh issue close <spec>`；不要用 `gh issue close --comment`。
 - 母票收口可由 Lead 派一个专门的收口子智能体执行（#786 实测 6 min），但它是**只读审计 + 关单**角色，产出是评论与勾选，不是 PR。
+
+#### 收口评论四要素（#1298）
+
+母票收口评论（无论由最后一张收口复核子票写完整表、母票评论引用它，还是母票评论补写完整表）必须含以下四项，缺一不可——2026-12-30 #1291 收口实测在 ②③④ 三项出缺口：
+
+1. **完整符合性表**：逐条覆盖 **ADR 决策 + spec 的 Implementation Decisions / Testing Decisions / Out of Scope**（以及相关契约声称行为），每行都有落地证据（子票 / 提交 / 测试）或差异去向；表结构按下面「决策逐条符合性表 + 差异清单」。只列 AC 表 + ADR 表不够（#1291 缺 spec Implementation / Testing Decisions 与 Out of Scope 的逐条表）。
+2. **差异清单**：每行必须有后续票号，或按 §0 写「不跟踪 + 理由」；**不允许留空，也不允许只写「留待后续独立票」而无票号**（#1291 的 ADR D4 编译期穷尽检查、D3 命名归一均因此形成漏洞，事后补开 #1296/#1297）。
+3. **CI 行逐子票现取**：CI 行对各子票（本波涉及的子票）的 squash sha 逐张现取 **`./scripts/wait-ci.sh --status --sha <squash-sha>`** 单次快照；**禁止复制子票关闭评论或旧快照**（#1291 把 #1292 已 `success` 的 main run 写成 `in_progress`）。exit 3（`in_progress`）或 exit 2（无 run / 取数错误）按实记录并交 Lead 复核；docs-only 子票按 §6「CI 行按实写」写「无 run（docs-only 预期）」；不等待 main CI（§5）。逐子票枚举命令（sha 行取自本地 `main`，需先 `git pull --ff-only`；本地未 pull 时直接传 GitHub 上完整 40-hex squash sha）：
+
+   ```bash
+   for n in <子票号…>; do
+       sha="$(git log --first-parent --format=%H --grep="(#$n):" -n 1 main)"
+       ./scripts/wait-ci.sh --status --sha "$sha"
+       printf '  ^ #%s exit=%s\n' "$n" "$?"
+   done
+   ```
+
+4. **增量核对段**：单列「增量核对」小节，写收口复核评论（或完整表快照）之后合并的提交 sha / 票号 / 对 AC 的影响；**无新增提交也写核对结论**（如「无新增合并提交」），枚举命令见下面「增量核对（评论之后合并的提交）」。
 
 #### 收口复核证据的复用与增量核对
 
@@ -318,17 +349,20 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 #### 决策逐条符合性表 + 差异清单（#424 AC4）
 
-收口记录里的「spec 逐条符合性」必须是**一张逐条核对表**，不是自然段落：ADR 的每条决策、契约里每条声称的行为，都要能落到「子票 / 提交 / 测试」或「后续票」，没有第三种归宿（#410 的收口评论就是这个形态，只是当时属临时发挥）。默认由最后一张收口复核子票的收口复核评论承载这张表（母票收口评论按上面「收口复核证据的复用与增量核对」引用，不重写；复核评论无完整表时由母票收口评论补写一份）。模板：
+收口记录里的「spec 逐条符合性」必须是**一张逐条核对表**，不是自然段落：ADR 的每条决策、契约里每条声称的行为、spec 的 Implementation Decisions / Testing Decisions / Out of Scope 每一条，都要能落到「子票 / 提交 / 测试」或「后续票」，没有第三种归宿（#410 的收口评论就是这个形态，只是当时属临时发挥）。默认由最后一张收口复核子票的收口复核评论承载这张表（母票收口评论按上面「收口复核证据的复用与增量核对」引用，不重写；复核评论无完整表时由母票收口评论补写一份）。模板：
 
 | 决策 / 声称行为 | 来源 | 落地（子票 / 提交 / 测试） | 差异或后续票 |
 |---|---|---|---|
 | 回报交易日不一致 ⇒ 报错 + 主动登出 | 《帧契约：TD 数据同步》§3、§7；ADR 0049 决策 5 | 无子票 AC 覆盖 | 未落地 → #423（#416 收口时发现） |
 | 某个决策落在一张子票里 | ADR NNNN 决策 N | #NNN（提交 `<sha7>`，测试名 `<test>`） | 无 |
+| 某条实现决策落在一张子票里 | spec #NNNN Implementation Decisions N | #NNN（提交 `<sha7>`，测试名 `<test>`） | 无 |
+| 某条测试决策已落地 | spec #NNNN Testing Decisions N | #NNN（测试名 `<test>`） | 无 |
+| 某条 Out of Scope 明确不跟踪 | spec #NNNN Out of Scope N | 无 | 不跟踪（§0：理由…） |
 | 某条行为被收窄 | spec 用户故事 N | #NNN | 已收窄，理由写在母票评论并链 ADR |
 
 判据来自 #416 的漏网形态：**子票 AC 覆盖不到的决策，只有逐条对照才会在收口时暴露**——ADR 0049 决策 5 的「回报交易日不一致 ⇒ 报错 + 主动登出」没有任何子票 AC 覆盖，收口时才发现，只能补开 #423。因此拆票时每条决策至少落一张子票 AC（[issue-tracker.md](issue-tracker.md)「拆票」），收口时逐行核对：**差异列的每一行要么有后续票号，要么按 §0 写明不跟踪理由**，不允许留空。
 
-> **什么时候该想起这一节**：每次关闭一张实现票之前跑 `./scripts/gate.sh ledger` —— 它会直接点名「哪张 spec 母票的子票已经全关、母票还开着」。不要靠记忆判断「这是不是最后一张子票」。
+> **什么时候该想起这一节**：每次关闭一张实现票之前跑 `./scripts/gate.sh ledger` —— 它会直接点名「哪张 spec 母票的子票已经全关、母票还开着」。不要靠记忆判断「这是不是最后一张子票」。若母票 `## 拍板记录` 声明 `母票收口：Lead`，台账只输出 `[INFO]`（不报 ERROR，exit 0）；子票 L1 仍不自行收口，交 Lead 按声明时点处理。
 >
 > 动机：#41（dzsysmon spec）的 13 张子票于 2026-10-24 全部关闭，母票却一直开放到 2026-10-26 才被发现；#153（BarStrategy v1）的 12 张子票于 2026-10-30 全关，母票同样还开着——同一形态第二次发生（issue #213）。本流程原先只覆盖「单票 → 关本票」（mattpocock 原版 `implement-spec` 靠 integration branch 的 PR 关闭 spec，本仓改成一票一 PR 后该机制丢失）。
 
@@ -389,7 +423,7 @@ AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，�
 - **`wait_agent` 不适用上面的分段口径**：完成 / 消息会**立即唤醒**，宿主上限 3,600,000ms 远大于 `job_output`；串行波没有可并行的只读准备时 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒），**不要用 300s 步长轮询**——波 763 实测 root 88 次 `wait_agent` / 77 次超时，根因就是把 `job_output` 的 120–180s 分段口径外推到了这里。**超时 ≠ 失败**：先 `list_agents` 确认子代理还在树上；处置判据见 [orchestration.md](orchestration.md) §1「等，不轮询」（详述在该处，本条不重复）。
 - **仓内搜索用 `git grep`（#289 AC8）**：它只扫版本控制内文件，天然跳过 `build/`、`install/`、`.cache/`。`grep -rn --include=*` 全仓跑会把编译产物与缓存一起扫（#253 实测单次 131.8s，`find .cache` 另花 94.2s）；要搜运行产物就显式给 `.cache/` 子目录（规模风险与限定判据见 [AGENTS.md](../../AGENTS.md) §五「本机沙箱」）。
 - **跨调用文件与缓存**：每次 bash 调用的 `/tmp` 相互隔离，跨调用产物写 `.cache/`（已 gitignore）；`~/.conan2` / `~/.cache/gh` / `~/.npm` 只读时相关脚本已回退仓库 `.cache/`，仍被拒时一次性申请更高权限，不要反复重试。
-- **权限与交接**：会话从 `read-only` 转执行（写文件 / commit / push）前请用户切回一次 `workspace-write`，不要逐操作申请 escalation；`handoff` 文档写 `.cache/handoff/`（`/tmp` 不可跨会话）。**环境断言必须带取证**（二进制 mtime/hash、端口、进程、配置路径的取得命令与时间），读方据此先复核再行动——反例（#509）：handoff 写了「启动栈已含新二进制」但 install 产物 mtime 10:41 早于 #508 合并 12:21，该断言不成立且无取证（机制见 #515）；同会话 turn1 也**没读** handoff，107 分钟后才拿到隔离栈 recipe、此前误称「本环境无真实 CTP 账户」。
+- **权限与交接**：会话从 `read-only` 转执行（写文件 / commit / push）前请用户切回一次 `workspace-write`，不要逐操作申请 escalation；`handoff` 文档写 `.cache/handoff/`（`/tmp` 不可跨会话）。**环境断言必须带取证**（二进制 mtime/hash、端口、进程、配置路径的取得命令与时间）；编译器断言取实际构建编译器（`grep -m1 '^CMAKE_CXX_COMPILER:' build/linux/x86_64/Release/CMakeCache.txt` 或 `build/linux/x86_64/Release/compile_commands.json` 首条命令），**不用 PATH 默认 `g++`**（#1298），读方据此先复核再行动——反例（#509）：handoff 写了「启动栈已含新二进制」但 install 产物 mtime 10:41 早于 #508 合并 12:21，该断言不成立且无取证（机制见 #515）；同会话 turn1 也**没读** handoff，107 分钟后才拿到隔离栈 recipe、此前误称「本环境无真实 CTP 账户」。
 - **不要自建后台进程**：DSH 在工具调用结束时回收直接 fork 的孙进程（实测 `setsid` 子进程也活不过调用边界），后台等待一律用 `run_in_background`。
 - **每个 bash 调用是独立 PID namespace（#509 实测）**：跨调用 `ps` / `pgrep` 看不到宿主栈与兄弟调用起的进程，「查不到」不等于「没在跑」；`run-dev.sh --stop` / `run-dev.ps1 -Stop` 也只在目标 `DZTRADER_HOME` 且当前命名空间内可证归属的进程上生效，看不到/停不到别处调用起的进程，只有显式 `--stop --all` / `-Stop -All` 才是全局逃生口（#1152）。因此（a）验证栈必须用 `run_in_background` 作业持有生命周期、收尾 `job_kill`（作业 id 在会话里可寻址）；（b）杀本沙箱进程用 `pgrep -x <exe>`，`pgrep -f` 会命中自身命令行；`kill $(pgrep -f …)` 实测误杀沙箱内 PID 1（#509）；（c）宿主栈（如用户自己在跑的 8080）agent 既停不了也重启不了——需要它的二进制更新时，隔离验证栈自己从 `build/` 取，别指望 `run-dev --stop` 跨调用生效。
 - **隔离验证栈（宿主占着 `install/` 时，唯一可用的实机验证路径；#509 / #1135）**：宿主 dev 栈运行时不要覆盖 `install/`（运行中的 ELF 不可替换、且会新旧混用）；入口是受版本控制的 `./scripts/verify-stack.sh`（`start|stop|status|clean`，**`--help` 是选项、输出 key、环境变量与退出码的唯一维护处**）。`start` 从 `build/` 暂存到 `.cache/verify_run/` 并派生 `.cache/verify_home/`：端口默认 8081（`--port` 可配）、**拒绝 8080**、默认随机生成非默认 `admin.password`（`--pass` 可覆盖；留在默认口令 `88888888` 时 webui 启动会把该账户置 `must_change_password=1`，`apps/webui/main.cpp`，Playwright 登录会被强制改密弹窗拦住）、强制 `auto_login.enabled=false`（删 section 会恢复默认自动登录）、DB 只读快照后重置 admin 口令哈希；只写这两个 `.cache/` 子目录，**不碰 `install/`、8080 或受版本控制的路径**。`start` 在前台持有 `dztraderd`（DSH 用 `run_in_background` 作业持有），收尾 `./scripts/verify-stack.sh stop && ./scripts/verify-stack.sh clean` 并确认端口不再监听；需要把 td 账户标为 Ready 时用 `dz_live_cli account-ready`（注入命令示例见 `scripts/live/README.md`）。前端验证用 Playwright/curl 打独立端口，深浅色与失败态都实测。**注意 install/ 产物可能落后于 HEAD**——见 #515，先用 `sha256sum` 对比 build/install 再决定是否需重建。**验收 / 取证票需要新 `build/`、`web/` 产物时先 `./scripts/gate.sh build`**（或按 #515 确认现有 `build/` 与 HEAD 等价）；`gate.sh closing` 只在取证与审查收敛、所有修复 commit 提交后的最终 HEAD 跑一次（规则本体见 §2 #711）；取证期间（审查冻结前）用 `gate.sh frontend` / `build --target` / `preflight --only` 内循环；审查冻结期间仍按 §2 #711 只跑 `preflight --only`。未显式指定 `--chrome`/`CHROME_PATH` 时 smoke-ui 先探 Playwright 缓存 Chromium、再探系统安装位置（Linux `$HOME/.cache/ms-playwright/chromium-*/chrome-linux/chrome`；Windows `%LOCALAPPDATA%\ms-playwright\chromium-*\chrome-win\chrome.exe`）；无系统 Chrome 时可配隔离验证栈，或显式给 `--chrome`：`./scripts/gate.sh smoke-ui --base http://127.0.0.1:8081 --user admin --pass <verify_home 配置的口令> --chrome <path>`（`--base` 打隔离栈端口，`--user`/`--pass` 用 verify_home 配置的账户与口令）。**`gate: SKIPPED` ≠ 已检查**：它只说明前置缺项、什么都没验，报告必须写清缺项与后续票，不得把 SKIP 当验收结论。

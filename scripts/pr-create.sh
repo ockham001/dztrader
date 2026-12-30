@@ -24,7 +24,8 @@
 #   1) 标题：python3 scripts/check_commit_subject.py --subject "$TITLE"（前缀 / 长度 / closing keyword）
 #   2) 正文：python3 scripts/check_commit_subject.py --pr-body-file "$BODY"（closing keyword）
 #   3) `--auto-merge` 时先读该票授权（check_ledger.py --issue <n> --authorization）：
-#      无法识别 → 拒绝（exit 1，不建 PR）；manual → 不 arm；auto → 再校验仓库设置后 arm。
+#      无法识别 / not_required（spec 母票「不需要」）→ 拒绝（exit 1，不建 PR）；
+#      manual → 不 arm；auto → 再校验仓库设置后 arm。
 #   4) 两道守卫全绿才 `gh pr create --title ... --body-file ... "$@"`（其余参数原样透传，
 #      gh 输出直通）；`--auto-merge` 时创建后用 gh 输出里的 PR 编号 arm。
 #   5) 任一守卫失败 → exit 1 且**不调用 gh pr create**（--selftest 覆盖）；auto-merge 未启用
@@ -162,7 +163,7 @@ run_selftest() {
 
     printf 'Part of #617\n\n正文里没有 closing keyword。\n' >"$SELFTEST_TMP/good-body.md"
     printf 'body\n\nCloses #617\n' >"$SELFTEST_TMP/bad-body.md"
-    # 三种授权形态（check_ledger.py --authorization 的输入）：auto / manual / 无法识别。
+    # 四种授权形态（check_ledger.py --authorization 的输入）：auto / manual / not_required / 无法识别。
     printf '%s' '{"number":617,"title":"chore(#617): selftest","state":"OPEN",
         "body":"## 拍板记录\n\n- **合并授权**：auto\n","labels":[{"name":"ready-for-agent"}]}' \
         >"$SELFTEST_TMP/issue-auto.json"
@@ -172,6 +173,9 @@ run_selftest() {
     printf '%s' '{"number":617,"title":"chore(#617): selftest","state":"OPEN",
         "body":"## 拍板记录\n\n- **来源**：#574 复盘\n","labels":[{"name":"ready-for-agent"}]}' \
         >"$SELFTEST_TMP/issue-noauth.json"
+    printf '%s' '{"number":617,"title":"chore(#617): selftest","state":"OPEN",
+        "body":"## 拍板记录\n\n- **合并授权**：不需要（母票无 PR，不以合并落地）\n","labels":[{"name":"ready-for-agent"}]}' \
+        >"$SELFTEST_TMP/issue-not-required.json"
 
     local fails=0 SELFTEST_LAST_RC=0
     local TITLE_OK="chore(#617): closeout entry"
@@ -247,6 +251,19 @@ run_selftest() {
     selftest_case "授权无法识别 → 拒绝且不建 PR" 1 "create" 0 \
         --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
         --auto-merge --base main --head "$HEAD_OK"
+
+    # #1298：not_required（spec 母票）不得走 PR/auto-merge 路径；错误须指向 spec 收口。
+    SELFTEST_ISSUE_JSON="issue-not-required.json"
+    SELFTEST_ALLOW_AUTO_MERGE="true"
+    selftest_case "not_required（spec 母票）→ 拒绝且不建 PR" 1 "create" 0 \
+        --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    if grep -q "not_required" "$SELFTEST_TMP/err" && grep -q "spec 母票" "$SELFTEST_TMP/err"; then
+        echo "selftest ok [not_required 错误指向 spec 母票收口]"
+    else
+        echo "selftest FAIL [not_required 错误必须含 not_required / spec 母票]" >&2
+        fails=$((fails + 1))
+    fi
 
     SELFTEST_ISSUE_JSON="issue-auto.json"
     SELFTEST_ALLOW_AUTO_MERGE="false"
@@ -443,6 +460,8 @@ if [ "$AUTO_MERGE" -eq 1 ]; then
         echo "error: cannot arm auto-merge: issue #$ISSUE has no recognizable merge authorization" >&2
         echo "       add '- **合并授权**：auto' (conditional merge) or '- **合并授权**：manual'" >&2
         echo "       to the '## 拍板记录' section of #$ISSUE, then re-run" >&2
+        echo "       (spec 母票无 PR 落地写 '- **合并授权**：不需要（母票无 PR，不以合并落地）'，" >&2
+        echo "       not_required 不走 pr-create/closeout，按 ticket-closeout §6 手工收口)" >&2
         exit 1
     fi
     rm -f "$auth_err"
@@ -470,8 +489,14 @@ if [ "$AUTO_MERGE" -eq 1 ]; then
         manual)
             echo "pr-create: merge authorization for #$ISSUE is manual; PR will not be armed" >&2
             ;;
+        not_required)
+            echo "error: issue #$ISSUE merge authorization is not_required (spec 母票无 PR，不以合并落地);" >&2
+            echo "       pr-create --auto-merge is not applicable — spec 母票按 ticket-closeout §6 手工收口，不要走 PR/closeout" >&2
+            echo "       (PR is NOT created yet; nothing to clean up)" >&2
+            exit 1
+            ;;
         *)
-            echo "error: unexpected merge authorization '$MERGE_AUTHORIZATION'; expected auto / manual" >&2
+            echo "error: unexpected merge authorization '$MERGE_AUTHORIZATION'; expected auto / manual / not_required" >&2
             exit 2
             ;;
     esac

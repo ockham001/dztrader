@@ -8,6 +8,9 @@
    docs/agents/ticket-closeout.md §6「spec 母票收口」）。两种标题形态都要认：`[spec]`
    是历史主力，但 #731 / #763 / #786 用的是 `spec: ...`——只认前者会让最近三波的母票
    静默漏点名（#786 就是 #793 收尾交接人工发现的，2026-12-12 retro 取证）。
+   **例外（#1298）**：母票 `## 拍板记录` 声明 `- **母票收口**：Lead（最终 retro 后）`
+   时不报 ERROR（只输出 `[INFO]` 提示），由 Lead 在最终 retro 无新票后按 §6 收口；
+   未声明或写 `- **母票收口**：末张子票 L1` 仍是默认（最后一张子票 L1 立即收口）。
 2. **悬空承诺**：活跃文档里出现「后续票 / 待实现 / 由 #N 提供 …」类承诺，但该 issue 已关闭
    ——文档仍在承诺一件已关票的事。收尾期（`--issue <n> --closing`）在关单**前**就预检
    指向本票的同类承诺语气（#1054），见下。
@@ -33,10 +36,12 @@
                     提示提交前改为「已交付 / 现状描述」。closeout 第 1 步调用；不加该
                     开关时 `--issue <n>` 行为不变（开工检查仍只做 R4/R6，docs 允许写
                     「后续票 #n」）。
-  --authorization   与 --issue 连用：把 `## 拍板记录` 里的合并授权解析成 `auto` / `manual`
-                    打到 stdout，供 closeout 决定是否 arm auto-merge。缺失/无法识别时
-                    打印补救文案并退出 1。识别口径：显式 `合并授权：auto|manual`，或
-                    旧式条件式语句（「通过即合并关单」→ auto、「先不合并」→ manual）。
+  --authorization   与 --issue 连用：把 `## 拍板记录` 里的合并授权解析成 `auto` / `manual` /
+                    `not_required` 打到 stdout，供 closeout 决定是否 arm auto-merge。
+                    `not_required` 对应 spec 母票的 `不需要`（无 PR 落地；closeout 对
+                    `not_required` 显式拒绝且绝不 arm）。缺失/无法识别时打印补救文案并退出 1。
+                    识别口径：显式 `合并授权：auto|manual|不需要`，或旧式条件式语句
+                    （「通过即合并关单」→ auto、「先不合并」→ manual）。
   --validate-body <file>
                     校验一份将用于 `gh issue create` 的正文：必须有非空 `## 拍板记录`
                     （与 R4 同口径）+ 至少一条 `- [ ]` AC。供 `scripts/issue-create.sh`
@@ -49,7 +54,7 @@
   python3 scripts/check_ledger.py --ac-window-days 14   # R6 关闭票回溯窗口
   python3 scripts/check_ledger.py --issue 617 --strict  # 票级台账（R4/R6）
   python3 scripts/check_ledger.py --issue 617 --closing --strict  # 收尾期悬空承诺预检
-  python3 scripts/check_ledger.py --issue 617 --authorization   # 输出 auto / manual
+  python3 scripts/check_ledger.py --issue 617 --authorization   # 输出 auto / manual / not_required
   python3 scripts/check_ledger.py --validate-body .cache/body.md  # 开票前正文校验
   python3 scripts/check_ledger.py --selftest   # 只跑纯函数自测（不联网）
 
@@ -186,8 +191,31 @@ SELFTEST_LEDGER_AUTH = [
     ),
     # 段的内部结构（### 子标题）不影响解析。
     ("## 拍板记录\n\n### 合并授权\n\n- 条件式：通过即合并关单\n", "auto"),
+    # #1298 / 中途 retro C-1：spec 母票无 PR 落地写「不需要」（ticket-closeout §6）；
+    # 旧实现判 unrecognized，补救文案诱导往母票写 auto/manual。#1291 正文是实际形态。
+    ("## 拍板记录\n\n- **合并授权**：不需要（母票无 PR，不以合并落地）\n", "not_required"),
+    ("## 拍板记录\n\n- **合并授权**：不需要（spec 母票无 PR，不以合并落地；"
+     "按仓库 spec 收口流程处理）。\n", "not_required"),
+    ("## 拍板记录\n\n- **合并授权**：无需\n", "not_required"),
+    ("## 拍板记录\n\n- **合并授权**：不适用（spec 母票）\n", "not_required"),
+    ("## 拍板记录\n\n- **合并授权**：not_required\n", "not_required"),
+    # 条件式授权句里出现「不需要人工等待」仍是 auto，不误判 not_required。
+    ("## 拍板记录\n\n- **合并授权**：CI 绿即合并关单，不需要人工等待\n", "auto"),
     ("## 拍板记录\n\n- **来源**：#574 复盘\n", "unrecognized"),
     ("# 背景\n\n正文\n", "missing"),
+]
+
+# spec 母票收口声明（#1298 / 最终 retro C-1）：`## 拍板记录` 的 `母票收口` 字段与
+# `合并授权` 同段同风格。只有显式 `Lead` 开头才豁免全仓体检的「spec 母票可收口」ERROR；
+# 未声明 / `末张子票 L1` = 现状（最后一张子票 L1 按 §6 立即收口），不改变默认行为。
+SELFTEST_SPEC_CLOSEOUT = [
+    ("## 拍板记录\n\n- **母票收口**：Lead（最终 retro 后）\n", "lead"),
+    ("## 拍板记录\n\n- **母票收口**：Lead\n", "lead"),
+    ("## 拍板记录\n\n### 母票收口\n\n- Lead（最终 retro 后）\n", "lead"),
+    ("## 拍板记录\n\n- **母票收口**：末张子票 L1\n", "l1"),
+    ("## 拍板记录\n\n- **合并授权**：auto\n", "unset"),
+    ("# 背景\n\n正文\n", "unset"),
+    ("## 拍板记录\n\n- **母票收口**：随便写的\n", "unrecognized"),
 ]
 
 # `--validate-body`（issue-create.sh 复用）：非空拍板记录 + 至少一条 `- [ ]` AC。
@@ -218,8 +246,8 @@ def r4_hint_lines() -> list[str]:
     问一次（用户刚发命令，在线概率最高）或直接补写。
     """
     return [
-        "提示：在 issue 正文补「## 拍板记录」段（含 `合并授权：auto` 或 `manual`），"
-        "回填后本项归零（triage-labels.md「拍板闭环」）",
+        "提示：在 issue 正文补「## 拍板记录」段（含 `合并授权：auto` 或 `manual`；"
+        "spec 母票写 `不需要`），回填后本项归零（triage-labels.md「拍板闭环」）",
         f"      {R4_RECOVERY_HINT}",
     ]
 
@@ -427,6 +455,9 @@ def ledger_section_lines(body: str) -> list[str] | None:
 # 合并授权解析（#617）：closeout 用它决定是否 arm auto-merge。显式 token（issue-create.sh 的
 # 模板写法）优先；旧式条件式叙述作为兼容路径——历史票的「通过即合并关单」必须判 auto。
 AUTH_TOKEN_RE = re.compile(r"^[（(\s]*([a-zA-Z]+)")
+AUTH_NOT_REQUIRED_TOKEN_RE = re.compile(r"^(?:not[_\s-]?required|n/?a)(?![a-z0-9])", re.IGNORECASE)
+AUTH_NOT_REQUIRED_PREFIXES = ("不需要", "无需", "不适用")
+AUTH_NOT_REQUIRED_HINTS = ("不需要", "无需", "不适用", "不以合并落地")
 AUTH_AUTO_HINTS = ("即合并", "即 squash", "通过即", "合并关单", "自动合并", "auto")
 AUTH_MANUAL_HINTS = ("先不合并", "不 arm", "手工合并", "人工合并")
 
@@ -462,20 +493,25 @@ def _authorization_value(section: list[str]) -> str | None:
 def authorization_state(body: str) -> str:
     """解析 `## 拍板记录` 里的合并授权（纯函数，不联网）。
 
-    返回 'auto' / 'manual' / 'missing' / 'unrecognized'：
+    返回 'auto' / 'manual' / 'not_required' / 'missing' / 'unrecognized'：
 
     - `auto`：条件式合并授权（CI 绿 + 双轴审查通过即合并关单），closeout 会 arm auto-merge
     - `manual`：先不合并（PR 留给用户审），closeout 只建 PR
+    - `not_required`：spec 母票无 PR 落地（`不需要` / `无需` / `不适用` / `not_required`，
+      见 ticket-closeout §6）；closeout 显式拒绝且绝不 arm auto-merge（#1298）
     - `missing`：正文没有 `## 拍板记录`（或该段为空）
     - `unrecognized`：段在，但没有可信的「合并授权」语句
 
     判定顺序：
       1) 段内第一个含「合并授权」的行，取其后缀值（去 markdown 强调与冒号）
       2) 值以 `auto` / `manual` 开头 → 直接取（新建票的机器可读形态）
-      3) 兼容旧式叙述：同时出现「先不合并」与「即合并 / 合并关单」时判 auto——那是
+      3) 值以 `not_required` / `n/a` 或 `不需要` / `无需` / `不适用` 开头 → not_required
+      4) 兼容旧式叙述：同时出现「先不合并」与「即合并 / 合并关单」时判 auto——那是
          「条件式授权 + 用户要自己看时改不合并」的逃生说明（#617 自己的正文即此形态），
          只有「先不合并」出现时才是 manual
-      4) 两种信号都没有 → unrecognized（closeout 拒绝，要求补机器可读授权）
+      5) 值里出现「不需要」等 not_required 提示词 → not_required（在旧式 auto/manual
+         提示之后判，避免「CI 绿即合并关单，不需要人工等待」被误判）
+      6) 以上信号都没有 → unrecognized（closeout 拒绝，要求补机器可读授权）
     """
     section = ledger_section_lines(body)
     if section is None:
@@ -493,12 +529,85 @@ def authorization_state(body: str) -> str:
     token_match = AUTH_TOKEN_RE.match(lowered)
     if token_match and token_match.group(1) in ("auto", "manual"):
         return token_match.group(1)
+    if AUTH_NOT_REQUIRED_TOKEN_RE.match(lowered):
+        return "not_required"
+    if value.startswith(AUTH_NOT_REQUIRED_PREFIXES):
+        return "not_required"
     auto_hint = any(hint in lowered for hint in AUTH_AUTO_HINTS)
     manual_hint = any(hint in lowered for hint in AUTH_MANUAL_HINTS)
     if auto_hint:
         return "auto"
     if manual_hint:
         return "manual"
+    if any(hint in lowered for hint in AUTH_NOT_REQUIRED_HINTS):
+        return "not_required"
+    return "unrecognized"
+
+
+# spec 母票收口声明（#1298 / 最终 retro C-1）：与 `合并授权` 同段同风格，字段名 `母票收口`。
+# 只有显式 `Lead` 开头才豁免全仓体检的 ERROR；未声明 / `末张子票 L1` 走默认（末张子票 L1
+# 收口）；无法识别按不豁免处理，避免误放过未授权提前关闭母票的形态。
+LEAD_CLOSEOUT_RE = re.compile(r"^lead(?![a-z])", re.IGNORECASE)
+L1_CLOSEOUT_RE = re.compile(r"^(?:末张子票|子票|l1|last child)(?![a-z0-9])", re.IGNORECASE)
+
+
+def _spec_closeout_value(section: list[str]) -> str | None:
+    """从拍板记录段里取「母票收口」字段的值；找不到返回 None。
+
+    字段标签必须出现在行首（`- **母票收口**：...` / `- 母票收口：...`）或 `### 母票收口`
+    子标题块，避免正文叙述里顺带出现的同名字样被误判成声明。
+    """
+    for index, line in enumerate(section):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        if stripped.startswith("#"):
+            if "母票收口" not in stripped:
+                continue
+            for follow in section[index + 1:]:
+                follow_stripped = follow.strip()
+                if not follow_stripped:
+                    continue
+                if follow_stripped.startswith("#"):
+                    return ""
+                return follow_stripped
+            return ""
+        candidate = stripped.lstrip("-*+ \t").strip()
+        if candidate.startswith(("**", "＊")):
+            candidate = candidate.lstrip("*＊").strip()
+        label, sep, rest = candidate.partition("：")
+        if not sep:
+            label, sep, rest = candidate.partition(":")
+        if sep and label.strip("*＊ ") == "母票收口":
+            return rest.lstrip(" *＊：:　`").strip()
+    return None
+
+
+def spec_mother_closeout_state(body: str) -> str:
+    """解析 spec 母票 `## 拍板记录` 里的 `母票收口` 声明（纯函数，不联网）。
+
+    返回 'lead' / 'l1' / 'unset' / 'unrecognized'：
+
+    - `lead`：`- **母票收口**：Lead（最终 retro 后）`（以 `Lead` 开头即可，如 `Lead`、
+      `lead 收口`）→ 最后一张子票 L1 不自行关闭母票，由 Lead 在最终 retro 无新票后按
+      ticket-closeout §6 收口；全仓体检不报「spec 母票可收口」ERROR
+    - `l1`：显式写 `末张子票 L1` → 默认行为（最后一张子票 L1 立即收口）
+    - `unset`：正文没有 `## 拍板记录` 段或没有 `母票收口` 字段 → 默认行为
+    - `unrecognized`：写了字段但无法识别归属 → 按默认（不豁免 ERROR），避免误豁免
+    """
+    section = ledger_section_lines(body)
+    if section is None:
+        return "unset"
+    value = _spec_closeout_value(section)
+    if value is None:
+        return "unset"
+    value = value.lstrip("-*+ \t").strip()
+    if not value:
+        return "unrecognized"
+    if LEAD_CLOSEOUT_RE.match(value):
+        return "lead"
+    if L1_CLOSEOUT_RE.match(value):
+        return "l1"
     return "unrecognized"
 
 
@@ -537,7 +646,9 @@ def fetch_issue(number: int) -> dict:
 
 AUTH_REMEDY = (
     "在「## 拍板记录」写机器可读授权：`- **合并授权**：auto`（CI 绿 + 双轴审查通过即合并关单）"
-    "或 `- **合并授权**：manual`（先不合并，PR 留给用户审）"
+    "或 `- **合并授权**：manual`（先不合并，PR 留给用户审）；spec 母票（无 PR 落地）写 "
+    "`- **合并授权**：不需要（母票无 PR，不以合并落地）`（解析为 not_required，"
+    "closeout.sh 显式拒绝且绝不 arm）"
 )
 
 
@@ -593,6 +704,12 @@ def selftest() -> None:
         if actual != expected:
             raise SystemExit(
                 f"selftest failed: expected authorization {expected} for {body!r}, got {actual}")
+    for body, expected in SELFTEST_SPEC_CLOSEOUT:
+        actual = spec_mother_closeout_state(body)
+        if actual != expected:
+            raise SystemExit(
+                f"selftest failed: expected spec-mother closeout {expected} for {body!r}, "
+                f"got {actual}")
     for body in SELFTEST_BODY_OK:
         problems = validate_issue_body(body)
         if problems:
@@ -624,7 +741,9 @@ def selftest() -> None:
     print(f"selftest OK: R4 恢复路径提示含 {' / '.join(R4_RECOVERY_KEYWORDS)}")
     print(f"selftest OK: R6 {len(SELFTEST_TICKS)} AC 勾选计数用例")
     print(f"selftest OK: 合并授权解析 {len(SELFTEST_LEDGER_AUTH)} 用例"
-          f"（auto / manual / missing / unrecognized）")
+          f"（auto / manual / not_required / missing / unrecognized）")
+    print(f"selftest OK: spec 母票收口声明 {len(SELFTEST_SPEC_CLOSEOUT)} 用例"
+          f"（Lead / 末张子票 L1 / 未声明 / 无法识别）")
     print(f"selftest OK: 开票正文校验 {len(SELFTEST_BODY_OK)} 通过 / "
           f"{len(SELFTEST_BODY_BAD)} 拒绝用例")
     print(f"selftest OK: 收尾悬空承诺 {len(SELFTEST_CLOSING_HITS)} 命中 / "
@@ -687,7 +806,7 @@ def single_issue_report(
     body = issue.get("body") or ""
     if authorization_only:
         authorization = authorization_state(body)
-        if authorization in ("auto", "manual"):
+        if authorization in ("auto", "manual", "not_required"):
             print(authorization)
             return 0
         print(f"error: issue #{number} has no machine-readable merge authorization "
@@ -753,12 +872,13 @@ def main() -> int:
                         help="与 --issue 连用：收尾期悬空承诺预检，命中指向本票的承诺语气即报"
                              " error（#1054）")
     parser.add_argument("--authorization", action="store_true",
-                        help="与 --issue 连用：输出该票的合并授权 auto / manual（closeout 用）")
+                        help="与 --issue 连用：输出该票的合并授权 auto / manual / not_required"
+                             "（closeout 用；not_required 为 spec 母票，closeout 显式拒绝且不 arm）")
     parser.add_argument("--validate-body", metavar="FILE",
                         help="校验将用于 gh issue create 的正文（R4 + 至少一条 AC；#617）")
     parser.add_argument("--selftest", action="store_true",
                         help="只跑纯函数自测（承诺正则 / 收尾悬空承诺 / R4 三态 / 授权 / "
-                             "正文 / R6；不联网）")
+                             "母票收口 / 正文 / R6；不联网）")
     args = parser.parse_args()
 
     if args.selftest:
@@ -782,13 +902,21 @@ def main() -> int:
     issues = fetch_open_issues(owner, name)
     now = datetime.now(timezone.utc)
 
-    closable = [
-        (it["number"], it["title"], it["subIssuesSummary"]["total"])
-        for it in issues
-        if is_spec_mother_title(it["title"])
-        and it["subIssuesSummary"]["total"] > 0
-        and it["subIssuesSummary"]["completed"] == it["subIssuesSummary"]["total"]
-    ]
+    closable = []
+    lead_closeout = []
+    for it in issues:
+        if not is_spec_mother_title(it["title"]):
+            continue
+        summary = it["subIssuesSummary"]
+        if summary["total"] <= 0 or summary["completed"] != summary["total"]:
+            continue
+        entry = (it["number"], it["title"], summary["total"])
+        # #1298：母票 ## 拍板记录 声明「母票收口：Lead（最终 retro 后）」时不报 ERROR，
+        # 只输出 [INFO] 提示，由 Lead 在最终 retro 无新票后收口；未声明/末张子票 L1 保持 ERROR。
+        if spec_mother_closeout_state(it.get("body") or "") == "lead":
+            lead_closeout.append(entry)
+        else:
+            closable.append(entry)
 
     stale = []
     for it in issues:
@@ -842,6 +970,11 @@ def main() -> int:
     for number, title, total in closable:
         print(f"  - #{number}（{total}/{total} 子票完成）{title}")
 
+    print(f"\n[INFO] spec 母票声明由 Lead 收口（{len(lead_closeout)}）")
+    for number, title, total in lead_closeout:
+        print(f"  - #{number}（{total}/{total} 子票完成）{title} "
+              f"→ 子票 L1 不要自行关闭，交 Lead 按 §6 收口")
+
     print(f"\n[ERROR] 悬空承诺：活跃文档引用已关闭 issue 的「后续票/待实现/由 #N 提供」（{len(dangling)}）")
     for rel, lineno, number, line in dangling:
         print(f"  - {rel}:{lineno} → #{number} 已关闭：{line[:120]}")
@@ -866,6 +999,9 @@ def main() -> int:
     print(f"\n== 结果：{verdict}（{errors} error, {warnings} warning）==")
     if errors:
         print("提示：spec 母票按 ticket-closeout §6 收口；悬空承诺改文档或重开票；")
+    if lead_closeout:
+        print("提示：声明「母票收口：Lead」的 spec 母票由 Lead 在最终 retro 无新票后按"
+              " ticket-closeout §6 收口；子票 L1 不要自行关闭母票。")
     if unticked:
         print("提示：关闭票前逐条勾选 AC（`- [x]`）；确实需人工/真机验证的项标 `- [ ] ⏳`，"
               "规则会跳过它（ticket-closeout §6「关闭前勾选验收标准」）")

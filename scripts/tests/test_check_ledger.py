@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -108,6 +109,215 @@ class MergeAuthorizationTest(unittest.TestCase):
         body = ("# 背景\n\n合并授权：auto（正文别处的叙述）\n\n"
                 "## 拍板记录\n\n- **来源**：#574\n")
         self.assertEqual(check_ledger.authorization_state(body), "unrecognized")
+
+    def test_not_required_for_spec_mother(self) -> None:
+        # #1298 / 中途 retro C-1：ticket-closeout §6 要求 spec 母票的拍板记录写
+        # `不需要（母票无 PR，不以合并落地）`；旧实现判成 unrecognized，补救文案还会
+        # 诱导往无 PR 的母票写 auto/manual。#1291 的实际写法也要能解析。
+        for body in (
+            "## 拍板记录\n\n- **合并授权**：不需要（母票无 PR，不以合并落地）\n",
+            "## 拍板记录\n\n- **合并授权**：不需要（spec 母票无 PR，不以合并落地；"
+            "按仓库 spec 收口流程处理）。\n",
+            "## 拍板记录\n\n- **合并授权**：无需\n",
+            "## 拍板记录\n\n- **合并授权**：不适用（spec 母票）\n",
+            "## 拍板记录\n\n- **合并授权**：not_required\n",
+        ):
+            self.assertEqual(check_ledger.authorization_state(body), "not_required", body)
+
+    def test_conditional_auto_wins_over_incidental_not_required_words(self) -> None:
+        # 条件式授权句里出现「不需要人工等待」是 auto，不是 not_required。
+        body = "## 拍板记录\n\n- **合并授权**：CI 绿即合并关单，不需要人工等待\n"
+        self.assertEqual(check_ledger.authorization_state(body), "auto")
+
+    def test_cli_authorization_not_required(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "bin").mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            issue = {
+                "number": 1291,
+                "title": "spec: fixture mother",
+                "state": "OPEN",
+                "body": "## 拍板记录\n\n- **合并授权**：不需要（母票无 PR，不以合并落地）\n",
+                "labels": [],
+            }
+            (repo / "issue.json").write_text(json.dumps(issue), encoding="utf-8")
+            gh = repo / "bin" / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "issue" ] && [ "${2:-}" = "view" ]; then\n'
+                '  cat "$FAKE_ISSUE_JSON"\n'
+                "  exit 0\n"
+                "fi\n"
+                'echo "unexpected gh invocation: $*" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = str(repo / "bin") + os.pathsep + env.get("PATH", "")
+            env["FAKE_ISSUE_JSON"] = str(repo / "issue.json")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--issue", "1291", "--authorization"],
+                capture_output=True, text=True, cwd=str(repo), env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "not_required")
+
+            # 无法识别仍拒绝，且补救文案给出 spec 母票的「不需要」形态（不诱导写 auto/manual）。
+            (repo / "issue.json").write_text(
+                json.dumps(dict(issue, body="## 拍板记录\n\n- **来源**：#574 复盘\n")),
+                encoding="utf-8",
+            )
+            bad = subprocess.run(
+                [sys.executable, str(SCRIPT), "--issue", "1291", "--authorization"],
+                capture_output=True, text=True, cwd=str(repo), env=env,
+            )
+            self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+            self.assertIn("spec 母票", bad.stderr)
+            self.assertIn("不需要", bad.stderr)
+            self.assertIn("not_required", bad.stderr)
+
+    def test_help_documents_not_required(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            capture_output=True, text=True, cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not_required", result.stdout)
+        self.assertIn("母票收口", result.stdout)
+
+
+class SpecMotherCloseoutTest(unittest.TestCase):
+    """#1298 / 最终 retro C-1：#1291 波次末张子票 L1 按台账 ERROR 自行提前关闭母票。
+
+    母票 `## 拍板记录` 声明 `- **母票收口**：Lead（最终 retro 后）` 时，全仓体检
+    （--strict / gate.sh ledger）不得再把母票可收口报成 ERROR；未声明或写 `末张子票 L1`
+    保持现状 ERROR（默认行为不变）。
+    """
+
+    def test_lead_declaration_states(self) -> None:
+        for body in (
+            "## 拍板记录\n\n- **母票收口**：Lead（最终 retro 后）\n",
+            "## 拍板记录\n\n- **母票收口**：Lead\n",
+            "## 拍板记录\n\n- 母票收口：lead 收口\n",
+            "## 拍板记录\n\n### 母票收口\n\n- Lead（最终 retro 后）\n",
+        ):
+            self.assertEqual(check_ledger.spec_mother_closeout_state(body), "lead", body)
+
+    def test_l1_unset_and_unrecognized_are_not_exempt(self) -> None:
+        self.assertEqual(
+            check_ledger.spec_mother_closeout_state(
+                "## 拍板记录\n\n- **母票收口**：末张子票 L1\n"),
+            "l1")
+        self.assertEqual(
+            check_ledger.spec_mother_closeout_state(
+                "## 拍板记录\n\n- **合并授权**：auto\n"),
+            "unset")
+        self.assertEqual(
+            check_ledger.spec_mother_closeout_state("# 背景\n\n正文\n"), "unset")
+        # 段外同名字段不算声明（与合并授权一样只在 ## 拍板记录 段内解析）。
+        self.assertEqual(
+            check_ledger.spec_mother_closeout_state(
+                "# 背景\n\n母票收口：Lead（最终 retro 后）\n\n## 拍板记录\n\n- **合并授权**：auto\n"),
+            "unset")
+        self.assertEqual(
+            check_ledger.spec_mother_closeout_state(
+                "## 拍板记录\n\n- **母票收口**：随便写的\n"),
+            "unrecognized")
+
+    def test_main_uses_closeout_state(self) -> None:
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        main_fn = next(
+            (node for node in ast.walk(tree)
+             if isinstance(node, ast.FunctionDef) and node.name == "main"),
+            None,
+        )
+        self.assertIsNotNone(main_fn, "check_ledger.py 缺少 main()")
+        calls = [
+            node for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "spec_mother_closeout_state"
+        ]
+        self.assertTrue(
+            calls, "main() 的 spec 母票筛选没有调用 spec_mother_closeout_state()")
+
+    def _run_full(self, declares_lead: bool) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "bin").mkdir()
+            (repo / "docs" / "components").mkdir(parents=True)
+            (repo / "docs" / "components" / "demo.md").write_text(
+                "现状描述\n", encoding="utf-8")
+            body = (
+                "## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n"
+                "- **合并授权**：不需要（母票无 PR，不以合并落地）\n"
+            )
+            if declares_lead:
+                body += "- **母票收口**：Lead（最终 retro 后）\n"
+            open_json = {
+                "data": {"repository": {"issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{
+                        "number": 1291,
+                        "title": "spec: fixture mother",
+                        "body": body,
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "labels": {"nodes": []},
+                        "subIssuesSummary": {"total": 2, "completed": 2},
+                    }],
+                }}}
+            }
+            (repo / "open.json").write_text(json.dumps(open_json), encoding="utf-8")
+            gh = repo / "bin" / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "repo" ] && [ "${2:-}" = "view" ]; then\n'
+                '  printf "ockham001/dztrader\\n"\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "api" ] && [ "${2:-}" = "graphql" ]; then\n'
+                '  case "$*" in\n'
+                "    *states:OPEN*) cat \"$FAKE_GH_OPEN_JSON\" ;;\n"
+                "    *) printf '%s\\n' '{\"data\":{\"repository\":{\"issues\":{\"nodes\":[]}}}}' ;;\n"
+                "  esac\n"
+                "  exit 0\n"
+                "fi\n"
+                'echo "unexpected gh invocation: $*" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            env = dict(os.environ)
+            env["PATH"] = str(repo / "bin") + os.pathsep + env.get("PATH", "")
+            env["FAKE_GH_OPEN_JSON"] = str(repo / "open.json")
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), "--strict"],
+                capture_output=True, text=True, cwd=str(repo), env=env,
+            )
+
+    def test_full_repo_exempts_lead_declared_mother(self) -> None:
+        result = self._run_full(True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("spec 母票可收口（0）", result.stdout)
+        self.assertNotIn("spec 母票可收口（1）", result.stdout)
+        self.assertIn("Lead", result.stdout)
+
+    def test_full_repo_keeps_error_for_undeclared_mother(self) -> None:
+        result = self._run_full(False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("spec 母票可收口（1）", result.stdout)
+
+    def test_selftest_covers_both_closeout_forms(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--selftest"],
+            capture_output=True, text=True, cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("母票收口", result.stdout)
+        self.assertIn("not_required", result.stdout)
 
 
 class SpecMotherTitleTest(unittest.TestCase):
