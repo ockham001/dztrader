@@ -726,7 +726,7 @@ TEST_F(TdPlaceOrderValidationTest, LoginFailureOutsideLoggingInPushesNoNotificat
     ASSERT_EQ(session_->state(), TdState::Idle);
     notifications_.clear();
 
-    OnRspTdUserLoginField f{};
+    OnTdRspUserLoginField f{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 3;
     std::strcpy(info.ErrorMsg, "CTP:用户不存在");

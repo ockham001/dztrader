@@ -152,9 +152,9 @@ public:
     void on_rsp_authenticate(const OnRspAuthenticateField& f);
     /// 登录响应处理（守卫 / 拒绝 / 交易日校验 / 会话坐标同步）；返回 `kNeedDayBaseline`
     /// 表示组合根需执行交易日切换与登录日基准装载后再调 `finish_login()`。
-    [[nodiscard]] UserLoginOutcome on_rsp_user_login(const OnRspTdUserLoginField& f);
+    [[nodiscard]] UserLoginOutcome on_rsp_user_login(const OnTdRspUserLoginField& f);
     /// 登录日基准装载成功后的收尾（状态机 on_login_success + 通知 + 日志 + 发起结算确认）。
-    void finish_login(const OnRspTdUserLoginField& f);
+    void finish_login(const OnTdRspUserLoginField& f);
     /// 登录日基准装载失败：走登录失败出口（day_load_failed）。
     void on_day_load_failed();
     void on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmField& f);

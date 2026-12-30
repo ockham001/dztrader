@@ -370,7 +370,7 @@ void LoginFlow::on_rsp_authenticate(const OnRspAuthenticateField& f) {
     req_login();
 }
 
-LoginFlow::UserLoginOutcome LoginFlow::on_rsp_user_login(const OnRspTdUserLoginField& f) {
+LoginFlow::UserLoginOutcome LoginFlow::on_rsp_user_login(const OnTdRspUserLoginField& f) {
     // 迟到响应窗口 (与 #488 的 on_settlement_confirm / #494 的 on_rsp_authenticate 同一形态):
     // 10 秒登录超时已把状态转到 LoginFailed 之后, 真响应才到。此时若按成功分支继续走,
     // 会 set_trading_day → load_trading_day_baseline (重建重放过滤器 / 清空当日均价累计) →
@@ -426,7 +426,7 @@ LoginFlow::UserLoginOutcome LoginFlow::on_rsp_user_login(const OnRspTdUserLoginF
     return UserLoginOutcome::kNeedDayBaseline;
 }
 
-void LoginFlow::finish_login(const OnRspTdUserLoginField& f) {
+void LoginFlow::finish_login(const OnTdRspUserLoginField& f) {
     // I1: sys_version 改用 CTP API 版本 (CZCETime 是郑商所时间, 不是系统版本)
     const std::string& sys_version = api_version_;
     std::string trading_day_str = f.rsp_user_login ? f.rsp_user_login->TradingDay : "";

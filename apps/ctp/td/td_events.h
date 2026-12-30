@@ -10,6 +10,10 @@
 // 注: OnFrontConnected/OnFrontDisconnected 在 td 进程用 td 版本 Field
 // (OnTdFrontConnectedField/OnTdFrontDisconnectedField, 含 account_id).
 // 多账户同进程: 每账户 1 个 SPI 线程共享同一 MPMC 事件队列 (TdMpmcQueue).
+// 命名约定 (ADR 0097 Amend #1297): td 域需与行情源区分的事件成员与 Field 统一把 Td
+// 标记置于 On 之后 (OnTd<Callback>[Field]), 如 OnTdFrontConnectedField / OnTdRspUserLogin /
+// OnTdRspErrorField; 无 Td 标记的成员 (含值 1/2 的 OnFrontConnected/OnFrontDisconnected)
+// 与行情源侧一致.
 
 #include <chrono>
 #include <cstdint>
@@ -36,7 +40,7 @@ enum class TdEventType : int16_t {
     OnFrontDisconnected = 2,  ///< 前置连接断开
     // td 回调 (100+, 编号沿用历史值)
     OnRspAuthenticate = 100,  ///< td 认证响应
-    OnRspTdUserLogin = 101,  ///< td 登录响应 (Field 含 MaxOrderRef, 与 md 的 OnRspUserLogin=4 不同)
+    OnTdRspUserLogin = 101,  ///< td 登录响应 (Field 含 MaxOrderRef, 与 md 的 OnRspUserLogin=4 不同)
     OnRspSettlementInfoConfirm = 102,  ///< 结算单确认响应
     OnRspQryInstrument = 103,          ///< 合约查询响应 (多次回调)
     OnRspQryTradingAccount = 104,      ///< 资金查询响应
@@ -54,7 +58,7 @@ enum class TdEventType : int16_t {
     OnRtnFromBankToFutureByFuture = 118,      ///< 出入金实时通知 (OnRtn, 权威)
     OnRspUserPasswordUpdate = 119,            ///< 修改登录密码响应
     OnRspTradingAccountPasswordUpdate = 120,  ///< 修改资金密码响应
-    OnRspErrorTd = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
+    OnTdRspError = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
     OnRspQrySettlementInfo = 122,             ///< 结算单查询响应 (多次回调, #739)
     // 出入金两方向回调 (#932): 202001=银行→期货, 202002=期货→银行
     OnRspFromFutureToBankByFuture = 123,       ///< 出金响应 (OnRsp)
@@ -128,8 +132,8 @@ struct OnRspAuthenticateField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
 };
 
-/// OnRspTdUserLogin 回调数据 (td 专用, 含 MaxOrderRef, 与 md 的 OnRspUserLoginField 区分)
-struct OnRspTdUserLoginField {
+/// OnTdRspUserLogin 回调数据 (td 专用, 含 MaxOrderRef, 与 md 的 OnRspUserLoginField 区分)
+struct OnTdRspUserLoginField {
     std::optional<CThostFtdcRspUserLoginField> rsp_user_login;
     std::optional<CThostFtdcRspInfoField> rsp_info;
     int request_id = -1;
@@ -428,7 +432,7 @@ struct OnRspUserPasswordUpdateField {
 /// OnRspError 回调数据 (通用错误响应; td 入队版, ADR 0055)
 /// CTP 对查询流控拒绝等场景经 OnRspError 返回 (可能没有对应 OnRspQry* 应答),
 /// 必须入队才能结束在途查询 / 进入失败路径, 否则只能等超时兜底 (#457)。
-struct OnRspErrorTdField {
+struct OnTdRspErrorField {
     std::optional<CThostFtdcRspInfoField> rsp_info;
     int request_id = -1;
     std::string account_id;  // 多账户路由用, TdSpi push 时填入
@@ -464,8 +468,8 @@ inline void TdEvent::delete_data() noexcept {
         case TdEventType::OnRspAuthenticate:
             delete static_cast<OnRspAuthenticateField*>(payload);  // NOLINT
             return;
-        case TdEventType::OnRspTdUserLogin:
-            delete static_cast<OnRspTdUserLoginField*>(payload);  // NOLINT
+        case TdEventType::OnTdRspUserLogin:
+            delete static_cast<OnTdRspUserLoginField*>(payload);  // NOLINT
             return;
         case TdEventType::OnRspSettlementInfoConfirm:
             delete static_cast<OnRspSettlementInfoConfirmField*>(payload);  // NOLINT
@@ -572,8 +576,8 @@ inline void TdEvent::delete_data() noexcept {
         case TdEventType::OnRspTradingAccountPasswordUpdate:
             delete static_cast<OnRspTradingAccountPasswordUpdateField*>(payload);  // NOLINT
             return;
-        case TdEventType::OnRspErrorTd:
-            delete static_cast<OnRspErrorTdField*>(payload);  // NOLINT
+        case TdEventType::OnTdRspError:
+            delete static_cast<OnTdRspErrorField*>(payload);  // NOLINT
             return;
         case TdEventType::Unknown:
             break;

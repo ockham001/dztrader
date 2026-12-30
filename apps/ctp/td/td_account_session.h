@@ -170,7 +170,7 @@ public:
     void on_front_connected();
     void on_front_disconnected(int reason);
     void on_rsp_authenticate(const OnRspAuthenticateField& f);
-    void on_rsp_user_login(const OnRspTdUserLoginField& f);
+    void on_rsp_user_login(const OnTdRspUserLoginField& f);
     void on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmField& f);
     void on_rsp_qry_instrument(const OnRspQryInstrumentField& f);
     /// 结算单查询响应 (#739)：`Content` 分片累加，`is_last` 时拼接落库并推进登录收尾。
@@ -261,7 +261,7 @@ public:
     /// 通用错误响应（ADR 0055 / #457）：先把在途账户操作（银行余额 / 出入金 / 改密）的
     /// `nRequestID` 匹配项收口；再按在途查询 `nRequestID` 路由到对应失败路径，结束在途查询；
     /// 未匹配（非查询类请求的错误）只记 WARN。
-    void on_rsp_error(const OnRspErrorTdField& f);
+    void on_rsp_error(const OnTdRspErrorField& f);
 
     // === 业务接口 ===
     /// 下单. 内部: 枚举校验 -> 就绪/合约/指令检查 (`check_order_risk`) -> 拆单规划

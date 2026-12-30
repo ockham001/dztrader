@@ -36,3 +36,13 @@ Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）�
 **Decision 4 的编译期穷尽检查由 #1296 落地**：`MdEvent::delete_data()` 与 `TdEvent::delete_data()` 的 `switch` 去掉 `default`，显式列出各自全部枚举成员（可入队成员释放对应 `*Field` 并返回；未入队/预留成员与 `Unknown` 不释放），`switch` 之后统一处理未命中任何 `case` 的非法枚举数值（不释放、置空 `data`、非空时记日志，行为与改动前一致）。新增 `MdEventType` / `TdEventType` 成员而释放分支未补时，GCC/Clang 的 `-Wswitch`（来自既有 `-Wall`）与 MSVC 的 C4062（`apps/ctp/CMakeLists.txt` 以 `/w44062` 按其默认 level 4 启用，Debug 仍仅告警）在 Release（`-Werror` / `/WX`）下编译失败，两侧一致；除 MSVC 的 `/w44062` 外不新增告警选项，不关闭既有 `-Wall -Wextra -Wpedantic -Wconversion`。
 
 **为什么不用 `-Wswitch-enum`**：GCC/Clang 的 `-Wswitch-enum` 在保留 `default` 时也会对未列举成员报警，但它会波及仓内其它带 `default` 的 `switch`（目标级或全局开启都会引入无关告警面），且 MSVC 对应的 C4061 与去掉 `default` 后的 C4062 都默认关闭、仍需显式开关；去掉 `default` 只需补齐 `case`，GCC/Clang 不新增任何编译选项，MSVC 仅以 `/w44062` 对齐同一语义。本 Amend 不改变 Decision 1–4 的决策内容。
+
+## Amend (#1297)
+
+**Decision 3 的「命名归一留作后续独立清理」由 #1297 落地**：交易接口事件族中 `Td` 标记位置不一致的枚举成员与 Field 统一为「`Td` 紧随 `On`」约定——`On` + `Td` + CTP 回调名（Field 末尾加 `Field`）。原 `OnRspTdUserLogin` / `OnRspTdUserLoginField` 改为 `OnTdRspUserLogin` / `OnTdRspUserLoginField`，原 `OnRspErrorTd` / `OnRspErrorTdField` 改为 `OnTdRspError` / `OnTdRspErrorField`；`OnTdFrontConnectedField` / `OnTdFrontDisconnectedField` 已符合该约定不变。无 `Td` 标记的成员（含值 1/2 的 `OnFrontConnected` / `OnFrontDisconnected`）保持与 CTP 回调名和行情源侧一致；编号与值（`TdEventType` 0、1/2、100–141）、16 字节事件节点、`delete_data()` 释放 switch（去 `default` 的编译期穷尽检查保持）与回调行为均不变，不引入兼容别名层（旧名直接改，git 历史即回溯）。
+
+**与行情源侧 Field 的冲突消解**：`dztrader::ctp` 平铺命名空间内行情源侧 `OnFrontConnectedField` / `OnFrontDisconnectedField` / `OnRspUserLoginField` / `OnRspErrorField` 保持不变；交易接口侧对应 Field 均带 `OnTd*` 形态（`OnTdFrontConnectedField` / `OnTdFrontDisconnectedField` / `OnTdRspUserLoginField` / `OnTdRspErrorField`），两域 Field 不重名、不引入 md/td 子命名空间。
+
+**为什么 `Td` 置于 `On` 之后而非后缀**：本仓区分 td 域的既有命名惯例是 `Td` 前缀（`TdEventType` / `TdEvent` / `TdMpmcQueue` 等），且 `OnTdFrontConnectedField` / `OnTdFrontDisconnectedField` 已经采用「`On` 之后立刻 `Td`」形态；取该形态使改动只落在位置不一致的 4 个符号上，避免改动已一致的两个 Field，也避免 `...TdField` 后缀与 CTP 回调名尾部（如 `ByFutureManual`）混杂。
+
+**`magic_enum::enum_name` 日志文本变化范围**：仅 `TdEventType` 值 101 与 121 的枚举名文本随改名变化（`OnRspTdUserLogin` → `OnTdRspUserLogin`、`OnRspErrorTd` → `OnTdRspError`）；它出现在打印 `magic_enum::enum_name(event.type)` 的日志站点（`apps/ctp/td/td_api.h` 的 dispatch 未知账户/异常日志、`apps/ctp/common/event_queue.h` 的 push 失败日志），以及测试 `apps/ctp/tests/td_events_test.cpp`（覆盖校验按 `magic_enum::enum_names` 全集动态比对，新增用例断言新枚举名文本）。其余事件类型的日志文本与全部日志整数编号不变；`delete_data()` 的未处理类型日志只对 `Unknown`/非法枚举值触发且文案不变；`apps/ctp/td/td_api.cpp` 的前置事件日志仅涉及值 1/2（名未改）。活跃契约与组件文档不引用被改名的 4 个符号，无需同步。本 Amend 不改变 Decision 1–4 的决策内容。
