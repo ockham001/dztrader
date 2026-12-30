@@ -363,6 +363,10 @@ target_link_libraries(dzmd_ctp_md_subscription_test PRIVATE
     dzshm dzshm_test_support dzmd_ctp_fake)
 target_link_libraries(dzmd_ctp_md_gateway_lifecycle_test PRIVATE
     dzshm dzshm_test_support dzmd_ctp_fake)
+# md_events_test (#1293): 只依赖事件头、common/dzshm 头与 CTP 厂商头 (md_events.h include
+# ThostFtdcUserApiStruct.h, common/event_queue.h include named_semaphore.h),
+# 不链 CTP 运行库/假 CTP 库, 不依赖生产 MdApi 源码.
+target_link_libraries(dzmd_ctp_md_events_test PRIVATE dztd_ctp_headers dzshm)
 
 # td 测试 (dztd_ctp_<testname>): 编译 td 源文件, 不依赖 CTP 库
 # td_state/td_config/td_api_pure 是纯逻辑, 无 CTP 依赖
