@@ -8,7 +8,8 @@ r"""check_toast_whitelist.py — toast 白名单字面站点计数检查（#1329
 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'`
 命中数**恰好等于**契约声明的当前树计数（表 A + 表 B + 表 C）。
 #1310 的文档 L2 实测发现：在 `apps/ctp/td/td_order_manager.h` 注释里写出字面
-`/*popup=*/true` 会让计数 25 → 26，当时只靠人工预警才把注释改写成「`popup=true` 标记」。
+`/*popup=*/true` 会让计数 25 → 26，当时只靠人工预警才把注释改写成不含整串的概括写法
+（如「`popup=true` 标记」之类）。
 此前没有任何脚本或 preflight 步核对这个计数（retro `.cache/retro/2026-12-31-wave-1302-retro2.md` C-2）。
 
 ## 口径（与契约逐字同源）
@@ -204,7 +205,9 @@ def selftest() -> int:
     ③ 少一处站点 → 24≠25 exit 1 ④ 文档计数不符（树 25 / 契约 24）→ exit 1
     ⑤ 主锚点缺失 → exit 2 ⑥ 交叉锚点缺失 → exit 2 ⑦ 两个锚点冲突 → exit 2
     ⑧ test/spec 路径不计（夹具命中不进入计数）⑨ 契约文件缺失 → exit 2
-    ⑩ `--root` 不存在 → exit 2。
+    ⑩ `--root` 不存在 → exit 2 ⑪ 0 命中（git grep rc=1）→ 0≠25 exit 1
+    ⑫ 主锚点重复且数字冲突 → exit 2 ⑬ 交叉锚点重复且数字冲突 → exit 2
+    ⑭ 目录存在但不是 git 仓库（git grep rc>=2）→ exit 2。
     """
     failures: list[str] = []
     case_count = 0
@@ -360,6 +363,54 @@ def selftest() -> int:
                 f"stderr={proc.stderr.strip()!r}"
             )
 
+    # ⑪ git grep 0 命中（rc=1 不是错误）→ 0≠25 计数不一致 exit 1。
+    check(
+        "zero hits (git grep rc=1) is a count mismatch",
+        _fixture(sites=0),
+        expected_rc=1,
+        expect_contains=["grep_hits=0", "contract_count=25"],
+        expect_not_contains=["OK:"],
+    )
+
+    # ⑫ 主锚点重复出现且数字冲突（25 vs 26）→ 解析错误 exit 2。
+    dup_primary = _contract(25).replace(
+        "白名单 = **当前树 25 处字面站点**",
+        "白名单 = **当前树 25 处字面站点**\n\n旧记录：**当前树 26 处字面站点**",
+    )
+    check(
+        "duplicate primary anchors conflict (25 vs 26)",
+        {CONTRACT_REL: dup_primary, **_sites(20, 5)},
+        expected_rc=2,
+        expect_contains=["inconsistent", "当前树 N 处字面站点", "[25, 26]"],
+        expect_not_contains=["OK:"],
+    )
+
+    # ⑬ 交叉锚点重复出现且数字冲突（25 vs 26）→ 解析错误 exit 2。
+    dup_secondary = _contract(25) + "\n**计数口径**：旧记录命中 **26**。\n"
+    check(
+        "duplicate secondary anchors conflict (25 vs 26)",
+        {CONTRACT_REL: dup_secondary, **_sites(20, 5)},
+        expected_rc=2,
+        expect_contains=["inconsistent", "计数口径", "[25, 26]"],
+        expect_not_contains=["OK:"],
+    )
+
+    # ⑭ 目录存在但不是 git 仓库（git grep rc>=2）→ 环境错误 exit 2。
+    case_count += 1
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        contract_path = root / CONTRACT_REL
+        contract_path.parent.mkdir(parents=True, exist_ok=True)
+        contract_path.write_text(_contract(25), encoding="utf-8")
+        proc = _run_checker(root)
+        combined = proc.stdout + proc.stderr
+        if proc.returncode != 2 or "git grep failed" not in combined:
+            failures.append(
+                f"case {case_count} (non-git root): expected rc=2 with git grep error; "
+                f"got rc={proc.returncode}, stdout={proc.stdout.strip()!r}, "
+                f"stderr={proc.stderr.strip()!r}"
+            )
+
     if failures:
         for failure in failures:
             print(f"selftest FAIL: {failure}")
@@ -368,7 +419,9 @@ def selftest() -> int:
         f"selftest OK: {case_count} cases (consistent 25=25 green / comment literal 26!=25 red "
         "with hit lines / one site missing 24!=25 red / contract count mismatch red / "
         "primary anchor missing exit 2 / secondary anchor missing exit 2 / anchor conflict "
-        "exit 2 / test+spec paths excluded green / contract missing exit 2 / missing root exit 2)"
+        "exit 2 / test+spec paths excluded green / contract missing exit 2 / "
+        "missing root exit 2 / zero hits 0!=25 red / duplicate primary anchor conflict exit 2 / "
+        "duplicate secondary anchor conflict exit 2 / non-git root exit 2)"
     )
     return 0
 
