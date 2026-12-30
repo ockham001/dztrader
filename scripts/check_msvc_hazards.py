@@ -92,10 +92,29 @@ R9 local variable hides an outer local in the same function (MSVC C4456)
     table); headers of if/for/while/switch require an initializer, so `if (a && b)`
     is not misread.
 
+R10 invalid MSVC warning-switch syntax in add_compile_options / target_compile_options
+    MSVC warning switches are case-sensitive and the per-warning form carries a
+    warning-level digit: /w1<nnnn>../w4<nnnn> (e.g. /w44062 enables C4062 at its
+    default level 4, /w14062 at level 1). /w alone disables warnings, /Wall and
+    /W0-/W4 select the global level, /wd<n> /we<n> /wo<n> disable/error/report-once
+    warning n, and /wv:... selects the warning version. #1296 wrote
+    `add_compile_options(/w4062)` where `/w44062` was meant: that token lacks the
+    warning-level digit and is not valid MSVC syntax. R10 rejects `/w` + four digits
+    (and other malformed warning-switch shapes) in add_compile_options() /
+    target_compile_options() calls (matched case-insensitively, as CMake does)
+    across tracked CMakeLists.txt and *.cmake,
+    naming the token and the `/w4<nnnn>` / `/w1<nnnn>` fixes. The rule checks the
+    switch syntax only -- it does not validate warning numbers, other compiler
+    flags, or replace the Windows CI compile. Known approximations: only those two
+    commands are scanned (not set(CMAKE_CXX_FLAGS ...) or add_definitions());
+    tokens inside quoted arguments and generator expressions are checked, while
+    variable expansion (${...}) is not modelled and comments are ignored.
+
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
-   --selftest  run the in-memory R8/R9 fixtures (no workspace writes, no git needed)
+   --selftest  run the in-memory R8/R9/R10 fixtures (no workspace writes, no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
-and every tracked CMakeLists.txt (R7 needs the target graph, not single files).
+and every tracked CMakeLists.txt / *.cmake (R7 needs the target graph, not single
+files; R10 scans every compile-option call).
 Exit 1 on any violation, 0 when clean.
 """
 
@@ -164,7 +183,7 @@ CTP_CMAKE = "apps/ctp/CMakeLists.txt"
 def tracked_sources():
     out = subprocess.run(
         ["git", "ls-files", "-z", "--", "apps", "libs", DZ_TEST_CMAKE, "CMakeLists.txt",
-         "*/CMakeLists.txt", "cmake"],
+         "*/CMakeLists.txt", "cmake", "*.cmake"],
         capture_output=True, check=True).stdout
     tracked = [f for f in out.decode().split("\0") if f]
     # 只扫主检出：`.agents/worktrees/`（create_worktree 的产物）与历史 `.worktrees/` 下是
@@ -176,6 +195,8 @@ def tracked_sources():
         if os.path.exists(invariant):
             files.append(invariant)
     # R7 需要 target 图（同一目录下两个 target 是否撞产物名），.h/.cpp 里看不到。
+    # R10 需要扫描每个 tracked *.cmake（CMakeLists.txt 同样来自这里）。
+    files += [f for f in tracked if f.endswith(".cmake") and os.path.exists(f)]
     files += [f for f in tracked if f.endswith("CMakeLists.txt") and os.path.exists(f)]
     # CTP_CMAKE 既是 invariant 文件又是受控 CMakeLists：去重，避免同一文件被扫两遍。
     return list(dict.fromkeys(files))
@@ -455,6 +476,97 @@ def check_output_name_collision(path, text):
              "`<build>/<dir>/%s.lib`/`.exp` and parallel link fails with LNK1104. Add "
              "ARCHIVE_OUTPUT_DIRECTORY (e.g. ${DZ_TESTS_DIR}) to this property block"
              % (target, product, product, product)))
+    return errors
+
+
+# R10: MSVC warning-switch grammar for add_compile_options / target_compile_options.
+R10_CALL_RE = re.compile(r'\b(add_compile_options|target_compile_options)\s*\(',
+                         re.IGNORECASE)
+R10_SWITCH_RE = re.compile(r'(?:^|[\s"(;:>,])(/(?:w|W)[^\s()";>,]*)')
+R10_LEGAL_LOWER = (
+    re.compile(r'^/w$'),             # all warnings off
+    re.compile(r'^/w[deo]\d+$'),     # /wd<n> /we<n> /wo<n>
+    re.compile(r'^/w[1-4]\d{4}$'),   # /w1<nnnn> .. /w4<nnnn>
+    re.compile(r'^/wv:\S+$'),        # /wv:<version>
+)
+R10_LEGAL_UPPER = (
+    re.compile(r'^/Wall$'),
+    re.compile(r'^/W[0-4]$'),
+    re.compile(r'^/WX-?$'),
+)
+
+
+def _r10_invalid_switch(token):
+    """True when token is a malformed MSVC warning switch that R10 rejects."""
+    if token.startswith("/w"):
+        if any(rx.match(token) for rx in R10_LEGAL_LOWER):
+            return False
+        # Only flag warning-switch-looking tokens; paths such as /work stay ignored.
+        if len(token) > 2 and token[2].isdigit():
+            return True
+        if len(token) == 3 and token[2] in "deo":
+            return True
+        return token in ("/wv", "/wv:")
+    if token.startswith("/W"):
+        if any(rx.match(token) for rx in R10_LEGAL_UPPER):
+            return False
+        return len(token) > 2 and token[2].isdigit()
+    return False
+
+
+def _cmake_quoted_mask(text):
+    """Map offset -> True inside a double-quoted CMake argument."""
+    mask = bytearray(len(text))
+    in_quote = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_quote:
+            mask[idx] = 1
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+        elif ch == '"':
+            in_quote = True
+            mask[idx] = 1
+    return mask
+
+
+def check_msvc_warning_switch_syntax(path, text):
+    """R10: report malformed MSVC warning switches in compile-option calls.
+
+    #1296 wrote add_compile_options(/w4062) instead of /w44062; the per-warning
+    switch requires the level digit (w1..w4 + four-digit warning number). The rule
+    is syntax-only and scoped to add_compile_options / target_compile_options in
+    CMakeLists.txt and *.cmake files.
+    """
+    normalized = path.replace("\\", "/")
+    if not (normalized.endswith("CMakeLists.txt") or normalized.endswith(".cmake")):
+        return []
+    clean = _strip_cmake_comments(text)
+    quoted = _cmake_quoted_mask(clean)
+    errors = []
+    for call in R10_CALL_RE.finditer(clean):
+        if quoted[call.start()]:
+            continue
+        open_paren = clean.find("(", call.start())
+        end, body = _balanced_span(clean, open_paren)
+        if end < 0:
+            continue
+        body_start = open_paren + 1
+        for match in R10_SWITCH_RE.finditer(body):
+            token = match.group(1)
+            if not _r10_invalid_switch(token):
+                continue
+            line = clean[:body_start + match.start(1)].count("\n") + 1
+            errors.append(
+                (line,
+                 "R10: invalid MSVC warning switch '%s' in %s(); MSVC per-warning "
+                 "level switches are /w1<nnnn>../w4<nnnn> (e.g. /w44062 /w14062) -- "
+                 "use /w4<nnnn> or /w1<nnnn> (not /w<nnnn>), or /wd<n> to disable"
+                 % (token, call.group(1))))
     return errors
 
 
@@ -1478,7 +1590,7 @@ public:
 
 
 def run_selftest():
-    """Verify R8 and R9 against in-memory fixtures (no worktree writes, no git needed)."""
+    """Verify R8, R9 and R10 against in-memory fixtures (no worktree writes, no git)."""
     failures = 0
     cases = 0
 
@@ -1798,6 +1910,131 @@ void loops() {
         [line_of(for_init, "for (int i = 0;")],
         expect_in_message=("i",))
 
+    def run_r10_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        errors = check_msvc_warning_switch_syntax("fixture/CMakeLists.txt", body)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R10:"):
+                problems.append("message is not an R10 finding: %r" % message)
+            if "/w4<nnnn>" not in message or "/w1<nnnn>" not in message:
+                problems.append("message lacks /w4<nnnn> /w1<nnnn> hint: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    r10_pre_1296 = """\
+add_compile_options(/W4)
+add_compile_options(/w4062)
+"""
+    run_r10_case(
+        "r10_invalid_four_digit_switch",
+        r10_pre_1296,
+        [line_of(r10_pre_1296, "add_compile_options(/w4062)")],
+        expect_in_message=("R10:", "/w4062", "/w4<nnnn>", "/w1<nnnn>",
+                           "add_compile_options"))
+
+    r10_target = """\
+add_library(demo STATIC demo.cpp)
+target_compile_options(demo PRIVATE /w4062)
+"""
+    run_r10_case(
+        "r10_invalid_in_target_compile_options",
+        r10_target,
+        [line_of(r10_target, "target_compile_options(demo PRIVATE /w4062)")],
+        expect_in_message=("/w4062", "target_compile_options"))
+
+    r10_legal = """\
+add_compile_options(/w /Wall /W0 /W1 /W2 /W3 /W4 /WX /wd4100 /we4458 /wo2268 /w44062 /w14062 /wv:18)
+target_compile_options(${target} PRIVATE /wd4702)
+"""
+    run_r10_case("r10_legal_switches_negative", r10_legal, [])
+
+    r10_genex_legal = """\
+add_compile_options($<$<CONFIG:Release>:/WX>)
+add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/w44062>)
+"""
+    run_r10_case("r10_generator_expression_legal_negative", r10_genex_legal, [])
+
+    r10_genex_bad = """\
+add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/w4062>)
+"""
+    run_r10_case(
+        "r10_generator_expression_invalid",
+        r10_genex_bad,
+        [1],
+        expect_in_message=("/w4062",))
+
+    r10_genex_list = """\
+add_compile_options($<IF:$<BOOL:TRUE>,/w44062;/w4062,/wd4702>)
+"""
+    run_r10_case(
+        "r10_generator_expression_list_invalid",
+        r10_genex_list,
+        [1],
+        expect_in_message=("/w4062",))
+
+    r10_quoted = """\
+target_compile_options(demo PRIVATE "/w4062")
+"""
+    run_r10_case(
+        "r10_quoted_invalid",
+        r10_quoted,
+        [1],
+        expect_in_message=("/w4062",))
+
+    r10_capital = """\
+add_compile_options(/W4062)
+"""
+    run_r10_case(
+        "r10_capital_W_four_digits",
+        r10_capital,
+        [1],
+        expect_in_message=("/W4062",))
+
+    r10_comments = """\
+# add_compile_options(/w4062)
+add_compile_options(/W4)  # /w4062
+"""
+    run_r10_case("r10_commented_invalid_negative", r10_comments, [])
+
+    r10_other_commands = """\
+set(CMAKE_CXX_FLAGS "/w4062")
+message(STATUS /w4062)
+"""
+    run_r10_case("r10_other_commands_negative", r10_other_commands, [])
+
+    r10_quoted_command = """\
+message("see add_compile_options(/w4062)")
+"""
+    run_r10_case("r10_command_text_in_string_negative", r10_quoted_command, [])
+
+    r10_uppercase_commands = """\
+ADD_COMPILE_OPTIONS(/w4062)
+TARGET_COMPILE_OPTIONS(demo PRIVATE /w4062)
+"""
+    run_r10_case(
+        "r10_uppercase_commands_invalid",
+        r10_uppercase_commands,
+        [1, 2],
+        expect_in_message=("/w4062", "ADD_COMPILE_OPTIONS",
+                           "TARGET_COMPILE_OPTIONS"))
+
+    r10_path_like = """\
+add_compile_options(/work /web)
+"""
+    run_r10_case("r10_path_like_tokens_negative", r10_path_like, [])
+
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
         return 1
@@ -1818,6 +2055,7 @@ def check_file(path, nodiscard_index):
     errors += check_c4702_exemption(path, text)
     errors += check_ctp_api_dll_next_to_tests(path, text)
     errors += check_output_name_collision(path, text)
+    errors += check_msvc_warning_switch_syntax(path, text)
     errors += check_discarded_nodiscard(text, nodiscard_index)
     errors += check_shadowed_local(path, text)
     return sorted(set(errors))
@@ -1825,9 +2063,9 @@ def check_file(path, nodiscard_index):
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="check for Windows/MSVC-only build hazards (R1-R9)")
+        description="check for Windows/MSVC-only build hazards (R1-R10)")
     parser.add_argument("--selftest", action="store_true",
-                        help="run the in-memory R8/R9 fixtures (worktree untouched)")
+                        help="run the in-memory R8/R9/R10 fixtures (worktree untouched)")
     parser.add_argument("files", nargs="*",
                         help="files to scan (default: tracked sources)")
     args = parser.parse_args(argv)
