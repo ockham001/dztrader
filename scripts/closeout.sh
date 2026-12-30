@@ -857,7 +857,8 @@ echo "closeout: issue=#$ISSUE branch=$BRANCH head=${HEAD_SHA:0:12} dry-run=$DRY_
 echo "[1/6] 票级台账（R4 拍板记录 / R6 AC 勾选 / 收尾期悬空承诺预检）"
 if ! "$PY" "$LEDGER_CHECK" --issue "$ISSUE" --strict --closing; then
     refuse "step 1/6 (ledger)" \
-        "补「## 拍板记录」（含 - **合并授权**：auto|manual）与勾选 AC 后重跑。" \
+        "补「## 拍板记录」（含 - **合并授权**：auto|manual；" \
+        "spec 母票无 PR 落地写 `- **合并授权**：不需要（母票无 PR，不以合并落地）`）与勾选 AC 后重跑。" \
         "若报告悬空承诺：提交前把指向 #$ISSUE 的「后续票 / 待实现 / 由 #N 提供 …」改为「已交付 / 现状描述」后重跑。" \
         "R4 口径见 docs/agents/triage-labels.md「拍板闭环」；R6 见 ticket-closeout §6。" \
         "nothing was pushed, no PR was created"

@@ -460,6 +460,8 @@ if [ "$AUTO_MERGE" -eq 1 ]; then
         echo "error: cannot arm auto-merge: issue #$ISSUE has no recognizable merge authorization" >&2
         echo "       add '- **合并授权**：auto' (conditional merge) or '- **合并授权**：manual'" >&2
         echo "       to the '## 拍板记录' section of #$ISSUE, then re-run" >&2
+        echo "       (spec 母票无 PR 落地写 '- **合并授权**：不需要（母票无 PR，不以合并落地）'，" >&2
+        echo "       not_required 不走 pr-create/closeout，按 ticket-closeout §6 手工收口)" >&2
         exit 1
     fi
     rm -f "$auth_err"

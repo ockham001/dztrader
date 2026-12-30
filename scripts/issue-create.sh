@@ -64,7 +64,8 @@ resolve_python() {
 }
 
 # 默认模板：开票时复制这份，缺「## 拍板记录」或 AC 都会被守卫拒绝（#617）。
-# 合并授权写 `auto`（CI 绿 + 双轴审查通过即合并关单）或 `manual`（先不合并，PR 留给用户审）；
+# 合并授权写 `auto`（CI 绿 + 双轴审查通过即合并关单）、`manual`（先不合并，PR 留给用户审），
+# 或（spec 母票无 PR 落地）`不需要（母票无 PR，不以合并落地）`（解析为 not_required，不走 closeout）；
 # closeout.sh 读这个 token 决定是否 arm auto-merge，free-text 会被判成「无法识别」。
 issue_template() {
     cat <<'TEMPLATE'
@@ -83,7 +84,7 @@ issue_template() {
 ## 拍板记录
 
 - **来源**：<#NNN 复盘 / 用户当面拍板 / ADR NNNN 决策 N>
-- **合并授权**：auto（CI 绿 + 双轴审查通过即合并关单；要自己看 PR 时改成 manual）
+- **合并授权**：auto（CI 绿 + 双轴审查通过即合并关单；要自己看 PR 时改成 manual；spec 母票无 PR 落地改成 不需要（母票无 PR，不以合并落地））
 - **关单纪律**：AC 全部勾选后才关闭；确需真机 / 人工验证的项标 `- [ ] ⏳`
 - **父票**：Part of #NNN（无母票删掉本行）
 TEMPLATE

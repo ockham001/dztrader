@@ -291,7 +291,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 实现票逐张关闭不等于 spec 收口。spec 母票（标题 `[spec]` 或 `spec:`，判据在 `check_ledger.py` 的 `is_spec_mother_title`）必须在子票全部关闭后单独处置：
 
-**收口时点声明（#1298）**：母票正文 `## 拍板记录` 支持机器可读字段 `- **母票收口**：Lead（最终 retro 后）`（与 `合并授权` 同段同风格）。声明 `Lead` 时，最后一张子票 L1 **不自行勾选 / 评论 / 关闭母票**，只交 Lead 在最终 retro 无新票后按本节手工收口；**未声明或写 `- **母票收口**：末张子票 L1` = 默认**（最后一张子票 L1 收完最后一票立即按本节收口）。`check_ledger.py` / `gate.sh ledger` 全仓体检只对声明 `Lead` 的母票豁免「spec 母票可收口」ERROR（输出 `[INFO]`，exit 0），默认形态仍 ERROR。Lead 在 retro 先行波次派末张子票时，须把该声明写进母票正文**或**派发 prompt 的「母票收口声明」槽位（[orchestration.md](orchestration.md) §3 主模板）；两处任一声明都有效。母票标准的两行机器可读字段：
+**收口时点声明（#1298）**：母票正文 `## 拍板记录` 支持机器可读字段 `- **母票收口**：Lead（最终 retro 后）`（与 `合并授权` 同段同风格）。声明 `Lead` 时，最后一张子票 L1 **不自行勾选 / 评论 / 关闭母票**，只交 Lead 在最终 retro 无新票后按本节手工收口；**未声明或写 `- **母票收口**：末张子票 L1` = 默认**（最后一张子票 L1 收完最后一票立即按本节收口）。`check_ledger.py` / `gate.sh ledger` 全仓体检只对声明 `Lead` 的母票豁免「spec 母票可收口」ERROR（输出 `[INFO]`，exit 0），默认形态仍 ERROR。Lead 在 retro 先行波次派末张子票时，须把该声明写进母票正文 `## 拍板记录`（**机器豁免只认母票正文**；`check_ledger.py` 不读派发 prompt），并在派发 prompt 的「母票收口声明」槽位同步写明（[orchestration.md](orchestration.md) §3 主模板）。只写 prompt 槽位而未写正文时 `gate.sh ledger` 仍报 ERROR（exit 1）——子票 L1 仍不自行关闭母票，回报 Lead 补正文声明后再由 Lead 收口。母票标准的两行机器可读字段：
 
 ```markdown
 ## 拍板记录
