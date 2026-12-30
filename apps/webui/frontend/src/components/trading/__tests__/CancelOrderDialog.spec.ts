@@ -39,7 +39,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
-  it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略、委托编号', () => {
+  it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略ID、委托编号', () => {
     const wrapper = mountDialog(makeTdOrderRow({
       account_id: 'acc_a',
       instrument_id: 'rb2601',
