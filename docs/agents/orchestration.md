@@ -26,7 +26,7 @@
 - **不写受版本控制的工作区**：不用 `write` / `edit` 改受版本控制的文件、不 commit / push、不跑门禁、不改 issue 正文（勾 AC 也由 L1 做）。发现要改的地方 → 退回 L1，或记进波末报告，不自己动手。
   - **例外（#806）**：`.cache/` 是 gitignore 的本机工作区，Lead 可以写——派生票正文、PR 正文、handoff、复盘取证、`.cache/<wave>/env.sh` 都属于编排动作。本波 root `write` 3 次到 `.cache/issue-*.md`（派生票正文）是必要且合规的；旧措辞「不用 write/edit」字面禁止了它，已按此收窄。
 - **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文；**源码 / CMake / 测试级 recon 归 L1**，Lead 的派发前取证只到路径级（§2 第 4 条、预算口径 ②）。
-- **触及 `apps/ctp/md/` 的票在波次内前置请示（#1269）**：排票时先看本波是否有票的写作用域触及 `apps/ctp/md/`（[AGENTS.md](../../AGENTS.md) §一 硬门禁 1 生产锁定）；有就**在波次启动时、或早于该票的串行轮次**把具体改动范围（路径 / 动作 / 边界）用 `ask_user_question` 向用户请示确认，**确认前先排 / 先做其它不依赖它的票**（串行波即把该票排在确认之后）、不空等，取得确认后再派该票。请示由 **Lead** 发起并向 L1 转达确认；§3 开工前置第 1 条保留为 L1 动手前的写作用域自查（L1 不能直接向用户提问），不另起一份请示口径。确认后由 **L1** 在动手前写 md-lock 标记 `python3 scripts/md_lock_marker.py write <issue>`（AGENTS §一 硬门禁 1 的机器守卫，口径不变）。依据：spec #1228 最终 retro C-1——#1239 的写作用域从拆票起即触及 `apps/ctp/md/`，Lead 直到串行排到才请示、空等 8,157s（2.27h），落在整波 19h16m 关键路径上（11.8%）。
+- **触及 `apps/ctp/md/` 的票在波次内前置请示（#1269；顺序硬判据 #1307）**：排票时先看本波是否有票的写作用域触及 `apps/ctp/md/`（[AGENTS.md](../../AGENTS.md) §一 硬门禁 1 生产锁定）；有就**在波次启动时、或早于该票的串行轮次**把具体改动范围（路径 / 动作 / 边界）向用户请示确认。**顺序硬判据：先派所有不依赖它的票 → 再发 `ask_user_question`**（`ask_user_question` 是**阻塞调用**；先 ask 会把整波卡在等用户上，**不得**先 ask 使整波停摆；「所有」按本波排票与并发上限执行，见 AGENTS §五「8 核机器同时最多 2 条实现线」与 §1「串行波只有一个负责人」）；**请示期间其它非 md 票照常推进 / 不空等**（ask 前已派的非 md 票 L1 与等用户并行工作，ask 返回后立即补派剩余就绪非 md 票；未确认的 md 票仍不得派发），取得确认后再派该票。请示由 **Lead** 发起并向 L1 转达确认；§3 开工前置第 1 条保留为 L1 动手前的写作用域自查（L1 不能直接向用户提问），不另起一份请示口径。确认后由 **L1** 在动手前写 md-lock 标记 `python3 scripts/md_lock_marker.py write <issue>`（AGENTS §一 硬门禁 1 的机器守卫，口径不变）。依据：spec #1228 最终 retro C-1——#1239 的写作用域从拆票起即触及 `apps/ctp/md/`，Lead 直到串行排到才请示、空等 8,157s（2.27h），落在整波 19h16m 关键路径上（11.8%）。#1269 规则落地后复发：2026-12-30 #1291 补轮 Lead 13:17:11 先 ask（#1296 md-lock）阻塞 **8,243s**（2h17m22s，占补轮墙钟 22,863s 的 36%）、期间 0 工具调用；就绪且不触及 md 的 #1298 等到 15:35:59 才派（自身 3,523s）——证据 `.cache/retro/2026-12-30-wave-1291-final-retro-round2.md` C-1（本机 retro 产物，gitignore）。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 与 spec 母票收口 prompt 里都不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对；#842 的收口 prompt 写死条数（数字恰好正确）仍是同一禁止形态，收口模板见 §3。
 - **L2 的 prompt 必含硬要素（§4）**：按票裁剪步骤可以，但 §4 列出的硬要素一个都不能丢（清单只在 §4 维护）——L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **retro 派发指向 retro-evidence（#1187）**：派时段 / 波末 retro 子代理时，prompt 必须指向 [docs/agents/retro-evidence.md](retro-evidence.md) 与 `python3 scripts/retro_extract.py`（会话日志路径、`--session` / `--decompose` 用法以该文为准），**不要**建议或要求 session_search / session_event_search——本仓会话库大到该工具稳定 30 s 超时、零结果。
@@ -80,6 +80,7 @@
 8. **二级子代理建议**：默认「并行派 2 个（standards / spec）+ 收敛后一轮只读验证」；纯 `docs/` 小票至多 2 个（[ticket-closeout.md](ticket-closeout.md) §1 第 13 条）。这条要写进 prompt，L1 不会自己猜。
 9. **报告格式**：四段 ≤1200 字（模板末段），写明「给 Lead」；**必含门禁数字 / PR / AC 计数**——2026-12-15 波 13 份实测 643–1175 字符（中位 844）、四段结构 13/13 保持，旧上限 ≤300 字 0/13 合规，故按实测上界定 ≤1200。
 10. **模板现取（#924）**：本波内若有票改动了本文件 §3/§4（如 #914 / #919 类 docs 票），派下一票前必须重新跑 `python3 scripts/contract_slice.py docs/agents/orchestration.md §3` 取模板，**不复用早先票的 prompt 快照**——#919 合并后 Lead 未重取 §3，#909 / #910 / #911 的 step 7 仍是 #914 版（缺 #919 新增的 team_task 口径，靠 L1 自读文档兜底）。
+11. **md-lock 请示顺序（#1307）**：本波有票的写作用域触及 `apps/ctp/md/` 且**尚未取得用户确认** → **先派所有不依赖它的票，再发 `ask_user_question`**（阻塞调用；不得先 ask 使整波停摆；并发按本波排票与上限执行）；已 ask 且仍无确认 → **ask 返回后立即补派剩余就绪的非 md 票，禁止空等**（ask 前已派的非 md 票在等用户期间照常工作；未确认的 md 票仍不得派发），取得确认后再派该票。顺序口径、`#1291` 补轮空等实例与证据见 §1 md-lock 条；波末核对见 §6 第 5 条。
 
 ## 3. 单票负责人 prompt 模板
 
@@ -294,3 +295,5 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    ./scripts/gate.sh ledger
    gh issue view <spec> --json body -q .body | grep -n '母票收口\|合并授权'
    ```
+
+5. **md-lock 请示窗口空等核对**（#1307）：本波有票触及 `apps/ctp/md/` 且 Lead 发过 `ask_user_question` 请示时，逐次核对请示窗口是否空等——**如何核对**：取该次 ask 的阻塞时长（会话 digest 的等待型工具单列，`python3 scripts/retro_extract.py --session <会话日志> --decompose`；会话日志路径与 `--map` / `--decompose` 用法见 [retro-evidence.md](retro-evidence.md) §1 / §3 / §4.1），并对照**ask 发起前的就绪票派发记录**（`subagent` 派发时间戳）与 ask 返回后是否立即补派：**ask 发起时已有就绪非 md 票却未派 = 空等**（等待期间无并行 L1；反例 #1291）；若 ask 发起时就绪非 md 票为 0，或 ask 前已派完（已派 L1 与等用户并行）且返回后立即补派剩余票，则**不空等**。**如何登记**：有空等写进波末报告（ask 时长 + 发起前/窗口内派发记录 + 占波墙钟比例）并开票；实例见 §1 md-lock 条（#1291 补轮空等 → #1307）。本波无 ask 时写「无」，不要跳过这条。
