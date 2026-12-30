@@ -114,41 +114,49 @@ using OnRspUnSubMarketDataField = OnRspSubMarketDataField;
 // --- MdEvent::delete_data 实现 (需所有 *Field 定义可见) ---
 
 inline void MdEvent::delete_data() noexcept {
+    void* const payload = data;
+    data = nullptr;
+    // 无 default: 新增 MdEventType 成员未补 case 时, GCC/Clang 的 -Wswitch (-Wall) 与
+    // MSVC C4062 (/w44062) 在 Release (-Werror / /WX) 下编译失败 (#1296 / ADR 0097 Amend).
     switch (type) {
         case MdEventType::OnFrontConnected:
-            delete static_cast<OnFrontConnectedField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnFrontConnectedField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnFrontDisconnected:
-            delete static_cast<OnFrontDisconnectedField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnFrontDisconnectedField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnHeartbeatWarning:
-            delete static_cast<OnHeartBeatWarningField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnHeartBeatWarningField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnRspUserLogin:
-            delete static_cast<OnRspUserLoginField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspUserLoginField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnRspUserLogout:
-            delete static_cast<OnRspUserLogoutField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspUserLogoutField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnRspError:
-            delete static_cast<OnRspErrorField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspErrorField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnRspSubMarketData:
-            delete static_cast<OnRspSubMarketDataField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspSubMarketDataField*>(payload);  // NOLINT
+            return;
         case MdEventType::OnRspUnsubMarketData:
-            delete static_cast<OnRspUnSubMarketDataField*>(data);  // NOLINT
-            break;
-        default:
-            // 未入队类型 (OnRtnDepthMarketData 走 SHM 直写) 或 Unknown
-            // 不应出现在事件队列中, 出现则记日志 (data 不释放, 调用方处理)
-            if (data != nullptr) {
-                SPDLOG_ERROR("event delete_data unhandled type | type={} data={}",
-                             magic_enum::enum_name(type), data);
-            }
+            delete static_cast<OnRspUnSubMarketDataField*>(payload);  // NOLINT
+            return;
+        case MdEventType::Unknown:
+        case MdEventType::OnRspQueryMulticastInstrument:
+        case MdEventType::OnRspSubForQuoteSp:
+        case MdEventType::OnRspUnsubForQuoteSp:
+        case MdEventType::OnRtnDepthMarketData:
+        case MdEventType::OnRtnForQuoteResp:
             break;
     }
-    data = nullptr;
+    // 未入队/预留类型 (如 OnRtnDepthMarketData 走 SHM 直写)、Unknown 或非法枚举数值:
+    // 不释放 payload, 仅在非空时记日志 (与改动前 default 分支一致).
+    if (payload != nullptr) {
+        SPDLOG_ERROR("event delete_data unhandled type | type={} data={}",
+                     magic_enum::enum_name(type), payload);
+    }
 }
 
 /// SPSC 事件队列: 单生产者 (SPI 线程) + 单消费者 (主线程).

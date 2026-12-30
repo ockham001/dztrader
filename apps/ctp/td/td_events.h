@@ -450,136 +450,139 @@ struct OnRspTradingAccountPasswordUpdateField {
 /// 释放 td 事件 data 内存 (按 TdEventType 分发到对应 *Field).
 /// Unknown 或未纳入释放表的类型仅记日志, data 不释放但指针置空.
 inline void TdEvent::delete_data() noexcept {
+    void* const payload = data;
+    data = nullptr;
+    // 无 default: 新增 TdEventType 成员未补 case 时, GCC/Clang 的 -Wswitch (-Wall) 与
+    // MSVC C4062 (/w44062) 在 Release (-Werror / /WX) 下编译失败 (#1296 / ADR 0097 Amend).
     switch (type) {
         case TdEventType::OnFrontConnected:
-            delete static_cast<OnTdFrontConnectedField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnTdFrontConnectedField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnFrontDisconnected:
-            delete static_cast<OnTdFrontDisconnectedField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnTdFrontDisconnectedField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspAuthenticate:
-            delete static_cast<OnRspAuthenticateField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspAuthenticateField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspTdUserLogin:
-            delete static_cast<OnRspTdUserLoginField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspTdUserLoginField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspSettlementInfoConfirm:
-            delete static_cast<OnRspSettlementInfoConfirmField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspSettlementInfoConfirmField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryInstrument:
-            delete static_cast<OnRspQryInstrumentField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryInstrumentField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryTradingAccount:
-            delete static_cast<OnRspQryTradingAccountField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryTradingAccountField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryInvestorPosition:
-            delete static_cast<OnRspQryInvestorPositionField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryInvestorPositionField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryInvestorPositionDetail:
-            delete static_cast<OnRspQryInvestorPositionDetailField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryInvestorPositionDetailField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQrySettlementInfo:
-            delete static_cast<OnRspQrySettlementInfoField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQrySettlementInfoField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryOrder:
-            delete static_cast<OnRspQryOrderField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryOrderField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQryTransferSerial:
-            delete static_cast<OnRspQryTransferSerialField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQryTransferSerialField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnOrder:
-            delete static_cast<OnRtnOrderField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnOrderField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnTrade:
-            delete static_cast<OnRtnTradeField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnTradeField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspOrderInsert:
-            delete static_cast<OnRspOrderInsertField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspOrderInsertField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspOrderAction:
-            delete static_cast<OnRspOrderActionField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspOrderActionField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnOrderInsert:
-            delete static_cast<OnErrRtnOrderInsertField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnOrderInsertField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnOrderAction:
-            delete static_cast<OnErrRtnOrderActionField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnOrderActionField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspFromBankToFutureByFuture:
-            delete static_cast<OnRspFromBankToFutureByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspFromBankToFutureByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnFromBankToFutureByFuture:
-            delete static_cast<OnRtnFromBankToFutureByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnFromBankToFutureByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspFromFutureToBankByFuture:
-            delete static_cast<OnRspFromFutureToBankByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspFromFutureToBankByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnFromFutureToBankByFuture:
-            delete static_cast<OnRtnFromFutureToBankByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnFromFutureToBankByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnBankToFutureByFuture:
-            delete static_cast<OnErrRtnBankToFutureByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnBankToFutureByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnFutureToBankByFuture:
-            delete static_cast<OnErrRtnFutureToBankByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnFutureToBankByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspQueryBankAccountMoneyByFuture:
-            delete static_cast<OnRspQueryBankAccountMoneyByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspQueryBankAccountMoneyByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnQueryBankBalanceByFuture:
-            delete static_cast<OnRtnQueryBankBalanceByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnQueryBankBalanceByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnQueryBankBalanceByFuture:
-            delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnFromBankToFutureByBank:
-            delete static_cast<OnRtnFromBankToFutureByBankField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnFromBankToFutureByBankField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnFromFutureToBankByBank:
-            delete static_cast<OnRtnFromFutureToBankByBankField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnFromFutureToBankByBankField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromBankToFutureByBank:
-            delete static_cast<OnRtnRepealFromBankToFutureByBankField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromBankToFutureByBankField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromFutureToBankByBank:
-            delete static_cast<OnRtnRepealFromFutureToBankByBankField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromFutureToBankByBankField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromBankToFutureByFuture:
-            delete static_cast<OnRtnRepealFromBankToFutureByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromFutureToBankByFuture:
-            delete static_cast<OnRtnRepealFromFutureToBankByFutureField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromBankToFutureByFutureManual:
-            delete static_cast<OnRtnRepealFromBankToFutureByFutureManualField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureManualField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRtnRepealFromFutureToBankByFutureManual:
-            delete static_cast<OnRtnRepealFromFutureToBankByFutureManualField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureManualField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnRepealBankToFutureByFutureManual:
-            delete static_cast<OnErrRtnRepealBankToFutureByFutureManualField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnRepealBankToFutureByFutureManualField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnErrRtnRepealFutureToBankByFutureManual:
-            delete static_cast<OnErrRtnRepealFutureToBankByFutureManualField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnErrRtnRepealFutureToBankByFutureManualField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspUserPasswordUpdate:
-            delete static_cast<OnRspUserPasswordUpdateField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspUserPasswordUpdateField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspTradingAccountPasswordUpdate:
-            delete static_cast<OnRspTradingAccountPasswordUpdateField*>(data);  // NOLINT
-            break;
+            delete static_cast<OnRspTradingAccountPasswordUpdateField*>(payload);  // NOLINT
+            return;
         case TdEventType::OnRspErrorTd:
-            delete static_cast<OnRspErrorTdField*>(data);  // NOLINT
-            break;
-        default:
-            // 未纳入释放表的 TdEventType 或 Unknown. 仅记日志 (data 不释放, 调用方处理).
-            if (data != nullptr) {
-                SPDLOG_ERROR("td event delete_data unhandled type | type={} data={}",
-                             magic_enum::enum_name(type), data);
-            }
+            delete static_cast<OnRspErrorTdField*>(payload);  // NOLINT
+            return;
+        case TdEventType::Unknown:
             break;
     }
-    data = nullptr;
+    // Unknown 或非法枚举数值: 不释放 payload, 仅在非空时记日志 (与改动前 default 分支一致).
+    if (payload != nullptr) {
+        SPDLOG_ERROR("td event delete_data unhandled type | type={} data={}",
+                     magic_enum::enum_name(type), payload);
+    }
 }
 
 /// MPMC 事件队列: 多生产者 (多账户 SPI 线程) + 单消费者 (主线程).
