@@ -27,6 +27,6 @@ Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）�
 
 ## Amend (#1293)
 
-**Decision 4 的测试落地由 #1293 交付**：`td_events_test` 补 `OnRspQrySettlementInfo` 的“恰好释放一次”用例；新增镜像 `md_events_test` 目标（`dzmd_ctp_md_events_test`）覆盖全部可入队行情源事件与 `Unknown`，只依赖事件头与 CTP 厂商头，不依赖生产 `MdApi` 源码。两侧事件测试均以 `magic_enum::enum_names` 全集做枚举覆盖校验，并显式归类未入队/预留成员（交易接口 `Unknown`；行情源 `Unknown`、`OnRspQueryMulticastInstrument`、`OnRspSubForQuoteSp`、`OnRspUnsubForQuoteSp`、`OnRtnDepthMarketData`、`OnRtnForQuoteResp`），新增枚举成员未归类即测试失败。
+**Decision 4 的测试落地由 #1293 交付**：`td_events_test` 补 `OnRspQrySettlementInfo` 的“恰好释放一次”用例；新增镜像 `md_events_test` 目标（`dzmd_ctp_md_events_test`）覆盖全部可入队行情源事件与 `Unknown`，只依赖事件头、common/dzshm 头与 CTP 厂商头，不链 CTP 运行库/假 CTP 库、不依赖生产 `MdApi` 源码。两侧事件测试均以 `magic_enum::enum_names` 全集做枚举覆盖校验，并显式归类未入队/预留成员（交易接口 `Unknown`；行情源 `Unknown`、`OnRspQueryMulticastInstrument`、`OnRspSubForQuoteSp`、`OnRspUnsubForQuoteSp`、`OnRtnDepthMarketData`、`OnRtnForQuoteResp`），新增枚举成员未归类即测试失败。
 
 本 Amend 只记录 Decision 4 的测试落地与显式归类清单，不改变 Decision 1–4 的决策内容；编译期穷尽检查仍按 Decision 4 另开票。

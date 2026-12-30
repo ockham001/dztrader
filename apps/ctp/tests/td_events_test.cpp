@@ -35,12 +35,19 @@ using namespace dztrader::ctp;
 
 namespace {
 
+// 本文件与 md_events_test.cpp 镜像保留一份释放计数原语与枚举覆盖校验助手:
+// 每个测试目标是独立可执行文件, 替换全局 operator new/delete 的计数原语必须在各自 TU
+// 定义 (不能共享头内联), 且 #1291/#1293 限定不新增测试夹具或共享测试头; 按
+// unit-test-standard §5.2 有意重复, 两处改动需同步.
+
 // 释放计数: 替换全局 operator new/delete, 精确统计 TdEvent::delete_data()
 // 是否对每种类型恰好 delete 一次. 若 switch 漏 case 走 default, 对象不会被释放,
 // 仅凭 e.data == nullptr 的旧断言无法发现 (实现无条件置空).
 std::atomic<bool> g_track_allocations{false};
 std::atomic<int> g_live_allocations{0};
 std::atomic<int> g_delete_calls{0};
+std::atomic<void*> g_expected_free_pointer{nullptr};
+std::atomic<bool> g_expected_free_seen{false};
 
 /// 在统计窗口内分配并释放一个事件 data, 断言恰好释放一次.
 template <typename Field>
@@ -78,6 +85,9 @@ void tracked_free(void* p) noexcept {
     if (p != nullptr && g_track_allocations.load(std::memory_order_relaxed)) {
         g_live_allocations.fetch_sub(1, std::memory_order_relaxed);
         g_delete_calls.fetch_add(1, std::memory_order_relaxed);
+        if (p == g_expected_free_pointer.load(std::memory_order_relaxed)) {
+            g_expected_free_seen.store(true, std::memory_order_relaxed);
+        }
     }
     std::free(p);
 }
@@ -415,11 +425,22 @@ TEST(TdEventsTest, TdDeleteEventDataOnRspQrySettlementInfo) {
 }
 
 TEST(TdEventsTest, TdDeleteEventDataOnUnknown) {
+    // Unknown 无法确定构造类型, delete_data 只置空 data, 不释放 payload.
+    auto* payload = new OnTdFrontConnectedField{};
     TdEvent e{};
     e.type = TdEventType::Unknown;
-    e.data = nullptr;
-    e.delete_data();  // 不应崩溃, data 保持 nullptr
+    e.data = payload;
+    g_expected_free_pointer.store(payload, std::memory_order_relaxed);
+    g_expected_free_seen.store(false, std::memory_order_relaxed);
+    g_track_allocations.store(true, std::memory_order_relaxed);
+    e.delete_data();
+    g_track_allocations.store(false, std::memory_order_relaxed);
+    g_expected_free_pointer.store(nullptr, std::memory_order_relaxed);
+
     EXPECT_EQ(e.data, nullptr);
+    EXPECT_FALSE(g_expected_free_seen.load(std::memory_order_relaxed))
+        << "Unknown must not free data";
+    delete payload;
 }
 
 // 所有 TD 类型均恰好释放一次 (批量验证; 漏 case 会泄漏并在此失败)
