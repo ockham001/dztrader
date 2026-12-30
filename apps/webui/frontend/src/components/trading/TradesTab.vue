@@ -215,7 +215,7 @@ const COLUMNS: TdListColumn[] = [
   { key: 'volume', label: '数量', className: 'td-trade__col td-trade__col--volume', kind: 'integer' },
   { key: 'tradeId', label: '成交编号', className: 'td-trade__col td-trade__col--trade-id', kind: 'text' },
   { key: 'orderId', label: '委托号', className: 'td-trade__col td-trade__col--order-id', kind: 'integer' },
-  { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
+  { key: 'strategy', label: '策略ID', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
 ]
 
 // ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====

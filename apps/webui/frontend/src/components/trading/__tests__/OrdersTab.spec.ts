@@ -742,7 +742,7 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 当前生效顺序的全部列（#793 日期 / 交易所列在前；#854 起隐藏列也在导出里），
       // 表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略')
+      expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略ID')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
       // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
@@ -867,7 +867,7 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户名称\t账户 ID\t合约\t交易所\t方向\t开平\t价格\t数量\t已成交\t成交均价\t状态\t委托号\t策略')
+      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户名称\t账户 ID\t合约\t交易所\t方向\t开平\t价格\t数量\t已成交\t成交均价\t状态\t委托号\t策略ID')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
       expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -1368,7 +1368,7 @@ describe('OrdersTab（#854 列状态机制）', () => {
     // 顺序 = 生效顺序（价格已上移到方向之后）；恒 15 列（被隐藏的「时间」仍在导出里）
     expect(labels).toEqual([
       '日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向',
-      '价格', '开平', '数量', '已成交', '成交均价', '状态', '委托号', '策略',
+      '价格', '开平', '数量', '已成交', '成交均价', '状态', '委托号', '策略ID',
     ])
     expect(labels).toHaveLength(15)
     wrapper.unmount()

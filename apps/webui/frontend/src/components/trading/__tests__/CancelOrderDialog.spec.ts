@@ -39,7 +39,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     expect(leaked, '用例结束时 body 留有残留对话框').toBeNull()
   })
 
-  it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略、委托编号', () => {
+  it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略ID、委托编号', () => {
     const wrapper = mountDialog(makeTdOrderRow({
       account_id: 'acc_a',
       instrument_id: 'rb2601',
@@ -64,6 +64,9 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     expect(text).toContain('部分成交')
     expect(text).toContain('stg_demo')
     expect(text).toContain('42')
+    // #1306：归属字段标签统一「策略ID」（旧标签「策略」不再出现）
+    const strategyFact = bodyDom().get('[data-test="cancel-order-strategy"]').element.closest('.cancel-order__fact')
+    expect(strategyFact?.querySelector('.cancel-order__key')?.textContent).toBe('策略ID')
     wrapper.unmount()
   })
 

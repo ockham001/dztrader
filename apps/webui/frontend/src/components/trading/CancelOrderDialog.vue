@@ -316,7 +316,7 @@ onBeforeUnmount(() => {
           <dd class="cancel-order__value" data-test="cancel-order-status">{{ tdOrderStatusText(order.status) }}</dd>
         </div>
         <div class="cancel-order__fact">
-          <dt class="cancel-order__key">策略</dt>
+          <dt class="cancel-order__key">策略ID</dt>
           <dd class="cancel-order__value" data-test="cancel-order-strategy" :title="order.strategy_id">
             {{ order.strategy_id || '—' }}
           </dd>

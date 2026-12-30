@@ -252,7 +252,7 @@ const COLUMNS: TdListColumn[] = [
   // 状态列渲染 `.ds-tag` 标签（22px 内边距/边框）：复合列显式 minWidth（唯一列最小宽来源，列类型不参与宽度）。
   { key: 'status', label: '状态', className: 'td-order__col td-order__col--status', kind: 'integer', minWidth: 64 },
   { key: 'orderId', label: '委托号', className: 'td-order__col td-order__col--order-id', kind: 'integer' },
-  { key: 'strategy', label: '策略', className: 'td-order__col td-order__col--strategy', kind: 'code' },
+  { key: 'strategy', label: '策略ID', className: 'td-order__col td-order__col--strategy', kind: 'code' },
 ]
 
 // ===== 列状态（#854：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====

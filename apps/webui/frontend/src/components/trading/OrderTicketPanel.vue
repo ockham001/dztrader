@@ -380,7 +380,7 @@ function onFormKeydown(event: KeyboardEvent): void {
         />
       </div>
 
-      <label class="order-ticket__label" :for="fieldId('strategy')">策略</label>
+      <label class="order-ticket__label" :for="fieldId('strategy')">策略ID</label>
       <div class="order-ticket__control">
         <div class="ds-input" :title="STRATEGY_SIDE_EFFECT_HINT">
           <input

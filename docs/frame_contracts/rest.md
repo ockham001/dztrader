@@ -1985,7 +1985,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 - 设置类 REST 请求成功后进入 pending，以对应 WS 领域消息清除（契约 webui-ws §5）；REST 响应成功≠已生效。
 - `data_changed{scope}` 到达后按 scope 重新 REST 拉取对应列表；不得用本地缓存回填。
 - **通知展示与反馈来源**（ADR 0098；#1310–#1312；契约 notify-ui / §2.6）：消息中心与仪表盘消息面板的主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）时回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 仍不重复弹 toast。REST `/api/notifications` 与 WS `notify_ui` 同形（含可选 `recent`），不保留前后端两套解析。`ORDER_REPORT` 只做数据面（更新委托状态 / 关闭下单板等待态），**不派生任何 toast**——删除下单板由 `ORDER_REPORT(Rejected)` 的 `remark` 派生的「委托被拒」本地 toast，也不得从 `remark` 现拼后端失败提示；后端异步失败进 `NOTIFY_UI`（必进消息中心，`popup` 只决定是否常驻 toast）；纯前端校验、请求-响应失败与等待态超时等本地即时反馈保留。重连基线补拉不补发旧 toast（契约 notify-ui）。账户阶段门（#1225）保持不变。
-- **列名、类型标签与手工单展示**（ADR 0100；#1306 / #1309）：仪表盘委托表「来源」、交易数据委托 / 成交「策略」、撤单对话框「策略」、导出表头与下单板字段统一为「策略ID」；策略类型列 `native` →「二进制可执行文件」、`python` →「Python 脚本」（API / 存储字段名仍 `strategy_id` / `native` / `python`）；通知抽屉中表示通知进程的「来源」保留原语义与标签不改。详情与导出对 `/manual`、`/external` 等保留值原样展示；历史行不回改，不提供历史策略候选。
+- **列名、类型标签与手工单展示**（ADR 0100；#1306 / #1309）：仪表盘委托表「来源」、交易数据委托 / 成交「策略」、撤单对话框「策略」、导出表头、下单板字段与策略页名称列 / 编辑弹窗只读策略 ID 字段统一为「策略ID」；策略页列表类型列与编辑弹窗只读类型展示 `native` →「二进制可执行文件」、`python` →「Python 脚本」（API / 存储字段名仍 `strategy_id` / `native` / `python`；列 key 保持 `source` / `strategy` 不变）；通知抽屉中表示通知进程的「来源」保留原语义与标签不改。详情与导出对 `/manual`、`/external` 等保留值原样展示；历史行不回改，不提供历史策略候选。
 - 行情源列表以 DB 为准（REST 拉取），进程卡片以 `process_config`/`process_status` 为准（WS 推送）。
 - **交易接口卡片**（§2.10）：交易账户页的卡片列表从 WS `process_config` / `process_status` 的 `dztd_*` 条目派生（不新增列表端点）；「添加交易接口」用 `GET /api/td/gateways/available`，确认后调 `start`。
 - 接口非 Running（启动中 / 崩溃重启窗口 / 重启耗尽 / spawn 失败 / 关机中）时展示「启动进程」（`start`），账户写操作禁用并说明原因（后端 §2.9.7 409 兜底）；**不得以删除重加代替恢复**。

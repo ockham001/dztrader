@@ -65,8 +65,8 @@ function stateTagClass(item: StrategyItem): string {
 }
 
 function kindText(item: StrategyItem): string {
-  if (item.kind === 'python') return 'Python'
-  if (item.kind === 'native') return '原生'
+  if (item.kind === 'python') return 'Python 脚本'
+  if (item.kind === 'native') return '二进制可执行文件'
   return item.kind || '未知'
 }
 
@@ -75,7 +75,7 @@ function pidText(pid: number): string {
 }
 
 // ===== 原生表格列宽（#1179 / ADR 0095）=====
-const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '策略 ID', kind: 'code' }
+const NAME_COLUMN: NativeTableColumn = { key: 'name', label: '策略ID', kind: 'code' }
 // 类型列在 Python 行第二行渲染「Python SDK 未就绪」`.ds-tag`（约 130px）；
 // 状态列渲染状态 `.ds-tag`，最长「启动中（等待行情源）」约 142px。显式 minWidth 是唯一列最小宽
 // 来源（列类型不参与宽度），保证标签不被裁剪：类型 140 / 状态 148。
@@ -1208,7 +1208,7 @@ function closeConsoleSettings(): void {
           策略 ID 与类型由后端根据入口文件名派生；入口路径只读且不可修改；仅提交发生变化的可改字段
         </p>
         <div class="strategy-form__row">
-          <label class="strategy-form__label" :for="fieldId('edit-name')">策略 ID</label>
+          <label class="strategy-form__label" :for="fieldId('edit-name')">策略ID</label>
           <div class="strategy-form__control">
             <div class="ds-input is-disabled">
               <input :id="fieldId('edit-name')" :value="editTarget.name" type="text" disabled />
@@ -1227,7 +1227,7 @@ function closeConsoleSettings(): void {
           <label class="strategy-form__label" :for="fieldId('edit-kind')">类型</label>
           <div class="strategy-form__control">
             <div class="ds-input is-disabled">
-              <input :id="fieldId('edit-kind')" :value="editTarget.kind" type="text" disabled />
+              <input :id="fieldId('edit-kind')" :value="kindText(editTarget)" type="text" disabled />
             </div>
           </div>
         </div>
