@@ -183,6 +183,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已确认哪几条 / 正在核什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
 1. 跑一次 `git diff <fixbase>...<fixhead>`
 2. 跑一次 `<只读检查命令>`
+   ADR 不可变机械检查用脚本**默认 base**（`origin/main`，回退 `main`）；**不要传 `--base <fixbase>`**——ADR 不可变检查比较的是门禁基线，`--base` 只用于复盘真实历史（口径见 `python3 scripts/check_adr_immutable.py --help`）。同票修复 commit 之间改写本票上一 commit 新增的 `## Amend (#<issue>)` 段不违规（相对 main 仍是文末新增段），`preflight` 的 `adr immutability` 步也用默认 base 判。
 3. 直接输出报告
 4. 交付后**两个轴都写**（本轮验证的是两轴 findings 的合集）：
    `python3 scripts/review_marker.py write <issue> standards`
