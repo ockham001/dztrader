@@ -49,7 +49,6 @@ import {
 import {
   ORDER_TICKET_REPORT_TIMEOUT_MS,
   orderTicketPlaceErrorText,
-  orderTicketRejectedText,
   parseTicketPrice,
 } from './orderTicket'
 
@@ -322,7 +321,8 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    * 新单自己的回报：只在「已提交」阶段认，且只认那一个 `order_id`。
    *
    * 被拒时把阶段推进到 `reported_rejected`——撤单本身是成功的，因此不能塞进 `failed`；
-   * 新委托编号仍要显示，操作者要凭它去委托列表 / 消息中心追这笔废单。
+   * 新委托编号仍要显示，操作者要凭它去委托列表 / 消息中心追这笔废单。只认 `Rejected` 状态，
+   * 不取 `remark` 现拼失败提示（失败原因统一来自 `NOTIFY_UI`，ADR 0098 / #1311）。
    */
   function applyNewOrderReport(row: TdOrderRow): void {
     const stage = state.value.stage
@@ -333,9 +333,8 @@ export function useOrderReprice(): UseOrderRepriceReturn {
     if (row.order_id !== state.value.new_order_id) return
     // 任何回报都收掉超时兜底（否则迟到的「未确认」会盖住已经到达的结果）
     clearTimer()
-    const rejected = orderTicketRejectedText(row)
-    if (rejected === '') return
-    dispatch({ type: 'report_rejected', detail: rejected })
+    if (row.status !== 'Rejected') return
+    dispatch({ type: 'report_rejected' })
   }
 
   /**

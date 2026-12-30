@@ -14,7 +14,6 @@ import {
   orderTicketExchangeFor,
   orderTicketInstrumentCandidates,
   orderTicketPlaceErrorText,
-  orderTicketRejectedText,
   orderTicketStrategyCandidates,
   orderTicketStrategyNotice,
   orderTicketValidationError,
@@ -632,20 +631,7 @@ describe('orderTicketStrategyCandidates（运行中策略候选）', () => {
   })
 })
 
-describe('回报与失败文案（契约 webui-ws §5 第 17 条）', () => {
-  it('拒单回报 → 显示柜台/网关给出的 remark 原因（不标注拒单来源）', () => {
-    expect(orderTicketRejectedText(order({ status: 'Rejected', remark: '平今仓位不足' })))
-      .toBe('委托被拒：平今仓位不足')
-    expect(orderTicketRejectedText(order({ status: 'Rejected', remark: '' })))
-      .toBe('委托被拒：柜台未给出原因')
-  })
-
-  it('非拒单回报 → 空串（不打扰：等待态退出，委托列表是权威）', () => {
-    for (const status of ['Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled'] as const) {
-      expect(orderTicketRejectedText(order({ status }))).toBe('')
-    }
-  })
-
+describe('等待超时文案（契约 webui-ws §5 第 17 条）', () => {
   it('超时文案不得说成失败（请求已写入事件通道，柜台结果可能只是晚到）', () => {
     expect(ORDER_TICKET_REPORT_TIMEOUT_TEXT).toBe('委托回报未到，稍后在委托列表确认')
     expect(ORDER_TICKET_REPORT_TIMEOUT_TEXT).not.toContain('失败')

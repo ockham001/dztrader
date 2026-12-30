@@ -51,3 +51,12 @@ Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。部分
 - **不伪造行**：查不到本地委托的 CTP 拒单仍不写 `ORDER_REPORT` / 订单行；部分 leg 发送 / 映射失败不推整笔 `REJECTED` 帧（既有语义），只发一条通知；本地拒单 / 无会话的 `REJECTED` 行是既有语义。部分 leg 映射失败分支为防御路径（公开 `place_order` 前置枚举闸门与 `to_input_order_field` 判定集相同），其通知与部分发送失败共用出口形态，文案由纯函数单测覆盖，不为测试开后门。
 - **诊断日志**（决策 5 落地，本轮仍不发通知）：`OnRspError` 未匹配记 WARN `td rsp error unmatched`（`account` / `state` / `request_id` / `error_id` / `error`）；`OnRspError` 旧代际迟到记 WARN `td rsp error stale generation`（同字段）；`OnRtnOrder.StatusMsg` 非空记 WARN `td rtn order status msg`（`account` / `order_id` / `order_ref` / `status` / `detail`）；三者均不产生 `NOTIFY_UI`。
 - **契约与组件文档同步**：notify-ui（表 C、计数 25、补齐说明与实盘取证项改为已落地）、td-risk-reject（#1310 已落地措辞）、td-order（核对 AUTO fail-closed 与无会话拒单通知表述，已与契约一致、无需改动）、dztd_ctp（补齐通知、暂停 / 风控 / 无会话、诊断日志）。白名单增删仍由用户决定。
+
+## Amend (#1311)
+
+**落地口径（#1311 实现票，2026-12-31；不改本 ADR 原文）**：
+
+- **删除下单板派生 toast**：`OrderTicketPanel.vue` 的 `settleWithReport` 只清除等待定时器与 `pendingOrderId`，不再读取 `ORDER_REPORT(Rejected)` 的 `remark`、不再调用本地 `toast.error`；纯前端校验、提交请求失败（`orderTicketPlaceErrorText`）与等待超时（`ORDER_TICKET_REPORT_TIMEOUT_TEXT`）本地反馈保留；下单板提交回执仍是常驻行内文本（ADR 0080 决策 4）。`NOTIFY_UI` 路径（`notify` store / 常驻 toast / 消息中心）未改。
+- **统一收口 `remark` 现拼提示**：删除 `orderTicket.ts` 的 `orderTicketRejectedText`；改价对话框的新单被拒状态（`orderReprice.ts` 的 `reported_rejected`）只保留新委托编号并如实显示「新单被拒」（契约 webui-ws §5 第 19 条），不再携带或拼入 `remark` 原因（契约 webui-ws §5 第 28 条 / 契约 UI 通知「来源规则」，ADR 决策 1）；`useOrderReprice.ts` 只按 `Rejected` 状态转移。失败原因统一由 `NOTIFY_UI` 进入消息中心（`popup` 决定是否常驻 toast）。
+- **测试**：`OrderTicketPanel.spec` 断言 `td_order_report`（含拒单、超时后迟到拒单）不自行 toast、`NOTIFY_UI` 已弹一条时 `ORDER_REPORT` 不追加（无双 toast）；`orderReprice.spec` / `CancelOrderDialog.reprice.spec` 断言新单被拒不把 `remark` 拼进界面；`orderTicket.spec` 移除 `orderTicketRejectedText` 用例；通知中心 / 常驻 toast / 抽屉既有测试保持通过。真实 dzweb 栈 / 浏览器端到端验收（隔离验证栈 + 真实浏览器，真实 CTP `OnRspOrderInsert` 拒单只出现一条 `NOTIFY_UI` 常驻 toast、无「委托被拒」派生 toast；网关风控 `popup=true` 拒单同样仅一条）已实测通过。
+- **文档**：`docs/components/dzweb.md` 来源收口标为已落地并同步改价对话框口径；`DESIGN.md` 下单板反馈段落校正提交回执为常驻行内文本、补改价对话框不拼 `remark`。契约 `notify-ui` / `rest` / `webui-ws` 在 #1303 已落盘的口径与本票实现一致，无需再改。

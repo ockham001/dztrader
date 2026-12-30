@@ -437,16 +437,20 @@ describe('新单被拒（撤单成功、新单废单：两条不同的失败轴�
     state = repriceReduce(state, { type: 'cancel_confirmed' })
     state = repriceReduce(state, { type: 'begin_report' })
     state = repriceReduce(state, { type: 'report_accepted', new_order_id: 88 })
-    state = repriceReduce(state, { type: 'report_rejected', detail: '委托被拒：平今仓位不足' })
+    state = repriceReduce(state, { type: 'report_rejected' })
 
-    expect(state).toEqual({
+    expect(state).toStrictEqual({
       stage: 'reported_rejected',
       new_order_id: 88,
-      detail: '委托被拒：平今仓位不足',
     })
     // 撤单本身是成功的：不得说成「已撤销、重报失败」那一类（余量确实报出去过）
-    expect(repriceStageText(state)).toContain('88')
-    expect(repriceStageText(state)).toContain('平今仓位不足')
+    const text = repriceStageText(state)
+    expect(text).toContain('88')
+    expect(text).toContain('新单')
+    expect(text).toContain('被拒')
+    // 失败原因只来自 NOTIFY_UI（消息中心）：不从 ORDER_REPORT 的 remark 现拼提示（ADR 0098 / #1311）
+    expect(text).not.toContain('平今仓位不足')
+    expect(text).not.toContain('undefined')
   })
 
   it('reported → reported_unconfirmed（回报未到），文案只说未确认不说失败', () => {
@@ -470,11 +474,10 @@ describe('新单被拒（撤单成功、新单废单：两条不同的失败轴�
     state = repriceReduce(state, { type: 'begin_report' })
     state = repriceReduce(state, { type: 'report_accepted', new_order_id: 88 })
     state = repriceReduce(state, { type: 'report_unconfirmed' })
-    state = repriceReduce(state, { type: 'report_rejected', detail: '资金不足' })
-    expect(state).toEqual({
+    state = repriceReduce(state, { type: 'report_rejected' })
+    expect(state).toStrictEqual({
       stage: 'reported_rejected',
       new_order_id: 88,
-      detail: '资金不足',
     })
   })
 
@@ -483,7 +486,7 @@ describe('新单被拒（撤单成功、新单废单：两条不同的失败轴�
       repriceReduce(repriceReduce(repriceInitialState(), { type: 'start' }), { type: 'cancel_confirmed' }),
       { type: 'begin_report' },
     )
-    expect(repriceReduce(reporting, { type: 'report_rejected', detail: 'x' })).toEqual(reporting)
+    expect(repriceReduce(reporting, { type: 'report_rejected' })).toEqual(reporting)
   })
 })
 

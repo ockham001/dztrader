@@ -453,7 +453,7 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     wrapper.unmount()
   })
 
-  it('新单被柜台拒绝：用新委托编号提示拒单，而不是一直显示「新单已提交」', async () => {
+  it('新单被柜台拒绝：用新委托编号提示拒单，不把 remark 拼进对话框（ADR 0098 / #1311）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
     const wrapper = mountDialog(makeTdOrderRow({ order_id: 42, volume: 5, volume_traded: 2 }))
@@ -474,8 +474,10 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
 
     const stage = bodyDom().find('[data-test="reprice-stage"]')
     expect(stage.text()).toContain('88')
-    expect(stage.text()).toContain('平今仓位不足')
     expect(stage.text()).toContain('新单')
+    expect(stage.text()).toContain('被拒')
+    // 失败原因只来自 NOTIFY_UI（消息中心），前端不再从 ORDER_REPORT 的 remark 现拼提示
+    expect(stage.text()).not.toContain('平今仓位不足')
     wrapper.unmount()
   })
 
@@ -634,7 +636,10 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     }))
     await flushPromises()
 
-    expect(bodyDom().find('[data-test="reprice-stage"]').text()).toContain('资金不足')
+    const stage = bodyDom().find('[data-test="reprice-stage"]')
+    expect(stage.text()).toContain('88')
+    expect(stage.text()).toContain('被拒')
+    expect(stage.text()).not.toContain('资金不足')
     wrapper.unmount()
   })
 
@@ -658,7 +663,10 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     }))
     await flushPromises()
 
-    expect(bodyDom().find('[data-test="reprice-stage"]').text()).toContain('资金不足')
+    const stage = bodyDom().find('[data-test="reprice-stage"]')
+    expect(stage.text()).toContain('88')
+    expect(stage.text()).toContain('被拒')
+    expect(stage.text()).not.toContain('资金不足')
     wrapper.unmount()
   })
 

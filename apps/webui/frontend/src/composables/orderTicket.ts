@@ -24,7 +24,8 @@
  *
  * 前端只挡**字段自身可判定**的错误（空、格式、字节上限、策略 ID 命名规则、正整数），不复制柜台的业务校验：
  * 不做 tick / 最小变动价位 / 涨跌停校验，不做今昨可平量校验，未知合约也照样提交——
- * 这些全部由柜台裁决（被拒经 `td_order_report` 的 `Rejected` 回报呈现）。
+ * 这些全部由柜台裁决（拒单以 `td_order_report` 的 `Rejected` 状态为数据事实；用户可见失败
+ * 提示统一来自 `NOTIFY_UI`，前端不得从 `remark` 现拼提示——ADR 0098 / #1311）。
  */
 import type {
   TdDirection,
@@ -403,18 +404,6 @@ export const ORDER_TICKET_REPORT_TIMEOUT_MS = 5_000
 
 /** 回报超时的提示（走 toast：面板不再有常驻状态行，见 issue #554 验收反馈） */
 export const ORDER_TICKET_REPORT_TIMEOUT_TEXT = '委托回报未到，稍后在委托列表确认'
-
-/**
- * 拒单回报的用户可读文案；**非拒单返回空串**（不打扰：等待态自行退出，委托列表是权威）。
- *
- * 文案按契约 rest §2.9.12「前端无法区分柜台拒单与网关本地拒单」：只说「委托被拒：<remark
- * 原因>」，不标注拒单来源，也不得只盯消息中心（本地拒单不进消息中心）。
- */
-export function orderTicketRejectedText(row: TdOrderRow): string {
-  if (row.status !== 'Rejected') return ''
-  const reason = row.remark.trim()
-  return `委托被拒：${reason === '' ? '柜台未给出原因' : reason}`
-}
 
 /**
  * 提交失败的**可读原因**（#554 AC：权限 / 账户离线 / 网关未运行 / 通道不可用时给可读原因）。
