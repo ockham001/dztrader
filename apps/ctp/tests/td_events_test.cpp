@@ -41,7 +41,7 @@ namespace {
 // unit-test-standard §5.2 有意重复, 两处改动需同步.
 
 // 释放计数: 替换全局 operator new/delete, 精确统计 TdEvent::delete_data()
-// 是否对每种类型恰好 delete 一次. 若 switch 漏 case 走 default, 对象不会被释放,
+// 是否对每种类型恰好 delete 一次. 若 switch 漏 case 走未处理路径, 对象不会被释放,
 // 仅凭 e.data == nullptr 的旧断言无法发现 (实现无条件置空).
 std::atomic<bool> g_track_allocations{false};
 std::atomic<int> g_live_allocations{0};
@@ -440,6 +440,25 @@ TEST(TdEventsTest, TdDeleteEventDataOnUnknown) {
     EXPECT_EQ(e.data, nullptr);
     EXPECT_FALSE(g_expected_free_seen.load(std::memory_order_relaxed))
         << "Unknown must not free data";
+    delete payload;
+}
+
+TEST(TdEventsTest, TdDeleteEventDataOnInvalidValue) {
+    // 99 不是 TdEventType 成员, 走 switch 之后的非法数值路径 (不释放、不崩溃、置空 data).
+    auto* payload = new OnTdFrontConnectedField{};
+    TdEvent e{};
+    e.type = static_cast<TdEventType>(99);
+    e.data = payload;
+    g_expected_free_pointer.store(payload, std::memory_order_relaxed);
+    g_expected_free_seen.store(false, std::memory_order_relaxed);
+    g_track_allocations.store(true, std::memory_order_relaxed);
+    e.delete_data();
+    g_track_allocations.store(false, std::memory_order_relaxed);
+    g_expected_free_pointer.store(nullptr, std::memory_order_relaxed);
+
+    EXPECT_EQ(e.data, nullptr);
+    EXPECT_FALSE(g_expected_free_seen.load(std::memory_order_relaxed))
+        << "invalid value must not free data";
     delete payload;
 }
 

@@ -30,3 +30,9 @@ Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）�
 **Decision 4 的测试落地由 #1293 交付**：`td_events_test` 补 `OnRspQrySettlementInfo` 的“恰好释放一次”用例；新增镜像 `md_events_test` 目标（`dzmd_ctp_md_events_test`）覆盖全部可入队行情源事件与 `Unknown`，只依赖事件头、common/dzshm 头与 CTP 厂商头，不链 CTP 运行库/假 CTP 库、不依赖生产 `MdApi` 源码。两侧事件测试均以 `magic_enum::enum_names` 全集做枚举覆盖校验，并显式归类未入队/预留成员（交易接口 `Unknown`；行情源 `Unknown`、`OnRspQueryMulticastInstrument`、`OnRspSubForQuoteSp`、`OnRspUnsubForQuoteSp`、`OnRtnDepthMarketData`、`OnRtnForQuoteResp`），新增枚举成员未归类即测试失败。
 
 本 Amend 只记录 Decision 4 的测试落地与显式归类清单，不改变 Decision 1–4 的决策内容；编译期穷尽检查仍按 Decision 4 另开票。
+
+## Amend (#1296)
+
+**Decision 4 的编译期穷尽检查由 #1296 落地**：`MdEvent::delete_data()` 与 `TdEvent::delete_data()` 的 `switch` 去掉 `default`，显式列出各自全部枚举成员（可入队成员释放对应 `*Field` 并返回；未入队/预留成员与 `Unknown` 不释放），`switch` 之后统一处理未命中任何 `case` 的非法枚举数值（不释放、置空 `data`、非空时记日志，行为与改动前一致）。新增 `MdEventType` / `TdEventType` 成员而释放分支未补时，GCC/Clang 的 `-Wswitch`（来自既有 `-Wall`）与 MSVC 的 C4062（`apps/ctp/CMakeLists.txt` 以 `/w4062` 启用）在 Release（`-Werror` / `/WX`）下编译失败，两侧一致；不新增其它告警选项、不关闭既有 `-Wall -Wextra -Wpedantic -Wconversion`。
+
+**为什么不用 `-Wswitch-enum`**：GCC/Clang 的 `-Wswitch-enum` 在保留 `default` 时也会对未列举成员报警，但它会波及仓内其它带 `default` 的 `switch`（目标级或全局开启都会引入无关告警面），且 MSVC 对应的 C4061 与去掉 `default` 后的 C4062 都默认关闭、仍需显式开关；去掉 `default` 只需补齐 `case`，GCC/Clang 不新增任何编译选项，MSVC 仅以 `/w4062` 对齐同一语义。本 Amend 不改变 Decision 1–4 的决策内容。
