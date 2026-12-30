@@ -4,6 +4,7 @@
 #include <optional>
 #include <utility>
 
+#include <magic_enum/magic_enum.hpp>
 #include <spdlog/spdlog.h>
 
 #include <dztrader/core/core_data_type.h>
@@ -946,18 +947,28 @@ void AccountSession::handle_query_error_unmatched(int ctp_request_id,
                                                   int error_id,
                                                   const std::string& error_msg) {
     // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。
-    SPDLOG_WARN("td rsp error unmatched | account={} error_id={} request_id={} error=\"{}\"",
-                account_id_, error_id, ctp_request_id, error_msg);
+    // #1310：带当前状态名，便于实盘样本定位未匹配请求发生在登录链哪个阶段。
+    SPDLOG_WARN(
+        "td rsp error unmatched | account={} state={} request_id={} error_id={} error=\"{}\"",
+        account_id_, magic_enum::enum_name(state_machine_.state()), ctp_request_id, error_id,
+        error_msg);
 }
 
 void AccountSession::handle_query_rsp_error(int ctp_request_id,
                                             const std::optional<CThostFtdcRspInfoField>& rsp_info) {
-    if (!query_channel_.query_generation_current()) {
-        return;  // 旧会话/旧代际的迟到错误
-    }
     const int error_id = rsp_info ? rsp_info->ErrorID : -1;
     const std::string error_msg =
         rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string("rsp_info is null");
+    if (!query_channel_.query_generation_current()) {
+        // 旧会话/旧代际的迟到错误：仍只丢弃、不路由（代际守卫语义不变），但补一条可检索 WARN
+        // 留证（#1310），供实盘样本核对旧代际错误是否高频/与重连相关。
+        SPDLOG_WARN(
+            "td rsp error stale generation | account={} state={} request_id={} error_id={} "
+            "error=\"{}\"",
+            account_id_, magic_enum::enum_name(state_machine_.state()), ctp_request_id, error_id,
+            error_msg);
+        return;
+    }
     switch (route_query_error(
         ctp_request_id, query_channel_.instrument_request_id(), position_book_.query_request_id(),
         query_channel_.login_account_request_id(), query_channel_.runtime_account_request_id(),

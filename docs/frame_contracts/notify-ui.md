@@ -39,20 +39,20 @@
 
 **来源规则（决策 1）**：后端主动推送 / 异步发生的业务失败一律经 `NOTIFY_UI`（必进消息中心；`popup` 只决定是否常驻 toast）。`ORDER_REPORT` 是**数据面**，只更新委托状态与关闭下单板等待态，不再驱动前端 toast；下单板不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生本地「委托被拒」toast，前端不得再从 `remark` 拼后端失败提示。纯前端校验、请求-响应失败与等待态超时等本地即时反馈保留。
 
-**补齐范围（决策 3，#1310 实现，契约先行定义）**：以下此前后端只写日志 / 只推 `ORDER_REPORT` / 只走风险帧的下单失败，都至少产生一条 `NOTIFY_UI`（须带可得定位字段：账户展示名 / 账户 ID、合约、订单引用 / 订单编号、错误码 / 原因，能得则得）：
+**补齐范围（决策 3，#1310 已落地）**：以下此前后端只写日志 / 只推 `ORDER_REPORT` / 只走风险帧的下单失败，都至少产生一条 `NOTIFY_UI`（WARNING，须带可得定位字段：账户展示名 / 账户 ID、合约、订单引用 / 订单编号、错误码 / 原因，能得则得）。会话内本地拒单 / 整笔发送失败经统一出口 `OrderManager::reject_order(..., popup)` 在既有 `ORDER_REPORT(REJECTED)` + 落库之后发恰好一条通知；补齐路径经 `OrderManager::notify_order_failed`（WARN，不设账户阶段门）出口，无会话路径由 `TdApi::on_order_req` 发一条同口径 WARN（显式带 `account_id`、`popup=false`）；部分 leg 失败只在分支处发一条通知、不推整笔拒单帧：
 
 - `ReqOrderInsert` 返回非 0（整笔与部分 leg）；
 - 部分 leg 发送 / 映射失败；
-- 风控拦截（接线既有 `TD_RISK_REJECT` 或统一出口，**一条、不重复**）；
-- 本地拒单：不支持的枚举、未知合约、暂停交易、字段不支持、规划 / 映射失败、无会话等。
+- 风控拦截（仍写既有 `DZ_FRAME_TD_RISK_REJECT` 帧，通知仅由统一出口发一条，**一条、不重复**）；
+- 本地拒单：不支持的枚举、未就绪、未知合约、暂停交易、字段不支持、规划 / 映射失败、`api_` 未初始化、无会话等。
 
-**popup 原则（决策 4）**：柜台 / 交易所拒单、`ReqOrderInsert` 发送失败（含部分 leg）、风控拦截、最终没发出 / 被拒的业务结果可 `popup=true`；本地输入 / 状态校验类（未知合约、暂停交易、字段不支持、规划 / 映射失败等）默认 `popup=false`，只进消息中心。每个产生侧显式声明（沿用 `/*popup=*/true` 标记与白名单逐站点登记，见「toast 白名单」）；具体逐站点在 #1310 落地，白名单表与当前树计数在 #1310 落地时同步更新。
+**popup 原则（决策 4）**：柜台 / 交易所拒单、`ReqOrderInsert` 发送失败（含部分 leg）、风控拦截、最终没发出 / 被拒的业务结果可 `popup=true`；本地输入 / 状态校验类（未知合约、暂停交易、字段不支持、规划 / 映射失败等）默认 `popup=false`，只进消息中心。每个产生侧显式声明（沿用 `/*popup=*/true` 标记与白名单逐站点登记，见「toast 白名单」）；逐站点已按此原则显式声明并登记在表 C（当前树计数 25 = 表 A 16 + 表 B 6 + 表 C 3）；默认 `popup=false` 的本地校验 / 状态类与无会话路径显式写 `/*popup=*/false`，不参与正向计数。
 
-**不伪造委托**：定位不到本地委托时**不伪造 `ORDER_REPORT` 委托回报行、不伪造订单**（与 B1/B2/B4/B5 既有口径一致）。
+**不伪造委托**：定位不到本地委托时**不伪造 `ORDER_REPORT` 委托回报行、不伪造订单**（与 B1/B2/B4/B5 既有口径一致）；部分 leg 失败不推整笔 `REJECTED` 帧；本地拒单 / 无会话的 `REJECTED` 行是既有语义。内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。
 
-**保留的账户阶段门**：ADR 0093 决策 1/2/3 与 `## Amend (#1225)` 的账户阶段门全部保留——登录链未 `Ready` 期间的 CTP 拒单 / 撤单回调（四类回调，`ErrorID != 0`）不产生 `NOTIFY_UI`，只留日志与委托回报；其它通知（含本地拒单补齐）不在此阶段门范围；#1303 / #1310 不重开该门（ADR 0098 决策 2）。撤单被拒维持 `popup=false` 只进消息中心。
+**保留的账户阶段门**：ADR 0093 决策 1/2/3 与 `## Amend (#1225)` 的账户阶段门全部保留——登录链未 `Ready` 期间的 CTP 拒单 / 撤单回调（四类回调，`ErrorID != 0`）不产生 `NOTIFY_UI`，只留日志与委托回报；其它通知（含本地拒单补齐）不在此阶段门范围；#1303 / #1310 不重开该门（ADR 0098 决策 2）。既有 `OrderManager::notify_order_rejected`（含 #1225 非 `Ready` 抑制）原样保留，只服务四类 CTP 拒单 / 撤单回调；补齐路径的 `OrderManager::notify_order_failed` 不设账户阶段门。撤单被拒维持 `popup=false` 只进消息中心。
 
-**实盘取证项（决策 5）**：`OnRspError` 未匹配请求与 `OnRtnOrder.StatusMsg` 本轮只补可检索的 WARN / ERROR 诊断日志与样本，**不立即发通知**；实盘确认存在可捕获的错误原因后再评估是否补通知。
+**实盘取证项（决策 5）**：`OnRspError` 未匹配请求与 `OnRtnOrder.StatusMsg` 已补可检索诊断日志（#1310 已落地），**不产生 `NOTIFY_UI`**：未匹配 `OnRspError` 记 WARN `td rsp error unmatched`（含 `account` / `state` / `request_id` / `error_id` / `error`）；`OnRspError` 旧代际迟到记 WARN `td rsp error stale generation`（同字段）；`OnRtnOrder.StatusMsg` 非空记 WARN `td rtn order status msg`（含 `account` / `order_id` / `order_ref` / `status` / `detail`）。待实盘确认存在可捕获的错误原因后再评估是否补通知。
 
 **取代关系**：ADR 0098 部分取代 ADR 0093 决策 4（平台本地拒单不再是「不新增 `NOTIFY_UI`」）与 ADR 0080 决策 3 的白名单范围（新增下单失败补齐类别及 popup 原则）；ADR 0080 决策 1/2、ADR 0093 决策 1/2/3 与 #1225 阶段门保留。本轮不改现有归一化指纹、不引入显式去重键。
 
@@ -81,9 +81,9 @@
 
 ## toast 白名单（US33：可被单条 grep 看全）
 
-白名单 = **当前树 22 处字面站点**（表 A 16 处 + 表 B 下单拒单 6 处：两函数 × 三条分支，逐条登记）+ **撤单被拒显式豁免**（表 B 末行 `/*popup=*/false`，不参与正向计数）。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3；CTP 下单拒单一律 `popup=true`、不按错误码/原因文本区分，部分取代 ADR 0080 决策 3 的「资金不足类拒单」一句，见 ADR 0093）；白名单的增删仍由用户决定，本表随实现同步维护。
+白名单 = **当前树 25 处字面站点**（表 A 16 处 + 表 B 下单拒单 6 处：两函数 × 三条分支 + 表 C 下单失败补齐 3 处，逐条登记）+ **显式豁免**（表 B 末行撤单被拒 `/*popup=*/false` 与表 C 默认 `popup=false` 的本地校验 / 状态类 / 无会话站点，均不参与正向计数）。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3；CTP 下单拒单一律 `popup=true`、不按错误码/原因文本区分，部分取代 ADR 0080 决策 3 的「资金不足类拒单」一句，见 ADR 0093）；白名单的增删仍由用户决定，本表随实现同步维护。
 
-> **#1310 补齐站点说明**：ADR 0098 补齐的下单失败 / 风控 / 本地拒单通知站点尚未落地；当前树计数仍保持 22 处（表 A / 表 B 现状不在本票预改）。#1310 落地时按「消息来源与下单失败补齐」的 popup 原则逐站点登记并同步更新表 A / 表 B 与计数；其中 `popup=true` 的新增站点仍写成 `/*popup=*/true` 标记形态，默认 `popup=false` 的本地校验类站点不进入正向表。
+> **#1310 补齐站点说明**：ADR 0098 补齐的下单失败 / 风控 / 本地拒单通知已落地（#1310），逐站点登记在表 C：`popup=true`（3 处）写成 `/*popup=*/true` 形态并进入正向计数（风控拦截、整笔 `ReqOrderInsert` 返回非 0、部分 leg 发送失败）；默认 `popup=false`（显式 `/*popup=*/false`）的本地校验 / 状态类站点（不支持的枚举、未就绪、暂停交易、未知合约、规划失败 / 空规划、`api_` 未初始化、整笔与部分 leg 映射失败）与无会话路径只进消息中心、不进入正向计数。补齐路径经 `OrderManager::notify_order_failed`（WARN，不设账户阶段门）出口，每条失败一条、不重复；实盘取证项（`OnRspError` / `StatusMsg`）只记诊断 WARN 日志、不发通知。
 
 ### 可审查的写法（唯一）
 
@@ -93,7 +93,7 @@
 git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 ```
 
-命中数**恰好等于字面站点总数**（表 A 16 处 + 表 B 下单拒单 6 处 = 22；计数口径见表 B 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——即使按最宽模式 `popup[^;]*true` 也会漏掉位置实参（其 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖行内含 `popup` 的少数站点。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。补齐范围（#1310）的 `popup=true` 站点沿用同一 `/*popup=*/true` 标记形态并逐站点登记入表；默认 `popup=false` 的本地校验类站点不参与正向计数。
+命中数**恰好等于字面站点总数**（表 A 16 处 + 表 B 下单拒单 6 处 + 表 C 3 处 = 25；计数口径见表 C 末段；命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——即使按最宽模式 `popup[^;]*true` 也会漏掉位置实参（其 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖行内含 `popup` 的少数站点。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状——ADR 0093 即由 `notify_order_rejected` 承担：撤单被拒站点 `OrderManager::on_rsp_order_action` / `on_err_rtn_order_action` 调用 `notify_order_rejected(..., /*popup=*/false)`（只进消息中心），下单拒单站点一律字面 `/*popup=*/true`。不要用 `/\*popup=\*/` 前缀模式去统计负向站点。补齐范围（#1310）的 `popup=true` 站点沿用同一 `/*popup=*/true` 标记形态并逐站点登记入表 C；默认 `popup=false` 的本地校验 / 状态类与无会话站点不参与正向计数。
 
 ### 表 A：既有字面站点（当前 16 处）
 
@@ -130,9 +130,21 @@ ADR 0093 起，**账户 `Ready` 后收到的所有 CTP 下单拒单一律 `popup
 | B6 `OrderManager::on_err_rtn_order_insert` · 定位成功 | 仅账户 `Ready` 时：当前会话坐标或跨会话唯一匹配回落命中，照旧写 `ORDER_REPORT(Rejected)` 并额外 `notify_order_rejected(..., /*popup=*/true)`；未 `Ready` 时照旧写委托回报、释放预冻结、推帧落库，但不发通知 | `true` | 进入（1 处） |
 | B7 `OrderManager::on_rsp_order_action` / `OrderManager::on_err_rtn_order_action`（同上） | 仅账户 `Ready` 时：`OnRspOrderAction` / `OnErrRtnOrderAction` 撤单被拒（`ErrorID != 0`）调 `notify_order_rejected(..., /*popup=*/false)`，只进消息中心；未 `Ready` 时只留日志、不通知 | `false` | 显式豁免，不参与 |
 
-**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **22** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）；撤单被拒站点是 `/*popup=*/false` 显式豁免，不参与正向计数。#1310 落地补齐站点后本表与计数同步更新（补齐站点仍以 `/*popup=*/true` 标记形态逐站点登记）。
+### 表 C：下单失败补齐站点（#1310，ADR 0098）
 
-边界（ADR 0098 部分取代 ADR 0093 决策 4）：平台本地拒单（`ReqOrderInsert` 返回非 0 整笔 / 部分 leg、部分 leg 发送 / 映射失败、风控拦截、本地校验 / 无会话 / 发送失败等）**至少产生一条 `NOTIFY_UI`**（见「消息来源与下单失败补齐」与 ADR 0098 决策 3）；本地输入 / 状态校验类默认 `popup=false` 只进消息中心，最终没发出 / 被拒的业务结果可 `popup=true`。内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。以上拒单通知均受账户阶段门约束：只有账户当前处于 `Ready` 后收到的拒单回调才产生通知；未 `Ready` 期间只留日志与委托回报（#1226 / ADR 0093 Amend #1225，ADR 0098 决策 2 保留）。
+ADR 0098 决策 3/4 补齐的下单失败通知（WARN），站点按函数与分支登记（`popup=true` 站点均以字面 `/*popup=*/true` 标记，进入上面的 grep 结果；`popup=false` 站点显式写 `/*popup=*/false`，不参与正向计数）：
+
+| 站点（函数 / 分支） | 路径与语义 | `popup` | 进入字面 grep |
+|---|---|---|---|
+| C1 `OrderManager::place_order` · 风控拦截（`apps/ctp/td/td_order_manager.cpp`） | `check_order_risk` 命中后经统一出口 `reject_order(req, "风控拒绝: <规则原因>", /*popup=*/true)`：写既有 `ORDER_REPORT(REJECTED)` 并落库与 `DZ_FRAME_TD_RISK_REJECT` 帧；通知仅由该统一出口发一条（`notify_order_failed`，WARN），不重复 | `true` | 进入（1 处） |
+| C2 `OrderManager::place_order` · 整笔 `ReqOrderInsert` 返回非 0（`sent_legs == 0`） | 回滚父单映射后经 `reject_order(req, "CTP 下单失败: ret=<ret>", /*popup=*/true)`：写既有 `ORDER_REPORT(REJECTED)` + 落库；一条 WARN 通知（含账户展示名 / 账户 ID、合约、订单号、原因） | `true` | 进入（1 处） |
+| C3 `OrderManager::place_order` · 部分 leg 发送失败（`sent_legs > 0`，`ReqOrderInsert` 返回非 0） | 不推整笔拒单帧（既有行为，已发出 leg 照常聚合）；在分支处经 `notify_order_failed(..., /*popup=*/true)` 发一条 WARN 通知（含账户展示名 / 账户 ID、合约、订单号、失败的订单引用、已发出 / 计划笔数与 `接口返回 <ret>`） | `true` | 进入（1 处） |
+
+**默认 `popup=false` 的补齐站点（显式 `/*popup=*/false`，不进入正向计数）**：`OrderManager::reject_order` 统一出口覆盖的本地输入 / 状态校验类拒单——不支持的枚举（价格类型 / 开平 / 方向）、未就绪、暂停交易、未知合约、规划失败 / 空规划、`api_` 未初始化、整笔映射失败（`无法映射为柜台委托`）——均写既有 `ORDER_REPORT(REJECTED)` + 落库并发一条 WARN 通知；部分 leg 映射失败（不发整笔拒单帧，分支处一条通知，`popup=false`，原因「部分委托无法映射为柜台委托（已发出 N 笔 / 计划 M 笔）」）；无会话路径（`TdApi::on_order_req`，既有 `ORDER_REPORT(REJECTED)` + 落库外由 `notify_ui_.warn(..., /*popup=*/false, account_id)` 发一条 WARN，显式带 `account_id`、原因「账户未连接」）。映射失败分支为防御路径（公开 `place_order` 前置枚举闸门与 `to_input_order_field` 判定集相同，不可由公开接口触发），其通知与部分发送失败共用同一出口形态，文案由纯函数 `order_failed_message` 单测覆盖。
+
+**计数口径**：当前树 `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中 **25** = 表 A（16）+ 表 B 下单拒单字面站点（6 = 两函数 × 三条分支）+ 表 C 下单失败补齐字面站点（3）；撤单被拒站点与表 C 默认 `popup=false` 站点是 `/*popup=*/false` 显式豁免，不参与正向计数。补齐站点仍以 `/*popup=*/true` 标记形态逐站点登记。
+
+边界（ADR 0098 部分取代 ADR 0093 决策 4）：平台本地拒单（`ReqOrderInsert` 返回非 0 整笔 / 部分 leg、部分 leg 发送 / 映射失败、风控拦截、本地校验 / 无会话 / 发送失败等）**至少产生一条 `NOTIFY_UI`**（见「消息来源与下单失败补齐」与 ADR 0098 决策 3）；本地输入 / 状态校验类默认 `popup=false` 只进消息中心，最终没发出 / 被拒的业务结果可 `popup=true`。内部告警（`order_ref not found` / `no input_order` / `no rsp_info`）只写日志。下单拒单通知的级别为 `WARNING`，消息中心必达并出常驻 toast；撤单被拒级别同为 `WARNING`、只进消息中心。以上表 B 拒单通知均受账户阶段门约束：只有账户当前处于 `Ready` 后收到的拒单回调才产生通知；未 `Ready` 期间只留日志与委托回报（#1226 / ADR 0093 Amend #1225，ADR 0098 决策 2 保留）。表 C 补齐路径不受该阶段门约束（ADR 0098 决策 2）。
 
 **前端义务**：
 - **消息中心是必达面**：所有 `NOTIFY_UI` 一律进入消息中心（及未读计数），与 `popup` 取值无关

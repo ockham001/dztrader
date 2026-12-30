@@ -768,6 +768,27 @@ private:
                                                  int error_id,
                                                  std::string_view error_msg);
 
+/// 下单失败（本地拒单 / 发送失败 / 风控拦截 / 无会话）的通知正文（ADR 0098 决策 3/4；
+/// #1310）。
+///
+/// 纯 prose（不得含 ` | ` 日志形态），固定顺序：`下单失败：账户 {展示名}` → 仅当
+/// `account_id` 非空且与展示名不同时追加 `（{account_id}）` → ` 合约 {合约}`（非空时）→
+/// ` 订单号 {订单号}`（非 0 时）→ ` 订单引用 {引用}`（非空时）→ `：{原因}`（全角冒号）。
+/// 展示名与账户 ID 相同（未配置展示名时回落）不重复括注。
+///
+/// @param display_name 账户展示名（调用方经 `account_display_name` 计算）
+/// @param account_id 账户 ID（空或与展示名相同时不括注）
+/// @param instrument_id 合约（空串省略）
+/// @param order_id 订单号（0 省略）
+/// @param order_ref 订单引用（空串省略）
+/// @param reason 失败原因 / 错误码原文（调用方拼装，已含中文前缀）
+[[nodiscard]] std::string order_failed_message(std::string_view display_name,
+                                               std::string_view account_id,
+                                               std::string_view instrument_id,
+                                               DzOrderId order_id,
+                                               std::string_view order_ref,
+                                               std::string_view reason);
+
 // ============================================================================
 // 回报交易日校验 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7)
 // ============================================================================

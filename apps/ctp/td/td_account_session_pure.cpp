@@ -779,4 +779,27 @@ std::string order_rejected_message(std::string_view display_name,
     return message;
 }
 
+std::string order_failed_message(std::string_view display_name,
+                                 std::string_view account_id,
+                                 std::string_view instrument_id,
+                                 DzOrderId order_id,
+                                 std::string_view order_ref,
+                                 std::string_view reason) {
+    std::string message = std::format("下单失败：账户 {}", display_name);
+    if (!account_id.empty() && account_id != display_name) {
+        std::format_to(std::back_inserter(message), "（{}）", account_id);
+    }
+    if (!instrument_id.empty()) {
+        std::format_to(std::back_inserter(message), " 合约 {}", instrument_id);
+    }
+    if (order_id != 0) {
+        std::format_to(std::back_inserter(message), " 订单号 {}", order_id);
+    }
+    if (!order_ref.empty()) {
+        std::format_to(std::back_inserter(message), " 订单引用 {}", order_ref);
+    }
+    std::format_to(std::back_inserter(message), "：{}", reason);
+    return message;
+}
+
 }  // namespace dztrader::ctp
