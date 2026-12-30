@@ -448,7 +448,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
       const handle = w.find(`[data-test="um-users-resize-${key}"]`)
       expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
       expect(handle.attributes('role')).toBe('separator')
-      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
       expect(handle.attributes('aria-valuenow')).toBe(String(width))
     }
     // 固定宽操作列 160 无手柄
@@ -588,7 +588,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
       const handle = w.find(`[data-test="um-blacklist-resize-${key}"]`)
       expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
       expect(handle.attributes('role')).toBe('separator')
-      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
       expect(handle.attributes('aria-valuenow')).toBe(String(width))
     }
     const actionsTh = w.findAll('.um-ip-table thead th')[4]!
@@ -796,7 +796,7 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
       const handle = w.find(`[data-test="um-history-resize-${key}"]`)
       expect(handle.exists(), `缺少手柄 ${key}`).toBe(true)
       expect(handle.attributes('role')).toBe('separator')
-      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+      expect(handle.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
       expect(handle.attributes('aria-valuenow')).toBe(String(width))
     }
     // 既有内容映射不回归：失败原因中文映射 / 状态标签

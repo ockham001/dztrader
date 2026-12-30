@@ -244,6 +244,35 @@ describe('useNativeTableColumnWidths cellTitle 截断判定（#1179）', () => {
   })
 })
 
+describe('useNativeTableColumnWidths 列级 cellFont（#1304）', () => {
+  it('列元数据 cellFont 覆盖全局 cellFont：测宽与 cellTitle 截断判定同源', () => {
+    const fontSensitive: ColumnTextMeasure = (text, font) => (
+      text.length * (font.startsWith('500 15px') ? 12 : 8)
+    )
+    const columns: readonly NativeTableColumn[] = [
+      col('strong', { label: '强', kind: 'text', cellFont: '500 15px Test' }),
+      col('normal', { label: '普', kind: 'text' }),
+    ]
+    const rows: readonly Row[] = [{ strong: 'x'.repeat(52), normal: 'x'.repeat(52) }]
+    const widths = useNativeTableColumnWidths<NativeTableColumn, Row>({
+      pageId: PAGE,
+      columns,
+      loadedRows: rows,
+      cellText: rowText,
+      measureText: fontSensitive,
+      cellFont: '400 15px Test',
+      horizontalPadding: 24,
+      adapter: createTableColumnStateAdapter({ storage: new MemoryStorage() }),
+    })
+    // strong：52×12=624+24 → 封顶 640；normal：52×8=416+24=440
+    expect(widths.columnWidthOf(columns[0]!)).toBe(640)
+    expect(widths.columnWidthOf(columns[1]!)).toBe(440)
+    // 同源判定：strong 640-24=616 < 624 → 截断挂全文；normal 440-24=416 恰好放下 → 不挂
+    expect(widths.cellTitle('x'.repeat(52), columns[0]!)).toBe('x'.repeat(52))
+    expect(widths.cellTitle('x'.repeat(52), columns[1]!)).toBeUndefined()
+  })
+})
+
 describe('useNativeTableColumnWidths 覆盖 / 重置 / 持久化（#1179）', () => {
   it('键盘 ArrowRight / ArrowLeft ±16px、夹 64–1200 并立即落盘到 pageId 页条', () => {
     const { widths, storage, orders } = setup({ horizontalPadding: 20 })

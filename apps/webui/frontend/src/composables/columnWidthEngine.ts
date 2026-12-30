@@ -41,22 +41,32 @@ export const COLUMN_WIDTH_STEP = 16
 /** 单元格左右留白（由列宽承担：`内容宽 + 24`） */
 export const COLUMN_CELL_HORIZONTAL_PADDING = 24
 
+/** 共享表头 / 单元格字体字族（各字体常量共用一份，避免新增字体时字族字面量各自漂移） */
+const COLUMN_FONT_FAMILY = '"SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+
 /** 仪表盘表头字体（11px / 500；与 dashboard.css 表头渲染一致） */
-export const DEFAULT_COLUMN_HEADER_FONT = '500 11px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+export const DEFAULT_COLUMN_HEADER_FONT = `500 11px ${COLUMN_FONT_FAMILY}`
 /** 仪表盘单元格字体（15px / 400；与 dashboard.css 单元格渲染一致） */
-export const DEFAULT_COLUMN_CELL_FONT = '400 15px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+export const DEFAULT_COLUMN_CELL_FONT = `400 15px ${COLUMN_FONT_FAMILY}`
+/**
+ * 仪表盘核心首列单元格字体（15px / 500；与 `dashboard.css` `.dashboard-panel__cell-strong`
+ * 的 `--font-weight-medium` 一致）。核心首列（持仓合约代码 / 委托合约 / 资金账户）实际按 500
+ * 字重渲染；自适应测宽与截断判定必须用这组字体，否则按 400 测宽会偏窄、文本实际已省略却
+ * 判成未截断而漏挂 `title`（#1304）。按列声明见 {@link ColumnWidthMetadata.cellFont}。
+ */
+export const DASHBOARD_CORE_COLUMN_CELL_FONT = `500 15px ${COLUMN_FONT_FAMILY}`
 /**
  * 交易数据页五表单元格字体（12px / 400；与 `.td-*` 行 `--body-sm-font-size` 一致，表头 11px / 500
  * 同 `DEFAULT_COLUMN_HEADER_FONT`）。五表接入按行测宽时传 `cellFont`（#1176），避免用仪表盘
  * 15px 字体把列宽与截断判定高估。
  */
-export const TRADING_COLUMN_CELL_FONT = '400 12px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+export const TRADING_COLUMN_CELL_FONT = `400 12px ${COLUMN_FONT_FAMILY}`
 /**
  * 原生 `.ds-table` 表头字体（13px / 500；与 `components.css` `.ds-table th` 的
  * `--body-md-font-size` / `--font-weight-medium` 一致）。原生表接入按行测宽时传
  * `headerFont`（#1179），单元格沿用 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）。
  */
-export const NATIVE_TABLE_HEADER_FONT = '500 13px "SF Pro Text", "PingFang SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+export const NATIVE_TABLE_HEADER_FONT = `500 13px ${COLUMN_FONT_FAMILY}`
 /**
  * 原生 `.ds-table` 单元格水平内边距合计（px）：`components.css` `.ds-table th, .ds-table td`
  * 的 `padding: var(--spacer-16) var(--spacer-8)`，而 `--spacer-8 = 10px`（design-tokens.css）
@@ -88,6 +98,12 @@ export interface ColumnWidthMetadata {
   fixedWidth?: number
   extraHeaderWidth?: number
   defaultVisible?: boolean
+  /**
+   * 该列单元格的实际测量字体（可选；按列覆盖 `options.cellFont` 与引擎默认）。自适应测宽与截断
+   * 判定共同读取（`columnCellFont`）；只有字体与其它列不同的列才声明（如仪表盘核心首列 500
+   * 字重，`DASHBOARD_CORE_COLUMN_CELL_FONT`，#1304）。
+   */
+  cellFont?: string
 }
 
 /** 单元格展示文本：单行字符串，或按行取最宽的数组（如状态列的第二行警告文案） */
@@ -114,8 +130,25 @@ export interface ColumnWidthMeasureOptions {
  * `COLUMN_CELL_HORIZONTAL_PADDING`（24px）。`table-layout: auto` 的 `<td>` 单元格
  * （`TableTextCell` 的 `max-width = 列宽 − 24`）走缺省；数据浏览器这类单元格显式 px 宽、
  * 自身无水平内边距的 flex 行传 `0`，使 `title` 判定与实际省略一致。
+ *
+ * `column`（#1304）：传入列元数据时其 `cellFont` 优先于 `options.cellFont`，与
+ * `adaptiveColumnWidth` 的字体解析共用 `columnCellFont`（同一列测宽与截断同源）。
  */
-export type ColumnTextTruncationOptions = ColumnWidthMeasureOptions
+export interface ColumnTextTruncationOptions extends ColumnWidthMeasureOptions {
+  /** 列元数据：其 `cellFont` 优先于 `options.cellFont`（与 `adaptiveColumnWidth` 同源） */
+  column?: ColumnWidthMetadata
+}
+
+/**
+ * 列的单元格测量字体：列元数据 `cellFont` > 调用方 `options.cellFont` > 引擎默认
+ * `DEFAULT_COLUMN_CELL_FONT`。自适应测宽与截断判定共用这一入口（#1304）。
+ */
+function columnCellFont(
+  column: Pick<ColumnWidthMetadata, 'cellFont'> | undefined,
+  options: ColumnWidthMeasureOptions,
+): string {
+  return column?.cellFont ?? options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+}
 
 /**
  * 确定性文本宽度估算：ASCII / 半角按 8px、非 ASCII 全角按 13px 逐码点累加。
@@ -237,7 +270,7 @@ export function adaptiveColumnWidth(
 
   const measure = options.measureText ?? defaultColumnTextMeasure
   const headerFont = options.headerFont ?? DEFAULT_COLUMN_HEADER_FONT
-  const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+  const cellFont = columnCellFont(column, options)
   const horizontalPadding = options.horizontalPadding ?? COLUMN_CELL_HORIZONTAL_PADDING
 
   const headerWidth = measure(column.label, headerFont) + (column.extraHeaderWidth ?? 0)
@@ -286,6 +319,8 @@ export function resolveColumnWidth(
  * 单元格文本是否会被截断：按单元格字体测量（数组按行取最宽），可用内容宽 =
  * `width - horizontalPadding`（缺省 24px；数据浏览器等无内边距的 flex 单元格传 0）；
  * 测宽 > 可用内容宽 → true；空文本恒 false（没有可截断的文字）。
+ * 单元格字体经 `columnCellFont` 解析（`options.column.cellFont` > `options.cellFont` > 默认），
+ * 与自适应宽度同源（#1304）。
  *
  * 与省略号容器（`.ds-table__cell-text` / `.data-view__cell`）的 `text-overflow: ellipsis`
  * 同一判据：截断时调用方才给 `title` 显示全文。
@@ -297,7 +332,7 @@ export function columnTextTruncated(
 ): boolean {
   if (isEmptyCellText(text)) return false
   const measure = options.measureText ?? defaultColumnTextMeasure
-  const cellFont = options.cellFont ?? DEFAULT_COLUMN_CELL_FONT
+  const cellFont = columnCellFont(options.column, options)
   const horizontalPadding = options.horizontalPadding ?? COLUMN_CELL_HORIZONTAL_PADDING
   return cellTextWidth(text, cellFont, measure) > width - horizontalPadding
 }

@@ -8,6 +8,7 @@ import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
   COLUMN_WIDTH_STEP,
+  DASHBOARD_CORE_COLUMN_CELL_FONT,
   DEFAULT_COLUMN_CELL_FONT,
   DEFAULT_COLUMN_HEADER_FONT,
   adaptiveColumnWidth,
@@ -71,6 +72,13 @@ describe('columnWidthEngine 常量与默认字体', () => {
   it('默认字体对应仪表盘表头 11px/500、单元格 15px/400', () => {
     expect(DEFAULT_COLUMN_HEADER_FONT).toContain('500 11px')
     expect(DEFAULT_COLUMN_CELL_FONT).toContain('400 15px')
+  })
+
+  it('#1304 仪表盘核心首列字体：15px/500（与 .dashboard-panel__cell-strong 的实际渲染字重一致）', () => {
+    expect(DASHBOARD_CORE_COLUMN_CELL_FONT).toContain('500 15px')
+    // 与默认单元格字体同字号 / 字族，只有字重不同
+    expect(DASHBOARD_CORE_COLUMN_CELL_FONT.replace('500 15px', ''))
+      .toBe(DEFAULT_COLUMN_CELL_FONT.replace('400 15px', ''))
   })
 })
 
@@ -440,6 +448,76 @@ describe('computeAdaptiveColumnWidths 批量计算（只按传入的已加载行
     const longer = computeAdaptiveColumnWidths(longerColumns, rows, () => '', { measureText: TEN_PER_CHAR })
     // 表头 '附加列' 30 + 24 = 54 → 夹到 64
     expect(longer.get('extra')).toBe(64)
+  })
+})
+
+// #1304：列级 `cellFont`（按列实际渲染字体测量 / 截断同源）。浏览器 canvas 按字体测宽；500 字重
+// 的核心首列若仍按 400 测宽会偏窄、实际已省略却判成未截断而漏挂 `title`——这里用字重敏感
+// oracle（500 15px 每字符 12px / 400 15px 每字符 8px）钉住测宽与截断两条路径同源。
+describe('列级 cellFont 测宽与截断同源（#1304）', () => {
+  const fontSensitive: ColumnTextMeasure = (text, font) => (
+    text.length * (font.startsWith('500 15px') ? 12 : 8)
+  )
+
+  it('adaptiveColumnWidth：列元数据 cellFont 优先于 options.cellFont 与默认；500 字重列宽于 400 列', () => {
+    const strongColumn = column({
+      key: 'instrument', label: '合约代码', kind: 'code', cellFont: '500 15px Test',
+    })
+    const normalColumn = column({ key: 'source', label: '来源', kind: 'text' })
+    const text = 'x'.repeat(52)
+    // 52 字符：500 → 624 + 24 → 封顶 640；400 → 416 + 24 = 440
+    expect(adaptiveColumnWidth(strongColumn, [text], {
+      measureText: fontSensitive, cellFont: '400 15px Test',
+    })).toBe(640)
+    expect(adaptiveColumnWidth(normalColumn, [text], {
+      measureText: fontSensitive, cellFont: '400 15px Test',
+    })).toBe(440)
+
+    const fonts: string[] = []
+    adaptiveColumnWidth(strongColumn, ['x'], {
+      measureText: (input, font) => {
+        fonts.push(font)
+        return fontSensitive(input, font)
+      },
+      cellFont: '400 15px Test',
+    })
+    // 表头仍按表头字体，行值按列自己的 500 字体（不是 options 的 400）
+    expect(fonts).toEqual([DEFAULT_COLUMN_HEADER_FONT, '500 15px Test'])
+  })
+
+  it('computeAdaptiveColumnWidths：同一表内 500 核心列与 400 普通列逐列取各自字体', () => {
+    const strongColumn = column({
+      key: 'instrument', label: '合约', kind: 'code', cellFont: '500 15px Test',
+    })
+    const normalColumn = column({ key: 'source', label: '来源', kind: 'text' })
+    const columns: readonly TestColumn[] = [strongColumn, normalColumn]
+    const rows: readonly TestRow[] = [{
+      id: 1,
+      cells: { instrument: 'x'.repeat(52), source: 'x'.repeat(52) },
+    }]
+    const widths = computeAdaptiveColumnWidths(columns, rows, (row, col) => row.cells[col.key] ?? '', {
+      measureText: fontSensitive,
+      cellFont: '400 15px Test',
+    })
+    expect(widths.get('instrument')).toBe(640)
+    expect(widths.get('source')).toBe(440)
+  })
+
+  it('columnTextTruncated：按列 cellFont 判定（400 下恰好放下、500 下截断）；无 column 时沿用 options.cellFont', () => {
+    const strongColumn: ColumnWidthMetadata = {
+      key: 'instrument', label: '合约代码', cellFont: '500 15px Test',
+    }
+    const normalColumn: ColumnWidthMetadata = { key: 'source', label: '来源' }
+    // 宽 124 → 可用内容宽 100；9 字符 400=72（不截断）/ 500=108（截断）
+    expect(columnTextTruncated('x'.repeat(9), 124, { measureText: fontSensitive, column: normalColumn }))
+      .toBe(false)
+    expect(columnTextTruncated('x'.repeat(9), 124, { measureText: fontSensitive, column: strongColumn }))
+      .toBe(true)
+    // 旧调用点（不传 column）继续走 options.cellFont / 默认
+    expect(columnTextTruncated('x'.repeat(9), 124, { measureText: fontSensitive, cellFont: '500 15px Test' }))
+      .toBe(true)
+    expect(columnTextTruncated('x'.repeat(9), 124, { measureText: fontSensitive, column: normalColumn, cellFont: '500 15px Test' }))
+      .toBe(true)
   })
 })
 

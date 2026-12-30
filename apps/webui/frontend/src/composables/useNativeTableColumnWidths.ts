@@ -10,8 +10,9 @@
  *   不参与宽度；固定宽列（工具列 / 固定列）直接返回 `fixedWidth`，不参与自适应、拖拽与覆盖。
  * - 用户覆盖 = 拖拽 / 键盘微调（±16px，64–1200px），覆盖优先于自适应且不随新数据变化；双击
  *   列边界（`resetColumnWidth`）清该列覆盖、`resetColumnWidths` 清当前表全部覆盖。
- * - 数据单元格 `title` 与测宽同源：`columnTextTruncated` 按 `horizontalPadding` 判定（原生
- *   `.ds-table` 20px；缺省 24），仅截断时返回全文。
+ * - 数据单元格 `title` 与测宽同源：`columnTextTruncated` 按列级 / 全局 `cellFont` 与
+ *   `horizontalPadding` 判定（原生 `.ds-table` 20px；缺省 24；#1304 列级 `cellFont` 优先），
+ *   仅截断时返回全文。
  * - 持久化并入 `useTableColumnState` 的标准页条对象：`dztrader:table-column-state:v1:<user_id>`
  *   本地键里当前 `pageId` 的页条（写前重读 / 只替换当前页由 `createTableColumnStateAdapter`
  *   负责；读时经 `normalizeTableColumnState` 规范化——未知列忽略、固定宽列覆盖丢弃、越界宽度
@@ -64,7 +65,10 @@ export interface UseNativeTableColumnWidthsOptions<TColumn extends NativeTableCo
   measureText?: ColumnTextMeasure
   /** 表头字体；缺省 = 共享引擎 `DEFAULT_COLUMN_HEADER_FONT`；原生 `.ds-table` 传 `NATIVE_TABLE_HEADER_FONT` */
   headerFont?: string
-  /** 单元格字体；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400，与 `.ds-table td` 一致） */
+  /**
+   * 单元格字体；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400，与 `.ds-table td` 一致）。
+   * 列元数据 `cellFont` 优先于此值（#1304：按列实际渲染字重测宽与截断判定同源）。
+   */
   cellFont?: string
   /**
    * 单元格水平内边距合计（px，列宽公式与 `cellTitle` 截断判定共用）；缺省 24（共享引擎缺省）。
@@ -86,7 +90,7 @@ export interface NativeTableColumnWidthsController<TColumn extends NativeTableCo
   /** 该列是否可调宽（固定宽列 = false：不渲染拖拽手柄、不消费方向键） */
   isColumnResizable: (column: TColumn) => boolean
   /**
-   * 单元格 `title`：按当前生效宽度与 `cellFont` / `horizontalPadding` 判定，
+   * 单元格 `title`：按当前生效宽度与列级 / 全局 `cellFont`、`horizontalPadding` 判定，
    * 仅截断时返回全文（数组按空格连接；未截断返回 `undefined`）
    */
   cellTitle: (text: ColumnCellText, column: TColumn) => string | undefined
@@ -173,6 +177,7 @@ export function useNativeTableColumnWidths<
 
   function cellTitle(text: ColumnCellText, column: TColumn): string | undefined {
     const truncated = columnTextTruncated(text, columnWidthOf(column), {
+      column,
       cellFont: options.cellFont,
       measureText: options.measureText,
       horizontalPadding: options.horizontalPadding,

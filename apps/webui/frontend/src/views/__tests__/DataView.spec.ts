@@ -1437,7 +1437,7 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     expect(resizer.classes()).toContain('ds-col-resizer')
     expect(resizer.attributes('role')).toBe('separator')
     expect(resizer.attributes('aria-orientation')).toBe('vertical')
-    expect(resizer.attributes('aria-label')).toBe('调整 instrument_id 列宽')
+    expect(resizer.attributes('aria-label')).toBe('调整 instrument_id 列宽，双击恢复自动列宽')
     expect(resizer.attributes('tabindex')).toBe('0')
     const headerWidth = Number.parseFloat(
       (wrapper.find('[data-test="data-columns"] .data-view__cell').element as HTMLElement).style.width,

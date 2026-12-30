@@ -690,7 +690,8 @@ describe('DashboardView', () => {
         expect(resizer.attributes('role')).toBe('separator')
         expect(resizer.attributes('aria-orientation')).toBe('vertical')
         expect(resizer.attributes('tabindex')).toBe('0')
-        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
+        expect(resizer.attributes('title')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
         expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_WIDTH_OVERRIDE_MIN))
         expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_WIDTH_OVERRIDE_MAX))
         // 表头宽度与 aria-valuenow 同源；数据行逐列同宽（DOM 顺序一致）
@@ -754,7 +755,8 @@ describe('DashboardView', () => {
         expect(resizer.attributes('role')).toBe('separator')
         expect(resizer.attributes('aria-orientation')).toBe('vertical')
         expect(resizer.attributes('tabindex')).toBe('0')
-        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽`)
+        expect(resizer.attributes('aria-label')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
+        expect(resizer.attributes('title')).toBe(`调整 ${label} 列宽，双击恢复自动列宽`)
         expect(resizer.attributes('aria-valuemin')).toBe(String(COLUMN_WIDTH_OVERRIDE_MIN))
         expect(resizer.attributes('aria-valuemax')).toBe(String(COLUMN_WIDTH_OVERRIDE_MAX))
         const thWidth = (th.element as HTMLElement).style.width
@@ -2428,6 +2430,71 @@ describe('DashboardView', () => {
         expect(fundRowEl.findAll('td')).toHaveLength(1)
         expect(cell(fundRowEl, 'funds', 'fundAccount').classes()).toContain('frozen')
         w2.unmount()
+      })
+    })
+
+    // ===== #1304：核心首列 500 字重测宽与截断同源（父 spec #1302）=====
+    describe('#1304 核心首列 500 字重测宽与截断同源', () => {
+      /**
+       * 与真实 canvas 同形的字重敏感测宽：仪表盘表头 11px / 500 每字符 10、
+       * 核心首列 500 15px 每字符 12、普通单元格 400 15px 每字符 8。
+       */
+      const perChar = (font: string): number => (
+        font.startsWith('500 15px') ? 12 : font.startsWith('400 15px') ? 8 : 10
+      )
+
+      it('长合约 / 长账户按实际 500 字重测宽（不再按 400 偏窄）+ 截断时 title 给全文；400 普通列仍按 400', async () => {
+        const longText = 'x'.repeat(52)
+        // 52 ASCII：400 测宽 = 416 + 24 = 440（恰好放下，旧行为）；500 = 624 + 24 = 648 → 封顶 640，
+        // 且 640 - 24 = 616 < 624 → 截断、title 必须给全文。
+        const originalCreateElement = document.createElement.bind(document)
+        const context = { font: '', measureText: (_text: string) => ({ width: 0 }) }
+        context.measureText = vi.fn((text: string) => ({ width: text.length * perChar(context.font) }))
+        const getContext = vi.fn(() => context)
+        const createElementSpy = vi.spyOn(document, 'createElement').mockImplementation(((
+          tag: string, options?: ElementCreationOptions,
+        ) => {
+          if (tag === 'canvas') return { getContext } as unknown as HTMLCanvasElement
+          return originalCreateElement(tag, options)
+        }) as typeof document.createElement)
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0' })
+        try {
+          vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+            position({ instrument_id: longText }),
+          ]))
+          vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+            order({ order_id: 51, instrument_id: longText, strategy_id: 's'.repeat(30), sort_key: '001' }),
+          ]))
+          vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+            [account({ account_id: 'acc_a' })], { online_accounts: ['acc_a'] }))
+          vi.mocked(tdApi.listAccounts).mockResolvedValue({
+            available: true,
+            accounts: [{ account_id: 'acc_a', account_name: longText, gateway: 'dztd_ctp', enabled: true }],
+          })
+          setAlertsPayload()
+          const w = await mountDashboard()
+
+          // 持仓合约代码（核心首列 500）：宽度按 500 测得 640，截断时 title 给全文
+          expect(headWidth(w, 'positions', 'instrument')).toBe(640)
+          const positionRow = w.get('[data-test="position-row"]')
+          // 持仓核心列的数据格钩子是 `position-row-<key>`（不是 dashboard-positions-cell-<key>）
+          expect(positionRow.get('[data-test="position-row-instrument"]').attributes('title')).toBe(longText)
+          // 委托合约（核心首列 500）：状态图标字形 + 两空格 + 合约文本同样按 500 测宽
+          expect(headWidth(w, 'orders', 'orderContract')).toBe(640)
+          const orderRow = w.get('[data-test="dashboard-order-row"]')
+          expect(cell(orderRow, 'orders', 'orderContract').attributes('title')).toBe(longText)
+          // 资金账户（核心首列 500）：长展示名按 500 测得 640（不再按 400 压到 440）；title 仍是 account_id（ADR 0056）
+          expect(headWidth(w, 'funds', 'fundAccount')).toBe(640)
+          const fundRowEl = fundRow(w, 'acc_a')
+          expect(cell(fundRowEl, 'funds', 'fundAccount').get('.ds-table__cell-text').text()).toBe(longText)
+          expect(cell(fundRowEl, 'funds', 'fundAccount').attributes('title')).toBe('acc_a')
+          // 400 普通列仍按 400 测宽：来源列 30 ASCII = 240 + 24 = 264（若误用 500 会变成 384）
+          expect(headWidth(w, 'orders', 'source')).toBe(264)
+          w.unmount()
+        } finally {
+          createElementSpy.mockRestore()
+          vi.unstubAllGlobals()
+        }
       })
     })
 

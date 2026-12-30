@@ -445,6 +445,7 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
   /**
    * 单元格字体（canvas 测宽用）；缺省 = 共享引擎 `DEFAULT_COLUMN_CELL_FONT`（15px / 400）。
    * 交易数据页五表传 `TRADING_COLUMN_CELL_FONT`（12px / 400，与 `.td-*` 行 `--body-sm-font-size` 一致）。
+   * 列元数据 `cellFont` 优先于此值（#1304：按列实际渲染字重测宽与截断判定同源）。
    */
   cellFont?: string
 }

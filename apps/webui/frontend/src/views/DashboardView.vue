@@ -62,6 +62,7 @@ import { statusIndicatorText } from '@/composables/statusIndicatorText'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
+  DASHBOARD_CORE_COLUMN_CELL_FONT,
   columnTextTruncated,
 } from '@/composables/columnWidthEngine'
 import type { ColumnCellText } from '@/composables/columnWidthEngine'
@@ -79,6 +80,11 @@ import type { StrategyItem, TdTradingAccountRow } from '@/types/api'
 interface DashboardColumn extends TdListColumn {
   /** 表头附加类（不把数据单元格的对齐类带进表头） */
   headerClassName?: string
+  /**
+   * 该列单元格的实际测量字体（#1304；缺省 = 共享引擎 15px/400）。核心首列实际渲染为 500
+   * 字重（`.dashboard-panel__cell-strong`），测宽与截断 `title` 判定必须按 500 字体同源。
+   */
+  cellFont?: string
 }
 
 const marketSourcesStore = useMarketSourcesStore()
@@ -229,6 +235,7 @@ const POSITION_INSTRUMENT_COLUMN: DashboardColumn = {
   label: '合约代码',
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
+  cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
 }
 const POSITION_DIFF_COLUMN: DashboardColumn = {
   key: 'diff',
@@ -347,17 +354,17 @@ function positionCoreColumnStyle(column: DashboardColumn): StyleValue[] {
  */
 function positionCoreCellTitle(row: DashboardPositionRow, column: DashboardColumn): string | undefined {
   if (column.key === 'instrument') {
-    return columnTextTruncated(row.instrument_id, positionColumnWidthOf(column))
+    return columnTextTruncated(row.instrument_id, positionColumnWidthOf(column), { column })
       ? cellTitleText(row.instrument_id)
       : undefined
   }
   if (column.key === 'accountNet') {
-    return columnTextTruncated(row.accountNetText, positionColumnWidthOf(column))
+    return columnTextTruncated(row.accountNetText, positionColumnWidthOf(column), { column })
       ? cellTitleText(row.accountNetText)
       : (row.accountNetTitle || undefined)
   }
   if (column.key === 'strategyNet') {
-    return columnTextTruncated(row.strategyNetText, positionColumnWidthOf(column))
+    return columnTextTruncated(row.strategyNetText, positionColumnWidthOf(column), { column })
       ? cellTitleText(row.strategyNetText)
       : (row.strategyNetTitle || undefined)
   }
@@ -371,7 +378,7 @@ function positionCoreCellTitle(row: DashboardPositionRow, column: DashboardColum
 function positionCellTitle(row: DashboardPositionRow, column: DashboardColumn): string | undefined {
   if (column.key === 'account') return row.account_id
   const text = positionCellText(row, column)
-  return columnTextTruncated(text, positionColumnWidthOf(column)) ? cellTitleText(text) : undefined
+  return columnTextTruncated(text, positionColumnWidthOf(column), { column }) ? cellTitleText(text) : undefined
 }
 
 /** 持仓数据单元格类：列声明类 + 合成行明细格弱化（账户格不 muted，保留旧行为） */
@@ -605,6 +612,7 @@ const FUND_CORE_COLUMN: DashboardColumn = {
   label: '账户',
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
+  cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
 }
 const FUND_CORE_COLUMNS: readonly DashboardColumn[] = [FUND_CORE_COLUMN]
 
@@ -659,7 +667,7 @@ const {
 function fundCellTitle(row: FundPanelRow, column: DashboardColumn): string | undefined {
   if (column.key === 'fundAccount') return row.account_id || undefined
   const text = fundCellText(row, column)
-  return columnTextTruncated(text, fundColumnWidthOf(column)) ? cellTitleText(text) : undefined
+  return columnTextTruncated(text, fundColumnWidthOf(column), { column }) ? cellTitleText(text) : undefined
 }
 
 const { columnSettingsOpen: fundColumnSettingsOpen, restoreColumnDefaults: restoreFundColumnDefaults } =
@@ -1009,6 +1017,7 @@ const ORDER_CORE_COLUMN: DashboardColumn = {
   label: '合约',
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
+  cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
 }
 const ORDER_CORE_COLUMNS: readonly DashboardColumn[] = [ORDER_CORE_COLUMN]
 
@@ -1084,7 +1093,7 @@ const { columnSettingsOpen: orderColumnSettingsOpen, restoreColumnDefaults: rest
 function orderCellTitle(ord: OrderPanelRow, column: DashboardColumn): string | undefined {
   if (column.key === 'action') return undefined
   if (column.key === 'account') return ord.accountId || undefined
-  if (!columnTextTruncated(orderCellMeasureText(ord, column), orderColumnWidthOf(column))) return undefined
+  if (!columnTextTruncated(orderCellMeasureText(ord, column), orderColumnWidthOf(column), { column })) return undefined
   return cellTitleText(orderCellText(ord, column))
 }
 

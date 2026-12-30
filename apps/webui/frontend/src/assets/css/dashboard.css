@@ -189,7 +189,12 @@
   font-weight: var(--body-xs-font-weight);
   line-height: var(--body-xs-line-height);
   letter-spacing: var(--body-xs-letter-spacing);
-  border-collapse: collapse;
+  /* #1304：仅仪表盘面板作用域切 separate；collapse 模型下边框归表格网格，sticky 表头 / 冻结列
+     滚动时单元格的 border-bottom 随网格线消失。separate 下每格自己持有 1px 底线，表头 / 冻结列
+     移动时仍可见；border-spacing: 0 保持表头高 / 行高 / 列宽 / 表宽不变。全局 `.ds-table` 仍为
+     collapse（components.css），不迁移全站表格。 */
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
 }
 

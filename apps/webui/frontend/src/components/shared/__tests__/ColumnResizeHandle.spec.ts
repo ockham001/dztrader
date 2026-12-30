@@ -8,6 +8,7 @@ import {
 
 // 共享列宽手柄（#1175）：单一根 `<span class="ds-col-resizer">`，承载拖拽 / 键盘微调 / 双击重置
 // 三个事件出口与 WAI-ARIA separator 语义；`min` / `max` 缺省取共享引擎的覆盖常量（64 / 1200）。
+// #1304：悬停 `title` 与可访问名都说明「双击恢复自动列宽」，双击本身仍是清覆盖回自适应 / 无覆盖 no-op。
 // 断言真实 DOM 属性与真实事件（defaultPrevented / 父节点是否收到冒泡 / emitted payload），
 // 不依赖内部实现。jsdom 的 `cancelBubble` 不反映 stopPropagation，因此用父节点监听器观察冒泡。
 // 模板首行是 eslint 豁免注释（注释节点与根 span 同为根节点 → 用 `wrapper.get('.ds-col-resizer')`
@@ -43,7 +44,8 @@ describe('ColumnResizeHandle 共享列宽手柄', () => {
     expect(root.attributes('role')).toBe('separator')
     expect(root.attributes('aria-orientation')).toBe('vertical')
     expect(root.attributes('tabindex')).toBe('0')
-    expect(root.attributes('aria-label')).toBe('调整 价格 列宽')
+    expect(root.attributes('aria-label')).toBe('调整 价格 列宽，双击恢复自动列宽')
+    expect(root.attributes('title')).toBe('调整 价格 列宽，双击恢复自动列宽')
     expect(root.attributes('aria-valuenow')).toBe('136')
     // min / max 缺省取引擎常量（64 / 1200）
     expect(root.attributes('aria-valuemin')).toBe(String(COLUMN_WIDTH_OVERRIDE_MIN))
@@ -58,7 +60,8 @@ describe('ColumnResizeHandle 共享列宽手柄', () => {
     const { wrapper, root } = mountHandle({
       label: '账户', width: 260, min: 100, max: 800, testId: 'x-resize-account',
     })
-    expect(root.attributes('aria-label')).toBe('调整 账户 列宽')
+    expect(root.attributes('aria-label')).toBe('调整 账户 列宽，双击恢复自动列宽')
+    expect(root.attributes('title')).toBe('调整 账户 列宽，双击恢复自动列宽')
     expect(root.attributes('aria-valuenow')).toBe('260')
     expect(root.attributes('aria-valuemin')).toBe('100')
     expect(root.attributes('aria-valuemax')).toBe('800')

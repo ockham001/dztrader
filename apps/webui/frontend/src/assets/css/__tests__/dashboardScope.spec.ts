@@ -728,6 +728,54 @@ describe('#1232 委托 / 资金表固定首列与显示统一（CSS 规则文本
   })
 })
 
+// #1304：仪表盘表格边框模型（父 spec #1302）。仅仪表盘面板作用域切 separate + border-spacing: 0，
+// 全局 `.ds-table` 保持 collapse；表头底线由单元格自身 border-bottom 承担，表头 / 行高 / 列宽 /
+// 表宽规则不新增改动。jsdom 无布局引擎，像素级验收按 AC 在真实浏览器进行（`⏳`）。
+describe('#1304 仪表盘表格边框模型（CSS 规则文本）', () => {
+  it('仪表盘面板作用域表格：border-collapse: separate + border-spacing: 0', () => {
+    const decls = declarationsBySelector('.dashboard-panel .ds-table')
+    expect(decls.get('border-collapse')).toBe('separate')
+    expect(decls.get('border-spacing')).toBe('0')
+  })
+
+  it('全局 .ds-table 保持 collapse（不迁移全站表格）；dashboard.css 内 border-collapse 只在面板作用域出现', () => {
+    const globalDecls = declarationsBySelector('.ds-table', COMPONENTS_SOURCE, COMPONENTS_CSS)
+    expect(globalDecls.get('border-collapse')).toBe('collapse')
+    expect(globalDecls.get('border-spacing')).toBeUndefined()
+
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const collapses: string[] = []
+    root.walkDecls('border-collapse', (decl) => {
+      const rule = decl.parent as Rule
+      for (const selector of rule.selectors) collapses.push(`${selector.trim()}: ${decl.value.trim()}`)
+    })
+    expect(collapses).toEqual(['.dashboard-panel .ds-table: separate'])
+    const spacings: string[] = []
+    root.walkDecls('border-spacing', (decl) => {
+      const rule = decl.parent as Rule
+      for (const selector of rule.selectors) spacings.push(`${selector.trim()}: ${decl.value.trim()}`)
+    })
+    expect(spacings).toEqual(['.dashboard-panel .ds-table: 0'])
+  })
+
+  it('表头 / 单元格 / 冻结列边框仍由自身 border-bottom 承担（separate 下随 sticky 表头与冻结列移动）', () => {
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('border-bottom'))
+      .toBe('1px solid var(--border-neutral-l1)')
+    expect(declarationsBySelector('.dashboard-panel .ds-table tbody td').get('border-bottom'))
+      .toBe('1px solid var(--border-neutral-l1)')
+    // 冻结列规则自带同一条 border-bottom（th / td 共用一条合并选择器）
+    expect(declarationsBySelector('.dashboard-panel .ds-table th.frozen').get('border-bottom'))
+      .toBe('1px solid var(--border-neutral-l1)')
+    // 几何不变量保持：表头高 28px、首列 / 三表 24px 内边距不改
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('height')).toBe('28px')
+    expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('padding'))
+      .toBe('0 var(--spacer-10)')
+    // 表头 sticky 仍在（底线可见依赖 separate 下 border 随表头单元格移动）
+    expect(declarationsBySelector('.dashboard-panel__thead').get('position')).toBe('sticky')
+    expect(declarationsBySelector('.dashboard-panel__thead').get('top')).toBe('0')
+  })
+})
+
 describe('作用域谓词的反向自证（防止恒绿）', () => {
   it('违规样例被判红', () => {
     const root = postcss.parse(`
