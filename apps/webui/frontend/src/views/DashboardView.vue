@@ -53,6 +53,9 @@ import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { notifyMetaText } from '@/composables/notifyMeta'
+import {
+  notifyCanExpand, notifyDisplayMessage, notifyRecentItems, notifyRecentSummary,
+} from '@/composables/notifyRecent'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { frozenColumnOffsetStyle, frozenColumnOffsets } from '@/composables/frozenColumns'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
@@ -1232,6 +1235,20 @@ function notifyMsgMeta(msg: NotifyItem): string {
 
 const notifyRows = computed(() => notifyStore.recent)
 
+/** 已展开明细的通知 id 集合（组件内内存，不持久化） */
+const expandedNotifyIds = ref(new Set<string>())
+
+function isNotifyExpanded(id: string): boolean {
+  return expandedNotifyIds.value.has(id)
+}
+
+function toggleNotifyExpand(id: string): void {
+  const next = new Set(expandedNotifyIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedNotifyIds.value = next
+}
+
 // === 面板聚合数：一律由行数据计算（issue #200）===
 // 历史版本硬编码 2/3、7/8、2/12、5/5 与展示行互相矛盾；此处改为派生，
 // 行数据变化时聚合数自动跟随，不可能再漂移。
@@ -2334,9 +2351,38 @@ onUnmounted(() => {
               <span class="msg-level-icon" :class="`msg-level-icon--${msg.level}`"></span>
               <div class="dashboard-panel__msg-body">
                 <div class="dashboard-panel__msg-text">
-                  {{ msg.message }}
+                  {{ notifyDisplayMessage(msg) }}
                   <span v-if="msg.count > 1" class="dashboard-panel__msg-count">×{{ msg.count }}</span>
                 </div>
+                <div v-if="notifyCanExpand(msg)" class="dashboard-panel__msg-expand-row">
+                  <button
+                    type="button"
+                    class="dashboard-panel__msg-expand-btn"
+                    :aria-expanded="isNotifyExpanded(msg.id)"
+                    data-test="dashboard-notify-expand"
+                    @click="toggleNotifyExpand(msg.id)"
+                  >{{ isNotifyExpanded(msg.id) ? '收起' : `展开最近 ${msg.recent?.length ?? 0} 条` }}</button>
+                  <span
+                    v-if="notifyRecentSummary(msg)"
+                    class="dashboard-panel__msg-recent-summary"
+                    data-test="dashboard-notify-recent-summary"
+                  >{{ notifyRecentSummary(msg) }}</span>
+                </div>
+                <ul
+                  v-if="isNotifyExpanded(msg.id)"
+                  class="dashboard-panel__msg-recent"
+                  data-test="dashboard-notify-recent"
+                >
+                  <li
+                    v-for="(entry, i) in notifyRecentItems(msg)"
+                    :key="`${msg.id}-${i}`"
+                    class="dashboard-panel__msg-recent-item"
+                    data-test="dashboard-notify-recent-item"
+                  >
+                    <span class="dashboard-panel__msg-recent-time">{{ relativeTime(entry.timestamp) }}</span>
+                    <span class="dashboard-panel__msg-recent-msg">{{ entry.message }}</span>
+                  </li>
+                </ul>
                 <!-- 元信息行单行不换行、超宽行末省略号（#845）：完整内容靠 title 悬停可读
                      （父 spec 用户故事 4「账户名很长时能通过悬停看到完整内容」） -->
                 <div class="dashboard-panel__msg-meta" :title="notifyMsgMeta(msg)">{{ notifyMsgMeta(msg) }}</div>
@@ -2360,5 +2406,60 @@ onUnmounted(() => {
   margin-top: var(--spacer-2);
   font-size: var(--body-xs-font-size);
   color: var(--status-warning-default);
+}
+
+/* 消息面板折叠近明细（#1312）：主展示为最新一条 + ×count，可展开查看最近 N 条 */
+.dashboard-panel__msg-expand-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  margin-top: var(--spacer-2);
+  flex-wrap: wrap;
+}
+
+.dashboard-panel__msg-expand-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--status-primary-default);
+  font-size: var(--font-size-10);
+  cursor: pointer;
+}
+
+.dashboard-panel__msg-expand-btn:hover {
+  text-decoration: underline;
+}
+
+.dashboard-panel__msg-recent-summary {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-10);
+}
+
+.dashboard-panel__msg-recent {
+  margin: var(--spacer-2) 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-2);
+}
+
+.dashboard-panel__msg-recent-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacer-8);
+  color: var(--text-secondary);
+  font-size: var(--font-size-10);
+  line-height: var(--body-sm-line-height);
+}
+
+.dashboard-panel__msg-recent-time {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.dashboard-panel__msg-recent-msg {
+  word-break: break-word;
 }
 </style>

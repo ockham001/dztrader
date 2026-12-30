@@ -130,6 +130,15 @@
         "schedules": { "type": "array", "items": { "$ref": "#/$defs/AutoLoginSchedule" }, "description": "排程整体覆盖（契约 auto-login）" }
       }
     },
+    "NotifyRecentEntry": {
+      "type": "object",
+      "required": ["timestamp", "message"],
+      "description": "折叠最近明细项（契约 notify-ui / ADR 0098 决策 6）：timestamp 为该次事件 Unix 秒级时间戳，message 为该次事件原始正文",
+      "properties": {
+        "timestamp": { "type": "integer", "description": "该次事件 Unix 秒级时间戳" },
+        "message": { "type": "string", "description": "该次事件原始正文" }
+      }
+    },
     "NotifyUiPayload": {
       "type": "object",
       "required": ["source", "level", "message", "timestamp", "popup"],
@@ -140,7 +149,8 @@
         "timestamp": { "type": "integer", "description": "Unix 秒级时间戳" },
         "popup": { "type": "boolean", "description": "是否出常驻 toast（呈现面唯一判据；false 只进消息中心，不弹 toast）" },
         "count": { "type": "integer", "description": "同一事件被去重折叠的次数；1 表示未折叠（dzweb 填，契约 notify-ui）" },
-        "account_id": { "type": "string", "description": "账户 ID（可选，仅账户相关通知携带；参与 dzweb 折叠指纹，缺省表示与账户无关）" }
+        "account_id": { "type": "string", "description": "账户 ID（可选，仅账户相关通知携带；参与 dzweb 折叠指纹，缺省表示与账户无关）" },
+        "recent": { "type": "array", "items": { "$ref": "#/$defs/NotifyRecentEntry" }, "description": "折叠明细（可选）：最多 20 项、按发生时间升序（最旧在前、最新在末）；count > 1 时必须存在；由 dzweb 折叠漏斗填写（契约 notify-ui / ADR 0098 决策 6；#1312）" }
       }
     },
     "BrokerFrontend": {

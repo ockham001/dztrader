@@ -7,6 +7,9 @@
 // - 冷却外作为新事件重现（重置计数）
 // - 不同 source / level / 文本 不合并
 // - max_size 环形淘汰、count 自动补 1
+// - 折叠明细 recent（ADR 0098 决策 6）：首次折叠首项为折叠前首条、追加原始 message、
+//   稳定升序、上限 20 丢最旧、顶层 message 保持首条、冷却后新 epoch 无 recent、
+//   未折叠条目无 recent（payload 自带 recent 被剥离）、跨 account 各自独立
 #include "notify_cache.h"
 
 #include <gtest/gtest.h>
@@ -269,6 +272,237 @@ TEST(NotifyCacheFoldTest, CooldownIsTheOnlyTimeCriterion) {
         << "age == cooldown must start a new entry (ADR 0061 boundary)";
     // 距最后发生 cooldown - 1s → 仍合并（沿用 1289 的时间戳，上面的未命中不更新它）
     EXPECT_TRUE(cache.try_fold(make_payload("s", "error", "故障 4", 1588), 1588).has_value());
+}
+
+// === 折叠明细 recent（ADR 0098 决策 6） ===
+
+TEST(NotifyCacheRecentTest, FirstFoldSeedsRecentWithFirstAndCurrentEvent) {
+    NotifyCache cache(100, 300);
+    cache.add(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 30", 1000));
+    const auto p2 = make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 31", 1030);
+    const auto folded = cache.try_fold(p2, 1030);
+    ASSERT_TRUE(folded.has_value());
+
+    // 首次折叠：首项 = 折叠前条目（首条事件），第二项 = 本次事件，升序。
+    ASSERT_TRUE(folded->contains("recent"));
+    ASSERT_TRUE(folded->at("recent").is_array());
+    ASSERT_EQ(folded->at("recent").size(), 2U);
+    const auto& recent = folded->at("recent");
+    EXPECT_EQ(recent.at(0).at("timestamp").get<int64_t>(), 1000);
+    EXPECT_EQ(recent.at(0).at("message").get<std::string>(), "下单被拒：cu2412 错误码 30");
+    EXPECT_EQ(recent.at(1).at("timestamp").get<int64_t>(), 1030);
+    EXPECT_EQ(recent.at(1).at("message").get<std::string>(), "下单被拒：cu2412 错误码 31");
+
+    // 顶层 message 保持首条正文；顶层 timestamp 更新为最近事件时间；count 累加。
+    EXPECT_EQ(folded->value("message", ""), "下单被拒：cu2412 错误码 30");
+    EXPECT_EQ(folded->value("timestamp", static_cast<int64_t>(0)), 1030);
+    EXPECT_EQ(folded->value("count", 0), 2);
+
+    // 缓存条目与折叠返回值同形（含 recent）。
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    EXPECT_EQ(cache.get_all()[0], *folded);
+}
+
+TEST(NotifyCacheRecentTest, RepeatedFoldsAppendOriginalMessagesInAscendingOrder) {
+    NotifyCache cache(100, 600);
+    cache.add(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 30", 1000));
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ts = 1000 + 60 * (i + 1);
+        const auto folded =
+            cache.try_fold(make_payload("dztd_ctp", "warning",
+                                        "下单被拒：cu2412 错误码 " + std::to_string(31 + i), ts),
+                           ts);
+        ASSERT_TRUE(folded.has_value()) << "i=" << i;
+    }
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    const auto entry = cache.get_all()[0];
+    ASSERT_TRUE(entry.contains("recent"));
+    const auto& recent = entry.at("recent");
+    ASSERT_EQ(recent.size(), 4U);
+    EXPECT_EQ(entry.value("count", 0), 4);
+    // 顶层 message 始终是首条正文（不被最近事件或归一化文本覆盖）。
+    EXPECT_EQ(entry.value("message", ""), "下单被拒：cu2412 错误码 30");
+    EXPECT_EQ(entry.value("timestamp", static_cast<int64_t>(0)), 1180);
+    // 每条明细保留该次原始 message（不归一化），时间严格升序。
+    for (size_t i = 0; i < recent.size(); ++i) {
+        EXPECT_EQ(recent.at(i).at("timestamp").get<int64_t>(), 1000 + 60 * static_cast<int64_t>(i));
+        EXPECT_EQ(recent.at(i).at("message").get<std::string>(),
+                  "下单被拒：cu2412 错误码 " + std::to_string(30 + static_cast<int>(i)));
+    }
+}
+
+TEST(NotifyCacheRecentTest, SameSecondEventsPreserveOccurrenceOrder) {
+    NotifyCache cache(100, 300);
+    cache.add(make_payload("dztd_ctp", "warning", "订单被拒 #1", 1000));
+    ASSERT_TRUE(
+        cache.try_fold(make_payload("dztd_ctp", "warning", "订单被拒 #2", 1000), 1000).has_value());
+    ASSERT_TRUE(
+        cache.try_fold(make_payload("dztd_ctp", "warning", "订单被拒 #3", 1000), 1000).has_value());
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    const auto entry = cache.get_all()[0];
+    ASSERT_TRUE(entry.contains("recent"));
+    const auto& recent = entry.at("recent");
+    ASSERT_EQ(recent.size(), 3U);
+    // 同秒事件保持发生先后：旧在前、新在末（稳定升序）。
+    EXPECT_EQ(recent.at(0).at("message").get<std::string>(), "订单被拒 #1");
+    EXPECT_EQ(recent.at(1).at("message").get<std::string>(), "订单被拒 #2");
+    EXPECT_EQ(recent.at(2).at("message").get<std::string>(), "订单被拒 #3");
+    for (const auto& item : recent) {
+        EXPECT_EQ(item.at("timestamp").get<int64_t>(), 1000);
+    }
+}
+
+TEST(NotifyCacheRecentTest, OutOfOrderEventInsertsByTimestampWithoutLossOrDuplicate) {
+    // 乱序到达（事件时间早于已折叠的最新事件）：按 timestamp 插入升序位置，
+    // 不丢当前事件、不重复追加；顶层 timestamp 仍为最近事件时间（不回退）。
+    NotifyCache cache(100, 300);
+    cache.add(make_payload("dztd_ctp", "warning", "事件 1", 1000));
+    ASSERT_TRUE(
+        cache.try_fold(make_payload("dztd_ctp", "warning", "事件 2", 1010), 1010).has_value());
+    const auto folded = cache.try_fold(make_payload("dztd_ctp", "warning", "事件 3", 1005), 1005);
+    ASSERT_TRUE(folded.has_value());
+    EXPECT_EQ(folded->value("count", 0), 3);
+    EXPECT_EQ(folded->value("message", ""), "事件 1");
+    EXPECT_EQ(folded->value("timestamp", static_cast<int64_t>(0)), 1010);
+    ASSERT_TRUE(folded->contains("recent"));
+    const auto& recent = folded->at("recent");
+    ASSERT_EQ(recent.size(), 3U);
+    EXPECT_EQ(recent.at(0).at("message").get<std::string>(), "事件 1");
+    EXPECT_EQ(recent.at(1).at("message").get<std::string>(), "事件 3");
+    EXPECT_EQ(recent.at(2).at("message").get<std::string>(), "事件 2");
+    EXPECT_EQ(recent.at(0).at("timestamp").get<int64_t>(), 1000);
+    EXPECT_EQ(recent.at(1).at("timestamp").get<int64_t>(), 1005);
+    EXPECT_EQ(recent.at(2).at("timestamp").get<int64_t>(), 1010);
+    EXPECT_EQ(cache.get_all()[0], *folded);
+}
+
+TEST(NotifyCacheRecentTest, RecentCapKeepsLatestTwentyAndDropsOldest) {
+    const auto payload_for = [](int k) {
+        return make_payload("dztd_ctp", "error", "交易库持久化失败 第 " + std::to_string(k) + " 次",
+                            1000 + 30 * static_cast<int64_t>(k - 1));
+    };
+    NotifyCache cache(100, 600);
+    cache.add(payload_for(1));
+    for (int k = 2; k <= 25; ++k) {
+        const int64_t ts = 1000 + 30 * static_cast<int64_t>(k - 1);
+        const auto folded = cache.try_fold(payload_for(k), ts);
+        ASSERT_TRUE(folded.has_value()) << "k=" << k;
+        EXPECT_EQ(folded->value("count", 0), k);
+    }
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    const auto entry = cache.get_all()[0];
+    EXPECT_EQ(entry.value("count", 0), 25);
+    EXPECT_EQ(entry.value("message", ""), "交易库持久化失败 第 1 次");
+    EXPECT_EQ(entry.value("timestamp", static_cast<int64_t>(0)), 1720);
+
+    ASSERT_TRUE(entry.contains("recent"));
+    const auto& recent = entry.at("recent");
+    ASSERT_EQ(recent.size(), NotifyCache::kRecentMax);
+    ASSERT_EQ(recent.size(), 20U);
+    // 25 次事件只保留最近 20 条：front = 第 6 次，back = 第 25 次（最新）。
+    EXPECT_EQ(recent.front().at("timestamp").get<int64_t>(), 1150);
+    EXPECT_EQ(recent.front().at("message").get<std::string>(), "交易库持久化失败 第 6 次");
+    EXPECT_EQ(recent.back().at("timestamp").get<int64_t>(), 1720);
+    EXPECT_EQ(recent.back().at("message").get<std::string>(), "交易库持久化失败 第 25 次");
+    // 合法状态：count > recent.length（更早事件已按上限丢弃）。
+    EXPECT_LT(static_cast<int>(recent.size()), entry.value("count", 0));
+    for (size_t i = 1; i < recent.size(); ++i) {
+        EXPECT_LE(recent.at(i - 1).at("timestamp").get<int64_t>(),
+                  recent.at(i).at("timestamp").get<int64_t>());
+    }
+}
+
+TEST(NotifyCacheRecentTest, UnfoldedAddNeverCarriesRecent) {
+    NotifyCache cache(100, 300);
+    // (a) 未折叠条目：add 返回与缓存条目都没有 recent，count 自动补 1。
+    const auto stored = cache.add(make_payload("dztd_ctp", "warning", "首次失败", 1000));
+    EXPECT_FALSE(stored.contains("recent"));
+    EXPECT_EQ(stored.value("count", 0), 1);
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    EXPECT_FALSE(cache.get_all()[0].contains("recent"));
+
+    // (b) payload 自带 recent（发送侧误填）：add 剥离，缓存与返回值都不得携带。
+    nlohmann::json forged = make_payload("dzmd_ctp", "warning", "行情连接失败", 1100);
+    forged["recent"] = nlohmann::json::array();
+    forged["recent"].push_back(nlohmann::json{{"timestamp", 900}, {"message", "伪造明细"}});
+    const auto stripped = cache.add(forged);
+    EXPECT_FALSE(stripped.contains("recent"));
+    ASSERT_EQ(cache.get_all().size(), 2U);
+    EXPECT_FALSE(cache.get_all()[1].contains("recent"));
+    EXPECT_EQ(cache.get_all()[1].value("message", ""), "行情连接失败");
+}
+
+TEST(NotifyCacheRecentTest, NewEpochAfterCooldownStartsWithoutRecentAndKeepsOldEntry) {
+    NotifyCache cache(100, 300);
+    cache.add(make_payload("dztd_ctp", "error", "持久化失败 1", 1000));
+    const auto folded =
+        cache.try_fold(make_payload("dztd_ctp", "error", "持久化失败 2", 1010), 1010);
+    ASSERT_TRUE(folded.has_value());
+    ASSERT_TRUE(folded->contains("recent"));
+
+    // 冷却已过（1010 + 300 <= 1400）：新 epoch，不折叠。
+    EXPECT_FALSE(
+        cache.try_fold(make_payload("dztd_ctp", "error", "持久化失败 3", 1400), 1400).has_value());
+    const auto fresh = cache.add(make_payload("dztd_ctp", "error", "持久化失败 3", 1400));
+    EXPECT_FALSE(fresh.contains("recent"));
+    EXPECT_EQ(fresh.value("count", 0), 1);
+
+    ASSERT_EQ(cache.get_all().size(), 2U);
+    // 旧条目保留原 count 与 recent。
+    const auto old = cache.get_all()[0];
+    EXPECT_EQ(old.value("count", 0), 2);
+    ASSERT_TRUE(old.contains("recent"));
+    ASSERT_EQ(old.at("recent").size(), 2U);
+    EXPECT_EQ(old.at("recent").at(0).at("message").get<std::string>(), "持久化失败 1");
+    EXPECT_EQ(old.at("recent").at(1).at("message").get<std::string>(), "持久化失败 2");
+    // 新 epoch 条目 count=1 且无 recent。
+    const auto new_entry = cache.get_all()[1];
+    EXPECT_EQ(new_entry.value("count", 0), 1);
+    EXPECT_FALSE(new_entry.contains("recent"));
+    EXPECT_EQ(new_entry.value("message", ""), "持久化失败 3");
+}
+
+TEST(NotifyCacheRecentTest, DifferentAccountsKeepIndependentRecent) {
+    NotifyCache cache(100, 600);
+    cache.add(
+        make_payload("dztd_ctp", "info", "账户 960390088 查询到 11 个合约", 1000, "960390088"));
+    cache.add(
+        make_payload("dztd_ctp", "info", "账户 960390116 查询到 21 个合约", 1000, "960390116"));
+    const auto folded_a = cache.try_fold(
+        make_payload("dztd_ctp", "info", "账户 960390088 查询到 12 个合约", 1010, "960390088"),
+        1010);
+    const auto folded_b = cache.try_fold(
+        make_payload("dztd_ctp", "info", "账户 960390116 查询到 22 个合约", 1020, "960390116"),
+        1020);
+    ASSERT_TRUE(folded_a.has_value());
+    ASSERT_TRUE(folded_b.has_value());
+    ASSERT_EQ(cache.get_all().size(), 2U);
+
+    const auto& entries = cache.get_all();
+    ASSERT_EQ(entries.size(), 2U);
+    for (const auto& entry : entries) {
+        const std::string account_id = entry.value("account_id", "");
+        ASSERT_FALSE(account_id.empty());
+        EXPECT_EQ(entry.value("count", 0), 2);
+        ASSERT_TRUE(entry.contains("recent"));
+        const auto& recent = entry.at("recent");
+        ASSERT_EQ(recent.size(), 2U);
+        // 各自 recent 只含本账户事件，不串入其它账户。
+        for (const auto& item : recent) {
+            const std::string message = item.at("message").get<std::string>();
+            EXPECT_NE(message.find(account_id), std::string::npos)
+                << "account=" << account_id << " message=" << message;
+        }
+    }
+    // 精确断言两条条目的 recent 归属与顺序。
+    EXPECT_EQ(entries[0].at("recent").at(0).at("message").get<std::string>(),
+              "账户 960390088 查询到 11 个合约");
+    EXPECT_EQ(entries[0].at("recent").at(1).at("message").get<std::string>(),
+              "账户 960390088 查询到 12 个合约");
+    EXPECT_EQ(entries[1].at("recent").at(0).at("message").get<std::string>(),
+              "账户 960390116 查询到 21 个合约");
+    EXPECT_EQ(entries[1].at("recent").at(1).at("message").get<std::string>(),
+              "账户 960390116 查询到 22 个合约");
 }
 
 }  // namespace

@@ -4,6 +4,8 @@
 // - 未命中折叠 → 写入缓存 + 广播**补齐 count** 后的条目（不是原 payload）
 // - 命中折叠 → 不新增缓存条目 + 广播**折叠后**的 payload（count 已累加）
 // - 转发日志降级为 DEBUG（ADR 0060 决策 5：转发不是独立事件，不得以 WARN 再报一次）
+// - 广播条目与缓存条目逐字段一致（含折叠明细 `recent`，ADR 0098 决策 6）：
+//   折叠广播带 `recent` 且 `count > 1` 必有；未折叠广播无 `recent`
 #include "notify_cache.h"
 #include "notify_domain_service.h"
 
@@ -174,6 +176,93 @@ TEST(NotifyDomainServiceTest, ForwardingLogIsNotWarnOrError) {
     }
 
     spdlog::set_default_logger(previous);
+}
+
+// 折叠广播必须与缓存条目逐字段一致（含 recent），否则 REST 基线与 WS 增量不同形。
+TEST(NotifyDomainServiceTest, FoldedBroadcastMatchesCacheEntryWithRecent) {
+    NotifyCache cache(100, 300);
+    FakeBroadcaster ws;
+    NotifyDomainService svc(cache, ws);
+
+    svc.on_notify_ui(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 30", 1000));
+    svc.on_notify_ui(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 31", 1010));
+    svc.on_notify_ui(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 32", 1020));
+
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    ASSERT_EQ(ws.messages.size(), 3U);
+    const auto cached = cache.get_all()[0];
+    // 最后一次折叠广播与缓存条目完全相同（含 recent / count / timestamp / 顶层 message）。
+    EXPECT_EQ(ws.messages[2].data, cached);
+    ASSERT_TRUE(ws.messages[2].data.contains("recent"));
+    const auto& broadcast_recent = ws.messages[2].data.at("recent");
+    ASSERT_TRUE(broadcast_recent.is_array());
+    ASSERT_EQ(broadcast_recent.size(), 3U);
+    EXPECT_EQ(ws.messages[2].data.value("count", 0), 3);
+    EXPECT_EQ(ws.messages[2].data.value("message", ""), "下单被拒：cu2412 错误码 30");
+    EXPECT_EQ(ws.messages[2].data.value("timestamp", static_cast<int64_t>(0)), 1020);
+    // recent 升序且每项为原始 message。
+    for (size_t i = 0; i < broadcast_recent.size(); ++i) {
+        EXPECT_EQ(broadcast_recent.at(i).at("timestamp").get<int64_t>(),
+                  1000 + 10 * static_cast<int64_t>(i));
+        EXPECT_EQ(broadcast_recent.at(i).at("message").get<std::string>(),
+                  "下单被拒：cu2412 错误码 " + std::to_string(30 + static_cast<int>(i)));
+    }
+    // 每条 count > 1 的折叠广播都必带 recent。
+    for (size_t i = 1; i < ws.messages.size(); ++i) {
+        const auto& data = ws.messages[i].data;
+        ASSERT_GT(data.value("count", 1), 1) << data.dump();
+        ASSERT_TRUE(data.contains("recent")) << data.dump();
+        ASSERT_TRUE(data.at("recent").is_array()) << data.dump();
+        EXPECT_EQ(data.at("recent").size(), i + 1);
+    }
+}
+
+// 未折叠条目广播与缓存一致：无 recent、count=1（发送侧不填，add 补齐）。
+TEST(NotifyDomainServiceTest, UnfoldedBroadcastMatchesCacheEntryWithoutRecent) {
+    NotifyCache cache(100, 300);
+    FakeBroadcaster ws;
+    NotifyDomainService svc(cache, ws);
+
+    svc.on_notify_ui(make_payload("dztd_ctp", "warning", "下单被拒：cu2412 错误码 30", 1000));
+
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    ASSERT_EQ(ws.messages.size(), 1U);
+    EXPECT_EQ(ws.messages[0].data, cache.get_all()[0]);
+    EXPECT_FALSE(ws.messages[0].data.contains("recent"));
+    EXPECT_EQ(ws.messages[0].data.value("count", 0), 1);
+    EXPECT_EQ(ws.messages[0].data.value("message", ""), "下单被拒：cu2412 错误码 30");
+}
+
+// 合法状态：count 可大于 recent.length；广播仍与缓存一致（上限 20 丢最旧）。
+TEST(NotifyDomainServiceTest, FoldedBroadcastWithCountExceedingRecentLengthMatchesCache) {
+    NotifyCache cache(100, 600);
+    FakeBroadcaster ws;
+    NotifyDomainService svc(cache, ws);
+
+    for (int k = 1; k <= 25; ++k) {
+        svc.on_notify_ui(make_payload("dztd_ctp", "error",
+                                      "交易库持久化失败 第 " + std::to_string(k) + " 次",
+                                      1000 + 30 * static_cast<int64_t>(k - 1)));
+    }
+
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    ASSERT_EQ(ws.messages.size(), 25U);
+    // 首次广播未折叠：无 recent、count=1。
+    EXPECT_EQ(ws.messages[0].data.value("count", 0), 1);
+    EXPECT_FALSE(ws.messages[0].data.contains("recent"));
+
+    const auto& last = ws.messages.back().data;
+    const auto cached = cache.get_all()[0];
+    ASSERT_TRUE(last.contains("recent")) << last.dump();
+    ASSERT_EQ(last.at("recent").size(), 20U);
+    EXPECT_EQ(last.value("count", 0), 25);
+    EXPECT_LT(static_cast<int>(last.at("recent").size()), last.value("count", 0));
+    EXPECT_EQ(last.value("message", ""), "交易库持久化失败 第 1 次");
+    EXPECT_EQ(last.at("recent").front().at("message").get<std::string>(),
+              "交易库持久化失败 第 6 次");
+    EXPECT_EQ(last.at("recent").back().at("message").get<std::string>(),
+              "交易库持久化失败 第 25 次");
+    EXPECT_EQ(last, cached);
 }
 
 }  // namespace

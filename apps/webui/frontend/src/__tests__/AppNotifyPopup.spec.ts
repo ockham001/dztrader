@@ -119,6 +119,30 @@ describe('App 通知呈现（ADR 0060）', () => {
     // 互斥的另一半：只产出一条通知，不因「写 store」再触发第二条 toast
     expect(useNotifyStore().items).toHaveLength(1)
   })
+
+  // #1312：折叠广播（count>1、带 recent）就地更新已有行，不新增第二条常驻 toast
+  it('popup=true 的折叠广播（count>1、带 recent）不新增第二条常驻 toast', async () => {
+    const notify = useNotifyStore()
+    const toast = useToastStore()
+    wrapper = mount(App, { global: { stubs }, attachTo: document.body })
+    notify.push('交易登录失败', 'dztd_ctp', 'error', true, 100, 1)
+    await flushPromises()
+    expect(toast.items).toHaveLength(1)
+
+    notify.push('交易登录失败', 'dztd_ctp', 'error', true, 130, 2, undefined, [
+      { timestamp: 100, message: '交易登录失败' },
+      { timestamp: 130, message: '交易登录失败（再次）' },
+    ])
+    await flushPromises()
+
+    expect(notify.items).toHaveLength(1)
+    expect(notify.items[0].count).toBe(2)
+    expect(notify.items[0].recent).toEqual([
+      { timestamp: 100 * 1000, message: '交易登录失败' },
+      { timestamp: 130 * 1000, message: '交易登录失败（再次）' },
+    ])
+    expect(toast.items).toHaveLength(1)
+  })
 })
 
 // #552：浮窗宿主必须挂在**壳层之外**，否则路由切换（AppShell 内的 router-view 换页）

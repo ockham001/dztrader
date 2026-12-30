@@ -701,3 +701,227 @@ describe('重连通知基线补拉（#1236）', () => {
     expect(store.unreadCount).toBe(2)
   })
 })
+
+// ===== #1312：折叠最近明细 recent（契约 notify-ui / ADR 0098 决策 6–7）=====
+describe('折叠最近明细 recent（#1312）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    toastMocks.error.mockClear()
+    toastMocks.warning.mockClear()
+    toastMocks.info.mockClear()
+    toastMocks.persistent.mockClear()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('push 折叠广播带 recent：就地更新 count/timestamp/recent（秒→毫秒），不新增不重弹 toast', () => {
+    const store = useNotifyStore()
+    store.push('平今仓位不足', 'dztd_ctp', 'warning', true, 100, 1, '00001')
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].recent).toBeUndefined() // 未折叠/旧 payload 不写 recent
+    toastMocks.persistent.mockClear()
+
+    store.push('平今仓位不足', 'dztd_ctp', 'warning', true, 130, 2, '00001', [
+      { timestamp: 100, message: '平今仓位不足' },
+      { timestamp: 130, message: '平今仓位不足（第 2 次）' },
+    ])
+
+    expect(store.items).toHaveLength(1) // 不新增行
+    expect(store.items[0].count).toBe(2)
+    expect(store.items[0].timestamp).toBe(130 * 1000)
+    expect(store.items[0].message).toBe('平今仓位不足') // 顶层仍是首条正文
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 100 * 1000, message: '平今仓位不足' },
+      { timestamp: 130 * 1000, message: '平今仓位不足（第 2 次）' },
+    ])
+    expect(toastMocks.persistent).not.toHaveBeenCalled() // 折叠命中不重复弹 toast
+  })
+
+  it('折叠广播未提供 recent → 保留本地已有 recent；新增行带 recent 一并写入', () => {
+    const store = useNotifyStore()
+    store.push('连接异常', 'dzmd_ctp', 'error', false, 100, 1)
+    store.push('连接异常', 'dzmd_ctp', 'error', false, 130, 2, undefined, [
+      { timestamp: 100, message: '首次正文' },
+      { timestamp: 130, message: '最新正文' },
+    ])
+    expect(store.items[0].recent).toHaveLength(2)
+
+    // 旧形态折叠广播（无 recent）：只更新 count/timestamp，不清掉本地已有明细
+    store.push('连接异常', 'dzmd_ctp', 'error', false, 160, 3)
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].count).toBe(3)
+    expect(store.items[0].timestamp).toBe(160 * 1000)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 100 * 1000, message: '首次正文' },
+      { timestamp: 130 * 1000, message: '最新正文' },
+    ])
+
+    // 新条目（count=1）带 recent 也写入（转换后）
+    store.push('新通知', 'dzmd_ctp', 'info', false, 200, 1, undefined, [
+      { timestamp: 200, message: '新通知明细' },
+    ])
+    expect(store.items).toHaveLength(2)
+    expect(store.items[1].recent).toEqual([{ timestamp: 200 * 1000, message: '新通知明细' }])
+  })
+
+  it('foldKey 仍按顶层首条 message 对齐（recent 最新文案不同也能折叠到同一行）', () => {
+    const store = useNotifyStore()
+    store.push('同指纹首条正文', 'dztd_ctp', 'error', false, 100, 1)
+
+    store.push('同指纹首条正文', 'dztd_ctp', 'error', false, 140, 2, undefined, [
+      { timestamp: 100, message: '同指纹首条正文' },
+      { timestamp: 140, message: '完全不同的最新正文' },
+    ])
+
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].count).toBe(2)
+    expect(store.items[0].recent?.[1].message).toBe('完全不同的最新正文')
+
+    // 顶层 message 不同（即使 recent 最新文案一致）也不折叠：仍按首条对齐
+    store.push('另一个首条正文', 'dztd_ctp', 'error', false, 180, 2, undefined, [
+      { timestamp: 180, message: '完全不同的最新正文' },
+    ])
+    expect(store.items).toHaveLength(2)
+  })
+
+  it('applyBaseline 带入 recent（秒→毫秒）；旧条目无 recent 保持缺省；非法项过滤', () => {
+    const store = useNotifyStore()
+    store.applyBaseline([
+      {
+        source: 'dztd_ctp', level: 'error', message: '历史错误', timestamp: 1700000200,
+        popup: false, count: 3, account_id: '00001',
+        recent: [
+          { timestamp: 1700000000, message: '第一次错误' },
+          { timestamp: 1700000100, message: '第二次错误' },
+          { timestamp: 1700000200, message: '第三次错误' },
+        ],
+      },
+      {
+        source: 'dzmd_ctp', level: 'info', message: '旧条目', timestamp: 1700000300,
+        popup: false, count: 1,
+      },
+    ])
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 1700000000 * 1000, message: '第一次错误' },
+      { timestamp: 1700000100 * 1000, message: '第二次错误' },
+      { timestamp: 1700000200 * 1000, message: '第三次错误' },
+    ])
+    expect(store.items[1].recent).toBeUndefined()
+
+    // 防御解析：非对象 / 缺字段 / 类型非法项过滤；空 recent 按缺省处理
+    store.applyBaseline([
+      {
+        source: 'dztd_ctp', level: 'error', message: '畸形明细', timestamp: 100,
+        popup: false, count: 2,
+        recent: [
+          { timestamp: 90, message: '合法项' },
+          { timestamp: 'bad', message: '时间非法' },
+          { timestamp: 95, message: 123 },
+          null,
+        ] as unknown as NotifyUiPayload['recent'],
+      },
+      {
+        source: 'dztd_ctp', level: 'error', message: '空明细', timestamp: 110,
+        popup: false, count: 2, recent: [],
+      },
+    ])
+    expect(store.items[0].recent).toEqual([{ timestamp: 90 * 1000, message: '合法项' }])
+    expect(store.items[1].recent).toBeUndefined()
+  })
+
+  it('mergeBaseline 精确 epoch 匹配同步 recent；旧基线无 recent 保留本地', () => {
+    const store = useNotifyStore()
+    store.push('折叠消息', 'dztd_ctp', 'warning', false, 130, 2, undefined, [
+      { timestamp: 100, message: '旧正文' },
+      { timestamp: 130, message: '第 2 次正文' },
+    ])
+    const id = store.items[0].id
+
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'warning', message: '折叠消息', timestamp: 130,
+        popup: false, count: 3,
+        recent: [
+          { timestamp: 100, message: '旧正文' },
+          { timestamp: 130, message: '第 2 次正文' },
+          { timestamp: 130, message: '第 3 次正文' },
+        ],
+      },
+    ])
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].id).toBe(id)
+    expect(store.items[0].count).toBe(3)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 100 * 1000, message: '旧正文' },
+      { timestamp: 130 * 1000, message: '第 2 次正文' },
+      { timestamp: 130 * 1000, message: '第 3 次正文' },
+    ])
+
+    // 旧基线（无 recent）命中精确 epoch：不覆盖本地已有 recent
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'warning', message: '折叠消息', timestamp: 130,
+        popup: false, count: 3,
+      },
+    ])
+    expect(store.items[0].recent).toHaveLength(3)
+  })
+
+  it('mergeBaseline 折叠候选匹配同步 recent；旧基线无 recent 保留本地；追加条目带 recent', () => {
+    const store = useNotifyStore()
+    store.push('断线折叠', 'dztd_ctp', 'error', false, 100, 1, undefined, [
+      { timestamp: 100, message: '首次正文' },
+    ])
+    const id = store.items[0].id
+
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'error', message: '断线折叠', timestamp: 250,
+        popup: false, count: 4,
+        recent: [
+          { timestamp: 100, message: '第一次正文' },
+          { timestamp: 250, message: '最新正文' },
+        ],
+      },
+      {
+        source: 'dzmd_ctp', level: 'warning', message: '断线新条目', timestamp: 300,
+        popup: false, count: 2,
+        recent: [
+          { timestamp: 280, message: '新条目首次' },
+          { timestamp: 300, message: '新条目最新' },
+        ],
+      },
+    ])
+
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].id).toBe(id)
+    expect(store.items[0].count).toBe(4)
+    expect(store.items[0].timestamp).toBe(250 * 1000)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 100 * 1000, message: '第一次正文' },
+      { timestamp: 250 * 1000, message: '最新正文' },
+    ])
+    // 追加新条目：spread base 自然带上 recent（毫秒）
+    expect(store.items[1].recent).toEqual([
+      { timestamp: 280 * 1000, message: '新条目首次' },
+      { timestamp: 300 * 1000, message: '新条目最新' },
+    ])
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+
+    // 旧基线（无 recent）命中折叠候选：不覆盖本地已有 recent
+    store.push('断线折叠 2', 'dztd_ctp', 'error', false, 100, 1, undefined, [
+      { timestamp: 100, message: '本地已有明细' },
+    ])
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'error', message: '断线折叠 2', timestamp: 260,
+        popup: false, count: 3,
+      },
+    ])
+    expect(store.items.find(i => i.message === '断线折叠 2')?.recent)
+      .toEqual([{ timestamp: 100 * 1000, message: '本地已有明细' }])
+  })
+})

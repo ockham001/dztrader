@@ -129,4 +129,70 @@ describe('notify_ui → 消息中心（#823 导入完成汇总通知）', () => 
     expect(store.items).toHaveLength(1)
     expect(store.items[0].count).toBe(2)
   })
+
+  // ---- #1312：折叠最近明细 recent 透传（契约 notify-ui / ADR 0098 决策 6–7）----
+
+  it('notify_ui 带 recent：store 条目 recent 就绪（秒→毫秒换算）', () => {
+    dispatch('notify_ui', {
+      source: 'dzweb',
+      level: 'info',
+      message: '导入通知首条',
+      timestamp: 1_765_500_000,
+      popup: false,
+      count: 1,
+      recent: [{ timestamp: 1_765_500_000, message: '导入通知明细首条' }],
+    })
+
+    const store = useNotifyStore()
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 1_765_500_000 * 1000, message: '导入通知明细首条' },
+    ])
+  })
+
+  it('count=2 且带 recent 的折叠广播：就地更新、抽屉显示最新文案、不再次弹 toast', () => {
+    dispatch('notify_ui', {
+      source: 'dzweb',
+      level: 'error',
+      message: '第三方导入失败',
+      timestamp: 1_765_500_000,
+      popup: true,
+      count: 1,
+    })
+    expect(toastMocks.persistent).toHaveBeenCalledTimes(1)
+    toastMocks.persistent.mockClear()
+
+    dispatch('notify_ui', {
+      source: 'dzweb',
+      level: 'error',
+      message: '第三方导入失败',
+      timestamp: 1_765_500_100,
+      popup: true,
+      count: 2,
+      recent: [
+        { timestamp: 1_765_500_000, message: '首次导入失败' },
+        { timestamp: 1_765_500_100, message: '再次导入失败' },
+      ],
+    })
+
+    const store = useNotifyStore()
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].count).toBe(2)
+    expect(store.items[0].timestamp).toBe(1_765_500_100 * 1000)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 1_765_500_000 * 1000, message: '首次导入失败' },
+      { timestamp: 1_765_500_100 * 1000, message: '再次导入失败' },
+    ])
+    expect(toastMocks.persistent).not.toHaveBeenCalled()
+
+    const wrapper = mount(NotifyDrawer, {
+      props: { open: true },
+      global: { stubs },
+    })
+    const row = wrapper.find('.notify-drawer__row')
+    expect(row.text()).toContain('再次导入失败')
+    expect(row.text()).toContain('×2')
+    expect(row.text()).not.toContain('首次导入失败')
+    wrapper.unmount()
+  })
 })

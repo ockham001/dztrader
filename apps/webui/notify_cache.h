@@ -21,7 +21,10 @@ namespace dztrader::webui {
 /// - 归一化文本 = 把连续数字、`HH:MM:SS` 类时间串、价格类小数替换为占位符，
 ///   使「同一事件、不同订单号/时间戳」落成同一指纹；
 /// - 同指纹在该指纹**最后一次出现**之后 `cooldown` 秒内**合并为一条**：`count++`、
-///   就地更新 `timestamp`（最后发生时间），返回该条目供调用方广播；**不新增条目**；
+///   就地更新 `timestamp`（最后发生时间）、把本次 `{timestamp, message}` 追加进 `recent`
+///   （首次折叠以折叠前条目作为首项；按发生时间稳定升序、只保留最近 `kRecentMax` 条，
+///   丢弃最旧；顶层 `message` 始终保持首条事件正文），返回该条目供调用方广播；
+///   **不新增条目**；`count > 1` 时必有 `recent`（ADR 0098 决策 6）；
 /// - 超过 `cooldown`：视为新事件，新增条目并重置计数。冷却判定依据是**该指纹最后一次
 ///   出现的时间**（不是条目的创建时间），符合「持续故障」与「已恢复后再次发生」两种情况。
 ///
@@ -33,6 +36,9 @@ namespace dztrader::webui {
 /// 故不加锁。若未来引入多线程必须重新评估加锁。
 class NotifyCache {
 public:
+    /// 折叠明细 `recent` 的上限（契约 notify-ui / ADR 0098 决策 6）。
+    static constexpr size_t kRecentMax = 20;
+
     /// @param max_size 环形缓存上限，0 = 禁用写入
     /// @param dedup_cooldown_sec 去重冷却（秒），<=0 表示**关闭去重**（不折叠，每条都作为新条目）。
     ///        默认 600（ADR 0061）：必须大于产生侧持续故障通知间隔（td 持久化 5 分钟），
@@ -50,8 +56,8 @@ public:
     ///
     /// @param payload 待处理的 NOTIFY_UI payload
     /// @param now_sec 当前 Unix 秒（调用方注入，便于测试）
-    /// @return 命中已有条目时返回其**折叠后的 payload**（已更新 `count` 与 `timestamp`）；
-    ///         未命中返回 nullopt 表示这应作为新条目。
+    /// @return 命中已有条目时返回其**折叠后的 payload**（已更新 `count`、`timestamp` 与
+    ///         `recent` 折叠明细）；未命中返回 nullopt 表示这应作为新条目。
     ///
     /// 命中时调用方**不得**再调 add()：缓存条目已就地更新，只需广播返回值即可。
     /// 未命中时调用方应调 add()（它会补 `count=1` 并遵守 max_size）。
@@ -78,19 +84,67 @@ public:
             }
             // 冷却内一律合并计数：是同一事件，或同一故障的延续。
             const int prev_count = entry.value("count", 1);
+            // 折叠前时间戳（首条事件时间）：缺失时回退 now_sec。
+            const int64_t prev_ts =
+                entry.contains("timestamp") && entry["timestamp"].is_number_integer()
+                    ? entry["timestamp"].get<int64_t>()
+                    : now_sec;
+            // 折叠明细：已有则沿用（防御损坏值按首次折叠重建），首次折叠以折叠前条目
+            // 作为首项；随后把本次事件插入到稳定升序位置（同秒旧在前、新在末）。
+            nlohmann::json existing = nlohmann::json::array();
+            if (entry.contains("recent") && entry["recent"].is_array()) {
+                existing = entry["recent"];
+            } else {
+                existing.push_back(nlohmann::json{{"timestamp", prev_ts},
+                                                  {"message", entry.value("message", "")}});
+            }
+            const nlohmann::json current =
+                nlohmann::json{{"timestamp", now_sec}, {"message", payload.value("message", "")}};
+            nlohmann::json recent = nlohmann::json::array();
+            bool placed = false;
+            for (const auto& item : existing) {
+                const int64_t item_ts =
+                    item.contains("timestamp") && item["timestamp"].is_number_integer()
+                        ? item["timestamp"].get<int64_t>()
+                        : int64_t{0};
+                if (!placed && now_sec < item_ts) {
+                    recent.push_back(current);
+                    placed = true;
+                }
+                recent.push_back(item);
+            }
+            if (!placed) {
+                recent.push_back(current);
+            }
+            // 只保留最近 kRecentMax 条，从最旧端丢弃。
+            if (recent.size() > kRecentMax) {
+                nlohmann::json trimmed = nlohmann::json::array();
+                const size_t drop = recent.size() - kRecentMax;
+                for (size_t i = drop; i < recent.size(); ++i) {
+                    trimmed.push_back(recent.at(i));
+                }
+                recent = std::move(trimmed);
+            }
+            entry["recent"] = std::move(recent);
             entry["count"] = prev_count + 1;
-            entry["timestamp"] = now_sec;
+            // 顶层 timestamp = 最近一次事件时间（乱序到达时取两者较新值，回退不倒退）。
+            entry["timestamp"] = now_sec > prev_ts ? now_sec : prev_ts;
             return entry;
         }
         return std::nullopt;
     }
 
     /// 新增一条通知。调用方已通过 try_fold 确认未命中。
-    /// 自动补 `count=1`（若 payload 未带）；超上限时 pop_front。
-    /// @return 实际写入缓存的条目（含补齐的 `count`）——调用方应广播**这个**值，
+    /// 自动补 `count=1`（若 payload 未带）、剥掉 `recent`（折叠明细只由折叠漏斗写入）；
+    /// 超上限时 pop_front。
+    /// @return 实际写入缓存的条目（含补齐的 `count`，不含 `recent`）——调用方应广播**这个**值，
     ///         而不是原始 payload，否则 WS 增量缺 `count` 字段（与 REST 基线不同形）。
     nlohmann::json add(const nlohmann::json& payload) {
         nlohmann::json entry = payload;
+        // 未折叠条目不带折叠明细：发送侧不填，payload 自带的一律剥掉（ADR 0098 决策 6）。
+        if (entry.contains("recent")) {
+            entry.erase("recent");
+        }
         if (!entry.contains("count")) {
             entry["count"] = 1;
         }

@@ -83,7 +83,7 @@ domain 清单与挂载实例：
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
-| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count, recent? }`（`count` 与折叠时的 `recent` 由 dzweb 折叠漏斗填；`account_id` 可选；`recent` 为可选有界数组（最多 20 项、按发生时间升序的 `{ timestamp, message }`），未折叠条目可缺省、`count > 1` 时必须存在，`recent` 由 #1312 落地；`count` 可大于 `recent.length`；顶层 `message` 保持首条事件正文、顶层 `timestamp` 为最近事件时间；REST 同形见契约 rest §2.6） | 空 | notify-ui |
+| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count, recent? }`（`count` 与折叠时的 `recent` 由 dzweb 折叠漏斗填；`account_id` 可选；`recent` 为可选有界数组（最多 20 项、按发生时间升序的 `{ timestamp, message }`），未折叠条目可缺省、`count > 1` 时必须存在，`recent` 已随 #1312 落地；`count` 可大于 `recent.length`；顶层 `message` 保持首条事件正文、顶层 `timestamp` 为最近事件时间；REST 同形见契约 rest §2.6） | 空 | notify-ui |
 | `log_config` | `RTN_LOG_CONFIG` | `{ level, flush_on }`，始终全量 | 目标/来源进程名 | log |
 | `event_shm_config` | `RTN_EVENT_SHM_CONFIG` | SHM 事件通道配置 | 空（镜像挂 `dztraderd`） | shm |
 | `md_shm_config` | `RTN_MD_SHM_CONFIG` | SHM 行情通道配置 | 行情进程名 | shm |
