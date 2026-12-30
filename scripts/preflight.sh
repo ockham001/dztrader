@@ -27,7 +27,10 @@
 #       「## 拍板记录」+ AC）/ ADR 不可变性（#687 起，判据于 #951 收紧，check_adr_immutable.py：
 #       ADR 只许在文末新增段，正文段不可增删改，仅 Status 段豁免）/ GLOSSARY 避免词显式词表机械
 #       检查（#915，scripts/check_glossary_avoid_terms.py）/ 交易库 schema 版本/表数文档
-#       漂移检查（#952，scripts/check_td_schema_docs.py：真相源 libs/tdstore）/ 前端五件套。
+#       漂移检查（#952，scripts/check_td_schema_docs.py：真相源 libs/tdstore）/
+#       toast 白名单字面站点计数（#1329，scripts/check_toast_whitelist.py：复用契约
+#       `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 口径 + 契约
+#       计数锚点）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
 #       conanfile.py 与内置 JSON 单头的版本漂移由 scripts/check_json_vendor_version.py 拦住。
@@ -356,6 +359,21 @@ check_td_schema_docs() {
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
     "$PYTHON" scripts/check_td_schema_docs.py --selftest || return $?
     "$PYTHON" scripts/check_td_schema_docs.py
+}
+
+check_toast_whitelist() {
+    # toast 白名单字面站点计数（#1329）：契约 `docs/frame_contracts/notify-ui.md`
+    # 「toast 白名单 / 可审查的写法 / 计数口径」把白名单定义成单条 grep 不变量——
+    # `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 命中数恰好等于
+    # 契约声明的当前树计数（表 A + 表 B + 表 C）。#1310 文档 L2 实测注释里写出整串
+    # 字面 `/*popup=*/true` 会让计数 25→26，当时只靠人工预警拦下；本步把它机械化。
+    # 契约锚点（`当前树 N 处字面站点` + `计数口径` 行 `命中 **N**`）、命中行输出格式与
+    # 退出码只在脚本头 docstring 维护，这里不重抄。
+    # 先跑自测（一致 / 注释多一处 26≠25 / 少一处 / 文档计数不符 / 锚点缺失 / 锚点冲突 /
+    # test+spec 排除 / 契约缺失 / root 无效），再扫真实树。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
+    "$PYTHON" "$ROOT/scripts/check_toast_whitelist.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_toast_whitelist.py"
 }
 
 check_test_portability() {
@@ -780,6 +798,7 @@ run_step "clang-format 21.x dry-run (libs apps)" check_clang_format
 run_step "docs links" check_docs_links
 run_step "GLOSSARY avoided terms" check_glossary_avoid_terms
 run_step "td schema docs drift (#952)" check_td_schema_docs
+run_step "toast whitelist literal sites (#1329)" check_toast_whitelist
 run_step "test portability + temp-dir isolation" check_test_portability
 run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
