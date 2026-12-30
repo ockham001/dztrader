@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。补充 [ADR 0066](0066-webui-product-boundary-ops-manual-orders.md) 与 [ADR 0090](0090-strategy-management-and-strategy-library.md) 的策略 ID 规则；不改变 ADR 0090 的派生/唯一性/运行态精确身份决策。
+Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。部分取代 [ADR 0066](0066-webui-product-boundary-ops-manual-orders.md) 决策 2 中「策略标识可改写为任意文本」一句（见 ADR 0066 的 `## Amend (#1303)`）；补充 [ADR 0090](0090-strategy-management-and-strategy-library.md) 的策略 ID 规则；不改变 ADR 0090 的派生/唯一性/运行态精确身份决策。
 
 ## Context
 
