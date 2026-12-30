@@ -73,7 +73,7 @@ describe('路由 navItems 的 wip 标记（#207 C4）', () => {
     expect(String(route!.component)).toContain('StrategyView')
     expect(String(route!.component)).not.toContain('PlaceholderView')
     expect(route!.meta?.title).toBe('策略管理')
-    expect(route!.meta?.icon).toBe('automation')
+    expect(route!.meta?.icon).toBe('workflow')
     expect(route!.meta?.wip).toBeUndefined()
   })
 
@@ -178,5 +178,34 @@ describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
       unregisteredSubRoutes,
       `这些路由不在一级导航清单里却没标 hideInNav（会被自动塞进侧边栏）：${unregisteredSubRoutes.join(', ')}`,
     ).toEqual([])
+  })
+})
+
+// #1305：导航图标语义统一（父 spec #1302 的 A 版映射）。
+// 全表锁定一级导航的图标名（含保留项），改任何一项都必须显式改这份期望；
+// 图标文件存在性由 iconNames.spec.ts 校验（navItems → public/icons/builtin）。
+describe('一级导航图标语义（#1305 A 版）', () => {
+  const EXPECTED_NAV_ICONS: Record<string, string> = {
+    '/': 'dashboard',
+    '/market-sources': 'connector_added',
+    '/trading': 'profile',
+    '/trading-data': 'Bar-list',
+    '/strategy': 'workflow',
+    '/data': 'storage',
+    '/monitor': 'monitor-filled',
+    '/risk': 'warning_line',
+    '/user-management': 'shield',
+    '/logs': 'document',
+    '/settings': 'settings',
+  }
+
+  it('仪表盘/交易账户/交易数据/数据管理/资源监控/访问控制/系统设置 保留；行情源/策略管理/风控/日志 替换为 A 版', () => {
+    const actual = Object.fromEntries(navItems.map(item => [item.route, item.icon]))
+    expect(actual).toEqual(EXPECTED_NAV_ICONS)
+    // 旧图标名不得再残留（尤其 figma / automation / context / ArrowWallRight）
+    const icons = navItems.map(item => item.icon)
+    for (const old of ['ArrowWallRight', 'automation', 'context', 'figma']) {
+      expect(icons, `导航仍引用旧图标 ${old}`).not.toContain(old)
+    }
   })
 })

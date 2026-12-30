@@ -1659,7 +1659,8 @@ onUnmounted(() => {
                   </td>
                   <!-- #1128：策略净仓 / 持仓差值来自 system_alerts.positions（契约 webui-ws §2.6 /
                        §5 第 25 条）；不可判定显示 —（不拿 0 冒充），非 0 差值带涨跌色与预警图标。
-                       #1231：预警图标改用内置纯叉号 Close（不用文本 ×）；差值列 title 保持
+                       #1231 曾把预警图标改为内置纯叉号 Close（不用文本 ×）；#1305 改为内置
+                       warning-fill 实心警示三角（12px、位于差值左侧）；差值列 title 保持
                        `row.diffTitle` 一字不变。 -->
                   <td
                     class="frozen frozen-last cell-num"
@@ -1672,7 +1673,7 @@ onUnmounted(() => {
                       v-if="row.diffWarning"
                       class="position-diff-warning-icon"
                       data-test="position-row-diff-warning"
-                    ><Icon name="Close" :size="12" /></span>{{ row.diffText }}</TableTextCell>
+                    ><Icon name="warning-fill" :size="12" /></span>{{ row.diffText }}</TableTextCell>
                   </td>
                   <td
                     class="cell-num"

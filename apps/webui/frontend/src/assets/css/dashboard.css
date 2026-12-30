@@ -580,8 +580,8 @@
 
 /* 多空持仓列（#1177：列设置默认隐藏，勾选后显示）：明细数字列，宽度不参与冻结列计算 */
 .position-detail-col { color: var(--text-secondary); }
-/* #1128 / #1231：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示；#1231 改用内置纯叉号
-   Close 图标，不用文本 ×），用 token 着色、不裸写色值 */
+/* #1128 / #1231 / #1305：持仓差值预警图标（非 0 差值 / Unknown 方向保守警示；#1305 改为
+   warning-fill 实心警示三角，12px 由组件 Icon :size 给出；不用文本 ×），用 token 着色、不裸写色值 */
 .position-diff-warning-icon {
   display: inline-flex;
   align-items: center;

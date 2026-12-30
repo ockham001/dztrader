@@ -439,7 +439,8 @@ describe('#1128 持仓差值涨跌色与预警样式（CSS 规则文本）', () 
   })
 })
 
-// #1231：持仓表两列冻结 + 表头层叠 + 动态偏移 + Close 图标（父 spec #1228 / issue #1231）。
+// #1231：持仓表两列冻结 + 表头层叠 + 动态偏移 + 差值图标（父 spec #1228 / issue #1231）。
+// #1305：差值不匹配图标由 Close 改为 warning-fill（12px 在组件侧，CSS 只保留警示色 / 左间距）。
 // jsdom 无布局引擎，规则形态只能对 dashboard.css 做选择器 / 声明断言；模板类与偏移变量行为在
 // DashboardView.spec.ts 覆盖。
 describe('#1231 持仓表双列冻结与表头层叠（CSS 规则文本）', () => {
@@ -499,6 +500,17 @@ describe('#1231 持仓表双列冻结与表头层叠（CSS 规则文本）', () 
       .toBe('var(--color-fall)')
     expect(declarationsBySelector('.dashboard-panel .ds-table td.position-diff-warning').get('color'))
       .toBe('var(--status-warning-default)')
+  })
+
+  it('#1305：差值图标改 warning-fill 后样式仍为警示色 / 左间距，CSS 不再引用旧 Close 图标', () => {
+    const icon = declarationsBySelector('.position-diff-warning-icon')
+    expect(icon.get('display')).toBe('inline-flex')
+    expect(icon.get('align-items')).toBe('center')
+    expect(icon.get('margin-right')).toBe('var(--spacer-2)')
+    expect(icon.get('color')).toBe('var(--status-warning-default)')
+    // 12px 尺寸由 DashboardView 的 `<Icon :size="12">` 内联给出（DashboardView.spec 断言）
+    expect(SOURCE).not.toMatch(/\bClose\b/)
+    expect(SOURCE).not.toContain('Close.svg')
   })
 
   it('首列强调字重规则仍在：.dashboard-panel__cell-strong 用 --font-weight-medium', () => {
