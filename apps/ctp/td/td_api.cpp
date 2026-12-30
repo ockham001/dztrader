@@ -484,8 +484,8 @@ void TdApi::process_event(TdEvent& event) {
         case TdEventType::OnRspAuthenticate:
             dispatch<OnRspAuthenticateField>(event, &AccountSession::on_rsp_authenticate);
             return;
-        case TdEventType::OnRspTdUserLogin:
-            dispatch<OnRspTdUserLoginField>(event, &AccountSession::on_rsp_user_login);
+        case TdEventType::OnTdRspUserLogin:
+            dispatch<OnTdRspUserLoginField>(event, &AccountSession::on_rsp_user_login);
             return;
         case TdEventType::OnRspSettlementInfoConfirm:
             dispatch<OnRspSettlementInfoConfirmField>(event,
@@ -524,8 +524,8 @@ void TdApi::process_event(TdEvent& event) {
             dispatch<OnRspQryInvestorPositionDetailField>(
                 event, &AccountSession::on_rsp_qry_investor_position_detail);
             return;
-        case TdEventType::OnRspErrorTd:
-            dispatch<OnRspErrorTdField>(event, &AccountSession::on_rsp_error);
+        case TdEventType::OnTdRspError:
+            dispatch<OnTdRspErrorField>(event, &AccountSession::on_rsp_error);
             return;
         case TdEventType::OnRspOrderInsert:
             dispatch<OnRspOrderInsertField>(event, &AccountSession::on_rsp_order_insert);

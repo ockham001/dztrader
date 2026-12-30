@@ -109,8 +109,8 @@ void TdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
                          pRspInfo->ErrorID, dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            TdEventType::OnRspTdUserLogin,
-            new OnRspTdUserLoginField{
+            TdEventType::OnTdRspUserLogin,
+            new OnTdRspUserLoginField{
                 .rsp_user_login = pRspUserLogin ? std::make_optional(*pRspUserLogin) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                 .request_id = nRequestID,
@@ -150,8 +150,8 @@ void TdSpi::OnRspError(CThostFtdcRspInfoField* pRspInfo, int nRequestID, bool bI
                          account_id_, pRspInfo->ErrorID,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg), nRequestID);
         }
-        event_queue_->push(TdEventType::OnRspErrorTd,
-                           new OnRspErrorTdField{
+        event_queue_->push(TdEventType::OnTdRspError,
+                           new OnTdRspErrorField{
                                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                                .request_id = nRequestID,
                                .account_id = account_id_});

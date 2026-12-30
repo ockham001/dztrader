@@ -110,7 +110,7 @@ constexpr std::array<TdReleaseCase, 40> kTdReleaseCases{{
     {TdEventType::OnFrontConnected, &check_td_release<OnTdFrontConnectedField>},
     {TdEventType::OnFrontDisconnected, &check_td_release<OnTdFrontDisconnectedField>},
     {TdEventType::OnRspAuthenticate, &check_td_release<OnRspAuthenticateField>},
-    {TdEventType::OnRspTdUserLogin, &check_td_release<OnRspTdUserLoginField>},
+    {TdEventType::OnTdRspUserLogin, &check_td_release<OnTdRspUserLoginField>},
     {TdEventType::OnRspSettlementInfoConfirm, &check_td_release<OnRspSettlementInfoConfirmField>},
     {TdEventType::OnRspQryInstrument, &check_td_release<OnRspQryInstrumentField>},
     {TdEventType::OnRspQryTradingAccount, &check_td_release<OnRspQryTradingAccountField>},
@@ -165,7 +165,7 @@ constexpr std::array<TdReleaseCase, 40> kTdReleaseCases{{
     {TdEventType::OnRspUserPasswordUpdate, &check_td_release<OnRspUserPasswordUpdateField>},
     {TdEventType::OnRspTradingAccountPasswordUpdate,
      &check_td_release<OnRspTradingAccountPasswordUpdateField>},
-    {TdEventType::OnRspErrorTd, &check_td_release<OnRspErrorTdField>},
+    {TdEventType::OnTdRspError, &check_td_release<OnTdRspErrorField>},
 }};
 
 // 未纳入释放用例的 TdEventType: 仅 Unknown (delete_data 无法确定构造类型, 只记日志不释放).
@@ -495,4 +495,18 @@ TEST(TdEventsTest, TdEventTypeCoverage) {
     }
     expect_enum_fully_classified("TdEventType", magic_enum::enum_names<TdEventType>(),
                                  covered_names, excluded_names);
+}
+
+// 命名约定 (ADR 0097 Amend #1297): td 域消歧的枚举成员与 Field 统一把 Td 标记置于 On 之后
+// (OnTd<Callback>[Field]). magic_enum::enum_name 日志文本随枚举改名由旧名变为新名.
+TEST(TdEventsTest, TdEventTypeNamesUseTdAfterOn) {
+    const auto names = magic_enum::enum_names<TdEventType>();
+    auto has_name = [&](std::string_view name) {
+        return std::find(names.begin(), names.end(), name) != names.end();
+    };
+    EXPECT_TRUE(has_name("OnTdRspUserLogin"));
+    EXPECT_TRUE(has_name("OnTdRspError"));
+    // 改名不动编号: 新名仍绑定 101 / 121.
+    EXPECT_EQ(magic_enum::enum_name(static_cast<TdEventType>(101)), "OnTdRspUserLogin");
+    EXPECT_EQ(magic_enum::enum_name(static_cast<TdEventType>(121)), "OnTdRspError");
 }

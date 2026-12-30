@@ -200,7 +200,7 @@ private:
                 return;
             }
             case FakeCallbackKind::kRspUserLogin: {
-                OnRspTdUserLoginField field{};
+                OnTdRspUserLoginField field{};
                 field.rsp_user_login = callback.rsp_user_login;
                 field.rsp_info = callback.rsp_info;
                 field.request_id = callback.request_id;
@@ -292,7 +292,7 @@ private:
                 return;
             }
             case FakeCallbackKind::kRspError: {
-                OnRspErrorTdField field{};
+                OnTdRspErrorField field{};
                 field.rsp_info = callback.rsp_info;
                 field.request_id = callback.request_id;
                 field.account_id = account_id;

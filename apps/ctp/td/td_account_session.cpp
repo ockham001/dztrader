@@ -208,7 +208,7 @@ void AccountSession::on_rsp_authenticate(const OnRspAuthenticateField& f) {
     login_flow_.on_rsp_authenticate(f);
 }
 
-void AccountSession::on_rsp_user_login(const OnRspTdUserLoginField& f) {
+void AccountSession::on_rsp_user_login(const OnTdRspUserLoginField& f) {
     // 登录响应守卫 / 拒绝 / 交易日校验 / 会话坐标同步归 LoginFlow；交易日切换与登录日基准
     // 装载是跨域编排（合规 / 成交均价 / 持仓日切、重放过滤器 / 订单映射 / seq 播种），
     // 由组合根按既有顺序显式执行（ADR 0089 决策 3），成功后由 LoginFlow 完成
@@ -987,7 +987,7 @@ void AccountSession::handle_query_rsp_error(int ctp_request_id,
     }
 }
 
-void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
+void AccountSession::on_rsp_error(const OnTdRspErrorField& f) {
     try {
         // 在途请求优先于查询代际守卫（#931/#932/#934：改密可在无查询在途的 Ready 态发起）。
         bool consumed = fund_ops_.handle_bank_balance_rsp_error(f.request_id, f.rsp_info);

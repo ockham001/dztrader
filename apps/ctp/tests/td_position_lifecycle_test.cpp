@@ -1733,7 +1733,7 @@ TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
     ASSERT_EQ(notifications_.size(), 1u) << "premise: only the instruments-loaded INFO";
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
 
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 31;
     std::strcpy(info.ErrorMsg, "CTP:查询失败");
@@ -2134,7 +2134,7 @@ TEST_F(TdPositionLifecycleTest, RuntimeFundRefreshBusinessErrorAndOnRspErrorBack
     advance_clock(1100);
     session_->pump_query_lane();
     ASSERT_EQ(sent_fund_queries().size(), 2u);
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     rsp_error.rsp_info = CThostFtdcRspInfoField{};
     rsp_error.rsp_info->ErrorID = 3;
     rsp_error.request_id = sent_fund_queries().back().request_id;
@@ -2528,7 +2528,7 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
     const int request_id = backend().settlement_confirm_requests.back().request_id;
     ASSERT_GT(request_id, 0) << "premise: the backend must observe the in-flight id";
 
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 7;
     std::strcpy(info.ErrorMsg, "CTP:未到结算确认时间");
@@ -2571,7 +2571,7 @@ TEST_F(TdPositionLifecycleTest, SettlementLockoutRejectionSaysAutoRetryStopped) 
     const int request_id = backend().settlement_confirm_requests.back().request_id;
     ASSERT_GT(request_id, 0);
 
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 75;
     std::strcpy(info.ErrorMsg, "CTP:login forbidden");
@@ -2609,7 +2609,7 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseAfterReconnectKeep
     const int request_id = backend().settlement_confirm_requests.back().request_id;
     ASSERT_GT(request_id, 0) << "premise: the backend must observe the in-flight id";
 
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 7;
     std::strcpy(info.ErrorMsg, "CTP:未到结算确认时间");
@@ -2872,7 +2872,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQueryErrorResponseStopsAtFailedStageAn
     ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
     ASSERT_GT(instrument_request_id, 0) << "the backend must observe the real in-flight id";
 
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 7;
     std::strcpy(info.ErrorMsg, "CTP:查询失败");
@@ -3222,7 +3222,7 @@ TEST_F(TdPositionLifecycleTest, LoginRejectedStopsAtLoginFailedAndNotifies) {
     ASSERT_EQ(session_->state(), TdState::LoggingIn);
     ASSERT_FALSE(timer_queue_.empty()) << "the 10s login timeout must be armed";
 
-    OnRspTdUserLoginField failed{};
+    OnTdRspUserLoginField failed{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 3;
     // **ASCII 正文**: CTP 的 ErrorMsg 是 GBK 字段, 本进程按平台解码 —— 写非 ASCII 字面量
@@ -3260,7 +3260,7 @@ TEST_F(TdPositionLifecycleTest, LoginLockoutRejectionSaysAutoRetryStopped) {
     session_->request_login_for_test();
     ASSERT_EQ(session_->state(), TdState::LoggingIn);
 
-    OnRspTdUserLoginField failed{};
+    OnTdRspUserLoginField failed{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 75;
     std::strcpy(info.ErrorMsg, "CTP:login forbidden");
@@ -3286,7 +3286,7 @@ TEST_F(TdPositionLifecycleTest, LoginRejectionWithoutRspInfoRecordsErrorIdMinusO
     session_->advance_login_chain_for_test(TdState::Authenticated);
     session_->request_login_for_test();
 
-    OnRspTdUserLoginField missing{};
+    OnTdRspUserLoginField missing{};
     missing.rsp_info = std::nullopt;
     session_->on_rsp_user_login(missing);
 
@@ -3383,7 +3383,7 @@ TEST_F(TdPositionLifecycleTest, InvalidTradingDayStopsAtLoginFailedWithParseErro
     session_->advance_login_chain_for_test(TdState::Authenticated);
     session_->request_login_for_test();
 
-    OnRspTdUserLoginField f{};
+    OnTdRspUserLoginField f{};
     CThostFtdcRspUserLoginField ok{};
     std::strcpy(ok.TradingDay, "00000000");
     f.rsp_user_login = ok;
@@ -3411,7 +3411,7 @@ TEST_F(TdPositionLifecycleTest, DayLoadFailureStopsAtLoginFailedWithDayLoadCode)
     session_->advance_login_chain_for_test(TdState::Authenticated);
     session_->request_login_for_test();
 
-    OnRspTdUserLoginField f{};
+    OnTdRspUserLoginField f{};
     CThostFtdcRspUserLoginField ok{};
     std::strcpy(ok.TradingDay, kTradingDayText);
     f.rsp_user_login = ok;
@@ -3478,7 +3478,7 @@ TEST_F(TdPositionLifecycleTest, LateLoginSuccessAfterTimeoutIsIgnored) {
 
     // 迟到的成功响应（带一个**不同的**交易日：若走成功分支，set_trading_day 会把它写进
     // 会话交易日，后续重放去重与均价累计就锚在错误的日子上）。
-    OnRspTdUserLoginField late{};
+    OnTdRspUserLoginField late{};
     CThostFtdcRspUserLoginField ok{};
     std::strcpy(ok.TradingDay, "20261012");
     std::strcpy(ok.LoginTime, "09:00:00");
@@ -3610,7 +3610,7 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     session_->request_login_for_test();
     ASSERT_EQ(session_->state(), TdState::LoggingIn);
 
-    OnRspTdUserLoginField login{};
+    OnTdRspUserLoginField login{};
     CThostFtdcRspUserLoginField login_ok{};
     std::strcpy(login_ok.TradingDay, kTradingDayText);
     std::strcpy(login_ok.LoginTime, "09:00:00");
@@ -3745,7 +3745,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQueryNotificationRequiresSyncInstrumen
     session_->request_login_for_test();
     ASSERT_EQ(session_->state(), TdState::LoggingIn);
 
-    OnRspTdUserLoginField login{};
+    OnTdRspUserLoginField login{};
     CThostFtdcRspUserLoginField login_ok{};
     std::strcpy(login_ok.TradingDay, kTradingDayText);
     std::strcpy(login_ok.LoginTime, "09:00:00");
@@ -4372,7 +4372,7 @@ TEST_F(TdPositionLifecycleTest, OnRspErrorFlushesAccumulatedInstrumentRows) {
     ASSERT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(kRows));
 
     // OnRspError 路由到 Instrument 分支 → 失败出口 → 统一 flush。
-    OnRspErrorTdField rsp_error{};
+    OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 7;
     std::strcpy(info.ErrorMsg, "CTP:query failed");
@@ -4884,7 +4884,7 @@ TEST_F(TdPositionLifecycleTest, OnRspErrorHandlerCatchesSettlementSendException)
     // 结算单查询发送经假 CTP 库抛异常（请求在抛前已被记录）。
     backend().settlement_info_query_throw = true;
     const size_t settlement_baseline = backend().settlement_info_query_requests.size();
-    OnRspErrorTdField error{};
+    OnTdRspErrorField error{};
     CThostFtdcRspInfoField info{};
     info.ErrorID = 31;
     std::strcpy(info.ErrorMsg, "CTP:query failed");
