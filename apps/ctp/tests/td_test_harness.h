@@ -86,7 +86,7 @@ public:
                 shm::OrderIdMeta& order_id_meta,
                 shm::MultiWriter& event_writer,
                 PersistWriters persist_writers,
-                const MpmcQueuePtr& event_queue,
+                const TdMpmcQueuePtr& event_queue,
                 dztrader::core::TimerQueue& timer_queue,
                 std::function<void(DzAccountState)> account_state_cb = nullptr,
                 AccountSeqAllocator* seq_allocator = nullptr,

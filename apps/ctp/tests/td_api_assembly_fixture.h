@@ -60,12 +60,12 @@
 #include <dztrader/struct.h>
 #include <dztrader/tdstore/trade_db.h>
 
-#include "common/ctp_events.h"
 #include "fake_ctp/fake_ctp_backend.h"
 #include "fake_ctp/fake_trader_api.h"
 #include "scoped_home.h"
 #include "shm_frame_reader.h"
 #include "td/td_api.h"
+#include "td/td_events.h"
 #include "td_config_fixture.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -254,7 +254,7 @@ protected:
     std::shared_ptr<shm::ChannelMeta> meta_;
     std::unique_ptr<shm::NamedSemaphore> event_sem_;
     std::unique_ptr<shm::NamedSemaphore> observer_sem_;
-    MpmcQueuePtr queue_;
+    TdMpmcQueuePtr queue_;
     std::unique_ptr<shm::MultiWriter> writer_;
     std::optional<shm::Reader> observer_reader_;
     TdConfig config_;
@@ -838,7 +838,7 @@ inline void TdApiAssemblyFixture::SetUp() {
     ASSERT_TRUE(meta_->add_reader(observer_name_, 0));
     event_sem_ = std::make_unique<shm::NamedSemaphore>(reader_name_);
     observer_sem_ = std::make_unique<shm::NamedSemaphore>(observer_name_);
-    queue_ = std::make_shared<MpmcQueue>(event_sem_.get(), 4096);
+    queue_ = std::make_shared<TdMpmcQueue>(event_sem_.get(), 4096);
     writer_ = std::make_unique<shm::MultiWriter>(
         shm::MultiWriter::create(meta_, "asm_test_writer_" + dztrader::test::unique_suffix()));
     // Reader 从创建时刻的写位置起读：必须在任何写帧（包括 TdApi 启动快照）之前建好。

@@ -51,7 +51,6 @@
 #include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
 
-#include "common/ctp_events.h"
 #include "fake_ctp/fake_ctp_backend.h"
 #include "instrument_row_fixture.h"
 #include "td/td_account_session.h"
@@ -135,7 +134,7 @@ protected:
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
     dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
-    MpmcQueuePtr queue_;
+    TdMpmcQueuePtr queue_;
     /// 登录日装载（生产 `load_trading_day_baseline`）用的只读库连接，生命周期覆盖整个用例。
     /// 装载后 `report_filter_` 才就位——外部单回报的帧归一必须走生产转发路径，不能只测
     /// 「没有过滤器」的兜底分支。
@@ -186,7 +185,7 @@ protected:
         order_id_meta_ = std::make_unique<shm::OrderIdMeta>(
             shm::OrderIdMeta::open_or_create("dz_order_id_val_test", shm_dir_));
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
-        queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
+        queue_ = std::make_shared<TdMpmcQueue>(sem_.get(), 1024);
 
         writers_.start(dir_);
 

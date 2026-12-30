@@ -31,7 +31,7 @@
 #include "md/md_spi.h"
 #include "md/md_state.h"
 #include <dztrader/platform/ctp_md_config.h>
-#include "common/ctp_events.h"
+#include "md/md_events.h"
 #include "common/trading_calendar.h"
 #include <dztrader/core/timer_queue.h>
 
@@ -92,7 +92,7 @@ public:
     MdApi(const std::string& name,
           const std::filesystem::path& ch_md_shm_dir,
           const std::shared_ptr<shm::ChannelMeta>& ch_event_meta,
-          const SpscQueuePtr& event_queue,
+          const MdSpscQueuePtr& event_queue,
           const std::filesystem::path& flow_dir,
           const std::string& reader_name,
           const std::filesystem::path& cfg_path,
@@ -214,11 +214,11 @@ private:
     /// 未找到或 current_broker_name 为空时返回 nullptr。
     const dztrader::platform::CtpBrokerEntry* find_current_broker() const;
 
-    /// 从事件队列取出一个 Event, 按 EventType dispatch 到对应 on_* 回调
-    void dispatch_ctp_event(Event& event);
+    /// 从事件队列取出一个 MdEvent, 按 MdEventType dispatch 到对应 on_* 回调
+    void dispatch_ctp_event(MdEvent& event);
     /// 模板 dispatch: 类型擦除后调用 handler, 异常不传播 (仅记日志)
     template <typename T>
-    void dispatch(Event& event, void (MdApi::*handler)(const T&)) {
+    void dispatch(MdEvent& event, void (MdApi::*handler)(const T&)) {
         auto* rsp = static_cast<T*>(event.data);
         if (rsp == nullptr) {
             // CTP 回调可能无附加数据 (如 OnRspError 无 RspInfo), push 端允许 nullptr。
@@ -241,7 +241,7 @@ private:
     }
 
     /// 析构时清理队列残留事件, 防止 shutdown 与 SPI 回调竞态导致泄漏。
-    /// 不调用 handler (进程即将退出, 无需处理), 仅按 EventType 释放 data。
+    /// 不调用 handler (进程即将退出, 无需处理), 仅按 MdEventType 释放 data。
     void drain_event_queue();
 
     /// CTP SPI 回调: 前置连接成功
@@ -278,7 +278,7 @@ private:
     CThostFtdcMdApi* api_ = nullptr;
     MdApiFactory api_factory_;
     MdSpi spi_;
-    SpscQueuePtr event_queue_;
+    MdSpscQueuePtr event_queue_;
     int request_id_ = 0;
     bool running_ = false;
     /// 外部 shutdown 标志 (由 md_main.cpp 的信号处理器置位)。

@@ -9,7 +9,7 @@
 
 namespace dztrader::ctp {
 
-TdSpi::TdSpi(std::string account_id, const MpmcQueuePtr& event_queue)
+TdSpi::TdSpi(std::string account_id, const TdMpmcQueuePtr& event_queue)
     : account_id_(std::move(account_id)),
       event_queue_(event_queue) {
     if (!event_queue_) {
@@ -28,7 +28,7 @@ void TdSpi::OnFrontConnected() {
     try {
         // 用 td 版本 Field (含 account_id), 不可与 md 的 OnFrontConnectedField 混用
         event_queue_->push(
-            EventType::OnFrontConnected,
+            TdEventType::OnFrontConnected,
             new OnTdFrontConnectedField{.account_id = account_id_,
                                         .rsp_time = std::chrono::system_clock::now()});
     } catch (const std::exception& e) {
@@ -41,7 +41,7 @@ void TdSpi::OnFrontDisconnected(int nReason) {
     try {
         // 用 td 版本 Field (含 account_id), 不可与 md 的 OnFrontDisconnectedField 混用
         event_queue_->push(
-            EventType::OnFrontDisconnected,
+            TdEventType::OnFrontDisconnected,
             new OnTdFrontDisconnectedField{.account_id = account_id_, .reason = nReason});
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td disconnected push failed | account={} error=\"{}\"", account_id_,
@@ -69,7 +69,7 @@ void TdSpi::OnRspAuthenticate(CThostFtdcRspAuthenticateField* pRspAuthenticateFi
         } else {
             SPDLOG_INFO("td auth ok | account={} request_id={}", account_id_, nRequestID);
         }
-        event_queue_->push(EventType::OnRspAuthenticate,
+        event_queue_->push(TdEventType::OnRspAuthenticate,
                            new OnRspAuthenticateField{
                                .rsp_authenticate = pRspAuthenticateField
                                                        ? std::make_optional(*pRspAuthenticateField)
@@ -109,7 +109,7 @@ void TdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
                          pRspInfo->ErrorID, dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            EventType::OnRspTdUserLogin,
+            TdEventType::OnRspTdUserLogin,
             new OnRspTdUserLoginField{
                 .rsp_user_login = pRspUserLogin ? std::make_optional(*pRspUserLogin) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -150,7 +150,7 @@ void TdSpi::OnRspError(CThostFtdcRspInfoField* pRspInfo, int nRequestID, bool bI
                          account_id_, pRspInfo->ErrorID,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg), nRequestID);
         }
-        event_queue_->push(EventType::OnRspErrorTd,
+        event_queue_->push(TdEventType::OnRspErrorTd,
                            new OnRspErrorTdField{
                                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                                .request_id = nRequestID,
@@ -176,7 +176,7 @@ void TdSpi::OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField* pSe
             SPDLOG_INFO("td settlement confirmed | account={}", account_id_);
         }
         event_queue_->push(
-            EventType::OnRspSettlementInfoConfirm,
+            TdEventType::OnRspSettlementInfoConfirm,
             new OnRspSettlementInfoConfirmField{
                 .settlement_info_confirm = pSettlementInfoConfirm
                                                ? std::make_optional(*pSettlementInfoConfirm)
@@ -202,7 +202,7 @@ void TdSpi::OnRspUserPasswordUpdate(CThostFtdcUserPasswordUpdateField* pUserPass
             SPDLOG_INFO("td user password updated | account={}", account_id_);
         }
         event_queue_->push(
-            EventType::OnRspUserPasswordUpdate,
+            TdEventType::OnRspUserPasswordUpdate,
             new OnRspUserPasswordUpdateField{
                 .password_update =
                     pUserPasswordUpdate ? std::make_optional(*pUserPasswordUpdate) : std::nullopt,
@@ -229,7 +229,7 @@ void TdSpi::OnRspTradingAccountPasswordUpdate(
             SPDLOG_INFO("td trading account password updated | account={}", account_id_);
         }
         event_queue_->push(
-            EventType::OnRspTradingAccountPasswordUpdate,
+            TdEventType::OnRspTradingAccountPasswordUpdate,
             new OnRspTradingAccountPasswordUpdateField{
                 .password_update = pTradingAccountPasswordUpdate
                                        ? std::make_optional(*pTradingAccountPasswordUpdate)
@@ -253,7 +253,7 @@ void TdSpi::OnRspQryOrder(CThostFtdcOrderField* pOrder,
                           int nRequestID,
                           bool bIsLast) {
     try {
-        event_queue_->push(EventType::OnRspQryOrder,
+        event_queue_->push(TdEventType::OnRspQryOrder,
                            new OnRspQryOrderField{
                                .order = pOrder ? std::make_optional(*pOrder) : std::nullopt,
                                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -271,7 +271,7 @@ void TdSpi::OnRspQryInvestorPosition(CThostFtdcInvestorPositionField* pInvestorP
                                      bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQryInvestorPosition,
+            TdEventType::OnRspQryInvestorPosition,
             new OnRspQryInvestorPositionField{
                 .investor_position =
                     pInvestorPosition ? std::make_optional(*pInvestorPosition) : std::nullopt,
@@ -292,7 +292,7 @@ void TdSpi::OnRspQryInvestorPositionDetail(
     bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQryInvestorPositionDetail,
+            TdEventType::OnRspQryInvestorPositionDetail,
             new OnRspQryInvestorPositionDetailField{
                 .investor_position_detail = pInvestorPositionDetail
                                                 ? std::make_optional(*pInvestorPositionDetail)
@@ -313,7 +313,7 @@ void TdSpi::OnRspQryTradingAccount(CThostFtdcTradingAccountField* pTradingAccoun
                                    bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQryTradingAccount,
+            TdEventType::OnRspQryTradingAccount,
             new OnRspQryTradingAccountField{
                 .trading_account =
                     pTradingAccount ? std::make_optional(*pTradingAccount) : std::nullopt,
@@ -332,7 +332,7 @@ void TdSpi::OnRspQryTransferSerial(CThostFtdcTransferSerialField* pTransferSeria
                                    bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQryTransferSerial,
+            TdEventType::OnRspQryTransferSerial,
             new OnRspQryTransferSerialField{
                 .transfer_serial =
                     pTransferSerial ? std::make_optional(*pTransferSerial) : std::nullopt,
@@ -352,7 +352,7 @@ void TdSpi::OnRspQryInstrument(CThostFtdcInstrumentField* pInstrument,
                                bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQryInstrument,
+            TdEventType::OnRspQryInstrument,
             new OnRspQryInstrumentField{
                 .instrument = pInstrument ? std::make_optional(*pInstrument) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -371,7 +371,7 @@ void TdSpi::OnRspQrySettlementInfo(CThostFtdcSettlementInfoField* pSettlementInf
                                    bool bIsLast) {
     try {
         event_queue_->push(
-            EventType::OnRspQrySettlementInfo,
+            TdEventType::OnRspQrySettlementInfo,
             new OnRspQrySettlementInfoField{
                 .settlement_info =
                     pSettlementInfo ? std::make_optional(*pSettlementInfo) : std::nullopt,
@@ -400,7 +400,7 @@ void TdSpi::OnRspOrderInsert(CThostFtdcInputOrderField* pInputOrder,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            EventType::OnRspOrderInsert,
+            TdEventType::OnRspOrderInsert,
             new OnRspOrderInsertField{
                 .input_order = pInputOrder ? std::make_optional(*pInputOrder) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -424,7 +424,7 @@ void TdSpi::OnRspOrderAction(CThostFtdcInputOrderActionField* pInputOrderAction,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            EventType::OnRspOrderAction,
+            TdEventType::OnRspOrderAction,
             new OnRspOrderActionField{
                 .input_order_action =
                     pInputOrderAction ? std::make_optional(*pInputOrderAction) : std::nullopt,
@@ -447,7 +447,7 @@ void TdSpi::OnErrRtnOrderInsert(CThostFtdcInputOrderField* pInputOrder,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            EventType::OnErrRtnOrderInsert,
+            TdEventType::OnErrRtnOrderInsert,
             new OnErrRtnOrderInsertField{
                 .input_order = pInputOrder ? std::make_optional(*pInputOrder) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -467,7 +467,7 @@ void TdSpi::OnErrRtnOrderAction(CThostFtdcOrderActionField* pOrderAction,
                          dztrader::to_utf8_from_gbk(pRspInfo->ErrorMsg));
         }
         event_queue_->push(
-            EventType::OnErrRtnOrderAction,
+            TdEventType::OnErrRtnOrderAction,
             new OnErrRtnOrderActionField{
                 .order_action = pOrderAction ? std::make_optional(*pOrderAction) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -489,7 +489,7 @@ void TdSpi::OnRtnOrder(CThostFtdcOrderField* pOrder) {
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnOrder,
+        event_queue_->push(TdEventType::OnRtnOrder,
                            new OnRtnOrderField{.order = *pOrder,
                                                .rsp_time = std::chrono::system_clock::now(),
                                                .account_id = account_id_});
@@ -506,7 +506,7 @@ void TdSpi::OnRtnTrade(CThostFtdcTradeField* pTrade) {
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnTrade,
+        event_queue_->push(TdEventType::OnRtnTrade,
                            new OnRtnTradeField{.trade = *pTrade,
                                                .rsp_time = std::chrono::system_clock::now(),
                                                .account_id = account_id_});
@@ -530,7 +530,7 @@ void TdSpi::OnRspFromBankToFutureByFuture(CThostFtdcReqTransferField* pReqTransf
                          pRspInfo->ErrorID);
         }
         event_queue_->push(
-            EventType::OnRspFromBankToFutureByFuture,
+            TdEventType::OnRspFromBankToFutureByFuture,
             new OnRspFromBankToFutureByFutureField{
                 .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -548,7 +548,7 @@ void TdSpi::OnRtnFromBankToFutureByFuture(CThostFtdcRspTransferField* pRspTransf
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnFromBankToFutureByFuture,
+        event_queue_->push(TdEventType::OnRtnFromBankToFutureByFuture,
                            new OnRtnFromBankToFutureByFutureField{.rsp_transfer = *pRspTransfer,
                                                                   .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -567,7 +567,7 @@ void TdSpi::OnRspFromFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransf
                          account_id_, pRspInfo->ErrorID);
         }
         event_queue_->push(
-            EventType::OnRspFromFutureToBankByFuture,
+            TdEventType::OnRspFromFutureToBankByFuture,
             new OnRspFromFutureToBankByFutureField{
                 .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -586,7 +586,7 @@ void TdSpi::OnRtnFromFutureToBankByFuture(CThostFtdcRspTransferField* pRspTransf
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnFromFutureToBankByFuture,
+        event_queue_->push(TdEventType::OnRtnFromFutureToBankByFuture,
                            new OnRtnFromFutureToBankByFutureField{.rsp_transfer = *pRspTransfer,
                                                                   .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -600,7 +600,7 @@ void TdSpi::OnErrRtnBankToFutureByFuture(CThostFtdcReqTransferField* pReqTransfe
                                          CThostFtdcRspInfoField* pRspInfo) {
     try {
         event_queue_->push(
-            EventType::OnErrRtnBankToFutureByFuture,
+            TdEventType::OnErrRtnBankToFutureByFuture,
             new OnErrRtnBankToFutureByFutureField{
                 .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -616,7 +616,7 @@ void TdSpi::OnErrRtnFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfe
                                          CThostFtdcRspInfoField* pRspInfo) {
     try {
         event_queue_->push(
-            EventType::OnErrRtnFutureToBankByFuture,
+            TdEventType::OnErrRtnFutureToBankByFuture,
             new OnErrRtnFutureToBankByFutureField{
                 .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -642,7 +642,7 @@ void TdSpi::OnRspQueryBankAccountMoneyByFuture(CThostFtdcReqQueryAccountField* p
                          pRspInfo->ErrorID);
         }
         event_queue_->push(
-            EventType::OnRspQueryBankAccountMoneyByFuture,
+            TdEventType::OnRspQueryBankAccountMoneyByFuture,
             new OnRspQueryBankAccountMoneyByFutureField{
                 .req_query_account =
                     pReqQueryAccount ? std::make_optional(*pReqQueryAccount) : std::nullopt,
@@ -659,7 +659,7 @@ void TdSpi::OnRspQueryBankAccountMoneyByFuture(CThostFtdcReqQueryAccountField* p
 void TdSpi::OnRtnQueryBankBalanceByFuture(CThostFtdcNotifyQueryAccountField* pNotifyQueryAccount) {
     try {
         event_queue_->push(
-            EventType::OnRtnQueryBankBalanceByFuture,
+            TdEventType::OnRtnQueryBankBalanceByFuture,
             new OnRtnQueryBankBalanceByFutureField{
                 .notify_query_account =
                     pNotifyQueryAccount ? std::make_optional(*pNotifyQueryAccount) : std::nullopt,
@@ -674,7 +674,7 @@ void TdSpi::OnErrRtnQueryBankBalanceByFuture(CThostFtdcReqQueryAccountField* pRe
                                              CThostFtdcRspInfoField* pRspInfo) {
     try {
         event_queue_->push(
-            EventType::OnErrRtnQueryBankBalanceByFuture,
+            TdEventType::OnErrRtnQueryBankBalanceByFuture,
             new OnErrRtnQueryBankBalanceByFutureField{
                 .req_query_account =
                     pReqQueryAccount ? std::make_optional(*pReqQueryAccount) : std::nullopt,
@@ -696,7 +696,7 @@ void TdSpi::OnRtnFromBankToFutureByBank(CThostFtdcRspTransferField* pRspTransfer
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnFromBankToFutureByBank,
+        event_queue_->push(TdEventType::OnRtnFromBankToFutureByBank,
                            new OnRtnFromBankToFutureByBankField{.rsp_transfer = *pRspTransfer,
                                                                 .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -711,7 +711,7 @@ void TdSpi::OnRtnFromFutureToBankByBank(CThostFtdcRspTransferField* pRspTransfer
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnFromFutureToBankByBank,
+        event_queue_->push(TdEventType::OnRtnFromFutureToBankByBank,
                            new OnRtnFromFutureToBankByBankField{.rsp_transfer = *pRspTransfer,
                                                                 .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -726,7 +726,7 @@ void TdSpi::OnRtnRepealFromBankToFutureByBank(CThostFtdcRspRepealField* pRspRepe
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByBank,
+        event_queue_->push(TdEventType::OnRtnRepealFromBankToFutureByBank,
                            new OnRtnRepealFromBankToFutureByBankField{.rsp_repeal = *pRspRepeal,
                                                                       .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -742,7 +742,7 @@ void TdSpi::OnRtnRepealFromFutureToBankByBank(CThostFtdcRspRepealField* pRspRepe
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByBank,
+        event_queue_->push(TdEventType::OnRtnRepealFromFutureToBankByBank,
                            new OnRtnRepealFromFutureToBankByBankField{.rsp_repeal = *pRspRepeal,
                                                                       .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -758,7 +758,7 @@ void TdSpi::OnRtnRepealFromBankToFutureByFuture(CThostFtdcRspRepealField* pRspRe
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByFuture,
+        event_queue_->push(TdEventType::OnRtnRepealFromBankToFutureByFuture,
                            new OnRtnRepealFromBankToFutureByFutureField{.rsp_repeal = *pRspRepeal,
                                                                         .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -774,7 +774,7 @@ void TdSpi::OnRtnRepealFromFutureToBankByFuture(CThostFtdcRspRepealField* pRspRe
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByFuture,
+        event_queue_->push(TdEventType::OnRtnRepealFromFutureToBankByFuture,
                            new OnRtnRepealFromFutureToBankByFutureField{.rsp_repeal = *pRspRepeal,
                                                                         .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -791,7 +791,7 @@ void TdSpi::OnRtnRepealFromBankToFutureByFutureManual(CThostFtdcRspRepealField* 
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByFutureManual,
+        event_queue_->push(TdEventType::OnRtnRepealFromBankToFutureByFutureManual,
                            new OnRtnRepealFromBankToFutureByFutureManualField{
                                .rsp_repeal = *pRspRepeal, .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -809,7 +809,7 @@ void TdSpi::OnRtnRepealFromFutureToBankByFutureManual(CThostFtdcRspRepealField* 
         return;
     }
     try {
-        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByFutureManual,
+        event_queue_->push(TdEventType::OnRtnRepealFromFutureToBankByFutureManual,
                            new OnRtnRepealFromFutureToBankByFutureManualField{
                                .rsp_repeal = *pRspRepeal, .account_id = account_id_});
     } catch (const std::exception& e) {
@@ -824,7 +824,7 @@ void TdSpi::OnErrRtnRepealBankToFutureByFutureManual(CThostFtdcReqRepealField* p
                                                      CThostFtdcRspInfoField* pRspInfo) {
     try {
         event_queue_->push(
-            EventType::OnErrRtnRepealBankToFutureByFutureManual,
+            TdEventType::OnErrRtnRepealBankToFutureByFutureManual,
             new OnErrRtnRepealBankToFutureByFutureManualField{
                 .req_repeal = pReqRepeal ? std::make_optional(*pReqRepeal) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -841,7 +841,7 @@ void TdSpi::OnErrRtnRepealFutureToBankByFutureManual(CThostFtdcReqRepealField* p
                                                      CThostFtdcRspInfoField* pRspInfo) {
     try {
         event_queue_->push(
-            EventType::OnErrRtnRepealFutureToBankByFutureManual,
+            TdEventType::OnErrRtnRepealFutureToBankByFutureManual,
             new OnErrRtnRepealFutureToBankByFutureManualField{
                 .req_repeal = pReqRepeal ? std::make_optional(*pReqRepeal) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,

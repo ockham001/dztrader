@@ -11,7 +11,7 @@
 #include <dztrader/shm/spin_lock.h>
 #include <dztrader/shm/writer.h>
 
-#include "common/ctp_events.h"
+#include "md/md_events.h"
 
 namespace dztrader::ctp {
 
@@ -38,7 +38,7 @@ public:
     /// @throws std::runtime_error event_queue 为空时抛出
     MdSpi(const std::string& name,
           const std::filesystem::path& shm_dir,
-          const SpscQueuePtr& event_queue);
+          const MdSpscQueuePtr& event_queue);
 
     MdSpi(const MdSpi&) = delete;
     MdSpi& operator=(const MdSpi&) = delete;
@@ -106,7 +106,7 @@ private:
     DzDate days_since_epoch_ = std::numeric_limits<DzDate>::min();
 
     /// 事件队列 (SPSC, 构造后不可变)。SPI 线程单生产者 push, 主线程单消费者 pop/wait。
-    SpscQueuePtr event_queue_;
+    MdSpscQueuePtr event_queue_;
 };
 
 }  // namespace dztrader::ctp

@@ -1,0 +1,26 @@
+# ADR 0097: SPI 事件族按行情源与交易接口拆分，common 只保留进程内事件队列
+
+## Status
+
+Accepted（2026-12-30，C2 事件族拆分设计问答；用户逐条拍板）。
+
+## Context
+
+行情源（md）与交易接口（td）的 CTP SPI 回调都经进程内事件队列交给主循环，但两者共用一个 `EventType` 枚举与一个 `Event` 载体：md 占 0–13，td 占 100–141，`OnFrontConnected` / `OnFrontDisconnected`（值 1/2）在两侧复用同一枚举值却对应不同载荷（行情源侧无 `account_id`，交易接口侧带 `account_id`）。释放因此分叉成 `Event::delete_data`（只处理 md 类型）与 `td_delete_event_data`（处理 td 类型 + 值 1/2），入口靠 `type >= 100 || type == 1/2` 手工路由。
+
+现有调用路径都路由正确，不存在当下误释放；但结构上允许对值 1/2 调用错误的释放函数：交易接口侧的 `OnTdFrontConnectedField` 会被按 `OnFrontConnectedField*` 删除，属类型不匹配的 UB 与泄漏。新增事件也同时触碰共享枚举、释放与 dispatch，`100+` 区间与 1/2 特例只靠注释和人工释放测试维持（该人工清单已经漏掉 `OnRspQrySettlementInfo`）。
+
+## Decision
+
+1. **事件族按进程域各自拥有**：行情源侧拥有 `MdEventType`、`MdEvent`、md 的 *Field 与释放；交易接口侧拥有 `TdEventType`、`TdEvent`、td 的 *Field 与释放；两侧释放分别归属各自事件类型，不再有跨端释放函数与 `type >= 100` / `type == 1/2` 路由（`AccountSession::delete_event` 移除）。值 1/2 在两侧各自枚举中保留，两个枚举类型互不兼容。
+2. **common 只保留泛型事件队列**：`apps/ctp/common/ctp_events.h` 改为 `common/event_queue.h`，只提供 `EventQueue<EventT, QueueImpl>` 的 push / wait / pop；md 的 SPSC 与 td 的 MPMC 别名回到各自事件头（`MdSpscQueue` / `TdMpmcQueue`）。`common` 不再包含 CTP 头、Field 或释放逻辑。
+3. **编号、布局与命名保持现状**：`MdEventType` 保留 0–13；`TdEventType` 保留 0（Unknown）、1/2 与 100–141；`Event` 节点仍是 `{void* data, 枚举 : int16_t}` 的 16 字节、一次 new / 一次 delete、无 deleter 指针；枚举成员名与 Field 名保留（含 `OnRspTdUserLogin`、`OnRspErrorTd`、`OnTdFrontConnectedField`），`magic_enum::enum_name` 日志文本不变；命名归一留作后续独立清理。
+4. **释放测试补漏并加覆盖校验**：保留逐类型“恰好释放一次”用例并补 `OnRspQrySettlementInfo`；新增按 `magic_enum::enum_names` 核对的覆盖校验，枚举新增成员未加入释放用例即测试失败。编译期穷尽检查（`-Wswitch-enum` 或去 default）另开票，不混入本决策。
+
+**为什么不用“共享枚举 + 只给交易接口前连/断连事件换独立编号”**：要改既有编号（编号只增不改），且共享枚举、`100+` 阈值与两套释放仍在，新增事件仍须改 common。**为什么不给 `Event` 加 deleter 指针**：节点由 16 字节涨到 24 字节，且每次 push/pop 多一次函数指针拷贝，落在交易接口订单/成交回报的入队路径上。**为什么不用 `std::variant` 承载载荷**：节点随最大载荷放大、每次入队/出队带 move/copy 成本，会替换现有低开销指针路径。**为什么不保留一份跨端释放兜底**：两份实现并存违反收敛纪律，删掉它才能让错误调用在类型上不可表达。
+
+## Consequences
+
+- 正面：两域事件各自自洽，新增事件只改本域；同值跨载荷的歧义消失；交易接口侧不再经 common 头拉入行情 API 头；热路径不变（节点 16 字节、每事件一次 new/delete、释放 switch 规模不变）。
+- 负面/成本：一次性机械重构面约 231 处 `EventType` 引用（md 19 / td 131 / common 14 / tests 67）、23 个源文件；`apps/ctp/md/` 改动受生产锁门禁，需事先确认并写 md-lock 标记。当前态文档 `docs/components/dztd_ctp.md` 与 `docs/frame_contracts/td-account-ops.md` 的 `EventType` 编号说明同步改为 `TdEventType`；已 Accepted 的 ADR 0092 保持原文。
+- 测试：`td_events_test` 的数值断言保留；补 `OnRspQrySettlementInfo` 与自动覆盖校验，防止后续新增枚举漏释放用例。

@@ -60,7 +60,6 @@
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
 
-#include "common/ctp_events.h"
 #include "td/td_account_session_pure.h"
 #include "td/td_compliance_stats.h"
 #include "td/td_ctp_mapping.h"
@@ -130,7 +129,7 @@ public:
                    shm::OrderIdMeta& order_id_meta,
                    shm::MultiWriter& event_writer,
                    PersistWriters persist_writers,
-                   const MpmcQueuePtr& event_queue,
+                   const TdMpmcQueuePtr& event_queue,
                    dztrader::core::TimerQueue& timer_queue,
                    std::function<void(DzAccountState)> account_state_cb = nullptr,
                    AccountSeqAllocator* seq_allocator = nullptr,
@@ -694,10 +693,6 @@ public:
     void set_read_db_provider(std::function<SQLite::Database*()> provider) {
         persist_.set_read_db_provider(std::move(provider));
     }
-
-    /// 释放 td 事件 (主线程 drain 队列时调用, type >= 100 走 td_delete_event_data).
-    /// 非 td 事件调 event.delete_data(). data 为 nullptr 时 no-op.
-    static void delete_event(Event& event) noexcept;
 
 private:
     // === 内部辅助 ===

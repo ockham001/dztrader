@@ -1,37 +1,106 @@
 #ifndef DZTRADER_CTP_TD_EVENTS_H_
 #define DZTRADER_CTP_TD_EVENTS_H_
 
-// td 特有的 SPI 事件 Field 结构与 delete_data 处理.
-// 与 common/ctp_events.h 配合: ctp_events.h 处理 md 类型 (0-13),
-// 本文件处理 td 类型 (100+) + td 版本的 OnFrontConnected/Disconnected (复用值 1/2).
-// 主线程 drain 队列时按 type 路由 (AccountSession::delete_event):
-//   - td 类型 (>=100) 或 OnFrontConnected/Disconnected: 调 td_delete_event_data(event)
-//   - 其他 md 类型: 调 event.delete_data() (md 内联实现)
+// 交易接口 SPI 事件族: TdEventType / TdEvent / td *Field 结构 / delete_data 释放 /
+// TdMpmcQueue 队列别名由本文件自洽持有.
 //
-// 注意: td 进程的 OnFrontConnected/Disconnected 事件用 td 版本 Field (OnTdFrontConnectedField/
-// OnTdFrontDisconnectedField, 含 account_id), 与 md 模块的 OnFrontConnectedField (无 account_id)
-// 同名 EventType 但不同 Field 类型. 两进程事件队列独立, 互不干扰.
+// 编号: Unknown=0, 前置连接/断开=1/2, td 回调 100–141 (历史编号, 只增不改).
+// 与行情源侧 MdEventType 的 1/2 值相同但枚举类型互不兼容, 释放各自归属本方事件类型.
+//
+// 注: OnFrontConnected/OnFrontDisconnected 在 td 进程用 td 版本 Field
+// (OnTdFrontConnectedField/OnTdFrontDisconnectedField, 含 account_id).
+// 多账户同进程: 每账户 1 个 SPI 线程共享同一 MPMC 事件队列 (TdMpmcQueue).
 
 #include <chrono>
+#include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 
+#include <boost/lockfree/queue.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <spdlog/spdlog.h>
+
 #include <ThostFtdcUserApiStruct.h>
 
-#include "common/ctp_events.h"
+#include "common/event_queue.h"
 
 namespace dztrader::ctp {
 
+/// 交易接口 SPI 回调事件类型。
+/// 编号: Unknown=0, 前置连接/断开=1/2, td 回调 100–141 (历史编号, 只增不改)。
+enum class TdEventType : int16_t {
+    Unknown = 0,
+    OnFrontConnected = 1,     ///< 前置连接成功
+    OnFrontDisconnected = 2,  ///< 前置连接断开
+    // td 回调 (100+, 编号沿用历史值)
+    OnRspAuthenticate = 100,  ///< td 认证响应
+    OnRspTdUserLogin = 101,  ///< td 登录响应 (Field 含 MaxOrderRef, 与 md 的 OnRspUserLogin=4 不同)
+    OnRspSettlementInfoConfirm = 102,  ///< 结算单确认响应
+    OnRspQryInstrument = 103,          ///< 合约查询响应 (多次回调)
+    OnRspQryTradingAccount = 104,      ///< 资金查询响应
+    OnRspQryInvestorPosition = 105,    ///< 持仓查询响应
+    // 106 retired (was OnRspQryInvestorPositionDetail)
+    // 107/108/112 retired (ADR 0013: 合约状态与费率)
+    OnRspQryOrder = 109,                      ///< 委托查询响应 (RESTART 补登用)
+    OnRtnOrder = 110,                         ///< 委托回报 (实时推送)
+    OnRtnTrade = 111,                         ///< 成交回报 (实时推送)
+    OnRspOrderInsert = 113,                   ///< 报单录入响应
+    OnRspOrderAction = 114,                   ///< 报单操作响应 (撤单)
+    OnErrRtnOrderInsert = 115,                ///< 报单录入错误回报
+    OnErrRtnOrderAction = 116,                ///< 报单操作错误回报
+    OnRspFromBankToFutureByFuture = 117,      ///< 出入金响应 (OnRsp)
+    OnRtnFromBankToFutureByFuture = 118,      ///< 出入金实时通知 (OnRtn, 权威)
+    OnRspUserPasswordUpdate = 119,            ///< 修改登录密码响应
+    OnRspTradingAccountPasswordUpdate = 120,  ///< 修改资金密码响应
+    OnRspErrorTd = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
+    OnRspQrySettlementInfo = 122,             ///< 结算单查询响应 (多次回调, #739)
+    // 出入金两方向回调 (#932): 202001=银行→期货, 202002=期货→银行
+    OnRspFromFutureToBankByFuture = 123,       ///< 出金响应 (OnRsp)
+    OnRtnFromFutureToBankByFuture = 124,       ///< 出金实时通知 (OnRtn, 权威)
+    OnErrRtnBankToFutureByFuture = 125,        ///< 入金错误回报 (OnErrRtn)
+    OnErrRtnFutureToBankByFuture = 126,        ///< 出金错误回报 (OnErrRtn)
+    OnRspQryTransferSerial = 127,              ///< 转账流水查询响应 (多次回调, #933)
+    OnRspQueryBankAccountMoneyByFuture = 128,  ///< 银行余额查询响应 (OnRsp, #934)
+    OnRtnQueryBankBalanceByFuture = 129,       ///< 银行余额查询结果通知 (OnRtn, #934)
+    OnErrRtnQueryBankBalanceByFuture = 130,    ///< 银行余额查询错误回报 (OnErrRtn, #934)
+    // 银行发起/冲正 10 回调 (#936): 只作外部资金变化事件源 (置脏刷新/重查 + 通知).
+    OnRtnFromBankToFutureByBank = 131,                ///< 银行发起入金通知 (OnRtn)
+    OnRtnFromFutureToBankByBank = 132,                ///< 银行发起出金通知 (OnRtn)
+    OnRtnRepealFromBankToFutureByBank = 133,          ///< 银行发起入金冲正结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByBank = 134,          ///< 银行发起出金冲正结果 (OnRtn)
+    OnRtnRepealFromBankToFutureByFuture = 135,        ///< 期货发起入金冲正结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByFuture = 136,        ///< 期货发起出金冲正结果 (OnRtn)
+    OnRtnRepealFromBankToFutureByFutureManual = 137,  ///< 手工冲正入金结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByFutureManual = 138,  ///< 手工冲正出金结果 (OnRtn)
+    OnErrRtnRepealBankToFutureByFutureManual = 139,   ///< 手工冲正入金错误回报 (OnErrRtn)
+    OnErrRtnRepealFutureToBankByFutureManual = 140,   ///< 手工冲正出金错误回报 (OnErrRtn)
+    // 持仓明细查询响应（ADR 0092 Amend）：逐笔开仓批次，用于精确维护开仓均价。
+    // 106 已 retired（ADR 0008 移除旧链路），新事件号只增不改。
+    OnRspQryInvestorPositionDetail = 141,  ///< 持仓明细查询响应 (多次回调)
+    // #936 明确不接入的 3 个银行账户管理回调 (非资金变化事件源, 不入队):
+    // OnRtnOpenAccountByBank / OnRtnCancelAccountByBank / OnRtnChangeAccountByBank
+};
+
+/// SPI 线程到主线程的事件载体。
+/// data 指向对应 TdEventType 的 *Field 结构体, 由 push 端 new, pop 端 delete。
+struct TdEvent {
+    void* data = nullptr;
+    TdEventType type = TdEventType::Unknown;
+
+    /// 按 TdEventType 释放 data (析构清理用, 不调 handler)。
+    /// Unknown 类型无法确定构造类型, 不释放 (由调用方记日志)。
+    void delete_data() noexcept;
+};
+
 // ============================================================================
-// 前置连接 (td 版本, 含 account_id, 与 md 的 OnFrontConnectedField 区分)
+// 前置连接 (td 版本, 含 account_id)
 // ============================================================================
 //
-// 复用 EventType::OnFrontConnected (值=1) / OnFrontDisconnected (值=2),
-// 但用 td 版本 Field (含 account_id). AccountSession::delete_event 对这两个
-// EventType 走 td_delete_event_data (而非 md 的 Event::delete_data).
-//
-// 这两个 Field 不放 ctp_events.h, 因为 md 模块不需要 account_id,
-// 且任务约束 "不修改 md 模块".
+// TdEventType::OnFrontConnected (值=1) / OnFrontDisconnected (值=2) 在 td 进程
+// 用 td 版本 Field (含 account_id). 行情源侧 MdEventType 同名值对应的是另一个
+// 不兼容枚举中的事件类型 (OnFrontConnectedField, 无 account_id), 释放按各自事件族处理.
 
 /// OnFrontConnected 回调数据 (td 版本, 含 account_id 用于多账户路由)
 struct OnTdFrontConnectedField {
@@ -378,149 +447,146 @@ struct OnRspTradingAccountPasswordUpdateField {
 // td 事件 data 释放 (主线程 drain 队列时调用)
 // ============================================================================
 
-/// 释放 td 事件 (type >= 100 或 OnFrontConnected/Disconnected) 的 data 内存.
-/// 非 td 类型不处理 (调用方应先检查 type, 或调用 event.delete_data() 走 md 路径).
-/// 注意: OnFrontConnected/OnFrontDisconnected 在 td 进程用 td 版本 Field
-/// (OnTdFrontConnectedField/OnTdFrontDisconnectedField), 不可走 md 的 Event::delete_data
-/// (那会以 md 版本 Field 类型 static_cast, 导致 UB).
-inline void td_delete_event_data(Event& event) noexcept {
-    switch (event.type) {
-        case EventType::OnFrontConnected:
-            delete static_cast<OnTdFrontConnectedField*>(event.data);  // NOLINT
+/// 释放 td 事件 data 内存 (按 TdEventType 分发到对应 *Field).
+/// Unknown 或未纳入释放表的类型仅记日志, data 不释放但指针置空.
+inline void TdEvent::delete_data() noexcept {
+    switch (type) {
+        case TdEventType::OnFrontConnected:
+            delete static_cast<OnTdFrontConnectedField*>(data);  // NOLINT
             break;
-        case EventType::OnFrontDisconnected:
-            delete static_cast<OnTdFrontDisconnectedField*>(event.data);  // NOLINT
+        case TdEventType::OnFrontDisconnected:
+            delete static_cast<OnTdFrontDisconnectedField*>(data);  // NOLINT
             break;
-        case EventType::OnRspAuthenticate:
-            delete static_cast<OnRspAuthenticateField*>(event.data);  // NOLINT
+        case TdEventType::OnRspAuthenticate:
+            delete static_cast<OnRspAuthenticateField*>(data);  // NOLINT
             break;
-        case EventType::OnRspTdUserLogin:
-            delete static_cast<OnRspTdUserLoginField*>(event.data);  // NOLINT
+        case TdEventType::OnRspTdUserLogin:
+            delete static_cast<OnRspTdUserLoginField*>(data);  // NOLINT
             break;
-        case EventType::OnRspSettlementInfoConfirm:
-            delete static_cast<OnRspSettlementInfoConfirmField*>(event.data);  // NOLINT
+        case TdEventType::OnRspSettlementInfoConfirm:
+            delete static_cast<OnRspSettlementInfoConfirmField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryInstrument:
-            delete static_cast<OnRspQryInstrumentField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryInstrument:
+            delete static_cast<OnRspQryInstrumentField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryTradingAccount:
-            delete static_cast<OnRspQryTradingAccountField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryTradingAccount:
+            delete static_cast<OnRspQryTradingAccountField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryInvestorPosition:
-            delete static_cast<OnRspQryInvestorPositionField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryInvestorPosition:
+            delete static_cast<OnRspQryInvestorPositionField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryInvestorPositionDetail:
-            delete static_cast<OnRspQryInvestorPositionDetailField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryInvestorPositionDetail:
+            delete static_cast<OnRspQryInvestorPositionDetailField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQrySettlementInfo:
-            delete static_cast<OnRspQrySettlementInfoField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQrySettlementInfo:
+            delete static_cast<OnRspQrySettlementInfoField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryOrder:
-            delete static_cast<OnRspQryOrderField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryOrder:
+            delete static_cast<OnRspQryOrderField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQryTransferSerial:
-            delete static_cast<OnRspQryTransferSerialField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQryTransferSerial:
+            delete static_cast<OnRspQryTransferSerialField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnOrder:
-            delete static_cast<OnRtnOrderField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnOrder:
+            delete static_cast<OnRtnOrderField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnTrade:
-            delete static_cast<OnRtnTradeField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnTrade:
+            delete static_cast<OnRtnTradeField*>(data);  // NOLINT
             break;
-        case EventType::OnRspOrderInsert:
-            delete static_cast<OnRspOrderInsertField*>(event.data);  // NOLINT
+        case TdEventType::OnRspOrderInsert:
+            delete static_cast<OnRspOrderInsertField*>(data);  // NOLINT
             break;
-        case EventType::OnRspOrderAction:
-            delete static_cast<OnRspOrderActionField*>(event.data);  // NOLINT
+        case TdEventType::OnRspOrderAction:
+            delete static_cast<OnRspOrderActionField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnOrderInsert:
-            delete static_cast<OnErrRtnOrderInsertField*>(event.data);  // NOLINT
+        case TdEventType::OnErrRtnOrderInsert:
+            delete static_cast<OnErrRtnOrderInsertField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnOrderAction:
-            delete static_cast<OnErrRtnOrderActionField*>(event.data);  // NOLINT
+        case TdEventType::OnErrRtnOrderAction:
+            delete static_cast<OnErrRtnOrderActionField*>(data);  // NOLINT
             break;
-        case EventType::OnRspFromBankToFutureByFuture:
-            delete static_cast<OnRspFromBankToFutureByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRspFromBankToFutureByFuture:
+            delete static_cast<OnRspFromBankToFutureByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnFromBankToFutureByFuture:
-            delete static_cast<OnRtnFromBankToFutureByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnFromBankToFutureByFuture:
+            delete static_cast<OnRtnFromBankToFutureByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRspFromFutureToBankByFuture:
-            delete static_cast<OnRspFromFutureToBankByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRspFromFutureToBankByFuture:
+            delete static_cast<OnRspFromFutureToBankByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnFromFutureToBankByFuture:
-            delete static_cast<OnRtnFromFutureToBankByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnFromFutureToBankByFuture:
+            delete static_cast<OnRtnFromFutureToBankByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnBankToFutureByFuture:
-            delete static_cast<OnErrRtnBankToFutureByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnErrRtnBankToFutureByFuture:
+            delete static_cast<OnErrRtnBankToFutureByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnFutureToBankByFuture:
-            delete static_cast<OnErrRtnFutureToBankByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnErrRtnFutureToBankByFuture:
+            delete static_cast<OnErrRtnFutureToBankByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRspQueryBankAccountMoneyByFuture:
-            delete static_cast<OnRspQueryBankAccountMoneyByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRspQueryBankAccountMoneyByFuture:
+            delete static_cast<OnRspQueryBankAccountMoneyByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnQueryBankBalanceByFuture:
-            delete static_cast<OnRtnQueryBankBalanceByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnQueryBankBalanceByFuture:
+            delete static_cast<OnRtnQueryBankBalanceByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnQueryBankBalanceByFuture:
-            delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnErrRtnQueryBankBalanceByFuture:
+            delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnFromBankToFutureByBank:
-            delete static_cast<OnRtnFromBankToFutureByBankField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnFromBankToFutureByBank:
+            delete static_cast<OnRtnFromBankToFutureByBankField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnFromFutureToBankByBank:
-            delete static_cast<OnRtnFromFutureToBankByBankField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnFromFutureToBankByBank:
+            delete static_cast<OnRtnFromFutureToBankByBankField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromBankToFutureByBank:
-            delete static_cast<OnRtnRepealFromBankToFutureByBankField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromBankToFutureByBank:
+            delete static_cast<OnRtnRepealFromBankToFutureByBankField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromFutureToBankByBank:
-            delete static_cast<OnRtnRepealFromFutureToBankByBankField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromFutureToBankByBank:
+            delete static_cast<OnRtnRepealFromFutureToBankByBankField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromBankToFutureByFuture:
-            delete static_cast<OnRtnRepealFromBankToFutureByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromBankToFutureByFuture:
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromFutureToBankByFuture:
-            delete static_cast<OnRtnRepealFromFutureToBankByFutureField*>(event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromFutureToBankByFuture:
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromBankToFutureByFutureManual:
-            delete static_cast<OnRtnRepealFromBankToFutureByFutureManualField*>(
-                event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromBankToFutureByFutureManual:
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureManualField*>(data);  // NOLINT
             break;
-        case EventType::OnRtnRepealFromFutureToBankByFutureManual:
-            delete static_cast<OnRtnRepealFromFutureToBankByFutureManualField*>(
-                event.data);  // NOLINT
+        case TdEventType::OnRtnRepealFromFutureToBankByFutureManual:
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureManualField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnRepealBankToFutureByFutureManual:
-            delete static_cast<OnErrRtnRepealBankToFutureByFutureManualField*>(
-                event.data);  // NOLINT
+        case TdEventType::OnErrRtnRepealBankToFutureByFutureManual:
+            delete static_cast<OnErrRtnRepealBankToFutureByFutureManualField*>(data);  // NOLINT
             break;
-        case EventType::OnErrRtnRepealFutureToBankByFutureManual:
-            delete static_cast<OnErrRtnRepealFutureToBankByFutureManualField*>(
-                event.data);  // NOLINT
+        case TdEventType::OnErrRtnRepealFutureToBankByFutureManual:
+            delete static_cast<OnErrRtnRepealFutureToBankByFutureManualField*>(data);  // NOLINT
             break;
-        case EventType::OnRspUserPasswordUpdate:
-            delete static_cast<OnRspUserPasswordUpdateField*>(event.data);  // NOLINT
+        case TdEventType::OnRspUserPasswordUpdate:
+            delete static_cast<OnRspUserPasswordUpdateField*>(data);  // NOLINT
             break;
-        case EventType::OnRspTradingAccountPasswordUpdate:
-            delete static_cast<OnRspTradingAccountPasswordUpdateField*>(event.data);  // NOLINT
+        case TdEventType::OnRspTradingAccountPasswordUpdate:
+            delete static_cast<OnRspTradingAccountPasswordUpdateField*>(data);  // NOLINT
             break;
-        case EventType::OnRspErrorTd:
-            delete static_cast<OnRspErrorTdField*>(event.data);  // NOLINT
+        case TdEventType::OnRspErrorTd:
+            delete static_cast<OnRspErrorTdField*>(data);  // NOLINT
             break;
         default:
-            // 非 td 关心的类型 (md 类型 3,4-13 或 Unknown). 调用方应先按 type 路由到
-            // event.delete_data() (md 内联实现). 这里不重复处理, 仅记日志.
-            // 注: OnFrontConnected(1)/OnFrontDisconnected(2) 在 td 进程也由 td 处理 (见上方 case).
-            if (event.data != nullptr) {
-                SPDLOG_ERROR("td_delete_event_data unhandled type | type={} data={}",
-                             magic_enum::enum_name(event.type), event.data);
+            // 未纳入释放表的 TdEventType 或 Unknown. 仅记日志 (data 不释放, 调用方处理).
+            if (data != nullptr) {
+                SPDLOG_ERROR("td event delete_data unhandled type | type={} data={}",
+                             magic_enum::enum_name(type), data);
             }
             break;
     }
-    event.data = nullptr;
+    data = nullptr;
 }
+
+/// MPMC 事件队列: 多生产者 (多账户 SPI 线程) + 单消费者 (主线程).
+/// td 模块用此队列, 因多账户同进程, 每账户 1 个 SPI 线程共享队列.
+using TdMpmcQueue = EventQueue<TdEvent, boost::lockfree::queue<TdEvent>>;
+
+using TdMpmcQueuePtr = std::shared_ptr<TdMpmcQueue>;
 
 }  // namespace dztrader::ctp
 

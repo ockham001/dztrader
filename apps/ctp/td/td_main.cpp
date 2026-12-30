@@ -19,7 +19,7 @@ int main(int argc, char* argv[]) {
     // 加载 td section（契约 td-config §6：文件/section 缺失自愈，内容非法致命退出）;
     // prepare 在日志之后、event 通道之前执行, 非法配置仍在打开事件通道前致命退出
     TdConfig td_cfg;
-    return run_gateway_process<TdApi, MpmcQueue>(
+    return run_gateway_process<TdApi, TdMpmcQueue>(
         argc, argv, GatewayInterface::Td, "td",
         [&td_cfg](const GatewayIdentity& identity) {
             try {
@@ -43,7 +43,7 @@ int main(int argc, char* argv[]) {
         // log_config_) 并在工厂内应用配置闭包
         [&td_cfg](const GatewayIdentity& identity,
                   const std::shared_ptr<shm::ChannelMeta>& event_meta,
-                  const std::shared_ptr<MpmcQueue>& event_queue) {
+                  const std::shared_ptr<TdMpmcQueue>& event_queue) {
             auto api = std::make_unique<TdApi>(identity.name(), paths::shm(), event_meta,
                                                event_queue, identity.flow_dir(),
                                                identity.reader_name(), identity.config_path());

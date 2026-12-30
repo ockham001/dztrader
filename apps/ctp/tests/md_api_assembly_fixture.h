@@ -51,10 +51,10 @@
 #include <dztrader/shm/writer.h>
 #include <dztrader/struct.h>
 
-#include "common/ctp_events.h"
 #include "fake_ctp/fake_md_api.h"
 #include "fake_ctp/fake_md_backend.h"
 #include "md/md_api.h"
+#include "md/md_events.h"
 #include "shm_frame_reader.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -196,7 +196,7 @@ protected:
     std::shared_ptr<shm::ChannelMeta> md_meta_;
     std::unique_ptr<shm::NamedSemaphore> event_sem_;
     std::unique_ptr<shm::NamedSemaphore> observer_sem_;
-    SpscQueuePtr queue_;
+    MdSpscQueuePtr queue_;
     std::unique_ptr<shm::MultiWriter> event_writer_;
     std::optional<shm::Reader> observer_reader_;
     std::optional<shm::Reader> md_reader_;
@@ -286,7 +286,7 @@ protected:
 
         event_sem_ = std::make_unique<shm::NamedSemaphore>(reader_name_);
         observer_sem_ = std::make_unique<shm::NamedSemaphore>(observer_name_);
-        queue_ = std::make_shared<SpscQueue>(event_sem_.get(), 4096);
+        queue_ = std::make_shared<MdSpscQueue>(event_sem_.get(), 4096);
         event_writer_ = std::make_unique<shm::MultiWriter>(shm::MultiWriter::create(
             event_meta_, "md_asm_writer_" + dztrader::test::unique_suffix()));
         // Reader 从创建时刻的写位置起读：必须在任何写帧（包括 MdApi 启动快照）之前建好。

@@ -24,7 +24,7 @@
 #include <dztrader/shm/writer.h>
 #include <dztrader/struct.h>
 
-#include "common/ctp_events.h"
+#include "td/td_events.h"
 #include "common/trading_calendar.h"
 #include "td/td_account_session.h"
 #include "td/td_api_pure.h"
@@ -85,7 +85,7 @@ public:
     TdApi(std::string name,
           std::filesystem::path shm_dir,
           std::shared_ptr<shm::ChannelMeta> event_meta,
-          MpmcQueuePtr event_queue,
+          TdMpmcQueuePtr event_queue,
           std::filesystem::path flow_dir,
           std::string reader_name,
           std::filesystem::path cfg_path);
@@ -121,20 +121,19 @@ private:
     void handle_frame(const std::byte* frame);
     /// 实际帧分发逻辑 (由 handle_frame 调用, 异常由外层兜底)
     void handle_frame_inner(const std::byte* frame);
-    /// 从事件队列取出一个 Event, 按 EventType dispatch 到对应 AccountSession on_* 方法
-    void process_event(Event& event);
+    /// 从事件队列取出一个 TdEvent, 按 TdEventType dispatch 到对应 AccountSession on_* 方法
+    void process_event(TdEvent& event);
     /// 模板 dispatch: 类型擦除后按 rsp->account_id 路由到 AccountSession handler, 异常不传播
     /// (仅记日志)。 handler 是 AccountSession 的 on_*(const T&) 方法。rsp 为 nullptr 时跳过。
     template <typename T>
-    void dispatch(Event& event, void (AccountSession::*handler)(const T&));
+    void dispatch(TdEvent& event, void (AccountSession::*handler)(const T&));
     /// 处理 OnFrontConnected / OnFrontDisconnected 事件 (不能用 dispatch<T> 模板,
     /// 因 AccountSession::on_front_connected / on_front_disconnected 签名非 const T&).
     /// 从 td 版本 Field 提取 account_id, find_session 后调用对应 on_front_* 方法。
     /// session 为 null / 异常时记日志 + 释放 data (不传播异常)。
-    void handle_front_event(Event& event);
+    void handle_front_event(TdEvent& event);
     /// 析构时清理队列残留事件, 防止 shutdown 与 SPI 回调竞态导致泄漏。
-    /// 不调用 handler (进程即将退出), 仅按 EventType 释放 data (td 类型走
-    /// AccountSession::delete_event)。
+    /// 不调用 handler (进程即将退出), 仅按 TdEventType 释放 data。
     void drain_event_queue();
     /// 优雅退出: running_=false + disconnect 所有 AccountSession + stop PersistWriter + 保存配置
     void handle_shutdown();
@@ -297,7 +296,7 @@ private:
     std::filesystem::path flow_dir_;                ///< CTP 流文件目录根
     std::string reader_name_;                       ///< SHM 订阅者名
     std::shared_ptr<shm::ChannelMeta> event_meta_;  ///< 事件通道 meta (与 master 共享)
-    MpmcQueuePtr event_queue_;                      ///< SPI -> 主线程事件队列 (MPMC)
+    TdMpmcQueuePtr event_queue_;                    ///< SPI -> 主线程事件队列 (MPMC)
     shm::Reader reader_;                            ///< 事件通道 reader (主线程)
     shm::MultiWriter event_writer_;                 ///< 事件通道 writer (主线程)
     dztrader::core::TimerQueue timer_queue_;        ///< 单线程定时器队列, 主循环 tick()
@@ -363,7 +362,7 @@ private:
 // ============================================================================
 
 template <typename T>
-void TdApi::dispatch(Event& event, void (AccountSession::*handler)(const T&)) {
+void TdApi::dispatch(TdEvent& event, void (AccountSession::*handler)(const T&)) {
     auto* rsp = static_cast<T*>(event.data);
     if (rsp == nullptr) {
         // CTP 回调可能无附加数据, push 端允许 nullptr。nullptr 无需释放, 跳过 handler。

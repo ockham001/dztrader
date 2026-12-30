@@ -16,7 +16,7 @@ namespace dztrader::ctp {
 
 MdSpi::MdSpi(const std::string& name,
              const std::filesystem::path& shm_dir,
-             const SpscQueuePtr& event_queue)
+             const MdSpscQueuePtr& event_queue)
     : md_writer_{shm::SingleWriter::create(
           shm::channel_name(name), shm_dir, std::format("gw.{}", name))},
       event_queue_{event_queue} {
@@ -29,7 +29,7 @@ MdSpi::MdSpi(const std::string& name,
 void MdSpi::OnFrontConnected() {
     SPDLOG_INFO("front connected");
     try {
-        event_queue_->push(EventType::OnFrontConnected,
+        event_queue_->push(MdEventType::OnFrontConnected,
                            new OnFrontConnectedField{.rsp_time = std::chrono::system_clock::now()});
     } catch (std::exception& e) {
         SPDLOG_ERROR("push failed | event=front_connected error=\"{}\"", e.what());
@@ -39,7 +39,7 @@ void MdSpi::OnFrontConnected() {
 void MdSpi::OnFrontDisconnected(int nReason) {
     SPDLOG_WARN("front disconnected | reason={}", nReason);
     try {
-        event_queue_->push(EventType::OnFrontDisconnected,
+        event_queue_->push(MdEventType::OnFrontDisconnected,
                            new OnFrontDisconnectedField{.reason = nReason});
     } catch (std::exception& e) {
         SPDLOG_ERROR("push failed | event=front_disconnected error=\"{}\"", e.what());
@@ -49,7 +49,7 @@ void MdSpi::OnFrontDisconnected(int nReason) {
 void MdSpi::OnHeartBeatWarning(int nTimeLapse) {
     SPDLOG_WARN("heartbeat warning | time_lapse={}", nTimeLapse);
     try {
-        event_queue_->push(EventType::OnHeartbeatWarning,
+        event_queue_->push(MdEventType::OnHeartbeatWarning,
                            new OnHeartBeatWarningField{.time_lapse = nTimeLapse});
     } catch (std::exception& e) {
         SPDLOG_ERROR("push failed | event=heartbeat_warning error=\"{}\"", e.what());
@@ -79,7 +79,7 @@ void MdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
                          nRequestID);
         }
         event_queue_->push(
-            EventType::OnRspUserLogin,
+            MdEventType::OnRspUserLogin,
             new OnRspUserLoginField{
                 .rsp_user_login = pRspUserLogin ? std::make_optional(*pRspUserLogin) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -106,7 +106,7 @@ void MdSpi::OnRspUserLogout(CThostFtdcUserLogoutField* pUserLogout,
             SPDLOG_INFO("logout rsp ok | request_id={} is_last={}", nRequestID, bIsLast);
         }
         event_queue_->push(
-            EventType::OnRspUserLogout,
+            MdEventType::OnRspUserLogout,
             new OnRspUserLogoutField{
                 .user_logout = pUserLogout ? std::make_optional(*pUserLogout) : std::nullopt,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
@@ -126,7 +126,7 @@ void MdSpi::OnRspError(CThostFtdcRspInfoField* pRspInfo, int nRequestID, bool bI
                          nRequestID, bIsLast);
         }
         event_queue_->push(
-            EventType::OnRspError,
+            MdEventType::OnRspError,
             new OnRspErrorField{.rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                                 .request_id = nRequestID,
                                 .is_last = bIsLast});
@@ -151,7 +151,7 @@ void MdSpi::OnRspSubMarketData(CThostFtdcSpecificInstrumentField* pSpecificInstr
                         bIsLast);
         }
         event_queue_->push(
-            EventType::OnRspSubMarketData,
+            MdEventType::OnRspSubMarketData,
             new OnRspSubMarketDataField{
                 .specific_instrument =
                     pSpecificInstrument ? std::make_optional(*pSpecificInstrument) : std::nullopt,
@@ -179,7 +179,7 @@ void MdSpi::OnRspUnSubMarketData(CThostFtdcSpecificInstrumentField* pSpecificIns
                         bIsLast);
         }
         event_queue_->push(
-            EventType::OnRspUnsubMarketData,
+            MdEventType::OnRspUnsubMarketData,
             new OnRspUnSubMarketDataField{
                 .specific_instrument =
                     pSpecificInstrument ? std::make_optional(*pSpecificInstrument) : std::nullopt,

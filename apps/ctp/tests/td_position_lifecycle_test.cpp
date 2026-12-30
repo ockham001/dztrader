@@ -76,7 +76,6 @@
 #include <dztrader/tdstore/trade_db.h>
 #include <dztrader/struct.h>
 
-#include "common/ctp_events.h"
 #include "fake_ctp/fake_ctp_backend.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
@@ -108,7 +107,7 @@ protected:
     /// 登录日装载读取交易库（与 `td_scenario_fixture.h` 同口径；登录链用例需要非空提供者）。
     std::unique_ptr<SQLite::Database> read_db_;
     dztrader::core::TimerQueue timer_queue_;
-    MpmcQueuePtr queue_;
+    TdMpmcQueuePtr queue_;
 
     /// notify_ 收到的通知 (基准查询失败弹窗的唯一出口; 校验 level / popup / 文案).
     struct Notification {
@@ -200,7 +199,7 @@ protected:
         order_id_meta_ = std::make_unique<shm::OrderIdMeta>(
             shm::OrderIdMeta::open_or_create("dz_order_id_pos_test", shm_dir_));
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
-        queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
+        queue_ = std::make_shared<TdMpmcQueue>(sem_.get(), 1024);
 
         writers_.start(dir_);
         read_db_ = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READONLY);

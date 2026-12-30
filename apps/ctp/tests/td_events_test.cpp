@@ -11,7 +11,7 @@ using namespace dztrader::ctp;
 
 namespace {
 
-// 释放计数: 替换全局 operator new/delete, 精确统计 td_delete_event_data
+// 释放计数: 替换全局 operator new/delete, 精确统计 TdEvent::delete_data()
 // 是否对每种类型恰好 delete 一次. 若 switch 漏 case 走 default, 对象不会被释放,
 // 仅凭 e.data == nullptr 的旧断言无法发现 (实现无条件置空).
 std::atomic<bool> g_track_allocations{false};
@@ -20,15 +20,15 @@ std::atomic<int> g_delete_calls{0};
 
 /// 在统计窗口内分配并释放一个事件 data, 断言恰好释放一次.
 template <typename Field>
-void expect_freed_exactly_once(EventType type) {
+void expect_freed_exactly_once(TdEventType type) {
     g_live_allocations.store(0, std::memory_order_relaxed);
     g_delete_calls.store(0, std::memory_order_relaxed);
 
-    Event e{};
+    TdEvent e{};
     e.type = type;
     g_track_allocations.store(true, std::memory_order_relaxed);
     e.data = new Field{};
-    td_delete_event_data(e);
+    e.delete_data();
     g_track_allocations.store(false, std::memory_order_relaxed);
 
     EXPECT_EQ(e.data, nullptr) << "type=" << static_cast<int>(type);
@@ -77,34 +77,34 @@ void operator delete[](void* p, std::size_t) noexcept { tracked_free(p); }
 // ============================================================================
 
 TEST(TdEventsTest, EventTypeValues) {
-    EXPECT_EQ(static_cast<int>(EventType::OnRspAuthenticate), 100);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnOrder), 110);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnTrade), 111);
-    EXPECT_EQ(static_cast<int>(EventType::OnRspTradingAccountPasswordUpdate), 120);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspAuthenticate), 100);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnOrder), 110);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnTrade), 111);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspTradingAccountPasswordUpdate), 120);
     // #932 出入金两方向回调：编号从 123 起追加，不改旧号。
-    EXPECT_EQ(static_cast<int>(EventType::OnRspFromFutureToBankByFuture), 123);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromFutureToBankByFuture), 124);
-    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnBankToFutureByFuture), 125);
-    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnFutureToBankByFuture), 126);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspFromFutureToBankByFuture), 123);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnFromFutureToBankByFuture), 124);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnErrRtnBankToFutureByFuture), 125);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnErrRtnFutureToBankByFuture), 126);
     // #933 转账流水查询响应：127 追加，不改旧号。
-    EXPECT_EQ(static_cast<int>(EventType::OnRspQryTransferSerial), 127);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspQryTransferSerial), 127);
     // #934 银行余额查询三回调：128/129/130 追加，不改旧号。
-    EXPECT_EQ(static_cast<int>(EventType::OnRspQueryBankAccountMoneyByFuture), 128);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnQueryBankBalanceByFuture), 129);
-    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnQueryBankBalanceByFuture), 130);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspQueryBankAccountMoneyByFuture), 128);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnQueryBankBalanceByFuture), 129);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnErrRtnQueryBankBalanceByFuture), 130);
     // #936 银行发起/冲正 10 回调：131-140 追加，不改旧号。
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromBankToFutureByBank), 131);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromFutureToBankByBank), 132);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByBank), 133);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByBank), 134);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByFuture), 135);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByFuture), 136);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByFutureManual), 137);
-    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByFutureManual), 138);
-    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealBankToFutureByFutureManual), 139);
-    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealFutureToBankByFutureManual), 140);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnFromBankToFutureByBank), 131);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnFromFutureToBankByBank), 132);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromBankToFutureByBank), 133);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromFutureToBankByBank), 134);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromBankToFutureByFuture), 135);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromFutureToBankByFuture), 136);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromBankToFutureByFutureManual), 137);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRtnRepealFromFutureToBankByFutureManual), 138);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnErrRtnRepealBankToFutureByFutureManual), 139);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnErrRtnRepealFutureToBankByFutureManual), 140);
     // ADR 0092 Amend 持仓明细查询响应：141 追加（106 已 retired，不复用旧号）。
-    EXPECT_EQ(static_cast<int>(EventType::OnRspQryInvestorPositionDetail), 141);
+    EXPECT_EQ(static_cast<int>(TdEventType::OnRspQryInvestorPositionDetail), 141);
 }
 
 TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
@@ -239,107 +239,90 @@ TEST(TdEventsTest, OnRspAuthenticateFieldLayout) {
     EXPECT_TRUE(f.is_last);
 }
 
-// --- td_delete_event_data 测试 ---
+// --- TdEvent::delete_data 测试 ---
 
 TEST(TdEventsTest, TdDeleteEventDataOnRtnOrder) {
     // 恰好释放一次 (不是"不崩溃"或"指针被置空")
-    expect_freed_exactly_once<OnRtnOrderField>(EventType::OnRtnOrder);
+    expect_freed_exactly_once<OnRtnOrderField>(TdEventType::OnRtnOrder);
 }
 
 TEST(TdEventsTest, TdDeleteEventDataOnUnknown) {
-    Event e{};
-    e.type = EventType::Unknown;
+    TdEvent e{};
+    e.type = TdEventType::Unknown;
     e.data = nullptr;
-    td_delete_event_data(e);  // 不应崩溃, data 保持 nullptr
-    EXPECT_EQ(e.data, nullptr);
-}
-
-// 错误路径: md 类型误传 + 非 nullptr data (Plan 1 审查 Minor 修复)
-TEST(TdEventsTest, TdDeleteEventDataOnMdTypeWithNonNullData) {
-    Event e{};
-    e.type = EventType::OnRspUserLogin;  // md 类型 (值=4), td_delete_event_data 不处理
-    // 分配一个占位指针 (不实际使用, 仅验证不崩溃且 data 被置 nullptr)
-    // 注意: td_delete_event_data 对 md 类型走 default 分支, 不 delete, 但置 nullptr
-    // 为避免内存泄漏, 用 new int 然后在调用前保存指针
-    int* leaked = new int(42);
-    e.data = leaked;
-    td_delete_event_data(e);
-    // td_delete_event_data 不释放 md 类型数据, 但会置 e.data=nullptr
-    // 调用方应负责释放 md 类型数据 (通过 Event::delete_data())
-    // 此处手动释放避免泄漏
-    delete leaked;
+    e.delete_data();  // 不应崩溃, data 保持 nullptr
     EXPECT_EQ(e.data, nullptr);
 }
 
 // 所有 TD 类型均恰好释放一次 (批量验证; 漏 case 会泄漏并在此失败)
 TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
-    expect_freed_exactly_once<OnRspAuthenticateField>(EventType::OnRspAuthenticate);
-    expect_freed_exactly_once<OnRspTdUserLoginField>(EventType::OnRspTdUserLogin);
+    expect_freed_exactly_once<OnRspAuthenticateField>(TdEventType::OnRspAuthenticate);
+    expect_freed_exactly_once<OnRspTdUserLoginField>(TdEventType::OnRspTdUserLogin);
     expect_freed_exactly_once<OnRspSettlementInfoConfirmField>(
-        EventType::OnRspSettlementInfoConfirm);
-    expect_freed_exactly_once<OnRspQryInstrumentField>(EventType::OnRspQryInstrument);
-    expect_freed_exactly_once<OnRspQryTradingAccountField>(EventType::OnRspQryTradingAccount);
-    expect_freed_exactly_once<OnRspQryInvestorPositionField>(EventType::OnRspQryInvestorPosition);
+        TdEventType::OnRspSettlementInfoConfirm);
+    expect_freed_exactly_once<OnRspQryInstrumentField>(TdEventType::OnRspQryInstrument);
+    expect_freed_exactly_once<OnRspQryTradingAccountField>(TdEventType::OnRspQryTradingAccount);
+    expect_freed_exactly_once<OnRspQryInvestorPositionField>(TdEventType::OnRspQryInvestorPosition);
     expect_freed_exactly_once<OnRspQryInvestorPositionDetailField>(
-        EventType::OnRspQryInvestorPositionDetail);
-    expect_freed_exactly_once<OnRspQryOrderField>(EventType::OnRspQryOrder);
+        TdEventType::OnRspQryInvestorPositionDetail);
+    expect_freed_exactly_once<OnRspQryOrderField>(TdEventType::OnRspQryOrder);
     // #933 新事件类型：delete_data 必须恰好释放一次。
-    expect_freed_exactly_once<OnRspQryTransferSerialField>(EventType::OnRspQryTransferSerial);
-    expect_freed_exactly_once<OnRtnOrderField>(EventType::OnRtnOrder);
-    expect_freed_exactly_once<OnRtnTradeField>(EventType::OnRtnTrade);
-    expect_freed_exactly_once<OnRspOrderInsertField>(EventType::OnRspOrderInsert);
-    expect_freed_exactly_once<OnRspOrderActionField>(EventType::OnRspOrderAction);
-    expect_freed_exactly_once<OnErrRtnOrderInsertField>(EventType::OnErrRtnOrderInsert);
-    expect_freed_exactly_once<OnErrRtnOrderActionField>(EventType::OnErrRtnOrderAction);
+    expect_freed_exactly_once<OnRspQryTransferSerialField>(TdEventType::OnRspQryTransferSerial);
+    expect_freed_exactly_once<OnRtnOrderField>(TdEventType::OnRtnOrder);
+    expect_freed_exactly_once<OnRtnTradeField>(TdEventType::OnRtnTrade);
+    expect_freed_exactly_once<OnRspOrderInsertField>(TdEventType::OnRspOrderInsert);
+    expect_freed_exactly_once<OnRspOrderActionField>(TdEventType::OnRspOrderAction);
+    expect_freed_exactly_once<OnErrRtnOrderInsertField>(TdEventType::OnErrRtnOrderInsert);
+    expect_freed_exactly_once<OnErrRtnOrderActionField>(TdEventType::OnErrRtnOrderAction);
     expect_freed_exactly_once<OnRspFromBankToFutureByFutureField>(
-        EventType::OnRspFromBankToFutureByFuture);
+        TdEventType::OnRspFromBankToFutureByFuture);
     expect_freed_exactly_once<OnRtnFromBankToFutureByFutureField>(
-        EventType::OnRtnFromBankToFutureByFuture);
+        TdEventType::OnRtnFromBankToFutureByFuture);
     expect_freed_exactly_once<OnRspFromFutureToBankByFutureField>(
-        EventType::OnRspFromFutureToBankByFuture);
+        TdEventType::OnRspFromFutureToBankByFuture);
     expect_freed_exactly_once<OnRtnFromFutureToBankByFutureField>(
-        EventType::OnRtnFromFutureToBankByFuture);
+        TdEventType::OnRtnFromFutureToBankByFuture);
     expect_freed_exactly_once<OnErrRtnBankToFutureByFutureField>(
-        EventType::OnErrRtnBankToFutureByFuture);
+        TdEventType::OnErrRtnBankToFutureByFuture);
     expect_freed_exactly_once<OnErrRtnFutureToBankByFutureField>(
-        EventType::OnErrRtnFutureToBankByFuture);
+        TdEventType::OnErrRtnFutureToBankByFuture);
     // #934 银行余额查询三事件：delete_data 必须恰好释放一次。
     expect_freed_exactly_once<OnRspQueryBankAccountMoneyByFutureField>(
-        EventType::OnRspQueryBankAccountMoneyByFuture);
+        TdEventType::OnRspQueryBankAccountMoneyByFuture);
     expect_freed_exactly_once<OnRtnQueryBankBalanceByFutureField>(
-        EventType::OnRtnQueryBankBalanceByFuture);
+        TdEventType::OnRtnQueryBankBalanceByFuture);
     expect_freed_exactly_once<OnErrRtnQueryBankBalanceByFutureField>(
-        EventType::OnErrRtnQueryBankBalanceByFuture);
+        TdEventType::OnErrRtnQueryBankBalanceByFuture);
     // #936 银行发起/冲正 10 事件：delete_data 必须恰好释放一次。
     expect_freed_exactly_once<OnRtnFromBankToFutureByBankField>(
-        EventType::OnRtnFromBankToFutureByBank);
+        TdEventType::OnRtnFromBankToFutureByBank);
     expect_freed_exactly_once<OnRtnFromFutureToBankByBankField>(
-        EventType::OnRtnFromFutureToBankByBank);
+        TdEventType::OnRtnFromFutureToBankByBank);
     expect_freed_exactly_once<OnRtnRepealFromBankToFutureByBankField>(
-        EventType::OnRtnRepealFromBankToFutureByBank);
+        TdEventType::OnRtnRepealFromBankToFutureByBank);
     expect_freed_exactly_once<OnRtnRepealFromFutureToBankByBankField>(
-        EventType::OnRtnRepealFromFutureToBankByBank);
+        TdEventType::OnRtnRepealFromFutureToBankByBank);
     expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureField>(
-        EventType::OnRtnRepealFromBankToFutureByFuture);
+        TdEventType::OnRtnRepealFromBankToFutureByFuture);
     expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureField>(
-        EventType::OnRtnRepealFromFutureToBankByFuture);
+        TdEventType::OnRtnRepealFromFutureToBankByFuture);
     expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureManualField>(
-        EventType::OnRtnRepealFromBankToFutureByFutureManual);
+        TdEventType::OnRtnRepealFromBankToFutureByFutureManual);
     expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureManualField>(
-        EventType::OnRtnRepealFromFutureToBankByFutureManual);
+        TdEventType::OnRtnRepealFromFutureToBankByFutureManual);
     expect_freed_exactly_once<OnErrRtnRepealBankToFutureByFutureManualField>(
-        EventType::OnErrRtnRepealBankToFutureByFutureManual);
+        TdEventType::OnErrRtnRepealBankToFutureByFutureManual);
     expect_freed_exactly_once<OnErrRtnRepealFutureToBankByFutureManualField>(
-        EventType::OnErrRtnRepealFutureToBankByFutureManual);
-    expect_freed_exactly_once<OnRspUserPasswordUpdateField>(EventType::OnRspUserPasswordUpdate);
+        TdEventType::OnErrRtnRepealFutureToBankByFutureManual);
+    expect_freed_exactly_once<OnRspUserPasswordUpdateField>(TdEventType::OnRspUserPasswordUpdate);
     expect_freed_exactly_once<OnRspTradingAccountPasswordUpdateField>(
-        EventType::OnRspTradingAccountPasswordUpdate);
-    expect_freed_exactly_once<OnRspErrorTdField>(EventType::OnRspErrorTd);
+        TdEventType::OnRspTradingAccountPasswordUpdate);
+    expect_freed_exactly_once<OnRspErrorTdField>(TdEventType::OnRspErrorTd);
 }
 
-// td 版本 FrontConnected/Disconnected (含 account_id) 不能走 md 的 Event::delete_data,
-// 必须由 td_delete_event_data 释放; 这是该函数存在的首要特例.
+// td 版本 FrontConnected/Disconnected (含 account_id) 由 TdEvent::delete_data 释放,
+// 与行情源侧同名枚举值对应的 Field 类型分离.
 TEST(TdEventsTest, TdDeleteEventDataFrontConnectedAndDisconnected) {
-    expect_freed_exactly_once<OnTdFrontConnectedField>(EventType::OnFrontConnected);
-    expect_freed_exactly_once<OnTdFrontDisconnectedField>(EventType::OnFrontDisconnected);
+    expect_freed_exactly_once<OnTdFrontConnectedField>(TdEventType::OnFrontConnected);
+    expect_freed_exactly_once<OnTdFrontDisconnectedField>(TdEventType::OnFrontDisconnected);
 }

@@ -54,7 +54,7 @@ const char* md_config_op_label(dztrader::platform::CtpMdConfigOp op) {
 MdApi::MdApi(const std::string& name,
              const std::filesystem::path& ch_md_shm_dir,
              const std::shared_ptr<shm::ChannelMeta>& ch_event_meta,
-             const SpscQueuePtr& event_queue,
+             const MdSpscQueuePtr& event_queue,
              const std::filesystem::path& flow_dir,
              const std::string& reader_name,
              const std::filesystem::path& cfg_path,
@@ -131,7 +131,7 @@ void MdApi::run() {
                 handle_frame(frame);
             }
             for (; m < 32; ++m) {
-                Event event;
+                MdEvent event;
                 if (!event_queue_->pop(event)) {
                     break;
                 }
@@ -174,30 +174,30 @@ void MdApi::run() {
     SPDLOG_INFO("{} run loop exited", name_);
 }
 
-void MdApi::dispatch_ctp_event(Event& event) {
+void MdApi::dispatch_ctp_event(MdEvent& event) {
     switch (event.type) {
-        case EventType::OnFrontConnected:
+        case MdEventType::OnFrontConnected:
             dispatch<OnFrontConnectedField>(event, &MdApi::on_front_connected);
             break;
-        case EventType::OnFrontDisconnected:
+        case MdEventType::OnFrontDisconnected:
             dispatch<OnFrontDisconnectedField>(event, &MdApi::on_front_disconnected);
             break;
-        case EventType::OnHeartbeatWarning:
+        case MdEventType::OnHeartbeatWarning:
             dispatch<OnHeartBeatWarningField>(event, &MdApi::on_heartbeat_warning);
             break;
-        case EventType::OnRspUserLogin:
+        case MdEventType::OnRspUserLogin:
             dispatch<OnRspUserLoginField>(event, &MdApi::on_rsp_user_login);
             break;
-        case EventType::OnRspError:
+        case MdEventType::OnRspError:
             dispatch<OnRspErrorField>(event, &MdApi::on_rsp_error);
             break;
-        case EventType::OnRspSubMarketData:
+        case MdEventType::OnRspSubMarketData:
             dispatch<OnRspSubMarketDataField>(event, &MdApi::on_rsp_sub_market_data);
             break;
-        case EventType::OnRspUnsubMarketData:
+        case MdEventType::OnRspUnsubMarketData:
             dispatch<OnRspUnSubMarketDataField>(event, &MdApi::on_rsp_unsub_market_data);
             break;
-        case EventType::OnRspUserLogout:
+        case MdEventType::OnRspUserLogout:
             dispatch<OnRspUserLogoutField>(event, &MdApi::on_rsp_user_logout);
             break;
         default:
@@ -230,10 +230,10 @@ MdApi::~MdApi() {
 }
 
 void MdApi::drain_event_queue() {
-    Event event;
+    MdEvent event;
     while (event_queue_->pop(event)) {
         // Unknown 类型的 data 无法确定构造类型, delete_data 不释放, 记日志。
-        if (event.type == EventType::Unknown) {
+        if (event.type == MdEventType::Unknown) {
             SPDLOG_WARN("leak event data on drain | type=Unknown");
         }
         event.delete_data();

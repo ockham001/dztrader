@@ -57,7 +57,7 @@ void stop_persist_writer(std::unique_ptr<PersistWriter>& writer, std::string_vie
 TdApi::TdApi(std::string name,
              std::filesystem::path shm_dir,
              std::shared_ptr<shm::ChannelMeta> event_meta,
-             MpmcQueuePtr event_queue,
+             TdMpmcQueuePtr event_queue,
              std::filesystem::path flow_dir,
              std::string reader_name,
              std::filesystem::path cfg_path)
@@ -229,7 +229,7 @@ void TdApi::run() {
             }
             // 批量处理 SPI 事件 (最多 32 个), 避免定时器饿死
             for (; m < 32; ++m) {
-                Event event;
+                TdEvent event;
                 if (!event_queue_->pop(event)) {
                     break;
                 }
@@ -287,14 +287,10 @@ void TdApi::run() {
 
 void TdApi::drain_event_queue() {
     // 析构时清理队列残留事件, 防止 shutdown 与 SPI 回调竞态导致泄漏。
-    // 不调用 handler (进程即将退出), 仅按 EventType 释放 data。
-    // AccountSession::delete_event 内部按 type 路由:
-    //   - td 类型 (>=100) -> td_delete_event_data
-    //   - md 类型 (0-13)  -> Event::delete_data (兜底, td 进程不应收到 md 事件)
-    //   - data 为 nullptr 时 no-op
-    Event event;
+    // 不调用 handler (进程即将退出), 仅按 TdEventType 释放 data (data 为 nullptr 时 no-op)。
+    TdEvent event;
     while (event_queue_->pop(event)) {
-        AccountSession::delete_event(event);
+        event.delete_data();
     }
 }
 
@@ -473,168 +469,168 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
     }
 }
 
-void TdApi::process_event(Event& event) {
-    // 设计 §1.1 多账户路由: 按 EventType 路由到对应 AccountSession on_* 方法
+void TdApi::process_event(TdEvent& event) {
+    // 设计 §1.1 多账户路由: 按 TdEventType 路由到对应 AccountSession on_* 方法
     // - OnFrontConnected / OnFrontDisconnected: 用 td 版本 Field (含 account_id), 但
     //   AccountSession::on_front_connected / on_front_disconnected 签名非 const T&,
     //   不能用 dispatch<T> 模板, 单独走 handle_front_event 辅助
-    // - td 类型 (100+): dispatch<T> 模板按 rsp->account_id 路由
-    // - md 类型 (3, 4-13): td 进程不应收到, 兜底释放防泄漏
+    // - 其余 td 事件: dispatch<T> 模板按 rsp->account_id 路由
+    // - Unknown / 未处理类型: 兜底释放防泄漏
     switch (event.type) {
-        case EventType::OnFrontConnected:
-        case EventType::OnFrontDisconnected:
+        case TdEventType::OnFrontConnected:
+        case TdEventType::OnFrontDisconnected:
             handle_front_event(event);
             return;
-        case EventType::OnRspAuthenticate:
+        case TdEventType::OnRspAuthenticate:
             dispatch<OnRspAuthenticateField>(event, &AccountSession::on_rsp_authenticate);
             return;
-        case EventType::OnRspTdUserLogin:
+        case TdEventType::OnRspTdUserLogin:
             dispatch<OnRspTdUserLoginField>(event, &AccountSession::on_rsp_user_login);
             return;
-        case EventType::OnRspSettlementInfoConfirm:
+        case TdEventType::OnRspSettlementInfoConfirm:
             dispatch<OnRspSettlementInfoConfirmField>(event,
                                                       &AccountSession::on_rsp_settlement_confirm);
             return;
-        case EventType::OnRspQryInstrument:
+        case TdEventType::OnRspQryInstrument:
             dispatch<OnRspQryInstrumentField>(event, &AccountSession::on_rsp_qry_instrument);
             return;
-        case EventType::OnRspQrySettlementInfo:
+        case TdEventType::OnRspQrySettlementInfo:
             dispatch<OnRspQrySettlementInfoField>(event,
                                                   &AccountSession::on_rsp_qry_settlement_info);
             return;
-        case EventType::OnRtnOrder:
+        case TdEventType::OnRtnOrder:
             dispatch<OnRtnOrderField>(event, &AccountSession::on_rtn_order);
             return;
-        case EventType::OnRtnTrade:
+        case TdEventType::OnRtnTrade:
             dispatch<OnRtnTradeField>(event, &AccountSession::on_rtn_trade);
             return;
         // C5: 补齐缺失的 SPI 事件 dispatch (AccountSession::on_* 已实现)
-        case EventType::OnRspQryOrder:
+        case TdEventType::OnRspQryOrder:
             dispatch<OnRspQryOrderField>(event, &AccountSession::on_rsp_qry_order);
             return;
-        case EventType::OnRspQryTradingAccount:
+        case TdEventType::OnRspQryTradingAccount:
             dispatch<OnRspQryTradingAccountField>(event,
                                                   &AccountSession::on_rsp_qry_trading_account);
             return;
-        case EventType::OnRspQryTransferSerial:
+        case TdEventType::OnRspQryTransferSerial:
             dispatch<OnRspQryTransferSerialField>(event,
                                                   &AccountSession::on_rsp_qry_transfer_serial);
             return;
-        case EventType::OnRspQryInvestorPosition:
+        case TdEventType::OnRspQryInvestorPosition:
             dispatch<OnRspQryInvestorPositionField>(event,
                                                     &AccountSession::on_rsp_qry_investor_position);
             return;
-        case EventType::OnRspQryInvestorPositionDetail:
+        case TdEventType::OnRspQryInvestorPositionDetail:
             dispatch<OnRspQryInvestorPositionDetailField>(
                 event, &AccountSession::on_rsp_qry_investor_position_detail);
             return;
-        case EventType::OnRspErrorTd:
+        case TdEventType::OnRspErrorTd:
             dispatch<OnRspErrorTdField>(event, &AccountSession::on_rsp_error);
             return;
-        case EventType::OnRspOrderInsert:
+        case TdEventType::OnRspOrderInsert:
             dispatch<OnRspOrderInsertField>(event, &AccountSession::on_rsp_order_insert);
             return;
-        case EventType::OnRspOrderAction:
+        case TdEventType::OnRspOrderAction:
             dispatch<OnRspOrderActionField>(event, &AccountSession::on_rsp_order_action);
             return;
-        case EventType::OnErrRtnOrderInsert:
+        case TdEventType::OnErrRtnOrderInsert:
             dispatch<OnErrRtnOrderInsertField>(event, &AccountSession::on_err_rtn_order_insert);
             return;
-        case EventType::OnErrRtnOrderAction:
+        case TdEventType::OnErrRtnOrderAction:
             dispatch<OnErrRtnOrderActionField>(event, &AccountSession::on_err_rtn_order_action);
             return;
-        case EventType::OnRspFromBankToFutureByFuture:
+        case TdEventType::OnRspFromBankToFutureByFuture:
             dispatch<OnRspFromBankToFutureByFutureField>(event, &AccountSession::on_rsp_transfer);
             return;
-        case EventType::OnRtnFromBankToFutureByFuture:
+        case TdEventType::OnRtnFromBankToFutureByFuture:
             dispatch<OnRtnFromBankToFutureByFutureField>(event, &AccountSession::on_rtn_transfer);
             return;
-        case EventType::OnRspFromFutureToBankByFuture:
+        case TdEventType::OnRspFromFutureToBankByFuture:
             dispatch<OnRspFromFutureToBankByFutureField>(event,
                                                          &AccountSession::on_rsp_future_to_bank);
             return;
-        case EventType::OnRtnFromFutureToBankByFuture:
+        case TdEventType::OnRtnFromFutureToBankByFuture:
             dispatch<OnRtnFromFutureToBankByFutureField>(event,
                                                          &AccountSession::on_rtn_future_to_bank);
             return;
-        case EventType::OnErrRtnBankToFutureByFuture:
+        case TdEventType::OnErrRtnBankToFutureByFuture:
             dispatch<OnErrRtnBankToFutureByFutureField>(event,
                                                         &AccountSession::on_err_rtn_bank_to_future);
             return;
-        case EventType::OnErrRtnFutureToBankByFuture:
+        case TdEventType::OnErrRtnFutureToBankByFuture:
             dispatch<OnErrRtnFutureToBankByFutureField>(event,
                                                         &AccountSession::on_err_rtn_future_to_bank);
             return;
-        case EventType::OnRspQueryBankAccountMoneyByFuture:
+        case TdEventType::OnRspQueryBankAccountMoneyByFuture:
             dispatch<OnRspQueryBankAccountMoneyByFutureField>(event,
                                                               &AccountSession::on_rsp_bank_balance);
             return;
-        case EventType::OnRtnQueryBankBalanceByFuture:
+        case TdEventType::OnRtnQueryBankBalanceByFuture:
             dispatch<OnRtnQueryBankBalanceByFutureField>(event,
                                                          &AccountSession::on_rtn_bank_balance);
             return;
-        case EventType::OnErrRtnQueryBankBalanceByFuture:
+        case TdEventType::OnErrRtnQueryBankBalanceByFuture:
             dispatch<OnErrRtnQueryBankBalanceByFutureField>(
                 event, &AccountSession::on_err_rtn_bank_balance);
             return;
         // #936 银行发起/冲正 10 回调（只作外部资金变化事件源：置脏 + 通知）
-        case EventType::OnRtnFromBankToFutureByBank:
+        case TdEventType::OnRtnFromBankToFutureByBank:
             dispatch<OnRtnFromBankToFutureByBankField>(
                 event, &AccountSession::on_rtn_bank_to_future_by_bank);
             return;
-        case EventType::OnRtnFromFutureToBankByBank:
+        case TdEventType::OnRtnFromFutureToBankByBank:
             dispatch<OnRtnFromFutureToBankByBankField>(
                 event, &AccountSession::on_rtn_future_to_bank_by_bank);
             return;
-        case EventType::OnRtnRepealFromBankToFutureByBank:
+        case TdEventType::OnRtnRepealFromBankToFutureByBank:
             dispatch<OnRtnRepealFromBankToFutureByBankField>(
                 event, &AccountSession::on_rtn_repeal_bank_to_future_by_bank);
             return;
-        case EventType::OnRtnRepealFromFutureToBankByBank:
+        case TdEventType::OnRtnRepealFromFutureToBankByBank:
             dispatch<OnRtnRepealFromFutureToBankByBankField>(
                 event, &AccountSession::on_rtn_repeal_future_to_bank_by_bank);
             return;
-        case EventType::OnRtnRepealFromBankToFutureByFuture:
+        case TdEventType::OnRtnRepealFromBankToFutureByFuture:
             dispatch<OnRtnRepealFromBankToFutureByFutureField>(
                 event, &AccountSession::on_rtn_repeal_bank_to_future_by_future);
             return;
-        case EventType::OnRtnRepealFromFutureToBankByFuture:
+        case TdEventType::OnRtnRepealFromFutureToBankByFuture:
             dispatch<OnRtnRepealFromFutureToBankByFutureField>(
                 event, &AccountSession::on_rtn_repeal_future_to_bank_by_future);
             return;
-        case EventType::OnRtnRepealFromBankToFutureByFutureManual:
+        case TdEventType::OnRtnRepealFromBankToFutureByFutureManual:
             dispatch<OnRtnRepealFromBankToFutureByFutureManualField>(
                 event, &AccountSession::on_rtn_repeal_bank_to_future_by_future_manual);
             return;
-        case EventType::OnRtnRepealFromFutureToBankByFutureManual:
+        case TdEventType::OnRtnRepealFromFutureToBankByFutureManual:
             dispatch<OnRtnRepealFromFutureToBankByFutureManualField>(
                 event, &AccountSession::on_rtn_repeal_future_to_bank_by_future_manual);
             return;
-        case EventType::OnErrRtnRepealBankToFutureByFutureManual:
+        case TdEventType::OnErrRtnRepealBankToFutureByFutureManual:
             dispatch<OnErrRtnRepealBankToFutureByFutureManualField>(
                 event, &AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual);
             return;
-        case EventType::OnErrRtnRepealFutureToBankByFutureManual:
+        case TdEventType::OnErrRtnRepealFutureToBankByFutureManual:
             dispatch<OnErrRtnRepealFutureToBankByFutureManualField>(
                 event, &AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual);
             return;
-        case EventType::OnRspUserPasswordUpdate:
+        case TdEventType::OnRspUserPasswordUpdate:
             dispatch<OnRspUserPasswordUpdateField>(event,
                                                    &AccountSession::on_rsp_user_password_update);
             return;
-        case EventType::OnRspTradingAccountPasswordUpdate:
+        case TdEventType::OnRspTradingAccountPasswordUpdate:
             dispatch<OnRspTradingAccountPasswordUpdateField>(
                 event, &AccountSession::on_rsp_trading_account_password_update);
             return;
         default:
-            // md 类型 (3, 4-13) td 进程不应收到, 兜底释放防泄漏
+            // 未处理类型 (Unknown 等) 兜底释放防泄漏
             SPDLOG_WARN("unexpected event in td | type={}", static_cast<int>(event.type));
-            AccountSession::delete_event(event);
+            event.delete_data();
             return;
     }
 }
 
-void TdApi::handle_front_event(Event& event) {
+void TdApi::handle_front_event(TdEvent& event) {
     // OnFrontConnected / OnFrontDisconnected 用 td 版本 Field (含 account_id)
     // AccountSession::on_front_connected() 无参数, on_front_disconnected(int reason) 非 const T&
     // 不能用 dispatch<T> 模板, 单独处理
@@ -644,7 +640,7 @@ void TdApi::handle_front_event(Event& event) {
     }
     std::string account_id;
     int reason = 0;
-    if (event.type == EventType::OnFrontConnected) {
+    if (event.type == TdEventType::OnFrontConnected) {
         auto* f = static_cast<OnTdFrontConnectedField*>(event.data);
         account_id = f->account_id;
     } else {
@@ -656,13 +652,13 @@ void TdApi::handle_front_event(Event& event) {
     if (session == nullptr) {
         SPDLOG_WARN("front event for unknown account | type={} account={}",
                     magic_enum::enum_name(event.type), account_id);
-        AccountSession::delete_event(event);
+        event.delete_data();
         return;
     }
     // 捕获 handler 前状态, 用于 Ready 翻转检测 (设计 §5.8 健康度广播)
     TdState before = session->state();
     try {
-        if (event.type == EventType::OnFrontConnected) {
+        if (event.type == TdEventType::OnFrontConnected) {
             session->on_front_connected();
         } else {
             session->on_front_disconnected(reason);
@@ -694,7 +690,7 @@ void TdApi::handle_front_event(Event& event) {
     } catch (...) {
         SPDLOG_ERROR("account status push failed | account={} error=unknown_exception", account_id);
     }
-    AccountSession::delete_event(event);
+    event.delete_data();
 }
 
 void TdApi::handle_shutdown() {
