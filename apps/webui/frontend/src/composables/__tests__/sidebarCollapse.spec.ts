@@ -49,9 +49,36 @@ describe('sidebarCollapse 持久化纯函数（#1305）', () => {
     }
     expect(readSidebarCollapsed(1, throwing)).toBe(false)
     expect(() => writeSidebarCollapsed(true, 1, throwing)).not.toThrow()
-    // 缺省 storage = localStorage：不可用 / 抛错时读回落展开、写不抛
+    // 显式 storage = null（不持久化）：读恒展开、写 no-op；抛错 storage 也不外泄异常
     expect(readSidebarCollapsed(1, null)).toBe(false)
     expect(() => writeSidebarCollapsed(true, 1, null)).not.toThrow()
+  })
+
+  it('缺省 storage 走 window.localStorage；localStorage 访问抛错时读回落展开、写不抛', () => {
+    const storage = fakeStorage()
+    const original = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    Object.defineProperty(window, 'localStorage', { value: storage, configurable: true })
+    try {
+      // 不传 storage 时使用默认 window.localStorage
+      writeSidebarCollapsed(true, 5)
+      expect(storage.map.get('dztrader:sidebar-collapsed:v1:5')).toBe('1')
+      expect(readSidebarCollapsed(5)).toBe(true)
+      // 显式 null 仍不持久化（即使本地存储里有值）
+      expect(readSidebarCollapsed(5, null)).toBe(false)
+    } finally {
+      if (original) Object.defineProperty(window, 'localStorage', original)
+    }
+
+    Object.defineProperty(window, 'localStorage', {
+      get: () => { throw new Error('denied') },
+      configurable: true,
+    })
+    try {
+      expect(readSidebarCollapsed(5)).toBe(false)
+      expect(() => writeSidebarCollapsed(true, 5)).not.toThrow()
+    } finally {
+      if (original) Object.defineProperty(window, 'localStorage', original)
+    }
   })
 
   it('写：写当前用户键、不污染其它用户，写后读回同值', () => {

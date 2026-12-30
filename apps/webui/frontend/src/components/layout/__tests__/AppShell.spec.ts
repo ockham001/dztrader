@@ -186,6 +186,22 @@ describe('AppShell 侧栏折叠持久化（#1305）', () => {
     b.unmount()
   })
 
+  it('挂载后 restoreUser 才补上用户身份时，按该用户键重新读取折叠偏好（刷新时序）', async () => {
+    localStorage.setItem(`${STORAGE_KEY}:9`, '1')
+    // 初始挂载时 auth.user 为空（App.vue 的 onMounted restoreUser 尚未执行）
+    const wrapper = await mountShell()
+    expect(wrapper.findComponent(SidebarStub).props('collapsed')).toBe(false)
+    expect(localStorage.getItem(`${STORAGE_KEY}:9`)).toBe('1')
+
+    setTestUser(9)
+    await nextTick()
+    expect(wrapper.findComponent(SidebarStub).props('collapsed')).toBe(true)
+    expect(wrapper.find('.app-shell').classes()).toContain('sidebar-collapsed')
+    // 读取恢复不写存储
+    expect(localStorage.getItem(`${STORAGE_KEY}:9`)).toBe('1')
+    wrapper.unmount()
+  })
+
   it('移动端不使用 / 不持久化折叠态：已存偏好不应用，折叠事件不改变状态也不写存储', async () => {
     setTestUser(7)
     localStorage.setItem(`${STORAGE_KEY}:7`, '1')
