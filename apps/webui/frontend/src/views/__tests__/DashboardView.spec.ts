@@ -2949,9 +2949,9 @@ describe('DashboardView', () => {
       })
     })
 
-    // ===== #1231：持仓表两列冻结、动态偏移、Close 图标与固定核心列列宽引擎 =====
+    // ===== #1231：持仓表两列冻结、动态偏移与固定核心列列宽引擎；#1305：不匹配图标改 warning-fill =====
     // 父 spec #1228；字面期望值独立于被测实现（复用 expectedAdaptiveWidth oracle，不调用新 helper）。
-    describe('#1231 持仓表双列冻结、Close 图标与固定核心列列宽', () => {
+    describe('#1231/#1305 持仓表双列冻结、warning-fill 图标与固定核心列列宽', () => {
       const CORE_KEYS = ['instrument', 'diff', 'accountNet', 'strategyNet'] as const
       type CoreKey = (typeof CORE_KEYS)[number]
       const CORE_LABELS = ['合约代码', '持仓差值', '账户净仓', '策略净仓'] as const
@@ -3119,7 +3119,7 @@ describe('DashboardView', () => {
         w.unmount()
       })
 
-      it('不匹配图标：非零差值与 Unknown 方向改用内置 Close 叉号（不是 warning_line / 文本 ×），警示类/data-test/title/图标在左不变；合约格无图标', async () => {
+      it('不匹配图标：非零差值与 Unknown 方向改用内置 warning-fill 实心警示三角（12px，不是 Close / warning_line / 文本 ×），警示类/data-test/title/图标在左不变；合约格无图标', async () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
           position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
           position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Unknown', volume: 4, seq: 11 }),
@@ -3151,8 +3151,11 @@ describe('DashboardView', () => {
         expect(rbWarning.classes()).toContain('position-diff-warning-icon')
         const rbIcon = rbWarning.get('.icon')
         const rbIconStyle = rbIcon.attributes('style') ?? ''
-        expect(rbIconStyle).toContain('/icons/builtin/Close.svg')
+        expect(rbIconStyle).toContain('/icons/builtin/warning-fill.svg')
+        expect(rbIconStyle).not.toContain('/icons/builtin/Close.svg')
         expect(rbIconStyle).not.toContain('warning_line')
+        expect(rbIconStyle).toContain('width: 12px')
+        expect(rbIconStyle).toContain('height: 12px')
         // 图标在差值文本左侧（DOM 顺序：图标 span 是文本容器首个子元素）
         expect(rbDiff.get('.ds-table__cell-text').element.firstElementChild)
           .toBe(rbWarning.element)
@@ -3174,8 +3177,11 @@ describe('DashboardView', () => {
         const agWarning = agDiff.get('[data-test="position-row-diff-warning"]')
         expect(agWarning.classes()).toContain('position-diff-warning-icon')
         const agIconStyle = agWarning.get('.icon').attributes('style') ?? ''
-        expect(agIconStyle).toContain('/icons/builtin/Close.svg')
+        expect(agIconStyle).toContain('/icons/builtin/warning-fill.svg')
+        expect(agIconStyle).not.toContain('/icons/builtin/Close.svg')
         expect(agIconStyle).not.toContain('warning_line')
+        expect(agIconStyle).toContain('width: 12px')
+        expect(agIconStyle).toContain('height: 12px')
         expect(agDiff.get('.ds-table__cell-text').element.firstElementChild).toBe(agWarning.element)
         expect(agRow.get('[data-test="position-row-instrument"]').find('.icon').exists()).toBe(false)
         w.unmount()

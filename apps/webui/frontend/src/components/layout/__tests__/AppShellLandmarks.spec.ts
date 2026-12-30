@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss, { type Root } from 'postcss'
 import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 
 // #380 地标与 skip link（壳层 a11y 结构）
 //
@@ -99,6 +100,7 @@ function hiddenOffsetPercent(body: string | null): number | null {
 // ---- 挂载（沿用 AppShell.spec.ts 的 matchMedia / wsClient 桩）----
 
 let mockWidth = 1200
+let pinia: ReturnType<typeof createPinia>
 
 vi.mock('@/composables/wsClient', () => ({
   useWebSocket: () => ({
@@ -114,6 +116,10 @@ vi.mock('@/composables/wsClient', () => ({
 }))
 
 beforeEach(() => {
+  // #1305：AppShell 读取按用户持久化的侧栏折叠偏好（useAuthStore），需要激活的 Pinia
+  pinia = createPinia()
+  setActivePinia(pinia)
+  localStorage.clear()
   mockWidth = 1200
   vi.stubGlobal('matchMedia', (q: string) => ({
     media: q,
@@ -147,7 +153,7 @@ const PAGE_WITH_HEADER = '<div class="page-stub"><header class="page-header"><h1
 async function mountShell(slot = '<div class="test-slot">content</div>') {
   const { default: Shell } = await import('../AppShell.vue')
   return mount(Shell, {
-    global: { stubs: { Sidebar: true, Topbar: TopbarStub, teleport: true } },
+    global: { plugins: [pinia], stubs: { Sidebar: true, Topbar: TopbarStub, teleport: true } },
     slots: { default: slot },
     attachTo: document.body,
   })

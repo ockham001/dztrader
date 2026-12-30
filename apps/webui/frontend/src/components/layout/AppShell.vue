@@ -4,14 +4,23 @@ import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import { useWebSocket } from '@/composables/wsClient'
 import { useBreakpoint } from '@/composables/useBreakpoint'
+import { useAuthStore } from '@/stores/auth'
+import { readSidebarCollapsed, writeSidebarCollapsed } from '@/composables/sidebarCollapse'
 
 // P5-T2 布局机制归一（CSS 主导）：grid 列模板/侧栏抽屉态全部在 layout.css 的
 // @media 断点中定义（Tailwind 档）；本组件 JS 只做【行为分支】——
 // useBreakpoint(matchMedia 事件驱动，跨断点瞬间触发，非 resize 逐像素) 判定
 // 抽屉模式(<md) vs 桌面 rail(≥md)，跨断点时自动收起 mobile 抽屉。
 
-const sidebarCollapsed = ref(false)
+// 侧栏折叠按用户本地持久化（#1305）：初始值读当前用户键；刷新后 App.vue 的 restoreUser()
+// 才补上 user，由下方 watch 重新读取（读取不写存储）。
+const auth = useAuthStore()
+const currentUserId = (): number | string | null => auth.user?.id ?? null
+
+const sidebarCollapsed = ref(readSidebarCollapsed(currentUserId()))
 const mobileSidebarOpen = ref(false)
+// 顶栏触发按钮的聚焦入口：关闭移动抽屉时把焦点归还给 .topbar__hamburger
+const topbarRef = ref<{ focusMenuToggle?: () => void } | null>(null)
 
 const { isMobile } = useBreakpoint()
 
@@ -34,9 +43,16 @@ watch(isMobile, (mobile) => {
   if (!mobile) mobileSidebarOpen.value = false
 })
 
+// 用户身份变化（restoreUser 补上 user / 登录 / 切换用户）时重新读取该用户的折叠偏好；
+// 同一 id 不变不重读，也不在读取时写存储（#1305）。
+watch(currentUserId, (id) => {
+  sidebarCollapsed.value = readSidebarCollapsed(id)
+})
+
 function toggleCollapse(): void {
   if (isMobile.value) return
   sidebarCollapsed.value = !sidebarCollapsed.value
+  writeSidebarCollapsed(sidebarCollapsed.value, currentUserId())
 }
 
 function toggleMobile(): void {
@@ -45,6 +61,8 @@ function toggleMobile(): void {
 
 function closeMobile(): void {
   mobileSidebarOpen.value = false
+  // #1305：抽屉关闭后把焦点归还顶栏触发按钮（同步调用，顶栏未挂载 / 未暴露时安全跳过）
+  topbarRef.value?.focusMenuToggle?.()
 }
 </script>
 
@@ -83,7 +101,7 @@ function closeMobile(): void {
     />
 
     <div class="workspace app-shell__workspace">
-      <Topbar @toggle-mobile="toggleMobile" />
+      <Topbar ref="topbarRef" @toggle-mobile="toggleMobile" />
       <!-- 服务器连接状态 banner（WS 断开/重连时显示，把内容顶下去）-->
       <div
         v-if="connBannerVisible"

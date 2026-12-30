@@ -28,6 +28,9 @@ import {
 
 const emit = defineEmits<{ toggleMobile: [] }>()
 
+// #1305：移动抽屉关闭时 AppShell 通过 focusMenuToggle 把焦点归还到这里（顶栏汉堡按钮）
+const mobileTriggerRef = ref<HTMLButtonElement | null>(null)
+
 // 消息中心入口（ADR 0060 决策 6）：未读徽标 + 点击打开「查看全部」抽屉。
 // 未读数纯前端内存（已读不是运维刚需，不为它加后端字段）。
 const notifyStore = useNotifyStore()
@@ -219,6 +222,9 @@ function closeServiceDetail(): void {
     void nextTick(() => { trigger.focus() })
   }
 }
+
+// 供 AppShell 在关闭移动抽屉后归还焦点（#1305）：只暴露聚焦入口，不改按钮 DOM / 语义
+defineExpose({ focusMenuToggle: () => { mobileTriggerRef.value?.focus() } })
 </script>
 
 <template>
@@ -230,6 +236,7 @@ function closeServiceDetail(): void {
          根节点），$el 退化成包裹用的 div，app-shell 里那层 header 语义就丢了。 -->
     <div class="topbar__left">
       <button type="button"
+        ref="mobileTriggerRef"
         class="topbar__hamburger"
         aria-label="打开导航菜单"
         @click="emit('toggleMobile')"

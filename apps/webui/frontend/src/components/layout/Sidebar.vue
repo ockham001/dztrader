@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
@@ -24,6 +24,11 @@ const emit = defineEmits<{
   toggleCollapse: []
   closeMobile: []
 }>()
+
+// #1305：移动端抽屉关闭态根节点 inert + aria-hidden（不进入 Tab 序列 / 无障碍树）
+const drawerHidden = computed(() => props.isMobile && !props.mobileOpen)
+// 移动端抽屉打开时焦点移入品牌/关闭控件；关闭后由 AppShell 把焦点归还顶栏触发按钮
+const brandToggleRef = ref<HTMLButtonElement | null>(null)
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -112,9 +117,20 @@ function closeChangePassword(): void {
   changePwdOpen.value = false
 }
 
+// #1305：移动端品牌行控件是「关闭侧边栏」按钮；桌面/平板仍是折叠/展开开关
 function onBrandToggle(): void {
+  if (props.isMobile) {
+    emit('closeMobile')
+    return
+  }
   emit('toggleCollapse')
 }
+
+// #1305：移动端抽屉由关到开时把焦点移入抽屉（品牌/关闭控件），键盘用户可顺着 Tab 进入导航；
+// 桌面端不因 mobileOpen 变化而在抽屉外抢焦点。
+watch(() => props.mobileOpen, (open) => {
+  if (open && props.isMobile) void nextTick(() => brandToggleRef.value?.focus())
+})
 
 function onNavClick(): void {
   if (props.isMobile) emit('closeMobile')
@@ -140,14 +156,17 @@ function openAbout(): void {
       'sidebar-collapsed': collapsed,
       'sidebar-mobile-open': mobileOpen,
     }"
+    :inert="drawerHidden ? 'true' : undefined"
+    :aria-hidden="drawerHidden ? 'true' : undefined"
   >
     <!-- 注：position/top/height/zIndex 已归 layout.css 的 .sidebar-panel
          （P5-T2：布局属性归 CSS，消除 media !important 覆盖 inline 的打架） -->
     <!-- Brand row -->
     <div class="sidebar-header">
       <button type="button"
+        ref="brandToggleRef"
         class="brand-toggle"
-        aria-label="折叠/展开侧边栏"
+        :aria-label="isMobile ? '关闭侧边栏' : '折叠/展开侧边栏'"
         @click="onBrandToggle"
       >
         <img
@@ -158,6 +177,10 @@ function openAbout(): void {
         <span
           class="sidebar-brand-text sidebar-brand-title"
         >DZTrader</span>
+        <!-- #1305：移动端这是「关闭侧边栏」按钮，给出可见关闭提示（复用 close-medium 图标） -->
+        <span v-if="isMobile" class="icon sidebar-close-icon" aria-hidden="true">
+          <Icon name="close-medium" :size="16" />
+        </span>
       </button>
     </div>
 
@@ -237,7 +260,7 @@ function openAbout(): void {
             class="ds-menu__item user-menu__item"
             @click="openChangePassword"
           >
-            <span class="icon sidebar-user-menu-icon" aria-hidden="true"><Icon name="authentication" :size="16" /></span>
+            <span class="icon sidebar-user-menu-icon" aria-hidden="true"><Icon name="Lock" :size="16" /></span>
             修改密码
           </button>
           <!-- role="menu" 的允许子角色只有 menuitem / menuitemradio / menuitemcheckbox /
@@ -288,7 +311,7 @@ function openAbout(): void {
           class="icon"
           aria-hidden="true"
         >
-          <Icon name="Tips" :size="20" />
+          <Icon name="info" :size="20" />
         </span>
         <span
           class="sidebar-brand-text sidebar-about-label"
@@ -401,6 +424,14 @@ function openAbout(): void {
   padding: 0;
   flex: 1;
   min-width: 0;
+}
+
+/* #1305：移动端品牌行右侧的关闭提示图标（复用既有 close-medium，不新增 SVG） */
+.sidebar-close-icon {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
 }
 
 .sidebar-brand-logo {
