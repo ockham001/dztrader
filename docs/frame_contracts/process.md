@@ -83,7 +83,7 @@
 | `category` | string | 仅策略条目 | 是（恒为 `"strategy"`） | 不可修改（出现即校验失败）；策略条目的唯一判据 |
 | `exe` | string | 仅策略条目 | 是 | 不可修改（出现即校验失败）；入口绝对路径（原生二进制或 `.py`）；策略 ID 由它的文件名派生 |
 | `kind` | string | 仅策略条目 | 是（派生值） | 不可修改（出现即校验失败）；`"native"` / `"python"`，**由入口扩展名派生**（`.py` 大小写不敏感 → `python`，其余 `native`）；不是可填写字段 |
-| `work_dir` | string | 仅策略条目 | 是（解析值） | 出现则覆盖；缺省为入口所在目录；`config_path`/`readme_path`/`logs_dir` 相对路径的基准 |
+| `work_dir` | string | 仅策略条目 | 是（解析值） | 出现则覆盖；缺省为入口 `exe` 所在目录；策略运行期 home（注入 `DZTRADER_STRATEGY_HOME`，带尾分隔符）与策略文件工作区树根；`config_path`/`readme_path`/`logs_dir` 相对路径的基准 |
 | `md_source` | string | 仅策略条目 | 是 | 出现则覆盖；必须是已注册行情源名 |
 | `enabled` | bool | 仅策略条目 | 是（缺省 `false`） | 不可修改（出现即校验失败）；期望运行态，只由 Start/Stop 修改，见「期望运行态（enabled）」 |
 | `python` | string | 仅 `.py` 策略条目 | 否 | 出现则覆盖；仅 `kind=python` 可出现；显式解释器路径（须存在且可执行）；缺省解析顺序见下 |
@@ -101,7 +101,7 @@
   - 策略条目的可选字段 `python`/`config_path`/`readme_path`/`logs_dir` 以空串赋值表示清除该字段（从条目移除，界面不再展示对应入口）；字段缺失仍为不修改。
 - **策略字段细则**：
   - `exe`：入口绝对路径；**策略 ID 与 `kind` 均由它派生**（ID 规则见 `DZ_FRAME_REQUEST_STRATEGY_REGISTER`；`.py`（大小写不敏感）↔ `python`，其余 ↔ `native`）；入口与派生 ID/kind 不可热改，改入口须移除后重新注册。
-  - `work_dir`：缺省为入口所在目录；`config_path`/`readme_path`/`logs_dir` 允许位于入口目录之外，相对路径相对 `work_dir` 解析；三者缺省时界面不展示对应入口（文件/日志读取不提供入口）。`logs_dir` 下仅 `*.log` 文件可作为日志读取；路径字段不得指向系统配置、系统配置目录或入口文件。
+  - `work_dir`：缺省为入口 `exe` 所在目录；是策略运行期 home（`DZTRADER_STRATEGY_HOME` 指向该路径，带尾分隔符）与策略文件工作区（ADR 0099；实现票 #1313–#1316）的树根。`config_path`/`readme_path`/`logs_dir` 允许位于入口目录或 `work_dir` 之外，相对路径相对 `work_dir` 解析；位于工作区根外时在策略文件工作区里只作为固定快捷入口（不开放任意绝对路径输入；禁止把系统数据目录 `configs`/`db`/`shm`/`logs`/`cache`/`flow` 等作为根内可浏览区域）。三者缺省时界面不展示对应入口（文件/日志读取不提供入口）。`logs_dir` 下仅 `*.log` 文件可作为日志读取；路径字段不得指向系统配置、系统配置目录或入口文件。
   - `md_source`：必须是已注册行情源名（登记与修改均校验）。
   - `python`：仅 `.py` 策略（`kind=python`）可出现。解释器解析顺序：显式 `python` → `DZTRADER_PYTHON` → `[master].python_executable` → PATH 探测 `python3`/`python`；显式值必须存在且可执行（否则登记/修改被拒）；未探测到解释器时允许登记，启动失败（`StartFailed`，`message` 含 `python interpreter not found`）。
   - `enabled`：期望运行态，缺省 `false`；只由 Start/Stop 修改，生命周期见「期望运行态（enabled）」。

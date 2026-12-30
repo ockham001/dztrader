@@ -83,7 +83,7 @@ domain 清单与挂载实例：
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
-| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count }`（`count` 由 dzweb 补，`account_id` 可选） | 空 | notify-ui |
+| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count, recent? }`（`count` 与折叠时的 `recent` 由 dzweb 折叠漏斗填；`account_id` 可选；`recent` 为可选有界数组（最多 20 项、按发生时间升序的 `{ timestamp, message }`），未折叠条目可缺省、`count > 1` 时必须存在，`recent` 由 #1312 落地；`count` 可大于 `recent.length`；顶层 `message` 保持首条事件正文、顶层 `timestamp` 为最近事件时间；REST 同形见契约 rest §2.6） | 空 | notify-ui |
 | `log_config` | `RTN_LOG_CONFIG` | `{ level, flush_on }`，始终全量 | 目标/来源进程名 | log |
 | `event_shm_config` | `RTN_EVENT_SHM_CONFIG` | SHM 事件通道配置 | 空（镜像挂 `dztraderd`） | shm |
 | `md_shm_config` | `RTN_MD_SHM_CONFIG` | SHM 行情通道配置 | 行情进程名 | shm |
@@ -261,7 +261,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 
 1. **pending 生命周期**：设置/控制请求发出后设 pending → 收到对应领域消息（RTN 推送）后清除；`*_ack` 的 `ok=false` 立即清除并提示；**所有请求必须有超时兜底**（建议 5s，超时视为目标进程无响应并提示），总则 §7。
 2. **pending 清除信号的唯一来源**：由各契约声明（如进程操作用 `process_status` 的 `event` 字段，日志配置用 `log_config` 推送，行情登录失败用 `md_rtn_status` 的 `last_error` 变化，交易账户会话控制的登录 pending 用 `td_rtn_status` 的 `last_error` 变化——`progress` 回退只覆盖主动中止；见契约 md-status / td-status / td-connection）；`notify_ui` 是纯通知，**永不**清除 pending（契约 notify-ui）。
-3. **错误展示来源**：业务失败经 `NOTIFY_UI`（必进消息中心；`popup=true` 时额外出常驻 toast，不打断操作——契约 notify-ui / ADR 0080）或领域消息的错误字段（如 `md_rtn_subscriptions.error`）表达；`error`（WS 协议错误）只表示请求未被受理。
+3. **错误展示来源**：业务失败经 `NOTIFY_UI`（必进消息中心；`popup=true` 时额外出常驻 toast，不打断操作——契约 notify-ui / ADR 0080）或领域消息的错误字段（如 `md_rtn_subscriptions.error`）表达；`error`（WS 协议错误）只表示请求未被受理。`ORDER_REPORT` 只做数据面（更新委托状态 / 关闭下单板等待态），**不派生 toast**（ADR 0098，见第 28 条）。
 4. **刷新来源**：镜像数据以 WS 推送为准（不本地缓存镜像）；`data_changed` 只提示按 `scope` 重新 REST 拉取对应列表。交易数据例外：记录基线以 REST 为准（第 7 条）。
 5. **幂等覆盖**：所有领域消息按"后到覆盖先到"处理（含快照分发与增量 apply），重复消息无害；对已移除进程的后续 `process_status` 忽略（契约 process）。
 6. **订阅查询结果处理**：以 `md_rtn_subscriptions` 的 `error` 字段判定成功/失败（`null`=成功），`truncated=true` 时按契约 md-subscription 的截断语义展示。
@@ -277,7 +277,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 14. **非契约范围**：有界窗口容量、虚拟滚动、批量刷新节流、新数据气泡等 UI 性能/交互设计见 ADR 0043 决策 7，由前端实现票落地，不属于本契约语义。
 15. **资金手动刷新**：资金面板标题行右侧提供「刷新全部在线账户」按钮；点击时对仪表盘账户范围内所有在线（Ready）且可刷新的账户逐个发 `POST /api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11 按账户端点）→ 每账户独立设 pending；收到**同账户** `td_trading_account` 且 `seq` 前进后清除该账户 pending；每账户超时兜底 3s 清除并提示「刷新超时，稍后自动更新」；离线（非 Ready）账户跳过、不发起刷新；无可刷新账户时标题按钮禁用并给 title；任一账户 pending 时标题按钮显示等待态且避免重复触发；请求失败或基线重置时立即清除对应 pending（避免旋转图标悬挂，错误提示文案由前端决定）。资金表行内 `操作` 列与逐行刷新按钮不再提供。
 16. **账户展示名解析**：`account_name` 不进四类交易推送帧、不进交易库（ADR 0056 决策 9），展示名由前端解析层统一映射——来源 = `GET /api/td/accounts`（注册表，含已禁用 / 离线账户；契约 rest §2.9.9）+ `td_rtn_config` 配置镜像（§2.2）；**配置镜像整值覆盖注册表（含空串 = 清空）**——改名只经该帧到达，注册表重拉要等 `data_changed{scope:"td"}`（账户集合变化才广播），以配置镜像为准才能「改名立刻生效」；渲染时按 `account_id` 现查，解析不到回落 `account_id`，不得因名字缺失 / 非法让任何列表失败。`account_name` 只用于展示与表单，不参与路由、筛选等任何业务判定（契约 td-config §8）。
-17. **手工下单 pending**：下单成功后以响应携带的 `order_id` 设 pending，清除信号 = 收到**同 `order_id`** 的 `td_order_report`（契约 rest §2.9.12）；超时兜底见第 1 条（建议 5s），超时只提示「委托回报未到，稍后在委托列表确认」，**不得**据此判定下单失败——请求已写入事件通道，柜台结果可能只是晚到。请求失败（HTTP 非 200）立即清除 pending 并按 `code` 分类提示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝；不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。与资金刷新的差别：**下单的后台动作会改变账目**，因此超时文案必须区分「未确认」与「失败」，不得显示成已失败。
+17. **手工下单 pending**：下单成功后以响应携带的 `order_id` 设 pending，清除信号 = 收到**同 `order_id`** 的 `td_order_report`（契约 rest §2.9.12）；超时兜底见第 1 条（建议 5s），超时只提示「委托回报未到，稍后在委托列表确认」，**不得**据此判定下单失败——请求已写入事件通道，柜台结果可能只是晚到。请求失败（HTTP 非 200）立即清除 pending 并按 `code` 分类提示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝；`invalid_strategy_id` 是策略 ID 非法（第 27 条）；不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。与资金刷新的差别：**下单的后台动作会改变账目**，因此超时文案必须区分「未确认」与「失败」，不得显示成已失败。
 18. **手工撤单入口与 pending**：撤单入口只对**非终态**委托开放——四个终态 `AllTraded` / `Cancelled` / `Rejected` / `PartTradedCancelled`（终态集合见契约 rest §2.9.3；新终态同样不按「总数三种」硬编码，判据是终态集合本身）**不提供**入口：不渲染按钮、不给双击/Enter 动作、不设焦点与提示；`Unknown` **仍可打开**撤单窗口并说明「读不懂柜台状态」的原因（读不懂 ≠ 已结束），但 `Unknown` 不在可撤集合内、窗口内不给提交按钮；可撤集合 = `Submitting` / `NotTraded` / `PartTraded`。**窗口在不可撤时仍须展示原因**（不给灰按钮让人猜）。**入口与能力均不得按来源（`strategy_id`）设限**：外部单（`/external`）与其他委托同等可撤，能否撤只取决于 td 侧有没有它的撤单定位上下文（契约 rest §2.9.13「不可撤 / 未知委托编号」、契约 td-order「撤单定位语义」）；归属字段在帧构造时已归一（#787）：WS `td_order_report` 与 REST 基线同值，按第 8 条「同键覆盖」合并即可，合并层不存在按来源（`strategy_id`）的特判。撤单成功后以该 `order_id` 设 pending，清除信号 = 收到**同 `order_id`** 的 `td_order_report` 且该行**状态已离开可撤集合**（正常结局是 `Cancelled`；也可能先成交成 `AllTraded`、或转 `Rejected`／`Unknown`／`PartTradedCancelled`——这几种情形都意味着这一笔已无未成交余量可撤，继续等到超时只会给出误导性的「未确认」）。**只看状态转 `Cancelled` 是不够的**：撤单请求在途时被成交吃掉是真实存在的竞态，此时撤单我方已经无事可做（契约 rest §2.9.13；撤单无独立确认帧，契约 td-data-sync §7）；超时兜底见第 1 条，超时只提示「撤单未确认，稍后在委托列表确认」，**不得**判定撤单失败。柜台拒撤**不推 `td_order_report`**（只进消息中心，契约 td-data-sync §7），该路径的 pending 只能由超时清除——因此超时文案不得显示成撤单失败。请求失败（HTTP 非 200）立即清除 pending 并按 `code` 分类提示（同第 17 条）。
 
 19. **改价（撤单后按余量重报）**：柜台不支持改价，因此改价 = **先撤、等原单确认撤销、再按未成交余量报新单**，由前端**串行编排**，两步都是既有的写端点（契约 rest §2.9.13 撤单、契约 rest §2.9.12 下单）。本契约约束的是可观察顺序与失败分类：
@@ -339,9 +339,20 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - **已初始化 / 活跃 REST 基线重拉并清旧错**：策略列表、数据浏览器、系统设置、访问控制（用户 / 安全配置 / 黑名单 / 白名单 / 登录历史等）、监控历史 / 趋势、日志文件列表与当前内容、数据提供商 / 导入、交易数据页初始化、交易账户注册表等数据源，在自身已初始化（页面已打开 / 已有数据请求）时自动重拉并清除旧错误；未打开（未初始化）的页面不请求、不轮询；同一数据源在一次重连中只刷新一次；各 store 既有退避重试 / 轮询保留。
     - **镜像即用、REST 兜底**：镜像域（含 `process_config` / `process_status` 派生的策略列表）到达即视为对应数据就绪，并清除与之矛盾的旧 REST 错误；一次 `GET /api/strategies` 失败不得遮住已恢复的镜像策略；重连后仍补拉一次策略列表 REST 作刷新与无 WS 兜底；策略卡片错误态提供「重试」。
     - **交易记录**：委托 / 成交 / 持仓 / 资金已初始化 store 在 `snapshot` + `td_recent` 补发之后重拉 REST 基线（权威，第 7 条）；`td_recent` 为空（含 dzweb 重启后）仍以 REST 基线恢复。
-    - **通知基线补拉**：重连后重读 `GET /api/notifications`（契约 rest §2.6），把断线期间新产生的通知并入消息中心并标未读；本地已有通知保持原已读 / 未读状态；**不补发旧即时提示**（toast 仍只由实时通知触发）；消息中心必达面、去重 / 冷却与 100 条缓存 + dzweb 重启清空边界不变（契约 notify-ui）。
+    - **通知基线补拉**：重连后重读 `GET /api/notifications`（契约 rest §2.6），把断线期间新产生的通知并入消息中心并标未读；本地已有通知保持原已读 / 未读状态；**不补发旧即时提示**（toast 仍只由实时通知触发）；消息中心必达面、去重 / 冷却与 100 条缓存 + dzweb 重启清空边界不变（契约 notify-ui）；重拉条目的折叠展示按第 28 条（`recent` 最新一条 + 展开；无 `recent` 的旧数据回落顶层 `message`）。
     - **日志**：重连后刷新日志文件列表与当前查看文件内容；已打开的日志 tail 重载当前文件并重新订阅 tail，补齐断线期间写入的行（不得以重连时刻文件末尾为起点静默丢行）；未打开日志页不主动拉取。
     - **策略控制台**：仍打开时重拉最新历史页并重新订阅 `subscribe_strategy_output`（§6）。
+
+27. **手工单策略 ID、下单板默认与标签**（ADR 0100；#1309 / #1306；契约 rest §2.9.12 / §4）：
+    - **默认与候选**：下单板字段标签「策略ID」；默认、重新打开与空值提交都发 `/manual`；候选只列运行中策略 ID（取自 `process_config` / `process_status` 镜像或策略列表），不提供历史策略候选；允许手动输入任意合法策略 ID（含未注册 / 未运行）。
+    - **合法性与即时提示**：手输值只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值；非保留值须通过与注册同源的策略 ID 命名规则（1–63 字节 ASCII 字母 / 数字 / `_` / `-` / `.`，`.` 分段且每段首尾字母或数字、禁开头 / 结尾 `.` 与连续 `..`，首段不得是 Windows 设备名，不得命中系统保留进程名 / 前缀，`stg.` 开头按普通合法 ID 处理）。前端按同一规则做即时提示 / 阻止提交，后端为权威；`strategy_id` 非 string 属请求体形状错误（字段缺失合法，缺省 → `/manual`），非法值由后端返回 400 `invalid_strategy_id`，按 `code` 分类展示。
+    - **大小写规范化**：非保留输入先按 ASCII 小写（仅 A–Z 折叠）匹配已注册策略；命中唯一策略时以注册表规范 ID 提交 / 落库 / 入帧（如输入 Demo_0、注册表为 demo_0 → 落为 demo_0）；未命中且语法合法则允许原样提交，并在下单板即时显示「未匹配到已注册策略，将按原样归属」；不得因大小写命中而接受非法字符。唯一性查重继续 ASCII 小写不敏感；运行态查询 / 帧 `instance_id` / SDK 回报过滤保持精确字节；历史行不回改、不提供历史候选。
+    - **标签与只读展示**：仪表盘委托表「来源」、交易数据委托 / 成交「策略」、撤单对话框「策略」、导出表头与下单板字段统一「策略ID」；策略类型列 `native` →「二进制可执行文件」、`python` →「Python 脚本」（API / 存储字段名仍为 `strategy_id` / `native` / `python`）；通知抽屉中表示通知进程的「来源」保持原语义与标签不改；详情与导出对 `/manual`、`/external` 等保留值原样展示。
+
+28. **通知折叠展示与反馈来源**（ADR 0098；#1310–#1312；契约 notify-ui / rest §2.6 / §4）：
+    - **`ORDER_REPORT` 不派生 toast**：`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态；不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生「委托被拒」本地 toast，也不得从 `remark` 拼提示；后端异步失败（含 `ReqOrderInsert` 返回非 0、部分 leg 失败、风控拦截、本地拒单 / 无会话等补齐项）一律经 `NOTIFY_UI` 进入消息中心，`popup` 只决定是否常驻 toast；纯前端校验、请求提交失败与等待超时等本地反馈保留。
+    - **`recent` 展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 不重复弹 toast；REST 基线（`GET /api/notifications`）与 WS `notify_ui` 同形（含可选 `recent`），前端不保留两套解析。
+    - **重连与阶段门**：重连基线补拉按第 26 条，不补发旧即时提示、本地已读 / 未读保持；无 `recent` 的旧条目按原样展示；账户阶段门保持不变（#1225），登录重放期非 `Ready` 拒单不产生通知。
 
 ---
 

@@ -70,3 +70,7 @@ if (dedup_cooldown_sec_ > 0 && age >= dedup_cooldown_sec_) return std::nullopt; 
   `dedup_cooldown_sec <= 0` = **关闭去重**（每条都是新条目）。默认 600 不受影响，
   只有显式把冷却配成 0 的实例行为反转；这类配置本就与「持续故障必须能折叠」相悖，属
   修正而非回退。
+
+## Amend (#1303)
+
+折叠条目增加可选有界 `recent` 明细（[ADR 0098](0098-notification-source-and-recent.md) 决策 6）：dzweb 折叠漏斗在同指纹折叠时追加 `{timestamp, message}`，最多保留最近 20 条（丢弃最旧，按发生时间升序）；顶层 `message` 仍保留首条、`count` 继续累计真实次数、`timestamp` 更新为最近事件时间；未折叠条目 `recent` 可缺省，`count > 1` 时必须填写。**指纹、冷却（唯一时间参数）、缓存上限与折叠触发判据均不变**；`recent` 只扩展折叠条目的载荷，改变的是可观察明细而非去重语义。GLOSSARY「通知去重」与技术契约《帧契约：UI 通知》同步。

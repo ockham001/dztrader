@@ -1,0 +1,40 @@
+# ADR 0098: 通知来源收口（异步失败必走 NOTIFY_UI、ORDER_REPORT 只做数据）与折叠 `recent` 明细
+
+## Status
+
+Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。部分取代 [ADR 0093](0093-ctp-order-reject-always-toast.md) 决策 4（本地拒单不进 `NOTIFY_UI`）与 [ADR 0080](0080-notify-presentation-popup-only-toast.md) 决策 3 的白名单范围（新增下单失败补齐类别及 popup 原则）；补充 [ADR 0064](0064-notify-dedup-single-time-threshold.md)（折叠条目增加有界 `recent`，冷却/指纹/上限语义不变）。ADR 0080 决策 1/2、ADR 0093 决策 1/2/3 与 `## Amend (#1225)` 的账户阶段门保留。
+
+## Context
+
+- 下单拒单出现双 toast：后端 `NOTIFY_UI` 一条（带账户/合约/订单引用/错误码原文），前端又由 `ORDER_REPORT(Rejected)` 的 `remark` 现拼一条「委托被拒：…」本地瞬态 toast；措辞/级别不一致，且冷却折叠后后端不再弹 toast。
+- 大量 td 下单失败路径（`ReqOrderInsert` 返回非 0 整笔或部分 leg、部分 leg 发送/映射失败、风控拦截、本地拒单、无会话等）只写日志或只推 `ORDER_REPORT` / 风险帧，不进消息中心；操作员不翻日志找不到。
+- 折叠只保留首条 `message` 与 `count`，`×13` 可能展示过期的合约/订单引用，无法看到最近实际发生的事件。
+- `OnRspError` 未匹配请求与 `OnRtnOrder.StatusMsg` 缺少可检索样本，仓促发通知可能误报；#1225 的登录重放抑制必须保持，不能因补齐通知重开登录链阶段门。
+
+## Decision
+
+1. **消息来源规则**：后端主动推送 / 异步发生的业务失败一律经 `NOTIFY_UI`（必进消息中心；`popup` 只决定是否常驻 toast）。`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态，不再驱动前端 toast；删除下单板由 `ORDER_REPORT(Rejected)` 派生的「委托被拒」本地 toast；纯前端校验、提交请求失败与等待超时等本地即时反馈保留。前端不得再从 `remark` 现拼后端失败提示。
+2. **保留既有拒单口径**：ADR 0093 的 CTP 下单拒单（`OnRspOrderInsert` / `OnErrRtnOrderInsert`，`ErrorID != 0` 且账户 `Ready` → `WARNING` + `popup=true`）与 Amend #1225 的账户阶段门全部不变：登录链未 `Ready` 期间的拒单 / 撤单错误不产生通知，只留日志与委托处理；撤单被拒维持 `popup=false`。
+3. **补齐下单失败通知缺口**（实现票 #1310）：`ReqOrderInsert` 返回非 0（整笔与部分 leg）、部分 leg 发送 / 映射失败、风控拦截（接线既有 `TD_RISK_REJECT` 或统一出口，一条、不重复）、本地拒单（不支持的枚举、未知合约、暂停交易、规划 / 映射失败、无会话等）都至少产生一条 `NOTIFY_UI`，带可得定位字段（账户展示名 / 账户 ID、合约、订单引用 / 订单编号、错误码 / 原因，能得则得）；定位不到本地委托时不伪造 `ORDER_REPORT` 委托回报行、不伪造订单。
+4. **popup 原则**：柜台 / 交易所拒单与 `ReqOrderInsert` 发送失败（含部分 leg）、风控拦截、最终没发出 / 被拒的业务结果可 `popup=true`；本地输入 / 状态校验类（未知合约、暂停交易、字段不支持、规划 / 映射失败等）默认 `popup=false` 只进消息中心。每个产生侧显式声明（沿用 `/*popup=*/true` 标记与白名单登记），具体逐站点在 #1310 落地并同步契约白名单计数。
+5. **实盘取证项**：`OnRspError` 未匹配请求与 `OnRtnOrder.StatusMsg` 本轮只补可检索的 WARN / ERROR 诊断日志与样本，不立即发通知；实盘确认存在可捕获的错误原因后再评估是否补通知。
+6. **折叠最近明细**：`NOTIFY_UI` payload（缓存 / WS / REST 同形）增加**可选** `recent` 数组，有界上限 **20**；每项 `{timestamp, message}`（`timestamp` 为该次事件 Unix 秒、`message` 为该次原始正文，可预留可选扩展字段但不强制结构化业务字段）。由 dzweb 折叠漏斗写入并维护：首条 `message` 始终保持首条事件正文；每次同指纹折叠追加 `{timestamp, message}`，只保留最近 20 条（丢弃最旧），按发生时间升序排列；`count` 继续累计真实折叠次数（可大于 `recent.length`），顶层 `timestamp` 更新为最近一次事件时间。未折叠条目 `recent` 可为缺省；一旦 `count > 1` 则必须填写 `recent`。`foldKey` / 指纹、冷却、缓存配额与 `popup` 语义均不变；本轮不改指纹、不引入显式去重键。
+7. **折叠展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条 + `×count`；`recent` 缺失（旧数据 / 未折叠）回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 仍不重复弹 toast。REST / WS / 生成类型与前端不保留两套解析。
+
+**为什么不用另一种方案**：
+
+- **不保留 `ORDER_REPORT` 派生的本地 toast**：双 toast 措辞与级别不一致，且折叠冷却后本地 toast 仍会弹，消息来源无法单一；后端成功/失败的业务提示都应可查、可折叠。
+- **不把补齐的本地拒单继续只放日志 / 委托表**：操作员明确要求「除了日志还要 notifyui」；本地拒单同样是业务失败，冷却与折叠足够控制噪音。
+- **不把产生侧显式 popup 改成按级别或集中配置表**：同一 source 下事件是否需要打断不同；显式 `/*popup=*/` 标记可单条 grep 审查（ADR 0080）。
+- **不对 `OnRspError` / `StatusMsg` 立即发通知**：未匹配请求可能是重复/过期回报，`StatusMsg` 语义未实盘确认；先留可检索证据，避免误报后再收窄。
+- **不把折叠历史做成无界或分页存储**：通知中心是内存环形缓存（默认 100 条），无界会放大内存与广播负载；有界 20 条足以反映最近事件，完整历史由结构化日志承担。
+- **不改指纹 / 冷却，不引入 `dedup_key`**：本轮只补明细；归一化指纹及折叠行为已在线上运行，改动会同时影响冷却、配额与历史条目连续性，待实盘误合并样本后再评估。
+- **不在前端单独维护合并明细**：dzweb 是唯一折叠漏斗；REST 基线与 WS 增量必须同形，否则重连后会丢 `recent` 或重算 `count`。
+
+## Consequences
+
+- 正面：下单失败单一来源、消息中心可查；折叠条目显示最新真实文案；通知载荷向后兼容（`recent` 可选，旧缓存 / 旧前端可回落首条）。
+- 负面：`NOTIFY_UI` 载荷略增（最多 20 条短消息）；补齐通知后消息中心条目增多，依赖冷却/折叠与 popup 原则控制噪音；白名单站点数在 #1310 落地时更新。
+- 文档：契约 `notify-ui`（`recent`、折叠规则、补齐范围与 popup 原则、白名单表说明）、`webui-ws`（`notify_ui` 载荷）、`rest` §2.6 / §4（消息中心展示、下单板不再派生 toast、手工下单说明）；`DESIGN.md`（下单板反馈段落、消息折叠展示）；`GLOSSARY.md`（UI 通知 / 即时提示 / 通知去重）；`docs/components/dzweb.md`（`NotifyCache` / `NotifyDomainService` / 前端通知展示）。
+- 实现票：#1310（补齐失败通知与诊断日志）、#1311（收口 `ORDER_REPORT` 与删除下单板派生 toast）、#1312（`recent` 折叠明细与前端展示）。
+- 测试接缝：`notify_cache_test`、`notify_domain_service_test`、`notify_controller_test`（新增）、`td_place_order_validation_test` / `td_order_report_test` / `td_api_assembly_test`、前端 `notify.spec` / `NotifyDrawer.spec` / `AppNotifyPopup.spec` / `wsHandlersNotifyUi.spec` / `OrderTicketPanel.spec`；真实双 toast 与折叠展开为真栈验收（⏳）。
