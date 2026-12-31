@@ -499,15 +499,20 @@ onBeforeUnmount(() => {
                     data-test="strategy-file-badge-registered"
                   >已登记</span>
                   <span
-                    v-if="row.entry.size !== undefined"
-                    class="strategy-file-tree__meta"
-                    data-test="strategy-file-entry-size"
-                  >{{ formatBytes(row.entry.size) }}</span>
-                  <span
-                    v-if="row.entry.mtime"
-                    class="strategy-file-tree__meta"
-                    data-test="strategy-file-entry-mtime"
-                  >{{ row.entry.mtime }}</span>
+                    v-if="row.entry.size !== undefined || row.entry.mtime"
+                    class="strategy-file-tree__metas"
+                  >
+                    <span
+                      v-if="row.entry.size !== undefined"
+                      class="strategy-file-tree__meta"
+                      data-test="strategy-file-entry-size"
+                    >{{ formatBytes(row.entry.size) }}</span>
+                    <span
+                      v-if="row.entry.mtime"
+                      class="strategy-file-tree__meta"
+                      data-test="strategy-file-entry-mtime"
+                    >{{ row.entry.mtime }}</span>
+                  </span>
                 </button>
               </template>
               <template v-else-if="row.status === 'loading'">
@@ -802,6 +807,7 @@ onBeforeUnmount(() => {
 
 .strategy-file-tree__entry {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--spacer-6);
   width: 100%;
@@ -835,8 +841,18 @@ onBeforeUnmount(() => {
 
 .strategy-file-tree__name {
   min-width: 0;
-  flex: 1;
-  overflow-wrap: anywhere;
+  flex: 1 1 60px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strategy-file-tree__metas {
+  display: flex;
+  flex: 1 0 100%;
+  min-width: 0;
+  gap: var(--spacer-6);
+  padding-left: var(--spacer-16);
 }
 
 .strategy-file-tree__badge {
@@ -856,7 +872,10 @@ onBeforeUnmount(() => {
 }
 
 .strategy-file-tree__meta {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-tertiary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
