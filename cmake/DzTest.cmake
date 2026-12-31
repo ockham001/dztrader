@@ -93,9 +93,20 @@ function(dz_add_test target)
     # 变红（run 41809910544，约 35 分钟）。与 DISCOVERY_TIMEOUT 同理（见文件头 #227）：
     # 「每个调用点都要记得写一行」的正确形态是让它无处可漏。
     #
+    # /bigobj：MSVC COFF 节数上限（C1128）。gtest / nlohmann 宏展开会让大测试翻译单元的
+    # 节数超限：#1316 的 `strategy_controller_test.cpp`（约 7,972 行 / 158 个 TEST(_F)）
+    # 在 Windows (webui) job 报 `fatal error C1128: number of sections exceeded object
+    # file format limit: compile with /bigobj`（run 53013603269，失败 step
+    # `Build (shard C++)`）。C1128 是编译产物节数上限、不是源码可 grep 的 token，
+    # Linux 本地门禁（Release `-Werror` 全绿）看不见，既有 `check_msvc_hazards.py` 也覆盖不到。
+    # 与 /wd4702 同类：**所有经 dz_add_test 的测试目标统一默认**，不按名单逐个加
+    # （#1316 最初只在 apps/webui/CMakeLists.txt 给该单目标打 /bigobj 特例，任何大测试
+    # TU 继续增长都会重演）；/bigobj 对小型 TU 无害，且只作用于测试目标、不动生产/
+    # 全局编译选项。**测试文件继续增长时不要移除**。
+    #
     # 只豁免测试目标（dz_add_test 的唯一职责就是建测试 target），不涉及生产代码。
     if(MSVC)
-        target_compile_options(${target} PRIVATE /wd4702)
+        target_compile_options(${target} PRIVATE /wd4702 /bigobj)
     endif()
 
     gtest_discover_tests(${target}
