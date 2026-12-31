@@ -2,7 +2,7 @@
 """
 check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
 
-扫描 apps/、libs/ 与 strategies/ 下的测试文件，四条独立检查：
+扫描 apps/、libs/ 与 strategies/ 下的测试文件，五条独立检查：
 
 1. **禁止写死 POSIX 绝对路径**："/home/..."  "/Users/..."  "/root/..."
    这类字面量在 Linux 上能通过，在 Windows 上会被解析到当前盘符
@@ -42,6 +42,19 @@ check_test_portability.py — 测试源码跨平台路径 / 固定名资源 lint
    纯字面量、本规则不报；若该身份必须保持固定，请在调用行（或紧邻上一行）
    显式写 `// NOLINT(fixed-kernel-name): <理由>` 留痕（#1205）。
 
+5. **禁止非 ASCII 路径 / 文件名字符串字面量**（#1337）：Windows 上路径 API 按 ANSI
+   代码页构造 / 查询文件名，与 UTF-8 源码里的字面量不匹配，测试直接 FAILED
+   （#1313：`StrategyControllerTest.WorkspaceDownloadFullRangeHeadersAndErrors` 的
+   `"work/中文 名.txt"` / `"中文 名.txt"`；Windows CI run 52893592697 attempt 1，
+   job `Windows (webui)` 163752723407，失败 step `C++ Tests (shard)`；修复
+   `b4cfbf97` 改 ASCII 名，中文 percent-encode 移入 `strategy_files_test.cpp` 纯函数
+   用例）。判据取保守形态：字面量含非 ASCII（排除 Unicode 标点 / 引号 / 分隔空白），
+   且以已知文件扩展名结尾，或含 `/` 且像路径（无空白；以 `/` `./` `../` 开头/结尾，
+   或至少一段含 ASCII 字母数字）——纯中文短语（如 `当日订单/成交基准装载失败`）与
+   完全由中文加 `/` 组成、无扩展名也无 ASCII 段的串不报。文件操作测试请用 ASCII
+   名；纯函数路径校验 / percent-encode 用例确需非 ASCII 字面量时，在命中行或紧邻
+   上一行写 `// NOLINT(non-ascii-path): <理由>` 豁免。
+
 用法:
   python scripts/check_test_portability.py
   python scripts/check_test_portability.py --root <repo-root>
@@ -55,6 +68,7 @@ import argparse
 import bisect
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
@@ -64,10 +78,23 @@ EXCLUDED_PARTS = {"build", "node_modules", ".git"}
 
 # 单个例外用**行内豁免**表达，不用整文件白名单：白名单会顺带豁免该文件后来新增的
 # 真实固定名，而且唯一化实现本身其实并不产生匹配（它拼变量，不写字面量）。
-# 用法：在命中行或紧邻上一行写 `// NOLINT(temp-dir-unique): <理由>`（固定路径/通道名）
-# 或 `// NOLINT(fixed-kernel-name): <理由>`（固定名 NamedSemaphore，见 #1086）。
+# 用法：在命中行或紧邻上一行写 `// NOLINT(temp-dir-unique): <理由>`（固定路径/通道名）、
+# `// NOLINT(fixed-kernel-name): <理由>`（固定名 NamedSemaphore / reader 名，见 #1086）
+# 或 `// NOLINT(non-ascii-path): <理由>`（纯函数路径 / percent-encode 用例，见 #1337）。
 NOLINT_MARKER = "NOLINT(temp-dir-unique)"
 KERNEL_NOLINT_MARKER = "NOLINT(fixed-kernel-name)"
+NON_ASCII_PATH_NOLINT_MARKER = "NOLINT(non-ascii-path)"
+# 规则 5 的已知文件扩展名（小写比较）与保守判据常量；只匹配“像路径/文件名”的字面量，
+# 避免把中文错误消息里的 `/`（如进度 `5/10`、`当日订单/成交基准装载失败`）当路径。
+NON_ASCII_PATH_EXTENSIONS = frozenset((
+    "bat", "bin", "c", "cc", "cfg", "cmake", "conf", "cpp", "csv", "css", "cxx",
+    "dat", "db", "dll", "err", "exe", "gif", "gz", "h", "hh", "hpp", "html", "ini",
+    "jpeg", "jpg", "js", "json", "jsonl", "jsx", "lib", "lock", "log", "map", "md",
+    "out", "png", "ps1", "py", "sh", "shm", "so", "sql", "sqlite", "sqlite3", "svg",
+    "tmp", "toml", "ts", "tsv", "tsx", "txt", "vue", "xml", "yaml", "yml", "zip",
+    "zst",
+))
+NON_ASCII_EXT_RE = re.compile(r"\.([A-Za-z0-9]{1,8})$")
 
 
 def is_test_file(path: Path) -> bool:
@@ -539,6 +566,72 @@ def check_fixed_reader_names(path: Path,
     return unique
 
 
+def _is_unicode_punct(ch: str) -> bool:
+    """Unicode 标点 / 引号 / 分隔空白（中文标点与「」“”等），不算路径内容。"""
+    category = unicodedata.category(ch)
+    return category.startswith("P") or category == "Zs"
+
+
+def _non_ascii_path_literal(literal: str) -> bool:
+    """规则 5 的保守判据：字面量是否像含非 ASCII 的路径 / 文件名（#1337）。"""
+    non_ascii = [ch for ch in literal if ord(ch) > 0x7F]
+    if not non_ascii:
+        return False
+    if any(_is_unicode_punct(ch) for ch in non_ascii):
+        return False
+    ext = NON_ASCII_EXT_RE.search(literal)
+    if ext is not None and ext.group(1).lower() in NON_ASCII_PATH_EXTENSIONS:
+        return True
+    if "/" not in literal:
+        return False
+    if any(ch.isspace() for ch in literal):
+        return False
+    if literal.startswith(("/", "./", "../")) or literal.endswith("/"):
+        return True
+    segments = literal.split("/")
+    if len(segments) < 2 or any(not segment for segment in segments):
+        return False
+    return any(
+        any(ord(ch) < 0x80 and ch.isalnum() for ch in segment)
+        for segment in segments
+    )
+
+
+def check_non_ascii_path_literals(path: Path,
+                                  lines: list[str]) -> list[tuple[int, str, str]]:
+    """非 ASCII 路径 / 文件名字面量（#1337）：Windows 路径按 ANSI 代码页解释。
+
+    字面量命中行或紧邻上一行带 `// NOLINT(non-ascii-path): <理由>` 时豁免
+    （纯函数路径校验 / percent-encode 用例）。
+    """
+    code_lines = _strip_cpp_comments(lines)
+    code = "\n".join(code_lines)
+    line_starts: list[int] = []
+    offset = 0
+    for line in code_lines:
+        line_starts.append(offset)
+        offset += len(line) + 1
+    hits: list[tuple[int, str, str]] = []
+    for match in _STRING_LITERAL_RE.finditer(code):
+        literal = match.group(1)
+        if not _non_ascii_path_literal(literal):
+            continue
+        lineno = bisect.bisect_right(line_starts, match.start())
+        near = lines[lineno - 1] + (lines[lineno - 2] if lineno > 1 else "")
+        if NON_ASCII_PATH_NOLINT_MARKER in near:
+            continue
+        hits.append((lineno, literal, lines[lineno - 1].strip()))
+    seen: set[tuple[int, str]] = set()
+    unique: list[tuple[int, str, str]] = []
+    for hit_line, literal, source in hits:
+        key = (hit_line, literal)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((hit_line, literal, source))
+    return unique
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT,
@@ -553,6 +646,7 @@ def main() -> int:
     fixed_temp: list[tuple[Path, int, str, str]] = []
     fixed_kernel: list[tuple[Path, int, str, str]] = []
     fixed_reader: list[tuple[Path, int, str, str]] = []
+    non_ascii_path: list[tuple[Path, int, str, str]] = []
     scanned = 0
     for path in sorted(set(iter_test_files(root))):
         scanned += 1
@@ -570,6 +664,8 @@ def main() -> int:
             fixed_kernel.append((path, lineno, name, line))
         for lineno, name, line in check_fixed_reader_names(path, lines):
             fixed_reader.append((path, lineno, name, line))
+        for lineno, name, line in check_non_ascii_path_literals(path, lines):
+            non_ascii_path.append((path, lineno, name, line))
 
     failed = False
     if violations:
@@ -607,12 +703,23 @@ def main() -> int:
               f"in {scanned} test files; see #1205")
         failed = True
 
+    if non_ascii_path:
+        for path, lineno, name, line in non_ascii_path:
+            rel = path.relative_to(root)
+            print(f"{rel}:{lineno}: non-ASCII path/filename literal \"{name}\" breaks on "
+                  f"Windows (ANSI code page vs UTF-8; use an ASCII name, or "
+                  f"// NOLINT(non-ascii-path): <reason> for pure-function path cases): "
+                  f"{line}")
+        print(f"FAILED: {len(non_ascii_path)} non-ASCII path literal violation(s) "
+              f"in {scanned} test files; see #1337")
+        failed = True
+
     if failed:
         return 1
 
     print(f"OK: {scanned} test files scanned, no hardcoded POSIX home paths, "
           f"no fixed-name temp paths, no fixed-name kernel objects, "
-          f"no fixed-name reader names")
+          f"no fixed-name reader names, no non-ASCII path literals")
     return 0
 
 
@@ -623,6 +730,7 @@ def selftest() -> int:
     形状，`temp_directory_path(ec)` 是合法重载，折行是 clang-format ColumnLimit=100
     的常规产物。没有自测的话，正则被"简化"回逐行匹配也没人会发现。
     #1086 追加固定名 `NamedSemaphore` 字面量规则的正/负例。
+    #1337 追加非 ASCII 路径 / 文件名字面量规则的正/负例。
     """
     temp_cases = [
         # (说明, 代码, 是否应报)
@@ -696,6 +804,28 @@ def selftest() -> int:
          '// NOLINT(fixed-kernel-name): production name\nmeta_->add_reader("dzsysmon", 0);', False),
         ("注释", '// meta_->add_reader("test_reader", 0);', False),
     ]
+    path_cases = [
+        # (说明, 代码, 是否应报)
+        ("非 ASCII 文件名（扩展名）", 'auto p = "中文 名.txt";', True),
+        ("非 ASCII 路径（扩展名）", 'auto p = "work/中文 名.txt";', True),
+        ("斜杠 + 扩展名", 'validate("名字/文件.txt");', True),
+        ("ASCII 段斜杠路径", 'auto p = "work/中文目录";', True),
+        ("根斜杠路径", 'auto p = "/中文/文件";', True),
+        ("JSON 扩展名", 'auto p = "配置/中文.json";', True),
+        ("纯中文斜杠短语（保守跳过）", 'auto msg = "当日订单/成交基准装载失败";', False),
+        ("纯中文斜杠串（保守跳过）", 'auto p = "目录/文件";', False),
+        ("进度分数自然语言", 'auto msg = "进度 5/10";', False),
+        ("中文标点", 'auto msg = "文件，中文.txt";', False),
+        ("纯中文消息", 'auto msg = "登录成功";', False),
+        ("ASCII 路径", 'auto p = "work/file.txt";', False),
+        ("行内 NOLINT",
+         'auto p = "中文 名.txt";  // NOLINT(non-ascii-path): pure percent-encode case',
+         False),
+        ("上一行 NOLINT",
+         '// NOLINT(non-ascii-path): pure percent-encode case\nauto p = "中文 名.txt";',
+         False),
+        ("注释", '// auto p = "中文 名.txt";', False),
+    ]
     failures = 0
     for label, code, should_flag in temp_cases:
         lines = code.split("\n")
@@ -719,11 +849,19 @@ def selftest() -> int:
         if flagged != should_flag:
             print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
             failures += 1
+    for label, code, should_flag in path_cases:
+        lines = code.split("\n")
+        hits = check_non_ascii_path_literals(Path("probe_test.cpp"), [""] + lines)
+        flagged = bool(hits)
+        if flagged != should_flag:
+            print(f"selftest FAIL: {label}: expected flagged={should_flag}, got {flagged}")
+            failures += 1
     if failures:
         return 1
     print(f"selftest OK: {len(temp_cases)} temp-path cases + "
           f"{len(kernel_cases)} kernel-object cases + "
-          f"{len(reader_cases)} fixed-reader-name cases")
+          f"{len(reader_cases)} fixed-reader-name cases + "
+          f"{len(path_cases)} non-ascii-path cases")
     return 0
 
 
