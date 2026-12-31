@@ -223,6 +223,26 @@ StrategyWorkspacePathResult resolve_strategy_workspace_write_path(
     const std::filesystem::path& configs_dir,
     const std::filesystem::path& home_dir);
 
+/// 审计 / 备份路径标识（issue #1316）：根内 = 根相对 POSIX 路径；根外登记 =
+/// `kind:<entry_source|config|readme>`；`logs_dir` 内 = `logs:<相对名>`；其余兜底文件名。
+/// 空路径返回空串。
+std::string strategy_audit_path_label(const nlohmann::json& config,
+                                      const std::filesystem::path& normalized_path,
+                                      const std::filesystem::path& configs_dir);
+
+/// 备份 `original_path`（根相对路径或 `kind:` / `logs:` 标识）→ 恢复目标解析（issue #1316）：
+/// `kind:*` / `logs:*` 解析已登记路径（`kind:` 仅接受 entry_source / config / readme；
+/// `logs:` 名额须为合法日志名，目标位于 `logs_dir` 内且父目录存在）；其余按工作区写目标
+/// 走 `resolve_strategy_workspace_write_path`（`InvalidPath` / `Forbidden` / `NotFound`）。
+/// 空 label / 未知 `kind:` 标识 / 非法 `logs:` 名 → `InvalidPath`；未登记 → `NotFound`；
+/// 符号链接成分 / 越界 → `Forbidden`。`Ok` 时填充 `normalized` / `root_norm` / `relative` /
+/// `exists` / `is_directory` / `is_regular`。
+StrategyWorkspacePathResult resolve_strategy_backup_target_path(
+    const nlohmann::json& config,
+    const std::string& label,
+    const std::filesystem::path& configs_dir,
+    const std::filesystem::path& home_dir);
+
 /// 原始字节上传原子写结果（issue #1315）。
 struct StrategyFileUploadWriteResult {
     bool ok = false;

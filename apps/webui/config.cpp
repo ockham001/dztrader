@@ -69,9 +69,10 @@ WebuiConfig load_webui_config(const std::filesystem::path& json_path) {
         cfg.notify_dedup_cooldown_sec = data["notify"].value("dedup_cooldown_sec", 600);
     }
 
-    // 策略文件工作区 / 传输配置（契约 rest §2.14 / #1315）：缺省默认；逐字段校验整数范围
-    // （max_concurrent_transfers 1..64、transfer_timeout_sec 1..3600），非法字段回退默认并
-    // 打 ERROR 日志，不抛异常、不拒绝启动；非对象段整体回退默认。
+    // 策略文件工作区 / 传输配置（契约 rest §2.14 / #1315 / #1316）：缺省默认；逐字段校验
+    // 整数范围（max_concurrent_transfers 1..64、transfer_timeout_sec 1..3600、
+    // max_versions_per_file 0..100、version_retention_days 1..3650、audit_retention_days
+    // 1..3650），非法字段回退默认并打 ERROR 日志，不抛异常、不拒绝启动；非对象段整体回退默认。
     if (data.contains("strategy_files")) {
         const auto& section = data["strategy_files"];
         if (!section.is_object()) {
@@ -122,6 +123,12 @@ WebuiConfig load_webui_config(const std::filesystem::path& json_path) {
                 static_cast<std::size_t>(read_int_field("max_concurrent_transfers", 1, 64, 2));
             cfg.strategy_files.transfer_timeout_sec =
                 read_int_field("transfer_timeout_sec", 1, 3600, 120);
+            cfg.strategy_files.max_versions_per_file =
+                read_int_field("max_versions_per_file", 0, 100, 5);
+            cfg.strategy_files.version_retention_days =
+                read_int_field("version_retention_days", 1, 3650, 30);
+            cfg.strategy_files.audit_retention_days =
+                read_int_field("audit_retention_days", 1, 3650, 90);
         }
     }
 
@@ -250,8 +257,13 @@ void generate_default_config(const std::filesystem::path& json_path) {
          }},
         // 去重只有一个可配时间参数（#539 M1 / ADR 0064）：旧的 dedup_window_sec 从未参与判定
         {"notify", {{"cache_size", 100}, {"dedup_cooldown_sec", 600}}},
-        // 策略文件工作区 / 传输配置（#1315）：本票只生成并发与超时两个字段。
-        {"strategy_files", {{"max_concurrent_transfers", 2}, {"transfer_timeout_sec", 120}}}};
+        // 策略文件工作区 / 传输配置（#1315 / #1316）：5 字段全部生成，与结构体默认值一致。
+        {"strategy_files",
+         {{"max_concurrent_transfers", 2},
+          {"transfer_timeout_sec", 120},
+          {"max_versions_per_file", 5},
+          {"version_retention_days", 30},
+          {"audit_retention_days", 90}}}};
 
     // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件
     dztrader::io::save_json_atomic(json_path, data);

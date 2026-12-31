@@ -30,6 +30,7 @@
 #include "strategy_controller.h"
 #include "strategy_console_domain_service.h"
 #include "strategy_domain_service.h"
+#include "strategy_file_audit.h"
 #include "strategy_files.h"
 #include "logical_position_service.h"
 #include "system_alerts_service.h"
@@ -333,13 +334,23 @@ int main(int argc, char* argv[]) {
     dztrader::webui::StrategyTransferConfig transfer_cfg;
     transfer_cfg.max_concurrent_transfers = cfg.strategy_files.max_concurrent_transfers;
     transfer_cfg.transfer_timeout = std::chrono::seconds(cfg.strategy_files.transfer_timeout_sec);
-    drogon::app().registerController(std::make_shared<dztrader::webui::StrategyCtrl>(
+    // 策略文件审计 / 备份保留配置（#1316）：由 webui.json 的 strategy_files 段构造；
+    // backup_root 传空走默认 `$DZTRADER_HOME/strategy_file_backups`。
+    dztrader::webui::StrategyFileRetentionConfig retention_cfg;
+    retention_cfg.max_versions_per_file = cfg.strategy_files.max_versions_per_file;
+    retention_cfg.version_retention_days = cfg.strategy_files.version_retention_days;
+    retention_cfg.audit_retention_days = cfg.strategy_files.audit_retention_days;
+    auto strategy_ctrl = std::make_shared<dztrader::webui::StrategyCtrl>(
         repo, shm_writer, process_mirror, *strategy_domain,
         dztrader::webui::StrategyIoQueryService::DbPathProvider{},
         [ws_ctrl](const std::string& strategy_id, const std::string& content) {
             ws_ctrl->forward_strategy_input_echo(strategy_id, content);
         },
-        transfer_cfg));
+        transfer_cfg, std::shared_ptr<dztrader::webui::StrategyTransferPool>{},
+        std::shared_ptr<dztrader::webui::StrategyWritePathLocks>{}, std::filesystem::path{},
+        retention_cfg);
+    strategy_ctrl->file_maintenance()->start();
+    drogon::app().registerController(strategy_ctrl);
 
     // 注册 /api/login 控制器
     // 共享 WebuiConfig 持有者: SettingsCtrl 热生效 token_ttl_sec 时 LoginCtrl 同步可见
@@ -938,5 +949,7 @@ int main(int argc, char* argv[]) {
     // 关闭时终止仍在跑的外部命令并 join 专用线程（#816 AC：在跑命令干净收尾）。
     // 收尾路径的完成回调在 stop() 返回前同步交付，不依赖已停止的 IO 循环。
     process_runner->stop();
+    // 策略文件维护线程（#1316）：与 event_monitor / process_runner 一样在 run 返回后显式停止。
+    strategy_ctrl->file_maintenance()->stop();
     return 0;
 }

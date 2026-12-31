@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "repository.h"
 #include "db_init.h"
+#include "test_temp_dir.h"
 #include <sqlite3.h>
 #include <dztrader/core/this_process.h>
 #include <algorithm>
@@ -647,6 +648,374 @@ TEST_F(RepositoryTest, DeleteUserCleansRefreshTokens) {
     EXPECT_FALSE(repo_.get_refresh_token("d1").has_value());
     EXPECT_FALSE(repo_.get_refresh_token("d2").has_value());
     EXPECT_TRUE(repo_.get_refresh_token("e1").has_value());
+}
+
+// ---- 策略文件审计 / 备份元数据两表（契约 rest §2.14 / issue #1316）----
+
+// 两表与索引存在（真实临时文件 DB 构造两次确认幂等），列名 / 类型 / 主键与契约一致。
+TEST(RepositoryStrategyFileSchemaTest, TablesAndIndexesExistAndSchemaIsIdempotent) {
+    dztrader::test::ScopedTempDir temp_dir("dz_webui_repo_strategy_file_schema");
+    const auto db_path = temp_dir.path() / "platform.db";
+
+    // 同一库文件构造两次：run_schema 幂等（CREATE TABLE/INDEX IF NOT EXISTS），不报错。
+    {
+        Repository first(db_path);
+    }
+    Repository second(db_path);
+
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(db_path.string().c_str(), &raw), SQLITE_OK);
+
+    struct ColumnInfo {
+        std::string name;
+        std::string type;
+        int pk = 0;
+    };
+    const auto read_columns = [raw](const char* table) {
+        std::vector<ColumnInfo> cols;
+        sqlite3_stmt* stmt = nullptr;
+        const std::string sql = std::string("PRAGMA table_info(") + table + ")";
+        if (sqlite3_prepare_v2(raw, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            return cols;
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const auto* name = sqlite3_column_text(stmt, 1);
+            const auto* type = sqlite3_column_text(stmt, 2);
+            cols.push_back(ColumnInfo{name ? reinterpret_cast<const char*>(name) : "",
+                                      type ? reinterpret_cast<const char*>(type) : "",
+                                      sqlite3_column_int(stmt, 5)});
+        }
+        sqlite3_finalize(stmt);
+        return cols;
+    };
+    const auto check_columns = [](const std::vector<ColumnInfo>& actual,
+                                  const std::vector<ColumnInfo>& expected) {
+        EXPECT_EQ(actual.size(), expected.size());
+        if (actual.size() != expected.size()) {
+            return;
+        }
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(actual[i].name, expected[i].name) << i;
+            EXPECT_EQ(actual[i].type, expected[i].type) << i;
+            EXPECT_EQ(actual[i].pk, expected[i].pk) << i;
+        }
+    };
+
+    check_columns(read_columns("strategy_file_audit"), {{"id", "INTEGER", 1},
+                                                        {"ts", "INTEGER", 0},
+                                                        {"actor", "TEXT", 0},
+                                                        {"strategy_id", "TEXT", 0},
+                                                        {"path", "TEXT", 0},
+                                                        {"action", "TEXT", 0},
+                                                        {"size", "INTEGER", 0},
+                                                        {"sha256", "TEXT", 0},
+                                                        {"result", "TEXT", 0},
+                                                        {"reason", "TEXT", 0}});
+    check_columns(read_columns("strategy_file_backups"), {{"id", "INTEGER", 1},
+                                                          {"strategy_id", "TEXT", 0},
+                                                          {"kind", "TEXT", 0},
+                                                          {"original_path", "TEXT", 0},
+                                                          {"backup_path", "TEXT", 0},
+                                                          {"size", "INTEGER", 0},
+                                                          {"sha256", "TEXT", 0},
+                                                          {"actor", "TEXT", 0},
+                                                          {"action", "TEXT", 0},
+                                                          {"reason", "TEXT", 0},
+                                                          {"created_at", "INTEGER", 0},
+                                                          {"expires_at", "INTEGER", 0},
+                                                          {"state", "TEXT", 0},
+                                                          {"restored_at", "INTEGER", 0}});
+
+    std::vector<std::string> indexes;
+    sqlite3_stmt* idx_stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(raw,
+                                 "SELECT name FROM sqlite_master WHERE type = 'index' AND "
+                                 "name LIKE 'idx_strategy_file_%'",
+                                 -1, &idx_stmt, nullptr),
+              SQLITE_OK);
+    while (sqlite3_step(idx_stmt) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(idx_stmt, 0);
+        indexes.emplace_back(name ? reinterpret_cast<const char*>(name) : "");
+    }
+    sqlite3_finalize(idx_stmt);
+    sqlite3_close(raw);
+    for (const char* expected_index :
+         {"idx_strategy_file_audit_strategy_ts", "idx_strategy_file_audit_ts",
+          "idx_strategy_file_backups_strategy_created",
+          "idx_strategy_file_backups_state_expires"}) {
+        EXPECT_NE(std::find(indexes.begin(), indexes.end(), expected_index), indexes.end())
+            << expected_index;
+    }
+}
+
+TEST_F(RepositoryTest, StrategyFileAuditInsertListCursorAndPurge) {
+    StrategyFileAuditInsert first;
+    first.ts = 1000;
+    first.actor = "admin";
+    first.strategy_id = "s1";
+    first.path = "a.txt";
+    first.action = "save";
+    first.size = int64_t{5};
+    first.sha256 = std::string{"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"};
+    first.result = "ok";
+    const int64_t id1 = repo_.insert_strategy_file_audit(first);
+    ASSERT_GT(id1, 0);
+
+    // 失败操作同样留痕（reason 落库）；size/sha256 缺失绑定 NULL。
+    StrategyFileAuditInsert failed;
+    failed.ts = 2000;
+    failed.actor = "admin";
+    failed.strategy_id = "s1";
+    failed.path = "a.txt";
+    failed.action = "save";
+    failed.result = "failed";
+    failed.reason = "etag mismatch";
+    const int64_t id2 = repo_.insert_strategy_file_audit(failed);
+    ASSERT_GT(id2, id1);
+
+    StrategyFileAuditInsert other;
+    other.ts = 3000;
+    other.actor = "viewer";
+    other.strategy_id = "s2";
+    other.path = "b.txt";
+    other.action = "delete";
+    other.result = "ok";
+    const int64_t id3 = repo_.insert_strategy_file_audit(other);
+    ASSERT_GT(id3, id2);
+
+    // 倒序 + limit 1：拿 id2，has_more=true；再用 before_id=id2 拿 id1，has_more=false。
+    bool has_more = true;
+    const auto page1 = repo_.list_strategy_file_audit("s1", std::nullopt, 1, has_more);
+    ASSERT_EQ(page1.size(), 1u);
+    EXPECT_TRUE(has_more);
+    EXPECT_EQ(page1[0].id, id2);
+    EXPECT_EQ(page1[0].ts, 2000);
+    EXPECT_EQ(page1[0].actor, "admin");
+    EXPECT_EQ(page1[0].strategy_id, "s1");
+    EXPECT_EQ(page1[0].path, "a.txt");
+    EXPECT_EQ(page1[0].action, "save");
+    EXPECT_FALSE(page1[0].size.has_value());
+    EXPECT_FALSE(page1[0].sha256.has_value());
+    EXPECT_EQ(page1[0].result, "failed");
+    EXPECT_EQ(page1[0].reason, "etag mismatch");
+
+    const auto page2 = repo_.list_strategy_file_audit("s1", id2, 1, has_more);
+    ASSERT_EQ(page2.size(), 1u);
+    EXPECT_FALSE(has_more);
+    EXPECT_EQ(page2[0].id, id1);
+    EXPECT_EQ(page2[0].ts, 1000);
+    ASSERT_TRUE(page2[0].size.has_value());
+    EXPECT_EQ(*page2[0].size, 5);
+    ASSERT_TRUE(page2[0].sha256.has_value());
+    EXPECT_EQ(*page2[0].sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    EXPECT_EQ(page2[0].result, "ok");
+    EXPECT_EQ(page2[0].reason, "");
+
+    // 同策略恰 2 行时 limit=2：has_more=false，不回多。
+    const auto all_s1 = repo_.list_strategy_file_audit("s1", std::nullopt, 2, has_more);
+    ASSERT_EQ(all_s1.size(), 2u);
+    EXPECT_FALSE(has_more);
+    EXPECT_EQ(all_s1[0].id, id2);
+    EXPECT_EQ(all_s1[1].id, id1);
+
+    // 策略隔离：s2 只看到自己的行。
+    const auto s2_rows = repo_.list_strategy_file_audit("s2", std::nullopt, 10, has_more);
+    ASSERT_EQ(s2_rows.size(), 1u);
+    EXPECT_EQ(s2_rows[0].id, id3);
+    EXPECT_EQ(s2_rows[0].actor, "viewer");
+
+    // limit<=0 防御：空结果、has_more=false。
+    const auto empty_page = repo_.list_strategy_file_audit("s1", std::nullopt, 0, has_more);
+    EXPECT_TRUE(empty_page.empty());
+    EXPECT_FALSE(has_more);
+
+    // 保留期清理：ts < cutoff 的行被删，其余保留。
+    StrategyFileAuditInsert old;
+    old.ts = 100;
+    old.actor = "admin";
+    old.strategy_id = "s1";
+    old.path = "old.txt";
+    old.action = "save";
+    old.result = "ok";
+    const int64_t old_id = repo_.insert_strategy_file_audit(old);
+    ASSERT_GT(old_id, id3);
+    EXPECT_EQ(repo_.purge_strategy_file_audit_before(500), 1);
+    EXPECT_EQ(repo_.purge_strategy_file_audit_before(50), 0);
+    const auto remaining = repo_.list_strategy_file_audit("s1", std::nullopt, 10, has_more);
+    ASSERT_EQ(remaining.size(), 2u);
+    EXPECT_EQ(remaining[0].id, id2);
+    EXPECT_EQ(remaining[1].id, id1);
+}
+
+TEST_F(RepositoryTest, StrategyFileBackupInsertFinalizeListAndGet) {
+    StrategyFileBackupRow version1;
+    version1.strategy_id = "s1";
+    version1.kind = "version";
+    version1.original_path = "a.txt";
+    version1.actor = "admin";
+    version1.action = "save";
+    version1.created_at = 1000;
+    version1.expires_at = int64_t{5000};
+    version1.state = "active";
+    const int64_t id1 = repo_.insert_strategy_file_backup(version1);
+    ASSERT_GT(id1, 0);
+
+    // 未 finalize：backup_path/sha256 空串、size=0、restored_at NULL。
+    const auto pending = repo_.get_strategy_file_backup(id1);
+    ASSERT_TRUE(pending.has_value());
+    EXPECT_EQ(pending->backup_path, "");
+    EXPECT_EQ(pending->size, 0);
+    EXPECT_EQ(pending->sha256, "");
+    EXPECT_EQ(pending->reason, "");
+    ASSERT_TRUE(pending->expires_at.has_value());
+    EXPECT_EQ(*pending->expires_at, 5000);
+    EXPECT_FALSE(pending->restored_at.has_value());
+    EXPECT_EQ(pending->state, "active");
+    EXPECT_FALSE(repo_.get_strategy_file_backup(99999).has_value());
+
+    ASSERT_TRUE(repo_.finalize_strategy_file_backup(id1, "s1/1", 5, "hash-a"));
+    const auto finalized = repo_.get_strategy_file_backup(id1);
+    ASSERT_TRUE(finalized.has_value());
+    EXPECT_EQ(finalized->backup_path, "s1/1");
+    EXPECT_EQ(finalized->size, 5);
+    EXPECT_EQ(finalized->sha256, "hash-a");
+    EXPECT_FALSE(repo_.finalize_strategy_file_backup(99999, "x", 0, ""));
+
+    // 同策略同原路径的第二个版本（更新、无过期时间）。
+    StrategyFileBackupRow version2 = version1;
+    version2.created_at = 2000;
+    version2.expires_at = std::nullopt;
+    const int64_t id2 = repo_.insert_strategy_file_backup(version2);
+    ASSERT_GT(id2, id1);
+    ASSERT_TRUE(repo_.finalize_strategy_file_backup(id2, "s1/2", 7, "hash-b"));
+
+    // 回收站备份（kind=trash），不计入版本查询。
+    StrategyFileBackupRow trash = version1;
+    trash.kind = "trash";
+    trash.original_path = "dir";
+    trash.created_at = 2100;
+    trash.expires_at = int64_t{4000};
+    const int64_t id3 = repo_.insert_strategy_file_backup(trash);
+    ASSERT_GT(id3, id2);
+    ASSERT_TRUE(repo_.finalize_strategy_file_backup(id3, "s1/3", 9, "hash-c"));
+
+    // 另一策略的版本，用于验证分组排序。
+    StrategyFileBackupRow other_version = version1;
+    other_version.strategy_id = "s2";
+    other_version.created_at = 1500;
+    other_version.expires_at = int64_t{4000};
+    const int64_t id4 = repo_.insert_strategy_file_backup(other_version);
+    ASSERT_GT(id4, id3);
+    ASSERT_TRUE(repo_.finalize_strategy_file_backup(id4, "s2/4", 3, "hash-d"));
+
+    const auto all = repo_.list_strategy_file_backups("s1");
+    ASSERT_EQ(all.size(), 3u);
+    EXPECT_EQ(all[0].id, id3);
+    EXPECT_EQ(all[1].id, id2);
+    EXPECT_EQ(all[2].id, id1);
+
+    // 版本查询：state=active AND kind=version AND original_path 匹配，created_at DESC, id DESC。
+    const auto versions = repo_.list_strategy_file_versions("s1", "a.txt");
+    ASSERT_EQ(versions.size(), 2u);
+    EXPECT_EQ(versions[0].id, id2);
+    EXPECT_EQ(versions[1].id, id1);
+
+    // 全部活跃版本：strategy_id, original_path, created_at DESC, id DESC。
+    const auto all_versions = repo_.list_all_active_strategy_file_versions();
+    ASSERT_EQ(all_versions.size(), 3u);
+    EXPECT_EQ(all_versions[0].id, id2);
+    EXPECT_EQ(all_versions[1].id, id1);
+    EXPECT_EQ(all_versions[2].id, id4);
+
+    // 过期查询：active AND expires_at IS NOT NULL AND expires_at <= now，id ASC。
+    const auto expired_at_5000 = repo_.list_expired_strategy_file_backups(5000);
+    ASSERT_EQ(expired_at_5000.size(), 3u);
+    EXPECT_EQ(expired_at_5000[0].id, id1);
+    EXPECT_EQ(expired_at_5000[1].id, id3);
+    EXPECT_EQ(expired_at_5000[2].id, id4);
+    // 边界：3999 时全部未过期（expires_at=4000/5000 严格大于 now）。
+    EXPECT_TRUE(repo_.list_expired_strategy_file_backups(3999).empty());
+
+    // mark restored：仅 active 生效；已 restored 不再可 purged，也不出现在过期查询。
+    ASSERT_TRUE(repo_.mark_strategy_file_backup_restored(id3, 7000));
+    const auto restored = repo_.get_strategy_file_backup(id3);
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->state, "restored");
+    ASSERT_TRUE(restored->restored_at.has_value());
+    EXPECT_EQ(*restored->restored_at, 7000);
+    EXPECT_FALSE(repo_.mark_strategy_file_backup_restored(id3, 8000));
+    EXPECT_FALSE(repo_.mark_strategy_file_backup_purged(id3));
+    EXPECT_EQ(repo_.list_strategy_file_backups("s1").size(), 3u);
+    const auto expired_after_restore = repo_.list_expired_strategy_file_backups(5000);
+    ASSERT_EQ(expired_after_restore.size(), 2u);
+    EXPECT_EQ(expired_after_restore[0].id, id1);
+    EXPECT_EQ(expired_after_restore[1].id, id4);
+
+    // mark purged：版本查询与全部活跃版本查询都排除已清理行。
+    ASSERT_TRUE(repo_.mark_strategy_file_backup_purged(id2));
+    EXPECT_FALSE(repo_.mark_strategy_file_backup_purged(id2));
+    EXPECT_FALSE(repo_.mark_strategy_file_backup_restored(id2, 9000));
+    const auto versions_after = repo_.list_strategy_file_versions("s1", "a.txt");
+    ASSERT_EQ(versions_after.size(), 1u);
+    EXPECT_EQ(versions_after[0].id, id1);
+    const auto all_after = repo_.list_all_active_strategy_file_versions();
+    ASSERT_EQ(all_after.size(), 2u);
+    EXPECT_EQ(all_after[0].id, id1);
+    EXPECT_EQ(all_after[1].id, id4);
+
+    // 删除元数据行。
+    ASSERT_TRUE(repo_.delete_strategy_file_backup(id4));
+    EXPECT_FALSE(repo_.get_strategy_file_backup(id4).has_value());
+    EXPECT_FALSE(repo_.delete_strategy_file_backup(id4));
+}
+
+// 真库文件重开：审计与备份元数据跨重启可见。
+TEST(RepositoryStrategyFilePersistenceTest, AuditAndBackupSurviveReopen) {
+    dztrader::test::ScopedTempDir temp_dir("dz_webui_repo_strategy_file_persist");
+    const auto db_path = temp_dir.path() / "platform.db";
+    int64_t audit_id = 0;
+    int64_t backup_id = 0;
+    {
+        Repository repo(db_path);
+        StrategyFileAuditInsert audit;
+        audit.ts = 100;
+        audit.actor = "alice";
+        audit.strategy_id = "s1";
+        audit.path = "a.txt";
+        audit.action = "save";
+        audit.size = int64_t{5};
+        audit.sha256 = std::string{"deadbeef"};
+        audit.result = "ok";
+        audit_id = repo.insert_strategy_file_audit(audit);
+        ASSERT_GT(audit_id, 0);
+
+        StrategyFileBackupRow backup;
+        backup.strategy_id = "s1";
+        backup.kind = "version";
+        backup.original_path = "a.txt";
+        backup.actor = "alice";
+        backup.action = "save";
+        backup.created_at = 100;
+        backup.expires_at = int64_t{12345};
+        backup.state = "active";
+        backup_id = repo.insert_strategy_file_backup(backup);
+        ASSERT_GT(backup_id, 0);
+        ASSERT_TRUE(repo.finalize_strategy_file_backup(backup_id, "s1/1", 5, "deadbeef"));
+    }
+    Repository reopened(db_path);
+    bool has_more = false;
+    const auto rows = reopened.list_strategy_file_audit("s1", std::nullopt, 10, has_more);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].id, audit_id);
+    EXPECT_EQ(rows[0].actor, "alice");
+    ASSERT_TRUE(rows[0].sha256.has_value());
+    EXPECT_EQ(*rows[0].sha256, "deadbeef");
+    const auto backup = reopened.get_strategy_file_backup(backup_id);
+    ASSERT_TRUE(backup.has_value());
+    EXPECT_EQ(backup->backup_path, "s1/1");
+    EXPECT_EQ(backup->state, "active");
+    ASSERT_TRUE(backup->expires_at.has_value());
+    EXPECT_EQ(*backup->expires_at, 12345);
 }
 
 }  // anonymous namespace

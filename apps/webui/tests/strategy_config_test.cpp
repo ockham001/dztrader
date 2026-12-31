@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -757,6 +758,118 @@ TEST_F(StrategyConfigTest, SaveRegisteredConfigBytesWriteFailedKeepsTargetAbsent
     EXPECT_TRUE(result.etag.empty());
     EXPECT_FALSE(std::filesystem::exists(dir_ / "missing_dir"));
     EXPECT_TRUE(directory_names(dir_).empty());
+}
+
+// ============================================================================
+// 配置保存钩子（StrategyConfigSaveHooks，issue #1316）
+// ============================================================================
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigHooksOrderOnOkAndExceptionSafety) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string etag = config_etag(path);
+    std::vector<std::string> events;
+    std::string seen_before_write;
+    StrategyConfigSaveHooks hooks;
+    hooks.before_write = [&]() {
+        events.push_back("before_write");
+        seen_before_write = read_file_bytes(path);
+    };
+    hooks.on_result = [&](const StrategyConfigSaveResult& result) {
+        events.push_back(result.status == StrategyConfigSaveStatus::Ok ? "on_result:ok"
+                                                                       : "on_result:other");
+    };
+    const auto saved = save_registered_config_content(path, "{\"new\": 1}\n", etag, false,
+                                                      "Stopped", false, false, false, hooks);
+    ASSERT_EQ(saved.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_EQ(seen_before_write, "{\"old\": true}\n");
+    EXPECT_EQ(events, (std::vector<std::string>{"before_write", "on_result:ok"}));
+    EXPECT_EQ(read_file_bytes(path), "{\"new\": 1}\n");
+
+    // bytes 入口：既有 Ok 先 before_write 再 on_result:ok。
+    events.clear();
+    const auto replaced = save_registered_config_bytes(path, "{\"new\": 2}\n", false, "Stopped",
+                                                       false, false, false, hooks);
+    ASSERT_EQ(replaced.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_EQ(events, (std::vector<std::string>{"before_write", "on_result:ok"}));
+    EXPECT_EQ(read_file_bytes(path), "{\"new\": 2}\n");
+
+    // bytes 入口新目标（既有 Missing）：不调用 before_write，只 on_result:ok。
+    events.clear();
+    const auto fresh = dir_ / "fresh.json";
+    const auto created = save_registered_config_bytes(fresh, "{\"a\": 1}\n", false, "Stopped",
+                                                      false, false, false, hooks);
+    ASSERT_EQ(created.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_EQ(events, (std::vector<std::string>{"on_result:ok"}));
+    EXPECT_EQ(read_file_bytes(fresh), "{\"a\": 1}\n");
+
+    // 钩子抛异常被吞掉，不改变保存结果与落盘内容。
+    StrategyConfigSaveHooks throwing;
+    throwing.before_write = []() { throw std::runtime_error("before boom"); };
+    throwing.on_result = [](const StrategyConfigSaveResult&) {
+        throw std::runtime_error("result boom");
+    };
+    const auto still = save_registered_config_content(path, "{\"new\": 3}\n", replaced.etag, false,
+                                                      "Stopped", false, false, false, throwing);
+    ASSERT_EQ(still.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_FALSE(still.etag.empty());
+    EXPECT_EQ(read_file_bytes(path), "{\"new\": 3}\n");
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigHooksOnResultOncePerFailureBranch) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string original = read_file_bytes(path);
+    const std::string etag = config_etag(path);
+    int before_count = 0;
+    std::vector<StrategyConfigSaveStatus> statuses;
+    StrategyConfigSaveHooks hooks;
+    hooks.before_write = [&]() { ++before_count; };
+    hooks.on_result = [&](const StrategyConfigSaveResult& result) {
+        statuses.push_back(result.status);
+    };
+
+    const auto blocked = save_registered_config_content(path, "{\"new\": 1}\n", etag, false,
+                                                        "Running", false, false, false, hooks);
+    EXPECT_EQ(blocked.status, StrategyConfigSaveStatus::Blocked);
+    const auto confirm = save_registered_config_content(path, "{\"new\": 1}\n", etag, false,
+                                                        "Stopped", false, true, false, hooks);
+    EXPECT_EQ(confirm.status, StrategyConfigSaveStatus::ConfirmRequired);
+    const auto mismatch = save_registered_config_content(path, "{\"new\": 1}\n", "bad", false,
+                                                         "Stopped", false, false, false, hooks);
+    EXPECT_EQ(mismatch.status, StrategyConfigSaveStatus::EtagMismatch);
+    const auto syntax = save_registered_config_content(path, "{bad", etag, false, "Stopped", false,
+                                                       false, false, hooks);
+    EXPECT_EQ(syntax.status, StrategyConfigSaveStatus::InvalidSyntax);
+    const auto missing = save_registered_config_content(
+        dir_ / "missing.json", "{\"a\": 1}\n", "", false, "Stopped", false, false, false, hooks);
+    EXPECT_EQ(missing.status, StrategyConfigSaveStatus::Missing);
+    const auto too_large = save_registered_config_bytes(path, std::string(kLimit + 1, ' '), false,
+                                                        "Stopped", false, false, false, hooks);
+    EXPECT_EQ(too_large.status, StrategyConfigSaveStatus::TooLarge);
+    const auto unsupported = save_registered_config_bytes(dir_ / "cfg.xml", "x", false, "Stopped",
+                                                          false, false, false, hooks);
+    EXPECT_EQ(unsupported.status, StrategyConfigSaveStatus::UnsupportedFormat);
+    const auto write_failed = save_registered_config_bytes(
+        dir_ / "no_dir" / "cfg.json", "{\"a\": 1}\n", false, "Stopped", false, false, false, hooks);
+    EXPECT_EQ(write_failed.status, StrategyConfigSaveStatus::WriteFailed);
+    const auto big = dir_ / "big.json";
+    write_file_bytes(big, std::string(kLimit + 1, 'a'));
+    const auto existing_big = save_registered_config_bytes(big, "{\"a\": 1}\n", false, "Stopped",
+                                                           false, false, false, hooks);
+    EXPECT_EQ(existing_big.status, StrategyConfigSaveStatus::ExistingTooLarge);
+
+    EXPECT_EQ(before_count, 0);
+    const std::vector<StrategyConfigSaveStatus> expected = {
+        StrategyConfigSaveStatus::Blocked,           StrategyConfigSaveStatus::ConfirmRequired,
+        StrategyConfigSaveStatus::EtagMismatch,      StrategyConfigSaveStatus::InvalidSyntax,
+        StrategyConfigSaveStatus::Missing,           StrategyConfigSaveStatus::TooLarge,
+        StrategyConfigSaveStatus::UnsupportedFormat, StrategyConfigSaveStatus::WriteFailed,
+        StrategyConfigSaveStatus::ExistingTooLarge,
+    };
+    EXPECT_EQ(statuses, expected);
+    EXPECT_EQ(read_file_bytes(path), original);
+    EXPECT_EQ(read_file_bytes(big).size(), kLimit + 1);
 }
 
 }  // namespace

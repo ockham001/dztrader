@@ -11,7 +11,7 @@
  * 内联 `role="dialog"` 确认（`useFocusTrap` 焦点移入 / 框内循环 / 关闭还原 + Esc 取消；
  * 确认关闭丢弃草稿，确认切换保留原标签草稿与 dirty）。
  *
- * 边界：文件管理类写操作仍归 #1315–#1316（本组件只接文本保存与未保存确认）；
+ * 边界：文件管理写操作归 #1315、操作记录 / 回收站历史 / 恢复归 #1316（本组件只接文本保存与未保存确认的对话框）；
  * 状态门禁以服务端响应的 `state` / `editable` / `read_only_reason` 为准。
  * 切换策略由宿主以 `:key="strategyId"` 重挂载（本组件同时 watch strategyId 自重置）。
  */
@@ -20,7 +20,9 @@ import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
 import { useFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
+import StrategyFileAuditPanel from '@/components/strategy/StrategyFileAuditPanel.vue'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
+import StrategyFileTrashPanel from '@/components/strategy/StrategyFileTrashPanel.vue'
 import {
   entryIconName,
   StrategyFileIcon,
@@ -33,10 +35,12 @@ import {
 } from '@/components/strategy/strategyFileText'
 import type { StrategyFileTab } from '@/components/strategy/strategyFileWorkspaceTypes'
 import type {
+  StrategyFileBackupKind,
   StrategyFileKind,
   StrategyWorkspaceEntry,
   StrategyWorkspaceShortcut,
   StrategyWorkspaceState,
+  StrategyWorkspaceTrashItem,
 } from '@/types/api'
 
 const props = defineProps<{
@@ -105,7 +109,22 @@ const pendingConfirm = ref<PendingConfirm | null>(null)
 const confirmDialogEl = ref<HTMLElement | null>(null)
 const confirmCancelEl = ref<HTMLButtonElement | null>(null)
 
-type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'move'
+// #1316 操作记录 / 回收站面板与恢复确认框
+type WorkspacePanel = 'audit' | 'trash'
+const activePanel = ref<WorkspacePanel | null>(null)
+const auditPanelRef = ref<InstanceType<typeof StrategyFileAuditPanel> | null>(null)
+const trashPanelRef = ref<InstanceType<typeof StrategyFileTrashPanel> | null>(null)
+const restoreDialog = ref<{
+  backupId: number
+  originalPath: string
+  kind: StrategyFileBackupKind
+} | null>(null)
+const restoreTarget = ref('')
+const restoreSubmitting = ref(false)
+const restoreDialogEl = ref<HTMLElement | null>(null)
+const restoreInputEl = ref<HTMLInputElement | null>(null)
+
+type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'move' | 'restore'
 /** 任一时刻只渲染一个 modal 对话框：强确认 / 未保存优先，其次输入对话框（底层状态保留）。 */
 const visibleDialog = computed<ActiveDialog | null>(() => {
   if (pendingConfirm.value !== null) return 'confirm'
@@ -113,6 +132,7 @@ const visibleDialog = computed<ActiveDialog | null>(() => {
   if (createDialog.value !== null) return 'create'
   if (uploadDialog.value) return 'upload'
   if (moveDialog.value !== null) return 'move'
+  if (restoreDialog.value !== null) return 'restore'
   return null
 })
 /** 操作类模态（输入 / 强确认）打开期间不让背景标签交互弹出第二层模态 */
@@ -121,6 +141,7 @@ const operationDialogOpen = computed<boolean>(() => (
   || createDialog.value !== null
   || uploadDialog.value
   || moveDialog.value !== null
+  || restoreDialog.value !== null
 ))
 
 // 各对话框的焦点管理（A9）：仅当前唯一可见的对话框激活焦点陷阱，
@@ -150,6 +171,11 @@ const confirmTrap = useFocusTrap({
   container: confirmDialogEl,
   initialFocus: confirmCancelEl,
 })
+const restoreTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'restore'),
+  container: restoreDialogEl,
+  initialFocus: restoreInputEl,
+})
 
 /** Esc 只由 overlayStack 真实栈顶响应（一次只关最顶层；焦点陷阱负责还原触发元素）。 */
 const dialogClosers: Array<{ trap: FocusTrapHandle; close: () => void }> = [
@@ -158,6 +184,7 @@ const dialogClosers: Array<{ trap: FocusTrapHandle; close: () => void }> = [
   { trap: createTrap, close: closeCreateDialog },
   { trap: uploadTrap, close: closeUploadDialog },
   { trap: moveTrap, close: closeMoveDialog },
+  { trap: restoreTrap, close: closeRestoreDialog },
 ]
 
 function onDialogKeydown(event: KeyboardEvent): void {
@@ -295,6 +322,10 @@ function resetWorkspaceState(): void {
   moveTarget.value = ''
   moveSubmitting.value = false
   pendingConfirm.value = null
+  activePanel.value = null
+  restoreDialog.value = null
+  restoreTarget.value = ''
+  restoreSubmitting.value = false
 }
 
 async function loadDirectory(path: string, session: number): Promise<void> {
@@ -599,6 +630,7 @@ function openCreateDialog(kind: CreateKind): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
   closeUploadDialog()
   closeMoveDialog()
+  closeRestoreDialog()
   operationError.value = ''
   createPath.value = ''
   createDialog.value = { kind }
@@ -661,6 +693,7 @@ function openUploadDialog(): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
   closeCreateDialog()
   closeMoveDialog()
+  closeRestoreDialog()
   operationError.value = ''
   uploadFile.value = null
   uploadTarget.value = ''
@@ -715,6 +748,7 @@ async function runUpload(path: string, file: File, confirmed: boolean): Promise<
     operationError.value = ''
     closeUploadDialog()
     await reloadTree()
+    if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
   } catch (error) {
     if (!confirmed && error instanceof ApiError && error.body?.code === 'confirmation_required') {
       pendingConfirm.value = {
@@ -734,6 +768,7 @@ function onReplaceInputChange(entry: StrategyWorkspaceEntry, event: Event): void
   const input = event.target as HTMLInputElement | null
   const file = input?.files?.[0] ?? null
   if (!file) return
+  closeRestoreDialog()
   operationError.value = ''
   pendingConfirm.value = {
     message: replaceConfirmMessage(entry),
@@ -761,6 +796,7 @@ function deleteConsequence(entry: StrategyWorkspaceEntry): string {
 
 function openDeleteDialog(entry: StrategyWorkspaceEntry): void {
   if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
+  closeRestoreDialog()
   operationError.value = ''
   pendingConfirm.value = {
     message: deleteConsequence(entry),
@@ -774,6 +810,7 @@ async function runDelete(path: string): Promise<void> {
     operationError.value = ''
     closeTabsUnderPath(path)
     await reloadTree()
+    if (activePanel.value === 'trash') void trashPanelRef.value?.refresh()
   } catch (error) {
     showOperationError(error)
   }
@@ -800,6 +837,7 @@ function openMoveDialog(entry: StrategyWorkspaceEntry): void {
   if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
   closeCreateDialog()
   closeUploadDialog()
+  closeRestoreDialog()
   operationError.value = ''
   moveDialog.value = { from: entry.path, label: entry.name }
   moveTarget.value = entry.path
@@ -856,6 +894,72 @@ async function runMove(from: string, to: string, confirmed: boolean): Promise<vo
   } finally {
     moveSubmitting.value = false
   }
+}
+
+// ===== #1316 操作记录 / 回收站面板与恢复 =====
+function togglePanel(panel: WorkspacePanel): void {
+  activePanel.value = activePanel.value === panel ? null : panel
+}
+
+function closePanel(): void {
+  activePanel.value = null
+}
+
+const restoreMessage = computed<string>(() => {
+  const dialog = restoreDialog.value
+  if (!dialog) return ''
+  const kindText = dialog.kind === 'version' ? '版本快照' : '回收站条目'
+  return `将从${kindText}恢复文件「${dialog.originalPath}」。默认恢复到原路径；`
+    + '若目标路径已存在则不会覆盖，可填写新的目标路径。'
+})
+
+function openRestoreDialog(item: StrategyWorkspaceTrashItem): void {
+  if (pendingUnsaved.value || operationDialogOpen.value) return
+  closeCreateDialog()
+  closeUploadDialog()
+  closeMoveDialog()
+  operationError.value = ''
+  restoreTarget.value = ''
+  restoreDialog.value = {
+    backupId: item.id,
+    originalPath: item.original_path,
+    kind: item.kind,
+  }
+}
+
+function closeRestoreDialog(): void {
+  restoreDialog.value = null
+  restoreTarget.value = ''
+  restoreSubmitting.value = false
+}
+
+async function submitRestore(): Promise<void> {
+  const dialog = restoreDialog.value
+  if (!dialog || restoreSubmitting.value) return
+  const target = restoreTarget.value.trim()
+  restoreSubmitting.value = true
+  try {
+    await strategiesApi.filesRestore(
+      props.strategyId,
+      target ? { backup_id: dialog.backupId, target } : { backup_id: dialog.backupId },
+    )
+    operationError.value = ''
+    closeRestoreDialog()
+    const restoredPath = target || dialog.originalPath
+    if (restoredPath && !restoredPath.startsWith('kind:') && !restoredPath.startsWith('logs:')) {
+      closeTabsUnderPath(restoredPath)
+    }
+    await reloadTree()
+    if (activePanel.value === 'trash') await trashPanelRef.value?.refresh()
+  } catch (error) {
+    showOperationError(error)
+  } finally {
+    restoreSubmitting.value = false
+  }
+}
+
+function onTabSaved(): void {
+  if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
 }
 
 function onShowHiddenChange(event: Event): void {
@@ -976,6 +1080,24 @@ onBeforeUnmount(() => {
               @click="openUploadDialog"
             >
               上传
+            </button>
+            <button
+              type="button"
+              class="ds-btn ds-btn--secondary ds-btn--sm"
+              data-test="strategy-file-action-audit"
+              :aria-pressed="activePanel === 'audit' ? 'true' : 'false'"
+              @click="togglePanel('audit')"
+            >
+              操作记录
+            </button>
+            <button
+              type="button"
+              class="ds-btn ds-btn--secondary ds-btn--sm"
+              data-test="strategy-file-action-trash"
+              :aria-pressed="activePanel === 'trash' ? 'true' : 'false'"
+              @click="togglePanel('trash')"
+            >
+              回收站 / 历史
             </button>
           </div>
           <div class="strategy-file-workspace__controls">
@@ -1308,6 +1430,52 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
+          v-else-if="restoreDialog && visibleDialog === 'restore'"
+          ref="restoreDialogEl"
+          class="strategy-file-workspace__action-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="strategy-file-restore-title"
+          tabindex="-1"
+          data-test="strategy-file-restore-dialog"
+        >
+          <p id="strategy-file-restore-title" class="strategy-file-workspace__action-title">恢复文件</p>
+          <p class="strategy-file-workspace__confirm-message" data-test="strategy-file-restore-message">
+            {{ restoreMessage }}
+          </p>
+          <label class="strategy-file-workspace__action-label" for="strategy-file-restore-target">
+            目标路径（留空恢复原路径）
+          </label>
+          <input
+            id="strategy-file-restore-target"
+            ref="restoreInputEl"
+            v-model="restoreTarget"
+            type="text"
+            class="ds-input strategy-file-workspace__action-input"
+            placeholder="留空恢复原路径"
+            data-test="strategy-file-restore-target"
+          />
+          <div class="strategy-file-workspace__action-actions">
+            <button
+              type="button"
+              class="ds-btn ds-btn--primary ds-btn--sm"
+              data-test="strategy-file-restore-submit"
+              :disabled="restoreSubmitting"
+              @click="submitRestore()"
+            >
+              确认恢复
+            </button>
+            <button
+              type="button"
+              class="ds-btn ds-btn--secondary ds-btn--sm"
+              data-test="strategy-file-restore-cancel"
+              @click="closeRestoreDialog"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+        <div
           v-else-if="pendingConfirm && visibleDialog === 'confirm'"
           ref="confirmDialogEl"
           class="strategy-file-workspace__confirm"
@@ -1376,6 +1544,23 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+        <StrategyFileAuditPanel
+          v-if="activePanel === 'audit'"
+          ref="auditPanelRef"
+          :strategy-id="strategyId"
+          @close="closePanel"
+        />
+        <StrategyFileTrashPanel
+          v-else-if="activePanel === 'trash'"
+          ref="trashPanelRef"
+          :strategy-id="strategyId"
+          @restore="openRestoreDialog"
+          @close="closePanel"
+        />
+        <div
+          v-show="activePanel === null"
+          class="strategy-file-workspace__content"
+        >
         <div
           v-if="!activeTab"
           class="strategy-file-workspace__empty"
@@ -1447,10 +1632,12 @@ onBeforeUnmount(() => {
                 :active="activeTabKey === tab.key"
                 :workspace-modal-open="visibleDialog !== null"
                 @dirty-change="onTabDirtyChange(tab.key, $event)"
+                @saved="onTabSaved"
               />
             </div>
           </div>
         </template>
+        </div>
       </main>
     </div>
   </div>
@@ -1735,6 +1922,14 @@ onBeforeUnmount(() => {
 .strategy-file-workspace__main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-8);
+}
+
+.strategy-file-workspace__content {
+  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;

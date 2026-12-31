@@ -1342,5 +1342,155 @@ TEST_F(StrategyFilesTest, TransferPoolZeroTimeoutDisablesTimeout) {
     EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
 }
 
+// ============================================================================
+// 审计路径标识 / 备份恢复目标解析（issue #1316）
+// ============================================================================
+
+TEST_F(StrategyFilesTest, AuditPathLabelRootKindLogsAndFallback) {
+    const auto work = dir_ / "work";
+    const auto configs_dir = dir_ / "configs";
+    const auto out_bin = dir_ / "out_bin";
+    const auto out_cfg = dir_ / "out_cfg";
+    const auto out_logs = dir_ / "out_logs";
+    std::filesystem::create_directories(work / "src");
+    std::filesystem::create_directories(configs_dir);
+    std::filesystem::create_directories(out_bin);
+    std::filesystem::create_directories(out_cfg);
+    std::filesystem::create_directories(out_logs / "sub");
+    const auto exe = write_file("out_bin/stg", "#!/bin/sh\n");
+    const auto cfg = write_file("out_cfg/cfg.json", "{\"a\": 1}\n");
+    const auto readme = write_file("work/README.md", "readme\n");
+    write_file("out_logs/app.log", "line\n");
+    write_file("out_logs/sub/x.log", "x\n");
+    const nlohmann::json config = {
+        {"exe", exe.string()},           {"work_dir", work.string()},
+        {"config_path", cfg.string()},   {"readme_path", "README.md"},
+        {"logs_dir", out_logs.string()},
+    };
+    const auto label = [&](const std::filesystem::path& path) {
+        return strategy_audit_path_label(config, path, configs_dir);
+    };
+    EXPECT_EQ(label(work / "src" / "main.py"), "src/main.py");
+    EXPECT_EQ(label(readme), "README.md");
+    EXPECT_EQ(label(work), "");
+    EXPECT_EQ(label(exe), "kind:entry_source");
+    EXPECT_EQ(label(cfg), "kind:config");
+    EXPECT_EQ(label(out_logs / "app.log"), "logs:app.log");
+    EXPECT_EQ(label(out_logs / "sub" / "x.log"), "logs:sub/x.log");
+    EXPECT_EQ(label(dir_ / "elsewhere" / "notes.bin"), "notes.bin");
+    EXPECT_EQ(label(std::filesystem::path()), "");
+
+    // 无工作区根（无 work_dir 且无 exe）：根外登记与 logs 仍给 kind:/logs:，其余兜底文件名。
+    const auto out_readme = write_file("out_readme.md", "readme\n");
+    const nlohmann::json no_root = {
+        {"config_path", cfg.string()},
+        {"readme_path", out_readme.string()},
+        {"logs_dir", out_logs.string()},
+    };
+    EXPECT_EQ(strategy_audit_path_label(no_root, cfg, configs_dir), "kind:config");
+    EXPECT_EQ(strategy_audit_path_label(no_root, out_readme, configs_dir), "kind:readme");
+    EXPECT_EQ(strategy_audit_path_label(no_root, out_logs / "app.log", configs_dir),
+              "logs:app.log");
+    EXPECT_EQ(strategy_audit_path_label(no_root, dir_ / "poems" / "verse.txt", configs_dir),
+              "verse.txt");
+}
+
+TEST_F(StrategyFilesTest, ResolveBackupTargetPathRelativeKindLogsAndErrors) {
+    const auto work = dir_ / "work";
+    const auto configs_dir = dir_ / "configs";
+    const auto home_dir = dir_ / "home";
+    const auto out_logs = dir_ / "out_logs";
+    std::filesystem::create_directories(work / "sub");
+    std::filesystem::create_directories(configs_dir);
+    std::filesystem::create_directories(home_dir);
+    const auto exe = write_file("out_bin/stg", "#!/bin/sh\n");
+    const auto cfg = write_file("out_cfg/cfg.json", "{\"a\": 1}\n");
+    const auto readme = write_file("out_readme.md", "readme\n");
+    const auto existing = write_file("work/a.txt", "a\n");
+    write_file("out_logs/app.log", "line\n");
+    const nlohmann::json config = {
+        {"exe", exe.string()},           {"work_dir", work.string()},
+        {"config_path", cfg.string()},   {"readme_path", readme.string()},
+        {"logs_dir", out_logs.string()},
+    };
+    const auto resolve = [&](const nlohmann::json& cfg_json, const std::string& label) {
+        return resolve_strategy_backup_target_path(cfg_json, label, configs_dir, home_dir);
+    };
+    const auto resolve_one = [&](const std::string& label) { return resolve(config, label); };
+
+    // 根相对路径：已存在文件 / 待新建文件（父目录存在）。
+    const auto ok = resolve_one("a.txt");
+    ASSERT_EQ(ok.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(ok.normalized, platform::normalize_strategy_path(existing));
+    EXPECT_EQ(ok.relative, "a.txt");
+    EXPECT_TRUE(ok.exists);
+    EXPECT_TRUE(ok.is_regular);
+    EXPECT_FALSE(ok.is_directory);
+
+    const auto fresh = resolve_one("sub/new.txt");
+    ASSERT_EQ(fresh.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_FALSE(fresh.exists);
+    EXPECT_EQ(fresh.relative, "sub/new.txt");
+
+    // 非法 label：空 / 越界 / 绝对 / 空段 / 未知 kind / 非法 logs 名。
+    for (const char* bad : {"", "../escape.txt", "/abs/path", "a//b", "a/../b", "kind:bogus",
+                            "logs:", "logs:notlog.txt", "logs:../x.log", "logs:a/b.log"}) {
+        SCOPED_TRACE(bad);
+        EXPECT_EQ(resolve_one(bad).status, StrategyWorkspacePathStatus::InvalidPath);
+    }
+
+    // 已登记路径 kind:entry_source / kind:config / kind:readme。
+    const auto entry = resolve_one("kind:entry_source");
+    ASSERT_EQ(entry.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(entry.normalized, platform::normalize_strategy_path(exe));
+    EXPECT_TRUE(entry.exists);
+    EXPECT_TRUE(entry.is_regular);
+    const auto cfg_target = resolve_one("kind:config");
+    ASSERT_EQ(cfg_target.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(cfg_target.normalized, platform::normalize_strategy_path(cfg));
+    EXPECT_TRUE(cfg_target.exists);
+    const auto readme_target = resolve_one("kind:readme");
+    ASSERT_EQ(readme_target.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(readme_target.normalized, platform::normalize_strategy_path(readme));
+    EXPECT_TRUE(readme_target.exists);
+
+    // logs:<name> 目标解析为 logs_dir 下的已登记日志文件。
+    const auto log_target = resolve_one("logs:app.log");
+    ASSERT_EQ(log_target.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(log_target.normalized, platform::normalize_strategy_path(out_logs / "app.log"));
+    EXPECT_TRUE(log_target.exists);
+    EXPECT_TRUE(log_target.is_regular);
+
+    // 未登记（字段缺失）→ NotFound。
+    nlohmann::json no_config = config;
+    no_config.erase("config_path");
+    EXPECT_EQ(resolve(no_config, "kind:config").status, StrategyWorkspacePathStatus::NotFound);
+    nlohmann::json no_readme = config;
+    no_readme.erase("readme_path");
+    EXPECT_EQ(resolve(no_readme, "kind:readme").status, StrategyWorkspacePathStatus::NotFound);
+    nlohmann::json no_logs = config;
+    no_logs.erase("logs_dir");
+    EXPECT_EQ(resolve(no_logs, "logs:app.log").status, StrategyWorkspacePathStatus::NotFound);
+
+    // logs_dir 物理目录缺失 → NotFound。
+    nlohmann::json missing_logs_dir = config;
+    missing_logs_dir["logs_dir"] = (dir_ / "absent_logs").string();
+    EXPECT_EQ(resolve(missing_logs_dir, "logs:app.log").status,
+              StrategyWorkspacePathStatus::NotFound);
+
+    // 登记路径指向入口 exe（config == exe）→ Forbidden。
+    nlohmann::json forbidden = config;
+    forbidden["config_path"] = exe.string();
+    EXPECT_EQ(resolve(forbidden, "kind:config").status, StrategyWorkspacePathStatus::Forbidden);
+
+#if !defined(_WIN32)
+    // 相对路径目标为符号链接 → Forbidden。
+    std::error_code link_ec;
+    std::filesystem::create_symlink(existing, work / "link.txt", link_ec);
+    ASSERT_FALSE(link_ec);
+    EXPECT_EQ(resolve_one("link.txt").status, StrategyWorkspacePathStatus::Forbidden);
+#endif
+}
+
 }  // namespace
 }  // namespace dztrader::webui

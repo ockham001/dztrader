@@ -193,7 +193,108 @@ export function strategyFileOperationErrorText(
       && error.body.error.trim().toLowerCase() === 'config write failed') {
       return '配置写入失败，请重试'
     }
+    if (error.status === 500) return '服务端错误，操作未完成，请稍后重试'
     return strategyFileErrorText(error)
   }
   return '操作失败，请重试'
+}
+
+// ===== 操作记录 / 回收站历史展示文案（#1316，契约 rest §2.14）=====
+const BACKUP_KIND_TEXT: Record<string, string> = {
+  version: '版本快照',
+  trash: '回收站',
+}
+
+const BACKUP_STATE_TEXT: Record<string, string> = {
+  active: '可恢复',
+  restored: '已恢复',
+  purged: '已清理',
+}
+
+const AUDIT_ACTION_TEXT: Record<string, string> = {
+  save: '保存',
+  upload: '上传',
+  download: '下载',
+  create: '新建',
+  delete: '删除',
+  move: '移动',
+  rename: '重命名',
+  restore: '恢复',
+}
+
+const AUDIT_RESULT_TEXT: Record<string, string> = {
+  ok: '成功',
+  failed: '失败',
+}
+
+const AUDIT_REASON_TEXT: Record<string, string> = {
+  invalid_path: '路径非法',
+  file_forbidden: '无权访问',
+  file_not_found: '文件不存在',
+  strategy_read_only: '只读状态',
+  confirmation_required: '需要确认',
+  file_exists: '目标已存在',
+  file_busy: '文件被占用',
+  etag_mismatch: '版本冲突',
+  file_too_large: '文件过大',
+  config_too_large: '配置过大',
+  invalid_config_syntax: '配置语法错误',
+  unsupported_config_format: '不支持的配置格式',
+  write_failed: '写入失败',
+  file_write_failed: '写入失败',
+  invalid_body: '请求参数非法',
+  invalid_json: '请求数据非法',
+  invalid_file_kind: '文件类型非法',
+  restart_pending: '等待重启，暂不可写',
+  strategy_running: '策略运行中，暂不可写',
+  not_text_file: '不是文本文件',
+  invalid_text_content: '文本内容非法',
+  file_not_registered: '登记文件不存在',
+  invalid_log_name: '日志名非法',
+  log_not_found: '日志不存在',
+  timeout: '传输超时',
+  internal_error: '服务端错误',
+  backup_lookup_failed: '备份查询失败',
+  backup_corrupt: '备份损坏',
+  backup_missing: '备份文件缺失',
+  backup_not_active: '备份不可恢复',
+  backup_failed: '备份失败',
+  too_many_transfers: '并发传输过多',
+  range_not_satisfiable: '下载范围无效',
+}
+
+/** 备份类别 → 可读中文（`version` → 版本快照 / `trash` → 回收站） */
+export function strategyFileBackupKindText(kind: string | null | undefined): string {
+  if (!kind) return ''
+  return BACKUP_KIND_TEXT[kind] ?? kind
+}
+
+/** 备份状态 → 可读中文（`active` → 可恢复 / `restored` → 已恢复 / `purged` → 已清理） */
+export function strategyFileBackupStateText(state: string | null | undefined): string {
+  if (!state) return ''
+  return BACKUP_STATE_TEXT[state] ?? state
+}
+
+/** 审计动作 → 可读中文（未知动作原样展示） */
+export function strategyFileAuditActionText(action: string | null | undefined): string {
+  if (!action) return ''
+  return AUDIT_ACTION_TEXT[action] ?? action
+}
+
+/** 审计结果 → 可读中文（`ok` → 成功 / `failed` → 失败） */
+export function strategyFileAuditResultText(result: string | null | undefined): string {
+  if (!result) return ''
+  return AUDIT_RESULT_TEXT[result] ?? result
+}
+
+/** 审计失败原因码 → 可读中文（未知原因原样展示） */
+export function strategyFileAuditReasonText(reason: string | null | undefined): string {
+  if (!reason) return ''
+  return AUDIT_REASON_TEXT[reason] ?? reason
+}
+
+/** sha256 展示缩写（保留前缀并在 title 中提供完整值） */
+export function strategyFileShortSha(sha: string | null | undefined): string {
+  if (typeof sha !== 'string' || sha.length === 0) return '—'
+  return sha.length > 16 ? `${sha.slice(0, 12)}…` : sha
 }

@@ -1433,4 +1433,375 @@ int Repository::revoke_all_refresh_tokens(const std::string& username, int64_t n
     return changes;
 }
 
+// ---------------------------------------------------------------------------
+// 策略文件审计 / 备份元数据（契约 rest §2.14 / issue #1316）
+// 文件内容永不进 SQLite：本层只读写审计与备份元数据行。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+StrategyFileAuditRow read_strategy_file_audit_row(sqlite3_stmt* stmt) {
+    StrategyFileAuditRow row;
+    row.id = sqlite3_column_int64(stmt, 0);
+    row.ts = sqlite3_column_int64(stmt, 1);
+    row.actor = col_text(stmt, 2);
+    row.strategy_id = col_text(stmt, 3);
+    row.path = col_text(stmt, 4);
+    row.action = col_text(stmt, 5);
+    if (sqlite3_column_type(stmt, 6) != SQLITE_NULL) {
+        row.size = sqlite3_column_int64(stmt, 6);
+    }
+    if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
+        row.sha256 = col_text(stmt, 7);
+    }
+    row.result = col_text(stmt, 8);
+    row.reason = col_text(stmt, 9);
+    return row;
+}
+
+StrategyFileBackupRow read_strategy_file_backup_row(sqlite3_stmt* stmt) {
+    StrategyFileBackupRow row;
+    row.id = sqlite3_column_int64(stmt, 0);
+    row.strategy_id = col_text(stmt, 1);
+    row.kind = col_text(stmt, 2);
+    row.original_path = col_text(stmt, 3);
+    row.backup_path = col_text(stmt, 4);
+    row.size = sqlite3_column_int64(stmt, 5);
+    row.sha256 = col_text(stmt, 6);
+    row.actor = col_text(stmt, 7);
+    row.action = col_text(stmt, 8);
+    row.reason = col_text(stmt, 9);
+    row.created_at = sqlite3_column_int64(stmt, 10);
+    if (sqlite3_column_type(stmt, 11) != SQLITE_NULL) {
+        row.expires_at = sqlite3_column_int64(stmt, 11);
+    }
+    row.state = col_text(stmt, 12);
+    if (sqlite3_column_type(stmt, 13) != SQLITE_NULL) {
+        row.restored_at = sqlite3_column_int64(stmt, 13);
+    }
+    return row;
+}
+
+void throw_step_failure(sqlite3* db, sqlite3_stmt* stmt, const char* what) {
+    const std::string err = sqlite3_errmsg(db);
+    sqlite3_finalize(stmt);
+    throw std::runtime_error(std::string(what) + ": " + err);
+}
+
+}  // namespace
+
+int64_t Repository::insert_strategy_file_audit(const StrategyFileAuditInsert& row) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "INSERT INTO strategy_file_audit "
+                  "(ts, actor, strategy_id, path, action, size, sha256, result, reason) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, row.ts);
+    sqlite3_bind_text(stmt, 2, row.actor.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, row.strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, row.path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, row.action.c_str(), -1, SQLITE_TRANSIENT);
+    if (row.size.has_value()) {
+        sqlite3_bind_int64(stmt, 6, *row.size);
+    } else {
+        sqlite3_bind_null(stmt, 6);
+    }
+    if (row.sha256.has_value()) {
+        sqlite3_bind_text(stmt, 7, row.sha256->c_str(), -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 7);
+    }
+    sqlite3_bind_text(stmt, 8, row.result.c_str(), -1, SQLITE_TRANSIENT);
+    if (row.reason.empty()) {
+        sqlite3_bind_null(stmt, 9);
+    } else {
+        sqlite3_bind_text(stmt, 9, row.reason.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "insert strategy file audit failed");
+    }
+    const int64_t id = sqlite3_last_insert_rowid(db_);
+    sqlite3_finalize(stmt);
+    return id;
+}
+
+std::vector<StrategyFileAuditRow> Repository::list_strategy_file_audit(
+    const std::string& strategy_id, std::optional<int64_t> before_id, int limit, bool& has_more) {
+    std::scoped_lock lk(mutex_);
+    has_more = false;
+    std::vector<StrategyFileAuditRow> rows;
+    if (limit <= 0) {
+        return rows;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (before_id.has_value()) {
+        dz_prepare_v2(db_,
+                      "SELECT id, ts, actor, strategy_id, path, action, size, sha256, result, "
+                      "reason FROM strategy_file_audit WHERE strategy_id = ? AND id < ? "
+                      "ORDER BY id DESC LIMIT ?",
+                      -1, &stmt, nullptr);
+        sqlite3_bind_text(stmt, 1, strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, *before_id);
+        sqlite3_bind_int64(stmt, 3, static_cast<int64_t>(limit) + 1);
+    } else {
+        dz_prepare_v2(db_,
+                      "SELECT id, ts, actor, strategy_id, path, action, size, sha256, result, "
+                      "reason FROM strategy_file_audit WHERE strategy_id = ? "
+                      "ORDER BY id DESC LIMIT ?",
+                      -1, &stmt, nullptr);
+        sqlite3_bind_text(stmt, 1, strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, static_cast<int64_t>(limit) + 1);
+    }
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows.push_back(read_strategy_file_audit_row(stmt));
+    }
+    if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "list strategy file audit failed");
+    }
+    sqlite3_finalize(stmt);
+    const auto max_rows = static_cast<std::size_t>(limit);
+    if (rows.size() > max_rows) {
+        rows.resize(max_rows);
+        has_more = true;
+    }
+    return rows;
+}
+
+int64_t Repository::purge_strategy_file_audit_before(int64_t cutoff_ts) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_, "DELETE FROM strategy_file_audit WHERE ts < ?", -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, cutoff_ts);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "delete strategy file audit failed");
+    }
+    const int64_t changes = static_cast<int64_t>(sqlite3_changes(db_));
+    sqlite3_finalize(stmt);
+    return changes;
+}
+
+int64_t Repository::insert_strategy_file_backup(const StrategyFileBackupRow& row) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "INSERT INTO strategy_file_backups "
+                  "(strategy_id, kind, original_path, backup_path, size, sha256, actor, action, "
+                  "reason, created_at, expires_at, state, restored_at) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, row.strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, row.kind.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, row.original_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, row.backup_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, row.size);
+    sqlite3_bind_text(stmt, 6, row.sha256.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, row.actor.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, row.action.c_str(), -1, SQLITE_TRANSIENT);
+    if (row.reason.empty()) {
+        sqlite3_bind_null(stmt, 9);
+    } else {
+        sqlite3_bind_text(stmt, 9, row.reason.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int64(stmt, 10, row.created_at);
+    if (row.expires_at.has_value()) {
+        sqlite3_bind_int64(stmt, 11, *row.expires_at);
+    } else {
+        sqlite3_bind_null(stmt, 11);
+    }
+    sqlite3_bind_text(stmt, 12, row.state.c_str(), -1, SQLITE_TRANSIENT);
+    if (row.restored_at.has_value()) {
+        sqlite3_bind_int64(stmt, 13, *row.restored_at);
+    } else {
+        sqlite3_bind_null(stmt, 13);
+    }
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "insert strategy file backup failed");
+    }
+    const int64_t id = sqlite3_last_insert_rowid(db_);
+    sqlite3_finalize(stmt);
+    return id;
+}
+
+bool Repository::finalize_strategy_file_backup(int64_t id,
+                                               const std::string& backup_path,
+                                               int64_t size,
+                                               const std::string& sha256) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "UPDATE strategy_file_backups SET backup_path = ?, size = ?, sha256 = ? "
+                  "WHERE id = ?",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, backup_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, size);
+    sqlite3_bind_text(stmt, 3, sha256.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "finalize strategy file backup failed");
+    }
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes > 0;
+}
+
+bool Repository::delete_strategy_file_backup(int64_t id) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_, "DELETE FROM strategy_file_backups WHERE id = ?", -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "delete strategy file backup failed");
+    }
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes > 0;
+}
+
+std::optional<StrategyFileBackupRow> Repository::get_strategy_file_backup(int64_t id) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT id, strategy_id, kind, original_path, backup_path, size, sha256, actor, "
+                  "action, reason, created_at, expires_at, state, restored_at "
+                  "FROM strategy_file_backups WHERE id = ?",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, id);
+    std::optional<StrategyFileBackupRow> result;
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        result = read_strategy_file_backup_row(stmt);
+    } else if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "get strategy file backup failed");
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+std::vector<StrategyFileBackupRow> Repository::list_strategy_file_backups(
+    const std::string& strategy_id) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT id, strategy_id, kind, original_path, backup_path, size, sha256, actor, "
+                  "action, reason, created_at, expires_at, state, restored_at "
+                  "FROM strategy_file_backups WHERE strategy_id = ? ORDER BY id DESC",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<StrategyFileBackupRow> rows;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows.push_back(read_strategy_file_backup_row(stmt));
+    }
+    if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "list strategy file backups failed");
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+bool Repository::mark_strategy_file_backup_restored(int64_t id, int64_t restored_at) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "UPDATE strategy_file_backups SET state = 'restored', restored_at = ? "
+                  "WHERE id = ? AND state = 'active'",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, restored_at);
+    sqlite3_bind_int64(stmt, 2, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "mark strategy file backup restored failed");
+    }
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes > 0;
+}
+
+bool Repository::mark_strategy_file_backup_purged(int64_t id) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "UPDATE strategy_file_backups SET state = 'purged' "
+                  "WHERE id = ? AND state = 'active'",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "mark strategy file backup purged failed");
+    }
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes > 0;
+}
+
+std::vector<StrategyFileBackupRow> Repository::list_expired_strategy_file_backups(int64_t now_ms) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT id, strategy_id, kind, original_path, backup_path, size, sha256, actor, "
+                  "action, reason, created_at, expires_at, state, restored_at "
+                  "FROM strategy_file_backups "
+                  "WHERE state = 'active' AND expires_at IS NOT NULL AND expires_at <= ? "
+                  "ORDER BY id ASC",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_int64(stmt, 1, now_ms);
+    std::vector<StrategyFileBackupRow> rows;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows.push_back(read_strategy_file_backup_row(stmt));
+    }
+    if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "list expired strategy file backups failed");
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+std::vector<StrategyFileBackupRow> Repository::list_strategy_file_versions(
+    const std::string& strategy_id, const std::string& original_path) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT id, strategy_id, kind, original_path, backup_path, size, sha256, actor, "
+                  "action, reason, created_at, expires_at, state, restored_at "
+                  "FROM strategy_file_backups "
+                  "WHERE state = 'active' AND kind = 'version' AND strategy_id = ? "
+                  "AND original_path = ? ORDER BY created_at DESC, id DESC",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, strategy_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, original_path.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<StrategyFileBackupRow> rows;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows.push_back(read_strategy_file_backup_row(stmt));
+    }
+    if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "list strategy file versions failed");
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+std::vector<StrategyFileBackupRow> Repository::list_all_active_strategy_file_versions() {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT id, strategy_id, kind, original_path, backup_path, size, sha256, actor, "
+                  "action, reason, created_at, expires_at, state, restored_at "
+                  "FROM strategy_file_backups WHERE state = 'active' AND kind = 'version' "
+                  "ORDER BY strategy_id ASC, original_path ASC, created_at DESC, id DESC",
+                  -1, &stmt, nullptr);
+    std::vector<StrategyFileBackupRow> rows;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows.push_back(read_strategy_file_backup_row(stmt));
+    }
+    if (rc != SQLITE_DONE) {
+        throw_step_failure(db_, stmt, "list active strategy file versions failed");
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
 }  // namespace dztrader::webui

@@ -12,12 +12,14 @@ import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import StrategyFileWorkspace from '../StrategyFileWorkspace.vue'
 import type {
+  StrategyWorkspaceAuditItem,
   StrategyWorkspaceContentResponse,
   StrategyWorkspaceEntry,
   StrategyWorkspaceListResponse,
   StrategyWorkspaceShortcut,
   StrategyWorkspaceStatResponse,
   StrategyWorkspaceState,
+  StrategyWorkspaceTrashItem,
 } from '@/types/api'
 
 vi.mock('@/api/strategies', () => ({
@@ -37,6 +39,9 @@ vi.mock('@/api/strategies', () => ({
     filesCreate: vi.fn(),
     filesMove: vi.fn(),
     filesDelete: vi.fn(),
+    filesTrash: vi.fn(),
+    filesRestore: vi.fn(),
+    filesAudit: vi.fn(),
     saveConfig: vi.fn(),
   },
 }))
@@ -267,6 +272,9 @@ beforeEach(() => {
   vi.mocked(strategiesApi.filesCreate).mockResolvedValue({ ok: true, path: '' })
   vi.mocked(strategiesApi.filesMove).mockResolvedValue({ ok: true, from: '', to: '' })
   vi.mocked(strategiesApi.filesDelete).mockResolvedValue({ ok: true })
+  vi.mocked(strategiesApi.filesTrash).mockResolvedValue({ items: [] })
+  vi.mocked(strategiesApi.filesRestore).mockResolvedValue({ ok: true, path: '' })
+  vi.mocked(strategiesApi.filesAudit).mockResolvedValue({ items: [], next_cursor: null })
 })
 
 afterEach(() => {
@@ -770,9 +778,18 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     expect(w.findAll('[data-test="strategy-file-row-replace"]')).toHaveLength(0)
     expect(w.findAll('[data-test="strategy-file-replace-input"]')).toHaveLength(0)
     const buttonTexts = w.findAll('button').map(b => b.text().trim())
-    for (const forbidden of ['删除', '移动', '替换', '恢复', '操作记录', '回收站']) {
+    for (const forbidden of ['删除', '移动', '替换']) {
       expect(buttonTexts, forbidden).not.toContain(forbidden)
     }
+    // #1316：两态都显示「操作记录」「回收站 / 历史」入口（只读态也可查看，恢复由服务端 409 兜底）
+    const auditBtn = w.find('[data-test="strategy-file-action-audit"]')
+    const trashBtn = w.find('[data-test="strategy-file-action-trash"]')
+    expect(auditBtn.exists()).toBe(true)
+    expect(trashBtn.exists()).toBe(true)
+    expect(auditBtn.text()).toContain('操作记录')
+    expect(trashBtn.text()).toContain('回收站 / 历史')
+    expect(auditBtn.attributes('disabled')).toBeUndefined()
+    expect(trashBtn.attributes('disabled')).toBeUndefined()
     expect(w.findAll('input')).toHaveLength(2) // 过滤框 + 隐藏文件切换（对话框未打开时无额外输入）
     // 入口 exe 不进入文本编辑器（即使可写态也只能上传替换）
     const exePanel = w.find('[data-test="strategy-file-tab-panel"][data-tab-key="path:native_exe"]')
@@ -784,7 +801,7 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     ).text()).toBe('入口可执行文件')
   })
 
-  it('静态约束：旧 Modal 退役；无 v-html / 轮询定时；#1315 写操作 API 与文案允许，#1316 审计 / 恢复入口仍禁；编辑器 / 只读预览懒加载与 fallback 文本', () => {
+  it('静态约束：旧 Modal 退役；无 v-html / 轮询定时；#1315 / #1316 写操作 API 与入口均已接线；编辑器 / 只读预览懒加载与 fallback 文本', () => {
     expect(existsSync(join(strategyDir, 'StrategyContentViewer.vue'))).toBe(false)
     expect(existsSync(join(strategyDir, '__tests__', 'StrategyContentViewer.spec.ts'))).toBe(false)
 
@@ -846,15 +863,29 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     expect(codeViewerSource).toContain('EditorState.readOnly.of(true)')
     expect(codeViewerSource).toContain('EditorView.editable.of(false)')
 
-    // #1316 保留：恢复 / 审计入口与文案不得出现在工作区相关源码中（#1315 只允许文件管理写操作）
-    for (const file of workspaceSources) {
-      const source = readFileSync(file, 'utf8')
-      for (const writeApi of ['filesRestore', 'filesAudit']) {
-        expect(source, `${file} 不得引用 #1316 写操作 API ${writeApi}`).not.toContain(writeApi)
-      }
-      for (const writeLabel of ['恢复', '操作记录', '回收站']) {
-        expect(source, `${file} 不得出现 #1316 UI 文案「${writeLabel}」`).not.toContain(writeLabel)
-      }
+    // #1316：审计 / 回收站 / 恢复入口与文案已接线（面板 / 恢复框 / 分页加载更多）
+    const workspaceAllSource = workspaceSources.map(file => readFileSync(file, 'utf8')).join('\n')
+    for (const writeApi of ['filesRestore', 'filesAudit', 'filesTrash']) {
+      expect(workspaceAllSource, `工作区应接入 #1316 API ${writeApi}`).toContain(writeApi)
+    }
+    for (const label of ['恢复', '操作记录', '回收站', '版本快照', '已恢复', '已清理', '可恢复', '加载更多']) {
+      expect(workspaceAllSource, `工作区应包含 #1316 文案「${label}」`).toContain(label)
+    }
+    for (const selector of [
+      'strategy-file-action-audit',
+      'strategy-file-action-trash',
+      'strategy-file-audit-panel',
+      'strategy-file-audit-more',
+      'strategy-file-audit-retry',
+      'strategy-file-trash-panel',
+      'strategy-file-trash-restore',
+      'strategy-file-trash-retry',
+      'strategy-file-restore-dialog',
+      'strategy-file-restore-target',
+      'strategy-file-restore-submit',
+      'strategy-file-restore-cancel',
+    ]) {
+      expect(workspaceAllSource, `工作区应包含稳定入口 ${selector}`).toContain(selector)
     }
 
     // #1315 写操作 API 与稳定入口必须落在工作区 / 预览（文件管理 UI 已接线）
@@ -2048,5 +2079,498 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'app.log', file, true)
     expect(dialogCount()).toBe(0)
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，契约 rest §2.14 / §4）', () => {
+  function auditItem(overrides: Partial<StrategyWorkspaceAuditItem> = {}): StrategyWorkspaceAuditItem {
+    return {
+      id: 1,
+      ts: 1700000000000,
+      actor: 'admin',
+      action: 'save',
+      path: 'a.py',
+      size: 120,
+      sha256: 'a'.repeat(64),
+      result: 'ok',
+      ...overrides,
+    }
+  }
+
+  function trashItem(overrides: Partial<StrategyWorkspaceTrashItem> = {}): StrategyWorkspaceTrashItem {
+    return {
+      id: 1,
+      kind: 'trash',
+      original_path: 'README.md',
+      size: 512,
+      sha256: 'b'.repeat(64),
+      actor: 'admin',
+      action: 'delete',
+      created_at: 1700000000000,
+      expires_at: 1700003600000,
+      state: 'active',
+      ...overrides,
+    }
+  }
+
+  function installWritableTree(): void {
+    vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+      const path = opts?.path ?? ''
+      if (path === '') {
+        return listResp('', rootEntries(opts?.showHidden === true), { state: 'writable' })
+      }
+      return listResp(path, [], { state: 'writable' })
+    })
+  }
+
+  const auditPanel = (w: VueWrapper) => w.find('[data-test="strategy-file-audit-panel"]')
+  const trashPanel = (w: VueWrapper) => w.find('[data-test="strategy-file-trash-panel"]')
+  const restoreDialog = (w: VueWrapper) => w.find('[data-test="strategy-file-restore-dialog"]')
+  const operationError = (w: VueWrapper) => w.find('[data-test="strategy-file-operation-error"]')
+  const dialogCount = (w: VueWrapper) => w.findAll('[role="dialog"][aria-modal="true"]').length
+
+  function clickTest(w: VueWrapper, testId: string): Promise<void> {
+    return w.find(`[data-test="${testId}"]`).trigger('click')
+  }
+
+  async function chooseFile(w: VueWrapper, testId: string, file: File): Promise<void> {
+    const input = w.find(`[data-test="${testId}"]`)
+    expect(input.exists(), testId).toBe(true)
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await settle()
+  }
+
+  async function openAudit(w: VueWrapper): Promise<void> {
+    await clickTest(w, 'strategy-file-action-audit')
+    await settle()
+  }
+
+  async function openTrash(w: VueWrapper): Promise<void> {
+    await clickTest(w, 'strategy-file-action-trash')
+    await settle()
+  }
+
+  it('两态显示入口；打开操作记录调用 filesAudit 并渲染字段 / 失败原因；关闭后已打开标签状态不丢', async () => {
+    const w = mountWorkspace()
+    await settle()
+    await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:strategy.py"]').exists()).toBe(true)
+
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [
+        auditItem({ id: 5, action: 'save', path: 'a.py', result: 'ok' }),
+        auditItem({
+          id: 4, action: 'delete', path: 'b.txt', size: null, sha256: null,
+          result: 'failed', reason: 'file_exists',
+        }),
+      ],
+      next_cursor: null,
+    })
+    await openAudit(w)
+    expect(strategiesApi.filesAudit).toHaveBeenCalledWith('stg_alpha')
+    expect(auditPanel(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-action-audit"]').attributes('aria-pressed')).toBe('true')
+
+    const rows = w.findAll('[data-test="strategy-file-audit-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows.map(row => row.attributes('data-audit-id'))).toEqual(['5', '4'])
+    const firstRow = rows[0]
+    expect(firstRow.find('[data-test="strategy-file-audit-time"]').text())
+      .toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+    expect(firstRow.find('[data-test="strategy-file-audit-action"]').text()).toBe('保存')
+    expect(firstRow.find('[data-test="strategy-file-audit-action"]').attributes('data-action')).toBe('save')
+    expect(firstRow.find('[data-test="strategy-file-audit-path"]').text()).toBe('a.py')
+    expect(firstRow.find('[data-test="strategy-file-audit-actor"]').text()).toBe('admin')
+    expect(firstRow.find('[data-test="strategy-file-audit-size"]').text()).toBe('120 B')
+    const sha = firstRow.find('[data-test="strategy-file-audit-sha"]')
+    expect(sha.text()).toContain('aaaa')
+    expect(sha.attributes('title')).toBe('a'.repeat(64))
+    expect(firstRow.find('[data-test="strategy-file-audit-result"]').text()).toBe('成功')
+    expect(firstRow.find('[data-test="strategy-file-audit-result"]').attributes('data-result')).toBe('ok')
+    expect(firstRow.find('[data-test="strategy-file-audit-reason"]').exists()).toBe(false)
+    const secondRow = rows[1]
+    expect(secondRow.find('[data-test="strategy-file-audit-size"]').text()).toBe('—')
+    expect(secondRow.find('[data-test="strategy-file-audit-sha"]').text()).toBe('—')
+    expect(secondRow.find('[data-test="strategy-file-audit-result"]').text()).toBe('失败')
+    const reason = secondRow.find('[data-test="strategy-file-audit-reason"]')
+    expect(reason.exists()).toBe(true)
+    expect(reason.attributes('data-reason')).toBe('file_exists')
+    expect(reason.text()).toBe('目标已存在')
+
+    // 打开面板不破坏已打开标签；关闭面板回到标签预览
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:strategy.py"]').exists()).toBe(true)
+    await clickTest(w, 'strategy-file-audit-close')
+    await settle()
+    expect(auditPanel(w).exists()).toBe(false)
+    expect(w.find('.strategy-file-workspace__content').attributes('style') ?? '').not.toContain('display: none')
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:strategy.py"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').exists()).toBe(true)
+
+    // 可写态同样显示两个入口
+    installWritableTree()
+    const writable = mountWorkspace()
+    await settle()
+    expect(writable.find('[data-test="strategy-file-state"]').attributes('data-state')).toBe('writable')
+    expect(writable.find('[data-test="strategy-file-action-audit"]').exists()).toBe(true)
+    expect(writable.find('[data-test="strategy-file-action-trash"]').exists()).toBe(true)
+  })
+
+  it('操作记录分页：加载更多传 before_id，追加去重保持倒序；加载更多失败保留列表并可重试', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [auditItem({ id: 5 }), auditItem({ id: 4 })],
+      next_cursor: '4',
+    })
+    await openAudit(w)
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(2)
+    const more = w.find('[data-test="strategy-file-audit-more"]')
+    expect(more.exists()).toBe(true)
+    expect(more.text()).toContain('加载更多')
+
+    vi.mocked(strategiesApi.filesAudit).mockRejectedValueOnce(
+      new ApiError(403, { error: 'admin required', code: 'admin_required' }),
+    )
+    await more.trigger('click')
+    await settle()
+    expect(strategiesApi.filesAudit).toHaveBeenLastCalledWith('stg_alpha', { beforeId: '4' })
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(2)
+    const moreError = w.find('[data-test="strategy-file-audit-more-error"]')
+    expect(moreError.exists()).toBe(true)
+    expect(moreError.text()).toContain('仅管理员可访问策略文件')
+    expect(moreError.text()).not.toContain('admin_required')
+    expect(w.find('[data-test="strategy-file-audit-more"]').exists()).toBe(true)
+
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [auditItem({ id: 4 }), auditItem({ id: 3 })],
+      next_cursor: null,
+    })
+    await clickTest(w, 'strategy-file-audit-more')
+    await settle()
+    expect(strategiesApi.filesAudit).toHaveBeenLastCalledWith('stg_alpha', { beforeId: '4' })
+    expect(w.findAll('[data-test="strategy-file-audit-row"]').map(row => row.attributes('data-audit-id')))
+      .toEqual(['5', '4', '3'])
+    expect(w.find('[data-test="strategy-file-audit-more"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-audit-more-error"]').exists()).toBe(false)
+  })
+
+  it('操作记录空态 / 加载失败可重试 / 刷新恢复', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({ items: [], next_cursor: null })
+    await openAudit(w)
+    expect(w.find('[data-test="strategy-file-audit-empty"]').text()).toContain('暂无操作记录')
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(0)
+    expect(w.find('[data-test="strategy-file-audit-more"]').exists()).toBe(false)
+
+    vi.mocked(strategiesApi.filesAudit).mockRejectedValueOnce(
+      new ApiError(403, { error: 'admin required', code: 'admin_required' }),
+    )
+    await clickTest(w, 'strategy-file-audit-refresh')
+    await settle()
+    const error = w.find('[data-test="strategy-file-audit-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('仅管理员可访问策略文件')
+    expect(error.text()).not.toContain('admin_required')
+    expect(w.find('[data-test="strategy-file-audit-retry"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-audit-empty"]').exists()).toBe(false)
+
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [auditItem({ id: 2 })],
+      next_cursor: null,
+    })
+    await clickTest(w, 'strategy-file-audit-retry')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(1)
+    expect(w.find('[data-test="strategy-file-audit-error"]').exists()).toBe(false)
+  })
+
+  it('回收站面板渲染 kind / state / 字段（过期时间有则显示）；恢复成功刷新回收站并 reloadTree', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({
+      items: [
+        trashItem({ id: 9, kind: 'trash', original_path: 'README.md', action: 'delete', state: 'active' }),
+        trashItem({
+          id: 8, kind: 'version', original_path: 'config.json', action: 'save',
+          state: 'restored', expires_at: undefined,
+        }),
+        trashItem({
+          id: 7, kind: 'trash', original_path: 'old.txt', action: 'delete',
+          state: 'purged', expires_at: undefined,
+        }),
+      ],
+    })
+    await openTrash(w)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledWith('stg_alpha')
+    expect(trashPanel(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-action-trash"]').attributes('aria-pressed')).toBe('true')
+    const rows = w.findAll('[data-test="strategy-file-trash-row"]')
+    expect(rows.map(row => row.attributes('data-backup-id'))).toEqual(['9', '8', '7'])
+    expect(rows.map(row => row.find('[data-test="strategy-file-trash-kind"]').text().trim()))
+      .toEqual(['回收站', '版本快照', '回收站'])
+    expect(rows.map(row => row.find('[data-test="strategy-file-trash-state"]').text().trim()))
+      .toEqual(['可恢复', '已恢复', '已清理'])
+    expect(rows[0].find('[data-test="strategy-file-trash-path"]').text()).toBe('README.md')
+    expect(rows[0].find('[data-test="strategy-file-trash-actor"]').text()).toBe('admin')
+    expect(rows[0].find('[data-test="strategy-file-trash-size"]').text()).toBe('512 B')
+    expect(rows[0].find('[data-test="strategy-file-trash-action"]').text()).toBe('删除')
+    const sha = rows[0].find('[data-test="strategy-file-trash-sha"]')
+    expect(sha.text()).toContain('bbbb')
+    expect(sha.attributes('title')).toBe('b'.repeat(64))
+    expect(rows[0].find('[data-test="strategy-file-trash-created"]').text())
+      .toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+    expect(rows[0].find('[data-test="strategy-file-trash-expires"]').exists()).toBe(true)
+    expect(rows[1].find('[data-test="strategy-file-trash-expires"]').exists()).toBe(false)
+    expect(rows[2].find('[data-test="strategy-file-trash-expires"]').exists()).toBe(false)
+    // 仅 active 条目有「恢复」按钮
+    const restoreButtons = w.findAll('[data-test="strategy-file-trash-restore"]')
+    expect(restoreButtons).toHaveLength(1)
+    expect(restoreButtons[0].attributes('data-backup-id')).toBe('9')
+
+    const trigger = restoreButtons[0].element as HTMLElement
+    trigger.focus()
+    await restoreButtons[0].trigger('click')
+    await settle()
+    const dialog = restoreDialog(w)
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('role')).toBe('dialog')
+    expect(dialog.attributes('aria-modal')).toBe('true')
+    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-restore-title')
+    expect(dialog.find('[data-test="strategy-file-restore-message"]').text()).toContain('README.md')
+    const input = dialog.find('[data-test="strategy-file-restore-target"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+    expect(document.activeElement).toBe(input.element)
+    expect(dialog.find('[data-test="strategy-file-restore-submit"]').text()).toContain('确认恢复')
+
+    vi.mocked(strategiesApi.filesRestore).mockResolvedValueOnce({ ok: true, path: 'README.md' })
+    await clickTest(w, 'strategy-file-restore-submit')
+    await settle()
+    expect(strategiesApi.filesRestore).toHaveBeenCalledWith('stg_alpha', { backup_id: 9 })
+    expect(restoreDialog(w).exists()).toBe(false)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(operationError(w).exists()).toBe(false)
+  })
+
+  it('恢复目标输入：非空 target 传 {backup_id, target}（trim）；409 file_exists 显示可读错误并保留对话框与输入', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({ items: [trashItem({ id: 9 })] })
+    await openTrash(w)
+    await clickTest(w, 'strategy-file-trash-restore')
+    await settle()
+    const input = w.find('[data-test="strategy-file-restore-target"]')
+    await input.setValue('config.json')
+    vi.mocked(strategiesApi.filesRestore).mockRejectedValueOnce(
+      new ApiError(409, { error: 'file exists', code: 'file_exists' }),
+    )
+    await clickTest(w, 'strategy-file-restore-submit')
+    await settle()
+    expect(strategiesApi.filesRestore).toHaveBeenCalledWith('stg_alpha', {
+      backup_id: 9,
+      target: 'config.json',
+    })
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('目标已存在')
+    expect(error.text()).not.toContain('file_exists')
+    expect(restoreDialog(w).exists()).toBe(true)
+    expect((w.find('[data-test="strategy-file-restore-target"]').element as HTMLInputElement).value)
+      .toBe('config.json')
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(1)
+
+    await input.setValue(' backup/config.json ')
+    vi.mocked(strategiesApi.filesRestore).mockResolvedValueOnce({
+      ok: true,
+      path: 'backup/config.json',
+    })
+    await clickTest(w, 'strategy-file-restore-submit')
+    await settle()
+    expect(strategiesApi.filesRestore).toHaveBeenLastCalledWith('stg_alpha', {
+      backup_id: 9,
+      target: 'backup/config.json',
+    })
+    expect(restoreDialog(w).exists()).toBe(false)
+    expect(operationError(w).exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(2)
+  })
+
+  it('恢复框取消 / Esc 关闭并还原焦点；与上传对话框单模态互斥', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({ items: [trashItem({ id: 9 })] })
+    await openTrash(w)
+    const restoreBtn = () => w.find('[data-test="strategy-file-trash-restore"]')
+    const trigger = restoreBtn().element as HTMLElement
+    trigger.focus()
+    await restoreBtn().trigger('click')
+    await settle()
+    await clickTest(w, 'strategy-file-restore-cancel')
+    await settle()
+    expect(restoreDialog(w).exists()).toBe(false)
+    expect(strategiesApi.filesRestore).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(trigger)
+
+    await restoreBtn().trigger('click')
+    await settle()
+    expect(restoreDialog(w).exists()).toBe(true)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(restoreDialog(w).exists()).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+
+    // 恢复框打开后点上传：单模态互斥，只保留上传对话框
+    await restoreBtn().trigger('click')
+    await settle()
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    expect(dialogCount(w)).toBe(1)
+    expect(restoreDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(dialogCount(w)).toBe(0)
+    expect(trashPanel(w).exists()).toBe(true)
+  })
+
+  it('只读态兜底：回收站恢复入口可见，提交遇 409 strategy_read_only 显示可读错误并保留对话框', async () => {
+    const w = mountWorkspace()
+    await settle()
+    expect(w.find('[data-test="strategy-file-state"]').attributes('data-state')).toBe('read_only')
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({ items: [trashItem({ id: 9 })] })
+    await openTrash(w)
+    const restoreBtn = w.find('[data-test="strategy-file-trash-restore"]')
+    expect(restoreBtn.exists()).toBe(true)
+    const restoreTrigger = restoreBtn.element as HTMLElement
+    restoreTrigger.focus()
+    await restoreBtn.trigger('click')
+    await settle()
+    vi.mocked(strategiesApi.filesRestore).mockRejectedValueOnce(
+      new ApiError(409, { error: 'strategy read only', code: 'strategy_read_only' }),
+    )
+    await clickTest(w, 'strategy-file-restore-submit')
+    await settle()
+    expect(strategiesApi.filesRestore).toHaveBeenCalledWith('stg_alpha', { backup_id: 9 })
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('只读')
+    expect(error.text()).not.toContain('strategy_read_only')
+    expect(restoreDialog(w).exists()).toBe(true)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(1)
+  })
+
+  it('回收站空态与加载失败重试；刷新调用 filesTrash', async () => {
+    const w = mountWorkspace()
+    await settle()
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({ items: [] })
+    await openTrash(w)
+    expect(w.find('[data-test="strategy-file-trash-empty"]').text()).toContain('暂无回收站或历史版本')
+    expect(w.findAll('[data-test="strategy-file-trash-row"]')).toHaveLength(0)
+
+    vi.mocked(strategiesApi.filesTrash).mockRejectedValueOnce(
+      new ApiError(404, { error: 'strategy not found', code: 'strategy_not_found' }),
+    )
+    await clickTest(w, 'strategy-file-trash-refresh')
+    await settle()
+    const error = w.find('[data-test="strategy-file-trash-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('策略不存在')
+    expect(error.text()).not.toContain('strategy_not_found')
+    expect(w.find('[data-test="strategy-file-trash-retry"]').exists()).toBe(true)
+
+    vi.mocked(strategiesApi.filesTrash).mockResolvedValueOnce({ items: [trashItem({ id: 9 })] })
+    await clickTest(w, 'strategy-file-trash-retry')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-trash-row"]')).toHaveLength(1)
+    expect(w.find('[data-test="strategy-file-trash-error"]').exists()).toBe(false)
+  })
+
+  it('上传成功后若操作记录面板已打开则刷新列表', async () => {
+    const w = mountWorkspace()
+    await settle()
+    await openAudit(w)
+    expect(strategiesApi.filesAudit).toHaveBeenCalledTimes(1)
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file = new File(['hello'], 'fresh.txt')
+    await chooseFile(w, 'strategy-file-upload-input', file)
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [auditItem({ id: 11, action: 'upload', path: 'fresh.txt' })],
+      next_cursor: null,
+    })
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'fresh.txt', file, false)
+    expect(strategiesApi.filesAudit).toHaveBeenCalledTimes(2)
+    expect(auditPanel(w).exists()).toBe(true)
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(1)
+  })
+
+  it('保存成功后若操作记录面板已打开则刷新列表', async () => {
+    installWritableTree()
+    vi.mocked(strategiesApi.filesStat).mockImplementation(async (_id, path) => ({
+      ...makeStat({ name: baseName(path), path }),
+      editable: true,
+    }))
+    const w = mountWorkspace()
+    await settle()
+    await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')
+    await settle()
+    const panel = w.find('[data-test="strategy-file-tab-panel"][data-tab-key="path:strategy.py"]')
+    interface EditorStubVm {
+      $emit: (event: 'update:modelValue', value: string) => void
+    }
+    interface EditorStub {
+      exists: () => boolean
+      vm: EditorStubVm
+    }
+    const editor = panel.findComponent({ name: 'StrategyConfigEditor' }) as unknown as EditorStub
+    expect(editor.exists()).toBe(true)
+    editor.vm.$emit('update:modelValue', 'print(2)\n')
+    await settle()
+    await openAudit(w)
+    expect(strategiesApi.filesAudit).toHaveBeenCalledTimes(1)
+    vi.mocked(strategiesApi.filesAudit).mockResolvedValueOnce({
+      items: [auditItem({ id: 12, action: 'save', path: 'strategy.py' })],
+      next_cursor: null,
+    })
+    await w.find(
+      '[data-test="strategy-file-tab-panel"][data-tab-key="path:strategy.py"] [data-test="strategy-file-save"]',
+    ).trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenCalledWith('stg_alpha', {
+      path: 'strategy.py',
+      content: 'print(2)\n',
+      etag: 'etag-1',
+    })
+    expect(strategiesApi.filesAudit).toHaveBeenCalledTimes(2)
+    expect(auditPanel(w).exists()).toBe(true)
+    expect(w.findAll('[data-test="strategy-file-audit-row"]')).toHaveLength(1)
+  })
+
+  it('删除成功后若回收站面板已打开则刷新列表', async () => {
+    installWritableTree()
+    const w = mountWorkspace()
+    await settle()
+    await openTrash(w)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(1)
+    await w.find('[data-test="strategy-file-row-delete"][data-entry-path="README.md"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-confirm-dialog"]').exists()).toBe(true)
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', {
+      path: 'README.md',
+      confirm: true,
+    })
+    expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(trashPanel(w).exists()).toBe(true)
   })
 })

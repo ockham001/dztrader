@@ -19,6 +19,7 @@
 #include "shm_writer.h"
 #include "strategy_config.h"
 #include "strategy_domain_service.h"
+#include "strategy_file_audit.h"
 #include "strategy_files.h"
 #include "strategy_io_query.h"
 
@@ -87,7 +88,16 @@ public:
         std::function<void(const std::string&, const std::string&)> strategy_input_echo = {},
         StrategyTransferConfig transfer_config = {},
         std::shared_ptr<StrategyTransferPool> transfer_pool = nullptr,
-        std::shared_ptr<StrategyWritePathLocks> write_locks = nullptr);
+        std::shared_ptr<StrategyWritePathLocks> write_locks = nullptr,
+        std::filesystem::path backup_root = {},
+        StrategyFileRetentionConfig retention_config = {},
+        std::shared_ptr<StrategyFileMaintenance> maintenance = nullptr);
+
+    /// 析构前先停止维护对象（后台线程不残留到成员销毁之后）。
+    ~StrategyCtrl();
+
+    /// 文件维护对象（main 调用 `->start()`；测试可 `->run_once()`）。
+    std::shared_ptr<StrategyFileMaintenance> file_maintenance() const;
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(StrategyCtrl::list, "/api/strategies", drogon::Get);
@@ -128,6 +138,15 @@ public:
     ADD_METHOD_TO(StrategyCtrl::delete_workspace_file,
                   "/api/strategies/{1}/files/delete",
                   drogon::Post);
+    ADD_METHOD_TO(StrategyCtrl::list_workspace_trash,
+                  "/api/strategies/{1}/files/trash",
+                  drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::restore_workspace_file,
+                  "/api/strategies/{1}/files/restore",
+                  drogon::Post);
+    ADD_METHOD_TO(StrategyCtrl::list_workspace_audit,
+                  "/api/strategies/{1}/files/audit",
+                  drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_input, "/api/strategies/{1}/console/input", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::get_console_config, "/api/strategy-console/config", drogon::Get);
@@ -198,6 +217,15 @@ public:
     void delete_workspace_file(const drogon::HttpRequestPtr& req,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& id);
+    void list_workspace_trash(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                              const std::string& id);
+    void restore_workspace_file(const drogon::HttpRequestPtr& req,
+                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                const std::string& id);
+    void list_workspace_audit(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                              const std::string& id);
     void console_io(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                     const std::string& id);
@@ -247,14 +275,16 @@ private:
     /// complete / on_timeout 恰好回调一次。
     void run_pool_task(bool transfer,
                        std::function<drogon::HttpResponsePtr()> work,
-                       std::function<void(const drogon::HttpResponsePtr&)> callback);
+                       std::function<void(const drogon::HttpResponsePtr&)> callback,
+                       std::function<void(const std::string&)> audit_failure = {});
 
     /// 带写占用清理的 pool 任务封装：cleanup（释放写占用）在成功 / 超时 / 失败回调里
     /// 恰好执行一次，避免超时或并发路径泄漏写占用。
     void run_pool_task_locked(bool transfer,
                               std::function<void()> cleanup,
                               std::function<drogon::HttpResponsePtr()> work,
-                              std::function<void(const drogon::HttpResponsePtr&)> callback);
+                              std::function<void(const drogon::HttpResponsePtr&)> callback,
+                              std::function<void(const std::string&)> audit_failure = {});
 
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<ProcessMirror> process_mirror_;
@@ -267,6 +297,12 @@ private:
     std::shared_ptr<StrategyTransferPool> transfer_pool_;
     /// 应用层写目标占用表（默认自建；同一规范化路径并发写 → 409 file_busy）。
     std::shared_ptr<StrategyWritePathLocks> write_locks_;
+    /// 策略文件备份区根（默认 `home()/strategy_file_backups`，issue #1316）。
+    std::filesystem::path backup_root_;
+    /// 审计 / 版本 / 回收站保留配置（默认 5 版 / 30 天 / 90 天，issue #1316）。
+    StrategyFileRetentionConfig retention_config_;
+    /// 文件维护对象（默认自建；main 调用 `->start()`，析构前 `->stop()`）。
+    std::shared_ptr<StrategyFileMaintenance> maintenance_;
 };
 
 }  // namespace dztrader::webui

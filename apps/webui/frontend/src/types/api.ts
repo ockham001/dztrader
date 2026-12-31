@@ -889,6 +889,68 @@ export interface StrategyWorkspaceListResponse {
   entries: StrategyWorkspaceEntry[]
 }
 
+// ===== 策略文件工作区：操作记录 / 回收站历史 / 恢复（#1316，契约 rest §2.14）=====
+/** 备份条目类别：`version` = 覆盖 / 保存前的版本快照；`trash` = 删除进回收站 */
+export type StrategyFileBackupKind = 'version' | 'trash'
+
+/** 备份条目状态：`active` 可恢复；`restored` 已恢复；`purged` 已清理 */
+export type StrategyFileBackupState = 'active' | 'restored' | 'purged'
+
+/** 审计动作（契约 rest §2.14：save / upload / download / create / delete / move / rename / restore） */
+export type StrategyFileAuditAction =
+  'save' | 'upload' | 'download' | 'create' | 'delete' | 'move' | 'rename' | 'restore'
+
+/** `GET .../files/trash` 列表项（按 `id` 倒序；时间戳为 epoch 毫秒） */
+export interface StrategyWorkspaceTrashItem {
+  id: number
+  kind: StrategyFileBackupKind
+  original_path: string
+  size: number
+  sha256: string
+  actor: string
+  action: string
+  reason?: string
+  created_at: number
+  expires_at?: number
+  state: StrategyFileBackupState
+}
+
+/** `GET .../files/trash` 响应：`{"items": [...]}` */
+export interface StrategyWorkspaceTrashResponse {
+  items: StrategyWorkspaceTrashItem[]
+}
+
+/** `POST .../files/restore` 请求体：`target` 可省略（缺省恢复原路径） */
+export interface StrategyWorkspaceRestoreBody {
+  backup_id: number
+  target?: string
+}
+
+/** `POST .../files/restore` 响应：200 `{"ok":true, "path": <恢复后的路径 / 审计标签>}` */
+export interface StrategyWorkspaceRestoreResponse {
+  ok: true
+  path: string
+}
+
+/** `GET .../files/audit` 列表项（按 `id` 倒序；`size` / `sha256` 可为 null） */
+export interface StrategyWorkspaceAuditItem {
+  id: number
+  ts: number
+  actor: string
+  action: StrategyFileAuditAction | string
+  path: string
+  size: number | null
+  sha256: string | null
+  result: 'ok' | 'failed'
+  reason?: string
+}
+
+/** `GET .../files/audit?before_id=&limit=` 响应：`next_cursor` 为下一页 `before_id` 或 null */
+export interface StrategyWorkspaceAuditResponse {
+  items: StrategyWorkspaceAuditItem[]
+  next_cursor: string | null
+}
+
 // ===== 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）=====
 /** I/O 历史方向：in = 策略输入，out = 策略输出 */
 export type StrategyConsoleIoDirection = 'in' | 'out'

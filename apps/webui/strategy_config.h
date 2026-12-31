@@ -2,6 +2,7 @@
 #define DZTRADER_WEBUI_STRATEGY_CONFIG_H_
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -76,6 +77,16 @@ struct StrategyConfigSaveResult {
     std::string etag;
 };
 
+/// 配置保存钩子（issue #1316，供控制器接入版本快照与审计）：
+/// - `before_write`：校验通过后、原子写前调用（旧文件仍在）；仅 `existing.status == Ok`
+///   时调用（既有配置 Missing / TooLarge 时不调用）；
+/// - `on_result`：所有返回分支（含失败）调用恰一次；
+/// - 两个钩子内部抛异常均被吞掉并记 ERROR 日志，不改变保存结果。
+struct StrategyConfigSaveHooks {
+    std::function<void()> before_write;
+    std::function<void(const StrategyConfigSaveResult&)> on_result;
+};
+
 /// 配置保存共享顺序（`save_registered_config_content` 与 `save_registered_config_bytes`
 /// 共用同一实现，issue #1315）：
 /// 1. `read_strategy_file(path, Config)`：既有配置 >1 MiB → `ExistingTooLarge`；
@@ -98,7 +109,8 @@ StrategyConfigSaveResult save_registered_config_content(
     const std::string& state,
     bool restart_pending,
     bool require_confirm = false,
-    bool confirmed = false);
+    bool confirmed = false,
+    StrategyConfigSaveHooks hooks = {});
 
 /// 上传配置目标专用保存（无 etag；目标可不存在；`PUT .../config` 不调用，issue #1315）：
 /// 既有配置 Ok / Missing 都继续（可新建配置目标）；随后按上述共享顺序（跳过第 4 步 etag）。
@@ -108,7 +120,8 @@ StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::pat
                                                       const std::string& state,
                                                       bool restart_pending,
                                                       bool require_confirm = false,
-                                                      bool confirmed = false);
+                                                      bool confirmed = false,
+                                                      StrategyConfigSaveHooks hooks = {});
 
 /// 原子写结果（契约 rest §2.14）。
 struct StrategyAtomicWriteResult {

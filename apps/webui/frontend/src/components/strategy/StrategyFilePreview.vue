@@ -110,6 +110,8 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'dirty-change': [dirty: boolean]
+  /** 保存成功（含配置 / 工作区保存）；工作区据此刷新已打开的「操作记录」面板（#1316） */
+  saved: []
 }>()
 
 const isLogsSource = computed(() => props.tab.source === 'logs')
@@ -351,6 +353,7 @@ async function save(confirmed = false): Promise<void> {
     conflictLastAction.value = ''
     clearConflictCompare()
     saveSuccess.value = '已保存'
+    emit('saved')
   } catch (error) {
     if (!alive || token !== saveToken) return
     saveSuccess.value = ''
