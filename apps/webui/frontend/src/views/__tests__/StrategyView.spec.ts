@@ -16,6 +16,10 @@ import {
   useStrategiesStore,
 } from '@/stores/strategies'
 import { resetStrategyConsoleForTest, useStrategyConsole } from '@/composables/useStrategyConsole'
+import {
+  resetStrategyFileWorkspaceForTest,
+  useStrategyFileWorkspace,
+} from '@/composables/useStrategyFileWorkspace'
 import { useToastStore } from '@/stores/toast'
 import StrategyView from '../StrategyView.vue'
 import type { ProcessConfig, StrategyItem, StrategyProcessConfig } from '@/types/api'
@@ -35,22 +39,6 @@ vi.mock('@/api/strategies', () => ({
     logContent: vi.fn(),
     consoleConfig: vi.fn(),
     updateConsoleConfig: vi.fn(),
-  },
-}))
-
-// 查看器内的配置编辑器用 textarea 替身（CodeMirror 真实挂载由 StrategyConfigEditor.spec.ts 覆盖）。
-vi.mock('@/components/strategy/StrategyConfigEditor.vue', () => ({
-  __esModule: true,
-  default: {
-    name: 'StrategyConfigEditor',
-    props: ['modelValue', 'disabled', 'format', 'ariaLabel'],
-    emits: ['update:modelValue'],
-    template: '<textarea '
-      + 'data-test="strategy-config-editor" '
-      + ':value="modelValue" '
-      + ':disabled="disabled" '
-      + ':data-format="format" '
-      + '@input="$emit(\'update:modelValue\', $event.target.value)" />',
   },
 }))
 
@@ -1165,121 +1153,63 @@ describe('StrategyView · 启停与移除（#1007，契约 rest §2.14 / §4）'
   })
 })
 
-describe('StrategyView · 查看内容（#1008，契约 rest §2.14 / §4）', () => {
+describe('StrategyView · 查看内容打开策略文件工作区（#1313，契约 rest §2.14 / §4）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    resetStrategyFileWorkspaceForTest()
     vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
   })
+  afterEach(() => {
+    resetStrategyFileWorkspaceForTest()
+  })
 
-  it('管理员行操作提供「查看内容」入口；打开后默认源码标签并出现四个标签页', async () => {
-    vi.mocked(strategiesApi.file).mockResolvedValue({ content: 'print("hi")\n', truncated: false })
+  it('管理员行操作「查看内容」：设置工作区目标策略 ID；旧 520px Modal / 标签页不再存在', async () => {
     const w = await mountView(true)
     const btn = row(w, 'stg_beta').find('[data-test="strategy-content-btn"]')
     expect(btn.exists()).toBe(true)
     expect(btn.attributes('type')).toBe('button')
     expect(btn.text()).toBe('查看内容')
+    const workspace = useStrategyFileWorkspace()
+    expect(workspace.targetStrategyId.value).toBeNull()
+    expect(workspace.isOpen.value).toBe(false)
     expect(strategiesApi.file).not.toHaveBeenCalled()
 
     await btn.trigger('click')
     await flushPromises()
-    expect(strategiesApi.file).toHaveBeenCalledWith('stg_beta', 'entry_source')
-    const tabs = w.findAll('[role="tab"]')
-    expect(tabs).toHaveLength(4)
-    expect(tabs.map(t => t.text().trim())).toEqual(['源码', '配置', '简介', '日志'])
-    expect(w.find('[data-test="strategy-tab-entry_source"]').attributes('aria-selected')).toBe('true')
-    expect(w.find('[data-test="strategy-source-content"]').text()).toContain('print("hi")')
-    expect(w.findAll('[role="tabpanel"]')).toHaveLength(1)
-    expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(true)
-    w.unmount()
-  })
-
-  it('无任何可选路径的策略打开内容查看器仅显示源码标签，不请求配置/简介/日志', async () => {
-    vi.mocked(strategiesApi.file).mockResolvedValue({ content: 'source only\n', truncated: false })
-    const w = await mountView(true)
-    await row(w, 'stg_disabled').find('[data-test="strategy-content-btn"]').trigger('click')
-    await flushPromises()
-    const tabs = w.findAll('[role="tab"]')
-    expect(tabs).toHaveLength(1)
-    expect(tabs.map(t => t.text().trim())).toEqual(['源码'])
-    expect(w.find('[data-test="strategy-tab-entry_source"]').exists()).toBe(true)
-    expect(w.find('[data-test="strategy-tab-config"]').exists()).toBe(false)
-    expect(w.find('[data-test="strategy-tab-readme"]').exists()).toBe(false)
-    expect(w.find('[data-test="strategy-tab-logs"]').exists()).toBe(false)
-    expect(strategiesApi.file).toHaveBeenCalledTimes(1)
-    expect(strategiesApi.file).toHaveBeenCalledWith('stg_disabled', 'entry_source')
+    expect(workspace.targetStrategyId.value).toBe('stg_beta')
+    expect(workspace.isOpen.value).toBe(true)
+    // 旧 Modal 内容查看器退役：页面内不再渲染 viewer / tabpanel / dialog（工作区宿主在 App 顶层）
+    expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(false)
+    expect(w.findAll('[role="tab"]')).toHaveLength(0)
+    expect(w.findAll('[role="tabpanel"]')).toHaveLength(0)
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    expect(strategiesApi.file).not.toHaveBeenCalled()
     expect(strategiesApi.logs).not.toHaveBeenCalled()
     expect(strategiesApi.logContent).not.toHaveBeenCalled()
-    expect(w.find('[data-test="strategy-source-content"]').text()).toBe('source only')
     w.unmount()
   })
 
-  it('点击配置标签触发 file(name, config)；点击日志标签触发 logs(name)', async () => {
-    vi.mocked(strategiesApi.file).mockImplementation(async (_id, kind) => ({
-      content: kind === 'config' ? '{"a":1}' : 'entry',
-      truncated: false,
-    }))
-    vi.mocked(strategiesApi.logs).mockResolvedValue({
-      items: [{ name: 'a.log', size: 12, mtime: '2026-12-21T00:00:00Z' }],
-    })
+  it('打开另一策略覆盖当前工作区目标（单实例）', async () => {
     const w = await mountView(true)
     await row(w, 'stg_beta').find('[data-test="strategy-content-btn"]').trigger('click')
+    await row(w, 'stg_disabled').find('[data-test="strategy-content-btn"]').trigger('click')
     await flushPromises()
-    await w.find('[data-test="strategy-tab-config"]').trigger('click')
-    await flushPromises()
-    expect(strategiesApi.file).toHaveBeenCalledWith('stg_beta', 'config')
-    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"a":1}')
-    await w.find('[data-test="strategy-tab-logs"]').trigger('click')
-    await flushPromises()
-    expect(strategiesApi.logs).toHaveBeenCalledWith('stg_beta')
-    expect(w.findAll('[data-test="strategy-log-item"]')).toHaveLength(1)
+    expect(useStrategyFileWorkspace().targetStrategyId.value).toBe('stg_disabled')
+    expect(useStrategyFileWorkspace().isOpen.value).toBe(true)
     w.unmount()
   })
 
-  it('非管理员不渲染「查看内容」入口与内容查看器（四个标签页不可见）', async () => {
+  it('非管理员不渲染「查看内容」入口，也不设置工作区目标', async () => {
     const w = await mountView(false)
     expect(w.find('[data-test="strategy-content-btn"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-content-viewer"]').exists()).toBe(false)
     expect(w.findAll('[role="tab"]')).toHaveLength(0)
     expect(w.findAll('button').map(b => b.text().trim())).not.toContain('查看内容')
+    const workspace = useStrategyFileWorkspace()
+    expect(workspace.targetStrategyId.value).toBeNull()
+    expect(workspace.isOpen.value).toBe(false)
     expect(strategiesApi.file).not.toHaveBeenCalled()
-    w.unmount()
-  })
-
-  it('内容查看器跟随实时策略状态（#1009）：同一策略状态变化后配置 tab 的禁用原因 / 可编辑态同步更新', async () => {
-    vi.mocked(strategiesApi.list).mockResolvedValue([
-      makeItem('stg_live_cfg', {
-        enabled: true, state: 'Running', pid: 10, config_path: '/data/live.json',
-      }),
-    ])
-    vi.mocked(strategiesApi.file).mockImplementation(async (_id, kind) => (
-      kind === 'config'
-        ? { content: '{"live":1}\n', truncated: false, etag: 'etag-live-1' }
-        : { content: 'src', truncated: false }
-    ))
-    const w = await mountView(true)
-    await row(w, 'stg_live_cfg').find('[data-test="strategy-content-btn"]').trigger('click')
-    await flushPromises()
-    await w.find('[data-test="strategy-tab-config"]').trigger('click')
-    await flushPromises()
-    expect(w.find('[data-test="strategy-config-content"]').text()).toBe('{"live":1}')
-    expect(w.find('[data-test="strategy-config-disabled-reason"]').text())
-      .toBe('策略运行中，停止后才能编辑配置')
-    expect(w.find('[data-test="strategy-config-editor"]').exists()).toBe(false)
-
-    // 同一策略（name 不变）实时状态变为可编辑：列表刷新后查看器按 name 派生拿到新对象
-    vi.mocked(strategiesApi.list).mockResolvedValue([
-      makeItem('stg_live_cfg', {
-        enabled: false, state: 'Stopped', pid: 0, config_path: '/data/live.json',
-      }),
-    ])
-    await w.find('[data-test="strategy-refresh-btn"]').trigger('click')
-    await flushPromises()
-    const editor = w.find('[data-test="strategy-config-editor"]')
-    expect(editor.exists()).toBe(true)
-    expect((editor.element as HTMLTextAreaElement).value).toBe('{"live":1}\n')
-    expect(w.find('[data-test="strategy-config-save-btn"]').exists()).toBe(true)
-    expect(w.find('[data-test="strategy-config-disabled-reason"]').exists()).toBe(false)
     w.unmount()
   })
 })

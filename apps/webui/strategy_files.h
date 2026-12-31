@@ -16,6 +16,12 @@ namespace dztrader::webui {
 /// 策略只读文件单次读取上限：1 MiB（契约 rest §2.14）。
 inline constexpr std::size_t kStrategyFileReadLimit = 1024 * 1024;
 
+/// 策略日志默认尾部预览字节数：约 256 KiB，按行对齐（契约 rest §2.14）。
+inline constexpr std::size_t kStrategyLogTailLimit = 256 * 1024;
+
+/// 工作区单次分段 / 尾部读取上限（契约 rest §2.14：1..1048576）。
+inline constexpr std::size_t kStrategyFileSegmentLimit = 1024 * 1024;
+
 /// 读取 JSON 对象字符串字段；缺失 / null / 非字符串返回空串（文件读取与控制器共用单一实现）。
 std::string strategy_json_string(const nlohmann::json& obj, const char* key);
 
@@ -98,6 +104,162 @@ struct StrategyLogEntry {
 /// 列出 `logs_dir` 直接子项中的 `*.log` 普通文件（`symlink_status` 排除符号链接），
 /// 按 `name` 升序；目录不存在 / 不可读时返回空列表。
 std::vector<StrategyLogEntry> list_strategy_logs(const std::filesystem::path& normalized_logs_dir);
+
+/// 解析十进制非负整数（全 ASCII 数字；空 / 溢出 / 其他字符返回 false）。
+bool parse_strategy_uint64_decimal(std::string_view text, std::uint64_t& out);
+
+/// 工作区根（契约 rest §2.14）：`work_dir` 非空用它，否则 `exe` 父目录；
+/// 返回规范化后的绝对路径（均为空时返回空）。
+std::filesystem::path strategy_workspace_root(const nlohmann::json& config);
+
+/// 校验工作区根相对路径（空串 = 根；`/` 分隔）：拒绝绝对路径、盘符（`X:` 形）、UNC、
+/// `\`、NUL、空段（前导 / 尾随 / 连续 `/`）、`.` / `..` 段、控制字符（<0x20 / 0x7f）
+/// 与 >4096 字节；合法返回原规范化相对串。
+std::optional<std::string> validate_strategy_relative_path(std::string_view raw_path);
+
+/// 逐段检查 root 下相对路径每一成分（含目标自身）是否符号链接 / 重解析点。
+bool strategy_relative_path_has_symlink_component(const std::filesystem::path& root_norm,
+                                                  const std::string& rel_path);
+
+/// 逐段检查 raw_path（相对时从 base 起，绝对时从根起）的各成分是否符号链接 /
+/// 重解析点（含目标自身）。
+bool strategy_path_has_symlink_component(const std::filesystem::path& base,
+                                         const std::string& raw_path);
+
+/// 系统数据目录清单（`configs_dir` 与 `home_dir` 下的 configs / db / shm / logs /
+/// cache / flow）。
+std::vector<std::filesystem::path> strategy_system_data_dirs(
+    const std::filesystem::path& configs_dir, const std::filesystem::path& home_dir);
+
+/// 规范化路径是否落在系统数据目录内（含目录自身）。
+bool is_strategy_system_data_path(const std::filesystem::path& normalized_path,
+                                  const std::filesystem::path& configs_dir,
+                                  const std::filesystem::path& home_dir);
+
+/// 检查登记文件字段（entry_source / config / readme）逐段符号链接（不跟随）。
+bool strategy_registered_file_has_symlink_component(const nlohmann::json& config,
+                                                    StrategyFileKind kind);
+
+/// 工作区根相对路径解析状态。
+enum class StrategyWorkspacePathStatus { Ok, InvalidPath, Forbidden, NotFound };
+
+/// 工作区路径解析结果：`Ok` 时 `normalized` 为根内规范化绝对路径，`relative` 为校验后的
+/// 根相对路径（根为 ""）。
+struct StrategyWorkspacePathResult {
+    StrategyWorkspacePathStatus status = StrategyWorkspacePathStatus::InvalidPath;
+    std::filesystem::path normalized;
+    std::filesystem::path root_norm;
+    std::string relative;
+};
+
+/// 解析工作区根相对路径：校验（400 invalid_path）→ 符号链接（403）→ containment（403）→
+/// 系统数据目录 / 系统配置（403）→ 存在性（404）。
+StrategyWorkspacePathResult resolve_strategy_workspace_path(
+    const nlohmann::json& config,
+    const std::string& raw_path,
+    const std::filesystem::path& configs_dir,
+    const std::filesystem::path& home_dir);
+
+/// 文件文本嗅探（纯函数）：已知二进制扩展 → binary；前 8KiB 含 NUL 或非法 UTF-8 → binary；
+/// 首行 shebang（`#!`）→ text；已知文本扩展 / 未知扩展名合法文本 → text；空文件（非已知
+/// 二进制扩展）→ text。
+bool is_strategy_text_file(std::string_view filename, std::string_view prefix);
+
+/// 行尾类型。
+enum class StrategyLineEnding { Lf, Crlf, Mixed };
+
+/// 行尾检测（纯函数）：同时出现 `\r\n` 与单独 `\n` → mixed；仅 `\r\n` → crlf；
+/// 否则 lf（空 / 无换行 → lf）。
+StrategyLineEnding detect_strategy_line_ending(std::string_view content);
+
+/// 行尾类型的 JSON 文本（"lf" / "crlf" / "mixed"）。
+std::string_view strategy_line_ending_name(StrategyLineEnding ending);
+
+/// UTF-8 边界对齐（纯函数）：起点落在多字节字符中间（续字节）时前移到下一字符起始；
+/// 终点向下对齐到字符起始，不拆字符。
+std::size_t align_strategy_utf8_start(std::string_view content, std::size_t offset);
+std::size_t align_strategy_utf8_end(std::string_view content, std::size_t offset);
+
+/// 字节区间（日志尾部 / 分段）。
+struct StrategyByteRange {
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+};
+
+/// 日志尾部行对齐（纯函数）：`suffix` 为文件从 `raw_start = file_size > tail_bytes ?
+/// file_size - tail_bytes : 0` 起的字节；`raw_start > 0` 时在 `suffix` 中找第一个 `\n`
+/// 并取其后为起点，找不到则退回 `raw_start`；起点落在 UTF-8 续字节时前移到下一字符
+/// 起始；返回实际 `offset` 与 `length`。
+StrategyByteRange align_strategy_log_tail_range(std::uint64_t file_size,
+                                                std::size_t tail_bytes,
+                                                std::string_view suffix);
+
+/// 单段 Range 请求：`offset` 起 `length` 字节。
+struct StrategyRangeRequest {
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+};
+
+/// 解析 `Range` 头（纯函数）：仅支持单段 `bytes=start-end` 与 `bytes=start-`（end 省略
+/// = 到文件尾）；多段、非 `bytes=`、非数字、end<start、start>=size、空文件任何 Range
+/// 均返回 nullopt（416 `range_not_satisfiable`）。end 超出文件尾时夹到 size-1。
+std::optional<StrategyRangeRequest> parse_strategy_range_header(std::string_view header,
+                                                                std::uint64_t file_size);
+
+/// 下载响应 `filename*=UTF-8''` 用的 percent-encode：保留 `A-Za-z0-9-._~`，
+/// 其它字节按大写 `%XX` 编码（空格 `%20`、非 ASCII 逐字节）。
+std::string percent_encode_strategy_filename(std::string_view filename);
+
+/// 普通文件探测结果（工作区列目录 / stat / content 共用打开 + fstat 实现）。
+struct StrategyFileProbe {
+    bool ok = false;
+    std::uint64_t size = 0;
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+    bool is_text = false;
+    /// 文本文件：≤1 MiB 全文或按 UTF-8 边界对齐的前 1 MiB 前缀（etag 派生用）。
+    std::string text_prefix;
+};
+
+/// 打开普通文件并返回元数据 + 文本嗅探结果；`with_text_prefix` 为 true 且文本时读取
+/// ≤1 MiB 前缀（>1 MiB 时按 UTF-8 边界向下对齐）。非普通文件 / 不可读时 `ok == false`。
+StrategyFileProbe probe_strategy_regular_file(const std::filesystem::path& normalized_path,
+                                              bool with_text_prefix);
+
+/// 文件分段读取结果（按 UTF-8 字符边界对齐）。
+struct StrategyFileSegmentRead {
+    bool ok = false;
+    std::uint64_t file_size = 0;
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+    std::string content;
+};
+
+/// 读取普通文件 `[offset, offset + limit)` 区间：起点落在续字节时前移到下一字符起始；
+/// 终点不拆字符（向下对齐）；`offset >= file_size` 时返回 `offset == file_size` 空内容。
+StrategyFileSegmentRead read_strategy_file_segment(const std::filesystem::path& normalized_path,
+                                                   std::uint64_t offset,
+                                                   std::size_t limit);
+
+/// 文件尾部读取结果（按行对齐 + UTF-8 起点对齐）。
+struct StrategyFileTailRead {
+    bool ok = false;
+    std::uint64_t file_size = 0;
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+    std::string content;
+};
+
+/// 读取普通文件尾部最多 `tail_bytes` 字节（按行对齐；起点续字节前移到字符起始）。
+StrategyFileTailRead read_strategy_file_tail(const std::filesystem::path& normalized_path,
+                                             std::size_t tail_bytes);
+
+/// 文件最后修改时间（与 `/api/logs/files` 同口径 ISO 8601 UTC）；失败返回空串。
+std::string format_strategy_file_mtime(const std::filesystem::path& normalized_path);
 
 }  // namespace dztrader::webui
 

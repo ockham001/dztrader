@@ -1,6 +1,7 @@
 /**
  * 非模态浮窗的**纯逻辑层**（#552）：几何夹紧、贴边吸附、三端形态、位置记忆。
- * #1174 追加可调尺寸的纯几何、尺寸记忆键与存储解析（与位置记忆同形但键位独立）。
+ * #1174 追加可调尺寸的纯几何、尺寸记忆键与存储解析（与位置记忆同形但键位独立）；
+ * #1313 追加调用方自定义最小尺寸、最大化几何与最大化状态记忆键 / 解析。
  *
  * 全部是纯函数 / 纯对象，不碰 DOM、不碰 Vue、不读写 localStorage——组件只负责把
  * pointer 事件换算成参数再调这里。这样「拖到屏幕外」「窗口缩小后浮窗消失」「手机变底部面板」
@@ -59,16 +60,22 @@ export const WINDOW_VIEWPORT_MARGIN = 48
 export const RESIZABLE_MIN_SIZE: Size = { width: 360, height: 320 }
 
 /**
- * 把窗口尺寸夹进合法范围（#1174）。
+ * 把窗口尺寸夹进合法范围（#1174；#1313 追加调用方自定义最小尺寸）。
  *
  * 宽高各自独立：上限 = `max(0, 视口 − WINDOW_VIEWPORT_MARGIN)`；下限 = `min(最小尺寸, 上限)`。
  * 视口比最小尺寸还小时下限被压到上限（不越界优先）。结果取整像素（拖动 / 缩放产生的浮点
  * 像素不落进存储与内联样式）；NaN 回落下限。
+ *
+ * `minSize` 默认沿用 `RESIZABLE_MIN_SIZE`（360×320，策略控制台）；文件工作区可传 480×360。
  */
-export function clampWindowSize(size: Size, viewport: Size): Size {
+export function clampWindowSize(
+  size: Size,
+  viewport: Size,
+  minSize: Size = RESIZABLE_MIN_SIZE,
+): Size {
   return {
-    width: clampWindowExtent(size.width, RESIZABLE_MIN_SIZE.width, viewport.width),
-    height: clampWindowExtent(size.height, RESIZABLE_MIN_SIZE.height, viewport.height),
+    width: clampWindowExtent(size.width, minSize.width, viewport.width),
+    height: clampWindowExtent(size.height, minSize.height, viewport.height),
   }
 }
 
@@ -190,6 +197,16 @@ export function formForTier(tier: FloatingTier): FloatingForm {
 }
 
 /**
+ * 最大化状态的几何（#1313）：铺满当前视口（左上角贴视口原点）。
+ *
+ * 与 `clampWindowSize` 的「最大视口 − 48」独立：后者是可调窗口的普通尺寸上限，
+ * 最大化是 opt-in 的专注模式，铺满整个视口、不留边距。
+ */
+export function maximizedRect(viewport: Size): Rect {
+  return { x: 0, y: 0, width: viewport.width, height: viewport.height }
+}
+
+/**
  * 位置记忆的**档位键**。
  *
  * 票面要求「按窗口尺寸档位存，不做跨设备同步」。这里存的是**档位**（`base`/`sm`/`md`/`lg`/`xl`），
@@ -213,6 +230,29 @@ export function positionKeyFor(tier: FloatingTier, storageKeyPrefix: string): st
  */
 export function sizeKeyFor(tier: FloatingTier, storageKeyPrefix: string): string {
   return `${storageKeyPrefix}:size:${tier}`
+}
+
+/**
+ * 最大化状态记忆的**档位键**（#1313）。
+ *
+ * 沿用位置 / 尺寸记忆的 scope + 视口档位规则，键位独立（`:maximized:` 段），避免最大化
+ * 状态写入时冲掉位置或尺寸记忆；手机档（`base`/`sm`）不读不写，键照样给全。
+ */
+export function maximizedKeyFor(tier: FloatingTier, storageKeyPrefix: string): string {
+  return `${storageKeyPrefix}:maximized:${tier}`
+}
+
+/**
+ * 解析已存最大化状态（#1313）：仅 `'1'` 为 true，其余（null / 空 / 脏值）一律 false，
+ * 不抛异常——localStorage 可能被手改成任意文本。
+ */
+export function parseStoredMaximized(raw: string | null): boolean {
+  return raw === '1'
+}
+
+/** 序列化最大化状态（与 `parseStoredMaximized` 成对）：`'1'` / `'0'` */
+export function serializeStoredMaximized(maximized: boolean): string {
+  return maximized ? '1' : '0'
 }
 
 /** localStorage 里存的原始形态（可能是历史版本残留 / 手改过的脏值） */

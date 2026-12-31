@@ -4,6 +4,8 @@
 #include <drogon/HttpController.h>
 #include <dztrader/platform/process.h>
 
+#include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -37,7 +39,13 @@ namespace dztrader::webui {
 ///   1 MiB 上限（config 超限 413）、config 带 etag（issue #1008）。
 /// - `GET /api/strategies/{id}/logs` 与 `GET /api/strategies/{id}/logs/content?name=<file>`
 ///   （admin）：列出 / 读取登记 `logs_dir` 下的 `*.log` 普通文件；目标越界 / 系统配置 /
-///   入口文件保护同文件读取（issue #1008）。
+///   入口文件保护同文件读取（issue #1008）；日志默认读尾部 256 KiB（按行对齐）。
+/// - 策略文件工作区只读端点（admin；issue #1313，契约 rest §2.14 / ADR 0099）：
+///   `GET .../files`（列目录）、`.../files/stat`（元数据）、`.../files/content`（文本
+///   全文 / 分段 / 日志尾部）、`.../files/download`（原始字节流式下载 + 单段 Range）；
+///   旧快捷入口 `GET .../file/stat?kind=`、`GET .../file/download?kind=` 与
+///   `GET .../logs/download?name=` 映射到同一实现；`GET .../file?kind=` 二进制返回
+///   400 `not_text_file`、`kind=config` >1 MiB 返回 413 `config_too_large`。
 /// - `PUT /api/strategies/{id}/config`（admin）：按进程镜像权威字段判定可编辑条件
 ///   （409 `restart_pending` / `strategy_running`）、etag 乐观并发（409 `etag_mismatch`）、
 ///   大小 / 格式 / 语法校验（413 / 400）后原子写（issue #1009）。
@@ -73,9 +81,22 @@ public:
     ADD_METHOD_TO(StrategyCtrl::stop, "/api/strategies/{1}/stop", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::remove, "/api/strategies/{1}", drogon::Delete);
     ADD_METHOD_TO(StrategyCtrl::read_file, "/api/strategies/{1}/file", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::stat_registered_file, "/api/strategies/{1}/file/stat", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::download_registered_file,
+                  "/api/strategies/{1}/file/download",
+                  drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::save_config, "/api/strategies/{1}/config", drogon::Put);
     ADD_METHOD_TO(StrategyCtrl::list_logs, "/api/strategies/{1}/logs", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::read_log_content, "/api/strategies/{1}/logs/content", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::download_log, "/api/strategies/{1}/logs/download", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::list_workspace_files, "/api/strategies/{1}/files", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::stat_workspace_file, "/api/strategies/{1}/files/stat", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::read_workspace_content,
+                  "/api/strategies/{1}/files/content",
+                  drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::download_workspace_file,
+                  "/api/strategies/{1}/files/download",
+                  drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_input, "/api/strategies/{1}/console/input", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::get_console_config, "/api/strategy-console/config", drogon::Get);
@@ -101,6 +122,12 @@ public:
     void read_file(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                    const std::string& id);
+    void stat_registered_file(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                              const std::string& id);
+    void download_registered_file(const drogon::HttpRequestPtr& req,
+                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                  const std::string& id);
     void save_config(const drogon::HttpRequestPtr& req,
                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                      const std::string& id);
@@ -110,6 +137,21 @@ public:
     void read_log_content(const drogon::HttpRequestPtr& req,
                           std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                           const std::string& id);
+    void download_log(const drogon::HttpRequestPtr& req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                      const std::string& id);
+    void list_workspace_files(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                              const std::string& id);
+    void stat_workspace_file(const drogon::HttpRequestPtr& req,
+                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                             const std::string& id);
+    void read_workspace_content(const drogon::HttpRequestPtr& req,
+                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                const std::string& id);
+    void download_workspace_file(const drogon::HttpRequestPtr& req,
+                                 std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                 const std::string& id);
     void console_io(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                     const std::string& id);
@@ -128,6 +170,16 @@ private:
                                   std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                   const std::string& id,
                                   platform::ProcessAction action);
+
+    /// 构造原始字节下载响应（契约 rest §2.14 工作区 download）：单段 `Range`（200 / 206）、
+    /// 非法 / 多段 / 越界 416 `range_not_satisfiable`；响应头 `Content-Disposition:
+    /// attachment; filename*=UTF-8''...`、`Content-Type: application/octet-stream`、
+    /// `X-Content-Type-Options: nosniff`、`Accept-Ranges: bytes`。
+    static drogon::HttpResponsePtr make_strategy_download_response(
+        const drogon::HttpRequestPtr& req,
+        const std::filesystem::path& normalized_path,
+        std::uint64_t file_size,
+        const std::string& filename);
 
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<ProcessMirror> process_mirror_;

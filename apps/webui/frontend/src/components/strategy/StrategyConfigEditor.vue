@@ -2,8 +2,8 @@
 /**
  * 策略配置 CodeMirror 6 编辑器（#1009，契约 rest §2.14「配置保存」）。
  *
- * 由 StrategyContentViewer 以 defineAsyncComponent 懒加载：CodeMirror 各包只在本组件模块
- * 内静态 import，打开配置 tab 且配置加载完成后才拉取，不进入路由主 bundle。
+ * 供工作区配置编辑（#1314 起接入）以 defineAsyncComponent 懒加载：CodeMirror 各包只在本组件
+ * 模块内静态 import，打开配置 tab 且配置加载完成后才拉取，不进入路由主 bundle。
  *
  * - v-model（modelValue / update:modelValue）双向绑定文档文本；
  * - disabled 用 Compartment 重配 EditorView.editable / EditorState.readOnly（策略实时字段

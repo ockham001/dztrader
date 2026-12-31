@@ -26,6 +26,14 @@
  * scope + 视口档位记本机 localStorage（键 `<scope>:size:<tier>`）。手机底部面板即使开启也
  * 保持停靠 / 展开行为、不渲染缩放手柄；标题栏固定，内容区在可调形态下为裁掉溢出的 flex 列。
  *
+ * ## 最大化 / 还原（#1313，opt-in）
+ *
+ * `maximizable` 默认 false（策略控制台 / 下单板不启用）。桌面 / 平板形态标题栏出现最大化
+ * 按钮：最大化铺满视口（`left:0; top:0; width/height = 视口`），期间禁用拖动 / 缩放 /
+ * 方向键；还原回到最大化前几何（位置 + 尺寸偏好），重置同时退出最大化；最大化状态按
+ * scope + 档位记本机 localStorage（键 `<scope>:maximized:<tier>`）。手机底部面板不渲染
+ * 最大化控件、也不读不写最大化记忆。
+ *
  * ## 层级
  *
  * `.ds-floating-window` 的 z-index 登记在 `layout.css`（600）——高于侧栏 300 / 顶栏 90 /
@@ -39,8 +47,10 @@ import {
   FLOATING_WINDOW_DEFAULT_SIZE,
   FLOATING_WINDOW_STORAGE_PREFIX,
   defaultPosition,
+  initialMaximized,
   initialPosition,
   initialSize,
+  rememberMaximized,
   rememberPosition,
   rememberSize,
 } from '@/composables/useFloatingWindow'
@@ -53,6 +63,7 @@ import {
   containWindow,
   dragOffset,
   formForTier,
+  maximizedRect,
   sheetDropAction,
   sheetHeightFor,
   snapToEdges,
@@ -84,7 +95,17 @@ const props = withDefaults(defineProps<{
    * 手机底部面板形态下即使开启也不可调、不渲染缩放手柄。
    */
   resizable?: boolean // 可选：不传即不可调（默认 false，见 withDefaults）
-}>(), { resizable: false })
+  /**
+   * 可调尺寸的最小宽高（#1313）：不传 = 通用最小值 `RESIZABLE_MIN_SIZE`（360×320）；
+   * 文件工作区传 480×360。只在可调形态生效。
+   */
+  minSize?: Size // eslint-disable-line vue/require-default-prop -- 可选：不传即通用最小尺寸
+  /**
+   * 是否允许最大化 / 还原（#1313）：opt-in 能力，默认 false（策略控制台 / 下单板不渲染
+   * 最大化控件、行为不变）。仅在桌面 / 平板形态启用，手机底部面板不渲染也不读写记忆。
+   */
+  maximizable?: boolean // 可选：不传即不启用（默认 false，见 withDefaults）
+}>(), { resizable: false, maximizable: false })
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -97,8 +118,17 @@ const viewport = useViewportSize()
 /** 形态：三端各自成立（桌面自由拖动 / 平板贴边 / 手机底部面板） */
 const form = computed(() => formForTier(tier.value))
 
-/** 手机形态禁止自由拖动（票面：底部面板不可自由拖动） */
-const draggable = computed(() => form.value !== 'bottom-sheet')
+/** 最大化是否可用（#1313）：显式 opt-in 且处于桌面 / 平板形态（手机底部面板不启用） */
+const maximizeEnabled = computed(() => props.maximizable && form.value !== 'bottom-sheet')
+
+/** 是否处于最大化态（#1313）；手机档即使状态残留也不生效（`maximizedActive` 兜住） */
+const isMaximized = ref(false)
+
+/** 最大化仅桌面 / 平板生效：手机底部面板保持原有停靠 / 展开行为 */
+const maximizedActive = computed(() => isMaximized.value && maximizeEnabled.value)
+
+/** 手机形态禁止自由拖动（票面：底部面板不可自由拖动）；最大化时同样禁用拖动 */
+const draggable = computed(() => form.value !== 'bottom-sheet' && !maximizedActive.value)
 
 /** 默认尺寸：调用方可覆盖（#554 下单板用紧凑尺寸）；手机由面板高度驱动 */
 const fallbackSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_SIZE)
@@ -106,16 +136,26 @@ const fallbackSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_
 /** 可调尺寸开关：显式 opt-in 且处于桌面 / 平板形态（手机底部面板保持现有停靠 / 展开行为） */
 const resizeEnabled = computed(() => props.resizable && form.value !== 'bottom-sheet')
 
+/** 可调尺寸的最小宽高（#1313）：调用方可覆盖；默认沿用 RESIZABLE_MIN_SIZE（360×320） */
+const effectiveMinSize = computed<Size>(() => props.minSize ?? RESIZABLE_MIN_SIZE)
+
+/** 缩放交互开关：最大化期间缩放手柄不渲染、键盘 / 指针缩放均不可用 */
+const resizeInteractive = computed(() => resizeEnabled.value && !maximizedActive.value)
+
 /**
  * 用户偏好的尺寸（#1174）：记住原始意图而不是「每次按视口夹紧后的结果」——否则视口先
  * 缩小再放大时会被上次的夹紧值粘住（默认 560×600 在 600 高视口夹成 552，回到高视口应回 600）。
  */
 const preferredSize = ref<Size | null>(null)
 
+/** 最大化前的几何快照（#1313）：还原回到位置 + 尺寸偏好；只在本次最大化周期内有效 */
+const restorePos = ref<Point | null>(null)
+const restoreSize = ref<Size | null>(null)
+
 /** 浮窗自身尺寸：可调形态按当前视口夹紧，不可调形态保持既有固定尺寸 */
 const selfSize = computed<Size>(() => {
   if (!resizeEnabled.value) return fallbackSize.value
-  return clampWindowSize(preferredSize.value ?? fallbackSize.value, viewport.value)
+  return clampWindowSize(preferredSize.value ?? fallbackSize.value, viewport.value, effectiveMinSize.value)
 })
 
 /** 位置记忆前缀：调用方传独立 scope 时隔离读写，缺省保持 `dzfloating` 不变 */
@@ -179,12 +219,25 @@ watch(() => props.open, (isOpen) => {
     // 先初始化尺寸偏好，再按（可能已夹紧的）尺寸定位
     ensurePreferredSize()
     ensurePosition()
+    // 最大化记忆按当前 scope + 档位读取；手机底部面板不读不写（保持底部面板）
+    isMaximized.value = maximizeEnabled.value
+      ? initialMaximized(tier.value, positionStorageScope.value)
+      : false
+    restorePos.value = null
+    restoreSize.value = null
   }
 }, { immediate: true })
 
 // 窗口尺寸变化 / 跨断点换形态后重新夹紧：否则缩小窗口后浮窗可能整块落在视口外
 watch([viewport, form], () => {
   if (!props.open) return
+  if (!maximizeEnabled.value && isMaximized.value) {
+    // 切到手机底部面板：退出最大化态但不写该档位记忆（手机档不记忆最大化；桌面档的
+    // 最大化记忆保持原样，重新打开桌面档时仍按记忆恢复）
+    isMaximized.value = false
+    restorePos.value = null
+    restoreSize.value = null
+  }
   // 手机形态打开后旋转到桌面 / 平板时补上尺寸记忆读取；已初始化时是 no-op
   // （与位置记忆同口径：同一挂载实例跨档位不重读新档位记录，重新打开才按当前档位读取）
   ensurePreferredSize()
@@ -352,10 +405,10 @@ const resizeDrag = useDrag({
     // 只夹绝对下限（不按视口上限固化偏好，自愈式夹紧留给 selfSize 显示层）。
     const nextPreferred: Size = {
       width: draggedX
-        ? Math.max(RESIZABLE_MIN_SIZE.width, Math.round(resizeStartDisplayed.value.width + offset.x))
+        ? Math.max(effectiveMinSize.value.width, Math.round(resizeStartDisplayed.value.width + offset.x))
         : resizeStartPreferred.value.width,
       height: draggedY
-        ? Math.max(RESIZABLE_MIN_SIZE.height, Math.round(resizeStartDisplayed.value.height + offset.y))
+        ? Math.max(effectiveMinSize.value.height, Math.round(resizeStartDisplayed.value.height + offset.y))
         : resizeStartPreferred.value.height,
     }
     if (nextPreferred.width !== resizeStartPreferred.value.width
@@ -382,10 +435,10 @@ const resizeDrag = useDrag({
     // 持久化未夹紧的用户偏好：短视口下被夹紧的轴不会把用户意图固化（视口变高后恢复）。
     rememberSize(tier.value, preferredSize.value, positionStorageScope.value)
   },
-}, computed(() => resizeEnabled.value))
+}, computed(() => resizeInteractive.value))
 
 function onResizePointerDown(axis: ResizeAxis, event: PointerEvent): void {
-  if (!resizeEnabled.value) return
+  if (!resizeInteractive.value) return
   // 先记下当前把手对应的轴，再交给 useDrag（onStart 记录起点、onMove 读取该轴）
   resizeAxis.value = axis
   resizeDrag.onPointerDown(event)
@@ -466,7 +519,7 @@ function onHandleKeydown(event: KeyboardEvent): void {
  * 写回未夹紧的用户偏好（显示层按视口夹紧）。
  */
 function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
-  if (!resizeEnabled.value) return
+  if (!resizeInteractive.value) return
   const step = event.shiftKey ? KEYBOARD_STEP_LARGE : KEYBOARD_STEP
   let dx = 0
   let dy = 0
@@ -484,10 +537,10 @@ function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
   const currentPreferred = preferredSize.value ?? fallbackSize.value
   const nextPreferred: Size = {
     width: dx !== 0
-      ? Math.max(RESIZABLE_MIN_SIZE.width, Math.round(currentDisplayed.width + dx))
+      ? Math.max(effectiveMinSize.value.width, Math.round(currentDisplayed.width + dx))
       : currentPreferred.width,
     height: dy !== 0
-      ? Math.max(RESIZABLE_MIN_SIZE.height, Math.round(currentDisplayed.height + dy))
+      ? Math.max(effectiveMinSize.value.height, Math.round(currentDisplayed.height + dy))
       : currentPreferred.height,
   }
   preferredSize.value = nextPreferred
@@ -499,6 +552,13 @@ function onResizeKeydown(event: KeyboardEvent, axis: ResizeAxis): void {
 
 /** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
 function resetPosition(): void {
+  if (maximizeEnabled.value) {
+    // 重置兼退出最大化并持久化非最大化态（重置写 '0'）；手机档不写最大化记忆
+    isMaximized.value = false
+    restorePos.value = null
+    restoreSize.value = null
+    rememberMaximized(tier.value, false, positionStorageScope.value)
+  }
   if (resizeEnabled.value) {
     // 可调形态：「重置位置与尺寸」把尺寸恢复默认并写回未夹紧的默认偏好（短视口下重置
     // 不能把夹紧值固化），按显示尺寸把位置放回默认位置、两份记忆都写回——重置必须忽略
@@ -521,10 +581,63 @@ function resetPosition(): void {
   }
 }
 
+/** 最大化 / 还原的几何切换（#1313）：最大化不动位置 / 尺寸记忆键，还原回到快照或回落记忆 */
+function restoreFromMaximize(): void {
+  isMaximized.value = false
+  const savedPos = restorePos.value
+  const savedSize = restoreSize.value
+  restorePos.value = null
+  restoreSize.value = null
+  if (resizeEnabled.value) {
+    if (savedSize) {
+      preferredSize.value = { ...savedSize }
+    } else {
+      // 没有保存的前值（如打开时即处于最大化记忆）：回落到本档位尺寸记忆 / 默认尺寸
+      preferredSize.value = null
+      ensurePreferredSize()
+    }
+  }
+  if (savedPos) {
+    pos.value = normalize(savedPos)
+  } else {
+    // 没有保存的前值：回落到本档位位置记忆 / 默认位置
+    pos.value = normalize(
+      initialPosition(tier.value, selfSize.value, viewport.value, positionStorageScope.value),
+    )
+  }
+}
+
+/** 最大化按钮入口：opt-in + 桌面 / 平板形态；最大化前后都不写位置 / 尺寸记忆 */
+function toggleMaximize(): void {
+  if (!maximizeEnabled.value) return
+  if (isMaximized.value) {
+    restoreFromMaximize()
+    rememberMaximized(tier.value, false, positionStorageScope.value)
+    return
+  }
+  ensurePreferredSize()
+  if (!pos.value) ensurePosition()
+  if (!pos.value) return
+  restorePos.value = { ...pos.value }
+  restoreSize.value = { ...(preferredSize.value ?? fallbackSize.value) }
+  isMaximized.value = true
+  rememberMaximized(tier.value, true, positionStorageScope.value)
+}
+
 /** 浮窗的行内样式：位置与尺寸必须逐实例计算（不受 token 红线约束，见豁免注释） */
 const paneStyle = computed(() => {
   if (form.value === 'bottom-sheet') {
     return { height: `${sheetHeight.value}px` }
+  }
+  if (maximizedActive.value) {
+    // 最大化铺满视口（#1313）：位置贴原点、宽高跟随当前视口
+    const rect = maximizedRect(viewport.value)
+    return {
+      left: `${rect.x}px`,
+      top: `${rect.y}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+    }
   }
   if (!pos.value) return {}
   const base = {
@@ -547,6 +660,7 @@ const rootClass = computed(() => [
     'is-sheet-dragging': sheetProgress.value !== null,
     'is-resizable': resizeEnabled.value,
     'is-fill-body': props.resizable,
+    'is-maximized': maximizedActive.value,
   },
 ])
 </script>
@@ -563,6 +677,7 @@ const rootClass = computed(() => [
       ref="rootEl"
       :class="rootClass"
       :style="paneStyle"
+      :data-maximized="maximizedActive ? 'true' : undefined"
       role="dialog"
       :aria-label="title"
       data-test="floating-window"
@@ -596,6 +711,19 @@ const rootClass = computed(() => [
           <Icon name="Refresh-2" :size="14" />
         </button>
         <button
+          v-if="maximizeEnabled"
+          type="button"
+          class="ds-floating-window__btn"
+          :aria-label="maximizedActive ? '还原浮窗' : '最大化浮窗'"
+          :title="maximizedActive ? '还原' : '最大化'"
+          :aria-pressed="maximizedActive ? 'true' : 'false'"
+          data-no-drag
+          data-test="floating-window-maximize"
+          @click="toggleMaximize"
+        >
+          <Icon :name="maximizedActive ? 'arrow-minimize' : 'Expand'" :size="14" />
+        </button>
+        <button
           type="button"
           class="ds-floating-window__btn"
           aria-label="关闭浮窗"
@@ -614,7 +742,7 @@ const rootClass = computed(() => [
       <!-- 缩放手柄（#1174）：仅 opt-in 的桌面 / 平板形态渲染；手机底部面板保持停靠 / 展开行为。
            拖动走 useDrag（Pointer Events + pointer capture）；键盘等效由手柄自身方向键提供
            （tabindex=0 可聚焦，右边缘只左右键、下边缘只上下键、右下角四向）。 -->
-      <template v-if="resizeEnabled">
+      <template v-if="resizeInteractive">
         <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 缩放手柄不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）提供 -->
         <div
           class="ds-floating-window__resize-handle ds-floating-window__resize-handle--right"
@@ -674,6 +802,14 @@ const rootClass = computed(() => [
   border-radius: var(--radius-12);
   color: var(--text-default);
   overflow: hidden;
+}
+
+/* 最大化铺满视口（#1313）：去圆角与边框，并解除桌面 / 平板形态的 max-width 视口留白上限，
+   否则铺满视口的宽度会被 layout.css 的 `max-width: calc(100vw - 2 * --spacer-20)` 截回。 */
+.ds-floating-window.is-maximized {
+  max-width: none;
+  border: none;
+  border-radius: 0;
 }
 
 /* 拖动中禁用内部文本选择与过渡，避免「跟手」被 transition 拖慢 */

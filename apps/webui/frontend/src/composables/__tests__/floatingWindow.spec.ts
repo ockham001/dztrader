@@ -9,10 +9,14 @@ import {
   defaultPosition,
   dragOffset,
   formForTier,
+  maximizedKeyFor,
+  maximizedRect,
+  parseStoredMaximized,
   parseStoredPosition,
   parseStoredSize,
   positionKeyFor,
   serializePosition,
+  serializeStoredMaximized,
   serializeStoredSize,
   SHEET_CLOSE_OVERSHOOT,
   sheetDropAction,
@@ -384,5 +388,94 @@ describe('containWindow × 可调窗口整窗不越界（#1174 AC「窗口不越
   it('NaN 坐标回落 0', () => {
     const out = containWindow(rect(Number.NaN, Number.NaN), VIEWPORT)
     expect(out).toMatchObject({ x: 0, y: 0 })
+  })
+})
+
+// 最大化 / 还原与自定义最小尺寸（#1313，契约 rest §4「策略文件工作区」/ DESIGN.md
+// 「Maximize / restore」「Resizable」）：最大化几何铺满视口；最大化状态与位置 / 尺寸记忆
+// 同用 scope + 档位规则但键位独立（`:maximized:` 段）；可调尺寸下限可由调用方覆盖。
+describe('clampWindowSize × 调用方自定义 minSize（#1313）', () => {
+  const WORKSPACE_MIN = { width: 480, height: 360 }
+  const WORKSPACE_DEFAULT = { width: 880, height: 640 }
+
+  it('不传第三参时沿用 RESIZABLE_MIN_SIZE（旧调用与既有断言不变）', () => {
+    expect(clampWindowSize({ width: 100, height: 100 }, VIEWPORT))
+      .toEqual(clampWindowSize({ width: 100, height: 100 }, VIEWPORT, RESIZABLE_MIN_SIZE))
+  })
+
+  it('自定义 480×360：小于下限的尺寸被抬到 480×360', () => {
+    expect(clampWindowSize({ width: 100, height: 100 }, VIEWPORT, WORKSPACE_MIN))
+      .toEqual({ width: 480, height: 360 })
+    expect(clampWindowSize({ width: 479, height: 359 }, VIEWPORT, WORKSPACE_MIN))
+      .toEqual({ width: 480, height: 360 })
+    expect(clampWindowSize({ width: 500, height: 400 }, VIEWPORT, WORKSPACE_MIN))
+      .toEqual({ width: 500, height: 400 })
+  })
+
+  it('自定义 minSize 仍受视口 − 48 上限约束（宽高各自夹紧）', () => {
+    expect(clampWindowSize({ width: 5000, height: 5000 }, { width: 1280, height: 900 }, WORKSPACE_MIN))
+      .toEqual({ width: 1280 - 48, height: 900 - 48 })
+    expect(clampWindowSize(WORKSPACE_DEFAULT, VIEWPORT, WORKSPACE_MIN)).toEqual(WORKSPACE_DEFAULT)
+    expect(clampWindowSize(WORKSPACE_DEFAULT, { width: 1280, height: 600 }, WORKSPACE_MIN))
+      .toEqual({ width: 880, height: 600 - 48 })
+  })
+
+  it('视口小于自定义最小尺寸时以不越界优先（下限被压到上限）', () => {
+    expect(clampWindowSize({ width: 500, height: 500 }, { width: 1280, height: 300 }, WORKSPACE_MIN))
+      .toEqual({ width: 500, height: 300 - 48 })
+    // 视口宽 400 → 上限 352 < 最小 480
+    expect(clampWindowSize({ width: 500, height: 500 }, { width: 400, height: 800 }, WORKSPACE_MIN))
+      .toEqual({ width: 400 - 48, height: 500 })
+  })
+
+  it('NaN 回落到自定义下限，浮点取整', () => {
+    expect(clampWindowSize({ width: Number.NaN, height: Number.NaN }, VIEWPORT, WORKSPACE_MIN))
+      .toEqual({ width: 480, height: 360 })
+    expect(clampWindowSize({ width: 480.4, height: 360.6 }, VIEWPORT, WORKSPACE_MIN))
+      .toEqual({ width: 480, height: 361 })
+  })
+})
+
+describe('maximizedRect × 最大化几何（#1313）', () => {
+  it('铺满视口：左上角贴原点、宽高等于视口', () => {
+    expect(maximizedRect({ width: 1280, height: 800 }))
+      .toEqual({ x: 0, y: 0, width: 1280, height: 800 })
+    expect(maximizedRect({ width: 900, height: 900 }))
+      .toEqual({ x: 0, y: 0, width: 900, height: 900 })
+  })
+})
+
+describe('最大化记忆键与存储解析（#1313）', () => {
+  it('按 scope + 档位分键，且与位置 / 尺寸记忆键互不覆盖', () => {
+    expect(maximizedKeyFor('xl', 'dzstrategyfiles')).toBe('dzstrategyfiles:maximized:xl')
+    expect(maximizedKeyFor('lg', 'dzstrategyfiles:admin')).toBe('dzstrategyfiles:admin:maximized:lg')
+    const tiers = ['base', 'sm', 'md', 'lg', 'xl'] as const
+    const keys = new Set(tiers.map(t => maximizedKeyFor(t, 'dz')))
+    expect(keys.size).toBe(tiers.length)
+    for (const tier of tiers) {
+      expect(maximizedKeyFor(tier, 'dz')).not.toBe(positionKeyFor(tier, 'dz'))
+      expect(maximizedKeyFor(tier, 'dz')).not.toBe(sizeKeyFor(tier, 'dz'))
+    }
+    expect(maximizedKeyFor('xl', 'dzstrategyfiles')).not.toBe(maximizedKeyFor('xl', 'dzfloating'))
+  })
+
+  it('序列化 / 解析成对：只有 "1" 是 true', () => {
+    expect(serializeStoredMaximized(true)).toBe('1')
+    expect(serializeStoredMaximized(false)).toBe('0')
+    expect(parseStoredMaximized(serializeStoredMaximized(true))).toBe(true)
+    expect(parseStoredMaximized(serializeStoredMaximized(false))).toBe(false)
+    expect(parseStoredMaximized('1')).toBe(true)
+    expect(parseStoredMaximized('0')).toBe(false)
+  })
+
+  it('空值 / 脏值一律 false，不抛异常', () => {
+    expect(parseStoredMaximized(null)).toBe(false)
+    expect(parseStoredMaximized('')).toBe(false)
+    expect(parseStoredMaximized('true')).toBe(false)
+    expect(parseStoredMaximized('false')).toBe(false)
+    expect(parseStoredMaximized(' 1 ')).toBe(false)
+    expect(parseStoredMaximized('yes')).toBe(false)
+    expect(parseStoredMaximized('{"maximized":true}')).toBe(false)
+    expect(parseStoredMaximized('not json')).toBe(false)
   })
 })

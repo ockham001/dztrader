@@ -11,6 +11,7 @@ import { createMediaBlock, createStyleRuleBody } from '@/components/trading/__te
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import {
   defaultPosition,
+  maximizedKeyFor,
   parseStoredSize,
   positionKeyFor,
   sizeKeyFor,
@@ -1330,5 +1331,409 @@ describe('FloatingWindow 可调尺寸（#1174）', () => {
     expect(pane(wrapper).style.width).toBe('600px')
     expect(pane(wrapper).style.height).toBe('640px')
     vi.unstubAllGlobals()
+  })
+})
+
+// 最大化 / 还原与最小尺寸（#1313，契约 rest §4「策略文件工作区」/ DESIGN.md「Maximize / restore」）：
+// opt-in 的 maximizable 默认 false（策略控制台 / 下单板不渲染控件、行为不变）；桌面 / 平板
+// 标题栏出现最大化按钮，最大化铺满视口并禁用拖动 / 缩放 / 方向键，还原回到前置几何（或回落
+// 记忆 / 默认），重置同时退出最大化；最大化状态按 scope + 档位本机记忆；手机底部面板不启用。
+describe('FloatingWindow 最大化 / 还原与最小尺寸（#1313）', () => {
+  const FILES_SCOPE = 'dzstrategyfiles'
+  const FILE_SIZE = { width: 880, height: 640 }
+  const FILE_MIN = { width: 480, height: 360 }
+
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  afterEach(() => {
+    try {
+      localStorage.clear()
+    } catch {
+      /* 被 stub 屏蔽的用例自行还原 localStorage */
+    }
+  })
+
+  function mountWorkspace(extra: Record<string, unknown> = {}): VueWrapper {
+    return mount(FloatingWindow, {
+      props: {
+        open: true,
+        title: '策略文件工作区',
+        resizable: true,
+        maximizable: true,
+        minSize: FILE_MIN,
+        size: FILE_SIZE,
+        storageScope: FILES_SCOPE,
+        ...extra,
+      },
+      slots: { default: '<div class="slot-content">内容</div>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+  }
+
+  function maximizeButton(): HTMLElement | null {
+    return document.querySelector<HTMLElement>('[data-test="floating-window-maximize"]')
+  }
+
+  function dragTitle(dx: number, dy: number, pointerId = 301): void {
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(handle, 'pointerdown', { pointerId, clientX: 400, clientY: 100 })
+    pointer(window, 'pointermove', { pointerId, clientX: 400 + dx, clientY: 100 + dy })
+    pointer(window, 'pointerup', { pointerId })
+  }
+
+  function dragResize(dx: number, dy: number, pointerId = 302): void {
+    const corner = document.querySelector<HTMLElement>('[data-test="floating-window-resize-corner"]')!
+    pointer(corner, 'pointerdown', { pointerId, clientX: 500, clientY: 500 })
+    pointer(window, 'pointermove', { pointerId, clientX: 500 + dx, clientY: 500 + dy })
+    pointer(window, 'pointerup', { pointerId })
+  }
+
+  it('默认不开启最大化：不渲染最大化按钮、无 is-maximized / data-maximized', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWindow()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(maximizeButton()).toBeNull()
+    expect(el.classList.contains('is-maximized')).toBe(false)
+    expect(el.hasAttribute('data-maximized')).toBe(false)
+  })
+
+  it('策略控制台场景（resizable=true、maximizable 未传）：无最大化按钮，既有尺寸行为不变', async () => {
+    setViewport(1280, 800)
+    wrapper = mount(FloatingWindow, {
+      props: {
+        open: true,
+        title: '策略控制台',
+        resizable: true,
+        size: { width: 560, height: 600 },
+        storageScope: 'dzstrategyconsole',
+      },
+      slots: { default: '<div class="slot-content">内容</div>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+    await nextTick()
+    const el = pane(wrapper)
+    expect(maximizeButton()).toBeNull()
+    expect(el.classList.contains('is-maximized')).toBe(false)
+    expect(el.hasAttribute('data-maximized')).toBe(false)
+    expect(el.style.width).toBe('560px')
+    expect(el.style.height).toBe('600px')
+    expect(document.querySelector('[data-test="floating-window-reset"]')!.getAttribute('aria-label'))
+      .toBe('重置浮窗位置与尺寸')
+  })
+
+  it('开启 maximizable 后桌面渲染最大化按钮：稳定属性、可访问名与图标', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    const btn = maximizeButton()
+    expect(btn).not.toBeNull()
+    expect(btn!.tagName).toBe('BUTTON')
+    expect(btn!.getAttribute('type')).toBe('button')
+    expect(btn!.classList.contains('ds-floating-window__btn')).toBe(true)
+    expect(btn!.hasAttribute('data-no-drag')).toBe(true)
+    expect(btn!.getAttribute('aria-label')).toBe('最大化浮窗')
+    expect(btn!.getAttribute('title')).toBe('最大化')
+    expect(btn!.getAttribute('aria-pressed')).toBe('false')
+    expect(btn!.querySelector('[data-icon="Expand"]')).not.toBeNull()
+    expect(btn!.tabIndex).toBe(0)
+    // 按钮位于标题栏重置与关闭之间
+    const reset = document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!
+    const close = document.querySelector<HTMLElement>('[data-test="floating-window-close"]')!
+    expect(reset.nextElementSibling).toBe(btn)
+    expect(btn!.nextElementSibling).toBe(close)
+  })
+
+  it('平板档（md）同样启用最大化按钮', async () => {
+    setViewport(900, 900)
+    wrapper = mountWorkspace()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('ds-floating-window--edge-snapped')).toBe(true)
+    expect(maximizeButton()).not.toBeNull()
+  })
+
+  it('点击最大化：根 is-maximized + data-maximized="true" + 行内样式铺满视口，按钮变为还原', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    maximizeButton()!.click()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.classList.contains('is-maximized')).toBe(true)
+    expect(el.getAttribute('data-maximized')).toBe('true')
+    expect(el.style.left).toBe('0px')
+    expect(el.style.top).toBe('0px')
+    expect(el.style.width).toBe('1280px')
+    expect(el.style.height).toBe('800px')
+    const btn = maximizeButton()!
+    expect(btn.getAttribute('aria-label')).toBe('还原浮窗')
+    expect(btn.getAttribute('title')).toBe('还原')
+    expect(btn.getAttribute('aria-pressed')).toBe('true')
+    expect(btn.querySelector('[data-icon="arrow-minimize"]')).not.toBeNull()
+    // 最大化期间：缩放手柄不渲染，拖动把柄不可聚焦 / 不可拖动
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    expect(handle.classList.contains('is-draggable')).toBe(false)
+    expect(handle.getAttribute('tabindex')).toBeNull()
+    // 标题栏仍固定可见（还原 / 重置 / 关闭）
+    expect(document.querySelector('[data-test="floating-window-reset"]')).not.toBeNull()
+    expect(document.querySelector('[data-test="floating-window-close"]')).not.toBeNull()
+  })
+
+  it('最大化状态随视口变化保持铺满视口', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    maximizeButton()!.click()
+    await nextTick()
+    setViewport(1440, 900)
+    await nextTick()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.classList.contains('is-maximized')).toBe(true)
+    expect(el.getAttribute('data-maximized')).toBe('true')
+    expect(el.style.left).toBe('0px')
+    expect(el.style.top).toBe('0px')
+    expect(el.style.width).toBe('1440px')
+    expect(el.style.height).toBe('900px')
+  })
+
+  it('还原回到最大化前几何；最大化 / 还原都不覆盖位置与尺寸记忆', async () => {
+    setViewport(1280, 900)
+    wrapper = mountWorkspace()
+    await nextTick()
+    dragTitle(100, 40, 311)
+    await nextTick()
+    dragResize(40, 20, 312)
+    await nextTick()
+    const before = {
+      left: pane(wrapper).style.left,
+      top: pane(wrapper).style.top,
+      width: pane(wrapper).style.width,
+      height: pane(wrapper).style.height,
+    }
+    expect(before.left).not.toBe('200px')
+    expect(before.width).toBe('920px')
+    expect(before.height).toBe('660px')
+    const posRaw = localStorage.getItem(positionKeyFor('xl', FILES_SCOPE))
+    const sizeRaw = localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE))
+    expect(posRaw).not.toBeNull()
+    expect(sizeRaw).not.toBeNull()
+
+    maximizeButton()!.click()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(true)
+    expect(localStorage.getItem(positionKeyFor('xl', FILES_SCOPE))).toBe(posRaw)
+    expect(localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE))).toBe(sizeRaw)
+
+    maximizeButton()!.click()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(false)
+    expect(pane(wrapper).hasAttribute('data-maximized')).toBe(false)
+    expect(pane(wrapper).style.left).toBe(before.left)
+    expect(pane(wrapper).style.top).toBe(before.top)
+    expect(pane(wrapper).style.width).toBe(before.width)
+    expect(pane(wrapper).style.height).toBe(before.height)
+    expect(localStorage.getItem(positionKeyFor('xl', FILES_SCOPE))).toBe(posRaw)
+    expect(localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE))).toBe(sizeRaw)
+    expect(localStorage.getItem(maximizedKeyFor('xl', FILES_SCOPE))).toBe('0')
+  })
+
+  it('最大化状态按 scope + 档位写入并在重新打开时恢复；还原回落记忆中的非最大化几何', async () => {
+    setViewport(1280, 900)
+    wrapper = mountWorkspace()
+    await nextTick()
+    dragTitle(80, 30, 321)
+    await nextTick()
+    dragResize(20, 10, 322)
+    await nextTick()
+    const saved = {
+      left: pane(wrapper).style.left,
+      top: pane(wrapper).style.top,
+      width: pane(wrapper).style.width,
+      height: pane(wrapper).style.height,
+    }
+    expect(saved.left).not.toBe('200px')
+
+    maximizeButton()!.click()
+    await nextTick()
+    expect(localStorage.getItem(maximizedKeyFor('xl', FILES_SCOPE))).toBe('1')
+    // 不写其它 scope 的最大化键
+    expect(localStorage.getItem(maximizedKeyFor('xl', 'dzfloating'))).toBeNull()
+    expect(localStorage.getItem(maximizedKeyFor('xl', 'dzstrategyconsole'))).toBeNull()
+
+    // 关闭再打开保持最大化记忆
+    await wrapper.setProps({ open: false })
+    await nextTick()
+    await wrapper.setProps({ open: true })
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(true)
+    expect(pane(wrapper).getAttribute('data-maximized')).toBe('true')
+    expect(pane(wrapper).style.width).toBe('1280px')
+    expect(pane(wrapper).style.height).toBe('900px')
+
+    // 重新打开后的最大化没有本轮快照：还原回落本档位记忆中的非最大化几何
+    maximizeButton()!.click()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(false)
+    expect(pane(wrapper).style.left).toBe(saved.left)
+    expect(pane(wrapper).style.top).toBe(saved.top)
+    expect(pane(wrapper).style.width).toBe(saved.width)
+    expect(pane(wrapper).style.height).toBe(saved.height)
+    expect(localStorage.getItem(maximizedKeyFor('xl', FILES_SCOPE))).toBe('0')
+  })
+
+  it('重新打开恢复最大化且无记忆 / 无快照时，还原回落默认位置与默认尺寸', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    maximizeButton()!.click()
+    await nextTick()
+    await wrapper.setProps({ open: false })
+    await nextTick()
+    await wrapper.setProps({ open: true })
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(true)
+
+    maximizeButton()!.click()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(false)
+    expect(pane(wrapper).style.left).toBe('200px')
+    expect(pane(wrapper).style.top).toBe('96px')
+    expect(pane(wrapper).style.width).toBe('880px')
+    expect(pane(wrapper).style.height).toBe('640px')
+  })
+
+  it('重置：恢复默认位置与尺寸 + 退出最大化并持久化非最大化', async () => {
+    setViewport(1280, 900)
+    wrapper = mountWorkspace()
+    await nextTick()
+    dragTitle(100, 40, 331)
+    await nextTick()
+    dragResize(40, 20, 332)
+    await nextTick()
+    maximizeButton()!.click()
+    await nextTick()
+    expect(pane(wrapper).classList.contains('is-maximized')).toBe(true)
+
+    document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!.click()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.classList.contains('is-maximized')).toBe(false)
+    expect(el.hasAttribute('data-maximized')).toBe(false)
+    expect(el.style.left).toBe('200px')
+    expect(el.style.top).toBe('108px')
+    expect(el.style.width).toBe('880px')
+    expect(el.style.height).toBe('640px')
+    expect(maximizeButton()!.getAttribute('aria-label')).toBe('最大化浮窗')
+    expect(localStorage.getItem(maximizedKeyFor('xl', FILES_SCOPE))).toBe('0')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE)))).toEqual(FILE_SIZE)
+    expect(JSON.parse(localStorage.getItem(positionKeyFor('xl', FILES_SCOPE))!)).toEqual({
+      x: 200,
+      y: 108,
+    })
+  })
+
+  it('最大化期间拖动 / 方向键 / 缩放都不改变几何、不写位置或尺寸记忆', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    maximizeButton()!.click()
+    await nextTick()
+
+    dragTitle(250, 120, 341)
+    await nextTick()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    await nextTick()
+    // 缩放手柄不渲染（无手柄可拖 / 无键盘微调入口）
+    expect(document.querySelector('[data-test="floating-window-resize-right"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-bottom"]')).toBeNull()
+    expect(document.querySelector('[data-test="floating-window-resize-corner"]')).toBeNull()
+
+    const el = pane(wrapper)
+    expect(el.classList.contains('is-maximized')).toBe(true)
+    expect(el.style.left).toBe('0px')
+    expect(el.style.top).toBe('0px')
+    expect(el.style.width).toBe('1280px')
+    expect(el.style.height).toBe('800px')
+    expect(localStorage.getItem(positionKeyFor('xl', FILES_SCOPE))).toBeNull()
+    expect(localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE))).toBeNull()
+    expect(localStorage.getItem(maximizedKeyFor('xl', FILES_SCOPE))).toBe('1')
+  })
+
+  it('手机档（sm）不渲染最大化，不读不写最大化记忆（保持底部面板）', async () => {
+    setViewport(600, 800)
+    localStorage.setItem(maximizedKeyFor('sm', FILES_SCOPE), '1')
+    wrapper = mountWorkspace()
+    await nextTick()
+    const el = pane(wrapper)
+    expect(el.classList.contains('ds-floating-window--bottom-sheet')).toBe(true)
+    expect(el.classList.contains('is-maximized')).toBe(false)
+    expect(el.hasAttribute('data-maximized')).toBe(false)
+    expect(maximizeButton()).toBeNull()
+    expect(el.style.width).toBe('')
+    expect(el.style.height).toBe('360px')
+    // 手机档不把已存值当作最大化态，也不改写它；重置按钮同样不写
+    expect(localStorage.getItem(maximizedKeyFor('sm', FILES_SCOPE))).toBe('1')
+    document.querySelector<HTMLElement>('[data-test="floating-window-reset"]')!.click()
+    await nextTick()
+    expect(localStorage.getItem(maximizedKeyFor('sm', FILES_SCOPE))).toBe('1')
+  })
+
+  it('minSize：文件工作区传 480×360，拖动与键盘微调都夹在该自定义下限', async () => {
+    setViewport(1280, 900)
+    wrapper = mountWorkspace()
+    await nextTick()
+    dragResize(-2000, -2000, 351)
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('480px')
+    expect(pane(wrapper).style.height).toBe('360px')
+
+    const corner = document.querySelector<HTMLElement>('[data-test="floating-window-resize-corner"]')!
+    for (let i = 0; i < 10; i += 1) {
+      corner.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'ArrowLeft', shiftKey: true, bubbles: true,
+      }))
+    }
+    await nextTick()
+    expect(pane(wrapper).style.width).toBe('480px')
+    expect(parseStoredSize(localStorage.getItem(sizeKeyFor('xl', FILES_SCOPE)))).toEqual({
+      width: 480,
+      height: 360,
+    })
+  })
+
+  it('最大化按钮键盘可达：原生 button 可聚焦（Tab 序列可达），Enter / Space 经原生 click 切换', async () => {
+    setViewport(1280, 800)
+    wrapper = mountWorkspace()
+    await nextTick()
+    const btn = maximizeButton()!
+    // 原生 <button type="button"> 天然 Tab 可达、Enter / Space 由浏览器转成 click；
+    // 不额外挂 keydown 处理器，避免真实浏览器里一次按键触发两次切换。
+    expect(btn.tagName).toBe('BUTTON')
+    expect(btn.getAttribute('type')).toBe('button')
+    expect(btn.hasAttribute('disabled')).toBe(false)
+    expect(btn.tabIndex).toBe(0)
+    btn.focus()
+    expect(document.activeElement).toBe(btn)
+
+    btn.click()
+    await nextTick()
+    expect(pane(wrapper).getAttribute('data-maximized')).toBe('true')
+    expect(btn.getAttribute('aria-label')).toBe('还原浮窗')
+    expect(btn.getAttribute('aria-pressed')).toBe('true')
+
+    btn.click()
+    await nextTick()
+    expect(pane(wrapper).hasAttribute('data-maximized')).toBe(false)
+    expect(btn.getAttribute('aria-label')).toBe('最大化浮窗')
+    expect(btn.getAttribute('aria-pressed')).toBe('false')
   })
 })
