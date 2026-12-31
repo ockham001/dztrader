@@ -325,6 +325,27 @@ class MsvcHazardR12Test(unittest.TestCase):
         self.assertIn("read_disk_bytes", result.stdout)
         self.assertIn(".string()", result.stdout)
 
+    def test_cross_file_declaration_index_is_resolved(self):
+        with tempfile.TemporaryDirectory(prefix="dz_r12_cross_") as tmp:
+            decl = Path(tmp) / "decl.h"
+            decl.write_text(
+                "#pragma once\n"
+                "#include <string>\n"
+                "std::string read_disk_bytes(const std::string& path);\n",
+                encoding="utf-8")
+            call = Path(tmp) / "call.cpp"
+            call.write_text(
+                "#include \"decl.h\"\n"
+                "#include <filesystem>\n"
+                "void t(const std::filesystem::path& work) {\n"
+                "    EXPECT_EQ(read_disk_bytes(work / \"note.txt.tmp\"), \"keep\");\n"
+                "}\n",
+                encoding="utf-8")
+            result = run_checker(str(decl), str(call))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("call.cpp:4: R12:", result.stdout)
+        self.assertIn("read_disk_bytes", result.stdout)
+
     def test_wrapped_dot_string_and_path_param_are_clean(self):
         result = self._run_cpp(
             "#include <filesystem>\n"
