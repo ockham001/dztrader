@@ -252,6 +252,7 @@ describe('strategyFileText · 操作记录 / 回收站展示与通用 500（#131
     expect(strategyFileAuditResultText('')).toBe('')
     expect(strategyFileAuditReasonText('file_exists')).toBe('目标已存在')
     expect(strategyFileAuditReasonText('strategy_read_only')).toBe('只读状态')
+    expect(strategyFileAuditReasonText('invalid_file_kind')).toBe('文件类型非法')
     expect(strategyFileAuditReasonText('unknown_reason')).toBe('unknown_reason')
     expect(strategyFileAuditReasonText('')).toBe('')
   })

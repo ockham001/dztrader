@@ -244,6 +244,7 @@ const AUDIT_REASON_TEXT: Record<string, string> = {
   file_write_failed: '写入失败',
   invalid_body: '请求参数非法',
   invalid_json: '请求数据非法',
+  invalid_file_kind: '文件类型非法',
   restart_pending: '等待重启，暂不可写',
   strategy_running: '策略运行中，暂不可写',
   not_text_file: '不是文本文件',
