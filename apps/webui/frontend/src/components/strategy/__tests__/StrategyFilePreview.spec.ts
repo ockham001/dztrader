@@ -1300,3 +1300,150 @@ describe('StrategyFilePreview · 保存失败错误映射与保留草稿（#1314
     },
   )
 })
+
+describe('StrategyFilePreview · 保存确认（#1315，409 confirmation_required）', () => {
+  it('保存受保护登记文件回 409 confirmation_required：弹确认对话框（role/aria/焦点）；取消保留草稿与 dirty；确认后带 confirm:true 重试并成功', async () => {
+    vi.mocked(strategiesApi.filesStat).mockResolvedValue(makeStat({
+      name: 'config.json', path: 'config.json', editable: true,
+    }))
+    vi.mocked(strategiesApi.filesContent).mockResolvedValue(makeContent({
+      content: '{"a":1}\n', etag: 'etag-1',
+    }))
+    const w = mountPreview(makeTab({ key: 'path:config.json', path: 'config.json', label: 'config.json' }))
+    await settle()
+    const editor = editorIn(w)
+    editor.vm.$emit('update:modelValue', '{"a":2}\n')
+    await settle()
+
+    const confirmError = new ApiError(409, {
+      error: 'confirmation required',
+      code: 'confirmation_required',
+    })
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(confirmError)
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    let dialog = w.find('[data-test="strategy-file-save-confirm-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('role')).toBe('dialog')
+    expect(dialog.attributes('aria-modal')).toBe('true')
+    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-save-confirm-title')
+    expect(w.find('#strategy-file-save-confirm-title').exists()).toBe(true)
+    const message = w.find('[data-test="strategy-file-save-confirm-message"]').text()
+    expect(message).toContain('config.json')
+    expect(message).toContain('受保护')
+    expect(message).not.toContain('confirmation_required')
+    // 不得把 409 confirmation_required 当普通保存错误展示
+    expect(w.find('[data-test="strategy-file-save-error"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-conflict"]').exists()).toBe(false)
+    const cancelBtn = dialog.find('[data-test="strategy-file-save-confirm-cancel"]')
+    const okBtn = dialog.find('[data-test="strategy-file-save-confirm-ok"]')
+    expect(cancelBtn.exists()).toBe(true)
+    expect(okBtn.exists()).toBe(true)
+    expect(document.activeElement).toBe(cancelBtn.element)
+    expect(editorIn(w).props('modelValue')).toBe('{"a":2}\n')
+    expect(lastDirty(w)).toBe(true)
+
+    // 取消：不重试、保留草稿与 dirty
+    await cancelBtn.trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.filesSaveContent).toHaveBeenCalledTimes(1)
+    expect(editorIn(w).props('modelValue')).toBe('{"a":2}\n')
+    expect(lastDirty(w)).toBe(true)
+
+    // 再次保存再触发确认；确认后带 confirm:true 重试
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(confirmError)
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-save-confirm-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    vi.mocked(strategiesApi.filesSaveContent).mockResolvedValueOnce({ ok: true, etag: 'etag-2' })
+    await dialog.find('[data-test="strategy-file-save-confirm-ok"]').trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.filesSaveContent).toHaveBeenNthCalledWith(1, 'stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-1',
+    })
+    expect(strategiesApi.filesSaveContent).toHaveBeenNthCalledWith(2, 'stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-1',
+    })
+    expect(strategiesApi.filesSaveContent).toHaveBeenNthCalledWith(3, 'stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-1', confirm: true,
+    })
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-save-success"]').exists()).toBe(true)
+    expect(lastDirty(w)).toBe(false)
+  })
+
+  it('保存确认对话框 Esc 取消：保留草稿与 dirty、不重试；之后 409 etag_mismatch 仍走既有冲突流程', async () => {
+    const w = mountEditablePath({}, { content: 'print(1)\n', etag: 'etag-1' })
+    await settle()
+    const editor = editorIn(w)
+    editor.vm.$emit('update:modelValue', 'print(2)\n')
+    await settle()
+
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(true)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.filesSaveContent).toHaveBeenCalledTimes(1)
+    expect(editorIn(w).props('modelValue')).toBe('print(2)\n')
+    expect(lastDirty(w)).toBe(true)
+    expect(w.find('[data-test="strategy-file-save-error"]').exists()).toBe(false)
+
+    // etag_mismatch 既有冲突流程不变（不弹确认对话框、不进普通错误）
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(
+      new ApiError(409, { error: 'etag mismatch', code: 'etag_mismatch' }),
+    )
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-conflict"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-save-error"]').exists()).toBe(false)
+  })
+
+  it('工作区 modal 打开时保存确认让位（只保留一个可见 aria-modal）；关闭后确认框重新出现且草稿保留', async () => {
+    vi.mocked(strategiesApi.filesStat).mockResolvedValue(makeStat({
+      name: 'config.json', path: 'config.json', editable: true,
+    }))
+    vi.mocked(strategiesApi.filesContent).mockResolvedValue(makeContent({
+      content: '{"a":1}\n', etag: 'etag-1',
+    }))
+    const w = mountPreview(makeTab({ key: 'path:config.json', path: 'config.json', label: 'config.json' }))
+    await settle()
+    const editor = editorIn(w)
+    editor.vm.$emit('update:modelValue', '{"a":2}\n')
+    await settle()
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(true)
+
+    await w.setProps({ workspaceModalOpen: true })
+    await settle()
+    expect(w.findAll('[role="dialog"][aria-modal="true"]')).toHaveLength(0)
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(editorIn(w).props('modelValue')).toBe('{"a":2}\n')
+    expect(lastDirty(w)).toBe(true)
+
+    await w.setProps({ workspaceModalOpen: false })
+    await settle()
+    expect(w.findAll('[role="dialog"][aria-modal="true"]')).toHaveLength(1)
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-save-confirm-message"]').text()).toContain('config.json')
+    vi.mocked(strategiesApi.filesSaveContent).mockResolvedValueOnce({ ok: true, etag: 'etag-2' })
+    await w.find('[data-test="strategy-file-save-confirm-ok"]').trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenLastCalledWith('stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-1', confirm: true,
+    })
+    expect(lastDirty(w)).toBe(false)
+  })
+})

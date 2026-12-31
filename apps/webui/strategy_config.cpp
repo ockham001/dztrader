@@ -347,6 +347,81 @@ StrategyConfigValidateResult validate_txt_content(std::string_view content) {
     return {};
 }
 
+/// 把新内容校验结果映射到配置保存结果（失败分支填充状态 / 行列 / error）；返回是否通过。
+bool apply_config_validation(StrategyConfigSaveResult& result,
+                             const StrategyConfigValidateResult& validation) {
+    switch (validation.status) {
+        case StrategyConfigValidateStatus::TooLarge:
+            result.status = StrategyConfigSaveStatus::TooLarge;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::UnsupportedFormat:
+            result.status = StrategyConfigSaveStatus::UnsupportedFormat;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::InvalidSyntax:
+            result.status = StrategyConfigSaveStatus::InvalidSyntax;
+            result.line = validation.line;
+            result.column = validation.column;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::Ok:
+            return true;
+    }
+    return false;
+}
+
+/// 配置保存共享核心（`save_registered_config_content` 与 `save_registered_config_bytes`
+/// 的唯一实现，issue #1315）：读既有 → 状态门禁 → 确认门禁 →（可选 etag）→ 内容校验 → 原子写。
+/// - `expected_etag == nullptr` 跳过乐观并发 etag 校验（上传配置字节保存）；
+/// - `require_existing == true` 时既有配置不存在 / 不可读 → `Missing`（`PUT .../config` 与
+///   工作区保存）；false 时 Ok / Missing 都继续（上传可新建配置目标）。
+StrategyConfigSaveResult save_registered_config_core(const std::filesystem::path& normalized_path,
+                                                     std::string_view content,
+                                                     const std::string* expected_etag,
+                                                     bool require_existing,
+                                                     bool enabled,
+                                                     const std::string& state,
+                                                     bool restart_pending,
+                                                     bool require_confirm,
+                                                     bool confirmed) {
+    StrategyConfigSaveResult result;
+    const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
+    if (existing.status == StrategyFileReadStatus::TooLarge) {
+        result.status = StrategyConfigSaveStatus::ExistingTooLarge;
+        return result;
+    }
+    if (require_existing && existing.status != StrategyFileReadStatus::Ok) {
+        result.status = StrategyConfigSaveStatus::Missing;
+        return result;
+    }
+    if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
+        result.status = StrategyConfigSaveStatus::Blocked;
+        result.block_code = *block;
+        return result;
+    }
+    if (require_confirm && !confirmed) {
+        result.status = StrategyConfigSaveStatus::ConfirmRequired;
+        return result;
+    }
+    if (expected_etag != nullptr && *expected_etag != existing.etag) {
+        result.status = StrategyConfigSaveStatus::EtagMismatch;
+        return result;
+    }
+    if (!apply_config_validation(result,
+                                 validate_strategy_config_content(normalized_path, content))) {
+        return result;
+    }
+    const auto written = write_strategy_text_atomic(normalized_path, content);
+    if (!written.ok) {
+        result.status = StrategyConfigSaveStatus::WriteFailed;
+        return result;
+    }
+    result.status = StrategyConfigSaveStatus::Ok;
+    result.etag = written.etag;
+    return result;
+}
+
 }  // namespace
 
 StrategyConfigValidateResult validate_strategy_config_content(
@@ -395,53 +470,24 @@ StrategyConfigSaveResult save_registered_config_content(
     const std::string& expected_etag,
     bool enabled,
     const std::string& state,
-    bool restart_pending) {
-    StrategyConfigSaveResult result;
-    const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
-    if (existing.status == StrategyFileReadStatus::TooLarge) {
-        result.status = StrategyConfigSaveStatus::ExistingTooLarge;
-        return result;
-    }
-    if (existing.status != StrategyFileReadStatus::Ok) {
-        result.status = StrategyConfigSaveStatus::Missing;
-        return result;
-    }
-    if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
-        result.status = StrategyConfigSaveStatus::Blocked;
-        result.block_code = *block;
-        return result;
-    }
-    if (expected_etag != existing.etag) {
-        result.status = StrategyConfigSaveStatus::EtagMismatch;
-        return result;
-    }
-    const auto validation = validate_strategy_config_content(normalized_path, content);
-    switch (validation.status) {
-        case StrategyConfigValidateStatus::TooLarge:
-            result.status = StrategyConfigSaveStatus::TooLarge;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::UnsupportedFormat:
-            result.status = StrategyConfigSaveStatus::UnsupportedFormat;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::InvalidSyntax:
-            result.status = StrategyConfigSaveStatus::InvalidSyntax;
-            result.line = validation.line;
-            result.column = validation.column;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::Ok:
-            break;
-    }
-    const auto written = write_strategy_text_atomic(normalized_path, content);
-    if (!written.ok) {
-        result.status = StrategyConfigSaveStatus::WriteFailed;
-        return result;
-    }
-    result.status = StrategyConfigSaveStatus::Ok;
-    result.etag = written.etag;
-    return result;
+    bool restart_pending,
+    bool require_confirm,
+    bool confirmed) {
+    return save_registered_config_core(normalized_path, content, &expected_etag,
+                                       /*require_existing=*/true, enabled, state, restart_pending,
+                                       require_confirm, confirmed);
+}
+
+StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::path& normalized_path,
+                                                      std::string_view content,
+                                                      bool enabled,
+                                                      const std::string& state,
+                                                      bool restart_pending,
+                                                      bool require_confirm,
+                                                      bool confirmed) {
+    return save_registered_config_core(normalized_path, content, /*expected_etag=*/nullptr,
+                                       /*require_existing=*/false, enabled, state, restart_pending,
+                                       require_confirm, confirmed);
 }
 
 StrategyAtomicWriteResult write_strategy_text_atomic(const std::filesystem::path& normalized_path,

@@ -2,10 +2,13 @@
 #include <dztrader/core/this_process.h>
 #include <nlohmann/json.hpp>
 #include <cctype>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include "config.h"
 
 namespace fs = std::filesystem;
@@ -207,4 +210,139 @@ TEST_F(WebuiConfigTest, NotifyDedupCooldownDefaultExceedsSustainedNotifyInterval
     // 不得再生成这个键——否则用户以为它有用、改它却毫无效果。
     EXPECT_FALSE(data["notify"].contains("dedup_window_sec"))
         << "dead config key must not be generated";
+}
+
+// ---- strategy_files 段（契约 rest §2.14 / ADR 0099，issue #1315）----
+// 本票只实现 2 个字段：max_concurrent_transfers（1..64，默认 2）与
+// transfer_timeout_sec（1..3600，默认 120）；非法值回退默认并打 ERROR 日志，不抛异常。
+
+TEST_F(WebuiConfigTest, StrategyFilesDefaultsAndSectionAbsent) {
+    const dztrader::webui::StrategyFilesConfig section_defaults{};
+    EXPECT_EQ(section_defaults.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(section_defaults.transfer_timeout_sec, 120);
+    const dztrader::webui::WebuiConfig defaults{};
+    EXPECT_EQ(defaults.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(defaults.strategy_files.transfer_timeout_sec, 120);
+
+    // 缺省段 → 默认值。
+    write(R"({
+"server": {"listen": "0.0.0.0", "port": 8080},
+"admin": {"username": "admin"}
+})");
+    const auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+}
+
+TEST_F(WebuiConfigTest, ParsesExplicitStrategyFilesSection) {
+    write(R"({
+"server": {"listen": "0.0.0.0", "port": 8080},
+"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300}
+})");
+    const auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{8});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 300);
+}
+
+TEST_F(WebuiConfigTest, AcceptsStrategyFilesBoundaryValues) {
+    struct Case {
+        int transfers;
+        int timeout;
+    };
+    for (const Case& c : {Case{1, 1}, Case{64, 3600}}) {
+        write(R"({"strategy_files": {"max_concurrent_transfers": )" + std::to_string(c.transfers) +
+              R"(, "transfer_timeout_sec": )" + std::to_string(c.timeout) + "}}");
+        SCOPED_TRACE(c.transfers);
+        const auto cfg = load_webui_config(tmp_);
+        EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers,
+                  static_cast<std::size_t>(c.transfers));
+        EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, c.timeout);
+    }
+}
+
+TEST_F(WebuiConfigTest, PartialStrategyFilesSectionKeepsDefaultsForMissingField) {
+    write(R"({"strategy_files": {"max_concurrent_transfers": 5}})");
+    auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{5});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+
+    write(R"({"strategy_files": {"transfer_timeout_sec": 60}})");
+    cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 60);
+}
+
+TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldsFallBackToDefaultsWithoutThrowing) {
+    // 越界 / 非整数 / bool / 浮点 / 字符串 / null：回退默认值且不抛异常（不拒绝启动）。
+    const std::vector<std::string> invalid_sections = {
+        R"({"max_concurrent_transfers": 0, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": 65, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": -1, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": true, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": 2.5, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": "2", "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": null, "transfer_timeout_sec": 120})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 0})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 3601})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": -5})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": true})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 1.5})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": "120"})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": null})",
+    };
+    for (const std::string& section : invalid_sections) {
+        write(R"({"strategy_files": )" + section + "}");
+        SCOPED_TRACE(section);
+        dztrader::webui::WebuiConfig cfg;
+        EXPECT_NO_THROW(cfg = load_webui_config(tmp_));
+        EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+        EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    }
+}
+
+TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldFallsBackIndependently) {
+    // 单字段非法只回退该字段，同段其它合法字段保留。
+    write(R"({"strategy_files": {"max_concurrent_transfers": 0, "transfer_timeout_sec": 300}})");
+    auto cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 300);
+
+    write(R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 0}})");
+    cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{8});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+
+    write(R"({"strategy_files": {"max_concurrent_transfers": 65, "transfer_timeout_sec": 3601}})");
+    cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+}
+
+TEST_F(WebuiConfigTest, NonObjectStrategyFilesSectionFallsBackToDefaults) {
+    for (const char* section : {"[1, 2, 3]", "\"oops\"", "123", "null"}) {
+        write(std::string(R"({"strategy_files": )") + section + "}");
+        SCOPED_TRACE(section);
+        dztrader::webui::WebuiConfig cfg;
+        EXPECT_NO_THROW(cfg = load_webui_config(tmp_));
+        EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
+        EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    }
+}
+
+TEST_F(WebuiConfigTest, GeneratedConfigIncludesStrategyFilesDefaults) {
+    fs::remove(tmp_);
+    generate_default_config(tmp_);
+    std::ifstream ifs(tmp_);
+    ASSERT_TRUE(static_cast<bool>(ifs));
+    nlohmann::json data;
+    ifs >> data;
+    ASSERT_TRUE(data.contains("strategy_files"));
+    ASSERT_TRUE(data["strategy_files"].is_object());
+    EXPECT_EQ(data["strategy_files"].size(), 2u);  // 本票只生成 2 字段
+    EXPECT_EQ(data["strategy_files"]["max_concurrent_transfers"].get<int>(), 2);
+    EXPECT_EQ(data["strategy_files"]["transfer_timeout_sec"].get<int>(), 120);
+
+    const auto loaded = load_webui_config(tmp_);
+    EXPECT_EQ(loaded.strategy_files.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(loaded.strategy_files.transfer_timeout_sec, 120);
 }

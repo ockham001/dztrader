@@ -1,11 +1,13 @@
 /**
  * @file strategy_files_test.cpp
- * @brief 策略文件工作区纯函数测试（契约 rest §2.14 / ADR 0099，issue #1313）。
+ * @brief 策略文件工作区纯函数测试（契约 rest §2.14 / ADR 0099，issue #1313 / #1315）。
  *
- * 覆盖：根相对路径校验、根解析（containment / symlink / 系统数据目录 / 存在性）、
- * 文本嗅探（扩展名 / shebang / NUL / 严格 UTF-8 / 截断尾字节）、行尾、UTF-8 边界对齐、
- * 日志尾部行对齐、Range 解析、filename percent-encode、etag 敏感性、共用打开 / 读取
- * 实现的前缀 / 分段 / 尾部读取。
+ * 覆盖：根相对路径校验（含保留设备名 / Windows 非法字符 / 尾随点空格，issue #1315）、
+ * 根解析（containment / symlink / 系统数据目录 / 存在性）、写目标解析、原始字节上传
+ * 原子写（唯一临时文件 / 权限位 / 冲突 / 失败清理 / etag）、传输线程池（并发槽 / 超时 /
+ * 回调恰一次 / 后台任务）、写路径占用表、sha256、文本嗅探（扩展名 / shebang / NUL /
+ * 严格 UTF-8 / 截断尾字节）、行尾、UTF-8 边界对齐、日志尾部行对齐、Range 解析、filename
+ * percent-encode、etag 敏感性、共用打开 / 读取实现的前缀 / 分段 / 尾部读取。
  */
 
 #include "strategy_files.h"
@@ -18,16 +20,80 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#endif
 
 namespace dztrader::webui {
 namespace {
+
+/// 读取文件全部字节（断言用）。
+std::string read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+/// 目录直接子项名称（升序），用于断言无临时文件残留。
+std::vector<std::string> directory_names(const std::filesystem::path& path) {
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/// 轮询等待条件成立（上限 timeout_ms 毫秒）；超时返回 false。
+bool wait_until(const std::function<bool()>& predicate, int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return predicate();
+}
+
+/// 可阻塞 work 的闸门：work 调用 wait() 等待 release()（验证并发槽与超时）。
+class Gate {
+public:
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return released_; });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool released_ = false;
+};
 
 class StrategyFilesTest : public ::testing::Test {
 protected:
@@ -64,7 +130,7 @@ TEST_F(StrategyFilesTest, ValidateRelativePathAcceptsRootAndNormalPaths) {
 
     for (const char* path :
          // NOLINT(non-ascii-path): pure path-validation case
-         {"a", "a/b.txt", "sub/dir/file.py", "foo:bar", "名字/文件.txt", "-dash", ".hidden"}) {
+         {"a", "a/b.txt", "sub/dir/file.py", "名字/文件.txt", "-dash", ".hidden"}) {
         SCOPED_TRACE(path);
         const auto result = validate_strategy_relative_path(path);
         ASSERT_TRUE(result.has_value());
@@ -107,6 +173,29 @@ TEST_F(StrategyFilesTest, ValidateRelativePathRejectsAllDisallowedForms) {
     for (const std::string& path : bad) {
         SCOPED_TRACE(path);
         EXPECT_FALSE(validate_strategy_relative_path(path).has_value());
+    }
+}
+
+// #1315：Windows 非法字符 / 尾随点空格 / 保留设备名（大小写不敏感、可带扩展名）一律拒绝。
+TEST_F(StrategyFilesTest, ValidateRelativePathRejectsReservedNamesAndWindowsInvalidChars) {
+    const std::vector<std::string> bad = {
+        "a:b",         "a|b",      "a?b",          "a*b",     "a<b",     "a>b",
+        "a\"b",        "dir/a:b",  "dir/a|b.txt",  "CON",     "con",     "COn",
+        "NUL.txt",     "nul.log",  "COM1",         "com1",    "COM9",    "LPT1",
+        "lpt9.txt",    "PRN",      "AUX",          "prn.txt", "dir/CON", "dir/nul.txt",
+        "CON.any.ext", "com3.log", "sub/lpt1.bin", "foo.",    "foo ",    "foo./bar",
+        "foo /bar",    "dir/foo.", "dir/foo ",     "a.b.",    "a.b ",
+    };
+    for (const std::string& path : bad) {
+        SCOPED_TRACE(path);
+        EXPECT_FALSE(validate_strategy_relative_path(path).has_value()) << path;
+    }
+    // 合法名不误伤：保留名只作子串 / 非设备名 / 非尾随点空格 / 含内部空格。
+    for (const char* path :
+         {"console", "conductor.py", "COM0", "COM10", "LPT0", "LPT10", "nul_ok.txt", "a.b",
+          ".hidden", "foo.bar", "name with space.txt", "sub/conductor/file.py"}) {
+        SCOPED_TRACE(path);
+        EXPECT_TRUE(validate_strategy_relative_path(path).has_value()) << path;
     }
 }
 
@@ -725,6 +814,532 @@ TEST_F(StrategyFilesTest, EtagFromProbeMatchesConfigReadAndTracksChanges) {
     const std::string failed_etag = strategy_file_etag_from_probe(failed_probe);
     EXPECT_EQ(failed_etag.size(), 16u);
     EXPECT_NE(failed_etag, binary_etag);
+}
+
+// ============================================================================
+// 原始字节上传 / sha256 / 写目标解析 / 写路径占用（issue #1315）
+// ============================================================================
+
+TEST_F(StrategyFilesTest, UploadLimitIsFourMebibytes) {
+    EXPECT_EQ(kStrategyUploadLimit, std::size_t{4 * 1024 * 1024});
+}
+
+TEST_F(StrategyFilesTest, Sha256HexMatchesKnownVectors) {
+    EXPECT_EQ(strategy_sha256_hex(""),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(strategy_sha256_hex("abc"),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // 含 NUL 的原始字节（非文本）按字节哈希。
+    EXPECT_EQ(strategy_sha256_hex(std::string("a\0b", 3)),
+              "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138");
+    EXPECT_EQ(strategy_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    const std::string digest = strategy_sha256_hex("abc");
+    ASSERT_EQ(digest.size(), 64u);
+    for (const char c : digest) {
+        EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) << digest;
+    }
+}
+
+TEST_F(StrategyFilesTest, ResolveWorkspaceWritePathTargets) {
+    const auto root = dir_ / "root";
+    std::filesystem::create_directories(root / "sub");
+    const auto existing = write_file("root/sub/a.txt", "hello\n");
+    const auto configs_dir = dir_ / "sys" / "configs";
+    const auto home_dir = dir_ / "home";
+    std::filesystem::create_directories(configs_dir);
+    std::filesystem::create_directories(home_dir / "db");
+    const nlohmann::json config = {{"work_dir", root.string()}, {"exe", (root / "stg").string()}};
+
+    // root 自身（raw_path 空）→ Ok + exists=true + is_directory=true + relative=""。
+    const auto root_result =
+        resolve_strategy_workspace_write_path(config, "", configs_dir, home_dir);
+    ASSERT_EQ(root_result.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(root_result.normalized, platform::normalize_strategy_path(root));
+    EXPECT_EQ(root_result.root_norm, platform::normalize_strategy_path(root));
+    EXPECT_EQ(root_result.relative, "");
+    EXPECT_TRUE(root_result.exists);
+    EXPECT_TRUE(root_result.is_directory);
+    EXPECT_FALSE(root_result.is_regular);
+
+    // 已存在普通文件 → Ok exists=true is_regular=true。
+    const auto file_result =
+        resolve_strategy_workspace_write_path(config, "sub/a.txt", configs_dir, home_dir);
+    ASSERT_EQ(file_result.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(file_result.normalized, platform::normalize_strategy_path(existing));
+    EXPECT_EQ(file_result.relative, "sub/a.txt");
+    EXPECT_TRUE(file_result.exists);
+    EXPECT_TRUE(file_result.is_regular);
+    EXPECT_FALSE(file_result.is_directory);
+
+    // 已存在目录 → Ok exists=true is_directory=true。
+    const auto dir_result =
+        resolve_strategy_workspace_write_path(config, "sub", configs_dir, home_dir);
+    ASSERT_EQ(dir_result.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(dir_result.relative, "sub");
+    EXPECT_TRUE(dir_result.exists);
+    EXPECT_TRUE(dir_result.is_directory);
+    EXPECT_FALSE(dir_result.is_regular);
+
+    // 父目录存在且为目录、目标不存在 → Ok exists=false（create / upload 新目标）。
+    const auto new_result =
+        resolve_strategy_workspace_write_path(config, "sub/new.txt", configs_dir, home_dir);
+    ASSERT_EQ(new_result.status, StrategyWorkspacePathStatus::Ok);
+    EXPECT_EQ(new_result.normalized, platform::normalize_strategy_path(root / "sub" / "new.txt"));
+    EXPECT_EQ(new_result.relative, "sub/new.txt");
+    EXPECT_FALSE(new_result.exists);
+    EXPECT_FALSE(new_result.is_directory);
+    EXPECT_FALSE(new_result.is_regular);
+
+    // 父目录不存在 → NotFound。
+    EXPECT_EQ(
+        resolve_strategy_workspace_write_path(config, "missing/new.txt", configs_dir, home_dir)
+            .status,
+        StrategyWorkspacePathStatus::NotFound);
+    // 父路径是普通文件（不是目录）→ NotFound。
+    EXPECT_EQ(
+        resolve_strategy_workspace_write_path(config, "sub/a.txt/child.txt", configs_dir, home_dir)
+            .status,
+        StrategyWorkspacePathStatus::NotFound);
+    // 非法路径（绝对 / ..）。
+    EXPECT_EQ(resolve_strategy_workspace_write_path(config, "../x", configs_dir, home_dir).status,
+              StrategyWorkspacePathStatus::InvalidPath);
+    EXPECT_EQ(resolve_strategy_workspace_write_path(config, "/abs", configs_dir, home_dir).status,
+              StrategyWorkspacePathStatus::InvalidPath);
+
+    // 系统数据目录 / 系统配置 → Forbidden（不依赖目标是否存在）。
+    const nlohmann::json wide = {{"work_dir", dir_.string()}, {"exe", (dir_ / "stg").string()}};
+    for (const char* path : {"home/db/new.db", "home/logs/new.log", "home/cache/x",
+                             "sys/configs/new.json", "sys/configs/webui.json"}) {
+        SCOPED_TRACE(path);
+        EXPECT_EQ(resolve_strategy_workspace_write_path(wide, path, configs_dir, home_dir).status,
+                  StrategyWorkspacePathStatus::Forbidden);
+    }
+}
+
+#if !defined(_WIN32)
+TEST_F(StrategyFilesTest, ResolveWorkspaceWritePathRejectsSymlinkTarget) {
+    const auto root = dir_ / "root";
+    std::filesystem::create_directories(root / "real");
+    const auto existing = write_file("root/real/file.txt", "hello\n");
+    const auto configs_dir = dir_ / "sys" / "configs";
+    const auto home_dir = dir_ / "home";
+    std::error_code ec;
+    std::filesystem::create_symlink(existing, root / "link.txt", ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_symlink(root / "real", root / "link_dir", ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_symlink(dir_ / "missing-target", root / "dangling", ec);
+    ASSERT_FALSE(ec);
+    const nlohmann::json config = {{"work_dir", root.string()}, {"exe", (root / "stg").string()}};
+
+    // 目标自身是符号链接（含悬空链接）→ Forbidden；父成分是符号链接同样 403。
+    for (const char* path : {"link.txt", "dangling", "link_dir/new.txt", "link_dir/file.txt"}) {
+        SCOPED_TRACE(path);
+        EXPECT_EQ(resolve_strategy_workspace_write_path(config, path, configs_dir, home_dir).status,
+                  StrategyWorkspacePathStatus::Forbidden);
+    }
+    // 正常路径仍 Ok。
+    EXPECT_EQ(
+        resolve_strategy_workspace_write_path(config, "real/new.txt", configs_dir, home_dir).status,
+        StrategyWorkspacePathStatus::Ok);
+}
+#endif
+
+TEST_F(StrategyFilesTest, UploadAtomicCreatesNewFileAndEtagMatchesGet) {
+    const auto target = dir_ / "new.txt";
+    const std::string bytes = "hello upload\n";
+    const auto result = write_strategy_upload_atomic(target, bytes, /*replace_existing=*/false);
+    ASSERT_TRUE(result.ok);
+    EXPECT_FALSE(result.exists_conflict);
+    ASSERT_FALSE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(target), bytes);
+    const auto read = read_strategy_file(target, StrategyFileKind::Config);
+    ASSERT_EQ(read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(read.etag, result.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"new.txt"});
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicAcceptsEmptyNewFileAndBinaryLeavesEtagEmpty) {
+    const auto empty = dir_ / "empty.txt";
+    const auto empty_result = write_strategy_upload_atomic(empty, "", false);
+    ASSERT_TRUE(empty_result.ok);
+    EXPECT_FALSE(empty_result.etag.empty());
+
+    const auto binary = dir_ / "data.bin";
+    const std::string bytes("a\0b", 3);
+    const auto binary_result = write_strategy_upload_atomic(binary, bytes, false);
+    ASSERT_TRUE(binary_result.ok);
+    EXPECT_FALSE(binary_result.exists_conflict);
+    EXPECT_TRUE(binary_result.etag.empty());
+    EXPECT_EQ(read_file_bytes(binary), bytes);
+    EXPECT_EQ(directory_names(dir_), (std::vector<std::string>{"data.bin", "empty.txt"}));
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicReplacesExistingAndEtagMatchesGet) {
+    const auto target = write_file("cfg.json", "{\"old\": true}\n");
+    const std::string bytes = "{\"new\": 1}\n";
+    const auto result = write_strategy_upload_atomic(target, bytes, /*replace_existing=*/true);
+    ASSERT_TRUE(result.ok);
+    EXPECT_FALSE(result.exists_conflict);
+    EXPECT_EQ(read_file_bytes(target), bytes);
+    ASSERT_FALSE(result.etag.empty());
+    const auto read = read_strategy_file(target, StrategyFileKind::Config);
+    ASSERT_EQ(read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(read.etag, result.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicConflictWhenTargetExistsWithoutReplace) {
+    const auto target = write_file("a.txt", "old");
+    const auto result = write_strategy_upload_atomic(target, "new", /*replace_existing=*/false);
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(result.exists_conflict);
+    EXPECT_TRUE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(target), "old");
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"a.txt"});
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicUsesUniqueTempFileNotFixedSuffix) {
+    const auto target = dir_ / "a.txt";
+    // 占住固定后缀名 `<target>.tmp`（非空目录）：唯一临时文件名不得撞上它（也不得删它）。
+    write_file("a.txt.tmp/keep.txt", "keep");
+    const auto result = write_strategy_upload_atomic(target, "new content", false);
+    ASSERT_TRUE(result.ok);
+    EXPECT_EQ(read_file_bytes(target), "new content");
+    EXPECT_TRUE(std::filesystem::is_directory(dir_ / "a.txt.tmp"));
+    EXPECT_EQ(read_file_bytes(dir_ / "a.txt.tmp" / "keep.txt"), "keep");
+    EXPECT_EQ(directory_names(dir_), (std::vector<std::string>{"a.txt", "a.txt.tmp"}));
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicFailureCleansTempAndKeepsOldTarget) {
+    // 目标是目录：替换 rename 失败 → 临时文件被清理、旧目录保持原样。
+    const auto target = dir_ / "target_dir";
+    std::filesystem::create_directories(target);
+    write_file("target_dir/inner.txt", "inner");
+    const auto result = write_strategy_upload_atomic(target, "content", /*replace_existing=*/true);
+    EXPECT_FALSE(result.ok);
+    EXPECT_FALSE(result.exists_conflict);
+    EXPECT_TRUE(result.etag.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(target));
+    EXPECT_EQ(read_file_bytes(target / "inner.txt"), "inner");
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"target_dir"});
+    EXPECT_EQ(directory_names(target), std::vector<std::string>{"inner.txt"});
+
+    // 父目录不存在：打开临时文件失败 → !ok，不创建目录，无目标 / 无临时残留。
+    const auto missing = dir_ / "missing" / "a.txt";
+    const auto missing_result = write_strategy_upload_atomic(missing, "x", false);
+    EXPECT_FALSE(missing_result.ok);
+    EXPECT_FALSE(missing_result.exists_conflict);
+    EXPECT_FALSE(std::filesystem::exists(dir_ / "missing"));
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"target_dir"});
+}
+
+#if !defined(_WIN32)
+// 写入阶段失败（RLIMIT_FSIZE 使 write 返回 EFBIG）：临时文件必须清理、旧目标保持原样。
+// 只读父目录 / 目标为目录只覆盖 open / rename 失败；fchmod 与 close 失败无法在不依赖 root
+// 或文件系统特殊状态的条件下确定性触发（残留风险由 review 报告登记）。
+TEST_F(StrategyFilesTest, UploadAtomicWriteFailureCleansTempAndKeepsOldTarget) {
+    const auto target = write_file("a.txt", "old");
+    ASSERT_EQ(directory_names(dir_), std::vector<std::string>{"a.txt"});
+
+    struct rlimit original_limit{};
+    ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &original_limit), 0);
+    if (original_limit.rlim_cur != RLIM_INFINITY &&
+        original_limit.rlim_cur <= static_cast<rlim_t>(4)) {
+        GTEST_SKIP() << "process file size limit too low to trigger write failure";
+    }
+    // 忽略 SIGXFSZ（默认动作是终止进程）；RAII 在断言提前返回时也恢复限制与信号处理。
+    struct sigaction ignore_action{};
+    ignore_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_action.sa_mask);
+    ignore_action.sa_flags = 0;
+    struct sigaction original_action{};
+    ASSERT_EQ(::sigaction(SIGXFSZ, &ignore_action, &original_action), 0);
+    struct RestoreRlimitAndSignal {
+        struct rlimit limit;
+        struct sigaction action;
+        ~RestoreRlimitAndSignal() {
+            ::setrlimit(RLIMIT_FSIZE, &limit);
+            ::sigaction(SIGXFSZ, &action, nullptr);
+        }
+    } restore{original_limit, original_action};
+    (void)restore;
+
+    struct rlimit limited = original_limit;
+    limited.rlim_cur = static_cast<rlim_t>(4);  // 首次 write 写 4 字节，下一次 write 返回 EFBIG
+    ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &limited), 0);
+
+    const std::string bytes(16, 'x');
+    const auto result = write_strategy_upload_atomic(target, bytes, /*replace_existing=*/true);
+    EXPECT_FALSE(result.ok);
+    EXPECT_FALSE(result.exists_conflict);
+    EXPECT_TRUE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(target), "old");
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"a.txt"});
+}
+
+TEST_F(StrategyFilesTest, UploadAtomicReplacePreservesPosixModeBits) {
+    // 入口 exe：替换为二进制字节并保留可执行位，且不返回 etag（二进制）。
+    const std::string old_binary("#!/bin/sh\0old", 13);
+    const auto exe = write_file("stg_demo", old_binary);
+    ASSERT_EQ(::chmod(exe.c_str(), 0755), 0);
+    const std::string new_binary(
+        "\x7f"
+        "ELF\0new",
+        8);
+    const auto replaced = write_strategy_upload_atomic(exe, new_binary, /*replace_existing=*/true);
+    ASSERT_TRUE(replaced.ok);
+    EXPECT_TRUE(replaced.etag.empty());
+    EXPECT_EQ(read_file_bytes(exe), new_binary);
+    struct stat st{};
+    ASSERT_EQ(::stat(exe.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 07777, 0755);
+    EXPECT_NE(st.st_mode & S_IXUSR, 0);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"stg_demo"});
+
+    // 普通文本文件权限位（0640）同样原样保留。
+    const auto cfg = write_file("a.conf", "old\n");
+    ASSERT_EQ(::chmod(cfg.c_str(), 0640), 0);
+    ASSERT_TRUE(write_strategy_upload_atomic(cfg, "new\n", true).ok);
+    ASSERT_EQ(::stat(cfg.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 07777, 0640);
+    EXPECT_EQ(read_file_bytes(cfg), "new\n");
+}
+#endif
+
+TEST_F(StrategyFilesTest, WritePathLocksAcquireReleaseAndAtomicGroup) {
+    StrategyWritePathLocks locks;
+    const auto p1 = dir_ / "a.txt";
+    const auto p2 = dir_ / "b.txt";
+    const auto p3 = dir_ / "c.txt";
+    ASSERT_TRUE(locks.try_acquire({p1, p2}));
+    // 任一已占用 → 整组不占：p3 未被占（单独拿 p3 成功），p2 仍被原持有者占着。
+    EXPECT_FALSE(locks.try_acquire({p2, p3}));
+    EXPECT_FALSE(locks.try_acquire({p2}));
+    EXPECT_TRUE(locks.try_acquire({p3}));
+    locks.release({p3});
+    locks.release({p1, p2});
+
+    // 释放后可重新占；同一批重复路径去重。
+    EXPECT_TRUE(locks.try_acquire({p1, p1, p2}));
+    EXPECT_FALSE(locks.try_acquire({p1}));
+    locks.release({p1, p2});
+    EXPECT_TRUE(locks.try_acquire({p2, p3}));
+    locks.release({p2, p3});
+    EXPECT_TRUE(locks.try_acquire({p1}));
+    locks.release({p1});
+}
+
+TEST_F(StrategyFilesTest, WritePathLocksNormalizesPathsAndDeduplicates) {
+    const auto root = dir_ / "root";
+    std::filesystem::create_directories(root / "sub");
+    const auto target = write_file("root/sub/file.txt", "x");
+    StrategyWritePathLocks locks;
+    ASSERT_TRUE(locks.try_acquire({target, target}));
+    // 未规范化写法（含 `.` / `..` 成分）必须命中同一占用。
+    EXPECT_FALSE(locks.try_acquire({root / "sub" / "." / "file.txt"}));
+    EXPECT_FALSE(locks.try_acquire({root / "sub" / ".." / "sub" / "file.txt"}));
+    locks.release({platform::normalize_strategy_path(target)});
+    EXPECT_TRUE(locks.try_acquire({root / "sub" / "file.txt"}));
+    locks.release({root / "sub" / "file.txt"});
+}
+
+TEST_F(StrategyFilesTest, WritePathLocksRejectFromOtherThread) {
+    StrategyWritePathLocks locks;
+    const auto p = dir_ / "a.txt";
+    ASSERT_TRUE(locks.try_acquire({p}));
+    std::atomic<bool> acquired{true};
+    std::thread worker([&locks, &p, &acquired] { acquired.store(locks.try_acquire({p})); });
+    worker.join();
+    EXPECT_FALSE(acquired.load());
+    locks.release({p});
+    EXPECT_TRUE(locks.try_acquire({p}));
+    locks.release({p});
+}
+
+// ============================================================================
+// 传输线程池（issue #1315）
+// ============================================================================
+
+TEST_F(StrategyFilesTest, TransferPoolDefaultsAndWorkerCount) {
+    StrategyTransferConfig defaults;
+    EXPECT_EQ(defaults.max_concurrent_transfers, std::size_t{2});
+    EXPECT_EQ(defaults.transfer_timeout.count(), 120000);
+
+    {
+        StrategyTransferPool pool(StrategyTransferConfig{});
+        EXPECT_EQ(pool.worker_count(), std::size_t{4});
+        EXPECT_EQ(pool.active_transfers(), std::size_t{0});
+    }
+    {
+        StrategyTransferConfig cfg;
+        cfg.max_concurrent_transfers = 8;
+        StrategyTransferPool pool(cfg);
+        EXPECT_EQ(pool.worker_count(), std::size_t{10});  // max(4, max+2)
+    }
+    {
+        StrategyTransferConfig cfg;
+        cfg.max_concurrent_transfers = 1;
+        StrategyTransferPool pool(cfg);
+        EXPECT_EQ(pool.worker_count(), std::size_t{4});
+    }
+}
+
+TEST_F(StrategyFilesTest, TransferPoolLimitsTransfersAndInvokesCallbacksOnce) {
+    StrategyTransferConfig cfg;
+    cfg.max_concurrent_transfers = 1;
+    cfg.transfer_timeout = std::chrono::milliseconds(5000);
+    StrategyTransferPool pool(cfg);
+    auto gate = std::make_shared<Gate>();
+    std::atomic<int> work_calls{0};
+    std::atomic<int> complete_calls{0};
+    std::atomic<int> timeout_calls{0};
+
+    ASSERT_EQ(pool.submit_transfer(
+                  [gate, &work_calls] {
+                      work_calls.fetch_add(1);
+                      gate->wait();
+                  },
+                  [&complete_calls] { complete_calls.fetch_add(1); },
+                  [&timeout_calls] { timeout_calls.fetch_add(1); }),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_EQ(pool.active_transfers(), std::size_t{1});
+
+    // 第二个 transfer 在入队时即占槽（排队中也算并发）：已满 → TooManyTransfers 且 work 不执行。
+    std::atomic<int> rejected_work{0};
+    ASSERT_EQ(pool.submit_transfer([&rejected_work] { rejected_work.fetch_add(1); }, [] {}, [] {}),
+              StrategyTransferSubmitStatus::TooManyTransfers);
+    EXPECT_EQ(pool.active_transfers(), std::size_t{1});
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(rejected_work.load(), 0);
+
+    // 后台任务不占传输槽：传输槽已满仍能提交并完成，传输槽计数不变。
+    std::atomic<bool> background_done{false};
+    ASSERT_EQ(
+        pool.submit_background([] {}, [&background_done] { background_done.store(true); }, [] {}),
+        StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&background_done] { return background_done.load(); }));
+    EXPECT_EQ(pool.active_transfers(), std::size_t{1});
+
+    // 传输 work 正常返回 → complete 恰一次，on_timeout 不触发，槽位释放。
+    gate->release();
+    EXPECT_TRUE(wait_until([&complete_calls] { return complete_calls.load() == 1; }));
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(work_calls.load(), 1);
+    EXPECT_EQ(complete_calls.load(), 1);
+    EXPECT_EQ(timeout_calls.load(), 0);
+
+    // 槽位释放后可再次提交。
+    std::atomic<bool> second_done{false};
+    ASSERT_EQ(pool.submit_transfer([] {}, [&second_done] { second_done.store(true); }, [] {}),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&second_done] { return second_done.load(); }));
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
+}
+
+TEST_F(StrategyFilesTest, TransferPoolTimeoutFiresOnceAndLateCompleteIsSuppressed) {
+    StrategyTransferConfig cfg;
+    cfg.max_concurrent_transfers = 1;
+    cfg.transfer_timeout = std::chrono::milliseconds(50);
+    StrategyTransferPool pool(cfg);
+    auto gate = std::make_shared<Gate>();
+    std::atomic<int> complete_calls{0};
+    std::atomic<int> timeout_calls{0};
+    std::atomic<int> work_done{0};
+
+    ASSERT_EQ(pool.submit_transfer(
+                  [gate, &work_done] {
+                      gate->wait();
+                      work_done.fetch_add(1);
+                  },
+                  [&complete_calls] { complete_calls.fetch_add(1); },
+                  [&timeout_calls] { timeout_calls.fetch_add(1); }),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&timeout_calls] { return timeout_calls.load() == 1; }));
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
+
+    // 超时后 work 才返回：不得再调用 complete（complete / on_timeout 恰一次），槽位只释放一次。
+    gate->release();
+    EXPECT_TRUE(wait_until([&work_done] { return work_done.load() == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(timeout_calls.load(), 1);
+    EXPECT_EQ(complete_calls.load(), 0);
+    EXPECT_EQ(pool.active_transfers(), std::size_t{0});
+
+    // 槽位仍可重新占用（不会因重复释放而错乱）。
+    std::atomic<bool> next_done{false};
+    ASSERT_EQ(pool.submit_transfer([] {}, [&next_done] { next_done.store(true); }, [] {}),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&next_done] { return next_done.load(); }));
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
+}
+
+TEST_F(StrategyFilesTest, TransferPoolBackgroundTimesOut) {
+    StrategyTransferConfig cfg;
+    cfg.transfer_timeout = std::chrono::milliseconds(50);
+    StrategyTransferPool pool(cfg);
+    auto gate = std::make_shared<Gate>();
+    std::atomic<int> complete_calls{0};
+    std::atomic<int> timeout_calls{0};
+    std::atomic<int> work_done{0};
+
+    ASSERT_EQ(pool.submit_background(
+                  [gate, &work_done] {
+                      gate->wait();
+                      work_done.fetch_add(1);
+                  },
+                  [&complete_calls] { complete_calls.fetch_add(1); },
+                  [&timeout_calls] { timeout_calls.fetch_add(1); }),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&timeout_calls] { return timeout_calls.load() == 1; }));
+    gate->release();
+    EXPECT_TRUE(wait_until([&work_done] { return work_done.load() == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(complete_calls.load(), 0);
+    EXPECT_EQ(timeout_calls.load(), 1);
+    // 后台任务不占传输槽。
+    EXPECT_EQ(pool.active_transfers(), std::size_t{0});
+}
+
+TEST_F(StrategyFilesTest, TransferPoolWorkExceptionStillCompletesOnce) {
+    StrategyTransferConfig cfg;
+    cfg.transfer_timeout = std::chrono::milliseconds(5000);
+    StrategyTransferPool pool(cfg);
+    std::atomic<int> complete_calls{0};
+    std::atomic<int> timeout_calls{0};
+
+    ASSERT_EQ(pool.submit_transfer([] { throw std::runtime_error("work failed"); },
+                                   [&complete_calls] { complete_calls.fetch_add(1); },
+                                   [&timeout_calls] { timeout_calls.fetch_add(1); }),
+              StrategyTransferSubmitStatus::Ok);
+    EXPECT_TRUE(wait_until([&complete_calls] { return complete_calls.load() == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(complete_calls.load(), 1);
+    EXPECT_EQ(timeout_calls.load(), 0);
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
+}
+
+TEST_F(StrategyFilesTest, TransferPoolZeroTimeoutDisablesTimeout) {
+    StrategyTransferConfig cfg;
+    cfg.transfer_timeout = std::chrono::milliseconds(0);
+    StrategyTransferPool pool(cfg);
+    auto gate = std::make_shared<Gate>();
+    std::atomic<int> complete_calls{0};
+    std::atomic<int> timeout_calls{0};
+
+    ASSERT_EQ(pool.submit_transfer([gate] { gate->wait(); },
+                                   [&complete_calls] { complete_calls.fetch_add(1); },
+                                   [&timeout_calls] { timeout_calls.fetch_add(1); }),
+              StrategyTransferSubmitStatus::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    EXPECT_EQ(timeout_calls.load(), 0);
+    EXPECT_EQ(pool.active_transfers(), std::size_t{1});
+    gate->release();
+    EXPECT_TRUE(wait_until([&complete_calls] { return complete_calls.load() == 1; }));
+    EXPECT_EQ(timeout_calls.load(), 0);
+    EXPECT_TRUE(wait_until([&pool] { return pool.active_transfers() == 0; }));
 }
 
 }  // namespace

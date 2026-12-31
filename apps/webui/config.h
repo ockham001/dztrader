@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <string>
+#include <cstddef>
 #include <cstdint>
 
 namespace dztrader::webui {
@@ -20,6 +21,14 @@ constexpr const char* kDefaultAdminPassword = "88888888";
 /// 文案只说「默认密码」这一事实，**不回显具体口令值**。
 constexpr const char* kDefaultPasswordWarningMessage =
     "系统正在使用默认管理员密码，存在安全风险，请尽快修改密码";
+
+/// 策略文件工作区 / 传输配置（契约 rest §2.14 / ADR 0099，issue #1315）。
+/// `max_concurrent_transfers`：1..64（默认 2）；`transfer_timeout_sec`：1..3600（默认 120）；
+/// 仅配置文件可改，不暴露到 `/api/settings/webui` 写入面（进程启动读取）。
+struct StrategyFilesConfig {
+    std::size_t max_concurrent_transfers = 2;
+    int transfer_timeout_sec = 120;
+};
 
 struct WebuiConfig {
     /// 监听地址。默认 "0.0.0.0"（全部网卡，局域网使用），main.cpp 对非回环地址
@@ -44,6 +53,8 @@ struct WebuiConfig {
     /// **去重只有一个可配时间参数**：历史实现另有一个「窗口」参数，但它从未参与判定
     /// （#539 M1 / ADR 0064），已删除。
     int notify_dedup_cooldown_sec = 600;
+    /// 策略文件工作区 / 传输配置（#1315；仅配置文件可改，不经 `/api/settings/webui`）。
+    StrategyFilesConfig strategy_files;
 };
 
 /// 判断监听地址是否只对回环可达（#201：管理面无 TLS，非回环即在网络上明文可达）。

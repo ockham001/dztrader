@@ -3,10 +3,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +26,50 @@ inline constexpr std::size_t kStrategyLogTailLimit = 256 * 1024;
 
 /// 工作区单次分段 / 尾部读取上限（契约 rest §2.14：1..1048576）。
 inline constexpr std::size_t kStrategyFileSegmentLimit = 1024 * 1024;
+
+/// 策略单文件上传 v1 上限：4 MiB（契约 rest §2.14 / ADR 0099，issue #1315）。
+inline constexpr std::size_t kStrategyUploadLimit = 4 * 1024 * 1024;
+
+/// 策略文件传输线程池配置（issue #1315；main.cpp 由 `webui.json` 的 strategy_files 段构造）。
+struct StrategyTransferConfig {
+    std::size_t max_concurrent_transfers = 2;
+    std::chrono::milliseconds transfer_timeout{std::chrono::seconds(120)};
+};
+
+/// 传输任务提交结果（issue #1315）。
+enum class StrategyTransferSubmitStatus { Ok, TooManyTransfers };
+
+/// 策略文件传输线程池（issue #1315 / ADR 0099 决策 8）：独立计时线程 + worker 线程；
+/// - `submit_transfer` 受 `max_concurrent_transfers` 限制：入队即占槽（排队中也算并发），
+///   已满立刻返回 `TooManyTransfers` 且任务不执行；complete / on_timeout 时释放槽位；
+/// - `submit_background` 不受传输并发限制，同样受 `transfer_timeout` 约束；
+/// - work 在 worker 线程执行（异常吞掉，仍走 complete）；正常返回后调用 complete（worker
+///   线程），恰一次；超时由计时线程调用 on_timeout，之后 work 返回不再调用 complete；
+/// - `worker_count` 默认 `max(4, max_concurrent_transfers + 2)`；`transfer_timeout <= 0`
+///   视为不超时（测试用）。
+class StrategyTransferPool {
+public:
+    using WorkFn = std::function<void()>;
+    using CompleteFn = std::function<void()>;
+
+    explicit StrategyTransferPool(StrategyTransferConfig config);
+    ~StrategyTransferPool();
+    StrategyTransferPool(const StrategyTransferPool&) = delete;
+    StrategyTransferPool& operator=(const StrategyTransferPool&) = delete;
+
+    StrategyTransferSubmitStatus submit_transfer(WorkFn work,
+                                                 CompleteFn complete,
+                                                 CompleteFn on_timeout);
+    StrategyTransferSubmitStatus submit_background(WorkFn work,
+                                                   CompleteFn complete,
+                                                   CompleteFn on_timeout);
+    std::size_t active_transfers() const;
+    std::size_t worker_count() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 /// 读取 JSON 对象字符串字段；缺失 / null / 非字符串返回空串（文件读取与控制器共用单一实现）。
 std::string strategy_json_string(const nlohmann::json& obj, const char* key);
@@ -150,6 +199,9 @@ struct StrategyWorkspacePathResult {
     std::filesystem::path normalized;
     std::filesystem::path root_norm;
     std::string relative;
+    bool exists = false;
+    bool is_directory = false;
+    bool is_regular = false;
 };
 
 /// 解析工作区根相对路径：校验（400 invalid_path）→ 符号链接（403）→ containment（403）→
@@ -159,6 +211,51 @@ StrategyWorkspacePathResult resolve_strategy_workspace_path(
     const std::string& raw_path,
     const std::filesystem::path& configs_dir,
     const std::filesystem::path& home_dir);
+
+/// 解析工作区写目标（create / upload / move 的 to，issue #1315）：在校验链（400 invalid_path →
+/// 符号链接 / containment / 系统数据目录 / 系统配置 403）基础上允许目标不存在，但父目录必须
+/// 存在且为目录（否则 404）；目标已存在时填充 `exists` / `is_directory` / `is_regular`；
+/// 目标为符号链接（含父成分）→ Forbidden；root 自身（raw_path 空）→ Ok + exists=true +
+/// is_directory=true + relative=""。
+StrategyWorkspacePathResult resolve_strategy_workspace_write_path(
+    const nlohmann::json& config,
+    const std::string& raw_path,
+    const std::filesystem::path& configs_dir,
+    const std::filesystem::path& home_dir);
+
+/// 原始字节上传原子写结果（issue #1315）。
+struct StrategyFileUploadWriteResult {
+    bool ok = false;
+    bool exists_conflict = false;  ///< replace_existing=false 且目标已存在
+    std::string etag;              ///< 成功后文本文件的 etag（probe 同源）；二进制为空
+};
+
+/// 原始字节上传原子写（issue #1315）：
+/// - 同目录唯一临时文件（pid + 递增序号 + 随机，O_CREAT|O_EXCL 循环重试）+ 写满 + rename
+///   原子替换；失败清理临时文件、旧文件保持原样；
+/// - replace_existing=true：目标存在则保留既有 POSIX 权限位（含可执行位）；目标不存在则新建；
+/// - replace_existing=false：目标已存在 → exists_conflict=true（不改目标、清理临时文件）；
+/// - 成功后 probe 目标：文本文件返回与 GET 同源的 etag，二进制为空。
+/// 不修改 `dztrader::io::save_text_atomic`（文本保存继续走 write_strategy_text_atomic）。
+StrategyFileUploadWriteResult write_strategy_upload_atomic(const std::filesystem::path& target_path,
+                                                           std::string_view bytes,
+                                                           bool replace_existing);
+
+/// SHA-256 十六进制小写（issue #1315；worker 线程内上传日志 `sha256=...` 用）。
+std::string strategy_sha256_hex(std::string_view bytes);
+
+/// 应用层写目标占用表（issue #1315；不依赖 OS 锁）：`try_acquire` 对一组规范化路径
+/// （`platform::normalize_strategy_path(...).generic_string()`，忽略空路径、去重）原子占位，
+/// 任一已占用则全部不占并返回 false；`release` 释放同一组。
+class StrategyWritePathLocks {
+public:
+    bool try_acquire(const std::vector<std::filesystem::path>& paths);
+    void release(const std::vector<std::filesystem::path>& paths);
+
+private:
+    std::mutex mutex_;
+    std::set<std::string> held_;
+};
 
 /// 文件文本嗅探（纯函数）：已知二进制扩展 → binary；前 8KiB 含 NUL 或非法 UTF-8 → binary；
 /// 首行 shebang（`#!`）→ text；已知文本扩展 / 未知扩展名合法文本 → text；空文件（非已知
