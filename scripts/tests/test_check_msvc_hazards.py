@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）、R10（#1308）、
-R11（#1337）、R12（#1345）与 R6（#908）
+R11（#1337）、R12（#1345）、R13（#1356）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
@@ -10,7 +10,9 @@ R11（#1337）、R12（#1345）与 R6（#908）
 Windows SDK 宏标识符 `small`/`near`/`far`（`文件:行号: R11:`），`small_resp`、字符串
 字面量与限定名退出 0；R12 在 C++ 文件输入下报把 path 拼接实参传给 std::string 首参
 函数的调用（`文件:行号: R12:` + `.string()` 修法），`.string()` 包裹与 path 首参函数
-退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
+退出 0；R13 在 C++ 文件输入下报 `std::chrono::file_clock::to_sys` / `from_sys` 调用
+（`文件:行号: R13:` + `time_point_cast` 差值平移修法），仅注释提及与 `file_clock::now()` /
+`to_utc()` / `from_utc()` 退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
 这一层补的是参数接线、输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」
 这类真实故障）。
 
@@ -34,7 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 47
+EXPECTED_SELFTEST_CASES = 53
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -360,6 +362,55 @@ class MsvcHazardR12Test(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("R12:", result.stdout)
+
+
+class MsvcHazardR13Test(unittest.TestCase):
+    """R13 rejects file_clock::to_sys / from_sys (GNU extension, absent in MSVC STL) (#1356)."""
+
+    def _run_cpp(self, content: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r13_") as tmp:
+            path = Path(tmp) / "strategy_file_audit.cpp"
+            path.write_text(content, encoding="utf-8")
+            return run_checker(path.name, cwd=Path(tmp))
+
+    def test_to_sys_call_is_reported(self):
+        result = self._run_cpp(
+            "#include <chrono>\n"
+            "void convert(std::chrono::file_clock::time_point file_time) {\n"
+            "    const auto sys_time = std::chrono::file_clock::to_sys(file_time);\n"
+            "    (void)sys_time;\n"
+            "}\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("strategy_file_audit.cpp:3: R13:", result.stdout)
+        self.assertIn("file_clock::to_sys", result.stdout)
+        self.assertIn("MSVC", result.stdout)
+        self.assertIn("time_point_cast", result.stdout)
+
+    def test_from_sys_call_is_reported(self):
+        result = self._run_cpp(
+            "void convert(std::chrono::file_clock::time_point file_time) {\n"
+            "    const auto sys_time = file_clock::from_sys(file_time);\n"
+            "    (void)sys_time;\n"
+            "}\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("strategy_file_audit.cpp:2: R13:", result.stdout)
+        self.assertIn("file_clock::from_sys", result.stdout)
+
+    def test_comment_mention_and_portable_forms_are_clean(self):
+        result = self._run_cpp(
+            "#include <chrono>\n"
+            "// MSVC 的 file_clock 没有 to_sys：改用 time_point_cast 差值平移\n"
+            "const char* doc = \"std::chrono::file_clock::to_sys(file_time)\";\n"
+            "void convert(std::chrono::file_clock::time_point file_time) {\n"
+            "    const auto now = std::chrono::file_clock::now();\n"
+            "    const auto utc = std::chrono::file_clock::to_utc(file_time);\n"
+            "    const auto back = std::chrono::file_clock::from_utc(utc);\n"
+            "    (void)now;\n"
+            "    (void)back;\n"
+            "}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R13:", result.stdout)
 
 
 if __name__ == "__main__":
