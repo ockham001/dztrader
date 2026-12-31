@@ -145,8 +145,9 @@
 ## worktree 变体（本票所有写者都在 worktree 内）
 - 建：先 `git -C /data/projects/dztrader fetch origin main`，再
   `git -C /data/projects/dztrader worktree add /data/projects/dztrader/.agents/worktrees/<branch> -b <branch> origin/main`
-  ——**起点用 `origin/main`、不要用本地 `main`**：并行线占用主工作区期间本地 `main` 不会刷新、会落后 `origin/main` 多个 squash（#1334 取证界 `origin/main = daaa0f03`、本地 `main = cf75f102`）；也不要动主工作区（它的未跟踪文件 / WIP 不 stash、不 reset）。
+  ——**起点用 `origin/main`、不要用本地 `main`**：并行线占用主工作区期间本地 `main` 不会刷新、会落后 `origin/main` 多个 squash（retro4 取证界：`origin/main = daaa0f03`、本地 `main = cf75f102`；#1334 执行时两者尚相等）；也不要动主工作区（它的未跟踪文件 / WIP 不 stash、不 reset）。
 - setup（按门禁档分叉）：**代码票** `cd /data/projects/dztrader/.agents/worktrees/<branch> && ./scripts/setup.sh`（conan 缓存跨 worktree 共享），本票门禁含前端时再 `cd apps/webui/frontend && npm ci`（禁止 `ln -s` 指主仓 `node_modules`，AGENTS §五）；**纯文档 / 脚本票（门禁 `preflight --c-only`）不跑 `setup.sh`**——半构建树（只有 configure、没有全量构建）上 `[27] ci shards coverage` S8 会让分片目录全报 `ctest finds 0 tests`（`_tests.cmake` 是 POST_BUILD 产物），根 `compile_commands.json` 失配也会再假红（#1338 实测：只移走 `build/` 仍红、连根 `compile_commands.json` 一并移走才绿）；已跑过就先 `./scripts/clean.sh` 回到 configure 前状态（连带删 `build/`、`install/`、`compile_commands.json`），该状态下 `[24] include hygiene` / `[27] ci shards` 按 SKIP 口径（缺编译数据库 / 缺 `shards.json` 时显式 SKIP，不是静默通过），其余步骤全绿（#1338、#1337 实测）。
+- 口径覆盖：本变体覆盖 `AGENTS.md` §五「Worktree 与 Git 禁令」的两条通用口径——建树起点用 `origin/main`（不是本地 `main`）、纯文档 / 脚本票不跑 `setup.sh`（不是「worktree 内需重新跑 `setup`」）；本票不改 AGENTS。
 - 预算：worktree 是冷构建——#850 实测 `worktree add` 42s + `setup.sh` 8s + `npm ci` 19s、**冷构建 1685s ≈ 28 min**，
   该票 gate 墙钟 46.2 min（同类票在主工作区 11.6 / 13.6 min）。纯文档票不付这笔（`preflight --c-only` 无构建面）。
 - 路径：**所有 `write` / `edit` / `apply_patch` 用 worktree 绝对路径**
