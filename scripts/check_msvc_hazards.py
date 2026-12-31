@@ -110,11 +110,27 @@ R10 invalid MSVC warning-switch syntax in add_compile_options / target_compile_o
     tokens inside quoted arguments and generator expressions are checked, while
     variable expansion (${...}) is not modelled and comments are ignored.
 
+R11 Windows SDK header macros used as unqualified identifiers
+    rpcndr.h defines `small` (to char) and windef.h defines `near` / `far`; an identifier
+    with one of those names is macro-expanded, so
+    `const auto small = parse_body(small_resp);`
+    fails MSVC with error C3530 ('auto' cannot be combined with any other type-specifier)
+    / C2513 while the Linux gate stays green (#1313: Windows CI run 52891583027 attempt 1,
+    job `Windows (webui)` 163746246438, step Build (shard C++); fixed by renaming to
+    small_body in 55551c90, after paying a fix commit plus a full closing run of 546s).
+    R11 scans tracked .h/.cpp for these macro names used as unqualified identifiers and
+    names the rename fix. Comments, string/char literals and preprocessor lines are
+    blanked first; word forms such as `small_resp` are different tokens, and qualified
+    names (`std::near`, `obj.small`, `ptr->far`) are skipped on purpose. `interface`,
+    `FALSE`, `NULL`, `IN` and `OUT` were also checked as candidate SDK macros but occur in
+    the current tree (or as natural-language identifiers), so only the zero-false-positive
+    trio is enforced -- expand the list only after a clean run on the whole tree.
+
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
-   --selftest  run the in-memory R8/R9/R10 fixtures (no workspace writes, no git needed)
+   --selftest  run the in-memory R8/R9/R10/R11 fixtures (no workspace writes, no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
 and every tracked CMakeLists.txt / *.cmake (R7 needs the target graph, not single
-files; R10 scans every compile-option call).
+files; R10 scans every compile-option call; R11 scans the .h/.cpp part).
 Exit 1 on any violation, 0 when clean.
 """
 
@@ -567,6 +583,57 @@ def check_msvc_warning_switch_syntax(path, text):
                  "level switches are /w1<nnnn>../w4<nnnn> (e.g. /w44062 /w14062) -- "
                  "use /w4<nnnn> or /w1<nnnn> (not /w<nnnn>), or /wd<n> to disable"
                  % (token, call.group(1))))
+    return errors
+
+
+# R11: Windows SDK header macros that collide with ordinary identifiers. The current
+# tree has zero unqualified hits for this trio; candidates such as `interface`, `FALSE`,
+# `NULL`, `IN`, `OUT` do occur and stay out of scope until the tree is clean for them.
+R11_SDK_MACROS = ("far", "near", "small")
+R11_CPP_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx")
+
+
+def check_windows_sdk_macro_identifiers(path, text):
+    """R11: report Windows SDK header macros used as unqualified identifiers.
+
+    #1313 used `const auto small = parse_body(small_resp);`: `small` is a macro from
+    rpcndr.h (near / far come from windef.h), so MSVC expands it and reports C3530 /
+    C2513 while Linux GCC
+    compiles the same line happily (Windows CI run 52891583027 attempt 1, job
+    `Windows (webui)` 163746246438, step Build (shard C++)). Comments, string/char
+    literals and preprocessor lines are blanked before tokenizing, so only real code
+    identifiers are checked; `small_resp` is a different token and qualified names
+    (`std::near`, `obj.small`, `ptr->far`) are deliberately skipped.
+    """
+    if not path.endswith(R11_CPP_SUFFIXES):
+        return []
+    view = _r9_blank_preprocessor(_scan_view(text))
+    if not any(macro in view for macro in R11_SDK_MACROS):
+        return []
+    tokens = _r9_tokenize(view)
+    if not tokens:
+        return []
+    line_starts = [0]
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def line_of(offset):
+        return bisect.bisect_right(line_starts, offset)
+
+    errors = []
+    for idx, (value, offset) in enumerate(tokens):
+        if value not in R11_SDK_MACROS:
+            continue
+        previous = tokens[idx - 1][0] if idx > 0 else ""
+        if previous in ("::", ".", "->"):
+            continue
+        errors.append(
+            (line_of(offset),
+             "R11: Windows SDK header macro '%s' is used as an unqualified identifier -> "
+             "MSVC expands it (#1313: error C3530 / C2513) while the Linux gate stays "
+             "green; rename the identifier (e.g. '%s_body' or '%s_value')"
+             % (value, value, value)))
     return errors
 
 
@@ -1590,7 +1657,7 @@ public:
 
 
 def run_selftest():
-    """Verify R8, R9 and R10 against in-memory fixtures (no worktree writes, no git)."""
+    """Verify R8, R9, R10 and R11 against in-memory fixtures (no worktree writes, no git)."""
     failures = 0
     cases = 0
 
@@ -2035,6 +2102,92 @@ add_compile_options(/work /web)
 """
     run_r10_case("r10_path_like_tokens_negative", r10_path_like, [])
 
+    def run_r11_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        errors = check_windows_sdk_macro_identifiers("fixture.cpp", body)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R11:"):
+                problems.append("message is not an R11 finding: %r" % message)
+            if "macro" not in message or "rename" not in message:
+                problems.append("message lacks macro/rename hint: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    r11_small = """\
+#include "fixture.h"
+
+void parse() {
+    const auto small = parse_body(small_resp);
+}
+"""
+    run_r11_case(
+        "r11_small_identifier",
+        r11_small,
+        [line_of(r11_small, "const auto small = parse_body(small_resp);")],
+        expect_in_message=("R11:", "small", "C3530", "rename"))
+
+    r11_near_far = """\
+void near_use(int x) {
+    const int near = x + 1;
+    (void)near;
+}
+
+void far_use(int x) {
+    const int far = x + 2;
+    (void)far;
+}
+"""
+    run_r11_case(
+        "r11_near_and_far_identifiers",
+        r11_near_far,
+        [line_of(r11_near_far, "const int near = x + 1;"),
+         line_of(r11_near_far, "(void)near;"),
+         line_of(r11_near_far, "const int far = x + 2;"),
+         line_of(r11_near_far, "(void)far;")],
+        expect_in_message=("near", "far", "rename"))
+
+    r11_negative_forms = """\
+#include <string>
+
+// small near far in a comment
+const char* text = "small near far";
+const char small_char = 's';
+#define small char
+#ifdef near
+#endif
+
+void uses_word_forms() {
+    const std::string small_resp = "ok";
+    const auto small_body = small_resp.size();
+    (void)small_body;
+}
+"""
+    run_r11_case("r11_word_forms_literals_preprocessor_negative", r11_negative_forms, [])
+
+    r11_negative_qualified = """\
+namespace sample {
+struct Holder {
+    int value;
+};
+int qualify(Holder& h, Holder* p) {
+    return std::near + h.small + p->far + dztrader::small;
+}
+}  // namespace sample
+"""
+    run_r11_case("r11_qualified_names_negative", r11_negative_qualified, [])
+
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
         return 1
@@ -2058,14 +2211,16 @@ def check_file(path, nodiscard_index):
     errors += check_msvc_warning_switch_syntax(path, text)
     errors += check_discarded_nodiscard(text, nodiscard_index)
     errors += check_shadowed_local(path, text)
+    errors += check_windows_sdk_macro_identifiers(path, text)
     return sorted(set(errors))
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="check for Windows/MSVC-only build hazards (R1-R10)")
+        description="check for Windows/MSVC-only build hazards (R1-R11; R11 rejects "
+                    "unqualified Windows SDK macro identifiers small/near/far)")
     parser.add_argument("--selftest", action="store_true",
-                        help="run the in-memory R8/R9/R10 fixtures (worktree untouched)")
+                        help="run the in-memory R8/R9/R10/R11 fixtures (worktree untouched)")
     parser.add_argument("files", nargs="*",
                         help="files to scan (default: tracked sources)")
     args = parser.parse_args(argv)

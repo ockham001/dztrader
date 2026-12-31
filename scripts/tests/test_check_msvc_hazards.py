@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）、R10（#1308）与 R6（#908）
+"""tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）、R10（#1308）、
+R11（#1337）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
 显式丢弃则退出 0；R9 则在真实文件输入下报 `文件:行号: R9:`（同一函数内层块局部变量
 遮蔽外层局部），修复后形态退出 0；R10 在 CMake 文件输入下报非法 MSVC 告警开关
-`/w4062`（`文件:行号: R10:`），合法形态退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
+`/w4062`（`文件:行号: R10:`），合法形态退出 0；R11 在 C++ 文件输入下报未加限定的
+Windows SDK 宏标识符 `small`/`near`/`far`（`文件:行号: R11:`），`small_resp`、字符串
+字面量与限定名退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
 这一层补的是参数接线、输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」
 这类真实故障）。
 
@@ -29,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 33
+EXPECTED_SELFTEST_CASES = 37
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -265,6 +268,37 @@ class MsvcHazardR10Test(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("R10:", result.stdout)
+
+
+class MsvcHazardR11Test(unittest.TestCase):
+    """R11 rejects Windows SDK macro identifiers used unqualified (#1337)."""
+
+    def _run_cpp(self, content: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r11_") as tmp:
+            path = Path(tmp) / "strategy_controller_test.cpp"
+            path.write_text(content, encoding="utf-8")
+            return run_checker(path.name, cwd=Path(tmp))
+
+    def test_small_identifier_is_reported(self):
+        result = self._run_cpp(
+            "void parse() {\n"
+            "    const auto small = parse_body(small_resp);\n"
+            "}\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("strategy_controller_test.cpp:2: R11:", result.stdout)
+        self.assertIn("small", result.stdout)
+        self.assertIn("rename", result.stdout)
+
+    def test_qualified_names_and_word_forms_are_clean(self):
+        result = self._run_cpp(
+            "void f(int& out) {\n"
+            "    const auto small_resp = \"small near far\";\n"
+            "    out = std::near + obj.small + ptr->far;  // small near far\n"
+            "    const auto small_body = small_resp;\n"
+            "}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R11:", result.stdout)
 
 
 if __name__ == "__main__":

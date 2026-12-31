@@ -63,6 +63,7 @@ TEST_F(StrategyFilesTest, ValidateRelativePathAcceptsRootAndNormalPaths) {
     EXPECT_EQ(*root, "");
 
     for (const char* path :
+         // NOLINT(non-ascii-path): pure path-validation case
          {"a", "a/b.txt", "sub/dir/file.py", "foo:bar", "名字/文件.txt", "-dash", ".hidden"}) {
         SCOPED_TRACE(path);
         const auto result = validate_strategy_relative_path(path);
@@ -514,6 +515,7 @@ TEST_F(StrategyFilesTest, ParseRangeHeader) {
 TEST_F(StrategyFilesTest, PercentEncodeFilename) {
     EXPECT_EQ(percent_encode_strategy_filename("plain-_.~AZaz09.txt"), "plain-_.~AZaz09.txt");
     EXPECT_EQ(percent_encode_strategy_filename("a b.txt"), "a%20b.txt");
+    // NOLINT(non-ascii-path): pure percent-encode case
     EXPECT_EQ(percent_encode_strategy_filename("中文 名.txt"),
               "%E4%B8%AD%E6%96%87%20%E5%90%8D.txt");
     EXPECT_EQ(percent_encode_strategy_filename("a%?&=#[]"), "a%25%3F%26%3D%23%5B%5D");
