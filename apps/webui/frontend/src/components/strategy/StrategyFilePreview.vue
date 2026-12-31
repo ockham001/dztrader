@@ -22,6 +22,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch 
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
+import { useFocusTrap } from '@/composables/useFocusTrap'
 import SafeMarkdown from '@/components/strategy/SafeMarkdown.vue'
 import {
   CodeViewerError,
@@ -138,6 +139,19 @@ const conflictLastAction = ref<'compare' | 'reload' | ''>('')
 const conflictReloading = ref(false)
 const markdownPreviewMode = ref(false)
 const CONFLICT_MESSAGE = '文件已被其他会话修改，请选择比较、重新加载或放弃本地修改'
+
+// #1315 保存确认：409 confirmation_required（受保护登记 / 日志文件）先强确认再带 confirm:true 重试
+const pendingSaveConfirm = ref(false)
+const saveConfirmEl = ref<HTMLElement | null>(null)
+const saveConfirmCancelEl = ref<HTMLButtonElement | null>(null)
+const saveConfirmTrap = useFocusTrap({
+  active: computed(() => pendingSaveConfirm.value),
+  container: saveConfirmEl,
+  initialFocus: saveConfirmCancelEl,
+})
+const saveConfirmMessage = computed<string>(() => (
+  `文件「${meta.value?.name ?? props.tab.label}」属于受保护的登记文件或日志文件，保存需要确认。`
+))
 
 // 日志快捷入口（根外 logs_dir）状态
 const logs = ref<StrategyLogItem[]>([])
@@ -262,6 +276,7 @@ function resetEditingState(): void {
   conflictLastAction.value = ''
   conflictReloading.value = false
   markdownPreviewMode.value = false
+  pendingSaveConfirm.value = false
   clearConflictCompare()
 }
 
@@ -288,9 +303,13 @@ function onDraftUpdate(value: string): void {
   saveError.value = ''
 }
 
-/** 显式保存（无自动保存）：路径走 filesSaveContent，根外 config 走 saveConfig */
-async function save(): Promise<void> {
-  if (!editableText.value || !dirty.value || saving.value) return
+/**
+ * 显式保存（无自动保存）：路径走 filesSaveContent，根外 config 走 saveConfig。
+ * 409 `confirmation_required`（受保护登记 / 日志文件）不展示为普通错误，改为确认对话框
+ * （取消保留草稿与 dirty）；确认后带 `confirm:true` 重试。`PUT /config` 无需 confirm。
+ */
+async function save(confirmed = false): Promise<void> {
+  if (!editableText.value || !dirty.value || saving.value || pendingSaveConfirm.value) return
   const token = ++saveToken
   const currentDraft = draft.value
   const currentEtag = etag.value
@@ -312,6 +331,7 @@ async function save(): Promise<void> {
         path: props.tab.path ?? '',
         content: currentDraft,
         etag: currentEtag,
+        ...(confirmed ? { confirm: true } : {}),
       })
       if (typeof resp?.etag === 'string' && resp.etag.length > 0) respEtag = resp.etag
     }
@@ -337,12 +357,35 @@ async function save(): Promise<void> {
       conflictError.value = ''
       conflictLastAction.value = ''
       clearConflictCompare()
+    } else if (code === 'confirmation_required') {
+      pendingSaveConfirm.value = true
+      saveError.value = ''
+      conflictError.value = ''
+      conflictLastAction.value = ''
     } else {
       saveError.value = strategyFileSaveErrorText(error)
     }
   } finally {
     if (alive && token === saveToken) saving.value = false
   }
+}
+
+function cancelSaveConfirm(): void {
+  if (!pendingSaveConfirm.value) return
+  pendingSaveConfirm.value = false
+}
+
+function confirmSaveConfirm(): void {
+  if (!pendingSaveConfirm.value || saving.value) return
+  pendingSaveConfirm.value = false
+  void save(true)
+}
+
+/** Esc 只由最上层浮层响应：取消保存确认（保留草稿与 dirty），不重试 */
+function onSaveConfirmKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || !pendingSaveConfirm.value) return
+  if (!saveConfirmTrap.isTopmost()) return
+  cancelSaveConfirm()
 }
 
 /** ETag 冲突：比较（只读拉取服务器当前内容，不改本地草稿 / etag） */
@@ -756,6 +799,7 @@ async function download(): Promise<void> {
 onMounted(() => {
   alive = true
   window.addEventListener('keydown', onWindowKeydown)
+  document.addEventListener('keydown', onSaveConfirmKeydown)
   void load()
 })
 
@@ -767,6 +811,7 @@ watch([() => props.strategyId, () => props.tab.key], () => {
 onBeforeUnmount(() => {
   alive = false
   window.removeEventListener('keydown', onWindowKeydown)
+  document.removeEventListener('keydown', onSaveConfirmKeydown)
   seq += 1
   saveToken += 1
   compareToken += 1
@@ -864,7 +909,7 @@ onBeforeUnmount(() => {
         data-test="strategy-file-save"
         :disabled="!canSave"
         :aria-disabled="canSave ? 'false' : 'true'"
-        @click="save"
+        @click="save()"
       >
         {{ saveButtonLabel }}
       </button>
@@ -921,6 +966,41 @@ onBeforeUnmount(() => {
       data-test="strategy-file-save-success"
     >
       {{ saveSuccess }}
+    </div>
+
+    <div
+      v-if="pendingSaveConfirm"
+      ref="saveConfirmEl"
+      class="ds-alert strategy-file-preview__confirm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="strategy-file-save-confirm-title"
+      tabindex="-1"
+      data-test="strategy-file-save-confirm-dialog"
+    >
+      <p id="strategy-file-save-confirm-title" class="strategy-file-preview__confirm-title">确认保存</p>
+      <p class="strategy-file-preview__confirm-message" data-test="strategy-file-save-confirm-message">
+        {{ saveConfirmMessage }}
+      </p>
+      <div class="strategy-file-preview__confirm-actions">
+        <button
+          type="button"
+          class="ds-btn ds-btn--primary ds-btn--sm"
+          data-test="strategy-file-save-confirm-ok"
+          @click="confirmSaveConfirm"
+        >
+          确认保存
+        </button>
+        <button
+          ref="saveConfirmCancelEl"
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--sm"
+          data-test="strategy-file-save-confirm-cancel"
+          @click="cancelSaveConfirm"
+        >
+          取消
+        </button>
+      </div>
     </div>
 
     <div
@@ -1463,5 +1543,32 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   overflow: auto;
   overflow-wrap: anywhere;
+}
+
+.strategy-file-preview__confirm {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--spacer-6);
+  margin-bottom: var(--spacer-8);
+}
+
+.strategy-file-preview__confirm-title {
+  margin: 0;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.strategy-file-preview__confirm-message {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-file-preview__confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacer-6);
 }
 </style>

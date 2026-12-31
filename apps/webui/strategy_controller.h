@@ -19,6 +19,7 @@
 #include "shm_writer.h"
 #include "strategy_config.h"
 #include "strategy_domain_service.h"
+#include "strategy_files.h"
 #include "strategy_io_query.h"
 
 namespace dztrader::webui {
@@ -83,7 +84,10 @@ public:
         std::shared_ptr<ProcessMirror> process_mirror,
         StrategyDomainService& strategy_domain,
         StrategyIoQueryService::DbPathProvider strategy_db_path = {},
-        std::function<void(const std::string&, const std::string&)> strategy_input_echo = {});
+        std::function<void(const std::string&, const std::string&)> strategy_input_echo = {},
+        StrategyTransferConfig transfer_config = {},
+        std::shared_ptr<StrategyTransferPool> transfer_pool = nullptr,
+        std::shared_ptr<StrategyWritePathLocks> write_locks = nullptr);
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(StrategyCtrl::list, "/api/strategies", drogon::Get);
@@ -112,6 +116,18 @@ public:
     ADD_METHOD_TO(StrategyCtrl::download_workspace_file,
                   "/api/strategies/{1}/files/download",
                   drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::upload_workspace_file,
+                  "/api/strategies/{1}/files/upload",
+                  drogon::Post);
+    ADD_METHOD_TO(StrategyCtrl::create_workspace_file,
+                  "/api/strategies/{1}/files/create",
+                  drogon::Post);
+    ADD_METHOD_TO(StrategyCtrl::move_workspace_file,
+                  "/api/strategies/{1}/files/move",
+                  drogon::Post);
+    ADD_METHOD_TO(StrategyCtrl::delete_workspace_file,
+                  "/api/strategies/{1}/files/delete",
+                  drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::console_io, "/api/strategies/{1}/console/io", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::console_input, "/api/strategies/{1}/console/input", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::get_console_config, "/api/strategy-console/config", drogon::Get);
@@ -170,6 +186,18 @@ public:
     void download_workspace_file(const drogon::HttpRequestPtr& req,
                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                  const std::string& id);
+    void upload_workspace_file(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                               const std::string& id);
+    void create_workspace_file(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                               const std::string& id);
+    void move_workspace_file(const drogon::HttpRequestPtr& req,
+                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                             const std::string& id);
+    void delete_workspace_file(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                               const std::string& id);
     void console_io(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                     const std::string& id);
@@ -212,6 +240,22 @@ private:
         const std::filesystem::path& normalized_path,
         std::size_t content_size);
 
+    /// 统一 pool 任务封装（契约 rest §2.14 / ADR 0099 传输隔离）：
+    /// `transfer=true` 走 `submit_transfer`（受 `max_concurrent_transfers` 限制），否则
+    /// `submit_background`；超并发 → 429 `too_many_transfers`；超时 → 504
+    /// `{"error":"transfer timeout"}`（无 code）+ WARN；成功 → callback(work())；
+    /// complete / on_timeout 恰好回调一次。
+    void run_pool_task(bool transfer,
+                       std::function<drogon::HttpResponsePtr()> work,
+                       std::function<void(const drogon::HttpResponsePtr&)> callback);
+
+    /// 带写占用清理的 pool 任务封装：cleanup（释放写占用）在成功 / 超时 / 失败回调里
+    /// 恰好执行一次，避免超时或并发路径泄漏写占用。
+    void run_pool_task_locked(bool transfer,
+                              std::function<void()> cleanup,
+                              std::function<drogon::HttpResponsePtr()> work,
+                              std::function<void(const drogon::HttpResponsePtr&)> callback);
+
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<ProcessMirror> process_mirror_;
     StrategyDomainService& strategy_domain_;
@@ -219,6 +263,10 @@ private:
     /// 控制台输入写帧成功后的回显回调（strategy_id, content）；生产装配为
     /// ws_ctrl->forward_strategy_input_echo，默认空（测试可不注入）。
     std::function<void(const std::string&, const std::string&)> strategy_input_echo_;
+    /// 策略文件读写 worker 线程池（默认按 transfer_config 自建）。
+    std::shared_ptr<StrategyTransferPool> transfer_pool_;
+    /// 应用层写目标占用表（默认自建；同一规范化路径并发写 → 409 file_busy）。
+    std::shared_ptr<StrategyWritePathLocks> write_locks_;
 };
 
 }  // namespace dztrader::webui

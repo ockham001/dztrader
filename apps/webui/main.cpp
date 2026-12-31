@@ -30,6 +30,7 @@
 #include "strategy_controller.h"
 #include "strategy_console_domain_service.h"
 #include "strategy_domain_service.h"
+#include "strategy_files.h"
 #include "logical_position_service.h"
 #include "system_alerts_service.h"
 #include "process_controller.h"
@@ -327,12 +328,18 @@ int main(int argc, char* argv[]) {
         });
     // 控制台输入回显（契约 rest §2.14「控制台输入」/ webui-ws §2.3）：写 UI_INPUT 帧成功后
     // 经 ws_ctrl 向订阅该策略的连接定向发送 strategy_output{direction:"in"}。
+    // 策略文件工作区 / 传输配置（#1315）：并发上限与超时由 webui.json 的 strategy_files 段构造，
+    // 作为第 7 个实参注入（其余保持现状）。
+    dztrader::webui::StrategyTransferConfig transfer_cfg;
+    transfer_cfg.max_concurrent_transfers = cfg.strategy_files.max_concurrent_transfers;
+    transfer_cfg.transfer_timeout = std::chrono::seconds(cfg.strategy_files.transfer_timeout_sec);
     drogon::app().registerController(std::make_shared<dztrader::webui::StrategyCtrl>(
         repo, shm_writer, process_mirror, *strategy_domain,
         dztrader::webui::StrategyIoQueryService::DbPathProvider{},
         [ws_ctrl](const std::string& strategy_id, const std::string& content) {
             ws_ctrl->forward_strategy_input_echo(strategy_id, content);
-        }));
+        },
+        transfer_cfg));
 
     // 注册 /api/login 控制器
     // 共享 WebuiConfig 持有者: SettingsCtrl 热生效 token_ttl_sec 时 LoginCtrl 同步可见

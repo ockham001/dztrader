@@ -5,17 +5,26 @@
 #include <dztrader/core/path.h>
 #include <dztrader/platform/strategy_register.h>
 
+#include <openssl/evp.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -371,6 +380,23 @@ bool is_valid_utf8_prefix(std::string_view bytes) {
 
 bool is_ascii_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
+/// Windows 保留设备名（大小写不敏感；取第一个 `.` 前的基本名，`NUL.txt` 等带扩展名同样命中）。
+bool is_windows_reserved_device_name(std::string_view segment) {
+    const std::size_t dot = segment.find('.');
+    const std::string_view base = dot == std::string_view::npos ? segment : segment.substr(0, dot);
+    const std::string lower = lowercase_ascii(base);
+    static constexpr std::string_view kDeviceNames[] = {
+        "con",  "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    };
+    for (const std::string_view device : kDeviceNames) {
+        if (lower == device) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// 解析十进制非负整数的内部实现（供 Range 与控制器查询参数共用）。
 bool parse_decimal_digits(std::string_view text, std::uint64_t& out) {
     if (text.empty()) {
@@ -552,6 +578,19 @@ std::optional<std::string> validate_strategy_relative_path(std::string_view raw_
         if (segment.size() >= 2 && is_ascii_alpha(segment[0]) && segment[1] == ':') {
             return std::nullopt;  // 盘符（X: 形）
         }
+        // #1315：Windows 文件名规则——非法字符、尾随 `.` / 空格、保留设备名一律拒绝。
+        for (const char ch : segment) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*') {
+                return std::nullopt;
+            }
+        }
+        if (segment.back() == '.' || segment.back() == ' ') {
+            return std::nullopt;
+        }
+        if (is_windows_reserved_device_name(segment)) {
+            return std::nullopt;
+        }
         if (slash == std::string_view::npos) {
             break;
         }
@@ -702,6 +741,73 @@ StrategyWorkspacePathResult resolve_strategy_workspace_path(
         return result;
     }
     result.status = StrategyWorkspacePathStatus::Ok;
+    return result;
+}
+
+StrategyWorkspacePathResult resolve_strategy_workspace_write_path(
+    const nlohmann::json& config,
+    const std::string& raw_path,
+    const std::filesystem::path& configs_dir,
+    const std::filesystem::path& home_dir) {
+    StrategyWorkspacePathResult result;
+    const auto validated = validate_strategy_relative_path(raw_path);
+    if (!validated.has_value()) {
+        result.status = StrategyWorkspacePathStatus::InvalidPath;
+        return result;
+    }
+    result.relative = *validated;
+    result.root_norm = strategy_workspace_root(config);
+    if (result.root_norm.empty()) {
+        result.status = StrategyWorkspacePathStatus::NotFound;
+        return result;
+    }
+    if (strategy_relative_path_has_symlink_component(result.root_norm, result.relative)) {
+        result.status = StrategyWorkspacePathStatus::Forbidden;
+        return result;
+    }
+    std::filesystem::path target = result.root_norm;
+    if (!result.relative.empty()) {
+        target /= std::filesystem::path(result.relative);
+    }
+    const auto normalized = platform::normalize_strategy_path(target);
+    if (normalized.empty() || !platform::path_within(normalized, result.root_norm) ||
+        is_strategy_system_data_path(normalized, configs_dir, home_dir) ||
+        platform::is_system_config_path(normalized, configs_dir)) {
+        result.status = StrategyWorkspacePathStatus::Forbidden;
+        return result;
+    }
+    result.normalized = normalized;
+    if (result.relative.empty()) {
+        // root 自身：恒为已存在目录（列目录 / stat 用）。
+        result.status = StrategyWorkspacePathStatus::Ok;
+        result.exists = true;
+        result.is_directory = true;
+        return result;
+    }
+    std::error_code status_ec;
+    const auto target_status = std::filesystem::symlink_status(normalized, status_ec);
+    if (status_ec || target_status.type() == std::filesystem::file_type::not_found) {
+        // 目标不存在：允许新建，但父目录必须存在且为目录（create / upload 新目标）。
+        const auto parent = normalized.parent_path();
+        std::error_code parent_ec;
+        const auto parent_status = std::filesystem::status(parent, parent_ec);
+        if (parent_ec || !std::filesystem::exists(parent_status) ||
+            !std::filesystem::is_directory(parent_status)) {
+            result.status = StrategyWorkspacePathStatus::NotFound;
+            return result;
+        }
+        result.status = StrategyWorkspacePathStatus::Ok;
+        result.exists = false;
+        return result;
+    }
+    if (target_status.type() == std::filesystem::file_type::symlink) {
+        result.status = StrategyWorkspacePathStatus::Forbidden;
+        return result;
+    }
+    result.status = StrategyWorkspacePathStatus::Ok;
+    result.exists = true;
+    result.is_directory = std::filesystem::is_directory(target_status);
+    result.is_regular = std::filesystem::is_regular_file(target_status);
     return result;
 }
 
@@ -1114,5 +1220,449 @@ std::vector<StrategyLogEntry> list_strategy_logs(const std::filesystem::path& no
               });
     return entries;
 }
+
+// ============================================================================
+// 原始字节上传原子写 / sha256 / 写路径占用 / 传输线程池（issue #1315）
+// ============================================================================
+
+namespace {
+
+/// 当前进程 ID（上传临时文件唯一命名用；Windows 走 GetCurrentProcessId，POSIX 走 getpid）。
+std::uint64_t current_process_id_for_upload() {
+#if defined(_WIN32)
+    return static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+/// 同目录唯一上传临时文件名：`.dzweb-upload-<pid>-<seq>-<random>.tmp`。
+std::string make_upload_temp_name() {
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto seq = sequence.fetch_add(1, std::memory_order_relaxed);
+    std::random_device rd;
+    const auto high = static_cast<std::uint64_t>(rd());
+    const auto low = static_cast<std::uint64_t>(rd());
+    const std::uint64_t random_bits = (high << 32U) ^ low;
+    return std::format(".dzweb-upload-{}-{}-{:016x}.tmp", current_process_id_for_upload(), seq,
+                       random_bits);
+}
+
+/// 独占创建同目录临时文件（O_CREAT|O_EXCL，已存在返回 -1 且 errno == EEXIST）。
+#if defined(_WIN32)
+int open_upload_temp_exclusive(const std::filesystem::path& temp_path) {
+    return ::_wopen(temp_path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                    _S_IREAD | _S_IWRITE);
+}
+#else
+int open_upload_temp_exclusive(const std::filesystem::path& temp_path) {
+    return ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+}
+#endif
+
+/// 写入全部字节到已打开的 fd（处理部分写与 EINTR）；失败返回 false。
+bool write_all_to_fd(int fd, std::string_view bytes) {
+    std::size_t written = 0;
+    while (written < bytes.size()) {
+        const std::size_t remaining = bytes.size() - written;
+        const std::size_t chunk = (std::min)(remaining, static_cast<std::size_t>(1024 * 1024));
+#if defined(_WIN32)
+        const int count = ::_write(fd, bytes.data() + written, static_cast<unsigned int>(chunk));
+#else
+        const ssize_t count = ::write(fd, bytes.data() + written, chunk);
+#endif
+        if (count < 0) {
+#if !defined(_WIN32)
+            if (errno == EINTR) {
+                continue;
+            }
+#endif
+            return false;
+        }
+        if (count == 0) {
+            return false;
+        }
+        written += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+/// 关闭 fd 并检查 close 错误（返回 true 表示成功）。
+bool close_fd_checked(int fd) {
+#if defined(_WIN32)
+    return ::_close(fd) == 0;
+#else
+    return ::close(fd) == 0;
+#endif
+}
+
+/// 失败清理自己创建的临时文件（尽力而为，不掩盖原始错误）。
+void remove_upload_temp_best_effort(const std::filesystem::path& temp_path) noexcept {
+    std::error_code ec;
+    std::filesystem::remove(temp_path, ec);
+}
+
+}  // namespace
+
+StrategyFileUploadWriteResult write_strategy_upload_atomic(const std::filesystem::path& target_path,
+                                                           std::string_view bytes,
+                                                           bool replace_existing) {
+    StrategyFileUploadWriteResult result;
+    if (target_path.empty()) {
+        return result;
+    }
+
+    std::error_code status_ec;
+    const auto target_status = std::filesystem::symlink_status(target_path, status_ec);
+    const bool target_exists =
+        !status_ec && target_status.type() != std::filesystem::file_type::not_found;
+    if (!replace_existing && target_exists) {
+        result.exists_conflict = true;
+        return result;
+    }
+
+#if !defined(_WIN32)
+    // 替换既有目标时保留 POSIX 权限位（含可执行位）；新建走 open 的 0666 受 umask。
+    bool preserve_mode = false;
+    mode_t preserved_mode = 0;
+    if (replace_existing && target_exists) {
+        struct stat old_stat{};
+        if (::stat(target_path.c_str(), &old_stat) == 0) {
+            preserve_mode = true;
+            preserved_mode = static_cast<mode_t>(old_stat.st_mode & 07777);
+        }
+    }
+#endif
+
+    std::filesystem::path temp_path;
+    int fd = -1;
+    constexpr int kMaxTempAttempts = 64;
+    for (int attempt = 0; attempt < kMaxTempAttempts; ++attempt) {
+        temp_path = target_path.parent_path() / make_upload_temp_name();
+        fd = open_upload_temp_exclusive(temp_path);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return result;
+        }
+    }
+    if (fd < 0) {
+        return result;
+    }
+
+#if !defined(_WIN32)
+    if (preserve_mode && ::fchmod(fd, preserved_mode) != 0) {
+        close_fd_checked(fd);
+        remove_upload_temp_best_effort(temp_path);
+        return result;
+    }
+#endif
+
+    const bool wrote = write_all_to_fd(fd, bytes);
+    const bool closed = close_fd_checked(fd);
+    if (!wrote || !closed) {
+        remove_upload_temp_best_effort(temp_path);
+        return result;
+    }
+
+    std::error_code rename_ec;
+    std::filesystem::rename(temp_path, target_path, rename_ec);
+    if (rename_ec) {
+        remove_upload_temp_best_effort(temp_path);
+        return result;
+    }
+
+    result.ok = true;
+    // 成功后探测目标：文本返回与 GET 同源 etag，二进制为空。
+    const auto probe = probe_strategy_regular_file(target_path, /*with_text_prefix=*/true);
+    if (probe.ok && probe.is_text) {
+        result.etag = strategy_file_etag_from_probe(probe);
+    }
+    return result;
+}
+
+std::string strategy_sha256_hex(std::string_view bytes) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_length = 0;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) {
+        return {};
+    }
+    const void* data =
+        bytes.empty() ? static_cast<const void*>("") : static_cast<const void*>(bytes.data());
+    const bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+                    EVP_DigestUpdate(ctx, data, bytes.size()) == 1 &&
+                    EVP_DigestFinal_ex(ctx, digest, &digest_length) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) {
+        return {};
+    }
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(static_cast<std::size_t>(digest_length) * 2U);
+    for (unsigned int i = 0; i < digest_length; ++i) {
+        hex.push_back(kHexDigits[digest[i] >> 4U]);
+        hex.push_back(kHexDigits[digest[i] & 0x0FU]);
+    }
+    return hex;
+}
+
+namespace {
+
+/// 写路径占用表的规范化键集合（空路径忽略；规范化后排序去重）。
+std::vector<std::string> normalized_write_lock_keys(
+    const std::vector<std::filesystem::path>& paths) {
+    std::vector<std::string> keys;
+    keys.reserve(paths.size());
+    for (const auto& path : paths) {
+        if (path.empty()) {
+            continue;  // 空路径不占位
+        }
+        keys.push_back(platform::normalize_strategy_path(path).generic_string());
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+}  // namespace
+
+bool StrategyWritePathLocks::try_acquire(const std::vector<std::filesystem::path>& paths) {
+    const auto keys = normalized_write_lock_keys(paths);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& key : keys) {
+        if (held_.contains(key)) {
+            return false;
+        }
+    }
+    for (const auto& key : keys) {
+        held_.insert(key);
+    }
+    return true;
+}
+
+void StrategyWritePathLocks::release(const std::vector<std::filesystem::path>& paths) {
+    const auto keys = normalized_write_lock_keys(paths);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& key : keys) {
+        held_.erase(key);
+    }
+}
+
+struct StrategyTransferPool::Impl {
+    struct Task {
+        StrategyTransferPool::WorkFn work;
+        StrategyTransferPool::CompleteFn complete;
+        StrategyTransferPool::CompleteFn on_timeout;
+        bool transfer = false;
+        bool has_timeout = false;
+        std::chrono::steady_clock::time_point deadline{};
+        std::atomic<bool> finished{false};
+    };
+
+    explicit Impl(StrategyTransferConfig config)
+        : max_concurrent_transfers(config.max_concurrent_transfers),
+          transfer_timeout(config.transfer_timeout),
+          worker_count_value(
+              (std::max)(std::size_t{4}, config.max_concurrent_transfers + std::size_t{2})) {}
+
+    StrategyTransferSubmitStatus submit(bool transfer,
+                                        StrategyTransferPool::WorkFn work,
+                                        StrategyTransferPool::CompleteFn complete,
+                                        StrategyTransferPool::CompleteFn on_timeout) {
+        auto task = std::make_shared<Task>();
+        task->work = std::move(work);
+        task->complete = std::move(complete);
+        task->on_timeout = std::move(on_timeout);
+        task->transfer = transfer;
+        task->has_timeout = transfer_timeout.count() > 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (transfer && active_transfers_count >= max_concurrent_transfers) {
+                return StrategyTransferSubmitStatus::TooManyTransfers;
+            }
+            if (transfer) {
+                ++active_transfers_count;
+            }
+            if (task->has_timeout) {
+                task->deadline = std::chrono::steady_clock::now() + transfer_timeout;
+            }
+            active_tasks.emplace(task.get(), task);
+            queue.push_back(task);
+            timer_wake = true;
+        }
+        cv.notify_all();
+        return StrategyTransferSubmitStatus::Ok;
+    }
+
+    void release_transfer_slot(const std::shared_ptr<Task>& task) {
+        if (!task->transfer) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active_transfers_count > 0) {
+            --active_transfers_count;
+        }
+    }
+
+    void remove_active(const std::shared_ptr<Task>& task) {
+        std::lock_guard<std::mutex> lock(mutex);
+        active_tasks.erase(task.get());
+    }
+
+    void worker_loop() {
+        while (true) {
+            std::shared_ptr<Task> task;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this] { return stopping || !queue.empty(); });
+                if (queue.empty()) {
+                    if (stopping) {
+                        return;
+                    }
+                    continue;
+                }
+                task = std::move(queue.front());
+                queue.pop_front();
+            }
+            if (!task->finished.load()) {
+                try {
+                    if (task->work) {
+                        task->work();
+                    }
+                } catch (...) {
+                    // 异常吞掉：仍走 complete，保证回调恰一次与槽位释放。
+                }
+            }
+            if (!task->finished.exchange(true)) {
+                release_transfer_slot(task);
+                if (task->complete) {
+                    try {
+                        task->complete();
+                    } catch (...) {
+                        // 回调异常不终止 worker 线程。
+                    }
+                }
+            }
+            remove_active(task);
+        }
+    }
+
+    void timer_loop() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stopping) {
+            const auto now = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<Task>> expired;
+            std::optional<std::chrono::steady_clock::time_point> next_deadline;
+            for (auto it = active_tasks.begin(); it != active_tasks.end();) {
+                const auto& task = it->second;
+                if (!task->has_timeout) {
+                    ++it;
+                    continue;
+                }
+                if (task->deadline <= now) {
+                    expired.push_back(task);
+                    it = active_tasks.erase(it);
+                } else {
+                    if (!next_deadline.has_value() || task->deadline < *next_deadline) {
+                        next_deadline = task->deadline;
+                    }
+                    ++it;
+                }
+            }
+            if (!expired.empty()) {
+                lock.unlock();
+                for (const auto& task : expired) {
+                    if (!task->finished.exchange(true)) {
+                        release_transfer_slot(task);
+                        if (task->on_timeout) {
+                            try {
+                                task->on_timeout();
+                            } catch (...) {
+                                // 回调异常不终止计时线程。
+                            }
+                        }
+                    }
+                }
+                lock.lock();
+                timer_wake = false;
+                continue;
+            }
+            if (next_deadline.has_value()) {
+                cv.wait_until(lock, *next_deadline, [this] { return stopping || timer_wake; });
+                timer_wake = false;
+                continue;
+            }
+            cv.wait(lock, [this] { return stopping || timer_wake; });
+            timer_wake = false;
+        }
+    }
+
+    void stop_and_join() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        cv.notify_all();
+        for (auto& worker : workers) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        if (timer.joinable()) {
+            timer.join();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<Task>> queue;
+    std::unordered_map<Task*, std::shared_ptr<Task>> active_tasks;
+    std::size_t active_transfers_count = 0;
+    std::size_t max_concurrent_transfers = 2;
+    std::chrono::milliseconds transfer_timeout{std::chrono::seconds(120)};
+    std::size_t worker_count_value = 4;
+    bool stopping = false;
+    bool timer_wake = false;
+    std::vector<std::thread> workers;
+    std::thread timer;
+};
+
+StrategyTransferPool::StrategyTransferPool(StrategyTransferConfig config)
+    : impl_(std::make_unique<Impl>(config)) {
+    impl_->workers.reserve(impl_->worker_count_value);
+    for (std::size_t i = 0; i < impl_->worker_count_value; ++i) {
+        impl_->workers.emplace_back([this] { impl_->worker_loop(); });
+    }
+    impl_->timer = std::thread([this] { impl_->timer_loop(); });
+}
+
+StrategyTransferPool::~StrategyTransferPool() {
+    if (impl_) {
+        impl_->stop_and_join();
+    }
+}
+
+StrategyTransferSubmitStatus StrategyTransferPool::submit_transfer(WorkFn work,
+                                                                   CompleteFn complete,
+                                                                   CompleteFn on_timeout) {
+    return impl_->submit(/*transfer=*/true, std::move(work), std::move(complete),
+                         std::move(on_timeout));
+}
+
+StrategyTransferSubmitStatus StrategyTransferPool::submit_background(WorkFn work,
+                                                                     CompleteFn complete,
+                                                                     CompleteFn on_timeout) {
+    return impl_->submit(/*transfer=*/false, std::move(work), std::move(complete),
+                         std::move(on_timeout));
+}
+
+std::size_t StrategyTransferPool::active_transfers() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->active_transfers_count;
+}
+
+std::size_t StrategyTransferPool::worker_count() const { return impl_->worker_count_value; }
 
 }  // namespace dztrader::webui

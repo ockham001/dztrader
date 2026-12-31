@@ -49,9 +49,10 @@ std::optional<std::string> strategy_config_edit_block_code(bool enabled,
 /// 共享配置保存核心结果状态（契约 rest §2.14「配置保存」；`PUT .../config` 与工作区
 /// 配置目标共用同一实现，issue #1314）。
 enum class StrategyConfigSaveStatus {
-    Ok,            ///< 已落盘且返回新 etag
-    Blocked,       ///< 可编辑条件不满足（`block_code` 为 `restart_pending` / `strategy_running`）
-    EtagMismatch,  ///< 乐观并发 etag 与当前配置不一致
+    Ok,       ///< 已落盘且返回新 etag
+    Blocked,  ///< 可编辑条件不满足（`block_code` 为 `restart_pending` / `strategy_running`）
+    ConfirmRequired,    ///< 需强确认但未确认（409 `confirmation_required`；issue #1315）
+    EtagMismatch,       ///< 乐观并发 etag 与当前配置不一致
     ExistingTooLarge,   ///< 既有配置超过 1 MiB（413 `config_too_large`）
     Missing,            ///< 既有配置不存在或不可读（404 `file_not_found`）
     TooLarge,           ///< 新内容超过 1 MiB（413 `config_too_large`）
@@ -80,10 +81,11 @@ struct StrategyConfigSaveResult {
 ///    → `Missing`；
 /// 2. `strategy_config_edit_block_code(enabled, state, restart_pending)`：有拒绝码 →
 ///    `Blocked`（`restart_pending` 优先于 `strategy_running`，先于 etag / 内容校验）；
-/// 3. `expected_etag != existing.etag` → `EtagMismatch`；
-/// 4. `validate_strategy_config_content(path, content)`：`TooLarge` / `UnsupportedFormat` /
+/// 3. `require_confirm && !confirmed` → `ConfirmRequired`（先于 etag / 内容校验；issue #1315）；
+/// 4. `expected_etag != existing.etag` → `EtagMismatch`；
+/// 5. `validate_strategy_config_content(path, content)`：`TooLarge` / `UnsupportedFormat` /
 ///    `InvalidSyntax`（带 1 起始 `line` / `column` 与 `error`）；
-/// 5. 原子写 `write_strategy_text_atomic`：失败 → `WriteFailed`；成功 → `Ok` + 新 `etag`。
+/// 6. 原子写 `write_strategy_text_atomic`：失败 → `WriteFailed`；成功 → `Ok` + 新 `etag`。
 /// 任何拒绝分支均不触碰磁盘。
 StrategyConfigSaveResult save_registered_config_content(
     const std::filesystem::path& normalized_path,
@@ -91,7 +93,26 @@ StrategyConfigSaveResult save_registered_config_content(
     const std::string& expected_etag,
     bool enabled,
     const std::string& state,
-    bool restart_pending);
+    bool restart_pending,
+    bool require_confirm = false,
+    bool confirmed = false);
+
+/// 上传配置目标专用保存（无 etag；目标可不存在；`PUT .../config` 不调用，issue #1315）：
+/// 1. `read_strategy_file(path, Config)`：既有配置 >1 MiB → `ExistingTooLarge`；
+///    Ok / Missing 都继续（上传可新建配置目标）；
+/// 2. `strategy_config_edit_block_code(enabled, state, restart_pending)`：有拒绝码 →
+///    `Blocked`（`restart_pending` 优先于 `strategy_running`）；
+/// 3. `require_confirm && !confirmed` → `ConfirmRequired`；
+/// 4. `validate_strategy_config_content(path, content)`：`TooLarge` / `UnsupportedFormat` /
+///    `InvalidSyntax`（带 1 起始 `line` / `column` 与 `error`）；
+/// 5. 原子写 `write_strategy_text_atomic`：失败 → `WriteFailed`；成功 → `Ok` + 新 `etag`。
+StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::path& normalized_path,
+                                                      std::string_view content,
+                                                      bool enabled,
+                                                      const std::string& state,
+                                                      bool restart_pending,
+                                                      bool require_confirm = false,
+                                                      bool confirmed = false);
 
 /// 原子写结果（契约 rest §2.14）。
 struct StrategyAtomicWriteResult {

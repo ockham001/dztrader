@@ -238,3 +238,202 @@ describe('strategiesApi · 工作区保存端点（#1314，契约 rest §2.14「
     expect((failed as ApiError).body?.code).toBe('file_write_failed')
   })
 })
+
+describe('strategiesApi · 工作区文件管理端点（#1315，契约 rest §2.14「策略文件工作区」）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('filesUpload：POST /files/upload?path=&confirm=0|1，原始字节 body + application/octet-stream，保留 Authorization 与 JSON 响应解析', async () => {
+    localStorage.setItem('jwt_token', 'token-upload')
+    const bytes = new Uint8Array([0, 255, 1, 2, 3])
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(201, {
+      ok: true, replaced: false, etag: 'etag-new',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const created = await strategiesApi.filesUpload('stg/a b', 'dir/子 文件.bin', bytes, false)
+    expect(created).toEqual({ ok: true, replaced: false, etag: 'etag-new' })
+    const url = fetchMock.mock.calls[0][0]
+    expect(url.startsWith('/api/strategies/stg%2Fa%20b/files/upload?')).toBe(true)
+    const query = parseQuery(url)
+    expect(query.get('path')).toBe('dir/子 文件.bin')
+    expect(query.getAll('path')).toHaveLength(1)
+    expect(query.get('confirm')).toBe('0')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(bytes)
+    expect(typeof init.body).not.toBe('string')
+    const headers = init.headers as Record<string, string>
+    expect(headers['Content-Type']).toBe('application/octet-stream')
+    expect(headers.Authorization).toBe('Bearer token-upload')
+
+    // 替换已有文件：Blob body 原样发送，confirm=1
+    const fileBlob = new Blob([new Uint8Array([1, 2, 3])])
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, {
+      ok: true, replaced: true, etag: 'etag-replaced',
+    }))
+    const replaced = await strategiesApi.filesUpload('stg_demo', 'native_exe', fileBlob, true)
+    expect(replaced).toEqual({ ok: true, replaced: true, etag: 'etag-replaced' })
+    const replaceUrl = fetchMock.mock.calls[1][0]
+    expect(parseQuery(replaceUrl).get('path')).toBe('native_exe')
+    expect(parseQuery(replaceUrl).get('confirm')).toBe('1')
+    const replaceInit = fetchMock.mock.calls[1][1] as RequestInit
+    expect(replaceInit.body).toBe(fileBlob)
+
+    // confirm 缺省按 0 发送；返回体可以是 201 无 etag（二进制）
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(201, { ok: true, replaced: false }))
+    const plain = await strategiesApi.filesUpload('stg_demo', 'new.txt', new Uint8Array([1]))
+    expect(plain).toEqual({ ok: true, replaced: false })
+    expect(parseQuery(fetchMock.mock.calls[2][0]).get('confirm')).toBe('0')
+  })
+
+  it('filesUpload：非 2xx 抛 ApiError 并保留 status / code / body（confirmation_required / too_many_transfers / file_too_large）', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(409, {
+      error: 'confirmation required',
+      code: 'confirmation_required',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const confirmErr = await strategiesApi.filesUpload('stg_demo', 'native_exe', new Uint8Array([1]), false)
+      .catch((e: unknown) => e)
+    expect(confirmErr).toBeInstanceOf(ApiError)
+    expect((confirmErr as ApiError).status).toBe(409)
+    expect((confirmErr as ApiError).body?.code).toBe('confirmation_required')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(429, {
+      error: 'too many transfers',
+      code: 'too_many_transfers',
+    }))
+    const busy = await strategiesApi.filesUpload('stg_demo', 'a.bin', new Uint8Array([1]), false)
+      .catch((e: unknown) => e)
+    expect(busy).toBeInstanceOf(ApiError)
+    expect((busy as ApiError).status).toBe(429)
+    expect((busy as ApiError).body?.code).toBe('too_many_transfers')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(413, {
+      error: 'file too large',
+      code: 'file_too_large',
+    }))
+    const large = await strategiesApi.filesUpload('stg_demo', 'a.bin', new Uint8Array([1]), false)
+      .catch((e: unknown) => e)
+    expect(large).toBeInstanceOf(ApiError)
+    expect((large as ApiError).status).toBe(413)
+    expect((large as ApiError).body?.code).toBe('file_too_large')
+  })
+
+  it('filesUpload 401：走共享单飞刷新，重试仍发送同一原始字节 body 与 octet-stream Content-Type、带新令牌', async () => {
+    localStorage.setItem('jwt_token', 'token-old')
+    localStorage.setItem('refresh_token', 'rt-old')
+    const raw = new Uint8Array([9, 8, 7])
+    let uploadCalls = 0
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === '/api/auth/refresh') {
+        return jsonResp(200, { token: 'token-new', expires_in: 3600, refresh_token: 'rt-new' })
+      }
+      if (url.startsWith('/api/strategies/stg_demo/files/upload')) {
+        uploadCalls += 1
+        if (uploadCalls === 1) return jsonResp(401, { error: 'invalid token' })
+        return jsonResp(200, { ok: true, replaced: true })
+      }
+      throw new Error(`unexpected url ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await strategiesApi.filesUpload('stg_demo', 'a.bin', raw, true)
+    expect(resp).toEqual({ ok: true, replaced: true })
+    const uploadRequests = fetchMock.mock.calls.filter(call => String(call[0]).includes('/files/upload'))
+    expect(uploadRequests).toHaveLength(2)
+    for (const request of uploadRequests) {
+      const init = request[1] as RequestInit
+      expect(init.body).toBe(raw)
+      expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream')
+    }
+    const retryInit = uploadRequests[1][1] as RequestInit
+    expect((retryInit.headers as Record<string, string>).Authorization).toBe('Bearer token-new')
+    expect(localStorage.getItem('jwt_token')).toBe('token-new')
+  })
+
+  it('filesCreate：POST /files/create JSON body {path, kind}，id 编码，返回 {ok, path}，错误保留 code', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(201, {
+      ok: true, path: 'dir/新 文件.txt',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const created = await strategiesApi.filesCreate('stg/a b', { path: 'dir/新 文件.txt', kind: 'file' })
+    expect(created).toEqual({ ok: true, path: 'dir/新 文件.txt' })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/create')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({ path: 'dir/新 文件.txt', kind: 'file' })
+    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(201, { ok: true, path: 'notes' }))
+    await strategiesApi.filesCreate('stg_demo', { path: 'notes', kind: 'directory' })
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)))
+      .toEqual({ path: 'notes', kind: 'directory' })
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(409, {
+      error: 'file exists', code: 'file_exists',
+    }))
+    const exists = await strategiesApi.filesCreate('stg_demo', { path: 'a.txt', kind: 'file' })
+      .catch((e: unknown) => e)
+    expect(exists).toBeInstanceOf(ApiError)
+    expect((exists as ApiError).status).toBe(409)
+    expect((exists as ApiError).body?.code).toBe('file_exists')
+  })
+
+  it('filesMove / filesDelete：JSON body 形状（普通调用不带 confirm，受保护操作带 confirm:true），返回与错误保留 code', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, {
+      ok: true, from: 'a.txt', to: 'dir/b.txt',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const moved = await strategiesApi.filesMove('stg_demo', { from: 'a.txt', to: 'dir/b.txt' })
+    expect(moved).toEqual({ ok: true, from: 'a.txt', to: 'dir/b.txt' })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg_demo/files/move')
+    const moveInit = fetchMock.mock.calls[0][1] as RequestInit
+    expect(moveInit.method).toBe('POST')
+    expect(JSON.parse(String(moveInit.body))).toEqual({ from: 'a.txt', to: 'dir/b.txt' })
+    expect(String(moveInit.body)).not.toContain('confirm')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, {
+      ok: true, from: 'native_exe', to: 'native_exe.bak',
+    }))
+    await strategiesApi.filesMove('stg_demo', {
+      from: 'native_exe', to: 'native_exe.bak', confirm: true,
+    })
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)))
+      .toEqual({ from: 'native_exe', to: 'native_exe.bak', confirm: true })
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, { ok: true }))
+    const deleted = await strategiesApi.filesDelete('stg_demo', { path: 'app.log' })
+    expect(deleted).toEqual({ ok: true })
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/strategies/stg_demo/files/delete')
+    const deleteInit = fetchMock.mock.calls[2][1] as RequestInit
+    expect(deleteInit.method).toBe('POST')
+    expect(JSON.parse(String(deleteInit.body))).toEqual({ path: 'app.log' })
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, { ok: true }))
+    await strategiesApi.filesDelete('stg_demo', { path: 'native_exe', confirm: true })
+    expect(JSON.parse(String((fetchMock.mock.calls[3][1] as RequestInit).body)))
+      .toEqual({ path: 'native_exe', confirm: true })
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(409, {
+      error: 'confirmation required', code: 'confirmation_required',
+    }))
+    const moveConfirm = await strategiesApi.filesMove('stg_demo', { from: 'config.json', to: 'config2.json' })
+      .catch((e: unknown) => e)
+    expect(moveConfirm).toBeInstanceOf(ApiError)
+    expect((moveConfirm as ApiError).status).toBe(409)
+    expect((moveConfirm as ApiError).body?.code).toBe('confirmation_required')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(403, {
+      error: 'file forbidden', code: 'file_forbidden',
+    }))
+    const forbidden = await strategiesApi.filesDelete('stg_demo', { path: '', confirm: true })
+      .catch((e: unknown) => e)
+    expect(forbidden).toBeInstanceOf(ApiError)
+    expect((forbidden as ApiError).status).toBe(403)
+    expect((forbidden as ApiError).body?.code).toBe('file_forbidden')
+  })
+})

@@ -6,6 +6,8 @@
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <random>
 #include <string_view>
@@ -65,6 +67,62 @@ WebuiConfig load_webui_config(const std::filesystem::path& json_path) {
         // `dedup_window_sec` 已删除（#539 M1 / ADR 0064）：它从未参与折叠判定，读进来也
         // 不影响行为。旧配置文件里残留该键会被 nlohmann 静默忽略，不需要迁移。
         cfg.notify_dedup_cooldown_sec = data["notify"].value("dedup_cooldown_sec", 600);
+    }
+
+    // 策略文件工作区 / 传输配置（契约 rest §2.14 / #1315）：缺省默认；逐字段校验整数范围
+    // （max_concurrent_transfers 1..64、transfer_timeout_sec 1..3600），非法字段回退默认并
+    // 打 ERROR 日志，不抛异常、不拒绝启动；非对象段整体回退默认。
+    if (data.contains("strategy_files")) {
+        const auto& section = data["strategy_files"];
+        if (!section.is_object()) {
+            spdlog::error(
+                "invalid strategy_files config section, fallback to defaults | key=strategy_files "
+                "value={} fallback=defaults",
+                section.dump());
+        } else {
+            const auto log_invalid_field = [](const char* key, const nlohmann::json& value,
+                                              int fallback) {
+                spdlog::error(
+                    "invalid strategy_files config value, fallback to default | key={} value={} "
+                    "fallback={}",
+                    key, value.dump(), fallback);
+            };
+            const auto read_int_field = [&section, &log_invalid_field](
+                                            const char* key, std::int64_t min_value,
+                                            std::int64_t max_value, int fallback) -> int {
+                if (!section.contains(key)) {
+                    return fallback;
+                }
+                const auto& value = section[key];
+                if (!value.is_number_integer()) {
+                    log_invalid_field(key, value, fallback);
+                    return fallback;
+                }
+                if (value.is_number_unsigned()) {
+                    const auto unsigned_value = value.get<std::uint64_t>();
+                    if (unsigned_value > static_cast<std::uint64_t>(max_value)) {
+                        log_invalid_field(key, value, fallback);
+                        return fallback;
+                    }
+                    const auto parsed = static_cast<std::int64_t>(unsigned_value);
+                    if (parsed < min_value) {
+                        log_invalid_field(key, value, fallback);
+                        return fallback;
+                    }
+                    return static_cast<int>(parsed);
+                }
+                const auto parsed = value.get<std::int64_t>();
+                if (parsed < min_value || parsed > max_value) {
+                    log_invalid_field(key, value, fallback);
+                    return fallback;
+                }
+                return static_cast<int>(parsed);
+            };
+            cfg.strategy_files.max_concurrent_transfers =
+                static_cast<std::size_t>(read_int_field("max_concurrent_transfers", 1, 64, 2));
+            cfg.strategy_files.transfer_timeout_sec =
+                read_int_field("transfer_timeout_sec", 1, 3600, 120);
+        }
     }
 
     // 冷却必须大于产生侧持续故障通知间隔（td 持久化 5 分钟，ADR 0042 决策 4 / 契约
@@ -191,7 +249,9 @@ void generate_default_config(const std::filesystem::path& json_path) {
              {"username", "admin"}  // password 缺省: 使用默认密码 88888888, 请修改
          }},
         // 去重只有一个可配时间参数（#539 M1 / ADR 0064）：旧的 dedup_window_sec 从未参与判定
-        {"notify", {{"cache_size", 100}, {"dedup_cooldown_sec", 600}}}};
+        {"notify", {{"cache_size", 100}, {"dedup_cooldown_sec", 600}}},
+        // 策略文件工作区 / 传输配置（#1315）：本票只生成并发与超时两个字段。
+        {"strategy_files", {{"max_concurrent_transfers", 2}, {"transfer_timeout_sec", 120}}}};
 
     // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件
     dztrader::io::save_json_atomic(json_path, data);

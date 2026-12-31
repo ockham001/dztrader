@@ -5,8 +5,11 @@ import type {
   StrategyConsoleInputBody, StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
   StrategyWorkspaceContentResponse, StrategyWorkspaceListResponse,
+  StrategyWorkspaceCreateBody, StrategyWorkspaceCreateResponse,
+  StrategyWorkspaceDeleteBody, StrategyWorkspaceDeleteResponse,
+  StrategyWorkspaceMoveBody, StrategyWorkspaceMoveResponse,
   StrategyWorkspaceSaveBody, StrategyWorkspaceSaveResponse,
-  StrategyWorkspaceStatResponse,
+  StrategyWorkspaceStatResponse, StrategyWorkspaceUploadResponse,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -62,6 +65,8 @@ function strategyFilesQuery(
 // - GET    /api/strategies/{id}/files?path=&show_hidden=、/files/stat?path=、
 //          /files/content?path=、/files/download?path=                     admin：策略文件工作区（#1313）
 // - PUT    /api/strategies/{id}/files/content                           admin：保存已有文本（#1314）
+// - POST   /api/strategies/{id}/files/upload?path=&confirm=0|1            admin：原始字节上传（#1315）
+// - POST   /api/strategies/{id}/files/create、/files/move、/files/delete admin：新建 / 移动 / 删除（#1315）
 // - GET    /api/strategies/{id}/logs/download?name=                        admin：日志完整文件下载（#1313）
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
@@ -139,6 +144,39 @@ export const strategiesApi = {
   filesSaveContent: (id: string, body: StrategyWorkspaceSaveBody) =>
     api.put<StrategyWorkspaceSaveResponse>(
       `/api/strategies/${encodeURIComponent(id)}/files/content`, body,
+    ),
+  /**
+   * 策略文件工作区：原始字节上传（#1315，契约 rest §2.14「策略文件工作区」）：
+   * POST `/files/upload?path=&confirm=0|1`，body 为原始字节（Blob / ArrayBuffer / Uint8Array，
+   * 不经 JSON / base64），Content-Type `application/octet-stream`；响应仍按 JSON 解析。
+   * 新目标 201 `{ok,replaced:false,etag?}`；替换 200 `{ok,replaced:true,etag?}`。
+   */
+  filesUpload: (
+    id: string,
+    path: string,
+    body: Blob | ArrayBuffer | Uint8Array,
+    confirm?: boolean,
+  ) => api.postRaw<StrategyWorkspaceUploadResponse>(
+    `/api/strategies/${encodeURIComponent(id)}/files/upload${strategyFilesQuery({
+      path,
+      confirm: confirm === true ? '1' : '0',
+    })}`,
+    body,
+  ),
+  /** 策略文件工作区：新建空文件 / 目录（#1315；两态皆可；目标已存在 409 file_exists） */
+  filesCreate: (id: string, body: StrategyWorkspaceCreateBody) =>
+    api.post<StrategyWorkspaceCreateResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/create`, body,
+    ),
+  /** 策略文件工作区：移动 / 重命名（#1315；受保护路径需 confirm:true） */
+  filesMove: (id: string, body: StrategyWorkspaceMoveBody) =>
+    api.post<StrategyWorkspaceMoveResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/move`, body,
+    ),
+  /** 策略文件工作区：删除（#1315；受保护 / 破坏性操作需 confirm:true） */
+  filesDelete: (id: string, body: StrategyWorkspaceDeleteBody) =>
+    api.post<StrategyWorkspaceDeleteResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/delete`, body,
     ),
   saveConfig: (id: string, body: StrategyConfigSaveBody) =>
     api.put<StrategyConfigSaveResponse>(

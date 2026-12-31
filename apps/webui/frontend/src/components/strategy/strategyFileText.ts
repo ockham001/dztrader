@@ -78,6 +78,12 @@ const WORKSPACE_CODE_TEXT: Record<string, string> = {
   range_not_satisfiable: '下载范围无效（文件可能已变化）',
   invalid_body: '请求参数非法',
   invalid_json: '请求体不是合法 JSON',
+  strategy_read_only: '策略运行或受保护状态，只读',
+  confirmation_required: '【需确认】该操作涉及受保护文件，需要确认后才能继续',
+  file_exists: '目标已存在，请更换路径或名称',
+  file_busy: '文件正被其他操作占用，请稍后重试',
+  too_many_transfers: '并发传输过多，请稍后重试',
+  file_too_large: '文件过大（上传上限 4 MiB）',
 }
 
 /**
@@ -150,4 +156,59 @@ export function strategyFileSaveErrorText(error: unknown): string {
     return strategyFileErrorText(error)
   }
   return '保存失败，请重试'
+}
+
+// ===== 文件管理操作错误映射（#1315，契约 rest §2.14「策略文件工作区」/ 错误表）=====
+export type StrategyFileOperationErrorContext = 'general' | 'save' | 'upload'
+
+const OPERATION_CODE_TEXT: Record<string, string> = {
+  strategy_running: '策略运行中，暂不可保存',
+  restart_pending: '策略崩溃后挂起重启中，暂不可保存',
+  strategy_read_only: '策略运行或受保护状态，只读',
+  confirmation_required: '【需确认】该操作涉及受保护文件，需要确认后才能继续',
+  file_exists: '目标已存在，请更换路径或名称',
+  file_busy: '文件正被其他操作占用，请稍后重试',
+  too_many_transfers: '并发传输过多，请稍后重试',
+  invalid_path: '路径非法（不能使用绝对路径、.. 或系统保留名）',
+  file_forbidden: '无权访问该文件',
+  not_text_file: '非文本文件，无法预览',
+  invalid_body: '请求参数非法',
+  invalid_text_content: '文本内容非法（不能包含 NUL 字符）',
+  config_too_large: '配置文件过大（超过 1 MiB）',
+  unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
+  file_write_failed: '文件写入失败，请重试',
+  etag_mismatch: '文件已被其他会话修改，请选择比较、重新加载或放弃',
+}
+
+const OPERATION_FILE_TOO_LARGE_TEXT: Record<StrategyFileOperationErrorContext, string> = {
+  general: '文件过大（上传上限 4 MiB，文本保存上限 1 MiB）',
+  upload: '文件过大（超过 4 MiB）',
+  save: '文件过大（超过 1 MiB）',
+}
+
+/**
+ * 文件管理写操作（新建 / 上传 / 移动 / 删除）失败 → 可读中文（#1315）：
+ * - `confirmation_required` / `file_exists` / `file_busy` / `too_many_transfers` /
+ *   `strategy_read_only` / `invalid_path` / `file_forbidden` / `not_text_file` /
+ *   `invalid_body` 等按 code 映射；
+ * - `file_too_large` 按上下文区分上传上限 4 MiB 与文本保存上限 1 MiB；
+ * - 超时、无 code 500 `config write failed` 单列；其余回落 `strategyFileErrorText`；
+ * - 不把机器码作为唯一文案。
+ */
+export function strategyFileOperationErrorText(
+  error: unknown,
+  context: StrategyFileOperationErrorContext = 'general',
+): string {
+  if (error instanceof ApiTimeoutError) return '请求超时，请稍后重试'
+  if (error instanceof ApiError) {
+    const code = typeof error.body?.code === 'string' ? error.body.code.trim() : ''
+    if (code === 'file_too_large') return OPERATION_FILE_TOO_LARGE_TEXT[context]
+    if (code && OPERATION_CODE_TEXT[code]) return OPERATION_CODE_TEXT[code]
+    if (!code && error.status === 500 && typeof error.body?.error === 'string'
+      && error.body.error.trim().toLowerCase() === 'config write failed') {
+      return '配置写入失败，请重试'
+    }
+    return strategyFileErrorText(error)
+  }
+  return '操作失败，请重试'
 }

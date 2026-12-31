@@ -830,6 +830,57 @@ export interface StrategyWorkspaceSaveResponse {
   etag: string
 }
 
+/**
+ * `POST /api/strategies/{id}/files/create` 请求体（#1315，契约 rest §2.14「策略文件工作区」）：
+ * 新建空文件或目录（两态皆可；仅新建，目标已存在 409 `file_exists`）。
+ */
+export interface StrategyWorkspaceCreateBody {
+  path: string
+  kind: 'file' | 'directory'
+}
+
+/** `POST .../files/create` 响应：201 `{"ok":true, "path": <根相对路径>}` */
+export interface StrategyWorkspaceCreateResponse {
+  ok: true
+  path: string
+}
+
+/**
+ * `POST .../files/upload?path=&confirm=0|1` 响应（#1315）：
+ * 新目标 201 `{"ok":true,"replaced":false,"etag"?}`；替换 200 `{"ok":true,"replaced":true,"etag"?}`；
+ * `etag` 仅文本目标存在（二进制为空）。
+ */
+export interface StrategyWorkspaceUploadResponse {
+  ok: true
+  replaced: boolean
+  etag?: string
+}
+
+/** `POST .../files/move` 请求体（#1315）：根相对 `from` / `to`；受保护路径需 `confirm:true` */
+export interface StrategyWorkspaceMoveBody {
+  from: string
+  to: string
+  confirm?: boolean
+}
+
+/** `POST .../files/move` 响应：200 `{"ok":true,"from","to"}` */
+export interface StrategyWorkspaceMoveResponse {
+  ok: true
+  from: string
+  to: string
+}
+
+/** `POST .../files/delete` 请求体（#1315）：受保护 / 破坏性操作需 `confirm:true` */
+export interface StrategyWorkspaceDeleteBody {
+  path: string
+  confirm?: boolean
+}
+
+/** `POST .../files/delete` 响应：200 `{"ok":true}`（删除完成后由后续票补充备份元数据） */
+export interface StrategyWorkspaceDeleteResponse {
+  ok: true
+}
+
 /** `GET .../files?path=&show_hidden=0|1` 响应（根目录 / 子目录列表） */
 export interface StrategyWorkspaceListResponse {
   path: string

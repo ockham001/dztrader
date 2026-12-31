@@ -7,6 +7,7 @@ import {
   formatStrategyFileMtime,
   strategyFileBaseName,
   strategyFileErrorText,
+  strategyFileOperationErrorText,
   strategyFileReadOnlyReasonText,
   strategyFileSaveErrorText,
   strategyFileTypeText,
@@ -141,5 +142,55 @@ describe('strategyFileText · 保存错误映射（#1314，契约 rest §2.14 �
     expect(strategyFileSaveErrorText(new ApiTimeoutError(1000)))
       .toBe('保存请求超时，请刷新文件确认是否已保存')
     expect(strategyFileSaveErrorText(new Error('network down'))).toBe('保存失败，请重试')
+  })
+})
+
+describe('strategyFileText · 文件管理操作错误映射（#1315，契约 rest §2.14 错误表）', () => {
+  it('新增错误码映射为可读中文且不把机器码作为文案', () => {
+    const cases: Array<[string, number, string]> = [
+      ['confirmation_required', 409, '【需确认】该操作涉及受保护文件，需要确认后才能继续'],
+      ['file_exists', 409, '目标已存在，请更换路径或名称'],
+      ['file_busy', 409, '文件正被其他操作占用，请稍后重试'],
+      ['too_many_transfers', 429, '并发传输过多，请稍后重试'],
+      ['strategy_read_only', 409, '策略运行或受保护状态，只读'],
+      ['file_forbidden', 403, '无权访问该文件'],
+      ['not_text_file', 400, '非文本文件，无法预览'],
+      ['invalid_body', 400, '请求参数非法'],
+    ]
+    for (const [code, status, expected] of cases) {
+      const text = strategyFileOperationErrorText(new ApiError(status, { error: 'backend english', code }))
+      expect(text, code).toBe(expected)
+      expect(text, code).not.toContain(code)
+    }
+  })
+
+  it('invalid_path / 超时 / 无 code 500 config write failed / 未知 code 回落只读映射 / 非 ApiError 兜底', () => {
+    expect(strategyFileOperationErrorText(new ApiError(400, { error: 'invalid path', code: 'invalid_path' })))
+      .toBe('路径非法（不能使用绝对路径、.. 或系统保留名）')
+    expect(strategyFileOperationErrorText(new ApiTimeoutError(1000))).toBe('请求超时，请稍后重试')
+    expect(strategyFileOperationErrorText(new ApiError(500, { error: 'config write failed' })))
+      .toBe('配置写入失败，请重试')
+    expect(strategyFileOperationErrorText(new ApiError(403, { error: 'admin required', code: 'admin_required' })))
+      .toBe('仅管理员可访问策略文件')
+    expect(strategyFileOperationErrorText(new Error('network down'))).toBe('操作失败，请重试')
+  })
+
+  it('file_too_large 按上下文区分上传 4 MiB 与保存 1 MiB', () => {
+    const error = new ApiError(413, { error: 'file too large', code: 'file_too_large' })
+    expect(strategyFileOperationErrorText(error, 'upload')).toBe('文件过大（超过 4 MiB）')
+    expect(strategyFileOperationErrorText(error, 'save')).toBe('文件过大（超过 1 MiB）')
+    expect(strategyFileOperationErrorText(error)).toContain('4 MiB')
+    expect(strategyFileOperationErrorText(error)).toContain('1 MiB')
+  })
+
+  it('新增错误码也可经只读错误入口映射（文件树 / 下载失败）', () => {
+    expect(strategyFileErrorText(new ApiError(409, { error: 'file exists', code: 'file_exists' })))
+      .toBe('目标已存在，请更换路径或名称')
+    expect(strategyFileErrorText(new ApiError(409, { error: 'file busy', code: 'file_busy' })))
+      .toBe('文件正被其他操作占用，请稍后重试')
+    expect(strategyFileErrorText(new ApiError(429, { error: 'too many transfers', code: 'too_many_transfers' })))
+      .toBe('并发传输过多，请稍后重试')
+    expect(strategyFileErrorText(new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' })))
+      .toBe('【需确认】该操作涉及受保护文件，需要确认后才能继续')
   })
 })

@@ -347,6 +347,30 @@ StrategyConfigValidateResult validate_txt_content(std::string_view content) {
     return {};
 }
 
+/// 把新内容校验结果映射到配置保存结果（失败分支填充状态 / 行列 / error）；返回是否通过。
+bool apply_config_validation(StrategyConfigSaveResult& result,
+                             const StrategyConfigValidateResult& validation) {
+    switch (validation.status) {
+        case StrategyConfigValidateStatus::TooLarge:
+            result.status = StrategyConfigSaveStatus::TooLarge;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::UnsupportedFormat:
+            result.status = StrategyConfigSaveStatus::UnsupportedFormat;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::InvalidSyntax:
+            result.status = StrategyConfigSaveStatus::InvalidSyntax;
+            result.line = validation.line;
+            result.column = validation.column;
+            result.error = validation.error;
+            return false;
+        case StrategyConfigValidateStatus::Ok:
+            return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 StrategyConfigValidateResult validate_strategy_config_content(
@@ -395,7 +419,9 @@ StrategyConfigSaveResult save_registered_config_content(
     const std::string& expected_etag,
     bool enabled,
     const std::string& state,
-    bool restart_pending) {
+    bool restart_pending,
+    bool require_confirm,
+    bool confirmed) {
     StrategyConfigSaveResult result;
     const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
     if (existing.status == StrategyFileReadStatus::TooLarge) {
@@ -411,28 +437,54 @@ StrategyConfigSaveResult save_registered_config_content(
         result.block_code = *block;
         return result;
     }
+    if (require_confirm && !confirmed) {
+        result.status = StrategyConfigSaveStatus::ConfirmRequired;
+        return result;
+    }
     if (expected_etag != existing.etag) {
         result.status = StrategyConfigSaveStatus::EtagMismatch;
         return result;
     }
-    const auto validation = validate_strategy_config_content(normalized_path, content);
-    switch (validation.status) {
-        case StrategyConfigValidateStatus::TooLarge:
-            result.status = StrategyConfigSaveStatus::TooLarge;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::UnsupportedFormat:
-            result.status = StrategyConfigSaveStatus::UnsupportedFormat;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::InvalidSyntax:
-            result.status = StrategyConfigSaveStatus::InvalidSyntax;
-            result.line = validation.line;
-            result.column = validation.column;
-            result.error = validation.error;
-            return result;
-        case StrategyConfigValidateStatus::Ok:
-            break;
+    if (!apply_config_validation(result,
+                                 validate_strategy_config_content(normalized_path, content))) {
+        return result;
+    }
+    const auto written = write_strategy_text_atomic(normalized_path, content);
+    if (!written.ok) {
+        result.status = StrategyConfigSaveStatus::WriteFailed;
+        return result;
+    }
+    result.status = StrategyConfigSaveStatus::Ok;
+    result.etag = written.etag;
+    return result;
+}
+
+StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::path& normalized_path,
+                                                      std::string_view content,
+                                                      bool enabled,
+                                                      const std::string& state,
+                                                      bool restart_pending,
+                                                      bool require_confirm,
+                                                      bool confirmed) {
+    StrategyConfigSaveResult result;
+    const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
+    if (existing.status == StrategyFileReadStatus::TooLarge) {
+        result.status = StrategyConfigSaveStatus::ExistingTooLarge;
+        return result;
+    }
+    // Ok / Missing 都继续：上传配置目标允许新建。
+    if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
+        result.status = StrategyConfigSaveStatus::Blocked;
+        result.block_code = *block;
+        return result;
+    }
+    if (require_confirm && !confirmed) {
+        result.status = StrategyConfigSaveStatus::ConfirmRequired;
+        return result;
+    }
+    if (!apply_config_validation(result,
+                                 validate_strategy_config_content(normalized_path, content))) {
+        return result;
     }
     const auto written = write_strategy_text_atomic(normalized_path, content);
     if (!written.ok) {

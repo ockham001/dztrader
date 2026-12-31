@@ -256,10 +256,34 @@ export function requestBlob(
   return requestParsed(path, options, resp => resp.blob())
 }
 
+/**
+ * 原始字节请求（#1315 策略文件工作区上传）：认证头、超时（含响应体读取）、401 单飞刷新
+ * 重试与非 2xx `ApiError` 语义与 JSON / 文本 / Blob 请求同源，响应体仍按 JSON 解析；
+ * 唯一差异是请求体按原始字节原样发送（不经 JSON / base64），`Content-Type` 固定
+ * `application/octet-stream`（调用方显式覆盖也在其上合并）。
+ */
+export function requestRaw<T>(
+  path: string,
+  body: Blob | ArrayBuffer | Uint8Array,
+  options: RequestOptions = {},
+): Promise<T> {
+  return requestParsed<T>(path, {
+    ...options,
+    method: options.method ?? 'POST',
+    body: body as unknown as BodyInit,
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      ...(options.headers as Record<string, string> | undefined),
+    },
+  }, parseJsonResponse<T>)
+}
+
 export const api = {
   get: <T>(path: string, options?: RequestOptions) => request<T>(path, options),
   post: <T>(path: string, body?: unknown, options?: RequestOptions) =>
     request<T>(path, { ...options, method: 'POST', body: body ? JSON.stringify(body) : undefined }),
+  postRaw: <T>(path: string, body: Blob | ArrayBuffer | Uint8Array, options?: RequestOptions) =>
+    requestRaw<T>(path, body, options),
   put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
     request<T>(path, { ...options, method: 'PUT', body: body ? JSON.stringify(body) : undefined }),
   del: <T>(path: string, body?: unknown, options?: RequestOptions) =>
