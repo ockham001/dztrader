@@ -593,6 +593,36 @@ describe('StrategyFileWorkspace · 快捷入口与多标签（#1313）', () => {
     expect(w.find('[data-test="strategy-file-empty"]').exists()).toBe(true)
     expect(w.findAll('[data-test="strategy-file-tab-panel"]')).toHaveLength(0)
   })
+
+  it('标签列表键盘漫游：ArrowLeft/ArrowRight/Home/End 切换活动标签并移动焦点', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const fileRow = (path: string) => w.find(`[data-test="strategy-file-tree-file"][data-entry-path="${path}"]`)
+    const tab = (key: string) => w.find(`[data-test="strategy-file-tab"][data-tab-key="${key}"]`)
+    await fileRow('strategy.py').trigger('click')
+    await settle()
+    await fileRow('config.json').trigger('click')
+    await settle()
+    expect(tab('path:config.json').attributes('aria-selected')).toBe('true')
+
+    await tab('path:config.json').trigger('keydown', { key: 'ArrowLeft' })
+    await nextTick()
+    expect(tab('path:strategy.py').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(tab('path:strategy.py').element)
+
+    await tab('path:strategy.py').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(tab('path:config.json').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(tab('path:config.json').element)
+
+    await tab('path:config.json').trigger('keydown', { key: 'Home' })
+    await nextTick()
+    expect(tab('path:strategy.py').attributes('aria-selected')).toBe('true')
+
+    await tab('path:strategy.py').trigger('keydown', { key: 'End' })
+    await nextTick()
+    expect(tab('path:config.json').attributes('aria-selected')).toBe('true')
+  })
 })
 
 describe('StrategyFileWorkspace · 错误态 / 竞态 / 切换策略（#1313）', () => {

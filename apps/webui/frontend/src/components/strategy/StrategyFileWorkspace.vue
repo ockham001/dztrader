@@ -293,6 +293,25 @@ function activateTab(key: string): void {
   if (tabs.value.some(tab => tab.key === key)) activeTabKey.value = key
 }
 
+/** 标签列表键盘漫游（WAI-ARIA tabs）：ArrowLeft/Right 循环、Home/End 到两端并聚焦活动标签 */
+function onTablistKeydown(event: KeyboardEvent): void {
+  if (tabs.value.length === 0) return
+  const currentIndex = tabs.value.findIndex(tab => tab.key === activeTabKey.value)
+  let nextIndex = -1
+  if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.value.length
+  else if (event.key === 'ArrowLeft') {
+    nextIndex = (currentIndex - 1 + tabs.value.length) % tabs.value.length
+  } else if (event.key === 'Home') nextIndex = 0
+  else if (event.key === 'End') nextIndex = tabs.value.length - 1
+  if (nextIndex < 0 || nextIndex >= tabs.value.length) return
+  event.preventDefault()
+  const nextTab = tabs.value[nextIndex]
+  activeTabKey.value = nextTab.key
+  const buttons = (event.currentTarget as HTMLElement | null)
+    ?.querySelectorAll<HTMLElement>('[role="tab"]')
+  buttons?.[nextIndex]?.focus()
+}
+
 function closeTab(key: string): void {
   const index = tabs.value.findIndex(tab => tab.key === key)
   if (index < 0) return
@@ -537,7 +556,9 @@ onBeforeUnmount(() => {
             class="strategy-file-workspace__tabs"
             role="tablist"
             aria-label="已打开的文件"
+            tabindex="-1"
             data-test="strategy-file-tablist"
+            @keydown="onTablistKeydown"
           >
             <div
               v-for="tab in tabs"

@@ -3352,6 +3352,64 @@ TEST_F(StrategyControllerTest, WorkspaceForbiddenPathsSymlinksAndSystemDirsRetur
                     drogon::k403Forbidden, "file forbidden", "file_forbidden");
     }
 
+    // 登记 exe / config / readme 指向系统数据目录（logs/db/flow 等）→ 快捷入口全部 403。
+    for (const std::filesystem::path& sys_dir :
+         {dztrader::paths::db(), dztrader::paths::logs(), home / "flow"}) {
+        SCOPED_TRACE(sys_dir.string());
+        prime_strategy_with("stg_sys_kind", exe,
+                            {{"work_dir", work.string()},
+                             {"config_path", (sys_dir / "cfg.json").string()},
+                             {"readme_path", (sys_dir / "readme.md").string()}});
+        for (const char* kind : {"config", "readme"}) {
+            SCOPED_TRACE(kind);
+            expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", kind),
+                               std::string("stg_sys_kind")),
+                        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+            expect_code(invoke(&StrategyCtrl::stat_registered_file,
+                               with_param(admin_req(), "kind", kind), std::string("stg_sys_kind")),
+                        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+            expect_code(invoke(&StrategyCtrl::download_registered_file,
+                               with_param(admin_req(), "kind", kind), std::string("stg_sys_kind")),
+                        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        }
+        prime_strategy_with("stg_sys_exe", (sys_dir / "stg_demo").string(),
+                            {{"work_dir", work.string()}});
+        expect_code(
+            invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "entry_source"),
+                   std::string("stg_sys_exe")),
+            drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(
+            invoke(&StrategyCtrl::stat_registered_file,
+                   with_param(admin_req(), "kind", "entry_source"), std::string("stg_sys_exe")),
+            drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(
+            invoke(&StrategyCtrl::download_registered_file,
+                   with_param(admin_req(), "kind", "entry_source"), std::string("stg_sys_exe")),
+            drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+
+#if !defined(_WIN32)
+    // 根外绝对登记路径的父目录中间 symlink 分量 → 快捷入口全部 403。
+    const auto ext_real = dir_ / "ext_real";
+    std::filesystem::create_directories(ext_real);
+    make_file_with_content("ext_real/app.json", "{}\n");
+    std::error_code ext_ec;
+    std::filesystem::create_symlink(ext_real, dir_ / "ext_link", ext_ec);
+    ASSERT_FALSE(ext_ec);
+    prime_strategy_with(
+        "stg_extlink", exe,
+        {{"work_dir", work.string()}, {"config_path", (dir_ / "ext_link" / "app.json").string()}});
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_extlink")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(invoke(&StrategyCtrl::stat_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_extlink")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(invoke(&StrategyCtrl::download_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_extlink")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+#endif
+
     // 登记 logs_dir 落在系统数据目录 → 列表 / 内容 / 下载均 403。
     for (const std::filesystem::path& sys_dir : {dztrader::paths::logs(), home / "flow", configs}) {
         prime_strategy_with("stg_logs_sys", exe,

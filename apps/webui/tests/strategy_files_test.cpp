@@ -12,6 +12,7 @@
 
 #include "test_temp_dir.h"
 
+#include <dztrader/core/path.h>
 #include <dztrader/platform/strategy_register.h>
 
 #include <gtest/gtest.h>
@@ -284,7 +285,45 @@ TEST_F(StrategyFilesTest, RegisteredFileSymlinkCheck) {
     const nlohmann::json linked_exe = {{"work_dir", work.string()}, {"exe", exe_link.string()}};
     EXPECT_TRUE(
         strategy_registered_file_has_symlink_component(linked_exe, StrategyFileKind::EntrySource));
+
+    // 根外绝对路径的父目录中间 symlink 分量同样禁止（不只查最终项）。
+    const auto ext_real = dir_ / "ext_real";
+    std::filesystem::create_directories(ext_real);
+    write_file("ext_real/app.json", "{}\n");
+    const auto ext_link = dir_ / "ext_link";
+    std::filesystem::create_symlink(ext_real, ext_link, ec);
+    ASSERT_FALSE(ec);
+    const nlohmann::json linked_parent = {{"work_dir", work.string()},
+                                          {"exe", exe.string()},
+                                          {"config_path", (ext_link / "app.json").string()}};
+    EXPECT_TRUE(
+        strategy_registered_file_has_symlink_component(linked_parent, StrategyFileKind::Config));
 #endif
+}
+
+TEST_F(StrategyFilesTest, RegisteredFileSystemDataDirsForbidden) {
+    const auto work = dir_ / "work";
+    std::filesystem::create_directories(work);
+    const auto exe = write_file("work/stg_demo", "#!/bin/sh\n");
+    const auto configs_dir = dztrader::paths::configs();
+    for (const std::filesystem::path& sys_dir :
+         {dztrader::paths::db(), dztrader::paths::logs(), dztrader::paths::shm(),
+          dztrader::paths::cache(), dztrader::paths::home() / "flow"}) {
+        SCOPED_TRACE(sys_dir.string());
+        const nlohmann::json config = {{"work_dir", work.string()},
+                                       {"exe", exe.string()},
+                                       {"config_path", (sys_dir / "cfg.json").string()},
+                                       {"readme_path", (sys_dir / "readme.md").string()}};
+        for (const auto kind : {StrategyFileKind::Config, StrategyFileKind::Readme}) {
+            EXPECT_EQ(resolve_strategy_file_path(config, kind, configs_dir).status,
+                      StrategyPathStatus::Forbidden);
+        }
+        const nlohmann::json sys_exe = {{"work_dir", work.string()},
+                                        {"exe", (sys_dir / "stg_demo").string()}};
+        EXPECT_EQ(
+            resolve_strategy_file_path(sys_exe, StrategyFileKind::EntrySource, configs_dir).status,
+            StrategyPathStatus::Forbidden);
+    }
 }
 
 // ============================================================================

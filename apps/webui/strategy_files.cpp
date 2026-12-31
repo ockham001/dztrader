@@ -2,6 +2,7 @@
 
 #include "log_service.h"
 
+#include <dztrader/core/path.h>
 #include <dztrader/platform/strategy_register.h>
 
 #include <algorithm>
@@ -92,6 +93,11 @@ StrategyPathResult resolve_file_field(const nlohmann::json& config,
     const auto normalized = platform::normalize_strategy_path(resolved);
     if (normalized.empty()) {
         return {StrategyPathStatus::NotRegistered, {}};
+    }
+    // 系统数据目录（configs / db / shm / logs / cache / flow）不得作为登记路径目标：
+    // /file、/file/stat、/file/download 与配置保存统一走这里（#1313 审查修复）。
+    if (is_strategy_system_data_path(normalized, configs_dir, dztrader::paths::home())) {
+        return {StrategyPathStatus::Forbidden, {}};
     }
     return {StrategyPathStatus::Ok, normalized};
 }
@@ -295,16 +301,6 @@ bool extension_in(std::string_view ext, const std::string_view (&list)[N]) {
     }
     return false;
 }
-
-constexpr std::string_view kTextExtensions[] = {
-    ".txt", ".md",    ".markdown", ".py",  ".c",     ".cc",    ".cpp",       ".cxx",
-    ".h",   ".hh",    ".hpp",      ".hxx", ".json",  ".yaml",  ".yml",       ".toml",
-    ".ini", ".cfg",   ".conf",     ".sh",  ".bash",  ".zsh",   ".log",       ".rs",
-    ".go",  ".js",    ".ts",       ".css", ".html",  ".htm",   ".xml",       ".sql",
-    ".csv", ".mjs",   ".cjs",      ".jsx", ".tsx",   ".java",  ".kt",        ".rb",
-    ".php", ".lua",   ".pl",       ".cs",  ".swift", ".scala", ".ps1",       ".bat",
-    ".cmd", ".cmake", ".mk",       ".rst", ".tex",   ".env",   ".gitignore",
-};
 
 constexpr std::string_view kBinaryExtensions[] = {
     ".exe", ".dll",    ".so",      ".dylib", ".o",    ".obj",   ".a",   ".lib",  ".bin",  ".dat",
@@ -662,12 +658,8 @@ bool strategy_registered_file_has_symlink_component(const nlohmann::json& config
             return strategy_path_has_symlink_component(work_norm, relative_string);
         }
     }
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(raw_path, ec);
-    if (ec) {
-        return false;
-    }
-    return status.type() == std::filesystem::file_type::symlink || is_reparse_point(raw_path);
+    // 根外绝对路径：逐段检查全部已有成分（父目录中间符号链接同样禁止，不只查最终项）。
+    return strategy_path_has_symlink_component({}, raw);
 }
 
 StrategyWorkspacePathResult resolve_strategy_workspace_path(
@@ -728,9 +720,6 @@ bool is_strategy_text_file(std::string_view filename, std::string_view prefix) {
         return true;
     }
     if (ext.empty()) {
-        return true;
-    }
-    if (extension_in(ext, kTextExtensions)) {
         return true;
     }
     return true;  // 未知扩展名合法文本回退 text
