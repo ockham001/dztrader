@@ -5,11 +5,14 @@ import type {
   StrategyConsoleInputBody, StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
   StrategyWorkspaceContentResponse, StrategyWorkspaceListResponse,
+  StrategyWorkspaceAuditResponse,
   StrategyWorkspaceCreateBody, StrategyWorkspaceCreateResponse,
   StrategyWorkspaceDeleteBody, StrategyWorkspaceDeleteResponse,
   StrategyWorkspaceMoveBody, StrategyWorkspaceMoveResponse,
+  StrategyWorkspaceRestoreBody, StrategyWorkspaceRestoreResponse,
   StrategyWorkspaceSaveBody, StrategyWorkspaceSaveResponse,
   StrategyWorkspaceStatResponse, StrategyWorkspaceUploadResponse,
+  StrategyWorkspaceTrashResponse,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -67,6 +70,9 @@ function strategyFilesQuery(
 // - PUT    /api/strategies/{id}/files/content                           admin：保存已有文本（#1314）
 // - POST   /api/strategies/{id}/files/upload?path=&confirm=0|1            admin：原始字节上传（#1315）
 // - POST   /api/strategies/{id}/files/create、/files/move、/files/delete admin：新建 / 移动 / 删除（#1315）
+// - GET    /api/strategies/{id}/files/trash                                admin：回收站 / 版本快照列表（#1316）
+// - POST   /api/strategies/{id}/files/restore                              admin：从备份恢复（#1316）
+// - GET    /api/strategies/{id}/files/audit?before_id=&limit=              admin：操作记录游标分页（#1316）
 // - GET    /api/strategies/{id}/logs/download?name=                        admin：日志完整文件下载（#1313）
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
@@ -178,6 +184,39 @@ export const strategiesApi = {
     api.post<StrategyWorkspaceDeleteResponse>(
       `/api/strategies/${encodeURIComponent(id)}/files/delete`, body,
     ),
+  /** 策略文件工作区：回收站 / 版本快照条目（#1316，按 id 倒序） */
+  filesTrash: (id: string) =>
+    api.get<StrategyWorkspaceTrashResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/trash`,
+    ),
+  /**
+   * 策略文件工作区：从版本快照 / 回收站恢复（#1316，admin；仅可写态）：
+   * body `{backup_id, target?}`，`target` 省略 / 空 = 恢复原路径；目标已存在 409 `file_exists`。
+   * 200 `{ok:true, path}`。
+   */
+  filesRestore: (id: string, body: StrategyWorkspaceRestoreBody) =>
+    api.post<StrategyWorkspaceRestoreResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/restore`, body,
+    ),
+  /**
+   * 策略文件工作区：操作记录（#1316，契约 rest §2.14「策略文件工作区」）：
+   * 游标分页（`before_id` 为上一页 `next_cursor`），`limit` 缺省由服务端定（200，1–500）；
+   * 只在提供时发送 `before_id` / `limit`，空串 `beforeId` 视为未提供。
+   */
+  filesAudit: (
+    id: string,
+    opts?: { beforeId?: number | string; limit?: number },
+  ) => {
+    const beforeId = opts?.beforeId === undefined || opts.beforeId === ''
+      ? undefined
+      : opts.beforeId
+    return api.get<StrategyWorkspaceAuditResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/audit${strategyFilesQuery({
+        before_id: beforeId,
+        limit: opts?.limit,
+      })}`,
+    )
+  },
   saveConfig: (id: string, body: StrategyConfigSaveBody) =>
     api.put<StrategyConfigSaveResponse>(
       `/api/strategies/${encodeURIComponent(id)}/config`, body,

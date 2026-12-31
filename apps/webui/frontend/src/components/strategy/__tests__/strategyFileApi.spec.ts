@@ -437,3 +437,153 @@ describe('strategiesApi · 工作区文件管理端点（#1315，契约 rest §2
     expect((forbidden as ApiError).body?.code).toBe('file_forbidden')
   })
 })
+
+describe('strategiesApi · 工作区审计 / 回收站 / 恢复端点（#1316，契约 rest §2.14「策略文件工作区」）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('filesTrash：GET /api/strategies/{id}/files/trash，id 正确编码，返回 items', async () => {
+    const body = {
+      items: [{
+        id: 9,
+        kind: 'trash',
+        original_path: 'README.md',
+        size: 512,
+        sha256: 'b'.repeat(64),
+        actor: 'admin',
+        action: 'delete',
+        created_at: 1700000000000,
+        expires_at: 1700003600000,
+        state: 'active',
+      }],
+    }
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, body))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await strategiesApi.filesTrash('stg/a b')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/trash')
+    expect(resp).toEqual(body)
+  })
+
+  it('filesRestore：POST /files/restore JSON body（target 可选），返回 {ok, path}，错误保留 code', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, {
+      ok: true, path: 'README.md',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await strategiesApi.filesRestore('stg/a b', { backup_id: 9 })
+    expect(resp).toEqual({ ok: true, path: 'README.md' })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/restore')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({ backup_id: 9 })
+    expect(String(init.body)).not.toContain('target')
+    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, {
+      ok: true, path: 'dir/a b.txt',
+    }))
+    const withTarget = await strategiesApi.filesRestore('stg_demo', {
+      backup_id: 9,
+      target: 'dir/a b.txt',
+    })
+    expect(withTarget).toEqual({ ok: true, path: 'dir/a b.txt' })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/strategies/stg_demo/files/restore')
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)))
+      .toEqual({ backup_id: 9, target: 'dir/a b.txt' })
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(409, {
+      error: 'file exists', code: 'file_exists',
+    }))
+    const exists = await strategiesApi.filesRestore('stg_demo', { backup_id: 9 })
+      .catch((e: unknown) => e)
+    expect(exists).toBeInstanceOf(ApiError)
+    expect((exists as ApiError).status).toBe(409)
+    expect((exists as ApiError).body?.code).toBe('file_exists')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(404, {
+      error: 'file not found', code: 'file_not_found',
+    }))
+    const missing = await strategiesApi.filesRestore('stg_demo', { backup_id: 77 })
+      .catch((e: unknown) => e)
+    expect(missing).toBeInstanceOf(ApiError)
+    expect((missing as ApiError).status).toBe(404)
+    expect((missing as ApiError).body?.code).toBe('file_not_found')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(409, {
+      error: 'strategy read only', code: 'strategy_read_only',
+    }))
+    const readonly = await strategiesApi.filesRestore('stg_demo', { backup_id: 9 })
+      .catch((e: unknown) => e)
+    expect(readonly).toBeInstanceOf(ApiError)
+    expect((readonly as ApiError).status).toBe(409)
+    expect((readonly as ApiError).body?.code).toBe('strategy_read_only')
+  })
+
+  it('filesAudit：默认不带 query；before_id / limit 仅在提供时出现并正确编码；错误保留 code', async () => {
+    const first = {
+      items: [{
+        id: 5,
+        ts: 1700000000000,
+        actor: 'admin',
+        action: 'save',
+        path: 'a.py',
+        size: 12,
+        sha256: null,
+        result: 'ok',
+      }],
+      next_cursor: '5',
+    }
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, first))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await strategiesApi.filesAudit('stg/a b')
+    expect(resp).toEqual(first)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/audit')
+
+    await strategiesApi.filesAudit('stg_demo', { beforeId: 42, limit: 50 })
+    const second = fetchMock.mock.calls[1][0]
+    expect(second.startsWith('/api/strategies/stg_demo/files/audit?')).toBe(true)
+    const secondQuery = parseQuery(second)
+    expect(secondQuery.get('before_id')).toBe('42')
+    expect(secondQuery.get('limit')).toBe('50')
+    expect(secondQuery.getAll('before_id')).toHaveLength(1)
+    expect(secondQuery.getAll('limit')).toHaveLength(1)
+
+    await strategiesApi.filesAudit('stg_demo', { beforeId: '123' })
+    const thirdQuery = parseQuery(fetchMock.mock.calls[2][0])
+    expect(thirdQuery.get('before_id')).toBe('123')
+    expect(thirdQuery.get('limit')).toBeNull()
+
+    await strategiesApi.filesAudit('stg_demo', { beforeId: '', limit: 10 })
+    const fourthQuery = parseQuery(fetchMock.mock.calls[3][0])
+    expect(fourthQuery.get('before_id')).toBeNull()
+    expect(fourthQuery.get('limit')).toBe('10')
+
+    await strategiesApi.filesAudit('stg_demo', { limit: 500 })
+    const fifthQuery = parseQuery(fetchMock.mock.calls[4][0])
+    expect(fifthQuery.get('before_id')).toBeNull()
+    expect(fifthQuery.get('limit')).toBe('500')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(400, {
+      error: 'bad request', code: 'invalid_body',
+    }))
+    const invalid = await strategiesApi.filesAudit('stg_demo', { beforeId: 'x' })
+      .catch((e: unknown) => e)
+    expect(invalid).toBeInstanceOf(ApiError)
+    expect((invalid as ApiError).status).toBe(400)
+    expect((invalid as ApiError).body?.code).toBe('invalid_body')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(403, {
+      error: 'admin required', code: 'admin_required',
+    }))
+    const forbidden = await strategiesApi.filesAudit('stg_demo')
+      .catch((e: unknown) => e)
+    expect(forbidden).toBeInstanceOf(ApiError)
+    expect((forbidden as ApiError).status).toBe(403)
+    expect((forbidden as ApiError).body?.code).toBe('admin_required')
+  })
+})

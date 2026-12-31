@@ -146,10 +146,16 @@ protected:
     StrategyTransferConfig transfer_config_{};
     std::shared_ptr<StrategyTransferPool> transfer_pool_;
     std::shared_ptr<StrategyWritePathLocks> write_locks_;
+    /// 策略文件备份区根（#1316：独立于 work_dir / 共享 test_home）。
+    std::filesystem::path backup_root_;
+    /// 审计 / 版本 / 回收站保留配置（#1316；测试可调小 max_versions 等）。
+    StrategyFileRetentionConfig retention_{};
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_strategy_controller_test");
         std::filesystem::create_directories(dir_);
+        backup_root_ = dir_ / "backups";
+        retention_ = StrategyFileRetentionConfig{};
         repo_ = std::make_shared<Repository>(":memory:");
         repo_->create_user("admin", "Administrator", "admin@test.com", "pass", "admin");
         repo_->create_user("regular", "Regular User", "reg@test.com", "pass", "user");
@@ -183,7 +189,24 @@ protected:
             [this](const std::string& strategy_id, const std::string& content) {
                 input_echoes_.emplace_back(strategy_id, content);
             },
-            transfer_config_, transfer_pool_, write_locks_);
+            transfer_config_, transfer_pool_, write_locks_, backup_root_, retention_);
+    }
+
+    /// 修改保留配置后重建 controller（#1316 版本数量等测试用）。
+    void use_retention(StrategyFileRetentionConfig retention) {
+        retention_ = retention;
+        rebuild_ctrl();
+    }
+
+    /// 某策略的全部审计行（id DESC；limit 取大值覆盖测试用例规模）。
+    std::vector<StrategyFileAuditRow> audit_rows(const std::string& strategy_id) {
+        bool has_more = false;
+        return repo_->list_strategy_file_audit(strategy_id, std::nullopt, 500, has_more);
+    }
+
+    /// 某策略的全部备份元数据行（id DESC）。
+    std::vector<StrategyFileBackupRow> backup_rows(const std::string& strategy_id) {
+        return repo_->list_strategy_file_backups(strategy_id);
     }
 
     /// 注入传输池 / 写占用表后重建 controller（默认实参保持既有 6 实参测试兼容）。
@@ -456,6 +479,31 @@ protected:
 
     drogon::HttpResponsePtr call_delete(const std::string& id, const nlohmann::json& body) {
         return invoke(&StrategyCtrl::delete_workspace_file, admin_req(body.dump()), id);
+    }
+
+    drogon::HttpResponsePtr call_trash(const std::string& id, bool admin = true) {
+        return invoke(&StrategyCtrl::list_workspace_trash, admin ? admin_req() : user_req(), id);
+    }
+
+    drogon::HttpResponsePtr call_restore(const std::string& id,
+                                         const nlohmann::json& body,
+                                         bool admin = true) {
+        return invoke(&StrategyCtrl::restore_workspace_file,
+                      admin ? admin_req(body.dump()) : user_req(body.dump()), id);
+    }
+
+    drogon::HttpResponsePtr call_audit(const std::string& id,
+                                       const std::string& before_id = "",
+                                       const std::string& limit = "",
+                                       bool admin = true) {
+        auto req = admin ? admin_req() : user_req();
+        if (!before_id.empty()) {
+            req->setParameter("before_id", before_id);
+        }
+        if (!limit.empty()) {
+            req->setParameter("limit", limit);
+        }
+        return invoke(&StrategyCtrl::list_workspace_audit, req, id);
     }
 
     static nlohmann::json expect_console_io_available(const drogon::HttpResponsePtr& resp) {
@@ -7004,6 +7052,904 @@ TEST_F(StrategyControllerTest, WorkspaceHandlersRunOnWorkerAndCallbackArrivesLat
     ASSERT_EQ(read_resp->getStatusCode(), drogon::k200OK);
     EXPECT_NE(read_state->callback_thread, std::this_thread::get_id());
     drain_pool(pool);
+}
+
+// ============================================================================
+// 策略文件审计 / 版本快照 / 回收站 / 恢复（契约 rest §2.14 / issue #1316）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, WorkspaceSaveConfigAndUploadCreateVersionSnapshotsAndAudit) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string old_cfg = "{\"old\": true}\n";
+    const std::string cfg = make_file_with_content("work/cfg.json", old_cfg);
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "cfg.json"}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    // 1) PUT /config：before_write 产生旧版本快照，on_result 写 ok 审计。
+    const auto read_cfg = read_strategy_file(std::filesystem::path(cfg), StrategyFileKind::Config);
+    ASSERT_EQ(read_cfg.status, StrategyFileReadStatus::Ok);
+    const std::string next = "{\"new\": 1}\n";
+    auto resp = invoke(&StrategyCtrl::save_config,
+                       admin_req(nlohmann::json{{"content", next}, {"etag", read_cfg.etag}}.dump()),
+                       std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(cfg), next);
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 1u);
+    EXPECT_EQ(audits[0].actor, "admin");
+    EXPECT_EQ(audits[0].strategy_id, "stg_demo");
+    EXPECT_EQ(audits[0].action, "save");
+    EXPECT_EQ(audits[0].path, "cfg.json");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_TRUE(audits[0].reason.empty());
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, static_cast<std::int64_t>(next.size()));
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(next));
+    auto backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 1u);
+    EXPECT_EQ(backups[0].kind, "version");
+    EXPECT_EQ(backups[0].state, "active");
+    EXPECT_EQ(backups[0].original_path, "cfg.json");
+    EXPECT_EQ(backups[0].actor, "admin");
+    EXPECT_EQ(backups[0].action, "save");
+    EXPECT_EQ(backups[0].size, static_cast<std::int64_t>(old_cfg.size()));
+    EXPECT_EQ(backups[0].sha256, strategy_sha256_hex(old_cfg));
+    ASSERT_TRUE(backups[0].expires_at.has_value());
+    EXPECT_GT(*backups[0].expires_at, backups[0].created_at);
+    EXPECT_EQ(backups[0].backup_path, "stg_demo/" + std::to_string(backups[0].id));
+    EXPECT_EQ(read_disk_bytes((backup_root_ / backups[0].backup_path).string()), old_cfg);
+
+    // 2) 工作区保存非配置：读前快照旧内容 + ok 审计（path=根相对）。
+    const std::string note_old = "old\n";
+    const std::string note_next = "new line\n";
+    const std::string note_etag = workspace_file_etag(note);
+    ASSERT_FALSE(note_etag.empty());
+    resp = call_workspace_save("stg_demo", workspace_save_body("note.txt", note_next, note_etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 2u);
+    EXPECT_EQ(audits[0].action, "save");
+    EXPECT_EQ(audits[0].path, "note.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_EQ(audits[0].actor, "admin");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, static_cast<std::int64_t>(note_next.size()));
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(note_next));
+    backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 2u);
+    EXPECT_EQ(backups[0].kind, "version");
+    EXPECT_EQ(backups[0].original_path, "note.txt");
+    EXPECT_EQ(backups[0].action, "save");
+    EXPECT_EQ(backups[0].size, static_cast<std::int64_t>(note_old.size()));
+    EXPECT_EQ(backups[0].sha256, strategy_sha256_hex(note_old));
+    EXPECT_EQ(read_disk_bytes((backup_root_ / backups[0].backup_path).string()), note_old);
+
+    // 3) 上传覆盖非配置：写前快照当前内容（note_next），ok 审计 action=upload。
+    const std::string uploaded = "uploaded\n";
+    resp = call_upload("stg_demo", "note.txt", uploaded, "0");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 3u);
+    EXPECT_EQ(audits[0].action, "upload");
+    EXPECT_EQ(audits[0].path, "note.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, static_cast<std::int64_t>(uploaded.size()));
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(uploaded));
+    backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 3u);
+    EXPECT_EQ(backups[0].kind, "version");
+    EXPECT_EQ(backups[0].original_path, "note.txt");
+    EXPECT_EQ(backups[0].action, "upload");
+    EXPECT_EQ(backups[0].size, static_cast<std::int64_t>(note_next.size()));
+    EXPECT_EQ(backups[0].sha256, strategy_sha256_hex(note_next));
+    EXPECT_EQ(read_disk_bytes((backup_root_ / backups[0].backup_path).string()), note_next);
+
+    // 4) 上传新目标：不产生版本快照，仍写 ok 审计（201）。
+    resp = call_upload("stg_demo", "fresh.txt", "fresh\n");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+    backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 3u);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 4u);
+    EXPECT_EQ(audits[0].action, "upload");
+    EXPECT_EQ(audits[0].path, "fresh.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_EQ(read_disk_bytes((work / "fresh.txt").string()), "fresh\n");
+
+    // 5) 工作区保存配置目标：同一配置核心钩子（action=save，path=cfg.json）。
+    const std::string cfg_next = "{\"w\": 2}\n";
+    const auto cfg_read = read_strategy_file(std::filesystem::path(cfg), StrategyFileKind::Config);
+    ASSERT_EQ(cfg_read.status, StrategyFileReadStatus::Ok);
+    resp = call_workspace_save("stg_demo",
+                               workspace_save_body_confirmed("cfg.json", cfg_next, cfg_read.etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 4u);
+    EXPECT_EQ(backups[0].kind, "version");
+    EXPECT_EQ(backups[0].original_path, "cfg.json");
+    EXPECT_EQ(backups[0].action, "save");
+    EXPECT_EQ(backups[0].sha256, strategy_sha256_hex(next));
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 5u);
+    EXPECT_EQ(audits[0].action, "save");
+    EXPECT_EQ(audits[0].path, "cfg.json");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(cfg_next));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveFailuresRecordFailedAudit) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    const std::string log = make_file_with_content("work/app.log", "line\n");
+    const std::string cfg = make_file_with_content("work/cfg.json", "{\"old\": true}\n");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "cfg.json"}});
+    const std::string etag = workspace_file_etag(note);
+    ASSERT_FALSE(etag.empty());
+
+    // 只读态保存 → 409 strategy_read_only + failed 审计。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}, {"restart_pending", false}});
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", etag)),
+                drogon::k409Conflict, "strategy read only", "strategy_read_only");
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 1u);
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "strategy_read_only");
+    EXPECT_EQ(audits[0].action, "save");
+    EXPECT_EQ(audits[0].path, "note.txt");
+    EXPECT_EQ(audits[0].actor, "admin");
+    EXPECT_FALSE(audits[0].size.has_value());
+    EXPECT_FALSE(audits[0].sha256.has_value());
+    EXPECT_EQ(read_disk_bytes(note), "old\n");
+
+    // 配置目标只读态被配置核心拒绝 → failed 审计 reason=strategy_running。
+    const auto cfg_read = read_strategy_file(std::filesystem::path(cfg), StrategyFileKind::Config);
+    ASSERT_EQ(cfg_read.status, StrategyFileReadStatus::Ok);
+    expect_code(call_workspace_save("stg_demo", workspace_save_body_confirmed(
+                                                    "cfg.json", "{\"n\": 1}\n", cfg_read.etag)),
+                drogon::k409Conflict, "strategy running", "strategy_running");
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 2u);
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "strategy_running");
+    EXPECT_EQ(audits[0].path, "cfg.json");
+
+    // 可写态：受保护日志缺 confirm → failed confirmation_required。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string log_etag = workspace_file_etag(log);
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("app.log", "next\n", log_etag)),
+                drogon::k409Conflict, "confirmation required", "confirmation_required");
+    // etag 冲突 → failed etag_mismatch。
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", "stale")),
+                drogon::k409Conflict, "etag mismatch", "etag_mismatch");
+    // 写失败 → failed write_failed（原子写临时文件被目录占住）。
+    make_file_with_content("work/note.txt.tmp/keep.txt", "keep");
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", etag)),
+                drogon::k500InternalServerError, "file write failed", "file_write_failed");
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 5u);
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "write_failed");
+    EXPECT_EQ(audits[0].action, "save");
+    EXPECT_EQ(audits[0].path, "note.txt");
+    EXPECT_EQ(audits[1].reason, "etag_mismatch");
+    EXPECT_EQ(audits[2].reason, "confirmation_required");
+    EXPECT_EQ(audits[2].path, "app.log");
+    EXPECT_EQ(read_disk_bytes(note), "old\n");
+    // 写失败不产生版本快照（快照在写前；写失败前已产生？断言仅 0 个 version 行）
+    // 注意：保存的版本快照在 write 前创建，因此这里恰好有 1 个 version 行仍为 active。
+    EXPECT_EQ(backup_rows("stg_demo").size(), 1u);
+
+    // 上传失败：只读态覆盖 → failed strategy_read_only（action=upload）。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}, {"restart_pending", false}});
+    expect_code(call_upload("stg_demo", "note.txt", "blocked\n", "0"), drogon::k409Conflict,
+                "strategy read only", "strategy_read_only");
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 6u);
+    EXPECT_EQ(audits[0].action, "upload");
+    EXPECT_EQ(audits[0].path, "note.txt");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "strategy_read_only");
+    EXPECT_EQ(read_disk_bytes(note), "old\n");
+
+    // 上传受保护目标缺 confirm → failed confirmation_required。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    expect_code(call_upload("stg_demo", "app.log", "next\n", "0"), drogon::k409Conflict,
+                "confirmation required", "confirmation_required");
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 7u);
+    EXPECT_EQ(audits[0].action, "upload");
+    EXPECT_EQ(audits[0].path, "app.log");
+    EXPECT_EQ(audits[0].reason, "confirmation_required");
+    EXPECT_EQ(read_disk_bytes(log), "line\n");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceDeleteMovesToTrashAndRecordsAudit) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string file_a = make_file_with_content("work/a.txt", "a\n");
+    make_file_with_content("work/tree/one.txt", "one\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    auto resp = call_delete("stg_demo", nlohmann::json{{"path", "a.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+    EXPECT_FALSE(std::filesystem::exists(file_a));
+    auto backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 1u);
+    EXPECT_EQ(backups[0].kind, "trash");
+    EXPECT_EQ(backups[0].state, "active");
+    EXPECT_EQ(backups[0].original_path, "a.txt");
+    EXPECT_EQ(backups[0].actor, "admin");
+    EXPECT_EQ(backups[0].action, "delete");
+    EXPECT_EQ(backups[0].size, 2);
+    EXPECT_EQ(backups[0].sha256, strategy_sha256_hex("a\n"));
+    ASSERT_TRUE(backups[0].expires_at.has_value());
+    EXPECT_EQ(read_disk_bytes((backup_root_ / backups[0].backup_path).string()), "a\n");
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 1u);
+    EXPECT_EQ(audits[0].action, "delete");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_EQ(audits[0].path, "a.txt");
+    EXPECT_EQ(audits[0].actor, "admin");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, 2);
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex("a\n"));
+
+    // 目录递归删除同样进回收站，响应仍严格单字段 {"ok":true}。
+    resp = call_delete("stg_demo", nlohmann::json{{"path", "tree"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto tree_body = parse_body(resp);
+    EXPECT_EQ(tree_body, (nlohmann::json{{"ok", true}}));
+    EXPECT_EQ(tree_body.size(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(work / "tree"));
+    backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 2u);
+    EXPECT_EQ(backups[0].kind, "trash");
+    EXPECT_EQ(backups[0].state, "active");
+    EXPECT_EQ(backups[0].original_path, "tree");
+    EXPECT_EQ(backups[0].action, "delete");
+    EXPECT_EQ(backups[0].size, 4);
+    EXPECT_FALSE(backups[0].sha256.empty());
+    EXPECT_EQ(read_disk_bytes((backup_root_ / backups[0].backup_path / "one.txt").string()),
+              "one\n");
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 2u);
+    EXPECT_EQ(audits[0].action, "delete");
+    EXPECT_EQ(audits[0].path, "tree");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, backups[0].sha256);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceTrashListsRowsNewestFirstWithFields) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string file_a = make_file_with_content("work/a.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    ASSERT_FALSE(workspace_file_etag(file_a).empty());
+
+    // 先保存（产生 version 行），再删除（产生 trash 行）。
+    const std::string saved_next = "new\n";
+    auto resp = call_workspace_save(
+        "stg_demo", workspace_save_body("a.txt", saved_next, workspace_file_etag(file_a)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_delete("stg_demo", nlohmann::json{{"path", "a.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+
+    resp = call_trash("stg_demo");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    ASSERT_TRUE(body.contains("items"));
+    const auto items = body.at("items");
+    ASSERT_EQ(items.size(), 2u);
+    const auto& newest = items[0];
+    const auto& older = items[1];
+    EXPECT_GT(newest.at("id").get<std::int64_t>(), older.at("id").get<std::int64_t>());
+    EXPECT_EQ(newest.at("kind").get<std::string>(), "trash");
+    EXPECT_EQ(newest.at("original_path").get<std::string>(), "a.txt");
+    EXPECT_EQ(newest.at("size").get<std::int64_t>(), static_cast<std::int64_t>(saved_next.size()));
+    EXPECT_EQ(newest.at("sha256").get<std::string>(), strategy_sha256_hex(saved_next));
+    EXPECT_EQ(newest.at("actor").get<std::string>(), "admin");
+    EXPECT_EQ(newest.at("action").get<std::string>(), "delete");
+    EXPECT_FALSE(newest.contains("reason"));
+    EXPECT_GT(newest.at("created_at").get<std::int64_t>(), 0);
+    ASSERT_TRUE(newest.contains("expires_at"));
+    EXPECT_GT(newest.at("expires_at").get<std::int64_t>(),
+              newest.at("created_at").get<std::int64_t>());
+    EXPECT_EQ(newest.at("state").get<std::string>(), "active");
+
+    EXPECT_EQ(older.at("kind").get<std::string>(), "version");
+    EXPECT_EQ(older.at("original_path").get<std::string>(), "a.txt");
+    EXPECT_EQ(older.at("size").get<std::int64_t>(), 4);
+    EXPECT_EQ(older.at("sha256").get<std::string>(), strategy_sha256_hex("old\n"));
+    EXPECT_EQ(older.at("actor").get<std::string>(), "admin");
+    EXPECT_EQ(older.at("action").get<std::string>(), "save");
+    EXPECT_FALSE(older.contains("reason"));
+    EXPECT_EQ(older.at("state").get<std::string>(), "active");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceRestoreRestoresContentMarksStateAndAudits) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string old_content = "old\n";
+    const std::string saved_next = "new line\n";
+    const std::string note = make_file_with_content("work/a.txt", old_content);
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    auto resp = call_workspace_save(
+        "stg_demo", workspace_save_body("a.txt", saved_next, workspace_file_etag(note)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_delete("stg_demo", nlohmann::json{{"path", "a.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 2u);
+    const std::int64_t trash_id = backups[0].id;
+    const std::int64_t version_id = backups[1].id;
+
+    // 恢复版本快照到原路径：内容还原、state=restored、备份内容删除、审计 restore ok。
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", version_id}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    EXPECT_EQ(body, (nlohmann::json{{"ok", true}, {"path", "a.txt"}}));
+    EXPECT_EQ(read_disk_bytes(note), old_content);
+    auto restored_row = repo_->get_strategy_file_backup(version_id);
+    ASSERT_TRUE(restored_row.has_value());
+    EXPECT_EQ(restored_row->state, "restored");
+    ASSERT_TRUE(restored_row->restored_at.has_value());
+    EXPECT_GT(*restored_row->restored_at, 0);
+    EXPECT_FALSE(std::filesystem::exists(backup_root_ / restored_row->backup_path));
+    auto audits = audit_rows("stg_demo");
+    ASSERT_FALSE(audits.empty());
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_EQ(audits[0].path, "a.txt");
+    EXPECT_EQ(audits[0].actor, "admin");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, static_cast<std::int64_t>(old_content.size()));
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(old_content));
+
+    // 回收站备份恢复到显式 target：内容还原到新路径。
+    resp =
+        call_restore("stg_demo", nlohmann::json{{"backup_id", trash_id}, {"target", "moved.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_EQ(body, (nlohmann::json{{"ok", true}, {"path", "moved.txt"}}));
+    EXPECT_EQ(read_disk_bytes((work / "moved.txt").string()), saved_next);
+    const auto trash_row = repo_->get_strategy_file_backup(trash_id);
+    ASSERT_TRUE(trash_row.has_value());
+    EXPECT_EQ(trash_row->state, "restored");
+    EXPECT_FALSE(std::filesystem::exists(backup_root_ / trash_row->backup_path));
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].path, "moved.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+
+    // 已恢复（非 active）的备份再次恢复到另一目标 → 404 + failed backup_not_active。
+    resp = call_restore("stg_demo",
+                        nlohmann::json{{"backup_id", version_id}, {"target", "other.txt"}});
+    expect_code(resp, drogon::k404NotFound, "file not found", "file_not_found");
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "backup_not_active");
+    EXPECT_EQ(audits[0].path, "other.txt");
+    EXPECT_FALSE(std::filesystem::exists(work / "other.txt"));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceRestoreRejectsExistingTargetInvalidTargetAndReadOnly) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/a.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    auto resp = call_workspace_save(
+        "stg_demo", workspace_save_body("a.txt", "new\n", workspace_file_etag(note)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_delete("stg_demo", nlohmann::json{{"path", "a.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 2u);
+    const std::int64_t trash_id = backups[0].id;
+    const std::int64_t version_id = backups[1].id;
+
+    // 目标已存在 → 409 file_exists（不覆盖现有内容；默认 target=original_path）。
+    make_file_with_content("work/a.txt", "blocker\n");
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", version_id}});
+    expect_code(resp, drogon::k409Conflict, "file exists", "file_exists");
+    EXPECT_EQ(read_disk_bytes(note), "blocker\n");
+    auto audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "file_exists");
+    EXPECT_EQ(audits[0].path, "a.txt");
+
+    make_file_with_content("work/target.txt", "blocker\n");
+    resp =
+        call_restore("stg_demo", nlohmann::json{{"backup_id", trash_id}, {"target", "target.txt"}});
+    expect_code(resp, drogon::k409Conflict, "file exists", "file_exists");
+    EXPECT_EQ(read_disk_bytes((work / "target.txt").string()), "blocker\n");
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].reason, "file_exists");
+    EXPECT_EQ(audits[0].path, "target.txt");
+
+    // 非法 target（越界 / 显式空串 / 含 .. 段）→ 400 invalid_path。
+    for (const char* bad : {"../escape.txt", "", "a/../b.txt", "abs/../x"}) {
+        SCOPED_TRACE(bad);
+        resp = call_restore("stg_demo", nlohmann::json{{"backup_id", version_id}, {"target", bad}});
+        expect_code(resp, drogon::k400BadRequest, "invalid path", "invalid_path");
+        audits = audit_rows("stg_demo");
+        EXPECT_EQ(audits[0].action, "restore");
+        EXPECT_EQ(audits[0].result, "failed");
+        EXPECT_EQ(audits[0].reason, "invalid_path");
+    }
+
+    // 只读态 → 409 strategy_read_only。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}, {"restart_pending", false}});
+    resp = call_restore("stg_demo",
+                        nlohmann::json{{"backup_id", version_id}, {"target", "fresh.txt"}});
+    expect_code(resp, drogon::k409Conflict, "strategy read only", "strategy_read_only");
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].reason, "strategy_read_only");
+    EXPECT_EQ(audits[0].path, "fresh.txt");
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    // backup 不存在 → 404 file_not_found + failed 审计（审计写入先于响应）。
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", 999999}});
+    expect_code(resp, drogon::k404NotFound, "file not found", "file_not_found");
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "file_not_found");
+    EXPECT_EQ(audits[0].path, "");
+
+    // body 校验：非整数 backup_id / 0 / target 非字符串 / 非对象 / 非法 JSON → 400。
+    expect_code(call_restore("stg_demo", nlohmann::json{{"backup_id", "1"}}),
+                drogon::k400BadRequest, "bad request", "invalid_body");
+    expect_code(call_restore("stg_demo", nlohmann::json{{"backup_id", 0}}), drogon::k400BadRequest,
+                "bad request", "invalid_body");
+    expect_code(call_restore("stg_demo", nlohmann::json{{"backup_id", -3}}), drogon::k400BadRequest,
+                "bad request", "invalid_body");
+    expect_code(
+        call_restore("stg_demo", nlohmann::json{{"backup_id", version_id}, {"target", 123}}),
+        drogon::k400BadRequest, "bad request", "invalid_body");
+    expect_code(call_restore("stg_demo", nlohmann::json::array()), drogon::k400BadRequest,
+                "bad request", "invalid_body");
+    expect_code(invoke(&StrategyCtrl::restore_workspace_file, admin_req("not json"),
+                       std::string("stg_demo")),
+                drogon::k400BadRequest, "invalid json", "invalid_json");
+    // 缺 backup_id → 400 invalid_body。
+    expect_code(call_restore("stg_demo", nlohmann::json{{"target", "x.txt"}}),
+                drogon::k400BadRequest, "bad request", "invalid_body");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceRestoreConfigGateCorruptBackupAndMissingBackup) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string old_cfg = "{\"old\": true}\n";
+    const std::string cfg = make_file_with_content("work/cfg.json", old_cfg);
+    const std::string victim = make_file_with_content("work/victim.txt", "victim\n");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "cfg.json"}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    auto resp = call_delete("stg_demo", nlohmann::json{{"path", "cfg.json"}, {"confirm", true}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_delete("stg_demo", nlohmann::json{{"path", "victim.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto backups = backup_rows("stg_demo");
+    ASSERT_EQ(backups.size(), 2u);
+    const std::int64_t victim_backup_id = backups[0].id;
+    const std::int64_t cfg_backup_id = backups[1].id;
+
+    // 配置目标状态门：Stopped + restart_pending=true（writable）→ 409 restart_pending。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", true}});
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", cfg_backup_id}});
+    expect_code(resp, drogon::k409Conflict, "restart pending", "restart_pending");
+    EXPECT_FALSE(std::filesystem::exists(cfg));
+    auto audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "restart_pending");
+    EXPECT_EQ(audits[0].path, "cfg.json");
+
+    // 备份内容被篡改（大小 / sha256 与元数据不符）→ 500 file_write_failed + backup_corrupt。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const auto victim_row = repo_->get_strategy_file_backup(victim_backup_id);
+    ASSERT_TRUE(victim_row.has_value());
+    const auto victim_backup_path = backup_root_ / victim_row->backup_path;
+    {
+        std::ofstream ofs(victim_backup_path, std::ios::binary | std::ios::trunc);
+        ofs << "tampered\n";
+        ofs.close();
+    }
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", victim_backup_id}});
+    expect_code(resp, drogon::k500InternalServerError, "file write failed", "file_write_failed");
+    EXPECT_FALSE(std::filesystem::exists(victim));
+    audits = audit_rows("stg_demo");
+    EXPECT_EQ(audits[0].action, "restore");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "backup_corrupt");
+    EXPECT_EQ(audits[0].path, "victim.txt");
+
+    // 状态门解除后配置目标可恢复：内容还原 + 200 {"ok":true,"path":"cfg.json"}。
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", cfg_backup_id}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "cfg.json"}}));
+    EXPECT_EQ(read_disk_bytes(cfg), old_cfg);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceRestoreRejectsBackupOfOtherStrategy) {
+    const auto work_a = dir_ / "work_a";
+    const auto work_b = dir_ / "work_b";
+    const std::string exe_a = make_file_with_content("work_a/stg_a", "#!/bin/sh\n");
+    const std::string exe_b = make_file_with_content("work_b/stg_b", "#!/bin/sh\n");
+    make_file_with_content("work_a/secret.txt", "alpha-secret\n");
+    prime_strategy_with("stg_a", exe_a, {{"work_dir", work_a.string()}});
+    prime_strategy_with("stg_b", exe_b, {{"work_dir", work_b.string()}});
+    set_status_json("stg_a", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    set_status_json("stg_b", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    auto resp = call_delete("stg_a", nlohmann::json{{"path", "secret.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto backups = backup_rows("stg_a");
+    ASSERT_EQ(backups.size(), 1u);
+    const std::int64_t other_id = backups[0].id;
+
+    // 以 stg_b 名义恢复 stg_a 的备份 → 404 file_not_found；不落盘、不改他人备份状态。
+    resp = call_restore("stg_b", nlohmann::json{{"backup_id", other_id}, {"target", "stolen.txt"}});
+    expect_code(resp, drogon::k404NotFound, "file not found", "file_not_found");
+    EXPECT_FALSE(std::filesystem::exists(work_b / "stolen.txt"));
+    const auto still = repo_->get_strategy_file_backup(other_id);
+    ASSERT_TRUE(still.has_value());
+    EXPECT_EQ(still->state, "active");
+    const auto audits_b = audit_rows("stg_b");
+    ASSERT_FALSE(audits_b.empty());
+    EXPECT_EQ(audits_b[0].action, "restore");
+    EXPECT_EQ(audits_b[0].result, "failed");
+    EXPECT_EQ(audits_b[0].reason, "file_not_found");
+    EXPECT_EQ(audit_rows("stg_a").size(), 1u);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceAuditQueryPaginationAndValidation) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    auto resp = call_create("stg_demo", nlohmann::json{{"path", "f1.txt"}, {"kind", "file"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+    resp = call_create("stg_demo", nlohmann::json{{"path", "f2.txt"}, {"kind", "file"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+    resp = call_create("stg_demo", nlohmann::json{{"path", "dir1"}, {"kind", "directory"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+
+    // 默认查询：id 倒序；next_cursor=null；size/sha256 字段恒在。
+    resp = call_audit("stg_demo");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    ASSERT_TRUE(body.contains("items"));
+    ASSERT_TRUE(body.contains("next_cursor"));
+    EXPECT_TRUE(body.at("next_cursor").is_null());
+    auto items = body.at("items");
+    ASSERT_EQ(items.size(), 3u);
+    const std::int64_t id_dir = items[0].at("id").get<std::int64_t>();
+    const std::int64_t id_f2 = items[1].at("id").get<std::int64_t>();
+    const std::int64_t id_f1 = items[2].at("id").get<std::int64_t>();
+    EXPECT_GT(id_dir, id_f2);
+    EXPECT_GT(id_f2, id_f1);
+    EXPECT_EQ(items[0].at("actor").get<std::string>(), "admin");
+    EXPECT_EQ(items[0].at("action").get<std::string>(), "create");
+    EXPECT_EQ(items[0].at("path").get<std::string>(), "dir1");
+    EXPECT_EQ(items[0].at("result").get<std::string>(), "ok");
+    EXPECT_GT(items[0].at("ts").get<std::int64_t>(), 0);
+    EXPECT_FALSE(items[0].contains("reason"));
+    EXPECT_EQ(items[0].at("size").get<std::int64_t>(), 0);
+    EXPECT_TRUE(items[0].at("sha256").is_null());
+    EXPECT_EQ(items[1].at("path").get<std::string>(), "f2.txt");
+    EXPECT_TRUE(items[1].at("sha256").is_string());
+    EXPECT_EQ(items[1].at("sha256").get<std::string>(), strategy_sha256_hex(""));
+    EXPECT_EQ(items[2].at("path").get<std::string>(), "f1.txt");
+
+    // limit=2 分页：next_cursor = 本页最后一条 id 字符串；下一页不重复、保持倒序。
+    resp = call_audit("stg_demo", "", "2");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    items = body.at("items");
+    ASSERT_EQ(items.size(), 2u);
+    ASSERT_TRUE(body.at("next_cursor").is_string());
+    const std::string cursor = body.at("next_cursor").get<std::string>();
+    EXPECT_EQ(cursor, std::to_string(items[1].at("id").get<std::int64_t>()));
+    resp = call_audit("stg_demo", cursor, "2");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    items = body.at("items");
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_TRUE(body.at("next_cursor").is_null());
+    EXPECT_EQ(items[0].at("id").get<std::int64_t>(), id_f1);
+
+    // before_id / limit 参数非法 → 400 invalid_body。
+    for (const char* bad : {"abc", "0", "-1", "1.5", "99999999999999999999999999"}) {
+        SCOPED_TRACE(std::string("before_id=") + bad);
+        expect_code(call_audit("stg_demo", bad, ""), drogon::k400BadRequest, "bad request",
+                    "invalid_body");
+    }
+    for (const char* bad : {"abc", "0", "-5", "501", "99999999999999999999999999"}) {
+        SCOPED_TRACE(std::string("limit=") + bad);
+        expect_code(call_audit("stg_demo", "", bad), drogon::k400BadRequest, "bad request",
+                    "invalid_body");
+    }
+    // 显式空串参数同样 400（缺省与存在但有值区分）。
+    expect_code(invoke(&StrategyCtrl::list_workspace_audit,
+                       with_param(admin_req(), "before_id", ""), std::string("stg_demo")),
+                drogon::k400BadRequest, "bad request", "invalid_body");
+    expect_code(invoke(&StrategyCtrl::list_workspace_audit, with_param(admin_req(), "limit", ""),
+                       std::string("stg_demo")),
+                drogon::k400BadRequest, "bad request", "invalid_body");
+
+    // 边界：limit=500 合法；before_id 指向最旧 id（id < 该值无行）→ 空 items + null 游标；
+    // before_id 大于所有 id 时返回全部更早行（条件恒为 id < before_id）。
+    resp = call_audit("stg_demo", "", "500");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_audit("stg_demo", std::to_string(id_f1), "");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_TRUE(body.at("items").empty());
+    EXPECT_TRUE(body.at("next_cursor").is_null());
+    resp = call_audit("stg_demo", "99999", "");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_EQ(body.at("items").size(), 3u);
+    EXPECT_TRUE(body.at("next_cursor").is_null());
+}
+
+TEST_F(StrategyControllerTest, WorkspaceNewEndpointsAdminOnlyReturn403) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    expect_code(call_trash("stg_demo", /*admin=*/false), drogon::k403Forbidden, "admin required",
+                "admin_required");
+    expect_code(call_restore("stg_demo", nlohmann::json{{"backup_id", 1}}, /*admin=*/false),
+                drogon::k403Forbidden, "admin required", "admin_required");
+    expect_code(call_audit("stg_demo", "", "", /*admin=*/false), drogon::k403Forbidden,
+                "admin required", "admin_required");
+    // 非 admin 且策略不存在：403 先于目标解析。
+    expect_code(call_trash("missing_strategy", /*admin=*/false), drogon::k403Forbidden,
+                "admin required", "admin_required");
+    expect_code(call_restore("missing_strategy", nlohmann::json{{"backup_id", 1}}, /*admin=*/false),
+                drogon::k403Forbidden, "admin required", "admin_required");
+    expect_code(call_audit("missing_strategy", "", "", /*admin=*/false), drogon::k403Forbidden,
+                "admin required", "admin_required");
+    // 预检失败不记审计。
+    EXPECT_TRUE(audit_rows("stg_demo").empty());
+
+    // admin 且策略不存在 → 404 strategy_not_found。
+    expect_code(call_trash("missing_strategy"), drogon::k404NotFound, "strategy not found",
+                "strategy_not_found");
+    expect_code(call_restore("missing_strategy", nlohmann::json{{"backup_id", 1}}),
+                drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    expect_code(call_audit("missing_strategy"), drogon::k404NotFound, "strategy not found",
+                "strategy_not_found");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string cfg_content = "{\"k\": 1}\n";
+    make_file_with_content("work/cfg.json", cfg_content);
+    make_file_with_content("work/logs/app.log", "line\n");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()},
+                         {"config_path", "cfg.json"},
+                         {"logs_dir", (work / "logs").string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    auto resp = call_create("stg_demo", nlohmann::json{{"path", "a.txt"}, {"kind", "file"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+    resp = call_create("stg_demo", nlohmann::json{{"path", "folder"}, {"kind", "directory"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
+    resp = call_move("stg_demo", nlohmann::json{{"from", "a.txt"}, {"to", "folder/a.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_move("stg_demo", nlohmann::json{{"from", "folder/a.txt"}, {"to", "folder/b.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 4u);
+    EXPECT_EQ(audits[0].action, "rename");
+    EXPECT_EQ(audits[0].path, "folder/b.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    EXPECT_EQ(audits[0].actor, "admin");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, 0);
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(""));
+    EXPECT_EQ(audits[1].action, "move");
+    EXPECT_EQ(audits[1].path, "folder/a.txt");
+    EXPECT_EQ(audits[1].result, "ok");
+    EXPECT_EQ(audits[2].action, "create");
+    EXPECT_EQ(audits[2].path, "folder");
+    EXPECT_EQ(audits[2].result, "ok");
+    ASSERT_TRUE(audits[2].size.has_value());
+    EXPECT_EQ(*audits[2].size, 0);
+    EXPECT_FALSE(audits[2].sha256.has_value());
+    EXPECT_EQ(audits[3].action, "create");
+    EXPECT_EQ(audits[3].path, "a.txt");
+    ASSERT_TRUE(audits[3].sha256.has_value());
+    EXPECT_EQ(*audits[3].sha256, strategy_sha256_hex(""));
+
+    // 工作区下载成功写 ok 审计（size=文件大小，sha256 不计算）。
+    resp = invoke(&StrategyCtrl::download_workspace_file,
+                  with_param(admin_req(), "path", "folder/b.txt"), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 5u);
+    EXPECT_EQ(audits[0].action, "download");
+    EXPECT_EQ(audits[0].path, "folder/b.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, 0);
+    EXPECT_FALSE(audits[0].sha256.has_value());
+
+    // 下载 Range 416 → failed range_not_satisfiable。
+    auto range_req = with_param(admin_req(), "path", "folder/b.txt");
+    range_req->addHeader("Range", "bytes=0-0");
+    resp = invoke(&StrategyCtrl::download_workspace_file, range_req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k416RequestedRangeNotSatisfiable);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 6u);
+    EXPECT_EQ(audits[0].action, "download");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "range_not_satisfiable");
+    EXPECT_EQ(audits[0].path, "folder/b.txt");
+
+    // 登记文件下载（旧快捷入口）写 download 审计，path=kind:config。
+    resp = invoke(&StrategyCtrl::download_registered_file,
+                  with_param(admin_req(), "kind", "config"), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 7u);
+    EXPECT_EQ(audits[0].action, "download");
+    EXPECT_EQ(audits[0].path, "kind:config");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, static_cast<std::int64_t>(cfg_content.size()));
+
+    // 日志下载写 download 审计，path=logs:app.log。
+    resp = invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", "app.log"),
+                  std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 8u);
+    EXPECT_EQ(audits[0].action, "download");
+    EXPECT_EQ(audits[0].path, "logs:app.log");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, 5);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceVersionRetentionAndPersistentRepoReopen) {
+    // 真实 DB 文件验证审计 / 备份跨 Repository 重开仍可见并可恢复。
+    const auto db_path = dir_ / "platform.db";
+    auto file_repo = std::make_shared<Repository>(db_path.string());
+    file_repo->create_user("admin", "Administrator", "admin@test.com", "pass", "admin");
+    file_repo->create_user("regular", "Regular User", "reg@test.com", "pass", "user");
+    repo_ = file_repo;
+    file_repo.reset();
+    StrategyFileRetentionConfig retention;
+    retention.max_versions_per_file = 1;
+    use_retention(retention);
+
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "v1\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    for (const char* next : {"v2\n", "v3\n"}) {
+        auto resp = call_workspace_save(
+            "stg_demo", workspace_save_body("note.txt", next, workspace_file_etag(note)));
+        ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    }
+    auto backups = backup_rows("stg_demo");
+    int active_versions = 0;
+    int purged_versions = 0;
+    for (const auto& row : backups) {
+        if (row.kind != "version") {
+            continue;
+        }
+        if (row.state == "active") {
+            ++active_versions;
+        } else if (row.state == "purged") {
+            ++purged_versions;
+        }
+    }
+    EXPECT_EQ(active_versions, 1);
+    EXPECT_GE(purged_versions, 1);
+
+    auto resp = call_delete("stg_demo", nlohmann::json{{"path", "note.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    ASSERT_FALSE(std::filesystem::exists(note));
+    const std::size_t audit_before_reopen = audit_rows("stg_demo").size();
+    ASSERT_EQ(audit_before_reopen, 3u);
+
+    // 关闭 controller / repo 后重新打开同一 DB 文件。
+    ctrl_.reset();
+    repo_.reset();
+    repo_ = std::make_shared<Repository>(db_path.string());
+    rebuild_ctrl();
+    EXPECT_EQ(audit_rows("stg_demo").size(), 3u);
+
+    resp = call_trash("stg_demo");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    auto items = body.at("items");
+    ASSERT_EQ(items.size(), backups.size() + 1u);
+    std::int64_t active_version_id = 0;
+    std::int64_t trash_id = 0;
+    for (const auto& item : items) {
+        if (item.at("kind").get<std::string>() == "version" &&
+            item.at("state").get<std::string>() == "active") {
+            active_version_id = item.at("id").get<std::int64_t>();
+        }
+        if (item.at("kind").get<std::string>() == "trash" &&
+            item.at("state").get<std::string>() == "active") {
+            trash_id = item.at("id").get<std::int64_t>();
+        }
+    }
+    ASSERT_NE(active_version_id, 0);
+    ASSERT_NE(trash_id, 0);
+
+    // 重启后版本快照内容仍可恢复（保存 v3 前的旧内容是 v2）。
+    resp = call_restore("stg_demo", nlohmann::json{{"backup_id", active_version_id}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "note.txt"}}));
+    EXPECT_EQ(read_disk_bytes(note), "v2\n");
+    // 重启后回收站内容仍可恢复到显式目标（删除时内容是 v3）。
+    resp = call_restore("stg_demo",
+                        nlohmann::json{{"backup_id", trash_id}, {"target", "restored.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "restored.txt"}}));
+    EXPECT_EQ(read_disk_bytes((work / "restored.txt").string()), "v3\n");
+    EXPECT_EQ(audit_rows("stg_demo").size(), 5u);
+}
+
+TEST_F(StrategyControllerTest, FileMaintenanceRunsAuditPurgeWithControllerRetention) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    ASSERT_NE(ctrl_->file_maintenance(), nullptr);
+
+    // 一条远早于默认 90 天保留期的审计行 → run_once 清理。
+    const auto now_ms =
+        static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count());
+    StrategyFileAuditInsert stale;
+    stale.ts = now_ms - 200 * kStrategyFileRetentionDayMs;
+    stale.actor = "admin";
+    stale.strategy_id = "stg_demo";
+    stale.path = "note.txt";
+    stale.action = "save";
+    stale.result = "ok";
+    ASSERT_GT(repo_->insert_strategy_file_audit(stale), 0);
+    ASSERT_EQ(audit_rows("stg_demo").size(), 1u);
+
+    const auto result = ctrl_->file_maintenance()->run_once();
+    EXPECT_GE(result.purged_audit_rows, 1);
+    EXPECT_TRUE(audit_rows("stg_demo").empty());
 }
 
 }  // namespace

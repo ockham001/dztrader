@@ -22,12 +22,20 @@ constexpr const char* kDefaultAdminPassword = "88888888";
 constexpr const char* kDefaultPasswordWarningMessage =
     "系统正在使用默认管理员密码，存在安全风险，请尽快修改密码";
 
-/// 策略文件工作区 / 传输配置（契约 rest §2.14 / ADR 0099，issue #1315）。
+/// 策略文件工作区 / 传输配置（契约 rest §2.14 / ADR 0099，issue #1315 / #1316）。
 /// `max_concurrent_transfers`：1..64（默认 2）；`transfer_timeout_sec`：1..3600（默认 120）；
+/// `max_versions_per_file`：0..100（默认 5，0 = 不留版本）；`version_retention_days`：1..3650
+/// （默认 30）；`audit_retention_days`：1..3650（默认 90）；
 /// 仅配置文件可改，不暴露到 `/api/settings/webui` 写入面（进程启动读取）。
 struct StrategyFilesConfig {
     std::size_t max_concurrent_transfers = 2;
     int transfer_timeout_sec = 120;
+    /// 每个文件保留的活跃版本快照上限（0 = 不留版本）；超量时最旧版本被清理。
+    int max_versions_per_file = 5;
+    /// 版本快照 / 回收站备份的保留天数（1..3650）。
+    int version_retention_days = 30;
+    /// 策略文件审计行保留天数（1..3650）。
+    int audit_retention_days = 90;
 };
 
 struct WebuiConfig {

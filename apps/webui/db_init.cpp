@@ -100,6 +100,43 @@ INSERT OR IGNORE INTO security_config (key, value) VALUES
     ('lockout_duration_sec', '900');
 )";
 
+// 策略文件工作区审计 / 备份元数据两表（契约 rest §2.14 / issue #1316）：文件内容永不进
+// SQLite，备份内容落在独立备份区；本段建表与索引幂等，旧库升级时 CREATE IF NOT EXISTS 补齐。
+constexpr const char* STRATEGY_FILE_SCHEMA_SQL = R"(
+CREATE TABLE IF NOT EXISTS strategy_file_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    action TEXT NOT NULL,
+    size INTEGER,
+    sha256 TEXT,
+    result TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_file_audit_strategy_ts ON strategy_file_audit(strategy_id, ts);
+CREATE INDEX IF NOT EXISTS idx_strategy_file_audit_ts ON strategy_file_audit(ts);
+CREATE TABLE IF NOT EXISTS strategy_file_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    original_path TEXT NOT NULL,
+    backup_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    state TEXT NOT NULL,
+    restored_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_file_backups_strategy_created ON strategy_file_backups(strategy_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_strategy_file_backups_state_expires ON strategy_file_backups(state, expires_at);
+)";
+
 }  // anonymous namespace
 
 void run_schema(sqlite3* db) {
@@ -346,6 +383,17 @@ void run_schema(sqlite3* db) {
             throw std::runtime_error(std::string("failed to drop legacy table: ") + err);
         }
         spdlog::info("legacy permission table dropped if present");
+    }
+
+    // 策略文件工作区审计 / 备份元数据表（issue #1316）：幂等建表与索引；失败让启动明确失败，
+    // 避免审计/备份功能落到缺表的库上。
+    {
+        rc = sqlite3_exec(db, STRATEGY_FILE_SCHEMA_SQL, nullptr, nullptr, &err_msg);
+        if (rc != SQLITE_OK) {
+            const std::string err = err_msg ? err_msg : "unknown";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("failed to create strategy file tables: " + err);
+        }
     }
 
     // Migration: drop legacy market_source_schedules table and market_sources.auto_login column.

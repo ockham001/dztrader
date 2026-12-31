@@ -5,11 +5,17 @@ import { describe, it, expect } from 'vitest'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import {
   formatStrategyFileMtime,
+  strategyFileAuditActionText,
+  strategyFileAuditReasonText,
+  strategyFileAuditResultText,
   strategyFileBaseName,
+  strategyFileBackupKindText,
+  strategyFileBackupStateText,
   strategyFileErrorText,
   strategyFileOperationErrorText,
   strategyFileReadOnlyReasonText,
   strategyFileSaveErrorText,
+  strategyFileShortSha,
   strategyFileTypeText,
   strategyLineEndingText,
 } from '@/components/strategy/strategyFileText'
@@ -224,5 +230,51 @@ describe('strategyFileText · 映射表一致性（#1315）', () => {
     expect(strategyFileOperationErrorText(tooLarge, 'upload')).toBe('文件过大（超过 4 MiB）')
     expect(strategyFileOperationErrorText(tooLarge)).toContain('4 MiB')
     expect(strategyFileOperationErrorText(tooLarge)).toContain('1 MiB')
+  })
+})
+
+describe('strategyFileText · 操作记录 / 回收站展示与通用 500（#1316，契约 rest §2.14）', () => {
+  it('备份类别 / 状态 / 审计动作 / 结果 / 原因映射为可读中文，未知值原样展示', () => {
+    expect(strategyFileBackupKindText('version')).toBe('版本快照')
+    expect(strategyFileBackupKindText('trash')).toBe('回收站')
+    expect(strategyFileBackupKindText('other')).toBe('other')
+    expect(strategyFileBackupKindText('')).toBe('')
+    expect(strategyFileBackupStateText('active')).toBe('可恢复')
+    expect(strategyFileBackupStateText('restored')).toBe('已恢复')
+    expect(strategyFileBackupStateText('purged')).toBe('已清理')
+    expect(strategyFileBackupStateText('unknown')).toBe('unknown')
+    expect(strategyFileAuditActionText('save')).toBe('保存')
+    expect(strategyFileAuditActionText('restore')).toBe('恢复')
+    expect(strategyFileAuditActionText('rename')).toBe('重命名')
+    expect(strategyFileAuditActionText('custom')).toBe('custom')
+    expect(strategyFileAuditResultText('ok')).toBe('成功')
+    expect(strategyFileAuditResultText('failed')).toBe('失败')
+    expect(strategyFileAuditResultText('')).toBe('')
+    expect(strategyFileAuditReasonText('file_exists')).toBe('目标已存在')
+    expect(strategyFileAuditReasonText('strategy_read_only')).toBe('只读状态')
+    expect(strategyFileAuditReasonText('unknown_reason')).toBe('unknown_reason')
+    expect(strategyFileAuditReasonText('')).toBe('')
+  })
+
+  it('sha256 缩写：空值占位、短值原样、长值缩略保留前 12 位', () => {
+    expect(strategyFileShortSha(null)).toBe('—')
+    expect(strategyFileShortSha('')).toBe('—')
+    expect(strategyFileShortSha('abcdef')).toBe('abcdef')
+    const longSha = '0123456789abcdef'.repeat(4)
+    expect(strategyFileShortSha(longSha)).toBe('0123456789ab…')
+    expect(strategyFileShortSha(longSha)).toHaveLength(13)
+  })
+
+  it('操作错误通用 500 兜底为可读中文（不暴露机器码 / HTTP 状态）；无 code config write failed 仍单列', () => {
+    const unknown = strategyFileOperationErrorText(
+      new ApiError(500, { error: 'internal boom', code: 'unknown_code' }),
+    )
+    expect(unknown).toBe('服务端错误，操作未完成，请稍后重试')
+    expect(unknown).not.toContain('unknown_code')
+    expect(unknown).not.toContain('500')
+    expect(strategyFileOperationErrorText(new ApiError(500, { error: 'boom' })))
+      .toBe('服务端错误，操作未完成，请稍后重试')
+    expect(strategyFileOperationErrorText(new ApiError(500, { error: 'config write failed' })))
+      .toBe('配置写入失败，请重试')
   })
 })

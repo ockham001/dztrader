@@ -39,6 +39,7 @@ add_library(dzweb_obj OBJECT
     strategy_controller.cpp
     strategy_io_query.cpp
     strategy_files.cpp
+    strategy_file_audit.cpp
     strategy_config.cpp
     strategy_domain_service.cpp
     log_service.cpp

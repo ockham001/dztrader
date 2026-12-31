@@ -212,17 +212,24 @@ TEST_F(WebuiConfigTest, NotifyDedupCooldownDefaultExceedsSustainedNotifyInterval
         << "dead config key must not be generated";
 }
 
-// ---- strategy_files 段（契约 rest §2.14 / ADR 0099，issue #1315）----
-// 本票只实现 2 个字段：max_concurrent_transfers（1..64，默认 2）与
-// transfer_timeout_sec（1..3600，默认 120）；非法值回退默认并打 ERROR 日志，不抛异常。
+// ---- strategy_files 段（契约 rest §2.14 / ADR 0099，issue #1315 / #1316）----
+// 5 个字段：max_concurrent_transfers（1..64，默认 2）、transfer_timeout_sec（1..3600，默认
+// 120）、max_versions_per_file（0..100，默认 5）、version_retention_days（1..3650，默认 30）、
+// audit_retention_days（1..3650，默认 90）；非法值回退默认并打 ERROR 日志，不抛异常。
 
 TEST_F(WebuiConfigTest, StrategyFilesDefaultsAndSectionAbsent) {
     const dztrader::webui::StrategyFilesConfig section_defaults{};
     EXPECT_EQ(section_defaults.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(section_defaults.transfer_timeout_sec, 120);
+    EXPECT_EQ(section_defaults.max_versions_per_file, 5);
+    EXPECT_EQ(section_defaults.version_retention_days, 30);
+    EXPECT_EQ(section_defaults.audit_retention_days, 90);
     const dztrader::webui::WebuiConfig defaults{};
     EXPECT_EQ(defaults.strategy_files.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(defaults.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(defaults.strategy_files.max_versions_per_file, 5);
+    EXPECT_EQ(defaults.strategy_files.version_retention_days, 30);
+    EXPECT_EQ(defaults.strategy_files.audit_retention_days, 90);
 
     // 缺省段 → 默认值。
     write(R"({
@@ -232,31 +239,47 @@ TEST_F(WebuiConfigTest, StrategyFilesDefaultsAndSectionAbsent) {
     const auto cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 5);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 30);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 90);
 }
 
 TEST_F(WebuiConfigTest, ParsesExplicitStrategyFilesSection) {
     write(R"({
 "server": {"listen": "0.0.0.0", "port": 8080},
-"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300}
+"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300,
+  "max_versions_per_file": 12, "version_retention_days": 45, "audit_retention_days": 180}
 })");
     const auto cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{8});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 300);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 12);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 45);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 180);
 }
 
 TEST_F(WebuiConfigTest, AcceptsStrategyFilesBoundaryValues) {
     struct Case {
         int transfers;
         int timeout;
+        int versions;
+        int version_days;
+        int audit_days;
     };
-    for (const Case& c : {Case{1, 1}, Case{64, 3600}}) {
+    for (const Case& c : {Case{1, 1, 0, 1, 1}, Case{64, 3600, 100, 3650, 3650}}) {
         write(R"({"strategy_files": {"max_concurrent_transfers": )" + std::to_string(c.transfers) +
-              R"(, "transfer_timeout_sec": )" + std::to_string(c.timeout) + "}}");
+              R"(, "transfer_timeout_sec": )" + std::to_string(c.timeout) +
+              R"(, "max_versions_per_file": )" + std::to_string(c.versions) +
+              R"(, "version_retention_days": )" + std::to_string(c.version_days) +
+              R"(, "audit_retention_days": )" + std::to_string(c.audit_days) + "}}");
         SCOPED_TRACE(c.transfers);
         const auto cfg = load_webui_config(tmp_);
         EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers,
                   static_cast<std::size_t>(c.transfers));
         EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, c.timeout);
+        EXPECT_EQ(cfg.strategy_files.max_versions_per_file, c.versions);
+        EXPECT_EQ(cfg.strategy_files.version_retention_days, c.version_days);
+        EXPECT_EQ(cfg.strategy_files.audit_retention_days, c.audit_days);
     }
 }
 
@@ -265,11 +288,18 @@ TEST_F(WebuiConfigTest, PartialStrategyFilesSectionKeepsDefaultsForMissingField)
     auto cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{5});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 5);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 30);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 90);
 
-    write(R"({"strategy_files": {"transfer_timeout_sec": 60}})");
+    write(
+        R"({"strategy_files": {"transfer_timeout_sec": 60, "max_versions_per_file": 0, "version_retention_days": 7, "audit_retention_days": 14}})");
     cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 60);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 0);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 7);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 14);
 }
 
 TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldsFallBackToDefaultsWithoutThrowing) {
@@ -289,6 +319,22 @@ TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldsFallBackToDefaultsWithoutThrow
         R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 1.5})",
         R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": "120"})",
         R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": null})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": -1})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": 101})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": true})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": 2.5})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": "5"})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "max_versions_per_file": null})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "version_retention_days": 0})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "version_retention_days": 3651})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "version_retention_days": -1})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "version_retention_days": "30"})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "version_retention_days": null})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "audit_retention_days": 0})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "audit_retention_days": 3651})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "audit_retention_days": -3})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "audit_retention_days": true})",
+        R"({"max_concurrent_transfers": 2, "transfer_timeout_sec": 120, "audit_retention_days": null})",
     };
     for (const std::string& section : invalid_sections) {
         write(R"({"strategy_files": )" + section + "}");
@@ -297,25 +343,50 @@ TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldsFallBackToDefaultsWithoutThrow
         EXPECT_NO_THROW(cfg = load_webui_config(tmp_));
         EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
         EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+        EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 5);
+        EXPECT_EQ(cfg.strategy_files.version_retention_days, 30);
+        EXPECT_EQ(cfg.strategy_files.audit_retention_days, 90);
     }
 }
 
 TEST_F(WebuiConfigTest, InvalidStrategyFilesFieldFallsBackIndependently) {
     // 单字段非法只回退该字段，同段其它合法字段保留。
-    write(R"({"strategy_files": {"max_concurrent_transfers": 0, "transfer_timeout_sec": 300}})");
+    write(
+        R"({"strategy_files": {"max_concurrent_transfers": 0, "transfer_timeout_sec": 300, "max_versions_per_file": 9, "version_retention_days": 10, "audit_retention_days": 20}})");
     auto cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 300);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 9);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 10);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 20);
 
-    write(R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 0}})");
+    write(
+        R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 0, "max_versions_per_file": 9, "version_retention_days": 10, "audit_retention_days": 20}})");
     cfg = load_webui_config(tmp_);
     EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{8});
     EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 9);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 10);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 20);
 
-    write(R"({"strategy_files": {"max_concurrent_transfers": 65, "transfer_timeout_sec": 3601}})");
+    write(
+        R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300, "max_versions_per_file": 101, "version_retention_days": 10, "audit_retention_days": 20}})");
     cfg = load_webui_config(tmp_);
-    EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
-    EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 5);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 10);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 20);
+
+    write(
+        R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300, "max_versions_per_file": 9, "version_retention_days": 0, "audit_retention_days": 20}})");
+    cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 30);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 20);
+
+    write(
+        R"({"strategy_files": {"max_concurrent_transfers": 8, "transfer_timeout_sec": 300, "max_versions_per_file": 9, "version_retention_days": 10, "audit_retention_days": 0}})");
+    cfg = load_webui_config(tmp_);
+    EXPECT_EQ(cfg.strategy_files.version_retention_days, 10);
+    EXPECT_EQ(cfg.strategy_files.audit_retention_days, 90);
 }
 
 TEST_F(WebuiConfigTest, NonObjectStrategyFilesSectionFallsBackToDefaults) {
@@ -326,6 +397,9 @@ TEST_F(WebuiConfigTest, NonObjectStrategyFilesSectionFallsBackToDefaults) {
         EXPECT_NO_THROW(cfg = load_webui_config(tmp_));
         EXPECT_EQ(cfg.strategy_files.max_concurrent_transfers, std::size_t{2});
         EXPECT_EQ(cfg.strategy_files.transfer_timeout_sec, 120);
+        EXPECT_EQ(cfg.strategy_files.max_versions_per_file, 5);
+        EXPECT_EQ(cfg.strategy_files.version_retention_days, 30);
+        EXPECT_EQ(cfg.strategy_files.audit_retention_days, 90);
     }
 }
 
@@ -338,11 +412,17 @@ TEST_F(WebuiConfigTest, GeneratedConfigIncludesStrategyFilesDefaults) {
     ifs >> data;
     ASSERT_TRUE(data.contains("strategy_files"));
     ASSERT_TRUE(data["strategy_files"].is_object());
-    EXPECT_EQ(data["strategy_files"].size(), 2u);  // 本票只生成 2 字段
+    EXPECT_EQ(data["strategy_files"].size(), 5u);  // #1316 起生成 5 字段
     EXPECT_EQ(data["strategy_files"]["max_concurrent_transfers"].get<int>(), 2);
     EXPECT_EQ(data["strategy_files"]["transfer_timeout_sec"].get<int>(), 120);
+    EXPECT_EQ(data["strategy_files"]["max_versions_per_file"].get<int>(), 5);
+    EXPECT_EQ(data["strategy_files"]["version_retention_days"].get<int>(), 30);
+    EXPECT_EQ(data["strategy_files"]["audit_retention_days"].get<int>(), 90);
 
     const auto loaded = load_webui_config(tmp_);
     EXPECT_EQ(loaded.strategy_files.max_concurrent_transfers, std::size_t{2});
     EXPECT_EQ(loaded.strategy_files.transfer_timeout_sec, 120);
+    EXPECT_EQ(loaded.strategy_files.max_versions_per_file, 5);
+    EXPECT_EQ(loaded.strategy_files.version_retention_days, 30);
+    EXPECT_EQ(loaded.strategy_files.audit_retention_days, 90);
 }

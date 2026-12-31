@@ -811,6 +811,147 @@ StrategyWorkspacePathResult resolve_strategy_workspace_write_path(
     return result;
 }
 
+std::string strategy_audit_path_label(const nlohmann::json& config,
+                                      const std::filesystem::path& normalized_path,
+                                      const std::filesystem::path& configs_dir) {
+    if (normalized_path.empty()) {
+        return {};
+    }
+    const auto target = platform::normalize_strategy_path(normalized_path);
+    if (target.empty()) {
+        return {};
+    }
+    const auto root_norm = strategy_workspace_root(config);
+    if (!root_norm.empty() && platform::path_within(target, root_norm)) {
+        if (target == root_norm) {
+            return std::string();
+        }
+        const auto relative = target.lexically_relative(root_norm);
+        const std::string relative_string = relative.generic_string();
+        if (!relative_string.empty() && relative_string != "." && relative_string != ".." &&
+            !relative_string.starts_with("../")) {
+            return relative_string;
+        }
+    }
+    const std::pair<StrategyFileKind, const char*> registered[] = {
+        {StrategyFileKind::EntrySource, "kind:entry_source"},
+        {StrategyFileKind::Config, "kind:config"},
+        {StrategyFileKind::Readme, "kind:readme"},
+    };
+    for (const auto& [kind, label] : registered) {
+        const auto resolved = resolve_strategy_file_path(config, kind, configs_dir);
+        if (resolved.status == StrategyPathStatus::Ok && !resolved.path.empty() &&
+            resolved.path == target) {
+            return label;
+        }
+    }
+    const auto logs = resolve_strategy_logs_dir_path(config, configs_dir);
+    if (logs.status == StrategyPathStatus::Ok && !logs.path.empty() &&
+        platform::path_within(target, logs.path) && target != logs.path) {
+        const auto relative = target.lexically_relative(logs.path);
+        const std::string relative_string = relative.generic_string();
+        if (!relative_string.empty() && relative_string != "." && relative_string != ".." &&
+            !relative_string.starts_with("../")) {
+            return "logs:" + relative_string;
+        }
+    }
+    return target.filename().string();
+}
+
+StrategyWorkspacePathResult resolve_strategy_backup_target_path(
+    const nlohmann::json& config,
+    const std::string& label,
+    const std::filesystem::path& configs_dir,
+    const std::filesystem::path& home_dir) {
+    StrategyWorkspacePathResult result;
+    result.root_norm = strategy_workspace_root(config);
+    if (label.empty()) {
+        result.status = StrategyWorkspacePathStatus::InvalidPath;
+        return result;
+    }
+    auto fill_stats = [&result](const std::filesystem::path& normalized) {
+        result.normalized = normalized;
+        if (!result.root_norm.empty() && platform::path_within(normalized, result.root_norm) &&
+            normalized != result.root_norm) {
+            result.relative = normalized.lexically_relative(result.root_norm).generic_string();
+        }
+        std::error_code ec;
+        const auto status = std::filesystem::status(normalized, ec);
+        if (ec || !std::filesystem::exists(status)) {
+            result.exists = false;
+            return;
+        }
+        result.exists = true;
+        result.is_directory = std::filesystem::is_directory(status);
+        result.is_regular = std::filesystem::is_regular_file(status);
+    };
+    if (label.starts_with("kind:")) {
+        const std::string kind_name = label.substr(5);
+        StrategyFileKind kind = StrategyFileKind::Config;
+        if (kind_name == "entry_source") {
+            kind = StrategyFileKind::EntrySource;
+        } else if (kind_name == "config") {
+            kind = StrategyFileKind::Config;
+        } else if (kind_name == "readme") {
+            kind = StrategyFileKind::Readme;
+        } else {
+            result.status = StrategyWorkspacePathStatus::InvalidPath;
+            return result;
+        }
+        const auto resolved = resolve_strategy_file_path(config, kind, configs_dir);
+        if (resolved.status == StrategyPathStatus::NotRegistered) {
+            result.status = StrategyWorkspacePathStatus::NotFound;
+            return result;
+        }
+        if (resolved.status == StrategyPathStatus::Forbidden ||
+            strategy_registered_file_has_symlink_component(config, kind)) {
+            result.status = StrategyWorkspacePathStatus::Forbidden;
+            return result;
+        }
+        result.status = StrategyWorkspacePathStatus::Ok;
+        fill_stats(resolved.path);
+        return result;
+    }
+    if (label.starts_with("logs:")) {
+        const std::string name = label.substr(5);
+        if (!is_valid_strategy_log_name(name)) {
+            result.status = StrategyWorkspacePathStatus::InvalidPath;
+            return result;
+        }
+        const auto logs = resolve_strategy_logs_dir_path(config, configs_dir);
+        if (logs.status == StrategyPathStatus::NotRegistered) {
+            result.status = StrategyWorkspacePathStatus::NotFound;
+            return result;
+        }
+        if (logs.status == StrategyPathStatus::Forbidden) {
+            result.status = StrategyWorkspacePathStatus::Forbidden;
+            return result;
+        }
+        const auto target = logs.path / std::filesystem::path(name);
+        if (!strategy_log_target_within_dir(target, logs.path) ||
+            strategy_path_has_symlink_component(logs.path, name)) {
+            result.status = StrategyWorkspacePathStatus::Forbidden;
+            return result;
+        }
+        std::error_code dir_ec;
+        const auto dir_status = std::filesystem::status(logs.path, dir_ec);
+        if (dir_ec || !std::filesystem::exists(dir_status) ||
+            !std::filesystem::is_directory(dir_status)) {
+            result.status = StrategyWorkspacePathStatus::NotFound;
+            return result;
+        }
+        const auto normalized = platform::normalize_strategy_path(target);
+        if (normalized.empty() || !platform::path_within(normalized, logs.path)) {
+            result.status = StrategyWorkspacePathStatus::Forbidden;
+            return result;
+        }
+        result.status = StrategyWorkspacePathStatus::Ok;
+        fill_stats(normalized);
+        return result;
+    }
+    return resolve_strategy_workspace_write_path(config, label, configs_dir, home_dir);
+}
+
 bool is_strategy_text_file(std::string_view filename, std::string_view prefix) {
     const std::string ext = file_extension_lower(filename);
     if (!ext.empty() && extension_in(ext, kBinaryExtensions)) {

@@ -1,6 +1,7 @@
 #include "strategy_controller.h"
 
 #include "strategy_config.h"
+#include "strategy_file_audit.h"
 #include "strategy_files.h"
 
 #include <drogon/HttpRequest.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -648,6 +650,218 @@ struct WriteLockGuard {
     }
 };
 
+/// 当前 epoch 毫秒（审计 ts / 备份 created_at / expires_at 统一毫秒）。
+std::int64_t strategy_now_ms() {
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count());
+}
+
+/// JWT 注入的 `user_id`（审计 actor）；属性缺失 / 类型错时返回空串。
+std::string strategy_request_actor(const drogon::HttpRequestPtr& req) {
+    if (req == nullptr || !req->getAttributes()->find("user_id")) {
+        return {};
+    }
+    try {
+        return req->getAttributes()->get<std::string>("user_id");
+    } catch (...) {
+        return {};
+    }
+}
+
+/// 写一条审计行（经 `record_strategy_file_audit`：DB + 结构化日志，失败不抛）。
+void record_controller_audit(Repository& repo,
+                             const std::string& actor,
+                             const std::string& strategy_id,
+                             const std::string& action,
+                             const std::string& path,
+                             std::optional<std::int64_t> size,
+                             std::optional<std::string> sha256,
+                             const std::string& result,
+                             const std::string& reason) {
+    StrategyFileAuditInsert row;
+    row.ts = strategy_now_ms();
+    row.actor = actor;
+    row.strategy_id = strategy_id;
+    row.path = path;
+    row.action = action;
+    row.size = std::move(size);
+    row.sha256 = std::move(sha256);
+    row.result = result;
+    row.reason = reason;
+    record_strategy_file_audit(repo, row);
+}
+
+void record_audit_ok(Repository& repo,
+                     const std::string& actor,
+                     const std::string& strategy_id,
+                     const std::string& action,
+                     const std::string& path,
+                     std::optional<std::int64_t> size,
+                     std::optional<std::string> sha256) {
+    record_controller_audit(repo, actor, strategy_id, action, path, std::move(size),
+                            std::move(sha256), "ok", std::string());
+}
+
+void record_audit_failed(Repository& repo,
+                         const std::string& actor,
+                         const std::string& strategy_id,
+                         const std::string& action,
+                         const std::string& path,
+                         const std::string& reason) {
+    record_controller_audit(repo, actor, strategy_id, action, path, std::nullopt, std::nullopt,
+                            "failed", reason);
+}
+
+/// 配置保存结果 → 审计失败 reason（Ok 返回空串；Blocked 用拒绝码 restart_pending /
+/// strategy_running；写失败统一 write_failed）。
+std::string config_save_audit_reason(const StrategyConfigSaveResult& saved) {
+    switch (saved.status) {
+        case StrategyConfigSaveStatus::Ok:
+            return {};
+        case StrategyConfigSaveStatus::Blocked:
+            return saved.block_code;
+        case StrategyConfigSaveStatus::ConfirmRequired:
+            return "confirmation_required";
+        case StrategyConfigSaveStatus::EtagMismatch:
+            return "etag_mismatch";
+        case StrategyConfigSaveStatus::ExistingTooLarge:
+        case StrategyConfigSaveStatus::TooLarge:
+            return "config_too_large";
+        case StrategyConfigSaveStatus::Missing:
+            return "file_not_found";
+        case StrategyConfigSaveStatus::UnsupportedFormat:
+            return "unsupported_config_format";
+        case StrategyConfigSaveStatus::InvalidSyntax:
+            return "invalid_config_syntax";
+        case StrategyConfigSaveStatus::WriteFailed:
+            return "write_failed";
+    }
+    return "write_failed";
+}
+
+/// 登记配置路径的审计标识（不可解析时回落 `kind:config`）。
+std::string config_target_audit_label(const nlohmann::json& config,
+                                      const std::filesystem::path& configs_dir) {
+    const auto resolved = resolve_strategy_file_path(config, StrategyFileKind::Config, configs_dir);
+    if (resolved.status == StrategyPathStatus::Ok) {
+        return strategy_audit_path_label(config, resolved.path, configs_dir);
+    }
+    return "kind:config";
+}
+
+/// move / rename 动作判定（同父目录记 rename，否则 move；路径非法时回落 move）。
+std::string strategy_move_action_name(const nlohmann::json& config,
+                                      const std::string& from,
+                                      const std::string& to) {
+    const auto from_valid = validate_strategy_relative_path(from);
+    const auto to_valid = validate_strategy_relative_path(to);
+    if (!from_valid.has_value() || !to_valid.has_value() || from_valid->empty() ||
+        to_valid->empty()) {
+        return "move";
+    }
+    const auto root = strategy_workspace_root(config);
+    if (root.empty()) {
+        return "move";
+    }
+    const auto from_norm =
+        platform::normalize_strategy_path(root / std::filesystem::path(*from_valid));
+    const auto to_norm = platform::normalize_strategy_path(root / std::filesystem::path(*to_valid));
+    if (from_norm.empty() || to_norm.empty()) {
+        return "move";
+    }
+    return from_norm.parent_path() == to_norm.parent_path() ? "rename" : "move";
+}
+
+/// 登记文件类别 → 审计 path 标识 `kind:<key>`。
+std::string registered_kind_label(StrategyFileKind kind) {
+    switch (kind) {
+        case StrategyFileKind::EntrySource:
+            return "kind:entry_source";
+        case StrategyFileKind::Config:
+            return "kind:config";
+        case StrategyFileKind::Readme:
+            return "kind:readme";
+    }
+    return "kind:config";
+}
+
+/// 日志审计标识 `logs:<name>`。
+std::string log_audit_label(const std::string& name) { return "logs:" + name; }
+
+/// 单个请求上下文的审计 / 备份依赖（handler 入口捕获，worker 按值复制）。
+struct StrategyFileAuditContext {
+    std::shared_ptr<Repository> repo;
+    std::filesystem::path backup_root;
+    StrategyFileRetentionConfig retention;
+    std::string actor;
+    std::string strategy_id;
+
+    void failed(const std::string& action,
+                const std::string& path,
+                const std::string& reason) const {
+        if (repo) {
+            record_audit_failed(*repo, actor, strategy_id, action, path, reason);
+        }
+    }
+
+    void ok(const std::string& action,
+            const std::string& path,
+            std::optional<std::int64_t> size,
+            std::optional<std::string> sha256) const {
+        if (repo) {
+            record_audit_ok(*repo, actor, strategy_id, action, path, std::move(size),
+                            std::move(sha256));
+        }
+    }
+
+    /// 覆盖写前的旧版本快照（best effort；max_versions_per_file == 0 时不产生）。
+    void snapshot_version(const std::string& action,
+                          const std::string& path,
+                          const std::filesystem::path& source_path) const {
+        if (!repo || retention.max_versions_per_file <= 0) {
+            return;
+        }
+        create_strategy_version_snapshot(*repo, backup_root, strategy_id, path, source_path, actor,
+                                         action, retention, strategy_now_ms());
+    }
+
+    /// 配置保存核心钩子：before_write 快照 + on_result 写审计（成功 / 失败）。
+    StrategyConfigSaveHooks config_save_hooks(const std::string& action,
+                                              const std::string& path,
+                                              const std::filesystem::path& target_path,
+                                              const std::string& sha256,
+                                              std::size_t size) const {
+        StrategyConfigSaveHooks hooks;
+        const auto self = *this;
+        hooks.before_write = [self, action, path, target_path]() {
+            if (!self.repo) {
+                return;
+            }
+            create_strategy_version_snapshot(*self.repo, self.backup_root, self.strategy_id, path,
+                                             target_path, self.actor, action, self.retention,
+                                             strategy_now_ms());
+        };
+        hooks.on_result = [self, action, path, sha256,
+                           size](const StrategyConfigSaveResult& saved) {
+            if (saved.status == StrategyConfigSaveStatus::Ok) {
+                self.ok(action, path, static_cast<std::int64_t>(size), sha256);
+            } else {
+                self.failed(action, path, config_save_audit_reason(saved));
+            }
+        };
+        return hooks;
+    }
+
+    /// pool 超时 / 槽满 / 异常时的 failed 审计回调。
+    std::function<void(const std::string&)> pool_failure(const std::string& action,
+                                                         const std::string& path) const {
+        const auto self = *this;
+        return
+            [self, action, path](const std::string& reason) { self.failed(action, path, reason); };
+    }
+};
+
 }  // namespace
 
 StrategyCtrl::StrategyCtrl(
@@ -659,7 +873,10 @@ StrategyCtrl::StrategyCtrl(
     std::function<void(const std::string&, const std::string&)> strategy_input_echo,
     StrategyTransferConfig transfer_config,
     std::shared_ptr<StrategyTransferPool> transfer_pool,
-    std::shared_ptr<StrategyWritePathLocks> write_locks)
+    std::shared_ptr<StrategyWritePathLocks> write_locks,
+    std::filesystem::path backup_root,
+    StrategyFileRetentionConfig retention_config,
+    std::shared_ptr<StrategyFileMaintenance> maintenance)
     : ControllerBase(std::move(repo)),
       shm_writer_(std::move(shm_writer)),
       process_mirror_(std::move(process_mirror)),
@@ -669,20 +886,76 @@ StrategyCtrl::StrategyCtrl(
       transfer_pool_(transfer_pool ? std::move(transfer_pool)
                                    : std::make_shared<StrategyTransferPool>(transfer_config)),
       write_locks_(write_locks ? std::move(write_locks)
-                               : std::make_shared<StrategyWritePathLocks>()) {}
+                               : std::make_shared<StrategyWritePathLocks>()),
+      backup_root_(backup_root.empty() ? strategy_file_backup_root(dztrader::paths::home())
+                                       : std::move(backup_root)),
+      retention_config_(retention_config),
+      maintenance_(std::move(maintenance)) {
+    if (!maintenance_) {
+        // 维护线程枚举进程镜像中 category == "strategy" 的工作区根。
+        auto roots_provider = [mirror = process_mirror_]() {
+            std::vector<std::pair<std::string, std::filesystem::path>> roots;
+            if (mirror) {
+                if (const auto configs = mirror->get_all_process_configs();
+                    configs.has_value() && configs->is_object()) {
+                    for (auto it = configs->begin(); it != configs->end(); ++it) {
+                        const auto& entry = it.value();
+                        if (!entry.is_object()) {
+                            continue;
+                        }
+                        const auto category = entry.find("category");
+                        if (category == entry.end() || !category->is_string() ||
+                            category->get<std::string>() != "strategy") {
+                            continue;
+                        }
+                        const auto root = strategy_workspace_root(entry);
+                        if (!root.empty()) {
+                            roots.emplace_back(it.key(), root);
+                        }
+                    }
+                }
+            }
+            return roots;
+        };
+        maintenance_ = std::make_shared<StrategyFileMaintenance>(
+            repo_, backup_root_, retention_config_, std::move(roots_provider));
+    }
+}
+
+StrategyCtrl::~StrategyCtrl() {
+    if (maintenance_) {
+        maintenance_->stop();
+    }
+}
+
+std::shared_ptr<StrategyFileMaintenance> StrategyCtrl::file_maintenance() const {
+    return maintenance_;
+}
 
 void StrategyCtrl::run_pool_task(bool transfer,
                                  std::function<drogon::HttpResponsePtr()> work,
-                                 std::function<void(const drogon::HttpResponsePtr&)> callback) {
+                                 std::function<void(const drogon::HttpResponsePtr&)> callback,
+                                 std::function<void(const std::string&)> audit_failure) {
     struct PoolTaskState {
         std::function<drogon::HttpResponsePtr()> work;
         std::function<void(const drogon::HttpResponsePtr&)> callback;
+        std::function<void(const std::string&)> audit_failure;
         drogon::HttpResponsePtr response;
         std::atomic<bool> finished{false};
     };
     auto state = std::make_shared<PoolTaskState>();
     state->work = std::move(work);
     state->callback = std::move(callback);
+    state->audit_failure = std::move(audit_failure);
+    const auto record_failure = [state](const std::string& reason) {
+        if (!state->audit_failure) {
+            return;
+        }
+        try {
+            state->audit_failure(reason);
+        } catch (...) {
+        }
+    };
     const auto complete = [state]() {
         if (state->finished.exchange(true)) {
             return;
@@ -696,15 +969,22 @@ void StrategyCtrl::run_pool_task(bool transfer,
             return;
         }
         SPDLOG_WARN("strategy transfer timeout | kind={}", transfer ? "transfer" : "background");
+        if (state->audit_failure) {
+            try {
+                state->audit_failure("timeout");
+            } catch (...) {
+            }
+        }
         if (state->callback) {
             state->callback(error_response(drogon::k504GatewayTimeout, "transfer timeout"));
         }
     };
-    const auto work_fn = [state]() {
+    const auto work_fn = [state, record_failure]() {
         try {
             state->response = state->work();
         } catch (const std::exception& e) {
             SPDLOG_ERROR("strategy file task failed | error=\"{}\"", e.what());
+            record_failure("internal_error");
             state->response =
                 error_response(drogon::k500InternalServerError, "file operation failed");
         }
@@ -712,6 +992,7 @@ void StrategyCtrl::run_pool_task(bool transfer,
     const auto status = transfer ? transfer_pool_->submit_transfer(work_fn, complete, on_timeout)
                                  : transfer_pool_->submit_background(work_fn, complete, on_timeout);
     if (status == StrategyTransferSubmitStatus::TooManyTransfers) {
+        record_failure("too_many_transfers");
         if (state->callback) {
             state->callback(error_with_code(drogon::k429TooManyRequests, "too many transfers",
                                             "too_many_transfers"));
@@ -723,7 +1004,8 @@ void StrategyCtrl::run_pool_task_locked(
     bool transfer,
     std::function<void()> cleanup,
     std::function<drogon::HttpResponsePtr()> work,
-    std::function<void(const drogon::HttpResponsePtr&)> callback) {
+    std::function<void(const drogon::HttpResponsePtr&)> callback,
+    std::function<void(const std::string&)> audit_failure) {
     auto released = std::make_shared<std::atomic<bool>>(false);
     const auto release = [cleanup = std::move(cleanup), released]() {
         if (cleanup && !released->exchange(true)) {
@@ -742,7 +1024,8 @@ void StrategyCtrl::run_pool_task_locked(
             callback(response);
         }
     };
-    run_pool_task(transfer, std::move(work_with_release), std::move(callback_with_release));
+    run_pool_task(transfer, std::move(work_with_release), std::move(callback_with_release),
+                  std::move(audit_failure));
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,15 +1409,22 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
+    const std::string audit_path = config_target_audit_label(snapshot, configs_dir);
 
     nlohmann::json body;
     try {
         body = nlohmann::json::parse(req->getBody());
     } catch (const std::exception&) {
+        ctx.failed("save", audit_path, "invalid_json");
         callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
         return;
     }
     if (!body.is_object()) {
+        ctx.failed("save", audit_path, "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
@@ -1142,6 +1432,7 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
     const auto etag_it = body.find("etag");
     if (content_it == body.end() || !content_it->is_string() || etag_it == body.end() ||
         !etag_it->is_string()) {
+        ctx.failed("save", audit_path, "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
@@ -1153,9 +1444,7 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
     const bool enabled = strategy_enabled_flag(*config);
     const std::string state = strategy_status_state(process_mirror_.get(), id);
     const bool restart_pending = strategy_restart_pending_flag(process_mirror_.get(), id);
-    const nlohmann::json snapshot = *config;
     const std::string strategy_id = id;
-    const auto configs_dir = dztrader::paths::configs();
     std::vector<std::filesystem::path> lock_paths;
     if (const auto resolved =
             resolve_strategy_file_path(snapshot, StrategyFileKind::Config, configs_dir);
@@ -1165,6 +1454,7 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("save", audit_path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -1176,22 +1466,28 @@ void StrategyCtrl::save_config(const drogon::HttpRequestPtr& req,
         hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
-        [snapshot, content, etag, enabled, state, restart_pending, strategy_id,
-         configs_dir]() -> drogon::HttpResponsePtr {
+        [snapshot, content, etag, enabled, state, restart_pending, strategy_id, configs_dir,
+         audit_path, ctx]() -> drogon::HttpResponsePtr {
             const auto resolved =
                 resolve_strategy_file_path(snapshot, StrategyFileKind::Config, configs_dir);
             if (resolved.status == StrategyPathStatus::NotRegistered) {
+                ctx.failed("save", audit_path, "file_not_registered");
                 return error_with_code(drogon::k404NotFound, "file not registered",
                                        "file_not_registered");
             }
             if (resolved.status == StrategyPathStatus::Forbidden) {
+                ctx.failed("save", audit_path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
-            const auto saved = save_registered_config_content(resolved.path, content, etag, enabled,
-                                                              state, restart_pending);
+            const std::string content_sha256 = strategy_sha256_hex(content);
+            const auto saved = save_registered_config_content(
+                resolved.path, content, etag, enabled, state, restart_pending,
+                /*require_confirm=*/false, /*confirmed=*/false,
+                ctx.config_save_hooks("save", audit_path, resolved.path, content_sha256,
+                                      content.size()));
             return make_config_save_response(saved, strategy_id, resolved.path, content.size());
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("save", audit_path));
 }
 
 void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,
@@ -1548,38 +1844,57 @@ void StrategyCtrl::download_workspace_file(
     }
     const std::string path = req->getParameter("path");
     const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
     run_pool_task(
         /*transfer=*/true,
-        [snapshot, path, req]() -> drogon::HttpResponsePtr {
-            const auto resolved = resolve_strategy_workspace_path(
-                snapshot, path, dztrader::paths::configs(), dztrader::paths::home());
+        [snapshot, path, req, configs_dir, home_dir, ctx]() -> drogon::HttpResponsePtr {
+            const auto resolved =
+                resolve_strategy_workspace_path(snapshot, path, configs_dir, home_dir);
             switch (resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("download", path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("download", path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("download", path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
                     break;
             }
+            const std::string audit_path =
+                strategy_audit_path_label(snapshot, resolved.normalized, configs_dir);
             std::error_code ec;
             const auto status = std::filesystem::status(resolved.normalized, ec);
             if (ec || status.type() != std::filesystem::file_type::regular) {
                 // 下载目录 / 特殊项按目标不存在处理（实现约定，写测固定）。
+                ctx.failed("download", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
             const auto size = std::filesystem::file_size(resolved.normalized, ec);
             if (ec) {
+                ctx.failed("download", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
-            return make_strategy_download_response(req, resolved.normalized,
-                                                   static_cast<std::uint64_t>(size),
-                                                   resolved.normalized.filename().string());
+            auto response = make_strategy_download_response(
+                req, resolved.normalized, static_cast<std::uint64_t>(size),
+                resolved.normalized.filename().string());
+            const auto code =
+                response ? response->getStatusCode() : drogon::k500InternalServerError;
+            if (code == drogon::k200OK || code == drogon::k206PartialContent) {
+                ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
+            } else {
+                ctx.failed("download", audit_path, "range_not_satisfiable");
+            }
+            return response;
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("download", path));
 }
 
 void StrategyCtrl::save_workspace_content(
@@ -1595,15 +1910,22 @@ void StrategyCtrl::save_workspace_content(
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
 
     nlohmann::json body;
     try {
         body = nlohmann::json::parse(req->getBody());
     } catch (const std::exception&) {
+        ctx.failed("save", "", "invalid_json");
         callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
         return;
     }
     if (!body.is_object()) {
+        ctx.failed("save", "", "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
@@ -1612,24 +1934,23 @@ void StrategyCtrl::save_workspace_content(
     const auto etag_it = body.find("etag");
     if (path_it == body.end() || !path_it->is_string() || content_it == body.end() ||
         !content_it->is_string() || etag_it == body.end() || !etag_it->is_string()) {
+        ctx.failed("save", strategy_json_string(body, "path"), "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
+    const std::string path = path_it->get<std::string>();
     bool confirm = false;
     if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
         if (!confirm_it->is_boolean()) {
+            ctx.failed("save", path, "invalid_body");
             callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
             return;
         }
         confirm = confirm_it->get<bool>();
     }
-    const std::string path = path_it->get<std::string>();
     const std::string content = content_it->get<std::string>();
     const std::string expected_etag = etag_it->get<std::string>();
 
-    const auto configs_dir = dztrader::paths::configs();
-    const auto home_dir = dztrader::paths::home();
-    const nlohmann::json snapshot = *config;
     const std::string strategy_id = id;
     const bool enabled = strategy_enabled_flag(snapshot);
     const std::string state = strategy_status_state(process_mirror_.get(), id);
@@ -1643,6 +1964,7 @@ void StrategyCtrl::save_workspace_content(
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("save", path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -1655,89 +1977,112 @@ void StrategyCtrl::save_workspace_content(
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
         [snapshot, configs_dir, home_dir, path, content, expected_etag, enabled, state,
-         restart_pending, writable, confirm, strategy_id]() -> drogon::HttpResponsePtr {
+         restart_pending, writable, confirm, strategy_id, ctx]() -> drogon::HttpResponsePtr {
             const auto resolved =
                 resolve_strategy_workspace_path(snapshot, path, configs_dir, home_dir);
             switch (resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("save", path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("save", path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("save", path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
                     break;
             }
             const auto norm = resolved.normalized;
+            const std::string audit_path = strategy_audit_path_label(snapshot, norm, configs_dir);
             std::error_code status_ec;
             const auto target_status = std::filesystem::symlink_status(norm, status_ec);
             if (status_ec) {
+                ctx.failed("save", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
             if (target_status.type() != std::filesystem::file_type::regular) {
+                ctx.failed("save", audit_path, "not_text_file");
                 return error_with_code(drogon::k400BadRequest, "not text file", "not_text_file");
             }
             const auto registered = collect_registered_paths(snapshot, configs_dir);
             if (!registered.exe.empty() && norm == registered.exe) {
+                ctx.failed("save", audit_path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             if (!registered.config.empty() && norm == registered.config) {
                 // 配置目标复用配置保存核心（门禁 / confirm / etag / 校验 / 原子写同一实现）。
+                const std::string content_sha256 = strategy_sha256_hex(content);
                 const auto saved = save_registered_config_content(
                     norm, content, expected_etag, enabled, state, restart_pending,
-                    /*require_confirm=*/true, confirm);
+                    /*require_confirm=*/true, confirm,
+                    ctx.config_save_hooks("save", audit_path, norm, content_sha256,
+                                          content.size()));
                 return make_config_save_response(saved, strategy_id, norm, content.size());
             }
 
             const auto probe = probe_strategy_regular_file(norm, /*with_text_prefix=*/true);
             if (!probe.ok) {
+                ctx.failed("save", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
             if (!probe.is_text) {
+                ctx.failed("save", audit_path, "not_text_file");
                 return error_with_code(drogon::k400BadRequest, "not text file", "not_text_file");
             }
             // 既有文件 >1 MiB 只读（entry 标 too_large / editable=false）：即使新内容 ≤1 MiB
             // 且 etag 正确也拒绝，避免把大文件按截断视图覆盖写小（契约 rest §2.14「绝不把截断
             // 内容作为可编辑内容写回」）。
             if (probe.size > static_cast<std::uint64_t>(kStrategyFileReadLimit)) {
+                ctx.failed("save", audit_path, "file_too_large");
                 return error_with_code(drogon::k413RequestEntityTooLarge, "file too large",
                                        "file_too_large");
             }
             if (!writable) {
+                ctx.failed("save", audit_path, "strategy_read_only");
                 return error_with_code(drogon::k409Conflict, "strategy read only",
                                        "strategy_read_only");
             }
             if (workspace_path_protected(registered, norm, /*ancestor_of_registered=*/false) &&
                 !confirm) {
+                ctx.failed("save", audit_path, "confirmation_required");
                 return error_with_code(drogon::k409Conflict, "confirmation required",
                                        "confirmation_required");
             }
             if (expected_etag != strategy_file_etag_from_probe(probe)) {
+                ctx.failed("save", audit_path, "etag_mismatch");
                 return error_with_code(drogon::k409Conflict, "etag mismatch", "etag_mismatch");
             }
             if (content.size() > kStrategyFileReadLimit) {
+                ctx.failed("save", audit_path, "file_too_large");
                 return error_with_code(drogon::k413RequestEntityTooLarge, "file too large",
                                        "file_too_large");
             }
             if (content.find('\0') != std::string::npos) {
+                ctx.failed("save", audit_path, "invalid_text_content");
                 return error_with_code(drogon::k400BadRequest, "invalid text content",
                                        "invalid_text_content");
             }
+            // 覆盖写前保留旧版本快照（best effort：失败不阻断保存，内部已 ERROR 日志）。
+            ctx.snapshot_version("save", audit_path, norm);
             const auto written = write_strategy_text_atomic(norm, content);
             if (!written.ok) {
+                ctx.failed("save", audit_path, "write_failed");
                 SPDLOG_ERROR("strategy file write failed | strategy={} path=\"{}\"", strategy_id,
                              norm.string());
                 return error_with_code(drogon::k500InternalServerError, "file write failed",
                                        "file_write_failed");
             }
+            ctx.ok("save", audit_path, static_cast<std::int64_t>(content.size()),
+                   strategy_sha256_hex(content));
             SPDLOG_INFO("strategy file saved | strategy={} size={} etag={}", strategy_id,
                         content.size(), written.etag);
             return json_response(drogon::k200OK,
                                  nlohmann::json{{"ok", true}, {"etag", written.etag}});
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("save", path));
 }
 
 void StrategyCtrl::stat_registered_file(
@@ -1812,41 +2157,58 @@ void StrategyCtrl::download_registered_file(
         return;
     }
     const auto kind = parse_strategy_file_kind(req->getParameter("kind"));
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
     if (!kind.has_value()) {
+        ctx.failed("download", "", "invalid_file_kind");
         callback(error_with_code(drogon::k400BadRequest, "invalid file kind", "invalid_file_kind"));
         return;
     }
     const nlohmann::json snapshot = *config;
     const StrategyFileKind file_kind = *kind;
+    const std::string audit_path = registered_kind_label(file_kind);
     run_pool_task(
         /*transfer=*/true,
-        [snapshot, file_kind, req]() -> drogon::HttpResponsePtr {
+        [snapshot, file_kind, req, audit_path, ctx]() -> drogon::HttpResponsePtr {
             const auto configs_dir = dztrader::paths::configs();
             const auto resolved = resolve_strategy_file_path(snapshot, file_kind, configs_dir);
             if (resolved.status == StrategyPathStatus::NotRegistered) {
+                ctx.failed("download", audit_path, "file_not_registered");
                 return error_with_code(drogon::k404NotFound, "file not registered",
                                        "file_not_registered");
             }
             if (resolved.status == StrategyPathStatus::Forbidden) {
+                ctx.failed("download", audit_path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             if (strategy_registered_file_has_symlink_component(snapshot, file_kind)) {
+                ctx.failed("download", audit_path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             std::error_code ec;
             const auto status = std::filesystem::status(resolved.path, ec);
             if (ec || status.type() != std::filesystem::file_type::regular) {
+                ctx.failed("download", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
             const auto size = std::filesystem::file_size(resolved.path, ec);
             if (ec) {
+                ctx.failed("download", audit_path, "file_not_found");
                 return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
-            return make_strategy_download_response(req, resolved.path,
-                                                   static_cast<std::uint64_t>(size),
-                                                   resolved.path.filename().string());
+            auto response = make_strategy_download_response(req, resolved.path,
+                                                            static_cast<std::uint64_t>(size),
+                                                            resolved.path.filename().string());
+            const auto code =
+                response ? response->getStatusCode() : drogon::k500InternalServerError;
+            if (code == drogon::k200OK || code == drogon::k206PartialContent) {
+                ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
+            } else {
+                ctx.failed("download", audit_path, "range_not_satisfiable");
+            }
+            return response;
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("download", audit_path));
 }
 
 void StrategyCtrl::download_log(const drogon::HttpRequestPtr& req,
@@ -1863,19 +2225,25 @@ void StrategyCtrl::download_log(const drogon::HttpRequestPtr& req,
     }
     const std::string name = req->getParameter("name");
     const nlohmann::json snapshot = *config;
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
+    const std::string audit_path = log_audit_label(name);
     run_pool_task(
         /*transfer=*/true,
-        [snapshot, name, req]() -> drogon::HttpResponsePtr {
+        [snapshot, name, req, audit_path, ctx]() -> drogon::HttpResponsePtr {
             const auto lookup = lookup_log_target(snapshot, name, dztrader::paths::configs(),
                                                   dztrader::paths::home());
             switch (lookup.status) {
                 case LogTargetStatus::NotRegistered:
+                    ctx.failed("download", audit_path, "file_not_registered");
                     return error_with_code(drogon::k404NotFound, "file not registered",
                                            "file_not_registered");
                 case LogTargetStatus::InvalidName:
+                    ctx.failed("download", audit_path, "invalid_log_name");
                     return error_with_code(drogon::k400BadRequest, "invalid log name",
                                            "invalid_log_name");
                 case LogTargetStatus::Forbidden:
+                    ctx.failed("download", audit_path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case LogTargetStatus::Ok:
@@ -1884,16 +2252,26 @@ void StrategyCtrl::download_log(const drogon::HttpRequestPtr& req,
             std::error_code ec;
             const auto status = std::filesystem::status(lookup.target, ec);
             if (ec || status.type() != std::filesystem::file_type::regular) {
+                ctx.failed("download", audit_path, "log_not_found");
                 return error_with_code(drogon::k404NotFound, "log not found", "log_not_found");
             }
             const auto size = std::filesystem::file_size(lookup.target, ec);
             if (ec) {
+                ctx.failed("download", audit_path, "log_not_found");
                 return error_with_code(drogon::k404NotFound, "log not found", "log_not_found");
             }
-            return make_strategy_download_response(req, lookup.target,
-                                                   static_cast<std::uint64_t>(size), name);
+            auto response = make_strategy_download_response(req, lookup.target,
+                                                            static_cast<std::uint64_t>(size), name);
+            const auto code =
+                response ? response->getStatusCode() : drogon::k500InternalServerError;
+            if (code == drogon::k200OK || code == drogon::k206PartialContent) {
+                ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
+            } else {
+                ctx.failed("download", audit_path, "range_not_satisfiable");
+            }
+            return response;
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("download", audit_path));
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,24 +2291,29 @@ void StrategyCtrl::upload_workspace_file(
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
+    const std::string path = req->getParameter("path");
     bool confirm = false;
     if (!parse_upload_confirm_query(req, confirm)) {
+        ctx.failed("upload", path, "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
-    const std::string path = req->getParameter("path");
     if (path.empty()) {
+        ctx.failed("upload", "", "invalid_path");
         callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
         return;
     }
     if (req->getBody().size() > kStrategyUploadLimit) {
+        ctx.failed("upload", path, "file_too_large");
         callback(
             error_with_code(drogon::k413RequestEntityTooLarge, "file too large", "file_too_large"));
         return;
     }
-    const auto configs_dir = dztrader::paths::configs();
-    const auto home_dir = dztrader::paths::home();
-    const nlohmann::json snapshot = *config;
     const std::string strategy_id = id;
     const bool enabled = strategy_enabled_flag(snapshot);
     const std::string state = strategy_status_state(process_mirror_.get(), id);
@@ -1944,6 +2327,7 @@ void StrategyCtrl::upload_workspace_file(
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("upload", path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -1956,39 +2340,45 @@ void StrategyCtrl::upload_workspace_file(
     run_pool_task_locked(
         /*transfer=*/true, std::move(cleanup),
         [snapshot, configs_dir, home_dir, path, confirm, enabled, state, restart_pending, writable,
-         strategy_id, req]() -> drogon::HttpResponsePtr {
+         strategy_id, req, ctx]() -> drogon::HttpResponsePtr {
             const std::string_view bytes = req->getBody();
             const auto resolved =
                 resolve_strategy_workspace_write_path(snapshot, path, configs_dir, home_dir);
             switch (resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("upload", path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("upload", path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("upload", path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
                     break;
             }
             const auto norm = resolved.normalized;
+            const std::string audit_path = strategy_audit_path_label(snapshot, norm, configs_dir);
+            const std::string sha256 = strategy_sha256_hex(bytes);
             if (resolved.exists && !resolved.is_regular) {
+                ctx.failed("upload", audit_path, "not_text_file");
                 return error_with_code(drogon::k400BadRequest, "not text file", "not_text_file");
             }
             const auto registered = collect_registered_paths(snapshot, configs_dir);
             const bool is_config_target = !registered.config.empty() && norm == registered.config;
             if (resolved.exists) {
                 if (is_config_target) {
-                    const auto saved =
-                        save_registered_config_bytes(norm, bytes, enabled, state, restart_pending,
-                                                     /*require_confirm=*/true, confirm);
+                    const auto saved = save_registered_config_bytes(
+                        norm, bytes, enabled, state, restart_pending, /*require_confirm=*/true,
+                        confirm,
+                        ctx.config_save_hooks("upload", audit_path, norm, sha256, bytes.size()));
                     if (saved.status == StrategyConfigSaveStatus::Ok) {
                         SPDLOG_INFO(
                             "strategy file uploaded | strategy={} path=\"{}\" size={} sha256={} "
                             "replaced={}",
-                            strategy_id, norm.string(), bytes.size(), strategy_sha256_hex(bytes),
-                            true);
+                            strategy_id, norm.string(), bytes.size(), sha256, true);
                         return json_response(
                             drogon::k200OK,
                             nlohmann::json{{"ok", true}, {"replaced", true}, {"etag", saved.etag}});
@@ -1996,16 +2386,21 @@ void StrategyCtrl::upload_workspace_file(
                     return make_config_save_response(saved, strategy_id, norm, bytes.size());
                 }
                 if (!writable) {
+                    ctx.failed("upload", audit_path, "strategy_read_only");
                     return error_with_code(drogon::k409Conflict, "strategy read only",
                                            "strategy_read_only");
                 }
                 if (workspace_path_protected(registered, norm, /*ancestor_of_registered=*/false) &&
                     !confirm) {
+                    ctx.failed("upload", audit_path, "confirmation_required");
                     return error_with_code(drogon::k409Conflict, "confirmation required",
                                            "confirmation_required");
                 }
+                // 覆盖写前保留旧版本快照（best effort）。
+                ctx.snapshot_version("upload", audit_path, norm);
                 const auto written = write_strategy_upload_atomic(norm, bytes, true);
                 if (!written.ok) {
+                    ctx.failed("upload", audit_path, "write_failed");
                     SPDLOG_ERROR(
                         "strategy file upload failed | strategy={} path=\"{}\" "
                         "error=\"write failed\"",
@@ -2013,10 +2408,11 @@ void StrategyCtrl::upload_workspace_file(
                     return error_with_code(drogon::k500InternalServerError, "file write failed",
                                            "file_write_failed");
                 }
+                ctx.ok("upload", audit_path, static_cast<std::int64_t>(bytes.size()), sha256);
                 SPDLOG_INFO(
                     "strategy file uploaded | strategy={} path=\"{}\" size={} sha256={} "
                     "replaced={}",
-                    strategy_id, norm.string(), bytes.size(), strategy_sha256_hex(bytes), true);
+                    strategy_id, norm.string(), bytes.size(), sha256, true);
                 nlohmann::json response = {{"ok", true}, {"replaced", true}};
                 if (!written.etag.empty()) {
                     response["etag"] = written.etag;
@@ -2026,13 +2422,13 @@ void StrategyCtrl::upload_workspace_file(
             if (is_config_target) {
                 const auto saved = save_registered_config_bytes(
                     norm, bytes, enabled, state, restart_pending, /*require_confirm=*/false,
-                    /*confirmed=*/false);
+                    /*confirmed=*/false,
+                    ctx.config_save_hooks("upload", audit_path, norm, sha256, bytes.size()));
                 if (saved.status == StrategyConfigSaveStatus::Ok) {
                     SPDLOG_INFO(
                         "strategy file uploaded | strategy={} path=\"{}\" size={} sha256={} "
                         "replaced={}",
-                        strategy_id, norm.string(), bytes.size(), strategy_sha256_hex(bytes),
-                        false);
+                        strategy_id, norm.string(), bytes.size(), sha256, false);
                     nlohmann::json response = {{"ok", true}, {"replaced", false}};
                     if (!saved.etag.empty()) {
                         response["etag"] = saved.etag;
@@ -2043,9 +2439,11 @@ void StrategyCtrl::upload_workspace_file(
             }
             const auto written = write_strategy_upload_atomic(norm, bytes, false);
             if (written.exists_conflict) {
+                ctx.failed("upload", audit_path, "file_exists");
                 return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
             }
             if (!written.ok) {
+                ctx.failed("upload", audit_path, "write_failed");
                 SPDLOG_ERROR(
                     "strategy file upload failed | strategy={} path=\"{}\" "
                     "error=\"write failed\"",
@@ -2053,17 +2451,18 @@ void StrategyCtrl::upload_workspace_file(
                 return error_with_code(drogon::k500InternalServerError, "file write failed",
                                        "file_write_failed");
             }
+            ctx.ok("upload", audit_path, static_cast<std::int64_t>(bytes.size()), sha256);
             SPDLOG_INFO(
                 "strategy file uploaded | strategy={} path=\"{}\" size={} sha256={} "
                 "replaced={}",
-                strategy_id, norm.string(), bytes.size(), strategy_sha256_hex(bytes), false);
+                strategy_id, norm.string(), bytes.size(), sha256, false);
             nlohmann::json response = {{"ok", true}, {"replaced", false}};
             if (!written.etag.empty()) {
                 response["etag"] = written.etag;
             }
             return json_response(drogon::k201Created, response);
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("upload", path));
 }
 
 void StrategyCtrl::create_workspace_file(
@@ -2079,14 +2478,21 @@ void StrategyCtrl::create_workspace_file(
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
     nlohmann::json body;
     try {
         body = nlohmann::json::parse(req->getBody());
     } catch (const std::exception&) {
+        ctx.failed("create", "", "invalid_json");
         callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
         return;
     }
     if (!body.is_object()) {
+        ctx.failed("create", "", "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
@@ -2094,18 +2500,17 @@ void StrategyCtrl::create_workspace_file(
     const auto kind_it = body.find("kind");
     if (path_it == body.end() || !path_it->is_string() || kind_it == body.end() ||
         !kind_it->is_string()) {
+        ctx.failed("create", strategy_json_string(body, "path"), "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
     const std::string path = path_it->get<std::string>();
     const std::string kind = kind_it->get<std::string>();
     if (kind != "file" && kind != "directory") {
+        ctx.failed("create", path, "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
-    const auto configs_dir = dztrader::paths::configs();
-    const auto home_dir = dztrader::paths::home();
-    const nlohmann::json snapshot = *config;
     const std::string strategy_id = id;
     std::vector<std::filesystem::path> lock_paths;
     if (const auto target = pure_workspace_write_target(snapshot, path, configs_dir, home_dir);
@@ -2115,6 +2520,7 @@ void StrategyCtrl::create_workspace_file(
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("create", path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -2126,36 +2532,45 @@ void StrategyCtrl::create_workspace_file(
         hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
-        [snapshot, configs_dir, home_dir, path, kind, strategy_id]() -> drogon::HttpResponsePtr {
+        [snapshot, configs_dir, home_dir, path, kind, strategy_id,
+         ctx]() -> drogon::HttpResponsePtr {
             if (path.empty()) {
+                ctx.failed("create", "", "invalid_path");
                 return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
             }
             const auto resolved =
                 resolve_strategy_workspace_write_path(snapshot, path, configs_dir, home_dir);
             switch (resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("create", path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("create", path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("create", path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
                     break;
             }
+            const auto target = resolved.normalized;
+            const std::string audit_path = strategy_audit_path_label(snapshot, target, configs_dir);
             if (resolved.exists) {
+                ctx.failed("create", audit_path, "file_exists");
                 return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
             }
-            const auto target = resolved.normalized;
             if (kind == "directory") {
                 std::error_code ec;
                 const bool created = std::filesystem::create_directory(target, ec);
                 if (!created) {
                     std::error_code exists_ec;
                     if (std::filesystem::exists(target, exists_ec)) {
+                        ctx.failed("create", audit_path, "file_exists");
                         return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
                     }
+                    ctx.failed("create", audit_path, "write_failed");
                     SPDLOG_ERROR(
                         "strategy file create failed | strategy={} path=\"{}\" "
                         "error=\"{}\"",
@@ -2167,9 +2582,11 @@ void StrategyCtrl::create_workspace_file(
             } else {
                 const int rc = create_empty_file_exclusive(target);
                 if (rc == 1) {
+                    ctx.failed("create", audit_path, "file_exists");
                     return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
                 }
                 if (rc != 0) {
+                    ctx.failed("create", audit_path, "write_failed");
                     SPDLOG_ERROR(
                         "strategy file create failed | strategy={} path=\"{}\" "
                         "error=\"{}\"",
@@ -2180,12 +2597,17 @@ void StrategyCtrl::create_workspace_file(
                 }
             }
             const std::string relative = validate_strategy_relative_path(path).value_or(path);
+            if (kind == "directory") {
+                ctx.ok("create", audit_path, std::int64_t{0}, std::nullopt);
+            } else {
+                ctx.ok("create", audit_path, std::int64_t{0}, strategy_sha256_hex(""));
+            }
             SPDLOG_INFO("strategy file created | strategy={} path=\"{}\" kind={}", strategy_id,
                         relative, kind);
             return json_response(drogon::k201Created,
                                  nlohmann::json{{"ok", true}, {"path", relative}});
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("create", path));
 }
 
 void StrategyCtrl::move_workspace_file(
@@ -2201,39 +2623,53 @@ void StrategyCtrl::move_workspace_file(
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
-    nlohmann::json body;
-    try {
-        body = nlohmann::json::parse(req->getBody());
-    } catch (const std::exception&) {
-        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
-        return;
-    }
-    if (!body.is_object()) {
-        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
-        return;
-    }
-    const auto from_it = body.find("from");
-    const auto to_it = body.find("to");
-    if (from_it == body.end() || !from_it->is_string() || to_it == body.end() ||
-        !to_it->is_string()) {
-        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
-        return;
-    }
-    bool confirm = false;
-    if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
-        if (!confirm_it->is_boolean()) {
-            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
-            return;
-        }
-        confirm = confirm_it->get<bool>();
-    }
-    const std::string from = from_it->get<std::string>();
-    const std::string to = to_it->get<std::string>();
+    const nlohmann::json snapshot = *config;
     const auto configs_dir = dztrader::paths::configs();
     const auto home_dir = dztrader::paths::home();
-    const nlohmann::json snapshot = *config;
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
+    auto read_move_body = [&](nlohmann::json& body, std::string& from, std::string& to,
+                              bool& confirm) -> drogon::HttpResponsePtr {
+        try {
+            body = nlohmann::json::parse(req->getBody());
+        } catch (const std::exception&) {
+            ctx.failed("move", "", "invalid_json");
+            return error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json");
+        }
+        if (!body.is_object()) {
+            ctx.failed("move", "", "invalid_body");
+            return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
+        }
+        const auto from_it = body.find("from");
+        const auto to_it = body.find("to");
+        if (from_it == body.end() || !from_it->is_string() || to_it == body.end() ||
+            !to_it->is_string()) {
+            ctx.failed("move", strategy_json_string(body, "to"), "invalid_body");
+            return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
+        }
+        from = from_it->get<std::string>();
+        to = to_it->get<std::string>();
+        const std::string action = strategy_move_action_name(snapshot, from, to);
+        if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
+            if (!confirm_it->is_boolean()) {
+                ctx.failed(action, to, "invalid_body");
+                return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
+            }
+            confirm = confirm_it->get<bool>();
+        }
+        return {};
+    };
+    nlohmann::json body;
+    std::string from;
+    std::string to;
+    bool confirm = false;
+    if (auto error = read_move_body(body, from, to, confirm)) {
+        callback(std::move(error));
+        return;
+    }
     const std::string strategy_id = id;
     const bool writable = strategy_workspace_writable(snapshot, process_mirror_.get(), id);
+    const std::string action = strategy_move_action_name(snapshot, from, to);
     std::vector<std::filesystem::path> lock_paths;
     if (const auto target = pure_workspace_write_target(snapshot, from, configs_dir, home_dir);
         target.has_value()) {
@@ -2247,6 +2683,7 @@ void StrategyCtrl::move_workspace_file(
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed(action, to, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -2258,16 +2695,18 @@ void StrategyCtrl::move_workspace_file(
         hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
-        [snapshot, configs_dir, home_dir, from, to, confirm, writable,
-         strategy_id]() -> drogon::HttpResponsePtr {
+        [snapshot, configs_dir, home_dir, from, to, confirm, writable, strategy_id, action,
+         ctx]() -> drogon::HttpResponsePtr {
             // 1. 路径语法校验（from / to 任一非法 → 400 invalid_path）。
             const auto from_valid = validate_strategy_relative_path(from);
             const auto to_valid = validate_strategy_relative_path(to);
             if (!from_valid.has_value() || !to_valid.has_value()) {
+                ctx.failed(action, to, "invalid_path");
                 return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
             }
             // 2. 源为根（空串）→ 403 file_forbidden。
             if (from.empty()) {
+                ctx.failed(action, to, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             // 3. resolve from（必须存在；symlink / 系统目录 403）。
@@ -2275,11 +2714,14 @@ void StrategyCtrl::move_workspace_file(
                 resolve_strategy_workspace_path(snapshot, from, configs_dir, home_dir);
             switch (from_resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed(action, to, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed(action, to, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed(action, to, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
@@ -2287,6 +2729,7 @@ void StrategyCtrl::move_workspace_file(
             }
             const auto from_norm = from_resolved.normalized;
             if (from_norm.empty() || from_norm == from_resolved.root_norm) {
+                ctx.failed(action, to, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             // 4. to 是 from 的后代（from/ 前缀，含 from 为文件情形）→ 400 invalid_path。
@@ -2295,6 +2738,7 @@ void StrategyCtrl::move_workspace_file(
                     from_resolved.root_norm / std::filesystem::path(*to_valid));
                 if (!to_candidate.empty() && to_candidate != from_norm &&
                     platform::path_within(to_candidate, from_norm)) {
+                    ctx.failed(action, to, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 }
             }
@@ -2303,23 +2747,30 @@ void StrategyCtrl::move_workspace_file(
                 resolve_strategy_workspace_write_path(snapshot, to, configs_dir, home_dir);
             switch (to_resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed(action, to, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed(action, to, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed(action, to, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
                     break;
             }
+            const auto to_norm = to_resolved.normalized;
+            const std::string audit_path =
+                strategy_audit_path_label(snapshot, to_norm, configs_dir);
             // 6. 目标已存在（含 to=root）→ 409 file_exists。
             if (to_resolved.exists) {
+                ctx.failed(action, audit_path, "file_exists");
                 return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
             }
-            const auto to_norm = to_resolved.normalized;
             // 7. 状态门：仅 writable。
             if (!writable) {
+                ctx.failed(action, audit_path, "strategy_read_only");
                 return error_with_code(drogon::k409Conflict, "strategy read only",
                                        "strategy_read_only");
             }
@@ -2332,12 +2783,14 @@ void StrategyCtrl::move_workspace_file(
             const bool protected_to =
                 workspace_path_protected(registered, to_norm, /*ancestor_of_registered=*/false);
             if ((protected_from || protected_to) && !confirm) {
+                ctx.failed(action, audit_path, "confirmation_required");
                 return error_with_code(drogon::k409Conflict, "confirmation required",
                                        "confirmation_required");
             }
             std::error_code ec;
             std::filesystem::rename(from_norm, to_norm, ec);
             if (ec) {
+                ctx.failed(action, audit_path, "write_failed");
                 SPDLOG_ERROR(
                     "strategy file move failed | strategy={} from=\"{}\" to=\"{}\" "
                     "error=\"{}\"",
@@ -2345,13 +2798,31 @@ void StrategyCtrl::move_workspace_file(
                 return error_with_code(drogon::k500InternalServerError, "file write failed",
                                        "file_write_failed");
             }
+            std::optional<std::int64_t> audit_size;
+            std::optional<std::string> audit_sha;
+            std::error_code stat_ec;
+            const auto to_status = std::filesystem::symlink_status(to_norm, stat_ec);
+            if (!stat_ec && to_status.type() == std::filesystem::file_type::regular) {
+                const auto hash = strategy_backup_hash_file(to_norm);
+                if (hash.ok) {
+                    audit_size = hash.size;
+                    audit_sha = hash.sha256;
+                } else {
+                    std::error_code size_ec;
+                    const auto size = std::filesystem::file_size(to_norm, size_ec);
+                    if (!size_ec) {
+                        audit_size = static_cast<std::int64_t>(size);
+                    }
+                }
+            }
+            ctx.ok(action, audit_path, audit_size, audit_sha);
             SPDLOG_INFO("strategy file moved | strategy={} from=\"{}\" to=\"{}\"", strategy_id,
                         from_norm.string(), to_norm.string());
             return json_response(
                 drogon::k200OK,
                 nlohmann::json{{"ok", true}, {"from", *from_valid}, {"to", *to_valid}});
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure(action, to));
 }
 
 void StrategyCtrl::delete_workspace_file(
@@ -2367,34 +2838,40 @@ void StrategyCtrl::delete_workspace_file(
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
     nlohmann::json body;
     try {
         body = nlohmann::json::parse(req->getBody());
     } catch (const std::exception&) {
+        ctx.failed("delete", "", "invalid_json");
         callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
         return;
     }
     if (!body.is_object()) {
+        ctx.failed("delete", "", "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
     const auto path_it = body.find("path");
     if (path_it == body.end() || !path_it->is_string()) {
+        ctx.failed("delete", strategy_json_string(body, "path"), "invalid_body");
         callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
         return;
     }
+    const std::string path = path_it->get<std::string>();
     bool confirm = false;
     if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
         if (!confirm_it->is_boolean()) {
+            ctx.failed("delete", path, "invalid_body");
             callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
             return;
         }
         confirm = confirm_it->get<bool>();
     }
-    const std::string path = path_it->get<std::string>();
-    const auto configs_dir = dztrader::paths::configs();
-    const auto home_dir = dztrader::paths::home();
-    const nlohmann::json snapshot = *config;
     const std::string strategy_id = id;
     const bool writable = strategy_workspace_writable(snapshot, process_mirror_.get(), id);
     std::vector<std::filesystem::path> lock_paths;
@@ -2405,6 +2882,7 @@ void StrategyCtrl::delete_workspace_file(
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("delete", path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -2416,23 +2894,28 @@ void StrategyCtrl::delete_workspace_file(
         hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
-        [snapshot, configs_dir, home_dir, path, confirm, writable,
-         strategy_id]() -> drogon::HttpResponsePtr {
+        [snapshot, configs_dir, home_dir, path, confirm, writable, strategy_id,
+         ctx]() -> drogon::HttpResponsePtr {
             if (path.empty()) {
+                ctx.failed("delete", "", "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
             if (!validate_strategy_relative_path(path).has_value()) {
+                ctx.failed("delete", path, "invalid_path");
                 return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
             }
             const auto resolved =
                 resolve_strategy_workspace_path(snapshot, path, configs_dir, home_dir);
             switch (resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("delete", path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("delete", path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("delete", path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
@@ -2440,9 +2923,12 @@ void StrategyCtrl::delete_workspace_file(
             }
             const auto norm = resolved.normalized;
             if (norm.empty() || norm == resolved.root_norm) {
+                ctx.failed("delete", path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
+            const std::string audit_path = strategy_audit_path_label(snapshot, norm, configs_dir);
             if (!writable) {
+                ctx.failed("delete", audit_path, "strategy_read_only");
                 return error_with_code(drogon::k409Conflict, "strategy read only",
                                        "strategy_read_only");
             }
@@ -2450,8 +2936,21 @@ void StrategyCtrl::delete_workspace_file(
             std::error_code dir_ec;
             const bool is_dir = std::filesystem::is_directory(norm, dir_ec);
             if (workspace_path_protected(registered, norm, is_dir) && !confirm) {
+                ctx.failed("delete", audit_path, "confirmation_required");
                 return error_with_code(drogon::k409Conflict, "confirmation required",
                                        "confirmation_required");
+            }
+            // 删除前先保留回收站备份；备份失败不删原目标。
+            const auto backup = create_strategy_trash_backup(
+                *ctx.repo, ctx.backup_root, ctx.strategy_id, audit_path, norm, is_dir, ctx.actor,
+                "delete", ctx.retention, strategy_now_ms());
+            if (!backup.ok) {
+                ctx.failed("delete", audit_path, "backup_failed");
+                SPDLOG_ERROR(
+                    "strategy file delete backup failed | strategy={} path=\"{}\" error=\"{}\"",
+                    strategy_id, norm.string(), backup.error);
+                return error_with_code(drogon::k500InternalServerError, "file write failed",
+                                       "file_write_failed");
             }
             std::error_code ec;
             if (is_dir) {
@@ -2463,6 +2962,16 @@ void StrategyCtrl::delete_workspace_file(
                 }
             }
             if (ec) {
+                // 原目标删除失败：清理刚写入的备份内容并标记为 purged。
+                try {
+                    if (const auto row = ctx.repo->get_strategy_file_backup(backup.backup_id);
+                        row.has_value()) {
+                        remove_strategy_backup_content(ctx.backup_root, *row);
+                        ctx.repo->mark_strategy_file_backup_purged(backup.backup_id);
+                    }
+                } catch (...) {
+                }
+                ctx.failed("delete", audit_path, "write_failed");
                 SPDLOG_ERROR(
                     "strategy file delete failed | strategy={} path=\"{}\" "
                     "error=\"{}\"",
@@ -2470,11 +2979,363 @@ void StrategyCtrl::delete_workspace_file(
                 return error_with_code(drogon::k500InternalServerError, "file write failed",
                                        "file_write_failed");
             }
+            ctx.ok("delete", audit_path, backup.size, backup.sha256);
             SPDLOG_INFO("strategy file deleted | strategy={} path=\"{}\"", strategy_id,
                         norm.string());
             return json_response(drogon::k200OK, nlohmann::json{{"ok", true}});
         },
-        std::move(callback));
+        std::move(callback), ctx.pool_failure("delete", path));
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/strategies/{id}/files/trash（admin；契约 rest §2.14，issue #1316）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::list_workspace_trash(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    std::vector<StrategyFileBackupRow> rows;
+    try {
+        rows = repo_->list_strategy_file_backups(id);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("strategy file trash list failed | strategy={} error=\"{}\"", id, e.what());
+        callback(error_response(drogon::k500InternalServerError, "trash list failed"));
+        return;
+    } catch (...) {
+        SPDLOG_ERROR("strategy file trash list failed | strategy={} error=\"unknown\"", id);
+        callback(error_response(drogon::k500InternalServerError, "trash list failed"));
+        return;
+    }
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& row : rows) {
+        nlohmann::json item = nlohmann::json::object();
+        item["id"] = row.id;
+        item["kind"] = row.kind;
+        item["original_path"] = row.original_path;
+        item["size"] = row.size;
+        item["sha256"] = row.sha256;
+        item["actor"] = row.actor;
+        item["action"] = row.action;
+        if (!row.reason.empty()) {
+            item["reason"] = row.reason;
+        }
+        item["created_at"] = row.created_at;
+        if (row.expires_at.has_value()) {
+            item["expires_at"] = *row.expires_at;
+        }
+        item["state"] = row.state;
+        items.push_back(std::move(item));
+    }
+    callback(json_response(drogon::k200OK, nlohmann::json{{"items", std::move(items)}}));
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/strategies/{id}/files/audit?before_id=&limit=（admin；契约 rest §2.14，issue #1316）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::list_workspace_audit(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto& params = req->getParameters();
+    std::optional<std::int64_t> before_id;
+    if (const auto it = params.find("before_id"); it != params.end()) {
+        std::uint64_t value = 0;
+        if (!parse_strategy_uint64_decimal(it->second, value) || value == 0 ||
+            value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+            return;
+        }
+        before_id = static_cast<std::int64_t>(value);
+    }
+    int limit = 200;
+    if (const auto it = params.find("limit"); it != params.end()) {
+        std::uint64_t value = 0;
+        if (!parse_strategy_uint64_decimal(it->second, value) || value < 1 || value > 500) {
+            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+            return;
+        }
+        limit = static_cast<int>(value);
+    }
+    std::vector<StrategyFileAuditRow> rows;
+    bool has_more = false;
+    try {
+        rows = repo_->list_strategy_file_audit(id, before_id, limit, has_more);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("strategy file audit query failed | strategy={} error=\"{}\"", id, e.what());
+        callback(error_response(drogon::k500InternalServerError, "audit query failed"));
+        return;
+    } catch (...) {
+        SPDLOG_ERROR("strategy file audit query failed | strategy={} error=\"unknown\"", id);
+        callback(error_response(drogon::k500InternalServerError, "audit query failed"));
+        return;
+    }
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& row : rows) {
+        nlohmann::json item = nlohmann::json::object();
+        item["id"] = row.id;
+        item["ts"] = row.ts;
+        item["actor"] = row.actor;
+        item["action"] = row.action;
+        item["path"] = row.path;
+        item["size"] = row.size.has_value() ? nlohmann::json(*row.size) : nlohmann::json(nullptr);
+        item["sha256"] =
+            row.sha256.has_value() ? nlohmann::json(*row.sha256) : nlohmann::json(nullptr);
+        item["result"] = row.result;
+        if (!row.reason.empty()) {
+            item["reason"] = row.reason;
+        }
+        items.push_back(std::move(item));
+    }
+    nlohmann::json next_cursor = nullptr;
+    if (has_more && !rows.empty()) {
+        next_cursor = std::to_string(rows.back().id);
+    }
+    callback(json_response(
+        drogon::k200OK,
+        nlohmann::json{{"items", std::move(items)}, {"next_cursor", std::move(next_cursor)}}));
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/strategies/{id}/files/restore（admin；契约 rest §2.14，issue #1316）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::restore_workspace_file(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const nlohmann::json snapshot = *config;
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
+                                       strategy_request_actor(req), id};
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        ctx.failed("restore", "", "invalid_json");
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
+        return;
+    }
+    if (!body.is_object()) {
+        ctx.failed("restore", "", "invalid_body");
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const auto backup_it = body.find("backup_id");
+    std::int64_t backup_id = 0;
+    bool backup_ok = false;
+    if (backup_it != body.end() && backup_it->is_number_integer()) {
+        if (backup_it->is_number_unsigned()) {
+            const auto value = backup_it->get<std::uint64_t>();
+            if (value > 0 &&
+                value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                backup_id = static_cast<std::int64_t>(value);
+                backup_ok = true;
+            }
+        } else {
+            const auto value = backup_it->get<std::int64_t>();
+            if (value > 0) {
+                backup_id = value;
+                backup_ok = true;
+            }
+        }
+    }
+    if (!backup_ok) {
+        ctx.failed("restore", "", "invalid_body");
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    bool target_provided = false;
+    std::string target;
+    if (const auto target_it = body.find("target"); target_it != body.end()) {
+        if (!target_it->is_string()) {
+            ctx.failed("restore", "", "invalid_body");
+            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+            return;
+        }
+        target_provided = true;
+        target = target_it->get<std::string>();
+    }
+    std::optional<StrategyFileBackupRow> row;
+    try {
+        row = repo_->get_strategy_file_backup(backup_id);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("strategy file restore lookup failed | strategy={} backup_id={} error=\"{}\"",
+                     id, backup_id, e.what());
+        ctx.failed("restore", target_provided ? target : std::string(), "backup_lookup_failed");
+        callback(error_response(drogon::k500InternalServerError, "restore failed"));
+        return;
+    }
+    if (!row.has_value() || row->strategy_id != id) {
+        // 备份行不属于目标策略时按不存在处理（不得跨策略恢复 / 标记他人备份）。
+        ctx.failed("restore", target_provided ? target : std::string(), "file_not_found");
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    const std::string target_raw = target_provided ? target : row->original_path;
+    const bool sentinel_target = !target_provided && (row->original_path.starts_with("kind:") ||
+                                                      row->original_path.starts_with("logs:"));
+    std::vector<std::filesystem::path> lock_paths;
+    if (!sentinel_target) {
+        if (const auto lock_target =
+                pure_workspace_write_target(snapshot, target_raw, configs_dir, home_dir);
+            lock_target.has_value()) {
+            lock_paths.push_back(*lock_target);
+        }
+    }
+    std::shared_ptr<WriteLockGuard> hold;
+    if (!lock_paths.empty()) {
+        if (!write_locks_->try_acquire(lock_paths)) {
+            ctx.failed("restore", target_raw, "file_busy");
+            callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
+            return;
+        }
+        hold = std::make_shared<WriteLockGuard>();
+        hold->locks = write_locks_.get();
+        hold->paths = std::move(lock_paths);
+    }
+    const bool enabled = strategy_enabled_flag(snapshot);
+    const std::string state = strategy_status_state(process_mirror_.get(), id);
+    const bool restart_pending = strategy_restart_pending_flag(process_mirror_.get(), id);
+    const bool writable = strategy_workspace_writable(snapshot, process_mirror_.get(), id);
+    const std::string strategy_id = id;
+    const auto target_audit_fallback = target_raw;
+    auto cleanup =
+        hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
+    run_pool_task_locked(
+        /*transfer=*/false, std::move(cleanup),
+        [snapshot, configs_dir, home_dir, target_provided, target, row, ctx, enabled, state,
+         restart_pending, writable, strategy_id]() -> drogon::HttpResponsePtr {
+            std::string audit_path = target_provided ? target : row->original_path;
+            StrategyWorkspacePathResult resolved;
+            if (target_provided) {
+                const auto validated = validate_strategy_relative_path(target);
+                if (target.empty() || !validated.has_value() || validated->empty()) {
+                    ctx.failed("restore", audit_path, "invalid_path");
+                    return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
+                }
+                resolved =
+                    resolve_strategy_workspace_write_path(snapshot, target, configs_dir, home_dir);
+            } else if (row->original_path.starts_with("kind:") ||
+                       row->original_path.starts_with("logs:")) {
+                resolved = resolve_strategy_backup_target_path(snapshot, row->original_path,
+                                                               configs_dir, home_dir);
+            } else {
+                const auto validated = validate_strategy_relative_path(row->original_path);
+                if (row->original_path.empty() || !validated.has_value() || validated->empty()) {
+                    ctx.failed("restore", audit_path, "invalid_path");
+                    return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
+                }
+                resolved = resolve_strategy_workspace_write_path(snapshot, row->original_path,
+                                                                 configs_dir, home_dir);
+            }
+            switch (resolved.status) {
+                case StrategyWorkspacePathStatus::InvalidPath:
+                    ctx.failed("restore", audit_path, "invalid_path");
+                    return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
+                case StrategyWorkspacePathStatus::Forbidden:
+                    ctx.failed("restore", audit_path, "file_forbidden");
+                    return error_with_code(drogon::k403Forbidden, "file forbidden",
+                                           "file_forbidden");
+                case StrategyWorkspacePathStatus::NotFound:
+                    ctx.failed("restore", audit_path, "file_not_found");
+                    return error_with_code(drogon::k404NotFound, "file not found",
+                                           "file_not_found");
+                case StrategyWorkspacePathStatus::Ok:
+                    break;
+            }
+            const auto to_norm = resolved.normalized;
+            audit_path = strategy_audit_path_label(snapshot, to_norm, configs_dir);
+            if (resolved.exists) {
+                ctx.failed("restore", audit_path, "file_exists");
+                return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
+            }
+            if (!writable) {
+                ctx.failed("restore", audit_path, "strategy_read_only");
+                return error_with_code(drogon::k409Conflict, "strategy read only",
+                                       "strategy_read_only");
+            }
+            const auto registered = collect_registered_paths(snapshot, configs_dir);
+            if (!registered.config.empty() && to_norm == registered.config) {
+                if (const auto block =
+                        strategy_config_edit_block_code(enabled, state, restart_pending)) {
+                    ctx.failed("restore", audit_path, *block);
+                    if (*block == "restart_pending") {
+                        return error_with_code(drogon::k409Conflict, "restart pending",
+                                               "restart_pending");
+                    }
+                    return error_with_code(drogon::k409Conflict, "strategy running",
+                                           "strategy_running");
+                }
+            }
+            if (row->state != "active") {
+                ctx.failed("restore", audit_path, "backup_not_active");
+                return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
+            }
+            const auto restored = restore_strategy_file_backup(*ctx.repo, ctx.backup_root, *row,
+                                                               to_norm, strategy_now_ms());
+            switch (restored.status) {
+                case StrategyRestoreStatus::Ok:
+                    ctx.ok("restore", audit_path, row->size, row->sha256);
+                    SPDLOG_INFO("strategy file restored | strategy={} backup_id={} path=\"{}\"",
+                                strategy_id, row->id, audit_path);
+                    return json_response(drogon::k200OK,
+                                         nlohmann::json{{"ok", true}, {"path", audit_path}});
+                case StrategyRestoreStatus::TargetExists:
+                    ctx.failed("restore", audit_path, "file_exists");
+                    return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
+                case StrategyRestoreStatus::BackupMissing:
+                    ctx.failed("restore", audit_path, "backup_missing");
+                    return error_with_code(drogon::k500InternalServerError, "file write failed",
+                                           "file_write_failed");
+                case StrategyRestoreStatus::Corrupt:
+                    ctx.failed("restore", audit_path, "backup_corrupt");
+                    return error_with_code(drogon::k500InternalServerError, "file write failed",
+                                           "file_write_failed");
+                case StrategyRestoreStatus::WriteFailed:
+                    ctx.failed("restore", audit_path, "write_failed");
+                    return error_with_code(drogon::k500InternalServerError, "file write failed",
+                                           "file_write_failed");
+                case StrategyRestoreStatus::NotActive:
+                    ctx.failed("restore", audit_path, "backup_not_active");
+                    return error_with_code(drogon::k404NotFound, "file not found",
+                                           "file_not_found");
+                case StrategyRestoreStatus::BackupNotFound:
+                    ctx.failed("restore", audit_path, "file_not_found");
+                    return error_with_code(drogon::k404NotFound, "file not found",
+                                           "file_not_found");
+            }
+            ctx.failed("restore", audit_path, "write_failed");
+            return error_with_code(drogon::k500InternalServerError, "file write failed",
+                                   "file_write_failed");
+        },
+        std::move(callback), ctx.pool_failure("restore", target_audit_fallback));
 }
 
 // ---------------------------------------------------------------------------

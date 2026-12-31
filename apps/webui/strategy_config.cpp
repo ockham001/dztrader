@@ -5,6 +5,7 @@
 #include <dztrader/io/atomic_file.h>
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 #include <toml.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -384,42 +385,66 @@ StrategyConfigSaveResult save_registered_config_core(const std::filesystem::path
                                                      const std::string& state,
                                                      bool restart_pending,
                                                      bool require_confirm,
-                                                     bool confirmed) {
+                                                     bool confirmed,
+                                                     StrategyConfigSaveHooks hooks) {
+    // `on_result` 在所有返回分支恰调用一次；钩子抛异常只记 ERROR，不改变保存结果。
+    auto finish = [&hooks](StrategyConfigSaveResult out) {
+        if (hooks.on_result) {
+            try {
+                hooks.on_result(out);
+            } catch (const std::exception& e) {
+                SPDLOG_ERROR("strategy config save on_result hook failed | error=\"{}\"", e.what());
+            } catch (...) {
+                SPDLOG_ERROR("strategy config save on_result hook failed | error=\"unknown\"");
+            }
+        }
+        return out;
+    };
     StrategyConfigSaveResult result;
     const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
     if (existing.status == StrategyFileReadStatus::TooLarge) {
         result.status = StrategyConfigSaveStatus::ExistingTooLarge;
-        return result;
+        return finish(result);
     }
     if (require_existing && existing.status != StrategyFileReadStatus::Ok) {
         result.status = StrategyConfigSaveStatus::Missing;
-        return result;
+        return finish(result);
     }
     if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
         result.status = StrategyConfigSaveStatus::Blocked;
         result.block_code = *block;
-        return result;
+        return finish(result);
     }
     if (require_confirm && !confirmed) {
         result.status = StrategyConfigSaveStatus::ConfirmRequired;
-        return result;
+        return finish(result);
     }
     if (expected_etag != nullptr && *expected_etag != existing.etag) {
         result.status = StrategyConfigSaveStatus::EtagMismatch;
-        return result;
+        return finish(result);
     }
     if (!apply_config_validation(result,
                                  validate_strategy_config_content(normalized_path, content))) {
-        return result;
+        return finish(result);
+    }
+    // 校验通过后、原子写前：仅既有配置为 Ok（旧文件仍在）时触发快照钩子。
+    if (existing.status == StrategyFileReadStatus::Ok && hooks.before_write) {
+        try {
+            hooks.before_write();
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("strategy config save before_write hook failed | error=\"{}\"", e.what());
+        } catch (...) {
+            SPDLOG_ERROR("strategy config save before_write hook failed | error=\"unknown\"");
+        }
     }
     const auto written = write_strategy_text_atomic(normalized_path, content);
     if (!written.ok) {
         result.status = StrategyConfigSaveStatus::WriteFailed;
-        return result;
+        return finish(result);
     }
     result.status = StrategyConfigSaveStatus::Ok;
     result.etag = written.etag;
-    return result;
+    return finish(result);
 }
 
 }  // namespace
@@ -472,10 +497,11 @@ StrategyConfigSaveResult save_registered_config_content(
     const std::string& state,
     bool restart_pending,
     bool require_confirm,
-    bool confirmed) {
+    bool confirmed,
+    StrategyConfigSaveHooks hooks) {
     return save_registered_config_core(normalized_path, content, &expected_etag,
                                        /*require_existing=*/true, enabled, state, restart_pending,
-                                       require_confirm, confirmed);
+                                       require_confirm, confirmed, std::move(hooks));
 }
 
 StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::path& normalized_path,
@@ -484,10 +510,11 @@ StrategyConfigSaveResult save_registered_config_bytes(const std::filesystem::pat
                                                       const std::string& state,
                                                       bool restart_pending,
                                                       bool require_confirm,
-                                                      bool confirmed) {
+                                                      bool confirmed,
+                                                      StrategyConfigSaveHooks hooks) {
     return save_registered_config_core(normalized_path, content, /*expected_etag=*/nullptr,
                                        /*require_existing=*/false, enabled, state, restart_pending,
-                                       require_confirm, confirmed);
+                                       require_confirm, confirmed, std::move(hooks));
 }
 
 StrategyAtomicWriteResult write_strategy_text_atomic(const std::filesystem::path& normalized_path,

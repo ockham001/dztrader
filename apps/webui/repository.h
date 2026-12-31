@@ -117,6 +117,56 @@ struct RefreshTokenOwner {
     int64_t token_version = 0;
 };
 
+/// 策略文件审计行（契约 rest §2.14 / issue #1316）：platform.db 的 `strategy_file_audit`
+/// 表。追加式写入，不存文件内容；`ts` 为 epoch 毫秒，`size` / `sha256` 可为 NULL，
+/// `reason` 空串 = 无。
+struct StrategyFileAuditRow {
+    int64_t id = 0;
+    int64_t ts = 0;
+    std::string actor;
+    std::string strategy_id;
+    std::string path;
+    std::string action;
+    std::optional<int64_t> size;
+    std::optional<std::string> sha256;
+    std::string result;  ///< "ok" | "failed"
+    std::string reason;
+};
+
+/// 审计插入参数（无 id；其余字段语义同 `StrategyFileAuditRow`）。
+struct StrategyFileAuditInsert {
+    int64_t ts = 0;
+    std::string actor;
+    std::string strategy_id;
+    std::string path;
+    std::string action;
+    std::optional<int64_t> size;
+    std::optional<std::string> sha256;
+    std::string result;
+    std::string reason;
+};
+
+/// 策略文件备份元数据行（契约 rest §2.14 / issue #1316）：platform.db 的
+/// `strategy_file_backups` 表。只存元数据，备份内容在独立备份区。
+/// `backup_path` 是相对备份根的 `<strategy_id>/<id>`（未 finalize 前可为空串）；
+/// 时间戳均为 epoch 毫秒；`state` 取值 "active" | "restored" | "purged"。
+struct StrategyFileBackupRow {
+    int64_t id = 0;
+    std::string strategy_id;
+    std::string kind;  ///< "version" | "trash"
+    std::string original_path;
+    std::string backup_path;
+    int64_t size = 0;
+    std::string sha256;
+    std::string actor;
+    std::string action;
+    std::string reason;
+    int64_t created_at = 0;
+    std::optional<int64_t> expires_at;
+    std::string state;
+    std::optional<int64_t> restored_at;
+};
+
 /// Password hashing (PBKDF2-SHA256, format: pbkdf2_sha256$iterations$salt_hex$hash_hex).
 std::string hash_password(const std::string& password);
 bool verify_password(const std::string& password, const std::string& hash);
@@ -286,6 +336,53 @@ public:
     /// 吊销该用户全部未吊销刷新令牌行（已吊销行保留首次 `revoked_at`）。
     /// @return 受影响行数
     int revoke_all_refresh_tokens(const std::string& username, int64_t now);
+
+    // 策略文件审计 / 备份元数据（契约 rest §2.14 / issue #1316）：platform.db 的
+    // `strategy_file_audit` 与 `strategy_file_backups` 两表。文件内容永不进 SQLite。
+
+    /// 追加一条审计行。
+    /// @return 新行 id
+    int64_t insert_strategy_file_audit(const StrategyFileAuditInsert& row);
+    /// 审计倒序分页查询（`id DESC`）。`before_id` 有值时只取 `id < before_id` 的行；
+    /// 查询 `limit + 1` 行判断 `has_more`（最多返回 `limit` 行）。
+    std::vector<StrategyFileAuditRow> list_strategy_file_audit(const std::string& strategy_id,
+                                                               std::optional<int64_t> before_id,
+                                                               int limit,
+                                                               bool& has_more);
+    /// 删除 `ts < cutoff_ts` 的审计行。
+    /// @return 受影响行数
+    int64_t purge_strategy_file_audit_before(int64_t cutoff_ts);
+
+    /// 插入一条备份元数据行（`backup_path` 可空串、`size` 可 0、`sha256` 可空串；
+    /// `expires_at` / `restored_at` 为 nullopt 时绑定 NULL）。
+    /// @return 新行 id
+    int64_t insert_strategy_file_backup(const StrategyFileBackupRow& row);
+    /// 写入备份内容路径、大小与 sha256（备份内容落盘后调用）。
+    /// @return true=目标行存在并已更新
+    bool finalize_strategy_file_backup(int64_t id,
+                                       const std::string& backup_path,
+                                       int64_t size,
+                                       const std::string& sha256);
+    /// 删除一条备份元数据行。
+    /// @return true=目标行存在并已删除
+    bool delete_strategy_file_backup(int64_t id);
+    std::optional<StrategyFileBackupRow> get_strategy_file_backup(int64_t id);
+    /// 某策略的全部备份行（`id DESC`）。
+    std::vector<StrategyFileBackupRow> list_strategy_file_backups(const std::string& strategy_id);
+    /// 标记恢复完成（`state='restored'`, `restored_at=?`），仅当 `state='active'`。
+    bool mark_strategy_file_backup_restored(int64_t id, int64_t restored_at);
+    /// 标记备份内容已清理（`state='purged'`），仅当 `state='active'`。
+    bool mark_strategy_file_backup_purged(int64_t id);
+    /// 已过期且仍活跃的备份：`state='active' AND expires_at IS NOT NULL AND
+    /// expires_at <= now_ms`，`id ASC`。
+    std::vector<StrategyFileBackupRow> list_expired_strategy_file_backups(int64_t now_ms);
+    /// 某策略某原路径的活跃版本快照：`state='active' AND kind='version'`，
+    /// `created_at DESC, id DESC`。
+    std::vector<StrategyFileBackupRow> list_strategy_file_versions(
+        const std::string& strategy_id, const std::string& original_path);
+    /// 全部活跃版本快照（维护清理分组用）：`strategy_id, original_path, created_at DESC,
+    /// id DESC`。
+    std::vector<StrategyFileBackupRow> list_all_active_strategy_file_versions();
 
 private:
     sqlite3* db_ = nullptr;
