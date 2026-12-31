@@ -142,11 +142,28 @@ R12 std::filesystem::path implicit conversion to std::string
     first-parameter overload, and declaration/definition lines are skipped -- a
     conservative lexical trade-off, zero false positives on the current tree.
 
+R13 std::chrono::file_clock::to_sys / from_sys (GNU extension, absent in MSVC STL)
+    MSVC's std::chrono::file_clock implements only to_utc / from_utc; to_sys / from_sys
+    are libstdc++ GNU extensions (/usr/include/c++/13/bits/chrono.h:1455-1498), so Linux
+    GCC 13 compiles them while MSVC fails to compile. #1316 shipped
+    `std::chrono::file_clock::to_sys(file_time)` in apps/webui/strategy_file_audit.cpp:470
+    (HEAD 4fef5b95) and only the Standards review caught it; 3bb0c866 replaced it with a
+    time_point_cast offset shift, the portable form already used by
+    apps/webui/log_service.cpp's format_file_time. R13 scans tracked .h/.hpp/.hh/.hxx/.cc/
+    .cxx/.cpp for file_clock::to_sys / file_clock::from_sys calls (whitespace around `::`
+    and the std::chrono:: prefix allowed); comments, string/char literals and preprocessor
+    lines are blanked first, and member accesses (`obj.file_clock::to_sys`,
+    `ptr->file_clock::from_sys`) or foreign qualifications (`ns::file_clock::to_sys`) are
+    skipped as a conservative false-negative trade-off. The fix is a time_point_cast
+    offset shift between the two clocks or reusing an existing portable conversion
+    (format_file_time style); there is no portable call-form replacement.
+
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
-   --selftest  run the in-memory R8/R9/R10/R11/R12 fixtures (no workspace writes, no git needed)
+   --selftest  run the in-memory R8/R9/R10/R11/R12/R13 fixtures (no workspace writes,
+               no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
 and every tracked CMakeLists.txt / *.cmake (R7 needs the target graph, not single
-files; R10 scans every compile-option call; R11/R12 scan the .h/.cpp part).
+files; R10 scans every compile-option call; R11/R12/R13 scan the .h/.cpp part).
 Exit 1 on any violation, 0 when clean.
 """
 
@@ -949,6 +966,102 @@ def check_path_string_implicit(path, text, r12_index):
              "path::value_type is wchar_t and rejects it with C2664 / C2737 (#1314). "
              "Wrap the path expression in .string() (e.g. (work / \"name\").string())"
              % value))
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# R13: std::chrono::file_clock::to_sys / from_sys (GNU extension, absent in MSVC STL).
+# ---------------------------------------------------------------------------
+# MSVC's std::chrono::file_clock implements only to_utc() / from_utc(); to_sys() /
+# from_sys() are libstdc++ GNU extensions (/usr/include/c++/13/bits/chrono.h:1455-1498),
+# so Linux GCC 13 compiles them while MSVC fails to compile. #1316 shipped
+# `std::chrono::file_clock::to_sys(file_time)` in apps/webui/strategy_file_audit.cpp:470
+# (HEAD 4fef5b95) and only the Standards review caught it; 3bb0c866 replaced it with a
+# time_point_cast offset shift, the portable form already used by
+# apps/webui/log_service.cpp's format_file_time. The check is lexical: it reports
+# file_clock::to_sys / file_clock::from_sys with an optional std::chrono:: prefix and
+# whitespace around `::` after blanking comments, string/char literals and preprocessor
+# lines (same `_scan_view` + preprocessor blanking as R11). Member accesses
+# (`obj.file_clock::to_sys` / `ptr->file_clock::from_sys`) and foreign qualifications
+# (`ns::file_clock::to_sys`) are skipped as a conservative false-negative trade-off.
+R13_FILE_CLOCK_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:(?:::)?(?:std\s*::\s*)?chrono\s*::\s*)?"
+    r"file_clock\s*::\s*(to_sys|from_sys)\b")
+R13_CPP_SUFFIXES = R11_CPP_SUFFIXES
+
+
+def _r13_is_member_or_foreign_qualification(view, match):
+    """R13: True when the matched call sits behind `.`/`->` or a foreign `::` scope."""
+    start = match.start()
+    text = match.group(0)
+    i = start - 1
+    while i >= 0 and view[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if view[i] == ".":
+        return True
+    if view[i] == ">" and i > 0 and view[i - 1] == "-":
+        return True
+    if not (view[i] == ":" and i > 0 and view[i - 1] == ":"):
+        return False
+    # Directly after a `::`: only the std::chrono / chrono prefix (or a leading global
+    # `::std::chrono`) names the chrono clock; `ns::file_clock` is a different type.
+    if text.startswith("::"):
+        return True
+    body = text
+    if body.startswith("file_clock"):
+        return True
+    if not body.startswith(("std", "chrono")):
+        return True
+    # A genuine global `::std::chrono` is at expression start; `foo::std::chrono` is not.
+    j = i - 2
+    while j >= 0 and view[j].isspace():
+        j -= 1
+    if j < 0:
+        return False
+    return view[j].isalnum() or view[j] in "_>)"
+
+
+def check_file_clock_to_sys(path, text):
+    """R13: report std::chrono::file_clock::to_sys / from_sys calls.
+
+    MSVC's file_clock only provides to_utc / from_utc; to_sys / from_sys are libstdc++ GNU
+    extensions (/usr/include/c++/13/bits/chrono.h). #1316 shipped
+    `std::chrono::file_clock::to_sys(file_time)` in apps/webui/strategy_file_audit.cpp:470
+    (HEAD 4fef5b95); 3bb0c866 replaced it with a time_point_cast offset shift. Comments,
+    string/char literals and preprocessor lines are blanked first; member accesses and
+    foreign qualifications are skipped (a conservative miss, not a false positive).
+    """
+    if not path.endswith(R13_CPP_SUFFIXES):
+        return []
+    view = _r9_blank_preprocessor(_scan_view(text))
+    if "file_clock" not in view:
+        return []
+    line_starts = [0]
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def line_of(offset):
+        return bisect.bisect_right(line_starts, offset)
+
+    errors = []
+    for match in R13_FILE_CLOCK_CALL_RE.finditer(view):
+        if _r13_is_member_or_foreign_qualification(view, match):
+            continue
+        method = match.group(1)
+        errors.append(
+            (line_of(match.start()),
+             "R13: file_clock::%s is a libstdc++ GNU extension that MSVC's "
+             "std::chrono::file_clock does not implement (MSVC provides only to_utc / "
+             "from_utc), so the Linux gate compiles while MSVC fails (#1316: "
+             "apps/webui/strategy_file_audit.cpp:470, fixed in 3bb0c866). Replace the "
+             "conversion with a time_point_cast offset shift between the clocks or reuse "
+             "the existing portable conversion (format_file_time style); there is no "
+             "portable call-form replacement for to_sys / from_sys"
+             % method))
     return errors
 
 
@@ -1972,7 +2085,7 @@ public:
 
 
 def run_selftest():
-    """Verify R8, R9, R10, R11 and R12 against in-memory fixtures (no worktree writes, no git)."""
+    """Verify R8, R9, R10, R11, R12 and R13 against in-memory fixtures (no worktree writes, no git)."""
     failures = 0
     cases = 0
 
@@ -2694,6 +2807,110 @@ void calls() {
     # Declaration/definition lines are skipped by design (only call sites are reported).
     run_r12_case("r12_declaration_line_negative", r12_declaration_line, [])
 
+    def run_r13_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        errors = check_file_clock_to_sys("fixture.cpp", body)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R13:"):
+                problems.append("message is not an R13 finding: %r" % message)
+            if "MSVC" not in message or "time_point_cast" not in message:
+                problems.append("message lacks MSVC/time_point_cast hint: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    r13_to_sys = """\
+#include <chrono>
+
+void convert(std::chrono::file_clock::time_point file_time) {
+    const auto sys_time = std::chrono::file_clock::to_sys(file_time);
+    (void)sys_time;
+}
+"""
+    run_r13_case(
+        "r13_to_sys_qualified_call",
+        r13_to_sys,
+        [line_of(r13_to_sys, "std::chrono::file_clock::to_sys(file_time)")],
+        expect_in_message=("R13:", "file_clock", "to_sys", "time_point_cast"))
+
+    r13_from_sys_unqualified = """\
+void convert(std::chrono::file_clock::time_point file_time) {
+    const auto sys_time = file_clock::from_sys(file_time);
+    (void)sys_time;
+}
+"""
+    run_r13_case(
+        "r13_from_sys_unqualified_call",
+        r13_from_sys_unqualified,
+        [line_of(r13_from_sys_unqualified, "file_clock::from_sys(file_time)")],
+        expect_in_message=("from_sys", "file_clock"))
+
+    r13_whitespace_qualified = """\
+void convert(std::chrono::file_clock::time_point file_time) {
+    const auto a = std :: chrono :: file_clock :: to_sys(file_time);
+    const auto b = file_clock :: from_sys(file_time);
+    (void)a;
+    (void)b;
+}
+"""
+    run_r13_case(
+        "r13_whitespace_around_scope_calls",
+        r13_whitespace_qualified,
+        [line_of(r13_whitespace_qualified, "std :: chrono :: file_clock :: to_sys"),
+         line_of(r13_whitespace_qualified, "file_clock :: from_sys")],
+        expect_in_message=("to_sys", "from_sys"))
+
+    r13_comments_literals_preprocessor = """\
+#include <chrono>
+// std::chrono::file_clock::to_sys(file_time) in a comment
+/* file_clock::from_sys(file_time) in a block comment */
+const char* pattern = "std::chrono::file_clock::to_sys(file_time)";
+const char quote = 't';
+#define R13_PROBE std::chrono::file_clock::to_sys(file_time)
+#if defined(std::chrono::file_clock::from_sys)
+#endif
+void consume() {
+    (void)pattern;
+    (void)quote;
+}
+"""
+    run_r13_case("r13_comments_literals_preprocessor_negative",
+                 r13_comments_literals_preprocessor, [])
+
+    r13_now_and_utc = """\
+#include <chrono>
+void f(std::chrono::file_clock::time_point file_time) {
+    const auto now = std::chrono::file_clock::now();
+    const auto utc = std::chrono::file_clock::to_utc(file_time);
+    const auto back = std::chrono::file_clock::from_utc(utc);
+    (void)now;
+    (void)back;
+}
+"""
+    run_r13_case("r13_now_to_utc_from_utc_negative", r13_now_and_utc, [])
+
+    r13_member_foreign = """\
+#include <chrono>
+struct Holder { int value; };
+struct file_clock { static int to_sys(int v); };
+namespace demo { struct file_clock { static int from_sys(int v); }; }
+int member(Holder& h) { return h.file_clock::to_sys(h.value); }
+int foreign() { return demo::file_clock::from_sys(1); }
+int word_form() { return my_file_clock::to_sys(1); }
+"""
+    run_r13_case("r13_member_and_foreign_qualified_negative", r13_member_foreign, [])
+
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
         return 1
@@ -2719,16 +2936,19 @@ def check_file(path, nodiscard_index, r12_index):
     errors += check_shadowed_local(path, text)
     errors += check_windows_sdk_macro_identifiers(path, text)
     errors += check_path_string_implicit(path, text, r12_index)
+    errors += check_file_clock_to_sys(path, text)
     return sorted(set(errors))
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="check for Windows/MSVC-only build hazards (R1-R12; R11 rejects "
+        description="check for Windows/MSVC-only build hazards (R1-R13; R11 rejects "
                     "unqualified Windows SDK macro identifiers small/near/far; R12 rejects "
-                    "std::filesystem::path joins passed to std::string-first functions)")
+                    "std::filesystem::path joins passed to std::string-first functions; "
+                    "R13 rejects std::chrono::file_clock::to_sys / from_sys)")
     parser.add_argument("--selftest", action="store_true",
-                        help="run the in-memory R8/R9/R10/R11/R12 fixtures (worktree untouched)")
+                        help="run the in-memory R8/R9/R10/R11/R12/R13 fixtures "
+                             "(worktree untouched)")
     parser.add_argument("files", nargs="*",
                         help="files to scan (default: tracked sources)")
     args = parser.parse_args(argv)
