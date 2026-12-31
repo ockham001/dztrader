@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tests for scripts/check_msvc_hazards.py 的 R8（#874）、R9（#1080）、R10（#1308）、
-R11（#1337）与 R6（#908）
+R11（#1337）、R12（#1345）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
@@ -8,7 +8,9 @@ R11（#1337）与 R6（#908）
 遮蔽外层局部），修复后形态退出 0；R10 在 CMake 文件输入下报非法 MSVC 告警开关
 `/w4062`（`文件:行号: R10:`），合法形态退出 0；R11 在 C++ 文件输入下报未加限定的
 Windows SDK 宏标识符 `small`/`near`/`far`（`文件:行号: R11:`），`small_resp`、字符串
-字面量与限定名退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
+字面量与限定名退出 0；R12 在 C++ 文件输入下报把 path 拼接实参传给 std::string 首参
+函数的调用（`文件:行号: R12:` + `.string()` 修法），`.string()` 包裹与 path 首参函数
+退出 0。内置 `--selftest` 覆盖内存 fixture 的判定细节；
 这一层补的是参数接线、输出形态与退出码（只测内部函数会放过「消息打错流 / 退出码吞掉」
 这类真实故障）。
 
@@ -32,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 
 # 内置 selftest 的用例数（`selftest: N cases passed`）。增删 fixture 时同步这里。
-EXPECTED_SELFTEST_CASES = 37
+EXPECTED_SELFTEST_CASES = 47
 
 
 def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
@@ -299,6 +301,65 @@ class MsvcHazardR11Test(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("R11:", result.stdout)
+
+
+class MsvcHazardR12Test(unittest.TestCase):
+    """R12 rejects path joins passed to std::string-first functions (#1345)."""
+
+    def _run_cpp(self, content: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r12_") as tmp:
+            path = Path(tmp) / "strategy_controller_test.cpp"
+            path.write_text(content, encoding="utf-8")
+            return run_checker(path.name, cwd=Path(tmp))
+
+    def test_path_join_to_string_param_is_reported(self):
+        result = self._run_cpp(
+            "#include <filesystem>\n"
+            "#include <string>\n"
+            "static std::string read_disk_bytes(const std::string& path) { return path; }\n"
+            "void t(const std::filesystem::path& work) {\n"
+            "    EXPECT_EQ(read_disk_bytes(work / \"note.txt.tmp\" / \"keep.txt\"), \"keep\");\n"
+            "}\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("strategy_controller_test.cpp:5: R12:", result.stdout)
+        self.assertIn("read_disk_bytes", result.stdout)
+        self.assertIn(".string()", result.stdout)
+
+    def test_cross_file_declaration_index_is_resolved(self):
+        with tempfile.TemporaryDirectory(prefix="dz_r12_cross_") as tmp:
+            decl = Path(tmp) / "decl.h"
+            decl.write_text(
+                "#pragma once\n"
+                "#include <string>\n"
+                "std::string read_disk_bytes(const std::string& path);\n",
+                encoding="utf-8")
+            call = Path(tmp) / "call.cpp"
+            call.write_text(
+                "#include \"decl.h\"\n"
+                "#include <filesystem>\n"
+                "void t(const std::filesystem::path& work) {\n"
+                "    EXPECT_EQ(read_disk_bytes(work / \"note.txt.tmp\"), \"keep\");\n"
+                "}\n",
+                encoding="utf-8")
+            result = run_checker(str(decl), str(call))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("call.cpp:4: R12:", result.stdout)
+        self.assertIn("read_disk_bytes", result.stdout)
+
+    def test_wrapped_dot_string_and_path_param_are_clean(self):
+        result = self._run_cpp(
+            "#include <filesystem>\n"
+            "#include <string>\n"
+            "static std::string read_disk_bytes(const std::string& path) { return path; }\n"
+            "static std::string list_dir_names(const std::filesystem::path& path) "
+            "{ return path.string(); }\n"
+            "void t(const std::filesystem::path& work) {\n"
+            "    EXPECT_EQ(read_disk_bytes((work / \"note.txt.tmp\").string()), \"keep\");\n"
+            "    EXPECT_EQ(list_dir_names(work / \"note.txt.tmp\"), \"keep\");\n"
+            "}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+        self.assertNotIn("R12:", result.stdout)
 
 
 if __name__ == "__main__":

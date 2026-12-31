@@ -128,11 +128,25 @@ R11 Windows SDK header macros used as unqualified identifiers
     (or as natural-language identifiers), so only the zero-false-positive trio is
     enforced -- expand the list only after a clean run on the whole tree.
 
+R12 std::filesystem::path implicit conversion to std::string
+    libstdc++'s path::value_type is char, so a path converts implicitly to std::string
+    and Linux GCC compiles the call; MSVC's path::value_type is wchar_t, so the path
+    only converts to std::wstring and the call fails with C2664 / C2737 (#1314: Windows
+    CI run 52933194673 attempt 1, job 163882554166, step Build (shard C++); fixed by
+    adding .string() in 49e61da0). R12 collects tracked .h/.cpp declarations whose
+    first parameter is std::string / const std::string&, then reports calls in the
+    scanned files whose first argument is a path join (`ident / "literal"` or
+    `) / "literal"`, nested forms included) without an explicit .string() / .wstring() /
+    std::string(...) wrap, naming the .string() fix. Member calls (obj.f(...) /
+    ptr->f(...)), calls to a name that also has a std::filesystem::path
+    first-parameter overload, and declaration/definition lines are skipped -- a
+    conservative lexical trade-off, zero false positives on the current tree.
+
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
-   --selftest  run the in-memory R8/R9/R10/R11 fixtures (no workspace writes, no git needed)
+   --selftest  run the in-memory R8/R9/R10/R11/R12 fixtures (no workspace writes, no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
 and every tracked CMakeLists.txt / *.cmake (R7 needs the target graph, not single
-files; R10 scans every compile-option call; R11 scans the .h/.cpp part).
+files; R10 scans every compile-option call; R11/R12 scan the .h/.cpp part).
 Exit 1 on any violation, 0 when clean.
 """
 
@@ -641,6 +655,300 @@ def check_windows_sdk_macro_identifiers(path, text):
              "green; rename the identifier (e.g. '%s_body' or '%s_value') -- qualifying "
              "it does not avoid the object-like macro"
              % (value, value, value)))
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# R12: a std::filesystem::path join passed to a std::string-first-parameter function.
+# ---------------------------------------------------------------------------
+# libstdc++'s std::filesystem::path::value_type is char, so a path converts implicitly to
+# std::string and Linux GCC compiles the call; MSVC's path::value_type is wchar_t, so the
+# path only converts to std::wstring and the same call fails with C2664 / C2737 (#1314:
+# Windows CI run 52933194673 attempt 1, job 163882554166, step Build (shard C++)). The
+# check is deliberately lexical and conservative: it reports only a direct path join
+# (`ident / "literal"`, `) / "literal"`, nested forms included) in the first argument of
+# a call to a function whose first parameter is std::string or const std::string&.
+# Member calls (obj.f(...) / ptr->f(...)) are skipped because the static type is not
+# derivable from text; so are calls to a name that also has a
+# std::filesystem::path first-parameter overload and path-first-parameter functions
+# themselves; declaration/definition lines are skipped, and an argument wrapped in
+# .string() / .wstring() / std::string(...) is clean.
+_R12_STRING_TYPE = ("std", "::", "string")
+_R12_PATH_TYPE = ("std", "::", "filesystem", "::", "path")
+_R12_CPP_SUFFIXES = R11_CPP_SUFFIXES
+
+
+def _r12_scan_view(text):
+    """Blank comments and literal contents while keeping the quote characters.
+
+    R12 needs to see a string literal after `/` as a `"` token, so unlike _scan_view
+    (which blanks the whole literal) the first and last characters of each literal are
+    preserved; newlines and offsets stay aligned with the original text.
+    """
+    def repl(match):
+        text = match.group(0)
+        if text.startswith(("//", "/*")):
+            return re.sub(r"[^\n]", " ", text)
+        if len(text) <= 2:
+            return text
+        return text[0] + re.sub(r"[^\n]", " ", text[1:-1]) + text[-1]
+    return _COMMENT_OR_STRING_RE.sub(repl, text)
+
+
+def _r12_first_param(params):
+    """Split a parameter list at top-level commas and return the first parameter."""
+    parts = []
+    current = []
+    depth = 0
+    for tok in params:
+        value = tok[0]
+        if value in ("(", "[", "{", "<"):
+            depth += 1
+        elif value in (")", "]", "}", ">"):
+            if depth > 0:
+                depth -= 1
+        elif value == "," and depth == 0:
+            parts.append(current)
+            current = []
+            continue
+        current.append(tok)
+    parts.append(current)
+    return parts[0] if parts else []
+
+
+def _r12_param_kind(params):
+    """Return 'string', 'path' or None for the first parameter's type."""
+    tokens = [tok[0] for tok in _r12_first_param(params)]
+    for kind, type_tokens in (("string", _R12_STRING_TYPE), ("path", _R12_PATH_TYPE)):
+        i = 0
+        n = len(tokens)
+        if i < n and tokens[i] in ("const", "volatile"):
+            i += 1
+        if tuple(tokens[i:i + len(type_tokens)]) != type_tokens:
+            continue
+        i += len(type_tokens)
+        if i < n and tokens[i] in ("&", "&&"):
+            i += 1
+        if i < n and _r9_is_ident(tokens[i]) and tokens[i] not in _R9_KEYWORDS:
+            i += 1
+        if i == n or (i < n and tokens[i] == "="):
+            return kind
+    return None
+
+
+def _r12_function_head(tokens, start, end, match):
+    """Return (name, name_offset, parameter_tokens) for a function head, else None."""
+    if start >= end or _r9_head_has_assign(tokens, start, end, match):
+        return None
+    k = start
+    while k < end:
+        value = tokens[k][0]
+        if value == "[":
+            close = match.get(k)
+            if close is not None and close < end:
+                k = close + 1
+                continue
+            k += 1
+            continue
+        if value != "(":
+            k += 1
+            continue
+        close = match.get(k)
+        if close is None or close >= end:
+            return None
+        if k > start:
+            prev_value, prev_offset = tokens[k - 1]
+            if (_r9_is_ident(prev_value) and prev_value not in _R9_KEYWORDS
+                    and _r9_valid_function_tail(tokens, close + 1, end, match)):
+                return prev_value, prev_offset, tokens[k + 1:close]
+        k = close + 1
+    return None
+
+
+def _r12_scan_declarations(text):
+    """Collect string-first names, path-first names and declaration name offsets."""
+    string_names = set()
+    path_names = set()
+    decl_offsets = set()
+    if "string" not in text and "filesystem" not in text:
+        return string_names, path_names, decl_offsets
+    view = _r9_blank_preprocessor(_r12_scan_view(text))
+    tokens = _r9_tokenize(view)
+    if not tokens:
+        return string_names, path_names, decl_offsets
+    match = _r9_match_brackets(tokens)
+
+    def record(head):
+        name, offset, params = head
+        decl_offsets.add(offset)
+        kind = _r12_param_kind(params)
+        if kind == "string":
+            string_names.add(name)
+        elif kind == "path":
+            path_names.add(name)
+
+    def scan_region(start, end):
+        i = start
+        while i < end:
+            value = tokens[i][0]
+            if value in (";", "}"):
+                i += 1
+                continue
+            item_start = i
+            j = i
+            while j < end:
+                value = tokens[j][0]
+                if value == ";":
+                    head = _r12_function_head(tokens, item_start, j, match)
+                    if head:
+                        record(head)
+                    i = j + 1
+                    break
+                if value == "{":
+                    close = match.get(j)
+                    if close is None or close >= end:
+                        i = end
+                        break
+                    head = _r12_function_head(tokens, item_start, j, match)
+                    if head:
+                        record(head)
+                        i = close + 1
+                        break
+                    if _r9_is_namespace_head(tokens, item_start, j):
+                        scan_region(j + 1, close)
+                    elif _r9_is_class_head(tokens, item_start, j):
+                        scan_region(j + 1, close)
+                    elif _r9_is_linkage_head(tokens, item_start, j):
+                        scan_region(j + 1, close)
+                    i = close + 1
+                    break
+                if value == "}":
+                    i = j
+                    break
+                if value in ("(", "["):
+                    close = match.get(j)
+                    if close is not None and close < end:
+                        j = close + 1
+                        continue
+                j += 1
+            else:
+                i = end
+
+    scan_region(0, len(tokens))
+    return string_names, path_names, decl_offsets
+
+
+def build_r12_index(paths):
+    """Index R12 declarations across every scanned file.
+
+    Returns (string_first_names, path_first_names, decl_offsets_by_path). A name that
+    also has a std::filesystem::path first-parameter overload is dropped from the
+    string set -- calls to it are ambiguous without a type table and are skipped.
+    """
+    string_names = set()
+    path_names = set()
+    decl_offsets = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        file_strings, file_paths, offsets = _r12_scan_declarations(text)
+        string_names |= file_strings
+        path_names |= file_paths
+        decl_offsets[path] = offsets
+    return string_names - path_names, path_names, decl_offsets
+
+
+def _r12_first_argument(tokens, open_index, close_index):
+    """Tokens of the first call argument, split at top-level commas."""
+    depth = 0
+    start = open_index + 1
+    for i in range(start, close_index):
+        value = tokens[i][0]
+        if value in ("(", "[", "{"):
+            depth += 1
+        elif value in (")", "]", "}"):
+            if depth > 0:
+                depth -= 1
+        elif value == "," and depth == 0:
+            return tokens[start:i]
+    return tokens[start:close_index]
+
+
+def _r12_has_path_join(arg_tokens):
+    """True when the argument has a `(ident | )) / "literal"` path-join shape."""
+    for i in range(1, len(arg_tokens) - 1):
+        if arg_tokens[i][0] != "/":
+            continue
+        if arg_tokens[i + 1][0] != '"':
+            continue
+        previous = arg_tokens[i - 1][0]
+        if _r9_is_ident(previous) or previous == ")":
+            return True
+    return False
+
+
+def _r12_explicit_string(arg_tokens):
+    """True when the argument wraps the path in .string() / .wstring() / std::string()."""
+    values = [tok[0] for tok in arg_tokens]
+    for i, value in enumerate(values):
+        if value not in ("string", "wstring"):
+            continue
+        if i > 0 and values[i - 1] == "." and i + 1 < len(values) and values[i + 1] == "(":
+            return True
+        if (i >= 2 and values[i - 2] == "std" and values[i - 1] == "::"
+                and i + 1 < len(values) and values[i + 1] == "("):
+            return True
+    return False
+
+
+def check_path_string_implicit(path, text, r12_index):
+    """R12: report path-join arguments passed to a std::string first-parameter function."""
+    if not path.endswith(_R12_CPP_SUFFIXES):
+        return []
+    string_names, _path_names, decl_by_path = r12_index
+    if not string_names:
+        return []
+    view = _r9_blank_preprocessor(_r12_scan_view(text))
+    if "/" not in view:
+        return []
+    tokens = _r9_tokenize(view)
+    if not tokens:
+        return []
+    match = _r9_match_brackets(tokens)
+    decl_offsets = decl_by_path.get(path)
+    if decl_offsets is None:
+        _, _, decl_offsets = _r12_scan_declarations(text)
+    errors = []
+    for idx, (value, offset) in enumerate(tokens):
+        if value not in string_names:
+            continue
+        if offset in decl_offsets:
+            continue
+        if idx > 0 and tokens[idx - 1][0] in (".", "->"):
+            continue
+        if idx + 1 >= len(tokens) or tokens[idx + 1][0] != "(":
+            continue
+        open_index = idx + 1
+        close_index = match.get(open_index)
+        if close_index is None:
+            continue
+        arg_tokens = _r12_first_argument(tokens, open_index, close_index)
+        if not arg_tokens or not _r12_has_path_join(arg_tokens):
+            continue
+        if _r12_explicit_string(arg_tokens):
+            continue
+        line = text.count("\n", 0, offset) + 1
+        errors.append(
+            (line,
+             "R12: first argument to '%s' is a std::filesystem::path join with a string "
+             "literal while its first parameter is std::string; libstdc++ converts path "
+             "implicitly (path::value_type=char) and Linux GCC compiles, but MSVC's "
+             "path::value_type is wchar_t and rejects it with C2664 / C2737 (#1314). "
+             "Wrap the path expression in .string() (e.g. (work / \"name\").string())"
+             % value))
     return errors
 
 
@@ -1664,7 +1972,7 @@ public:
 
 
 def run_selftest():
-    """Verify R8, R9, R10 and R11 against in-memory fixtures (no worktree writes, no git)."""
+    """Verify R8, R9, R10, R11 and R12 against in-memory fixtures (no worktree writes, no git)."""
     failures = 0
     cases = 0
 
@@ -2197,6 +2505,195 @@ int qualify(Holder& h, Holder* p) {
     # object-like macros expand qualified tokens too, so this is not a safe fix.
     run_r11_case("r11_qualified_names_negative", r11_negative_qualified, [])
 
+    def run_r12_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        strings, paths, offsets = _r12_scan_declarations(body)
+        index = (strings - paths, paths, {"fixture.cpp": offsets})
+        errors = check_path_string_implicit("fixture.cpp", body, index)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R12:"):
+                problems.append("message is not an R12 finding: %r" % message)
+            if ".string()" not in message:
+                problems.append("message lacks .string() fix: %r" % message)
+            if "C2664" not in message or "path" not in message:
+                problems.append("message lacks C2664/path context: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    r12_pre_1314 = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void save_failure_case(const std::filesystem::path& work) {
+    EXPECT_EQ(read_disk_bytes(work / "note.txt.tmp" / "keep.txt"), "keep");
+}
+"""
+    run_r12_case(
+        "r12_path_join_call",
+        r12_pre_1314,
+        [line_of(r12_pre_1314, "EXPECT_EQ(read_disk_bytes(work /")],
+        expect_in_message=("R12:", "read_disk_bytes", "C2664", "path", "MSVC"))
+
+    r12_paren_left = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void paren_left_operand(const std::filesystem::path& work) {
+    EXPECT_EQ(read_disk_bytes((work / "note.txt.tmp") / "keep.txt"), "keep");
+}
+"""
+    run_r12_case(
+        "r12_paren_left_operand_call",
+        r12_paren_left,
+        [line_of(r12_paren_left, "EXPECT_EQ(read_disk_bytes((work /")],
+        expect_in_message=("read_disk_bytes",))
+
+    r12_path_param = """\
+#include <filesystem>
+#include <string>
+#include <vector>
+
+static std::vector<std::string> list_dir_names(const std::filesystem::path& path) {
+    return {};
+}
+
+void lists(const std::filesystem::path& work) {
+    const auto names = list_dir_names(work / "note.txt.tmp" / "keep.txt");
+    (void)names;
+}
+"""
+    run_r12_case("r12_path_first_param_negative", r12_path_param, [])
+
+    r12_dot_string = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void wrapped_dot_string(const std::filesystem::path& work) {
+    EXPECT_EQ(read_disk_bytes((work / "note.txt.tmp" / "keep.txt").string()), "keep");
+}
+"""
+    run_r12_case("r12_dot_string_negative", r12_dot_string, [])
+
+    r12_dot_wstring = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void wrapped_dot_wstring(const std::filesystem::path& work) {
+    EXPECT_EQ(read_disk_bytes((work / "note.txt.tmp").wstring()), "keep");
+}
+"""
+    run_r12_case("r12_dot_wstring_negative", r12_dot_wstring, [])
+
+    r12_std_string = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void wrapped_std_string(const std::filesystem::path& work) {
+    EXPECT_EQ(read_disk_bytes(std::string(work / "note.txt.tmp")), "keep");
+}
+"""
+    run_r12_case("r12_std_string_negative", r12_std_string, [])
+
+    r12_string_concat = """\
+#include <filesystem>
+#include <string>
+
+static std::string read_disk_bytes(const std::string& path) {
+    return path;
+}
+
+void string_concat(const std::string& prefix) {
+    EXPECT_EQ(read_disk_bytes(prefix + "/keep.txt"), "keep");
+    EXPECT_EQ(read_disk_bytes("a" + std::string("b")), "b");
+}
+"""
+    run_r12_case("r12_string_concat_negative", r12_string_concat, [])
+
+    r12_member = """\
+#include <filesystem>
+#include <string>
+
+struct Writer {
+    std::string read_disk_bytes(const std::string& path) const {
+        return path;
+    }
+};
+
+void member_calls(const Writer& writer, const Writer* pointer,
+                  const std::filesystem::path& work) {
+    EXPECT_EQ(writer.read_disk_bytes(work / "note.txt.tmp"), "keep");
+    EXPECT_EQ(pointer->read_disk_bytes(work / "note.txt.tmp"), "keep");
+}
+"""
+    run_r12_case("r12_member_call_negative", r12_member, [])
+
+    r12_path_overload = """\
+#include <filesystem>
+#include <string>
+
+static std::string pick(const std::string& path) {
+    return path;
+}
+
+static std::string pick(const std::filesystem::path& path) {
+    return path.string();
+}
+
+void overloaded(const std::filesystem::path& work) {
+    EXPECT_EQ(pick(work / "note.txt.tmp"), "keep");
+}
+"""
+    run_r12_case("r12_path_overload_negative", r12_path_overload, [])
+
+    r12_declaration_line = """\
+#include <filesystem>
+#include <string>
+
+namespace demo {
+const std::filesystem::path work = "work";
+
+static std::string read_disk_bytes(const std::string& path = work / "note.txt.tmp");
+
+void calls() {
+    EXPECT_EQ(read_disk_bytes("/keep.txt"), "keep");
+}
+}  // namespace demo
+"""
+    # Declaration/definition lines are skipped by design (only call sites are reported).
+    run_r12_case("r12_declaration_line_negative", r12_declaration_line, [])
+
     if failures:
         print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
         return 1
@@ -2204,7 +2701,7 @@ int qualify(Holder& h, Holder* p) {
     return 0
 
 
-def check_file(path, nodiscard_index):
+def check_file(path, nodiscard_index, r12_index):
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     lines = text.split("\n")
@@ -2221,15 +2718,17 @@ def check_file(path, nodiscard_index):
     errors += check_discarded_nodiscard(text, nodiscard_index)
     errors += check_shadowed_local(path, text)
     errors += check_windows_sdk_macro_identifiers(path, text)
+    errors += check_path_string_implicit(path, text, r12_index)
     return sorted(set(errors))
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="check for Windows/MSVC-only build hazards (R1-R11; R11 rejects "
-                    "unqualified Windows SDK macro identifiers small/near/far)")
+        description="check for Windows/MSVC-only build hazards (R1-R12; R11 rejects "
+                    "unqualified Windows SDK macro identifiers small/near/far; R12 rejects "
+                    "std::filesystem::path joins passed to std::string-first functions)")
     parser.add_argument("--selftest", action="store_true",
-                        help="run the in-memory R8/R9/R10/R11 fixtures (worktree untouched)")
+                        help="run the in-memory R8/R9/R10/R11/R12 fixtures (worktree untouched)")
     parser.add_argument("files", nargs="*",
                         help="files to scan (default: tracked sources)")
     args = parser.parse_args(argv)
@@ -2257,9 +2756,10 @@ def main(argv):
         except (OSError, subprocess.CalledProcessError):
             index_files = scanned
     nodiscard_index = build_nodiscard_index(index_files)
+    r12_index = build_r12_index(index_files)
     violations = 0
     for path in scanned:
-        for line, message in check_file(path, nodiscard_index):
+        for line, message in check_file(path, nodiscard_index, r12_index):
             print("%s:%d: %s" % (path, line, message))
             violations += 1
     if violations:
