@@ -4,8 +4,22 @@ import { notificationsApi } from '@/api/notifications'
 import { registerDataRecoverySource } from '@/composables/dataRecovery'
 import { useToastStore } from '@/stores/toast'
 import type { NotifyUiPayload } from '@/types/mirror'
+import type { NotifyRecentEntry } from '@/types/generated'
 
 export type NotifyLevel = 'info' | 'warning' | 'error'
+
+/**
+ * 折叠最近明细项（契约 notify-ui / ADR 0098 决策 6）。
+ *
+ * **毫秒口径**（与 `NotifyItem.timestamp` 一致）：payload 的 `timestamp` 是 Unix 秒，
+ * 入 store 时统一 ×1000 换算。
+ */
+export interface NotifyRecentItem {
+  /** 毫秒时间戳（payload 秒级 ×1000） */
+  timestamp: number
+  /** 该次事件原始正文 */
+  message: string
+}
 
 export interface NotifyItem {
   /** 稳定标识：用于折叠更新与已读判定（不上行，本地生成） */
@@ -21,6 +35,8 @@ export interface NotifyItem {
   account_id?: string
   /** 去重折叠次数，dzweb 填（契约 notify-ui）；1 = 未折叠 */
   count: number
+  /** 折叠最近明细（可选，毫秒口径；按发生时间升序，最旧在前、最新在末） */
+  recent?: NotifyRecentItem[]
 }
 
 /** 缓存上限（与后端 NotifyCache 默认一致；后端可配，前端不读配置） */
@@ -55,13 +71,27 @@ interface ParsedNotifyPayload {
   popup: boolean
   account_id?: string
   count: number
+  recent?: NotifyRecentItem[]
+}
+
+/** 防御解析折叠明细：payload 秒 → store 毫秒；非数组/非法项过滤，空结果按缺省处理 */
+function parseRecent(raw: unknown): NotifyRecentItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const items: NotifyRecentItem[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const { timestamp, message } = entry as { timestamp?: unknown; message?: unknown }
+    if (typeof timestamp !== 'number' || typeof message !== 'string') continue
+    items.push({ timestamp: timestamp * 1000, message })
+  }
+  return items.length > 0 ? items : undefined
 }
 
 function parsePayload(p: NotifyUiPayload): ParsedNotifyPayload {
   const rawLevel: unknown = p.level
   const level: NotifyLevel =
     rawLevel === 'info' ? 'info' : rawLevel === 'warning' ? 'warning' : 'error'
-  return {
+  const parsed: ParsedNotifyPayload = {
     source: typeof p.source === 'string' ? p.source : undefined,
     message: typeof p.message === 'string' ? p.message : '',
     level,
@@ -70,6 +100,9 @@ function parsePayload(p: NotifyUiPayload): ParsedNotifyPayload {
     account_id: typeof p.account_id === 'string' ? p.account_id : undefined,
     count: typeof p.count === 'number' && p.count > 0 ? p.count : 1,
   }
+  const recent = parseRecent(p.recent)
+  if (recent !== undefined) parsed.recent = recent
+  return parsed
 }
 
 /**
@@ -128,6 +161,7 @@ export const useNotifyStore = defineStore('notify', () => {
    * @param timestamp 契约是 Unix 秒；缺省用当前时间
    * @param count 后端折叠计数（缺省 1）
    * @param accountId 账户维度（可选；参与折叠对齐，契约 notify-ui / ADR 0080 决策 7）
+   * @param recent 折叠最近明细（可选；payload 秒口径，内部换算毫秒；缺省不写）
    */
   function push(
     message: string,
@@ -137,12 +171,14 @@ export const useNotifyStore = defineStore('notify', () => {
     timestamp?: number,
     count?: number,
     accountId?: string,
+    recent?: NotifyRecentEntry[],
   ): void {
     if (!message) return // 空消息不提示不缓存
     initialized.value = true
     const lv = level ?? 'error'
     const ts = timestamp === undefined ? Date.now() : timestamp * 1000
     const foldedCount = count && count > 0 ? count : 1
+    const recentItems = parseRecent(recent)
 
     // 契约 notify-ui「前端义务」：只有 `count > 1`（dzweb 已折叠的结果）才就地更新；
     // `count === 1` 是**新条目**（冷却到期 / 缓存淘汰后重新出现），必须新增行并重新提示。
@@ -159,12 +195,14 @@ export const useNotifyStore = defineStore('notify', () => {
         existing.count = Math.max(existing.count, foldedCount)
         existing.timestamp = ts
         existing.popup = popup ?? existing.popup
+        // 折叠明细由 dzweb 折叠漏斗维护：本次提供就同步，未提供（旧数据/未折叠）保留本地已有
+        if (recentItems !== undefined) existing.recent = recentItems
         // 折叠命中不重复弹 toast：用户已经看过这条（ADR 0060：窗口内不重复提示）
         return
       }
     }
 
-    items.value.push({
+    const item: NotifyItem = {
       id: nextId(),
       source,
       message,
@@ -173,7 +211,9 @@ export const useNotifyStore = defineStore('notify', () => {
       popup,
       account_id: accountId,
       count: foldedCount,
-    })
+    }
+    if (recentItems !== undefined) item.recent = recentItems
+    items.value.push(item)
     if (items.value.length > MAX_ITEMS) {
       items.value.splice(0, items.value.length - MAX_ITEMS)
     }
@@ -250,7 +290,11 @@ export const useNotifyStore = defineStore('notify', () => {
       if (matched >= 0) {
         consumed.add(matched)
         const local = items.value[matched]
+        const prevCount = local.count
         local.count = Math.max(local.count, base.count)
+        // 旧基线 / 乱序回包（base.count < 本地 count）不得把较新的本地 recent 回退：
+        // 仅当基线计数不旧于本地时采用其 recent（同 count 可补本地缺失）。
+        if (base.recent !== undefined && base.count >= prevCount) local.recent = base.recent
         continue
       }
 
@@ -270,6 +314,7 @@ export const useNotifyStore = defineStore('notify', () => {
         const local = items.value[candidate]
         local.count = base.count
         local.timestamp = base.timestamp
+        if (base.recent !== undefined) local.recent = base.recent
         continue
       }
 

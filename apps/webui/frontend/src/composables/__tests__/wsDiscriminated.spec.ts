@@ -2,7 +2,7 @@ import { describe, it, expectTypeOf } from 'vitest'
 import type { WsDataByType, WsServerMessage, WsServerMessageType } from '@/types/ws'
 import type {
   ProcessStatusPayload, ProgressStatus, ShmConfigView, MdRtnConfigPayload, MdRtnStatusPayload,
-  NotifyUiPayload, AutoLoginPayload, LogConfigPayload, LogLine,
+  NotifyUiPayload, NotifyRecentEntry, AutoLoginPayload, LogConfigPayload, LogLine,
   SysmonSnapshotPayload, SysmonConfigPayload,
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
@@ -143,8 +143,12 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
     expectTypeOf<WsDataByType['log_config']>().toEqualTypeOf<LogConfigPayload>()
   })
 
-  it('notify_ui → NotifyUiPayload（含 level 枚举）', () => {
+  it('notify_ui → NotifyUiPayload（含 level 枚举与可选 recent 折叠明细，#1312）', () => {
     expectTypeOf<WsDataByType['notify_ui']>().toEqualTypeOf<NotifyUiPayload>()
+    // 契约 notify-ui：recent 为可选的 { timestamp, message } 数组（$defs.NotifyRecentEntry）
+    expectTypeOf<NotifyRecentEntry>().toEqualTypeOf<{ timestamp: number; message: string }>()
+    expectTypeOf<NotifyUiPayload['recent']>().toEqualTypeOf<NotifyRecentEntry[] | undefined>()
+    expectTypeOf<'recent' extends keyof NotifyUiPayload ? true : false>().toEqualTypeOf<true>()
   })
 
   it('md_shm_config / event_shm_config → ShmConfigView（含 preload_points map）', () => {

@@ -178,3 +178,96 @@ describe('NotifyDrawer 消息中心抽屉', () => {
     expect(w.find('.notify-drawer__meta').text()).toMatch(/ · 00009 · dztd_ctp$/)
   })
 })
+
+// ---- #1312：折叠最近明细展示（契约 notify-ui / ADR 0098 决策 7）----
+describe('NotifyDrawer 折叠最近明细展示（#1312）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('折叠条目主展示最新 recent 文案 + ×count，不显示过期首条', () => {
+    const store = useNotifyStore()
+    store.push('平今仓位不足', 'dztd_ctp', 'warning', false, 100, 3, undefined, [
+      { timestamp: 100, message: '第一次平今仓位不足' },
+      { timestamp: 200, message: '第二次平今仓位不足' },
+      { timestamp: 300, message: '最近一次平今仓位不足' },
+    ])
+    const w = mountDrawer()
+    const row = w.find('.notify-drawer__row')
+    expect(row.find('.notify-drawer__msg').text()).toContain('最近一次平今仓位不足')
+    expect(row.find('.notify-drawer__msg').text()).toContain('×3')
+    expect(row.text()).not.toContain('第一次平今仓位不足')
+    const btn = row.get('[data-test="notify-drawer-expand"]')
+    expect(btn.attributes('type')).toBe('button')
+    expect(btn.attributes('aria-expanded')).toBe('false')
+    expect(btn.text()).toContain('展开最近 3 条')
+  })
+
+  it('展开显示最近 N 条（最新在前、带绝对时间）并可收起', async () => {
+    const store = useNotifyStore()
+    store.push('平今仓位不足', 'dztd_ctp', 'warning', false, 100, 3, undefined, [
+      { timestamp: 100, message: '第一次平今仓位不足' },
+      { timestamp: 200, message: '第二次平今仓位不足' },
+      { timestamp: 300, message: '最近一次平今仓位不足' },
+    ])
+    const w = mountDrawer()
+    expect(w.find('[data-test="notify-drawer-recent"]').exists()).toBe(false)
+
+    await w.get('[data-test="notify-drawer-expand"]').trigger('click')
+    await nextTick()
+    const btn = w.get('[data-test="notify-drawer-expand"]')
+    expect(btn.attributes('aria-expanded')).toBe('true')
+    expect(btn.text()).toBe('收起')
+    const items = w.findAll('[data-test="notify-drawer-recent-item"]')
+    expect(items).toHaveLength(3)
+    expect(items.map(i => i.text().replace(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*/, '')))
+      .toEqual(['最近一次平今仓位不足', '第二次平今仓位不足', '第一次平今仓位不足'])
+    for (const item of items) {
+      expect(item.find('.notify-drawer__recent-time').text())
+        .toMatch(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+    }
+
+    await btn.trigger('click')
+    await nextTick()
+    expect(w.find('[data-test="notify-drawer-recent"]').exists()).toBe(false)
+    expect(w.get('[data-test="notify-drawer-expand"]').attributes('aria-expanded')).toBe('false')
+    expect(w.get('[data-test="notify-drawer-expand"]').text()).toContain('展开最近 3 条')
+  })
+
+  it('count > recent.length 时显示「最近 20 条，共 25 次」摘要', () => {
+    const store = useNotifyStore()
+    const recent = Array.from({ length: 20 }, (_, i) => ({
+      timestamp: 100 + i,
+      message: `历史事件 ${i}`,
+    }))
+    store.push('折叠首条', 'dztd_ctp', 'error', false, 200, 25, undefined, recent)
+    const w = mountDrawer()
+    expect(w.get('[data-test="notify-drawer-recent-summary"]').text())
+      .toBe('最近 20 条，共 25 次')
+    expect(w.find('.notify-drawer__msg').text()).toContain('历史事件 19')
+  })
+
+  it('无 recent 的旧条目回落顶层首条 + ×count，不渲染展开按钮与摘要', () => {
+    const store = useNotifyStore()
+    store.push('旧数据首条', 'dztd_ctp', 'warning', false, 100, 5)
+    const w = mountDrawer()
+    const row = w.find('.notify-drawer__row')
+    expect(row.text()).toContain('旧数据首条')
+    expect(row.text()).toContain('×5')
+    expect(row.find('[data-test="notify-drawer-expand"]').exists()).toBe(false)
+    expect(row.find('[data-test="notify-drawer-recent-summary"]').exists()).toBe(false)
+  })
+
+  it('count=1 的条目带 recent：主展示最新文案、不显示 ×、可展开最近 1 条且无摘要', () => {
+    const store = useNotifyStore()
+    store.push('单次事件', 'dztd_ctp', 'warning', false, 100, 1, undefined, [
+      { timestamp: 100, message: '单次事件最新明细' },
+    ])
+    const w = mountDrawer()
+    const row = w.find('.notify-drawer__row')
+    expect(row.find('.notify-drawer__msg').text()).toContain('单次事件最新明细')
+    expect(row.find('.notify-drawer__msg').text()).not.toContain('×')
+    expect(row.get('[data-test="notify-drawer-expand"]').text()).toContain('展开最近 1 条')
+    expect(row.find('[data-test="notify-drawer-recent-summary"]').exists()).toBe(false)
+  })
+})

@@ -389,13 +389,15 @@ registerHandler('notify_ui', (payload) => {
   //   - 配置类 pending → md_rtn_config / auto_login
   //   - 进程类 pending → process_status 的 event 字段（契约 process）
   //   - 登录类 pending → progress 状态转移（契约 progress）
-  // data: { source, level, message, timestamp, popup, count?, account_id? }
+  // data: { source, level, message, timestamp, popup, count?, account_id?, recent? }
   // timestamp 为契约 notify-ui 的 Unix 秒级发送方时间戳，由 notify store 统一换算为毫秒存储
   //   level 为字符串：'info' | 'warning' | 'error'（与 log level 规范全称一致）
   //   popup 是呈现面的唯一判据（ADR 0080 决策 2）：true = 常驻 toast（不自动消失、不遮挡、
   //   不阻断）；false = 只进消息中心（本 store 的 items），不弹任何 toast
   //   count: dzweb 的去重折叠计数（ADR 0060 决策 4）；前端就地更新已有条目，不新增行
   //   account_id: 可选账户维度，参与折叠指纹对齐（ADR 0080 决策 7）
+  //   recent: 可选折叠最近明细（最多 20 项、按发生时间升序的 { timestamp, message }，count>1 时
+  //   必须存在；由 dzweb 折叠漏斗填写，契约 notify-ui / ADR 0098 决策 6；#1312）
   // 双 toast 修复（设计 §5.4）：notify_ui → useNotifyStore → toast，不写 error.value
   //   （error.value 仅 HTTP 失败链路写入，两通道互斥）
   // payload 已由 WsDataByType 类型化为 NotifyUiPayload（契约单源）
@@ -412,6 +414,7 @@ registerHandler('notify_ui', (payload) => {
     typeof data?.timestamp === 'number' ? data.timestamp : undefined,
     typeof data?.count === 'number' ? data.count : undefined,
     typeof data?.account_id === 'string' ? data.account_id : undefined,
+    Array.isArray(data?.recent) ? data.recent : undefined,
   )
 })
 

@@ -115,6 +115,14 @@ export interface AutoLoginPayload {
     schedules: AutoLoginSchedule[]
 }
 
+// 折叠最近明细项（契约 notify-ui / ADR 0098 决策 6）：timestamp 为该次事件 Unix 秒级时间戳，message 为该次事件原始正文
+export interface NotifyRecentEntry {
+    /** 该次事件 Unix 秒级时间戳 */
+    timestamp: number
+    /** 该次事件原始正文 */
+    message: string
+}
+
 export interface NotifyUiPayload {
     /** 通知来源（进程名或策略 ID） */
     source: string
@@ -130,6 +138,8 @@ export interface NotifyUiPayload {
     count?: number
     /** 账户 ID（可选，仅账户相关通知携带；参与 dzweb 折叠指纹，缺省表示与账户无关） */
     account_id?: string
+    /** 折叠明细（可选）：最多 20 项、按发生时间升序（最旧在前、最新在末）；count > 1 时必须存在；由 dzweb 折叠漏斗填写（契约 notify-ui / ADR 0098 决策 6；#1312） */
+    recent?: NotifyRecentEntry[]
 }
 
 export interface BrokerFrontend {

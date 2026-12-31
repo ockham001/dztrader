@@ -11,6 +11,9 @@ import Modal from '@/components/shared/Modal.vue'
 import { useNotifyStore, type NotifyItem, type NotifyLevel } from '@/stores/notify'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { notifyMetaText } from '@/composables/notifyMeta'
+import {
+  notifyCanExpand, notifyDisplayMessage, notifyExpandLabel, notifyRecentItems, notifyRecentSummary,
+} from '@/composables/notifyRecent'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -27,6 +30,20 @@ const FILTERS: Array<{ value: Filter; label: string }> = [
   { value: 'warning', label: '警告' },
   { value: 'info', label: '信息' },
 ]
+
+/** 已展开明细的通知 id 集合（组件内内存，不持久化；折叠/重载后回到收起态） */
+const expandedIds = ref(new Set<string>())
+
+function isExpanded(id: string): boolean {
+  return expandedIds.value.has(id)
+}
+
+function toggleExpand(id: string): void {
+  const next = new Set(expandedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedIds.value = next
+}
 
 /** 新的在前（与面板一致） */
 const rows = computed(() => {
@@ -106,9 +123,38 @@ watch(() => props.open, (open) => {
           </span>
           <div class="notify-drawer__body">
             <div class="notify-drawer__msg">
-              {{ item.message }}
+              {{ notifyDisplayMessage(item) }}
               <span v-if="item.count > 1" class="notify-drawer__count">×{{ item.count }}</span>
             </div>
+            <div v-if="notifyCanExpand(item)" class="notify-drawer__expand-row">
+              <button
+                type="button"
+                class="notify-drawer__expand-btn"
+                :aria-expanded="isExpanded(item.id)"
+                data-test="notify-drawer-expand"
+                @click="toggleExpand(item.id)"
+              >{{ notifyExpandLabel(item, isExpanded(item.id)) }}</button>
+              <span
+                v-if="notifyRecentSummary(item)"
+                class="notify-drawer__recent-summary"
+                data-test="notify-drawer-recent-summary"
+              >{{ notifyRecentSummary(item) }}</span>
+            </div>
+            <ul
+              v-if="isExpanded(item.id)"
+              class="notify-drawer__recent"
+              data-test="notify-drawer-recent"
+            >
+              <li
+                v-for="(entry, i) in notifyRecentItems(item)"
+                :key="`${item.id}-${i}`"
+                class="notify-drawer__recent-item"
+                data-test="notify-drawer-recent-item"
+              >
+                <span class="notify-drawer__recent-time">{{ formatTime(entry.timestamp) }}</span>
+                <span class="notify-drawer__recent-msg">{{ entry.message }}</span>
+              </li>
+            </ul>
             <div class="notify-drawer__meta">{{ notifyMeta(item) }}</div>
           </div>
         </div>
@@ -190,6 +236,60 @@ watch(() => props.open, (open) => {
   margin-left: var(--spacer-4);
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+}
+
+.notify-drawer__expand-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  margin-top: var(--spacer-4);
+  flex-wrap: wrap;
+}
+
+.notify-drawer__expand-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--status-primary-default);
+  font-size: var(--font-size-10);
+  cursor: pointer;
+}
+
+.notify-drawer__expand-btn:hover {
+  text-decoration: underline;
+}
+
+.notify-drawer__recent-summary {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-10);
+}
+
+.notify-drawer__recent {
+  margin: var(--spacer-4) 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-2);
+}
+
+.notify-drawer__recent-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacer-8);
+  color: var(--text-secondary);
+  font-size: var(--font-size-10);
+  line-height: var(--body-sm-line-height);
+}
+
+.notify-drawer__recent-time {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notify-drawer__recent-msg {
+  word-break: break-word;
 }
 
 .notify-drawer__meta {

@@ -83,7 +83,7 @@ domain 清单与挂载实例：
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
-| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count, recent? }`（`count` 与折叠时的 `recent` 由 dzweb 折叠漏斗填；`account_id` 可选；`recent` 为可选有界数组（最多 20 项、按发生时间升序的 `{ timestamp, message }`），未折叠条目可缺省、`count > 1` 时必须存在，`recent` 由 #1312 落地；`count` 可大于 `recent.length`；顶层 `message` 保持首条事件正文、顶层 `timestamp` 为最近事件时间；REST 同形见契约 rest §2.6） | 空 | notify-ui |
+| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count, recent? }`（`count` 与折叠时的 `recent` 由 dzweb 折叠漏斗填；`account_id` 可选；`recent` 为可选有界数组（最多 20 项、按发生时间升序的 `{ timestamp, message }`），未折叠条目可缺省、`count > 1` 时必须存在，`recent` 已随 #1312 落地；`count` 可大于 `recent.length`；顶层 `message` 保持首条事件正文、顶层 `timestamp` 为最近事件时间；REST 同形见契约 rest §2.6） | 空 | notify-ui |
 | `log_config` | `RTN_LOG_CONFIG` | `{ level, flush_on }`，始终全量 | 目标/来源进程名 | log |
 | `event_shm_config` | `RTN_EVENT_SHM_CONFIG` | SHM 事件通道配置 | 空（镜像挂 `dztraderd`） | shm |
 | `md_shm_config` | `RTN_MD_SHM_CONFIG` | SHM 行情通道配置 | 行情进程名 | shm |
@@ -351,7 +351,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 
 28. **通知折叠展示与反馈来源**（ADR 0098；#1310–#1312；契约 notify-ui / rest §2.6 / §4）：
     - **`ORDER_REPORT` 不派生 toast**：`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态；不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生「委托被拒」本地 toast，也不得从 `remark` 拼提示；后端异步失败（含 `ReqOrderInsert` 返回非 0、部分 leg 失败、风控拦截、本地拒单 / 无会话等补齐项）一律经 `NOTIFY_UI` 进入消息中心，`popup` 只决定是否常驻 toast；纯前端校验、请求提交失败与等待超时等本地反馈保留。
-    - **`recent` 展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 不重复弹 toast；REST 基线（`GET /api/notifications`）与 WS `notify_ui` 同形（含可选 `recent`），前端不保留两套解析。
+    - **`recent` 展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）回落顶层 `message` 且不渲染展开入口；可展开查看最近 N 条（明细按最新在前显示每条 `timestamp` 与原始 `message`，时间格式沿用各面既有口径）；`count > recent.length` 时在展开入口旁显示「最近 N 条，共 count 次」；`count > 1` 不重复弹 toast；REST 基线（`GET /api/notifications`）与 WS `notify_ui` 同形（含可选 `recent`），前端不保留两套解析。
     - **重连与阶段门**：重连基线补拉按第 26 条，不补发旧即时提示、本地已读 / 未读保持；无 `recent` 的旧条目按原样展示；账户阶段门保持不变（#1225），登录重放期非 `Ready` 拒单不产生通知。
 
 ---
