@@ -4010,13 +4010,13 @@ TEST_F(StrategyControllerTest, WorkspaceContentFullSegmentTailLineEndingsAndConf
     // 小日志（< 256 KiB）：尾部即全文，offset=0、truncated=false。
     auto small_resp = content("stg_main", "small.log");
     ASSERT_EQ(small_resp->getStatusCode(), drogon::k200OK);
-    const auto small = parse_body(small_resp);
-    EXPECT_EQ(small.at("mode").get<std::string>(), "tail");
-    EXPECT_EQ(small.at("offset").get<std::size_t>(), 0u);
-    EXPECT_EQ(small.at("length").get<std::size_t>(), 18u);
-    EXPECT_EQ(small.at("size").get<std::size_t>(), 18u);
-    EXPECT_EQ(small.at("truncated"), false);
-    EXPECT_EQ(small.at("content").get<std::string>(), "line1\nline2\nline3\n");
+    const auto small_body = parse_body(small_resp);
+    EXPECT_EQ(small_body.at("mode").get<std::string>(), "tail");
+    EXPECT_EQ(small_body.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(small_body.at("length").get<std::size_t>(), 18u);
+    EXPECT_EQ(small_body.at("size").get<std::size_t>(), 18u);
+    EXPECT_EQ(small_body.at("truncated"), false);
+    EXPECT_EQ(small_body.at("content").get<std::string>(), "line1\nline2\nline3\n");
 
     // 显式 tail：按行对齐。
     auto tail10 = parse_body(content_params("stg_main", "small.log", {{"tail", "10"}}));
