@@ -984,6 +984,11 @@ def check_path_string_implicit(path, text, r12_index):
 # lines (same `_scan_view` + preprocessor blanking as R11). Member accesses
 # (`obj.file_clock::to_sys` / `ptr->file_clock::from_sys`) and foreign qualifications
 # (`ns::file_clock::to_sys`) are skipped as a conservative false-negative trade-off.
+# Known approximation: a bare `file_clock::to_sys` also matches a user-defined
+# `file_clock` type (zero occurrences in the current tree); requiring a std::/chrono::
+# prefix would miss the common `using std::chrono::file_clock;` form, so the unqualified
+# shape stays. Same file set as R11/R12: the default tracked collection is .h/.cpp, while
+# explicit args may use the wider suffix tuple (R13_CPP_SUFFIXES).
 R13_FILE_CLOCK_CALL_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     r"(?:(?:::)?(?:std\s*::\s*)?chrono\s*::\s*)?"
