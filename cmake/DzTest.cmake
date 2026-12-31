@@ -98,7 +98,7 @@ function(dz_add_test target)
     # 在 Windows (webui) job 报 `fatal error C1128: number of sections exceeded object
     # file format limit: compile with /bigobj`（run 53013603269，失败 step
     # `Build (shard C++)`）。C1128 是编译产物节数上限、不是源码可 grep 的 token，
-    # Linux 本地门禁（Release /WX 全绿）看不见，既有 `check_msvc_hazards.py` 也覆盖不到。
+    # Linux 本地门禁（Release `-Werror` 全绿）看不见，既有 `check_msvc_hazards.py` 也覆盖不到。
     # 与 /wd4702 同类：**所有经 dz_add_test 的测试目标统一默认**，不按名单逐个加
     # （#1316 最初只在 apps/webui/CMakeLists.txt 给该单目标打 /bigobj 特例，任何大测试
     # TU 继续增长都会重演）；/bigobj 对小型 TU 无害，且只作用于测试目标、不动生产/
