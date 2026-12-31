@@ -12,7 +12,7 @@ import { useNotifyStore, type NotifyItem, type NotifyLevel } from '@/stores/noti
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { notifyMetaText } from '@/composables/notifyMeta'
 import {
-  notifyCanExpand, notifyDisplayMessage, notifyRecentItems, notifyRecentSummary,
+  notifyCanExpand, notifyDisplayMessage, notifyExpandLabel, notifyRecentItems, notifyRecentSummary,
 } from '@/composables/notifyRecent'
 
 const props = defineProps<{ open: boolean }>()
@@ -133,7 +133,7 @@ watch(() => props.open, (open) => {
                 :aria-expanded="isExpanded(item.id)"
                 data-test="notify-drawer-expand"
                 @click="toggleExpand(item.id)"
-              >{{ isExpanded(item.id) ? '收起' : `展开最近 ${item.recent?.length ?? 0} 条` }}</button>
+              >{{ notifyExpandLabel(item, isExpanded(item.id)) }}</button>
               <span
                 v-if="notifyRecentSummary(item)"
                 class="notify-drawer__recent-summary"

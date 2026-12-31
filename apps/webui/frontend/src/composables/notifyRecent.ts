@@ -47,3 +47,9 @@ export function notifyRecentSummary(item: Pick<NotifyItem, 'count' | 'recent'>):
 export function notifyCanExpand(item: Pick<NotifyItem, 'recent'>): boolean {
   return Array.isArray(item.recent) && item.recent.length > 0
 }
+
+/** 展开 / 收起按钮文案（两个呈现面共用；折叠态含最近 N 条条数） */
+export function notifyExpandLabel(item: Pick<NotifyItem, 'recent'>, expanded: boolean): string {
+  if (expanded) return '收起'
+  return `展开最近 ${item.recent?.length ?? 0} 条`
+}

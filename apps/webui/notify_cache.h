@@ -135,8 +135,8 @@ public:
     }
 
     /// 新增一条通知。调用方已通过 try_fold 确认未命中。
-    /// 自动补 `count=1`（若 payload 未带）、剥掉 `recent`（折叠明细只由折叠漏斗写入）；
-    /// 超上限时 pop_front。
+    /// 未折叠条目 `count` 恒为 1（`count` / `recent` 均由 dzweb 折叠漏斗写入，发送侧不填）、
+    /// 剥掉 `recent`；超上限时 pop_front。
     /// @return 实际写入缓存的条目（含补齐的 `count`，不含 `recent`）——调用方应广播**这个**值，
     ///         而不是原始 payload，否则 WS 增量缺 `count` 字段（与 REST 基线不同形）。
     nlohmann::json add(const nlohmann::json& payload) {
@@ -145,9 +145,9 @@ public:
         if (entry.contains("recent")) {
             entry.erase("recent");
         }
-        if (!entry.contains("count")) {
-            entry["count"] = 1;
-        }
+        // 未折叠条目计数恒为 1：发送侧不填 count，若 payload 自带（含 >1 且无 recent 的违约形态）
+        // 一律归一化，保证「count > 1 必有 recent」不变量。
+        entry["count"] = 1;
         if (max_size_ == 0) {
             return entry;  // 缓存禁用：仍返回补齐后的条目供广播
         }

@@ -870,6 +870,53 @@ describe('折叠最近明细 recent（#1312）', () => {
     expect(store.items[0].recent).toHaveLength(3)
   })
 
+  it('mergeBaseline 精确 epoch：旧基线（count 更小）带 recent 不覆盖本地较新 recent', () => {
+    const store = useNotifyStore()
+    store.push('同秒折叠', 'dztd_ctp', 'warning', false, 100, 4, undefined, [
+      { timestamp: 90, message: '第 1 次' },
+      { timestamp: 100, message: '第 2 次' },
+      { timestamp: 100, message: '第 3 次' },
+      { timestamp: 100, message: '第 4 次' },
+    ])
+    const id = store.items[0].id
+    // 乱序回包：同指纹同 timestamp、旧基线 count=3 < 本地 4，recent 仅 3 条。
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'warning', message: '同秒折叠', timestamp: 100,
+        popup: false, count: 3,
+        recent: [
+          { timestamp: 90, message: '第 1 次' },
+          { timestamp: 100, message: '第 2 次' },
+          { timestamp: 100, message: '第 3 次' },
+        ],
+      },
+    ])
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].id).toBe(id)
+    expect(store.items[0].count).toBe(4)
+    expect(store.items[0].recent).toEqual([
+      { timestamp: 90 * 1000, message: '第 1 次' },
+      { timestamp: 100 * 1000, message: '第 2 次' },
+      { timestamp: 100 * 1000, message: '第 3 次' },
+      { timestamp: 100 * 1000, message: '第 4 次' },
+    ])
+
+    // 同 count 的基线（不旧于本地）仍可补/同步 recent。
+    store.mergeBaseline([
+      {
+        source: 'dztd_ctp', level: 'warning', message: '同秒折叠', timestamp: 100,
+        popup: false, count: 4,
+        recent: [
+          { timestamp: 90, message: '第 1 次' },
+          { timestamp: 100, message: '第 2 次' },
+          { timestamp: 100, message: '第 3 次' },
+          { timestamp: 100, message: '第 4 次（基线）' },
+        ],
+      },
+    ])
+    expect(store.items[0].recent?.[3].message).toBe('第 4 次（基线）')
+  })
+
   it('mergeBaseline 折叠候选匹配同步 recent；旧基线无 recent 保留本地；追加条目带 recent', () => {
     const store = useNotifyStore()
     store.push('断线折叠', 'dztd_ctp', 'error', false, 100, 1, undefined, [

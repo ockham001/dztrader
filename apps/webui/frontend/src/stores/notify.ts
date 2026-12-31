@@ -290,8 +290,11 @@ export const useNotifyStore = defineStore('notify', () => {
       if (matched >= 0) {
         consumed.add(matched)
         const local = items.value[matched]
+        const prevCount = local.count
         local.count = Math.max(local.count, base.count)
-        if (base.recent !== undefined) local.recent = base.recent
+        // 旧基线 / 乱序回包（base.count < 本地 count）不得把较新的本地 recent 回退：
+        // 仅当基线计数不旧于本地时采用其 recent（同 count 可补本地缺失）。
+        if (base.recent !== undefined && base.count >= prevCount) local.recent = base.recent
         continue
       }
 

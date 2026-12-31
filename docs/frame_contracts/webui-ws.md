@@ -351,7 +351,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 
 28. **通知折叠展示与反馈来源**（ADR 0098；#1310–#1312；契约 notify-ui / rest §2.6 / §4）：
     - **`ORDER_REPORT` 不派生 toast**：`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态；不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生「委托被拒」本地 toast，也不得从 `remark` 拼提示；后端异步失败（含 `ReqOrderInsert` 返回非 0、部分 leg 失败、风控拦截、本地拒单 / 无会话等补齐项）一律经 `NOTIFY_UI` 进入消息中心，`popup` 只决定是否常驻 toast；纯前端校验、请求提交失败与等待超时等本地反馈保留。
-    - **`recent` 展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）回落顶层 `message`；可展开查看最近 N 条；`count > recent.length` 时显示「最近 N 条，共 count 次」；`count > 1` 不重复弹 toast；REST 基线（`GET /api/notifications`）与 WS `notify_ui` 同形（含可选 `recent`），前端不保留两套解析。
+    - **`recent` 展示**：消息中心与仪表盘消息面板主展示取 `recent` 最新一条（升序数组末项）+ `×count`；无 `recent`（旧数据 / 未折叠）回落顶层 `message` 且不渲染展开入口；可展开查看最近 N 条（明细按最新在前显示每条 `timestamp` 与原始 `message`，时间格式沿用各面既有口径）；`count > recent.length` 时在展开入口旁显示「最近 N 条，共 count 次」；`count > 1` 不重复弹 toast；REST 基线（`GET /api/notifications`）与 WS `notify_ui` 同形（含可选 `recent`），前端不保留两套解析。
     - **重连与阶段门**：重连基线补拉按第 26 条，不补发旧即时提示、本地已读 / 未读保持；无 `recent` 的旧条目按原样展示；账户阶段门保持不变（#1225），登录重放期非 `Ready` 拒单不产生通知。
 
 ---

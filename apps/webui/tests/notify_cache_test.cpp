@@ -421,14 +421,18 @@ TEST(NotifyCacheRecentTest, UnfoldedAddNeverCarriesRecent) {
     ASSERT_EQ(cache.get_all().size(), 1U);
     EXPECT_FALSE(cache.get_all()[0].contains("recent"));
 
-    // (b) payload 自带 recent（发送侧误填）：add 剥离，缓存与返回值都不得携带。
+    // (b) payload 自带 recent / count>1（发送侧误填）：add 剥离 recent 并把未折叠 count 归 1，
+    // 保证「count > 1 必有 recent」不变量；缓存与返回值都不得携带伪造明细。
     nlohmann::json forged = make_payload("dzmd_ctp", "warning", "行情连接失败", 1100);
+    forged["count"] = 5;
     forged["recent"] = nlohmann::json::array();
     forged["recent"].push_back(nlohmann::json{{"timestamp", 900}, {"message", "伪造明细"}});
     const auto stripped = cache.add(forged);
     EXPECT_FALSE(stripped.contains("recent"));
+    EXPECT_EQ(stripped.value("count", 0), 1);
     ASSERT_EQ(cache.get_all().size(), 2U);
     EXPECT_FALSE(cache.get_all()[1].contains("recent"));
+    EXPECT_EQ(cache.get_all()[1].value("count", 0), 1);
     EXPECT_EQ(cache.get_all()[1].value("message", ""), "行情连接失败");
 }
 

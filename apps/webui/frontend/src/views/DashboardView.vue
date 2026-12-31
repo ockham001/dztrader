@@ -54,7 +54,7 @@ import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { notifyMetaText } from '@/composables/notifyMeta'
 import {
-  notifyCanExpand, notifyDisplayMessage, notifyRecentItems, notifyRecentSummary,
+  notifyCanExpand, notifyDisplayMessage, notifyExpandLabel, notifyRecentItems, notifyRecentSummary,
 } from '@/composables/notifyRecent'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { frozenColumnOffsetStyle, frozenColumnOffsets } from '@/composables/frozenColumns'
@@ -2361,7 +2361,7 @@ onUnmounted(() => {
                     :aria-expanded="isNotifyExpanded(msg.id)"
                     data-test="dashboard-notify-expand"
                     @click="toggleNotifyExpand(msg.id)"
-                  >{{ isNotifyExpanded(msg.id) ? '收起' : `展开最近 ${msg.recent?.length ?? 0} 条` }}</button>
+                  >{{ notifyExpandLabel(msg, isNotifyExpanded(msg.id)) }}</button>
                   <span
                     v-if="notifyRecentSummary(msg)"
                     class="dashboard-panel__msg-recent-summary"

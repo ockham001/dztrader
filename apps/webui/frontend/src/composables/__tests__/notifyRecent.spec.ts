@@ -4,7 +4,7 @@
 // 无 recent 回落顶层 message、展开项最新在前、摘要「最近 N 条，共 count 次」、可展开判定。
 import { describe, it, expect } from 'vitest'
 import {
-  notifyCanExpand, notifyDisplayMessage, notifyRecentItems, notifyRecentSummary,
+  notifyCanExpand, notifyDisplayMessage, notifyExpandLabel, notifyRecentItems, notifyRecentSummary,
 } from '../notifyRecent'
 import type { NotifyRecentItem } from '@/stores/notify'
 
@@ -74,5 +74,20 @@ describe('#1312 notifyCanExpand 可展开判定', () => {
   it('无 recent / 空 recent → 不可展开', () => {
     expect(notifyCanExpand({})).toBe(false)
     expect(notifyCanExpand({ recent: [] })).toBe(false)
+  })
+})
+
+describe('#1312 notifyExpandLabel 展开/收起按钮文案', () => {
+  it('折叠态 → 「展开最近 N 条」（N = recent 长度）', () => {
+    expect(notifyExpandLabel({ recent: RECENT }, false)).toBe('展开最近 3 条')
+    expect(notifyExpandLabel({ recent: [RECENT[0]] }, false)).toBe('展开最近 1 条')
+  })
+
+  it('展开态 → 「收起」', () => {
+    expect(notifyExpandLabel({ recent: RECENT }, true)).toBe('收起')
+  })
+
+  it('无 recent 时按 0 条兜底（调用方由 notifyCanExpand 门控不渲染）', () => {
+    expect(notifyExpandLabel({}, false)).toBe('展开最近 0 条')
   })
 })
