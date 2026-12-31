@@ -129,7 +129,6 @@ const baseline = ref('')
 const etag = ref('')
 const saving = ref(false)
 const saveError = ref('')
-const saveErrorCode = ref('')
 const saveSuccess = ref('')
 const conflict = ref(false)
 const conflictCompareState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -257,7 +256,6 @@ function resetEditingState(): void {
   etag.value = ''
   saving.value = false
   saveError.value = ''
-  saveErrorCode.value = ''
   saveSuccess.value = ''
   conflict.value = false
   conflictError.value = ''
@@ -275,7 +273,6 @@ function syncBaseline(next: string, nextEtag?: string): void {
     if (meta.value) meta.value = { ...meta.value, etag: nextEtag }
   }
   saveError.value = ''
-  saveErrorCode.value = ''
   saveSuccess.value = ''
   conflict.value = false
   conflictError.value = ''
@@ -289,7 +286,6 @@ function onDraftUpdate(value: string): void {
   draft.value = value
   saveSuccess.value = ''
   saveError.value = ''
-  saveErrorCode.value = ''
 }
 
 /** 显式保存（无自动保存）：路径走 filesSaveContent，根外 config 走 saveConfig */
@@ -300,7 +296,6 @@ async function save(): Promise<void> {
   const currentEtag = etag.value
   saving.value = true
   saveError.value = ''
-  saveErrorCode.value = ''
   saveSuccess.value = ''
   conflictError.value = ''
   conflictLastAction.value = ''
@@ -339,13 +334,11 @@ async function save(): Promise<void> {
     if (code === 'etag_mismatch') {
       conflict.value = true
       saveError.value = ''
-      saveErrorCode.value = code
       conflictError.value = ''
       conflictLastAction.value = ''
       clearConflictCompare()
     } else {
       saveError.value = strategyFileSaveErrorText(error)
-      saveErrorCode.value = code
     }
   } finally {
     if (alive && token === saveToken) saving.value = false
@@ -407,8 +400,7 @@ async function reloadFromServer(): Promise<void> {
     if (meta.value) meta.value = { ...meta.value, etag: nextEtag }
     conflict.value = false
     saveError.value = ''
-    saveErrorCode.value = ''
-    saveSuccess.value = ''
+      saveSuccess.value = ''
     conflictError.value = ''
     conflictLastAction.value = ''
     clearConflictCompare()
@@ -431,7 +423,6 @@ function discardChanges(): void {
   conflictReloading.value = false
   draft.value = baseline.value
   saveError.value = ''
-  saveErrorCode.value = ''
   saveSuccess.value = ''
   conflict.value = false
   conflictError.value = ''

@@ -8,15 +8,17 @@
  * 名称过滤、隐藏文件切换、类型图标 / 大小 / 修改时间 / `BIN` / `LOG` / 已登记标记）。
  * 右侧：多标签预览 / 编辑（每个标签一个 `StrategyFilePreview`，重复打开同一文件复用并聚焦）；
  * 标签 dirty 圆点来自子预览的 `dirty-change` 上报；关闭 / 切换 dirty 标签前以
- * `role="alertdialog"` 内联确认（确认关闭丢弃草稿，确认切换保留原标签草稿与 dirty）。
+ * 内联 `role="dialog"` 确认（`useFocusTrap` 焦点移入 / 框内循环 / 关闭还原 + Esc 取消；
+ * 确认关闭丢弃草稿，确认切换保留原标签草稿与 dirty）。
  *
  * 边界：文件管理类写操作仍归 #1315–#1316（本组件只接文本保存与未保存确认）；
  * 状态门禁以服务端响应的 `state` / `editable` / `read_only_reason` 为准。
  * 切换策略由宿主以 `:key="strategyId"` 重挂载（本组件同时 watch strategyId 自重置）。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
+import { useFocusTrap } from '@/composables/useFocusTrap'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
 import {
   entryIconName,
@@ -71,7 +73,21 @@ interface PendingUnsaved {
   apply: () => void
 }
 const pendingUnsaved = ref<PendingUnsaved | null>(null)
+const unsavedDialogEl = ref<HTMLElement | null>(null)
 const unsavedCancelEl = ref<HTMLButtonElement | null>(null)
+// 未保存确认对话框的焦点管理（A9）：打开焦点移入取消按钮、框内循环、关闭还原触发元素。
+const unsavedTrap = useFocusTrap({
+  active: computed(() => pendingUnsaved.value !== null),
+  container: unsavedDialogEl,
+  initialFocus: unsavedCancelEl,
+})
+
+/** Esc 只由最上层浮层响应（useFocusTrap 已登记 overlayStack）；取消未保存确认。 */
+function onUnsavedKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || pendingUnsaved.value === null) return
+  if (!unsavedTrap.isTopmost()) return
+  cancelUnsaved()
+}
 
 let treeSession = 0
 let alive = true
@@ -106,12 +122,6 @@ const unsavedMessage = computed<string>(() => {
 const unsavedConfirmText = computed<string>(() => (
   pendingUnsaved.value?.kind === 'close' ? '丢弃并关闭' : '确认切换'
 ))
-
-watch(pendingUnsaved, async (pending) => {
-  if (!pending) return
-  await nextTick()
-  unsavedCancelEl.value?.focus()
-})
 
 function depthClass(depth: number): string {
   return `strategy-file-tree__row--depth-${Math.min(depth, 4)}`
@@ -438,6 +448,7 @@ function onShowHiddenChange(event: Event): void {
 
 onMounted(() => {
   alive = true
+  document.addEventListener('keydown', onUnsavedKeydown)
   void reloadTree()
 })
 
@@ -449,6 +460,7 @@ watch(() => props.strategyId, () => {
 onBeforeUnmount(() => {
   alive = false
   treeSession += 1
+  document.removeEventListener('keydown', onUnsavedKeydown)
 })
 </script>
 
@@ -659,14 +671,16 @@ onBeforeUnmount(() => {
       <main class="strategy-file-workspace__main">
         <div
           v-if="pendingUnsaved"
+          ref="unsavedDialogEl"
           class="strategy-file-workspace__unsaved"
-          role="alertdialog"
-          aria-modal="false"
-          aria-label="未保存的修改"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="strategy-file-unsaved-title"
+          tabindex="-1"
           data-test="strategy-file-unsaved-dialog"
           :data-unsaved-kind="pendingUnsaved.kind"
         >
-          <p class="strategy-file-workspace__unsaved-title">未保存的修改</p>
+          <p id="strategy-file-unsaved-title" class="strategy-file-workspace__unsaved-title">未保存的修改</p>
           <p class="strategy-file-workspace__unsaved-message" data-test="strategy-file-unsaved-message">
             {{ unsavedMessage }}
           </p>

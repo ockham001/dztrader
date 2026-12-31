@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   detectStrategyFileLanguage,
+  detectStrategyFileLanguageForFormat,
   loadStrategyFileLanguage,
   type StrategyFileLanguage,
 } from '@/components/strategy/strategyFileLanguages'
@@ -51,6 +52,22 @@ describe('strategyFileLanguages · 语言识别（#1313）', () => {
     expect(detectStrategyFileLanguage('.py')).toBe('plaintext')
     expect(detectStrategyFileLanguage('/dir/run.sh')).toBe('shell')
   })
+
+  it('format 归一化（编辑器入参）：裸格式名与扩展名共用同一映射，未知格式 plaintext', () => {
+    expect(detectStrategyFileLanguageForFormat('json')).toBe('json')
+    expect(detectStrategyFileLanguageForFormat('yaml')).toBe('yaml')
+    expect(detectStrategyFileLanguageForFormat('toml')).toBe('toml')
+    expect(detectStrategyFileLanguageForFormat('ini')).toBe('ini')
+    expect(detectStrategyFileLanguageForFormat('markdown')).toBe('markdown')
+    expect(detectStrategyFileLanguageForFormat('python')).toBe('python')
+    expect(detectStrategyFileLanguageForFormat('shell')).toBe('shell')
+    expect(detectStrategyFileLanguageForFormat('cpp')).toBe('cpp')
+    expect(detectStrategyFileLanguageForFormat('/data/stg/config.json')).toBe('json')
+    expect(detectStrategyFileLanguageForFormat('strategy.py')).toBe('python')
+    expect(detectStrategyFileLanguageForFormat('script', '#!/usr/bin/env python3')).toBe('python')
+    expect(detectStrategyFileLanguageForFormat('unknown.xyz')).toBe('plaintext')
+    expect(detectStrategyFileLanguageForFormat('')).toBe('plaintext')
+  })
 })
 
 describe('strategyFileLanguages · 按需懒加载（#1313）', () => {
@@ -70,7 +87,8 @@ describe('strategyFileLanguages · 按需懒加载（#1313）', () => {
 
   it('ConfigEditor 经 strategyFileLanguages 动态加载语言（基础 codemirror / state 包允许静态引入）', () => {
     expect(editorSource).toContain('loadStrategyFileLanguage')
-    expect(editorSource).toContain('detectStrategyFileLanguage')
+    expect(editorSource).toContain('detectStrategyFileLanguageForFormat')
+    expect(editorSource).not.toContain('FORMAT_NAME_LANGUAGES')
     expect(editorSource).toMatch(/from\s+'@codemirror\/state'/)
   })
 

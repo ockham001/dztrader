@@ -54,9 +54,10 @@ namespace dztrader::webui {
 ///   `invalid_path` / 403 `file_forbidden` → 目标存在 404 `file_not_found` → 目录 / 非普通
 ///   文件 400 `not_text_file` → 入口 exe 403 `file_forbidden` → 配置目标复用配置保存核心
 ///   （状态门禁 `restart_pending` 优先 / `strategy_running` → etag → 校验 → 原子写；写失败
-///   500 `config write failed` 无 code）→ 非配置：probe → 可写门禁 409 `strategy_read_only`
-///   → 409 `etag_mismatch` → 413 `file_too_large` → 400 `invalid_text_content` → 原子写
-///   （失败 500 `file_write_failed`）；成功 200 `{"ok":true,"etag":<新 etag>}`。
+///   500 `config write failed` 无 code）→ 非配置：probe → 二进制 400 `not_text_file` →
+///   既有文件 >1 MiB 413 `file_too_large` → 可写门禁 409 `strategy_read_only` →
+///   409 `etag_mismatch` → 新内容 >1 MiB 413 `file_too_large` → 400 `invalid_text_content`
+///   → 原子写（失败 500 `file_write_failed`）；成功 200 `{"ok":true,"etag":<新 etag>}`。
 /// - `PUT /api/strategies/{id}/config`（admin）：按进程镜像权威字段判定可编辑条件
 ///   （409 `restart_pending` / `strategy_running`）、etag 乐观并发（409 `etag_mismatch`）、
 ///   大小 / 格式 / 语法校验（413 / 400）后原子写（issue #1009）。

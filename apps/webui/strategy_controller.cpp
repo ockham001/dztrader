@@ -1401,6 +1401,14 @@ void StrategyCtrl::save_workspace_content(
         callback(error_with_code(drogon::k400BadRequest, "not text file", "not_text_file"));
         return;
     }
+    // 既有文件 >1 MiB 只读（entry 标 too_large / editable=false）：即使新内容 ≤1 MiB
+    // 且 etag 正确也拒绝，避免把大文件按截断视图覆盖写小（契约 rest §2.14「绝不把截断内容
+    // 作为可编辑内容写回」）。
+    if (probe.size > static_cast<std::uint64_t>(kStrategyFileReadLimit)) {
+        callback(
+            error_with_code(drogon::k413RequestEntityTooLarge, "file too large", "file_too_large"));
+        return;
+    }
     if (!strategy_workspace_writable(*config, process_mirror_.get(), id)) {
         callback(error_with_code(drogon::k409Conflict, "strategy read only", "strategy_read_only"));
         return;

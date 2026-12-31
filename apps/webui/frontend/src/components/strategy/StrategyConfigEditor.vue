@@ -18,7 +18,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { EditorView, basicSetup } from 'codemirror'
 import { Compartment, EditorState, type Extension } from '@codemirror/state'
 import {
-  detectStrategyFileLanguage,
+  detectStrategyFileLanguageForFormat,
   loadStrategyFileLanguage,
   type StrategyFileLanguage,
 } from '@/components/strategy/strategyFileLanguages'
@@ -59,42 +59,14 @@ function editableExtensions(disabled: boolean): Extension[] {
   ]
 }
 
-/** 格式名（无扩展名）→ 语言；文件名 / 路径走 detectStrategyFileLanguage。 */
-const FORMAT_NAME_LANGUAGES: Record<string, StrategyFileLanguage> = {
-  json: 'json',
-  yaml: 'yaml',
-  yml: 'yaml',
-  toml: 'toml',
-  ini: 'ini',
-  markdown: 'markdown',
-  md: 'markdown',
-  python: 'python',
-  py: 'python',
-  cpp: 'cpp',
-  'c++': 'cpp',
-  c: 'c',
-  shell: 'shell',
-  sh: 'shell',
-  bash: 'shell',
-}
-
-function resolveLanguage(format: string, content: string): StrategyFileLanguage {
-  const raw = typeof format === 'string' ? format.trim() : ''
-  const firstLine = typeof content === 'string' ? (content.split('\n', 1)[0] ?? '') : ''
-  const detected = detectStrategyFileLanguage(raw, firstLine)
-  if (detected !== 'plaintext') return detected
-  const lower = raw.toLowerCase()
-  const base = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower
-  return FORMAT_NAME_LANGUAGES[base] ?? 'plaintext'
-}
-
 function ariaExtension(label: string): Extension {
   return EditorView.contentAttributes.of({ 'aria-label': label })
 }
 
 async function applyLanguage(format: string, content: string): Promise<void> {
   const token = ++languageSeq
-  const language = resolveLanguage(format, content)
+  const firstLine = typeof content === 'string' ? (content.split('\n', 1)[0] ?? '') : ''
+  const language = detectStrategyFileLanguageForFormat(format, firstLine)
   let extension: Extension = []
   let effective: StrategyFileLanguage = 'plaintext'
   try {

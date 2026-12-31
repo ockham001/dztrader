@@ -4998,6 +4998,23 @@ TEST_F(StrategyControllerTest, WorkspaceSaveContentValidationAndLimits) {
                 drogon::k413RequestEntityTooLarge, "file too large", "file_too_large");
     EXPECT_EQ(read_disk_bytes(note), original);
 
+    // 既有文件 >1 MiB：即使新内容 ≤1 MiB 且 etag 正确也拒绝，旧文件不被截断覆盖。
+    const std::string big = make_file_with_content("work/big.txt", std::string(kLimit + 10, 'B'));
+    const std::string big_original = read_disk_bytes(big);
+    const std::string big_etag = workspace_file_etag(big);
+    ASSERT_FALSE(big_etag.empty());
+    expect_code(
+        call_workspace_save("stg_demo", workspace_save_body("big.txt", "small\n", big_etag)),
+        drogon::k413RequestEntityTooLarge, "file too large", "file_too_large");
+    EXPECT_EQ(read_disk_bytes(big), big_original);
+    // 只读态下既有 >1 MiB 同样先报 413（与 entry too_large 优先于 state_protected 同口径）。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}, {"restart_pending", false}});
+    expect_code(
+        call_workspace_save("stg_demo", workspace_save_body("big.txt", "small\n", big_etag)),
+        drogon::k413RequestEntityTooLarge, "file too large", "file_too_large");
+    EXPECT_EQ(read_disk_bytes(big), big_original);
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
     // 正好 1 MiB 可保存。
     const std::string exact_content(kLimit, 'Z');
     ASSERT_EQ(exact_content.size(), kLimit);
@@ -5016,8 +5033,8 @@ TEST_F(StrategyControllerTest, WorkspaceSaveContentValidationAndLimits) {
     EXPECT_EQ(read_disk_bytes(crlf), crlf_content);
     EXPECT_EQ(parse_body(resp).at("etag").get<std::string>(), workspace_file_etag(crlf));
 
-    EXPECT_EQ(list_dir_names(work),
-              (std::vector<std::string>{"crlf.txt", "exact.txt", "note.txt", "stg_demo"}));
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"big.txt", "crlf.txt", "exact.txt",
+                                                              "note.txt", "stg_demo"}));
 }
 
 TEST_F(StrategyControllerTest, WorkspaceSaveWriteFailureReturns500WithCode) {
