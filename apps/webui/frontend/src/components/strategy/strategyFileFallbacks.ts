@@ -15,3 +15,16 @@ export const CodeViewerError: FunctionalComponent = () => h('div', {
   role: 'alert',
   'data-test': 'strategy-code-viewer-error',
 }, '只读预览加载失败，请刷新页面后重试')
+
+/** 可编辑 CodeMirror 编辑器异步加载占位（#1314）：复用同一份 loading / error 样式 */
+export const ConfigEditorLoading: FunctionalComponent = () => h('div', {
+  class: 'strategy-file-preview__state',
+  role: 'status',
+  'data-test': 'strategy-config-editor-loading',
+}, '正在加载编辑器…')
+
+export const ConfigEditorError: FunctionalComponent = () => h('div', {
+  class: 'ds-alert ds-alert--danger',
+  role: 'alert',
+  'data-test': 'strategy-config-editor-error',
+}, '编辑器加载失败，请刷新页面后重试')

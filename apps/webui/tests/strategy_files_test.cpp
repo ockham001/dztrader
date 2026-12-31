@@ -691,5 +691,41 @@ TEST_F(StrategyFilesTest, ConfigReadEtagMatchesDerivedPrefixEtag) {
               StrategyFileReadStatus::NotFound);
 }
 
+TEST_F(StrategyFilesTest, EtagFromProbeMatchesConfigReadAndTracksChanges) {
+    const auto cfg = write_file("cfg/app.json", "{\"a\": 1}\n");
+    const auto probe = probe_strategy_regular_file(cfg, /*with_text_prefix=*/true);
+    ASSERT_TRUE(probe.ok);
+    ASSERT_TRUE(probe.is_text);
+    const std::string etag = strategy_file_etag_from_probe(probe);
+    EXPECT_EQ(etag.size(), 16u);
+    // 独立读取路径 `read_strategy_file(Config)` 的 etag 与 probe 派生同值（GET 读取口径）。
+    const auto read = read_strategy_file(cfg, StrategyFileKind::Config);
+    ASSERT_EQ(read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(read.etag, etag);
+
+    // 内容变化 → probe 派生 etag 与读回口径同步变化（且不同于旧值）。
+    write_file("cfg/app.json", "{\"a\": 2}\n");
+    const auto changed_probe = probe_strategy_regular_file(cfg, /*with_text_prefix=*/true);
+    ASSERT_TRUE(changed_probe.ok);
+    const std::string changed_etag = strategy_file_etag_from_probe(changed_probe);
+    EXPECT_NE(changed_etag, etag);
+    const auto changed_read = read_strategy_file(cfg, StrategyFileKind::Config);
+    ASSERT_EQ(changed_read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(changed_read.etag, changed_etag);
+
+    // 二进制文件（前缀为空）与失败探测：返回稳定 16 位十六进制串且互不相同。
+    const auto binary = write_file("data.bin", std::string("a\0b", 3));
+    const auto binary_probe = probe_strategy_regular_file(binary, /*with_text_prefix=*/true);
+    ASSERT_TRUE(binary_probe.ok);
+    EXPECT_FALSE(binary_probe.is_text);
+    const std::string binary_etag = strategy_file_etag_from_probe(binary_probe);
+    EXPECT_EQ(binary_etag.size(), 16u);
+    EXPECT_NE(binary_etag, changed_etag);
+    StrategyFileProbe failed_probe;
+    const std::string failed_etag = strategy_file_etag_from_probe(failed_probe);
+    EXPECT_EQ(failed_etag.size(), 16u);
+    EXPECT_NE(failed_etag, binary_etag);
+}
+
 }  // namespace
 }  // namespace dztrader::webui

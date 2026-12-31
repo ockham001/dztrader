@@ -809,6 +809,27 @@ export interface StrategyWorkspaceContentResponse {
   line_ending: StrategyLineEnding
 }
 
+/**
+ * `PUT /api/strategies/{id}/files/content` 请求体（#1314，契约 rest §2.14「策略文件工作区」）：
+ * 保存已有文本文件：根相对 `path` + 最新内容 + 最近读取 / 保存返回的 `etag`（乐观并发）；
+ * `confirm` 用于受保护登记路径 / 日志确认（保留契约形状）。
+ */
+export interface StrategyWorkspaceSaveBody {
+  path: string
+  content: string
+  etag: string
+  confirm?: boolean
+}
+
+/**
+ * `PUT /api/strategies/{id}/files/content` 响应（#1314，契约 rest §2.14「策略文件工作区」）：
+ * 200 `{"ok":true, "etag": <新 etag>}`；后续保存必须携带新 etag。
+ */
+export interface StrategyWorkspaceSaveResponse {
+  ok: true
+  etag: string
+}
+
 /** `GET .../files?path=&show_hidden=0|1` 响应（根目录 / 子目录列表） */
 export interface StrategyWorkspaceListResponse {
   path: string

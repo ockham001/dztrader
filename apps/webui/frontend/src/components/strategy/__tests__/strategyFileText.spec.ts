@@ -1,5 +1,6 @@
-// 策略文件工作区纯展示 / 错误映射（#1313，契约 rest §2.14「策略文件工作区」/ §4）：
-// 只读原因枚举 → 中文、类型 / 行尾 / mtime / 路径 basename、错误码分类（不把机器码当唯一文案）。
+// 策略文件工作区纯展示 / 错误映射（#1313 / #1314，契约 rest §2.14「策略文件工作区」/ §4）：
+// 只读原因枚举 → 中文（可带兜底）、类型 / 行尾 / mtime / 路径 basename、
+// 读错误码分类与保存错误码分类（不把机器码当唯一文案；语法错误带行列）。
 import { describe, it, expect } from 'vitest'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import {
@@ -7,6 +8,7 @@ import {
   strategyFileBaseName,
   strategyFileErrorText,
   strategyFileReadOnlyReasonText,
+  strategyFileSaveErrorText,
   strategyFileTypeText,
   strategyLineEndingText,
 } from '@/components/strategy/strategyFileText'
@@ -21,6 +23,14 @@ describe('strategyFileText · 展示映射（#1313）', () => {
     expect(strategyFileReadOnlyReasonText('unknown_reason')).toBe('当前文件只读')
     expect(strategyFileReadOnlyReasonText('')).toBe('')
     expect(strategyFileReadOnlyReasonText(null)).toBe('')
+  })
+
+  it('只读原因缺失时使用调用方兜底（editable!==true 无 reason / 登记入口只读）', () => {
+    expect(strategyFileReadOnlyReasonText(undefined, '当前状态不可编辑')).toBe('当前状态不可编辑')
+    expect(strategyFileReadOnlyReasonText(null, '该登记入口只读')).toBe('该登记入口只读')
+    expect(strategyFileReadOnlyReasonText('state_protected', '当前状态不可编辑'))
+      .toBe('策略运行中，只读')
+    expect(strategyFileReadOnlyReasonText('', '日志文件只读预览')).toBe('日志文件只读预览')
   })
 
   it('类型 / 行尾 / mtime / basename 映射', () => {
@@ -78,5 +88,58 @@ describe('strategyFileText · 错误码分类（#1313）', () => {
     expect(strategyFileErrorText(new ApiError(503, { error: 'unavailable' }))).toBe('服务暂不可用，请稍后重试')
     expect(strategyFileErrorText(new ApiError(500, { error: 'boom', code: 'unknown_code' }))).toBe('请求失败（HTTP 500）')
     expect(strategyFileErrorText(new Error('network down'))).toBe('请求失败，请重试')
+  })
+})
+
+describe('strategyFileText · 保存错误映射（#1314，契约 rest §2.14 错误表）', () => {
+  const cases: Array<[string, number, { error: string; [key: string]: unknown }, string]> = [
+    ['strategy_running', 409, { error: 'strategy running', code: 'strategy_running' }, '策略运行中，暂不可保存'],
+    ['restart_pending', 409, { error: 'restart pending', code: 'restart_pending' }, '策略崩溃后挂起重启中，暂不可保存'],
+    ['strategy_read_only', 409, { error: 'strategy read only', code: 'strategy_read_only' }, '策略运行或受保护状态，只读'],
+    ['etag_mismatch', 409, { error: 'etag mismatch', code: 'etag_mismatch' }, '文件已被其他会话修改，请选择比较、重新加载或放弃'],
+    ['invalid_text_content', 400, { error: 'invalid text content', code: 'invalid_text_content' }, '文本内容非法（不能包含 NUL 字符）'],
+    ['file_too_large', 413, { error: 'file too large', code: 'file_too_large' }, '文件过大（超过 1 MiB）'],
+    ['config_too_large', 413, { error: 'config too large', code: 'config_too_large' }, '配置文件过大（超过 1 MiB）'],
+    ['file_write_failed', 500, { error: 'file write failed', code: 'file_write_failed' }, '文件写入失败，请重试'],
+    ['unsupported_config_format', 400, { error: 'unsupported config format', code: 'unsupported_config_format' }, '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）'],
+    ['file_forbidden', 403, { error: 'file forbidden', code: 'file_forbidden' }, '无权访问该文件'],
+    ['file_not_found', 404, { error: 'file not found', code: 'file_not_found' }, '文件不存在或不可读'],
+  ]
+
+  it('保存相关 code 映射到可读中文且不把机器码作为文案', () => {
+    for (const [name, status, body, expected] of cases) {
+      const text = strategyFileSaveErrorText(new ApiError(status, body))
+      expect(text, name).toBe(expected)
+      expect(text, name).not.toContain(String(body.code))
+    }
+  })
+
+  it('invalid_config_syntax：拼接 1 起始行 / 列与后端可读原因', () => {
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: 'unexpected token }', code: 'invalid_config_syntax', line: 3, column: 5,
+    }))).toBe('语法错误：第 3 行第 5 列 — unexpected token }')
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: 'bad yaml', code: 'invalid_config_syntax',
+    }))).toBe('语法错误：bad yaml')
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: 'bad json', code: 'invalid_config_syntax', line: 2,
+    }))).toBe('语法错误：第 2 行 — bad json')
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: 'bad ini', code: 'invalid_config_syntax', column: 7,
+    }))).toBe('语法错误：第 7 列 — bad ini')
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: '', code: 'invalid_config_syntax', line: 4, column: 2,
+    }))).toBe('语法错误：第 4 行第 2 列')
+    expect(strategyFileSaveErrorText(new ApiError(400, {
+      error: '', code: 'invalid_config_syntax',
+    }))).toBe('配置语法错误')
+  })
+
+  it('500 无 code 的 config write failed、超时与非 ApiError 兜底', () => {
+    expect(strategyFileSaveErrorText(new ApiError(500, { error: 'config write failed' })))
+      .toBe('配置写入失败，请重试')
+    expect(strategyFileSaveErrorText(new ApiTimeoutError(1000)))
+      .toBe('保存请求超时，请刷新文件确认是否已保存')
+    expect(strategyFileSaveErrorText(new Error('network down'))).toBe('保存失败，请重试')
   })
 })

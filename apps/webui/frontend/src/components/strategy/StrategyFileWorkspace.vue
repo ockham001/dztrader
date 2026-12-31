@@ -1,19 +1,24 @@
 <script setup lang="ts">
 /**
- * 策略文件工作区只读版本（#1313，契约 rest §2.14「策略文件工作区」/ §4；ADR 0099）。
+ * 策略文件工作区（#1313 只读浏览 / 预览 / 下载；#1314 文本编辑 / 显式保存 / ETag 冲突；
+ * 契约 rest §2.14「策略文件工作区」/ §4；ADR 0099）。
  *
  * 左侧：已登记快捷入口固定分组（仅已登记项；`entry_source` 恒有；根外快捷入口在当前
  * 工作区内打开，不外部跳转）+ 根目录文件树（懒加载子目录、展开/折叠、缓存、刷新清缓存、
  * 名称过滤、隐藏文件切换、类型图标 / 大小 / 修改时间 / `BIN` / `LOG` / 已登记标记）。
- * 右侧：多标签只读预览（每个标签一个 `StrategyFilePreview`，重复打开同一文件复用并聚焦）。
+ * 右侧：多标签预览 / 编辑（每个标签一个 `StrategyFilePreview`，重复打开同一文件复用并聚焦）；
+ * 标签 dirty 圆点来自子预览的 `dirty-change` 上报；关闭 / 切换 dirty 标签前以
+ * 内联 `role="dialog"` 确认（`useFocusTrap` 焦点移入 / 框内循环 / 关闭还原 + Esc 取消；
+ * 确认关闭丢弃草稿，确认切换保留原标签草稿与 dirty）。
  *
- * 只读边界：本票（#1313）只实现浏览 / 预览 / 下载；不提供编辑 / 写操作入口与 API。
- * 状态门禁以服务端列表响应的 `state` 为准（只读 / 可写徽标与只读提示均来自服务端）。
+ * 边界：文件管理类写操作仍归 #1315–#1316（本组件只接文本保存与未保存确认）；
+ * 状态门禁以服务端响应的 `state` / `editable` / `read_only_reason` 为准。
  * 切换策略由宿主以 `:key="strategyId"` 重挂载（本组件同时 watch strategyId 自重置）。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
+import { useFocusTrap } from '@/composables/useFocusTrap'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
 import {
   entryIconName,
@@ -59,6 +64,30 @@ const showHidden = ref(false)
 const filter = ref('')
 const tabs = ref<StrategyFileTab[]>([])
 const activeTabKey = ref<string | null>(null)
+// 每个标签的 dirty（由子 Preview 的 dirty-change 事件上报；不保存任何文件内容）
+const dirtyByTab = reactive<Record<string, boolean>>({})
+interface PendingUnsaved {
+  kind: 'close' | 'switch'
+  label: string
+  targetLabel?: string
+  apply: () => void
+}
+const pendingUnsaved = ref<PendingUnsaved | null>(null)
+const unsavedDialogEl = ref<HTMLElement | null>(null)
+const unsavedCancelEl = ref<HTMLButtonElement | null>(null)
+// 未保存确认对话框的焦点管理（A9）：打开焦点移入取消按钮、框内循环、关闭还原触发元素。
+const unsavedTrap = useFocusTrap({
+  active: computed(() => pendingUnsaved.value !== null),
+  container: unsavedDialogEl,
+  initialFocus: unsavedCancelEl,
+})
+
+/** Esc 只由最上层浮层响应（useFocusTrap 已登记 overlayStack）；取消未保存确认。 */
+function onUnsavedKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || pendingUnsaved.value === null) return
+  if (!unsavedTrap.isTopmost()) return
+  cancelUnsaved()
+}
 
 let treeSession = 0
 let alive = true
@@ -76,6 +105,22 @@ const stateLabel = computed<string>(() => {
 
 const activeTab = computed<StrategyFileTab | null>(() => (
   tabs.value.find(tab => tab.key === activeTabKey.value) ?? null
+))
+
+const unsavedMessage = computed<string>(() => {
+  const pending = pendingUnsaved.value
+  if (!pending) return ''
+  if (pending.kind === 'close') {
+    return `文件「${pending.label}」有未保存的修改，关闭将丢弃这些修改。`
+  }
+  if (pending.targetLabel) {
+    return `文件「${pending.label}」有未保存的修改，确认切换到「${pending.targetLabel}」？`
+  }
+  return `文件「${pending.label}」有未保存的修改，确认继续切换？`
+})
+
+const unsavedConfirmText = computed<string>(() => (
+  pendingUnsaved.value?.kind === 'close' ? '丢弃并关闭' : '确认切换'
 ))
 
 function depthClass(depth: number): string {
@@ -155,6 +200,8 @@ function resetWorkspaceState(): void {
   filter.value = ''
   tabs.value = []
   activeTabKey.value = null
+  for (const key of Object.keys(dirtyByTab)) delete dirtyByTab[key]
+  pendingUnsaved.value = null
 }
 
 async function loadDirectory(path: string, session: number): Promise<void> {
@@ -236,44 +283,85 @@ function onEntryClick(entry: StrategyWorkspaceEntry): void {
   openPathTab(entry.path, entry.name, entry)
 }
 
+function onTabDirtyChange(key: string, dirty: boolean): void {
+  if (dirty) dirtyByTab[key] = true
+  else delete dirtyByTab[key]
+}
+
+function activeTabIsDirty(): boolean {
+  return activeTabKey.value !== null && dirtyByTab[activeTabKey.value] === true
+}
+
+/** 切换活动标签：活动标签 dirty 时先弹确认；确认后切换（原标签草稿与 dirty 保留） */
+function requestActivateTab(key: string, after?: () => void): void {
+  if (pendingUnsaved.value) return
+  if (!tabs.value.some(tab => tab.key === key)) return
+  if (activeTabKey.value === key) {
+    after?.()
+    return
+  }
+  if (activeTabIsDirty()) {
+    const source = activeTab.value
+    const target = tabs.value.find(tab => tab.key === key)
+    pendingUnsaved.value = {
+      kind: 'switch',
+      label: source?.label ?? '',
+      targetLabel: target?.label,
+      apply: () => {
+        activeTabKey.value = key
+        after?.()
+      },
+    }
+    return
+  }
+  activeTabKey.value = key
+  after?.()
+}
+
+/** 打开标签（新文件或已有标签）：从 dirty 活动标签打开新标签前先弹确认 */
+function ensureTabOpen(tab: StrategyFileTab): void {
+  if (pendingUnsaved.value) return
+  if (tabs.value.some(item => item.key === tab.key)) {
+    requestActivateTab(tab.key)
+    return
+  }
+  if (activeTabIsDirty()) {
+    const source = activeTab.value
+    pendingUnsaved.value = {
+      kind: 'switch',
+      label: source?.label ?? '',
+      targetLabel: tab.label,
+      apply: () => {
+        tabs.value.push(tab)
+        activeTabKey.value = tab.key
+      },
+    }
+    return
+  }
+  tabs.value.push(tab)
+  activeTabKey.value = tab.key
+}
+
 function openPathTab(
   path: string,
   label?: string,
   initialEntry?: StrategyWorkspaceEntry,
 ): void {
-  const key = `path:${path}`
-  if (tabs.value.some(tab => tab.key === key)) {
-    activeTabKey.value = key
-    return
-  }
-  tabs.value.push({
-    key,
+  ensureTabOpen({
+    key: `path:${path}`,
     label: label || strategyFileBaseName(path),
     source: 'path',
     path,
     initialEntry,
   })
-  activeTabKey.value = key
 }
 
 function openKindTab(kind: StrategyFileKind, label: string): void {
-  const key = `kind:${kind}`
-  if (tabs.value.some(tab => tab.key === key)) {
-    activeTabKey.value = key
-    return
-  }
-  tabs.value.push({ key, label, source: 'kind', kind })
-  activeTabKey.value = key
+  ensureTabOpen({ key: `kind:${kind}`, label, source: 'kind', kind })
 }
 
 function openLogsTab(): void {
-  const key = 'logs'
-  if (tabs.value.some(tab => tab.key === key)) {
-    activeTabKey.value = key
-    return
-  }
-  tabs.value.push({ key, label: '日志', source: 'logs' })
-  activeTabKey.value = key
+  ensureTabOpen({ key: 'logs', label: '日志', source: 'logs' })
 }
 
 function openShortcut(shortcut: StrategyWorkspaceShortcut): void {
@@ -290,7 +378,7 @@ function openShortcut(shortcut: StrategyWorkspaceShortcut): void {
 }
 
 function activateTab(key: string): void {
-  if (tabs.value.some(tab => tab.key === key)) activeTabKey.value = key
+  requestActivateTab(key)
 }
 
 /** 标签列表键盘漫游（WAI-ARIA tabs）：ArrowLeft/Right 循环、Home/End 到两端并聚焦活动标签 */
@@ -306,20 +394,50 @@ function onTablistKeydown(event: KeyboardEvent): void {
   if (nextIndex < 0 || nextIndex >= tabs.value.length) return
   event.preventDefault()
   const nextTab = tabs.value[nextIndex]
-  activeTabKey.value = nextTab.key
   const buttons = (event.currentTarget as HTMLElement | null)
     ?.querySelectorAll<HTMLElement>('[role="tab"]')
-  buttons?.[nextIndex]?.focus()
+  requestActivateTab(nextTab.key, () => {
+    buttons?.[nextIndex]?.focus()
+  })
 }
 
-function closeTab(key: string): void {
+function closeTabNow(key: string): void {
   const index = tabs.value.findIndex(tab => tab.key === key)
   if (index < 0) return
   tabs.value.splice(index, 1)
+  delete dirtyByTab[key]
   if (activeTabKey.value === key) {
     const next = tabs.value[index] ?? tabs.value[index - 1] ?? null
     activeTabKey.value = next?.key ?? null
   }
+}
+
+/** 关闭标签：dirty 标签先确认（丢弃草稿关闭）；确认后自动选中相邻标签不再二次确认 */
+function closeTab(key: string): void {
+  if (pendingUnsaved.value) return
+  const index = tabs.value.findIndex(tab => tab.key === key)
+  if (index < 0) return
+  const tab = tabs.value[index]
+  if (dirtyByTab[key] === true) {
+    pendingUnsaved.value = {
+      kind: 'close',
+      label: tab.label,
+      apply: () => closeTabNow(key),
+    }
+    return
+  }
+  closeTabNow(key)
+}
+
+function confirmUnsaved(): void {
+  const pending = pendingUnsaved.value
+  if (!pending) return
+  pendingUnsaved.value = null
+  pending.apply()
+}
+
+function cancelUnsaved(): void {
+  pendingUnsaved.value = null
 }
 
 function onShowHiddenChange(event: Event): void {
@@ -330,6 +448,7 @@ function onShowHiddenChange(event: Event): void {
 
 onMounted(() => {
   alive = true
+  document.addEventListener('keydown', onUnsavedKeydown)
   void reloadTree()
 })
 
@@ -341,6 +460,7 @@ watch(() => props.strategyId, () => {
 onBeforeUnmount(() => {
   alive = false
   treeSession += 1
+  document.removeEventListener('keydown', onUnsavedKeydown)
 })
 </script>
 
@@ -550,6 +670,41 @@ onBeforeUnmount(() => {
 
       <main class="strategy-file-workspace__main">
         <div
+          v-if="pendingUnsaved"
+          ref="unsavedDialogEl"
+          class="strategy-file-workspace__unsaved"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="strategy-file-unsaved-title"
+          tabindex="-1"
+          data-test="strategy-file-unsaved-dialog"
+          :data-unsaved-kind="pendingUnsaved.kind"
+        >
+          <p id="strategy-file-unsaved-title" class="strategy-file-workspace__unsaved-title">未保存的修改</p>
+          <p class="strategy-file-workspace__unsaved-message" data-test="strategy-file-unsaved-message">
+            {{ unsavedMessage }}
+          </p>
+          <div class="strategy-file-workspace__unsaved-actions">
+            <button
+              type="button"
+              class="ds-btn ds-btn--primary ds-btn--sm"
+              data-test="strategy-file-unsaved-confirm"
+              @click="confirmUnsaved"
+            >
+              {{ unsavedConfirmText }}
+            </button>
+            <button
+              ref="unsavedCancelEl"
+              type="button"
+              class="ds-btn ds-btn--secondary ds-btn--sm"
+              data-test="strategy-file-unsaved-cancel"
+              @click="cancelUnsaved"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+        <div
           v-if="!activeTab"
           class="strategy-file-workspace__empty"
           data-test="strategy-file-empty"
@@ -581,7 +736,16 @@ onBeforeUnmount(() => {
                 :data-tab-key="tab.key"
                 @click="activateTab(tab.key)"
               >
-                {{ tab.label }}
+                <span class="strategy-file-workspace__tab-label">{{ tab.label }}</span>
+                <span
+                  v-if="dirtyByTab[tab.key]"
+                  class="strategy-file-workspace__tab-dirty"
+                  data-test="strategy-file-tab-dirty"
+                  :data-tab-key="tab.key"
+                  role="img"
+                  aria-label="未保存"
+                  title="未保存"
+                >●</span>
               </button>
               <button
                 type="button"
@@ -605,7 +769,12 @@ onBeforeUnmount(() => {
               data-test="strategy-file-tab-panel"
               :data-tab-key="tab.key"
             >
-              <StrategyFilePreview :strategy-id="strategyId" :tab="tab" />
+              <StrategyFilePreview
+                :strategy-id="strategyId"
+                :tab="tab"
+                :active="activeTabKey === tab.key"
+                @dirty-change="onTabDirtyChange(tab.key, $event)"
+              />
             </div>
           </div>
         </template>
@@ -934,6 +1103,9 @@ onBeforeUnmount(() => {
 }
 
 .strategy-file-workspace__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacer-4);
   padding: var(--spacer-6) var(--spacer-4) var(--spacer-6) var(--spacer-10);
   border: none;
   background: transparent;
@@ -943,6 +1115,43 @@ onBeforeUnmount(() => {
   line-height: var(--body-sm-line-height);
   font-weight: var(--font-weight-medium);
   cursor: pointer;
+}
+
+.strategy-file-workspace__tab-dirty {
+  color: var(--status-warning-default);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-file-workspace__unsaved {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-6);
+  padding: var(--spacer-10);
+  border: 1px solid var(--status-warning-default);
+  border-radius: var(--radius-md);
+  background: var(--status-warning-surface-l1);
+  color: var(--text-default);
+}
+
+.strategy-file-workspace__unsaved-title {
+  margin: 0;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.strategy-file-workspace__unsaved-message {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-file-workspace__unsaved-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacer-6);
 }
 
 .strategy-file-workspace__tab-item.is-active .strategy-file-workspace__tab {

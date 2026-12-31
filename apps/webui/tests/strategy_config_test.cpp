@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -57,7 +58,13 @@ protected:
         for (const auto& entry : std::filesystem::directory_iterator(path)) {
             names.push_back(entry.path().filename().string());
         }
+        std::sort(names.begin(), names.end());
         return names;
+    }
+
+    static std::string config_etag(const std::filesystem::path& path) {
+        const auto read = read_strategy_file(path, StrategyFileKind::Config);
+        return read.status == StrategyFileReadStatus::Ok ? read.etag : std::string();
     }
 
     static void expect_ok(const StrategyConfigValidateResult& result) {
@@ -292,7 +299,7 @@ TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
     write_file_bytes(path, R"({"old": true})");
 
     const std::string first = R"({"new": 1})";
-    const auto result = write_strategy_config_atomic(path, first);
+    const auto result = write_strategy_text_atomic(path, first);
     ASSERT_TRUE(result.ok);
     EXPECT_FALSE(result.etag.empty());
     EXPECT_EQ(read_file_bytes(path), first);
@@ -304,7 +311,7 @@ TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
 
     // 再次写入不同内容：etag 变化且仍与读回一致。
     const std::string second = R"({"new": 2, "more": true})";
-    const auto result2 = write_strategy_config_atomic(path, second);
+    const auto result2 = write_strategy_text_atomic(path, second);
     ASSERT_TRUE(result2.ok);
     EXPECT_NE(result2.etag, result.etag);
     EXPECT_EQ(read_file_bytes(path), second);
@@ -312,7 +319,7 @@ TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
     EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
 
     // 空内容同样可写，读回 etag 一致。
-    const auto empty = write_strategy_config_atomic(path, "");
+    const auto empty = write_strategy_text_atomic(path, "");
     ASSERT_TRUE(empty.ok);
     EXPECT_EQ(read_file_bytes(path), "");
     EXPECT_EQ(read_strategy_file(path, StrategyFileKind::Config).etag, empty.etag);
@@ -322,7 +329,7 @@ TEST_F(StrategyConfigTest, AtomicWriteUpdatesContentAndEtagMatchesReadBack) {
 TEST_F(StrategyConfigTest, AtomicWriteFailureLeavesNoTempAndDoesNotCorruptTarget) {
     // 不存在的父目录：失败且不创建目录。
     const auto missing = dir_ / "no_such_dir" / "cfg.json";
-    const auto missing_result = write_strategy_config_atomic(missing, "content");
+    const auto missing_result = write_strategy_text_atomic(missing, "content");
     EXPECT_FALSE(missing_result.ok);
     EXPECT_TRUE(missing_result.etag.empty());
     EXPECT_FALSE(std::filesystem::exists(dir_ / "no_such_dir"));
@@ -332,12 +339,188 @@ TEST_F(StrategyConfigTest, AtomicWriteFailureLeavesNoTempAndDoesNotCorruptTarget
     const auto target_dir = dir_ / "target_dir";
     std::filesystem::create_directories(target_dir);
     write_file_bytes(target_dir / "inner.txt", "inner");
-    const auto dir_result = write_strategy_config_atomic(target_dir, "content");
+    const auto dir_result = write_strategy_text_atomic(target_dir, "content");
     EXPECT_FALSE(dir_result.ok);
     EXPECT_TRUE(std::filesystem::is_directory(target_dir));
     EXPECT_EQ(read_file_bytes(target_dir / "inner.txt"), "inner");
     EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"target_dir"});
     EXPECT_EQ(directory_names(target_dir), std::vector<std::string>{"inner.txt"});
+}
+
+// ============================================================================
+// 共享配置保存核心（save_registered_config_content；契约 rest §2.14，issue #1314）
+// ============================================================================
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentOkAndEtagChains) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string old_etag = config_etag(path);
+    ASSERT_FALSE(old_etag.empty());
+
+    const std::string next = "{\"new\": 1}\n";
+    const auto saved =
+        save_registered_config_content(path, next, old_etag, false, "Stopped", false);
+    ASSERT_EQ(saved.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_TRUE(saved.block_code.empty());
+    EXPECT_FALSE(saved.line.has_value());
+    EXPECT_FALSE(saved.column.has_value());
+    EXPECT_TRUE(saved.error.empty());
+    EXPECT_FALSE(saved.etag.empty());
+    EXPECT_NE(saved.etag, old_etag);
+    EXPECT_EQ(read_file_bytes(path), next);
+    EXPECT_EQ(config_etag(path), saved.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+
+    // 新 etag 可继续保存；Crashed && restart_pending=false 且 enabled=true 也允许（按契约）。
+    const std::string next2 = "{\"new\": 2, \"more\": true}\n";
+    const auto saved2 =
+        save_registered_config_content(path, next2, saved.etag, true, "Crashed", false);
+    ASSERT_EQ(saved2.status, StrategyConfigSaveStatus::Ok);
+    EXPECT_NE(saved2.etag, saved.etag);
+    EXPECT_EQ(read_file_bytes(path), next2);
+    EXPECT_EQ(config_etag(path), saved2.etag);
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentBlockedByStateMachine) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string original = read_file_bytes(path);
+    const std::string original_etag = config_etag(path);
+    ASSERT_FALSE(original_etag.empty());
+
+    struct Case {
+        bool enabled;
+        const char* state;
+        bool restart_pending;
+        const char* block_code;
+    };
+    const std::vector<Case> cases = {
+        {false, "Starting", false, "strategy_running"},
+        {false, "Running", false, "strategy_running"},
+        {false, "Stopping", false, "strategy_running"},
+        {true, "Stopped", false, "strategy_running"},
+        {false, "Crashed", true, "restart_pending"},
+        {true, "Crashed", true, "restart_pending"},
+        {false, "Stopped", true, "restart_pending"},
+        {true, "Stopped", true, "restart_pending"},
+        {false, "Running", true, "restart_pending"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.state);
+        // 门禁先于 etag 与语法校验：错 etag + 非法内容仍报 Blocked 且不落盘。
+        const auto result = save_registered_config_content(path, "{bad", "stale-etag", c.enabled,
+                                                           c.state, c.restart_pending);
+        EXPECT_EQ(result.status, StrategyConfigSaveStatus::Blocked) << c.state;
+        EXPECT_EQ(result.block_code, c.block_code) << c.state;
+        EXPECT_TRUE(result.etag.empty());
+        EXPECT_EQ(read_file_bytes(path), original);
+    }
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"cfg.json"});
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentEtagMismatchBeforeValidation) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string original = read_file_bytes(path);
+
+    const auto mismatch =
+        save_registered_config_content(path, "{bad", "stale-etag", false, "Stopped", false);
+    EXPECT_EQ(mismatch.status, StrategyConfigSaveStatus::EtagMismatch);
+    EXPECT_TRUE(mismatch.block_code.empty());
+    EXPECT_FALSE(mismatch.line.has_value());
+    EXPECT_FALSE(mismatch.column.has_value());
+    EXPECT_TRUE(mismatch.error.empty());
+    EXPECT_TRUE(mismatch.etag.empty());
+    EXPECT_EQ(read_file_bytes(path), original);
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentValidationBranches) {
+    const std::string original = "{\"old\": true}\n";
+
+    // InvalidSyntax：带 1 起始 line / column 与可读 error。
+    const auto json_path = dir_ / "bad.json";
+    write_file_bytes(json_path, "old\n");
+    const std::string json_etag = config_etag(json_path);
+    ASSERT_FALSE(json_etag.empty());
+    const auto invalid = save_registered_config_content(json_path, "{\n  \"a\": \n}", json_etag,
+                                                        false, "Stopped", false);
+    EXPECT_EQ(invalid.status, StrategyConfigSaveStatus::InvalidSyntax);
+    ASSERT_TRUE(invalid.line.has_value());
+    ASSERT_TRUE(invalid.column.has_value());
+    EXPECT_EQ(*invalid.line, 3);
+    EXPECT_EQ(*invalid.column, 1);
+    ASSERT_FALSE(invalid.error.empty());
+    EXPECT_GE(static_cast<unsigned char>(invalid.error.front()), 'a');
+    EXPECT_LE(static_cast<unsigned char>(invalid.error.front()), 'z');
+    EXPECT_NE(invalid.error.back(), '.');
+    EXPECT_TRUE(invalid.etag.empty());
+    EXPECT_EQ(read_file_bytes(json_path), "old\n");
+
+    // TooLarge：新内容 > 1 MiB 先于语法校验。
+    const auto over = std::string(kLimit + 1, ' ');
+    const auto too_large =
+        save_registered_config_content(json_path, over, json_etag, false, "Stopped", false);
+    EXPECT_EQ(too_large.status, StrategyConfigSaveStatus::TooLarge);
+    EXPECT_FALSE(too_large.error.empty());
+    EXPECT_TRUE(too_large.etag.empty());
+    EXPECT_EQ(read_file_bytes(json_path), "old\n");
+
+    // UnsupportedFormat：.xml 与未知扩展名。
+    for (const char* name : {"cfg.xml", "cfg.conf"}) {
+        const auto path = dir_ / name;
+        write_file_bytes(path, original);
+        const std::string etag = config_etag(path);
+        ASSERT_FALSE(etag.empty()) << name;
+        const auto unsupported =
+            save_registered_config_content(path, original, etag, false, "Stopped", false);
+        EXPECT_EQ(unsupported.status, StrategyConfigSaveStatus::UnsupportedFormat) << name;
+        EXPECT_FALSE(unsupported.error.empty()) << name;
+        EXPECT_TRUE(unsupported.etag.empty()) << name;
+        EXPECT_EQ(read_file_bytes(path), original) << name;
+    }
+    EXPECT_EQ(directory_names(dir_), (std::vector<std::string>{"bad.json", "cfg.conf", "cfg.xml"}));
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentExistingTooLargeAndMissing) {
+    // 既有配置 > 1 MiB → ExistingTooLarge（读取先于可编辑门禁 / etag / 内容校验）。
+    const auto big = dir_ / "big.json";
+    write_file_bytes(big, std::string(kLimit + 1, 'a'));
+    const auto existing_too_large =
+        save_registered_config_content(big, "{\"a\": 1}\n", "stale-etag", false, "Running", true);
+    EXPECT_EQ(existing_too_large.status, StrategyConfigSaveStatus::ExistingTooLarge);
+    EXPECT_TRUE(existing_too_large.etag.empty());
+    EXPECT_EQ(read_file_bytes(big).size(), kLimit + 1);
+
+    // 目标不存在 → Missing（同样先于门禁 / etag / 内容校验）。
+    const auto missing = dir_ / "missing.json";
+    const auto missing_result = save_registered_config_content(
+        missing, "{\"a\": 1}\n", "stale-etag", false, "Running", true);
+    EXPECT_EQ(missing_result.status, StrategyConfigSaveStatus::Missing);
+    EXPECT_TRUE(missing_result.etag.empty());
+    EXPECT_FALSE(std::filesystem::exists(missing));
+    EXPECT_EQ(directory_names(dir_), (std::vector<std::string>{"big.json"}));
+}
+
+TEST_F(StrategyConfigTest, SaveRegisteredConfigContentWriteFailedKeepsOldFile) {
+    const auto path = dir_ / "cfg.json";
+    write_file_bytes(path, "{\"old\": true}\n");
+    const std::string etag = config_etag(path);
+    ASSERT_FALSE(etag.empty());
+    // 目标旁的非空目录占住 `<path>.tmp`：落盘原语打开失败，不得破坏旧文件或清理该目录。
+    const auto temp_dir = dir_ / "cfg.json.tmp";
+    std::filesystem::create_directories(temp_dir);
+    write_file_bytes(temp_dir / "keep.txt", "keep");
+
+    const auto result =
+        save_registered_config_content(path, "{\"new\": 1}\n", etag, false, "Stopped", false);
+    EXPECT_EQ(result.status, StrategyConfigSaveStatus::WriteFailed);
+    EXPECT_TRUE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(path), "{\"old\": true}\n");
+    EXPECT_TRUE(std::filesystem::is_directory(temp_dir));
+    EXPECT_EQ(read_file_bytes(temp_dir / "keep.txt"), "keep");
+    EXPECT_EQ(directory_names(temp_dir), std::vector<std::string>{"keep.txt"});
+    EXPECT_EQ(directory_names(dir_), (std::vector<std::string>{"cfg.json", "cfg.json.tmp"}));
 }
 
 }  // namespace

@@ -389,8 +389,63 @@ std::optional<std::string> strategy_config_edit_block_code(bool enabled,
     return "strategy_running";
 }
 
-StrategyAtomicWriteResult write_strategy_config_atomic(const std::filesystem::path& normalized_path,
-                                                       std::string_view content) {
+StrategyConfigSaveResult save_registered_config_content(
+    const std::filesystem::path& normalized_path,
+    std::string_view content,
+    const std::string& expected_etag,
+    bool enabled,
+    const std::string& state,
+    bool restart_pending) {
+    StrategyConfigSaveResult result;
+    const auto existing = read_strategy_file(normalized_path, StrategyFileKind::Config);
+    if (existing.status == StrategyFileReadStatus::TooLarge) {
+        result.status = StrategyConfigSaveStatus::ExistingTooLarge;
+        return result;
+    }
+    if (existing.status != StrategyFileReadStatus::Ok) {
+        result.status = StrategyConfigSaveStatus::Missing;
+        return result;
+    }
+    if (const auto block = strategy_config_edit_block_code(enabled, state, restart_pending)) {
+        result.status = StrategyConfigSaveStatus::Blocked;
+        result.block_code = *block;
+        return result;
+    }
+    if (expected_etag != existing.etag) {
+        result.status = StrategyConfigSaveStatus::EtagMismatch;
+        return result;
+    }
+    const auto validation = validate_strategy_config_content(normalized_path, content);
+    switch (validation.status) {
+        case StrategyConfigValidateStatus::TooLarge:
+            result.status = StrategyConfigSaveStatus::TooLarge;
+            result.error = validation.error;
+            return result;
+        case StrategyConfigValidateStatus::UnsupportedFormat:
+            result.status = StrategyConfigSaveStatus::UnsupportedFormat;
+            result.error = validation.error;
+            return result;
+        case StrategyConfigValidateStatus::InvalidSyntax:
+            result.status = StrategyConfigSaveStatus::InvalidSyntax;
+            result.line = validation.line;
+            result.column = validation.column;
+            result.error = validation.error;
+            return result;
+        case StrategyConfigValidateStatus::Ok:
+            break;
+    }
+    const auto written = write_strategy_text_atomic(normalized_path, content);
+    if (!written.ok) {
+        result.status = StrategyConfigSaveStatus::WriteFailed;
+        return result;
+    }
+    result.status = StrategyConfigSaveStatus::Ok;
+    result.etag = written.etag;
+    return result;
+}
+
+StrategyAtomicWriteResult write_strategy_text_atomic(const std::filesystem::path& normalized_path,
+                                                     std::string_view content) {
     StrategyAtomicWriteResult result;
     if (normalized_path.empty()) {
         return result;

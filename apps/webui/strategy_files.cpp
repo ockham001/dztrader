@@ -946,6 +946,11 @@ StrategyFileProbe probe_strategy_regular_file(const std::filesystem::path& norma
     return probe;
 }
 
+std::string strategy_file_etag_from_probe(const StrategyFileProbe& probe) {
+    return derive_strategy_file_etag(probe.size, probe.mtime_sec, probe.mtime_nsec,
+                                     probe.text_prefix);
+}
+
 StrategyFileSegmentRead read_strategy_file_segment(const std::filesystem::path& normalized_path,
                                                    std::uint64_t offset,
                                                    std::size_t limit) {

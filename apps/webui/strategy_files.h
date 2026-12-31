@@ -221,6 +221,10 @@ struct StrategyFileProbe {
     std::string text_prefix;
 };
 
+/// 由 probe 结果派生文本文件 etag（`derive_strategy_file_etag(probe.size, probe.mtime_sec,
+/// probe.mtime_nsec, probe.text_prefix)`）：GET stat / content 与保存请求基线同源。
+std::string strategy_file_etag_from_probe(const StrategyFileProbe& probe);
+
 /// 打开普通文件并返回元数据 + 文本嗅探结果；`with_text_prefix` 为 true 且文本时读取
 /// ≤1 MiB 前缀（>1 MiB 时按 UTF-8 边界向下对齐）。非普通文件 / 不可读时 `ok == false`。
 StrategyFileProbe probe_strategy_regular_file(const std::filesystem::path& normalized_path,

@@ -5,6 +5,7 @@ import type {
   StrategyConsoleInputBody, StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
   StrategyWorkspaceContentResponse, StrategyWorkspaceListResponse,
+  StrategyWorkspaceSaveBody, StrategyWorkspaceSaveResponse,
   StrategyWorkspaceStatResponse,
 } from '@/types/api'
 
@@ -60,6 +61,7 @@ function strategyFilesQuery(
 // - GET    /api/strategies/{id}/file/stat?kind=、/file/download?kind=      admin：旧快捷入口映射（#1313）
 // - GET    /api/strategies/{id}/files?path=&show_hidden=、/files/stat?path=、
 //          /files/content?path=、/files/download?path=                     admin：策略文件工作区（#1313）
+// - PUT    /api/strategies/{id}/files/content                           admin：保存已有文本（#1314）
 // - GET    /api/strategies/{id}/logs/download?name=                        admin：日志完整文件下载（#1313）
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
@@ -128,6 +130,15 @@ export const strategiesApi = {
   filesDownload: (id: string, path: string) =>
     requestBlob(
       `/api/strategies/${encodeURIComponent(id)}/files/download${strategyFilesQuery({ path })}`,
+    ),
+  /**
+   * 策略文件工作区：保存已有文本文件（#1314，契约 rest §2.14「策略文件工作区」）：
+   * body `{path, content, etag}`（可选 `confirm`）→ 200 `{ok:true, etag}`；
+   * 配置目标复用配置保存规则与错误码（409 etag_mismatch 等）。
+   */
+  filesSaveContent: (id: string, body: StrategyWorkspaceSaveBody) =>
+    api.put<StrategyWorkspaceSaveResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/content`, body,
     ),
   saveConfig: (id: string, body: StrategyConfigSaveBody) =>
     api.put<StrategyConfigSaveResponse>(

@@ -1,8 +1,10 @@
 /**
- * 策略文件工作区的纯展示/错误映射（#1313，契约 rest §2.14「策略文件工作区」/ §4）。
+ * 策略文件工作区的纯展示/错误映射（#1313 只读；#1314 保存错误与只读原因兜底；
+ * 契约 rest §2.14「策略文件工作区」/ §4）。
  *
  * 机器码（snake_case）一律映射为可读中文；只读原因按服务端枚举映射；行尾口径
- * `lf` / `crlf` / `mixed` 转成可读标签。服务端 `state` 是唯一门禁权威，本模块不推断。
+ * `lf` / `crlf` / `mixed` 转成可读标签。服务端 `state` / `editable` 是唯一门禁权威，
+ * 本模块不推断。
  */
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import type {
@@ -21,11 +23,12 @@ const READ_ONLY_REASON_TEXT: Record<StrategyWorkspaceReadOnlyReason, string> = {
   not_text: '非文本文件',
 }
 
-/** 服务端只读原因枚举 → 可读中文 */
+/** 服务端只读原因枚举 → 可读中文；缺失（editable!==true 无 reason）时用调用方兜底文案 */
 export function strategyFileReadOnlyReasonText(
   reason: StrategyWorkspaceReadOnlyReason | string | null | undefined,
+  fallback = '',
 ): string {
-  if (!reason) return ''
+  if (!reason) return fallback
   return READ_ONLY_REASON_TEXT[reason as StrategyWorkspaceReadOnlyReason] ?? '当前文件只读'
 }
 
@@ -92,4 +95,59 @@ export function strategyFileErrorText(error: unknown): string {
     return `请求失败（HTTP ${error.status}）`
   }
   return '请求失败，请重试'
+}
+
+// ===== 保存错误映射（#1314，契约 rest §2.14「策略文件工作区」/ §4）=====
+const SAVE_CODE_TEXT: Record<string, string> = {
+  strategy_running: '策略运行中，暂不可保存',
+  restart_pending: '策略崩溃后挂起重启中，暂不可保存',
+  strategy_read_only: '策略运行或受保护状态，只读',
+  etag_mismatch: '文件已被其他会话修改，请选择比较、重新加载或放弃',
+  invalid_text_content: '文本内容非法（不能包含 NUL 字符）',
+  file_too_large: '文件过大（超过 1 MiB）',
+  config_too_large: '配置文件过大（超过 1 MiB）',
+  file_write_failed: '文件写入失败，请重试',
+  unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
+}
+
+/** 行 / 列（契约 rest §2.14：1 起始）；缺失或非正数返回 null */
+function saveErrorPosition(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return null
+  return Math.trunc(value)
+}
+
+/** 语法错误合成文案：行 / 列（可选，1 起始）+ 后端可读原因（error 文本） */
+function configSyntaxSaveErrorText(body: ApiError['body']): string {
+  const reason = typeof body?.error === 'string' ? body.error.trim() : ''
+  const line = saveErrorPosition(body?.line)
+  const column = saveErrorPosition(body?.column)
+  let location = ''
+  if (line !== null && column !== null) location = `第 ${line} 行第 ${column} 列`
+  else if (line !== null) location = `第 ${line} 行`
+  else if (column !== null) location = `第 ${column} 列`
+  if (location) return reason ? `语法错误：${location} — ${reason}` : `语法错误：${location}`
+  if (reason) return `语法错误：${reason}`
+  return '配置语法错误'
+}
+
+/**
+ * 保存（`PUT .../files/content` 与 `PUT .../config`）失败 → 可读中文：
+ * - 409 `strategy_running` / `restart_pending` / `strategy_read_only` 与 413 大小分类映射；
+ * - 400 `invalid_config_syntax` 展示「第 X 行第 Y 列」+ 后端 error 文本；
+ * - 500 无 code 的 `config write failed` 与带 code 的 `file_write_failed` 分别提示；
+ * - 不把机器码作为唯一文案；其余回落 `strategyFileErrorText`。
+ */
+export function strategyFileSaveErrorText(error: unknown): string {
+  if (error instanceof ApiTimeoutError) return '保存请求超时，请刷新文件确认是否已保存'
+  if (error instanceof ApiError) {
+    const code = typeof error.body?.code === 'string' ? error.body.code.trim() : ''
+    if (code === 'invalid_config_syntax') return configSyntaxSaveErrorText(error.body)
+    if (code && SAVE_CODE_TEXT[code]) return SAVE_CODE_TEXT[code]
+    if (!code && error.status === 500 && typeof error.body?.error === 'string'
+      && error.body.error.trim().toLowerCase() === 'config write failed') {
+      return '配置写入失败，请重试'
+    }
+    return strategyFileErrorText(error)
+  }
+  return '保存失败，请重试'
 }

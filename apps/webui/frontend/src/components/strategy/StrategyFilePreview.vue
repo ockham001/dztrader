@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * 策略文件工作区只读预览（#1313，契约 rest §2.14「策略文件工作区」/ §4）。
+ * 策略文件工作区预览 / 编辑器（#1313 只读；#1314 文本编辑 / 显式保存 / ETag 冲突；
+ * 契约 rest §2.14「策略文件工作区」/ §4）。
  *
- * 一个标签一个预览实例（工作区以 `tab.key` 挂载）：按来源分三条只读路径——
+ * 一个标签一个预览实例（工作区以 `tab.key` 挂载）：按来源分三条路径——
  * - `path`：根相对路径 → `files/stat` +（文本时）`files/content`（日志用 `tail` 尾部）+
  *   `files/download`；二进制只显示元数据 + 下载（绝不请求 content），symlink 只给禁止提示；
  * - `kind`：旧快捷入口 `entry_source` / `config` / `readme` → `file/stat` +（非二进制时）
@@ -10,16 +11,24 @@
  *   不再显示乱码）；
  * - `logs`：根外 `logs_dir`（无 path）→ `logs` 列表 + `logs/content` 尾部 + `logs/download`。
  *
- * 文本：Markdown（`.md` / 简介）用 SafeMarkdown 安全渲染；其它用懒加载只读 CodeMirror 6。
+ * 文本：只读态 Markdown 用 SafeMarkdown 渲染、其它用懒加载只读 CodeMirror 6；可编辑态
+ * （服务端 `editable:true` 且 path / kind=config）懒加载 `StrategyConfigEditor`，按标签维护
+ * `draft` / `baseline` / `etag` 的 dirty 与显式保存（无自动保存）；活动标签拦截 Ctrl/Cmd+S；
+ * 409 `etag_mismatch` 进入冲突态（比较 / 重新加载 / 放弃）；可编辑 Markdown 可切换 SafeMarkdown 预览。
  * 日志：只读 `<pre>` 尾部（约 256 KiB，按行对齐）+ 手动刷新 + 下载（无轮询 / 无实时 tail）。
- * 只读：本组件不含任何编辑 / 写操作入口；请求竞态以递增序号丢弃过期响应。
+ * 请求竞态以递增序号丢弃过期响应；dirty 通过 `dirty-change` 上报工作区。
  */
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
 import SafeMarkdown from '@/components/strategy/SafeMarkdown.vue'
-import { CodeViewerError, CodeViewerLoading } from '@/components/strategy/strategyFileFallbacks'
+import {
+  CodeViewerError,
+  CodeViewerLoading,
+  ConfigEditorError,
+  ConfigEditorLoading,
+} from '@/components/strategy/strategyFileFallbacks'
 import {
   detectStrategyFileLanguage,
   type StrategyFileLanguage,
@@ -30,6 +39,7 @@ import {
   strategyFileBaseName,
   strategyFileErrorText,
   strategyFileReadOnlyReasonText,
+  strategyFileSaveErrorText,
   strategyFileTypeText,
   strategyLineEndingText,
 } from '@/components/strategy/strategyFileText'
@@ -48,6 +58,14 @@ const StrategyCodeViewer = defineAsyncComponent({
   loader: () => import('@/components/strategy/StrategyCodeViewer.vue'),
   loadingComponent: CodeViewerLoading,
   errorComponent: CodeViewerError,
+  delay: 0,
+})
+
+// 可编辑 CodeMirror 6 懒加载（#1314）：仅可编辑文本 / Markdown 草稿进入编辑器时才拉取。
+const StrategyConfigEditor = defineAsyncComponent({
+  loader: () => import('@/components/strategy/StrategyConfigEditor.vue'),
+  loadingComponent: ConfigEditorLoading,
+  errorComponent: ConfigEditorError,
   delay: 0,
 })
 
@@ -77,9 +95,17 @@ interface DisplayMeta {
   readOnlyReason: string
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   strategyId: string
   tab: StrategyFileTab
+  /** 是否当前活动标签：仅活动标签响应 Ctrl/Cmd+S（工作区里 v-show 保留多实例） */
+  active?: boolean
+}>(), {
+  active: true,
+})
+
+const emit = defineEmits<{
+  'dirty-change': [dirty: boolean]
 }>()
 
 const isLogsSource = computed(() => props.tab.source === 'logs')
@@ -97,6 +123,22 @@ const truncated = ref(false)
 const language = ref<StrategyFileLanguage>('plaintext')
 const logSize = ref<number | null>(null)
 
+// #1314 编辑 / 显式保存状态（每个标签一份 Preview 实例，互不影响）
+const draft = ref('')
+const baseline = ref('')
+const etag = ref('')
+const saving = ref(false)
+const saveError = ref('')
+const saveSuccess = ref('')
+const conflict = ref(false)
+const conflictCompareState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const conflictServerContent = ref('')
+const conflictError = ref('')
+const conflictLastAction = ref<'compare' | 'reload' | ''>('')
+const conflictReloading = ref(false)
+const markdownPreviewMode = ref(false)
+const CONFLICT_MESSAGE = '文件已被其他会话修改，请选择比较、重新加载或放弃本地修改'
+
 // 日志快捷入口（根外 logs_dir）状态
 const logs = ref<StrategyLogItem[]>([])
 const logsStatus = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -108,6 +150,9 @@ const logDetailError = ref('')
 
 let seq = 0
 let alive = true
+let saveToken = 0
+let compareToken = 0
+let reloadToken = 0
 
 function isCurrent(token: number): boolean {
   return alive && token === seq
@@ -116,6 +161,35 @@ function isCurrent(token: number): boolean {
 const selectedLogItem = computed<StrategyLogItem | null>(() => (
   logs.value.find(item => item.name === selectedLogName.value) ?? null
 ))
+
+// 服务端 editable 是唯一门禁：仅根内路径与根外 config 快捷入口可保存；
+// .log / logs 源 / entry_source / readme 快捷入口始终只读预览。
+const editableText = computed<boolean>(() => {
+  if (isLogsSource.value) return false
+  if (view.value !== 'text' && view.value !== 'markdown') return false
+  if (props.tab.source === 'kind' && props.tab.kind !== 'config') return false
+  if (props.tab.source === 'logs') return false
+  if (props.tab.source !== 'path' && props.tab.source !== 'kind') return false
+  const current = meta.value
+  if (!current || current.editable !== true) return false
+  if (current.is_log === true) return false
+  return true
+})
+
+const dirty = computed<boolean>(() => editableText.value && draft.value !== baseline.value)
+
+const readOnlyReasonText = computed<string>(() => {
+  if (isLogsSource.value) return '日志文件只读预览'
+  if (props.tab.source === 'logs') return '日志文件只读预览'
+  const current = meta.value
+  if (current?.read_only_reason) return strategyFileReadOnlyReasonText(current.read_only_reason)
+  if (view.value === 'loading' || view.value === 'error') return ''
+  if (editableText.value) return ''
+  if (props.tab.source === 'kind' && props.tab.kind !== 'config') return '该登记入口只读'
+  if (current?.is_log === true || view.value === 'log') return '日志文件只读预览'
+  if (current) return '当前状态不可编辑'
+  return ''
+})
 
 const displayMeta = computed<DisplayMeta | null>(() => {
   if (isLogsSource.value) {
@@ -130,7 +204,7 @@ const displayMeta = computed<DisplayMeta | null>(() => {
       lineEnding: '',
       binary: false,
       isLog: true,
-      readOnlyReason: '',
+      readOnlyReason: readOnlyReasonText.value,
     }
   }
   const current = meta.value
@@ -145,7 +219,7 @@ const displayMeta = computed<DisplayMeta | null>(() => {
     executable: typeof current.executable === 'boolean' ? current.executable : undefined,
     binary: current.binary === true,
     isLog: current.is_log === true,
-    readOnlyReason: strategyFileReadOnlyReasonText(current.read_only_reason),
+    readOnlyReason: readOnlyReasonText.value,
   }
 })
 
@@ -159,6 +233,227 @@ const showLogRefresh = computed<boolean>(() => view.value === 'log' || isLogsSou
 const logRefreshDisabled = computed<boolean>(() => isLogsSource.value && logsStatus.value === 'loading')
 const viewerAriaLabel = computed<string>(() => `只读预览：${displayMeta.value?.name ?? props.tab.label}`)
 
+const showSave = computed<boolean>(() => (
+  view.value === 'text' || view.value === 'markdown' || view.value === 'log' || isLogsSource.value
+))
+const canSave = computed<boolean>(() => editableText.value && dirty.value && !saving.value)
+const saveButtonLabel = computed<string>(() => (saving.value ? '保存中…' : '保存'))
+const isEditableMarkdown = computed<boolean>(() => editableText.value && view.value === 'markdown')
+const editorFormat = computed<string>(() => meta.value?.name || props.tab.path || props.tab.label)
+const editorAriaLabel = computed<string>(() => `编辑：${meta.value?.name ?? props.tab.label}`)
+
+function clearConflictCompare(): void {
+  compareToken += 1
+  conflictCompareState.value = 'idle'
+  conflictServerContent.value = ''
+}
+
+function resetEditingState(): void {
+  saveToken += 1
+  reloadToken += 1
+  draft.value = ''
+  baseline.value = ''
+  etag.value = ''
+  saving.value = false
+  saveError.value = ''
+  saveSuccess.value = ''
+  conflict.value = false
+  conflictError.value = ''
+  conflictLastAction.value = ''
+  conflictReloading.value = false
+  markdownPreviewMode.value = false
+  clearConflictCompare()
+}
+
+function syncBaseline(next: string, nextEtag?: string): void {
+  draft.value = next
+  baseline.value = next
+  if (typeof nextEtag === 'string' && nextEtag.length > 0) {
+    etag.value = nextEtag
+    if (meta.value) meta.value = { ...meta.value, etag: nextEtag }
+  }
+  saveError.value = ''
+  saveSuccess.value = ''
+  conflict.value = false
+  conflictError.value = ''
+  conflictLastAction.value = ''
+  markdownPreviewMode.value = false
+  clearConflictCompare()
+}
+
+function onDraftUpdate(value: string): void {
+  if (typeof value !== 'string' || value === draft.value) return
+  draft.value = value
+  saveSuccess.value = ''
+  saveError.value = ''
+}
+
+/** 显式保存（无自动保存）：路径走 filesSaveContent，根外 config 走 saveConfig */
+async function save(): Promise<void> {
+  if (!editableText.value || !dirty.value || saving.value) return
+  const token = ++saveToken
+  const currentDraft = draft.value
+  const currentEtag = etag.value
+  saving.value = true
+  saveError.value = ''
+  saveSuccess.value = ''
+  conflictError.value = ''
+  conflictLastAction.value = ''
+  try {
+    let respEtag = currentEtag
+    if (props.tab.source === 'kind' && props.tab.kind === 'config') {
+      const resp = await strategiesApi.saveConfig(props.strategyId, {
+        content: currentDraft,
+        etag: currentEtag,
+      })
+      if (typeof resp?.etag === 'string' && resp.etag.length > 0) respEtag = resp.etag
+    } else {
+      const resp = await strategiesApi.filesSaveContent(props.strategyId, {
+        path: props.tab.path ?? '',
+        content: currentDraft,
+        etag: currentEtag,
+      })
+      if (typeof resp?.etag === 'string' && resp.etag.length > 0) respEtag = resp.etag
+    }
+    if (!alive || token !== saveToken) return
+    etag.value = respEtag
+    if (meta.value) meta.value = { ...meta.value, etag: respEtag }
+    baseline.value = currentDraft
+    content.value = currentDraft
+    conflict.value = false
+    conflictError.value = ''
+    conflictLastAction.value = ''
+    clearConflictCompare()
+    saveSuccess.value = '已保存'
+  } catch (error) {
+    if (!alive || token !== saveToken) return
+    saveSuccess.value = ''
+    const code = error instanceof ApiError && typeof error.body?.code === 'string'
+      ? error.body.code
+      : ''
+    if (code === 'etag_mismatch') {
+      conflict.value = true
+      saveError.value = ''
+      conflictError.value = ''
+      conflictLastAction.value = ''
+      clearConflictCompare()
+    } else {
+      saveError.value = strategyFileSaveErrorText(error)
+    }
+  } finally {
+    if (alive && token === saveToken) saving.value = false
+  }
+}
+
+/** ETag 冲突：比较（只读拉取服务器当前内容，不改本地草稿 / etag） */
+async function compareConflict(): Promise<void> {
+  if (!conflict.value || conflictCompareState.value === 'loading' || conflictReloading.value) return
+  const token = ++compareToken
+  conflictCompareState.value = 'loading'
+  conflictError.value = ''
+  conflictLastAction.value = 'compare'
+  try {
+    let server = ''
+    if (props.tab.source === 'kind' && props.tab.kind === 'config') {
+      const resp = await strategiesApi.file(props.strategyId, 'config')
+      server = typeof resp?.content === 'string' ? resp.content : ''
+    } else {
+      const resp = await strategiesApi.filesContent(props.strategyId, { path: props.tab.path ?? '' })
+      server = typeof resp?.content === 'string' ? resp.content : ''
+    }
+    if (!alive || token !== compareToken) return
+    conflictServerContent.value = server
+    conflictCompareState.value = 'ready'
+  } catch (error) {
+    if (!alive || token !== compareToken) return
+    conflictCompareState.value = 'error'
+    conflictError.value = strategyFileErrorText(error)
+  }
+}
+
+/** ETag 冲突：重新加载（用服务器最新内容 / etag 覆盖草稿与 baseline，清冲突） */
+async function reloadFromServer(): Promise<void> {
+  if (isLogsSource.value || conflictReloading.value || saving.value) return
+  const token = ++reloadToken
+  clearConflictCompare()
+  conflictReloading.value = true
+  conflictError.value = ''
+  conflictLastAction.value = 'reload'
+  try {
+    let serverContent = ''
+    let serverEtag = ''
+    if (props.tab.source === 'kind' && props.tab.kind === 'config') {
+      const resp = await strategiesApi.file(props.strategyId, 'config')
+      serverContent = typeof resp?.content === 'string' ? resp.content : ''
+      serverEtag = typeof resp?.etag === 'string' ? resp.etag : ''
+    } else {
+      const resp = await strategiesApi.filesContent(props.strategyId, { path: props.tab.path ?? '' })
+      serverContent = typeof resp?.content === 'string' ? resp.content : ''
+      serverEtag = typeof resp?.etag === 'string' ? resp.etag : ''
+    }
+    if (!alive || token !== reloadToken) return
+    const nextEtag = serverEtag.length > 0 ? serverEtag : (meta.value?.etag ?? etag.value)
+    draft.value = serverContent
+    baseline.value = serverContent
+    content.value = serverContent
+    etag.value = nextEtag
+    if (meta.value) meta.value = { ...meta.value, etag: nextEtag }
+    conflict.value = false
+    saveError.value = ''
+      saveSuccess.value = ''
+    conflictError.value = ''
+    conflictLastAction.value = ''
+    clearConflictCompare()
+  } catch (error) {
+    if (!alive || token !== reloadToken) return
+    conflictError.value = strategyFileErrorText(error)
+  } finally {
+    if (alive && token === reloadToken) conflictReloading.value = false
+  }
+}
+
+function retryConflictAction(): void {
+  if (conflictLastAction.value === 'compare') void compareConflict()
+  else if (conflictLastAction.value === 'reload') void reloadFromServer()
+}
+
+/** ETag 冲突：放弃本地修改（draft 回退 baseline；保留原 etag / baseline，不覆盖服务器） */
+function discardChanges(): void {
+  reloadToken += 1
+  conflictReloading.value = false
+  draft.value = baseline.value
+  saveError.value = ''
+  saveSuccess.value = ''
+  conflict.value = false
+  conflictError.value = ''
+  conflictLastAction.value = ''
+  clearConflictCompare()
+}
+
+function toggleMarkdownPreview(): void {
+  if (!isEditableMarkdown.value) return
+  markdownPreviewMode.value = !markdownPreviewMode.value
+}
+
+function isTextLikeView(): boolean {
+  return view.value === 'text' || view.value === 'markdown' || view.value === 'log' || isLogsSource.value
+}
+
+/** 显式保存快捷键：活动文本 / 日志 tab 拦截浏览器保存；仅可编辑且 dirty 时发保存请求 */
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (!alive || props.active !== true) return
+  const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
+  if (key !== 's' || !(event.ctrlKey || event.metaKey)) return
+  if (!isTextLikeView()) return
+  event.preventDefault()
+  if (!editableText.value || !dirty.value || saving.value) return
+  void save()
+}
+
+watch(dirty, (value) => {
+  emit('dirty-change', value)
+}, { immediate: true })
+
 function resetLogSelection(): void {
   selectedLogName.value = ''
   logDetailStatus.value = 'idle'
@@ -170,6 +465,7 @@ function resetLogSelection(): void {
 
 function resetState(): void {
   seq += 1
+  resetEditingState()
   errorText.value = ''
   downloadError.value = ''
   meta.value = props.tab.initialEntry ? { ...props.tab.initialEntry } : null
@@ -196,11 +492,13 @@ function applyStat(stat: StrategyWorkspaceStatResponse, initialEntry?: StrategyW
   meta.value = initialEntry ? { ...initialEntry, ...stat } : { ...stat }
   encoding.value = stat.encoding ?? ''
   lineEnding.value = stat.line_ending ?? ''
+  if (typeof stat.etag === 'string' && stat.etag.length > 0) etag.value = stat.etag
 }
 
 function applyContent(resp: StrategyWorkspaceContentResponse): void {
   content.value = typeof resp?.content === 'string' ? resp.content : ''
   truncated.value = resp?.truncated === true
+  if (typeof resp?.etag === 'string' && resp.etag.length > 0) etag.value = resp.etag
   if (meta.value) {
     meta.value = {
       ...meta.value,
@@ -274,6 +572,7 @@ async function loadPath(token: number): Promise<void> {
     const resp = await strategiesApi.filesContent(props.strategyId, { path })
     if (!isCurrent(token)) return
     applyContent(resp)
+    syncBaseline(content.value, resp?.etag)
     renderText()
   } catch (error) {
     if (!isCurrent(token)) return
@@ -322,9 +621,13 @@ async function loadKind(token: number): Promise<void> {
     if (!isCurrent(token)) return
     content.value = typeof resp?.content === 'string' ? resp.content : ''
     truncated.value = resp?.truncated === true
-    if (typeof resp?.etag === 'string' && meta.value) {
+    if (typeof resp?.etag === 'string' && resp.etag.length > 0 && meta.value) {
       meta.value = { ...meta.value, etag: resp.etag }
     }
+    const nextEtag = typeof resp?.etag === 'string' && resp.etag.length > 0
+      ? resp.etag
+      : (meta.value?.etag ?? etag.value)
+    syncBaseline(content.value, nextEtag)
     renderText()
   } catch (error) {
     if (!isCurrent(token)) return
@@ -452,6 +755,7 @@ async function download(): Promise<void> {
 
 onMounted(() => {
   alive = true
+  window.addEventListener('keydown', onWindowKeydown)
   void load()
 })
 
@@ -462,7 +766,11 @@ watch([() => props.strategyId, () => props.tab.key], () => {
 
 onBeforeUnmount(() => {
   alive = false
+  window.removeEventListener('keydown', onWindowKeydown)
   seq += 1
+  saveToken += 1
+  compareToken += 1
+  reloadToken += 1
 })
 </script>
 
@@ -540,6 +848,34 @@ onBeforeUnmount(() => {
 
     <div class="strategy-file-preview__toolbar">
       <button
+        v-if="isEditableMarkdown"
+        type="button"
+        class="ds-btn ds-btn--secondary ds-btn--sm"
+        data-test="strategy-file-markdown-toggle"
+        :aria-pressed="markdownPreviewMode ? 'true' : 'false'"
+        @click="toggleMarkdownPreview"
+      >
+        {{ markdownPreviewMode ? '编辑' : '预览' }}
+      </button>
+      <button
+        v-if="showSave"
+        type="button"
+        class="ds-btn ds-btn--secondary ds-btn--sm"
+        data-test="strategy-file-save"
+        :disabled="!canSave"
+        :aria-disabled="canSave ? 'false' : 'true'"
+        @click="save"
+      >
+        {{ saveButtonLabel }}
+      </button>
+      <span
+        v-if="showSave && !editableText && readOnlyReasonText"
+        class="strategy-file-preview__hint"
+        data-test="strategy-file-readonly-reason"
+      >
+        {{ readOnlyReasonText }}
+      </span>
+      <button
         v-if="showLogRefresh"
         type="button"
         class="ds-btn ds-btn--secondary ds-btn--sm"
@@ -567,6 +903,99 @@ onBeforeUnmount(() => {
       data-test="strategy-file-download-error"
     >
       <span>{{ downloadError }}</span>
+    </div>
+
+    <div
+      v-if="saveError"
+      class="ds-alert ds-alert--danger strategy-file-preview__alert"
+      role="alert"
+      data-test="strategy-file-save-error"
+    >
+      <span>{{ saveError }}</span>
+    </div>
+
+    <div
+      v-if="saveSuccess"
+      class="strategy-file-preview__note strategy-file-preview__save-success"
+      role="status"
+      data-test="strategy-file-save-success"
+    >
+      {{ saveSuccess }}
+    </div>
+
+    <div
+      v-if="conflict"
+      class="ds-alert ds-alert--danger strategy-file-preview__conflict"
+      role="alert"
+      data-test="strategy-file-conflict"
+    >
+      <div class="strategy-file-preview__conflict-head">
+        <span>{{ CONFLICT_MESSAGE }}</span>
+        <div class="strategy-file-preview__conflict-actions">
+          <button
+            type="button"
+            class="ds-btn ds-btn--secondary ds-btn--sm"
+            data-test="strategy-file-conflict-compare"
+            :disabled="conflictCompareState === 'loading' || conflictReloading"
+            @click="compareConflict"
+          >
+            {{ conflictCompareState === 'loading' ? '比较中…' : '比较' }}
+          </button>
+          <button
+            type="button"
+            class="ds-btn ds-btn--secondary ds-btn--sm"
+            data-test="strategy-file-conflict-reload"
+            :disabled="conflictReloading"
+            @click="reloadFromServer"
+          >
+            {{ conflictReloading ? '重新加载中…' : '重新加载' }}
+          </button>
+          <button
+            type="button"
+            class="ds-btn ds-btn--secondary ds-btn--sm"
+            data-test="strategy-file-conflict-discard"
+            :disabled="conflictReloading"
+            @click="discardChanges"
+          >
+            放弃
+          </button>
+        </div>
+      </div>
+      <div
+        v-if="conflictError"
+        class="strategy-file-preview__conflict-error"
+        role="alert"
+        data-test="strategy-file-conflict-error"
+      >
+        <span>{{ conflictError }}</span>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--sm"
+          data-test="strategy-file-conflict-retry"
+          @click="retryConflictAction"
+        >
+          重试
+        </button>
+      </div>
+      <div
+        v-if="conflictCompareState === 'ready'"
+        class="strategy-file-preview__conflict-compare"
+      >
+        <div class="strategy-file-preview__conflict-side">
+          <p class="strategy-file-preview__hint">本地草稿</p>
+          <pre
+            class="strategy-file-preview__pre strategy-file-preview__conflict-pre"
+            data-test="strategy-file-conflict-local"
+          >{{ draft }}</pre>
+        </div>
+        <div class="strategy-file-preview__conflict-side">
+          <p class="strategy-file-preview__hint">服务器版本</p>
+          <pre
+            class="strategy-file-preview__pre strategy-file-preview__conflict-pre"
+            data-test="strategy-file-conflict-server"
+          >{{ conflictServerContent }}</pre>
+        </div>
+      </div>
     </div>
 
     <div class="strategy-file-preview__body">
@@ -629,7 +1058,23 @@ onBeforeUnmount(() => {
           >
             文件超过 1 MiB，仅显示前 1 MiB，完整内容请下载
           </p>
+          <template v-if="editableText">
+            <SafeMarkdown
+              v-if="markdownPreviewMode"
+              :source="draft"
+              data-test="strategy-file-markdown"
+            />
+            <StrategyConfigEditor
+              v-else
+              :model-value="draft"
+              :disabled="!editableText"
+              :format="editorFormat"
+              :aria-label="editorAriaLabel"
+              @update:model-value="onDraftUpdate"
+            />
+          </template>
           <SafeMarkdown
+            v-else
             :source="content"
             data-test="strategy-file-markdown"
           />
@@ -643,7 +1088,16 @@ onBeforeUnmount(() => {
           >
             文件超过 1 MiB，仅显示前 1 MiB，完整内容请下载
           </p>
+          <StrategyConfigEditor
+            v-if="editableText"
+            :model-value="draft"
+            :disabled="!editableText"
+            :format="editorFormat"
+            :aria-label="editorAriaLabel"
+            @update:model-value="onDraftUpdate"
+          />
           <StrategyCodeViewer
+            v-else
             :content="content"
             :language="language"
             :aria-label="viewerAriaLabel"
@@ -956,5 +1410,58 @@ onBeforeUnmount(() => {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   white-space: nowrap;
+}
+
+.strategy-file-preview__save-success {
+  margin-bottom: 0;
+  border-color: var(--border-brand);
+}
+
+.strategy-file-preview__conflict {
+  flex-direction: column;
+  align-items: stretch;
+  margin-bottom: var(--spacer-8);
+}
+
+.strategy-file-preview__conflict-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacer-8);
+}
+
+.strategy-file-preview__conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacer-6);
+}
+
+.strategy-file-preview__conflict-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacer-8);
+}
+
+.strategy-file-preview__conflict-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacer-8);
+}
+
+.strategy-file-preview__conflict-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-4);
+  min-width: 0;
+}
+
+.strategy-file-preview__conflict-pre {
+  max-height: 24vh;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 </style>

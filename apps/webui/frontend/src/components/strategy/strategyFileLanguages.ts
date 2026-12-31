@@ -26,6 +26,7 @@ export type StrategyFileLanguage =
 const EXTENSION_LANGUAGES: Record<string, StrategyFileLanguage> = {
   py: 'python',
   pyw: 'python',
+  python: 'python',
   c: 'c',
   h: 'c',
   cc: 'cpp',
@@ -48,6 +49,7 @@ const EXTENSION_LANGUAGES: Record<string, StrategyFileLanguage> = {
   sh: 'shell',
   bash: 'shell',
   zsh: 'shell',
+  shell: 'shell',
 }
 
 function strategyFileName(name: string): string {
@@ -76,6 +78,23 @@ export function detectStrategyFileLanguage(
     if (/\b(?:ba|z|k)?sh\b/i.test(firstLine)) return 'shell'
   }
   return 'plaintext'
+}
+
+/**
+ * 编辑器 format 归一化：文件名 / 路径按扩展名识别；裸格式名（`json` / `toml` / ...
+ * 无点号，编辑器兼容旧 `format` 入参）与扩展名共用同一张映射表，不再另维护第二份；
+ * 未知格式回落 plaintext。
+ */
+export function detectStrategyFileLanguageForFormat(
+  format: string,
+  contentFirstLine = '',
+): StrategyFileLanguage {
+  const raw = typeof format === 'string' ? format.trim() : ''
+  const detected = detectStrategyFileLanguage(raw, contentFirstLine)
+  if (detected !== 'plaintext') return detected
+  if (!raw) return 'plaintext'
+  const normalized = strategyFileName(raw).toLowerCase()
+  return EXTENSION_LANGUAGES[normalized] ?? 'plaintext'
 }
 
 /**
