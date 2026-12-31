@@ -678,6 +678,31 @@ TEST_F(StrategyFileAuditTest, RecordAuditWritesRowAndHandlesMissingOptionals) {
     EXPECT_EQ(*rows[1].sha256, kHelloSha256);
 }
 
+TEST_F(StrategyFileAuditTest, MaintenanceVersionGroupingKeyKeepsStrategyPathSeparate) {
+    const auto source = workspace_ / "v.txt";
+    write_bytes(source, "data");
+    // 无分隔符拼接时 ("s","1a") 与 ("s1","a") 会撞成同一键；分组键必须区分两组。
+    const int64_t id_a = insert_backup_with_content(repo_, backup_root_, source, "s", "version",
+                                                    "1a", std::nullopt, 1'700'000'000'000LL);
+    const int64_t id_b = insert_backup_with_content(repo_, backup_root_, source, "s1", "version",
+                                                    "a", std::nullopt, 1'700'000'000'001LL);
+    ASSERT_GT(id_a, 0);
+    ASSERT_GT(id_b, 0);
+
+    StrategyFileRetentionConfig retention;
+    retention.max_versions_per_file = 1;
+    retention.version_retention_days = 30;
+    const auto result = run_strategy_file_maintenance(repo_, backup_root_, retention, {},
+                                                      1'700'000'000'010LL, 3600LL * 1000);
+    EXPECT_EQ(result.purged_backups, 0);
+    const auto row_a = repo_.get_strategy_file_backup(id_a);
+    const auto row_b = repo_.get_strategy_file_backup(id_b);
+    ASSERT_TRUE(row_a.has_value());
+    ASSERT_TRUE(row_b.has_value());
+    EXPECT_EQ(row_a->state, "active");
+    EXPECT_EQ(row_b->state, "active");
+}
+
 TEST_F(StrategyFileAuditTest, MaintenanceClassRunOnceAndThreadLifecycle) {
     auto repo = std::make_shared<Repository>(":memory:");
     StrategyFileAuditInsert stale;

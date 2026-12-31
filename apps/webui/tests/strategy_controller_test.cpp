@@ -5816,6 +5816,11 @@ TEST_F(StrategyControllerTest, WorkspaceCreateFailureReturns500FileWriteFailed) 
         call_create("stg_demo", nlohmann::json{{"path", "ro/newdir"}, {"kind", "directory"}}),
         drogon::k500InternalServerError, "file write failed", "file_write_failed");
     EXPECT_TRUE(list_dir_names(ro_dir).empty());
+    const auto audits = audit_rows("stg_demo");
+    ASSERT_GE(audits.size(), 2u);
+    EXPECT_EQ(audits[0].action, "create");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "write_failed");
     std::filesystem::permissions(ro_dir, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, perms_ec);
 }
@@ -6536,6 +6541,11 @@ TEST_F(StrategyControllerTest, WorkspaceMoveFailureReturns500FileWriteFailed) {
                 drogon::k500InternalServerError, "file write failed", "file_write_failed");
     EXPECT_EQ(read_disk_bytes(note), "note\n");
     EXPECT_TRUE(list_dir_names(ro_dir).empty());
+    const auto audits = audit_rows("stg_demo");
+    ASSERT_FALSE(audits.empty());
+    EXPECT_EQ(audits[0].action, "move");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "write_failed");
     std::filesystem::permissions(ro_dir, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, perms_ec);
 }
@@ -6808,6 +6818,12 @@ TEST_F(StrategyControllerTest, WorkspaceDeleteFailureReturns500FileWriteFailed) 
     expect_code(call_delete("stg_demo", nlohmann::json{{"path", "ro/victim.txt"}}),
                 drogon::k500InternalServerError, "file write failed", "file_write_failed");
     EXPECT_TRUE(std::filesystem::exists(victim));
+    const auto audits = audit_rows("stg_demo");
+    ASSERT_FALSE(audits.empty());
+    EXPECT_EQ(audits[0].action, "delete");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "write_failed");
+    EXPECT_TRUE(backup_rows("stg_demo").empty() || backup_rows("stg_demo")[0].state == "purged");
     std::filesystem::permissions(ro_dir, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, perms_ec);
 }

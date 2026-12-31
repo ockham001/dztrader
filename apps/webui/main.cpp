@@ -949,5 +949,7 @@ int main(int argc, char* argv[]) {
     // 关闭时终止仍在跑的外部命令并 join 专用线程（#816 AC：在跑命令干净收尾）。
     // 收尾路径的完成回调在 stop() 返回前同步交付，不依赖已停止的 IO 循环。
     process_runner->stop();
+    // 策略文件维护线程（#1316）：与 event_monitor / process_runner 一样在 run 返回后显式停止。
+    strategy_ctrl->file_maintenance()->stop();
     return 0;
 }

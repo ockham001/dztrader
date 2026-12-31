@@ -467,7 +467,12 @@ void cleanup_temp_entries(const std::filesystem::path& root,
                 std::error_code time_ec;
                 const auto file_time = std::filesystem::last_write_time(entry.path(), time_ec);
                 if (!time_ec) {
-                    const auto sys_time = std::chrono::file_clock::to_sys(file_time);
+                    // 跨平台换算（MSVC 的 file_clock 没有 to_sys）：按 file_clock 与
+                    // system_clock 的当前差值平移（同 log_service.cpp 的可移植写法）。
+                    const auto sys_time =
+                        std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                            file_time - std::filesystem::file_time_type::clock::now() +
+                            std::chrono::system_clock::now());
                     const int64_t mtime_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                  sys_time.time_since_epoch())
                                                  .count();

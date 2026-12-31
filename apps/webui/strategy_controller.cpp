@@ -669,6 +669,18 @@ std::string strategy_request_actor(const drogon::HttpRequestPtr& req) {
     }
 }
 
+/// 下载响应状态码 → 审计失败 reason：416 Range 非法 / 404 目标缺失 / 其它写失败。
+std::string download_audit_failure_reason(const drogon::HttpResponsePtr& response) {
+    const auto code = response ? response->getStatusCode() : drogon::k500InternalServerError;
+    if (code == drogon::k416RequestedRangeNotSatisfiable) {
+        return "range_not_satisfiable";
+    }
+    if (code == drogon::k404NotFound) {
+        return "file_not_found";
+    }
+    return "write_failed";
+}
+
 /// 写一条审计行（经 `record_strategy_file_audit`：DB + 结构化日志，失败不抛）。
 void record_controller_audit(Repository& repo,
                              const std::string& actor,
@@ -1890,7 +1902,7 @@ void StrategyCtrl::download_workspace_file(
             if (code == drogon::k200OK || code == drogon::k206PartialContent) {
                 ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
             } else {
-                ctx.failed("download", audit_path, "range_not_satisfiable");
+                ctx.failed("download", audit_path, download_audit_failure_reason(response));
             }
             return response;
         },
@@ -2204,7 +2216,7 @@ void StrategyCtrl::download_registered_file(
             if (code == drogon::k200OK || code == drogon::k206PartialContent) {
                 ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
             } else {
-                ctx.failed("download", audit_path, "range_not_satisfiable");
+                ctx.failed("download", audit_path, download_audit_failure_reason(response));
             }
             return response;
         },
@@ -2267,7 +2279,7 @@ void StrategyCtrl::download_log(const drogon::HttpRequestPtr& req,
             if (code == drogon::k200OK || code == drogon::k206PartialContent) {
                 ctx.ok("download", audit_path, static_cast<std::int64_t>(size), std::nullopt);
             } else {
-                ctx.failed("download", audit_path, "range_not_satisfiable");
+                ctx.failed("download", audit_path, download_audit_failure_reason(response));
             }
             return response;
         },
@@ -3198,16 +3210,28 @@ void StrategyCtrl::restore_workspace_file(
         callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
         return;
     }
+    if (row->state != "active") {
+        // 备份状态先于目标路径 / 状态门（契约 rest §2.14：非 active → 404 file_not_found）。
+        ctx.failed("restore", target_provided ? target : row->original_path, "backup_not_active");
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
     const std::string target_raw = target_provided ? target : row->original_path;
     const bool sentinel_target = !target_provided && (row->original_path.starts_with("kind:") ||
                                                       row->original_path.starts_with("logs:"));
     std::vector<std::filesystem::path> lock_paths;
-    if (!sentinel_target) {
-        if (const auto lock_target =
-                pure_workspace_write_target(snapshot, target_raw, configs_dir, home_dir);
-            lock_target.has_value()) {
-            lock_paths.push_back(*lock_target);
+    if (sentinel_target) {
+        // 根外登记目标（kind:/logs:）也占应用层写目标锁，与工作区并发写互斥。
+        const auto resolved_lock = resolve_strategy_backup_target_path(snapshot, row->original_path,
+                                                                       configs_dir, home_dir);
+        if (resolved_lock.status == StrategyWorkspacePathStatus::Ok &&
+            !resolved_lock.normalized.empty()) {
+            lock_paths.push_back(resolved_lock.normalized);
         }
+    } else if (const auto lock_target =
+                   pure_workspace_write_target(snapshot, target_raw, configs_dir, home_dir);
+               lock_target.has_value()) {
+        lock_paths.push_back(*lock_target);
     }
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
@@ -3293,10 +3317,6 @@ void StrategyCtrl::restore_workspace_file(
                     return error_with_code(drogon::k409Conflict, "strategy running",
                                            "strategy_running");
                 }
-            }
-            if (row->state != "active") {
-                ctx.failed("restore", audit_path, "backup_not_active");
-                return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
             }
             const auto restored = restore_strategy_file_backup(*ctx.repo, ctx.backup_root, *row,
                                                                to_norm, strategy_now_ms());

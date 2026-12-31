@@ -945,7 +945,10 @@ async function submitRestore(): Promise<void> {
     )
     operationError.value = ''
     closeRestoreDialog()
-    if (target) closeTabsUnderPath(target)
+    const restoredPath = target || dialog.originalPath
+    if (restoredPath && !restoredPath.startsWith('kind:') && !restoredPath.startsWith('logs:')) {
+      closeTabsUnderPath(restoredPath)
+    }
     await reloadTree()
     if (activePanel.value === 'trash') await trashPanelRef.value?.refresh()
   } catch (error) {

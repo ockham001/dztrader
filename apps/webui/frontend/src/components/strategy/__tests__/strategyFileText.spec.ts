@@ -260,6 +260,9 @@ describe('strategyFileText · 操作记录 / 回收站展示与通用 500（#131
     expect(strategyFileShortSha(null)).toBe('—')
     expect(strategyFileShortSha('')).toBe('—')
     expect(strategyFileShortSha('abcdef')).toBe('abcdef')
+    // 16 字符整边界不截断；17 字符起才缩略（>16 而非 >=16）。
+    expect(strategyFileShortSha('0123456789abcdef')).toBe('0123456789abcdef')
+    expect(strategyFileShortSha('0123456789abcdefg')).toBe('0123456789ab…')
     const longSha = '0123456789abcdef'.repeat(4)
     expect(strategyFileShortSha(longSha)).toBe('0123456789ab…')
     expect(strategyFileShortSha(longSha)).toHaveLength(13)
