@@ -121,10 +121,12 @@ R11 Windows SDK header macros used as unqualified identifiers
     R11 scans tracked .h/.cpp for these macro names used as unqualified identifiers and
     names the rename fix. Comments, string/char literals and preprocessor lines are
     blanked first; word forms such as `small_resp` are different tokens, and qualified
-    names (`std::near`, `obj.small`, `ptr->far`) are skipped on purpose. `interface`,
-    `FALSE`, `NULL`, `IN` and `OUT` were also checked as candidate SDK macros but occur in
-    the current tree (or as natural-language identifiers), so only the zero-false-positive
-    trio is enforced -- expand the list only after a clean run on the whole tree.
+    names (`std::near`, `obj.small`, `ptr->far`) are skipped as a conservative
+    false-negative trade-off required by #1337 -- these are object-like macros, so
+    qualification is NOT a safe fix, only renaming is. `interface`, `FALSE`, `NULL`,
+    `IN` and `OUT` were also checked as candidate SDK macros but occur in the current tree
+    (or as natural-language identifiers), so only the zero-false-positive trio is
+    enforced -- expand the list only after a clean run on the whole tree.
 
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
    --selftest  run the in-memory R8/R9/R10/R11 fixtures (no workspace writes, no git needed)
@@ -589,6 +591,8 @@ def check_msvc_warning_switch_syntax(path, text):
 # R11: Windows SDK header macros that collide with ordinary identifiers. The current
 # tree has zero unqualified hits for this trio; candidates such as `interface`, `FALSE`,
 # `NULL`, `IN`, `OUT` do occur and stay out of scope until the tree is clean for them.
+# Qualified names are skipped per #1337's conservative scope; that is a miss, not a safe
+# form -- object-like macros expand qualified tokens too, so the fix is always renaming.
 R11_SDK_MACROS = ("far", "near", "small")
 R11_CPP_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx")
 
@@ -603,7 +607,9 @@ def check_windows_sdk_macro_identifiers(path, text):
     `Windows (webui)` 163746246438, step Build (shard C++)). Comments, string/char
     literals and preprocessor lines are blanked before tokenizing, so only real code
     identifiers are checked; `small_resp` is a different token and qualified names
-    (`std::near`, `obj.small`, `ptr->far`) are deliberately skipped.
+    (`std::near`, `obj.small`, `ptr->far`) are deliberately skipped as a conservative
+    miss per #1337 -- object-like macros expand qualified tokens too, so qualification is
+    not a safe fix and the rule's advice is always to rename.
     """
     if not path.endswith(R11_CPP_SUFFIXES):
         return []
@@ -632,7 +638,8 @@ def check_windows_sdk_macro_identifiers(path, text):
             (line_of(offset),
              "R11: Windows SDK header macro '%s' is used as an unqualified identifier -> "
              "MSVC expands it (#1313: error C3530 / C2513) while the Linux gate stays "
-             "green; rename the identifier (e.g. '%s_body' or '%s_value')"
+             "green; rename the identifier (e.g. '%s_body' or '%s_value') -- qualifying "
+             "it does not avoid the object-like macro"
              % (value, value, value)))
     return errors
 
@@ -2186,6 +2193,8 @@ int qualify(Holder& h, Holder* p) {
 }
 }  // namespace sample
 """
+    # Qualified names are skipped as a conservative false-negative trade-off (#1337):
+    # object-like macros expand qualified tokens too, so this is not a safe fix.
     run_r11_case("r11_qualified_names_negative", r11_negative_qualified, [])
 
     if failures:
