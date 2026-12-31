@@ -5052,7 +5052,7 @@ TEST_F(StrategyControllerTest, WorkspaceSaveWriteFailureReturns500WithCode) {
     expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", etag)),
                 drogon::k500InternalServerError, "file write failed", "file_write_failed");
     EXPECT_EQ(read_disk_bytes(note), original);
-    EXPECT_EQ(read_disk_bytes(work / "note.txt.tmp" / "keep.txt"), "keep");
+    EXPECT_EQ(read_disk_bytes((work / "note.txt.tmp" / "keep.txt").string()), "keep");
     EXPECT_EQ(list_dir_names(work),
               (std::vector<std::string>{"note.txt", "note.txt.tmp", "stg_demo"}));
     EXPECT_EQ(list_dir_names(work / "note.txt.tmp"), std::vector<std::string>{"keep.txt"});
@@ -5241,7 +5241,7 @@ TEST_F(StrategyControllerTest, WorkspaceSaveConfigTargetWriteFailureReturns500Wi
         call_workspace_save("stg_cfg", workspace_save_body("cfg.json", "{\"new\": 1}\n", etag)),
         drogon::k500InternalServerError, "config write failed");
     EXPECT_EQ(read_disk_bytes(cfg), original);
-    EXPECT_EQ(read_disk_bytes(work / "cfg.json.tmp" / "keep.txt"), "keep");
+    EXPECT_EQ(read_disk_bytes((work / "cfg.json.tmp" / "keep.txt").string()), "keep");
     EXPECT_EQ(list_dir_names(work),
               (std::vector<std::string>{"cfg.json", "cfg.json.tmp", "stg_demo"}));
 }
