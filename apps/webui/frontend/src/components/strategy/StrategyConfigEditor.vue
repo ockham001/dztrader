@@ -1,22 +1,27 @@
 <script setup lang="ts">
 /**
- * 策略配置 CodeMirror 6 编辑器（#1009，契约 rest §2.14「配置保存」）。
+ * 策略配置 CodeMirror 6 编辑器（#1009；#1314 起工作区可用文本标签也复用）。
  *
- * 供工作区配置编辑（#1314 起接入）以 defineAsyncComponent 懒加载：CodeMirror 各包只在本组件
- * 模块内静态 import，打开配置 tab 且配置加载完成后才拉取，不进入路由主 bundle。
+ * 供工作区配置 / 文本编辑以 defineAsyncComponent 懒加载：CodeMirror 各包只在本组件
+ * 模块内静态 import，打开可编辑文本 tab 且加载完成后才拉取，不进入路由主 bundle。
  *
  * - v-model（modelValue / update:modelValue）双向绑定文档文本；
  * - disabled 用 Compartment 重配 EditorView.editable / EditorState.readOnly（策略实时字段
  *   变为不可编辑时编辑器转只读，重新可编辑时恢复）；
- * - format（扩展名或格式名）决定 JSON / YAML 语法高亮，其它格式纯文本；
+ * - format（文件名 / 路径或格式名）经 strategyFileLanguages 的 detect + 动态 loader
+ *   按需加载语法高亮扩展（语言包不静态 import）；未知格式回落 plaintext；加载失败降级
+ *   纯文本，不崩溃；
  * - 外部 modelValue 变化（重载 / 切换策略）且不同于当前文档时替换文档内容；
  * - unmount 时销毁 EditorView。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { EditorView, basicSetup } from 'codemirror'
 import { Compartment, EditorState, type Extension } from '@codemirror/state'
-import { json } from '@codemirror/lang-json'
-import { yaml } from '@codemirror/lang-yaml'
+import {
+  detectStrategyFileLanguage,
+  loadStrategyFileLanguage,
+  type StrategyFileLanguage,
+} from '@/components/strategy/strategyFileLanguages'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -34,6 +39,7 @@ const emit = defineEmits<{
 }>()
 
 const rootEl = ref<HTMLElement | null>(null)
+const effectiveLanguage = ref<StrategyFileLanguage>('plaintext')
 
 const editableComp = new Compartment()
 const readOnlyComp = new Compartment()
@@ -43,6 +49,8 @@ const ariaComp = new Compartment()
 let view: EditorView | null = null
 // 外部同步文档时抑制 updateListener 回发（避免无意义的 v-model 往返）。
 let applyingExternal = false
+let languageSeq = 0
+let disposed = false
 
 function editableExtensions(disabled: boolean): Extension[] {
   return [
@@ -51,24 +59,55 @@ function editableExtensions(disabled: boolean): Extension[] {
   ]
 }
 
-/** 扩展名或格式名 → 语法高亮扩展；其它格式（toml / ini / txt 等）纯文本 */
-function formatOf(value: string): string {
-  const raw = value.trim().toLowerCase()
-  if (!raw) return ''
-  const name = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw
-  const dot = name.lastIndexOf('.')
-  return dot >= 0 ? name.slice(dot + 1) : name
+/** 格式名（无扩展名）→ 语言；文件名 / 路径走 detectStrategyFileLanguage。 */
+const FORMAT_NAME_LANGUAGES: Record<string, StrategyFileLanguage> = {
+  json: 'json',
+  yaml: 'yaml',
+  yml: 'yaml',
+  toml: 'toml',
+  ini: 'ini',
+  markdown: 'markdown',
+  md: 'markdown',
+  python: 'python',
+  py: 'python',
+  cpp: 'cpp',
+  'c++': 'cpp',
+  c: 'c',
+  shell: 'shell',
+  sh: 'shell',
+  bash: 'shell',
 }
 
-function languageExtension(format: string): Extension {
-  const ext = formatOf(format)
-  if (ext === 'json') return json()
-  if (ext === 'yaml' || ext === 'yml') return yaml()
-  return []
+function resolveLanguage(format: string, content: string): StrategyFileLanguage {
+  const raw = typeof format === 'string' ? format.trim() : ''
+  const firstLine = typeof content === 'string' ? (content.split('\n', 1)[0] ?? '') : ''
+  const detected = detectStrategyFileLanguage(raw, firstLine)
+  if (detected !== 'plaintext') return detected
+  const lower = raw.toLowerCase()
+  const base = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower
+  return FORMAT_NAME_LANGUAGES[base] ?? 'plaintext'
 }
 
 function ariaExtension(label: string): Extension {
   return EditorView.contentAttributes.of({ 'aria-label': label })
+}
+
+async function applyLanguage(format: string, content: string): Promise<void> {
+  const token = ++languageSeq
+  const language = resolveLanguage(format, content)
+  let extension: Extension = []
+  let effective: StrategyFileLanguage = 'plaintext'
+  try {
+    extension = await loadStrategyFileLanguage(language)
+    effective = language
+  } catch {
+    // 语言包加载失败降级纯文本，编辑器仍可用
+    extension = []
+    effective = 'plaintext'
+  }
+  if (disposed || token !== languageSeq) return
+  effectiveLanguage.value = effective
+  view?.dispatch({ effects: languageComp.reconfigure(extension) })
 }
 
 onMounted(() => {
@@ -80,7 +119,7 @@ onMounted(() => {
         basicSetup,
         EditorView.lineWrapping,
         ariaComp.of(ariaExtension(props.ariaLabel)),
-        languageComp.of(languageExtension(props.format)),
+        languageComp.of([]),
         ...editableExtensions(props.disabled),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !applyingExternal) {
@@ -91,6 +130,7 @@ onMounted(() => {
     }),
     parent: rootEl.value,
   })
+  void applyLanguage(props.format, props.modelValue ?? '')
 })
 
 watch(() => props.disabled, (disabled) => {
@@ -103,9 +143,7 @@ watch(() => props.disabled, (disabled) => {
 })
 
 watch(() => props.format, (format) => {
-  view?.dispatch({
-    effects: languageComp.reconfigure(languageExtension(format)),
-  })
+  void applyLanguage(format, view?.state.doc.toString() ?? props.modelValue ?? '')
 })
 
 watch(() => props.ariaLabel, (label) => {
@@ -129,6 +167,8 @@ watch(() => props.modelValue, (value) => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  languageSeq += 1
   view?.destroy()
   view = null
 })
@@ -139,6 +179,7 @@ onBeforeUnmount(() => {
     ref="rootEl"
     class="strategy-config-editor"
     data-test="strategy-config-editor"
+    :data-language="effectiveLanguage"
   ></div>
 </template>
 

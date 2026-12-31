@@ -56,6 +56,7 @@ describe('strategyFileLanguages · 语言识别（#1313）', () => {
 describe('strategyFileLanguages · 按需懒加载（#1313）', () => {
   const source = readFileSync(join(strategyDir, 'strategyFileLanguages.ts'), 'utf8')
   const viewerSource = readFileSync(join(strategyDir, 'StrategyCodeViewer.vue'), 'utf8')
+  const editorSource = readFileSync(join(strategyDir, 'StrategyConfigEditor.vue'), 'utf8')
 
   it('语言包不得静态 import：只允许动态 import（每个包可单独异步加载）', () => {
     const staticImportLines = (text: string): string[] => text
@@ -64,6 +65,13 @@ describe('strategyFileLanguages · 按需懒加载（#1313）', () => {
     const forbiddenPackage = /@codemirror\/(?:lang-python|lang-cpp|lang-json|lang-yaml|lang-markdown|legacy-modes|language)/
     expect(staticImportLines(source).filter(line => forbiddenPackage.test(line))).toEqual([])
     expect(staticImportLines(viewerSource).filter(line => forbiddenPackage.test(line))).toEqual([])
+    expect(staticImportLines(editorSource).filter(line => forbiddenPackage.test(line))).toEqual([])
+  })
+
+  it('ConfigEditor 经 strategyFileLanguages 动态加载语言（基础 codemirror / state 包允许静态引入）', () => {
+    expect(editorSource).toContain('loadStrategyFileLanguage')
+    expect(editorSource).toContain('detectStrategyFileLanguage')
+    expect(editorSource).toMatch(/from\s+'@codemirror\/state'/)
   })
 
   it('每个语言包都存在动态 import 路径（不一次性静态打包）', () => {

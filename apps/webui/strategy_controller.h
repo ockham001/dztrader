@@ -4,6 +4,7 @@
 #include <drogon/HttpController.h>
 #include <dztrader/platform/process.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -16,6 +17,7 @@
 #include "process_mirror.h"
 #include "repository.h"
 #include "shm_writer.h"
+#include "strategy_config.h"
 #include "strategy_domain_service.h"
 #include "strategy_io_query.h"
 
@@ -46,6 +48,15 @@ namespace dztrader::webui {
 ///   旧快捷入口 `GET .../file/stat?kind=`、`GET .../file/download?kind=` 与
 ///   `GET .../logs/download?name=` 映射到同一实现；`GET .../file?kind=` 二进制返回
 ///   400 `not_text_file`、`kind=config` >1 MiB 返回 413 `config_too_large`。
+/// - `PUT /api/strategies/{id}/files/content`（admin；issue #1314，契约 rest §2.14 /
+///   ADR 0099）：保存已有文本文件。预检顺序 admin 403 → 目标策略 404 → body 400
+///   （`invalid_json` / `invalid_body`，`confirm` 仅校验 bool 类型）→ 路径 400
+///   `invalid_path` / 403 `file_forbidden` → 目标存在 404 `file_not_found` → 目录 / 非普通
+///   文件 400 `not_text_file` → 入口 exe 403 `file_forbidden` → 配置目标复用配置保存核心
+///   （状态门禁 `restart_pending` 优先 / `strategy_running` → etag → 校验 → 原子写；写失败
+///   500 `config write failed` 无 code）→ 非配置：probe → 可写门禁 409 `strategy_read_only`
+///   → 409 `etag_mismatch` → 413 `file_too_large` → 400 `invalid_text_content` → 原子写
+///   （失败 500 `file_write_failed`）；成功 200 `{"ok":true,"etag":<新 etag>}`。
 /// - `PUT /api/strategies/{id}/config`（admin）：按进程镜像权威字段判定可编辑条件
 ///   （409 `restart_pending` / `strategy_running`）、etag 乐观并发（409 `etag_mismatch`）、
 ///   大小 / 格式 / 语法校验（413 / 400）后原子写（issue #1009）。
@@ -94,6 +105,9 @@ public:
     ADD_METHOD_TO(StrategyCtrl::read_workspace_content,
                   "/api/strategies/{1}/files/content",
                   drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::save_workspace_content,
+                  "/api/strategies/{1}/files/content",
+                  drogon::Put);
     ADD_METHOD_TO(StrategyCtrl::download_workspace_file,
                   "/api/strategies/{1}/files/download",
                   drogon::Get);
@@ -149,6 +163,9 @@ public:
     void read_workspace_content(const drogon::HttpRequestPtr& req,
                                 std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                 const std::string& id);
+    void save_workspace_content(const drogon::HttpRequestPtr& req,
+                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                const std::string& id);
     void download_workspace_file(const drogon::HttpRequestPtr& req,
                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                  const std::string& id);
@@ -180,6 +197,19 @@ private:
         const std::filesystem::path& normalized_path,
         std::uint64_t file_size,
         const std::string& filename);
+
+    /// 将共享配置保存核心 `save_registered_config_content` 的结果映射为 HTTP 响应
+    /// （`PUT .../config` 与工作区配置目标共用同一映射，issue #1314）：
+    /// 409 `restart_pending`（优先）/ `strategy_running` / `etag_mismatch`；
+    /// 413 `config_too_large`；404 `file_not_found`；400 `unsupported_config_format` /
+    /// `invalid_config_syntax`（附 1 起始 `line` / `column` 与可读 `error`）；
+    /// 500 `{"error":"config write failed"}`（无 code，含失败日志）；
+    /// 200 `{"ok":true,"etag":<新 etag>}`（含成功日志）。
+    static drogon::HttpResponsePtr make_config_save_response(
+        const StrategyConfigSaveResult& saved,
+        const std::string& strategy_id,
+        const std::filesystem::path& normalized_path,
+        std::size_t content_size);
 
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<ProcessMirror> process_mirror_;

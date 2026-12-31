@@ -357,6 +357,13 @@ protected:
         return invoke(&StrategyCtrl::console_input, admin ? admin_req(body) : user_req(body), id);
     }
 
+    drogon::HttpResponsePtr call_workspace_save(const std::string& id,
+                                                const std::string& body,
+                                                bool admin = true) {
+        return invoke(&StrategyCtrl::save_workspace_content,
+                      admin ? admin_req(body) : user_req(body), id);
+    }
+
     static nlohmann::json expect_console_io_available(const drogon::HttpResponsePtr& resp) {
         EXPECT_NE(resp.get(), nullptr);
         if (resp == nullptr) {
@@ -4634,6 +4641,592 @@ TEST_F(StrategyControllerTest, ExternalShortcutsStatDownloadAndLogDownload) {
                     drogon::k403Forbidden, "file forbidden", "file_forbidden");
     }
 #endif
+}
+
+// ============================================================================
+// 策略文件工作区保存端点（PUT .../files/content；契约 rest §2.14，issue #1314）
+// ============================================================================
+
+/// 组装工作区保存请求体：`{"path": <path>, "content": <content>, "etag": <etag>}`。
+static std::string workspace_save_body(const std::string& path,
+                                       const std::string& content,
+                                       const std::string& etag) {
+    return nlohmann::json{{"path", path}, {"content", content}, {"etag", etag}}.dump();
+}
+
+/// 经工作区读取同源 probe 派生磁盘文件当前 etag（保存请求基线）。
+static std::string workspace_file_etag(const std::filesystem::path& path) {
+    const auto probe = probe_strategy_regular_file(path, /*with_text_prefix=*/true);
+    return probe.ok ? strategy_file_etag_from_probe(probe) : std::string();
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveAsNonAdminReturns403BeforeTargetAndBody) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_md_source();
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    const std::string original = read_disk_bytes(note);
+
+    for (const char* target : {"stg_demo", "dzmd_ctp", "stg_missing"}) {
+        // 非 admin 先于目标判定与 body 解析（此处 body 为非法 JSON）。
+        expect_code(call_workspace_save(target, "{bad", false), drogon::k403Forbidden,
+                    "admin required", "admin_required");
+    }
+    EXPECT_EQ(read_disk_bytes(note), original);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveUnknownOrNonStrategyReturns404BeforeBody) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_md_source();
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    const std::string original = read_disk_bytes(note);
+
+    for (const char* target : {"stg_missing", "dzmd_ctp"}) {
+        // 非法 JSON 也先命中 404，证明目标判定先于 body 解析。
+        expect_code(call_workspace_save(target, "{bad"), drogon::k404NotFound, "strategy not found",
+                    "strategy_not_found");
+    }
+    EXPECT_EQ(read_disk_bytes(note), original);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveBodyValidationReturns400) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    const std::string original = read_disk_bytes(note);
+    const std::string etag = workspace_file_etag(note);
+    ASSERT_FALSE(etag.empty());
+
+    expect_code(call_workspace_save("stg_demo", "{bad"), drogon::k400BadRequest, "invalid json",
+                "invalid_json");
+
+    // 非对象 / 缺字段 / 类型错误 / confirm 非 bool。
+    const std::vector<std::string> bad_bodies = {
+        "[1, 2]",
+        "\"text\"",
+        "42",
+        "null",
+        nlohmann::json{{"content", "new\n"}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", "new\n"}}.dump(),
+        nlohmann::json{{"path", 1}, {"content", "new\n"}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", nullptr}, {"content", "new\n"}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", 1}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", nullptr}, {"etag", etag}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", "new\n"}, {"etag", 2}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", "new\n"}, {"etag", nullptr}}.dump(),
+        nlohmann::json{
+            {"path", "note.txt"}, {"content", "new\n"}, {"etag", etag}, {"confirm", "yes"}}
+            .dump(),
+        nlohmann::json{{"path", "note.txt"}, {"content", "new\n"}, {"etag", etag}, {"confirm", 1}}
+            .dump(),
+        nlohmann::json{
+            {"path", "note.txt"}, {"content", "new\n"}, {"etag", etag}, {"confirm", nullptr}}
+            .dump(),
+        nlohmann::json{{"path", "note.txt"},
+                       {"content", "new\n"},
+                       {"etag", etag},
+                       {"confirm", nlohmann::json::object()}}
+            .dump(),
+    };
+    for (const std::string& body : bad_bodies) {
+        SCOPED_TRACE(body);
+        expect_code(call_workspace_save("stg_demo", body), drogon::k400BadRequest, "bad request",
+                    "invalid_body");
+    }
+    EXPECT_EQ(read_disk_bytes(note), original);
+    EXPECT_EQ(list_dir_names(dir_ / "work"), (std::vector<std::string>{"note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveInvalidPathsReturn400) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    const std::string original = read_disk_bytes(note);
+    const std::string etag = workspace_file_etag(note);
+
+    const std::vector<std::string> bad_paths = {
+        "/abs/path", "../escape.txt",        "a/..", "a/./b", "a\\b", "a//b", ".",
+        "C:/x",      std::string("a\0b", 3),
+    };
+    for (const std::string& path : bad_paths) {
+        SCOPED_TRACE(path);
+        expect_code(call_workspace_save("stg_demo", workspace_save_body(path, "new\n", etag)),
+                    drogon::k400BadRequest, "invalid path", "invalid_path");
+    }
+    EXPECT_EQ(read_disk_bytes(note), original);
+    EXPECT_EQ(list_dir_names(dir_ / "work"), (std::vector<std::string>{"note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveForbiddenTargetsReturn403) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\necho strategy\n");
+    const std::string py =
+        make_file_with_content("work/entry.py", "#!/usr/bin/env python3\nprint(1)\n");
+    const std::string bin_exe = make_file_with_content("work/bin_exe", std::string("a\0b", 3));
+    make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    prime_strategy_with("stg_py", py, {{"work_dir", work.string()}});
+    prime_strategy_with("stg_bin", bin_exe, {{"work_dir", work.string()}});
+    const std::string exe_original = read_disk_bytes(exe);
+    const std::string py_original = read_disk_bytes(py);
+    const std::string bin_original = read_disk_bytes(bin_exe);
+
+    // 入口 exe：文本入口（.py）与二进制入口均在文本 / 二进制判定之前 403。
+    expect_code(call_workspace_save(
+                    "stg_py", workspace_save_body("entry.py", "new\n", workspace_file_etag(py))),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(call_workspace_save(
+                    "stg_demo", workspace_save_body("stg_demo", "new\n", workspace_file_etag(exe))),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(
+        call_workspace_save("stg_bin", workspace_save_body("bin_exe", "new\n", "stale-etag")),
+        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    EXPECT_EQ(read_disk_bytes(py), py_original);
+    EXPECT_EQ(read_disk_bytes(exe), exe_original);
+    EXPECT_EQ(read_disk_bytes(bin_exe), bin_original);
+
+#if !defined(_WIN32)
+    // 最终项为符号链接（含指向根内普通文件）→ resolve 403 file_forbidden，目标不变。
+    const std::string link_target = make_file_with_content("work/link_target.txt", "target\n");
+    const auto link = work / "link.txt";
+    std::error_code link_ec;
+    std::filesystem::create_symlink(link_target, link, link_ec);
+    ASSERT_FALSE(link_ec);
+    const std::string target_original = read_disk_bytes(link_target);
+    expect_code(
+        call_workspace_save(
+            "stg_demo", workspace_save_body("link.txt", "new\n", workspace_file_etag(link_target))),
+        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    EXPECT_EQ(read_disk_bytes(link_target), target_original);
+#endif
+    for (const auto& name : list_dir_names(work)) {
+        EXPECT_FALSE(name.ends_with(".tmp")) << name;
+    }
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveMissingTargetReturns404) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+
+    for (const char* path : {"missing.txt", "sub/missing.txt"}) {
+        SCOPED_TRACE(path);
+        expect_code(call_workspace_save("stg_demo", workspace_save_body(path, "new\n", "etag")),
+                    drogon::k404NotFound, "file not found", "file_not_found");
+    }
+    EXPECT_EQ(list_dir_names(dir_ / "work"), (std::vector<std::string>{"note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveDirectoryAndBinaryReturn400NotTextFile) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/subdir/child.txt", "child\n");
+    const std::string binary = make_file_with_content("work/data.bin", std::string("a\0b", 3));
+    make_file_with_content("work/nul.txt", std::string("a\0b", 3));
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    const std::string binary_original = read_disk_bytes(binary);
+
+    for (const char* path : {"subdir", "", "data.bin", "nul.txt"}) {
+        SCOPED_TRACE(path);
+        expect_code(call_workspace_save("stg_demo", workspace_save_body(path, "new\n", "etag")),
+                    drogon::k400BadRequest, "not text file", "not_text_file");
+    }
+    EXPECT_EQ(read_disk_bytes(binary), binary_original);
+    EXPECT_EQ(list_dir_names(dir_ / "work"),
+              (std::vector<std::string>{"data.bin", "nul.txt", "stg_demo", "subdir"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveStateMatrix) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string state_file = make_file_with_content("work/state.txt", "old\n");
+    const std::string writable_file = make_file_with_content("work/writable.txt", "old\n");
+    const std::string crashed_file = make_file_with_content("work/crashed.txt", "old\n");
+    const std::string default_file = make_file_with_content("work/default.txt", "old\n");
+    prime_strategy_with("stg_state", exe, {{"work_dir", work.string()}});
+    prime_strategy_with("stg_writable", exe, {{"work_dir", work.string()}});
+    prime_strategy_with("stg_crashed_enabled", exe,
+                        {{"work_dir", work.string()}, {"enabled", true}});
+    prime_strategy_with("stg_default", exe, {{"work_dir", work.string()}});
+    const std::string state_original = read_disk_bytes(state_file);
+    const std::string state_etag = workspace_file_etag(state_file);
+    ASSERT_FALSE(state_etag.empty());
+
+    // Starting / Running / Stopping → 409 strategy_read_only，内容不变。
+    for (const char* state : {"Starting", "Running", "Stopping"}) {
+        SCOPED_TRACE(state);
+        set_status_json("stg_state", nlohmann::json{{"state", state}, {"restart_pending", false}});
+        expect_code(
+            call_workspace_save("stg_state", workspace_save_body("state.txt", "new\n", state_etag)),
+            drogon::k409Conflict, "strategy read only", "strategy_read_only");
+        EXPECT_EQ(read_disk_bytes(state_file), state_original);
+    }
+
+    // Crashed + restart_pending=true → 409 strategy_read_only。
+    set_status_json("stg_state", nlohmann::json{{"state", "Crashed"}, {"restart_pending", true}});
+    expect_code(
+        call_workspace_save("stg_state", workspace_save_body("state.txt", "new\n", state_etag)),
+        drogon::k409Conflict, "strategy read only", "strategy_read_only");
+    EXPECT_EQ(read_disk_bytes(state_file), state_original);
+
+    // Stopped + enabled=true → 409 strategy_read_only。
+    prime_strategy_with("stg_enabled_stopped", exe,
+                        {{"work_dir", work.string()}, {"enabled", true}});
+    set_status_json("stg_enabled_stopped",
+                    nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    expect_code(call_workspace_save("stg_enabled_stopped",
+                                    workspace_save_body("state.txt", "new\n", state_etag)),
+                drogon::k409Conflict, "strategy read only", "strategy_read_only");
+    EXPECT_EQ(read_disk_bytes(state_file), state_original);
+
+    // Stopped + enabled=false → 200 且内容更新。
+    set_status_json("stg_writable",
+                    nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    auto resp = call_workspace_save(
+        "stg_writable",
+        workspace_save_body("writable.txt", "new-writable\n", workspace_file_etag(writable_file)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(writable_file), "new-writable\n");
+
+    // Crashed + restart_pending=false 且 enabled=true 也 writable（按契约）→ 200。
+    set_status_json("stg_crashed_enabled",
+                    nlohmann::json{{"state", "Crashed"}, {"restart_pending", false}});
+    resp = call_workspace_save(
+        "stg_crashed_enabled",
+        workspace_save_body("crashed.txt", "new-crashed\n", workspace_file_etag(crashed_file)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(crashed_file), "new-crashed\n");
+
+    // 缺状态条目默认 Stopped / restart_pending=false → 200。
+    resp = call_workspace_save(
+        "stg_default",
+        workspace_save_body("default.txt", "new-default\n", workspace_file_etag(default_file)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(default_file), "new-default\n");
+
+    // 状态字段类型错 → 按默认 Stopped / restart_pending=false 可写。
+    set_status_json("stg_default", nlohmann::json{{"state", 123}, {"restart_pending", "yes"}});
+    resp = call_workspace_save(
+        "stg_default",
+        workspace_save_body("default.txt", "new-default-2\n", workspace_file_etag(default_file)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(default_file), "new-default-2\n");
+
+    EXPECT_EQ(read_disk_bytes(state_file), state_original);
+    for (const auto& name : list_dir_names(work)) {
+        EXPECT_FALSE(name.ends_with(".tmp")) << name;
+    }
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveEtagConflictSuccessAndGetConsistency) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string old_etag = workspace_file_etag(note);
+    ASSERT_FALSE(old_etag.empty());
+    const std::string original = read_disk_bytes(note);
+
+    // 错 etag → 409 etag_mismatch，内容与目录不变。
+    expect_code(
+        call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", "stale-etag")),
+        drogon::k409Conflict, "etag mismatch", "etag_mismatch");
+    EXPECT_EQ(read_disk_bytes(note), original);
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"note.txt", "stg_demo"}));
+
+    // 成功：新 etag ≠ 旧 etag，磁盘更新，无 .tmp 残留。
+    const std::string next = "new line\n";
+    auto resp = call_workspace_save("stg_demo", workspace_save_body("note.txt", next, old_etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    EXPECT_TRUE(body.at("ok").get<bool>());
+    ASSERT_TRUE(body.contains("etag"));
+    ASSERT_TRUE(body.at("etag").is_string());
+    const std::string new_etag = body.at("etag").get<std::string>();
+    ASSERT_FALSE(new_etag.empty());
+    EXPECT_NE(new_etag, old_etag);
+    EXPECT_EQ(read_disk_bytes(note), next);
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"note.txt", "stg_demo"}));
+
+    // GET stat / content 返回同一新 etag。
+    auto stat_resp = invoke(&StrategyCtrl::stat_workspace_file,
+                            with_param(admin_req(), "path", "note.txt"), std::string("stg_demo"));
+    ASSERT_EQ(stat_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(stat_resp).at("etag").get<std::string>(), new_etag);
+    auto content_resp =
+        invoke(&StrategyCtrl::read_workspace_content, with_param(admin_req(), "path", "note.txt"),
+               std::string("stg_demo"));
+    ASSERT_EQ(content_resp->getStatusCode(), drogon::k200OK);
+    const auto content_body = parse_body(content_resp);
+    EXPECT_EQ(content_body.at("etag").get<std::string>(), new_etag);
+    EXPECT_EQ(content_body.at("content").get<std::string>(), next);
+
+    // 新 etag 可继续保存。
+    const std::string next2 = "third line\n";
+    resp = call_workspace_save("stg_demo", workspace_save_body("note.txt", next2, new_etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const std::string new_etag2 = parse_body(resp).at("etag").get<std::string>();
+    EXPECT_NE(new_etag2, new_etag);
+    EXPECT_EQ(read_disk_bytes(note), next2);
+    EXPECT_EQ(workspace_file_etag(note), new_etag2);
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveContentValidationAndLimits) {
+    constexpr std::size_t kLimit = kStrategyFileReadLimit;
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    const std::string exact = make_file_with_content("work/exact.txt", "old\n");
+    const std::string crlf = make_file_with_content("work/crlf.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string original = read_disk_bytes(note);
+    const std::string etag = workspace_file_etag(note);
+
+    // 含 NUL → 400 invalid_text_content，内容不变。
+    expect_code(call_workspace_save("stg_demo",
+                                    workspace_save_body("note.txt", std::string("a\0b", 3), etag)),
+                drogon::k400BadRequest, "invalid text content", "invalid_text_content");
+    EXPECT_EQ(read_disk_bytes(note), original);
+
+    // >1 MiB → 413 file_too_large，内容不变。
+    const std::string over(kLimit + 1, 'a');
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", over, etag)),
+                drogon::k413RequestEntityTooLarge, "file too large", "file_too_large");
+    EXPECT_EQ(read_disk_bytes(note), original);
+
+    // 正好 1 MiB 可保存。
+    const std::string exact_content(kLimit, 'Z');
+    ASSERT_EQ(exact_content.size(), kLimit);
+    auto resp = call_workspace_save(
+        "stg_demo", workspace_save_body("exact.txt", exact_content, workspace_file_etag(exact)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const std::string exact_etag = parse_body(resp).at("etag").get<std::string>();
+    EXPECT_EQ(read_disk_bytes(exact), exact_content);
+    EXPECT_EQ(workspace_file_etag(exact), exact_etag);
+
+    // CRLF 字节原样保存。
+    const std::string crlf_content = "a\r\nb\r\n";
+    resp = call_workspace_save(
+        "stg_demo", workspace_save_body("crlf.txt", crlf_content, workspace_file_etag(crlf)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(crlf), crlf_content);
+    EXPECT_EQ(parse_body(resp).at("etag").get<std::string>(), workspace_file_etag(crlf));
+
+    EXPECT_EQ(list_dir_names(work),
+              (std::vector<std::string>{"crlf.txt", "exact.txt", "note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveWriteFailureReturns500WithCode) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string etag = workspace_file_etag(note);
+    ASSERT_FALSE(etag.empty());
+    // 非空目录占住 `<target>.tmp`：原子写打开临时文件失败，旧文件保持原样。
+    make_file_with_content("work/note.txt.tmp/keep.txt", "keep");
+    const std::string original = read_disk_bytes(note);
+
+    expect_code(call_workspace_save("stg_demo", workspace_save_body("note.txt", "new\n", etag)),
+                drogon::k500InternalServerError, "file write failed", "file_write_failed");
+    EXPECT_EQ(read_disk_bytes(note), original);
+    EXPECT_EQ(read_disk_bytes(work / "note.txt.tmp" / "keep.txt"), "keep");
+    EXPECT_EQ(list_dir_names(work),
+              (std::vector<std::string>{"note.txt", "note.txt.tmp", "stg_demo"}));
+    EXPECT_EQ(list_dir_names(work / "note.txt.tmp"), std::vector<std::string>{"keep.txt"});
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveConfirmIsTypeCheckedButNotEnforced) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string note = make_file_with_content("work/note.txt", "old\n");
+    const std::string log = make_file_with_content("work/app.log", "line\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    // confirm 为 bool 时只通过形状校验，本票不构成门禁。
+    nlohmann::json body = {{"path", "note.txt"},
+                           {"content", "new\n"},
+                           {"etag", workspace_file_etag(note)},
+                           {"confirm", true}};
+    auto resp = call_workspace_save("stg_demo", body.dump());
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(note), "new\n");
+
+    body["etag"] = workspace_file_etag(note);
+    body["content"] = "new2\n";
+    body["confirm"] = false;
+    resp = call_workspace_save("stg_demo", body.dump());
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(note), "new2\n");
+
+    // 日志保存在本票不要求 confirm：缺省 confirm 仍 200。
+    resp = call_workspace_save("stg_demo",
+                               workspace_save_body("app.log", "line2\n", workspace_file_etag(log)));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(read_disk_bytes(log), "line2\n");
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"app.log", "note.txt", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveConfigTargetStateEtagAndSuccess) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string cfg = make_file_with_content("work/cfg.json", "{\"old\": true}\n");
+    prime_strategy_with("stg_cfg", exe, {{"work_dir", work.string()}, {"config_path", cfg}});
+    const std::string original = read_disk_bytes(cfg);
+    const std::string old_etag = disk_config_etag(cfg);
+    ASSERT_FALSE(old_etag.empty());
+    EXPECT_EQ(workspace_file_etag(cfg), old_etag);
+    const std::string next = "{\"new\": 1}\n";
+
+    // Starting / Running / Stopping → 409 strategy_running（配置目标走配置可编辑门禁）。
+    for (const char* state : {"Starting", "Running", "Stopping"}) {
+        SCOPED_TRACE(state);
+        set_status_json("stg_cfg", nlohmann::json{{"state", state}, {"restart_pending", false}});
+        expect_code(call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next, old_etag)),
+                    drogon::k409Conflict, "strategy running", "strategy_running");
+        EXPECT_EQ(read_disk_bytes(cfg), original);
+    }
+
+    // Crashed + restart_pending=true → 409 restart_pending。
+    set_status_json("stg_cfg", nlohmann::json{{"state", "Crashed"}, {"restart_pending", true}});
+    expect_code(call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next, old_etag)),
+                drogon::k409Conflict, "restart pending", "restart_pending");
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+
+    // enabled=true && Stopped → 409 strategy_running。
+    prime_strategy_with("stg_cfg", exe,
+                        {{"work_dir", work.string()}, {"config_path", cfg}, {"enabled", true}});
+    set_status_json("stg_cfg", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    expect_code(call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next, old_etag)),
+                drogon::k409Conflict, "strategy running", "strategy_running");
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+
+    // 关键：enabled=false && Stopped && restart_pending=true → 409 restart_pending
+    // （配置门禁优先于非配置的 strategy_read_only 门禁）。
+    prime_strategy_with("stg_cfg", exe, {{"work_dir", work.string()}, {"config_path", cfg}});
+    set_status_json("stg_cfg", nlohmann::json{{"state", "Stopped"}, {"restart_pending", true}});
+    expect_code(call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next, old_etag)),
+                drogon::k409Conflict, "restart pending", "restart_pending");
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+
+    // 可编辑态 + 错 etag → 409 etag_mismatch（先于语法 / 内容校验）。
+    set_status_json("stg_cfg", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    expect_code(
+        call_workspace_save("stg_cfg", workspace_save_body("cfg.json", "{bad", "stale-etag")),
+        drogon::k409Conflict, "etag mismatch", "etag_mismatch");
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+
+    // 非法 JSON 语法 → 400 invalid_config_syntax（line 3, column 1）。
+    expect_invalid_config_syntax(
+        call_workspace_save("stg_cfg",
+                            workspace_save_body("cfg.json", "{\n  \"a\": \n}", old_etag)),
+        3, 1);
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+
+    // 成功 → 200 {ok:true, etag}、落盘、与 GET 同 etag。
+    auto resp = call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next, old_etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    EXPECT_TRUE(body.at("ok").get<bool>());
+    const std::string new_etag = body.at("etag").get<std::string>();
+    ASSERT_FALSE(new_etag.empty());
+    EXPECT_NE(new_etag, old_etag);
+    EXPECT_EQ(read_disk_bytes(cfg), next);
+    EXPECT_EQ(disk_config_etag(cfg), new_etag);
+    EXPECT_EQ(workspace_file_etag(cfg), new_etag);
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"cfg.json", "stg_demo"}));
+
+    auto stat_resp = invoke(&StrategyCtrl::stat_workspace_file,
+                            with_param(admin_req(), "path", "cfg.json"), std::string("stg_cfg"));
+    ASSERT_EQ(stat_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(stat_resp).at("etag").get<std::string>(), new_etag);
+    auto content_resp = invoke(&StrategyCtrl::read_workspace_content,
+                               with_param(admin_req(), "path", "cfg.json"), std::string("stg_cfg"));
+    ASSERT_EQ(content_resp->getStatusCode(), drogon::k200OK);
+    const auto content_body = parse_body(content_resp);
+    EXPECT_EQ(content_body.at("etag").get<std::string>(), new_etag);
+    EXPECT_EQ(content_body.at("content").get<std::string>(), next);
+    auto file_req = with_param(admin_req(), "kind", "config");
+    const auto file_resp = invoke(&StrategyCtrl::read_file, file_req, std::string("stg_cfg"));
+    ASSERT_EQ(file_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(file_resp).at("etag").get<std::string>(), new_etag);
+
+    // 新 etag 可继续保存。
+    const std::string next2 = "{\"new\": 2}\n";
+    resp = call_workspace_save("stg_cfg", workspace_save_body("cfg.json", next2, new_etag));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const std::string new_etag2 = parse_body(resp).at("etag").get<std::string>();
+    EXPECT_NE(new_etag2, new_etag);
+    EXPECT_EQ(read_disk_bytes(cfg), next2);
+    EXPECT_EQ(disk_config_etag(cfg), new_etag2);
+    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"cfg.json", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveConfigTargetFormatAndSizeLimits) {
+    constexpr std::size_t kLimit = kStrategyFileReadLimit;
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+
+    // .xml → 400 unsupported_config_format。
+    const std::string xml = make_file_with_content("work/bad.xml", "<a/>\n");
+    prime_strategy_with("stg_xml", exe, {{"work_dir", work.string()}, {"config_path", xml}});
+    set_status_json("stg_xml", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string xml_original = read_disk_bytes(xml);
+    const std::string xml_etag = disk_config_etag(xml);
+    ASSERT_FALSE(xml_etag.empty());
+    expect_code(
+        call_workspace_save("stg_xml", workspace_save_body("bad.xml", "{\"a\": 1}\n", xml_etag)),
+        drogon::k400BadRequest, "unsupported config format", "unsupported_config_format");
+    EXPECT_EQ(read_disk_bytes(xml), xml_original);
+
+    // 新内容 > 1 MiB → 413 config_too_large。
+    const std::string cfg_new = make_file_with_content("work/cfg_new.json", "{\"old\": true}\n");
+    prime_strategy_with("stg_new", exe, {{"work_dir", work.string()}, {"config_path", cfg_new}});
+    set_status_json("stg_new", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string new_original = read_disk_bytes(cfg_new);
+    const std::string over(kLimit + 1, ' ');
+    expect_code(call_workspace_save("stg_new", workspace_save_body("cfg_new.json", over,
+                                                                   disk_config_etag(cfg_new))),
+                drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+    EXPECT_EQ(read_disk_bytes(cfg_new), new_original);
+
+    // 既有配置 > 1 MiB → 413 config_too_large（读取先于可编辑 / etag / 内容校验）。
+    const std::string cfg_big =
+        make_file_with_content("work/big.json", std::string(kLimit + 1, 'a'));
+    prime_strategy_with("stg_big", exe, {{"work_dir", work.string()}, {"config_path", cfg_big}});
+    set_status_json("stg_big", nlohmann::json{{"state", "Running"}, {"restart_pending", true}});
+    expect_code(call_workspace_save("stg_big",
+                                    workspace_save_body("big.json", "{\"a\": 1}\n", "stale-etag")),
+                drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+    EXPECT_EQ(read_disk_bytes(cfg_big).size(), kLimit + 1);
+    EXPECT_EQ(list_dir_names(work),
+              (std::vector<std::string>{"bad.xml", "big.json", "cfg_new.json", "stg_demo"}));
+}
+
+TEST_F(StrategyControllerTest, WorkspaceSaveConfigTargetWriteFailureReturns500WithoutCode) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    const std::string cfg = make_file_with_content("work/cfg.json", "{\"old\": true}\n");
+    prime_strategy_with("stg_cfg", exe, {{"work_dir", work.string()}, {"config_path", cfg}});
+    set_status_json("stg_cfg", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    const std::string etag = disk_config_etag(cfg);
+    ASSERT_FALSE(etag.empty());
+    make_file_with_content("work/cfg.json.tmp/keep.txt", "keep");
+    const std::string original = read_disk_bytes(cfg);
+
+    expect_no_code(
+        call_workspace_save("stg_cfg", workspace_save_body("cfg.json", "{\"new\": 1}\n", etag)),
+        drogon::k500InternalServerError, "config write failed");
+    EXPECT_EQ(read_disk_bytes(cfg), original);
+    EXPECT_EQ(read_disk_bytes(work / "cfg.json.tmp" / "keep.txt"), "keep");
+    EXPECT_EQ(list_dir_names(work),
+              (std::vector<std::string>{"cfg.json", "cfg.json.tmp", "stg_demo"}));
 }
 
 }  // namespace

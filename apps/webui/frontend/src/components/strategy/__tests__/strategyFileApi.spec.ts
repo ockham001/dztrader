@@ -169,3 +169,72 @@ describe('strategiesApi · 工作区只读端点（#1313）', () => {
     expect(localStorage.getItem('jwt_token')).toBe('token-new')
   })
 })
+
+describe('strategiesApi · 工作区保存端点（#1314，契约 rest §2.14「策略文件工作区」）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('filesSaveContent：PUT /api/strategies/{id}/files/content，body {path, content, etag}（含 confirm），返回 {ok, etag}', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, {
+      ok: true, etag: 'etag-2',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await strategiesApi.filesSaveContent('stg/a b', {
+      path: 'dir/子 文件.py',
+      content: 'print(2)\n',
+      etag: 'etag-1',
+    })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/content')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(String(init.body))).toEqual({
+      path: 'dir/子 文件.py',
+      content: 'print(2)\n',
+      etag: 'etag-1',
+    })
+    expect(resp).toEqual({ ok: true, etag: 'etag-2' })
+
+    await strategiesApi.filesSaveContent('stg_demo', {
+      path: 'app.log',
+      content: 'next\n',
+      etag: 'etag-9',
+      confirm: true,
+    })
+    const confirmInit = fetchMock.mock.calls[1][1] as RequestInit
+    expect(JSON.parse(String(confirmInit.body))).toEqual({
+      path: 'app.log',
+      content: 'next\n',
+      etag: 'etag-9',
+      confirm: true,
+    })
+  })
+
+  it('filesSaveContent：409 etag_mismatch / 500 file_write_failed 抛 ApiError 并保留 code 与 body', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(409, {
+      error: 'etag mismatch',
+      code: 'etag_mismatch',
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const mismatch = await strategiesApi.filesSaveContent('stg_demo', {
+      path: 'a.py', content: 'x', etag: 'old',
+    }).catch((e: unknown) => e)
+    expect(mismatch).toBeInstanceOf(ApiError)
+    expect((mismatch as ApiError).status).toBe(409)
+    expect((mismatch as ApiError).body?.code).toBe('etag_mismatch')
+
+    vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(500, {
+      error: 'file write failed',
+      code: 'file_write_failed',
+    }))
+    const failed = await strategiesApi.filesSaveContent('stg_demo', {
+      path: 'a.py', content: 'x', etag: 'old',
+    }).catch((e: unknown) => e)
+    expect(failed).toBeInstanceOf(ApiError)
+    expect((failed as ApiError).status).toBe(500)
+    expect((failed as ApiError).body?.code).toBe('file_write_failed')
+  })
+})

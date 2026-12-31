@@ -1,17 +1,32 @@
-// 策略配置 CodeMirror 6 编辑器（#1009，契约 rest §2.14「配置保存」）：
+// 策略配置 CodeMirror 6 编辑器（#1009 / #1314，契约 rest §2.14「配置保存」/ §4）：
 // 真实挂载 EditorView：初始内容、v-model 编辑回发、外部 modelValue 替换、
-// disabled 只读（Compartment 可重配）、format 语法扩展、unmount 销毁。
-import { describe, it, expect, afterEach } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+// disabled 只读（Compartment 可重配）、format 语法扩展、unmount 销毁；
+// #1314：语言高亮经 strategyFileLanguages 动态懒加载（不静态 import 语言包），
+// 未知格式 plaintext，语言包加载失败降级纯文本不崩。
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { EditorView } from '@codemirror/view'
 import StrategyConfigEditor from '../StrategyConfigEditor.vue'
+import { loadStrategyFileLanguage } from '@/components/strategy/strategyFileLanguages'
+
+vi.mock('@/components/strategy/strategyFileLanguages', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../strategyFileLanguages')>()
+  return {
+    ...actual,
+    loadStrategyFileLanguage: vi.fn(actual.loadStrategyFileLanguage),
+  }
+})
 
 function editorView(w: VueWrapper): EditorView {
   const dom = w.find('.cm-editor').element as HTMLElement
   const view = EditorView.findFromDOM(dom)
   expect(view, '未找到 EditorView').toBeTruthy()
   return view!
+}
+
+function dataLanguage(w: VueWrapper): string | undefined {
+  return w.find('[data-test="strategy-config-editor"]').attributes('data-language')
 }
 
 describe('StrategyConfigEditor（#1009，真实 CodeMirror 6 挂载）', () => {
@@ -25,6 +40,10 @@ describe('StrategyConfigEditor（#1009，真实 CodeMirror 6 挂载）', () => {
     wrappers.push(w)
     return w
   }
+
+  beforeEach(() => {
+    vi.mocked(loadStrategyFileLanguage).mockClear()
+  })
 
   afterEach(() => {
     while (wrappers.length) wrappers.pop()!.unmount()
@@ -121,5 +140,72 @@ describe('StrategyConfigEditor（#1009，真实 CodeMirror 6 挂载）', () => {
     expect(() => w.unmount()).not.toThrow()
     wrappers.pop()
     expect(document.querySelector('.cm-content')).toBeNull()
+  })
+})
+
+describe('StrategyConfigEditor · 语言按需懒加载（#1314）', () => {
+  const wrappers: VueWrapper[] = []
+
+  function mountEditor(props: Record<string, unknown> = {}): VueWrapper {
+    const w = mount(StrategyConfigEditor, {
+      props: { modelValue: '{"x":1}\n', ariaLabel: '策略配置编辑器', ...props },
+      attachTo: document.body,
+    })
+    wrappers.push(w)
+    return w
+  }
+
+  beforeEach(() => {
+    vi.mocked(loadStrategyFileLanguage).mockClear()
+  })
+
+  afterEach(() => {
+    while (wrappers.length) wrappers.pop()!.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('format 为文件名 / 路径 / 格式名时经动态 loader 按需加载语言；未知类型回落 plaintext', async () => {
+    const w = mountEditor({ modelValue: 'print(1)\n', format: 'notes.xyz' })
+    await flushPromises()
+    await nextTick()
+    expect(loadStrategyFileLanguage).toHaveBeenCalledWith('plaintext')
+    expect(dataLanguage(w)).toBe('plaintext')
+    expect(w.find('.cm-content').text()).toContain('print(1)')
+
+    vi.mocked(loadStrategyFileLanguage).mockClear()
+    await w.setProps({ format: '/stg/config.json', modelValue: '{"a":1}\n' })
+    await flushPromises()
+    await nextTick()
+    expect(loadStrategyFileLanguage).toHaveBeenCalledWith('json')
+    expect(dataLanguage(w)).toBe('json')
+
+    vi.mocked(loadStrategyFileLanguage).mockClear()
+    await w.setProps({ format: 'toml' })
+    await flushPromises()
+    await nextTick()
+    expect(loadStrategyFileLanguage).toHaveBeenCalledWith('toml')
+    expect(dataLanguage(w)).toBe('toml')
+
+    vi.mocked(loadStrategyFileLanguage).mockClear()
+    await w.setProps({ format: 'yaml' })
+    await flushPromises()
+    await nextTick()
+    expect(loadStrategyFileLanguage).toHaveBeenCalledWith('yaml')
+    expect(dataLanguage(w)).toBe('yaml')
+  })
+
+  it('语言包加载失败降级 plaintext 不崩，编辑器仍可编辑并回发', async () => {
+    vi.mocked(loadStrategyFileLanguage).mockRejectedValueOnce(new Error('chunk load failed'))
+    const w = mountEditor({ modelValue: '{"x":1}\n', format: 'config.json' })
+    await flushPromises()
+    await nextTick()
+    expect(dataLanguage(w)).toBe('plaintext')
+    expect(w.find('.cm-content').text()).toContain('{"x":1}')
+    const view = editorView(w)
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '{"x":2}\n' } })
+    await nextTick()
+    expect(w.find('.cm-content').text()).toContain('{"x":2}')
+    const emitted = w.emitted('update:modelValue')!
+    expect(emitted[emitted.length - 1]).toEqual(['{"x":2}\n'])
   })
 })

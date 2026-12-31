@@ -691,5 +691,36 @@ TEST_F(StrategyFilesTest, ConfigReadEtagMatchesDerivedPrefixEtag) {
               StrategyFileReadStatus::NotFound);
 }
 
+TEST_F(StrategyFilesTest, EtagFromProbeMatchesDeriveAndConfigRead) {
+    const auto cfg = write_file("cfg/app.json", "{\"a\": 1}\n");
+    const auto probe = probe_strategy_regular_file(cfg, /*with_text_prefix=*/true);
+    ASSERT_TRUE(probe.ok);
+    ASSERT_TRUE(probe.is_text);
+    const std::string expected =
+        derive_strategy_file_etag(probe.size, probe.mtime_sec, probe.mtime_nsec, probe.text_prefix);
+    EXPECT_FALSE(expected.empty());
+    EXPECT_EQ(strategy_file_etag_from_probe(probe), expected);
+    const auto read = read_strategy_file(cfg, StrategyFileKind::Config);
+    ASSERT_EQ(read.status, StrategyFileReadStatus::Ok);
+    EXPECT_EQ(read.etag, strategy_file_etag_from_probe(probe));
+
+    // 内容变化 → probe 派生 etag 变化。
+    write_file("cfg/app.json", "{\"a\": 2}\n");
+    const auto changed_probe = probe_strategy_regular_file(cfg, /*with_text_prefix=*/true);
+    ASSERT_TRUE(changed_probe.ok);
+    EXPECT_NE(strategy_file_etag_from_probe(changed_probe), expected);
+
+    // 二进制文件（前缀为空）与失败探测：仍按 probe 字段确定性派生。
+    const auto binary = write_file("data.bin", std::string("a\0b", 3));
+    const auto binary_probe = probe_strategy_regular_file(binary, /*with_text_prefix=*/true);
+    ASSERT_TRUE(binary_probe.ok);
+    EXPECT_FALSE(binary_probe.is_text);
+    EXPECT_EQ(strategy_file_etag_from_probe(binary_probe),
+              derive_strategy_file_etag(binary_probe.size, binary_probe.mtime_sec,
+                                        binary_probe.mtime_nsec, binary_probe.text_prefix));
+    StrategyFileProbe failed_probe;
+    EXPECT_EQ(strategy_file_etag_from_probe(failed_probe), derive_strategy_file_etag(0, 0, 0, ""));
+}
+
 }  // namespace
 }  // namespace dztrader::webui

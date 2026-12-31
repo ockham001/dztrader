@@ -31,6 +31,8 @@ vi.mock('@/api/strategies', () => ({
     filesStat: vi.fn(),
     filesContent: vi.fn(),
     filesDownload: vi.fn(),
+    filesSaveContent: vi.fn(),
+    saveConfig: vi.fn(),
   },
 }))
 
@@ -41,6 +43,18 @@ vi.mock('@/components/strategy/StrategyCodeViewer.vue', () => ({
     props: ['content', 'language', 'ariaLabel'],
     template: '<pre data-test="strategy-code-viewer" '
       + ':data-language="language" :aria-label="ariaLabel">{{ content }}</pre>',
+  },
+}))
+
+vi.mock('@/components/strategy/StrategyConfigEditor.vue', () => ({
+  __esModule: true,
+  default: {
+    name: 'StrategyConfigEditor',
+    props: ['modelValue', 'disabled', 'format', 'ariaLabel'],
+    emits: ['update:modelValue'],
+    template: '<div data-test="strategy-config-editor" '
+      + ':data-disabled="String(disabled)" :data-format="format" :aria-label="ariaLabel">'
+      + '<pre class="strategy-config-editor-stub__content">{{ modelValue }}</pre></div>',
   },
 }))
 
@@ -242,6 +256,8 @@ beforeEach(() => {
   vi.mocked(strategiesApi.filesDownload).mockResolvedValue(new Blob(['bytes']))
   vi.mocked(strategiesApi.fileDownload).mockResolvedValue(new Blob(['bytes']))
   vi.mocked(strategiesApi.logsDownload).mockResolvedValue(new Blob(['bytes']))
+  vi.mocked(strategiesApi.filesSaveContent).mockResolvedValue({ ok: true, etag: 'etag-saved' })
+  vi.mocked(strategiesApi.saveConfig).mockResolvedValue({ ok: true, etag: 'etag-saved' })
 })
 
 afterEach(() => {
@@ -709,7 +725,7 @@ describe('StrategyFileWorkspace · 只读边界与静态约束（#1313）', () =
   const viewPath = resolve(strategyDir, '..', '..', 'views', 'StrategyView.vue')
   const appPath = resolve(strategyDir, '..', '..', 'App.vue')
 
-  it('只读 UI：打开文本/二进制后无编辑控件、无保存/上传/删除/移动/新建/恢复入口', async () => {
+  it('只读 UI：打开文本/二进制后无编辑控件；保存按钮禁用，无上传/删除/移动/新建/恢复入口（#1314）', async () => {
     const w = mountWorkspace()
     await settle()
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')
@@ -719,15 +735,23 @@ describe('StrategyFileWorkspace · 只读边界与静态约束（#1313）', () =
 
     expect(w.findAll('textarea')).toHaveLength(0)
     expect(w.find('[contenteditable="true"]').exists()).toBe(false)
+    const saveBtn = w.find(
+      '[data-test="strategy-file-tab-panel"][data-tab-key="path:strategy.py"] [data-test="strategy-file-save"]',
+    )
+    expect(saveBtn.exists()).toBe(true)
+    expect(saveBtn.attributes('disabled')).toBeDefined()
+    expect(saveBtn.attributes('aria-disabled')).toBe('true')
     const buttonTexts = w.findAll('button').map(b => b.text().trim())
-    for (const forbidden of ['保存', '上传', '删除', '移动', '新建', '恢复', '操作记录', '回收站']) {
+    for (const forbidden of ['上传', '删除', '移动', '新建', '恢复', '操作记录', '回收站']) {
       expect(buttonTexts, forbidden).not.toContain(forbidden)
     }
     expect(w.findAll('input')).toHaveLength(2) // 过滤框 + 隐藏文件切换（只读导航控件）
-    expect(w.find('[data-test="strategy-file-meta-readonly-reason"]').text()).toBe('入口可执行文件')
+    expect(w.find(
+      '[data-test="strategy-file-tab-panel"][data-tab-key="path:native_exe"] [data-test="strategy-file-meta-readonly-reason"]',
+    ).text()).toBe('入口可执行文件')
   })
 
-  it('静态约束：旧 Modal 退役；components/strategy 无 v-html；无轮询 / 定时 tail；无写操作 API；只读 CodeMirror 懒加载与 fallback 文本', () => {
+  it('静态约束：旧 Modal 退役；components/strategy 无 v-html；无轮询 / 定时 tail；无 #1315/#1316 写操作 API；编辑器 / 只读预览懒加载与 fallback 文本', () => {
     expect(existsSync(join(strategyDir, 'StrategyContentViewer.vue'))).toBe(false)
     expect(existsSync(join(strategyDir, '__tests__', 'StrategyContentViewer.spec.ts'))).toBe(false)
 
@@ -771,22 +795,299 @@ describe('StrategyFileWorkspace · 只读边界与静态约束（#1313）', () =
     const previewSource = readFileSync(join(strategyDir, 'StrategyFilePreview.vue'), 'utf8')
     expect(previewSource).toMatch(/defineAsyncComponent\(/)
     expect(previewSource).toContain("import('@/components/strategy/StrategyCodeViewer.vue')")
+    expect(previewSource).toContain("import('@/components/strategy/StrategyConfigEditor.vue')")
     expect(previewSource).toContain('SafeMarkdown')
+    expect(previewSource).toContain('filesSaveContent')
+    expect(previewSource).toContain('saveConfig')
     const fallbackSource = readFileSync(join(strategyDir, 'strategyFileFallbacks.ts'), 'utf8')
     expect(fallbackSource).toContain('正在加载只读预览')
     expect(fallbackSource).toContain('只读预览加载失败')
+    expect(fallbackSource).toContain('正在加载编辑器')
+    expect(fallbackSource).toContain('编辑器加载失败')
     const codeViewerSource = readFileSync(join(strategyDir, 'StrategyCodeViewer.vue'), 'utf8')
     expect(codeViewerSource).toContain('EditorState.readOnly.of(true)')
     expect(codeViewerSource).toContain('EditorView.editable.of(false)')
 
     for (const file of [join(strategyDir, 'StrategyFileWorkspace.vue'), join(strategyDir, 'StrategyFilePreview.vue')]) {
       const source = readFileSync(file, 'utf8')
-      for (const writeApi of ['saveConfig', 'filesUpload', 'filesCreate', 'filesMove', 'filesDelete', 'filesRestore', 'filesAudit']) {
-        expect(source, `${file} 不得引用写操作 API ${writeApi}`).not.toContain(writeApi)
+      for (const writeApi of ['filesUpload', 'filesCreate', 'filesMove', 'filesDelete', 'filesRestore', 'filesAudit']) {
+        expect(source, `${file} 不得引用 #1315/#1316 写操作 API ${writeApi}`).not.toContain(writeApi)
       }
-      for (const writeLabel of ['保存', '上传', '删除', '移动', '新建', '恢复']) {
-        expect(source, `${file} 不得出现写操作 UI 文案「${writeLabel}」`).not.toContain(writeLabel)
+      for (const writeLabel of ['上传', '删除', '移动', '新建', '恢复', '操作记录', '回收站']) {
+        expect(source, `${file} 不得出现 #1315/#1316 写操作 UI 文案「${writeLabel}」`).not.toContain(writeLabel)
       }
     }
+  })
+})
+
+describe('StrategyFileWorkspace · 多标签 dirty / 未保存确认 / 独立保存（#1314）', () => {
+  function setEditablePaths(paths: string[]): void {
+    vi.mocked(strategiesApi.filesStat).mockImplementation(async (_id, path) => ({
+      ...makeStat({ name: baseName(path), path }),
+      editable: paths.includes(path),
+    }))
+    vi.mocked(strategiesApi.filesContent).mockImplementation(async (_id, opts) => {
+      if (opts.path === 'config.json') {
+        return makeContent({ content: '{"a":1}\n', etag: 'etag-config-1' })
+      }
+      return makeContent({ content: 'print(1)\n', etag: 'etag-strategy-1' })
+    })
+  }
+
+  const fileRow = (w: VueWrapper, path: string) => (
+    w.find(`[data-test="strategy-file-tree-file"][data-entry-path="${path}"]`)
+  )
+  const panel = (w: VueWrapper, key: string) => (
+    w.find(`[data-test="strategy-file-tab-panel"][data-tab-key="${key}"]`)
+  )
+  const tab = (w: VueWrapper, key: string) => (
+    w.find(`[data-test="strategy-file-tab"][data-tab-key="${key}"]`)
+  )
+  const dirtyDot = (w: VueWrapper, key: string) => (
+    w.find(`[data-test="strategy-file-tab-dirty"][data-tab-key="${key}"]`)
+  )
+  interface EditorStubVm {
+    $emit: (event: 'update:modelValue', value: string) => void
+  }
+  interface EditorStub {
+    exists: () => boolean
+    props: (name: string) => unknown
+    vm: EditorStubVm
+  }
+  function editorInPanel(w: VueWrapper, key: string): EditorStub {
+    const editor = panel(w, key).findComponent({ name: 'StrategyConfigEditor' }) as unknown as EditorStub
+    expect(editor.exists(), `面板 ${key} 未找到编辑器`).toBe(true)
+    return editor
+  }
+
+  it('多标签独立 dirty 与保存：切换 dirty 需确认（取消不切 / 确认保留草稿与 dirty）；保存各自更新并只清自己的 dirty', async () => {
+    setEditablePaths(['strategy.py', 'config.json'])
+    vi.mocked(strategiesApi.filesSaveContent).mockImplementation(async (_id, body) => ({
+      ok: true as const,
+      etag: body.path === 'config.json' ? 'etag-config-2' : 'etag-strategy-2',
+    }))
+    const w = mountWorkspace()
+    await settle()
+    await fileRow(w, 'strategy.py').trigger('click')
+    await settle()
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-tab-dirty"]')).toHaveLength(0)
+
+    await tab(w, 'path:strategy.py').trigger('click')
+    await settle()
+    const strategyEditor = editorInPanel(w, 'path:strategy.py')
+    expect(strategyEditor.props('modelValue')).toBe('print(1)\n')
+    strategyEditor.vm.$emit('update:modelValue', 'print(2)\n')
+    await settle()
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+    expect(dirtyDot(w, 'path:config.json').exists()).toBe(false)
+
+    // 从 dirty 活动 tab 切到另一标签：确认；取消不切换
+    await tab(w, 'path:config.json').trigger('click')
+    await settle()
+    let dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('role')).toBe('alertdialog')
+    expect(dialog.text()).toContain('strategy.py')
+    expect(dialog.find('[data-test="strategy-file-unsaved-confirm"]').exists()).toBe(true)
+    expect(dialog.find('[data-test="strategy-file-unsaved-cancel"]').exists()).toBe(true)
+    // 对话框按钮键盘可聚焦（默认聚焦取消按钮）
+    expect(document.activeElement).toBe(dialog.find('[data-test="strategy-file-unsaved-cancel"]').element)
+    // 同一时刻最多一个确认：对话框打开时其它切换 / 关闭不叠加
+    expect(w.findAll('[data-test="strategy-file-unsaved-dialog"]')).toHaveLength(1)
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:config.json"]').trigger('click')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-unsaved-dialog"]')).toHaveLength(1)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(2)
+    await dialog.find('[data-test="strategy-file-unsaved-cancel"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(tab(w, 'path:strategy.py').attributes('aria-selected')).toBe('true')
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(2)\n')
+
+    // 再次切换并确认：切换成功，原 tab 草稿与 dirty 保留
+    await tab(w, 'path:config.json').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(tab(w, 'path:config.json').attributes('aria-selected')).toBe('true')
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(2)\n')
+
+    // 编辑 config tab：两个 tab 同时 dirty，彼此独立
+    const configEditor = editorInPanel(w, 'path:config.json')
+    configEditor.vm.$emit('update:modelValue', '{"a":2}\n')
+    await settle()
+    expect(dirtyDot(w, 'path:config.json').exists()).toBe(true)
+    expect(w.findAll('[data-test="strategy-file-tab-dirty"]')).toHaveLength(2)
+
+    // 保存 config：仅 clear config dirty，strategy 仍 dirty 且草稿保留
+    await panel(w, 'path:config.json').find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenLastCalledWith('stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-config-1',
+    })
+    expect(dirtyDot(w, 'path:config.json').exists()).toBe(false)
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+    expect(panel(w, 'path:config.json').find('[data-test="strategy-file-save-success"]').exists()).toBe(true)
+
+    // 切回 strategy（活动 config 已干净，无需确认）；保存 strategy 用其独立 etag
+    await tab(w, 'path:strategy.py').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(tab(w, 'path:strategy.py').attributes('aria-selected')).toBe('true')
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(2)\n')
+    await panel(w, 'path:strategy.py').find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenLastCalledWith('stg_alpha', {
+      path: 'strategy.py', content: 'print(2)\n', etag: 'etag-strategy-1',
+    })
+    expect(w.findAll('[data-test="strategy-file-tab-dirty"]')).toHaveLength(0)
+    expect(panel(w, 'path:strategy.py').find('[data-test="strategy-file-save-success"]').exists()).toBe(true)
+    expect(strategiesApi.filesSaveContent).toHaveBeenCalledTimes(2)
+  })
+
+  it('从 dirty 活动 tab 打开新文件（树 / 快捷入口）：取消不新建；确认新建并保留原草稿与 dirty', async () => {
+    setEditablePaths(['strategy.py', 'config.json'])
+    const w = mountWorkspace()
+    await settle()
+    await fileRow(w, 'strategy.py').trigger('click')
+    await settle()
+    const editor = editorInPanel(w, 'path:strategy.py')
+    editor.vm.$emit('update:modelValue', 'print(9)\n')
+    await settle()
+
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    let dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('strategy.py')
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(1)
+    expect(tab(w, 'path:config.json').exists()).toBe(false)
+    await dialog.find('[data-test="strategy-file-unsaved-cancel"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(1)
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(9)\n')
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(2)
+    expect(tab(w, 'path:config.json').attributes('aria-selected')).toBe('true')
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(9)\n')
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+    expect(strategiesApi.filesSaveContent).not.toHaveBeenCalled()
+  })
+
+  it('关闭 dirty tab：取消保留；确认丢弃草稿关闭；关闭活动 dirty 后自动选中相邻标签（不再二次确认）', async () => {
+    setEditablePaths(['strategy.py', 'config.json'])
+    const w = mountWorkspace()
+    await settle()
+    await fileRow(w, 'strategy.py').trigger('click')
+    await settle()
+    editorInPanel(w, 'path:strategy.py').vm.$emit('update:modelValue', 'print(9)\n')
+    await settle()
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    // 打开新 tab 的确认（strategy 仍 dirty）
+    let dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    editorInPanel(w, 'path:config.json').vm.$emit('update:modelValue', '{"a":9}\n')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-tab-dirty"]')).toHaveLength(2)
+
+    // 关闭活动 dirty tab：取消保留
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:config.json"]').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('config.json')
+    await dialog.find('[data-test="strategy-file-unsaved-cancel"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(2)
+    expect(tab(w, 'path:config.json').attributes('aria-selected')).toBe('true')
+    expect(editorInPanel(w, 'path:config.json').props('modelValue')).toBe('{"a":9}\n')
+    expect(dirtyDot(w, 'path:config.json').exists()).toBe(true)
+
+    // 再次关闭并确认：丢弃草稿关闭，自动选中相邻 strategy（即使它 dirty 也不再确认）
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:config.json"]').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(1)
+    expect(tab(w, 'path:strategy.py').attributes('aria-selected')).toBe('true')
+    expect(dirtyDot(w, 'path:strategy.py').exists()).toBe(true)
+    expect(editorInPanel(w, 'path:strategy.py').props('modelValue')).toBe('print(9)\n')
+
+    // 重新打开 config：从 dirty 活动 tab 打开需确认；确认后新 tab 加载服务器内容
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    const configEditor = editorInPanel(w, 'path:config.json')
+    expect(configEditor.props('modelValue')).toBe('{"a":1}\n')
+    configEditor.vm.$emit('update:modelValue', '{"a":11}\n')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-tab-dirty"]')).toHaveLength(2)
+
+    // 关闭非活动 dirty tab（strategy）：同样需要确认，确认后 config 保持活动与 dirty
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:strategy.py"]').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('strategy.py')
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-tab"]').map(t => t.attributes('data-tab-key')))
+      .toEqual(['path:config.json'])
+    expect(tab(w, 'path:config.json').attributes('aria-selected')).toBe('true')
+    expect(editorInPanel(w, 'path:config.json').props('modelValue')).toBe('{"a":11}\n')
+    expect(dirtyDot(w, 'path:config.json').exists()).toBe(true)
+
+    // 关闭最后一个活动 dirty tab：确认后回到空态占位
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:config.json"]').trigger('click')
+    await settle()
+    dialog = w.find('[data-test="strategy-file-unsaved-dialog"]')
+    await dialog.find('[data-test="strategy-file-unsaved-confirm"]').trigger('click')
+    await settle()
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(0)
+    expect(w.find('[data-test="strategy-file-empty"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.filesSaveContent).not.toHaveBeenCalled()
+  })
+
+  it('非 dirty 直接切换 / 关闭 / 打开新文件不弹确认', async () => {
+    setEditablePaths(['strategy.py', 'config.json'])
+    const w = mountWorkspace()
+    await settle()
+    await fileRow(w, 'strategy.py').trigger('click')
+    await settle()
+    await fileRow(w, 'config.json').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    await tab(w, 'path:strategy.py').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    await w.find('[data-test="strategy-file-tab-close"][data-tab-key="path:strategy.py"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-unsaved-dialog"]').exists()).toBe(false)
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(1)
   })
 })
