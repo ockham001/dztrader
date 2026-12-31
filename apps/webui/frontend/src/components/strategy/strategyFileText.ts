@@ -105,13 +105,12 @@ export function strategyFileErrorText(error: unknown): string {
 
 // ===== 保存错误映射（#1314，契约 rest §2.14「策略文件工作区」/ §4）=====
 const SAVE_CODE_TEXT: Record<string, string> = {
+  ...WORKSPACE_CODE_TEXT,
   strategy_running: '策略运行中，暂不可保存',
   restart_pending: '策略崩溃后挂起重启中，暂不可保存',
-  strategy_read_only: '策略运行或受保护状态，只读',
   etag_mismatch: '文件已被其他会话修改，请选择比较、重新加载或放弃',
   invalid_text_content: '文本内容非法（不能包含 NUL 字符）',
   file_too_large: '文件过大（超过 1 MiB）',
-  config_too_large: '配置文件过大（超过 1 MiB）',
   file_write_failed: '文件写入失败，请重试',
   unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
 }
@@ -162,22 +161,8 @@ export function strategyFileSaveErrorText(error: unknown): string {
 export type StrategyFileOperationErrorContext = 'general' | 'save' | 'upload'
 
 const OPERATION_CODE_TEXT: Record<string, string> = {
-  strategy_running: '策略运行中，暂不可保存',
-  restart_pending: '策略崩溃后挂起重启中，暂不可保存',
-  strategy_read_only: '策略运行或受保护状态，只读',
-  confirmation_required: '【需确认】该操作涉及受保护文件，需要确认后才能继续',
-  file_exists: '目标已存在，请更换路径或名称',
-  file_busy: '文件正被其他操作占用，请稍后重试',
-  too_many_transfers: '并发传输过多，请稍后重试',
+  ...SAVE_CODE_TEXT,
   invalid_path: '路径非法（不能使用绝对路径、.. 或系统保留名）',
-  file_forbidden: '无权访问该文件',
-  not_text_file: '非文本文件，无法预览',
-  invalid_body: '请求参数非法',
-  invalid_text_content: '文本内容非法（不能包含 NUL 字符）',
-  config_too_large: '配置文件过大（超过 1 MiB）',
-  unsupported_config_format: '不支持的配置格式（仅支持 JSON / TOML / INI / YAML / TXT，XML 不支持）',
-  file_write_failed: '文件写入失败，请重试',
-  etag_mismatch: '文件已被其他会话修改，请选择比较、重新加载或放弃',
 }
 
 const OPERATION_FILE_TOO_LARGE_TEXT: Record<StrategyFileOperationErrorContext, string> = {

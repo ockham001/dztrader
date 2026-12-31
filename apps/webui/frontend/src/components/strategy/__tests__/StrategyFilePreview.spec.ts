@@ -1406,4 +1406,44 @@ describe('StrategyFilePreview · 保存确认（#1315，409 confirmation_require
     expect(w.find('[data-test="strategy-file-conflict"]').exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-save-error"]').exists()).toBe(false)
   })
+
+  it('工作区 modal 打开时保存确认让位（只保留一个可见 aria-modal）；关闭后确认框重新出现且草稿保留', async () => {
+    vi.mocked(strategiesApi.filesStat).mockResolvedValue(makeStat({
+      name: 'config.json', path: 'config.json', editable: true,
+    }))
+    vi.mocked(strategiesApi.filesContent).mockResolvedValue(makeContent({
+      content: '{"a":1}\n', etag: 'etag-1',
+    }))
+    const w = mountPreview(makeTab({ key: 'path:config.json', path: 'config.json', label: 'config.json' }))
+    await settle()
+    const editor = editorIn(w)
+    editor.vm.$emit('update:modelValue', '{"a":2}\n')
+    await settle()
+    vi.mocked(strategiesApi.filesSaveContent).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
+    await w.find('[data-test="strategy-file-save"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(true)
+
+    await w.setProps({ workspaceModalOpen: true })
+    await settle()
+    expect(w.findAll('[role="dialog"][aria-modal="true"]')).toHaveLength(0)
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(false)
+    expect(editorIn(w).props('modelValue')).toBe('{"a":2}\n')
+    expect(lastDirty(w)).toBe(true)
+
+    await w.setProps({ workspaceModalOpen: false })
+    await settle()
+    expect(w.findAll('[role="dialog"][aria-modal="true"]')).toHaveLength(1)
+    expect(w.find('[data-test="strategy-file-save-confirm-dialog"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-save-confirm-message"]').text()).toContain('config.json')
+    vi.mocked(strategiesApi.filesSaveContent).mockResolvedValueOnce({ ok: true, etag: 'etag-2' })
+    await w.find('[data-test="strategy-file-save-confirm-ok"]').trigger('click')
+    await settle()
+    expect(strategiesApi.filesSaveContent).toHaveBeenLastCalledWith('stg_alpha', {
+      path: 'config.json', content: '{"a":2}\n', etag: 'etag-1', confirm: true,
+    })
+    expect(lastDirty(w)).toBe(false)
+  })
 })

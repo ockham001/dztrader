@@ -531,11 +531,16 @@ bool parse_workspace_content_query(const drogon::HttpRequestPtr& req, WorkspaceC
     return true;
 }
 
-/// 解析 upload query `confirm=0|1`：缺省 / 空 / "0" → false，"1" → true，其它形状非法。
+/// 解析 upload query `confirm=0|1`：参数缺失 → false，"0" → false，"1" → true；
+/// 存在但为空串或其它值 → 形状非法（控制器回 400 `invalid_body`）。
 bool parse_upload_confirm_query(const drogon::HttpRequestPtr& req, bool& out) {
     const auto& params = req->getParameters();
     const auto it = params.find("confirm");
-    if (it == params.end() || it->second.empty() || it->second == "0") {
+    if (it == params.end()) {
+        out = false;
+        return true;
+    }
+    if (it->second == "0") {
         out = false;
         return true;
     }

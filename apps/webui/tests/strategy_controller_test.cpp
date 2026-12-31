@@ -5787,6 +5787,27 @@ TEST_F(StrategyControllerTest, WorkspaceUploadQueryShapeAndPathErrorsReturn400An
         expect_code(call_upload("stg_demo", "new.txt", "hello\n", confirm), drogon::k400BadRequest,
                     "bad request", "invalid_body");
     }
+    // confirm 存在但为空串 → 400 invalid_body（缺省才默认 0），文件不落盘。
+    auto empty_confirm_req = admin_req("hello\n");
+    empty_confirm_req->setParameter("path", "new.txt");
+    empty_confirm_req->setParameter("confirm", "");
+    expect_code(
+        invoke(&StrategyCtrl::upload_workspace_file, empty_confirm_req, std::string("stg_demo")),
+        drogon::k400BadRequest, "bad request", "invalid_body");
+    EXPECT_FALSE(std::filesystem::exists(work / "new.txt"));
+    // confirm 缺省（默认 0）与显式 0 / 1 均合法。
+    auto default_confirm_req = admin_req("hello\n");
+    default_confirm_req->setParameter("path", "confirm_default.txt");
+    auto confirm_resp =
+        invoke(&StrategyCtrl::upload_workspace_file, default_confirm_req, std::string("stg_demo"));
+    ASSERT_EQ(confirm_resp->getStatusCode(), drogon::k201Created);
+    EXPECT_TRUE(std::filesystem::exists(work / "confirm_default.txt"));
+    confirm_resp = call_upload("stg_demo", "confirm_zero.txt", "hello\n", "0");
+    ASSERT_EQ(confirm_resp->getStatusCode(), drogon::k201Created);
+    EXPECT_TRUE(std::filesystem::exists(work / "confirm_zero.txt"));
+    confirm_resp = call_upload("stg_demo", "confirm_one.txt", "hello\n", "1");
+    ASSERT_EQ(confirm_resp->getStatusCode(), drogon::k201Created);
+    EXPECT_TRUE(std::filesystem::exists(work / "confirm_one.txt"));
     // path 为空（缺省 / 显式空）→ 400 invalid_path。
     expect_code(call_upload("stg_demo", "", "hello\n", "1"), drogon::k400BadRequest, "invalid path",
                 "invalid_path");

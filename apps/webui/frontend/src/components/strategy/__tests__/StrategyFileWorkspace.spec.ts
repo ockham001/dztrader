@@ -1690,7 +1690,7 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(confirmDialog(w).exists()).toBe(false)
   })
 
-  it('移动受保护源 / 目标进入 logs 子树先强确认；取消不移动，确认后 filesMove(confirm=true)', async () => {
+  it('移动受保护源先强确认；未在本地识别的受保护目标（自定义 logs_dir 名）由服务端 409 确认流程处理', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
@@ -1739,19 +1739,38 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     await clickTest(w, 'strategy-file-move-cancel')
     await settle()
 
-    // 目标进入 logs 子树
+    // 自定义 logs_dir 名（不硬编码 logs）：首次提交不带 confirm，服务端 409 后强确认并带 confirm 重试
     await clickRowOp(w, 'strategy-file-row-move', 'README.md')
     await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('logs/README.md')
+    await w.find('[data-test="strategy-file-move-target"]').setValue('custom-log-dir/README.md')
+    vi.mocked(strategiesApi.filesMove).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
     await clickTest(w, 'strategy-file-move-submit')
     await settle()
+    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(2, 'stg_alpha', {
+      from: 'README.md',
+      to: 'custom-log-dir/README.md',
+    })
     expect(confirmDialog(w).exists()).toBe(true)
     message = w.find('[data-test="strategy-file-confirm-message"]').text()
-    expect(message).toContain('日志')
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(1)
-    await clickTest(w, 'strategy-file-confirm-cancel')
+    expect(message).toContain('受保护')
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
+      ok: true, from: 'README.md', to: 'custom-log-dir/README.md',
+    })
+    await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(3, 'stg_alpha', {
+      from: 'README.md',
+      to: 'custom-log-dir/README.md',
+      confirm: true,
+    })
+    expect(strategiesApi.files).toHaveBeenCalledTimes(3)
+    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(confirmDialog(w).exists()).toBe(false)
   })
 
   it('移动服务端 409 confirmation_required：弹强确认并带 confirm 重试，成功后 reload', async () => {
@@ -1934,5 +1953,100 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(error.text()).not.toContain('file_forbidden')
     expect(visibleEntryNames(w)).toEqual(before)
     expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+  })
+
+  it('模态互斥：新建文件打开后再点上传 / 移动只保留一个 role=dialog[aria-modal]；Esc 关闭最顶层并还原焦点', async () => {
+    installTreeState('writable')
+    const w = mountWorkspace()
+    await settle()
+    const dialogCount = () => w.findAll('[role="dialog"][aria-modal="true"]').length
+    const uploadBtn = w.find('[data-test="strategy-file-action-upload"]')
+    const newFileBtn = w.find('[data-test="strategy-file-action-new-file"]')
+    const uploadEl = uploadBtn.element as HTMLElement
+    const newFileEl = newFileBtn.element as HTMLElement
+    const moveBtn = () => w.find('[data-test="strategy-file-row-move"][data-entry-path="README.md"]')
+
+    // 新建文件 → 再点上传：只渲染一个 modal，新建对话框关闭、上传对话框可见
+    newFileEl.focus()
+    await newFileBtn.trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-create-dialog"]').exists()).toBe(true)
+    expect(dialogCount()).toBe(1)
+    await w.find('[data-test="strategy-file-create-input"]').setValue('draft.txt')
+    uploadEl.focus()
+    await uploadBtn.trigger('click')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(w.find('[data-test="strategy-file-create-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    // 上传对话框焦点移入目标输入框
+    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-upload-target"]').element)
+
+    // Esc 关闭最顶层上传对话框并把焦点还回触发按钮
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(dialogCount()).toBe(0)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(uploadBtn.element)
+
+    // 新建文件 → 再点行内移动：同样只保留一个 modal，移动对话框可见且目标默认当前路径
+    newFileEl.focus()
+    await newFileBtn.trigger('click')
+    await settle()
+    await w.find('[data-test="strategy-file-create-input"]').setValue('draft2.txt')
+    const move = moveBtn()
+    const moveEl = move.element as HTMLElement
+    moveEl.focus()
+    await move.trigger('click')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(w.find('[data-test="strategy-file-create-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-move-target')).toBe('README.md')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(dialogCount()).toBe(0)
+    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(moveEl)
+  })
+
+  it('强确认叠在输入对话框上时只渲染确认框（单一 aria-modal）；取消后回到底层上传对话框，输入值与已选文件保留', async () => {
+    installTreeState('writable')
+    const w = mountWorkspace()
+    await settle()
+    const dialogCount = () => w.findAll('[role="dialog"][aria-modal="true"]').length
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file = new File(['log body'], 'app.log')
+    await chooseFile(w, 'strategy-file-upload-input', file)
+    expect(inputValue(w, 'strategy-file-upload-target')).toBe('app.log')
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    // 强确认在输入对话框之上：底层输入对话框隐藏，只有确认框一个 aria-modal
+    expect(dialogCount()).toBe(1)
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('日志')
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+
+    // 取消确认：回到底层上传对话框，输入值与已选文件都保留，焦点落回目标输入框
+    await clickTest(w, 'strategy-file-confirm-cancel')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-upload-target')).toBe('app.log')
+    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-upload-target"]').element)
+
+    // 不重新选文件直接再次提交：仍用保留的 File 强确认并带 confirm=true 上传
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(confirmDialog(w).exists()).toBe(true)
+    vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'app.log', file, true)
+    expect(dialogCount()).toBe(0)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
   })
 })

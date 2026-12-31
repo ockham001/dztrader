@@ -39,6 +39,8 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #endif
 
@@ -1034,6 +1036,49 @@ TEST_F(StrategyFilesTest, UploadAtomicFailureCleansTempAndKeepsOldTarget) {
 }
 
 #if !defined(_WIN32)
+// 写入阶段失败（RLIMIT_FSIZE 使 write 返回 EFBIG）：临时文件必须清理、旧目标保持原样。
+// 只读父目录 / 目标为目录只覆盖 open / rename 失败；fchmod 与 close 失败无法在不依赖 root
+// 或文件系统特殊状态的条件下确定性触发（残留风险由 review 报告登记）。
+TEST_F(StrategyFilesTest, UploadAtomicWriteFailureCleansTempAndKeepsOldTarget) {
+    const auto target = write_file("a.txt", "old");
+    ASSERT_EQ(directory_names(dir_), std::vector<std::string>{"a.txt"});
+
+    struct rlimit original_limit{};
+    ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &original_limit), 0);
+    if (original_limit.rlim_cur != RLIM_INFINITY &&
+        original_limit.rlim_cur <= static_cast<rlim_t>(4)) {
+        GTEST_SKIP() << "process file size limit too low to trigger write failure";
+    }
+    // 忽略 SIGXFSZ（默认动作是终止进程）；RAII 在断言提前返回时也恢复限制与信号处理。
+    struct sigaction ignore_action{};
+    ignore_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_action.sa_mask);
+    ignore_action.sa_flags = 0;
+    struct sigaction original_action{};
+    ASSERT_EQ(::sigaction(SIGXFSZ, &ignore_action, &original_action), 0);
+    struct RestoreRlimitAndSignal {
+        struct rlimit limit;
+        struct sigaction action;
+        ~RestoreRlimitAndSignal() {
+            ::setrlimit(RLIMIT_FSIZE, &limit);
+            ::sigaction(SIGXFSZ, &action, nullptr);
+        }
+    } restore{original_limit, original_action};
+    (void)restore;
+
+    struct rlimit limited = original_limit;
+    limited.rlim_cur = static_cast<rlim_t>(4);  // 首次 write 写 4 字节，下一次 write 返回 EFBIG
+    ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &limited), 0);
+
+    const std::string bytes(16, 'x');
+    const auto result = write_strategy_upload_atomic(target, bytes, /*replace_existing=*/true);
+    EXPECT_FALSE(result.ok);
+    EXPECT_FALSE(result.exists_conflict);
+    EXPECT_TRUE(result.etag.empty());
+    EXPECT_EQ(read_file_bytes(target), "old");
+    EXPECT_EQ(directory_names(dir_), std::vector<std::string>{"a.txt"});
+}
+
 TEST_F(StrategyFilesTest, UploadAtomicReplacePreservesPosixModeBits) {
     // 入口 exe：替换为二进制字节并保留可执行位，且不返回 etag（二进制）。
     const std::string old_binary("#!/bin/sh\0old", 13);

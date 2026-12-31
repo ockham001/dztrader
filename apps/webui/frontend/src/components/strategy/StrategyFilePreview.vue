@@ -101,8 +101,11 @@ const props = withDefaults(defineProps<{
   tab: StrategyFileTab
   /** 是否当前活动标签：仅活动标签响应 Ctrl/Cmd+S（工作区里 v-show 保留多实例） */
   active?: boolean
+  /** 工作区级 modal 对话框打开时让位（任一时刻只渲染一个 aria-modal；状态与草稿保留） */
+  workspaceModalOpen?: boolean
 }>(), {
   active: true,
+  workspaceModalOpen: false,
 })
 
 const emit = defineEmits<{
@@ -144,8 +147,11 @@ const CONFLICT_MESSAGE = '文件已被其他会话修改，请选择比较、重
 const pendingSaveConfirm = ref(false)
 const saveConfirmEl = ref<HTMLElement | null>(null)
 const saveConfirmCancelEl = ref<HTMLButtonElement | null>(null)
+const saveConfirmVisible = computed<boolean>(() => (
+  pendingSaveConfirm.value && !props.workspaceModalOpen
+))
 const saveConfirmTrap = useFocusTrap({
-  active: computed(() => pendingSaveConfirm.value),
+  active: computed(() => saveConfirmVisible.value),
   container: saveConfirmEl,
   initialFocus: saveConfirmCancelEl,
 })
@@ -383,7 +389,7 @@ function confirmSaveConfirm(): void {
 
 /** Esc 只由最上层浮层响应：取消保存确认（保留草稿与 dirty），不重试 */
 function onSaveConfirmKeydown(event: KeyboardEvent): void {
-  if (event.key !== 'Escape' || !pendingSaveConfirm.value) return
+  if (event.key !== 'Escape' || !saveConfirmVisible.value) return
   if (!saveConfirmTrap.isTopmost()) return
   cancelSaveConfirm()
 }
@@ -969,7 +975,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="pendingSaveConfirm"
+      v-if="saveConfirmVisible"
       ref="saveConfirmEl"
       class="ds-alert strategy-file-preview__confirm"
       role="dialog"

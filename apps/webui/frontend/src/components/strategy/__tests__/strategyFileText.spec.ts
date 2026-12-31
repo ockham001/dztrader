@@ -194,3 +194,35 @@ describe('strategyFileText · 文件管理操作错误映射（#1315，契约 re
       .toBe('【需确认】该操作涉及受保护文件，需要确认后才能继续')
   })
 })
+
+describe('strategyFileText · 映射表一致性（#1315）', () => {
+  it('共享基础 code 跨只读 / 保存 / 操作入口文案一致；仅 file_too_large 与 invalid_path 按入口上下文覆盖', () => {
+    const shared = [
+      'admin_required',
+      'file_forbidden',
+      'file_exists',
+      'confirmation_required',
+      'strategy_read_only',
+      'not_text_file',
+      'invalid_body',
+      'file_not_found',
+    ]
+    for (const code of shared) {
+      const error = new ApiError(409, { error: 'backend english', code })
+      const operation = strategyFileOperationErrorText(error)
+      expect(strategyFileErrorText(error), code).toBe(operation)
+      expect(strategyFileSaveErrorText(error), code).toBe(operation)
+    }
+    const invalidPath = new ApiError(400, { error: 'invalid path', code: 'invalid_path' })
+    expect(strategyFileErrorText(invalidPath)).toBe('路径非法')
+    expect(strategyFileSaveErrorText(invalidPath)).toBe('路径非法')
+    expect(strategyFileOperationErrorText(invalidPath)).toBe('路径非法（不能使用绝对路径、.. 或系统保留名）')
+
+    const tooLarge = new ApiError(413, { error: 'file too large', code: 'file_too_large' })
+    expect(strategyFileSaveErrorText(tooLarge)).toBe('文件过大（超过 1 MiB）')
+    expect(strategyFileOperationErrorText(tooLarge, 'save')).toBe('文件过大（超过 1 MiB）')
+    expect(strategyFileOperationErrorText(tooLarge, 'upload')).toBe('文件过大（超过 4 MiB）')
+    expect(strategyFileOperationErrorText(tooLarge)).toContain('4 MiB')
+    expect(strategyFileOperationErrorText(tooLarge)).toContain('1 MiB')
+  })
+})

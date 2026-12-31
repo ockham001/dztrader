@@ -19,7 +19,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
 import { formatBytes } from '@/composables/format'
-import { useFocusTrap } from '@/composables/useFocusTrap'
+import { useFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
 import {
   entryIconName,
@@ -77,12 +77,6 @@ interface PendingUnsaved {
 const pendingUnsaved = ref<PendingUnsaved | null>(null)
 const unsavedDialogEl = ref<HTMLElement | null>(null)
 const unsavedCancelEl = ref<HTMLButtonElement | null>(null)
-// 未保存确认对话框的焦点管理（A9）：打开焦点移入取消按钮、框内循环、关闭还原触发元素。
-const unsavedTrap = useFocusTrap({
-  active: computed(() => pendingUnsaved.value !== null),
-  container: unsavedDialogEl,
-  initialFocus: unsavedCancelEl,
-})
 
 // #1315 文件管理：操作错误提示与新建 / 上传 / 移动 / 强确认对话框
 const operationError = ref('')
@@ -92,32 +86,17 @@ const createPath = ref('')
 const createSubmitting = ref(false)
 const createDialogEl = ref<HTMLElement | null>(null)
 const createInputEl = ref<HTMLInputElement | null>(null)
-const createTrap = useFocusTrap({
-  active: computed(() => createDialog.value !== null),
-  container: createDialogEl,
-  initialFocus: createInputEl,
-})
 const uploadDialog = ref(false)
 const uploadFile = ref<File | null>(null)
 const uploadTarget = ref('')
 const uploadSubmitting = ref(false)
 const uploadDialogEl = ref<HTMLElement | null>(null)
-const uploadCancelEl = ref<HTMLButtonElement | null>(null)
-const uploadTrap = useFocusTrap({
-  active: computed(() => uploadDialog.value),
-  container: uploadDialogEl,
-  initialFocus: uploadCancelEl,
-})
+const uploadTargetEl = ref<HTMLInputElement | null>(null)
 const moveDialog = ref<{ from: string; label: string } | null>(null)
 const moveTarget = ref('')
 const moveSubmitting = ref(false)
 const moveDialogEl = ref<HTMLElement | null>(null)
 const moveInputEl = ref<HTMLInputElement | null>(null)
-const moveTrap = useFocusTrap({
-  active: computed(() => moveDialog.value !== null),
-  container: moveDialogEl,
-  initialFocus: moveInputEl,
-})
 interface PendingConfirm {
   message: string
   run: () => Promise<void> | void
@@ -125,33 +104,69 @@ interface PendingConfirm {
 const pendingConfirm = ref<PendingConfirm | null>(null)
 const confirmDialogEl = ref<HTMLElement | null>(null)
 const confirmCancelEl = ref<HTMLButtonElement | null>(null)
+
+type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'move'
+/** 任一时刻只渲染一个 modal 对话框：强确认 / 未保存优先，其次输入对话框（底层状态保留）。 */
+const visibleDialog = computed<ActiveDialog | null>(() => {
+  if (pendingConfirm.value !== null) return 'confirm'
+  if (pendingUnsaved.value !== null) return 'unsaved'
+  if (createDialog.value !== null) return 'create'
+  if (uploadDialog.value) return 'upload'
+  if (moveDialog.value !== null) return 'move'
+  return null
+})
+/** 操作类模态（输入 / 强确认）打开期间不让背景标签交互弹出第二层模态 */
+const operationDialogOpen = computed<boolean>(() => (
+  pendingConfirm.value !== null
+  || createDialog.value !== null
+  || uploadDialog.value
+  || moveDialog.value !== null
+))
+
+// 各对话框的焦点管理（A9）：仅当前唯一可见的对话框激活焦点陷阱，
+// 打开时移入焦点、框内循环、关闭 / 让位时还原触发元素。
+const unsavedTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'unsaved'),
+  container: unsavedDialogEl,
+  initialFocus: unsavedCancelEl,
+})
+const createTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'create'),
+  container: createDialogEl,
+  initialFocus: createInputEl,
+})
+const uploadTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'upload'),
+  container: uploadDialogEl,
+  initialFocus: uploadTargetEl,
+})
+const moveTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'move'),
+  container: moveDialogEl,
+  initialFocus: moveInputEl,
+})
 const confirmTrap = useFocusTrap({
-  active: computed(() => pendingConfirm.value !== null),
+  active: computed(() => visibleDialog.value === 'confirm'),
   container: confirmDialogEl,
   initialFocus: confirmCancelEl,
 })
 
-/** Esc 只由最上层浮层响应（useFocusTrap 已登记 overlayStack）：强确认 / 未保存 / 操作对话框依次取消。 */
+/** Esc 只由 overlayStack 真实栈顶响应（一次只关最顶层；焦点陷阱负责还原触发元素）。 */
+const dialogClosers: Array<{ trap: FocusTrapHandle; close: () => void }> = [
+  { trap: confirmTrap, close: cancelConfirm },
+  { trap: unsavedTrap, close: cancelUnsaved },
+  { trap: createTrap, close: closeCreateDialog },
+  { trap: uploadTrap, close: closeUploadDialog },
+  { trap: moveTrap, close: closeMoveDialog },
+]
+
 function onDialogKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
-  if (pendingConfirm.value !== null) {
-    if (confirmTrap.isTopmost()) cancelConfirm()
-    return
-  }
-  if (pendingUnsaved.value !== null) {
-    if (unsavedTrap.isTopmost()) cancelUnsaved()
-    return
-  }
-  if (createDialog.value !== null) {
-    if (createTrap.isTopmost()) closeCreateDialog()
-    return
-  }
-  if (uploadDialog.value) {
-    if (uploadTrap.isTopmost()) closeUploadDialog()
-    return
-  }
-  if (moveDialog.value !== null) {
-    if (moveTrap.isTopmost()) closeMoveDialog()
+  for (const entry of dialogClosers) {
+    if (entry.trap.isTopmost()) {
+      entry.close()
+      return
+    }
   }
 }
 
@@ -372,7 +387,7 @@ function activeTabIsDirty(): boolean {
 
 /** 切换活动标签：活动标签 dirty 时先弹确认；确认后切换（原标签草稿与 dirty 保留） */
 function requestActivateTab(key: string, after?: () => void): void {
-  if (pendingUnsaved.value) return
+  if (pendingUnsaved.value || operationDialogOpen.value) return
   if (!tabs.value.some(tab => tab.key === key)) return
   if (activeTabKey.value === key) {
     after?.()
@@ -398,7 +413,7 @@ function requestActivateTab(key: string, after?: () => void): void {
 
 /** 打开标签（新文件或已有标签）：从 dirty 活动标签打开新标签前先弹确认 */
 function ensureTabOpen(tab: StrategyFileTab): void {
-  if (pendingUnsaved.value) return
+  if (pendingUnsaved.value || operationDialogOpen.value) return
   if (tabs.value.some(item => item.key === tab.key)) {
     requestActivateTab(tab.key)
     return
@@ -492,7 +507,7 @@ function closeTabNow(key: string): void {
 
 /** 关闭标签：dirty 标签先确认（丢弃草稿关闭）；确认后自动选中相邻标签不再二次确认 */
 function closeTab(key: string): void {
-  if (pendingUnsaved.value) return
+  if (pendingUnsaved.value || operationDialogOpen.value) return
   const index = tabs.value.findIndex(tab => tab.key === key)
   if (index < 0) return
   const tab = tabs.value[index]
@@ -546,10 +561,6 @@ function directoryContainsProtected(dirPath: string): boolean {
   return false
 }
 
-function isLogsSubtree(path: string): boolean {
-  return path === 'logs' || path.startsWith('logs/')
-}
-
 function showOperationError(error: unknown, context: 'general' | 'upload' = 'general'): void {
   operationError.value = strategyFileOperationErrorText(error, context)
 }
@@ -586,6 +597,8 @@ function cancelConfirm(): void {
 // --- 新建空文件 / 目录（两态皆可）---
 function openCreateDialog(kind: CreateKind): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
+  closeUploadDialog()
+  closeMoveDialog()
   operationError.value = ''
   createPath.value = ''
   createDialog.value = { kind }
@@ -646,6 +659,8 @@ function replaceConfirmMessage(entry: StrategyWorkspaceEntry): string {
 
 function openUploadDialog(): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
+  closeCreateDialog()
+  closeMoveDialog()
   operationError.value = ''
   uploadFile.value = null
   uploadTarget.value = ''
@@ -764,7 +779,7 @@ async function runDelete(path: string): Promise<void> {
   }
 }
 
-// --- 移动 / 重命名（仅可写态；受保护源 / logs 目标先强确认；409 confirmation_required 再确认重试）---
+// --- 移动 / 重命名（仅可写态；本地可识别的受保护源先强确认；其余受保护目标由服务端 409 确认流程处理）---
 function moveConfirmMessage(from: string, to: string, entry: StrategyWorkspaceEntry | undefined): string {
   if (entry && isEntryExe(entry)) {
     return `将移动入口可执行文件「${from}」，可能影响策略启动与执行权限位，需要确认。`
@@ -778,14 +793,13 @@ function moveConfirmMessage(from: string, to: string, entry: StrategyWorkspaceEn
   if (entry?.type === 'directory' && directoryContainsProtected(from)) {
     return `目录「${from}」含已登记项，移动可能影响策略登记路径，需要确认。`
   }
-  if (isLogsSubtree(to)) {
-    return `目标路径「${to}」位于日志目录 logs 子树，移动需要确认。`
-  }
   return `将移动「${from}」到「${to}」，需要确认。`
 }
 
 function openMoveDialog(entry: StrategyWorkspaceEntry): void {
   if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
+  closeCreateDialog()
+  closeUploadDialog()
   operationError.value = ''
   moveDialog.value = { from: entry.path, label: entry.name }
   moveTarget.value = entry.path
@@ -809,7 +823,7 @@ async function submitMove(): Promise<void> {
     ? isProtectedEntry(entry)
       || (entry.type === 'directory' && directoryContainsProtected(dialog.from))
     : false
-  if (sourceProtected || isLogsSubtree(to)) {
+  if (sourceProtected) {
     pendingConfirm.value = {
       message: moveConfirmMessage(dialog.from, to, entry),
       run: async () => { await runMove(dialog.from, to, true) },
@@ -1152,7 +1166,7 @@ onBeforeUnmount(() => {
 
       <main class="strategy-file-workspace__main">
         <div
-          v-if="createDialog"
+          v-if="createDialog && visibleDialog === 'create'"
           ref="createDialogEl"
           class="strategy-file-workspace__action-panel"
           role="dialog"
@@ -1197,7 +1211,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="uploadDialog"
+          v-else-if="uploadDialog && visibleDialog === 'upload'"
           ref="uploadDialogEl"
           class="strategy-file-workspace__action-panel"
           role="dialog"
@@ -1222,6 +1236,7 @@ onBeforeUnmount(() => {
           </label>
           <input
             id="strategy-file-upload-target"
+            ref="uploadTargetEl"
             v-model="uploadTarget"
             type="text"
             class="ds-input strategy-file-workspace__action-input"
@@ -1239,7 +1254,6 @@ onBeforeUnmount(() => {
               上传
             </button>
             <button
-              ref="uploadCancelEl"
               type="button"
               class="ds-btn ds-btn--secondary ds-btn--sm"
               data-test="strategy-file-upload-cancel"
@@ -1250,7 +1264,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="moveDialog"
+          v-else-if="moveDialog && visibleDialog === 'move'"
           ref="moveDialogEl"
           class="strategy-file-workspace__action-panel"
           role="dialog"
@@ -1294,7 +1308,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="pendingConfirm"
+          v-else-if="pendingConfirm && visibleDialog === 'confirm'"
           ref="confirmDialogEl"
           class="strategy-file-workspace__confirm"
           role="dialog"
@@ -1328,7 +1342,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="pendingUnsaved"
+          v-else-if="pendingUnsaved && visibleDialog === 'unsaved'"
           ref="unsavedDialogEl"
           class="strategy-file-workspace__unsaved"
           role="dialog"
@@ -1431,6 +1445,7 @@ onBeforeUnmount(() => {
                 :strategy-id="strategyId"
                 :tab="tab"
                 :active="activeTabKey === tab.key"
+                :workspace-modal-open="visibleDialog !== null"
                 @dirty-change="onTabDirtyChange(tab.key, $event)"
               />
             </div>
