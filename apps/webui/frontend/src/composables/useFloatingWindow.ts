@@ -19,15 +19,19 @@
  *
  * 见 `floatingWindow.positionKeyFor`：按**窗口尺寸档位**（base/sm/md/lg/xl）分键，
  * 不做跨设备同步（票面明确），因此只落 localStorage。#1174 追加同口径的尺寸记忆
- * （`floatingWindow.sizeKeyFor`，键带 `:size:` 段），与位置记忆互不覆盖。
+ * （`floatingWindow.sizeKeyFor`，键带 `:size:` 段），与位置记忆互不覆盖；#1313 再追加
+ * 同口径的最大化状态记忆（`floatingWindow.maximizedKeyFor`，键带 `:maximized:` 段）。
  */
 import { ref, computed } from 'vue'
 import {
   defaultPosition,
+  maximizedKeyFor,
+  parseStoredMaximized,
   parseStoredPosition,
   parseStoredSize,
   positionKeyFor,
   serializePosition,
+  serializeStoredMaximized,
   serializeStoredSize,
   sizeKeyFor,
   type FloatingTier,
@@ -170,6 +174,32 @@ export function rememberSize(tier: FloatingTier, size: Size, storageScope?: stri
   writeStoredSize(tier, size, storageScope)
 }
 
+/**
+ * 首次打开时的最大化状态（#1313）：优先本档位记忆，否则 false。
+ *
+ * 与位置 / 尺寸记忆同规则（scope + 档位独立键）；空 scope 回退默认前缀，脏值或
+ * localStorage 不可用均由 `parseStoredMaximized` / `readStoredJson` 安全回落 false。
+ */
+export function initialMaximized(tier: FloatingTier, storageScope?: string): boolean {
+  return readStoredJson(
+    maximizedKeyFor(tier, storagePrefixFor(storageScope)),
+    parseStoredMaximized,
+  ) ?? false
+}
+
+/**
+ * 记住当前档位的最大化状态（#1313 最大化 / 还原 / 重置时调用）。
+ *
+ * 与 `rememberPosition` / `rememberSize` 对称：只落 localStorage，按 scope + 档位隔离，
+ * 不触碰位置 / 尺寸记忆键；写失败静默（记忆是增强，不是功能前提）。
+ */
+export function rememberMaximized(tier: FloatingTier, maximized: boolean, storageScope?: string): void {
+  writeStoredJson(
+    maximizedKeyFor(tier, storagePrefixFor(storageScope)),
+    serializeStoredMaximized(maximized),
+  )
+}
+
 export function useFloatingWindow() {
   const isOpen = computed(() => open.value)
 
@@ -192,6 +222,7 @@ export function resetFloatingWindowForTest(): void {
       for (const tier of ['base', 'sm', 'md', 'lg', 'xl'] as FloatingTier[]) {
         localStorage.removeItem(positionKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX))
         localStorage.removeItem(sizeKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX))
+        localStorage.removeItem(maximizedKeyFor(tier, FLOATING_WINDOW_STORAGE_PREFIX))
       }
     } catch {
       /* ignore */

@@ -1,9 +1,11 @@
-import { api } from './client'
+import { api, requestBlob } from './client'
 import type {
   StrategyConfigSaveBody, StrategyConfigSaveResponse, StrategyConsoleConfig, StrategyCreateBody,
-  StrategyFileKind, StrategyFileResponse, StrategyItem, StrategyConsoleInputBody,
-  StrategyConsoleIoResponse,
+  StrategyFileKind, StrategyFileResponse, StrategyFileStatResponse, StrategyItem,
+  StrategyConsoleInputBody, StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
+  StrategyWorkspaceContentResponse, StrategyWorkspaceListResponse,
+  StrategyWorkspaceStatResponse,
 } from '@/types/api'
 
 export interface StrategyListResponse {
@@ -22,6 +24,32 @@ export interface StrategyControlResponse {
   ok: true
 }
 
+export interface StrategyFilesQuery {
+  /** 根相对 POSIX 路径；缺省 / 空串 = 根目录 */
+  path?: string
+  showHidden?: boolean
+}
+
+export interface StrategyFilesContentQuery {
+  path: string
+  offset?: number
+  limit?: number
+  /** 日志尾部字节数（1..1048576，按行对齐）；仅日志文件使用 */
+  tail?: number
+}
+
+function strategyFilesQuery(
+  params: Record<string, string | number | boolean | undefined>,
+): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined) continue
+    search.set(key, String(value))
+  }
+  const query = search.toString()
+  return query ? `?${query}` : ''
+}
+
 // 策略管理 REST 端点（契约 rest §2.14）：
 // - GET    /api/strategies         任意已认证：全部已注册策略（含 enabled=false），按 name 升序
 // - POST   /api/strategies         admin：202 {request_id}，结果经 WS strategy_register_result
@@ -29,6 +57,10 @@ export interface StrategyControlResponse {
 // - POST   /api/strategies/{id}/start、POST .../stop、DELETE /api/strategies/{id}
 //          admin：200 {ok:true} 只表示已写事件通道，生效以 WS process_config / process_status 镜像为准
 // - GET    /api/strategies/{id}/file?kind=entry_source|config|readme    admin：只读查看登记文件
+// - GET    /api/strategies/{id}/file/stat?kind=、/file/download?kind=      admin：旧快捷入口映射（#1313）
+// - GET    /api/strategies/{id}/files?path=&show_hidden=、/files/stat?path=、
+//          /files/content?path=、/files/download?path=                     admin：策略文件工作区（#1313）
+// - GET    /api/strategies/{id}/logs/download?name=                        admin：日志完整文件下载（#1313）
 // - PUT    /api/strategies/{id}/config                                 admin：内容 + etag 保存（#1009）
 // - GET    /api/strategies/{id}/logs                                   admin：列出 logs_dir 下 *.log
 // - GET    /api/strategies/{id}/logs/content?name=<file>               admin：读取指定 *.log 内容
@@ -54,6 +86,49 @@ export const strategiesApi = {
     api.get<StrategyFileResponse>(
       `/api/strategies/${encodeURIComponent(id)}/file?kind=${encodeURIComponent(kind)}`,
     ),
+  /** 旧快捷入口：登记文件元数据（形状同工作区 stat；文本带 etag / encoding / line_ending） */
+  fileStat: (id: string, kind: StrategyFileKind) =>
+    api.get<StrategyFileStatResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/file/stat?kind=${encodeURIComponent(kind)}`,
+    ),
+  /** 旧快捷入口：登记文件原始字节下载（admin；失败按 ApiError，如 file_forbidden） */
+  fileDownload: (id: string, kind: StrategyFileKind) =>
+    requestBlob(
+      `/api/strategies/${encodeURIComponent(id)}/file/download?kind=${encodeURIComponent(kind)}`,
+    ),
+  /** 策略文件工作区：列目录（缺省根；隐藏文件默认不列） */
+  files: (
+    id: string,
+    opts?: StrategyFilesQuery,
+  ) => {
+    const query = strategyFilesQuery({
+      path: opts?.path ?? '',
+      show_hidden: opts?.showHidden ? '1' : '0',
+    })
+    return api.get<StrategyWorkspaceListResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files${query}`,
+    )
+  },
+  /** 策略文件工作区：单个文件 / 目录元数据（文本带 etag / encoding / line_ending） */
+  filesStat: (id: string, path: string) =>
+    api.get<StrategyWorkspaceStatResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/stat${strategyFilesQuery({ path })}`,
+    ),
+  /** 策略文件工作区：读取文本内容（日志尾部 / 分段 / 其它文本 ≤1 MiB） */
+  filesContent: (id: string, opts: StrategyFilesContentQuery) =>
+    api.get<StrategyWorkspaceContentResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/content${strategyFilesQuery({
+        path: opts.path,
+        offset: opts.offset,
+        limit: opts.limit,
+        tail: opts.tail,
+      })}`,
+    ),
+  /** 策略文件工作区：原始字节流式下载（admin；失败按 ApiError，如 range_not_satisfiable） */
+  filesDownload: (id: string, path: string) =>
+    requestBlob(
+      `/api/strategies/${encodeURIComponent(id)}/files/download${strategyFilesQuery({ path })}`,
+    ),
   saveConfig: (id: string, body: StrategyConfigSaveBody) =>
     api.put<StrategyConfigSaveResponse>(
       `/api/strategies/${encodeURIComponent(id)}/config`, body,
@@ -63,6 +138,11 @@ export const strategiesApi = {
   logContent: (id: string, name: string) =>
     api.get<StrategyLogContentResponse>(
       `/api/strategies/${encodeURIComponent(id)}/logs/content?name=${encodeURIComponent(name)}`,
+    ),
+  /** 日志完整文件下载（admin；失败按 ApiError，如 log_not_found / file_forbidden） */
+  logsDownload: (id: string, name: string) =>
+    requestBlob(
+      `/api/strategies/${encodeURIComponent(id)}/logs/download?name=${encodeURIComponent(name)}`,
     ),
   /**
    * 策略控制台保留配置（#1011，契约 rest §2.14「策略控制台保留配置」）：

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -166,6 +167,344 @@ bool extract_console_config(const nlohmann::json& body, nlohmann::json& out) {
             }
             out[key] = value;
         }
+    }
+    return true;
+}
+
+/// 策略 `enabled` 字段：非 bool / 缺失按 false（契约 rest §2.14）。
+bool strategy_enabled_flag(const nlohmann::json& config) {
+    const auto it = config.find("enabled");
+    return it != config.end() && it->is_boolean() && it->get<bool>();
+}
+
+/// 策略 `restart_pending` 字段：status 缺失 / 非对象 / 字段缺失或非 bool 按 false。
+bool strategy_restart_pending_flag(const ProcessMirror* mirror, const std::string& id) {
+    if (mirror == nullptr) {
+        return false;
+    }
+    if (const auto status = mirror->get_status_json(id);
+        status.has_value() && status->is_object()) {
+        if (const auto it = status->find("restart_pending");
+            it != status->end() && it->is_boolean()) {
+            return it->get<bool>();
+        }
+    }
+    return false;
+}
+
+/// 工作区权限状态机（契约 rest §2.14 / ADR 0099 决策 4）：
+/// `writable` 当且仅当 `(!enabled && state == "Stopped")` 或
+/// `(state == "Crashed" && !restart_pending)`；其余为 `read_only`。
+bool strategy_workspace_writable(const nlohmann::json& config,
+                                 const ProcessMirror* mirror,
+                                 const std::string& id) {
+    const bool enabled = strategy_enabled_flag(config);
+    const std::string state = strategy_status_state(mirror, id);
+    const bool restart_pending = strategy_restart_pending_flag(mirror, id);
+    return (!enabled && state == "Stopped") || (state == "Crashed" && !restart_pending);
+}
+
+/// 策略条目登记的根内 / 根外路径（规范化后；未登记 / 非法字段为空）。
+struct WorkspaceRegisteredPaths {
+    std::filesystem::path exe;
+    std::filesystem::path config;
+    std::filesystem::path readme;
+    std::filesystem::path logs;
+};
+
+WorkspaceRegisteredPaths collect_registered_paths(const nlohmann::json& config,
+                                                  const std::filesystem::path& configs_dir) {
+    WorkspaceRegisteredPaths paths;
+    const std::string exe = strategy_json_string(config, "exe");
+    if (!exe.empty()) {
+        paths.exe = platform::normalize_strategy_path(std::filesystem::path(exe));
+    }
+    const auto config_resolved =
+        resolve_strategy_file_path(config, StrategyFileKind::Config, configs_dir);
+    if (config_resolved.status == StrategyPathStatus::Ok) {
+        paths.config = config_resolved.path;
+    }
+    const auto readme_resolved =
+        resolve_strategy_file_path(config, StrategyFileKind::Readme, configs_dir);
+    if (readme_resolved.status == StrategyPathStatus::Ok) {
+        paths.readme = readme_resolved.path;
+    }
+    const auto logs_resolved = resolve_strategy_logs_dir_path(config, configs_dir);
+    if (logs_resolved.status == StrategyPathStatus::Ok) {
+        paths.logs = logs_resolved.path;
+    }
+    return paths;
+}
+
+bool registered_contains(const WorkspaceRegisteredPaths& paths,
+                         const std::filesystem::path& normalized) {
+    if (normalized.empty()) {
+        return false;
+    }
+    return normalized == paths.exe || normalized == paths.config || normalized == paths.readme ||
+           normalized == paths.logs;
+}
+
+/// 规范化路径在根内的根相对 POSIX 路径（根自身为 ""）；根外返回 nullopt。
+std::optional<std::string> relative_in_root(const std::filesystem::path& normalized,
+                                            const std::filesystem::path& root_norm) {
+    if (normalized.empty() || root_norm.empty() || !platform::path_within(normalized, root_norm)) {
+        return std::nullopt;
+    }
+    if (normalized == root_norm) {
+        return std::string();
+    }
+    const auto relative = normalized.lexically_relative(root_norm);
+    if (relative.empty()) {
+        return std::nullopt;
+    }
+    return relative.generic_string();
+}
+
+nlohmann::json make_shortcut_json(const char* key,
+                                  const char* label,
+                                  const char* kind,
+                                  const std::filesystem::path& target_norm,
+                                  const std::filesystem::path& root_norm) {
+    nlohmann::json item = nlohmann::json::object();
+    item["key"] = key;
+    item["label"] = label;
+    item["kind"] = kind;
+    item["registered"] = true;
+    const auto relative = relative_in_root(target_norm, root_norm);
+    if (relative.has_value()) {
+        item["in_root"] = true;
+        item["path"] = *relative;
+    } else {
+        item["in_root"] = false;
+    }
+    return item;
+}
+
+/// 工作区快捷入口（契约 rest §2.14：仅已登记项出现，entry_source 恒有；根外不返回绝对路径）。
+nlohmann::json build_shortcuts_json(const nlohmann::json& config,
+                                    const std::filesystem::path& root_norm,
+                                    const std::filesystem::path& configs_dir) {
+    const auto registered = collect_registered_paths(config, configs_dir);
+    nlohmann::json shortcuts = nlohmann::json::array();
+    shortcuts.push_back(
+        make_shortcut_json("entry_source", "入口源码", "file", registered.exe, root_norm));
+    if (!strategy_json_string(config, "config_path").empty()) {
+        shortcuts.push_back(
+            make_shortcut_json("config", "配置", "file", registered.config, root_norm));
+    }
+    if (!strategy_json_string(config, "readme_path").empty()) {
+        shortcuts.push_back(
+            make_shortcut_json("readme", "简介", "file", registered.readme, root_norm));
+    }
+    if (!strategy_json_string(config, "logs_dir").empty()) {
+        shortcuts.push_back(
+            make_shortcut_json("logs", "日志", "log_dir", registered.logs, root_norm));
+    }
+    return shortcuts;
+}
+
+struct WorkspaceEntryBuild {
+    nlohmann::json json;
+    bool regular = false;
+    bool text = false;
+    StrategyFileProbe probe;
+};
+
+/// 组装工作区 / 快捷入口 entry（契约 rest §2.14）：
+/// - 目录 / symlink：`editable:false` + `read_only_reason:"not_text"`；
+/// - 普通文件 editable / read_only_reason 优先级：入口 exe（`entry_exe`）→ 二进制
+///   （`binary`）→ 文本 >1 MiB（`too_large`）→ 只读态（`state_protected`）→ 可编辑
+///   （不出现 reason）。
+std::optional<WorkspaceEntryBuild> build_workspace_entry(
+    const std::filesystem::path& target_norm,
+    const std::string& name,
+    const std::optional<std::string>& relative_path,
+    bool registered,
+    bool writable,
+    const std::filesystem::path& exe_norm,
+    bool with_text_prefix) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(target_norm, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    const auto type = status.type();
+    nlohmann::json entry = nlohmann::json::object();
+    entry["name"] = name;
+    if (relative_path.has_value()) {
+        entry["path"] = *relative_path;
+    }
+    entry["registered"] = registered;
+    if (type == std::filesystem::file_type::symlink) {
+        entry["type"] = "symlink";
+        entry["editable"] = false;
+        entry["read_only_reason"] = "not_text";
+        WorkspaceEntryBuild build;
+        build.json = std::move(entry);
+        return build;
+    }
+    if (type == std::filesystem::file_type::directory) {
+        entry["type"] = "directory";
+        entry["editable"] = false;
+        entry["read_only_reason"] = "not_text";
+        const std::string mtime = format_strategy_file_mtime(target_norm);
+        if (!mtime.empty()) {
+            entry["mtime"] = mtime;
+        }
+        WorkspaceEntryBuild build;
+        build.json = std::move(entry);
+        return build;
+    }
+    if (type != std::filesystem::file_type::regular) {
+        return std::nullopt;
+    }
+    StrategyFileProbe probe = probe_strategy_regular_file(target_norm, with_text_prefix);
+    if (!probe.ok) {
+        return std::nullopt;
+    }
+    const bool is_exe = !exe_norm.empty() && target_norm == exe_norm;
+    const bool is_log = name.size() >= 4 && name.ends_with(".log");
+    std::string reason;
+    bool editable = false;
+    if (is_exe) {
+        reason = "entry_exe";
+    } else if (!probe.is_text) {
+        reason = "binary";
+    } else if (probe.size > static_cast<std::uint64_t>(kStrategyFileReadLimit)) {
+        reason = "too_large";
+    } else if (!writable) {
+        reason = "state_protected";
+    } else {
+        editable = true;
+    }
+    entry["type"] = "file";
+    entry["size"] = probe.size;
+    entry["mtime"] = format_strategy_file_mtime(target_norm);
+    entry["text"] = probe.is_text;
+    entry["binary"] = !probe.is_text;
+    entry["is_log"] = is_log;
+    entry["executable"] = platform::is_executable_file(target_norm);
+    entry["editable"] = editable;
+    if (!reason.empty()) {
+        entry["read_only_reason"] = reason;
+    }
+    WorkspaceEntryBuild build;
+    build.json = std::move(entry);
+    build.regular = true;
+    build.text = probe.is_text;
+    build.probe = std::move(probe);
+    return build;
+}
+
+/// stat / content 对文本普通文件追加 `etag` / `encoding` / `line_ending`。
+void append_text_metadata(nlohmann::json& entry, const StrategyFileProbe& probe) {
+    entry["etag"] =
+        derive_strategy_file_etag(probe.size, probe.mtime_sec, probe.mtime_nsec, probe.text_prefix);
+    entry["encoding"] = "utf-8";
+    entry["line_ending"] =
+        std::string(strategy_line_ending_name(detect_strategy_line_ending(probe.text_prefix)));
+}
+
+std::string root_directory_name(const std::filesystem::path& root_norm) {
+    const std::string name = root_norm.filename().string();
+    return name.empty() ? root_norm.string() : name;
+}
+
+bool logs_dir_in_system_data(const std::filesystem::path& logs_dir,
+                             const std::filesystem::path& configs_dir,
+                             const std::filesystem::path& home_dir) {
+    return is_strategy_system_data_path(platform::normalize_strategy_path(logs_dir), configs_dir,
+                                        home_dir);
+}
+
+enum class LogTargetStatus { Ok, NotRegistered, InvalidName, Forbidden };
+
+struct LogTargetLookup {
+    LogTargetStatus status = LogTargetStatus::NotRegistered;
+    std::filesystem::path target;
+};
+
+/// 日志目标预检顺序（契约 rest §2.14）：logs_dir 未登记 404 → name 非法 400 →
+/// logs_dir 非法（含系统数据目录）403 → 目标越界 / 系统配置 / 系统数据目录 / 入口文件 403。
+LogTargetLookup lookup_log_target(const nlohmann::json& config,
+                                  const std::string& name,
+                                  const std::filesystem::path& configs_dir,
+                                  const std::filesystem::path& home_dir) {
+    LogTargetLookup lookup;
+    const auto logs_dir = resolve_strategy_logs_dir_path(config, configs_dir);
+    if (logs_dir.status == StrategyPathStatus::NotRegistered) {
+        lookup.status = LogTargetStatus::NotRegistered;
+        return lookup;
+    }
+    if (!is_valid_strategy_log_name(name)) {
+        lookup.status = LogTargetStatus::InvalidName;
+        return lookup;
+    }
+    if (logs_dir.status == StrategyPathStatus::Forbidden ||
+        logs_dir_in_system_data(logs_dir.path, configs_dir, home_dir)) {
+        lookup.status = LogTargetStatus::Forbidden;
+        return lookup;
+    }
+    const auto target_raw = logs_dir.path / std::filesystem::path(name);
+    const auto target_norm = platform::normalize_strategy_path(target_raw);
+    const auto dir_norm = platform::normalize_strategy_path(logs_dir.path);
+    bool forbidden = target_norm == dir_norm || !platform::path_within(target_norm, dir_norm) ||
+                     platform::is_system_config_path(target_norm, configs_dir) ||
+                     is_strategy_system_data_path(target_norm, configs_dir, home_dir);
+    if (!forbidden) {
+        const std::string exe = strategy_json_string(config, "exe");
+        forbidden = !exe.empty() &&
+                    target_norm == platform::normalize_strategy_path(std::filesystem::path(exe));
+    }
+    if (forbidden) {
+        lookup.status = LogTargetStatus::Forbidden;
+        return lookup;
+    }
+    lookup.status = LogTargetStatus::Ok;
+    lookup.target = target_norm;
+    return lookup;
+}
+
+struct WorkspaceContentQuery {
+    bool has_offset = false;
+    bool has_limit = false;
+    bool has_tail = false;
+    std::uint64_t offset = 0;
+    std::size_t limit = kStrategyFileReadLimit;
+    std::size_t tail = kStrategyLogTailLimit;
+};
+
+/// 解析 `GET .../files/content` 查询参数形状：offset 非负十进制、limit/tail 1..1048576、
+/// tail 不得与 offset/limit 同时出现；形状非法返回 false（400 `invalid_body`）。
+bool parse_workspace_content_query(const drogon::HttpRequestPtr& req, WorkspaceContentQuery& out) {
+    const auto& params = req->getParameters();
+    std::uint64_t value = 0;
+    if (const auto it = params.find("offset"); it != params.end()) {
+        if (!parse_strategy_uint64_decimal(it->second, value)) {
+            return false;
+        }
+        out.has_offset = true;
+        out.offset = value;
+    }
+    if (const auto it = params.find("limit"); it != params.end()) {
+        if (!parse_strategy_uint64_decimal(it->second, value) || value < 1 ||
+            value > static_cast<std::uint64_t>(kStrategyFileSegmentLimit)) {
+            return false;
+        }
+        out.has_limit = true;
+        out.limit = static_cast<std::size_t>(value);
+    }
+    if (const auto it = params.find("tail"); it != params.end()) {
+        if (!parse_strategy_uint64_decimal(it->second, value) || value < 1 ||
+            value > static_cast<std::uint64_t>(kStrategyFileSegmentLimit)) {
+            return false;
+        }
+        out.has_tail = true;
+        out.tail = static_cast<std::size_t>(value);
+    }
+    if (out.has_tail && (out.has_offset || out.has_limit)) {
+        return false;
     }
     return true;
 }
@@ -431,19 +770,32 @@ void StrategyCtrl::read_file(const drogon::HttpRequestPtr& req,
         callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
         return;
     }
-    const auto read = read_strategy_file(resolved.path, *kind);
-    if (read.status == StrategyFileReadStatus::TooLarge) {
+    if (strategy_registered_file_has_symlink_component(*config, *kind)) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    StrategyFileProbe probe = probe_strategy_regular_file(resolved.path, /*with_text_prefix=*/true);
+    if (!probe.ok) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    if (*kind == StrategyFileKind::Config &&
+        probe.size > static_cast<std::uint64_t>(kStrategyFileReadLimit)) {
         callback(error_with_code(drogon::k413RequestEntityTooLarge, "config too large",
                                  "config_too_large"));
         return;
     }
-    if (read.status != StrategyFileReadStatus::Ok) {
-        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+    if (!probe.is_text) {
+        callback(error_with_code(drogon::k400BadRequest, "not text file", "not_text_file"));
         return;
     }
-    nlohmann::json body = {{"content", read.content}, {"truncated", read.truncated}};
+    // config ≤1 MiB 时 text_prefix 为全文；其它 kind >1 MiB 为按 UTF-8 边界对齐的前 1 MiB。
+    const bool truncated = *kind != StrategyFileKind::Config &&
+                           static_cast<std::uint64_t>(probe.text_prefix.size()) < probe.size;
+    nlohmann::json body = {{"content", probe.text_prefix}, {"truncated", truncated}};
     if (*kind == StrategyFileKind::Config) {
-        body["etag"] = read.etag;
+        body["etag"] = derive_strategy_file_etag(probe.size, probe.mtime_sec, probe.mtime_nsec,
+                                                 probe.text_prefix);
     }
     callback(json_response(drogon::k200OK, body));
 }
@@ -466,7 +818,9 @@ void StrategyCtrl::list_logs(const drogon::HttpRequestPtr& req,
             error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
         return;
     }
-    if (logs_dir.status == StrategyPathStatus::Forbidden) {
+    if (logs_dir.status == StrategyPathStatus::Forbidden ||
+        logs_dir_in_system_data(logs_dir.path, dztrader::paths::configs(),
+                                dztrader::paths::home())) {
         callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
         return;
     }
@@ -619,44 +973,507 @@ void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,
         callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
         return;
     }
-    const auto logs_dir = resolve_strategy_logs_dir_path(*config, dztrader::paths::configs());
-    // 顺序：logs_dir 未登记 404 → name 非法 400 → logs_dir 自身非法 403（契约 rest §2.14）。
-    if (logs_dir.status == StrategyPathStatus::NotRegistered) {
+    const std::string name = req->getParameter("name");
+    const auto lookup =
+        lookup_log_target(*config, name, dztrader::paths::configs(), dztrader::paths::home());
+    switch (lookup.status) {
+        case LogTargetStatus::NotRegistered:
+            callback(error_with_code(drogon::k404NotFound, "file not registered",
+                                     "file_not_registered"));
+            return;
+        case LogTargetStatus::InvalidName:
+            callback(
+                error_with_code(drogon::k400BadRequest, "invalid log name", "invalid_log_name"));
+            return;
+        case LogTargetStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case LogTargetStatus::Ok:
+            break;
+    }
+    const auto tail = read_strategy_file_tail(lookup.target, kStrategyLogTailLimit);
+    if (!tail.ok) {
+        callback(error_with_code(drogon::k404NotFound, "log not found", "log_not_found"));
+        return;
+    }
+    callback(json_response(drogon::k200OK, nlohmann::json{{"content", tail.content},
+                                                          {"truncated", tail.offset > 0},
+                                                          {"offset", tail.offset},
+                                                          {"length", tail.length},
+                                                          {"size", tail.file_size}}));
+}
+
+// ---------------------------------------------------------------------------
+// 策略文件工作区只读端点（admin；契约 rest §2.14 / ADR 0099，issue #1313）
+// ---------------------------------------------------------------------------
+
+void StrategyCtrl::list_workspace_files(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    // 查询形状先于路径校验：show_hidden 缺省 / 空 / "0" / "1"，其它 400 invalid_body。
+    bool show_hidden = false;
+    const auto& params = req->getParameters();
+    if (const auto it = params.find("show_hidden"); it != params.end() && !it->second.empty()) {
+        if (it->second == "1") {
+            show_hidden = true;
+        } else if (it->second != "0") {
+            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+            return;
+        }
+    }
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const auto resolved =
+        resolve_strategy_workspace_path(*config, req->getParameter("path"), configs_dir, home_dir);
+    switch (resolved.status) {
+        case StrategyWorkspacePathStatus::InvalidPath:
+            callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+            return;
+        case StrategyWorkspacePathStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case StrategyWorkspacePathStatus::NotFound:
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        case StrategyWorkspacePathStatus::Ok:
+            break;
+    }
+    std::error_code kind_ec;
+    if (!std::filesystem::is_directory(resolved.normalized, kind_ec)) {
+        // 列目录目标指向已存在非目录（文件 / 特殊项）：路径参数非法（实现约定，写测固定）。
+        callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+        return;
+    }
+    const auto registered = collect_registered_paths(*config, configs_dir);
+    const bool writable = strategy_workspace_writable(*config, process_mirror_.get(), id);
+    std::vector<std::pair<std::string, nlohmann::json>> collected;
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(resolved.normalized, iter_ec), end;
+         !iter_ec && it != end; it.increment(iter_ec)) {
+        const auto& dentry = *it;
+        const std::string name = dentry.path().filename().string();
+        if (!show_hidden && !name.empty() && name.front() == '.') {
+            continue;
+        }
+        std::error_code status_ec;
+        const auto entry_status = dentry.symlink_status(status_ec);
+        if (status_ec) {
+            continue;
+        }
+        const auto type = entry_status.type();
+        if (type != std::filesystem::file_type::symlink &&
+            type != std::filesystem::file_type::regular &&
+            type != std::filesystem::file_type::directory) {
+            continue;  // 跳过 FIFO / 设备 / 未知特殊项
+        }
+        const auto entry_path = resolved.normalized / std::filesystem::path(name);
+        if (type != std::filesystem::file_type::symlink &&
+            (is_strategy_system_data_path(entry_path, configs_dir, home_dir) ||
+             platform::is_system_config_path(entry_path, configs_dir))) {
+            continue;  // 系统数据目录 / 系统配置文件条目不展示
+        }
+        const std::string rel_path =
+            resolved.relative.empty() ? name : resolved.relative + "/" + name;
+        const bool is_registered = registered_contains(registered, entry_path);
+        auto built = build_workspace_entry(entry_path, name, std::optional<std::string>(rel_path),
+                                           is_registered, writable, registered.exe,
+                                           /*with_text_prefix=*/false);
+        if (!built.has_value()) {
+            continue;
+        }
+        collected.emplace_back(name, std::move(built->json));
+    }
+    if (iter_ec) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    std::sort(collected.begin(), collected.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    nlohmann::json entries = nlohmann::json::array();
+    for (auto& item : collected) {
+        entries.push_back(std::move(item.second));
+    }
+    nlohmann::json body = nlohmann::json::object();
+    body["path"] = resolved.relative;
+    body["state"] = writable ? "writable" : "read_only";
+    body["shortcuts"] = build_shortcuts_json(*config, resolved.root_norm, configs_dir);
+    body["entries"] = std::move(entries);
+    callback(json_response(drogon::k200OK, body));
+}
+
+void StrategyCtrl::stat_workspace_file(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const auto resolved =
+        resolve_strategy_workspace_path(*config, req->getParameter("path"), configs_dir, home_dir);
+    switch (resolved.status) {
+        case StrategyWorkspacePathStatus::InvalidPath:
+            callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+            return;
+        case StrategyWorkspacePathStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case StrategyWorkspacePathStatus::NotFound:
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        case StrategyWorkspacePathStatus::Ok:
+            break;
+    }
+    const auto registered = collect_registered_paths(*config, configs_dir);
+    const bool writable = strategy_workspace_writable(*config, process_mirror_.get(), id);
+    const bool is_root = resolved.relative.empty();
+    const std::string name =
+        is_root ? root_directory_name(resolved.root_norm) : resolved.normalized.filename().string();
+    const bool is_registered = registered_contains(registered, resolved.normalized);
+    auto built = build_workspace_entry(resolved.normalized, name,
+                                       std::optional<std::string>(resolved.relative), is_registered,
+                                       writable, registered.exe, /*with_text_prefix=*/true);
+    if (!built.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    if (built->regular && built->text) {
+        append_text_metadata(built->json, built->probe);
+    }
+    callback(json_response(drogon::k200OK, built->json));
+}
+
+void StrategyCtrl::read_workspace_content(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    WorkspaceContentQuery query;
+    if (!parse_workspace_content_query(req, query)) {
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const auto configs_dir = dztrader::paths::configs();
+    const auto home_dir = dztrader::paths::home();
+    const auto resolved =
+        resolve_strategy_workspace_path(*config, req->getParameter("path"), configs_dir, home_dir);
+    switch (resolved.status) {
+        case StrategyWorkspacePathStatus::InvalidPath:
+            callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+            return;
+        case StrategyWorkspacePathStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case StrategyWorkspacePathStatus::NotFound:
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        case StrategyWorkspacePathStatus::Ok:
+            break;
+    }
+    const auto norm = resolved.normalized;
+    std::error_code status_ec;
+    const auto target_status = std::filesystem::symlink_status(norm, status_ec);
+    if (status_ec || target_status.type() != std::filesystem::file_type::regular) {
+        callback(error_with_code(drogon::k400BadRequest, "not text file", "not_text_file"));
+        return;
+    }
+    const std::string name = norm.filename().string();
+    const bool is_log = name.size() >= 4 && name.ends_with(".log");
+    if (query.has_tail && !is_log) {
+        // tail 仅对日志文件（文件名 .log）有效。
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    StrategyFileProbe probe = probe_strategy_regular_file(norm, /*with_text_prefix=*/true);
+    if (!probe.ok) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    const auto registered = collect_registered_paths(*config, configs_dir);
+    const bool is_config_target = !registered.config.empty() && norm == registered.config;
+    if (is_config_target && probe.size > static_cast<std::uint64_t>(kStrategyFileReadLimit)) {
+        // 登记配置 >1 MiB：大小优先于二进制嗅探，不得截断后供编辑。
+        callback(error_with_code(drogon::k413RequestEntityTooLarge, "config too large",
+                                 "config_too_large"));
+        return;
+    }
+    if (!probe.is_text) {
+        callback(error_with_code(drogon::k400BadRequest, "not text file", "not_text_file"));
+        return;
+    }
+
+    std::string content;
+    std::string mode;
+    std::uint64_t offset = 0;
+    bool truncated = false;
+    if (query.has_tail) {
+        auto tail = read_strategy_file_tail(norm, query.tail);
+        if (!tail.ok) {
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        }
+        offset = tail.offset;
+        content = std::move(tail.content);
+        mode = "tail";
+        truncated = offset > 0;
+    } else if (query.has_offset || query.has_limit) {
+        const std::uint64_t request_offset = query.has_offset ? query.offset : 0;
+        const std::size_t request_limit = query.has_limit ? query.limit : kStrategyFileReadLimit;
+        auto segment = read_strategy_file_segment(norm, request_offset, request_limit);
+        if (!segment.ok) {
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        }
+        offset = segment.offset;
+        content = std::move(segment.content);
+        mode = "segment";
+        const std::uint64_t length = static_cast<std::uint64_t>(content.size());
+        truncated = offset > 0 || offset + length < probe.size;
+    } else if (is_log) {
+        auto tail = read_strategy_file_tail(norm, kStrategyLogTailLimit);
+        if (!tail.ok) {
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        }
+        offset = tail.offset;
+        content = std::move(tail.content);
+        mode = "tail";
+        truncated = offset > 0;
+    } else {
+        content = probe.text_prefix;
+        offset = 0;
+        mode = "full";
+        truncated = static_cast<std::uint64_t>(content.size()) < probe.size;
+    }
+    const std::uint64_t length = static_cast<std::uint64_t>(content.size());
+    nlohmann::json body = nlohmann::json::object();
+    body["content"] = content;
+    body["mode"] = mode;
+    body["offset"] = offset;
+    body["length"] = length;
+    body["size"] = probe.size;
+    body["truncated"] = truncated;
+    body["etag"] =
+        derive_strategy_file_etag(probe.size, probe.mtime_sec, probe.mtime_nsec, probe.text_prefix);
+    body["encoding"] = "utf-8";
+    body["line_ending"] =
+        std::string(strategy_line_ending_name(detect_strategy_line_ending(probe.text_prefix)));
+    callback(json_response(drogon::k200OK, body));
+}
+
+void StrategyCtrl::download_workspace_file(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto resolved = resolve_strategy_workspace_path(
+        *config, req->getParameter("path"), dztrader::paths::configs(), dztrader::paths::home());
+    switch (resolved.status) {
+        case StrategyWorkspacePathStatus::InvalidPath:
+            callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+            return;
+        case StrategyWorkspacePathStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case StrategyWorkspacePathStatus::NotFound:
+            callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+            return;
+        case StrategyWorkspacePathStatus::Ok:
+            break;
+    }
+    std::error_code ec;
+    const auto status = std::filesystem::status(resolved.normalized, ec);
+    if (ec || status.type() != std::filesystem::file_type::regular) {
+        // 下载目录 / 特殊项按目标不存在处理（实现约定，写测固定）。
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    const auto size = std::filesystem::file_size(resolved.normalized, ec);
+    if (ec) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    callback(make_strategy_download_response(req, resolved.normalized,
+                                             static_cast<std::uint64_t>(size),
+                                             resolved.normalized.filename().string()));
+}
+
+void StrategyCtrl::stat_registered_file(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto kind = parse_strategy_file_kind(req->getParameter("kind"));
+    if (!kind.has_value()) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid file kind", "invalid_file_kind"));
+        return;
+    }
+    const auto configs_dir = dztrader::paths::configs();
+    const auto resolved = resolve_strategy_file_path(*config, *kind, configs_dir);
+    if (resolved.status == StrategyPathStatus::NotRegistered) {
         callback(
             error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
         return;
     }
+    if (resolved.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    if (strategy_registered_file_has_symlink_component(*config, *kind)) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    const auto root_norm = strategy_workspace_root(*config);
+    const auto registered = collect_registered_paths(*config, configs_dir);
+    const bool writable = strategy_workspace_writable(*config, process_mirror_.get(), id);
+    const std::string name = resolved.path.filename().string();
+    std::optional<std::string> relative;
+    if (const auto in_root = relative_in_root(resolved.path, root_norm); in_root.has_value()) {
+        relative = *in_root;
+    }
+    auto built = build_workspace_entry(resolved.path, name, relative, /*registered=*/true, writable,
+                                       registered.exe, /*with_text_prefix=*/true);
+    if (!built.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    if (built->regular && built->text) {
+        append_text_metadata(built->json, built->probe);
+    }
+    callback(json_response(drogon::k200OK, built->json));
+}
+
+void StrategyCtrl::download_registered_file(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto kind = parse_strategy_file_kind(req->getParameter("kind"));
+    if (!kind.has_value()) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid file kind", "invalid_file_kind"));
+        return;
+    }
+    const auto resolved = resolve_strategy_file_path(*config, *kind, dztrader::paths::configs());
+    if (resolved.status == StrategyPathStatus::NotRegistered) {
+        callback(
+            error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
+        return;
+    }
+    if (resolved.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    if (strategy_registered_file_has_symlink_component(*config, *kind)) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    std::error_code ec;
+    const auto status = std::filesystem::status(resolved.path, ec);
+    if (ec || status.type() != std::filesystem::file_type::regular) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    const auto size = std::filesystem::file_size(resolved.path, ec);
+    if (ec) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    callback(make_strategy_download_response(req, resolved.path, static_cast<std::uint64_t>(size),
+                                             resolved.path.filename().string()));
+}
+
+void StrategyCtrl::download_log(const drogon::HttpRequestPtr& req,
+                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
     const std::string name = req->getParameter("name");
-    if (!is_valid_strategy_log_name(name)) {
-        callback(error_with_code(drogon::k400BadRequest, "invalid log name", "invalid_log_name"));
-        return;
+    const auto lookup =
+        lookup_log_target(*config, name, dztrader::paths::configs(), dztrader::paths::home());
+    switch (lookup.status) {
+        case LogTargetStatus::NotRegistered:
+            callback(error_with_code(drogon::k404NotFound, "file not registered",
+                                     "file_not_registered"));
+            return;
+        case LogTargetStatus::InvalidName:
+            callback(
+                error_with_code(drogon::k400BadRequest, "invalid log name", "invalid_log_name"));
+            return;
+        case LogTargetStatus::Forbidden:
+            callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+            return;
+        case LogTargetStatus::Ok:
+            break;
     }
-    if (logs_dir.status == StrategyPathStatus::Forbidden) {
-        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
-        return;
-    }
-    const auto target_raw = logs_dir.path / std::filesystem::path(name);
-    const auto target_norm = platform::normalize_strategy_path(target_raw);
-    const auto dir_norm = platform::normalize_strategy_path(logs_dir.path);
-    const auto configs = dztrader::paths::configs();
-    bool forbidden = target_norm == dir_norm || !platform::path_within(target_norm, dir_norm) ||
-                     platform::is_system_config_path(target_norm, configs);
-    if (!forbidden) {
-        const std::string exe = strategy_json_string(*config, "exe");
-        forbidden = !exe.empty() &&
-                    target_norm == platform::normalize_strategy_path(std::filesystem::path(exe));
-    }
-    if (forbidden) {
-        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
-        return;
-    }
-    const auto read = read_strategy_file(target_norm, StrategyFileKind::Readme);
-    if (read.status != StrategyFileReadStatus::Ok) {
+    std::error_code ec;
+    const auto status = std::filesystem::status(lookup.target, ec);
+    if (ec || status.type() != std::filesystem::file_type::regular) {
         callback(error_with_code(drogon::k404NotFound, "log not found", "log_not_found"));
         return;
     }
-    callback(json_response(
-        drogon::k200OK, nlohmann::json{{"content", read.content}, {"truncated", read.truncated}}));
+    const auto size = std::filesystem::file_size(lookup.target, ec);
+    if (ec) {
+        callback(error_with_code(drogon::k404NotFound, "log not found", "log_not_found"));
+        return;
+    }
+    callback(make_strategy_download_response(req, lookup.target, static_cast<std::uint64_t>(size),
+                                             name));
 }
 
 // ---------------------------------------------------------------------------
@@ -816,6 +1633,59 @@ void StrategyCtrl::put_console_config(
         payload["max_rows_per_strategy"].get<int64_t>(), payload["max_age_days"].get<int64_t>(),
         payload["max_total_rows"].get<int64_t>(), payload["cleanup_interval_sec"].get<int64_t>());
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
+}
+
+drogon::HttpResponsePtr StrategyCtrl::make_strategy_download_response(
+    const drogon::HttpRequestPtr& req,
+    const std::filesystem::path& normalized_path,
+    std::uint64_t file_size,
+    const std::string& filename) {
+    const std::string range_header = req->getHeader("Range");
+    const bool has_range = !range_header.empty();
+    std::optional<StrategyRangeRequest> range;
+    if (has_range) {
+        range = parse_strategy_range_header(range_header, file_size);
+        if (!range.has_value()) {
+            return error_with_code(drogon::k416RequestedRangeNotSatisfiable,
+                                   "range not satisfiable", "range_not_satisfiable");
+        }
+    }
+    drogon::HttpResponsePtr response;
+    if (file_size == 0) {
+        // 空文件：200 空 body、无 Content-Range（任何 Range 已在上方按 416 拒绝）。
+        response = drogon::HttpResponse::newHttpResponse();
+        response->setBody(std::string());
+    } else if (has_range) {
+        response = drogon::HttpResponse::newFileResponse(
+            normalized_path.string(), static_cast<std::size_t>(range->offset),
+            static_cast<std::size_t>(range->length), /*setContentRange=*/false,
+            /*attachmentFileName=*/"", drogon::CT_APPLICATION_OCTET_STREAM,
+            /*typeString=*/"", nullptr);
+    } else {
+        response = drogon::HttpResponse::newFileResponse(
+            normalized_path.string(), 0, 0, /*setContentRange=*/false,
+            /*attachmentFileName=*/"", drogon::CT_APPLICATION_OCTET_STREAM,
+            /*typeString=*/"", nullptr);
+    }
+    if (!response || (response->getStatusCode() != drogon::k200OK &&
+                      response->getStatusCode() != drogon::k206PartialContent)) {
+        // 打开 / 区间校验在预检后被并发改动：按目标不存在处理。
+        return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
+    }
+    response->setContentTypeCode(drogon::CT_APPLICATION_OCTET_STREAM);
+    response->addHeader("Content-Disposition", "attachment; filename*=UTF-8''" +
+                                                   percent_encode_strategy_filename(filename));
+    response->addHeader("X-Content-Type-Options", "nosniff");
+    response->addHeader("Accept-Ranges", "bytes");
+    if (has_range) {
+        response->setStatusCode(drogon::k206PartialContent);
+        response->addHeader("Content-Range", "bytes " + std::to_string(range->offset) + "-" +
+                                                 std::to_string(range->offset + range->length - 1) +
+                                                 "/" + std::to_string(file_size));
+    } else {
+        response->setStatusCode(drogon::k200OK);
+    }
+    return response;
 }
 
 }  // namespace dztrader::webui

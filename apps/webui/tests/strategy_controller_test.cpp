@@ -1627,6 +1627,7 @@ TEST_F(StrategyControllerTest, ListLogsReturnsOnlyRegularLogFilesSortedWithField
 
 TEST_F(StrategyControllerTest, ReadLogContentSuccessAndOneMiBTruncation) {
     constexpr std::size_t kLimit = 1024 * 1024;
+    constexpr std::size_t kTail = kStrategyLogTailLimit;
     const std::string exe = make_file("stg_demo", true);
     const auto logs = dir_ / "logs";
     std::filesystem::create_directories(logs);
@@ -1644,15 +1645,25 @@ TEST_F(StrategyControllerTest, ReadLogContentSuccessAndOneMiBTruncation) {
     EXPECT_EQ(body.at("content").get<std::string>(), "line1\nline2\n");
     EXPECT_FALSE(body.at("truncated").get<bool>());
     EXPECT_FALSE(body.contains("etag"));
+    EXPECT_EQ(body.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(body.at("length").get<std::size_t>(), 12u);
+    EXPECT_EQ(body.at("size").get<std::size_t>(), 12u);
 
+    // 恰好 1 MiB 的日志按默认尾部 256 KiB（按行对齐）读取。
     req = admin_req();
     req->setParameter("name", "exact.log");
     resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     body = parse_body(resp);
-    EXPECT_FALSE(body.at("truncated").get<bool>());
-    EXPECT_EQ(body.at("content").get<std::string>().size(), kLimit);
+    EXPECT_TRUE(body.at("truncated").get<bool>());
+    const std::string exact_content = body.at("content").get<std::string>();
+    ASSERT_EQ(exact_content.size(), kTail);
+    EXPECT_EQ(exact_content, std::string(kTail, 'E'));
+    EXPECT_EQ(body.at("offset").get<std::size_t>(), kLimit - kTail);
+    EXPECT_EQ(body.at("length").get<std::size_t>(), kTail);
+    EXPECT_EQ(body.at("size").get<std::size_t>(), kLimit);
 
+    // 超过 1 MiB 的日志同样只读尾部 256 KiB（无换行时退回 raw_start）。
     req = admin_req();
     req->setParameter("name", "big.log");
     resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
@@ -1660,8 +1671,12 @@ TEST_F(StrategyControllerTest, ReadLogContentSuccessAndOneMiBTruncation) {
     body = parse_body(resp);
     EXPECT_TRUE(body.at("truncated").get<bool>());
     const std::string content = body.at("content").get<std::string>();
-    ASSERT_EQ(content.size(), kLimit);
-    EXPECT_EQ(std::memcmp(content.data(), over_log.data(), kLimit), 0);
+    ASSERT_EQ(content.size(), kTail);
+    const std::size_t expected_offset = over_log.size() - kTail;
+    EXPECT_EQ(body.at("offset").get<std::size_t>(), expected_offset);
+    EXPECT_EQ(body.at("length").get<std::size_t>(), kTail);
+    EXPECT_EQ(body.at("size").get<std::size_t>(), over_log.size());
+    EXPECT_EQ(std::memcmp(content.data(), over_log.data() + expected_offset, kTail), 0);
 }
 
 TEST_F(StrategyControllerTest, ListAndReadLogsResolveRelativeLogsDirAgainstWorkDirAndExeParent) {
@@ -2921,6 +2936,1645 @@ TEST_F(StrategyControllerTest, ConsoleInputWriteFailureReturns503WithoutCodeAndN
     const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
     EXPECT_FALSE(frame.found);
     EXPECT_TRUE(input_echoes_.empty());
+}
+
+// ============================================================================
+// 策略文件工作区只读端点（契约 rest §2.14 / ADR 0099，issue #1313）
+// ============================================================================
+
+static drogon::HttpRequestPtr with_param(drogon::HttpRequestPtr req,
+                                         const std::string& key,
+                                         const std::string& value) {
+    req->setParameter(key, value);
+    return req;
+}
+
+static void make_workspace_file_executable(const std::string& path) {
+#if !defined(_WIN32)
+    std::error_code ec;
+    std::filesystem::permissions(path,
+                                 std::filesystem::perms::owner_exec |
+                                     std::filesystem::perms::group_exec |
+                                     std::filesystem::perms::others_exec,
+                                 std::filesystem::perm_options::add, ec);
+    EXPECT_FALSE(ec);
+#else
+    (void)path;
+#endif
+}
+
+static bool workspace_default_executable() {
+#if defined(_WIN32)
+    return true;  // Windows 无 POSIX 可执行位：普通文件即视为可执行（platform::is_executable_file）
+#else
+    return false;
+#endif
+}
+
+static const nlohmann::json* find_workspace_entry(const nlohmann::json& body,
+                                                  const std::string& name) {
+    if (!body.contains("entries") || !body.at("entries").is_array()) {
+        return nullptr;
+    }
+    for (const auto& entry : body.at("entries")) {
+        if (entry.value("name", std::string()) == name) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+static std::vector<std::string> workspace_entry_names(const nlohmann::json& body) {
+    std::vector<std::string> names;
+    for (const auto& entry : body.at("entries")) {
+        names.push_back(entry.at("name").get<std::string>());
+    }
+    return names;
+}
+
+TEST_F(StrategyControllerTest, WorkspaceReadOnlyEndpointsAsNonAdminReturn403BeforeTargetAndParams) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    prime_md_source();
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    auto user_path_req = [this](const std::string& path) {
+        auto req = user_req();
+        req->setParameter("path", path);
+        return req;
+    };
+    for (const char* target : {"stg_demo", "dzmd_ctp", "stg_missing"}) {
+        SCOPED_TRACE(target);
+        auto list_req = user_path_req("/abs");
+        list_req->setParameter("show_hidden", "bogus");
+        expect_code(invoke(&StrategyCtrl::list_workspace_files, list_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+        expect_code(
+            invoke(&StrategyCtrl::stat_workspace_file, user_path_req("/abs"), std::string(target)),
+            drogon::k403Forbidden, "admin required", "admin_required");
+        auto content_req = user_path_req("/abs");
+        content_req->setParameter("limit", "0");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content, content_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+        auto download_req = user_path_req("/abs");
+        download_req->addHeader("Range", "bytes=9-0");
+        expect_code(
+            invoke(&StrategyCtrl::download_workspace_file, download_req, std::string(target)),
+            drogon::k403Forbidden, "admin required", "admin_required");
+        auto stat_req = user_req();
+        stat_req->setParameter("kind", "bogus");
+        expect_code(invoke(&StrategyCtrl::stat_registered_file, stat_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+        auto reg_dl_req = user_req();
+        reg_dl_req->setParameter("kind", "bogus");
+        expect_code(
+            invoke(&StrategyCtrl::download_registered_file, reg_dl_req, std::string(target)),
+            drogon::k403Forbidden, "admin required", "admin_required");
+        auto log_dl_req = user_req();
+        log_dl_req->setParameter("name", "../escape.log");
+        expect_code(invoke(&StrategyCtrl::download_log, log_dl_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+        auto file_req = user_req();
+        file_req->setParameter("kind", "bogus");
+        expect_code(invoke(&StrategyCtrl::read_file, file_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+        auto log_req = user_req();
+        log_req->setParameter("name", "../escape.log");
+        expect_code(invoke(&StrategyCtrl::read_log_content, log_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+    }
+}
+
+TEST_F(StrategyControllerTest,
+       WorkspaceReadOnlyEndpointsUnknownOrNonStrategyReturn404BeforeParams) {
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    prime_md_source();
+    prime_strategy_with("stg_demo", exe, {{"work_dir", (dir_ / "work").string()}});
+    for (const char* target : {"stg_missing", "dzmd_ctp"}) {
+        SCOPED_TRACE(target);
+        auto list_req = with_param(admin_req(), "path", "/abs");
+        list_req->setParameter("show_hidden", "bogus");
+        expect_code(invoke(&StrategyCtrl::list_workspace_files, list_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", "/abs"), std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto content_req = with_param(admin_req(), "path", "/abs");
+        content_req->setParameter("offset", "bad");
+        content_req->setParameter("tail", "10");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content, content_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto download_req = with_param(admin_req(), "path", "../escape");
+        download_req->addHeader("Range", "bytes=9-0");
+        expect_code(
+            invoke(&StrategyCtrl::download_workspace_file, download_req, std::string(target)),
+            drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto stat_req = with_param(admin_req(), "kind", "bogus");
+        expect_code(invoke(&StrategyCtrl::stat_registered_file, stat_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto reg_dl_req = with_param(admin_req(), "kind", "bogus");
+        expect_code(
+            invoke(&StrategyCtrl::download_registered_file, reg_dl_req, std::string(target)),
+            drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto log_dl_req = with_param(admin_req(), "name", "../escape.log");
+        expect_code(invoke(&StrategyCtrl::download_log, log_dl_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto file_req = with_param(admin_req(), "kind", "bogus");
+        expect_code(invoke(&StrategyCtrl::read_file, file_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        auto log_req = with_param(admin_req(), "name", "bad");
+        expect_code(invoke(&StrategyCtrl::read_log_content, log_req, std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    }
+}
+
+TEST_F(StrategyControllerTest, WorkspaceQueryShapeErrorsReturn400InvalidBody) {
+    const auto work = dir_ / "work";
+    make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/ok.txt", "hello\n");
+    make_file_with_content("work/app.log", "line1\nline2\n");
+    prime_strategy_with("stg_demo", (work / "stg_demo").string(), {{"work_dir", work.string()}});
+
+    for (const char* show : {"2", "true", "01", "yes", "-1"}) {
+        SCOPED_TRACE(show);
+        auto req = with_param(admin_req(), "path", "/abs");
+        req->setParameter("show_hidden", show);
+        expect_code(invoke(&StrategyCtrl::list_workspace_files, req, std::string("stg_demo")),
+                    drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    // show_hidden 缺省 / 空 / "0" / "1" 合法（默认隐藏文件不列）。
+    for (const char* show : {"", "0", "1"}) {
+        auto req = with_param(admin_req(), "path", "");
+        req->setParameter("show_hidden", show);
+        auto resp = invoke(&StrategyCtrl::list_workspace_files, req, std::string("stg_demo"));
+        ASSERT_EQ(resp->getStatusCode(), drogon::k200OK) << show;
+    }
+
+    // 参数形状先于路径校验：同一请求路径为绝对路径仍先回 invalid_body。
+    for (const char* value : {"abc", "-1", "1.5", "+1", "", "18446744073709551616"}) {
+        SCOPED_TRACE(value);
+        auto offset_req = with_param(admin_req(), "path", "/abs");
+        offset_req->setParameter("offset", value);
+        expect_code(
+            invoke(&StrategyCtrl::read_workspace_content, offset_req, std::string("stg_demo")),
+            drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    for (const char* value : {"0", "1048577", "x", ""}) {
+        SCOPED_TRACE(value);
+        auto limit_req = with_param(admin_req(), "path", "/abs");
+        limit_req->setParameter("limit", value);
+        expect_code(
+            invoke(&StrategyCtrl::read_workspace_content, limit_req, std::string("stg_demo")),
+            drogon::k400BadRequest, "bad request", "invalid_body");
+        auto tail_req = with_param(admin_req(), "path", "/abs");
+        tail_req->setParameter("tail", value);
+        expect_code(
+            invoke(&StrategyCtrl::read_workspace_content, tail_req, std::string("stg_demo")),
+            drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    // tail 与 offset / limit 同时出现 → invalid_body。
+    for (const char* key : {"offset", "limit"}) {
+        auto req = with_param(admin_req(), "path", "/abs");
+        req->setParameter("tail", "10");
+        req->setParameter(key, std::string(key) == "offset" ? "0" : "10");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content, req, std::string("stg_demo")),
+                    drogon::k400BadRequest, "bad request", "invalid_body");
+    }
+    // tail 仅对日志文件有效：非日志文本 → invalid_body。
+    auto non_log_tail = with_param(admin_req(), "path", "ok.txt");
+    non_log_tail->setParameter("tail", "10");
+    expect_code(
+        invoke(&StrategyCtrl::read_workspace_content, non_log_tail, std::string("stg_demo")),
+        drogon::k400BadRequest, "bad request", "invalid_body");
+
+    // 合法形状可用：日志 tail / 文本显式 offset（segment）。
+    auto log_req = with_param(admin_req(), "path", "app.log");
+    log_req->setParameter("tail", "10");
+    auto log_resp = invoke(&StrategyCtrl::read_workspace_content, log_req, std::string("stg_demo"));
+    ASSERT_EQ(log_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(log_resp).at("mode").get<std::string>(), "tail");
+    auto segment_req = with_param(admin_req(), "path", "ok.txt");
+    segment_req->setParameter("offset", "0");
+    auto segment_resp =
+        invoke(&StrategyCtrl::read_workspace_content, segment_req, std::string("stg_demo"));
+    ASSERT_EQ(segment_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(segment_resp).at("mode").get<std::string>(), "segment");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceInvalidPathsReturn400AndMissingTargets404) {
+    const auto work = dir_ / "work";
+    make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/ok.txt", "hello\n");
+    std::filesystem::create_directories(work / "subdir");
+    prime_strategy_with("stg_demo", (work / "stg_demo").string(), {{"work_dir", work.string()}});
+
+    const std::vector<std::string> bad_paths = {
+        "/abs",
+        "//server/share",
+        "C:",
+        "C:/x",
+        "a/C:/b",
+        "\\\\server\\share",
+        "a\\b",
+        "a//b",
+        "a/",
+        ".",
+        "..",
+        "a/.",
+        "a/..",
+        "a/./b",
+        "a/../b",
+        std::string("a\0b", 3),
+        std::string(1, '\x01'),
+        std::string(1, '\x7f'),
+        std::string(4097, 'a'),
+    };
+    for (const std::string& path : bad_paths) {
+        SCOPED_TRACE(path);
+        expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k400BadRequest, "invalid path", "invalid_path");
+        expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k400BadRequest, "invalid path", "invalid_path");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k400BadRequest, "invalid path", "invalid_path");
+        auto download_req = with_param(admin_req(), "path", path);
+        download_req->addHeader("Range", "bytes=9-0");
+        expect_code(
+            invoke(&StrategyCtrl::download_workspace_file, download_req, std::string("stg_demo")),
+            drogon::k400BadRequest, "invalid path", "invalid_path");
+    }
+
+    // 语法合法但目标不存在：404 file_not_found（路径校验先于 Range 校验）。
+    expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                       with_param(admin_req(), "path", "missing.txt"), std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+    expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                       with_param(admin_req(), "path", "missing.txt"), std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+    expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                       with_param(admin_req(), "path", "missing.txt"), std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+    auto missing_dl = with_param(admin_req(), "path", "missing.txt");
+    missing_dl->addHeader("Range", "bytes=9-0");
+    expect_code(invoke(&StrategyCtrl::download_workspace_file, missing_dl, std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+
+    // 列目录指向已存在文件 → 400 invalid_path（实现约定，写测固定）。
+    expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                       with_param(admin_req(), "path", "ok.txt"), std::string("stg_demo")),
+                drogon::k400BadRequest, "invalid path", "invalid_path");
+
+    // 目录：列目录 / stat 成功，content → 400 not_text_file，download → 404 file_not_found。
+    auto list_dir = invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", "subdir"), std::string("stg_demo"));
+    ASSERT_EQ(list_dir->getStatusCode(), drogon::k200OK);
+    const auto dir_body = parse_body(list_dir);
+    EXPECT_EQ(dir_body.at("path").get<std::string>(), "subdir");
+    EXPECT_TRUE(dir_body.at("entries").is_array());
+    EXPECT_TRUE(dir_body.at("entries").empty());
+
+    auto stat_dir = invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", "subdir"), std::string("stg_demo"));
+    ASSERT_EQ(stat_dir->getStatusCode(), drogon::k200OK);
+    const auto stat_dir_body = parse_body(stat_dir);
+    EXPECT_EQ(stat_dir_body.at("type").get<std::string>(), "directory");
+    expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                       with_param(admin_req(), "path", "subdir"), std::string("stg_demo")),
+                drogon::k400BadRequest, "not text file", "not_text_file");
+    expect_code(invoke(&StrategyCtrl::download_workspace_file,
+                       with_param(admin_req(), "path", "subdir"), std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceForbiddenPathsSymlinksAndSystemDirsReturn403) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/ok.txt", "hello\n");
+    make_file_with_content("outside/secret.txt", "secret\n");
+    const auto configs = dztrader::paths::configs();
+    const auto home = dztrader::paths::home();
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+
+#if !defined(_WIN32)
+    std::error_code link_ec;
+    std::filesystem::create_symlink(dir_ / "outside" / "secret.txt", work / "link_out.txt",
+                                    link_ec);
+    ASSERT_FALSE(link_ec);
+    std::filesystem::create_symlink(work / "ok.txt", work / "link_in.txt", link_ec);
+    ASSERT_FALSE(link_ec);
+    std::filesystem::create_symlink(dir_ / "outside", work / "link_dir", link_ec);
+    ASSERT_FALSE(link_ec);
+    std::filesystem::create_symlink(dir_ / "missing-target.txt", work / "dangling.txt", link_ec);
+    ASSERT_FALSE(link_ec);
+    for (const char* path :
+         {"link_out.txt", "link_in.txt", "link_dir", "link_dir/secret.txt", "dangling.txt"}) {
+        SCOPED_TRACE(path);
+        expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::download_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+#endif
+
+    // 系统数据目录禁止作为根内可浏览区 / 直接访问目标（含目录自身与不存在路径）。
+    (void)dztrader::paths::db();
+    (void)dztrader::paths::shm();
+    (void)dztrader::paths::logs();
+    (void)dztrader::paths::cache();
+    prime_strategy_with("stg_home", exe, {{"work_dir", home.string()}});
+    for (const char* path : {"configs", "configs/webui.json", "db", "db/x.db", "shm", "shm/x",
+                             "logs", "logs/app.log", "cache", "cache/x", "flow", "flow/x"}) {
+        SCOPED_TRACE(path);
+        expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", path), std::string("stg_home")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_home")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                           with_param(admin_req(), "path", path), std::string("stg_home")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::download_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_home")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+    // 列根目录时过滤系统数据目录条目。
+    auto home_list = invoke(&StrategyCtrl::list_workspace_files,
+                            with_param(admin_req(), "path", ""), std::string("stg_home"));
+    ASSERT_EQ(home_list->getStatusCode(), drogon::k200OK);
+    const auto home_names = workspace_entry_names(parse_body(home_list));
+    for (const char* hidden_dir : {"configs", "db", "shm", "logs", "cache", "flow"}) {
+        SCOPED_TRACE(hidden_dir);
+        EXPECT_EQ(std::find(home_names.begin(), home_names.end(), hidden_dir), home_names.end());
+    }
+
+    // 根自身落在系统数据目录 → 403。
+    prime_strategy_with("stg_sysroot", exe, {{"work_dir", dztrader::paths::logs().string()}});
+    for (const char* path : {"", "x.log"}) {
+        SCOPED_TRACE(path);
+        expect_code(invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", path), std::string("stg_sysroot")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::stat_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_sysroot")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::read_workspace_content,
+                           with_param(admin_req(), "path", path), std::string("stg_sysroot")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::download_workspace_file,
+                           with_param(admin_req(), "path", path), std::string("stg_sysroot")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+
+    // 登记 config / readme 指向入口 exe（即使旧配置已登记）→ 快捷入口全部 403。
+    prime_strategy_with(
+        "stg_alias", exe,
+        {{"work_dir", work.string()}, {"config_path", exe}, {"readme_path", "stg_demo"}});
+    for (const char* kind : {"config", "readme"}) {
+        SCOPED_TRACE(kind);
+        expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", kind),
+                           std::string("stg_alias")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::stat_registered_file,
+                           with_param(admin_req(), "kind", kind), std::string("stg_alias")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::download_registered_file,
+                           with_param(admin_req(), "kind", kind), std::string("stg_alias")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+
+    // 登记 logs_dir 落在系统数据目录 → 列表 / 内容 / 下载均 403。
+    for (const std::filesystem::path& sys_dir : {dztrader::paths::logs(), home / "flow", configs}) {
+        prime_strategy_with("stg_logs_sys", exe,
+                            {{"work_dir", work.string()}, {"logs_dir", sys_dir.string()}});
+        expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_logs_sys")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::read_log_content,
+                           with_param(admin_req(), "name", "a.log"), std::string("stg_logs_sys")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", "a.log"),
+                           std::string("stg_logs_sys")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+}
+
+TEST_F(StrategyControllerTest, ListWorkspaceFilesEntriesHiddenSortingAndState) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\necho strategy\n");
+    make_workspace_file_executable(exe);
+    make_file_with_content("work/a.txt", "hello\n");
+    make_file_with_content("work/b.py", "#!/usr/bin/env python3\nprint(1)\n");
+    make_file_with_content("work/big.txt", std::string(kStrategyFileReadLimit + 1, 'A'));
+    make_file_with_content("work/data.bin", std::string("a\0b", 3));
+    make_file_with_content("work/run.log", "line1\nline2\n");
+    make_file_with_content("work/subdir/child.txt", "child\n");
+    make_file_with_content("work/.hidden.txt", "hidden\n");
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"work_dir", work.string()}, {"config_path", "a.txt"}, {"readme_path", "b.py"}});
+
+    const std::regex mtime_shape(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?)");
+    auto list_root = [this](const std::string& show_hidden) {
+        if (show_hidden == "unset") {
+            return invoke(&StrategyCtrl::list_workspace_files, with_param(admin_req(), "path", ""),
+                          std::string("stg_demo"));
+        }
+        auto req = with_param(admin_req(), "path", "");
+        req->setParameter("show_hidden", show_hidden);
+        return invoke(&StrategyCtrl::list_workspace_files, req, std::string("stg_demo"));
+    };
+
+    auto resp = list_root("unset");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    EXPECT_EQ(body.at("path").get<std::string>(), "");
+    EXPECT_EQ(body.at("state").get<std::string>(), "writable");
+    const std::vector<std::string> expected = {"a.txt",   "b.py",     "big.txt", "data.bin",
+                                               "run.log", "stg_demo", "subdir"};
+    EXPECT_EQ(workspace_entry_names(body), expected);
+
+    const auto* a_entry = find_workspace_entry(body, "a.txt");
+    ASSERT_NE(a_entry, nullptr);
+    EXPECT_EQ(a_entry->at("type"), "file");
+    EXPECT_EQ(a_entry->at("path"), "a.txt");
+    EXPECT_EQ(a_entry->at("size").get<std::size_t>(), 6u);
+    EXPECT_TRUE(std::regex_match(a_entry->at("mtime").get<std::string>(), mtime_shape));
+    EXPECT_EQ(a_entry->at("text"), true);
+    EXPECT_EQ(a_entry->at("binary"), false);
+    EXPECT_EQ(a_entry->at("is_log"), false);
+    EXPECT_EQ(a_entry->at("registered"), true);
+    EXPECT_EQ(a_entry->at("executable").get<bool>(), workspace_default_executable());
+    EXPECT_EQ(a_entry->at("editable"), true);
+    EXPECT_FALSE(a_entry->contains("read_only_reason"));
+
+    const auto* b_entry = find_workspace_entry(body, "b.py");
+    ASSERT_NE(b_entry, nullptr);
+    EXPECT_EQ(b_entry->at("registered"), true);
+    EXPECT_EQ(b_entry->at("text"), true);
+    EXPECT_EQ(b_entry->at("editable"), true);
+    EXPECT_FALSE(b_entry->contains("read_only_reason"));
+
+    const auto* big_entry = find_workspace_entry(body, "big.txt");
+    ASSERT_NE(big_entry, nullptr);
+    EXPECT_EQ(big_entry->at("size").get<std::size_t>(), kStrategyFileReadLimit + 1);
+    EXPECT_EQ(big_entry->at("text"), true);
+    EXPECT_EQ(big_entry->at("binary"), false);
+    EXPECT_EQ(big_entry->at("editable"), false);
+    EXPECT_EQ(big_entry->at("read_only_reason"), "too_large");
+    EXPECT_EQ(big_entry->at("registered"), false);
+    EXPECT_EQ(big_entry->at("is_log"), false);
+
+    const auto* bin_entry = find_workspace_entry(body, "data.bin");
+    ASSERT_NE(bin_entry, nullptr);
+    EXPECT_EQ(bin_entry->at("text"), false);
+    EXPECT_EQ(bin_entry->at("binary"), true);
+    EXPECT_EQ(bin_entry->at("editable"), false);
+    EXPECT_EQ(bin_entry->at("read_only_reason"), "binary");
+    EXPECT_EQ(bin_entry->at("is_log"), false);
+    EXPECT_EQ(bin_entry->at("executable").get<bool>(), workspace_default_executable());
+    EXPECT_EQ(bin_entry->at("registered"), false);
+
+    const auto* log_entry = find_workspace_entry(body, "run.log");
+    ASSERT_NE(log_entry, nullptr);
+    EXPECT_EQ(log_entry->at("text"), true);
+    EXPECT_EQ(log_entry->at("binary"), false);
+    EXPECT_EQ(log_entry->at("is_log"), true);
+    EXPECT_EQ(log_entry->at("editable"), true);
+    EXPECT_FALSE(log_entry->contains("read_only_reason"));
+
+    const auto* exe_entry = find_workspace_entry(body, "stg_demo");
+    ASSERT_NE(exe_entry, nullptr);
+    EXPECT_EQ(exe_entry->at("text"), true);
+    EXPECT_EQ(exe_entry->at("editable"), false);
+    EXPECT_EQ(exe_entry->at("read_only_reason"), "entry_exe");
+    EXPECT_EQ(exe_entry->at("registered"), true);
+    EXPECT_EQ(exe_entry->at("executable"), true);
+
+    const auto* dir_entry = find_workspace_entry(body, "subdir");
+    ASSERT_NE(dir_entry, nullptr);
+    EXPECT_EQ(dir_entry->at("type"), "directory");
+    EXPECT_EQ(dir_entry->at("path"), "subdir");
+    EXPECT_EQ(dir_entry->at("registered"), false);
+    EXPECT_EQ(dir_entry->at("editable"), false);
+    EXPECT_EQ(dir_entry->at("read_only_reason"), "not_text");
+    EXPECT_FALSE(dir_entry->contains("size"));
+    EXPECT_FALSE(dir_entry->contains("text"));
+    EXPECT_FALSE(dir_entry->contains("binary"));
+    EXPECT_FALSE(dir_entry->contains("is_log"));
+    EXPECT_FALSE(dir_entry->contains("executable"));
+    ASSERT_TRUE(dir_entry->contains("mtime"));
+    EXPECT_TRUE(std::regex_match(dir_entry->at("mtime").get<std::string>(), mtime_shape));
+
+    // 隐藏文件默认不列；show_hidden=1 时列入并按 name 升序；显式 0 与缺省一致。
+    auto hidden_resp = list_root("1");
+    ASSERT_EQ(hidden_resp->getStatusCode(), drogon::k200OK);
+    const auto hidden_body = parse_body(hidden_resp);
+    const auto hidden_names = workspace_entry_names(hidden_body);
+    ASSERT_FALSE(hidden_names.empty());
+    EXPECT_EQ(hidden_names.front(), ".hidden.txt");
+    EXPECT_EQ(hidden_names.size(), expected.size() + 1);
+    const auto* hidden_entry = find_workspace_entry(hidden_body, ".hidden.txt");
+    ASSERT_NE(hidden_entry, nullptr);
+    EXPECT_EQ(hidden_entry->at("type"), "file");
+    EXPECT_EQ(hidden_entry->at("text"), true);
+    EXPECT_EQ(hidden_entry->at("editable"), true);
+    EXPECT_EQ(hidden_entry->at("registered"), false);
+    auto zero_resp = list_root("0");
+    ASSERT_EQ(zero_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(workspace_entry_names(parse_body(zero_resp)), expected);
+    auto empty_show_resp = list_root("");
+    ASSERT_EQ(empty_show_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(workspace_entry_names(parse_body(empty_show_resp)), expected);
+
+    // 子目录列表：path 为根相对累计路径。
+    auto sub_resp = invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", "subdir"), std::string("stg_demo"));
+    ASSERT_EQ(sub_resp->getStatusCode(), drogon::k200OK);
+    const auto sub_body = parse_body(sub_resp);
+    EXPECT_EQ(sub_body.at("path").get<std::string>(), "subdir");
+    EXPECT_EQ(workspace_entry_names(sub_body), (std::vector<std::string>{"child.txt"}));
+    const auto* child = find_workspace_entry(sub_body, "child.txt");
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->at("path"), "subdir/child.txt");
+    EXPECT_EQ(child->at("editable"), true);
+
+    // 状态机：writable 当且仅当 (!enabled && Stopped) 或 (Crashed && !restart_pending)。
+    struct StateCase {
+        bool enabled;
+        const char* state;
+        bool restart_pending;
+        bool writable;
+    };
+    const std::vector<StateCase> cases = {
+        {false, "Stopped", false, true},   {false, "Running", false, false},
+        {false, "Starting", false, false}, {false, "Stopping", false, false},
+        {true, "Stopped", false, false},   {false, "Crashed", false, true},
+        {true, "Crashed", false, true},    {false, "Crashed", true, false},
+        {true, "Crashed", true, false},
+    };
+    for (const auto& state_case : cases) {
+        SCOPED_TRACE(std::string(state_case.state) +
+                     (state_case.enabled ? "+enabled" : "+disabled") +
+                     (state_case.restart_pending ? "+pending" : ""));
+        prime_strategy_with("stg_demo", exe,
+                            {{"work_dir", work.string()},
+                             {"config_path", "a.txt"},
+                             {"readme_path", "b.py"},
+                             {"enabled", state_case.enabled}});
+        set_status_json("stg_demo",
+                        nlohmann::json{{"state", state_case.state},
+                                       {"restart_pending", state_case.restart_pending}});
+        auto state_resp = invoke(&StrategyCtrl::list_workspace_files,
+                                 with_param(admin_req(), "path", ""), std::string("stg_demo"));
+        ASSERT_EQ(state_resp->getStatusCode(), drogon::k200OK);
+        const auto state_body = parse_body(state_resp);
+        EXPECT_EQ(state_body.at("state").get<std::string>(),
+                  state_case.writable ? "writable" : "read_only");
+        const auto* state_a = find_workspace_entry(state_body, "a.txt");
+        ASSERT_NE(state_a, nullptr);
+        EXPECT_EQ(state_a->at("editable").get<bool>(), state_case.writable);
+        if (state_case.writable) {
+            EXPECT_FALSE(state_a->contains("read_only_reason"));
+        } else {
+            EXPECT_EQ(state_a->at("read_only_reason").get<std::string>(), "state_protected");
+        }
+        // 优先级：entry_exe / binary / too_large 不受状态门影响。
+        const auto* state_exe = find_workspace_entry(state_body, "stg_demo");
+        ASSERT_NE(state_exe, nullptr);
+        EXPECT_EQ(state_exe->at("read_only_reason").get<std::string>(), "entry_exe");
+        const auto* state_bin = find_workspace_entry(state_body, "data.bin");
+        ASSERT_NE(state_bin, nullptr);
+        EXPECT_EQ(state_bin->at("read_only_reason").get<std::string>(), "binary");
+        const auto* state_big = find_workspace_entry(state_body, "big.txt");
+        ASSERT_NE(state_big, nullptr);
+        EXPECT_EQ(state_big->at("read_only_reason").get<std::string>(), "too_large");
+        const auto* state_log = find_workspace_entry(state_body, "run.log");
+        ASSERT_NE(state_log, nullptr);
+        EXPECT_EQ(state_log->at("editable").get<bool>(), state_case.writable);
+        if (state_case.writable) {
+            EXPECT_FALSE(state_log->contains("read_only_reason"));
+        } else {
+            EXPECT_EQ(state_log->at("read_only_reason").get<std::string>(), "state_protected");
+        }
+    }
+
+    // enabled 非 bool 按 false；状态缺省 / 缺 state 按 Stopped → writable。
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"work_dir", work.string()}, {"config_path", "a.txt"}, {"enabled", "yes"}});
+    set_status_json("stg_demo", nlohmann::json::object());
+    auto default_resp = invoke(&StrategyCtrl::list_workspace_files,
+                               with_param(admin_req(), "path", ""), std::string("stg_demo"));
+    ASSERT_EQ(default_resp->getStatusCode(), drogon::k200OK);
+    const auto default_body = parse_body(default_resp);
+    EXPECT_EQ(default_body.at("state").get<std::string>(), "writable");
+    const auto* default_a = find_workspace_entry(default_body, "a.txt");
+    ASSERT_NE(default_a, nullptr);
+    EXPECT_EQ(default_a->at("editable"), true);
+    EXPECT_FALSE(default_a->contains("read_only_reason"));
+}
+
+#if !defined(_WIN32)
+TEST_F(StrategyControllerTest, ListWorkspaceFilesListsSymlinkEntries) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/a.txt", "hello\n");
+    std::error_code ec;
+    std::filesystem::create_symlink(work / "a.txt", work / "link.txt", ec);
+    ASSERT_FALSE(ec);
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+
+    auto resp = invoke(&StrategyCtrl::list_workspace_files, with_param(admin_req(), "path", ""),
+                       std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    EXPECT_EQ(workspace_entry_names(body),
+              (std::vector<std::string>{"a.txt", "link.txt", "stg_demo"}));
+    const auto* link = find_workspace_entry(body, "link.txt");
+    ASSERT_NE(link, nullptr);
+    EXPECT_EQ(link->at("type"), "symlink");
+    EXPECT_EQ(link->at("path"), "link.txt");
+    EXPECT_EQ(link->at("registered"), false);
+    EXPECT_EQ(link->at("editable"), false);
+    EXPECT_EQ(link->at("read_only_reason"), "not_text");
+    EXPECT_FALSE(link->contains("size"));
+    EXPECT_FALSE(link->contains("text"));
+    EXPECT_FALSE(link->contains("binary"));
+    EXPECT_FALSE(link->contains("is_log"));
+    EXPECT_FALSE(link->contains("executable"));
+}
+#endif
+
+TEST_F(StrategyControllerTest, WorkspaceStatTextBinaryExeTooLargeDirectoryAndState) {
+    const auto work = dir_ / "work";
+    const std::string elf = std::string(
+                                "\x7f"
+                                "ELF",
+                                4) +
+                            std::string(8, '\0');
+    const std::string exe = make_file_with_content("work/stg_demo", elf);
+    make_workspace_file_executable(exe);
+    const std::string text_path = make_file_with_content("work/text.txt", "a\r\nb\r\n");
+    make_file_with_content("work/lf.txt", "a\nb\n");
+    make_file_with_content("work/mixed.txt", "a\nb\r\n");
+    make_file_with_content("work/data.bin", std::string("a\0b", 3));
+    make_file_with_content("work/big.txt", std::string(kStrategyFileReadLimit + 10, 'A'));
+    const std::string cfg_path = make_file_with_content("work/cfg.json", "{\"a\": 1}\n");
+    std::filesystem::create_directories(work / "subdir");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "cfg.json"}});
+    const std::regex mtime_shape(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?)");
+
+    auto stat = [this](const std::string& path) {
+        return invoke(&StrategyCtrl::stat_workspace_file, with_param(admin_req(), "path", path),
+                      std::string("stg_demo"));
+    };
+
+    auto text_resp = stat("text.txt");
+    ASSERT_EQ(text_resp->getStatusCode(), drogon::k200OK);
+    const auto text_body = parse_body(text_resp);
+    EXPECT_EQ(text_body.at("name"), "text.txt");
+    EXPECT_EQ(text_body.at("path"), "text.txt");
+    EXPECT_EQ(text_body.at("type"), "file");
+    EXPECT_EQ(text_body.at("registered"), false);
+    EXPECT_EQ(text_body.at("size").get<std::size_t>(), 6u);
+    EXPECT_TRUE(std::regex_match(text_body.at("mtime").get<std::string>(), mtime_shape));
+    EXPECT_EQ(text_body.at("text"), true);
+    EXPECT_EQ(text_body.at("binary"), false);
+    EXPECT_EQ(text_body.at("is_log"), false);
+    EXPECT_EQ(text_body.at("executable").get<bool>(), workspace_default_executable());
+    EXPECT_EQ(text_body.at("editable"), true);
+    EXPECT_FALSE(text_body.contains("read_only_reason"));
+    EXPECT_EQ(text_body.at("etag").get<std::string>().size(), 16u);
+    EXPECT_EQ(text_body.at("encoding"), "utf-8");
+    EXPECT_EQ(text_body.at("line_ending"), "crlf");
+    (void)text_path;
+
+    EXPECT_EQ(parse_body(stat("lf.txt")).at("line_ending").get<std::string>(), "lf");
+    EXPECT_EQ(parse_body(stat("mixed.txt")).at("line_ending").get<std::string>(), "mixed");
+
+    auto cfg_resp = stat("cfg.json");
+    ASSERT_EQ(cfg_resp->getStatusCode(), drogon::k200OK);
+    const auto cfg_body = parse_body(cfg_resp);
+    EXPECT_EQ(cfg_body.at("registered"), true);
+    EXPECT_EQ(cfg_body.at("editable"), true);
+    EXPECT_EQ(cfg_body.at("encoding"), "utf-8");
+    EXPECT_EQ(cfg_body.at("line_ending"), "lf");
+    const std::string cfg_etag = cfg_body.at("etag").get<std::string>();
+    EXPECT_EQ(cfg_etag, disk_config_etag(cfg_path));
+    EXPECT_EQ(parse_body(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                                std::string("stg_demo")))
+                  .at("etag")
+                  .get<std::string>(),
+              cfg_etag);
+
+    auto bin_resp = stat("data.bin");
+    ASSERT_EQ(bin_resp->getStatusCode(), drogon::k200OK);
+    const auto bin_body = parse_body(bin_resp);
+    EXPECT_EQ(bin_body.at("type"), "file");
+    EXPECT_EQ(bin_body.at("size").get<std::size_t>(), 3u);
+    EXPECT_EQ(bin_body.at("text"), false);
+    EXPECT_EQ(bin_body.at("binary"), true);
+    EXPECT_EQ(bin_body.at("editable"), false);
+    EXPECT_EQ(bin_body.at("read_only_reason"), "binary");
+    EXPECT_EQ(bin_body.at("is_log"), false);
+    EXPECT_EQ(bin_body.at("executable").get<bool>(), workspace_default_executable());
+    EXPECT_FALSE(bin_body.contains("etag"));
+    EXPECT_FALSE(bin_body.contains("encoding"));
+    EXPECT_FALSE(bin_body.contains("line_ending"));
+
+    auto big_resp = stat("big.txt");
+    ASSERT_EQ(big_resp->getStatusCode(), drogon::k200OK);
+    const auto big_body = parse_body(big_resp);
+    EXPECT_EQ(big_body.at("size").get<std::size_t>(), kStrategyFileReadLimit + 10);
+    EXPECT_EQ(big_body.at("text"), true);
+    EXPECT_EQ(big_body.at("binary"), false);
+    EXPECT_EQ(big_body.at("editable"), false);
+    EXPECT_EQ(big_body.at("read_only_reason"), "too_large");
+    EXPECT_TRUE(big_body.contains("etag"));
+    EXPECT_EQ(big_body.at("encoding"), "utf-8");
+    EXPECT_EQ(big_body.at("line_ending"), "lf");
+
+    auto exe_resp = stat("stg_demo");
+    ASSERT_EQ(exe_resp->getStatusCode(), drogon::k200OK);
+    const auto exe_body = parse_body(exe_resp);
+    EXPECT_EQ(exe_body.at("registered"), true);
+    EXPECT_EQ(exe_body.at("size").get<std::size_t>(), elf.size());
+    EXPECT_EQ(exe_body.at("text"), false);
+    EXPECT_EQ(exe_body.at("binary"), true);
+    EXPECT_EQ(exe_body.at("editable"), false);
+    EXPECT_EQ(exe_body.at("read_only_reason"), "entry_exe");
+    EXPECT_EQ(exe_body.at("executable"), true);
+    EXPECT_EQ(exe_body.at("is_log"), false);
+    EXPECT_FALSE(exe_body.contains("etag"));
+    EXPECT_FALSE(exe_body.contains("encoding"));
+    EXPECT_FALSE(exe_body.contains("line_ending"));
+
+    auto dir_resp = stat("subdir");
+    ASSERT_EQ(dir_resp->getStatusCode(), drogon::k200OK);
+    const auto dir_body = parse_body(dir_resp);
+    EXPECT_EQ(dir_body.at("type"), "directory");
+    EXPECT_EQ(dir_body.at("name"), "subdir");
+    EXPECT_EQ(dir_body.at("path"), "subdir");
+    EXPECT_EQ(dir_body.at("registered"), false);
+    EXPECT_EQ(dir_body.at("editable"), false);
+    EXPECT_EQ(dir_body.at("read_only_reason"), "not_text");
+    ASSERT_TRUE(dir_body.contains("mtime"));
+    EXPECT_TRUE(std::regex_match(dir_body.at("mtime").get<std::string>(), mtime_shape));
+    EXPECT_FALSE(dir_body.contains("etag"));
+    EXPECT_FALSE(dir_body.contains("encoding"));
+    EXPECT_FALSE(dir_body.contains("line_ending"));
+
+    auto root_resp = stat("");
+    ASSERT_EQ(root_resp->getStatusCode(), drogon::k200OK);
+    const auto root_body = parse_body(root_resp);
+    EXPECT_EQ(root_body.at("name"), "work");
+    EXPECT_EQ(root_body.at("path"), "");
+    EXPECT_EQ(root_body.at("type"), "directory");
+    EXPECT_EQ(root_body.at("editable"), false);
+    EXPECT_EQ(root_body.at("read_only_reason"), "not_text");
+    ASSERT_TRUE(root_body.contains("mtime"));
+
+    expect_code(stat("missing.txt"), drogon::k404NotFound, "file not found", "file_not_found");
+
+    // 只读态（Running）：文本 editable=false + state_protected；etag 仍返回。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Running"}, {"restart_pending", false}});
+    auto ro_resp = stat("text.txt");
+    ASSERT_EQ(ro_resp->getStatusCode(), drogon::k200OK);
+    const auto ro_body = parse_body(ro_resp);
+    EXPECT_EQ(ro_body.at("editable"), false);
+    EXPECT_EQ(ro_body.at("read_only_reason"), "state_protected");
+    EXPECT_TRUE(ro_body.contains("etag"));
+    const auto ro_big = parse_body(stat("big.txt"));
+    EXPECT_EQ(ro_big.at("read_only_reason"), "too_large");
+    const auto ro_bin = parse_body(stat("data.bin"));
+    EXPECT_EQ(ro_bin.at("read_only_reason"), "binary");
+    const auto ro_exe = parse_body(stat("stg_demo"));
+    EXPECT_EQ(ro_exe.at("read_only_reason"), "entry_exe");
+
+    // Crashed && !restart_pending → writable；writable 文本 editable=true 且无 reason。
+    set_status_json("stg_demo", nlohmann::json{{"state", "Crashed"}, {"restart_pending", true}});
+    auto pending_body = parse_body(stat("text.txt"));
+    EXPECT_EQ(pending_body.at("editable"), false);
+    EXPECT_EQ(pending_body.at("read_only_reason"), "state_protected");
+    set_status_json("stg_demo", nlohmann::json{{"state", "Crashed"}, {"restart_pending", false}});
+    auto writable_resp = stat("text.txt");
+    ASSERT_EQ(writable_resp->getStatusCode(), drogon::k200OK);
+    const auto writable_body = parse_body(writable_resp);
+    EXPECT_EQ(writable_body.at("editable"), true);
+    EXPECT_FALSE(writable_body.contains("read_only_reason"));
+
+    // 旧快捷入口 /file/stat?kind=：形状同工作区 stat；根内路径给根相对 path。
+    auto stat_kind = [this](const std::string& kind) {
+        return invoke(&StrategyCtrl::stat_registered_file, with_param(admin_req(), "kind", kind),
+                      std::string("stg_demo"));
+    };
+    auto exe_stat_resp = stat_kind("entry_source");
+    ASSERT_EQ(exe_stat_resp->getStatusCode(), drogon::k200OK);
+    const auto exe_stat = parse_body(exe_stat_resp);
+    EXPECT_EQ(exe_stat.at("name"), "stg_demo");
+    EXPECT_EQ(exe_stat.at("path"), "stg_demo");
+    EXPECT_EQ(exe_stat.at("registered"), true);
+    EXPECT_EQ(exe_stat.at("type"), "file");
+    EXPECT_EQ(exe_stat.at("binary"), true);
+    EXPECT_EQ(exe_stat.at("editable"), false);
+    EXPECT_EQ(exe_stat.at("read_only_reason"), "entry_exe");
+    EXPECT_EQ(exe_stat.at("executable"), true);
+    EXPECT_FALSE(exe_stat.contains("etag"));
+
+    auto cfg_stat_resp = stat_kind("config");
+    ASSERT_EQ(cfg_stat_resp->getStatusCode(), drogon::k200OK);
+    const auto cfg_stat = parse_body(cfg_stat_resp);
+    EXPECT_EQ(cfg_stat.at("name"), "cfg.json");
+    EXPECT_EQ(cfg_stat.at("path"), "cfg.json");
+    EXPECT_EQ(cfg_stat.at("registered"), true);
+    EXPECT_EQ(cfg_stat.at("text"), true);
+    EXPECT_EQ(cfg_stat.at("editable"), true);
+    EXPECT_EQ(cfg_stat.at("etag").get<std::string>(), cfg_etag);
+    EXPECT_EQ(cfg_stat.at("encoding"), "utf-8");
+    EXPECT_EQ(cfg_stat.at("line_ending"), "lf");
+
+    expect_code(stat_kind("readme"), drogon::k404NotFound, "file not registered",
+                "file_not_registered");
+    expect_code(stat_kind("bogus"), drogon::k400BadRequest, "invalid file kind",
+                "invalid_file_kind");
+
+    // 已登记但磁盘缺失 → 404 file_not_found；符号链接目标 → 403（POSIX）。
+    prime_strategy_with(
+        "stg_missing", exe,
+        {{"work_dir", work.string()}, {"config_path", (dir_ / "missing.json").string()}});
+    expect_code(invoke(&StrategyCtrl::stat_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_missing")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+    expect_code(invoke(&StrategyCtrl::download_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_missing")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+#if !defined(_WIN32)
+    std::error_code link_ec;
+    std::filesystem::create_symlink(cfg_path, work / "link_cfg.json", link_ec);
+    ASSERT_FALSE(link_ec);
+    prime_strategy_with("stg_link", exe,
+                        {{"work_dir", work.string()}, {"config_path", "link_cfg.json"}});
+    expect_code(invoke(&StrategyCtrl::stat_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_link")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(invoke(&StrategyCtrl::download_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_link")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_link")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+#endif
+}
+
+static void expect_json_strings_have_no_path_separator(const nlohmann::json& value) {
+    if (value.is_string()) {
+        const std::string text = value.get<std::string>();
+        EXPECT_EQ(text.find('/'), std::string::npos) << text;
+        EXPECT_EQ(text.find('\\'), std::string::npos) << text;
+    } else if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            expect_json_strings_have_no_path_separator(it.value());
+        }
+    } else if (value.is_array()) {
+        for (const auto& item : value) {
+            expect_json_strings_have_no_path_separator(item);
+        }
+    }
+}
+
+TEST_F(StrategyControllerTest, WorkspaceContentFullSegmentTailLineEndingsAndConfigLimits) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/plain.txt", "hello\nworld\n");
+    make_file_with_content("work/crlf.txt", "a\r\nb\r\n");
+    make_file_with_content("work/mixed.txt", "a\nb\r\n");
+    make_file_with_content("work/bom.txt", std::string("\xEF\xBB\xBFhello\n", 9));
+    const std::string utf8 =
+        "A\xE4\xBD\xA0"
+        "B\xE5\xA5\xBD"
+        "C";
+    make_file_with_content("work/utf8.txt", utf8);
+    std::string log_content;
+    for (int i = 0; i < 30000; ++i) {
+        log_content += "line-000\n";
+    }
+    ASSERT_EQ(log_content.size(), 270000u);
+    make_file_with_content("work/app.log", log_content);
+    make_file_with_content("work/small.log", "line1\nline2\nline3\n");
+    make_file_with_content("work/big.txt", std::string(kStrategyFileReadLimit + 10, 'A'));
+    make_file_with_content("work/exact.txt", std::string(kStrategyFileReadLimit, 'Z'));
+    make_file_with_content("work/binary.dat", std::string("a\0b", 3));
+    std::filesystem::create_directories(work / "subdir");
+    make_file_with_content("work/cfg.json", "{\"a\": 1}\n");
+    make_file_with_content("work/bigcfg.json", std::string(kStrategyFileReadLimit + 1, 'Q'));
+    make_file_with_content("work/bigbin.json", std::string(kStrategyFileReadLimit + 1, '\0'));
+    const std::string cfg_path = (work / "cfg.json").string();
+    prime_strategy_with("stg_main", exe,
+                        {{"work_dir", work.string()}, {"config_path", "cfg.json"}});
+    prime_strategy_with("stg_overcfg", exe,
+                        {{"work_dir", work.string()}, {"config_path", "bigcfg.json"}});
+    prime_strategy_with("stg_overbin", exe,
+                        {{"work_dir", work.string()}, {"config_path", "bigbin.json"}});
+
+    auto content_params = [this](const std::string& id, const std::string& path,
+                                 const std::vector<std::pair<std::string, std::string>>& params) {
+        auto req = with_param(admin_req(), "path", path);
+        for (const auto& [key, value] : params) {
+            req->setParameter(key, value);
+        }
+        return invoke(&StrategyCtrl::read_workspace_content, req, id);
+    };
+    auto content = [&content_params](const std::string& id, const std::string& path) {
+        return content_params(id, path, {});
+    };
+    auto stat_etag = [this](const std::string& id, const std::string& path) {
+        auto resp =
+            invoke(&StrategyCtrl::stat_workspace_file, with_param(admin_req(), "path", path), id);
+        EXPECT_EQ(resp->getStatusCode(), drogon::k200OK) << path;
+        return parse_body(resp).at("etag").get<std::string>();
+    };
+
+    auto plain_resp = content("stg_main", "plain.txt");
+    ASSERT_EQ(plain_resp->getStatusCode(), drogon::k200OK);
+    const auto plain = parse_body(plain_resp);
+    EXPECT_EQ(plain.at("content").get<std::string>(), "hello\nworld\n");
+    EXPECT_EQ(plain.at("mode").get<std::string>(), "full");
+    EXPECT_EQ(plain.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(plain.at("length").get<std::size_t>(), 12u);
+    EXPECT_EQ(plain.at("size").get<std::size_t>(), 12u);
+    EXPECT_EQ(plain.at("truncated"), false);
+    EXPECT_EQ(plain.at("encoding").get<std::string>(), "utf-8");
+    EXPECT_EQ(plain.at("line_ending").get<std::string>(), "lf");
+    EXPECT_EQ(plain.at("etag").get<std::string>().size(), 16u);
+    EXPECT_EQ(plain.at("etag").get<std::string>(), stat_etag("stg_main", "plain.txt"));
+
+    EXPECT_EQ(parse_body(content("stg_main", "crlf.txt")).at("line_ending").get<std::string>(),
+              "crlf");
+    EXPECT_EQ(parse_body(content("stg_main", "mixed.txt")).at("line_ending").get<std::string>(),
+              "mixed");
+    auto bom_resp = content("stg_main", "bom.txt");
+    ASSERT_EQ(bom_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(bom_resp).at("content").get<std::string>(),
+              std::string("\xEF\xBB\xBFhello\n", 9));
+
+    // 登记配置 ≤1 MiB：全文 + etag 与 stat / 磁盘读回同源。
+    auto cfg_resp = content("stg_main", "cfg.json");
+    ASSERT_EQ(cfg_resp->getStatusCode(), drogon::k200OK);
+    const auto cfg_body = parse_body(cfg_resp);
+    EXPECT_EQ(cfg_body.at("mode").get<std::string>(), "full");
+    EXPECT_EQ(cfg_body.at("content").get<std::string>(), "{\"a\": 1}\n");
+    EXPECT_EQ(cfg_body.at("truncated"), false);
+    EXPECT_EQ(cfg_body.at("etag").get<std::string>(), disk_config_etag(cfg_path));
+    EXPECT_EQ(cfg_body.at("etag").get<std::string>(), stat_etag("stg_main", "cfg.json"));
+
+    // 日志默认尾部 256 KiB 行对齐：raw_start=7856（换行）→ offset=7857。
+    auto log_resp = content("stg_main", "app.log");
+    ASSERT_EQ(log_resp->getStatusCode(), drogon::k200OK);
+    const auto log_body = parse_body(log_resp);
+    EXPECT_EQ(log_body.at("mode").get<std::string>(), "tail");
+    EXPECT_EQ(log_body.at("size").get<std::size_t>(), 270000u);
+    EXPECT_EQ(log_body.at("offset").get<std::size_t>(), 7857u);
+    EXPECT_EQ(log_body.at("length").get<std::size_t>(), 262143u);
+    EXPECT_EQ(log_body.at("truncated"), true);
+    EXPECT_EQ(log_body.at("content").get<std::string>(), log_content.substr(7857));
+    EXPECT_EQ(log_body.at("etag").get<std::string>(), stat_etag("stg_main", "app.log"));
+
+    // 小日志（< 256 KiB）：尾部即全文，offset=0、truncated=false。
+    auto small_resp = content("stg_main", "small.log");
+    ASSERT_EQ(small_resp->getStatusCode(), drogon::k200OK);
+    const auto small = parse_body(small_resp);
+    EXPECT_EQ(small.at("mode").get<std::string>(), "tail");
+    EXPECT_EQ(small.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(small.at("length").get<std::size_t>(), 18u);
+    EXPECT_EQ(small.at("size").get<std::size_t>(), 18u);
+    EXPECT_EQ(small.at("truncated"), false);
+    EXPECT_EQ(small.at("content").get<std::string>(), "line1\nline2\nline3\n");
+
+    // 显式 tail：按行对齐。
+    auto tail10 = parse_body(content_params("stg_main", "small.log", {{"tail", "10"}}));
+    EXPECT_EQ(tail10.at("mode").get<std::string>(), "tail");
+    EXPECT_EQ(tail10.at("offset").get<std::size_t>(), 12u);
+    EXPECT_EQ(tail10.at("length").get<std::size_t>(), 6u);
+    EXPECT_EQ(tail10.at("size").get<std::size_t>(), 18u);
+    EXPECT_EQ(tail10.at("truncated"), true);
+    EXPECT_EQ(tail10.at("content").get<std::string>(), "line3\n");
+    auto tail18 = parse_body(content_params("stg_main", "small.log", {{"tail", "18"}}));
+    EXPECT_EQ(tail18.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(tail18.at("length").get<std::size_t>(), 18u);
+    EXPECT_EQ(tail18.at("truncated"), false);
+    EXPECT_EQ(tail18.at("content").get<std::string>(), "line1\nline2\nline3\n");
+    auto tail7 = parse_body(content_params("stg_main", "small.log", {{"tail", "7"}}));
+    EXPECT_EQ(tail7.at("offset").get<std::size_t>(), 12u);
+    EXPECT_EQ(tail7.at("length").get<std::size_t>(), 6u);
+    EXPECT_EQ(tail7.at("truncated"), true);
+    EXPECT_EQ(tail7.at("content").get<std::string>(), "line3\n");
+    auto app_tail100 = parse_body(content_params("stg_main", "app.log", {{"tail", "100"}}));
+    EXPECT_EQ(app_tail100.at("offset").get<std::size_t>(), 269901u);
+    EXPECT_EQ(app_tail100.at("length").get<std::size_t>(), 99u);
+    EXPECT_EQ(app_tail100.at("truncated"), true);
+    EXPECT_EQ(app_tail100.at("content").get<std::string>(), log_content.substr(269901));
+
+    // 显式 offset / limit（任一出现即 segment），UTF-8 字符边界对齐。
+    auto seg_whole =
+        parse_body(content_params("stg_main", "utf8.txt", {{"offset", "0"}, {"limit", "9"}}));
+    EXPECT_EQ(seg_whole.at("mode").get<std::string>(), "segment");
+    EXPECT_EQ(seg_whole.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_whole.at("length").get<std::size_t>(), 9u);
+    EXPECT_EQ(seg_whole.at("truncated"), false);
+    EXPECT_EQ(seg_whole.at("content").get<std::string>(), utf8);
+
+    auto seg_split_end =
+        parse_body(content_params("stg_main", "utf8.txt", {{"offset", "0"}, {"limit", "2"}}));
+    EXPECT_EQ(seg_split_end.at("mode").get<std::string>(), "segment");
+    EXPECT_EQ(seg_split_end.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_split_end.at("length").get<std::size_t>(), 1u);
+    EXPECT_EQ(seg_split_end.at("truncated"), true);
+    EXPECT_EQ(seg_split_end.at("content").get<std::string>(), "A");
+
+    auto seg_mid_start =
+        parse_body(content_params("stg_main", "utf8.txt", {{"offset", "2"}, {"limit", "5"}}));
+    EXPECT_EQ(seg_mid_start.at("offset").get<std::size_t>(), 4u);
+    EXPECT_EQ(seg_mid_start.at("length").get<std::size_t>(), 1u);
+    EXPECT_EQ(seg_mid_start.at("truncated"), true);
+    EXPECT_EQ(seg_mid_start.at("content").get<std::string>(), "B");
+
+    auto seg_zero =
+        parse_body(content_params("stg_main", "utf8.txt", {{"offset", "1"}, {"limit", "2"}}));
+    EXPECT_EQ(seg_zero.at("offset").get<std::size_t>(), 1u);
+    EXPECT_EQ(seg_zero.at("length").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_zero.at("truncated"), true);
+    EXPECT_EQ(seg_zero.at("content").get<std::string>(), "");
+
+    auto seg_from_cont =
+        parse_body(content_params("stg_main", "utf8.txt", {{"offset", "3"}, {"limit", "100"}}));
+    EXPECT_EQ(seg_from_cont.at("offset").get<std::size_t>(), 4u);
+    EXPECT_EQ(seg_from_cont.at("length").get<std::size_t>(), 5u);
+    EXPECT_EQ(seg_from_cont.at("truncated"), true);
+    EXPECT_EQ(seg_from_cont.at("content").get<std::string>(),
+              "B\xE5\xA5\xBD"
+              "C");
+
+    auto seg_offset_only = parse_body(content_params("stg_main", "plain.txt", {{"offset", "0"}}));
+    EXPECT_EQ(seg_offset_only.at("mode").get<std::string>(), "segment");
+    EXPECT_EQ(seg_offset_only.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_offset_only.at("length").get<std::size_t>(), 12u);
+    EXPECT_EQ(seg_offset_only.at("truncated"), false);
+    EXPECT_EQ(seg_offset_only.at("content").get<std::string>(), "hello\nworld\n");
+
+    auto seg_limit_only = parse_body(content_params("stg_main", "plain.txt", {{"limit", "5"}}));
+    EXPECT_EQ(seg_limit_only.at("mode").get<std::string>(), "segment");
+    EXPECT_EQ(seg_limit_only.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_limit_only.at("length").get<std::size_t>(), 5u);
+    EXPECT_EQ(seg_limit_only.at("truncated"), true);
+    EXPECT_EQ(seg_limit_only.at("content").get<std::string>(), "hello");
+
+    auto seg_big = parse_body(
+        content_params("stg_main", "big.txt", {{"offset", "1048570"}, {"limit", "100"}}));
+    EXPECT_EQ(seg_big.at("offset").get<std::size_t>(), 1048570u);
+    EXPECT_EQ(seg_big.at("length").get<std::size_t>(), 16u);
+    EXPECT_EQ(seg_big.at("truncated"), true);
+    EXPECT_EQ(seg_big.at("content").get<std::string>(), std::string(16, 'A'));
+
+    auto seg_past_end =
+        parse_body(content_params("stg_main", "big.txt", {{"offset", "1048586"}, {"limit", "10"}}));
+    EXPECT_EQ(seg_past_end.at("offset").get<std::size_t>(), 1048586u);
+    EXPECT_EQ(seg_past_end.at("length").get<std::size_t>(), 0u);
+    EXPECT_EQ(seg_past_end.at("content").get<std::string>(), "");
+
+    // 非日志 >1 MiB：只读前 1 MiB（长度 ≤1 MiB）并 truncated=true；恰好 1 MiB 不截断。
+    auto big_resp = content("stg_main", "big.txt");
+    ASSERT_EQ(big_resp->getStatusCode(), drogon::k200OK);
+    const auto big = parse_body(big_resp);
+    EXPECT_EQ(big.at("mode").get<std::string>(), "full");
+    EXPECT_EQ(big.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(big.at("length").get<std::size_t>(), kStrategyFileReadLimit);
+    EXPECT_EQ(big.at("size").get<std::size_t>(), kStrategyFileReadLimit + 10);
+    EXPECT_EQ(big.at("truncated"), true);
+    EXPECT_EQ(big.at("content").get<std::string>().size(), kStrategyFileReadLimit);
+    EXPECT_EQ(big.at("etag").get<std::string>(), stat_etag("stg_main", "big.txt"));
+
+    auto exact_resp = content("stg_main", "exact.txt");
+    ASSERT_EQ(exact_resp->getStatusCode(), drogon::k200OK);
+    const auto exact = parse_body(exact_resp);
+    EXPECT_EQ(exact.at("mode").get<std::string>(), "full");
+    EXPECT_EQ(exact.at("offset").get<std::size_t>(), 0u);
+    EXPECT_EQ(exact.at("length").get<std::size_t>(), kStrategyFileReadLimit);
+    EXPECT_EQ(exact.at("size").get<std::size_t>(), kStrategyFileReadLimit);
+    EXPECT_EQ(exact.at("truncated"), false);
+    EXPECT_EQ(exact.at("etag").get<std::string>(), stat_etag("stg_main", "exact.txt"));
+
+    // 登记配置 >1 MiB：413 config_too_large（大小优先于二进制嗅探；不截断）。
+    expect_code(content("stg_overcfg", "bigcfg.json"), drogon::k413RequestEntityTooLarge,
+                "config too large", "config_too_large");
+    expect_code(content("stg_overbin", "bigbin.json"), drogon::k413RequestEntityTooLarge,
+                "config too large", "config_too_large");
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_overcfg")),
+                drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_overbin")),
+                drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+
+    // 二进制 / 目录 / 根 / 缺失。
+    expect_code(content("stg_main", "binary.dat"), drogon::k400BadRequest, "not text file",
+                "not_text_file");
+    expect_code(content("stg_main", "subdir"), drogon::k400BadRequest, "not text file",
+                "not_text_file");
+    expect_code(content("stg_main", ""), drogon::k400BadRequest, "not text file", "not_text_file");
+    expect_code(content("stg_main", "missing.txt"), drogon::k404NotFound, "file not found",
+                "file_not_found");
+}
+
+TEST_F(StrategyControllerTest, WorkspaceDownloadFullRangeHeadersAndErrors) {
+    const auto work = dir_ / "work";
+    const std::string elf = std::string(
+                                "\x7f"
+                                "ELF",
+                                4) +
+                            std::string(4, '\0');
+    const std::string exe = make_file_with_content("work/stg_demo", elf);
+    make_workspace_file_executable(exe);
+    const std::string content = std::string(
+        "0123\0"
+        "456789",
+        10);
+    ASSERT_EQ(content.size(), 10u);
+    make_file_with_content("work/content.bin", content);
+    make_file_with_content("work/中文 名.txt", "text\n");
+    make_file_with_content("work/empty.bin", "");
+    std::filesystem::create_directories(work / "subdir");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+
+    auto download = [this](const std::string& path, const std::string& range) {
+        auto req = with_param(admin_req(), "path", path);
+        if (!range.empty()) {
+            req->addHeader("Range", range);
+        }
+        return invoke(&StrategyCtrl::download_workspace_file, req, std::string("stg_demo"));
+    };
+
+    auto full = download("content.bin", "");
+    ASSERT_EQ(full->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(full->body(), content);
+    EXPECT_NE(full->contentTypeString().find("application/octet-stream"), std::string::npos);
+    EXPECT_EQ(full->getHeader("Content-Disposition"), "attachment; filename*=UTF-8''content.bin");
+    EXPECT_EQ(full->getHeader("X-Content-Type-Options"), "nosniff");
+    EXPECT_EQ(full->getHeader("Accept-Ranges"), "bytes");
+    EXPECT_TRUE(full->getHeader("Content-Range").empty());
+    EXPECT_TRUE(full->sendfileName().empty());
+
+    struct RangeCase {
+        const char* header;
+        std::string body;
+        std::string content_range;
+    };
+    const std::vector<RangeCase> range_cases = {
+        {"bytes=2-5", content.substr(2, 4), "bytes 2-5/10"},
+        {"bytes=7-", content.substr(7), "bytes 7-9/10"},
+        {"bytes=0-4", content.substr(0, 5), "bytes 0-4/10"},
+        {"bytes=0-9", content, "bytes 0-9/10"},
+        {"bytes=8-99", content.substr(8), "bytes 8-9/10"},
+    };
+    for (const auto& range_case : range_cases) {
+        SCOPED_TRACE(range_case.header);
+        auto resp = download("content.bin", range_case.header);
+        ASSERT_EQ(resp->getStatusCode(), drogon::k206PartialContent);
+        EXPECT_EQ(resp->body(), range_case.body);
+        EXPECT_EQ(resp->getHeader("Content-Range"), range_case.content_range);
+        EXPECT_EQ(resp->getHeader("Content-Disposition"),
+                  "attachment; filename*=UTF-8''content.bin");
+        EXPECT_EQ(resp->getHeader("X-Content-Type-Options"), "nosniff");
+        EXPECT_EQ(resp->getHeader("Accept-Ranges"), "bytes");
+        EXPECT_NE(resp->contentTypeString().find("application/octet-stream"), std::string::npos);
+    }
+
+    for (const char* header : {"bytes=10-12", "bytes=5-2", "bytes=0-1,3-4", "items=0-1",
+                               "bytes=x-y", "bytes=-5", "bytes=0-1-2"}) {
+        SCOPED_TRACE(header);
+        auto resp = download("content.bin", header);
+        expect_code(resp, drogon::k416RequestedRangeNotSatisfiable, "range not satisfiable",
+                    "range_not_satisfiable");
+        EXPECT_NE(resp->contentTypeString().find("application/json"), std::string::npos);
+    }
+
+    // 空文件：200 空 body、无 Content-Range；任何 Range → 416。
+    auto empty_resp = download("empty.bin", "");
+    ASSERT_EQ(empty_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_TRUE(empty_resp->body().empty());
+    EXPECT_EQ(empty_resp->getHeader("Content-Disposition"),
+              "attachment; filename*=UTF-8''empty.bin");
+    EXPECT_TRUE(empty_resp->getHeader("Content-Range").empty());
+    EXPECT_NE(empty_resp->contentTypeString().find("application/octet-stream"), std::string::npos);
+    for (const char* header : {"bytes=0-0", "bytes=0-"}) {
+        SCOPED_TRACE(header);
+        expect_code(download("empty.bin", header), drogon::k416RequestedRangeNotSatisfiable,
+                    "range not satisfiable", "range_not_satisfiable");
+    }
+
+    // 文件名含空格 / 中文：filename*=UTF-8'' percent-encode。
+    auto name_resp = download("中文 名.txt", "");
+    ASSERT_EQ(name_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(name_resp->body(), "text\n");
+    EXPECT_EQ(name_resp->getHeader("Content-Disposition"),
+              "attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E5%90%8D.txt");
+
+    // 二进制入口 exe 允许下载原始字节。
+    auto exe_resp = download("stg_demo", "");
+    ASSERT_EQ(exe_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(exe_resp->body(), elf);
+    EXPECT_EQ(exe_resp->getHeader("Content-Disposition"), "attachment; filename*=UTF-8''stg_demo");
+
+    // 目录 / 缺失 → 404；路径非法 → 400（路径校验先于 Range）。
+    expect_code(download("subdir", ""), drogon::k404NotFound, "file not found", "file_not_found");
+    expect_code(download("missing.bin", "bytes=0-0"), drogon::k404NotFound, "file not found",
+                "file_not_found");
+    expect_code(download("/abs", "bytes=9-0"), drogon::k400BadRequest, "invalid path",
+                "invalid_path");
+    expect_code(download("../escape", "bytes=0-0"), drogon::k400BadRequest, "invalid path",
+                "invalid_path");
+}
+
+TEST_F(StrategyControllerTest, FileReadSniffsBinaryNotTextAndUtf8BoundaryTruncation) {
+    const auto work = dir_ / "work";
+    const std::string native_exe =
+        make_file_with_content("work/native_stg", std::string("\x7f"
+                                                              "ELF",
+                                                              4) +
+                                                      std::string(4, '\0'));
+    make_workspace_file_executable(native_exe);
+    prime_strategy_with("stg_native", native_exe, {{"work_dir", work.string()}});
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "entry_source"),
+                       std::string("stg_native")),
+                drogon::k400BadRequest, "not text file", "not_text_file");
+
+    // 二进制内容即使扩展名是 .py 仍按内容嗅探判 not_text_file。
+    const std::string native_py = make_file_with_content("work/native.py", std::string("x\0y", 3));
+    prime_strategy_with("stg_native_py", native_py, {{"work_dir", work.string()}});
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "entry_source"),
+                       std::string("stg_native_py")),
+                drogon::k400BadRequest, "not text file", "not_text_file");
+
+    // 文本入口（.py）正常返回文本；不带 etag。
+    const std::string py_content = "#!/usr/bin/env python3\nprint(1)\n";
+    const std::string py_entry = make_file_with_content("work/entry.py", py_content);
+    prime_strategy_with("stg_py", py_entry, {{"work_dir", work.string()}});
+    auto py_resp = invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "entry_source"),
+                          std::string("stg_py"));
+    ASSERT_EQ(py_resp->getStatusCode(), drogon::k200OK);
+    const auto py_body = parse_body(py_resp);
+    EXPECT_EQ(py_body.at("content").get<std::string>(), py_content);
+    EXPECT_EQ(py_body.at("truncated"), false);
+    EXPECT_FALSE(py_body.contains("etag"));
+
+    // config 二进制（小）→ 400 not_text_file；>1 MiB → 413 config_too_large（大小优先）。
+    const std::string bin_cfg = make_file_with_content("work/bin.json", std::string("a\0b", 3));
+    prime_strategy_with("stg_bin_cfg", py_entry,
+                        {{"work_dir", work.string()}, {"config_path", "bin.json"}});
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_bin_cfg")),
+                drogon::k400BadRequest, "not text file", "not_text_file");
+    (void)bin_cfg;
+
+    const std::string big_bin_cfg =
+        make_file_with_content("work/bigbin.json", std::string(kStrategyFileReadLimit + 1, '\0'));
+    prime_strategy_with("stg_big_bin_cfg", py_entry,
+                        {{"work_dir", work.string()}, {"config_path", "bigbin.json"}});
+    expect_code(invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "config"),
+                       std::string("stg_big_bin_cfg")),
+                drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+    (void)big_bin_cfg;
+
+    // readme >1 MiB 且 1 MiB 截断处落在多字节字符中间：向下对齐，不拆字符。
+    const std::string split_readme =
+        std::string(kStrategyFileReadLimit - 1, 'a') + "\xE4\xBD\xA0" + "B";
+    make_file_with_content("work/split.md", split_readme);
+    prime_strategy_with("stg_readme_big", py_entry,
+                        {{"work_dir", work.string()}, {"readme_path", "split.md"}});
+    auto split_resp = invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "readme"),
+                             std::string("stg_readme_big"));
+    ASSERT_EQ(split_resp->getStatusCode(), drogon::k200OK);
+    const auto split_body = parse_body(split_resp);
+    EXPECT_EQ(split_body.at("truncated"), true);
+    const std::string split_content = split_body.at("content").get<std::string>();
+    ASSERT_EQ(split_content.size(), kStrategyFileReadLimit - 1);
+    EXPECT_EQ(split_content, std::string(kStrategyFileReadLimit - 1, 'a'));
+    EXPECT_FALSE(split_body.contains("etag"));
+
+    // readme 恰好 1 MiB：不截断。
+    make_file_with_content("work/exact.md", std::string(kStrategyFileReadLimit, 'R'));
+    prime_strategy_with("stg_readme_exact", py_entry,
+                        {{"work_dir", work.string()}, {"readme_path", "exact.md"}});
+    auto exact_resp = invoke(&StrategyCtrl::read_file, with_param(admin_req(), "kind", "readme"),
+                             std::string("stg_readme_exact"));
+    ASSERT_EQ(exact_resp->getStatusCode(), drogon::k200OK);
+    const auto exact_body = parse_body(exact_resp);
+    EXPECT_EQ(exact_body.at("truncated"), false);
+    EXPECT_EQ(exact_body.at("content").get<std::string>().size(), kStrategyFileReadLimit);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceShortcutsInRootAndRegistrationFlags) {
+    const auto root = dir_ / "strategy_root";
+    const std::string in_exe = make_file_with_content("strategy_root/stg_inroot", "#!/bin/sh\n");
+    make_workspace_file_executable(in_exe);
+    make_file_with_content("strategy_root/cfg/app.json", "{\"in\": true}\n");
+    make_file_with_content("strategy_root/README.md", "# In root\n");
+    prime_strategy_with("stg_inroot", in_exe,
+                        {{"work_dir", root.string()},
+                         {"config_path", "cfg/app.json"},
+                         {"readme_path", "README.md"},
+                         {"logs_dir", root.string()}});
+    auto resp = invoke(&StrategyCtrl::list_workspace_files, with_param(admin_req(), "path", ""),
+                       std::string("stg_inroot"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    const auto& shortcuts = body.at("shortcuts");
+    ASSERT_EQ(shortcuts.size(), 4u);
+    const std::vector<std::string> keys = {"entry_source", "config", "readme", "logs"};
+    const std::vector<std::string> labels = {"入口源码", "配置", "简介", "日志"};
+    const std::vector<std::string> kinds = {"file", "file", "file", "log_dir"};
+    const std::vector<std::string> paths = {"stg_inroot", "cfg/app.json", "README.md", ""};
+    for (std::size_t i = 0; i < 4; ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(shortcuts[i].at("key").get<std::string>(), keys[i]);
+        EXPECT_EQ(shortcuts[i].at("label").get<std::string>(), labels[i]);
+        EXPECT_EQ(shortcuts[i].at("kind").get<std::string>(), kinds[i]);
+        EXPECT_EQ(shortcuts[i].at("registered"), true);
+        EXPECT_EQ(shortcuts[i].at("in_root"), true);
+        ASSERT_TRUE(shortcuts[i].contains("path"));
+        EXPECT_EQ(shortcuts[i].at("path").get<std::string>(), paths[i]);
+    }
+
+    // 根内登记文件在 entries 中 registered=true；目录条目按自身路径登记。
+    const auto* readme_entry = find_workspace_entry(body, "README.md");
+    ASSERT_NE(readme_entry, nullptr);
+    EXPECT_EQ(readme_entry->at("registered"), true);
+    const auto* exe_entry = find_workspace_entry(body, "stg_inroot");
+    ASSERT_NE(exe_entry, nullptr);
+    EXPECT_EQ(exe_entry->at("registered"), true);
+    EXPECT_EQ(exe_entry->at("read_only_reason").get<std::string>(), "entry_exe");
+    const auto* dir_entry = find_workspace_entry(body, "cfg");
+    ASSERT_NE(dir_entry, nullptr);
+    EXPECT_EQ(dir_entry->at("type"), "directory");
+    EXPECT_EQ(dir_entry->at("registered"), false);
+
+    auto cfg_resp = invoke(&StrategyCtrl::list_workspace_files,
+                           with_param(admin_req(), "path", "cfg"), std::string("stg_inroot"));
+    ASSERT_EQ(cfg_resp->getStatusCode(), drogon::k200OK);
+    const auto cfg_body = parse_body(cfg_resp);
+    const auto* app_entry = find_workspace_entry(cfg_body, "app.json");
+    ASSERT_NE(app_entry, nullptr);
+    EXPECT_EQ(app_entry->at("path"), "cfg/app.json");
+    EXPECT_EQ(app_entry->at("registered"), true);
+
+    // 仅登记 config 字段为系统配置文件（legacy）：快捷入口出现但不返回绝对路径。
+    const std::string ext_exe =
+        make_file_with_content("bin/stg_shortcut_ext", std::string("\x7f"
+                                                                   "ELF",
+                                                                   4) +
+                                                           std::string(4, '\0'));
+    prime_strategy_with("stg_forbidden_cfg", ext_exe,
+                        {{"work_dir", root.string()},
+                         {"config_path", (dztrader::paths::configs() / "webui.json").string()}});
+    auto forbidden_resp =
+        invoke(&StrategyCtrl::list_workspace_files, with_param(admin_req(), "path", ""),
+               std::string("stg_forbidden_cfg"));
+    ASSERT_EQ(forbidden_resp->getStatusCode(), drogon::k200OK);
+    const auto forbidden_body = parse_body(forbidden_resp);
+    const auto& forbidden_shortcuts = forbidden_body.at("shortcuts");
+    ASSERT_EQ(forbidden_shortcuts.size(), 2u);
+    EXPECT_EQ(forbidden_shortcuts[1].at("key").get<std::string>(), "config");
+    EXPECT_EQ(forbidden_shortcuts[1].at("in_root"), false);
+    EXPECT_FALSE(forbidden_shortcuts[1].contains("path"));
+    expect_json_strings_have_no_path_separator(forbidden_shortcuts);
+
+    // exe 字段为空：entry_source 恒有（in_root=false 且无 path）。
+    prime_strategy_with("stg_noexe", "", {{"work_dir", root.string()}});
+    auto noexe_resp = invoke(&StrategyCtrl::list_workspace_files,
+                             with_param(admin_req(), "path", ""), std::string("stg_noexe"));
+    ASSERT_EQ(noexe_resp->getStatusCode(), drogon::k200OK);
+    const auto noexe_body = parse_body(noexe_resp);
+    ASSERT_EQ(noexe_body.at("shortcuts").size(), 1u);
+    EXPECT_EQ(noexe_body.at("shortcuts")[0].at("key").get<std::string>(), "entry_source");
+    EXPECT_EQ(noexe_body.at("shortcuts")[0].at("registered"), true);
+    EXPECT_EQ(noexe_body.at("shortcuts")[0].at("in_root"), false);
+    EXPECT_FALSE(noexe_body.at("shortcuts")[0].contains("path"));
+}
+
+TEST_F(StrategyControllerTest, ExternalShortcutsStatDownloadAndLogDownload) {
+    const auto root = dir_ / "strategy_root";
+    std::filesystem::create_directories(root);
+    const std::string ext_elf = std::string(
+                                    "\x7f"
+                                    "ELF",
+                                    4) +
+                                std::string(4, '\0');
+    const std::string ext_exe = make_file_with_content("bin/stg_ext", ext_elf);
+    make_workspace_file_executable(ext_exe);
+    const std::string cfg_content = "{\"a\": 1}\n";
+    const std::string ext_cfg = make_file_with_content("cfg/app.json", cfg_content);
+    const std::string ext_readme = make_file_with_content("docs/readme.md", "# Readme\n");
+    make_file_with_content("logs/a.log", "line1\nline2\n");
+    std::filesystem::create_directories(dir_ / "logs" / "dir.log");
+    make_file_with_content("outside/secret.log", "secret\n");
+    prime_strategy_with("stg_ext", ext_exe,
+                        {{"work_dir", root.string()},
+                         {"config_path", ext_cfg},
+                         {"readme_path", ext_readme},
+                         {"logs_dir", (dir_ / "logs").string()}});
+    const std::regex mtime_shape(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?)");
+
+    // 根外快捷入口：in_root=false、无 path、不返回绝对路径。
+    auto list_resp = invoke(&StrategyCtrl::list_workspace_files,
+                            with_param(admin_req(), "path", ""), std::string("stg_ext"));
+    ASSERT_EQ(list_resp->getStatusCode(), drogon::k200OK);
+    const auto list_body = parse_body(list_resp);
+    const auto& shortcuts = list_body.at("shortcuts");
+    ASSERT_EQ(shortcuts.size(), 4u);
+    const std::vector<std::string> keys = {"entry_source", "config", "readme", "logs"};
+    const std::vector<std::string> labels = {"入口源码", "配置", "简介", "日志"};
+    const std::vector<std::string> kinds = {"file", "file", "file", "log_dir"};
+    for (std::size_t i = 0; i < 4; ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(shortcuts[i].at("key").get<std::string>(), keys[i]);
+        EXPECT_EQ(shortcuts[i].at("label").get<std::string>(), labels[i]);
+        EXPECT_EQ(shortcuts[i].at("kind").get<std::string>(), kinds[i]);
+        EXPECT_EQ(shortcuts[i].at("registered"), true);
+        EXPECT_EQ(shortcuts[i].at("in_root"), false);
+        EXPECT_FALSE(shortcuts[i].contains("path"));
+    }
+    expect_json_strings_have_no_path_separator(shortcuts);
+    EXPECT_TRUE(list_body.at("entries").empty());
+
+    auto stat_kind = [this](const std::string& id, const std::string& kind) {
+        return invoke(&StrategyCtrl::stat_registered_file, with_param(admin_req(), "kind", kind),
+                      id);
+    };
+
+    auto exe_stat_resp = stat_kind("stg_ext", "entry_source");
+    ASSERT_EQ(exe_stat_resp->getStatusCode(), drogon::k200OK);
+    const auto exe_stat = parse_body(exe_stat_resp);
+    EXPECT_EQ(exe_stat.at("name").get<std::string>(), "stg_ext");
+    EXPECT_FALSE(exe_stat.contains("path"));
+    EXPECT_EQ(exe_stat.at("registered"), true);
+    EXPECT_EQ(exe_stat.at("type").get<std::string>(), "file");
+    EXPECT_EQ(exe_stat.at("size").get<std::size_t>(), ext_elf.size());
+    EXPECT_TRUE(std::regex_match(exe_stat.at("mtime").get<std::string>(), mtime_shape));
+    EXPECT_EQ(exe_stat.at("text"), false);
+    EXPECT_EQ(exe_stat.at("binary"), true);
+    EXPECT_EQ(exe_stat.at("is_log"), false);
+    EXPECT_EQ(exe_stat.at("executable"), true);
+    EXPECT_EQ(exe_stat.at("editable"), false);
+    EXPECT_EQ(exe_stat.at("read_only_reason").get<std::string>(), "entry_exe");
+    EXPECT_FALSE(exe_stat.contains("etag"));
+    EXPECT_FALSE(exe_stat.contains("encoding"));
+    EXPECT_FALSE(exe_stat.contains("line_ending"));
+    expect_json_strings_have_no_path_separator(exe_stat);
+
+    auto cfg_stat_resp = stat_kind("stg_ext", "config");
+    ASSERT_EQ(cfg_stat_resp->getStatusCode(), drogon::k200OK);
+    const auto cfg_stat = parse_body(cfg_stat_resp);
+    EXPECT_EQ(cfg_stat.at("name").get<std::string>(), "app.json");
+    EXPECT_FALSE(cfg_stat.contains("path"));
+    EXPECT_EQ(cfg_stat.at("registered"), true);
+    EXPECT_EQ(cfg_stat.at("type").get<std::string>(), "file");
+    EXPECT_EQ(cfg_stat.at("size").get<std::size_t>(), cfg_content.size());
+    EXPECT_EQ(cfg_stat.at("text"), true);
+    EXPECT_EQ(cfg_stat.at("binary"), false);
+    EXPECT_EQ(cfg_stat.at("is_log"), false);
+    EXPECT_EQ(cfg_stat.at("executable").get<bool>(), workspace_default_executable());
+    EXPECT_EQ(cfg_stat.at("editable"), true);
+    EXPECT_FALSE(cfg_stat.contains("read_only_reason"));
+    EXPECT_EQ(cfg_stat.at("etag").get<std::string>(), disk_config_etag(ext_cfg));
+    EXPECT_EQ(cfg_stat.at("encoding").get<std::string>(), "utf-8");
+    EXPECT_EQ(cfg_stat.at("line_ending").get<std::string>(), "lf");
+    expect_json_strings_have_no_path_separator(cfg_stat);
+
+    auto readme_stat_resp = stat_kind("stg_ext", "readme");
+    ASSERT_EQ(readme_stat_resp->getStatusCode(), drogon::k200OK);
+    const auto readme_stat = parse_body(readme_stat_resp);
+    EXPECT_EQ(readme_stat.at("name").get<std::string>(), "readme.md");
+    EXPECT_FALSE(readme_stat.contains("path"));
+    EXPECT_EQ(readme_stat.at("registered"), true);
+    EXPECT_EQ(readme_stat.at("text"), true);
+    EXPECT_EQ(readme_stat.at("editable"), true);
+    EXPECT_EQ(readme_stat.at("etag").get<std::string>(), disk_config_etag(ext_readme));
+    expect_json_strings_have_no_path_separator(readme_stat);
+
+    expect_code(stat_kind("stg_ext", "bogus"), drogon::k400BadRequest, "invalid file kind",
+                "invalid_file_kind");
+    expect_code(invoke(&StrategyCtrl::download_registered_file,
+                       with_param(admin_req(), "kind", "bogus"), std::string("stg_ext")),
+                drogon::k400BadRequest, "invalid file kind", "invalid_file_kind");
+
+    prime_strategy_with("stg_noreg", ext_exe, {{"work_dir", root.string()}});
+    expect_code(stat_kind("stg_noreg", "config"), drogon::k404NotFound, "file not registered",
+                "file_not_registered");
+    expect_code(invoke(&StrategyCtrl::download_registered_file,
+                       with_param(admin_req(), "kind", "config"), std::string("stg_noreg")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+    expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", "bad.log"),
+                       std::string("stg_noreg")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+
+    // 旧快捷入口下载：原始字节流 + 头 + 单段 Range。
+    auto exe_dl = invoke(&StrategyCtrl::download_registered_file,
+                         with_param(admin_req(), "kind", "entry_source"), std::string("stg_ext"));
+    ASSERT_EQ(exe_dl->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(exe_dl->body(), ext_elf);
+    EXPECT_EQ(exe_dl->getHeader("Content-Disposition"), "attachment; filename*=UTF-8''stg_ext");
+    EXPECT_EQ(exe_dl->getHeader("X-Content-Type-Options"), "nosniff");
+    EXPECT_EQ(exe_dl->getHeader("Accept-Ranges"), "bytes");
+    EXPECT_NE(exe_dl->contentTypeString().find("application/octet-stream"), std::string::npos);
+
+    auto cfg_dl_req = with_param(admin_req(), "kind", "config");
+    cfg_dl_req->addHeader("Range", "bytes=0-4");
+    auto cfg_dl =
+        invoke(&StrategyCtrl::download_registered_file, cfg_dl_req, std::string("stg_ext"));
+    ASSERT_EQ(cfg_dl->getStatusCode(), drogon::k206PartialContent);
+    EXPECT_EQ(cfg_dl->body(), cfg_content.substr(0, 5));
+    EXPECT_EQ(cfg_dl->getHeader("Content-Range"),
+              "bytes 0-4/" + std::to_string(cfg_content.size()));
+    EXPECT_EQ(cfg_dl->getHeader("Content-Disposition"), "attachment; filename*=UTF-8''app.json");
+    auto bad_range_req = with_param(admin_req(), "kind", "config");
+    bad_range_req->addHeader("Range", "bytes=0-1,2-3");
+    expect_code(
+        invoke(&StrategyCtrl::download_registered_file, bad_range_req, std::string("stg_ext")),
+        drogon::k416RequestedRangeNotSatisfiable, "range not satisfiable", "range_not_satisfiable");
+
+    // 日志快捷入口下载：headers / Range / 错误顺序。
+    auto log_dl = invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", "a.log"),
+                         std::string("stg_ext"));
+    ASSERT_EQ(log_dl->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(log_dl->body(), "line1\nline2\n");
+    EXPECT_EQ(log_dl->getHeader("Content-Disposition"), "attachment; filename*=UTF-8''a.log");
+    EXPECT_EQ(log_dl->getHeader("X-Content-Type-Options"), "nosniff");
+    EXPECT_EQ(log_dl->getHeader("Accept-Ranges"), "bytes");
+    EXPECT_NE(log_dl->contentTypeString().find("application/octet-stream"), std::string::npos);
+
+    auto log_range_req = with_param(admin_req(), "name", "a.log");
+    log_range_req->addHeader("Range", "bytes=0-4");
+    auto log_range = invoke(&StrategyCtrl::download_log, log_range_req, std::string("stg_ext"));
+    ASSERT_EQ(log_range->getStatusCode(), drogon::k206PartialContent);
+    EXPECT_EQ(log_range->body(), "line1");
+    EXPECT_EQ(log_range->getHeader("Content-Range"), "bytes 0-4/12");
+
+    for (const std::string& bad_name :
+         {std::string(), std::string("a.txt"), std::string("../escape.log"), std::string("a/b.log"),
+          std::string("a\\b.log"), std::string("n\0.log", 6)}) {
+        SCOPED_TRACE(bad_name);
+        expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", bad_name),
+                           std::string("stg_ext")),
+                    drogon::k400BadRequest, "invalid log name", "invalid_log_name");
+    }
+    for (const char* name : {"missing.log", "dir.log"}) {
+        SCOPED_TRACE(name);
+        expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", name),
+                           std::string("stg_ext")),
+                    drogon::k404NotFound, "log not found", "log_not_found");
+    }
+    auto bad_log_range = with_param(admin_req(), "name", "a.log");
+    bad_log_range->addHeader("Range", "bytes=0-1,2-3");
+    expect_code(invoke(&StrategyCtrl::download_log, bad_log_range, std::string("stg_ext")),
+                drogon::k416RequestedRangeNotSatisfiable, "range not satisfiable",
+                "range_not_satisfiable");
+
+    prime_strategy_with(
+        "stg_logs_forbidden", ext_exe,
+        {{"work_dir", root.string()}, {"logs_dir", dztrader::paths::configs().string()}});
+    expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", "a.log"),
+                       std::string("stg_logs_forbidden")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+#if !defined(_WIN32)
+    std::error_code link_ec;
+    std::filesystem::create_symlink(dir_ / "outside" / "secret.log", dir_ / "logs" / "escape.log",
+                                    link_ec);
+    ASSERT_FALSE(link_ec);
+    std::filesystem::create_symlink(dztrader::paths::configs() / "webui.json",
+                                    dir_ / "logs" / "sys.log", link_ec);
+    ASSERT_FALSE(link_ec);
+    std::filesystem::create_symlink(ext_exe, dir_ / "logs" / "exe_link.log", link_ec);
+    ASSERT_FALSE(link_ec);
+    for (const char* name : {"escape.log", "sys.log", "exe_link.log"}) {
+        SCOPED_TRACE(name);
+        expect_code(invoke(&StrategyCtrl::download_log, with_param(admin_req(), "name", name),
+                           std::string("stg_ext")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        expect_code(invoke(&StrategyCtrl::read_log_content, with_param(admin_req(), "name", name),
+                           std::string("stg_ext")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+#endif
 }
 
 }  // namespace

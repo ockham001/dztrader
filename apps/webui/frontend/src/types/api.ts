@@ -725,10 +725,96 @@ export interface StrategyLogsResponse {
   items: StrategyLogItem[]
 }
 
-/** `GET /api/strategies/{id}/logs/content?name=...` 响应（超 1 MiB 截断并 `truncated=true`） */
+/**
+ * `GET /api/strategies/{id}/logs/content?name=...` 响应（契约 rest §2.14「日志」）：
+ * 默认只读文件尾部约 256 KiB（按行对齐），`truncated` 表示是否省略了更早内容；
+ * `offset` / `length` / `size` 为新增字段（保留对旧响应的兼容，均按可选读取）。
+ */
 export interface StrategyLogContentResponse {
   content: string
   truncated: boolean
+  offset?: number
+  length?: number
+  size?: number
+}
+
+// ===== 策略文件工作区（#1313，契约 rest §2.14「策略文件工作区」；ADR 0099）=====
+/** 策略文件工作区当前状态（服务端权威）：`read_only` = 运行 / 受保护态；`writable` = 可写态 */
+export type StrategyWorkspaceState = 'read_only' | 'writable'
+
+/** 固定快捷入口 key（`entry_source` 恒有；仅已登记项出现） */
+export type StrategyWorkspaceShortcutKey = 'entry_source' | 'config' | 'readme' | 'logs'
+
+/** 快捷入口类型：文件 / 日志目录（根外 logs_dir 没有根相对 path） */
+export type StrategyWorkspaceShortcutKind = 'file' | 'log_dir'
+
+/** 工作区固定快捷入口（`path` 仅根内条目提供；根外快捷入口不返回绝对路径） */
+export interface StrategyWorkspaceShortcut {
+  key: StrategyWorkspaceShortcutKey
+  label: string
+  kind: StrategyWorkspaceShortcutKind
+  in_root: boolean
+  path?: string
+  registered: boolean
+}
+
+export type StrategyWorkspaceEntryType = 'file' | 'directory' | 'symlink'
+
+/** 只读原因（可编辑时不出现；服务端权威） */
+export type StrategyWorkspaceReadOnlyReason =
+  'state_protected' | 'binary' | 'too_large' | 'entry_exe' | 'not_text'
+
+/** 工作区目录项 / 文件元数据（`GET .../files` 的 entries 与 `stat` 共用形状） */
+export interface StrategyWorkspaceEntry {
+  name: string
+  path: string
+  type: StrategyWorkspaceEntryType
+  size?: number
+  /** ISO 8601 UTC（与日志 / `/api/logs/files` 同口径） */
+  mtime?: string
+  text?: boolean
+  binary?: boolean
+  is_log?: boolean
+  registered?: boolean
+  executable?: boolean
+  editable?: boolean
+  read_only_reason?: StrategyWorkspaceReadOnlyReason
+}
+
+/** 文本行尾口径（契约 rest §2.14：`lf` / `crlf` / `mixed`） */
+export type StrategyLineEnding = 'lf' | 'crlf' | 'mixed'
+
+/** `GET .../files/stat?path=` 响应：entry + 文本时 `etag` / `encoding` / `line_ending` */
+export interface StrategyWorkspaceStatResponse extends StrategyWorkspaceEntry {
+  etag?: string
+  encoding?: 'utf-8'
+  line_ending?: StrategyLineEnding
+}
+
+/** 旧快捷入口 `GET .../file/stat?kind=` 响应（与工作区 stat 同形） */
+export type StrategyFileStatResponse = StrategyWorkspaceStatResponse
+
+export type StrategyWorkspaceContentMode = 'full' | 'segment' | 'tail'
+
+/** `GET .../files/content` 响应（契约 rest §2.14「策略文件工作区」） */
+export interface StrategyWorkspaceContentResponse {
+  content: string
+  mode: StrategyWorkspaceContentMode
+  offset: number
+  length: number
+  size: number
+  truncated: boolean
+  etag: string
+  encoding: 'utf-8'
+  line_ending: StrategyLineEnding
+}
+
+/** `GET .../files?path=&show_hidden=0|1` 响应（根目录 / 子目录列表） */
+export interface StrategyWorkspaceListResponse {
+  path: string
+  state: StrategyWorkspaceState
+  shortcuts: StrategyWorkspaceShortcut[]
+  entries: StrategyWorkspaceEntry[]
 }
 
 // ===== 策略控制台历史（#1010，契约 rest §2.14「控制台历史」）=====

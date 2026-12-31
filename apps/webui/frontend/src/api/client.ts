@@ -245,6 +245,17 @@ export function requestText(
   }))
 }
 
+/**
+ * 二进制响应（#1313 策略文件工作区下载）：认证头、超时（含响应体读取）、401 单飞刷新
+ * 重试与非 2xx `ApiError` 语义与 JSON / 文本请求同源，唯一差异是响应体按 Blob 返回。
+ */
+export function requestBlob(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Blob> {
+  return requestParsed(path, options, resp => resp.blob())
+}
+
 export const api = {
   get: <T>(path: string, options?: RequestOptions) => request<T>(path, options),
   post: <T>(path: string, body?: unknown, options?: RequestOptions) =>

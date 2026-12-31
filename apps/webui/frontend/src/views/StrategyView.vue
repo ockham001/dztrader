@@ -4,9 +4,10 @@
  *
  * 本票范围：真实列表（含 enabled=false）+ 状态文本标签 + 管理员添加/编辑元数据 /
  * 启动/停止/移除（#1007）+ 注册等待/失败（匹配 request_id 的 ok=true 到达即关闭弹窗并重置）
- * + 非管理员只读。文件/日志/简介（#1008）与
- * 配置在线编辑（#1009）经「查看内容」打开的 StrategyContentViewer 提供；
- * 控制台浮窗（#1010–#1013）由独立宿主 StrategyConsoleHost 提供；本页只提供管理员入口。
+ * + 非管理员只读。「查看内容」打开的旧 520px Modal 已在 #1313 退役：原四个入口改为
+ * App 顶层非模态浮窗「策略文件工作区」（独立宿主 StrategyFileHost + 入口状态
+ * `useStrategyFileWorkspace`），本页只负责管理员入口；控制台浮窗（#1010–#1013）由独立
+ * 宿主 StrategyConsoleHost 提供。
  *
  * 数据源：store 的 `strategies`（REST GET /api/strategies 首次/刷新 + process_config /
  * process_status 实时镜像合并）。注册 pending 只由匹配当前 request_id 的 WS
@@ -19,7 +20,6 @@ import { computed, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
-import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX,
@@ -33,6 +33,7 @@ import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strat
 import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
 import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import { useStrategyConsole } from '@/composables/useStrategyConsole'
+import { openStrategyFileWorkspace } from '@/composables/useStrategyFileWorkspace'
 import { useAuthStore } from '@/stores/auth'
 import { useProcessStore } from '@/stores/process'
 import { useStrategiesStore } from '@/stores/strategies'
@@ -573,25 +574,10 @@ async function submitEdit(): Promise<void> {
   editOpen.value = false
 }
 
-// ===== 查看内容 / 在线编辑配置（#1008 / #1009，契约 rest §2.14）=====
-const contentOpen = ref(false)
-// 按 name 从实时列表派生：策略状态（state / enabled / restart_pending）变化时查看器同步跟随，
-// 配置编辑器的可编辑判定与禁用原因随之更新。
-const contentTargetName = ref<string | null>(null)
-const contentTarget = computed<StrategyItem | null>(() => {
-  if (!contentTargetName.value) return null
-  return strategies.value.find(item => item.name === contentTargetName.value) ?? null
-})
-
-function openContentModal(item: StrategyItem): void {
+// ===== 查看内容：策略文件工作区入口（#1313，契约 rest §2.14；旧 Modal 退役）=====
+function openContentWorkspace(item: StrategyItem): void {
   if (!isAdmin.value) return
-  contentTargetName.value = item.name
-  contentOpen.value = true
-}
-
-function closeContentModal(): void {
-  contentOpen.value = false
-  contentTargetName.value = null
+  openStrategyFileWorkspace(item.name)
 }
 
 // ===== 策略控制台入口（#1010，契约 rest §2.14：仅管理员）=====
@@ -885,7 +871,7 @@ function closeConsoleSettings(): void {
                 type="button"
                 class="ds-btn ds-btn--secondary ds-btn--sm"
                 data-test="strategy-content-btn"
-                @click="openContentModal(item)"
+                @click="openContentWorkspace(item)"
               >
                 查看内容
               </button>
@@ -1488,13 +1474,6 @@ function closeConsoleSettings(): void {
       <StrategyConsoleSettings />
     </Modal>
 
-    <!-- ===== 策略只读内容查看 Modal（#1008）===== -->
-    <StrategyContentViewer
-      v-if="isAdmin"
-      :strategy="contentTarget"
-      :open="contentOpen"
-      @close="closeContentModal"
-    />
   </div>
 </template>
 

@@ -52,6 +52,7 @@ function iconExists(name: string): boolean {
  * 新增 `<Icon :name="...">` 而没登记，下面的「动态用法必须登记」用例会失败。
  */
 const DYNAMIC_ICON_NAME_SOURCES: Record<string, string> = {
+  'components/shared/FloatingWindow.vue': 'maximizedActive ? arrow-minimize : Expand（最大化 / 还原）',
   'components/shared/ToastContainer.vue': 'ICON_MAP（toast level → 图标名）与模板兜底 Tips',
   'components/layout/Sidebar.vue': 'router/routes 的 navItems[].icon',
   'components/layout/ThemeDropdown.vue': 'buttonIcon（当前主题 → Sun / Moon / Switch）',
