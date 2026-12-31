@@ -158,6 +158,11 @@ foreach(testfile ${WEBUI_TESTS})
         SOURCES ${testfile} ../master/tests/test_main.cpp
         LABELS fast
         PROPERTIES ${test_properties})
+    if(MSVC AND testname STREQUAL "strategy_controller_test")
+        # #1316：该测试翻译单元含大量 TEST_F（gtest / nlohmann 宏展开节数），
+        # MSVC 超过 COFF 节数上限（C1128）需 /bigobj；仅此目标加，不动全局编译选项。
+        target_compile_options(dzweb_${testname} PRIVATE /bigobj)
+    endif()
     target_link_libraries(dzweb_${testname} PRIVATE
         dzweb_obj
         dzshm_test_support
