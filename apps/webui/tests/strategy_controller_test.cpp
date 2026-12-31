@@ -4168,7 +4168,7 @@ TEST_F(StrategyControllerTest, WorkspaceDownloadFullRangeHeadersAndErrors) {
         10);
     ASSERT_EQ(content.size(), 10u);
     make_file_with_content("work/content.bin", content);
-    make_file_with_content("work/中文 名.txt", "text\n");
+    make_file_with_content("work/name with space.txt", "text\n");
     make_file_with_content("work/empty.bin", "");
     std::filesystem::create_directories(work / "subdir");
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
@@ -4239,12 +4239,13 @@ TEST_F(StrategyControllerTest, WorkspaceDownloadFullRangeHeadersAndErrors) {
                     "range not satisfiable", "range_not_satisfiable");
     }
 
-    // 文件名含空格 / 中文：filename*=UTF-8'' percent-encode。
-    auto name_resp = download("中文 名.txt", "");
+    // 文件名含空格：filename*=UTF-8'' percent-encode（中文 percent-encode 由
+    // strategy_files_test 的纯函数用例覆盖，避免 Windows 窄路径编码差异）。
+    auto name_resp = download("name with space.txt", "");
     ASSERT_EQ(name_resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(name_resp->body(), "text\n");
     EXPECT_EQ(name_resp->getHeader("Content-Disposition"),
-              "attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E5%90%8D.txt");
+              "attachment; filename*=UTF-8''name%20with%20space.txt");
 
     // 二进制入口 exe 允许下载原始字节。
     auto exe_resp = download("stg_demo", "");
