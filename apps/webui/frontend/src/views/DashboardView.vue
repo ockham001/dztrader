@@ -189,7 +189,7 @@ const visiblePositionRows = computed<DashboardPositionRow[]>(() => (
 // - 13 个可调列 = 「账户」列 + 12 个多空持仓列（顺序/标签与 `TD_POSITION_DETAIL_COLUMNS` 一一对应）；
 // - 12 个多空列默认隐藏（`defaultVisible: false`），账户列默认可见；
 // - 固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓，及将来动态策略列）与管理员「操作」列
-//   在模板里硬编码，不进对话框、不可隐藏/排序；13 列只在核心列之后、操作列之前重排；
+//   在模板里硬编码，不进对话框、不可隐藏 / 调整列顺序；13 列只在核心列之后、操作列之前重排；
 //   #1231 起 4 个固定核心列通过 `fixedCoreColumns` 纳入同一共享列宽引擎（自适应 / 覆盖 /
 //   本地持久化 / 重置），并作为冻结前两列（合约代码 / 持仓差值）带动态偏移；
 // - 顺序 / 显隐走 useTableColumnState（#859 适配器：按用户跨设备同步），列宽只留本地；
@@ -224,7 +224,7 @@ const POSITION_COLUMNS: readonly DashboardColumn[] = [
 
 /**
  * 持仓表 4 个固定核心列（#1231）：顺序固定，硬编码渲染在可调 13 列之前；不进列设置、
- * 不可隐藏 / 排序，但通过 `fixedCoreColumns` 纳入共享列宽引擎（自适应 / 覆盖 / 本地持久化 /
+ * 不可隐藏 / 调整列顺序（可参与行排序），但通过 `fixedCoreColumns` 纳入共享列宽引擎（自适应 / 覆盖 / 本地持久化 /
  * 重置）。前两列同时 sticky（合约代码 `frozen`；持仓差值 `frozen frozen-last` + 动态 left
  * 偏移 = 首列引擎宽度）。
  */
@@ -537,7 +537,7 @@ const fundAggregate = computed<string>(() => (
 // 测量并夹 64–640px；超过 640px 截断省略 + title 全文；拖拽 / 键盘覆盖 64–1200px；双击手柄
 // 清除该列覆盖回到自适应。`cellText` 与模板逐字一致（账户展示名 / status 文案 / 金额）。
 // #1121 起资金表没有行内「操作」列；#1232 起「账户」移出可调列，成为固定核心首列（不进列设置、
-// 不可隐藏 / 排序、始终冻结，经 `fixedCoreColumns` 纳入共享列宽引擎），可调列 8 列。
+// 不可隐藏 / 调整列顺序（可参与行排序）、始终冻结，经 `fixedCoreColumns` 纳入共享列宽引擎），可调列 8 列。
 
 /** 资金面板行视图模型（store 行 + 登录态 + 结算单未确认标记 + 在线判据；见 `fundRowsView`） */
 interface FundPanelRow extends TdTradingAccountRow {
@@ -926,7 +926,7 @@ const canCancel = cancelDialog.canCancel
 // 委托表与资金表各自的页面标识互不干扰，也不影响交易数据页四表偏好。
 // #1175 起列宽接入共享列宽引擎：`loadedRows` = `orderRows`（**不是** `visibleOrderRows`——不随
 // 「仅挂单」过滤抖动，虚拟/过滤表只按已加载行集合测量）；`cellText` 与模板逐字一致。
-// #1232：「合约」移出可调列，成为固定核心首列（不进列设置、不可隐藏 / 排序、始终冻结；
+// #1232：「合约」移出可调列，成为固定核心首列（不进列设置、不可隐藏 / 调整列顺序、始终冻结；
 // 经 `fixedCoreColumns` 纳入共享列宽引擎）；可调列为剩余 8 列 + admin 时的「操作」列，
 // 两表都不再做动态首列冻结（冻结只属于固定核心首列）。
 
@@ -1007,7 +1007,7 @@ function orderCellMeasureText(ord: OrderPanelRow, column: DashboardColumn): Colu
  * 委托表固定核心首列（#1232）：key 用新 `orderContract` 而非旧可调列 `contract`——旧持久化
  * 状态里的 `contract` 必须在 order / visible / widths 三处都按既有「未知列忽略」规则丢弃
  * （沿用旧 key 会让 normalize 的 widths 集合保留旧 `widths.contract`）。固定核心首列硬编码
- * 渲染在可调列之前，不进列设置、不可隐藏 / 排序、始终冻结（单列冻结 → left 回退 0，不绑
+ * 渲染在可调列之前，不进列设置、不可隐藏 / 调整列顺序、始终冻结（单列冻结 → left 回退 0，不绑
  * `--frozen-column-offset`），经 `fixedCoreColumns` 纳入共享列宽引擎。
  */
 const ORDER_CORE_COLUMN: DashboardColumn = {
@@ -1828,7 +1828,7 @@ onUnmounted(() => {
             </div>
             <div class="auto-scroll">
               <!-- #1122：可调表头与数据单元格都由 FUND_COLUMNS 驱动（顺序 / 显隐 / 列宽同源）。
-                   #1232：固定核心首列「账户」硬编码在可调列之前（不进对话框、不可隐藏 / 排序、
+                   #1232：固定核心首列「账户」硬编码在可调列之前（不进对话框、不可隐藏 / 调整列顺序、
                    始终冻结，挂列宽手柄锚点并纳入共享列宽引擎）；隐藏可调列不渲染。 -->
               <table class="ds-table ds-table--normal dashboard-panel__table">
                 <thead class="dashboard-panel__thead">
@@ -2040,7 +2040,7 @@ onUnmounted(() => {
             <div class="auto-scroll">
               <!-- #1122：可调表头与数据单元格都由 ORDER_COLUMNS（+ admin 时的操作列）驱动，
                    顺序 / 显隐 / 列宽同源；隐藏列不渲染。
-                   #1232：固定核心首列「合约」硬编码在可调列之前（不进对话框、不可隐藏 / 排序、
+                   #1232：固定核心首列「合约」硬编码在可调列之前（不进对话框、不可隐藏 / 调整列顺序、
                    始终冻结，挂列宽手柄锚点并纳入共享列宽引擎）；状态图标仍留在合约格内。
                    行内「撤单」入口（仅 admin，且仅非终态行）：
                    双击不可键盘化，因此除 tabindex+Enter 外另给一个可被发现的操作列。终态行的这一格
