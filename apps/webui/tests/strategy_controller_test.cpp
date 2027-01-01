@@ -102,8 +102,9 @@ std::function<void(const drogon::HttpResponsePtr&)> capture_callback(
 /// 原 5 s 固定墙钟上界只是防挂死哨兵，却会把这些 stall 误判成回调丢失；现改为由被测
 /// handler 自身超时契约推导上界（判据仍是「回调到达」事件，命中即早退，不额外消耗墙钟）。
 constexpr auto kHandlerCallbackStallMargin = std::chrono::seconds(60);
-/// `transfer_timeout <= 0`（handler 自身不超时）时的防挂死上界。
-constexpr auto kHandlerCallbackNoTimeoutBudget = std::chrono::seconds(180);
+/// 宿主机 stall 容忍的防挂死上界（#1394）：`transfer_timeout <= 0` 的回调等待与 pool 排空等
+/// 无更紧 handler 超时契约可援引的等待共用；判据仍是可达成状态（命中即早退）。
+constexpr auto kHostStallGuardBudget = std::chrono::seconds(180);
 
 /// 超时占位响应：非空、可安全解析，调用方不会解引用空 `HttpResponsePtr`（#1394）。
 drogon::HttpResponsePtr handler_callback_timeout_response() {
@@ -274,7 +275,7 @@ protected:
         if (handler_timeout.count() > 0) {
             return handler_timeout + kHandlerCallbackStallMargin;
         }
-        return kHandlerCallbackNoTimeoutBudget;
+        return kHostStallGuardBudget;
     }
 
     template <typename Fn, typename... Args>
@@ -5537,9 +5538,9 @@ static void occupy_transfer_slots(const std::shared_ptr<StrategyTransferPool>& p
     }
 }
 
-/// 等待 transfer 槽位随 complete / on_timeout 释放归零（最多 5s）。
+/// 等待 transfer 槽位随 complete / on_timeout 释放归零（上界为 stall 容忍防挂死预算，命中即早退）。
 static bool wait_for_transfers_zero(const std::shared_ptr<StrategyTransferPool>& pool) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kHostStallGuardBudget;
     while (pool->active_transfers() != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return false;
@@ -5572,7 +5573,7 @@ static void drain_pool(const std::shared_ptr<StrategyTransferPool>& pool) {
     }
     std::unique_lock<std::mutex> lock(state->mutex);
     const bool ok =
-        state->cv.wait_for(lock, std::chrono::seconds(5), [&] { return state->finished >= count; });
+        state->cv.wait_for(lock, kHostStallGuardBudget, [&] { return state->finished >= count; });
     EXPECT_TRUE(ok) << "pool drain timeout";
 }
 
@@ -8023,6 +8024,24 @@ TEST(StrategyControllerWaitCaptureTest, TimeoutFailsWithoutReturningEmptyRespons
     const auto body = nlohmann::json::parse(resp->getBody());
     EXPECT_EQ(body.value("error", std::string()), "handler callback timeout");
     EXPECT_EQ(body.value("code", std::string()), "callback_timeout");
+}
+
+TEST(StrategyControllerWaitCaptureTest, CompletedWithEmptyResponseFailsCleanly) {
+    auto state = std::make_shared<AsyncCaptureState>();
+    capture_callback(state)(drogon::HttpResponsePtr{});
+    drogon::HttpResponsePtr resp;
+    EXPECT_NONFATAL_FAILURE(
+        { resp = wait_capture(state, std::chrono::milliseconds(1), "empty"); },
+        "handler callback empty response | what=empty");
+    ASSERT_NE(resp.get(), nullptr) << "empty callback response must not reach callers";
+    EXPECT_EQ(resp->getStatusCode(), drogon::k504GatewayTimeout);
+}
+
+TEST_F(StrategyControllerTest, ParseBodyOnEmptyResponseFailsCleanly) {
+    nlohmann::json body;
+    EXPECT_NONFATAL_FAILURE(
+        { body = parse_body(drogon::HttpResponsePtr{}); }, "parse_body on empty http response");
+    EXPECT_TRUE(body.is_object());
 }
 
 }  // namespace
