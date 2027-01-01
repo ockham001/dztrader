@@ -9,7 +9,7 @@
  *      供价格夹取使用；
  *   2. `resolve_order_price()`：限价 → tick 对齐（买向下、卖向上，不向不利方向偷价）→
  *      涨跌停夹取（挂涨跌停价而不是拒单），并给出「调整过、原因是什么」以便 ctx 打诊断；
- *   3. `order_volume()`：账户逻辑持仓差量 → 委托手数（`DzVolume`）的范围校验。
+ *   3. `order_volume()`：账户逻辑持仓差量 → 委托手数（`dztrader::Volume`）的范围校验。
  *
  * 为什么这些口径要抽成纯函数：价格对齐与夹取的边界（`.5` 个 tick、恰好等于涨跌停、`price_tick`
  * 缺失）是典型的「实现看起来对、边界差一格」的地方，混在 ctx 的 fanout 循环里只能用整套帧
@@ -21,8 +21,8 @@
 #ifndef DZTRADER_BAR_STRATEGY_EXECUTION_H_
 #define DZTRADER_BAR_STRATEGY_EXECUTION_H_
 
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 
 #include <cmath>
 #include <cstdint>
@@ -63,7 +63,7 @@ struct TickSnapshot {
  * @param tick 触发本次事件的 tick
  * @return 快照（`valid = true`）
  */
-[[nodiscard]] inline TickSnapshot snapshot_from_tick(const DzTick& tick) noexcept {
+[[nodiscard]] inline TickSnapshot snapshot_from_tick(const dztrader::Tick& tick) noexcept {
     return TickSnapshot{
         .upper_limit = tick.upper_limit_price,
         .lower_limit = tick.lower_limit_price,
@@ -149,7 +149,8 @@ namespace execution_internal {
  *
  *   1. **合法性**：非有限或 ≤ 0 → `valid = false`（拒单；NaN 直接传进 `dz_place_order`
  *      会在 td 侧变成一张价格无意义的单）；
- *   2. **tick 对齐**：买方向（`DZ_DIRECTION_LONG`）向下、卖方向（`DZ_DIRECTION_SHORT`）
+ *   2. **tick
+ * 对齐**：买方向（`dztrader::Direction::Long`）向下、卖方向（`dztrader::Direction::Short`）
  *      向上——对齐只能让单子更容易成交，**不允许**借对齐向不利方向偷价。`price_tick <= 0`
  *      或非有限表示「合约元数据不可用」（#161 的数据源尚未落地，见组件文档 §6 实现状态），
  *      此时跳过对齐：凭空拒绝所有单子会让框架在元数据缺失时完全不能交易，而对齐不是语义
@@ -162,13 +163,13 @@ namespace execution_internal {
  *
  * @param requested  策略传入的限价
  * @param price_tick 合约最小变动价位（`<= 0` = 元数据不可用，跳过对齐）
- * @param direction  委托方向（`DZ_DIRECTION_LONG` 买 / `DZ_DIRECTION_SHORT` 卖）
+ * @param direction  委托方向（`dztrader::Direction::Long` 买 / `dztrader::Direction::Short` 卖）
  * @param tick       最近一笔已接受 tick 的快照（涨跌停来源）
  * @return 最终价格与调整原因；`valid == false` 表示应拒单
  */
 [[nodiscard]] inline PricePlan resolve_order_price(double requested,
                                                    double price_tick,
-                                                   DzDirection direction,
+                                                   dztrader::Direction direction,
                                                    const TickSnapshot& tick) noexcept {
     PricePlan plan;
     if (!std::isfinite(requested) || requested <= 0.0) {
@@ -177,7 +178,7 @@ namespace execution_internal {
     plan.valid = true;
     plan.price = requested;
 
-    const bool buying = direction == DZ_DIRECTION_LONG;
+    const bool buying = direction == dztrader::Direction::Long;
     if (price_tick > 0.0 && std::isfinite(price_tick)) {
         const double aligned = execution_internal::align_to_step(plan.price, price_tick, !buying);
         if (aligned != plan.price) {
@@ -228,7 +229,7 @@ namespace execution_internal {
  * @brief 账户逻辑持仓差量 → 委托手数（组件文档 §6：`qty_i = L_i(P_new) − L_i(P_old)`）
  *
  * 返回**非负**手数（方向由差量符号单独给出），或 `std::nullopt` 表示该差量不能下单：
- * 为 0（不发单，§6 明文要求跳过）、或幅值超出 `DzVolume` 上限（拒单并诊断——把 `int64`
+ * 为 0（不发单，§6 明文要求跳过）、或幅值超出 `dztrader::Volume` 上限（拒单并诊断——把 `int64`
  * 静默截成 `int32` 会发一张手数完全不同的单，比拒单危险得多）。
  *
  * **先做范围检查、再取负**，顺序不能交换：`INT64_MIN` 取负是 UB，而范围检查用的
@@ -251,13 +252,13 @@ namespace execution_internal {
 }
 
 /// @brief 差量的委托方向（正 = 买、负 = 卖；`qty_i != 0` 由调用方保证）
-[[nodiscard]] inline DzDirection direction_of(LargeVolume delta) noexcept {
-    return delta > 0 ? DZ_DIRECTION_LONG : DZ_DIRECTION_SHORT;
+[[nodiscard]] inline dztrader::Direction direction_of(LargeVolume delta) noexcept {
+    return delta > 0 ? dztrader::Direction::Long : dztrader::Direction::Short;
 }
 
 /// @brief 方向名（诊断用：`long` / `short`；本框架只会下这两个方向）
-[[nodiscard]] inline const char* direction_name(DzDirection direction) noexcept {
-    return direction == DZ_DIRECTION_LONG ? "long" : "short";
+[[nodiscard]] inline const char* direction_name(dztrader::Direction direction) noexcept {
+    return direction == dztrader::Direction::Long ? "long" : "short";
 }
 
 // ============================================================
@@ -272,7 +273,8 @@ namespace execution_internal {
  *
  *   - `Opponent`：对手价（买用卖一、卖用买一）。默认口径，最容易成交且不主动穿价；
  *   - `Last`：对手价缺档/非法时回退最新价；
- *   - `Market`：命令带 `market` 关键字，下市价单（价格类型 `DZ_PRICE_MARKET`，价格字段 0）；
+ *   - `Market`：命令带 `market` 关键字，下市价单（价格类型 `dztrader::PriceType::Market`，价格字段
+ * 0）；
  *   - `Unavailable`：既无盘口也无最新价（该品种没有近期行情）→ **跳过该品种并报错**，
  *     逻辑持仓仍按命令更新（§6.2）。
  */
@@ -303,13 +305,13 @@ enum class SyncPriceSource : std::uint8_t {
  *
  * `price` 是**未对齐的原始价**：限价路径仍要过 {@link resolve_order_price} 的 tick 对齐与
  * 涨跌停夹取（组件文档 §6.2 明文要求）。市价路径不读 `price`，由调用方直接按
- * `DZ_PRICE_MARKET` 发单。
+ * `dztrader::PriceType::Market` 发单。
  */
 struct SyncPricePlan {
-    DzPriceType price_type = DZ_PRICE_LIMIT;                ///< 价格类型（限价 / 市价）
-    double price = 0;                                       ///< 原始价（市价时为 0）
-    SyncPriceSource source = SyncPriceSource::Unavailable;  ///< 价格来源
-    bool valid = false;                                     ///< false = 无可用行情，跳过该品种
+    dztrader::PriceType price_type = dztrader::PriceType::Limit;  ///< 价格类型（限价 / 市价）
+    double price = 0;                                             ///< 原始价（市价时为 0）
+    SyncPriceSource source = SyncPriceSource::Unavailable;        ///< 价格来源
+    bool valid = false;  ///< false = 无可用行情，跳过该品种
 };
 
 /**
@@ -318,7 +320,7 @@ struct SyncPricePlan {
  * 顺序固定，每一步的存在理由：
  *
  *   1. **`market`**：命令显式要求市价，价格与行情无关，`valid = true` 直接返回
- *      `DZ_PRICE_MARKET`（市价单的价格字段由 SDK/td 忽略，填 0）；
+ *      `dztrader::PriceType::Market`（市价单的价格字段由 SDK/td 忽略，填 0）；
  *   2. **对手价**：买方向取卖一、卖方向取买一。对手价是「能立刻成交且不主动穿价」的口径；
  *      注意方向**不是**取反——买单吃卖一是交易所的常规语义；
  *   3. **最新价兜底**：盘口缺档（夜盘前、集合竞价、行情源未推盘口）时用最新价。这不是
@@ -329,22 +331,22 @@ struct SyncPricePlan {
  * 价格只做**可用性**判定（有限且 > 0），不做对齐与夹取——那两件事在
  * {@link resolve_order_price} 里只有一处实现，这里是它的输入准备。
  *
- * @param direction 委托方向（`DZ_DIRECTION_LONG` 买 / `DZ_DIRECTION_SHORT` 卖）
+ * @param direction 委托方向（`dztrader::Direction::Long` 买 / `dztrader::Direction::Short` 卖）
  * @param market    true = 用市价单（命令带 `market` 关键字）
  * @param tick      最近一笔已接受 tick 的快照
  * @return 价格类型、原始价、来源与可用性
  */
-[[nodiscard]] inline SyncPricePlan resolve_sync_price(DzDirection direction,
+[[nodiscard]] inline SyncPricePlan resolve_sync_price(dztrader::Direction direction,
                                                       bool market,
                                                       const TickSnapshot& tick) noexcept {
     SyncPricePlan plan;
     if (market) {
-        plan.price_type = DZ_PRICE_MARKET;
+        plan.price_type = dztrader::PriceType::Market;
         plan.source = SyncPriceSource::Market;
         plan.valid = true;
         return plan;
     }
-    const bool buying = direction == DZ_DIRECTION_LONG;
+    const bool buying = direction == dztrader::Direction::Long;
     const double opponent = buying ? tick.ask_price : tick.bid_price;
     if (std::isfinite(opponent) && opponent > 0.0) {
         plan.price = opponent;

@@ -116,7 +116,7 @@ std::int32_t run_bar_strategy_with(
  * @return 进程退出码
  */
 template <BarStrategy Strategy>
-std::int32_t run_bar_strategy_with(const bar::TradingSessionTable& session_table,
+std::int32_t run_bar_strategy_with(const TradingSessionTable& session_table,
                                    std::int32_t rollback_clock_ms = DEFAULT_ROLLBACK_CLOCK_MS) {
     return run_bar_strategy_with<Strategy>(
         bar_strategy_internal::make_dependencies(session_table, rollback_clock_ms));
@@ -125,7 +125,7 @@ std::int32_t run_bar_strategy_with(const bar::TradingSessionTable& session_table
 }  // namespace bar_strategy_internal
 
 /**
- * @brief 运行 bar 策略直至收到停止信号（DZ_FRAME_SHUTDOWN）或框架自主退出
+ * @brief 运行 bar 策略直至收到停止信号（dztrader::FRAME_SHUTDOWN）或框架自主退出
  *
  * 内部构造 `BarStrategyManager<Strategy>`（A）并交给既有 `dztrader::run_strategy`；返回值
  * 即引擎退出码：正常停止 0、启动失败（配置缺失/非法、订阅失败）1、`dz_init` 失败返回其

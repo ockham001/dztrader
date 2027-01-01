@@ -7,7 +7,7 @@
 
 #include <dztrader/core/exception.h>
 #include <dztrader/dbschema/table_schema.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/instrument_schema.h>
 #include <dztrader/marketstore/trading_session_schema.h>
 #include <dztrader/tdstore/schema_catalog.h>
@@ -132,13 +132,14 @@ const ResourceSchema& td_instruments_schema() {
             return schema;
         }
     }
-    throw Exception(DZ_EC_INTERNAL, "instruments schema projection not found | table={}", name);
+    throw Exception(dztrader::ErrorCode::Internal,
+                    "instruments schema projection not found | table={}", name);
 }
 
 std::vector<std::string> strategy_visible_column_names(std::string_view table) {
     const dbschema::TableSchema* declared = find_declared_table(table);
     if (declared == nullptr) {
-        throw Exception(DZ_EC_INVALID_PARAM, "unknown table: table={}", table);
+        throw Exception(dztrader::ErrorCode::InvalidParam, "unknown table: table={}", table);
     }
     std::vector<std::string> names;
     for (const dbschema::ColumnSchema& column : dbschema::strategy_visible_columns(*declared)) {

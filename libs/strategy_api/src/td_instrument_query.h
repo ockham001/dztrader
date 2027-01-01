@@ -11,7 +11,7 @@
  *
  * 编码的表示层约定与行情存储层的写端 `bind_instrument` 同口径（帧契约 instrument §4.1）：
  * A 类缺失值由调用方保证合法、B 类 NA 落文本哨兵、C 类空串/`<=0` 落 NULL、
- * `option_type` 由 `DzOptionType` 编码为 `call`/`put`、`updated_at` 编码为 UTC ISO8601。
+ * `option_type` 由 `dztrader::OptionType` 编码为 `call`/`put`、`updated_at` 编码为 UTC ISO8601。
  * **日期与哨兵编码一律调 marketstore 公开面**（`instrument_format_list_date_text` /
  * `instrument_format_last_trade_date_text` / `instrument_format_utc_iso8601`）：本文件不持有
  * 哨兵字面量、不另写日期格式化（#837 收口，ADR 0071 的「写路径共享化」待办已了结）。
@@ -28,7 +28,7 @@
 
 #include <dztrader/db/database.h>
 #include <dztrader/marketstore/instruments.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 namespace dztrader::strategy_api_internal {
 
@@ -51,9 +51,9 @@ void upsert_instruments(dztrader::db::Session& session,
                         std::string_view gateway);
 
 /// 按列投影查询（列序 = `fields` 请求序；空 = schema 全列，声明序）
-dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
-                                          std::string_view instrument_id,
-                                          std::span<const std::string> fields);
+dztrader::db::QueryResult query_instruments(dztrader::db::Session& session,
+                                            std::string_view instrument_id,
+                                            std::span<const std::string> fields);
 
 /// dz_db_query_instruments fields 为空时返回的承诺列 (契约 instrument §7, 声明序共 14 列；
 /// `gateway` 是平台内部列，不承诺)。C 边界显式传承诺列, 保持结果列序/列名与声明一致。

@@ -35,8 +35,8 @@ std::optional<Page> PagePool::get_page(uint64_t page_id) noexcept {
             std::error_code ec;
             if (!std::filesystem::exists(file_path, ec) ||
                 std::filesystem::file_size(file_path, ec) != meta_->page_size()) {
-                LastError::set(DZ_EC_SHM_OPEN_FAILED, "page file missing or size mismatch: path={}",
-                               file_path.string());
+                LastError::set(dztrader::ErrorCode::ShmOpenFailed,
+                               "page file missing or size mismatch: path={}", file_path.string());
                 return std::nullopt;
             }
         } else {
@@ -46,8 +46,8 @@ std::optional<Page> PagePool::get_page(uint64_t page_id) noexcept {
             if (!std::filesystem::exists(file_path)) {
                 std::ofstream ofs(file_path, std::ios::binary);
                 if (!ofs) {
-                    throw Exception(DZ_EC_SHM_CREATE_FAILED, "create page failed: path={}",
-                                    file_path.string());
+                    throw Exception(dztrader::ErrorCode::ShmCreateFailed,
+                                    "create page failed: path={}", file_path.string());
                 }
             }
             if (std::filesystem::file_size(file_path) != meta_->page_size()) {
@@ -63,7 +63,8 @@ std::optional<Page> PagePool::get_page(uint64_t page_id) noexcept {
         LastError::set(e.code(), e.what());
         return std::nullopt;
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SHM_CREATE_FAILED, "get_page failed | error=\"{}\"", e.what());
+        LastError::set(dztrader::ErrorCode::ShmCreateFailed, "get_page failed | error=\"{}\"",
+                       e.what());
         return std::nullopt;
     }
 }
@@ -93,8 +94,8 @@ bool PagePool::prefetch_page(uint64_t page_id) noexcept {
             if (!std::filesystem::exists(file_path)) {
                 std::ofstream ofs(file_path, std::ios::binary);
                 if (!ofs) {
-                    throw Exception(DZ_EC_SHM_CREATE_FAILED, "create page failed: path={}",
-                                    file_path.string());
+                    throw Exception(dztrader::ErrorCode::ShmCreateFailed,
+                                    "create page failed: path={}", file_path.string());
                 }
             }
             if (std::filesystem::file_size(file_path) != meta_->page_size()) {
@@ -109,7 +110,8 @@ bool PagePool::prefetch_page(uint64_t page_id) noexcept {
         LastError::set(e.code(), e.what());
         return false;
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SHM_CREATE_FAILED, "prefetch_page failed | error=\"{}\"", e.what());
+        LastError::set(dztrader::ErrorCode::ShmCreateFailed, "prefetch_page failed | error=\"{}\"",
+                       e.what());
         return false;
     }
 }

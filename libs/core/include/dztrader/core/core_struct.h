@@ -4,45 +4,42 @@
 #include <string>
 #include <nlohmann/json.hpp>
 
-#include <dztrader/struct.h>
-#include <dztrader/data_type.h>
+#include <dztrader/structs.h>
+#include <dztrader/types.h>
 
-DZ_BEGIN_C_DECLS
+namespace dztrader {
 
-DZ_DECLARE_ALIGNED_STRUCT(DzLogicalPosition, {
-    DzAccountId account_id;
-    DzInstrumentId instrument_id;
-    DzStrategyId strategy_id;
-    DzLargeVolume net_volume;  ///< 净手数（聚合量，正=多，负=空，0=无持仓）
+DZ_ASSERT_SHM_LAYOUT(LogicalPosition, {
+    AccountId account_id;
+    InstrumentId instrument_id;
+    StrategyId strategy_id;
+    LargeVolume net_volume;  ///< 净手数（聚合量，正=多，负=空，0=无持仓）
 });
 
-DZ_DECLARE_ALIGNED_STRUCT(DzOrderReq, {
-    DzOrderId order_id;
-    DzStrategyId strategy_id;
-    DzAccountId account_id;
-    DzInstrumentId instrument_id;
-    DzOrderRemark remark;
+DZ_ASSERT_SHM_LAYOUT(OrderReq, {
+    OrderId order_id;
+    StrategyId strategy_id;
+    AccountId account_id;
+    InstrumentId instrument_id;
+    OrderRemark remark;
     double price;
-    DzVolume volume;
-    DzDirection direction;
-    DzPriceType price_type;
-    DzPositionEffect position_effect;
+    Volume volume;
+    Direction direction;
+    PriceType price_type;
+    PositionEffect position_effect;
     char reserved[1];
 });
 
-DZ_DECLARE_ALIGNED_STRUCT(DzOrderCancelReq, {
-    DzOrderId order_id;
-    DzAccountId account_id;  ///< 账户标识（basic 帧下撤单路由依据，契约 td-order）
+DZ_ASSERT_SHM_LAYOUT(OrderCancelReq, {
+    OrderId order_id;
+    AccountId account_id;  ///< 账户标识（basic 帧下撤单路由依据，契约 td-order）
 });
 
-/// 账户状态查询请求 (DZ_FRAME_TD_QUERY_ACCOUNT_STATUS15, basic 广播帧, 契约 account-status)
-DZ_DECLARE_ALIGNED_STRUCT(DzAccountStatusReq, {
-    DzAccountId account_id;  ///< 目标账户; 空串 = 所有账户
+/// 账户状态查询请求 (FRAME_TD_QUERY_ACCOUNT_STATUS, basic 广播帧, 契约 account-status)
+DZ_ASSERT_SHM_LAYOUT(AccountStatusReq, {
+    AccountId account_id;  ///< 目标账户; 空串 = 所有账户
 });
 
-DZ_END_C_DECLS
-
-namespace dztrader {
 enum class SubscribeAction : int {
     Subscribe = 0,
     Unsubscribe = 1,

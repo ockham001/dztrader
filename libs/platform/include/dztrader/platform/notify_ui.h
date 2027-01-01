@@ -4,13 +4,13 @@
 #include <string>
 #include <utility>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/shm/writer.h>
 
 namespace dztrader::platform {
 
-/// UI 通知发送器。绑定 source + writer，封装 DZ_FRAME_NOTIFY_UI 帧（无 instance_id，source 在
-/// payload）。
+/// UI 通知发送器。绑定 source + writer，封装 dztrader::FRAME_NOTIFY_UI 帧（无 instance_id，source
+/// 在 payload）。
 ///
 /// 无状态（source/writer 除外），fire-and-forget：内部吞异常并 spdlog::error。
 /// `error` / `warn` / `info` 三个便捷方法的 `popup` 默认值**统一为 false**（ADR 0080 决策 2）：
@@ -64,22 +64,22 @@ public:
     /// @param account_id 可选账户维度（契约 notify-ui 的可选 payload 字段）。非空时写入
     ///        payload，参与 dzweb 折叠指纹——不同账户的同类消息不被折叠成一条（ADR 0080
     ///        决策 7）。
-    void notify(DzNotifyLevel level,
+    void notify(dztrader::NotifyLevel level,
                 std::string msg,
                 bool popup = false,
                 std::string account_id = {});
 
     /// 错误通知。popup 默认 false（只进消息中心）；仅白名单站点显式传 true。
     void error(std::string msg, bool popup = false, std::string account_id = {}) {
-        notify(DZ_NOTIFY_ERROR, std::move(msg), popup, std::move(account_id));
+        notify(dztrader::NotifyLevel::Error, std::move(msg), popup, std::move(account_id));
     }
     /// 警告通知。popup 默认 false（只进消息中心）；仅白名单站点显式传 true。
     void warn(std::string msg, bool popup = false, std::string account_id = {}) {
-        notify(DZ_NOTIFY_WARN, std::move(msg), popup, std::move(account_id));
+        notify(dztrader::NotifyLevel::Warn, std::move(msg), popup, std::move(account_id));
     }
     /// 信息通知。popup 默认 false（只进消息中心）；仅白名单站点显式传 true。
     void info(std::string msg, bool popup = false, std::string account_id = {}) {
-        notify(DZ_NOTIFY_INFO, std::move(msg), popup, std::move(account_id));
+        notify(dztrader::NotifyLevel::Info, std::move(msg), popup, std::move(account_id));
     }
 
 private:

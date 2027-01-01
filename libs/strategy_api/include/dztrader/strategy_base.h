@@ -11,9 +11,9 @@
 #define DZTRADER_STRATEGY_BASE_H_
 
 #include <dztrader/api.h>
-#include <dztrader/data_type.h>
-#include <dztrader/error.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/error_code.h>
+#include <dztrader/structs.h>
 
 #include <string_view>
 
@@ -23,17 +23,19 @@ class StrategyBase {
 public:
     virtual ~StrategyBase() = default;
 
-    virtual void on_start(DzContext* ctx) { (void)ctx; }
+    virtual void on_start(dztrader::Context* ctx) { (void)ctx; }
     virtual void on_stop() {}
-    virtual void on_tick(const DzTick& tick) { (void)tick; }
-    virtual void on_trade_report(const DzTradeReport& trade_report) { (void)trade_report; }
-    virtual void on_order_report(const DzOrderReport& order_report) { (void)order_report; }
-    virtual void on_position_info(const DzPositionInfo& position_info) { (void)position_info; }
-    virtual void on_trading_account(const DzTradingAccount& account) { (void)account; }
-    virtual void on_schedule(const DzScheduleEvent& timer_event) { (void)timer_event; }
+    virtual void on_tick(const dztrader::Tick& tick) { (void)tick; }
+    virtual void on_trade_report(const dztrader::TradeReport& trade_report) { (void)trade_report; }
+    virtual void on_order_report(const dztrader::OrderReport& order_report) { (void)order_report; }
+    virtual void on_position_info(const dztrader::PositionInfo& position_info) {
+        (void)position_info;
+    }
+    virtual void on_trading_account(const dztrader::TradingAccount& account) { (void)account; }
+    virtual void on_schedule(const dztrader::ScheduleEvent& timer_event) { (void)timer_event; }
     virtual void on_ui_input(std::string_view data) { (void)data; }
-    virtual void on_account_status(const DzAccountStatus& status) { (void)status; }
-    virtual void on_error(DzErrorCode errcode, std::string_view message) {
+    virtual void on_account_status(const dztrader::AccountStatus& status) { (void)status; }
+    virtual void on_error(dztrader::ErrorCode errcode, std::string_view message) {
         (void)errcode;
         (void)message;
     }

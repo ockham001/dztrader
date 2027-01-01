@@ -10,7 +10,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/last_error.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/null_lock.h>
@@ -19,7 +19,7 @@
 #include <dztrader/shm/process_mutex.h>
 #include <dztrader/shm/spin_lock.h>
 #include <dztrader/shm/subscriber_list.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/core/string_util.h>
 
 namespace dztrader::shm {
@@ -45,7 +45,7 @@ public:
                                        const std::string& writer_name);
 
     template <typename T>
-    bool write_frame(DzFrameType frame_type, const T& data) noexcept {
+    bool write_frame(dztrader::FrameType frame_type, const T& data) noexcept {
         static_assert(sizeof(T) % 8 == 0, "T must be 8-byte aligned");
         auto* frame = open_frame(frame_type, sizeof(T));
         if (frame == nullptr) {
@@ -56,20 +56,20 @@ public:
         return true;
     }
 
-    bool write_ext_inst_frame(DzFrameType frame_type,
+    bool write_ext_inst_frame(dztrader::FrameType frame_type,
                               const char* instance_id,
                               const std::byte* data,
                               uint32_t size) noexcept {
         uint32_t padded_size = (size + 7u) & ~7u;
-        auto* frame = open_frame(frame_type, sizeof(DzExtInstFrameHeader) + padded_size);
+        auto* frame = open_frame(frame_type, sizeof(dztrader::ExtInstFrameHeader) + padded_size);
         if (frame == nullptr) {
             return false;
         }
-        auto* inst_hdr = reinterpret_cast<DzExtInstFrameHeader*>(frame);
+        auto* inst_hdr = reinterpret_cast<dztrader::ExtInstFrameHeader*>(frame);
         copy_string(inst_hdr->instance_id, instance_id, true);
         inst_hdr->data_size = size;
         std::ranges::fill(inst_hdr->reserved, '\0');
-        auto* payload = frame + sizeof(DzExtInstFrameHeader);
+        auto* payload = frame + sizeof(dztrader::ExtInstFrameHeader);
         if (size > 0) {
             memcpy(payload, data, size);
         }
@@ -80,16 +80,18 @@ public:
         return true;
     }
 
-    bool write_ext_frame(DzFrameType frame_type, const std::byte* data, uint32_t size) noexcept {
+    bool write_ext_frame(dztrader::FrameType frame_type,
+                         const std::byte* data,
+                         uint32_t size) noexcept {
         uint32_t padded_size = (size + 7u) & ~7u;
-        auto* frame = open_frame(frame_type, sizeof(DzExtFrameHeader) + padded_size);
+        auto* frame = open_frame(frame_type, sizeof(dztrader::ExtFrameHeader) + padded_size);
         if (frame == nullptr) {
             return false;
         }
-        auto* ext_hdr = reinterpret_cast<DzExtFrameHeader*>(frame);
+        auto* ext_hdr = reinterpret_cast<dztrader::ExtFrameHeader*>(frame);
         ext_hdr->data_size = size;
         std::ranges::fill(ext_hdr->reserved, '\0');
-        auto* payload = frame + sizeof(DzExtFrameHeader);
+        auto* payload = frame + sizeof(dztrader::ExtFrameHeader);
         if (size > 0) {
             memcpy(payload, data, size);
         }
@@ -100,7 +102,7 @@ public:
         return true;
     }
 
-    std::byte* open_frame(DzFrameType frame_type, uint32_t data_size) noexcept;
+    std::byte* open_frame(dztrader::FrameType frame_type, uint32_t data_size) noexcept;
 
     void close_frame() noexcept {
         if (pending_size_ == 0) {
@@ -161,8 +163,8 @@ private:
            std::string writer_name);
 
     static void write_padding(void* addr, uint64_t size) noexcept {
-        auto* hdr = static_cast<DzFrameHeader*>(addr);
-        hdr->frame_type = DZ_FRAME_INVALID_FILL;
+        auto* hdr = static_cast<dztrader::FrameHeader*>(addr);
+        hdr->frame_type = dztrader::FRAME_INVALID_FILL;
         hdr->frame_size = static_cast<uint32_t>(size);
     }
 

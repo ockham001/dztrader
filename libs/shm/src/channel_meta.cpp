@@ -12,11 +12,11 @@
 #include <cstring>
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/process_mutex.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <format>
 #include <fstream>
 #include <mutex>
@@ -114,7 +114,8 @@ public:
 
     [[nodiscard]] bool add_reader(const std::string& name, uint64_t pid) {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "add_reader requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "add_reader requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         auto key = IpcString(name.c_str(), segment_.get_segment_manager());
@@ -124,21 +125,24 @@ public:
     }
     void remove_reader(const std::string& name) {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "remove_reader requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "remove_reader requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         readers_->erase(IpcString(name.c_str(), segment_.get_segment_manager()));
     }
     void clear_readers() {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "clear_readers requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "clear_readers requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         readers_->clear();
     }
     [[nodiscard]] bool add_writer(const std::string& name, uint64_t pid) {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "add_writer requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "add_writer requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         auto key = IpcString(name.c_str(), segment_.get_segment_manager());
@@ -148,14 +152,16 @@ public:
     }
     void remove_writer(const std::string& name) {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "remove_writer requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "remove_writer requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         writers_->erase(IpcString(name.c_str(), segment_.get_segment_manager()));
     }
     void clear_writers() {
         if (!is_creator_) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "clear_writers requires creator role");
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "clear_writers requires creator role");
         }
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         writers_->clear();
@@ -165,8 +171,8 @@ public:
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         auto it = readers_->find(IpcString(name.c_str(), segment_.get_segment_manager()));
         if (it == readers_->end()) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "set_reader_page_index: key not found: {}",
-                            name);
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "set_reader_page_index: key not found: {}", name);
         }
         it->second.page_index = idx;
     }
@@ -174,8 +180,8 @@ public:
         std::scoped_lock<ProcessMutex> lk(channel_meta_lock_);
         auto it = writers_->find(IpcString(name.c_str(), segment_.get_segment_manager()));
         if (it == writers_->end()) {
-            throw Exception(DZ_EC_SHM_SUBSCRIBER_FAILED, "set_writer_page_index: key not found: {}",
-                            name);
+            throw Exception(dztrader::ErrorCode::ShmSubscriberFailed,
+                            "set_writer_page_index: key not found: {}", name);
         }
         it->second.page_index = idx;
     }
@@ -240,11 +246,12 @@ public:
 private:
     static void validate_config(const ChannelConfig& config) {
         if (config.meta_file_size < 1 * MB || config.meta_file_size > 128 * MB) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED,
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed,
                             "meta_file_size is invalid, min 1MB, max 128MB");
         }
         if (config.page_size < 1 * MB || config.page_size > 64 * GB) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "page_size is invalid, min 1MB, max 64GB");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed,
+                            "page_size is invalid, min 1MB, max 64GB");
         }
     }
 
@@ -283,19 +290,19 @@ private:
         try {
             segment_ = bip::managed_mapped_file{bip::open_only, meta_path.string().c_str()};
         } catch (const bip::interprocess_exception& e) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "open channel failed: channel={} err=\"{}\"",
-                            channel_name_, e.what());
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed,
+                            "open channel failed: channel={} err=\"{}\"", channel_name_, e.what());
         }
     }
 
     void init_shared_objects_locked() {
         next_write_pos_ = segment_.find_or_construct<AtomicU64>("next_write_pos")(0);
         if (!next_write_pos_) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "next_write_pos is null");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed, "next_write_pos is null");
         }
         auto* page_size_ptr = segment_.find_or_construct<uint64_t>("page_size")(page_size_);
         if (!page_size_ptr) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "page_size is null");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed, "page_size is null");
         }
         if (page_size_ != *page_size_ptr) {
             // meta+write 已由 ctor 持有，直接操作
@@ -321,7 +328,7 @@ private:
                 boost::interprocess::managed_shared_memory::segment_manager>(
                 segment_.get_segment_manager()));
         if (!readers_) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "readers is null");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed, "readers is null");
         }
         writers_ = segment_.find_or_construct<IpcWriterMap>("writers")(
             std::less<IpcString>(),
@@ -330,29 +337,29 @@ private:
                 boost::interprocess::managed_shared_memory::segment_manager>(
                 segment_.get_segment_manager()));
         if (!writers_) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "writers is null");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed, "writers is null");
         }
     }
 
     void find_shared_objects_locked() {
         auto* page_size_ptr = segment_.find<uint64_t>("page_size").first;
         if (!page_size_ptr) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "page_size is null");
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed, "page_size is null");
         }
         page_size_ = *page_size_ptr;
 
         next_write_pos_ = segment_.find<AtomicU64>("next_write_pos").first;
         if (!next_write_pos_) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "next_write_pos is null");
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed, "next_write_pos is null");
         }
 
         readers_ = segment_.find<IpcReaderMap>("readers").first;
         if (!readers_) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "readers is null");
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed, "readers is null");
         }
         writers_ = segment_.find<IpcWriterMap>("writers").first;
         if (!writers_) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "writers is null");
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed, "writers is null");
         }
     }
 
@@ -377,7 +384,7 @@ private:
             std::error_code ec;
             std::filesystem::remove(pf, ec);
             if (ec) {
-                throw Exception(DZ_EC_SHM_FILE_REMOVE_FAILED,
+                throw Exception(dztrader::ErrorCode::ShmFileRemoveFailed,
                                 "page file remove failed during config change: path={} err={}",
                                 pf.string(), dztrader::to_utf8_from_system(ec.message()));
             }
@@ -394,8 +401,8 @@ private:
         if (!std::filesystem::exists(file_path)) {
             std::ofstream ofs(file_path, std::ios::binary);  // NOLINT(misc-const-correctness)
             if (!ofs) {
-                throw Exception(DZ_EC_SHM_CREATE_FAILED, "create initial page failed: path={}",
-                                file_path.string());
+                throw Exception(dztrader::ErrorCode::ShmCreateFailed,
+                                "create initial page failed: path={}", file_path.string());
             }
         }
         if (std::filesystem::file_size(file_path) != page_size_) {
@@ -406,14 +413,14 @@ private:
         bip2::file_mapping mfile{file_path.string().c_str(),
                                  bip2::read_write};  // NOLINT(misc-const-correctness)
         // NOLINTNEXTLINE(misc-const-correctness)
-        bip2::mapped_region region{mfile, bip2::read_write, 0, sizeof(DzFrameHeader)};
+        bip2::mapped_region region{mfile, bip2::read_write, 0, sizeof(dztrader::FrameHeader)};
 
-        auto* header = static_cast<DzFrameHeader*>(region.get_address());
-        std::memset(header, 0, sizeof(DzFrameHeader));
-        header->frame_type = DZ_FRAME_INVALID_FILL;
-        header->frame_size = sizeof(DzFrameHeader);
+        auto* header = static_cast<dztrader::FrameHeader*>(region.get_address());
+        std::memset(header, 0, sizeof(dztrader::FrameHeader));
+        header->frame_type = dztrader::FRAME_INVALID_FILL;
+        header->frame_size = sizeof(dztrader::FrameHeader);
 
-        next_write_pos_->store(sizeof(DzFrameHeader), boost::memory_order_release);
+        next_write_pos_->store(sizeof(dztrader::FrameHeader), boost::memory_order_release);
     }
 
     /// 启动结构校验 (仅 open_or_create, master 启动时一次性):
@@ -423,7 +430,7 @@ private:
     /// v1 只记日志不修复: 失败路径返回, 不抛异常、不毁数据。
     void validate_active_page_locked() {
         const uint64_t nwp = next_write_pos_->load(boost::memory_order_relaxed);
-        if (nwp % 8 != 0 || nwp < sizeof(DzFrameHeader)) {
+        if (nwp % 8 != 0 || nwp < sizeof(dztrader::FrameHeader)) {
             SPDLOG_ERROR("shm meta corrupted | reason=next_write_pos_invalid nwp={} channel={}",
                          nwp, channel_name_);
             return;
@@ -455,15 +462,15 @@ private:
             uint64_t offset = 0;
             uint64_t scanned = 0;
             while (offset < end && scanned < kMaxScanFrames) {
-                if (page_size_ - offset < sizeof(DzFrameHeader)) {
+                if (page_size_ - offset < sizeof(dztrader::FrameHeader)) {
                     SPDLOG_WARN(
                         "shm chain broken | reason=trailing_header page={} offset={} channel={}",
                         page_id, offset, channel_name_);
                     return;
                 }
-                const auto* hdr = reinterpret_cast<const DzFrameHeader*>(base + offset);
+                const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(base + offset);
                 const uint32_t fs = hdr->frame_size;
-                if (fs < sizeof(DzFrameHeader) || fs % 8 != 0 || fs > page_size_ - offset) {
+                if (fs < sizeof(dztrader::FrameHeader) || fs % 8 != 0 || fs > page_size_ - offset) {
                     SPDLOG_WARN(
                         "shm chain broken | reason=bad_frame_size page={} offset={} frame_size={} "
                         "channel={}",

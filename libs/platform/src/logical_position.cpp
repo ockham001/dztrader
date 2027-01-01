@@ -29,7 +29,7 @@ std::optional<std::vector<LogicalPositionEntry>> fail_parse(std::string* error,
 bool LogicalPositionStore::apply(std::string_view strategy_id,
                                  std::string_view account_id,
                                  std::string_view instrument_id,
-                                 DzLargeVolume net_volume) {
+                                 dztrader::LargeVolume net_volume) {
     if (strategy_id.empty() || validate_strategy_id(strategy_id).has_value()) {
         return false;
     }
@@ -73,7 +73,7 @@ std::size_t LogicalPositionStore::clear_strategy(std::string_view strategy_id) {
 void LogicalPositionStore::clear() { entries_.clear(); }
 
 bool LogicalPositionStore::replace_all(const std::vector<LogicalPositionEntry>& entries) {
-    std::map<Key, DzLargeVolume> next;
+    std::map<Key, dztrader::LargeVolume> next;
     for (const auto& entry : entries) {
         if (validate_strategy_id(entry.strategy_id).has_value() || entry.account_id.empty() ||
             entry.instrument_id.empty() || entry.net_volume == 0) {
@@ -102,7 +102,7 @@ std::vector<LogicalPositionEntry> LogicalPositionStore::snapshot() const {
 }
 
 std::vector<LogicalPositionAggregate> LogicalPositionStore::aggregate() const {
-    std::map<std::pair<std::string, std::string>, DzLargeVolume> totals;
+    std::map<std::pair<std::string, std::string>, dztrader::LargeVolume> totals;
     for (const auto& [key, net_volume] : entries_) {
         if (net_volume == 0) {
             continue;
@@ -123,7 +123,7 @@ std::size_t LogicalPositionStore::size() const noexcept { return entries_.size()
 bool LogicalPositionStore::empty() const noexcept { return entries_.empty(); }
 
 nlohmann::json logical_positions_to_json(const std::vector<LogicalPositionEntry>& entries) {
-    std::map<LogicalPositionStore::Key, DzLargeVolume> sorted;
+    std::map<LogicalPositionStore::Key, dztrader::LargeVolume> sorted;
     for (const auto& entry : entries) {
         if (entry.net_volume == 0) {
             continue;  // 防御性过滤：契约载荷只含非零条目
@@ -153,7 +153,7 @@ std::optional<std::vector<LogicalPositionEntry>> parse_logical_positions_json(
     if (!positions.is_array()) {
         return fail_parse(error, "positions must be an array");
     }
-    std::map<LogicalPositionStore::Key, DzLargeVolume> entries;
+    std::map<LogicalPositionStore::Key, dztrader::LargeVolume> entries;
     for (const auto& item : positions) {
         if (!item.is_object()) {
             return fail_parse(error, "position entry must be an object");
@@ -186,7 +186,7 @@ std::optional<std::vector<LogicalPositionEntry>> parse_logical_positions_json(
         if (instrument_id.empty()) {
             return fail_parse(error, "instrument_id must not be empty");
         }
-        const DzLargeVolume net_volume = detail::to_int64(raw_volume);
+        const dztrader::LargeVolume net_volume = detail::to_int64(raw_volume);
         if (net_volume == 0) {
             return fail_parse(error, "net_volume must not be zero");
         }

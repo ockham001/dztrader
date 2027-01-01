@@ -19,7 +19,7 @@ public:
     bool next() override;
     int32_t status() const override;
     uint32_t column_count() const override;
-    DzColumnType column_type(uint32_t index) const override;
+    dztrader::ColumnType column_type(uint32_t index) const override;
     const char* column_name(uint32_t index) const override;
     bool is_null(uint32_t index) const override;
     int64_t get_int64(uint32_t index) const override;

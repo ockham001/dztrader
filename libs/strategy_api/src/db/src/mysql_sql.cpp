@@ -4,7 +4,7 @@
 #include <vector>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 namespace dztrader::db::internal {
 
@@ -18,8 +18,8 @@ const FieldSchema& require_field(const ResourceSchema& schema, std::string_view 
             return field;
         }
     }
-    throw Exception(DZ_EC_INVALID_PARAM, "unknown field | field={} collection={}", name,
-                    schema.name);
+    throw Exception(dztrader::ErrorCode::InvalidParam, "unknown field | field={} collection={}",
+                    name, schema.name);
 }
 
 /// 主键/自增列必须 NOT NULL（MySQL 对 PK 隐式 NOT NULL，显式写出避免可空声明漂移）
@@ -85,19 +85,21 @@ std::string_view mysql_column_type(ValueType type,
         case ValueType::Null:
             break;
     }
-    throw Exception(DZ_EC_INVALID_PARAM, "unsupported column type | column={} collection={}",
-                    column, collection);
+    throw Exception(dztrader::ErrorCode::InvalidParam,
+                    "unsupported column type | column={} collection={}", column, collection);
 }
 
 std::string build_mysql_create_table_sql(const ResourceSchema& schema) {
     if (schema.fields.empty()) {
-        throw Exception(DZ_EC_INVALID_PARAM, "schema has no fields | collection={}", schema.name);
+        throw Exception(dztrader::ErrorCode::InvalidParam, "schema has no fields | collection={}",
+                        schema.name);
     }
     // 先校验索引引用的列，避免拼出半截语句才失败
     for (const IndexSchema& index : schema.indexes) {
         if (index.fields.empty()) {
-            throw Exception(DZ_EC_INVALID_PARAM, "index has no fields | index={} collection={}",
-                            index.name, schema.name);
+            throw Exception(dztrader::ErrorCode::InvalidParam,
+                            "index has no fields | index={} collection={}", index.name,
+                            schema.name);
         }
         for (const std::string_view field : index.fields) {
             (void)require_field(schema, field);
@@ -139,7 +141,8 @@ std::string build_mysql_create_table_sql(const ResourceSchema& schema) {
 
 std::string build_mysql_upsert_sql(const ResourceSchema& schema) {
     if (schema.fields.empty()) {
-        throw Exception(DZ_EC_INVALID_PARAM, "schema has no fields | collection={}", schema.name);
+        throw Exception(dztrader::ErrorCode::InvalidParam, "schema has no fields | collection={}",
+                        schema.name);
     }
     std::string sql = "INSERT INTO ";
     sql += quote_identifier(schema.name);

@@ -28,6 +28,18 @@ using dztrader::process::kReservedProcessNames;
 using dztrader::process::ReservedNameMatch;
 using dztrader::process::ReservedProcessName;
 
+/* 保留策略标识（契约 td-order）：非任何策略所下的订单用这些值表达，不参与策略过滤、
+ * 也不作为策略身份出现在 SDK/UI 的策略维度。以 '/' 开头，与策略可执行文件名天然不冲突。 */
+
+/** @brief 保留策略标识：外部终端订单 */
+inline constexpr char STRATEGY_ID_EXTERNAL[] = "/external";
+
+/** @brief 保留策略标识：平台手工订单 */
+inline constexpr char STRATEGY_ID_MANUAL[] = "/manual";
+
+/** @brief 保留策略标识：一键同步订单 */
+inline constexpr char STRATEGY_ID_SYNC[] = "/sync";
+
 /// 入口文件名末尾可识别扩展类别（ASCII 大小写不敏感）。
 /// ID 剥离与 kind 判定共用这一份扩展名规则。
 enum class StrategyExeSuffix : std::uint8_t {

@@ -12,14 +12,14 @@ namespace dztrader::platform {
 
 namespace {
 
-// DzNotifyLevel -> 字符串，与 log level 规范全称一致（见帧契约 log）
-const char* notify_level_to_string(DzNotifyLevel level) {
+// dztrader::NotifyLevel -> 字符串，与 log level 规范全称一致（见帧契约 log）
+const char* notify_level_to_string(dztrader::NotifyLevel level) {
     switch (level) {
-        case DZ_NOTIFY_INFO:
+        case dztrader::NotifyLevel::Info:
             return "info";
-        case DZ_NOTIFY_WARN:
+        case dztrader::NotifyLevel::Warn:
             return "warning";
-        case DZ_NOTIFY_ERROR:
+        case dztrader::NotifyLevel::Error:
             return "error";
         default:
             return "error";
@@ -28,7 +28,10 @@ const char* notify_level_to_string(DzNotifyLevel level) {
 
 }  // namespace
 
-void NotifyUi::notify(DzNotifyLevel level, std::string msg, bool popup, std::string account_id) {
+void NotifyUi::notify(dztrader::NotifyLevel level,
+                      std::string msg,
+                      bool popup,
+                      std::string account_id) {
     try {
         nlohmann::json payload = {
             {"source", source_},
@@ -42,7 +45,7 @@ void NotifyUi::notify(DzNotifyLevel level, std::string msg, bool popup, std::str
         if (!account_id.empty()) {
             payload["account_id"] = std::move(account_id);
         }
-        if (!shm::write_ext_json(writer_, DZ_FRAME_NOTIFY_UI, payload)) {
+        if (!shm::write_ext_json(writer_, dztrader::FRAME_NOTIFY_UI, payload)) {
             spdlog::error("notify_ui frame write failed | source={}", source_);
             return;
         }

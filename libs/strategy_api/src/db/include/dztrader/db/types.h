@@ -17,7 +17,7 @@
 #include <vector>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 namespace dztrader::db {
 
@@ -158,7 +158,7 @@ struct Column {
     ValueType type;
 };
 
-/// 位置化行（字段序 = ResultSet 列序）
+/// 位置化行（字段序 = QueryResult 列序）
 class Row {
 public:
     Row() = default;
@@ -168,11 +168,13 @@ public:
     template <typename T>
     [[nodiscard]] T get(size_t index) const {
         if (index >= values_.size()) {
-            throw Exception(DZ_EC_INVALID_PARAM, "row index out of range: index={}", index);
+            throw Exception(dztrader::ErrorCode::InvalidParam, "row index out of range: index={}",
+                            index);
         }
         const T* value = std::get_if<T>(&values_[index]);
         if (value == nullptr) {
-            throw Exception(DZ_EC_INVALID_PARAM, "row type mismatch: index={}", index);
+            throw Exception(dztrader::ErrorCode::InvalidParam, "row type mismatch: index={}",
+                            index);
         }
         return *value;
     }
@@ -184,10 +186,10 @@ private:
     std::vector<Value> values_;
 };
 
-class ResultSet {
+class QueryResult {
 public:
-    ResultSet() = default;
-    ResultSet(std::vector<Column> columns, std::vector<Row> rows)
+    QueryResult() = default;
+    QueryResult(std::vector<Column> columns, std::vector<Row> rows)
         : columns_(std::move(columns)),
           rows_(std::move(rows)) {}
 

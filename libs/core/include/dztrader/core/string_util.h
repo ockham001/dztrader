@@ -1,7 +1,7 @@
 #ifndef DZTRADER_CORE_STRING_UTIL_H
 #define DZTRADER_CORE_STRING_UTIL_H
 #include <cstring>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 namespace dztrader {
 
@@ -13,21 +13,21 @@ namespace dztrader {
  * @param truncate 如果为 true，当源字符串过长时截断到目标缓冲区大小；如果为
  * false，则不执行复制
  * @return
- * DZ_EC_OK 表示成功复制；
- * DZ_EC_INVALID_PARAM 表示参数无效；
- * DZ_EC_BUFFER_TOO_SMALL 表示目标缓冲区大小不足，根据 truncate参数决定是否截断
+ * dztrader::ErrorCode::Ok 表示成功复制；
+ * dztrader::ErrorCode::InvalidParam 表示参数无效；
+ * dztrader::ErrorCode::BufferTooSmall 表示目标缓冲区大小不足，根据 truncate参数决定是否截断
  * @note 在调试模式下，未使用的缓冲区空间会被填充为 0xFE 以帮助检测缓冲区溢出
  */
-inline DzErrorCode copy_string(char* dest,
-                               size_t dest_size,
-                               const char* src,
-                               bool truncate) noexcept {
+inline dztrader::ErrorCode copy_string(char* dest,
+                                       size_t dest_size,
+                                       const char* src,
+                                       bool truncate) noexcept {
 #if !defined(NDEBUG)
     static constexpr uint8_t DEBUG_INVALID_MEMORY_FILL_VALUE = 0xFE;
 #endif
 
     if (dest == nullptr || dest_size == 0) {
-        return DZ_EC_INVALID_PARAM;
+        return dztrader::ErrorCode::InvalidParam;
     }
     if (src == nullptr) {
         *dest = '\0';
@@ -37,7 +37,7 @@ inline DzErrorCode copy_string(char* dest,
                    dest_size - 1);  // 标记为无效
         }
 #endif
-        return DZ_EC_INVALID_PARAM;
+        return dztrader::ErrorCode::InvalidParam;
     }
 
     char* dest_ptr = dest;
@@ -58,7 +58,7 @@ inline DzErrorCode copy_string(char* dest,
 #endif
         }
 
-        return DZ_EC_BUFFER_TOO_SMALL;
+        return dztrader::ErrorCode::BufferTooSmall;
     }
 
 #if !defined(NDEBUG)
@@ -67,7 +67,7 @@ inline DzErrorCode copy_string(char* dest,
                available - 1);  // 标记为无效
     }
 #endif
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
 /**
@@ -77,13 +77,13 @@ inline DzErrorCode copy_string(char* dest,
  * @param src 源字符串指针
  * @param truncate 如果为 true，当源字符串过长时截断到目标数组大小；如果为
  * false，则不执行复制
- * @return DZ_EC_OK 表示成功复制；DZ_EC_INVALID_PARAM
- * 表示参数无效；DZ_EC_BUFFER_TOO_SMALL 表示源字符串过长，根据 truncate
+ * @return dztrader::ErrorCode::Ok 表示成功复制；dztrader::ErrorCode::InvalidParam
+ * 表示参数无效；dztrader::ErrorCode::BufferTooSmall 表示源字符串过长，根据 truncate
  * 参数决定是否截断
  * @note 这是针对数组引用的重载版本，提供了更好的类型安全性
  */
 template <size_t N>
-inline DzErrorCode copy_string(char (&dest)[N], const char* src, bool truncate) noexcept {
+inline dztrader::ErrorCode copy_string(char (&dest)[N], const char* src, bool truncate) noexcept {
     static_assert(N > 0, "Buffer size must be at least 1");
     return copy_string(dest, N, src, truncate);
 }

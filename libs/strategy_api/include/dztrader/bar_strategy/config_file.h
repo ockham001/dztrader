@@ -37,8 +37,8 @@
  * 是 SDK 与平台侧共用的唯一一份（此前全仓 8 处各抄一遍）。
  *
  * 跨平台：本头自身不含任何 OS 头、不依赖平台宏（落盘走纯标准库）。平台约束仍来自传递
- * 包含的 `dztrader/data_type.h`（`DZ_API` / `DZ_PACK_TYPE` 需要编译器与位宽守卫），那里
- * 的守卫照旧生效——本头只是不再额外加一层。
+ * 包含的 `dztrader/types.h`（`DZ_API` 需要编译器与位宽守卫），那里的守卫照旧生效——
+ * 本头只是不再额外加一层。
  */
 #ifndef DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
 #define DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_

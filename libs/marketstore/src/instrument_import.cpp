@@ -36,7 +36,7 @@
 #include <SQLiteCpp/Exception.h>
 #include <SQLiteCpp/Statement.h>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/dbschema/table_schema.h>
 #include <dztrader/marketstore/czce_instrument_id.h>
 #include <dztrader/marketstore/import_staging_schema.h>
@@ -142,7 +142,7 @@ struct RawCell {
     return cell;
 }
 
-/// 一列 -> `InstrumentRecord` 字段（写端表示层的反向；B 类文本日期解析回 `DzDate`、
+/// 一列 -> `InstrumentRecord` 字段（写端表示层的反向；B 类文本日期解析回 `dztrader::Date`、
 /// C 类 NULL -> 空串 / 0）。
 ///
 /// 下标 = `instruments_schema()` 的**声明序**（列序的唯一真相源；建表 DDL / upsert SQL /

@@ -17,8 +17,8 @@
 #include <variant>
 #include <vector>
 
-#include <dztrader/error.h>
-#include <dztrader/data_type.h>
+#include <dztrader/error_code.h>
+#include <dztrader/types.h>
 #include <dztrader/core/last_error.h>
 #include <dztrader/core/random.h>
 #include <dztrader/date_time/date_time.h>
@@ -49,8 +49,8 @@ namespace {
 /// 用函数内 static 而非文件级非 const 全局, 满足
 /// cppcoreguidelines-avoid-non-const-global-variables。
 /// 非线程安全: 生命周期由调用方单线程保证 (api.h 句柄契约)。
-DzContext*& context_registry() {
-    static DzContext* context = nullptr;
+dztrader::Context*& context_registry() {
+    static dztrader::Context* context = nullptr;
     return context;
 }
 
@@ -126,7 +126,7 @@ struct ColumnMap {
 /// 因此本函数不再有"配置解析失败"分支，只剩"库不可用"（文件不存在/非库/被独占）。
 /// 返回借用的指针（缓存持有，调用方不得 close）；nullptr = 库不可用（降级不过滤），
 /// 诊断已按路径去重输出（dz_next_event → gap 回补重试窗口内每次调用都会走到这里）。
-DzDatabase* open_td_db() {
+dztrader::Database* open_td_db() {
     const std::string path = strategy_api_internal::trade_db_path();
     const strategy_api_internal::IngestDbAcquire acquired =
         strategy_api_internal::acquire_ingest_db(path);
@@ -150,9 +150,9 @@ DzDatabase* open_td_db() {
 /// 写端短暂阻塞由 busy_timeout=5000 吸收 (查询总时长 <10ms, 仅 init 低频路径)。
 /// 单表查询失败 (表缺失/库不完整) 跳过该表, 不整体失败 (降级 = 部分表无快照水位,
 /// 该表数据经帧全量放行, 回补时同样按表容错)。
-void load_all_watermarks(DzContext* ctx) {
+void load_all_watermarks(dztrader::Context* ctx) {
     try {
-        DzDatabase* db = open_td_db();
+        dztrader::Database* db = open_td_db();
         if (db == nullptr) {
             return;
         }
@@ -195,7 +195,7 @@ void load_all_watermarks(DzContext* ctx) {
 /// 库不可用时返回 0 (重置为新基准, gate 过滤 seq≤0 即不拦 seq≥1)。
 uint64_t rebuild_watermark(const std::string& account_id) {
     try {
-        DzDatabase* db = open_td_db();
+        dztrader::Database* db = open_td_db();
         if (db == nullptr) {
             return 0;
         }
@@ -227,10 +227,10 @@ uint64_t rebuild_watermark(const std::string& account_id) {
 
 /// TRADE_REPORT 成交去重二道防线 (《帧契约：策略》"SDK ingest 过滤职责"):
 /// 从帧 payload 取 (account_id, date, exchange_id, trade_id) 调 admit_trade。日期以帧
-/// date 为真源 (帧 date 为实时/回补路径均已填的 DzDate), 转 "YYYYMMDD" 文本对齐 gate
+/// date 为真源 (帧 date 为实时/回补路径均已填的 dztrader::Date), 转 "YYYYMMDD" 文本对齐 gate
 /// 段键。exchange_id 入键: trade_id 仅交易所内唯一, 多交易所同号不得互相吞掉。
 /// 返回 false = 已存在重复 (拦截, 不返回策略用户)。
-bool admit_trade_report(DzContext* ctx, const DzTradeReport& rpt) {
+bool admit_trade_report(dztrader::Context* ctx, const dztrader::TradeReport& rpt) {
     const std::string day = strategy_api_internal::format_trading_day(rpt.date);
     if (day.empty()) {
         return true;  // 解析失败: 不拦截 (宁可放行, 去重以帧 date 缺失时不强行拦)
@@ -241,7 +241,7 @@ bool admit_trade_report(DzContext* ctx, const DzTradeReport& rpt) {
 /// 2018 ACCOUNT_STATUS 推送: 携带 `date` 时驱动 gate 交易日切换
 /// (清该账户旧日去重段, 契约 strategy "成交去重…交易日切换清理")。
 /// 未携带 (`date`=0) 或解析失败: no-op (gate 维持已见日, 由 admit_trade 自清)。
-void on_account_status_date(DzContext* ctx, const DzAccountStatus& st) {
+void on_account_status_date(dztrader::Context* ctx, const dztrader::AccountStatus& st) {
     const std::string day = strategy_api_internal::format_trading_day(st.date);
     if (day.empty()) {
         return;
@@ -256,17 +256,18 @@ void on_account_status_date(DzContext* ctx, const DzAccountStatus& st) {
 /// 对 SDK ingest_gate reset_account(rebuild_watermark) + 清该账户 gap_retry 状态 —
 /// 与 dzweb 2018 重建对齐。注意: 2018 Ready 后紧接的 repush/重放不会重复 (td 过滤器吞同),
 /// gate 重置安全; applied_trades 清空由 trade 去重段同清 (reset_account 已做)。
-void on_account_status_gate_reset(DzContext* ctx, const DzAccountStatus& st) {
+void on_account_status_gate_reset(dztrader::Context* ctx, const dztrader::AccountStatus& st) {
     const std::string account(st.account_id);
     if (account.empty()) {
         return;
     }
     const bool seen_before =
         ctx->account_status_states.find(account) != ctx->account_status_states.end();
-    const DzAccountState prev =
-        seen_before ? ctx->account_status_states[account] : DZ_ACCOUNT_LOGGING_IN;  // 首见不计翻转
-    const bool flip_to_ready =
-        seen_before && prev == DZ_ACCOUNT_OFFLINE && st.state == DZ_ACCOUNT_READY;
+    const dztrader::AccountState prev = seen_before
+                                            ? ctx->account_status_states[account]
+                                            : dztrader::AccountState::LoggingIn;  // 首见不计翻转
+    const bool flip_to_ready = seen_before && prev == dztrader::AccountState::Offline &&
+                               st.state == dztrader::AccountState::Ready;
     ctx->account_status_states[account] = st.state;
     if (!flip_to_ready) {
         return;
@@ -305,7 +306,7 @@ struct GapBackfillRows {
 };
 
 /// 查询 gap 区间四表行 (不转换不入缓冲)。
-GapBackfillRows query_gap_tables(DzDatabase* db,
+GapBackfillRows query_gap_tables(dztrader::Database* db,
                                  const std::string& account_id,
                                  uint64_t from,
                                  uint64_t to) {
@@ -336,7 +337,7 @@ GapBackfillRows query_gap_tables(DzDatabase* db,
 ///   (四表聚合, 与 W 同语义) ≥ gap 上界即视为覆盖 — 缺的中间 seq 是被删的历史行,
 ///   当前态已到位。persist 单写者 FIFO 提交: 有 ≥ 上界的行提交 ⇒ 区间内缺席行永久
 ///   缺席 (删行或崩溃丢失), 重试无益, 直接回补现存行更优。
-bool gap_covered(DzDatabase* db,
+bool gap_covered(dztrader::Database* db,
                  const GapBackfillRows& rows,
                  const std::string& account_id,
                  uint64_t from,
@@ -364,7 +365,7 @@ bool gap_covered(DzDatabase* db,
 /// 提交区间内行, 容差聚合见新行 (account_max ≥ 上界) 判覆盖, 而范围行仍缺该行 →
 /// 回补缺条 (该行 seq ≤ W 被过滤, 追加流永久缺)。单快照使两查询同视图, 写端短暂阻塞
 /// 由 busy_timeout=5000 吸收。返回 true = 覆盖; rows 为同快照的范围行结果。
-bool gap_covered_snapshot(DzDatabase* db,
+bool gap_covered_snapshot(dztrader::Database* db,
                           GapBackfillRows* rows,
                           const std::string& account_id,
                           uint64_t from,
@@ -375,13 +376,13 @@ bool gap_covered_snapshot(DzDatabase* db,
     return gap_covered(db, *rows, account_id, from, to);
 }
 
-/// 回补帧入 replay 缓冲 (覆盖确认后调用): 查询结果转 Dz*Report 填 seq 入缓冲。
+/// 回补帧入 replay 缓冲 (覆盖确认后调用): 查询结果转 OrderReport/TradeReport 等回报填 seq 入缓冲。
 /// 行序 = seq 序 (db_query_seq_range ORDER BY seq ASC), 各表内部有序; 跨表简化为逐表入缓冲,
 /// 每表内部 seq 序 (回补消费端按帧类型独立, 不要求跨表严格交错)。
 /// 返回 false = 缓冲溢出 (gap 区间过宽, 回补被截断)。
-bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
+bool enqueue_gap_rows(dztrader::Context* ctx, const GapBackfillRows& rows) {
     bool ok = true;
-    // orders -> DzOrderReport (帧 DZ_FRAME_ORDER_REPORT)
+    // orders -> dztrader::OrderReport (帧 dztrader::FRAME_ORDER_REPORT)
     {
         const DbQueryResult& result = rows.orders;
         const ColumnMap cols(result);
@@ -402,28 +403,28 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
         const auto avg_c = cols.idx("avg_price", 15);
         const auto seq_c = cols.idx("seq", 16);
         for (const Row& row : result.rows) {
-            DzOrderReport rpt{};
+            dztrader::OrderReport rpt{};
             dztrader::copy_string(rpt.account_id, row_string(row, acct_c), true);
             dztrader::copy_string(rpt.instrument_id, row_string(row, inst_c), true);
             dztrader::copy_string(rpt.exchange_id, row_string(row, exch_c), true);
             dztrader::copy_string(rpt.strategy_id, row_string(row, sid_c), true);
             rpt.order_id = row_int64(row, oid_c);
-            rpt.direction = static_cast<DzDirection>(row_char_code(row, dir_c));
-            rpt.position_effect = static_cast<DzPositionEffect>(row_char_code(row, pe_c));
-            rpt.price_type = static_cast<DzPriceType>(row_char_code(row, pt_c));
-            rpt.status = static_cast<DzOrderStatus>(row_char_code(row, st_c));
+            rpt.direction = static_cast<dztrader::Direction>(row_char_code(row, dir_c));
+            rpt.position_effect = static_cast<dztrader::PositionEffect>(row_char_code(row, pe_c));
+            rpt.price_type = static_cast<dztrader::PriceType>(row_char_code(row, pt_c));
+            rpt.status = static_cast<dztrader::OrderStatus>(row_char_code(row, st_c));
             rpt.price = row_double(row, pr_c);
-            rpt.volume = static_cast<DzVolume>(row_int64(row, vol_c));
-            rpt.volume_traded = static_cast<DzVolume>(row_int64(row, vt_c));
+            rpt.volume = static_cast<dztrader::Volume>(row_int64(row, vol_c));
+            rpt.volume_traded = static_cast<dztrader::Volume>(row_int64(row, vt_c));
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
             // DB time 列即交易所真实时钟秒 (与实时帧同表示), avg_price 为派生列
-            rpt.time = static_cast<int32_t>(row_int64(row, time_c));
+            rpt.time = dztrader::Time{static_cast<int32_t>(row_int64(row, time_c))};
             rpt.avg_price = row_double(row, avg_c);
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
-            ok = ctx->enqueue_replay_frame(DZ_FRAME_ORDER_REPORT, &rpt, sizeof(rpt)) && ok;
+            ok = ctx->enqueue_replay_frame(dztrader::FRAME_ORDER_REPORT, &rpt, sizeof(rpt)) && ok;
         }
     }
-    // trades -> DzTradeReport (帧 DZ_FRAME_TRADE_REPORT)
+    // trades -> dztrader::TradeReport (帧 dztrader::FRAME_TRADE_REPORT)
     {
         const DbQueryResult& result = rows.trades;
         const ColumnMap cols(result);
@@ -441,24 +442,24 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
         const auto time_c = cols.idx("time", 11);
         const auto seq_c = cols.idx("seq", 12);
         for (const Row& row : result.rows) {
-            DzTradeReport rpt{};
+            dztrader::TradeReport rpt{};
             dztrader::copy_string(rpt.account_id, row_string(row, acct_c), true);
             dztrader::copy_string(rpt.instrument_id, row_string(row, inst_c), true);
             dztrader::copy_string(rpt.exchange_id, row_string(row, exch_c), true);
             dztrader::copy_string(rpt.strategy_id, row_string(row, sid_c), true);
             dztrader::copy_string(rpt.trade_id, row_string(row, tid_c), true);
             rpt.order_id = row_int64(row, oid_c);
-            rpt.direction = static_cast<DzDirection>(row_char_code(row, dir_c));
-            rpt.position_effect = static_cast<DzPositionEffect>(row_char_code(row, pe_c));
+            rpt.direction = static_cast<dztrader::Direction>(row_char_code(row, dir_c));
+            rpt.position_effect = static_cast<dztrader::PositionEffect>(row_char_code(row, pe_c));
             rpt.price = row_double(row, pr_c);
-            rpt.volume = static_cast<DzVolume>(row_int64(row, vol_c));
+            rpt.volume = static_cast<dztrader::Volume>(row_int64(row, vol_c));
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
-            rpt.time = static_cast<int32_t>(row_int64(row, time_c));
+            rpt.time = dztrader::Time{static_cast<int32_t>(row_int64(row, time_c))};
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
-            ok = ctx->enqueue_replay_frame(DZ_FRAME_TRADE_REPORT, &rpt, sizeof(rpt)) && ok;
+            ok = ctx->enqueue_replay_frame(dztrader::FRAME_TRADE_REPORT, &rpt, sizeof(rpt)) && ok;
         }
     }
-    // positions -> DzPositionInfo (帧 DZ_FRAME_POSITION_INFO)
+    // positions -> dztrader::PositionInfo (帧 dztrader::FRAME_POSITION_INFO)
     {
         const DbQueryResult& result = rows.positions;
         const ColumnMap cols(result);
@@ -475,11 +476,11 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
         const auto opr_c = cols.idx("open_price", 10);
         const auto seq_c = cols.idx("seq", 11);
         for (const Row& row : result.rows) {
-            DzPositionInfo rpt{};
+            dztrader::PositionInfo rpt{};
             dztrader::copy_string(rpt.account_id, row_string(row, acct_c), true);
             dztrader::copy_string(rpt.instrument_id, row_string(row, inst_c), true);
             dztrader::copy_string(rpt.exchange_id, row_string(row, exch_c), true);
-            rpt.direction = static_cast<DzDirection>(row_char_code(row, dir_c));
+            rpt.direction = static_cast<dztrader::Direction>(row_char_code(row, dir_c));
             rpt.volume = row_int64(row, vol_c);
             rpt.frozen_volume = row_int64(row, fz_c);
             rpt.today_volume = row_int64(row, td_c);
@@ -488,10 +489,10 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
             rpt.open_price = row_double(row, opr_c);
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
-            ok = ctx->enqueue_replay_frame(DZ_FRAME_POSITION_INFO, &rpt, sizeof(rpt)) && ok;
+            ok = ctx->enqueue_replay_frame(dztrader::FRAME_POSITION_INFO, &rpt, sizeof(rpt)) && ok;
         }
     }
-    // trading_accounts -> DzTradingAccount (帧 DZ_FRAME_TRADING_ACCOUNT)
+    // trading_accounts -> dztrader::TradingAccount (帧 dztrader::FRAME_TRADING_ACCOUNT)
     {
         const DbQueryResult& result = rows.accounts;
         const ColumnMap cols(result);
@@ -499,7 +500,7 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
         const auto date_c = cols.idx("date", 1);
         const auto seq_c = cols.idx("seq", 10);
         for (const Row& row : result.rows) {
-            DzTradingAccount rpt{};
+            dztrader::TradingAccount rpt{};
             dztrader::copy_string(rpt.account_id, row_string(row, acct_c), true);
             rpt.balance = row_double(row, cols.idx("balance", 2));
             rpt.available = row_double(row, cols.idx("available", 3));
@@ -511,7 +512,8 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
             rpt.withdraw = row_double(row, cols.idx("withdraw", 9));
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
-            ok = ctx->enqueue_replay_frame(DZ_FRAME_TRADING_ACCOUNT, &rpt, sizeof(rpt)) && ok;
+            ok =
+                ctx->enqueue_replay_frame(dztrader::FRAME_TRADING_ACCOUNT, &rpt, sizeof(rpt)) && ok;
         }
     }
     return ok;
@@ -521,7 +523,7 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
 /// 前置派发)。调用方 (drive_gap_retry) 先入回补行再调用本函数 → 派发序 = 回补行 →
 /// 触发帧 → 暂存帧 (按 seq 序, 终检发现 B)。返回 false = 缓冲溢出 (触发帧/暂存帧被丢弃,
 /// 宁缺勿乱)。
-bool release_held_trigger(DzContext* ctx) {
+bool release_held_trigger(dztrader::Context* ctx) {
     auto& rt = ctx->gap_retry;
     bool ok = true;
     if (rt.trigger_payload.empty()) {
@@ -546,14 +548,14 @@ bool release_held_trigger(DzContext* ctx) {
 /// 暂存帧), 重试结束; 仍不足 → 计数, 耗尽 (kGapRetryMax) → ERROR + 放行触发帧 + 暂存帧
 /// (按"崩溃丢失", 契约 §5.2)。终检发现 B: 释放顺序必须回补行在前 (seq 最小), 否则
 /// 同键旧状态覆盖新状态; 暂存帧最后 (seq 最大), 后续帧不回退。
-void drive_gap_retry(DzContext* ctx) {
+void drive_gap_retry(dztrader::Context* ctx) {
     auto& rt = ctx->gap_retry;
     if (!rt.active) {
         return;
     }
     bool covered = false;
     bool enqueued = false;
-    DzDatabase* db = open_td_db();
+    dztrader::Database* db = open_td_db();
     if (db != nullptr) {
         GapBackfillRows rows;
         covered = gap_covered_snapshot(db, &rows, rt.account_id, rt.from, rt.to);
@@ -593,7 +595,7 @@ void drive_gap_retry(DzContext* ctx) {
 ///   - 缓冲溢出 (gap 区间过宽, 回补被截断): 既有语义, 宁缺勿乱。
 /// 触发帧参数供暂存补发 (payload 副本; 仅 gap 检测帧传入, 后续帧传 nullptr — 后续帧
 /// 经 active 分支按完整帧暂存, 无需单独参数)。
-bool handle_gap(DzContext* ctx, const std::byte* trigger_frame) {
+bool handle_gap(dztrader::Context* ctx, const std::byte* trigger_frame) {
     if (ctx->gap_retry.active) {
         // 重试在途: 本帧 (seq > 触发帧) 不得直接放行 — 直接放行会让新状态帧先于
         // 回补的旧状态帧到达, 同键 (同 order_id) 时回补旧状态覆盖新状态且无再修复
@@ -604,8 +606,8 @@ bool handle_gap(DzContext* ctx, const std::byte* trigger_frame) {
         if (trigger_frame != nullptr) {
             const shm::FrameView view(trigger_frame);
             if (!ctx->gap_retry.stage(
-                    view.type(), trigger_frame + sizeof(DzFrameHeader),
-                    static_cast<uint32_t>(view.frame_size() - sizeof(DzFrameHeader)))) {
+                    view.type(), trigger_frame + sizeof(dztrader::FrameHeader),
+                    static_cast<uint32_t>(view.frame_size() - sizeof(dztrader::FrameHeader)))) {
                 std::cerr << "ingest gap retry staged frame overflow, drop frame" << '\n';
             }
         }
@@ -617,7 +619,7 @@ bool handle_gap(DzContext* ctx, const std::byte* trigger_frame) {
     if (!gap.has_value()) {
         return true;
     }
-    DzDatabase* db = open_td_db();
+    dztrader::Database* db = open_td_db();
     if (db == nullptr) {
         std::cerr << "ingest gap but td db unavailable, skip backfill" << '\n';
         return true;  // 无库: 不拦截触发帧 (降级全放行语义)
@@ -628,9 +630,10 @@ bool handle_gap(DzContext* ctx, const std::byte* trigger_frame) {
         // 拦截触发帧 (宁缺勿乱), 每次调用重试一次直至覆盖或耗尽 (契约 §5.2)。
         if (trigger_frame != nullptr) {
             const shm::FrameView view(trigger_frame);
-            ctx->gap_retry.begin(gap->account_id, gap->from, gap->to, view.type(),
-                                 trigger_frame + sizeof(DzFrameHeader),
-                                 static_cast<uint32_t>(view.frame_size() - sizeof(DzFrameHeader)));
+            ctx->gap_retry.begin(
+                gap->account_id, gap->from, gap->to, view.type(),
+                trigger_frame + sizeof(dztrader::FrameHeader),
+                static_cast<uint32_t>(view.frame_size() - sizeof(dztrader::FrameHeader)));
         }
         std::cerr << "ingest gap backfill incomplete (rows not committed yet), will retry" << '\n';
         return false;
@@ -644,19 +647,20 @@ bool handle_gap(DzContext* ctx, const std::byte* trigger_frame) {
     return true;
 }
 
-/// 单帧 TD ingest 过滤 + 断档回补 (DZ_FRAME_ORDER_REPORT-DZ_FRAME_TRADING_ACCOUNT 共用):
-/// 先 detect_reset (倒退) 后 admit (W 过滤), kSkip 拦截; gap 时查库填 replay 缓冲。
-/// 返回 true = 通过 ingest (调用方再做策略定向/放行)。
+/// 单帧 TD ingest 过滤 + 断档回补 (dztrader::FRAME_ORDER_REPORT-dztrader::FRAME_TRADING_ACCOUNT
+/// 共用): 先 detect_reset (倒退) 后 admit (W 过滤), kSkip 拦截; gap 时查库填 replay 缓冲。 返回
+/// true = 通过 ingest (调用方再做策略定向/放行)。
 template <typename ReportT>
-bool ingest_td_frame(DzContext* ctx, const std::byte* frame) {
+bool ingest_td_frame(dztrader::Context* ctx, const std::byte* frame) {
     const shm::FrameView view(frame);
-    if (view.frame_size() < sizeof(DzFrameHeader) + sizeof(ReportT)) {
+    if (view.frame_size() < sizeof(dztrader::FrameHeader) + sizeof(ReportT)) {
         return false;  // 截断帧防御: 读不出 payload 的帧一律拦截
     }
     // 终检发现 C【Important】: 帧头损坏/版本错配的更大帧 (frame_size 无上界) 在回补
     // 暂存/回放路径会按全量 payload memcpy 越界写坏相邻槽。ingest 层统一加上界钳制:
-    // payload 超 replay 槽联合容量 (最大 Dz*Report) 即拦截 + 日志 (宁缺勿乱)。
-    if (view.frame_size() > sizeof(DzFrameHeader) + DzContext::REPLAY_FRAME_MAX_PAYLOAD) {
+    // payload 超 replay 槽联合容量 (最大 OrderReport) 即拦截 + 日志 (宁缺勿乱)。
+    if (view.frame_size() >
+        sizeof(dztrader::FrameHeader) + dztrader::Context::REPLAY_FRAME_MAX_PAYLOAD) {
         std::cerr << "ingest td frame payload exceeds replay slot capacity, frame dropped" << '\n';
         return false;
     }
@@ -686,14 +690,14 @@ bool ingest_td_frame(DzContext* ctx, const std::byte* frame) {
 
 /* ── 生命周期 ── */
 
-DZ_API DzContext* dz_init(void) {
-    DzContext*& context = context_registry();
+DZ_API dztrader::Context* dz_init(void) {
+    dztrader::Context*& context = context_registry();
     if (context != nullptr) {
-        LastError::set(DZ_EC_STRATEGY_ALREADY_INITIALIZED, "dz_init called twice");
+        LastError::set(dztrader::ErrorCode::StrategyAlreadyInitialized, "dz_init called twice");
         return nullptr;
     }
     try {
-        context = new DzContext();  // NOLINT
+        context = new dztrader::Context();  // NOLINT
         // TD ingest 水位装载: 尝试打开 td 库查 W 填 gate; 失败/无库降级为不过滤全放行
         // (日志注明, 见 load_all_watermarks)。降级不视为 init 失败。
         load_all_watermarks(context);
@@ -701,20 +705,20 @@ DZ_API DzContext* dz_init(void) {
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_INTERNAL, e.what());
+        LastError::set(dztrader::ErrorCode::Internal, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_INTERNAL, "unknown exception");
+        LastError::set(dztrader::ErrorCode::Internal, "unknown exception");
     }
     return nullptr;
 }
 
-DZ_API void dz_release(DzContext* ctx) {
+DZ_API void dz_release(dztrader::Context* ctx) {
     // 契约(api.h 句柄契约): dz_release 恰好一次, 且只能传当前会话句柄。
     // NULL 为 no-op; 非当前句柄/重复释放属 UB, 不设防。
     if (ctx == nullptr) {
         return;
     }
-    DzContext*& context = context_registry();
+    dztrader::Context*& context = context_registry();
     if (ctx == context) {
         context = nullptr;  // 先清登记再 delete
     }
@@ -731,9 +735,9 @@ constexpr uint32_t kMaxInternalFramesPerCall = 32;
 /// TD 回报定向过滤: payload.strategy_id == 本策略裸名才放行。
 /// 空 strategy_id (外部单/手工单, 非任何策略所下) 与非本策略回报一律拦截。
 template <typename ReportT>
-bool is_own_report(const DzContext* ctx, const std::byte* frame) noexcept {
+bool is_own_report(const dztrader::Context* ctx, const std::byte* frame) noexcept {
     const shm::FrameView view(frame);
-    if (view.frame_size() < sizeof(DzFrameHeader) + sizeof(ReportT)) {
+    if (view.frame_size() < sizeof(dztrader::FrameHeader) + sizeof(ReportT)) {
         return false;  // 截断帧防御: 读不出 payload 的帧一律拦截
     }
     const auto& rpt = view.payload<ReportT>();
@@ -742,20 +746,20 @@ bool is_own_report(const DzContext* ctx, const std::byte* frame) noexcept {
 
 /// 取出下一条本策略可见的回补帧: ORDER/TRADE 按 strategy_id 定向丢弃他策略/外部单,
 /// 其余帧类型原样返回。无可用回补帧返回 nullptr。
-const void* pop_own_replay_frame(DzContext* ctx) {
+const void* pop_own_replay_frame(dztrader::Context* ctx) {
     for (;;) {
         const void* replay = ctx->pop_replay_frame();
         if (replay == nullptr) {
             return nullptr;
         }
         const auto* bytes = static_cast<const std::byte*>(replay);
-        const DzFrameType rtype = shm::FrameView(bytes).type();
-        if (rtype == DZ_FRAME_ORDER_REPORT) {
-            if (!is_own_report<DzOrderReport>(ctx, bytes)) {
+        const dztrader::FrameType rtype = shm::FrameView(bytes).type();
+        if (rtype == dztrader::FRAME_ORDER_REPORT) {
+            if (!is_own_report<dztrader::OrderReport>(ctx, bytes)) {
                 continue;  // 他策略/外部单回补: 定向丢弃
             }
-        } else if (rtype == DZ_FRAME_TRADE_REPORT) {
-            if (!is_own_report<DzTradeReport>(ctx, bytes)) {
+        } else if (rtype == dztrader::FRAME_TRADE_REPORT) {
+            if (!is_own_report<dztrader::TradeReport>(ctx, bytes)) {
                 continue;
             }
         }
@@ -764,7 +768,7 @@ const void* pop_own_replay_frame(DzContext* ctx) {
 }
 
 /// NOTIFY_MD_STARTED 自动补订阅 (定义见 write_subscribe_req 之后)
-void on_md_started_internal(DzContext* ctx, const std::byte* frame);
+void on_md_started_internal(dztrader::Context* ctx, const std::byte* frame);
 
 /// 变长 ext_inst 帧防御: 校验帧长可容纳 ext 头、data_size 不越帧尾、instance_id 有终止符。
 /// 边界/instance_id 判定复用公开头 dztrader/io/ext_inst_frame.h（与 master / dzweb /
@@ -803,29 +807,29 @@ bool valid_ext_inst_frame(const std::byte* frame, const char* what) noexcept {
 
 /// 单帧分派: 用户帧返回 true (放行给策略用户), 其余返回 false (SDK 内部消费/丢弃)。
 /// 逐帧类型 switch, 替代原 is_user_frame 白名单 + handle_internal_frame 双开关。
-bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
+bool dispatch_frame(dztrader::Context* ctx, const std::byte* frame, dztrader::FrameType type) {
     switch (type) {
-        case DZ_FRAME_ORDER_REPORT:
-            if (!ingest_td_frame<DzOrderReport>(ctx, frame)) {
+        case dztrader::FRAME_ORDER_REPORT:
+            if (!ingest_td_frame<dztrader::OrderReport>(ctx, frame)) {
                 return false;
             }
-            return is_own_report<DzOrderReport>(ctx, frame);
-        case DZ_FRAME_TRADE_REPORT:
-            if (!ingest_td_frame<DzTradeReport>(ctx, frame)) {
+            return is_own_report<dztrader::OrderReport>(ctx, frame);
+        case dztrader::FRAME_TRADE_REPORT:
+            if (!ingest_td_frame<dztrader::TradeReport>(ctx, frame)) {
                 return false;
             }
             // 定向过滤先行 (strategy_id 不匹配/空不污染去重段), 再成交去重二道防线。
-            if (!is_own_report<DzTradeReport>(ctx, frame)) {
+            if (!is_own_report<dztrader::TradeReport>(ctx, frame)) {
                 return false;
             }
-            return admit_trade_report(ctx, shm::FrameView(frame).payload<DzTradeReport>());
-        case DZ_FRAME_UI_INPUT:
+            return admit_trade_report(ctx, shm::FrameView(frame).payload<dztrader::TradeReport>());
+        case dztrader::FRAME_UI_INPUT:
             // 定向帧: 仅 instance_id == 裸策略 ID 的属于本策略
             if (!valid_ext_inst_frame(frame, "ui_input")) {
                 return false;
             }
             return std::string_view(shm::FrameView(frame).ext_inst_id()) == ctx->strategy_id;
-        case DZ_FRAME_SHUTDOWN:
+        case dztrader::FRAME_SHUTDOWN:
             if (!valid_ext_inst_frame(frame, "shutdown")) {
                 return false;
             }
@@ -834,64 +838,68 @@ bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
                 return true;
             }
             return false;
-        case DZ_FRAME_PRELOAD_EVENT_SHM: {
+        case dztrader::FRAME_PRELOAD_EVENT_SHM: {
             const shm::FrameView view(frame);
-            const auto& params = view.payload<DzShmPreload>();
+            const auto& params = view.payload<dztrader::ShmPreload>();
             ctx->internal_event_preload = params;  // 覆盖参数槽 (只保留最新)
-            ctx->schedule_internal_preload(DzContext::INTERNAL_TOKEN_EVENT,
+            ctx->schedule_internal_preload(dztrader::Context::INTERNAL_TOKEN_EVENT,
                                            dztrader::core::random_jitter(0, 5000));
             return false;
         }
-        case DZ_FRAME_PRELOAD_MD_SHM: {
+        case dztrader::FRAME_PRELOAD_MD_SHM: {
             const shm::FrameView view(frame);
             // 仅本策略绑定的行情源 (instance_id = 行情通道名)
             if (std::string_view(view.ext_inst_id()) != ctx->md_source_name) {
                 return false;
             }
-            if (view.ext_inst_payload_size() < sizeof(DzShmPreload)) {
+            if (view.ext_inst_payload_size() < sizeof(dztrader::ShmPreload)) {
                 return false;
             }
-            const auto& params = *reinterpret_cast<const DzShmPreload*>(view.ext_inst_payload());
+            const auto& params =
+                *reinterpret_cast<const dztrader::ShmPreload*>(view.ext_inst_payload());
             ctx->internal_md_preload = params;  // 覆盖参数槽 (只保留最新)
-            ctx->schedule_internal_preload(DzContext::INTERNAL_TOKEN_MD,
+            ctx->schedule_internal_preload(dztrader::Context::INTERNAL_TOKEN_MD,
                                            dztrader::core::random_jitter(0, 5000));
             return false;
         }
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
+        case dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
             ctx->event_writer.refresh_subscribers();
             return false;
-        case DZ_FRAME_NOTIFY_MD_STARTED:
+        case dztrader::FRAME_NOTIFY_MD_STARTED:
             on_md_started_internal(ctx, frame);
             return false;
-        case DZ_FRAME_NOTIFY_MD_STOPPED:
+        case dztrader::FRAME_NOTIFY_MD_STOPPED:
             // 行情源停止通知: 非策略可见 (reader 保持打开, 重启后由 SDK 自动补订阅);
             // 显式列出避免依赖 default 语义 (契约 md-subscription)
             return false;
         // 以下持仓/资金/账户状态帧不按策略过滤, 全量放行 (UI 域 TD 帧已在上方丢弃):
-        // DZ_FRAME_POSITION_INFO/DZ_FRAME_TRADING_ACCOUNT 为 ingest 帧 (含 seq/account_id):
-        // 完整帧过 gate (W 过滤/断档/倒退), 截断帧保持透传 (既有语义: 不按策略过滤,
-        // 引擎侧 payload_size_matches 丢弃)。
-        case DZ_FRAME_POSITION_INFO: {
+        // dztrader::FRAME_POSITION_INFO/dztrader::FRAME_TRADING_ACCOUNT 为 ingest 帧 (含
+        // seq/account_id): 完整帧过 gate (W 过滤/断档/倒退), 截断帧保持透传 (既有语义:
+        // 不按策略过滤, 引擎侧 payload_size_matches 丢弃)。
+        case dztrader::FRAME_POSITION_INFO: {
             const shm::FrameView view(frame);
-            if (view.frame_size() < sizeof(DzFrameHeader) + sizeof(DzPositionInfo)) {
+            if (view.frame_size() <
+                sizeof(dztrader::FrameHeader) + sizeof(dztrader::PositionInfo)) {
                 return true;  // 截断: 不透传 payload, 保持全量放行语义
             }
-            return ingest_td_frame<DzPositionInfo>(ctx, frame);
+            return ingest_td_frame<dztrader::PositionInfo>(ctx, frame);
         }
-        case DZ_FRAME_TRADING_ACCOUNT: {
+        case dztrader::FRAME_TRADING_ACCOUNT: {
             const shm::FrameView view(frame);
-            if (view.frame_size() < sizeof(DzFrameHeader) + sizeof(DzTradingAccount)) {
+            if (view.frame_size() <
+                sizeof(dztrader::FrameHeader) + sizeof(dztrader::TradingAccount)) {
                 return true;  // 截断: 不透传 payload, 保持全量放行语义
             }
-            return ingest_td_frame<DzTradingAccount>(ctx, frame);
+            return ingest_td_frame<dztrader::TradingAccount>(ctx, frame);
         }
-        case DZ_FRAME_ACCOUNT_STATUS: {
-            // 2018 携带日期 `date`（DzAccountStatus.date, Offline 为 0）:
+        case dztrader::FRAME_ACCOUNT_STATUS: {
+            // 2018 携带日期 `date`（dztrader::AccountStatus.date, Offline 为 0）:
             // 驱动 gate 交易日切换清旧日去重段 (契约 strategy "成交去重…交易日切换清理")。
             // 截断帧防御: 读不出 payload 不驱动 (仍全量放行, 引擎侧 payload_size_matches 丢弃)。
             const shm::FrameView view(frame);
-            if (view.frame_size() >= sizeof(DzFrameHeader) + sizeof(DzAccountStatus)) {
-                const auto& st = view.payload<DzAccountStatus>();
+            if (view.frame_size() >=
+                sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatus)) {
+                const auto& st = view.payload<dztrader::AccountStatus>();
                 on_account_status_date(ctx, st);
                 // 终检发现 D: Offline→Ready 翻转触发该账户 gate 重置 + 清 gap_retry
                 // (td 重启复用 seq 吞新事件的自愈, 与 dzweb 2018 重建对齐)。
@@ -901,20 +909,20 @@ bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
         }
         // UI 域 TD 帧 (风控拒绝/出入金/改密): 非策略可见, SDK 直接丢弃
         // (契约 td-risk-reject "非策略可见: 策略 SDK 直接丢弃"; 拒单信息由 ORDER_REPORT 提供)
-        case DZ_FRAME_TD_RISK_REJECT:
-        case DZ_FRAME_TD_TRANSFER_REQ:
-        case DZ_FRAME_TD_TRANSFER_RSP:
-        case DZ_FRAME_TD_TRANSFER_RTN:
-        case DZ_FRAME_TD_PASSWORD_UPDATE_REQ:
-        case DZ_FRAME_TD_PASSWORD_UPDATE_RSP:
-        case DZ_FRAME_TD_REFRESH_REQ:  // 契约 td-refresh: 策略侧不可见（dzweb↔td 内部帧）
+        case dztrader::FRAME_TD_RISK_REJECT:
+        case dztrader::FRAME_TD_TRANSFER_REQ:
+        case dztrader::FRAME_TD_TRANSFER_RSP:
+        case dztrader::FRAME_TD_TRANSFER_RTN:
+        case dztrader::FRAME_TD_PASSWORD_UPDATE_REQ:
+        case dztrader::FRAME_TD_PASSWORD_UPDATE_RSP:
+        case dztrader::FRAME_TD_REFRESH_REQ:  // 契约 td-refresh: 策略侧不可见（dzweb↔td 内部帧）
         // 契约 td-order「批量撤单」：dzweb↔td 内部帧，策略侧不可见（策略撤单走
         // `dz_cancel_order` 写 TD_ORDER_CANCEL_REQ，结果由 ORDER_REPORT 表达）
-        case DZ_FRAME_TD_BATCH_CANCEL_REQ:
-        case DZ_FRAME_TD_BATCH_CANCEL_RSP:
+        case dztrader::FRAME_TD_BATCH_CANCEL_REQ:
+        case dztrader::FRAME_TD_BATCH_CANCEL_RSP:
         // 契约 td-account-ops「银行余额查询」：dzweb↔td 内部帧，策略侧不可见
-        case DZ_FRAME_TD_BANK_BALANCE_REQ:
-        case DZ_FRAME_TD_BANK_BALANCE_RSP:
+        case dztrader::FRAME_TD_BANK_BALANCE_REQ:
+        case dztrader::FRAME_TD_BANK_BALANCE_RSP:
             return false;
         default:
             return false;  // 其余平台帧 (日志/SHM 配置/进程控制/TD 控制帧等) 丢弃
@@ -923,7 +931,7 @@ bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
 
 }  // namespace
 
-DZ_API void dz_wait(DzContext* ctx) {
+DZ_API void dz_wait(dztrader::Context* ctx) {
     // 纯等待: 不做任何定时器计算与触发 (唯一推进点在 dz_next_event)。
     // 定时器是事件流的一部分, 契约要求策略调用 dz_next_event 消费;
     // 不调用则不触发, 不设防。
@@ -940,15 +948,15 @@ DZ_API void dz_wait(DzContext* ctx) {
     }
 }
 
-DZ_API const void* dz_next_event(DzContext* ctx) {
+DZ_API const dztrader::FrameHeader* dz_next_event(dztrader::Context* ctx) {
     // 处理优先级: 回补帧 > 延迟触发帧 > 用户帧 > 定时器帧 > 内部帧。
-    // 回补帧 (断档回补合成的 Dz*Report) 前置 FIFO 派发: 先于任何 shm 实时帧,
+    // 回补帧 (断档回补合成的 OrderReport/TradeReport 等回报) 前置 FIFO 派发: 先于任何 shm 实时帧,
     // 交付序 = 回补行 → 触发帧 → 暂存帧 (契约 td-data-sync §回补交付序:
     // 同键时回补旧状态不得覆盖新状态)。
     // 回补帧已过 ingest gate (W/断档/去重), 不再重复过滤; 但
-    // DZ_FRAME_ORDER_REPORT/DZ_FRAME_TRADE_REPORT 仍按 strategy_id 定向 (回补查询按账户全量,
-    // 含他策略/外部单, 仅本策略放行)。 断档回补重试驱动 (契约 td-data-sync §5):
-    // 回补不足时每次调用查一次库 (无 sleep, 调用间隔即天然"短重试"间隔); 成功/耗尽后触发帧 +
+    // dztrader::FRAME_ORDER_REPORT/dztrader::FRAME_TRADE_REPORT 仍按 strategy_id 定向
+    // (回补查询按账户全量, 含他策略/外部单, 仅本策略放行)。 断档回补重试驱动 (契约 td-data-sync
+    // §5): 回补不足时每次调用查一次库 (无 sleep, 调用间隔即天然"短重试"间隔); 成功/耗尽后触发帧 +
     // 回补帧经 下面的 replay FIFO 前置派发。置于 replay 消费前, 使结果本次即可见。
     if (ctx->gap_retry.active) {
         try {
@@ -960,13 +968,13 @@ DZ_API const void* dz_next_event(DzContext* ctx) {
         }
     }
     if (const void* replay = pop_own_replay_frame(ctx); replay != nullptr) {
-        return replay;
+        return static_cast<const dztrader::FrameHeader*>(replay);
     }
     // 首次覆盖路径的触发帧: 已通过 dispatch (含成交去重), 但回补行先派发 —
     // replay 清空前暂存, 避免新状态先于回补旧状态到达。
     if (ctx->has_deferred_user_frame) {
         ctx->has_deferred_user_frame = false;
-        return ctx->deferred_user_frame.data();
+        return reinterpret_cast<const dztrader::FrameHeader*>(ctx->deferred_user_frame.data());
     }
     // 用户帧路径零计时器开销 (不 tick 不 pop); 通道无用户帧 (空/32 让位) 时才
     // tick 定时器并返回定时器帧; 内部帧在扫描用户帧时顺带消费 (轻量处理,
@@ -979,7 +987,7 @@ DZ_API const void* dz_next_event(DzContext* ctx) {
             break;  // 通道空: 服务计时器
         }
         const shm::FrameView view(frame);
-        const DzFrameType type = view.type();
+        const dztrader::FrameType type = view.type();
         bool delivered = false;
         try {
             delivered = dispatch_frame(ctx, frame, type);
@@ -995,10 +1003,10 @@ DZ_API const void* dz_next_event(DzContext* ctx) {
                 ctx->deferred_user_frame.assign(frame, frame + view.frame_size());
                 ctx->has_deferred_user_frame = true;
             }
-            return replay;
+            return static_cast<const dztrader::FrameHeader*>(replay);
         }
         if (delivered) {
-            return frame;  // 用户帧最高优先
+            return reinterpret_cast<const dztrader::FrameHeader*>(frame);  // 用户帧最高优先
         }
         if (++internal_count >= kMaxInternalFramesPerCall) {
             break;  // 连续 32 条内部帧: 让位, 防饿死 dz_next_md
@@ -1012,15 +1020,15 @@ DZ_API const void* dz_next_event(DzContext* ctx) {
     } catch (...) {
         std::cerr << "timer tick failed: unknown exception" << '\n';
     }
-    return ctx->pop_timer_frame();
+    return static_cast<const dztrader::FrameHeader*>(ctx->pop_timer_frame());
 }
 
-DZ_API const void* dz_next_md(DzContext* ctx) {
+DZ_API const dztrader::FrameHeader* dz_next_md(dztrader::Context* ctx) {
     static_assert(noexcept(ctx->md_reader.next_frame()));
-    return ctx->md_reader.next_frame();
+    return reinterpret_cast<const dztrader::FrameHeader*>(ctx->md_reader.next_frame());
 }
 
-DZ_API void dz_wakeup(DzContext* ctx) { ctx->sem.notify(); }
+DZ_API void dz_wakeup(dztrader::Context* ctx) { ctx->sem.notify(); }
 
 /* ── 定时器 ── */
 
@@ -1032,118 +1040,124 @@ bool valid_time_of_day_ms(int32_t time_of_day_ms) {
     return time_of_day_ms >= 0 && time_of_day_ms <= 86'399'999;
 }
 
-DzTimerId schedule_relative(DzContext* ctx,
-                            int32_t delay_ms,
-                            DzContext::UserTimerEntry::Kind kind) {
+dztrader::TimerId schedule_relative(dztrader::Context* ctx,
+                                    int32_t delay_ms,
+                                    dztrader::Context::UserTimerEntry::Kind kind) {
     try {
-        DzContext::UserTimerEntry entry;
+        dztrader::Context::UserTimerEntry entry;
         entry.kind = kind;
-        if (kind == DzContext::UserTimerEntry::Kind::Every) {
+        if (kind == dztrader::Context::UserTimerEntry::Kind::Every) {
             entry.interval = std::chrono::milliseconds{delay_ms};
         }
-        entry.next_deadline = DzContext::TimerClock::now() + std::chrono::milliseconds{delay_ms};
+        entry.next_deadline =
+            dztrader::Context::TimerClock::now() + std::chrono::milliseconds{delay_ms};
         return ctx->schedule_user_timer(std::move(entry));
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_INTERNAL, e.what());
+        LastError::set(dztrader::ErrorCode::Internal, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_INTERNAL, "unknown exception");
+        LastError::set(dztrader::ErrorCode::Internal, "unknown exception");
     }
-    return DZ_TIMER_INVALID;
+    return dztrader::TIMER_INVALID;
 }
 
-DzTimerId schedule_time_of_day(DzContext* ctx,
-                               int32_t time_of_day_ms,
-                               DzContext::UserTimerEntry::Kind kind) {
+dztrader::TimerId schedule_time_of_day(dztrader::Context* ctx,
+                                       int32_t time_of_day_ms,
+                                       dztrader::Context::UserTimerEntry::Kind kind) {
     try {
-        DzContext::UserTimerEntry entry;
+        dztrader::Context::UserTimerEntry entry;
         entry.kind = kind;
         entry.time_of_day_ms = time_of_day_ms;
-        entry.next_deadline = DzContext::TimerClock::now() + next_time_of_day_delay(time_of_day_ms);
+        entry.next_deadline =
+            dztrader::Context::TimerClock::now() + next_time_of_day_delay(time_of_day_ms);
         return ctx->schedule_user_timer(std::move(entry));
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_INTERNAL, e.what());
+        LastError::set(dztrader::ErrorCode::Internal, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_INTERNAL, "unknown exception");
+        LastError::set(dztrader::ErrorCode::Internal, "unknown exception");
     }
-    return DZ_TIMER_INVALID;
+    return dztrader::TIMER_INVALID;
 }
 
 }  // namespace
 
-DZ_API DzTimerId dz_schedule_after(DzContext* ctx, int32_t delay_ms) {
+DZ_API dztrader::TimerId dz_schedule_after(dztrader::Context* ctx, int32_t delay_ms) {
     if (!valid_delay_ms(delay_ms)) {
-        LastError::set(DZ_EC_INVALID_PARAM, "delay_ms must be > 0");
-        return DZ_TIMER_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam, "delay_ms must be > 0");
+        return dztrader::TIMER_INVALID;
     }
-    return schedule_relative(ctx, delay_ms, DzContext::UserTimerEntry::Kind::After);
+    return schedule_relative(ctx, delay_ms, dztrader::Context::UserTimerEntry::Kind::After);
 }
 
-DZ_API DzTimerId dz_schedule_every(DzContext* ctx, int32_t delay_ms) {
+DZ_API dztrader::TimerId dz_schedule_every(dztrader::Context* ctx, int32_t delay_ms) {
     if (!valid_delay_ms(delay_ms)) {
-        LastError::set(DZ_EC_INVALID_PARAM, "delay_ms must be > 0");
-        return DZ_TIMER_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam, "delay_ms must be > 0");
+        return dztrader::TIMER_INVALID;
     }
-    return schedule_relative(ctx, delay_ms, DzContext::UserTimerEntry::Kind::Every);
+    return schedule_relative(ctx, delay_ms, dztrader::Context::UserTimerEntry::Kind::Every);
 }
 
-DZ_API DzTimerId dz_schedule_at(DzContext* ctx, int32_t time_of_day_ms) {
+DZ_API dztrader::TimerId dz_schedule_at(dztrader::Context* ctx, int32_t time_of_day_ms) {
     if (!valid_time_of_day_ms(time_of_day_ms)) {
-        LastError::set(DZ_EC_INVALID_PARAM, "time_of_day_ms must be in [0, 86_399_999]");
-        return DZ_TIMER_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam,
+                       "time_of_day_ms must be in [0, 86_399_999]");
+        return dztrader::TIMER_INVALID;
     }
-    return schedule_time_of_day(ctx, time_of_day_ms, DzContext::UserTimerEntry::Kind::AtOnce);
+    return schedule_time_of_day(ctx, time_of_day_ms,
+                                dztrader::Context::UserTimerEntry::Kind::AtOnce);
 }
 
-DZ_API DzTimerId dz_schedule_daily(DzContext* ctx, int32_t time_of_day_ms) {
+DZ_API dztrader::TimerId dz_schedule_daily(dztrader::Context* ctx, int32_t time_of_day_ms) {
     if (!valid_time_of_day_ms(time_of_day_ms)) {
-        LastError::set(DZ_EC_INVALID_PARAM, "time_of_day_ms must be in [0, 86_399_999]");
-        return DZ_TIMER_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam,
+                       "time_of_day_ms must be in [0, 86_399_999]");
+        return dztrader::TIMER_INVALID;
     }
-    return schedule_time_of_day(ctx, time_of_day_ms, DzContext::UserTimerEntry::Kind::Daily);
+    return schedule_time_of_day(ctx, time_of_day_ms,
+                                dztrader::Context::UserTimerEntry::Kind::Daily);
 }
 
-DZ_API bool dz_schedule_cancel(DzContext* ctx, DzTimerId timer_id) {
+DZ_API bool dz_schedule_cancel(dztrader::Context* ctx, dztrader::TimerId timer_id) {
     if (!ctx->cancel_user_timer(timer_id)) {
-        LastError::set(DZ_EC_TIMER_NOT_FOUND, "timer not found");
+        LastError::set(dztrader::ErrorCode::TimerNotFound, "timer not found");
         return false;
     }
     return true;
 }
 
-DZ_API bool dz_schedule_cancel_all(DzContext* ctx) {
+DZ_API bool dz_schedule_cancel_all(dztrader::Context* ctx) {
     ctx->cancel_all_user_timers();
     return true;
 }
 
-DZ_API const char* dz_strategy_home(DzContext* ctx) { return ctx->strategy_home.c_str(); }
+DZ_API const char* dz_strategy_home(dztrader::Context* ctx) { return ctx->strategy_home.c_str(); }
 
-DZ_API const char* dz_strategy_id(DzContext* ctx) { return ctx->strategy_id; }
+DZ_API const char* dz_strategy_id(dztrader::Context* ctx) { return ctx->strategy_id; }
 
 /* ── 交易接口 ── */
 
-DZ_API DzOrderId dz_place_order(DzContext* ctx,
-                                const char* account_id,
-                                const char* instrument_id,
-                                DzDirection direction,
-                                DzPriceType price_type,
-                                double price,
-                                DzVolume volume,
-                                DzPositionEffect position_effect) {
+DZ_API dztrader::OrderId dz_place_order(dztrader::Context* ctx,
+                                        const char* account_id,
+                                        const char* instrument_id,
+                                        int8_t direction,
+                                        int8_t price_type,
+                                        double price,
+                                        int32_t volume,
+                                        int8_t position_effect) {
     // 本函数经 extern "C" 边界导出, 不允许异常逃逸; 体内所有操作均为 noexcept,
     // 故无需 try/catch。static_assert 强制约束, 防止后续引入会抛异常的操作时
     // 异常静默穿越 C ABI 边界 (UB)。
-    static_assert(
-        noexcept(ctx->event_writer.open_frame(DZ_FRAME_TD_ORDER_REQ, sizeof(DzOrderReq))));
+    static_assert(noexcept(
+        ctx->event_writer.open_frame(dztrader::FRAME_TD_ORDER_REQ, sizeof(dztrader::OrderReq))));
     static_assert(noexcept(ctx->order_id.generate()));
     static_assert(noexcept(ctx->event_writer.close_frame()));
     static_assert(noexcept(ctx->event_writer.notify_subscribers()));
 
-    auto* req = reinterpret_cast<DzOrderReq*>(
-        ctx->event_writer.open_frame(DZ_FRAME_TD_ORDER_REQ, sizeof(DzOrderReq)));
+    auto* req = reinterpret_cast<dztrader::OrderReq*>(
+        ctx->event_writer.open_frame(dztrader::FRAME_TD_ORDER_REQ, sizeof(dztrader::OrderReq)));
     if (req == nullptr) {
         // open_frame 失败时已设置 LastError, 直接透传
         return -1;
@@ -1153,27 +1167,29 @@ DZ_API DzOrderId dz_place_order(DzContext* ctx,
     copy_string(req->account_id, account_id, true);
     copy_string(req->instrument_id, instrument_id, true);
     req->remark[0] = '\0';
-    req->direction = direction;
-    req->price_type = price_type;
+    req->direction = static_cast<dztrader::Direction>(direction);
+    req->price_type = static_cast<dztrader::PriceType>(price_type);
     req->price = price;
     req->volume = volume;
-    req->position_effect = position_effect;
+    req->position_effect = static_cast<dztrader::PositionEffect>(position_effect);
     req->order_id = order_id;
     ctx->event_writer.close_frame();
     ctx->event_writer.notify_subscribers();
     return order_id;
 }
 
-DZ_API bool dz_cancel_order(DzContext* ctx, const char* account_id, DzOrderId order_id) {
+DZ_API bool dz_cancel_order(dztrader::Context* ctx,
+                            const char* account_id,
+                            dztrader::OrderId order_id) {
     // 同 dz_place_order: extern "C" 边界不允许异常逃逸; 体内操作均 noexcept, 免 try/catch,
     // static_assert 防止后续引入会抛异常的操作。
-    static_assert(noexcept(
-        ctx->event_writer.open_frame(DZ_FRAME_TD_ORDER_CANCEL_REQ, sizeof(DzOrderCancelReq))));
+    static_assert(noexcept(ctx->event_writer.open_frame(dztrader::FRAME_TD_ORDER_CANCEL_REQ,
+                                                        sizeof(dztrader::OrderCancelReq))));
     static_assert(noexcept(ctx->event_writer.close_frame()));
     static_assert(noexcept(ctx->event_writer.notify_subscribers()));
 
-    auto* req = reinterpret_cast<DzOrderCancelReq*>(
-        ctx->event_writer.open_frame(DZ_FRAME_TD_ORDER_CANCEL_REQ, sizeof(DzOrderCancelReq)));
+    auto* req = reinterpret_cast<dztrader::OrderCancelReq*>(ctx->event_writer.open_frame(
+        dztrader::FRAME_TD_ORDER_CANCEL_REQ, sizeof(dztrader::OrderCancelReq)));
     if (req == nullptr) {
         // open_frame 失败时已设置 LastError, 直接透传
         return false;
@@ -1187,9 +1203,9 @@ DZ_API bool dz_cancel_order(DzContext* ctx, const char* account_id, DzOrderId or
 
 namespace {
 
-bool write_subscribe_req(DzContext* ctx, SubscribeReq& req) {
+bool write_subscribe_req(dztrader::Context* ctx, SubscribeReq& req) {
     try {
-        if (!shm::write_ext_inst_json(ctx->event_writer, DZ_FRAME_REQUEST_MD_SUBSCRIBE,
+        if (!shm::write_ext_inst_json(ctx->event_writer, dztrader::FRAME_REQUEST_MD_SUBSCRIBE,
                                       ctx->md_source_name, req)) {
             return false;
         }
@@ -1198,9 +1214,9 @@ bool write_subscribe_req(DzContext* ctx, SubscribeReq& req) {
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_INTERNAL, e.what());
+        LastError::set(dztrader::ErrorCode::Internal, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_INTERNAL, "unknown exception");
+        LastError::set(dztrader::ErrorCode::Internal, "unknown exception");
     }
     return false;
 }
@@ -1222,12 +1238,12 @@ void fill_instruments(SubscribeReq& req, const char* const instruments[], uint32
 
 }  // namespace
 
-DZ_API bool dz_subscribe(DzContext* ctx,
+DZ_API bool dz_subscribe(dztrader::Context* ctx,
                          const char* const instruments[],
                          uint32_t count,
                          bool replace_previous) {
     if (instruments == nullptr || count == 0) {
-        LastError::set(DZ_EC_INVALID_PARAM, "instruments is null or count is 0");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "instruments is null or count is 0");
         return false;
     }
 
@@ -1247,7 +1263,7 @@ DZ_API bool dz_subscribe(DzContext* ctx,
         }
     }
     if (new_instruments.empty()) {
-        LastError::set(DZ_EC_INVALID_PARAM, "no valid instruments after dedup");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "no valid instruments after dedup");
         return false;
     }
 
@@ -1262,7 +1278,7 @@ DZ_API bool dz_subscribe(DzContext* ctx,
     req.replace = replace_previous;
     req.instruments.assign(candidate.begin(), candidate.end());
     if (req.instruments.empty()) {
-        LastError::set(DZ_EC_INVALID_PARAM, "no valid instruments after dedup");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "no valid instruments after dedup");
         return false;
     }
 
@@ -1273,7 +1289,9 @@ DZ_API bool dz_subscribe(DzContext* ctx,
     return true;
 }
 
-DZ_API bool dz_unsubscribe(DzContext* ctx, const char* const instruments[], uint32_t count) {
+DZ_API bool dz_unsubscribe(dztrader::Context* ctx,
+                           const char* const instruments[],
+                           uint32_t count) {
     SubscribeReq req;
     req.instance_id = strategy_identity(ctx->strategy_id);
 
@@ -1289,7 +1307,7 @@ DZ_API bool dz_unsubscribe(DzContext* ctx, const char* const instruments[], uint
     req.action = SubscribeAction::Unsubscribe;
     fill_instruments(req, instruments, count);
     if (req.instruments.empty()) {
-        LastError::set(DZ_EC_INVALID_PARAM, "no valid instruments after dedup");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "no valid instruments after dedup");
         return false;
     }
 
@@ -1307,11 +1325,11 @@ DZ_API bool dz_unsubscribe(DzContext* ctx, const char* const instruments[], uint
 
 namespace {
 
-void on_md_started_internal(DzContext* ctx, const std::byte* frame) {
+void on_md_started_internal(dztrader::Context* ctx, const std::byte* frame) {
     // dz_next_event 内部自动补订阅: 仅本策略绑定行情源, 全量重放期望集合。
     try {
         const shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_NOTIFY_MD_STARTED) {
+        if (view.type() != dztrader::FRAME_NOTIFY_MD_STARTED) {
             return;  // 防御: handle_internal_frame 已按类型分派
         }
         if (std::string_view(view.ext_inst_id()) != ctx->md_source_name) {
@@ -1341,19 +1359,19 @@ void on_md_started_internal(DzContext* ctx, const std::byte* frame) {
 
 /* ── 逻辑持仓 ── */
 
-DZ_API bool dz_set_logical_position(DzContext* ctx,
+DZ_API bool dz_set_logical_position(dztrader::Context* ctx,
                                     const char* account_id,
                                     const char* instrument_id,
-                                    DzLargeVolume net_volume) {
+                                    int64_t net_volume) {
     // 同 dz_place_order: extern "C" 边界不允许异常逃逸; 体内操作均 noexcept, 免 try/catch,
     // static_assert 防止后续引入会抛异常的操作。
-    static_assert(noexcept(
-        ctx->event_writer.open_frame(DZ_FRAME_SET_LOGICAL_POSITION, sizeof(DzLogicalPosition))));
+    static_assert(noexcept(ctx->event_writer.open_frame(dztrader::FRAME_SET_LOGICAL_POSITION,
+                                                        sizeof(dztrader::LogicalPosition))));
     static_assert(noexcept(ctx->event_writer.close_frame()));
     static_assert(noexcept(ctx->event_writer.notify_subscribers()));
 
-    auto* pos = reinterpret_cast<DzLogicalPosition*>(
-        ctx->event_writer.open_frame(DZ_FRAME_SET_LOGICAL_POSITION, sizeof(DzLogicalPosition)));
+    auto* pos = reinterpret_cast<dztrader::LogicalPosition*>(ctx->event_writer.open_frame(
+        dztrader::FRAME_SET_LOGICAL_POSITION, sizeof(dztrader::LogicalPosition)));
     if (pos == nullptr) {
         // open_frame 失败时已设置 LastError, 直接透传
         return false;
@@ -1371,16 +1389,16 @@ DZ_API bool dz_set_logical_position(DzContext* ctx,
     return true;
 }
 
-DZ_API bool dz_query_account_status(DzContext* ctx, const char* account_id) {
+DZ_API bool dz_query_account_status(dztrader::Context* ctx, const char* account_id) {
     // 同 dz_set_logical_position: extern "C" 边界不允许异常逃逸; 体内操作均 noexcept,
     // 免 try/catch, static_assert 防止后续引入会抛异常的操作。
-    static_assert(noexcept(ctx->event_writer.open_frame(DZ_FRAME_TD_QUERY_ACCOUNT_STATUS,
-                                                        sizeof(DzAccountStatusReq))));
+    static_assert(noexcept(ctx->event_writer.open_frame(dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS,
+                                                        sizeof(dztrader::AccountStatusReq))));
     static_assert(noexcept(ctx->event_writer.close_frame()));
     static_assert(noexcept(ctx->event_writer.notify_subscribers()));
 
-    auto* req = reinterpret_cast<DzAccountStatusReq*>(
-        ctx->event_writer.open_frame(DZ_FRAME_TD_QUERY_ACCOUNT_STATUS, sizeof(DzAccountStatusReq)));
+    auto* req = reinterpret_cast<dztrader::AccountStatusReq*>(ctx->event_writer.open_frame(
+        dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS, sizeof(dztrader::AccountStatusReq)));
     if (req == nullptr) {
         // open_frame 失败时已设置 LastError, 直接透传
         return false;
@@ -1393,14 +1411,14 @@ DZ_API bool dz_query_account_status(DzContext* ctx, const char* account_id) {
 
 namespace {
 
-// DzNotifyLevel -> 字符串, 与 log level 规范全称一致 (契约 notify-ui level 字段)
-const char* notify_level_to_string(DzNotifyLevel level) {
+// dztrader::NotifyLevel -> 字符串, 与 log level 规范全称一致 (契约 notify-ui level 字段)
+const char* notify_level_to_string(dztrader::NotifyLevel level) {
     switch (level) {
-        case DZ_NOTIFY_INFO:
+        case dztrader::NotifyLevel::Info:
             return "info";
-        case DZ_NOTIFY_WARN:
+        case dztrader::NotifyLevel::Warn:
             return "warning";
-        case DZ_NOTIFY_ERROR:
+        case dztrader::NotifyLevel::Error:
             return "error";
         default:
             return "error";
@@ -1411,25 +1429,27 @@ const char* notify_level_to_string(DzNotifyLevel level) {
 
 /* ── UI 通知 ── */
 
-DZ_API bool dz_notify_ui(DzContext* ctx, DzNotifyLevel level, const char* message, bool popup) {
+DZ_API bool dz_notify_ui(dztrader::Context* ctx, int8_t level, const char* message, bool popup) {
     if (!message) {
-        LastError::set(DZ_EC_INVALID_PARAM, "message is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "message is null");
         return false;
     }
-    if (level != DZ_NOTIFY_INFO && level != DZ_NOTIFY_WARN && level != DZ_NOTIFY_ERROR) {
-        LastError::set(DZ_EC_INVALID_PARAM, "level is invalid");
+    if (level != static_cast<int8_t>(dztrader::NotifyLevel::Info) &&
+        level != static_cast<int8_t>(dztrader::NotifyLevel::Warn) &&
+        level != static_cast<int8_t>(dztrader::NotifyLevel::Error)) {
+        LastError::set(dztrader::ErrorCode::InvalidParam, "level is invalid");
         return false;
     }
     try {
         nlohmann::json payload = {
             {"source", ctx->strategy_id},
-            {"level", notify_level_to_string(level)},
+            {"level", notify_level_to_string(static_cast<dztrader::NotifyLevel>(level))},
             {"message", message},
             {"timestamp", std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())},
             {"popup", popup},
         };
-        if (!shm::write_ext_json(ctx->event_writer, DZ_FRAME_NOTIFY_UI, payload)) {
-            LastError::set(DZ_EC_INTERNAL, "frame write failed");
+        if (!shm::write_ext_json(ctx->event_writer, dztrader::FRAME_NOTIFY_UI, payload)) {
+            LastError::set(dztrader::ErrorCode::Internal, "frame write failed");
             return false;
         }
         ctx->event_writer.notify_subscribers();
@@ -1437,37 +1457,38 @@ DZ_API bool dz_notify_ui(DzContext* ctx, DzNotifyLevel level, const char* messag
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_INTERNAL, e.what());
+        LastError::set(dztrader::ErrorCode::Internal, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_INTERNAL, "unknown exception");
+        LastError::set(dztrader::ErrorCode::Internal, "unknown exception");
     }
     return false;
 }
 
 namespace dztrader {
 
-bool output_ui_write(DzContext* ctx, const char* data, uint64_t page_size) {
+bool output_ui_write(dztrader::Context* ctx, const char* data, uint64_t page_size) {
     if (!data) {
-        LastError::set(DZ_EC_INVALID_PARAM, "data is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "data is null");
         return false;
     }
 
     // 同 dz_place_order: extern "C" 边界不允许异常逃逸; 体内操作均 noexcept, 免 try/catch,
     // static_assert 防止后续引入会抛异常的操作。
     static_assert(noexcept(output_ui_max_payload(page_size)));
-    static_assert(noexcept(ctx->event_writer.write_ext_inst_frame(
-        DZ_FRAME_OUTPUT_UI, ctx->strategy_id, reinterpret_cast<const std::byte*>(data), 0u)));
+    static_assert(noexcept(
+        ctx->event_writer.write_ext_inst_frame(dztrader::FRAME_OUTPUT_UI, ctx->strategy_id,
+                                               reinterpret_cast<const std::byte*>(data), 0u)));
     static_assert(noexcept(ctx->event_writer.notify_subscribers()));
 
     const auto len = strlen(data);
     // 页感知上限
     const auto cap = output_ui_max_payload(page_size);
     if (len > 0 && cap == 0) {
-        LastError::set(DZ_EC_BUFFER_TOO_SMALL, "page too small for output frame");
+        LastError::set(dztrader::ErrorCode::BufferTooSmall, "page too small for output frame");
         return false;
     }
     const auto data_len = static_cast<uint32_t>(std::min<uint64_t>(len, cap));
-    if (!ctx->event_writer.write_ext_inst_frame(DZ_FRAME_OUTPUT_UI, ctx->strategy_id,
+    if (!ctx->event_writer.write_ext_inst_frame(dztrader::FRAME_OUTPUT_UI, ctx->strategy_id,
                                                 reinterpret_cast<const std::byte*>(data),
                                                 data_len)) {
         // write_ext_inst_frame 为 noexcept bool: 唯一失败路径是 open_frame 返回 nullptr,
@@ -1480,7 +1501,7 @@ bool output_ui_write(DzContext* ctx, const char* data, uint64_t page_size) {
 
 }  // namespace dztrader
 
-DZ_API bool dz_output_ui(DzContext* ctx, const char* data) {
+DZ_API bool dz_output_ui(dztrader::Context* ctx, const char* data) {
     return dztrader::output_ui_write(ctx, data, ctx->event_writer.page_size());
 }
 
@@ -1489,8 +1510,9 @@ DZ_API bool dz_output_ui(DzContext* ctx, const char* data) {
 namespace {
 
 /// 查询结果装入 VectorResultSet (不新建 impl 类, 复用 vector_result_set)
-std::unique_ptr<DzResultSet> db_rs_from_result(strategy_api_internal::DbQueryResult result) {
-    auto rs = std::make_unique<DzResultSet>();
+std::unique_ptr<dztrader::ResultSet> db_rs_from_result(
+    strategy_api_internal::DbQueryResult result) {
+    auto rs = std::make_unique<dztrader::ResultSet>();
     rs->impl = std::make_unique<strategy_api_internal::VectorResultSet>(std::move(result.columns),
                                                                         std::move(result.rows));
     return rs;
@@ -1529,20 +1551,20 @@ std::vector<std::string> parse_fields(const char* fields) {
 
 }  // namespace
 
-DZ_API DzDatabase* dz_db_open(void) {
+DZ_API dztrader::Database* dz_db_open(void) {
     try {
         // 空句柄（ADR 0074 决策 1）：不打开任何库，第一次通过句柄访问某域时才打开对应库。
         return db_open_handle().release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
-DZ_API bool dz_db_close(DzDatabase* db) {
+DZ_API bool dz_db_close(dztrader::Database* db) {
     if (db == nullptr) {
         return true;  // NULL 安全: no-op 视为成功
     }
@@ -1551,143 +1573,149 @@ DZ_API bool dz_db_close(DzDatabase* db) {
     return true;
 }
 
-/* ── DzResultSet ── */
+/* ── dztrader::ResultSet ── */
 
-DZ_API bool dz_resultset_next(DzResultSet* rs) { return rs && rs->impl ? rs->impl->next() : false; }
-
-DZ_API int32_t dz_resultset_status(DzResultSet* rs) {
-    return rs && rs->impl ? rs->impl->status() : DZ_EC_INTERNAL;
+DZ_API bool dz_resultset_next(dztrader::ResultSet* rs) {
+    return rs && rs->impl ? rs->impl->next() : false;
 }
 
-DZ_API uint32_t dz_resultset_column_count(DzResultSet* rs) {
+DZ_API int32_t dz_resultset_status(dztrader::ResultSet* rs) {
+    return rs && rs->impl ? rs->impl->status()
+                          : static_cast<int32_t>(dztrader::ErrorCode::Internal);
+}
+
+DZ_API uint32_t dz_resultset_column_count(dztrader::ResultSet* rs) {
     return rs && rs->impl ? rs->impl->column_count() : 0u;
 }
 
-DZ_API DzColumnType dz_resultset_column_type(DzResultSet* rs, uint32_t index) {
-    return rs && rs->impl ? rs->impl->column_type(index) : DZ_COL_TYPE_NULL;
+DZ_API int8_t dz_resultset_column_type(dztrader::ResultSet* rs, uint32_t index) {
+    return rs && rs->impl ? static_cast<int8_t>(rs->impl->column_type(index))
+                          : static_cast<int8_t>(dztrader::ColumnType::Null);
 }
 
-DZ_API const char* dz_resultset_column_name(DzResultSet* rs, uint32_t index) {
+DZ_API const char* dz_resultset_column_name(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->column_name(index) : "";
 }
 
-DZ_API bool dz_resultset_is_null(DzResultSet* rs, uint32_t index) {
+DZ_API bool dz_resultset_is_null(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->is_null(index) : true;
 }
 
-DZ_API int64_t dz_resultset_get_int64(DzResultSet* rs, uint32_t index) {
+DZ_API int64_t dz_resultset_get_int64(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->get_int64(index) : INT64_MAX;
 }
 
-DZ_API double dz_resultset_get_float64(DzResultSet* rs, uint32_t index) {
+DZ_API double dz_resultset_get_float64(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->get_float64(index) : DBL_MAX;
 }
 
-DZ_API const char* dz_resultset_get_string(DzResultSet* rs, uint32_t index) {
+DZ_API const char* dz_resultset_get_string(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->get_string(index) : "";
 }
 
-DZ_API bool dz_resultset_get_bool(DzResultSet* rs, uint32_t index) {
+DZ_API bool dz_resultset_get_bool(dztrader::ResultSet* rs, uint32_t index) {
     return rs && rs->impl ? rs->impl->get_bool(index) : false;
 }
 
-DZ_API void dz_resultset_close(DzResultSet* rs) {
+DZ_API void dz_resultset_close(dztrader::ResultSet* rs) {
     delete rs;  // NOLINT
     rs = nullptr;
 }
 
 /* ── 查询接口 ── */
 
-DZ_API DzResultSet* dz_db_query_order(DzDatabase* db,
-                                      const char* account_id,
-                                      const char* instrument_id,
-                                      DzDate date) {
+DZ_API dztrader::ResultSet* dz_db_query_order(dztrader::Database* db,
+                                              const char* account_id,
+                                              const char* instrument_id,
+                                              int32_t date) {
     if (db == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
         return NULL;
     }
     try {
         return db_rs_from_result(db_query_order_trade(db, account_id ? account_id : "",
                                                       instrument_id ? instrument_id : "", "orders",
-                                                      date))
+                                                      dztrader::Date{date}))
             .release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
-DZ_API DzResultSet* dz_db_query_trade(DzDatabase* db,
-                                      const char* account_id,
-                                      const char* instrument_id,
-                                      DzDate date) {
+DZ_API dztrader::ResultSet* dz_db_query_trade(dztrader::Database* db,
+                                              const char* account_id,
+                                              const char* instrument_id,
+                                              int32_t date) {
     if (db == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
         return NULL;
     }
     try {
         return db_rs_from_result(db_query_order_trade(db, account_id ? account_id : "",
                                                       instrument_id ? instrument_id : "", "trades",
-                                                      date))
+                                                      dztrader::Date{date}))
             .release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
-DZ_API DzResultSet* dz_db_query_position(DzDatabase* db,
-                                         const char* account_id,
-                                         const char* instrument_id,
-                                         DzDate date) {
+DZ_API dztrader::ResultSet* dz_db_query_position(dztrader::Database* db,
+                                                 const char* account_id,
+                                                 const char* instrument_id,
+                                                 int32_t date) {
     if (db == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
         return NULL;
     }
     try {
         return db_rs_from_result(db_query_position(db, account_id ? account_id : "",
-                                                   instrument_id ? instrument_id : "", date))
+                                                   instrument_id ? instrument_id : "",
+                                                   dztrader::Date{date}))
             .release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
-DZ_API DzResultSet* dz_db_query_trading_account(DzDatabase* db,
-                                                const char* account_id,
-                                                DzDate date) {
+DZ_API dztrader::ResultSet* dz_db_query_trading_account(dztrader::Database* db,
+                                                        const char* account_id,
+                                                        int32_t date) {
     if (db == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
         return NULL;
     }
     try {
-        return db_rs_from_result(db_query_trading_account(db, account_id ? account_id : "", date))
+        return db_rs_from_result(
+                   db_query_trading_account(db, account_id ? account_id : "", dztrader::Date{date}))
             .release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
-DZ_API DzResultSet* dz_db_query_bar(DzDatabase* db,
-                                    const char* instrument_id,
-                                    int32_t bar_period,
-                                    DzAdjustType adjust_type,
-                                    DzDate start_date,
-                                    DzDate end_date) {
+DZ_API dztrader::ResultSet* dz_db_query_bar(dztrader::Database* db,
+                                            const char* instrument_id,
+                                            int32_t bar_period,
+                                            int8_t adjust_type,
+                                            int32_t start_date,
+                                            int32_t end_date) {
     // 归档域 (tick/bar) 尚未落地: 接口保留但恒失败, 不做"看起来能用"的假查询
     // (ADR 0018/0019; schema/生产者/查询随归档域 spec 一起设计)
     (void)db;
@@ -1696,17 +1724,17 @@ DZ_API DzResultSet* dz_db_query_bar(DzDatabase* db,
     (void)adjust_type;
     (void)start_date;
     (void)end_date;
-    LastError::set(DZ_EC_NOT_IMPLEMENTED,
+    LastError::set(dztrader::ErrorCode::NotImplemented,
                    "bar query not implemented | reason=archive_domain_pending_spec");
     return NULL;
 }
-DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
-                                            const char* instrument_id,
-                                            const char* fields) {
+DZ_API dztrader::ResultSet* dz_db_query_instruments(dztrader::Database* db,
+                                                    const char* instrument_id,
+                                                    const char* fields) {
     // 只要求句柄非空：合约查询走句柄的**行情域**连接（按域懒打开），不依赖交易域——
     // ADR 0074 决策 1 下交易域可以尚未建立。
     if (db == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
         return NULL;
     }
     try {
@@ -1719,7 +1747,7 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
             const auto& promised = strategy_api_internal::instrument_promised_fields();
             for (const std::string& name : requested) {
                 if (std::find(promised.begin(), promised.end(), name) == promised.end()) {
-                    throw Exception(DZ_EC_INVALID_PARAM, "unknown field: {}", name);
+                    throw Exception(dztrader::ErrorCode::InvalidParam, "unknown field: {}", name);
                 }
             }
         }
@@ -1731,17 +1759,17 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
+        LastError::set(dztrader::ErrorCode::System, e.what());
     } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+        LastError::set(dztrader::ErrorCode::System, "unknown exception");
     }
     return NULL;
 }
 
-DZ_API int32_t dz_db_query_trading_sessions(DzDatabase* db,
+DZ_API int32_t dz_db_query_trading_sessions(dztrader::Database* db,
                                             const char* product_id,
                                             const char* exchange_id,
-                                            DzTradingSessionTable* out) {
+                                            dztrader::TradingSessionTable* out) {
     // 实现体在 trading_sessions.cpp（句柄行情域连接 + 换算/校验整形）；本函数只做 ABI 包装：
     // 参数校验与异常→LastError 已由实现体完成。与 `dz_db_query_instruments` 同形——两个
     // 「行情元数据只读」查询都收句柄（ADR 0074 决策 3）。
@@ -1751,13 +1779,15 @@ DZ_API int32_t dz_db_query_trading_sessions(DzDatabase* db,
 
 /* ── 错误信息三函数 ── */
 
-DZ_API int32_t dz_errcode(void) { return dztrader::LastError::code(); }
-DZ_API const char* dz_errstr(int32_t errcode) { return dztrader::LastError::str(errcode); }
+DZ_API int32_t dz_errcode(void) { return static_cast<int32_t>(dztrader::LastError::code()); }
+DZ_API const char* dz_errstr(int32_t errcode) {
+    return dztrader::LastError::str(static_cast<dztrader::ErrorCode>(errcode));
+}
 DZ_API const char* dz_errmsg(void) { return dztrader::LastError::msg(); }
 
 /* ── 版本信息 ── */
 
-DZ_API int32_t dz_version_major(void) { return DZ_VERSION_MAJOR; }
-DZ_API int32_t dz_version_minor(void) { return DZ_VERSION_MINOR; }
-DZ_API int32_t dz_version_patch(void) { return DZ_VERSION_PATCH; }
-DZ_API const char* dz_version_string(void) { return DZ_VERSION_STRING; }
+DZ_API int32_t dz_version_major(void) { return dztrader::VERSION_MAJOR; }
+DZ_API int32_t dz_version_minor(void) { return dztrader::VERSION_MINOR; }
+DZ_API int32_t dz_version_patch(void) { return dztrader::VERSION_PATCH; }
+DZ_API const char* dz_version_string(void) { return dztrader::VERSION_STRING; }

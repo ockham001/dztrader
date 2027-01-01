@@ -1,5 +1,5 @@
 #include <dztrader/core/last_error.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/subscriber_list.h>
 
@@ -16,7 +16,7 @@ bool SubscriberList::sync_from_channel_meta(const ChannelMeta& meta) noexcept {
         sems_ = std::move(new_sems);
         return true;
     } catch (...) {
-        LastError::set(DZ_EC_SHM_SUBSCRIBER_FAILED, "sync_from_channel_meta failed");
+        LastError::set(dztrader::ErrorCode::ShmSubscriberFailed, "sync_from_channel_meta failed");
         return false;
     }
 }

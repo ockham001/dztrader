@@ -12,8 +12,6 @@
 
 #include <cstdint>
 
-struct DzDatabase;
-
 namespace dztrader::strategy_api_internal {
 
 /**
@@ -23,14 +21,14 @@ namespace dztrader::strategy_api_internal {
  * 决策 3）：句柄何时打开这个库由 {@link market_session} 决定（首次访问行情域时懒打开，
  * 失败逐句柄记住）。因此查询没有进程级缓存——一个线程的失败不影响另一个线程的句柄。
  *
- * 返回 `DZ_TRADING_SESSION_*` 结局；`INVALID` / `SOURCE_UNAVAILABLE` 时把细节写入
- * `LastError`。`db == nullptr` → `DZ_TRADING_SESSION_INVALID` + `DZ_EC_INVALID_PARAM`
- * （参数错误，不是数据源不可用）。
+ * 返回 `dztrader::TradingSessionQueryStatus` 的底层整数值；`Invalid` / `SourceUnavailable`
+ * 时把细节写入 `LastError`。`db == nullptr` → `dztrader::TradingSessionQueryStatus::Invalid` +
+ * `dztrader::ErrorCode::InvalidParam` （参数错误，不是数据源不可用）。
  */
-std::int32_t query_trading_sessions(DzDatabase* db,
+std::int32_t query_trading_sessions(dztrader::Database* db,
                                     const char* product_id,
                                     const char* exchange_id,
-                                    DzTradingSessionTable* out);
+                                    dztrader::TradingSessionTable* out);
 
 }  // namespace dztrader::strategy_api_internal
 

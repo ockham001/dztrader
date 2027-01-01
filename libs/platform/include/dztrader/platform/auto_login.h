@@ -64,7 +64,7 @@ public:
     /// 非 const：内部写共享内存有副作用。
     /// rtn 的时机和次数完全由外部控制，类内部不自动调用本方法。
     void rtn_auto_login() {
-        write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_AUTO_LOGIN, instance_id_, cfg_);
+        write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_AUTO_LOGIN, instance_id_, cfg_);
     }
 
     /// 只读访问当前配置镜像（调度器消费用）。

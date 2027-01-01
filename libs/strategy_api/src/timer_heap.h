@@ -4,7 +4,7 @@
  *
  * 相比 core::TimerQueue（multimap + unordered_map + std::function + tag）：
  *   - 单容器：16B 连续条目，无每次调度分配，缓存友好（200 条 = 3.2KB 全热）
- *   - 零回调对象：条目仅 {deadline, token}，派发逻辑在 DzContext（用户稳定 ID /
+ *   - 零回调对象：条目仅 {deadline, token}，派发逻辑在 dztrader::Context（用户稳定 ID /
  *     内部预加载令牌）
  *   - 用户取消走懒删除（注册表判定，零队列往返）；内部替换走物理移除
  *     （remove_token，冷路径 O(n)，内部条目 ≤2）

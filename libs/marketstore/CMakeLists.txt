@@ -17,7 +17,7 @@
 # 依赖方向：
 # - `dzdbschema`：通用表声明 + DDL/upsert SQL 生成（零第三方依赖）；
 # - `dzcore`：写端契约要用的交易所注册表（`is_cn_futures`，instrument_id 命名空间守卫的
-#   单一真相源）与平台日志；`dzcore` 同时传递 `strategy_api_headers`（`DzDate`/`DzOptionType`）；
+#   单一真相源）与平台日志；`dzcore` 同时传递 `strategy_api_headers`（`dztrader::Date`/`dztrader::OptionType`）；
 # - SQLite3（C API，建库门面与小节查找）+ SQLiteCpp（合约表的命名参数行绑定）。
 # **不**依赖 SDK 私有 DB 端口（ADR 0044 决策 1），也不依赖任何 apps/ 代码。
 # ============================================================

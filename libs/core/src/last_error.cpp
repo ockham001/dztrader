@@ -7,175 +7,175 @@
 
 namespace dztrader {
 
-thread_local DzErrorCode LastError::code_{DZ_EC_OK};
+thread_local dztrader::ErrorCode LastError::code_{dztrader::ErrorCode::Ok};
 thread_local std::array<char, 2048> LastError::msg_ = {};
 
-const char* LastError::str(DzErrorCode code) noexcept {
+const char* LastError::str(dztrader::ErrorCode code) noexcept {
     switch (code) {
         /* ── 通用 ── */
-        case DZ_EC_OK:
+        case dztrader::ErrorCode::Ok:
             return "ok";
-        case DZ_EC_INTERNAL:
+        case dztrader::ErrorCode::Internal:
             return "internal error";
-        case DZ_EC_INVALID_PARAM:
+        case dztrader::ErrorCode::InvalidParam:
             return "invalid param";
-        case DZ_EC_NULL_PTR:
+        case dztrader::ErrorCode::NullPtr:
             return "null pointer";
-        case DZ_EC_BUFFER_TOO_SMALL:
+        case dztrader::ErrorCode::BufferTooSmall:
             return "buffer too small";
-        case DZ_EC_NOT_FOUND:
+        case dztrader::ErrorCode::NotFound:
             return "not found";
-        case DZ_EC_ALREADY_EXISTS:
+        case dztrader::ErrorCode::AlreadyExists:
             return "already exists";
-        case DZ_EC_PERMISSION_DENIED:
+        case dztrader::ErrorCode::PermissionDenied:
             return "permission denied";
-        case DZ_EC_TIMEOUT:
+        case dztrader::ErrorCode::Timeout:
             return "timeout";
-        case DZ_EC_SYSTEM:
+        case dztrader::ErrorCode::System:
             return "system error";
-        case DZ_EC_NOT_IMPLEMENTED:
+        case dztrader::ErrorCode::NotImplemented:
             return "not implemented";
         /* ── 共享内存 ── */
-        case DZ_EC_SHM_CREATE_FAILED:
+        case dztrader::ErrorCode::ShmCreateFailed:
             return "shm create failed";
-        case DZ_EC_SHM_OPEN_FAILED:
+        case dztrader::ErrorCode::ShmOpenFailed:
             return "shm open failed";
-        case DZ_EC_SHM_MAP_FAILED:
+        case dztrader::ErrorCode::ShmMapFailed:
             return "shm map failed";
-        case DZ_EC_SHM_UNMAP_FAILED:
+        case dztrader::ErrorCode::ShmUnmapFailed:
             return "shm unmap failed";
-        case DZ_EC_SHM_FILE_NOT_FOUND:
+        case dztrader::ErrorCode::ShmFileNotFound:
             return "shm file not found";
-        case DZ_EC_SHM_FILE_TOO_SMALL:
+        case dztrader::ErrorCode::ShmFileTooSmall:
             return "shm file too small";
-        case DZ_EC_SHM_ALIGN_ERROR:
+        case dztrader::ErrorCode::ShmAlignError:
             return "shm align error";
-        case DZ_EC_SHM_WRITE_OVERFLOW:
+        case dztrader::ErrorCode::ShmWriteOverflow:
             return "shm write overflow";
-        case DZ_EC_SHM_READ_INVALID:
+        case dztrader::ErrorCode::ShmReadInvalid:
             return "shm read invalid";
-        case DZ_EC_SHM_CHANNEL_CLOSED:
+        case dztrader::ErrorCode::ShmChannelClosed:
             return "shm channel closed";
-        case DZ_EC_SHM_CHANNEL_FULL:
+        case dztrader::ErrorCode::ShmChannelFull:
             return "shm channel full";
-        case DZ_EC_SHM_LOCK_FAILED:
+        case dztrader::ErrorCode::ShmLockFailed:
             return "shm lock failed";
-        case DZ_EC_SHM_LOCK_TIMEOUT:
+        case dztrader::ErrorCode::ShmLockTimeout:
             return "shm lock timeout";
-        case DZ_EC_SHM_LOCK_ABANDONED:
+        case dztrader::ErrorCode::ShmLockAbandoned:
             return "shm lock abandoned";
-        case DZ_EC_SHM_SEM_CREATE_FAILED:
+        case dztrader::ErrorCode::ShmSemCreateFailed:
             return "sem create failed";
-        case DZ_EC_SHM_SEM_WAIT_FAILED:
+        case dztrader::ErrorCode::ShmSemWaitFailed:
             return "sem wait failed";
-        case DZ_EC_SHM_SEM_POST_FAILED:
+        case dztrader::ErrorCode::ShmSemPostFailed:
             return "sem post failed";
-        case DZ_EC_SHM_FRAME_INVALID:
+        case dztrader::ErrorCode::ShmFrameInvalid:
             return "frame invalid";
-        case DZ_EC_SHM_FRAME_SIZE_MISMATCH:
+        case dztrader::ErrorCode::ShmFrameSizeMismatch:
             return "frame size mismatch";
-        case DZ_EC_SHM_VERSION_MISMATCH:
+        case dztrader::ErrorCode::ShmVersionMismatch:
             return "shm version mismatch";
-        case DZ_EC_SHM_INIT_FAILED:
+        case dztrader::ErrorCode::ShmInitFailed:
             return "shm init failed";
-        case DZ_EC_SHM_WRITE_FAILED:
+        case dztrader::ErrorCode::ShmWriteFailed:
             return "shm write failed";
-        case DZ_EC_SHM_NO_SPACE:
+        case dztrader::ErrorCode::ShmNoSpace:
             return "shm no space";
-        case DZ_EC_SHM_SUBSCRIBER_FAILED:
+        case dztrader::ErrorCode::ShmSubscriberFailed:
             return "shm subscriber failed";
-        case DZ_EC_SHM_PROCESS_LIST_FULL:
+        case dztrader::ErrorCode::ShmProcessListFull:
             return "shm process list full";
-        case DZ_EC_SHM_SEM_OPEN_FAILED:
+        case dztrader::ErrorCode::ShmSemOpenFailed:
             return "sem open failed";
-        case DZ_EC_SHM_FILE_REMOVE_FAILED:
+        case dztrader::ErrorCode::ShmFileRemoveFailed:
             return "shm file remove failed";
-        case DZ_EC_SHM_ORDER_ID_ACCESS_FAILED:
+        case dztrader::ErrorCode::ShmOrderIdAccessFailed:
             return "order id access failed";
         /* ── 策略接口 ── */
-        case DZ_EC_STRATEGY_ALREADY_INITIALIZED:
+        case dztrader::ErrorCode::StrategyAlreadyInitialized:
             return "strategy already initialized";
-        case DZ_EC_STRATEGY_INIT_FAILED:
+        case dztrader::ErrorCode::StrategyInitFailed:
             return "strategy init failed";
-        case DZ_EC_STRATEGY_RELEASE_FAILED:
+        case dztrader::ErrorCode::StrategyReleaseFailed:
             return "strategy release failed";
-        case DZ_EC_STRATEGY_NOTIFY_FAILED:
+        case dztrader::ErrorCode::StrategyNotifyFailed:
             return "strategy notify failed";
-        case DZ_EC_STRATEGY_HOME_NOT_FOUND:
+        case dztrader::ErrorCode::StrategyHomeNotFound:
             return "strategy home not found";
-        case DZ_EC_TIMER_NOT_FOUND:
+        case dztrader::ErrorCode::TimerNotFound:
             return "timer not found";
         /* ── 交易 ── */
-        case DZ_EC_TRADE_INSERT_FAILED:
+        case dztrader::ErrorCode::TradeInsertFailed:
             return "trade insert failed";
-        case DZ_EC_TRADE_CANCEL_FAILED:
+        case dztrader::ErrorCode::TradeCancelFailed:
             return "trade cancel failed";
-        case DZ_EC_TRADE_QUERY_FAILED:
+        case dztrader::ErrorCode::TradeQueryFailed:
             return "trade query failed";
-        case DZ_EC_TRADE_ORDER_REJECTED:
+        case dztrader::ErrorCode::TradeOrderRejected:
             return "order rejected";
-        case DZ_EC_TRADE_ORDER_NOT_FOUND:
+        case dztrader::ErrorCode::TradeOrderNotFound:
             return "order not found";
-        case DZ_EC_TRADE_ACCOUNT_NOT_FOUND:
+        case dztrader::ErrorCode::TradeAccountNotFound:
             return "account not found";
-        case DZ_EC_TRADE_ACCOUNT_DISABLED:
+        case dztrader::ErrorCode::TradeAccountDisabled:
             return "account disabled";
-        case DZ_EC_TRADE_INSUFFICIENT_MARGIN:
+        case dztrader::ErrorCode::TradeInsufficientMargin:
             return "insufficient margin";
-        case DZ_EC_TRADE_INSUFFICIENT_VOLUME:
+        case dztrader::ErrorCode::TradeInsufficientVolume:
             return "insufficient volume";
-        case DZ_EC_TRADE_PRICE_INVALID:
+        case dztrader::ErrorCode::TradePriceInvalid:
             return "price invalid";
-        case DZ_EC_TRADE_VOLUME_INVALID:
+        case dztrader::ErrorCode::TradeVolumeInvalid:
             return "volume invalid";
-        case DZ_EC_TRADE_POSITION_INVALID:
+        case dztrader::ErrorCode::TradePositionInvalid:
             return "position invalid";
-        case DZ_EC_TRADE_GATEWAY_NOT_CONNECTED:
+        case dztrader::ErrorCode::TradeGatewayNotConnected:
             return "gateway not connected";
-        case DZ_EC_TRADE_GATEWAY_ERROR:
+        case dztrader::ErrorCode::TradeGatewayError:
             return "gateway error";
-        case DZ_EC_TRADE_RISK_LIMIT:
+        case dztrader::ErrorCode::TradeRiskLimit:
             return "risk limit";
         /* ── 行情 ── */
-        case DZ_EC_MD_SUBSCRIBE_FAILED:
+        case dztrader::ErrorCode::MdSubscribeFailed:
             return "subscribe failed";
-        case DZ_EC_MD_UNSUBSCRIBE_FAILED:
+        case dztrader::ErrorCode::MdUnsubscribeFailed:
             return "unsubscribe failed";
-        case DZ_EC_MD_QUERY_FAILED:
+        case dztrader::ErrorCode::MdQueryFailed:
             return "md query failed";
-        case DZ_EC_MD_INSTRUMENT_NOT_FOUND:
+        case dztrader::ErrorCode::MdInstrumentNotFound:
             return "instrument not found";
-        case DZ_EC_MD_GATEWAY_NOT_CONNECTED:
+        case dztrader::ErrorCode::MdGatewayNotConnected:
             return "md gateway not connected";
-        case DZ_EC_MD_GATEWAY_ERROR:
+        case dztrader::ErrorCode::MdGatewayError:
             return "md gateway error";
-        case DZ_EC_MD_NO_DATA:
+        case dztrader::ErrorCode::MdNoData:
             return "no data";
-        case DZ_EC_MD_SOURCE_NOT_CONFIGURED:
+        case dztrader::ErrorCode::MdSourceNotConfigured:
             return "md source not configured";
         /* ── Master ── */
-        case DZ_EC_MASTER_LOCK_FAILED:
+        case dztrader::ErrorCode::MasterLockFailed:
             return "master lock failed";
-        case DZ_EC_MASTER_ALREADY_RUNNING:
+        case dztrader::ErrorCode::MasterAlreadyRunning:
             return "master already running";
-        case DZ_EC_MASTER_DB_FAILED:
+        case dztrader::ErrorCode::MasterDbFailed:
             return "master db failed";
         /* ── 数据库 ── */
-        case DZ_EC_DB_OPEN_FAILED:
+        case dztrader::ErrorCode::DbOpenFailed:
             return "db open failed";
-        case DZ_EC_DB_CLOSED:
+        case dztrader::ErrorCode::DbClosed:
             return "db closed";
-        case DZ_EC_DB_QUERY_FAILED:
+        case dztrader::ErrorCode::DbQueryFailed:
             return "db query failed";
-        case DZ_EC_DB_WRITE_FAILED:
+        case dztrader::ErrorCode::DbWriteFailed:
             return "db write failed";
-        case DZ_EC_DB_MIGRATE_FAILED:
+        case dztrader::ErrorCode::DbMigrateFailed:
             return "db migrate failed";
-        case DZ_EC_DB_UNSUPPORTED_BACKEND:
+        case dztrader::ErrorCode::DbUnsupportedBackend:
             return "db unsupported backend";
-        case DZ_EC_DB_UNSUPPORTED_CAPABILITY:
+        case dztrader::ErrorCode::DbUnsupportedCapability:
             return "db unsupported capability";
-        case DZ_EC_DB_TRANSACTION_FAILED:
+        case dztrader::ErrorCode::DbTransactionFailed:
             return "db transaction failed";
         default:
             return "unknown error";

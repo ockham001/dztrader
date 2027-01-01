@@ -7,7 +7,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/path.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <filesystem>
 #include <format>
@@ -30,7 +30,7 @@ std::filesystem::path compute_home() {
         // 且不报错；这里拒绝相对值而不是猜一个基准目录。
         if (!p.is_absolute()) {
             throw Exception(
-                DZ_EC_INVALID_PARAM,
+                dztrader::ErrorCode::InvalidParam,
                 std::format("dztrader_home must be an absolute path | path=\"{}\"", p.string()));
         }
         return p;
@@ -45,8 +45,9 @@ void ensure_exists(const std::filesystem::path& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
-        throw Exception(DZ_EC_SYSTEM, std::string("path=\"") + dir.string() + "\" err=\"" +
-                                          dztrader::to_utf8_from_system(ec.message()) + "\"");
+        throw Exception(dztrader::ErrorCode::System,
+                        std::string("path=\"") + dir.string() + "\" err=\"" +
+                            dztrader::to_utf8_from_system(ec.message()) + "\"");
     }
 }
 

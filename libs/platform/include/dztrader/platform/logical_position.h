@@ -23,17 +23,17 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 namespace dztrader::platform {
 
 /// 单条策略逻辑持仓条目（契约 strategy「策略逻辑持仓镜像与同步」，
-/// DZ_FRAME_RTN_LOGICAL_POSITIONS positions[]）
+/// dztrader::FRAME_RTN_LOGICAL_POSITIONS positions[]）
 struct LogicalPositionEntry {
     std::string strategy_id;
     std::string account_id;
     std::string instrument_id;
-    DzLargeVolume net_volume = 0;
+    dztrader::LargeVolume net_volume = 0;
 };
 
 /// 按 (account_id, instrument_id) 聚合的策略净仓（Σ L_i，契约 strategy）。
@@ -42,7 +42,7 @@ struct LogicalPositionEntry {
 struct LogicalPositionAggregate {
     std::string account_id;
     std::string instrument_id;
-    DzLargeVolume net_volume = 0;
+    dztrader::LargeVolume net_volume = 0;
 };
 
 /// 策略逻辑持仓内存镜像（纯逻辑状态机，契约 strategy「策略逻辑持仓镜像与同步」）：
@@ -61,7 +61,7 @@ public:
     bool apply(std::string_view strategy_id,
                std::string_view account_id,
                std::string_view instrument_id,
-               DzLargeVolume net_volume);
+               dztrader::LargeVolume net_volume);
 
     /// 删除指定策略的全部条目（按精确字符串匹配，不校验 strategy_id 合法性）；
     /// 返回实际删除条数。
@@ -85,15 +85,15 @@ public:
     [[nodiscard]] bool empty() const noexcept;
 
 private:
-    std::map<Key, DzLargeVolume> entries_;
+    std::map<Key, dztrader::LargeVolume> entries_;
 };
 
-/// 序列化 DZ_FRAME_RTN_LOGICAL_POSITIONS 全量载荷：
+/// 序列化 dztrader::FRAME_RTN_LOGICAL_POSITIONS 全量载荷：
 /// {"positions":[{"strategy_id":...,"account_id":...,"instrument_id":...,"net_volume":...}]}。
 /// 序列化前过滤 net_volume == 0 的条目并按 (strategy_id, account_id, instrument_id) 升序排序。
 nlohmann::json logical_positions_to_json(const std::vector<LogicalPositionEntry>& entries);
 
-/// 严格解析并校验 DZ_FRAME_RTN_LOGICAL_POSITIONS 载荷。
+/// 严格解析并校验 dztrader::FRAME_RTN_LOGICAL_POSITIONS 载荷。
 /// 未知额外字段忽略；拒绝畸形载荷、字段缺失/类型错误、空 account_id/instrument_id、
 /// 空/非法 strategy_id、零值/非整数/越界 net_volume 与重复 (strategy, account, instrument) 键。
 /// 失败返回 nullopt，并向 *error 写入小写英文、无句号的原因（error 可为 nullptr）；

@@ -1,6 +1,6 @@
 #include <boost/interprocess/managed_mapped_file.hpp>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/process_mutex.h>
 #include <filesystem>
@@ -42,7 +42,7 @@ private:
     void init_shared_object_locked() {
         order_id_ = segment_.find_or_construct<ShmAtomicOrderId>("order_id")(0);
         if (!order_id_) {
-            throw Exception(DZ_EC_SHM_CREATE_FAILED, "order_id is null");
+            throw Exception(dztrader::ErrorCode::ShmCreateFailed, "order_id is null");
         }
     }
 

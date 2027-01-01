@@ -3,7 +3,7 @@
  * @brief 框架管理器 A：配置、订阅、tick 分发、bar 聚合与 B 回调（ADR 0027，组件文档 §2/§5/§8）
  *
  * `BarStrategyManager<Strategy>` 是引擎侧**唯一**的策略对象：它实现引擎要求的
- * `on_start(DzContext*)` / `on_tick(const DzTick&)` / `on_stop()` 与自主退出探测
+ * `on_start(dztrader::Context*)` / `on_tick(const dztrader::Tick&)` / `on_stop()` 与自主退出探测
  * （`should_exit()` / `exit_code()`），内部把每笔 tick 交给该品种的
  * `bar::IntradayBarBuilder`，再把 builder 的三类事件翻译成「推进窗口 + 调 B 回调」。
  * B 不接触引擎回调，也不持有 A 指针。
@@ -25,7 +25,7 @@
  * `command_internal::parse_command` 的 token 文法解析，再执行 `instrument *` / `account *` /
  * `param *` / `status` / `quit`。命令走**写盘成功 → 改内存 → 上报 → 可选同步单**的顺序（§8
  * 「写盘顺序」），解析或校验失败时返回单行错误且**内存与磁盘都不变**。结果一律写
- * `DZ_FRAME_OUTPUT_UI`，关键错误额外 `dz_notify_ui`。
+ * `dztrader::FRAME_OUTPUT_UI`，关键错误额外 `dz_notify_ui`。
  */
 #ifndef DZTRADER_BAR_STRATEGY_MANAGER_H_
 #define DZTRADER_BAR_STRATEGY_MANAGER_H_
@@ -39,9 +39,9 @@
 #include <dztrader/bar_strategy/context.h>
 #include <dztrader/bar_strategy/dependencies.h>
 #include <dztrader/bar_strategy/params.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/strategy_engine.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <array>
@@ -134,13 +134,13 @@ private:
 /**
  * @brief 从 tick 的定长 `instrument_id` 取出合约代码视图（不分配、不复制）
  *
- * 热路径上唯一的「字符串」操作：长度上限是 `sizeof(DzInstrumentId)`，未以 NUL 结尾时按
+ * 热路径上唯一的「字符串」操作：长度上限是 `sizeof(dztrader::InstrumentId)`，未以 NUL 结尾时按
  * 字段宽度截断（SDK 分发层已保证写入端 NUL 结尾，这里只做防御）。
  *
  * @param tick 行情快照
  * @return 合约代码视图（指向 tick 自身存储，仅在本次回调内有效）
  */
-[[nodiscard]] inline std::string_view instrument_id_of(const DzTick& tick) noexcept {
+[[nodiscard]] inline std::string_view instrument_id_of(const dztrader::Tick& tick) noexcept {
     std::size_t length = 0;
     while (length < sizeof(tick.instrument_id) && tick.instrument_id[length] != '\0') {
         ++length;
@@ -213,7 +213,7 @@ struct InstrumentNode {
      */
     InstrumentNode(BarStrategyManager<Strategy>& manager,
                    const InstrumentInit& init,
-                   const bar::TradingSessionTable& table,
+                   const TradingSessionTable& table,
                    std::int32_t period_sec)
         : ctx(init),
           sink{this, &manager},
@@ -271,7 +271,7 @@ public:
      * / {@link bar_strategy_internal::load_archive_metadata}）。公开入口 `run_bar_strategy()`
      * 与既有 Seam A 测试用这一形态；注入 fake 数据源的 Seam B 测试用完整形态。
      */
-    explicit BarStrategyManager(const bar::TradingSessionTable& session_table,
+    explicit BarStrategyManager(const TradingSessionTable& session_table,
                                 std::int32_t rollback_clock_ms = DEFAULT_ROLLBACK_CLOCK_MS)
         : BarStrategyManager(
               bar_strategy_internal::make_dependencies(session_table, rollback_clock_ms)) {}
@@ -305,7 +305,7 @@ public:
      *
      * @param ctx 引擎会话句柄（进程内不变，注入各 ctx）
      */
-    void on_start(DzContext* ctx) {
+    void on_start(dztrader::Context* ctx) {
         dz_ = ctx;
         if (!load_startup_config()) {
             return;
@@ -342,7 +342,7 @@ public:
      *
      * @param tick 行情快照（属于本进程订阅的某个合约）
      */
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         InstrumentNode<Strategy>* node = live_instance(tick);
         if (node == nullptr) {
             return;  // 未订阅/已删除/失败实例：不接收任何回调（组件文档 §4.6）
@@ -354,7 +354,7 @@ public:
      * @brief 定时器帧：识别本框架自己的回卷定时器并执行回卷（组件文档 §4.4）
      *
      * **只处理自己的 `timer_id`**：引擎把本策略收到的定时器帧都投给 `on_schedule`，
-     * `timer_id` 是唯一判据。v1 的 B 拿不到 `DzContext`、`InstrumentContext` 也不暴露
+     * `timer_id` 是唯一判据。v1 的 B 拿不到 `dztrader::Context`、`InstrumentContext` 也不暴露
      * `dz_schedule_*`，因此这份帧在 v1 里不可能属于别人；按 id 过滤仍是要的——将来若给 B
      * 开放定时器 API，或 A 增加第二个定时器（如 #161 的回放进度），不按 id 过滤就会把别人的
      * 触发当成回卷。未知 id 直接忽略，不当作错误。
@@ -363,8 +363,8 @@ public:
      *
      * @param ev 定时器触发事件（`timer_id` 与注册返回值一致）
      */
-    void on_schedule(const DzScheduleEvent& ev) {
-        if (startup_failed_ || rollback_timer_ == DZ_TIMER_INVALID ||
+    void on_schedule(const dztrader::ScheduleEvent& ev) {
+        if (startup_failed_ || rollback_timer_ == dztrader::TIMER_INVALID ||
             ev.timer_id != rollback_timer_) {
             return;
         }
@@ -401,7 +401,7 @@ public:
      *      写 OUTPUT_UI，**内存与磁盘都不变**；
      *   2. **执行**（`execute_command`）：命令内部的校验失败（账户已存在、品种已删除、写盘
      *      失败等）同样返回单行错误而不改内存；写盘顺序照 §8「先写盘成功、再改内存」；
-     *   3. **输出**：成功的结果文本与失败的错误行都写 `DZ_FRAME_OUTPUT_UI`；`quit` 与关键
+     *   3. **输出**：成功的结果文本与失败的错误行都写 `dztrader::FRAME_OUTPUT_UI`；`quit` 与关键
      *      错误额外 `dz_notify_ui`。
      *
      * 为什么所有结果都走 OUTPUT_UI：它是「对 UI 输入的响应」这条语义的唯一载体（`api.h` 的
@@ -430,7 +430,8 @@ public:
         CommandOutcome outcome = execute_command(command);
         output_ui(outcome.text);
         if (outcome.notify) {
-            notify_ui(outcome.text, outcome.error_level ? DZ_NOTIFY_ERROR : DZ_NOTIFY_WARN);
+            notify_ui(outcome.text, outcome.error_level ? dztrader::NotifyLevel::Error
+                                                        : dztrader::NotifyLevel::Warn);
         }
     }
 
@@ -440,11 +441,11 @@ private:
 
     /// @brief 注销 18:00 回卷定时器（引擎随后 `dz_release` 也会清，这里显式收回所有权）
     void cancel_daily_rollback() noexcept {
-        if (dz_ == nullptr || rollback_timer_ == DZ_TIMER_INVALID) {
+        if (dz_ == nullptr || rollback_timer_ == dztrader::TIMER_INVALID) {
             return;
         }
         (void)dz_schedule_cancel(dz_, rollback_timer_);
-        rollback_timer_ = DZ_TIMER_INVALID;
+        rollback_timer_ = dztrader::TIMER_INVALID;
     }
 
     /**
@@ -462,7 +463,7 @@ private:
             return;
         }
         rollback_timer_ = dz_schedule_daily(dz_, dependencies_.rollback_clock_ms);
-        if (rollback_timer_ == DZ_TIMER_INVALID) {
+        if (rollback_timer_ == dztrader::TIMER_INVALID) {
             std::cerr << std::format(
                              "daily rollback timer unavailable | clock_ms={} reason=\"{}\" "
                              "fallback=inline_before_advance",
@@ -1335,7 +1336,8 @@ private:
         }
     }
 
-    /// @brief 输出一行（或多行）文本到 `DZ_FRAME_OUTPUT_UI`（失败只诊断：UI 已不可达时无补救）
+    /// @brief 输出一行（或多行）文本到 `dztrader::FRAME_OUTPUT_UI`（失败只诊断：UI
+    /// 已不可达时无补救）
     void output_ui(const std::string& text) {
         if (dz_ == nullptr) {
             return;  // 虚拟台账模式 / 测试缝
@@ -1349,11 +1351,11 @@ private:
     }
 
     /// @brief 关键错误/退出通知（`dz_notify_ui`；失败只诊断）
-    void notify_ui(const std::string& text, DzNotifyLevel level) {
+    void notify_ui(const std::string& text, dztrader::NotifyLevel level) {
         if (dz_ == nullptr) {
             return;
         }
-        if (!dz_notify_ui(dz_, level, text.c_str(), /*popup=*/false)) {
+        if (!dz_notify_ui(dz_, static_cast<std::int8_t>(level), text.c_str(), /*popup=*/false)) {
             std::cerr << std::format("ui notify failed | bytes={} error=\"{}\"", text.size(),
                                      dz_errmsg())
                       << '\n';
@@ -1538,7 +1540,7 @@ private:
      * @param tick 行情快照（属于本进程订阅的某个合约）
      * @return 实例指针（nullptr = 丢弃这笔 tick）
      */
-    InstrumentNode<Strategy>* live_instance(const DzTick& tick) {
+    InstrumentNode<Strategy>* live_instance(const dztrader::Tick& tick) {
         if (startup_failed_) {
             return nullptr;
         }
@@ -1558,7 +1560,7 @@ private:
      * @param node 实例（调用方保证存活）
      * @param tick 行情快照（只在本次调用内有效）
      */
-    void feed_tick(InstrumentNode<Strategy>& node, const DzTick& tick) {
+    void feed_tick(InstrumentNode<Strategy>& node, const dztrader::Tick& tick) {
         current_tick_ = &tick;
         node.builder.on_tick(tick);
         current_tick_ = nullptr;
@@ -1784,7 +1786,7 @@ private:
             return;
         }
         if (session_source_unavailable_) {
-            const bar::TradingSessionTable degraded = degraded_trading_session_table();
+            const TradingSessionTable degraded = degraded_trading_session_table();
             std::cerr << std::format(
                              "trading session table degraded | mode=builtin sessions={} "
                              "auction_windows={} reason=market_db_absent instrument_count={}",
@@ -1841,7 +1843,7 @@ private:
      *
      * @return 库句柄；nullptr = 句柄创建失败（调用方据此降级）
      */
-    DzDatabase* archive_db() {
+    dztrader::Database* archive_db() {
         if (!archive_db_attempted_) {
             archive_db_attempted_ = true;
             archive_db_ = dz_db_open();
@@ -1997,7 +1999,7 @@ private:
         query.warmup_bars = effective_.warmup_bars;
         if (effective_.warmup_from.has_value()) {
             try {
-                query.warmup_from = static_cast<DzDate>(
+                query.warmup_from = static_cast<dztrader::Date>(
                     Date::from_string(*effective_.warmup_from).days_since_epoch());
             } catch (const std::exception&) {
                 // 配置层已校验；防御分支保持「无起始日期」语义（查询全部历史）
@@ -2131,7 +2133,7 @@ private:
                 return;  // B 在回放期抛异常：该实例失败，停止回放（尾部保留但不收 tick）
             }
             const auto ticks = bar_strategy_internal::make_replay_ticks(bar);
-            for (const DzTick& tick : ticks) {
+            for (const dztrader::Tick& tick : ticks) {
                 if (node.ctx.is_failed()) {
                     return;
                 }
@@ -2170,14 +2172,15 @@ private:
                 break;
             }
             const auto* bytes = static_cast<const std::byte*>(frame);
-            if (strategy_engine_internal::frame_header(bytes).frame_type != DZ_FRAME_TICK) {
+            if (strategy_engine_internal::frame_header(bytes).frame_type != dztrader::FRAME_TICK) {
                 continue;  // 行情通道里的非 tick 帧忽略（引擎侧同口径）
             }
-            if (!strategy_engine_internal::payload_size_matches<DzTick>(bytes)) {
+            if (!strategy_engine_internal::payload_size_matches<dztrader::Tick>(bytes)) {
                 continue;  // 布局错配由引擎侧诊断；这里丢弃不可解析的帧
             }
             ++drained;
-            const DzTick& tick = strategy_engine_internal::frame_payload<DzTick>(bytes);
+            const dztrader::Tick& tick =
+                strategy_engine_internal::frame_payload<dztrader::Tick>(bytes);
             InstrumentNode<Strategy>* node = live_instance(tick);
             if (node == nullptr) {
                 // 未订阅/失败实例：与会话无关的行情帧，不计入「续接」的 retain/drop 口径
@@ -2218,7 +2221,7 @@ private:
      * @return true = 丢弃
      */
     [[nodiscard]] bool should_drop_continuation_tick(const InstrumentNode<Strategy>& node,
-                                                     const DzTick& tick) const {
+                                                     const dztrader::Tick& tick) const {
         if (!node.replay_tail.valid) {
             return false;  // 冷启动：没有归档尾部可重叠，按 live tick 处理
         }
@@ -2229,7 +2232,7 @@ private:
         if (tick.date > tail.date) {
             return false;
         }
-        if (tick.time < 0 || tick.time > bar::MAX_TRADING_SEC) {
+        if (!tick.time.is_valid()) {
             return false;  // 非法时间：builder 计 out_of_session，这里不越俎代庖
         }
         const bar::TickBucket bucket =
@@ -2361,8 +2364,9 @@ private:
         startup_exit_code_ = code;
     }
 
-    DzContext* dz_ = nullptr;                      ///< 引擎会话句柄（on_start 注入）
-    DzTimerId rollback_timer_ = DZ_TIMER_INVALID;  ///< 18:00 回卷定时器 id（无效 = 注册失败）
+    dztrader::Context* dz_ = nullptr;  ///< 引擎会话句柄（on_start 注入）
+    dztrader::TimerId rollback_timer_ =
+        dztrader::TIMER_INVALID;  ///< 18:00 回卷定时器 id（无效 = 注册失败）
     /// 启动加载的配置仓（document + effective；`param set` / `account *` 的写回接缝 #162）
     std::unique_ptr<ConfigStore> store_;
     EffectiveConfig effective_;  ///< 启动快照（构建实例用，进程内不变）
@@ -2379,7 +2383,7 @@ private:
     bool session_source_unavailable_ = false;  ///< 数据源不可用（部署级降级）
     /// 数据库句柄（懒开：`dz_db_open`，按域懒打开；`on_stop` 关闭）。
     /// 历史 bar（归档域）与合约元数据（行情域）共用这一个句柄，各域连接按需建立。
-    DzDatabase* archive_db_ = nullptr;
+    dztrader::Database* archive_db_ = nullptr;
     bool archive_db_attempted_ = false;         ///< 已尝试创建句柄（只试一次）
     bool metadata_source_unavailable_ = false;  ///< 元数据源不可用（部署级降级口径）
     std::size_t metadata_loaded_count_ = 0;     ///< 元数据齐全的实例数（诊断）
@@ -2392,7 +2396,7 @@ private:
     /// 节点里的 ctx 持它的地址，析构顺序保证表比节点活得久。
     AccountTable accounts_;
     /// 本次 `on_tick` 正在分发的 tick（只在分发期内非空；事件入口据此刷新 ctx 快照）
-    const DzTick* current_tick_ = nullptr;
+    const dztrader::Tick* current_tick_ = nullptr;
     bool startup_failed_ = false;         ///< 启动失败：请求引擎立即退出
     std::int32_t startup_exit_code_ = 0;  ///< 启动失败时的进程退出码（`quit` 把它置 0）
     bool quit_requested_ = false;         ///< 收到 `quit` 命令：请求引擎自主退出（正常码）

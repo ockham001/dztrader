@@ -8,7 +8,7 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 namespace dztrader::db::internal {
 
@@ -97,7 +97,7 @@ void create_missing_collections(SQLite::Database& db, std::span<const ResourceSc
             }
         }
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_MIGRATE_FAILED, "schema create failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbMigrateFailed, "schema create failed: {}", e.what());
     }
 }
 

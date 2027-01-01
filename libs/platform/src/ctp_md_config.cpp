@@ -459,7 +459,7 @@ void CtpMdConfig::set_md_config(const CtpMdConfigOpReq& req) {
 }
 
 void CtpMdConfig::rtn_md_config() {
-    write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_MD_CONFIG, instance_id_,
+    write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_MD_CONFIG, instance_id_,
                             ctp_config_to_safe_json(cfg_));
 }
 

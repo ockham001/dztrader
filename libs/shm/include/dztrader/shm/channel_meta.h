@@ -6,7 +6,7 @@
 #include <dztrader/shm/process_mutex.h>
 #include <filesystem>
 #include <vector>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 namespace dztrader::shm {
 

@@ -1,9 +1,10 @@
 #ifndef DZTRADER_DATE_TIME_DATE_TIME_H_
 #define DZTRADER_DATE_TIME_DATE_TIME_H_
 
+#include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
-#include <cerrno>
 #include <ctime>
 #include <string>
 #include <string_view>
@@ -15,6 +16,19 @@
 #include "./time.h"
 
 namespace dztrader {
+
+/**
+ * @brief 纳秒精度日期时间（int64_t 纳秒标量；**不设无效值**，永远承载运算）
+ *
+ * ADR 0101 决策 11：`DateTime` 不设 `INVALID`/`is_valid()`。`DateTime(Date, Time)`、
+ * `date()`、`time()` 以**分量为有效值**为前置条件：Release 不判断，Debug 用 `assert`
+ * 检查（NDEBUG 编译掉）。`DateTime{}`（值 0）= 1970-01-01T00:00:00；其 `date()` 得到
+ * `Date::INVALID`（`Date::INVALID = 0` 的必然后果；Release 乃至 Debug 下都是该值，只是
+ * 在 Debug 下调用 `date()` 会先触发前置条件断言）。
+ *
+ * 范围：int64 纳秒覆盖约 1677-09-21 至 2262-04-11（约 1677–2262）。超出范围的值不阻止
+ * 构造，但 `date()`/`year()` 等分量访问不再有意义；不新增运行时校验。
+ */
 class DateTime {
     using Parser = details::DateTimeParser;
 
@@ -36,19 +50,33 @@ public:
         const std::chrono::hh_mm_ss<std::chrono::duration<Rep, Period>>& hms) noexcept
         : DateTime(std::chrono::sys_days(ymd).time_since_epoch() + hms.to_duration()) {}
 
+    /// @brief 由日期 + 时间构造；前置条件：`date.is_valid()` 且 `time.is_valid()`
+    ///        （Debug 断言，Release 不判断）
     constexpr explicit DateTime(Date date, Time time) noexcept
-        : DateTime(date.time_since_epoch() + time.time_since_midnight()) {}
+        : DateTime(date.time_since_epoch() + time.time_since_midnight()) {
+        assert(date.is_valid());
+        assert(time.is_valid());
+    }
 
-    [[nodiscard]] constexpr Date date() const noexcept { return Date{days_since_epoch()}; }
+    /// @brief 日期分量；前置条件：日期分量有效（`days > 0`，Debug 断言，Release 不判断）
+    /// @note Release 下 `DateTime{0}.date()` 得到 `Date::INVALID`（见类文档边界说明）
+    [[nodiscard]] constexpr Date date() const noexcept {
+        const Date d{days_since_epoch()};
+        assert(d.is_valid());
+        return d;
+    }
 
     /// @brief 当天时间，截断到秒精度
     /// @note 秒精度 `Time` 必然丢弃亚秒，截断口径为 `std::chrono::floor`（向负无穷），
     ///       与 `DateTime` 既有精度访问器一致；`12:30:45.9` 得 `12:30:45`，不进位。
     ///       需要亚秒时改用 `hh_mm_ss()` / `subseconds()`。
     [[nodiscard]] constexpr Time time() const noexcept {
-        return Time{static_cast<int32_t>(std::chrono::floor<std::chrono::seconds>(
-                                             duration_since_midnight<std::chrono::nanoseconds>())
-                                             .count())};
+        const Time t{static_cast<int32_t>(std::chrono::floor<std::chrono::seconds>(
+                                              duration_since_midnight<std::chrono::nanoseconds>())
+                                              .count())};
+        // 前置条件：时间分量在 0..86399（Debug 断言，Release 不判断）
+        assert(t.is_valid());
+        return t;
     }
 
     [[nodiscard]] constexpr int32_t year() const noexcept {

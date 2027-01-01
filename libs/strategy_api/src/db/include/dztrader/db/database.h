@@ -1,6 +1,6 @@
 /**
  * @file database.h
- * @brief 数据库统一接口（端口）：Database/Session/Transaction/Snapshot/能力与配置
+ * @brief 数据库统一接口（端口）：DatabaseBackend/Session/Transaction/Snapshot/能力与配置
  */
 #ifndef DZTRADER_DB_DATABASE_H_
 #define DZTRADER_DB_DATABASE_H_
@@ -54,30 +54,30 @@ public:
     virtual ~Snapshot() = default;
 };
 
-/// 会话（非线程安全；一线程一 Session；生命周期不得晚于 Database）
+/// 会话（非线程安全；一线程一 Session；生命周期不得晚于 DatabaseBackend）
 class Session {
 public:
     virtual ~Session() = default;
 
     virtual void upsert(std::string_view collection, std::span<const Row> rows) = 0;
     virtual uint64_t remove(std::string_view collection, const Filter& filter) = 0;
-    [[nodiscard]] virtual ResultSet find(std::string_view collection,
-                                         const Filter& filter = {},
-                                         const FindOptions& options = {}) = 0;
-    [[nodiscard]] virtual ResultSet aggregate(std::string_view collection,
-                                              const Aggregation& aggregation) = 0;
+    [[nodiscard]] virtual QueryResult find(std::string_view collection,
+                                           const Filter& filter = {},
+                                           const FindOptions& options = {}) = 0;
+    [[nodiscard]] virtual QueryResult aggregate(std::string_view collection,
+                                                const Aggregation& aggregation) = 0;
 
     [[nodiscard]] virtual std::unique_ptr<Transaction> begin_transaction() = 0;
     [[nodiscard]] virtual std::unique_ptr<Snapshot> begin_snapshot() = 0;
 };
 
 /// 连接/驱动入口（线程安全，进程内共享；唯一知道"什么库"的地方）
-class Database {
+class DatabaseBackend {
 public:
-    [[nodiscard]] static std::unique_ptr<Database> open(
+    [[nodiscard]] static std::unique_ptr<DatabaseBackend> open(
         const Config& config, std::span<const ResourceSchema> schemas = {});
 
-    virtual ~Database() = default;
+    virtual ~DatabaseBackend() = default;
 
     [[nodiscard]] virtual std::unique_ptr<Session> session(bool read_only = false) = 0;
     [[nodiscard]] virtual Capability capabilities() const noexcept = 0;

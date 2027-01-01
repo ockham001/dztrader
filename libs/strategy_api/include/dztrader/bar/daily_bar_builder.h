@@ -6,7 +6,7 @@
 #define DZTRADER_BAR_DAILY_BAR_BUILDER_H_
 
 #include <dztrader/bar/types.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <cmath>
 #include <cstdint>
@@ -84,14 +84,14 @@ public:
      *
      * @param tick 行情快照（调用方保证属于本实例绑定的合约）
      */
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         tick_received_ = true;
-        if (tick.time < 0 || tick.time > MAX_CLOCK_SEC) {
+        if (!tick.time.is_valid()) {
             ++stats_.out_of_session;
             return;
         }
         const int32_t tsec = TradingTime::from_clock(tick.time);
-        if (tick.date <= 0) {
+        if (!tick.date.is_valid()) {
             ++stats_.out_of_order;
             return;
         }
@@ -176,7 +176,7 @@ public:
         bar_ = Bar{};
         has_bar_ = false;
         restored_final_ = false;
-        restored_final_day_ = 0;
+        restored_final_day_ = dztrader::Date::INVALID;
         stats_ = BarBuilderStats{};
         tick_received_ = false;
     }
@@ -184,7 +184,7 @@ public:
 private:
     /// @brief 一日内的最大墙钟秒数（23:59:59）；time 越界计入 out_of_session，restore 的
     ///        last_tick_sec 用同一时间域校验
-    static constexpr DzTime MAX_CLOCK_SEC = 86399;
+    static constexpr int32_t MAX_CLOCK_SEC = 86399;
 
     /**
      * @brief restore final 后的续接顺序守卫：只接受更晚交易日的 tick
@@ -195,7 +195,7 @@ private:
      * @param tick 行情快照（时间/日期/价格守卫已通过）
      * @return true = 可以开新日线；false = 应丢弃并计 out_of_order
      */
-    [[nodiscard]] bool restored_final_accepts(const DzTick& tick) const noexcept {
+    [[nodiscard]] bool restored_final_accepts(const dztrader::Tick& tick) const noexcept {
         return !restored_final_ || tick.date > restored_final_day_;
     }
 
@@ -208,7 +208,7 @@ private:
      * @param tick 行情快照（时间/日期/价格守卫已通过）
      * @return true = 累计量额没有倒退，可接受
      */
-    [[nodiscard]] bool cumulative_basis_ok(const DzTick& tick) const noexcept {
+    [[nodiscard]] bool cumulative_basis_ok(const dztrader::Tick& tick) const noexcept {
         const bool same_day_basis = has_bar_ && tick.date == bar_.date;
         const int64_t basis_volume = same_day_basis ? bar_.cum_volume : 0;
         const double basis_turnover = same_day_basis ? bar_.cum_turnover : 0.0;
@@ -233,8 +233,9 @@ private:
                 "restore period mismatch | builder_period_sec=0 bar_period_sec=" +
                 std::to_string(bar.period_sec));
         }
-        if (bar.date <= 0) {
-            throw std::invalid_argument("restore invalid date | date=" + std::to_string(bar.date));
+        if (!bar.date.is_valid()) {
+            throw std::invalid_argument("restore invalid date | date=" +
+                                        std::to_string(bar.date.days_since_epoch()));
         }
         if (bar.begin_sec != 0) {
             throw std::invalid_argument("restore invalid begin_sec | begin_sec=" +
@@ -269,7 +270,7 @@ private:
      * @param tick 行情快照
      * @param tsec 本笔 tick 的交易日内秒
      */
-    void begin_bar(const DzTick& tick, int32_t tsec) {
+    void begin_bar(const dztrader::Tick& tick, int32_t tsec) {
         bar_ = Bar{};
         bar_.date = tick.date;
         bar_.begin_sec = 0;
@@ -285,7 +286,7 @@ private:
     ///
     /// 日线口径直接从 tick 取累计 OHLC 与累计量额（不做 last_price 极值统计、不做高低补采），
     /// 故 bar 内量额恒等于累计量额。
-    void update_bar(const DzTick& tick, int32_t tsec) {
+    void update_bar(const dztrader::Tick& tick, int32_t tsec) {
         bar_.open = tick.open_price;
         bar_.high = tick.highest_price;
         bar_.low = tick.lowest_price;
@@ -331,13 +332,14 @@ private:
         }
     }
 
-    Sink& sink_;                     ///< bar 事件接收者（生命周期事件回调）
-    Bar bar_{};                      ///< 当前形成中日线
-    BarBuilderStats stats_{};        ///< 丢弃计数（构造后从 0 累计）
-    bool has_bar_ = false;           ///< 是否已有形成中 bar
-    bool tick_received_ = false;     ///< on_tick 是否已调用过（restore 前置状态）
-    bool restored_final_ = false;    ///< 已 restore final，等待更晚交易日 tick 开新日线
-    DzDate restored_final_day_ = 0;  ///< restore final 的交易日（唯一需要保留的恢复状态）
+    Sink& sink_;                   ///< bar 事件接收者（生命周期事件回调）
+    Bar bar_{};                    ///< 当前形成中日线
+    BarBuilderStats stats_{};      ///< 丢弃计数（构造后从 0 累计）
+    bool has_bar_ = false;         ///< 是否已有形成中 bar
+    bool tick_received_ = false;   ///< on_tick 是否已调用过（restore 前置状态）
+    bool restored_final_ = false;  ///< 已 restore final，等待更晚交易日 tick 开新日线
+    dztrader::Date restored_final_day_ =
+        dztrader::Date::INVALID;  ///< restore final 的交易日（唯一需要保留的恢复状态）
 };
 
 }  // namespace dztrader::bar

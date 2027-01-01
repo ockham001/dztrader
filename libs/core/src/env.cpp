@@ -10,7 +10,7 @@
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/env.h>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <boost/process/v2/environment.hpp>
 
@@ -59,8 +59,9 @@ void set(std::string_view key, std::string_view value) {
     boost::system::error_code ec;
     bp2env::set(bp2env::key(std::string(key)), bp2env::value(std::string(value)), ec);
     if (ec) {
-        throw Exception(DZ_EC_SYSTEM, std::format("key=\"{}\" value=\"{}\" err=\"{}\"", key, value,
-                                                  dztrader::to_utf8_from_system(ec.message())));
+        throw Exception(dztrader::ErrorCode::System,
+                        std::format("key=\"{}\" value=\"{}\" err=\"{}\"", key, value,
+                                    dztrader::to_utf8_from_system(ec.message())));
     }
 }
 
@@ -68,8 +69,9 @@ void unset(std::string_view key) {
     boost::system::error_code ec;
     bp2env::unset(bp2env::key(std::string(key)), ec);
     if (ec) {
-        throw Exception(DZ_EC_SYSTEM, std::format("key=\"{}\" err=\"{}\"", key,
-                                                  dztrader::to_utf8_from_system(ec.message())));
+        throw Exception(
+            dztrader::ErrorCode::System,
+            std::format("key=\"{}\" err=\"{}\"", key, dztrader::to_utf8_from_system(ec.message())));
     }
 }
 
@@ -122,7 +124,7 @@ std::filesystem::path home_dir() {
         return p.is_absolute() ? p : std::filesystem::absolute(p);
     }
 #endif
-    throw Exception(DZ_EC_SYSTEM, std::string("msg=\"home directory unavailable\""));
+    throw Exception(dztrader::ErrorCode::System, std::string("msg=\"home directory unavailable\""));
 }
 
 }  // namespace dztrader::env

@@ -378,7 +378,7 @@ void SubscriptionManager::query_subscriptions(const nlohmann::json& req) {
     }
 
     try {
-        write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_MD_SUBSCRIPTIONS, name_,
+        write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_MD_SUBSCRIPTIONS, name_,
                                 nlohmann::json(rsp));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("rtn_md_subscriptions failed | error=\"{}\"", e.what());
@@ -389,7 +389,7 @@ void SubscriptionManager::send_query_error_rsp(const std::string& error) {
     RtnMdSubscriptionsRsp rsp;
     rsp.error = error;
     try {
-        write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_MD_SUBSCRIPTIONS, name_,
+        write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_MD_SUBSCRIPTIONS, name_,
                                 nlohmann::json(rsp));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("send_query_error_rsp failed | error=\"{}\"", e.what());

@@ -9,7 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/shm/writer.h>
 
@@ -153,8 +153,8 @@ public:
 
 protected:
     void send_rtn(const nlohmann::json& cfg) override {
-        // 行情通道含 instance_id 帧 (DzExtInstFrameHeader)
-        write_ext_inst_json_obj(writer_, DZ_FRAME_RTN_MD_SHM_CONFIG, instance_id_, cfg);
+        // 行情通道含 instance_id 帧 (dztrader::ExtInstFrameHeader)
+        write_ext_inst_json_obj(writer_, dztrader::FRAME_RTN_MD_SHM_CONFIG, instance_id_, cfg);
     }
 
 private:

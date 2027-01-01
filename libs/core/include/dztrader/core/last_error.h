@@ -10,7 +10,7 @@
 
 #include <array>
 #include <cstring>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <format>
 #include <string_view>
 
@@ -23,7 +23,7 @@ public:
 
     /** @brief 设置错误码 + 上下文（格式化失败时降级为原始 fmt，超长截断） */
     template <typename... Args>
-    static void set(DzErrorCode code, std::string_view fmt, const Args&... args) noexcept {
+    static void set(dztrader::ErrorCode code, std::string_view fmt, const Args&... args) noexcept {
         code_ = code;
         if constexpr (sizeof...(Args) == 0) {
             store_msg(fmt);
@@ -33,17 +33,17 @@ public:
     }
 
     /** @brief 获取最近错误码，0 表示无错误 */
-    [[nodiscard]] static DzErrorCode code() noexcept { return code_; }
+    [[nodiscard]] static dztrader::ErrorCode code() noexcept { return code_; }
 
     /** @brief 错误码→描述字符串，始终非 NULL */
-    [[nodiscard]] static const char* str(DzErrorCode code) noexcept;
+    [[nodiscard]] static const char* str(dztrader::ErrorCode code) noexcept;
 
     /** @brief 最近错误的上下文消息，无错误返回 "" */
     [[nodiscard]] static const char* msg() noexcept { return msg_.data(); }
 
     /** @brief 清除错误状态 */
     static void clear() noexcept {
-        code_ = DZ_EC_OK;
+        code_ = dztrader::ErrorCode::Ok;
         msg_[0] = '\0';
     }
 
@@ -67,7 +67,7 @@ private:
         }
     }
 
-    static thread_local DzErrorCode code_;            // NOLINT
+    static thread_local dztrader::ErrorCode code_;    // NOLINT
     static thread_local std::array<char, 2048> msg_;  // NOLINT
 };
 

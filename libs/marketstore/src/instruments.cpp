@@ -24,9 +24,9 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <dztrader/core/exchange.h>                  // is_cn_futures（instrument_id 命名空间守卫）
-#include <dztrader/data_type.h>                      // DZ_OPTION_*
+#include <dztrader/types.h>                          // dztrader::OptionType
 #include <dztrader/dbschema/table_schema.h>          // TableSchema/ColumnSchema 声明
-#include <dztrader/date_time/date.h>                 // Date（DzDate -> YYYY-MM-DD）
+#include <dztrader/date_time/date.h>                 // Date（dztrader::Date -> YYYY-MM-DD）
 #include <dztrader/marketstore/instrument_schema.h>  // instruments_schema() 声明
 
 #include "instruments_internal.h"  // 日期哨兵/编码的唯一实现（与导入应用逻辑共用）
@@ -93,7 +93,7 @@ constexpr TableSchema kInstruments = {
 // 写端契约校验与表示层编码
 // ============================================================================
 
-/// `DzInstrumentId` 容量 88 字节，可用 87（含 NUL 之外）；超长写端拒行而不截断
+/// `dztrader::InstrumentId` 容量 88 字节，可用 87（含 NUL 之外）；超长写端拒行而不截断
 /// （截断会改掉订单归属的合约，ADR 0071 Consequences）。
 constexpr std::size_t kMaxInstrumentIdBytes = 87;
 
@@ -203,19 +203,19 @@ bool is_empty_date_days(std::int32_t days) noexcept {
 
 std::int32_t option_type_from_text(std::string_view text) noexcept {
     if (text == "call") {
-        return DZ_OPTION_CALL;
+        return static_cast<std::int32_t>(dztrader::OptionType::Call);
     }
     if (text == "put") {
-        return DZ_OPTION_PUT;
+        return static_cast<std::int32_t>(dztrader::OptionType::Put);
     }
     return 0;
 }
 
 std::string_view option_type_text(std::int32_t option_type) noexcept {
-    if (option_type == DZ_OPTION_CALL) {
+    if (option_type == static_cast<std::int32_t>(dztrader::OptionType::Call)) {
         return "call";
     }
-    if (option_type == DZ_OPTION_PUT) {
+    if (option_type == static_cast<std::int32_t>(dztrader::OptionType::Put)) {
         return "put";
     }
     return {};
@@ -280,7 +280,9 @@ const char* instrument_rejection_reason(const InstrumentRecord& r,
     if (!(r.price_tick > 0) || !std::isfinite(r.price_tick)) {
         return "invalid_price_tick";
     }
-    if (r.option_type != 0 && r.option_type != DZ_OPTION_CALL && r.option_type != DZ_OPTION_PUT) {
+    if (r.option_type != 0 &&
+        r.option_type != static_cast<std::int32_t>(dztrader::OptionType::Call) &&
+        r.option_type != static_cast<std::int32_t>(dztrader::OptionType::Put)) {
         return "invalid_option_type";
     }
     if (r.updated_at <= 0) {

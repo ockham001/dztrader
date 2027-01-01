@@ -1,6 +1,6 @@
 /**
  * @file strategy_context.h
- * @brief 策略运行时上下文（DzContext 内部实现，不暴露给 C API 头文件）
+ * @brief 策略运行时上下文（dztrader::Context 内部实现，不暴露给 C API 头文件）
  */
 #ifndef DZTRADER_STRATEGY_API_STRATEGY_CONTEXT_H_
 #define DZTRADER_STRATEGY_API_STRATEGY_CONTEXT_H_
@@ -18,9 +18,9 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/api.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date_time.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -57,19 +57,16 @@ inline std::chrono::milliseconds next_time_of_day_delay(int32_t time_of_day_ms) 
     return std::chrono::milliseconds{delta};
 }
 
-}  // namespace dztrader
-
-/// 策略运行环境（api.h 不透明句柄 DzContext 的实现体）。
-/// 全局作用域 tag: C typedef `typedef struct DzContext DzContext` 必须指向本类型。
-struct DzContext {
-    DzContext(const std::string& strategy_id,
-              const std::string& md_source_name,
-              const std::string& chn_event_name,
-              const std::filesystem::path& chn_event_dir,
-              const std::string& chn_order_id_name,
-              const std::filesystem::path& chn_order_id_dir,
-              const std::filesystem::path& chn_md_dir,
-              const std::optional<std::string>& home_override = std::nullopt)
+/// 策略运行环境（api.h 不透明句柄 dztrader::Context 的实现体）。
+struct Context {
+    Context(const std::string& strategy_id,
+            const std::string& md_source_name,
+            const std::string& chn_event_name,
+            const std::filesystem::path& chn_event_dir,
+            const std::string& chn_order_id_name,
+            const std::filesystem::path& chn_order_id_dir,
+            const std::filesystem::path& chn_md_dir,
+            const std::optional<std::string>& home_override = std::nullopt)
         : sem{dztrader::strategy_identity(strategy_id)},
           md_reader{dztrader::shm::Reader::create(checked_md_source_name(md_source_name),
                                                   chn_md_dir,
@@ -94,20 +91,20 @@ struct DzContext {
         }
     }
 
-    DzContext()
-        : DzContext(default_strategy_id(),
-                    default_md_source(),
-                    dztrader::CHANNEL_NAME_EVENT,
-                    dztrader::paths::shm(),
-                    dztrader::CHANNEL_NAME_ORDER_ID,
-                    dztrader::paths::shm(),
-                    dztrader::paths::shm(),
-                    default_strategy_home()) {}
+    Context()
+        : Context(default_strategy_id(),
+                  default_md_source(),
+                  dztrader::CHANNEL_NAME_EVENT,
+                  dztrader::paths::shm(),
+                  dztrader::CHANNEL_NAME_ORDER_ID,
+                  dztrader::paths::shm(),
+                  dztrader::paths::shm(),
+                  default_strategy_home()) {}
 
     // ── 第一热区：等待 + 行情 ────────────────────────────────
     dztrader::shm::NamedSemaphore sem;
     dztrader::shm::Reader md_reader;
-    DzInstanceId md_source_name{};
+    dztrader::InstanceId md_source_name{};
 
     // ── 第二热区：事件读取 ──────────────────────────────────
     dztrader::shm::Reader event_reader;
@@ -115,7 +112,7 @@ struct DzContext {
     // ── 第三热区：事件写入 / 交易 ────────────────────────────
     dztrader::shm::MultiWriter event_writer;
     dztrader::shm::OrderIdMeta order_id;
-    DzStrategyId strategy_id{};
+    dztrader::StrategyId strategy_id{};
 
     // ── 冷区 ────────────────────────────────────────────────
     std::string strategy_home;
@@ -126,22 +123,23 @@ struct DzContext {
     /// 线程契约: 仅 dz_next_event 派发路径 (单线程) 使用。
     dztrader::TdIngestGate ingest_gate;
 
-    /// 本地回补帧环形缓冲: 模拟 shm 帧布局 (DzFrameHeader + Dz*Report), 不写真实共享内存。
+    /// 本地回补帧环形缓冲: 模拟 shm 帧布局 (dztrader::FrameHeader + OrderReport/TradeReport 等
+    /// 回报 payload), 不写真实共享内存。
     /// 断档回补查询结果按 seq 序归并后入此缓冲, dz_next_event 前置 FIFO 派发。
     /// 槽数评估 (评审发现 3 Fix): 四表最坏回补 4×(to-from+1) 帧, gap 区间内每表至多一行/seq;
-    /// 512 槽容纳 gap 宽 ~128 seq 的四表满帧 (DzOrderReport 约 200B, 512 槽 <100KB,
-    /// DzContext 冷区堆分配可承受)。溢出不再静默丢帧: 记 ERROR 且拦截触发帧,
+    /// 512 槽容纳 gap 宽 ~128 seq 的四表满帧 (dztrader::OrderReport 约 200B, 512 槽 <100KB,
+    /// dztrader::Context 冷区堆分配可承受)。溢出不再静默丢帧: 记 ERROR 且拦截触发帧,
     /// 宁缺勿乱 (见 enqueue_replay_frame 注释)。
-    /// 注意: 槽须容纳最大 payload DzOrderReport (含 seq, 远大于 16B) —
+    /// 注意: 槽须容纳最大 payload dztrader::OrderReport (含 seq, 远大于 16B) —
     /// 勿抄 TimerFrameSlot 的 static_assert(sizeof==16), 用联合容纳四帧 payload。
     static constexpr uint32_t REPLAY_FRAME_SLOTS = 512;
     struct alignas(8) ReplayFrameSlot {
-        DzFrameHeader header;
+        dztrader::FrameHeader header;
         union {
-            DzOrderReport order;
-            DzTradeReport trade;
-            DzPositionInfo position;
-            DzTradingAccount account;
+            dztrader::OrderReport order;
+            dztrader::TradeReport trade;
+            dztrader::PositionInfo position;
+            dztrader::TradingAccount account;
         } payload;
     };
     /// 槽 payload 容量 (联合最大成员) — enqueue_replay_frame 上界钳制用。
@@ -162,7 +160,9 @@ struct DzContext {
     /// 终检发现 C【Important】: 触发帧/后续帧暂存路径按 frame_size 全量拷贝, 帧头
     /// 损坏/版本错配 (payload_size 超槽) 时 memcpy 越界写坏相邻槽 — 加上界钳制,
     /// 超槽 (槽容量 = 联合最大 payload) 记 ERROR 并返回 false (宁缺勿乱)。
-    bool enqueue_replay_frame(DzFrameType type, const void* payload, uint32_t payload_size) {
+    bool enqueue_replay_frame(dztrader::FrameType type,
+                              const void* payload,
+                              uint32_t payload_size) {
         if (replay_frame_count >= REPLAY_FRAME_SLOTS) {
             std::cerr << "replay frame buffer overflow, backfill truncated" << '\n';
             return false;
@@ -172,7 +172,7 @@ struct DzContext {
             return false;
         }
         auto& slot = replay_frames[replay_frame_head];
-        slot.header.frame_size = sizeof(DzFrameHeader) + payload_size;
+        slot.header.frame_size = sizeof(dztrader::FrameHeader) + payload_size;
         slot.header.frame_type = type;
         std::memcpy(&slot.payload, payload, payload_size);
         replay_frame_head = (replay_frame_head + 1) % REPLAY_FRAME_SLOTS;
@@ -202,7 +202,7 @@ struct DzContext {
         /// 暂存的后续帧 (重试期间拦截, 覆盖/耗尽时按序补发)。
         /// 上限对齐 replay 缓冲容量 (512), 超出丢弃 + ERROR (宁缺勿乱)。
         struct StagedFrame {
-            DzFrameType type{};
+            dztrader::FrameType type{};
             std::vector<std::byte> payload;
         };
         static constexpr size_t kMaxStaged = 512;
@@ -212,14 +212,14 @@ struct DzContext {
         uint64_t from = 0;                       ///< gap 起点 (含)
         uint64_t to = 0;                         ///< gap 终点 (含)
         uint32_t attempts = 0;                   ///< 已尝试次数 (首次计入)
-        DzFrameType trigger_type{};              ///< 被拦截触发帧的类型
+        dztrader::FrameType trigger_type{};      ///< 被拦截触发帧的类型
         std::vector<std::byte> trigger_payload;  ///< 被拦截触发帧 payload 副本 (补发用)
         std::vector<StagedFrame> staged_frames;  ///< 重试期间拦截的后续帧 (FIFO, seq 序)
 
         void begin(const std::string& acct,
                    uint64_t f,
                    uint64_t t,
-                   DzFrameType type,
+                   dztrader::FrameType type,
                    const std::byte* payload,
                    uint32_t payload_size) {
             active = true;
@@ -231,7 +231,7 @@ struct DzContext {
             trigger_payload.assign(payload, payload + payload_size);
         }
         /// 暂存重试期间到达的后续帧。超上限丢弃并返回 false (宁缺勿乱)。
-        bool stage(DzFrameType type, const std::byte* payload, uint32_t payload_size) {
+        bool stage(dztrader::FrameType type, const std::byte* payload, uint32_t payload_size) {
             if (staged_frames.size() >= kMaxStaged) {
                 return false;
             }
@@ -258,7 +258,7 @@ struct DzContext {
 
     /// 终检发现 D: 各账户上次见到的 2018 三态 (Offline/LoggingIn/Ready) — 检测
     /// Offline→Ready 翻转 (td 重启复用 seq 吞新事件的自愈) 用。初始无记录 = 未知。
-    std::unordered_map<std::string, DzAccountState> account_status_states;
+    std::unordered_map<std::string, dztrader::AccountState> account_status_states;
 
     // ── 定时器区 ────────────────────────────────────────────
     // 用户定时器与 SDK 内部任务(预加载随机延迟)共用单堆:
@@ -279,20 +279,20 @@ struct DzContext {
         /// After/AtOnce/Daily: 首次/下次到期点
         dztrader::TimerHeap::TimePoint next_deadline;
     };
-    std::unordered_map<DzTimerId, UserTimerEntry> user_timers;
-    DzTimerId next_user_timer_id = 1;
+    std::unordered_map<dztrader::TimerId, UserTimerEntry> user_timers;
+    dztrader::TimerId next_user_timer_id = 1;
 
     /// SDK 内部预加载定时器参数槽: 有值 = 存活。触发时按令牌取参数执行后置空;
     /// 连续广播覆盖参数槽并物理替换堆条目 (只保留最新)。
-    std::optional<DzShmPreload> internal_event_preload;
-    std::optional<DzShmPreload> internal_md_preload;
+    std::optional<dztrader::ShmPreload> internal_event_preload;
+    std::optional<dztrader::ShmPreload> internal_md_preload;
 
-    /// 本地定时器帧环形缓冲: 模拟 shm 帧布局 (DzFrameHeader + DzScheduleEvent),
+    /// 本地定时器帧环形缓冲: 模拟 shm 帧布局 (dztrader::FrameHeader + dztrader::ScheduleEvent),
     /// 不写真实共享内存; 指针有效期至下一次 dz_next_event/dz_release。
     static constexpr uint32_t TIMER_FRAME_SLOTS = 32;
     struct alignas(8) TimerFrameSlot {
-        DzFrameHeader header;
-        DzScheduleEvent payload;
+        dztrader::FrameHeader header;
+        dztrader::ScheduleEvent payload;
     };
     static_assert(sizeof(TimerFrameSlot) == 16, "timer frame slot must be 16 bytes");
     std::array<TimerFrameSlot, TIMER_FRAME_SLOTS> timer_frames{};
@@ -302,7 +302,7 @@ struct DzContext {
     /// 缓冲满时推迟投递的触发 (稳定 ID, 保序)。领取腾槽时逐条补投, 正常路径不丢帧
     /// (定时器重排极端异常见契约 strategy §SCHEDULE);
     /// 已取消 ID 在补投时按注册表过滤 (取消语义覆盖)。
-    std::vector<DzTimerId> deferred_fires;
+    std::vector<dztrader::TimerId> deferred_fires;
 
     // ── 定时器机制 (内联实现; 本头文件仅 api.cpp 消费, 与 dz_wait/dz_next_event 同 TU 便于内联) ──
     using TimerClock = dztrader::TimerHeap::Clock;
@@ -358,7 +358,7 @@ struct DzContext {
     [[nodiscard]] const void* pop_timer_frame() {
         // 腾出槽位后优先补投 deferred (缓冲满时推迟的触发), 正常路径不丢帧
         while (timer_frame_count == 0 && !deferred_fires.empty()) {
-            const DzTimerId id = deferred_fires.front();
+            const dztrader::TimerId id = deferred_fires.front();
             deferred_fires.erase(deferred_fires.begin());
             const auto it = user_timers.find(id);
             if (it == user_timers.end()) {
@@ -378,17 +378,17 @@ struct DzContext {
         --timer_frame_count;
         return &timer_frames[idx];
     }
-    void deliver_timer_frame(DzTimerId timer_id) {
+    void deliver_timer_frame(dztrader::TimerId timer_id) {
         auto& slot = timer_frames[timer_frame_head];
-        slot.header.frame_size = sizeof(DzFrameHeader) + sizeof(DzScheduleEvent);
-        slot.header.frame_type = DZ_FRAME_SCHEDULE;
+        slot.header.frame_size = sizeof(dztrader::FrameHeader) + sizeof(dztrader::ScheduleEvent);
+        slot.header.frame_type = dztrader::FRAME_SCHEDULE;
         slot.header.reserved[0] = 0;
         slot.header.reserved[1] = 0;
         slot.payload.timer_id = timer_id;
         timer_frame_head = (timer_frame_head + 1) % TIMER_FRAME_SLOTS;
         ++timer_frame_count;
     }
-    void on_user_timer_fire(DzTimerId timer_id, dztrader::TimerHeap::TimePoint now) {
+    void on_user_timer_fire(dztrader::TimerId timer_id, dztrader::TimerHeap::TimePoint now) {
         const auto it = user_timers.find(timer_id);
         if (it == user_timers.end()) {
             return;  // 懒删除: 已取消/已触发的堆条目在此被丢弃
@@ -412,10 +412,10 @@ struct DzContext {
         }
         rearm_user_timer(it, now);
     }
-    void rearm_user_timer(std::unordered_map<DzTimerId, UserTimerEntry>::iterator it,
+    void rearm_user_timer(std::unordered_map<dztrader::TimerId, UserTimerEntry>::iterator it,
                           dztrader::TimerHeap::TimePoint now) {
         UserTimerEntry& entry = it->second;
-        const DzTimerId id = it->first;
+        const dztrader::TimerId id = it->first;
         if (entry.kind == UserTimerEntry::Kind::Every) {
             // 到期点 + interval 重排 (不漂移); 停滞期间错过的整周期不补触发
             entry.next_deadline += entry.interval;
@@ -435,18 +435,18 @@ struct DzContext {
         entry.next_deadline = now + delay;
         timers.push(entry.next_deadline, id);
     }
-    DzTimerId schedule_user_timer(UserTimerEntry entry) {
-        const DzTimerId id = next_user_timer_id++;
+    dztrader::TimerId schedule_user_timer(UserTimerEntry entry) {
+        const dztrader::TimerId id = next_user_timer_id++;
         if (id >= (1ull << 62)) {
             // 与内部令牌空间 (第 63 位) 的隔离守卫; 实际不可达 (需 2^62 次调度)
             --next_user_timer_id;
-            throw dztrader::Exception(DZ_EC_INTERNAL, "timer id space exhausted");
+            throw dztrader::Exception(dztrader::ErrorCode::Internal, "timer id space exhausted");
         }
         timers.push(entry.next_deadline, id);
         user_timers.emplace(id, std::move(entry));
         return id;
     }
-    bool cancel_user_timer(DzTimerId timer_id) {
+    bool cancel_user_timer(dztrader::TimerId timer_id) {
         const auto it = user_timers.find(timer_id);
         if (it == user_timers.end()) {
             return false;
@@ -486,7 +486,7 @@ struct DzContext {
 
 private:
     /// 事件通道预加载 (reader + writer 半边, 对齐 md/td on_event_shm_timer 三件套)
-    void preload_event_channels(const DzShmPreload& params) {
+    void preload_event_channels(const dztrader::ShmPreload& params) {
         try {
             if (params.pages > 0) {
                 event_reader.prefetch_pages(params.pages);
@@ -513,7 +513,7 @@ private:
     }
 
     /// 行情通道预加载 (策略为纯 reader, 仅 reader 半边)
-    void preload_md_channel(const DzShmPreload& params) {
+    void preload_md_channel(const dztrader::ShmPreload& params) {
         try {
             if (params.pages > 0) {
                 md_reader.prefetch_pages(params.pages);
@@ -533,15 +533,16 @@ private:
 
     static std::string checked_md_source_name(const std::string& name) {
         if (name.empty()) {
-            throw dztrader::Exception(DZ_EC_MD_SOURCE_NOT_CONFIGURED,
+            throw dztrader::Exception(dztrader::ErrorCode::MdSourceNotConfigured,
                                       "DZTRADER_MD_SOURCE is empty");
         }
-        if (name.size() >= sizeof(DzInstanceId)) {
-            throw dztrader::Exception(DZ_EC_INVALID_PARAM, "market source name too long (max 63)");
+        if (name.size() >= sizeof(dztrader::InstanceId)) {
+            throw dztrader::Exception(dztrader::ErrorCode::InvalidParam,
+                                      "market source name too long (max 63)");
         }
         for (char c : name) {
             if (c == '/' || c == '\\' || (static_cast<unsigned char>(c) < 0x20)) {
-                throw dztrader::Exception(DZ_EC_INVALID_PARAM,
+                throw dztrader::Exception(dztrader::ErrorCode::InvalidParam,
                                           "market source name contains invalid character");
             }
         }
@@ -551,7 +552,7 @@ private:
     static std::string default_md_source() {
         auto value = dztrader::env::get("DZTRADER_MD_SOURCE");
         if (!value || value->empty()) {
-            throw dztrader::Exception(DZ_EC_MD_SOURCE_NOT_CONFIGURED,
+            throw dztrader::Exception(dztrader::ErrorCode::MdSourceNotConfigured,
                                       "DZTRADER_MD_SOURCE is not set");
         }
         return *value;
@@ -577,5 +578,7 @@ private:
         return std::nullopt;
     }
 };
+
+}  // namespace dztrader
 
 #endif  // DZTRADER_STRATEGY_API_STRATEGY_CONTEXT_H_

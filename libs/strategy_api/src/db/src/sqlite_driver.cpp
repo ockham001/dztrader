@@ -9,7 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include "sql_compiler.h"
 #include "sqlite_migrations.h"
@@ -137,7 +137,8 @@ std::unique_ptr<Session> SqliteDatabaseImpl::session(bool read_only) {
         apply_pragmas(*db, options_, read_only);
         return std::make_unique<SqliteSession>(this, std::move(db), read_only);
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_OPEN_FAILED, "sqlite session open failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbOpenFailed, "sqlite session open failed: {}",
+                        e.what());
     }
 }
 
@@ -151,7 +152,8 @@ void SqliteDatabaseImpl::migrate() {
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_MIGRATE_FAILED, "sqlite migrate failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbMigrateFailed, "sqlite migrate failed: {}",
+                        e.what());
     }
 }
 
@@ -165,8 +167,8 @@ SqliteSession::SqliteSession(const SqliteDatabaseImpl* owner,
 const ResourceSchema& SqliteSession::require_schema(std::string_view collection) const {
     const ResourceSchema* schema = owner_->find_schema(collection);
     if (schema == nullptr) {
-        throw Exception(DZ_EC_DB_QUERY_FAILED, "collection not registered | collection={}",
-                        collection);
+        throw Exception(dztrader::ErrorCode::DbQueryFailed,
+                        "collection not registered | collection={}", collection);
     }
     return *schema;
 }
@@ -193,7 +195,7 @@ Value SqliteSession::read_column(const SQLite::Column& column, ValueType type) {
 
 void SqliteSession::begin_scope(Scope kind) {
     if (scope_ != Scope::None) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "scope already active");
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed, "scope already active");
     }
     const std::string_view name = kind == Scope::Transaction ? "transaction" : "snapshot";
     try {
@@ -201,8 +203,8 @@ void SqliteSession::begin_scope(Scope kind) {
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "sqlite begin failed | scope={} error=\"{}\"",
-                        name, e.what());
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed,
+                        "sqlite begin failed | scope={} error=\"{}\"", name, e.what());
     }
     scope_ = kind;
     if (kind == Scope::Snapshot) {
@@ -215,7 +217,7 @@ void SqliteSession::begin_scope(Scope kind) {
             throw;
         } catch (const std::exception& e) {
             end_scope(/*commit=*/false);  // 回收半开快照, 避免 scope_ 卡死
-            throw Exception(DZ_EC_DB_TRANSACTION_FAILED,
+            throw Exception(dztrader::ErrorCode::DbTransactionFailed,
                             "sqlite snapshot pin failed | error=\"{}\"", e.what());
         }
     }
@@ -239,10 +241,11 @@ void SqliteSession::end_scope(bool commit) {
 
 void SqliteSession::upsert(std::string_view collection, std::span<const Row> rows) {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "upsert inside snapshot is not allowed");
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
+                        "upsert inside snapshot is not allowed");
     }
     if (rows.empty()) {
         return;
@@ -256,8 +259,8 @@ void SqliteSession::upsert(std::string_view collection, std::span<const Row> row
         SQLite::Statement stmt(*db_, internal::build_upsert_sql(schema));
         for (const Row& row : rows) {
             if (row.size() != schema.fields.size()) {
-                throw Exception(DZ_EC_DB_WRITE_FAILED, "row field count mismatch: collection={}",
-                                std::string(collection));
+                throw Exception(dztrader::ErrorCode::DbWriteFailed,
+                                "row field count mismatch: collection={}", std::string(collection));
             }
             for (size_t i = 0; i < row.size(); ++i) {
                 bind_value(stmt, static_cast<int>(i + 1), row.values()[i]);
@@ -277,16 +280,17 @@ void SqliteSession::upsert(std::string_view collection, std::span<const Row> row
         if (owned_scope) {
             end_scope(/*commit=*/false);
         }
-        throw Exception(DZ_EC_DB_WRITE_FAILED, "sqlite upsert failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbWriteFailed, "sqlite upsert failed: {}", e.what());
     }
 }
 
 uint64_t SqliteSession::remove(std::string_view collection, const Filter& filter) {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "remove inside snapshot is not allowed");
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
+                        "remove inside snapshot is not allowed");
     }
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
@@ -301,13 +305,13 @@ uint64_t SqliteSession::remove(std::string_view collection, const Filter& filter
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_WRITE_FAILED, "sqlite remove failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbWriteFailed, "sqlite remove failed: {}", e.what());
     }
 }
 
-ResultSet SqliteSession::find(std::string_view collection,
-                              const Filter& filter,
-                              const FindOptions& options) {
+QueryResult SqliteSession::find(std::string_view collection,
+                                const Filter& filter,
+                                const FindOptions& options) {
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
         internal::compile_filter(filter.conditions(), schema, internal::kSqliteDialect);
@@ -333,15 +337,15 @@ ResultSet SqliteSession::find(std::string_view collection,
             }
             rows.emplace_back(std::move(values));
         }
-        return ResultSet(std::move(columns), std::move(rows));
+        return QueryResult(std::move(columns), std::move(rows));
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_QUERY_FAILED, "sqlite find failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbQueryFailed, "sqlite find failed: {}", e.what());
     }
 }
 
-ResultSet SqliteSession::aggregate(std::string_view collection, const Aggregation& aggregation) {
+QueryResult SqliteSession::aggregate(std::string_view collection, const Aggregation& aggregation) {
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
         internal::compile_filter(aggregation.filter.conditions(), schema, internal::kSqliteDialect);
@@ -352,8 +356,9 @@ ResultSet SqliteSession::aggregate(std::string_view collection, const Aggregatio
     for (const std::string& field_name : aggregation.group_by) {
         const FieldSchema* field = internal::find_field(schema, field_name);
         if (field == nullptr) {
-            throw Exception(DZ_EC_DB_QUERY_FAILED, "unknown group field | field={} collection={}",
-                            field_name, schema.name);
+            throw Exception(dztrader::ErrorCode::DbQueryFailed,
+                            "unknown group field | field={} collection={}", field_name,
+                            schema.name);
         }
         columns.push_back({std::string(field->name), field->type});
         value_types.push_back(field->type);
@@ -362,7 +367,7 @@ ResultSet SqliteSession::aggregate(std::string_view collection, const Aggregatio
     if (aggregation.op != AggregateOp::Count) {
         const FieldSchema* field = internal::find_field(schema, aggregation.field);
         if (field == nullptr) {
-            throw Exception(DZ_EC_DB_QUERY_FAILED,
+            throw Exception(dztrader::ErrorCode::DbQueryFailed,
                             "unknown aggregate field | field={} collection={}", aggregation.field,
                             schema.name);
         }
@@ -387,20 +392,21 @@ ResultSet SqliteSession::aggregate(std::string_view collection, const Aggregatio
             }
             rows.emplace_back(std::move(values));
         }
-        return ResultSet(std::move(columns), std::move(rows));
+        return QueryResult(std::move(columns), std::move(rows));
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_QUERY_FAILED, "sqlite aggregate failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbQueryFailed, "sqlite aggregate failed: {}",
+                        e.what());
     }
 }
 
 std::unique_ptr<Transaction> SqliteSession::begin_transaction() {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED,
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
                         "begin_transaction inside snapshot is not allowed");
     }
     begin_scope(Scope::Transaction);
@@ -409,7 +415,8 @@ std::unique_ptr<Transaction> SqliteSession::begin_transaction() {
 
 std::unique_ptr<Snapshot> SqliteSession::begin_snapshot() {
     if (!has(owner_->capabilities(), Capability::SnapshotRead)) {
-        throw Exception(DZ_EC_DB_UNSUPPORTED_CAPABILITY, "snapshot read is not supported");
+        throw Exception(dztrader::ErrorCode::DbUnsupportedCapability,
+                        "snapshot read is not supported");
     }
     begin_scope(Scope::Snapshot);
     return std::make_unique<SqliteSnapshot>(*this);
@@ -427,14 +434,15 @@ SqliteTransaction::~SqliteTransaction() {
 
 void SqliteTransaction::commit() {
     if (finished_) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "transaction already finished");
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed, "transaction already finished");
     }
     try {
         session_->end_scope(/*commit=*/true);
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "sqlite commit failed: {}", e.what());
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed, "sqlite commit failed: {}",
+                        e.what());
     }
     finished_ = true;  // 仅在 COMMIT 成功后失效句柄
 }
@@ -458,11 +466,11 @@ SqliteSnapshot::~SqliteSnapshot() {
     }
 }
 
-std::unique_ptr<Database> open_sqlite(const Config& config,
-                                      std::span<const ResourceSchema> schemas) {
+std::unique_ptr<DatabaseBackend> open_sqlite(const Config& config,
+                                             std::span<const ResourceSchema> schemas) {
     const auto it = config.options.find("path");
     if (it == config.options.end() || it->second.empty()) {
-        throw Exception(DZ_EC_DB_OPEN_FAILED, "sqlite path option is required");
+        throw Exception(dztrader::ErrorCode::DbOpenFailed, "sqlite path option is required");
     }
     return std::make_unique<SqliteDatabaseImpl>(it->second, config.options, schemas);
 }

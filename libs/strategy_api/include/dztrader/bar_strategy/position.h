@@ -20,7 +20,9 @@
 #ifndef DZTRADER_BAR_STRATEGY_POSITION_H_
 #define DZTRADER_BAR_STRATEGY_POSITION_H_
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
+#include <dztrader/date_time/date.h>
+#include <dztrader/date_time/time.h>
 
 #include <cmath>
 #include <cstdint>
@@ -64,14 +66,14 @@ struct PositionState {
 
     // 当前持仓首次建仓 / 最近加仓 / 最近平仓（价格为传入限价，时间取对应 bar 的标准结束时间）
     double entry_price = 0;
-    DzDate entry_date = DZ_DATE_NA;
-    DzTime entry_time = 0;
+    dztrader::Date entry_date = dztrader::Date::INVALID;
+    dztrader::Time entry_time{};
     double last_entry_price = 0;
-    DzDate last_entry_date = DZ_DATE_NA;
-    DzTime last_entry_time = 0;
+    dztrader::Date last_entry_date = dztrader::Date::INVALID;
+    dztrader::Time last_entry_time{};
     double exit_price = 0;
-    DzDate exit_date = DZ_DATE_NA;
-    DzTime exit_time = 0;
+    dztrader::Date exit_date = dztrader::Date::INVALID;
+    dztrader::Time exit_time{};
     std::int64_t entry_bar = -1;       ///< 首次建仓 bar 序号（-1 = 当前无持仓，无参考）
     std::int64_t last_entry_bar = -1;  ///< 最近加仓 bar 序号（-1 = 当前无持仓，无参考）
     std::int64_t exit_bar = -1;        ///< 最近平仓 bar 序号（-1 = 从未平仓）
@@ -126,9 +128,9 @@ enum class Intent : std::uint8_t {
  * 一致，也让 `bars_since_*` 与 bar 序号自洽。
  */
 struct BarStamp {
-    DzDate date = DZ_DATE_NA;     ///< bar 所属交易日
-    DzTime time = 0;              ///< bar 标准结束时间的墙钟秒
-    std::int64_t bar_index = -1;  ///< bar 绝对序号（-1 = 尚无 bar）
+    dztrader::Date date = dztrader::Date::INVALID;  ///< bar 所属交易日
+    dztrader::Time time{};                          ///< bar 标准结束时间的墙钟秒
+    std::int64_t bar_index = -1;                    ///< bar 绝对序号（-1 = 尚无 bar）
 };
 
 /**

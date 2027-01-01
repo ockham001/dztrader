@@ -32,8 +32,8 @@ public:
     explicit LockImpl(const std::string& name) {
         handle_ = CreateMutexA(nullptr, FALSE, ("dz.lock." + name).c_str());
         if (!handle_) {
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "process lock create failed: name={} err={}",
-                            name, GetLastError());
+            throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                            "process lock create failed: name={} err={}", name, GetLastError());
         }
     }
 
@@ -120,24 +120,26 @@ struct PthreadMutexWrapper {
         pthread_mutexattr_t attr;
         int rc = pthread_mutexattr_init(&attr);
         if (rc != 0) {
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "pthread_mutexattr_init failed: err={}", rc);
+            throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                            "pthread_mutexattr_init failed: err={}", rc);
         }
         rc = pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
         if (rc != 0) {
             pthread_mutexattr_destroy(&attr);
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "pthread_mutexattr_setpshared failed: err={}",
-                            rc);
+            throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                            "pthread_mutexattr_setpshared failed: err={}", rc);
         }
         rc = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
         if (rc != 0) {
             pthread_mutexattr_destroy(&attr);
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "pthread_mutexattr_setrobust failed: err={}",
-                            rc);
+            throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                            "pthread_mutexattr_setrobust failed: err={}", rc);
         }
         rc = pthread_mutex_init(&mutex, &attr);
         if (rc != 0) {
             pthread_mutexattr_destroy(&attr);
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "pthread_mutex_init failed: err={}", rc);
+            throw Exception(dztrader::ErrorCode::ShmLockFailed, "pthread_mutex_init failed: err={}",
+                            rc);
         }
         pthread_mutexattr_destroy(&attr);
     }
@@ -159,13 +161,13 @@ public:
                 );
             auto* wrapper = segment_.find_or_construct<PthreadMutexWrapper>("mutex")();
             if (!wrapper) {
-                throw Exception(DZ_EC_SHM_LOCK_FAILED, "process lock construct failed: name={}",
-                                name);
+                throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                                "process lock construct failed: name={}", name);
             }
             mutex_ = &wrapper->mutex;
         } catch (const bip::interprocess_exception& e) {
-            throw Exception(DZ_EC_SHM_LOCK_FAILED, "process lock create failed: name={} err=\"{}\"",
-                            name, e.what());
+            throw Exception(dztrader::ErrorCode::ShmLockFailed,
+                            "process lock create failed: name={} err=\"{}\"", name, e.what());
         }
     }
 

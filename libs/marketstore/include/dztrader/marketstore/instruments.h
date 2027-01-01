@@ -8,7 +8,7 @@
  *
  * 1. **契约校验**（`instrument_rejection_reason`）：拿不到合法值的行**整行拒绝**、不填占位值；
  * 2. **行绑定**（`bind_instrument`）：校验通过后按表示层约定写命名参数，同时负责 A/B/C
- *    三类字段的编码（`DzDate` 哨兵、枚举文本、空串 -> NULL、epoch ms -> UTC ISO8601）。
+ *    三类字段的编码（`dztrader::Date` 哨兵、枚举文本、空串 -> NULL、epoch ms -> UTC ISO8601）。
  *
  * 表示层约定的语义单源是《帧契约：合约信息》§4.1 / §9；本文件是**日期与哨兵**编码的唯一实现。
  * 策略 SDK 的 `db::Row` 投影路径（`libs/strategy_api/src/td_instrument_query.cpp`）不自行编码
@@ -42,10 +42,11 @@ namespace dztrader::marketstore {
 /// - A 类（不可缺失）：`instrument_id`/`exchange_id`/`product_class`/`contract_size`/
 ///   `step_size`/`price_tick`（写端另校验 `updated_at`/`gateway`）——
 ///   写端拿不到合法值时**拒绝整行**，不填占位值。
-/// - B 类（哨兵）：`list_date`/`last_trade_date` 是 `DzDate` 距纪元天数，`0` = NA，
+/// - B 类（哨兵）：`list_date`/`last_trade_date` 是 `dztrader::Date` 距纪元天数，`0` = NA，
 ///   编码时落 `1900-01-01` / `9999-12-31` 文本哨兵（绝不落 `1970-01-01`）。
 /// - C 类（不适用）：`instrument_name`/`product_id`/`underlying_id` 空串 = 不适用（编码为 NULL）；
-///   `option_type` 用 `DzOptionType`（0 = 非期权，编码为 NULL）；`option_strike <= 0` = 不适用。
+///   `option_type` 用 `dztrader::OptionType`（0 = 非期权，编码为 NULL）；`option_strike <= 0` =
+///   不适用。
 struct InstrumentRecord {
     std::string instrument_id;    ///< 平台唯一键 (PK); 命名空间规则见契约 §5
     std::string exchange_id;      ///< 平台注册表值
@@ -55,9 +56,9 @@ struct InstrumentRecord {
     double contract_size = 0;     ///< 合约乘数 (>0; A 类)
     double step_size = 1;         ///< 1 平台单位的原生量 (>0; A 类)
     double price_tick = 0;        ///< 最小变动价位 (>0; A 类)
-    int32_t list_date = 0;        ///< 上市日 (DzDate; 0=NA -> 哨兵 1900-01-01)
-    int32_t last_trade_date = 0;  ///< 最后交易日 (DzDate; 0=NA -> 哨兵 9999-12-31)
-    int32_t option_type = 0;      ///< DZ_OPTION_*; 0=非期权 (编码为 NULL)
+    int32_t list_date = 0;        ///< 上市日 (dztrader::Date; 0=NA -> 哨兵 1900-01-01)
+    int32_t last_trade_date = 0;  ///< 最后交易日 (dztrader::Date; 0=NA -> 哨兵 9999-12-31)
+    int32_t option_type = 0;      ///< dztrader::OptionType; 0=非期权 (编码为 NULL)
     double option_strike = 0;     ///< 行权价 (<=0 = 不适用 -> NULL)
     std::string underlying_id;    ///< 标的 instrument_id; 仅期权 (空 = NULL)
     int64_t updated_at = 0;       ///< epoch ms (编码为 UTC ISO8601 文本; 每次 upsert 推进)
@@ -108,19 +109,20 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 [[nodiscard]] const char* instrument_namespace_mismatch_reason(
     const InstrumentRecord& record) noexcept;
 
-/// `YYYY-MM-DD` 文本 → `DzDate` 天数；形状或日期非法返回 `std::nullopt`。
+/// `YYYY-MM-DD` 文本 → `dztrader::Date` 天数；形状或日期非法返回 `std::nullopt`。
 ///
 /// 与写端（`bind_instrument`）共用同一份解析：数据提供商工具把提供商日期文本截成
 /// `YYYY-MM-DD` 后走这里，不另写一套日期解析。
 [[nodiscard]] std::optional<std::int32_t> instrument_parse_date_text(
     std::string_view text) noexcept;
 
-/// `DzDate` 天数 → `YYYY-MM-DD` 文本，**不处理哨兵**：`days <= 0` 时原样落 `1970-01-01` 附近
-/// 的日期，语义上没有意义。B 类两列请改用下面按列具名的两个函数，不要自己拼哨兵。
+/// `dztrader::Date` 天数 → `YYYY-MM-DD` 文本，**不处理哨兵**：`days <= 0` 时原样落 `1970-01-01`
+/// 附近 的日期，语义上没有意义。B 类两列请改用下面按列具名的两个函数，不要自己拼哨兵。
 [[nodiscard]] std::string instrument_format_date_text(std::int32_t days);
 
-/// B 类日期列的**完整**编码（契约 instrument §4.1）：`days <= 0`（`DZ_DATE_NA`）落该列的
-/// 「无限制」哨兵文本，否则落 `YYYY-MM-DD`——即 `instrument_format_date_text(days)`。
+/// B 类日期列的**完整**编码（契约 instrument §4.1）：`days <=
+/// 0`（`dztrader::Date::INVALID`）落该列的 「无限制」哨兵文本，否则落 `YYYY-MM-DD`——即
+/// `instrument_format_date_text(days)`。
 ///
 /// 两列哨兵不同、且**绝不可互换**（无限制上市日 ≠ 无限制最后交易日），所以按列各给一个具名
 /// 函数，而不是让调用方传哨兵字符串：传错字面量不会有任何编译期或运行期提示。哨兵值本身也
@@ -144,7 +146,8 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 /// 写端与读端共用这一份编码：合约表写端（`bind_instrument`）与数据提供商工具写暂存行
 /// （暂存表列与合约表同形）各自手写 `"call"` / `"put"` 字面量，会在编码口径变化时静默漂移。
 ///
-/// @return `DZ_OPTION_CALL` → `"call"`；`DZ_OPTION_PUT` → `"put"`；其余 → 空串（写端落 NULL）
+/// @return `dztrader::OptionType::Call` → `"call"`；`dztrader::OptionType::Put` → `"put"`；其余 →
+/// 空串（写端落 NULL）
 [[nodiscard]] std::string_view instrument_option_type_token(std::int32_t option_type) noexcept;
 
 /// InstrumentRecord -> `instruments` upsert 命名参数（schema v2 / ADR 0071；15 列，零 ext）。

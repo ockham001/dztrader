@@ -10,7 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dztrader/core/core_data_type.h>  // DzFrameType
+#include <dztrader/core/core_data_type.h>  // dztrader::FrameType
 #include <dztrader/core/core_struct.h>     // SubscribeReq, SubscribeAction
 #include <dztrader/core/json_enum.h>       // DZ_JSON_ENUM
 #include <dztrader/platform/notify_ui.h>
@@ -34,7 +34,7 @@ DZ_JSON_ENUM(SubState)
 /// 查询返回条数上限（编译期固定常量，不可配置）。
 inline constexpr int SUBSCRIPTION_QUERY_MAX = 32;
 
-/// 单条订阅详情 (DZ_FRAME_RTN_MD_SUBSCRIPTIONS 响应元素)。
+/// 单条订阅详情 (dztrader::FRAME_RTN_MD_SUBSCRIPTIONS 响应元素)。
 /// 跨进程契约: md 进程构造, dzweb 透传, UI 消费。
 struct SubscriptionDetail {
     std::string instrument;                       ///< 合约代码
@@ -44,7 +44,7 @@ struct SubscriptionDetail {
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(SubscriptionDetail, instrument, sub_state, subscribers)
 };
 
-/// 查询订阅响应 (DZ_FRAME_RTN_MD_SUBSCRIPTIONS payload)。
+/// 查询订阅响应 (dztrader::FRAME_RTN_MD_SUBSCRIPTIONS payload)。
 /// 成功路径填充 subscriptions/计数; 错误路径仅填充 error, 其余为默认值。
 struct RtnMdSubscriptionsRsp {
     std::vector<SubscriptionDetail> subscriptions;  ///< 详情列表 (可能截断)

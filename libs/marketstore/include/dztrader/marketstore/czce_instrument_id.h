@@ -54,12 +54,12 @@ struct CzceIdNormalization {
 /// 契约校验）；CZCE 三位编码期货 → 用自身 `last_trade_date` 判定；CZCE 三位编码期权 →
 /// 用标的的最后交易日判定（见下）。到期但到期年 > `kCzceRewriteMaxYear` → 不改写、接受。
 ///
-/// @param record 待判定行（`option_type != 0` 即期权；`last_trade_date` 为 `DzDate` 天数）
-/// @param underlying_last_trade_date 期权标的的最后交易日（`DzDate` 天数）：
+/// @param record 待判定行（`option_type != 0` 即期权；`last_trade_date` 为 `dztrader::Date` 天数）
+/// @param underlying_last_trade_date 期权标的的最后交易日（`dztrader::Date` 天数）：
 ///        - `std::nullopt` = 标的不可判定（同批暂存与库内都没有）→ `underlying_unresolved`；
 ///        - `<= 0` = 标的行存在但最后交易日缺失 → `date_unresolvable`（不得用期权自身日期兜底）；
 ///        - 期货 / 非期权忽略本参数。
-/// @param import_date_days 导入执行日（`DzDate` 天数）：到期判定为
+/// @param import_date_days 导入执行日（`dztrader::Date` 天数）：到期判定为
 ///        `last_trade_date` **严格早于**该日。
 [[nodiscard]] CzceIdNormalization normalize_czce_instrument_id(
     const InstrumentRecord& record,

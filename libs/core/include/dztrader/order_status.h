@@ -12,10 +12,10 @@
  *
  * 三处独立维护的直接后果：新增一个状态枚举值时只改一处，另外两路会静默走错——
  * 「冻结在重启路径复活」（重连重建把终态当活动）、「统计把终态算成未成交」，
- * 且两处都不会编译报错。ADR 0067 决策 6 新增 `DZ_ORDER_PART_TRADED_CANCELLED` 正是
+ * 且两处都不会编译报错。ADR 0067 决策 6 新增 `OrderStatus::PartTradedCancelled` 正是
  * 触发这次收敛的时点。
  *
- * 放 `libs/core` 的理由：本文件是纯 inline 判定、零依赖（只用 `data_type.h` 的状态宏），
+ * 放 `libs/core` 的理由：本文件是纯 inline 判定、零依赖（只用 `types.h` 的 `OrderStatus` 枚举），
  * `dzcore` 的 include 目录已被 td 与 dzweb 的每个目标继承（先例 `instrument_util.h`），
  * 因此两个进程共用同一份判定而不必为它新增链接依赖。
  *
@@ -28,7 +28,7 @@
  * 不计入 unfilled_orders」）。因此两个判定各写各的，**不要**用一个取反去实现另一个。
  */
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 namespace dztrader {
 
@@ -43,9 +43,9 @@ namespace dztrader {
 /// **`Unknown` 不是终态**（有意）：柜台给了读不懂的状态码时，这笔单可能正挂在交易所。
 /// 判成终态会提前释放冻结（可用量虚高 → 超平），比多冻更危险；多冻只挡下单。
 /// 该取舍的证据见 ADR 0069 Consequences（CTP `'2'` 的终态性至今未验证）。
-inline bool is_terminal_order_status(DzOrderStatus status) noexcept {
-    return status == DZ_ORDER_ALL_TRADED || status == DZ_ORDER_CANCELLED ||
-           status == DZ_ORDER_REJECTED || status == DZ_ORDER_PART_TRADED_CANCELLED;
+inline bool is_terminal_order_status(OrderStatus status) noexcept {
+    return status == OrderStatus::AllTraded || status == OrderStatus::Cancelled ||
+           status == OrderStatus::Rejected || status == OrderStatus::PartTradedCancelled;
 }
 
 /// 委托状态是否属于**未成交**口径（契约 rest §2.9.5：`Submitting` / `NotTraded` /
@@ -54,9 +54,9 @@ inline bool is_terminal_order_status(DzOrderStatus status) noexcept {
 /// 这是 `unfilled_orders` / `unfilled_volume` 与「活动委托表」的唯一判据。极性**与
 /// {@link is_terminal_order_status} 相反**（这一份判「还没结束」），但**不能用取反实现**：
 /// `Unknown` 两边都不属于（见文件头）。
-inline bool is_unfilled_order_status(DzOrderStatus status) noexcept {
-    return status == DZ_ORDER_SUBMITTING || status == DZ_ORDER_NOT_TRADED ||
-           status == DZ_ORDER_PART_TRADED;
+inline bool is_unfilled_order_status(OrderStatus status) noexcept {
+    return status == OrderStatus::Submitting || status == OrderStatus::NotTraded ||
+           status == OrderStatus::PartTraded;
 }
 
 }  // namespace dztrader

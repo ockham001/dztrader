@@ -21,21 +21,23 @@ public:
         try {
             mfile_ = bip::file_mapping{file_path.string().c_str(), bip::read_write};
         } catch (const bip::interprocess_exception& e) {
-            throw Exception(DZ_EC_SHM_OPEN_FAILED, "open file mapping failed: path={} err={}",
-                            file_path.string(), e.what());
+            throw Exception(dztrader::ErrorCode::ShmOpenFailed,
+                            "open file mapping failed: path={} err={}", file_path.string(),
+                            e.what());
         }
         try {
             region_ = bip::mapped_region{mfile_, bip::read_write, 0, page_size};
         } catch (const bip::interprocess_exception& e) {
-            throw Exception(DZ_EC_SHM_MAP_FAILED, "map region failed: path={} size={} err={}",
-                            file_path.string(), page_size, e.what());
+            throw Exception(dztrader::ErrorCode::ShmMapFailed,
+                            "map region failed: path={} size={} err={}", file_path.string(),
+                            page_size, e.what());
         }
         if (region_.get_address() == nullptr) {
-            throw Exception(DZ_EC_SHM_MAP_FAILED, "mapped region is null: path={}",
+            throw Exception(dztrader::ErrorCode::ShmMapFailed, "mapped region is null: path={}",
                             file_path.string());
         }
         if (region_.get_size() != page_size) {
-            throw Exception(DZ_EC_SHM_MAP_FAILED,
+            throw Exception(dztrader::ErrorCode::ShmMapFailed,
                             "mapped region size mismatch: path={} expected={} actual={}",
                             file_path.string(), page_size, region_.get_size());
         }

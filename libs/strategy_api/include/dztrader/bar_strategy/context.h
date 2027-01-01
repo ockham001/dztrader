@@ -109,7 +109,7 @@ struct InstrumentInit {
     std::int32_t max_lookback = 0;           ///< 可读历史根数上限（= 配置 max_lookback）
     std::int32_t buffer_bars = 0;            ///< 物理数组长度（= max_lookback + reserve_bars）
     InstrumentSpec spec;                     ///< 合约属性（乘数供 Tier 1、`price_tick` 供价格对齐）
-    DzContext* dz = nullptr;                 ///< 引擎会话句柄（仅测试缝传 nullptr，见上）
+    dztrader::Context* dz = nullptr;         ///< 引擎会话句柄（仅测试缝传 nullptr，见上）
     const AccountTable* accounts = nullptr;  ///< A 的挂靠账户表（只读；nullptr = 0 个账户）
     /// 进程级参数仓（只读；nullptr = 0 个参数，`ctx.param` 一律返回默认值）
     const ParamStore* params = nullptr;
@@ -396,28 +396,32 @@ public:
     [[nodiscard]] double entry_price() const noexcept { return position_.entry_price; }
 
     /// @brief 当前持仓第一笔建仓的日期（对应 bar 的交易日）
-    [[nodiscard]] DzDate entry_date() const noexcept { return position_.entry_date; }
+    [[nodiscard]] dztrader::Date entry_date() const noexcept { return position_.entry_date; }
 
     /// @brief 当前持仓第一笔建仓的时间（对应 bar 的标准结束时间）
-    [[nodiscard]] DzTime entry_time() const noexcept { return position_.entry_time; }
+    [[nodiscard]] dztrader::Time entry_time() const noexcept { return position_.entry_time; }
 
     /// @brief 最近一笔加仓的成交价（无持仓时保留最近一次建仓值，与 TB 同口径）
     [[nodiscard]] double last_entry_price() const noexcept { return position_.last_entry_price; }
 
     /// @brief 最近一笔加仓的日期
-    [[nodiscard]] DzDate last_entry_date() const noexcept { return position_.last_entry_date; }
+    [[nodiscard]] dztrader::Date last_entry_date() const noexcept {
+        return position_.last_entry_date;
+    }
 
     /// @brief 最近一笔加仓的时间
-    [[nodiscard]] DzTime last_entry_time() const noexcept { return position_.last_entry_time; }
+    [[nodiscard]] dztrader::Time last_entry_time() const noexcept {
+        return position_.last_entry_time;
+    }
 
     /// @brief 最近一笔平仓的成交价（含部分平仓与反手平仓段）
     [[nodiscard]] double exit_price() const noexcept { return position_.exit_price; }
 
     /// @brief 最近一笔平仓的日期
-    [[nodiscard]] DzDate exit_date() const noexcept { return position_.exit_date; }
+    [[nodiscard]] dztrader::Date exit_date() const noexcept { return position_.exit_date; }
 
     /// @brief 最近一笔平仓的时间
-    [[nodiscard]] DzTime exit_time() const noexcept { return position_.exit_time; }
+    [[nodiscard]] dztrader::Time exit_time() const noexcept { return position_.exit_time; }
 
     /// @brief 距首次建仓的 bar 数（同 bar = 0；当前无持仓 = -1）
     [[nodiscard]] std::int64_t bars_since_entry() const noexcept {
@@ -608,21 +612,23 @@ private:
      *   - 写帧失败（`dz_place_order < 0`）：打 `order submit failed`。
      *
      * @param account   目标挂靠账户
-     * @param direction 委托方向（`DZ_DIRECTION_LONG` / `DZ_DIRECTION_SHORT`）
+     * @param direction 委托方向（`dztrader::Direction::Long` / `dztrader::Direction::Short`）
      * @param order_qty 委托手数（> 0）
      * @param price     策略传入的限价（对齐/夹取在本函数内完成）
      */
     void submit_order(const AttachedAccount& account,
-                      DzDirection direction,
+                      dztrader::Direction direction,
                       Volume order_qty,
                       double price,
-                      DzPriceType price_type = DZ_PRICE_LIMIT) {
+                      dztrader::PriceType price_type = dztrader::PriceType::Limit) {
         // 市价单不做价格处理（价格字段由 td/SDK 忽略）：直接跳到出口，避免把 0 价送进
         // `resolve_order_price` 被当成非法价格拒掉。
-        if (price_type == DZ_PRICE_MARKET) {
-            const DzOrderId order_id =
-                dz_place_order(dz_, account.account_id.c_str(), instrument_id_.c_str(), direction,
-                               DZ_PRICE_MARKET, 0, order_qty, DZ_POSITION_EFFECT_AUTO);
+        if (price_type == dztrader::PriceType::Market) {
+            const dztrader::OrderId order_id =
+                dz_place_order(dz_, account.account_id.c_str(), instrument_id_.c_str(),
+                               static_cast<std::int8_t>(direction),
+                               static_cast<std::int8_t>(dztrader::PriceType::Market), 0, order_qty,
+                               static_cast<std::int8_t>(dztrader::PositionEffect::Auto));
             if (order_id < 0) [[unlikely]] {
                 report_order_failed(account, 0, order_qty, direction);
             }
@@ -636,9 +642,11 @@ private:
         if (plan.adjustment != PriceAdjustment::None) {
             report_price_adjusted(account, price, plan);
         }
-        const DzOrderId order_id =
-            dz_place_order(dz_, account.account_id.c_str(), instrument_id_.c_str(), direction,
-                           DZ_PRICE_LIMIT, plan.price, order_qty, DZ_POSITION_EFFECT_AUTO);
+        const dztrader::OrderId order_id =
+            dz_place_order(dz_, account.account_id.c_str(), instrument_id_.c_str(),
+                           static_cast<std::int8_t>(direction),
+                           static_cast<std::int8_t>(dztrader::PriceType::Limit), plan.price,
+                           order_qty, static_cast<std::int8_t>(dztrader::PositionEffect::Auto));
         if (order_id < 0) [[unlikely]] {
             report_order_failed(account, plan.price, order_qty, direction);
         }
@@ -658,10 +666,10 @@ private:
      * @param price   策略传入的限价
      */
     void submit_delta_order(const AttachedAccount& account, LargeVolume delta, double price) {
-        const DzDirection direction = direction_of(delta);
+        const dztrader::Direction direction = direction_of(delta);
         const std::optional<Volume> order_qty = order_volume(delta);
         if (!order_qty.has_value()) [[unlikely]] {
-            // 只在 `|delta| > DzVolume` 时发生（delta == 0 由调用方跳过）。诊断必须带**原始
+            // 只在 `|delta| > dztrader::Volume` 时发生（delta == 0 由调用方跳过）。诊断必须带**原始
             // 差量**：只打 `qty=0` 等于把「哪个量越界了」这条唯一线索丢掉。
             report_order_volume_out_of_range(account, direction, delta);
             return;
@@ -712,7 +720,7 @@ private:
      * @param instrument_id 合约代码；`nullptr` = 该账户本策略全部品种清零
      * @param net_l         该账户的逻辑持仓（通配时 SDK 忽略并固定为 0）
      */
-    static void publish_position_to(DzContext* dz,
+    static void publish_position_to(dztrader::Context* dz,
                                     const std::string& account_id,
                                     const char* scope,
                                     const char* instrument_id,
@@ -794,7 +802,7 @@ private:
         if (dz_ == nullptr || !live_) {
             return SyncOrderOutcome::SkippedNotLive;  // 虚拟台账模式 / 回放期：只记逻辑账
         }
-        const DzDirection direction = direction_of(delta);
+        const dztrader::Direction direction = direction_of(delta);
         const SyncPricePlan plan = resolve_sync_price(direction, market, tick_);
         if (!plan.valid) [[unlikely]] {
             report_sync_price_unavailable(account, direction);
@@ -865,7 +873,8 @@ private:
      * @param dz      引擎会话句柄（nullptr = 虚拟台账模式，无操作）
      * @param account 被删除的账户（只用它的 id）
      */
-    static void publish_account_wildcard_zero(DzContext* dz, const AttachedAccount& account) {
+    static void publish_account_wildcard_zero(dztrader::Context* dz,
+                                              const AttachedAccount& account) {
         // 契约 strategy §SET_LOGICAL_POSITION：account_id 有效 + instrument_id 为 "" →
         // 该账户本策略的全部品种清零（net_volume 忽略，固定 0）。走**同一个**上报出口。
         publish_position_to(dz, account.account_id, "all_instruments", /*instrument_id=*/nullptr,
@@ -919,7 +928,7 @@ private:
      *
      * @param tick 本笔已接受的行情快照
      */
-    void update_tick(const DzTick& tick) noexcept { tick_ = snapshot_from_tick(tick); }
+    void update_tick(const dztrader::Tick& tick) noexcept { tick_ = snapshot_from_tick(tick); }
 
     /**
      * @brief 写入本次回调的竞价相位（A 在 bar 事件入口与非 bar 回调入口调用；#163）
@@ -1051,12 +1060,12 @@ private:
 
     /// @brief 挂靠账户单被拒（价格非法）
     void report_order_rejected(const AttachedAccount& account,
-                               DzDirection direction,
+                               dztrader::Direction direction,
                                Volume order_qty,
                                std::string_view reason);
-    /// @brief 差量幅值超出 `DzVolume`（带原始差量：这是「越界了多少」的唯一证据）
+    /// @brief 差量幅值超出 `dztrader::Volume`（带原始差量：这是「越界了多少」的唯一证据）
     void report_order_volume_out_of_range(const AttachedAccount& account,
-                                          DzDirection direction,
+                                          dztrader::Direction direction,
                                           LargeVolume delta);
     /// @brief 下单价格被调整（tick 对齐 / 涨跌停夹取）：记原始价、最终价与原因
     void report_price_adjusted(const AttachedAccount& account,
@@ -1066,7 +1075,7 @@ private:
     void report_order_failed(const AttachedAccount& account,
                              double price,
                              Volume order_qty,
-                             DzDirection direction);
+                             dztrader::Direction direction);
     /// @brief 逻辑持仓上报写帧失败（实例形态：作用域就是本品种）
     void report_publish_failed(const std::string& account_id, LargeVolume net_l);
     /// @brief 逻辑持仓上报写帧失败（静态形态：作用域由调用方给出，如 `all_instruments`）
@@ -1074,10 +1083,11 @@ private:
                                           const char* scope,
                                           LargeVolume net_l);
     /// @brief 同步单无可用行情（无盘口也无最新价）：该品种跳过、逻辑持仓仍按命令更新
-    void report_sync_price_unavailable(const AttachedAccount& account, DzDirection direction);
+    void report_sync_price_unavailable(const AttachedAccount& account,
+                                       dztrader::Direction direction);
     /// @brief 同步单用了对手价（INFO：解释「为什么成交价是盘口另一侧」）
     void report_sync_price(const AttachedAccount& account,
-                           DzDirection direction,
+                           dztrader::Direction direction,
                            Volume order_qty,
                            const SyncPricePlan& plan);
 
@@ -1259,14 +1269,14 @@ private:
     PositionState position_;  ///< 策略虚拟持仓 + Tier 1（只在 `execute_intent` 漏斗里更新）
     /// 最近一笔**已接受** tick 的快照（价格夹取；组件文档 §3）
     TickSnapshot tick_;
-    DzContext* dz_ = nullptr;                 ///< 引擎会话句柄（nullptr = 虚拟台账模式）
+    dztrader::Context* dz_ = nullptr;         ///< 引擎会话句柄（nullptr = 虚拟台账模式）
     const AccountTable* accounts_ = nullptr;  ///< A 的挂靠账户表只读指针（nullptr = 0 个账户）
     /// 进程级参数仓只读指针（nullptr = 0 个参数；`ctx.param` 一律返回默认值）
     const ParamStore* params_ = nullptr;
     ScalingConfig scaling_;  ///< 缩放配置副本（启动后不可变）
     /// 当前 bar 的记账时间戳（A 在推进窗口时从 `bar::Bar` 写入；Tier 1 进出场时间来源）
-    DzDate current_date_ = DZ_DATE_NA;
-    DzTime current_time_ = 0;
+    dztrader::Date current_date_ = dztrader::Date::INVALID;
+    dztrader::Time current_time_{};
     bool in_on_init_ = false;  ///< 是否正处在 `on_init` 内（限制 `make_series` 的调用时机）
     bool live_ = false;        ///< false = 回放/静默填窗：只做虚拟成交、不发单、不上报
     /// 本次回调的竞价相位（触发 tick 是否处于 Open 竞价窗口；#163；非 bar 回调恒 false）
@@ -1351,7 +1361,7 @@ inline void InstrumentContext::report_intent_outcome(
  * 是「策略传入价与交易所实际挂单价不一致」的唯一解释来源，静默会让迁移用户以为框架偷价。
  */
 inline void InstrumentContext::report_order_volume_out_of_range(const AttachedAccount& account,
-                                                                DzDirection direction,
+                                                                dztrader::Direction direction,
                                                                 LargeVolume delta) {
     std::cerr << std::format(
                      "order rejected | instrument={} account={} direction={} delta={} "
@@ -1361,7 +1371,7 @@ inline void InstrumentContext::report_order_volume_out_of_range(const AttachedAc
 }
 
 inline void InstrumentContext::report_order_rejected(const AttachedAccount& account,
-                                                     DzDirection direction,
+                                                     dztrader::Direction direction,
                                                      Volume order_qty,
                                                      std::string_view reason) {
     std::cerr << std::format(
@@ -1387,7 +1397,7 @@ inline void InstrumentContext::report_price_adjusted(const AttachedAccount& acco
 inline void InstrumentContext::report_order_failed(const AttachedAccount& account,
                                                    double price,
                                                    Volume order_qty,
-                                                   DzDirection direction) {
+                                                   dztrader::Direction direction) {
     std::cerr << std::format(
                      "order submit failed | instrument={} account={} direction={} qty={} "
                      "price={:.10g} error=\"{}\"",
@@ -1427,7 +1437,7 @@ inline void InstrumentContext::report_publish_failed_for(const std::string& acco
  *     后者价格与行情无关）。
  */
 inline void InstrumentContext::report_sync_price_unavailable(const AttachedAccount& account,
-                                                             DzDirection direction) {
+                                                             dztrader::Direction direction) {
     std::cerr << std::format(
                      "sync order skipped | instrument={} account={} direction={} "
                      "reason=no_market_data",
@@ -1436,7 +1446,7 @@ inline void InstrumentContext::report_sync_price_unavailable(const AttachedAccou
 }
 
 inline void InstrumentContext::report_sync_price(const AttachedAccount& account,
-                                                 DzDirection direction,
+                                                 dztrader::Direction direction,
                                                  Volume order_qty,
                                                  const SyncPricePlan& plan) {
     std::cerr << std::format(

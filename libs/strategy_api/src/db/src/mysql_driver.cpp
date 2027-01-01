@@ -37,7 +37,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include "mysql_sql.h"
 #include "sql_compiler.h"
@@ -66,7 +66,7 @@ std::string error_text(const boost::mysql::error_code& ec, const boost::mysql::d
 [[noreturn]] void throw_param_type_mismatch(std::string_view column,
                                             std::string_view collection,
                                             std::string_view detail) {
-    throw Exception(DZ_EC_INVALID_PARAM,
+    throw Exception(dztrader::ErrorCode::InvalidParam,
                     "parameter type mismatch | column={} collection={} detail={}", column,
                     collection, detail);
 }
@@ -74,7 +74,7 @@ std::string error_text(const boost::mysql::error_code& ec, const boost::mysql::d
 [[noreturn]] void throw_column_type_mismatch(std::string_view column,
                                              std::string_view collection,
                                              std::string_view kind) {
-    throw Exception(DZ_EC_DB_QUERY_FAILED,
+    throw Exception(dztrader::ErrorCode::DbQueryFailed,
                     "unexpected column type | column={} collection={} kind={}", column, collection,
                     kind);
 }
@@ -87,7 +87,7 @@ std::int64_t parse_int64_text(std::string_view text,
     const char* last = text.data() + text.size();
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw Exception(DZ_EC_INVALID_PARAM,
+        throw Exception(dztrader::ErrorCode::InvalidParam,
                         "string parameter is not an integer | column={} collection={} value=\"{}\"",
                         column, collection, text);
     }
@@ -102,7 +102,7 @@ double parse_double_text(std::string_view text,
     const char* last = text.data() + text.size();
     const auto result = std::from_chars(first, last, value, std::chars_format::general);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw Exception(DZ_EC_INVALID_PARAM,
+        throw Exception(dztrader::ErrorCode::InvalidParam,
                         "string parameter is not a number | column={} collection={} value=\"{}\"",
                         column, collection, text);
     }
@@ -118,8 +118,8 @@ std::int64_t parse_int64_option(std::string_view key,
     const char* last = text.data() + text.size();
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last || value < lower || value > upper) {
-        throw Exception(DZ_EC_INVALID_PARAM, "invalid mysql option | key={} value=\"{}\"", key,
-                        text);
+        throw Exception(dztrader::ErrorCode::InvalidParam,
+                        "invalid mysql option | key={} value=\"{}\"", key, text);
     }
     return value;
 }
@@ -146,7 +146,7 @@ MysqlSslMode parse_ssl_mode(std::string_view text) {
     if (text == "verify_identity") {
         return MysqlSslMode::VerifyIdentity;
     }
-    throw Exception(DZ_EC_INVALID_PARAM,
+    throw Exception(dztrader::ErrorCode::InvalidParam,
                     "invalid mysql option | key=ssl_mode value=\"{}\" allowed=disabled,preferred,"
                     "required,verify_ca,verify_identity",
                     text);
@@ -200,8 +200,8 @@ std::string normalize_server_value(std::string_view text) {
 /// 从单行单列结果里取字符串（会话校验用）
 std::string read_scalar_text(const boost::mysql::results& result, std::string_view column) {
     if (result.rows().empty() || result.rows()[0].size() == 0) {
-        throw Exception(DZ_EC_DB_OPEN_FAILED, "mysql session check returned no rows | column={}",
-                        column);
+        throw Exception(dztrader::ErrorCode::DbOpenFailed,
+                        "mysql session check returned no rows | column={}", column);
     }
     const boost::mysql::field_view field = result.rows()[0][0];
     if (field.is_null()) {
@@ -265,7 +265,7 @@ public:
     void add(const Value& value, const FieldSchema& field, const ResourceSchema& schema) {
         if (const double* number = std::get_if<double>(&value);
             number != nullptr && !std::isfinite(*number)) {
-            throw Exception(DZ_EC_INVALID_PARAM,
+            throw Exception(dztrader::ErrorCode::InvalidParam,
                             "non-finite double parameter rejected | column={} collection={}",
                             field.name, schema.name);
         }
@@ -383,7 +383,8 @@ public:
     MysqlConnection(const MysqlConnection&) = delete;
     MysqlConnection& operator=(const MysqlConnection&) = delete;
 
-    /// 建立连接并固定会话前置条件（隔离级别/严格模式/只读）；失败抛 DZ_EC_DB_OPEN_FAILED
+    /// 建立连接并固定会话前置条件（隔离级别/严格模式/只读）；失败抛
+    /// dztrader::ErrorCode::DbOpenFailed
     void connect() {
         boost::mysql::connect_params params;
         params.server_address = boost::mysql::host_and_port{options_.host, options_.port};
@@ -405,12 +406,12 @@ public:
         }
         conn_.emplace(ctx_, connection_params);
         const boost::mysql::error_code ec =
-            run_with_deadline(options_.connect_timeout, DZ_EC_DB_OPEN_FAILED, "connect",
-                              [&](boost::mysql::any_connection& conn, auto handler) {
+            run_with_deadline(options_.connect_timeout, dztrader::ErrorCode::DbOpenFailed,
+                              "connect", [&](boost::mysql::any_connection& conn, auto handler) {
                                   conn.async_connect(params, diag_, std::move(handler));
                               });
         if (ec) {
-            throw Exception(DZ_EC_DB_OPEN_FAILED,
+            throw Exception(dztrader::ErrorCode::DbOpenFailed,
                             "mysql connect failed | host={} port={} database={} error=\"{}\"",
                             options_.host, options_.port, options_.database, error_text(ec, diag_));
         }
@@ -420,7 +421,7 @@ public:
     /// 文本 SQL（DDL/事务控制/会话设置）；失败抛 code 对应异常
     boost::mysql::results run_text(std::string_view sql,
                                    std::chrono::milliseconds timeout,
-                                   DzErrorCode code,
+                                   dztrader::ErrorCode code,
                                    std::string_view op) {
         boost::mysql::results result;
         const boost::mysql::error_code ec = run_with_deadline(
@@ -437,7 +438,7 @@ public:
     boost::mysql::results run_prepared(std::string_view sql,
                                        std::span<const boost::mysql::field_view> params,
                                        std::chrono::milliseconds timeout,
-                                       DzErrorCode code,
+                                       dztrader::ErrorCode code,
                                        std::string_view op) {
         const boost::mysql::statement& statement = cached_statement(sql, timeout, code, op);
         boost::mysql::results result;
@@ -468,34 +469,35 @@ private:
     void apply_session_guards() {
         const std::chrono::milliseconds timeout = options_.connect_timeout;
         (void)run_text("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", timeout,
-                       DZ_EC_DB_OPEN_FAILED, "set_isolation_level");
+                       dztrader::ErrorCode::DbOpenFailed, "set_isolation_level");
         const std::string isolation = normalize_server_value(
             read_scalar_text(run_text("SELECT @@transaction_isolation", timeout,
-                                      DZ_EC_DB_OPEN_FAILED, "read_isolation_level"),
+                                      dztrader::ErrorCode::DbOpenFailed, "read_isolation_level"),
                              "transaction_isolation"));
         if (isolation != "REPEATABLE-READ") {
-            throw Exception(DZ_EC_DB_UNSUPPORTED_CAPABILITY,
+            throw Exception(dztrader::ErrorCode::DbUnsupportedCapability,
                             "mysql isolation level mismatch | expected=REPEATABLE-READ actual={}",
                             isolation);
         }
         (void)run_text("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES')",
-                       timeout, DZ_EC_DB_OPEN_FAILED, "set_strict_mode");
-        const std::string sql_mode = read_scalar_text(
-            run_text("SELECT @@SESSION.sql_mode", timeout, DZ_EC_DB_OPEN_FAILED, "read_sql_mode"),
-            "sql_mode");
+                       timeout, dztrader::ErrorCode::DbOpenFailed, "set_strict_mode");
+        const std::string sql_mode =
+            read_scalar_text(run_text("SELECT @@SESSION.sql_mode", timeout,
+                                      dztrader::ErrorCode::DbOpenFailed, "read_sql_mode"),
+                             "sql_mode");
         if (sql_mode.find("STRICT_ALL_TABLES") == std::string::npos) {
-            throw Exception(DZ_EC_DB_OPEN_FAILED, "mysql strict mode not applied | sql_mode=\"{}\"",
-                            sql_mode);
+            throw Exception(dztrader::ErrorCode::DbOpenFailed,
+                            "mysql strict mode not applied | sql_mode=\"{}\"", sql_mode);
         }
         if (read_only_) {
-            (void)run_text("SET SESSION TRANSACTION READ ONLY", timeout, DZ_EC_DB_OPEN_FAILED,
-                           "set_read_only");
+            (void)run_text("SET SESSION TRANSACTION READ ONLY", timeout,
+                           dztrader::ErrorCode::DbOpenFailed, "set_read_only");
         }
     }
 
     template <typename Initiate>
     boost::mysql::error_code run_with_deadline(std::chrono::milliseconds timeout,
-                                               DzErrorCode code,
+                                               dztrader::ErrorCode code,
                                                std::string_view op,
                                                Initiate&& initiate) {
         boost::mysql::any_connection& conn = require_connection();
@@ -532,8 +534,8 @@ private:
 
     boost::mysql::any_connection& require_connection() {
         if (broken_ || !conn_.has_value()) {
-            throw Exception(DZ_EC_DB_CLOSED, "mysql connection is not open | database={}",
-                            options_.database);
+            throw Exception(dztrader::ErrorCode::DbClosed,
+                            "mysql connection is not open | database={}", options_.database);
         }
         return *conn_;
     }
@@ -541,7 +543,7 @@ private:
     /// 语句缓存：同一 SQL 只 prepare 一次；超过上限关闭最旧一条
     const boost::mysql::statement& cached_statement(std::string_view sql,
                                                     std::chrono::milliseconds timeout,
-                                                    DzErrorCode code,
+                                                    dztrader::ErrorCode code,
                                                     std::string_view op) {
         const auto found = statements_.find(sql);
         if (found != statements_.end()) {
@@ -578,7 +580,7 @@ private:
     }
 
     [[noreturn]] void throw_operation_error(const boost::mysql::error_code& ec,
-                                            DzErrorCode code,
+                                            dztrader::ErrorCode code,
                                             std::string_view op) const {
         throw Exception(code, "mysql operation failed | op={} error=\"{}\"", op,
                         error_text(ec, diag_));
@@ -670,7 +672,7 @@ Value read_column(const boost::mysql::field_view& field,
         case ValueType::String:
             return read_string(field, column, collection);
         case ValueType::Null:
-            throw Exception(DZ_EC_DB_QUERY_FAILED,
+            throw Exception(dztrader::ErrorCode::DbQueryFailed,
                             "unexpected value for null column | column={} collection={}", column,
                             collection);
     }
@@ -699,13 +701,13 @@ void bind_filter_params(BoundParams& params,
             continue;
         }
         if (condition.values.empty()) {
-            continue;  // compile_filter 已抛 DZ_EC_INVALID_PARAM
+            continue;  // compile_filter 已抛 dztrader::ErrorCode::InvalidParam
         }
         params.add(condition.values.front(), *field, schema);
         ++expected;
     }
     if (expected != compiled.params.size()) {
-        throw Exception(DZ_EC_INTERNAL,
+        throw Exception(dztrader::ErrorCode::Internal,
                         "compiled filter parameter count mismatch | expected={} actual={}",
                         expected, compiled.params.size());
     }
@@ -761,7 +763,7 @@ std::unique_ptr<Session> MysqlDatabaseImpl::session(bool read_only) {
 
 void MysqlDatabaseImpl::migrate() {
     if (!options_.schema_version.has_value()) {
-        throw Exception(DZ_EC_INVALID_PARAM,
+        throw Exception(dztrader::ErrorCode::InvalidParam,
                         "mysql schema_version option is required for migrate | database={}",
                         options_.database);
     }
@@ -772,14 +774,14 @@ void MysqlDatabaseImpl::migrate() {
         const std::chrono::milliseconds timeout = connection.read_timeout();
         for (const ResourceSchema& schema : schemas_) {
             (void)connection.run_text(internal::build_mysql_create_table_sql(schema), timeout,
-                                      DZ_EC_DB_MIGRATE_FAILED, "migrate_ddl");
+                                      dztrader::ErrorCode::DbMigrateFailed, "migrate_ddl");
         }
         (void)connection.run_text(internal::mysql_schema_version_ddl(), timeout,
-                                  DZ_EC_DB_MIGRATE_FAILED, "migrate_version_ddl");
+                                  dztrader::ErrorCode::DbMigrateFailed, "migrate_version_ddl");
 
         const boost::mysql::results result =
             connection.run_text(internal::mysql_schema_version_select(), timeout,
-                                DZ_EC_DB_MIGRATE_FAILED, "migrate_version_read");
+                                dztrader::ErrorCode::DbMigrateFailed, "migrate_version_read");
         const boost::mysql::field_view version_field =
             result.rows().empty() ? boost::mysql::field_view() : result.rows()[0][0];
         if (version_field.is_null()) {
@@ -790,19 +792,20 @@ void MysqlDatabaseImpl::migrate() {
                 boost::mysql::field_view(
                     boost::mysql::string_view(applied_at.data(), applied_at.size()))};
             (void)connection.run_prepared(internal::mysql_schema_version_insert(), params, timeout,
-                                          DZ_EC_DB_MIGRATE_FAILED, "migrate_version_write");
+                                          dztrader::ErrorCode::DbMigrateFailed,
+                                          "migrate_version_write");
             return;
         }
         const std::int64_t db_version =
             internal::read_integer(version_field, "version", internal::kMysqlSchemaVersionTable);
         if (db_version < code_version) {
-            throw Exception(DZ_EC_DB_MIGRATE_FAILED,
+            throw Exception(dztrader::ErrorCode::DbMigrateFailed,
                             "mysql schema version is older than code | db_version={} "
                             "code_version={}",
                             db_version, code_version);
         }
         if (db_version > code_version) {
-            throw Exception(DZ_EC_DB_MIGRATE_FAILED,
+            throw Exception(dztrader::ErrorCode::DbMigrateFailed,
                             "mysql schema version is newer than code | db_version={} "
                             "code_version={}",
                             db_version, code_version);
@@ -810,7 +813,8 @@ void MysqlDatabaseImpl::migrate() {
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_DB_MIGRATE_FAILED, "mysql migrate failed | error=\"{}\"", e.what());
+        throw Exception(dztrader::ErrorCode::DbMigrateFailed, "mysql migrate failed | error=\"{}\"",
+                        e.what());
     }
 }
 
@@ -826,20 +830,20 @@ MysqlSession::~MysqlSession() = default;
 const ResourceSchema& MysqlSession::require_schema(std::string_view collection) const {
     const ResourceSchema* schema = owner_->find_schema(collection);
     if (schema == nullptr) {
-        throw Exception(DZ_EC_DB_QUERY_FAILED, "collection not registered | collection={}",
-                        collection);
+        throw Exception(dztrader::ErrorCode::DbQueryFailed,
+                        "collection not registered | collection={}", collection);
     }
     return *schema;
 }
 
 void MysqlSession::begin_scope(Scope kind) {
     if (scope_ != Scope::None) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "scope already active");
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed, "scope already active");
     }
     const bool is_transaction = kind == Scope::Transaction;
     (void)conn_->run_text(
         is_transaction ? "START TRANSACTION" : "START TRANSACTION WITH CONSISTENT SNAPSHOT",
-        conn_->read_timeout(), DZ_EC_DB_TRANSACTION_FAILED,
+        conn_->read_timeout(), dztrader::ErrorCode::DbTransactionFailed,
         is_transaction ? "begin_transaction" : "begin_snapshot");
     scope_ = kind;
 }
@@ -849,13 +853,15 @@ void MysqlSession::end_scope(bool commit) {
         return;
     }
     if (commit) {
-        (void)conn_->run_text("COMMIT", conn_->read_timeout(), DZ_EC_DB_TRANSACTION_FAILED,
+        (void)conn_->run_text("COMMIT", conn_->read_timeout(),
+                              dztrader::ErrorCode::DbTransactionFailed,
                               "commit");  // 失败时保持 scope_, 由析构兜底回滚
         scope_ = Scope::None;
         return;
     }
     try {
-        (void)conn_->run_text("ROLLBACK", conn_->read_timeout(), DZ_EC_DB_TRANSACTION_FAILED,
+        (void)conn_->run_text("ROLLBACK", conn_->read_timeout(),
+                              dztrader::ErrorCode::DbTransactionFailed,
                               "rollback");  // 失败路径: 不抛 (调用方已在异常处理中)
     } catch (...) {
     }
@@ -864,10 +870,11 @@ void MysqlSession::end_scope(bool commit) {
 
 void MysqlSession::upsert(std::string_view collection, std::span<const Row> rows) {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "upsert inside snapshot is not allowed");
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
+                        "upsert inside snapshot is not allowed");
     }
     if (rows.empty()) {
         return;
@@ -881,7 +888,7 @@ void MysqlSession::upsert(std::string_view collection, std::span<const Row> rows
         }
         for (const Row& row : rows) {
             if (row.size() != schema.fields.size()) {
-                throw Exception(DZ_EC_DB_WRITE_FAILED,
+                throw Exception(dztrader::ErrorCode::DbWriteFailed,
                                 "row field count mismatch | collection={} expected={} actual={}",
                                 collection, schema.fields.size(), row.size());
             }
@@ -890,7 +897,7 @@ void MysqlSession::upsert(std::string_view collection, std::span<const Row> rows
                 params.add(row.values()[i], schema.fields[i], schema);
             }
             (void)conn_->run_prepared(sql, params.views(), conn_->write_timeout(),
-                                      DZ_EC_DB_WRITE_FAILED, "upsert");
+                                      dztrader::ErrorCode::DbWriteFailed, "upsert");
         }
         if (owned_scope) {
             end_scope(/*commit=*/true);
@@ -904,17 +911,18 @@ void MysqlSession::upsert(std::string_view collection, std::span<const Row> rows
         if (owned_scope) {
             end_scope(/*commit=*/false);
         }
-        throw Exception(DZ_EC_DB_WRITE_FAILED, "mysql upsert failed | collection={} error=\"{}\"",
-                        collection, e.what());
+        throw Exception(dztrader::ErrorCode::DbWriteFailed,
+                        "mysql upsert failed | collection={} error=\"{}\"", collection, e.what());
     }
 }
 
 uint64_t MysqlSession::remove(std::string_view collection, const Filter& filter) {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "remove inside snapshot is not allowed");
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
+                        "remove inside snapshot is not allowed");
     }
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
@@ -923,13 +931,13 @@ uint64_t MysqlSession::remove(std::string_view collection, const Filter& filter)
     internal::bind_filter_params(params, filter.conditions(), schema, compiled);
     const std::string sql = internal::build_delete_sql(schema, compiled, internal::kMysqlDialect);
     const boost::mysql::results result = conn_->run_prepared(
-        sql, params.views(), conn_->write_timeout(), DZ_EC_DB_WRITE_FAILED, "remove");
+        sql, params.views(), conn_->write_timeout(), dztrader::ErrorCode::DbWriteFailed, "remove");
     return static_cast<uint64_t>(result.affected_rows());
 }
 
-ResultSet MysqlSession::find(std::string_view collection,
-                             const Filter& filter,
-                             const FindOptions& options) {
+QueryResult MysqlSession::find(std::string_view collection,
+                               const Filter& filter,
+                               const FindOptions& options) {
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
         internal::compile_filter(filter.conditions(), schema, internal::kMysqlDialect);
@@ -944,7 +952,7 @@ ResultSet MysqlSession::find(std::string_view collection,
     const std::string sql = internal::build_select_sql(
         schema, compiled, options.sort, options.offset, options.limit, internal::kMysqlDialect);
     const boost::mysql::results result = conn_->run_prepared(
-        sql, params.views(), conn_->read_timeout(), DZ_EC_DB_QUERY_FAILED, "find");
+        sql, params.views(), conn_->read_timeout(), dztrader::ErrorCode::DbQueryFailed, "find");
     std::vector<Row> rows;
     rows.reserve(result.rows().size());
     for (const boost::mysql::row_view& row : result.rows()) {
@@ -956,10 +964,10 @@ ResultSet MysqlSession::find(std::string_view collection,
         }
         rows.emplace_back(std::move(values));
     }
-    return ResultSet(std::move(columns), std::move(rows));
+    return QueryResult(std::move(columns), std::move(rows));
 }
 
-ResultSet MysqlSession::aggregate(std::string_view collection, const Aggregation& aggregation) {
+QueryResult MysqlSession::aggregate(std::string_view collection, const Aggregation& aggregation) {
     const ResourceSchema& schema = require_schema(collection);
     const internal::CompiledFilter compiled =
         internal::compile_filter(aggregation.filter.conditions(), schema, internal::kMysqlDialect);
@@ -972,8 +980,9 @@ ResultSet MysqlSession::aggregate(std::string_view collection, const Aggregation
     for (const std::string& field_name : aggregation.group_by) {
         const FieldSchema* field = internal::find_field(schema, field_name);
         if (field == nullptr) {
-            throw Exception(DZ_EC_DB_QUERY_FAILED, "unknown group field | field={} collection={}",
-                            field_name, schema.name);
+            throw Exception(dztrader::ErrorCode::DbQueryFailed,
+                            "unknown group field | field={} collection={}", field_name,
+                            schema.name);
         }
         columns.push_back({std::string(field->name), field->type});
         value_types.push_back(field->type);
@@ -982,7 +991,7 @@ ResultSet MysqlSession::aggregate(std::string_view collection, const Aggregation
     if (aggregation.op != AggregateOp::Count) {
         const FieldSchema* field = internal::find_field(schema, aggregation.field);
         if (field == nullptr) {
-            throw Exception(DZ_EC_DB_QUERY_FAILED,
+            throw Exception(dztrader::ErrorCode::DbQueryFailed,
                             "unknown aggregate field | field={} collection={}", aggregation.field,
                             schema.name);
         }
@@ -994,8 +1003,9 @@ ResultSet MysqlSession::aggregate(std::string_view collection, const Aggregation
     const std::string sql = internal::build_aggregate_sql(
         schema, aggregation.op, aggregation.field, aggregation.group_by, compiled, aggregation.sort,
         internal::kMysqlDialect);
-    const boost::mysql::results result = conn_->run_prepared(
-        sql, params.views(), conn_->read_timeout(), DZ_EC_DB_QUERY_FAILED, "aggregate");
+    const boost::mysql::results result =
+        conn_->run_prepared(sql, params.views(), conn_->read_timeout(),
+                            dztrader::ErrorCode::DbQueryFailed, "aggregate");
     std::vector<Row> rows;
     rows.reserve(result.rows().size());
     for (const boost::mysql::row_view& row : result.rows()) {
@@ -1007,15 +1017,15 @@ ResultSet MysqlSession::aggregate(std::string_view collection, const Aggregation
         }
         rows.emplace_back(std::move(values));
     }
-    return ResultSet(std::move(columns), std::move(rows));
+    return QueryResult(std::move(columns), std::move(rows));
 }
 
 std::unique_ptr<Transaction> MysqlSession::begin_transaction() {
     if (read_only_) {
-        throw Exception(DZ_EC_PERMISSION_DENIED, "session is read-only");
+        throw Exception(dztrader::ErrorCode::PermissionDenied, "session is read-only");
     }
     if (scope_ == Scope::Snapshot) {
-        throw Exception(DZ_EC_PERMISSION_DENIED,
+        throw Exception(dztrader::ErrorCode::PermissionDenied,
                         "begin_transaction inside snapshot is not allowed");
     }
     begin_scope(Scope::Transaction);
@@ -1024,7 +1034,8 @@ std::unique_ptr<Transaction> MysqlSession::begin_transaction() {
 
 std::unique_ptr<Snapshot> MysqlSession::begin_snapshot() {
     if (!has(owner_->capabilities(), Capability::SnapshotRead)) {
-        throw Exception(DZ_EC_DB_UNSUPPORTED_CAPABILITY, "snapshot read is not supported");
+        throw Exception(dztrader::ErrorCode::DbUnsupportedCapability,
+                        "snapshot read is not supported");
     }
     begin_scope(Scope::Snapshot);
     return std::make_unique<MysqlSnapshot>(*this);
@@ -1042,7 +1053,7 @@ MysqlTransaction::~MysqlTransaction() {
 
 void MysqlTransaction::commit() {
     if (finished_) {
-        throw Exception(DZ_EC_DB_TRANSACTION_FAILED, "transaction already finished");
+        throw Exception(dztrader::ErrorCode::DbTransactionFailed, "transaction already finished");
     }
     session_->end_scope(/*commit=*/true);
     finished_ = true;  // 仅在 COMMIT 成功后失效句柄
@@ -1070,8 +1081,8 @@ MysqlSnapshot::~MysqlSnapshot() {
     }
 }
 
-std::unique_ptr<Database> open_mysql(const Config& config,
-                                     std::span<const ResourceSchema> schemas) {
+std::unique_ptr<DatabaseBackend> open_mysql(const Config& config,
+                                            std::span<const ResourceSchema> schemas) {
     return std::make_unique<MysqlDatabaseImpl>(internal::parse_mysql_options(config.options),
                                                schemas);
 }

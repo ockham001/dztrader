@@ -113,7 +113,7 @@ inline nlohmann::json LogConfig::default_cfg() {
 inline void LogConfig::rtn_log_config(shm::MultiWriter& event_writer) {
     // 始终全量当前 cfg_，无 error 字段（契约 log：RTN 始终全量、无 error 字段）
     // 非 const：写共享内存有副作用
-    write_ext_inst_json_obj(event_writer, DZ_FRAME_RTN_LOG_CONFIG, instance_id_, cfg_);
+    write_ext_inst_json_obj(event_writer, dztrader::FRAME_RTN_LOG_CONFIG, instance_id_, cfg_);
 }
 
 }  // namespace dztrader::platform
