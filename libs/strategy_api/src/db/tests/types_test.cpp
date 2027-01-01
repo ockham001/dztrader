@@ -68,8 +68,9 @@ TEST(DbTypesTest, RowGetAndTypeMismatch) {
 }
 
 TEST(DbTypesTest, ResultSetColumnIndex) {
-    ResultSet rs(std::vector<Column>{{"seq", ValueType::Int64}, {"account_id", ValueType::String}},
-                 std::vector<Row>{});
+    QueryResult rs(
+        std::vector<Column>{{"seq", ValueType::Int64}, {"account_id", ValueType::String}},
+        std::vector<Row>{});
     ASSERT_TRUE(rs.column_index("account_id").has_value());
     EXPECT_EQ(rs.column_index("account_id").value(), 1u);
     EXPECT_FALSE(rs.column_index("nope").has_value());

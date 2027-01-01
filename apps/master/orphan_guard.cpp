@@ -4,7 +4,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/date_time/date_time.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
@@ -38,8 +38,8 @@ void OrphanGuard::startup() {
     if (!std::filesystem::exists(lock_path_)) {
         std::ofstream ofs(lock_path_);
         if (!ofs) {
-            throw Exception(DZ_EC_MASTER_LOCK_FAILED, "lock file create failed | path={}",
-                            lock_path_.string());
+            throw Exception(dztrader::ErrorCode::MasterLockFailed,
+                            "lock file create failed | path={}", lock_path_.string());
         }
     }
 
@@ -47,12 +47,14 @@ void OrphanGuard::startup() {
         instance_lock_ =
             std::make_unique<boost::interprocess::file_lock>(lock_path_.string().c_str());
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_MASTER_LOCK_FAILED, "file_lock create failed | path={} error=\"{}\"",
-                        lock_path_.string(), e.what());
+        throw Exception(dztrader::ErrorCode::MasterLockFailed,
+                        "file_lock create failed | path={} error=\"{}\"", lock_path_.string(),
+                        e.what());
     }
 
     if (!instance_lock_->try_lock()) {
-        throw Exception(DZ_EC_MASTER_ALREADY_RUNNING, "another master instance is running");
+        throw Exception(dztrader::ErrorCode::MasterAlreadyRunning,
+                        "another master instance is running");
     }
     SPDLOG_INFO("instance lock acquired | path={}", lock_path_.string());
 
@@ -64,8 +66,9 @@ void OrphanGuard::startup() {
         db_->exec("PRAGMA busy_timeout=5000");
         init_db();
     } catch (const std::exception& e) {
-        throw Exception(DZ_EC_MASTER_DB_FAILED, "children db open failed | path={} error=\"{}\"",
-                        db_path_.string(), e.what());
+        throw Exception(dztrader::ErrorCode::MasterDbFailed,
+                        "children db open failed | path={} error=\"{}\"", db_path_.string(),
+                        e.what());
     }
 
     // 3. 清理残留子进程

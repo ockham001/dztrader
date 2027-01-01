@@ -224,18 +224,18 @@ protected:
         bool found = false;
         std::size_t frame_size = 0;
         uint32_t payload_size = 0;
-        platform::DzPasswordUpdateReq payload{};
+        platform::PasswordUpdateReq payload{};
     };
     CapturedRequest capture_request_frame() {
         CapturedRequest out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_PASSWORD_UPDATE_REQ) {
+            if (view.type() != dztrader::FRAME_TD_PASSWORD_UPDATE_REQ) {
                 continue;
             }
             const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
             out.payload = nlohmann::json::parse(begin, begin + view.ext_payload_size())
-                              .get<platform::DzPasswordUpdateReq>();
+                              .get<platform::PasswordUpdateReq>();
             out.frame_size = view.frame_size();
             out.payload_size = view.ext_payload_size();
             out.found = true;
@@ -271,8 +271,9 @@ protected:
             ADD_FAILURE() << "no password update frame was captured";
             return 0;
         }
-        // 无 instance_id 的 JSON ext 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-        EXPECT_EQ(frame.frame_size, sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+        // 无 instance_id 的 JSON ext 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+        EXPECT_EQ(frame.frame_size, sizeof(dztrader::FrameHeader) +
+                                        sizeof(dztrader::ExtFrameHeader) +
                                         static_cast<std::size_t>((frame.payload_size + 7u) & ~7u));
         EXPECT_EQ(frame.payload.account_id, "acc_a");
         EXPECT_EQ(frame.payload.password_type, expected_type);

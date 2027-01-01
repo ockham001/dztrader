@@ -48,7 +48,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dztrader/data_type.h>  // DzDirection / DzOrderId / DzVolume
+#include <dztrader/types.h>  // dztrader::Direction / dztrader::OrderId / dztrader::Volume
 
 namespace dztrader::ctp {
 
@@ -126,8 +126,8 @@ struct ComplianceAlert {
 /// 价格单独归一为整数 tick 数，四元组合在一起比较（`ComplianceOrderKey`）。
 struct ComplianceOrderKey {
     std::string instrument_id;
-    DzDirection direction = DZ_DIRECTION_UNKNOWN;
-    DzVolume volume = 0;
+    dztrader::Direction direction = dztrader::Direction::Unknown;
+    dztrader::Volume volume = 0;
     /// `price / price_tick` 四舍五入后的整数 tick 数（`price_tick <= 0` 时为 1e-6 定点）。
     std::int64_t price_ticks = 0;
 
@@ -142,8 +142,8 @@ struct ComplianceOrderKey {
 
 /// 构造一条判定键（价格按 {@link normalize_price_ticks} 归一）。
 [[nodiscard]] ComplianceOrderKey make_compliance_key(std::string_view instrument_id,
-                                                     DzDirection direction,
-                                                     DzVolume volume,
+                                                     dztrader::Direction direction,
+                                                     dztrader::Volume volume,
                                                      double price,
                                                      double price_tick);
 
@@ -153,14 +153,14 @@ struct ComplianceOrderKey {
 /// （AUTO 的父单开平保留 AUTO，不能用来分类重复开仓/平仓）。`price_tick` 取自合约表，
 /// 用于把价格归一成整数 tick 数。
 struct ComplianceOrderEvent {
-    /// 父单编号（`DzOrderReq.order_id`）：**同一父单自己的 leg 之间不算重复**。
+    /// 父单编号（`dztrader::OrderReq.order_id`）：**同一父单自己的 leg 之间不算重复**。
     /// 一笔 AUTO 拆出的「平昨 3 手 + 平今 3 手」两笔报文四元组可能完全相同，但它们是一次
     /// 用户指令拆出来的，判成「重复平仓」是假计数。因此重复判定按「不同父单之间」做
     /// （四元组全等 + 父单编号不同）。显式开平标志的单 leg 父单与本规则同义。
-    DzOrderId order_id = 0;
+    dztrader::OrderId order_id = 0;
     std::string_view instrument_id;
-    DzDirection direction = DZ_DIRECTION_UNKNOWN;
-    DzVolume volume = 0;
+    dztrader::Direction direction = dztrader::Direction::Unknown;
+    dztrader::Volume volume = 0;
     double price = 0.0;
     double price_tick = 0.0;
     /// true = 开仓 leg（计入重复开仓单）；false = 平仓类 leg（含平今/平昨，
@@ -202,14 +202,14 @@ public:
     /// @param order_id 被撤的父单编号（判定键由 `remember_cancel_key` 在下单时登记；
     ///   外部单没有登记 → 无法判重，只计数）
     /// @param legs_sent 本次实际发出的撤单报文数（0 = 不计数、不判重）
-    [[nodiscard]] std::vector<ComplianceAlert> on_cancel_sent(DzOrderId order_id,
+    [[nodiscard]] std::vector<ComplianceAlert> on_cancel_sent(dztrader::OrderId order_id,
                                                               std::int32_t legs_sent);
 
     /// 登记一个父单的重复撤单判定键（下单首次发送成功后由 `OrderManager` 调用一次）。
     ///
     /// 键 = 用户提交的**父单**四元组（合约 + 方向 + 委托数量 + 委托价格）：撤单请求本身
     /// 只带 `order_id`，四元组只能来自原委托。重复撤单 = 对四元组相同的委托再次撤单。
-    void remember_cancel_key(DzOrderId order_id, ComplianceOrderKey key);
+    void remember_cancel_key(dztrader::OrderId order_id, ComplianceOrderKey key);
 
     /// 日切清零（计数、重复集合、穿越标志、撤单判定键全部清空）。
     void reset();
@@ -246,13 +246,13 @@ private:
     // 重复报单判定：四元组 -> 首次见到它的父单编号。同一父单的多个 leg 命中同一个值
     // （不重复计数），不同父单命中同一四元组才算重复（见 ComplianceOrderEvent::order_id）。
     // 只在开关打开时插入；日切清空。
-    std::unordered_map<ComplianceOrderKey, DzOrderId, KeyHash> open_orders_;
-    std::unordered_map<ComplianceOrderKey, DzOrderId, KeyHash> close_orders_;
+    std::unordered_map<ComplianceOrderKey, dztrader::OrderId, KeyHash> open_orders_;
+    std::unordered_map<ComplianceOrderKey, dztrader::OrderId, KeyHash> close_orders_;
     /// 重复撤单判定键（一个父单的父单级四元组；判定按「对相同四元组的委托再次撤单」，
     /// 不按 leg 放大）。日切清空。
     std::unordered_set<ComplianceOrderKey, KeyHash> cancel_keys_;
     /// 父单编号 -> 重复撤单判定键（下单时登记；只保留当日，日切清空）。
-    std::unordered_map<DzOrderId, ComplianceOrderKey> cancel_key_by_order_;
+    std::unordered_map<dztrader::OrderId, ComplianceOrderKey> cancel_key_by_order_;
 };
 
 /// 计数器序列化（契约 td-status §2.3 的 `ext.compliance`）。

@@ -25,7 +25,7 @@ protected:
         // #645 起 `instruments` 住在行情库（trade.db 现为六张账户交易表，#739 加结算单、
         // #933 加转账流水）：本用例只测 SDK 私有 DB 层的编解码/投影，直接按行情域白名单
         // 建库；行情库路径由部署环境决定属 `db` 层测试之外（C API 侧见 `db_instruments_test`）。
-        database_ = dztrader::db::Database::open(
+        database_ = dztrader::db::DatabaseBackend::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", path_.string()}}},
             dztrader::db::market_schemas());
         database_->migrate();
@@ -39,7 +39,7 @@ protected:
         std::filesystem::remove(path_.string() + "-shm");
     }
     std::filesystem::path path_;
-    std::unique_ptr<dztrader::db::Database> database_;
+    std::unique_ptr<dztrader::db::DatabaseBackend> database_;
     std::unique_ptr<dztrader::db::Session> session_;
 };
 
@@ -122,7 +122,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsUnknownFieldThrows) {
         (void)strategy_api_internal::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject unknown field";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::InvalidParam);
         EXPECT_NE(std::string(e.what()).find("nope"), std::string::npos) << "error=" << e.what();
     }
 }
@@ -133,7 +133,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsDuplicateFieldThrows) {
         (void)strategy_api_internal::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject duplicate field";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::InvalidParam);
         EXPECT_NE(std::string(e.what()).find("price_tick"), std::string::npos)
             << "error=" << e.what();
     }
@@ -181,7 +181,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
     EXPECT_EQ(row.get<std::string>(14), "test_gateway");
 }
 
-/// 期权行的三列 + 哨兵日期（DzDate NA -> 文本哨兵，不落 1970-01-01）。
+/// 期权行的三列 + 哨兵日期（dztrader::Date NA -> 文本哨兵，不落 1970-01-01）。
 TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
     marketstore::InstrumentRecord r{};
     r.instrument_id = "SR509C4800";
@@ -190,9 +190,9 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
     r.contract_size = 10.0;
     r.step_size = 1.0;
     r.price_tick = 0.2;
-    r.list_date = 0;        // DzDate NA
-    r.last_trade_date = 0;  // DzDate NA
-    r.option_type = DZ_OPTION_PUT;
+    r.list_date = 0;        // dztrader::Date NA
+    r.last_trade_date = 0;  // dztrader::Date NA
+    r.option_type = static_cast<int32_t>(dztrader::OptionType::Put);
     r.option_strike = 4800.0;
     r.underlying_id = "SR509";
     r.updated_at = 1757923200123;

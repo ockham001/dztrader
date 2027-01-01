@@ -19,7 +19,7 @@
 #include <drogon/HttpResponse.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/platform/process.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -116,12 +116,12 @@ protected:
         return captured;
     }
 
-    /// 收集通道里全部 `DZ_FRAME_TD_REFRESH_REQ` 帧的 payload：`capture_ext_frame` 每次只排到
+    /// 收集通道里全部 `dztrader::FRAME_TD_REFRESH_REQ` 帧的 payload：`capture_ext_frame` 每次只排到
     /// 第一个匹配帧，多帧必须循环调用到 `found == false`。
     std::vector<nlohmann::json> captured_refresh_payloads() {
         std::vector<nlohmann::json> payloads;
-        for (auto frame = shm_.capture_ext_frame(DZ_FRAME_TD_REFRESH_REQ); frame.found;
-             frame = shm_.capture_ext_frame(DZ_FRAME_TD_REFRESH_REQ)) {
+        for (auto frame = shm_.capture_ext_frame(dztrader::FRAME_TD_REFRESH_REQ); frame.found;
+             frame = shm_.capture_ext_frame(dztrader::FRAME_TD_REFRESH_REQ)) {
             payloads.push_back(frame.payload);
         }
         return payloads;
@@ -143,7 +143,7 @@ TEST_F(TdRefreshControllerTest, DispatchesBasicJsonFrameForOnlineAccount) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
     // 契约 td-refresh：JSON ext 帧、无 instance_id，payload {account_id, request_id}。
-    const auto frame = shm_.capture_ext_frame(DZ_FRAME_TD_REFRESH_REQ);
+    const auto frame = shm_.capture_ext_frame(dztrader::FRAME_TD_REFRESH_REQ);
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.payload, (nlohmann::json{{"account_id", "acc_a"}, {"request_id", 0}}));
 }

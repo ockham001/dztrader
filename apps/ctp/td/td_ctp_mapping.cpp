@@ -43,23 +43,23 @@ void fill_account_id(char* field, std::size_t capacity, const std::string& accou
 }
 
 // ============================================================================
-// parse_ctp_time: "HH:MM:SS" -> 距午夜秒数
+// parse_ctp_time: "HH:MM:SS" -> 距午夜秒数 (dztrader::Time)
 // ============================================================================
 
-int32_t parse_ctp_time(const char* hh_mm_ss) noexcept {
+dztrader::Time parse_ctp_time(const char* hh_mm_ss) noexcept {
     if (hh_mm_ss == nullptr || hh_mm_ss[0] == '\0') {
-        return -1;
+        return dztrader::Time::INVALID;
     }
     // 严格 "HH:MM:SS" 格式, 长度必须 8
     if (std::strlen(hh_mm_ss) != 8) {
-        return -1;
+        return dztrader::Time::INVALID;
     }
     if (hh_mm_ss[2] != ':' || hh_mm_ss[5] != ':') {
-        return -1;
+        return dztrader::Time::INVALID;
     }
     for (int i : {0, 1, 3, 4, 6, 7}) {
         if (hh_mm_ss[i] < '0' || hh_mm_ss[i] > '9') {
-            return -1;
+            return dztrader::Time::INVALID;
         }
     }
 
@@ -68,29 +68,29 @@ int32_t parse_ctp_time(const char* hh_mm_ss) noexcept {
     int32_t ss = (hh_mm_ss[6] - '0') * 10 + (hh_mm_ss[7] - '0');
 
     if (hh >= 24 || mm >= 60 || ss >= 60) {
-        return -1;
+        return dztrader::Time::INVALID;
     }
-    return hh * 3600 + mm * 60 + ss;
+    return dztrader::Time{hh * 3600 + mm * 60 + ss};
 }
 
 // ============================================================================
-// parse_ctp_date: "YYYYMMDD" -> 距纪元天数 (DzDate)
-// 哨兵: DZ_DATE_NA(0) 表示无效/未提供 (POD 零初始化即 NA, 安全缺省)。
+// parse_ctp_date: "YYYYMMDD" -> 距纪元天数 (dztrader::Date)
+// 哨兵: dztrader::Date::INVALID (0) 表示无效/未提供 (POD 零初始化即 NA, 安全缺省)。
 // 注意: "19700101" 合法解析结果也是 0, 与哨兵重合 — 业务上不存在 1970 年真实交易日期,
-// 该输入视同 NA 是设计决策而非缺陷 (见 struct.h DZ_DATE_NA 注释)。
-// 注意 parse_ctp_time 仍以 -1 为哨兵 (0 秒是合法值), 两者语义独立, 勿统一。
+// 该输入视同 NA 是设计决策而非缺陷 (见 date.h Date::INVALID 注释)。
+// 注意 parse_ctp_time 仍以 Time::INVALID(-1) 为哨兵 (0 秒是合法值), 两者语义独立, 勿统一。
 // ============================================================================
 
-int32_t parse_ctp_date(const char* yyyymmdd) noexcept {
+dztrader::Date parse_ctp_date(const char* yyyymmdd) noexcept {
     if (yyyymmdd == nullptr || yyyymmdd[0] == '\0') {
-        return DZ_DATE_NA;
+        return dztrader::Date::INVALID;
     }
     if (std::strlen(yyyymmdd) != 8) {
-        return DZ_DATE_NA;
+        return dztrader::Date::INVALID;
     }
     for (int i = 0; i < 8; ++i) {
         if (yyyymmdd[i] < '0' || yyyymmdd[i] > '9') {
-            return DZ_DATE_NA;
+            return dztrader::Date::INVALID;
         }
     }
 
@@ -101,54 +101,54 @@ int32_t parse_ctp_date(const char* yyyymmdd) noexcept {
 
     // Date::from_year_month_day 会校验 y/m/d 范围, 失败抛异常
     try {
-        return Date::from_year_month_day(y, m, d).days_since_epoch();
+        return Date::from_year_month_day(y, m, d);
     } catch (...) {
-        return DZ_DATE_NA;
+        return dztrader::Date::INVALID;
     }
 }
 
 // ============================================================================
-// STATUS_CTP2VT: CTP OrderStatus -> DzOrderStatus
+// STATUS_CTP2VT: CTP OrderStatus -> dztrader::OrderStatus
 // ============================================================================
 
-DzOrderStatus STATUS_CTP2VT(char ctp_status, UnknownEnumSink* unknown) noexcept {
+dztrader::OrderStatus STATUS_CTP2VT(char ctp_status, UnknownEnumSink* unknown) noexcept {
     switch (ctp_status) {
         case THOST_FTDC_OST_AllTraded:
-            return DZ_ORDER_ALL_TRADED;  // '0'
+            return dztrader::OrderStatus::AllTraded;  // '0'
         case THOST_FTDC_OST_PartTradedQueueing:
-            return DZ_ORDER_PART_TRADED;  // '1'
+            return dztrader::OrderStatus::PartTraded;  // '1'
         case THOST_FTDC_OST_PartTradedNotQueueing:
-            return DZ_ORDER_PART_TRADED;  // '2'
+            return dztrader::OrderStatus::PartTraded;  // '2'
         case THOST_FTDC_OST_NoTradeQueueing:
-            return DZ_ORDER_NOT_TRADED;  // '3'
+            return dztrader::OrderStatus::NotTraded;  // '3'
         case THOST_FTDC_OST_NoTradeNotQueueing:
-            return DZ_ORDER_CANCELLED;  // '4'
+            return dztrader::OrderStatus::Cancelled;  // '4'
         case THOST_FTDC_OST_Canceled:
-            return DZ_ORDER_CANCELLED;  // '5'
+            return dztrader::OrderStatus::Cancelled;  // '5'
         case THOST_FTDC_OST_NotTouched:
-            return DZ_ORDER_NOT_TRADED;  // 'b'
+            return dztrader::OrderStatus::NotTraded;  // 'b'
         case THOST_FTDC_OST_Touched:
-            return DZ_ORDER_PART_TRADED;  // 'c'
+            return dztrader::OrderStatus::PartTraded;  // 'c'
         case THOST_FTDC_OST_Unknown:
-            return DZ_ORDER_SUBMITTING;  // 'a' 柜台自报「未知」, 语义即等待下次回报
+            return dztrader::OrderStatus::Submitting;  // 'a' 柜台自报「未知」, 语义即等待下次回报
         default:
             // 编译期防线对本函数无效 (CTP 侧是 char 字面量, -Wswitch 永不生效),
             // 只能运行期暴露: 返回 UNKNOWN 交给调用方上报, 绝不猜成某个真实状态.
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryOrderStatus, ctp_status);
             }
-            return DZ_ORDER_UNKNOWN;
+            return dztrader::OrderStatus::Unknown;
     }
 }
 
 // ============================================================================
-// ORDERTYPE_VT2CTP: DzPriceType -> CTP 价格类型三元组
+// ORDERTYPE_VT2CTP: dztrader::PriceType -> CTP 价格类型三元组
 // ============================================================================
 
-std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
+std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(dztrader::PriceType t) noexcept {
     OrderTypeTriplet r{};
     switch (t) {
-        case DZ_PRICE_LIMIT:
+        case dztrader::PriceType::Limit:
             // GFD 只支持「任何数量」(#559): 「当日有效 + 最小数量(MV)」不是交易所支持的
             // 组合, 会让每一笔限价单被交易所拒绝 (`79:已撤单报单被拒绝SHFE:不被支持的报单
             // 类型`), 委托直接落成已撤、且没有 OrderSysID.
@@ -159,18 +159,18 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
             r.time_condition = THOST_FTDC_TC_GFD;
             r.volume_condition = THOST_FTDC_VC_AV;  // 任何数量 (允许部分成交)
             break;
-        case DZ_PRICE_MARKET:
+        case dztrader::PriceType::Market:
             r.limit_price_type = THOST_FTDC_OPT_AnyPrice;
             r.time_condition = THOST_FTDC_TC_IOC;
             r.volume_condition = THOST_FTDC_VC_AV;
             break;
-        case DZ_PRICE_FAK:
+        case dztrader::PriceType::Fak:
             // FAK = 立即成交剩余撤销: IOC + 最小数量 (MinVolume 配合 to_input_order_field 设 1)
             r.limit_price_type = THOST_FTDC_OPT_LimitPrice;
             r.time_condition = THOST_FTDC_TC_IOC;
             r.volume_condition = THOST_FTDC_VC_MV;
             break;
-        case DZ_PRICE_FOK:
+        case dztrader::PriceType::Fok:
             // CTP 无 FOK 时间条件, 用 IOC + CV(全部数量) + MinVolume=VolumeTotalOriginal 模拟
             r.limit_price_type = THOST_FTDC_OPT_LimitPrice;
             r.time_condition = THOST_FTDC_TC_IOC;
@@ -185,11 +185,11 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
 }
 
 // ============================================================================
-// to_input_order_field: DzOrderReq + ctx -> CThostFtdcInputOrderField
+// to_input_order_field: dztrader::OrderReq + ctx -> CThostFtdcInputOrderField
 // ============================================================================
 
 std::optional<CThostFtdcInputOrderField> to_input_order_field(
-    const DzOrderReq& req, const OrderBuildContext& ctx) noexcept {
+    const dztrader::OrderReq& req, const OrderBuildContext& ctx) noexcept {
     CThostFtdcInputOrderField f{};
 
     // 标识字段（InvestorID 与 UserID 同源，统一走 fill_account_id，见文件顶部账户身份段）
@@ -206,10 +206,10 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
     // 其余取值 (含 NET/UNKNOWN) 返回失败: 报单方向只有买/卖两种, 兜成 Sell 会把一张
     // 「方向读不懂」的单当成卖单发给交易所. 由调用方本地拒单.
     switch (req.direction) {
-        case DZ_DIRECTION_LONG:
+        case dztrader::Direction::Long:
             f.Direction = THOST_FTDC_D_Buy;
             break;
-        case DZ_DIRECTION_SHORT:
+        case dztrader::Direction::Short:
             f.Direction = THOST_FTDC_D_Sell;
             break;
         default:
@@ -219,16 +219,16 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
     // 开平标志: CombOffsetFlag[0]. 未知开平不得兜成 Open —— 那会把平仓单变成开仓单,
     // 凭空放大敞口; 返回失败由调用方本地拒单.
     switch (req.position_effect) {
-        case DZ_POSITION_EFFECT_OPEN:
+        case dztrader::PositionEffect::Open:
             f.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
             break;
-        case DZ_POSITION_EFFECT_CLOSE:
+        case dztrader::PositionEffect::Close:
             f.CombOffsetFlag[0] = THOST_FTDC_OF_Close;
             break;
-        case DZ_POSITION_EFFECT_CLOSE_TODAY:
+        case dztrader::PositionEffect::CloseToday:
             f.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
             break;
-        case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
+        case dztrader::PositionEffect::CloseYesterday:
             f.CombOffsetFlag[0] = THOST_FTDC_OF_CloseYesterday;
             break;
         default:
@@ -250,7 +250,7 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
 
     // MinVolume: FOK 用 volume 模拟"全部成交否则撤销"; FAK 需 1 (最小数量);
     // AV (限价/市价) 下该字段无意义, 填 1 —— 实盘验证无害 (#559).
-    if (req.price_type == DZ_PRICE_FOK) {
+    if (req.price_type == dztrader::PriceType::Fok) {
         f.MinVolume = req.volume;
     } else {
         f.MinVolume = 1;
@@ -327,7 +327,7 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
                             UnknownEnumSink* unknown) noexcept {
     OrderRecord r{};
 
-    // ---- base (DzOrderReport) ----
+    // ---- base (dztrader::OrderReport) ----
     r.base.order_id = 0;  // 留 0, OrderManager 查 OrderRefMap 后填
     // strategy_id 留空, OrderManager 后填
     copy_to_dz(r.base.instrument_id, o.InstrumentID);
@@ -338,54 +338,54 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     // 编译期防线对本函数无效 (CTP 侧是 char 字面量, -Wswitch 永不生效), 只能运行期暴露.
     switch (o.Direction) {
         case THOST_FTDC_D_Buy:
-            r.base.direction = DZ_DIRECTION_LONG;
+            r.base.direction = dztrader::Direction::Long;
             break;
         case THOST_FTDC_D_Sell:
-            r.base.direction = DZ_DIRECTION_SHORT;
+            r.base.direction = dztrader::Direction::Short;
             break;
         default:
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryDirection, o.Direction);
             }
-            r.base.direction = DZ_DIRECTION_UNKNOWN;
+            r.base.direction = dztrader::Direction::Unknown;
             break;
     }
 
     // 开平标志 (CombOffsetFlag[0]). 未知值不得兜成 OPEN (平仓成交记成开仓会放大敞口).
     switch (o.CombOffsetFlag[0]) {
         case THOST_FTDC_OF_Open:
-            r.base.position_effect = DZ_POSITION_EFFECT_OPEN;
+            r.base.position_effect = dztrader::PositionEffect::Open;
             break;
         case THOST_FTDC_OF_Close:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE;
+            r.base.position_effect = dztrader::PositionEffect::Close;
             break;
         case THOST_FTDC_OF_CloseToday:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY;
+            r.base.position_effect = dztrader::PositionEffect::CloseToday;
             break;
         case THOST_FTDC_OF_CloseYesterday:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+            r.base.position_effect = dztrader::PositionEffect::CloseYesterday;
             break;
         default:
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryPositionEffect, o.CombOffsetFlag[0]);
             }
-            r.base.position_effect = DZ_POSITION_EFFECT_UNKNOWN;
+            r.base.position_effect = dztrader::PositionEffect::Unknown;
             break;
     }
 
     // 价格类型: 由 OrderPriceType 反推 (FAK/FOK 在 OrderField 中无独立标志, 一律归为 LIMIT)
     switch (o.OrderPriceType) {
         case THOST_FTDC_OPT_AnyPrice:
-            r.base.price_type = DZ_PRICE_MARKET;
+            r.base.price_type = dztrader::PriceType::Market;
             break;
         case THOST_FTDC_OPT_LimitPrice:
-            r.base.price_type = DZ_PRICE_LIMIT;
+            r.base.price_type = dztrader::PriceType::Limit;
             break;
         default:
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryPriceType, o.OrderPriceType);
             }
-            r.base.price_type = DZ_PRICE_UNKNOWN;
+            r.base.price_type = dztrader::PriceType::Unknown;
             break;
     }
 
@@ -393,7 +393,7 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     r.base.price = o.LimitPrice;
     r.base.volume = o.VolumeTotalOriginal;
     r.base.volume_traded = o.VolumeTraded;
-    r.base.date = trading_day;
+    r.base.date = dztrader::Date{trading_day};
     r.base.time = parse_ctp_time(o.InsertTime);
 
     // ---- CTP 扩展字段 ----
@@ -407,7 +407,7 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     r.volume_canceled = 0;  // 留 0, OrderManager 在 on_rtn_order 中推导
     r.error_id = 0;         // OnRtnOrder 不带 ErrorID, 留 0; 拒单场景由 OnErrRtnOrderInsert 填
 
-    // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
+    // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 dztrader::Date 距纪元天数转换)
     // Date 的 year/month/day 均为 constexpr noexcept, 安全用于 noexcept 函数
     {
         dztrader::Date d{trading_day};
@@ -423,8 +423,8 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     // 会让同一行的 insert_time 与 update_time 分属两天. 会话交易日只有登录响应一个来源
     // (见 AccountSession::on_rsp_user_login), 这里与 base.date / trading_day[9] 同源.
     int64_t day_secs = static_cast<int64_t>(trading_day) * 86400;
-    int32_t insert_secs = parse_ctp_time(o.InsertTime);
-    int32_t update_secs = parse_ctp_time(o.UpdateTime);
+    int32_t insert_secs = parse_ctp_time(o.InsertTime).seconds_since_midnight();
+    int32_t update_secs = parse_ctp_time(o.UpdateTime).seconds_since_midnight();
     r.insert_time = (insert_secs >= 0) ? day_secs + insert_secs : 0;
     r.update_time = (update_secs >= 0) ? day_secs + update_secs : 0;
 
@@ -441,7 +441,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             UnknownEnumSink* unknown) noexcept {
     TradeRecord r{};
 
-    // ---- base (DzTradeReport) ----
+    // ---- base (dztrader::TradeReport) ----
     r.base.order_id = 0;  // 留 0, OrderManager 后填
     copy_to_dz(r.base.instrument_id, t.InstrumentID);
     copy_to_dz(r.base.account_id, account_id.c_str());
@@ -451,43 +451,43 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     // 买卖方向: 未知方向不得猜成 SHORT (同 to_order_record, 净敞口符号不得反向).
     switch (t.Direction) {
         case THOST_FTDC_D_Buy:
-            r.base.direction = DZ_DIRECTION_LONG;
+            r.base.direction = dztrader::Direction::Long;
             break;
         case THOST_FTDC_D_Sell:
-            r.base.direction = DZ_DIRECTION_SHORT;
+            r.base.direction = dztrader::Direction::Short;
             break;
         default:
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryDirection, t.Direction);
             }
-            r.base.direction = DZ_DIRECTION_UNKNOWN;
+            r.base.direction = dztrader::Direction::Unknown;
             break;
     }
     // 未知开平标志不得兜成 OPEN: 平仓成交记成开仓会让持仓凭空放大.
     switch (t.OffsetFlag) {
         case THOST_FTDC_OF_Open:
-            r.base.position_effect = DZ_POSITION_EFFECT_OPEN;
+            r.base.position_effect = dztrader::PositionEffect::Open;
             break;
         case THOST_FTDC_OF_Close:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE;
+            r.base.position_effect = dztrader::PositionEffect::Close;
             break;
         case THOST_FTDC_OF_CloseToday:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY;
+            r.base.position_effect = dztrader::PositionEffect::CloseToday;
             break;
         case THOST_FTDC_OF_CloseYesterday:
-            r.base.position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+            r.base.position_effect = dztrader::PositionEffect::CloseYesterday;
             break;
         default:
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryPositionEffect, t.OffsetFlag);
             }
-            r.base.position_effect = DZ_POSITION_EFFECT_UNKNOWN;
+            r.base.position_effect = dztrader::PositionEffect::Unknown;
             break;
     }
 
     r.base.price = t.Price;
     r.base.volume = t.Volume;
-    r.base.date = trading_day;
+    r.base.date = dztrader::Date{trading_day};
     r.base.time = parse_ctp_time(t.TradeTime);
 
     // ---- CTP 扩展字段 ----
@@ -498,7 +498,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     r.broker_order_seq = t.BrokerOrderSeq;
     r.sequence_no = t.SequenceNo;
 
-    // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
+    // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 dztrader::Date 距纪元天数转换)
     {
         dztrader::Date d{trading_day};
         auto* end = std::format_to_n(r.trading_day, sizeof(r.trading_day) - 1, "{:04d}{:02d}{:02d}",
@@ -516,61 +516,61 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
 
 namespace {
 
-/// CTP OptionsType -> DZ_OPTION_* (0=非期权).
+/// CTP OptionsType -> dztrader::OptionType (0=非期权).
 /// 这里刻意保持 `default -> 0` 而不是引入「未知」取值, 理由（#367 审查 F11 复核结论）:
 /// - CTP 只定义了两个取值 (CallOptions '1' / PutOptions '2'); **非期权合约（绝大多数）**
 ///   的 OptionsType 本就既不是 '1' 也不是 '2', 返回 0 对它们是正确答案而不是兜底猜测.
-/// - `DzOptionType` 只有 PUT(-1)/CALL(1), 0 是契约与 DB 列明文的「非期权」, 没有第三个合法
+/// - `dztrader::OptionType` 只有 PUT(-1)/CALL(1), 0 是契约与 DB 列明文的「非期权」, 没有第三个合法
 ///   取值可用; 新增 UNKNOWN 要同时改策略可见头文件、DB 表示、契约与前端, 属独立票.
 /// - 信息不会丢失: 是否期权由 `product_class`（option）独立表达, 读端不会因为
 ///   option_type=0 就把一张期权当成期货.
 int32_t option_type_from_ctp(TThostFtdcOptionsTypeType type) noexcept {
     switch (type) {
         case THOST_FTDC_CP_CallOptions:
-            return DZ_OPTION_CALL;  // 1
+            return static_cast<int32_t>(dztrader::OptionType::Call);  // 1
         case THOST_FTDC_CP_PutOptions:
-            return DZ_OPTION_PUT;  // -1
+            return static_cast<int32_t>(dztrader::OptionType::Put);  // -1
         default:
             return 0;  // 非期权
     }
 }
 
-/// `DzProductClass` -> DB `product_class` 文本（契约 instrument §6 的 18 值小写蛇形）。
+/// `dztrader::ProductClass` -> DB `product_class` 文本（契约 instrument §6 的 18 值小写蛇形）。
 /// C++ 枚举当前只能产生 16 个值；`swap` 是字典预留值（当前无网关产生），写端取值域校验
 /// 认它，但不从任何枚举映射出来。
-std::string product_class_text(int32_t product_class) {
+std::string product_class_text(dztrader::ProductClass product_class) {
     switch (product_class) {
-        case DZ_PRODUCT_FUTURES:
+        case dztrader::ProductClass::Futures:
             return "futures";
-        case DZ_PRODUCT_OPTION:
+        case dztrader::ProductClass::Option:
             return "option";
-        case DZ_PRODUCT_PERPETUAL:
+        case dztrader::ProductClass::Perpetual:
             return "perpetual";
-        case DZ_PRODUCT_SPREAD:
+        case dztrader::ProductClass::Spread:
             return "spread";
-        case DZ_PRODUCT_EQUITY:
+        case dztrader::ProductClass::Equity:
             return "equity";
-        case DZ_PRODUCT_ETF:
+        case dztrader::ProductClass::Etf:
             return "etf";
-        case DZ_PRODUCT_FUND:
+        case dztrader::ProductClass::Fund:
             return "fund";
-        case DZ_PRODUCT_BOND:
+        case dztrader::ProductClass::Bond:
             return "bond";
-        case DZ_PRODUCT_CB:
+        case dztrader::ProductClass::Cb:
             return "cb";
-        case DZ_PRODUCT_WARRANT:
+        case dztrader::ProductClass::Warrant:
             return "warrant";
-        case DZ_PRODUCT_INDEX:
+        case dztrader::ProductClass::Index:
             return "index";
-        case DZ_PRODUCT_FOREX:
+        case dztrader::ProductClass::Forex:
             return "forex";
-        case DZ_PRODUCT_SPOT:
+        case dztrader::ProductClass::Spot:
             return "spot";
-        case DZ_PRODUCT_CFD:
+        case dztrader::ProductClass::Cfd:
             return "cfd";
-        case DZ_PRODUCT_TAS:
+        case dztrader::ProductClass::Tas:
             return "tas";
-        case DZ_PRODUCT_UNKNOWN:
+        case dztrader::ProductClass::Unknown:
             return "unknown";
     }
     // 未知枚举值按字典兜底值 unknown（数据质量由写端取值域校验兜底，不在此处猜测）。
@@ -595,21 +595,21 @@ std::string platform_instrument_id(std::string_view native_id, std::string_view 
 int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept {
     switch (pc) {
         case THOST_FTDC_PC_Futures:
-            return DZ_PRODUCT_FUTURES;
+            return static_cast<int32_t>(dztrader::ProductClass::Futures);
         case THOST_FTDC_PC_Options:
-            return DZ_PRODUCT_OPTION;
+            return static_cast<int32_t>(dztrader::ProductClass::Option);
         case THOST_FTDC_PC_SpotOption:
-            return DZ_PRODUCT_OPTION;
+            return static_cast<int32_t>(dztrader::ProductClass::Option);
         case THOST_FTDC_PC_Combination:
-            return DZ_PRODUCT_SPREAD;
+            return static_cast<int32_t>(dztrader::ProductClass::Spread);
         case THOST_FTDC_PC_Spot:
-            return DZ_PRODUCT_SPOT;
+            return static_cast<int32_t>(dztrader::ProductClass::Spot);
         case THOST_FTDC_PC_TAS:
             // #581 / ADR 0069 决策 11: TAS 单列, 不与「未识别」混成一个原因 ——
             // AUTO 的拒单原因必须能区分「认识但不支持自动拆」与「读不懂这是什么合约」。
-            return DZ_PRODUCT_TAS;
+            return static_cast<int32_t>(dztrader::ProductClass::Tas);
         default:
-            return DZ_PRODUCT_UNKNOWN;
+            return static_cast<int32_t>(dztrader::ProductClass::Unknown);
     }
 }
 
@@ -618,15 +618,16 @@ marketstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentFie
     r.instrument_id = platform_instrument_id(f.InstrumentID, f.ExchangeID);
     r.exchange_id = f.ExchangeID;
     r.instrument_name = dztrader::to_utf8_from_gbk(f.InstrumentName);
-    r.product_class = product_class_text(product_class_from_ctp(f.ProductClass));
+    r.product_class = product_class_text(
+        static_cast<dztrader::ProductClass>(product_class_from_ctp(f.ProductClass)));
     r.product_id = f.ProductID;
     r.contract_size = static_cast<double>(f.VolumeMultiple);
     r.step_size = 1.0;  // CTP: 1 手 = 1 原生单位
     r.price_tick = f.PriceTick;
-    r.list_date = parse_ctp_date(f.OpenDate);
+    r.list_date = parse_ctp_date(f.OpenDate).days_since_epoch();
     // CTP 只给一个到期字段 ExpireDate，实盘核对为**最后交易日**（契约 §11 已结案）；
     // 真正的摘牌日在最后交易日之后、没有任何柜台下发。
-    r.last_trade_date = parse_ctp_date(f.ExpireDate);
+    r.last_trade_date = parse_ctp_date(f.ExpireDate).days_since_epoch();
     r.option_type = option_type_from_ctp(f.OptionsType);
     r.option_strike = f.StrikePrice;
     // 标的也用平台命名空间（契约 §5：underlying_id 是平台 instrument_id，商品期权要能与
@@ -656,7 +657,7 @@ InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept
     b.max_limit_order_volume = f.MaxLimitOrderVolume;
     b.min_market_order_volume = f.MinMarketOrderVolume;
     b.max_market_order_volume = f.MaxMarketOrderVolume;
-    b.product_class = static_cast<DzProductClass>(product_class_from_ctp(f.ProductClass));
+    b.product_class = static_cast<dztrader::ProductClass>(product_class_from_ctp(f.ProductClass));
     b.is_trading = f.IsTrading != 0;  // CTP TThostFtdcBoolType: 1 = 当前可交易
     // ADR 0069 决策 6: 交易所能力在装载时算一次; 下单路径只读这个 bool。
     // 白名单谓词在 td_position.h 单一真相源, 与本地持仓扣减共用 (避免两处硬写漂移)。
@@ -665,13 +666,13 @@ InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept
 }
 
 // ============================================================================
-// to_dz_trading_account: CTP TradingAccountField -> DzTradingAccount
+// to_dz_trading_account: CTP TradingAccountField -> dztrader::TradingAccount
 // ============================================================================
 
-DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
-                                       const std::string& account_id,
-                                       int32_t trading_day) noexcept {
-    DzTradingAccount r{};
+dztrader::TradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
+                                               const std::string& account_id,
+                                               int32_t trading_day) noexcept {
+    dztrader::TradingAccount r{};
 
     copy_to_dz(r.account_id, account_id.c_str());
     r.balance = a.Balance;
@@ -682,21 +683,21 @@ DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
     r.withdraw_quota = a.WithdrawQuota;
     r.deposit = a.Deposit;
     r.withdraw = a.Withdraw;
-    r.date = trading_day;
+    r.date = dztrader::Date{trading_day};
 
     return r;
 }
 
 // ============================================================================
-// to_dz_position: CTP InvestorPositionField -> DzPositionInfo
+// to_dz_position: CTP InvestorPositionField -> dztrader::PositionInfo
 // ============================================================================
 
-std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionField& p,
-                                             const std::string& account_id,
-                                             int32_t trading_day,
-                                             double volume_multiple,
-                                             UnknownEnumSink* unknown) noexcept {
-    DzPositionInfo r{};
+std::optional<dztrader::PositionInfo> to_dz_position(const CThostFtdcInvestorPositionField& p,
+                                                     const std::string& account_id,
+                                                     int32_t trading_day,
+                                                     double volume_multiple,
+                                                     UnknownEnumSink* unknown) noexcept {
+    dztrader::PositionInfo r{};
 
     copy_to_dz(r.instrument_id, p.InstrumentID);
     copy_to_dz(r.exchange_id, p.ExchangeID);
@@ -710,10 +711,10 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
     // 真正读不懂的码返回 UNKNOWN —— 兜成 LONG 会把空头写成多头, 净敞口符号反向.
     switch (p.PosiDirection) {
         case THOST_FTDC_PD_Short:
-            r.direction = DZ_DIRECTION_SHORT;
+            r.direction = dztrader::Direction::Short;
             break;
         case THOST_FTDC_PD_Long:
-            r.direction = DZ_DIRECTION_LONG;
+            r.direction = dztrader::Direction::Long;
             break;
         case THOST_FTDC_PD_Net:
             return std::nullopt;
@@ -721,7 +722,7 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
             if (unknown != nullptr) {
                 unknown->add(kUnknownCategoryDirection, p.PosiDirection);
             }
-            r.direction = DZ_DIRECTION_UNKNOWN;
+            r.direction = dztrader::Direction::Unknown;
             break;
     }
 
@@ -756,7 +757,7 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
     const int64_t today_volume = std::clamp<int64_t>(p.TodayPosition, 0, volume);
     r.today_volume = today_volume;
     r.yd_volume = volume - today_volume;
-    r.date = trading_day;
+    r.date = dztrader::Date{trading_day};
 
     return r;
 }
@@ -800,9 +801,9 @@ std::string single_ctp_char_string(char field) {
     return c == '\0' ? std::string() : std::string(1, c);
 }
 
-/// 8 位日历日文本是否合法 YYYYMMDD（parse_ctp_date 非 DZ_DATE_NA 即合法）。
+/// 8 位日历日文本是否合法 YYYYMMDD（parse_ctp_date 非 dztrader::Date::INVALID 即合法）。
 bool is_valid_8digit_date(const std::string& text) noexcept {
-    return text.size() == 8 && parse_ctp_date(text.c_str()) != DZ_DATE_NA;
+    return text.size() == 8 && parse_ctp_date(text.c_str()) != dztrader::Date::INVALID;
 }
 
 /// TradeCode -> direction（in / out / unknown；#933 设计 §1）。
@@ -849,7 +850,7 @@ std::optional<TransferSerialRecord> to_transfer_serial_record(
 
     TransferSerialRecord rec{};
     copy_string(rec.date, date.c_str(), /*truncate=*/true);
-    rec.time = parse_ctp_time(f.TradeTime);
+    rec.time = parse_ctp_time(f.TradeTime).seconds_since_midnight();
     rec.direction = transfer_direction_from_trade_code(trim_ctp_string(f.TradeCode));
     rec.amount = f.TradeAmount;
     rec.status = transfer_status_from_availability(f.AvailabilityFlag);

@@ -21,10 +21,10 @@
  */
 import { utf8Bytes } from './byteLength'
 
-/** 手工单默认且唯一合法的保留策略 ID（`DZ_STRATEGY_ID_MANUAL` 的前端对照） */
+/** 手工单默认且唯一合法的保留策略 ID（`platform::STRATEGY_ID_MANUAL` 的前端对照） */
 export const MANUAL_STRATEGY_ID = '/manual'
 
-/** 策略 ID 上限 = `sizeof(DzStrategyId) - 1`（63 字节） */
+/** 策略 ID 上限 = `sizeof(StrategyId) - 1`（63 字节） */
 export const STRATEGY_ID_MAX_BYTES = 63
 
 /** 合法但未匹配已注册策略时的即时提示（契约 rest §4 / webui-ws §5 第 27 条，精确文本） */

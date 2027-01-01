@@ -5,7 +5,7 @@
 #include <dztrader/platform/log_config.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/shm/frame_view.h>
 
@@ -157,7 +157,7 @@ void ShmManager::create_md_channel(std::string_view source_name) {
                 }
             }
             if (!bound_names.empty()) {
-                throw Exception(DZ_EC_SHM_CREATE_FAILED,
+                throw Exception(dztrader::ErrorCode::ShmCreateFailed,
                                 "page_size change rejected, running strategies bound to source | "
                                 "source={} page_size_old={} page_size_new={} strategies=[{}]",
                                 source_name, it->second.last_page_size, page_size, bound_names);

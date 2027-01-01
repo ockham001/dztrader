@@ -331,7 +331,7 @@ TEST_F(TdGatewayControllerTest, StartUnregisteredWithScannedExeWritesStartFrameW
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "start must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Start");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "dztd_ctp");
@@ -349,7 +349,7 @@ TEST_F(TdGatewayControllerTest, StartRegisteredStoppedWritesStartFrameWithoutCon
     auto resp = invoke(&TdGatewayCtrl::start, admin_req(), std::string("dztd_ctp"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Start");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "dztd_ctp");
@@ -365,7 +365,7 @@ TEST_F(TdGatewayControllerTest, StartEmptyDisplayNameDoesNotCarryPatch) {
         invoke(&TdGatewayCtrl::start, admin_req(R"({"display_name":""})"), std::string("dztd_ctp"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found);
     EXPECT_FALSE(cap.payload.contains("config"))
         << "empty display_name means 'not provided', not 'clear config'";
@@ -436,7 +436,7 @@ TEST_F(TdGatewayControllerTest, StopRegisteredWritesStopFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "stop must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Stop");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "dztd_ctp");
@@ -530,7 +530,7 @@ TEST_F(TdGatewayControllerTest, RemoveNoAccountsWritesRemoveFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "remove must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Remove");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "dztd_ctp");
@@ -565,7 +565,7 @@ TEST_F(TdGatewayControllerTest, RemoveIgnoresAccountsOfOtherGateway) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK)
         << "guard must be per-gateway: another gateway's accounts must not block removal";
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Remove");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "dztd_ctp");
@@ -761,7 +761,7 @@ TEST_F(TdGatewayControllerTest, AutoLoginPutDispatchesSetAutoLoginFrame) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_AUTO_LOGIN, "dztd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_AUTO_LOGIN, "dztd_ctp");
     ASSERT_TRUE(cap.found) << "SET_AUTO_LOGIN must be dispatched to the gateway";
     EXPECT_EQ(cap.payload, nlohmann::json({{"enabled", false}}));
 }

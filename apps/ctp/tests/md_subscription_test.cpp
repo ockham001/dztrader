@@ -38,16 +38,16 @@ protected:
 
     /// 发 QUERY_MD_SUBSCRIPTIONS 并经有界条件等待取最新一条 RTN_MD_SUBSCRIPTIONS。
     std::optional<nlohmann::json> query_subscriptions(const nlohmann::json& query) {
-        const auto before = ext_inst_json_frames(DZ_FRAME_RTN_MD_SUBSCRIPTIONS).size();
+        const auto before = ext_inst_json_frames(dztrader::FRAME_RTN_MD_SUBSCRIPTIONS).size();
         if (!write_query_md_subscriptions(query)) {
             return std::nullopt;
         }
         if (!wait_until([this, before] {
-                return ext_inst_json_frames(DZ_FRAME_RTN_MD_SUBSCRIPTIONS).size() > before;
+                return ext_inst_json_frames(dztrader::FRAME_RTN_MD_SUBSCRIPTIONS).size() > before;
             })) {
             return std::nullopt;
         }
-        auto frames = ext_inst_json_frames(DZ_FRAME_RTN_MD_SUBSCRIPTIONS);
+        auto frames = ext_inst_json_frames(dztrader::FRAME_RTN_MD_SUBSCRIPTIONS);
         if (frames.empty()) {
             return std::nullopt;
         }
@@ -105,14 +105,15 @@ TEST_F(MdSubscriptionTest, SubscribeRetriesBatchesUntilGiveUp) {
     }
     start_gateway();
     ASSERT_TRUE(connect_and_login_success());
-    const std::size_t status_before = count_frames(DZ_FRAME_RTN_MD_STATUS);
+    const std::size_t status_before = count_frames(dztrader::FRAME_RTN_MD_STATUS);
 
     const std::vector<std::string> insts = {"IF2506", "IC2506", "IH2506"};
     ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, insts)));
 
     ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 4; }));
-    ASSERT_TRUE(wait_until(
-        [this, status_before] { return count_frames(DZ_FRAME_RTN_MD_STATUS) > status_before; }));
+    ASSERT_TRUE(wait_until([this, status_before] {
+        return count_frames(dztrader::FRAME_RTN_MD_STATUS) > status_before;
+    }));
     const auto sub_reqs = subscribe_requests();
     ASSERT_EQ(sub_reqs.size(), 4u);
     EXPECT_EQ(sub_reqs[0].instruments, (std::vector<std::string>{"IF2506", "IC2506"}));
@@ -227,8 +228,8 @@ TEST_F(MdSubscriptionTest, DepthMarketDataCallbackWritesTickFrame) {
     const auto ticks = read_tick_frames();
     ASSERT_EQ(ticks.size(), 1u);
     EXPECT_EQ(std::string(ticks[0].instrument_id), "IF2506");
-    EXPECT_EQ(ticks[0].date, trading_day_to_days("20261009"));
-    EXPECT_EQ(ticks[0].time, 9 * 3600 + 30 * 60 + 45);
+    EXPECT_EQ(ticks[0].date, dztrader::Date{trading_day_to_days("20261009")});
+    EXPECT_EQ(ticks[0].time, dztrader::Time{9 * 3600 + 30 * 60 + 45});
     EXPECT_DOUBLE_EQ(ticks[0].last_price, 3900.5);
     EXPECT_EQ(ticks[0].volume, 12);
     EXPECT_EQ(ticks[0].subseconds, 500 * 1000);

@@ -17,7 +17,7 @@ using namespace dztrader::ctp;
 
 namespace {
 
-/// 辅助: 取一个固定的 trading_day (DzDate 距纪元天数) 用于测试.
+/// 辅助: 取一个固定的 trading_day (dztrader::Date 距纪元天数) 用于测试.
 /// 对应 2026-07-27, 用 Date 类构造, 保证与生产转换路径一致.
 constexpr int32_t kTradingDay = dztrader::Date{2026, 7, 27}.days_since_epoch();
 
@@ -116,10 +116,13 @@ CThostFtdcInvestorPositionField make_position_field() {
     return f;
 }
 
-/// 辅助: 构造一个 DzOrderReq
-DzOrderReq make_order_req(
-    DzPriceType pt, DzDirection dir, DzPositionEffect off, int32_t volume, double price = 3900.0) {
-    DzOrderReq r{};
+/// 辅助: 构造一个 dztrader::OrderReq
+dztrader::OrderReq make_order_req(dztrader::PriceType pt,
+                                  dztrader::Direction dir,
+                                  dztrader::PositionEffect off,
+                                  int32_t volume,
+                                  double price = 3900.0) {
+    dztrader::OrderReq r{};
     r.order_id = 42;
     std::strcpy(r.strategy_id, "strat1");
     std::strcpy(r.account_id, "acc1");
@@ -140,29 +143,29 @@ DzOrderReq make_order_req(
 // ============================================================================
 
 TEST(ParseCtpTimeTest, ValidTime) {
-    EXPECT_EQ(parse_ctp_time("09:30:00"), 9 * 3600 + 30 * 60);
-    EXPECT_EQ(parse_ctp_time("00:00:00"), 0);
-    EXPECT_EQ(parse_ctp_time("23:59:59"), 23 * 3600 + 59 * 60 + 59);
-    EXPECT_EQ(parse_ctp_time("15:00:00"), 15 * 3600);
+    EXPECT_EQ(parse_ctp_time("09:30:00"), dztrader::Time{9 * 3600 + 30 * 60});
+    EXPECT_EQ(parse_ctp_time("00:00:00"), dztrader::Time{0});
+    EXPECT_EQ(parse_ctp_time("23:59:59"), dztrader::Time{23 * 3600 + 59 * 60 + 59});
+    EXPECT_EQ(parse_ctp_time("15:00:00"), dztrader::Time{15 * 3600});
 }
 
 TEST(ParseCtpTimeTest, NullReturns) {
-    EXPECT_EQ(parse_ctp_time(nullptr), -1);
-    EXPECT_EQ(parse_ctp_time(""), -1);
+    EXPECT_EQ(parse_ctp_time(nullptr), dztrader::Time::INVALID);
+    EXPECT_EQ(parse_ctp_time(""), dztrader::Time::INVALID);
 }
 
 TEST(ParseCtpTimeTest, InvalidFormat) {
-    EXPECT_EQ(parse_ctp_time("abc"), -1);
-    EXPECT_EQ(parse_ctp_time("9:30:00"), -1);      // 长度不足
-    EXPECT_EQ(parse_ctp_time("09:30"), -1);        // 长度不足
-    EXPECT_EQ(parse_ctp_time("09:30:00:00"), -1);  // 长度过长
-    EXPECT_EQ(parse_ctp_time("09:30:0a"), -1);     // 非数字
+    EXPECT_EQ(parse_ctp_time("abc"), dztrader::Time::INVALID);
+    EXPECT_EQ(parse_ctp_time("9:30:00"), dztrader::Time::INVALID);      // 长度不足
+    EXPECT_EQ(parse_ctp_time("09:30"), dztrader::Time::INVALID);        // 长度不足
+    EXPECT_EQ(parse_ctp_time("09:30:00:00"), dztrader::Time::INVALID);  // 长度过长
+    EXPECT_EQ(parse_ctp_time("09:30:0a"), dztrader::Time::INVALID);     // 非数字
 }
 
 TEST(ParseCtpTimeTest, OutOfRange) {
-    EXPECT_EQ(parse_ctp_time("24:00:00"), -1);  // 小时越界
-    EXPECT_EQ(parse_ctp_time("09:60:00"), -1);  // 分钟越界
-    EXPECT_EQ(parse_ctp_time("09:30:60"), -1);  // 秒越界
+    EXPECT_EQ(parse_ctp_time("24:00:00"), dztrader::Time::INVALID);  // 小时越界
+    EXPECT_EQ(parse_ctp_time("09:60:00"), dztrader::Time::INVALID);  // 分钟越界
+    EXPECT_EQ(parse_ctp_time("09:30:60"), dztrader::Time::INVALID);  // 秒越界
 }
 
 // ============================================================================
@@ -170,33 +173,33 @@ TEST(ParseCtpTimeTest, OutOfRange) {
 // ============================================================================
 
 TEST(ParseCtpDateTest, ValidDate) {
-    EXPECT_EQ(parse_ctp_date("20260727"), (dztrader::Date{2026, 7, 27}.days_since_epoch()));
-    EXPECT_EQ(parse_ctp_date("19700101"), 0);  // 纪元日
-    EXPECT_EQ(parse_ctp_date("20200101"), (dztrader::Date{2020, 1, 1}.days_since_epoch()));
+    EXPECT_EQ(parse_ctp_date("20260727"), (dztrader::Date{2026, 7, 27}));
+    EXPECT_EQ(parse_ctp_date("19700101"), dztrader::Date::INVALID);  // 纪元日
+    EXPECT_EQ(parse_ctp_date("20200101"), (dztrader::Date{2020, 1, 1}));
 }
 
 TEST(ParseCtpDateTest, NullReturns) {
-    EXPECT_EQ(parse_ctp_date(nullptr), DZ_DATE_NA);
-    EXPECT_EQ(parse_ctp_date(""), DZ_DATE_NA);
+    EXPECT_EQ(parse_ctp_date(nullptr), dztrader::Date::INVALID);
+    EXPECT_EQ(parse_ctp_date(""), dztrader::Date::INVALID);
 }
 
 TEST(ParseCtpDateTest, InvalidFormat) {
-    EXPECT_EQ(parse_ctp_date("abc"), DZ_DATE_NA);
-    EXPECT_EQ(parse_ctp_date("2026072"), DZ_DATE_NA);    // 长度不足
-    EXPECT_EQ(parse_ctp_date("202607277"), DZ_DATE_NA);  // 长度过长
-    EXPECT_EQ(parse_ctp_date("2026072a"), DZ_DATE_NA);   // 非数字
+    EXPECT_EQ(parse_ctp_date("abc"), dztrader::Date::INVALID);
+    EXPECT_EQ(parse_ctp_date("2026072"), dztrader::Date::INVALID);    // 长度不足
+    EXPECT_EQ(parse_ctp_date("202607277"), dztrader::Date::INVALID);  // 长度过长
+    EXPECT_EQ(parse_ctp_date("2026072a"), dztrader::Date::INVALID);   // 非数字
 }
 
 TEST(ParseCtpDateTest, InvalidDate) {
-    EXPECT_EQ(parse_ctp_date("20260230"), DZ_DATE_NA);  // 2 月 30 日不存在
-    EXPECT_EQ(parse_ctp_date("20261301"), DZ_DATE_NA);  // 月份越界
-    EXPECT_EQ(parse_ctp_date("20260001"), DZ_DATE_NA);  // 月份为 0
+    EXPECT_EQ(parse_ctp_date("20260230"), dztrader::Date::INVALID);  // 2 月 30 日不存在
+    EXPECT_EQ(parse_ctp_date("20261301"), dztrader::Date::INVALID);  // 月份越界
+    EXPECT_EQ(parse_ctp_date("20260001"), dztrader::Date::INVALID);  // 月份为 0
 }
 
 TEST(ParseCtpDateTest, EpochDayCollidesWithNa) {
-    // "19700101" 解析结果 0 与 DZ_DATE_NA 重合 — 设计决策: 视同 NA
-    // (业务上不存在 1970 年真实交易日期, 见 DZ_DATE_NA 注释)
-    EXPECT_EQ(parse_ctp_date("19700101"), DZ_DATE_NA);
+    // "19700101" 解析结果 0 与 dztrader::Date::INVALID.days_since_epoch() 重合 — 设计决策: 视同 NA
+    // (业务上不存在 1970 年真实交易日期, 见 dztrader::Date::INVALID.days_since_epoch() 注释)
+    EXPECT_EQ(parse_ctp_date("19700101"), dztrader::Date::INVALID);
 }
 
 // ============================================================================
@@ -204,24 +207,28 @@ TEST(ParseCtpDateTest, EpochDayCollidesWithNa) {
 // ============================================================================
 
 TEST(StatusCtp2VtTest, Map) {
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_AllTraded), DZ_ORDER_ALL_TRADED);               // '0'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_PartTradedQueueing), DZ_ORDER_PART_TRADED);     // '1'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_PartTradedNotQueueing), DZ_ORDER_PART_TRADED);  // '2'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NoTradeQueueing), DZ_ORDER_NOT_TRADED);         // '3'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NoTradeNotQueueing), DZ_ORDER_CANCELLED);       // '4'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Canceled), DZ_ORDER_CANCELLED);                 // '5'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Unknown), DZ_ORDER_SUBMITTING);                 // 'a'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NotTouched), DZ_ORDER_NOT_TRADED);              // 'b'
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Touched), DZ_ORDER_PART_TRADED);                // 'c'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_AllTraded), dztrader::OrderStatus::AllTraded);  // '0'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_PartTradedQueueing),
+              dztrader::OrderStatus::PartTraded);  // '1'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_PartTradedNotQueueing),
+              dztrader::OrderStatus::PartTraded);  // '2'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NoTradeQueueing),
+              dztrader::OrderStatus::NotTraded);  // '3'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NoTradeNotQueueing),
+              dztrader::OrderStatus::Cancelled);                                            // '4'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Canceled), dztrader::OrderStatus::Cancelled);    // '5'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Unknown), dztrader::OrderStatus::Submitting);    // 'a'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_NotTouched), dztrader::OrderStatus::NotTraded);  // 'b'
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Touched), dztrader::OrderStatus::PartTraded);    // 'c'
 }
 
 TEST(StatusCtp2VtTest, UnknownDefault) {
     // 未知状态必须暴露为 UNKNOWN, 不得猜成 SUBMITTING:
     // 猜成「提交中」会让委托永久停在非终态, 冻结持仓不释放 (issue #367).
     UnknownEnumSink unknown;
-    EXPECT_EQ(STATUS_CTP2VT('z', &unknown), DZ_ORDER_UNKNOWN);
-    EXPECT_EQ(STATUS_CTP2VT('\0'), DZ_ORDER_UNKNOWN);
-    EXPECT_EQ(STATUS_CTP2VT('X'), DZ_ORDER_UNKNOWN);
+    EXPECT_EQ(STATUS_CTP2VT('z', &unknown), dztrader::OrderStatus::Unknown);
+    EXPECT_EQ(STATUS_CTP2VT('\0'), dztrader::OrderStatus::Unknown);
+    EXPECT_EQ(STATUS_CTP2VT('X'), dztrader::OrderStatus::Unknown);
     // 原始码被留下作证据 (不丢「对方到底发了什么」).
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryOrderStatus);
@@ -231,8 +238,8 @@ TEST(StatusCtp2VtTest, UnknownDefault) {
 TEST(StatusCtp2VtTest, KnownCodesHaveNoUnknownEvidence) {
     // 已知码路径不得登记任何未知取证 (否则计数器会被正常回报污染).
     UnknownEnumSink unknown;
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_AllTraded, &unknown), DZ_ORDER_ALL_TRADED);
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Canceled, &unknown), DZ_ORDER_CANCELLED);
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_AllTraded, &unknown), dztrader::OrderStatus::AllTraded);
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Canceled, &unknown), dztrader::OrderStatus::Cancelled);
     EXPECT_TRUE(unknown.empty());
 }
 
@@ -240,7 +247,7 @@ TEST(StatusCtp2VtTest, CounterUnknownKeepsSubmittingSemantics) {
     // 柜台自报 'a'(Unknown) 不是「我们读不懂」, 语义仍是等待下次回报 -> SUBMITTING,
     // 且不计入未知枚举计数 (两类原因不同, 处置也不同).
     UnknownEnumSink unknown;
-    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Unknown, &unknown), DZ_ORDER_SUBMITTING);
+    EXPECT_EQ(STATUS_CTP2VT(THOST_FTDC_OST_Unknown, &unknown), dztrader::OrderStatus::Submitting);
     EXPECT_TRUE(unknown.empty());
 }
 
@@ -252,7 +259,7 @@ TEST(OrderTypeVt2CtpTest, Limit) {
     // #559: 「当日有效」只支持「任何数量」。原实现给 GFD 配 MV(最小数量), 该组合不是
     // 交易所支持的报单类型 —— 每笔限价单都被交易所拒 (`79:...不被支持的报单类型`),
     // 委托直接落成已撤且没有 OrderSysID。实盘证据见下「逐交易所组合矩阵」。
-    auto t = ORDERTYPE_VT2CTP(DZ_PRICE_LIMIT);
+    auto t = ORDERTYPE_VT2CTP(dztrader::PriceType::Limit);
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_GFD);
@@ -260,7 +267,7 @@ TEST(OrderTypeVt2CtpTest, Limit) {
 }
 
 TEST(OrderTypeVt2CtpTest, Market) {
-    auto t = ORDERTYPE_VT2CTP(DZ_PRICE_MARKET);
+    auto t = ORDERTYPE_VT2CTP(dztrader::PriceType::Market);
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_AnyPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_IOC);
@@ -268,7 +275,7 @@ TEST(OrderTypeVt2CtpTest, Market) {
 }
 
 TEST(OrderTypeVt2CtpTest, Fak) {
-    auto t = ORDERTYPE_VT2CTP(DZ_PRICE_FAK);
+    auto t = ORDERTYPE_VT2CTP(dztrader::PriceType::Fak);
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_IOC);
@@ -277,7 +284,7 @@ TEST(OrderTypeVt2CtpTest, Fak) {
 
 TEST(OrderTypeVt2CtpTest, Fok) {
     // CTP 无 FOK 时间条件, 用 IOC + CV 模拟 (MinVolume 由 to_input_order_field 设为 volume)
-    auto t = ORDERTYPE_VT2CTP(DZ_PRICE_FOK);
+    auto t = ORDERTYPE_VT2CTP(dztrader::PriceType::Fok);
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_IOC);
@@ -302,17 +309,17 @@ TEST(OrderTypeVt2CtpTest, Fok) {
 /// 命名里的 ExchangeSupported 指「这张表记录的是柜台支持性」，单测本身只观测映射输出。
 TEST(OrderTypeVt2CtpTest, MappingMatchesCounterSupportedCombinationTable) {
     struct Case {
-        DzPriceType price_type;
+        dztrader::PriceType price_type;
         char time_condition;
         char volume_condition;
         const char* name;
     };
     // 期望值刻意写成字面量 (而非再调一次被测函数), 否则断言与实现同源、恒真.
     const Case cases[] = {
-        {DZ_PRICE_LIMIT, THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV, "limit=gfd+av"},
-        {DZ_PRICE_MARKET, THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV, "market=ioc+av"},
-        {DZ_PRICE_FAK, THOST_FTDC_TC_IOC, THOST_FTDC_VC_MV, "fak=ioc+mv"},
-        {DZ_PRICE_FOK, THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV, "fok=ioc+cv"},
+        {dztrader::PriceType::Limit, THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV, "limit=gfd+av"},
+        {dztrader::PriceType::Market, THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV, "market=ioc+av"},
+        {dztrader::PriceType::Fak, THOST_FTDC_TC_IOC, THOST_FTDC_VC_MV, "fak=ioc+mv"},
+        {dztrader::PriceType::Fok, THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV, "fok=ioc+cv"},
     };
     for (const auto& c : cases) {
         const auto t = ORDERTYPE_VT2CTP(c.price_type);
@@ -332,11 +339,11 @@ TEST(OrderTypeVt2CtpTest, MappingMatchesCounterSupportedCombinationTable) {
 TEST(OrderTypeVt2CtpTest, UnsupportedReturnsNullopt) {
     // STOP/RFQ 期货不支持 -> 失败. 反转旧断言「兜底返回 LimitPrice + GFD」:
     // 兜底会把止损/询价单当普通限价单发到交易所 (issue #367 最严重的一类错误).
-    EXPECT_FALSE(ORDERTYPE_VT2CTP(DZ_PRICE_STOP).has_value());
-    EXPECT_FALSE(ORDERTYPE_VT2CTP(DZ_PRICE_RFQ).has_value());
+    EXPECT_FALSE(ORDERTYPE_VT2CTP(dztrader::PriceType::Stop).has_value());
+    EXPECT_FALSE(ORDERTYPE_VT2CTP(dztrader::PriceType::Rfq).has_value());
     // 未知取值同样失败, 不退化成限价.
-    EXPECT_FALSE(ORDERTYPE_VT2CTP(DZ_PRICE_UNKNOWN).has_value());
-    EXPECT_FALSE(ORDERTYPE_VT2CTP(static_cast<DzPriceType>(99)).has_value());
+    EXPECT_FALSE(ORDERTYPE_VT2CTP(dztrader::PriceType::Unknown).has_value());
+    EXPECT_FALSE(ORDERTYPE_VT2CTP(static_cast<dztrader::PriceType>(99)).has_value());
 }
 
 // ============================================================================
@@ -344,7 +351,8 @@ TEST(OrderTypeVt2CtpTest, UnsupportedReturnsNullopt) {
 // ============================================================================
 
 TEST(ToInputOrderFieldTest, LimitBuyOpen) {
-    auto req = make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 5);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 5);
     OrderBuildContext ctx{"acc1", 123, 1, "CFFEX"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -366,8 +374,8 @@ TEST(ToInputOrderFieldTest, LimitBuyOpen) {
 }
 
 TEST(ToInputOrderFieldTest, SellCloseToday) {
-    auto req =
-        make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 3);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                              dztrader::PositionEffect::CloseToday, 3);
     OrderBuildContext ctx{"acc1", 999, 2, "SHFE"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -379,8 +387,8 @@ TEST(ToInputOrderFieldTest, SellCloseToday) {
 }
 
 TEST(ToInputOrderFieldTest, BuyCloseYesterday) {
-    auto req =
-        make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE_YESTDAY, 2);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                              dztrader::PositionEffect::CloseYesterday, 2);
     OrderBuildContext ctx{"acc1", 1, 3, "SHFE"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -390,7 +398,8 @@ TEST(ToInputOrderFieldTest, BuyCloseYesterday) {
 }
 
 TEST(ToInputOrderFieldTest, Close) {
-    auto req = make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 1);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                              dztrader::PositionEffect::Close, 1);
     OrderBuildContext ctx{"acc1", 1, 4, "CFFEX"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -400,7 +409,8 @@ TEST(ToInputOrderFieldTest, Close) {
 
 TEST(ToInputOrderFieldTest, FokMinVolume) {
     // FOK 模拟: MinVolume 应等于 volume
-    auto req = make_order_req(DZ_PRICE_FOK, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 7);
+    auto req = make_order_req(dztrader::PriceType::Fok, dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 7);
     OrderBuildContext ctx{"acc1", 1, 5, "CFFEX"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -414,7 +424,8 @@ TEST(ToInputOrderFieldTest, FokMinVolume) {
 
 TEST(ToInputOrderFieldTest, FakMinVolume) {
     // FAK: MinVolume 保持 1 (允许部分成交)
-    auto req = make_order_req(DZ_PRICE_FAK, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 7);
+    auto req = make_order_req(dztrader::PriceType::Fak, dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 7);
     OrderBuildContext ctx{"acc1", 1, 6, "CFFEX"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -425,7 +436,8 @@ TEST(ToInputOrderFieldTest, FakMinVolume) {
 
 TEST(ToInputOrderFieldTest, OrderRefFormat) {
     // OrderRef 必须 12 位补零, 边界值测试
-    auto req = make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 1);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 1);
 
     OrderBuildContext ctx1{"acc1", 0, 0, "CFFEX"};
     auto f1 = to_input_order_field(req, ctx1);
@@ -440,7 +452,8 @@ TEST(ToInputOrderFieldTest, OrderRefFormat) {
 
 TEST(ToInputOrderFieldTest, MarketPriceIgnored) {
     // 市价单 LimitPrice 应被忽略, 但仍拷贝 req.price
-    auto req = make_order_req(DZ_PRICE_MARKET, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 1, 0.0);
+    auto req = make_order_req(dztrader::PriceType::Market, dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 1, 0.0);
     OrderBuildContext ctx{"acc1", 1, 7, "CFFEX"};
     auto mapped = to_input_order_field(req, ctx);
     ASSERT_TRUE(mapped.has_value());
@@ -452,39 +465,42 @@ TEST(ToInputOrderFieldTest, MarketPriceIgnored) {
 TEST(ToInputOrderFieldTest, UnsupportedPriceTypeFails) {
     // 出账方向绝不兜底: 止损/询价单不能变成普通限价单被发到交易所.
     OrderBuildContext ctx{"acc1", 1, 8, "CFFEX"};
-    for (DzPriceType pt : {DZ_PRICE_STOP, DZ_PRICE_RFQ, DZ_PRICE_UNKNOWN}) {
-        auto req = make_order_req(pt, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 1);
+    for (dztrader::PriceType pt :
+         {dztrader::PriceType::Stop, dztrader::PriceType::Rfq, dztrader::PriceType::Unknown}) {
+        auto req = make_order_req(pt, dztrader::Direction::Long, dztrader::PositionEffect::Open, 1);
         EXPECT_FALSE(to_input_order_field(req, ctx).has_value())
             << "price_type=" << static_cast<int>(pt) << " must not be mapped silently";
     }
-    auto req =
-        make_order_req(static_cast<DzPriceType>(99), DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 1);
+    auto req = make_order_req(static_cast<dztrader::PriceType>(99), dztrader::Direction::Long,
+                              dztrader::PositionEffect::Open, 1);
     EXPECT_FALSE(to_input_order_field(req, ctx).has_value());
 }
 
 TEST(ToInputOrderFieldTest, UnknownPositionEffectFails) {
     // 未知开平不得兜成 OPEN: 平仓单变开仓单会凭空放大敞口.
     OrderBuildContext ctx{"acc1", 1, 9, "CFFEX"};
-    for (DzPositionEffect pe : {DZ_POSITION_EFFECT_UNKNOWN, DZ_POSITION_EFFECT_AUTO}) {
-        auto req = make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, pe, 1);
+    for (dztrader::PositionEffect pe :
+         {dztrader::PositionEffect::Unknown, dztrader::PositionEffect::Auto}) {
+        auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Long, pe, 1);
         EXPECT_FALSE(to_input_order_field(req, ctx).has_value())
             << "position_effect=" << static_cast<int>(pe) << " must not be mapped silently";
     }
-    auto req =
-        make_order_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, static_cast<DzPositionEffect>(99), 1);
+    auto req = make_order_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                              static_cast<dztrader::PositionEffect>(99), 1);
     EXPECT_FALSE(to_input_order_field(req, ctx).has_value());
 }
 
 TEST(ToInputOrderFieldTest, UnknownDirectionFails) {
     // 报单方向只有买/卖两种: 未知方向兜成 Sell 会把一张「方向读不懂」的单发给交易所.
     OrderBuildContext ctx{"acc1", 1, 10, "CFFEX"};
-    for (DzDirection dir : {DZ_DIRECTION_UNKNOWN, DZ_DIRECTION_NET}) {
-        auto req = make_order_req(DZ_PRICE_LIMIT, dir, DZ_POSITION_EFFECT_OPEN, 1);
+    for (dztrader::Direction dir : {dztrader::Direction::Unknown, dztrader::Direction::Net}) {
+        auto req =
+            make_order_req(dztrader::PriceType::Limit, dir, dztrader::PositionEffect::Open, 1);
         EXPECT_FALSE(to_input_order_field(req, ctx).has_value())
             << "direction=" << static_cast<int>(dir) << " must not be mapped silently";
     }
-    auto req =
-        make_order_req(DZ_PRICE_LIMIT, static_cast<DzDirection>(99), DZ_POSITION_EFFECT_OPEN, 1);
+    auto req = make_order_req(dztrader::PriceType::Limit, static_cast<dztrader::Direction>(99),
+                              dztrader::PositionEffect::Open, 1);
     EXPECT_FALSE(to_input_order_field(req, ctx).has_value());
 }
 
@@ -499,15 +515,15 @@ TEST(ToOrderRecordTest, BasicFields) {
     // base 字段
     EXPECT_EQ(r.base.order_id, 0);  // 留 0, AccountSession 后填
     EXPECT_STREQ(r.base.instrument_id, "IF2506");
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_LONG);  // CTP '0' Buy -> LONG
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_OPEN);
-    EXPECT_EQ(r.base.price_type, DZ_PRICE_LIMIT);  // 由 OrderPriceType 反推
-    EXPECT_EQ(r.base.status, DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Long);  // CTP '0' Buy -> LONG
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Open);
+    EXPECT_EQ(r.base.price_type, dztrader::PriceType::Limit);  // 由 OrderPriceType 反推
+    EXPECT_EQ(r.base.status, dztrader::OrderStatus::PartTraded);
     EXPECT_DOUBLE_EQ(r.base.price, 3900.0);
     EXPECT_EQ(r.base.volume, 5);
     EXPECT_EQ(r.base.volume_traded, 2);
-    EXPECT_EQ(r.base.date, kTradingDay);
-    EXPECT_EQ(r.base.time, 9 * 3600 + 30 * 60 + 45);  // 09:30:45
+    EXPECT_EQ(r.base.date, dztrader::Date{kTradingDay});
+    EXPECT_EQ(r.base.time, dztrader::Time{9 * 3600 + 30 * 60 + 45});  // 09:30:45
     EXPECT_STREQ(r.base.account_id, "acc1");
     EXPECT_STREQ(r.base.exchange_id, "CFFEX");
 
@@ -579,9 +595,9 @@ TEST(ToOrderRecordTest, SellCloseTodayMapping) {
     of.OrderPriceType = THOST_FTDC_OPT_AnyPrice;
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE_TODAY);
-    EXPECT_EQ(r.base.price_type, DZ_PRICE_MARKET);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Short);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::CloseToday);
+    EXPECT_EQ(r.base.price_type, dztrader::PriceType::Market);
 }
 
 TEST(ToOrderRecordTest, SellCloseYesterdayMapping) {
@@ -590,8 +606,8 @@ TEST(ToOrderRecordTest, SellCloseYesterdayMapping) {
     of.CombOffsetFlag[0] = THOST_FTDC_OF_CloseYesterday;
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Short);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::CloseYesterday);
 }
 
 TEST(ToOrderRecordTest, CloseMapping) {
@@ -601,8 +617,8 @@ TEST(ToOrderRecordTest, CloseMapping) {
     of.CombOffsetFlag[0] = THOST_FTDC_OF_Close;
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Short);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Close);
 }
 
 TEST(ToOrderRecordTest, StatusAllTraded) {
@@ -611,7 +627,7 @@ TEST(ToOrderRecordTest, StatusAllTraded) {
     of.VolumeTraded = 5;
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.status, DZ_ORDER_ALL_TRADED);
+    EXPECT_EQ(r.base.status, dztrader::OrderStatus::AllTraded);
 }
 
 TEST(ToOrderRecordTest, StatusCancelled) {
@@ -621,7 +637,7 @@ TEST(ToOrderRecordTest, StatusCancelled) {
     of.VolumeTotalOriginal = 5;
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.status, DZ_ORDER_CANCELLED);
+    EXPECT_EQ(r.base.status, dztrader::OrderStatus::Cancelled);
     // volume_canceled 留 0, 由 AccountSession 推导 (= volume - volume_traded = 4)
     EXPECT_EQ(r.volume_canceled, 0);
 }
@@ -631,7 +647,7 @@ TEST(ToOrderRecordTest, NullTime) {
     std::strcpy(of.InsertTime, "");
 
     auto r = to_order_record(of, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.time, -1);  // 解析失败
+    EXPECT_EQ(r.base.time, dztrader::Time::INVALID);  // 解析失败
 }
 
 TEST(ToOrderRecordTest, PriceTypeFak) {
@@ -644,7 +660,7 @@ TEST(ToOrderRecordTest, PriceTypeFak) {
     auto r = to_order_record(of, "acc1", kTradingDay);
     // 当前实现: OrderPriceType 优先, 反推为 LIMIT
     // (FAK/FOK 在 OrderRecord 中无独立字段, AccountSession 不依赖此区分)
-    EXPECT_EQ(r.base.price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(r.base.price_type, dztrader::PriceType::Limit);
 }
 
 TEST(ToOrderRecordTest, UnknownStatusBecomesUnknown) {
@@ -654,7 +670,7 @@ TEST(ToOrderRecordTest, UnknownStatusBecomesUnknown) {
 
     UnknownEnumSink unknown;
     auto r = to_order_record(of, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.status, DZ_ORDER_UNKNOWN);
+    EXPECT_EQ(r.base.status, dztrader::OrderStatus::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryOrderStatus);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -666,7 +682,7 @@ TEST(ToOrderRecordTest, UnknownOffsetBecomesUnknown) {
 
     UnknownEnumSink unknown;
     auto r = to_order_record(of, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_UNKNOWN);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryPositionEffect);
 }
@@ -678,7 +694,7 @@ TEST(ToOrderRecordTest, UnknownPriceTypeBecomesUnknown) {
 
     UnknownEnumSink unknown;
     auto r = to_order_record(of, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.price_type, DZ_PRICE_UNKNOWN);
+    EXPECT_EQ(r.base.price_type, dztrader::PriceType::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryPriceType);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -688,9 +704,9 @@ TEST(ToOrderRecordTest, KnownCodesHaveNoUnknownEvidence) {
     auto of = make_order_field();
     UnknownEnumSink unknown;
     auto r = to_order_record(of, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_OPEN);
-    EXPECT_EQ(r.base.price_type, DZ_PRICE_LIMIT);
-    EXPECT_EQ(r.base.status, DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Open);
+    EXPECT_EQ(r.base.price_type, dztrader::PriceType::Limit);
+    EXPECT_EQ(r.base.status, dztrader::OrderStatus::PartTraded);
     EXPECT_TRUE(unknown.empty());
 }
 
@@ -701,7 +717,7 @@ TEST(ToOrderRecordTest, UnknownDirectionBecomesUnknown) {
 
     UnknownEnumSink unknown;
     auto r = to_order_record(of, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_UNKNOWN);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryDirection);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -720,10 +736,10 @@ TEST(ToTradeRecordTest, BasicFields) {
     EXPECT_STREQ(r.base.instrument_id, "IF2506");
     EXPECT_DOUBLE_EQ(r.base.price, 3900.0);
     EXPECT_EQ(r.base.volume, 2);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_OPEN);
-    EXPECT_EQ(r.base.date, kTradingDay);
-    EXPECT_EQ(r.base.time, 9 * 3600 + 30 * 60 + 45);  // 09:30:45
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Long);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Open);
+    EXPECT_EQ(r.base.date, dztrader::Date{kTradingDay});
+    EXPECT_EQ(r.base.time, dztrader::Time{9 * 3600 + 30 * 60 + 45});  // 09:30:45
     EXPECT_STREQ(r.base.account_id, "acc1");
     EXPECT_STREQ(r.base.exchange_id, "CFFEX");
     EXPECT_STREQ(r.base.trade_id, "T001");
@@ -754,8 +770,8 @@ TEST(ToTradeRecordTest, SellCloseYesterdayMapping) {
     tf.OffsetFlag = THOST_FTDC_OF_CloseYesterday;
 
     auto r = to_trade_record(tf, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Short);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::CloseYesterday);
 }
 
 TEST(ToTradeRecordTest, SellCloseMapping) {
@@ -764,8 +780,8 @@ TEST(ToTradeRecordTest, SellCloseMapping) {
     tf.OffsetFlag = THOST_FTDC_OF_Close;
 
     auto r = to_trade_record(tf, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Short);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Close);
 }
 
 TEST(ToTradeRecordTest, BuyCloseTodayMapping) {
@@ -774,8 +790,8 @@ TEST(ToTradeRecordTest, BuyCloseTodayMapping) {
     tf.OffsetFlag = THOST_FTDC_OF_CloseToday;
 
     auto r = to_trade_record(tf, "acc1", kTradingDay);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_CLOSE_TODAY);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Long);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::CloseToday);
 }
 
 TEST(ToTradeRecordTest, UnknownOffsetBecomesUnknownNotOpen) {
@@ -785,7 +801,7 @@ TEST(ToTradeRecordTest, UnknownOffsetBecomesUnknownNotOpen) {
 
     UnknownEnumSink unknown;
     auto r = to_trade_record(tf, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_UNKNOWN);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryPositionEffect);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -798,7 +814,7 @@ TEST(ToTradeRecordTest, UnknownDirectionBecomesUnknown) {
 
     UnknownEnumSink unknown;
     auto r = to_trade_record(tf, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.direction, DZ_DIRECTION_UNKNOWN);
+    EXPECT_EQ(r.base.direction, dztrader::Direction::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryDirection);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -808,7 +824,7 @@ TEST(ToTradeRecordTest, KnownOffsetHasNoUnknownEvidence) {
     auto tf = make_trade_field();
     UnknownEnumSink unknown;
     auto r = to_trade_record(tf, "acc1", kTradingDay, &unknown);
-    EXPECT_EQ(r.base.position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(r.base.position_effect, dztrader::PositionEffect::Open);
     EXPECT_TRUE(unknown.empty());
 }
 
@@ -829,8 +845,9 @@ TEST(ToInstrumentRecordTest, Futures) {
     EXPECT_DOUBLE_EQ(r.contract_size, 300);
     EXPECT_DOUBLE_EQ(r.step_size, 1.0);
     EXPECT_DOUBLE_EQ(r.price_tick, 0.2);
-    EXPECT_EQ(r.list_date, parse_ctp_date("20260119"));        // OpenDate
-    EXPECT_EQ(r.last_trade_date, parse_ctp_date("20260619"));  // ExpireDate = 最后交易日
+    EXPECT_EQ(r.list_date, parse_ctp_date("20260119").days_since_epoch());  // OpenDate
+    EXPECT_EQ(r.last_trade_date,
+              parse_ctp_date("20260619").days_since_epoch());  // ExpireDate = 最后交易日
     EXPECT_EQ(r.option_type, 0);                               // 非期权
     EXPECT_DOUBLE_EQ(r.option_strike, 0.0);
     EXPECT_TRUE(r.underlying_id.empty());
@@ -865,7 +882,8 @@ TEST(ToInstrumentRecordTest, OptionCall) {
 
     const auto r = to_instrument_record(f);
     EXPECT_EQ(r.product_class, "option");
-    EXPECT_EQ(r.option_type, DZ_OPTION_CALL);  // 1（DB 文本由写端 bind 转）
+    EXPECT_EQ(r.option_type,
+              static_cast<int32_t>(dztrader::OptionType::Call));  // 1（DB 文本由写端 bind 转）
     EXPECT_DOUBLE_EQ(r.option_strike, 4800.0);
     EXPECT_EQ(r.underlying_id, "SR509");
 }
@@ -877,7 +895,7 @@ TEST(ToInstrumentRecordTest, OptionPut) {
     f.StrikePrice = 4800.0;
 
     const auto r = to_instrument_record(f);
-    EXPECT_EQ(r.option_type, DZ_OPTION_PUT);  // -1
+    EXPECT_EQ(r.option_type, static_cast<int32_t>(dztrader::OptionType::Put));  // -1
     EXPECT_DOUBLE_EQ(r.option_strike, 4800.0);
 }
 
@@ -901,7 +919,7 @@ TEST(ToInstrumentRecordTest, SpotOptionIsOption) {
 
     const auto r = to_instrument_record(f);
     EXPECT_EQ(r.product_class, "option");
-    EXPECT_EQ(r.option_type, DZ_OPTION_CALL);
+    EXPECT_EQ(r.option_type, static_cast<int32_t>(dztrader::OptionType::Call));
 }
 
 TEST(ToInstrumentRecordTest, CombinationMapsToSpread) {
@@ -947,14 +965,15 @@ TEST(ToInstrumentRecordTest, ProductClassTextIsAcceptedByWriteEndDictionary) {
 }
 
 TEST(ToInstrumentRecordTest, EmptyDateIsNa) {
-    // CTP 字段为空 -> DZ_DATE_NA(0)，写端再落文本哨兵（绝不落 1970-01-01）
+    // CTP 字段为空 -> dztrader::Date::INVALID.days_since_epoch()(0)，写端再落文本哨兵（绝不落
+    // 1970-01-01）
     auto f = make_instrument_field();
     std::strcpy(f.OpenDate, "");
     std::strcpy(f.ExpireDate, "");
 
     const auto r = to_instrument_record(f);
-    EXPECT_EQ(r.list_date, DZ_DATE_NA);
-    EXPECT_EQ(r.last_trade_date, DZ_DATE_NA);
+    EXPECT_EQ(r.list_date, dztrader::Date::INVALID.days_since_epoch());
+    EXPECT_EQ(r.last_trade_date, dztrader::Date::INVALID.days_since_epoch());
 }
 
 TEST(ToInstrumentRecordTest, NameIsUtf8) {
@@ -1026,7 +1045,7 @@ TEST(ToInstrumentBriefTest, MapsEveryHotPathField) {
     EXPECT_EQ(b.max_limit_order_volume, 500);
     EXPECT_EQ(b.min_market_order_volume, 3);
     EXPECT_EQ(b.max_market_order_volume, 600);
-    EXPECT_EQ(b.product_class, DZ_PRODUCT_FUTURES);
+    EXPECT_EQ(b.product_class, dztrader::ProductClass::Futures);
     EXPECT_TRUE(b.is_trading);
     EXPECT_TRUE(b.split_today_yd) << "SHFE is in the today/yd split whitelist";
 }
@@ -1088,11 +1107,11 @@ TEST(ToInstrumentBriefTest, OptionAndCombinationProductClass) {
     // (ADR 0069 决策 11), 两张表若漂移会出现「持久化记录是期权、合约表当期货拆单」。
     auto f = make_instrument_field();
     f.ProductClass = THOST_FTDC_PC_Options;
-    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_OPTION);
+    EXPECT_EQ(to_instrument_brief(f).product_class, dztrader::ProductClass::Option);
     f.ProductClass = THOST_FTDC_PC_Combination;
-    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_SPREAD);
+    EXPECT_EQ(to_instrument_brief(f).product_class, dztrader::ProductClass::Spread);
     f.ProductClass = static_cast<TThostFtdcProductClassType>('Z');
-    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_UNKNOWN);
+    EXPECT_EQ(to_instrument_brief(f).product_class, dztrader::ProductClass::Unknown);
 }
 
 TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
@@ -1117,7 +1136,8 @@ TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
     EXPECT_EQ(brief.product_code, record.product_id);
     EXPECT_DOUBLE_EQ(brief.price_tick, record.price_tick);
     EXPECT_DOUBLE_EQ(brief.volume_multiple, record.contract_size);
-    EXPECT_EQ(static_cast<int32_t>(brief.product_class), DZ_PRODUCT_OPTION);
+    EXPECT_EQ(static_cast<int32_t>(brief.product_class),
+              static_cast<int32_t>(dztrader::ProductClass::Option));
     EXPECT_EQ(record.product_class, "option");
     EXPECT_EQ(brief.min_limit_order_volume, f.MinLimitOrderVolume);
     EXPECT_EQ(brief.max_limit_order_volume, f.MaxLimitOrderVolume);
@@ -1142,7 +1162,7 @@ TEST(ToDzTradingAccountTest, BasicFields) {
     EXPECT_DOUBLE_EQ(a.withdraw_quota, 70000.0);
     EXPECT_DOUBLE_EQ(a.deposit, 0.0);
     EXPECT_DOUBLE_EQ(a.withdraw, 0.0);
-    EXPECT_EQ(a.date, kTradingDay);
+    EXPECT_EQ(a.date, dztrader::Date{kTradingDay});
 }
 
 // ============================================================================
@@ -1156,14 +1176,14 @@ TEST(ToDzPositionTest, LongPositionMapsFields) {
     EXPECT_STREQ(p.instrument_id, "IF2506");
     EXPECT_STREQ(p.exchange_id, "CFFEX");
     EXPECT_STREQ(p.account_id, "acc1");
-    EXPECT_EQ(p.direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(p.direction, dztrader::Direction::Long);
     EXPECT_EQ(p.volume, 10);
     EXPECT_EQ(p.frozen_volume, 3);           // LongFrozen(2) + ShortFrozen(1)
     EXPECT_DOUBLE_EQ(p.price, 3900.0);       // PositionCost / (Position * 1.0)
     EXPECT_DOUBLE_EQ(p.open_price, 3800.0);  // OpenCost / (Position * 1.0)
     EXPECT_EQ(p.today_volume, 6);            // TodayPosition
     EXPECT_EQ(p.yd_volume, 4);               // Position - TodayPosition (不是静态 YdPosition=6)
-    EXPECT_EQ(p.date, kTradingDay);
+    EXPECT_EQ(p.date, dztrader::Date{kTradingDay});
 }
 
 TEST(ToDzPositionTest, StaticYdPositionIsNotCurrentYesterdayVolume) {
@@ -1241,7 +1261,7 @@ TEST(ToDzPositionTest, ShortPositionMapsDirection) {
     auto pf = make_position_field();
     pf.PosiDirection = THOST_FTDC_PD_Short;
     auto p = to_dz_position(pf, "acc1", kTradingDay, 1.0).value();
-    EXPECT_EQ(p.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(p.direction, dztrader::Direction::Short);
 }
 
 TEST(ToDzPositionTest, NetPositionIsSkippedInsteadOfForcedLong) {
@@ -1277,7 +1297,7 @@ TEST(ToDzPositionTest, UnknownPosiDirectionBecomesUnknown) {
     UnknownEnumSink unknown;
     const auto p = to_dz_position(pf, "acc1", kTradingDay, 1.0, &unknown);
     ASSERT_TRUE(p.has_value());
-    EXPECT_EQ(p->direction, DZ_DIRECTION_UNKNOWN);
+    EXPECT_EQ(p->direction, dztrader::Direction::Unknown);
     ASSERT_EQ(unknown.count, 1u);
     EXPECT_STREQ(unknown.items[0].category, kUnknownCategoryDirection);
     EXPECT_EQ(unknown.items[0].raw_char, 'Z');
@@ -1288,13 +1308,13 @@ TEST(ToDzPositionTest, KnownDirectionsHaveNoUnknownEvidence) {
     auto long_field = make_position_field();  // 缺省 Long('2')
     const auto long_pos = to_dz_position(long_field, "acc1", kTradingDay, 1.0, &unknown);
     ASSERT_TRUE(long_pos.has_value());
-    EXPECT_EQ(long_pos->direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(long_pos->direction, dztrader::Direction::Long);
 
     auto short_field = make_position_field();
     short_field.PosiDirection = THOST_FTDC_PD_Short;
     const auto short_pos = to_dz_position(short_field, "acc1", kTradingDay, 1.0, &unknown);
     ASSERT_TRUE(short_pos.has_value());
-    EXPECT_EQ(short_pos->direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(short_pos->direction, dztrader::Direction::Short);
     EXPECT_TRUE(unknown.empty());
 }
 

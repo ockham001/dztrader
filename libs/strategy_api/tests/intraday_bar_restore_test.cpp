@@ -16,12 +16,13 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
 
 /// @brief 构造一根用于续接测试的 bar
-Bar make_bar(DzDate date,
+Bar make_bar(dztrader::Date date,
              int32_t begin_sec,
              int32_t last_tick_sec,
              int32_t period_sec,
@@ -31,7 +32,7 @@ Bar make_bar(DzDate date,
              double close,
              int64_t volume,
              double turnover,
-             DzLargeVolume open_interest,
+             dztrader::LargeVolume open_interest,
              int64_t cum_volume,
              double cum_turnover,
              bool is_final) {
@@ -146,11 +147,11 @@ TEST_F(IntradayBarRestoreTest, RestoreFinalDropsSameOrEarlierBucketSameDay) {
 
 TEST_F(IntradayBarRestoreTest, RestoreFinalNextTradingDayResetsBasisToZero) {
     builder_.restore(restored_final_bar());
-    builder_.on_tick(make_tick(9 * 3600, 100.0, 20, 2020.0, 7, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600, 100.0, 20, 2020.0, 7, TRADING_DAY.add_days(1)));
 
     ASSERT_TRUE(builder_.has_current_bar());
     const Bar& bar = builder_.current_bar();
-    EXPECT_EQ(bar.date, TRADING_DAY + 1);
+    EXPECT_EQ(bar.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(bar.begin_sec, TSEC_09_00);
     EXPECT_EQ(bar.volume, 20);
     EXPECT_DOUBLE_EQ(bar.turnover, 2020.0);
@@ -161,7 +162,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFinalNextTradingDayResetsBasisToZero) {
 
 TEST_F(IntradayBarRestoreTest, RestoreFinalDropsBackwardTradingDay) {
     builder_.restore(restored_final_bar());
-    builder_.on_tick(make_tick(9 * 3600, 100.0, 20, 2020.0, 7, TRADING_DAY - 1));
+    builder_.on_tick(make_tick(9 * 3600, 100.0, 20, 2020.0, 7, TRADING_DAY.add_days(-1)));
 
     EXPECT_FALSE(builder_.has_current_bar());
     EXPECT_TRUE(sink_.events.empty());
@@ -214,7 +215,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFinalAcceptedAuctionTickStartsAuctionBarWi
     ASSERT_TRUE(builder.has_current_bar());
     const Bar& bar = builder.current_bar();
     EXPECT_EQ(bar.begin_sec, TSEC_13_00);
-    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(11 * 3600 + 10 * 60));
+    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(dztrader::Time{11 * 3600 + 10 * 60}));
     EXPECT_DOUBLE_EQ(bar.open, 105.0);
     EXPECT_EQ(bar.volume, 10);               // 1010 - 恢复的累计 1000
     EXPECT_DOUBLE_EQ(bar.turnover, 1010.0);  // 102010 - 恢复的累计 101000
@@ -331,7 +332,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingCrossBucketClosesThenOpens) {
 
 TEST_F(IntradayBarRestoreTest, RestoreFormingCrossTradingDayClosesThenOpensWithZeroBasis) {
     builder_.restore(restored_forming_bar());
-    builder_.on_tick(make_tick(9 * 3600, 100.0, 7, 707.0, 7, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600, 100.0, 7, 707.0, 7, TRADING_DAY.add_days(1)));
 
     ASSERT_EQ(sink_.events.size(), 3U);
     EXPECT_EQ(sink_.events[0].kind, EventKind::Close);
@@ -339,7 +340,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingCrossTradingDayClosesThenOpensWithZ
     EXPECT_EQ(sink_.events[0].bar.date, TRADING_DAY);
 
     const Bar& opened = sink_.events[1].bar;
-    EXPECT_EQ(opened.date, TRADING_DAY + 1);
+    EXPECT_EQ(opened.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(opened.volume, 7);
     EXPECT_DOUBLE_EQ(opened.turnover, 707.0);
     EXPECT_EQ(opened.cum_volume, 7);
@@ -372,8 +373,8 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarContinuesAuctionOhlcOverr
     IntradayBarBuilder<RecordingSink> builder(table, 60, sink);
     // 归档的 forming 竞价 bar：O=H=L=C，最后一笔 08:59:30 落在 09:00 桶的 Open 窗口内
     builder.restore(make_bar(TRADING_DAY, TSEC_09_00,
-                             TradingTime::from_clock(8 * 3600 + 59 * 60 + 30), 60, 100.5, 100.5,
-                             100.5, 100.5, 10, 1005.0, 7, 10, 1005.0, false));
+                             TradingTime::from_clock(dztrader::Time{8 * 3600 + 59 * 60 + 30}), 60,
+                             100.5, 100.5, 100.5, 100.5, 10, 1005.0, 7, 10, 1005.0, false));
     ASSERT_TRUE(builder.has_current_bar());
     ASSERT_TRUE(sink.events.empty());  // 视为已 open，不补发 open
 
@@ -391,7 +392,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarContinuesAuctionOhlcOverr
     EXPECT_DOUBLE_EQ(bar.close, 103.0);
     EXPECT_EQ(bar.volume, 15);  // 起始基准为 0
     EXPECT_EQ(bar.cum_volume, 15);
-    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(8 * 3600 + 59 * 60 + 40));
+    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(dztrader::Time{8 * 3600 + 59 * 60 + 40}));
 }
 
 TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarSessionTickEmitsUpdateWithoutReopen) {
@@ -399,8 +400,8 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarSessionTickEmitsUpdateWit
     RecordingSink sink;
     IntradayBarBuilder<RecordingSink> builder(table, 60, sink);
     builder.restore(make_bar(TRADING_DAY, TSEC_09_00,
-                             TradingTime::from_clock(8 * 3600 + 59 * 60 + 30), 60, 103.0, 103.0,
-                             103.0, 103.0, 15, 1545.0, 8, 15, 1545.0, false));
+                             TradingTime::from_clock(dztrader::Time{8 * 3600 + 59 * 60 + 30}), 60,
+                             103.0, 103.0, 103.0, 103.0, 15, 1545.0, 8, 15, 1545.0, false));
 
     builder.on_tick(make_tick(9 * 3600 + 20, 104.0, 20, 2080.0, 9));  // 09:00:20 场内同桶
 
@@ -412,7 +413,7 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarSessionTickEmitsUpdateWit
     EXPECT_DOUBLE_EQ(bar.high, 104.0);
     EXPECT_DOUBLE_EQ(bar.close, 104.0);
     EXPECT_EQ(bar.volume, 20);  // 20 - 起始基准 0
-    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(9 * 3600 + 20));
+    EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(dztrader::Time{9 * 3600 + 20}));
 }
 
 TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarCrossWindowClosesThenOpensNewBar) {
@@ -421,8 +422,8 @@ TEST_F(IntradayBarRestoreTest, RestoreFormingAuctionBarCrossWindowClosesThenOpen
     IntradayBarBuilder<RecordingSink> builder(table, 60, sink);
     // 归档的 forming 竞价 bar：夜盘 21:00 桶，最后一笔 20:59:40 落在夜盘 Open 窗口内
     builder.restore(make_bar(TRADING_DAY, TSEC_21_00,
-                             TradingTime::from_clock(20 * 3600 + 59 * 60 + 40), 60, 100.0, 100.0,
-                             100.0, 100.0, 10, 1000.0, 7, 10, 1000.0, false));
+                             TradingTime::from_clock(dztrader::Time{20 * 3600 + 59 * 60 + 40}), 60,
+                             100.0, 100.0, 100.0, 100.0, 10, 1000.0, 7, 10, 1000.0, false));
     ASSERT_TRUE(builder.has_current_bar());
     ASSERT_TRUE(sink.events.empty());  // 视为已 open，不补发 open
 
@@ -482,7 +483,7 @@ TEST_F(IntradayBarRestoreTest, RestoreRejectsUnalignedBeginSec) {
 
 TEST_F(IntradayBarRestoreTest, RestoreRejectsInvalidTradingDay) {
     Bar bar = restored_forming_bar();
-    bar.date = 0;
+    bar.date = dztrader::Date{0};
     EXPECT_THROW(builder_.restore(bar), std::invalid_argument);
 }
 
@@ -584,10 +585,10 @@ TEST_F(IntradayBarRestoreTest, ResetAllowsEarlierTradingDayAfterwards) {
     sink_.events.clear();
 
     // reset 清空交易日基准：早于 reset 前 bar 的交易日照常开新 bar，不算乱序
-    builder_.on_tick(make_tick(9 * 3600, 50.0, 7, 707.0, 5, TRADING_DAY - 1));
+    builder_.on_tick(make_tick(9 * 3600, 50.0, 7, 707.0, 5, TRADING_DAY.add_days(-1)));
 
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY - 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(-1));
     EXPECT_EQ(builder_.current_bar().volume, 7);
     EXPECT_EQ(builder_.stats().out_of_order, 0U);
 }

@@ -16,7 +16,7 @@
 #include <variant>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/marketstore/instruments.h>
 
 #include "td/td_notify_types.h"
@@ -76,8 +76,8 @@ struct PersistTask {
     /// NSDMI: FlushSignal 等不带 data 的 Kind 默认构造 (variant 第一个 alternative).
     std::variant<OrderRecord,
                  TradeRecord,
-                 std::vector<DzPositionInfo>,
-                 DzTradingAccount,
+                 std::vector<dztrader::PositionInfo>,
+                 dztrader::TradingAccount,
                  SettlementStatementRecord,
                  TransferSerialRecord,
                  std::vector<marketstore::InstrumentRecord>>
@@ -88,7 +88,7 @@ struct PersistTask {
     /// Kind (TradingAccount/PositionRebuild/SettlementStatement/TransferSerial) 走 designated
     /// 初始化显式填值 (见 td_persist_coordinator.cpp).
     std::string account_id = {};
-    /// Position / PositionRebuild / TradingAccount 用: 交易日 (DzDate 距纪元天数).
+    /// Position / PositionRebuild / TradingAccount 用: 交易日 (dztrader::Date 距纪元天数).
     int64_t trading_day = 0;
     /// FlushSignal 用: enqueue_flush_signal 返回的哨兵 token.
     uint64_t flush_token = 0;
@@ -241,7 +241,7 @@ private:
     /// (Writer 线程启动前) 在主线程调用本函数, 两者不并发。
     void note_failure(const std::string& message);
     void note_recovered();
-    void emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const;
+    void emit_notify(dztrader::NotifyLevel level, const std::string& message, bool popup) const;
     /// 日志/通知里的库名 ("trade" / "market").
     [[nodiscard]] const char* db_label() const noexcept;
 
@@ -250,7 +250,7 @@ private:
     /// 退出前终结全部未完成的 flush 等待者 (set_exception + erase, 不泄漏不永久阻塞).
     void fail_pending_flush_waiters();
 
-    /// DzDate (距纪元天数) -> "YYYYMMDD" 文本 (DB date 列).
+    /// dztrader::Date (距纪元天数) -> "YYYYMMDD" 文本 (DB date 列).
     static std::string format_date(int64_t days);
     /// SQLite 主 result code 是否属于"库文件损坏" (CORRUPT/NOTADB).
     static bool is_corruption(int sqlite_result_code);

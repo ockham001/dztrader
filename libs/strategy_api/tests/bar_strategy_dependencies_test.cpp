@@ -11,7 +11,7 @@
  *      启动时前一条会被当作**该实例创建失败**（进程继续），后一条才是「本部署没有元数据
  *      源」的降级（`InstrumentSpec` 全 0 + 已知限制诊断）。
  *   2. `query_archive_history`：归档域未实现（`dz_db_query_bar` 恒返回 NULL +
- *      `DZ_EC_NOT_IMPLEMENTED`，[ADR
+ *      `dztrader::ErrorCode::NotImplemented`，[ADR
  * 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md)/[ADR
  * 0019](../adr/0019-strategy-sdk-db-backend-scope.md)）， 必须按「无历史」返回 Unavailable
  * 而不是错误——历史是增强项，不阻断启动。
@@ -65,7 +65,7 @@ protected:
         const std::string market_db_path = (db_dir / "market.db").string();
 
         {
-            auto database = dztrader::db::Database::open(
+            auto database = dztrader::db::DatabaseBackend::open(
                 dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path}}},
                 dztrader::db::market_schemas());
             database->migrate();
@@ -113,7 +113,7 @@ protected:
     }
 
     std::unique_ptr<dztrader::test::ScopedHome> home_;
-    DzDatabase* db_ = nullptr;
+    dztrader::Database* db_ = nullptr;
 };
 
 // ============================================================
@@ -189,7 +189,8 @@ HistoryQuery make_query(std::int32_t warmup_bars = 10000) {
 }
 
 /**
- * `dz_db_query_bar` 当前是 stub（恒 NULL + `DZ_EC_NOT_IMPLEMENTED`）：默认实现必须把它当成
+ * `dz_db_query_bar` 当前是 stub（恒 NULL +
+ * `dztrader::ErrorCode::NotImplemented`）：默认实现必须把它当成
  * 「没有历史数据」（`Unavailable`）而不是错误（`Failed`）——否则冷启动会被一个未实现的接口
  * 阻断。错误消息的**措辞归 SDK 契约**（`dz_errmsg()`），这里只断言状态映射与非空诊断，不
  * 把测试钉在 stub 的具体文案上。

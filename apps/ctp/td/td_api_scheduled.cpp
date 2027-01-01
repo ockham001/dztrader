@@ -14,13 +14,13 @@ namespace dztrader::ctp {
 
 // ============================================================================
 // td_api_scheduled.cpp: 定时任务 (参考 md_api_scheduled.cpp)
-// - 事件通道 SHM 预加载 (被动, 由 DZ_FRAME_PRELOAD_EVENT_SHM 触发)
+// - 事件通道 SHM 预加载 (被动, 由 dztrader::FRAME_PRELOAD_EVENT_SHM 触发)
 // - 自动调度 (登录/登出, 对齐分钟 25 秒; 设计 §5.7)
 // 与 md_api_scheduled.cpp 的差异: td 无行情数据通道维护,
 // 登录/登出动作作用于所有 enabled 账户
 // ============================================================================
 
-void TdApi::schedule_event_shm_preload(const DzShmPreload& params) {
+void TdApi::schedule_event_shm_preload(const dztrader::ShmPreload& params) {
     // 随机延迟 0-5 秒, 避免多进程同时文件 I/O (与 md_api_scheduled.cpp 一致)
     auto delay_ms = core::random_jitter(0, 5000);
     SPDLOG_DEBUG("event shm preload scheduled | delay={}ms pages={} bytes={}", delay_ms.count(),
@@ -29,7 +29,7 @@ void TdApi::schedule_event_shm_preload(const DzShmPreload& params) {
                                         [this, params]() { on_event_shm_timer(params); });
 }
 
-void TdApi::on_event_shm_timer(const DzShmPreload& params) {
+void TdApi::on_event_shm_timer(const dztrader::ShmPreload& params) {
     try {
         // 事件通道 reader_ 维护
         if (params.pages > 0) {

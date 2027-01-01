@@ -19,7 +19,7 @@
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 
-#include <dztrader/date_time/date_time.h>            // Date (DzDate 距纪元天数 -> YYYYMMDD)
+#include <dztrader/date_time/date_time.h>            // Date (dztrader::Date 距纪元天数 -> YYYYMMDD)
 #include <dztrader/dbschema/table_schema.h>          // build_upsert_sql（表声明 -> SQL）
 #include <dztrader/marketstore/instrument_schema.h>  // instruments_schema()
 #include <dztrader/marketstore/instruments.h>        // bind_instrument
@@ -283,7 +283,7 @@ void PersistWriter::enqueue(PersistTask task) {
         SPDLOG_WARN("{} db persist backlog | path={} queued={} threshold={}", db_label(), db_path_,
                     queued, policy_.backlog_warn_threshold);
         // 正文是纯 prose（review-checklist §2.6）：队列深度是日志字段，不是用户要读的正文。
-        emit_notify(DZ_NOTIFY_WARN, role_text(role_).backlog, false);
+        emit_notify(dztrader::NotifyLevel::Warn, role_text(role_).backlog, false);
     }
 }
 
@@ -491,7 +491,7 @@ void PersistWriter::apply_trade_task(PersistTask& task) {
         }
         case PersistTask::Kind::Position: {
             // 单行绝对态 upsert (盘中有变化时走它). task.trading_day 是当前交易日.
-            const auto& row = std::get<std::vector<DzPositionInfo>>(task.data).front();
+            const auto& row = std::get<std::vector<dztrader::PositionInfo>>(task.data).front();
             SQLite::Statement& stmt = trade_statement_for(task.kind);
             stmt.reset();
             stmt.clearBindings();
@@ -503,7 +503,7 @@ void PersistWriter::apply_trade_task(PersistTask& task) {
             SQLite::Statement& stmt = trade_statement_for(task.kind);
             stmt.reset();
             stmt.clearBindings();
-            bind_trading_account(stmt, std::get<DzTradingAccount>(task.data),
+            bind_trading_account(stmt, std::get<dztrader::TradingAccount>(task.data),
                                  format_date(task.trading_day), gateway_);
             stmt.exec();
             break;
@@ -543,7 +543,7 @@ void PersistWriter::apply_trade_task(PersistTask& task) {
             del.bind(":date", day);
             del.exec();
             SQLite::Statement& stmt = trade_statement_for(PersistTask::Kind::Position);
-            for (const auto& row : std::get<std::vector<DzPositionInfo>>(task.data)) {
+            for (const auto& row : std::get<std::vector<dztrader::PositionInfo>>(task.data)) {
                 stmt.reset();
                 stmt.clearBindings();
                 bind_position(stmt, row, day, gateway_);
@@ -681,7 +681,7 @@ void PersistWriter::open_trade_database() {
         if (!failing_) {
             failing_ = true;
             last_notify_ = std::chrono::steady_clock::now();
-            emit_notify(DZ_NOTIFY_ERROR, kTradeRebuiltText, /*popup=*/true);
+            emit_notify(dztrader::NotifyLevel::Error, kTradeRebuiltText, /*popup=*/true);
         }
     }
     auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
@@ -895,14 +895,14 @@ void PersistWriter::note_failure(const std::string& message) {
         failing_ = true;
         last_notify_ = now;
         SPDLOG_ERROR("{} db persist failed | path={} error=\"{}\"", db_label(), db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, /*popup=*/true);
+        emit_notify(dztrader::NotifyLevel::Error, notify_text, /*popup=*/true);
         return;
     }
     if (now - last_notify_ >= policy_.sustained_notify_interval) {
         last_notify_ = now;
         SPDLOG_ERROR("{} db persist still failing | path={} error=\"{}\"", db_label(), db_path_,
                      message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, /*popup=*/true);
+        emit_notify(dztrader::NotifyLevel::Error, notify_text, /*popup=*/true);
         return;
     }
     // 首次 ERROR / 每 5 分钟 ERROR 之外不刷屏: 只留 DEBUG 轨迹.
@@ -916,12 +916,14 @@ void PersistWriter::note_recovered() {
     }
     failing_ = false;
     SPDLOG_INFO("{} db persist recovered | path={}", db_label(), db_path_);
-    emit_notify(DZ_NOTIFY_INFO, role_text(role_).recovered, false);
+    emit_notify(dztrader::NotifyLevel::Info, role_text(role_).recovered, false);
 }
 
 const char* PersistWriter::db_label() const noexcept { return role_text(role_).db_name; }
 
-void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const {
+void PersistWriter::emit_notify(dztrader::NotifyLevel level,
+                                const std::string& message,
+                                bool popup) const {
     if (!notify_) {
         return;
     }
@@ -939,7 +941,7 @@ void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message,
 // ============================================================================
 
 std::string PersistWriter::format_date(int64_t days) {
-    // DzDate (距纪元天数) -> "YYYYMMDD" 文本 (交易库 date 列)
+    // dztrader::Date (距纪元天数) -> "YYYYMMDD" 文本 (交易库 date 列)
     dztrader::Date d{static_cast<int32_t>(days)};
     return std::format("{:04d}{:02d}{:02d}", d.year(), d.month(), d.day());
 }

@@ -45,7 +45,7 @@ struct CommitRequest {
     std::string market_version;   ///< 非空 = 用户看过的预览令牌（应用前比对）
     int busy_timeout_ms = 15000;  ///< 行情库写锁等锁档位（契约 §2.12.4 的 15 s 写档）
 
-    /// 导入执行日（`DzDate` 天数）：郑商所规范化「已到期」判定使用；0 = 当前 UTC 日期。
+    /// 导入执行日（`dztrader::Date` 天数）：郑商所规范化「已到期」判定使用；0 = 当前 UTC 日期。
     /// 测试用固定日期，生产不传。
     std::int32_t import_date_days = 0;
 };

@@ -15,10 +15,10 @@ namespace dztrader::webui {
 
 namespace {
 
-/// `DzAccountId` 是 `char[32]`，可用长度 = 31 字节（末字节留给 NUL）。
+/// `dztrader::AccountId` 是 `char[32]`，可用长度 = 31 字节（末字节留给 NUL）。
 /// 契约 rest §2.9.7 预检 4 的「≤ 31 字节」即此容量，不用另写魔数。
 /// （CTP 侧的 12 字节上限不在 dzweb：分层见 ADR 0056 决策 6。）
-constexpr size_t kMaxAccountIdBytes = sizeof(DzAccountId) - 1;
+constexpr size_t kMaxAccountIdBytes = sizeof(dztrader::AccountId) - 1;
 
 }  // namespace
 

@@ -159,18 +159,18 @@ protected:
     /// 从真通道读第一帧 `TD_BATCH_CANCEL_REQ` 并解码 payload（JSON ext 帧，无 instance_id）。
     struct CapturedRequest {
         bool found = false;
-        platform::DzBatchCancelReq payload{};
+        platform::BatchCancelReq payload{};
     };
     CapturedRequest capture_request_frame() {
         CapturedRequest out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_BATCH_CANCEL_REQ) {
+            if (view.type() != dztrader::FRAME_TD_BATCH_CANCEL_REQ) {
                 continue;
             }
             const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
             out.payload = nlohmann::json::parse(begin, begin + view.ext_payload_size())
-                              .get<platform::DzBatchCancelReq>();
+                              .get<platform::BatchCancelReq>();
             out.found = true;
             break;
         }
@@ -185,7 +185,7 @@ protected:
                      int32_t failed = 0,
                      int32_t leg_failed = 0,
                      int32_t error_id = 0) {
-        platform::DzBatchCancelRsp rsp;
+        platform::BatchCancelRsp rsp;
         rsp.request_id = request_id;
         rsp.account_id = "acc_a";
         rsp.matched = matched;
@@ -252,7 +252,7 @@ TEST_F(TdBatchCancelControllerTest, NonStringInstrumentIdIsBadRequest) {
 }
 
 TEST_F(TdBatchCancelControllerTest, OverlongInstrumentIdIsBadRequest) {
-    // `DzInstrumentId` 容量 88 字节（含结尾 NUL）→ 上限 87。超长一律 400，不静默截断
+    // `dztrader::InstrumentId` 容量 88 字节（含结尾 NUL）→ 上限 87。超长一律 400，不静默截断
     // （截断会把「撤 cu2601」变成「撤 cu260」——那是另一份合约）。
     prime_ready_account();
     auto resp = invoke_admin(

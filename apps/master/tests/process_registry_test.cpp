@@ -151,12 +151,13 @@ TEST_F(ProcessRegistryTest, RegisterDuplicateThrows) {
     registry.register_strategy(entry);
     ASSERT_NE(registry.find("dup_strat"), nullptr);
 
-    // 重复注册应抛出 dztrader::Exception(DZ_EC_ALREADY_EXISTS)（process_registry.h 承诺）
+    // 重复注册应抛出 dztrader::Exception(dztrader::ErrorCode::AlreadyExists)（process_registry.h
+    // 承诺）
     try {
         registry.register_strategy(entry);
         FAIL() << "duplicate register_strategy should throw";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_ALREADY_EXISTS);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::AlreadyExists);
     }
     // 失败不改动注册表
     EXPECT_EQ(registry.entries().size(), 1u);

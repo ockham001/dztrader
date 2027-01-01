@@ -70,8 +70,9 @@ public:
     /// 一条计划 leg 的静态事实（发单时登记，回报不改）。
     struct PlannedLeg {
         std::string order_ref;  ///< 该 leg 的 CTP OrderRef（去重键）
-        DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;  ///< 该 leg 的真实开平
-        int32_t volume = 0;  ///< 该 leg 的委托量（**不是**父单量）
+        dztrader::PositionEffect position_effect =
+            dztrader::PositionEffect::Open;  ///< 该 leg 的真实开平
+        int32_t volume = 0;                  ///< 该 leg 的委托量（**不是**父单量）
     };
 
     /// 构造空基准过滤器.
@@ -170,10 +171,10 @@ public:
     /// 最近写入且 **seq 最大**的父单聚合帧（同 seq 后写覆盖；登录完成协议「最后一条重推」用，
     /// Task 6）。更低 seq 的写入不会覆盖它（见 {@link note_latest_parent}）。基准为空返回
     /// nullptr.
-    [[nodiscard]] const DzOrderReport* find_latest_order() const noexcept;
+    [[nodiscard]] const dztrader::OrderReport* find_latest_order() const noexcept;
 
     /// 最近 accept 的成交. 基准为空返回 nullptr.
-    [[nodiscard]] const DzTradeReport* find_latest_trade() const noexcept;
+    [[nodiscard]] const dztrader::TradeReport* find_latest_trade() const noexcept;
 
     /// 指定交易日的活动委托（**按 leg 逐条**，非终态）。
     ///
@@ -203,7 +204,7 @@ public:
     /// 由调用方按定位上下文分类（有定位 → accepted / failed；没有定位且无法证明已全部终态
     /// → failed，绝不像「已结束」那样静默跳过；已确认终态的仍归 `skipped`）。
     ///
-    /// @param trading_day 交易日（`DzDate` 距纪元天数）
+    /// @param trading_day 交易日（`dztrader::Date` 距纪元天数）
     /// @param instrument_id 合约过滤；空串 = 不过滤（该账户全部合约）
     [[nodiscard]] std::vector<int64_t> parents_in_batch_cancel_scope(
         int32_t trading_day, const std::string& instrument_id) const;
@@ -249,7 +250,7 @@ private:
     /// 一个 leg 槽：计划事实 + 该 leg 最新回报。
     struct LegSlot {
         std::string order_ref;
-        DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;
+        dztrader::PositionEffect position_effect = dztrader::PositionEffect::Open;
         int32_t planned_volume = 0;
         /// 该 leg 最新回报行；`has_report == false` 时表示计划中但尚未回报。
         OrderRecord report{};
@@ -298,7 +299,7 @@ private:
     /// 归一化 `order_ref`、登记 leg 去重键、按 `has_report` 建槽。
     void add_leg_slot(ParentEntry& parent,
                       const std::string& order_ref,
-                      DzPositionEffect position_effect,
+                      dztrader::PositionEffect position_effect,
                       int32_t planned_volume,
                       const OrderRecord& report,
                       bool has_report);
@@ -339,8 +340,8 @@ private:
         trade_keys_;
     /// 最近写入的父单聚合帧（**seq 最大**，同 seq 后写覆盖）/ 最后写入的成交帧
     /// (SHM 帧格式, 供 find_latest_* 返回).
-    DzOrderReport latest_order_{};
-    DzTradeReport latest_trade_{};
+    dztrader::OrderReport latest_order_{};
+    dztrader::TradeReport latest_trade_{};
     bool has_order_ = false;
     bool has_trade_ = false;
 };

@@ -107,16 +107,16 @@ public:
     /// 写一帧 md tick。无 gtest 断言: 可在任意线程调用。
     bool write_tick(double last_price) {
         MultiWriter writer = MultiWriter::create(open_md_meta(), "engine_test_md_writer");
-        DzTick tick{};
+        dztrader::Tick tick{};
         tick.last_price = last_price;
-        return writer.write_frame(DZ_FRAME_TICK, tick);
+        return writer.write_frame(dztrader::FRAME_TICK, tick);
     }
 
     /// 写定向本策略的 SHUTDOWN 帧。无 gtest 断言: 可在任意线程调用。
     bool write_shutdown(std::string_view strategy_id) {
         MultiWriter writer = MultiWriter::create(open_event_meta(), "engine_test_writer");
         const bool ok =
-            writer.write_ext_inst_frame(DZ_FRAME_SHUTDOWN, strategy_id.data(), nullptr, 0);
+            writer.write_ext_inst_frame(dztrader::FRAME_SHUTDOWN, strategy_id.data(), nullptr, 0);
         writer.notify_subscribers();
         return ok;
     }
@@ -125,7 +125,7 @@ public:
     /// (正常路径策略侧自退出, 不触发)。策略 ID 由 exe_stem 直接计算
     /// (dz_init 身份 = 可执行文件名), 不依赖 on_start 时才写入的局部变量 --
     /// 否则调用点(均在 run_strategy 之前)传入空串, 兜底会静默失效并挂到 ctest 超时。
-    /// 信号量名与 DzContext 构造一致 (strategy_identity: "stg." + exe_stem)。
+    /// 信号量名与 dztrader::Context 构造一致 (strategy_identity: "stg." + exe_stem)。
     void start_rescue(int timeout_ms) { start_rescue_impl(timeout_ms, nullptr); }
 
     /// 停止信号测试专用: 等 on_start 置位 started 后再写 SHUTDOWN + notify。
@@ -169,38 +169,38 @@ private:
 
 class FullStrategy {
 public:
-    void on_start(DzContext*) { ++start_count; }
+    void on_start(dztrader::Context*) { ++start_count; }
     void on_stop() { ++stop_count; }
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         last_price = tick.last_price;
         ++tick_count;
     }
-    void on_trade_report(const DzTradeReport& rpt) {
+    void on_trade_report(const dztrader::TradeReport& rpt) {
         trade_id = std::string(rpt.trade_id);
         trade_price = rpt.price;
         trade_volume = rpt.volume;
         ++trade_count;
     }
-    void on_order_report(const DzOrderReport& rpt) {
+    void on_order_report(const dztrader::OrderReport& rpt) {
         order_id = rpt.order_id;
         order_price = rpt.price;
         order_volume = rpt.volume;
         ++order_count;
     }
-    void on_position_info(const DzPositionInfo& info) {
+    void on_position_info(const dztrader::PositionInfo& info) {
         last_position_instrument = std::string(info.instrument_id);
         position_volume = info.volume;
         position_frozen = info.frozen_volume;
         position_price = info.price;
         ++position_count;
     }
-    void on_trading_account(const DzTradingAccount& account) {
+    void on_trading_account(const dztrader::TradingAccount& account) {
         last_account_id = std::string(account.account_id);
         account_balance = account.balance;
         account_available = account.available;
         ++account_count;
     }
-    void on_schedule(const DzScheduleEvent& ev) {
+    void on_schedule(const dztrader::ScheduleEvent& ev) {
         ++schedule_count;
         timer_id = ev.timer_id;
     }
@@ -208,12 +208,12 @@ public:
         ++input_count;
         last_input = std::string(data);
     }
-    void on_error(DzErrorCode code, std::string_view message) {
+    void on_error(dztrader::ErrorCode code, std::string_view message) {
         ++error_count;
         error_code = code;
         error_message = std::string(message);
     }
-    void on_account_status(const DzAccountStatus& status) {
+    void on_account_status(const dztrader::AccountStatus& status) {
         last_account_status = status;
         ++account_status_count;
     }
@@ -232,22 +232,22 @@ public:
     double last_price = 0.0;
     std::string trade_id;
     double trade_price = 0.0;
-    DzVolume trade_volume = 0;
+    dztrader::Volume trade_volume = 0;
     int64_t order_id = -1;
     double order_price = 0.0;
-    DzVolume order_volume = 0;
+    dztrader::Volume order_volume = 0;
     std::string last_position_instrument;
-    DzLargeVolume position_volume = 0;
-    DzLargeVolume position_frozen = 0;
+    dztrader::LargeVolume position_volume = 0;
+    dztrader::LargeVolume position_frozen = 0;
     double position_price = 0.0;
     std::string last_account_id;
     double account_balance = 0.0;
     double account_available = 0.0;
-    DzTimerId timer_id = 0;
+    dztrader::TimerId timer_id = 0;
     std::string last_input;
-    DzErrorCode error_code = 0;
+    dztrader::ErrorCode error_code = dztrader::ErrorCode::Ok;
     std::string error_message;
-    DzAccountStatus last_account_status{};
+    dztrader::AccountStatus last_account_status{};
 };
 
 static_assert(dztrader::Strategy<FullStrategy>);
@@ -256,14 +256,14 @@ static_assert(dztrader::Strategy<dztrader::StrategyBase>);
 // concept 约束 (on_start 必选, on_tick 可选; 拼错的可选回调由启动自检行暴露)
 namespace {
 struct MissingOnStart {
-    void on_tick(const DzTick&) {}
+    void on_tick(const dztrader::Tick&) {}
 };
 struct WithoutOnTick {
-    void on_start(DzContext*) {}
+    void on_start(dztrader::Context*) {}
 };
 struct MisspelledTick {
-    void on_start(DzContext*) {}
-    void onTick(const DzTick&) {}  // 驼峰拼写错误: on_tick 探测为否, 不再是编译错误
+    void on_start(dztrader::Context*) {}
+    void onTick(const dztrader::Tick&) {}  // 驼峰拼写错误: on_tick 探测为否, 不再是编译错误
 };
 static_assert(!dztrader::Strategy<MissingOnStart>);
 static_assert(dztrader::Strategy<WithoutOnTick>);
@@ -275,15 +275,15 @@ static_assert(!dztrader::strategy_engine_internal::HasOnTick<MisspelledTick>);
 // exit_code 只接受精确 int32_t (拒绝 bool/int64 等可转换类型导致的静默收窄)
 namespace {
 struct BadExitCodeBool {
-    void on_start(DzContext*) {}
+    void on_start(dztrader::Context*) {}
     bool exit_code() const noexcept { return true; }
 };
 struct BadExitCodeInt64 {
-    void on_start(DzContext*) {}
+    void on_start(dztrader::Context*) {}
     int64_t exit_code() const noexcept { return 0; }
 };
 struct GoodExitCode {
-    void on_start(DzContext*) {}
+    void on_start(dztrader::Context*) {}
     int32_t exit_code() const noexcept { return 0; }
 };
 static_assert(!dztrader::strategy_engine_internal::HasExitCode<BadExitCodeBool>);
@@ -310,7 +310,7 @@ TEST_F(StrategyEngineTest, RunStrategyDispatchesMdTickThenExitsOnShutdown) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             // 100ms 后 on_schedule 主动退出; dz_wait 期间为定时器超时等待
@@ -319,8 +319,8 @@ TEST_F(StrategyEngineTest, RunStrategyDispatchesMdTickThenExitsOnShutdown) {
             tick_written.store(fixture.write_tick(1234.5));
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -345,8 +345,8 @@ TEST_F(StrategyEngineTest, RunStrategyDispatchesMdTickThenExitsOnShutdown) {
 
 TEST_F(StrategyEngineTest, MinimalStrategyStillExitsCleanlyWithoutOptionalCallbacks) {
     struct MinimalStrategy {
-        void on_start(DzContext*) { ++start_count; }
-        void on_tick(const DzTick&) { ++tick_count; }
+        void on_start(dztrader::Context*) { ++start_count; }
+        void on_tick(const dztrader::Tick&) { ++tick_count; }
         int start_count = 0;
         int tick_count = 0;
     };
@@ -362,13 +362,13 @@ TEST_F(StrategyEngineTest, MinimalStrategyStillExitsCleanlyWithoutOptionalCallba
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_schedule(const DzScheduleEvent&) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_schedule(const dztrader::ScheduleEvent&) {
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
         // Hook 未实现 on_stop/on_error: 引擎编译期探测应跳过, 不崩溃
@@ -400,13 +400,13 @@ TEST_F(StrategyEngineTest, ShutdownWakesBlockedWaitWithoutPendingTimers) {
         FullStrategy& inner;
         std::atomic<bool>& started;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             started.store(true);  // reader/信号量已就绪, 通知测试线程写 SHUTDOWN
             // 不排任何定时器: 下一条 dz_wait 阻塞在信号量上
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -427,15 +427,15 @@ TEST_F(StrategyEngineTest, ShutdownWakesBlockedWaitWithoutPendingTimers) {
 
 TEST_F(StrategyEngineTest, ScheduleCallbackReceivesDzScheduleEventPayload) {
     struct TimerStrategy {
-        void on_start(DzContext*) { ++start_count; }
-        void on_tick(const DzTick&) {}
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_start(dztrader::Context*) { ++start_count; }
+        void on_tick(const dztrader::Tick&) {}
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             ++schedule_count;
             fired_timer_id = ev.timer_id;
         }
         int start_count = 0;
         int schedule_count = 0;
-        DzTimerId fired_timer_id = 0;
+        dztrader::TimerId fired_timer_id = 0;
     };
     static_assert(dztrader::Strategy<TimerStrategy>);
 
@@ -448,16 +448,16 @@ TEST_F(StrategyEngineTest, ScheduleCallbackReceivesDzScheduleEventPayload) {
         std::string& strategy_id;
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
-        DzTimerId scheduled_id = DZ_TIMER_INVALID;
+        dztrader::TimerId scheduled_id = dztrader::TIMER_INVALID;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
-            // 50ms 一次性定时器: on_schedule 收 DzScheduleEvent 后写 SHUTDOWN 结束
+            // 50ms 一次性定时器: on_schedule 收 dztrader::ScheduleEvent 后写 SHUTDOWN 结束
             scheduled_id = dz_schedule_after(ctx, 50);
         }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -473,7 +473,7 @@ TEST_F(StrategyEngineTest, ScheduleCallbackReceivesDzScheduleEventPayload) {
 
     EXPECT_EQ(rc, 0);
     EXPECT_EQ(strategy.start_count, 1);
-    EXPECT_NE(hook.scheduled_id, DZ_TIMER_INVALID);
+    EXPECT_NE(hook.scheduled_id, dztrader::TIMER_INVALID);
     EXPECT_EQ(strategy.schedule_count, 1);
     EXPECT_EQ(strategy.fired_timer_id, hook.scheduled_id);
     EXPECT_TRUE(shutdown_written.load());
@@ -481,12 +481,12 @@ TEST_F(StrategyEngineTest, ScheduleCallbackReceivesDzScheduleEventPayload) {
 
 TEST_F(StrategyEngineTest, ExceptionInOnTickIsCaughtAndEngineKeepsRunning) {
     struct ThrowingStrategy {
-        void on_start(DzContext*) { ++start_count; }
-        void on_tick(const DzTick&) {
+        void on_start(dztrader::Context*) { ++start_count; }
+        void on_tick(const dztrader::Tick&) {
             ++tick_count;
             throw std::runtime_error("boom in on_tick");
         }
-        void on_error(DzErrorCode code, std::string_view message) {
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
             ++error_count;
             last_error_code = code;
             last_error_message = std::string(message);
@@ -494,7 +494,7 @@ TEST_F(StrategyEngineTest, ExceptionInOnTickIsCaughtAndEngineKeepsRunning) {
         int start_count = 0;
         int tick_count = 0;
         int error_count = 0;
-        DzErrorCode last_error_code = 0;
+        dztrader::ErrorCode last_error_code = dztrader::ErrorCode::Ok;
         std::string last_error_message;
     };
     static_assert(dztrader::Strategy<ThrowingStrategy>);
@@ -507,15 +507,19 @@ TEST_F(StrategyEngineTest, ExceptionInOnTickIsCaughtAndEngineKeepsRunning) {
         std::string& strategy_id;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             (void)fixture.write_tick(99.0);
         }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_error(DzErrorCode code, std::string_view message) { inner.on_error(code, message); }
-        void on_schedule(const DzScheduleEvent&) { (void)fixture.write_shutdown(strategy_id); }
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
+            inner.on_error(code, message);
+        }
+        void on_schedule(const dztrader::ScheduleEvent&) {
+            (void)fixture.write_shutdown(strategy_id);
+        }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -530,20 +534,20 @@ TEST_F(StrategyEngineTest, ExceptionInOnTickIsCaughtAndEngineKeepsRunning) {
     EXPECT_EQ(strategy.start_count, 1);
     EXPECT_EQ(strategy.tick_count, 1);
     EXPECT_EQ(strategy.error_count, 1);
-    EXPECT_EQ(strategy.last_error_code, DZ_EC_INTERNAL);
+    EXPECT_EQ(strategy.last_error_code, dztrader::ErrorCode::Internal);
     EXPECT_NE(strategy.last_error_message.find("boom"), std::string::npos);
 }
 
 // dispatch_ui_input 有独立 try/catch 边界 (strategy_engine.h): on_ui_input 抛异常
-// 须经 on_error 报告 DZ_EC_INTERNAL, 引擎继续运行并正常退出。
+// 须经 on_error 报告 dztrader::ErrorCode::Internal, 引擎继续运行并正常退出。
 TEST_F(StrategyEngineTest, ExceptionInOnUiInputIsCaughtAndEngineKeepsRunning) {
     struct ThrowingStrategy {
-        void on_start(DzContext*) { ++start_count; }
+        void on_start(dztrader::Context*) { ++start_count; }
         void on_ui_input(std::string_view) {
             ++input_count;
             throw std::runtime_error("boom");  // 不含回调名: 断言引擎自己带 callback=
         }
-        void on_error(DzErrorCode code, std::string_view message) {
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
             ++error_count;
             last_error_code = code;
             last_error_message = std::string(message);
@@ -551,7 +555,7 @@ TEST_F(StrategyEngineTest, ExceptionInOnUiInputIsCaughtAndEngineKeepsRunning) {
         int start_count = 0;
         int input_count = 0;
         int error_count = 0;
-        DzErrorCode last_error_code = 0;
+        dztrader::ErrorCode last_error_code = dztrader::ErrorCode::Ok;
         std::string last_error_message;
     };
     static_assert(dztrader::Strategy<ThrowingStrategy>);
@@ -564,20 +568,24 @@ TEST_F(StrategyEngineTest, ExceptionInOnUiInputIsCaughtAndEngineKeepsRunning) {
         std::string& strategy_id;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             const char* payload = R"({"action":"pause"})";
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            (void)writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, strategy_id.c_str(),
+            (void)writer.write_ext_inst_frame(dztrader::FRAME_UI_INPUT, strategy_id.c_str(),
                                               reinterpret_cast<const std::byte*>(payload),
                                               static_cast<uint32_t>(std::strlen(payload)));
         }
         void on_ui_input(std::string_view data) { inner.on_ui_input(data); }
-        void on_error(DzErrorCode code, std::string_view message) { inner.on_error(code, message); }
-        void on_schedule(const DzScheduleEvent&) { (void)fixture.write_shutdown(strategy_id); }
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
+            inner.on_error(code, message);
+        }
+        void on_schedule(const dztrader::ScheduleEvent&) {
+            (void)fixture.write_shutdown(strategy_id);
+        }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -591,18 +599,18 @@ TEST_F(StrategyEngineTest, ExceptionInOnUiInputIsCaughtAndEngineKeepsRunning) {
     EXPECT_EQ(strategy.start_count, 1);
     EXPECT_EQ(strategy.input_count, 1);
     EXPECT_EQ(strategy.error_count, 1);
-    EXPECT_EQ(strategy.last_error_code, DZ_EC_INTERNAL);
+    EXPECT_EQ(strategy.last_error_code, dztrader::ErrorCode::Internal);
     EXPECT_NE(strategy.last_error_message.find("callback=on_ui_input"), std::string::npos);
 }
 
 TEST_F(StrategyEngineTest, ExceptionInOnErrorDoesNotEscapeEngine) {
     struct BadErrorStrategy {
-        void on_start(DzContext*) { ++start_count; }
-        void on_tick(const DzTick&) {
+        void on_start(dztrader::Context*) { ++start_count; }
+        void on_tick(const dztrader::Tick&) {
             ++tick_count;
             throw std::runtime_error("primary failure");
         }
-        void on_error(DzErrorCode, std::string_view) {
+        void on_error(dztrader::ErrorCode, std::string_view) {
             ++error_count;
             throw std::runtime_error("error handler itself throws");
         }
@@ -620,15 +628,19 @@ TEST_F(StrategyEngineTest, ExceptionInOnErrorDoesNotEscapeEngine) {
         std::string& strategy_id;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             (void)fixture.write_tick(1.0);
         }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_error(DzErrorCode code, std::string_view message) { inner.on_error(code, message); }
-        void on_schedule(const DzScheduleEvent&) { (void)fixture.write_shutdown(strategy_id); }
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
+            inner.on_error(code, message);
+        }
+        void on_schedule(const dztrader::ScheduleEvent&) {
+            (void)fixture.write_shutdown(strategy_id);
+        }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -647,15 +659,15 @@ TEST_F(StrategyEngineTest, ExceptionInOnErrorDoesNotEscapeEngine) {
 
 TEST_F(StrategyEngineTest, ExceptionInOnStartReleasesSessionAndReturnsError) {
     struct ThrowingStartStrategy {
-        void on_start(DzContext*) { throw std::runtime_error("boom in on_start"); }
-        void on_tick(const DzTick&) {}
-        void on_error(DzErrorCode code, std::string_view message) {
+        void on_start(dztrader::Context*) { throw std::runtime_error("boom in on_start"); }
+        void on_tick(const dztrader::Tick&) {}
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
             ++error_count;
             last_error_code = code;
             last_error_message = std::string(message);
         }
         int error_count = 0;
-        DzErrorCode last_error_code = 0;
+        dztrader::ErrorCode last_error_code = dztrader::ErrorCode::Ok;
         std::string last_error_message;
     };
     static_assert(dztrader::Strategy<ThrowingStartStrategy>);
@@ -663,32 +675,34 @@ TEST_F(StrategyEngineTest, ExceptionInOnStartReleasesSessionAndReturnsError) {
     ThrowingStartStrategy strategy;
     std::string strategy_id;
 
-    // on_start 抛异常 = 生命周期失败: 引擎应释放会话并返回 DZ_EC_INTERNAL,
+    // on_start 抛异常 = 生命周期失败: 引擎应释放会话并返回 dztrader::ErrorCode::Internal,
     // 不进入主循环 (on_tick 永不触发, 亦无需 SHUTDOWN 退出)
     struct HookStrategy {
         ThrowingStartStrategy& inner;
         std::string& strategy_id;
         int rogue_tick_count = 0;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             inner.on_start(ctx);
         }
-        void on_tick(const DzTick&) { ++rogue_tick_count; }
-        void on_error(DzErrorCode code, std::string_view message) { inner.on_error(code, message); }
+        void on_tick(const dztrader::Tick&) { ++rogue_tick_count; }
+        void on_error(dztrader::ErrorCode code, std::string_view message) {
+            inner.on_error(code, message);
+        }
     };
 
     HookStrategy hook{strategy, strategy_id};
     const int32_t rc = dztrader::run_strategy(hook);
 
-    EXPECT_EQ(rc, DZ_EC_INTERNAL);
+    EXPECT_EQ(rc, static_cast<int32_t>(dztrader::ErrorCode::Internal));
     EXPECT_EQ(strategy.error_count, 1);
-    EXPECT_EQ(strategy.last_error_code, DZ_EC_INTERNAL);
+    EXPECT_EQ(strategy.last_error_code, dztrader::ErrorCode::Internal);
     EXPECT_NE(strategy.last_error_message.find("boom in on_start"), std::string::npos);
     EXPECT_EQ(hook.rogue_tick_count, 0);  // 未进入主循环
 
     // 会话已释放: 同进程可再次 dz_init 成功 (证明 dz_release 已执行)
-    DzContext* ctx = dz_init();
+    dztrader::Context* ctx = dz_init();
     ASSERT_NE(ctx, nullptr) << "session should be releasable after on_start failure";
     dz_release(ctx);
 }
@@ -704,14 +718,14 @@ TEST_F(StrategyEngineTest, TradeAndOrderReportsDispatchedWithPayload) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             // TD 回报帧走事件通道 (basic struct 帧, 写法同 trade_api_test)
             // SDK 按 payload strategy_id 定向过滤, 须填本策略裸名才放行;
             // 且各帧须带递增 seq (账户级 ingest 去重按 (account_id, seq), 同值会被判已应用)
-            DzTradeReport trade{};
+            dztrader::TradeReport trade{};
             trade.price = 3888.5;
             trade.volume = 7;
             trade.seq = 1;
@@ -719,20 +733,20 @@ TEST_F(StrategyEngineTest, TradeAndOrderReportsDispatchedWithPayload) {
             dztrader::copy_string(trade.strategy_id, strategy_id.c_str(), true);
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            (void)writer.write_frame(DZ_FRAME_TRADE_REPORT, trade);
-            DzOrderReport order{};
+            (void)writer.write_frame(dztrader::FRAME_TRADE_REPORT, trade);
+            dztrader::OrderReport order{};
             order.order_id = 42;
             order.price = 3901.0;
             order.volume = 3;
             order.seq = 2;
             dztrader::copy_string(order.strategy_id, strategy_id.c_str(), true);
-            (void)writer.write_frame(DZ_FRAME_ORDER_REPORT, order);
+            (void)writer.write_frame(dztrader::FRAME_ORDER_REPORT, order);
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_trade_report(const DzTradeReport& rpt) { inner.on_trade_report(rpt); }
-        void on_order_report(const DzOrderReport& rpt) { inner.on_order_report(rpt); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_trade_report(const dztrader::TradeReport& rpt) { inner.on_trade_report(rpt); }
+        void on_order_report(const dztrader::OrderReport& rpt) { inner.on_order_report(rpt); }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -771,38 +785,39 @@ TEST_F(StrategyEngineTest, PositionAndAccountFramesDispatchedUnfiltered) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
-            // DZ_FRAME_POSITION_INFO/DZ_FRAME_TRADING_ACCOUNT 为全量透传帧 (无策略过滤): 不填
-            // strategy_id 也应分发, 写法同 TradeAndOrderReportsDispatchedWithPayload (basic struct
-            // 帧); 各帧须带递增 seq (账户级 ingest 去重按 (account_id, seq), 同值会被判已应用)
-            DzPositionInfo info{};
+            // dztrader::FRAME_POSITION_INFO/dztrader::FRAME_TRADING_ACCOUNT 为全量透传帧
+            // (无策略过滤): 不填 strategy_id 也应分发, 写法同
+            // TradeAndOrderReportsDispatchedWithPayload (basic struct 帧); 各帧须带递增 seq (账户级
+            // ingest 去重按 (account_id, seq), 同值会被判已应用)
+            dztrader::PositionInfo info{};
             info.seq = 1;
             dztrader::copy_string(info.account_id, "CTP001", true);
             dztrader::copy_string(info.instrument_id, "IF2603", true);
-            info.direction = DZ_DIRECTION_LONG;
+            info.direction = dztrader::Direction::Long;
             info.volume = 5;
             info.frozen_volume = 2;
             info.price = 3950.5;
-            DzTradingAccount account{};
+            dztrader::TradingAccount account{};
             account.seq = 2;
             dztrader::copy_string(account.account_id, "CTP001", true);
             account.balance = 100000.0;
             account.available = 80000.0;
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            (void)writer.write_frame(DZ_FRAME_POSITION_INFO, info);
-            (void)writer.write_frame(DZ_FRAME_TRADING_ACCOUNT, account);
+            (void)writer.write_frame(dztrader::FRAME_POSITION_INFO, info);
+            (void)writer.write_frame(dztrader::FRAME_TRADING_ACCOUNT, account);
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_position_info(const DzPositionInfo& info) { inner.on_position_info(info); }
-        void on_trading_account(const DzTradingAccount& account) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_position_info(const dztrader::PositionInfo& info) { inner.on_position_info(info); }
+        void on_trading_account(const dztrader::TradingAccount& account) {
             inner.on_trading_account(account);
         }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -842,7 +857,7 @@ TEST_F(StrategyEngineTest, UserInputFrameDirectedToOwnStrategyDispatched) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
@@ -852,14 +867,14 @@ TEST_F(StrategyEngineTest, UserInputFrameDirectedToOwnStrategyDispatched) {
             const char* payload = R"({"action":"pause","reason":"manual"})";
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            (void)writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, strategy_id.c_str(),
+            (void)writer.write_ext_inst_frame(dztrader::FRAME_UI_INPUT, strategy_id.c_str(),
                                               reinterpret_cast<const std::byte*>(payload),
                                               static_cast<uint32_t>(std::strlen(payload)));
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
         void on_ui_input(std::string_view data) { inner.on_ui_input(data); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -892,24 +907,26 @@ TEST_F(StrategyEngineTest, AccountStatusFrameDispatchedUnfiltered) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
-            // DZ_FRAME_ACCOUNT_STATUS 为全量透传帧 (无策略过滤), basic struct 帧写法同
-            // DZ_FRAME_POSITION_INFO/DZ_FRAME_TRADING_ACCOUNT 用例
-            DzAccountStatus status{};
+            // dztrader::FRAME_ACCOUNT_STATUS 为全量透传帧 (无策略过滤), basic struct 帧写法同
+            // dztrader::FRAME_POSITION_INFO/dztrader::FRAME_TRADING_ACCOUNT 用例
+            dztrader::AccountStatus status{};
             dztrader::copy_string(status.account_id, "CTP001", true);
             dztrader::copy_string(status.gateway_name, "dztd_ctp", true);
-            status.state = DZ_ACCOUNT_READY;
+            status.state = dztrader::AccountState::Ready;
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            (void)writer.write_frame(DZ_FRAME_ACCOUNT_STATUS, status);
+            (void)writer.write_frame(dztrader::FRAME_ACCOUNT_STATUS, status);
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_account_status(const DzAccountStatus& status) { inner.on_account_status(status); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_account_status(const dztrader::AccountStatus& status) {
+            inner.on_account_status(status);
+        }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -927,7 +944,7 @@ TEST_F(StrategyEngineTest, AccountStatusFrameDispatchedUnfiltered) {
     EXPECT_EQ(strategy.account_status_count, 1);
     EXPECT_STREQ(strategy.last_account_status.account_id, "CTP001");
     EXPECT_STREQ(strategy.last_account_status.gateway_name, "dztd_ctp");
-    EXPECT_EQ(strategy.last_account_status.state, DZ_ACCOUNT_READY);
+    EXPECT_EQ(strategy.last_account_status.state, dztrader::AccountState::Ready);
     EXPECT_TRUE(shutdown_written.load());
     EXPECT_EQ(strategy.stop_count, 1);
 }
@@ -943,28 +960,31 @@ TEST_F(StrategyEngineTest, AccountStatusWrongSizeFrameNotDispatched) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
             // 超长帧防御 (payload_size_matches): frame_size = 头 + 104 + 8,
-            // SDK 对布局偏离的 DZ_FRAME_ACCOUNT_STATUS 帧丢弃不分发
-            DzAccountStatus status{};
+            // SDK 对布局偏离的 dztrader::FRAME_ACCOUNT_STATUS 帧丢弃不分发
+            dztrader::AccountStatus status{};
             dztrader::copy_string(status.account_id, "CTP001", true);
             dztrader::copy_string(status.gateway_name, "dztd_ctp", true);
-            status.state = DZ_ACCOUNT_READY;
+            status.state = dztrader::AccountState::Ready;
             dztrader::shm::MultiWriter writer = dztrader::shm::MultiWriter::create(
                 fixture.event_channel_meta(), "engine_test_writer");
-            auto* frame = writer.open_frame(DZ_FRAME_ACCOUNT_STATUS, sizeof(DzAccountStatus) + 8);
+            auto* frame = writer.open_frame(dztrader::FRAME_ACCOUNT_STATUS,
+                                            sizeof(dztrader::AccountStatus) + 8);
             if (frame != nullptr) {
-                std::memcpy(frame, &status, sizeof(DzAccountStatus));
+                std::memcpy(frame, &status, sizeof(dztrader::AccountStatus));
                 writer.close_frame();
             }
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_account_status(const DzAccountStatus& status) { inner.on_account_status(status); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_account_status(const dztrader::AccountStatus& status) {
+            inner.on_account_status(status);
+        }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -979,7 +999,7 @@ TEST_F(StrategyEngineTest, AccountStatusWrongSizeFrameNotDispatched) {
     join_threads();
 
     EXPECT_EQ(rc, 0);
-    // frame_size 不符: DZ_FRAME_ACCOUNT_STATUS 帧被 SDK 丢弃, 不分发到策略
+    // frame_size 不符: dztrader::FRAME_ACCOUNT_STATUS 帧被 SDK 丢弃, 不分发到策略
     EXPECT_EQ(strategy.account_status_count, 0);
     EXPECT_TRUE(shutdown_written.load());
     EXPECT_EQ(strategy.stop_count, 1);
@@ -1013,16 +1033,18 @@ TEST_F(StrategyEngineTest, StartupSelfCheckListsAllProbes) {
         std::atomic<bool>& shutdown_written;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
         void on_stop() { inner.on_stop(); }
-        void on_tick(const DzTick& tick) { inner.on_tick(tick); }
-        void on_trade_report(const DzTradeReport&) {}
-        void on_account_status(const DzAccountStatus& status) { inner.on_account_status(status); }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_tick(const dztrader::Tick& tick) { inner.on_tick(tick); }
+        void on_trade_report(const dztrader::TradeReport&) {}
+        void on_account_status(const dztrader::AccountStatus& status) {
+            inner.on_account_status(status);
+        }
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
@@ -1060,12 +1082,12 @@ TEST_F(StrategyEngineTest, StrategyWithoutOnTickRunsAndSelfCheckShowsTickNo) {
         StrategyEngineTest& fixture;
         int& stop_count;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
         void on_stop() { ++stop_count; }
-        void on_schedule(const DzScheduleEvent&) {
+        void on_schedule(const dztrader::ScheduleEvent&) {
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
     };
@@ -1106,7 +1128,7 @@ TEST_F(StrategyEngineTest, OnStopExceptionIsNotForwardedToOnError) {
         int& stop_count;
         int& error_count;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
@@ -1114,10 +1136,10 @@ TEST_F(StrategyEngineTest, OnStopExceptionIsNotForwardedToOnError) {
             ++stop_count;
             throw std::runtime_error("on_stop failed");
         }
-        void on_schedule(const DzScheduleEvent&) {
+        void on_schedule(const dztrader::ScheduleEvent&) {
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
-        void on_error(DzErrorCode, std::string_view) { ++error_count; }
+        void on_error(dztrader::ErrorCode, std::string_view) { ++error_count; }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -1133,34 +1155,35 @@ TEST_F(StrategyEngineTest, OnStopExceptionIsNotForwardedToOnError) {
 
 TEST_F(StrategyEngineTest, MalformedUiInputFramesAreDropped) {
     FullStrategy strategy;
-    constexpr size_t kMinExtSize = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    constexpr size_t kMinExtSize =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader);
 
     // 1) 帧长不足 ext 头
-    std::vector<std::byte> too_short(sizeof(DzFrameHeader), std::byte{0});
-    auto* short_hdr = reinterpret_cast<DzFrameHeader*>(too_short.data());
+    std::vector<std::byte> too_short(sizeof(dztrader::FrameHeader), std::byte{0});
+    auto* short_hdr = reinterpret_cast<dztrader::FrameHeader*>(too_short.data());
     short_hdr->frame_size = static_cast<uint32_t>(too_short.size());
-    short_hdr->frame_type = DZ_FRAME_UI_INPUT;
+    short_hdr->frame_type = dztrader::FRAME_UI_INPUT;
     dztrader::strategy_engine_internal::dispatch_ui_input(strategy, too_short.data());
 
     // 2) data_size 越出帧尾
     std::vector<std::byte> out_of_frame(kMinExtSize, std::byte{0});
-    auto* out_hdr = reinterpret_cast<DzFrameHeader*>(out_of_frame.data());
+    auto* out_hdr = reinterpret_cast<dztrader::FrameHeader*>(out_of_frame.data());
     out_hdr->frame_size = static_cast<uint32_t>(out_of_frame.size());
-    out_hdr->frame_type = DZ_FRAME_UI_INPUT;
-    auto* out_ext =
-        reinterpret_cast<DzExtInstFrameHeader*>(out_of_frame.data() + sizeof(DzFrameHeader));
+    out_hdr->frame_type = dztrader::FRAME_UI_INPUT;
+    auto* out_ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(out_of_frame.data() +
+                                                                    sizeof(dztrader::FrameHeader));
     dztrader::copy_string(out_ext->instance_id, "stg_test", true);
     out_ext->data_size = 512;
     dztrader::strategy_engine_internal::dispatch_ui_input(strategy, out_of_frame.data());
 
     // 3) instance_id 无 NUL 终止符
     std::vector<std::byte> no_terminator(kMinExtSize, std::byte{0});
-    auto* term_hdr = reinterpret_cast<DzFrameHeader*>(no_terminator.data());
+    auto* term_hdr = reinterpret_cast<dztrader::FrameHeader*>(no_terminator.data());
     term_hdr->frame_size = static_cast<uint32_t>(no_terminator.size());
-    term_hdr->frame_type = DZ_FRAME_UI_INPUT;
-    auto* term_ext =
-        reinterpret_cast<DzExtInstFrameHeader*>(no_terminator.data() + sizeof(DzFrameHeader));
-    std::memset(term_ext->instance_id, 'x', sizeof(DzInstanceId));
+    term_hdr->frame_type = dztrader::FRAME_UI_INPUT;
+    auto* term_ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(no_terminator.data() +
+                                                                     sizeof(dztrader::FrameHeader));
+    std::memset(term_ext->instance_id, 'x', sizeof(dztrader::InstanceId));
     term_ext->data_size = 0;
     dztrader::strategy_engine_internal::dispatch_ui_input(strategy, no_terminator.data());
 
@@ -1168,10 +1191,11 @@ TEST_F(StrategyEngineTest, MalformedUiInputFramesAreDropped) {
 
     // 4) 良构帧仍正常分发 (帧契约要求 frame_size 为 8 的倍数: 80 + 8)
     std::vector<std::byte> valid(kMinExtSize + 8, std::byte{0});
-    auto* valid_hdr = reinterpret_cast<DzFrameHeader*>(valid.data());
+    auto* valid_hdr = reinterpret_cast<dztrader::FrameHeader*>(valid.data());
     valid_hdr->frame_size = static_cast<uint32_t>(valid.size());
-    valid_hdr->frame_type = DZ_FRAME_UI_INPUT;
-    auto* valid_ext = reinterpret_cast<DzExtInstFrameHeader*>(valid.data() + sizeof(DzFrameHeader));
+    valid_hdr->frame_type = dztrader::FRAME_UI_INPUT;
+    auto* valid_ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(
+        valid.data() + sizeof(dztrader::FrameHeader));
     dztrader::copy_string(valid_ext->instance_id, "stg_test", true);
     valid_ext->data_size = 3;
     std::memcpy(valid.data() + kMinExtSize, "abc", 3);
@@ -1185,10 +1209,10 @@ TEST_F(StrategyEngineTest, MalformedUiInputViaHandleEventDropped) {
     // 路由层 (handle_event) 也必须走防御分支, 防止有人只保留 helper 而回退分支
     FullStrategy strategy;
     bool running = true;
-    std::vector<std::byte> too_short(sizeof(DzFrameHeader), std::byte{0});
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(too_short.data());
+    std::vector<std::byte> too_short(sizeof(dztrader::FrameHeader), std::byte{0});
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(too_short.data());
     hdr->frame_size = static_cast<uint32_t>(too_short.size());
-    hdr->frame_type = DZ_FRAME_UI_INPUT;
+    hdr->frame_type = dztrader::FRAME_UI_INPUT;
     dztrader::strategy_engine_internal::handle_event(strategy, too_short.data(), running);
     EXPECT_EQ(strategy.input_count, 0);
     EXPECT_TRUE(running);
@@ -1198,10 +1222,10 @@ TEST_F(StrategyEngineTest, MalformedShutdownDirectCallStopsSafely) {
     // SDK 分发层会先丢弃畸形 SHUTDOWN; 此用例锁定引擎直调时的 fail-safe 语义
     FullStrategy strategy;
     bool running = true;
-    std::vector<std::byte> too_short(sizeof(DzFrameHeader), std::byte{0});
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(too_short.data());
+    std::vector<std::byte> too_short(sizeof(dztrader::FrameHeader), std::byte{0});
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(too_short.data());
     hdr->frame_size = static_cast<uint32_t>(too_short.size());
-    hdr->frame_type = DZ_FRAME_SHUTDOWN;
+    hdr->frame_type = dztrader::FRAME_SHUTDOWN;
     dztrader::strategy_engine_internal::handle_event(strategy, too_short.data(), running);
     EXPECT_FALSE(running);
     EXPECT_EQ(strategy.stop_count, 1);
@@ -1212,41 +1236,44 @@ TEST_F(StrategyEngineTest, PayloadSizeMismatchFramesAreDropped) {
     bool running = true;
 
     // ORDER_REPORT: 超长/欠长丢弃, 正常帧分发 (控制组证明派发路径存在)
-    std::vector<std::byte> order_oversized(sizeof(DzFrameHeader) + sizeof(DzOrderReport) + 8,
-                                           std::byte{0});
-    auto* oversized_hdr = reinterpret_cast<DzFrameHeader*>(order_oversized.data());
+    std::vector<std::byte> order_oversized(
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderReport) + 8, std::byte{0});
+    auto* oversized_hdr = reinterpret_cast<dztrader::FrameHeader*>(order_oversized.data());
     oversized_hdr->frame_size = static_cast<uint32_t>(order_oversized.size());
-    oversized_hdr->frame_type = DZ_FRAME_ORDER_REPORT;
+    oversized_hdr->frame_type = dztrader::FRAME_ORDER_REPORT;
     dztrader::strategy_engine_internal::handle_event(strategy, order_oversized.data(), running);
     EXPECT_EQ(strategy.order_count, 0);
     EXPECT_TRUE(running);
 
-    std::vector<std::byte> order_undersized(sizeof(DzFrameHeader) + 8, std::byte{0});
-    auto* undersized_hdr = reinterpret_cast<DzFrameHeader*>(order_undersized.data());
+    std::vector<std::byte> order_undersized(sizeof(dztrader::FrameHeader) + 8, std::byte{0});
+    auto* undersized_hdr = reinterpret_cast<dztrader::FrameHeader*>(order_undersized.data());
     undersized_hdr->frame_size = static_cast<uint32_t>(order_undersized.size());
-    undersized_hdr->frame_type = DZ_FRAME_ORDER_REPORT;
+    undersized_hdr->frame_type = dztrader::FRAME_ORDER_REPORT;
     dztrader::strategy_engine_internal::handle_event(strategy, order_undersized.data(), running);
     EXPECT_EQ(strategy.order_count, 0);
 
-    std::vector<std::byte> order_valid(sizeof(DzFrameHeader) + sizeof(DzOrderReport), std::byte{0});
-    auto* valid_order_hdr = reinterpret_cast<DzFrameHeader*>(order_valid.data());
+    std::vector<std::byte> order_valid(
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderReport), std::byte{0});
+    auto* valid_order_hdr = reinterpret_cast<dztrader::FrameHeader*>(order_valid.data());
     valid_order_hdr->frame_size = static_cast<uint32_t>(order_valid.size());
-    valid_order_hdr->frame_type = DZ_FRAME_ORDER_REPORT;
+    valid_order_hdr->frame_type = dztrader::FRAME_ORDER_REPORT;
     dztrader::strategy_engine_internal::handle_event(strategy, order_valid.data(), running);
     EXPECT_EQ(strategy.order_count, 1);
 
     // TICK: 超长丢弃, 正常帧分发
-    std::vector<std::byte> tick_oversized(sizeof(DzFrameHeader) + sizeof(DzTick) + 8, std::byte{0});
-    auto* bad_tick_hdr = reinterpret_cast<DzFrameHeader*>(tick_oversized.data());
+    std::vector<std::byte> tick_oversized(
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::Tick) + 8, std::byte{0});
+    auto* bad_tick_hdr = reinterpret_cast<dztrader::FrameHeader*>(tick_oversized.data());
     bad_tick_hdr->frame_size = static_cast<uint32_t>(tick_oversized.size());
-    bad_tick_hdr->frame_type = DZ_FRAME_TICK;
+    bad_tick_hdr->frame_type = dztrader::FRAME_TICK;
     dztrader::strategy_engine_internal::handle_md(strategy, tick_oversized.data());
     EXPECT_EQ(strategy.tick_count, 0);
 
-    std::vector<std::byte> tick_valid(sizeof(DzFrameHeader) + sizeof(DzTick), std::byte{0});
-    auto* valid_tick_hdr = reinterpret_cast<DzFrameHeader*>(tick_valid.data());
+    std::vector<std::byte> tick_valid(sizeof(dztrader::FrameHeader) + sizeof(dztrader::Tick),
+                                      std::byte{0});
+    auto* valid_tick_hdr = reinterpret_cast<dztrader::FrameHeader*>(tick_valid.data());
     valid_tick_hdr->frame_size = static_cast<uint32_t>(tick_valid.size());
-    valid_tick_hdr->frame_type = DZ_FRAME_TICK;
+    valid_tick_hdr->frame_type = dztrader::FRAME_TICK;
     dztrader::strategy_engine_internal::handle_md(strategy, tick_valid.data());
     EXPECT_EQ(strategy.tick_count, 1);
 }
@@ -1264,16 +1291,16 @@ TEST_F(StrategyEngineTest, InitFailureReportsErrorBeforeOnStart) {
         StrategyEngineTest& fixture;
         std::string& strategy_id;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             inner.on_start(ctx);
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
-        void on_schedule(const DzScheduleEvent& ev) {
+        void on_schedule(const dztrader::ScheduleEvent& ev) {
             inner.on_schedule(ev);
             (void)fixture.write_shutdown(strategy_id);
         }
-        void on_error(DzErrorCode code, std::string_view msg) { inner.on_error(code, msg); }
+        void on_error(dztrader::ErrorCode code, std::string_view msg) { inner.on_error(code, msg); }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
 
@@ -1288,7 +1315,7 @@ TEST_F(StrategyEngineTest, InitFailureReportsErrorBeforeOnStart) {
     EXPECT_NE(rc, 0);
     EXPECT_EQ(inner.start_count, 0);
     EXPECT_EQ(inner.error_count, 1);
-    EXPECT_NE(inner.error_code, 0);
+    EXPECT_NE(inner.error_code, dztrader::ErrorCode::Ok);
 }
 
 // ── 自主退出 ──
@@ -1304,12 +1331,14 @@ TEST_F(StrategyEngineTest, SelfExitReturnsCodeAndCallsOnStop) {
         std::string& strategy_id;
         StrategyEngineTest& fixture;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             ++start_count;
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);  // 回归兜底: 不退出时由定时器写 SHUTDOWN
         }
-        void on_schedule(const DzScheduleEvent&) { (void)fixture.write_shutdown(strategy_id); }
+        void on_schedule(const dztrader::ScheduleEvent&) {
+            (void)fixture.write_shutdown(strategy_id);
+        }
         void on_stop() { ++stop_count; }
         bool should_exit() const noexcept { return true; }
         int32_t exit_code() const noexcept { return 42; }
@@ -1331,7 +1360,7 @@ TEST_F(StrategyEngineTest, SelfExitReturnsCodeAndCallsOnStop) {
     EXPECT_EQ(stop_count, 1);
     EXPECT_NE(out.find("strategy exit | reason=self code=42\n"), std::string::npos) << out;
     // dz_release 已执行: 同进程可再次 dz_init
-    DzContext* reinit = dz_init();
+    dztrader::Context* reinit = dz_init();
     ASSERT_NE(reinit, nullptr) << dz_errmsg();
     dz_release(reinit);
 }
@@ -1346,11 +1375,11 @@ TEST_F(StrategyEngineTest, SelfExitRequestedFromCallbackExitsAfterPump) {
         int& stop_count;
         bool exit_requested = false;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
-        void on_schedule(const DzScheduleEvent&) { exit_requested = true; }
+        void on_schedule(const dztrader::ScheduleEvent&) { exit_requested = true; }
         bool should_exit() const noexcept { return exit_requested; }
         void on_stop() { ++stop_count; }
     };
@@ -1389,16 +1418,16 @@ TEST_F(StrategyEngineTest, ThrowingShouldExitReportedOnceAndDoesNotExit) {
         int& stop_count;
         int& error_count;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 100);
         }
-        void on_schedule(const DzScheduleEvent&) {
+        void on_schedule(const dztrader::ScheduleEvent&) {
             shutdown_written.store(fixture.write_shutdown(strategy_id));
         }
         bool should_exit() { throw std::runtime_error("should_exit failed"); }
         void on_stop() { ++stop_count; }
-        void on_error(DzErrorCode, std::string_view) { ++error_count; }
+        void on_error(dztrader::ErrorCode, std::string_view) { ++error_count; }
     };
     static_assert(dztrader::Strategy<HookStrategy>);
     static_assert(dztrader::strategy_engine_internal::HasShouldExit<HookStrategy>);
@@ -1432,13 +1461,15 @@ TEST_F(StrategyEngineTest, SelfExitWithThrowingExitCodeUsesZeroAndReportsOnce) {
         int& stop_count;
         int& error_count;
 
-        void on_start(DzContext* ctx) {
+        void on_start(dztrader::Context* ctx) {
             strategy_id = dz_strategy_id(ctx);
             (void)dz_schedule_after(ctx, 500);  // 回归兜底: 不退出时写 SHUTDOWN
         }
-        void on_schedule(const DzScheduleEvent&) { (void)fixture.write_shutdown(strategy_id); }
+        void on_schedule(const dztrader::ScheduleEvent&) {
+            (void)fixture.write_shutdown(strategy_id);
+        }
         void on_stop() { ++stop_count; }
-        void on_error(DzErrorCode, std::string_view) { ++error_count; }
+        void on_error(dztrader::ErrorCode, std::string_view) { ++error_count; }
         bool should_exit() const noexcept { return true; }
         int32_t exit_code() const { throw std::runtime_error("exit_code failed"); }
     };
@@ -1465,7 +1496,7 @@ TEST_F(StrategyEngineTest, SelfExitNegativeCodeIsReturned) {
     struct HookStrategy {
         int& stop_count;
 
-        void on_start(DzContext*) {}
+        void on_start(dztrader::Context*) {}
         void on_stop() { ++stop_count; }
         bool should_exit() const noexcept { return true; }
         int32_t exit_code() const noexcept { return -3; }

@@ -1,9 +1,9 @@
 # 帧契约：SHM 通道配置
 
-本文件覆盖 `DZ_FRAME_SET_EVENT_SHM_CONFIG`、`DZ_FRAME_RTN_EVENT_SHM_CONFIG`、`DZ_FRAME_SET_MD_SHM_CONFIG`、`DZ_FRAME_RTN_MD_SHM_CONFIG`、`DZ_FRAME_PRELOAD_EVENT_SHM`、`DZ_FRAME_PRELOAD_MD_SHM`、`DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER`、`DZ_FRAME_UPDATE_SHM_MD_SUBSCRIBER`、`DZ_FRAME_REQUEST_MD_READER_REGISTER`、`DZ_FRAME_RTN_MD_READER_REGISTER`、`DZ_FRAME_REQUEST_MD_READER_UNREGISTER`、`DZ_FRAME_RTN_MD_READER_UNREGISTER` 十二个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_SET_EVENT_SHM_CONFIG`、`dztrader::FRAME_RTN_EVENT_SHM_CONFIG`、`dztrader::FRAME_SET_MD_SHM_CONFIG`、`dztrader::FRAME_RTN_MD_SHM_CONFIG`、`dztrader::FRAME_PRELOAD_EVENT_SHM`、`dztrader::FRAME_PRELOAD_MD_SHM`、`dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER`、`dztrader::FRAME_UPDATE_SHM_MD_SUBSCRIBER`、`dztrader::FRAME_REQUEST_MD_READER_REGISTER`、`dztrader::FRAME_RTN_MD_READER_REGISTER`、`dztrader::FRAME_REQUEST_MD_READER_UNREGISTER`、`dztrader::FRAME_RTN_MD_READER_UNREGISTER` 十二个帧。总则见《帧契约：通用规则》。
 
-- 事件通道（SET/RTN/订阅者刷新）：帧头无 `instance_id`（`DzExtFrameHeader`），目标/来源均为 master（唯一），所有进程可见，dzweb 消费。**例外**：`PRELOAD_EVENT_SHM` 是 basic 帧（仅 `DzFrameHeader` + `DzShmPreload`，无扩展头），与 master 写端 `write_struct` 一致。
-- 行情通道（SET/RTN/预加载/订阅者刷新）：均含 `instance_id`（`DzExtInstFrameHeader`）= 行情进程名（与通道名一致：一个进程一个数据通道）。
+- 事件通道（SET/RTN/订阅者刷新）：帧头无 `instance_id`（`dztrader::ExtFrameHeader`），目标/来源均为 master（唯一），所有进程可见，dzweb 消费。**例外**：`PRELOAD_EVENT_SHM` 是 basic 帧（仅 `dztrader::FrameHeader` + `dztrader::ShmPreload`，无扩展头），与 master 写端 `write_struct` 一致。
+- 行情通道（SET/RTN/预加载/订阅者刷新）：均含 `instance_id`（`dztrader::ExtInstFrameHeader`）= 行情进程名（与通道名一致：一个进程一个数据通道）。
 - 例外：读者接入/断开的 RTN 帧（`RTN_MD_READER_REGISTER`/`RTN_MD_READER_UNREGISTER`）帧头 `instance_id` = **请求进程名**（master 逻辑定向回请求方，目标通道在 payload `channel`），不适用上述惯例。
 
 类型层真相源：`libs/platform/include/dztrader/platform/shm_config.h`（`EventShmConfig`/`MdShmConfig`，校验/合并/持久化唯一真相源）。
@@ -45,7 +45,7 @@
 
 ---
 
-## DZ_FRAME_SET_EVENT_SHM_CONFIG / DZ_FRAME_SET_MD_SHM_CONFIG
+## dztrader::FRAME_SET_EVENT_SHM_CONFIG / dztrader::FRAME_SET_MD_SHM_CONFIG
 
 **语义**：设置目标 SHM 通道配置，RFC 7386 JSON Merge Patch 递归合并
 **数据流**：形态 1（总则 §4.2）——dzweb → master（事件通道，帧头无 `instance_id`，master 唯一）/ dzweb → 各行情进程（行情通道，帧头 `instance_id` = 行情进程名）；前端入口：事件通道 `PUT /api/settings/event-shm-config`（契约 rest §2.7，admin；`page_size_mb` 仅配置文件可改）；行情通道 `PUT /api/market-sources/{id}/shm-config`（契约 rest，`page_size_mb` 仅配置文件可改）；响应帧 `RTN_*_SHM_CONFIG` → 镜像 `event_shm_config`（挂 `dztraderd`）/ `md_shm_config`（挂行情实例）域 → WS 消息同名
@@ -72,7 +72,7 @@
 
 ---
 
-## DZ_FRAME_RTN_EVENT_SHM_CONFIG / DZ_FRAME_RTN_MD_SHM_CONFIG
+## dztrader::FRAME_RTN_EVENT_SHM_CONFIG / dztrader::FRAME_RTN_MD_SHM_CONFIG
 
 **语义**：上报当前 SHM 通道配置
 **数据流**：形态 4（总则 §4.2）——master（帧头无 `instance_id`，镜像挂固定 `dztraderd`）/ 各行情进程（帧头 `instance_id` = 来源）→ dzweb；无前端入口；镜像与 WS 消息名见下方"镜像"
@@ -91,18 +91,18 @@
 
 ---
 
-## DZ_FRAME_PRELOAD_EVENT_SHM / DZ_FRAME_PRELOAD_MD_SHM
+## dztrader::FRAME_PRELOAD_EVENT_SHM / dztrader::FRAME_PRELOAD_MD_SHM
 
 **语义**：广播预加载 SHM 通道（通知接收方对相应 SHM 通道执行预加载）
 **数据流**：形态 5（总则 §4.2）——发送方完成自身通道预加载后广播；接收方过滤（`PRELOAD_MD_SHM` 按 `instance_id` 匹配）；无前端入口、无 RTN、不进镜像
-**Payload**：struct `DzShmPreload`（真相源：`libs/strategy_api/include/dztrader/struct.h`，非 JSON；字段表不重复）
+**Payload**：struct `dztrader::ShmPreload`（真相源：`libs/strategy_api/include/dztrader/structs.h`，非 JSON；字段表不重复）
 
 **两帧差异**：
 
 | 帧类型 | 逻辑方向 | 帧头 |
 |--------|------|------|
-| `PRELOAD_EVENT_SHM` | master → 所有子进程 | basic（无扩展头；`DzFrameHeader` + `DzShmPreload`） |
-| `PRELOAD_MD_SHM` | 行情进程 → 订阅该行情源的进程 | `DzExtInstFrameHeader`（`instance_id` = 通道名） |
+| `PRELOAD_EVENT_SHM` | master → 所有子进程 | basic（无扩展头；`dztrader::FrameHeader` + `dztrader::ShmPreload`） |
+| `PRELOAD_MD_SHM` | 行情进程 → 订阅该行情源的进程 | `dztrader::ExtInstFrameHeader`（`instance_id` = 通道名） |
 
 **触发场景**（两帧一致）：
 
@@ -117,7 +117,7 @@
 
 ---
 
-## DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER / DZ_FRAME_UPDATE_SHM_MD_SUBSCRIBER
+## dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER / dztrader::FRAME_UPDATE_SHM_MD_SUBSCRIBER
 
 **语义**：通知各进程刷新事件/行情通道 writer 的订阅者列表缓存
 **数据流**：形态 5（总则 §4.2）——master → 广播（事件通道，帧头无 `instance_id`）/ master → 定向（行情通道，帧头 `instance_id` = 行情进程名）；无前端入口、无 RTN、不进镜像（dzweb 明确忽略 `UPDATE_SHM_MD_SUBSCRIBER`）
@@ -134,10 +134,10 @@
 
 ---
 
-## DZ_FRAME_REQUEST_MD_READER_REGISTER / DZ_FRAME_REQUEST_MD_READER_UNREGISTER
+## dztrader::FRAME_REQUEST_MD_READER_REGISTER / dztrader::FRAME_REQUEST_MD_READER_UNREGISTER
 
 **语义**：请求 master 接入（注册）/ 断开接入（注销）本进程为指定行情通道的**读者**（用于唤醒与页删除下限保护，与合约订阅无关）
-**数据流**：形态 5（总则 §4.2）——接入/断开进程 → master（`DzExtInstFrameHeader`，帧头 `instance_id` = 目标行情进程名 = 通道名，payload `subscriber` = 读者身份）；无前端入口；成功副作用为 master 广播 `UPDATE_SHM_MD_SUBSCRIBER`；必回对应 RTN（见下节）
+**数据流**：形态 5（总则 §4.2）——接入/断开进程 → master（`dztrader::ExtInstFrameHeader`，帧头 `instance_id` = 目标行情进程名 = 通道名，payload `subscriber` = 读者身份）；无前端入口；成功副作用为 master 广播 `UPDATE_SHM_MD_SUBSCRIBER`；必回对应 RTN（见下节）
 **Payload**：JSON
 
 ```json
@@ -154,16 +154,16 @@
 **约束**：
 - master 校验 `subscriber` 为已注册进程（**任意类别，不限策略**）；接入另需通道存在且就绪（对应行情进程已发出 `NOTIFY_MD_STARTED`），不满足时回失败 RTN；已 tombstone（被 Remove）的通道按"通道未配置"拒绝接入
 - **请求进程收到成功 RTN 前不得打开通道**：未经注册打开的通道不保证安全、无信号量唤醒（接入规则见《组件架构 dztraderd》）
-- **普通策略不再使用本帧**：策略读者由 master 在 spawn 前统一预注册（`stg.<name>`）、退出后清理，DZ_FRAME_REQUEST_MD_READER_REGISTER/DZ_FRAME_REQUEST_MD_READER_UNREGISTER 保留供手工/外部进程接入
+- **普通策略不再使用本帧**：策略读者由 master 在 spawn 前统一预注册（`stg.<name>`）、退出后清理，dztrader::FRAME_REQUEST_MD_READER_REGISTER/dztrader::FRAME_REQUEST_MD_READER_UNREGISTER 保留供手工/外部进程接入
 - **启动顺序**：md 先于其余进程启动（master `start_all` 三趟），保证注册时目标通道已存在
 - 注册/注销成功后 master 更新行情通道 readers 并广播 `UPDATE_SHM_MD_SUBSCRIBER`（该帧的触发场景见上方"UPDATE_SHM_*_SUBSCRIBER"节），随后回 RTN——RTN 为最终许可信号，时序固定：更新列表 → 广播 UPDATE → 回 RTN
 - **注销路径**：读者主动注销（RTN 确认）；读者进程退出或崩溃时 master 代清理（对全部 md 通道幂等移除，无 RTN）。行情通道停止/删除**不**清空 readers 表（策略 reader 与进程同生命周期），仅以下三类时机全量 clear：master 冷启动后首次打开该通道、page_size 变更/通道重置（无运行中绑定策略）、物理文件清理/通道销毁
 - 重复注册/注销幂等（add 已存在跳过、remove 缺失 key 为 no-op），多路径叠加无害
 
-## DZ_FRAME_RTN_MD_READER_REGISTER / DZ_FRAME_RTN_MD_READER_UNREGISTER
+## dztrader::FRAME_RTN_MD_READER_REGISTER / dztrader::FRAME_RTN_MD_READER_UNREGISTER
 
 **语义**：master 对接入 / 断开接入请求的响应
-**数据流**：形态 5（总则 §4.2）——master → 请求进程（`DzExtInstFrameHeader`，帧头 `instance_id` = 请求进程名）；无前端入口、不进镜像、dzweb 不处理
+**数据流**：形态 5（总则 §4.2）——master → 请求进程（`dztrader::ExtInstFrameHeader`，帧头 `instance_id` = 请求进程名）；无前端入口、不进镜像、dzweb 不处理
 **Payload**：JSON
 
 | 字段 | 类型 | 必填 | 说明 |

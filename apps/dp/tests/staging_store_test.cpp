@@ -18,6 +18,7 @@
 #include <dztrader/marketstore/import_batch_state.h>
 #include <dztrader/marketstore/import_summary_json.h>
 #include <dztrader/marketstore/instrument_import.h>
+#include <dztrader/types.h>
 
 #include "test_temp_dir.h"
 
@@ -137,7 +138,7 @@ TEST(StagingStoreTest, ReplaceStagingRowsRoundTripsThroughSharedLoader) {
     option.price_tick = 1.0;
     option.list_date = dztrader::Date(2016, 1, 1).days_since_epoch();
     option.last_trade_date = dztrader::Date(2017, 3, 13).days_since_epoch();
-    option.option_type = DZ_OPTION_PUT;
+    option.option_type = static_cast<std::int32_t>(dztrader::OptionType::Put);
     option.option_strike = 14600.0;
     option.underlying_id = "CF703";
     rows.push_back(option);
@@ -161,7 +162,8 @@ TEST(StagingStoreTest, ReplaceStagingRowsRoundTripsThroughSharedLoader) {
     EXPECT_EQ(by_id["rb2701"].list_date, dztrader::Date(2026, 1, 16).days_since_epoch());
     EXPECT_EQ(by_id["rb2701"].last_trade_date, dztrader::Date(2027, 1, 15).days_since_epoch());
     ASSERT_EQ(by_id.count("CF703MSP14600"), 1U);
-    EXPECT_EQ(by_id["CF703MSP14600"].option_type, DZ_OPTION_PUT);
+    EXPECT_EQ(by_id["CF703MSP14600"].option_type,
+              static_cast<std::int32_t>(dztrader::OptionType::Put));
     EXPECT_DOUBLE_EQ(by_id["CF703MSP14600"].option_strike, 14600.0);
     EXPECT_EQ(by_id["CF703MSP14600"].underlying_id, "CF703");
 

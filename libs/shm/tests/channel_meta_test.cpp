@@ -3,10 +3,10 @@
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/common.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <filesystem>
 #include <format>
 #include <future>
@@ -137,11 +137,11 @@ TEST_F(ChannelMetaTest, FirstFrameIsInvalidFill) {
 
     boost::interprocess::file_mapping mfile(page0.string().c_str(), boost::interprocess::read_only);
     boost::interprocess::mapped_region region(mfile, boost::interprocess::read_only, 0,
-                                              sizeof(DzFrameHeader));
+                                              sizeof(dztrader::FrameHeader));
 
-    auto* header = static_cast<const DzFrameHeader*>(region.get_address());
+    auto* header = static_cast<const dztrader::FrameHeader*>(region.get_address());
     EXPECT_EQ(static_cast<int>(header->frame_type), 0);
-    EXPECT_EQ(header->frame_size, static_cast<uint32_t>(sizeof(DzFrameHeader)));
+    EXPECT_EQ(header->frame_size, static_cast<uint32_t>(sizeof(dztrader::FrameHeader)));
 }
 
 TEST_F(ChannelMetaTest, PageSizeValidationRejectsTooSmall) {
@@ -177,7 +177,7 @@ TEST_F(ChannelMetaTest, OpenOnlyMissingChannelThrows) {
         (void)ChannelMeta::open_only(channel_name_, shm_dir_);
         FAIL() << "open_only should fail when the channel does not exist";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SHM_OPEN_FAILED);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::ShmOpenFailed);
     }
 }
 
@@ -192,7 +192,7 @@ TEST_F(ChannelMetaTest, OpenOnlyNonCreatorCannotAddReader) {
         (void)follower.add_reader(channel_name_ + ".x", 0);
         FAIL() << "add_reader should fail for a non-creator handle";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SHM_SUBSCRIBER_FAILED);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::ShmSubscriberFailed);
     }
 }
 
@@ -290,9 +290,9 @@ TEST_F(ChannelMetaTest, OpenOrCreateToleratesCorruptActivePageChain) {
         // 页 0 追加一个 8 字节空帧, nwp=16: 链 = [0,8) 初始填充 + [8,16) 空帧
         bip2::file_mapping mfile{page_path.string().c_str(), bip2::read_write};
         bip2::mapped_region region{mfile, bip2::read_write, 0, 1 * MB};
-        auto* hdr =
-            reinterpret_cast<DzFrameHeader*>(static_cast<std::byte*>(region.get_address()) + 8);
-        hdr->frame_type = DZ_FRAME_TICK;
+        auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(
+            static_cast<std::byte*>(region.get_address()) + 8);
+        hdr->frame_type = dztrader::FRAME_TICK;
         hdr->frame_size = 8;
         meta.next_write_pos()->store(16, boost::memory_order_release);
     }
@@ -306,8 +306,8 @@ TEST_F(ChannelMetaTest, OpenOrCreateToleratesCorruptActivePageChain) {
     {
         bip2::file_mapping mfile{page_path.string().c_str(), bip2::read_write};
         bip2::mapped_region region{mfile, bip2::read_write, 0, 1 * MB};
-        auto* hdr =
-            reinterpret_cast<DzFrameHeader*>(static_cast<std::byte*>(region.get_address()) + 8);
+        auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(
+            static_cast<std::byte*>(region.get_address()) + 8);
         hdr->frame_size = 7;
     }
     {
@@ -316,9 +316,9 @@ TEST_F(ChannelMetaTest, OpenOrCreateToleratesCorruptActivePageChain) {
     }
     {
         bip2::file_mapping mfile{page_path.string().c_str(), bip2::read_only};
-        bip2::mapped_region region{mfile, bip2::read_only, 8, sizeof(DzFrameHeader)};
-        auto* hdr = static_cast<const DzFrameHeader*>(region.get_address());
-        EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+        bip2::mapped_region region{mfile, bip2::read_only, 8, sizeof(dztrader::FrameHeader)};
+        auto* hdr = static_cast<const dztrader::FrameHeader*>(region.get_address());
+        EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
         EXPECT_EQ(hdr->frame_size, 7u);
     }
 }

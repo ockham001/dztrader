@@ -17,7 +17,7 @@
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/log/log.h>
 #include "orphan_guard.h"
@@ -99,7 +99,7 @@ TEST_F(ShmManagerTest, SendShutdownWithTargetWritesInstFrame) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_SHUTDOWN) {
+        if (view.type() == dztrader::FRAME_SHUTDOWN) {
             ++seen;
             EXPECT_STREQ(view.ext_inst_id(), "dzmd_ctp");
         }
@@ -193,7 +193,7 @@ TEST_F(ShmManagerTest, EventPageSizeAboveUpperBoundThrows) {
         ShmManager mgr(make_default_shm_global(), cfg_path_);
         FAIL() << "page_size_mb=65537 must be rejected by channel creation";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SHM_CREATE_FAILED);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::ShmCreateFailed);
     }
 }
 
@@ -245,12 +245,12 @@ TEST_F(ShmManagerTest, CreateMdChannelAppliesPageSizeBounds) {
     // 上界 65536→64GB 由 ReadMdPageSizeBoundaries 的读取层断言覆盖；
     // 这里不实际创建 64GB 页文件（Windows/非稀疏文件系统会占盘）。
 
-    // 界外: 通道创建抛 DZ_EC_SHM_CREATE_FAILED
+    // 界外: 通道创建抛 dztrader::ErrorCode::ShmCreateFailed
     try {
         mgr.create_md_channel("md_over");
         FAIL() << "page_size_mb=65537 must be rejected by channel creation";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SHM_CREATE_FAILED);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::ShmCreateFailed);
     }
     EXPECT_EQ(mgr.md_channel_state("md_over"), nullptr);
 
@@ -279,8 +279,8 @@ TEST_F(ShmManagerTest, CreateMdChannelIsIdempotentWhileRunning) {
         shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto ready_writer = shm::MultiWriter::create(
         std::make_shared<shm::ChannelMeta>(std::move(ready_meta)), "md_ready_sim");
-    ASSERT_TRUE(
-        platform::write_ext_inst_raw(ready_writer, DZ_FRAME_NOTIFY_MD_STARTED, "md_running"));
+    ASSERT_TRUE(platform::write_ext_inst_raw(ready_writer, dztrader::FRAME_NOTIFY_MD_STARTED,
+                                             "md_running"));
     mgr.drain_event_channel();
     ASSERT_TRUE(state->ready);
 
@@ -318,8 +318,8 @@ TEST_F(ShmManagerTest, EventMaintenanceTickWritesPreloadFrame) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_PRELOAD_EVENT_SHM) continue;
-        const DzShmPreload params = view.payload<DzShmPreload>();
+        if (view.type() != dztrader::FRAME_PRELOAD_EVENT_SHM) continue;
+        const dztrader::ShmPreload params = view.payload<dztrader::ShmPreload>();
         EXPECT_EQ(params.pages, 1u);  // dztraderd.json: check_pages=1
         EXPECT_EQ(params.bytes, 0u);  // check_bytes=0
         seen = true;
@@ -353,8 +353,8 @@ TEST_F(ShmManagerTest, PreloadPointMatchWritesPreloadFrame) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_PRELOAD_EVENT_SHM) continue;
-        const DzShmPreload params = view.payload<DzShmPreload>();
+        if (view.type() != dztrader::FRAME_PRELOAD_EVENT_SHM) continue;
+        const dztrader::ShmPreload params = view.payload<dztrader::ShmPreload>();
         EXPECT_EQ(params.pages, 2u);  // 命中 preload_points 的 pages
         EXPECT_EQ(params.bytes, 0u);
         seen = true;
@@ -375,7 +375,7 @@ TEST_F(ShmManagerTest, MasterHandlesSetLogLevelForSelf) {
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_ui");
     nlohmann::json req = {{"level", "debug"}};
-    ASSERT_TRUE(shm::write_ext_inst_json(writer, DZ_FRAME_SET_LOG_CONFIG, "dztraderd", req));
+    ASSERT_TRUE(shm::write_ext_inst_json(writer, dztrader::FRAME_SET_LOG_CONFIG, "dztraderd", req));
     writer.notify_subscribers();
 
     // master drain 应读到该帧并执行 set_level
@@ -389,7 +389,7 @@ TEST_F(ShmManagerTest, MasterHandlesSetLogLevelForSelf) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_LOG_CONFIG) {
+        if (view.type() == dztrader::FRAME_RTN_LOG_CONFIG) {
             // 验证 source 是 "dztraderd" (与 exe stem 一致, 修复前是 "master")
             EXPECT_EQ(std::string_view(view.ext_inst_id()), "dztraderd");
             auto report =
@@ -437,12 +437,13 @@ TEST_F(ShmManagerTest, SetShmConfigAppliesAndPersists) {
                             "shm_report_reader_" + dztrader::test::unique_suffix());
     SPDLOG_INFO("bisect | stage=reader");
 
-    // 用独立 MultiWriter 模拟 UI 写入 SET_EVENT_SHM_CONFIG 帧 (无 instance_id, DzExtFrameHeader)
+    // 用独立 MultiWriter 模拟 UI 写入 SET_EVENT_SHM_CONFIG 帧 (无 instance_id,
+    // dztrader::ExtFrameHeader)
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_ui");
     SPDLOG_INFO("bisect | stage=writer");
-    ASSERT_TRUE(shm::write_ext_json(writer, DZ_FRAME_SET_EVENT_SHM_CONFIG, req));
+    ASSERT_TRUE(shm::write_ext_json(writer, dztrader::FRAME_SET_EVENT_SHM_CONFIG, req));
     writer.notify_subscribers();
     SPDLOG_INFO("bisect | stage=write");
 
@@ -475,7 +476,7 @@ TEST_F(ShmManagerTest, SetShmConfigAppliesAndPersists) {
         const auto* frame = rtn_reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_EVENT_SHM_CONFIG) {
+        if (view.type() == dztrader::FRAME_RTN_EVENT_SHM_CONFIG) {
             // RTN 无 instance_id (契约 shm：事件通道帧头无 instance_id), 用 ext_payload 读取
             auto cfg = nlohmann::json::parse(
                 reinterpret_cast<const char*>(view.ext_payload()),
@@ -649,14 +650,14 @@ TEST_F(ShmManagerTest, InitialConfigMirrorIncludesStrategyFields) {
 }
 
 // ============================================================================
-// 新协议 (DZ_FRAME_REQUEST_PROCESS_CONTROL-DZ_FRAME_RTN_PROCESS_CONFIG) 帧处理测试:
+// 新协议 (dztrader::FRAME_REQUEST_PROCESS_CONTROL-dztrader::FRAME_RTN_PROCESS_CONFIG) 帧处理测试:
 // REQUEST_PROCESS_CONTROL / SET_PROCESS_CONFIG / 全量快照
 // ============================================================================
 // 真实 ProcessSupervisor + registry 从 dztraderd.json 加载 ("md" section 注册 dzmd_ctp)。
 // 用例只走"未注册/未启动"路径 (不 spawn 真实子进程), 帧驱动方式:
 //   独立 reader 注册 -> 独立 writer 写请求帧 -> drain_event_channel
 //   -> reader 排空断言响应帧
-//   (DZ_FRAME_RTN_PROCESS_STATUS/DZ_FRAME_RTN_PROCESS_CONFIG/DZ_FRAME_NOTIFY_UI)。
+//   (dztrader::FRAME_RTN_PROCESS_STATUS/dztrader::FRAME_RTN_PROCESS_CONFIG/dztrader::FRAME_NOTIFY_UI)。
 // 注: handle_process_control 要求 supervisor_ 非空, 故必须 set_supervisor 注入真实 supervisor
 //     (注入时同时触发 store 初始镜像 load, 见 set_supervisor 实现)。
 class ProcessControlFrameTest : public ::testing::Test {
@@ -725,27 +726,28 @@ protected:
         return shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)),
                                         suffix);
     }
-    // 写 REQUEST_PROCESS_CONTROL 帧 DZ_FRAME_REQUEST_PROCESS_CONTROL, 无 instance_id) + notify
+    // 写 REQUEST_PROCESS_CONTROL 帧 dztrader::FRAME_REQUEST_PROCESS_CONTROL, 无 instance_id) +
+    // notify
     void write_process_control_frame(shm::MultiWriter& w,
                                      platform::ProcessAction action,
                                      const std::string& target,
                                      std::optional<nlohmann::json> config = std::nullopt) {
         platform::ProcessControlReq req{
             .action = action, .target = target, .config = std::move(config)};
-        platform::write_ext_json(w, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+        platform::write_ext_json(w, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req);
         w.notify_subscribers();
     }
-    // 写 SET_PROCESS_CONFIG 帧 DZ_FRAME_SET_PROCESS_CONFIG, 无 instance_id) + notify
+    // 写 SET_PROCESS_CONFIG 帧 dztrader::FRAME_SET_PROCESS_CONFIG, 无 instance_id) + notify
     void write_set_process_config_frame(shm::MultiWriter& w,
                                         const std::string& target,
                                         const nlohmann::json& config) {
         platform::SetProcessConfigReq req{.target = target, .config = config};
-        platform::write_ext_json(w, DZ_FRAME_SET_PROCESS_CONFIG, req);
+        platform::write_ext_json(w, dztrader::FRAME_SET_PROCESS_CONFIG, req);
         w.notify_subscribers();
     }
-    // 写 QUERY_FULL_SNAPSHOT 帧 DZ_FRAME_QUERY_FULL_SNAPSHOT, 空 payload) + notify
+    // 写 QUERY_FULL_SNAPSHOT 帧 dztrader::FRAME_QUERY_FULL_SNAPSHOT, 空 payload) + notify
     void write_query_full_snapshot(shm::MultiWriter& w) {
-        ASSERT_TRUE(w.write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0));
+        ASSERT_TRUE(w.write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0));
         w.notify_subscribers();
     }
     /// 重建 manager 栈（使 store 初始镜像重新从 registry 构建）
@@ -775,9 +777,9 @@ protected:
     // 排空 reader 并收集所有帧 (type -> payloads; 空 payload 帧记为空 json)
     // order 非空时按写入顺序追加帧类型 (断言跨类型顺序, map 会丢失顺序)
     // 注意: 帧可能带 instance_id (如 RTN_LOG_CONFIG) — 按帧类型选择解析入口
-    std::map<DzFrameType, std::vector<nlohmann::json>> drain_all(
-        shm::Reader& reader, std::vector<DzFrameType>* order = nullptr) {
-        std::map<DzFrameType, std::vector<nlohmann::json>> frames;
+    std::map<dztrader::FrameType, std::vector<nlohmann::json>> drain_all(
+        shm::Reader& reader, std::vector<dztrader::FrameType>* order = nullptr) {
+        std::map<dztrader::FrameType, std::vector<nlohmann::json>> frames;
         for (int i = 0; i < 128; ++i) {
             const auto* frame = reader.next_frame();
             if (!frame) break;
@@ -830,14 +832,14 @@ TEST_F(ProcessControlFrameTest, StartUnknownTargetPushesStartFailed) {
     }
 
     auto frames = drain_all(reader);
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(it, frames.end());
     const auto& status = it->second.back();
     EXPECT_EQ(status["name"], "no_such_target");
     EXPECT_EQ(status["state"], "Crashed");
     EXPECT_EQ(status["event"], "StartFailed");
     // 失败路径必须通过 NOTIFY_UI 反馈 (契约 process: 错误级别弹窗; 契约 notify-ui: level 为字符串)
-    auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
+    auto nit = frames.find(dztrader::FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
     // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
@@ -856,7 +858,7 @@ TEST_F(ProcessControlFrameTest, StopIdempotentWhenNotRunning) {
     }
 
     auto frames = drain_all(reader);
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(it, frames.end());
     const auto& status = it->second.back();
     EXPECT_EQ(status["name"], "dzmd_ctp");
@@ -876,14 +878,14 @@ TEST_F(ProcessControlFrameTest, RemoveUnknownTargetPushesRemoveFailed) {
     }
 
     auto frames = drain_all(reader);
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(it, frames.end());
     const auto& status = it->second.back();
     EXPECT_EQ(status["name"], "no_such_target");
     EXPECT_EQ(status["event"], "RemoveFailed");
     EXPECT_NE(status["event"], "RemoveSucceeded");  // 未注册不幂等
     // 契约 process: Remove 未注册 target 必须错误级别弹窗 (契约 notify-ui: level 为字符串)
-    auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
+    auto nit = frames.find(dztrader::FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
     // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
@@ -902,7 +904,7 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigPushesFullMap) {
     }
 
     auto frames = drain_all(reader);
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(it, frames.end());
     // 118 始终全量镜像 (契约 process)
     const auto& cfg = it->second.back();
@@ -999,7 +1001,7 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatus
         shm_mgr_->drain_event_channel();
     }
     auto frames = drain_all(reader);
-    auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, frames.end());
     const auto& full = cit->second.back()["alpha"];
     EXPECT_EQ(full["args"], nlohmann::json::array({"--fast"}));
@@ -1065,7 +1067,7 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatus
         shm_mgr_->drain_event_channel();
     }
     auto stop_frames = drain_all(reader);
-    auto sit = stop_frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto sit = stop_frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(sit, stop_frames.end());
     bool saw_alpha = false;
     for (const auto& st : sit->second) {
@@ -1183,10 +1185,10 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyRejectsImmutableFields
         }
         EXPECT_EQ(file_after.dump(), file_before.dump()) << field;
         auto frames = drain_all(reader);
-        auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
         ASSERT_NE(cit, frames.end()) << field;
         EXPECT_FALSE(cit->second.back()["alpha"].contains("display_name")) << field;
-        auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
+        auto nit = frames.find(dztrader::FRAME_NOTIFY_UI);
         ASSERT_NE(nit, frames.end()) << field;
         EXPECT_EQ(nit->second.back()["level"], "error") << field;
     }
@@ -1254,11 +1256,11 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigInvalidPushesOldMapAndNotify) {
 
     auto frames = drain_all(reader);
     // 118 推旧值 (契约 process: 失败回滚旧 map)
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(it, frames.end());
     EXPECT_EQ(it->second.back()["dzmd_ctp"]["display_name"], "CTP行情");
     // 失败路径带 NOTIFY_UI (error, 契约 notify-ui: level 为字符串)
-    auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
+    auto nit = frames.find(dztrader::FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
     // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
@@ -1278,12 +1280,12 @@ TEST_F(ProcessControlFrameTest, FullSnapshotPushesConfigAndStatuses) {
 
     auto frames = drain_all(reader);
     // 118: 全量配置 map
-    auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, frames.end());
     ASSERT_TRUE(cit->second.back().contains("dzmd_ctp"));
     EXPECT_EQ(cit->second.back()["dzmd_ctp"]["display_name"], "CTP行情");
     // 116: 注册进程状态, 无 event 字段 (自发状态变化, 契约 process)
-    auto sit = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto sit = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(sit, frames.end());
     EXPECT_GE(sit->second.size(), 1u);
     for (const auto& st : sit->second) {
@@ -1321,24 +1323,24 @@ TEST_F(ProcessControlFrameTest, StartUnregisteredGatewayDynamicallyRegistersAndS
         shm_mgr_->drain_event_channel();
     }
     {
-        std::vector<DzFrameType> order;
+        std::vector<dztrader::FrameType> order;
         auto frames = drain_all(reader, &order);
         // 118 全量含新条目 (dzweb 注册守卫依赖; 必须先于 116)
-        auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
         ASSERT_NE(cit, frames.end());
         const auto& cfg = cit->second.back();
         EXPECT_TRUE(cfg.contains(gw_name_));
         EXPECT_TRUE(cfg[gw_name_].contains("restart"));
         // 116 Running + StartSucceeded
-        auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it, frames.end());
         const auto& status = it->second.back();
         EXPECT_EQ(status["name"], gw_name_);
         EXPECT_EQ(status["event"], "StartSucceeded");
         EXPECT_EQ(status["state"], "Running");
         // 契约 process: 帧顺序固定, 118 先于 116 (drain_all 的 map 丢顺序, 用 order 断言)
-        auto cfg_pos = std::find(order.begin(), order.end(), DZ_FRAME_RTN_PROCESS_CONFIG);
-        auto status_pos = std::find(order.begin(), order.end(), DZ_FRAME_RTN_PROCESS_STATUS);
+        auto cfg_pos = std::find(order.begin(), order.end(), dztrader::FRAME_RTN_PROCESS_CONFIG);
+        auto status_pos = std::find(order.begin(), order.end(), dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(cfg_pos, order.end());
         ASSERT_NE(status_pos, order.end());
         EXPECT_LT(cfg_pos, status_pos) << "RTN_PROCESS_CONFIG must precede RTN_PROCESS_STATUS";
@@ -1395,14 +1397,14 @@ TEST_F(ProcessControlFrameTest,
     }
     {
         auto frames = drain_all(reader);
-        auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
         ASSERT_NE(cit, frames.end());
         const auto& cfg = cit->second.back();
         ASSERT_TRUE(cfg.contains(gw_name_));
         // patch 应用在动态注册的默认配置上: 118 为 patch 后全量
         EXPECT_EQ(cfg[gw_name_].value("display_name", ""), "新网关");
         EXPECT_TRUE(cfg[gw_name_].contains("restart"));
-        auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it, frames.end());
         const auto& status = it->second.back();
         EXPECT_EQ(status["event"], "StartSucceeded");
@@ -1434,7 +1436,7 @@ TEST_F(ProcessControlFrameTest, StartUnregisteredNonGatewayExeReturnsStartFailed
     }
     {
         auto frames = drain_all(reader);
-        auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it, frames.end());
         const auto& status = it->second.back();
         EXPECT_EQ(status["name"], "test_worker");
@@ -1479,7 +1481,7 @@ TEST_F(ProcessControlFrameTest, StartRunningPushesStartSucceeded) {
     }
     {
         auto frames = drain_all(reader);
-        auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it, frames.end());
         const auto& status = it->second.back();  // launch_child 先推自发 116, 最后一条带 event
         EXPECT_EQ(status["name"], "stg_worker");
@@ -1493,7 +1495,7 @@ TEST_F(ProcessControlFrameTest, StartRunningPushesStartSucceeded) {
     }
     {
         auto frames = drain_all(reader);
-        auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it, frames.end());
         // 第二次 drain 的 116 中不得出现 StartFailed
         for (const auto& st : it->second) {
@@ -1516,7 +1518,7 @@ TEST_F(ProcessControlFrameTest, StartRunningPushesStartSucceeded) {
         ioc_, [&] { return supervisor_->children().empty(); }, std::chrono::milliseconds(15000));
 }
 
-// ---- 帧 DZ_FRAME_REQUEST_MD_READER_REGISTER/DZ_FRAME_REQUEST_MD_READER_UNREGISTER:
+// ---- 帧 dztrader::FRAME_REQUEST_MD_READER_REGISTER/dztrader::FRAME_REQUEST_MD_READER_UNREGISTER:
 // 行情通道读者注册/注销 (契约 shm) ----
 
 namespace {
@@ -1545,13 +1547,13 @@ void register_internal_for_test(ProcessRegistry& registry, const std::string& na
 
 /// 写 NOTIFY_MD_STARTED 帧 (instance_id=行情源名) 模拟行情进程就绪宣告 + notify。
 void mark_channel_ready(shm::MultiWriter& w, const std::string& source) {
-    platform::write_ext_inst_raw(w, DZ_FRAME_NOTIFY_MD_STARTED, source);
+    platform::write_ext_inst_raw(w, dztrader::FRAME_NOTIFY_MD_STARTED, source);
 }
 
-/// 写 DZ_FRAME_REQUEST_MD_READER_REGISTER/DZ_FRAME_REQUEST_MD_READER_UNREGISTER 帧
+/// 写 dztrader::FRAME_REQUEST_MD_READER_REGISTER/dztrader::FRAME_REQUEST_MD_READER_UNREGISTER 帧
 /// (instance_id=行情源名, payload={"subscriber": ...}) + notify。
 void write_md_reader_frame(shm::MultiWriter& w,
-                           DzFrameType type,
+                           dztrader::FrameType type,
                            const std::string& source,
                            const std::string& subscriber) {
     nlohmann::json payload = {{"subscriber", subscriber}};
@@ -1571,7 +1573,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterAddsReaderAndNotifies) {
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
     shm::Reader probe = create_reader("md_register_notify_probe");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1579,14 +1582,14 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterAddsReaderAndNotifies) {
     EXPECT_TRUE(std::find(names.begin(), names.end(), "stg.alpha") != names.end());
 
     // 按写入顺序收集帧, 断言 UPDATE 先于 RTN
-    std::vector<DzFrameType> seq;
+    std::vector<dztrader::FrameType> seq;
     for (int i = 0; i < 32; ++i) {
         const auto* frame = probe.next_frame();
         if (!frame) break;
         seq.push_back(shm::FrameView(frame).type());
     }
-    auto update_pos = std::find(seq.begin(), seq.end(), DZ_FRAME_UPDATE_SHM_MD_SUBSCRIBER);
-    auto rtn_pos = std::find(seq.begin(), seq.end(), DZ_FRAME_RTN_MD_READER_REGISTER);
+    auto update_pos = std::find(seq.begin(), seq.end(), dztrader::FRAME_UPDATE_SHM_MD_SUBSCRIBER);
+    auto rtn_pos = std::find(seq.begin(), seq.end(), dztrader::FRAME_RTN_MD_READER_REGISTER);
     ASSERT_NE(update_pos, seq.end()) << "register success must broadcast UPDATE_SHM_MD_SUBSCRIBER";
     ASSERT_NE(rtn_pos, seq.end()) << "register success must reply RTN_MD_READER_REGISTER";
     EXPECT_LT(update_pos, rtn_pos) << "UPDATE must precede RTN (契约 shm 固定时序)";
@@ -1600,7 +1603,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsUnknownSubscriber) {
     shm::Reader reader = create_reader("rtn_unknown_sub");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.ghost");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.ghost");
     shm_mgr_->drain_event_channel();
 
     auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1613,7 +1617,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsUnknownSubscriber) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.ghost") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_msg_ok =
@@ -1629,7 +1633,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsMissingChannel) {
 
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_missing_ch");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "no_such_md", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "no_such_md",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     // 拒绝路径不创建通道: shm 目录下不应出现该通道目录 (meta.dat)
@@ -1641,7 +1646,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsMissingChannel) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_msg_ok = !j.value("ok", true) &&
@@ -1659,9 +1664,11 @@ TEST_F(ProcessControlFrameTest, MdReaderUnregisterRemovesReaderIdempotent) {
     auto writer = create_writer("stg_sim");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1669,13 +1676,14 @@ TEST_F(ProcessControlFrameTest, MdReaderUnregisterRemovesReaderIdempotent) {
     EXPECT_TRUE(std::find(names.begin(), names.end(), "stg.alpha") == names.end());
 
     // 重复注销: remove 对缺失 key 为 no-op, 不抛异常 (异常即测试失败)
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 }
 
 // 退出兜底: remove_reader_from_all_md_channels 清理所有通道的该读者
-// (经 DZ_FRAME_REQUEST_MD_READER_REGISTER 帧注册 — master 持 creator 角色写 meta, open_only 无权
-// add_reader)
+// (经 dztrader::FRAME_REQUEST_MD_READER_REGISTER 帧注册 — master 持 creator 角色写 meta, open_only
+// 无权 add_reader)
 TEST_F(ProcessControlFrameTest, RemoveReaderFromAllMdChannels) {
     register_strategy_for_test(registry_, "alpha");
     shm_mgr_->create_md_channel("dzmd_ctp");
@@ -1683,7 +1691,8 @@ TEST_F(ProcessControlFrameTest, RemoveReaderFromAllMdChannels) {
     auto writer = create_writer("stg_sim");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
     shm_mgr_->remove_reader_from_all_md_channels("stg.alpha");
 
@@ -1699,7 +1708,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsNotReadyChannel) {
 
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_not_ready");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1712,7 +1722,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsNotReadyChannel) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_msg_ok =
@@ -1722,7 +1732,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsNotReadyChannel) {
     EXPECT_TRUE(rtn_msg_ok);
 }
 
-// 坏 payload 拒绝路径: 缺 subscriber 字段的 DZ_FRAME_REQUEST_MD_READER_REGISTER 帧被忽略
+// 坏 payload 拒绝路径: 缺 subscriber 字段的 dztrader::FRAME_REQUEST_MD_READER_REGISTER 帧被忽略
 // (无法获知请求方身份, 不回 RTN)
 TEST_F(ProcessControlFrameTest, MdReaderRegisterBadPayloadIsIgnored) {
     register_strategy_for_test(registry_, "alpha");
@@ -1735,8 +1745,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterBadPayloadIsIgnored) {
 
     // 写缺 subscriber 字段的坏 payload 帧 (契约 shm bad_payload 路径: 不崩溃且不回 RTN)
     nlohmann::json payload = {{"foo", 1}};
-    ASSERT_TRUE(
-        shm::write_ext_inst_json(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", payload));
+    ASSERT_TRUE(shm::write_ext_inst_json(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER,
+                                         "dzmd_ctp", payload));
     writer.notify_subscribers();
     shm_mgr_->drain_event_channel();
 
@@ -1751,7 +1761,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterBadPayloadIsIgnored) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER) {
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER) {
             saw_rtn = true;
         }
     }
@@ -1766,7 +1776,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterAllowsNonStrategyProcess) {
     auto writer = create_writer("dzstore_sim");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "dzstore");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "dzstore");
     shm_mgr_->drain_event_channel();
 
     auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1783,7 +1794,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterWritesSuccessRtn) {
     shm::Reader reader = create_reader("rtn_probe1");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     bool rtn_ok = false;
@@ -1791,7 +1803,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterWritesSuccessRtn) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_ok = j.value("ok", false) && j.value("channel", "") == "dzmd_ctp";
@@ -1807,7 +1819,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterWritesFailRtnWithMessage) {
 
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_probe2");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     bool rtn_fail = false;
@@ -1815,7 +1828,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterWritesFailRtnWithMessage) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_fail = !j.value("ok", true) && !j.value("message", std::string{}).empty();
@@ -1832,7 +1845,8 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsClosedChannel) {
 
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_probe4");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     bool rtn_fail = false;
@@ -1840,7 +1854,7 @@ TEST_F(ProcessControlFrameTest, MdReaderRegisterRejectsClosedChannel) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_fail = !j.value("ok", true) &&
@@ -1856,7 +1870,8 @@ TEST_F(ProcessControlFrameTest, MdReaderUnregisterMissingChannelReturnsOkRtn) {
 
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_probe3");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_UNREGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     bool rtn_ok = false;
@@ -1864,7 +1879,7 @@ TEST_F(ProcessControlFrameTest, MdReaderUnregisterMissingChannelReturnsOkRtn) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_UNREGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_UNREGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_ok = j.value("ok", false) && j.value("channel", "") == "dzmd_ctp";
@@ -1884,7 +1899,8 @@ TEST_F(ProcessControlFrameTest, CloseMdChannelKeepsReadersAndRejectsUntilReady) 
     auto writer = create_writer("stg_sim");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     // 关闭: 标记 Stopped, 读者表保留 (契约: 停止/删除不清空 readers 表)
@@ -1900,7 +1916,8 @@ TEST_F(ProcessControlFrameTest, CloseMdChannelKeepsReadersAndRejectsUntilReady) 
 
     // 关闭态请求: 用尚未在 readers 表的 beta (add_reader 不幂等), 关闭校验失效即可观察到
     shm::Reader probe = create_reader("closed_register_probe");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.beta");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.beta");
     shm_mgr_->drain_event_channel();
     {
         auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1912,7 +1929,7 @@ TEST_F(ProcessControlFrameTest, CloseMdChannelKeepsReadersAndRejectsUntilReady) 
         const auto* frame = probe.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.beta") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rejected = !j.value("ok", true) &&
@@ -1925,7 +1942,8 @@ TEST_F(ProcessControlFrameTest, CloseMdChannelKeepsReadersAndRejectsUntilReady) 
     shm_mgr_->create_md_channel("dzmd_ctp");
     mark_channel_ready(writer, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.beta");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.beta");
     shm_mgr_->drain_event_channel();
     {
         auto meta = shm::ChannelMeta::open_only("dzmd_ctp", dztrader::paths::shm());
@@ -1937,7 +1955,7 @@ TEST_F(ProcessControlFrameTest, CloseMdChannelKeepsReadersAndRejectsUntilReady) 
         const auto* frame = probe.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.beta") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             accepted = j.value("ok", false) && j.value("channel", "") == "dzmd_ctp";
@@ -1961,7 +1979,8 @@ TEST_F(ProcessControlFrameTest, DestroyMdChannelRemovesFilesAndEntry) {
     // 条目已删除: 再注册回 "channel not configured"
     auto writer = create_writer("stg_sim");
     shm::Reader reader = create_reader("rtn_probe_destroy");
-    write_md_reader_frame(writer, DZ_FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp", "stg.alpha");
+    write_md_reader_frame(writer, dztrader::FRAME_REQUEST_MD_READER_REGISTER, "dzmd_ctp",
+                          "stg.alpha");
     shm_mgr_->drain_event_channel();
 
     bool rtn_conf = false;
@@ -1969,7 +1988,7 @@ TEST_F(ProcessControlFrameTest, DestroyMdChannelRemovesFilesAndEntry) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() == DZ_FRAME_RTN_MD_READER_REGISTER &&
+        if (view.type() == dztrader::FRAME_RTN_MD_READER_REGISTER &&
             std::string_view(view.ext_inst_id()) == "stg.alpha") {
             auto j = shm::decode_ext_inst_json<nlohmann::json>(view);
             rtn_conf = !j.value("ok", true) &&
@@ -2128,15 +2147,16 @@ TEST_F(ProcessControlFrameTest, RemoveInactiveGatewayFinalizesFully) {
     }
     EXPECT_FALSE(cfg.contains("md") && cfg["md"].contains("dzmd_ctp"));
 
-    // 帧序(写入顺序): DZ_FRAME_RTN_PROCESS_CONFIG(条目消失) -> DZ_FRAME_RTN_PROCESS_STATUS 自发
-    // Stopped -> DZ_FRAME_RTN_PROCESS_STATUS RemoveSucceeded。 一次性收集后断言: 118 先于 116 写入;
-    // order 保留跨类型顺序 (map 按类型分组会丢顺序)。 event 为 optional, 缺失时序列化省略该字段
-    // (platform/process.h to_json), value("event", "") 对自发帧返回空串、对请求帧返回事件名字符串。
-    std::vector<DzFrameType> order;
+    // 帧序(写入顺序): dztrader::FRAME_RTN_PROCESS_CONFIG(条目消失) ->
+    // dztrader::FRAME_RTN_PROCESS_STATUS 自发 Stopped -> dztrader::FRAME_RTN_PROCESS_STATUS
+    // RemoveSucceeded。 一次性收集后断言: 118 先于 116 写入; order 保留跨类型顺序 (map
+    // 按类型分组会丢顺序)。 event 为 optional, 缺失时序列化省略该字段 (platform/process.h to_json),
+    // value("event", "") 对自发帧返回空串、对请求帧返回事件名字符串。
+    std::vector<dztrader::FrameType> order;
     auto frames = drain_all(reader, &order);
     // 116: RemoveSucceeded + Stopped
     bool remove_ok = false;
-    auto it = frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    auto it = frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(it, frames.end());
     for (const auto& st : it->second) {
         if (st.value("name", "") == "dzmd_ctp" && st.value("event", "") == "RemoveSucceeded" &&
@@ -2147,13 +2167,13 @@ TEST_F(ProcessControlFrameTest, RemoveInactiveGatewayFinalizesFully) {
     EXPECT_TRUE(remove_ok);
 
     // 118: 全量配置 map 中 dzmd_ctp 条目消失 (移除完成权威信号)
-    auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    auto cit = frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, frames.end());
     EXPECT_FALSE(cit->second.back().contains("dzmd_ctp"));
 
     // 契约 process: 118 先于 116
-    auto cfg_pos = std::find(order.begin(), order.end(), DZ_FRAME_RTN_PROCESS_CONFIG);
-    auto status_pos = std::find(order.begin(), order.end(), DZ_FRAME_RTN_PROCESS_STATUS);
+    auto cfg_pos = std::find(order.begin(), order.end(), dztrader::FRAME_RTN_PROCESS_CONFIG);
+    auto status_pos = std::find(order.begin(), order.end(), dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(cfg_pos, order.end());
     ASSERT_NE(status_pos, order.end());
     EXPECT_LT(cfg_pos, status_pos) << "RTN_PROCESS_CONFIG must precede RTN_PROCESS_STATUS";
@@ -2166,7 +2186,7 @@ TEST_F(ProcessControlFrameTest, RemoveInactiveGatewayFinalizesFully) {
     bool second_failed = false;
     {
         auto frames2 = drain_all(reader);
-        auto it2 = frames2.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        auto it2 = frames2.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(it2, frames2.end());
         for (const auto& st : it2->second) {
             if (st.value("name", "") == "dzmd_ctp" && st.value("event", "") == "RemoveFailed") {
@@ -2179,42 +2199,44 @@ TEST_F(ProcessControlFrameTest, RemoveInactiveGatewayFinalizesFully) {
 
 // ---- 契约 account-status: master 账户镜像 (2018 建镜像) + 2115 兜底应答 ----
 // 帧驱动模式同既有用例: 独立 MultiWriter 模拟 td 写
-// DZ_FRAME_ACCOUNT_STATUS/DZ_FRAME_TD_QUERY_ACCOUNT_STATUS basic 帧 (payload=定长结构体, 无扩展头)
+// dztrader::FRAME_ACCOUNT_STATUS/dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS basic 帧
+// (payload=定长结构体, 无扩展头)
 // -> drain -> probe Reader 断言 master 兜底帧。
 
 namespace {
 
-/// 写 DZ_FRAME_ACCOUNT_STATUS 账户状态帧 (basic 广播帧, payload=DzAccountStatus)
+/// 写 dztrader::FRAME_ACCOUNT_STATUS 账户状态帧 (basic 广播帧, payload=dztrader::AccountStatus)
 void write_account_status_frame(shm::MultiWriter& w,
                                 const std::string& gateway,
                                 const std::string& account,
-                                DzAccountState state) {
-    DzAccountStatus status{};
+                                dztrader::AccountState state) {
+    dztrader::AccountStatus status{};
     dztrader::copy_string(status.gateway_name, gateway.c_str(), true);
     dztrader::copy_string(status.account_id, account.c_str(), true);
     status.state = state;
-    status.date = 0;
-    ASSERT_TRUE(platform::write_struct(w, DZ_FRAME_ACCOUNT_STATUS, status));
+    status.date = dztrader::Date::INVALID;
+    ASSERT_TRUE(platform::write_struct(w, dztrader::FRAME_ACCOUNT_STATUS, status));
 }
 
-/// 写 DZ_FRAME_TD_QUERY_ACCOUNT_STATUS 账户状态查询帧 (basic 广播帧, payload=DzAccountStatusReq)
+/// 写 dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS 账户状态查询帧 (basic 广播帧,
+/// payload=dztrader::AccountStatusReq)
 void write_query_account_status_frame(shm::MultiWriter& w, const std::string& account) {
-    DzAccountStatusReq req{};
+    dztrader::AccountStatusReq req{};
     dztrader::copy_string(req.account_id, account.c_str(), true);
-    ASSERT_TRUE(platform::write_struct(w, DZ_FRAME_TD_QUERY_ACCOUNT_STATUS, req));
+    ASSERT_TRUE(platform::write_struct(w, dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS, req));
 }
 
-/// 排空 reader 并收集全部 DZ_FRAME_ACCOUNT_STATUS 账户状态帧 payload (帧指针下次 next_frame 失效,
-/// 拷出)
-std::vector<DzAccountStatus> collect_account_status_frames(shm::Reader& reader) {
-    std::vector<DzAccountStatus> out;
+/// 排空 reader 并收集全部 dztrader::FRAME_ACCOUNT_STATUS 账户状态帧 payload (帧指针下次 next_frame
+/// 失效, 拷出)
+std::vector<dztrader::AccountStatus> collect_account_status_frames(shm::Reader& reader) {
+    std::vector<dztrader::AccountStatus> out;
     for (int i = 0; i < 64; ++i) {
         const auto* frame = reader.next_frame();
         if (!frame) break;
         shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_ACCOUNT_STATUS) continue;
-        DzAccountStatus status;
-        std::memcpy(&status, &view.payload<DzAccountStatus>(), sizeof(status));
+        if (view.type() != dztrader::FRAME_ACCOUNT_STATUS) continue;
+        dztrader::AccountStatus status;
+        std::memcpy(&status, &view.payload<dztrader::AccountStatus>(), sizeof(status));
         out.push_back(status);
     }
     return out;
@@ -2229,7 +2251,7 @@ TEST_F(ShmManagerTest, AccountStatusFrameBuildsMirror) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2254,12 +2276,12 @@ TEST_F(ShmManagerTest, AccountStatusOfflineRemovesFromMirror) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
     // td 主动断开/删账户: 同账户 Offline 帧 (gateway_name=dztd_ctp, td 权威帧) 必从镜像移除
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_OFFLINE);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Offline);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2277,7 +2299,7 @@ TEST_F(ShmManagerTest, AccountStatusOfflineRemovesFromMirror) {
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_STREQ(frames[0].account_id, "CTP001");
     EXPECT_STREQ(frames[0].gateway_name, "");
-    EXPECT_EQ(frames[0].state, DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(frames[0].state, dztrader::AccountState::Offline);
 }
 
 // 2115 未命中: 查询账户不在任何网关镜像中 -> master 兜底回 Offline (gateway_name="")
@@ -2287,7 +2309,7 @@ TEST_F(ShmManagerTest, QueryUnknownAccountGetsOfflineFallback) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2303,8 +2325,8 @@ TEST_F(ShmManagerTest, QueryUnknownAccountGetsOfflineFallback) {
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_STREQ(frames[0].account_id, "UNKNOWN");
     EXPECT_STREQ(frames[0].gateway_name, "");
-    EXPECT_EQ(frames[0].state, DZ_ACCOUNT_OFFLINE);
-    EXPECT_EQ(frames[0].date, 0);
+    EXPECT_EQ(frames[0].state, dztrader::AccountState::Offline);
+    EXPECT_EQ(frames[0].date, dztrader::Date::INVALID);
 }
 
 // 平台生成帧 (gateway_name="") 一律不入镜像: 夹具故意用 READY 而非真实写入口径的 Offline,
@@ -2315,8 +2337,9 @@ TEST_F(ShmManagerTest, FallbackEchoSkippedFromMirror) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    // 模拟平台生成帧回流: gateway_name="" 的 DZ_FRAME_ACCOUNT_STATUS 帧 (master 实际只写 Offline)
-    write_account_status_frame(writer, "", "CTP001", DZ_ACCOUNT_READY);
+    // 模拟平台生成帧回流: gateway_name="" 的 dztrader::FRAME_ACCOUNT_STATUS 帧 (master 实际只写
+    // Offline)
+    write_account_status_frame(writer, "", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2333,7 +2356,7 @@ TEST_F(ShmManagerTest, FallbackEchoSkippedFromMirror) {
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_STREQ(frames[0].account_id, "CTP001");
     EXPECT_STREQ(frames[0].gateway_name, "");
-    EXPECT_EQ(frames[0].state, DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(frames[0].state, dztrader::AccountState::Offline);
 }
 
 // td 退出兜底 (ADR 0058): notify_td_stopped 对镜像内账户逐账户写 Offline
@@ -2345,8 +2368,8 @@ TEST_F(ShmManagerTest, NotifyTdStoppedWritesOfflineAndClearsMirror) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
-    write_account_status_frame(writer, "dztd_ctp", "CTP002", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
+    write_account_status_frame(writer, "dztd_ctp", "CTP002", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2361,8 +2384,8 @@ TEST_F(ShmManagerTest, NotifyTdStoppedWritesOfflineAndClearsMirror) {
     std::set<std::string> accounts;
     for (const auto& st : frames) {
         EXPECT_STREQ(st.gateway_name, "");
-        EXPECT_EQ(st.state, DZ_ACCOUNT_OFFLINE);
-        EXPECT_EQ(st.date, 0);
+        EXPECT_EQ(st.state, dztrader::AccountState::Offline);
+        EXPECT_EQ(st.date, dztrader::Date::INVALID);
         accounts.insert(std::string(st.account_id));
     }
     EXPECT_EQ(accounts, (std::set<std::string>{"CTP001", "CTP002"}));
@@ -2376,7 +2399,7 @@ TEST_F(ShmManagerTest, NotifyTdStoppedWritesOfflineAndClearsMirror) {
     ASSERT_EQ(query_frames.size(), 1u);
     EXPECT_STREQ(query_frames[0].account_id, "CTP001");
     EXPECT_STREQ(query_frames[0].gateway_name, "");
-    EXPECT_EQ(query_frames[0].state, DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(query_frames[0].state, dztrader::AccountState::Offline);
 }
 
 // remove 流程清理: forget_td_accounts 删除镜像条目, 之后 2115 查询走兜底
@@ -2387,7 +2410,7 @@ TEST_F(ShmManagerTest, ForgetTdAccountsClearsMirror) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2406,7 +2429,7 @@ TEST_F(ShmManagerTest, ForgetTdAccountsClearsMirror) {
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_STREQ(frames[0].account_id, "CTP001");
     EXPECT_STREQ(frames[0].gateway_name, "");
-    EXPECT_EQ(frames[0].state, DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(frames[0].state, dztrader::AccountState::Offline);
 }
 
 // C-F3: 空 account_id 的 2115 全量查询 master 静默 (全量查询由各 td 权威应答,
@@ -2418,7 +2441,7 @@ TEST_F(ShmManagerTest, QueryWithEmptyAccountGetsNoFallback) {
     auto writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "fake_td");
     // 建镜像: 有运行中网关管理 CTP001, 但全量查询仍不兜底
-    write_account_status_frame(writer, "dztd_ctp", "CTP001", DZ_ACCOUNT_READY);
+    write_account_status_frame(writer, "dztd_ctp", "CTP001", dztrader::AccountState::Ready);
     for (int i = 0; i < 10; ++i) {
         mgr.drain_event_channel();
     }
@@ -2431,7 +2454,7 @@ TEST_F(ShmManagerTest, QueryWithEmptyAccountGetsNoFallback) {
         mgr.drain_event_channel();
     }
 
-    // master 静默: 无任何 DZ_FRAME_ACCOUNT_STATUS 帧产出
+    // master 静默: 无任何 dztrader::FRAME_ACCOUNT_STATUS 帧产出
     EXPECT_TRUE(collect_account_status_frames(reader).empty());
 }
 
@@ -2465,7 +2488,7 @@ TEST_F(ShmManagerTest, StrategyConsoleConfigMissingSectionSelfHealsAndSnapshotRe
     nlohmann::json last;
     while (const auto* frame = reader.next_frame()) {
         shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+        if (view.type() != dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
             continue;
         }
         const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
@@ -2519,7 +2542,7 @@ TEST_F(ShmManagerTest, StrategyConsoleConfigInvalidSectionSelfHealsDefaultsOnSta
     nlohmann::json last;
     while (const auto* frame = reader.next_frame()) {
         shm::FrameView view(frame);
-        if (view.type() != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+        if (view.type() != dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
             continue;
         }
         const auto* payload = reinterpret_cast<const char*>(view.ext_payload());

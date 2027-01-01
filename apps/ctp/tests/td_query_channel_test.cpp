@@ -228,7 +228,7 @@ protected:
 
     /// 经生产入口发一笔入金请求并注入成功 RSP（ErrorID=0 路径：只置脏转账流水，不置脏资金）。
     void send_transfer_rsp_success(int32_t platform_request_id, double amount = 1000.0) {
-        platform::DzTransferReq req;
+        platform::TransferReq req;
         req.account_id = "acc1";
         req.trade_code = "202001";
         req.bank_id = "1";
@@ -261,7 +261,7 @@ protected:
     SentTransfer send_transfer_in_flight(int32_t platform_request_id,
                                          const char* trade_code,
                                          double amount) {
-        platform::DzTransferReq req;
+        platform::TransferReq req;
         req.account_id = "acc1";
         req.trade_code = trade_code;
         req.bank_id = "1";
@@ -479,7 +479,7 @@ TEST_F(TdQueryChannelTest, HappyPathPaginationSendsNextQueryOnlyOnIsLast) {
     ASSERT_EQ(backend().position_query_requests.size(), 1u);
     ASSERT_EQ(backend().position_query_requests[0].clock_ms, 4400);
     EXPECT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_NE(notifications_[1].message.find("查询到 2 个合约"), std::string::npos)
         << notifications_[1].message;
     EXPECT_EQ(backend().pending_callback_count(), 2u);
@@ -538,7 +538,7 @@ TEST_F(TdQueryChannelTest, HappyPathPaginationSendsNextQueryOnlyOnIsLast) {
     EXPECT_EQ(backend().pending_callback_count(), 0u);
     EXPECT_EQ(notifications_.size(), 2u);
     for (const auto& note : notifications_) {
-        EXPECT_EQ(note.level, DZ_NOTIFY_INFO);
+        EXPECT_EQ(note.level, dztrader::NotifyLevel::Info);
         EXPECT_FALSE(note.popup);
     }
 
@@ -738,7 +738,7 @@ TEST_F(TdQueryChannelTest, RuntimeFundRefreshExhaustsRetriesNotifiesOnceAndRearm
     ASSERT_EQ(backend().trading_account_query_requests.size(), 4u)
         << "the 4th failed attempt exhausts the retry budget";
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_FALSE(notifications_[0].popup) << "runtime refresh failure must not pop up";
     EXPECT_NE(notifications_[0].message.find("资金刷新失败"), std::string::npos)
         << notifications_[0].message;
@@ -897,7 +897,7 @@ TEST_F(TdQueryChannelTest, SettlementQueryFlowControlBudgetExhaustionNotifiesWar
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
     flush_persist();
@@ -927,7 +927,7 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesInstrumentQueryToFailedStage) {
     EXPECT_NE(last_error->message.find("instrument query rejected"), std::string::npos)
         << last_error->message;
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("合约加载失败"), std::string::npos)
         << notifications_[0].message;
@@ -957,7 +957,7 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesSettlementConfirmToFailedStage) {
     EXPECT_EQ(last_error->code, "settlement_rejected");
     EXPECT_EQ(last_error->error_id, 9);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("结算单确认失败"), std::string::npos)
         << notifications_[0].message;
@@ -983,7 +983,7 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesSettlementQueryToWarnAndReady) {
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
     flush_persist();
@@ -1064,7 +1064,7 @@ TEST_F(TdQueryChannelTest, OnRspErrorRoutesPositionToRetryThenExhausts) {
     EXPECT_NE(last_error->message.find("position retry error"), std::string::npos)
         << last_error->message;
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("持仓查询失败"), std::string::npos)
         << notifications_[0].message;
@@ -1170,7 +1170,7 @@ TEST_F(TdQueryChannelTest, SettlementQueryWatchdogTimeoutAndLateResponseIgnored)
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
     expect_ready_transfer_serial_wake_armed();
@@ -1208,7 +1208,7 @@ TEST_F(TdQueryChannelTest, SettlementQueryWatchdogTimeoutNotifiesWarnAndReadies)
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
     expect_ready_transfer_serial_wake_armed();
@@ -1235,7 +1235,7 @@ TEST_F(TdQueryChannelTest, InstrumentLoadWatchdogTimeoutNotifiesAndFails) {
     EXPECT_EQ(last_error->code, "instruments_timeout");
     EXPECT_EQ(last_error->error_id, 0);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("合约加载超时"), std::string::npos)
         << notifications_[0].message;
@@ -1520,7 +1520,7 @@ TEST_F(TdQueryChannelTest, TransferSerialFailureBackoffExhaustsAndNotifiesRateLi
     ASSERT_EQ(backend().transfer_serial_query_requests.size(), 4u);
     ASSERT_EQ(notifications_.size(), notify_baseline + 1);
     const auto& note = notifications_.back();
-    EXPECT_EQ(note.level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(note.level, dztrader::NotifyLevel::Error);
     EXPECT_FALSE(note.popup);
     EXPECT_EQ(note.message,
               "转账流水查询失败：柜台查询连续失败，本轮查询暂停；下一笔出入金事件会再次触发，"
@@ -1822,14 +1822,14 @@ TEST_F(TdQueryChannelTest, BankEventsCoalesceFundRefreshAndTransferRequery) {
     ASSERT_TRUE(pump_one());
     ASSERT_TRUE(pump_one());
     ASSERT_EQ(notifications_.size(), notify_baseline + 4u);
-    EXPECT_EQ(notifications_[notify_baseline].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[notify_baseline].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[notify_baseline].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
-    EXPECT_EQ(notifications_[notify_baseline + 1u].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[notify_baseline + 1u].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[notify_baseline + 1u].message,
               "交易账户 acc1 银行发起出金 200.00 元成功");
-    EXPECT_EQ(notifications_[notify_baseline + 2u].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[notify_baseline + 2u].level, dztrader::NotifyLevel::Warn);
     EXPECT_EQ(notifications_[notify_baseline + 2u].message, "交易账户 acc1 入金 50.00 元已被冲正");
-    EXPECT_EQ(notifications_[notify_baseline + 3u].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[notify_baseline + 3u].level, dztrader::NotifyLevel::Error);
     EXPECT_EQ(notifications_[notify_baseline + 3u].message,
               "交易账户 acc1 出金 60.00 元手工冲正失败：manual rejected");
     for (std::size_t i = notify_baseline; i < notifications_.size(); ++i) {
@@ -1897,7 +1897,7 @@ TEST_F(TdQueryChannelTest, BankRepealEventDoesNotWriteLedgerAndStatusFollowsAvai
     ASSERT_TRUE(pump_one());
     // 回调只通知 + 置脏：不直接改写流水表，也不内联发查询。
     ASSERT_EQ(notifications_.size(), notify_before + 1u);
-    EXPECT_EQ(notifications_[notify_before].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[notify_before].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[notify_before].popup);
     EXPECT_EQ(notifications_[notify_before].message, "交易账户 acc1 入金 1000.00 元已被冲正");
     flush_persist();
@@ -1935,7 +1935,7 @@ TEST_F(TdQueryChannelTest, BankEventsBeforeReadyNotifyButDoNotMarkDirty) {
         bank_transfer_event_field(71, "202001", 1000.0), milliseconds(0));
     ASSERT_TRUE(pump_one());
     ASSERT_EQ(notifications_.size(), notify_before + 1u);
-    EXPECT_EQ(notifications_[notify_before].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[notify_before].level, dztrader::NotifyLevel::Info);
     EXPECT_FALSE(notifications_[notify_before].popup);
     EXPECT_EQ(notifications_[notify_before].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
     timer_queue_.tick();
@@ -1978,7 +1978,7 @@ TEST_F(TdQueryChannelTest, BankEventDedupResetsOnFrontDisconnectAndDisconnect) {
 
     // 断线后状态非 Ready：每次重置后的通知都仍是该事件，且不置脏/不发查询。
     for (std::size_t i = notify_before; i < notifications_.size(); ++i) {
-        EXPECT_EQ(notifications_[i].level, DZ_NOTIFY_INFO);
+        EXPECT_EQ(notifications_[i].level, dztrader::NotifyLevel::Info);
         EXPECT_FALSE(notifications_[i].popup);
         EXPECT_EQ(notifications_[i].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
     }

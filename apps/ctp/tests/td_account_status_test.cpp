@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date_time.h>
 
 TEST(AccountQueryRoute, EmptyQueryMeansAll) {
@@ -29,35 +29,35 @@ TEST(AccountQueryRoute, UnconfiguredNotMatched) {
 
 // 同态、同交易日且非 Offline -> 不推 (去重)
 TEST(ShouldPushAccountStatus, SameStateSameDateNonOfflineSkipped) {
-    EXPECT_FALSE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_LOGGING_IN, 0,
-                                                           DZ_ACCOUNT_LOGGING_IN, 0, false));
+    EXPECT_FALSE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::LoggingIn, 0, dztrader::AccountState::LoggingIn, 0, false));
     // 同 READY、日期相同 -> 不推送 (场景 2 的翻转去重)
-    EXPECT_FALSE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, 20697,
-                                                           DZ_ACCOUNT_READY, 20697, false));
+    EXPECT_FALSE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, 20697, dztrader::AccountState::Ready, 20697, false));
 }
 
 // force (快照/查询应答) 绕过去重: 同态同日也推
 TEST(ShouldPushAccountStatus, ForceBypassesDedup) {
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, 20697, DZ_ACCOUNT_READY,
-                                                          20697, true));
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_LOGGING_IN, 0,
-                                                          DZ_ACCOUNT_LOGGING_IN, 0, true));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, 20697, dztrader::AccountState::Ready, 20697, true));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::LoggingIn, 0, dztrader::AccountState::LoggingIn, 0, true));
 }
 
 // Offline 恒推: 删账户/崩溃兜底语义依赖必达 (含 Offline->Offline 同日)
 TEST(ShouldPushAccountStatus, OfflineAlwaysPushes) {
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, 20697,
-                                                          DZ_ACCOUNT_OFFLINE, 0, false));
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_OFFLINE, 0, DZ_ACCOUNT_OFFLINE,
-                                                          0, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, 20697, dztrader::AccountState::Offline, 0, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Offline, 0, dztrader::AccountState::Offline, 0, false));
 }
 
 // 三态翻转 -> 推
 TEST(ShouldPushAccountStatus, StateChangePushes) {
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_OFFLINE, 0,
-                                                          DZ_ACCOUNT_LOGGING_IN, 0, false));
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_LOGGING_IN, 0,
-                                                          DZ_ACCOUNT_READY, 20697, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Offline, 0, dztrader::AccountState::LoggingIn, 0, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::LoggingIn, 0, dztrader::AccountState::Ready, 20697, false));
 }
 
 // ---- 契约 account-status 场景 3: 日切重推 (date 变化必推) ----
@@ -71,34 +71,35 @@ TEST(ShouldPushAccountStatus, StateChangePushes) {
 TEST(ShouldPushAccountStatusDaySwitch, SameReadyNewDatePushes) {
     const int32_t day0 = dztrader::Date{2026, 8, 31}.days_since_epoch();
     const int32_t day1 = dztrader::Date{2026, 9, 1}.days_since_epoch();
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, day0, DZ_ACCOUNT_READY,
-                                                          day1, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, day0, dztrader::AccountState::Ready, day1, false));
 }
 
 // 同 READY、日期相同 -> 不推送 (日切判重不得退化为恒推)
 TEST(ShouldPushAccountStatusDaySwitch, SameReadySameDateSkipped) {
     const int32_t day0 = dztrader::Date{2026, 8, 31}.days_since_epoch();
-    EXPECT_FALSE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, day0, DZ_ACCOUNT_READY,
-                                                           day0, false));
+    EXPECT_FALSE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, day0, dztrader::AccountState::Ready, day0, false));
 }
 
 // 日期回退 (交易日倒退, 如跨年/时钟回拨) 同样视为变化 -> 推 (以 date 变化为准, 不引入方向)
 TEST(ShouldPushAccountStatusDaySwitch, DateRegressionPushes) {
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, 20697, DZ_ACCOUNT_READY,
-                                                          20696, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, 20697, dztrader::AccountState::Ready, 20696, false));
 }
 
 // 边界: 空日期/非法日期归一为 0 (account_status_date 口径), Ready 从 0 变真交易日必须推
 TEST(ShouldPushAccountStatusDaySwitch, EmptyDateBoundary) {
     const int32_t day0 = dztrader::Date{2026, 8, 31}.days_since_epoch();
-    const int32_t empty_as_zero = dztrader::ctp::account_status_date(DZ_ACCOUNT_READY, "");
+    const int32_t empty_as_zero =
+        dztrader::ctp::account_status_date(dztrader::AccountState::Ready, "");
     ASSERT_EQ(empty_as_zero, 0);
     // READY 从「无交易日」(0) 变为有交易日 -> 推
-    EXPECT_TRUE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, empty_as_zero,
-                                                          DZ_ACCOUNT_READY, day0, false));
+    EXPECT_TRUE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, empty_as_zero, dztrader::AccountState::Ready, day0, false));
     // READY 两侧都无交易日 (0 == 0) -> 不推
-    EXPECT_FALSE(dztrader::ctp::should_push_account_status(DZ_ACCOUNT_READY, empty_as_zero,
-                                                           DZ_ACCOUNT_READY, 0, false));
+    EXPECT_FALSE(dztrader::ctp::should_push_account_status(
+        dztrader::AccountState::Ready, empty_as_zero, dztrader::AccountState::Ready, 0, false));
 }
 
 // ---- epoch_day_from_yyyymmdd: 交易日转换 (audit C-F1) ----
@@ -124,18 +125,19 @@ TEST(EpochDayFromYyyymmdd, InvalidMonthDayFallsBackToZero) {
 
 TEST(AccountStatusTradingDay, ReadyUsesLoginTradingDay) {
     const int32_t expected = dztrader::Date{2026, 8, 31}.days_since_epoch();
-    EXPECT_EQ(dztrader::ctp::account_status_date(DZ_ACCOUNT_READY, "20260831"), expected);
+    EXPECT_EQ(dztrader::ctp::account_status_date(dztrader::AccountState::Ready, "20260831"),
+              expected);
 }
 
 TEST(AccountStatusTradingDay, OfflineAlwaysZero) {
-    EXPECT_EQ(dztrader::ctp::account_status_date(DZ_ACCOUNT_OFFLINE, "20260831"), 0);
+    EXPECT_EQ(dztrader::ctp::account_status_date(dztrader::AccountState::Offline, "20260831"), 0);
 }
 
 TEST(AccountStatusTradingDay, LoggingInAlwaysZero) {
-    EXPECT_EQ(dztrader::ctp::account_status_date(DZ_ACCOUNT_LOGGING_IN, "20260831"), 0);
+    EXPECT_EQ(dztrader::ctp::account_status_date(dztrader::AccountState::LoggingIn, "20260831"), 0);
 }
 
 TEST(AccountStatusTradingDay, ReadyEmptyOrInvalidTradingDayIsZero) {
-    EXPECT_EQ(dztrader::ctp::account_status_date(DZ_ACCOUNT_READY, ""), 0);
-    EXPECT_EQ(dztrader::ctp::account_status_date(DZ_ACCOUNT_READY, "bad"), 0);
+    EXPECT_EQ(dztrader::ctp::account_status_date(dztrader::AccountState::Ready, ""), 0);
+    EXPECT_EQ(dztrader::ctp::account_status_date(dztrader::AccountState::Ready, "bad"), 0);
 }

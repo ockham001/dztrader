@@ -28,10 +28,10 @@ struct TdOrderRowSeed {
     std::string strategy_id = "stg1";
     std::string instrument_id = "rb2601";
     std::string exchange_id = "SHFE";
-    int direction = 1;        ///< DzDirection（1 = Long）
-    int position_effect = 1;  ///< DzPositionEffect（1 = Open）
-    int price_type = 0;       ///< DzPriceType（0 = Limit）
-    int status = 2;           ///< DzOrderStatus（2 = NotTraded）
+    int direction = 1;        ///< dztrader::Direction（1 = Long）
+    int position_effect = 1;  ///< dztrader::PositionEffect（1 = Open）
+    int price_type = 0;       ///< dztrader::PriceType（0 = Limit）
+    int status = 2;           ///< dztrader::OrderStatus（2 = NotTraded）
     double price = 3500.0;
     int volume = 1;
     int volume_traded = 0;

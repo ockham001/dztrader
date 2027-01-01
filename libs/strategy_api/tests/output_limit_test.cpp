@@ -1,4 +1,4 @@
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/io/strategy_io_limit.h>
 
 #include "output_limit.h"
@@ -38,7 +38,8 @@ TEST(OutputLimitTest, SharedStrategyIoLimitIsSingleSource) {
     // 兼容名委托公开头单源常量；公式对同一组页大小结果逐项一致（不重复实现）
     EXPECT_EQ(kOutputUiHardCap, io::kStrategyIoPayloadHardCap);
     EXPECT_EQ(kOutputUiFrameOverhead, io::kStrategyIoFrameOverhead);
-    EXPECT_EQ(io::kStrategyIoFrameOverhead, sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader));
+    EXPECT_EQ(io::kStrategyIoFrameOverhead,
+              sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader));
     for (uint64_t ps : {0ull, 79ull, 80ull, 87ull, 88ull, 96ull, 4096ull, 1ull << 20,
                         (1ull << 20) + 80, 2ull << 20, 1ull << 40}) {
         EXPECT_EQ(output_ui_max_payload(ps), io::strategy_io_max_payload(ps)) << "page=" << ps;

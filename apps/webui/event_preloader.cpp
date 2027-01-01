@@ -13,7 +13,7 @@ EventChannelPreloader::EventChannelPreloader(std::shared_ptr<shm::Reader> reader
     : reader_(std::move(reader)),
       event_writer_(std::move(event_writer)) {}
 
-void EventChannelPreloader::schedule_event_shm_preload(const DzShmPreload& params,
+void EventChannelPreloader::schedule_event_shm_preload(const dztrader::ShmPreload& params,
                                                        std::chrono::milliseconds delay) {
     SPDLOG_DEBUG("event shm preload scheduled | delay={}ms pages={} bytes={}", delay.count(),
                  params.pages, params.bytes);
@@ -21,7 +21,7 @@ void EventChannelPreloader::schedule_event_shm_preload(const DzShmPreload& param
                                         [this, params]() { on_event_shm_timer(params); });
 }
 
-void EventChannelPreloader::on_event_shm_timer(const DzShmPreload& params) {
+void EventChannelPreloader::on_event_shm_timer(const dztrader::ShmPreload& params) {
     // reader 半边: 监听线程独占, 就地维护 (对齐 md_api_scheduled.cpp on_event_shm_timer)
     try {
         if (reader_) {
@@ -53,7 +53,7 @@ void EventChannelPreloader::on_event_shm_timer(const DzShmPreload& params) {
 }
 
 void EventChannelPreloader::maintain_writer_shm(shm::MultiWriter& writer,
-                                                const DzShmPreload& params) {
+                                                const dztrader::ShmPreload& params) {
     if (params.pages > 0) {
         writer.prefetch_pages(params.pages);
     }

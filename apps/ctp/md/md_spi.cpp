@@ -2,6 +2,7 @@
 #include "md/md_state.h"
 
 #include <cfloat>
+#include <limits>
 #include <mutex>
 
 #include <spdlog/spdlog.h>
@@ -9,8 +10,8 @@
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/last_error.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 
 namespace dztrader::ctp {
 
@@ -65,7 +66,7 @@ void MdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
         std::optional<std::string> trading_day_parse_error;
         if (pRspInfo && pRspUserLogin && pRspInfo->ErrorID == 0) {
             try {
-                days_since_epoch_ = trading_day_to_days(&pRspUserLogin->TradingDay[0]);
+                trading_day_ = dztrader::Date{trading_day_to_days(&pRspUserLogin->TradingDay[0])};
             } catch (std::exception& e) {
                 trading_day_parse_error = e.what();
                 SPDLOG_WARN("trading day parse failed | error=\"{}\" trading_day=\"{}\"", e.what(),
@@ -85,7 +86,10 @@ void MdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                 .request_id = nRequestID,
                 .is_last = bIsLast,
-                .days_since_epoch = days_since_epoch_,
+                // 事件字段是 int32_t 线上结构（md_events.h 未纳入本票改动）：
+                // 未登录/解析失败时保持既有 INT32_MIN 哨兵，而不是 Date::INVALID 的 0
+                .days_since_epoch = trading_day_.is_valid() ? trading_day_.days_since_epoch()
+                                                            : std::numeric_limits<int32_t>::min(),
                 .trading_day_parse_error = std::move(trading_day_parse_error),
                 .rsp_time = now});
     } catch (std::exception& e) {
@@ -112,7 +116,8 @@ void MdSpi::OnRspUserLogout(CThostFtdcUserLogoutField* pUserLogout,
                 .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
                 .request_id = nRequestID,
                 .is_last = bIsLast,
-                .days_since_epoch = days_since_epoch_});
+                .days_since_epoch = trading_day_.is_valid() ? trading_day_.days_since_epoch()
+                                                            : std::numeric_limits<int32_t>::min()});
     } catch (std::exception& e) {
         SPDLOG_ERROR("push failed | event=logout error=\"{}\"", e.what());
     }
@@ -205,29 +210,30 @@ void MdSpi::OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* pDepthMarketDat
 
     // UpdateTime 格式 "HH:MM:SS", 解析为距午夜秒数。
     const auto secs_since_midnight =
-        ((static_cast<DzTime>(pDepthMarketData->UpdateTime[0]) - '0') * 36000) +
-        ((static_cast<DzTime>(pDepthMarketData->UpdateTime[1]) - '0') * 3600) +
-        ((static_cast<DzTime>(pDepthMarketData->UpdateTime[3]) - '0') * 600) +
-        ((static_cast<DzTime>(pDepthMarketData->UpdateTime[4]) - '0') * 60) +
-        ((static_cast<DzTime>(pDepthMarketData->UpdateTime[6]) - '0') * 10) +
-        (static_cast<DzTime>(pDepthMarketData->UpdateTime[7]) - '0');
+        ((static_cast<int32_t>(pDepthMarketData->UpdateTime[0]) - '0') * 36000) +
+        ((static_cast<int32_t>(pDepthMarketData->UpdateTime[1]) - '0') * 3600) +
+        ((static_cast<int32_t>(pDepthMarketData->UpdateTime[3]) - '0') * 600) +
+        ((static_cast<int32_t>(pDepthMarketData->UpdateTime[4]) - '0') * 60) +
+        ((static_cast<int32_t>(pDepthMarketData->UpdateTime[6]) - '0') * 10) +
+        (static_cast<int32_t>(pDepthMarketData->UpdateTime[7]) - '0');
 
     // 写 SHM 帧, 与主线程的 refresh/prefetch/close 互斥。
     std::lock_guard<shm::SpinLock> lk(thread_lock_);
-    auto* tick = reinterpret_cast<DzTick*>(md_writer_.open_frame(DZ_FRAME_TICK, sizeof(DzTick)));
+    auto* tick = reinterpret_cast<dztrader::Tick*>(
+        md_writer_.open_frame(dztrader::FRAME_TICK, sizeof(dztrader::Tick)));
     if (!tick) {
-        SPDLOG_ERROR("write failed | event=tick err_code={} msg=\"{}\"", LastError::code(),
-                     LastError::msg());
+        SPDLOG_ERROR("write failed | event=tick err_code={} msg=\"{}\"",
+                     static_cast<int32_t>(LastError::code()), LastError::msg());
         return;
     }
     copy_string(tick->instrument_id, pDepthMarketData->InstrumentID, true);
-    tick->date = days_since_epoch_;
-    tick->time = secs_since_midnight;
+    tick->date = trading_day_;
+    tick->time = dztrader::Time{secs_since_midnight};
     tick->last_price = pDepthMarketData->LastPrice;
     tick->volume = pDepthMarketData->Volume;
     tick->subseconds = pDepthMarketData->UpdateMillisec * 1000;  // ms -> us
     // CTP OpenInterest 虽为 double 类型, 实际推送整数值, 截断无精度损失
-    tick->open_interest = static_cast<DzLargeVolume>(pDepthMarketData->OpenInterest);
+    tick->open_interest = static_cast<dztrader::LargeVolume>(pDepthMarketData->OpenInterest);
     tick->turnover = pDepthMarketData->Turnover;
     tick->pre_close_price = pDepthMarketData->PreClosePrice;
     tick->open_price = pDepthMarketData->OpenPrice;

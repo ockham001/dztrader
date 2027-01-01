@@ -3,9 +3,10 @@
 //
 // 装配边界（全部走生产公开入口与真实通道帧，不新增任何 `TdApi` 测试方法）：
 // - 事件通道：真实 `shm::ChannelMeta` / `MultiWriter` / `Reader`；入站用真实帧
-//   `DZ_FRAME_TD_CONNECT` / `DZ_FRAME_TD_DISCONNECT` / `DZ_FRAME_TD_ORDER_REQ` /
-//   `DZ_FRAME_SHUTDOWN`，出站断言真实写出的 `DZ_FRAME_TD_RTN_STATUS` /
-//   `DZ_FRAME_ACCOUNT_STATUS` / `DZ_FRAME_ORDER_REPORT` / `DZ_FRAME_TRADE_REPORT` 帧。
+//   `dztrader::FRAME_TD_CONNECT` / `dztrader::FRAME_TD_DISCONNECT` / `dztrader::FRAME_TD_ORDER_REQ`
+//   / `dztrader::FRAME_SHUTDOWN`，出站断言真实写出的 `dztrader::FRAME_TD_RTN_STATUS` /
+//   `dztrader::FRAME_ACCOUNT_STATUS` / `dztrader::FRAME_ORDER_REPORT` /
+//   `dztrader::FRAME_TRADE_REPORT` 帧。
 // - 会话与回调：`TdApi` 走生产无工厂路径 → `AccountSession::open()` 调静态
 //   `CThostFtdcTraderApi::CreateFtdcTraderApi`（链假期假 CTP 库）→ 真实 `TdSpi` 注册并
 //   把回调事件 push 进共享 MPMC 队列 → `TdApi::run()` 的 `process_event` / `dispatch`
@@ -36,10 +37,10 @@
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/platform/td_account_ops.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td_api_assembly_fixture.h"
 
@@ -100,12 +101,12 @@ private:
 
 class TdApiAssemblyTest : public TdApiAssemblyFixture {
 protected:
-    platform::DzPasswordUpdateReq make_password_req(const std::string& password_type,
-                                                    const std::string& old_password,
-                                                    const std::string& new_password,
-                                                    int32_t request_id,
-                                                    const std::string& currency_id = {}) const {
-        platform::DzPasswordUpdateReq req;
+    platform::PasswordUpdateReq make_password_req(const std::string& password_type,
+                                                  const std::string& old_password,
+                                                  const std::string& new_password,
+                                                  int32_t request_id,
+                                                  const std::string& currency_id = {}) const {
+        platform::PasswordUpdateReq req;
         req.account_id = kAccountId;
         req.password_type = password_type;
         req.old_password = old_password;
@@ -115,13 +116,13 @@ protected:
         return req;
     }
 
-    platform::DzTransferReq make_transfer_req(
+    platform::TransferReq make_transfer_req(
         const std::string& trade_code,
         double amount,
         int32_t request_id,
         const std::string& bank_id = "1",
         const std::string& bank_account = "6222020200112233") const {
-        platform::DzTransferReq req;
+        platform::TransferReq req;
         req.account_id = kAccountId;
         req.trade_code = trade_code;
         req.bank_id = bank_id;
@@ -292,13 +293,13 @@ protected:
         return ok ? ctp_id : 0;
     }
 
-    platform::DzBankBalanceReq make_bank_balance_req(
+    platform::BankBalanceReq make_bank_balance_req(
         int32_t request_id,
         const std::string& bank_id = "1",
         const std::string& bank_account = "6222020300112233",
         const std::string& currency_id = "CNY",
         int32_t cust_type = 0) const {
-        platform::DzBankBalanceReq req;
+        platform::BankBalanceReq req;
         req.request_id = request_id;
         req.account_id = kAccountId;
         req.bank_id = bank_id;
@@ -506,7 +507,7 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
     EXPECT_EQ(status->value("date", std::string()), kTradingDayText);
     EXPECT_EQ(status->at("ext").value("api_version", std::string()), kApiVersion)
         << "production open() must read GetApiVersion() from the fake CTP library";
-    EXPECT_TRUE(has_ext_inst_frame(DZ_FRAME_NOTIFY_TD_CONNECTED, kAccountId));
+    EXPECT_TRUE(has_ext_inst_frame(dztrader::FRAME_NOTIFY_TD_CONNECTED, kAccountId));
 
     const int32_t expected_day =
         dztrader::Date::from_year_month_day(2026, 10, 9).days_since_epoch();
@@ -517,12 +518,12 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
             std::string(frame.gateway_name) != kGatewayName) {
             continue;
         }
-        if (frame.state == DZ_ACCOUNT_LOGGING_IN) {
+        if (frame.state == dztrader::AccountState::LoggingIn) {
             saw_logging_in_account_status = true;
         }
-        if (frame.state == DZ_ACCOUNT_READY) {
+        if (frame.state == dztrader::AccountState::Ready) {
             saw_ready_account_status = true;
-            EXPECT_EQ(frame.date, expected_day);
+            EXPECT_EQ(frame.date, dztrader::Date{expected_day});
         }
     }
     EXPECT_TRUE(saw_logging_in_account_status) << "connect must push LoggingIn account status";
@@ -547,13 +548,13 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
     const auto statuses_after = account_status_frames();
     for (const auto& frame : statuses_after) {
         if (std::string(frame.account_id) == kAccountId) {
-            disconnected_offline = (frame.state == DZ_ACCOUNT_OFFLINE);
+            disconnected_offline = (frame.state == dztrader::AccountState::Offline);
         }
     }
     EXPECT_TRUE(disconnected_offline) << "last ACCOUNT_STATUS for the account must be Offline";
     EXPECT_EQ(latest_td_state(), "Idle");
 
-    // 真实 DZ_FRAME_SHUTDOWN 帧结束生产主循环。
+    // 真实 dztrader::FRAME_SHUTDOWN 帧结束生产主循环。
     shutdown_via_frame_and_join();
 }
 
@@ -612,7 +613,7 @@ TEST_F(TdApiAssemblyTest, OrderFrameAndRealTdSpiReportsThroughTdApiWriteShmAndPe
             EXPECT_EQ(std::string(report.account_id), kAccountId);
             EXPECT_EQ(std::string(report.instrument_id), "IF2506");
             EXPECT_EQ(std::string(report.strategy_id), "strat1");
-            EXPECT_EQ(report.status, DZ_ORDER_NOT_TRADED);
+            EXPECT_EQ(report.status, dztrader::OrderStatus::NotTraded);
             EXPECT_EQ(report.volume, 1);
             EXPECT_DOUBLE_EQ(report.price, 3900.0);
         }
@@ -652,7 +653,8 @@ TEST_F(TdApiAssemblyTest, OrderFrameAndRealTdSpiReportsThroughTdApiWriteShmAndPe
     EXPECT_EQ(scalar_int("SELECT order_id FROM trades WHERE trade_id='T9001'"), 9001);
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades WHERE trade_id='T9001'"), "strat1");
     EXPECT_EQ(scalar_text("SELECT account_id FROM trades WHERE trade_id='T9001'"), kAccountId);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=9001"), 3900.0);
     EXPECT_EQ(latest_td_state(), "Ready") << "order callbacks must not disturb Ready state";
 
@@ -811,7 +813,7 @@ TEST_F(TdApiAssemblyTest, NoSessionOrderReqEmitsWarnNotifyWithAccountIdAndKeepsR
         << "the no-session reject must not fabricate extra order reports";
     const auto& report = reports.back();
     EXPECT_EQ(report.order_id, 9001);
-    EXPECT_EQ(report.status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(report.status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(std::string(report.remark), "账户未连接");
 
     // 既有语义：无会话拒单仍落 orders 一行（status=REJECTED、remark=账户未连接）。
@@ -820,7 +822,8 @@ TEST_F(TdApiAssemblyTest, NoSessionOrderReqEmitsWarnNotifyWithAccountIdAndKeepsR
     })) << "the existing no-session reject row must still be persisted";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=9001"), 1)
         << "a reject must not fabricate an extra order row";
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_text("SELECT remark FROM orders WHERE order_id=9001"), "账户未连接");
     EXPECT_EQ(notify_ui_frames().size(), notify_before + 1)
         << "persistence must not emit a second notification";
@@ -926,12 +929,12 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateSuccessSyncsSessionAndDiskConfig) {
     ScopedDefaultLoggerSink log_sink;
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
     auto count_offline = [this] {
         std::size_t offline = 0;
         for (const auto& status : account_status_frames()) {
             if (std::string(status.account_id) == kAccountId &&
-                status.state == DZ_ACCOUNT_OFFLINE) {
+                status.state == dztrader::AccountState::Offline) {
                 ++offline;
             }
         }
@@ -1000,7 +1003,7 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateSuccessSyncsSessionAndDiskConfig) {
 
     // 4) 配置同步：磁盘 ext.password 已更新；不广播 RTN_TD_CONFIG；会话保持 Ready（无 Offline）。
     EXPECT_EQ(configured_password(), "NewPassU931");
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
     EXPECT_EQ(latest_td_state(), "Ready");
     EXPECT_EQ(count_offline(), offline_before);
 
@@ -1041,7 +1044,7 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateRejectedKeepsSessionAndConfig) {
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
 
     backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
                         test::FakeStep::reject(24, "bad old password"));
@@ -1071,7 +1074,7 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateRejectedKeepsSessionAndConfig) {
     // 配置不变（文件原样、不广播 RTN_TD_CONFIG）。
     EXPECT_EQ(configured_password(), "secret");
     EXPECT_EQ(config_file_raw(), raw_before);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
 
     // 会话内存密码保持旧值：模拟断线重连仍用旧密码。
     ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
@@ -1136,7 +1139,7 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateSaveFailureKeepsSessionAndNewPasswor
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
     ASSERT_TRUE(disable_config_write()) << "failed to construct unwritable config path";
 
     ASSERT_TRUE(
@@ -1179,7 +1182,7 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateSaveFailureKeepsSessionAndNewPasswor
     restore_config_write();
     EXPECT_EQ(configured_password(), "secret");
     EXPECT_EQ(config_file_raw(), raw_before);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
 
     // 进程内配置保留新密码：同进程登出重登的新会话读进程内配置 → 新密码。
     ASSERT_TRUE(write_disconnect_frame());
@@ -1203,7 +1206,7 @@ TEST_F(TdApiAssemblyTest, TradingPasswordUpdateSucceedsWithoutTouchingConfigOrSe
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
 
     ASSERT_TRUE(write_password_update_req(
         make_password_req("A", "old-trade-931", "new-trade-931", 704, "CNY")));
@@ -1243,7 +1246,7 @@ TEST_F(TdApiAssemblyTest, TradingPasswordUpdateSucceedsWithoutTouchingConfigOrSe
     // A 改密不改配置、不写文件、不广播 RTN_TD_CONFIG。
     EXPECT_EQ(configured_password(), "secret");
     EXPECT_EQ(config_file_raw(), raw_before);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
 
     // 会话登录密码不变：断线重连仍用旧密码。
     ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
@@ -1351,7 +1354,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateLocalFailuresAndInvalidRequests) {
     const std::string invalid_payload =
         R"({"account_id":"acc1","password_type":"A","old_password":"o","new_password":"n","request_id":721})";
     ASSERT_TRUE(writer_->refresh_subscribers());
-    ASSERT_TRUE(writer_->write_ext_frame(DZ_FRAME_TD_PASSWORD_UPDATE_REQ,
+    ASSERT_TRUE(writer_->write_ext_frame(dztrader::FRAME_TD_PASSWORD_UPDATE_REQ,
                                          reinterpret_cast<const std::byte*>(invalid_payload.data()),
                                          static_cast<uint32_t>(invalid_payload.size())));
     writer_->notify_subscribers();
@@ -1404,7 +1407,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateSyncSendFailureAndRspErrorPropagateFailu
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
 
     // 1) CTP 同步返回 -1：失败 RSP + 通知，不登记在途（迟到 OnRsp 未命中丢弃）。
     backend().user_password_update_return_codes = {-1};
@@ -1457,7 +1460,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateSyncSendFailureAndRspErrorPropagateFailu
     }
     EXPECT_EQ(configured_password(), "secret");
     EXPECT_EQ(config_file_raw(), raw_before);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
 
     // 2) OnRspError 命中在途改密（A）：失败 RSP（保留柜台错误码/原因）+ 失败通知。
     backend().push_step(test::FakeRequestKind::kTradingAccountPasswordUpdate,
@@ -1574,7 +1577,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateUnmatchedResponsesAreIgnored) {
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
     drain_frames();
-    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    const std::size_t rtn_config_before = count_frames(dztrader::FRAME_TD_RTN_CONFIG);
 
     // 直接注入未知 nRequestID 的 U/A OnRsp：未命中在途表，应只记 WARN。
     {
@@ -1614,7 +1617,7 @@ TEST_F(TdApiAssemblyTest, PasswordUpdateUnmatchedResponsesAreIgnored) {
               "交易账户 acc1 交易登录密码修改失败：sentinel reject");
     EXPECT_EQ(configured_password(), "secret");
     EXPECT_EQ(config_file_raw(), raw_before);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_RTN_CONFIG), rtn_config_before);
     shutdown_via_frame_and_join();
 }
 
@@ -2096,7 +2099,7 @@ TEST_F(TdApiAssemblyTest, TransferLocalFailuresAndInvalidRequests) {
         R"({"account_id":"acc1","trade_code":"202001","bank_id":"1234","bank_account":"6222020200112233","bank_password":"b","future_password":"f","trade_amount":100,"request_id":943})";
     for (const std::string& payload : {missing_request_id, old_trade_code, long_bank_id}) {
         ASSERT_TRUE(writer_->refresh_subscribers());
-        ASSERT_TRUE(writer_->write_ext_frame(DZ_FRAME_TD_TRANSFER_REQ,
+        ASSERT_TRUE(writer_->write_ext_frame(dztrader::FRAME_TD_TRANSFER_REQ,
                                              reinterpret_cast<const std::byte*>(payload.data()),
                                              static_cast<uint32_t>(payload.size())));
         writer_->notify_subscribers();
@@ -2813,7 +2816,7 @@ TEST_F(TdApiAssemblyTest, BankBalanceLocalFailuresWriteErrorOneWithoutNotify) {
     const std::string invalid_payload =
         R"({"request_id":9352,"account_id":"acc1","bank_id":"1","bank_account":"6222020300112233","bank_password":"b","future_password":"f","cust_type":9})";
     ASSERT_TRUE(writer_->refresh_subscribers());
-    ASSERT_TRUE(writer_->write_ext_frame(DZ_FRAME_TD_BANK_BALANCE_REQ,
+    ASSERT_TRUE(writer_->write_ext_frame(dztrader::FRAME_TD_BANK_BALANCE_REQ,
                                          reinterpret_cast<const std::byte*>(invalid_payload.data()),
                                          static_cast<uint32_t>(invalid_payload.size())));
     writer_->notify_subscribers();
@@ -3104,8 +3107,8 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 4u)
         << "bank initiated callbacks must only emit one NOTIFY_UI frame each";
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RSP), 0u);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RTN), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before)
         << "bank initiated callbacks must not write the transfer ledger";
     EXPECT_EQ(latest_td_state(), "Ready");
@@ -3176,8 +3179,8 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 6u)
         << "repeal result callbacks must only emit one NOTIFY_UI frame each";
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RSP), 0u);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RTN), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before)
         << "repeal result callbacks must not write or update the transfer ledger";
     EXPECT_EQ(latest_td_state(), "Ready");
@@ -3237,8 +3240,8 @@ TEST_F(TdApiAssemblyTest, BankManualRepealErrorCallbacksNotifyRedactedWithFallba
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 3u)
         << "manual repeal error callbacks must only emit one NOTIFY_UI frame each";
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RSP), 0u);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RTN), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before);
     EXPECT_EQ(latest_td_state(), "Ready");
     shutdown_via_frame_and_join();
@@ -3285,8 +3288,8 @@ TEST_F(TdApiAssemblyTest, BankCallbackNullPointersDoNotCrash) {
               "交易账户 acc1 出金 手工冲正失败：null req manual");
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 2u) << "null OnRtn* must not emit any frame";
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RTN), 0u);
-    EXPECT_EQ(count_frames(DZ_FRAME_TD_TRANSFER_RSP), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
+    EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
 
     // 随后合法事件仍正常投递。
     backend().inject_rtn_from_bank_to_future_by_bank(

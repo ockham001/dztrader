@@ -49,7 +49,7 @@ import {
 } from './strategyIdRule'
 
 /**
- * 手工单默认策略标识（契约 td-order「来源标识」；`DZ_STRATEGY_ID_MANUAL` 的前端对照）。
+ * 手工单默认策略标识（契约 td-order「来源标识」；`platform::STRATEGY_ID_MANUAL` 的前端对照）。
  * 服务端只对「缺省」（请求体不含该键）回落同一保留值；显式空串按历史空归属行归一为
  * `/external`（#801/#786）。下单板在提交前就把空值归一为 `/manual`（#1309）。
  * 策略 ID 规则的唯一前端真相源在 `strategyIdRule`，这里重导出以保持既有导入路径。
@@ -141,11 +141,11 @@ export function closePrefillFromPosition(input: PositionPrefillInput): OrderTick
 // `account_id` 的 31 字节与 `utf8Bytes` 与账户表单（#233）是同一事实，单源在
 // `composables/byteLength`；其余上限只服务本端点，留在这里。
 
-/** 合约代码上限 = `sizeof(DzInstrumentId) - 1` */
+/** 合约代码上限 = `sizeof(InstrumentId) - 1` */
 export const INSTRUMENT_ID_MAX_BYTES = 87
 /**
- * 手数上限 = `DzVolume`（int32 正上限）。
- * 与后端 `parse_place_order_body` 的 `numeric_limits<DzVolume>::max()` 同源；
+ * 手数上限 = `Volume`（int32 正上限）。
+ * 与后端 `parse_place_order_body` 的 `numeric_limits<Volume>::max()` 同源；
  * 前端提前拦住，避免一个必然 400 的请求走一趟网络。
  */
 export const VOLUME_MAX = 2_147_483_647

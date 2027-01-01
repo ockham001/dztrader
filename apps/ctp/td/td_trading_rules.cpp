@@ -99,7 +99,7 @@ std::optional<std::string> validate_trading_rules_key(std::string_view key, std:
 
 std::optional<std::string> validate_trading_rules_layer(const TradingRulesLayer& layer) {
     if (layer.auto_sequence.has_value()) {
-        for (const DzPositionEffect effect : *layer.auto_sequence) {
+        for (const dztrader::PositionEffect effect : *layer.auto_sequence) {
             if (auto_sequence_element_name(effect)[0] == '\0') {
                 return std::format("auto_sequence element invalid (value={})",
                                    static_cast<int>(effect));
@@ -147,9 +147,9 @@ std::optional<std::string> validate_trading_rules_layer(const TradingRulesLayer&
 
 AutoSequence factory_default_auto_sequence() noexcept {
     AutoSequence sequence{};
-    sequence.elements[0] = DZ_POSITION_EFFECT_CLOSE_YESTDAY;
-    sequence.elements[1] = DZ_POSITION_EFFECT_CLOSE_TODAY;
-    sequence.elements[2] = DZ_POSITION_EFFECT_OPEN;
+    sequence.elements[0] = dztrader::PositionEffect::CloseYesterday;
+    sequence.elements[1] = dztrader::PositionEffect::CloseToday;
+    sequence.elements[2] = dztrader::PositionEffect::Open;
     sequence.size = 3;
     return sequence;
 }
@@ -244,7 +244,7 @@ const ResolvedRules* TradingRulesSnapshot::resolve(std::string_view product_code
     ResolvedRules resolved;
 
     // AUTO 顺序表：合约 > 品种 > 全局 > 出厂默认。
-    const std::optional<std::vector<DzPositionEffect>>* sequence = nullptr;
+    const std::optional<std::vector<dztrader::PositionEffect>>* sequence = nullptr;
     if (instrument != nullptr && instrument->auto_sequence.has_value()) {
         sequence = &instrument->auto_sequence;
     } else if (product != nullptr && product->auto_sequence.has_value()) {
@@ -255,7 +255,7 @@ const ResolvedRules* TradingRulesSnapshot::resolve(std::string_view product_code
     if (sequence == nullptr) {
         resolved.order_plan_rules.auto_sequence = factory_default_auto_sequence();
     } else {
-        const std::vector<DzPositionEffect>& configured = *(*sequence);
+        const std::vector<dztrader::PositionEffect>& configured = *(*sequence);
         AutoSequence& out = resolved.order_plan_rules.auto_sequence;
         out.size = static_cast<std::uint8_t>(
             std::min<std::size_t>(configured.size(), AutoSequence::kMaxElements));

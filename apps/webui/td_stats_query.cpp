@@ -1,6 +1,6 @@
 #include "td_stats_query.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 

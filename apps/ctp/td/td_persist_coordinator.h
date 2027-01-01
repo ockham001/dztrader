@@ -25,7 +25,7 @@
 #include <SQLiteCpp/Database.h>
 
 #include <dztrader/marketstore/instruments.h>  // marketstore::InstrumentRecord（合约持久化缓冲）
-#include <dztrader/struct.h>                   // DzPositionInfo / DzTradingAccount
+#include <dztrader/structs.h>                  // dztrader::PositionInfo / dztrader::TradingAccount
 
 #include "td/td_day_load.h"         // DayLoadData / load_trading_day
 #include "td/td_login_finalize.h"   // FlushBarrierResult / run_flush_barrier
@@ -62,13 +62,13 @@ public:
     void persist_trade(const TradeRecord& r);
 
     /// 持久化持仓单行（盘中有变化时的绝对态 upsert）→ 交易写入者。
-    void persist_position(const DzPositionInfo& pos);
+    void persist_position(const dztrader::PositionInfo& pos);
 
     /// 持仓整组重灌（单事务清该账户当日持仓行 + upsert 本组；ADR 0045）→ 交易写入者。
-    void persist_position_rebuild(std::vector<DzPositionInfo> positions);
+    void persist_position_rebuild(std::vector<dztrader::PositionInfo> positions);
 
     /// 持久化资金行（单行绝对态 upsert）→ 交易写入者。
-    void persist_trading_account(const DzTradingAccount& acct);
+    void persist_trading_account(const dztrader::TradingAccount& acct);
 
     /// 结算单归档（同账户同日覆盖原文；PK account_id + date）→ 交易写入者。
     void persist_settlement_statement(SettlementStatementRecord rec);

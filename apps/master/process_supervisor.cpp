@@ -1168,9 +1168,10 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
                          e.what());
         }
 
-        // 步骤 7b: 注销该进程在所有 md 通道的读者条目 (策略经帧 DZ_FRAME_REQUEST_MD_READER_REGISTER
-        // 自注册) + 通知各 md 进程刷新订阅者缓存 (防止继续向死信号量 notify)。 remove_reader 对缺失
-        // key 幂等; 网关类进程从未注册, 循环为 no-op。
+        // 步骤 7b: 注销该进程在所有 md 通道的读者条目 (策略经帧
+        // dztrader::FRAME_REQUEST_MD_READER_REGISTER 自注册) + 通知各 md 进程刷新订阅者缓存
+        // (防止继续向死信号量 notify)。 remove_reader 对缺失 key 幂等; 网关类进程从未注册, 循环为
+        // no-op。
         try {
             shm_mgr_.remove_reader_from_all_md_channels(sub_name);
         } catch (const std::exception& e) {
@@ -1282,8 +1283,8 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
                              e.what());
             }
             try {
-                platform::write_ext_inst_raw(shm_mgr_.event_writer(), DZ_FRAME_NOTIFY_MD_STOPPED,
-                                             name);
+                platform::write_ext_inst_raw(shm_mgr_.event_writer(),
+                                             dztrader::FRAME_NOTIFY_MD_STOPPED, name);
             } catch (const std::exception& e) {
                 SPDLOG_ERROR("failed to broadcast md_service_stopped | name={} error=\"{}\"", name,
                              e.what());

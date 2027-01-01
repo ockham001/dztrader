@@ -319,7 +319,7 @@ TEST_F(MdLoginChainTest, ConfigChangeRejectedWhileSessionActiveNotifiesLogoutHin
     ASSERT_TRUE(connect_and_wait_api_ready());
     refresh_event_subscribers();
     ASSERT_TRUE(platform::write_ext_inst_json_obj(
-        *event_writer_, DZ_FRAME_SET_MD_CONFIG, gateway_name(),
+        *event_writer_, dztrader::FRAME_SET_MD_CONFIG, gateway_name(),
         nlohmann::json{{"op", "SetCurrentBroker"}, {"params", {{"name", kBrokerName}}}}));
 
     ASSERT_TRUE(wait_until(

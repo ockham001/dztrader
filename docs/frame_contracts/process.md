@@ -1,10 +1,10 @@
 # 帧契约：进程
 
-本文件覆盖 `DZ_FRAME_REQUEST_PROCESS_CONTROL`、`DZ_FRAME_RTN_PROCESS_STATUS`、`DZ_FRAME_SET_PROCESS_CONFIG`、`DZ_FRAME_RTN_PROCESS_CONFIG`、`DZ_FRAME_REQUEST_STRATEGY_REGISTER`、`DZ_FRAME_RTN_STRATEGY_REGISTER`、`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`、`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`、`DZ_FRAME_SHUTDOWN` 九个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_REQUEST_PROCESS_CONTROL`、`dztrader::FRAME_RTN_PROCESS_STATUS`、`dztrader::FRAME_SET_PROCESS_CONFIG`、`dztrader::FRAME_RTN_PROCESS_CONFIG`、`dztrader::FRAME_REQUEST_STRATEGY_REGISTER`、`dztrader::FRAME_RTN_STRATEGY_REGISTER`、`dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG`、`dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG`、`dztrader::FRAME_SHUTDOWN` 九个帧。总则见《帧契约：通用规则》。
 
-- 除优雅退出帧 `SHUTDOWN` 外，其余八个帧使用 `DzExtFrameHeader` 扩展头（无 `instance_id`）：进程控制/配置帧的目标在 payload `target`；策略注册与策略控制台配置帧无目标/来源字段（payload 直接携带策略条目与 `request_id` 或配置值），RTN 帧来源由接收方固定。
+- 除优雅退出帧 `SHUTDOWN` 外，其余八个帧使用 `dztrader::ExtFrameHeader` 扩展头（无 `instance_id`）：进程控制/配置帧的目标在 payload `target`；策略注册与策略控制台配置帧无目标/来源字段（payload 直接携带策略条目与 `request_id` 或配置值），RTN 帧来源由接收方固定。
 - 优雅退出帧 `SHUTDOWN` 为定向帧（`instance_id` = 目标进程名，策略条目为策略 ID）。
-- 策略注册帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER` / `DZ_FRAME_RTN_STRATEGY_REGISTER`）按总则 §3 段内追加规则归入 0–31 段；策略控制台配置帧（`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`）按总则 §3 段内追加规则归入 32–63 段。帧值只写在帧类型头文件，本契约只引用帧名。
+- 策略注册帧（`dztrader::FRAME_REQUEST_STRATEGY_REGISTER` / `dztrader::FRAME_RTN_STRATEGY_REGISTER`）按总则 §3 段内追加规则归入 0–31 段；策略控制台配置帧（`dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG`）按总则 §3 段内追加规则归入 32–63 段。帧值只写在帧类型头文件，本契约只引用帧名。
 
 类型层真相源：`libs/platform/include/dztrader/platform/process.h`（枚举、结构体、序列化、校验、合并函数）。
 
@@ -72,7 +72,7 @@
 
 ### ProcessConfig
 
-进程配置条目（`process_config` 镜像值）。`name` 是 map key / 作用域标识，不是 value 内字段；策略 ID 即策略条目的 `name`，**由入口 `exe` 文件名派生**（规则见 `DZ_FRAME_REQUEST_STRATEGY_REGISTER`）。字段分公共字段与策略专用字段：
+进程配置条目（`process_config` 镜像值）。`name` 是 map key / 作用域标识，不是 value 内字段；策略 ID 即策略条目的 `name`，**由入口 `exe` 文件名派生**（规则见 `dztrader::FRAME_REQUEST_STRATEGY_REGISTER`）。字段分公共字段与策略专用字段：
 
 | 字段 | 类型 | 适用 | 全量必填 | 增量语义 |
 |------|------|------|------|------|
@@ -100,7 +100,7 @@
   - 策略条目可改 `args`/`env`/`restart`/`md_source`/`work_dir`/`python`/`config_path`/`readme_path`/`logs_dir`；**不可改**（出现即校验失败）：`category`/`exe`/`kind`（派生）/`enabled`；`name`（策略 ID，作用域标识）不是可改字段；`display_name` 对策略条目拒绝。
   - 策略条目的可选字段 `python`/`config_path`/`readme_path`/`logs_dir` 以空串赋值表示清除该字段（从条目移除，界面不再展示对应入口）；字段缺失仍为不修改。
 - **策略字段细则**：
-  - `exe`：入口绝对路径；**策略 ID 与 `kind` 均由它派生**（ID 规则见 `DZ_FRAME_REQUEST_STRATEGY_REGISTER`；`.py`（大小写不敏感）↔ `python`，其余 ↔ `native`）；入口与派生 ID/kind 不可热改，改入口须移除后重新注册。
+  - `exe`：入口绝对路径；**策略 ID 与 `kind` 均由它派生**（ID 规则见 `dztrader::FRAME_REQUEST_STRATEGY_REGISTER`；`.py`（大小写不敏感）↔ `python`，其余 ↔ `native`）；入口与派生 ID/kind 不可热改，改入口须移除后重新注册。
   - `work_dir`：缺省为入口 `exe` 所在目录；是策略运行期 home（`DZTRADER_STRATEGY_HOME` 指向该路径，带尾分隔符）与策略文件工作区（ADR 0099；只读部分 #1313 与文本编辑 / 保存 / ETag 冲突 #1314 已落地，文件管理与传输隔离 #1315 已落地，审计 / 备份 / 回收站已随 #1316 落地）的树根。`config_path`/`readme_path`/`logs_dir` 允许位于入口目录或 `work_dir` 之外，相对路径相对 `work_dir` 解析；位于工作区根外时在策略文件工作区里只作为固定快捷入口（不开放任意绝对路径输入；禁止把系统数据目录 `configs`/`db`/`shm`/`logs`/`cache`/`flow` 等作为根内可浏览区域）。三者缺省时界面不展示对应入口（文件/日志读取不提供入口）。`logs_dir` 下仅 `*.log` 文件可作为日志读取；路径字段不得指向系统配置、系统配置目录或入口文件。
   - `md_source`：必须是已注册行情源名（登记与修改均校验）。
   - `python`：仅 `.py` 策略（`kind=python`）可出现。解释器解析顺序：显式 `python` → `DZTRADER_PYTHON` → `[master].python_executable` → PATH 探测 `python3`/`python`；显式值必须存在且可执行（否则登记/修改被拒）；未探测到解释器时允许登记，启动失败（`StartFailed`，`message` 含 `python interpreter not found`）。
@@ -157,13 +157,13 @@
 | `max_total_rows` | int | 100000 | 全部策略合计最多保留的策略 I/O 行数 |
 | `cleanup_interval_sec` | int | 3600 | 后台清理维护任务的触发间隔（秒）；校验必须 >0，低于最小间隔 60 时钳为 60 |
 
-- 四字段均为正整数且全量出现；校验、持久化与帧交互见 `DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`；配置缺失时以默认值自愈。
+- 四字段均为正整数且全量出现；校验、持久化与帧交互见 `dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG`；配置缺失时以默认值自愈。
 - **维护任务不是数据轮询**：清理由主进程低频后台维护任务按定时器触发，只投递到写线程执行（不在 io_context 线程执行 SQLite）：按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 删最旧 → 总量超 `max_total_rows` 删最旧（最旧优先）；每批 `LIMIT` 件、短事务、批间让出；`VACUUM` 不每轮执行，仅 freelist 占比高时尽力尝试。
 - 停机顺序：最终排空与写队列 flush 后，先取消维护定时器，再停写线程/关闭策略库；策略库归属与策略 I/O 语义见《帧契约：策略》。
 
 ---
 
-## DZ_FRAME_REQUEST_PROCESS_CONTROL
+## dztrader::FRAME_REQUEST_PROCESS_CONTROL
 
 **语义**：请求 master 对目标进程执行启动/停止/移除；策略条目的启停与移除复用本帧（`target` = 策略 ID），新注册帧只负责添加策略
 **数据流**：形态 1（总则 §4.2）——dzweb → master（帧头无 `instance_id`，目标在 payload `target`）；前端入口 `POST /api/market-sources/{id}/start|stop`、`DELETE /api/market-sources/{id}`（行情源/网关进程）与 `POST /api/strategies/{id}/start|stop`、`DELETE /api/strategies/{id}`（策略，契约 rest §2.14）；响应帧 `RTN_PROCESS_STATUS`（带 `event`）→ 镜像 `process_status` 域 → WS 消息 `process_status`。Start 携带 `config` 成功时先推 `RTN_PROCESS_CONFIG` 再推 `RTN_PROCESS_STATUS`（帧顺序见约束）；策略条目的 Start/Stop 被受理导致 `enabled` 变化时同样先推 `RTN_PROCESS_CONFIG` 再推状态帧（见「期望运行态（enabled）」）
@@ -202,7 +202,7 @@
 
 ---
 
-## DZ_FRAME_RTN_PROCESS_STATUS
+## dztrader::FRAME_RTN_PROCESS_STATUS
 
 **语义**：master 推送进程状态（单条完整状态）
 **数据流**：形态 4（总则 §4.2）——master → dzweb（帧头无 `instance_id`，进程名在 payload `name`）；无前端入口；镜像 `process_status` 域 → WS 消息 `process_status`（未注册进程不进镜像但仍广播）
@@ -233,7 +233,7 @@
 
 1. `REQUEST_PROCESS_CONTROL` 的响应（带 `event`）
 2. 进程状态变化（`event` 缺失）
-3. `QUERY_FULL_SNAPSHOT` 响应：master 对每个注册进程各推一条（`event` 缺失），无顺序要求；未注册进程无推送（同响应另推 `RTN_PROCESS_CONFIG`、一条 `RTN_STRATEGY_CONSOLE_CONFIG` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
+3. `QUERY_FULL_SNAPSHOT` 响应：master 对每个注册进程各推一条（`event` 缺失），无顺序要求；未注册进程无推送（同响应另推 `RTN_PROCESS_CONFIG`、一条 `RTN_STRATEGY_CONSOLE_CONFIG` 与 `dztrader::FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 4. `REQUEST_STRATEGY_REGISTER` 成功：为新策略条目推一条 `Stopped`、`pid=0`、`event` 缺失的状态（新条目 `enabled=false` 由配置帧携带，见 `REQUEST_STRATEGY_REGISTER`）
 
 **约束**：
@@ -253,7 +253,7 @@
 
 ---
 
-## DZ_FRAME_SET_PROCESS_CONFIG
+## dztrader::FRAME_SET_PROCESS_CONFIG
 
 **语义**：请求 master 修改目标进程的配置（RFC 7386 增量更新）；`target` 可为策略 ID
 **数据流**：形态 1（总则 §4.2）——dzweb → master（帧头无 `instance_id`，目标在 payload `target`）；前端入口：`PATCH /api/strategies/{id}`（策略条目元数据，admin；契约 rest §2.14），以及 Start 携带 `config` 的路径间接覆盖；响应帧 `RTN_PROCESS_CONFIG` → 镜像 `process_config` 域 → WS 消息 `process_config`
@@ -285,7 +285,7 @@
 
 ---
 
-## DZ_FRAME_RTN_PROCESS_CONFIG
+## dztrader::FRAME_RTN_PROCESS_CONFIG
 
 **语义**：master 推送所有进程配置（全进程集合，含策略条目）
 **数据流**：形态 4（总则 §4.2）——master → dzweb（帧头无 `instance_id`）；无前端入口；镜像 `process_config` 域（挂固定 `dztraderd`，key = 进程名）→ WS 消息 `process_config`
@@ -323,8 +323,8 @@
 3. `REQUEST_PROCESS_CONTROL` 对策略条目 Start/Stop 被受理导致 `enabled` 变化后（见「期望运行态（enabled）」）
 4. `REQUEST_STRATEGY_REGISTER` 成功（注册新策略条目，全量新值）
 5. `REQUEST_PROCESS_CONTROL`（action=Remove）删除配置条目后（该条目消失）
-6. master 启动初始化完成后上报（`report_full_snapshot`；同轮另推 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》）
-7. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_STATUS`、`RTN_STRATEGY_CONSOLE_CONFIG` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
+6. master 启动初始化完成后上报（`report_full_snapshot`；同轮另推 `dztrader::FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》）
+7. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_STATUS`、`RTN_STRATEGY_CONSOLE_CONFIG` 与 `dztrader::FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 
 **约束**：
 
@@ -337,7 +337,7 @@
 
 ---
 
-## DZ_FRAME_REQUEST_STRATEGY_REGISTER
+## dztrader::FRAME_REQUEST_STRATEGY_REGISTER
 
 **语义**：请求 master 注册（添加）一个策略条目
 **数据流**：形态 1（总则 §4.2）——dzweb → master（帧头无 `instance_id`，无目标字段）；前端入口 `POST /api/strategies`（admin；契约 rest §2.14）返回 202 + `request_id`；响应帧 `RTN_STRATEGY_REGISTER` → 定向 WS 消息 `strategy_register_result`（契约 webui-ws）
@@ -370,7 +370,7 @@
 
 ---
 
-## DZ_FRAME_RTN_STRATEGY_REGISTER
+## dztrader::FRAME_RTN_STRATEGY_REGISTER
 
 **语义**：master 回传策略注册结果
 **数据流**：形态 4（总则 §4.2）——master → dzweb（帧头无 `instance_id`）；无前端入口；dzweb 按 `request_id` 关联 `POST /api/strategies` 的请求并转 WS 消息 `strategy_register_result`（发给发起注册的用户的已连接 WS 连接，同用户多连接都收到；契约 webui-ws）
@@ -399,7 +399,7 @@
 
 ---
 
-## DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG
+## dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG
 
 **语义**：请求 master 设置 `strategy_console` 配置段（策略 I/O 保留配置）
 **数据流**：形态 1（总则 §4.2）——dzweb → master（帧头无 `instance_id`，无目标字段）；前端入口 `PUT /api/strategy-console/config`（admin；契约 rest §2.14）；响应帧 `RTN_STRATEGY_CONSOLE_CONFIG` → 镜像 `strategy_console_config` 域 → WS 消息 `strategy_console_config`（契约 webui-ws）
@@ -420,7 +420,7 @@
 
 ---
 
-## DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG
+## dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG
 
 **语义**：master 推送当前生效的 `strategy_console` 配置（全量四字段）
 **数据流**：形态 4（总则 §4.2）——master → dzweb（帧头无 `instance_id`）；无前端入口；镜像 `strategy_console_config` 域（挂固定 `dztraderd`）→ WS 消息 `strategy_console_config`（契约 webui-ws）
@@ -435,7 +435,7 @@
 
 1. `SET_STRATEGY_CONSOLE_CONFIG` 应用成功（回新值）或失败（回全量旧值）
 2. master 启动初始化完成后上报
-3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_CONFIG`、`RTN_PROCESS_STATUS` 与 `DZ_FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
+3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7；同响应另推 `RTN_PROCESS_CONFIG`、`RTN_PROCESS_STATUS` 与 `dztrader::FRAME_RTN_LOGICAL_POSITIONS`，后者见《帧契约：策略》）
 
 **约束**：
 
@@ -445,7 +445,7 @@
 
 ---
 
-## DZ_FRAME_SHUTDOWN
+## dztrader::FRAME_SHUTDOWN
 
 **语义**：请求进程优雅退出
 **数据流**：形态 5（总则 §4.2）——master → 定向（帧头 `instance_id` = 目标进程名，策略条目为策略 ID）；无前端入口（master 自身发起，UI 的 Stop/Remove 经形态 1 间接触发）；无 RTN，结果经 `RTN_PROCESS_STATUS` 体现

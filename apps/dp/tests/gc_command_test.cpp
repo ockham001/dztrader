@@ -47,7 +47,7 @@ namespace {
 namespace gm = dztrader::dp::gm;
 namespace ms = dztrader::marketstore;
 
-/// 导入执行日（`DzDate` 天数）：固定值，`committing` 核对时的 plan 判定不随日历漂移。
+/// 导入执行日（`dztrader::Date` 天数）：固定值，`committing` 核对时的 plan 判定不随日历漂移。
 constexpr std::int32_t kImportDateDays = dztrader::Date{2026, 12, 12}.days_since_epoch();
 
 /// 用来「陈旧化」的 `updated_at`（UTC ISO8601 秒级；远早于任何阈值）。

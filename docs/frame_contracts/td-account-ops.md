@@ -1,8 +1,8 @@
 # 帧契约：出入金与改密
 
-本文件覆盖 `DZ_FRAME_TD_TRANSFER_REQ`、`DZ_FRAME_TD_TRANSFER_RSP`、`DZ_FRAME_TD_TRANSFER_RTN`、`DZ_FRAME_TD_PASSWORD_UPDATE_REQ`、`DZ_FRAME_TD_PASSWORD_UPDATE_RSP`、`DZ_FRAME_TD_BANK_BALANCE_REQ`、`DZ_FRAME_TD_BANK_BALANCE_RSP` 七个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_TRANSFER_REQ`、`dztrader::FRAME_TD_TRANSFER_RSP`、`dztrader::FRAME_TD_TRANSFER_RTN`、`dztrader::FRAME_TD_PASSWORD_UPDATE_REQ`、`dztrader::FRAME_TD_PASSWORD_UPDATE_RSP`、`dztrader::FRAME_TD_BANK_BALANCE_REQ`、`dztrader::FRAME_TD_BANK_BALANCE_RSP` 七个帧。总则见《帧契约：通用规则》。
 
-七帧均使用 `DzExtFrameHeader` 扩展头（**无 `instance_id`**），事件通道广播；接收方按 payload `account_id` 过滤（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5）。发送方身份/目标不在帧头承载。
+七帧均使用 `dztrader::ExtFrameHeader` 扩展头（**无 `instance_id`**），事件通道广播；接收方按 payload `account_id` 过滤（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5）。发送方身份/目标不在帧头承载。
 
 类型层真相源：`libs/platform/include/dztrader/platform/td_account_ops.h`。
 
@@ -196,7 +196,7 @@
 
 ---
 
-## DZ_FRAME_TD_TRANSFER_REQ
+## dztrader::FRAME_TD_TRANSFER_REQ
 
 **语义**：发起出入金请求
 **数据流**：形态 1（总则 §4.2）——dzweb → td（payload `account_id` 路由）；dzweb 生产者为 `POST /api/td/accounts/{account_id}/transfer`（rest §2.9.19）；前端入口 = 交易账户行「更多」菜单 →「出入金」弹窗
@@ -205,7 +205,7 @@
 
 ---
 
-## DZ_FRAME_TD_TRANSFER_RSP / DZ_FRAME_TD_TRANSFER_RTN
+## dztrader::FRAME_TD_TRANSFER_RSP / dztrader::FRAME_TD_TRANSFER_RTN
 
 **语义**：出入金即时失败/拒绝（RSP）/ 银行权威最终结果（RTN）
 **数据流**：形态 4（总则 §4.2）——td → dzweb → 前端；dzweb 原样转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2），帧转发、非镜像域、不进 snapshot/`td_recent`、不触发 `data_changed`、不按在线账户过滤
@@ -220,7 +220,7 @@
 
 ---
 
-## DZ_FRAME_TD_PASSWORD_UPDATE_REQ
+## dztrader::FRAME_TD_PASSWORD_UPDATE_REQ
 
 **语义**：修改登录密码（`password_type="U"`）或资金密码（`password_type="A"`）
 **数据流**：形态 1（总则 §4.2）——dzweb → td（payload `account_id` 路由）；dzweb 生产者为 `POST /api/td/accounts/{account_id}/password`（rest §2.9.18）；前端入口 = 交易账户行「更多」菜单 →「修改密码」弹窗
@@ -229,7 +229,7 @@
 
 ---
 
-## DZ_FRAME_TD_PASSWORD_UPDATE_RSP
+## dztrader::FRAME_TD_PASSWORD_UPDATE_RSP
 
 **语义**：修改密码响应（改密结果的单次定音，无异步 RTN）
 **数据流**：形态 4（总则 §4.2）——td → dzweb → 前端；dzweb 不做镜像、不进 snapshot、不进 `td_recent`，原样转发 WS `td_password_update_rsp`（webui-ws §2.2）
@@ -246,7 +246,7 @@
 
 ---
 
-## DZ_FRAME_TD_BANK_BALANCE_REQ
+## dztrader::FRAME_TD_BANK_BALANCE_REQ
 
 **语义**：查询银行账户余额（银行可用 / 可取金额）
 **数据流**：形态 1（总则 §4.2）——dzweb → td（payload `account_id` 路由）；dzweb 生产者为 `POST /api/td/accounts/{account_id}/bank-balance`（rest §2.9.21）；前端入口 = 出入金弹窗入金/出金表单内「查询银行余额」按钮
@@ -255,7 +255,7 @@
 
 ---
 
-## DZ_FRAME_TD_BANK_BALANCE_RSP
+## dztrader::FRAME_TD_BANK_BALANCE_RSP
 
 **语义**：银行余额查询结果（单次定音，无异步 RTN）
 **数据流**：形态 4（总则 §4.2）——td → dzweb → 前端；dzweb 原样转发 WS `td_bank_balance_rsp`（webui-ws §2.2），帧转发、非镜像域、不进 snapshot/`td_recent`、不触发 `data_changed`、不按在线账户过滤

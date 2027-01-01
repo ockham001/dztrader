@@ -19,7 +19,7 @@
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -83,7 +83,7 @@ struct ReadyShmFixture {
     };
 
     /// 排空 reader，返回第一个匹配 type + instance_id 的定向帧 payload。
-    Captured capture_inst_frame(DzFrameType type, const std::string& instance) {
+    Captured capture_inst_frame(dztrader::FrameType type, const std::string& instance) {
         Captured out;
         while (const auto* raw = reader->next_frame()) {
             const shm::FrameView view(raw);
@@ -104,7 +104,7 @@ struct ReadyShmFixture {
 
     /// 排空 reader，返回第一个匹配 type 的无 instance_id（ext）帧 payload（空 payload → {}）。
     /// 用于 `REQUEST_PROCESS_CONTROL` 这类无 instance_id 的定向到 master 的帧。
-    Captured capture_ext_frame(DzFrameType type) {
+    Captured capture_ext_frame(dztrader::FrameType type) {
         Captured out;
         while (const auto* raw = reader->next_frame()) {
             const shm::FrameView view(raw);
@@ -124,7 +124,7 @@ struct ReadyShmFixture {
         return out;
     }
 
-    /// 确定性构造「下一次写帧失败」：先用一个刚好占满当前页的 `DZ_FRAME_INVALID_FILL` ext
+    /// 确定性构造「下一次写帧失败」：先用一个刚好占满当前页的 `dztrader::FRAME_INVALID_FILL` ext
     /// 帧把 writer 推进到下一页，再在下一页的页文件路径放一个目录 → `get_page(next)` 失败 →
     /// 后续写帧返回 false。这是 guard 通过（writer 就绪）后唯一能走到 `shm write failed` 的
     /// 路径。成功返回被阻塞页的目录路径（解除方式：删除该目录，或由 fixture 析构清理整个
@@ -134,13 +134,14 @@ struct ReadyShmFixture {
         const uint64_t write_pos = writer->write_position();
         const uint64_t page_id = write_pos / page_size;
         const uint64_t remaining = page_size - (write_pos % page_size);
-        constexpr uint64_t kHeaderSize = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+        constexpr uint64_t kHeaderSize =
+            sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader);
         if (remaining <= kHeaderSize) {
             return std::nullopt;
         }
         const auto fill_size = static_cast<uint32_t>(remaining - kHeaderSize);
         std::vector<std::byte> fill(fill_size);
-        if (!writer->write_ext_frame(DZ_FRAME_INVALID_FILL, fill.data(), fill_size)) {
+        if (!writer->write_ext_frame(dztrader::FRAME_INVALID_FILL, fill.data(), fill_size)) {
             return std::nullopt;
         }
         const auto blocked_page = meta->page_dir() / std::format("{:08d}.dat", page_id + 1);

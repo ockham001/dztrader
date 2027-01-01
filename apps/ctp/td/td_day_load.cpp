@@ -15,7 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 
 #include "td/td_price_tolerance.h"
@@ -44,7 +44,7 @@ int32_t clamp_leg_count(int64_t value) noexcept {
     return static_cast<int32_t>(value);
 }
 
-/// "YYYYMMDD" 文本 -> DzDate (距纪元天数). 非法回落 0.
+/// "YYYYMMDD" 文本 -> dztrader::Date (距纪元天数). 非法回落 0.
 int32_t parse_yyyymmdd_to_epoch(const std::string& text) {
     if (text.size() != 8) {
         return 0;
@@ -182,19 +182,19 @@ std::vector<OrderRecord> load_day_orders(SQLite::Database& db,
         copy_to_fixed(r.base.strategy_id, stmt.getColumn(2).getString());
         copy_to_fixed(r.base.instrument_id, stmt.getColumn(3).getString());
         copy_to_fixed(r.base.exchange_id, stmt.getColumn(4).getString());
-        r.base.direction = static_cast<int8_t>(stmt.getColumn(5).getInt());
-        r.base.position_effect = static_cast<int8_t>(stmt.getColumn(6).getInt());
-        r.base.price_type = static_cast<int8_t>(stmt.getColumn(7).getInt());
-        r.base.status = static_cast<int8_t>(stmt.getColumn(8).getInt());
+        r.base.direction = static_cast<dztrader::Direction>(stmt.getColumn(5).getInt());
+        r.base.position_effect = static_cast<dztrader::PositionEffect>(stmt.getColumn(6).getInt());
+        r.base.price_type = static_cast<dztrader::PriceType>(stmt.getColumn(7).getInt());
+        r.base.status = static_cast<dztrader::OrderStatus>(stmt.getColumn(8).getInt());
         r.base.price = stmt.getColumn(9).getDouble();
         r.base.volume = stmt.getColumn(10).getInt();
         r.base.volume_traded = stmt.getColumn(11).getInt();
         copy_to_fixed(r.base.remark, stmt.getColumn(12).getString());
-        r.base.time = stmt.getColumn(13).getInt();
+        r.base.time = dztrader::Time{stmt.getColumn(13).getInt()};
         r.base.avg_price = stmt.getColumn(14).getDouble();
         r.base.seq = static_cast<uint64_t>(stmt.getColumn(15).getInt64());
         fill_order_ext(r, stmt.getColumn(16).getString());
-        r.base.date = parse_yyyymmdd_to_epoch(row_day);
+        r.base.date = dztrader::Date{parse_yyyymmdd_to_epoch(row_day)};
         out.push_back(r);
     }
     return out;
@@ -222,13 +222,13 @@ std::vector<TradeRecord> load_day_trades(SQLite::Database& db,
         copy_to_fixed(r.base.strategy_id, stmt.getColumn(3).getString());
         copy_to_fixed(r.base.instrument_id, stmt.getColumn(4).getString());
         copy_to_fixed(r.base.exchange_id, stmt.getColumn(5).getString());
-        r.base.direction = static_cast<int8_t>(stmt.getColumn(6).getInt());
-        r.base.position_effect = static_cast<int8_t>(stmt.getColumn(7).getInt());
+        r.base.direction = static_cast<dztrader::Direction>(stmt.getColumn(6).getInt());
+        r.base.position_effect = static_cast<dztrader::PositionEffect>(stmt.getColumn(7).getInt());
         r.base.price = stmt.getColumn(8).getDouble();
         r.base.volume = stmt.getColumn(9).getInt();
-        r.base.time = stmt.getColumn(10).getInt();
+        r.base.time = dztrader::Time{stmt.getColumn(10).getInt()};
         r.base.seq = static_cast<uint64_t>(stmt.getColumn(11).getInt64());
-        r.base.date = parse_yyyymmdd_to_epoch(row_day);
+        r.base.date = dztrader::Date{parse_yyyymmdd_to_epoch(row_day)};
         out.push_back(r);
     }
     return out;
@@ -476,7 +476,7 @@ uint64_t AccountSeqAllocator::current(const std::string& account_id) const {
     return it != allocated_.end() ? it->second : 0;
 }
 
-OrderRecord build_no_session_reject(const DzOrderReq& req,
+OrderRecord build_no_session_reject(const dztrader::OrderReq& req,
                                     int32_t date,
                                     int32_t time,
                                     std::string_view reason) {
@@ -488,12 +488,12 @@ OrderRecord build_no_session_reject(const DzOrderReq& req,
     rec.base.direction = req.direction;
     rec.base.price_type = req.price_type;
     rec.base.position_effect = req.position_effect;
-    rec.base.status = DZ_ORDER_REJECTED;
+    rec.base.status = dztrader::OrderStatus::Rejected;
     rec.base.price = req.price;
     rec.base.volume = req.volume;
     rec.base.volume_traded = 0;
-    rec.base.date = date;
-    rec.base.time = time;
+    rec.base.date = dztrader::Date{date};
+    rec.base.time = dztrader::Time{time};
     copy_to_fixed(rec.base.remark, std::string(reason));
     rec.base.seq = 0;  // 由调用方分配
     rec.volume_canceled = req.volume;

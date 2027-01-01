@@ -11,7 +11,7 @@
 #include <string>
 
 #include <dztrader/core/exchange.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 namespace dztrader::dp::gm {
 namespace {
@@ -206,10 +206,10 @@ std::int32_t map_provider_option_type(std::string_view option_type, std::string_
             continue;
         }
         if (token == "c" || token == "call" || token == "看涨" || token == "买权") {
-            return DZ_OPTION_CALL;
+            return static_cast<std::int32_t>(dztrader::OptionType::Call);
         }
         if (token == "p" || token == "put" || token == "看跌" || token == "卖权") {
-            return DZ_OPTION_PUT;
+            return static_cast<std::int32_t>(dztrader::OptionType::Put);
         }
     }
     return 0;

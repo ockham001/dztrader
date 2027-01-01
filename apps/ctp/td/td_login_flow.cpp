@@ -15,11 +15,11 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/platform/td_account_ops.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_api_pure.h"  // td_is_login_lockout_error (#808: 锁号三码命中时改「已停止自动重试」)
 #include "td/td_persist_records.h"
@@ -307,7 +307,7 @@ void LoginFlow::on_connect_timeout() {
     // 契约 account-status: 连接超时回 Offline (本路径是唯一不经 TdApi dispatch 的直调点,
     // 经状态通知回调走统一写出口)
     if (account_state_cb_) {
-        account_state_cb_(DZ_ACCOUNT_OFFLINE);
+        account_state_cb_(dztrader::AccountState::Offline);
     }
 }
 
@@ -634,7 +634,7 @@ void LoginFlow::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         if (notify_ && sync_instruments_) {
             try {
                 notify_(
-                    DZ_NOTIFY_INFO,
+                    dztrader::NotifyLevel::Info,
                     instruments_queried_message(display_name(), instrument_exchange_map_.size()),
                     /*popup=*/false);
             } catch (const std::exception& e) {
@@ -1129,7 +1129,7 @@ void LoginFlow::on_settlement_query_failed(std::string_view reason) {
                 account_id_, reason);
     if (notify_) {
         try {
-            notify_(DZ_NOTIFY_WARN, "结算单查询失败，不影响登录", /*popup=*/false);
+            notify_(dztrader::NotifyLevel::Warn, "结算单查询失败，不影响登录", /*popup=*/false);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td settlement query failed notify failed | account={} error=\"{}\"",
                          account_id_, e.what());

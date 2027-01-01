@@ -341,7 +341,7 @@ export interface TdBankBalanceResponse {
 /**
  * `POST /api/td/orders` 请求体（契约 rest §2.9.12）：**运维态手工限价单**。
  *
- * 端点只发限价单（`price_type` 恒为 `DZ_PRICE_LIMIT`），因此这里没有 `price_type` 字段——
+ * 端点只发限价单（`price_type` 恒为 `PriceType::Limit`），因此这里没有 `price_type` 字段——
  * 契约明确它「不接受客户端指定」，市价单不在手工单范围内（ADR 0066）。
  *
  * - `direction` 只允许 `Long` / `Short`（`Net` / `Unknown` 不是出账方向）；
@@ -364,7 +364,7 @@ export interface TdPlaceOrderBody {
   position_effect: 'Open' | 'Close' | 'CloseToday' | 'CloseYesterday'
   /** 委托价：有限数字（不做 tick / 涨跌停校验，由柜台裁决） */
   price: number
-  /** 手数：正整数（≤ `DzVolume` 上限） */
+  /** 手数：正整数（≤ `Volume` 上限） */
   volume: number
   strategy_id?: string
 }
@@ -436,7 +436,7 @@ export interface LoginRequest {
 /**
  * 后端进程自述（GET /api/system/info，契约 rest §2.1，免认证）
  * - `process_name`：dzweb 可执行文件名（不含扩展名），用于前端比对 logger 名禁用自我 tail
- * - `version`：工程版本串（`DZ_VERSION_STRING`，单一真相源根 CMakeLists.txt 的 project(VERSION)），
+ * - `version`：工程版本串（`VERSION_STRING`，单一真相源根 CMakeLists.txt 的 project(VERSION)），
  *   「关于」页显示此值，前端不得硬编码版本（#207 A3）
  */
 export interface SystemInfo {

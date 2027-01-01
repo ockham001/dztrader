@@ -4,9 +4,12 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -24,7 +27,18 @@ std::time_t always_failing_mktime(std::tm*) {
     return static_cast<std::time_t>(-1);
 }
 
+/// @brief 类型是否带 `INVALID` 常量（ADR 0101 决策 10/11：Date/Time 有、DateTime 无）
+template <typename T, typename = void>
+struct HasInvalidValue : std::false_type {};
+template <typename T>
+struct HasInvalidValue<T, std::void_t<decltype(T::INVALID)>> : std::true_type {};
+
 }  // namespace
+
+static_assert(HasInvalidValue<Date>::value, "Date must expose Date::INVALID");
+static_assert(HasInvalidValue<Time>::value, "Time must expose Time::INVALID");
+static_assert(!HasInvalidValue<DateTime>::value,
+              "DateTime has no INVALID value (ADR 0101 decision 11)");
 
 class DateTimeTest : public ::testing::Test {
 protected:
@@ -731,3 +745,55 @@ TEST_F(DateTimeTest, NightSessionSampled) {
 TEST_F(DateTimeTest, MarketDataSimulationSampled) { check_market_data_simulation(50000); }
 
 TEST_F(DateTimeTest, TimezoneRoundTripSampled) { check_timezone_round_trip(1980, 2100, 10); }
+
+// ============================================================
+// DateTime 无 INVALID；前置条件（日期/时间分量有效）与范围边界（ADR 0101 决策 11）
+// ============================================================
+
+TEST_F(DateTimeTest, PreconditionsHoldForValidComponents) {
+    const Date d{2024, 1, 2};
+    const Time t{9, 30, 0};
+    ASSERT_TRUE(d.is_valid());
+    ASSERT_TRUE(t.is_valid());
+    const DateTime dt{d, t};
+    // 前置条件满足时 date()/time() 往返无损且分量有效。
+    EXPECT_TRUE(dt.date().is_valid());
+    EXPECT_TRUE(dt.time().is_valid());
+    EXPECT_EQ(dt.date(), d);
+    EXPECT_EQ(dt.time(), t);
+}
+
+TEST_F(DateTimeTest, ZeroNanosecsDateIsInvalidInRelease) {
+    // `DateTime` 无无效值（ADR 0101 决策 11）：`DateTime{0}` 是合法时刻 1970-01-01T00:00:00。
+    // `date()` 的前置条件是「日期分量有效（days > 0）」——Debug 断言、Release 不判断。
+    // Release 下 `DateTime{0}.date()` 得到 `Date::INVALID`（`Date::INVALID == 0` 的必然结果）；
+    // Debug 下该前置条件由 assert 拦截，不把「断言触发」写成期望（门禁跑 Release/NDEBUG）。
+    EXPECT_EQ((Date{0}), Date::INVALID);
+    EXPECT_FALSE((Date{0}).is_valid());
+    // 不触发 date() 的等价表述：天数分量为 0 → Date::INVALID。
+    EXPECT_EQ((Date{static_cast<int32_t>(DateTime{0}.days_since_epoch())}), Date::INVALID);
+#ifndef NDEBUG
+    // Debug 断言开启时 date()/time() 的前置条件由 assert 兜底；此处不调用会中止进程的
+    // 非法前置条件访问（见上方日期分量检查）。
+    SUCCEED();
+#else
+    EXPECT_EQ((DateTime{0}.date()), Date::INVALID);
+    EXPECT_FALSE(DateTime{0}.date().is_valid());
+    // 时间分量 00:00:00 本身是有效 Time，不受日期分量无效影响。
+    EXPECT_EQ((DateTime{0}.time()), (Time{0, 0, 0}));
+    EXPECT_TRUE(DateTime{0}.time().is_valid());
+#endif
+}
+
+TEST_F(DateTimeTest, RangeBoundariesAreDocumented) {
+    // DateTime 是 int64 纳秒标量，范围约 1677-09-21 至 2262-04-11（约 1677–2262）。
+    // 超出范围的值不阻止构造，但 date()/year() 等分量访问不再有意义（ADR 0101 决策 11）。
+    const DateTime earliest{std::numeric_limits<int64_t>::min()};
+    const DateTime latest{std::numeric_limits<int64_t>::max()};
+    EXPECT_EQ(earliest.year(), 1677);
+    EXPECT_EQ(earliest.month(), 9);
+    EXPECT_EQ(earliest.day(), 21);
+    EXPECT_EQ(latest.year(), 2262);
+    EXPECT_EQ(latest.month(), 4);
+    EXPECT_EQ(latest.day(), 11);
+}

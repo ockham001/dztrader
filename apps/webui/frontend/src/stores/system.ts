@@ -9,7 +9,7 @@ import { systemApi } from '@/api/system'
  * - `processName`：前端比对 logger 名，禁用 WebUI 自身日志的实时 tail（避免反馈循环）；
  *   后端 ws_controller 与 log_controller 也通过 exe_stem() 动态判断，前后端双重 guard。
  *   支持重命名 dzweb.exe 部署。策略进程 / 监控进程的类型推导也依赖它（stores/logs.ts）。
- * - `version`：后端自述的工程版本（`DZ_VERSION_STRING`，单一真相源根 CMakeLists.txt 的
+ * - `version`：后端自述的工程版本（`VERSION_STRING`，单一真相源根 CMakeLists.txt 的
  *   project(VERSION)），供「关于」页显示。前端不得另存硬编码版本（#207 A3）。
  *
  * 生命周期：App.vue onMounted 调用 init() 拉取一次；后端进程名与版本在运行期不变。

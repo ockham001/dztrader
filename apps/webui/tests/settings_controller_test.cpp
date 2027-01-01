@@ -4,7 +4,7 @@
 
 #include <drogon/drogon.h>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
@@ -180,7 +180,7 @@ TEST_F(SettingsControllerTest, SetEventShmConfigDispatches) {
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
     auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_SET_EVENT_SHM_CONFIG);
+    EXPECT_EQ(view.type(), dztrader::FRAME_SET_EVENT_SHM_CONFIG);
     const auto* data = reinterpret_cast<const char*>(view.ext_payload());
     const auto payload = nlohmann::json::parse(data, data + view.ext_payload_size());
     EXPECT_EQ(payload, body);

@@ -23,7 +23,7 @@
 - 属非策略子进程：第二趟启动、不等待行情源就绪；关闭批次在交易网关、行情网关之后、`dzweb` 之前——监控要活到能记录其它进程的退出过程，但无需活过 UI（ADR 0025，编排细节见 [dztraderd.md](dztraderd.md)）。
 - 重启策略沿用网关默认：启用、最多 5 次、退避 5s（主进程退避为线性；spawn 失败不重启、退出码 0 不重启）。
 - 自动重启时主进程为非策略进程（含本进程）追加 `--recover`。本进程接受该参数并把它写进历史的 `restart` 标记（`detail` 为 `recover` / `manual`），供读取方区分异常重启与人工重启。**历史连续性优先**：重启不重置数据文件、不丢已有聚合，重启窗口标记为「采集中断」（绝不伪造连续数据）。
-- 优雅退出：收到定向 `DZ_FRAME_SHUTDOWN`（契约 process）后停止定时器并退出；退出前先 flush 当前未结束窗口 → 冲空队列 → WAL checkpoint → 关库（`shutdown_history`）。
+- 优雅退出：收到定向 `dztrader::FRAME_SHUTDOWN`（契约 process）后停止定时器并退出；退出前先 flush 当前未结束窗口 → 冲空队列 → WAL checkpoint → 关库（`shutdown_history`）。
 - 平台基线检查失败 ⇒ 记录错误、以非 0 退出，不静默降级；主进程按重启策略重试后停在 `Crashed`（ADR 0025，预期行为）。
 
 ## 并发与调度
@@ -51,7 +51,7 @@
 - 初始化完成后立即推送一次；收到 `QUERY_FULL_SNAPSHOT`（通用规则 §7）响应推送一次。推送失败（如事件通道写满）只记日志、不重试，下一刻度继续（契约 sysmon §4）。
 - 运行期修改间隔 / 探测时刻（`SET_SYSMON_CONFIG`）立即生效：取消当前 pending wait 并按新间隔 / 新时刻重排，不等待当前周期结束；配置展示与编辑入口见「配置」章节。
 - **探测定时器语义**（#299）：`probe_times` 是「每天 HH:MM 列表」而非固定间隔——每次探测完成后用当前墙钟重算「下一个严格晚于现在的本地时刻」，换算成 `steady_timer` 的延时；进程停顿期间错过的时刻因此被自然跳过（不补采）。探测完成（成功或失败）立即推送一帧快照并重排下一轮。
-- **手动查询**（#300，契约 sysmon §1.1）：收到定向 `DZ_FRAME_QUERY_SYSMON_CLOCK`（形态 3 单向下行动作帧、空 payload、无 RTN）后发起一轮探测，结果复用既有快照推送路径广播（不新增 RTN 帧 / 镜像域 / WS 消息名）。限流在 dzsysmon 侧权威判定——探测在飞或距上次**受理**的触发不足 `clock.manual_min_interval_sec` 时直接忽略并记日志（不排队、不叠加；**在飞优先于限流**：在飞时无论间隔多长都不该发起第二轮，日志要看到真实原因；被拒绝的触发不推进窗口，否则拒绝本身会延长限流），域关闭时同样忽略并记日志；拒绝没有错误通道（与 `FLUSH_LOG` 同类）。前端入口 `POST /api/sysmon/clock/probe`（admin）；按钮置灰为体验层（#302 已交付：置灰时长取同一配置项，清除信号是随后的快照），协议不承诺。
+- **手动查询**（#300，契约 sysmon §1.1）：收到定向 `dztrader::FRAME_QUERY_SYSMON_CLOCK`（形态 3 单向下行动作帧、空 payload、无 RTN）后发起一轮探测，结果复用既有快照推送路径广播（不新增 RTN 帧 / 镜像域 / WS 消息名）。限流在 dzsysmon 侧权威判定——探测在飞或距上次**受理**的触发不足 `clock.manual_min_interval_sec` 时直接忽略并记日志（不排队、不叠加；**在飞优先于限流**：在飞时无论间隔多长都不该发起第二轮，日志要看到真实原因；被拒绝的触发不推进窗口，否则拒绝本身会延长限流），域关闭时同样忽略并记日志；拒绝没有错误通道（与 `FLUSH_LOG` 同类）。前端入口 `POST /api/sysmon/clock/probe`（admin）；按钮置灰为体验层（#302 已交付：置灰时长取同一配置项，清除信号是随后的快照），协议不承诺。
 
 ### 事件驱动边界
 
@@ -112,7 +112,7 @@
 |---|---|
 | 进程启动 | 初始化完成、首帧快照之后**立即**发起一轮（重启后不必空等到下一个时刻） |
 | 到点 | 排到下一个严格晚于当前时刻的本地墙钟时刻；**错过跳过、不补采**（停顿跨过的时刻不会连续补多轮，只迟到触发一次后重算）；不区分周末与节假日 |
-| 手动 | `DZ_FRAME_QUERY_SYSMON_CLOCK`（形态 3 单向下行动作帧、空 payload、无 RTN，契约 §1.1），结果复用既有快照推送路径（不新增 RTN 帧 / 镜像域 / WS 消息名） |
+| 手动 | `dztrader::FRAME_QUERY_SYSMON_CLOCK`（形态 3 单向下行动作帧、空 payload、无 RTN，契约 §1.1），结果复用既有快照推送路径（不新增 RTN 帧 / 镜像域 / WS 消息名） |
 | `clock` 域由关闭转开启 | 立即发起一轮（与启动同款），避免开关打开后空等下一个 `probe_times` 时刻（契约 §3.1） |
 | 任意 `SET_SYSMON_CONFIG` 成功 | 从**当前时刻**按新 `probe_times` 重排探测定时器（契约 §3.1.1 第 2 步） |
 
@@ -143,7 +143,7 @@
 
 ## 快照与可用性
 
-- `DZ_FRAME_RTN_SYSMON_SNAPSHOT`：形态 4 纯上行推送，无 `instance_id`，发送方固定 `dzsysmon`（payload `source` 显式携带来源，通用规则 §5）；dzweb 消费后更新镜像并 WS 广播 `sysmon_snapshot`，REST `GET /api/sysmon/snapshot` 读取镜像（契约 sysmon §5/§6、契约 rest、契约 webui-ws）。两个 sysmon 域均进快照域，WS 建连立即拿到当前值，供顶栏全局使用。
+- `dztrader::FRAME_RTN_SYSMON_SNAPSHOT`：形态 4 纯上行推送，无 `instance_id`，发送方固定 `dzsysmon`（payload `source` 显式携带来源，通用规则 §5）；dzweb 消费后更新镜像并 WS 广播 `sysmon_snapshot`，REST `GET /api/sysmon/snapshot` 读取镜像（契约 sysmon §5/§6、契约 rest、契约 webui-ws）。两个 sysmon 域均进快照域，WS 建连立即拿到当前值，供顶栏全局使用。
 - 类型层真相源：[`sysmon.h`](../../libs/platform/include/dztrader/platform/sysmon.h)（`SysmonSnapshot` 及 `validate`）。`null` **仅允许**出现在契约 §2 标注可空的位置，其余位置出现 `null` 为校验失败；dzweb 侧校验失败记日志并忽略（不更新镜像、不广播）。
 - **可用性描述**（关键设计）：每个快照必须携带 `availability`——`platform_description`（Windows 必含 build 号）、`metrics`（固定键集合，每帧全覆盖；`available=false` 时 `reason` 必填）、`semantic_hints`。前端按可用性渲染，**不按 OS 名硬编码分支**；不可用一律显示「不可用」，不显示 0。
 - 当前可用性（#77）：`system`、`cpu.total`、`cpu.cores`、`cpu.load_average`、`cpu.context_switches`、`memory`、`swap`、`volumes`、`shm_dir`、`disk_io`、`network` 可用；Linux 上按宿主能力实现 `cpu.frequency`（cpufreq）与 `temperature`（hwmon），Windows 上两者不提供（默认配置关闭对应 B 组开关 → `disabled_by_config`；显式开启后采集器恒报 `unsupported`）；无交换分区/无页面文件时 `swap` 为 `unsupported`。`disk_io` 为能力粘性：单个盘读不到只是不进数组，一个盘都读不到时 Linux 报 `collect_failed`、Windows 报 `no_permission`（性能计数器需特权/未开启，不可用是常态而非异常）。`network` 同样能力粘性：单个网卡读不到只是不进数组，整域读取失败报 `collect_failed`；`hide_virtual` 只影响输出条目、不影响可用性——全部网卡都是虚拟网卡且被隐藏时为**空数组 + `available=true`**（「全部被过滤」与「采集失败」是不同事实）。采集能力不可用时用 `reason="collect_failed"`（温度无传感器用 `no_sensor`、无 cpufreq/无交换用 `unsupported`）；能力可用但本帧数值未就绪时为 `available=true`、数值 `null`；配置关闭对应指标组时为 `available=false` + `reason="disabled_by_config"`。**数值不沿用上一帧**：本帧未采到即输出 `null`/空数组（能力标记粘性），避免把旧数据当当前值展示。

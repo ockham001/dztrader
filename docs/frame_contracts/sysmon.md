@@ -1,6 +1,6 @@
 # 帧契约：系统监控
 
-本文件覆盖 `DZ_FRAME_RTN_SYSMON_SNAPSHOT`、`DZ_FRAME_SET_SYSMON_CONFIG`、`DZ_FRAME_RTN_SYSMON_CONFIG`、`DZ_FRAME_QUERY_SYSMON_CLOCK` 四个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_RTN_SYSMON_SNAPSHOT`、`dztrader::FRAME_SET_SYSMON_CONFIG`、`dztrader::FRAME_RTN_SYSMON_CONFIG`、`dztrader::FRAME_QUERY_SYSMON_CLOCK` 四个帧。总则见《帧契约：通用规则》。
 
 发送方固定为内部进程 `dzsysmon`（进程名即 `instance_id`，见总则 §5）。**资源越限（内存使用率 / 交换使用率 / 卷剩余空间 / CPU 饱和）只写日志与 UI 色标，不产生 UI 通知**（§2.8）；`dzsysmon` 的 `NOTIFY_UI` 只保留真故障（历史库不可用、配置下发失败）与时钟偏差的 error 档（§2.8，ADR 0047），不新增通知帧。时钟偏差自测与同步服务检测（快照 `clock` 域，§2.9）是**只读监控**：不写系统时钟、不读守护进程状态、不写历史库。历史查询**不走帧**（dzweb 以只读方式直接打开历史库，schema 由历史模块承载）。
 
@@ -14,16 +14,16 @@
 
 | 帧名 | 形态（总则 §4.2） | 路由 | Payload |
 |------|------------------|------|---------|
-| `DZ_FRAME_RTN_SYSMON_SNAPSHOT` | 形态 4 纯上行推送 | 无 `instance_id`；发送方固定 `dzsysmon` | 快照（本文件 §2） |
-| `DZ_FRAME_SET_SYSMON_CONFIG` | 形态 1 请求 | `instance_id = dzsysmon` | 配置 merge patch（本文件 §3） |
-| `DZ_FRAME_RTN_SYSMON_CONFIG` | 形态 1 响应 / 形态 4 自发 | `instance_id = dzsysmon` | 全量生效配置（本文件 §3） |
-| `DZ_FRAME_QUERY_SYSMON_CLOCK` | 形态 3 单向下行动作帧 | `instance_id = dzsysmon` | 无（空 payload，无 RTN，见 §1.1） |
+| `dztrader::FRAME_RTN_SYSMON_SNAPSHOT` | 形态 4 纯上行推送 | 无 `instance_id`；发送方固定 `dzsysmon` | 快照（本文件 §2） |
+| `dztrader::FRAME_SET_SYSMON_CONFIG` | 形态 1 请求 | `instance_id = dzsysmon` | 配置 merge patch（本文件 §3） |
+| `dztrader::FRAME_RTN_SYSMON_CONFIG` | 形态 1 响应 / 形态 4 自发 | `instance_id = dzsysmon` | 全量生效配置（本文件 §3） |
+| `dztrader::FRAME_QUERY_SYSMON_CLOCK` | 形态 3 单向下行动作帧 | `instance_id = dzsysmon` | 无（空 payload，无 RTN，见 §1.1） |
 
-快照与配置帧 payload 均为 JSON；`DZ_FRAME_QUERY_SYSMON_CLOCK` 无 payload。帧头使用 `DzExtFrameHeader`（快照）或 `DzExtInstFrameHeader`（SET/RTN 配置与查询帧），布局见总则 §2。
+快照与配置帧 payload 均为 JSON；`dztrader::FRAME_QUERY_SYSMON_CLOCK` 无 payload。帧头使用 `dztrader::ExtFrameHeader`（快照）或 `dztrader::ExtInstFrameHeader`（SET/RTN 配置与查询帧），布局见总则 §2。
 
-### 1.1 手动时钟查询（DZ_FRAME_QUERY_SYSMON_CLOCK）
+### 1.1 手动时钟查询（dztrader::FRAME_QUERY_SYSMON_CLOCK）
 
-**语义**：触发目标实例立即发起一轮时钟探测（`clock` 域，§2.9）。形态 3 单向下行动作帧，定向 `instance_id = dzsysmon`，空 payload，**无 RTN**——语义与 `DZ_FRAME_FLUSH_LOG`（契约 log）同类。
+**语义**：触发目标实例立即发起一轮时钟探测（`clock` 域，§2.9）。形态 3 单向下行动作帧，定向 `instance_id = dzsysmon`，空 payload，**无 RTN**——语义与 `dztrader::FRAME_FLUSH_LOG`（契约 log）同类。
 
 **结果复用既有快照广播**：探测完成后经既有 `RTN_SYSMON_SNAPSHOT` 推送路径（§4 触发 5）更新 `clock` 域并广播到全部在线客户端。**不新增 RTN 帧、不新增镜像域、不新增 WS 消息名**（同一个量只允许一种表示）。
 
@@ -349,7 +349,7 @@ Windows 上"空闲"与"可用"是同一个量（`PhysicalAvailable`），不得�
 
 ### 2.8 阈值越限与日志
 
-**语义**：资源读数与生效配置的阈值比较，得出一个**持续的越限状态**；该状态只通过**日志**与**UI 色标**表达，**不产生 `DZ_FRAME_NOTIFY_UI`**。理由（ADR 0034）：资源占用高在本机不专属本项目时是常态而非故障（swap 长期高位、其他服务占 CPU 均在预期内），而弹窗通道要留给需要立刻决策的故障——资源占用混入后使用者会对弹窗脱敏。
+**语义**：资源读数与生效配置的阈值比较，得出一个**持续的越限状态**；该状态只通过**日志**与**UI 色标**表达，**不产生 `dztrader::FRAME_NOTIFY_UI`**。理由（ADR 0034）：资源占用高在本机不专属本项目时是常态而非故障（swap 长期高位、其他服务占 CPU 均在预期内），而弹窗通道要留给需要立刻决策的故障——资源占用混入后使用者会对弹窗脱敏。
 
 本节其余部分先定义**资源类**判定；时钟偏差的两个判定对象见本节末尾「时间判定对象」，它们是对 ADR 0034 静默原则的**部分修订**（ADR 0047）。
 
@@ -406,7 +406,7 @@ Windows 上"空闲"与"可用"是同一个量（`PhysicalAvailable`），不得�
 
 **没有的东西（明确不做）**：
 
-- **资源类判定**不产生 `DZ_FRAME_NOTIFY_UI`，不弹窗、不发 toast（ADR 0034 否决了 toast：它仍是主动推送，盯盘时同样干扰专注）；时钟偏差的 error 档是唯一例外（见上「时间判定对象」）。
+- **资源类判定**不产生 `dztrader::FRAME_NOTIFY_UI`，不弹窗、不发 toast（ADR 0034 否决了 toast：它仍是主动推送，盯盘时同样干扰专注）；时钟偏差的 error 档是唯一例外（见上「时间判定对象」）。
 - 不进快照：没有 `alerts[]` 之类的活动集合字段（§2.4），活动状态不跨帧可见，只有日志与 UI 色标。
 - 不写历史库：历史只记录指标事实，越限可由历史事实重新推导；`thresholds` 也不进 `availability.metrics` 键集合（它不是指标能力）。
 - **资源类判定**没有冷却与恢复限流：它们不产生通知，防刷屏由「只在进入/恢复各一条 + 按间隔重记」保证；时钟偏差的 error 档同样只在**进入 / 升级**时弹窗，同一活动期内不重复弹窗，因此也不需要冷却。
@@ -480,7 +480,7 @@ Windows 上"空闲"与"可用"是同一个量（`PhysicalAvailable`），不得�
 }
 ```
 
-**手动查询**：`DZ_FRAME_QUERY_SYSMON_CLOCK`（§1.1）触发一轮探测；限流在 dzsysmon 侧权威判定，拒绝只记日志、无错误通道。
+**手动查询**：`dztrader::FRAME_QUERY_SYSMON_CLOCK`（§1.1）触发一轮探测；限流在 dzsysmon 侧权威判定，拒绝只记日志、无错误通道。
 
 **顶栏时钟偏差徽章（ADR 0054，纯展示口径，无 payload 变更）**：顶栏资源区第三枚徽章以 `clock_time` 简单表盘图标 + 紧凑带符号整数毫秒（`+23ms`）呈现时钟偏差；顶栏没有独立文字 `NTP` 徽章，也**没有日期时间 / 墙钟**。
 

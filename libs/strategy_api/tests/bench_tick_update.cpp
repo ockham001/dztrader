@@ -164,7 +164,7 @@ int run(bool quick) {
     std::int64_t previous_bar_index = bar_index_after_start;
     const auto wall_begin = std::chrono::steady_clock::now();
     for (std::int64_t i = 0; i < tick_count; ++i) {
-        const DzTick tick = stream.next(1, i);
+        const dztrader::Tick tick = stream.next(1, i);
         const std::uint64_t begin = tsc_now();
         rig.manager().on_tick(tick);
         const std::uint64_t end = tsc_now();

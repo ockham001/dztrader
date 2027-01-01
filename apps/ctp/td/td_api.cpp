@@ -15,16 +15,16 @@
 #include <spdlog/spdlog.h>
 
 #include <dztrader/core/core_data_type.h>
-#include <dztrader/core/core_struct.h>  // DzOrderReq / DzOrderCancelReq
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq / dztrader::OrderCancelReq
 #include <dztrader/core/path.h>         // paths::trade_db
 #include <dztrader/core/string_util.h>  // copy_string
-#include <dztrader/data_type.h>
-#include <dztrader/date_time/date_time.h>  // Date::from_string ("YYYYMMDD" -> DzDate)
+#include <dztrader/types.h>
+#include <dztrader/date_time/date_time.h>  // Date::from_string ("YYYYMMDD" -> dztrader::Date)
 #include <dztrader/platform/frame_codec.h>
-#include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq / DzBatchCancelRsp
-#include <dztrader/platform/td_account_ops.h>   // DzPasswordUpdateRsp (#931)
-#include <dztrader/shm/frame_codec.h>           // decode_ext_inst_json, decode_ext_json
-#include <dztrader/struct.h>
+#include <dztrader/platform/td_batch_cancel.h>  // dztrader::platform::BatchCancelReq / dztrader::platform::BatchCancelRsp
+#include <dztrader/platform/td_account_ops.h>  // dztrader::platform::PasswordUpdateRsp (#931)
+#include <dztrader/shm/frame_codec.h>          // decode_ext_inst_json, decode_ext_json
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 
 namespace dztrader::ctp {
@@ -95,7 +95,7 @@ TdApi::TdApi(std::string name,
     // 失败策略用生产默认值 (ADR 0042); notify 转发 notify_ui_. 所有数据成员 (含 notify_ui_)
     // 在进入 ctor 体前已构造完成, 而两个 writer 在本体内才创建/启线程, lambda 捕获 this
     // 只在 open()/Writer 线程回调时使用 —— 安全; 析构序上 ~TdApi 先 stop 两个 writer.
-    const auto persist_notify = [this](DzNotifyLevel level, const std::string& message,
+    const auto persist_notify = [this](dztrader::NotifyLevel level, const std::string& message,
                                        bool popup) { notify_ui_.notify(level, message, popup); };
     const auto db_path = dztrader::paths::trade_db();
     trade_persist_writer_ = std::make_unique<PersistWriter>(
@@ -121,8 +121,8 @@ TdApi::TdApi(std::string name,
     // 计数器 shm 文件丢失 / 跨机导入后计数器落后。库不可用只告警降级（库非交易真相源）。
     try {
         const int64_t db_max = dztrader::tdstore::read_max_order_id(db_path);
-        const DzOrderId counter_before = order_id_meta_->current();
-        (void)order_id_meta_->ensure_at_least(static_cast<DzOrderId>(db_max + 1));
+        const dztrader::OrderId counter_before = order_id_meta_->current();
+        (void)order_id_meta_->ensure_at_least(static_cast<dztrader::OrderId>(db_max + 1));
         if (order_id_meta_->current() > counter_before) {
             SPDLOG_WARN(
                 "order id counter bumped by td fallback | db_max={} counter_before={} "
@@ -208,7 +208,7 @@ void TdApi::run() {
         // 首次进入: 上报完整快照 + 广播服务启动 + (可选) 补登 + 排定自动调度定时器
         // 重入时跳过, 避免重复广播和重复排定时器
         report_full_snapshot();
-        platform::write_ext_inst_raw(event_writer_, DZ_FRAME_NOTIFY_TD_STARTED, name_);
+        platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_NOTIFY_TD_STARTED, name_);
         if (recover_) {
             try_recover_login();
         }
@@ -251,7 +251,7 @@ void TdApi::run() {
             }
         }
         if (!running_) {
-            break;  // 收到 DZ_FRAME_SHUTDOWN, 不阻塞等待
+            break;  // 收到 dztrader::FRAME_SHUTDOWN, 不阻塞等待
         }
         // 触发所有已到期的定时器 (自动调度 / SHM 维护 / 连接超时等)
         timer_queue_.tick();
@@ -328,63 +328,63 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
 
     // 1. 无 instance_id 帧 (basic 帧)
     switch (view.type()) {
-        case DZ_FRAME_PRELOAD_EVENT_SHM: {
-            // 广播帧: 携带 DzShmPreload payload (pages/bytes), 随机延迟后预加载 event 通道
-            const auto& params = view.payload<DzShmPreload>();
+        case dztrader::FRAME_PRELOAD_EVENT_SHM: {
+            // 广播帧: 携带 dztrader::ShmPreload payload (pages/bytes), 随机延迟后预加载 event 通道
+            const auto& params = view.payload<dztrader::ShmPreload>();
             schedule_event_shm_preload(params);
             return;
         }
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER: {
+        case dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER: {
             // 广播: 刷新 event writer 订阅者列表
             event_writer_.refresh_subscribers();
             return;
         }
-        case DZ_FRAME_QUERY_FULL_SNAPSHOT: {
+        case dztrader::FRAME_QUERY_FULL_SNAPSHOT: {
             // 全量快照查询 (所有进程处理): 触发各进程上报完整快照 (配置+状态)
             report_full_snapshot();
             return;
         }
-        case DZ_FRAME_TD_QUERY_ACCOUNT_STATUS: {
-            // 契约 account-status: DZ_FRAME_TD_QUERY_ACCOUNT_STATUS basic 广播帧, 空=全量应答,
-            // 指定=命中配置才应答
+        case dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS: {
+            // 契约 account-status: dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS basic 广播帧,
+            // 空=全量应答, 指定=命中配置才应答
             handle_query_account_status(frame);
             return;
         }
-        case DZ_FRAME_TD_ORDER_REQ: {
+        case dztrader::FRAME_TD_ORDER_REQ: {
             // 契约 td-order: basic 广播帧, 按 payload account_id 归属路由
             on_order_req(view);
             return;
         }
-        case DZ_FRAME_TD_ORDER_CANCEL_REQ: {
+        case dztrader::FRAME_TD_ORDER_CANCEL_REQ: {
             // 契约 td-order: basic 广播帧, 按 payload account_id 归属路由
             on_cancel_req(view);
             return;
         }
-        case DZ_FRAME_TD_REFRESH_REQ: {
+        case dztrader::FRAME_TD_REFRESH_REQ: {
             // 契约 td-refresh：JSON ext 帧（无 instance_id，事件通道广播），按 payload account_id
             // 归属路由
             handle_refresh_req(view);
             return;
         }
-        case DZ_FRAME_TD_BATCH_CANCEL_REQ: {
+        case dztrader::FRAME_TD_BATCH_CANCEL_REQ: {
             // 契约 td-order「批量撤单」：JSON ext 帧（无 instance_id），按 payload account_id
             // 归属路由
             handle_batch_cancel_req(view);
             return;
         }
-        case DZ_FRAME_TD_PASSWORD_UPDATE_REQ: {
+        case dztrader::FRAME_TD_PASSWORD_UPDATE_REQ: {
             // 契约 td-account-ops「修改密码」：JSON ext 帧（无 instance_id），按 payload
             // account_id 归属路由（#931）
             handle_password_update_req(view);
             return;
         }
-        case DZ_FRAME_TD_TRANSFER_REQ: {
+        case dztrader::FRAME_TD_TRANSFER_REQ: {
             // 契约 td-account-ops「出入金」：JSON ext 帧（无 instance_id），按 payload
             // account_id 归属路由（#932）
             handle_transfer_req(view);
             return;
         }
-        case DZ_FRAME_TD_BANK_BALANCE_REQ: {
+        case dztrader::FRAME_TD_BANK_BALANCE_REQ: {
             // 契约 td-account-ops「银行余额查询」：JSON ext 帧（无 instance_id），按 payload
             // account_id 归属路由（#934）
             handle_bank_balance_req(view);
@@ -405,15 +405,15 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
     }
 
     switch (view.type()) {
-        case DZ_FRAME_TD_CONNECT: {
+        case dztrader::FRAME_TD_CONNECT: {
             connect_account(view);
             return;
         }
-        case DZ_FRAME_TD_DISCONNECT: {
+        case dztrader::FRAME_TD_DISCONNECT: {
             disconnect_account(view);
             return;
         }
-        case DZ_FRAME_TD_REQ_MODIFY_CONFIG: {
+        case dztrader::FRAME_TD_REQ_MODIFY_CONFIG: {
             // 配置 op 变更: decode TdConfigOpReq -> apply_config_change (decode 失败仅记日志 + 通知
             // UI)
             try {
@@ -426,12 +426,12 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             }
             return;
         }
-        case DZ_FRAME_SHUTDOWN: {
+        case dztrader::FRAME_SHUTDOWN: {
             // 定向: instance_id == name_, 触发优雅退出
             handle_shutdown();
             return;
         }
-        case DZ_FRAME_SET_LOG_CONFIG: {
+        case dztrader::FRAME_SET_LOG_CONFIG: {
             // 定向: instance_id == name_。payload = JSON patch。
             // 流程: decode -> set_log_config -> rtn
             // 失败: catch -> 日志 + notify_ui -> rtn (旧值)
@@ -445,7 +445,7 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             log_config_.rtn_log_config(event_writer_);
             return;
         }
-        case DZ_FRAME_SET_AUTO_LOGIN: {
+        case dztrader::FRAME_SET_AUTO_LOGIN: {
             // 定向: instance_id == name_。payload = JSON patch。
             // 流程: decode -> set_auto_login -> rtn
             // 失败: catch -> 日志 + notify_ui -> rtn (旧值)
@@ -459,7 +459,7 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             auto_login_config_.rtn_auto_login();
             return;
         }
-        case DZ_FRAME_FLUSH_LOG: {
+        case dztrader::FRAME_FLUSH_LOG: {
             spdlog::default_logger()->flush();
             SPDLOG_INFO("log flushed by request");
             return;
@@ -665,7 +665,8 @@ void TdApi::handle_front_event(TdEvent& event) {
         }
     } catch (const dztrader::Exception& e) {
         SPDLOG_ERROR("handle front event failed | type={} account={} code={} error=\"{}\"",
-                     magic_enum::enum_name(event.type), account_id, e.code(), e.what());
+                     magic_enum::enum_name(event.type), account_id, static_cast<int32_t>(e.code()),
+                     e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("handle front event failed | type={} account={} error=\"{}\"",
                      magic_enum::enum_name(event.type), account_id, e.what());
@@ -811,13 +812,13 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
             account_id, *order_id_meta_, event_writer_,
             PersistWriters{*trade_persist_writer_, *market_persist_writer_}, event_queue_,
             timer_queue_,
-            [this, account_id](DzAccountState state) {
+            [this, account_id](dztrader::AccountState state) {
                 // 契约 account-status: 会话内直调状态机的路径 (连接超时) 经统一出口推送
                 write_account_status(account_id, state, "");
             },
             // 无会话拒单分配器指针: 登录日装载用 max(DB MAX, 该分配器已分配值) 抬高 seq 起点
             &no_session_seq_,
-            [this, account_id](DzNotifyLevel level, std::string message, bool popup) {
+            [this, account_id](dztrader::NotifyLevel level, std::string message, bool popup) {
                 // 持久化通知 (登录 flush 屏障超时 ERROR) 转发 UI; 主循环线程同步调用 (安全)
                 // ADR 0080 决策 7: 带上账户维度 —— 该会话的所有通知都进消息中心，折叠指纹
                 // 需要 account_id 才能把不同账户的同类消息区分开（PersistWriter 的进程级
@@ -920,19 +921,19 @@ void TdApi::disconnect_account_by_id(const std::string& account_id) {
 }
 
 void TdApi::on_order_req(const shm::FrameView& view) {
-    // 契约 td-order: TD_ORDER_REQ 是 basic 广播帧, payload = DzOrderReq (memcpy 解析,
+    // 契约 td-order: TD_ORDER_REQ 是 basic 广播帧, payload = dztrader::OrderReq (memcpy 解析,
     // 避免对齐问题), 按 payload account_id 归属路由: 每个 td 网关进程读所有下单帧, 只处理
     // account_id 在本进程配置中的订单.
 
-    // 1. 校验 frame_size 足够容纳 DzFrameHeader + DzOrderReq (防止截断帧误读)
-    constexpr auto kMinFrameSize = sizeof(DzFrameHeader) + sizeof(DzOrderReq);
+    // 1. 校验 frame_size 足够容纳 dztrader::FrameHeader + dztrader::OrderReq (防止截断帧误读)
+    constexpr auto kMinFrameSize = sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderReq);
     if (view.frame_size() < kMinFrameSize) {
         SPDLOG_WARN("td order req rejected | reason=short_payload frame_size={} expected={}",
-                    view.frame_size(), sizeof(DzOrderReq));
+                    view.frame_size(), sizeof(dztrader::OrderReq));
         return;
     }
-    DzOrderReq req;
-    std::memcpy(&req, &view.payload<DzOrderReq>(), sizeof(DzOrderReq));
+    dztrader::OrderReq req;
+    std::memcpy(&req, &view.payload<dztrader::OrderReq>(), sizeof(dztrader::OrderReq));
 
     // 2. account_id 空 = 帧不完整, 拒绝; 不在本进程配置中 = 其他 td 网关实例的账户, 忽略
     if (req.account_id[0] == '\0') {
@@ -974,7 +975,7 @@ void TdApi::on_order_req(const shm::FrameView& view) {
             OrderRecord rec = build_no_session_reject(req, date, time, "账户未连接");
             // 先分配 seq 再写帧/落库: 同事件两路同值, 帧序 = seq 序 (契约 td-data-sync §2).
             rec.base.seq = no_session_seq_.next(account_id);
-            platform::write_struct(event_writer_, DZ_FRAME_ORDER_REPORT, rec.base);
+            platform::write_struct(event_writer_, dztrader::FRAME_ORDER_REPORT, rec.base);
             trade_persist_writer_->enqueue(PersistTask{PersistTask::Kind::Order, rec});
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td no_session reject failed | account={} order_id={} error=\"{}\"",
@@ -997,18 +998,19 @@ void TdApi::on_order_req(const shm::FrameView& view) {
 }
 
 void TdApi::on_cancel_req(const shm::FrameView& view) {
-    // 契约 td-order: TD_ORDER_CANCEL_REQ 是 basic 广播帧, payload = DzOrderCancelReq (order_id +
-    // account_id), 按 payload account_id 归属路由 (与 on_order_req 相同).
+    // 契约 td-order: TD_ORDER_CANCEL_REQ 是 basic 广播帧, payload = dztrader::OrderCancelReq
+    // (order_id + account_id), 按 payload account_id 归属路由 (与 on_order_req 相同).
 
-    // 1. 校验 frame_size 足够容纳 DzFrameHeader + DzOrderCancelReq
-    constexpr auto kMinFrameSize = sizeof(DzFrameHeader) + sizeof(DzOrderCancelReq);
+    // 1. 校验 frame_size 足够容纳 dztrader::FrameHeader + dztrader::OrderCancelReq
+    constexpr auto kMinFrameSize = sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderCancelReq);
     if (view.frame_size() < kMinFrameSize) {
         SPDLOG_WARN("td cancel req rejected | reason=short_payload frame_size={} expected={}",
-                    view.frame_size(), sizeof(DzOrderCancelReq));
+                    view.frame_size(), sizeof(dztrader::OrderCancelReq));
         return;
     }
-    DzOrderCancelReq cancel_req;
-    std::memcpy(&cancel_req, &view.payload<DzOrderCancelReq>(), sizeof(DzOrderCancelReq));
+    dztrader::OrderCancelReq cancel_req;
+    std::memcpy(&cancel_req, &view.payload<dztrader::OrderCancelReq>(),
+                sizeof(dztrader::OrderCancelReq));
 
     // 2. account_id 空 = 帧不完整, 拒绝; 不在本进程配置中 = 其他 td 网关实例的账户, 忽略
     if (cancel_req.account_id[0] == '\0') {
@@ -1059,10 +1061,10 @@ void TdApi::handle_batch_cancel_req(const shm::FrameView& view) {
     const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
     const std::string_view payload_text(payload, view.ext_payload_size());
 
-    platform::DzBatchCancelReq req;
+    platform::BatchCancelReq req;
     try {
         req = nlohmann::json::parse(payload_text.begin(), payload_text.end())
-                  .get<platform::DzBatchCancelReq>();
+                  .get<platform::BatchCancelReq>();
     } catch (const std::exception& e) {
         // 解析失败 / 字段类型不符：没有 RSP 可回（没有可靠的 request_id 与 account_id 关联
         // 键），只记 WARN。契约 td-order 的校验表明确这两种情形不产生 RSP。
@@ -1089,7 +1091,7 @@ void TdApi::handle_batch_cancel_req(const shm::FrameView& view) {
         return;
     }
 
-    platform::DzBatchCancelRsp rsp;
+    platform::BatchCancelRsp rsp;
     rsp.request_id = req.request_id;
     rsp.account_id = req.account_id;
     rsp.instrument_id = req.instrument_id;
@@ -1103,7 +1105,7 @@ void TdApi::handle_batch_cancel_req(const shm::FrameView& view) {
         rsp.error_msg = "no_session";
         SPDLOG_WARN("td batch cancel rejected | reason=no_session account={} request_id={}",
                     req.account_id, req.request_id);
-        if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
+        if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
             SPDLOG_ERROR("td batch cancel rsp write failed | account={} request_id={}",
                          req.account_id, req.request_id);
         }
@@ -1132,7 +1134,7 @@ void TdApi::handle_batch_cancel_req(const shm::FrameView& view) {
         rsp.error_id = 1;
         rsp.error_msg = e.what();
     }
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
         SPDLOG_ERROR("td batch cancel rsp write failed | account={} request_id={}", req.account_id,
                      req.request_id);
     }
@@ -1170,7 +1172,7 @@ void TdApi::handle_refresh_req(const shm::FrameView& view) {
 
 void TdApi::handle_password_update_req(const shm::FrameView& view) {
     // 契约 td-account-ops「修改密码」/ #931：JSON ext 帧（无 instance_id），payload schema
-    // 见 platform::DzPasswordUpdateReq（校验规则在 parse_td_password_update_req）。
+    // 见 platform::PasswordUpdateReq（校验规则在 parse_td_password_update_req）。
     const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
     const std::string_view payload_text(payload, view.ext_payload_size());
     TdPasswordUpdateReq req;
@@ -1199,14 +1201,14 @@ void TdApi::handle_password_update_req(const shm::FrameView& view) {
         return;  // 已发出，由会话的 OnRsp / OnRspError 收口 RSP 与通知
     }
 
-    platform::DzPasswordUpdateRsp rsp;
+    platform::PasswordUpdateRsp rsp;
     rsp.account_id = req.account_id;
     rsp.password_type = req.password_type;
     rsp.error_id = 1;
     rsp.error_msg = failure_reason;
     rsp.time = 0;
     rsp.request_id = req.request_id;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rsp)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_PASSWORD_UPDATE_RSP, rsp)) {
         SPDLOG_ERROR(
             "td password update rsp write failed | account={} password_type={} request_id={}",
             req.account_id, req.password_type, req.request_id);
@@ -1223,7 +1225,7 @@ void TdApi::handle_password_update_req(const shm::FrameView& view) {
 
 void TdApi::handle_transfer_req(const shm::FrameView& view) {
     // 契约 td-account-ops「出入金」/ #932：JSON ext 帧（无 instance_id），payload schema
-    // 见 platform::DzTransferReq（校验规则在 parse_td_transfer_req）。
+    // 见 platform::TransferReq（校验规则在 parse_td_transfer_req）。
     const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
     const std::string_view payload_text(payload, view.ext_payload_size());
     TdTransferReq req;
@@ -1252,7 +1254,7 @@ void TdApi::handle_transfer_req(const shm::FrameView& view) {
         return;  // 已发出，由会话的 OnRsp / OnRtn / OnErrRtn 收口帧与通知
     }
 
-    platform::DzTransferRsp rsp;
+    platform::TransferRsp rsp;
     rsp.account_id = req.account_id;
     rsp.request_id = req.request_id;
     rsp.trade_code = req.trade_code;
@@ -1262,7 +1264,7 @@ void TdApi::handle_transfer_req(const shm::FrameView& view) {
     rsp.transfer_status.clear();
     // 本地失败无 CTP TradeTime：契约 time=-1 表示缺失/非法（0 会被误读为午夜）。
     rsp.time = -1;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RSP, rsp)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_TRANSFER_RSP, rsp)) {
         SPDLOG_ERROR("td transfer rsp write failed | account={} trade_code={} request_id={}",
                      req.account_id, req.trade_code, req.request_id);
     }
@@ -1278,7 +1280,7 @@ void TdApi::handle_transfer_req(const shm::FrameView& view) {
 
 void TdApi::handle_bank_balance_req(const shm::FrameView& view) {
     // 契约 td-account-ops「银行余额查询」/ #934：JSON ext 帧（无 instance_id），payload schema
-    // 见 platform::DzBankBalanceReq（校验规则在 parse_td_bank_balance_req）。
+    // 见 platform::BankBalanceReq（校验规则在 parse_td_bank_balance_req）。
     const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
     const std::string_view payload_text(payload, view.ext_payload_size());
     TdBankBalanceReq req;
@@ -1305,7 +1307,7 @@ void TdApi::handle_bank_balance_req(const shm::FrameView& view) {
         return;  // 已发出，由会话的 OnRsp / OnRtn / OnErrRtn 收口帧
     }
 
-    platform::DzBankBalanceRsp rsp;
+    platform::BankBalanceRsp rsp;
     rsp.request_id = req.request_id;
     rsp.account_id = req.account_id;
     rsp.bank_id = req.bank_id;
@@ -1316,7 +1318,7 @@ void TdApi::handle_bank_balance_req(const shm::FrameView& view) {
     rsp.error_id = 1;
     rsp.error_msg = failure_reason;
     rsp.time = -1;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_BANK_BALANCE_RSP, rsp)) {
         SPDLOG_ERROR("td bank balance rsp write failed | account={} request_id={}", req.account_id,
                      req.request_id);
     }
@@ -1326,7 +1328,7 @@ void TdApi::handle_bank_balance_req(const shm::FrameView& view) {
 }
 
 void TdApi::update_status(const std::string& account_id, bool publish_progress) {
-    // 设计 §5.8: 推 DZ_FRAME_RTN_TD_STATUS, payload 为 TdStatus JSON (per-account)
+    // 设计 §5.8: 推 dztrader::FRAME_TD_RTN_STATUS, payload 为 TdStatus JSON (per-account)
     // 账户级帧 instance_id = account_id（总则 §5 / ADR 0056），不用「网关名:账户ID」复合键
     auto* session = find_session(account_id);
     if (session == nullptr) {
@@ -1342,7 +1344,7 @@ void TdApi::update_status(const std::string& account_id, bool publish_progress) 
         // 未知枚举计数与合规计数随状态帧带出 (契约 td-status §2.3), 拼接口径在
         // td_status_payload_for.
         platform::write_ext_inst_json_obj(
-            event_writer_, DZ_FRAME_TD_RTN_STATUS, account_id,
+            event_writer_, dztrader::FRAME_TD_RTN_STATUS, account_id,
             td_status_payload_for(status, account_id, session->unknown_enum_counts(), compliance));
 
         if (publish_progress) {
@@ -1354,8 +1356,8 @@ void TdApi::update_status(const std::string& account_id, bool publish_progress) 
             if (!status.progress_desc.empty()) {
                 prog["desc"] = status.progress_desc;
             }
-            platform::write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_PROGRESS, account_id,
-                                              prog);
+            platform::write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_PROGRESS,
+                                              account_id, prog);
         }
 
         // 契约 account-status: 2018 三态去重推送 (与 2104 同一异常保护, 异常路径一致)
@@ -1365,15 +1367,15 @@ void TdApi::update_status(const std::string& account_id, bool publish_progress) 
         // (契约 td-status §3 触发场景 1)
         account_last_published_[account_id] = td_status_publish_key(status, compliance);
     } catch (const dztrader::Exception& e) {
-        SPDLOG_ERROR("update_status failed | account={} code={} error=\"{}\"", account_id, e.code(),
-                     e.what());
+        SPDLOG_ERROR("update_status failed | account={} code={} error=\"{}\"", account_id,
+                     static_cast<int32_t>(e.code()), e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("update_status failed | account={} error=\"{}\"", account_id, e.what());
     }
 }
 
 void TdApi::write_account_status(const std::string& account_id,
-                                 DzAccountState state,
+                                 dztrader::AccountState state,
                                  const std::string& date,
                                  bool force) {
     // 帧内交易日在此归一 (非 Ready 恒 0), 判重与写帧共用同一值
@@ -1384,12 +1386,12 @@ void TdApi::write_account_status(const std::string& account_id,
     }
     last.state = state;
     last.date = next_date;
-    DzAccountStatus status{};
+    dztrader::AccountStatus status{};
     dztrader::copy_string(status.account_id, account_id.c_str(), true);
     dztrader::copy_string(status.gateway_name, name_.c_str(), true);
     status.state = state;
-    status.date = next_date;
-    platform::write_struct(event_writer_, DZ_FRAME_ACCOUNT_STATUS, status);
+    status.date = dztrader::Date{next_date};
+    platform::write_struct(event_writer_, dztrader::FRAME_ACCOUNT_STATUS, status);
 }
 
 void TdApi::report_account_status_all() {
@@ -1400,21 +1402,22 @@ void TdApi::report_account_status_all() {
                                  account_state_of(session->state_machine().state()), st.date,
                                  /*force=*/true);
         } else {
-            write_account_status(acct.account_id, DZ_ACCOUNT_OFFLINE, "", /*force=*/true);
+            write_account_status(acct.account_id, dztrader::AccountState::Offline, "",
+                                 /*force=*/true);
         }
     }
 }
 
 void TdApi::handle_query_account_status(const std::byte* frame) {
     const shm::FrameView view(frame);
-    constexpr auto kMin = sizeof(DzFrameHeader) + sizeof(DzAccountStatusReq);
+    constexpr auto kMin = sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatusReq);
     if (view.frame_size() < kMin) {
         SPDLOG_WARN("td query account status rejected | reason=short_payload frame_size={}",
                     view.frame_size());
         return;
     }
-    DzAccountStatusReq req;
-    std::memcpy(&req, &view.payload<DzAccountStatusReq>(), sizeof(req));
+    dztrader::AccountStatusReq req;
+    std::memcpy(&req, &view.payload<dztrader::AccountStatusReq>(), sizeof(req));
     std::vector<std::string> configured;
     configured.reserve(config_.accounts.size());
     for (const auto& a : config_.accounts) {
@@ -1432,7 +1435,8 @@ void TdApi::handle_query_account_status(const std::byte* frame) {
                              account_state_of(session->state_machine().state()),
                              session->state_machine().status().date, /*force=*/true);
     } else {
-        write_account_status(std::string(req.account_id), DZ_ACCOUNT_OFFLINE, "", /*force=*/true);
+        write_account_status(std::string(req.account_id), dztrader::AccountState::Offline, "",
+                             /*force=*/true);
     }
 }
 
@@ -1446,9 +1450,10 @@ void TdApi::broadcast_health(const std::string& account_id, TdHealth now) {
     last = now;
     try {
         if (now == TdHealth::Up) {
-            platform::write_ext_inst_raw(event_writer_, DZ_FRAME_NOTIFY_TD_CONNECTED, account_id);
+            platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_NOTIFY_TD_CONNECTED,
+                                         account_id);
         } else {
-            platform::write_ext_inst_raw(event_writer_, DZ_FRAME_NOTIFY_TD_DISCONNECTED,
+            platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_NOTIFY_TD_DISCONNECTED,
                                          account_id);
         }
         SPDLOG_INFO("health broadcast | account={} health={}", account_id,

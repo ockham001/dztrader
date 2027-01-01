@@ -4,8 +4,8 @@
 #include <spdlog/spdlog.h>
 #include <magic_enum/magic_enum.hpp>
 
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/frame_codec.h>
@@ -31,10 +31,11 @@ void MdApi::report_config() {
     // 失败原因通过 NOTIFY_UI 传达 (错误级别弹窗), 清前端 pending 只需回 RTN (旧值)。
     try {
         platform::write_ext_inst_json_obj(
-            event_writer_, DZ_FRAME_RTN_MD_CONFIG, name_,
+            event_writer_, dztrader::FRAME_RTN_MD_CONFIG, name_,
             dztrader::platform::ctp_config_to_safe_json(ctp_md_config_.config()));
     } catch (const Exception& e) {
-        SPDLOG_ERROR("rtn_config failed | err_code={} msg=\"{}\"", e.code(), e.what());
+        SPDLOG_ERROR("rtn_config failed | err_code={} msg=\"{}\"", static_cast<int32_t>(e.code()),
+                     e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("rtn_config failed | error=\"{}\"", e.what());
     }
@@ -104,7 +105,7 @@ void MdApi::apply_config_change(const dztrader::platform::CtpMdConfigOpReq& req)
     }
     SPDLOG_INFO("config updated | op={}", magic_enum::enum_name(req.op));
 
-    // 成功路径必须上报 DZ_FRAME_RTN_MD_CONFIG, 让 dzweb 镜像更新
+    // 成功路径必须上报 dztrader::FRAME_RTN_MD_CONFIG, 让 dzweb 镜像更新
     report_config();
 }
 

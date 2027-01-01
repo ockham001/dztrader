@@ -81,7 +81,7 @@ protected:
 
     /// 辅助: 写 JSON 帧到 writer, 从 reader 读回构造 FrameView
     /// 返回 reader 读到的帧指针 (next_frame)
-    const std::byte* write_and_read_frame(DzFrameType type,
+    const std::byte* write_and_read_frame(dztrader::FrameType type,
                                           std::string_view inst_id,
                                           const nlohmann::json& payload) {
         write_ext_inst_json_obj(*writer_, type, inst_id, payload);
@@ -165,7 +165,8 @@ TEST_F(SubscriptionManagerTest, QueryUnsuccessfulMode) {
 
     // Write QUERY frame, read back, pass to manager
     nlohmann::json req = {{"query", "unsuccessful"}};
-    auto* query_frame = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+    auto* query_frame =
+        write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
     ASSERT_NE(query_frame, nullptr);
     FrameView view(query_frame);
     sm_->handle_query_md_subscriptions(view);
@@ -174,7 +175,7 @@ TEST_F(SubscriptionManagerTest, QueryUnsuccessfulMode) {
     auto* rtn_frame = reader_->next_frame();
     ASSERT_NE(rtn_frame, nullptr);
     FrameView rtn_view(rtn_frame);
-    EXPECT_EQ(rtn_view.type(), DZ_FRAME_RTN_MD_SUBSCRIPTIONS);
+    EXPECT_EQ(rtn_view.type(), dztrader::FRAME_RTN_MD_SUBSCRIPTIONS);
     EXPECT_STREQ(rtn_view.ext_inst_id(),
                  "test_md");  // 契约 md-subscription: instance_id = 行情进程名
     auto rsp = nlohmann::json::parse(reinterpret_cast<const char*>(rtn_view.ext_inst_payload()),
@@ -202,7 +203,8 @@ TEST_F(SubscriptionManagerTest, QueryTruncation) {
     // All NotRequested -> all "unsuccessful"
 
     nlohmann::json req = {{"query", "unsuccessful"}};
-    auto* query_frame = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+    auto* query_frame =
+        write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
     ASSERT_NE(query_frame, nullptr);
     FrameView view(query_frame);
     sm_->handle_query_md_subscriptions(view);
@@ -225,7 +227,7 @@ TEST_F(SubscriptionManagerTest, QueryErrorResponses) {
     // unknown_query
     {
         nlohmann::json req = {{"query", "invalid_mode"}};
-        auto* f = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+        auto* f = write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
         ASSERT_NE(f, nullptr);
         sm_->handle_query_md_subscriptions(FrameView(f));
         auto* rtn = reader_->next_frame();
@@ -241,7 +243,7 @@ TEST_F(SubscriptionManagerTest, QueryErrorResponses) {
     // missing_query_or_instruments
     {
         nlohmann::json req = nlohmann::json::object();
-        auto* f = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+        auto* f = write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
         ASSERT_NE(f, nullptr);
         sm_->handle_query_md_subscriptions(FrameView(f));
         auto* rtn = reader_->next_frame();
@@ -256,7 +258,7 @@ TEST_F(SubscriptionManagerTest, QueryErrorResponses) {
     // ambiguous_query (both query and instruments)
     {
         nlohmann::json req = {{"query", "unsuccessful"}, {"instruments", {"IF2506"}}};
-        auto* f = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+        auto* f = write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
         ASSERT_NE(f, nullptr);
         sm_->handle_query_md_subscriptions(FrameView(f));
         auto* rtn = reader_->next_frame();
@@ -272,8 +274,9 @@ TEST_F(SubscriptionManagerTest, QueryErrorResponses) {
     {
         // Write raw non-JSON bytes as frame payload
         const char* bad = "not valid json";
-        dztrader::platform::write_ext_inst_raw(*writer_, DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md",
-                                               reinterpret_cast<const std::byte*>(bad), 14);
+        dztrader::platform::write_ext_inst_raw(*writer_, dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS,
+                                               "test_md", reinterpret_cast<const std::byte*>(bad),
+                                               14);
         auto* f = reader_->next_frame();
         ASSERT_NE(f, nullptr);
         sm_->handle_query_md_subscriptions(FrameView(f));
@@ -292,7 +295,7 @@ TEST_F(SubscriptionManagerTest, QueryErrorResponses) {
 TEST_F(SubscriptionManagerTest, HandleSubscribeReqDecodeFailure) {
     // Write invalid JSON as QUERY frame payload (wrong type for SubscribeReq)
     nlohmann::json bad_req = {{"not_a_field", 123}};
-    auto* f = write_and_read_frame(DZ_FRAME_REQUEST_MD_SUBSCRIBE, "test_md", bad_req);
+    auto* f = write_and_read_frame(dztrader::FRAME_REQUEST_MD_SUBSCRIBE, "test_md", bad_req);
     ASSERT_NE(f, nullptr);
     // Should not throw, should return empty result
     auto result = sm_->handle_subscribe_req(FrameView(f));
@@ -313,7 +316,7 @@ TEST_F(SubscriptionManagerTest, HandleSubscribeReqReplaceTrue) {
                           {"action", 0},  // Subscribe
                           {"replace", true},
                           {"instruments", {"IC2506", "rb2510"}}};
-    auto* f = write_and_read_frame(DZ_FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
+    auto* f = write_and_read_frame(dztrader::FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
     ASSERT_NE(f, nullptr);
     auto result = sm_->handle_subscribe_req(FrameView(f));
     EXPECT_EQ(result.instance_id, "stg.alpha");
@@ -434,7 +437,8 @@ TEST_F(SubscriptionManagerTest, QueryInstrumentsModeSkipsNonString) {
     // string)
     nlohmann::json req = {{"instruments", {"IF2506", 123, "IC2506", true, "NONEXISTENT"}}};
 
-    auto* query_frame = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+    auto* query_frame =
+        write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
     ASSERT_NE(query_frame, nullptr);
     FrameView view(query_frame);
     sm_->handle_query_md_subscriptions(view);
@@ -531,7 +535,7 @@ TEST_F(SubscriptionManagerTest, HandleSubscribeReqReplaceFalseKeepsExisting) {
                           {"action", 0},  // Subscribe
                           {"replace", false},
                           {"instruments", {"IC2506"}}};
-    auto* f = write_and_read_frame(DZ_FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
+    auto* f = write_and_read_frame(dztrader::FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
     ASSERT_NE(f, nullptr);
     auto result = sm_->handle_subscribe_req(FrameView(f));
     EXPECT_EQ(result.instance_id, "stg.alpha");
@@ -554,7 +558,7 @@ TEST_F(SubscriptionManagerTest, HandleSubscribeReqUnsubscribeAction) {
                           {"action", 1},  // Unsubscribe
                           {"replace", false},
                           {"instruments", {"IF2506"}}};
-    auto* f = write_and_read_frame(DZ_FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
+    auto* f = write_and_read_frame(dztrader::FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
     ASSERT_NE(f, nullptr);
     auto result = sm_->handle_subscribe_req(FrameView(f));
     EXPECT_TRUE(result.to_subscribe.empty());
@@ -574,7 +578,7 @@ TEST_F(SubscriptionManagerTest, HandleSubscribeReqUnsubscribeAllAction) {
                           {"action", 2},  // UnsubscribeAll
                           {"replace", false},
                           {"instruments", {"IF2506"}}};
-    auto* f = write_and_read_frame(DZ_FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
+    auto* f = write_and_read_frame(dztrader::FRAME_REQUEST_MD_SUBSCRIBE, "test_md", req);
     ASSERT_NE(f, nullptr);
     auto result = sm_->handle_subscribe_req(FrameView(f));
     EXPECT_TRUE(result.to_subscribe.empty());
@@ -590,7 +594,8 @@ TEST_F(SubscriptionManagerTest, QueryTruncationInstrumentsMode) {
     }
 
     nlohmann::json req = {{"instruments", instruments}};
-    auto* query_frame = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+    auto* query_frame =
+        write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
     ASSERT_NE(query_frame, nullptr);
     sm_->handle_query_md_subscriptions(FrameView(query_frame));
 
@@ -617,7 +622,8 @@ TEST_F(SubscriptionManagerTest, QueryTruncationPendingStage) {
     sm_->mark_pending(instruments);
 
     nlohmann::json req = {{"query", "unsuccessful"}};
-    auto* query_frame = write_and_read_frame(DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
+    auto* query_frame =
+        write_and_read_frame(dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, "test_md", req);
     ASSERT_NE(query_frame, nullptr);
     sm_->handle_query_md_subscriptions(FrameView(query_frame));
 

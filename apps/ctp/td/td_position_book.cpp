@@ -18,7 +18,7 @@
 
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
 
 #include "td/td_api_pure.h"  // td_is_login_lockout_error (#808: 锁号三码命中时改「已停止自动重试」)
@@ -136,7 +136,7 @@ void report_unknown_enum_sink(const UnknownEnumSink& unknown,
         first_of_batch = false;
         if (notify) {
             try {
-                notify(DZ_NOTIFY_ERROR,
+                notify(dztrader::NotifyLevel::Error,
                        std::format("收到未知{}（原始码 {}），已标记为未知并计数", label_zh,
                                    static_cast<int>(info.raw_char)),
                        /*popup=*/false);
@@ -216,29 +216,29 @@ bool PositionBook::is_spread_instrument(const std::string& instrument_id) const 
     auto it = instruments_.find(instrument_id);
     // 合约表未命中 (尚未加载 / 柜台没返回该合约): 按普通合约处理, 不猜 —— 漏判比误判成
     // 组合合约安全 (误判会让一笔真实单腿持仓静默消失).
-    return it != instruments_.end() && it->second.product_class == DZ_PRODUCT_SPREAD;
+    return it != instruments_.end() && it->second.product_class == dztrader::ProductClass::Spread;
 }
 
 void PositionBook::apply_order_update(const ActiveOrderUpdate& upd,
                                       const std::string& exchange_hint) {
     auto* h = ensure_holding(upd.instrument_id, exchange_hint);
     auto ch = h->apply_order(upd);
-    if (ch.long_changed) push_position(*h, DZ_DIRECTION_LONG);
-    if (ch.short_changed) push_position(*h, DZ_DIRECTION_SHORT);
+    if (ch.long_changed) push_position(*h, dztrader::Direction::Long);
+    if (ch.short_changed) push_position(*h, dztrader::Direction::Short);
 }
 
-void PositionBook::apply_trade(const DzTradeReport& trade) {
+void PositionBook::apply_trade(const dztrader::TradeReport& trade) {
     auto* h = ensure_holding(trade.instrument_id, std::string(trade.exchange_id));
     auto ch = h->apply_trade(trade);
-    if (ch.long_changed) push_position(*h, DZ_DIRECTION_LONG);
-    if (ch.short_changed) push_position(*h, DZ_DIRECTION_SHORT);
+    if (ch.long_changed) push_position(*h, dztrader::Direction::Long);
+    if (ch.short_changed) push_position(*h, dztrader::Direction::Short);
 }
 
 void PositionBook::on_day_switch() {
     for (auto& [inst, h] : holdings_) {
         auto ch = h.on_day_switch();
-        if (ch.long_changed) push_position(h, DZ_DIRECTION_LONG);
-        if (ch.short_changed) push_position(h, DZ_DIRECTION_SHORT);
+        if (ch.long_changed) push_position(h, dztrader::Direction::Long);
+        if (ch.short_changed) push_position(h, dztrader::Direction::Short);
     }
 }
 
@@ -246,9 +246,9 @@ void PositionBook::on_day_switch() {
 // 帧与落库
 // ============================================================================
 
-void PositionBook::fill_position_info(DzPositionInfo& pos,
+void PositionBook::fill_position_info(dztrader::PositionInfo& pos,
                                       const PositionHolding& h,
-                                      DzDirection dir) {
+                                      dztrader::Direction dir) {
     const PositionSide& s = h.side(dir);
     copy_string(pos.instrument_id, h.instrument_id().c_str(), true);
     copy_string(pos.exchange_id, h.exchange_id().c_str(), true);
@@ -260,16 +260,16 @@ void PositionBook::fill_position_info(DzPositionInfo& pos,
     pos.frozen_volume = s.frozen();
     pos.price = s.price;
     pos.open_price = s.open_price;
-    pos.date = trading_day_;
+    pos.date = dztrader::Date{trading_day_};
     pos.seq = s.seq;
 }
 
-void PositionBook::push_position(PositionHolding& h, DzDirection dir, bool persist) {
+void PositionBook::push_position(PositionHolding& h, dztrader::Direction dir, bool persist) {
     uint64_t seq = ++seq_counter_;
     h.set_seq(dir, seq);
-    DzPositionInfo pos{};
+    dztrader::PositionInfo pos{};
     fill_position_info(pos, h, dir);
-    platform::write_struct(event_writer_, DZ_FRAME_POSITION_INFO, pos);
+    platform::write_struct(event_writer_, dztrader::FRAME_POSITION_INFO, pos);
     if (persist) {
         persist_.persist_position(pos);
     }
@@ -294,7 +294,7 @@ void PositionBook::pre_freeze_leg(PositionHolding* holding,
     upd.order_ref = normalize_order_ref(order_ref);
     upd.direction = leg.direction;
     upd.effect = leg.position_effect;
-    upd.status = DZ_ORDER_SUBMITTING;  // 已发出、尚无回报
+    upd.status = dztrader::OrderStatus::Submitting;  // 已发出、尚无回报
     upd.volume = leg.volume;
     upd.volume_traded = 0;
     const SideChange ch = holding->apply_pre_freeze(upd);
@@ -320,8 +320,8 @@ void PositionBook::push_freeze_change(PositionHolding& h, const SideChange& chan
     // 冻结是**可观察的业务状态**（契约 td-data-sync §3：任一业务字段变化即取 seq 推帧 +
     // 单行 upsert）。不推帧的话「发单后立刻读 POSITION_INFO 的 frozen_volume」读不到，
     // 本地预冻结的行为既无法验收也无法被策略感知。
-    if (change.long_changed) push_position(h, DZ_DIRECTION_LONG);
-    if (change.short_changed) push_position(h, DZ_DIRECTION_SHORT);
+    if (change.long_changed) push_position(h, dztrader::Direction::Long);
+    if (change.short_changed) push_position(h, dztrader::Direction::Short);
 }
 
 // ============================================================================
@@ -345,7 +345,7 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
     std::unordered_set<PositionQueryKey, PositionQueryKeyHash> group;
     for (const auto& [key, agg] : position_query_agg_) {
         PositionHolding* h = ensure_holding(key.instrument_id, agg.exchange_id);
-        DzDirection dir = static_cast<DzDirection>(key.direction);
+        dztrader::Direction dir = static_cast<dztrader::Direction>(key.direction);
         PositionSideSnapshot snapshot;
         snapshot.volume = agg.volume;
         snapshot.yd_volume = agg.yd;
@@ -359,22 +359,22 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
             ch = h->apply_query_side(dir, snapshot);
         }
         if (ch.long_changed) {
-            push_position(*h, DZ_DIRECTION_LONG);
+            push_position(*h, dztrader::Direction::Long);
             any_change = true;
         }
         if (ch.short_changed) {
-            push_position(*h, DZ_DIRECTION_SHORT);
+            push_position(*h, dztrader::Direction::Short);
             any_change = true;
         }
         group.insert(key);
     }
     for (auto& [inst, h] : holdings_) {
-        for (DzDirection dir : {DZ_DIRECTION_LONG, DZ_DIRECTION_SHORT}) {
+        for (dztrader::Direction dir : {dztrader::Direction::Long, dztrader::Direction::Short}) {
             PositionQueryKey key{inst, static_cast<int8_t>(dir)};
             if (group.contains(key)) continue;
             auto ch = h.apply_query_side(dir, PositionSideSnapshot{});
-            if ((dir == DZ_DIRECTION_LONG && ch.long_changed) ||
-                (dir == DZ_DIRECTION_SHORT && ch.short_changed)) {
+            if ((dir == dztrader::Direction::Long && ch.long_changed) ||
+                (dir == dztrader::Direction::Short && ch.short_changed)) {
                 push_position(h, dir, /*persist=*/false);  // 零帧只推不落库, 行由重灌 DELETE
                 any_gone = true;
             }
@@ -394,15 +394,16 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
     }
     for (auto& [inst, h] : holdings_) {
         auto ch = h.rebuild_active_orders(updates);
-        if (ch.long_changed) push_position(h, DZ_DIRECTION_LONG);
-        if (ch.short_changed) push_position(h, DZ_DIRECTION_SHORT);
+        if (ch.long_changed) push_position(h, dztrader::Direction::Long);
+        if (ch.short_changed) push_position(h, dztrader::Direction::Short);
     }
     // 冻结对账: 活动平仓挂单全量种入后再比对 (首个查询/重连时本地冻结尚未种入,
     // 先比会误报); CTP 冻结总量与本地推导不符仅 WARN (不覆盖, CTP 无今昨拆分).
     for (const auto& [key, agg] : position_query_agg_) {
         auto it = holdings_.find(key.instrument_id);
         if (it == holdings_.end()) continue;
-        int64_t local_frozen = it->second.side(static_cast<DzDirection>(key.direction)).frozen();
+        int64_t local_frozen =
+            it->second.side(static_cast<dztrader::Direction>(key.direction)).frozen();
         if (agg.ctp_frozen != local_frozen) {
             SPDLOG_WARN("td position frozen mismatch | account={} instrument={} ctp={} local={}",
                         account_id_, key.instrument_id, agg.ctp_frozen, local_frozen);
@@ -413,8 +414,8 @@ void PositionBook::apply_position_query(const ReportFilter& report_filter) {
         for (const auto& [key, agg] : position_query_agg_) {
             auto it = holdings_.find(key.instrument_id);
             if (it == holdings_.end()) continue;
-            DzPositionInfo pos{};
-            fill_position_info(pos, it->second, static_cast<DzDirection>(key.direction));
+            dztrader::PositionInfo pos{};
+            fill_position_info(pos, it->second, static_cast<dztrader::Direction>(key.direction));
             position_query_group_.push_back(pos);
         }
         persist_.persist_position_rebuild(std::move(position_query_group_));
@@ -459,7 +460,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
             if (auto ex = instruments_.find(p.InstrumentID); ex != instruments_.end()) {
                 volume_multiple = ex->second.volume_multiple;
             }
-            const std::optional<DzPositionInfo> mapped =
+            const std::optional<dztrader::PositionInfo> mapped =
                 to_dz_position(p, account_id_, trading_day_, volume_multiple);
             // 净持仓('1'): 合法 CTP 枚举, 但持仓记账只有多/空两侧 (查询聚合键 /
             // PositionHolding / positions 唯一键; Net 是回报/展示的兼容口径), 且持仓查询
@@ -472,7 +473,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
                     "volume={}",
                     account_id_, p.InstrumentID, p.Position);
             } else {
-                const DzPositionInfo& pos = *mapped;
+                const dztrader::PositionInfo& pos = *mapped;
                 // TodayPosition 越界 = 柜台坏数据: 映射层已按契约 td-data-sync §3 夹取并
                 // 派生非负 yd, 这里补 WARN 留证 (映射层保持纯函数, 不自己记日志). 判据直接
                 // 用映射结果与原始字段的差异, 不重复夹取边界; 带方向使同合约多空两行可区分.
@@ -487,7 +488,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
                 // 这一行丢掉——那会让本轮快照看起来「这个合约空了」，apply_position_query
                 // 会把它的已知持仓清零（幽灵空仓, ADR 0045 决策 3 判定的最危险形态）。
                 // 读不懂的一行等价于本轮快照不可信: 整轮不应用, 保留上次已知快照。
-                if (pos.direction == DZ_DIRECTION_UNKNOWN) {
+                if (pos.direction == dztrader::Direction::Unknown) {
                     UnknownEnumSink unknown;
                     unknown.add(kUnknownCategoryDirection, p.PosiDirection);
                     report_unknown_enum_sink(unknown, account_id_, unknown_enum_counts_,
@@ -917,19 +918,22 @@ bool PositionBook::handle_detail_response(const OnRspQryInvestorPositionDetailFi
             const std::string instrument_id = trim_ctp_field(d.InstrumentID);
             const std::string trade_id = trim_ctp_field(d.TradeID);
             const std::string open_date_text = trim_ctp_field(d.OpenDate);
-            const int32_t open_date = parse_ctp_date(open_date_text.c_str());
+            const dztrader::Date open_date = parse_ctp_date(open_date_text.c_str());
             const std::string trading_day_text = trim_ctp_field(d.TradingDay);
             if (instrument_id.empty()) {
                 mark_unusable("empty_instrument");
             } else if (trade_id.empty()) {
                 mark_unusable("empty_trade_id");
-            } else if (trading_day_ <= 0 || open_date == DZ_DATE_NA || open_date > trading_day_) {
+            } else if (trading_day_ <= 0 || open_date == dztrader::Date::INVALID ||
+                       open_date.days_since_epoch() > trading_day_) {
                 mark_unusable("invalid_open_date");
             } else {
                 bool row_ok = true;
                 if (!trading_day_text.empty()) {
-                    const int32_t detail_trading_day = parse_ctp_date(trading_day_text.c_str());
-                    if (detail_trading_day != DZ_DATE_NA && detail_trading_day != trading_day_) {
+                    const dztrader::Date detail_trading_day =
+                        parse_ctp_date(trading_day_text.c_str());
+                    if (detail_trading_day != dztrader::Date::INVALID &&
+                        detail_trading_day.days_since_epoch() != trading_day_) {
                         mark_unusable("trading_day_mismatch");
                         row_ok = false;
                     }
@@ -939,19 +943,19 @@ bool PositionBook::handle_detail_response(const OnRspQryInvestorPositionDetailFi
                     row_ok = false;
                 }
                 if (row_ok) {
-                    DzDirection direction = DZ_DIRECTION_UNKNOWN;
+                    dztrader::Direction direction = dztrader::Direction::Unknown;
                     if (d.Direction == THOST_FTDC_D_Buy) {
-                        direction = DZ_DIRECTION_LONG;
+                        direction = dztrader::Direction::Long;
                     } else if (d.Direction == THOST_FTDC_D_Sell) {
-                        direction = DZ_DIRECTION_SHORT;
+                        direction = dztrader::Direction::Short;
                     }
-                    if (direction == DZ_DIRECTION_UNKNOWN) {
+                    if (direction == dztrader::Direction::Unknown) {
                         mark_unusable("unknown_direction");
                     } else {
                         PositionDetailRow row;
                         row.instrument_id = instrument_id;
                         row.direction = static_cast<int8_t>(direction);
-                        row.open_date = open_date;
+                        row.open_date = open_date.days_since_epoch();
                         row.trade_id = trade_id;
                         row.hedge_flag = d.HedgeFlag;
                         row.trade_type = d.TradeType;

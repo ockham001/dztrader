@@ -11,7 +11,7 @@
 
 #include "td_stats.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -40,24 +40,27 @@ void expect_values(const TdStatsCounter& counter,
 // ===== 未成交状态判定（契约 rest §2.9.5）=====
 
 TEST(TdStatusUnfilledTest, OnlySubmittingNotTradedPartTradedCountAsUnfilled) {
-    EXPECT_TRUE(td_status_unfilled(DZ_ORDER_SUBMITTING));
-    EXPECT_TRUE(td_status_unfilled(DZ_ORDER_NOT_TRADED));
-    EXPECT_TRUE(td_status_unfilled(DZ_ORDER_PART_TRADED));
-    EXPECT_FALSE(td_status_unfilled(DZ_ORDER_ALL_TRADED));
-    EXPECT_FALSE(td_status_unfilled(DZ_ORDER_CANCELLED));
-    EXPECT_FALSE(td_status_unfilled(DZ_ORDER_REJECTED));
+    EXPECT_TRUE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::Submitting)));
+    EXPECT_TRUE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::NotTraded)));
+    EXPECT_TRUE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::PartTraded)));
+    EXPECT_FALSE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::AllTraded)));
+    EXPECT_FALSE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::Cancelled)));
+    EXPECT_FALSE(td_status_unfilled(static_cast<int>(dztrader::OrderStatus::Rejected)));
 }
 
 /// 判定（`td_status_unfilled`）与枚举（`td_unfilled_statuses`）必须同源：
 /// SQL 侧只消费枚举集合绑定 `IN (?,?,?)`，若两者漂移，重算口径与增量口径就会分家。
-/// 穷举 DzOrderStatus 全部取值断言「在集合里 ⟺ 判定为真」，并锁定集合内容。
+/// 穷举 dztrader::OrderStatus 全部取值断言「在集合里 ⟺ 判定为真」，并锁定集合内容。
 TEST(TdStatusUnfilledTest, EnumeratedSetAndPredicateAgreeOnEveryStatus) {
     // #581：新终态 `PART_TRADED_CANCELLED` 必须**不在**未成交集合里（它与判定函数同源，
     // 穷举断言两者等价；新增状态值只改一处时这条会红）。
-    constexpr int kAllStatuses[] = {
-        DZ_ORDER_SUBMITTING,           DZ_ORDER_NOT_TRADED, DZ_ORDER_PART_TRADED,
-        DZ_ORDER_ALL_TRADED,           DZ_ORDER_CANCELLED,  DZ_ORDER_REJECTED,
-        DZ_ORDER_PART_TRADED_CANCELLED};
+    constexpr int kAllStatuses[] = {static_cast<int>(dztrader::OrderStatus::Submitting),
+                                    static_cast<int>(dztrader::OrderStatus::NotTraded),
+                                    static_cast<int>(dztrader::OrderStatus::PartTraded),
+                                    static_cast<int>(dztrader::OrderStatus::AllTraded),
+                                    static_cast<int>(dztrader::OrderStatus::Cancelled),
+                                    static_cast<int>(dztrader::OrderStatus::Rejected),
+                                    static_cast<int>(dztrader::OrderStatus::PartTradedCancelled)};
     const std::span<const int> set = td_unfilled_statuses();
 
     for (const int status : kAllStatuses) {
@@ -67,9 +70,14 @@ TEST(TdStatusUnfilledTest, EnumeratedSetAndPredicateAgreeOnEveryStatus) {
     }
     // 集合内容明确锁定（三个未成交状态，且不多不少）。
     ASSERT_EQ(set.size(), 3U);
-    EXPECT_NE(std::find(set.begin(), set.end(), DZ_ORDER_SUBMITTING), set.end());
-    EXPECT_NE(std::find(set.begin(), set.end(), DZ_ORDER_NOT_TRADED), set.end());
-    EXPECT_NE(std::find(set.begin(), set.end(), DZ_ORDER_PART_TRADED), set.end());
+    EXPECT_NE(
+        std::find(set.begin(), set.end(), static_cast<int>(dztrader::OrderStatus::Submitting)),
+        set.end());
+    EXPECT_NE(std::find(set.begin(), set.end(), static_cast<int>(dztrader::OrderStatus::NotTraded)),
+              set.end());
+    EXPECT_NE(
+        std::find(set.begin(), set.end(), static_cast<int>(dztrader::OrderStatus::PartTraded)),
+        set.end());
 }
 
 // ===== 4 值口径（契约 rest §2.9.5）=====
@@ -82,23 +90,24 @@ TEST(TdStatsCounterTest, FreshCounterIsAllZero) {
 TEST(TdStatsCounterTest, NewUnfilledOrderAddsBothTotalAndUnfilled) {
     TdStatsCounter counter;
     // 一笔 5 手未成交委托：total = 1 笔 / 5 手；unfilled 同（已成交 0）。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, /*order_id=*/1, /*volume=*/5, /*volume_traded=*/0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), /*order_id=*/1,
+                  /*volume=*/5, /*volume_traded=*/0);
     expect_values(counter, 1, 5, 1, 5);
 }
 
 TEST(TdStatsCounterTest, NewTerminalOrdersCountTowardTotalButNotUnfilled) {
     TdStatsCounter counter;
     // 契约 rest §2.9.5：total 含撤单、废单。全成 / 撤单 / 废单都是终态，不进未成交口径。
-    counter.apply("ACC1", DZ_ORDER_ALL_TRADED, 1, 3, 3);
-    counter.apply("ACC1", DZ_ORDER_CANCELLED, 2, 4, 0);
-    counter.apply("ACC1", DZ_ORDER_REJECTED, 3, 2, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::AllTraded), 1, 3, 3);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Cancelled), 2, 4, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Rejected), 3, 2, 0);
     expect_values(counter, 3, 9, 0, 0);
 }
 
 TEST(TdStatsCounterTest, TotalAggregatesAcrossOnlineAccounts) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 2, 0);
-    counter.apply("ACC2", DZ_ORDER_NOT_TRADED, 2, 3, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 2, 0);
+    counter.apply("ACC2", static_cast<int>(dztrader::OrderStatus::NotTraded), 2, 3, 0);
     expect_values(counter, 2, 5, 2, 5);
 }
 
@@ -106,55 +115,55 @@ TEST(TdStatsCounterTest, TotalAggregatesAcrossOnlineAccounts) {
 
 TEST(TdStatsCounterTest, PartialFillReducesUnfilledVolumeOnly) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
     // 成交 2 手：total 不变，未成交剩余量 5 → 3，笔数仍算一笔未成交。
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 5, 2);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 5, 2);
     expect_values(counter, 1, 5, 1, 3);
 }
 
 TEST(TdStatsCounterTest, CancelAfterPartialFillLeavesUnfilledSet) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 5, 2);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 5, 2);
     // 撤单：未成交这笔退出未成交集合（-1 笔、剩余 3 手清零）；total 不变（含撤单）。
-    counter.apply("ACC1", DZ_ORDER_CANCELLED, 1, 5, 2);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Cancelled), 1, 5, 2);
     expect_values(counter, 1, 5, 0, 0);
 }
 
 TEST(TdStatsCounterTest, AllTradedLeavesUnfilledSet) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 2, 0);
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 2, 1);
-    counter.apply("ACC1", DZ_ORDER_ALL_TRADED, 1, 2, 2);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 2, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 2, 1);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::AllTraded), 1, 2, 2);
     expect_values(counter, 1, 2, 0, 0);
 }
 
 TEST(TdStatsCounterTest, RepeatedSameStateIsIdempotent) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
     // 同一状态重复应用（幂等，契约 rest §2.9.5 的设计依据）：delta = 0。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
     expect_values(counter, 1, 5, 1, 5);
 }
 
 TEST(TdStatsCounterTest, RepeatedPartialFillStateIsIdempotent) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 5, 3);
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 5, 3);
-    counter.apply("ACC1", DZ_ORDER_PART_TRADED, 1, 5, 3);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 5, 3);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 5, 3);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::PartTraded), 1, 5, 3);
     expect_values(counter, 1, 5, 1, 2);
 }
 
 TEST(TdStatsCounterTest, TerminalOrderLeavingActiveSetIsNoLongerCountedAsUnfilled) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 4, 0);
-    counter.apply("ACC1", DZ_ORDER_CANCELLED, 1, 4, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 4, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Cancelled), 1, 4, 0);
     expect_values(counter, 1, 4, 0, 0);
     // 终态之后同一 order_id 再到一帧：该 order_id 已在水位内 ⇒ 见过的委托，不得重复计入
     // total（ADR 0050）。终态不回退，也不重新进未成交集合。
-    counter.apply("ACC1", DZ_ORDER_CANCELLED, 1, 4, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Cancelled), 1, 4, 0);
     expect_values(counter, 1, 4, 0, 0);
 }
 
@@ -166,22 +175,22 @@ TEST(TdStatsCounterTest, TerminalOrderLeavingActiveSetIsNoLongerCountedAsUnfille
 /// 它仍是见过的委托，四个计数器都不变。
 TEST(TdStatsCounterTest, AveragePriceRefreshFrameForTerminalOrderDoesNotDoubleCountTotal) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 5, 0);
-    counter.apply("ACC1", DZ_ORDER_ALL_TRADED, 1, 5, 5);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 5, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::AllTraded), 1, 5, 5);
     expect_values(counter, 1, 5, 0, 0);
     // 均价刷新帧：同一 order_id，终态不变（新 seq 由调用方按 seq 水位放行，这里只测水位判据）。
-    counter.apply("ACC1", DZ_ORDER_ALL_TRADED, 1, 5, 5);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::AllTraded), 1, 5, 5);
     expect_values(counter, 1, 5, 0, 0);
 }
 
 TEST(TdStatsCounterTest, ActiveSetIsPerAccountSoSameOrderIdIsNotMerged) {
     TdStatsCounter counter;
     // order_id 只在账户内唯一：两个账户的同号委托是两笔。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 7, 1, 0);
-    counter.apply("ACC2", DZ_ORDER_NOT_TRADED, 7, 2, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 7, 1, 0);
+    counter.apply("ACC2", static_cast<int>(dztrader::OrderStatus::NotTraded), 7, 2, 0);
     expect_values(counter, 2, 3, 2, 3);
     // ACC2 的迁移只影响 ACC2 的那一笔。
-    counter.apply("ACC2", DZ_ORDER_PART_TRADED, 7, 2, 1);
+    counter.apply("ACC2", static_cast<int>(dztrader::OrderStatus::PartTraded), 7, 2, 1);
     expect_values(counter, 2, 3, 2, 2);
 }
 
@@ -189,29 +198,30 @@ TEST(TdStatsCounterTest, ActiveSetIsPerAccountSoSameOrderIdIsNotMerged) {
 
 TEST(TdStatsCounterTest, ResetOverwritesValuesAndRebuildsActiveSetFromSnapshot) {
     TdStatsCounter counter;
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 2, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 2, 0);
     expect_values(counter, 1, 2, 1, 2);
 
     TdStatsSnapshot snapshot;
     snapshot.values = TdStatsValues{
         .total_orders = 10, .total_volume = 20, .unfilled_orders = 3, .unfilled_volume = 4};
-    snapshot.active.push_back(TdStatsActiveOrder{.account_id = "ACC2",
-                                                 .order_id = 7,
-                                                 .status = DZ_ORDER_NOT_TRADED,
-                                                 .volume = 5,
-                                                 .volume_traded = 0});
+    snapshot.active.push_back(
+        TdStatsActiveOrder{.account_id = "ACC2",
+                           .order_id = 7,
+                           .status = static_cast<int>(dztrader::OrderStatus::NotTraded),
+                           .volume = 5,
+                           .volume_traded = 0});
     snapshot.watermarks = {{"ACC2", 99}};
     snapshot.max_order_ids = {{"ACC2", 7}};
     counter.reset(snapshot);
     expect_values(counter, 10, 20, 3, 4);
 
     // 快照里的活动委托按「已在活动表」处理：只做剩余量差量，不重复计入 total。
-    counter.apply("ACC2", DZ_ORDER_PART_TRADED, 7, 5, 2);
+    counter.apply("ACC2", static_cast<int>(dztrader::OrderStatus::PartTraded), 7, 5, 2);
     expect_values(counter, 10, 20, 3, 2);
 
     // 旧活动表已被覆盖；快照里 ACC1 没有 `order_id` 水位（缺失 = 0）→ order 1 越过水位，
     // 按真新委托计入。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 2, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 2, 0);
     expect_values(counter, 11, 22, 4, 4);
 }
 
@@ -220,17 +230,18 @@ TEST(TdStatsCounterTest, ResetDropsNonUnfilledSeedsFromActiveSet) {
     snapshot.values = TdStatsValues{.total_orders = 1, .total_volume = 5};
     snapshot.max_order_ids = {{"ACC1", 1}};
     // 查询侧只应产出未成交行；即便喂入终态行也不进活动表（唯一判据 td_status_unfilled）。
-    snapshot.active.push_back(TdStatsActiveOrder{.account_id = "ACC1",
-                                                 .order_id = 1,
-                                                 .status = DZ_ORDER_CANCELLED,
-                                                 .volume = 5,
-                                                 .volume_traded = 5});
+    snapshot.active.push_back(
+        TdStatsActiveOrder{.account_id = "ACC1",
+                           .order_id = 1,
+                           .status = static_cast<int>(dztrader::OrderStatus::Cancelled),
+                           .volume = 5,
+                           .volume_traded = 5});
     TdStatsCounter counter;
     counter.reset(snapshot);
     expect_values(counter, 1, 5, 0, 0);
     // 终态委托不在活动表、且 order_id 在 DB 水位内 ⇒ 后续帧是「见过的委托」，
     // 不重复计 total，也不把未成交口径重新塞回集合（终态不回退）。
-    counter.apply("ACC1", DZ_ORDER_CANCELLED, 1, 5, 5);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::Cancelled), 1, 5, 5);
     expect_values(counter, 1, 5, 0, 0);
 }
 
@@ -245,15 +256,15 @@ TEST(TdStatsCounterTest, ResetInitializesOrderIdWatermarkFromSnapshot) {
     expect_values(counter, 2, 8, 0, 0);
 
     // 终态委托的均价刷新帧（order_id = 水位）：见过的委托，无口径变化。
-    counter.apply("ACC1", DZ_ORDER_ALL_TRADED, 10, 5, 5);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::AllTraded), 10, 5, 5);
     expect_values(counter, 2, 8, 0, 0);
 
     // 越过水位 ⇒ 真新委托。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 11, 3, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 11, 3, 0);
     expect_values(counter, 3, 11, 1, 3);
 
     // 另一账户的水位独立（order_id 只在账户内唯一）。
-    counter.apply("ACC2", DZ_ORDER_NOT_TRADED, 11, 2, 0);
+    counter.apply("ACC2", static_cast<int>(dztrader::OrderStatus::NotTraded), 11, 2, 0);
     expect_values(counter, 4, 13, 2, 5);
 }
 
@@ -269,7 +280,7 @@ TEST(TdStatsCounterTest, WatermarkIsZeroWithoutRecordAndOnlyResetWritesIt) {
     EXPECT_EQ(counter.watermark("ACC_UNKNOWN"), 0U);
 
     // 增量不推进水位（契约 td-data-sync §2 第 4 条：只准用 DB 查得的 W）。
-    counter.apply("ACC1", DZ_ORDER_NOT_TRADED, 1, 1, 0);
+    counter.apply("ACC1", static_cast<int>(dztrader::OrderStatus::NotTraded), 1, 1, 0);
     EXPECT_EQ(counter.watermark("ACC1"), 7U);
 }
 

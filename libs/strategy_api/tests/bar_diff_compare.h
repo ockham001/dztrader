@@ -46,7 +46,8 @@ static_assert(std::is_trivially_copyable_v<dztrader::bar::Bar>,
 
 /// @brief Bar 全部公开字段的比较表（顺序即逐字段比较顺序）
 inline constexpr std::array<BarFieldSpec, 14> BAR_FIELDS = {{
-    {"date", false, [](const auto& bar) { return static_cast<int64_t>(bar.date); }, nullptr},
+    {"date", false,
+     [](const auto& bar) { return static_cast<int64_t>(bar.date.days_since_epoch()); }, nullptr},
     {"begin_sec", false, [](const auto& bar) { return static_cast<int64_t>(bar.begin_sec); },
      nullptr},
     {"last_tick_sec", false,

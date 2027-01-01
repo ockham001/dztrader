@@ -9,31 +9,34 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
 
 /// @brief 开盘竞价窗口内的墙钟秒（08:59:10 / 08:59:20 / 08:59:30）
-constexpr DzTime CLOCK_08_59_10 = 8 * 3600 + 59 * 60 + 10;
-constexpr DzTime CLOCK_08_59_20 = 8 * 3600 + 59 * 60 + 20;
-constexpr DzTime CLOCK_08_59_30 = 8 * 3600 + 59 * 60 + 30;
+constexpr dztrader::Time CLOCK_08_59_10{8 * 3600 + 59 * 60 + 10};
+constexpr dztrader::Time CLOCK_08_59_20{8 * 3600 + 59 * 60 + 20};
+constexpr dztrader::Time CLOCK_08_59_30{8 * 3600 + 59 * 60 + 30};
 /// @brief 场内时刻：09:00:20（09:00 桶内）与 09:01:00（下一分钟桶）
-constexpr DzTime CLOCK_09_00_20 = 9 * 3600 + 20;
-constexpr DzTime CLOCK_09_01_00 = 9 * 3600 + 60;
+constexpr dztrader::Time CLOCK_09_00_20{9 * 3600 + 20};
+constexpr dztrader::Time CLOCK_09_01_00{9 * 3600 + 60};
 /// @brief 商品多小节表的竞价与场内时刻
-constexpr DzTime CLOCK_20_59_40 = 20 * 3600 + 59 * 60 + 40;  // 夜盘开盘竞价窗口内
-constexpr DzTime CLOCK_09_29_00 = 9 * 3600 + 29 * 60;        // 早盘开盘竞价窗口内
-constexpr DzTime CLOCK_09_30_00 = 9 * 3600 + 30 * 60;        // 早盘开市
-constexpr DzTime CLOCK_14_59_00 = 14 * 3600 + 59 * 60;       // 午盘收盘竞价窗口内
-constexpr DzTime CLOCK_15_00_00 = 15 * 3600;                 // 午盘小节末端/收盘竞价端点
+constexpr dztrader::Time CLOCK_20_59_40{20 * 3600 + 59 * 60 + 40};  // 夜盘开盘竞价窗口内
+constexpr dztrader::Time CLOCK_09_29_00{9 * 3600 + 29 * 60};        // 早盘开盘竞价窗口内
+constexpr dztrader::Time CLOCK_09_30_00{9 * 3600 + 30 * 60};        // 早盘开市
+constexpr dztrader::Time CLOCK_14_59_00{14 * 3600 + 59 * 60};       // 午盘收盘竞价窗口内
+constexpr dztrader::Time CLOCK_15_00_00{15 * 3600};                 // 午盘小节末端/收盘竞价端点
 /// @brief 窗口优先与窗口外判定用时刻
-constexpr DzTime CLOCK_10_00_00 = 10 * 3600;
-constexpr DzTime CLOCK_11_10_00 = 11 * 3600 + 10 * 60;
-constexpr DzTime CLOCK_12_00_00 = 12 * 3600;
-constexpr DzTime CLOCK_13_00_00 = 13 * 3600;
+constexpr dztrader::Time CLOCK_10_00_00{10 * 3600};
+constexpr dztrader::Time CLOCK_11_10_00{11 * 3600 + 10 * 60};
+constexpr dztrader::Time CLOCK_12_00_00{12 * 3600};
+constexpr dztrader::Time CLOCK_13_00_00{13 * 3600};
 
 /// @brief 交易日内秒（tick 的 last_tick_sec 口径）
-constexpr int32_t tsec_of(DzTime clock) { return TradingTime::from_clock(clock); }
+constexpr int32_t tsec_of(dztrader::Time clock) { return TradingTime::from_clock(clock); }
+/// @brief 便捷重载：墙钟秒数显式构造成 `dztrader::Time`（ADR 0101 决策 10 去掉隐式转换）
+constexpr int32_t tsec_of(int32_t clock_secs) { return tsec_of(dztrader::Time{clock_secs}); }
 
 /// @brief 断言一次事件的类型、竞价相位与 bar 身份（桶起点 / 最后 tick 时刻）
 void expect_event(const BarEvent& event,
@@ -169,8 +172,8 @@ TEST_F(IntradayBarAuctionTest, AuctionTicksAreSubjectToDataGuards) {
     // 交易日内秒倒退：out_of_order
     builder_.on_tick(make_tick(CLOCK_08_59_10, 103.0, 12, 1236.0, 9));
     // 非法价格：跳过且不计数
-    builder_.on_tick(
-        make_tick(CLOCK_08_59_20 + 20, std::numeric_limits<double>::quiet_NaN(), 12, 1236.0, 9));
+    builder_.on_tick(make_tick(CLOCK_08_59_20.add_seconds(20),
+                               std::numeric_limits<double>::quiet_NaN(), 12, 1236.0, 9));
 
     ASSERT_EQ(sink_.events.size(), 2U);  // 只有首笔的事件，被丢弃的 tick 不产生回调
     EXPECT_EQ(sink_.events[0].kind, EventKind::Open);
@@ -191,9 +194,9 @@ TEST_F(IntradayBarAuctionTest, AuctionTicksAreSubjectToDataGuards) {
 
 /// @brief 竞价窗口端点含：窗口起始秒接受、前一秒丢弃；窗口结束秒仍归竞价
 TEST_F(IntradayBarAuctionTest, AuctionWindowBoundsAreInclusive) {
-    constexpr DzTime CLOCK_08_58_59 = 8 * 3600 + 58 * 60 + 59;  // 窗口前一秒
-    constexpr DzTime CLOCK_08_59_00 = 8 * 3600 + 59 * 60;       // 窗口起始秒
-    constexpr DzTime CLOCK_08_59_59 = 8 * 3600 + 59 * 60 + 59;  // 窗口结束秒
+    constexpr dztrader::Time CLOCK_08_58_59{8 * 3600 + 58 * 60 + 59};  // 窗口前一秒
+    constexpr dztrader::Time CLOCK_08_59_00{8 * 3600 + 59 * 60};       // 窗口起始秒
+    constexpr dztrader::Time CLOCK_08_59_59{8 * 3600 + 59 * 60 + 59};  // 窗口结束秒
 
     builder_.on_tick(make_tick(CLOCK_08_58_59, 100.0, 10, 1000.0, 7));  // 不在窗口/小节内
     EXPECT_FALSE(builder_.has_current_bar());
@@ -215,7 +218,7 @@ TEST_F(IntradayBarAuctionTest, AuctionWindowBoundsAreInclusive) {
 
 /// @brief 跨交易日：新交易日夜盘竞价窗口首笔 close 旧日末根、open 新日首根并 update
 TEST_F(IntradayBarAuctionTest, NextTradingDayAuctionClosesPreviousDayBarAndOpensNewDay) {
-    constexpr DzDate NEXT_TRADING_DAY = TRADING_DAY + 1;
+    constexpr dztrader::Date NEXT_TRADING_DAY = TRADING_DAY.add_days(1);
 
     builder_.on_tick(make_tick(CLOCK_15_00_00, 100.0, 100, 10000.0, 7, TRADING_DAY));
     ASSERT_EQ(sink_.events.size(), 2U);  // D 日末根 open + update
@@ -246,14 +249,14 @@ TEST_F(IntradayBarAuctionTest, NextTradingDayAuctionClosesPreviousDayBarAndOpens
 /// @brief tick 流在竞价窗口内结束：最后一根 bar 保持 forming、不产生 close（惰性收盘）
 TEST_F(IntradayBarAuctionTest, StreamEndingInsideAuctionWindowLeavesLastBarForming) {
     builder_.on_tick(make_tick(CLOCK_15_00_00, 100.0, 100, 10000.0, 7, TRADING_DAY));
-    builder_.on_tick(make_tick(CLOCK_08_59_20, 101.0, 130, 13130.0, 8, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(CLOCK_08_59_20, 101.0, 130, 13130.0, 8, TRADING_DAY.add_days(1)));
 
     EXPECT_EQ(count_events(sink_, EventKind::Open), 2);
     EXPECT_EQ(count_events(sink_, EventKind::Close), 1);  // 只关闭了 D 日末根
     EXPECT_EQ(count_events(sink_, EventKind::Update), 2);
     ASSERT_TRUE(builder_.has_current_bar());
     EXPECT_FALSE(builder_.current_bar().is_final);
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder_.current_bar().volume, 130);  // 新日累计基准归零
 }
 
@@ -451,7 +454,8 @@ TEST(IntradayBarAuctionOnlyStreamTest, ConsecutiveAuctionOnlyDaysEmitCompleteSeq
     // 超过旧实现待补发队列容量（MAX_AUCTIONS）的天数：证明已无队列/溢出路径
     constexpr int32_t kDays = TradingSessionTable::MAX_AUCTIONS + 2;
     for (int32_t day_offset = 0; day_offset < kDays; ++day_offset) {
-        builder.on_tick(make_tick(CLOCK_08_59_20, 100.0, 10, 1000.0, 7, TRADING_DAY + day_offset));
+        builder.on_tick(
+            make_tick(CLOCK_08_59_20, 100.0, 10, 1000.0, 7, TRADING_DAY.add_days(day_offset)));
     }
 
     EXPECT_EQ(count_events(sink, EventKind::Open), kDays);       // 每天恰好一次 open
@@ -468,12 +472,12 @@ TEST(IntradayBarAuctionOnlyStreamTest, ConsecutiveAuctionOnlyDaysEmitCompleteSeq
     EXPECT_EQ(sink.events[2].bar.date, TRADING_DAY);
     EXPECT_TRUE(sink.events[2].bar.is_final);
     expect_event(sink.events[3], EventKind::Open, true, TSEC_09_00, tsec_of(CLOCK_08_59_20));
-    EXPECT_EQ(sink.events[3].bar.date, TRADING_DAY + 1);
+    EXPECT_EQ(sink.events[3].bar.date, TRADING_DAY.add_days(1));
     expect_event(sink.events[4], EventKind::Update, true, TSEC_09_00, tsec_of(CLOCK_08_59_20));
     EXPECT_EQ(sink.events[4].bar.volume, 10);  // 新日累计基准归零
 
     EXPECT_EQ(sink.events.back().kind, EventKind::Update);
-    EXPECT_EQ(sink.events.back().bar.date, TRADING_DAY + kDays - 1);
+    EXPECT_EQ(sink.events.back().bar.date, TRADING_DAY.add_days(kDays - 1));
     EXPECT_FALSE(builder.current_bar().is_final);
     const BarBuilderStats stats = builder.stats();
     EXPECT_EQ(stats.out_of_session, 0U);

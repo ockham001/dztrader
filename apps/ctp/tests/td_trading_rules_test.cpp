@@ -30,7 +30,7 @@ namespace dztrader::ctp {
 namespace {
 
 /// 便捷构造：把元素列表变成一层配置（顺序表已写完 = `auto_sequence` 有值）。
-TradingRulesLayer layer_with_sequence(std::vector<DzPositionEffect> sequence) {
+TradingRulesLayer layer_with_sequence(std::vector<dztrader::PositionEffect> sequence) {
     TradingRulesLayer layer;
     layer.auto_sequence = std::move(sequence);
     return layer;
@@ -46,8 +46,8 @@ TradingRulesLayer layer_with_limits(std::optional<std::int32_t> volume,
 }
 
 /// 把 `AutoSequence` 还原成便于断言的 vector（断言失败信息可读）。
-std::vector<DzPositionEffect> sequence_of(const AutoSequence& sequence) {
-    std::vector<DzPositionEffect> out;
+std::vector<dztrader::PositionEffect> sequence_of(const AutoSequence& sequence) {
+    std::vector<dztrader::PositionEffect> out;
     for (std::size_t i = 0; i < sequence.size; ++i) {
         out.push_back(sequence.elements[i]);
     }
@@ -72,10 +72,10 @@ TEST(TradingRulesTest, NoLayerConfiguredUsesFactoryDefaultSequence) {
     const ResolvedRules* rules = snapshot->resolve("IF", "IF2606");
     ASSERT_NE(rules, nullptr);
     // 手写期望：[平昨, 平今, 开仓]（ADR 0069 决策 4）。
-    EXPECT_EQ(
-        sequence_of(rules->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                       DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(rules->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseYesterday,
+                                                     dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
     // 阈值默认 0 = 不检查（ADR 0068 决策 9：写错方向 = 上线即对所有账户拒单）。
     EXPECT_EQ(rules->max_order_volume, 0);
     EXPECT_EQ(rules->max_order_value, 0.0);
@@ -96,8 +96,8 @@ TEST(TradingRulesTest, ProductConfiguringOneFieldInheritsOtherFieldsFromGlobal) 
     // 用户场景（AC 原文）：全局配好整套规则，品种层只想改「单笔手数上限」。
     // 若用结构体默认值表达「没写」，品种层这唯一一项会把顺序表静默清零 → AUTO 全部拒单。
     TradingRulesLayer global;
-    global.auto_sequence =
-        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN};
+    global.auto_sequence = std::vector<dztrader::PositionEffect>{
+        dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::Open};
     global.max_order_volume = 10;
     global.max_order_value = 2'000'000.0;
 
@@ -111,9 +111,9 @@ TEST(TradingRulesTest, ProductConfiguringOneFieldInheritsOtherFieldsFromGlobal) 
     // 品种层写了的手数上限生效……
     EXPECT_EQ(rules->max_order_volume, 5);
     // ……其余字段继承全局层，**不被清零**。
-    EXPECT_EQ(
-        sequence_of(rules->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(rules->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
     EXPECT_EQ(rules->max_order_value, 2'000'000.0);
 }
 
@@ -125,9 +125,9 @@ TEST(TradingRulesTest, InstrumentOverridesProductWhichOverridesGlobal) {
     TradingRulesLayerMap products;
     TradingRulesLayer product;
     product.max_order_volume = 50;  // 覆盖全局
-    product.auto_sequence =
-        std::vector<DzPositionEffect>{// 覆盖全局（全局没配，等于补全局空位）
-                                      DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN};
+    product.auto_sequence = std::vector<dztrader::PositionEffect>{
+        // 覆盖全局（全局没配，等于补全局空位）
+        dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::Open};
     products["IF"] = product;
 
     TradingRulesLayerMap instruments;
@@ -140,27 +140,27 @@ TEST(TradingRulesTest, InstrumentOverridesProductWhichOverridesGlobal) {
     ASSERT_NE(rules, nullptr);
     EXPECT_EQ(rules->max_order_volume, 20);          // 合约层胜出
     EXPECT_EQ(rules->max_order_value, 5'000'000.0);  // 三层都没写 → 全局
-    EXPECT_EQ(
-        sequence_of(rules->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(rules->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseYesterday,
+                                                     dztrader::PositionEffect::Open}));
 
     // 同品种的另一个合约只受品种层与全局层影响。
     const ResolvedRules* other = snapshot->resolve("IF", "IF2612");
     ASSERT_NE(other, nullptr);
     EXPECT_EQ(other->max_order_volume, 50);
-    EXPECT_EQ(
-        sequence_of(other->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(other->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseYesterday,
+                                                     dztrader::PositionEffect::Open}));
 
     // 别的品种只看全局层。
     const ResolvedRules* rb = snapshot->resolve("rb", "rb2701");
     ASSERT_NE(rb, nullptr);
     EXPECT_EQ(rb->max_order_volume, 100);
     // 全局没配顺序表 → 出厂默认（不是「被品种层的表影响」）。
-    EXPECT_EQ(
-        sequence_of(rb->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                       DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(rb->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseYesterday,
+                                                     dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
 }
 
 TEST(TradingRulesTest, ExplicitZeroIsNotAbsent) {
@@ -182,18 +182,18 @@ TEST(TradingRulesTest, ExplicitEmptySequenceOverridesInsteadOfFallingBackToDefau
     // 「写了空表」不是「没写」：它必须覆盖上层并被原样保留，让配置校验（#581）能把非法配置
     // 判出来。若这里静默回落到出厂默认，用户配的空表就成了「悄悄按默认顺序下单」。
     TradingRulesLayer global =
-        layer_with_sequence({DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN});
+        layer_with_sequence({dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::Open});
     TradingRulesLayerMap products;
-    products["IF"].auto_sequence = std::vector<DzPositionEffect>{};  // 显式空数组
+    products["IF"].auto_sequence = std::vector<dztrader::PositionEffect>{};  // 显式空数组
 
     const auto snapshot = make_snapshot(global, products);
     const ResolvedRules* rules = snapshot->resolve("IF", "IF2606");
     ASSERT_NE(rules, nullptr);
     EXPECT_EQ(rules->order_plan_rules.auto_sequence.size, 0);
     // 而其它品种仍用全局层。
-    EXPECT_EQ(
-        sequence_of(snapshot->resolve("rb", "rb2701")->order_plan_rules.auto_sequence),
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(sequence_of(snapshot->resolve("rb", "rb2701")->order_plan_rules.auto_sequence),
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
 }
 
 // ============================================================================
@@ -275,8 +275,8 @@ TEST(TradingRulesTest, ResolvingOtherInstrumentsDoesNotMutateExistingBlocks) {
 
 TEST(TradingRulesLayerJsonTest, RoundTripsConfiguredFieldsAndOmitsUnsetOnes) {
     TradingRulesLayer layer;
-    layer.auto_sequence =
-        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN};
+    layer.auto_sequence = std::vector<dztrader::PositionEffect>{
+        dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::Open};
     layer.max_order_volume = 7;
 
     const nlohmann::json j = trading_rules_layer_to_json(layer);
@@ -288,9 +288,9 @@ TEST(TradingRulesLayerJsonTest, RoundTripsConfiguredFieldsAndOmitsUnsetOnes) {
     TradingRulesLayer parsed;
     trading_rules_layer_from_json(j, parsed);
     ASSERT_TRUE(parsed.auto_sequence.has_value());
-    EXPECT_EQ(
-        *parsed.auto_sequence,
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(*parsed.auto_sequence,
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseYesterday,
+                                                     dztrader::PositionEffect::Open}));
     EXPECT_EQ(*parsed.max_order_volume, 7);
     EXPECT_FALSE(parsed.max_order_value.has_value());
 }
@@ -396,7 +396,7 @@ TEST(TradingRulesValidateTest, AutoSequenceSemanticRulesRejectedAtConfigWriteTim
     // 为什么这条用例必须有：配置期拒绝是 `validate_trading_rules_layer` 里的一个分支，
     // 若有人把它删掉，规划层仍会 fail-closed 拒单（运行时），所有其它用例照样绿——
     // 只有本用例能证明「写入期就拒了、坏配置进不了盘」。
-    const auto layer_with = [](std::vector<DzPositionEffect> seq) {
+    const auto layer_with = [](std::vector<dztrader::PositionEffect> seq) {
         TradingRulesLayer layer;
         layer.auto_sequence = std::move(seq);
         return layer;
@@ -405,39 +405,41 @@ TEST(TradingRulesValidateTest, AutoSequenceSemanticRulesRejectedAtConfigWriteTim
     // 五条非法配置（票面 AC 的「五条」= 决策 3 的四条规则展开，空表与两种不以开仓结尾各算一条）：
     EXPECT_TRUE(validate_trading_rules_layer(layer_with({})).has_value())
         << "empty sequence must be rejected";
-    EXPECT_TRUE(
-        validate_trading_rules_layer(layer_with({DZ_POSITION_EFFECT_CLOSE_TODAY})).has_value())
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({dztrader::PositionEffect::CloseToday}))
+                    .has_value())
         << "a sequence not ending with Open must be rejected";
-    EXPECT_TRUE(validate_trading_rules_layer(
-                    layer_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY}))
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({dztrader::PositionEffect::CloseYesterday,
+                                                         dztrader::PositionEffect::CloseToday}))
                     .has_value())
         << "two close elements without a trailing Open must be rejected";
-    EXPECT_TRUE(validate_trading_rules_layer(
-                    layer_with({DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                DZ_POSITION_EFFECT_OPEN}))
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({dztrader::PositionEffect::CloseToday,
+                                                         dztrader::PositionEffect::CloseToday,
+                                                         dztrader::PositionEffect::Open}))
                     .has_value())
         << "duplicate elements must be rejected";
-    EXPECT_TRUE(validate_trading_rules_layer(
-                    layer_with({DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE_TODAY}))
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({dztrader::PositionEffect::Open,
+                                                         dztrader::PositionEffect::CloseToday}))
                     .has_value())
         << "Open outside the last position must be rejected";
 
     // 四种合法配置 + `[开仓]`（ADR 0069 决策 3 的可执行规则允许空前缀）必须通过。
-    for (const auto& legal : {std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN},
-                              {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN},
-                              {DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
-                              {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
-                               DZ_POSITION_EFFECT_OPEN},
-                              {DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                               DZ_POSITION_EFFECT_OPEN}}) {
+    for (const auto& legal :
+         {std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::Open},
+          {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::Open},
+          {dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::Open},
+          {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+           dztrader::PositionEffect::Open},
+          {dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::CloseYesterday,
+           dztrader::PositionEffect::Open}}) {
         EXPECT_FALSE(validate_trading_rules_layer(layer_with(legal)).has_value())
             << "a legal sequence must pass config-time validation";
     }
 
     // 超长（> 3）同样由写入期拒绝：`AutoSequence` 是定长 3，装不下的配置不能静默截断。
-    EXPECT_TRUE(validate_trading_rules_layer(
-                    layer_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}))
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({dztrader::PositionEffect::CloseYesterday,
+                                                         dztrader::PositionEffect::CloseToday,
+                                                         dztrader::PositionEffect::CloseYesterday,
+                                                         dztrader::PositionEffect::Open}))
                     .has_value())
         << "a sequence longer than AutoSequence::kMaxElements must be rejected";
 }

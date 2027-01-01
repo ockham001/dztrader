@@ -22,7 +22,7 @@
 #include <dztrader/core/exception.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
 #include <dztrader/tdstore/trade_db.h>
@@ -48,8 +48,9 @@
 
 namespace {
 
-/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数 (DzDate)
-DzDate day(int y, int m, int d) {
+/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数（C ABI 的 `int32_t date` 参数与 DB 的
+/// `int32_t` 日期列；`Date` 到线上整数的换算在此显式完成）
+int32_t day(int y, int m, int d) {
     return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
 }
 
@@ -85,7 +86,7 @@ protected:
     /// 建行情库（master 建库门面）并写一条合约（rb2601 / price_tick=0.5）
     void create_market_db() {
         (void)dztrader::marketstore::ensure_market_db(std::filesystem::path(market_db_path()));
-        auto database = dztrader::db::Database::open(
+        auto database = dztrader::db::DatabaseBackend::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path()}}},
             dztrader::db::market_schemas());
         auto session = database->session();
@@ -104,8 +105,8 @@ protected:
     }
 
     /// 查询委托: 恰好一行 order_id=1001（列序 2 = order_id，见 C API 列承诺）
-    static bool query_single_order(DzDatabase* db) {
-        DzResultSet* rs = dz_db_query_order(db, "A", nullptr, day(2026, 9, 1));
+    static bool query_single_order(dztrader::Database* db) {
+        dztrader::ResultSet* rs = dz_db_query_order(db, "A", nullptr, day(2026, 9, 1));
         const bool ok = rs != nullptr && dz_resultset_status(rs) == 0 && dz_resultset_next(rs) &&
                         dz_resultset_get_int64(rs, 2) == 1001 && !dz_resultset_next(rs);
         if (rs != nullptr) {
@@ -115,8 +116,8 @@ protected:
     }
 
     /// 查询合约: rb2601 的 price_tick=0.5
-    static bool query_single_instrument(DzDatabase* db) {
-        DzResultSet* rs = dz_db_query_instruments(db, "rb2601", "instrument_id,price_tick");
+    static bool query_single_instrument(dztrader::Database* db) {
+        dztrader::ResultSet* rs = dz_db_query_instruments(db, "rb2601", "instrument_id,price_tick");
         const bool ok = rs != nullptr && dz_resultset_status(rs) == 0 &&
                         dz_resultset_column_count(rs) == 2 && dz_resultset_next(rs) &&
                         std::string(dz_resultset_get_string(rs, 0)) == "rb2601" &&
@@ -159,7 +160,7 @@ protected:
             FAIL() << "cross-domain collection must be rejected before query | collection="
                    << collection;
         } catch (const dztrader::Exception& e) {
-            EXPECT_EQ(DZ_EC_DB_QUERY_FAILED, e.code()) << "collection=" << collection;
+            EXPECT_EQ(dztrader::ErrorCode::DbQueryFailed, e.code()) << "collection=" << collection;
             EXPECT_NE(std::string::npos, std::string(e.what()).find("collection not registered"))
                 << e.what();
         }
@@ -170,7 +171,7 @@ protected:
 
 // AC1: 无参入口返回空句柄——不打开任何库、不要求库存在、不创建文件。
 TEST_F(DbHandleLazyTest, OpenLazyDoesNotOpenAnyLibrary) {
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     // 两个库都还不存在也能拿到句柄 = 打开入口没有连任何库；db 目录仍为空 = 没建任何文件。
     EXPECT_FALSE(std::filesystem::exists(trade_db_path()));
@@ -181,7 +182,7 @@ TEST_F(DbHandleLazyTest, OpenLazyDoesNotOpenAnyLibrary) {
 
 // AC2: 第一次访问某域时才打开对应库——句柄打开之后才建库，首个查询仍能看到。
 TEST_F(DbHandleLazyTest, FirstAccessAfterOpenSeesNewlyCreatedLibraries) {
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     // 句柄打开时两个库都还不存在；若实现在 open 时就建立连接，下面的查询必然失败。
     create_trade_db();
@@ -195,11 +196,11 @@ TEST_F(DbHandleLazyTest, FirstAccessAfterOpenSeesNewlyCreatedLibraries) {
 // 委托查询照常成功，行情域查询明确失败。
 TEST_F(DbHandleLazyTest, DomainsAreIndependent) {
     create_trade_db();
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_TRUE(query_single_order(db)) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_instruments(db, nullptr, nullptr));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
     // 行情域打开失败没有污染交易域
     EXPECT_TRUE(query_single_order(db)) << dz_errmsg();
     dz_db_close(db);
@@ -207,30 +208,30 @@ TEST_F(DbHandleLazyTest, DomainsAreIndependent) {
 
 // 空槽访问失败是「数据源不可用」，不是参数错误；错误码与既有入口同语义。
 TEST_F(DbHandleLazyTest, MissingLibraryFailsWithOpenError) {
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_order(db, "A", nullptr, day(2026, 9, 1)));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
     EXPECT_EQ(nullptr, dz_db_query_instruments(db, nullptr, nullptr));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
     dz_db_close(db);
 }
 
 // 失败是逐句柄的（ADR 0074 Consequences）：同一句柄不重试，新句柄可恢复。
 TEST_F(DbHandleLazyTest, FailedDomainIsRememberedPerHandle) {
-    DzDatabase* failed = dz_db_open();
+    dztrader::Database* failed = dz_db_open();
     ASSERT_NE(nullptr, failed) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_order(failed, "A", nullptr, day(2026, 9, 1)));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
 
     create_trade_db();  // 库在首次失败之后才出现
     // 同一句柄不再重试：错误被逐句柄记住（重试要新开句柄）
     EXPECT_EQ(nullptr, dz_db_query_order(failed, "A", nullptr, day(2026, 9, 1)));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
     dz_db_close(failed);
 
     // 失败不跨句柄共享：新句柄重新尝试即成功
-    DzDatabase* fresh = dz_db_open();
+    dztrader::Database* fresh = dz_db_open();
     ASSERT_NE(nullptr, fresh) << dz_errmsg();
     EXPECT_TRUE(query_single_order(fresh)) << dz_errmsg();
     dz_db_close(fresh);
@@ -271,7 +272,7 @@ TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
     // 句柄的真实连接只认自己那份：跨域查询在查询前失败，不会落到 SQL
     create_trade_db();
     create_market_db();
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     dztrader::db::Session& trade_db_session = dztrader::strategy_api_internal::trade_session(*db);
     dztrader::db::Session& market_db_session = dztrader::strategy_api_internal::market_session(*db);
@@ -284,7 +285,7 @@ TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
 TEST_F(DbHandleLazyTest, CloseReleasesAllOpenedLibraries) {
     create_trade_db();
     create_market_db();
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     ASSERT_TRUE(query_single_order(db)) << dz_errmsg();
     ASSERT_TRUE(query_single_instrument(db)) << dz_errmsg();
@@ -323,7 +324,7 @@ TEST_F(DbHandleLazyTest, ConcurrentHandlesAreIndependent) {
     threads.reserve(kThreads);
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&failures] {
-            DzDatabase* db = dz_db_open();
+            dztrader::Database* db = dz_db_open();
             if (db == nullptr) {
                 ++failures;
                 return;

@@ -50,7 +50,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dztrader/data_type.h>  // DzPositionEffect
+#include <dztrader/types.h>  // dztrader::PositionEffect
 
 #include "td/td_order_plan.h"  // AutoSequence / OrderPlanRules（内嵌，勿重复定义）
 
@@ -76,7 +76,7 @@ namespace dztrader::ctp {
 /// 字段的覆盖**（回到继承，总则 §8「`null` 默认非法」的显式例外，仅规则补丁支持）——
 /// 没有这条就永远无法把某字段「改回继承」，只能删整层。
 struct TradingRulesLayer {
-    std::optional<std::vector<DzPositionEffect>> auto_sequence;
+    std::optional<std::vector<dztrader::PositionEffect>> auto_sequence;
     std::optional<std::int32_t> max_order_volume;
     std::optional<double> max_order_value;
 
@@ -97,13 +97,14 @@ using TradingRulesLayerMap = std::map<std::string, TradingRulesLayer>;
 
 /// AUTO 顺序表的元素名（JSON 用，与 `apps/webui/td_row_json.cpp` 的开平名字一致）。
 /// 顺序表只允许这三种元素（ADR 0069 决策 1），因此 `Close` 不在此列。
-[[nodiscard]] inline const char* auto_sequence_element_name(DzPositionEffect effect) noexcept {
+[[nodiscard]] inline const char* auto_sequence_element_name(
+    dztrader::PositionEffect effect) noexcept {
     switch (effect) {
-        case DZ_POSITION_EFFECT_OPEN:
+        case dztrader::PositionEffect::Open:
             return "Open";
-        case DZ_POSITION_EFFECT_CLOSE_TODAY:
+        case dztrader::PositionEffect::CloseToday:
             return "CloseToday";
-        case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
+        case dztrader::PositionEffect::CloseYesterday:
             return "CloseYesterday";
         default:
             // 顺序表只允许三种元素（ADR 0069 决策 1）；其余取值不该出现在配置里，由写入口径
@@ -115,17 +116,17 @@ using TradingRulesLayerMap = std::map<std::string, TradingRulesLayer>;
 /// 解析 AUTO 顺序表元素名。未知名字返回 `false`（**不猜**：静默回退成某个开平等于改写
 /// 交易意图）。
 [[nodiscard]] inline bool parse_auto_sequence_element(std::string_view name,
-                                                      DzPositionEffect* out) noexcept {
+                                                      dztrader::PositionEffect* out) noexcept {
     if (name == "Open") {
-        *out = DZ_POSITION_EFFECT_OPEN;
+        *out = dztrader::PositionEffect::Open;
         return true;
     }
     if (name == "CloseToday") {
-        *out = DZ_POSITION_EFFECT_CLOSE_TODAY;
+        *out = dztrader::PositionEffect::CloseToday;
         return true;
     }
     if (name == "CloseYesterday") {
-        *out = DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+        *out = dztrader::PositionEffect::CloseYesterday;
         return true;
     }
     return false;
@@ -141,7 +142,7 @@ using TradingRulesLayerMap = std::map<std::string, TradingRulesLayer>;
     nlohmann::json j = nlohmann::json::object();
     if (layer.auto_sequence.has_value()) {
         nlohmann::json seq = nlohmann::json::array();
-        for (const DzPositionEffect effect : *layer.auto_sequence) {
+        for (const dztrader::PositionEffect effect : *layer.auto_sequence) {
             const char* name = auto_sequence_element_name(effect);
             if (name[0] == '\0') {
                 // 只可能来自代码缺陷（写入口径已拒绝非法元素）：写进上报 payload 会让
@@ -222,14 +223,14 @@ inline void trading_rules_layer_from_json(const nlohmann::json& j, TradingRulesL
                 throw nlohmann::json::type_error::create(
                     302, "auto_sequence must be an array of element names", nullptr);
             }
-            std::vector<DzPositionEffect> sequence;
+            std::vector<dztrader::PositionEffect> sequence;
             sequence.reserve(it->size());
             for (const auto& element : *it) {
                 if (!element.is_string()) {
                     throw nlohmann::json::type_error::create(
                         302, "auto_sequence element must be a string", nullptr);
                 }
-                DzPositionEffect effect = DZ_POSITION_EFFECT_UNKNOWN;
+                dztrader::PositionEffect effect = dztrader::PositionEffect::Unknown;
                 if (!parse_auto_sequence_element(element.get_ref<const std::string&>(), &effect)) {
                     // 未知元素名 = 配置非法。静默丢弃会让「我配了平今」变成「没配」，而
                     // 交易顺序的默认值方向与之相反（ADR 0069 决策 4）。
@@ -398,7 +399,7 @@ private:
     /// 去重键：显式列出参与比较的字段（**不比较结构体字节**——padding 未定义，逐字节比较
     /// 会把内容相同的块判成不同）。
     struct Key {
-        std::array<DzPositionEffect, AutoSequence::kMaxElements> elements{};
+        std::array<dztrader::PositionEffect, AutoSequence::kMaxElements> elements{};
         std::uint8_t size = 0;
         bool risk_enabled = false;
         std::int32_t max_order_volume = 0;

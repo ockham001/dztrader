@@ -60,7 +60,7 @@ void create_md_channel(const std::filesystem::path& shm_dir) {
 class TradeApiTest : public ::testing::Test {
 protected:
     std::string home_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     /// dz_init 后创建, 定位其后: 可观察 SDK 写出的全部帧 (Reader 无默认构造, 用 optional)
     std::optional<Reader> probe_;
 
@@ -85,14 +85,14 @@ protected:
     }
 
     /// 从 probe reader 读取下一帧并断言为 basic struct 帧, 返回 payload 指针 (非拥有)
-    const void* read_next_basic(DzFrameType type) {
+    const void* read_next_basic(dztrader::FrameType type) {
         const std::byte* frame = probe_->next_frame();
         if (frame == nullptr) {
             return nullptr;
         }
         const auto view = dztrader::shm::FrameView(frame);
         EXPECT_EQ(view.type(), type);
-        return frame + sizeof(DzFrameHeader);
+        return frame + sizeof(dztrader::FrameHeader);
     }
 
     /// 排空本策略信号量的残留计数: 通道写帧 (notify_subscribers) 与告警都会 notify
@@ -114,10 +114,11 @@ protected:
         const uint64_t page_size = meta->page_size();
         const uint64_t offset = meta->next_write_pos()->load() % page_size;
         // 帧长 = 帧头 + data_size; 结束时 nwp 距页尾恰好 8 字节 (不足一帧帧头)
-        const uint64_t filler_size = page_size - offset - sizeof(DzFrameHeader) - 8;
+        const uint64_t filler_size = page_size - offset - sizeof(dztrader::FrameHeader) - 8;
         ASSERT_EQ(filler_size % 8, 0u);
         MultiWriter writer = MultiWriter::create(meta, "trade_test_page_filler");
-        std::byte* raw = writer.open_frame(DZ_FRAME_NOTIFY_UI, static_cast<uint32_t>(filler_size));
+        std::byte* raw =
+            writer.open_frame(dztrader::FRAME_NOTIFY_UI, static_cast<uint32_t>(filler_size));
         ASSERT_NE(raw, nullptr);
         writer.close_frame();
         const uint64_t nwp = meta->next_write_pos()->load();
@@ -136,26 +137,29 @@ protected:
 // ── 成功路径: payload 正确落帧 ──
 
 TEST_F(TradeApiTest, PlaceOrderWritesOrderReq) {
-    const DzOrderId id = dz_place_order(ctx_, "CTP001", "IF2401", DZ_DIRECTION_LONG, DZ_PRICE_LIMIT,
-                                        1234.5, 2, DZ_POSITION_EFFECT_OPEN);
+    const dztrader::OrderId id =
+        dz_place_order(ctx_, "CTP001", "IF2401", static_cast<int8_t>(dztrader::Direction::Long),
+                       static_cast<int8_t>(dztrader::PriceType::Limit), 1234.5, 2,
+                       static_cast<int8_t>(dztrader::PositionEffect::Open));
     ASSERT_GE(id, 0);
-    const auto* req = static_cast<const DzOrderReq*>(read_next_basic(DZ_FRAME_TD_ORDER_REQ));
+    const auto* req =
+        static_cast<const dztrader::OrderReq*>(read_next_basic(dztrader::FRAME_TD_ORDER_REQ));
     ASSERT_NE(req, nullptr);
     EXPECT_EQ(req->order_id, id);
     EXPECT_STREQ(req->strategy_id, dz_strategy_id(ctx_));
     EXPECT_STREQ(req->account_id, "CTP001");
     EXPECT_STREQ(req->instrument_id, "IF2401");
-    EXPECT_EQ(req->direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(req->price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(req->direction, dztrader::Direction::Long);
+    EXPECT_EQ(req->price_type, dztrader::PriceType::Limit);
     EXPECT_DOUBLE_EQ(req->price, 1234.5);
     EXPECT_EQ(req->volume, 2);
-    EXPECT_EQ(req->position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(req->position_effect, dztrader::PositionEffect::Open);
 }
 
 TEST_F(TradeApiTest, CancelOrderWritesOrderCancelReq) {
     ASSERT_TRUE(dz_cancel_order(ctx_, "CTP001", 42));
-    const auto* req =
-        static_cast<const DzOrderCancelReq*>(read_next_basic(DZ_FRAME_TD_ORDER_CANCEL_REQ));
+    const auto* req = static_cast<const dztrader::OrderCancelReq*>(
+        read_next_basic(dztrader::FRAME_TD_ORDER_CANCEL_REQ));
     ASSERT_NE(req, nullptr);
     EXPECT_EQ(req->order_id, 42);
     EXPECT_STREQ(req->account_id, "CTP001");
@@ -163,8 +167,8 @@ TEST_F(TradeApiTest, CancelOrderWritesOrderCancelReq) {
 
 TEST_F(TradeApiTest, SetLogicalPositionWritesFrame) {
     ASSERT_TRUE(dz_set_logical_position(ctx_, "CTP001", "IF2401", 3));
-    const auto* pos =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* pos = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(pos, nullptr);
     EXPECT_STREQ(pos->account_id, "CTP001");
     EXPECT_STREQ(pos->instrument_id, "IF2401");
@@ -173,11 +177,11 @@ TEST_F(TradeApiTest, SetLogicalPositionWritesFrame) {
 }
 
 TEST_F(TradeApiTest, SetLogicalPositionLargeVolumeRoundTrip) {
-    // 逻辑持仓为聚合量 (DzLargeVolume): 超过 int32 上限的值必须原样写入帧
-    constexpr DzLargeVolume kNetVolume = 5'000'000'000;
+    // 逻辑持仓为聚合量 (dztrader::LargeVolume): 超过 int32 上限的值必须原样写入帧
+    constexpr dztrader::LargeVolume kNetVolume = 5'000'000'000;
     ASSERT_TRUE(dz_set_logical_position(ctx_, "CTP001", "IF2401", kNetVolume));
-    const auto* pos =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* pos = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(pos, nullptr);
     EXPECT_EQ(pos->net_volume, kNetVolume);
 }
@@ -186,8 +190,8 @@ TEST_F(TradeApiTest, SetLogicalPositionWildcardZeroesNetVolume) {
     // 契约 strategy: account/instrument 为空串表示通配, net_volume 忽略并固定为 0;
     // 非通配字段与 strategy_id 必须原样保留
     ASSERT_TRUE(dz_set_logical_position(ctx_, "", "IF2401", 5));
-    const auto* account_wildcard =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* account_wildcard = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(account_wildcard, nullptr);
     EXPECT_EQ(account_wildcard->net_volume, 0);
     EXPECT_STREQ(account_wildcard->account_id, "");
@@ -195,8 +199,8 @@ TEST_F(TradeApiTest, SetLogicalPositionWildcardZeroesNetVolume) {
     EXPECT_STREQ(account_wildcard->strategy_id, dz_strategy_id(ctx_));
 
     ASSERT_TRUE(dz_set_logical_position(ctx_, "CTP001", nullptr, -2));
-    const auto* instrument_wildcard =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* instrument_wildcard = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(instrument_wildcard, nullptr);
     EXPECT_EQ(instrument_wildcard->net_volume, 0);
     EXPECT_STREQ(instrument_wildcard->account_id, "CTP001");
@@ -205,37 +209,38 @@ TEST_F(TradeApiTest, SetLogicalPositionWildcardZeroesNetVolume) {
 
     // 双通配 (NULL/NULL): 仍写帧, net_volume 置 0
     ASSERT_TRUE(dz_set_logical_position(ctx_, nullptr, nullptr, 7));
-    const auto* both_wildcard =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* both_wildcard = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(both_wildcard, nullptr);
     EXPECT_EQ(both_wildcard->net_volume, 0);
     EXPECT_STREQ(both_wildcard->strategy_id, dz_strategy_id(ctx_));
 
     // 非通配负值原样保留
     ASSERT_TRUE(dz_set_logical_position(ctx_, "CTP001", "IF2401", -4));
-    const auto* explicit_pos =
-        static_cast<const DzLogicalPosition*>(read_next_basic(DZ_FRAME_SET_LOGICAL_POSITION));
+    const auto* explicit_pos = static_cast<const dztrader::LogicalPosition*>(
+        read_next_basic(dztrader::FRAME_SET_LOGICAL_POSITION));
     ASSERT_NE(explicit_pos, nullptr);
     EXPECT_EQ(explicit_pos->net_volume, -4);
 }
 
 TEST_F(TradeApiTest, QueryAccountStatusWritesBasicFrame) {
     ASSERT_TRUE(dz_query_account_status(ctx_, "CTP001"));
-    const auto* req =
-        static_cast<const DzAccountStatusReq*>(read_next_basic(DZ_FRAME_TD_QUERY_ACCOUNT_STATUS));
+    const auto* req = static_cast<const dztrader::AccountStatusReq*>(
+        read_next_basic(dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS));
     ASSERT_NE(req, nullptr);
     EXPECT_STREQ(req->account_id, "CTP001");
 }
 
 TEST_F(TradeApiTest, QueryAccountStatusNullMeansAll) {
     ASSERT_TRUE(dz_query_account_status(ctx_, nullptr));
-    const auto* req =
-        static_cast<const DzAccountStatusReq*>(read_next_basic(DZ_FRAME_TD_QUERY_ACCOUNT_STATUS));
+    const auto* req = static_cast<const dztrader::AccountStatusReq*>(
+        read_next_basic(dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS));
     ASSERT_NE(req, nullptr);
     EXPECT_EQ(req->account_id[0], '\0');
 
     ASSERT_TRUE(dz_query_account_status(ctx_, ""));
-    req = static_cast<const DzAccountStatusReq*>(read_next_basic(DZ_FRAME_TD_QUERY_ACCOUNT_STATUS));
+    req = static_cast<const dztrader::AccountStatusReq*>(
+        read_next_basic(dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS));
     ASSERT_NE(req, nullptr);
     EXPECT_EQ(req->account_id[0], '\0');
 }
@@ -246,11 +251,13 @@ TEST_F(TradeApiTest, SecondInitReturnsNullWithAlreadyInitialized) {
     // 失败的重复 init 不得破坏活动会话: 身份与下单能力应保持
     const char* const id_before = dz_strategy_id(ctx_);
     EXPECT_EQ(dz_init(), nullptr);
-    EXPECT_EQ(dz_errcode(), DZ_EC_STRATEGY_ALREADY_INITIALIZED);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::StrategyAlreadyInitialized));
     EXPECT_STREQ(dz_strategy_id(ctx_), id_before);
-    EXPECT_GE(dz_place_order(ctx_, "CTP001", "IF2401", DZ_DIRECTION_LONG, DZ_PRICE_LIMIT, 1, 1,
-                             DZ_POSITION_EFFECT_OPEN),
-              0);
+    EXPECT_GE(
+        dz_place_order(ctx_, "CTP001", "IF2401", static_cast<int8_t>(dztrader::Direction::Long),
+                       static_cast<int8_t>(dztrader::PriceType::Limit), 1, 1,
+                       static_cast<int8_t>(dztrader::PositionEffect::Open)),
+        0);
 }
 
 TEST_F(TradeApiTest, ReleaseNullIsNoOp) {
@@ -258,8 +265,10 @@ TEST_F(TradeApiTest, ReleaseNullIsNoOp) {
     const char* const id_before = dz_strategy_id(ctx_);
     dz_release(nullptr);
     EXPECT_STREQ(dz_strategy_id(ctx_), id_before);
-    const DzOrderId order_id = dz_place_order(ctx_, "CTP001", "IF2401", DZ_DIRECTION_LONG,
-                                              DZ_PRICE_LIMIT, 1, 1, DZ_POSITION_EFFECT_OPEN);
+    const dztrader::OrderId order_id =
+        dz_place_order(ctx_, "CTP001", "IF2401", static_cast<int8_t>(dztrader::Direction::Long),
+                       static_cast<int8_t>(dztrader::PriceType::Limit), 1, 1,
+                       static_cast<int8_t>(dztrader::PositionEffect::Open));
     EXPECT_GE(order_id, 0);
 }
 
@@ -268,8 +277,10 @@ TEST_F(TradeApiTest, ReinitAfterReleaseSucceeds) {
     ctx_ = dz_init();
     ASSERT_NE(ctx_, nullptr);
     // 新句柄应功能正常
-    const DzOrderId order_id = dz_place_order(ctx_, "CTP001", "IF2401", DZ_DIRECTION_LONG,
-                                              DZ_PRICE_LIMIT, 1, 1, DZ_POSITION_EFFECT_OPEN);
+    const dztrader::OrderId order_id =
+        dz_place_order(ctx_, "CTP001", "IF2401", static_cast<int8_t>(dztrader::Direction::Long),
+                       static_cast<int8_t>(dztrader::PriceType::Limit), 1, 1,
+                       static_cast<int8_t>(dztrader::PositionEffect::Open));
     EXPECT_GE(order_id, 0);
 }
 
@@ -301,7 +312,7 @@ TEST_F(TradeApiTest, OutputUiWritesExtInstFrame) {
     const std::byte* frame = probe_->next_frame();
     ASSERT_NE(frame, nullptr);
     const auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_OUTPUT_UI);
+    EXPECT_EQ(view.type(), dztrader::FRAME_OUTPUT_UI);
     EXPECT_STREQ(view.ext_inst_id(), dz_strategy_id(ctx_));
     EXPECT_EQ(view.ext_inst_payload_size(), kText.size());
     EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(view.ext_inst_payload()),
@@ -320,7 +331,7 @@ TEST_F(TradeApiTest, OutputUiTruncatesPayloadAtPageCap) {
     const std::byte* frame = probe_->next_frame();
     ASSERT_NE(frame, nullptr);
     const auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_OUTPUT_UI);
+    EXPECT_EQ(view.type(), dztrader::FRAME_OUTPUT_UI);
     EXPECT_EQ(view.ext_inst_payload_size(), cap);
     // 截断后的 payload 内容 = 原文前缀 (长度与内容同时可观察)
     EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(view.ext_inst_payload()),
@@ -332,7 +343,7 @@ TEST_F(TradeApiTest, OutputUiRejectsPageWithoutPayloadRoom) {
     // 真实通道页容量下限 1MB (shm ChannelMeta::validate_config), cap==0 经公开
     // 入口不可达; 经 api.cpp 的页容量注入点覆盖防御分支: false + BUFFER_TOO_SMALL
     EXPECT_FALSE(dztrader::output_ui_write(ctx_, "x", dztrader::kOutputUiFrameOverhead));
-    EXPECT_EQ(dz_errcode(), DZ_EC_BUFFER_TOO_SMALL);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::BufferTooSmall));
     EXPECT_EQ(probe_->next_frame(), nullptr);  // 拒绝时不得写帧
 
     // 空 payload 不占 payload 空间: len==0 不触发 cap==0 拒绝
@@ -340,47 +351,59 @@ TEST_F(TradeApiTest, OutputUiRejectsPageWithoutPayloadRoom) {
     const std::byte* frame = probe_->next_frame();
     ASSERT_NE(frame, nullptr);
     const auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_OUTPUT_UI);
+    EXPECT_EQ(view.type(), dztrader::FRAME_OUTPUT_UI);
     EXPECT_EQ(view.ext_inst_payload_size(), 0u);
 }
 
 TEST_F(TradeApiTest, QueryBarReturnsNotImplemented) {
     // 归档域未实现: 保留接口但恒失败, 不是"看起来能用"的查询
-    EXPECT_EQ(dz_db_query_bar(nullptr, "IF2401", 60, DZ_ADJUST_NONE, 0, 0), nullptr);
-    EXPECT_EQ(dz_errcode(), DZ_EC_NOT_IMPLEMENTED);
+    EXPECT_EQ(dz_db_query_bar(nullptr, "IF2401", 60,
+                              static_cast<int8_t>(dztrader::AdjustType::None), 0, 0),
+              nullptr);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::NotImplemented));
 }
 
 TEST_F(TradeApiTest, DbCloseIsNoFail) {
     EXPECT_TRUE(dz_db_close(nullptr));  // NULL 安全 no-op
 }
 
-TEST(DzErrstrTest, MapsDbAndNotImplementedCodes) {
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_OPEN_FAILED), "db open failed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_CLOSED), "db closed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_QUERY_FAILED), "db query failed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_WRITE_FAILED), "db write failed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_MIGRATE_FAILED), "db migrate failed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_UNSUPPORTED_BACKEND), "db unsupported backend");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_UNSUPPORTED_CAPABILITY), "db unsupported capability");
-    EXPECT_STREQ(dz_errstr(DZ_EC_DB_TRANSACTION_FAILED), "db transaction failed");
-    EXPECT_STREQ(dz_errstr(DZ_EC_NOT_IMPLEMENTED), "not implemented");
+TEST(ErrstrTest, MapsDbAndNotImplementedCodes) {
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed)),
+                 "db open failed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbClosed)), "db closed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbQueryFailed)),
+                 "db query failed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbWriteFailed)),
+                 "db write failed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbMigrateFailed)),
+                 "db migrate failed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbUnsupportedBackend)),
+                 "db unsupported backend");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbUnsupportedCapability)),
+                 "db unsupported capability");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::DbTransactionFailed)),
+                 "db transaction failed");
+    EXPECT_STREQ(dz_errstr(static_cast<int32_t>(dztrader::ErrorCode::NotImplemented)),
+                 "not implemented");
     EXPECT_STREQ(dz_errstr(-99999), "unknown error");
 }
 
 TEST_F(TradeApiTest, PlaceOrderFailsWhenEventChannelCannotGrow) {
     break_event_channel_page_growth();
     // open_frame 跨页失败 (通道无法扩展): 返回 -1 + 底层错误码, 不写帧
-    EXPECT_EQ(dz_place_order(ctx_, "CTP001", "IF2401", DZ_DIRECTION_LONG, DZ_PRICE_LIMIT, 1, 1,
-                             DZ_POSITION_EFFECT_OPEN),
-              -1);
-    EXPECT_EQ(dz_errcode(), DZ_EC_SHM_OPEN_FAILED);
+    EXPECT_EQ(
+        dz_place_order(ctx_, "CTP001", "IF2401", static_cast<int8_t>(dztrader::Direction::Long),
+                       static_cast<int8_t>(dztrader::PriceType::Limit), 1, 1,
+                       static_cast<int8_t>(dztrader::PositionEffect::Open)),
+        -1);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::ShmOpenFailed));
     EXPECT_EQ(probe_->next_frame(), nullptr);
 }
 
 TEST_F(TradeApiTest, CancelOrderFailsWhenEventChannelCannotGrow) {
     break_event_channel_page_growth();
     EXPECT_FALSE(dz_cancel_order(ctx_, "CTP001", 42));
-    EXPECT_EQ(dz_errcode(), DZ_EC_SHM_OPEN_FAILED);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::ShmOpenFailed));
     EXPECT_EQ(probe_->next_frame(), nullptr);
 }
 

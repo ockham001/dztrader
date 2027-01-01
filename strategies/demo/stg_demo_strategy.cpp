@@ -27,7 +27,7 @@ namespace {
 constexpr std::string_view kOrderUsage = "order <账户> <合约> <价格> <手数> [买|卖]";
 
 /// 行情源名: SDK 不提供查询 API; master 注入 DZTRADER_MD_SOURCE,
-/// dz_init 成功即保证已注入且非空 (缺失/为空返回 DZ_EC_MD_SOURCE_NOT_CONFIGURED)。
+/// dz_init 成功即保证已注入且非空 (缺失/为空返回 dztrader::ErrorCode::MdSourceNotConfigured)。
 const char* md_source_name() {
     const char* const value = std::getenv("DZTRADER_MD_SOURCE");
     return value != nullptr ? value : "";
@@ -108,19 +108,21 @@ std::vector<const char*> to_c_strs(const std::vector<std::string>& strings) {
     return pointers;
 }
 
-std::string format_time(DzTime time, DzSubseconds subseconds) {
+std::string format_time(dztrader::Time time, dztrader::Subseconds subseconds) {
     // 时间字段异常 (负值) 归一为 0, 保证输出格式确定 (演示工具不做时间校验)
-    const int32_t secs = time > 0 ? time : 0;
+    const int32_t raw_time = time.seconds_since_midnight();
+    const int32_t secs = raw_time > 0 ? raw_time : 0;
     const int32_t micros = subseconds > 0 ? subseconds : 0;
     return std::format("{:02d}:{:02d}:{:02d}.{:06d}", secs / 3600, secs % 3600 / 60, secs % 60,
                        micros);
 }
 
-std::string format_date(DzDate date) {
-    if (date <= 0) {
+std::string format_date(dztrader::Date date) {
+    if (!date.is_valid()) {
         return "-";  // 0 = 无有效交易日 (Offline/兜底应答)
     }
-    const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::days{date}}};
+    const std::chrono::year_month_day ymd{
+        std::chrono::sys_days{std::chrono::days{date.days_since_epoch()}}};
     return std::format("{:04d}-{:02d}-{:02d}", static_cast<int>(ymd.year()),
                        static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
 }
@@ -152,11 +154,11 @@ std::string format_grouped2(double value) {
 }
 
 /// 委托/成交/下单句方向词
-const char* direction_name(DzDirection direction) {
+const char* direction_name(dztrader::Direction direction) {
     switch (direction) {
-        case DZ_DIRECTION_LONG:
+        case dztrader::Direction::Long:
             return "买入";
-        case DZ_DIRECTION_SHORT:
+        case dztrader::Direction::Short:
             return "卖出";
         default:
             return "净";
@@ -164,77 +166,77 @@ const char* direction_name(DzDirection direction) {
 }
 
 /// 持仓信息方向词
-const char* position_direction_name(DzDirection direction) {
+const char* position_direction_name(dztrader::Direction direction) {
     switch (direction) {
-        case DZ_DIRECTION_LONG:
+        case dztrader::Direction::Long:
             return "多";
-        case DZ_DIRECTION_SHORT:
+        case dztrader::Direction::Short:
             return "空";
         default:
             return "净";
     }
 }
 
-const char* position_effect_name(DzPositionEffect effect) {
+const char* position_effect_name(dztrader::PositionEffect effect) {
     switch (effect) {
-        case DZ_POSITION_EFFECT_OPEN:
+        case dztrader::PositionEffect::Open:
             return "开仓";
-        case DZ_POSITION_EFFECT_CLOSE:
+        case dztrader::PositionEffect::Close:
             return "平仓";
-        case DZ_POSITION_EFFECT_CLOSE_TODAY:
+        case dztrader::PositionEffect::CloseToday:
             return "平今";
-        case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
+        case dztrader::PositionEffect::CloseYesterday:
             return "平昨";
         default:
             return "自动";
     }
 }
 
-const char* order_status_name(DzOrderStatus status) {
+const char* order_status_name(dztrader::OrderStatus status) {
     switch (status) {
-        case DZ_ORDER_SUBMITTING:
+        case dztrader::OrderStatus::Submitting:
             return "已提交";
-        case DZ_ORDER_NOT_TRADED:
+        case dztrader::OrderStatus::NotTraded:
             return "未成交";
-        case DZ_ORDER_PART_TRADED:
+        case dztrader::OrderStatus::PartTraded:
             return "部分成交";
-        case DZ_ORDER_ALL_TRADED:
+        case dztrader::OrderStatus::AllTraded:
             return "已全部成交";
-        case DZ_ORDER_CANCELLED:
+        case dztrader::OrderStatus::Cancelled:
             return "已撤销";
-        case DZ_ORDER_REJECTED:
+        case dztrader::OrderStatus::Rejected:
             return "已拒单";
         default:
             return "未知";
     }
 }
 
-const char* price_type_name(DzPriceType price_type) {
+const char* price_type_name(dztrader::PriceType price_type) {
     switch (price_type) {
-        case DZ_PRICE_LIMIT:
+        case dztrader::PriceType::Limit:
             return "限价";
-        case DZ_PRICE_MARKET:
+        case dztrader::PriceType::Market:
             return "市价";
-        case DZ_PRICE_STOP:
+        case dztrader::PriceType::Stop:
             return "止损";
-        case DZ_PRICE_FAK:
+        case dztrader::PriceType::Fak:
             return "FAK";
-        case DZ_PRICE_FOK:
+        case dztrader::PriceType::Fok:
             return "FOK";
-        case DZ_PRICE_RFQ:
+        case dztrader::PriceType::Rfq:
             return "询价";
         default:
             return "未知";
     }
 }
 
-const char* account_state_name(DzAccountState state) {
+const char* account_state_name(dztrader::AccountState state) {
     switch (state) {
-        case DZ_ACCOUNT_OFFLINE:
+        case dztrader::AccountState::Offline:
             return "离线";
-        case DZ_ACCOUNT_LOGGING_IN:
+        case dztrader::AccountState::LoggingIn:
             return "登录中";
-        case DZ_ACCOUNT_READY:
+        case dztrader::AccountState::Ready:
             return "就绪";
         default:
             return "未知";
@@ -242,7 +244,9 @@ const char* account_state_name(DzAccountState state) {
 }
 
 /// tick 输出的时间正序键 (日期 + 当日秒 + 微秒)
-auto tick_time_key(const DzTick& tick) { return std::tuple{tick.date, tick.time, tick.subseconds}; }
+auto tick_time_key(const dztrader::Tick& tick) {
+    return std::tuple{tick.date, tick.time, tick.subseconds};
+}
 
 /// 价格格式化: CTP 行情无值/无效档位用 DBL_MAX 哨兵透传 (md_spi 注释: 由消费者处理),
 /// 演示输出归一为 "-", 避免 300+ 位数字撑爆一行并干扰 dump 可读性
@@ -253,7 +257,7 @@ std::string format_price(double price) {
     return std::format("{:.3f}", price);
 }
 
-std::string format_tick_line(const DzTick& tick) {
+std::string format_tick_line(const dztrader::Tick& tick) {
     return std::format("行情 {} 时间 {} 最新价 {} 成交量 {} 买一 {}/{} 卖一 {}/{} 持仓量 {}",
                        tick.instrument_id, format_time(tick.time, tick.subseconds),
                        format_price(tick.last_price), tick.volume, format_price(tick.bid_price[0]),
@@ -290,7 +294,7 @@ std::string format_help_line(std::string_view command, std::string_view descript
 
 }  // namespace
 
-void DemoStrategy::on_start(DzContext* ctx) {
+void DemoStrategy::on_start(dztrader::Context* ctx) {
     ctx_ = ctx;
     emit_line(std::format(
         "策略就绪：策略 ID {}，行情源 {}，SDK 版本 {}，策略目录 {}，输入 help 查看命令列表",
@@ -307,7 +311,7 @@ void DemoStrategy::on_stop() {
 
 void DemoStrategy::on_ui_input(std::string_view data) { handle_command(data); }
 
-void DemoStrategy::on_tick(const DzTick& tick) {
+void DemoStrategy::on_tick(const dztrader::Tick& tick) {
     const auto it = tick_cache_.find(std::string_view(tick.instrument_id));
     if (it == tick_cache_.end()) {
         return;  // 未订阅合约的 tick 不缓存 (缓存 key 集合 = 订阅集合)
@@ -319,7 +323,7 @@ void DemoStrategy::on_tick(const DzTick& tick) {
     }
 }
 
-void DemoStrategy::on_order_report(const DzOrderReport& report) {
+void DemoStrategy::on_order_report(const dztrader::OrderReport& report) {
     const std::string_view remark(report.remark);
     const std::string id_note =
         remark.empty() ? std::format("（委托号 {}）", report.order_id)
@@ -331,7 +335,7 @@ void DemoStrategy::on_order_report(const DzOrderReport& report) {
               id_note);
 }
 
-void DemoStrategy::on_trade_report(const DzTradeReport& report) {
+void DemoStrategy::on_trade_report(const dztrader::TradeReport& report) {
     emit_line(
         std::format("成交回报：账户 {} 合约 {} {}{} {} 手，成交价 {:.3f}（成交号 {}，委托号 {}）",
                     report.account_id, report.instrument_id, direction_name(report.direction),
@@ -339,21 +343,21 @@ void DemoStrategy::on_trade_report(const DzTradeReport& report) {
                     report.trade_id, report.order_id));
 }
 
-void DemoStrategy::on_position_info(const DzPositionInfo& info) {
+void DemoStrategy::on_position_info(const dztrader::PositionInfo& info) {
     emit_line(std::format("持仓信息：账户 {} 合约 {} 持仓方向 {}，{} 手，冻结 {} 手，均价 {:.3f}",
                           info.account_id, info.instrument_id,
                           position_direction_name(info.direction), info.volume, info.frozen_volume,
                           info.price));
 }
 
-void DemoStrategy::on_trading_account(const DzTradingAccount& account) {
+void DemoStrategy::on_trading_account(const dztrader::TradingAccount& account) {
     emit_line(std::format("账户 {} 资金：权益 {}，可用 {}，冻结 {}，保证金 {}，手续费 {}",
                           account.account_id, format_grouped2(account.balance),
                           format_grouped2(account.available), format_grouped2(account.frozen),
                           format_grouped2(account.margin), format_grouped2(account.commission)));
 }
 
-void DemoStrategy::on_account_status(const DzAccountStatus& status) {
+void DemoStrategy::on_account_status(const dztrader::AccountStatus& status) {
     const std::string_view gateway(status.gateway_name);
     const std::string_view gateway_text = gateway.empty() ? std::string_view("-") : gateway;
     emit_line(std::format("账户状态：账户 {}，来源 {}，状态 {}，交易日 {}", status.account_id,
@@ -361,7 +365,7 @@ void DemoStrategy::on_account_status(const DzAccountStatus& status) {
                           format_date(status.date)));
 }
 
-void DemoStrategy::on_error(DzErrorCode errcode, std::string_view message) {
+void DemoStrategy::on_error(dztrader::ErrorCode errcode, std::string_view message) {
     if (ctx_ == nullptr) {
         // dz_init 失败时引擎在 on_start 之前调用 on_error: 无会话即无 UI 通道,
         // 写 stderr (英文) 保留唯一错误信息, 由 master 捕获转发进日志, 否则进程只剩退出码。
@@ -523,20 +527,21 @@ void DemoStrategy::cmd_order(std::span<const std::string_view> args) {
         emit_line(std::format("手数必须为正整数：{}", args[3]));
         return;
     }
-    DzDirection direction = DZ_DIRECTION_LONG;
+    dztrader::Direction direction = dztrader::Direction::Long;
     if (args.size() == 5) {
         if (args[4] == "买" || args[4] == "long") {
-            direction = DZ_DIRECTION_LONG;
+            direction = dztrader::Direction::Long;
         } else if (args[4] == "卖" || args[4] == "short") {
-            direction = DZ_DIRECTION_SHORT;
+            direction = dztrader::Direction::Short;
         } else {
             emit_line(std::format("方向必须为买或卖：{}", args[4]));
             return;
         }
     }
-    const DzOrderId order_id =
-        dz_place_order(ctx_, account.c_str(), instrument.c_str(), direction, DZ_PRICE_LIMIT, price,
-                       static_cast<DzVolume>(volume), DZ_POSITION_EFFECT_OPEN);
+    const dztrader::OrderId order_id = dz_place_order(
+        ctx_, account.c_str(), instrument.c_str(), static_cast<int8_t>(direction),
+        static_cast<int8_t>(dztrader::PriceType::Limit), price,
+        static_cast<dztrader::Volume>(volume), static_cast<int8_t>(dztrader::PositionEffect::Open));
     if (order_id < 0) {
         emit_line(std::format("下单失败：账户 {} 合约 {}（错误码 {}：{}）", account, instrument,
                               static_cast<int>(dz_errcode()), dz_errmsg()));
@@ -557,7 +562,7 @@ void DemoStrategy::cmd_cancel(std::span<const std::string_view> args) {
         emit_line(std::format("订单ID 必须为非负整数：{}", args[1]));
         return;
     }
-    if (!dz_cancel_order(ctx_, account.c_str(), static_cast<DzOrderId>(order_id))) {
+    if (!dz_cancel_order(ctx_, account.c_str(), static_cast<dztrader::OrderId>(order_id))) {
         emit_line(std::format("撤单失败：账户 {} 委托号 {}（错误码 {}：{}）", account, order_id,
                               static_cast<int>(dz_errcode()), dz_errmsg()));
         return;
@@ -638,21 +643,22 @@ void DemoStrategy::emit_md_dump(std::size_t limit) {
                    : std::format("缓存行情（每合约最多 {} 条，共 {} 条，每合约时间正序）：{}",
                                  limit, total, instrument_text);
     for (const auto& entry : tick_cache_) {
-        const std::deque<DzTick>& cache = entry.second;
+        const std::deque<dztrader::Tick>& cache = entry.second;
         if (cache.empty()) {
             continue;
         }
-        std::vector<const DzTick*> sorted;
+        std::vector<const dztrader::Tick*> sorted;
         sorted.reserve(cache.size());
-        for (const DzTick& tick : cache) {
+        for (const dztrader::Tick& tick : cache) {
             sorted.push_back(&tick);
         }
         // 排序键 = (交易日 date, 当日秒 time, 微秒): 缓存的"时间正序"定义。夜盘 tick 的
         // date 为次一交易日, 故跨夜盘时按交易日内时间排序 (21:00 早于次日 09:00 的自然
         // 日历序不在此键语义内) —— 演示输出以交易日视角为准。
-        std::stable_sort(sorted.begin(), sorted.end(), [](const DzTick* lhs, const DzTick* rhs) {
-            return tick_time_key(*lhs) < tick_time_key(*rhs);
-        });
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const dztrader::Tick* lhs, const dztrader::Tick* rhs) {
+                             return tick_time_key(*lhs) < tick_time_key(*rhs);
+                         });
         const std::size_t begin = (limit > 0 && sorted.size() > limit) ? sorted.size() - limit : 0;
         for (std::size_t i = begin; i < sorted.size(); ++i) {
             text += '\n';

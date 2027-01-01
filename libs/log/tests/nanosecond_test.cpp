@@ -1,7 +1,7 @@
 #include "../src/daily_sink.h"
 #include <dztrader/log/log.h>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <ctime>
 #include <filesystem>
 #include <fstream>

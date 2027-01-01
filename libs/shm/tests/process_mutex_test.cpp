@@ -3,7 +3,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/process_mutex.h>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -159,6 +159,6 @@ TEST_F(ProcessMutexTest, ConstructorThrowsForInvalidName) {
         ProcessMutex mtx(invalid_name);
         FAIL() << "ProcessMutex should reject an invalid name";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SHM_LOCK_FAILED);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::ShmLockFailed);
     }
 }

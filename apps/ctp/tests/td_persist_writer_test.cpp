@@ -20,8 +20,9 @@
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
 
-#include <dztrader/data_type.h>                // DZ_OPTION_*
-#include <dztrader/date_time/date.h>           // Date (DzDate 构造)
+#include <dztrader/types.h>           // dztrader::OptionType
+#include <dztrader/date_time/date.h>  // Date (dztrader::Date 构造)
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/marketstore/instruments.h>  // InstrumentRecord
 #include <dztrader/marketstore/market_db.h>    // ensure_market_db (行情库夹具)
 #include <dztrader/tdstore/schema_catalog.h>
@@ -143,7 +144,7 @@ std::error_code remove_when_released(const std::filesystem::path& path,
 // ============================================================================
 
 struct PersistNotification {
-    DzNotifyLevel level = DZ_NOTIFY_INFO;
+    dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;
     std::string message;
     bool popup = false;
 };
@@ -152,20 +153,20 @@ class NotificationRecorder {
 public:
     /// 注入 PersistWriter 的回调 (实现方须线程安全, 见 td_persist_writer.h).
     PersistNotifyFn callback() {
-        return [this](DzNotifyLevel level, const std::string& message, bool popup) {
+        return [this](dztrader::NotifyLevel level, const std::string& message, bool popup) {
             std::lock_guard<std::mutex> lk(mtx_);
             notifications_.push_back(PersistNotification{level, message, popup});
         };
     }
 
-    std::size_t count(DzNotifyLevel level) const {
+    std::size_t count(dztrader::NotifyLevel level) const {
         std::lock_guard<std::mutex> lk(mtx_);
         return static_cast<std::size_t>(
             std::count_if(notifications_.begin(), notifications_.end(),
                           [level](const PersistNotification& n) { return n.level == level; }));
     }
 
-    std::vector<PersistNotification> notifications_at(DzNotifyLevel level) const {
+    std::vector<PersistNotification> notifications_at(dztrader::NotifyLevel level) const {
         std::lock_guard<std::mutex> lk(mtx_);
         std::vector<PersistNotification> matched;
         for (const PersistNotification& notification : notifications_) {
@@ -176,7 +177,7 @@ public:
         return matched;
     }
 
-    bool wait_for_count(DzNotifyLevel level,
+    bool wait_for_count(dztrader::NotifyLevel level,
                         std::size_t expected,
                         std::chrono::milliseconds timeout) const {
         return wait_until([this, level, expected] { return count(level) >= expected; }, timeout);
@@ -211,7 +212,7 @@ TEST(TdPersistPolicyDefaults, SustainedNotifyIntervalIsFiveMinutes) {
         << "ADR 0042 决策 4: sustained failure notification at most once per 5 minutes";
 }
 
-/// DzDate (距纪元天数) -> 日期文本的测试常量: 20696 = 20260831, 20697 = 20260901.
+/// dztrader::Date (距纪元天数) -> 日期文本的测试常量: 20696 = 20260831, 20697 = 20260901.
 constexpr int64_t kPrevTradingDay = 20696;
 constexpr int64_t kTradingDay = 20697;
 
@@ -224,14 +225,14 @@ OrderRecord make_order(int64_t order_id, uint64_t seq, const char* day = "202609
     std::strcpy(record.order_ref, "000001");
     std::strcpy(record.base.instrument_id, "IF2506");
     std::strcpy(record.base.exchange_id, "CFFEX");
-    record.base.direction = DZ_DIRECTION_LONG;
-    record.base.position_effect = DZ_POSITION_EFFECT_OPEN;
-    record.base.price_type = DZ_PRICE_LIMIT;
-    record.base.status = DZ_ORDER_NOT_TRADED;
+    record.base.direction = dztrader::Direction::Long;
+    record.base.position_effect = dztrader::PositionEffect::Open;
+    record.base.price_type = dztrader::PriceType::Limit;
+    record.base.status = dztrader::OrderStatus::NotTraded;
     record.base.price = 3900.0;
     record.base.volume = 1;
     record.base.volume_traded = 0;
-    record.base.time = 34200;
+    record.base.time = dztrader::Time{34200};
     return record;
 }
 
@@ -244,17 +245,19 @@ TradeRecord make_trade(const char* trade_id, uint64_t seq, const char* day = "20
     record.base.order_id = 1;
     std::strcpy(record.base.instrument_id, "IF2506");
     std::strcpy(record.base.exchange_id, "CFFEX");
-    record.base.direction = DZ_DIRECTION_LONG;
-    record.base.position_effect = DZ_POSITION_EFFECT_OPEN;
+    record.base.direction = dztrader::Direction::Long;
+    record.base.position_effect = dztrader::PositionEffect::Open;
     record.base.price = 3900.0;
     record.base.volume = 1;
-    record.base.time = 34201;
+    record.base.time = dztrader::Time{34201};
     return record;
 }
 
-/// 构造持仓记录 (DzPositionInfo). direction: DZ_DIRECTION_LONG=1 / SHORT=-1.
-DzPositionInfo make_position(std::int64_t volume, std::int64_t seq, int8_t direction) {
-    DzPositionInfo position{};
+/// 构造持仓记录 (dztrader::PositionInfo). direction: dztrader::Direction::Long=1 / SHORT=-1.
+dztrader::PositionInfo make_position(std::int64_t volume,
+                                     std::int64_t seq,
+                                     dztrader::Direction direction) {
+    dztrader::PositionInfo position{};
     std::strcpy(position.instrument_id, "IF2506");
     std::strcpy(position.exchange_id, "CFFEX");
     std::strcpy(position.account_id, "acc1");
@@ -269,8 +272,8 @@ DzPositionInfo make_position(std::int64_t volume, std::int64_t seq, int8_t direc
     return position;
 }
 
-DzTradingAccount make_trading_account(std::int64_t seq) {
-    DzTradingAccount account{};
+dztrader::TradingAccount make_trading_account(std::int64_t seq) {
+    dztrader::TradingAccount account{};
     std::strcpy(account.account_id, "acc1");
     account.balance = 1000000.0;
     account.available = 900000.0;
@@ -390,7 +393,7 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
                          recorder_.callback());
     EXPECT_NO_THROW(writer.open());  // 冷启动不得因建连失败中止 (不抛)
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(2)));
 
     // 锁释放 → Writer 线程下一轮建连成功 → WAL 收敛 (flush 哨兵只会在提交成功后返回).
     // 日志里的 `trade db schema ensure failed ... database is locked` 是本用例主动持
@@ -430,15 +433,15 @@ TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
     std::strcpy(record.base.strategy_id, "stg7");
     std::strcpy(record.base.instrument_id, "IF2509");
     std::strcpy(record.base.exchange_id, "CFFEX");
-    record.base.direction = DZ_DIRECTION_SHORT;              // -1
-    record.base.position_effect = DZ_POSITION_EFFECT_CLOSE;  // 2
-    record.base.price_type = DZ_PRICE_MARKET;                // 1
-    record.base.status = DZ_ORDER_ALL_TRADED;                // 4
+    record.base.direction = dztrader::Direction::Short;             // -1
+    record.base.position_effect = dztrader::PositionEffect::Close;  // 2
+    record.base.price_type = dztrader::PriceType::Market;           // 1
+    record.base.status = dztrader::OrderStatus::AllTraded;          // 4
     record.base.price = 3901.25;
     record.base.volume = 5;
     record.base.volume_traded = 3;
     std::strcpy(record.base.remark, "remark-x");
-    record.base.time = 64800;
+    record.base.time = dztrader::Time{64800};
     record.base.avg_price = 3900.75;
     record.base.seq = 42;
     record.volume_canceled = 2;
@@ -456,11 +459,14 @@ TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), "stg7");
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM orders"), "IF2509");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM orders"), "CFFEX");
-    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM orders"), DZ_DIRECTION_SHORT);
+    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM orders"),
+              static_cast<int>(dztrader::Direction::Short));
     EXPECT_EQ(scalar_int("SELECT CAST(position_effect AS INTEGER) FROM orders"),
-              DZ_POSITION_EFFECT_CLOSE);
-    EXPECT_EQ(scalar_int("SELECT CAST(price_type AS INTEGER) FROM orders"), DZ_PRICE_MARKET);
-    EXPECT_EQ(scalar_int("SELECT CAST(status AS INTEGER) FROM orders"), DZ_ORDER_ALL_TRADED);
+              static_cast<int>(dztrader::PositionEffect::Close));
+    EXPECT_EQ(scalar_int("SELECT CAST(price_type AS INTEGER) FROM orders"),
+              static_cast<int>(dztrader::PriceType::Market));
+    EXPECT_EQ(scalar_int("SELECT CAST(status AS INTEGER) FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM orders"), 3901.25);
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 5);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 3);
@@ -492,13 +498,13 @@ TEST_F(TdPersistWriterTest, OrderStrategyIdPersistedVerbatim) {
     writer.start_writer();
 
     OrderRecord record = make_order(8001, 1);
-    std::strcpy(record.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+    std::strcpy(record.base.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = record});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders WHERE order_id=8001"),
-              DZ_STRATEGY_ID_EXTERNAL);
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdPersistWriterTest, TradeStrategyIdPersistedVerbatim) {
@@ -507,13 +513,13 @@ TEST_F(TdPersistWriterTest, TradeStrategyIdPersistedVerbatim) {
     writer.start_writer();
 
     TradeRecord record = make_trade("T901", 44);
-    std::strcpy(record.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+    std::strcpy(record.base.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades WHERE trade_id='T901'"),
-              DZ_STRATEGY_ID_EXTERNAL);
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
@@ -529,11 +535,11 @@ TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
     std::strcpy(record.base.strategy_id, "stg7");
     std::strcpy(record.base.instrument_id, "IF2509");
     std::strcpy(record.base.exchange_id, "CFFEX");
-    record.base.direction = DZ_DIRECTION_LONG;
-    record.base.position_effect = DZ_POSITION_EFFECT_OPEN;
+    record.base.direction = dztrader::Direction::Long;
+    record.base.position_effect = dztrader::PositionEffect::Open;
     record.base.price = 3902.5;
     record.base.volume = 2;
-    record.base.time = 7200;
+    record.base.time = dztrader::Time{7200};
     record.base.seq = 43;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
@@ -547,9 +553,10 @@ TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), "stg7");
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM trades"), "IF2509");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM trades"), "CFFEX");
-    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM trades"), DZ_DIRECTION_LONG);
+    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM trades"),
+              static_cast<int>(dztrader::Direction::Long));
     EXPECT_EQ(scalar_int("SELECT CAST(position_effect AS INTEGER) FROM trades"),
-              DZ_POSITION_EFFECT_OPEN);
+              static_cast<int>(dztrader::PositionEffect::Open));
     EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM trades"), 3902.5);
     EXPECT_EQ(scalar_int("SELECT volume FROM trades"), 2);
     EXPECT_EQ(scalar_int("SELECT time FROM trades"), 7200);
@@ -615,11 +622,11 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
     writer.open();
     writer.start_writer();
 
-    DzPositionInfo record{};
+    dztrader::PositionInfo record{};
     std::strcpy(record.account_id, "acc1");
     std::strcpy(record.instrument_id, "IF2509");
     std::strcpy(record.exchange_id, "CFFEX");
-    record.direction = DZ_DIRECTION_SHORT;  // -1
+    record.direction = dztrader::Direction::Short;  // -1
     record.volume = 9;
     record.frozen_volume = 2;
     record.today_volume = 4;
@@ -628,7 +635,7 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
     record.open_price = 3898.25;
     record.seq = 44;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{record},
+                               .data = std::vector<dztrader::PositionInfo>{record},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
@@ -636,10 +643,11 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
 
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions"), 1);
     EXPECT_EQ(scalar_text("SELECT account_id FROM positions"), "acc1");
-    EXPECT_EQ(scalar_text("SELECT date FROM positions"), "20260901");  // DzDate -> 文本列
+    EXPECT_EQ(scalar_text("SELECT date FROM positions"), "20260901");  // dztrader::Date -> 文本列
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM positions"), "IF2509");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM positions"), "CFFEX");
-    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM positions"), DZ_DIRECTION_SHORT);
+    EXPECT_EQ(scalar_int("SELECT CAST(direction AS INTEGER) FROM positions"),
+              static_cast<int>(dztrader::Direction::Short));
     EXPECT_EQ(scalar_int("SELECT volume FROM positions"), 9);
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions"), 2);
     EXPECT_EQ(scalar_int("SELECT today_volume FROM positions"), 4);
@@ -656,7 +664,7 @@ TEST_F(TdPersistWriterTest, TradingAccountPersistedColumnsExact) {
     writer.open();
     writer.start_writer();
 
-    DzTradingAccount record{};
+    dztrader::TradingAccount record{};
     std::strcpy(record.account_id, "acc1");
     record.balance = 123456.5;
     record.available = 120000.25;
@@ -803,7 +811,7 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     EXPECT_DOUBLE_EQ(scalar_market_double("SELECT contract_size FROM instruments"), 300.0);
     EXPECT_DOUBLE_EQ(scalar_market_double("SELECT step_size FROM instruments"), 1.0);
     EXPECT_DOUBLE_EQ(scalar_market_double("SELECT price_tick FROM instruments"), 0.2);
-    // B 类：DzDate -> `YYYY-MM-DD` 文本
+    // B 类：dztrader::Date -> `YYYY-MM-DD` 文本
     EXPECT_EQ(scalar_market_text("SELECT list_date FROM instruments"), "2026-01-19");
     EXPECT_EQ(scalar_market_text("SELECT last_trade_date FROM instruments"), "2026-06-19");
     // C 类：非期权行的三个期权列是 SQL NULL（不是空串/0）
@@ -823,7 +831,7 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
     writer.open();
     writer.start_writer();
 
-    const auto make_option = [](std::string instrument_id, int32_t option_type) {
+    const auto make_option = [](std::string instrument_id, dztrader::OptionType option_type) {
         marketstore::InstrumentRecord record{};
         record.instrument_id = std::move(instrument_id);
         record.exchange_id = "CZCE";
@@ -834,16 +842,16 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
         record.price_tick = 0.2;
         record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
         record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
-        record.option_type = option_type;
+        record.option_type = static_cast<int32_t>(option_type);
         record.option_strike = 4800.0;
         record.underlying_id = "SR509";
         record.updated_at = 1700000000123;
         return record;
     };
-    writer.enqueue(PersistTask{
-        .kind = PersistTask::Kind::InstrumentBatch,
-        .data = std::vector<marketstore::InstrumentRecord>{
-            make_option("SR509C4800", DZ_OPTION_CALL), make_option("SR509P4800", DZ_OPTION_PUT)}});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                               .data = std::vector<marketstore::InstrumentRecord>{
+                                   make_option("SR509C4800", dztrader::OptionType::Call),
+                                   make_option("SR509P4800", dztrader::OptionType::Put)}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -861,7 +869,7 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
               "SR509");
 }
 
-// 契约 instrument §4.1 B 类：`DzDate` NA（0）落边界哨兵，绝不落 `1970-01-01`。
+// 契约 instrument §4.1 B 类：`dztrader::Date` NA（0）落边界哨兵，绝不落 `1970-01-01`。
 TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
     PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
@@ -874,8 +882,8 @@ TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
     record.contract_size = 10;
     record.step_size = 1;
     record.price_tick = 1;
-    record.list_date = 0;        // DZ_DATE_NA
-    record.last_trade_date = 0;  // DZ_DATE_NA
+    record.list_date = 0;        // dztrader::Date::INVALID.days_since_epoch()
+    record.last_trade_date = 0;  // dztrader::Date::INVALID.days_since_epoch()
     record.updated_at = 1700000000123;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
                                .data = std::vector<marketstore::InstrumentRecord>{record}});
@@ -954,7 +962,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
         make_row("rb2701.extra", "SHFE", "futures", 10, 1, 1),  // 国内期货所带后缀 -> 身份守卫
         make_row("600547", "SSE", "equity", 1, 1, 0.01),        // 非国内期货所无后缀 -> 身份守卫
         make_row(std::string(88, 'A'), "SHFE", "futures", 10, 1, 1),   // 超 87 字节
-        make_row("bad_option_type", "CZCE", "option", 10, 1, 0.2, 5),  // DZ_OPTION_* 之外
+        make_row("bad_option_type", "CZCE", "option", 10, 1, 0.2, 5),  // dztrader::OptionType 之外
     };
     // `updated_at` 缺失（A 类无哨兵）同样拒行
     marketstore::InstrumentRecord no_updated_at =
@@ -1090,7 +1098,7 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
     // ---- 第一版 ----
     {
         OrderRecord order = make_order(100, 1);
-        order.base.status = DZ_ORDER_PART_TRADED;
+        order.base.status = dztrader::OrderStatus::PartTraded;
         order.base.volume_traded = 1;
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
 
@@ -1098,11 +1106,11 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
         trade.base.price = 3900.0;
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = trade});
 
-        writer.enqueue(
-            PersistTask{.kind = PersistTask::Kind::Position,
-                        .data = std::vector<DzPositionInfo>{make_position(5, 3, DZ_DIRECTION_LONG)},
-                        .account_id = "acc1",
-                        .trading_day = kTradingDay});
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                                   .data = std::vector<dztrader::PositionInfo>{make_position(
+                                       5, 3, dztrader::Direction::Long)},
+                                   .account_id = "acc1",
+                                   .trading_day = kTradingDay});
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
                                    .data = make_trading_account(4),
                                    .account_id = "acc1",
@@ -1113,7 +1121,7 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
     // ---- 第二版 (同键, 最新态) ----
     {
         OrderRecord order = make_order(100, 11);
-        order.base.status = DZ_ORDER_ALL_TRADED;
+        order.base.status = dztrader::OrderStatus::AllTraded;
         order.base.volume_traded = 2;
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
 
@@ -1121,11 +1129,11 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
         trade.base.price = 3910.5;
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = trade});
 
-        writer.enqueue(PersistTask{
-            .kind = PersistTask::Kind::Position,
-            .data = std::vector<DzPositionInfo>{make_position(7, 13, DZ_DIRECTION_LONG)},
-            .account_id = "acc1",
-            .trading_day = kTradingDay});
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                                   .data = std::vector<dztrader::PositionInfo>{make_position(
+                                       7, 13, dztrader::Direction::Long)},
+                                   .account_id = "acc1",
+                                   .trading_day = kTradingDay});
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
                                    .data = make_trading_account(14),
                                    .account_id = "acc1",
@@ -1136,7 +1144,8 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
 
     // 每表仍 1 行 (幂等 upsert, 不是追加), 且各列是最新态.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT CAST(status AS INTEGER) FROM orders"), DZ_ORDER_ALL_TRADED);
+    EXPECT_EQ(scalar_int("SELECT CAST(status AS INTEGER) FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT seq FROM orders"), 11);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trades"), 1);
@@ -1168,8 +1177,9 @@ TEST_F(TdPersistWriterTest, BatchTransactionAtomicOnFailure) {
     writer.start_writer();
 
     // 首次失败: ERROR popup=true 仅一次 (ADR 0042 §4).
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
-    const std::vector<PersistNotification> errors = recorder_.notifications_at(DZ_NOTIFY_ERROR);
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
+    const std::vector<PersistNotification> errors =
+        recorder_.notifications_at(dztrader::NotifyLevel::Error);
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_TRUE(errors.front().popup);
     EXPECT_EQ(errors.front().message, "交易数据保存失败，数据暂未入库；正在自动重试");
@@ -1198,17 +1208,18 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     writer.start_writer();
 
     // 首错: ERROR popup=true 且仅一次 (持续失败不重复弹 ERROR).
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
-    EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
+    EXPECT_TRUE(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().popup);
     // 失败批的 token 在重试期间保持 pending: 不得超时误报成功 (wait 只等 100ms, 批必失败).
     EXPECT_FALSE(writer.wait_flush(pending_token, std::chrono::milliseconds(100)));
     // ADR 0060 决策 2/5: 持续失败**不降级成 WARN** —— 级别恒为 ERROR（同一事件一个级别），
     // 持续性由 dzweb 的 count 折叠表达。fast_policy interval=50ms，持续期会再发 ERROR。
     // 关键断言: 通知级别里**不出现 WARN**（旧行为是持续期发 WARN，那正是「同一事件两个级别」）。
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 2, std::chrono::seconds(5)));
-    EXPECT_EQ(recorder_.count(DZ_NOTIFY_WARN), 0u) << "sustained failure must not degrade to WARN";
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 2, std::chrono::seconds(5)));
+    EXPECT_EQ(recorder_.count(dztrader::NotifyLevel::Warn), 0u)
+        << "sustained failure must not degrade to WARN";
     // 首报与持续期的 notify 正文必须**逐字相同**：否则 dzweb 的指纹不同，折叠失效。
-    const auto errors = recorder_.notifications_at(DZ_NOTIFY_ERROR);
+    const auto errors = recorder_.notifications_at(dztrader::NotifyLevel::Error);
     ASSERT_GE(errors.size(), 2u);
     EXPECT_EQ(errors[0].message, errors[1].message)
         << "same event must be foldable (identical text)";
@@ -1219,7 +1230,7 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
         << "notification body must not embed log k=v fields: " << errors[0].message;
 
     // 首报 + 至少一次持续期重申（ADR 0060：持续期不降级，全部 ERROR）。
-    ASSERT_GE(recorder_.count(DZ_NOTIFY_ERROR), 2u);
+    ASSERT_GE(recorder_.count(dztrader::NotifyLevel::Error), 2u);
 
     // 自愈: ensure_trade_db 幂等补建缺失表 (真实数据库, 不 mock).
     ASSERT_NO_THROW(tdstore::ensure_trade_db(db_path_));
@@ -1237,8 +1248,9 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trades"), 1);
 
     // 恢复 INFO popup=false 仅一次.
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_INFO, 1, std::chrono::seconds(2)));
-    const std::vector<PersistNotification> infos = recorder_.notifications_at(DZ_NOTIFY_INFO);
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Info, 1, std::chrono::seconds(2)));
+    const std::vector<PersistNotification> infos =
+        recorder_.notifications_at(dztrader::NotifyLevel::Info);
     ASSERT_EQ(infos.size(), 1u);
     EXPECT_FALSE(infos.front().popup);
     EXPECT_EQ(infos.front().message, "交易数据保存已恢复，数据正常入库");
@@ -1247,9 +1259,9 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     // 恢复后 ERROR 不再新增（failing_ 已复位；新增即状态机 bug）。
     // 取 INFO 到达后的基线，再等超过一个通知节拍（fast_policy=50ms）确认不再增长——
     // 避免「恢复与下一个 50ms 节拍竞争」造成的假红（#530 审查：unit-test §1.5）。
-    const std::size_t errors_at_recovery = recorder_.count(DZ_NOTIFY_ERROR);
+    const std::size_t errors_at_recovery = recorder_.count(dztrader::NotifyLevel::Error);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    EXPECT_EQ(recorder_.count(DZ_NOTIFY_ERROR), errors_at_recovery)
+    EXPECT_EQ(recorder_.count(dztrader::NotifyLevel::Error), errors_at_recovery)
         << "no new ERROR notification after recovery";
     writer.stop();
 }
@@ -1292,12 +1304,13 @@ TEST_F(TdPersistWriterTest, BacklogThresholdWarnsOnce) {
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order,
                                    .data = make_order(i, static_cast<uint64_t>(i))});
     }
-    EXPECT_EQ(recorder_.count(DZ_NOTIFY_WARN), 0u);
+    EXPECT_EQ(recorder_.count(dztrader::NotifyLevel::Warn), 0u);
 
     // 第 8 条越过阈值: WARN popup=false 一次 (来自调用 enqueue 的线程).
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = make_order(8, 8)});
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_WARN, 1, std::chrono::seconds(2)));
-    const std::vector<PersistNotification> warns = recorder_.notifications_at(DZ_NOTIFY_WARN);
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Warn, 1, std::chrono::seconds(2)));
+    const std::vector<PersistNotification> warns =
+        recorder_.notifications_at(dztrader::NotifyLevel::Warn);
     ASSERT_EQ(warns.size(), 1u);
     EXPECT_FALSE(warns.front().popup);
     EXPECT_FALSE(warns.front().message.empty());
@@ -1311,7 +1324,7 @@ TEST_F(TdPersistWriterTest, BacklogThresholdWarnsOnce) {
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order,
                                    .data = make_order(i, static_cast<uint64_t>(i))});
     }
-    EXPECT_EQ(recorder_.count(DZ_NOTIFY_WARN), 1u);
+    EXPECT_EQ(recorder_.count(dztrader::NotifyLevel::Warn), 1u);
 
     writer.start_writer();
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
@@ -1337,15 +1350,15 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
     ASSERT_EQ(backups.size(), 1u);
     EXPECT_EQ(read_file_bytes(backups.front()), garbage);
     // 重建事件 ERROR 通知 (ADR 0042 §3/§4: 坏库改名重建记 ERROR).
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
-    EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
-    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message,
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(2)));
+    EXPECT_TRUE(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().popup);
+    EXPECT_EQ(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().message,
               "交易数据文件损坏已重建，旧文件已备份保留；数据正常入库");
     // #539 M5：坏库重建也是用户可见通知，正文必须是纯 prose（路径/原因/备份名留日志）。
-    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message.find(" | "),
+    EXPECT_EQ(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().message.find(" | "),
               std::string::npos)
         << "rebuilt notification body must be prose: "
-        << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
+        << recorder_.notifications_at(dztrader::NotifyLevel::Error).front().message;
     // 新库 schema 完整（#645：trade.db 降为四张交易表，`instruments` 迁 market.db；
     // #739 起加 settlement_statements；#933 起加 transfer_serials，六表）.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
@@ -1374,8 +1387,8 @@ TEST_F(TdPersistWriterTest, OpenFailureRetriesUntilPathRecovers) {
     PersistWriter writer(blocked_db, "dztd_test", PersistRole::Trade, fast_policy(),
                          recorder_.callback());
     EXPECT_NO_THROW(writer.open());  // 建连失败不抛 (ADR 0042 §5: 降级不得阻塞交易)
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
-    EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(2)));
+    EXPECT_TRUE(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().popup);
 
     // 故障期间入队: 任务保留在内存队列, flush 不误报成功.
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = make_order(1, 1)});
@@ -1428,7 +1441,7 @@ TEST_F(TdPersistWriterTest, FlushTimesOutWhileBatchPending) {
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = make_trade("T001", 2)});
     const uint64_t token = writer.enqueue_flush_signal();
     writer.start_writer();
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
 
     // 批未提交: 等待上限 100ms 内必超时 (重试期间 token 保持 pending).
     EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(100)));
@@ -1473,7 +1486,7 @@ TEST_F(TdPersistWriterTest, StopWithUnrecoverableBatchReturnsWithoutHang) {
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = make_order(1, 1)});
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = make_trade("T001", 2)});
     writer.start_writer();
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
 
     const auto stop_start = std::chrono::steady_clock::now();
     writer.stop();  // 最后一次立即重试仍失败 → 记 ERROR 后退出
@@ -1494,18 +1507,19 @@ TEST_F(TdPersistWriterTest, PositionRebuildReplacesCurrentDayOnly) {
     writer.start_writer();
 
     // 先灌 trading_day=20260831 的 1 行 (旧日).
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(5, 10, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kPrevTradingDay});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   5, 10, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kPrevTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1'"), 1);
 
     // rebuild{day=20260901, 2 行}: 同账户两个不同 (instrument, direction).
-    std::vector<DzPositionInfo> group;
-    group.push_back(make_position(8, 11, DZ_DIRECTION_LONG));                  // IF2506 多
-    DzPositionInfo short_position = make_position(3, 12, DZ_DIRECTION_SHORT);  // rb2510 空
+    std::vector<dztrader::PositionInfo> group;
+    group.push_back(make_position(8, 11, dztrader::Direction::Long));  // IF2506 多
+    dztrader::PositionInfo short_position =
+        make_position(3, 12, dztrader::Direction::Short);  // rb2510 空
     std::strcpy(short_position.instrument_id, "rb2510");
     std::strcpy(short_position.exchange_id, "SHFE");
     group.push_back(short_position);
@@ -1539,14 +1553,14 @@ TEST_F(TdPersistWriterTest, PositionRebuildRollsBackWhenBatchFails) {
     // 失败注入: 删 trades 表 — 排在 rebuild 之后的 Trade 任务必然失败.
     raw_exec(db_path_, "DROP TABLE trades");
     // start_writer() 前全部入队 → 单批: [PositionRebuild, Trade].
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                    .data = std::vector<DzPositionInfo>{make_position(8, 11, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   8, 11, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kTradingDay});
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = make_trade("T001", 12)});
     writer.start_writer();
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
 
     // 整批回滚: 旧日行原样保留, rebuild 的当日行未提交.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1'"), 1);
@@ -1565,17 +1579,17 @@ TEST_F(TdPersistWriterTest, PositionRebuildClearsClosedCurrentDayRows) {
     writer.start_writer();
 
     // 当日开仓: 单行 upsert (模拟盘中已落库的持仓).
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(5, 10, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   5, 10, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1'"), 1);
 
     // 全平: 空组 PositionRebuild (当日).
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                               .data = std::vector<DzPositionInfo>{},
+                               .data = std::vector<dztrader::PositionInfo>{},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
@@ -1594,23 +1608,23 @@ TEST_F(TdPersistWriterTest, PositionRebuildRespectsTaskOrderWithinBatch) {
     writer.open();
 
     // start_writer() 前全部入队 → 单批 drain, 强制三任务同批处理.
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(5, 10, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
-    DzPositionInfo rebuild_position = make_position(8, 11, DZ_DIRECTION_SHORT);
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   5, 10, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kTradingDay});
+    dztrader::PositionInfo rebuild_position = make_position(8, 11, dztrader::Direction::Short);
     std::strcpy(rebuild_position.instrument_id, "rb2510");
     std::strcpy(rebuild_position.exchange_id, "SHFE");
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                               .data = std::vector<DzPositionInfo>{rebuild_position},
+                               .data = std::vector<dztrader::PositionInfo>{rebuild_position},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
-    DzPositionInfo late_position = make_position(9, 12, DZ_DIRECTION_SHORT);
+    dztrader::PositionInfo late_position = make_position(9, 12, dztrader::Direction::Short);
     std::strcpy(late_position.instrument_id, "rb2510");
     std::strcpy(late_position.exchange_id, "SHFE");
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{late_position},
+                               .data = std::vector<dztrader::PositionInfo>{late_position},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
 
@@ -1638,21 +1652,21 @@ TEST_F(TdPersistWriterTest, ZeroVolumePositionUpsertWritesQueryableRow) {
     writer.start_writer();
 
     // 先有持仓 (重启后基准里的一行)...
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(5, 10, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   5, 10, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
     ASSERT_EQ(scalar_int("SELECT volume FROM positions WHERE account_id='acc1'"), 5);
 
     // ...盘中全平: 日内增量路径写 volume=0 的单行 upsert (同键覆盖).
-    DzPositionInfo closed = make_position(0, 11, DZ_DIRECTION_LONG);
+    dztrader::PositionInfo closed = make_position(0, 11, dztrader::Direction::Long);
     closed.today_volume = 0;
     closed.yd_volume = 0;
     closed.price = 0.0;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{closed},
+                               .data = std::vector<dztrader::PositionInfo>{closed},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
@@ -1676,38 +1690,38 @@ TEST_F(TdPersistWriterTest, PositionRebuildScopedToAccountAndCurrentDay) {
 
     // 历史日 1 行 (acc1) + 当日 acc1 旧行 2 行 + 当日 acc2 1 行.
     // 注意: `Kind::Position` 是**单行** upsert（`data.front()`），两行必须分成两个任务。
-    DzPositionInfo prev_day = make_position(4, 5, DZ_DIRECTION_LONG);
+    dztrader::PositionInfo prev_day = make_position(4, 5, dztrader::Direction::Long);
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{prev_day},
+                               .data = std::vector<dztrader::PositionInfo>{prev_day},
                                .account_id = "acc1",
                                .trading_day = kPrevTradingDay});
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(9, 7, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
-    DzPositionInfo acc1_stale_short = make_position(3, 6, DZ_DIRECTION_SHORT);
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::Position,
+        .data = std::vector<dztrader::PositionInfo>{make_position(9, 7, dztrader::Direction::Long)},
+        .account_id = "acc1",
+        .trading_day = kTradingDay});
+    dztrader::PositionInfo acc1_stale_short = make_position(3, 6, dztrader::Direction::Short);
     std::strcpy(acc1_stale_short.instrument_id, "rb2510");
     std::strcpy(acc1_stale_short.exchange_id, "SHFE");
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{acc1_stale_short},
+                               .data = std::vector<dztrader::PositionInfo>{acc1_stale_short},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
-    DzPositionInfo acc2_row = make_position(6, 8, DZ_DIRECTION_LONG);
+    dztrader::PositionInfo acc2_row = make_position(6, 8, dztrader::Direction::Long);
     std::strcpy(acc2_row.account_id, "acc2");
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{acc2_row},
+                               .data = std::vector<dztrader::PositionInfo>{acc2_row},
                                .account_id = "acc2",
                                .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions"), 4);
 
     // acc1 当日重建为单行 IF2506 volume=2 (盘口收缩到一行, 消失的 rb2510 必须被删).
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                    .data = std::vector<DzPositionInfo>{make_position(2, 9, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::PositionRebuild,
+        .data = std::vector<dztrader::PositionInfo>{make_position(2, 9, dztrader::Direction::Long)},
+        .account_id = "acc1",
+        .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
 
     // 历史日行 (acc1/20260831) 原样保留.
@@ -1738,31 +1752,32 @@ TEST_F(TdPersistWriterTest, PositionRebuildTwiceSameDayReplacesGroup) {
     writer.start_writer();
 
     // 前一日快照 (跨会话保留的"上次已知快照").
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::Position,
-                    .data = std::vector<DzPositionInfo>{make_position(7, 4, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kPrevTradingDay});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::Position,
+        .data = std::vector<dztrader::PositionInfo>{make_position(7, 4, dztrader::Direction::Long)},
+        .account_id = "acc1",
+        .trading_day = kPrevTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
 
     // 第一轮登录后的首个完整成功查询: IF2506 多 8 + rb2510 空 3.
-    DzPositionInfo short_row = make_position(3, 6, DZ_DIRECTION_SHORT);
+    dztrader::PositionInfo short_row = make_position(3, 6, dztrader::Direction::Short);
     std::strcpy(short_row.instrument_id, "rb2510");
     std::strcpy(short_row.exchange_id, "SHFE");
     writer.enqueue(PersistTask{
         .kind = PersistTask::Kind::PositionRebuild,
-        .data = std::vector<DzPositionInfo>{make_position(8, 5, DZ_DIRECTION_LONG), short_row},
+        .data = std::vector<dztrader::PositionInfo>{make_position(8, 5, dztrader::Direction::Long),
+                                                    short_row},
         .account_id = "acc1",
         .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20260901'"), 2);
 
     // 删户重加 (同 account_id 二次登录) → 第二次完整成功查询: 只剩 IF2506 多 1.
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                    .data = std::vector<DzPositionInfo>{make_position(1, 12, DZ_DIRECTION_LONG)},
-                    .account_id = "acc1",
-                    .trading_day = kTradingDay});
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
+                               .data = std::vector<dztrader::PositionInfo>{make_position(
+                                   1, 12, dztrader::Direction::Long)},
+                               .account_id = "acc1",
+                               .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
 
     // 当日整组替换: 1 行、无重复、上一轮独有的 rb2510 消失.
@@ -1787,21 +1802,21 @@ TEST_F(TdPersistWriterTest, DaySwitchPersistsTodayAsYesterday) {
     writer.start_writer();
 
     // 前一日: 今仓 5 (当日盘中开仓形态).
-    DzPositionInfo prev = make_position(5, 10, DZ_DIRECTION_LONG);
+    dztrader::PositionInfo prev = make_position(5, 10, dztrader::Direction::Long);
     prev.today_volume = 5;
     prev.yd_volume = 0;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                               .data = std::vector<DzPositionInfo>{prev},
+                               .data = std::vector<dztrader::PositionInfo>{prev},
                                .account_id = "acc1",
                                .trading_day = kPrevTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
 
     // 日切后首个完整成功查询: today→yd, 量不变.
-    DzPositionInfo switched = make_position(5, 11, DZ_DIRECTION_LONG);
+    dztrader::PositionInfo switched = make_position(5, 11, dztrader::Direction::Long);
     switched.today_volume = 0;
     switched.yd_volume = 5;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                               .data = std::vector<DzPositionInfo>{switched},
+                               .data = std::vector<dztrader::PositionInfo>{switched},
                                .account_id = "acc1",
                                .trading_day = kTradingDay});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(2)));
@@ -1824,7 +1839,7 @@ TEST_F(TdPersistWriterTest, SingleUpsertPositionAndTradingAccount) {
         writer.open();
         writer.start_writer();
 
-        DzPositionInfo position{};
+        dztrader::PositionInfo position{};
         std::strcpy(position.instrument_id, "IF2506");
         std::strcpy(position.exchange_id, "CFFEX");
         std::strcpy(position.account_id, "acc1");
@@ -1833,14 +1848,14 @@ TEST_F(TdPersistWriterTest, SingleUpsertPositionAndTradingAccount) {
         position.yd_volume = 2;
         position.today_volume = 4;  // 6 = 4 + 2
         position.price = 3900.5;
-        position.direction = DZ_DIRECTION_LONG;
+        position.direction = dztrader::Direction::Long;
         position.seq = 21;
         writer.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                                   .data = std::vector<DzPositionInfo>{position},
+                                   .data = std::vector<dztrader::PositionInfo>{position},
                                    .account_id = "acc1",
                                    .trading_day = kTradingDay});
 
-        DzTradingAccount account{};
+        dztrader::TradingAccount account{};
         std::strcpy(account.account_id, "acc1");
         account.balance = 987654.25;
         account.available = 900000.5;
@@ -1917,7 +1932,7 @@ TEST_F(TdPersistWriterTest, TradingAccountRowsAreScopedToAccountAndTradingDay) {
     EXPECT_EQ(scalar_int("SELECT seq FROM trading_accounts WHERE date='20260902'"), 3);
 
     // 迟到补写 D1（异步 persist 管道里旧任务晚到）：只覆盖 D1 行，D2 行原样。
-    DzTradingAccount later = make_trading_account(9);
+    dztrader::TradingAccount later = make_trading_account(9);
     later.balance = 1234567.0;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
                                .data = later,
@@ -2292,8 +2307,8 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
         << "a corrupt market db must degrade (no commit) while td does not rebuild it";
     EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
         << "premise: td must not quarantine/rebuild the corrupt market db";
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(5)));
-    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message,
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Error, 1, std::chrono::seconds(5)));
+    EXPECT_EQ(recorder_.notifications_at(dztrader::NotifyLevel::Error).front().message,
               "合约字典保存失败，暂未入库；正在自动重试");
 
     // 模拟 master 重建：坏文件被移走、新库由建库门面建出（td 不参与这一步）。
@@ -2313,8 +2328,8 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
         << "the market writer must recover after master rebuilds the db";
     EXPECT_TRUE(writer.wait_flush(pending, std::chrono::milliseconds(0)))
         << "the backlog accumulated while the db was corrupt must be committed after recovery";
-    ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_INFO, 1, std::chrono::seconds(5)));
-    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_INFO).front().message,
+    ASSERT_TRUE(recorder_.wait_for_count(dztrader::NotifyLevel::Info, 1, std::chrono::seconds(5)));
+    EXPECT_EQ(recorder_.notifications_at(dztrader::NotifyLevel::Info).front().message,
               "合约字典保存已恢复，数据正常入库");
     writer.stop();
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);

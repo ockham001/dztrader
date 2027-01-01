@@ -34,7 +34,8 @@ public:
           event_writer_(event_writer) {}
 
     /// C2S md_connect：admin + source 非空 + 事件通道可用 + 目标进程镜像 Running 守卫后
-    /// 写 DZ_FRAME_REQUEST_MD_CONNECT；回 md_connect_ack{source, ok}（契约 webui-ws §3/§2.4）
+    /// 写 dztrader::FRAME_REQUEST_MD_CONNECT；回 md_connect_ack{source, ok}（契约 webui-ws
+    /// §3/§2.4）
     void handle_md_connect(bool is_admin,
                            const std::string& source,
                            uint64_t seq,
@@ -42,7 +43,7 @@ public:
         handle_connect_disconnect(is_admin, source, seq, /*is_connect=*/true, reply);
     }
 
-    /// C2S md_disconnect：同守卫后写 DZ_FRAME_REQUEST_MD_DISCONNECT；回 md_disconnect_ack
+    /// C2S md_disconnect：同守卫后写 dztrader::FRAME_REQUEST_MD_DISCONNECT；回 md_disconnect_ack
     void handle_md_disconnect(bool is_admin,
                               const std::string& source,
                               uint64_t seq,
@@ -51,7 +52,7 @@ public:
     }
 
     /// C2S query_md_subscriptions：source 非空 + writer 可用 + payload 含 query/instruments
-    /// 后写 DZ_FRAME_QUERY_MD_SUBSCRIPTIONS（dzweb 不校验互斥，由目标 md 进程裁决）；
+    /// 后写 dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS（dzweb 不校验互斥，由目标 md 进程裁决）；
     /// 回 query_md_subscriptions_ack（契约 md-subscription）。这类只读查询不做 admin 限制
     /// （与原实现一致，见原 handle_control_message）。
     void handle_query_md_subscriptions(const std::string& source,
@@ -74,7 +75,7 @@ public:
         }
         // write 返回真实写入结果（契约 webui-ws §2.4: ok=false 时前端立即提示、不设 pending）
         const bool ok = platform::write_ext_inst_json_obj(
-            *event_writer_, DZ_FRAME_QUERY_MD_SUBSCRIPTIONS, source, req_payload);
+            *event_writer_, dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, source, req_payload);
         reply(nlohmann::json{{"type", "query_md_subscriptions_ack"},
                              {"seq", seq},
                              {"payload", {{"source", source}, {"ok", ok}}}});
@@ -104,7 +105,8 @@ private:
         // ok 反映真实写入结果（契约 webui-ws §2.4: ok=false 时前端立即提示、不设 pending）
         const bool ok = platform::write_ext_inst_raw(
             *event_writer_,
-            is_connect ? DZ_FRAME_REQUEST_MD_CONNECT : DZ_FRAME_REQUEST_MD_DISCONNECT, source);
+            is_connect ? dztrader::FRAME_REQUEST_MD_CONNECT : dztrader::FRAME_REQUEST_MD_DISCONNECT,
+            source);
         reply(nlohmann::json{{"type", is_connect ? "md_connect_ack" : "md_disconnect_ack"},
                              {"seq", seq},
                              {"payload", {{"source", source}, {"ok", ok}}}});

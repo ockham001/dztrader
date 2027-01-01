@@ -30,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/dbschema/table_schema.h>
 #include <dztrader/marketstore/import_staging_schema.h>
@@ -257,8 +257,8 @@ protected:
 // ============================================================================
 
 TEST_F(InstrumentImportTest, FillGapsFillsOnlyEmptyAndSentinelColumns) {
-    // 存量行：instrument_name / product_id 为 NULL，两个日期列是哨兵（DzDate NA -> 落库哨兵），
-    // 其余列都有值（exchange / contract_size / step_size / price_tick）。
+    // 存量行：instrument_name / product_id 为 NULL，两个日期列是哨兵（dztrader::Date NA ->
+    // 落库哨兵）， 其余列都有值（exchange / contract_size / step_size / price_tick）。
     InstrumentRecord existing = make_record("rb2701");
     existing.instrument_name.clear();
     existing.product_id.clear();
@@ -674,7 +674,7 @@ TEST_F(InstrumentImportTest, CzceOptionCascadeRewritesUnderlyingAndOptionId) {
     option.instrument_name = "sugar option";
     option.list_date = dztrader::Date{2016, 7, 1}.days_since_epoch();
     option.last_trade_date = dztrader::Date{2017, 5, 15}.days_since_epoch();
-    option.option_type = static_cast<std::int32_t>(DZ_OPTION_CALL);
+    option.option_type = static_cast<std::int32_t>(dztrader::OptionType::Call);
     option.option_strike = 6100.0;
     option.underlying_id = "SR707";
 
@@ -707,7 +707,7 @@ TEST_F(InstrumentImportTest, CzceOptionWithoutUnderlyingIsRejected) {
     option.product_class = "option";
     option.product_id.clear();
     option.last_trade_date = dztrader::Date{2017, 5, 15}.days_since_epoch();
-    option.option_type = static_cast<std::int32_t>(DZ_OPTION_CALL);
+    option.option_type = static_cast<std::int32_t>(dztrader::OptionType::Call);
     option.option_strike = 6100.0;
     option.underlying_id = "SR707";  // 本批与库内都没有这个标的
 
@@ -843,7 +843,7 @@ TEST_F(InstrumentImportTest, LoadImportStagingRowsRoundTripAndPlan) {
     EXPECT_EQ(batch7[1].instrument_name, "rebar");
     EXPECT_EQ(batch7[0].exchange_id, "SHFE");
     EXPECT_TRUE(batch7[0].instrument_name.empty());
-    // B 类日期列：`YYYY-MM-DD` -> DzDate 天数；NULL -> 0
+    // B 类日期列：`YYYY-MM-DD` -> dztrader::Date 天数；NULL -> 0
     EXPECT_EQ(batch7[1].list_date, (dztrader::Date{2026, 1, 19}.days_since_epoch()));
     EXPECT_EQ(batch7[1].last_trade_date, (dztrader::Date{2026, 6, 19}.days_since_epoch()));
     EXPECT_EQ(batch7[0].list_date, 0);

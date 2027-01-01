@@ -402,7 +402,7 @@ void QueryChannel::notify_runtime_fund_failure() {
     runtime_failure_notify_last_s_ = now_s;
     if (!notify_) return;
     try {
-        notify_(DZ_NOTIFY_ERROR,
+        notify_(dztrader::NotifyLevel::Error,
                 "资金刷新失败：柜台查询连续失败，本轮刷新暂停；下一笔委托/成交会再次触发，"
                 "持续失败请检查柜台连接。",
                 /*popup=*/false);
@@ -428,7 +428,7 @@ void QueryChannel::notify_runtime_transfer_serial_failure() {
     runtime_transfer_serial_failure_notify_last_s_ = now_s;
     if (!notify_) return;
     try {
-        notify_(DZ_NOTIFY_ERROR,
+        notify_(dztrader::NotifyLevel::Error,
                 "转账流水查询失败：柜台查询连续失败，本轮查询暂停；下一笔出入金事件会再次触发，"
                 "持续失败请检查柜台连接。",
                 /*popup=*/false);

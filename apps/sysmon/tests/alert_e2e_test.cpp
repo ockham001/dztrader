@@ -193,7 +193,7 @@ protected:
     /// 写一帧 SET_SYSMON_CONFIG（定向 dzsysmon）并唤醒订阅者。
     bool send_set_config(const nlohmann::json& patch) {
         (void)writer_->refresh_subscribers();
-        if (!platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_SYSMON_CONFIG,
+        if (!platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_SET_SYSMON_CONFIG,
                                                platform::SYSMON_INSTANCE_NAME, patch)) {
             return false;
         }
@@ -204,7 +204,7 @@ protected:
     /// 广播 QUERY_FULL_SNAPSHOT（无 instance_id，空 payload）触发一次完整上报。
     bool query_full_snapshot() {
         (void)writer_->refresh_subscribers();
-        if (!writer_->write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
+        if (!writer_->write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
             return false;
         }
         writer_->notify_subscribers();
@@ -213,8 +213,8 @@ protected:
 
     /// 从帧视图取 JSON payload（快照 / NOTIFY_UI 为无 instance_id 帧，配置帧带 instance_id）。
     static nlohmann::json payload_of(const shm::FrameView& view) {
-        const bool broadcast =
-            view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT || view.type() == DZ_FRAME_NOTIFY_UI;
+        const bool broadcast = view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                               view.type() == dztrader::FRAME_NOTIFY_UI;
         const auto size = broadcast ? view.ext_payload_size() : view.ext_inst_payload_size();
         const auto* data = broadcast ? view.ext_payload() : view.ext_inst_payload();
         return nlohmann::json::parse(reinterpret_cast<const char*>(data),
@@ -222,7 +222,7 @@ protected:
     }
 
     /// 在窗口内等指定类型的帧，**保留**窗口内读到的其它相关类型帧到 `pending_`。
-    std::optional<nlohmann::json> wait_for_frame(DzFrameType type,
+    std::optional<nlohmann::json> wait_for_frame(dztrader::FrameType type,
                                                  std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
             if (it->first == type) {
@@ -238,9 +238,9 @@ protected:
                 if (view.type() == type) {
                     return payload_of(view);
                 }
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -257,7 +257,7 @@ protected:
     std::unique_ptr<shm::MultiWriter> writer_;
     boost::asio::io_context io_;
     std::unique_ptr<process_v2::process> child_;
-    std::vector<std::pair<DzFrameType, nlohmann::json>> pending_;
+    std::vector<std::pair<dztrader::FrameType, nlohmann::json>> pending_;
 };
 
 // 契约 sysmon §2.8 / ADR 0034：资源越限只写日志，**不产生任何 NOTIFY_UI**。
@@ -270,7 +270,7 @@ TEST_F(AlertE2ETest, ResourceThresholdBreachNeverProducesNotifyUi) {
     start_child();
 
     // 1) 启动首帧（契约 sysmon §4 触发 1）：快照必须到达且合法——"不发通知"不等于"没在跑"。
-    const auto first = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto first = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(first.has_value()) << "dzsysmon did not push the startup snapshot";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*first), std::nullopt);
     // 启动即越限（阈值 0），但快照不含已删除的 alerts / watch_paths 字段
@@ -281,26 +281,26 @@ TEST_F(AlertE2ETest, ResourceThresholdBreachNeverProducesNotifyUi) {
 
     // 2) 内存持续越限跨过多个计量 tick：期间不得出现任何 NOTIFY_UI。
     //    等待窗口显著长于 measure_interval_ms，确保旧实现的"启动即弹"必然被捕获。
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 3s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 3s).has_value())
         << "resource threshold breach produced a NOTIFY_UI frame (must be log-only)";
 
     // 3) 触发一次真实的状态跃迁：把内存阈值提到 100%（只有内存全满才越限）。
     //    旧实现在这里会发一条 info 的"恢复"通知；新实现必须安静。
     pending_.clear();
     ASSERT_TRUE(send_set_config({{"thresholds", {{"memory_used_pct", 100.0}}}}));
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value()) << "SET must roll the effective config back to the client";
     EXPECT_DOUBLE_EQ((*config)["thresholds"]["memory_used_pct"].get<double>(), 100.0);
     // 未提及的键保持默认（merge 不是整体替换）。
     EXPECT_EQ((*config)["thresholds"]["log_repeat_sec"], 600);
 
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 3s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 3s).has_value())
         << "threshold recovery produced a NOTIFY_UI frame (must be log-only)";
 
     // 4) 全量快照查询：仍不含已删除的 alerts 字段。
     pending_.clear();
     ASSERT_TRUE(query_full_snapshot());
-    const auto after = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 10s);
+    const auto after = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 10s);
     ASSERT_TRUE(after.has_value()) << "QUERY_FULL_SNAPSHOT must re-push the snapshot";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*after), std::nullopt);
     EXPECT_FALSE((*after).contains("alerts"));
@@ -331,7 +331,7 @@ TEST_F(AlertE2ETest, LegacyAlertsSectionIsMigratedAndProcessStarts) {
     start_child();
 
     // 进程正常启动（迁移不报错、不阻塞）：回推的生效配置是**新形状**且值已搬过来。
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 15s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 15s);
     ASSERT_TRUE(config.has_value()) << "dzsysmon did not come up with a legacy config file";
     EXPECT_FALSE((*config).contains("alerts")) << "legacy section must not survive in RTN payload";
     ASSERT_TRUE((*config).contains("thresholds"));
@@ -355,8 +355,8 @@ TEST_F(AlertE2ETest, LegacyAlertsSectionIsMigratedAndProcessStarts) {
     EXPECT_TRUE(persisted.contains("sampling"));
 
     // 迁移后照常推送快照（进程健康），且仍然不发资源类通知。
-    EXPECT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 10s).has_value());
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 2s).has_value());
+    EXPECT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 10s).has_value());
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 2s).has_value());
 }
 
 }  // namespace

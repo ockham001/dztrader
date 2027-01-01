@@ -25,7 +25,7 @@
 #include <drogon/WebSocketConnection.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_io.h>
 #include <dztrader/platform/strategy_register.h>
@@ -113,7 +113,7 @@ struct RawInstFrame {
 
 /// 排空 reader，返回第一个指定类型的 ext_inst 帧原始字节（UI_INPUT payload 是 raw bytes，
 /// 不能经 ReadyShmFixture::capture_inst_frame 按 JSON 解析）。
-RawInstFrame capture_raw_inst_frame(ReadyShmFixture& shm, DzFrameType type) {
+RawInstFrame capture_raw_inst_frame(ReadyShmFixture& shm, dztrader::FrameType type) {
     RawInstFrame out;
     while (const auto* raw = shm.reader->next_frame()) {
         const shm::FrameView view(raw);
@@ -711,7 +711,7 @@ TEST_F(StrategyControllerTest, CreateAsNonAdminReturns403AdminRequired) {
     auto resp = invoke(&StrategyCtrl::create,
                        user_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
     expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateInvalidJsonReturns400InvalidJson) {
@@ -719,7 +719,7 @@ TEST_F(StrategyControllerTest, CreateInvalidJsonReturns400InvalidJson) {
     use_ready_shm(shm);
     auto resp = invoke(&StrategyCtrl::create, admin_req("{not json"));
     expect_code(resp, drogon::k400BadRequest, "invalid json", "invalid_json");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateNonObjectBodyReturns400InvalidBody) {
@@ -729,7 +729,7 @@ TEST_F(StrategyControllerTest, CreateNonObjectBodyReturns400InvalidBody) {
         auto resp = invoke(&StrategyCtrl::create, admin_req(raw));
         expect_code(resp, drogon::k400BadRequest, "bad request", "invalid_body");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateInvalidStrategyIdReturns400) {
@@ -745,7 +745,7 @@ TEST_F(StrategyControllerTest, CreateInvalidStrategyIdReturns400) {
                    admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
         expect_code(resp, drogon::k400BadRequest, "invalid strategy id", "invalid_strategy_id");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateInvalidStrategyEntryReturns400) {
@@ -776,7 +776,7 @@ TEST_F(StrategyControllerTest, CreateInvalidStrategyEntryReturns400) {
         expect_code(resp, drogon::k400BadRequest, "invalid strategy entry",
                     "invalid_strategy_entry");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateEntryNotExecutableReturns400) {
@@ -793,7 +793,7 @@ TEST_F(StrategyControllerTest, CreateEntryNotExecutableReturns400) {
                    admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
         expect_code(resp, drogon::k400BadRequest, "entry not executable", "entry_not_executable");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateMdSourceNotRegisteredReturns400) {
@@ -813,7 +813,7 @@ TEST_F(StrategyControllerTest, CreateMdSourceNotRegisteredReturns400) {
         expect_code(resp, drogon::k400BadRequest, "md source not registered",
                     "md_source_not_registered");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreatePythonNotExecutableReturns400) {
@@ -833,7 +833,7 @@ TEST_F(StrategyControllerTest, CreatePythonNotExecutableReturns400) {
                 nlohmann::json{{"exe", py}, {"md_source", "dzmd_ctp"}, {"python", python}}.dump()));
         expect_code(resp, drogon::k400BadRequest, "python not executable", "python_not_executable");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateDuplicateReturns409StrategyExists) {
@@ -846,7 +846,7 @@ TEST_F(StrategyControllerTest, CreateDuplicateReturns409StrategyExists) {
     auto resp = invoke(&StrategyCtrl::create,
                        admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
     expect_code(resp, drogon::k409Conflict, "strategy exists", "strategy_exists");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateDuplicateIgnoresAsciiCaseReturns409StrategyExists) {
@@ -860,7 +860,7 @@ TEST_F(StrategyControllerTest, CreateDuplicateIgnoresAsciiCaseReturns409Strategy
     auto resp = invoke(&StrategyCtrl::create,
                        admin_req(nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}}.dump()));
     expect_code(resp, drogon::k409Conflict, "strategy exists", "strategy_exists");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 }
 
 TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
@@ -885,7 +885,7 @@ TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
     const int64_t request_id = resp_body.at("request_id").get<int64_t>();
     EXPECT_GT(request_id, 0);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER);
     ASSERT_TRUE(cap.found) << "POST must write REQUEST_STRATEGY_REGISTER";
     ASSERT_EQ(cap.payload.size(), 2u);
     EXPECT_EQ(cap.payload.at("request_id").get<int64_t>(), request_id);
@@ -932,7 +932,7 @@ TEST_F(StrategyControllerTest, CreateWriteFailureReturns503AndCancelsPending) {
     ASSERT_TRUE(shm.block_next_write_page().has_value());
     auto resp = invoke(&StrategyCtrl::create, admin_req(raw));
     expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
 
     // 失败请求分配的 id=1 已取消：伪 RTN 不投递
     strategy_domain_->on_rtn_strategy_register(nlohmann::json{{"request_id", 1}, {"ok", true}});
@@ -960,7 +960,7 @@ TEST_F(StrategyControllerTest, PatchAsNonAdminReturns403AdminRequired) {
     auto resp =
         invoke(&StrategyCtrl::patch, user_req(R"({"args":["--x"]})"), std::string("stg_demo"));
     expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PatchUnknownOrNonStrategyReturns404) {
@@ -977,7 +977,7 @@ TEST_F(StrategyControllerTest, PatchUnknownOrNonStrategyReturns404) {
     auto non_strategy =
         invoke(&StrategyCtrl::patch, admin_req(R"({"args":["--x"]})"), std::string("dzmd_ctp"));
     expect_code(non_strategy, drogon::k404NotFound, "strategy not found", "strategy_not_found");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PatchInvalidJsonReturns400InvalidJson) {
@@ -989,7 +989,7 @@ TEST_F(StrategyControllerTest, PatchInvalidJsonReturns400InvalidJson) {
 
     auto resp = invoke(&StrategyCtrl::patch, admin_req("{not json"), std::string("stg_demo"));
     expect_code(resp, drogon::k400BadRequest, "invalid json", "invalid_json");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PatchNonObjectBodyReturns400InvalidBody) {
@@ -1001,7 +1001,7 @@ TEST_F(StrategyControllerTest, PatchNonObjectBodyReturns400InvalidBody) {
 
     auto resp = invoke(&StrategyCtrl::patch, admin_req("[]"), std::string("stg_demo"));
     expect_code(resp, drogon::k400BadRequest, "bad request", "invalid_body");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PatchImmutableFieldsReturn400ImmutableField) {
@@ -1019,7 +1019,7 @@ TEST_F(StrategyControllerTest, PatchImmutableFieldsReturn400ImmutableField) {
         auto resp = invoke(&StrategyCtrl::patch, admin_req(body), std::string("stg_demo"));
         expect_code(resp, drogon::k400BadRequest, "immutable field", "immutable_field");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PatchSuccessReturns200AndWritesSetProcessConfig) {
@@ -1039,7 +1039,7 @@ TEST_F(StrategyControllerTest, PatchSuccessReturns200AndWritesSetProcessConfig) 
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG);
     ASSERT_TRUE(cap.found) << "PATCH must write SET_PROCESS_CONFIG";
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
     EXPECT_EQ(cap.payload.at("config"), patch);
@@ -1067,7 +1067,7 @@ TEST_F(StrategyControllerTest, PatchWriteFailureReturns503WithoutCode) {
     auto resp =
         invoke(&StrategyCtrl::patch, admin_req(R"({"args":["--x"]})"), std::string("stg_demo"));
     expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_PROCESS_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG).found);
 }
 
 // ============================================================================
@@ -1101,7 +1101,7 @@ TEST_F(StrategyControllerTest, ControlAsNonAdminReturns403AdminRequiredBeforeTar
             expect_code(resp, drogon::k403Forbidden, "admin required", "admin_required");
         }
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL).found);
 }
 
 TEST_F(StrategyControllerTest, ControlUnknownOrNonStrategyReturns404StrategyNotFound) {
@@ -1117,7 +1117,7 @@ TEST_F(StrategyControllerTest, ControlUnknownOrNonStrategyReturns404StrategyNotF
         auto gateway = invoke(handler, admin_req(), std::string("dzmd_ctp"));
         expect_code(gateway, drogon::k404NotFound, "strategy not found", "strategy_not_found");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL).found);
 }
 
 TEST_F(StrategyControllerTest, ControlWriterNotReadyReturns503WithoutCode) {
@@ -1145,7 +1145,7 @@ TEST_F(StrategyControllerTest, ControlWriteFailureReturns503WithoutCode) {
         auto resp = invoke(handler, admin_req(), std::string("stg_demo"));
         expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL).found);
 }
 
 TEST_F(StrategyControllerTest, StartSuccessReturns200AndWritesStartFrame) {
@@ -1159,7 +1159,7 @@ TEST_F(StrategyControllerTest, StartSuccessReturns200AndWritesStartFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "start must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Start");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
@@ -1178,7 +1178,7 @@ TEST_F(StrategyControllerTest, StopSuccessReturns200AndWritesStopFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "stop must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Stop");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
@@ -1198,7 +1198,7 @@ TEST_F(StrategyControllerTest, RemoveSuccessReturns200AndWritesRemoveFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "remove must write REQUEST_PROCESS_CONTROL";
     EXPECT_EQ(cap.payload.at("action").get<std::string>(), "Remove");
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
@@ -2784,7 +2784,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigNonAdminReturns403BeforeBodyAndNo
     expect_code(
         invoke(&StrategyCtrl::put_console_config, user_req(console_config_payload().dump())),
         drogon::k403Forbidden, "admin required", "admin_required");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PutConsoleConfigInvalidJsonAndNonObjectReturn400) {
@@ -2797,7 +2797,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigInvalidJsonAndNonObjectReturn400)
         expect_code(invoke(&StrategyCtrl::put_console_config, admin_req(raw)),
                     drogon::k400BadRequest, "bad request", "invalid_body");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PutConsoleConfigInvalidFieldsReturn400InvalidConsoleConfig) {
@@ -2827,7 +2827,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigInvalidFieldsReturn400InvalidCons
         expect_code(invoke(&StrategyCtrl::put_console_config, admin_req(body.dump())),
                     drogon::k400BadRequest, "invalid console config", "invalid_console_config");
     }
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
 }
 
 TEST_F(StrategyControllerTest, PutConsoleConfigSuccessWritesFrameAndReturnsOk) {
@@ -2843,7 +2843,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigSuccessWritesFrameAndReturnsOk) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG);
     ASSERT_TRUE(cap.found) << "PUT must write SET_STRATEGY_CONSOLE_CONFIG";
     EXPECT_EQ(cap.payload, payload);  // 四字段精确
     EXPECT_EQ(cap.payload.size(), 4u);
@@ -2854,7 +2854,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigSuccessWritesFrameAndReturnsOk) {
     with_extra["unknown"] = 99;
     auto resp2 = invoke(&StrategyCtrl::put_console_config, admin_req(with_extra.dump()));
     ASSERT_EQ(resp2->getStatusCode(), drogon::k200OK);
-    auto cap2 = shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG);
+    auto cap2 = shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG);
     ASSERT_TRUE(cap2.found);
     EXPECT_EQ(cap2.payload, payload);
     EXPECT_EQ(cap2.payload.size(), 4u);
@@ -2874,7 +2874,7 @@ TEST_F(StrategyControllerTest, PutConsoleConfigWriteFailureReturns503WithoutCode
     expect_no_code(
         invoke(&StrategyCtrl::put_console_config, admin_req(console_config_payload().dump())),
         drogon::k503ServiceUnavailable, "shm write failed");
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG).found);
 }
 
 // ============================================================================
@@ -2982,7 +2982,7 @@ TEST_F(StrategyControllerTest, ConsoleInputRunningWritesRawUiInputFrameAndEchoes
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
 
-    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    const auto frame = capture_raw_inst_frame(shm, dztrader::FRAME_UI_INPUT);
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.instance_id, "stg_demo");
     EXPECT_EQ(frame.payload.size(), content.size());
@@ -3009,7 +3009,7 @@ TEST_F(StrategyControllerTest,
     ASSERT_NE(ok_resp.get(), nullptr);
     ASSERT_EQ(ok_resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(ok_resp), (nlohmann::json{{"ok", true}}));
-    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    const auto frame = capture_raw_inst_frame(shm, dztrader::FRAME_UI_INPUT);
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.instance_id, "stg_demo");
     EXPECT_EQ(frame.payload.size(), exactly.size());
@@ -3041,7 +3041,7 @@ TEST_F(StrategyControllerTest, ConsoleInputOneMBPageCapIsPageAwareAndExactBounda
     ASSERT_NE(ok_resp.get(), nullptr);
     ASSERT_EQ(ok_resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(ok_resp), (nlohmann::json{{"ok", true}}));
-    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    const auto frame = capture_raw_inst_frame(shm, dztrader::FRAME_UI_INPUT);
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.instance_id, "stg_demo");
     EXPECT_EQ(frame.payload.size(), exactly.size());
@@ -3082,7 +3082,7 @@ TEST_F(StrategyControllerTest, ConsoleInputWriteFailureReturns503WithoutCodeAndN
     auto resp = call_console_input("stg_demo", R"({"content":"hello"})");
     expect_no_code(resp, drogon::k503ServiceUnavailable, "shm write failed");
     // 写失败不回显、不留 UI_INPUT 帧（fixture 的页填充帧除外）
-    const auto frame = capture_raw_inst_frame(shm, DZ_FRAME_UI_INPUT);
+    const auto frame = capture_raw_inst_frame(shm, dztrader::FRAME_UI_INPUT);
     EXPECT_FALSE(frame.found);
     EXPECT_TRUE(input_echoes_.empty());
 }

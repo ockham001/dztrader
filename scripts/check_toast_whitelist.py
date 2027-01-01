@@ -120,7 +120,7 @@ def _contract(
     """最小 notify-ui 契约夹具：保留两个计数锚点的真实句式。"""
     secondary_value = declared if secondary_declared is None else secondary_declared
     lines = [
-        "# DZ_FRAME_NOTIFY_UI（夹具）",
+        "# FRAME_NOTIFY_UI（夹具）",
         "",
         "## toast 白名单（夹具）",
         "",

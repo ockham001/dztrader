@@ -47,7 +47,7 @@ FactoryProbe& probe() {
 }
 
 /// 测试替身：只验证"查表得到工厂并被调用"，不实现任何真实语义
-class StubDatabase final : public db::Database {
+class StubDatabase final : public db::DatabaseBackend {
 public:
     std::unique_ptr<db::Session> session(bool /*read_only*/) override { return nullptr; }
     [[nodiscard]] db::Capability capabilities() const noexcept override {
@@ -56,8 +56,8 @@ public:
     void migrate() override {}
 };
 
-std::unique_ptr<db::Database> make_stub(const db::Config& config,
-                                        std::span<const db::ResourceSchema> /*schemas*/) {
+std::unique_ptr<db::DatabaseBackend> make_stub(const db::Config& config,
+                                               std::span<const db::ResourceSchema> /*schemas*/) {
     ++probe().calls;
     probe().backend = config.backend;
     probe().option_count = config.options.size();
@@ -66,7 +66,7 @@ std::unique_ptr<db::Database> make_stub(const db::Config& config,
 
 struct CaughtError {
     bool caught = false;
-    DzErrorCode code = DZ_EC_OK;
+    dztrader::ErrorCode code = dztrader::ErrorCode::Ok;
     std::string message;
 };
 
@@ -95,7 +95,7 @@ TEST(DriverRegistryTest, RegisterAndHasDriver) {
 TEST(DriverRegistryTest, EmptyBackendRejected) {
     const CaughtError error = catch_error([] { internal::register_driver("", &make_stub); });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(DriverRegistryTest, DuplicateBackendRejected) {
@@ -104,7 +104,7 @@ TEST(DriverRegistryTest, DuplicateBackendRejected) {
     const CaughtError error =
         catch_error([&backend] { internal::register_driver(backend, &make_stub); });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(error.message, "driver already registered | backend=" + backend);
 }
 
@@ -112,7 +112,7 @@ TEST(DriverRegistryTest, NullFactoryRejected) {
     const CaughtError error =
         catch_error([] { internal::register_driver("reg_null_factory", nullptr); });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(DriverRegistryTest, EnsureRegistersBuiltinDriversIdempotently) {
@@ -131,7 +131,7 @@ TEST(DriverRegistryTest, CreateDatabaseDispatchesToRegisteredFactory) {
     internal::register_driver(backend, &make_stub);
     probe() = FactoryProbe{};
     const db::Config config{.backend = backend, .options = {{"path", "x"}}};
-    const std::unique_ptr<db::Database> database = internal::create_database(config, {});
+    const std::unique_ptr<db::DatabaseBackend> database = internal::create_database(config, {});
     ASSERT_NE(database, nullptr);
     EXPECT_EQ(probe().calls, 1);
     EXPECT_EQ(probe().backend, backend);
@@ -144,16 +144,16 @@ TEST(DriverRegistryTest, CreateDatabaseUnknownBackendRejected) {
     const CaughtError error =
         catch_error([&] { static_cast<void>(internal::create_database(config, {})); });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_UNSUPPORTED_BACKEND);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbUnsupportedBackend);
     EXPECT_EQ(error.message, "unsupported backend: backend=nope");
 }
 
 TEST(DriverRegistryTest, DatabaseOpenUnknownBackendKeepsCodeAndMessage) {
     const db::Config config{.backend = "nope", .options = {}};
     const CaughtError error =
-        catch_error([&] { static_cast<void>(db::Database::open(config, {})); });
+        catch_error([&] { static_cast<void>(db::DatabaseBackend::open(config, {})); });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_UNSUPPORTED_BACKEND);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbUnsupportedBackend);
     EXPECT_EQ(error.message, "unsupported backend: backend=nope");
 }
 
@@ -169,12 +169,12 @@ protected:
     }
 
     std::filesystem::path path_;
-    std::unique_ptr<db::Database> database_;
+    std::unique_ptr<db::DatabaseBackend> database_;
     std::unique_ptr<db::Session> session_;
 };
 
 TEST_F(SqliteRegistryTest, OpenRegisteredSqliteBackend) {
-    database_ = db::Database::open(
+    database_ = db::DatabaseBackend::open(
         db::Config{.backend = "sqlite", .options = {{"path", path_.string()}}}, {});
     ASSERT_NE(database_, nullptr);
     EXPECT_TRUE(db::has(database_->capabilities(), db::Capability::SnapshotRead));
@@ -184,19 +184,20 @@ TEST_F(SqliteRegistryTest, OpenRegisteredSqliteBackend) {
 
 TEST_F(SqliteRegistryTest, SqliteMissingPathRejected) {
     const CaughtError error = catch_error([&] {
-        static_cast<void>(db::Database::open(db::Config{.backend = "sqlite", .options = {}}, {}));
+        static_cast<void>(
+            db::DatabaseBackend::open(db::Config{.backend = "sqlite", .options = {}}, {}));
     });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_OPEN_FAILED);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbOpenFailed);
     EXPECT_EQ(error.message, "sqlite path option is required");
 }
 
 TEST_F(SqliteRegistryTest, SqliteEmptyPathRejected) {
     const CaughtError error = catch_error([&] {
-        static_cast<void>(
-            db::Database::open(db::Config{.backend = "sqlite", .options = {{"path", ""}}}, {}));
+        static_cast<void>(db::DatabaseBackend::open(
+            db::Config{.backend = "sqlite", .options = {{"path", ""}}}, {}));
     });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_OPEN_FAILED);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbOpenFailed);
     EXPECT_EQ(error.message, "sqlite path option is required");
 }

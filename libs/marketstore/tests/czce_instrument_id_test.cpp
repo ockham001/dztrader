@@ -22,8 +22,8 @@
 #include <string_view>
 #include <utility>
 
-#include <dztrader/data_type.h>       // DZ_OPTION_CALL / DZ_OPTION_PUT
-#include <dztrader/date_time/date.h>  // Date（用真实日期构造 DzDate 天数）
+#include <dztrader/types.h>           // dztrader::OptionType::Call / dztrader::OptionType::Put
+#include <dztrader/date_time/date.h>  // Date（用真实日期构造 dztrader::Date 天数）
 #include <dztrader/marketstore/czce_instrument_id.h>
 
 namespace dztrader::marketstore {
@@ -32,7 +32,7 @@ namespace {
 /// 导入执行日（契约 §5.1 的「严格早于导入执行日」判定基准）：2026-12-12。
 constexpr std::int32_t kImportDate = dztrader::Date{2026, 12, 12}.days_since_epoch();
 
-/// `YYYY-MM-DD` -> `DzDate` 天数（用例里写日期字面量而不是魔法数字）。
+/// `YYYY-MM-DD` -> `dztrader::Date` 天数（用例里写日期字面量而不是魔法数字）。
 constexpr std::int32_t day(int year, int month, int day_of_month) {
     return dztrader::Date{year, month, day_of_month}.days_since_epoch();
 }
@@ -56,7 +56,7 @@ InstrumentRecord make_option(std::string instrument_id,
     record.exchange_id = "CZCE";
     record.product_class = "option";
     record.last_trade_date = last_trade_date;
-    record.option_type = DZ_OPTION_CALL;
+    record.option_type = static_cast<std::int32_t>(dztrader::OptionType::Call);
     record.underlying_id = std::move(underlying_id);
     return record;
 }
@@ -149,7 +149,7 @@ TEST(CzceInstrumentIdTest, ExpiredFuturesRewrittenFromLastTradeDate) {
 // ============================================================================
 
 TEST(CzceInstrumentIdTest, ZeroLastTradeDateIsDateUnresolvable) {
-    // `DzDate` 的 NA（0）= 到期年推不出，fail-closed 拒绝，不得改用 list_date 兜底。
+    // `dztrader::Date` 的 NA（0）= 到期年推不出，fail-closed 拒绝，不得改用 list_date 兜底。
     expect_rejected(
         normalize_czce_instrument_id(make_future("MA601", 0), std::nullopt, kImportDate), "MA601",
         "", "date_unresolvable");
@@ -270,7 +270,7 @@ TEST(CzceInstrumentIdTest, OptionCascadeRewritesIdAndUnderlying) {
 TEST(CzceInstrumentIdTest, PutOptionCascadesToo) {
     // `option_type` 非 0 即期权（看跌是 -1，不是 1，也要级联）。
     InstrumentRecord record = make_option("SR707P6100", day(2027, 6, 11), "SR707");
-    record.option_type = DZ_OPTION_PUT;
+    record.option_type = static_cast<std::int32_t>(dztrader::OptionType::Put);
     expect_rewritten(normalize_czce_instrument_id(record, day(2017, 7, 14), kImportDate),
                      "SR1707P6100", "SR1707");
 }

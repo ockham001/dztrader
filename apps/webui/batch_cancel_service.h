@@ -57,7 +57,7 @@ struct BatchCancelOutcome {
     };
     Kind kind = Kind::TimedOut;
     /// RSP 的计数（`kind == Ok` 时有效；其他情况全 0）
-    dztrader::platform::DzBatchCancelRsp rsp{};
+    dztrader::platform::BatchCancelRsp rsp{};
 };
 
 /// 批量撤单请求-响应关联。
@@ -101,7 +101,7 @@ public:
     /// 兑现一次在途请求（帧 handler 调）。找不到该编号 = 已超时兑现 / 不是我们的请求：
     /// 记 DEBUG 后忽略（**多网关会各回一条 RSP**？不会——只有归属网关回，但重放/重复帧
     /// 仍可能让同一条 RSP 到达两次，必须幂等）。
-    void complete(const dztrader::platform::DzBatchCancelRsp& rsp);
+    void complete(const dztrader::platform::BatchCancelRsp& rsp);
 
     /// 在途请求数（测试与诊断用）。
     [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }

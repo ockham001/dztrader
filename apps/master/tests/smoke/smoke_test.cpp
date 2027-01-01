@@ -28,7 +28,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/channel_meta.h>
@@ -189,22 +189,22 @@ bool process_alive(uint32_t pid) {
 #endif
 }
 
-/// basic 帧 (定长结构体 payload 紧跟 DzFrameHeader, 无 ext 头): 无法按 JSON 解析。
-/// 策略/交易链路会在事件通道产生此类帧 (TD_ORDER_REQ=DZ_FRAME_TD_ORDER_REQ /
-/// ORDER_REPORT=DZ_FRAME_ORDER_REPORT), 混在 ext 帧里, drain 时只记摘要跳过 payload 解析。
+/// basic 帧 (定长结构体 payload 紧跟 dztrader::FrameHeader, 无 ext 头): 无法按 JSON 解析。
+/// 策略/交易链路会在事件通道产生此类帧 (TD_ORDER_REQ=dztrader::FRAME_TD_ORDER_REQ /
+/// ORDER_REPORT=dztrader::FRAME_ORDER_REPORT), 混在 ext 帧里, drain 时只记摘要跳过 payload 解析。
 /// 注意: PRELOAD_MD_SHM 不是 basic (ext-inst 头, 契约 SHM 通道配置), 见 drain_available
 /// 中的显式分支; 只有 PRELOAD_EVENT_SHM 是 basic。
-bool frame_is_basic_struct(DzFrameType t) {
+bool frame_is_basic_struct(dztrader::FrameType t) {
     switch (t) {
-        case DZ_FRAME_TD_ORDER_REQ:
-        case DZ_FRAME_TD_ORDER_CANCEL_REQ:
-        case DZ_FRAME_TD_QUERY_ACCOUNT_STATUS:
-        case DZ_FRAME_PRELOAD_EVENT_SHM:
-        case DZ_FRAME_ORDER_REPORT:
-        case DZ_FRAME_TRADE_REPORT:
-        case DZ_FRAME_POSITION_INFO:
-        case DZ_FRAME_TRADING_ACCOUNT:
-        case DZ_FRAME_TICK:
+        case dztrader::FRAME_TD_ORDER_REQ:
+        case dztrader::FRAME_TD_ORDER_CANCEL_REQ:
+        case dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS:
+        case dztrader::FRAME_PRELOAD_EVENT_SHM:
+        case dztrader::FRAME_ORDER_REPORT:
+        case dztrader::FRAME_TRADE_REPORT:
+        case dztrader::FRAME_POSITION_INFO:
+        case dztrader::FRAME_TRADING_ACCOUNT:
+        case dztrader::FRAME_TICK:
             return true;
         default:
             return false;
@@ -230,7 +230,7 @@ std::vector<std::string> split_text_lines(const std::string& text) {
 }
 
 struct DecodedFrame {
-    DzFrameType type{};
+    dztrader::FrameType type{};
     std::string instance_id;  // 空 = 无 instance_id 帧
     nlohmann::json payload;   // 空 payload 帧 -> null
     std::string text;         // 变长文本 payload (OUTPUT_UI)
@@ -561,7 +561,7 @@ protected:
         // 刷新订阅者快照: writer 创建时的快照可能早于 master 注册订阅者
         // (CI 负载下 master 拉起子进程更慢), 过期快照会漏唤醒目标进程
         writer_->refresh_subscribers();
-        if (writer_->write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
+        if (writer_->write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
             writer_->notify_subscribers();
         }
     }
@@ -578,24 +578,25 @@ protected:
             DecodedFrame df;
             df.type = view.type();
             std::string summary = std::to_string(static_cast<int>(df.type));
-            if (df.type == DZ_FRAME_ACCOUNT_STATUS &&
-                view.frame_size() >= sizeof(DzFrameHeader) + sizeof(DzAccountStatus)) {
+            if (df.type == dztrader::FRAME_ACCOUNT_STATUS &&
+                view.frame_size() >=
+                    sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatus)) {
                 // 账户状态 basic 广播帧 (契约 account-status): 定长 payload, 无扩展头,
                 // 拷出累积 (帧指针在下次 next_frame 失效)
-                DzAccountStatus status;
-                std::memcpy(&status, &view.payload<DzAccountStatus>(), sizeof(status));
+                dztrader::AccountStatus status;
+                std::memcpy(&status, &view.payload<dztrader::AccountStatus>(), sizeof(status));
                 account_status_frames_.push_back(status);
                 summary += " acct=" + std::string(status.account_id) +
                            " gw=" + std::string(status.gateway_name) +
                            " state=" + std::to_string(static_cast<int>(status.state));
-            } else if (df.type == DZ_FRAME_UI_INPUT) {
+            } else if (df.type == dztrader::FRAME_UI_INPUT) {
                 // 测试自身写出的 UI_INPUT 文本帧 (广播介质对所有读者可见): 非 JSON,
                 // 只记摘要, 不进策略输出断言集合
                 df.instance_id = std::string(view.ext_inst_id());
                 const auto size = view.ext_inst_payload_size();
                 df.text.assign(reinterpret_cast<const char*>(view.ext_inst_payload()), size);
                 summary += " inst=" + df.instance_id + " ui_input=" + df.text;
-            } else if (df.type == DZ_FRAME_OUTPUT_UI) {
+            } else if (df.type == dztrader::FRAME_OUTPUT_UI) {
                 // 策略上行文本帧 (契约 strategy: 变长 UTF-8 文本, 无固定 schema, 不是 JSON):
                 // 只收 instance_id 属于已知策略的帧 (身份边界断言), 拷出累积供 UI E2E 断言
                 df.instance_id = std::string(view.ext_inst_id());
@@ -611,14 +612,14 @@ protected:
                     }
                 }
                 summary += " inst=" + df.instance_id + " text=" + df.text;
-            } else if (df.type == DZ_FRAME_PRELOAD_MD_SHM) {
+            } else if (df.type == dztrader::FRAME_PRELOAD_MD_SHM) {
                 // 《帧契约：SHM 通道配置》: PRELOAD_MD_SHM 是 ext-inst 帧 (instance_id =
-                // 行情通道名), payload = struct DzShmPreload (非 JSON); 与 basic 的
+                // 行情通道名), payload = struct dztrader::ShmPreload (非 JSON); 与 basic 的
                 // PRELOAD_EVENT_SHM 布局不同, 不能按 basic 跳过, 也不能当 JSON 解析。
                 df.instance_id = std::string(view.ext_inst_id());
                 summary += " preload_md inst=" + df.instance_id;
-                if (view.ext_inst_payload_size() >= sizeof(DzShmPreload)) {
-                    DzShmPreload params{};
+                if (view.ext_inst_payload_size() >= sizeof(dztrader::ShmPreload)) {
+                    dztrader::ShmPreload params{};
                     std::memcpy(&params, view.ext_inst_payload(), sizeof(params));
                     summary += " pages=" + std::to_string(params.pages) +
                                " bytes=" + std::to_string(params.bytes);
@@ -762,9 +763,9 @@ protected:
     std::set<std::string> expected_ui_instances_{"stg_demo"};
     /// instance_id 不在 expected_ui_instances_ 内的 OUTPUT_UI 帧数 (身份边界回归)
     std::size_t unexpected_ui_instance_count_ = 0;
-    /// 契约 account-status: 排空中捕获的 DZ_FRAME_ACCOUNT_STATUS 账户状态帧 payload (帧指针会失效,
-    /// 拷出)
-    std::vector<DzAccountStatus> account_status_frames_;
+    /// 契约 account-status: 排空中捕获的 dztrader::FRAME_ACCOUNT_STATUS 账户状态帧 payload
+    /// (帧指针会失效, 拷出)
+    std::vector<dztrader::AccountStatus> account_status_frames_;
     /// REST 登录后的 JWT (login() 填充; REST 读端点与 WS 建连共用)
     std::string auth_token_;
 };
@@ -917,7 +918,7 @@ protected:
         if (::testing::Test::HasFailure() && writer_ && master_ && master_->pid() != 0 &&
             process_alive(static_cast<uint32_t>(master_->pid()))) {
             for (const char* target : {"stg_demo", "dzmd_ctp", "dztd_ctp", "dzweb"}) {
-                platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, target);
+                platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, target);
             }
             writer_->notify_subscribers();
             ioc_.run_for(1500ms);
@@ -960,9 +961,10 @@ protected:
     bool send_ui_input(std::string_view command, std::string_view strategy = "stg_demo") {
         writer_->refresh_subscribers();  // 防过期订阅者快照漏唤醒策略
         const std::string instance(strategy);
-        const bool ok = writer_->write_ext_inst_frame(
-            DZ_FRAME_UI_INPUT, instance.c_str(), reinterpret_cast<const std::byte*>(command.data()),
-            static_cast<uint32_t>(command.size()));
+        const bool ok =
+            writer_->write_ext_inst_frame(dztrader::FRAME_UI_INPUT, instance.c_str(),
+                                          reinterpret_cast<const std::byte*>(command.data()),
+                                          static_cast<uint32_t>(command.size()));
         if (ok) {
             writer_->notify_subscribers();
         }
@@ -973,7 +975,8 @@ protected:
     bool send_process_control(platform::ProcessAction action, std::string_view target) {
         platform::ProcessControlReq req{
             .action = action, .target = std::string(target), .config = std::nullopt};
-        const bool ok = platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+        const bool ok =
+            platform::write_ext_json(*writer_, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req);
         if (ok) {
             writer_->notify_subscribers();
         }
@@ -1272,8 +1275,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     //    RTN_PROCESS_STATUS (shm_manager_frame.cpp report_full_snapshot)
     const auto saw_running = [&](const std::string& name) {
         for (auto& f : drain_available(*reader_)) {
-            if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.payload.value("name", "") == name &&
-                f.payload.value("state", "") == "Running") {
+            if (f.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                f.payload.value("name", "") == name && f.payload.value("state", "") == "Running") {
                 return true;
             }
         }
@@ -1328,16 +1331,17 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         << " — possible gateway ctor omitted default_schedules_td() (apps/ctp/td/td_api.cpp)";
 
     // 1c-2. 账户状态回路: td 配置了账户 CTP001 但从不连接 (dztd_ctp.json stub)
-    //     -> td 启动读完配置应推 DZ_FRAME_ACCOUNT_STATUS Offline 帧 (契约 account-status 触发场景
-    //     1)。 DZ_FRAME_ACCOUNT_STATUS 帧由 drain_available 统一捕获 (account_status_frames_);
-    //     启动帧可能 早于 reader 打开被错过, 但 QUERY_FULL_SNAPSHOT 触发 td 快照重推 Offline
-    //     (force=true), 故用既有 wait_until + 快照触发轮询窗口兜底 (10s 与本文件
-    //     其他轮询窗口一致; 负载下 3s 偏紧)。
+    //     -> td 启动读完配置应推 dztrader::FRAME_ACCOUNT_STATUS Offline 帧 (契约 account-status
+    //     触发场景 1)。 dztrader::FRAME_ACCOUNT_STATUS 帧由 drain_available 统一捕获
+    //     (account_status_frames_); 启动帧可能 早于 reader 打开被错过, 但 QUERY_FULL_SNAPSHOT 触发
+    //     td 快照重推 Offline (force=true), 故用既有 wait_until + 快照触发轮询窗口兜底 (10s
+    //     与本文件 其他轮询窗口一致; 负载下 3s 偏紧)。
     const auto saw_account_offline = [&] {
         (void)drain_available(*reader_);  // 排空并捕获 2018 payload 到 account_status_frames_
         for (const auto& s : account_status_frames_) {
-            if (std::string(s.account_id) == "CTP001" && s.state == DZ_ACCOUNT_OFFLINE &&
-                std::string(s.gateway_name) == "dztd_ctp" && s.date == 0) {
+            if (std::string(s.account_id) == "CTP001" &&
+                s.state == dztrader::AccountState::Offline &&
+                std::string(s.gateway_name) == "dztd_ctp" && s.date == dztrader::Date::INVALID) {
                 return true;
             }
         }
@@ -1351,14 +1355,14 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         wait_until([&] { return saw_running("dzweb"); }, 20000, send_query_snapshot);
     ASSERT_TRUE(webui_running) << "dzweb did not report Running within 20s";
 
-    // 1a. 策略注册帧 E2E (#1015 S4 / 契约 process「DZ_FRAME_REQUEST_STRATEGY_REGISTER」):
+    // 1a. 策略注册帧 E2E (#1015 S4 / 契约 process「dztrader::FRAME_REQUEST_STRATEGY_REGISTER」):
     //     初始 dztraderd.json 无策略条目; 经事件通道写注册请求 (只带必填
     //     exe/md_source, ID/kind 与 work_dir/args/env/restart 由 master 派生/缺省补齐) ->
     //     master 校验并单写者原子写入配置, 固定帧序: RTN_PROCESS_CONFIG 全量 ->
     //     RTN_PROCESS_STATUS(Stopped,pid=0,无 event) -> RTN_STRATEGY_REGISTER
     //     (request_id 原样回带, ok=true, 无 code/error)。
     (void)drain_available(*reader_);  // 清掉之前的快照残帧, 保证帧序断言只含本次注册
-    std::vector<DzFrameType> register_frame_order;
+    std::vector<dztrader::FrameType> register_frame_order;
     bool saw_register_config_frame = false;
     bool saw_register_status_frame = false;
     bool saw_register_result_frame = false;
@@ -1367,8 +1371,9 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     bool register_result_ok = false;
     const auto drain_register = [&] {
         for (auto& f : drain_available(*reader_)) {
-            if (f.type == DZ_FRAME_RTN_PROCESS_CONFIG && f.has_payload && f.payload.is_object() &&
-                f.payload.contains("stg_demo") && !saw_register_config_frame) {
+            if (f.type == dztrader::FRAME_RTN_PROCESS_CONFIG && f.has_payload &&
+                f.payload.is_object() && f.payload.contains("stg_demo") &&
+                !saw_register_config_frame) {
                 saw_register_config_frame = true;
                 const auto& entry = f.payload["stg_demo"];
                 register_config_ok =
@@ -1382,14 +1387,15 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
                     entry["env"].is_object() && entry.contains("restart") &&
                     entry["restart"].is_object() && !entry.contains("display_name");
                 register_frame_order.push_back(f.type);
-            } else if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.has_payload &&
+            } else if (f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.has_payload &&
                        f.payload.value("name", "") == "stg_demo" && !saw_register_status_frame) {
                 saw_register_status_frame = true;
                 register_status_ok = f.payload.value("state", "") == "Stopped" &&
                                      f.payload.value("pid", -1) == 0 &&
                                      !f.payload.contains("event");
                 register_frame_order.push_back(f.type);
-            } else if (f.type == DZ_FRAME_RTN_STRATEGY_REGISTER && !saw_register_result_frame) {
+            } else if (f.type == dztrader::FRAME_RTN_STRATEGY_REGISTER &&
+                       !saw_register_result_frame) {
                 saw_register_result_frame = true;
                 register_result_ok = f.has_payload && f.payload.value("request_id", 0) == 1 &&
                                      f.payload.value("ok", false) && !f.payload.contains("code") &&
@@ -1401,8 +1407,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     const nlohmann::json register_payload = {
         {"request_id", 1},
         {"strategy", {{"exe", strategy_exe_.string()}, {"md_source", "dzmd_ctp"}}}};
-    ASSERT_TRUE(
-        platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_STRATEGY_REGISTER, register_payload))
+    ASSERT_TRUE(platform::write_ext_json(*writer_, dztrader::FRAME_REQUEST_STRATEGY_REGISTER,
+                                         register_payload))
         << "write REQUEST_STRATEGY_REGISTER failed";
     ASSERT_TRUE(wait_until(
         [&] {
@@ -1416,9 +1422,9 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
         << "RTN_PROCESS_STATUS for registered strategy must be Stopped/pid=0/event-less";
     ASSERT_EQ(register_frame_order.size(), 3U)
         << "unexpected registration frame count (expected config -> status -> result)";
-    EXPECT_EQ(register_frame_order[0], DZ_FRAME_RTN_PROCESS_CONFIG);
-    EXPECT_EQ(register_frame_order[1], DZ_FRAME_RTN_PROCESS_STATUS);
-    EXPECT_EQ(register_frame_order[2], DZ_FRAME_RTN_STRATEGY_REGISTER);
+    EXPECT_EQ(register_frame_order[0], dztrader::FRAME_RTN_PROCESS_CONFIG);
+    EXPECT_EQ(register_frame_order[1], dztrader::FRAME_RTN_PROCESS_STATUS);
+    EXPECT_EQ(register_frame_order[2], dztrader::FRAME_RTN_STRATEGY_REGISTER);
     {
         std::ifstream ifs(home_ / "configs" / "dztraderd.json");
         nlohmann::json persisted;
@@ -1459,7 +1465,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     bool saw_terminal_stopped = false;
     const auto drain_strategy_state = [&](const std::string& wanted) {
         for (auto& f : drain_available(*reader_)) {
-            if (f.type != DZ_FRAME_RTN_PROCESS_STATUS ||
+            if (f.type != dztrader::FRAME_RTN_PROCESS_STATUS ||
                 f.payload.value("name", "") != "stg_demo") {
                 continue;
             }
@@ -1630,13 +1636,13 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     // 2. 帧回路: SET_LOG_CONFIG 空 patch -> RTN_LOG_CONFIG (契约 log 回环, 配置缺失自愈路径)
     auto send_set_log_config = [&] {
         writer_->refresh_subscribers();  // 同上: 防过期订阅者快照漏唤醒
-        platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_LOG_CONFIG, "dzmd_ctp",
+        platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_SET_LOG_CONFIG, "dzmd_ctp",
                                           nlohmann::json::object());
     };
     const bool got_rtn = wait_until(
         [&] {
             for (auto& f : drain_available(*reader_)) {
-                if (f.type == DZ_FRAME_RTN_LOG_CONFIG && f.instance_id == "dzmd_ctp") {
+                if (f.type == dztrader::FRAME_RTN_LOG_CONFIG && f.instance_id == "dzmd_ctp") {
                     return true;
                 }
             }
@@ -1648,13 +1654,13 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     // 2b. td 帧回路: SET_LOG_CONFIG -> RTN_LOG_CONFIG (td 配置缺失自愈路径 + 帧回路)
     auto send_set_log_config_td = [&] {
         writer_->refresh_subscribers();  // 防过期订阅者快照漏唤醒
-        platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_LOG_CONFIG, "dztd_ctp",
+        platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_SET_LOG_CONFIG, "dztd_ctp",
                                           nlohmann::json::object());
     };
     const bool got_rtn_td = wait_until(
         [&] {
             for (auto& f : drain_available(*reader_)) {
-                if (f.type == DZ_FRAME_RTN_LOG_CONFIG && f.instance_id == "dztd_ctp") {
+                if (f.type == dztrader::FRAME_RTN_LOG_CONFIG && f.instance_id == "dztd_ctp") {
                     return true;
                 }
             }
@@ -1667,8 +1673,8 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     const bool got_snapshot = wait_until(
         [&] {
             for (auto& f : drain_available(*reader_)) {
-                if (f.instance_id == "dzmd_ctp" &&
-                    (f.type == DZ_FRAME_RTN_LOG_CONFIG || f.type == DZ_FRAME_RTN_MD_SHM_CONFIG)) {
+                if (f.instance_id == "dzmd_ctp" && (f.type == dztrader::FRAME_RTN_LOG_CONFIG ||
+                                                    f.type == dztrader::FRAME_RTN_MD_SHM_CONFIG)) {
                     return true;
                 }
             }
@@ -1854,9 +1860,9 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     auto send_shutdown_and_snapshot = [&] {
         writer_->refresh_subscribers();  // 防过期订阅者快照漏唤醒
         for (const char* target : {"dzmd_ctp", "dztd_ctp", "dzweb"}) {
-            platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, target);
+            platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, target);
         }
-        if (writer_->write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
+        if (writer_->write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0)) {
             writer_->notify_subscribers();
         }
     };
@@ -1875,7 +1881,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     const auto drain_status = [&](std::string_view wait_stopped_for) {
         bool stopped = false;
         for (auto& f : drain_available(*reader_)) {
-            if (!f.has_payload || f.type != DZ_FRAME_RTN_PROCESS_STATUS) {
+            if (!f.has_payload || f.type != dztrader::FRAME_RTN_PROCESS_STATUS) {
                 continue;
             }
             const std::string frame_name = f.payload.value("name", "");
@@ -2150,7 +2156,7 @@ protected:
         if (::testing::Test::HasFailure() && writer_ && master_ && master_->pid() != 0 &&
             process_alive(static_cast<uint32_t>(master_->pid()))) {
             for (const char* target : {"dztd_ctp", "dzweb"}) {
-                platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, target);
+                platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, target);
             }
             writer_->notify_subscribers();
             ioc_.run_for(1500ms);
@@ -2229,11 +2235,11 @@ protected:
             if (!f.has_payload) {
                 continue;
             }
-            if (f.type == DZ_FRAME_RTN_PROCESS_CONFIG) {
+            if (f.type == dztrader::FRAME_RTN_PROCESS_CONFIG) {
                 latest_process_config_ = f.payload;
-            } else if (f.type == DZ_FRAME_RTN_PROCESS_STATUS) {
+            } else if (f.type == dztrader::FRAME_RTN_PROCESS_STATUS) {
                 latest_statuses_[f.payload.value("name", "")] = f.payload;
-            } else if (f.type == DZ_FRAME_TD_RTN_CONFIG) {
+            } else if (f.type == dztrader::FRAME_TD_RTN_CONFIG) {
                 latest_td_configs_[f.instance_id] = f.payload;
             }
         }
@@ -2617,7 +2623,7 @@ TEST_F(SmokeTdLifecycleTest, GatewayStartAccountGuardRemoveAndMasterRestart) {
     dzweb_pid_ = static_cast<std::uint32_t>(dzweb_pid_value);
     const auto send_webui_shutdown = [&] {
         writer_->refresh_subscribers();
-        platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, "dzweb");
+        platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, "dzweb");
         writer_->notify_subscribers();
     };
     send_webui_shutdown();

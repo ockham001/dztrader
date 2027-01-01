@@ -17,13 +17,13 @@ public:
     using Poster = std::function<void(std::function<void()>)>;
     using RawHandler = std::function<void(const shm::FrameView&)>;
     /// 只读帧观察者：每帧分发后收到帧类型（不接收 FrameView，避免跨线程悬垂）。
-    using Observer = std::function<void(DzFrameType)>;
+    using Observer = std::function<void(dztrader::FrameType)>;
 
     explicit FrameRouter(Poster poster = default_poster())
         : poster_(std::move(poster)) {}
 
     template <typename Payload>
-    void register_json(DzFrameType type,
+    void register_json(dztrader::FrameType type,
                        bool has_instance_id,
                        std::function<void(const std::string& source, const Payload&)> h) {
         handlers_[type] = [this, has_instance_id, h = std::move(h)](const shm::FrameView& view) {
@@ -59,7 +59,7 @@ public:
         };
     }
 
-    void register_raw(DzFrameType type, RawHandler h) { handlers_[type] = std::move(h); }
+    void register_raw(dztrader::FrameType type, RawHandler h) { handlers_[type] = std::move(h); }
 
     /// 追加只读帧观察者（不替换/不覆盖既有每帧唯一 handler）：handler 分发后按注册顺序
     /// 收到帧类型（监听线程）。仅追加只读触发信号（如 system_alerts 评估触发），需要异步
@@ -110,7 +110,7 @@ private:
         };
     }
 
-    std::unordered_map<DzFrameType, std::function<void(const shm::FrameView&)>> handlers_;
+    std::unordered_map<dztrader::FrameType, std::function<void(const shm::FrameView&)>> handlers_;
     std::vector<Observer> observers_;
     Poster poster_;
 };

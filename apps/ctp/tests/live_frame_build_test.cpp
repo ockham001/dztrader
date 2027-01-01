@@ -20,8 +20,8 @@
 
 #include <gtest/gtest.h>
 
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 
 namespace dztrader::ctp::live {
 namespace {
@@ -44,14 +44,14 @@ TEST(LiveFrameBuildTest, OrderReqMapsEveryFieldFromInput) {
     EXPECT_STREQ(req.instrument_id, "IF2612");
     EXPECT_DOUBLE_EQ(req.price, 4000.0);
     EXPECT_EQ(req.volume, 1);
-    EXPECT_EQ(req.direction, DZ_DIRECTION_LONG);
-    // 固定限价 + 开仓: 与 td 网关对 DZ_PRICE_LIMIT 的映射一致（挂远价单验证撤单/回报）
-    EXPECT_EQ(req.price_type, DZ_PRICE_LIMIT);
-    EXPECT_EQ(req.position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(req.direction, dztrader::Direction::Long);
+    // 固定限价 + 开仓: 与 td 网关对 dztrader::PriceType::Limit 的映射一致（挂远价单验证撤单/回报）
+    EXPECT_EQ(req.price_type, dztrader::PriceType::Limit);
+    EXPECT_EQ(req.position_effect, dztrader::PositionEffect::Open);
     // 策略标识用平台保留值: 不是任何策略 ID, 不参与策略过滤（ADR 0041 决策 3）
-    EXPECT_STREQ(req.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(req.strategy_id, dztrader::platform::STRATEGY_ID_MANUAL);
     // 备注必须清零（它是唯一会进日志/落库的自由文本字段）。
-    // 不逐字节断言 reserved: 结构体是值初始化 `DzOrderReq{}` 构造的，那本来就全零——
+    // 不逐字节断言 reserved: 结构体是值初始化 `dztrader::OrderReq{}` 构造的，那本来就全零——
     // 这种断言只能因「有人把 {} 去掉」而失败，属恒真形态（unit-test-standard §1.1）。
     EXPECT_STREQ(req.remark, "");
 }
@@ -62,7 +62,7 @@ TEST(LiveFrameBuildTest, OrderReqHonoursShortSide) {
     in.volume = 3;
     in.price = 3999.5;
     const auto req = build_order_req(in, /*order_id=*/7);
-    EXPECT_EQ(req.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(req.direction, dztrader::Direction::Short);
     EXPECT_EQ(req.volume, 3);
     EXPECT_DOUBLE_EQ(req.price, 3999.5);
     EXPECT_EQ(req.order_id, 7);
@@ -93,25 +93,26 @@ TEST(LiveFrameBuildTest, CancelReqEmptyAccountStaysEmpty) {
 TEST(LiveFrameBuildTest, AccountReadyMapsEveryFieldFromInput) {
     // 期望值独立于被测实现: 20811 = 2026-12-24（距纪元天数）。gateway_name 用与
     // account_id 不同的非空串，避免两个定长字段映射互换时仍通过。
-    constexpr DzDate kEpochDay = static_cast<DzDate>(20811);
-    const DzAccountStatus status = build_account_ready("116949", kEpochDay, "dztd_ctp");
+    constexpr dztrader::Date kEpochDay = static_cast<dztrader::Date>(20811);
+    const dztrader::AccountStatus status = build_account_ready("116949", kEpochDay, "dztd_ctp");
     EXPECT_STREQ(status.account_id, "116949");
     EXPECT_STREQ(status.gateway_name, "dztd_ctp");
     EXPECT_EQ(status.date, kEpochDay);
-    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
+    EXPECT_EQ(status.state, dztrader::AccountState::Ready);
 }
 
 TEST(LiveFrameBuildTest, AccountReadyTruncatesOversizedIdentityFields) {
     // 两个定长身份字段超出容量时按 copy_string(truncate=true) 截断并保证 NUL 结尾；
-    // date 原样落在 DzDate 字段（不经过任何日期换算）。
-    constexpr DzDate kEpochDay = static_cast<DzDate>(12345);
-    const std::string long_account(sizeof(DzAccountId) + 8, 'a');
-    const std::string long_gateway(sizeof(DzInstanceId) + 8, 'g');
-    const DzAccountStatus status = build_account_ready(long_account, kEpochDay, long_gateway);
-    EXPECT_EQ(std::string(status.account_id), std::string(sizeof(DzAccountId) - 1, 'a'));
-    EXPECT_EQ(std::string(status.gateway_name), std::string(sizeof(DzInstanceId) - 1, 'g'));
+    // date 原样落在 dztrader::Date 字段（不经过任何日期换算）。
+    constexpr dztrader::Date kEpochDay = static_cast<dztrader::Date>(12345);
+    const std::string long_account(sizeof(dztrader::AccountId) + 8, 'a');
+    const std::string long_gateway(sizeof(dztrader::InstanceId) + 8, 'g');
+    const dztrader::AccountStatus status =
+        build_account_ready(long_account, kEpochDay, long_gateway);
+    EXPECT_EQ(std::string(status.account_id), std::string(sizeof(dztrader::AccountId) - 1, 'a'));
+    EXPECT_EQ(std::string(status.gateway_name), std::string(sizeof(dztrader::InstanceId) - 1, 'g'));
     EXPECT_EQ(status.date, kEpochDay);
-    EXPECT_EQ(status.state, DZ_ACCOUNT_READY);
+    EXPECT_EQ(status.state, dztrader::AccountState::Ready);
 }
 
 }  // namespace

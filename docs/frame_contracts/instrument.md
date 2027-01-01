@@ -21,7 +21,7 @@
 登录（含重连重登）:  td 全量查合约 ─→ marketstore 落库行情库 market.db 的 instruments 表   （不再广播合约帧）
 第三方导入（手动）:  数据提供商工具 ─→ 暂存（platform.db）──预览/确认──→ marketstore 同一套写端规则写同一张表
 读数据:              策略 dz_db_query_instruments(db, instrument_id, fields)
-                      └─ SDK 内部 DB 层 → marketstore 投影查询 → DzResultSet
+                      └─ SDK 内部 DB 层 → marketstore 投影查询 → dztrader::ResultSet
 ```
 
 - **前端入口**：本契约的合约数据只有 DB 查询通路，无帧、无读 REST/WS 入口。唯一相关的前端入口是「数据管理」的第三方导入子页（`/data/import`）的端点组（管理面写路径，仅 admin，见契约 rest §2.12）；它不涉及帧、不改变本契约的查询语义。
@@ -81,8 +81,8 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   持仓均价静默变 0，比拒绝写入危险。
 - **B 类（无限制但有业务含义）**：`list_date`（无限制哨兵 `1900-01-01`）、`last_trade_date`（无限制哨兵
   `9999-12-31`）—— `TEXT NOT NULL` + `YYYY-MM-DD`。**不用 NULL**：`NULL <= :d` 会静默漏掉无挂牌日的套利合约，
-  `COALESCE` 则索引失效；**不用 `1970-01-01`**：与 `DZ_DATE_NA`（= 0）语义冲突。
-  写端把 `DzDate` 的 `DZ_DATE_NA`（0）落到上述哨兵；`list_date` = 柜台 `OpenDate`（**不保证是交易日**），
+  `COALESCE` 则索引失效；**不用 `1970-01-01`**：与 `dztrader::Date::INVALID`（= 0）语义冲突。
+  写端把无效日期（`dztrader::Date::INVALID`，0）落到上述哨兵；`list_date` = 柜台 `OpenDate`（**不保证是交易日**），
   `last_trade_date` = 柜台 `ExpireDate`（= 最后交易日，核对项 §11 已结案）。
 - **C 类（不适用）**：`instrument_name`、`product_id`、`option_type`、`option_strike`、`underlying_id` ——
   `NULL`，**禁止空串**（柜台返回 `""` → 存 NULL；非期权行的三个期权列恒 NULL）。
@@ -127,7 +127,7 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 
 - **命名空间用「交易所」而非「柜台」**：同一合约走不同柜台是同一个合约（`contract_size`/`price_tick` 是交易所事实）。
 - **写端双向守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」必须一致，否则 ERROR + 拒该行
-  （不一致意味着命名空间判定与 ID 构造走了两套依据，撞车后果是静默覆盖）。`DzInstrumentId` 容量 88 字节
+  （不一致意味着命名空间判定与 ID 构造走了两套依据，撞车后果是静默覆盖）。`dztrader::InstrumentId` 容量 88 字节
   （可用 87）：超过 87 字节的 ID 写端拒行，**不截断**。
 - **禁止从 `instrument_id` 反向解析场所原生代码**（如剥离后缀恢复柜台 `InstrumentID`）：后缀仅为跨柜台唯一性约定，不是语法规则。
 - **`underlying_id`**：仅期权有值，**与 `instrument_id` 同一命名空间规则**（§5 首段；标的也可能落在
@@ -186,10 +186,10 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 
 ## 6. 数量语义与字典
 
-平台单位全帧整数（`DzVolume` = int32 手数语义）：
+平台单位全帧整数（`dztrader::Volume` = int32 手数语义）：
 
 - **平台单位**：期货/期权 = 手/张，证券 = 股，币圈 = `stepSize` 粒度。下单/持仓帧全部整数。
-- **原生数量换算仅发生在网关边界**（网关把 `DzOrderReq.volume`（平台单位）换算为场所原生数量，反之把场所
+- **原生数量换算仅发生在网关边界**（网关把 `dztrader::OrderReq.volume`（平台单位）换算为场所原生数量，反之把场所
   回报归一到平台单位），策略核心路径不做任何浮点换算。
 - 换算基准为 `step_size`（1 平台单位对应的原生数量；CTP 恒 1）。网关侧换算约定：`step_size <= 0` 视为 1；
   原生→平台方向**向下取整到 step 网格**（浮点商误差容差 1e-9）。工具实现见 `libs/core/include/dztrader/instrument_util.h`。
@@ -212,27 +212,27 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   具体类型码与实测依据见 `docs/components/dzdp_gm.md`。
 - **不加数据库 `CHECK` 约束**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：schema 无迁移链，加 `CHECK`
   会让「新增一个取值」变成重建整个库；校验放写端。
-- C++ 侧 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`）保持不变，是
+- 公开类型层 `dztrader::ProductClass`（`enum class`，`libs/strategy_api/include/dztrader/types.h`）保持不变，是
   CTP 网关「分类枚举 → 文本」映射的来源；它共 **16 个取值**（0–15，已含 `equity` / `etf` / `fund` / `bond` /
   `cb` / `index` 等证券类），比本字典少 `swap` 与 `repo`——**写端取值域以本字典清单为准**
   （`marketstore` 的 `kInstrumentProductClasses`），不是该枚举：新增字典值只改清单，无需重建库，也不要求
-  扩公开 C API 枚举。`swap` 目前无网关产生，是给外盘/掉期预留的字典值；`repo` 是第三方导入的证券取值。
+  扩公开类型层的 `dztrader::ProductClass` 枚举。`swap` 目前无网关产生，是给外盘/掉期预留的字典值；`repo` 是第三方导入的证券取值。
 - CTP 映射（`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`futures`、`Options`/`SpotOption`→`option`、
   `Combination`→`spread`、`Spot`→`spot`、`TAS`→`tas`、其余（EFP/MI 等）→`unknown`。
 
 **`option_type` 两层表示**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：
 
 - **DB 存 `call` / `put`**（非期权行 NULL，§4.1）。
-- **C++ 侧 `DzOptionType` 枚举不变**：`DZ_OPTION_CALL`(1) / `DZ_OPTION_PUT`(-1) 是公开 C API 类型，改它等于改 ABI。
+- **公开类型层 `dztrader::OptionType` 枚举不变**：`dztrader::OptionType::Call`(1) / `dztrader::OptionType::Put`(-1) 是 `enum class` 公开类型，改它等于改公开类型契约。
 - **转换点只有写端**（枚举 → 字符串）；`dz_db_query_instruments` 返回字符串——列类型由 schema 声明派生
-  （TEXT→`DZ_COL_TYPE_STRING`），特判会破坏「列类型单一源」原则。
+  （TEXT→`dztrader::ColumnType::String`），特判会破坏「列类型单一源」原则。
 
 ## 7. DB 查询语义（`dz_db_query_instruments`）
 
 签名（`libs/strategy_api/include/dztrader/api.h`）：
 
-```c
-DzResultSet* dz_db_query_instruments(DzDatabase* db, const char* instrument_id, const char* fields);
+```cpp
+dztrader::ResultSet* dz_db_query_instruments(dztrader::Database* db, const char* instrument_id, const char* fields);
 ```
 
 `db` 为 `dz_db_open()` 返回的数据库句柄（无参：路径只由 `DZTRADER_HOME` 决定，ADR 0074 决策 1；
@@ -243,13 +243,13 @@ DzResultSet* dz_db_query_instruments(DzDatabase* db, const char* instrument_id, 
 SQLite，`database.json` 不再承担交易数据后端选择（其交易段失效）。SDK 内部 ingest（水位装载/断档回补）在
 库打开失败后按退避窗口（默认 1s）重试：窗口内视为库不可用（降级不过滤、不再发起连接），窗口过后重试。
 查询走 SDK 私有实现（`libs/strategy_api/src/td_instrument_query.cpp`）→ SDK 私有 DB 层，结果映射为
-`DzResultSet`。列名/列序单源是**行情存储层**的表声明
+`dztrader::ResultSet`。列名/列序单源是**行情存储层**的表声明
 `libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（#646 起合约表不再属于交易存储层），
 SDK 侧只做投影（ADR 0044 决策 2/4）。
 
 | 参数 | 语义 |
 |------|------|
-| `db` | NULL/无效句柄 → 返回 NULL，`dz_errcode()` = `DZ_EC_INVALID_PARAM` |
+| `db` | NULL/无效句柄 → 返回 NULL，`dz_errcode()` = `dztrader::ErrorCode::InvalidParam` |
 | `instrument_id` | NULL/`""` = 全部行；否则按 `instrument_id` **精确匹配**（无前缀/模糊匹配） |
 | `fields` | NULL/`""` = 全部 **14 个承诺列**（**声明序**，见下）；否则逗号分隔列名，逐项去首尾空格/tab、空项跳过（`"a,,b"` 等价 `"a,b"`） |
 
@@ -257,15 +257,15 @@ SDK 侧只做投影（ADR 0044 决策 2/4）。
 
 - 返回列**顺序 = 请求顺序**；`fields` 为空时列序 = 承诺列声明序（下表顺序）。
 - 行序 = `instrument_id` **升序**（`ORDER BY instrument_id`）。
-- 未知列名（含已删除列、平台内部列 `gateway`）或**重复**列名 → 返回 NULL，`dz_errcode()` = `DZ_EC_INVALID_PARAM`
+- 未知列名（含已删除列、平台内部列 `gateway`）或**重复**列名 → 返回 NULL，`dz_errcode()` = `dztrader::ErrorCode::InvalidParam`
   （错误消息含具体列名）。
 - 无匹配行 = 空结果集（非错误）：`dz_resultset_status` = 0、0 行，列元信息仍按请求填充（0 行可遍历列名/类型）。
-- 列类型映射：TEXT→`DZ_COL_TYPE_STRING`、INTEGER→`DZ_COL_TYPE_INT64`、REAL→`DZ_COL_TYPE_FLOAT64`。
-  `option_type` 因此是 `DZ_COL_TYPE_STRING`（`"call"`/`"put"`），**不是** INT64。
+- 列类型映射：TEXT→`dztrader::ColumnType::String`、INTEGER→`dztrader::ColumnType::Int64`、REAL→`dztrader::ColumnType::Float64`。
+  `option_type` 因此是 `dztrader::ColumnType::String`（`"call"`/`"put"`），**不是** INT64。
 - **NULL 列用 `dz_resultset_is_null()` 判定**（§4.1 C 类）：非期权行的 `option_type`/`option_strike`/`underlying_id`、
   上游未给值的 `instrument_name`/`product_id` 都是 SQL NULL，**不是空串**；读端不得把两者混淆。
 - 结果集由策略负责 `dz_resultset_close` 释放；遍历/取值 API 见 `api.h`。
-- 仅投影 `instruments` 表承诺列（14 个）；`gateway` 是平台内部列，请求它 → `DZ_EC_INVALID_PARAM`。
+- 仅投影 `instruments` 表承诺列（14 个）；`gateway` 是平台内部列，请求它 → `dztrader::ErrorCode::InvalidParam`。
 
 **查询量级提示**：全表查询（`instrument_id` 为 NULL/空串）在万级行下约 10²ms / 10¹MB 量级（含全部 14 列）；
 建议按 `instrument_id` 精确查询或仅请求必需 `fields`（合约表为登录期全量 upsert，行数随在役合约增长）。
@@ -288,8 +288,8 @@ WHERE list_date <= :d AND last_trade_date >= :d
 
 标准用法：
 
-```c
-DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,contract_size,price_tick");
+```cpp
+dztrader::ResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,contract_size,price_tick");
 ```
 
 ## 8. 不采纳字段（防反复）
@@ -319,9 +319,9 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   - **身份守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」不一致 → ERROR + 拒该行；
     `instrument_id` 超过 87 字节 → 拒该行（不截断）。
   - **取值域**：`product_class` 必须是 §6 的 18 值之一（含 `unknown` 兜底，不猜测）；`option_type` 由
-    `DzOptionType` 映射（`call`/`put`/NULL）。
+    `dztrader::OptionType` 映射（`call`/`put`/NULL）。
   - **期权语义**：非期权行的 `option_type` / `option_strike` / `underlying_id` 一律 NULL（柜台给值也丢弃）。
-  - **哨兵**：`DzDate` 的 `DZ_DATE_NA` 落到 §4.1 B 类哨兵（**绝不落 `1970-01-01`**）；C 类空串 → NULL。
+  - **哨兵**：`dztrader::Date` 的 `dztrader::Date::INVALID`（0）落到 §4.1 B 类哨兵（**绝不落 `1970-01-01`**）；C 类空串 → NULL。
   - **文本**：`instrument_name` 落库前 GBK→UTF-8；`updated_at` 写 UTC ISO8601；每次 upsert 推进 `updated_at`。
   - **拒绝粒度差异**：td 拒行 = 该行不入库并记 ERROR；第三方导入拒行 = 整行跳过 + 计入拒绝计数并附原因，不中断整批、不污染同批其它行（§4.2）。
   - **导入专用规则**：`instrument_id` / `underlying_id` 先按 §5.1 规范化；`product_id` 按 §5.2 重建（证券品类写 NULL、不重建）；`gateway` 按 §4.2 两模式取 td 实例名或提供商标识。

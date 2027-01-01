@@ -10,25 +10,29 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
 
 /// @brief 交易日 D 的次日
-constexpr DzDate NEXT_TRADING_DAY = TRADING_DAY + 1;
+constexpr dztrader::Date NEXT_TRADING_DAY = TRADING_DAY.add_days(1);
 /// @brief 交易日 D 的再次日
-constexpr DzDate DAY_AFTER_NEXT = TRADING_DAY + 2;
+constexpr dztrader::Date DAY_AFTER_NEXT = TRADING_DAY.add_days(2);
 
 /// @brief 14:59:00 的墙钟秒（日盘 09:00–15:00 的最后一个非末端分钟桶）
-constexpr DzTime CLOCK_14_59 = 14 * 3600 + 59 * 60;
+constexpr dztrader::Time CLOCK_14_59{14 * 3600 + 59 * 60};
 /// @brief 23:59:59 的墙钟秒（交易日内秒 21599）
-constexpr DzTime CLOCK_23_59_59 = 23 * 3600 + 59 * 60 + 59;
+constexpr dztrader::Time CLOCK_23_59_59{23 * 3600 + 59 * 60 + 59};
 
 /// @brief 02:00 墙钟对应的交易日内秒（1 小时桶 02:00–03:00 的 tsec 起点）
 constexpr int32_t TSEC_02_00 = 28800;
 
 /// @brief 断言一根 bar 的身份三元组（交易日 + 标准桶起点 + 周期）
-void expect_bar_identity(const Bar& bar, DzDate date, int32_t begin_sec, int32_t period_sec) {
+void expect_bar_identity(const Bar& bar,
+                         dztrader::Date date,
+                         int32_t begin_sec,
+                         int32_t period_sec) {
     EXPECT_EQ(bar.date, date);
     EXPECT_EQ(bar.begin_sec, begin_sec);
     EXPECT_EQ(bar.period_sec, period_sec);
@@ -129,7 +133,7 @@ TEST_F(IntradayBarTradingDayTest, NewTradingDayFirstTickDeltaStartsFromZero) {
 
 /// @brief 新交易日首笔累计量远大于旧日累计：delta 取该值本身，既非 0 也不减旧日基准
 TEST_F(IntradayBarTradingDayTest, NewTradingDayHugeFirstCumulativeKeepsFullDelta) {
-    constexpr DzVolume HUGE_CUMULATIVE = 1000000000;
+    constexpr dztrader::Volume HUGE_CUMULATIVE = 1000000000;
     builder_.on_tick(make_tick(CLOCK_14_59, 100.0, 100, 10000.0, 7));  // 交易日 D 累计 100
     builder_.on_tick(make_tick(9 * 3600, 101.0, HUGE_CUMULATIVE,
                                static_cast<double>(HUGE_CUMULATIVE), 8, NEXT_TRADING_DAY));
@@ -194,7 +198,7 @@ TEST_F(IntradayBarTradingDayTest, RegressedTradingDayAfterFirstBarIsDroppedAndCo
     const std::size_t events_before = sink_.events.size();
 
     // 时钟与已接受 tick 相同但交易日倒退：交易日比较优先于 tsec，整笔丢弃
-    builder_.on_tick(make_tick(CLOCK_14_59, 90.0, 1, 90.0, 1, TRADING_DAY - 1));
+    builder_.on_tick(make_tick(CLOCK_14_59, 90.0, 1, 90.0, 1, TRADING_DAY.add_days(-1)));
     EXPECT_EQ(builder_.stats().out_of_order, 1U);
     EXPECT_EQ(builder_.stats().bad_volume, 0U);
     ASSERT_TRUE(builder_.has_current_bar());
@@ -204,7 +208,7 @@ TEST_F(IntradayBarTradingDayTest, RegressedTradingDayAfterFirstBarIsDroppedAndCo
 
 /// @brief 跳过若干交易日后：只为有 tick 的交易日生成 bar，中间无空 bar
 TEST_F(IntradayBarTradingDayTest, SkippedTradingDaysProduceNoEmptyBars) {
-    constexpr DzDate AFTER_HOLIDAY = TRADING_DAY + 5;
+    constexpr dztrader::Date AFTER_HOLIDAY = TRADING_DAY.add_days(5);
 
     builder_.on_tick(make_tick(CLOCK_14_59, 100.0, 100, 10000.0, 7));  // 交易日 D
     builder_.on_tick(make_tick(9 * 3600, 101.0, 7, 707.0, 8, AFTER_HOLIDAY));
@@ -214,7 +218,7 @@ TEST_F(IntradayBarTradingDayTest, SkippedTradingDaysProduceNoEmptyBars) {
     for (const BarEvent& event : sink_.events) {
         ASSERT_TRUE(event.bar.date == TRADING_DAY || event.bar.date == AFTER_HOLIDAY)
             << "empty trading day must not produce a bar, date="
-            << static_cast<int64_t>(event.bar.date);
+            << event.bar.date.days_since_epoch();
     }
     const Bar* closed = last_event_bar(sink_, EventKind::Close);
     ASSERT_NE(closed, nullptr);
@@ -252,8 +256,9 @@ TEST_F(IntradayBarTradingDayTest, TradingDayWithoutInSessionTickProducesNoBar) {
 
 /// @brief 有效跨日不得触碰任何丢弃计数
 TEST_F(IntradayBarTradingDayTest, ValidCrossDayLeavesAllDiscardCountersUntouched) {
-    const DzDate days[] = {TRADING_DAY, NEXT_TRADING_DAY, DAY_AFTER_NEXT, TRADING_DAY + 6};
-    for (const DzDate day : days) {
+    const dztrader::Date days[] = {TRADING_DAY, NEXT_TRADING_DAY, DAY_AFTER_NEXT,
+                                   TRADING_DAY.add_days(6)};
+    for (const dztrader::Date day : days) {
         builder_.on_tick(make_tick(9 * 3600, 100.0, 10, 1000.0, 7, day));
         builder_.on_tick(make_tick(CLOCK_14_59, 102.0, 20, 2040.0, 9, day));
     }
@@ -307,9 +312,9 @@ TEST_F(IntradayBarTradingDayTest, BadVolumeOnNewTradingDayDoesNotSwitchTradingDa
 /// @brief 连续多个交易日：每日首笔都以 0 为基准，互不污染
 TEST_F(IntradayBarTradingDayTest, ConsecutiveTradingDaysResetBasisIndependently) {
     struct DayCase {
-        DzDate day;                  ///< 交易日
-        DzVolume cumulative_volume;  ///< 当日首笔累计量（每日都从更小的值重新开始）
-        double cumulative_turnover;  ///< 当日首笔累计额
+        dztrader::Date day;                  ///< 交易日
+        dztrader::Volume cumulative_volume;  ///< 当日首笔累计量（每日都从更小的值重新开始）
+        double cumulative_turnover;          ///< 当日首笔累计额
     };
     const DayCase cases[] = {
         {TRADING_DAY, 100, 10000.0},
@@ -317,7 +322,7 @@ TEST_F(IntradayBarTradingDayTest, ConsecutiveTradingDaysResetBasisIndependently)
         {DAY_AFTER_NEXT, 5, 505.0},
     };
     for (const DayCase& day_case : cases) {
-        SCOPED_TRACE(::testing::Message() << "day=" << static_cast<int64_t>(day_case.day));
+        SCOPED_TRACE(::testing::Message() << "day=" << day_case.day.days_since_epoch());
         builder_.on_tick(make_tick(9 * 3600, 100.0, day_case.cumulative_volume,
                                    day_case.cumulative_turnover, 7, day_case.day));
         ASSERT_TRUE(builder_.has_current_bar());
@@ -345,17 +350,17 @@ protected:
 /// @brief 夜盘 + 日盘同一交易日：跨午夜不切交易日（date 不变），只有桶切换
 TEST_F(IntradayBarTradingDayNightTest, MidnightInsideNightSessionKeepsSameTradingDay) {
     // 一个交易日的夜盘（21:00–次日 02:30）与日盘（09:30–11:30、13:00–15:00）
-    const DzTime clocks[] = {
-        21 * 3600,           // 21:00      → 桶 10800
-        CLOCK_23_59_59,      // 23:59:59   → 桶 21540
-        0,                   // 次日 00:00 → 桶 21600（同一交易日）
-        30 * 60,             // 次日 00:30 → 桶 23400
-        2 * 3600 + 30 * 60,  // 次日 02:30 夜盘末端 → 桶 30540
-        9 * 3600 + 30 * 60,  // 09:30 早盘 → 桶 55800
-        15 * 3600,           // 15:00 收盘末端 → 桶 75540
+    const dztrader::Time clocks[] = {
+        dztrader::Time{21 * 3600},           // 21:00      → 桶 10800
+        dztrader::Time{CLOCK_23_59_59},      // 23:59:59   → 桶 21540
+        dztrader::Time{0},                   // 次日 00:00 → 桶 21600（同一交易日）
+        dztrader::Time{30 * 60},             // 次日 00:30 → 桶 23400
+        dztrader::Time{2 * 3600 + 30 * 60},  // 次日 02:30 夜盘末端 → 桶 30540
+        dztrader::Time{9 * 3600 + 30 * 60},  // 09:30 早盘 → 桶 55800
+        dztrader::Time{15 * 3600},           // 15:00 收盘末端 → 桶 75540
     };
     int32_t cumulative = 0;
-    for (const DzTime clock : clocks) {
+    for (const dztrader::Time clock : clocks) {
         cumulative += 10;
         builder_.on_tick(make_tick(clock, 100.0, cumulative, static_cast<double>(cumulative), 7));
     }

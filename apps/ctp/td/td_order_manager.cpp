@@ -13,12 +13,13 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/order_status.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/risk_reject.h>
-#include <dztrader/struct.h>
+#include <dztrader/platform/strategy_identity.h>
+#include <dztrader/structs.h>
 
 #include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
@@ -48,26 +49,26 @@ std::string compliance_alert_message(const ComplianceAlert& alert) {
     return {};
 }
 
-/// 委托状态名（日志用）。`DzOrderStatus` 是 `int8_t` 别名而非 enum，无法用
+/// 委托状态名（日志用）。`dztrader::OrderStatus` 是 `int8_t` 别名而非 enum，无法用
 /// `magic_enum::enum_name`；名称与 webui 契约枚举风格一致（Submitting / NotTraded / ...）。
 /// 与 webui 侧 td_row_json.cpp 的 status_text 是同一张表（同一事实两处定义，受 #1310
 /// 写作用域限制未动 libs/core）；收敛方向：后续票迁入
 /// libs/core/include/dztrader/order_status.h 后两处共用。
-const char* order_status_name(DzOrderStatus status) noexcept {
+const char* order_status_name(dztrader::OrderStatus status) noexcept {
     switch (status) {
-        case DZ_ORDER_SUBMITTING:
+        case dztrader::OrderStatus::Submitting:
             return "Submitting";
-        case DZ_ORDER_NOT_TRADED:
+        case dztrader::OrderStatus::NotTraded:
             return "NotTraded";
-        case DZ_ORDER_PART_TRADED:
+        case dztrader::OrderStatus::PartTraded:
             return "PartTraded";
-        case DZ_ORDER_ALL_TRADED:
+        case dztrader::OrderStatus::AllTraded:
             return "AllTraded";
-        case DZ_ORDER_CANCELLED:
+        case dztrader::OrderStatus::Cancelled:
             return "Cancelled";
-        case DZ_ORDER_REJECTED:
+        case dztrader::OrderStatus::Rejected:
             return "Rejected";
-        case DZ_ORDER_PART_TRADED_CANCELLED:
+        case dztrader::OrderStatus::PartTradedCancelled:
             return "PartTradedCancelled";
         default:
             return "Unknown";
@@ -83,44 +84,44 @@ void map_input_order_enums(const CThostFtdcInputOrderField& in,
                            UnknownEnumSink& unknown) {
     switch (in.CombOffsetFlag[0]) {
         case THOST_FTDC_OF_Open:
-            rec.base.position_effect = DZ_POSITION_EFFECT_OPEN;
+            rec.base.position_effect = dztrader::PositionEffect::Open;
             break;
         case THOST_FTDC_OF_Close:
-            rec.base.position_effect = DZ_POSITION_EFFECT_CLOSE;
+            rec.base.position_effect = dztrader::PositionEffect::Close;
             break;
         case THOST_FTDC_OF_CloseToday:
-            rec.base.position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY;
+            rec.base.position_effect = dztrader::PositionEffect::CloseToday;
             break;
         case THOST_FTDC_OF_CloseYesterday:
-            rec.base.position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+            rec.base.position_effect = dztrader::PositionEffect::CloseYesterday;
             break;
         default:
             unknown.add(kUnknownCategoryPositionEffect, in.CombOffsetFlag[0]);
-            rec.base.position_effect = DZ_POSITION_EFFECT_UNKNOWN;
+            rec.base.position_effect = dztrader::PositionEffect::Unknown;
             break;
     }
     switch (in.OrderPriceType) {
         case THOST_FTDC_OPT_AnyPrice:
-            rec.base.price_type = DZ_PRICE_MARKET;
+            rec.base.price_type = dztrader::PriceType::Market;
             break;
         case THOST_FTDC_OPT_LimitPrice:
-            rec.base.price_type = DZ_PRICE_LIMIT;
+            rec.base.price_type = dztrader::PriceType::Limit;
             break;
         default:
             unknown.add(kUnknownCategoryPriceType, in.OrderPriceType);
-            rec.base.price_type = DZ_PRICE_UNKNOWN;
+            rec.base.price_type = dztrader::PriceType::Unknown;
             break;
     }
     switch (in.Direction) {
         case THOST_FTDC_D_Buy:
-            rec.base.direction = DZ_DIRECTION_LONG;
+            rec.base.direction = dztrader::Direction::Long;
             break;
         case THOST_FTDC_D_Sell:
-            rec.base.direction = DZ_DIRECTION_SHORT;
+            rec.base.direction = dztrader::Direction::Short;
             break;
         default:
             unknown.add(kUnknownCategoryDirection, in.Direction);
-            rec.base.direction = DZ_DIRECTION_UNKNOWN;
+            rec.base.direction = dztrader::Direction::Unknown;
             break;
     }
 }
@@ -128,7 +129,7 @@ void map_input_order_enums(const CThostFtdcInputOrderField& in,
 /// 构造 ORDER_REPORT / ReportFilter 的父单骨架种子（`place_order` 阶段辅助，#968）。
 /// 只写父单字段；`trading_day` 为 0 时交易日落空（与既有行为一致）。
 void fill_parent_seed_record(OrderRecord& out,
-                             const DzOrderReq& req,
+                             const dztrader::OrderReq& req,
                              const std::string& exchange_id,
                              int32_t trading_day) {
     out.base.order_id = req.order_id;
@@ -142,9 +143,9 @@ void fill_parent_seed_record(OrderRecord& out,
     out.base.price = req.price;
     out.base.volume = req.volume;
     out.base.volume_traded = 0;
-    out.base.status = DZ_ORDER_SUBMITTING;
-    out.base.date = trading_day;
-    out.base.time = 0;
+    out.base.status = dztrader::OrderStatus::Submitting;
+    out.base.date = dztrader::Date{trading_day};
+    out.base.time = dztrader::Time{0};
     if (trading_day > 0) {
         dztrader::Date d{trading_day};
         auto* end = std::format_to_n(out.trading_day, sizeof(out.trading_day) - 1,
@@ -210,7 +211,7 @@ void OrderManager::emit_compliance_alerts(const std::vector<ComplianceAlert>& al
             continue;  // 未注入（测试 / 无 UI）：计数与日志仍在，仅少一条弹窗
         }
         try {
-            notify_(DZ_NOTIFY_WARN, compliance_alert_message(alert), /*popup=*/true);
+            notify_(dztrader::NotifyLevel::Warn, compliance_alert_message(alert), /*popup=*/true);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td compliance alert notify failed | account={} error=\"{}\"", account_id_,
                          e.what());
@@ -402,7 +403,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
     }
 
     try {
-        // CTP OrderField -> OrderRecord (含 DzOrderReport base + CTP 扩展字段)
+        // CTP OrderField -> OrderRecord (含 dztrader::OrderReport base + CTP 扩展字段)
         // 未知枚举落成对应 UNKNOWN 并把原始码登记, 随后统一上报 (不改写成本地拒单).
         UnknownEnumSink unknown;
         OrderRecord rpt = to_order_record(f.order, account_id_, trading_day_, &unknown);
@@ -429,7 +430,8 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
             report_has_session ? OrderRefMap::SessionKey{.front_id = f.order.FrontID,
                                                          .session_id = f.order.SessionID}
                                : session_key();
-        const DzOrderId* local = order_ref_map_.find_by_order_ref(report_session, f.order.OrderRef);
+        const dztrader::OrderId* local =
+            order_ref_map_.find_by_order_ref(report_session, f.order.OrderRef);
         if (local == nullptr && !report_has_session) {
             // 第三级回退（#810）：回报**和**本会话都查不到。上面用本会话坐标是主要猜测，但它
             // 救不了「上一会话落库、回报却把会话坐标写成 0」这一档 —— 该行有真实坐标进不了
@@ -468,7 +470,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
             // 与 REST 基线看到的一致（#787）；后续回报命中上面的分支（映射只登记
             // order_ref -> order_id、不登记策略归属），父单聚合行沿用首条回报写下的归属。
             if (rpt.base.strategy_id[0] == '\0') {
-                copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
+                copy_string(rpt.base.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL, true);
             }
             // #810: 按**回报自带的会话坐标**登记 —— 外部单同样可能跨会话复用同一 OrderRef
             // （#803 item26 的两套栈都是「外部单」视角看到的旧单），会话维度这里同样必须带上，
@@ -496,7 +498,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
         // 1) 本轮的持仓冻结由它驱动（`apply_order` 对 AUTO 直接 return → 不冻 → 可超平）；
         // 2) 落库后重启由它恢复冻结（`PositionBook::apply_position_query` 读的就是这份记录）。
         // 覆写只作用于**策略可见面**（`base.position_effect`，即推帧与列值）。
-        if (const DzPositionEffect* parent_effect =
+        if (const dztrader::PositionEffect* parent_effect =
                 order_ref_map_.find_parent_effect(rpt.base.order_id);
             parent_effect != nullptr) {
             rpt.leg_position_effect = static_cast<int8_t>(rpt.base.position_effect);
@@ -504,7 +506,7 @@ void OrderManager::on_rtn_order(const OnRtnOrderField& f, PositionBook& position
         }
         // 撤单数量推导: CTP OrderField 无 VolumeCanceled 字段, 按状态推导
         // M1: 用 std::max 防止 VolumeTraded > Volume 异常数据导致负值
-        if (rpt.base.status == DZ_ORDER_CANCELLED) {
+        if (rpt.base.status == dztrader::OrderStatus::Cancelled) {
             rpt.volume_canceled = std::max(0, rpt.base.volume - rpt.base.volume_traded);
         }
 
@@ -625,19 +627,19 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
     }
 
     try {
-        // CTP TradeField -> TradeRecord (含 DzTradeReport base + 扩展字段)
+        // CTP TradeField -> TradeRecord (含 dztrader::TradeReport base + 扩展字段)
         UnknownEnumSink unknown;
         TradeRecord rpt = to_trade_record(f.trade, account_id_, trading_day_, &unknown);
         report_unknown_enums(unknown);
 
-        // 通过 OrderRef 反查 DzOrderId, 填到 base.order_id
+        // 通过 OrderRef 反查 dztrader::OrderId, 填到 base.order_id
         //
         // #810: `CThostFtdcTradeField` **没有** FrontID / SessionID，无法用会话键定位。
         // 改按会话建键后不能只靠 OrderRef —— 盘内重连前发出、仍在飞的委托，其成交回报
         // 用的是旧会话的 OrderRef 号段，会话键查不到就会被判成外部单（挂新 order_id、
         // 归属写 `/external`）。因此这里先用**跨会话唯一的 `OrderSysID`** 定位，回落
         // OrderRef（外部单 / 柜台尚未给 OrderSysID 的早期成交走它）。
-        const DzOrderId* local = order_ref_map_.find_by_order_sys_id(f.trade.OrderSysID);
+        const dztrader::OrderId* local = order_ref_map_.find_by_order_sys_id(f.trade.OrderSysID);
         if (local == nullptr) {
             // 无 OrderSysID（柜台还没给编号）或外部单：按 OrderRef 跨会话唯一性反查。
             // 两会话各有一个不同 order_id 时返回 nullptr（有歧义不猜），落外部单路径。
@@ -658,7 +660,7 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
         // 首条委托回报登记进映射，所以不能用「映射未命中」判外部）。外部单且归属为空 → 写
         // 保留值 `/external`（ADR 0041 决策 3）；落库原样保存该值，帧与库第一次就取同一个值。
         if (strategy == nullptr && rpt.base.strategy_id[0] == '\0') {
-            copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
+            copy_string(rpt.base.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL, true);
         }
 
         // 重放过滤器: 成交键 (trading_day, trade_id) 存在性去重 (spec §4.1).
@@ -672,8 +674,9 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
 
         // 实时流观测 (同 on_rtn_order): 成交的柜台时间 = 交易日 × 86400 + TradeTime 秒.
         // 只记实时回报, 登录重放不更新 —— 它是外部单「只在重放出现」告警的判据基准.
-        if (!replaying() && rpt.base.date > 0 && rpt.base.time >= 0) {
-            note_live_report_time(static_cast<int64_t>(rpt.base.date) * 86400 + rpt.base.time);
+        if (!replaying() && rpt.base.date.is_valid() && rpt.base.time.is_valid()) {
+            note_live_report_time(static_cast<int64_t>(rpt.base.date.days_since_epoch()) * 86400 +
+                                  rpt.base.time.seconds_since_midnight());
         }
 
         // 转发: 分配 seq -> 更新基准 -> 推帧 -> 落库 (与委托同取号器, 全类型共享).
@@ -697,7 +700,7 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
                 "td spread trade excluded from position | account={} instrument={} trade_id={} "
                 "volume={}",
                 account_id_, f.trade.InstrumentID, f.trade.TradeID, f.trade.Volume);
-        } else if (rpt.base.position_effect == DZ_POSITION_EFFECT_UNKNOWN) {
+        } else if (rpt.base.position_effect == dztrader::PositionEffect::Unknown) {
             SPDLOG_ERROR(
                 "td rtn trade skipped for unknown position effect | account={} instrument={} "
                 "trade_id={} volume={}",
@@ -720,7 +723,7 @@ void OrderManager::on_rtn_trade(const OnRtnTradeField& f, PositionBook& position
 // 下单 / 撤单
 // ============================================================================
 
-bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
+bool OrderManager::reject_unsupported_order_enums(const dztrader::OrderReq& req) {
     // AUTO 不再在这里硬拒（#580 / ADR 0069）：它由 `plan_order` 按三层配置拍平出的顺序表
     // 解析成实际开平。本层只保留「不认识的枚举」这条出账前防线。
     //
@@ -728,8 +731,9 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
     // 后果是「止损单变限价单 / 平仓单变开仓单」, 比拒单严重得多.
     // 顺序刻意在就绪检查之前: 这些是「永远发不出去」的永久缺陷, 比「当前没连上」
     // 这种暂态更有诊断价值, 也避免账号离线时把坏单只记成「未就绪」放过去。
-    if (req.price_type != DZ_PRICE_LIMIT && req.price_type != DZ_PRICE_MARKET &&
-        req.price_type != DZ_PRICE_FAK && req.price_type != DZ_PRICE_FOK) {
+    if (req.price_type != dztrader::PriceType::Limit &&
+        req.price_type != dztrader::PriceType::Market &&
+        req.price_type != dztrader::PriceType::Fak && req.price_type != dztrader::PriceType::Fok) {
         SPDLOG_WARN(
             "td place_order rejected: unsupported price type | account={} order_id={} "
             "price_type={}",
@@ -740,11 +744,11 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
     }
     // AUTO 是合法出账值（#580 起由规划层解析成实际开平），所以它进允许集；UNKNOWN 与超界值
     // 仍然本地拒单——那两个不是「拆单」，是「读不懂的委托」。
-    if (req.position_effect != DZ_POSITION_EFFECT_OPEN &&
-        req.position_effect != DZ_POSITION_EFFECT_CLOSE &&
-        req.position_effect != DZ_POSITION_EFFECT_CLOSE_TODAY &&
-        req.position_effect != DZ_POSITION_EFFECT_CLOSE_YESTDAY &&
-        req.position_effect != DZ_POSITION_EFFECT_AUTO) {
+    if (req.position_effect != dztrader::PositionEffect::Open &&
+        req.position_effect != dztrader::PositionEffect::Close &&
+        req.position_effect != dztrader::PositionEffect::CloseToday &&
+        req.position_effect != dztrader::PositionEffect::CloseYesterday &&
+        req.position_effect != dztrader::PositionEffect::Auto) {
         SPDLOG_WARN(
             "td place_order rejected: unsupported position effect | account={} "
             "order_id={} position_effect={}",
@@ -754,12 +758,12 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
                      /*popup=*/false);
         return true;
     }
-    // `DzOrderReq.direction` 只允许 LONG/SHORT: 报单方向必须明确买或卖, 没有第三种可能.
+    // `dztrader::OrderReq.direction` 只允许 LONG/SHORT: 报单方向必须明确买或卖, 没有第三种可能.
     // 注意 NET(0) 不是合法的报单方向 —— 它是**内部持仓侧标签**(见 td_position.h 的
-    // ActiveOrderUpdate.direction, 默认值 DZ_DIRECTION_NET, 表示「未标注/净」), 由
+    // ActiveOrderUpdate.direction, 默认值 dztrader::Direction::Net, 表示「未标注/净」), 由
     // `plan_order` 以内部入参形式消费, 不走本接口. UNKNOWN(-128) 表示柜台数据坏了.
     // 两者都必须在本地拒单, 绝不发往 CTP.
-    if (req.direction != DZ_DIRECTION_LONG && req.direction != DZ_DIRECTION_SHORT) {
+    if (req.direction != dztrader::Direction::Long && req.direction != dztrader::Direction::Short) {
         SPDLOG_WARN(
             "td place_order rejected: unsupported direction | account={} order_id={} "
             "direction={}",
@@ -771,7 +775,7 @@ bool OrderManager::reject_unsupported_order_enums(const DzOrderReq& req) {
     return false;
 }
 
-void OrderManager::seed_order_plan(const DzOrderReq& req,
+void OrderManager::seed_order_plan(const dztrader::OrderReq& req,
                                    const std::string& exchange_id,
                                    const OrderPlan& plan,
                                    int64_t first_order_ref) {
@@ -791,7 +795,7 @@ void OrderManager::seed_order_plan(const DzOrderReq& req,
     }
 }
 
-void OrderManager::drop_planned_legs_from(DzOrderId order_id,
+void OrderManager::drop_planned_legs_from(dztrader::OrderId order_id,
                                           int64_t first_order_ref,
                                           std::size_t from_index,
                                           std::size_t leg_count) {
@@ -801,12 +805,12 @@ void OrderManager::drop_planned_legs_from(DzOrderId order_id,
     }
 }
 
-void OrderManager::rollback_parent_mappings(DzOrderId order_id) {
+void OrderManager::rollback_parent_mappings(dztrader::OrderId order_id) {
     order_ref_map_.erase_strategy(order_id);
     order_ref_map_.erase_parent_effect(order_id);
 }
 
-void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_book) {
+void OrderManager::place_order(const dztrader::OrderReq& req, PositionBook& position_book) {
     if (reject_unsupported_order_enums(req)) {
         return;
     }
@@ -932,7 +936,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
         build_ctx.exchange_id = it->second.exchange_id;
 
         // leg 只承载拆单决策；路由字段仍取原请求，映射层按一笔完整委托构造报文。
-        DzOrderReq leg_req = req;
+        dztrader::OrderReq leg_req = req;
         leg_req.direction = leg.direction;
         leg_req.position_effect = leg.position_effect;
         leg_req.volume = leg.volume;
@@ -975,7 +979,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
         // BrokerID 单独填 (CTP 要求, to_input_order_field 不填)
         copy_string(input.BrokerID, broker_id_.c_str(), true);
 
-        // 映射表登记: order_ref -> DzOrderId (发单前登记, 防止 OnRtnOrder 先到)
+        // 映射表登记: order_ref -> dztrader::OrderId (发单前登记, 防止 OnRtnOrder 先到)
         // C1: OrderRefMap 内部归一化为 12 位补零格式, 与 CTP 回传格式一致
         //
         // #810: 带上**本会话**的会话坐标。CTP 的 `OrderRef` 唯一性作用域是
@@ -984,7 +988,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
         // 登录响应尚未到达时 `session_*_` 仍为 0 → 落「会话未知」档，与旧行为等价。
         std::string order_ref_str = std::to_string(order_ref_);
         order_ref_map_.insert_by_order_ref(session_key(), order_ref_str, req.order_id);
-        // 回报回填: DzOrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
+        // 回报回填: dztrader::OrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
         order_ref_map_.insert_strategy(req.order_id, req.strategy_id);
         // 父单开平语义（#580 / ADR 0069 Consequences）：回报里 leg 的真实开平是 td 内部事实，
         // 策略侧看到的是父单——它必须保留用户传入的 `AUTO`。只在 AUTO 时登记（显式标志时
@@ -1087,7 +1091,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
             .price = leg.price,
             .price_tick = it->second.price_tick,
             // 分类按该 leg 解析后的开平：AUTO 父单保留 AUTO，不能用来分「重复开仓/平仓」。
-            .is_open = leg.position_effect == DZ_POSITION_EFFECT_OPEN,
+            .is_open = leg.position_effect == dztrader::PositionEffect::Open,
         }));
         // 重复撤单的判定键 = 父单四元组（撤单请求本身只带 order_id）。首条 leg 发出成功时
         // 登记一次即可——父单成立之后才可能被撤。**开关关闭时不构造这个键**（判定键的构造
@@ -1120,7 +1124,7 @@ void OrderManager::place_order(const DzOrderReq& req, PositionBook& position_boo
     }
 }
 
-CancelOutcome OrderManager::cancel_order(DzOrderId order_id) {
+CancelOutcome OrderManager::cancel_order(dztrader::OrderId order_id) {
     if (!is_ready()) {
         SPDLOG_WARN("td cancel_order rejected, not ready | account={} state={} order_id={}",
                     account_id_, magic_enum::enum_name(state_machine_.state()), order_id);
@@ -1142,7 +1146,7 @@ CancelOutcome OrderManager::cancel_order(DzOrderId order_id) {
     return CancelOutcome::PartiallySent;
 }
 
-OrderManager::CancelSendResult OrderManager::cancel_parent_legs(DzOrderId order_id) {
+OrderManager::CancelSendResult OrderManager::cancel_parent_legs(dztrader::OrderId order_id) {
     CancelSendResult result;
     // C4: 反向查找该父单**全部 leg** 的撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源).
     const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
@@ -1281,7 +1285,7 @@ OrderManager::CancelSendResult OrderManager::cancel_parent_legs(DzOrderId order_
     return result;
 }
 
-void OrderManager::record_cancel_sent(DzOrderId order_id, const CancelSendResult& result) {
+void OrderManager::record_cancel_sent(dztrader::OrderId order_id, const CancelSendResult& result) {
     // 合规监测（#585 / ADR 0070 决策 3）：撤单笔数按实际发出的报文（leg）计——部分失败时
     // 只计真正发出去的那几条（没发出去的不是撤单报文）。重复撤单按父单判一次，不因 leg
     // 数放大；判定键在下单时登记。`on_cancel_sent` 自带 `legs_sent <= 0` 的早退（不计数、
@@ -1360,8 +1364,8 @@ bool OrderManager::request_cross_day_logout(ReportTradingDayVerdict verdict,
     // 主动登出是破坏性事件: ERROR + 弹窗 (登出后由自动调度在下一个 login_time 重登).
     // 经安全通知出口推送：notify_ 抛异常只记日志，不穿透回报 handler。
     const std::string message = cross_day_logout_message(verdict, trading_day_, report_day);
-    push_notification(TdNotification{DZ_NOTIFY_ERROR, /*popup=*/true, message}, message,
-                      "td cross day logout notify failed");
+    push_notification(TdNotification{dztrader::NotifyLevel::Error, /*popup=*/true, message},
+                      message, "td cross day logout notify failed");
     return true;
 }
 
@@ -1388,7 +1392,7 @@ void OrderManager::notify_order_rejected(const std::string& message, bool popup)
         return;
     }
     try {
-        notify_(DZ_NOTIFY_WARN, message, popup);
+        notify_(dztrader::NotifyLevel::Warn, message, popup);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td order rejected notify failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -1408,7 +1412,7 @@ void OrderManager::notify_order_failed(const std::string& message, bool popup) {
         return;  // 未注入（测试 / 无 UI）：仅少一条通知，不产生日志噪音
     }
     try {
-        notify_(DZ_NOTIFY_WARN, message, popup);
+        notify_(dztrader::NotifyLevel::Warn, message, popup);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td order failed notify failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -1467,14 +1471,14 @@ void OrderManager::flush_pending_order_reports() {
     pending_order_reports_.clear();
 }
 
-void OrderManager::write_order_rpt(const DzOrderReport& rpt) {
-    // DZ_FRAME_ORDER_REPORT (2000), payload=DzOrderReport 通用字段
-    platform::write_struct(event_writer_, DZ_FRAME_ORDER_REPORT, rpt);
+void OrderManager::write_order_rpt(const dztrader::OrderReport& rpt) {
+    // dztrader::FRAME_ORDER_REPORT (2000), payload=dztrader::OrderReport 通用字段
+    platform::write_struct(event_writer_, dztrader::FRAME_ORDER_REPORT, rpt);
 }
 
-void OrderManager::write_trade_rpt(const DzTradeReport& rpt) {
-    // DZ_FRAME_TRADE_REPORT (2001), payload=DzTradeReport 通用字段
-    platform::write_struct(event_writer_, DZ_FRAME_TRADE_REPORT, rpt);
+void OrderManager::write_trade_rpt(const dztrader::TradeReport& rpt) {
+    // dztrader::FRAME_TRADE_REPORT (2001), payload=dztrader::TradeReport 通用字段
+    platform::write_struct(event_writer_, dztrader::FRAME_TRADE_REPORT, rpt);
 }
 
 void OrderManager::report_unknown_enums(const UnknownEnumSink& unknown) {
@@ -1482,7 +1486,7 @@ void OrderManager::report_unknown_enums(const UnknownEnumSink& unknown) {
                              unknown_enum_last_report_s_, notify_, unknown_enum_report_interval_s_);
 }
 
-void OrderManager::reject_order(const DzOrderReq& req,
+void OrderManager::reject_order(const dztrader::OrderReq& req,
                                 const std::string& reason,
                                 bool popup,
                                 std::string_view order_ref,
@@ -1490,7 +1494,7 @@ void OrderManager::reject_order(const DzOrderReq& req,
     // C3: 推 REJECTED 回报让策略进程感知, 避免静默丢单 (设计 §11.1)
     // 异常不传播, 仅记日志 (符合 "宁肯乱码也不能崩溃")
     try {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         rpt.order_id = req.order_id;
         copy_string(rpt.strategy_id, req.strategy_id, true);
         copy_string(rpt.instrument_id, req.instrument_id, true);
@@ -1498,12 +1502,12 @@ void OrderManager::reject_order(const DzOrderReq& req,
         rpt.direction = req.direction;
         rpt.price_type = req.price_type;
         rpt.position_effect = req.position_effect;
-        rpt.status = DZ_ORDER_REJECTED;
+        rpt.status = dztrader::OrderStatus::Rejected;
         rpt.price = req.price;
         rpt.volume = req.volume;
         rpt.volume_traded = 0;
-        rpt.date = trading_day_;
-        rpt.time = 0;  // 拒单时间未定义, 留 0 (策略进程可按接收时刻处理)
+        rpt.date = dztrader::Date{trading_day_};
+        rpt.time = dztrader::Time{0};  // 拒单时间未定义, 留 0 (策略进程可按接收时刻处理)
         // exchange_id 从映射表查 (place_order 已校验存在, 这里兜底防异常)
         auto it = instrument_exchange_map_.find(req.instrument_id);
         if (it != instrument_exchange_map_.end()) {
@@ -1555,17 +1559,17 @@ void OrderManager::reject_order(const DzOrderReq& req,
 void OrderManager::write_risk_reject(const std::string& account_id,
                                      const std::string& rule_name,
                                      const std::string& reason) {
-    // C3: 推 DZ_FRAME_TD_RISK_REJECT, payload=JSON (契约 td-risk-reject)
+    // C3: 推 dztrader::FRAME_TD_RISK_REJECT, payload=JSON (契约 td-risk-reject)
     // 异常不传播 (设计 §8.2)
     try {
-        platform::DzRiskReject reject;
+        platform::RiskReject reject;
         reject.account_id = account_id;
         reject.rule_name = rule_name;
         reject.reason = reason;
         reject.timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
-        platform::write_ext_json(event_writer_, DZ_FRAME_TD_RISK_REJECT, reject);
+        platform::write_ext_json(event_writer_, dztrader::FRAME_TD_RISK_REJECT, reject);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td write_risk_reject failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -1601,7 +1605,7 @@ void OrderManager::check_replay_external_order(const OrderRecord& rpt) {
         return;
     }
     try {
-        notify_(DZ_NOTIFY_ERROR,
+        notify_(dztrader::NotifyLevel::Error,
                 std::format("外部单仅出现在登录重放中（未收到实时回报，累计 {} 笔）：柜台推送可能"
                             "不完整，持仓可能不准确，直到下次登录才会修正",
                             replay_external_missed_count_),
@@ -1623,15 +1627,15 @@ void OrderManager::repush_last_records() {
     // 但开销 + 噪声, 且 reset 清 applied_trades)。只推两帧中 seq 较大的一条:
     // 消费端 last_applied 低于它才需要触发帧, 推大 seq 一条已覆盖该目的且无伪倒退.
     try {
-        const DzOrderReport* latest_order = report_filter_->find_latest_order();
-        const DzTradeReport* latest_trade = report_filter_->find_latest_trade();
+        const dztrader::OrderReport* latest_order = report_filter_->find_latest_order();
+        const dztrader::TradeReport* latest_trade = report_filter_->find_latest_trade();
         if (latest_order != nullptr &&
             (latest_trade == nullptr || latest_order->seq >= latest_trade->seq)) {
-            platform::write_struct(event_writer_, DZ_FRAME_ORDER_REPORT, *latest_order);
+            platform::write_struct(event_writer_, dztrader::FRAME_ORDER_REPORT, *latest_order);
             SPDLOG_DEBUG("td repush last order | account={} order_id={} seq={}", account_id_,
                          latest_order->order_id, latest_order->seq);
         } else if (latest_trade != nullptr) {
-            platform::write_struct(event_writer_, DZ_FRAME_TRADE_REPORT, *latest_trade);
+            platform::write_struct(event_writer_, dztrader::FRAME_TRADE_REPORT, *latest_trade);
             SPDLOG_DEBUG("td repush last trade | account={} trade_id={} seq={}", account_id_,
                          latest_trade->trade_id, latest_trade->seq);
         }
@@ -1705,7 +1709,7 @@ void OrderManager::on_rsp_order_insert(const OnRspOrderInsertField& f,
         // #810: `CThostFtdcInputOrderField` 没有 FrontID / SessionID，回报侧用不了会话键 ——
         // 被拒的必然是**本会话刚发出**的单，因此按本会话坐标查（发单时登记的正是这一档）；
         // 查不到再回落会话未知档（发单登记发生在登录响应之前 / 历史路径）。
-        const DzOrderId* local =
+        const dztrader::OrderId* local =
             order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
         if (local == nullptr) {
             local = order_ref_map_.find_by_order_ref_unique(f.input_order->OrderRef);
@@ -1739,19 +1743,20 @@ void OrderManager::on_rsp_order_insert(const OnRspOrderInsertField& f,
         report_unknown_enums(unknown);
         // 父单开平语义（#580）：同 on_rtn_order —— 拒单回报也是策略看到的父单，开平必须是
         // 用户传入的 AUTO，而不是这个 leg 的真实开平。
-        if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
+        if (const dztrader::PositionEffect* parent_effect =
+                order_ref_map_.find_parent_effect(*local);
             parent_effect != nullptr) {
             // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
             // 供重启后的冻结重建使用。
             rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
             rec.base.position_effect = *parent_effect;
         }
-        rec.base.status = DZ_ORDER_REJECTED;
+        rec.base.status = dztrader::OrderStatus::Rejected;
         rec.base.price = f.input_order->LimitPrice;
         rec.base.volume = f.input_order->VolumeTotalOriginal;
         rec.base.volume_traded = 0;
-        rec.base.date = trading_day_;
-        rec.base.time = 0;
+        rec.base.date = dztrader::Date{trading_day_};
+        rec.base.time = dztrader::Time{0};
         copy_string(rec.base.remark, error_msg.c_str(), true);
 
         copy_string(rec.order_ref, f.input_order->OrderRef, true);
@@ -1856,7 +1861,7 @@ void OrderManager::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f,
 
         // #810: 同上（`CThostFtdcInputOrderField` 无会话字段，按本会话坐标查）；查不到时按
         // 跨会话唯一匹配回落（同 `on_rtn_order` / ADR 0093 决策 3）。
-        const DzOrderId* local =
+        const dztrader::OrderId* local =
             order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
         if (local == nullptr) {
             local = order_ref_map_.find_by_order_ref_unique(f.input_order->OrderRef);
@@ -1888,19 +1893,20 @@ void OrderManager::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f,
         report_unknown_enums(unknown);
         // 父单开平语义（#580）：同 on_rtn_order —— 拒单回报也是策略看到的父单，开平必须是
         // 用户传入的 AUTO，而不是这个 leg 的真实开平。
-        if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
+        if (const dztrader::PositionEffect* parent_effect =
+                order_ref_map_.find_parent_effect(*local);
             parent_effect != nullptr) {
             // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
             // 供重启后的冻结重建使用。
             rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
             rec.base.position_effect = *parent_effect;
         }
-        rec.base.status = DZ_ORDER_REJECTED;
+        rec.base.status = dztrader::OrderStatus::Rejected;
         rec.base.price = f.input_order->LimitPrice;
         rec.base.volume = f.input_order->VolumeTotalOriginal;
         rec.base.volume_traded = 0;
-        rec.base.date = trading_day_;
-        rec.base.time = 0;
+        rec.base.date = dztrader::Date{trading_day_};
+        rec.base.time = dztrader::Time{0};
         copy_string(rec.base.remark, error_msg.c_str(), true);
 
         copy_string(rec.order_ref, f.input_order->OrderRef, true);

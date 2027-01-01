@@ -1,22 +1,22 @@
 # 帧契约：TD 数据同步
 
-本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，六张账户交易表；#739 新增 `settlement_statements` 结算单归档表、#933 新增 `transfer_serials` 转账流水表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
+本文件覆盖 `dztrader::FRAME_ORDER_REPORT`、`dztrader::FRAME_TRADE_REPORT`、`dztrader::FRAME_POSITION_INFO`、`dztrader::FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，六张账户交易表；#739 新增 `settlement_statements` 结算单归档表、#933 新增 `transfer_serials` 转账流水表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
 
 **覆盖帧**：
 
 | 帧 | payload | 性质 |
 |------|--------|------|
-| `ORDER_REPORT` | `DzOrderReport` | 追加流（委托；含成交均价派生字段） |
-| `TRADE_REPORT` | `DzTradeReport` | 追加流（成交） |
-| `POSITION_INFO` | `DzPositionInfo` | 绝对态（持仓） |
-| `TRADING_ACCOUNT` | `DzTradingAccount` | 绝对态（资金） |
+| `ORDER_REPORT` | `dztrader::OrderReport` | 追加流（委托；含成交均价派生字段） |
+| `TRADE_REPORT` | `dztrader::TradeReport` | 追加流（成交） |
+| `POSITION_INFO` | `dztrader::PositionInfo` | 绝对态（持仓） |
+| `TRADING_ACCOUNT` | `dztrader::TradingAccount` | 绝对态（资金） |
 
-四 payload 末尾均带 `uint64_t seq`（**账户级状态变更序号：账户内全类型共享、跨日累积单调**；字段表不重复，类型层真相源 `libs/strategy_api/include/dztrader/struct.h`，语义见 ADR 0007）。相关请求帧见《帧契约：交易委托请求》；登录状态帧见《帧契约：账户登录状态》；策略 SDK 消费侧见《帧契约：策略》；dzweb 的 REST/WS 出口见契约 rest 与 webui-ws。
+四 payload 末尾均带 `uint64_t seq`（**账户级状态变更序号：账户内全类型共享、跨日累积单调**；字段表不重复，类型层真相源 `libs/strategy_api/include/dztrader/structs.h`，语义见 ADR 0007）。相关请求帧见《帧契约：交易委托请求》；登录状态帧见《帧契约：账户登录状态》；策略 SDK 消费侧见《帧契约：策略》；dzweb 的 REST/WS 出口见契约 rest 与 webui-ws。
 
 
 **语义**：td 推送账户内状态变更（追加流）与持仓/资金绝对态（登录查询快照 + 盘中增量）。**交易库（`trade.db`）落库全量并按交易日累积；td 内存只保留当前交易日**（订单最新态 / 成交去重键 / 每单成交累计 / OrderRef 映射 / 当前持仓与资金），历史只在库中。策略 SDK ingest 是 `seq` 水位的**唯一**消费方（把两条数据通路衔接成"不丢数据、可延迟"的完整当日状态）；dzweb 不维护记录镜像与水位，只保留在线账户集合、统计计数器、WS 建连补发环与 td 配置已知状态（见 §8）。
 
-**数据流**：形态 5（总则 §4.2）——basic 广播帧（仅 `DzFrameHeader`，无 `instance_id`，身份在 payload `account_id`）；写端 = td 网关（权威）；读端 = 策略 SDK（经 ingest 过滤 → 回调）与 dzweb（在线账户集合 / 统计计数 / WS 事件转发；记录不落镜像）；无前端入口、无 RTN；master 不消费（drain 透传）。
+**数据流**：形态 5（总则 §4.2）——basic 广播帧（仅 `dztrader::FrameHeader`，无 `instance_id`，身份在 payload `account_id`）；写端 = td 网关（权威）；读端 = 策略 SDK（经 ingest 过滤 → 回调）与 dzweb（在线账户集合 / 统计计数 / WS 事件转发；记录不落镜像）；无前端入口、无 RTN；master 不消费（drain 透传）。
 
 **时序（触发场景）**：实时回报（下单结果/成交，含本地拒单与无会话拒单、外部单）；盘中持仓增量（成交/活动挂单冻结变化触发的 `POSITION_INFO` 写端）；登录 CTP 重放（过滤器吞同后转发差异）；登录完成协议的持仓/资金查询响应与最后一条重推；日切后重新登录时随状态翻转重推 `ACCOUNT_STATUS`（会话内不跨日，见 §3/§7）；不响应 `QUERY_FULL_SNAPSHOT`（快照走库查询，本帧为增量/推送）。**无周期持仓重查**（ADR 0049）。
 
@@ -69,9 +69,9 @@
   - **消失 side 发 volume=0 零帧**（绝对态语义下消费端按键覆盖自然清零），与重灌组同 seq 单调取号；查询响应不含的合约由原子替换移除，不产生幽灵持仓。
   - 登录缓冲重放阶段（kReplay）只应用委托状态（冻结），跳过成交增量，避免与查询快照双重计数；基准未建立时不应用任何持仓增量，首个成功查询统一重建。
   - **外部单与自营单同权**：无本地映射的回报标外部单（`/external`）后走同一条持仓路径，不做 `FrontID/SessionID` 过滤。**前提（未验证假设）**：CTP 私有流按投资者级推送（同账号其他终端的单也推给本会话）——有强暗示但无一手明文；若某柜台实际按会话推送，外部单只会在登录重放中出现，届时该偏差持续到下次登录。运行期告警：登录重放里新出现的外部委托，若其柜台时间**不晚于**本会话最后一条实时回报的柜台时间（说明那一刻本会话已在收实时流，按投资者级假设该单本应已实时到达并落库；落库后重放会命中过滤器被吞）→ ERROR + 通知（5 分钟窗口限频，累计计数）。判定刻意**保守**：晚于最后实时回报的记录可能来自断线窗口内其他终端，只能靠重放补发，不告警——**只漏报、不误报**；判据基准随会话对象存活，调度登出重建会话后无从比较（保守静默）。套保仓（`HedgeFlag != 投机`）全部计入，不静默丢弃。
-  - **期权**：**支持持仓统计与普通报单**（买卖开平走同一条成交→持仓路径，与期货同构，`DzPositionInfo` 无需扩展）。**不支持**行权 / 自对冲 / 放弃行权**指令**（`ReqExecOrderInsert` / `ReqOptionSelfCloseInsert` 及其回报不实现）——这类需求请用柜台软件操作。代价：行权 / 履约 / 到期引起的持仓变化（盘后、零回调）只能由次日登录基准吸收。
-  - **套利 / 组合合约**：`product_class == DZ_PRODUCT_SPREAD` 的持仓行**不推帧、不落库**（记 DEBUG 日志说明按口径跳过），成交照常记录（落库/推帧）但不参与持仓统计。单腿是普通期货合约，照常增量维护。判定依赖登录期合约查询覆盖组合合约（合约查询先于持仓查询；合约表未命中的持仓行按普通合约处理，属已知漏判面）。**不支持**组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）。
-  - **`PosiDirection` 为净持仓（`'1'`，`THOST_FTDC_PD_Net`）的行：跳过该行 + 记 WARN，不产生持仓记录**。持仓记账只有多/空两侧——查询聚合键、`PositionHolding` 与 `positions` 唯一键都按方向二分；`DZ_DIRECTION_NET` 是回报/展示的兼容口径，不是持仓记账方向。**不得**按未知方向处置——"未知方向使整轮快照作废"是针对**读不懂的码**的防线，而 `PD_Net` 是 CTP 文档定义的合法枚举（持仓查询实际按多/空返回，实测组合持仓行的方向也是 `'2'`/`'3'`），把它升级成整轮作废会让一个不存在的输入把账户打进登录失败。也**不得**静默归为多头（那会凭空造出一条多头持仓）。
+  - **期权**：**支持持仓统计与普通报单**（买卖开平走同一条成交→持仓路径，与期货同构，`dztrader::PositionInfo` 无需扩展）。**不支持**行权 / 自对冲 / 放弃行权**指令**（`ReqExecOrderInsert` / `ReqOptionSelfCloseInsert` 及其回报不实现）——这类需求请用柜台软件操作。代价：行权 / 履约 / 到期引起的持仓变化（盘后、零回调）只能由次日登录基准吸收。
+  - **套利 / 组合合约**：`product_class == dztrader::ProductClass::Spread` 的持仓行**不推帧、不落库**（记 DEBUG 日志说明按口径跳过），成交照常记录（落库/推帧）但不参与持仓统计。单腿是普通期货合约，照常增量维护。判定依赖登录期合约查询覆盖组合合约（合约查询先于持仓查询；合约表未命中的持仓行按普通合约处理，属已知漏判面）。**不支持**组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）。
+  - **`PosiDirection` 为净持仓（`'1'`，`THOST_FTDC_PD_Net`）的行：跳过该行 + 记 WARN，不产生持仓记录**。持仓记账只有多/空两侧——查询聚合键、`PositionHolding` 与 `positions` 唯一键都按方向二分；`dztrader::Direction::Net` 是回报/展示的兼容口径，不是持仓记账方向。**不得**按未知方向处置——"未知方向使整轮快照作废"是针对**读不懂的码**的防线，而 `PD_Net` 是 CTP 文档定义的合法枚举（持仓查询实际按多/空返回，实测组合持仓行的方向也是 `'2'`/`'3'`），把它升级成整轮作废会让一个不存在的输入把账户打进登录失败。也**不得**静默归为多头（那会凭空造出一条多头持仓）。
   - **会话不得跨交易日**：回报自带的 `TradingDay` 必须能自证等于当前会话交易日——空值 / 无法解析 / 不相等一律记 ERROR 并主动登出（日志 `reason` 分别记 `empty` / `unparsable` / `mismatch`；会话交易日未建立记 `session_unknown`；同一会话只记一次、只登出一次）；判死的那条回报丢弃（不分配 seq / 不推帧 / 不落库）。
 - **主判据"不相等即转发"而非"严格新于"**：CTP 私有流本身正序，重放逐条对比+转发天然补发正序中间态、最终收敛最新态；recency 只作防御（内部时间字段回退 = 异常数据，吞 + 告警）——以"严格新于"为主判据会误吞同一秒内 status 翻转（volume_traded/update_time 均不变的部分成交后撤单拒绝）。
 - **对比排除时间戳噪声**（CTP 重放 UpdateTime 空值/精度不稳定，参与对比会误判差异引发全量重推）。
@@ -134,11 +134,11 @@
 
 ### 4.1 运行期资金刷新（ADR 0055）
 
-> **实现状态**：全部落地——账户级查询闸门与 `qry_min_interval_ms`（#457）、运行期资金刷新的触发 / 调度 / 写路径 / 失败语义（#458）、UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（#459）。
+> **实现状态**：全部落地——账户级查询闸门与 `qry_min_interval_ms`（#457）、运行期资金刷新的触发 / 调度 / 写路径 / 失败语义（#458）、UI 手动刷新帧 `dztrader::FRAME_TD_REFRESH_REQ`（#459）。
 
 登录收尾完成后，资金快照不再只在登录时更新：交易接口在**账户级查询通道**上按需发起 `ReqQryTradingAccount`（无周期查询、无轮询）。
 
-- **触发**：账户 Ready 后，`OnRtnOrder`（任意状态，含外部终端单）、`OnRtnTrade`、出入金 `OnRsp`/`OnRtnFromBankToFutureByFuture` 变化置脏；银行发起 / 冲正回调（10 回调，#936，ADR 0088 决策 4）同样置脏（仅 Ready 有效，重复事件丢弃不置脏）；UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样置脏；同一间隔窗口内多事件合并为一笔查询。
+- **触发**：账户 Ready 后，`OnRtnOrder`（任意状态，含外部终端单）、`OnRtnTrade`、出入金 `OnRsp`/`OnRtnFromBankToFutureByFuture` 变化置脏；银行发起 / 冲正回调（10 回调，#936，ADR 0088 决策 4）同样置脏（仅 Ready 有效，重复事件丢弃不置脏）；UI 手动刷新帧 `dztrader::FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样置脏；同一间隔窗口内多事件合并为一笔查询。
 - **通道**：与登录链共用同一闸门——同一时刻至多 1 笔 `ReqQry*` 在途、任意两笔发送间隔 ≥ `qry_min_interval_ms`（默认值见契约 td-config）；发送之后到达的事件在本次响应收口后再补查一次（不丢）；登录重放 / `LoadingInstruments` 缓冲期回报不置脏；断线 / 离开 Ready 时清空待查与在途（迟到响应按 generation + `nRequestID` 丢弃）。
 - **写入**：仍走 `on_rsp_qry_trading_account` 唯一写入点——持仓基准就绪后才写；运行期成功响应为**当日行 upsert + 新 `seq` + 推 `TRADING_ACCOUNT` 帧**，锚点日不前进。
 - **失败**：`-1/-2/-3`、`OnRspError`、业务 `ErrorID != 0`、查询超时（10s）→ 有界退避（≤3 次）；耗尽后丢弃本次待查（下一事件 / 手动刷新可再试），**不改变账户状态**；WARN + 每账户 5 分钟限频 ERROR 通知（`popup=false`）。登录窗口内失败语义不变（持仓失败 = 登录失败；资金失败降级收尾）。
@@ -162,7 +162,7 @@ SDK ingest 是**记录**水位的唯一消费方；dzweb 不维护记录水位�
 
 **断档回补**：首帧 `seq > W+1` → 断档暴露（在途窗口：帧写在 reader 开启前、落库在快照查询后）→ 四表联查 `WHERE seq > W AND seq < S₀`（S₀ = 首帧 seq）→ 覆盖判定（四表查得总行数 ≥ 区间宽；四表共享取号器，区间内每个 seq 恰有一行落在某表）→ 通过后行数据经回补缓冲**前置 FIFO 派发**（回补行先、触发帧随后、暂存帧最后）。**行数不足覆盖**（触发帧到达 ≠ persist 已提交的在途窗口，或表查询失败）→ 拦截触发帧暂存（宁缺勿乱），每次消费调用重试查库一次（调用间隔即天然"短重试"间隔，无 sleep 不阻塞热路径）；覆盖后补发触发帧 + 回补帧；**重试耗尽（10 次）**→ 按"崩溃丢失"放行触发帧 + ERROR 日志。运行中断档不可能（单写者 + 通道 append-only ⇒ 帧序 = seq 序、读者连续），断档检测仅启动首帧一次。
 
-**回补交付序（重试期间，终检发现 B）**：gap 重试在途期间到达的**后续帧**（seq > 触发帧）不得直接放行——直接放行会让新状态帧先于回补的旧状态帧到达，同键（同 order_id）时回补旧状态覆盖新状态且无后续帧再修复。统一拦截暂存，覆盖成功后按 **seq 序**经 replay 缓冲统一派发：**回补行 → 触发帧 → 暂存帧**（回补行最小在前）。暂存上限对齐 replay 缓冲容量（512），超出丢弃 + ERROR（宁缺勿乱）；`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 绝对态帧同样暂存。
+**回补交付序（重试期间，终检发现 B）**：gap 重试在途期间到达的**后续帧**（seq > 触发帧）不得直接放行——直接放行会让新状态帧先于回补的旧状态帧到达，同键（同 order_id）时回补旧状态覆盖新状态且无后续帧再修复。统一拦截暂存，覆盖成功后按 **seq 序**经 replay 缓冲统一派发：**回补行 → 触发帧 → 暂存帧**（回补行最小在前）。暂存上限对齐 replay 缓冲容量（512），超出丢弃 + ERROR（宁缺勿乱）；`dztrader::FRAME_POSITION_INFO`/`dztrader::FRAME_TRADING_ACCOUNT` 绝对态帧同样暂存。
 
 **回补覆盖判定（终检发现 E 配套）**：追加流（orders/trades）要求行数精确覆盖区间（每 seq 恰一行）；绝对态（positions/trading_accounts，存在整组重建删行语义）放宽为"该账户当前 `MAX(seq)` ≥ gap 上界即覆盖"——缺的中间 seq 是被删除的历史行，当前态已到位。
 
@@ -207,8 +207,8 @@ SDK ingest 是**记录**水位的唯一消费方；dzweb 不维护记录水位�
 | 撤单（契约 rest §2.9.13） | **不产生独立确认帧**：撤单成功由既有 `ORDER_REPORT`（状态转 `CANCELLED`）体现——注意若撤单在途时该单被成交吃掉，则落成 `ALL_TRADED` 而非 `CANCELLED`；也可能转成终态 `PartTradedCancelled`（部分成交后撤销）。这些都意味着已无未成交余量（状态取值见契约 rest §2.9.3，前端收口判据见契约 webui-ws §5 第 18 条）；**不需要新增帧、不新增 payload 字段**。撤单被柜台拒绝 → 委托状态不变、**不推 `ORDER_REPORT`**，只记 WARN + 写消息中心（契约 notify-ui）；td 本地失败 → 只记日志、不推帧（定位语义与失败分类见契约 td-order「撤单定位语义」） |
 | 增量累积误差 / 私有流缺口 | **无自愈**：偏差持续到下一次登录的基准查询。取消周期查询的直接代价（ADR 0049） |
 | 非 SHFE/INE 的平今/平昨标志 | 交易所把 `CloseToday`/`CloseYesterday` 静默按普通平仓处理；本地持仓与冻结按先开先平（昨仓先于今仓）推算今昨归属，成交回报本身不标注扣减桶（ADR 0049 Amend） |
-| 期权 | **支持**：持仓统计与普通报单（买卖开平，与期货同构，`DzPositionInfo` 无需扩展）。**不支持**发起行权 / 自对冲 / 放弃行权指令。行权 · 履约 · 到期 · 盘后自动组合盘中零回调，由次日登录基准查询吸收——**依赖「会话不跨交易日」这一正确性前提**（ADR 0049） |
-| 交易所套利 / 组合合约 | `product_class == DZ_PRODUCT_SPREAD` 的持仓行**不推帧、不落库**（DEBUG 日志），成交照常记录但不参与持仓统计；单腿是普通期货合约，照常增量。不支持组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）（ADR 0049） |
+| 期权 | **支持**：持仓统计与普通报单（买卖开平，与期货同构，`dztrader::PositionInfo` 无需扩展）。**不支持**发起行权 / 自对冲 / 放弃行权指令。行权 · 履约 · 到期 · 盘后自动组合盘中零回调，由次日登录基准查询吸收——**依赖「会话不跨交易日」这一正确性前提**（ADR 0049） |
+| 交易所套利 / 组合合约 | `product_class == dztrader::ProductClass::Spread` 的持仓行**不推帧、不落库**（DEBUG 日志），成交照常记录但不参与持仓统计；单腿是普通期货合约，照常增量。不支持组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）（ADR 0049） |
 | `PosiDirection` 为净持仓（`'1'`） | **跳过该行 + 记 WARN**，不产生持仓记录；**不按未知方向处置**（那会作废整轮快照→账户登录失败），也不静默归为多头。CTP 持仓查询实际按多/空返回，此值为死分支（ADR 0049） |
 | 交割 | **不支持**（不处理交割配对产生的持仓变化，遇则依赖次日登录基准吸收）（ADR 0049） |
 | 旧 dev 库 | 旧 schema 库（含旧 `td.db`）无迁移链、直接丢弃；`trade.db` 与 `market.db` 都由 master 启动期建库（`trade.db` 的 td 侧兜底见《帧契约：合约信息》§13） |

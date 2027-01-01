@@ -65,9 +65,9 @@ public:
     explicit FundOperations(Dependencies deps);
 
     // 公开业务/直调入口（AccountSession 转发调用）
-    [[nodiscard]] std::string request_password_update(const platform::DzPasswordUpdateReq& req);
-    [[nodiscard]] std::string request_transfer(const platform::DzTransferReq& req);
-    [[nodiscard]] std::string request_bank_balance(const platform::DzBankBalanceReq& req);
+    [[nodiscard]] std::string request_password_update(const platform::PasswordUpdateReq& req);
+    [[nodiscard]] std::string request_transfer(const platform::TransferReq& req);
+    [[nodiscard]] std::string request_bank_balance(const platform::BankBalanceReq& req);
     void set_login_password_sync(std::function<void(const std::string&)> cb);
     /// OnRspFromBankToFuture / OnRspFromFutureToBank 共用收口（#932）。
     void handle_transfer_rsp(std::string_view expected_trade_code,
@@ -78,7 +78,7 @@ public:
                                  const std::optional<CThostFtdcReqTransferField>& req_transfer,
                                  const std::optional<CThostFtdcRspInfoField>& rsp_info);
     /// OnRtnFromBankToFuture / OnRtnFromFutureToBank 共用收口（#932）：
-    /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
+    /// 关联 → 去重 → 写 `dztrader::FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
     void handle_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
     /// OnRspUserPasswordUpdate / OnRspTradingAccountPasswordUpdate 共用收口（#931）：
     /// 按 `nRequestID` 查在途表；未命中（迟到 / 重复 / 非本会话）只记 WARN 并返回（不写
@@ -218,7 +218,7 @@ private:
     /// 空则回落 `account_id_`。只给通知正文用，不参与路由 / 交易库 / 状态机。
     [[nodiscard]] std::string display_name() const;
 
-    /// 改密结果统一出口（#931）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` → U 成功回写会话内存
+    /// 改密结果统一出口（#931）：写 `dztrader::FRAME_TD_PASSWORD_UPDATE_RSP` → U 成功回写会话内存
     /// 密码并同步配置 → 发一条结果 `NOTIFY_UI`（成功 INFO / 失败 ERROR，popup=false）。
     /// @param pending 已从在途表取出的在途项
     /// @param error_id 0 = 成功；非 0 = 失败（CTP ErrorID 或本地兜底 1）
@@ -247,7 +247,7 @@ private:
     /// 从在途表删除指定键（幂等）。
     void erase_transfer_pending(int ctp_request_id);
 
-    /// 出入金统一失败出口（#932）：写 `DZ_FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
+    /// 出入金统一失败出口（#932）：写 `dztrader::FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
     /// ERROR `NOTIFY_UI`（popup=false）。异常不逃逸。
     void emit_transfer_failure(int32_t platform_request_id,
                                std::string_view trade_code,
@@ -271,7 +271,7 @@ private:
                                                    int32_t echoed_request_id,
                                                    int32_t* platform_request_id);
 
-    /// 银行余额查询统一写帧出口（#934）：写 `DZ_FRAME_TD_BANK_BALANCE_RSP` 一次。
+    /// 银行余额查询统一写帧出口（#934）：写 `dztrader::FRAME_TD_BANK_BALANCE_RSP` 一次。
     /// 不落库、不刷新资金、不发通知。
     void emit_bank_balance_rsp(int32_t platform_request_id,
                                std::string_view bank_id,
@@ -292,7 +292,7 @@ private:
     [[nodiscard]] bool bank_event_is_duplicate(const std::string& key);
     /// 银行发起/冲正公共通知出口（#936）：`notify_` 非空时调用一次（popup=false），
     /// 异常不逃逸；通知与去重不依赖 Ready。
-    void notify_bank_event(DzNotifyLevel level,
+    void notify_bank_event(dztrader::NotifyLevel level,
                            const std::string& message,
                            std::string_view event_name);
 

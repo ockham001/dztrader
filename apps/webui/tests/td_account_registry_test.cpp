@@ -143,7 +143,7 @@ TEST(TdAccountRegistryTest, CrossGatewayDuplicateEmitsNotifyUiPopupAndDoesNotBlo
 
     EXPECT_TRUE(changed) << "duplicate must not block the frame-driven reconcile";
     EXPECT_EQ(registry.find("acc_a")->gateway, "dztd_ctp_2");
-    const auto popup = shm.capture_ext_frame(DZ_FRAME_NOTIFY_UI);
+    const auto popup = shm.capture_ext_frame(dztrader::FRAME_NOTIFY_UI);
     ASSERT_TRUE(popup.found) << "user must be told about the duplicate (NOTIFY_UI)";
     EXPECT_EQ(popup.payload.at("level").get<std::string>(), "error");
     EXPECT_TRUE(popup.payload.at("popup").get<bool>()) << "契约 notify-ui: popup must interrupt";
@@ -158,7 +158,7 @@ TEST(TdAccountRegistryTest, NoNotifyUiWhenSameGatewayReconciles) {
 
     registry.reconcile_gateway("dztd_ctp", accounts({{"acc_a", false}}));
 
-    EXPECT_FALSE(shm.capture_ext_frame(DZ_FRAME_NOTIFY_UI).found)
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_NOTIFY_UI).found)
         << "same-gateway reconcile (even enabled flip) is normal operation, not a duplicate";
 }
 

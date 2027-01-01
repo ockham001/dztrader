@@ -1,6 +1,8 @@
 // 策略注册条目业务校验（#1006 / 契约 process）：策略 ID、条目形状、入口与解释器、
 // md_source 已注册、可选路径边界，以及 SET_PROCESS_CONFIG 策略业务校验。
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/platform/strategy_register.h>
+#include <dztrader/types.h>
 #include "test_temp_dir.h"
 
 #include <gtest/gtest.h>
@@ -639,6 +641,23 @@ TEST_F(StrategyRegisterValidationTest, PatchBusinessValidationSharesRules) {
     r = validate_strategy_patch_business(
         merged_rel, nlohmann::json{{"work_dir", (base_ / "strat").string()}}, ctx());
     EXPECT_FALSE(r.has_value());
+}
+
+/**
+ * @brief 保留策略标识取值冻结（契约 td-order）
+ *
+ * 非策略单用 `dztrader::StrategyId` 保留值表达：外部单 `/external`、平台手工单 `/manual`、
+ * 一键同步单 `/sync`。保留值以 `/` 开头，策略 ID 不允许以 `/` 开头，二者天然不冲突；
+ * 策略 SDK 按 `strategy_id` == 本策略裸名过滤，这些值一律拦截、不投递给任何策略。
+ * 取值变化会让跨层来源标识语义漂移，因此随公开面一起冻结。
+ */
+TEST(PublicSurfaceInvariants, ReservedStrategyIdsAreFrozen) {
+    EXPECT_STREQ(dztrader::platform::STRATEGY_ID_EXTERNAL, "/external");
+    EXPECT_STREQ(dztrader::platform::STRATEGY_ID_MANUAL, "/manual");
+    EXPECT_STREQ(dztrader::platform::STRATEGY_ID_SYNC, "/sync");
+    static_assert(sizeof(dztrader::platform::STRATEGY_ID_EXTERNAL) <= sizeof(dztrader::StrategyId));
+    static_assert(sizeof(dztrader::platform::STRATEGY_ID_MANUAL) <= sizeof(dztrader::StrategyId));
+    static_assert(sizeof(dztrader::platform::STRATEGY_ID_SYNC) <= sizeof(dztrader::StrategyId));
 }
 
 }  // namespace dztrader::test

@@ -13,7 +13,7 @@
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include "td_schema.h"
 #include <dztrader/tdstore/trade_db.h>
 
@@ -39,7 +39,7 @@ class IngestWatermarkTest : public ::testing::Test {
 protected:
     std::string home_;
     std::filesystem::path db_path_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
 
     void SetUp() override {
         // 释放上一用例缓存的 ingest 只读句柄; Windows 上未关闭的句柄会让下面的 remove_all
@@ -147,47 +147,48 @@ protected:
     }
 
     template <typename T>
-    void emit_struct(DzFrameType type, const T& payload) {
+    void emit_struct(dztrader::FrameType type, const T& payload) {
         MultiWriter writer = MultiWriter::create(open_event_meta(), "ingest_wm_writer");
         ASSERT_TRUE(writer.write_frame(type, payload));
         writer.notify_subscribers();
     }
 };
 
-// W = 四表最大 seq: seq ≤ DZ_FRAME_PRELOAD_EVENT_SHM 的帧被拦截 (含 orders 表快照外但 ≤ 其他表 max
-// 的帧)。
+// W = 四表最大 seq: seq ≤ dztrader::FRAME_PRELOAD_EVENT_SHM 的帧被拦截 (含 orders 表快照外但 ≤
+// 其他表 max 的帧)。
 TEST_F(IngestWatermarkTest, WatermarkTakesMaxAcrossFourTables) {
     init_ctx();
     // seq=6: > orders 表 max(5) 但 ≤ trades 表 max(7) → 快照已含, 必须拦截。
     // (若 W 只算 orders, seq=6 会被误放行。)
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
     // seq=10: ≤ trading_accounts max(11) → 拦截
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 10;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
     // seq=12: > W=11 → 放行
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 12;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(12u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(12u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 }
 
 // 契约 (td-data-sync §W 水位过滤): W 查询不带日过滤 — 跨日累积单调, 含历史高 seq。
@@ -215,35 +216,37 @@ TEST_F(IngestWatermarkTest, WatermarkMaxIgnoresTradingDayFilter) {
 
     // seq=13 == W → 快照已含, 拦截
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 13;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
     // seq=14 = W+1 → 放行。若 W 退化只看最新日 (11), seq=13 会先触发 gap [12,12]
     // 并把本帧暂存, 此处返回 nullptr (用例失败)。
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 14;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(14u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(14u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 }
 
-// DZ_FRAME_POSITION_INFO (positions) 帧同样受四表 W 过滤: seq=9 (positions 表自身快照行) 拦截。
+// dztrader::FRAME_POSITION_INFO (positions) 帧同样受四表 W 过滤: seq=9 (positions 表自身快照行)
+// 拦截。
 TEST_F(IngestWatermarkTest, PositionFrameFilteredByCrossTableWatermark) {
     init_ctx();
-    DzPositionInfo p{};
+    dztrader::PositionInfo p{};
     dztrader::copy_string(p.account_id, "CTP001", true);
     p.seq = 9;  // positions 表 max 自身
-    emit_struct(DZ_FRAME_POSITION_INFO, p);
+    emit_struct(dztrader::FRAME_POSITION_INFO, p);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // ≤ W=11 拦截
 }
 

@@ -1,12 +1,12 @@
 # 帧契约：交易账户连接控制
 
-本文件覆盖 `DZ_FRAME_TD_CONNECT`、`DZ_FRAME_TD_DISCONNECT` 两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_CONNECT`、`dztrader::FRAME_TD_DISCONNECT` 两个帧。总则见《帧契约：通用规则》。
 
-两帧均使用 `DzExtInstFrameHeader` 扩展头，**进程级帧**：`instance_id` = 目标交易网关进程名（如 `"dztd_ctp"`）；账户身份在 payload `account_id`（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5），帧头不承载账户。事件通道广播；目标交易网关按 `instance_id` 取帧后按 payload 账户处理。
+两帧均使用 `dztrader::ExtInstFrameHeader` 扩展头，**进程级帧**：`instance_id` = 目标交易网关进程名（如 `"dztd_ctp"`）；账户身份在 payload `account_id`（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5），帧头不承载账户。事件通道广播；目标交易网关按 `instance_id` 取帧后按 payload 账户处理。
 
 > 为什么登录 / 登出指令是**进程级**而不是账户级：指令必须能路由到一个具体进程（谁去连柜台），而账户的归属网关只有注册表知道；用账户 ID 作 `instance_id` 会失去投递目标。**状态 / 进度**（谁现在是什么状态）才是账户级（契约 td-status / progress）。
 
-**命名（ADR 0051）**：用户/前端动作名为「登录 / 登出」（REST 路径与按钮用词）；本组帧是传输层命令名，与动作一一对应：登录 → `DZ_FRAME_TD_CONNECT`，登出 → `DZ_FRAME_TD_DISCONNECT`。「连接 / 断开」只描述帧内部的传输阶段，不作动作名。
+**命名（ADR 0051）**：用户/前端动作名为「登录 / 登出」（REST 路径与按钮用词）；本组帧是传输层命令名，与动作一一对应：登录 → `dztrader::FRAME_TD_CONNECT`，登出 → `dztrader::FRAME_TD_DISCONNECT`。「连接 / 断开」只描述帧内部的传输阶段，不作动作名。
 
 与行情侧对照（契约 md-subscription）：行情网关是「一进程一会话」，定向帧 payload 为空、`instance_id` 即目标进程；交易网关是「一进程多账户」，定向帧 payload 必须携带 `account_id`，`instance_id` 仍是网关进程名。两边的动作名、入口命名与进度端点规则一致（ADR 0051）。
 
@@ -28,7 +28,7 @@
 
 ---
 
-## DZ_FRAME_TD_CONNECT
+## dztrader::FRAME_TD_CONNECT
 
 **语义**：建立指定账户的网关会话（登录）：为目标账户创建会话并重走完整登录链（连接 → 认证 → 登录 → 结算确认 → 合约加载 → 初始查询 → `Ready`）。
 
@@ -46,7 +46,7 @@
 - **结算确认超时不再进失败态**（#790）：60 秒看门狗到期后重发一次（共 2 次尝试，契约 td-status §2.2）；两次均无响应时**继续登录**并在状态帧上置 `settlement_unconfirmed = true`（字段与清空时机见契约 td-status §2.4），不得停在本段等用户处理。迟到成功响应按「会话代际 + 同一会话交易日」接受（交易日不符只记 WARN 并接受：`ConfirmDate` 语义未经实机确认，见契约 td-status §2.2）。
 - 登录成功判据：该账户 `RTN_PROGRESS.current == progress.max`（契约 progress「网关会话进度骨架」）。
 
-**登录失败自动恢复（#791）**：自动登录排程的登录时刻，若某账户的会话停在**登录链失败态**（契约 td-status §2.2 五态：`AuthFailed` / `LoginFailed` / `SettlementConfirmFailed` / `InstrumentsLoadFailed` / `PositionQueryFailed`），网关自动执行「先登出、再登录」两段式恢复（ADR 0051 决策 4 的自动化版）：先释放柜台 API、销毁会话（效果与收到 `DZ_FRAME_TD_DISCONNECT` 相同：推 `RTN_TD_STATUS` `Idle` 与 `RTN_PROGRESS` 回到 `min`、`ACCOUNT_STATUS` Offline），再为该账户重走完整登录链。**进行中状态**（连接中 / 认证中 / 登录中 / 确认中 / 加载中 / 收尾查询中，含其间的 `Connected` / `Authenticated` / `LoggedIn` 中间态）与**已就绪**会话**一律不打断**，也不为它们重建会话。恢复是进程内动作，不新增帧、不新增状态字段，前端按既有 `progress` / `td_status` 判据观察。恢复只在登录时刻发生——排程本身每天有多个登录时刻，这就是天然的重试节奏（**不做**周期性定时重试，**不做**失败计数器）。
+**登录失败自动恢复（#791）**：自动登录排程的登录时刻，若某账户的会话停在**登录链失败态**（契约 td-status §2.2 五态：`AuthFailed` / `LoginFailed` / `SettlementConfirmFailed` / `InstrumentsLoadFailed` / `PositionQueryFailed`），网关自动执行「先登出、再登录」两段式恢复（ADR 0051 决策 4 的自动化版）：先释放柜台 API、销毁会话（效果与收到 `dztrader::FRAME_TD_DISCONNECT` 相同：推 `RTN_TD_STATUS` `Idle` 与 `RTN_PROGRESS` 回到 `min`、`ACCOUNT_STATUS` Offline），再为该账户重走完整登录链。**进行中状态**（连接中 / 认证中 / 登录中 / 确认中 / 加载中 / 收尾查询中，含其间的 `Connected` / `Authenticated` / `LoggedIn` 中间态）与**已就绪**会话**一律不打断**，也不为它们重建会话。恢复是进程内动作，不新增帧、不新增状态字段，前端按既有 `progress` / `td_status` 判据观察。恢复只在登录时刻发生——排程本身每天有多个登录时刻，这就是天然的重试节奏（**不做**周期性定时重试，**不做**失败计数器）。
 
 **柜台锁号停止重试（#791）**：柜台以锁号错误码拒绝时（连续登录失败次数超限 / IP 被禁止登入 / 认证失败次数过多 IP 进入认证禁止列表，`ErrorID` = 75 / 143 / 4060），网关置**进程级**标记并停止自动登录与自动恢复（已在进行中的登录链不打断），同时推一条 ERROR 级 `NOTIFY_UI`（默认只进消息中心，不弹 toast）说明需人工处理。标记**跨会话保持**（本地登出不解锁），只在登录成功（柜台受理 `ReqUserLogin`，状态越过 `LoggedIn`）后清除——必须人工改配置或联系柜台解除限制。上述错误码来自 `third_party/ctp/{linux,windows}/error.xml`（两平台同值同文案）。
 
@@ -59,18 +59,18 @@
 
 ---
 
-## DZ_FRAME_TD_DISCONNECT
+## dztrader::FRAME_TD_DISCONNECT
 
 **语义**：结束指定账户的网关会话（登出）：释放柜台 API、销毁会话、推送 Offline。任意状态可发（连接中 / 登录中 / 断线重连中 / 失败态 / 就绪），即使用户在登录过程中发起，也立即回到未登录——这是卡死状态的强制中断动作。
 
-**数据流**：同 `DZ_FRAME_TD_CONNECT`（形态 3）；前端入口 `POST /api/td/accounts/{account_id}/logout`（契约 rest §2.9.10）与 WS `td_disconnect`（契约 webui-ws §3）。
+**数据流**：同 `dztrader::FRAME_TD_CONNECT`（形态 3）；前端入口 `POST /api/td/accounts/{account_id}/logout`（契约 rest §2.9.10）与 WS `td_disconnect`（契约 webui-ws §3）。
 
 **Payload**：JSON（AccountSessionReq）
 
 **时序与触发**：
 
 - 目标账户无会话：no-op（不报错、不推送）。
-- 有会话：释放 CTP API、推送 `DZ_FRAME_ACCOUNT_STATUS` Offline（契约 account-status）、推送 `RTN_TD_STATUS`（`state=Idle`）与 `RTN_PROGRESS`（`current=min`）、销毁会话。
+- 有会话：释放 CTP API、推送 `dztrader::FRAME_ACCOUNT_STATUS` Offline（契约 account-status）、推送 `RTN_TD_STATUS`（`state=Idle`）与 `RTN_PROGRESS`（`current=min`）、销毁会话。
 - 结果判据：该账户 `RTN_PROGRESS` 回到 `current == progress.min`。
 
 **约束**：

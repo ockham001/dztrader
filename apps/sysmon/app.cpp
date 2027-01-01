@@ -1180,8 +1180,8 @@ private:
     /// 推送全量生效配置（RTN_SYSMON_CONFIG，定向 instance_id=进程名）。
     void push_sysmon_config() noexcept {
         try {
-            (void)platform::write_ext_inst_json_obj(*event_writer_, DZ_FRAME_RTN_SYSMON_CONFIG,
-                                                    name_, config_store_.current());
+            (void)platform::write_ext_inst_json_obj(
+                *event_writer_, dztrader::FRAME_RTN_SYSMON_CONFIG, name_, config_store_.current());
         } catch (const std::exception& e) {
             SPDLOG_ERROR("push sysmon config failed | error=\"{}\"", e.what());
         }
@@ -1232,7 +1232,8 @@ private:
                 name_, system_info_, metrics_, temperature_metrics_, memory_metrics_, disk_metrics_,
                 network_metrics_, clock_metrics_, config_.sampling.measure_interval_ms,
                 last_sample_unix_ms_, missed_ticks_, wall_clock_unix_ms());
-            (void)platform::write_ext_json(*event_writer_, DZ_FRAME_RTN_SYSMON_SNAPSHOT, snapshot);
+            (void)platform::write_ext_json(*event_writer_, dztrader::FRAME_RTN_SYSMON_SNAPSHOT,
+                                           snapshot);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("push snapshot failed | error=\"{}\"", e.what());
         }
@@ -1281,14 +1282,14 @@ private:
             const shm::FrameView view(frame);
             // 第一层：无 instance_id 的广播帧 / 帧头不足以容纳扩展头的帧。
             switch (view.type()) {
-                case DZ_FRAME_QUERY_FULL_SNAPSHOT: {
+                case dztrader::FRAME_QUERY_FULL_SNAPSHOT: {
                     // 契约 sysmon §3.2/§4 完整性收敛：配置 + 日志配置 + 快照一次到位
                     push_sysmon_config();
                     push_log_config();
                     push_snapshot();
                     return;
                 }
-                case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER: {
+                case dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER: {
                     // master 注册/注销订阅者后广播：刷新本地 writer 订阅者缓存
                     event_writer_->refresh_subscribers();
                     return;
@@ -1297,7 +1298,8 @@ private:
                     break;
             }
             // 非扩展帧（basic 帧）不含 instance_id，不可能是定向帧（如 PRELOAD_EVENT_SHM）。
-            if (view.frame_size() < sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader)) {
+            if (view.frame_size() <
+                sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader)) {
                 return;
             }
             // 第二层：含 instance_id 帧，只处理发往本进程的（契约 general §5）。
@@ -1305,20 +1307,20 @@ private:
                 return;
             }
             switch (view.type()) {
-                case DZ_FRAME_SHUTDOWN:
+                case dztrader::FRAME_SHUTDOWN:
                     SPDLOG_INFO("shutdown requested | source=frame");
                     request_stop();
                     return;
-                case DZ_FRAME_SET_SYSMON_CONFIG:
+                case dztrader::FRAME_SET_SYSMON_CONFIG:
                     apply_sysmon_config(view);
                     return;
-                case DZ_FRAME_QUERY_SYSMON_CLOCK:
+                case dztrader::FRAME_QUERY_SYSMON_CLOCK:
                     handle_manual_clock_probe();
                     return;
-                case DZ_FRAME_SET_LOG_CONFIG:
+                case dztrader::FRAME_SET_LOG_CONFIG:
                     apply_log_config(view);
                     return;
-                case DZ_FRAME_FLUSH_LOG:
+                case dztrader::FRAME_FLUSH_LOG:
                     spdlog::default_logger()->flush();
                     SPDLOG_INFO("log flushed by request");
                     return;

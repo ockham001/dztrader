@@ -8,7 +8,8 @@
 //   代际与存活令牌、持久化/查询通道依赖）的持有者
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)，作为 CTP 回调适配器
 // - 公开入口薄转发到六个职责组件；跨域流程按既有顺序显式编排（ADR 0089 决策 3）
-// - 组合根保留资金行帧（DZ_FRAME_TRADING_ACCOUNT）写出；订单回报帧与订单/成交落库已归 OrderManager
+// - 组合根保留资金行帧（dztrader::FRAME_TRADING_ACCOUNT）写出；订单回报帧与订单/成交落库已归
+// OrderManager
 // - 资金操作（改密 / 出入金 / 银行余额 / 银行发起与冲正回调）已拆入 FundOperations
 //   （#974 / ADR 0089 决策 1/2/3）；本类保留公开入口与 CTP 回调适配器作组合根转发。
 // - 持久化编排（双写入者路由 / 登录 flush 屏障 / 合约装载批量缓冲 / 登录日装载读取）已拆入
@@ -56,7 +57,7 @@
 #include <SQLiteCpp/Database.h>
 
 #include <dztrader/core/timer_queue.h>
-#include <dztrader/platform/td_account_ops.h>  // DzTransferReq (#932)
+#include <dztrader/platform/td_account_ops.h>  // dztrader::platform::TransferReq (#932)
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
 
@@ -80,7 +81,7 @@
 #include "td/td_trading_rules.h"
 
 namespace dztrader::platform {
-struct DzPasswordUpdateReq;
+struct PasswordUpdateReq;
 }  // namespace dztrader::platform
 
 namespace dztrader::ctp {
@@ -131,7 +132,7 @@ public:
                    PersistWriters persist_writers,
                    const TdMpmcQueuePtr& event_queue,
                    dztrader::core::TimerQueue& timer_queue,
-                   std::function<void(DzAccountState)> account_state_cb = nullptr,
+                   std::function<void(dztrader::AccountState)> account_state_cb = nullptr,
                    AccountSeqAllocator* seq_allocator = nullptr,
                    AccountNotifyFn notify = nullptr,
                    TraderApiFactory api_factory = nullptr);
@@ -213,7 +214,7 @@ public:
     /// 银行余额查询响应（#934）：`error_id==0` 不定音（保留在途等 OnRtn）；
     /// `error_id!=0` 写失败 RSP 并清理在途。
     void on_rsp_bank_balance(const OnRspQueryBankAccountMoneyByFutureField& f);
-    /// 银行余额查询结果（权威，#934）：成功/失败均写一次 `DZ_FRAME_TD_BANK_BALANCE_RSP`。
+    /// 银行余额查询结果（权威，#934）：成功/失败均写一次 `dztrader::FRAME_TD_BANK_BALANCE_RSP`。
     void on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureField& f);
     /// 银行余额查询错误回报（#934）：无 `nRequestID`，按回显 `RequestID` / 业务键关联。
     void on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f);
@@ -273,7 +274,7 @@ public:
     /// 失败 (非 Ready / 未知合约 / 枚举非法 / 风控拒绝 / instrument 未就绪 / 规划失败 /
     /// CTP 返回非 0) 记日志, 不抛异常.
     /// 实现位于 `OrderManager`（#979）；本入口薄转发并传入组合根的 `position_book_`。
-    void place_order(const DzOrderReq& req);
+    void place_order(const dztrader::OrderReq& req);
 
     /// 撤单目标的内部统计（定义位于 `OrderManager`；保留本别名保持源码兼容）。
     using CancelSendResult = OrderManager::CancelSendResult;
@@ -292,12 +293,12 @@ public:
     /// @param order_id 目标父单
     /// @return 发送统计；`NothingToCancel` 语义（无候选 / 无执行环境）由调用方按
     ///   `candidates == 0` 与执行环境自行判定——本函数只报事实，不翻译成三态
-    CancelSendResult cancel_parent_legs(DzOrderId order_id);
+    CancelSendResult cancel_parent_legs(dztrader::OrderId order_id);
 
     /// 合规计数（#585 / ADR 0070 决策 3）：撤单笔数按**实际发出的报文**（leg）计，
     /// 重复撤单按父单判一次。抽出来因为两个撤单入口都要调它，且必须用同一个 `order_id`。
     /// 实现位于 `OrderManager`（#979）；本入口薄转发。
-    void record_cancel_sent(DzOrderId order_id, const CancelSendResult& result);
+    void record_cancel_sent(dztrader::OrderId order_id, const CancelSendResult& result);
 
     /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
     /// `ReqOrderAction`（契约 td-order「撤单定位语义」）。已终态 leg 跳过（正常路径，不是
@@ -312,7 +313,7 @@ public:
     /// @return {@link CancelOutcome}：全部发出 / 部分发出 / 无可撤。调用方（TdApi）据此
     ///   分级日志；柜台的受理结果经 ORDER_REPORT 体现，不在返回值里。
     /// 实现位于 `OrderManager`（#979）；本入口薄转发。
-    CancelOutcome cancel_order(DzOrderId order_id);
+    CancelOutcome cancel_order(dztrader::OrderId order_id);
 
     /// **批量撤单**（#586 / 合规文档 5.5.2 条 / 契约 td-order「批量撤单」；UI 留证入口见
     /// ADR 0070 决策 4）：按条件（账户 + 可选合约）撤掉一批父单，并回报父单粒度的计数。
@@ -348,7 +349,7 @@ public:
     /// 归位与回填。异步响应由对应 `on_rsp_*` 负责写 RSP 与通知。
     ///
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
-    [[nodiscard]] std::string request_password_update(const platform::DzPasswordUpdateReq& req);
+    [[nodiscard]] std::string request_password_update(const platform::PasswordUpdateReq& req);
 
     // === 出入金（契约 td-account-ops「出入金」/ #932） ===
     /// 发送一次出入金请求（入金 202001 / 出金 202002）。
@@ -360,7 +361,7 @@ public:
     /// `OnRtn*` / `OnErrRtn*` / `OnRspError` 关联回填。异步结果由对应回调写帧与通知。
     ///
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
-    [[nodiscard]] std::string request_transfer(const platform::DzTransferReq& req);
+    [[nodiscard]] std::string request_transfer(const platform::TransferReq& req);
 
     // === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
     /// 发送一次银行余额查询请求（`ReqQueryBankAccountMoneyByFuture`）。
@@ -371,7 +372,7 @@ public:
     /// OnRspError 收口。不占 QueryLane、不置脏资金刷新、不发通知。
     ///
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg`）
-    [[nodiscard]] std::string request_bank_balance(const platform::DzBankBalanceReq& req);
+    [[nodiscard]] std::string request_bank_balance(const platform::BankBalanceReq& req);
 
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
@@ -399,7 +400,7 @@ public:
         fund_ops_.set_login_password_sync(std::move(cb));
     }
 
-    /// 设置当前交易日 (DzDate, 距纪元天数). 日切/登录时由 TdApi 调用.
+    /// 设置当前交易日 (dztrader::Date, 距纪元天数). 日切/登录时由 TdApi 调用.
     /// 对每个 PositionHolding 执行跨日迁移 (today->yd, 清挂单冻结), 变化侧按
     /// 增量规则推帧/落库 (绝对态旧日镜像不拦截新日首报, spec §4.1 跨日迁移).
     void set_trading_day(int32_t trading_day);
@@ -483,7 +484,7 @@ public:
     /// **撤单被拒的两路不查表**（`on_rsp_order_action` / `on_err_rtn_order_action` 只看
     /// `rsp_info->ErrorID`，因为撤单通知不构建委托回报、不需要 order_id），它们的用例
     /// 无需调用本函数。
-    void seed_order_ref_for_test(const std::string& order_ref, DzOrderId order_id) {
+    void seed_order_ref_for_test(const std::string& order_ref, dztrader::OrderId order_id) {
         order_manager_.seed_order_ref(order_ref, order_id);
     }
     /// 测试夹具专用：驱动生产 `flush_pending_order_reports()`（生产由 `TdApi::run` 每批
@@ -630,7 +631,7 @@ public:
     /// 测到「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造、定位方式选择与
     /// 「N 个 leg 各发一次」。
     /// 注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
-    void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
+    void seed_cancel_context_for_test(dztrader::OrderId order_id, const CancelContext& ctx) {
         order_manager_.seed_cancel_context(order_id, ctx);
     }
     /// 测试夹具专用：该父单已登记的 leg 撤单上下文 `OrderRef` 列表（登记顺序）。
@@ -639,7 +640,7 @@ public:
     /// 不带 `OrderRef`（会话级字段不得混进方式 A）——「三条请求的 `OrderRef` 各不相同」这条
     /// AC 在线上报文层只能表现为「三条 `OrderSysID` 各不相同」。leg 身份的另一半（每条 leg
     /// 自己的 `OrderRef` 各占一条、互不覆盖）在这一层断言，两层合起来才等于 AC 的本意。
-    std::vector<std::string> cancel_leg_refs_for_test(DzOrderId order_id) const {
+    std::vector<std::string> cancel_leg_refs_for_test(dztrader::OrderId order_id) const {
         return order_manager_.cancel_leg_refs(order_id);
     }
     /// 测试夹具专用：注入会话级 `FrontID` / `SessionID`（方式 B 撤单定位）。
@@ -783,7 +784,7 @@ private:
     /// （下一轮替换后本字段也会被换掉）。
     std::shared_ptr<const TradingRulesSnapshot> retired_rules_snapshot_;
     int32_t request_id_ = 0;
-    int32_t trading_day_ = 0;  ///< 当前交易日 (DzDate, 距纪元天数)
+    int32_t trading_day_ = 0;  ///< 当前交易日 (dztrader::Date, 距纪元天数)
 
     /// 账户级状态变更 seq 计数器 (spec §2.2: 主线程分配, 无需原子).
     /// 跨日累积单调, 同一事件 shm 帧与 DB 行带同一 seq.

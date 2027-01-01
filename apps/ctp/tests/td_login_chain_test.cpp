@@ -95,10 +95,10 @@ TEST_F(TdLoginChainTest, HappyPathDrivenByBackendPumpReachesReady) {
               1100);
 
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_NE(notifications_[1].message.find("查询到 1 个合约"), std::string::npos)
         << notifications_[1].message;
@@ -143,7 +143,7 @@ TEST_F(TdLoginChainTest, ConnectEventWithoutAuthCodeGoesDirectlyToLoginAndReache
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
 
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
 
     flush_persist();
@@ -170,7 +170,7 @@ TEST_F(TdLoginChainTest, AuthRejectedStopsAtAuthFailedWithRejectNotification) {
     EXPECT_EQ(last_error->error_id, 3);
     EXPECT_EQ(last_error->message, "CTP:auth rejected");
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("认证失败（CTP:auth rejected）"), std::string::npos)
         << notifications_[0].message;
@@ -193,7 +193,7 @@ TEST_F(TdLoginChainTest, LoginRejectedStopsAtLoginFailedWithoutSettlementConfirm
     EXPECT_EQ(last_error->message, "CTP:wrong password");
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("交易登录失败（CTP:wrong password）"),
               std::string::npos)
@@ -221,8 +221,8 @@ TEST_F(TdLoginChainTest, SettlementConfirmRejectedStopsAtSettlementConfirmFailed
     EXPECT_TRUE(backend().instrument_query_requests.empty())
         << "a settlement confirm rejection must not query instruments";
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);  // 登录成功
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);  // 登录成功
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[1].popup);
     EXPECT_NE(notifications_[1].message.find(
                   "结算单确认失败（柜台拒绝，错误码 31：settlement rejected）"),
@@ -248,8 +248,8 @@ TEST_F(TdLoginChainTest, InstrumentsQueryRejectedStopsAtInstrumentsLoadFailed) {
     EXPECT_TRUE(backend().position_query_requests.empty())
         << "an instrument rejection must not query positions";
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[1].popup);
     EXPECT_NE(notifications_[1].message.find("合约加载失败（柜台拒绝，错误码 31：no instrument）"),
               std::string::npos)
@@ -310,7 +310,7 @@ TEST_F(TdLoginChainTest, PositionQueryRejectedRetriesThenStopsAtPositionQueryFai
         << "the injected responses reuse the same request id (the 3s retry timer never fired)";
     EXPECT_TRUE(timer_queue_.empty()) << "no timer may remain after the retry budget is exhausted";
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[1].popup);
     EXPECT_NE(
         notifications_[1].message.find("持仓查询失败（柜台返回错误，错误码 31：position failed）"),
@@ -337,7 +337,7 @@ TEST_F(TdLoginChainTest, TradingAccountRejectedDegradesAndStillReachesReady) {
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u)
         << "the settlement query must still run after fund degradation";
     ASSERT_EQ(notifications_.size(), 1u) << "degradation must not raise a failure notification";
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
     expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
@@ -371,7 +371,7 @@ TEST_F(TdLoginChainTest, TradingAccountFlowControlDegradesViaWatchdogToReady) {
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 1u) << "fund flow control degradation is silent";
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
 
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
@@ -395,8 +395,8 @@ TEST_F(TdLoginChainTest, SettlementInfoRejectedIsNonFatalWarnAndReachesReady) {
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message, "结算单查询失败，不影响登录");
     expect_ready_transfer_serial_wake_armed();
@@ -428,12 +428,12 @@ TEST_F(TdLoginChainTest, ConnectTimeoutReturnsToIdleWithOfflineStateAndPopup) {
     EXPECT_EQ(last_error->error_id, 0);
     EXPECT_EQ(last_error->message, "30 秒内未连接上前置");
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message,
               "交易连接超时（30 秒内未连接上前置），账户保持在未登录，可直接重新登录");
     ASSERT_EQ(pushed_account_states_.size(), 1u);
-    EXPECT_EQ(pushed_account_states_[0], DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(pushed_account_states_[0], dztrader::AccountState::Offline);
     EXPECT_TRUE(backend().authenticate_requests.empty());
     EXPECT_TRUE(backend().user_login_requests.empty());
 }
@@ -454,7 +454,7 @@ TEST_F(TdLoginChainTest, AuthTimeoutThroughRealTimerQueueStopsAtAuthFailed) {
     EXPECT_EQ(last_error->error_id, 0);
     EXPECT_EQ(last_error->message, "10 秒内未收到柜台的认证响应");
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("认证超时（10 秒内未收到柜台的认证响应）"),
               std::string::npos)
@@ -482,7 +482,7 @@ TEST_F(TdLoginChainTest, LoginTimeoutThroughRealTimerQueueStopsAtLoginFailed) {
     EXPECT_EQ(last_error->error_id, 0);
     EXPECT_EQ(last_error->message, "10 秒内未收到柜台的登录响应");
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("交易登录超时（10 秒内未收到柜台的登录响应）"),
               std::string::npos)
@@ -596,8 +596,8 @@ TEST_F(TdLoginChainTest, InstrumentsLoadTimeoutStopsAtInstrumentsLoadFailed) {
     EXPECT_EQ(last_error->message, "查询 0 秒未收到最后一批响应");
     EXPECT_TRUE(backend().position_query_requests.empty());
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[1].popup);
     EXPECT_NE(notifications_[1].message.find("合约加载超时（查询 0 秒未收到最后一批响应）"),
               std::string::npos)
@@ -628,7 +628,7 @@ TEST_F(TdLoginChainTest, TradingAccountQueryTimeoutDegradesAndReachesReady) {
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
     ASSERT_EQ(notifications_.size(), 1u) << "fund query timeout degradation is silent";
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
     expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
@@ -654,8 +654,8 @@ TEST_F(TdLoginChainTest, SettlementQueryTimeoutIsNonFatalWarnAndReachesReady) {
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message, "结算单查询失败，不影响登录");
     expect_ready_transfer_serial_wake_armed();
@@ -746,7 +746,7 @@ TEST_F(TdLoginChainTest, InvalidTradingDayStopsAtLoginFailedWithParseError) {
         << "an invalid trading day must not advance to settlement confirm";
     EXPECT_TRUE(backend().instrument_query_requests.empty());
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("交易日无效"), std::string::npos)
         << notifications_[0].message;
@@ -767,7 +767,7 @@ TEST_F(TdLoginChainTest, AuthLockout4060SetsLockoutAndFreshSessionRecoveryClears
     ASSERT_TRUE(last_error.has_value());
     EXPECT_EQ(last_error->error_id, 4060);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("已停止自动重试，需人工检查配置"), std::string::npos)
         << notifications_[0].message;
@@ -804,7 +804,7 @@ TEST_F(TdLoginChainTest, AuthLockout4060SetsLockoutAndFreshSessionRecoveryClears
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), notifications_before_recovery + 1u);
-    EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_.back().level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_.back().message, "账户 acc1 登录成功");
 
     flush_persist();
@@ -823,7 +823,7 @@ TEST_F(TdLoginChainTest, LoginLockout75SetsLockoutAndInSessionRecoveryClears) {
     EXPECT_EQ(last_error->code, "login_rejected");
     EXPECT_EQ(last_error->error_id, 75);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_NE(notifications_[0].message.find("已停止自动重试，需人工检查配置"), std::string::npos)
         << notifications_[0].message;
@@ -855,8 +855,8 @@ TEST_F(TdLoginChainTest, LoginLockout75SetsLockoutAndInSessionRecoveryClears) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[1].message, "账户 acc1 登录成功");
 
     flush_persist();
@@ -883,7 +883,7 @@ TEST_F(TdLoginChainTest, DisconnectDuringInstrumentQueryThenReconnectReachesRead
     // 生产 AccountSession::on_front_disconnected 丢弃状态机返回的断开通知（本票不改生产），
     // 公开通知面只看到此前的一条登录成功；断线断言落在外态与在途作废上。
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
 
     // 重连：auth_code_ 为空 → 直接 req_login，再走结算确认 / 查询链（默认 happy path）。
     backend().inject_front_connected();
@@ -905,7 +905,7 @@ TEST_F(TdLoginChainTest, DisconnectDuringInstrumentQueryThenReconnectReachesRead
     ASSERT_EQ(notifications_.size(), 3u);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
     EXPECT_EQ(notifications_[1].message, "账户 acc1 登录成功");
-    EXPECT_EQ(notifications_[2].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[2].level, dztrader::NotifyLevel::Info);
     EXPECT_NE(notifications_[2].message.find("查询到 1 个合约"), std::string::npos)
         << notifications_[2].message;
 
@@ -1034,8 +1034,8 @@ TEST_F(TdLoginChainTest, FlowScriptRejectStepStopsChainInScriptOrder) {
     EXPECT_TRUE(backend().settlement_info_query_requests.empty());
     EXPECT_EQ(backend().pending_callback_count(), 0u);
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[1].popup);
     EXPECT_NE(notifications_[1].message.find(
                   "结算单确认失败（柜台拒绝，错误码 31：settlement rejected）"),

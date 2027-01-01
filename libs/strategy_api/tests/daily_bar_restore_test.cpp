@@ -17,12 +17,13 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
 
 /// @brief 构造一根用于日线续接测试的 bar（begin_sec=0、period_sec=0、量额与累计一致）
-Bar make_daily_bar(DzDate date,
+Bar make_daily_bar(dztrader::Date date,
                    int32_t last_tick_sec,
                    double open,
                    double high,
@@ -30,7 +31,7 @@ Bar make_daily_bar(DzDate date,
                    double close,
                    int64_t volume,
                    double turnover,
-                   DzLargeVolume open_interest,
+                   dztrader::LargeVolume open_interest,
                    bool is_final) {
     Bar bar{};
     bar.date = date;
@@ -100,9 +101,9 @@ TEST_F(DailyBarRestoreTest, RestoreFinalDropsSameTradingDayTicks) {
 
     // 丢弃不消费恢复状态：更晚交易日的 tick 仍能正常开新日线
     builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY + 1));
+        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY.add_days(1)));
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder_.current_bar().volume, 5);
     EXPECT_EQ(builder_.stats().out_of_order, 2U);
 }
@@ -110,7 +111,7 @@ TEST_F(DailyBarRestoreTest, RestoreFinalDropsSameTradingDayTicks) {
 TEST_F(DailyBarRestoreTest, RestoreFinalDropsBackwardTradingDay) {
     builder_.restore(restored_final_daily_bar());
     builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY - 1));
+        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY.add_days(-1)));
 
     EXPECT_FALSE(builder_.has_current_bar());
     EXPECT_TRUE(sink_.events.empty());
@@ -134,8 +135,8 @@ TEST_F(DailyBarRestoreTest, RestoreFinalSameDayInvalidPriceIsSkippedBeforeOrderG
 
 TEST_F(DailyBarRestoreTest, RestoreFinalNextTradingDayOpensNewBarWithZeroBasis) {
     builder_.restore(restored_final_daily_bar());
-    builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder_.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                     TRADING_DAY.add_days(1)));
 
     // 恢复的已收日线不重复 close；新日线只有 open + update
     ASSERT_EQ(sink_.events.size(), 2U);
@@ -143,7 +144,7 @@ TEST_F(DailyBarRestoreTest, RestoreFinalNextTradingDayOpensNewBarWithZeroBasis) 
     EXPECT_EQ(sink_.events[1].kind, EventKind::Update);
     for (const BarEvent& event : sink_.events) {
         EXPECT_FALSE(event.bar.is_final);
-        EXPECT_EQ(event.bar.date, TRADING_DAY + 1);
+        EXPECT_EQ(event.bar.date, TRADING_DAY.add_days(1));
     }
 
     ASSERT_TRUE(builder_.has_current_bar());
@@ -169,14 +170,15 @@ TEST_F(DailyBarRestoreTest, RestoreFinalStateSurvivesRejectedTicks) {
     builder_.on_tick(make_daily_tick(90000, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
     EXPECT_EQ(builder_.stats().out_of_session, 1U);
     builder_.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200,
-                                     std::numeric_limits<double>::quiet_NaN(), 3, TRADING_DAY + 1));
+                                     std::numeric_limits<double>::quiet_NaN(), 3,
+                                     TRADING_DAY.add_days(1)));
     EXPECT_EQ(builder_.stats().bad_volume, 1U);
     EXPECT_FALSE(builder_.has_current_bar());
 
-    builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder_.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                     TRADING_DAY.add_days(1)));
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +265,8 @@ TEST_F(DailyBarRestoreTest, RestoreFormingSameDayCumulativeRegressionIsDropped) 
 
 TEST_F(DailyBarRestoreTest, RestoreFormingNextTradingDayClosesThenOpens) {
     builder_.restore(restored_forming_daily_bar());
-    builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder_.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                     TRADING_DAY.add_days(1)));
 
     ASSERT_EQ(sink_.events.size(), 3U);
     EXPECT_EQ(sink_.events[0].kind, EventKind::Close);
@@ -287,7 +289,7 @@ TEST_F(DailyBarRestoreTest, RestoreFormingNextTradingDayClosesThenOpens) {
     // 新日线量额基准为 0
     const Bar& opened = sink_.events[1].bar;
     EXPECT_FALSE(opened.is_final);
-    EXPECT_EQ(opened.date, TRADING_DAY + 1);
+    EXPECT_EQ(opened.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(opened.volume, 200);
     EXPECT_DOUBLE_EQ(opened.turnover, 10100.0);
 }
@@ -296,12 +298,12 @@ TEST_F(DailyBarRestoreTest, RestoreFormingNextTradingDayClosesThenOpens) {
 TEST_F(DailyBarRestoreTest, RestoreFormingNextTradingDayWithEarlierClockIsAccepted) {
     builder_.restore(make_daily_bar(TRADING_DAY, TSEC_15_00, 100.0, 105.0, 98.0, 104.0, 1500,
                                     156000.0, 9, false));
-    builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder_.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                     TRADING_DAY.add_days(1)));
 
     EXPECT_EQ(builder_.stats().out_of_order, 0U);
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder_.current_bar().last_tick_sec, TSEC_09_00);
 }
 
@@ -323,7 +325,7 @@ TEST_F(DailyBarRestoreTest, RestoreRejectsNonZeroBeginSec) {
 
 TEST_F(DailyBarRestoreTest, RestoreRejectsInvalidTradingDay) {
     Bar bar = restored_forming_daily_bar();
-    bar.date = 0;
+    bar.date = dztrader::Date{0};
     EXPECT_THROW(builder_.restore(bar), std::invalid_argument);
 }
 
@@ -465,10 +467,10 @@ TEST_F(DailyBarRestoreTest, ResetAllowsEarlierTradingDayAfterwards) {
 
     // reset 清空交易日基准：早于 reset 前 bar 的交易日照常开新日线，不算乱序
     builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 7, 707.0, 5, TRADING_DAY - 1));
+        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 7, 707.0, 5, TRADING_DAY.add_days(-1)));
 
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY - 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(-1));
     EXPECT_EQ(builder_.current_bar().volume, 7);
     EXPECT_EQ(builder_.stats().out_of_order, 0U);
 }

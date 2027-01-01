@@ -17,7 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/core/exchange.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/import_summary_json.h>
 
@@ -424,7 +424,7 @@ TEST(ProviderMappingTest, MapsOptionFieldsIncludingCzceCascadeInputs) {
     const auto& record = *mapped.record;
     EXPECT_EQ(record.product_class, "option");
     EXPECT_EQ(record.instrument_id, "CF703MSP14600");  // 规范化（含期权级联）在应用层做
-    EXPECT_EQ(record.option_type, DZ_OPTION_PUT);
+    EXPECT_EQ(record.option_type, static_cast<std::int32_t>(dztrader::OptionType::Put));
     EXPECT_DOUBLE_EQ(record.option_strike, 14600.0);
     EXPECT_EQ(record.underlying_id, "CF703");  // 提供商标的标识 → 平台原生 ID
 }
@@ -462,17 +462,24 @@ TEST(ProviderMappingTest, OptionWithoutUnderlyingKeepsEmptyUnderlyingId) {
     const auto mapped = map_provider_row(row);
     ASSERT_TRUE(mapped.record.has_value());
     EXPECT_TRUE(mapped.record->underlying_id.empty());
-    EXPECT_EQ(mapped.record->option_type, DZ_OPTION_CALL);
+    EXPECT_EQ(mapped.record->option_type, static_cast<std::int32_t>(dztrader::OptionType::Call));
 }
 
 TEST(ProviderMappingTest, OptionTypeMappingAcceptsKnownMarkersOnly) {
-    EXPECT_EQ(map_provider_option_type("", "C"), DZ_OPTION_CALL);
-    EXPECT_EQ(map_provider_option_type("", "call"), DZ_OPTION_CALL);
-    EXPECT_EQ(map_provider_option_type("", "P"), DZ_OPTION_PUT);
-    EXPECT_EQ(map_provider_option_type("put", ""), DZ_OPTION_PUT);
-    EXPECT_EQ(map_provider_option_type("看涨", ""), DZ_OPTION_CALL);
-    EXPECT_EQ(map_provider_option_type("看跌", ""), DZ_OPTION_PUT);
-    EXPECT_EQ(map_provider_option_type("C", "P"), DZ_OPTION_PUT);  // call_or_put 优先
+    EXPECT_EQ(map_provider_option_type("", "C"),
+              static_cast<std::int32_t>(dztrader::OptionType::Call));
+    EXPECT_EQ(map_provider_option_type("", "call"),
+              static_cast<std::int32_t>(dztrader::OptionType::Call));
+    EXPECT_EQ(map_provider_option_type("", "P"),
+              static_cast<std::int32_t>(dztrader::OptionType::Put));
+    EXPECT_EQ(map_provider_option_type("put", ""),
+              static_cast<std::int32_t>(dztrader::OptionType::Put));
+    EXPECT_EQ(map_provider_option_type("看涨", ""),
+              static_cast<std::int32_t>(dztrader::OptionType::Call));
+    EXPECT_EQ(map_provider_option_type("看跌", ""),
+              static_cast<std::int32_t>(dztrader::OptionType::Put));
+    EXPECT_EQ(map_provider_option_type("C", "P"),
+              static_cast<std::int32_t>(dztrader::OptionType::Put));  // call_or_put 优先
     EXPECT_EQ(map_provider_option_type("X", ""), 0);
     EXPECT_EQ(map_provider_option_type("", ""), 0);
 }

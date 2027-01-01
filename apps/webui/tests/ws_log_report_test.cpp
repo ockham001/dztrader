@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/reader.h>
@@ -36,13 +36,13 @@ TEST(WsLogReportTest, ReaderReturnsRtnLogConfig) {
                                            "test_report_writer");
 
     const nlohmann::json cfg = {{"level", "debug"}, {"flush_on", "info"}};
-    shm::write_ext_inst_json(writer, DZ_FRAME_RTN_LOG_CONFIG, "ctp", cfg);
+    shm::write_ext_inst_json(writer, dztrader::FRAME_RTN_LOG_CONFIG, "ctp", cfg);
     writer.notify_subscribers();
 
     const std::byte* raw = reader.next_frame();
     ASSERT_NE(raw, nullptr);
     const shm::FrameView view(raw);
-    EXPECT_EQ(view.type(), DZ_FRAME_RTN_LOG_CONFIG);
+    EXPECT_EQ(view.type(), dztrader::FRAME_RTN_LOG_CONFIG);
     EXPECT_EQ(std::string(view.ext_inst_id()), "ctp");
 
     const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());

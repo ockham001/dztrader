@@ -39,7 +39,7 @@ bool is_registered_process(const ProcessSupervisor* supervisor, std::string_view
 /// 写读者接入/断开 RTN 帧 (契约 shm: instance_id=请求进程名,
 /// payload={channel, ok, message 失败必填})
 void write_md_reader_rtn(shm::MultiWriter& w,
-                         DzFrameType type,
+                         dztrader::FrameType type,
                          std::string_view subscriber,
                          std::string_view channel,
                          bool ok,
@@ -58,7 +58,7 @@ void ShmManager::notify_md_channel_subscriber_update(std::string_view source_nam
     // 行情进程（dzmd_ctp）的 reader 收到后判断 instance_id == name_,
     // 调用 spi_.refresh_subscribers() 刷新行情通道 writer 缓存的订阅者列表（内部加自旋锁）
     // dzweb/其他进程收到 instance_id != "*" 的帧时忽略（不订阅行情通道）
-    if (platform::write_ext_inst_raw(event_writer_, DZ_FRAME_UPDATE_SHM_MD_SUBSCRIBER,
+    if (platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_UPDATE_SHM_MD_SUBSCRIBER,
                                      source_name)) {
         SPDLOG_INFO("md channel subscriber update notified | source={}", source_name);
     }
@@ -96,7 +96,7 @@ void ShmManager::notify_subscriber_update() {
     (void)event_writer_.refresh_subscribers();
     // 2. 写 UPDATE_SHM_EVENT_SUBSCRIBER 帧 (无 instance_id) 给子进程
     //    子进程 reader 收到后调用 refresh_subscribers() 刷新自己的 writer 缓存
-    platform::write_ext_raw(event_writer_, DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER);
+    platform::write_ext_raw(event_writer_, dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER);
 }
 
 void ShmManager::register_subscriber(const std::string& name, uint64_t pid) {
@@ -167,7 +167,7 @@ void ShmManager::handle_md_reader_register(const shm::FrameView& view) {
     if (!is_registered_process(supervisor_, subscriber)) {
         SPDLOG_WARN("md reader register rejected | reason=unknown_subscriber subscriber={}",
                     subscriber);
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_REGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_REGISTER, subscriber,
                             channel_name, false, "unknown subscriber");
         return;
     }
@@ -179,7 +179,7 @@ void ShmManager::handle_md_reader_register(const shm::FrameView& view) {
         SPDLOG_WARN(
             "md reader register rejected | reason=channel_not_configured channel={} subscriber={}",
             channel_name, subscriber);
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_REGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_REGISTER, subscriber,
                             channel_name, false, "channel not configured");
         return;
     }
@@ -187,7 +187,7 @@ void ShmManager::handle_md_reader_register(const shm::FrameView& view) {
         // 行情进程未运行 (Stopped 待重启): 元数据保留但进程未拉起
         SPDLOG_WARN("md reader register rejected | reason=md_not_running channel={} subscriber={}",
                     channel_name, subscriber);
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_REGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_REGISTER, subscriber,
                             channel_name, false, "market process not running");
         return;
     }
@@ -196,7 +196,7 @@ void ShmManager::handle_md_reader_register(const shm::FrameView& view) {
         SPDLOG_WARN(
             "md reader register rejected | reason=channel_not_ready channel={} subscriber={}",
             channel_name, subscriber);
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_REGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_REGISTER, subscriber,
                             channel_name, false, "channel not ready");
         return;
     }
@@ -205,8 +205,8 @@ void ShmManager::handle_md_reader_register(const shm::FrameView& view) {
     SPDLOG_INFO("md reader registered | channel={} subscriber={} new={}", channel_name, subscriber,
                 added);
     notify_md_channel_subscriber_update(channel_name);
-    write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_REGISTER, subscriber, channel_name,
-                        true);
+    write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_REGISTER, subscriber,
+                        channel_name, true);
 }
 
 void ShmManager::handle_md_reader_unregister(const shm::FrameView& view) {
@@ -231,7 +231,7 @@ void ShmManager::handle_md_reader_unregister(const shm::FrameView& view) {
     if (!is_registered_process(supervisor_, subscriber)) {
         SPDLOG_WARN("md reader unregister rejected | reason=unknown_subscriber subscriber={}",
                     subscriber);
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_UNREGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_UNREGISTER, subscriber,
                             channel_name, false, "unknown subscriber");
         return;
     }
@@ -240,15 +240,15 @@ void ShmManager::handle_md_reader_unregister(const shm::FrameView& view) {
     if (it == md_channels_.end() || it->second.status == MdChannelStatus::Tombstone ||
         !it->second.meta) {
         // 通道不存在 / 已 tombstone / 已物理销毁: 读者条目随之消失, 幂等成功
-        write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_UNREGISTER, subscriber,
+        write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_UNREGISTER, subscriber,
                             channel_name, true);
         return;
     }
     it->second.meta->remove_reader(subscriber);
     SPDLOG_INFO("md reader unregistered | channel={} subscriber={}", channel_name, subscriber);
     notify_md_channel_subscriber_update(channel_name);
-    write_md_reader_rtn(event_writer_, DZ_FRAME_RTN_MD_READER_UNREGISTER, subscriber, channel_name,
-                        true);
+    write_md_reader_rtn(event_writer_, dztrader::FRAME_RTN_MD_READER_UNREGISTER, subscriber,
+                        channel_name, true);
 }
 
 void ShmManager::remove_reader_from_all_md_channels(const std::string& sub_name) {

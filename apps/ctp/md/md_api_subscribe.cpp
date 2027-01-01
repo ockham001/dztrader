@@ -8,8 +8,8 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <dztrader/core/encoding.h>
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/log/log.h>
 

@@ -76,7 +76,7 @@ protected:
         nlohmann::json last;
         while (auto* frame = reader_->next_frame()) {
             auto view = dztrader::shm::FrameView(frame);
-            if (view.type() == DZ_FRAME_RTN_AUTO_LOGIN) {
+            if (view.type() == dztrader::FRAME_RTN_AUTO_LOGIN) {
                 const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
                 last = nlohmann::json::parse(data, data + view.ext_inst_payload_size());
             }

@@ -231,8 +231,8 @@ void LogCtrl::set_level(const drogon::HttpRequestPtr& req,
         // 统一分发（LogDomainService::handle_log_control）：dzweb 自身直调 LogConfig
         // （publish 回推 WS），其他进程写 SHM 帧。ok = 已应用/已写入事件通道（契约 rest §1）；
         // 生效以 RTN_LOG_CONFIG / log_config WS 推送为准
-        const auto r =
-            log_domain_->handle_log_control(target, DZ_FRAME_SET_LOG_CONFIG, {{"level", level}});
+        const auto r = log_domain_->handle_log_control(target, dztrader::FRAME_SET_LOG_CONFIG,
+                                                       {{"level", level}});
         results.push_back({{"name", target},
                            {"ok", r == LogControlResult::Ok},
                            {"old", nullptr},
@@ -262,8 +262,8 @@ void LogCtrl::flush_log(const drogon::HttpRequestPtr& req,
 
     Json results = Json::array();
     for (const auto& target : targets) {
-        const auto r =
-            log_domain_->handle_log_control(target, DZ_FRAME_FLUSH_LOG, nlohmann::json::object());
+        const auto r = log_domain_->handle_log_control(target, dztrader::FRAME_FLUSH_LOG,
+                                                       nlohmann::json::object());
         results.push_back({{"name", target}, {"ok", r == LogControlResult::Ok}});
     }
     callback(json_response(drogon::k200OK, {{"results", results}}));

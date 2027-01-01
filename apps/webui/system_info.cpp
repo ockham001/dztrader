@@ -15,7 +15,7 @@ nlohmann::json system_info_body() {
         {"process_name", dztrader::this_process::exe_stem()},
         // 版本唯一真相源是根 CMakeLists.txt 的 project(VERSION)（ADR 0038），
         // 此处只读 version.h 生成物，不维护第二份版本串。
-        {"version", DZ_VERSION_STRING},
+        {"version", dztrader::VERSION_STRING},
     };
 }
 

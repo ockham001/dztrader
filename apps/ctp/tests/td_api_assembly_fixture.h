@@ -6,10 +6,10 @@
 // 与 `TestHarness`（td_test_harness.h）的分工：常规场景用例经构造工厂注入假 API，并把
 // 测试后端回调直接喂给 `AccountSession::on_*`；本夹具走**生产装配路径**——真实 `TdApi`
 // 公开入口（构造 / `set_configs` / `set_external_shutdown_flag` / `run` / 析构）、真实
-// 事件通道帧（`DZ_FRAME_TD_CONNECT` / `DZ_FRAME_TD_DISCONNECT` / `DZ_FRAME_TD_ORDER_REQ` /
-// `DZ_FRAME_SHUTDOWN`）、链路期假 CTP 库的静态工厂（`CreateFtdcTraderApi` /
-// `GetApiVersion`）以及真实 `TdSpi → 事件队列 → TdApi` 分发链。生产 `open()` /
-// `disconnect()` 因此被间接覆盖，`TdApi` 不新增任何测试专用方法。
+// 事件通道帧（`dztrader::FRAME_TD_CONNECT` / `dztrader::FRAME_TD_DISCONNECT` /
+// `dztrader::FRAME_TD_ORDER_REQ` / `dztrader::FRAME_SHUTDOWN`）、链路期假 CTP
+// 库的静态工厂（`CreateFtdcTraderApi` / `GetApiVersion`）以及真实 `TdSpi → 事件队列 → TdApi`
+// 分发链。生产 `open()` / `disconnect()` 因此被间接覆盖，`TdApi` 不新增任何测试专用方法。
 //
 // 为什么单独成头（unit-test-standard §5.2/§5.4）：`td_api_assembly_test`（装配用例）与
 // `td_l3_concurrency_test`（L3 真实回调线程/队列并发与延迟乱序专项）共用同一份临时
@@ -18,7 +18,7 @@
 //
 // 边界：
 // - 仅测试侧；不修改 `TdApi` / `AccountSession` / `TdSpi` 公开接口。
-// - `TdApi::run()` 是阻塞入口，测试用独立线程驱动，正常路径经真实 `DZ_FRAME_SHUTDOWN`
+// - `TdApi::run()` 是阻塞入口，测试用独立线程驱动，正常路径经真实 `dztrader::FRAME_SHUTDOWN`
 //   帧退出；TearDown 以 `set_external_shutdown_flag` + 唤醒信号量兜底回收线程（仍只走
 //   公开入口）。
 // - 时间相关等待全部是「有界条件等待 + 事件通道信号量唤醒」，不使用 `sleep_for` 作同步；
@@ -57,7 +57,7 @@
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 
 #include "fake_ctp/fake_ctp_backend.h"
@@ -106,11 +106,11 @@ CThostFtdcOrderField make_external_rtn_order(const char* order_ref,
                                              const char* update_time = "09:30:45");
 
 /// 一条合法的限价开多单（IF2506 / 3900，account=acc1，strategy=strat1）。
-DzOrderReq make_order_req(DzOrderId order_id, int32_t volume = 1);
+dztrader::OrderReq make_order_req(dztrader::OrderId order_id, int32_t volume = 1);
 
 /// 真实 `TdApi` 装配夹具（#911）：临时 `DZTRADER_HOME` + 临时通道/信号量 + 真 `TdApi`
 /// 与 `run()` 线程；所有帧走真实 SHM 事件通道（`platform::write_*`），生产 `open()` /
-/// `disconnect()` 由真实 `DZ_FRAME_TD_CONNECT` / `DZ_FRAME_TD_DISCONNECT` 帧驱动。
+/// `disconnect()` 由真实 `dztrader::FRAME_TD_CONNECT` / `dztrader::FRAME_TD_DISCONNECT` 帧驱动。
 class TdApiAssemblyFixture : public ::testing::Test {
 protected:
     static constexpr const char* kAccountId = "acc1";
@@ -142,14 +142,16 @@ protected:
     bool write_connect_frame(const std::string& account_id = kAccountId);
     bool write_disconnect_frame(const std::string& account_id = kAccountId);
     bool write_shutdown_frame();
-    bool write_order_req(const DzOrderReq& req);
-    /// 写真实 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` JSON ext 帧（无 instance_id，契约
+    bool write_order_req(const dztrader::OrderReq& req);
+    /// 写真实 `dztrader::FRAME_TD_PASSWORD_UPDATE_REQ` JSON ext 帧（无 instance_id，契约
     /// td-account-ops）。
-    bool write_password_update_req(const platform::DzPasswordUpdateReq& req);
-    /// 写真实 `DZ_FRAME_TD_TRANSFER_REQ` JSON ext 帧（无 instance_id，契约 td-account-ops）。
-    bool write_transfer_req(const platform::DzTransferReq& req);
-    /// 写真实 `DZ_FRAME_TD_BANK_BALANCE_REQ` JSON ext 帧（无 instance_id，契约 td-account-ops）。
-    bool write_bank_balance_req(const platform::DzBankBalanceReq& req);
+    bool write_password_update_req(const platform::PasswordUpdateReq& req);
+    /// 写真实 `dztrader::FRAME_TD_TRANSFER_REQ` JSON ext 帧（无 instance_id，契约
+    /// td-account-ops）。
+    bool write_transfer_req(const platform::TransferReq& req);
+    /// 写真实 `dztrader::FRAME_TD_BANK_BALANCE_REQ` JSON ext 帧（无 instance_id，契约
+    /// td-account-ops）。
+    bool write_bank_balance_req(const platform::BankBalanceReq& req);
 
     /// 把测试后端当前待交付回调全部按 CTP SPI 虚方法交给真实 `TdSpi`（按虚拟到期顺序）。
     /// 需在 `spi() != nullptr` 后调用；返回交付条数。
@@ -189,26 +191,26 @@ protected:
     bool pump_callbacks_until_ready(std::chrono::milliseconds timeout = std::chrono::seconds(20));
 
     /// 解析 `frames_` 中指定类型的无 instance_id JSON ext 帧（`ext_payload()`）。
-    [[nodiscard]] std::vector<nlohmann::json> ext_json_frames(DzFrameType type);
-    /// 全部 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> ext_json_frames(dztrader::FrameType type);
+    /// 全部 `dztrader::FRAME_TD_PASSWORD_UPDATE_RSP` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> password_update_rsp_frames() {
-        return ext_json_frames(DZ_FRAME_TD_PASSWORD_UPDATE_RSP);
+        return ext_json_frames(dztrader::FRAME_TD_PASSWORD_UPDATE_RSP);
     }
-    /// 全部 `DZ_FRAME_TD_TRANSFER_RSP` 帧（按通道顺序解析）。
+    /// 全部 `dztrader::FRAME_TD_TRANSFER_RSP` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> transfer_rsp_frames() {
-        return ext_json_frames(DZ_FRAME_TD_TRANSFER_RSP);
+        return ext_json_frames(dztrader::FRAME_TD_TRANSFER_RSP);
     }
-    /// 全部 `DZ_FRAME_TD_TRANSFER_RTN` 帧（按通道顺序解析）。
+    /// 全部 `dztrader::FRAME_TD_TRANSFER_RTN` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> transfer_rtn_frames() {
-        return ext_json_frames(DZ_FRAME_TD_TRANSFER_RTN);
+        return ext_json_frames(dztrader::FRAME_TD_TRANSFER_RTN);
     }
-    /// 全部 `DZ_FRAME_TD_BANK_BALANCE_RSP` 帧（按通道顺序解析）。
+    /// 全部 `dztrader::FRAME_TD_BANK_BALANCE_RSP` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> bank_balance_rsp_frames() {
-        return ext_json_frames(DZ_FRAME_TD_BANK_BALANCE_RSP);
+        return ext_json_frames(dztrader::FRAME_TD_BANK_BALANCE_RSP);
     }
-    /// 全部 `DZ_FRAME_NOTIFY_UI` 帧（按通道顺序解析）。
+    /// 全部 `dztrader::FRAME_NOTIFY_UI` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> notify_ui_frames() {
-        return ext_json_frames(DZ_FRAME_NOTIFY_UI);
+        return ext_json_frames(dztrader::FRAME_NOTIFY_UI);
     }
     /// 读磁盘 `dztd_ctp.json` 中指定账户的 `td.accounts[].ext.password`（文件缺失/非法 → 空串）。
     [[nodiscard]] std::string configured_password(const std::string& account_id = kAccountId);
@@ -226,18 +228,18 @@ protected:
     std::string latest_td_state(const std::string& account_id = kAccountId);
 
     // === 帧断言助手（均先 drain_frames）===
-    [[nodiscard]] std::vector<DzAccountStatus> account_status_frames();
-    [[nodiscard]] std::vector<DzOrderReport> order_report_frames();
-    [[nodiscard]] std::vector<DzTradeReport> trade_report_frames();
-    [[nodiscard]] std::size_t count_frames(DzFrameType type);
-    [[nodiscard]] bool has_ext_inst_frame(DzFrameType type, const std::string& instance_id);
+    [[nodiscard]] std::vector<dztrader::AccountStatus> account_status_frames();
+    [[nodiscard]] std::vector<dztrader::OrderReport> order_report_frames();
+    [[nodiscard]] std::vector<dztrader::TradeReport> trade_report_frames();
+    [[nodiscard]] std::size_t count_frames(dztrader::FrameType type);
+    [[nodiscard]] bool has_ext_inst_frame(dztrader::FrameType type, const std::string& instance_id);
 
     // === SQLite 只读断言（trade.db）===
     int64_t scalar_int(const std::string& sql);
     std::string scalar_text(const std::string& sql);
     double scalar_double(const std::string& sql);
 
-    /// 发真实 `DZ_FRAME_SHUTDOWN` 帧并等待 `run()` 线程退出（正常收尾路径）。
+    /// 发真实 `dztrader::FRAME_SHUTDOWN` 帧并等待 `run()` 线程退出（正常收尾路径）。
     void shutdown_via_frame_and_join();
     /// 确保 `run()` 线程已退出（兜底：置 external shutdown flag + 唤醒信号量）。
     void stop_run_thread();
@@ -765,17 +767,17 @@ inline CThostFtdcOrderField make_external_rtn_order(const char* order_ref,
     return order;
 }
 
-inline DzOrderReq make_order_req(DzOrderId order_id, int32_t volume) {
-    DzOrderReq req{};
+inline dztrader::OrderReq make_order_req(dztrader::OrderId order_id, int32_t volume) {
+    dztrader::OrderReq req{};
     req.order_id = order_id;
     td_api_assembly_fixture_internal::copy_fixed_text(req.strategy_id, "strat1");
     td_api_assembly_fixture_internal::copy_fixed_text(req.account_id, "acc1");
     td_api_assembly_fixture_internal::copy_fixed_text(req.instrument_id, "IF2506");
     req.price = 3900.0;
     req.volume = volume;
-    req.direction = DZ_DIRECTION_LONG;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_OPEN;
+    req.direction = dztrader::Direction::Long;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Open;
     return req;
 }
 
@@ -893,7 +895,7 @@ inline bool TdApiAssemblyFixture::write_connect_frame(const std::string& account
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_TD_CONNECT, kGatewayName,
+    return platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_TD_CONNECT, kGatewayName,
                                              nlohmann::json{{"account_id", account_id}});
 }
 
@@ -902,7 +904,7 @@ inline bool TdApiAssemblyFixture::write_disconnect_frame(const std::string& acco
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_TD_DISCONNECT, kGatewayName,
+    return platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_TD_DISCONNECT, kGatewayName,
                                              nlohmann::json{{"account_id", account_id}});
 }
 
@@ -911,40 +913,40 @@ inline bool TdApiAssemblyFixture::write_shutdown_frame() {
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, kGatewayName);
+    return platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, kGatewayName);
 }
 
-inline bool TdApiAssemblyFixture::write_order_req(const DzOrderReq& req) {
+inline bool TdApiAssemblyFixture::write_order_req(const dztrader::OrderReq& req) {
     if (writer_ == nullptr) {
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_struct(*writer_, DZ_FRAME_TD_ORDER_REQ, req);
+    return platform::write_struct(*writer_, dztrader::FRAME_TD_ORDER_REQ, req);
 }
 
 inline bool TdApiAssemblyFixture::write_password_update_req(
-    const platform::DzPasswordUpdateReq& req) {
+    const platform::PasswordUpdateReq& req) {
     if (writer_ == nullptr) {
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_json(*writer_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req);
+    return platform::write_ext_json(*writer_, dztrader::FRAME_TD_PASSWORD_UPDATE_REQ, req);
 }
 
-inline bool TdApiAssemblyFixture::write_transfer_req(const platform::DzTransferReq& req) {
+inline bool TdApiAssemblyFixture::write_transfer_req(const platform::TransferReq& req) {
     if (writer_ == nullptr) {
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_json(*writer_, DZ_FRAME_TD_TRANSFER_REQ, req);
+    return platform::write_ext_json(*writer_, dztrader::FRAME_TD_TRANSFER_REQ, req);
 }
 
-inline bool TdApiAssemblyFixture::write_bank_balance_req(const platform::DzBankBalanceReq& req) {
+inline bool TdApiAssemblyFixture::write_bank_balance_req(const platform::BankBalanceReq& req) {
     if (writer_ == nullptr) {
         return false;
     }
     (void)writer_->refresh_subscribers();
-    return platform::write_ext_json(*writer_, DZ_FRAME_TD_BANK_BALANCE_REQ, req);
+    return platform::write_ext_json(*writer_, dztrader::FRAME_TD_BANK_BALANCE_REQ, req);
 }
 
 inline std::size_t TdApiAssemblyFixture::deliver_pending_callbacks() {
@@ -974,7 +976,7 @@ inline std::optional<nlohmann::json> TdApiAssemblyFixture::latest_td_status(
     std::optional<nlohmann::json> latest;
     for (const auto& frame : frames_) {
         const shm::FrameView view{frame.get()};
-        if (view.type() != DZ_FRAME_TD_RTN_STATUS) {
+        if (view.type() != dztrader::FRAME_TD_RTN_STATUS) {
             continue;
         }
         if (account_id != view.ext_inst_id()) {
@@ -1039,7 +1041,7 @@ inline bool TdApiAssemblyFixture::pump_callbacks_until_ready(std::chrono::millis
     }
 }
 
-inline std::vector<nlohmann::json> TdApiAssemblyFixture::ext_json_frames(DzFrameType type) {
+inline std::vector<nlohmann::json> TdApiAssemblyFixture::ext_json_frames(dztrader::FrameType type) {
     drain_frames();
     std::vector<nlohmann::json> out;
     for (const auto& frame : frames_) {
@@ -1136,43 +1138,43 @@ inline void TdApiAssemblyFixture::restore_config_write() {
     configs_backup_path_.clear();
 }
 
-inline std::vector<DzAccountStatus> TdApiAssemblyFixture::account_status_frames() {
+inline std::vector<dztrader::AccountStatus> TdApiAssemblyFixture::account_status_frames() {
     drain_frames();
-    std::vector<DzAccountStatus> out;
+    std::vector<dztrader::AccountStatus> out;
     for (const auto& frame : frames_) {
         const shm::FrameView view{frame.get()};
-        if (view.type() == DZ_FRAME_ACCOUNT_STATUS) {
-            out.push_back(view.payload<DzAccountStatus>());
+        if (view.type() == dztrader::FRAME_ACCOUNT_STATUS) {
+            out.push_back(view.payload<dztrader::AccountStatus>());
         }
     }
     return out;
 }
 
-inline std::vector<DzOrderReport> TdApiAssemblyFixture::order_report_frames() {
+inline std::vector<dztrader::OrderReport> TdApiAssemblyFixture::order_report_frames() {
     drain_frames();
-    std::vector<DzOrderReport> out;
+    std::vector<dztrader::OrderReport> out;
     for (const auto& frame : frames_) {
         const shm::FrameView view{frame.get()};
-        if (view.type() == DZ_FRAME_ORDER_REPORT) {
-            out.push_back(view.payload<DzOrderReport>());
+        if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+            out.push_back(view.payload<dztrader::OrderReport>());
         }
     }
     return out;
 }
 
-inline std::vector<DzTradeReport> TdApiAssemblyFixture::trade_report_frames() {
+inline std::vector<dztrader::TradeReport> TdApiAssemblyFixture::trade_report_frames() {
     drain_frames();
-    std::vector<DzTradeReport> out;
+    std::vector<dztrader::TradeReport> out;
     for (const auto& frame : frames_) {
         const shm::FrameView view{frame.get()};
-        if (view.type() == DZ_FRAME_TRADE_REPORT) {
-            out.push_back(view.payload<DzTradeReport>());
+        if (view.type() == dztrader::FRAME_TRADE_REPORT) {
+            out.push_back(view.payload<dztrader::TradeReport>());
         }
     }
     return out;
 }
 
-inline std::size_t TdApiAssemblyFixture::count_frames(DzFrameType type) {
+inline std::size_t TdApiAssemblyFixture::count_frames(dztrader::FrameType type) {
     drain_frames();
     std::size_t count = 0;
     for (const auto& frame : frames_) {
@@ -1183,7 +1185,7 @@ inline std::size_t TdApiAssemblyFixture::count_frames(DzFrameType type) {
     return count;
 }
 
-inline bool TdApiAssemblyFixture::has_ext_inst_frame(DzFrameType type,
+inline bool TdApiAssemblyFixture::has_ext_inst_frame(dztrader::FrameType type,
                                                      const std::string& instance_id) {
     drain_frames();
     for (const auto& frame : frames_) {

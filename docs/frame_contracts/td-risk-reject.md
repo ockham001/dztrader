@@ -1,8 +1,8 @@
 # 帧契约：风控拒绝通知
 
-本文件覆盖 `DZ_FRAME_TD_RISK_REJECT` 一个帧。单向通知（td 风控门 → 事件通道广播，dzweb 处理），无 RTN 配对。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_RISK_REJECT` 一个帧。单向通知（td 风控门 → 事件通道广播，dzweb 处理），无 RTN 配对。总则见《帧契约：通用规则》。
 
-帧使用 `DzExtFrameHeader` 扩展头（**无 `instance_id`**），接收方按 payload `account_id` 过滤（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5）。
+帧使用 `dztrader::ExtFrameHeader` 扩展头（**无 `instance_id`**），接收方按 payload `account_id` 过滤（账户 ID = 柜台真实投资者代码，全局唯一，总则 §5）。
 
 类型层真相源：`libs/platform/include/dztrader/platform/risk_reject.h`。
 
@@ -10,7 +10,7 @@
 
 ---
 
-## DZ_FRAME_TD_RISK_REJECT
+## dztrader::FRAME_TD_RISK_REJECT
 
 **语义**：委托请求被本地风控门拒绝时通知 UI（撤单路径不接风控，本帧仅由委托触发；接线撤单风控时需同步扩展本契约）
 **数据流**：形态 4（总则 §4.2）——td → dzweb；消费、镜像 domain、WS 消息均**未接线**

@@ -16,7 +16,7 @@
 #include <optional>
 #include <string>
 
-using dztrader::platform::DzRiskReject;
+using dztrader::platform::RiskReject;
 using dztrader::shm::ChannelConfig;
 using dztrader::shm::ChannelMeta;
 using dztrader::shm::MultiWriter;
@@ -62,7 +62,7 @@ protected:
 
 // 契约 td-risk-reject JSON schema 锁定
 TEST_F(RiskRejectTest, GoldenJson) {
-    DzRiskReject reject;
+    dztrader::platform::RiskReject reject;
     reject.account_id = "account_001";
     reject.rule_name = "max_order_volume";
     reject.reason = "order volume exceeds limit";
@@ -77,13 +77,13 @@ TEST_F(RiskRejectTest, GoldenJson) {
 }
 
 TEST_F(RiskRejectTest, RoundTrip) {
-    DzRiskReject in;
+    dztrader::platform::RiskReject in;
     in.account_id = "account_001";
     in.rule_name = "price_tick";
     in.reason = "price not multiple of tick";
     in.timestamp_ns = 123456789;
 
-    const auto out = nlohmann::json(in).get<DzRiskReject>();
+    const auto out = nlohmann::json(in).get<dztrader::platform::RiskReject>();
     EXPECT_EQ(out.account_id, in.account_id);
     EXPECT_EQ(out.rule_name, in.rule_name);
     EXPECT_EQ(out.reason, in.reason);
@@ -92,18 +92,19 @@ TEST_F(RiskRejectTest, RoundTrip) {
 
 // 无 instance_id 的 JSON ext 帧, payload 可解析
 TEST_F(RiskRejectTest, WritesJsonExtWithoutInstanceId) {
-    DzRiskReject reject;
+    dztrader::platform::RiskReject reject;
     reject.account_id = "account_001";
     reject.rule_name = "max_order_volume";
     reject.reason = "order volume exceeds limit";
     reject.timestamp_ns = 1757500000000000000LL;
 
-    ASSERT_TRUE(dztrader::platform::write_ext_json(*writer_, DZ_FRAME_TD_RISK_REJECT, reject));
+    ASSERT_TRUE(
+        dztrader::platform::write_ext_json(*writer_, dztrader::FRAME_TD_RISK_REJECT, reject));
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
     const auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_TD_RISK_REJECT);
+    EXPECT_EQ(view.type(), dztrader::FRAME_TD_RISK_REJECT);
     const auto payload = nlohmann::json::parse(
         reinterpret_cast<const char*>(view.ext_payload()),
         reinterpret_cast<const char*>(view.ext_payload()) + view.ext_payload_size());

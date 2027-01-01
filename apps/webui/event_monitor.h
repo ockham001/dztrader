@@ -3,7 +3,7 @@
 
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/named_semaphore.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <atomic>
 #include <filesystem>
 #include <memory>
@@ -46,7 +46,7 @@ public:
 
     /// 收到 PRELOAD_EVENT_SHM 广播（register_raw 回调, 监听线程）:
     /// 随机延迟 0-5s 后执行预加载。api-only 模式（无 reader）为 no-op。
-    void schedule_event_shm_preload(const DzShmPreload& params);
+    void schedule_event_shm_preload(const dztrader::ShmPreload& params);
 
 private:
     /// 监听线程主循环：信号量等待(定时器驱动 wait_for) -> tick -> drain_and_post

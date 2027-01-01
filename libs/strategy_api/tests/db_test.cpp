@@ -5,11 +5,11 @@
 #include <dztrader/core/path.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 
 #include <SQLiteCpp/Database.h>
@@ -31,8 +31,9 @@
 
 namespace {
 
-/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数 (DzDate)
-DzDate day(int y, int m, int d) {
+/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数（C ABI 的 `int32_t date` 参数与 DB 的
+/// `int32_t` 日期列；`Date` 到线上整数的换算在此显式完成）
+int32_t day(int y, int m, int d) {
     return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
 }
 
@@ -42,7 +43,7 @@ class DbTest : public ::testing::Test {
 protected:
     std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string db_path_;
-    DzDatabase* db_ = nullptr;
+    dztrader::Database* db_ = nullptr;
 
     void SetUp() override {
         home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_strategy_db");
@@ -55,7 +56,7 @@ protected:
 
         // 回滚日志模式 (驱动默认 WAL): 本套件含写锁阻塞读的 busy_timeout 用例 — WAL 下写锁
         // 不阻塞读快照 (无法触发 SQLITE_BUSY), 与迁移前 fixture 的默认日志模式一致。
-        auto database = dztrader::db::Database::open(
+        auto database = dztrader::db::DatabaseBackend::open(
             dztrader::db::Config{.backend = "sqlite",
                                  .options = {{"path", db_path_}, {"journal_mode", "delete"}}},
             dztrader::db::td_schemas());
@@ -106,7 +107,7 @@ TEST_F(DbTest, QueryOrderFiltersByAccount) {
         ins.exec();
     }
 
-    DzResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(17u, dz_resultset_column_count(rs));
@@ -174,7 +175,7 @@ TEST_F(DbTest, QueryPositionAndTradingAccount) {
         ins.exec();
     }
 
-    DzResultSet* rs = dz_db_query_position(db_, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_position(db_, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs);
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(12u, dz_resultset_column_count(rs));
@@ -201,21 +202,26 @@ TEST_F(DbTest, QueryPositionAndTradingAccount) {
     dz_resultset_close(rs);
 }
 
-// NULL 句柄: 四个查询 API 均返回 NULL 且错误码 DZ_EC_INVALID_PARAM (契约 instrument §7 同语义)。
+// NULL 句柄: 四个查询 API 均返回 NULL 且错误码 dztrader::ErrorCode::InvalidParam (契约 instrument
+// §7 同语义)。
 TEST_F(DbTest, QueryNullHandleRejected) {
-    EXPECT_EQ(nullptr, dz_db_query_order(nullptr, "A", nullptr, DZ_DATE_NA));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
-    EXPECT_EQ(nullptr, dz_db_query_trade(nullptr, "A", nullptr, DZ_DATE_NA));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
-    EXPECT_EQ(nullptr, dz_db_query_position(nullptr, "A", nullptr, DZ_DATE_NA));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
-    EXPECT_EQ(nullptr, dz_db_query_trading_account(nullptr, "A", DZ_DATE_NA));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(nullptr,
+              dz_db_query_order(nullptr, "A", nullptr, dztrader::Date::INVALID.days_since_epoch()));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
+    EXPECT_EQ(nullptr,
+              dz_db_query_trade(nullptr, "A", nullptr, dztrader::Date::INVALID.days_since_epoch()));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
+    EXPECT_EQ(nullptr, dz_db_query_position(nullptr, "A", nullptr,
+                                            dztrader::Date::INVALID.days_since_epoch()));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
+    EXPECT_EQ(nullptr, dz_db_query_trading_account(nullptr, "A",
+                                                   dztrader::Date::INVALID.days_since_epoch()));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
 }
 
 // 发现 1 回归 (评审 Important): db_open_readonly 必须设 busy_timeout (与生产写端一致),
 // 否则 SDK 水位装载/断档回补在 td Writer 批量提交 (持写锁) 窗口内立即 SQLITE_BUSY →
-// 查询返回 NULL (DZ_EC_SYSTEM), 消费端降级不过滤。
+// 查询返回 NULL (dztrader::ErrorCode::System), 消费端降级不过滤。
 // 前置: fixture 以回滚日志模式建库 (WAL 下写锁不阻塞读快照, BEGIN EXCLUSIVE 无法触发
 // SQLITE_BUSY)。测试: 只读连接先开启 (busy_timeout=5000 已生效),
 // 另一连接 BEGIN EXCLUSIVE 抢写锁, 释放线程 200ms 后 COMMIT — 查询阻塞等待锁释放后
@@ -237,9 +243,9 @@ TEST_F(DbTest, ReadOnlyQueryWaitsOutWriteLockWindow) {
 
     // 先开只读连接: busy_timeout 在抢锁前已设置; 只读连接无法转 WAL, 库保持回滚日志模式。
     // 句柄按域懒打开, 先做一次查询把交易域连接真正建立起来（在抢写锁之前）。
-    DzDatabase* ro = dz_db_open();
+    dztrader::Database* ro = dz_db_open();
     ASSERT_NE(nullptr, ro) << dz_errmsg();
-    DzResultSet* warm = dz_db_query_position(ro, "warmup", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* warm = dz_db_query_position(ro, "warmup", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, warm) << dz_errmsg();
     dz_resultset_close(warm);
 
@@ -254,7 +260,7 @@ TEST_F(DbTest, ReadOnlyQueryWaitsOutWriteLockWindow) {
     });
 
     // busy_timeout 生效 → 阻塞到锁释放后成功查询。
-    DzResultSet* rs = dz_db_query_position(ro, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_position(ro, "A", nullptr, day(2026, 9, 1));
     releaser.join();
     ASSERT_NE(nullptr, rs) << dz_errmsg();  // 无 busy_timeout 则此处为 NULL (SQLITE_BUSY)
     ASSERT_EQ(0, dz_resultset_status(rs));
@@ -298,7 +304,7 @@ TEST_F(DbTest, RealDeclaredColumnStoresIntegerValue) {
     }
 
     // orders.price (索引 10) REAL 存整数 -> get_float64 应返回 3800.0 (非 DBL_MAX)
-    DzResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_TRUE(dz_resultset_next(rs));
@@ -378,9 +384,9 @@ TEST_F(PublicDbOpenTest, OpensFixedLocalTradeDb) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
 
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
-    DzResultSet* rs = dz_db_query_order(db, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_order(db, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_TRUE(dz_resultset_next(rs));
@@ -399,14 +405,14 @@ TEST_F(PublicDbOpenTest, GivesIndependentSessions) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
 
-    DzDatabase* first = dz_db_open();
+    dztrader::Database* first = dz_db_open();
     ASSERT_NE(nullptr, first) << dz_errmsg();
-    DzDatabase* second = dz_db_open();
+    dztrader::Database* second = dz_db_open();
     ASSERT_NE(nullptr, second) << dz_errmsg();
     EXPECT_NE(first, second);  // 独立句柄（各自 Session, 关闭互不影响）
 
     dz_db_close(first);  // 关掉第一个: 第二个必须仍然可用
-    DzResultSet* rs = dz_db_query_order(second, "A", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_order(second, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_EQ(1001, dz_resultset_get_int64(rs, 2));
@@ -414,7 +420,7 @@ TEST_F(PublicDbOpenTest, GivesIndependentSessions) {
     dz_db_close(second);
 
     // 全部关闭后再打开: 新句柄照常可用（不泄漏）
-    DzDatabase* reopened = dz_db_open();
+    dztrader::Database* reopened = dz_db_open();
     ASSERT_NE(nullptr, reopened) << dz_errmsg();
     rs = dz_db_query_order(reopened, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
@@ -442,9 +448,9 @@ TEST_F(PublicDbOpenTest, ConfigAndEnvNoLongerSelectTradeDb) {
     // 用例内自己恢复: 不把环境变量泄漏给同二进制的其它用例 (unit-test-standard §3.4)
     const auto restore_env = [&] { dztrader::env::unset("DZTRADER_DB_OPT_PATH"); };
 
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
-    DzResultSet* rs = dz_db_query_order(db, "B", nullptr, day(2026, 9, 1));
+    dztrader::ResultSet* rs = dz_db_query_order(db, "B", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_FALSE(dz_resultset_next(rs));  // B 只在 alt 库: 未被读取
     dz_resultset_close(rs);
@@ -626,7 +632,7 @@ constexpr uint64_t kChannelMB = 1024 * 1024;
 class IngestConfigObsolescenceTest : public ::testing::Test {
 protected:
     std::string home_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     std::optional<std::string> orig_home_;
     std::optional<std::string> orig_md_source_;
 
@@ -697,12 +703,12 @@ protected:
     void emit_order(const char* account, uint64_t seq) {
         auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_only(
             dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT), home_ + "/shm"));
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, account, true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = seq;
         MultiWriter writer = MultiWriter::create(meta, "cfg_obs_writer");
-        ASSERT_TRUE(writer.write_frame(DZ_FRAME_ORDER_REPORT, rpt));
+        ASSERT_TRUE(writer.write_frame(dztrader::FRAME_ORDER_REPORT, rpt));
         writer.notify_subscribers();
     }
 };
@@ -718,6 +724,7 @@ TEST_F(IngestConfigObsolescenceTest, CorruptConfigDoesNotAffectOpenedDb) {
     emit_order("CFGOBS", 6);  // > W: 放行
     const void* frame = dz_next_event(ctx_);
     ASSERT_NE(nullptr, frame);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(frame)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(frame)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(frame)).type());
+    EXPECT_EQ(6u,
+              FrameView(static_cast<const std::byte*>(frame)).payload<dztrader::OrderReport>().seq);
 }

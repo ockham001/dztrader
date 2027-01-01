@@ -167,11 +167,11 @@ struct MappedRecordResult {
 };
 
 /// 解析 `YYYY-MM-DD` 前缀（`2026-12-11` / `2026-12-11 00:00:00+08:00` 都接受）为
-/// `DzDate` 天数；格式非法或日期非法返回 `nullopt`。实现委托 marketstore 的
+/// `dztrader::Date` 天数；格式非法或日期非法返回 `nullopt`。实现委托 marketstore 的
 /// `instrument_parse_date_text()`（与合约表写端共用同一份日期解析）。
 [[nodiscard]] std::optional<std::int32_t> parse_iso_date_prefix(std::string_view text);
 
-/// 提供商日期文本 → `DzDate` 天数；`0` = NA（空串 / 非法 / 无限制哨兵
+/// 提供商日期文本 → `dztrader::Date` 天数；`0` = NA（空串 / 非法 / 无限制哨兵
 /// `1900-01-01`、`2038-01-01`、`9999-12-31`——契约 §4.2 规定这些一律视为空；
 /// 哨兵判定走 marketstore 的 `instrument_date_is_na()`，不在此另立一份）。
 [[nodiscard]] std::int32_t provider_date_to_days(std::string_view text);
@@ -196,7 +196,8 @@ struct MappedRecordResult {
 /// （两者取或；含从 `symbol` 拆原生代码的回退）。
 [[nodiscard]] bool provider_row_is_virtual_contract(const ProviderRow& row);
 
-/// 期权看涨/看跌标记 → `DZ_OPTION_CALL` / `DZ_OPTION_PUT`；无法判定返回 `0`（不猜）。
+/// 期权看涨/看跌标记 → `dztrader::OptionType::Call` / `dztrader::OptionType::Put`；无法判定返回
+/// `0`（不猜）。
 ///
 /// 先看 `call_or_put`（语义字段），再看 `option_type`（不同提供商填法不同）；接受
 /// `c`/`call`/`看涨` 与 `p`/`put`/`看跌`（大小写不敏感）。

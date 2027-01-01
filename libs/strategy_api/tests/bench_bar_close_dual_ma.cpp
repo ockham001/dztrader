@@ -155,7 +155,7 @@ int run(bool quick) {
     std::vector<std::uint64_t> close_tick_cycles;
     close_tick_cycles.reserve(static_cast<std::size_t>(bar_count) + 1);
     for (std::int64_t i = 0; i < bar_count; ++i) {
-        const DzTick tick = stream.next(kPeriodSec, i);
+        const dztrader::Tick tick = stream.next(kPeriodSec, i);
         const std::uint64_t begin = tsc_now();
         rig.manager().on_tick(tick);
         const std::uint64_t end = tsc_now();

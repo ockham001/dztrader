@@ -4,8 +4,8 @@
 #include <magic_enum/magic_enum.hpp>
 #include <ThostFtdcMdApi.h>
 
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/date_time/date_time.h>

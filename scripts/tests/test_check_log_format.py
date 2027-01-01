@@ -278,17 +278,17 @@ void f() {
 }
 """,
     # 反例：通用出口 notify(level, msg, popup) —— 正文在**第 2 实参**，第 1 个是级别
-    # 枚举。按第 1 实参判会把 DZ_NOTIFY_ERROR 当正文，正文反而从不被检查
+    # 枚举。按第 1 实参判会把 NotifyLevel::Error 当正文，正文反而从不被检查
     # （复审 finding：这一度让 notify() 形态整个掉出 R7 覆盖）。
     "notify_level_first_kv": """\
 void f() {
-    notify_ui_.notify(DZ_NOTIFY_ERROR, "failed | name=x", false);
+    notify_ui_.notify(NotifyLevel::Error, "failed | name=x", false);
 }
 """,
     # 合规：同一形态的纯 prose 正文（确认没有因为改取第 2 实参而误报级别枚举）
     "notify_level_first_prose": """\
 void f() {
-    notify_ui_.notify(DZ_NOTIFY_ERROR, "交易库写入失败，正在自动重试", false);
+    notify_ui_.notify(NotifyLevel::Error, "交易库写入失败，正在自动重试", false);
 }
 """,
     # 合规：异常已经变成日志行，正文另写 prose（本票修完后的正确形态）。

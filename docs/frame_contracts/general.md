@@ -35,14 +35,14 @@
 
 ---
 
-## 2. 帧布局（真相源：`libs/strategy_api/include/dztrader/struct.h`）
+## 2. 帧布局（真相源：`libs/strategy_api/include/dztrader/structs.h`）
 
 帧 = 固定头 + 可选扩展头 + payload。布局以头文件定义为准，本契约不重复字段。
 
-- `DzFrameHeader`：所有帧共用固定头（`frame_size` 整帧大小、8 的倍数；`frame_type` 帧类型）。
+- `dztrader::FrameHeader`：所有帧共用固定头（`frame_size` 整帧大小、8 的倍数；`frame_type` 帧类型）。
 - 变长帧在固定头后紧跟一个扩展头，二选一：
-  - `DzExtFrameHeader`：仅 `data_size`，无实例标识（广播/无路由帧）。
-  - `DzExtInstFrameHeader`：`instance_id`（`char[64]`）+ `data_size`，带实例路由（定向/来源标识）。策略帧的 `instance_id` 为策略 ID（§5 身份边界）。
+  - `dztrader::ExtFrameHeader`：仅 `data_size`，无实例标识（广播/无路由帧）。
+  - `dztrader::ExtInstFrameHeader`：`instance_id`（`char[64]`）+ `data_size`，带实例路由（定向/来源标识）。策略帧的 `instance_id` 为策略 ID（§5 身份边界）。
 - 定长 struct 帧无扩展头。
 
 **写入 API 真相源**：`libs/platform/include/dztrader/platform/frame_codec.h`（JSON 帧）与 `libs/shm/include/dztrader/shm/writer.h`（底层 `write_frame`/`write_ext_frame`）。
@@ -51,7 +51,7 @@
 
 ## 3. 帧号（真相源：两个头文件，本契约不逐一列举）
 
-- 策略可见帧（优雅退出、行情数据、交易推送、策略输入/调度）+ 基础类型：`libs/strategy_api/include/dztrader/data_type.h`
+- 策略可见帧（优雅退出、行情数据、交易推送、策略输入/调度）+ 基础类型：`libs/strategy_api/include/dztrader/types.h`
 - 其余平台帧（SHM 维护、日志配置、SHM 配置、填充/预加载、UI 通知、进程、行情控制、交易控制、策略上行输出）：`libs/core/include/dztrader/core/core_data_type.h`
 
 分段约定（分配规则，值域真相源：两个头文件里的帧定义）：
@@ -65,17 +65,17 @@
 | 1024-1123 | 交易控制（委托请求/连接/配置/状态）、账户查询、风控拒绝、出入金与改密 |
 | 2000-2099 | 策略输入输出与本地调度 |
 
-策略管理新增帧（只写帧名、不写值）：策略注册帧 `DZ_FRAME_REQUEST_STRATEGY_REGISTER` / `DZ_FRAME_RTN_STRATEGY_REGISTER` 归 0-31 段，策略控制台配置帧 `DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG` 归 32-63 段；协议语义见《帧契约：process》。
+策略管理新增帧（只写帧名、不写值）：策略注册帧 `dztrader::FRAME_REQUEST_STRATEGY_REGISTER` / `dztrader::FRAME_RTN_STRATEGY_REGISTER` 归 0-31 段，策略控制台配置帧 `dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG` 归 32-63 段；协议语义见《帧契约：process》。
 
-逻辑持仓全量回帧（只写帧名、不写值）：`DZ_FRAME_RTN_LOGICAL_POSITIONS` 归 32-63 段（同段内下一个空闲号），为 JSON ext 帧、无 `instance_id`、仅 master 写出；协议语义见《帧契约：策略》。
+逻辑持仓全量回帧（只写帧名、不写值）：`dztrader::FRAME_RTN_LOGICAL_POSITIONS` 归 32-63 段（同段内下一个空闲号），为 JSON ext 帧、无 `instance_id`、仅 master 写出；协议语义见《帧契约：策略》。
 
 **新帧分配规则**（帧名清单与热路径连号由 `frame_types_test` 锁定）：
 
 1. 新帧号取**同段内下一个空闲号**，追加在段尾；禁止插空档、禁止跨段散布同一接收域（接收方 `switch (frame_type)` 依赖段内稠密以生成单张跳转表）。
-2. **帧名是唯一引用方式**：帧的值只写在两个头文件里（`libs/strategy_api/include/dztrader/data_type.h` 策略可见帧、`libs/core/include/dztrader/core/core_data_type.h` 平台帧）；契约、注释、日志、测试一律写 `DZ_FRAME_*` 名，**禁止写值**。
+2. **帧名是唯一引用方式**：帧的值只写在两个头文件里（`libs/strategy_api/include/dztrader/types.h` 策略可见帧、`libs/core/include/dztrader/core/core_data_type.h` 平台帧）；契约、注释、日志、测试一律写 `dztrader::FRAME_*` 名，**禁止写值**。
 3. 无写端且无读端的帧**不保留号**：删除该行定义，号留给后续新帧（与"保留不复用"的旧约定相反，见 ADR）。
 
-**帧头类型登记（现状）**：代码中无 `frame_has_instance_id()` 中央映射表；各接收方注册帧监听时自行声明该帧是否含 `instance_id`。声明与写端布局不一致时，解码失败按坏帧处理（WARN 丢帧，不影响其他帧）。新增帧时写端与全部接收方必须一致登记。`DZ_FRAME_RTN_LOGICAL_POSITIONS` 登记为**无 `instance_id`**（JSON ext 帧，`DzExtFrameHeader`；master 唯一写出、dzweb 消费）。
+**帧头类型登记（现状）**：代码中无 `frame_has_instance_id()` 中央映射表；各接收方注册帧监听时自行声明该帧是否含 `instance_id`。声明与写端布局不一致时，解码失败按坏帧处理（WARN 丢帧，不影响其他帧）。新增帧时写端与全部接收方必须一致登记。`dztrader::FRAME_RTN_LOGICAL_POSITIONS` 登记为**无 `instance_id`**（JSON ext 帧，`dztrader::ExtFrameHeader`；master 唯一写出、dzweb 消费）。
 
 ---
 
@@ -182,7 +182,7 @@
 | 编码 | 判定 | 真相源 |
 |------|------|--------|
 | JSON | 前后端通信帧（UI 可读、需校验/合并语义） | **schema 在本目录对应契约**；代码校验函数引用契约 |
-| struct | 后台进程间通信、高频、策略 API 消费 | 对应头文件（`struct.h`/`core_struct.h`/`platform/*.h`）；契约只写帧名+引用，不重复字段 |
+| struct | 后台进程间通信、高频、策略 API 消费 | 对应头文件（`structs.h`/`core_struct.h`/`platform/*.h`）；契约只写帧名+引用，不重复字段 |
 
 规则：
 - struct 帧的字段定义只在头文件中出现一次；契约禁止抄写字段表。
@@ -197,7 +197,7 @@
 - **SET/REQ 类帧必回对应 RTN**（前端 pending 以 RTN 为准）；RTN 一律全量（当前生效值）。
 - 例外（无 RTN 的请求/通知帧）在各自契约声明；无 RTN 帧必须说明接收方如何获知结果（如进程退出状态、进度推送）。
 - **极端情况兜底**：目标实例不存在/内部异常时 RTN 可能缺失；所有"必回 RTN"的 SET/REQ 均隐含"前端以 pending 超时兜底"，不逐契约重复。
-- **快照查询** `DZ_FRAME_QUERY_FULL_SNAPSHOT`：dzweb 启动时广播（无 `instance_id`，空 payload），各进程按自身契约上报对应 RTN（触发场景"QUERY_FULL_SNAPSHOT 响应"），无统一响应帧。
+- **快照查询** `dztrader::FRAME_QUERY_FULL_SNAPSHOT`：dzweb 启动时广播（无 `instance_id`，空 payload），各进程按自身契约上报对应 RTN（触发场景"QUERY_FULL_SNAPSHOT 响应"），无统一响应帧。
   - **快照不承诺完整性**：`snapshot`（WS）始终是"建连时刻 dzweb 已知镜像"；尚未上报/尚未启动的进程域由后续 RTN 增量补齐（前端幂等覆盖）。进程启动初始化完成后主动上报（各契约触发场景 2）是完整性收敛的机制。
   - 前端页面刷新不重新广播本帧，直接查询 dzweb 镜像。
 - **并发语义**：同一实例的 SET 由接收方串行应用；前一 SET 未回 RTN 前收到后一 SET，允许排队或拒绝，具体见各契约（未声明则允许排队，RTN 顺序 = 应用顺序）。
@@ -237,8 +237,8 @@
 ## 10. 本轮范围与遗留
 
 - 本目录当前覆盖事件通道的低频控制/配置/通知帧。
-- **已覆盖**：策略帧（`DZ_FRAME_UI_INPUT`/`DZ_FRAME_OUTPUT_UI`/`DZ_FRAME_SET_LOGICAL_POSITION`/`DZ_FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》；主进程持久化策略 I/O 与控制台订阅制，master 策略逻辑持仓镜像与全量回帧）；策略注册与策略控制台配置帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER`/`DZ_FRAME_RTN_STRATEGY_REGISTER`/`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`/`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`，见《帧契约：进程》）；TD 数据同步（TD 推送 `DZ_FRAME_ORDER_REPORT`/`DZ_FRAME_TRADE_REPORT`/`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`DZ_FRAME_TD_REQ_MODIFY_CONFIG`/`DZ_FRAME_TD_RTN_CONFIG`/`DZ_FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`DZ_FRAME_TD_CONNECT`/`DZ_FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
-- **未覆盖**（后续独立契约，本目录暂不收录）：生命周期通知 `DZ_FRAME_NOTIFY_TD_STARTED`/`DZ_FRAME_NOTIFY_TD_STOPPED`（进程级）与 `DZ_FRAME_NOTIFY_TD_CONNECTED`/`DZ_FRAME_NOTIFY_TD_DISCONNECTED`（**账户级**，`instance_id` = 账户 ID，空 payload——写端见 `apps/ctp/td/td_api.cpp`，当前无消费者）；行情/交易数据帧（`TICK`，struct payload）。
+- **已覆盖**：策略帧（`dztrader::FRAME_UI_INPUT`/`dztrader::FRAME_OUTPUT_UI`/`dztrader::FRAME_SET_LOGICAL_POSITION`/`dztrader::FRAME_RTN_LOGICAL_POSITIONS`，见《帧契约：策略》；主进程持久化策略 I/O 与控制台订阅制，master 策略逻辑持仓镜像与全量回帧）；策略注册与策略控制台配置帧（`dztrader::FRAME_REQUEST_STRATEGY_REGISTER`/`dztrader::FRAME_RTN_STRATEGY_REGISTER`/`dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG`/`dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG`，见《帧契约：进程》）；TD 数据同步（TD 推送 `dztrader::FRAME_ORDER_REPORT`/`dztrader::FRAME_TRADE_REPORT`/`dztrader::FRAME_POSITION_INFO`/`dztrader::FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`dztrader::FRAME_TD_REQ_MODIFY_CONFIG`/`dztrader::FRAME_TD_RTN_CONFIG`/`dztrader::FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`dztrader::FRAME_TD_CONNECT`/`dztrader::FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
+- **未覆盖**（后续独立契约，本目录暂不收录）：生命周期通知 `dztrader::FRAME_NOTIFY_TD_STARTED`/`dztrader::FRAME_NOTIFY_TD_STOPPED`（进程级）与 `dztrader::FRAME_NOTIFY_TD_CONNECTED`/`dztrader::FRAME_NOTIFY_TD_DISCONNECTED`（**账户级**，`instance_id` = 账户 ID，空 payload——写端见 `apps/ctp/td/td_api.cpp`，当前无消费者）；行情/交易数据帧（`TICK`，struct payload）。
 - `DZ_FRAME_SYS_SCHED`：该帧与其 payload（`DzSysSched`）已于 2026-08 随"系统调度域废弃"**从公开头移除**（此前无任何进程消费，md 已于 2026-07 移除处理），定义行一并删除、不再占号。策略侧定时需求由 `dz_schedule_*` 定时器接口承担（见《帧契约：策略》）。
 
 ---
@@ -265,7 +265,7 @@
 修改契约必须同步检查：
 
 1. `libs/platform/include/dztrader/platform/*.h` 类型/校验函数（JSON 帧）
-2. 帧号/帧头登记（`data_type.h`/`core_data_type.h`/接收方注册处）
+2. 帧号/帧头登记（`types.h`/`core_data_type.h`/接收方注册处）
 3. dzweb 领域服务（镜像 domain + WS 广播）
 4. 前端 store/组件
 5. 相关单测与 frame_types 测试

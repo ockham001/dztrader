@@ -88,7 +88,7 @@ public:
                 PersistWriters persist_writers,
                 const TdMpmcQueuePtr& event_queue,
                 dztrader::core::TimerQueue& timer_queue,
-                std::function<void(DzAccountState)> account_state_cb = nullptr,
+                std::function<void(dztrader::AccountState)> account_state_cb = nullptr,
                 AccountSeqAllocator* seq_allocator = nullptr,
                 AccountNotifyFn notify = nullptr)
         : session_(std::make_unique<AccountSession>(std::move(account_id),
@@ -209,12 +209,12 @@ private:
                 // 与 TdSpi::OnRspUserLogin 同一转换口径：成功响应才解析交易日。
                 // （夹具不经 TdSpi 事件队列；#911 的真 TdSpi→事件队列→TdApi 装配用例兜底。）
                 if (field.rsp_info && field.rsp_user_login && field.rsp_info->ErrorID == 0) {
-                    const std::int32_t parsed = parse_ctp_date(field.rsp_user_login->TradingDay);
-                    if (parsed == DZ_DATE_NA) {
+                    const dztrader::Date parsed = parse_ctp_date(field.rsp_user_login->TradingDay);
+                    if (parsed == dztrader::Date::INVALID) {
                         field.trading_day_parse_error =
                             std::string("invalid TradingDay: ") + field.rsp_user_login->TradingDay;
                     } else {
-                        field.days_since_epoch = parsed;
+                        field.days_since_epoch = parsed.days_since_epoch();
                     }
                 }
                 field.account_id = account_id;

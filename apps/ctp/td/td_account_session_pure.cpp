@@ -115,8 +115,8 @@ std::string normalize_order_ref(const std::string& order_ref) {
     }
 }
 
-const DzOrderId* OrderRefMap::resolve_by_order_ref(const SessionKey& session,
-                                                   const std::string& order_ref) const {
+const dztrader::OrderId* OrderRefMap::resolve_by_order_ref(const SessionKey& session,
+                                                           const std::string& order_ref) const {
     const std::string key_ref = normalize_order_ref(order_ref);
     // ① 精确会话键优先。跨会话复用同一 OrderRef 时，本会话的条目必须压过任何别的会话 ——
     //    这是 #810 的核心：后写不再覆盖先写，两个会话各查各的。
@@ -134,24 +134,24 @@ const DzOrderId* OrderRefMap::resolve_by_order_ref(const SessionKey& session,
     return nullptr;
 }
 
-const DzOrderId* OrderRefMap::find_by_order_ref(const SessionKey& session,
-                                                const std::string& order_ref) const {
+const dztrader::OrderId* OrderRefMap::find_by_order_ref(const SessionKey& session,
+                                                        const std::string& order_ref) const {
     return resolve_by_order_ref(session, order_ref);
 }
 
-const DzOrderId* OrderRefMap::find_by_order_ref(const std::string& order_ref) const {
+const dztrader::OrderId* OrderRefMap::find_by_order_ref(const std::string& order_ref) const {
     // 没有会话坐标的调用方（历史路径 / 测试）：只能查会话未知档，精确档无从谈起。
     return resolve_by_order_ref(unknown_session(), order_ref);
 }
 
 void OrderRefMap::insert_by_order_ref(const SessionKey& session,
                                       const std::string& order_ref,
-                                      DzOrderId order_id) {
+                                      dztrader::OrderId order_id) {
     ref_to_id_[RefKey{session.front_id, session.session_id, normalize_order_ref(order_ref)}] =
         order_id;
 }
 
-void OrderRefMap::insert_by_order_ref(const std::string& order_ref, DzOrderId order_id) {
+void OrderRefMap::insert_by_order_ref(const std::string& order_ref, dztrader::OrderId order_id) {
     // 会话未知档：登录日装载从库里重建、以及没有会话坐标的历史登记路径。
     insert_by_order_ref(unknown_session(), order_ref, order_id);
 }
@@ -160,7 +160,7 @@ void OrderRefMap::erase_by_order_ref(const SessionKey& session, const std::strin
     ref_to_id_.erase(RefKey{session.front_id, session.session_id, normalize_order_ref(order_ref)});
 }
 
-void OrderRefMap::insert_order_sys_id(const std::string& order_sys_id, DzOrderId order_id) {
+void OrderRefMap::insert_order_sys_id(const std::string& order_sys_id, dztrader::OrderId order_id) {
     // 空串不登记：柜台还没给编号时「空」不是身份，登记进去会让所有未回报的 leg 抢同一个键。
     if (order_sys_id.empty()) {
         return;
@@ -168,7 +168,7 @@ void OrderRefMap::insert_order_sys_id(const std::string& order_sys_id, DzOrderId
     sys_id_to_id_[order_sys_id] = order_id;
 }
 
-const DzOrderId* OrderRefMap::find_by_order_sys_id(const std::string& order_sys_id) const {
+const dztrader::OrderId* OrderRefMap::find_by_order_sys_id(const std::string& order_sys_id) const {
     if (order_sys_id.empty()) {
         return nullptr;
     }
@@ -176,9 +176,9 @@ const DzOrderId* OrderRefMap::find_by_order_sys_id(const std::string& order_sys_
     return (it != sys_id_to_id_.end()) ? &it->second : nullptr;
 }
 
-const DzOrderId* OrderRefMap::find_by_order_ref_unique(const std::string& order_ref) const {
+const dztrader::OrderId* OrderRefMap::find_by_order_ref_unique(const std::string& order_ref) const {
     const std::string key_ref = normalize_order_ref(order_ref);
-    const DzOrderId* found = nullptr;
+    const dztrader::OrderId* found = nullptr;
     for (const auto& [key, id] : ref_to_id_) {
         if (key.order_ref != key_ref) {
             continue;
@@ -192,12 +192,13 @@ const DzOrderId* OrderRefMap::find_by_order_ref_unique(const std::string& order_
     return found;
 }
 
-const std::vector<CancelContext>* OrderRefMap::find_cancel_contexts(DzOrderId order_id) const {
+const std::vector<CancelContext>* OrderRefMap::find_cancel_contexts(
+    dztrader::OrderId order_id) const {
     auto it = id_to_ctx_.find(order_id);
     return (it != id_to_ctx_.end()) ? &it->second : nullptr;
 }
 
-const CancelContext* OrderRefMap::find_cancel_context(DzOrderId order_id,
+const CancelContext* OrderRefMap::find_cancel_context(dztrader::OrderId order_id,
                                                       const std::string& order_ref) const {
     auto it = id_to_ctx_.find(order_id);
     if (it == id_to_ctx_.end()) {
@@ -213,7 +214,7 @@ const CancelContext* OrderRefMap::find_cancel_context(DzOrderId order_id,
     return nullptr;
 }
 
-void OrderRefMap::insert_cancel_context(DzOrderId order_id, const CancelContext& ctx) {
+void OrderRefMap::insert_cancel_context(dztrader::OrderId order_id, const CancelContext& ctx) {
     std::vector<CancelContext>& legs = id_to_ctx_[order_id];
     const std::string key = normalize_order_ref(ctx.order_ref);
     // leg 身份 = (父单, order_ref)：同父单 N 条 leg 各占一条；同 ref 重复登记只更新该 leg
@@ -227,7 +228,8 @@ void OrderRefMap::insert_cancel_context(DzOrderId order_id, const CancelContext&
     legs.push_back(ctx);
 }
 
-void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext& from_report) {
+void OrderRefMap::update_cancel_context(dztrader::OrderId order_id,
+                                        const CancelContext& from_report) {
     auto it = id_to_ctx_.find(order_id);
     if (it == id_to_ctx_.end()) {
         return;  // 未找到, 忽略 (该 leg 未登记；外部单首条回报由 insert_cancel_context 登记)
@@ -262,33 +264,36 @@ void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext&
     }
 }
 
-void OrderRefMap::insert_strategy(DzOrderId order_id, const std::string& strategy_id) {
+void OrderRefMap::insert_strategy(dztrader::OrderId order_id, const std::string& strategy_id) {
     id_to_strategy_[order_id] = strategy_id;
 }
 
-const std::string* OrderRefMap::find_strategy(DzOrderId order_id) const {
+const std::string* OrderRefMap::find_strategy(dztrader::OrderId order_id) const {
     auto it = id_to_strategy_.find(order_id);
     return (it != id_to_strategy_.end()) ? &it->second : nullptr;
 }
 
-void OrderRefMap::erase_strategy(DzOrderId order_id) { id_to_strategy_.erase(order_id); }
+void OrderRefMap::erase_strategy(dztrader::OrderId order_id) { id_to_strategy_.erase(order_id); }
 
-void OrderRefMap::insert_parent_effect(DzOrderId order_id, DzPositionEffect effect) {
+void OrderRefMap::insert_parent_effect(dztrader::OrderId order_id,
+                                       dztrader::PositionEffect effect) {
     // 只在 AUTO 时登记：显式标志的父单与 leg 开平本来就相同，存一份只会造出「哪份是真相」
     // 的歧义（见头文件注释）。
-    if (effect != DZ_POSITION_EFFECT_AUTO) {
+    if (effect != dztrader::PositionEffect::Auto) {
         id_to_parent_effect_.erase(order_id);
         return;
     }
     id_to_parent_effect_[order_id] = effect;
 }
 
-const DzPositionEffect* OrderRefMap::find_parent_effect(DzOrderId order_id) const {
+const dztrader::PositionEffect* OrderRefMap::find_parent_effect(dztrader::OrderId order_id) const {
     auto it = id_to_parent_effect_.find(order_id);
     return (it != id_to_parent_effect_.end()) ? &it->second : nullptr;
 }
 
-void OrderRefMap::erase_parent_effect(DzOrderId order_id) { id_to_parent_effect_.erase(order_id); }
+void OrderRefMap::erase_parent_effect(dztrader::OrderId order_id) {
+    id_to_parent_effect_.erase(order_id);
+}
 
 void OrderRefMap::clear() noexcept {
     ref_to_id_.clear();
@@ -411,8 +416,10 @@ bool replay_external_only_alarm(bool in_replay,
 
 bool trading_day_usable(int32_t days_since_epoch) noexcept {
     // INT32_MIN 是 OnTdRspUserLoginField::days_since_epoch 的「解析失败」哨兵
-    // (td_events.h), 由 TdSpi::OnRspUserLogin 在 parse_ctp_date 返回 DZ_DATE_NA 时保留.
-    // 0 是 DZ_DATE_NA 且业务上不存在 1970 年的真实交易日, 同样视为不可用.
+    // (td_events.h), 由 TdSpi::OnRspUserLogin 在 parse_ctp_date 返回
+    // dztrader::Date::INVALID.days_since_epoch() 时保留. 0 是
+    // dztrader::Date::INVALID.days_since_epoch() 且业务上不存在 1970 年的真实交易日,
+    // 同样视为不可用.
     return days_since_epoch != std::numeric_limits<int32_t>::min() && days_since_epoch > 0;
 }
 
@@ -454,8 +461,8 @@ std::string cross_day_logout_message(ReportTradingDayVerdict verdict,
                                      int32_t session_day,
                                      const char* report_day) {
     const std::string raw = report_day != nullptr ? report_day : "";
-    // 会话交易日可读化: <=0 是 DZ_DATE_NA / 哨兵 (SessionUnknown 分支), 不引用具体日期,
-    // 免得把 0 渲染成 1970-01-01 这种假证据.
+    // 会话交易日可读化: <=0 是 dztrader::Date::INVALID.days_since_epoch() / 哨兵 (SessionUnknown
+    // 分支), 不引用具体日期, 免得把 0 渲染成 1970-01-01 这种假证据.
     const std::string session_text = trading_day_usable(session_day)
                                          ? dztrader::Date{session_day}.to_string("%Y%m%d")
                                          : std::string("未知");
@@ -782,7 +789,7 @@ std::string order_rejected_message(std::string_view display_name,
 std::string order_failed_message(std::string_view display_name,
                                  std::string_view account_id,
                                  std::string_view instrument_id,
-                                 DzOrderId order_id,
+                                 dztrader::OrderId order_id,
                                  std::string_view order_ref,
                                  std::string_view reason) {
     std::string message = std::format("下单失败：账户 {}", display_name);

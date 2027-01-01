@@ -9,11 +9,11 @@
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/encoding.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/td_account_ops.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_persist_records.h"
 #include "td/td_query_lane.h"
@@ -26,7 +26,7 @@ AccountSession::AccountSession(std::string account_id,
                                PersistWriters persist_writers,
                                const TdMpmcQueuePtr& event_queue,
                                dztrader::core::TimerQueue& timer_queue,
-                               std::function<void(DzAccountState)> account_state_cb,
+                               std::function<void(dztrader::AccountState)> account_state_cb,
                                AccountSeqAllocator* seq_allocator,
                                AccountNotifyFn notify,
                                TraderApiFactory api_factory)
@@ -256,22 +256,23 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
 // 业务接口
 // ============================================================================
 
-void AccountSession::place_order(const DzOrderReq& req) {
+void AccountSession::place_order(const dztrader::OrderReq& req) {
     // 实现位于 OrderManager（#979）；本入口薄转发并传入组合根的 position_book_。
     order_manager_.place_order(req, position_book_);
 }
 
-CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
+CancelOutcome AccountSession::cancel_order(dztrader::OrderId order_id) {
     // 实现位于 OrderManager（#979）；本入口薄转发。
     return order_manager_.cancel_order(order_id);
 }
 
-AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId order_id) {
+AccountSession::CancelSendResult AccountSession::cancel_parent_legs(dztrader::OrderId order_id) {
     // 实现位于 OrderManager（#979）；本入口薄转发。
     return order_manager_.cancel_parent_legs(order_id);
 }
 
-void AccountSession::record_cancel_sent(DzOrderId order_id, const CancelSendResult& result) {
+void AccountSession::record_cancel_sent(dztrader::OrderId order_id,
+                                        const CancelSendResult& result) {
     // 实现位于 OrderManager（#979）；本入口薄转发。
     order_manager_.record_cancel_sent(order_id, result);
 }
@@ -360,7 +361,7 @@ void AccountSession::on_rsp_qry_order(const OnRspQryOrderField& f) {
 
 // === on_rsp_qry_trading_account: 资金查询响应 ===
 // Task 6 (spec §4.2 查询链路响应侧 2003 写端 + 登录收尾):
-// to_dz_trading_account -> seq 分配 -> 推 DZ_FRAME_TRADING_ACCOUNT -> persist.
+// to_dz_trading_account -> seq 分配 -> 推 dztrader::FRAME_TRADING_ACCOUNT -> persist.
 // is_last/失败驱动登录收尾状态机 (资金查询完成).
 void AccountSession::apply_trading_account_row(const CThostFtdcTradingAccountField& row,
                                                TradingAccountWriteSource source) {
@@ -378,9 +379,9 @@ void AccountSession::apply_trading_account_row(const CThostFtdcTradingAccountFie
             account_id_);
         return;
     }
-    DzTradingAccount acct = to_dz_trading_account(row, account_id_, trading_day_);
+    dztrader::TradingAccount acct = to_dz_trading_account(row, account_id_, trading_day_);
     acct.seq = ++seq_counter_;
-    platform::write_struct(event_writer_, DZ_FRAME_TRADING_ACCOUNT, acct);
+    platform::write_struct(event_writer_, dztrader::FRAME_TRADING_ACCOUNT, acct);
     persist_.persist_trading_account(acct);
     if (source == TradingAccountWriteSource::kRuntime) {
         SPDLOG_INFO("td runtime fund refresh | account={} balance={} available={} seq={}",
@@ -573,7 +574,7 @@ void AccountSession::apply_fund_dirty() {
 
 // === 出入金（契约 td-account-ops「出入金」/ #932） ===
 
-std::string AccountSession::request_transfer(const platform::DzTransferReq& req) {
+std::string AccountSession::request_transfer(const platform::TransferReq& req) {
     return fund_ops_.request_transfer(req);
 }
 
@@ -809,7 +810,7 @@ void AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual(
 
 // === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
 
-std::string AccountSession::request_bank_balance(const platform::DzBankBalanceReq& req) {
+std::string AccountSession::request_bank_balance(const platform::BankBalanceReq& req) {
     return fund_ops_.request_bank_balance(req);
 }
 
@@ -874,7 +875,7 @@ void AccountSession::on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFut
 
 // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
 
-std::string AccountSession::request_password_update(const platform::DzPasswordUpdateReq& req) {
+std::string AccountSession::request_password_update(const platform::PasswordUpdateReq& req) {
     return fund_ops_.request_password_update(req);
 }
 

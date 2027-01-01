@@ -131,10 +131,10 @@ struct StrategyConsoleConfigParseResult {
 
 /// 解析并校验 strategy_console 配置对象（四字段全量必填、均为正整数；
 /// cleanup_interval_sec 低于 kMinCleanupIntervalSec 时钳为 60）。
-/// 契约 process「strategy_console 配置段」与 DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG。
+/// 契约 process「strategy_console 配置段」与 dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG。
 StrategyConsoleConfigParseResult parse_strategy_console_config(const nlohmann::json& payload);
 
-/// 生效配置 → 全量四字段 JSON 对象（DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG payload）。
+/// 生效配置 → 全量四字段 JSON 对象（dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG payload）。
 nlohmann::json strategy_console_config_json(const platform::StrategyConsoleConfig& config);
 
 /// 原子持久化 strategy_console 段（只写四字段，保留其它 section；失败抛 std::runtime_error）。

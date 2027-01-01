@@ -5,7 +5,7 @@
 #include <dztrader/api.h>
 #include <dztrader/db/database.h>
 #include <dztrader/date_time/date.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/instrument_import.h>
 #include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
@@ -35,7 +35,7 @@ class DbInstrumentsTest : public ::testing::Test {
 protected:
     std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string market_db_path_;
-    DzDatabase* db_ = nullptr;
+    dztrader::Database* db_ = nullptr;
 
     void SetUp() override {
         home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_strategy_db_instruments");
@@ -44,7 +44,7 @@ protected:
         market_db_path_ = (db_dir / "market.db").string();
 
         {
-            auto database = dztrader::db::Database::open(
+            auto database = dztrader::db::DatabaseBackend::open(
                 dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
                 dztrader::db::market_schemas());
             database->migrate();
@@ -70,14 +70,14 @@ protected:
 
     /// 往行情库追加合约行（生产同路径；独立连接，写完即关）
     void write_instruments(std::span<const dztrader::marketstore::InstrumentRecord> records) {
-        auto database = dztrader::db::Database::open(
+        auto database = dztrader::db::DatabaseBackend::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
             dztrader::db::market_schemas());
         auto session = database->session();
         dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
     }
 
-    /// 全字段记录（值回读断言基准；日期为 DzDate 纪元天数）。
+    /// 全字段记录（值回读断言基准；日期为 dztrader::Date 纪元天数）。
     static dztrader::marketstore::InstrumentRecord make_record(const std::string& instrument_id) {
         dztrader::marketstore::InstrumentRecord r{};
         r.instrument_id = instrument_id;
@@ -99,13 +99,13 @@ protected:
         const std::string& instrument_id) {
         dztrader::marketstore::InstrumentRecord r = make_record(instrument_id);
         r.product_class = "option";
-        r.option_type = DZ_OPTION_CALL;
+        r.option_type = static_cast<int32_t>(dztrader::OptionType::Call);
         r.option_strike = 4800.0;
         r.underlying_id = "SR509";
         return r;
     }
 
-    /// 哨兵记录: `DzDate` NA=0、C 类空串、非期权。
+    /// 哨兵记录: `dztrader::Date` NA=0、C 类空串、非期权。
     static dztrader::marketstore::InstrumentRecord make_sentinel_record(
         const std::string& instrument_id) {
         dztrader::marketstore::InstrumentRecord r = make_record(instrument_id);
@@ -120,7 +120,7 @@ protected:
     }
 
     /// 列名 -> 首列索引; 未找到返回列数 (越界哨兵)
-    static uint32_t column_index(DzResultSet* rs, const std::string& name) {
+    static uint32_t column_index(dztrader::ResultSet* rs, const std::string& name) {
         for (uint32_t i = 0; i < dz_resultset_column_count(rs); ++i) {
             if (name == dz_resultset_column_name(rs, i)) {
                 return i;
@@ -131,7 +131,7 @@ protected:
 };
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
-    DzResultSet* rs = dz_db_query_instruments(db_, nullptr, nullptr);
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, nullptr);
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(14u, dz_resultset_column_count(rs));
@@ -169,11 +169,16 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
 
     // 类型映射三支: TEXT->STRING、INTEGER->INT64、REAL->FLOAT64。DB schema v2 的 instruments
     // 没有 INTEGER 列；option_type 是 TEXT（`"call"`/`"put"`），不是 INT64。
-    EXPECT_EQ(DZ_COL_TYPE_STRING, dz_resultset_column_type(rs, instrument_id));
-    EXPECT_EQ(DZ_COL_TYPE_STRING, dz_resultset_column_type(rs, product_class));
-    EXPECT_EQ(DZ_COL_TYPE_STRING, dz_resultset_column_type(rs, option_type));
-    EXPECT_EQ(DZ_COL_TYPE_FLOAT64, dz_resultset_column_type(rs, contract_size));
-    EXPECT_EQ(DZ_COL_TYPE_FLOAT64, dz_resultset_column_type(rs, price_tick));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::String),
+              dz_resultset_column_type(rs, instrument_id));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::String),
+              dz_resultset_column_type(rs, product_class));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::String),
+              dz_resultset_column_type(rs, option_type));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::Float64),
+              dz_resultset_column_type(rs, contract_size));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::Float64),
+              dz_resultset_column_type(rs, price_tick));
 
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("rb2601", dz_resultset_get_string(rs, instrument_id));
@@ -192,7 +197,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
     EXPECT_TRUE(dz_resultset_is_null(rs, underlying_id));
     EXPECT_STREQ("2025-09-15T08:00:00Z", dz_resultset_get_string(rs, updated_at));
 
-    // 哨兵行: DzDate NA -> 文本哨兵 (绝不落 1970-01-01)；C 类空串 -> NULL。
+    // 哨兵行: dztrader::Date NA -> 文本哨兵 (绝不落 1970-01-01)；C 类空串 -> NULL。
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("rb2605", dz_resultset_get_string(rs, instrument_id));
     EXPECT_TRUE(dz_resultset_is_null(rs, instrument_name));
@@ -213,11 +218,11 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
         write_instruments(records);
     }
 
-    DzResultSet* rs =
+    dztrader::ResultSet* rs =
         dz_db_query_instruments(db_, "SR509C4800", "option_type,option_strike,underlying_id");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_TRUE(dz_resultset_next(rs));
-    EXPECT_EQ(DZ_COL_TYPE_STRING, dz_resultset_column_type(rs, 0));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::String), dz_resultset_column_type(rs, 0));
     EXPECT_STREQ("call", dz_resultset_get_string(rs, 0));
     EXPECT_DOUBLE_EQ(4800.0, dz_resultset_get_float64(rs, 1));
     EXPECT_STREQ("SR509", dz_resultset_get_string(rs, 2));
@@ -227,12 +232,12 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
 TEST_F(DbInstrumentsTest, QueryInstrumentsPutOptionType) {
     {
         dztrader::marketstore::InstrumentRecord record = make_option_record("SR509P4800");
-        record.option_type = DZ_OPTION_PUT;
+        record.option_type = static_cast<int32_t>(dztrader::OptionType::Put);
         const std::vector<dztrader::marketstore::InstrumentRecord> records{record};
         write_instruments(records);
     }
 
-    DzResultSet* rs = dz_db_query_instruments(db_, "SR509P4800", "option_type");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, "SR509P4800", "option_type");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("put", dz_resultset_get_string(rs, 0));
@@ -240,7 +245,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsPutOptionType) {
 }
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsProjection) {
-    DzResultSet* rs = dz_db_query_instruments(db_, nullptr, "price_tick,instrument_id");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, "price_tick,instrument_id");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(2u, dz_resultset_column_count(rs));
     EXPECT_STREQ("price_tick", dz_resultset_column_name(rs, 0));
@@ -253,17 +258,17 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsProjection) {
 }
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsUnknownField) {
-    DzResultSet* rs = dz_db_query_instruments(db_, nullptr, "no_such_field");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, "no_such_field");
     EXPECT_EQ(nullptr, rs);
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
     EXPECT_NE(std::string::npos, std::string(dz_errmsg()).find("no_such_field"));
 }
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsDuplicateField) {
     // 逗号后空格一并覆盖 parse_fields 的 trim 行为
-    DzResultSet* rs = dz_db_query_instruments(db_, nullptr, "price_tick, price_tick");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, "price_tick, price_tick");
     EXPECT_EQ(nullptr, rs);
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
     EXPECT_NE(std::string::npos, std::string(dz_errmsg()).find("price_tick"));
 }
 
@@ -291,15 +296,15 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsRemovedFieldsRejected) {
                               "underlying_multiple",
                               "update_day",
                               "gateway"}) {
-        DzResultSet* rs = dz_db_query_instruments(db_, nullptr, field);
+        dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, field);
         EXPECT_EQ(nullptr, rs) << field;
-        EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode()) << field;
+        EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode()) << field;
         EXPECT_NE(std::string::npos, std::string(dz_errmsg()).find(field)) << field;
     }
 }
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsFilterById) {
-    DzResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_TRUE(dz_resultset_next(rs));
@@ -310,21 +315,21 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsFilterById) {
 
 // 契约 instrument §7: 无匹配行 = 空结果集 (非错误), 列元信息仍按请求顺序/类型填充。
 TEST_F(DbInstrumentsTest, QueryInstrumentsFilterByIdNoMatch) {
-    DzResultSet* rs = dz_db_query_instruments(db_, "rb9999", "price_tick,instrument_id");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, "rb9999", "price_tick,instrument_id");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(2u, dz_resultset_column_count(rs));
     EXPECT_STREQ("price_tick", dz_resultset_column_name(rs, 0));
     EXPECT_STREQ("instrument_id", dz_resultset_column_name(rs, 1));
-    EXPECT_EQ(DZ_COL_TYPE_FLOAT64, dz_resultset_column_type(rs, 0));
-    EXPECT_EQ(DZ_COL_TYPE_STRING, dz_resultset_column_type(rs, 1));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::Float64), dz_resultset_column_type(rs, 0));
+    EXPECT_EQ(static_cast<int8_t>(dztrader::ColumnType::String), dz_resultset_column_type(rs, 1));
     EXPECT_FALSE(dz_resultset_next(rs));
     dz_resultset_close(rs);
 }
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsEmptyFilterAllSorted) {
     // 空串 instrument_id/fields 等价 NULL: 全量、全部承诺列
-    DzResultSet* rs = dz_db_query_instruments(db_, "", "");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, "", "");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(14u, dz_resultset_column_count(rs));
     EXPECT_STREQ("instrument_id", dz_resultset_column_name(rs, 0));
@@ -339,7 +344,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsEmptyFilterAllSorted) {
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsCommaOnlyFieldsReturnsAll) {
     // 只有分隔符: 空段逐项跳过, 解析结果为空 -> 与 NULL/"" 等价, 返回全部 14 列
-    DzResultSet* rs = dz_db_query_instruments(db_, nullptr, ",");
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, nullptr, ",");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(14u, dz_resultset_column_count(rs));
@@ -356,16 +361,16 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsFailsWhenMarketDbMissing) {
     std::filesystem::remove(market_db_path_, ec);
     ASSERT_EQ(ec.value(), 0) << ec.message();
 
-    DzResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
+    dztrader::ResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
     EXPECT_EQ(nullptr, rs) << "a missing market db must not masquerade as an empty result";
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
 }
 
 /// AC（#645 的既有约定）：句柄为 NULL 是参数错误，不是数据源不可用。
 TEST_F(DbInstrumentsTest, QueryInstrumentsNullHandleIsInvalidParam) {
-    DzResultSet* rs = dz_db_query_instruments(nullptr, "rb2601", nullptr);
+    dztrader::ResultSet* rs = dz_db_query_instruments(nullptr, "rb2601", nullptr);
     EXPECT_EQ(nullptr, rs);
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
 }
 
 /// AC（#856）：证券行经第三方导入路径落库（`product_id` 正常排除为 NULL）后，读端仍能按
@@ -395,8 +400,8 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsFindsImportedSecurityRowWithNullProduc
         ASSERT_EQ(summary.counts.reject, 0);
     }
 
-    DzResultSet* rs = dz_db_query_instruments(db_, "600000.SSE",
-                                              "instrument_id,exchange_id,product_class,product_id");
+    dztrader::ResultSet* rs = dz_db_query_instruments(
+        db_, "600000.SSE", "instrument_id,exchange_id,product_class,product_id");
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("600000.SSE", dz_resultset_get_string(rs, 0));

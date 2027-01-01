@@ -4,7 +4,7 @@
 
 #include <dztrader/core/env.h>
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <boost/process/v2/environment.hpp>
 
@@ -90,7 +90,7 @@ TEST(EnvTest, SetInvalidKeyThrows) {
         env::set("A=B", "v");
         FAIL() << "expected Exception for invalid key";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SYSTEM);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::System);
         EXPECT_NE(std::string(e.what()).find("A=B"), std::string::npos);
     }
 }
@@ -100,7 +100,7 @@ TEST(EnvTest, UnsetInvalidKeyThrows) {
         env::unset("A=B");
         FAIL() << "expected Exception for invalid key";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_SYSTEM);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::System);
         EXPECT_NE(std::string(e.what()).find("A=B"), std::string::npos);
     }
 }

@@ -3,14 +3,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <thread>
 
@@ -45,7 +45,7 @@ protected:
 
     static constexpr uint32_t test_data_size = 56;
 
-    static void write_test_frame(SingleWriter& writer, DzFrameType frame_type) {
+    static void write_test_frame(SingleWriter& writer, dztrader::FrameType frame_type) {
         std::byte* payload = writer.open_frame(frame_type, test_data_size);
         ASSERT_NE(payload, nullptr);
         std::memset(payload, 0xAB, test_data_size);
@@ -65,14 +65,14 @@ TEST_F(ReaderTest, ReaderReadsWrittenFrame) {
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
 
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
-    EXPECT_EQ(hdr->frame_size, sizeof(DzFrameHeader) + test_data_size);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
+    EXPECT_EQ(hdr->frame_size, sizeof(dztrader::FrameHeader) + test_data_size);
 }
 
 TEST_F(ReaderTest, ReaderReadsMultipleFrames) {
@@ -82,13 +82,13 @@ TEST_F(ReaderTest, ReaderReadsMultipleFrames) {
 
     const int num_frames = 5;
     for (int i = 0; i < num_frames; i++) {
-        write_test_frame(writer, DZ_FRAME_TICK);
+        write_test_frame(writer, dztrader::FRAME_TICK);
     }
 
     int count = 0;
     while (auto* frame = reader.next_frame()) {
-        const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-        EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+        const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+        EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
         count++;
     }
     EXPECT_EQ(count, num_frames);
@@ -98,17 +98,17 @@ TEST_F(ReaderTest, ReaderOnlyReadsNewDataAfterCreation) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
     EXPECT_EQ(reader.next_frame(), nullptr);
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
 }
 
 TEST_F(ReaderTest, ReaderCrossPageBoundary) {
@@ -119,7 +119,7 @@ TEST_F(ReaderTest, ReaderCrossPageBoundary) {
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
     while (meta->next_write_pos()->load() <= page_size) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, test_data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, test_data_size);
         if (!payload) break;
         std::memset(payload, 0xAB, test_data_size);
         writer.close_frame();
@@ -129,8 +129,8 @@ TEST_F(ReaderTest, ReaderCrossPageBoundary) {
 
     int count = 0;
     while (auto* frame = reader.next_frame()) {
-        const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-        EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+        const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+        EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
         count++;
     }
     EXPECT_EQ(count, frames_written);
@@ -149,7 +149,7 @@ TEST_F(ReaderTest, NextFrameBlockingRead) {
         // 100ms 是测试输入（让 reader 先进入等待），不是同步原语；
         // 下方用 wait_for 返回值 + 时间下界验证确实阻塞。
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, test_data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, test_data_size);
         if (payload != nullptr) {
             std::memset(payload, 0xAB, test_data_size);
             writer.close_frame();
@@ -170,8 +170,8 @@ TEST_F(ReaderTest, NextFrameBlockingRead) {
     ASSERT_TRUE(write_ok.load());
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
 }
 
 TEST_F(ReaderTest, ReaderSkipsInitialInvalidFill) {
@@ -180,29 +180,29 @@ TEST_F(ReaderTest, ReaderSkipsInitialInvalidFill) {
 
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_NE(hdr->frame_type, DZ_FRAME_INVALID_FILL);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_NE(hdr->frame_type, dztrader::FRAME_INVALID_FILL);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
 }
 
 TEST_F(ReaderTest, MultipleSubscribersIndependentReadPosition) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     Reader late_reader = Reader::create(meta, channel_name_ + ".test_reader");
     EXPECT_EQ(late_reader.next_frame(), nullptr);
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
     auto* frame = late_reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
 }
 
 TEST_F(ReaderTest, CrossPageInvalidFillSkipped) {
@@ -213,7 +213,7 @@ TEST_F(ReaderTest, CrossPageInvalidFillSkipped) {
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
     while (meta->next_write_pos()->load() <= page_size) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, test_data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, test_data_size);
         if (!payload) break;
         std::memset(payload, 0xAB, test_data_size);
         writer.close_frame();
@@ -223,8 +223,8 @@ TEST_F(ReaderTest, CrossPageInvalidFillSkipped) {
 
     int valid_frames = 0;
     while (auto* frame = reader.next_frame()) {
-        const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-        EXPECT_NE(hdr->frame_type, DZ_FRAME_INVALID_FILL);
+        const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+        EXPECT_NE(hdr->frame_type, dztrader::FRAME_INVALID_FILL);
         valid_frames++;
     }
     EXPECT_EQ(valid_frames, frames_written);
@@ -234,7 +234,7 @@ TEST_F(ReaderTest, ReadPositionInitializesAtWritePosition) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     uint64_t write_pos = meta->next_write_pos()->load();
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
@@ -246,7 +246,7 @@ TEST_F(ReaderTest, ReadPositionAdvancesAfterRead) {
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
-    write_test_frame(writer, DZ_FRAME_TICK);
+    write_test_frame(writer, dztrader::FRAME_TICK);
 
     uint64_t pos_before = reader.read_position();
     auto* frame = reader.next_frame();
@@ -264,7 +264,7 @@ TEST_F(ReaderTest, CurrentPageIdUpdatesAfterCrossPage) {
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
     while (meta->next_write_pos()->load() <= page_size) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, test_data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, test_data_size);
         if (!payload) break;
         std::memset(payload, 0xAB, test_data_size);
         writer.close_frame();
@@ -284,7 +284,7 @@ TEST_F(ReaderTest, NextFrameRawPointerParseable) {
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xEF, data_size);
     writer.close_frame();
@@ -292,11 +292,11 @@ TEST_F(ReaderTest, NextFrameRawPointerParseable) {
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
 
-    const auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
-    EXPECT_EQ(hdr->frame_size, sizeof(DzFrameHeader) + data_size);
+    const auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
+    EXPECT_EQ(hdr->frame_size, sizeof(dztrader::FrameHeader) + data_size);
 
-    auto* payload_ptr = frame + sizeof(DzFrameHeader);
+    auto* payload_ptr = frame + sizeof(dztrader::FrameHeader);
     for (uint32_t i = 0; i < data_size; i++) {
         EXPECT_EQ(payload_ptr[i], static_cast<std::byte>(0xEF));
     }

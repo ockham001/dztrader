@@ -10,7 +10,7 @@
 #include <dztrader/shm/writer.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 
 #include "test_ipc_util.h"
@@ -53,12 +53,13 @@ TEST_F(WriterTest, SingleWriterWriteSingleFrame) {
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
-    uint64_t expected_pos = sizeof(DzFrameHeader) + sizeof(DzFrameHeader) + data_size;
+    uint64_t expected_pos =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader) + data_size;
     EXPECT_EQ(meta->next_write_pos()->load(), expected_pos);
 }
 
@@ -67,12 +68,13 @@ TEST_F(WriterTest, MultiWriterWriteSingleFrame) {
     MultiWriter writer = MultiWriter::create(meta, "gw.test");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_ORDER_REPORT, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_ORDER_REPORT, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
-    uint64_t expected_pos = sizeof(DzFrameHeader) + sizeof(DzFrameHeader) + data_size;
+    uint64_t expected_pos =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader) + data_size;
     EXPECT_EQ(meta->next_write_pos()->load(), expected_pos);
 }
 
@@ -83,14 +85,14 @@ TEST_F(WriterTest, SingleWriterWriteMultipleFrames) {
     constexpr uint32_t data_size = 56;
     constexpr int num_frames = 10;
     for (int i = 0; i < num_frames; i++) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         ASSERT_NE(payload, nullptr);
         std::memset(payload, 0xAB, data_size);
         writer.close_frame();
     }
 
     uint64_t expected_pos =
-        sizeof(DzFrameHeader) + (sizeof(DzFrameHeader) + data_size) * num_frames;
+        sizeof(dztrader::FrameHeader) + (sizeof(dztrader::FrameHeader) + data_size) * num_frames;
     EXPECT_EQ(meta->next_write_pos()->load(), expected_pos);
 }
 
@@ -102,7 +104,7 @@ TEST_F(WriterTest, SingleWriterCrossPageBoundary) {
     int frames_written = 0;
     uint64_t page_size = 1 * MB;
     while (meta->next_write_pos()->load() <= page_size) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         if (!payload) break;
         std::memset(payload, 0xAB, data_size);
         writer.close_frame();
@@ -118,7 +120,7 @@ TEST_F(WriterTest, OpenFrameRejectsNonAlignedFrameSize) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    EXPECT_EQ(writer.open_frame(DZ_FRAME_TICK, 52), nullptr);
+    EXPECT_EQ(writer.open_frame(dztrader::FRAME_TICK, 52), nullptr);
 }
 
 TEST_F(WriterTest, PayloadDataIntegrity) {
@@ -127,18 +129,18 @@ TEST_F(WriterTest, PayloadDataIntegrity) {
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xCD, data_size);
     writer.close_frame();
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
-    EXPECT_EQ(hdr->frame_size, sizeof(DzFrameHeader) + data_size);
+    auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
+    EXPECT_EQ(hdr->frame_size, sizeof(dztrader::FrameHeader) + data_size);
 
-    const auto* payload_data = static_cast<const std::byte*>(frame) + sizeof(DzFrameHeader);
+    const auto* payload_data = static_cast<const std::byte*>(frame) + sizeof(dztrader::FrameHeader);
     for (uint32_t i = 0; i < data_size; i++) {
         EXPECT_EQ(payload_data[i], static_cast<std::byte>(0xCD));
     }
@@ -164,11 +166,11 @@ TEST_F(WriterTest, OpenFrameAcceptsZeroDataSize) {
     auto meta = std::make_shared<ChannelMeta>(ChannelMeta::open_or_create(make_config()));
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, 0);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, 0);
     ASSERT_NE(payload, nullptr);
     writer.close_frame();
 
-    uint64_t expected_pos = sizeof(DzFrameHeader) + sizeof(DzFrameHeader);
+    uint64_t expected_pos = sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader);
     EXPECT_EQ(meta->next_write_pos()->load(), expected_pos);
 }
 
@@ -177,12 +179,13 @@ TEST_F(WriterTest, SingleWriterWritePositionAfterWrite) {
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
-    uint64_t expected_pos = sizeof(DzFrameHeader) + sizeof(DzFrameHeader) + data_size;
+    uint64_t expected_pos =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader) + data_size;
     EXPECT_EQ(writer.write_position(), expected_pos);
 }
 
@@ -191,13 +194,14 @@ TEST_F(WriterTest, SingleWriterPageIdAndOffsetAfterWrite) {
     SingleWriter writer = SingleWriter::create(meta, "gw.test");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
     EXPECT_EQ(writer.current_page_id(), 0u);
-    uint32_t expected_offset = sizeof(DzFrameHeader) + sizeof(DzFrameHeader) + data_size;
+    uint32_t expected_offset =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader) + data_size;
     EXPECT_EQ(writer.offset_in_page(), expected_offset);
 }
 
@@ -207,15 +211,15 @@ TEST_F(WriterTest, NormalFrameIsNotPadding) {
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_NE(hdr->frame_type, DZ_FRAME_INVALID_FILL);
+    auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_NE(hdr->frame_type, dztrader::FRAME_INVALID_FILL);
 }
 
 TEST_F(WriterTest, AccessorsUnchangedAfterAlignmentRejection) {
@@ -226,7 +230,7 @@ TEST_F(WriterTest, AccessorsUnchangedAfterAlignmentRejection) {
     uint64_t page_id_before = writer.current_page_id();
     uint32_t offset_before = writer.offset_in_page();
 
-    EXPECT_EQ(writer.open_frame(DZ_FRAME_TICK, 52), nullptr);
+    EXPECT_EQ(writer.open_frame(dztrader::FRAME_TICK, 52), nullptr);
 
     EXPECT_EQ(writer.write_position(), pos_before);
     EXPECT_EQ(writer.current_page_id(), page_id_before);
@@ -240,14 +244,14 @@ TEST_F(WriterTest, AccessorsAccumulateAcrossMultipleWrites) {
     constexpr uint32_t data_size = 56;
     constexpr int num_frames = 5;
     for (int i = 0; i < num_frames; i++) {
-        std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         ASSERT_NE(payload, nullptr);
         std::memset(payload, 0xAB, data_size);
         writer.close_frame();
     }
 
     uint64_t expected_pos =
-        sizeof(DzFrameHeader) + (sizeof(DzFrameHeader) + data_size) * num_frames;
+        sizeof(dztrader::FrameHeader) + (sizeof(dztrader::FrameHeader) + data_size) * num_frames;
     EXPECT_EQ(writer.write_position(), expected_pos);
     EXPECT_EQ(writer.current_page_id(), expected_pos / (1 * MB));
     EXPECT_EQ(writer.offset_in_page(), static_cast<uint32_t>(expected_pos % (1 * MB)));
@@ -258,12 +262,13 @@ TEST_F(WriterTest, MultiWriterAccessorsAfterWrite) {
     MultiWriter writer = MultiWriter::create(meta, "gw.test");
 
     constexpr uint32_t data_size = 56;
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
     ASSERT_NE(payload, nullptr);
     std::memset(payload, 0xAB, data_size);
     writer.close_frame();
 
-    uint64_t expected_pos = sizeof(DzFrameHeader) + sizeof(DzFrameHeader) + data_size;
+    uint64_t expected_pos =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::FrameHeader) + data_size;
     EXPECT_EQ(writer.write_position(), expected_pos);
     EXPECT_EQ(writer.current_page_id(), 0u);
     EXPECT_EQ(writer.offset_in_page(), static_cast<uint32_t>(expected_pos));
@@ -281,7 +286,7 @@ TEST_F(WriterTest, MultiWriterWritesToStalePageAfterOtherWriterCrossPage) {
     constexpr uint32_t data_size = 56;  // 整帧 64 字节
     const uint64_t page_size = 1 * MB;
 
-    auto write_frame = [](MultiWriter& w, DzFrameType type) {
+    auto write_frame = [](MultiWriter& w, dztrader::FrameType type) {
         std::byte* payload = w.open_frame(type, data_size);
         ASSERT_NE(payload, nullptr);
         std::memset(payload, 0xAB, data_size);
@@ -289,18 +294,18 @@ TEST_F(WriterTest, MultiWriterWritesToStalePageAfterOtherWriterCrossPage) {
     };
 
     // A 在页 0 写一帧
-    write_frame(writer_a, DZ_FRAME_PRELOAD_EVENT_SHM);
+    write_frame(writer_a, dztrader::FRAME_PRELOAD_EVENT_SHM);
 
     // B 连写直至跨入页 1
     int b_frames = 0;
     while (meta->next_write_pos()->load() <= page_size) {
-        write_frame(writer_b, DZ_FRAME_TICK);
+        write_frame(writer_b, dztrader::FRAME_TICK);
         ++b_frames;
         ASSERT_LT(b_frames, 20000) << "should have crossed page boundary long ago";
     }
 
     // A 再写一帧: 64 字节远小于页 1 剩余空间, 不触发跨界分支
-    write_frame(writer_a, DZ_FRAME_PRELOAD_EVENT_SHM);
+    write_frame(writer_a, dztrader::FRAME_PRELOAD_EVENT_SHM);
 
     // 读尽全部帧: 期望 1 + b_frames + 1 帧, 且读位置追平写位置
     int count = 0;
@@ -329,11 +334,11 @@ TEST_F(WriterTest, CrossProcessWriteRead) {
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
-    EXPECT_EQ(hdr->frame_size, sizeof(DzFrameHeader) + 56);
+    auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
+    EXPECT_EQ(hdr->frame_size, sizeof(dztrader::FrameHeader) + 56);
 
-    const auto* payload = static_cast<const std::byte*>(frame) + sizeof(DzFrameHeader);
+    const auto* payload = static_cast<const std::byte*>(frame) + sizeof(dztrader::FrameHeader);
     for (uint32_t i = 0; i < 56; i++) {
         EXPECT_EQ(payload[i], static_cast<std::byte>(0xAB));
     }
@@ -376,7 +381,7 @@ TEST_F(WriterTest, ProcessRestartAfterCrash) {
     {
         auto writer = MultiWriter::create(meta, "gw.test");
         constexpr uint32_t data_size = 56;
-        auto* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        auto* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         ASSERT_NE(payload, nullptr);
         std::memset(payload, 0xCD, data_size);
         writer.close_frame();
@@ -385,8 +390,8 @@ TEST_F(WriterTest, ProcessRestartAfterCrash) {
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
-    auto* hdr = reinterpret_cast<const DzFrameHeader*>(frame);
-    EXPECT_EQ(hdr->frame_type, DZ_FRAME_TICK);
+    auto* hdr = reinterpret_cast<const dztrader::FrameHeader*>(frame);
+    EXPECT_EQ(hdr->frame_type, dztrader::FRAME_TICK);
 }
 
 TEST(WriterCloseOldTest, CloseOldPagesUpdatesWriterIndex) {
@@ -410,8 +415,8 @@ TEST(WriterCloseOldTest, CloseOldPagesUpdatesWriterIndex) {
     // 写到跨入 page 1，close_old_pages 应把 writer index 抬到当前页 1
     int frames_written = 0;
     while (meta->next_write_pos()->load() <= 1 * MB) {
-        DzTick tick{};
-        ASSERT_TRUE(writer.write_frame(DZ_FRAME_TICK, tick));
+        dztrader::Tick tick{};
+        ASSERT_TRUE(writer.write_frame(dztrader::FRAME_TICK, tick));
         ASSERT_LT(++frames_written, 20000);
     }
     writer.close_old_pages();
@@ -470,7 +475,7 @@ TEST_F(WriterTest, OpenFrameRejectsFrameLargerThanPageSize) {
 
     const uint64_t nwp_before = meta->next_write_pos()->load();
     // data_size=1MB → pending=1MB+8 > 页, 对齐(8倍数)通过后命中超页拒绝
-    EXPECT_EQ(writer.open_frame(DZ_FRAME_TICK, 1 * MB), nullptr);
+    EXPECT_EQ(writer.open_frame(dztrader::FRAME_TICK, 1 * MB), nullptr);
     EXPECT_EQ(meta->next_write_pos()->load(), nwp_before);
 }
 
@@ -480,8 +485,8 @@ TEST_F(WriterTest, FrameExactlyPageSizeSucceeds) {
 
     // pending = (1MB-8)+8 = 恰好等于页大小: 等值边界通过超页拒绝检查。
     // 页首 8B 为通道头, 页剩余 1MB-8 容不下整页帧, 经填充跨入页 1 整页写入
-    constexpr uint32_t exact = static_cast<uint32_t>(1 * MB - sizeof(DzFrameHeader));
-    std::byte* payload = writer.open_frame(DZ_FRAME_TICK, exact);
+    constexpr uint32_t exact = static_cast<uint32_t>(1 * MB - sizeof(dztrader::FrameHeader));
+    std::byte* payload = writer.open_frame(dztrader::FRAME_TICK, exact);
     ASSERT_NE(payload, nullptr);
     writer.close_frame();
     EXPECT_EQ(meta->next_write_pos()->load(), 2 * MB);
@@ -494,20 +499,20 @@ TEST_F(WriterTest, PageAwareCapWriteSucceeds) {
     MultiWriter writer = MultiWriter::create(meta, "gw.test");
     Reader reader = Reader::create(meta, channel_name_ + ".test_reader");
 
-    constexpr uint32_t cap_len =
-        static_cast<uint32_t>(1 * MB - sizeof(DzFrameHeader) - sizeof(DzExtInstFrameHeader));
+    constexpr uint32_t cap_len = static_cast<uint32_t>(1 * MB - sizeof(dztrader::FrameHeader) -
+                                                       sizeof(dztrader::ExtInstFrameHeader));
     std::vector<std::byte> buf(cap_len);
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<std::byte>(i & 0xFF);
 
     const char* inst = "inst.cap";
-    ASSERT_TRUE(writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, inst, buf.data(), cap_len));
+    ASSERT_TRUE(writer.write_ext_inst_frame(dztrader::FRAME_UI_INPUT, inst, buf.data(), cap_len));
     writer.notify_subscribers();
     EXPECT_EQ(meta->next_write_pos()->load(), 2 * MB);
 
     auto* frame = reader.next_frame();
     ASSERT_NE(frame, nullptr);
     FrameView view(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_UI_INPUT);
+    EXPECT_EQ(view.type(), dztrader::FRAME_UI_INPUT);
     EXPECT_EQ(std::string_view(view.ext_inst_id()), inst);
     EXPECT_EQ(view.ext_inst_payload_size(), cap_len);
     EXPECT_EQ(std::memcmp(view.ext_inst_payload(), buf.data(), cap_len), 0);

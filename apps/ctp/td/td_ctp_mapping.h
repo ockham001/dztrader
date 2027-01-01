@@ -8,9 +8,9 @@
 
 #include <ThostFtdcUserApiStruct.h>
 
-#include <dztrader/core/core_struct.h>         // DzOrderReq
-#include <dztrader/data_type.h>                // DzOrderStatus/DzPriceType
-#include <dztrader/struct.h>                   // DzTradingAccount
+#include <dztrader/core/core_struct.h>         // dztrader::OrderReq
+#include <dztrader/types.h>                    // dztrader::OrderStatus/dztrader::PriceType
+#include <dztrader/structs.h>                  // dztrader::TradingAccount
 #include <dztrader/marketstore/instruments.h>  // marketstore::InstrumentRecord
 
 #include "td/td_account_session_pure.h"  // CancelContext (撤单定位字段)
@@ -85,11 +85,12 @@ void fill_account_id(char* field, std::size_t capacity, const std::string& accou
 // 纯函数: 时间/日期解析
 // ============================================================================
 
-/// 解析 CTP 时间 "HH:MM:SS" 为距午夜秒数. 失败返回 -1.
-int32_t parse_ctp_time(const char* hh_mm_ss) noexcept;
+/// 解析 CTP 时间 "HH:MM:SS" 为距午夜秒数. 失败返回 dztrader::Time::INVALID (-1).
+dztrader::Time parse_ctp_time(const char* hh_mm_ss) noexcept;
 
-/// 解析 CTP 日期 "YYYYMMDD" 为距纪元天数 (DzDate). 非法/空输入返回 DZ_DATE_NA (0).
-int32_t parse_ctp_date(const char* yyyymmdd) noexcept;
+/// 解析 CTP 日期 "YYYYMMDD" 为距纪元天数 (dztrader::Date). 非法/空输入返回 dztrader::Date::INVALID
+/// (0).
+dztrader::Date parse_ctp_date(const char* yyyymmdd) noexcept;
 
 // ============================================================================
 // 纯函数: 枚举映射
@@ -129,28 +130,28 @@ struct UnknownEnumSink {
     [[nodiscard]] bool empty() const noexcept { return count == 0; }
 };
 
-/// CTP ProductClass -> DZ_PRODUCT_* (未知暴露为 UNKNOWN, 不再伪装期货).
-/// 注意: 商品期权是 SpotOption('6') 而非 Options('2'); TAS('7') 单列 DZ_PRODUCT_TAS
+/// CTP ProductClass -> dztrader::ProductClass (未知暴露为 Unknown, 不再伪装期货).
+/// 注意: 商品期权是 SpotOption('6') 而非 Options('2'); TAS('7') 单列 dztrader::ProductClass::Tas
 /// (#581: AUTO 对 TAS 与「未识别」的拒单原因必须可区分), EFP('5')/MI('I') 仍暴露为 UNKNOWN.
 /// 会话层用它判定套利 / 组合合约 (ADR 0049 决策 6: 持仓行与成交不参与持仓统计).
 int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept;
 
-/// CTP OrderStatus -> DzOrderStatus 映射 (设计 §12.3).
-/// 未知状态返回 DZ_ORDER_UNKNOWN (不猜成任何真实状态: 猜成 SUBMITTING 会让委托永久停在
-/// 非终态、冻结持仓不释放), 并把原始字符登记到 `unknown`.
-DzOrderStatus STATUS_CTP2VT(char ctp_status, UnknownEnumSink* unknown = nullptr) noexcept;
+/// CTP OrderStatus -> dztrader::OrderStatus 映射 (设计 §12.3).
+/// 未知状态返回 dztrader::OrderStatus::Unknown (不猜成任何真实状态: 猜成 SUBMITTING
+/// 会让委托永久停在 非终态、冻结持仓不释放), 并把原始字符登记到 `unknown`.
+dztrader::OrderStatus STATUS_CTP2VT(char ctp_status, UnknownEnumSink* unknown = nullptr) noexcept;
 
-/// DzPriceType -> CTP 价格类型三元组. 不支持的类型返回 nullopt —— **绝不兜底**:
+/// dztrader::PriceType -> CTP 价格类型三元组. 不支持的类型返回 nullopt —— **绝不兜底**:
 /// 兜底等于把一张止损/询价单当普通限价单发给交易所.
-/// DZ_PRICE_LIMIT  -> LimitPrice + GFD + AnyVolume
-/// DZ_PRICE_MARKET -> AnyPrice  + IOC + AnyVolume
-/// DZ_PRICE_FAK    -> LimitPrice + IOC + MinVolume
-/// DZ_PRICE_FOK    -> LimitPrice + IOC + CV (MinVolume=VolumeTotalOriginal, 由 to_input_order_field
-/// 填)
+/// dztrader::PriceType::Limit  -> LimitPrice + GFD + AnyVolume
+/// dztrader::PriceType::Market -> AnyPrice  + IOC + AnyVolume
+/// dztrader::PriceType::Fak    -> LimitPrice + IOC + MinVolume
+/// dztrader::PriceType::Fok    -> LimitPrice + IOC + CV (MinVolume=VolumeTotalOriginal, 由
+/// to_input_order_field 填)
 ///
 /// **「当日有效」只允许「任何数量」**：GFD + MinVolume/CV 不是交易所支持的报单类型，
 /// 会让每一笔单被拒（`79:...不被支持的报单类型`）且没有 OrderSysID（#559）。
-std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept;
+std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(dztrader::PriceType t) noexcept;
 
 // ============================================================================
 // 纯函数: 结构体转换
@@ -166,10 +167,10 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept;
 /// - FOK 模拟: MinVolume = req.volume (配合 CV 实现"全部成交否则撤销")
 /// - LimitPrice 直接拷贝 req.price (市价单时 CTP 忽略此字段)
 std::optional<CThostFtdcInputOrderField> to_input_order_field(
-    const DzOrderReq& req, const OrderBuildContext& ctx) noexcept;
+    const dztrader::OrderReq& req, const OrderBuildContext& ctx) noexcept;
 
-/// CTP OrderField -> OrderRecord (含 DzOrderReport base + CTP 扩展字段).
-/// trading_day 为 DzDate (距纪元天数), 由 AccountSession 传入.
+/// CTP OrderField -> OrderRecord (含 dztrader::OrderReport base + CTP 扩展字段).
+/// trading_day 为 dztrader::Date (距纪元天数), 由 AccountSession 传入.
 /// order_id 留 0, 由 OrderManager 查 OrderRefMap 后填到 base.order_id.
 /// volume_canceled 留 0 (CThostFtdcOrderField 无此字段), OrderManager 在
 /// on_rtn_order 中根据 OrderStatus 推导: CANCELLED 状态时 = volume - volume_traded.
@@ -179,11 +180,11 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
                             int32_t trading_day,
                             UnknownEnumSink* unknown = nullptr) noexcept;
 
-/// CTP TradeField -> TradeRecord (含 DzTradeReport base + 扩展字段).
+/// CTP TradeField -> TradeRecord (含 dztrader::TradeReport base + 扩展字段).
 /// commission 留 0（平台不查询费率，ADR 0013）.
 /// 成交结算三字段（`SettlementID` / `BrokerOrderSeq` / `SequenceNo`，#802）原值透传，
 /// `0` = 柜台未给；落库侧写 `trades.ext`（键名见 td_persist_records.h 的 `kTradeExt*`）.
-/// 未知的开平标志落成 DZ_POSITION_EFFECT_UNKNOWN, 原始字符登记到 `unknown`.
+/// 未知的开平标志落成 dztrader::PositionEffect::Unknown, 原始字符登记到 `unknown`.
 TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             const std::string& account_id,
                             int32_t trading_day,
@@ -192,10 +193,11 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
 /// CTP InstrumentField -> 行情库规范记录（schema v2 / ADR 0071；`updated_at` 由调用方填）.
 /// - `instrument_id` 与 `underlying_id` 都按平台命名空间构造（契约 instrument §5）：国内期货所
 ///   不加后缀，其余交易所加 `.交易所id`；命名空间判定走 `libs/core` 交易所注册表。
-/// - `product_class` 转 DB 的 18 值小写蛇形文本；`option_type` 保留 `DzOptionType` 数值
+/// - `product_class` 转 DB 的 18 值小写蛇形文本；`option_type` 保留 `dztrader::OptionType` 数值
 ///   （编码为 `call`/`put` 是写端 `bind_instrument` 的职责）。
 /// - CTP 无 ListedDate 字段，用 OpenDate 映射 `list_date`；ExpireDate 映射 `last_trade_date`
-///   （实盘核对为最后交易日，契约 §11 已结案；非法/空输入经 parse_ctp_date 回退 DZ_DATE_NA）。
+///   （实盘核对为最后交易日，契约 §11 已结案；非法/空输入经 parse_ctp_date 回退
+///   dztrader::Date::INVALID）。
 marketstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept;
 
 // ============================================================================
@@ -224,7 +226,8 @@ struct InstrumentBrief {
     int32_t max_limit_order_volume = 0;   ///< 限价单最大手数 (<=0 = 无限制)
     int32_t min_market_order_volume = 0;  ///< 市价单最小手数 (<=0 = 柜台未提供)
     int32_t max_market_order_volume = 0;  ///< 市价单最大手数 (<=0 = 无限制)
-    DzProductClass product_class = DZ_PRODUCT_UNKNOWN;  ///< 套利/组合判定 (ADR 0049)
+    dztrader::ProductClass product_class =
+        dztrader::ProductClass::Unknown;  ///< 套利/组合判定 (ADR 0049)
     /// CTP `IsTrading != 0` 的**装载时刻快照**，不随盘中变化更新（契约 instrument §8 把
     /// `IsTrading` 归为盘中动态数据、不入静态表）。消费方不得当实时状态用。
     bool is_trading = false;
@@ -262,16 +265,16 @@ static_assert(sizeof(InstrumentBrief) <= 112,
 /// 本层只负责如实搬运。
 [[nodiscard]] InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept;
 
-/// CTP TradingAccountField -> DzTradingAccount.
-/// trading_day 为 DzDate (距纪元天数).
-DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
-                                       const std::string& account_id,
-                                       int32_t trading_day) noexcept;
+/// CTP TradingAccountField -> dztrader::TradingAccount.
+/// trading_day 为 dztrader::Date (距纪元天数).
+dztrader::TradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
+                                               const std::string& account_id,
+                                               int32_t trading_day) noexcept;
 
-/// CTP InvestorPositionField -> DzPositionInfo (spec §4.2 2002 写端).
-/// trading_day 为 DzDate (距纪元天数).
-/// PosiDirection: 多('2') -> LONG, 空('3') -> SHORT; 未知方向 -> DZ_DIRECTION_UNKNOWN 并把原始
-/// 字符登记到 `unknown` (绝不猜成多头——那会把空头写成多头, 净敞口符号反向).
+/// CTP InvestorPositionField -> dztrader::PositionInfo (spec §4.2 2002 写端).
+/// trading_day 为 dztrader::Date (距纪元天数).
+/// PosiDirection: 多('2') -> LONG, 空('3') -> SHORT; 未知方向 -> dztrader::Direction::Unknown
+/// 并把原始 字符登记到 `unknown` (绝不猜成多头——那会把空头写成多头, 净敞口符号反向).
 /// **净持仓('1', THOST_FTDC_PD_Net) 返回 nullopt** —— 合法的 CTP 枚举, 但持仓记账只有多/空
 /// 两侧 (查询聚合键 / PositionHolding / positions 唯一键; Net 是回报/展示的兼容口径);
 /// 持仓查询实际按多/空返回 (ADR 0049 决策 9), 调用方跳过该行并记 WARN, 不能把它当未知方向
@@ -283,17 +286,17 @@ DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,
 /// price(持仓均价) = PositionCost / (Position × volume_multiple);
 /// open_price(开仓均价) = OpenCost / (Position × volume_multiple);
 /// Position 或乘数 <= 0 时两价均留 0 (ADR 0092 / 契约 td-data-sync §3).
-std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionField& p,
-                                             const std::string& account_id,
-                                             int32_t trading_day,
-                                             double volume_multiple,
-                                             UnknownEnumSink* unknown = nullptr) noexcept;
+std::optional<dztrader::PositionInfo> to_dz_position(const CThostFtdcInvestorPositionField& p,
+                                                     const std::string& account_id,
+                                                     int32_t trading_day,
+                                                     double volume_multiple,
+                                                     UnknownEnumSink* unknown = nullptr) noexcept;
 
 /// CTP TransferSerialField -> TransferSerialRecord（#933 转账流水落库行）。
 ///
 /// - `date`：取 `TradingDay`（去 NUL/空白）；非法 8 位日历日回退 `TradeDate`；两者都非法
 ///   返回 nullopt（调用方 WARN 跳过该行，不使整次查询失败）。
-/// - `time`：`TradeTime` 经 `parse_ctp_time`（非法/缺失 = -1）。
+/// - `time`：`TradeTime` 经 `parse_ctp_time`（非法/缺失 = dztrader::Time::INVALID，落库为 -1）。
 /// - `direction`：`TradeCode` `202001`/`102001` → `in`，`202002`/`102002` → `out`，
 ///   其余 → `unknown`。
 /// - `amount`：`TradeAmount`；非有限值返回 nullopt（调用方 WARN 跳过该行）。

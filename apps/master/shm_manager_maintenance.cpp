@@ -3,7 +3,7 @@
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/shm/frame_codec.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -55,11 +55,11 @@ void ShmManager::run_event_maintenance_tick() {
     // 3. cleanup (清理旧页, event + md 通道)
     cleanup_old_pages();
     // 4. 广播 PRELOAD_EVENT_SHM (携带 check_pages/check_bytes 通知子进程预加载 event 通道)
-    DzShmPreload params{};
+    dztrader::ShmPreload params{};
     params.pages = event_shm_config_.check_pages();
     params.bytes = event_shm_config_.check_bytes();
     params.reserved = 0;
-    platform::write_struct(event_writer_, DZ_FRAME_PRELOAD_EVENT_SHM, params);
+    platform::write_struct(event_writer_, dztrader::FRAME_PRELOAD_EVENT_SHM, params);
     SPDLOG_DEBUG("event maintenance tick | check_pages={} check_bytes={}",
                  event_shm_config_.check_pages(), event_shm_config_.check_bytes());
 }
@@ -181,11 +181,11 @@ void ShmManager::on_event_preload_points_tick() {
                     event_writer_.prefetch_for_bytes(p.bytes);
                 }
                 // 广播 PRELOAD_EVENT_SHM (携带该时间点的 pages/bytes 通知子进程预加载)
-                DzShmPreload params{};
+                dztrader::ShmPreload params{};
                 params.pages = p.pages;
                 params.bytes = p.bytes;
                 params.reserved = 0;
-                platform::write_struct(event_writer_, DZ_FRAME_PRELOAD_EVENT_SHM, params);
+                platform::write_struct(event_writer_, dztrader::FRAME_PRELOAD_EVENT_SHM, params);
                 SPDLOG_INFO("event preload point triggered | time={} pages={} bytes={}", p.time,
                             p.pages, p.bytes);
             } catch (const std::exception& e) {

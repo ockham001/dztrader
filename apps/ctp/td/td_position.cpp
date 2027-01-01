@@ -20,9 +20,10 @@ bool same_side(const PositionSide& a, const PositionSide& b) noexcept {
 /// `apply_order` 与 `apply_pre_freeze` 共用本判据 (#582): 前者是回报驱动的入表, 后者是发单
 /// 驱动的入表, 两者必须**同义** —— 判据一旦分叉, 同一笔 leg 在「发单那一刻」和「回报到达时」
 /// 会给出不同的冻结, 可用量随之错账.
-bool is_close_effect(DzPositionEffect effect) noexcept {
-    return effect == DZ_POSITION_EFFECT_CLOSE || effect == DZ_POSITION_EFFECT_CLOSE_TODAY ||
-           effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+bool is_close_effect(dztrader::PositionEffect effect) noexcept {
+    return effect == dztrader::PositionEffect::Close ||
+           effect == dztrader::PositionEffect::CloseToday ||
+           effect == dztrader::PositionEffect::CloseYesterday;
 }
 
 /// 按剩余成本批次重算两套均价（量价加权；无剩余批次时两价清零）.
@@ -79,7 +80,7 @@ void rebase_unknown_position_cost(PositionSideLots& lots, double price) {
     rebase(lots.today);
 }
 
-void add_open(PositionSide& s, PositionSideLots& lots, const DzTradeReport& t) {
+void add_open(PositionSide& s, PositionSideLots& lots, const dztrader::TradeReport& t) {
     const bool has_old = s.volume() > 0;
     const bool rebase_position = has_old && s.price <= 0.0;
     if (rebase_position) rebase_unknown_position_cost(lots, t.price);
@@ -104,14 +105,14 @@ FifoTake take_fifo(int64_t volume, int64_t available_yd) noexcept {
 
 void close_side(PositionSide& s,
                 PositionSideLots& lots,
-                const DzTradeReport& t,
+                const dztrader::TradeReport& t,
                 Exchange ex,
                 const std::string& instrument_id) {
     int64_t take_yd = 0;
     int64_t take_today = 0;
     if (is_today_yd_split_exchange(ex)) {
         // SHFE/INE 区分今昨：CloseToday 只平今，Close / CloseYesterday 只平昨。
-        if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
+        if (t.position_effect == dztrader::PositionEffect::CloseToday) {
             take_today = t.volume;
         } else {
             take_yd = t.volume;
@@ -157,25 +158,25 @@ PositionHolding::PositionHolding(std::string instrument_id, std::string exchange
       exchange_id_(std::move(exchange_id)),
       exchange_(parse_exchange_id(exchange_id_.c_str())) {}
 
-PositionSide& PositionHolding::mutable_side(DzDirection dir) noexcept {
-    return dir == DZ_DIRECTION_SHORT ? short_ : long_;
+PositionSide& PositionHolding::mutable_side(dztrader::Direction dir) noexcept {
+    return dir == dztrader::Direction::Short ? short_ : long_;
 }
 
-const PositionSide& PositionHolding::side(DzDirection dir) const noexcept {
-    return dir == DZ_DIRECTION_SHORT ? short_ : long_;
+const PositionSide& PositionHolding::side(dztrader::Direction dir) const noexcept {
+    return dir == dztrader::Direction::Short ? short_ : long_;
 }
 
-PositionSideLots& PositionHolding::mutable_lots(DzDirection dir) noexcept {
-    return dir == DZ_DIRECTION_SHORT ? short_lots_ : long_lots_;
+PositionSideLots& PositionHolding::mutable_lots(dztrader::Direction dir) noexcept {
+    return dir == dztrader::Direction::Short ? short_lots_ : long_lots_;
 }
 
-void PositionHolding::set_seq(DzDirection dir, uint64_t seq) noexcept {
+void PositionHolding::set_seq(dztrader::Direction dir, uint64_t seq) noexcept {
     mutable_side(dir).seq = seq;
 }
 
-SideChange PositionHolding::apply_query_side(DzDirection dir,
+SideChange PositionHolding::apply_query_side(dztrader::Direction dir,
                                              const PositionSideSnapshot& snapshot) {
-    if (dir != DZ_DIRECTION_LONG && dir != DZ_DIRECTION_SHORT) return {};
+    if (dir != dztrader::Direction::Long && dir != dztrader::Direction::Short) return {};
     const PositionSide lb = long_;
     const PositionSide sb = short_;
     PositionSide& s = mutable_side(dir);
@@ -199,9 +200,9 @@ SideChange PositionHolding::apply_query_side(DzDirection dir,
     return {!same_side(lb, long_), !same_side(sb, short_)};
 }
 
-SideChange PositionHolding::apply_query_side_lots(DzDirection dir,
+SideChange PositionHolding::apply_query_side_lots(dztrader::Direction dir,
                                                   const PositionSideLots& lots_snapshot) {
-    if (dir != DZ_DIRECTION_LONG && dir != DZ_DIRECTION_SHORT) return {};
+    if (dir != dztrader::Direction::Long && dir != dztrader::Direction::Short) return {};
     const PositionSide lb = long_;
     const PositionSide sb = short_;
     PositionSide& s = mutable_side(dir);
@@ -220,25 +221,25 @@ SideChange PositionHolding::apply_query_side_lots(DzDirection dir,
     return {!same_side(lb, long_), !same_side(sb, short_)};
 }
 
-SideChange PositionHolding::apply_trade(const DzTradeReport& trade) {
+SideChange PositionHolding::apply_trade(const dztrader::TradeReport& trade) {
     if (trade.volume <= 0) return {};
     // 未知开平标志不参与持仓增量: 落到下面的 close_side 会把对侧真实持仓平掉,
     // 当开仓又会凭空放大敞口。判定在调用侧更早发生 (on_rtn_trade 已记 ERROR + 计数),
     // 这里只是防御性第二道, 不改持仓也不改冻结.
     if (!is_close_effect(trade.position_effect) &&
-        trade.position_effect != DZ_POSITION_EFFECT_OPEN) {
+        trade.position_effect != dztrader::PositionEffect::Open) {
         return {};
     }
     const PositionSide lb = long_;
     const PositionSide sb = short_;
-    if (trade.direction == DZ_DIRECTION_LONG) {
-        if (trade.position_effect == DZ_POSITION_EFFECT_OPEN) {
+    if (trade.direction == dztrader::Direction::Long) {
+        if (trade.position_effect == dztrader::PositionEffect::Open) {
             add_open(long_, long_lots_, trade);
         } else {
             close_side(short_, short_lots_, trade, exchange_, instrument_id_);
         }
-    } else if (trade.direction == DZ_DIRECTION_SHORT) {
-        if (trade.position_effect == DZ_POSITION_EFFECT_OPEN) {
+    } else if (trade.direction == dztrader::Direction::Short) {
+        if (trade.position_effect == dztrader::PositionEffect::Open) {
             add_open(short_, short_lots_, trade);
         } else {
             close_side(long_, long_lots_, trade, exchange_, instrument_id_);
@@ -252,10 +253,12 @@ SideChange PositionHolding::apply_trade(const DzTradeReport& trade) {
 
 SideChange PositionHolding::apply_order(const ActiveOrderUpdate& order) {
     if (order.order_ref.empty() || order.instrument_id != instrument_id_) return {};
-    if (order.direction != DZ_DIRECTION_LONG && order.direction != DZ_DIRECTION_SHORT) return {};
+    if (order.direction != dztrader::Direction::Long &&
+        order.direction != dztrader::Direction::Short)
+        return {};
     const PositionSide lb = long_;
     const PositionSide sb = short_;
-    if (is_terminal_order_status(order.status) || order.effect == DZ_POSITION_EFFECT_OPEN) {
+    if (is_terminal_order_status(order.status) || order.effect == dztrader::PositionEffect::Open) {
         // 终态必须释放冻结 (状态本身是可读的), 开仓本来就不冻结.
         active_orders_.erase(order.order_ref);
     } else if (!is_close_effect(order.effect)) {
@@ -273,10 +276,12 @@ SideChange PositionHolding::apply_order(const ActiveOrderUpdate& order) {
 
 SideChange PositionHolding::apply_pre_freeze(const ActiveOrderUpdate& order) {
     if (order.order_ref.empty() || order.instrument_id != instrument_id_) return {};
-    if (order.direction != DZ_DIRECTION_LONG && order.direction != DZ_DIRECTION_SHORT) return {};
+    if (order.direction != dztrader::Direction::Long &&
+        order.direction != dztrader::Direction::Short)
+        return {};
     // 开仓不冻结（#582 AC6）：多笔开仓必须能并发提交，互不占用可用量。这里刻意**不**建
     // 一条 volume 记录 —— 开仓 leg 在活动委托表里没有语义（`apply_order` 对 OPEN 恒移除）。
-    if (order.effect == DZ_POSITION_EFFECT_OPEN) return {};
+    if (order.effect == dztrader::PositionEffect::Open) return {};
     // 读不懂的开平不得进表，理由同 `apply_order`：进表会按 `direction` 冻结对侧真实持仓，
     // 等于用猜测的语义占用可用量。预冻结只在**读得懂**的平仓上成立。
     if (!is_close_effect(order.effect)) return {};
@@ -309,10 +314,11 @@ SideChange PositionHolding::rebuild_active_orders(const std::vector<ActiveOrderU
     active_orders_.clear();
     for (const auto& o : orders) {
         if (o.order_ref.empty() || o.instrument_id != instrument_id_) continue;
-        if (o.direction != DZ_DIRECTION_LONG && o.direction != DZ_DIRECTION_SHORT) continue;
+        if (o.direction != dztrader::Direction::Long && o.direction != dztrader::Direction::Short)
+            continue;
         // 同 apply_order: 未知开平不进活动委托表 (否则按「非开仓」冻结对侧).
-        if (!is_close_effect(o.effect) && o.effect != DZ_POSITION_EFFECT_OPEN) continue;
-        if (is_terminal_order_status(o.status) || o.effect == DZ_POSITION_EFFECT_OPEN) {
+        if (!is_close_effect(o.effect) && o.effect != dztrader::PositionEffect::Open) continue;
+        if (is_terminal_order_status(o.status) || o.effect == dztrader::PositionEffect::Open) {
             continue;
         }
         active_orders_[o.order_ref] = ActiveOrder{o.direction, o.effect, o.volume, o.volume_traded};
@@ -330,9 +336,9 @@ void PositionHolding::recompute_frozen() noexcept {
     for (const auto& [ref, o] : active_orders_) {
         int64_t remaining = o.volume - o.traded;
         if (remaining <= 0) continue;
-        const bool closes_long = (o.direction == DZ_DIRECTION_SHORT);
+        const bool closes_long = (o.direction == dztrader::Direction::Short);
         PositionSide& s = closes_long ? long_ : short_;
-        if (split_today_yd && o.effect == DZ_POSITION_EFFECT_CLOSE_TODAY) {
+        if (split_today_yd && o.effect == dztrader::PositionEffect::CloseToday) {
             s.frozen_td += remaining;
         } else if (split_today_yd) {
             // SHFE/INE 的 CloseYesterday 与普通 Close 都只平昨。

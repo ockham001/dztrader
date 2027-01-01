@@ -198,7 +198,7 @@ protected:
 
     /// 事件通道进程帧: RTN_PROCESS_STATUS (ext payload) 与 SHUTDOWN (ext instance_id)。
     struct ProcessFrame {
-        DzFrameType type{};
+        dztrader::FrameType type{};
         std::string target;  ///< SHUTDOWN 的 instance_id; RTN 的 payload.name
         platform::ProcessStatus status{};
         nlohmann::json payload{};  ///< RTN_PROCESS_CONFIG 的全量配置 map
@@ -222,7 +222,7 @@ protected:
                 break;
             }
             shm::FrameView view(raw);
-            if (view.type() == DZ_FRAME_NOTIFY_UI) {
+            if (view.type() == dztrader::FRAME_NOTIFY_UI) {
                 if (notify_bodies != nullptr && view.ext_payload_size() > 0) {
                     const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
                     notify_bodies->push_back(
@@ -231,12 +231,12 @@ protected:
                 }
                 continue;
             }
-            if (view.type() == DZ_FRAME_SHUTDOWN) {
+            if (view.type() == dztrader::FRAME_SHUTDOWN) {
                 ProcessFrame frame;
                 frame.type = view.type();
                 frame.target = view.ext_inst_id();
                 frames.push_back(std::move(frame));
-            } else if (view.type() == DZ_FRAME_RTN_PROCESS_STATUS) {
+            } else if (view.type() == dztrader::FRAME_RTN_PROCESS_STATUS) {
                 if (view.ext_payload_size() == 0) {
                     continue;
                 }
@@ -247,7 +247,7 @@ protected:
                                    .get<platform::ProcessStatus>();
                 frame.target = frame.status.name;
                 frames.push_back(std::move(frame));
-            } else if (view.type() == DZ_FRAME_RTN_PROCESS_CONFIG) {
+            } else if (view.type() == dztrader::FRAME_RTN_PROCESS_CONFIG) {
                 if (view.ext_payload_size() == 0) {
                     continue;
                 }
@@ -306,12 +306,12 @@ protected:
                                      std::optional<nlohmann::json> config = std::nullopt) {
         platform::ProcessControlReq req{
             .action = action, .target = target, .config = std::move(config)};
-        platform::write_ext_json(w, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+        platform::write_ext_json(w, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req);
         w.notify_subscribers();
     }
 
     static void send_query_full_snapshot(shm::MultiWriter& w) {
-        (void)w.write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0);
+        (void)w.write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0);
         w.notify_subscribers();
     }
 
@@ -319,12 +319,13 @@ protected:
                                    const std::string& name,
                                    bool enabled) {
         return std::any_of(frames.begin(), frames.end(), [&](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_CONFIG && frame.payload.contains(name) &&
+            return frame.type == dztrader::FRAME_RTN_PROCESS_CONFIG &&
+                   frame.payload.contains(name) &&
                    frame.payload[name].value("enabled", !enabled) == enabled;
         });
     }
 
-    static int frame_index(const std::vector<ProcessFrame>& frames, DzFrameType type) {
+    static int frame_index(const std::vector<ProcessFrame>& frames, dztrader::FrameType type) {
         for (size_t i = 0; i < frames.size(); ++i) {
             if (frames[i].type == type) {
                 return static_cast<int>(i);
@@ -337,14 +338,14 @@ protected:
                            const std::string& name,
                            ChildState state) {
         return std::any_of(frames.begin(), frames.end(), [&](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == name &&
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS && frame.status.name == name &&
                    frame.status.state == state;
         });
     }
 
     static bool has_shutdown_for(const std::vector<ProcessFrame>& frames, const std::string& name) {
         return std::any_of(frames.begin(), frames.end(), [&](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_SHUTDOWN && frame.target == name;
+            return frame.type == dztrader::FRAME_SHUTDOWN && frame.target == name;
         });
     }
 
@@ -494,7 +495,7 @@ TEST_F(ProcessSupervisorTest, RestartAfterCrashSpawnsNewChild) {
     // 两次 Running 对应两次 spawn (首启 + 重启), 重启帧 event 缺失 (自发状态变化)
     std::vector<int> running_pids;
     for (const auto& frame : observed) {
-        if (frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
+        if (frame.type == dztrader::FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
             frame.status.state == ChildState::Running) {
             running_pids.push_back(frame.status.pid);
             EXPECT_FALSE(frame.status.event.has_value());
@@ -612,8 +613,8 @@ TEST_F(ProcessSupervisorTest, CancelPendingRestartPreventsRevival) {
     EXPECT_EQ(supervisor.children().size(), 0u);
     const auto running_frames =
         std::count_if(observed.begin(), observed.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
-                   frame.status.state == ChildState::Running;
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "stg_crash" && frame.status.state == ChildState::Running;
         });
     EXPECT_EQ(running_frames, 1);  // 只有首启那次 Running, 无复活
 
@@ -640,8 +641,8 @@ TEST_F(ProcessSupervisorTest, MaxRestartAttemptsStopsRetryLoop) {
     };
     auto running_count = [&] {
         return std::count_if(observed.begin(), observed.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
-                   frame.status.state == ChildState::Running;
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "stg_crash" && frame.status.state == ChildState::Running;
         });
     };
 
@@ -669,7 +670,7 @@ TEST_F(ProcessSupervisorTest, MaxRestartAttemptsStopsRetryLoop) {
     // restart_pending 仅等待重启期间为 true，达上限后为 false
     std::vector<ProcessFrame> crashed_frames;
     for (const auto& frame : observed) {
-        if (frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
+        if (frame.type == dztrader::FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
             frame.status.state == ChildState::Crashed) {
             crashed_frames.push_back(frame);
         }
@@ -724,8 +725,8 @@ TEST_F(ProcessSupervisorTest, RestartSpawnFailureStopsRetryLoop) {
 
     const bool saw_spawn_failure =
         std::any_of(observed.begin(), observed.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
-                   frame.status.state == ChildState::Crashed &&
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "stg_crash" && frame.status.state == ChildState::Crashed &&
                    frame.status.message.find("spawn child failed") != std::string::npos;
         });
     EXPECT_TRUE(saw_spawn_failure);
@@ -733,8 +734,8 @@ TEST_F(ProcessSupervisorTest, RestartSpawnFailureStopsRetryLoop) {
     // spawn 失败不会产生 Running: 全程只有首启一次
     const auto running_frames =
         std::count_if(observed.begin(), observed.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_crash" &&
-                   frame.status.state == ChildState::Running;
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "stg_crash" && frame.status.state == ChildState::Running;
         });
     EXPECT_EQ(running_frames, 1);
 
@@ -772,8 +773,8 @@ TEST_F(ProcessSupervisorTest, NormalExitNotRestarted) {
     EXPECT_TRUE(supervisor.children().empty());
     const auto running_frames =
         std::count_if(observed.begin(), observed.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "quick" &&
-                   frame.status.state == ChildState::Running;
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "quick" && frame.status.state == ChildState::Running;
         });
     EXPECT_EQ(running_frames, 1);
     EXPECT_FALSE(has_status(observed, "quick", ChildState::Crashed));
@@ -805,8 +806,8 @@ TEST_F(ProcessSupervisorTest, StopRunningChildForceKilledOnTimeout) {
     EXPECT_TRUE(has_shutdown_for(dispatched, "longrun"));
     const auto stopping =
         std::find_if(dispatched.begin(), dispatched.end(), [](const ProcessFrame& frame) {
-            return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "longrun" &&
-                   frame.status.state == ChildState::Stopping;
+            return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+                   frame.status.name == "longrun" && frame.status.state == ChildState::Stopping;
         });
     ASSERT_NE(stopping, dispatched.end());
     EXPECT_EQ(stopping->status.pid, pid);
@@ -819,7 +820,7 @@ TEST_F(ProcessSupervisorTest, StopRunningChildForceKilledOnTimeout) {
     std::vector<std::string> notify_bodies;
     const auto exited = drain_process_frames(reader, &notify_bodies);
     const auto crashed = std::find_if(exited.rbegin(), exited.rend(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "longrun";
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "longrun";
     });
     ASSERT_NE(crashed, exited.rend());
     EXPECT_EQ(crashed->status.state, ChildState::Crashed);  // 强杀 exit_code != 0
@@ -962,7 +963,7 @@ TEST_F(ProcessSupervisorTest, MdExitBroadcastsNotifyStopped) {
             const auto* frame = reader.next_frame();
             if (!frame) break;
             shm::FrameView view(frame);
-            if (view.type() == DZ_FRAME_NOTIFY_MD_STOPPED &&
+            if (view.type() == dztrader::FRAME_NOTIFY_MD_STOPPED &&
                 std::string_view(view.ext_inst_id()) == "dzmd_ctp") {
                 saw_stopped = true;
             }
@@ -1038,7 +1039,7 @@ TEST_F(ProcessSupervisorTest, OnMdChannelReadyStartsPendingStrategies) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     shm::MultiWriter writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "md_sim");
-    platform::write_ext_inst_raw(writer, DZ_FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
+    platform::write_ext_inst_raw(writer, dztrader::FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
 
     // pending 已清空, 两个策略已 spawn
@@ -1079,7 +1080,7 @@ TEST_F(ProcessSupervisorTest, StrategyReaderPreRegisteredOnMdChannel) {
     auto meta = shm::ChannelMeta::open_only(shm::channel_name("dzevent"), dztrader::paths::shm());
     shm::MultiWriter writer =
         shm::MultiWriter::create(std::make_shared<shm::ChannelMeta>(std::move(meta)), "md_sim");
-    platform::write_ext_inst_raw(writer, DZ_FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
+    platform::write_ext_inst_raw(writer, dztrader::FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
     shm_mgr_->drain_event_channel();
 
     // md 通道 readers 表已含 stg.stg_reader (master 预注册)
@@ -1114,7 +1115,7 @@ TEST_F(ProcessSupervisorTest, StartAllSkipsDisabledStrategiesAndSnapshotCoversSt
     EXPECT_TRUE(supervisor.children().empty());
     auto frames = drain_process_frames(reader);
     const bool saw_stopped = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
                f.status.state == ChildState::Stopped && !f.status.event.has_value();
     });
     EXPECT_TRUE(saw_stopped) << "disabled strategy must be reported Stopped on start_all";
@@ -1125,7 +1126,7 @@ TEST_F(ProcessSupervisorTest, StartAllSkipsDisabledStrategiesAndSnapshotCoversSt
     auto snap = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(snap, "stg_off", false));
     const bool snap_stopped = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_off" &&
                f.status.state == ChildState::Stopped && !f.status.event.has_value();
     });
     EXPECT_TRUE(snap_stopped);
@@ -1154,10 +1155,10 @@ TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrde
     shm_mgr_->drain_event_channel();
     auto start_frames = drain_process_frames(reader);
     ASSERT_FALSE(start_frames.empty());
-    EXPECT_EQ(start_frames.front().type, DZ_FRAME_RTN_PROCESS_CONFIG);
+    EXPECT_EQ(start_frames.front().type, dztrader::FRAME_RTN_PROCESS_CONFIG);
     EXPECT_TRUE(has_config_enabled(start_frames, "stg_life", true));
-    const int start_cfg_idx = frame_index(start_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
-    const int start_st_idx = frame_index(start_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    const int start_cfg_idx = frame_index(start_frames, dztrader::FRAME_RTN_PROCESS_CONFIG);
+    const int start_st_idx = frame_index(start_frames, dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_GE(start_cfg_idx, 0);
     ASSERT_GE(start_st_idx, 0);
     EXPECT_LT(start_cfg_idx, start_st_idx);
@@ -1166,7 +1167,7 @@ TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrde
     auto last_status = [](const std::vector<ProcessFrame>& frames, const std::string& name) {
         const ProcessFrame* last = nullptr;
         for (const auto& f : frames) {
-            if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == name) {
+            if (f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == name) {
                 last = &f;
             }
         }
@@ -1188,8 +1189,8 @@ TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrde
     shm_mgr_->drain_event_channel();
     auto again_frames = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(again_frames, "stg_life", true));
-    EXPECT_LT(frame_index(again_frames, DZ_FRAME_RTN_PROCESS_CONFIG),
-              frame_index(again_frames, DZ_FRAME_RTN_PROCESS_STATUS));
+    EXPECT_LT(frame_index(again_frames, dztrader::FRAME_RTN_PROCESS_CONFIG),
+              frame_index(again_frames, dztrader::FRAME_RTN_PROCESS_STATUS));
     const auto* st2 = last_status(again_frames, "stg_life");
     ASSERT_NE(st2, nullptr);
     EXPECT_EQ(st2->status.state, ChildState::Running);
@@ -1202,8 +1203,8 @@ TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrde
     shm_mgr_->drain_event_channel();
     auto stop_frames = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(stop_frames, "stg_life", false));
-    const int stop_cfg_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
-    const int stop_st_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    const int stop_cfg_idx = frame_index(stop_frames, dztrader::FRAME_RTN_PROCESS_CONFIG);
+    const int stop_st_idx = frame_index(stop_frames, dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_GE(stop_cfg_idx, 0);
     ASSERT_GE(stop_st_idx, 0);
     EXPECT_LT(stop_cfg_idx, stop_st_idx);
@@ -1221,7 +1222,7 @@ TEST_F(ProcessSupervisorTest, StartStopRunningStrategyPersistEnabledAndFrameOrde
     auto after = drain_process_frames(reader);
     const bool saw_disabled_crash =
         std::any_of(after.begin(), after.end(), [](const ProcessFrame& f) {
-            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_life" &&
+            return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_life" &&
                    f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                    f.status.message.find("exit_code=") != std::string::npos &&
                    f.status.message.find("strategy disabled") != std::string::npos;
@@ -1257,7 +1258,7 @@ TEST_F(ProcessSupervisorTest, CrashRestartPendingAndStopCancelsPendingRestart) {
     auto crash_frames = drain_process_frames(reader);
     const bool saw_will_restart =
         std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
-            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+            return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
                    f.status.state == ChildState::Crashed && f.status.restart_pending &&
                    f.status.message.find("exit_code=7") != std::string::npos &&
                    f.status.message.find("will restart (attempt 1/3)") != std::string::npos;
@@ -1270,7 +1271,7 @@ TEST_F(ProcessSupervisorTest, CrashRestartPendingAndStopCancelsPendingRestart) {
     auto snap = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(snap, "stg_crash", true));
     const bool snap_waiting = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
                f.status.state == ChildState::Crashed && f.status.restart_pending &&
                f.status.message.find("will restart") != std::string::npos &&
                !f.status.event.has_value();
@@ -1282,14 +1283,14 @@ TEST_F(ProcessSupervisorTest, CrashRestartPendingAndStopCancelsPendingRestart) {
     shm_mgr_->drain_event_channel();
     auto stop_frames = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(stop_frames, "stg_crash", false));
-    const int cfg_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_CONFIG);
-    const int st_idx = frame_index(stop_frames, DZ_FRAME_RTN_PROCESS_STATUS);
+    const int cfg_idx = frame_index(stop_frames, dztrader::FRAME_RTN_PROCESS_CONFIG);
+    const int st_idx = frame_index(stop_frames, dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_GE(cfg_idx, 0);
     ASSERT_GE(st_idx, 0);
     EXPECT_LT(cfg_idx, st_idx);
     const ProcessFrame* stop_st = nullptr;
     for (const auto& f : stop_frames) {
-        if (f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash") {
+        if (f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash") {
             stop_st = &f;
         }
     }
@@ -1317,7 +1318,7 @@ TEST_F(ProcessSupervisorTest, CrashRestartPendingAndStopCancelsPendingRestart) {
     auto snap2 = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(snap2, "stg_crash", false));
     const bool snap_after_stop = std::any_of(snap2.begin(), snap2.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
                f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                f.status.message.find("restart cancelled") != std::string::npos;
     });
@@ -1355,7 +1356,7 @@ TEST_F(ProcessSupervisorTest, RestartSuccessKeepsEnabledTrue) {
                             [&] { return supervisor.children().empty(); }));
     auto crash_frames = drain_process_frames(reader);
     EXPECT_TRUE(std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
                f.status.state == ChildState::Crashed && f.status.restart_pending;
     }));
 
@@ -1367,7 +1368,7 @@ TEST_F(ProcessSupervisorTest, RestartSuccessKeepsEnabledTrue) {
     auto restart_frames = drain_process_frames(reader);
     const bool saw_running =
         std::any_of(restart_frames.begin(), restart_frames.end(), [](const ProcessFrame& f) {
-            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
+            return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_crash" &&
                    f.status.state == ChildState::Running && !f.status.restart_pending &&
                    !f.status.event.has_value();
         });
@@ -1414,7 +1415,7 @@ TEST_F(ProcessSupervisorTest, NormalExitKeepsEnabledTrue) {
                             [&] { return supervisor.children().empty(); }));
     auto frames = drain_process_frames(reader);
     const bool saw_stopped = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "quick" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "quick" &&
                f.status.state == ChildState::Stopped && !f.status.event.has_value();
     });
     EXPECT_TRUE(saw_stopped);
@@ -1427,7 +1428,7 @@ TEST_F(ProcessSupervisorTest, NormalExitKeepsEnabledTrue) {
     auto after = drain_process_frames(reader);
     EXPECT_EQ(std::count_if(after.begin(), after.end(),
                             [](const ProcessFrame& f) {
-                                return f.type == DZ_FRAME_RTN_PROCESS_STATUS &&
+                                return f.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
                                        f.status.name == "quick" &&
                                        f.status.state == ChildState::Running;
                             }),
@@ -1472,7 +1473,7 @@ TEST_F(ProcessSupervisorTest, CrashWithStrategyDisabledDoesNotRestart) {
     auto frames = drain_process_frames(reader);
     const bool saw_disabled_crash =
         std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& f) {
-            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_dis" &&
+            return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_dis" &&
                    f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                    f.status.message.find("exit_code=7") != std::string::npos &&
                    f.status.message.find("strategy disabled") != std::string::npos &&
@@ -1513,7 +1514,7 @@ TEST_F(ProcessSupervisorTest, RestartTimerRechecksDisabledBeforeSpawn) {
     auto crash_frames = drain_process_frames(reader);
     const bool saw_waiting =
         std::any_of(crash_frames.begin(), crash_frames.end(), [](const ProcessFrame& f) {
-            return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+            return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
                    f.status.state == ChildState::Crashed && f.status.restart_pending;
         });
     ASSERT_TRUE(saw_waiting);
@@ -1531,7 +1532,7 @@ TEST_F(ProcessSupervisorTest, RestartTimerRechecksDisabledBeforeSpawn) {
     auto after = drain_process_frames(reader);
     EXPECT_FALSE(has_status(after, "stg_timer", ChildState::Running));
     const bool saw_skipped = std::any_of(after.begin(), after.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
                f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                f.status.message.find("strategy disabled") != std::string::npos;
     });
@@ -1542,7 +1543,7 @@ TEST_F(ProcessSupervisorTest, RestartTimerRechecksDisabledBeforeSpawn) {
     shm_mgr_->drain_event_channel();
     auto snap = drain_process_frames(reader);
     const bool snap_not_waiting = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_timer" &&
                f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                f.status.message.find("strategy disabled") != std::string::npos;
     });
@@ -1578,7 +1579,7 @@ TEST_F(ProcessSupervisorTest, SpawnFailureSnapshotReportsCrashed) {
     auto snap = drain_process_frames(reader);
     EXPECT_TRUE(has_config_enabled(snap, "stg_bad", true));
     const bool snap_spawn_failed = std::any_of(snap.begin(), snap.end(), [](const ProcessFrame& f) {
-        return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_bad" &&
+        return f.type == dztrader::FRAME_RTN_PROCESS_STATUS && f.status.name == "stg_bad" &&
                f.status.state == ChildState::Crashed && !f.status.restart_pending &&
                f.status.message.find("spawn child failed") != std::string::npos &&
                !f.status.event.has_value();
@@ -1863,8 +1864,8 @@ TEST_F(ProcessSupervisorTest, PythonStrategyMissingInterpreterStartFailedMessage
     auto frames = drain_process_frames(reader);
     EXPECT_TRUE(supervisor.children().empty());
     const bool failed = std::any_of(frames.begin(), frames.end(), [](const ProcessFrame& frame) {
-        return frame.type == DZ_FRAME_RTN_PROCESS_STATUS && frame.status.name == "stg_no_python" &&
-               frame.status.state == ChildState::Crashed &&
+        return frame.type == dztrader::FRAME_RTN_PROCESS_STATUS &&
+               frame.status.name == "stg_no_python" && frame.status.state == ChildState::Crashed &&
                frame.status.event == platform::ProcessEvent::StartFailed &&
                frame.status.message.find("python interpreter not found") != std::string::npos;
     });

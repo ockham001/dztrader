@@ -76,7 +76,8 @@ std::optional<TdNotification> TdStateMachine::on_disconnect() {
         return std::nullopt;
     }
     set_state(TdState::Idle);
-    return TdNotification{.level = DZ_NOTIFY_INFO, .popup = false, .message = "交易已断开"};
+    return TdNotification{
+        .level = dztrader::NotifyLevel::Info, .popup = false, .message = "交易已断开"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_front_connected() {
@@ -86,7 +87,8 @@ std::optional<TdNotification> TdStateMachine::on_front_connected() {
         return std::nullopt;
     }
     set_state(TdState::Connected);
-    return TdNotification{.level = DZ_NOTIFY_INFO, .popup = false, .message = "交易连接成功"};
+    return TdNotification{
+        .level = dztrader::NotifyLevel::Info, .popup = false, .message = "交易连接成功"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_front_disconnected(int reason) {
@@ -102,7 +104,7 @@ std::optional<TdNotification> TdStateMachine::on_front_disconnected(int reason) 
     set_state(TdState::Disconnected);
     // 复用 mdctp 的 disconnect_reason_str (在 md_state.h 声明, md_state.cpp 实现)
     // td_state 不依赖 md_state, 此处内联简单描述
-    return TdNotification{.level = DZ_NOTIFY_WARN,
+    return TdNotification{.level = dztrader::NotifyLevel::Warn,
                           .popup = false,
                           .message = std::format("交易断开: reason={}", reason)};
 }
@@ -123,7 +125,7 @@ std::optional<TdNotification> TdStateMachine::on_connect_timeout() {
     set_state(TdState::Idle);
     SPDLOG_ERROR("connect timeout | state=Connecting");
     return TdNotification{
-        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "交易连接超时"};
+        .level = dztrader::NotifyLevel::Error, .popup = /*popup=*/true, .message = "交易连接超时"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_authenticate() {
@@ -158,7 +160,8 @@ std::optional<TdNotification> TdStateMachine::on_authenticate_failed(TdFailureCo
     set_last_error(code, message, error_id);
     set_state(TdState::AuthFailed);
     SPDLOG_ERROR("authenticate failed | code={} error_id={}", td_failure_code_str(code), error_id);
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "认证失败"};
+    return TdNotification{
+        .level = dztrader::NotifyLevel::Error, .popup = /*popup=*/true, .message = "认证失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_login() {
@@ -183,7 +186,8 @@ std::optional<TdNotification> TdStateMachine::on_login_success(const std::string
     set_state(TdState::LoggedIn);
     SPDLOG_INFO("login success | sys_version={} date={} login_time={}", sys_version, date,
                 login_time);
-    return TdNotification{.level = DZ_NOTIFY_INFO, .popup = false, .message = "交易登录成功"};
+    return TdNotification{
+        .level = dztrader::NotifyLevel::Info, .popup = false, .message = "交易登录成功"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_login_failed(TdFailureCode code,
@@ -206,7 +210,7 @@ std::optional<TdNotification> TdStateMachine::on_login_failed(TdFailureCode code
     // message 保留通用文案: AccountSession 侧改用 login_failed_message() 构造带场景的正文,
     // 只取本结构的 level/popup (#407).
     return TdNotification{
-        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "交易登录失败"};
+        .level = dztrader::NotifyLevel::Error, .popup = /*popup=*/true, .message = "交易登录失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_settlement_confirm() {
@@ -264,8 +268,9 @@ std::optional<TdNotification> TdStateMachine::on_settlement_confirm_failed(
                  error_id);
     // message 保留通用文案: AccountSession 侧改用 settlement_confirm_failed_message()
     // 构造带场景的正文, 只取本结构的 level/popup (#488)。
-    return TdNotification{
-        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "结算单确认失败"};
+    return TdNotification{.level = dztrader::NotifyLevel::Error,
+                          .popup = /*popup=*/true,
+                          .message = "结算单确认失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_settlement_query() {
@@ -293,7 +298,8 @@ std::optional<TdNotification> TdStateMachine::on_settlement_query_done() {
     SPDLOG_INFO("settlement query done, ready to trade");
     // 返回值由调用方丢弃: 「交易就绪」与登录成功合并为一条通知 (ADR 0080 决策 5),
     // 见 AccountSession::drive_finalizer 的 kReady 分支。
-    return TdNotification{.level = DZ_NOTIFY_INFO, .popup = false, .message = "交易就绪"};
+    return TdNotification{
+        .level = dztrader::NotifyLevel::Info, .popup = false, .message = "交易就绪"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_instruments_load_failed(TdFailureCode code,
@@ -313,7 +319,7 @@ std::optional<TdNotification> TdStateMachine::on_instruments_load_failed(TdFailu
     SPDLOG_ERROR("instruments load failed | code={} error_id={}", td_failure_code_str(code),
                  error_id);
     return TdNotification{
-        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "合约加载失败"};
+        .level = dztrader::NotifyLevel::Error, .popup = /*popup=*/true, .message = "合约加载失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_position_query_failed(TdFailureCode code,
@@ -334,7 +340,7 @@ std::optional<TdNotification> TdStateMachine::on_position_query_failed(TdFailure
     // message 保留通用文案: AccountSession 侧改用 position_query_failed_message() 构造
     // 带场景的正文, 只取本结构的 level/popup (与其余失败态同形态)。
     return TdNotification{
-        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "持仓查询失败"};
+        .level = dztrader::NotifyLevel::Error, .popup = /*popup=*/true, .message = "持仓查询失败"};
 }
 
 void TdStateMachine::set_state(TdState new_state) {
@@ -475,11 +481,11 @@ void TdStateMachine::set_state(TdState new_state) {
     }
 }
 
-DzAccountState account_state_of(TdState state) noexcept {
+dztrader::AccountState account_state_of(TdState state) noexcept {
     switch (state) {
         case TdState::Idle:
         case TdState::Disconnected:
-            return DZ_ACCOUNT_OFFLINE;
+            return dztrader::AccountState::Offline;
         case TdState::Connecting:
         case TdState::Connected:
         case TdState::Authenticating:
@@ -494,11 +500,11 @@ DzAccountState account_state_of(TdState state) noexcept {
         case TdState::InstrumentsLoadFailed:  // 失败态属会话未就绪
         case TdState::PositionQueryFailed:    // 失败态属会话未就绪
         case TdState::QueryingSettlement:     // 登录收尾查询段仍属会话未就绪
-            return DZ_ACCOUNT_LOGGING_IN;
+            return dztrader::AccountState::LoggingIn;
         case TdState::Ready:
-            return DZ_ACCOUNT_READY;
+            return dztrader::AccountState::Ready;
     }
-    return DZ_ACCOUNT_OFFLINE;  // 防御: 未枚举值按 Offline
+    return dztrader::AccountState::Offline;  // 防御: 未枚举值按 Offline
 }
 
 void TdStateMachine::set_last_error(TdFailureCode code, const std::string& message, int error_id) {

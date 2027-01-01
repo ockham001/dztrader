@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 /// @brief 数据口径：累计量额差分、重复快照零增量、OI 取最后一笔、H/L 只用 last_price
@@ -83,10 +84,10 @@ TEST_F(IntradayBarDataTest, OpenInterestComesFromLastTick) {
 
 /// @brief high/low 只取 last_price：tick 自带的 highest_price/lowest_price 不参与
 TEST_F(IntradayBarDataTest, HighLowIgnoreTickAggregateExtremes) {
-    DzTick first = make_tick(9 * 3600, 100.0, 10, 1000.0, 7);
+    dztrader::Tick first = make_tick(9 * 3600, 100.0, 10, 1000.0, 7);
     first.highest_price = 500.0;
     first.lowest_price = 1.0;
-    DzTick second = make_tick(9 * 3600 + 30, 103.0, 12, 1236.0, 8);
+    dztrader::Tick second = make_tick(9 * 3600 + 30, 103.0, 12, 1236.0, 8);
     second.highest_price = 900.0;
     second.lowest_price = 0.5;
 
@@ -103,7 +104,7 @@ TEST_F(IntradayBarDataTest, HighLowIgnoreTickAggregateExtremes) {
 
 /// @brief 日内容 bar 不写 bid/ask/涨跌停/昨收：bar 全字段与不带这些字段的同一 tick 一致
 TEST_F(IntradayBarDataTest, QuoteFieldsDoNotPolluteBar) {
-    DzTick tick = make_tick(9 * 3600, 100.0, 10, 1000.0, 7);
+    dztrader::Tick tick = make_tick(9 * 3600, 100.0, 10, 1000.0, 7);
     tick.pre_close_price = 99.0;
     tick.upper_limit_price = 110.0;
     tick.lower_limit_price = 90.0;

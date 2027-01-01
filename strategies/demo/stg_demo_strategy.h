@@ -16,10 +16,10 @@
 #define DZTRADER_STRATEGIES_DEMO_STG_DEMO_STRATEGY_H_
 
 #include <dztrader/api.h>
-#include <dztrader/data_type.h>
-#include <dztrader/error.h>
+#include <dztrader/types.h>
+#include <dztrader/error_code.h>
 #include <dztrader/strategy_base.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <cstddef>
 #include <deque>
@@ -40,16 +40,16 @@ public:
     /// 每合约 tick 缓存上限 (环形: 新 tick 挤掉最旧一条)。
     static constexpr std::size_t kTickCacheCapacity = 100;
 
-    void on_start(DzContext* ctx) override;
+    void on_start(dztrader::Context* ctx) override;
     void on_stop() override;
     void on_ui_input(std::string_view data) override;
-    void on_tick(const DzTick& tick) override;
-    void on_order_report(const DzOrderReport& order_report) override;
-    void on_trade_report(const DzTradeReport& trade_report) override;
-    void on_position_info(const DzPositionInfo& position_info) override;
-    void on_trading_account(const DzTradingAccount& account) override;
-    void on_account_status(const DzAccountStatus& status) override;
-    void on_error(DzErrorCode errcode, std::string_view message) override;
+    void on_tick(const dztrader::Tick& tick) override;
+    void on_order_report(const dztrader::OrderReport& order_report) override;
+    void on_trade_report(const dztrader::TradeReport& trade_report) override;
+    void on_position_info(const dztrader::PositionInfo& position_info) override;
+    void on_trading_account(const dztrader::TradingAccount& account) override;
+    void on_account_status(const dztrader::AccountStatus& status) override;
+    void on_error(dztrader::ErrorCode errcode, std::string_view message) override;
 
     /// quit 命令置位; 引擎在 on_start 后与每批事件泵后探测, 命中即优雅退出 (exit 0)。
     bool should_exit() const noexcept { return quit_; }
@@ -75,10 +75,10 @@ private:
     /// md dump: 单帧多行, 每合约内按 (date,time,subseconds) 时间正序; limit=0 表示全部
     void emit_md_dump(std::size_t limit);
 
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     bool quit_ = false;
     /// 合约 -> 最近 tick 缓存; 透明比较器让 on_tick 的 find 免构造临时 std::string
-    std::map<std::string, std::deque<DzTick>, std::less<>> tick_cache_;
+    std::map<std::string, std::deque<dztrader::Tick>, std::less<>> tick_cache_;
 };
 
 }  // namespace dztrader::demo

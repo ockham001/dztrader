@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -48,14 +49,15 @@ protected:
 
 /// @brief time 超出 0..86399：丢弃并计入 out_of_session，不建立 bar、不回调
 TEST_F(IntradayBarGuardTest, InvalidTimeIsDroppedAndCountedAsOutOfSession) {
-    const DzTime invalid_times[] = {-1,
-                                    -86400,
-                                    86400,
-                                    90000,
-                                    std::numeric_limits<DzTime>::min(),
-                                    std::numeric_limits<DzTime>::max()};
-    for (const DzTime invalid_time : invalid_times) {
-        SCOPED_TRACE(::testing::Message() << "time=" << invalid_time);
+    const dztrader::Time invalid_times[] = {dztrader::Time{-1},
+                                            dztrader::Time{-86400},
+                                            dztrader::Time{86400},
+                                            dztrader::Time{90000},
+                                            dztrader::Time{std::numeric_limits<int32_t>::min()},
+                                            dztrader::Time{std::numeric_limits<int32_t>::max()}};
+    for (const dztrader::Time invalid_time : invalid_times) {
+        // 非合法 Time 的格式化会抛（second()=-1 不在 0-59）；trace 直接打印线上秒数。
+        SCOPED_TRACE(::testing::Message() << "time=" << invalid_time.seconds_since_midnight());
         builder_.on_tick(make_tick(invalid_time, 100.5, 10, 1005.0, 7));
         EXPECT_FALSE(builder_.has_current_bar());
     }
@@ -274,8 +276,8 @@ TEST_F(IntradayBarGuardTest, TicksWithinSameSecondAreAllAccepted) {
 
 /// @brief 交易日非正：丢弃并计入 out_of_order，不建立 bar
 TEST_F(IntradayBarGuardTest, NonPositiveTradingDayIsDroppedAsOutOfOrder) {
-    builder_.on_tick(make_tick(9 * 3600, 100.0, 10, 1000.0, 7, 0));
-    builder_.on_tick(make_tick(9 * 3600 + 10, 101.0, 12, 1212.0, 8, -3));
+    builder_.on_tick(make_tick(9 * 3600, 100.0, 10, 1000.0, 7, dztrader::Date{0}));
+    builder_.on_tick(make_tick(9 * 3600 + 10, 101.0, 12, 1212.0, 8, dztrader::Date{-3}));
 
     EXPECT_FALSE(builder_.has_current_bar());
     expect_stats(0, 2, 0);
@@ -286,7 +288,7 @@ TEST_F(IntradayBarGuardTest, NonPositiveTradingDayIsDroppedAsOutOfOrder) {
 TEST_F(IntradayBarGuardTest, RegressedTradingDayIsDroppedAsOutOfOrder) {
     const Bar reference = accepted_reference_bar();
 
-    builder_.on_tick(make_tick(9 * 3600 + 20, 104.0, 18, 1854.0, 12, TRADING_DAY - 1));
+    builder_.on_tick(make_tick(9 * 3600 + 20, 104.0, 18, 1854.0, 12, TRADING_DAY.add_days(-1)));
     expect_stats(0, 1, 0);
     ASSERT_TRUE(builder_.has_current_bar());
     expect_bar_equal(builder_.current_bar(), reference);
@@ -299,14 +301,14 @@ TEST_F(IntradayBarGuardTest, ForwardTradingDayResetsCumulativeBasis) {
     accepted_reference_bar();  // 当日累计量 15、累计额 1545
 
     // 新交易日、新桶：若错误沿用旧日基准，volume 会算成 3-15=-12
-    builder_.on_tick(make_tick(9 * 3600 + 60, 100.0, 3, 300.0, 7, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600 + 60, 100.0, 3, 300.0, 7, TRADING_DAY.add_days(1)));
     expect_stats(0, 0, 0);  // 既不是坏量也不是乱序
     ASSERT_TRUE(builder_.has_current_bar());
     EXPECT_EQ(builder_.current_bar().begin_sec, TSEC_09_00 + 60);
     EXPECT_EQ(builder_.current_bar().volume, 3);
     EXPECT_DOUBLE_EQ(builder_.current_bar().turnover, 300.0);
 
-    builder_.on_tick(make_tick(9 * 3600 + 120, 101.0, 5, 505.0, 8, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600 + 120, 101.0, 5, 505.0, 8, TRADING_DAY.add_days(1)));
     expect_stats(0, 0, 0);
     EXPECT_EQ(builder_.current_bar().volume, 2);  // 5 - 3
     EXPECT_DOUBLE_EQ(builder_.current_bar().turnover, 205.0);
@@ -320,7 +322,7 @@ TEST_F(IntradayBarGuardTest, ForwardTradingDayInSameBucketNeverPublishesNegative
     const int opens_before = count_events(sink_, EventKind::Open);
 
     // 09:00:30 仍属 09:00 桶，但已是新交易日、当日累计从 3 起
-    builder_.on_tick(make_tick(9 * 3600 + 30, 100.0, 3, 300.0, 7, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600 + 30, 100.0, 3, 300.0, 7, TRADING_DAY.add_days(1)));
     expect_stats(0, 0, 0);  // 跨日不算坏量
 
     // 交易日变化即便同桶也必须先 close 旧根、再 open 新根
@@ -345,7 +347,7 @@ TEST_F(IntradayBarGuardTest, ForwardTradingDayInSameBucketNeverPublishesNegative
 
     ASSERT_TRUE(builder_.has_current_bar());
     const Bar& bar = builder_.current_bar();
-    EXPECT_EQ(bar.date, TRADING_DAY + 1);
+    EXPECT_EQ(bar.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(bar.begin_sec, TSEC_09_00);  // 同一桶：begin_sec 不变
     EXPECT_EQ(bar.volume, 3);              // 以 0 为基准，不是 3 - 15
     EXPECT_DOUBLE_EQ(bar.turnover, 300.0);
@@ -356,7 +358,7 @@ TEST_F(IntradayBarGuardTest, ForwardTradingDayInSameBucketNeverPublishesNegative
 /// @brief 跨日同桶 tick 之后交易日倒退仍按乱序丢弃（跨日已换根，基准是当前 bar 的交易日）
 TEST_F(IntradayBarGuardTest, RegressedTradingDayAfterSameBucketCrossDayIsDropped) {
     accepted_reference_bar();
-    builder_.on_tick(make_tick(9 * 3600 + 30, 100.0, 3, 300.0, 7, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600 + 30, 100.0, 3, 300.0, 7, TRADING_DAY.add_days(1)));
     ASSERT_TRUE(builder_.has_current_bar());
     const Bar reference = builder_.current_bar();
 

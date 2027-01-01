@@ -24,7 +24,7 @@
 namespace dztrader::webui {
 namespace {
 
-using platform::DzBatchCancelRsp;
+using platform::BatchCancelRsp;
 
 /// 可控假定时器：记录每次安排的 (延迟, 回调)，由用例决定何时「到点」。
 class FakeScheduler {
@@ -101,7 +101,7 @@ TEST(BatchCancelServiceTest, CompleteDeliversCountsToWaitingRequest) {
     const int64_t id = service.allocate_request_id();
     ASSERT_TRUE(service.begin(id, capture.callback()));
 
-    DzBatchCancelRsp rsp;
+    dztrader::platform::BatchCancelRsp rsp;
     rsp.request_id = id;
     rsp.account_id = "acc_a";
     rsp.instrument_id = "rb2601";
@@ -137,7 +137,7 @@ TEST(BatchCancelServiceTest, ErrorIdSurfacesAsFailed) {
     const int64_t id = service.allocate_request_id();
     ASSERT_TRUE(service.begin(id, capture.callback()));
 
-    DzBatchCancelRsp rsp;
+    dztrader::platform::BatchCancelRsp rsp;
     rsp.request_id = id;
     rsp.error_id = 1;
     rsp.error_msg = "no_session";
@@ -171,7 +171,7 @@ TEST(BatchCancelServiceTest, TimeoutSettlesOnceAndReleasesIdForReuse) {
     service.abandon(reused);
 
     // 迟到的 RSP（td 在超时之后才处理完）：幂等忽略，不得再调回调。
-    DzBatchCancelRsp late_rsp;
+    dztrader::platform::BatchCancelRsp late_rsp;
     late_rsp.request_id = id;
     late_rsp.matched = 9;
     service.complete(late_rsp);
@@ -181,7 +181,7 @@ TEST(BatchCancelServiceTest, TimeoutSettlesOnceAndReleasesIdForReuse) {
 TEST(BatchCancelServiceTest, CompleteUnknownIdIsIgnored) {
     // 重复 RSP / 别人的编号：不得崩、不得新建在途项。
     BatchCancelService service;
-    DzBatchCancelRsp rsp;
+    dztrader::platform::BatchCancelRsp rsp;
     rsp.request_id = 42;
     EXPECT_NO_THROW(service.complete(rsp));
     EXPECT_EQ(service.pending_count(), 0u);

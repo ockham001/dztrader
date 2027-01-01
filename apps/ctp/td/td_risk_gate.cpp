@@ -9,23 +9,23 @@ namespace dztrader::ctp {
 
 namespace {
 
-RiskReject make_price_tick_reject(double price, double tick) {
-    RiskReject r;
+RiskRejectInfo make_price_tick_reject(double price, double tick) {
+    RiskRejectInfo r;
     r.rule_name = "price_tick";
     r.reason =
         "价格 " + std::to_string(price) + " 不是最小变动价位 " + std::to_string(tick) + " 的整数倍";
     return r;
 }
 
-RiskReject make_max_order_volume_reject(DzVolume volume, std::int32_t limit) {
-    RiskReject r;
+RiskRejectInfo make_max_order_volume_reject(dztrader::Volume volume, std::int32_t limit) {
+    RiskRejectInfo r;
     r.rule_name = "max_order_volume";
     r.reason = "单笔手数 " + std::to_string(volume) + " 超过上限 " + std::to_string(limit);
     return r;
 }
 
-RiskReject make_max_order_value_reject(double order_value, double limit) {
-    RiskReject r;
+RiskRejectInfo make_max_order_value_reject(double order_value, double limit) {
+    RiskRejectInfo r;
     r.rule_name = "max_order_value";
     r.reason = "单笔金额 " + std::to_string(order_value) + " 超过上限 " + std::to_string(limit);
     return r;
@@ -33,7 +33,9 @@ RiskReject make_max_order_value_reject(double order_value, double limit) {
 
 /// 该价格类型是否使用限价单最大手数。市价单（CTP `AnyPrice`）用市价上限；其余
 /// （限价 / FAK / FOK 在 CTP 侧都是 `LimitPrice`）用限价上限。
-bool is_market_price_type(DzPriceType t) noexcept { return t == DZ_PRICE_MARKET; }
+bool is_market_price_type(dztrader::PriceType t) noexcept {
+    return t == dztrader::PriceType::Market;
+}
 
 /// 两个「不检查」语义的阈值取更严者：`<= 0` 表示该来源未提供，不参与比较；
 /// 都未提供返回 0（= 不检查）。
@@ -47,7 +49,8 @@ std::int32_t stricter_volume_limit(std::int32_t configured, std::int32_t instrum
 
 }  // namespace
 
-std::optional<RiskReject> check_order_risk(const DzOrderReq& req, const RiskContext& ctx) noexcept {
+std::optional<RiskRejectInfo> check_order_risk(const dztrader::OrderReq& req,
+                                               const RiskContext& ctx) noexcept {
     // 关闭时 [[likely]] 分支预测, 几乎零开销（ADR 0068 决策 8：一条分支跳过全部拦截规则）
     if (!ctx.enabled) [[likely]] {
         return std::nullopt;

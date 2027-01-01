@@ -9,7 +9,7 @@
  *      决定，与它从哪条路径到达无关；
  *   2. **价格**：tick 对齐（买向下/卖向上，不偷价）、涨跌停夹取（挂涨跌停价而非拒单）、
  *      非法价格拒单、`price_tick` 不可用时跳过对齐；
- *   3. **手数**：差量为 0 不发单、幅值超 `DzVolume` 拒单、方向取符号。
+ *   3. **手数**：差量为 0 不发单、幅值超 `dztrader::Volume` 拒单、方向取符号。
  *
  * 这三层是「执行」最容易在边界上差一格的地方（`.5` 个 tick、恰好等于涨停、恰好等于
  * `INT32_MAX`），而且它们正确性独立于引擎与帧通道。ctx 侧的「谁该发单、发几次、报几条」
@@ -19,7 +19,7 @@
 
 #include <dztrader/bar_strategy/execution.h>
 #include <dztrader/bar_strategy/scaling.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 #include <cmath>
 #include <cstdint>
@@ -239,19 +239,22 @@ TEST(OrderPriceTest, TickAlignmentNeverMovesAgainstTheAccount) {
     constexpr double kTick = 0.1;
 
     // 买：向下取整（100.15 → 100.1；不是 100.2）
-    const PricePlan buy = dztrader::resolve_order_price(100.15, kTick, DZ_DIRECTION_LONG, tick);
+    const PricePlan buy =
+        dztrader::resolve_order_price(100.15, kTick, dztrader::Direction::Long, tick);
     ASSERT_TRUE(buy.valid);
     EXPECT_NEAR(buy.price, 100.1, 1e-9);
     EXPECT_EQ(buy.adjustment, PriceAdjustment::Tick);
 
     // 卖：向上取整（100.15 → 100.2）
-    const PricePlan sell = dztrader::resolve_order_price(100.15, kTick, DZ_DIRECTION_SHORT, tick);
+    const PricePlan sell =
+        dztrader::resolve_order_price(100.15, kTick, dztrader::Direction::Short, tick);
     ASSERT_TRUE(sell.valid);
     EXPECT_NEAR(sell.price, 100.2, 1e-9);
     EXPECT_EQ(sell.adjustment, PriceAdjustment::Tick);
 
     // 恰好落在网格上：不调整（0.3 / 0.1 在 IEEE-754 下不是 3，实现必须吸附）
-    const PricePlan exact = dztrader::resolve_order_price(0.3, kTick, DZ_DIRECTION_LONG, tick);
+    const PricePlan exact =
+        dztrader::resolve_order_price(0.3, kTick, dztrader::Direction::Long, tick);
     ASSERT_TRUE(exact.valid);
     EXPECT_DOUBLE_EQ(exact.price, 0.3);
     EXPECT_EQ(exact.adjustment, PriceAdjustment::None)
@@ -261,7 +264,8 @@ TEST(OrderPriceTest, TickAlignmentNeverMovesAgainstTheAccount) {
 /// **`price_tick` 不可用（= 0，元数据缺失）时跳过对齐**而不拒单
 TEST(OrderPriceTest, MissingPriceTickSkipsAlignmentWithoutRejecting) {
     const TickSnapshot tick = make_tick(0.0, 0.0);
-    const PricePlan plan = dztrader::resolve_order_price(100.15, 0.0, DZ_DIRECTION_LONG, tick);
+    const PricePlan plan =
+        dztrader::resolve_order_price(100.15, 0.0, dztrader::Direction::Long, tick);
     ASSERT_TRUE(plan.valid) << "missing metadata must not reject every order";
     EXPECT_DOUBLE_EQ(plan.price, 100.15);
     EXPECT_EQ(plan.adjustment, PriceAdjustment::None);
@@ -269,7 +273,7 @@ TEST(OrderPriceTest, MissingPriceTickSkipsAlignmentWithoutRejecting) {
     // 非有限/负的 price_tick 同样按「不可用」处理
     for (const double bad : {std::numeric_limits<double>::quiet_NaN(), -1.0}) {
         const PricePlan skipped =
-            dztrader::resolve_order_price(100.15, bad, DZ_DIRECTION_LONG, tick);
+            dztrader::resolve_order_price(100.15, bad, dztrader::Direction::Long, tick);
         ASSERT_TRUE(skipped.valid) << "price_tick=" << bad;
         EXPECT_DOUBLE_EQ(skipped.price, 100.15);
     }
@@ -287,29 +291,31 @@ TEST(OrderPriceTest, LimitPricesClampInsteadOfRejecting) {
 
     // 买价高于涨停 → 挂涨停价
     const PricePlan above_upper =
-        dztrader::resolve_order_price(120.0, kTick, DZ_DIRECTION_LONG, tick);
+        dztrader::resolve_order_price(120.0, kTick, dztrader::Direction::Long, tick);
     ASSERT_TRUE(above_upper.valid) << "a limit-up order must be clamped, not rejected";
     EXPECT_DOUBLE_EQ(above_upper.price, 110.0);
     EXPECT_EQ(above_upper.adjustment, PriceAdjustment::LimitUp);
 
     // 卖价低于跌停 → 挂跌停价
     const PricePlan below_lower =
-        dztrader::resolve_order_price(80.0, kTick, DZ_DIRECTION_SHORT, tick);
+        dztrader::resolve_order_price(80.0, kTick, dztrader::Direction::Short, tick);
     ASSERT_TRUE(below_lower.valid) << "a limit-down order must be clamped, not rejected";
     EXPECT_DOUBLE_EQ(below_lower.price, 90.0);
     EXPECT_EQ(below_lower.adjustment, PriceAdjustment::LimitDown);
 
     // 反向不夹：买单低于跌停 / 卖单高于涨停都是合法挂单
-    const PricePlan low_buy = dztrader::resolve_order_price(85.0, kTick, DZ_DIRECTION_LONG, tick);
+    const PricePlan low_buy =
+        dztrader::resolve_order_price(85.0, kTick, dztrader::Direction::Long, tick);
     EXPECT_DOUBLE_EQ(low_buy.price, 85.0);
     EXPECT_EQ(low_buy.adjustment, PriceAdjustment::None);
     const PricePlan high_sell =
-        dztrader::resolve_order_price(120.0, kTick, DZ_DIRECTION_SHORT, tick);
+        dztrader::resolve_order_price(120.0, kTick, dztrader::Direction::Short, tick);
     EXPECT_DOUBLE_EQ(high_sell.price, 120.0);
     EXPECT_EQ(high_sell.adjustment, PriceAdjustment::None);
 
     // 恰好等于涨跌停：不夹（边界含）
-    const PricePlan at_upper = dztrader::resolve_order_price(110.0, kTick, DZ_DIRECTION_LONG, tick);
+    const PricePlan at_upper =
+        dztrader::resolve_order_price(110.0, kTick, dztrader::Direction::Long, tick);
     EXPECT_DOUBLE_EQ(at_upper.price, 110.0);
     EXPECT_EQ(at_upper.adjustment, PriceAdjustment::None);
 
@@ -318,7 +324,7 @@ TEST(OrderPriceTest, LimitPricesClampInsteadOfRejecting) {
     stale.upper_limit = 110.0;
     stale.lower_limit = 90.0;
     const PricePlan no_snapshot =
-        dztrader::resolve_order_price(120.0, kTick, DZ_DIRECTION_LONG, stale);
+        dztrader::resolve_order_price(120.0, kTick, dztrader::Direction::Long, stale);
     EXPECT_DOUBLE_EQ(no_snapshot.price, 120.0);
     EXPECT_EQ(no_snapshot.adjustment, PriceAdjustment::None) << "stale snapshot must not clamp";
 }
@@ -337,7 +343,8 @@ TEST(OrderPriceTest, NonPositiveOrNonFinitePricesAreRejected) {
                                  std::numeric_limits<double>::infinity(),
                                  -std::numeric_limits<double>::infinity()};
     for (const double bad : bad_prices) {
-        for (const DzDirection direction : {DZ_DIRECTION_LONG, DZ_DIRECTION_SHORT}) {
+        for (const dztrader::Direction direction :
+             {dztrader::Direction::Long, dztrader::Direction::Short}) {
             const PricePlan plan = dztrader::resolve_order_price(bad, 0.5, direction, tick);
             EXPECT_FALSE(plan.valid) << "price=" << bad;
             EXPECT_EQ(plan.adjustment, PriceAdjustment::None);
@@ -353,7 +360,8 @@ TEST(OrderPriceTest, NonPositiveOrNonFinitePricesAreRejected) {
 TEST(OrderPriceTest, LimitClampWinsOverTickAlignment) {
     const TickSnapshot tick = make_tick(110.0, 90.0);
     // 买价 119.7，tick 0.5：先向下对齐到 119.5，再夹到 110
-    const PricePlan plan = dztrader::resolve_order_price(119.7, 0.5, DZ_DIRECTION_LONG, tick);
+    const PricePlan plan =
+        dztrader::resolve_order_price(119.7, 0.5, dztrader::Direction::Long, tick);
     ASSERT_TRUE(plan.valid);
     EXPECT_DOUBLE_EQ(plan.price, 110.0) << "the clamped price must not be re-aligned afterwards";
     EXPECT_EQ(plan.adjustment, PriceAdjustment::LimitUp);
@@ -375,12 +383,12 @@ TEST(OrderVolumeTest, ZeroDeltaProducesNoOrder) {
 TEST(OrderVolumeTest, DeltaMagnitudeAndDirection) {
     EXPECT_EQ(dztrader::order_volume(3), Volume{3});
     EXPECT_EQ(dztrader::order_volume(-3), Volume{3}) << "magnitude is non-negative";
-    EXPECT_EQ(dztrader::direction_of(3), DZ_DIRECTION_LONG);
-    EXPECT_EQ(dztrader::direction_of(-3), DZ_DIRECTION_SHORT);
+    EXPECT_EQ(dztrader::direction_of(3), dztrader::Direction::Long);
+    EXPECT_EQ(dztrader::direction_of(-3), dztrader::Direction::Short);
 }
 
 /**
- * **超出 `DzVolume` 范围拒单**（AC「非法数量拒单」）。
+ * **超出 `dztrader::Volume` 范围拒单**（AC「非法数量拒单」）。
  *
  * 静默 `static_cast<Volume>(int64)` 会截断成完全不同的手数；拒单至少让偏差可见。
  */
@@ -463,13 +471,15 @@ TickSnapshot make_quote(double bid, double ask, double last) {
 TEST(SyncPriceTest, OpponentPriceTakesTheOtherSideOfTheBook) {
     const TickSnapshot quote = make_quote(/*bid=*/4999.5, /*ask=*/5000.5, /*last=*/5000.0);
 
-    const SyncPricePlan buy = resolve_sync_price(DZ_DIRECTION_LONG, /*market=*/false, quote);
+    const SyncPricePlan buy =
+        resolve_sync_price(dztrader::Direction::Long, /*market=*/false, quote);
     ASSERT_TRUE(buy.valid);
     EXPECT_EQ(buy.source, SyncPriceSource::Opponent);
-    EXPECT_EQ(buy.price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(buy.price_type, dztrader::PriceType::Limit);
     EXPECT_DOUBLE_EQ(buy.price, 5000.5) << "a buy sync order takes ask1";
 
-    const SyncPricePlan sell = resolve_sync_price(DZ_DIRECTION_SHORT, /*market=*/false, quote);
+    const SyncPricePlan sell =
+        resolve_sync_price(dztrader::Direction::Short, /*market=*/false, quote);
     ASSERT_TRUE(sell.valid);
     EXPECT_EQ(sell.source, SyncPriceSource::Opponent);
     EXPECT_DOUBLE_EQ(sell.price, 4999.5) << "a sell sync order takes bid1";
@@ -486,20 +496,21 @@ TEST(SyncPriceTest, MissingBookFallsBackToLastPrice) {
     // 只有最新价，盘口两档都是 0
     const TickSnapshot quote = make_quote(/*bid=*/0.0, /*ask=*/0.0, /*last=*/5000.0);
 
-    const SyncPricePlan buy = resolve_sync_price(DZ_DIRECTION_LONG, false, quote);
+    const SyncPricePlan buy = resolve_sync_price(dztrader::Direction::Long, false, quote);
     ASSERT_TRUE(buy.valid);
     EXPECT_EQ(buy.source, SyncPriceSource::Last);
     EXPECT_DOUBLE_EQ(buy.price, 5000.0);
 
-    const SyncPricePlan sell = resolve_sync_price(DZ_DIRECTION_SHORT, false, quote);
+    const SyncPricePlan sell = resolve_sync_price(dztrader::Direction::Short, false, quote);
     ASSERT_TRUE(sell.valid);
     EXPECT_EQ(sell.source, SyncPriceSource::Last);
     EXPECT_DOUBLE_EQ(sell.price, 5000.0);
 
     // 一侧缺档也只影响那一侧：买一侧仍有 ask 时买单取对手价，卖单回退最新价
     const TickSnapshot half = make_quote(/*bid=*/0.0, /*ask=*/5001.0, /*last=*/5000.0);
-    EXPECT_EQ(resolve_sync_price(DZ_DIRECTION_LONG, false, half).source, SyncPriceSource::Opponent);
-    const SyncPricePlan sell_half = resolve_sync_price(DZ_DIRECTION_SHORT, false, half);
+    EXPECT_EQ(resolve_sync_price(dztrader::Direction::Long, false, half).source,
+              SyncPriceSource::Opponent);
+    const SyncPricePlan sell_half = resolve_sync_price(dztrader::Direction::Short, false, half);
     EXPECT_EQ(sell_half.source, SyncPriceSource::Last);
     EXPECT_DOUBLE_EQ(sell_half.price, 5000.0);
 }
@@ -513,12 +524,13 @@ TEST(SyncPriceTest, MissingBookFallsBackToLastPrice) {
 TEST(SyncPriceTest, NoMarketDataYieldsUnavailable) {
     // 完全没有行情：快照默认构造（valid = false）
     const SyncPricePlan plan =
-        resolve_sync_price(DZ_DIRECTION_LONG, /*market=*/false, TickSnapshot{});
+        resolve_sync_price(dztrader::Direction::Long, /*market=*/false, TickSnapshot{});
     EXPECT_FALSE(plan.valid);
     EXPECT_EQ(plan.source, SyncPriceSource::Unavailable);
 
     // valid 但价格全是 0（盘口与最新价都缺）
-    const SyncPricePlan zeroed = resolve_sync_price(DZ_DIRECTION_LONG, false, make_quote(0, 0, 0));
+    const SyncPricePlan zeroed =
+        resolve_sync_price(dztrader::Direction::Long, false, make_quote(0, 0, 0));
     EXPECT_FALSE(zeroed.valid);
     EXPECT_EQ(zeroed.source, SyncPriceSource::Unavailable);
 
@@ -526,8 +538,8 @@ TEST(SyncPriceTest, NoMarketDataYieldsUnavailable) {
     const TickSnapshot nan_quote = make_quote(std::numeric_limits<double>::quiet_NaN(),
                                               std::numeric_limits<double>::quiet_NaN(),
                                               std::numeric_limits<double>::quiet_NaN());
-    EXPECT_FALSE(resolve_sync_price(DZ_DIRECTION_LONG, false, nan_quote).valid);
-    EXPECT_FALSE(resolve_sync_price(DZ_DIRECTION_SHORT, false, nan_quote).valid);
+    EXPECT_FALSE(resolve_sync_price(dztrader::Direction::Long, false, nan_quote).valid);
+    EXPECT_FALSE(resolve_sync_price(dztrader::Direction::Short, false, nan_quote).valid);
 }
 
 /**
@@ -539,9 +551,10 @@ TEST(SyncPriceTest, NoMarketDataYieldsUnavailable) {
 TEST(SyncPriceTest, MarketPriceIgnoresMarketDataEntirely) {
     for (const TickSnapshot& quote :
          {TickSnapshot{}, make_quote(0, 0, 0), make_quote(4999.5, 5000.5, 5000.0)}) {
-        const SyncPricePlan plan = resolve_sync_price(DZ_DIRECTION_LONG, /*market=*/true, quote);
+        const SyncPricePlan plan =
+            resolve_sync_price(dztrader::Direction::Long, /*market=*/true, quote);
         EXPECT_TRUE(plan.valid) << "market orders do not depend on market data";
-        EXPECT_EQ(plan.price_type, DZ_PRICE_MARKET);
+        EXPECT_EQ(plan.price_type, dztrader::PriceType::Market);
         EXPECT_EQ(plan.source, SyncPriceSource::Market);
         EXPECT_DOUBLE_EQ(plan.price, 0.0);
     }

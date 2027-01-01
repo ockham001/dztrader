@@ -1,9 +1,10 @@
 #include "c_interop_probe.h"
 #include "date_exhaustive_cases.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/date_time/time.h>
+#include <dztrader/structs.h>
 
 #include <bit>
 #include <chrono>
@@ -20,18 +21,22 @@ using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 // ============================================================
-// 布局与零开销（ADR 0075 决策 9，#658 AC）
+// 布局与零开销（ADR 0075 决策 9、ADR 0101 决策 9/10）
 // ============================================================
-static_assert(sizeof(Date) == sizeof(DzDate), "date must stay bit-identical to dzdate");
-static_assert(alignof(Date) == alignof(DzDate), "date alignment must match dzdate");
+static_assert(sizeof(Date) == 4, "date must stay 4 bytes (bit-identical to the wire int32_t)");
+static_assert(alignof(Date) == 4, "date must stay 4-byte aligned");
 static_assert(std::is_trivially_copyable_v<Date>, "date must be trivially copyable");
 static_assert(std::is_standard_layout_v<Date>, "date must be standard layout");
-static_assert(std::is_convertible_v<DzDate, Date>, "dzdate -> date must be implicit");
-static_assert(std::is_convertible_v<Date, DzDate>, "date -> dzdate must be implicit");
+
+// 去掉隐式转换（ADR 0101 决策 10）：与 int32_t 双向都不允许隐式互转、无 operator int32_t。
+static_assert(!std::is_convertible_v<int32_t, Date>, "int32_t -> date must not be implicit");
+static_assert(!std::is_convertible_v<Date, int32_t>, "date -> int32_t must not be implicit");
+static_assert(std::is_constructible_v<Date, int32_t>, "date must keep explicit int32_t ctor");
+static_assert(!CanStaticCastToInt32<Date>::value, "date must not expose operator int32_t");
 
 // 两个不同语义的类型互不串味：不可转换、不可比较（ADR 0075 决策 3）。
-// Date 自身保留 Date<=>Date 是这条保证的前置条件：否则两者会各自经 operator Dz* 落到
-// 内建 int 比较上而编译通过。
+// Date 自身保留 Date<=>Date 是这条保证的前置条件：否则两者会各自经隐式转换落到内建 int
+// 比较上而编译通过。
 static_assert(!std::is_convertible_v<Time, Date>);
 static_assert(!std::is_convertible_v<Date, Time>);
 static_assert(!CanEq<Time, Date>::value);
@@ -41,22 +46,28 @@ static_assert(!CanLt<Date, Time>::value);
 static_assert(!CanSpaceship<Time, Date>::value);
 static_assert(!CanSpaceship<Date, Time>::value);
 
-// ============================================================
-// 混合比较（ADR 0075 决策 3）
-// ============================================================
-static_assert(CanEq<Date, DzDate>::value);
-static_assert(CanEq<DzDate, Date>::value);
-static_assert(CanLt<Date, DzDate>::value);
-static_assert(CanLt<DzDate, Date>::value);
-static_assert(CanSpaceship<Date, DzDate>::value);
-static_assert(CanSpaceship<DzDate, Date>::value);
+// 同类型比较可用（ADR 0075 决策 3；Date 与裸 int 不再可比——ADR 0101 决策 10）。
+static_assert(CanEq<Date, Date>::value);
+static_assert(CanLt<Date, Date>::value);
+static_assert(CanSpaceship<Date, Date>::value);
+static_assert(!CanEq<Date, int>::value);
+static_assert(!CanEq<int, Date>::value);
+static_assert(!CanLt<Date, int>::value);
+
+// `Date`/`Time` 进入公开 shm 结构体字段（ADR 0101 决策 9）：字段类型逐项就是值类型本身。
+static_assert(std::is_same_v<decltype(dztrader::Tick::date), Date>);
+static_assert(std::is_same_v<decltype(dztrader::OrderReport::date), Date>);
+static_assert(std::is_same_v<decltype(dztrader::TradeReport::date), Date>);
+static_assert(std::is_same_v<decltype(dztrader::PositionInfo::date), Date>);
+static_assert(std::is_same_v<decltype(dztrader::TradingAccount::date), Date>);
+static_assert(std::is_same_v<decltype(dztrader::AccountStatus::date), Date>);
+static_assert(std::is_same_v<decltype(bar::Bar::date), Date>);
 
 // ============================================================
 // 裸整数算术编译期拒绝；保留 days/months/years 与 Date - Date（ADR 0075 决策 4）
 // ============================================================
 static_assert(!CanAdd<Date, int>::value);
 static_assert(!CanAdd<int, Date>::value);
-static_assert(!CanAdd<Date, DzDate>::value);
 static_assert(!CanAdd<Date, Date>::value);
 static_assert(!CanSub<Date, int>::value);
 static_assert(!CanSub<int, Date>::value);
@@ -86,28 +97,34 @@ static_assert(CanSub<Date, Date>::value);
 static_assert(
     std::is_same_v<decltype(std::declval<Date>() - std::declval<Date>()), std::chrono::days>);
 
-// 模拟 shm 帧（`DzTick` 形态）与 `bar::Bar` 的日期字段布局：Date/Time 与裸 C 类型
-// 逐字节可互换（`Bar` 的时间字段是交易日内秒，不属本类型族，见 c_interop_probe.h 说明）。
+// 模拟 shm 帧（`dztrader::Tick` 形态）与 `bar::Bar` 的日期字段布局：`Date`/`Time` 与
+// 线上裸字 `std::int32_t` 逐字节可互换（`Bar` 的时间字段是交易日内秒，不属本类型族，
+// 见 c_interop_probe.h 说明）。
 static_assert(sizeof(MimicTickC) == sizeof(MimicTickCpp));
 static_assert(alignof(MimicTickC) == alignof(MimicTickCpp));
 static_assert(std::is_trivially_copyable_v<MimicTickCpp>);
 static_assert(std::is_standard_layout_v<MimicTickCpp>);
 static_assert(sizeof(MimicBarDateC) == sizeof(MimicBarDateCpp));
 static_assert(alignof(MimicBarDateC) == alignof(MimicBarDateCpp));
-// 「只换 date、不改 ABI」的硬证据：mimic 的 C 版照抄真实 `bar::Bar` 的字段与顺序，
-// 因此两版等价就等价于「把 `Bar::date` 换成 `Date` 不需要重排」。
+// 「`Bar::date` 是 `Date` 且不改 ABI」的硬证据：mimic 的 C++ 版照抄真实 `bar::Bar` 的
+// 字段与顺序，C 版把 `date` 换成线上裸字 `std::int32_t`；两版等价就等价于「`Bar::date`
+// 用 4 字节的 `Date` 不需要重排」。
 //
 // 只比 `sizeof`/`alignof` 不够（等宽字段互换位置能骗过它们），故逐字段钉
 // `offsetof` + 类型：任何一处偏移或宽度变化都会编译失败，改名则是编译期符号不存在。
 // 已知盲区（有意接受）：往 7 字节尾部 padding 里塞一个更小的新字段（如 `bool`@89）不会
 // 改变 sizeof/alignof 与既有偏移，这套断言抓不到——那时 `Bar` 的 ABI 也确实没变。
-#define DZ_TEST_ASSERT_FIELD_LAYOUT(field)                                                   \
-    static_assert(offsetof(MimicBarDateC, field) == offsetof(bar::Bar, field),               \
-                  "field " #field " moved in mimic Bar layout");                             \
-    static_assert(std::is_same_v<decltype(MimicBarDateC::field), decltype(bar::Bar::field)>, \
-                  "field " #field " changed type in mimic Bar layout")
+#define DZ_TEST_ASSERT_FIELD_LAYOUT(field)                                                     \
+    static_assert(offsetof(MimicBarDateC, field) == offsetof(bar::Bar, field),                 \
+                  "field " #field " moved in mimic Bar layout");                               \
+    static_assert(offsetof(MimicBarDateCpp, field) == offsetof(bar::Bar, field),               \
+                  "field " #field " moved in typed Bar mimic layout");                         \
+    static_assert(std::is_same_v<decltype(MimicBarDateCpp::field), decltype(bar::Bar::field)>, \
+                  "field " #field " changed type in typed Bar mimic layout")
 static_assert(sizeof(MimicBarDateC) == sizeof(bar::Bar));
 static_assert(alignof(MimicBarDateC) == alignof(bar::Bar));
+static_assert(sizeof(MimicBarDateCpp) == sizeof(bar::Bar));
+static_assert(alignof(MimicBarDateCpp) == alignof(bar::Bar));
 DZ_TEST_ASSERT_FIELD_LAYOUT(date);
 DZ_TEST_ASSERT_FIELD_LAYOUT(begin_sec);
 DZ_TEST_ASSERT_FIELD_LAYOUT(last_tick_sec);
@@ -137,6 +154,8 @@ protected:
 TEST_F(DateTest, DefaultConstructorIsEpoch) {
     Date d;
     EXPECT_EQ(d.days_since_epoch(), 0);
+    EXPECT_EQ(d, Date::INVALID);
+    EXPECT_FALSE(d.is_valid());
     EXPECT_EQ(d.year(), 1970);
     EXPECT_EQ(d.month(), 1);
     EXPECT_EQ(d.day(), 1);
@@ -646,34 +665,61 @@ TEST_F(DateTest, MonthEndTruncationAdjacentAndCrossYearOffsets) {
 }
 
 // ============================================================
-// 与 DzDate 的互转、混合比较、零开销（#658 AC）
+// 显式转换 / 无效值与 is_valid() 边界（ADR 0101 决策 9/10）
 // ============================================================
 
-TEST_F(DateTest, ImplicitConversionBothDirections) {
+TEST_F(DateTest, ExplicitConstructionAndAccessors) {
     const Date d{2024, 6, 15};
-    const DzDate dz = d;  // C++ -> C 隐式
-    EXPECT_EQ(dz, d.days_since_epoch());
-    const Date back = dz;  // C -> C++ 隐式
+    const int32_t days = d.days_since_epoch();
+    EXPECT_EQ(days, 19889);
+    const Date back{days};  // 显式构造（explicit，不校验）
     EXPECT_EQ(back, d);
-    // 函数传参两个方向都无需 cast，且形参类型显式钉住（见 round_trip 注释）
-    EXPECT_EQ(round_trip<Date>(dz), d);
-    EXPECT_EQ(round_trip<DzDate>(d), d.days_since_epoch());
+    static_assert(std::is_constructible_v<Date, int32_t>);
+    static_assert(!std::is_convertible_v<int32_t, Date>);
+    SUCCEED();
 }
 
-TEST_F(DateTest, WritesIntoShmFieldWithoutCast) {
-    MimicTickC c_row;
-    c_row.date = Date{2024, 6, 15};  // 直接写进 DzDate 字段
-    EXPECT_EQ(c_row.date, 19889);
-    const Date read_back = c_row.date;  // 从 DzDate 字段直接读
-    EXPECT_EQ(read_back, (Date{2024, 6, 15}));
-    EXPECT_EQ(c_row.date, read_back);  // 与裸 C 值直接比较
+TEST_F(DateTest, InvalidValueAndIsValidBoundary) {
+    static_assert(Date::INVALID.days_since_epoch() == 0);
+    EXPECT_EQ(Date::INVALID.days_since_epoch(), 0);
+    EXPECT_FALSE(Date::INVALID.is_valid());
+    // `Date{}` / `Date{0}` 都是 Date::INVALID（零初始化 POD = 未提供，ADR 0101 决策 10）。
+    EXPECT_EQ(Date{}, Date::INVALID);
+    EXPECT_EQ((Date{0}), Date::INVALID);
+    EXPECT_FALSE((Date{0}).is_valid());
+    // is_valid() == days > 0：1970-01-01 及以前无效，1970-01-02 起有效（边界写入文档）。
+    EXPECT_FALSE((Date{-1}).is_valid());
+    EXPECT_FALSE((Date{1970, 1, 1}).is_valid());
+    EXPECT_FALSE(Date::from_year_month_day(1970, 1, 1).is_valid());
+    EXPECT_FALSE(Date::from_string("19700101", "%Y%m%d").is_valid());
+    EXPECT_FALSE((Date{1969, 12, 31}).is_valid());
+    EXPECT_TRUE((Date{1}).is_valid());
+    EXPECT_TRUE((Date{2024, 6, 15}).is_valid());
+    EXPECT_TRUE(Date::from_year_month_day(1970, 1, 2).is_valid());
+    for (const int32_t days : {-2, -1, 0, 1, 2}) {
+        EXPECT_EQ((Date{days}).is_valid(), days > 0) << "days=" << days;
+    }
 }
 
-TEST_F(DateTest, MixedComparisonAllForms) {
+TEST_F(DateTest, WritesIntoShmFieldWithExplicitValue) {
+    // shm 字段现在就是 `Date`（ADR 0101 决策 9）：直接赋值同类型，不再经旧 C 别名互转。
+    dztrader::Tick tick{};
+    tick.date = Date{2024, 6, 15};
+    EXPECT_EQ(tick.date, (Date{2024, 6, 15}));
+    EXPECT_EQ(tick.date.days_since_epoch(), 19889);
+    EXPECT_TRUE(tick.date.is_valid());
+    MimicTickCpp typed_row{};
+    typed_row.date = tick.date;
+    EXPECT_EQ(typed_row.date, tick.date);
+    // 与线上裸字逐位一致：bit_cast<int32_t> == days_since_epoch()
+    EXPECT_EQ(std::bit_cast<int32_t>(typed_row.date), typed_row.date.days_since_epoch());
+}
+
+TEST_F(DateTest, ComparisonOperatorsAndSpaceship) {
     const Date d{2024, 6, 15};
-    const DzDate same = d.days_since_epoch();
-    const DzDate later = same + 1;
-    const DzDate earlier = same - 1;
+    const Date same = d;
+    const Date later = d.add_days(1);
+    const Date earlier = d.add_days(-1);
 
     // 12 种形态：== != < <= > >= × 两个方向（<=> 另行断言，见下）
     EXPECT_TRUE(d == same);
@@ -699,21 +745,24 @@ TEST_F(DateTest, MixedComparisonAllForms) {
 
 TEST_F(DateTest, BitCastRoundTripIsLossless) {
     const Date d{2024, 6, 15};
-    const DzDate bits = std::bit_cast<DzDate>(d);
+    const int32_t bits = std::bit_cast<int32_t>(d);
     EXPECT_EQ(bits, d.days_since_epoch());
     EXPECT_EQ(std::bit_cast<Date>(bits), d);
+    // Date::INVALID（0）与负值哨兵同样按位模式无损往返
+    EXPECT_EQ(std::bit_cast<int32_t>(Date::INVALID), 0);
+    EXPECT_EQ(std::bit_cast<Date>(0), Date::INVALID);
     const Date sentinel{-1};
-    EXPECT_EQ(std::bit_cast<DzDate>(sentinel), -1);
-    EXPECT_EQ(std::bit_cast<Date>(std::bit_cast<DzDate>(sentinel)).days_since_epoch(), -1);
+    EXPECT_EQ(std::bit_cast<int32_t>(sentinel), -1);
+    EXPECT_EQ(std::bit_cast<Date>(std::bit_cast<int32_t>(sentinel)).days_since_epoch(), -1);
 }
 
-// 一元运算同样会经 `operator DzDate` 静默退化成内建 int 运算（`Date d = -x;`）。
-// `!d` 有意保留——真值化是固有残留风险，权威说明见 time.h 同名护栏。
+// ADR 0101 决策 10 去掉隐式转换后，`-d` / `+d` / `~d` / `!d` 全部编译失败（无
+// operator int32_t / operator bool；删模板护栏仍在）。
 TEST_F(DateTest, UnaryOperatorsAreRejected) {
     static_assert(!CanUnaryMinus<Date>::value);
     static_assert(!CanUnaryPlus<Date>::value);
     static_assert(!CanComplement<Date>::value);
-    static_assert(CanLogicalNot<Date>::value);
+    static_assert(!CanLogicalNot<Date>::value);
     // 真实 duration 的取负不受影响
     static_assert(CanUnaryMinus<std::chrono::days>::value);
     EXPECT_EQ((Date{2024, 6, 15} - std::chrono::days{15}), (Date{2024, 5, 31}));
@@ -734,7 +783,7 @@ TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
     std::memset(static_cast<void*>(&c_row), 0, sizeof(c_row));
     std::memset(static_cast<void*>(&cpp_row), 0, sizeof(cpp_row));
 
-    c_row.date = Date{2024, 6, 15};
+    c_row.date = Date{2024, 6, 15}.days_since_epoch();
     c_row.begin_sec = 34200;
     c_row.open = 4000.5;
 
@@ -743,22 +792,22 @@ TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
     cpp_row.open = 4000.5;
 
     EXPECT_EQ(std::memcmp(&c_row, &cpp_row, sizeof(c_row)), 0);
-    EXPECT_EQ(c_row.date, cpp_row.date);
+    EXPECT_EQ(c_row.date, cpp_row.date.days_since_epoch());
     EXPECT_EQ(cpp_row.date, (Date{2024, 6, 15}));
 
-    // 反向：把 C 行整块搬进 C++ 行，字段语义等价
+    // 反向：把线上裸字行整块搬进类型化行，字段语义等价
     MimicBarDateCpp copied;
     std::memset(static_cast<void*>(&copied), 0, sizeof(copied));
     std::memcpy(static_cast<void*>(&copied), &c_row, sizeof(c_row));
-    EXPECT_EQ(copied.date, c_row.date);
+    EXPECT_EQ(copied.date.days_since_epoch(), c_row.date);
     EXPECT_EQ(copied.begin_sec, c_row.begin_sec);
     EXPECT_EQ(copied.open, c_row.open);
 }
 
 TEST_F(DateTest, MimicTickLayoutIsByteIdenticalToCStruct) {
     MimicTickC c_row;
-    c_row.date = Date{2024, 6, 15};
-    c_row.time = Time{9, 30, 15};
+    c_row.date = Date{2024, 6, 15}.days_since_epoch();
+    c_row.time = Time{9, 30, 15}.seconds_since_midnight();
     c_row.last_price = 4000.5;
 
     MimicTickCpp cpp_row;
@@ -768,11 +817,11 @@ TEST_F(DateTest, MimicTickLayoutIsByteIdenticalToCStruct) {
 
     EXPECT_EQ(std::memcmp(&c_row, &cpp_row, sizeof(c_row)), 0);
 
-    // 反向：把 C 结构体整块 memcpy 到 C++ 结构体，字段语义等价
+    // 反向：把线上裸字结构体整块 memcpy 到类型化结构体，字段语义等价
     MimicTickCpp copied{};
     // -Wclass-memaccess 认可显式转 void* 的「按字节搬运」语义，shm 互操作正是此意。
     std::memcpy(static_cast<void*>(&copied), &c_row, sizeof(c_row));
-    EXPECT_EQ(copied.date, c_row.date);
-    EXPECT_EQ(copied.time, c_row.time);
+    EXPECT_EQ(copied.date.days_since_epoch(), c_row.date);
+    EXPECT_EQ(copied.time.seconds_since_midnight(), c_row.time);
     EXPECT_EQ(copied.last_price, c_row.last_price);
 }

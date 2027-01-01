@@ -1,21 +1,21 @@
 # 帧契约：策略
 
-本文件覆盖 `DZ_FRAME_UI_INPUT`、`DZ_FRAME_OUTPUT_UI`、`DZ_FRAME_SET_LOGICAL_POSITION`、`DZ_FRAME_RTN_LOGICAL_POSITIONS`、`DZ_FRAME_SCHEDULE` 五个帧，以及策略 SDK（`dz_next_event`）对平台帧的拦截/放行总则。其他帧总则见《帧契约：通用规则》；SDK 全量透传的 `DZ_FRAME_ACCOUNT_STATUS` 帧语义见《帧契约：账户登录状态》。
+本文件覆盖 `dztrader::FRAME_UI_INPUT`、`dztrader::FRAME_OUTPUT_UI`、`dztrader::FRAME_SET_LOGICAL_POSITION`、`dztrader::FRAME_RTN_LOGICAL_POSITIONS`、`dztrader::FRAME_SCHEDULE` 五个帧，以及策略 SDK（`dz_next_event`）对平台帧的拦截/放行总则。其他帧总则见《帧契约：通用规则》；SDK 全量透传的 `dztrader::FRAME_ACCOUNT_STATUS` 帧语义见《帧契约：账户登录状态》。
 
-- `UI_INPUT` / `OUTPUT_UI`：策略与 UI 之间的交互文本/数据帧，使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = **策略 ID**（裸策略 ID，如 `stg_demo`，见契约 process 的 `ProcessConfig` 策略条目；策略间唯一）。
-- `SET_LOGICAL_POSITION`：**basic 帧**（仅 `DzFrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为策略 ID。
-- `RTN_LOGICAL_POSITIONS`：**JSON ext 帧**（`DzExtFrameHeader`，无 `instance_id`），仅 master 写出；payload 为全量策略逻辑持仓镜像（策略逻辑持仓快照），见下。
-- `SCHEDULE`：策略定时器触发帧（`dz_schedule_*`），**仅 SDK 本地合成、不写共享内存**，经 `dz_next_event` 返回；basic 布局 `DzFrameHeader` + `DzScheduleEvent{timer_id}`（16 字节），指针有效期至下一次 `dz_next_event`/`dz_release`。
+- `UI_INPUT` / `OUTPUT_UI`：策略与 UI 之间的交互文本/数据帧，使用 `dztrader::ExtInstFrameHeader` 扩展头，`instance_id` = **策略 ID**（裸策略 ID，如 `stg_demo`，见契约 process 的 `ProcessConfig` 策略条目；策略间唯一）。
+- `SET_LOGICAL_POSITION`：**basic 帧**（仅 `dztrader::FrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为策略 ID。
+- `RTN_LOGICAL_POSITIONS`：**JSON ext 帧**（`dztrader::ExtFrameHeader`，无 `instance_id`），仅 master 写出；payload 为全量策略逻辑持仓镜像（策略逻辑持仓快照），见下。
+- `SCHEDULE`：策略定时器触发帧（`dz_schedule_*`），**仅 SDK 本地合成、不写共享内存**，经 `dz_next_event` 返回；basic 布局 `dztrader::FrameHeader` + `dztrader::ScheduleEvent{timer_id}`（16 字节），指针有效期至下一次 `dz_next_event`/`dz_release`。
 
-**身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：**由策略条目的入口文件名（`exe` 的 basename 去掉末尾 `.exe`/`.py`，大小写不敏感；其它扩展名保留）派生**，规则以契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与平台校验为唯一真相源：1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`，`.` 为分段符（每段以字母或数字开头和结尾，禁止 `.` 开头/结尾与连续 `..`）；原样保留大小写（允许驼峰），全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一登记表，`stg.` 开头允许）。`kind` 同源按扩展名派生（`.py` 不区分大小写 → python，其余 native）。表单、API、帧与配置都不得填写或覆盖策略 ID / `kind`（`POST /api/strategies`、`REQUEST_STRATEGY_REGISTER.strategy`、`dztraderd.json` 均不接受 `name`/`kind`）。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口；策略 ID 本身允许以 `stg.` 开头，此时内部实例 ID 为 `stg.<策略 ID>`（如 `stg.stg.demo-2`）。C++ 策略不设置环境变量时 SDK 仍按可执行文件 stem（剥掉最后一个扩展名；对无扩展名或 `.exe` / `.py` 入口等于派生策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
+**身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：**由策略条目的入口文件名（`exe` 的 basename 去掉末尾 `.exe`/`.py`，大小写不敏感；其它扩展名保留）派生**，规则以契约 process `dztrader::FRAME_REQUEST_STRATEGY_REGISTER` 与平台校验为唯一真相源：1–63 字节；仅 ASCII 字母/数字/`_`/`-`/`.`，`.` 为分段符（每段以字母或数字开头和结尾，禁止 `.` 开头/结尾与连续 `..`）；原样保留大小写（允许驼峰），全局唯一性与保留名校验按 ASCII 小写比较；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名/前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，保留名单一登记表，`stg.` 开头允许）。`kind` 同源按扩展名派生（`.py` 不区分大小写 → python，其余 native）。表单、API、帧与配置都不得填写或覆盖策略 ID / `kind`（`POST /api/strategies`、`REQUEST_STRATEGY_REGISTER.strategy`、`dztraderd.json` 均不接受 `name`/`kind`）。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口；策略 ID 本身允许以 `stg.` 开头，此时内部实例 ID 为 `stg.<策略 ID>`（如 `stg.stg.demo-2`）。C++ 策略不设置环境变量时 SDK 仍按可执行文件 stem（剥掉最后一个扩展名；对无扩展名或 `.exe` / `.py` 入口等于派生策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
 
 **页大小约束与单页截断**：本契约两个变长帧（`UI_INPUT`/`OUTPUT_UI`）的总大小（帧头+扩展头+payload）不得超过通道单页大小；`OUTPUT_UI` 侧由策略 SDK 写侧（`dz_output_ui`）按 `min(1MB, 页大小−帧头开销)` 截断 payload，超出部分丢弃；`UI_INPUT` 侧 UI 投递方须遵循同一单页上限（超上限单条输入由 REST 拒绝，不静默截断，契约 rest §2.14）。读端一律按扩展头 `data_size` 取 payload 长度，不得用 `strlen` 等遇零截断方式。
 
-类型层真相源：`libs/strategy_api/include/dztrader/struct.h`、`libs/core/include/dztrader/core/core_struct.h`（`DzLogicalPosition`）。
+类型层真相源：`libs/strategy_api/include/dztrader/structs.h`、`libs/core/include/dztrader/core/core_struct.h`（`dztrader::LogicalPosition`）。
 
 ---
 
-## DZ_FRAME_UI_INPUT
+## dztrader::FRAME_UI_INPUT
 
 **语义**：向指定策略进程投递用户输入（UI → 策略）
 **数据流**：形态 3（总则 §4.2）——前端 → dzweb → 目标策略进程（帧头 `instance_id` = 目标策略 ID，如 `stg_demo`）；主进程同时作为事件通道消费方把本帧持久化为策略 I/O（`direction="in"`，见下「策略 I/O 持久化与订阅」）；无 RTN，单向投递（fire-and-forget）
@@ -33,7 +33,7 @@
 
 ---
 
-## DZ_FRAME_OUTPUT_UI
+## dztrader::FRAME_OUTPUT_UI
 
 **语义**：策略向 UI 自主输出数据（策略 → UI，类似 stdout），对应 `dz_output_ui`
 **数据流**：形态 6 变体（总则 §4.2）——策略进程 → 事件通道；dzweb 消费并按控制台订阅转发到前端（帧头 `instance_id` = 来源策略 ID）；主进程同时消费并持久化为策略 I/O（`direction="out"`，见下「策略 I/O 持久化与订阅」）；无前端入口；无 RTN
@@ -50,15 +50,15 @@
 
 ---
 
-## DZ_FRAME_SET_LOGICAL_POSITION
+## dztrader::FRAME_SET_LOGICAL_POSITION
 
 **语义**：策略上报自身逻辑持仓（策略认为应持有的仓位），用于 UI 监控策略持仓与账户实际持仓的偏差，对应 `dz_set_logical_position`
 **数据流**：形态 4（总则 §4.2）——策略进程 → 事件通道（basic 帧，策略身份在 payload `strategy_id`）；**master 与 dzweb 都直接消费原始帧**（事件通道广播对全部等待进程可见）：master 维护策略逻辑持仓镜像（唯一权威，供全量回帧），dzweb 把原始帧应用到本地逻辑持仓镜像（供后台持仓匹配评估）；无前端入口；无 RTN；master 不重播本帧增量
-**Payload**：struct `DzLogicalPosition`（真相源：`libs/core/include/dztrader/core/core_struct.h`，非 JSON；字段表不重复）
+**Payload**：struct `dztrader::LogicalPosition`（真相源：`libs/core/include/dztrader/core/core_struct.h`，非 JSON；字段表不重复）
 
 **约束**：
-- basic 帧：仅 `DzFrameHeader` + struct payload，无扩展头；来源策略由 payload `strategy_id` 携带（总则 §5：帧头无 `instance_id` 的帧不得依赖帧头路由）
-- `strategy_id` = 策略 ID，与 `DzOrderReq.strategy_id`/`DzOrderReport.strategy_id`（TD 透传策略 ID）一致，供 dzweb 关联订单 ↔ 逻辑持仓
+- basic 帧：仅 `dztrader::FrameHeader` + struct payload，无扩展头；来源策略由 payload `strategy_id` 携带（总则 §5：帧头无 `instance_id` 的帧不得依赖帧头路由）
+- `strategy_id` = 策略 ID，与 `dztrader::OrderReq.strategy_id`/`dztrader::OrderReport.strategy_id`（TD 透传策略 ID）一致，供 dzweb 关联订单 ↔ 逻辑持仓
 - `account_id` 为空串表示该策略全部账户的逻辑持仓设为 0（`instrument_id` 忽略，`net_volume` 忽略固定为 0）；`account_id` 非空且 `instrument_id` 为空串表示该账户该策略全部品种清零；语义与 SDK 侧 `dz_set_logical_position` 文档一致（该 C 入参传 NULL 等价于空串；本帧 payload 为定长数组字段，不存在 NULL）
 - 接收方（master 与 dzweb）不依赖帧来源路由：帧头无 `instance_id`，策略身份由 payload `strategy_id` 携带；空/非法 `strategy_id` 的帧忽略
 - 消费方共用同一套逻辑持仓纯逻辑语义（绝对赋值/删除/通配清零/按策略清空，见下「策略逻辑持仓镜像与同步」）；master 不写出、不重播任何本帧增量帧
@@ -70,12 +70,12 @@
 
 ---
 
-## DZ_FRAME_RTN_LOGICAL_POSITIONS
+## dztrader::FRAME_RTN_LOGICAL_POSITIONS
 
 **语义**：master 推送**全量**策略逻辑持仓镜像（策略逻辑持仓快照），供 dzweb 在启动同步屏障中建立基线
 **段归属**：按总则 §3 段内追加规则归入 32–63 UI 段（同段内下一个空闲号；帧值只写在帧类型头文件）
 **数据流**：形态 4 变体（总则 §4.2）——master → 事件通道 → dzweb 事件监听；**进入 dzweb 本地逻辑持仓镜像（不是 MirrorStore 镜像域、无 WS 消息）**；无前端入口；无 RTN；仅 master 写出
-**帧头**：JSON ext 帧（`DzExtFrameHeader`，无 `instance_id`）；消费方不得依赖帧头来源路由（总则 §5）
+**帧头**：JSON ext 帧（`dztrader::ExtFrameHeader`，无 `instance_id`）；消费方不得依赖帧头来源路由（总则 §5）
 **Payload**：JSON
 
 | 字段 | 类型 | 必填 | 说明 |
@@ -99,7 +99,7 @@
 **触发场景**：
 
 1. master 启动初始化完成（`report_full_snapshot()`）
-2. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）；同响应另推 `DZ_FRAME_RTN_PROCESS_STATUS`、`DZ_FRAME_RTN_PROCESS_CONFIG` 与 `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（契约 process）
+2. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）；同响应另推 `dztrader::FRAME_RTN_PROCESS_STATUS`、`dztrader::FRAME_RTN_PROCESS_CONFIG` 与 `dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG`（契约 process）
 3. **不**随 `SET_LOGICAL_POSITION` 增量逐条写出（master 不重播）
 
 **约束**：
@@ -125,7 +125,7 @@
 **dzweb 启动全量同步屏障**：
 
 1. dzweb 启动后先进入同步态，并在事件监听就绪后继续发送既有 `QUERY_FULL_SNAPSHOT`
-2. 从启动到收到 `DZ_FRAME_RTN_LOGICAL_POSITIONS` 期间，收到的 `SET_LOGICAL_POSITION` 按到达顺序缓存（不直接应用）
+2. 从启动到收到 `dztrader::FRAME_RTN_LOGICAL_POSITIONS` 期间，收到的 `SET_LOGICAL_POSITION` 按到达顺序缓存（不直接应用）
 3. 收到全量帧后：用载荷整体替换本地镜像 → 按到达顺序重放缓存帧 → 退出同步态转为实时应用；之后到达的增量直接应用
 4. 同步完成后再次到达的全量帧幂等忽略（不重复替换/回滚）；若等待全量帧超时，按 5 秒重试 `QUERY_FULL_SNAPSHOT` 并保持缓冲
 5. 未完成同步前逻辑持仓镜像标记**未就绪**：STG 持仓检查为 `unknown`，不得据此宣称匹配或空持仓
@@ -135,11 +135,11 @@
 
 ---
 
-## DZ_FRAME_SCHEDULE
+## dztrader::FRAME_SCHEDULE
 
 **语义**：策略定时器触发通知，对应 `dz_schedule_after/every/at/daily`（`libs/strategy_api/include/dztrader/api.h`）
 **数据流**：**不走共享内存**——定时器是策略进程内的 SDK 机制，触发帧由 SDK 本地合成（模拟 shm 帧布局），经 `dz_next_event` 返回；不广播、无 RTN、不进镜像
-**Payload**：struct `DzScheduleEvent{timer_id}`（真相源：`libs/strategy_api/include/dztrader/struct.h`）
+**Payload**：struct `dztrader::ScheduleEvent{timer_id}`（真相源：`libs/strategy_api/include/dztrader/structs.h`）
 
 **语义要点**：
 
@@ -152,7 +152,7 @@
 **约束**：
 
 - SDK 内部任务（SHM 预加载随机延迟）与用户定时器共用队列，但内部 ID 对用户不可见，`dz_schedule_cancel`/`dz_schedule_cancel_all` 结构上无法误删
-- `dz_schedule_cancel_all` 仅清用户定时器（含已合成未领取帧与推迟投递队列），恒返回 true；`dz_schedule_cancel` 取消无效 ID 返回 false + `DZ_EC_TIMER_NOT_FOUND`；`dz_schedule_*` 参数非法返回 `DZ_TIMER_INVALID` + `DZ_EC_INVALID_PARAM`
+- `dz_schedule_cancel_all` 仅清用户定时器（含已合成未领取帧与推迟投递队列），恒返回 true；`dz_schedule_cancel` 取消无效 ID 返回 false + `dztrader::ErrorCode::TimerNotFound`；`dz_schedule_*` 参数非法返回 `dztrader::TIMER_INVALID` + `dztrader::ErrorCode::InvalidParam`
 
 ---
 
@@ -162,12 +162,12 @@
 
 **白名单（返回给策略用户）**：
 
-- `ORDER_REPORT`(DZ_FRAME_ORDER_REPORT)/`TRADE_REPORT`(DZ_FRAME_TRADE_REPORT)：按 payload `strategy_id` 定向——仅 `strategy_id` == 本策略策略 ID 的帧放行；其他策略的回报、**保留策略标识**（`/external` 外部单、`/manual` 手工单、`/sync` 同步单，非任何策略所下）与空 `strategy_id` 一律拦截丢弃（td 网关按下单 `DzOrderReq.strategy_id` 回填，见契约 td-order）。保留策略标识不参与策略过滤、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度
+- `ORDER_REPORT`(dztrader::FRAME_ORDER_REPORT)/`TRADE_REPORT`(dztrader::FRAME_TRADE_REPORT)：按 payload `strategy_id` 定向——仅 `strategy_id` == 本策略策略 ID 的帧放行；其他策略的回报、**保留策略标识**（`/external` 外部单、`/manual` 手工单、`/sync` 同步单，非任何策略所下）与空 `strategy_id` 一律拦截丢弃（td 网关按下单 `dztrader::OrderReq.strategy_id` 回填，见契约 td-order）。保留策略标识不参与策略过滤、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度
 - `POSITION_INFO`/`TRADING_ACCOUNT`：不按策略过滤，全量透传；引擎分发给策略 `on_position_info`/`on_trading_account` 回调（TD 网关查询链路已落地：登录完成协议在 Ready 前发起持仓/资金查询，响应经 SDK ingest seq 过滤后推送，见下"SDK ingest 过滤职责"）；盘中成交/活动平仓挂单变化触发的增量 `POSITION_INFO` 同样经 ingest seq 过滤推送（绝对态）
-- `ACCOUNT_STATUS`(DZ_FRAME_ACCOUNT_STATUS)：同上不按策略过滤，全量透传（payload 无 `strategy_id`，账户级广播帧）；SDK 引擎分发 `on_account_status` 回调（帧语义见《帧契约：账户登录状态》）
+- `ACCOUNT_STATUS`(dztrader::FRAME_ACCOUNT_STATUS)：同上不按策略过滤，全量透传（payload 无 `strategy_id`，账户级广播帧）；SDK 引擎分发 `on_account_status` 回调（帧语义见《帧契约：账户登录状态》）
 - `UI_INPUT`（定向本策略）：SDK 按 `instance_id` == 策略 ID 过滤
-- `SHUTDOWN`（DZ_FRAME_SHUTDOWN，`instance_id` == 策略 ID）：SDK 完成内部清理（取消内部预加载定时器、清定时器帧缓冲与推迟投递队列）后放行，策略用户可据此优雅退出（`REQUEST_SHUTDOWN_ALL` 已移除：全项目无写入/消费端）
-- 本地合成的 `SCHEDULE`（DZ_FRAME_SCHEDULE）
+- `SHUTDOWN`（dztrader::FRAME_SHUTDOWN，`instance_id` == 策略 ID）：SDK 完成内部清理（取消内部预加载定时器、清定时器帧缓冲与推迟投递队列）后放行，策略用户可据此优雅退出（`REQUEST_SHUTDOWN_ALL` 已移除：全项目无写入/消费端）
+- 本地合成的 `SCHEDULE`（dztrader::FRAME_SCHEDULE）
 
 **拦截（SDK 内部消费，不返回策略用户）**：
 
@@ -181,9 +181,9 @@
 
 **SDK ingest 过滤职责**（TD 数据同步，账户级 seq 水位）：
 
-SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 帧时先经账户级 ingest 过滤，再返回策略用户：
+SDK 在 `dz_next_event` 派发 TD 推送帧（`dztrader::FRAME_ORDER_REPORT` / `dztrader::FRAME_TRADE_REPORT` / `dztrader::FRAME_POSITION_INFO` / `dztrader::FRAME_TRADING_ACCOUNT`）时先经账户级 ingest 过滤，再返回策略用户：
 
-- **seq 过滤（先于 strategy_id 过滤）**：对每个账户维护水位 W（启动时查交易库四表 `MAX(seq)` 聚合得，**单只读事务**保证原子性；真相源 `struct.h` 四 payload 末尾 `seq` 字段，语义见 ADR 0007）。`seq ≤ W` 的帧（快照已含）拦截、不返回策略用户；`seq > W` 放行并推进该账户水位。**过滤次序固定：seq 过滤先于 strategy_id 过滤**——seq 是"该账户本条是否已同步"的全局判定，strategy_id 是"本策略是否定向该条"的定向判定，两者正交。**水位与回补只有 SDK ingest 一个消费方**：dzweb 不维护水位、不做回补，记录由 REST 直查交易库、帧仅转发（见《帧契约：TD 数据同步》§8）
+- **seq 过滤（先于 strategy_id 过滤）**：对每个账户维护水位 W（启动时查交易库四表 `MAX(seq)` 聚合得，**单只读事务**保证原子性；真相源 `structs.h` 四 payload 末尾 `seq` 字段，语义见 ADR 0007）。`seq ≤ W` 的帧（快照已含）拦截、不返回策略用户；`seq > W` 放行并推进该账户水位。**过滤次序固定：seq 过滤先于 strategy_id 过滤**——seq 是"该账户本条是否已同步"的全局判定，strategy_id 是"本策略是否定向该条"的定向判定，两者正交。**水位与回补只有 SDK ingest 一个消费方**：dzweb 不维护水位、不做回补，记录由 REST 直查交易库、帧仅转发（见《帧契约：TD 数据同步》§8）
 - **断档回补**：启动竞态窗口（在途帧写在 reader 开启前、落库在快照查询后）使首帧 `seq > W+1` 时，SDK 查交易库补回缺失区间，按 seq 序归并后派发
 - **成交去重**：按 `(account_id, date, exchange_id, trade_id)` 二次防线去重（td 过滤器为第一道；`trade_id` 仅交易所内唯一，`exchange_id` 入键防多交易所同号丢成交），交易日切换清理
 - **seq 倒退重置**：发现 `seq` 低于该账户已应用水位（数据被重置，非新的一天）时，清空该账户 ingest 状态、重查交易库设新水位后继续

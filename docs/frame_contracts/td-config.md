@@ -1,8 +1,8 @@
 # 帧契约：交易网关配置
 
-本文件覆盖 `DZ_FRAME_TD_REQ_MODIFY_CONFIG`（配置写请求）与 `DZ_FRAME_TD_RTN_CONFIG`（配置全量回报）两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_REQ_MODIFY_CONFIG`（配置写请求）与 `dztrader::FRAME_TD_RTN_CONFIG`（配置全量回报）两个帧。总则见《帧契约：通用规则》。
 
-两帧均使用 `DzExtInstFrameHeader` 扩展头：请求的 `instance_id` = 目标交易网关进程名，回报的 `instance_id` = 来源交易网关进程名（如 `"dztd_ctp"`）。
+两帧均使用 `dztrader::ExtInstFrameHeader` 扩展头：请求的 `instance_id` = 目标交易网关进程名，回报的 `instance_id` = 来源交易网关进程名（如 `"dztd_ctp"`）。
 
 本契约仅覆盖**交易网关特有配置**（账户连接参数、查询间隔、柜台特有选项）。通用配置由各自独立契约覆盖：日志 → 契约 log；共享内存 → 契约 shm；进程管理 → 契约 process；自动登录/登出排程 → 契约 auto-login。账户登录状态见《帧契约：账户登录状态》；网关细状态见《帧契约：交易网关状态》。
 
@@ -76,7 +76,7 @@
 | `account_id` | string | **柜台真实投资者代码**，不可变 key，全局唯一（跨接口类型，ADR 0045 / ADR 0056）。它是账户身份：下单 / 撤单路由键、交易库各表键（六张表的主键 / 唯一键都含 `account_id`，含 #739 的 `settlement_statements`、#933 的 `transfer_serials`）、账户级 `instance_id`（总则 §5）。字符集 ASCII 可见字符 `0x21`–`0x7E`（禁空格、禁 `:`、禁 `/`、禁 `\`、禁 `.`；后三者因 td 网关以 `account_id` 作每账户 CTP 流文件目录名，ADR 0057）；平台侧 ≤ 31 字节，CTP 侧 ≤ 12 字节（§2.3） |
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
 | `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒（**连接**语义，不影响已建立的会话） |
-| `trading_paused` | bool | **暂停交易开关**（合规文档 5.5.1 条「限制账号交易权限」方式，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 7），默认 `false`。`true` 时该账户的**新报单在本地被拒**（推 `ORDER_REPORT(status=Rejected)`，`remark` 说明原因；不写 `DZ_FRAME_TD_RISK_REJECT`——它不是风控拦截，见契约 td-risk-reject）。**只拦报单、不拦撤单**：暂停的目的是应急处置，而应急时往往更需要撤单来降低敞口，一起拦掉会在最需要降风险的时刻堵死唯一手段。与 `enabled` 的区别：`enabled=false` 拦的是**连接**（不接受新会话），`trading_paused=true` 拦的是**报单**（会话保持在线，行情/回报/查询/撤单全部正常）。盘中可改（不要求 Idle），Accepted 后立即对下一笔生效；不参与三层拍平、不进规则块 |
+| `trading_paused` | bool | **暂停交易开关**（合规文档 5.5.1 条「限制账号交易权限」方式，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 7），默认 `false`。`true` 时该账户的**新报单在本地被拒**（推 `ORDER_REPORT(status=Rejected)`，`remark` 说明原因；不写 `dztrader::FRAME_TD_RISK_REJECT`——它不是风控拦截，见契约 td-risk-reject）。**只拦报单、不拦撤单**：暂停的目的是应急处置，而应急时往往更需要撤单来降低敞口，一起拦掉会在最需要降风险的时刻堵死唯一手段。与 `enabled` 的区别：`enabled=false` 拦的是**连接**（不接受新会话），`trading_paused=true` 拦的是**报单**（会话保持在线，行情/回报/查询/撤单全部正常）。盘中可改（不要求 Idle），Accepted 后立即对下一笔生效；不参与三层拍平、不进规则块 |
 | `risk_control_enabled` | bool | 账户级风控开关，默认 `false` |
 | `sync_instruments` | bool | **合约字典持久化开关**，默认 `false`（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 5）。`true` = 该账户登录时查询到的合约**写入行情库**（`market.db`）的 `instruments` 表（[ADR 0073](../adr/0073-market-db-split-and-version-policy.md) 决策 1——合约字典属行情域元数据，自 #646 起不再住交易库 `trade.db`）；`false`（默认）= 照常查询、照常填内存合约表（下单要用），**只是不落库**。**默认 `false` 的理由**：`instruments` 是**全量覆盖**的字典表，行情写入者是**多账户共享**的——多个账户同时登录时同一 `instrument_id` 会被写 N 遍、`updated_at` 被反复刷新。通常只配一个账户为 `true`，其余按 `false` 作备用。与 `trading_paused` 一样属账户级输入（不进三层拍平），但**不支持盘中热改**：它决定的是登录期装载行为，改后下一次登录生效（改动本身不要求 `Idle`，也不影响已有会话）。第三方导入（《帧契约：rest》§2.12）也写同一张 `instruments` 表：td 的下次全量同步会 upsert 覆盖这些行（退市合约行 td 不再返回，可长期保留）——这是导入语义的已知边界，不是 `sync_instruments` 开关的职责。 |
 | `compliance_thresholds` | object | 合规监测阈值（合规文档 5.2.2 条 / 合规文档 5.2.3 条 的日累计计数阈值，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 8/10）：`{order_count, order_cancel_count, duplicate_count}`，三个 int，**各自默认 0 = 不检查，且必须 ≥ 0**（负数没有语义：日累计计数恒 ≥ 0，阈值永远不会触发；负值按校验失败拒绝、不静默归 0——「配了 -1」与「没配」必须可区分，见 §7）。日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（不拒单）。可盘中热改（不要求 Idle）；Accepted 后立即对下一笔生效。字段级 merge：补丁缺失的键保留旧值 |
@@ -188,7 +188,7 @@
 
 ### 2.5 登录密码内部回写（ADR 0086）
 
-交易登录密码改密成功（`DZ_FRAME_TD_PASSWORD_UPDATE_REQ` 且 `password_type="U"`；td 收到 `OnRspUserPasswordUpdate` 且 `ErrorID==0`，契约 td-account-ops）时，td 在本进程内同步登录凭据与配置（**不属于外部配置 op**，不经 `DZ_FRAME_TD_REQ_MODIFY_CONFIG`）：
+交易登录密码改密成功（`dztrader::FRAME_TD_PASSWORD_UPDATE_REQ` 且 `password_type="U"`；td 收到 `OnRspUserPasswordUpdate` 且 `ErrorID==0`，契约 td-account-ops）时，td 在本进程内同步登录凭据与配置（**不属于外部配置 op**，不经 `dztrader::FRAME_TD_REQ_MODIFY_CONFIG`）：
 
 - **会话内存先更新**：立即把当前会话内存中的登录密码更新为新值；当前会话保持在线、不主动断开、不触发强制登出；该会话后续的断线重连、同进程内登出的再次登录，`ReqUserLogin` 都使用新密码。
 - **内部回写配置**：以候选配置（复制当前 `TdConfig`，仅把目标账户 `ext.password` 置为新密码）→ 集中校验 `validate` → 原子落盘（`TdConfig::save`）→ 内存生效（`config_ = 候选`）的既有配置提交纪律执行；**不经过外部 `UpdateAccount` 的 Idle 状态保护**（账户在线时同样可回写），不受 `requires_idle` 约束，不改其它字段、不触发规则拍平/状态重推。
@@ -200,7 +200,7 @@
 
 ---
 
-## 3. DZ_FRAME_TD_REQ_MODIFY_CONFIG
+## 3. dztrader::FRAME_TD_REQ_MODIFY_CONFIG
 
 **语义**：请求目标交易网关执行配置操作（op-based 增量更新）
 **数据流**：形态 1（总则 §4.2）——dzweb → 目标交易网关（帧头 `instance_id` = 网关进程名）；dzweb 透传请求 payload（接口类型识别见 §1）；前端入口 = 账户配置写端点（契约 rest）；响应帧 `RTN_TD_CONFIG` → dzweb 配置镜像 → WS（映射见契约 webui-ws，随实现票同步）
@@ -233,7 +233,7 @@
 
 ---
 
-## 4. DZ_FRAME_TD_RTN_CONFIG
+## 4. dztrader::FRAME_TD_RTN_CONFIG
 
 **语义**：交易网关上报当前配置（全量，脱敏）
 **数据流**：形态 4（总则 §4.2）——交易网关（帧头 `instance_id` = 来源）→ dzweb；无前端入口；配置镜像（key = `instance_id`）→ WS（映射见契约 webui-ws）

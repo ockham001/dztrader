@@ -30,7 +30,7 @@ dztrader 是一个由一位作者维护的开源量化交易系统。Issue 与 P
 
 命名、日志、跨平台规则的摘要与权威均在 [AGENTS.md 第四节](AGENTS.md)。补充一条最容易忘的：
 
-- **所有共享内存结构体必须用 `DZ_DECLARE_ALIGNED_STRUCT` 声明**（保证 8 字节对齐且无 padding）
+- **所有 shm/帧结构体必须用 `DZ_ASSERT_SHM_LAYOUT(Type, {...})` 声明**（普通 `struct alignas(8)` + pack(1) 影子结构比较，8 字节对齐且无隐式 padding；宏定义与说明见 `libs/strategy_api/include/dztrader/types.h`）
 
 ## 4. 测试放哪
 

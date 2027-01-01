@@ -5,7 +5,7 @@
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/frame_codec.h>
@@ -121,70 +121,70 @@ void ShmManager::handle_frame(const std::byte* frame) {
         shm::FrameView view(frame);
         // 第一层: 无 instance_id 帧 (不做目标匹配)
         switch (view.type()) {
-            case DZ_FRAME_QUERY_FULL_SNAPSHOT: {
+            case dztrader::FRAME_QUERY_FULL_SNAPSHOT: {
                 // 全量刷新: 上报 master 自己的配置与逻辑持仓 + 推送所有进程状态
                 // 子进程收到 QUERY_FULL_SNAPSHOT 后各自上报自己的配置 (RTN_*_CONFIG)
                 report_full_snapshot();
                 return;
             }
-            case DZ_FRAME_REQUEST_PROCESS_CONTROL: {
+            case dztrader::FRAME_REQUEST_PROCESS_CONTROL: {
                 handle_process_control(view);
                 return;
             }
-            case DZ_FRAME_SET_PROCESS_CONFIG: {
+            case dztrader::FRAME_SET_PROCESS_CONFIG: {
                 handle_set_process_config(view);
                 return;
             }
-            case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG: {
+            case dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG: {
                 // 策略控制台保留配置：无 instance_id，第一层处理（契约 process）
                 handle_set_strategy_console_config(view);
                 return;
             }
-            case DZ_FRAME_SET_LOGICAL_POSITION: {
+            case dztrader::FRAME_SET_LOGICAL_POSITION: {
                 // 策略逻辑持仓（basic 帧，无 instance_id，策略身份在 payload strategy_id）：
                 // 仅更新 master 镜像，不写任何重播增量（契约 strategy）。
                 handle_logical_position_frame(frame);
                 return;
             }
-            case DZ_FRAME_REQUEST_STRATEGY_REGISTER: {
+            case dztrader::FRAME_REQUEST_STRATEGY_REGISTER: {
                 // 策略注册：无 instance_id，第一层处理（契约 process）
                 handle_strategy_register(view);
                 return;
             }
-            case DZ_FRAME_OUTPUT_UI:
-            case DZ_FRAME_UI_INPUT: {
+            case dztrader::FRAME_OUTPUT_UI:
+            case dztrader::FRAME_UI_INPUT: {
                 // 策略 I/O：含 instance_id (= 策略 ID) 帧，第一层处理（契约 strategy）。
                 // 只做纯内存入队，SQLite 由独立写线程执行。
                 handle_strategy_io_frame(view);
                 return;
             }
-            case DZ_FRAME_REQUEST_MD_READER_REGISTER: {
+            case dztrader::FRAME_REQUEST_MD_READER_REGISTER: {
                 // 消费方为 master: instance_id = 目标行情通道名 (非 name_), 必须在第一层处理
                 handle_md_reader_register(view);
                 return;
             }
-            case DZ_FRAME_REQUEST_MD_READER_UNREGISTER: {
+            case dztrader::FRAME_REQUEST_MD_READER_UNREGISTER: {
                 handle_md_reader_unregister(view);
                 return;
             }
-            case DZ_FRAME_ACCOUNT_STATUS: {
+            case dztrader::FRAME_ACCOUNT_STATUS: {
                 // 契约 account-status: master 消费 2018 维护 网关→账户集 镜像
                 handle_account_status(frame);
                 return;
             }
-            case DZ_FRAME_TD_QUERY_ACCOUNT_STATUS: {
+            case dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS: {
                 // 契约 account-status: 2115 兜底应答 (镜像未命中回 Offline, gateway_name="")
                 handle_query_account_status(frame);
                 return;
             }
-            case DZ_FRAME_NOTIFY_MD_STARTED: {
+            case dztrader::FRAME_NOTIFY_MD_STARTED: {
                 // 行情进程就绪宣告 (instance_id=行情进程名=通道名, 非 name_,
                 // 必须第一层处理): 置位通道就绪, 此后读者接入可通过校验 (契约 shm)
                 mark_md_channel_ready(view.ext_inst_id());
                 return;
             }
-            case DZ_FRAME_SET_EVENT_SHM_CONFIG: {
-                // 无 instance_id (DzExtFrameHeader): 目标唯一为 master。
+            case dztrader::FRAME_SET_EVENT_SHM_CONFIG: {
+                // 无 instance_id (dztrader::ExtFrameHeader): 目标唯一为 master。
                 // 流程: decode -> set_shm_config (内部 validate+merge+save) -> rtn
                 // 失败: catch -> 日志 + notify_ui -> rtn (旧值)
                 try {
@@ -208,7 +208,7 @@ void ShmManager::handle_frame(const std::byte* frame) {
         }
         // 第二层: 含 instance_id 帧 (instance_id == name_)
         switch (view.type()) {
-            case DZ_FRAME_SET_LOG_CONFIG: {
+            case dztrader::FRAME_SET_LOG_CONFIG: {
                 // 帧头 instance_id == name_。payload = JSON patch。
                 // 流程: decode -> set_log_config -> rtn
                 // 失败: catch -> 日志 + notify_ui -> rtn (旧值)
@@ -222,7 +222,7 @@ void ShmManager::handle_frame(const std::byte* frame) {
                 log_config_.rtn_log_config(event_writer_);
                 return;
             }
-            case DZ_FRAME_FLUSH_LOG: {
+            case dztrader::FRAME_FLUSH_LOG: {
                 spdlog::default_logger()->flush();
                 SPDLOG_INFO("log flushed by request");
                 return;
@@ -238,7 +238,7 @@ void ShmManager::handle_frame(const std::byte* frame) {
 }
 
 void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
-    // 帧布局首字段为 DzFrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
+    // 帧布局首字段为 dztrader::FrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
     const auto check =
         io::check_ext_inst_frame(reinterpret_cast<const std::byte*>(&view.header()), true);
     const uint32_t frame_size = view.frame_size();
@@ -272,7 +272,7 @@ void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
 
     platform::StrategyIoRecord record;
     record.strategy_id.assign(check.instance_id, check.instance_id_length);
-    record.direction = view.type() == DZ_FRAME_OUTPUT_UI ? "out" : "in";
+    record.direction = view.type() == dztrader::FRAME_OUTPUT_UI ? "out" : "in";
     record.ts = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch())
                     .count();
@@ -284,14 +284,14 @@ void ShmManager::handle_strategy_io_frame(const shm::FrameView& view) {
 void ShmManager::handle_logical_position_frame(const std::byte* frame) {
     try {
         const shm::FrameView view(frame);
-        constexpr auto kMin = sizeof(DzFrameHeader) + sizeof(DzLogicalPosition);
+        constexpr auto kMin = sizeof(dztrader::FrameHeader) + sizeof(dztrader::LogicalPosition);
         if (view.frame_size() < kMin) {
             SPDLOG_WARN("logical position frame rejected | reason=short_payload frame_size={}",
                         view.frame_size());
             return;
         }
-        DzLogicalPosition pos;
-        std::memcpy(&pos, &view.payload<DzLogicalPosition>(), sizeof(pos));
+        dztrader::LogicalPosition pos;
+        std::memcpy(&pos, &view.payload<dztrader::LogicalPosition>(), sizeof(pos));
         // 定长 char 数组字段有界读取（未以 NUL 结尾时取满容量，不越界读相邻字段）
         const std::string account_id = bounded_field(pos.account_id, sizeof(pos.account_id));
         const std::string instrument_id =
@@ -314,23 +314,23 @@ void ShmManager::handle_logical_position_frame(const std::byte* frame) {
 void ShmManager::handle_account_status(const std::byte* frame) {
     try {
         const shm::FrameView view(frame);
-        constexpr auto kMin = sizeof(DzFrameHeader) + sizeof(DzAccountStatus);
+        constexpr auto kMin = sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatus);
         if (view.frame_size() < kMin) {
             SPDLOG_WARN("account status frame rejected | reason=short_payload frame_size={}",
                         view.frame_size());
             return;
         }
-        DzAccountStatus status;
-        std::memcpy(&status, &view.payload<DzAccountStatus>(), sizeof(status));
+        dztrader::AccountStatus status;
+        std::memcpy(&status, &view.payload<dztrader::AccountStatus>(), sizeof(status));
         const std::string gateway(status.gateway_name);
         if (gateway.empty()) {
             // gateway_name 空串 = 平台生成帧 (查询兜底 / td 退出代推), 无网关归属, 整帧不入镜像
             // (ADR 0058); 这同时保证 master 自己的回声不会污染镜像
             return;
         }
-        if (status.state == DZ_ACCOUNT_OFFLINE) {
+        if (status.state == dztrader::AccountState::Offline) {
             // Offline = 账户退出该网关的管理 (td 断开 / 删账户 / 退出前自推): 从镜像移除。
-            // 否则 dead-td 下残留镜像会抑制 DZ_FRAME_TD_QUERY_ACCOUNT_STATUS 兜底,
+            // 否则 dead-td 下残留镜像会抑制 dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS 兜底,
             // 策略静默挂死 (audit A-F1); 重启后 td 快照 (LoggingIn/Ready) 重建镜像
             auto git = td_account_mirror_.find(gateway);
             if (git != td_account_mirror_.end()) {
@@ -352,12 +352,12 @@ void ShmManager::handle_account_status(const std::byte* frame) {
 void ShmManager::handle_query_account_status(const std::byte* frame) {
     try {
         const shm::FrameView view(frame);
-        constexpr auto kMin = sizeof(DzFrameHeader) + sizeof(DzAccountStatusReq);
+        constexpr auto kMin = sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatusReq);
         if (view.frame_size() < kMin) {
             return;
         }
-        DzAccountStatusReq req;
-        std::memcpy(&req, &view.payload<DzAccountStatusReq>(), sizeof(req));
+        dztrader::AccountStatusReq req;
+        std::memcpy(&req, &view.payload<dztrader::AccountStatusReq>(), sizeof(req));
         const std::string queried(req.account_id);
         if (queried.empty()) {
             return;  // 全量查询交给各 td 权威应答, master 不兜底
@@ -368,11 +368,11 @@ void ShmManager::handle_query_account_status(const std::byte* frame) {
             }
         }
         // 无任何运行中网关管理该账户: 兜底 Offline (gateway_name 空串 = 平台生成帧, ADR 0058)
-        DzAccountStatus fallback{};
+        dztrader::AccountStatus fallback{};
         dztrader::copy_string(fallback.account_id, queried.c_str(), true);
-        fallback.state = DZ_ACCOUNT_OFFLINE;
-        fallback.date = 0;
-        platform::write_struct(event_writer_, DZ_FRAME_ACCOUNT_STATUS, fallback);
+        fallback.state = dztrader::AccountState::Offline;
+        fallback.date = dztrader::Date::INVALID;
+        platform::write_struct(event_writer_, dztrader::FRAME_ACCOUNT_STATUS, fallback);
         SPDLOG_INFO("account status fallback | account={} reason=no_gateway_manages", queried);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("handle query account status failed | error=\"{}\"", e.what());
@@ -385,12 +385,12 @@ void ShmManager::notify_td_stopped(std::string_view gateway_name) {
         return;  // 无镜像 (td 从未上报) 为 no-op
     }
     for (const auto& account : it->second) {
-        DzAccountStatus status{};
+        dztrader::AccountStatus status{};
         dztrader::copy_string(status.account_id, account.c_str(), true);
         // ADR 0058: 平台生成的帧 gateway_name 留空串 (非权威兜底; 空串 ⇔ 平台生成)
-        status.state = DZ_ACCOUNT_OFFLINE;
-        status.date = 0;
-        platform::write_struct(event_writer_, DZ_FRAME_ACCOUNT_STATUS, status);
+        status.state = dztrader::AccountState::Offline;
+        status.date = dztrader::Date::INVALID;
+        platform::write_struct(event_writer_, dztrader::FRAME_ACCOUNT_STATUS, status);
     }
     SPDLOG_INFO("td stopped, accounts marked offline | gateway={} count={}", gateway_name,
                 it->second.size());
@@ -516,8 +516,8 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
         }
         process_config_store_->rtn_process_config();  // 全量新值（enabled=true）
     } else if (req.config) {
-        // 2. 携带 config：先应用（等价 SET），帧顺序：先 DZ_FRAME_RTN_PROCESS_CONFIG 后
-        // DZ_FRAME_RTN_PROCESS_STATUS（契约 process）
+        // 2. 携带 config：先应用（等价 SET），帧顺序：先 dztrader::FRAME_RTN_PROCESS_CONFIG 后
+        // dztrader::FRAME_RTN_PROCESS_STATUS（契约 process）
         try {
             process_config_store_->set_process_config(req.target, *req.config);
         } catch (const std::exception& e) {
@@ -868,7 +868,7 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
                                                                 const std::string& error) {
         nlohmann::json resp = {
             {"request_id", request_id}, {"ok", false}, {"code", code}, {"error", error}};
-        platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_REGISTER, resp);
+        platform::write_ext_json(event_writer_, dztrader::FRAME_RTN_STRATEGY_REGISTER, resp);
     };
     // request_id 合法后，任何失败只回 RTN_STRATEGY_REGISTER 失败结果，无副作用
     const nlohmann::json strategy =
@@ -914,7 +914,7 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
         // 先注册 registry：persist_process_config 依赖 registry 条目判定 category=Strategy
         supervisor_->register_strategy(entry);
     } catch (const Exception& e) {
-        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        const bool duplicate = e.code() == dztrader::ErrorCode::AlreadyExists;
         SPDLOG_ERROR("strategy registry register failed | request_id={} name={} error=\"{}\"",
                      *request_id, name, e.what());
         reply_failure(
@@ -942,7 +942,7 @@ void ShmManager::handle_strategy_register(const shm::FrameView& view) {
     process_config_store_->rtn_process_config();
     supervisor_->send_process_status(name, ChildState::Stopped, 0, "", std::nullopt);
     nlohmann::json resp = {{"request_id", *request_id}, {"ok", true}};
-    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_REGISTER, resp);
+    platform::write_ext_json(event_writer_, dztrader::FRAME_RTN_STRATEGY_REGISTER, resp);
     SPDLOG_INFO("strategy registered | request_id={} name={} md_source={}", *request_id, name,
                 entry.md_source);
 }
@@ -952,7 +952,7 @@ void ShmManager::send_shutdown(std::string_view target) {
     // 必须通知订阅者: 子进程阻塞在 event_queue->wait() (信号量等待),
     // 不 notify 的话子进程永远收不到 SHUTDOWN, master 超时后强制 terminate,
     // exit_code 非 0 触发 restart 策略, 进程被重新拉起, 导致 UI "删除此行情源" 删不掉
-    platform::write_ext_inst_raw(event_writer_, DZ_FRAME_SHUTDOWN, target);
+    platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_SHUTDOWN, target);
 }
 
 void ShmManager::report_log_config() { log_config_.rtn_log_config(event_writer_); }
@@ -960,14 +960,15 @@ void ShmManager::report_log_config() { log_config_.rtn_log_config(event_writer_)
 void ShmManager::report_shm_config() { event_shm_config_.rtn_shm_config(); }
 
 void ShmManager::report_strategy_console_config() {
-    // 无 instance_id 帧，全量四字段（契约 process DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG）
-    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG,
+    // 无 instance_id 帧，全量四字段（契约 process dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG）
+    platform::write_ext_json(event_writer_, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG,
                              strategy_console_config_json(strategy_console_config_));
 }
 
 void ShmManager::report_logical_positions() {
-    // 无 instance_id 帧（JSON ext），全量非零条目（契约 strategy DZ_FRAME_RTN_LOGICAL_POSITIONS）
-    platform::write_ext_json(event_writer_, DZ_FRAME_RTN_LOGICAL_POSITIONS,
+    // 无 instance_id 帧（JSON ext），全量非零条目（契约 strategy
+    // dztrader::FRAME_RTN_LOGICAL_POSITIONS）
+    platform::write_ext_json(event_writer_, dztrader::FRAME_RTN_LOGICAL_POSITIONS,
                              platform::logical_positions_to_json(logical_positions_.snapshot()));
 }
 
@@ -1022,7 +1023,7 @@ void ShmManager::report_full_snapshot() {
 
 void ShmManager::write_process_status(const platform::ProcessStatus& status) {
     try {
-        platform::write_ext_json(event_writer_, DZ_FRAME_RTN_PROCESS_STATUS, status);
+        platform::write_ext_json(event_writer_, dztrader::FRAME_RTN_PROCESS_STATUS, status);
     } catch (const std::exception& e) {
         SPDLOG_WARN("failed to write process status | name={} error=\"{}\"", status.name, e.what());
     }

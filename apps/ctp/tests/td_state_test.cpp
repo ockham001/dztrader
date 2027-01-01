@@ -142,7 +142,7 @@ TEST_F(TdStateMachineTest, AuthenticateFailedStopsAtAuthFailed) {
     EXPECT_EQ(sm.status().progress_current, 3);
     EXPECT_EQ(sm.status().progress_desc, "认证失败");
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     // 段内原因写入 last_error (契约 td-status §2.5)
     ASSERT_TRUE(sm.status().last_error.has_value());
@@ -191,7 +191,7 @@ TEST_F(TdStateMachineTest, LoginRejectedStopsAtLoginFailed) {
     EXPECT_EQ(sm.status().progress_current, 5);
     EXPECT_EQ(sm.status().progress_desc, "登录失败");
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     // 段内原因写入 last_error (契约 td-status §2.5)
     ASSERT_TRUE(sm.status().last_error.has_value());
@@ -328,7 +328,7 @@ TEST_F(TdStateMachineTest, InstrumentsLoadFailedStopsAtFailedStage) {
     // 停在失败阶段: 与 LoadingInstruments 同格 (8/10), 不回退到 LoggedIn (6)。
     EXPECT_EQ(sm.state(), TdState::InstrumentsLoadFailed);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     // 段内原因写入 last_error (契约 td-status §2.5)
     ASSERT_TRUE(sm.status().last_error.has_value());
@@ -390,7 +390,7 @@ TEST_F(TdStateMachineTest, PositionQueryFailedStopsAtFailedStage) {
     EXPECT_LT(sm.status().progress_current, sm.status().progress_max);
     EXPECT_GT(sm.status().progress_current, sm.status().progress_min);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     EXPECT_EQ(notif->message, "持仓查询失败");
     // 段内原因写入 last_error (契约 td-status §2.5)
@@ -463,7 +463,7 @@ TEST_F(TdStateMachineTest, SettlementConfirmFailedStopsAtFailedStage) {
     // 停在失败阶段: 与 Confirming 同格 (7/10), 不回退到 LoggedIn (6)。
     EXPECT_EQ(sm.state(), TdState::SettlementConfirmFailed);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     ASSERT_TRUE(sm.status().last_error.has_value());
     EXPECT_EQ(sm.status().last_error->code, "settlement_rejected");
@@ -545,7 +545,7 @@ TEST_F(TdStateMachineTest, SettlementUnconfirmedSurvivesUntilReady) {
         << "a Ready account must still advertise the degraded settlement confirmation";
     EXPECT_FALSE(sm.status().last_error.has_value()) << "premise: last_error is cleared on Ready";
     // 降级不等于不可交易: 三态聚合仍是 Ready (运维从标记看风险, 策略侧照常可用)
-    EXPECT_EQ(account_state_of(sm.state()), DZ_ACCOUNT_READY);
+    EXPECT_EQ(account_state_of(sm.state()), dztrader::AccountState::Ready);
 }
 
 TEST_F(TdStateMachineTest, SettlementUnconfirmedRejectedOutsideConfirming) {
@@ -617,7 +617,7 @@ TEST_F(TdStateMachineTest, ConnectTimeoutRollsBackToIdle) {
     auto notif = sm.on_connect_timeout();
     EXPECT_EQ(sm.state(), TdState::Idle);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notif->popup);
     EXPECT_EQ(notif->message, "交易连接超时");
     EXPECT_EQ(sm.status().progress_current, 0);
@@ -630,7 +630,7 @@ TEST_F(TdStateMachineTest, ConnectTimeoutWritesConnectTimeoutCode) {
     sm.on_connect();
     sm.on_connect_timeout();
     ASSERT_EQ(sm.state(), TdState::Idle) << "connect timeout must stay at the offline endpoint";
-    EXPECT_EQ(account_state_of(sm.state()), DZ_ACCOUNT_OFFLINE)
+    EXPECT_EQ(account_state_of(sm.state()), dztrader::AccountState::Offline)
         << "a failure stage here would report 'logging in' for a front that never connected";
     ASSERT_TRUE(sm.status().last_error.has_value());
     EXPECT_EQ(sm.status().last_error->code, "connect_timeout");
@@ -666,7 +666,7 @@ TEST_F(TdStateMachineTest, FrontDisconnectedFromAnyState) {
     auto notif = sm.on_front_disconnected(0x1001);
     EXPECT_EQ(sm.state(), TdState::Disconnected);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ(notif->level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notif->level, dztrader::NotifyLevel::Warn);
     EXPECT_EQ(sm.status().progress_current, 1);
     EXPECT_EQ(sm.status().progress_desc, "重连中...");
 }
@@ -806,7 +806,7 @@ TEST_F(TdStateMachineTest, DisconnectFromDisconnected) {
     auto login_failed = sm.on_login_failed(TdFailureCode::LoginRejected, "CTP:user not found", 3);
     EXPECT_EQ(sm.state(), TdState::LoginFailed);
     ASSERT_TRUE(login_failed.has_value());
-    EXPECT_EQ(login_failed->level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(login_failed->level, dztrader::NotifyLevel::Error);
     EXPECT_EQ(sm.status().progress_current, 5);
 }
 
@@ -903,27 +903,28 @@ TEST_F(TdStateMachineTest, AuthFailedDoesNotRollBackProgress) {
         << "failure is not an endpoint";
 }
 
-// --- TdState -> DzAccountState 三态聚合映射 (契约 account-status) ---
+// --- TdState -> dztrader::AccountState 三态聚合映射 (契约 account-status) ---
 
 TEST(AccountStateMapping, TripleStateAggregation) {
     using namespace dztrader::ctp;
-    EXPECT_EQ(account_state_of(TdState::Idle), DZ_ACCOUNT_OFFLINE);
-    EXPECT_EQ(account_state_of(TdState::Disconnected), DZ_ACCOUNT_OFFLINE);
-    EXPECT_EQ(account_state_of(TdState::Connecting), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::Connected), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::Authenticating), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::AuthFailed), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::Authenticated), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::LoggingIn), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::LoginFailed), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::LoggedIn), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::Confirming), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::SettlementConfirmFailed), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::LoadingInstruments), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::InstrumentsLoadFailed), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::PositionQueryFailed), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::QueryingSettlement), DZ_ACCOUNT_LOGGING_IN);
-    EXPECT_EQ(account_state_of(TdState::Ready), DZ_ACCOUNT_READY);
+    EXPECT_EQ(account_state_of(TdState::Idle), dztrader::AccountState::Offline);
+    EXPECT_EQ(account_state_of(TdState::Disconnected), dztrader::AccountState::Offline);
+    EXPECT_EQ(account_state_of(TdState::Connecting), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::Connected), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::Authenticating), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::AuthFailed), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::Authenticated), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::LoggingIn), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::LoginFailed), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::LoggedIn), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::Confirming), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::SettlementConfirmFailed),
+              dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::LoadingInstruments), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::InstrumentsLoadFailed), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::PositionQueryFailed), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::QueryingSettlement), dztrader::AccountState::LoggingIn);
+    EXPECT_EQ(account_state_of(TdState::Ready), dztrader::AccountState::Ready);
 }
 
 /// #790: 枚举全集必须与聚合断言同步 —— 逐值断言不会因为「多了一个状态」而红,
@@ -933,8 +934,9 @@ TEST(AccountStateMapping, EveryStateIsEnumerated) {
     int mapped = 0;
     for (const auto state : magic_enum::enum_values<TdState>()) {
         const auto aggregated = account_state_of(state);
-        EXPECT_TRUE(aggregated == DZ_ACCOUNT_OFFLINE || aggregated == DZ_ACCOUNT_LOGGING_IN ||
-                    aggregated == DZ_ACCOUNT_READY)
+        EXPECT_TRUE(aggregated == dztrader::AccountState::Offline ||
+                    aggregated == dztrader::AccountState::LoggingIn ||
+                    aggregated == dztrader::AccountState::Ready)
             << "unexpected aggregation for " << magic_enum::enum_name(state);
         ++mapped;
     }

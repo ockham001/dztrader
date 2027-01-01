@@ -2,7 +2,7 @@
 
 #include "td_read_db.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/order_status.h>  // is_unfilled_order_status（未成交集合单一真相源）
 
 #include <string>
@@ -18,16 +18,17 @@ namespace {
 /// （`dztrader/order_status.h`，与 td 侧的终态集合共处一处，ADR 0067 决策 7）。本数组只是同一
 /// 事实的「可枚举投影」——SQL 需要具体占位符个数，而判定函数是 switch 形态。
 ///
-/// 两者的一致性由 `td_stats_test.cpp` 的穷举用例钉住：对 `DzOrderStatus` 每个取值断言
+/// 两者的一致性由 `td_stats_test.cpp` 的穷举用例钉住：对 `dztrader::OrderStatus` 每个取值断言
 /// 「在集合里 ⟺ 判定为真」。这条用例在 #581 新增 `PART_TRADED_CANCELLED` 时**必须**仍然绿
 /// ——新值属终态，不进本集合。
-constexpr int kUnfilledStatuses[] = {DZ_ORDER_SUBMITTING, DZ_ORDER_NOT_TRADED,
-                                     DZ_ORDER_PART_TRADED};
+constexpr int kUnfilledStatuses[] = {static_cast<int>(dztrader::OrderStatus::Submitting),
+                                     static_cast<int>(dztrader::OrderStatus::NotTraded),
+                                     static_cast<int>(dztrader::OrderStatus::PartTraded)};
 
 }  // namespace
 
 bool td_status_unfilled(int status) {
-    return dztrader::is_unfilled_order_status(static_cast<DzOrderStatus>(status));
+    return dztrader::is_unfilled_order_status(static_cast<dztrader::OrderStatus>(status));
 }
 
 std::span<const int> td_unfilled_statuses() { return kUnfilledStatuses; }

@@ -92,7 +92,7 @@ Ninja 单配置，每个 config 独立 binaryDir：`build/<plat>/x86_64/<Release
 
 **只有 `release` 是日常档**（#168 / [ADR 0037](../adr/0037-release-only-build-and-install-as-sole-artifact.md)）。`debug` 与 `asan` 是显式指定的本地档：不进门禁、不进 CI、禁止部署。
 
-**版本与 SDK 命名**（ADR 0038）：版本遵循 SemVer 2.0.0，单一真相源是 `CMakeLists.txt` 的 `project(VERSION)`（`conanfile.py` 用 `set_version()` 读取）。预发布标识经 `DZ_PRERELEASE` 注入（`DZ_PRERELEASE=rc1 ./scripts/setup.sh` → `dz_version_string()` 返回 `"0.1.0-rc1"`）。策略 SDK 的 target 是 `dztrader_sdk`、产物是 `libdztrader.so`/`dztrader.dll`（`OUTPUT_NAME` 分离），带 `SOVERSION` 版本化，导出符号由 `libs/strategy_api/exported_symbols.map` 白名单收敛为仅 `dz_*`（49 个）；内部库静态链入，其中 #627 新增、#641 迁入行情存储层的 `dzmarketstore` 提供交易小节三表 schema/种子/只读查找（建库方写入与 SDK 读表共用一份）。
+**版本与 SDK 命名**（ADR 0038）：版本遵循 SemVer 2.0.0，单一真相源是 `CMakeLists.txt` 的 `project(VERSION)`（`conanfile.py` 用 `set_version()` 读取）。预发布标识经 `DZ_PRERELEASE` 注入（`DZ_PRERELEASE=rc1 ./scripts/setup.sh` → `dz_version_string()` 返回 `"0.2.0-rc1"`，C++ 侧 `dztrader::VERSION_STRING` 等常量同值）。策略 SDK 的 target 是 `dztrader_sdk`、产物是 `libdztrader.so`/`dztrader.dll`（`OUTPUT_NAME` 分离），带 `SOVERSION` 版本化，导出符号由 `libs/strategy_api/exported_symbols.map` 白名单收敛为仅 `dz_*`（49 个）；内部库静态链入，其中 #627 新增、#641 迁入行情存储层的 `dzmarketstore` 提供交易小节三表 schema/种子/只读查找（建库方写入与 SDK 读表共用一份）。
 
 **`debug` preset 可能随时间腐烂**：仓内有 7 处 `#ifndef NDEBUG` / `#if !defined(NDEBUG)` 分支（`log.h` 的调试日志默认值、`string_util.h` 的 0xFE 毒化填充），Release-only 下永不参与编译，改坏了没人发现。需要运行时检查时优先用 `asan` 档，而不是 `debug`。其中 `asan` 的 `CMAKE_BUILD_TYPE` 也是 Release（ASan 文档要求 `-O1` 以上可用速度），只从 build 树运行、永不 install。
 
@@ -220,7 +220,7 @@ gh workflow run CI --ref <branch> -f run_perf=true
 ### 基准怎么测（读数值前必读）
 
 1. **计时用 RDTSC 不用 `steady_clock`**：本机成对读 `steady_clock` 约 17ns、成对读 RDTSC 约 9ns，而预算是 50ns/tick。TSC 频率在启动时用 `steady_clock` 标定后换算成 ns，故跨机器可比。
-2. **tick 块在计时循环之外生成，循环里只重放**。本基准迭代时踩过这个坑：早期版本把 296 字节的 `DzTick` 按值穿过 visitor 逐笔拷贝、并在每轮重放前重新生成整块，update 路径被量成约 46 ns/tick；改成「块只生成一次、循环里只按 const 引用重放」后，同一个组件量到约 13 ns/tick ——**3.5 倍差异全部来自基准自身开销**，与组件无关。判断依据是与独立墙钟测法对照。改动这个基准时，保持「块只生成一次」这个性质。
+2. **tick 块在计时循环之外生成，循环里只重放**。本基准迭代时踩过这个坑：早期版本把 296 字节的 `dztrader::Tick` 按值穿过 visitor 逐笔拷贝、并在每轮重放前重新生成整块，update 路径被量成约 46 ns/tick；改成「块只生成一次、循环里只按 const 引用重放」后，同一个组件量到约 13 ns/tick ——**3.5 倍差异全部来自基准自身开销**，与组件无关。判断依据是与独立墙钟测法对照。改动这个基准时，保持「块只生成一次」这个性质。
 3. **三套口径互为交叉校验**，三者应同量级（本机实测差 0–2ns）：
    - `batch_mean` —— **最准的 ns/tick 均值**，每轮整段只读一对时钟。
    - `net_p50` —— 逐笔分布，**p99 的来源**。逐笔计时必然扰动管线，且扣减空区间开销（8.8ns）是近似而非精确补偿，故 `net_p50` 略高于 `batch_mean`，应视为**偏保守的上界**。
@@ -505,7 +505,7 @@ Linux 部署包约 66MB（已 strip，符号在 `Release-debug-symbols/`）；Wi
 
 ## 跨平台编译期检查模板
 
-仅支持 64 位：Windows x86_64 / MSVC 与 Linux x86_64 / GCC。**策略接口（C API）不在此限制内。**
+仅支持 64 位：Windows x86_64 / MSVC 与 Linux x86_64 / GCC。**策略接口同样受此平台限制**（公开头只由 C++20 编译器消费，ADR 0101 撤销原「C API 不在此限制内」例外）。
 
 非上述组合**必须 `#error`，禁止静默回退**（`((void)0)` 之类会让问题推迟到运行时）：
 

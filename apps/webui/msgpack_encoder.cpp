@@ -19,7 +19,7 @@ std::string fixed_to_string(const char* buf, size_t size) {
 
 }  // namespace
 
-std::string encode_tick_msgpack(const DzTick& tick, uint64_t seq) {
+std::string encode_tick_msgpack(const dztrader::Tick& tick, uint64_t seq) {
     // API 注：msgpack-cxx 7.0.0 的 packer 默认构造已删除，且无 set_buffer 方法；
     // 必须通过构造函数传入 stream 指针。
     msgpack::sbuffer sbuf;
@@ -39,9 +39,9 @@ std::string encode_tick_msgpack(const DzTick& tick, uint64_t seq) {
     pack_str("instrument_id");
     pack_str(fixed_to_string(tick.instrument_id, sizeof(tick.instrument_id)));
     pack_str("date");
-    pk.pack_int32(tick.date);
+    pk.pack_int32(tick.date.days_since_epoch());
     pack_str("time");
-    pk.pack_int32(tick.time);
+    pk.pack_int32(tick.time.seconds_since_midnight());
     pack_str("last_price");
     pk.pack_double(tick.last_price);
     pack_str("volume");

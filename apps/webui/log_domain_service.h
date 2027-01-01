@@ -57,11 +57,11 @@ public:
     /// 日志控制请求分发（HTTP set_level/flush 的日志配置核心，原 log_control.cpp 迁入）。
     /// NotHandled = 未知类型；Ok = 已应用/已写入；WriteFailed = 未写入或应用失败。
     LogControlResult handle_log_control(const std::string& target,
-                                        DzFrameType type,
+                                        dztrader::FrameType type,
                                         const nlohmann::json& payload) {
         const bool is_self = (target == dztrader::this_process::exe_stem());
 
-        if (type == DZ_FRAME_SET_LOG_CONFIG) {
+        if (type == dztrader::FRAME_SET_LOG_CONFIG) {
             if (is_self) {
                 // dzweb 自身：直调 LogConfig（唯一校验/规范化/持久化/应用源），不走 SHM
                 bool applied = true;
@@ -89,8 +89,8 @@ public:
                 return LogControlResult::WriteFailed;
             }
             try {
-                if (dztrader::platform::write_ext_inst_json(*event_writer_, DZ_FRAME_SET_LOG_CONFIG,
-                                                            target, payload)) {
+                if (dztrader::platform::write_ext_inst_json(
+                        *event_writer_, dztrader::FRAME_SET_LOG_CONFIG, target, payload)) {
                     return LogControlResult::Ok;  // platform 层已含 notify_subscribers
                 }
             } catch (const std::exception& e) {
@@ -100,7 +100,7 @@ public:
             return LogControlResult::WriteFailed;
         }
 
-        if (type == DZ_FRAME_FLUSH_LOG) {
+        if (type == dztrader::FRAME_FLUSH_LOG) {
             if (is_self) {
                 spdlog::default_logger()->flush();
                 return LogControlResult::Ok;
@@ -110,8 +110,8 @@ public:
                 return LogControlResult::WriteFailed;
             }
             try {
-                if (dztrader::platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_FLUSH_LOG,
-                                                           target)) {
+                if (dztrader::platform::write_ext_inst_raw(*event_writer_,
+                                                           dztrader::FRAME_FLUSH_LOG, target)) {
                     return LogControlResult::Ok;
                 }
             } catch (const std::exception& e) {

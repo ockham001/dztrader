@@ -11,7 +11,7 @@ description: 改帧号/帧头布局/JSON payload schema/WS 或 REST 协议/跨�
 
 改动命中任一分支即适用：
 
-- 新增/修改/删除帧（`DZ_FRAME_*`）或帧头布局
+- 新增/修改/删除帧（`dztrader::FRAME_*`）或帧头布局
 - 修改 JSON payload schema 或其校验语义
 - 修改 frontend ↔ dzweb 的 WS 消息或 REST 端点
 - 修改跨进程数据流语义（订阅、回报、状态等）

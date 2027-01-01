@@ -5,7 +5,7 @@
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 
 #include <filesystem>
@@ -28,7 +28,7 @@ constexpr uint64_t kMB = 1024 * 1024;
 class IngestNoDbTest : public ::testing::Test {
 protected:
     std::string home_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
 
     void SetUp() override {
         home_ = dztrader::test::unique_temp_dir("dz_test_strategy_ingest_nodb").string();
@@ -69,7 +69,7 @@ protected:
     }
 
     template <typename T>
-    void emit_struct(DzFrameType type, const T& payload) {
+    void emit_struct(dztrader::FrameType type, const T& payload) {
         MultiWriter writer = MultiWriter::create(open_event_meta(), "ingest_nodb_writer");
         ASSERT_TRUE(writer.write_frame(type, payload));
         writer.notify_subscribers();
@@ -86,21 +86,23 @@ TEST_F(IngestNoDbTest, InitDoesNotCreateQueryDbAndOpenIsLazy) {
     EXPECT_FALSE(std::filesystem::exists(trade_db));
 
     // 无参入口不要求库存在、不建文件。
-    DzDatabase* db = dz_db_open();
+    dztrader::Database* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_FALSE(std::filesystem::exists(trade_db));
 
     // 无库时首次查询: 失败（不自动建库）
-    EXPECT_EQ(nullptr, dz_db_query_order(db, "NODB", nullptr, DZ_DATE_NA));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_EQ(nullptr,
+              dz_db_query_order(db, "NODB", nullptr, dztrader::Date::INVALID.days_since_epoch()));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed), dz_errcode());
     EXPECT_FALSE(std::filesystem::exists(trade_db));
     dz_db_close(db);
 
     // 建库后新句柄查询成功（失败逐句柄记忆，见 db_handle_lazy_test）→ 打开确实发生在首次访问时
     (void)dztrader::tdstore::ensure_trade_db(trade_db.string());
-    DzDatabase* fresh = dz_db_open();
+    dztrader::Database* fresh = dz_db_open();
     ASSERT_NE(nullptr, fresh) << dz_errmsg();
-    DzResultSet* rs = dz_db_query_order(fresh, "NODB", nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs =
+        dz_db_query_order(fresh, "NODB", nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(0, dz_resultset_status(rs));
     dz_resultset_close(rs);
@@ -111,50 +113,50 @@ TEST_F(IngestNoDbTest, InitDoesNotCreateQueryDbAndOpenIsLazy) {
 // 仅 last_applied 防重 (seq 相同重复帧拦截), 新 seq 正常放行。
 TEST_F(IngestNoDbTest, NoWatermarkDegradesToPassThrough) {
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "NODB", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 0;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(0u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(0u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 同 seq 重复: last_applied 防重 (无水位也防重)
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "NODB", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 0;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
     // 新 seq: 全放行
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "NODB", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 1;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(1u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(1u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 多账户隔离: 他账户无快照也全放行
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "NODB2", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 5;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(5u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(5u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 }
 
 }  // namespace

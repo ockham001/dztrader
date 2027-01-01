@@ -25,7 +25,7 @@
  *    `OrderSubmitStatus` / `OnErrRtnOrderInsert`），本地预发单拒单则由 `reject_order` 直接
  *    写父单行、根本不产生 leg。把「被拒」塞进融合输出会让「1 leg 全成 + 1 leg 被拒」的混合
  *    结局显示成整笔被拒。被拒的 leg 在本函数里只按**终态、零成交**参与计算。
- * 3. **零成交的全撤落 `CANCELLED`，不是 `DZ_ORDER_PART_TRADED_CANCELLED`。**
+ * 3. **零成交的全撤落 `CANCELLED`，不是 `dztrader::OrderStatus::PartTradedCancelled`。**
  *    ADR 0067 决策 6 的字面表述（「全部 leg 终态且 Σ成交 < Σ leg 委托量」）没有给零成交例外，
  *    但照字面实现会让「从未成交过、全部撤掉」的单显示「部分成交后撤销」——这是用户可见的
  *    失真。用户 2026-12-03 在本票拍板收窄为：`Σ成交 == 0 → CANCELLED`；
@@ -39,7 +39,7 @@
 #include <cstdint>
 #include <span>
 
-#include <dztrader/data_type.h>     // DzOrderStatus/DzVolume
+#include <dztrader/types.h>         // dztrader::OrderStatus/dztrader::Volume
 #include <dztrader/order_status.h>  // is_terminal_order_status（终态单一真相源）
 
 namespace dztrader::ctp {
@@ -50,9 +50,9 @@ namespace dztrader::ctp {
 /// （`td_report_filter.h` / #583），不属于状态转移。多带字段会让本函数与持久化/会话层耦合，
 /// 也就没法在纯函数层穷举「全部终态 × Σ成交相对 Σ委托量」的组合。
 struct ParentLegState {
-    DzOrderStatus status = DZ_ORDER_SUBMITTING;  ///< 该 leg 的柜台状态
-    DzVolume volume = 0;                         ///< 该 leg 的委托量（不是父单量）
-    DzVolume volume_traded = 0;                  ///< 该 leg 的成交量
+    dztrader::OrderStatus status = dztrader::OrderStatus::Submitting;  ///< 该 leg 的柜台状态
+    dztrader::Volume volume = 0;         ///< 该 leg 的委托量（不是父单量）
+    dztrader::Volume volume_traded = 0;  ///< 该 leg 的成交量
 };
 
 /// 父单状态转移：输入父单当前状态 + 全部 leg 状态，返回**新的父单状态**。
@@ -71,10 +71,11 @@ struct ParentLegState {
 ///   `[0, volume]`，防 `VolumeTraded > Volume` 的异常数据把 Σ 撑到超过 Σ 委托量；
 /// - `Σ成交 >= Σ委托量` 用 `>=` 而非 `==`：夹取后仍可能因 leg 之间交叉而对不上，宁可判
 ///   「全部成交」（终态，释放冻结）也不要把一笔已成的单卡在非终态永久冻结；
-/// - leg 的 `DZ_ORDER_UNKNOWN` **不是终态**（见 `order_status.h`）：读不懂的状态照挂，
+/// - leg 的 `dztrader::OrderStatus::Unknown` **不是终态**（见
+/// `order_status.h`）：读不懂的状态照挂，
 ///   父单停在非终态是 fail-safe 方向。
 ///
-/// @param current 父单当前状态（无历史时传 `DZ_ORDER_SUBMITTING`）
+/// @param current 父单当前状态（无历史时传 `dztrader::OrderStatus::Submitting`）
 /// @param legs 该父单的**全部** leg 状态（调用方负责保证完整：缺一个 leg 会让「全部终态」
 ///   判据提前成立，父单在还有 leg 挂着时就进终态并释放冻结）
 ///
@@ -107,8 +108,8 @@ struct ParentLegState {
     return total;
 }
 
-[[nodiscard]] inline DzOrderStatus aggregate_parent_status(
-    DzOrderStatus current, std::span<const ParentLegState> legs) noexcept {
+[[nodiscard]] inline dztrader::OrderStatus aggregate_parent_status(
+    dztrader::OrderStatus current, std::span<const ParentLegState> legs) noexcept {
     if (legs.empty()) {
         // 没有 leg 事实（父单刚建、尚未发出任何 leg 的瞬间）：沿用当前状态，不猜。
         return current;
@@ -124,7 +125,7 @@ struct ParentLegState {
         if (!is_terminal_order_status(leg.status)) {
             all_terminal = false;
         }
-        if (leg.status != DZ_ORDER_SUBMITTING) {
+        if (leg.status != dztrader::OrderStatus::Submitting) {
             all_submitting = false;
         }
     }
@@ -134,9 +135,10 @@ struct ParentLegState {
         // 还有 leg 在飞。有成交 → 部分成交；一个都还没成交 → 未成交（或仍在提交中）。
         // 这里**不**看父单量：部分 leg 未发出时父单量更大，拿它比会得出错误的中间态。
         if (traded > 0) {
-            return DZ_ORDER_PART_TRADED;
+            return dztrader::OrderStatus::PartTraded;
         }
-        return all_submitting ? DZ_ORDER_SUBMITTING : DZ_ORDER_NOT_TRADED;
+        return all_submitting ? dztrader::OrderStatus::Submitting
+                              : dztrader::OrderStatus::NotTraded;
     }
 
     // 全部 leg 终态。满成判据用 Σ成交 vs Σ leg 委托量（不是父单量，见文件头规则 1）。
@@ -144,7 +146,7 @@ struct ParentLegState {
     if (traded >= ordered) {
         // ordered 为 0（全部 leg 量都是脏数据）时也落这里：没有可成交的量，等价「全部成交」。
         // 这是防御性归类，正常路径不会出现 0 量 leg（规划层已拒绝 <= 0 手数）。
-        return DZ_ORDER_ALL_TRADED;
+        return dztrader::OrderStatus::AllTraded;
     }
     // 全部 leg 都被**柜台/交易所**拒掉（零成交）→ 父单 `REJECTED`。
     //
@@ -156,19 +158,19 @@ struct ParentLegState {
     // 因此：每个 leg 都是 `REJECTED` → `REJECTED`；否则零成交 → `CANCELLED`。
     bool all_rejected = true;
     for (const ParentLegState& leg : legs) {
-        if (leg.status != DZ_ORDER_REJECTED) {
+        if (leg.status != dztrader::OrderStatus::Rejected) {
             all_rejected = false;
             break;
         }
     }
     if (all_rejected && traded == 0) {
-        return DZ_ORDER_REJECTED;
+        return dztrader::OrderStatus::Rejected;
     }
     if (traded == 0) {
         // 零成交的全撤落 CANCELLED，不是 PART_TRADED_CANCELLED（文件头规则 3，用户拍板）。
-        return DZ_ORDER_CANCELLED;
+        return dztrader::OrderStatus::Cancelled;
     }
-    return DZ_ORDER_PART_TRADED_CANCELLED;
+    return dztrader::OrderStatus::PartTradedCancelled;
 }
 
 }  // namespace dztrader::ctp

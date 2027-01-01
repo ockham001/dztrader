@@ -4,7 +4,7 @@
 #include <cfloat>
 
 #include <dztrader/api.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include "result_set.h"
 #include "vector_result_set.h"
 
@@ -12,12 +12,12 @@ using namespace dztrader::strategy_api_internal;
 
 namespace {
 
-DzResultSet* make_test_rs() {
+dztrader::ResultSet* make_test_rs() {
     std::vector<ColumnMeta> cols = {
-        {DZ_COL_TYPE_INT64, "order_id"},
-        {DZ_COL_TYPE_FLOAT64, "price"},
-        {DZ_COL_TYPE_STRING, "instrument_id"},
-        {DZ_COL_TYPE_BOOL, "is_active"},
+        {dztrader::ColumnType::Int64, "order_id"},
+        {dztrader::ColumnType::Float64, "price"},
+        {dztrader::ColumnType::String, "instrument_id"},
+        {dztrader::ColumnType::Bool, "is_active"},
     };
     std::vector<Row> rows = {
         {int64_t(1001), 3500.5, std::string("au2506"), true},
@@ -25,22 +25,22 @@ DzResultSet* make_test_rs() {
         {ColumnValue(std::monostate{}), DBL_MAX, std::string("rb2506"), true},
     };
     auto impl = std::make_unique<VectorResultSet>(std::move(cols), std::move(rows));
-    return new DzResultSet{std::move(impl)};
+    return new dztrader::ResultSet{std::move(impl)};
 }
 
-DzResultSet* make_empty_rs() {
+dztrader::ResultSet* make_empty_rs() {
     std::vector<ColumnMeta> cols = {
-        {DZ_COL_TYPE_INT64, "id"},
+        {dztrader::ColumnType::Int64, "id"},
     };
     auto impl = std::make_unique<VectorResultSet>(std::move(cols), std::vector<Row>{});
-    return new DzResultSet{std::move(impl)};
+    return new dztrader::ResultSet{std::move(impl)};
 }
 
-DzResultSet* make_error_rs() {
+dztrader::ResultSet* make_error_rs() {
     std::vector<ColumnMeta> cols;
-    auto impl =
-        std::make_unique<VectorResultSet>(std::move(cols), std::vector<Row>{}, DZ_EC_NOT_FOUND);
-    return new DzResultSet{std::move(impl)};
+    auto impl = std::make_unique<VectorResultSet>(
+        std::move(cols), std::vector<Row>{}, static_cast<int32_t>(dztrader::ErrorCode::NotFound));
+    return new dztrader::ResultSet{std::move(impl)};
 }
 
 }  // namespace
@@ -76,10 +76,10 @@ TEST(ResultSetTest, BasicIteration) {
 TEST(ResultSetTest, ColumnMeta) {
     auto* rs = make_test_rs();
     EXPECT_EQ(rs->impl->column_count(), 4u);
-    EXPECT_EQ(rs->impl->column_type(0), DZ_COL_TYPE_INT64);
-    EXPECT_EQ(rs->impl->column_type(1), DZ_COL_TYPE_FLOAT64);
-    EXPECT_EQ(rs->impl->column_type(2), DZ_COL_TYPE_STRING);
-    EXPECT_EQ(rs->impl->column_type(3), DZ_COL_TYPE_BOOL);
+    EXPECT_EQ(rs->impl->column_type(0), dztrader::ColumnType::Int64);
+    EXPECT_EQ(rs->impl->column_type(1), dztrader::ColumnType::Float64);
+    EXPECT_EQ(rs->impl->column_type(2), dztrader::ColumnType::String);
+    EXPECT_EQ(rs->impl->column_type(3), dztrader::ColumnType::Bool);
     EXPECT_STREQ(rs->impl->column_name(0), "order_id");
     EXPECT_STREQ(rs->impl->column_name(1), "price");
     EXPECT_STREQ(rs->impl->column_name(2), "instrument_id");
@@ -93,7 +93,7 @@ TEST(ResultSetTest, Status) {
     delete ok_rs;
 
     auto* err_rs = make_error_rs();
-    EXPECT_EQ(err_rs->impl->status(), DZ_EC_NOT_FOUND);
+    EXPECT_EQ(err_rs->impl->status(), static_cast<int32_t>(dztrader::ErrorCode::NotFound));
     delete err_rs;
 }
 
@@ -124,7 +124,7 @@ TEST(ResultSetTest, IndexOutOfBounds) {
     auto* rs = make_test_rs();
     rs->impl->next();
 
-    EXPECT_EQ(rs->impl->column_type(99), DZ_COL_TYPE_NULL);
+    EXPECT_EQ(rs->impl->column_type(99), dztrader::ColumnType::Null);
     EXPECT_STREQ(rs->impl->column_name(99), "");
     EXPECT_TRUE(rs->impl->is_null(99));
     EXPECT_EQ(rs->impl->get_int64(99), INT64_MAX);
@@ -157,9 +157,10 @@ TEST(ResultSetTest, CloseIsSafe) {
 
     // close(NULL) 之后空句柄语义保持: 各 getter 走契约缺省值
     EXPECT_FALSE(dz_resultset_next(nullptr));
-    EXPECT_EQ(dz_resultset_status(nullptr), DZ_EC_INTERNAL);
+    EXPECT_EQ(dz_resultset_status(nullptr), static_cast<int32_t>(dztrader::ErrorCode::Internal));
     EXPECT_EQ(dz_resultset_column_count(nullptr), 0u);
-    EXPECT_EQ(dz_resultset_column_type(nullptr, 0), DZ_COL_TYPE_NULL);
+    EXPECT_EQ(dz_resultset_column_type(nullptr, 0),
+              static_cast<int8_t>(dztrader::ColumnType::Null));
     EXPECT_STREQ(dz_resultset_column_name(nullptr, 0), "");
     EXPECT_TRUE(dz_resultset_is_null(nullptr, 0));
     EXPECT_EQ(dz_resultset_get_int64(nullptr, 0), INT64_MAX);

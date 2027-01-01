@@ -19,7 +19,7 @@ TradeDbStartupResult initialize_trade_db() {
     shm::OrderIdMeta counter =
         shm::OrderIdMeta::open_or_create(dztrader::CHANNEL_NAME_ORDER_ID, paths::shm());
     result.counter_before = counter.current();
-    (void)counter.ensure_at_least(static_cast<DzOrderId>(result.db_max_order_id + 1));
+    (void)counter.ensure_at_least(static_cast<dztrader::OrderId>(result.db_max_order_id + 1));
     result.counter_after = counter.current();
     return result;
 }

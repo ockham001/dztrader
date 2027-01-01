@@ -121,11 +121,11 @@ public:
     const ProcessEntry* find_exe_by_stem(std::string_view name) const;
 
     /// 动态注册网关进程（转发 ProcessRegistry::register_gateway）。
-    /// 已存在同名条目抛 Exception(DZ_EC_ALREADY_EXISTS)。
+    /// 已存在同名条目抛 Exception(dztrader::ErrorCode::AlreadyExists)。
     void register_gateway(ProcessEntry entry);
 
     /// 动态注册策略条目（转发 ProcessRegistry::register_strategy）。
-    /// 已存在同名条目抛 Exception(DZ_EC_ALREADY_EXISTS)。
+    /// 已存在同名条目抛 Exception(dztrader::ErrorCode::AlreadyExists)。
     void register_strategy(ProcessEntry entry);
 
     /// 更新 registry 中某条目的 display_name (用于 PROCESS_CONTROL start 时
@@ -140,7 +140,7 @@ public:
     /// 移除 registry 条目（store remove 回调用）
     void unregister_entry(const std::string& name);
 
-    /// 发送 RTN_PROCESS_STATUS 帧 DZ_FRAME_RTN_PROCESS_STATUS, 无 instance_id)。
+    /// 发送 RTN_PROCESS_STATUS 帧 dztrader::FRAME_RTN_PROCESS_STATUS, 无 instance_id)。
     /// event 缺省 = 自发状态变化 (契约 process); 操作响应由 handle_process_control 显式传 event。
     /// display_name 从 store 读取 (契约 process, store 为配置真相源)。
     /// restart_pending 为 master 权威：仅等待退避自动重启期间传 true，其余保持

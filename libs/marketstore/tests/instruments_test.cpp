@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/dbschema/table_schema.h>
 #include <dztrader/marketstore/instrument_schema.h>
@@ -260,7 +260,7 @@ TEST_F(InstrumentsTest, RejectionReasonReturnsNullForValidRow) {
 
 TEST_F(InstrumentsTest, ProductClassDictionaryIncludesRepoForTreasuryRepo) {
     // 契约 instrument §6：字典 18 值，`repo` 承载国债逆回购（**不是** `bond`）。写端取值域
-    // 以本清单为准；C++ `DzProductClass` 保持 16 值，不要求扩公开 C API 枚举（ADR 0071
+    // 以本清单为准；C++ `dztrader::ProductClass` 保持 16 值，不要求扩公开 C API 枚举（ADR 0071
     // 决策 4 的 Amend 已登记 #844 的这次新增）。
     EXPECT_EQ(std::size(kInstrumentProductClasses), 18U);
     EXPECT_TRUE(is_known_product_class("repo"));
@@ -411,7 +411,7 @@ TEST_F(BindInstrumentTest, AllColumnsRoundTrip) {
     EXPECT_EQ(query_text("SELECT product_class FROM instruments"), "futures");
     EXPECT_EQ(query_text("SELECT product_id FROM instruments"), "IF");
     EXPECT_EQ(query_int("SELECT CAST(contract_size AS INTEGER) FROM instruments"), 300);
-    // B 类：DzDate -> `YYYY-MM-DD` 文本
+    // B 类：dztrader::Date -> `YYYY-MM-DD` 文本
     EXPECT_EQ(query_text("SELECT list_date FROM instruments"), "2026-01-19");
     EXPECT_EQ(query_text("SELECT last_trade_date FROM instruments"), "2026-06-19");
     // C 类：非期权行的三个期权列是 SQL NULL（不是空串/0）
@@ -436,8 +436,10 @@ TEST_F(BindInstrumentTest, OptionColumnsPersistedAsText) {
         record.underlying_id = "SR509";
         return record;
     };
-    ASSERT_TRUE(bind_and_upsert(make_option("SR509C4800", DZ_OPTION_CALL)));
-    ASSERT_TRUE(bind_and_upsert(make_option("SR509P4800", DZ_OPTION_PUT)));
+    ASSERT_TRUE(bind_and_upsert(
+        make_option("SR509C4800", static_cast<int32_t>(dztrader::OptionType::Call))));
+    ASSERT_TRUE(bind_and_upsert(
+        make_option("SR509P4800", static_cast<int32_t>(dztrader::OptionType::Put))));
 
     EXPECT_EQ(query_text("SELECT option_type FROM instruments WHERE instrument_id='SR509C4800'"),
               "call");
@@ -450,12 +452,12 @@ TEST_F(BindInstrumentTest, OptionColumnsPersistedAsText) {
               "SR509");
 }
 
-/// 契约 instrument §4.1 B 类：`DzDate` NA（0）落边界哨兵，绝不落 `1970-01-01`。
+/// 契约 instrument §4.1 B 类：`dztrader::Date` NA（0）落边界哨兵，绝不落 `1970-01-01`。
 TEST_F(BindInstrumentTest, DateSentinelsNeverEpochDay) {
     InstrumentRecord record = make_record("SP  rb2601&rb2602");  // 套利合约：无挂牌日/最后交易日
     record.product_class = "spread";
-    record.list_date = 0;        // DZ_DATE_NA
-    record.last_trade_date = 0;  // DZ_DATE_NA
+    record.list_date = 0;        // dztrader::Date::INVALID
+    record.last_trade_date = 0;  // dztrader::Date::INVALID
     ASSERT_TRUE(bind_and_upsert(record));
 
     EXPECT_EQ(query_text("SELECT list_date FROM instruments"), "1900-01-01");
@@ -536,7 +538,7 @@ TEST_F(BindInstrumentTest, UnregisteredExchangeNamespacedRowPasses) {
 /// 通用入口，或把两列的哨兵写反，本用例立刻报警（写端 `DateSentinelsNeverEpochDay` 锁的是
 /// 库里的值，锁不住这里的按列选择）。
 TEST(DateEncodingPublicFaceTest, PicksSentinelPerColumn) {
-    // days <= 0（DZ_DATE_NA）：各列落自己的哨兵，绝不落 1970-01-01。
+    // days <= 0（dztrader::Date::INVALID）：各列落自己的哨兵，绝不落 1970-01-01。
     EXPECT_EQ(instrument_format_list_date_text(0), "1900-01-01");
     EXPECT_EQ(instrument_format_last_trade_date_text(0), "9999-12-31");
     EXPECT_EQ(instrument_format_list_date_text(-1), "1900-01-01");
@@ -552,8 +554,9 @@ TEST(DateEncodingPublicFaceTest, PicksSentinelPerColumn) {
 
 /// 契约要的是**定宽** `YYYY-MM-DD`（`{:04d}`）。年份 >= 1000 时 `{:d}` 与 `{:04d}` 输出逐字
 /// 相同，抓不出「补零被去掉」这类回归——必须用四位以内的年份才钉得住（`0001-01-01` vs
-/// `1-01-01`）。公元 1 年的天数计数是负数（-719162），喂给按列入口会被当成 `DZ_DATE_NA`
-/// 落哨兵（B 类列本就无法表示 1970 年之前），所以只测**不处理哨兵**的通用入口。
+/// `1-01-01`）。公元 1 年的天数计数是负数（-719162），喂给按列入口会被当成
+/// `dztrader::Date::INVALID` 落哨兵（B 类列本就无法表示 1970
+/// 年之前），所以只测**不处理哨兵**的通用入口。
 TEST(DateEncodingPublicFaceTest, YearIsZeroPadded) {
     EXPECT_EQ(instrument_format_date_text(dztrader::Date{1, 1, 1}.days_since_epoch()),
               "0001-01-01");

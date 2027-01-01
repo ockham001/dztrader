@@ -106,8 +106,8 @@ OrderRecord make_order(int64_t order_id, uint64_t seq, const char* day = "202609
     std::strcpy(r.order_ref, "000001");
     std::strcpy(r.base.instrument_id, "IF2506");
     std::strcpy(r.base.exchange_id, "CFFEX");
-    r.base.direction = DZ_DIRECTION_LONG;
-    r.base.status = DZ_ORDER_ALL_TRADED;
+    r.base.direction = dztrader::Direction::Long;
+    r.base.status = dztrader::OrderStatus::AllTraded;
     r.base.volume = 5;
     r.base.volume_traded = 5;
     r.update_time = 1000;
@@ -130,7 +130,7 @@ TradeRecord make_trade(const char* trade_id,
     r.base.order_id = order_id;
     std::strcpy(r.base.instrument_id, "IF2506");
     std::strcpy(r.base.exchange_id, exchange_id);
-    r.base.direction = DZ_DIRECTION_LONG;
+    r.base.direction = dztrader::Direction::Long;
     r.base.price = price;
     r.base.volume = volume;
     return r;
@@ -217,15 +217,15 @@ TEST_F(TdDataSyncIntegrationTest, ReplayStormDedupEndToEnd) {
 
 // ============================================================================
 // 场景 2: 消费者竞态生产者 (spec §5.2 在途窗口)
-// 变体 A: 帧 DZ_FRAME_NOTIFY_UI-110 写入 (seq 已分配) + persist 入队未提交 → 消费者 W=100
-//         → 首帧 DZ_FRAME_NOTIFY_UI 无断档正常应用 (DB 提交在后, W 读自快照, 不误报 gap)
-// 变体 B: 帧 DZ_FRAME_NOTIFY_UI-105 在 reader 开启前完成 (帧先于快照), DB 提交在后
-//         → 首帧 106 → gap(DZ_FRAME_NOTIFY_UI,105) → 回补查 DB (提交后) → 5 行返回
+// 变体 A: 帧 dztrader::FRAME_NOTIFY_UI-110 写入 (seq 已分配) + persist 入队未提交 → 消费者 W=100
+//         → 首帧 dztrader::FRAME_NOTIFY_UI 无断档正常应用 (DB 提交在后, W 读自快照, 不误报 gap)
+// 变体 B: 帧 dztrader::FRAME_NOTIFY_UI-105 在 reader 开启前完成 (帧先于快照), DB 提交在后
+//         → 首帧 106 → gap(dztrader::FRAME_NOTIFY_UI,105) → 回补查 DB (提交后) → 5 行返回
 // ============================================================================
 TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
     constexpr uint64_t kW = 100;
 
-    // 先提交旧快照 seq 1..100 (W=100 的来源), 再在内存产生在途帧 DZ_FRAME_NOTIFY_UI-105.
+    // 先提交旧快照 seq 1..100 (W=100 的来源), 再在内存产生在途帧 dztrader::FRAME_NOTIFY_UI-105.
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
@@ -240,9 +240,9 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
     }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE account_id='acc1'"), 100);
 
-    // ===================== 变体 A: 首帧 DZ_FRAME_NOTIFY_UI 无断档 =====================
+    // ===================== 变体 A: 首帧 dztrader::FRAME_NOTIFY_UI 无断档 =====================
     {
-        // 生产者: 帧已写 (内存已见 seq DZ_FRAME_NOTIFY_UI-105), persist 入队但 Writer 未启动
+        // 生产者: 帧已写 (内存已见 seq dztrader::FRAME_NOTIFY_UI-105), persist 入队但 Writer 未启动
         // (未提交) 队列堆积, 无 Writer 线程持锁 → 消费者可无锁快照.
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();  // 不 start_writer: 任务入队未提交, 不占写锁
@@ -257,7 +257,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
         const uint64_t w_read = query_max_seq(ro, "acc1");
         EXPECT_EQ(w_read, kW);
 
-        // gate 首帧 DZ_FRAME_NOTIFY_UI == W+1 → 无 gap, 正常应用
+        // gate 首帧 dztrader::FRAME_NOTIFY_UI == W+1 → 无 gap, 正常应用
         dztrader::TdIngestGate gate;
         gate.set_watermark("acc1", w_read);
         EXPECT_EQ(dztrader::TdIngestGate::Verdict::kApply, gate.admit("acc1", 101));
@@ -271,9 +271,9 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
         EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE account_id='acc1'"), 105);
     }
 
-    // ===================== 变体 B: 首帧 106 → gap(DZ_FRAME_NOTIFY_UI,105) → 回补
-    // ===================== 独立临时库: 先提交 1..100 (W=100 快照), 帧 DZ_FRAME_NOTIFY_UI-105 在
-    // reader 开启前完成写入, DB 提交在后 (在途窗口).
+    // ===================== 变体 B: 首帧 106 → gap(dztrader::FRAME_NOTIFY_UI,105) → 回补
+    // ===================== 独立临时库: 先提交 1..100 (W=100 快照), 帧
+    // dztrader::FRAME_NOTIFY_UI-105 在 reader 开启前完成写入, DB 提交在后 (在途窗口).
     std::filesystem::path tmp2 = dztrader::test::unique_temp_dir("dz_td_data_sync_it_b");
     std::filesystem::create_directories(tmp2);
     extra_dirs_.push_back(tmp2);  // 断言提前返回时也由 TearDown 清理
@@ -294,7 +294,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
             w.stop();
         }
 
-        // 帧 DZ_FRAME_NOTIFY_UI-105 在 reader 开启前完成写入 (内存), DB 提交在后.
+        // 帧 dztrader::FRAME_NOTIFY_UI-105 在 reader 开启前完成写入 (内存), DB 提交在后.
         // open() 即建 schema; 不 start_writer → 队列堆积未提交, 读者无锁快照.
         PersistWriter w(db2, "dztd_test", PersistRole::Trade);
         w.open();
@@ -303,12 +303,13 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
             w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = r});
         }
 
-        // 消费者: reader 在 DZ_FRAME_NOTIFY_UI-105 写完后开启 → 首个可见帧 = 106. W = 100 (旧快照).
+        // 消费者: reader 在 dztrader::FRAME_NOTIFY_UI-105 写完后开启 → 首个可见帧 = 106. W = 100
+        // (旧快照).
         SQLite::Database ro(db2, SQLite::OPEN_READONLY);
         const uint64_t w_read = query_max_seq(ro, "acc1");
         EXPECT_EQ(w_read, 100u);
 
-        // 首帧 106 → gate 标记 gap(DZ_FRAME_NOTIFY_UI,105)
+        // 首帧 106 → gate 标记 gap(dztrader::FRAME_NOTIFY_UI,105)
         dztrader::TdIngestGate gate;
         gate.set_watermark("acc1", w_read);
         EXPECT_EQ(dztrader::TdIngestGate::Verdict::kApply, gate.admit("acc1", 106));
@@ -586,14 +587,14 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
     alloc.set_db_provider([&ro]() -> SQLite::Database* { return &ro; });
     EXPECT_EQ(alloc.next("acc1"), kW + 1);
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     req.order_id = 9001;
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "IF2506");
-    req.direction = DZ_DIRECTION_LONG;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_OPEN;
+    req.direction = dztrader::Direction::Long;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Open;
     req.price = 3900.0;
     req.volume = 3;
 
@@ -601,7 +602,7 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
     frame.base.seq = alloc.next("acc1");
     EXPECT_EQ(frame.base.seq, kW + 2);  // 第二次分配
     // 首条拒单 (seq=W+1, 独立 order_id, 验证 DB/帧同 seq)
-    DzOrderReq req2 = req;
+    dztrader::OrderReq req2 = req;
     req2.order_id = 9002;
     OrderRecord first = build_no_session_reject(req2, 20260901, 9 * 3600, "账户未连接");
     first.base.seq = kW + 1;
@@ -624,7 +625,8 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
               static_cast<int64_t>(frame.base.seq));
     EXPECT_EQ(scalar_int("SELECT seq FROM orders WHERE order_id=9002"),
               static_cast<int64_t>(kW + 1));
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9001"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_text("SELECT remark FROM orders WHERE order_id=9001"), "账户未连接");
 
     // ---- 消费端: W 之后的新 seq 必须 kApply (不再被 "快照已含" 吞) ----
@@ -644,16 +646,16 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
 // ============================================================================
 TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
     auto make_pos = [](const char* inst, uint64_t seq) {
-        DzPositionInfo p{};
+        dztrader::PositionInfo p{};
         std::strcpy(p.account_id, "acc1");
         std::strcpy(p.instrument_id, inst);
         std::strcpy(p.exchange_id, "CFFEX");
-        p.direction = DZ_DIRECTION_LONG;
+        p.direction = dztrader::Direction::Long;
         p.volume = 2;
         p.today_volume = 1;
         p.yd_volume = 1;
         p.price = 3900.0;
-        p.date = 20260910;
+        p.date = dztrader::Date{20260910};
         p.seq = seq;
         return p;
     };
@@ -662,7 +664,7 @@ TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
     w.start_writer();
     // 1) 单行增量 upsert
     w.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                          .data = std::vector<DzPositionInfo>{make_pos("IF2506", 5)},
+                          .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 5)},
                           .account_id = "acc1",
                           .trading_day = 20260910});
     auto token = w.enqueue_flush_signal();
@@ -673,7 +675,7 @@ TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
     // 2) 重灌: 未变化行沿用 seq 5 + 新行 seq 6
     w.enqueue(PersistTask{
         .kind = PersistTask::Kind::PositionRebuild,
-        .data = std::vector<DzPositionInfo>{make_pos("IF2506", 5), make_pos("rb2510", 6)},
+        .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 5), make_pos("rb2510", 6)},
         .account_id = "acc1",
         .trading_day = 20260910});
     token = w.enqueue_flush_signal();
@@ -687,7 +689,7 @@ TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
         6);
     // 3) 空组重灌 = 清空 (全平幽灵持仓清除)
     w.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                          .data = std::vector<DzPositionInfo>{},
+                          .data = std::vector<dztrader::PositionInfo>{},
                           .account_id = "acc1",
                           .trading_day = 20260910});
     token = w.enqueue_flush_signal();
@@ -711,22 +713,22 @@ TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
 // 断言全部走 DB 内容; 时序用 flush 哨兵做确定性先后编排, 不用 sleep.
 // ============================================================================
 TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
-    // `PersistTask::trading_day` 是 `DzDate`（距纪元天数），**不是** "YYYYMMDD" 字面量——
+    // `PersistTask::trading_day` 是 `dztrader::Date`（距纪元天数），**不是** "YYYYMMDD" 字面量——
     // 直接写 20260910 会被 format_date 解释成纪元后第 20260910 天（远未来），
     // 断言 `date = '20260910'` 必然落空。这里由真实日期派生，日期文本随之确定。
     const int32_t day = dztrader::Date::from_year_month_day(2026, 10, 9).days_since_epoch();
     const std::string day_text = "20261009";
     auto make_pos = [day](const char* inst, int64_t volume, uint64_t seq) {
-        DzPositionInfo p{};
+        dztrader::PositionInfo p{};
         std::strcpy(p.account_id, "acc1");
         std::strcpy(p.instrument_id, inst);
         std::strcpy(p.exchange_id, "CFFEX");
-        p.direction = DZ_DIRECTION_LONG;
+        p.direction = dztrader::Direction::Long;
         p.volume = volume;
         p.today_volume = volume;
         p.yd_volume = 0;
         p.price = 3900.0;
-        p.date = day;
+        p.date = dztrader::Date{day};
         p.seq = seq;
         return p;
     };
@@ -742,30 +744,33 @@ TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
     fresh.start_writer();
 
     // 1) 旧会话先落一行旧值 (volume=9), 作为"残留写入"的来源.
-    stale.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                              .data = std::vector<DzPositionInfo>{make_pos("IF2506", 9, 20)},
-                              .account_id = "acc1",
-                              .trading_day = day});
+    stale.enqueue(
+        PersistTask{.kind = PersistTask::Kind::Position,
+                    .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 9, 20)},
+                    .account_id = "acc1",
+                    .trading_day = day});
     const uint64_t stale_token = stale.enqueue_flush_signal();
     ASSERT_TRUE(stale.wait_flush(stale_token, std::chrono::seconds(5)));
     ASSERT_EQ(scalar_int("SELECT volume FROM positions WHERE instrument_id='IF2506'"), 9);
 
     // 2) 新会话的整组重建落地: IF2506=2 + rb2510=4 (权威截面).
-    fresh.enqueue(PersistTask{
-        .kind = PersistTask::Kind::PositionRebuild,
-        .data = std::vector<DzPositionInfo>{make_pos("IF2506", 2, 30), make_pos("rb2510", 4, 31)},
-        .account_id = "acc1",
-        .trading_day = day});
+    fresh.enqueue(
+        PersistTask{.kind = PersistTask::Kind::PositionRebuild,
+                    .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 2, 30),
+                                                                make_pos("rb2510", 4, 31)},
+                    .account_id = "acc1",
+                    .trading_day = day});
     const uint64_t fresh_token = fresh.enqueue_flush_signal();
     ASSERT_TRUE(fresh.wait_flush(fresh_token, std::chrono::seconds(5)));
     ASSERT_EQ(scalar_int("SELECT volume FROM positions WHERE instrument_id='IF2506'"), 2);
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1'"), 2);
 
     // 3) 旧会话的残留 upsert 迟到落地 (同键覆盖 → 当日回到旧值; 无键冲突、无重复行).
-    stale.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                              .data = std::vector<DzPositionInfo>{make_pos("IF2506", 9, 21)},
-                              .account_id = "acc1",
-                              .trading_day = day});
+    stale.enqueue(
+        PersistTask{.kind = PersistTask::Kind::Position,
+                    .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 9, 21)},
+                    .account_id = "acc1",
+                    .trading_day = day});
     const uint64_t late_token = stale.enqueue_flush_signal();
     ASSERT_TRUE(stale.wait_flush(late_token, std::chrono::seconds(5)));
 
@@ -776,11 +781,12 @@ TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
 
     // 4) 下一次登录（含重连）的完整成功查询整组重建 → 回到权威值 (不变的行沿用原 seq,
     //    变更行取新 seq). 取消周期查询后这是唯一收敛路径 (ADR 0049).
-    fresh.enqueue(PersistTask{
-        .kind = PersistTask::Kind::PositionRebuild,
-        .data = std::vector<DzPositionInfo>{make_pos("IF2506", 2, 40), make_pos("rb2510", 4, 31)},
-        .account_id = "acc1",
-        .trading_day = day});
+    fresh.enqueue(
+        PersistTask{.kind = PersistTask::Kind::PositionRebuild,
+                    .data = std::vector<dztrader::PositionInfo>{make_pos("IF2506", 2, 40),
+                                                                make_pos("rb2510", 4, 31)},
+                    .account_id = "acc1",
+                    .trading_day = day});
     const uint64_t converge_token = fresh.enqueue_flush_signal();
     ASSERT_TRUE(fresh.wait_flush(converge_token, std::chrono::seconds(5)));
 
@@ -901,7 +907,7 @@ private:
 TEST_F(TdDataSyncIntegrationTest, TradeAvgAccumulatesAndRefreshesOrderRow) {
     // 基准: 一条已存在的委托行 (seq 10, avg_price 0) + 空成交
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     order.update_time = 1000;
     {
@@ -944,7 +950,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeAvgAccumulatesAndRefreshesOrderRow) {
 /// 同 trade_id 不同 exchange_id → 两行 (多交易所同号不丢).
 TEST_F(TdDataSyncIntegrationTest, TradeDedupAndCrossExchangeSameTradeId) {
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
@@ -984,7 +990,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeDedupAndCrossExchangeSameTradeId) {
 TEST_F(TdDataSyncIntegrationTest, RestartRebuildsAvgAndReplayStaysSkip) {
     // ---- 生产端: 委托行 seq 10, 两笔成交 seq 11/13, 刷新行 seq 12/14 ----
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
@@ -1054,7 +1060,7 @@ TEST_F(TdDataSyncIntegrationTest, RestartRebuildsAvgAndReplayStaysSkip) {
 /// 重放同一业务记录仍 kSkip (对比字段 update_time/volume_traded/volume_canceled/status 未变).
 TEST_F(TdDataSyncIntegrationTest, RefreshedRowStillSkipsReplay) {
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
@@ -1111,7 +1117,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeBeforeOrderCarriesAvgOnOrderReport) {
 
     // 委托回报到达: 带走累计均价
     OrderRecord order = make_order(7, 0);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 4;
     producer.on_order(order);
     producer.flush();
@@ -1125,7 +1131,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeBeforeOrderCarriesAvgOnOrderReport) {
 TEST_F(TdDataSyncIntegrationTest, OrderReportKeepsBaselineAvgWhenNoDayTrades) {
     // 基准行: 昨日成交留下的均价 3888.5 (DB 值), 当日无成交
     OrderRecord order = make_order(2, 10);
-    order.base.status = DZ_ORDER_NOT_TRADED;
+    order.base.status = dztrader::OrderStatus::NotTraded;
     order.base.volume_traded = 0;
     order.base.avg_price = 3888.5;
     {
@@ -1146,7 +1152,7 @@ TEST_F(TdDataSyncIntegrationTest, OrderReportKeepsBaselineAvgWhenNoDayTrades) {
     producer.start();
     // 状态变化触发转发, 无当日成交累计 → 回填基准行均价 (不清零)
     OrderRecord update = make_order(2, 0);
-    update.base.status = DZ_ORDER_CANCELLED;
+    update.base.status = dztrader::OrderStatus::Cancelled;
     update.base.volume_traded = 0;
     update.update_time = 2000;
     producer.on_order(update);
@@ -1159,7 +1165,7 @@ TEST_F(TdDataSyncIntegrationTest, OrderReportKeepsBaselineAvgWhenNoDayTrades) {
 /// (不推帧/不落库/不分配 seq; 契约 §3「均价变化」才刷新).
 TEST_F(TdDataSyncIntegrationTest, UnchangedAvgDoesNotRefreshOrderRow) {
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
@@ -1197,7 +1203,7 @@ TEST_F(TdDataSyncIntegrationTest, UnchangedAvgDoesNotRefreshOrderRow) {
 TEST_F(TdDataSyncIntegrationTest, DriftedSamePriceRefreshesOrderOnlyOnce) {
     constexpr double kPrice = 3512.3;
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
@@ -1238,7 +1244,7 @@ TEST_F(TdDataSyncIntegrationTest, DriftedSamePriceRefreshesOrderOnlyOnce) {
 /// 重启场景由登录日装载重新 seed; 会话存活跨日由 set_trading_day 清空 (同一生产类型).
 TEST_F(TdDataSyncIntegrationTest, DaySwitchClearsTradeAvgAccumulation) {
     OrderRecord order = make_order(1, 10);
-    order.base.status = DZ_ORDER_PART_TRADED;
+    order.base.status = dztrader::OrderStatus::PartTraded;
     order.base.volume_traded = 0;
     {
         PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);

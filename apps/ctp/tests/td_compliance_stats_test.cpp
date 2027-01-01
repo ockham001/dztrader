@@ -27,12 +27,12 @@ namespace {
 /// `order_id` 是重复判定的一维：同一父单自己的 leg 之间不算重复，因此「两笔重复报单」
 /// 必须给不同的 `order_id`（缺省相同 = 同一个父单的多 leg）。
 ComplianceOrderEvent order_event(const char* instrument = "IF2506",
-                                 DzDirection direction = DZ_DIRECTION_LONG,
-                                 DzVolume volume = 1,
+                                 dztrader::Direction direction = dztrader::Direction::Long,
+                                 dztrader::Volume volume = 1,
                                  double price = 3900.0,
                                  double price_tick = 0.2,
                                  bool is_open = true,
-                                 DzOrderId order_id = 1) {
+                                 dztrader::OrderId order_id = 1) {
     return ComplianceOrderEvent{.order_id = order_id,
                                 .instrument_id = instrument,
                                 .direction = direction,
@@ -44,11 +44,11 @@ ComplianceOrderEvent order_event(const char* instrument = "IF2506",
 
 /// 一条平仓事件（分类进「重复平仓单」）。
 ComplianceOrderEvent close_event(const char* instrument = "IF2506",
-                                 DzDirection direction = DZ_DIRECTION_SHORT,
-                                 DzVolume volume = 1,
+                                 dztrader::Direction direction = dztrader::Direction::Short,
+                                 dztrader::Volume volume = 1,
                                  double price = 3900.0,
                                  double price_tick = 0.2,
-                                 DzOrderId order_id = 1) {
+                                 dztrader::OrderId order_id = 1) {
     return order_event(instrument, direction, volume, price, price_tick, /*is_open=*/false,
                        order_id);
 }
@@ -97,7 +97,7 @@ TEST(ComplianceStatsTest, CountsPerLegNotPerParentOrder) {
     ComplianceStats stats = enabled_stats();
     // 一笔 AUTO 拆 3 leg：同一父单 ID、调用方对每个 leg 各调一次。
     for (int i = 0; i < 3; ++i) {
-        (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_SHORT, 4, 3900.0, 0.2,
+        (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Short, 4, 3900.0, 0.2,
                                               /*is_open=*/false, /*order_id=*/7));
     }
     EXPECT_EQ(stats.counters().order_count, 3)
@@ -109,18 +109,18 @@ TEST(ComplianceStatsTest, CountsPerLegNotPerParentOrder) {
 TEST(ComplianceStatsTest, DuplicateOrderRequiresDifferentParentOrder) {
     // 重复报单 = 不同父单命中同一四元组；同一父单自己的 leg（AUTO 拆单）不算重复。
     ComplianceStats stats = enabled_stats();
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2,
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2,
                                           /*is_open=*/true, /*order_id=*/1));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2,
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2,
                                           /*is_open=*/true, /*order_id=*/1));
     EXPECT_EQ(stats.counters().duplicate_open_count, 0) << "same parent order's legs";
 
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2,
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2,
                                           /*is_open=*/true, /*order_id=*/2));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1) << "a different parent order repeated it";
 
     // 第三笔同四元组、又一个新父单：再次算重复（每一笔重复的指令都计）。
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2,
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2,
                                           /*is_open=*/true, /*order_id=*/3));
     EXPECT_EQ(stats.counters().duplicate_open_count, 2);
 }
@@ -133,33 +133,35 @@ TEST(ComplianceStatsTest, DuplicateOpenAndCloseAreCountedSeparately) {
     ComplianceStats stats = enabled_stats();
 
     // 开仓：同一四元组、不同父单，第二笔起算重复（1 笔重复）。
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 1));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 2));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 1));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 2));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1);
     EXPECT_EQ(stats.counters().duplicate_close_count, 0);
 
     // 平仓：同一四元组、不同父单，第二笔起算重复。
-    (void)stats.on_order_sent(close_event("IF2506", DZ_DIRECTION_SHORT, 1, 3900.0, 0.2, 3));
-    (void)stats.on_order_sent(close_event("IF2506", DZ_DIRECTION_SHORT, 1, 3900.0, 0.2, 4));
+    (void)stats.on_order_sent(close_event("IF2506", dztrader::Direction::Short, 1, 3900.0, 0.2, 3));
+    (void)stats.on_order_sent(close_event("IF2506", dztrader::Direction::Short, 1, 3900.0, 0.2, 4));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1);
     EXPECT_EQ(stats.counters().duplicate_close_count, 1);
 }
 
 TEST(ComplianceStatsTest, DuplicateKeyRequiresAllFourFieldsEqual) {
     ComplianceStats stats = enabled_stats();
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2));
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2));
     // 合约 / 方向 / 数量 / 价格 任一不同都不是重复。
-    (void)stats.on_order_sent(order_event("IF2509", DZ_DIRECTION_LONG, 1, 3900.0, 0.2));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_SHORT, 1, 3900.0, 0.2));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 2, 3900.0, 0.2));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.2, 0.2));
+    (void)stats.on_order_sent(order_event("IF2509", dztrader::Direction::Long, 1, 3900.0, 0.2));
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Short, 1, 3900.0, 0.2));
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 2, 3900.0, 0.2));
+    (void)stats.on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.2, 0.2));
     EXPECT_EQ(stats.counters().duplicate_open_count, 0);
 
     // 四元组完全相同的第 2 笔（不同父单）才算重复。
     (void)stats.on_order_sent(
-        order_event("IF2506", DZ_DIRECTION_SHORT, 1, 3900.2, 0.2, true, /*order_id=*/11));
+        order_event("IF2506", dztrader::Direction::Short, 1, 3900.2, 0.2, true, /*order_id=*/11));
     (void)stats.on_order_sent(
-        order_event("IF2506", DZ_DIRECTION_SHORT, 1, 3900.2, 0.2, true, /*order_id=*/12));
+        order_event("IF2506", dztrader::Direction::Short, 1, 3900.2, 0.2, true, /*order_id=*/12));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1);
 }
 
@@ -168,28 +170,28 @@ TEST(ComplianceStatsTest, DuplicateKeyNormalizesPriceByTick) {
     // 同一价位但 ULP 级差异（策略侧累加/求均价的典型产物）必须判成同一个键：
     // 552.4 与 552.40000001 在 tick=0.2 下都是第 2762 个 tick。
     (void)stats.on_order_sent(
-        order_event("rb2701", DZ_DIRECTION_LONG, 1, 552.4, 0.2, true, /*order_id=*/21));
-    (void)stats.on_order_sent(
-        order_event("rb2701", DZ_DIRECTION_LONG, 1, 552.40000001, 0.2, true, /*order_id=*/22));
+        order_event("rb2701", dztrader::Direction::Long, 1, 552.4, 0.2, true, /*order_id=*/21));
+    (void)stats.on_order_sent(order_event("rb2701", dztrader::Direction::Long, 1, 552.40000001, 0.2,
+                                          true, /*order_id=*/22));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1);
 
     // 归一后不同 tick 仍是不同键。
     (void)stats.on_order_sent(
-        order_event("rb2701", DZ_DIRECTION_LONG, 1, 552.6, 0.2, true, /*order_id=*/23));
+        order_event("rb2701", dztrader::Direction::Long, 1, 552.6, 0.2, true, /*order_id=*/23));
     EXPECT_EQ(stats.counters().duplicate_open_count, 1);
 
     // 柜台未提供 tick 时退回 1e-6 定点：1e-7 级差异仍判成同一键。
     (void)stats.on_order_sent(
-        order_event("cu2701", DZ_DIRECTION_LONG, 1, 70000.1, 0.0, true, /*order_id=*/24));
-    (void)stats.on_order_sent(
-        order_event("cu2701", DZ_DIRECTION_LONG, 1, 70000.10000001, 0.0, true, /*order_id=*/25));
+        order_event("cu2701", dztrader::Direction::Long, 1, 70000.1, 0.0, true, /*order_id=*/24));
+    (void)stats.on_order_sent(order_event("cu2701", dztrader::Direction::Long, 1, 70000.10000001,
+                                          0.0, true, /*order_id=*/25));
     EXPECT_EQ(stats.counters().duplicate_open_count, 2);
 }
 
 TEST(ComplianceStatsTest, DuplicateCancelCountsOncePerCancelInstruction) {
     ComplianceStats stats = enabled_stats();
-    stats.remember_cancel_key(/*order_id=*/7,
-                              make_compliance_key("IF2506", DZ_DIRECTION_LONG, 2, 3900.0, 0.2));
+    stats.remember_cancel_key(
+        /*order_id=*/7, make_compliance_key("IF2506", dztrader::Direction::Long, 2, 3900.0, 0.2));
 
     // 一次撤单拆 2 个 leg：撤单笔数 +2，但重复撤单只按指令算一次。
     (void)stats.on_cancel_sent(/*order_id=*/7, /*legs_sent=*/2);
@@ -197,8 +199,8 @@ TEST(ComplianceStatsTest, DuplicateCancelCountsOncePerCancelInstruction) {
     EXPECT_EQ(stats.counters().duplicate_cancel_count, 0);
 
     // 第二笔四元组相同的委托被撤：重复撤单 +1（键来自 `remember_cancel_key`）。
-    stats.remember_cancel_key(/*order_id=*/8,
-                              make_compliance_key("IF2506", DZ_DIRECTION_LONG, 2, 3900.0, 0.2));
+    stats.remember_cancel_key(
+        /*order_id=*/8, make_compliance_key("IF2506", dztrader::Direction::Long, 2, 3900.0, 0.2));
     (void)stats.on_cancel_sent(/*order_id=*/8, /*legs_sent=*/1);
     EXPECT_EQ(stats.counters().cancel_count, 3);
     EXPECT_EQ(stats.counters().duplicate_cancel_count, 1);
@@ -269,13 +271,14 @@ TEST(ComplianceStatsTest, OrderCancelThresholdUsesCombinedCounter) {
 TEST(ComplianceStatsTest, DuplicateThresholdFiresOnSecondDuplicate) {
     ComplianceStats stats = enabled_stats(thresholds(/*order_count=*/0, /*order_cancel_count=*/0,
                                                      /*duplicate_count=*/1));
-    EXPECT_TRUE(stats
-                    .on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true,
-                                               /*order_id=*/31))
-                    .empty())
+    EXPECT_TRUE(
+        stats
+            .on_order_sent(order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true,
+                                       /*order_id=*/31))
+            .empty())
         << "第一笔不是重复，计数 0 < 1";
     const auto alerts = stats.on_order_sent(
-        order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, /*order_id=*/32));
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, /*order_id=*/32));
     ASSERT_EQ(alerts.size(), 1u);
     EXPECT_EQ(alerts[0].metric, ComplianceMetric::DuplicateCount);
     EXPECT_EQ(alerts[0].current, 1);
@@ -334,8 +337,10 @@ TEST(ComplianceStatsTest, LoweringThresholdBelowCurrentWarnsImmediately) {
 
 TEST(ComplianceStatsTest, ResetClearsCountersAndDuplicateWindow) {
     ComplianceStats stats = enabled_stats(thresholds(/*order_count=*/2));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 1));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 2));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 1));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 2));
     // 第二笔（不同父单）重复，同时穿越阈值 2（告警忽略）。
     (void)stats.on_cancel_sent(/*order_id=*/1, /*legs_sent=*/1);
     EXPECT_EQ(stats.counters().order_count, 2);
@@ -361,8 +366,10 @@ TEST(ComplianceStatsTest, ResetClearsCountersAndDuplicateWindow) {
 
 TEST(ComplianceStatsTest, CountersJsonCarriesFiveIndependentNumbers) {
     ComplianceStats stats = enabled_stats();
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 1));
-    (void)stats.on_order_sent(order_event("IF2506", DZ_DIRECTION_LONG, 1, 3900.0, 0.2, true, 2));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 1));
+    (void)stats.on_order_sent(
+        order_event("IF2506", dztrader::Direction::Long, 1, 3900.0, 0.2, true, 2));
     // 第二笔（不同父单）重复开仓 1
     (void)stats.on_cancel_sent(/*order_id=*/1, /*legs_sent=*/2);
 

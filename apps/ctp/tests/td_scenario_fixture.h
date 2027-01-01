@@ -52,7 +52,7 @@ class TdScenarioFixture : public ::testing::Test {
 protected:
     /// 会话推给 UI 的通知（notify 回调捕获）。
     struct Notification {
-        DzNotifyLevel level = DZ_NOTIFY_INFO;
+        dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;
         std::string message;
         bool popup = false;
     };
@@ -77,7 +77,7 @@ protected:
     std::unique_ptr<SQLite::Database> read_db_;
 
     std::vector<Notification> notifications_;
-    std::vector<DzAccountState> pushed_account_states_;
+    std::vector<dztrader::AccountState> pushed_account_states_;
 
     /// 会话 + 假 CTP API / 测试后端 + 虚拟时钟装配（#906 / #908 / #909）。
     std::unique_ptr<TestHarness> harness_;
@@ -92,15 +92,16 @@ protected:
     std::unique_ptr<TestHarness> make_harness(
         const std::string& account_id = "acc1",
         std::vector<Notification>* notifications = nullptr,
-        std::vector<DzAccountState>* pushed_account_states = nullptr) {
+        std::vector<dztrader::AccountState>* pushed_account_states = nullptr) {
         auto* target_notifications = notifications != nullptr ? notifications : &notifications_;
         auto* target_states =
             pushed_account_states != nullptr ? pushed_account_states : &pushed_account_states_;
         auto harness = std::make_unique<TestHarness>(
             account_id, *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
-            [target_states](DzAccountState state) { target_states->push_back(state); },
+            [target_states](dztrader::AccountState state) { target_states->push_back(state); },
             /*seq_allocator=*/nullptr,
-            [target_notifications](DzNotifyLevel level, const std::string& message, bool popup) {
+            [target_notifications](dztrader::NotifyLevel level, const std::string& message,
+                                   bool popup) {
                 target_notifications->push_back(Notification{level, message, popup});
             });
         harness->session().set_read_db_provider(

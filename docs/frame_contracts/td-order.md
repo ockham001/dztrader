@@ -1,8 +1,8 @@
 # 帧契约：交易委托请求
 
-本文件覆盖 `DZ_FRAME_TD_ORDER_REQ`、`DZ_FRAME_TD_ORDER_CANCEL_REQ`、`DZ_FRAME_TD_BATCH_CANCEL_REQ`、`DZ_FRAME_TD_BATCH_CANCEL_RSP` 四个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_ORDER_REQ`、`dztrader::FRAME_TD_ORDER_CANCEL_REQ`、`dztrader::FRAME_TD_BATCH_CANCEL_REQ`、`dztrader::FRAME_TD_BATCH_CANCEL_RSP` 四个帧。总则见《帧契约：通用规则》。
 
-与事件通道其他控制/配置帧不同，下单与撤单两个帧是 **basic 帧**（仅 `DzFrameHeader`，无 `instance_id` 扩展头）：发送方广播写入，交易网关按 payload 中的 `account_id` 归属路由。批量撤单的请求/响应两帧是 **JSON ext 帧**（含 `DzExtFrameHeader`，无 `instance_id`），见「批量撤单」节。
+与事件通道其他控制/配置帧不同，下单与撤单两个帧是 **basic 帧**（仅 `dztrader::FrameHeader`，无 `instance_id` 扩展头）：发送方广播写入，交易网关按 payload 中的 `account_id` 归属路由。批量撤单的请求/响应两帧是 **JSON ext 帧**（含 `dztrader::ExtFrameHeader`，无 `instance_id`），见「批量撤单」节。
 
 ---
 
@@ -10,38 +10,38 @@
 
 | 帧 | 逻辑方向 | 路由方式 |
 |---|---|---|
-| `DZ_FRAME_TD_ORDER_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
-| `DZ_FRAME_TD_ORDER_CANCEL_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
-| `DZ_FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤（JSON ext 帧） |
-| `DZ_FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联） |
+| `dztrader::FRAME_TD_ORDER_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `dztrader::FRAME_TD_ORDER_CANCEL_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `dztrader::FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤（JSON ext 帧） |
+| `dztrader::FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联） |
 
 - **数据流**：形态 5（总则 §4.2）——发送方广播写入，交易网关按 payload `account_id` 归属自取（无 `instance_id` 路由）。
-- **发送方**：策略进程（`libs/strategy_api` 的 `dz_place_order` / `dz_cancel_order`）；**dzweb 是两个帧的第二个合法发送方**——`DZ_FRAME_TD_ORDER_REQ` 走 `POST /api/td/orders` 手工单（契约 rest §2.9.12，自 ADR 0066 起），`DZ_FRAME_TD_ORDER_CANCEL_REQ` 走 `POST /api/td/orders/{order_id}/cancel` 手工撤单（契约 rest §2.9.13，自 #555 起）。写入后唤醒事件通道订阅者，所有进程可见。
-- **dzweb 作为发送方**（手工单 / 手工撤单）：走同一 basic 帧布局，`ShmWriter` 直接写 payload 结构体。下单的 `order_id` 由跨进程共享计数器 `OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`）分配——与策略进程同源，**不自建计数器**（契约 rest §2.9.12 预检 5）；撤单直接复用既有平台 `order_id`，**不分配新编号**（契约 rest §2.9.13）。dzweb 同样**不需要知道网关进程名**：按 payload `account_id` 归属路由，网关重命名 / 多实例共存不影响。策略标识缺省为保留值 `/manual`；客户端可提交 `/manual` 或按 ADR 0100 / 契约 rest §2.9.12 规则校验的策略 ID（只允许 `/manual` 为保留值，拒绝 `/external`、`/sync` 及其他 `/` 开头值；非保留值须过策略 ID 命名规则，按 ASCII 小写命中已注册策略时规范化为注册表 ID，未命中且合法可原样归属——包括运行中策略的策略 ID，那会让该策略收到它没下的回报，已知限制见 ADR 0066）；`price_type` 恒为 `DZ_PRICE_LIMIT`（v1 只发限价单）。
+- **发送方**：策略进程（`libs/strategy_api` 的 `dz_place_order` / `dz_cancel_order`）；**dzweb 是两个帧的第二个合法发送方**——`dztrader::FRAME_TD_ORDER_REQ` 走 `POST /api/td/orders` 手工单（契约 rest §2.9.12，自 ADR 0066 起），`dztrader::FRAME_TD_ORDER_CANCEL_REQ` 走 `POST /api/td/orders/{order_id}/cancel` 手工撤单（契约 rest §2.9.13，自 #555 起）。写入后唤醒事件通道订阅者，所有进程可见。
+- **dzweb 作为发送方**（手工单 / 手工撤单）：走同一 basic 帧布局，`ShmWriter` 直接写 payload 结构体。下单的 `order_id` 由跨进程共享计数器 `OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`）分配——与策略进程同源，**不自建计数器**（契约 rest §2.9.12 预检 5）；撤单直接复用既有平台 `order_id`，**不分配新编号**（契约 rest §2.9.13）。dzweb 同样**不需要知道网关进程名**：按 payload `account_id` 归属路由，网关重命名 / 多实例共存不影响。策略标识缺省为保留值 `/manual`；客户端可提交 `/manual` 或按 ADR 0100 / 契约 rest §2.9.12 规则校验的策略 ID（只允许 `/manual` 为保留值，拒绝 `/external`、`/sync` 及其他 `/` 开头值；非保留值须过策略 ID 命名规则，按 ASCII 小写命中已注册策略时规范化为注册表 ID，未命中且合法可原样归属——包括运行中策略的策略 ID，那会让该策略收到它没下的回报，已知限制见 ADR 0066）；`price_type` 恒为 `dztrader::PriceType::Limit`（v1 只发限价单）。
 - **接收方**：每个交易网关进程（`dztd_*`）读所有这类帧，只处理 `account_id` 存在于本进程配置 `config_.accounts` 中的请求；其余忽略（DEBUG 日志），不产生任何响应。
-- **不使用** `DzExtInstFrameHeader`：网关对下单与单笔撤单两个帧一律按 basic 布局解析。批量撤单两帧用的是 `DzExtFrameHeader`（JSON ext），见「批量撤单」节。
+- **不使用** `dztrader::ExtInstFrameHeader`：网关对下单与单笔撤单两个帧一律按 basic 布局解析。批量撤单两帧用的是 `dztrader::ExtFrameHeader`（JSON ext），见「批量撤单」节。
 - 发送方无需知道网关进程名：网关重命名（如 `dztd_ctp_2`）不影响策略下单；多网关实例共存时各实例按自身配置独立过滤。
-- **实现注记**：`DzStrategyId` 保留值常量（`DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）已随 #243 落地；`/external` 的写入已随 #245 落地（外部单且策略标识为空时落 `/external`）。帧构造（`OrderManager::on_rtn_order` / `on_rtn_trade`；`AccountSession::on_rtn_order` / `on_rtn_trade` 仅薄转发）在判定为外部单时直接写保留值，落库原样保存该值（#787 起归一前移到帧构造；#789 删除来源布尔后这是唯一写入点），所以 `ORDER_REPORT`/`TRADE_REPORT` 帧与交易库第一次就取同一个值，读端直接用列值、不做反向推导。`/manual` 自 #551 起有真实生产者（dzweb 手工下单端点；此前只有实机验证工具 `dz_live_cli` 写出）；`/sync` 仍只是定义好的保留值、无生产者——一键同步操作接入时按本契约取值，不再为来源新增列（ADR 0041 决策 3）。
+- **实现注记**：保留策略标识常量（`dztrader::platform::STRATEGY_ID_EXTERNAL` / `dztrader::platform::STRATEGY_ID_MANUAL` / `dztrader::platform::STRATEGY_ID_SYNC`，定义于 `libs/platform/include/dztrader/platform/strategy_identity.h`）已随 #243 落地；`/external` 的写入已随 #245 落地（外部单且策略标识为空时落 `/external`）。帧构造（`OrderManager::on_rtn_order` / `on_rtn_trade`；`AccountSession::on_rtn_order` / `on_rtn_trade` 仅薄转发）在判定为外部单时直接写保留值，落库原样保存该值（#787 起归一前移到帧构造；#789 删除来源布尔后这是唯一写入点），所以 `ORDER_REPORT`/`TRADE_REPORT` 帧与交易库第一次就取同一个值，读端直接用列值、不做反向推导。`/manual` 自 #551 起有真实生产者（dzweb 手工下单端点；此前只有实机验证工具 `dz_live_cli` 写出）；`/sync` 仍只是定义好的保留值、无生产者——一键同步操作接入时按本契约取值，不再为来源新增列（ADR 0041 决策 3）。
 
 ## Payload
 
 struct 引用（不抄写字段表，字段定义见 `libs/core/include/dztrader/core/core_struct.h`）：
 
-- `TD_ORDER_REQ` → `DzOrderReq`（路由字段 `account_id`）
-- `TD_ORDER_CANCEL_REQ` → `DzOrderCancelReq`（路由字段 `account_id`，定位字段 `order_id`）
+- `TD_ORDER_REQ` → `dztrader::OrderReq`（路由字段 `account_id`）
+- `TD_ORDER_CANCEL_REQ` → `dztrader::OrderCancelReq`（路由字段 `account_id`，定位字段 `order_id`）
 
 JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch_cancel.h`）：
 
-- `TD_BATCH_CANCEL_REQ` → `DzBatchCancelReq`（路由字段 `account_id`；范围过滤 `instrument_id` 选填；关联键 `request_id` 必填）
-- `TD_BATCH_CANCEL_RSP` → `DzBatchCancelRsp`（原样回传 `request_id` / `account_id` / `instrument_id`；父单口径计数 `matched` / `accepted` / `skipped` / `failed` + leg 级 `leg_failed`；失败 `error_id` + `error_msg`）
+- `TD_BATCH_CANCEL_REQ` → `dztrader::platform::BatchCancelReq`（路由字段 `account_id`；范围过滤 `instrument_id` 选填；关联键 `request_id` 必填）
+- `TD_BATCH_CANCEL_RSP` → `dztrader::platform::BatchCancelRsp`（原样回传 `request_id` / `account_id` / `instrument_id`；父单口径计数 `matched` / `accepted` / `skipped` / `failed` + leg 级 `leg_failed`；失败 `error_id` + `error_msg`）
 
-`TD_ORDER_REQ.position_effect` 接受 `DZ_POSITION_EFFECT_AUTO`：调用方只表达方向与手数，开平由 td 按配置解析成 1~3 条柜台报单（leg），对外仍是同一笔父单。解析规则、fail-closed 白名单与代价见「AUTO 开平解析与父单拆单」。
+`TD_ORDER_REQ.position_effect` 接受 `dztrader::PositionEffect::Auto`：调用方只表达方向与手数，开平由 td 按配置解析成 1~3 条柜台报单（leg），对外仍是同一笔父单。解析规则、fail-closed 白名单与代价见「AUTO 开平解析与父单拆单」。
 
 ## 校验（仅写与总则不同的规则）
 
 接收方校验顺序（basic 帧：下单 / 单笔撤单）：
 
-1. `frame_size` 不足 `sizeof(DzFrameHeader) + sizeof(payload struct)` → 拒绝（WARN）
+1. `frame_size` 不足 `sizeof(dztrader::FrameHeader) + sizeof(payload struct)` → 拒绝（WARN）
 2. payload `account_id` 为空串 → 拒绝（WARN）
 3. `account_id` 不在本进程配置 → 忽略（DEBUG），不报错、不回报
 4. 账户无运行中 session → 拒绝（WARN）
@@ -50,7 +50,7 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 
 ## AUTO 开平解析与父单拆单（`position_effect = Auto`）
 
-`DzOrderReq.position_effect = DZ_POSITION_EFFECT_AUTO` 表示**调用方只表达方向与手数**，具体平今 / 平昨 / 开仓由 td 按配置解析（ADR 0069）。策略、dzweb、前端、`orders` 表、`DzOrderReport` 帧仍然只看到**一笔逻辑委托（父单）**：`order_id` 是父单标识，拆出的柜台报单（leg）完全在 td 进程内部（ADR 0067 决策 1）。
+`dztrader::OrderReq.position_effect = dztrader::PositionEffect::Auto` 表示**调用方只表达方向与手数**，具体平今 / 平昨 / 开仓由 td 按配置解析（ADR 0069）。策略、dzweb、前端、`orders` 表、`dztrader::OrderReport` 帧仍然只看到**一笔逻辑委托（父单）**：`order_id` 是父单标识，拆出的柜台报单（leg）完全在 td 进程内部（ADR 0067 决策 1）。
 
 **拆单规则**：
 
@@ -64,14 +64,14 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 
 **fail-closed 本地拒单**（ADR 0069 决策 11）：下列情形 AUTO **本地拒单**（推 `ORDER_REPORT(status=Rejected)`，`remark` 原因按类别可区分；并按 ADR 0098 / 契约 notify-ui 至少产生一条 `NOTIFY_UI`，本地输入 / 状态校验类默认 `popup=false`），不退化为任何猜测行为——猜错的方向是把平仓变成开仓，凭空放大敞口：
 
-- 组合 / 套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计，拆单会得出「全部开仓」的错误结论；
+- 组合 / 套利合约（`dztrader::ProductClass::Spread`）：不参与持仓统计，拆单会得出「全部开仓」的错误结论；
 - 期权合约；
 - TAS 合约；
 - 未识别产品类型（含本平台已识别但 AUTO 不支持的其他类型，如现货 / 股票 / ETF，与未映射的柜台产品类型）。
 
 此外「未识别开平枚举 / 未就绪 / 未知合约 / AUTO 顺序表非法 / 规划为空」同样本地拒单——它们是**正确性防线**（不能把错单发出去），与风控开关无关（拒单分类见契约 rest §2.9.12「拒单的两条路径」）。
 
-**父单 `position_effect` 保留用户传入值**（ADR 0067 决策 2 / ADR 0069 Consequences）：父单行与 `DzOrderReport.position_effect` 对外保留请求里的 `Auto`，**不是**某条 leg 的真实开平。leg 的真实开平属 td 内部事实，只落 `orders.ext`：多 leg 父单的 `orders.ext.legs[].effect`，以及单值兼容键 `orders.ext.leg_position_effect`（表示主 leg）——供冻结推导、重启恢复与重放使用，不对外暴露。
+**父单 `position_effect` 保留用户传入值**（ADR 0067 决策 2 / ADR 0069 Consequences）：父单行与 `dztrader::OrderReport.position_effect` 对外保留请求里的 `Auto`，**不是**某条 leg 的真实开平。leg 的真实开平属 td 内部事实，只落 `orders.ext`：多 leg 父单的 `orders.ext.legs[].effect`，以及单值兼容键 `orders.ext.leg_position_effect`（表示主 leg）——供冻结推导、重启恢复与重放使用，不对外暴露。
 
 **代价（ADR 0069 决策 10，验收 / 排障时须知悉）**：
 
@@ -83,7 +83,7 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 
 ## 撤单定位语义与必填字段义务（发送侧：td 网关 → 柜台）
 
-`DZ_FRAME_TD_ORDER_CANCEL_REQ` 只携带 `account_id` + `order_id`；网关必须把它翻译成 CTP 撤单请求
+`dztrader::FRAME_TD_ORDER_CANCEL_REQ` 只携带 `account_id` + `order_id`；网关必须把它翻译成 CTP 撤单请求
 （`CThostFtdcInputOrderActionField` → `ReqOrderAction`），而定位一笔委托有**两种互斥方式**
 （CTP 原文「必填*1 / 必填*2」）：
 
@@ -125,16 +125,16 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
   身份区分**。
 - **撤单结果**不产生独立确认帧：由既有 `ORDER_REPORT` 体现——正常是状态转 `CANCELLED`；若撤单在途时该单被成交吃掉则落成 `ALL_TRADED`；也可能转成终态 `PartTradedCancelled`（部分成交后撤销）。这些都表示已无未成交余量（状态取值见契约 rest §2.9.3；前端收口判据见契约 webui-ws §5 第 18 条），见下一节。
 
-## 批量撤单（`DZ_FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`）
+## 批量撤单（`dztrader::FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`）
 
 **语义**：一次请求撤掉**某账户**（可选只撤**某合约**）下的全部可撤委托，并回报「已受理 / 已跳过」的计数（合规文档 5.5.2 条；UI 留证物入口见 [ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 4）。
 
-**这两帧是 JSON ext 帧**（`DzExtFrameHeader`，无 `instance_id`，事件通道广播，接收方按 payload `account_id` 过滤）——与同文件的 `TD_ORDER_REQ` / `TD_ORDER_CANCEL_REQ` 两个 basic 帧**布局不同**。类型层真相源见 `libs/platform/include/dztrader/platform/td_batch_cancel.h`（`DzBatchCancelReq` / `DzBatchCancelRsp`）。
+**这两帧是 JSON ext 帧**（`dztrader::ExtFrameHeader`，无 `instance_id`，事件通道广播，接收方按 payload `account_id` 过滤）——与同文件的 `TD_ORDER_REQ` / `TD_ORDER_CANCEL_REQ` 两个 basic 帧**布局不同**。类型层真相源见 `libs/platform/include/dztrader/platform/td_batch_cancel.h`（`dztrader::platform::BatchCancelReq` / `dztrader::platform::BatchCancelRsp`）。
 
 | 帧 | 逻辑方向 | 路由方式 |
 |---|---|---|
-| `DZ_FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
-| `DZ_FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联请求） |
+| `dztrader::FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `dztrader::FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联请求） |
 
 **为什么范围按条件而非勾选**：`{account_id, instrument_id?}`，`instrument_id` 缺省 = 该账户全部可撤委托。前端若要按勾选撤，循环调既有的单笔撤单端点（契约 rest §2.9.13）即可——批量端点不提供 `order_id` 数组，否则它就有了两个互不相同的语义（「按条件」与「按集合」），而后者漏掉「新出现的委托」这件事只能由调用方负责。
 
@@ -176,8 +176,8 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 
 ## 时序与触发
 
-- **响应**：无同步响应帧。下单/撤单结果由 `DZ_FRAME_ORDER_REPORT`（含 `REJECTED` 状态）异步推送，该帧契约见《帧契约：TD 数据同步》。`ORDER_REPORT`/`TRADE_REPORT` 的 `strategy_id`：本地单由 td 网关按下单 `DzOrderReq.strategy_id` 回填（td 侧 OrderRefMap 按 `DzOrderId` 关联）；**外部单在帧构造时即写保留值 `/external`**，与落库取同一个值——推帧与重新拉取的 REST 基线不存在空串/有值之差，消费端不需要刷新页面（#787）。
-- **来源标识（保留策略标识）**：非任何策略所下的订单用 `DzStrategyId` 保留值表达——外部单 `/external`、平台手工单 `/manual`、一键同步单 `/sync`（**不再用空串**）；`orders.strategy_id` 原样落库（ADR 0041）。保留值以 `/` 开头，与策略 ID 天然不冲突（策略 ID 不含路径分隔符、不以 `/` 开头）。dzweb 手工单缺省用 `/manual`，客户端可提交保留值 `/manual` 或符合策略 ID 命名规则的值（包括运行中策略的策略 ID、未命中的合法 ID 原样归属；拒绝 `/external`、`/sync` 及其他 `/` 开头值；按 ASCII 小写匹配已注册策略时规范化为注册表规范 ID；完整规则见契约 rest §2.9.12 / ADR 0100）——该字段表达**归属**而非来源，副作用见上节「dzweb 作为发送方」。
+- **响应**：无同步响应帧。下单/撤单结果由 `dztrader::FRAME_ORDER_REPORT`（含 `REJECTED` 状态）异步推送，该帧契约见《帧契约：TD 数据同步》。`ORDER_REPORT`/`TRADE_REPORT` 的 `strategy_id`：本地单由 td 网关按下单 `dztrader::OrderReq.strategy_id` 回填（td 侧 OrderRefMap 按 `dztrader::OrderId` 关联）；**外部单在帧构造时即写保留值 `/external`**，与落库取同一个值——推帧与重新拉取的 REST 基线不存在空串/有值之差，消费端不需要刷新页面（#787）。
+- **来源标识（保留策略标识）**：非任何策略所下的订单在 `dztrader::StrategyId` 字段用保留值表达——外部单 `/external`、平台手工单 `/manual`、一键同步单 `/sync`（**不再用空串**）；`orders.strategy_id` 原样落库（ADR 0041）。保留值以 `/` 开头，与策略 ID 天然不冲突（策略 ID 不含路径分隔符、不以 `/` 开头）。dzweb 手工单缺省用 `/manual`，客户端可提交保留值 `/manual` 或符合策略 ID 命名规则的值（包括运行中策略的策略 ID、未命中的合法 ID 原样归属；拒绝 `/external`、`/sync` 及其他 `/` 开头值；按 ASCII 小写匹配已注册策略时规范化为注册表规范 ID；完整规则见契约 rest §2.9.12 / ADR 0100）——该字段表达**归属**而非来源，副作用见上节「dzweb 作为发送方」。
 - **策略过滤**：策略 SDK 按 `strategy_id` == 本策略策略 ID 的定向过滤（契约 strategy）；保留策略标识不等于任何策略 ID，**不参与策略过滤**——一律拦截、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度中。
 - **拒绝行为**：`account_id` 不在本进程配置 → 静默丢弃（DEBUG 日志，不回报）；账户已配置但**当前无运行会话** → 推 `ORDER_REPORT`（`status=REJECTED`），**分配账户级 `seq` 并落库**（#13）——`seq=0` 的帧会被消费端水位当作"快照已含"静默吞掉，既送不到策略、也进不了委托列表。无会话时没有会话交易日可用，`date` / `time` 取本地自然日与本地时钟秒（已知限制）。dzweb 发出的手工单走同一套拒绝行为：**平台侧已预检在线**（契约 rest §2.9.12 预检 3），因此「无会话」窗口只可能出现在预检通过后会话恰好断开（td 仍按上句推拒单，不会静默丢单；并按 ADR 0098 / 契约 notify-ui 至少产生一条 `NOTIFY_UI`，本地输入 / 状态校验类默认 `popup=false`）。
 - **触发场景**：策略主动下单/撤单，以及 dzweb 手工下单（契约 rest §2.9.12）与手工撤单（契约 rest §2.9.13）；本契约不响应 `QUERY_FULL_SNAPSHOT`。

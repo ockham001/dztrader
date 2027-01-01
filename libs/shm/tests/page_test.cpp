@@ -7,7 +7,7 @@
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/page.h>
 #include <dztrader/shm/page_pool.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <filesystem>
 #include <gtest/gtest.h>
 
@@ -59,7 +59,7 @@ TEST_F(PageTest, PageAddressWritable) {
     ASSERT_TRUE(page.has_value());
 
     const char test_data[] = "dztrader_page_test_data";
-    auto offset = sizeof(DzFrameHeader);
+    auto offset = sizeof(dztrader::FrameHeader);
     std::memcpy(page->data() + offset, test_data, sizeof(test_data));
 
     boost::interprocess::file_mapping mfile((meta_->page_dir() / "00000000.dat").string().c_str(),
@@ -90,7 +90,7 @@ TEST_F(PageTest, DataPointerOffsetAccess) {
     ASSERT_TRUE(page.has_value());
 
     const char test_data[] = "offset_test_data";
-    auto offset = sizeof(DzFrameHeader) + 8;
+    auto offset = sizeof(dztrader::FrameHeader) + 8;
     std::memcpy(page->data() + offset, test_data, sizeof(test_data));
 
     // 独立映射复核落盘，避免写入与读回走同一地址导致恒真

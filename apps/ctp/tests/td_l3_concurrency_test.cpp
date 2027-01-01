@@ -23,8 +23,9 @@
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/platform/strategy_identity.h>
+#include <dztrader/structs.h>
 
 #include "td_api_assembly_fixture.h"
 
@@ -87,9 +88,9 @@ TEST_F(TdL3ConcurrencyTest, ConcurrentCallbackThreadsPushExternalOrdersThroughSh
     }
 
     const auto external_reports = [this] {
-        std::vector<DzOrderReport> result;
+        std::vector<dztrader::OrderReport> result;
         for (const auto& report : order_report_frames()) {
-            if (std::string(report.strategy_id) == DZ_STRATEGY_ID_EXTERNAL) {
+            if (std::string(report.strategy_id) == dztrader::platform::STRATEGY_ID_EXTERNAL) {
                 result.push_back(report);
             }
         }
@@ -113,8 +114,8 @@ TEST_F(TdL3ConcurrencyTest, ConcurrentCallbackThreadsPushExternalOrdersThroughSh
     for (std::size_t i = 0; i < reports.size(); ++i) {
         EXPECT_EQ(std::string(reports[i].account_id), kAccountId);
         EXPECT_EQ(std::string(reports[i].instrument_id), "IF2506");
-        EXPECT_EQ(std::string(reports[i].strategy_id), DZ_STRATEGY_ID_EXTERNAL);
-        EXPECT_EQ(reports[i].status, DZ_ORDER_NOT_TRADED);
+        EXPECT_EQ(std::string(reports[i].strategy_id), dztrader::platform::STRATEGY_ID_EXTERNAL);
+        EXPECT_EQ(reports[i].status, dztrader::OrderStatus::NotTraded);
         EXPECT_EQ(reports[i].volume, 1);
         order_ids.push_back(reports[i].order_id);
         if (i > 0) {
@@ -219,11 +220,11 @@ TEST_F(TdL3ConcurrencyTest, OutOfOrderAndDelayedCallbacksFromTwoThreadsConverge)
             bool saw_order1_final = false;
             bool saw_order2_final = false;
             for (const auto& report : order_report_frames()) {
-                if (report.order_id == 9011 && report.status == DZ_ORDER_PART_TRADED &&
+                if (report.order_id == 9011 && report.status == dztrader::OrderStatus::PartTraded &&
                     report.avg_price == 3910.0) {
                     saw_order1_final = true;
                 }
-                if (report.order_id == 9012 && report.status == DZ_ORDER_ALL_TRADED &&
+                if (report.order_id == 9012 && report.status == dztrader::OrderStatus::AllTraded &&
                     report.avg_price == 3900.0) {
                     saw_order2_final = true;
                 }
@@ -231,9 +232,9 @@ TEST_F(TdL3ConcurrencyTest, OutOfOrderAndDelayedCallbacksFromTwoThreadsConverge)
             return saw_order1_final && saw_order2_final && trade_report_frames().size() == 2 &&
                    scalar_int("SELECT COUNT(*) FROM trades") == 2 &&
                    scalar_int("SELECT status FROM orders WHERE order_id=9011") ==
-                       DZ_ORDER_PART_TRADED &&
+                       static_cast<int>(dztrader::OrderStatus::PartTraded) &&
                    scalar_int("SELECT status FROM orders WHERE order_id=9012") ==
-                       DZ_ORDER_ALL_TRADED;
+                       static_cast<int>(dztrader::OrderStatus::AllTraded);
         },
         std::chrono::seconds(20)))
         << "out-of-order callbacks must converge to deterministic final state; state="
@@ -264,11 +265,13 @@ TEST_F(TdL3ConcurrencyTest, OutOfOrderAndDelayedCallbacksFromTwoThreadsConverge)
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trades WHERE trade_id='T9102'"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM trades WHERE trade_id='T9101'"), 9011);
     EXPECT_EQ(scalar_int("SELECT order_id FROM trades WHERE trade_id='T9102'"), 9012);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9011"), DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9011"),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders WHERE order_id=9011"), 1);
     EXPECT_EQ(scalar_int("SELECT volume FROM orders WHERE order_id=9011"), 2);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=9011"), 3910.0);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9012"), DZ_ORDER_ALL_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=9012"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders WHERE order_id=9012"), 1);
     EXPECT_EQ(scalar_int("SELECT volume FROM orders WHERE order_id=9012"), 1);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=9012"), 3900.0);

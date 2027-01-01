@@ -28,7 +28,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/platform/logical_position.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -384,48 +384,52 @@ bool notification_mentions(const std::vector<nlohmann::json>& notifications,
     return false;
 }
 
-std::vector<std::byte> make_ext_json_frame(DzFrameType type, const nlohmann::json& payload) {
+std::vector<std::byte> make_ext_json_frame(dztrader::FrameType type,
+                                           const nlohmann::json& payload) {
     const std::string json = payload.dump();
     const auto unpadded = static_cast<std::uint32_t>(json.size());
     const std::uint32_t padded = (unpadded + 7u) & ~7u;
-    const std::size_t total = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) + padded;
+    const std::size_t total =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) + padded;
     std::vector<std::byte> bytes(total, std::byte{0});
-    DzFrameHeader header{};
+    dztrader::FrameHeader header{};
     header.frame_size = static_cast<std::uint32_t>(total);
     header.frame_type = type;
     std::memcpy(bytes.data(), &header, sizeof(header));
-    DzExtFrameHeader ext{};
+    dztrader::ExtFrameHeader ext{};
     ext.data_size = unpadded;
-    std::memcpy(bytes.data() + sizeof(DzFrameHeader), &ext, sizeof(ext));
+    std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader), &ext, sizeof(ext));
     if (!json.empty()) {
-        std::memcpy(bytes.data() + sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader), json.data(),
-                    json.size());
+        std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader),
+                    json.data(), json.size());
     }
     return bytes;
 }
 
-std::vector<std::byte> make_ext_inst_json_frame(DzFrameType type,
+std::vector<std::byte> make_ext_inst_json_frame(dztrader::FrameType type,
                                                 std::string_view instance_id,
                                                 const nlohmann::json& payload) {
     const std::string json = payload.dump();
     const auto unpadded = static_cast<std::uint32_t>(json.size());
     const std::uint32_t padded = (unpadded + 7u) & ~7u;
-    const std::size_t total = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader) + padded;
+    const std::size_t total =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader) + padded;
     std::vector<std::byte> bytes(total, std::byte{0});
-    DzFrameHeader header{};
+    dztrader::FrameHeader header{};
     header.frame_size = static_cast<std::uint32_t>(total);
     header.frame_type = type;
     std::memcpy(bytes.data(), &header, sizeof(header));
-    DzExtInstFrameHeader ext{};
+    dztrader::ExtInstFrameHeader ext{};
     const std::size_t id_len = std::min(instance_id.size(), sizeof(ext.instance_id) - 1);
     if (id_len > 0) {
         std::memcpy(ext.instance_id, instance_id.data(), id_len);
     }
     ext.data_size = unpadded;
-    std::memcpy(bytes.data() + sizeof(DzFrameHeader), &ext, sizeof(ext));
+    std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader), &ext, sizeof(ext));
     if (!json.empty()) {
-        std::memcpy(bytes.data() + sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader),
-                    json.data(), json.size());
+        std::memcpy(
+            bytes.data() + sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader),
+            json.data(), json.size());
     }
     return bytes;
 }
@@ -1618,21 +1622,23 @@ TEST(SystemAlertsServiceTest, CollectsGatewaysFromProcessConfigsMirrorDomainsAnd
 // ===== 触发帧与 FrameRouter 观察者 =====
 
 TEST(SystemAlertsServiceTest, TriggerFrameSetMatchesContract) {
-    const std::vector<DzFrameType> triggers = {
-        DZ_FRAME_ORDER_REPORT,          DZ_FRAME_TRADE_REPORT,       DZ_FRAME_POSITION_INFO,
-        DZ_FRAME_TRADING_ACCOUNT,       DZ_FRAME_ACCOUNT_STATUS,     DZ_FRAME_SET_LOGICAL_POSITION,
-        DZ_FRAME_RTN_LOGICAL_POSITIONS, DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS,
-        DZ_FRAME_RTN_AUTO_LOGIN,        DZ_FRAME_RTN_MD_STATUS,      DZ_FRAME_RTN_PROGRESS,
-        DZ_FRAME_TD_RTN_CONFIG,         DZ_FRAME_TD_RTN_STATUS,
+    const std::vector<dztrader::FrameType> triggers = {
+        dztrader::FRAME_ORDER_REPORT,          dztrader::FRAME_TRADE_REPORT,
+        dztrader::FRAME_POSITION_INFO,         dztrader::FRAME_TRADING_ACCOUNT,
+        dztrader::FRAME_ACCOUNT_STATUS,        dztrader::FRAME_SET_LOGICAL_POSITION,
+        dztrader::FRAME_RTN_LOGICAL_POSITIONS, dztrader::FRAME_RTN_PROCESS_CONFIG,
+        dztrader::FRAME_RTN_PROCESS_STATUS,    dztrader::FRAME_RTN_AUTO_LOGIN,
+        dztrader::FRAME_RTN_MD_STATUS,         dztrader::FRAME_RTN_PROGRESS,
+        dztrader::FRAME_TD_RTN_CONFIG,         dztrader::FRAME_TD_RTN_STATUS,
     };
     for (const auto type : triggers) {
         EXPECT_TRUE(is_system_alerts_trigger_frame(type)) << static_cast<int>(type);
     }
-    const std::vector<DzFrameType> non_triggers = {
-        DZ_FRAME_RTN_LOG_CONFIG,        DZ_FRAME_NOTIFY_UI,
-        DZ_FRAME_RTN_MD_CONFIG,         DZ_FRAME_OUTPUT_UI,
-        DZ_FRAME_RTN_STRATEGY_REGISTER, DZ_FRAME_SHUTDOWN,
-        DZ_FRAME_RTN_MD_SHM_CONFIG,     DZ_FRAME_RTN_SYSMON_SNAPSHOT,
+    const std::vector<dztrader::FrameType> non_triggers = {
+        dztrader::FRAME_RTN_LOG_CONFIG,        dztrader::FRAME_NOTIFY_UI,
+        dztrader::FRAME_RTN_MD_CONFIG,         dztrader::FRAME_OUTPUT_UI,
+        dztrader::FRAME_RTN_STRATEGY_REGISTER, dztrader::FRAME_SHUTDOWN,
+        dztrader::FRAME_RTN_MD_SHM_CONFIG,     dztrader::FRAME_RTN_SYSMON_SNAPSHOT,
     };
     for (const auto type : non_triggers) {
         EXPECT_FALSE(is_system_alerts_trigger_frame(type)) << static_cast<int>(type);
@@ -1646,7 +1652,7 @@ TEST(SystemAlertsServiceTest, RegisterTriggersKeepsExistingHandlerAndDebounces) 
     std::string last_source;
     nlohmann::json last_payload;
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_STATUS, /*has_instance_id=*/true,
+        dztrader::FRAME_RTN_MD_STATUS, /*has_instance_id=*/true,
         [&](const std::string& source, const nlohmann::json& payload) {
             ++handler_calls;
             last_source = source;
@@ -1657,7 +1663,7 @@ TEST(SystemAlertsServiceTest, RegisterTriggersKeepsExistingHandlerAndDebounces) 
     // 触发帧：既有 handler 仍执行 + 观察者安排一次 5000ms 去抖
     const nlohmann::json status_payload = md_ok_status();
     const auto trigger_frame =
-        make_ext_inst_json_frame(DZ_FRAME_RTN_MD_STATUS, "dzmd_ctp", status_payload);
+        make_ext_inst_json_frame(dztrader::FRAME_RTN_MD_STATUS, "dzmd_ctp", status_payload);
     router.dispatch(shm::FrameView(trigger_frame.data()));
     EXPECT_EQ(handler_calls, 1);
     EXPECT_EQ(last_source, "dzmd_ctp");
@@ -1666,7 +1672,7 @@ TEST(SystemAlertsServiceTest, RegisterTriggersKeepsExistingHandlerAndDebounces) 
     EXPECT_EQ(h.timer.delays()[0], kSystemAlertsDebounceMs);
 
     // 无关帧：不触发去抖
-    const auto unrelated_frame = make_ext_inst_json_frame(DZ_FRAME_RTN_MD_CONFIG, "dzmd_ctp",
+    const auto unrelated_frame = make_ext_inst_json_frame(dztrader::FRAME_RTN_MD_CONFIG, "dzmd_ctp",
                                                           nlohmann::json{{"source", "dzmd_ctp"}});
     router.dispatch(shm::FrameView(unrelated_frame.data()));
     EXPECT_EQ(handler_calls, 1);
@@ -1674,7 +1680,7 @@ TEST(SystemAlertsServiceTest, RegisterTriggersKeepsExistingHandlerAndDebounces) 
 
     // 无 instance_id 的触发帧同样经观察者投递
     const auto config_trigger = make_ext_json_frame(
-        DZ_FRAME_RTN_PROCESS_CONFIG, nlohmann::json{{"dzmd_ctp", nlohmann::json::object()}});
+        dztrader::FRAME_RTN_PROCESS_CONFIG, nlohmann::json{{"dzmd_ctp", nlohmann::json::object()}});
     router.dispatch(shm::FrameView(config_trigger.data()));
     ASSERT_EQ(h.timer.delays().size(), 2u);
     EXPECT_EQ(h.timer.delays()[1], kSystemAlertsDebounceMs);
@@ -1693,12 +1699,12 @@ TEST(SystemAlertsServiceTest, TriggerObserverPostsTouchToRouterPosterAndMergesTr
     FrameRouter router([&posted](std::function<void()> f) { posted.push_back(std::move(f)); });
     int handler_calls = 0;
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_STATUS, /*has_instance_id=*/true,
+        dztrader::FRAME_RTN_MD_STATUS, /*has_instance_id=*/true,
         [&](const std::string&, const nlohmann::json&) { ++handler_calls; });
     register_system_alerts_triggers(router, h.service);
 
     const auto first_frame =
-        make_ext_inst_json_frame(DZ_FRAME_RTN_MD_STATUS, "dzmd_ctp", md_ok_status());
+        make_ext_inst_json_frame(dztrader::FRAME_RTN_MD_STATUS, "dzmd_ctp", md_ok_status());
     router.dispatch(shm::FrameView(first_frame.data()));
     // 监听线程只负责投递：handler 与观察者 touch 均排队等待 IO 线程，未安排去抖定时器
     EXPECT_EQ(handler_calls, 0);
@@ -1713,7 +1719,7 @@ TEST(SystemAlertsServiceTest, TriggerObserverPostsTouchToRouterPosterAndMergesTr
 
     // 第二次触发重置同一个 5 秒滑动去抖（多触发合并：旧代回调 no-op，仅最新代到期评估）
     const auto second_frame =
-        make_ext_inst_json_frame(DZ_FRAME_RTN_MD_STATUS, "dzmd_ctp", md_ok_status());
+        make_ext_inst_json_frame(dztrader::FRAME_RTN_MD_STATUS, "dzmd_ctp", md_ok_status());
     router.dispatch(shm::FrameView(second_frame.data()));
     ASSERT_EQ(posted.size(), 4u);
     posted[2]();

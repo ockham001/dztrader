@@ -11,7 +11,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/channel_meta.h>
@@ -67,7 +67,7 @@ struct ReadyShmFixture {
     };
 
     /// 排空 reader，返回第一个匹配 type（+ instance_id）的定向帧 payload
-    Captured capture_inst_frame(DzFrameType type, const std::string& instance) {
+    Captured capture_inst_frame(dztrader::FrameType type, const std::string& instance) {
         Captured out;
         while (const auto* raw = reader->next_frame()) {
             const shm::FrameView view(raw);
@@ -86,7 +86,7 @@ struct ReadyShmFixture {
     }
 
     /// 排空 reader，返回第一个匹配 type 的无 instance_id 帧 payload（空 payload → {}）
-    Captured capture_ext_frame(DzFrameType type) {
+    Captured capture_ext_frame(dztrader::FrameType type) {
         Captured out;
         while (const auto* raw = reader->next_frame()) {
             const shm::FrameView view(raw);
@@ -680,7 +680,7 @@ TEST_F(MarketSourceControllerTest, SetCurrentBrokerEmptyNameDispatched) {
     auto resp = invoke(&MarketSourceCtrl::set_current_broker, req, id);
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload["op"], "SetCurrentBroker");
     EXPECT_EQ(cap.payload["params"]["name"], "");
@@ -896,7 +896,7 @@ TEST_F(MarketSourceControllerTest, SetShmConfigEmptyObjectIsNoop_Dispatched200) 
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
 
     // 网关收到 payload 为 {} 的 SET_MD_SHM_CONFIG 帧
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_SHM_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_SHM_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found) << "应写入 SET_MD_SHM_CONFIG 帧 (instance=dzmd_ctp)";
     EXPECT_TRUE(cap.payload.is_object());
     EXPECT_TRUE(cap.payload.empty());
@@ -922,7 +922,7 @@ TEST_F(MarketSourceControllerTest, DeleteDispatchesRemoveMarksAddedAndBroadcasts
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp)["ok"], true);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found) << "应写入 REQUEST_PROCESS_CONTROL 帧";
     const auto control = cap.payload.get<platform::ProcessControlReq>();
     EXPECT_EQ(control.action, platform::ProcessAction::Remove);
@@ -949,7 +949,7 @@ TEST_F(MarketSourceControllerTest, StartDispatchesProcessControlWithConfig) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp)["ok"], true);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found);
     const auto control = cap.payload.get<platform::ProcessControlReq>();
     EXPECT_EQ(control.action, platform::ProcessAction::Start);
@@ -966,7 +966,7 @@ TEST_F(MarketSourceControllerTest, StopDispatchesProcessControl) {
     auto resp = invoke(&MarketSourceCtrl::stop, admin_req(), id);
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(cap.found);
     const auto control = cap.payload.get<platform::ProcessControlReq>();
     EXPECT_EQ(control.action, platform::ProcessAction::Stop);
@@ -1023,7 +1023,7 @@ TEST_F(MarketSourceControllerTest, AddBrokerDispatchesAddBrokerOp) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp)["message"], "dispatched");
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     ASSERT_EQ(cap.payload["op"], "AddBroker");
     EXPECT_EQ(cap.payload["params"]["name"], "b1");
@@ -1040,7 +1040,7 @@ TEST_F(MarketSourceControllerTest, RemoveBrokerDispatchesRemoveBrokerOp) {
     auto resp = invoke(&MarketSourceCtrl::remove_broker, admin_req(), id, std::string{"b1"});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     ASSERT_EQ(cap.payload["op"], "RemoveBroker");
     const nlohmann::json expected = {{"name", "b1"}};
@@ -1058,7 +1058,7 @@ TEST_F(MarketSourceControllerTest, UpdateBrokerDefaultsPasswordToMask) {
     auto resp = invoke(&MarketSourceCtrl::update_broker, req, id, std::string{"b1"});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     ASSERT_EQ(cap.payload["op"], "UpdateBroker");
     EXPECT_EQ(cap.payload["params"]["name"], "b1");
@@ -1075,7 +1075,7 @@ TEST_F(MarketSourceControllerTest, UpdateBrokerPassesExplicitPassword) {
     auto resp = invoke(&MarketSourceCtrl::update_broker, req, id, std::string{"b1"});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload["params"]["password"], "secret");
 }
@@ -1091,7 +1091,7 @@ TEST_F(MarketSourceControllerTest, UpdateBrokerFrontendsDispatchesSetFrontendsOp
     auto resp = invoke(&MarketSourceCtrl::update_broker_frontends, req, id, std::string{"b1"});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     ASSERT_EQ(cap.payload["op"], "SetFrontends");
     EXPECT_EQ(cap.payload["params"]["name"], "b1");
@@ -1109,7 +1109,7 @@ TEST_F(MarketSourceControllerTest, SetSubscribeParamsDispatchesSelectedFields) {
     auto resp = invoke(&MarketSourceCtrl::set_subscribe_params, req, id);
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     ASSERT_EQ(cap.payload["op"], "SetSubscribeParams");
     // 只透传 4 个契约字段，缺失字段不下发（网关保留旧值）
@@ -1178,7 +1178,7 @@ TEST_F(MarketSourceControllerTest, RefreshWritesQueryFullSnapshot) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(parse_body(resp)["ok"], true);
 
-    auto cap = shm.capture_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT);
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT);
     EXPECT_TRUE(cap.found) << "应写入 QUERY_FULL_SNAPSHOT 帧";
 }
 
@@ -1208,7 +1208,7 @@ TEST_F(MarketSourceControllerTest, SetShmConfigPassthroughMergePatchVerbatim) {
     auto resp = invoke(&MarketSourceCtrl::set_shm_config, req, id);
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    auto cap = shm.capture_inst_frame(DZ_FRAME_SET_MD_SHM_CONFIG, "dzmd_ctp");
+    auto cap = shm.capture_inst_frame(dztrader::FRAME_SET_MD_SHM_CONFIG, "dzmd_ctp");
     ASSERT_TRUE(cap.found);
     // dzweb 不解析 payload：请求体逐字段原样透传
     EXPECT_EQ(cap.payload, body);

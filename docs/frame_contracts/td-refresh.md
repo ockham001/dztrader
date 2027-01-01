@@ -1,15 +1,15 @@
 # 帧契约：TD 刷新请求
 
-本文件覆盖 `DZ_FRAME_TD_REFRESH_REQ` 一个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_REFRESH_REQ` 一个帧。总则见《帧契约：通用规则》。
 
 类型层真相源：**本契约**（JSON schema 与校验语义）；帧号在 `libs/core/include/dztrader/core/core_data_type.h` 登记（实现票落盘）。前端入口见契约 rest §2.9.11。
 
 
-## DZ_FRAME_TD_REFRESH_REQ
+## dztrader::FRAME_TD_REFRESH_REQ
 
 **语义**：请求目标交易网关对指定账户做一次 CTP 资金查询（`ReqQryTradingAccount`）。只置脏，**不保证立即发送**（受账户查询通道的在途 / 最小间隔约束，见《帧契约：TD 数据同步》§4.1），也不保证查询成功；无专用 RTN 帧。
 
-**数据流**：形态 3（总则 §4.2）——dzweb → td（事件通道广播；`DzExtFrameHeader` 扩展头，**无 `instance_id`**；接收方按 payload `account_id` 过滤）。生效信号 = 该账户新的 `TRADING_ACCOUNT` 帧（《帧契约：TD 数据同步》§1 / §4.1）经 dzweb 广播的 WS `td_trading_account`（契约 webui-ws §2.5）。
+**数据流**：形态 3（总则 §4.2）——dzweb → td（事件通道广播；`dztrader::ExtFrameHeader` 扩展头，**无 `instance_id`**；接收方按 payload `account_id` 过滤）。生效信号 = 该账户新的 `TRADING_ACCOUNT` 帧（《帧契约：TD 数据同步》§1 / §4.1）经 dzweb 广播的 WS `td_trading_account`（契约 webui-ws §2.5）。
 
 **Payload**：JSON
 

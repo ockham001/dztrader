@@ -43,7 +43,7 @@ TEST_F(MdStateMachineTest, FrontConnectedFromConnectingTransitionsToConnected) {
     EXPECT_EQ(sm.state(), MdState::Connected);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情连接成功");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_INFO);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Info));
     EXPECT_FALSE((*notif)["popup"].get<bool>());
     EXPECT_EQ(sm.status().progress_current, 2);
     EXPECT_EQ(sm.status().progress_desc, "已连接");
@@ -77,7 +77,7 @@ TEST_F(MdStateMachineTest, DisconnectFromAnyStateTransitionsToIdle) {
     EXPECT_EQ(sm.state(), MdState::Idle);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情已断开");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_INFO);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Info));
     EXPECT_FALSE((*notif)["popup"].get<bool>());
 }
 
@@ -93,7 +93,7 @@ TEST_F(MdStateMachineTest, FrontDisconnectedFromNonIdleTransitionsToDisconnected
     auto notif = sm.on_front_disconnected(0x1001);
     EXPECT_EQ(sm.state(), MdState::Disconnected);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Warn));
     EXPECT_FALSE((*notif)["popup"].get<bool>());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情断开：网络读取失败");
 }
@@ -115,7 +115,8 @@ TEST_F(MdStateMachineTest, FrontDisconnectedReasonsUseChineseDescriptions) {
         auto notif = machine.on_front_disconnected(c.reason);
         ASSERT_TRUE(notif.has_value()) << c.reason;
         EXPECT_EQ((*notif)["message"].get<std::string>(), c.message) << c.reason;
-        EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN) << c.reason;
+        EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Warn))
+            << c.reason;
         EXPECT_FALSE((*notif)["popup"].get<bool>()) << c.reason;
     }
 }
@@ -182,7 +183,7 @@ TEST_F(MdStateMachineTest, LoginSuccessTransitionsToLoggedIn) {
     EXPECT_EQ(sm.state(), MdState::LoggedIn);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录成功");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_INFO);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Info));
     EXPECT_FALSE((*notif)["popup"].get<bool>());
     EXPECT_EQ(sm.status().sys_version, "v6.7");
     EXPECT_EQ(sm.status().trading_day, "20260523");
@@ -216,7 +217,7 @@ TEST_F(MdStateMachineTest, LoginRejectedTransitionsToLoginFailedWithReason) {
     EXPECT_GT(sm.status().last_error->timestamp, 0);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败：CTP:不合法的登录");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_ERROR);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Error));
     EXPECT_TRUE((*notif)["popup"].get<bool>());
 }
 
@@ -267,7 +268,7 @@ TEST_F(MdStateMachineTest, LoginParseErrorTransitionsToLoginFailed) {
     EXPECT_EQ(sm.status().last_error->code, "login_parse_error");
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情登录失败：登录响应解析失败");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_ERROR);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Error));
     EXPECT_TRUE((*notif)["popup"].get<bool>());
 }
 
@@ -366,7 +367,7 @@ TEST_F(MdStateMachineTest, ConnectTimeoutRecordsReasonAndReturnsToIdle) {
     auto notif = sm.on_connect_timeout();
     EXPECT_EQ(sm.state(), MdState::Idle);
     ASSERT_TRUE(notif.has_value());
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Warn));
     EXPECT_FALSE((*notif)["popup"].get<bool>());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情连接超时：30 秒内未连接上前置");
     ASSERT_TRUE(sm.status().last_error.has_value());
@@ -399,7 +400,7 @@ TEST_F(MdStateMachineTest, ServerLogoutTransitionsToConnected) {
     EXPECT_EQ(sm.state(), MdState::Connected);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ((*notif)["message"].get<std::string>(), "行情被服务器登出");
-    EXPECT_EQ((*notif)["level"].get<int>(), DZ_NOTIFY_WARN);
+    EXPECT_EQ((*notif)["level"].get<int>(), static_cast<int>(dztrader::NotifyLevel::Warn));
     EXPECT_TRUE((*notif)["popup"].get<bool>());
 }
 

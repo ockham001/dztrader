@@ -24,30 +24,31 @@ db::Row make_order(std::string account, int64_t order_id, int64_t seq) {
                                           std::monostate{}, true}};
 }
 
-/// 捕获异常码；未抛异常返回 DZ_EC_OK（负例断言具体码而非"抛了某种异常"）
+/// 捕获异常码；未抛异常返回 dztrader::ErrorCode::Ok（负例断言具体码而非"抛了某种异常"）
 template <typename Call>
-DzErrorCode code_of(Call&& call) {
+dztrader::ErrorCode code_of(Call&& call) {
     try {
         call();
     } catch (const dztrader::Exception& e) {
         return e.code();
     }
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
-std::unique_ptr<db::Database> make_sqlite(const std::filesystem::path& path,
-                                          std::span<const db::ResourceSchema> schemas) {
-    return db::Database::open(db::Config{.backend = "sqlite", .options = {{"path", path.string()}}},
-                              schemas);
+std::unique_ptr<db::DatabaseBackend> make_sqlite(const std::filesystem::path& path,
+                                                 std::span<const db::ResourceSchema> schemas) {
+    return db::DatabaseBackend::open(
+        db::Config{.backend = "sqlite", .options = {{"path", path.string()}}}, schemas);
 }
 
 #if defined(DZ_WITH_MYSQL) && DZ_WITH_MYSQL
 /// path.stem() 即库名（dz_conformance_<pid>_<rand>）：自建库，用例结束由 cleanup 删库
-std::unique_ptr<db::Database> make_mysql(const std::filesystem::path& path,
-                                         std::span<const db::ResourceSchema> schemas) {
+std::unique_ptr<db::DatabaseBackend> make_mysql(const std::filesystem::path& path,
+                                                std::span<const db::ResourceSchema> schemas) {
     const std::string database = path.stem().string();
     mysql_env::create_database(database);
-    return db::Database::open(mysql_env::config_for(database, {{"schema_version", "0"}}), schemas);
+    return db::DatabaseBackend::open(mysql_env::config_for(database, {{"schema_version", "0"}}),
+                                     schemas);
 }
 
 void cleanup_mysql(const std::filesystem::path& path) {
@@ -110,7 +111,7 @@ protected:
     }
 
     std::filesystem::path path_;
-    std::unique_ptr<db::Database> database_;
+    std::unique_ptr<db::DatabaseBackend> database_;
     std::unique_ptr<db::Session> session_;
 };
 
@@ -272,7 +273,7 @@ TEST_P(ConformanceTest, SnapshotStableView) {
     auto snapshot = session_->begin_snapshot();
     const db::Row late = make_order("a", 2, 20);
     EXPECT_EQ(code_of([&] { session_->upsert(kCollection, std::span<const db::Row>(&late, 1)); }),
-              DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
     auto writer = database_->session();
     writer->upsert(kCollection, std::span<const db::Row>(&late, 1));
     const auto result = session_->find(kCollection);
@@ -284,8 +285,10 @@ TEST_P(ConformanceTest, SnapshotStableView) {
 // 快照作用域内的写守卫: remove 与 begin_transaction 同样必须拒绝
 TEST_P(ConformanceTest, SnapshotRejectsRemoveAndTransaction) {
     auto snapshot = session_->begin_snapshot();
-    EXPECT_EQ(code_of([&] { (void)session_->remove(kCollection, {}); }), DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }), DZ_EC_PERMISSION_DENIED);
+    EXPECT_EQ(code_of([&] { (void)session_->remove(kCollection, {}); }),
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }),
+              dztrader::ErrorCode::PermissionDenied);
 }
 
 // 显式事务收尾: commit 后换 Session 必须可见, rollback 后必须不可见
@@ -312,7 +315,8 @@ TEST_P(ConformanceTest, TransactionCommitAndRollback) {
 
 TEST_P(ConformanceTest, NestedTransactionRejected) {
     auto txn = session_->begin_transaction();
-    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }), DZ_EC_DB_TRANSACTION_FAILED);
+    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }),
+              dztrader::ErrorCode::DbTransactionFailed);
     txn->rollback();
     auto retry = session_->begin_transaction();  // 拒绝后作用域仍可重新开启
     retry->commit();
@@ -322,35 +326,39 @@ TEST_P(ConformanceTest, ReadOnlyRejectsWrites) {
     auto ro = database_->session(/*read_only=*/true);
     const db::Row row = make_order("a", 1, 1);
     EXPECT_EQ(code_of([&] { ro->upsert(kCollection, std::span<const db::Row>(&row, 1)); }),
-              DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)ro->remove(kCollection, {}); }), DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)ro->begin_transaction(); }), DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)ro->remove(kCollection, {}); }),
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)ro->begin_transaction(); }),
+              dztrader::ErrorCode::PermissionDenied);
     EXPECT_NO_THROW((void)ro->find(kCollection));
 }
 
 TEST_P(ConformanceTest, UnregisteredCollectionMapsToQueryFailed) {
     const db::Row row = make_order("a", 1, 1);
     EXPECT_EQ(code_of([&] { session_->upsert("no_such", std::span<const db::Row>(&row, 1)); }),
-              DZ_EC_DB_QUERY_FAILED);
-    EXPECT_EQ(code_of([&] { (void)session_->find("no_such"); }), DZ_EC_DB_QUERY_FAILED);
-    EXPECT_EQ(code_of([&] { (void)session_->remove("no_such", {}); }), DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
+    EXPECT_EQ(code_of([&] { (void)session_->find("no_such"); }),
+              dztrader::ErrorCode::DbQueryFailed);
+    EXPECT_EQ(code_of([&] { (void)session_->remove("no_such", {}); }),
+              dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(code_of([&] { (void)session_->aggregate("no_such", db::Aggregation{}); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 // 白名单外的过滤字段: 两个驱动共用 compile_filter, 必须映射同一错误码
 TEST_P(ConformanceTest, UnknownFilterFieldMapsToQueryFailed) {
     EXPECT_EQ(
         code_of([&] { (void)session_->find(kCollection, db::filters::eq("missing", int64_t{1})); }),
-        DZ_EC_DB_QUERY_FAILED);
+        dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(code_of([&] {
                   (void)session_->remove(kCollection, db::filters::eq("missing", int64_t{1}));
               }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
     db::Aggregation aggregation;
     aggregation.filter = db::filters::eq("missing", int64_t{1});
     EXPECT_EQ(code_of([&] { (void)session_->aggregate(kCollection, aggregation); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 // 行宽不匹配: 写失败且不得留下部分数据 (批量路径的原子性)
@@ -359,14 +367,14 @@ TEST_P(ConformanceTest, RowWidthMismatchMapsToWriteFailed) {
                                                    int64_t{10}, std::monostate{}}};
     EXPECT_EQ(
         code_of([&] { session_->upsert(kCollection, std::span<const db::Row>(&short_row, 1)); }),
-        DZ_EC_DB_WRITE_FAILED);
+        dztrader::ErrorCode::DbWriteFailed);
     EXPECT_EQ(session_->find(kCollection).size(), 0u);
 
     const db::Row long_row{std::vector<db::Value>{std::monostate{}, std::string("a"), int64_t{1},
                                                   int64_t{10}, std::monostate{}, true, int64_t{0}}};
     EXPECT_EQ(
         code_of([&] { session_->upsert(kCollection, std::span<const db::Row>(&long_row, 1)); }),
-        DZ_EC_DB_WRITE_FAILED);
+        dztrader::ErrorCode::DbWriteFailed);
     EXPECT_EQ(session_->find(kCollection).size(), 0u);
 }
 

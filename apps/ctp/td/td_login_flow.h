@@ -42,7 +42,7 @@
 #include <ThostFtdcTraderApi.h>
 
 #include <dztrader/core/timer_queue.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 #include "td/td_account_session_pure.h"
 #include "td/td_ctp_mapping.h"
@@ -85,7 +85,7 @@ public:
         const std::string& account_display_name;  ///< 配置原值（经纯函数归一）
         std::string& broker_id;                   ///< 会话经纪商代码（open 写入，查询/资金共用）
         std::string& password;                    ///< 会话内存登录密码（U 改密成功会回写）
-        int32_t& trading_day;                     ///< 会话交易日（DzDate）
+        int32_t& trading_day;                     ///< 会话交易日（dztrader::Date）
         int32_t& request_id;                      ///< 会话级 CTP nRequestID 递增计数器
         uint64_t& generation;                     ///< 会话代际（定时器回调失效 / 响应接受判据）
         std::shared_ptr<void>& alive_token;       ///< 存活令牌（logout erase 后回调失效）
@@ -95,8 +95,8 @@ public:
         dztrader::core::TimerQueue& timer_queue;  ///< 登录链定时器
         TdStateMachine& state_machine;            ///< 共享状态机（登录阶段推进 / 失败态）
         LoginFinalizer& finalizer;                ///< 收尾状态机（与 PositionBook 共享）
-        std::function<void(DzAccountState)> account_state_cb;  ///< 账户状态通知（连接超时）
-        const TdNotifyFn& notify;                              ///< 既有通知缝沿用，空 = 仅日志
+        std::function<void(dztrader::AccountState)> account_state_cb;  ///< 账户状态通知（连接超时）
+        const TdNotifyFn& notify;  ///< 既有通知缝沿用，空 = 仅日志
         std::unordered_map<std::string, InstrumentBrief>& instrument_exchange_map;  ///< 合约表
         const std::shared_ptr<const TradingRulesSnapshot>& rules_snapshot;          ///< 规则快照
         FundOperations& fund_ops;     ///< 断线/登出复位（reset_state）
@@ -450,7 +450,7 @@ private:
     dztrader::core::TimerQueue& timer_queue_;
     TdStateMachine& state_machine_;
     LoginFinalizer& finalizer_;
-    std::function<void(DzAccountState)> account_state_cb_;
+    std::function<void(dztrader::AccountState)> account_state_cb_;
     const TdNotifyFn& notify_;
     std::unordered_map<std::string, InstrumentBrief>& instrument_exchange_map_;
     const std::shared_ptr<const TradingRulesSnapshot>& rules_snapshot_;

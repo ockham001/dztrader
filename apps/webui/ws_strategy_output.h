@@ -12,13 +12,13 @@
 
 namespace dztrader::webui {
 
-/// 策略输出帧（DZ_FRAME_OUTPUT_UI）解析结果：instance_id = 来源策略 ID，content = 文本。
+/// 策略输出帧（dztrader::FRAME_OUTPUT_UI）解析结果：instance_id = 来源策略 ID，content = 文本。
 struct StrategyOutputFrame {
     std::string strategy_id;
     std::string content;
 };
 
-/// 解析 DZ_FRAME_OUTPUT_UI 帧（契约 strategy / webui-ws §2.3/§3）。
+/// 解析 dztrader::FRAME_OUTPUT_UI 帧（契约 strategy / webui-ws §2.3/§3）。
 /// 帧边界与 instance_id（64 字节内 NUL 终止且非空）校验复用共享实现
 /// `dztrader::io::check_ext_inst_frame`（`dztrader/io/ext_inst_frame.h`，与主进程同一口径）；
 /// 畸形帧记 WARN 并返回 nullopt。

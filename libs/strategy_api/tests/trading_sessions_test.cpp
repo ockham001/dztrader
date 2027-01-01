@@ -27,7 +27,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/dbschema/table_schema.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/instrument_schema.h>
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
@@ -48,10 +48,11 @@ namespace {
 namespace ms = dztrader::marketstore;
 namespace deps = dztrader::bar_strategy_internal;
 
-// C ABI 容量与 SDK POD 容量必须一致（两个头都公开，改一处漏一处会静默截断）
-static_assert(DZ_MAX_TRADING_SESSIONS == dztrader::bar::TradingSessionTable::MAX_SESSIONS);
-static_assert(DZ_MAX_AUCTION_WINDOWS == dztrader::bar::TradingSessionTable::MAX_AUCTIONS);
-static_assert(DZ_AUCTION_OPEN == static_cast<std::int32_t>(dztrader::bar::AuctionKind::Open));
+// 共享类型容量/枚举值（ADR 0101 决策 6：合并为单一类型，旧 `DZ_MAX_*` 宏已删除）
+static_assert(dztrader::TradingSessionTable::MAX_SESSIONS == 8);
+static_assert(dztrader::TradingSessionTable::MAX_AUCTIONS == 8);
+static_assert(static_cast<std::int32_t>(dztrader::AuctionKind::Open) == 0);
+static_assert(static_cast<std::int32_t>(dztrader::AuctionKind::Close) == 1);
 
 class TradingSessionsApiTest : public ::testing::Test {
 protected:
@@ -106,14 +107,14 @@ protected:
     /// C API 查询（句柄固定为本用例的 db_）
     std::int32_t query(const char* product_id,
                        const char* exchange_id,
-                       DzTradingSessionTable* out) {
+                       dztrader::TradingSessionTable* out) {
         return dz_db_query_trading_sessions(db_, product_id, exchange_id, out);
     }
 
     std::string home_;
     std::string market_path_;
     std::optional<std::string> orig_home_;
-    DzDatabase* db_ = nullptr;
+    dztrader::Database* db_ = nullptr;
 };
 
 // ============================================================
@@ -123,8 +124,10 @@ protected:
 /// 品种级命中：rb 的 4 段（夜盘 + 三个日盘）与 2 个开盘竞价窗口，时间换成交易日内秒
 TEST_F(TradingSessionsApiTest, ProductHitConvertsClockSecondsToTradingSeconds) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     ASSERT_EQ(table.session_count, 4);
     // 21:00–23:00 → tsec 10800–18000（18:00 锚点，夜盘跨午夜归下一交易日）
     EXPECT_EQ(table.sessions[0].begin_sec, 10800);
@@ -140,7 +143,7 @@ TEST_F(TradingSessionsApiTest, ProductHitConvertsClockSecondsToTradingSeconds) {
     EXPECT_EQ(table.sessions[3].end_sec, 75600);
     ASSERT_EQ(table.auction_count, 2);
     // 20:59:00–20:59:59 → 10740–10799，归属夜盘小节（index 0）
-    EXPECT_EQ(table.auctions[0].kind, DZ_AUCTION_OPEN);
+    EXPECT_EQ(table.auctions[0].kind, dztrader::AuctionKind::Open);
     EXPECT_EQ(table.auctions[0].session_index, 0);
     EXPECT_EQ(table.auctions[0].begin_sec, 10740);
     EXPECT_EQ(table.auctions[0].end_sec, 10799);
@@ -153,8 +156,10 @@ TEST_F(TradingSessionsApiTest, ProductHitConvertsClockSecondsToTradingSeconds) {
 /// 跨午夜换算：ag 的夜盘拆成 21:00–23:59:59 与 00:00–02:30 两行，分别落进正确 tsec
 TEST_F(TradingSessionsApiTest, CrossMidnightNightSessionsConvertCorrectly) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("ag", "SHFE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("ag", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     ASSERT_EQ(table.session_count, 5);
     EXPECT_EQ(table.sessions[0].begin_sec, 10800);  // 21:00
     EXPECT_EQ(table.sessions[0].end_sec, 21599);    // 23:59:59
@@ -168,8 +173,10 @@ TEST_F(TradingSessionsApiTest, CrossMidnightNightSessionsConvertCorrectly) {
 /// 交易所级默认：未在种子里的股票代码 → SSE 的 2 段 + 09:15–09:25 竞价窗口
 TEST_F(TradingSessionsApiTest, ExchangeDefaultHitForStock) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("600547", "SSE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("600547", "SSE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     ASSERT_EQ(table.session_count, 2);
     EXPECT_EQ(table.sessions[0].begin_sec, 55800);  // 09:30
     EXPECT_EQ(table.sessions[0].end_sec, 63000);    // 11:30
@@ -184,10 +191,12 @@ TEST_F(TradingSessionsApiTest, ExchangeDefaultHitForStock) {
 /// 命中后 `LastError` 被清空：成功路径不得留下上一次失败的错误串。
 TEST_F(TradingSessionsApiTest, LoadedClearsLastError) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("nope", "NOPE", &table), DZ_TRADING_SESSION_MISSING);
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("nope", "NOPE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Missing));
     ASSERT_NE(dz_errcode(), 0);
-    ASSERT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_LOADED);
+    ASSERT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded));
     EXPECT_EQ(dz_errcode(), 0) << dz_errmsg();
 }
 
@@ -195,8 +204,10 @@ TEST_F(TradingSessionsApiTest, LoadedClearsLastError) {
 /// SSE 又有交易所级默认；两者都传时必须取品种级的 4 段表而不是股票默认的 2 段。
 TEST_F(TradingSessionsApiTest, ProductHitWinsOverExchangeDefault) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("rb", "SSE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("rb", "SSE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     // 品种级 rb = 4 段（夜盘 + 三个日盘）；SSE 默认只有 2 段
     EXPECT_EQ(table.session_count, 4);
     EXPECT_EQ(table.sessions[0].begin_sec, 10800);
@@ -205,16 +216,19 @@ TEST_F(TradingSessionsApiTest, ProductHitWinsOverExchangeDefault) {
 /// 两个查找键都为空：跳过品种级、跳过交易所级 → Missing（不是 SourceUnavailable）
 TEST_F(TradingSessionsApiTest, EmptyIdentifiersReturnMissing) {
     create_market_db();
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query(nullptr, nullptr, &table), DZ_TRADING_SESSION_MISSING);
-    EXPECT_EQ(dz_errcode(), DZ_EC_NOT_FOUND);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query(nullptr, nullptr, &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Missing));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::NotFound));
 }
 
 /// 只给交易所键（无品种键）时走交易所级默认：空 product + 有效 exchange
 TEST_F(TradingSessionsApiTest, ExchangeOnlyLookupFallsBackToExchangeDefault) {
     create_market_db();
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query(nullptr, "SSE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query(nullptr, "SSE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     EXPECT_EQ(table.session_count, 2);
 }
 
@@ -263,21 +277,23 @@ TEST_F(TradingSessionsApiTest, SecurityRowWithoutProductIdFallsBackToExchangeDef
 
 TEST_F(TradingSessionsApiTest, MissingKeyReturnsMissing) {
     create_market_db();
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("not_a_product", "NOT_AN_EXCHANGE", &table), DZ_TRADING_SESSION_MISSING);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("not_a_product", "NOT_AN_EXCHANGE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Missing));
     EXPECT_EQ(table.session_count, 0);
     EXPECT_EQ(table.auction_count, 0);
     // 「查无此 key」不是失败，但 detail 仍可取（直接使用本 C API 的调用方需要）
-    EXPECT_EQ(dz_errcode(), DZ_EC_NOT_FOUND);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::NotFound));
     EXPECT_NE(std::string(dz_errmsg()).find("not_a_product"), std::string::npos);
 }
 
 /// 行情库不存在：部署级降级（不是参数错误、也不是「查无此 key」）
 TEST_F(TradingSessionsApiTest, MissingMarketDbIsSourceUnavailable) {
     // 不建库：句柄可正常返回，首次行情域访问才失败
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_SOURCE_UNAVAILABLE);
-    EXPECT_EQ(dz_errcode(), DZ_EC_DB_OPEN_FAILED);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed));
     EXPECT_EQ(table.session_count, 0);
 }
 
@@ -286,18 +302,21 @@ TEST_F(TradingSessionsApiTest, MissingMarketDbIsSourceUnavailable) {
 /// 这是 #650 删掉进程级 `PlatformDbCache` 的核心可观察后果——旧实现的 `failed` 闩锁会让
 /// 整个进程在首次失败后永久降级，新句柄也救不回来。
 TEST_F(TradingSessionsApiTest, FailureIsRememberedPerHandleNotPerProcess) {
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_SOURCE_UNAVAILABLE);
-    EXPECT_EQ(dz_errcode(), DZ_EC_DB_OPEN_FAILED);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::DbOpenFailed));
 
     // 库在首次失败之后才出现：同一句柄不再重试（错误被逐句柄记住）
     create_market_db();
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_SOURCE_UNAVAILABLE);
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable));
 
     // 失败不跨句柄共享：新句柄重新尝试即命中
-    DzDatabase* fresh = dz_db_open();
+    dztrader::Database* fresh = dz_db_open();
     ASSERT_NE(nullptr, fresh) << dz_errmsg();
-    ASSERT_EQ(dz_db_query_trading_sessions(fresh, "rb", "SHFE", &table), DZ_TRADING_SESSION_LOADED)
+    ASSERT_EQ(dz_db_query_trading_sessions(fresh, "rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
         << dz_errmsg();
     EXPECT_EQ(table.session_count, 4);
     dz_db_close(fresh);
@@ -313,35 +332,37 @@ TEST_F(TradingSessionsApiTest, FailureIsRememberedPerHandleNotPerProcess) {
 /// 降级 —— 这个用例就会红。
 TEST_F(TradingSessionsApiTest, FailureOnOneHandleDoesNotDegradeAnotherHandle) {
     // 句柄 A 在库存在之前首次访问 → 失败并记住（该句柄此后只在本测试的线程 A 内使用）
-    DzDatabase* failing = dz_db_open();
+    dztrader::Database* failing = dz_db_open();
     ASSERT_NE(nullptr, failing) << dz_errmsg();
-    DzTradingSessionTable prewarm{};
+    dztrader::TradingSessionTable prewarm{};
     ASSERT_EQ(dz_db_query_trading_sessions(failing, "rb", "SHFE", &prewarm),
-              DZ_TRADING_SESSION_SOURCE_UNAVAILABLE);
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable));
 
     // 库建好后两个句柄并发查询（各自线程各持一个）
     create_market_db();
-    DzDatabase* healthy = dz_db_open();
+    dztrader::Database* healthy = dz_db_open();
     ASSERT_NE(nullptr, healthy) << dz_errmsg();
 
     std::int32_t status_failing = -1;
     std::int32_t status_healthy = -1;
     std::int32_t healthy_session_count = -1;
     std::thread thread_a([failing, &status_failing] {
-        DzTradingSessionTable table{};
+        dztrader::TradingSessionTable table{};
         status_failing = dz_db_query_trading_sessions(failing, "rb", "SHFE", &table);
     });
     std::thread thread_b([healthy, &status_healthy, &healthy_session_count] {
-        DzTradingSessionTable table{};
+        dztrader::TradingSessionTable table{};
         status_healthy = dz_db_query_trading_sessions(healthy, "rb", "SHFE", &table);
         healthy_session_count = table.session_count;
     });
     thread_a.join();
     thread_b.join();
 
-    EXPECT_EQ(status_failing, DZ_TRADING_SESSION_SOURCE_UNAVAILABLE)
+    EXPECT_EQ(status_failing,
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable))
         << "a per-handle failure must stay on its own handle";
-    EXPECT_EQ(status_healthy, DZ_TRADING_SESSION_LOADED)
+    EXPECT_EQ(status_healthy,
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
         << "another handle must not be degraded by the first one's failure";
     EXPECT_EQ(healthy_session_count, 4);
 
@@ -357,23 +378,25 @@ TEST_F(TradingSessionsApiTest, LegacyMarketDbWithoutTablesIsSourceUnavailable) {
                            nullptr),
               SQLITE_OK);
     sqlite3_close(raw);
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_SOURCE_UNAVAILABLE);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable));
 }
 
 /// 句柄为空是**参数错误**，不是数据源不可用（与 `dz_db_query_instruments` 同口径）
 TEST_F(TradingSessionsApiTest, NullHandleIsInvalidParam) {
     create_market_db();
-    DzTradingSessionTable table{};
+    dztrader::TradingSessionTable table{};
     EXPECT_EQ(dz_db_query_trading_sessions(nullptr, "rb", "SHFE", &table),
-              DZ_TRADING_SESSION_INVALID);
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
 }
 
 TEST_F(TradingSessionsApiTest, NullOutputIsInvalidParam) {
     create_market_db();
-    EXPECT_EQ(query("rb", "SHFE", nullptr), DZ_TRADING_SESSION_INVALID);
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(query("rb", "SHFE", nullptr),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
 }
 
 TEST_F(TradingSessionsApiTest, OutOfRangeSecondsIsInvalid) {
@@ -381,9 +404,10 @@ TEST_F(TradingSessionsApiTest, OutOfRangeSecondsIsInvalid) {
     exec_market_sql(
         "UPDATE trading_session_segments SET begin_sec = 90000 WHERE key = 'rb' "
         "AND seq = 0");
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_INVALID);
-    EXPECT_EQ(dz_errcode(), DZ_EC_DB_QUERY_FAILED);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid));
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::DbQueryFailed));
     EXPECT_EQ(table.session_count, 0);
 }
 
@@ -393,15 +417,17 @@ TEST_F(TradingSessionsApiTest, OverlappingSessionsAreInvalid) {
     exec_market_sql(
         "UPDATE trading_session_segments SET begin_sec = 80000 WHERE key = 'rb' "
         "AND seq = 1");
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_INVALID);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid));
 }
 
 TEST_F(TradingSessionsApiTest, UnknownAuctionKindIsInvalid) {
     create_market_db();
     exec_market_sql("UPDATE auction_windows SET kind = 'lunch' WHERE key = 'rb' AND seq = 0");
-    DzTradingSessionTable table{};
-    EXPECT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_INVALID);
+    dztrader::TradingSessionTable table{};
+    EXPECT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid));
 }
 
 /// 收盘竞价（kind='close'）也支持：窗口位于小节内、按普通 tick 处理（ADR 0032 决策 5）
@@ -411,11 +437,13 @@ TEST_F(TradingSessionsApiTest, CloseAuctionWindowInsideSessionIsSupported) {
     exec_market_sql(
         "INSERT INTO auction_windows(key, seq, kind, begin_sec, end_sec) "
         "VALUES('rb', 9, 'close', 53100, 53999)");
-    DzTradingSessionTable table{};
-    ASSERT_EQ(query("rb", "SHFE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
+    dztrader::TradingSessionTable table{};
+    ASSERT_EQ(query("rb", "SHFE", &table),
+              static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded))
+        << dz_errmsg();
     ASSERT_EQ(table.auction_count, 3);
     // 按交易日内秒排序后，收盘竞价排在两个开盘竞价之后（74700）
-    EXPECT_EQ(table.auctions[2].kind, DZ_AUCTION_CLOSE);
+    EXPECT_EQ(table.auctions[2].kind, dztrader::AuctionKind::Close);
     EXPECT_EQ(table.auctions[2].begin_sec, 74700);
     EXPECT_EQ(table.auctions[2].end_sec, 75599);
     // 归属 13:30–15:00 那一段（rb 夜盘之后第 4 段，下标 3）
