@@ -33,6 +33,7 @@ import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
 import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import SortableColumnHeader from '@/components/shared/SortableColumnHeader.vue'
 import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { createTdListStore } from '@/composables/tdListStore'
@@ -76,6 +77,8 @@ import {
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
+import { serverRowSortQuery, useTableRowSort, watchRowSortChange } from '@/composables/useTableRowSort'
+import type { TableRowSortController } from '@/composables/useTableRowSort'
 import { formatTdDate } from '@/composables/tdPositionView'
 import type { TdOrderRow } from '@/types/api'
 
@@ -100,8 +103,12 @@ const props = defineProps<{
  */
 const scope = ref<TdListScope>({ date: props.date, accounts: props.accountOptions })
 const store = reactive(createTdListStore<TdOrderRow>({
+  // 排序（#1370）：闭包在请求时读取当前 rowSort（setup 完成后才首次 fetch）；取消排序时
+  // sortQuery() 为空对象，请求形状回默认序（不带 sort/dir）
   fetch: (query: TdListQuery) =>
-    tdApi.getOrders(query) as Promise<TdListResponse<TdOrderRow>>,
+    tdApi.getOrders({ ...query, ...sortQuery() }) as Promise<TdListResponse<TdOrderRow>>,
+  // 服务端排序时保留响应源顺序（store 的 mergeTdRows 缺省按 sort_key 重排，见 #1370）
+  preserveOrder: (): boolean => rowSort.sortKey.value !== null,
   keyOf: row => row.order_id,
   capacity: TD_ORDERS_WINDOW_CAPACITY,
   scope,
@@ -264,6 +271,41 @@ const COLUMNS: TdListColumn[] = [
 const COLUMN_STATE_PAGE_ID = 'trading-data:orders'
 
 /**
+ * 行排序（#1370）：15 个数据列全部可排，行首选择列是工具列（不在 COLUMNS 里、无排序入口）。
+ * 游标分页表走服务端 `sort`/`dir`：排序状态 / 三态 / 本机按用户持久化 / aria-sort 复用
+ * `useTableRowSort`（`serverSorted: true` → `sortedRows` 原样返回 store 行，不做本地重排）；
+ * 列 key → 服务端白名单字段的映射见 {@link SORT_FIELDS}；只改行序，不改列顺序 / 显隐 / 列宽。
+ */
+const rowSort: TableRowSortController<TdOrderRow> = useTableRowSort<TdOrderRow>({
+  pageId: COLUMN_STATE_PAGE_ID,
+  sortableKeys: COLUMNS.map(column => column.key),
+  rows: () => store.rows,
+  serverSorted: true,
+})
+
+/** 列 key → 服务端 `sort` 白名单字段（#1370 拍板；账户名称 / 账户 ID 都映射 account_id） */
+const SORT_FIELDS: Record<string, string> = {
+  date: 'date',
+  time: 'time',
+  account: 'account_id',
+  accountId: 'account_id',
+  instrument: 'instrument_id',
+  exchange: 'exchange_id',
+  direction: 'direction',
+  effect: 'position_effect',
+  price: 'price',
+  volume: 'volume',
+  traded: 'volume_traded',
+  avg: 'avg_price',
+  status: 'status',
+  orderId: 'order_id',
+  strategy: 'strategy_id',
+}
+
+/** 当前生效排序 → 请求 query 注入（共享 `serverRowSortQuery`：无排序 / 未知列返回空对象） */
+const sortQuery = () => serverRowSortQuery(rowSort.sort.value, SORT_FIELDS)
+
+/**
  * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
  * `hiddenBelow: 'md'` 的通用窄屏渲染规则仍由状态对象按 `useBreakpoint` 的 md 档计算
  * （#1233 起交易数据页五表不再声明它）；隐藏只影响渲染，导出恒为全列。
@@ -418,6 +460,18 @@ watch(
   },
 )
 
+/**
+ * 排序切换（升序 / 降序 / 取消）= 新的服务端查询作用域（#1370）：清已选行、虚拟列表回顶、
+ * 丢游标清旧行从首页重查（新请求不带 cursor、带新 sort/dir；取消时请求不带 sort/dir）。
+ * 共享 `watchRowSortChange`（非 immediate）：首次进入带持久化排序的首页请求由 onMounted 的
+ * store.init() 自动携带当前排序。
+ */
+watchRowSortChange(rowSort, () => {
+  clearSelection()
+  scroller.value?.scrollToItem(0)
+  void store.resetAndReload()
+})
+
 // 筛选面板在无账户时没有内容可展示，自动收起（避免留一个空浮层）
 watch(filterAccountOptions, options => {
   if (options.length === 0) filterOpen.value = false
@@ -533,11 +587,12 @@ watch(filterAccountOptions, options => {
         data-test="td-orders-grid-scroll"
         :class="{ 'td-orders__scroll--compact': (store.loading && store.rows.length === 0) || store.isEmpty }"
       >
-        <div class="td-orders__grid">
-          <div class="td-orders__header">
+        <div class="td-orders__grid" role="table">
+          <div class="td-orders__header" role="row">
             <!-- 行首选择列（#740 / #1176）：固定 24px 工具列，不在 COLUMNS 里、不参与测宽 /
-                 拖拽 / 列设置；表头与数据行用同一个类保持列对齐 -->
-            <span class="td-order__col td-order__col--select">
+                 拖拽 / 列设置；表头与数据行用同一个类保持列对齐；工具列不可排（无排序入口、
+                 无 aria-sort） -->
+            <span class="td-order__col td-order__col--select" role="columnheader">
               <input
                 type="checkbox"
                 :checked="allSelected"
@@ -550,7 +605,9 @@ watch(filterAccountOptions, options => {
             </span>
             <!-- 表头只渲染**当前生效可见**的列（#854：显隐由列状态对象裁决，不再用 @media
                  类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生。
-                 列宽手柄是共享组件（#1176）：拖拽 / 键盘微调 / 双击回自适应同一份实现 -->
+                 列宽手柄是共享组件（#1176）：拖拽 / 键盘微调 / 双击回自适应同一份实现。
+                 排序（#1370）：排序按钮与列宽手柄是同级（手柄绝对定位在右边界）；aria-sort
+                 由列头承载 -->
             <span
               v-for="column in visibleColumns"
               :key="column.key"
@@ -558,7 +615,14 @@ watch(filterAccountOptions, options => {
               :class="column.className"
               :style="columnStyleOf(column)"
               :title="column.label"
-            >{{ column.label }}<ColumnResizeHandle
+              role="columnheader"
+              :aria-sort="rowSort.ariaSortOf(column.key)"
+            ><SortableColumnHeader
+              :label="column.label"
+              :direction="rowSort.directionOf(column.key)"
+              :test-id="`td-orders-sort-${column.key}`"
+              @sort="rowSort.toggleSort(column.key)"
+            /><ColumnResizeHandle
               :label="column.label"
               :width="columnWidthOf(column)"
               :min="COLUMN_WIDTH_OVERRIDE_MIN"
@@ -570,7 +634,7 @@ watch(filterAccountOptions, options => {
             /></span>
           </div>
 
-          <div v-if="store.rows.length > 0" class="td-orders__body">
+          <div v-if="store.rows.length > 0" class="td-orders__body" role="rowgroup">
             <RecycleScroller
               ref="scroller"
               class="td-orders__scroller"
@@ -582,8 +646,8 @@ watch(filterAccountOptions, options => {
             >
               <template #default="{ item }">
                 <!-- 历史视图行是**只读**的：本页不接 WS（ADR 0079 决策 4），撤单入口在仪表盘/风控页 -->
-                <div class="td-order" :data-order-id="item.order_id">
-                  <span class="td-order__col td-order__col--select">
+                <div class="td-order" :data-order-id="item.order_id" role="row">
+                  <span class="td-order__col td-order__col--select" role="cell">
                     <input
                       type="checkbox"
                       :checked="selectedKeys.has(String(item.order_id))"
@@ -592,30 +656,33 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-order__col td-order__col--date" :style="cellStyle('date')" :title="cellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
-                  <span class="td-order__col td-order__col--time" :style="cellStyle('time')" :title="cellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
-                  <!-- 账户名称列：TdAccountCell 自带 title（含完整账户 ID），外层不重复挂 -->
-                  <TdAccountCell
-                    class="td-order__col td-order__col--account"
-                    :style="cellStyle('account')"
-                    :name="tdAccounts.displayName(item.account_id)"
-                    :account-id="item.account_id"
-                    @open="accountDetail = $event"
-                  />
-                  <span class="td-order__col td-order__col--account-id" :style="cellStyle('accountId')" :title="cellTitle(item, 'accountId')">{{ item.account_id }}</span>
-                  <span class="td-order__col td-order__col--instrument" :style="cellStyle('instrument')" :title="instrumentTitle(item)">{{ item.instrument_id }}</span>
-                  <span class="td-order__col td-order__col--exchange" :style="cellStyle('exchange')" :title="cellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
-                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="cellTitle(item, 'direction')">{{ tdDirectionText(item.direction) }}</span>
-                  <span class="td-order__col td-order__col--effect" :style="cellStyle('effect')" :title="cellTitle(item, 'effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
-                  <span class="td-order__col td-order__col--price" :style="cellStyle('price')" :title="cellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
-                  <span class="td-order__col td-order__col--volume" :style="cellStyle('volume')" :title="cellTitle(item, 'volume')">{{ item.volume }}</span>
-                  <span class="td-order__col td-order__col--volume" :style="cellStyle('traded')" :title="cellTitle(item, 'traded')">{{ item.volume_traded }}</span>
-                  <span class="td-order__col td-order__col--price" :style="cellStyle('avg')" :title="cellTitle(item, 'avg')">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
-                  <span class="td-order__col td-order__col--status" :style="cellStyle('status')" :title="cellTitle(item, 'status')">
+                  <span class="td-order__col td-order__col--date" role="cell" :style="cellStyle('date')" :title="cellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
+                  <span class="td-order__col td-order__col--time" role="cell" :style="cellStyle('time')" :title="cellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
+                  <!-- 账户名称列：TdAccountCell 自带 title（含完整账户 ID），外层不重复挂。
+                       cell 容器不吞按钮语义（TdAccountCell 根是原生 button）：display: contents 容器包一层 -->
+                  <span class="td-order__cell-role" role="cell">
+                    <TdAccountCell
+                      class="td-order__col td-order__col--account"
+                      :style="cellStyle('account')"
+                      :name="tdAccounts.displayName(item.account_id)"
+                      :account-id="item.account_id"
+                      @open="accountDetail = $event"
+                    />
+                  </span>
+                  <span class="td-order__col td-order__col--account-id" role="cell" :style="cellStyle('accountId')" :title="cellTitle(item, 'accountId')">{{ item.account_id }}</span>
+                  <span class="td-order__col td-order__col--instrument" role="cell" :style="cellStyle('instrument')" :title="instrumentTitle(item)">{{ item.instrument_id }}</span>
+                  <span class="td-order__col td-order__col--exchange" role="cell" :style="cellStyle('exchange')" :title="cellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
+                  <span :class="directionClass(item.direction)" role="cell" :style="cellStyle('direction')" :title="cellTitle(item, 'direction')">{{ tdDirectionText(item.direction) }}</span>
+                  <span class="td-order__col td-order__col--effect" role="cell" :style="cellStyle('effect')" :title="cellTitle(item, 'effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
+                  <span class="td-order__col td-order__col--price" role="cell" :style="cellStyle('price')" :title="cellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--volume" role="cell" :style="cellStyle('volume')" :title="cellTitle(item, 'volume')">{{ item.volume }}</span>
+                  <span class="td-order__col td-order__col--volume" role="cell" :style="cellStyle('traded')" :title="cellTitle(item, 'traded')">{{ item.volume_traded }}</span>
+                  <span class="td-order__col td-order__col--price" role="cell" :style="cellStyle('avg')" :title="cellTitle(item, 'avg')">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--status" role="cell" :style="cellStyle('status')" :title="cellTitle(item, 'status')">
                     <span :class="statusTagClass(item.status)">{{ tdOrderStatusText(item.status) }}</span>
                   </span>
-                  <span class="td-order__col td-order__col--order-id" :style="cellStyle('orderId')" :title="cellTitle(item, 'orderId')">{{ item.order_id }}</span>
-                  <span class="td-order__col td-order__col--strategy" :style="cellStyle('strategy')" :title="cellTitle(item, 'strategy')">{{ item.strategy_id }}</span>
+                  <span class="td-order__col td-order__col--order-id" role="cell" :style="cellStyle('orderId')" :title="cellTitle(item, 'orderId')">{{ item.order_id }}</span>
+                  <span class="td-order__col td-order__col--strategy" role="cell" :style="cellStyle('strategy')" :title="cellTitle(item, 'strategy')">{{ item.strategy_id }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -895,6 +962,10 @@ watch(filterAccountOptions, options => {
   position: relative;
   padding-right: var(--spacer-6);
 }
+
+/* 账户名称单元格的 role=cell 容器（#1370）：TdAccountCell 根是原生 button，cell 语义需要
+   独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */
+.td-order__cell-role { display: contents; }
 
 .td-order__col--time { color: var(--text-secondary); }
 .td-order__col--price { text-align: right; }

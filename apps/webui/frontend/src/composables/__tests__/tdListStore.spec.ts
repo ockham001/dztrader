@@ -552,3 +552,64 @@ describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 �
     store.dispose()
   })
 })
+
+// ===== #1370：preserveOrder（服务端排序页保持响应源顺序；缺省 false 保持旧 sort_key 降序合并）=====
+describe('tdListStore · preserveOrder 服务端排序合并（#1370）', () => {
+  it('preserveOrder: () => true：首屏与翻页按源顺序合并，不被 sort_key 重排', async () => {
+    const { store, fetch } = historyStore(
+      { date: '20261009', accounts: ['acc_a'] },
+      { preserveOrder: () => true },
+    )
+    // 服务端按 sort 返回顺序 [2, 1]；sort_key 却是升序（按默认降序合并会重排成 [1, 2]）
+    fetch.mockResolvedValueOnce(listResponse([
+      { ...row(2), sort_key: 'k-000001' },
+      { ...row(1), sort_key: 'k-000002' },
+    ], { next_cursor: 'c1' }))
+    await store.init()
+    expect(store.rows.value.map(item => item.order_id)).toEqual([2, 1])
+
+    // 翻页行 sort_key 更大仍按 incoming 顺序追加在已加载行之后
+    fetch.mockResolvedValueOnce(listResponse([
+      { ...row(4), sort_key: 'k-000009' },
+      { ...row(3), sort_key: 'k-000008' },
+    ]))
+    store.prefetchIfNeeded(0)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    expect(store.rows.value.map(item => item.order_id)).toEqual([2, 1, 4, 3])
+    store.dispose()
+  })
+
+  it('preserveOrder 缺省（false）：维持既有 sort_key 降序合并', async () => {
+    const { store, fetch } = historyStore()
+    fetch.mockResolvedValueOnce(listResponse([row(1), row(2)]))
+    await store.init()
+    // row(1)/row(2) 的 sort_key 是 k-000001/k-000002 → 默认降序 [2, 1]
+    expect(store.rows.value.map(item => item.order_id)).toEqual([2, 1])
+    store.dispose()
+  })
+
+  it('preserveOrder 动态开关：排序激活保留源顺序；取消排序后回默认 sort_key 合并', async () => {
+    const sorted = ref(true)
+    const { store, fetch } = historyStore(
+      { date: '20261009', accounts: ['acc_a'] },
+      { preserveOrder: () => sorted.value },
+    )
+    fetch.mockResolvedValueOnce(listResponse([
+      { ...row(1), sort_key: 'k-000001' },
+      { ...row(2), sort_key: 'k-000002' },
+    ]))
+    await store.init()
+    expect(store.rows.value.map(item => item.order_id)).toEqual([1, 2])
+
+    // 取消排序（新首页请求不带 sort/dir）：回默认 sort_key 降序合并
+    sorted.value = false
+    fetch.mockResolvedValueOnce(listResponse([
+      { ...row(1), sort_key: 'b' },
+      { ...row(2), sort_key: 'a' },
+      { ...row(3), sort_key: 'c' },
+    ]))
+    await store.resetAndReload()
+    expect(store.rows.value.map(item => item.order_id)).toEqual([3, 1, 2])
+    store.dispose()
+  })
+})

@@ -10,11 +10,13 @@ import {
   normalizeRowSort,
   numberSortValue,
   sameRowSort,
+  serverRowSortQuery,
   sortTableRows,
   textSortValue,
   timeSortValue,
   tradingIntraDaySecond,
   useTableRowSort,
+  watchRowSortChange,
 } from '../useTableRowSort'
 import type {
   TableRowSortState,
@@ -567,5 +569,170 @@ describe('数值排序键构造与错误兜底', () => {
     expect(timeSortValue('20260808', 18 * 3600)).toEqual({ kind: 'time', day: '20260808', second: 0 })
     expect(timeSortValue(null, undefined)).toEqual({ kind: 'time', day: null, second: -1 })
     expect(timeSortValue(undefined, 3600)).toEqual({ kind: 'time', day: null, second: 25200 })
+  })
+})
+
+// ===== #1370：服务端排序模式（serverSorted：游标分页表由服务端 sort/dir 排好序，本模块只维护
+// 三态 / 本机按用户持久化 / aria-sort，sortedRows 原样返回源行数组）=====
+describe('useTableRowSort：serverSorted 服务端排序模式（#1370）', () => {
+  const PAGE_ID = 'trading-data:orders'
+
+  function setup(initial: unknown = null) {
+    const storage = new MemoryStorage()
+    if (initial !== null) storage.seed(USER_KEY, JSON.stringify(initial))
+    const adapter = createTableRowSortAdapter({ storage, getUserId: () => 7 })
+    return { storage, adapter }
+  }
+
+  it('排序激活时 sortedRows 与源数组同一引用、顺序不变（不做本地重排）；三态 / 指示 / aria 照旧', () => {
+    const { storage, adapter } = setup()
+    const rows = ref<Row[]>([...ROWS])
+    const sort = useTableRowSort<Row>({
+      pageId: PAGE_ID,
+      sortableKeys: () => ['label', 'value'],
+      rows: () => rows.value,
+      // 即使传了 valueOf / tieBreakOf，serverSorted 也不得调用本地排序（旧实现会排成 b,c,a）
+      valueOf,
+      tieBreakOf: row => row.id,
+      serverSorted: true,
+      adapter,
+    })
+    expect(sort.sortedRows.value).toBe(rows.value)
+
+    // 升序激活：源行是服务端已排好的顺序（ROWS 的 b,a,c），原样返回、同一引用
+    sort.toggleSort('value')
+    expect(sort.sort.value).toEqual({ key: 'value', dir: 'asc' })
+    expect(sort.sortKey.value).toBe('value')
+    expect(sort.sortDir.value).toBe('asc')
+    expect(sort.sortedRows.value).toBe(rows.value)
+    expect(sort.sortedRows.value.map(row => row.id)).toEqual(['b', 'a', 'c'])
+    expect(sort.directionOf('value')).toBe('asc')
+    expect(sort.ariaSortOf('value')).toBe('ascending')
+    expect(sort.ariaSortOf('label')).toBe('none')
+    expect(sort.isSortable('value')).toBe(true)
+    expect(storage.raw(USER_KEY)).toBe(`{"${PAGE_ID}":{"key":"value","dir":"asc"}}`)
+
+    // 降序激活：仍是源行数组（服务端重查后的新数组也原样返回）
+    sort.toggleSort('value')
+    expect(sort.sort.value).toEqual({ key: 'value', dir: 'desc' })
+    expect(sort.ariaSortOf('value')).toBe('descending')
+    expect(sort.directionOf('value')).toBe('desc')
+    expect(sort.sortedRows.value).toBe(rows.value)
+    const serverDesc = [rows.value[2]!, rows.value[1]!, rows.value[0]!]
+    rows.value = serverDesc
+    // ref 赋值后 rows.value 是响应式代理：同一引用指赋值后的 rows.value
+    expect(sort.sortedRows.value).toBe(rows.value)
+    expect(sort.sortedRows.value.map(row => row.id)).toEqual(['c', 'a', 'b'])
+
+    // 取消：回默认（无排序），仍原样返回源行数组
+    sort.toggleSort('value')
+    expect(sort.sort.value).toBeNull()
+    expect(sort.sortKey.value).toBeNull()
+    expect(sort.sortDir.value).toBeNull()
+    expect(sort.ariaSortOf('value')).toBe('none')
+    expect(sort.directionOf('value')).toBeNull()
+    expect(sort.sortedRows.value).toBe(rows.value)
+    expect(sort.sortedRows.value.map(row => row.id)).toEqual(['c', 'a', 'b'])
+    expect(storage.raw(USER_KEY)).toBeUndefined()
+  })
+
+  it('serverSorted 可不传 valueOf / tieBreakOf；持久化恢复 / 未知列 / 坏方向回落与清排序照旧', () => {
+    const { storage, adapter } = setup({ [PAGE_ID]: { key: 'value', dir: 'desc' } })
+    const rows = ref<Row[]>([...ROWS])
+    const sort = useTableRowSort<Row>({
+      pageId: PAGE_ID,
+      sortableKeys: () => ['label', 'value'],
+      rows: () => rows.value,
+      serverSorted: true,
+      adapter,
+    })
+    // 持久化恢复：desc 生效，aria-sort 正确，源行原样返回（不调用 valueOf / tieBreakOf）
+    expect(sort.sort.value).toEqual({ key: 'value', dir: 'desc' })
+    expect(sort.ariaSortOf('value')).toBe('descending')
+    expect(sort.directionOf('value')).toBe('desc')
+    expect(sort.sortedRows.value).toBe(rows.value)
+    expect(sort.sortedRows.value.map(row => row.id)).toEqual(['b', 'a', 'c'])
+
+    // 三态：desc → 取消（清持久化条目）
+    sort.toggleSort('value')
+    expect(sort.sort.value).toBeNull()
+    expect(sort.ariaSortOf('value')).toBe('none')
+    expect(sort.sortedRows.value).toBe(rows.value)
+    expect(storage.raw(USER_KEY)).toBeUndefined()
+
+    // asc 落盘
+    sort.toggleSort('value')
+    expect(storage.raw(USER_KEY)).toBe(`{"${PAGE_ID}":{"key":"value","dir":"asc"}}`)
+
+    // 未知持久化列：回落无排序（不本地重排、不调用 valueOf）
+    const unknown = setup({ [PAGE_ID]: { key: 'removedColumn', dir: 'asc' } })
+    const sortUnknown = useTableRowSort<Row>({
+      pageId: PAGE_ID,
+      sortableKeys: () => ['label', 'value'],
+      rows: () => rows.value,
+      serverSorted: true,
+      adapter: unknown.adapter,
+    })
+    expect(sortUnknown.sort.value).toBeNull()
+    expect(sortUnknown.ariaSortOf('value')).toBe('none')
+    expect(sortUnknown.sortedRows.value).toBe(rows.value)
+
+    // 坏方向：回落无排序
+    const badDir = setup({ [PAGE_ID]: { key: 'value', dir: 'up' } })
+    const sortBad = useTableRowSort<Row>({
+      pageId: PAGE_ID,
+      sortableKeys: () => ['label', 'value'],
+      rows: () => rows.value,
+      serverSorted: true,
+      adapter: badDir.adapter,
+    })
+    expect(sortBad.sort.value).toBeNull()
+    expect(sortBad.ariaSortOf('value')).toBe('none')
+    expect(sortBad.sortedRows.value).toBe(rows.value)
+  })
+})
+
+describe('服务端排序共享 helper（#1370：serverRowSortQuery / watchRowSortChange）', () => {
+  const FIELDS = { price: 'price', effect: 'position_effect' } as const
+
+  it('serverRowSortQuery：无排序 / 未知列（含原型键）返回空对象；已排序映射白名单字段 + dir', () => {
+    expect(serverRowSortQuery(null, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'unknown', dir: 'asc' }, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'toString', dir: 'asc' }, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'price', dir: 'asc' }, FIELDS)).toEqual(
+      { sort: 'price', dir: 'asc' },
+    )
+    expect(serverRowSortQuery({ key: 'effect', dir: 'desc' }, FIELDS)).toEqual(
+      { sort: 'position_effect', dir: 'desc' },
+    )
+  })
+
+  it('watchRowSortChange：非 immediate（首帧不触发），三态切换 / 取消排序各回调一次', async () => {
+    const adapter = createTableRowSortAdapter({
+      storage: new MemoryStorage(),
+      getUserId: () => 7,
+    })
+    const sort = useTableRowSort<Row>({
+      pageId: 'trading-data:orders',
+      sortableKeys: () => ['price', 'effect'],
+      rows: () => ROWS,
+      serverSorted: true,
+      adapter,
+    })
+    const seen: Array<string | null> = []
+    watchRowSortChange(sort, () => {
+      seen.push(sort.sortKey.value)
+    })
+    await nextTick()
+    expect(seen).toEqual([])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price'])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price', 'price'])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price', 'price', null])
   })
 })

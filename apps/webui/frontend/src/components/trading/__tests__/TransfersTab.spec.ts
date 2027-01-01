@@ -11,6 +11,7 @@ import { TD_BATCH_INTERVAL_MS } from '@/stores/tdTrades'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
@@ -24,6 +25,7 @@ import {
 import { TD_RETRY_BASE_DELAY_MS } from '@/composables/tdListStore'
 import { tdTransferSerialRowKey } from '@/composables/tdTransferSerialView'
 import { tdApi } from '@/api/td'
+import { userPreferencesApi } from '@/api/preferences'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type {
   TdOrderRow,
@@ -34,6 +36,11 @@ import type {
 
 vi.mock('@/api/td', () => ({
   tdApi: { getTransfers: vi.fn(), getOrders: vi.fn(), getTrades: vi.fn() },
+}))
+// #1370：行排序只存本机（不写远端偏好）；登录用户下列状态同步适配器会订阅偏好端点，
+// 这里顶掉它，避免用例触发真实 fetch（行排序用例不关心列状态远端同步）。
+vi.mock('@/api/preferences', () => ({
+  userPreferencesApi: { get: vi.fn(), put: vi.fn() },
 }))
 // 「不注册任何 WS handler」：mock 掉 WS 注册入口（挂载/交互全程若调用即被捕获）
 vi.mock('@/composables/wsClient', async (importOriginal) => {
@@ -1106,3 +1113,469 @@ function tradeRow(overrides: Partial<TdTradeRow> = {}): TdTradeRow {
     ...overrides,
   }
 }
+
+// ===== #1370：行排序（游标分页表走服务端 sort/dir：切换重查并重置游标 / 虚拟列表位置 / 选择）=====
+describe('TransfersTab 行排序（#1370，服务端 sort/dir）', () => {
+  /** 行排序本机存储键的字面值（独立于实现常量做 oracle） */
+  const ROW_SORT_STORAGE_KEY = 'dztrader:table-row-sort:v1'
+  const PAGE_ID = 'trading-data:transfers'
+  const TRANSFER_KEYS = [
+    'time', 'account', 'accountId', 'direction', 'amount', 'status', 'bankAccount',
+    'plateSerial', 'bankSerial', 'futureSerial', 'errorMsg', 'tradeCode', 'currency',
+  ] as const
+  const TRANSFER_LABELS: Record<string, string> = {
+    time: '时间',
+    account: '账户名称',
+    accountId: '账户 ID',
+    direction: '方向',
+    amount: '金额',
+    status: '状态',
+    bankAccount: '银行账号',
+    plateSerial: '平台流水号',
+    bankSerial: '银行流水号',
+    futureSerial: '期货流水号',
+    errorMsg: '错误信息',
+    tradeCode: '交易码',
+    currency: '币种',
+  }
+  /** 列 key → 服务端 `sort` 白名单字段（#1370 拍板；ext 明细映射 ext.<key>） */
+  const TRANSFER_SORT_FIELDS: ReadonlyArray<readonly [string, string]> = [
+    ['time', 'time'],
+    ['account', 'account_id'],
+    ['accountId', 'account_id'],
+    ['direction', 'direction'],
+    ['amount', 'amount'],
+    ['status', 'status'],
+    ['bankAccount', 'ext.bank_account'],
+    ['plateSerial', 'ext.plate_serial'],
+    ['bankSerial', 'ext.bank_serial'],
+    ['futureSerial', 'ext.future_serial'],
+    ['errorMsg', 'ext.error_msg'],
+    ['tradeCode', 'ext.trade_code'],
+    ['currency', 'ext.currency_id'],
+  ]
+  const BASE_QUERY = { limit: 200, date: SELECTED_DAY, accounts: undefined }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    scrollToItem.mockClear()
+    localStorage.clear()
+    installViewport(1024)
+    stubPreferences()
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 列状态远端同步端点：登录用户下挂载会订阅一次 GET，这里给一个稳定的空投影 */
+  function stubPreferences(): void {
+    vi.mocked(userPreferencesApi.get).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+    vi.mocked(userPreferencesApi.put).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+  }
+
+  /** 登录用户：行排序本地键按 `dztrader:table-row-sort:v1:<user_id>` 分条 */
+  function signInAs(id: number): void {
+    useAuthStore().user = {
+      id,
+      username: `user${id}`,
+      display_name: `User ${id}`,
+      email: `user${id}@example.test`,
+      role: 'user',
+      status: 'online',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+  }
+
+  /** 转账流水行夹具：用唯一平台流水号区分行（同时是展示列与业务键片段） */
+  function rowOf(
+    plateSerial: number,
+    overrides: Partial<TdTransferSerialRow> = {},
+  ): TdTransferSerialRow {
+    return transfer({
+      ...overrides,
+      ext: { ...transfer().ext, ...(overrides.ext ?? {}), plate_serial: plateSerial },
+    })
+  }
+
+  async function mountTransfers(): Promise<ReturnType<typeof mount>> {
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    return wrapper
+  }
+
+  /** 当前渲染行序（平台流水号，来自数据行的展示单元格） */
+  function plateSerials(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.stub-row .td-transfer__col--plate-serial').map(node => node.text())
+  }
+
+  /** 表头数据列格（`role="columnheader"`）：由该列排序按钮反查 */
+  function headerCellOf(wrapper: ReturnType<typeof mount>, key: string): HTMLElement {
+    const button = wrapper.find(`[data-test="td-transfers-sort-${key}"]`)
+    expect(button.exists(), `缺少 ${key} 的排序按钮`).toBe(true)
+    const cell = button.element.closest('[role="columnheader"]')
+    expect(cell, `缺少 ${key} 的列头`).not.toBeNull()
+    return cell as HTMLElement
+  }
+
+  function indicatorOf(wrapper: ReturnType<typeof mount>, key: string): string {
+    return wrapper.get(`[data-test="td-transfers-sort-${key}"] .ds-sort-header__indicator`).text()
+  }
+
+  async function clickSort(wrapper: ReturnType<typeof mount>, key: string): Promise<void> {
+    const button = wrapper.find(`[data-test="td-transfers-sort-${key}"]`)
+    expect(button.exists(), `缺少排序列头 ${key}`).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+  }
+
+  function lastTransferQuery(): Record<string, unknown> {
+    const calls = vi.mocked(tdApi.getTransfers).mock.calls
+    return calls[calls.length - 1]![0] as unknown as Record<string, unknown>
+  }
+
+  it('表头与行 ARIA 上下文：13 个数据列都有共享排序按钮、role=columnheader 且 aria-sort=none；选择列无排序入口', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      rowOf(1),
+      rowOf(2),
+    ]))
+    const wrapper = await mountTransfers()
+    expect(wrapper.get('.td-transfers__grid').attributes('role')).toBe('table')
+    const header = wrapper.get('.td-transfers__header')
+    expect(header.attributes('role')).toBe('row')
+    expect(wrapper.get('.td-transfers__body').attributes('role')).toBe('rowgroup')
+
+    // 行首选择列是工具列：有 role=columnheader，但不可排（无 aria-sort、无排序按钮）
+    const select = header.get('.td-transfer__col--select')
+    expect(select.attributes('role')).toBe('columnheader')
+    expect(select.attributes('aria-sort')).toBeUndefined()
+    expect(select.find('.ds-sort-header').exists()).toBe(false)
+    expect(select.findAll('button')).toHaveLength(0)
+
+    const dataHeaders = header.findAll('.td-transfer__col--head')
+    expect(dataHeaders).toHaveLength(TRANSFER_KEYS.length)
+    for (const [index, key] of TRANSFER_KEYS.entries()) {
+      const cell = dataHeaders[index]!
+      expect(cell.attributes('role')).toBe('columnheader')
+      expect(cell.attributes('aria-sort')).toBe('none')
+      const sortButton = cell.find(`[data-test="td-transfers-sort-${key}"]`)
+      expect(sortButton.exists(), `缺少 ${key} 的排序按钮`).toBe(true)
+      expect(sortButton.element.tagName).toBe('BUTTON')
+      expect(sortButton.classes()).toContain('ds-sort-header')
+      expect(sortButton.attributes('type')).toBe('button')
+      expect(sortButton.attributes('title')).toBe('点击排序：升序 → 降序 → 默认')
+      expect(sortButton.get('.ds-sort-header__label').text()).toBe(TRANSFER_LABELS[key])
+      expect(sortButton.get('.ds-sort-header__indicator').text()).toBe('')
+      // 列宽手柄与排序按钮同级：手柄不在按钮内，二者直接挂在列头格下
+      const resizer = cell.find(`[data-test="td-transfers-resize-${key}"]`)
+      expect(resizer.exists()).toBe(true)
+      expect(resizer.classes()).toContain('ds-col-resizer')
+      expect(sortButton.find('.ds-col-resizer').exists()).toBe(false)
+      expect(sortButton.element.parentElement).toBe(cell.element)
+      expect(resizer.element.parentElement).toBe(cell.element)
+    }
+    // 整个表头只有 13 个排序按钮（选择列没有）
+    expect(header.findAll('button.ds-sort-header')).toHaveLength(TRANSFER_KEYS.length)
+
+    // 数据行 / 单元格同样补齐 table 语义；账户名称的 cell 容器不吞掉 TdAccountCell 的按钮语义
+    const dataRows = wrapper.findAll('.td-transfer')
+    expect(dataRows).toHaveLength(2)
+    for (const dataRow of dataRows) {
+      expect(dataRow.attributes('role')).toBe('row')
+      expect(dataRow.findAll('[role="cell"]')).toHaveLength(TRANSFER_KEYS.length + 1)
+      const accountWrap = dataRow.get('.td-transfer__cell-role')
+      expect(accountWrap.attributes('role')).toBe('cell')
+      expect(accountWrap.get('button.td-account-cell').attributes('role')).toBeUndefined()
+      expect(accountWrap.get('.td-transfer__col--account').element)
+        .toBe(accountWrap.get('button.td-account-cell').element)
+    }
+    wrapper.unmount()
+  })
+
+  it('三态循环：asc → desc → 取消；每次切换触发重查且不带 cursor；请求带 sort/dir 并替换渲染行序', async () => {
+    vi.mocked(tdApi.getTransfers)
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2), rowOf(3)]))
+      .mockResolvedValueOnce(listResponse([rowOf(3), rowOf(2), rowOf(1)]))
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2), rowOf(3)]))
+      .mockResolvedValueOnce(listResponse([rowOf(2), rowOf(1), rowOf(3)]))
+    const wrapper = await mountTransfers()
+    expect(plateSerials(wrapper)).toEqual(['1', '2', '3'])
+    expect(headerCellOf(wrapper, 'amount').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(wrapper, 'amount')).toBe('')
+
+    // 第一次点击：按金额升序重查（新首页请求不带 cursor），渲染服务端返回顺序
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'asc' })
+    expect(lastTransferQuery()).not.toHaveProperty('cursor')
+    expect(headerCellOf(wrapper, 'amount').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'amount')).toBe('▲')
+    expect(plateSerials(wrapper)).toEqual(['3', '2', '1'])
+    expect(headerCellOf(wrapper, 'status').getAttribute('aria-sort')).toBe('none')
+
+    // 第二次点击：降序重查（新首页请求不带 cursor）
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'desc' })
+    expect(lastTransferQuery()).not.toHaveProperty('cursor')
+    expect(headerCellOf(wrapper, 'amount').getAttribute('aria-sort')).toBe('descending')
+    expect(indicatorOf(wrapper, 'amount')).toBe('▼')
+    expect(plateSerials(wrapper)).toEqual(['1', '2', '3'])
+
+    // 第三次点击：取消回默认序，请求不带 sort / dir，也不带 cursor
+    await clickSort(wrapper, 'amount')
+    const cancelQuery = lastTransferQuery()
+    expect(cancelQuery).toEqual(BASE_QUERY)
+    expect('sort' in cancelQuery).toBe(false)
+    expect('dir' in cancelQuery).toBe(false)
+    expect('cursor' in cancelQuery).toBe(false)
+    expect(headerCellOf(wrapper, 'amount').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(wrapper, 'amount')).toBe('')
+    expect(plateSerials(wrapper)).toEqual(['2', '1', '3'])
+    wrapper.unmount()
+  })
+
+  it('加载更多后切换排序：新首页请求不带 cursor、旧游标不使用、已选行清空、虚拟列表回顶、渲染新页数据', async () => {
+    vi.mocked(tdApi.getTransfers)
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2)], { next_cursor: 'c1' }))
+      .mockResolvedValueOnce(listResponse([rowOf(3)], { next_cursor: 'c2' }))
+      .mockResolvedValueOnce(listResponse([rowOf(4), rowOf(5)], { next_cursor: null }))
+    const wrapper = await mountTransfers()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    // 先翻到第二页（带旧游标 c1）
+    await wrapper.get('[data-test="stub-scroll-end"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, cursor: 'c1' })
+    expect(plateSerials(wrapper)).toEqual(['1', '2', '3'])
+
+    // 选中一行
+    const firstCheckbox = wrapper.find('[data-test="td-transfer-select"]')
+    expect((firstCheckbox.element as HTMLInputElement).checked).toBe(false)
+    await firstCheckbox.trigger('change')
+    await nextTick()
+    expect((firstCheckbox.element as HTMLInputElement).checked).toBe(true)
+    scrollToItem.mockClear()
+
+    // 切换排序：清选择 + 虚拟列表回顶 + resetAndReload（不带旧游标）
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'asc' })
+    expect(lastTransferQuery()).not.toHaveProperty('cursor')
+    expect(scrollToItem).toHaveBeenCalledWith(0)
+    expect(plateSerials(wrapper)).toEqual(['4', '5'])
+    expect(wrapper.findAll('[data-test="td-transfer-select"]')
+      .every(box => !(box.element as HTMLInputElement).checked)).toBe(true)
+
+    // 新首页 next_cursor=null：再次滚到底不使用旧游标 c2 / 不追加旧页数据
+    const callsAfterSort = vi.mocked(tdApi.getTransfers).mock.calls.length
+    await wrapper.get('[data-test="stub-scroll-end"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(callsAfterSort)
+    expect(plateSerials(wrapper)).toEqual(['4', '5'])
+    wrapper.unmount()
+  })
+
+  it('加载更多 / 自动加载：排序激活时翻页带 cursor + sort + dir 并按服务端顺序追加；取消排序后翻页不带 sort/dir', async () => {
+    vi.mocked(tdApi.getTransfers)
+      .mockResolvedValueOnce(listResponse([rowOf(2), rowOf(1)], { next_cursor: 'c1' }))
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2)], { next_cursor: 'c2' }))
+      .mockResolvedValueOnce(listResponse([rowOf(3), rowOf(4)], { next_cursor: null }))
+      .mockResolvedValueOnce(listResponse([rowOf(4), rowOf(3), rowOf(2), rowOf(1)], { next_cursor: 'd1' }))
+      .mockResolvedValueOnce(listResponse([rowOf(5)], { next_cursor: null }))
+      .mockResolvedValueOnce(listResponse([rowOf(2), rowOf(1)], { next_cursor: 'n1' }))
+      .mockResolvedValueOnce(listResponse([rowOf(9)], { next_cursor: null }))
+    const wrapper = await mountTransfers()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    // 开启升序排序：重查首页
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'asc' })
+    expect(plateSerials(wrapper)).toEqual(['1', '2'])
+
+    // 自动加载下一页：带 cursor + sort + dir；追加服务端返回顺序、不重复不遗漏
+    await wrapper.get('[data-test="stub-scroll-end"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({
+      ...BASE_QUERY,
+      cursor: 'c2',
+      sort: 'amount',
+      dir: 'asc',
+    })
+    expect(plateSerials(wrapper)).toEqual(['1', '2', '3', '4'])
+
+    // 切到降序（新首页无 cursor），再翻页仍带 cursor + sort + dir
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'desc' })
+    expect(lastTransferQuery()).not.toHaveProperty('cursor')
+    expect(plateSerials(wrapper)).toEqual(['4', '3', '2', '1'])
+    await wrapper.get('[data-test="stub-scroll-end"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({
+      ...BASE_QUERY,
+      cursor: 'd1',
+      sort: 'amount',
+      dir: 'desc',
+    })
+    expect(plateSerials(wrapper)).toEqual(['4', '3', '2', '1', '5'])
+
+    // 取消排序：默认首页请求无 sort / dir / cursor；之后翻页也不带 sort / dir
+    await clickSort(wrapper, 'amount')
+    const cancelQuery = lastTransferQuery()
+    expect(cancelQuery).toEqual(BASE_QUERY)
+    expect('sort' in cancelQuery).toBe(false)
+    expect('dir' in cancelQuery).toBe(false)
+    expect(plateSerials(wrapper)).toEqual(['2', '1'])
+    await wrapper.get('[data-test="stub-scroll-end"]').trigger('click')
+    await flushPromises()
+    const defaultPage2 = lastTransferQuery()
+    expect(defaultPage2).toEqual({ ...BASE_QUERY, cursor: 'n1' })
+    expect('sort' in defaultPage2).toBe(false)
+    expect('dir' in defaultPage2).toBe(false)
+    expect(plateSerials(wrapper)).toEqual(['2', '1', '9'])
+    wrapper.unmount()
+  })
+
+  it('持久化：登录用户按 dztrader:table-row-sort:v1:<user_id> 恢复排序 → 首个请求带 sort/dir 且不带 cursor；点击后写新状态', async () => {
+    signInAs(7)
+    localStorage.setItem(
+      `${ROW_SORT_STORAGE_KEY}:7`,
+      `{"${PAGE_ID}":{"key":"amount","dir":"desc"}}`)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      rowOf(3),
+      rowOf(2),
+      rowOf(1),
+    ]))
+    const wrapper = await mountTransfers()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'desc' })
+    expect(lastTransferQuery()).not.toHaveProperty('cursor')
+    expect(headerCellOf(wrapper, 'amount').getAttribute('aria-sort')).toBe('descending')
+    expect(indicatorOf(wrapper, 'amount')).toBe('▼')
+    expect(plateSerials(wrapper)).toEqual(['3', '2', '1'])
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
+      `{"${PAGE_ID}":{"key":"amount","dir":"desc"}}`)
+    expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+    // 排序不写列状态存储
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
+
+    // 点击同列：desc → 取消（无 sort/dir 请求；本机条目清除）
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([rowOf(2), rowOf(1)]))
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith(BASE_QUERY)
+    expect(plateSerials(wrapper)).toEqual(['2', '1'])
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBeNull()
+
+    // 再点击：升序 → 落盘 asc
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([rowOf(1), rowOf(2)]))
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'asc' })
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
+      `{"${PAGE_ID}":{"key":"amount","dir":"asc"}}`)
+    expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('持久化未知列 / 坏方向：回落无排序，首个请求不带 sort/dir', async () => {
+    signInAs(7)
+    localStorage.setItem(
+      `${ROW_SORT_STORAGE_KEY}:7`,
+      `{"${PAGE_ID}":{"key":"removedColumn","dir":"asc"}}`)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([rowOf(1)]))
+    const first = await mountTransfers()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith(BASE_QUERY)
+    const firstQuery = lastTransferQuery()
+    expect('sort' in firstQuery).toBe(false)
+    expect('dir' in firstQuery).toBe(false)
+    expect(headerCellOf(first, 'amount').getAttribute('aria-sort')).toBe('none')
+    first.unmount()
+
+    localStorage.setItem(
+      `${ROW_SORT_STORAGE_KEY}:7`,
+      `{"${PAGE_ID}":{"key":"amount","dir":"up"}}`)
+    vi.mocked(tdApi.getTransfers).mockClear()
+    const second = await mountTransfers()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+    const secondQuery = lastTransferQuery()
+    expect(secondQuery).toEqual(BASE_QUERY)
+    expect('sort' in secondQuery).toBe(false)
+    expect('dir' in secondQuery).toBe(false)
+    second.unmount()
+  })
+
+  it('列 key → 服务端白名单字段映射：13 列全覆盖（账户名称 / 账户 ID 同映射 account_id，ext 明细映射 ext.<key>）', async () => {
+    expect(TRANSFER_SORT_FIELDS.map(([key]) => key)).toEqual([...TRANSFER_KEYS])
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([rowOf(1), rowOf(2)]))
+    const wrapper = await mountTransfers()
+    for (const [index, [key, field]] of TRANSFER_SORT_FIELDS.entries()) {
+      await clickSort(wrapper, key)
+      const query = vi.mocked(tdApi.getTransfers).mock.calls[index + 1]![0] as unknown as Record<string, unknown>
+      expect(query.sort, `${key} 列应映射到 ${field}`).toBe(field)
+      expect(query.dir).toBe('asc')
+      expect(query).not.toHaveProperty('cursor')
+    }
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(TRANSFER_SORT_FIELDS.length + 1)
+    wrapper.unmount()
+  })
+
+  it('排序只改行序：列顺序 / 显隐 / 列宽 / 列状态存储均不变；取消回默认请求（无 sort/dir）与默认响应顺序', async () => {
+    const seedOrder = [
+      'amount', 'time', 'account', 'accountId', 'direction', 'status', 'bankAccount',
+      'plateSerial', 'bankSerial', 'futureSerial', 'errorMsg', 'tradeCode', 'currency',
+    ]
+    const seedVisible = seedOrder.filter(key => key !== 'errorMsg')
+    const rawBefore = JSON.stringify({
+      [PAGE_ID]: {
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: seedOrder,
+        visible: seedVisible,
+        widths: { time: 180, amount: 90 },
+      },
+    })
+    localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, rawBefore)
+    vi.mocked(tdApi.getTransfers)
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2), rowOf(3)]))
+      .mockResolvedValueOnce(listResponse([rowOf(3), rowOf(2), rowOf(1)]))
+      .mockResolvedValueOnce(listResponse([rowOf(1), rowOf(2), rowOf(3)]))
+      .mockResolvedValueOnce(listResponse([rowOf(2), rowOf(1), rowOf(3)]))
+    const wrapper = await mountTransfers()
+    expect(plateSerials(wrapper)).toEqual(['1', '2', '3'])
+    expect(headerColumnKeys(wrapper)).toEqual(seedVisible)
+    expect(headerCellOf(wrapper, 'time').style.width).toBe('180px')
+    expect(headerCellOf(wrapper, 'amount').style.width).toBe('90px')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+
+    // 按金额升序：只改行序；表头列顺序 / 显隐 / 每列宽度 / 列状态存储原样不动
+    await clickSort(wrapper, 'amount')
+    expect(plateSerials(wrapper)).toEqual(['3', '2', '1'])
+    expect(headerColumnKeys(wrapper)).toEqual(seedVisible)
+    expect(headerCellOf(wrapper, 'time').style.width).toBe('180px')
+    expect(headerCellOf(wrapper, 'amount').style.width).toBe('90px')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+    expect(Object.keys(JSON.parse(rawBefore)[PAGE_ID]).sort()).toEqual([
+      'order', 'version', 'visible', 'widths',
+    ])
+
+    // 降序后再取消排序：回默认请求（无 sort/dir）与默认响应顺序，列状态仍不变
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ ...BASE_QUERY, sort: 'amount', dir: 'desc' })
+    await clickSort(wrapper, 'amount')
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith(BASE_QUERY)
+    expect(plateSerials(wrapper)).toEqual(['2', '1', '3'])
+    expect(headerColumnKeys(wrapper)).toEqual(seedVisible)
+    expect(headerCellOf(wrapper, 'time').style.width).toBe('180px')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+    wrapper.unmount()
+  })
+})

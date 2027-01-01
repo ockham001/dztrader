@@ -505,6 +505,10 @@ TEST_F(TdDataControllerTest, Returns400OnInvalidParameters) {
         {"limit too large", {{"limit", "1001"}}},
         {"limit non numeric", {{"limit", "abc"}}},
         {"malformed cursor", {{"cursor", "not-a-cursor"}}},
+        {"unknown sort key", {{"sort", "bogus"}}},
+        {"internal sort key", {{"sort", "sort_key"}}},
+        {"invalid sort dir", {{"sort", "price"}, {"dir", "ASC"}}},
+        {"invalid dir without sort", {{"dir", "up"}}},
     };
     for (const auto& [label, query] : bad_cases) {
         const auto resp = invoke(query);
@@ -728,6 +732,10 @@ TEST_F(TdDataControllerTest, TradesReturns400OnInvalidParameters) {
         {"limit too large", {{"limit", "1001"}}},
         {"limit non numeric", {{"limit", "abc"}}},
         {"malformed cursor", {{"cursor", "not-a-cursor"}}},
+        {"unknown sort key", {{"sort", "bogus"}}},
+        {"sort key absent from trades whitelist", {{"sort", "avg_price"}}},
+        {"invalid sort dir", {{"sort", "price"}, {"dir", "ASC"}}},
+        {"invalid dir without sort", {{"dir", "up"}}},
     };
     for (const auto& [label, query] : bad_cases) {
         const auto resp = invoke_trades(query);
@@ -1615,6 +1623,11 @@ TEST_F(TdDataControllerTest, TransfersReturns400OnInvalidParameters) {
         {"limit non numeric", {{"limit", "abc"}}},
         {"malformed cursor", {{"cursor", "not-a-cursor"}}},
         {"invalid date", {{"date", "20261301"}}},
+        {"unknown sort key", {{"sort", "bogus"}}},
+        {"password ext sort key", {{"sort", "ext.password"}}},
+        {"internal sort key", {{"sort", "serial_key"}}},
+        {"invalid sort dir", {{"sort", "amount"}, {"dir", "DESC"}}},
+        {"invalid dir without sort", {{"dir", "up"}}},
     };
     for (const auto& [label, query] : bad_cases) {
         const auto resp = invoke_transfers(query);
@@ -1700,6 +1713,59 @@ TEST_F(TdDataControllerTest, TransfersAccountsFilterSupportsDeletedAccount) {
     // 缺省 accounts = 全部账户（含已删除，不与在线集合求交）
     const auto all = body_of(invoke_transfers());
     EXPECT_EQ(all["items"].size(), 2U);
+}
+
+// ===== 行排序 sort / dir 的 controller 胶水（契约 rest §2.9.2）=====
+
+TEST_F(TdDataControllerTest, OrdersSortedQueryOrdersRowsAndCursorIsBoundToSort) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        insert_order("ACC1", 1 + i, 32400);
+    }
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto first = invoke({{"sort", "price"}, {"dir", "asc"}, {"limit", "2"}});
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->getStatusCode(), drogon::k200OK);
+    const auto first_body = body_of(first);
+    ASSERT_EQ(first_body["items"].size(), 2U);
+    // 同价时 tie-break 恒升序（order_id ASC），与默认序（order_id DESC）不同。
+    EXPECT_EQ(first_body["items"][0]["order_id"].get<int64_t>(), 1);
+    EXPECT_EQ(first_body["items"][1]["order_id"].get<int64_t>(), 2);
+    ASSERT_FALSE(first_body["next_cursor"].is_null());
+    const auto cursor = first_body["next_cursor"].get<std::string>();
+
+    const auto cross =
+        invoke({{"sort", "price"}, {"dir", "desc"}, {"limit", "2"}, {"cursor", cursor}});
+    ASSERT_NE(cross, nullptr);
+    EXPECT_EQ(cross->getStatusCode(), drogon::k400BadRequest);
+    EXPECT_EQ(body_of(cross).value("error", ""), "bad request");
+
+    const auto next =
+        invoke({{"sort", "price"}, {"dir", "asc"}, {"limit", "2"}, {"cursor", cursor}});
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->getStatusCode(), drogon::k200OK);
+    const auto next_body = body_of(next);
+    ASSERT_EQ(next_body["items"].size(), 1U);
+    EXPECT_EQ(next_body["items"][0]["order_id"].get<int64_t>(), 3);
+    EXPECT_TRUE(next_body["next_cursor"].is_null());
+}
+
+TEST_F(TdDataControllerTest, PositionsAndTradingAccountsIgnoreSortAndDir) {
+    create_db();
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const std::vector<std::map<std::string, std::string>> queries = {
+        {{"sort", "bogus"}, {"dir", "up"}},
+        {{"sort", "sort_key"}, {"dir", "ASC"}},
+    };
+    for (const auto& query : queries) {
+        // 持仓 / 资金不在服务端排序范围：忽略 sort/dir，不校验、不 400（契约 rest §2.9.2）。
+        const auto positions = invoke_positions(query);
+        ASSERT_NE(positions, nullptr);
+        EXPECT_EQ(positions->getStatusCode(), drogon::k200OK);
+        const auto funds = invoke_trading_accounts(query);
+        ASSERT_NE(funds, nullptr);
+        EXPECT_EQ(funds->getStatusCode(), drogon::k200OK);
+    }
 }
 
 }  // namespace

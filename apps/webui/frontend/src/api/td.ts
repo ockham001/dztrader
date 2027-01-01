@@ -55,7 +55,23 @@ import type {
  *   缺省时**不出现该键**（实时路径请求形状不变）。
  * - `accounts`：逗号分隔账户过滤；缺省 / 空串 = 全部在线账户（指定 `date` 时 = 该日全部账户）。
  */
-export type TdOrdersQuery = TdListQuery
+export type TdOrdersQuery = TdSortedListQuery
+
+/**
+ * 列表查询参数 + 可选行排序（#1370 游标分页表；契约 rest §2.9.2「行排序」）：
+ * 仅 `GET /api/td/orders` / `GET /api/td/trades` / `GET /api/td/transfers` 支持；持仓 / 资金端点
+ * 忽略本参数（不分页、不在服务端排序范围）。
+ *
+ * - `sort`：服务端白名单列名（列 key → 白名单字段映射在各 tab 的 `SORT_FIELDS`）；缺省 / 空串 =
+ *   默认行序（请求不出现该键，既有请求形状与分页坐标不变）；未知列由服务端回 400；
+ * - `dir`：`asc` / `desc`；仅在给出 `sort` 时编码（无 `sort` 时即使给了也不写该键）。
+ */
+export type TdSortedListQuery = TdListQuery & {
+  /** 排序列名（白名单字段；缺省 = 默认行序） */
+  sort?: string
+  /** 排序方向（仅给出 `sort` 时写） */
+  dir?: 'asc' | 'desc'
+}
 
 /**
  * 交易日选择器 / 历史账户列表的响应类型（#737，契约 rest §2.9.16）已收敛进 schema（#750）：
@@ -140,13 +156,18 @@ function appendAccountsParam(search: URLSearchParams, accounts: string[] | undef
 }
 
 /** 把查询参数拼成 query string（省略 undefined 与空串，后端按「未给」处理） */
-function toQueryString(query: TdListQuery): string {
+function toQueryString(query: TdSortedListQuery): string {
   const search = new URLSearchParams()
   if (query.limit !== undefined) search.set('limit', String(query.limit))
   if (query.cursor) search.set('cursor', query.cursor)
   // #737：交易日（条件展开——缺省时不得出现该键，实时路径请求形状与 #737 前一致）
   if (query.date) search.set('date', query.date)
   appendAccountsParam(search, query.accounts)
+  // #1370：行排序（追加在既有参数之后；sort 给出时才写，dir 仅在给出 sort 时写——未给时 URL 与现状完全相同）
+  if (query.sort) {
+    search.set('sort', query.sort)
+    if (query.dir) search.set('dir', query.dir)
+  }
   const text = search.toString()
   return text ? `?${text}` : ''
 }
@@ -175,7 +196,7 @@ export const tdApi = {
    * 当日成交列表（契约 rest §2.9）：与委托**同信封同分页语义**，仅路径不同
    * （query string 拼接共用 `toQueryString`，不另写一份）。
    */
-  getTrades: (query: TdListQuery = {}) =>
+  getTrades: (query: TdSortedListQuery = {}) =>
     api.get<TdTradesResponse>(`/api/td/trades${toQueryString(query)}`),
   /**
    * 转账流水（#933，契约 rest §2.9.20）：`GET /api/td/transfers`，任意已登录用户可读。
@@ -187,7 +208,7 @@ export const tdApi = {
    * - 降级同其它读端点：交易库不可读回 200 + `available:false` + `reason`（§2.9.8 五码，
    *   不读行情库故没有 `market_reason`）。
    */
-  getTransfers: (query: TdListQuery = {}) =>
+  getTransfers: (query: TdSortedListQuery = {}) =>
     api.get<TdTransfersResponse>(`/api/td/transfers${toQueryString(query)}`),
   /**
    * 持仓列表（契约 rest §2.9.1/§2.9.2/§2.9.4）：信封与委托/成交**同形**，分页参数编码也与
