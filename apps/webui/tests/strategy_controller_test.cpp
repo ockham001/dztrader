@@ -30,6 +30,7 @@
 #include <dztrader/platform/strategy_io.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/frame_view.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <trantor/net/InetAddress.h>
@@ -95,12 +96,36 @@ std::function<void(const drogon::HttpResponsePtr&)> capture_callback(
     };
 }
 
+/// 宿主机瞬时 stall 的调度余量（issue #1394 取证）：本地全量 `ctest -j4` 同一窗口无关用例
+/// 由 0.09 s / 0.12 s 拖到 5.95 s / 6.62 s；Windows runner 同一 run 的 SQLite 用例拖到
+/// 25–30 s、单次 Repository 打开 17 s、被 5 s 超时打断的 save worker 15.8 s 后才完成。
+/// 原 5 s 固定墙钟上界只是防挂死哨兵，却会把这些 stall 误判成回调丢失；现改为由被测
+/// handler 自身超时契约推导上界（判据仍是「回调到达」事件，命中即早退，不额外消耗墙钟）。
+constexpr auto kHandlerCallbackStallMargin = std::chrono::seconds(60);
+/// `transfer_timeout <= 0`（handler 自身不超时）时的防挂死上界。
+constexpr auto kHandlerCallbackNoTimeoutBudget = std::chrono::seconds(180);
+
+/// 超时占位响应：非空、可安全解析，调用方不会解引用空 `HttpResponsePtr`（#1394）。
+drogon::HttpResponsePtr handler_callback_timeout_response() {
+    auto response = drogon::HttpResponse::newHttpResponse();
+    response->setStatusCode(drogon::k504GatewayTimeout);
+    response->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+    response->setBody(
+        nlohmann::json{{"error", "handler callback timeout"}, {"code", "callback_timeout"}}.dump());
+    return response;
+}
+
 drogon::HttpResponsePtr wait_capture(const std::shared_ptr<AsyncCaptureState>& state,
                                      std::chrono::milliseconds timeout,
                                      const std::string& what) {
     std::unique_lock<std::mutex> lock(state->mutex);
     if (!state->cv.wait_for(lock, timeout, [&] { return state->done; })) {
         ADD_FAILURE() << "handler callback timeout | what=" << what;
+        return handler_callback_timeout_response();
+    }
+    if (state->response == nullptr) {
+        ADD_FAILURE() << "handler callback empty response | what=" << what;
+        return handler_callback_timeout_response();
     }
     return state->response;
 }
@@ -241,11 +266,22 @@ protected:
         return req;
     }
 
+    /// 回调等待上界（issue #1394）：handler 自身超时契约（`StrategyTransferPool` 的
+    /// `transfer_timeout`）+ 宿主机 stall 余量；`<= 0` 时用固定防挂死上界。判据仍是回调
+    /// 到达事件，正常路径命中即早退，不是把原 5 s 固定墙钟放大成另一个小常数。
+    std::chrono::milliseconds handler_callback_budget() const {
+        const auto handler_timeout = transfer_config_.transfer_timeout;
+        if (handler_timeout.count() > 0) {
+            return handler_timeout + kHandlerCallbackStallMargin;
+        }
+        return kHandlerCallbackNoTimeoutBudget;
+    }
+
     template <typename Fn, typename... Args>
     drogon::HttpResponsePtr invoke(Fn fn, const drogon::HttpRequestPtr& req, Args&&... args) {
         auto state = std::make_shared<AsyncCaptureState>();
         (ctrl_.get()->*fn)(req, capture_callback(state), std::forward<Args>(args)...);
-        return wait_capture(state, std::chrono::seconds(5), "invoke");
+        return wait_capture(state, handler_callback_budget(), "invoke");
     }
 
     /// 启动 handler 但不等待回调（worker 隔离 / 并发测试用）。
@@ -259,10 +295,14 @@ protected:
     }
 
     drogon::HttpResponsePtr wait(const std::shared_ptr<AsyncCaptureState>& state) {
-        return wait_capture(state, std::chrono::seconds(5), "wait");
+        return wait_capture(state, handler_callback_budget(), "wait");
     }
 
     static nlohmann::json parse_body(const drogon::HttpResponsePtr& resp) {
+        if (resp == nullptr) {
+            ADD_FAILURE() << "parse_body on empty http response";
+            return nlohmann::json::object();
+        }
         return nlohmann::json::parse(resp->getBody());
     }
 
@@ -7966,6 +8006,23 @@ TEST_F(StrategyControllerTest, FileMaintenanceRunsAuditPurgeWithControllerRetent
     const auto result = ctrl_->file_maintenance()->run_once();
     EXPECT_GE(result.purged_audit_rows, 1);
     EXPECT_TRUE(audit_rows("stg_demo").empty());
+}
+
+// ============================================================================
+// wait_capture 超时路径硬化（issue #1394）
+// ============================================================================
+
+TEST(StrategyControllerWaitCaptureTest, TimeoutFailsWithoutReturningEmptyResponse) {
+    auto state = std::make_shared<AsyncCaptureState>();
+    drogon::HttpResponsePtr resp;
+    EXPECT_NONFATAL_FAILURE(
+        { resp = wait_capture(state, std::chrono::milliseconds(1), "inject"); },
+        "handler callback timeout | what=inject");
+    ASSERT_NE(resp.get(), nullptr) << "timeout must not hand a null response to callers";
+    EXPECT_EQ(resp->getStatusCode(), drogon::k504GatewayTimeout);
+    const auto body = nlohmann::json::parse(resp->getBody());
+    EXPECT_EQ(body.value("error", std::string()), "handler callback timeout");
+    EXPECT_EQ(body.value("code", std::string()), "callback_timeout");
 }
 
 }  // namespace
