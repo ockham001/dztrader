@@ -33,6 +33,13 @@ CMake glob 测试 target（issue #1142）：`file(GLOB ... tests/*_test.cpp)` + 
 按实际 glob 匹配到的文件推导这些目标名并入符号索引；推导要求目标确实由该 CMakeLists
 的 foreach + dz_add_test 生成，伪造的 *_test 名与普通缺失符号仍报
 `backticked symbol not found in code`。
+
+符号检查扩展（issue #1360）：除裸 snake_case 外，反引号里带调用/模板后缀的 snake_case
+（`round_trip<T>(value)` / `foo(arg)` 取函数名查存在性）与带下划线的全大写宏
+（`DZ_DECLARE_ALIGNED_STRUCT`）同样要求代码里存在；`PREFIX_*` 通配宏族（如 `DZ_FRAME_*`）
+要求代码 token 里有任一 `PREFIX_` 前缀 token。活跃文档集合纳入根 `CONTRIBUTING.md` 与
+受版本控制的 `.opencode/skills/**/*.md`；非代码名词全部显式进 SYMBOL_ALLOWLIST（逐条
+理由注释），不放宽真实缺失符号检查。
 """
 
 import glob
@@ -48,8 +55,9 @@ CONTRACT_DIR = "docs/frame_contracts/"
 # Backticked repo paths in active docs must resolve. Scope mirrors check_ledger.py's
 # "active documents" set: frozen local archives and ADRs are historical records and
 # may legitimately name files that have since moved or been deleted.
-ACTIVE_DOC_ROOTS = ("docs/components/", "docs/frame_contracts/", "docs/agents/")
-ACTIVE_DOC_FILES = ("README.md", "GLOSSARY.md", "docs/README.md",
+ACTIVE_DOC_ROOTS = ("docs/components/", "docs/frame_contracts/", "docs/agents/",
+                    ".opencode/skills/")
+ACTIVE_DOC_FILES = ("README.md", "GLOSSARY.md", "CONTRIBUTING.md", "docs/README.md",
                     "docs/development-checklist.md", "docs/unit-test-standard.md")
 REPO_TOP_DIRS = ("libs/", "apps/", "strategies/", "scripts/", "docs/", "cmake/",
                  ".github/", "third_party/", "tools/")
@@ -57,6 +65,13 @@ BACKTICK_PATH_RE = re.compile(
     r"`([A-Za-z0-9_./-]+\.(?:h|cpp|py|md|json|sh|ps1|txt|map|cmake|yml|yaml))`")
 # 反引号里的 snake_case 标识符（函数/字段/配置键/工具名）。纯全大写、驼峰、带点路径不算。
 BACKTICK_SYMBOL_RE = re.compile(r"`([a-z][a-z0-9_]{3,})`")
+# 反引号里带调用/模板后缀的 snake_case（issue #1360）：`round_trip<T>(value)` / `foo(arg)`
+# 取组 1（函数名）查存在性；旧的 BACKTICK_SYMBOL_RE 只认裸标识符，带后缀的形态匹配不到。
+BACKTICK_CALL_SYMBOL_RE = re.compile(
+    r"`([a-z][a-z0-9_]{3,})(?:<[^<>`]*>(?:\([^()]*\))?|\([^()]*\))`")
+# 反引号里带下划线的全大写宏（issue #1360）：`DZ_DECLARE_ALIGNED_STRUCT`、`DZ_FRAME_*`。
+# 以 `_*` 结尾的通配宏族取组 1 作前缀：base 在白名单，或代码 token 里有任一 `base_` 前缀。
+BACKTICK_MACRO_RE = re.compile(r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:_\*)?`")
 # 契约先行（issue #260）：docs/frame_contracts/ 下可用显式标记声明「计划符号」——契约
 # 先写、实现后落的名字此时还不在代码里。一个标记声明一个符号，且只豁免本文件内同名
 # 反引号符号的缺失错误；符号一旦实现（出现在代码 token 索引里）标注即失效，必须移除。
@@ -131,6 +146,40 @@ SYMBOL_ALLOWLIST = {
     # 历史示例：review-checklist §2.3 用「已删除的 watch_path」说明漂移类 finding，
     # 该引用是有意保留的反例，不是当前符号
     "watch_path",
+    # #1360 符号检查扩展：以下为文档有意引用、但代码索引里查不到的非代码名词。
+    # 帧名短称 / 已移除帧的历史记录（契约与文档按简称或历史名引用；代码里是
+    # FRAME_TD_* 全名或已删常量）：
+    "BANK_BALANCE_REQ",  # 帧名短称：代码全名 FRAME_TD_BANK_BALANCE_REQ
+    "PASSWORD_UPDATE_REQ",  # 帧名短称：代码全名 FRAME_TD_PASSWORD_UPDATE_REQ
+    "TRANSFER_REQ",  # 帧名短称：代码全名 FRAME_TD_TRANSFER_REQ
+    "TD_TRANSFER_RSP",  # 协议简称（帧契约 README 帧名表）
+    "TD_TRANSFER_RTN",  # 协议简称（帧契约 README 帧名表）
+    "TD_BANK_BALANCE_RSP",  # 协议简称（帧契约 README 帧名表）
+    "RTN_STATUS",  # 帧名短称：代码全名 FRAME_TD_RTN_STATUS
+    "SYS_SCHED",  # 已移除帧的历史记录（契约/组件文档保留旧名）
+    "DZ_FRAME_SYS_SCHED",  # 已删历史帧常量（general.md 契约历史记录）
+    "DZ_FRAME_TD_INSTRUMENT",  # 已删历史帧常量（instrument.md 契约历史记录）
+    "DZ_FRAME_TD_QUERY_INSTRUMENT",  # 已删历史帧常量（instrument.md 契约历史记录）
+    "REQUEST_SHUTDOWN_ALL",  # 已移除帧/协议名（strategy 契约历史记录）
+    # 通配宏族前缀（review-checklist §2.4 协议取值命名族；`SYSMON_ALERT_*` 前缀在代码里
+    # 查无，故按 base 白名单豁免整族）：
+    "SYSMON_ALERT",  # 通配宏族 `SYSMON_ALERT_*` 的 base
+    # 环境/宿主/外部 API 名（非本仓定义）：
+    "GM_TOK",  # 外部掘金终端环境变量名，不入库（docs/components/dzdp_gm.md）
+    "OPENCTP_USER",  # 凭据环境变量命名约定（.cache/<wave>/env.sh），不入库
+    "SO_TIMESTAMPING",  # Linux socket API 常量
+    "TEAM_MEMBER_NOT_FOUND",  # DSH 宿主工具错误码
+    "TOOL_ARGUMENTS_INVALID",  # DSH 宿主工具错误码
+    "TEST_PREFIX",  # gtest_discover_tests/ctest 协议名（外部工具）
+    # 外部掘金 GM SDK 方法名（docs/components/dzdp_gm.md 记录 SDK 接口，非本仓定义）：
+    "get_contract_expire_rest_days",  # GM SDK 方法
+    "get_history_instruments",  # GM SDK 方法
+    "get_history_symbol",  # GM SDK 方法
+    "get_instrumentinfos",  # GM SDK 方法
+    "get_instruments",  # GM SDK 方法
+    "get_long_integer",  # GM SDK 方法
+    "get_symbols",  # GM SDK 方法
+    "option_get_symbols_by_exchange",  # GM SDK 方法
 }
 
 
@@ -795,11 +844,14 @@ def pending_symbol_report(pending):
 
 
 def check_backticked_symbols(files, root, code_tokens=None, pending_by_file=None):
-    """Flag backticked snake_case identifiers in active docs that code does not define.
+    """Flag backticked code identifiers/macros in active docs that code does not define.
 
-    ``pending_by_file`` maps contract files to the planned symbols they declare (#260):
-    such a marker exempts the name for **that file only**, so an unmarked use in another
-    contract is still reported.
+    Covers bare snake_case names, snake_case call/template forms (``foo(arg)`` /
+    ``foo<T>(...)`` -> ``foo``), and underscored ALL_CAPS macros (``PREFIX_*`` wildcard
+    families match any ``PREFIX_`` token in the code index, #1360). ``pending_by_file``
+    maps contract files to the planned symbols they declare (#260): such a marker exempts
+    the snake name for **that file only**, so an unmarked use in another contract is
+    still reported.
     """
     if code_tokens is None:
         code_tokens = code_token_index(root)
@@ -821,6 +873,31 @@ def check_backticked_symbols(files, root, code_tokens=None, pending_by_file=None
                     continue  # declared planned symbol in this contract (#260)
                 if tok not in code_tokens:
                     errors.append(f"{rel}:{lineno}: backticked symbol not found in code -> {tok}")
+            # #1360：带调用/模板后缀的 snake_case 取组 1 走同一判定（白名单/pending/索引）。
+            for tok in BACKTICK_CALL_SYMBOL_RE.findall(line):
+                if "_" not in tok or tok.endswith("_") or tok.startswith("_"):
+                    continue
+                if tok in SYMBOL_ALLOWLIST:
+                    continue
+                if tok in pending:
+                    continue
+                if tok not in code_tokens:
+                    errors.append(f"{rel}:{lineno}: backticked symbol not found in code -> {tok}")
+            # #1360：带下划线的全大写宏；`PREFIX_*` 通配族按 base 判定（宏不走 pending）。
+            for match in BACKTICK_MACRO_RE.finditer(line):
+                base = match.group(1)
+                if match.group(0)[1:-1].endswith("_*"):
+                    if base in SYMBOL_ALLOWLIST:
+                        continue
+                    if any(tok.startswith(base + "_") for tok in code_tokens):
+                        continue
+                    errors.append(
+                        f"{rel}:{lineno}: backticked symbol not found in code -> {base}_*")
+                else:
+                    if base in SYMBOL_ALLOWLIST or base in code_tokens:
+                        continue
+                    errors.append(
+                        f"{rel}:{lineno}: backticked symbol not found in code -> {base}")
     return errors
 
 
@@ -1010,6 +1087,61 @@ def selftest():
         errors = check_backticked_symbols(["docs/components/sample.md"], tmp)
         if len(errors) != 1 or "ghost_symbol" not in errors[0] or "fenced" in errors[0]:
             print("selftest FAIL: expected exactly one ghost_symbol error, got:", errors)
+            return 1
+
+        # 符号检查扩展（#1360）：大写宏、PREFIX_* 通配宏族、snake 调用/模板形。
+        # 夹具只定义 DZ_KEEP_MACRO / DZ_FAMILY_ONE / live_helper，缺失形态仍必须报。
+        with open(os.path.join(tmp, "libs", "demo", "symbols.h"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#define DZ_KEEP_MACRO 1\n#define DZ_FAMILY_ONE 1\n"
+                     "void live_helper();\n")
+        symbols_doc = os.path.join(tmp, "docs", "components", "symbols.md")
+        with open(symbols_doc, "w", encoding="utf-8") as fh:
+            fh.write("\n".join([
+                "`DZ_KEEP_MACRO` / `DZ_FAMILY_*` / `live_helper(arg)` / "
+                "`live_helper<T>(arg)` 存在 → 通过。",
+                "`GM_TOK` 与 `get_instruments(...)` 白名单（宏 + 调用形）→ 通过。",
+                "`DZ_DELETED_MACRO` / `DZ_GONE_*` / `round_trip<T>(value)` 缺失 → 必须报。",
+                "```",
+                "`DZ_FENCED_GHOST` 在代码块里 → 忽略。",
+                "```",
+                "",
+            ]))
+        sym_errors = check_backticked_symbols(["docs/components/symbols.md"], tmp)
+        reported = [e.split("backticked symbol not found in code -> ")[-1]
+                    for e in sym_errors]
+        if (len(sym_errors) != 3
+                or any("backticked symbol not found in code -> " not in e
+                       for e in sym_errors)
+                or sorted(reported) != ["DZ_DELETED_MACRO", "DZ_GONE_*", "round_trip"]):
+            print("selftest FAIL: macro/call/template check must flag exactly "
+                  "DZ_DELETED_MACRO, DZ_GONE_*, round_trip; got:", sym_errors)
+            return 1
+
+        # CONTRIBUTING.md 纳入活跃文档集合（#1360）：存在/白名单通过，缺失必须报。
+        with open(os.path.join(tmp, "CONTRIBUTING.md"), "w", encoding="utf-8") as fh:
+            fh.write("`DZ_KEEP_MACRO` 存在；`GM_TOK` 白名单；`ghost_contrib` 缺失 → 必须报。\n")
+        contrib_errors = check_backticked_symbols(["CONTRIBUTING.md"], tmp)
+        if (len(contrib_errors) != 1
+                or not contrib_errors[0].startswith("CONTRIBUTING.md:")
+                or "ghost_contrib" not in contrib_errors[0]):
+            print("selftest FAIL: CONTRIBUTING.md must be scanned and report only "
+                  "ghost_contrib; got:", contrib_errors)
+            return 1
+
+        # .opencode/skills/ 纳入活跃文档集合（#1360）：受版本控制的 skill 文档同样扫描。
+        os.makedirs(os.path.join(tmp, ".opencode", "skills", "demo"))
+        with open(os.path.join(tmp, ".opencode", "skills", "demo", "SKILL.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("`DZ_KEEP_MACRO` 存在；`DZ_SKILL_GHOST` / "
+                     "`skill_ghost<T>(value)` 缺失 → 必须报。\n")
+        skill_errors = check_backticked_symbols(
+            [".opencode/skills/demo/SKILL.md"], tmp)
+        joined = " ".join(skill_errors)
+        if (len(skill_errors) != 2 or "DZ_SKILL_GHOST" not in joined
+                or "skill_ghost" not in joined):
+            print("selftest FAIL: .opencode/skills/ docs must be scanned and report "
+                  "DZ_SKILL_GHOST and skill_ghost; got:", skill_errors)
             return 1
 
         # 路径检查回归用例（#191 验收要求「路径检查不回退」）：tracked 里有 sample.h，
@@ -1504,7 +1636,9 @@ def selftest():
           "separator row (blank line breaks the table?); pending-symbol check "
           "accepts planned contract symbols and rejects stale/malformed/misplaced markers; "
           "CMake glob-generated test targets are accepted while forged targets and "
-          "ordinary missing symbols are still flagged")
+          "ordinary missing symbols are still flagged; macros, wildcard macro families "
+          "and call/template forms are checked; CONTRIBUTING.md and .opencode/skills/ "
+          "are active docs")
     return 0
 
 

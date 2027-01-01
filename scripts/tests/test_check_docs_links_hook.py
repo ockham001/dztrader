@@ -158,7 +158,8 @@ class DocsLinksHookWiringTest(unittest.TestCase):
     def test_docs_only_still_triggers_checker(self) -> None:
         """仅暂存 docs/ 或根文档时仍按现有方式跑 docs links。"""
         for path in ("docs/agents/probe988.md", "AGENTS.md", "README.md",
-                     "GLOSSARY.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md"):
+                     "GLOSSARY.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md",
+                     ".opencode/skills/frame-contract-change/SKILL.md"):
             with self.subTest(staged=path):
                 proc, calls = self._run_hook([path])
                 self._assert_invoked_full(calls)
