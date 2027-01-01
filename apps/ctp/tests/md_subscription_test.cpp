@@ -298,7 +298,7 @@ TEST_F(MdSubscriptionTest, FrontDisconnectWhileChainPendingDropsStaleBatchesAndR
 
 TEST_F(MdSubscriptionTest, ActiveLogoutDuringSubCheckWindowClearsChainSilently) {
     seed_.subscribe_batch_size = 2;
-    seed_.subscribe_batch_delay_ms = 0;
+    seed_.subscribe_batch_delay_ms = 50;
     seed_.sub_check_interval_ms = 1000;
     start_gateway();
     ASSERT_TRUE(connect_and_login_success());
@@ -306,9 +306,10 @@ TEST_F(MdSubscriptionTest, ActiveLogoutDuringSubCheckWindowClearsChainSilently) 
     const std::vector<std::string> insts = {"IF2506", "IC2506"};
     ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, insts)));
     ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1u; }));
-    // 让 0ms 批次延迟定时器完成跳转并排定补订检查定时器，再交付订阅确认：
-    // 此时旧链处于补订检查窗口（检查定时器挂起）。
-    EXPECT_FALSE(wait_until([] { return false; }, std::chrono::milliseconds(100)));
+    // 50ms 批次延迟定时器跳转后待发队列为空, 主循环排定 1000ms 补订检查定时器;
+    // 观察窗口内不得出现额外订阅请求, 随后旧链处于补订检查窗口（检查定时器挂起）。
+    EXPECT_FALSE(wait_until([this] { return subscribe_requests().size() > 1u; },
+                            std::chrono::milliseconds(250)));
     pump_all();
     ASSERT_EQ(subscribe_requests().size(), 1u);
     const auto status_before = count_frames(dztrader::FRAME_RTN_MD_STATUS);
@@ -391,6 +392,51 @@ TEST_F(MdSubscriptionTest, ServerLogoutWhileChainPendingClearsChainSilentlyAndKe
     ASSERT_TRUE(status.is_object());
     EXPECT_EQ(status.value("subscribed_count", -1), 0);
     EXPECT_EQ(status.value("expected_subscribe_count", -1), 3);
+}
+
+TEST_F(MdSubscriptionTest, SubCheckDoneClearsStateForNextSubscribeInSameSession) {
+    seed_.subscribe_batch_size = 2;
+    seed_.subscribe_batch_delay_ms = 0;
+    seed_.sub_check_interval_ms = 50;
+    start_gateway();
+    ASSERT_TRUE(connect_and_login_success());
+
+    const std::vector<std::string> first = {"IF2506", "IC2506"};
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, first)));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1u; }));
+    pump_all();
+    ASSERT_TRUE(wait_until([this] { return has_subscribed_count(2, 2); }));
+
+    // 完成出口必须归零补订检查态, 否则检查激活标志残留会让同会话后续订阅不再发送。
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, {"IH2506"})));
+    ASSERT_TRUE(
+        wait_until([this] { return subscribe_requests().size() == 2u; }, std::chrono::seconds(5)));
+    const auto reqs = subscribe_requests();
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[1].instruments, (std::vector<std::string>{"IH2506"}));
+}
+
+TEST_F(MdSubscriptionTest, SubCheckGiveUpClearsStateForNextSubscribeInSameSession) {
+    seed_.subscribe_batch_size = 2;
+    seed_.subscribe_batch_delay_ms = 0;
+    seed_.sub_check_interval_ms = 50;
+    seed_.sub_max_retry = 0;
+    start_gateway();
+    ASSERT_TRUE(connect_and_login_success());
+
+    const std::vector<std::string> first = {"IF2506", "IC2506"};
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, first)));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1u; }));
+    // 不交付订阅确认: 补订检查到期时 Pending 存在且重试上限为 0, 走放弃出口。
+    ASSERT_TRUE(wait_until([this] { return has_subscribed_count(2, 0); }));
+
+    // 放弃出口同样必须归零补订检查态, 后续订阅应立即可发送。
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, {"IH2506"})));
+    ASSERT_TRUE(
+        wait_until([this] { return subscribe_requests().size() == 2u; }, std::chrono::seconds(5)));
+    const auto reqs = subscribe_requests();
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[1].instruments, (std::vector<std::string>{"IH2506"}));
 }
 
 }  // namespace

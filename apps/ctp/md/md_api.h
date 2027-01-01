@@ -264,7 +264,7 @@ private:
     void on_rsp_unsub_market_data(const OnRspUnSubMarketDataField& rsp);
 
     // --- 订阅批次管理 ---
-    /// 重置订阅链：清空待发批次队列、停止补订检查态、取消订阅定时器（仅当 id 非零）、
+    /// 重置订阅链：清空待发批次队列、取消订阅定时器（仅当 id 非零）、归零补订检查态、
     /// 递增订阅链代际。三条会话收尾边界（前置断线/主动登出/服务器登出）与一条会话重建
     /// 边界（登录成功重登）统一调用；期望订阅模型与状态机转移仍留在各自生命周期路径。
     void reset_subscription_chain();
