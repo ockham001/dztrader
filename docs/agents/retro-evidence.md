@@ -17,15 +17,19 @@
 ~/.dsh/sessions/--<cwd 路径以 - 连接>--/session-<session-id>/session.v4.jsonl.zstd
 ```
 
-本仓库：
+本仓库（**从主仓根推导，主工作区与 worktree 内通用**）：
 
 ```bash
-BASE="$HOME/.dsh/sessions/--$(pwd -P | sed 's#^/##; s#/#-#g')--"
-# 以 pwd -P 推导为准（主工作区示例：cwd=/data/projects/dztrader → ~/.dsh/sessions/--data-projects-dztrader--）
+# git-common-dir 的父目录 = 主仓根（主工作区里 <repo>/.git → <repo>；worktree 里指向同一主仓）
+MAIN_REPO="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+BASE="$HOME/.dsh/sessions/--$(printf '%s' "$MAIN_REPO" | sed 's#^/##; s#/#-#g')--"
+# 主仓示例：MAIN_REPO=/data/projects/dztrader → ~/.dsh/sessions/--data-projects-dztrader--
 ls "$BASE"        # 每个目录一个会话（含主会话与子代理会话）
 ```
 
-- **按 `pwd -P` 现场推导，不要手抄绝对路径**：仓库目录换过 cwd，旧 cwd 的会话目录（如 `--home-ockham-projects-dztrader--`）可能仍在磁盘上、与新目录并存；按旧绝对路径手抄不会报错，只会静默读到旧会话、漏掉当前目录的新会话。
+- **worktree 内不要按 `pwd -P` 推导**：worktree 的 `pwd -P` 是 `.agents/worktrees/<branch>`，推出的 `--data-projects-dztrader-.agents-worktrees-<branch>--` 通常不存在，`--session` 会报 `session file not found`（#1386 实测）；会话日志仍在主仓 cwd 的 `--data-projects-dztrader--` 下。用上面的主仓根公式（代码块里的 `git rev-parse --git-common-dir` 父目录）或直接给主仓绝对路径；若确有以 worktree cwd 启动的会话，`~/.dsh/sessions/` 下会另有一份 worktree 键目录，用 `ls ~/.dsh/sessions | grep <worktree 关键词>` 确认。
+- **`--session <主仓会话文件>` 在 worktree 里可直接用；`--map --children <SID>` 在 worktree 键目录不存在时自动回退主仓根**：`retro_extract.py` 的会话根依次尝试 cwd、`git-common-dir` 的父目录、`--show-toplevel`，取首个有 `session-*` 的目录（worktree 内 cwd 键目录通常不存在，故落到主仓根；若上文所述 worktree 键目录存在，则以 cwd 的键目录为准）；`--map` / `--latest` / `--all` 走这个回退；`--session` 只认传入的路径、不会回退，故传主仓会话文件绝对路径（`$BASE/session-<id>/session.v4.jsonl.zstd` 或 `$BASE/<uuid>/session.v4.jsonl.zstd`，目录形态见下）。**不会自动回退的只有手拼的 `BASE` 与 `--session` 路径**——worktree 内一律用上面的主仓根公式或主仓绝对路径。
+- **按主仓根现场推导，不要手抄旧路径**：仓库目录换过 cwd，旧 cwd 的会话目录（如 `--home-ockham-projects-dztrader--`）可能仍在磁盘上、与新目录并存；按旧绝对路径手抄不会报错，只会静默读到旧会话、漏掉当前目录的新会话。
 - 同一 cwd 的会话共享一个父目录，**目录名两种形态并存，但前缀不是判据**——判据是 `session` 首事件的顶层字段（`origin` / `parentSession` / `delegationDepth`，见 §2；数量随会话增长而漂移，这里不写死）：
 
   | 目录名 | `session` 首事件 | 含义 |
@@ -122,8 +126,9 @@ digest 头部自描述：`retro_extract.py` 对带 `parentSession` / descriptor 
 提取器已沉淀为 [scripts/retro_extract.py](../../scripts/retro_extract.py)（只读、无 Python 第三方依赖，依赖 `zstd` CLI；2026-10-26 从临时脚本转正）：
 
 ```bash
-# 先按 §1 定义 BASE（本仓库）：
-BASE="$HOME/.dsh/sessions/--$(pwd -P | sed 's#^/##; s#/#-#g')--"
+# 先按 §1 定义 BASE（从主仓根推导，worktree 内同样适用）：
+MAIN_REPO="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+BASE="$HOME/.dsh/sessions/--$(printf '%s' "$MAIN_REPO" | sed 's#^/##; s#/#-#g')--"
 
 # 本 cwd 最新 `session-*` 目录（主会话或 origin=side 侧会话，见 §1）
 python3 scripts/retro_extract.py --latest
@@ -151,15 +156,18 @@ python3 scripts/retro_extract.py --session "$BASE/session-<session-id>/session.v
 
 **数据判据（下次别把 span 当耗时）**：会话的 `span = max(time) − min(time)` 包含轮间空档与人工应答，**不等于审查/执行耗时**——107 个带时间盒子会话的实测里，span 相对首轮墙钟会高估 **2.4×**。判据是**首轮墙钟**（`turn 1` 的 `turn_wall`）或 `--decompose` 的四分类，不是日志首尾差。
 
-读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）：
+读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）；**同一规则覆盖所有 >200 行的 `docs/` 文档，以及体积大 / 长行多的文档**（`docs/agents/flaky-tests.md` 仅 95 行但约 73 KB 且无编号节，按标题 `规则` / `登记表` 切）：
 
 ```bash
 python3 scripts/contract_slice.py sysmon §2.9              # 切一节（默认不含子节）
 python3 scripts/contract_slice.py sysmon §2.9 --children   # 含子节
 python3 scripts/contract_slice.py --list                   # 全部契约的编号标题（替代 grep '^##'）
+python3 scripts/contract_slice.py docs/agents/flaky-tests.md 规则    # docs 无编号节：按标题切
+python3 scripts/contract_slice.py docs/agents/flaky-tests.md 登记表
+python3 scripts/contract_slice.py docs/agents/flaky-tests.md --outline  # 先看标题
 ```
 
-未知契约/未知节号会 exit 1 并给候选（同父级下的兄弟节，而非全文件模糊匹配）；围栏代码块里的假标题不算节。
+未知契约/未知节号会 exit 1 并给候选（同父级下的兄弟节，而非全文件模糊匹配）；无编号小节按标题名切（全等 / 空白折叠 / 唯一前缀，`--outline` 列候选）；围栏代码块里的假标题不算节。
 
 找「今天有哪些主会话」时按 mtime 看 `session-*/` 并抽查首条 human 消息（Linux `find -printf`；路径含空格也安全）：
 
@@ -185,6 +193,21 @@ done < <(find "$BASE" -maxdepth 2 -path '*/session-*/session.v4.jsonl.zstd' -pri
 - **反向验证用 `DZ_EXPECT_RED=1` 标注**：拿旧代码跑一遍、确认新测试真的会红，是**有意取到的证据**，不是交付失败。命令前加 `DZ_EXPECT_RED=1`，条目仍进 digest 但带 `expected=expect-red`（#411 的「旧代码测试失败」就是这种）。不标注就只能靠人读 digest 判断。
 
 **手写 CI 轮询指标的口径**（#676 收窄调用形态，#1386 再区分轮询与一次性查询）：只数 bash/shell 工具的 `command` 里**真实调用形态**（`gh run list|view` / `gh pr checks` / `gh api … actions/runs`），先剥掉引号内文本——URL（`…/actions/runs/<id>`）、AGENTS 引文、复盘自己 grep 指标名的命令都不再计入（旧口径下 #656 报 19 而实际 gh 端点调用 5 次、#659 报 1 而实际 0 次）。#1386 起只有带**轮询证据**的调用才进 `hand-written CI polling`：命令含循环（`for` / `while`）、`sleep`、`--watch`、`--log`（含 `--log-failed`），或同一条命令多次调用 CI 端点，或同一会话内反复调用（≥2 个 CI 端点命令，同命令 ≥2 次亦然）。**一次性元数据/快照查询不计**（典型 `gh run view <id> --json … --jq …`，以及无轮询证据的单次 `gh run list` / `gh pr checks`），只保留在 `command patterns` 的端点原始计数里；`gh api … actions/runs` 单次直接调用仍计（#618 的量化对象），走 `wait-ci.sh` / `ci-log.sh` 的调用从不计入。
+
+### 4.3 判定命令独立、长输出保尾（#1393）
+
+**判定命令与计数单独一条 bash 调用，不与大文档转储拼在一起。** 宿主 bash 的输出超长时只保留尾部——#1393 实测一条输出达 64 KB 后被截尾，位于头部的 `git grep -n -F '<字面串>' -- . | head` 结果从上下文消失（截断虽打印 spill 文件路径，但没读它）；同一条调用还拼了约 73 KB 的 `sed -n '1,110p' docs/agents/flaky-tests.md`，于是 base `525bb434` 的 10 行精确命中 / 13 行变体命中被写成「0 命中」，票面范围错、PR 多判 `full`（#1385 / PR #1387）。
+
+```bash
+# 字面量 grep 与计数各跑一条（git grep 只扫版本控制内文件；.cache/ / build/ 用 read 或显式路径）
+git grep -n -F '<字面串>' -- .        # 逐行命中；不与 sed -n / cat / 大文档转储拼同一条 bash
+git grep -c -F '<字面串>' -- .        # 每文件计数（只列命中文件）
+git grep -l -F '<字面串>' -- .        # 命中文件清单
+git grep -F '<字面串>' -- . | wc -l   # 总行数（0 也打印数字，适合写进结论）
+```
+
+- **「0 命中 / 全仓为空」必须附可复核命令 + 计数**：结论里贴命令与实际输出（如 `git grep -F '<字面串>' -- . | wc -l` → `0`）并写明查询范围（`-- .` 只含版本控制内文件）；不写裸「现为 0 命中」。`git grep` 无命中退出码为 1（不是命令失败）；「没看到输出」不等于 0（可能被截断、可能 spill 没读）。**工具输出被截断并给出 spill 路径时用 `read` 工具补读**——`/tmp/dsh-spill-*` 跨调用仍在、`read` 可读，bash 里 `ls` / `grep` 看不到不代表文件失效。
+- **重要输出先控制行数或落 `.cache/`**：大文档不整份 dump，按节 / 标题用 `contract_slice.py` 取（见 §4 的 `flaky-tests.md` 示例）；长列表用 `git grep -l` / `wc -l` 计数替代逐行输出；确需全文就 `... > .cache/<票号>-grep.txt` 再用 `read` 读。
 
 ## 5. 其他取证源
 
