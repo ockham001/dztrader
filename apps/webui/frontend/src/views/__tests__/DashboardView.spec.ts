@@ -630,6 +630,12 @@ describe('DashboardView', () => {
       return Math.min(640, Math.max(64, Math.ceil(widest + 24)))
     }
 
+    /**
+     * #1369 起持仓 / 资金两表可排序列带共享列头排序按钮，表头元数据 `extraHeaderWidth` 预留
+     * 12px（按钮右侧指示器位）：oracle 用的字面值，独立于实现常量（不 import 被测模块）。
+     */
+    const SORT_HEADER_EXTRA_WIDTH = 12
+
     /** 表头列宽（px，来自 style.width；与 aria-valuenow / 数据单元格同源） */
     function headWidth(wrapper: DashboardWrapper, panel: Panel, key: string): number {
       return pxOf(wrapper.get(`[data-test="dashboard-${panel}-head-${key}"]`))
@@ -1626,16 +1632,17 @@ describe('DashboardView', () => {
 
         // 资金（两行 acc_a / acc_b；权益 1,234,567.89；出入金「入 +50,000.00 / 出 -1,234.50」）；#1232 账户是固定核心首列
         const flowText = '入 +50,000.00 / 出 -1,234.50'
-        expect(headWidth(w, 'funds', 'fundAccount')).toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b']))
+        expect(headWidth(w, 'funds', 'fundAccount'))
+          .toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b'], 0, SORT_HEADER_EXTRA_WIDTH))
         expect(headWidth(w, 'funds', 'fundAccount')).toBe(64)
         expect(headWidth(w, 'funds', 'status'))
-          .toBe(expectedAdaptiveWidth('状态', ['未启动', '未启动'], 64))
+          .toBe(expectedAdaptiveWidth('状态', ['未启动', '未启动'], 64, SORT_HEADER_EXTRA_WIDTH))
         expect(headWidth(w, 'funds', 'status')).toBe(88)
         expect(headWidth(w, 'funds', 'balance'))
-          .toBe(expectedAdaptiveWidth('权益', ['1,234,567.89', '1,234,567.89']))
+          .toBe(expectedAdaptiveWidth('权益', ['1,234,567.89', '1,234,567.89'], 0, SORT_HEADER_EXTRA_WIDTH))
         expect(headWidth(w, 'funds', 'balance')).toBe(96 + 24)
         expect(headWidth(w, 'funds', 'flow'))
-          .toBe(expectedAdaptiveWidth('出入金', [flowText, flowText]))
+          .toBe(expectedAdaptiveWidth('出入金', [flowText, flowText], 0, SORT_HEADER_EXTRA_WIDTH))
         expect(headWidth(w, 'funds', 'flow')).toBe(218 + 24)
 
         // 所有默认宽度（含固定核心首列）都落在自适应区间 64–640
@@ -2354,7 +2361,7 @@ describe('DashboardView', () => {
         ])
         expect(w.find('[data-test="dashboard-funds-head-account"]').exists()).toBe(false)
         expect(headWidth(w, 'funds', 'fundAccount'))
-          .toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b']))
+          .toBe(expectedAdaptiveWidth('账户', ['acc_a', 'acc_b'], 0, SORT_HEADER_EXTRA_WIDTH))
         expect(pxOf(w.get('[data-test="dashboard-funds-head-balance"]'))).toBe(200)
 
         // 列设置对话框仍列出全部可调列（旧偏好顺序保留），不含旧 / 新核心 key
@@ -2683,7 +2690,8 @@ describe('DashboardView', () => {
       it('恢复默认 + toast 撤销：恢复默认立即回默认（仅账户可见 / 顺序默认 / 宽度清空），撤销回到恢复前', async () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
         const w = await mountDashboard()
-        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', ['acc_a']))
+        expect(headWidth(w, 'positions', 'account'))
+          .toBe(expectedAdaptiveWidth('账户', ['acc_a'], 0, SORT_HEADER_EXTRA_WIDTH))
 
         await openSettings(w, 'positions')
         await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
@@ -2695,7 +2703,7 @@ describe('DashboardView', () => {
         expect(dialogColumnKeys()).toEqual(previousOrder)
         await closeSettings()
 
-        const defaultLongTotalWidth = expectedAdaptiveWidth('多总', ['2'])
+        const defaultLongTotalWidth = expectedAdaptiveWidth('多总', ['2'], 0, SORT_HEADER_EXTRA_WIDTH)
         await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
         await nextTick()
         const widerLongTotalWidth = defaultLongTotalWidth + COLUMN_WIDTH_STEP
@@ -2710,7 +2718,8 @@ describe('DashboardView', () => {
         expect(dialogColumnLabels()).toEqual([...POSITION_COLUMN_LABELS])
         expect(headKeys(w, 'positions')).toEqual(['account'])
         expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
-        expect(headWidth(w, 'positions', 'account')).toBe(expectedAdaptiveWidth('账户', ['acc_a']))
+        expect(headWidth(w, 'positions', 'account'))
+          .toBe(expectedAdaptiveWidth('账户', ['acc_a'], 0, SORT_HEADER_EXTRA_WIDTH))
         expect(stateMap()['dashboard:positions']).toMatchObject({
           version: TABLE_COLUMN_STATE_VERSION,
           order: [...POSITION_COLUMN_KEYS],
@@ -2743,7 +2752,7 @@ describe('DashboardView', () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
         const w = await mountDashboard()
         await flushPromises()
-        const adaptive = expectedAdaptiveWidth('多总', ['2'])
+        const adaptive = expectedAdaptiveWidth('多总', ['2'], 0, SORT_HEADER_EXTRA_WIDTH)
         // 表头「多总」26px + 24 内边距 = 50 → 64 下限
         expect(adaptive).toBe(64)
         await openSettings(w, 'positions')
@@ -2809,15 +2818,18 @@ describe('DashboardView', () => {
         expect(accountCell.attributes('title')).toBe('acc_a')
         expect(row.findAll('td')[4]!.attributes('data-test')).toBe('dashboard-positions-cell-account')
 
-        // 关键列按独立 oracle 断言（只按表头 + 行内容，无类型基线）
-        expect(headWidth(w, 'positions', 'longTotal')).toBe(expectedAdaptiveWidth('多总', ['5']))
-        // 表头 26 + 24 = 50 → 64 下限
+        // 关键列按独立 oracle 断言（只按表头 + 行内容 + 排序按钮 12px 预留，无类型基线）
+        expect(headWidth(w, 'positions', 'longTotal'))
+          .toBe(expectedAdaptiveWidth('多总', ['5'], 0, SORT_HEADER_EXTRA_WIDTH))
+        // 表头 26 + 12 + 24 = 62 → 64 下限
         expect(headWidth(w, 'positions', 'longTotal')).toBe(64)
-        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(expectedAdaptiveWidth('多开仓均价', ['3488.3']))
-        // 表头 5 汉字 65 + 24 = 89
-        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(89)
-        expect(headWidth(w, 'positions', 'shortPrice')).toBe(expectedAdaptiveWidth('空持仓均价', ['3500']))
-        expect(headWidth(w, 'positions', 'shortPrice')).toBe(89)
+        expect(headWidth(w, 'positions', 'longOpenPrice'))
+          .toBe(expectedAdaptiveWidth('多开仓均价', ['3488.3'], 0, SORT_HEADER_EXTRA_WIDTH))
+        // 表头 5 汉字 65 + 12 + 24 = 101
+        expect(headWidth(w, 'positions', 'longOpenPrice')).toBe(101)
+        expect(headWidth(w, 'positions', 'shortPrice'))
+          .toBe(expectedAdaptiveWidth('空持仓均价', ['3500'], 0, SORT_HEADER_EXTRA_WIDTH))
+        expect(headWidth(w, 'positions', 'shortPrice')).toBe(101)
 
         const allHeads = w.get('.dashboard-panel--position thead tr').findAll('th')
         expect(allHeads).toHaveLength(18)
@@ -2861,7 +2873,7 @@ describe('DashboardView', () => {
         await openSettings(w, 'positions')
         await togglePositionColumnsInDialog(['longTotal'])
         await closeSettings()
-        const expected = expectedAdaptiveWidth('多总', ['2', '123456789012345'])
+        const expected = expectedAdaptiveWidth('多总', ['2', '123456789012345'], 0, SORT_HEADER_EXTRA_WIDTH)
         expect(expected).toBe(144)
         expect(headWidth(w, 'positions', 'longTotal')).toBe(expected)
         expect(w.get('.dashboard-panel--position').text()).toContain('ag2601')
@@ -2899,7 +2911,7 @@ describe('DashboardView', () => {
         // 加宽只本地写，不上行
         vi.mocked(userPreferencesApi.put).mockClear()
         await closeSettings()
-        const adaptive = expectedAdaptiveWidth('多总', ['2'])
+        const adaptive = expectedAdaptiveWidth('多总', ['2'], 0, SORT_HEADER_EXTRA_WIDTH)
         await w.get('[data-test="dashboard-positions-resize-longTotal"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
@@ -2963,9 +2975,9 @@ describe('DashboardView', () => {
         strategyNet: 'position-row-strategy-net',
       }
 
-      /** 独立 oracle：按表头 + 行文本 + 显式 minWidth（复用 expectedAdaptiveWidth，不调用引擎新函数） */
+      /** 独立 oracle：按表头 + 行文本 + 显式 minWidth（复用 expectedAdaptiveWidth，不调用引擎新函数）；核心列同为可排序列，含 12px 排序按钮预留 */
       function expectedCoreWidth(key: CoreKey, values: readonly string[]): number {
-        return expectedAdaptiveWidth(CORE_LABELS[CORE_KEYS.indexOf(key)], values)
+        return expectedAdaptiveWidth(CORE_LABELS[CORE_KEYS.indexOf(key)], values, 0, SORT_HEADER_EXTRA_WIDTH)
       }
 
       function cssOf(el: RowWrapper): CSSStyleDeclaration {
@@ -3035,50 +3047,50 @@ describe('DashboardView', () => {
         expect(coreCell(row, 'accountNet').classes()).not.toContain('frozen')
         expect(coreCell(row, 'strategyNet').classes()).not.toContain('frozen')
 
-        // 默认自适应宽度（字面 + 独立 oracle）
+        // 默认自适应宽度（字面 + 独立 oracle；#1369 起表头 +12 排序按钮预留）
         const instrumentWidth = headWidth(w, 'positions', 'instrument')
-        // 表头「合约代码」52 / 值 'rb2601' 48 → max 52 + 24 = 76
-        expect(expectedCoreWidth('instrument', ['rb2601'])).toBe(76)
-        expect(instrumentWidth).toBe(76)
-        expect(pxOf(headOf(w, 'instrument'))).toBe(76)
-        expect(pxOf(coreCell(row, 'instrument'))).toBe(76)
-        // 表头「持仓差值」52 / 值 '0' 8 → max 52 + 24 = 76
-        expect(expectedCoreWidth('diff', ['0'])).toBe(76)
-        expect(headWidth(w, 'positions', 'diff')).toBe(76)
-        expect(pxOf(headOf(w, 'diff'))).toBe(76)
-        expect(pxOf(coreCell(row, 'diff'))).toBe(76)
+        // 表头「合约代码」52 + 12 / 值 'rb2601' 48 → max 64 + 24 = 88
+        expect(expectedCoreWidth('instrument', ['rb2601'])).toBe(88)
+        expect(instrumentWidth).toBe(88)
+        expect(pxOf(headOf(w, 'instrument'))).toBe(88)
+        expect(pxOf(coreCell(row, 'instrument'))).toBe(88)
+        // 表头「持仓差值」52 + 12 / 值 '0' 8 → max 64 + 24 = 88
+        expect(expectedCoreWidth('diff', ['0'])).toBe(88)
+        expect(headWidth(w, 'positions', 'diff')).toBe(88)
+        expect(pxOf(headOf(w, 'diff'))).toBe(88)
+        expect(pxOf(coreCell(row, 'diff'))).toBe(88)
         // 内联偏移变量：首列 0px、第二列 = 首列当前引擎宽；非冻结核心列不绑偏移变量
         expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
         expect(offsetOf(coreCell(row, 'instrument'))).toBe('0px')
-        expect(offsetOf(headOf(w, 'diff'))).toBe('76px')
-        expect(offsetOf(coreCell(row, 'diff'))).toBe('76px')
+        expect(offsetOf(headOf(w, 'diff'))).toBe('88px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('88px')
         expect(offsetOf(headOf(w, 'accountNet'))).toBe('')
         expect(offsetOf(coreCell(row, 'accountNet'))).toBe('')
         // 表头 title 为列标签
         expect(headOf(w, 'instrument').attributes('title')).toBe('合约代码')
         expect(headOf(w, 'diff').attributes('title')).toBe('持仓差值')
 
-        // 键盘加宽首列 +16：首列宽 92，第二列偏移变量立即等于新宽，第二列自身宽度不变
+        // 键盘加宽首列 +16：首列宽 104，第二列偏移变量立即等于新宽，第二列自身宽度不变
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
         const widened = instrumentWidth + COLUMN_WIDTH_STEP
-        expect(widened).toBe(92)
-        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
-        expect(pxOf(headOf(w, 'instrument'))).toBe(92)
-        expect(pxOf(coreCell(row, 'instrument'))).toBe(92)
+        expect(widened).toBe(104)
+        expect(headWidth(w, 'positions', 'instrument')).toBe(104)
+        expect(pxOf(headOf(w, 'instrument'))).toBe(104)
+        expect(pxOf(coreCell(row, 'instrument'))).toBe(104)
         expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
-        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
-        expect(offsetOf(coreCell(row, 'diff'))).toBe('92px')
-        expect(headWidth(w, 'positions', 'diff')).toBe(76)
-        expect(pxOf(headOf(w, 'diff'))).toBe(76)
+        expect(offsetOf(headOf(w, 'diff'))).toBe('104px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('104px')
+        expect(headWidth(w, 'positions', 'diff')).toBe(88)
+        expect(pxOf(headOf(w, 'diff'))).toBe(88)
         // sticky 类仍在
         expect(headOf(w, 'instrument').classes()).toContain('frozen')
         expect(headOf(w, 'diff').classes()).toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
         expect(coreCell(row, 'diff').classes()).toEqual(expect.arrayContaining(['frozen', 'frozen-last']))
         expect(coreCell(row, 'instrument').classes()).toContain('frozen')
         // aria-valuenow 与渲染宽同源
-        expect(w.get('[data-test="dashboard-positions-resize-instrument"]').attributes('aria-valuenow')).toBe('92')
-        expect(w.get('[data-test="dashboard-positions-resize-diff"]').attributes('aria-valuenow')).toBe('76')
+        expect(w.get('[data-test="dashboard-positions-resize-instrument"]').attributes('aria-valuenow')).toBe('104')
+        expect(w.get('[data-test="dashboard-positions-resize-diff"]').attributes('aria-valuenow')).toBe('88')
         w.unmount()
       })
 
@@ -3327,10 +3339,10 @@ describe('DashboardView', () => {
         const w = await mountDashboard()
         const row = w.get('[data-test="position-row"]')
         const expectations: Record<CoreKey, { values: string[]; width: number }> = {
-          instrument: { values: ['rb2601'], width: 76 },
-          diff: { values: ['0'], width: 76 },
-          accountNet: { values: ['+2'], width: 76 },
-          strategyNet: { values: ['+2'], width: 76 },
+          instrument: { values: ['rb2601'], width: 88 },
+          diff: { values: ['0'], width: 88 },
+          accountNet: { values: ['+2'], width: 88 },
+          strategyNet: { values: ['+2'], width: 88 },
         }
         for (const key of CORE_KEYS) {
           const expected = expectedCoreWidth(key, expectations[key]!.values)
@@ -3371,10 +3383,10 @@ describe('DashboardView', () => {
         await flushPromises()
         const row = w.get('[data-test="position-row"]')
         const expectedWidths: Record<CoreKey, number> = {
-          instrument: 92,
-          diff: 92,
-          accountNet: 92,
-          strategyNet: 92,
+          instrument: 104,
+          diff: 104,
+          accountNet: 104,
+          strategyNet: 104,
         }
         for (const key of CORE_KEYS) {
           const adaptive = headWidth(w, 'positions', key)
@@ -3391,7 +3403,7 @@ describe('DashboardView', () => {
           expect(userPreferencesApi.put).not.toHaveBeenCalled()
         }
         expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({
-          instrument: 92, diff: 92, accountNet: 92, strategyNet: 92,
+          instrument: 104, diff: 104, accountNet: 104, strategyNet: 104,
         })
 
         // ArrowLeft 收窄到覆盖下限 64（再按仍停在下限）
@@ -3403,8 +3415,8 @@ describe('DashboardView', () => {
         expect(headWidth(w, 'positions', 'diff')).toBe(64)
         expect((stateMap(':7')['dashboard:positions']!.widths as Record<string, number>).diff).toBe(64)
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
-        // 第二列自身覆盖 64 不影响其冻结偏移（仍等于首列有效宽 150）
-        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
+        // 第二列自身覆盖 64 不影响其冻结偏移（仍等于首列有效宽 104）
+        expect(offsetOf(headOf(w, 'diff'))).toBe('104px')
         w.unmount()
       })
 
@@ -3429,11 +3441,11 @@ describe('DashboardView', () => {
       it('覆盖优先且不随新数据变化；双击手柄恢复自适应按新数据重算，偏移变量跟随', async () => {
         mockMatchedPosition()
         const w = await mountDashboard()
-        expect(headWidth(w, 'positions', 'instrument')).toBe(76)
+        expect(headWidth(w, 'positions', 'instrument')).toBe(88)
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
-        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
-        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 92 })
+        expect(headWidth(w, 'positions', 'instrument')).toBe(104)
+        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 104 })
 
         const longInstrument = 'IF2601'.repeat(17)
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
@@ -3450,10 +3462,10 @@ describe('DashboardView', () => {
         await useTdPositionsStore().resetAndReload()
         await flushPromises()
         await nextTick()
-        // 覆盖优先：新数据自适应已到上限 640，但首列保持覆盖 92；第二列偏移跟随首列有效宽
-        expect(headWidth(w, 'positions', 'instrument')).toBe(92)
-        expect(offsetOf(headOf(w, 'diff'))).toBe('92px')
-        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 92 })
+        // 覆盖优先：新数据自适应已到上限 640，但首列保持覆盖 104；第二列偏移跟随首列有效宽
+        expect(headWidth(w, 'positions', 'instrument')).toBe(104)
+        expect(offsetOf(headOf(w, 'diff'))).toBe('104px')
+        expect(stateMap()['dashboard:positions']!.widths).toEqual({ instrument: 104 })
 
         // 双击手柄清覆盖 → 回到新数据自适应 640，偏移变量同步
         await w.get('[data-test="dashboard-positions-resize-instrument"]').trigger('dblclick')
@@ -3494,11 +3506,11 @@ describe('DashboardView', () => {
         await closeSettings()
 
         // 仅核心列（差值）覆盖：键盘 ArrowRight
-        expect(headWidth(w, 'positions', 'diff')).toBe(76)
+        expect(headWidth(w, 'positions', 'diff')).toBe(88)
         await w.get('[data-test="dashboard-positions-resize-diff"]').trigger('keydown', { key: 'ArrowRight' })
         await flushPromises()
-        expect(headWidth(w, 'positions', 'diff')).toBe(92)
-        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ diff: 92 })
+        expect(headWidth(w, 'positions', 'diff')).toBe(104)
+        expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({ diff: 104 })
         expect(userPreferencesApi.put).not.toHaveBeenCalled()
 
         // 只有核心列覆盖时「重置列宽」可用；点击清空核心覆盖
@@ -3507,7 +3519,7 @@ describe('DashboardView', () => {
         expect(resetButton.attributes('disabled')).toBeUndefined()
         await resetButton.trigger('click')
         await flushPromises()
-        expect(headWidth(w, 'positions', 'diff')).toBe(76)
+        expect(headWidth(w, 'positions', 'diff')).toBe(88)
         expect(stateMap(':7')['dashboard:positions']!.widths).toEqual({})
         // 顺序 / 显隐保留；核心列 key 始终不在 order / visible
         expect(headKeys(w, 'positions')).toEqual(['account', 'longTotal'])
@@ -3601,13 +3613,14 @@ describe('DashboardView', () => {
         const w = await mountDashboard()
         const row = w.get('[data-test="position-row"]')
         const keys = ['instrument', 'diff', 'accountNet', 'strategyNet', 'account'] as const
-        const expected = [76, 76, 76, 76, 64]
+        // #1369：4 核心列表头各 +12 排序按钮预留（76 → 88）；账户列仍由值宽 40 主导（64）
+        const expected = [88, 88, 88, 88, 64]
         expect(w.get('.dashboard-panel--position thead tr').findAll('th')).toHaveLength(5)
 
         const widths = keys.map(key => headWidth(w, 'positions', key))
         expect(widths).toEqual(expected)
-        // 4 × 76 + 64 = 368（工单里的「364」是算术笔误；账户名场景 434 = 368 + 66 与 per-column 值一致）
-        expect(widths.reduce((sum, width) => sum + width, 0)).toBe(368)
+        // 4 × 88 + 64 = 416（旧值 4 × 76 + 64 = 368；账户名场景 482 = 416 + 66 与 per-column 值一致）
+        expect(widths.reduce((sum, width) => sum + width, 0)).toBe(416)
         // 不再出现旧的类型基线渲染下限 134 / 120 / 120 / 120 / 134
         expect(widths).not.toEqual([134, 120, 120, 120, 134])
 
@@ -3624,12 +3637,12 @@ describe('DashboardView', () => {
         }
         // 固定核心列冻结偏移跟随首列新宽度（不写死旧下限 134px）
         expect(offsetOf(headOf(w, 'instrument'))).toBe('0px')
-        expect(offsetOf(headOf(w, 'diff'))).toBe('76px')
+        expect(offsetOf(headOf(w, 'diff'))).toBe('88px')
         expect(offsetOf(coreCell(row, 'instrument'))).toBe('0px')
-        expect(offsetOf(coreCell(row, 'diff'))).toBe('76px')
+        expect(offsetOf(coreCell(row, 'diff'))).toBe('88px')
         w.unmount()
 
-        // 账户展示名 simnow模拟-ocm：账户列 106 + 24 = 130，5 列合计 434
+        // 账户展示名 simnow模拟-ocm：账户列 106 + 24 = 130，5 列合计 482
         vi.mocked(tdApi.listAccounts).mockResolvedValue({
           available: true,
           accounts: [{
@@ -3640,10 +3653,945 @@ describe('DashboardView', () => {
         const w2 = await mountDashboard()
         const namedRow = w2.get('[data-test="position-row"]')
         const namedWidths = keys.map(key => headWidth(w2, 'positions', key))
-        expect(namedWidths).toEqual([76, 76, 76, 76, 130])
-        expect(namedWidths.reduce((sum, width) => sum + width, 0)).toBe(434)
+        expect(namedWidths).toEqual([88, 88, 88, 88, 130])
+        expect(namedWidths.reduce((sum, width) => sum + width, 0)).toBe(482)
         expect(cell(namedRow, 'positions', 'account').text()).toBe('simnow模拟-ocm')
-        expect(offsetOf(headOf(w2, 'diff'))).toBe('76px')
+        expect(offsetOf(headOf(w2, 'diff'))).toBe('88px')
+        w2.unmount()
+      })
+    })
+
+    // ===== #1369：仪表盘持仓 / 资金表行排序（共享 useTableRowSort + SortableColumnHeader）=====
+    describe('#1369 仪表盘持仓 / 资金表行排序', () => {
+      /** 行排序本地存储键（字面值，独立于实现常量；匿名无后缀 / 登录用户带 `:<user_id>`） */
+      const ROW_SORT_STORAGE_KEY = 'dztrader:table-row-sort:v1'
+      const POSITION_ALL_KEYS = [
+        'instrument', 'diff', 'accountNet', 'strategyNet', ...POSITION_COLUMN_KEYS,
+      ]
+      const FUNDS_ALL_KEYS = ['fundAccount', ...FUNDS_KEYS]
+
+      function positionRowEls(wrapper: DashboardWrapper): RowWrapper[] {
+        return wrapper.findAll('.dashboard-panel--position [data-test="position-row"]')
+      }
+
+      /** 持仓行 key 序列：`account_id|instrument_id`（DOM 顺序；首列为合约代码） */
+      function positionRowKeys(wrapper: DashboardWrapper): string[] {
+        return positionRowEls(wrapper).map(
+          row => `${row.attributes('data-account-id')}|${row.findAll('td')[0]!.text()}`,
+        )
+      }
+
+      /** 资金行 key 序列：`account_id`（DOM 顺序） */
+      function fundRowKeys(wrapper: DashboardWrapper): string[] {
+        return wrapper.findAll('[data-test="fund-row"]')
+          .map(row => row.attributes('data-account-id') ?? '')
+      }
+
+      function sortButton(
+        wrapper: DashboardWrapper,
+        panel: 'positions' | 'funds',
+        key: string,
+      ): RowWrapper {
+        return wrapper.get(`[data-test="dashboard-${panel}-sort-${key}"]`)
+      }
+
+      function sortIndicator(
+        wrapper: DashboardWrapper,
+        panel: 'positions' | 'funds',
+        key: string,
+      ): string {
+        return sortButton(wrapper, panel, key).get('.ds-sort-header__indicator').text()
+      }
+
+      function ariaSort(
+        wrapper: DashboardWrapper,
+        panel: 'positions' | 'funds',
+        key: string,
+      ): string | undefined {
+        return wrapper.get(`[data-test="dashboard-${panel}-head-${key}"]`).attributes('aria-sort')
+      }
+
+      async function clickSort(
+        wrapper: DashboardWrapper,
+        panel: 'positions' | 'funds',
+        key: string,
+      ): Promise<void> {
+        await sortButton(wrapper, panel, key).trigger('click')
+        await nextTick()
+      }
+
+      const rowSortStorage = (suffix = ''): Record<string, unknown> =>
+        JSON.parse(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}${suffix}`) ?? '{}')
+
+      /** 资金行登录态注入（进度 + 可选细状态）：与资金面板同一份 tdAccounts 行镜像 */
+      function applyFundLogin(
+        accountId: string,
+        progress: { min: number; max: number; current: number },
+        state: TdState = 'Ready',
+      ): void {
+        useProgressStore().applyProgress(accountId, progress)
+        useTdAccountsStore().applyTdStatus(accountId, {
+          account_id: accountId,
+          state,
+          date: '',
+          login_time: '',
+          progress_desc: '',
+          progress_min: progress.min,
+          progress_max: progress.max,
+          progress_current: progress.current,
+          settlement_unconfirmed: false,
+          last_error: null,
+          ext: {},
+        })
+      }
+
+      function mockAccounts(
+        ids: readonly string[],
+        names: Record<string, string> = {},
+      ): void {
+        vi.mocked(tdApi.listAccounts).mockResolvedValue({
+          available: true,
+          accounts: ids.map(accountId => ({
+            account_id: accountId,
+            account_name: names[accountId] ?? '',
+            gateway: 'dztd_ctp',
+            enabled: true,
+          })),
+        })
+      }
+
+      it('所有可排数据列（核心 + 可调，含默认隐藏的多空列）都有原生 button.ds-sort-header 入口且初始 aria-sort=none / 指示器为空；操作列无入口无 aria-sort', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a' }),
+        ]))
+        const w = await mountDashboard()
+        // 持仓展开 12 个默认隐藏的多空列 → 13 个可调列 + 4 个核心列全部渲染
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        await closeSettings()
+        expect(allHeadKeys(w, 'positions')).toEqual(POSITION_ALL_KEYS)
+        for (const key of POSITION_ALL_KEYS) {
+          const th = w.get(`[data-test="dashboard-positions-head-${key}"]`)
+          expect(th.attributes('aria-sort'), `positions/${key} aria-sort`).toBe('none')
+          const button = sortButton(w, 'positions', key)
+          expect(button.element.tagName, `positions/${key} 原生 button`).toBe('BUTTON')
+          expect(button.classes(), `positions/${key} 排序按钮类`).toContain('ds-sort-header')
+          expect(button.attributes('type'), `positions/${key} type`).toBe('button')
+          expect(button.attributes('title'), `positions/${key} title`).toBe('点击排序：升序 → 降序 → 默认')
+          expect(button.attributes('data-test'), `positions/${key} data-test`)
+            .toBe(`dashboard-positions-sort-${key}`)
+          expect(button.get('.ds-sort-header__indicator').text(), `positions/${key} 指示器初始为空`).toBe('')
+          // 排序按钮与列宽手柄同级（都是 th 的直接子节点），手柄不嵌在按钮里
+          expect(button.element.parentElement, `positions/${key} 按钮挂在 th 上`).toBe(th.element)
+          expect(button.find('.ds-col-resizer').exists()).toBe(false)
+          const resizer = th.get(`[data-test="dashboard-positions-resize-${key}"]`)
+          expect(resizer.element.parentElement, `positions/${key} 手柄挂在 th 上`).toBe(th.element)
+        }
+        // 管理员「操作」列不可排：无排序按钮、无 aria-sort
+        const opTh = w.get('.dashboard-panel--position thead th.dashboard-panel__op-col')
+        expect(opTh.attributes('aria-sort')).toBeUndefined()
+        expect(opTh.find('.ds-sort-header').exists()).toBe(false)
+        expect(opTh.findAll('button, input')).toHaveLength(0)
+
+        expect(allHeadKeys(w, 'funds')).toEqual(FUNDS_ALL_KEYS)
+        for (const key of FUNDS_ALL_KEYS) {
+          const th = w.get(`[data-test="dashboard-funds-head-${key}"]`)
+          expect(th.attributes('aria-sort'), `funds/${key} aria-sort`).toBe('none')
+          const button = sortButton(w, 'funds', key)
+          expect(button.element.tagName, `funds/${key} 原生 button`).toBe('BUTTON')
+          expect(button.classes(), `funds/${key} 排序按钮类`).toContain('ds-sort-header')
+          expect(button.attributes('type'), `funds/${key} type`).toBe('button')
+          expect(button.attributes('title'), `funds/${key} title`).toBe('点击排序：升序 → 降序 → 默认')
+          expect(button.attributes('data-test'), `funds/${key} data-test`)
+            .toBe(`dashboard-funds-sort-${key}`)
+          expect(button.get('.ds-sort-header__indicator').text(), `funds/${key} 指示器初始为空`).toBe('')
+          expect(button.element.parentElement, `funds/${key} 按钮挂在 th 上`).toBe(th.element)
+          expect(button.find('.ds-col-resizer').exists()).toBe(false)
+          const resizer = th.get(`[data-test="dashboard-funds-resize-${key}"]`)
+          expect(resizer.element.parentElement, `funds/${key} 手柄挂在 th 上`).toBe(th.element)
+        }
+        // 资金表无操作列：所有表头都是可排数据列
+        expect(w.findAll('.dashboard-panel--fund thead th')).toHaveLength(FUNDS_ALL_KEYS.length)
+        w.unmount()
+      })
+
+      it('三态循环：升序 → 降序 → 取消回默认；点另一列从升序开始且前一列 aria-sort 回 none', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+          account({ account_id: 'acc_c', balance: 200 }),
+        ]))
+        const w = await mountDashboard()
+
+        // 资金：默认 account_id 升序
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        expect(ariaSort(w, 'funds', 'balance')).toBe('none')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('')
+        await clickSort(w, 'funds', 'balance')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(ariaSort(w, 'funds', 'fundAccount')).toBe('none')
+        expect(ariaSort(w, 'funds', 'status')).toBe('none')
+        await clickSort(w, 'funds', 'balance')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('descending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▼')
+        expect(fundRowKeys(w)).toEqual(['acc_b', 'acc_c', 'acc_a'])
+        await clickSort(w, 'funds', 'balance')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('none')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        // 点另一列（fundAccount）从升序开始；前一列（balance）回 none / 指示器空
+        await clickSort(w, 'funds', 'balance')
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('none')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('')
+        expect(ariaSort(w, 'funds', 'fundAccount')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'fundAccount')).toBe('▲')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(ariaSort(w, 'funds', 'fundAccount')).toBe('none')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+        // 持仓：默认 (account, instrument) 升序 [ag, rb]；按 accountNet 升序 [rb(2), ag(5)]
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601'])
+        await clickSort(w, 'positions', 'accountNet')
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('ascending')
+        expect(sortIndicator(w, 'positions', 'accountNet')).toBe('▲')
+        expect(positionRowKeys(w)).toEqual(['acc_a|rb2601', 'acc_a|ag2601'])
+        await clickSort(w, 'positions', 'accountNet')
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('descending')
+        expect(sortIndicator(w, 'positions', 'accountNet')).toBe('▼')
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601'])
+        await clickSort(w, 'positions', 'accountNet')
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('none')
+        expect(sortIndicator(w, 'positions', 'accountNet')).toBe('')
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601'])
+        w.unmount()
+      })
+
+      it('点击区与列宽手柄分离：点排序按钮不改列宽 / 不启动拖拽；手柄 mousedown / click 不改排序状态', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+          account({ account_id: 'acc_c', balance: 200 }),
+        ]))
+        const w = await mountDashboard()
+
+        const fundWidth = headWidth(w, 'funds', 'balance')
+        await clickSort(w, 'funds', 'balance')
+        expect(headWidth(w, 'funds', 'balance')).toBe(fundWidth)
+        // 点排序按钮没有启动拖拽会话：此后移动鼠标不会改宽
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 500 }))
+        await nextTick()
+        expect(headWidth(w, 'funds', 'balance')).toBe(fundWidth)
+        expect(stateMap()['dashboard:funds']).toBeUndefined()
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+
+        const fundResizer = w.get('[data-test="dashboard-funds-resize-balance"]')
+        // 手柄 click：不改排序状态
+        await fundResizer.trigger('click')
+        await nextTick()
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        // 手柄 mousedown 开始拖拽（改宽），排序状态保持
+        fundResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
+        await nextTick()
+        expect(headWidth(w, 'funds', 'balance')).toBe(fundWidth + 40)
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+
+        // 持仓核心列同理：点排序按钮不改宽；手柄 mousedown / click 不改排序
+        const posWidth = headWidth(w, 'positions', 'diff')
+        await clickSort(w, 'positions', 'diff')
+        expect(headWidth(w, 'positions', 'diff')).toBe(posWidth)
+        expect(ariaSort(w, 'positions', 'diff')).toBe('ascending')
+        const posResizer = w.get('[data-test="dashboard-positions-resize-diff"]')
+        await posResizer.trigger('click')
+        await nextTick()
+        expect(ariaSort(w, 'positions', 'diff')).toBe('ascending')
+        posResizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 50, button: 0, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 60 }))
+        await nextTick()
+        // 拖拽改了列宽但排序方向 / 指示器不变
+        expect(ariaSort(w, 'positions', 'diff')).toBe('ascending')
+        expect(sortIndicator(w, 'positions', 'diff')).toBe('▲')
+        window.dispatchEvent(new MouseEvent('mouseup'))
+        await nextTick()
+        w.unmount()
+      })
+
+      it('排序只改行序：列顺序 / 显隐 / 列宽与列状态存储完全不变；固定核心列仍不在列设置里', async () => {
+        localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+          'dashboard:positions': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: [...POSITION_COLUMN_KEYS],
+            visible: ['account'],
+            widths: { instrument: 200 },
+          },
+          'dashboard:funds': {
+            version: TABLE_COLUMN_STATE_VERSION,
+            order: [...FUNDS_KEYS],
+            visible: [...FUNDS_KEYS],
+            widths: { balance: 180 },
+          },
+        }))
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+        ]))
+        // 差值：rb=+2 / ag=-4（升序 ag 在前）；差值为可排序键，避免全空值退到 tie-break
+        setAlertsPayload({
+          positions: [
+            alertsEntry({
+              account_id: 'acc_a', instrument_id: 'rb2601',
+              actual_net: 2, strategy_net: 4, position_diff: 2, status: 'mismatched',
+            }),
+            alertsEntry({
+              account_id: 'acc_b', instrument_id: 'ag2601',
+              actual_net: 5, strategy_net: 1, position_diff: -4, status: 'mismatched',
+            }),
+          ],
+        })
+        const w = await mountDashboard()
+
+        const styleSnapshot = (panel: 'positions' | 'funds'): string[] => {
+          const panelClass = panel === 'positions' ? 'position' : 'fund'
+          return w.findAll(`.dashboard-panel--${panelClass} thead th`)
+            .map(th => (th.element as HTMLElement).style.width)
+        }
+        const positionsOrderBefore = allHeadKeys(w, 'positions')
+        const fundsOrderBefore = allHeadKeys(w, 'funds')
+        const positionsWidthsBefore = styleSnapshot('positions')
+        const fundsWidthsBefore = styleSnapshot('funds')
+        const columnStateBefore = localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)
+        // 固定核心列仍不在列设置里（预置状态只含可调列）
+        expect(positionsOrderBefore).toEqual([
+          'instrument', 'diff', 'accountNet', 'strategyNet', 'account',
+        ])
+        expect(headWidth(w, 'positions', 'instrument')).toBe(200)
+        expect(headWidth(w, 'funds', 'balance')).toBe(180)
+        expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+
+        // 三项排序都改变行序
+        await clickSort(w, 'positions', 'instrument')
+        await clickSort(w, 'positions', 'diff')
+        await clickSort(w, 'funds', 'balance')
+        await clickSort(w, 'funds', 'balance') // 降序
+        expect(ariaSort(w, 'positions', 'diff')).toBe('ascending')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('descending')
+        expect(positionRowKeys(w)).toEqual(['acc_b|ag2601', 'acc_a|rb2601'])
+        expect(fundRowKeys(w)).toEqual(['acc_b', 'acc_a'])
+
+        // 列顺序 / 显隐 / 列宽 / 列状态存储完全不变
+        expect(allHeadKeys(w, 'positions')).toEqual(positionsOrderBefore)
+        expect(allHeadKeys(w, 'funds')).toEqual(fundsOrderBefore)
+        expect(styleSnapshot('positions')).toEqual(positionsWidthsBefore)
+        expect(styleSnapshot('funds')).toEqual(fundsWidthsBefore)
+        expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(columnStateBefore)
+        expect(w.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+        // 对话框顺序不变，固定核心列仍不进对话框
+        await openSettings(w, 'positions')
+        expect(dialogColumnKeys()).toEqual([...POSITION_COLUMN_KEYS])
+        for (const key of ['instrument', 'diff', 'accountNet', 'strategyNet', 'action']) {
+          expect(dialogColumnKeys()).not.toContain(key)
+        }
+        await closeSettings()
+        await openSettings(w, 'funds')
+        expect(dialogColumnKeys()).toEqual([...FUNDS_KEYS])
+        expect(dialogColumnKeys()).not.toContain('fundAccount')
+        await closeSettings()
+        w.unmount()
+      })
+
+      it('数值按数值排序（不是显示字符串）；空值 / 占位按空值升序最前、降序最后', async () => {
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 1000 }),
+          account({ account_id: 'acc_b', balance: 900 }),
+          emptyAccount({ account_id: 'acc_c' }),
+        ]))
+        const w = await mountDashboard()
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        // 显示文本：'1,000.00' vs '900.00'（字符串序会把 1,000 排在 900 前）；按数值 900 < 1000
+        expect(cell(fundRow(w, 'acc_a'), 'funds', 'balance').text()).toBe('1,000.00')
+        expect(cell(fundRow(w, 'acc_b'), 'funds', 'balance').text()).toBe('900.00')
+        expect(cell(fundRow(w, 'acc_c'), 'funds', 'balance').text()).toBe('—')
+        await clickSort(w, 'funds', 'balance')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        // 占位行（has_data:false）按空值最前，数值 900 < 1000
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+        await clickSort(w, 'funds', 'balance')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('descending')
+        // 空值降序最后
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        w.unmount()
+      })
+
+      it('资金数值列逐列映射与出入金文本（与显示同源）；切列从升序开始', async () => {
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({
+            account_id: 'acc_a', balance: 100, available: 300, frozen: 200, margin: 100,
+            commission: 300, withdraw_quota: 200, deposit: 50_000, withdraw: 1234.5,
+          }),
+          account({
+            account_id: 'acc_b', balance: 200, available: 100, frozen: 300, margin: 300,
+            commission: 200, withdraw_quota: 100, deposit: 900, withdraw: 0,
+          }),
+          account({
+            account_id: 'acc_c', balance: 300, available: 200, frozen: 100, margin: 200,
+            commission: 100, withdraw_quota: 300, deposit: 1000, withdraw: 2000,
+          }),
+        ]))
+        const w = await mountDashboard()
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        const cases = [
+          { key: 'balance', asc: ['acc_a', 'acc_b', 'acc_c'] },
+          { key: 'available', asc: ['acc_b', 'acc_c', 'acc_a'] },
+          { key: 'frozen', asc: ['acc_c', 'acc_a', 'acc_b'] },
+          { key: 'margin', asc: ['acc_a', 'acc_c', 'acc_b'] },
+          { key: 'commission', asc: ['acc_c', 'acc_b', 'acc_a'] },
+          { key: 'withdraw', asc: ['acc_b', 'acc_a', 'acc_c'] },
+        ] as const
+        for (const { key, asc } of cases) {
+          await clickSort(w, 'funds', key)
+          expect(ariaSort(w, 'funds', key), `${key} aria-sort`).toBe('ascending')
+          expect(sortIndicator(w, 'funds', key), `${key} indicator`).toBe('▲')
+          expect(fundRowKeys(w), `${key} asc`).toEqual([...asc])
+        }
+        // 出入金文本排序：'入 +1,000.00...' < '入 +50,000.00...' < '入 +900.00...'
+        expect(cell(fundRow(w, 'acc_a'), 'funds', 'flow').text())
+          .toBe('入 +50,000.00 / 出 -1,234.50')
+        await clickSort(w, 'funds', 'flow')
+        expect(ariaSort(w, 'funds', 'withdraw')).toBe('none')
+        expect(ariaSort(w, 'funds', 'flow')).toBe('ascending')
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_a', 'acc_b'])
+        w.unmount()
+      })
+
+      it('持仓核心数值列语义：账户净仓 / 差值 / 策略净仓（未知方向与未知状态按空值）', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 2, seq: 11 }),
+          position({ account_id: 'acc_a', instrument_id: 'cu2601', direction: 'Unknown', volume: 4, seq: 12 }),
+        ]))
+        setAlertsPayload({
+          positions: [
+            alertsEntry({
+              account_id: 'acc_a', instrument_id: 'rb2601', actual_net: 5, strategy_net: 3,
+              position_diff: 1, status: 'mismatched',
+            }),
+            alertsEntry({
+              account_id: 'acc_a', instrument_id: 'ag2601', actual_net: 2, strategy_net: 4,
+              position_diff: 5, status: 'mismatched',
+            }),
+            alertsEntry({
+              account_id: 'acc_a', instrument_id: 'cu2601', actual_net: null, strategy_net: 9,
+              position_diff: null, status: 'unknown',
+            }),
+          ],
+        })
+        const w = await mountDashboard()
+        const defaultOrder = ['acc_a|ag2601', 'acc_a|cu2601', 'acc_a|rb2601']
+        expect(positionRowKeys(w)).toEqual(defaultOrder)
+        // 未知方向行显示「未知」/「—」，排序按空值
+        const cuRow = positionRowEls(w).find(row => row.findAll('td')[0]!.text() === 'cu2601')!
+        expect(cuRow.get('[data-test="position-row-net"]').text()).toBe('未知')
+        expect(cuRow.get('[data-test="position-row-diff"]').text()).toBe('—')
+        expect(cuRow.get('[data-test="position-row-strategy-net"]').text()).toBe('—')
+        const cases = [
+          {
+            key: 'accountNet',
+            asc: ['acc_a|cu2601', 'acc_a|ag2601', 'acc_a|rb2601'],
+            desc: ['acc_a|rb2601', 'acc_a|ag2601', 'acc_a|cu2601'],
+          },
+          {
+            // 差值：rb=1 / ag=5，未知方向 cu 按空值
+            key: 'diff',
+            asc: ['acc_a|cu2601', 'acc_a|rb2601', 'acc_a|ag2601'],
+            desc: ['acc_a|ag2601', 'acc_a|rb2601', 'acc_a|cu2601'],
+          },
+          {
+            // 策略净仓：ag=4 / rb=3；status=unknown 的 cu 按空值（strategy_net=9 不参与）
+            key: 'strategyNet',
+            asc: ['acc_a|cu2601', 'acc_a|rb2601', 'acc_a|ag2601'],
+            desc: ['acc_a|ag2601', 'acc_a|rb2601', 'acc_a|cu2601'],
+          },
+        ] as const
+        for (const { key, asc, desc } of cases) {
+          await clickSort(w, 'positions', key)
+          expect(ariaSort(w, 'positions', key), `${key} asc aria`).toBe('ascending')
+          expect(positionRowKeys(w), `${key} asc`).toEqual([...asc])
+          await clickSort(w, 'positions', key)
+          expect(ariaSort(w, 'positions', key), `${key} desc aria`).toBe('descending')
+          expect(positionRowKeys(w), `${key} desc`).toEqual([...desc])
+          await clickSort(w, 'positions', key)
+          expect(positionRowKeys(w), `${key} cancel`).toEqual(defaultOrder)
+        }
+        w.unmount()
+      })
+
+      it('持仓 12 个多空列数值语义（合成行与缺失方向按空值）', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          // R = acc_a|rb2601：多 5 / 空 2
+          position({
+            account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long',
+            volume: 5, today_volume: 1, yd_volume: 4, frozen_volume: 0,
+            open_price: 3500, price: 3700, price_decimals: 0, seq: 10,
+          }),
+          position({
+            account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Short',
+            volume: 2, today_volume: 2, yd_volume: 0, frozen_volume: 1,
+            open_price: 3300, price: 3800, price_decimals: 0, seq: 11,
+          }),
+          // A = acc_b|ag2601：多 2 / 空 6
+          position({
+            account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Long',
+            volume: 2, today_volume: 3, yd_volume: 1, frozen_volume: 2,
+            open_price: 3600, price: 3400, price_decimals: 0, seq: 12,
+          }),
+          position({
+            account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Short',
+            volume: 6, today_volume: 1, yd_volume: 5, frozen_volume: 0,
+            open_price: 3200, price: 3900, price_decimals: 0, seq: 13,
+          }),
+        ]))
+        setAlertsPayload({
+          // C = acc_c|cu2601：合成行（group=null → 12 个多空列全部空值）
+          positions: [
+            alertsEntry({
+              account_id: 'acc_c', instrument_id: 'cu2601',
+              actual_net: 0, strategy_net: 0, position_diff: 0, status: 'matched',
+            }),
+          ],
+        })
+        const w = await mountDashboard()
+        await openSettings(w, 'positions')
+        await togglePositionColumnsInDialog(POSITION_DETAIL_KEYS)
+        await closeSettings()
+        const defaultOrder = [
+          'acc_a|rb2601', 'acc_b|ag2601', 'acc_c|cu2601',
+        ]
+        expect(positionRowKeys(w)).toEqual(defaultOrder)
+        // 每列：升序 = [空值合成行 C, ...非空行数值升序]；降序 = 反向且空值最后
+        const detailExpected: Record<string, readonly [string, string]> = {
+          longTotal: ['acc_b|ag2601', 'acc_a|rb2601'], // A:2 < R:5
+          longToday: ['acc_a|rb2601', 'acc_b|ag2601'], // R:1 < A:3
+          longYesterday: ['acc_b|ag2601', 'acc_a|rb2601'], // A:1 < R:4
+          longFrozen: ['acc_a|rb2601', 'acc_b|ag2601'], // R:0 < A:2
+          longOpenPrice: ['acc_a|rb2601', 'acc_b|ag2601'], // R:3500 < A:3600
+          longPrice: ['acc_b|ag2601', 'acc_a|rb2601'], // A:3400 < R:3700
+          shortTotal: ['acc_a|rb2601', 'acc_b|ag2601'], // R:2 < A:6
+          shortToday: ['acc_b|ag2601', 'acc_a|rb2601'], // A:1 < R:2
+          shortYesterday: ['acc_a|rb2601', 'acc_b|ag2601'], // R:0 < A:5
+          shortFrozen: ['acc_b|ag2601', 'acc_a|rb2601'], // A:0 < R:1
+          shortOpenPrice: ['acc_b|ag2601', 'acc_a|rb2601'], // A:3200 < R:3300
+          shortPrice: ['acc_a|rb2601', 'acc_b|ag2601'], // R:3800 < A:3900
+        }
+        for (const key of POSITION_DETAIL_KEYS) {
+          const [first, second] = detailExpected[key]!
+          await clickSort(w, 'positions', key)
+          expect(ariaSort(w, 'positions', key), `${key} asc aria`).toBe('ascending')
+          expect(positionRowKeys(w), `${key} asc`).toEqual(['acc_c|cu2601', first, second])
+          await clickSort(w, 'positions', key)
+          expect(ariaSort(w, 'positions', key), `${key} desc aria`).toBe('descending')
+          expect(positionRowKeys(w), `${key} desc`).toEqual([second, first, 'acc_c|cu2601'])
+          await clickSort(w, 'positions', key)
+          expect(positionRowKeys(w), `${key} cancel`).toEqual(defaultOrder)
+        }
+        w.unmount()
+      })
+
+      it('资金状态按状态机定义序排序：idle → indeterminate → loading → done → failed（不是展示文案字典序）', async () => {
+        const ids = ['acc_idle', 'acc_indeterminate', 'acc_loading', 'acc_done', 'acc_failed']
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+          ids.map(accountId => account({ account_id: accountId })),
+        ))
+        mockAccounts(ids)
+        applyFundLogin('acc_idle', { min: 0, max: 10, current: 0 })
+        applyFundLogin('acc_indeterminate', { min: 0, max: 0, current: 0 })
+        applyFundLogin('acc_loading', { min: 0, max: 10, current: 5 })
+        applyFundLogin('acc_done', { min: 0, max: 10, current: 10 })
+        applyFundLogin('acc_failed', { min: 0, max: 10, current: 5 }, 'LoginFailed')
+        const w = await mountDashboard()
+        // 默认 account_id 升序：done < failed < idle < indeterminate < loading
+        expect(fundRowKeys(w)).toEqual([
+          'acc_done', 'acc_failed', 'acc_idle', 'acc_indeterminate', 'acc_loading',
+        ])
+        await clickSort(w, 'funds', 'status')
+        expect(ariaSort(w, 'funds', 'status')).toBe('ascending')
+        expect(fundRowKeys(w)).toEqual([
+          'acc_idle', 'acc_indeterminate', 'acc_loading', 'acc_done', 'acc_failed',
+        ])
+        await clickSort(w, 'funds', 'status')
+        expect(ariaSort(w, 'funds', 'status')).toBe('descending')
+        expect(sortIndicator(w, 'funds', 'status')).toBe('▼')
+        expect(fundRowKeys(w)).toEqual([
+          'acc_failed', 'acc_done', 'acc_loading', 'acc_indeterminate', 'acc_idle',
+        ])
+        w.unmount()
+      })
+
+      it('文本按 UTF-8 码点序（非 UTF-16 码元序）：账户展示名排序与显示同源', async () => {
+        const FULLWIDTH_A = '\uFF21' // Ａ：码点 65313（UTF-16 0xFF21）
+        const GRIN = '\u{1F600}' // 😀：码点 128512（UTF-16 代理对 0xD83D 0xDE00）
+        mockAccounts(['acc_a', 'acc_b', 'acc_c'], {
+          acc_a: GRIN,
+          acc_b: FULLWIDTH_A,
+          acc_c: 'B',
+        })
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a' }),
+          account({ account_id: 'acc_b' }),
+          account({ account_id: 'acc_c' }),
+        ]))
+        const w = await mountDashboard()
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        expect(cell(fundRow(w, 'acc_a'), 'funds', 'fundAccount').text()).toBe(GRIN)
+        expect(cell(fundRow(w, 'acc_b'), 'funds', 'fundAccount').text()).toBe(FULLWIDTH_A)
+        await clickSort(w, 'funds', 'fundAccount')
+        // 码点升序：'B'(66) < 'Ａ'(65313) < '😀'(128512)；若用 JS '<'（UTF-16 码元）会把 😀(0xD83D) 排在 Ａ(0xFF21) 前
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        w.unmount()
+      })
+
+      it('本机持久化（匿名键）：写入 / 重新 mount 恢复 / 两表互不串台 / 取消清条目 / 不上行', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+          account({ account_id: 'acc_c', balance: 200 }),
+        ]))
+        const w = await mountDashboard()
+        await clickSort(w, 'funds', 'balance')
+        await clickSort(w, 'positions', 'instrument')
+        expect(rowSortStorage()).toEqual({
+          'dashboard:funds': { key: 'balance', dir: 'asc' },
+          'dashboard:positions': { key: 'instrument', dir: 'asc' },
+        })
+        expect(rowSortStorage()).not.toHaveProperty('dashboard:orders')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(positionRowKeys(w)).toEqual(['acc_b|ag2601', 'acc_a|rb2601'])
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        w.unmount()
+
+        // 重新 mount（刷新）：排序状态 / 指示器 / aria-sort / 行序恢复
+        const w2 = await mountDashboard()
+        expect(ariaSort(w2, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w2, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w2)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(ariaSort(w2, 'positions', 'instrument')).toBe('ascending')
+        expect(sortIndicator(w2, 'positions', 'instrument')).toBe('▲')
+        expect(positionRowKeys(w2)).toEqual(['acc_b|ag2601', 'acc_a|rb2601'])
+        // 两表互不串台：未排的列仍是 none
+        expect(ariaSort(w2, 'funds', 'fundAccount')).toBe('none')
+        expect(ariaSort(w2, 'positions', 'diff')).toBe('none')
+        // 取消持仓排序：只删 positions 条目，funds 条目保留
+        await clickSort(w2, 'positions', 'instrument')
+        await clickSort(w2, 'positions', 'instrument')
+        expect(ariaSort(w2, 'positions', 'instrument')).toBe('none')
+        expect(positionRowKeys(w2)).toEqual(['acc_a|rb2601', 'acc_b|ag2601'])
+        expect(rowSortStorage()).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        // 再取消资金：条目删空 → 整个存储键移除
+        await clickSort(w2, 'funds', 'balance')
+        await clickSort(w2, 'funds', 'balance')
+        expect(ariaSort(w2, 'funds', 'balance')).toBe('none')
+        expect(fundRowKeys(w2)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        w2.unmount()
+      })
+
+      it('排序持久化按用户隔离：loginAs(1) 写 :1，loginAs(2) 读不到上一用户排序，切回 1 恢复', async () => {
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+          account({ account_id: 'acc_c', balance: 200 }),
+        ]))
+        loginAs(1)
+        const w1 = await mountDashboard()
+        await clickSort(w1, 'funds', 'balance')
+        expect(fundRowKeys(w1)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(rowSortStorage(':1')).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+        expect(userPreferencesApi.put).not.toHaveBeenCalled()
+        w1.unmount()
+
+        loginAs(2)
+        const w2 = await mountDashboard()
+        expect(ariaSort(w2, 'funds', 'balance')).toBe('none')
+        expect(sortIndicator(w2, 'funds', 'balance')).toBe('')
+        expect(fundRowKeys(w2)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:2`)).toBeNull()
+        // 用户 2 点击排序写 :2，不覆盖用户 1 的条目
+        await clickSort(w2, 'funds', 'balance')
+        expect(rowSortStorage(':2')).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        expect(rowSortStorage(':1')).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        w2.unmount()
+
+        loginAs(1)
+        const w3 = await mountDashboard()
+        expect(ariaSort(w3, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w3, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w3)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        w3.unmount()
+      })
+
+      it('实时重排（资金）：按稳定列 fundAccount 排序时余额更新不移动；按可变列 balance 排序时立即归位', async () => {
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100, seq: 10 }),
+          account({ account_id: 'acc_b', balance: 200, seq: 11 }),
+          account({ account_id: 'acc_c', balance: 300, seq: 12 }),
+        ]))
+        const w = await mountDashboard()
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        // 按稳定列 fundAccount 升序：更新 acc_b 余额（非排序键）→ 行序不变
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        const store = useTdTradingAccountsStore()
+        store.applyTradingAccountEvent(account({ account_id: 'acc_b', balance: 900, seq: 20 }))
+        await nextTick()
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        expect(ariaSort(w, 'funds', 'fundAccount')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'fundAccount')).toBe('▲')
+        // 取消 fundAccount 排序，改按可变列 balance 升序
+        await clickSort(w, 'funds', 'fundAccount')
+        await clickSort(w, 'funds', 'fundAccount')
+        expect(ariaSort(w, 'funds', 'fundAccount')).toBe('none')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        await clickSort(w, 'funds', 'balance')
+        // 值：acc_a=100, acc_b=900, acc_c=300 → 升序 [acc_a, acc_c, acc_b]
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        // 更新 acc_a 余额 100 → 1000（seq 更大）→ 立即归位 [acc_c(300), acc_b(900), acc_a(1000)]
+        store.applyTradingAccountEvent(account({ account_id: 'acc_a', balance: 1000, seq: 21 }))
+        await nextTick()
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+        // 更新 acc_b 余额 900 → 40 → 立即归位 [acc_b(40), acc_c(300), acc_a(1000)]
+        store.applyTradingAccountEvent(account({ account_id: 'acc_b', balance: 40, seq: 22 }))
+        await nextTick()
+        expect(fundRowKeys(w)).toEqual(['acc_b', 'acc_c', 'acc_a'])
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▲')
+        w.unmount()
+      })
+
+      it('实时重排（持仓）：按稳定列 instrument 排序时成交量更新不移动；按可变列 accountNet 排序时立即归位', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Short', volume: 3, seq: 11 }),
+          position({ account_id: 'acc_b', instrument_id: 'cu2601', direction: 'Long', volume: 4, seq: 12 }),
+        ]))
+        const w = await mountDashboard()
+        // 默认 (account, instrument) 升序
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601', 'acc_b|cu2601'])
+        // 按稳定列 instrument 升序：ag(acc_a), cu(acc_b), rb(acc_a)
+        await clickSort(w, 'positions', 'instrument')
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_b|cu2601', 'acc_a|rb2601'])
+        const store = useTdPositionsStore()
+        // ag2601 空 3 → 9（同账户/同合约/同方向，seq 更大；排序键 instrument 未变）→ 行序不变
+        store.applyPositionEvent(position({
+          account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Short', volume: 9, seq: 20,
+        }))
+        await nextTick()
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_b|cu2601', 'acc_a|rb2601'])
+        expect(ariaSort(w, 'positions', 'instrument')).toBe('ascending')
+        expect(sortIndicator(w, 'positions', 'instrument')).toBe('▲')
+        // 切到可变列 accountNet（净仓 ag=-9, cu=4, rb=2）→ 升序 [ag, rb, cu]
+        await clickSort(w, 'positions', 'accountNet')
+        expect(ariaSort(w, 'positions', 'instrument')).toBe('none')
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('ascending')
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601', 'acc_b|cu2601'])
+        // rb2601 多 2 → 15（seq 21 > 10）→ 净仓 15；升序 [ag(-9), cu(4), rb(15)] 立即重排
+        store.applyPositionEvent(position({
+          account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 15, seq: 21,
+        }))
+        await nextTick()
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_b|cu2601', 'acc_a|rb2601'])
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('ascending')
+        w.unmount()
+      })
+
+      it('同值 tie-break：持仓按 account|instrument、资金按 account_id 恒升序（降序时也不反转）', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_b', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 12 }),
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 5, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 2, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_b', balance: 500 }),
+          account({ account_id: 'acc_a', balance: 500 }),
+          account({ account_id: 'acc_c', balance: 100 }),
+        ]))
+        const w = await mountDashboard()
+        // 持仓默认序：(account, instrument) 升序
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601', 'acc_b|ag2601'])
+        await clickSort(w, 'positions', 'accountNet')
+        // 升序：2 → acc_a|ag2601，同值 5 按合并键升序 [acc_a|rb2601, acc_b|ag2601]
+        expect(positionRowKeys(w)).toEqual(['acc_a|ag2601', 'acc_a|rb2601', 'acc_b|ag2601'])
+        await clickSort(w, 'positions', 'accountNet')
+        // 降序：同值 5 仍按合并键升序（不是反转成 acc_b|ag2601 在前），再是 2
+        expect(ariaSort(w, 'positions', 'accountNet')).toBe('descending')
+        expect(positionRowKeys(w)).toEqual(['acc_a|rb2601', 'acc_b|ag2601', 'acc_a|ag2601'])
+        // 资金默认 account_id 升序
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        await clickSort(w, 'funds', 'balance')
+        // 升序：100 → acc_c，同值 500 按 account_id 升序 acc_a, acc_b
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_a', 'acc_b'])
+        await clickSort(w, 'funds', 'balance')
+        // 降序：同值 500 仍按 account_id 升序 acc_a, acc_b，再是 acc_c(100)
+        expect(ariaSort(w, 'funds', 'balance')).toBe('descending')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        w.unmount()
+      })
+
+      it('未开启排序时默认行序不变；取消排序回同一默认序', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_b', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'zn2601', direction: 'Long', volume: 2, seq: 11 }),
+        ]))
+        setAlertsPayload({
+          positions: [
+            alertsEntry({
+              account_id: 'acc_b', instrument_id: 'rb2601',
+              actual_net: 2, strategy_net: 2, position_diff: 0, status: 'matched',
+            }),
+          ],
+        })
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_c', balance: 100, seq: 12 }),
+          account({ account_id: 'acc_a', balance: 300, seq: 10 }),
+          account({ account_id: 'acc_b', balance: 200, seq: 11 }),
+        ]))
+        const w = await mountDashboard()
+        // 默认序：持仓 (account, instrument) 升序；资金 account_id 升序（不是 REST 输入序）
+        const defaultPositionOrder = ['acc_a|zn2601', 'acc_b|rb2601']
+        const defaultFundOrder = ['acc_a', 'acc_b', 'acc_c']
+        expect(positionRowKeys(w)).toEqual(defaultPositionOrder)
+        expect(fundRowKeys(w)).toEqual(defaultFundOrder)
+        expect(ariaSort(w, 'positions', 'instrument')).toBe('none')
+        expect(ariaSort(w, 'positions', 'diff')).toBe('none')
+        expect(ariaSort(w, 'funds', 'balance')).toBe('none')
+        expect(w.find('.ds-sort-header--active').exists()).toBe(false)
+        expect(w.findAll('.ds-sort-header__indicator').map(el => el.text()).every(text => text === ''))
+          .toBe(true)
+        // 排序改变行序，取消后回同一默认序
+        await clickSort(w, 'positions', 'instrument')
+        expect(positionRowKeys(w)).toEqual(['acc_b|rb2601', 'acc_a|zn2601'])
+        await clickSort(w, 'positions', 'instrument')
+        expect(positionRowKeys(w)).toEqual(['acc_a|zn2601', 'acc_b|rb2601'])
+        await clickSort(w, 'positions', 'instrument')
+        expect(positionRowKeys(w)).toEqual(defaultPositionOrder)
+        await clickSort(w, 'funds', 'balance')
+        expect(fundRowKeys(w)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+        await clickSort(w, 'funds', 'balance')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+        await clickSort(w, 'funds', 'balance')
+        expect(fundRowKeys(w)).toEqual(defaultFundOrder)
+        w.unmount()
+      })
+
+      it('列定制兼容：排序不写进列状态对象；隐藏排序列 / 调整列顺序 / 列宽拖拽与重置不清排序；隐藏的多空列排序状态保留', async () => {
+        vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+          position({ account_id: 'acc_a', instrument_id: 'rb2601', direction: 'Long', volume: 2, seq: 10 }),
+          position({ account_id: 'acc_a', instrument_id: 'ag2601', direction: 'Long', volume: 5, seq: 11 }),
+        ]))
+        vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+          account({ account_id: 'acc_a', balance: 100 }),
+          account({ account_id: 'acc_b', balance: 300 }),
+          account({ account_id: 'acc_c', balance: 200 }),
+        ]))
+        const w = await mountDashboard()
+        // 资金按 balance 升序 → [acc_a(100), acc_c(200), acc_b(300)]
+        await clickSort(w, 'funds', 'balance')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        // 隐藏当前排序列 balance：行仍按 balance 排序、存储条目仍在、表头不渲染
+        await openSettings(w, 'funds')
+        await bodyDom().get('[data-test="td-column-visible-balance"]').trigger('change')
+        await nextTick()
+        expect(w.find('[data-test="dashboard-funds-head-balance"]').exists()).toBe(false)
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(rowSortStorage()).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        // 调整列顺序（margin 上移）：排序状态 / 行序不变
+        await bodyDom().get('[data-test="td-column-up-margin"]').trigger('click')
+        await nextTick()
+        expect(dialogColumnKeys()).toEqual([
+          'status', 'balance', 'available', 'margin', 'frozen', 'commission', 'withdraw', 'flow',
+        ])
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        expect(rowSortStorage()).toEqual({ 'dashboard:funds': { key: 'balance', dir: 'asc' } })
+        await closeSettings()
+        // 列状态对象只有列定制字段，不含行排序信息
+        const fundColumnState = stateMap()['dashboard:funds']!
+        expect(Object.keys(fundColumnState).sort()).toEqual(['order', 'version', 'visible', 'widths'])
+        expect(JSON.stringify(fundColumnState)).not.toContain('rowSort')
+        expect(JSON.stringify(fundColumnState)).not.toContain('"sort"')
+        // 重新显示 balance：aria-sort / 指示器恢复，行序不变
+        await openSettings(w, 'funds')
+        await bodyDom().get('[data-test="td-column-visible-balance"]').trigger('change')
+        await nextTick()
+        await closeSettings()
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(sortIndicator(w, 'funds', 'balance')).toBe('▲')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        // 列宽键盘覆盖 / 重置列宽不改排序
+        const widthBefore = headWidth(w, 'funds', 'available')
+        await w.get('[data-test="dashboard-funds-resize-available"]').trigger('keydown', { key: 'ArrowRight' })
+        await nextTick()
+        expect(headWidth(w, 'funds', 'available')).toBe(widthBefore + COLUMN_WIDTH_STEP)
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        await openSettings(w, 'funds')
+        await bodyDom().get('[data-test="td-column-reset-widths"]').trigger('click')
+        await nextTick()
+        await closeSettings()
+        expect(headWidth(w, 'funds', 'available')).toBe(widthBefore)
+        expect(ariaSort(w, 'funds', 'balance')).toBe('ascending')
+        expect(fundRowKeys(w)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+        w.unmount()
+
+        // 持仓：默认隐藏的多空列（longTotal）也计入 sortableKeys——持久化里的隐藏列排序在读取时保留
+        localStorage.setItem(ROW_SORT_STORAGE_KEY, JSON.stringify({
+          'dashboard:positions': { key: 'longTotal', dir: 'asc' },
+        }))
+        const w2 = await mountDashboard()
+        // rb2601 多 2 / ag2601 多 5；按 longTotal 升序：rb(2) 在前、ag(5) 在后；列默认隐藏
+        expect(w2.find('[data-test="dashboard-positions-head-longTotal"]').exists()).toBe(false)
+        expect(positionRowKeys(w2)).toEqual(['acc_a|rb2601', 'acc_a|ag2601'])
+        await openSettings(w2, 'positions')
+        await togglePositionColumnsInDialog(['longTotal'])
+        await closeSettings()
+        expect(ariaSort(w2, 'positions', 'longTotal')).toBe('ascending')
+        expect(sortIndicator(w2, 'positions', 'longTotal')).toBe('▲')
+        expect(positionRowKeys(w2)).toEqual(['acc_a|rb2601', 'acc_a|ag2601'])
+        const positionColumnState = stateMap()['dashboard:positions']!
+        expect(Object.keys(positionColumnState).sort()).toEqual(['order', 'version', 'visible', 'widths'])
         w2.unmount()
       })
     })
@@ -5261,10 +6209,17 @@ describe('DashboardView', () => {
       expect(headers).toEqual(['合约代码', '持仓差值', '账户净仓', '策略净仓', '账户', '操作'])
 
       // #1231：持仓表固定核心 4 列 + 可调列都带共享手柄（默认 4 核心 + 账户 = 5），操作 th 无手柄；
-      // 表头无按钮 / 输入框（无占位列）
+      // #1369：可排数据列的表头有且仅有一个共享排序按钮（原生 button.ds-sort-header），
+      // 操作列仍无按钮 / 输入框（无占位列）
       for (const th of w.findAll('.dashboard-panel--position thead th')) {
         const anchored = th.classes().includes('dashboard-panel__th')
-        expect(th.findAll('button, input')).toHaveLength(0)
+        if (anchored) {
+          const buttons = th.findAll('button, input')
+          expect(buttons).toHaveLength(1)
+          expect(buttons[0]!.classes()).toContain('ds-sort-header')
+        } else {
+          expect(th.findAll('button, input')).toHaveLength(0)
+        }
         expect(th.findAll('.ds-col-resizer')).toHaveLength(anchored ? 1 : 0)
       }
       const positionPanel = w.get('.dashboard-panel--position')

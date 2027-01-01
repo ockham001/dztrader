@@ -25,6 +25,7 @@
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import SortableColumnHeader from '@/components/shared/SortableColumnHeader.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
@@ -59,6 +60,11 @@ import {
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
 import { useTableColumnState } from '@/composables/useTableColumnState'
+import {
+  numberSortValue,
+  textSortValue,
+  useTableRowSort,
+} from '@/composables/useTableRowSort'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX,
@@ -323,6 +329,42 @@ const COLUMNS: TdListColumn[] = [
 
 /** 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台 */
 const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
+
+/**
+ * 行排序（#1369；共享实现 `useTableRowSort`）：10 个数据列全部可排，行首选择列是工具列
+ * （不在 COLUMNS 里，无排序入口）；按页面标识本机按用户持久化（与列状态同 pageId）；
+ * 只改行序，不改列顺序 / 显隐 / 列宽。
+ *
+ * 取值口径：`has_data:false` 是「无资金记录」——日期 / 全部金额 / 出入金都按空值（升序最前、
+ * 降序最后，与显示占位一致）；`null` 字段同样按空值；账户名称与出入金复用行内同一展示口径。
+ */
+const rowSort = useTableRowSort<TdTradingAccountRow>({
+  pageId: COLUMN_STATE_PAGE_ID,
+  sortableKeys: COLUMNS.map(column => column.key),
+  rows: () => rows.value,
+  tieBreakOf: row => row.account_id,
+  valueOf(row, key) {
+    switch (key) {
+      case 'date': return textSortValue(row.has_data ? row.date : null)
+      case 'account': return textSortValue(accountLabel(row.account_id))
+      case 'accountId': return textSortValue(row.account_id)
+      case 'balance': return numberSortValue(row.has_data ? row.balance : null)
+      case 'available': return numberSortValue(row.has_data ? row.available : null)
+      case 'frozen': return numberSortValue(row.has_data ? row.frozen : null)
+      case 'margin': return numberSortValue(row.has_data ? row.margin : null)
+      case 'commission': return numberSortValue(row.has_data ? row.commission : null)
+      case 'withdraw': return numberSortValue(row.has_data ? row.withdraw_quota : null)
+      case 'flow': return textSortValue(row.has_data ? fundFlow(row) : null)
+      default: return textSortValue(null)
+    }
+  },
+})
+
+/**
+ * 当前显示行序（组合式返回的只读 computed；模板顶层绑定自动解包）：未排序时原样返回源行
+ * 数组 `rows`（默认行序 / 渲染行为不变）；已排序时按当前值排序。
+ */
+const sortedRows = rowSort.sortedRows
 
 /**
  * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
@@ -596,8 +638,9 @@ watch(filterAccountOptions, options => {
         :class="{ 'td-funds__scroll--compact': (loading && rows.length === 0) || isEmpty }"
       >
         <div class="td-funds__grid">
-          <div class="td-funds__header">
-            <span class="td-fund__col td-fund__col--select">
+          <div class="td-funds__header" role="row">
+            <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）；工具列不可排（无排序入口、无 aria-sort） -->
+            <span class="td-fund__col td-fund__col--select" role="columnheader">
               <input
                 type="checkbox"
                 :checked="allSelected"
@@ -617,7 +660,14 @@ watch(filterAccountOptions, options => {
               :class="column.className"
               :style="columnStyleOf(column)"
               :title="column.label"
-            >{{ column.label }}<ColumnResizeHandle
+              role="columnheader"
+              :aria-sort="rowSort.ariaSortOf(column.key)"
+            ><SortableColumnHeader
+              :label="column.label"
+              :direction="rowSort.directionOf(column.key)"
+              :test-id="`td-funds-sort-${column.key}`"
+              @sort="rowSort.toggleSort(column.key)"
+            /><ColumnResizeHandle
               :label="column.label"
               :width="columnWidthOf(column)"
               :min="COLUMN_WIDTH_OVERRIDE_MIN"
@@ -632,7 +682,7 @@ watch(filterAccountOptions, options => {
           <div v-if="rows.length > 0" class="td-funds__body">
             <div class="td-funds__list">
               <div
-                v-for="row in rows"
+                v-for="row in sortedRows"
                 :key="row.account_id"
                 class="td-fund"
                 :data-account-id="row.account_id"

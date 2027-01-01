@@ -947,6 +947,23 @@ pre {
     .ds-col-resizer:focus-visible { border-right-color: var(--border-neutral-l3); background: var(--bg-overlay-l1); }
     .ds-table__cell-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* ── Column sort header (shared row sorting, #1369) ────────── */
+/* 行排序共享列头 UI（`components/shared/SortableColumnHeader.vue`；契约 rest §4「行排序」 /
+   DESIGN.md `Tables > Row sorting`）。按钮 = 排序触发区，与列宽手柄同级（不嵌套交互控件）；
+   右侧 16px 留给方向指示器（▲ / ▼，绝对定位在按钮右缘，不参与文本宽度），仪表盘表头经
+   列元数据 `extraHeaderWidth = SORT_HEADER_EXTRA_WIDTH` 把这段宽度计入默认列宽，交易数据
+   页表头列宽公式自带的 24px 内边距已覆盖。按钮继承列头字体 / 颜色 / 对齐 / text-transform
+   （UA 默认的 button 样式全部重置），焦点环保留 UA :focus-visible（不写 outline: none）。 */
+    .ds-sort-header { position: relative; display: block; width: 100%; min-width: 0; margin: 0; padding: 0 var(--spacer-16) 0 0; border: 0; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: inherit; white-space: nowrap; cursor: pointer; }
+    .ds-sort-header__label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ds-sort-header__indicator { position: absolute; top: 50%; right: 0; transform: translateY(-50%); font-size: var(--font-size-10); line-height: 1; color: var(--text-secondary); }
+    .ds-sort-header:hover,
+    .ds-sort-header:focus-visible { color: var(--text-default); }
+    .ds-sort-header--active,
+    .ds-sort-header--active:hover,
+    .ds-sort-header--active:focus-visible { color: var(--text-default); }
+    .ds-sort-header--active .ds-sort-header__indicator { color: var(--text-default); }
+
 /* ── Tabs ──────────────────────────────────────────────────── */
 /* ===== Tabs ===== */
     .ds-tabs { display: flex; gap: var(--spacer-24); border-bottom: 1px solid var(--border-neutral-l1); }

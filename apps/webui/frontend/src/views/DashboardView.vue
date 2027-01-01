@@ -51,17 +51,26 @@ import { useNotifyStore, type NotifyItem } from '@/stores/notify'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import SortableColumnHeader from '@/components/shared/SortableColumnHeader.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import { notifyMetaText } from '@/composables/notifyMeta'
 import {
   notifyCanExpand, notifyDisplayMessage, notifyExpandLabel, notifyRecentItems, notifyRecentSummary,
 } from '@/composables/notifyRecent'
 import { useTableColumnState } from '@/composables/useTableColumnState'
+import {
+  SORT_HEADER_EXTRA_WIDTH,
+  enumSortValue,
+  numberSortValue,
+  textSortValue,
+  useTableRowSort,
+} from '@/composables/useTableRowSort'
+import type { TableRowSortValue } from '@/composables/useTableRowSort'
 import { frozenColumnOffsetStyle, frozenColumnOffsets } from '@/composables/frozenColumns'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import { useTdColumnSettings } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import { statusIndicatorText } from '@/composables/statusIndicatorText'
+import { statusIndicatorState, statusIndicatorText } from '@/composables/statusIndicatorText'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX,
   COLUMN_WIDTH_OVERRIDE_MIN,
@@ -208,7 +217,13 @@ const POSITION_DETAIL_KEYS = [
 
 /** 持仓表 13 个可调列：账户在前，随后多 6 列与空 6 列（12 个多空列默认隐藏） */
 const POSITION_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code' },
+  {
+    key: 'account',
+    label: '账户',
+    className: 'cell-text cell-text--secondary',
+    kind: 'code',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
   ...TD_POSITION_DETAIL_COLUMNS.map((label, index): DashboardColumn => {
     const key = POSITION_DETAIL_KEYS[index]!
     return {
@@ -218,6 +233,7 @@ const POSITION_COLUMNS: readonly DashboardColumn[] = [
       headerClassName: 'position-detail-col',
       kind: key.endsWith('Price') ? 'real' : 'integer',
       defaultVisible: false,
+      extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
     }
   }),
 ]
@@ -234,24 +250,28 @@ const POSITION_INSTRUMENT_COLUMN: DashboardColumn = {
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
   cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const POSITION_DIFF_COLUMN: DashboardColumn = {
   key: 'diff',
   label: '持仓差值',
   className: 'cell-num',
   kind: 'integer',
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const POSITION_ACCOUNT_NET_COLUMN: DashboardColumn = {
   key: 'accountNet',
   label: '账户净仓',
   className: 'cell-num',
   kind: 'integer',
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const POSITION_STRATEGY_NET_COLUMN: DashboardColumn = {
   key: 'strategyNet',
   label: '策略净仓',
   className: 'cell-num',
   kind: 'integer',
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const POSITION_CORE_COLUMNS: readonly DashboardColumn[] = [
   POSITION_INSTRUMENT_COLUMN,
@@ -293,6 +313,80 @@ function positionCellText(row: DashboardPositionRow, column: DashboardColumn): C
     }
   }
 }
+
+// === 持仓表行排序（#1369；契约 rest §4「行排序」）===
+// 可排序列 = 固定核心 4 列 + 可调 13 列（含默认隐藏的 12 多空列：隐藏只影响渲染，排序状态仍保留）；
+// 管理员「操作」列不可排（不进 sortableKeys，无入口、无 aria-sort）。行集合取「隐藏匹配行」过滤后的
+// 可见行，再按当前值实时排序；未开启排序时原样返回可见行（默认行序不变）。同值恒按合并键
+// `account|instrument` 升序 tie-break（降序时也不反转）。
+
+/** 12 个多空列 → 方向明细字段（与 `POSITION_DETAIL_KEYS` / `TD_POSITION_DETAIL_COLUMNS` 逐项对应） */
+type PositionSideSortField =
+  | 'volume' | 'today_volume' | 'yd_volume' | 'frozen_volume' | 'open_price' | 'price'
+const POSITION_DETAIL_SORT_FIELDS: Readonly<Record<string, PositionSideSortField>> = {
+  longTotal: 'volume', longToday: 'today_volume', longYesterday: 'yd_volume',
+  longFrozen: 'frozen_volume', longOpenPrice: 'open_price', longPrice: 'price',
+  shortTotal: 'volume', shortToday: 'today_volume', shortYesterday: 'yd_volume',
+  shortFrozen: 'frozen_volume', shortOpenPrice: 'open_price', shortPrice: 'price',
+}
+
+/** 持仓表可排序列：4 核心 + 13 可调（含默认隐藏的 12 多空列）；「操作」列不在其中 */
+const POSITION_SORTABLE_KEYS: readonly string[] = [
+  ...POSITION_CORE_COLUMNS.map(column => column.key),
+  ...POSITION_COLUMNS.map(column => column.key),
+]
+
+/**
+ * 持仓列排序值（口径见 #1369）：
+ * - 文本：合约代码 / 账户展示名（与显示同源，改名即时生效）；
+ * - 差值：评估不可判定（unknown / unknown-direction）按空值，否则 `entry.position_diff`；
+ * - 账户净仓：实际行取 `group.netVolume`（未知方向显示「未知」按空值），合成行取 `accountNetValue`；
+ * - 策略净仓：`entry` 存在且非 `status=unknown` 时取 `entry.strategy_net`，否则空值；
+ * - 12 多空列：对应 `group.long/short` 的方向字段，合成行（无分组）或该方向缺失按空值；
+ * - 未知 key 兜底空文本（不抛、不抖动）。
+ */
+function positionSortValue(row: DashboardPositionRow, key: string): TableRowSortValue {
+  switch (key) {
+    case 'instrument':
+      return textSortValue(row.instrument_id)
+    case 'account':
+      return textSortValue(tdAccountsStore.displayName(row.account_id))
+    case 'diff':
+      return numberSortValue(
+        row.diffState === 'unknown' || row.diffState === 'unknown-direction'
+          ? null
+          : row.entry?.position_diff ?? null,
+      )
+    case 'accountNet':
+      if (row.kind === 'synthetic') return numberSortValue(row.accountNetValue)
+      return numberSortValue(
+        row.group?.hasUnknownDirection ? null : row.group?.netVolume ?? null,
+      )
+    case 'strategyNet':
+      return numberSortValue(
+        row.entry !== null && row.entry.status !== 'unknown' ? row.entry.strategy_net : null,
+      )
+    default: {
+      const field = POSITION_DETAIL_SORT_FIELDS[key]
+      if (field === undefined) return textSortValue(null)
+      const side = key.startsWith('long') ? row.group?.long : row.group?.short
+      return numberSortValue(side ? side[field] ?? null : null)
+    }
+  }
+}
+
+const positionRowSort = useTableRowSort<DashboardPositionRow>({
+  pageId: 'dashboard:positions',
+  sortableKeys: POSITION_SORTABLE_KEYS,
+  rows: () => visiblePositionRows.value,
+  valueOf: positionSortValue,
+  tieBreakOf: row => row.key,
+})
+
+/** 持仓表实际渲染行序：未开启排序时即 `visiblePositionRows`（原数组，默认序不变） */
+const sortedVisiblePositionRows = computed<readonly DashboardPositionRow[]>(
+  () => positionRowSort.sortedRows.value,
+)
 
 /**
  * 持仓表列状态（页面标识 dashboard:positions；与交易数据页、仪表盘资金 / 委托表偏好互不干扰）。
@@ -611,6 +705,7 @@ const FUND_CORE_COLUMN: DashboardColumn = {
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
   cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const FUND_CORE_COLUMNS: readonly DashboardColumn[] = [FUND_CORE_COLUMN]
 
@@ -618,15 +713,107 @@ const FUND_CORE_COLUMNS: readonly DashboardColumn[] = [FUND_CORE_COLUMN]
 const FUND_COLUMNS: readonly DashboardColumn[] = [
   // 状态列渲染 `StatusIndicator`（mini 徽章约 42px，loading 进度条 48px）：显式 minWidth
   // 是唯一列最小宽来源（列类型不参与宽度），保证控件不被挤压。
-  { key: 'status', label: '状态', className: 'cell-center', kind: 'integer', minWidth: 64 },
-  { key: 'balance', label: '权益', className: 'cell-num', kind: 'real' },
-  { key: 'available', label: '可用', className: 'cell-num', kind: 'real' },
-  { key: 'frozen', label: '冻结', className: 'cell-num', kind: 'real' },
-  { key: 'margin', label: '保证金', className: 'cell-num', kind: 'real' },
-  { key: 'commission', label: '手续费', className: 'cell-num', kind: 'real' },
-  { key: 'withdraw', label: '可取', className: 'cell-num', kind: 'real' },
-  { key: 'flow', label: '出入金', className: 'cell-num', kind: 'text' },
+  {
+    key: 'status',
+    label: '状态',
+    className: 'cell-center',
+    kind: 'integer',
+    minWidth: 64,
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'balance', label: '权益', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'available', label: '可用', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'frozen', label: '冻结', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'margin', label: '保证金', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'commission', label: '手续费', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'withdraw', label: '可取', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'flow', label: '出入金', className: 'cell-num', kind: 'text',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
 ]
+
+// === 资金表行排序（#1369；契约 rest §4「行排序」）===
+// 可排序列 = 固定核心首列「账户」+ 可调 8 列（资金表无操作列）；行集合 = `fundRowsView`
+// （账户范围每账户一行，含 has_data:false 占位行），WS/基线更新即按当前值实时重排；
+// 同值恒按 `account_id` 升序 tie-break（降序时也不反转）。
+
+/**
+ * 资金状态列排序序（**状态机定义序**，不是展示文案字典序）：未启动 / 未登录（idle）→
+ * 不确定进度（indeterminate）→ 登录中（loading）→ 已登录（done）→ 失败（failed）。
+ */
+const FUND_STATUS_SORT_ORDER = ['idle', 'indeterminate', 'loading', 'done', 'failed'] as const
+
+/** 资金表可排序列：核心首列 `fundAccount` + 可调 8 列 */
+const FUND_SORTABLE_KEYS: readonly string[] = [
+  FUND_CORE_COLUMN.key,
+  ...FUND_COLUMNS.map(column => column.key),
+]
+
+/**
+ * 资金列排序值（口径见 #1369）：
+ * - 账户：展示名（与显示同源，改名即时生效）；
+ * - 状态：登录态经 `statusIndicatorState` 按定义序枚举；
+ * - 金额列：`has_data:false` 的占位行与 null 值按空值（占位「—」升序最前、降序最后），
+ *   数值按数值而不是格式化字符串；
+ * - 出入金：与显示同源的 `formatDepositWithdraw` 文本，占位行按空值；
+ * - 未知 key 兜底空文本。
+ */
+function fundSortValue(row: FundPanelRow, key: string): TableRowSortValue {
+  switch (key) {
+    case 'fundAccount':
+      return textSortValue(tdAccountsStore.displayName(row.account_id))
+    case 'status':
+      return enumSortValue(statusIndicatorState(row.login), FUND_STATUS_SORT_ORDER)
+    case 'balance':
+      return numberSortValue(row.has_data ? row.balance : null)
+    case 'available':
+      return numberSortValue(row.has_data ? row.available : null)
+    case 'frozen':
+      return numberSortValue(row.has_data ? row.frozen : null)
+    case 'margin':
+      return numberSortValue(row.has_data ? row.margin : null)
+    case 'commission':
+      return numberSortValue(row.has_data ? row.commission : null)
+    case 'withdraw':
+      return numberSortValue(row.has_data ? row.withdraw_quota : null)
+    case 'flow':
+      return textSortValue(
+        row.has_data ? formatDepositWithdraw(row.deposit, row.withdraw) : null,
+      )
+    default:
+      return textSortValue(null)
+  }
+}
+
+const fundRowSort = useTableRowSort<FundPanelRow>({
+  pageId: 'dashboard:funds',
+  sortableKeys: FUND_SORTABLE_KEYS,
+  rows: () => fundRowsView.value,
+  valueOf: fundSortValue,
+  tieBreakOf: row => row.account_id,
+})
+
+/** 资金表实际渲染行序：未开启排序时即 `fundRowsView`（原数组，默认序不变） */
+const sortedFundRows = computed<readonly FundPanelRow[]>(() => fundRowSort.sortedRows.value)
 
 /** 资金表列状态（页面标识 dashboard:funds；与交易数据页四表、委托表的偏好互不干扰） */
 const fundColumnState = useTableColumnState<DashboardColumn, FundPanelRow>({
@@ -1556,8 +1743,16 @@ onUnmounted(() => {
                     :style="positionCoreColumnStyle(POSITION_INSTRUMENT_COLUMN)"
                     :title="POSITION_INSTRUMENT_COLUMN.label"
                     data-test="dashboard-positions-head-instrument"
+                    :aria-sort="positionRowSort.ariaSortOf('instrument')"
                   >
-                    <TableTextCell :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)">{{ POSITION_INSTRUMENT_COLUMN.label }}</TableTextCell>
+                    <SortableColumnHeader
+                      :label="POSITION_INSTRUMENT_COLUMN.label"
+                      :direction="positionRowSort.directionOf('instrument')"
+                      test-id="dashboard-positions-sort-instrument"
+                      @sort="positionRowSort.toggleSort('instrument')"
+                    >
+                      <TableTextCell :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)">{{ POSITION_INSTRUMENT_COLUMN.label }}</TableTextCell>
+                    </SortableColumnHeader>
                     <ColumnResizeHandle
                       :label="POSITION_INSTRUMENT_COLUMN.label"
                       :width="positionColumnWidthOf(POSITION_INSTRUMENT_COLUMN)"
@@ -1574,8 +1769,16 @@ onUnmounted(() => {
                     :style="positionCoreColumnStyle(POSITION_DIFF_COLUMN)"
                     :title="POSITION_DIFF_COLUMN.label"
                     data-test="dashboard-positions-head-diff"
+                    :aria-sort="positionRowSort.ariaSortOf('diff')"
                   >
-                    <TableTextCell :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)">{{ POSITION_DIFF_COLUMN.label }}</TableTextCell>
+                    <SortableColumnHeader
+                      :label="POSITION_DIFF_COLUMN.label"
+                      :direction="positionRowSort.directionOf('diff')"
+                      test-id="dashboard-positions-sort-diff"
+                      @sort="positionRowSort.toggleSort('diff')"
+                    >
+                      <TableTextCell :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)">{{ POSITION_DIFF_COLUMN.label }}</TableTextCell>
+                    </SortableColumnHeader>
                     <ColumnResizeHandle
                       :label="POSITION_DIFF_COLUMN.label"
                       :width="positionColumnWidthOf(POSITION_DIFF_COLUMN)"
@@ -1592,8 +1795,16 @@ onUnmounted(() => {
                     :style="positionCoreColumnStyle(POSITION_ACCOUNT_NET_COLUMN)"
                     :title="POSITION_ACCOUNT_NET_COLUMN.label"
                     data-test="dashboard-positions-head-accountNet"
+                    :aria-sort="positionRowSort.ariaSortOf('accountNet')"
                   >
-                    <TableTextCell :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)">{{ POSITION_ACCOUNT_NET_COLUMN.label }}</TableTextCell>
+                    <SortableColumnHeader
+                      :label="POSITION_ACCOUNT_NET_COLUMN.label"
+                      :direction="positionRowSort.directionOf('accountNet')"
+                      test-id="dashboard-positions-sort-accountNet"
+                      @sort="positionRowSort.toggleSort('accountNet')"
+                    >
+                      <TableTextCell :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)">{{ POSITION_ACCOUNT_NET_COLUMN.label }}</TableTextCell>
+                    </SortableColumnHeader>
                     <ColumnResizeHandle
                       :label="POSITION_ACCOUNT_NET_COLUMN.label"
                       :width="positionColumnWidthOf(POSITION_ACCOUNT_NET_COLUMN)"
@@ -1610,8 +1821,16 @@ onUnmounted(() => {
                     :style="positionCoreColumnStyle(POSITION_STRATEGY_NET_COLUMN)"
                     :title="POSITION_STRATEGY_NET_COLUMN.label"
                     data-test="dashboard-positions-head-strategyNet"
+                    :aria-sort="positionRowSort.ariaSortOf('strategyNet')"
                   >
-                    <TableTextCell :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)">{{ POSITION_STRATEGY_NET_COLUMN.label }}</TableTextCell>
+                    <SortableColumnHeader
+                      :label="POSITION_STRATEGY_NET_COLUMN.label"
+                      :direction="positionRowSort.directionOf('strategyNet')"
+                      test-id="dashboard-positions-sort-strategyNet"
+                      @sort="positionRowSort.toggleSort('strategyNet')"
+                    >
+                      <TableTextCell :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)">{{ POSITION_STRATEGY_NET_COLUMN.label }}</TableTextCell>
+                    </SortableColumnHeader>
                     <ColumnResizeHandle
                       :label="POSITION_STRATEGY_NET_COLUMN.label"
                       :width="positionColumnWidthOf(POSITION_STRATEGY_NET_COLUMN)"
@@ -1630,8 +1849,16 @@ onUnmounted(() => {
                     :style="positionColumnStyleOf(column)"
                     :data-test="`dashboard-positions-head-${column.key}`"
                     :title="column.label"
+                    :aria-sort="positionRowSort.ariaSortOf(column.key)"
                   >
-                    <TableTextCell :width="positionColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                    <SortableColumnHeader
+                      :label="column.label"
+                      :direction="positionRowSort.directionOf(column.key)"
+                      :test-id="`dashboard-positions-sort-${column.key}`"
+                      @sort="positionRowSort.toggleSort(column.key)"
+                    >
+                      <TableTextCell :width="positionColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                    </SortableColumnHeader>
                     <ColumnResizeHandle
                       :label="column.label"
                       :width="positionColumnWidthOf(column)"
@@ -1655,7 +1882,7 @@ onUnmounted(() => {
                      键盘等效由 tabindex + Enter 提供，另有无障碍按钮（行内「下单」）。 -->
                 <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「下单」按钮共同提供（#549 user story 18） -->
                 <tr
-                  v-for="row in visiblePositionRows"
+                  v-for="row in sortedVisiblePositionRows"
                   :key="row.key"
                   :class="{ 'dashboard-row--offline': !isAccountReady(row.account_id, positionsStore.onlineAccounts) }"
                   :data-account-id="row.account_id"
@@ -1838,8 +2065,16 @@ onUnmounted(() => {
                       :style="fundColumnStyleOf(FUND_CORE_COLUMN)"
                       :title="FUND_CORE_COLUMN.label"
                       data-test="dashboard-funds-head-fundAccount"
+                      :aria-sort="fundRowSort.ariaSortOf('fundAccount')"
                     >
-                      <TableTextCell :width="fundColumnWidthOf(FUND_CORE_COLUMN)">{{ FUND_CORE_COLUMN.label }}</TableTextCell>
+                      <SortableColumnHeader
+                        :label="FUND_CORE_COLUMN.label"
+                        :direction="fundRowSort.directionOf('fundAccount')"
+                        test-id="dashboard-funds-sort-fundAccount"
+                        @sort="fundRowSort.toggleSort('fundAccount')"
+                      >
+                        <TableTextCell :width="fundColumnWidthOf(FUND_CORE_COLUMN)">{{ FUND_CORE_COLUMN.label }}</TableTextCell>
+                      </SortableColumnHeader>
                       <ColumnResizeHandle
                         :label="FUND_CORE_COLUMN.label"
                         :width="fundColumnWidthOf(FUND_CORE_COLUMN)"
@@ -1858,8 +2093,16 @@ onUnmounted(() => {
                       :style="fundColumnStyleOf(column)"
                       :data-test="`dashboard-funds-head-${column.key}`"
                       :title="column.label"
+                      :aria-sort="fundRowSort.ariaSortOf(column.key)"
                     >
-                      <TableTextCell :width="fundColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                      <SortableColumnHeader
+                        :label="column.label"
+                        :direction="fundRowSort.directionOf(column.key)"
+                        :test-id="`dashboard-funds-sort-${column.key}`"
+                        @sort="fundRowSort.toggleSort(column.key)"
+                      >
+                        <TableTextCell :width="fundColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                      </SortableColumnHeader>
                       <ColumnResizeHandle
                         :label="column.label"
                         :width="fundColumnWidthOf(column)"
@@ -1878,7 +2121,7 @@ onUnmounted(() => {
                        占位行）；无记录行的金额显示占位、title 说明原因——不用 0 冒充「无资金
                        记录」（契约 webui-ws §5 第 13 条）。#792：离线行只弱化样式，不加状态标记。 -->
                   <tr
-                    v-for="row in fundRowsView"
+                    v-for="row in sortedFundRows"
                     :key="row.account_id"
                     :class="{ 'dashboard-row--offline': !row.ready }"
                     data-test="fund-row"
