@@ -102,7 +102,10 @@ class CheckSyntaxTest(unittest.TestCase):
         self.write_db()
 
     def run_checker(self, *args: str) -> subprocess.CompletedProcess:
-        argv = [sys.executable, str(CHECKER), "--root", str(self.root), *args]
+        return self.run_checker_at_root(self.root, *args)
+
+    def run_checker_at_root(self, root: Path, *args: str) -> subprocess.CompletedProcess:
+        argv = [sys.executable, str(CHECKER), "--root", str(root), *args]
         return subprocess.run(argv, capture_output=True, text=True,
                               cwd=str(REPO_ROOT), timeout=120)
 
@@ -239,6 +242,58 @@ class CheckSyntaxTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("compile_commands.json", result.stderr)
         self.assertNotIn("checked=", result.stdout)
+
+    def test_explicit_compile_commands_missing_returns_two(self) -> None:
+        self.setup_repo({"ok.cpp": "int answer() { return 42; }\n"})
+        result = self.run_checker(
+            "--compile-commands", str(self.root / "no_such_db.json"), "ok.cpp")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("compile_commands.json", result.stderr)
+        self.assertNotIn("checked=", result.stdout)
+
+    def test_root_not_a_directory_returns_two(self) -> None:
+        result = self.run_checker_at_root(self.root / "missing_root", "ok.cpp")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("not a directory", result.stderr)
+        self.assertNotIn("checked=", result.stdout)
+
+    def test_outside_root_path_returns_two(self) -> None:
+        self.setup_repo({"ok.cpp": "int answer() { return 42; }\n"})
+        with tempfile.TemporaryDirectory(prefix="syntax-outside-") as other:
+            outside = Path(other) / "outside.cpp"
+            outside.write_text("int answer() { return 42; }\n")
+            result = self.run_checker(str(outside))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("outside --root", result.stderr)
+        self.assertNotIn("checked=", result.stdout)
+
+    def test_missing_compile_directory_returns_two(self) -> None:
+        self.setup_repo({"ok.cpp": "int answer() { return 42; }\n"})
+        self.entries[0]["directory"] = str(self.root / "missing_dir")
+        self.write_db()
+        result = self.run_checker("ok.cpp")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("compile directory not found", result.stderr)
+        self.assertNotIn("checked=", result.stdout)
+
+    def test_include_and_define_flags_preserved(self) -> None:
+        """`-I` 与 `-D` 也必须原样透传：缺任一，本 TU 都无法通过。"""
+        include_dir = self.root / "include"
+        self.write_tu("include/answer.h", "inline int answer() { return 42; }\n")
+        self.write_tu(
+            "src/use.cpp",
+            '#include "answer.h"\n'
+            "#ifndef MY_DEFINE_1361\n"
+            "#error missing_define_1361\n"
+            "#endif\n"
+            "int use() { return answer(); }\n",
+        )
+        self.add_entry(self.root / "src/use.cpp",
+                       flags=f"-I{include_dir} -DMY_DEFINE_1361=1")
+        self.write_db()
+        result = self.run_checker("src/use.cpp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("syntax: OK", result.stdout)
 
     def test_missing_file_returns_two(self) -> None:
         self.setup_repo({"ok.cpp": "int answer() { return 42; }\n"})
