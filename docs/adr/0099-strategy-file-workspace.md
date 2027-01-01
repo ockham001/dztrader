@@ -67,3 +67,22 @@ Accepted（2026-12-30，spec #1302 设计会话；用户逐条拍板）。部分
 - **恢复（`POST /files/restore`）**：body `{backup_id, target?}`（`backup_id` 正整数、`target` 可选 string）；`target` 缺省用备份 `original_path`，根外登记路径以 `kind:<key>` / `logs:<name>` 走 `resolve_strategy_backup_target_path` 按登记位置解析；`target` 空串 / 非法 400 `invalid_path`（越界 403 `file_forbidden`）；目标已存在 409 `file_exists`；仅 writable 409 `strategy_read_only`；登记配置目标复用配置门禁 409 `restart_pending`（优先）/ `strategy_running`；备份不存在或非 `active` 404 `file_not_found`；恢复前校验 `active`、重算 `size` + `sha256` 与元数据一致，缺失 / 失配 / 写失败 500 `file_write_failed`；原子恢复（目标同目录唯一 `.dzweb-restore-*` 临时项 copy 后 rename，保留权限位）成功后 `mark_strategy_file_backup_restored` 置 `state=restored` + `restored_at` 并删除备份内容（保留元数据；删除失败只 WARN），写审计 `restore` ok（`size` / `sha256` 取备份元数据）；失败同样写审计；200 `{ok:true, path}` 为目标审计标签。
 - **保留、维护与临时文件**：`StrategyFileRetentionConfig`（`max_versions_per_file` / `version_retention_days` / `audit_retention_days`）由 `main.cpp` 从 `webui.json` 的 `strategy_files` 段注入，`webui.json` 5 字段（`max_versions_per_file` 默认 5 / 0..100、`version_retention_days` 默认 30 / 1..3650、`audit_retention_days` 默认 90 / 1..3650，加既有 2 字段）全部 `generate_default_config` 写出；`StrategyFileMaintenance` 线程随 `main.cpp` 启动即跑一次、之后每 10 分钟低频执行（`main.cpp` 在 `drogon::app().run()` 返回后显式 `stop()`，`StrategyCtrl` 析构也会 stop）：清理过期审计行；过期备份（`kind=version` 与 `kind=trash` 均受 `version_retention_days` 约束）与超量版本先删内容再标 `purged`（保留元数据）；备份区与各策略工作区中 `.dzweb-backup-*` / `.dzweb-restore-*` / `.dzweb-upload-*.tmp` 过期临时项按 mtime 超过 1 小时递归清理（不跟随符号链接）。
 - **契约清理**：`docs/frame_contracts/rest.md` 删除本票 8 条 `pending-symbol`（`strategy_file_audit` / `strategy_file_backups` / `max_versions_per_file` / `version_retention_days` / `audit_retention_days` / `backup_id` / `original_path` / `restored_at`）及其上过时注释；本 Amend 不改变决策 1–11 的语义。
+
+## Amend (#1380)
+
+**同目录重命名取代跨目录移动、行内「⋯」菜单、移除每行「替换」按钮**（spec #1366「策略文件工作区」；修订 Decision 4 的权限状态机操作集合与 Decision 7 的 API 清单，不修改 Decision 1–3、5–6、8–11）：
+
+- **Decision 4 修订（操作集合）**：两态能力清单去掉「移动」，重命名限定为**同目录重命名**（只改文件名、不跨目录）。运行 / 受保护态（只读）禁止的写操作 = 编辑已有文本、覆盖上传、删除、重命名；可写态 = 文本编辑（文本类）、上传替换（二进制类）、删除、重命名（同目录）、新建、下载。状态判据、入口 exe 规则、受保护强确认与既有写入门禁不变。
+- **Decision 7 修订（API 清单）**：工作区 API 的「移动 / 重命名」改为「同目录重命名」；`POST /api/strategies/{id}/files/move` 整体删除、不保留兼容层（路由不再存在）；新增 `POST /api/strategies/{id}/files/rename`（body `{path, name, confirm?}`，只改同目录文件名、`name` 不含目录分隔符；复刻既有写入门禁、受保护登记集合强确认、`file_exists` 409、`file_busy`、根 403 `file_forbidden`、`file_write_failed` 500；目录重命名同规则；审计动作 `rename`，历史 `move` 审计行仍可展示；200 `{"ok":true,"path":<新根相对路径>}`）。精确字段与错误序以契约 `rest` §2.14 为准。
+- **替换入口**：移除每行「替换」按钮；替换只发生在「上传 / 拖入 / 粘贴」撞到同名目标时，弹「替换 / 取消」对话框（取消则原文件不动；受保护登记集合仍走强确认；服务端 409 `file_exists` / `confirmation_required` 映射到同一对话框）。
+- **行内「⋯」菜单**：复用并扩展 `MoreMenu`（图标、分隔线、靠底边向上翻转、视口夹紧、焦点归还 / 无障碍）；文件项 = 重命名（F2 可开）/ 下载 / 删除，目录项 = 重命名 / 删除（目录不提供下载）；删除项危险色；删除先确认并说明进回收站可恢复，受保护文件走强确认；只读 / 运行态保留按钮但禁用并写明原因；桌面 hover / 键盘聚焦显形、`(hover: none)` 触屏常显；触屏命中区 44px。下载从行菜单直接走既有流式下载端点，预览工具栏的下载保留；不新增第二套下载实现。
+- 文档与测试：`DESIGN.md`「Strategy file workspace」、`GLOSSARY.md`「策略文件工作区 / 策略文件审计」、`docs/components/dzweb.md` 工作区章节、契约 `rest` §2.14 / §4；`strategy_controller_test.cpp` 删除移动用例并新增重命名 / 审计用例，`StrategyFileWorkspace.spec.ts` 改写移动 / 替换断言并覆盖菜单 / 重命名，`MoreMenu` 测试同步。实现票：#1380。
+
+## Amend (#1381)
+
+**工作区导入收口：工具栏移位、拖入 / 粘贴上传与批量冲突「替换 / 取消」**（spec #1366「策略文件工作区」；修订 Decision 8 的上传流程与 Decision 1 的工作区形态，Decision 7 的 API 清单不变；不修改 Decision 1–11 其余语义）：
+
+- **工具栏移位**：把「新建文件 / 新建目录 / 上传」从工具栏移到工作区**内容标题行右侧图标按钮组**；「操作记录 / 回收站」收进同一行右侧「⋯」更多菜单；内容标题行与浮窗窗口标题栏重复的标题去重；**不修改共享 `FloatingWindow` 的窗口标题栏**（不放文件操作进窗口 chrome、不加 header slot）；新建 / 上传对话框既有行为与权限门禁不变。
+- **拖入与粘贴上传**：支持从本机文件管理器拖入工作区（`dragover` / `drop`）与 Ctrl/Cmd+V 粘贴剪贴板文件；落点规则：拖到目录行 → 进该目录；拖到空白 / 粘贴 → 进当前选中目录（选中文件则其父目录；无选中则根目录）。单文件「上传」入口与上传对话框保留（手机无法拖拽的必需入口）。
+- **批量冲突预检**：一次多个文件先整批预检，有冲突弹一个对话框列出冲突文件；[替换] 覆盖冲突项并继续上传无冲突项，[取消] 整批放弃一个都不传；受保护文件仍走强确认；与既有上传同名确认 / `confirmation_required` 流统一，不产生第二套上传实现；单文件 4 MiB 上限、并发限制 2 与只读态门禁（新目标可上传、覆盖仅可写态）保持不变。
+- 文档与测试：`DESIGN.md`「Strategy file workspace」、`GLOSSARY.md`「策略文件工作区」、`docs/components/dzweb.md` 工作区章节、契约 `rest` §4；`StrategyFileWorkspace.spec.ts` 更新工具栏 / 标题 / 菜单、拖入与粘贴处理、批量冲突对话框与上传流统一断言；真实浏览器从 OS 拖入与剪贴板粘贴验收标 `⏳`。实现票：#1381。
