@@ -14,9 +14,10 @@
  *   `aria-sort` 表达。
  *
  * 样式只在 `assets/css/components.css` 的 `.ds-sort-header*` 定义（`.ds-*` 只允许在
- * assets/css 定义；本组件无 scoped 样式）。按钮内右侧为指示器预留 16px（`padding-right`），
- * 仪表盘表头另经列元数据 `extraHeaderWidth`（`SORT_HEADER_EXTRA_WIDTH`）把该宽度计入默认列宽，
- * 交易数据页表头的列宽公式自带的 24px 内边距已覆盖（不压缩标签文本）。
+ * assets/css 定义；本组件无 scoped 样式）。按钮内右侧为指示器预留 12px（`--spacer-10`，
+ * `padding-right`），仪表盘表头另经列元数据 `extraHeaderWidth`（`SORT_HEADER_EXTRA_WIDTH`
+ * = 12px，与这里同值）把该宽度计入默认列宽，交易数据页表头的列宽公式自带的 24px 内边距已
+ * 覆盖（不压缩标签文本、声明宽 == 渲染宽）。
  */
 import { computed } from 'vue'
 import type { RowSortDirection } from '@/composables/useTableRowSort'

@@ -637,7 +637,7 @@ watch(filterAccountOptions, options => {
         data-test="td-funds-grid-scroll"
         :class="{ 'td-funds__scroll--compact': (loading && rows.length === 0) || isEmpty }"
       >
-        <div class="td-funds__grid">
+        <div class="td-funds__grid" role="table">
           <div class="td-funds__header" role="row">
             <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）；工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-fund__col td-fund__col--select" role="columnheader">
@@ -679,7 +679,7 @@ watch(filterAccountOptions, options => {
             /></span>
           </div>
 
-          <div v-if="rows.length > 0" class="td-funds__body">
+          <div v-if="rows.length > 0" class="td-funds__body" role="rowgroup">
             <div class="td-funds__list">
               <div
                 v-for="row in sortedRows"
@@ -687,8 +687,9 @@ watch(filterAccountOptions, options => {
                 class="td-fund"
                 :data-account-id="row.account_id"
                 :title="row.has_data ? undefined : '该账户无资金记录'"
+                role="row"
               >
-                <span class="td-fund__col td-fund__col--select">
+                <span class="td-fund__col td-fund__col--select" role="cell">
                   <input
                     type="checkbox"
                     :checked="selectedKeys.has(row.account_id)"
@@ -699,53 +700,66 @@ watch(filterAccountOptions, options => {
                 </span>
                 <span
                   class="td-fund__col td-fund__col--date"
+                  role="cell"
                   :style="cellStyle('date')"
                   :title="fundCellTitle(row, 'date')"
                 >{{ fundDate(row) }}</span>
-                <TdAccountCell
-                  class="td-fund__col td-fund__col--account"
-                  :style="cellStyle('account')"
-                  :name="accountLabel(row.account_id)"
-                  :account-id="row.account_id"
-                  @open="accountDetail = $event"
-                />
+                <!-- 账户名称单元格根是原生 button（TdAccountCell）：用 display:contents 的 role=cell
+                     容器包一层——不改变 flex 行布局，同时保留按钮自身的可聚焦 / 可点击语义。 -->
+                <span class="td-fund__cell-role" role="cell">
+                  <TdAccountCell
+                    class="td-fund__col td-fund__col--account"
+                    :style="cellStyle('account')"
+                    :name="accountLabel(row.account_id)"
+                    :account-id="row.account_id"
+                    @open="accountDetail = $event"
+                  />
+                </span>
                 <span
                   class="td-fund__col td-fund__col--account-id"
+                  role="cell"
                   :style="cellStyle('accountId')"
                   :title="fundCellTitle(row, 'accountId')"
                 >{{ row.account_id }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('balance')"
                   :title="fundCellTitle(row, 'balance')"
                 >{{ fundMoney(row, row.balance) }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('available')"
                   :title="fundCellTitle(row, 'available')"
                 >{{ fundMoney(row, row.available) }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('frozen')"
                   :title="fundCellTitle(row, 'frozen')"
                 >{{ fundMoney(row, row.frozen) }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('margin')"
                   :title="fundCellTitle(row, 'margin')"
                 >{{ fundMoney(row, row.margin) }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('commission')"
                   :title="fundCellTitle(row, 'commission')"
                 >{{ fundMoney(row, row.commission) }}</span>
                 <span
                   class="td-fund__col td-fund__col--money"
+                  role="cell"
                   :style="cellStyle('withdraw')"
                   :title="fundCellTitle(row, 'withdraw')"
                 >{{ fundMoney(row, row.withdraw_quota) }}</span>
                 <span
                   class="td-fund__col td-fund__col--flow"
+                  role="cell"
                   :style="cellStyle('flow')"
                   :title="fundCellTitle(row, 'flow')"
                 >{{ fundFlow(row) }}</span>
@@ -1006,6 +1020,10 @@ watch(filterAccountOptions, options => {
 /* 行首选择列（#740）：固定工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；
    只放一个复选框，固定 24px 宽（表头与数据行同一类，保证列对齐） */
 .td-fund__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+
+/* 账户名称单元格的 role=cell 容器（#1369）：TdAccountCell 根是原生 button，cell 语义需要
+   独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */
+.td-fund__cell-role { display: contents; }
 
 /* 表头单元格：共享 ColumnResizeHandle 的定位锚点（手柄样式在 components.css 的 .ds-col-resizer） */
 .td-fund__col--head {

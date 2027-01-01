@@ -4499,8 +4499,9 @@ describe('DashboardView', () => {
         expect(ariaSort(w, 'positions', 'diff')).toBe('none')
         expect(ariaSort(w, 'funds', 'balance')).toBe('none')
         expect(w.find('.ds-sort-header--active').exists()).toBe(false)
-        expect(w.findAll('.ds-sort-header__indicator').map(el => el.text()).every(text => text === ''))
-          .toBe(true)
+        const indicatorTexts = w.findAll('.ds-sort-header__indicator').map(el => el.text())
+        expect(indicatorTexts.length).toBeGreaterThan(0)
+        expect(indicatorTexts.every(text => text === '')).toBe(true)
         // 排序改变行序，取消后回同一默认序
         await clickSort(w, 'positions', 'instrument')
         expect(positionRowKeys(w)).toEqual(['acc_b|rb2601', 'acc_a|zn2601'])

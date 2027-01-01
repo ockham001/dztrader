@@ -20,7 +20,6 @@ import { createStyleRuleBody } from './styleRuleBody'
 import { installViewport } from '@/test-utils/viewportStub'
 import { useToastStore } from '@/stores/toast'
 import { userPreferencesApi } from '@/api/preferences'
-import { TABLE_ROW_SORT_STORAGE_KEY } from '@/composables/useTableRowSort'
 import { useAuthStore } from '@/stores/auth'
 import type { TdTradingAccountRow } from '@/types/api'
 
@@ -51,6 +50,9 @@ vi.mock('vue-virtual-scroller', () => ({
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'
+
+// #1369：行排序本地存储键的字面值（独立于实现常量做 oracle）
+const ROW_SORT_STORAGE_KEY = 'dztrader:table-row-sort:v1'
 /** 当前交易日（「今天」判定来源；资金刷新按钮门控） */
 const TODAY = '20261009'
 
@@ -1181,6 +1183,9 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     const wrapper = await mountFunds([fund()])
     const header = wrapper.get('.td-funds__header')
     expect(header.attributes('role')).toBe('row')
+    // ARIA table 上下文完整：table > row(rowgroup) > cell/columnheader（aria-sort 需合法父级）
+    expect(wrapper.get('.td-funds__grid').attributes('role')).toBe('table')
+    expect(wrapper.get('.td-funds__body').attributes('role')).toBe('rowgroup')
 
     // 行首选择列是工具列：有 role=columnheader，但不可排（无 aria-sort、无排序按钮）
     const select = header.get('.td-fund__col--select')
@@ -1223,6 +1228,18 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     }
     // 整个表头只有 10 个排序按钮（选择列没有）
     expect(header.findAll('button.ds-sort-header')).toHaveLength(10)
+    // 数据行 / 单元格同样补齐 table 语义；账户名称单元格的 cell 容器不吞掉 TdAccountCell 的按钮语义
+    const dataRows = wrapper.findAll('.td-fund')
+    expect(dataRows.length).toBeGreaterThan(0)
+    for (const row of dataRows) {
+      expect(row.attributes('role')).toBe('row')
+      expect(row.findAll('[role="cell"]')).toHaveLength(11)
+      const accountWrap = row.get('.td-fund__cell-role')
+      expect(accountWrap.attributes('role')).toBe('cell')
+      expect(accountWrap.get('button.td-account-cell').attributes('role')).toBeUndefined()
+      expect(accountWrap.get('.td-fund__col--account').element).toBe(
+        accountWrap.get('button.td-account-cell').element)
+    }
     wrapper.unmount()
   })
 
@@ -1435,9 +1452,9 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     expect(headerCellOf(first, 'balance').getAttribute('aria-sort')).toBe('ascending')
     expect(indicatorOf(first, 'balance')).toBe('▲')
     expect(rowAccounts(first)).toEqual(['acc_a', 'acc_c', 'acc_b'])
-    expect(localStorage.getItem(`${TABLE_ROW_SORT_STORAGE_KEY}:7`)).toBe(
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
       '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
-    expect(localStorage.getItem(TABLE_ROW_SORT_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
     // 排序不写列状态存储
     expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
     expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
@@ -1455,7 +1472,7 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
 
   it('匿名持久化到无后缀键；trading-data:positions 与 trading-data:funds 互不串台；换用户读不到上一用户排序', async () => {
     // 预置另一个页面（持仓）的匿名排序：资金表读取时不得串台
-    localStorage.setItem(TABLE_ROW_SORT_STORAGE_KEY, JSON.stringify({
+    localStorage.setItem(ROW_SORT_STORAGE_KEY, JSON.stringify({
       'trading-data:positions': { key: 'volume', dir: 'desc' },
     }))
     const rows = [
@@ -1468,7 +1485,7 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     expect(rowAccounts(anonymous)).toEqual(['acc_a', 'acc_b', 'acc_c'])
     await clickSort(anonymous, 'balance')
     expect(rowAccounts(anonymous)).toEqual(['acc_a', 'acc_c', 'acc_b'])
-    expect(JSON.parse(localStorage.getItem(TABLE_ROW_SORT_STORAGE_KEY)!)).toEqual({
+    expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY)!)).toEqual({
       'trading-data:positions': { key: 'volume', dir: 'desc' },
       'trading-data:funds': { key: 'balance', dir: 'asc' },
     })
@@ -1481,7 +1498,7 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     expect(headerCellOf(user7, 'balance').getAttribute('aria-sort')).toBe('none')
     expect(rowAccounts(user7)).toEqual(['acc_a', 'acc_b', 'acc_c'])
     await clickSort(user7, 'balance')
-    expect(localStorage.getItem(`${TABLE_ROW_SORT_STORAGE_KEY}:7`)).toBe(
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
       '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
     user7.unmount()
 
@@ -1491,10 +1508,10 @@ describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
     expect(headerCellOf(user8, 'balance').getAttribute('aria-sort')).toBe('none')
     expect(indicatorOf(user8, 'balance')).toBe('')
     expect(rowAccounts(user8)).toEqual(['acc_a', 'acc_b', 'acc_c'])
-    expect(localStorage.getItem(`${TABLE_ROW_SORT_STORAGE_KEY}:8`)).toBeNull()
-    expect(localStorage.getItem(`${TABLE_ROW_SORT_STORAGE_KEY}:7`)).toBe(
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:8`)).toBeNull()
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
       '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
-    expect(JSON.parse(localStorage.getItem(TABLE_ROW_SORT_STORAGE_KEY)!)).toEqual({
+    expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY)!)).toEqual({
       'trading-data:positions': { key: 'volume', dir: 'desc' },
       'trading-data:funds': { key: 'balance', dir: 'asc' },
     })

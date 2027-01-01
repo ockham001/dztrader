@@ -44,7 +44,10 @@
  */
 import { computed, ref, toValue, watch } from 'vue'
 import type { ComputedRef, MaybeRefOrGetter } from 'vue'
-import { defaultTableColumnStateStorage } from './useTableColumnState'
+import {
+  createLocalPageMapAdapter,
+  defaultTableColumnStateStorage,
+} from './useTableColumnState'
 import type { TableColumnStateStorage } from './useTableColumnState'
 import {
   createUserScopedStorage,
@@ -256,28 +259,10 @@ export interface TableRowSortAdapterOptions {
   getUserId?: () => number | string | null | undefined
 }
 
-/** 读取「页面 → 排序状态」映射；坏 JSON / 非对象按空映射处理（持久化数据不可信） */
-function loadSortMap(storage: TableColumnStateStorage): Record<string, unknown> {
-  let raw: string | null
-  try {
-    raw = storage.getItem(TABLE_ROW_SORT_STORAGE_KEY)
-  } catch {
-    return {}
-  }
-  if (raw === null || raw === '') return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return {}
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
-  return parsed as Record<string, unknown>
-}
-
 /**
  * 生产适配器：按用户命名空间的本地键下按页面标识分条，**写前重读、只替换当前页面**
- * （与列宽适配器同一口径；交易数据页各 tab `v-show` 同时挂载时互不覆盖）。
+ * （读写语义复用 `useTableColumnState` 的 `createLocalPageMapAdapter`，与列宽适配器共用
+ * 同一份实现；交易数据页各 tab `v-show` 同时挂载时互不覆盖）。
  * 不触碰服务端偏好——行排序明确只存本机、不上行（契约 rest §4「行排序」）。
  */
 export function createTableRowSortAdapter(
@@ -288,26 +273,7 @@ export function createTableRowSortAdapter(
     : options.storage
   const getUserId = options.getUserId ?? defaultGetUserId()
   const scopedStorage = createUserScopedStorage(storage, getUserId)
-
-  return {
-    read(pageId) {
-      if (scopedStorage === null) return null
-      const map = loadSortMap(scopedStorage)
-      return Object.prototype.hasOwnProperty.call(map, pageId) ? map[pageId] : null
-    },
-    write(pageId, state) {
-      if (scopedStorage === null) return
-      const map = loadSortMap(scopedStorage)
-      if (state === null) delete map[pageId]
-      else map[pageId] = { key: state.key, dir: state.dir }
-      try {
-        if (Object.keys(map).length === 0) scopedStorage.removeItem(TABLE_ROW_SORT_STORAGE_KEY)
-        else scopedStorage.setItem(TABLE_ROW_SORT_STORAGE_KEY, JSON.stringify(map))
-      } catch {
-        // 持久化是尽力而为：本次会话的内存状态已更新（隐私模式 / 配额满）
-      }
-    },
-  }
+  return createLocalPageMapAdapter<TableRowSortState>(TABLE_ROW_SORT_STORAGE_KEY, scopedStorage)
 }
 
 /** `useTableRowSort` 的输入 */
@@ -357,7 +323,13 @@ export interface TableRowSortController<TRow> {
   ariaSortOf: (key: string) => 'ascending' | 'descending' | 'none' | undefined
 }
 
-/** 共享列头排序按钮为指示器预留的表头宽度（px；仪表盘表头默认宽度测量用 `extraHeaderWidth`） */
+/**
+ * 共享列头排序按钮为方向指示器预留的表头宽度（px）：与 `components.css` 的
+ * `.ds-sort-header` 右内边距 `var(--spacer-10)`（= 12px）同值——仪表盘表头经列元数据
+ * `extraHeaderWidth` 把这段宽度计入默认列宽，保证「声明列宽 == 渲染列宽」（按钮 min-content
+ * = 表头文本 + 12 + 仪表盘 th 水平内边距 24 = 引擎默认宽；#1369 真实浏览器布局探针）。
+ * 交易数据页表头列宽公式自带的 24px 内边距已覆盖这 12px，无需加 `extraHeaderWidth`。
+ */
 export const SORT_HEADER_EXTRA_WIDTH = 12
 
 /** 组合式函数：共享行排序状态 + 纯排序 + 本机持久化 */

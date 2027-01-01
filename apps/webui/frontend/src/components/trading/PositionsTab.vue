@@ -725,7 +725,7 @@ watch(filterAccountOptions, options => {
         data-test="td-positions-grid-scroll"
         :class="{ 'td-positions__scroll--compact': (loading && rows.length === 0) || isEmpty }"
       >
-        <div class="td-positions__grid">
+        <div class="td-positions__grid" role="table">
           <div class="td-positions__header" role="row">
             <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）；工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-position__col td-position__col--select" role="columnheader">
@@ -766,7 +766,7 @@ watch(filterAccountOptions, options => {
             /></span>
           </div>
 
-          <div v-if="rows.length > 0" class="td-positions__body">
+          <div v-if="rows.length > 0" class="td-positions__body" role="rowgroup">
             <RecycleScroller
               class="td-positions__scroller"
               :items="sortedRows"
@@ -775,8 +775,8 @@ watch(filterAccountOptions, options => {
             >
               <template #default="{ item }">
                 <!-- 历史视图行是只读的（ADR 0079 决策 4：不接 WS，无行内操作） -->
-                <div class="td-position" :data-position-key="positionKey(item)">
-                  <span class="td-position__col td-position__col--select">
+                <div class="td-position" :data-position-key="positionKey(item)" role="row">
+                  <span class="td-position__col td-position__col--select" role="cell">
                     <input
                       type="checkbox"
                       :checked="selectedKeys.has(positionKey(item))"
@@ -785,33 +785,39 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-position__col td-position__col--date" :style="cellStyle('date')" :title="positionCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
-                  <TdAccountCell
-                    class="td-position__col td-position__col--account"
-                    :style="cellStyle('account')"
-                    :name="accountLabel(item.account_id)"
-                    :account-id="item.account_id"
-                    @open="accountDetail = $event"
-                  />
+                  <span class="td-position__col td-position__col--date" role="cell" :style="cellStyle('date')" :title="positionCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
+                  <!-- 账户名称单元格根是原生 button（TdAccountCell）：用 display:contents 的 role=cell
+                       容器包一层——不改变 flex 行布局，同时保留按钮自身的可聚焦 / 可点击语义。 -->
+                  <span class="td-position__cell-role" role="cell">
+                    <TdAccountCell
+                      class="td-position__col td-position__col--account"
+                      :style="cellStyle('account')"
+                      :name="accountLabel(item.account_id)"
+                      :account-id="item.account_id"
+                      @open="accountDetail = $event"
+                    />
+                  </span>
                   <span
                     class="td-position__col td-position__col--account-id"
+                    role="cell"
                     :style="cellStyle('accountId')"
                     :title="positionCellTitle(item, 'accountId')"
                   >{{ item.account_id }}</span>
                   <span
                     class="td-position__col td-position__col--instrument"
+                    role="cell"
                     :style="cellStyle('instrument')"
                     :title="instrumentTitle(item)"
                   >{{ item.instrument_id }}</span>
-                  <span class="td-position__col td-position__col--exchange" :style="cellStyle('exchange')" :title="positionCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
-                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="positionCellTitle(item, 'direction')">{{ tdPositionDirectionText(item.direction) }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('volume')" :title="positionCellTitle(item, 'volume')">{{ item.volume }}</span>
+                  <span class="td-position__col td-position__col--exchange" role="cell" :style="cellStyle('exchange')" :title="positionCellTitle(item, 'exchange')">{{ item.exchange_id }}</span>
+                  <span role="cell" :class="directionClass(item.direction)" :style="cellStyle('direction')" :title="positionCellTitle(item, 'direction')">{{ tdPositionDirectionText(item.direction) }}</span>
+                  <span class="td-position__col td-position__col--volume" role="cell" :style="cellStyle('volume')" :title="positionCellTitle(item, 'volume')">{{ item.volume }}</span>
                   <!-- 今仓/昨仓直接展示行内字段：不得用 总持仓 − 昨仓 之类的推导（口径来自柜台） -->
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('today')" :title="positionCellTitle(item, 'today')">{{ item.today_volume }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('yesterday')" :title="positionCellTitle(item, 'yesterday')">{{ item.yd_volume }}</span>
-                  <span class="td-position__col td-position__col--volume" :style="cellStyle('frozen')" :title="positionCellTitle(item, 'frozen')">{{ item.frozen_volume }}</span>
-                  <span class="td-position__col td-position__col--price" :style="cellStyle('openPrice')" :title="positionCellTitle(item, 'openPrice')">{{ formatTdPrice(item.open_price, item.price_decimals) }}</span>
-                  <span class="td-position__col td-position__col--price" :style="cellStyle('price')" :title="positionCellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-position__col td-position__col--volume" role="cell" :style="cellStyle('today')" :title="positionCellTitle(item, 'today')">{{ item.today_volume }}</span>
+                  <span class="td-position__col td-position__col--volume" role="cell" :style="cellStyle('yesterday')" :title="positionCellTitle(item, 'yesterday')">{{ item.yd_volume }}</span>
+                  <span class="td-position__col td-position__col--volume" role="cell" :style="cellStyle('frozen')" :title="positionCellTitle(item, 'frozen')">{{ item.frozen_volume }}</span>
+                  <span class="td-position__col td-position__col--price" role="cell" :style="cellStyle('openPrice')" :title="positionCellTitle(item, 'openPrice')">{{ formatTdPrice(item.open_price, item.price_decimals) }}</span>
+                  <span class="td-position__col td-position__col--price" role="cell" :style="cellStyle('price')" :title="positionCellTitle(item, 'price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -1076,6 +1082,10 @@ watch(filterAccountOptions, options => {
 /* 行选择列（#740）：固定 24px 工具列——不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置，
    只放一个复选框（表头与数据行同一类，保证列对齐） */
 .td-position__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+
+/* 账户名称单元格的 role=cell 容器（#1369）：TdAccountCell 根是原生 button，cell 语义需要
+   独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */
+.td-position__cell-role { display: contents; }
 
 /* 表头单元格：列宽拖拽手柄的定位锚点 */
 .td-position__col--head {

@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { nextTick, ref } from 'vue'
 import {
-  SORT_HEADER_EXTRA_WIDTH,
   TABLE_ROW_SORT_STORAGE_KEY,
   compareSortText,
   compareSortValues,
@@ -548,9 +547,6 @@ describe('useTableRowSort：三态 / 持久化 / 响应式重排 / 默认序', (
     expect(JSON.parse(storage.raw(USER_KEY)!)).toEqual({ 'dashboard:positions': { key: 'value', dir: 'asc' } })
   })
 
-  it('共享列头指示器宽度常量与仪表盘表头测量同源', () => {
-    expect(SORT_HEADER_EXTRA_WIDTH).toBe(12)
-  })
 })
 
 describe('数值排序键构造与错误兜底', () => {
