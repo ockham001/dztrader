@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -428,10 +429,17 @@ protected:
     static constexpr std::string_view kRuntimeTransferSerialFailureNotifyPrefix =
         "转账流水查询失败";
 
-    [[nodiscard]] static bool is_runtime_query_failure_notify(const nlohmann::json& notify) {
+    /// 该通知 message 命中的运行期失败通知种类（资金刷新失败 / 转账流水查询失败）。
+    [[nodiscard]] static std::pair<bool, bool> runtime_query_failure_notify_kinds(
+        const nlohmann::json& notify) {
         const std::string message = notify.value("message", std::string());
-        return message.rfind(kRuntimeFundFailureNotifyPrefix, 0) == 0 ||
-               message.rfind(kRuntimeTransferSerialFailureNotifyPrefix, 0) == 0;
+        return {message.rfind(kRuntimeFundFailureNotifyPrefix, 0) == 0,
+                message.rfind(kRuntimeTransferSerialFailureNotifyPrefix, 0) == 0};
+    }
+
+    [[nodiscard]] static bool is_runtime_query_failure_notify(const nlohmann::json& notify) {
+        const auto [fund, transfer_serial] = runtime_query_failure_notify_kinds(notify);
+        return fund || transfer_serial;
     }
 
     /// 银行回调业务通知（剔除准备期运行期查询失败通知）：银行事件语义断言只看这些帧。
@@ -463,13 +471,10 @@ protected:
             bool fund = false;
             bool transfer_serial = false;
             for (const auto& notify : notify_ui_frames()) {
-                const std::string message = notify.value("message", std::string());
-                if (message.rfind(kRuntimeFundFailureNotifyPrefix, 0) == 0) {
-                    fund = true;
-                }
-                if (message.rfind(kRuntimeTransferSerialFailureNotifyPrefix, 0) == 0) {
-                    transfer_serial = true;
-                }
+                const auto [matched_fund, matched_transfer_serial] =
+                    runtime_query_failure_notify_kinds(notify);
+                fund = fund || matched_fund;
+                transfer_serial = transfer_serial || matched_transfer_serial;
             }
             return fund && transfer_serial;
         })) << "runtime query failure notifies must settle before frame count assertions";
