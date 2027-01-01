@@ -548,7 +548,7 @@ body {
 
 /* #332：与 `.topbar__notify` 同因（贴视口顶，外环上半圈被 overflow 切掉）；
    该按钮的样式定义在这里（非 scoped），故内缩规则也放这里。
-   内缩无对比度代价：背景 transparent，环压在顶栏底色上（浅 17.93:1 / 深 14.23:1）。
+   内缩无对比度代价：背景 transparent，环压在顶栏底色上（浅 18.90:1 / 深 17.45:1）。
    与 `.topbar__notify` / 服务徽章同属顶栏的刻意内缩例外，focusRing.spec.ts 逐条 pin 住。 */
 .topbar__theme:focus-visible {
   outline-offset: calc(-1 * var(--spacer-2));

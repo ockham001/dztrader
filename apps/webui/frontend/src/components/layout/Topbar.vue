@@ -376,8 +376,8 @@ defineExpose({ focusMenuToggle: () => { mobileTriggerRef.value?.focus() } })
    全站外环需要 4px 净空（2px offset + 2px 环宽），上半圈会被 `.app-shell__workspace`
    的 overflow 切掉——真机上表现为一个开口的「[」形，比没有环更难看。
    故这里单独把环内缩：offset 取 -环宽，环画在按钮内侧。内缩在这里**没有对比度代价**
-   —— 按钮背景是 transparent，环的观测底就是顶栏底色（浅色 #fff 上 17.93:1、
-   深色 #171717 上 14.23:1），不像 `.ds-btn--primary` 那样压在深色填充上。
+   —— 按钮背景是 transparent，环的观测底就是顶栏底色（浅色 #FFFFFF 上 18.90:1、
+   深色 #151517 上 17.45:1），不像 `.ds-btn--primary` 那样压在深色填充上。
    顶栏的刻意内缩例外共三处（本按钮、layout.css 的 `.topbar__theme` 与
    `.topbar__resource--svc` 服务徽章按钮，后两者背景同样是透明的）；
    `focusRing.spec.ts` 把清单逐条 pin 住，新增会让该条变红。 */
