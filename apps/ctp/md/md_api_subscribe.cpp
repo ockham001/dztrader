@@ -22,6 +22,24 @@ using namespace dztrader::shm;
 // - 批次队列管理 (enqueue/send_next/on_batch_complete/resubscribe/batch_unsubscribe)
 // - 订阅 SPI 回调 (on_rsp_sub_market_data / on_rsp_unsub_market_data)
 
+void MdApi::clear_sub_check_state() {
+    sub_check_active_ = false;
+    sub_retry_count_ = 0;
+    sub_timer_id_ = 0;
+}
+
+void MdApi::reset_subscription_chain() {
+    pending_batches_.clear();
+    // 先取消挂起的补订定时器, 再归零检查态 (含 sub_timer_id_), 最后递增代际使已取出但
+    // 尚未执行的回调失效。
+    if (sub_timer_id_ != 0) {
+        timer_queue_.cancel(sub_timer_id_);
+        SPDLOG_DEBUG("sub timer cancelled | reason=\"reset\"");
+    }
+    clear_sub_check_state();
+    ++sub_generation_;
+}
+
 void MdApi::enqueue_batches(std::vector<std::string> instruments) {
     // 防御: batch_size <= 0 会导致死循环 (validate 已校验, 此处兜底)
     int batch_size = ctp_md_config_.config().subscribe_batch_size;
@@ -87,9 +105,7 @@ void MdApi::on_batch_complete() {
     // 防御: 断线或未登录时不再继续补订链路
     if (api_ == nullptr || state_machine_.state() != MdState::LoggedIn) {
         SPDLOG_DEBUG("batch_complete discarded | reason=\"not_logged_in\"");
-        sub_check_active_ = false;
-        sub_retry_count_ = 0;
-        sub_timer_id_ = 0;
+        clear_sub_check_state();
         return;
     }
     auto pending = sub_manager_.check_subscribe_status();
@@ -103,9 +119,7 @@ void MdApi::on_batch_complete() {
             send_next_batch();
             return;
         case BatchCheckAction::Done:
-            sub_check_active_ = false;
-            sub_retry_count_ = 0;
-            sub_timer_id_ = 0;
+            clear_sub_check_state();
             SPDLOG_INFO("sub check done | subscribed={} expected={}",
                         sub_manager_.subscribed_count(), sub_manager_.expected_subscribe_count());
             // 确认链路不触发状态转移, 完成时主动推送, 否则 UI 订阅数停在旧值
@@ -118,9 +132,7 @@ void MdApi::on_batch_complete() {
                          sub_retry_count_, ctp_md_config_.config().sub_max_retry);
             // 仅重置 Pending 合约为 NotRequested, 已 Subscribed 的不受影响, 等下次重连
             sub_manager_.reset_pending_state();
-            sub_check_active_ = false;
-            sub_retry_count_ = 0;
-            sub_timer_id_ = 0;
+            clear_sub_check_state();
             // 放弃后推送最终态, UI 感知 subscribed < expected
             report_md_status();
             report_progress();

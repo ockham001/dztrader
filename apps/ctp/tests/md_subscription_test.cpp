@@ -246,5 +246,152 @@ TEST_F(MdSubscriptionTest, DepthMarketDataCallbackWritesTickFrame) {
     EXPECT_TRUE(read_tick_frames().empty());
 }
 
+// 订阅链重置回归用例：旧链挂起时跨过网关会话边界。
+// 登录成功重登路径不设独立黑盒用例：按当前状态机，进入 LoggingIn 前旧链已被前置断线、
+// 主动登出或服务器登出路径清空，黑盒装配下构造不出「旧链仍挂起时登录成功重登」的可达
+// 场景；由共享 reset_subscription_chain() 与现有登录生命周期用例覆盖。
+
+TEST_F(MdSubscriptionTest, FrontDisconnectWhileChainPendingDropsStaleBatchesAndResubscribes) {
+    seed_.subscribe_batch_size = 1;
+    seed_.subscribe_batch_delay_ms = 400;
+    seed_.sub_check_interval_ms = 500;
+    start_gateway();
+    ASSERT_TRUE(connect_and_login_success());
+
+    const std::vector<std::string> insts = {"IF2506", "IC2506", "IH2506"};
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, insts)));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1; }));
+    // 首批发完后下一批延迟定时器与剩余批次仍挂起，旧链未结束。
+    const auto old_reqs = subscribe_requests();
+    ASSERT_EQ(old_reqs.size(), 1u);
+    EXPECT_EQ(old_reqs[0].instruments, (std::vector<std::string>{"IF2506"}));
+
+    backend().inject_front_disconnected(0x1001);
+    pump_all();
+    ASSERT_TRUE(wait_until([this] {
+        const auto p = latest_progress();
+        return p.is_object() && p.value("current", -1) == 1 &&
+               p.value("desc", std::string{}) == "重连中...";
+    }));
+    // 越过原批次延迟窗口：断线后不得发出旧链的陈旧订阅请求。
+    EXPECT_FALSE(wait_until([this] { return subscribe_requests().size() > 1u; },
+                            std::chrono::milliseconds(500)));
+    EXPECT_EQ(subscribe_requests().size(), 1u);
+
+    // 重连补登：登录成功重建会话后按当前期望集合重订，旧链批次不重复下发。
+    backend().inject_front_connected();
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(wait_until([this] { return login_requests().size() == 2u; }));
+    pump_all();
+    ASSERT_TRUE(wait_until([this] { return is_logged_in(); }));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 4u; }));
+    const auto all_reqs = subscribe_requests();
+    ASSERT_EQ(all_reqs.size(), 4u);
+    EXPECT_EQ(all_reqs[0].instruments, (std::vector<std::string>{"IF2506"}));
+    EXPECT_EQ(all_reqs[1].instruments, (std::vector<std::string>{"IC2506"}));
+    EXPECT_EQ(all_reqs[2].instruments, (std::vector<std::string>{"IF2506"}));
+    EXPECT_EQ(all_reqs[3].instruments, (std::vector<std::string>{"IH2506"}));
+    pump_all();
+    ASSERT_TRUE(wait_until([this] { return has_subscribed_count(3, 3); }));
+    EXPECT_EQ(subscribe_requests().size(), 4u);
+}
+
+TEST_F(MdSubscriptionTest, ActiveLogoutDuringSubCheckWindowClearsChainSilently) {
+    seed_.subscribe_batch_size = 2;
+    seed_.subscribe_batch_delay_ms = 0;
+    seed_.sub_check_interval_ms = 1000;
+    start_gateway();
+    ASSERT_TRUE(connect_and_login_success());
+
+    const std::vector<std::string> insts = {"IF2506", "IC2506"};
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, insts)));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1u; }));
+    // 让 0ms 批次延迟定时器完成跳转并排定补订检查定时器，再交付订阅确认：
+    // 此时旧链处于补订检查窗口（检查定时器挂起）。
+    EXPECT_FALSE(wait_until([] { return false; }, std::chrono::milliseconds(100)));
+    pump_all();
+    ASSERT_EQ(subscribe_requests().size(), 1u);
+    const auto status_before = count_frames(dztrader::FRAME_RTN_MD_STATUS);
+    const auto progress_before = count_frames(dztrader::FRAME_RTN_PROGRESS);
+
+    ASSERT_TRUE(write_request_md_disconnect());
+    ASSERT_TRUE(wait_until([this] { return is_idle() && released(); }));
+    const auto status_after = count_frames(dztrader::FRAME_RTN_MD_STATUS);
+    const auto progress_after = count_frames(dztrader::FRAME_RTN_PROGRESS);
+    EXPECT_EQ(status_after, status_before + 1u);
+    EXPECT_EQ(progress_after, progress_before + 1u);
+    EXPECT_TRUE(has_notification("info", "行情已断开", false));
+
+    // 越过检查窗口：旧链静默清理，不得再发陈旧请求或额外上报。
+    EXPECT_FALSE(wait_until(
+        [this, status_after, progress_after] {
+            return subscribe_requests().size() > 1u ||
+                   count_frames(dztrader::FRAME_RTN_MD_STATUS) > status_after ||
+                   count_frames(dztrader::FRAME_RTN_PROGRESS) > progress_after;
+        },
+        std::chrono::milliseconds(1300)));
+    EXPECT_TRUE(unsubscribe_requests().empty());
+    EXPECT_EQ(subscribe_requests().size(), 1u);
+
+    const auto status = latest_md_status();
+    ASSERT_TRUE(status.is_object());
+    EXPECT_EQ(status.value("subscribed_count", -1), 0);
+    // 主动登出走 on_idle：保留有订阅者的期望条目，期望计数不归零（行为等价）。
+    EXPECT_EQ(status.value("expected_subscribe_count", -1), 2);
+    const auto progress = latest_progress();
+    ASSERT_TRUE(progress.is_object());
+    EXPECT_EQ(progress.value("current", -1), 0);
+    EXPECT_EQ(progress.value("desc", std::string{}), "未登录");
+}
+
+TEST_F(MdSubscriptionTest, ServerLogoutWhileChainPendingClearsChainSilentlyAndKeepsFront) {
+    seed_.subscribe_batch_size = 1;
+    seed_.subscribe_batch_delay_ms = 400;
+    seed_.sub_check_interval_ms = 500;
+    start_gateway();
+    ASSERT_TRUE(connect_and_login_success());
+
+    const std::vector<std::string> insts = {"IF2506", "IC2506", "IH2506"};
+    ASSERT_TRUE(write_subscribe_req(make_req(SubscribeAction::Subscribe, insts)));
+    ASSERT_TRUE(wait_until([this] { return subscribe_requests().size() == 1u; }));
+    const auto status_before = count_frames(dztrader::FRAME_RTN_MD_STATUS);
+    const auto progress_before = count_frames(dztrader::FRAME_RTN_PROGRESS);
+
+    CThostFtdcUserLogoutField logout{};
+    set_ctp_text(logout.BrokerID, kBrokerId);
+    backend().inject_rsp_user_logout(login_requests()[0].request_id, logout, make_rsp_info(0),
+                                     true);
+    pump_all();
+    ASSERT_TRUE(wait_until([this] {
+        const auto p = latest_progress();
+        return p.is_object() && p.value("current", -1) == 2 &&
+               p.value("desc", std::string{}) == "已连接";
+    }));
+    const auto status_after = count_frames(dztrader::FRAME_RTN_MD_STATUS);
+    const auto progress_after = count_frames(dztrader::FRAME_RTN_PROGRESS);
+    EXPECT_EQ(status_after, status_before + 1u);
+    EXPECT_EQ(progress_after, progress_before + 1u);
+    EXPECT_TRUE(has_notification("warning", "行情被服务器登出", true));
+    // 服务器登出不 Release API，前置连接保留（回到 Connected 而非 Idle）。
+    EXPECT_FALSE(released());
+    EXPECT_FALSE(is_logged_in());
+
+    // 越过原批次延迟窗口：旧链静默清理，不再发陈旧请求或额外上报。
+    EXPECT_FALSE(wait_until(
+        [this, status_after, progress_after] {
+            return subscribe_requests().size() > 1u ||
+                   count_frames(dztrader::FRAME_RTN_MD_STATUS) > status_after ||
+                   count_frames(dztrader::FRAME_RTN_PROGRESS) > progress_after;
+        },
+        std::chrono::milliseconds(500)));
+    EXPECT_TRUE(unsubscribe_requests().empty());
+    EXPECT_EQ(subscribe_requests().size(), 1u);
+    EXPECT_FALSE(released());
+    const auto status = latest_md_status();
+    ASSERT_TRUE(status.is_object());
+    EXPECT_EQ(status.value("subscribed_count", -1), 0);
+    EXPECT_EQ(status.value("expected_subscribe_count", -1), 3);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp
