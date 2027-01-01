@@ -294,7 +294,7 @@ export interface UseTableRowSortBaseOptions<TRow> {
    * 接受响应式来源：变化时按 `normalizeRowSort` 收敛内存状态（不落盘、不上行）。
    */
   sortableKeys: MaybeRefOrGetter<readonly string[]>
-  /** 源行数组（各表**默认顺序**的当前行；排序关闭时原样返回它，不做拷贝） */
+  /** 源行数组（本地排序表 = 默认顺序的当前行；`serverSorted` 模式 = 服务端已排好序的当前行；排序关闭时原样返回它，不做拷贝） */
   rows: MaybeRefOrGetter<readonly TRow[]>
   /** 持久化适配器；缺省 = 按用户命名空间的本地适配器 */
   adapter?: TableRowSortAdapter
@@ -447,4 +447,42 @@ export function useTableRowSort<TRow>(
     directionOf,
     ariaSortOf,
   }
+}
+
+/**
+ * 服务端排序 query 注入（#1370 游标分页表）：三个 tab 共用同一份映射语义——无排序 /
+ * 未知列（含对象原型键）返回空对象（请求不得出现 `sort` / `dir` 键）；有排序返回
+ * `{ sort: 白名单字段, dir }`。`fields` 是列 key → 服务端白名单字段的静态映射
+ * （各 tab 声明，语义与 rest §2.9.2 同源）。
+ */
+export function serverRowSortQuery(
+  sort: TableRowSortState | null,
+  fields: Readonly<Record<string, string>>,
+): { sort?: string; dir?: RowSortDirection } {
+  if (sort === null) return {}
+  if (!Object.prototype.hasOwnProperty.call(fields, sort.key)) return {}
+  const field = fields[sort.key]
+  if (field === undefined || field === '') return {}
+  return { sort: field, dir: sort.dir }
+}
+
+/**
+ * 监听行排序三态变化（#1370 游标分页表）：排序切换 / 取消时回调一次（非 immediate——
+ * 首次进入带持久化排序的首页请求由调用方自己按当前排序发起）。各 tab 共用这一份监听
+ * 口径——排序变化 = 新查询作用域：清选择、虚拟列表回顶、丢游标从首页重查由 `onChange`
+ * 执行。
+ */
+export function watchRowSortChange(
+  controller: {
+    readonly sortKey: { readonly value: string | null }
+    readonly sortDir: { readonly value: RowSortDirection | null }
+  },
+  onChange: () => void,
+): void {
+  watch(
+    () => [controller.sortKey.value, controller.sortDir.value] as const,
+    () => {
+      onChange()
+    },
+  )
 }

@@ -10,11 +10,13 @@ import {
   normalizeRowSort,
   numberSortValue,
   sameRowSort,
+  serverRowSortQuery,
   sortTableRows,
   textSortValue,
   timeSortValue,
   tradingIntraDaySecond,
   useTableRowSort,
+  watchRowSortChange,
 } from '../useTableRowSort'
 import type {
   TableRowSortState,
@@ -687,5 +689,50 @@ describe('useTableRowSort：serverSorted 服务端排序模式（#1370）', () =
     expect(sortBad.sort.value).toBeNull()
     expect(sortBad.ariaSortOf('value')).toBe('none')
     expect(sortBad.sortedRows.value).toBe(rows.value)
+  })
+})
+
+describe('服务端排序共享 helper（#1370：serverRowSortQuery / watchRowSortChange）', () => {
+  const FIELDS = { price: 'price', effect: 'position_effect' } as const
+
+  it('serverRowSortQuery：无排序 / 未知列（含原型键）返回空对象；已排序映射白名单字段 + dir', () => {
+    expect(serverRowSortQuery(null, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'unknown', dir: 'asc' }, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'toString', dir: 'asc' }, FIELDS)).toEqual({})
+    expect(serverRowSortQuery({ key: 'price', dir: 'asc' }, FIELDS)).toEqual(
+      { sort: 'price', dir: 'asc' },
+    )
+    expect(serverRowSortQuery({ key: 'effect', dir: 'desc' }, FIELDS)).toEqual(
+      { sort: 'position_effect', dir: 'desc' },
+    )
+  })
+
+  it('watchRowSortChange：非 immediate（首帧不触发），三态切换 / 取消排序各回调一次', async () => {
+    const adapter = createTableRowSortAdapter({
+      storage: new MemoryStorage(),
+      getUserId: () => 7,
+    })
+    const sort = useTableRowSort<Row>({
+      pageId: 'trading-data:orders',
+      sortableKeys: () => ['price', 'effect'],
+      rows: () => ROWS,
+      serverSorted: true,
+      adapter,
+    })
+    const seen: Array<string | null> = []
+    watchRowSortChange(sort, () => {
+      seen.push(sort.sortKey.value)
+    })
+    await nextTick()
+    expect(seen).toEqual([])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price'])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price', 'price'])
+    sort.toggleSort('price')
+    await nextTick()
+    expect(seen).toEqual(['price', 'price', null])
   })
 })

@@ -77,7 +77,7 @@ import {
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
-import { useTableRowSort } from '@/composables/useTableRowSort'
+import { serverRowSortQuery, useTableRowSort, watchRowSortChange } from '@/composables/useTableRowSort'
 import type { TableRowSortController } from '@/composables/useTableRowSort'
 import type { TdTransferSerialRow } from '@/types/api'
 
@@ -271,13 +271,8 @@ const SORT_FIELDS: Record<string, string> = {
   currency: 'ext.currency_id',
 }
 
-/** 当前生效排序 → 请求 query 注入（无排序返回空对象，不出现 sort / dir 键） */
-function sortQuery(): { sort?: string; dir?: 'asc' | 'desc' } {
-  const key = rowSort.sortKey.value
-  if (key === null) return {}
-  const field = SORT_FIELDS[key]
-  return field ? { sort: field, dir: rowSort.sortDir.value ?? 'asc' } : {}
-}
+/** 当前生效排序 → 请求 query 注入（共享 `serverRowSortQuery`：无排序 / 未知列返回空对象） */
+const sortQuery = () => serverRowSortQuery(rowSort.sort.value, SORT_FIELDS)
 
 const columnState = useTableColumnState<TdListColumn, TdTransferSerialRow>({
   pageId: COLUMN_STATE_PAGE_ID,
@@ -392,16 +387,14 @@ watch(
 /**
  * 排序切换（升序 / 降序 / 取消）= 新的服务端查询作用域（#1370）：清已选行、虚拟列表回顶、
  * 丢游标清旧行从首页重查（新请求不带 cursor、带新 sort/dir；取消时请求不带 sort/dir）。
- * 非 immediate：首次进入带持久化排序的首页请求由 onMounted 的 store.init() 自动携带当前排序。
+ * 共享 `watchRowSortChange`（非 immediate）：首次进入带持久化排序的首页请求由 onMounted 的
+ * store.init() 自动携带当前排序。
  */
-watch(
-  () => [rowSort.sortKey.value, rowSort.sortDir.value] as const,
-  () => {
-    clearSelection()
-    scroller.value?.scrollToItem(0)
-    void store.resetAndReload()
-  },
-)
+watchRowSortChange(rowSort, () => {
+  clearSelection()
+  scroller.value?.scrollToItem(0)
+  void store.resetAndReload()
+})
 
 // 筛选面板在无账户时没有内容可展示，自动收起（避免留一个空浮层）
 watch(filterAccountOptions, options => {

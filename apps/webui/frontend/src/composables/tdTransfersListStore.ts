@@ -6,7 +6,8 @@
  * `createTdListStore` 的行类型要求 `TdListRow`（`seq` / `sort_key`），合并逻辑按 `sort_key`
  * 字符串降序插入、按业务键 + `seq` 大者胜，并且带有 WS 增量批量合并与有界窗口。转账流水行
  * **没有 `seq` / `sort_key`**（契约 rest §2.9.20 明确「不返回内部排序键与 seq」），顺序由服务端
- * 全序（交易日内秒锚点 → account_id → 稳定业务键降序）保证，数据来源是**纯 REST 直查**（无 WS、
+ * 保证（缺省 = 交易日内秒锚点 → account_id → 稳定业务键降序的全序；给出 `sort`/`dir` 时 =
+ * 服务端按排序结果返回，见 #1370，本 store 原样保留响应顺序），数据来源是**纯 REST 直查**（无 WS、
  * 无日切/重连增量）。这与 `PositionsTab.vue` / `stores/tdPositions.ts` 同一先例：不复用列表
  * 工厂，而是组件局部的历史查询状态 + 游标翻页 + 请求代次守卫 + 降级退避。
  *

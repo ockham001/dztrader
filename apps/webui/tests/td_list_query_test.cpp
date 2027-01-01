@@ -311,12 +311,12 @@ TEST(TdSortScopeTest, SortAndDirectionChangeScopeFingerprint) {
 
 TEST(TdTimeIntradayTest, SqlExpressionUsesIntradaySecondsAndMinusOne) {
     // 显式时间排序键与默认时间锚不同源：负值按 -1，否则 ((time + 21600) % 86400)。
+    // 精确断言生成表达式（子串断言对 CASE 条件 / 取模改坏没有判别力；真实行序另由三端点的
+    // SortByTimeUsesIntradaySeconds... 集成用例覆盖）。
     const std::string sql = td_time_intraday_sql("t");
-    EXPECT_NE(sql.find("t.time"), std::string::npos);
-    EXPECT_NE(sql.find("21600"), std::string::npos);
-    EXPECT_NE(sql.find("86400"), std::string::npos);
-    EXPECT_NE(sql.find("-1"), std::string::npos);
-    EXPECT_FALSE(sql.empty());
+    EXPECT_EQ(sql, "(CASE WHEN t.time < 0 THEN -1 ELSE ((t.time + 21600) % 86400) END)");
+    EXPECT_EQ(td_time_intraday_sql("o"),
+              "(CASE WHEN o.time < 0 THEN -1 ELSE ((o.time + 21600) % 86400) END)");
     EXPECT_EQ(td_time_intraday_sql("t"), td_time_intraday_sql("t"));
 }
 

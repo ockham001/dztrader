@@ -398,7 +398,7 @@ export function createTdListStore<Row extends TdListRow>(
   const preserveSourceOrder = config.preserveOrder ?? ((): boolean => false)
 
   // === 列表数据 ===
-  /** 有界窗口内的行（按 sort_key 字符串降序：索引 0 最新） */
+  /** 有界窗口内的行（缺省按 sort_key 字符串降序：索引 0 最新；`preserveOrder` 开启时保持服务端返回的源顺序，索引 0 为首行） */
   const rows = ref<Row[]>([]) as Ref<Row[]>
   /** 列表作用域的当前交易日；null = 无在线账户（契约 rest §2.9.1） */
   const tradingDay = ref<string | null>(null)
