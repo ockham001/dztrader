@@ -264,6 +264,16 @@ private:
     void on_rsp_unsub_market_data(const OnRspUnSubMarketDataField& rsp);
 
     // --- 订阅批次管理 ---
+    /// 重置订阅链：清空待发批次队列、取消订阅定时器（仅当 id 非零）、归零补订检查态、
+    /// 递增订阅链代际。三条会话收尾边界（前置断线/主动登出/服务器登出）与一条会话重建
+    /// 边界（登录成功重登）统一调用；期望订阅模型与状态机转移仍留在各自生命周期路径。
+    void reset_subscription_chain();
+
+    /// 归零批次补订检查态（激活标志、重试计数、定时器 id）：不取消定时器、不递增代际、
+    /// 不清空待发批次。由 reset_subscription_chain() 与 on_batch_complete() 的未登录、
+    /// 完成、放弃出口调用。
+    void clear_sub_check_state();
+
     /// 将合约列表分批追加到 pending_batches_ 队列 (batch_size 由
     /// ctp_md_config_.config().subscribe_batch_size 提供)。
     void enqueue_batches(std::vector<std::string> instruments);
@@ -316,11 +326,12 @@ private:
     std::deque<std::vector<std::string>> pending_batches_;  ///< 待发送批次队列
     bool sub_check_active_ = false;                         ///< 补订链路是否运行
     int sub_retry_count_ = 0;                               ///< 当前重试次数
-    /// 订阅链路代际计数器。断线时自增, 使已挂起的定时器回调失效,
-    /// 避免陈旧回调在新会话 LoggedIn 状态下触发重复订阅或早熟重试。
+    /// 订阅链代际计数器。会话失效或重建边界由 reset_subscription_chain() 自增, 使已挂起的
+    /// 定时器回调失效, 避免陈旧回调在新会话 LoggedIn 状态下触发重复订阅或早熟重试。
     uint64_t sub_generation_ = 0;
     /// 当前 in-flight 的订阅定时器 id (send_next_batch 或 on_batch_complete 延迟)。
-    /// 任意时刻最多 1 个。断线/重新登录时 cancel, 避免僵尸定时器无意义唤醒主循环。
+    /// 任意时刻最多 1 个。会话边界由 reset_subscription_chain() cancel,
+    /// 避免僵尸定时器无意义唤醒主循环。
     dztrader::core::TimerQueue::TimerId sub_timer_id_ = 0;
     /// 连接超时定时器 id。connect() 排定 30s 超时, on_front_connected/disconnect 取消。
     dztrader::core::TimerQueue::TimerId connect_timer_id_ = 0;

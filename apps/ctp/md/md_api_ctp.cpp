@@ -201,17 +201,21 @@ void MdApi::on_front_connected(const OnFrontConnectedField& rsp [[maybe_unused]]
 }
 
 // ============================================================================
-// 会话断开的三种路径
+// 网关会话边界与订阅链重置
 //
-// 三个函数都执行"清理订阅链路 + report_md_status() + report_progress()",
-// 但触发场景和清理范围不同, 修改时务必同步检查三者一致性:
+// 订阅链重置只有一个实现入口 reset_subscription_chain() (md_api_subscribe.cpp):
+// 清空待发批次队列、取消订阅定时器 (仅 id 非零时)、归零补订检查态、递增订阅链代际。
+// 下列四条生命周期路径都在各自原有位置调用它, 不再重复手写五项清理。
+//
+// 三条会话收尾边界 (网关会话失效), 均执行"重置订阅链 + report_md_status() +
+// report_progress()", 但触发场景、状态转移与清理范围不同:
 //
 // - on_front_disconnected: CTP 前置网络断开 (OnFrontDisconnected 回调)。
 //   不 Release API (CTP SDK 自动重连)。状态 -> Disconnected。
 //   需取消 connect/login/sub 三个定时器 (断线可能发生在任意阶段)。
 //   sub_manager_.on_session_lost(): 重置 sub_state + 清零 count, 不清理条目。
 //
-// - disconnect: 主动断开 (UI 登出按钮 / 自动调度 Logout)。
+// - disconnect: 主动登出 (UI 登出按钮 / 自动调度 Logout)。
 //   强制 Release API + 状态 -> Idle。可重复调用 (幂等)。
 //   需取消 connect/login/sub 定时器, Release API。
 //   sub_manager_.on_idle(): 重置 sub_state + 清理空订阅者条目 + 清零 count。
@@ -222,9 +226,12 @@ void MdApi::on_front_connected(const OnFrontConnectedField& rsp [[maybe_unused]]
 //   故需 sub_manager_.on_session_lost() 重置 sub_state + 清零 count。
 //   不取消 connect/login 定时器 (服务器登出时前置存活, 二者不可能挂起)。
 //
-// 共同的订阅链路清理 (5 项, 三处一致, 修改时务必同步):
-//   pending_batches_.clear() / sub_check_active_=false / sub_retry_count_=0 /
-//   cancel(sub_timer_id_) / ++sub_generation_
+// 一条会话重建边界 (网关会话重新建立):
+//
+// - on_rsp_user_login 成功分支: 状态 -> LoggedIn。sub_manager_.on_logged_in() 完成
+//   清孤儿 -> 全量重置 -> 收集重订; 孤儿退订之后、重订启动之前调用
+//   reset_subscription_chain(), 让新会话从干净的订阅链开始。当前状态机进入 LoggingIn
+//   前旧链已由上面的会话收尾边界清空。
 //
 // 保留不触碰的定时器: auto_sched / md_shm_maint / event_shm_maint
 // ============================================================================
@@ -234,14 +241,7 @@ void MdApi::on_front_disconnected(const OnFrontDisconnectedField& rsp) {
     if (auto n = state_machine_.on_front_disconnected(rsp.reason)) notify_ui(*n);
     sub_manager_.on_session_lost();
     // 清理批次队列, 重置补订链路状态, 取消挂起的定时器并使回调失效
-    pending_batches_.clear();
-    sub_check_active_ = false;
-    sub_retry_count_ = 0;
-    if (sub_timer_id_ != 0) {
-        timer_queue_.cancel(sub_timer_id_);
-        sub_timer_id_ = 0;
-        SPDLOG_DEBUG("sub timer cancelled | on disconnect");
-    }
+    reset_subscription_chain();
     cancel_login_timer();  // 断线时取消可能挂起的登录超时
     // 取消可能挂起的连接超时 (Connecting -> Disconnected 场景)
     if (connect_timer_id_ != 0) {
@@ -249,7 +249,6 @@ void MdApi::on_front_disconnected(const OnFrontDisconnectedField& rsp) {
         connect_timer_id_ = 0;
         SPDLOG_DEBUG("connect timer cancelled | on disconnect");
     }
-    ++sub_generation_;  // 双保险: 使 cancel 前已被 tick 取出的回调也失效
     report_md_status();
     report_progress();
 }
@@ -269,14 +268,7 @@ void MdApi::disconnect() {
     if (auto n = state_machine_.on_disconnect()) notify_ui(*n);
     sub_manager_.on_idle();
     // 清理订阅链路 (与 on_front_disconnected 一致), 保留 auto_sched/md_shm_maint 等无关定时器
-    pending_batches_.clear();
-    sub_check_active_ = false;
-    sub_retry_count_ = 0;
-    if (sub_timer_id_ != 0) {
-        timer_queue_.cancel(sub_timer_id_);
-        sub_timer_id_ = 0;
-    }
-    ++sub_generation_;  // 双保险: 使 cancel 前已被 tick 取出的回调也失效
+    reset_subscription_chain();
     report_md_status();
     report_progress();
 }
@@ -296,14 +288,7 @@ void MdApi::on_rsp_user_logout(const OnRspUserLogoutField& rsp) {
     sub_manager_.on_session_lost();
     // 服务器登出后会话失效, 订阅全部无效, 清理订阅链路 (与 on_front_disconnected 一致),
     // 保留 auto_sched/md_shm_maint 等无关定时器
-    pending_batches_.clear();
-    sub_check_active_ = false;
-    sub_retry_count_ = 0;
-    if (sub_timer_id_ != 0) {
-        timer_queue_.cancel(sub_timer_id_);
-        sub_timer_id_ = 0;
-    }
-    ++sub_generation_;  // 双保险: 使 cancel 前已被 tick 取出的回调也失效
+    reset_subscription_chain();
     report_md_status();
     report_progress();
 }
@@ -393,15 +378,7 @@ void MdApi::on_rsp_user_login(const OnRspUserLoginField& rsp) {
         SPDLOG_INFO("orphan cleanup | unsub_count={}", plan.to_unsubscribe.size());
         batch_unsubscribe(plan.to_unsubscribe);
     }
-    pending_batches_.clear();
-    sub_check_active_ = false;
-    sub_retry_count_ = 0;
-    if (sub_timer_id_ != 0) {
-        timer_queue_.cancel(sub_timer_id_);
-        sub_timer_id_ = 0;
-        SPDLOG_DEBUG("sub timer cancelled | on relogin");
-    }
-    ++sub_generation_;
+    reset_subscription_chain();
     if (!plan.to_resubscribe.empty()) {
         sub_manager_.mark_pending(plan.to_resubscribe);
         enqueue_batches(std::move(plan.to_resubscribe));
