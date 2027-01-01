@@ -600,16 +600,25 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
         EXPECT_TRUE(backend().released);
         EXPECT_EQ(backend().registered_spi, nullptr);
     }
-    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Idle"; }))
-        << "disconnect must push Idle/Offline status";
-
-    bool disconnected_offline = false;
-    const auto statuses_after = account_status_frames();
-    for (const auto& frame : statuses_after) {
-        if (std::string(frame.account_id) == kAccountId) {
-            disconnected_offline = (frame.state == dztrader::AccountState::Offline);
+    // 断连终态由 update_status 依次写出 RTN_TD_STATUS(Idle) 与 ACCOUNT_STATUS(Offline)；
+    // 只等 Idle 可能在 ACCOUNT_STATUS 落帧之前返回（#1388）。按 docs/agents/flaky-tests.md
+    // 规则 4 有界等待可观察判据（Idle + 该账户最后一条 ACCOUNT_STATUS 为 Offline）成立，
+    // 断言保留、不放大固定等待。
+    auto last_account_status_offline = [this] {
+        bool offline = false;
+        for (const auto& frame : account_status_frames()) {
+            if (std::string(frame.account_id) == kAccountId) {
+                offline = (frame.state == dztrader::AccountState::Offline);
+            }
         }
-    }
+        return offline;
+    };
+    ASSERT_TRUE(wait_until([this, &last_account_status_offline] {
+        return latest_td_state() == "Idle" && last_account_status_offline();
+    })) << "disconnect must push Idle + ACCOUNT_STATUS Offline (last state="
+        << latest_td_state() << ")";
+
+    const bool disconnected_offline = last_account_status_offline();
     EXPECT_TRUE(disconnected_offline) << "last ACCOUNT_STATUS for the account must be Offline";
     EXPECT_EQ(latest_td_state(), "Idle");
 
