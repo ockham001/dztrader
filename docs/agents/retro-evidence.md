@@ -184,7 +184,7 @@ done < <(find "$BASE" -maxdepth 2 -path '*/session-*/session.v4.jsonl.zstd' -pri
 - **读源码/文档的只读命令连 `FAILED` / `FAIL:` 也不计**（#676 复盘 #656–#659）：`sed -n … scripts/check_docs_links.py` 读到 `print(f"FAIL: ...")`、`cat docs/agents/retro-evidence.md` 读到本节的 `FAILED`，都不是失败——#657 digest 2 条、#659 digest 1 条全是这种。**但读日志/CI artifact 仍照常计入**（`.log` / `LastTest` / `Testing/Temporary` / `.cache/ci` / artifact 路径、`cat log.txt`）：那才是管道吞掉退出码时补捞实红的证据来源。
 - **反向验证用 `DZ_EXPECT_RED=1` 标注**：拿旧代码跑一遍、确认新测试真的会红，是**有意取到的证据**，不是交付失败。命令前加 `DZ_EXPECT_RED=1`，条目仍进 digest 但带 `expected=expect-red`（#411 的「旧代码测试失败」就是这种）。不标注就只能靠人读 digest 判断。
 
-**手写 CI 轮询指标的口径**（#676）：只数 bash/shell 工具的 `command` 里**真实调用形态**（`gh run list|view` / `gh pr checks` / `gh api … actions/runs`），先剥掉引号内文本——URL（`…/actions/runs/<id>`）、AGENTS 引文、复盘自己 grep 指标名的命令都不再计入（旧口径下 #656 报 19 而实际 gh 端点调用 5 次、#659 报 1 而实际 0 次）。
+**手写 CI 轮询指标的口径**（#676 收窄调用形态，#1386 再区分轮询与一次性查询）：只数 bash/shell 工具的 `command` 里**真实调用形态**（`gh run list|view` / `gh pr checks` / `gh api … actions/runs`），先剥掉引号内文本——URL（`…/actions/runs/<id>`）、AGENTS 引文、复盘自己 grep 指标名的命令都不再计入（旧口径下 #656 报 19 而实际 gh 端点调用 5 次、#659 报 1 而实际 0 次）。#1386 起只有带**轮询证据**的调用才进 `hand-written CI polling`：命令含循环（`for` / `while`）、`sleep`、`--watch`、`--log`（含 `--log-failed`），或同一条命令多次调用 CI 端点，或同一会话内反复调用（≥2 个 CI 端点命令，同命令 ≥2 次亦然）。**一次性元数据/快照查询不计**（典型 `gh run view <id> --json … --jq …`，以及无轮询证据的单次 `gh run list` / `gh pr checks`），只保留在 `command patterns` 的端点原始计数里；`gh api … actions/runs` 单次直接调用仍计（#618 的量化对象），走 `wait-ci.sh` / `ci-log.sh` 的调用从不计入。
 
 ## 5. 其他取证源
 

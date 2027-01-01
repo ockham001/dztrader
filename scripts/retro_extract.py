@@ -129,6 +129,13 @@ MASKED_FAILURE_RES = (
 # 「引用指标名」的分析命令全被算成轮询（#656 digest 报 19，实际 gh 端点调用 5 次；#659 报 1，
 # 实为复盘自己 grep 指标名）。现在只认 bash/shell 工具的 `command`，先剥掉引号内文本，再按
 # 真实调用形态（`gh run list|view` / `gh pr checks` / `gh api ... actions/runs`）匹配。
+#
+# #1386（2027-01-01 wave #1364 interim retro #1）再收窄：一次性元数据查询（典型
+# `gh run view <id> --json ...`，无循环 / sleep / `--watch` / `--log`）不是「等 CI 的轮询」。
+# 计入 `hand-written CI polling` 的调用须有轮询证据：命令含循环（`for` / `while`）/
+# `sleep` / `--watch` / `--log`，或同一条命令多次调用 CI 端点，或同一会话内反复调用
+# （≥2 个端点命令 / 同命令 ≥2 次）。一次性查询只保留在 `command patterns` 的端点原始统计。
+# `gh api ... actions/runs` 是 #618 的量化对象，单次直接调用仍计（#1386 的「仍计」形态）。
 HAND_POLL_RES = (
     ("gh run list", re.compile(r"(?<![/\w])gh\s+run\s+list\b")),
     ("gh run view", re.compile(r"(?<![/\w])gh\s+run\s+view\b")),
@@ -136,15 +143,65 @@ HAND_POLL_RES = (
     ("gh api actions/runs", re.compile(r"(?<![/\w])gh\s+api\b[^\n]*\bactions/runs\b")),
 )
 HAND_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
+# 即使单次也计入的端点（issue #1386 明确列为「仍计」的直接 API 调用）。
+_HAND_POLL_ALWAYS_KINDS = frozenset({"gh api actions/runs"})
+# 轮询证据：循环 / sleep（`for` / `while` / `sleep` 词元）与 `--watch` / `--log` 旗标
+# （`--log-failed` 同样算）。在剥掉引号文本后再判定，避免引文误命中。
+_HAND_POLL_LOOP_RE = re.compile(r"\b(?:for|while)\b")
+_HAND_POLL_SLEEP_RE = re.compile(r"\bsleep\b")
+_HAND_POLL_WATCH_RE = re.compile(r"(?<![\w-])--watch\b")
+_HAND_POLL_LOG_RE = re.compile(r"(?<![\w-])--log(?:-failed)?\b")
 _QUOTED_TEXT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 
 
-def hand_poll_kinds(command: str) -> list[str]:
-    """命令文本里真实出现的 CI 轮询调用种类（引号内文本与 URL 不算）。"""
+def _hand_poll_stripped(command: str) -> str:
+    return _QUOTED_TEXT_RE.sub("", command)
+
+
+def hand_poll_endpoint_kinds(command: str) -> list[str]:
+    """命令里真实出现的 CI 端点种类（去重、按声明顺序；引号内文本与 URL 不算）。
+
+    这是 #676 的原始端点识别，`command patterns` 保留它，不随 #1386 的轮询判定变化。
+    """
     if not command.strip():
         return []
-    stripped = _QUOTED_TEXT_RE.sub("", command)
+    stripped = _hand_poll_stripped(command)
     return [label for label, pattern in HAND_POLL_RES if pattern.search(stripped)]
+
+
+def hand_poll_occurrences(command: str) -> list[str]:
+    """命令里每一次 CI 端点调用（按出现次数，每条一项）。"""
+    stripped = _hand_poll_stripped(command)
+    occurrences: list[str] = []
+    for label, pattern in HAND_POLL_RES:
+        occurrences.extend([label] * sum(1 for _ in pattern.finditer(stripped)))
+    return occurrences
+
+
+def hand_poll_kinds(command: str, *, session_repeat: bool = False) -> list[str]:
+    """命令里计入 `hand-written CI polling` 的调用（按出现次数，每条一项）。
+
+    一次性元数据查询（典型 `gh run view <id> --json ...`）不计，除非命令含轮询证据
+    （循环 / sleep / `--watch` / `--log` / 同命令多次端点）或会话内重复调用
+    （`session_repeat=True`，由 `extract` 按整会话的端点命令数 ≥2 判定）；`gh api ... actions/runs`
+    单次也按旧口径计。
+    """
+    occurrences = hand_poll_occurrences(command)
+    if not occurrences:
+        return []
+    if session_repeat:
+        return occurrences
+    stripped = _hand_poll_stripped(command)
+    has_polling_shape = (
+        len(occurrences) >= 2
+        or _HAND_POLL_LOOP_RE.search(stripped)
+        or _HAND_POLL_SLEEP_RE.search(stripped)
+        or _HAND_POLL_WATCH_RE.search(stripped)
+        or _HAND_POLL_LOG_RE.search(stripped)
+    )
+    if has_polling_shape:
+        return occurrences
+    return [label for label in occurrences if label in _HAND_POLL_ALWAYS_KINDS]
 
 # 预期红（#424 AC5）：下列命令的「失败」是**设计内**的，不能算交付失败。
 #   - `--selftest`：仓库里每个检查器都有「必须拒绝」的自测（`review_marker.py --selftest`
@@ -1027,6 +1084,7 @@ def extract(path: Path, decompose: bool = False) -> str:
     retries: collections.Counter[str] = collections.Counter()
     turns: list[list] = []
     patterns: collections.Counter[str] = collections.Counter()
+    hand_poll_commands: list[str] = []
 
     for event in events:
         kind = event.get("type")
@@ -1055,11 +1113,15 @@ def extract(path: Path, decompose: bool = False) -> str:
             ):
                 if needle in lowered:
                     patterns[key] += 1
-            # 手写 CI 轮询单独计数（#676）：只认 bash/shell 的 command，且只认真实 gh 调用
-            # 形态——URL、AGENTS 引文、复盘里引用指标名的命令都不算。
+            # 手写 CI 轮询（#676 只认 bash/shell 的 command + 真实 gh 端点形态，URL、AGENTS
+            # 引文与复盘引用指标名的命令不算；#1386 只把有轮询证据/会话重复的调用计入指标，
+            # 一次性元数据查询只留在 command patterns）。
             if name in HAND_POLL_TOOL_NAMES:
-                for key in hand_poll_kinds(args.get("command") or ""):
+                poll_command = args.get("command") or ""
+                for key in hand_poll_endpoint_kinds(poll_command):
                     patterns[key] += 1
+                if hand_poll_occurrences(poll_command):
+                    hand_poll_commands.append(poll_command)
         elif kind == "tool/result":
             message = data.get("message") or {}
             call_id = message.get("toolCallId", "")
@@ -1130,8 +1192,13 @@ def extract(path: Path, decompose: bool = False) -> str:
     out.append(f"- tools: {dict(tools.most_common())}")
     out.append(f"- command patterns: {dict(patterns)}")
     # #618：「等 CI 只允许 wait-ci.sh」的量化对照。比值 >1 说明手写轮询比唯一入口用得多，
-    # 下一轮复盘据此判断纪律是否真的被执行（口径与假阳性修正见 HAND_POLL_RES 注释）。
-    hand_polls = sum(patterns.get(key, 0) for key, _pattern in HAND_POLL_RES)
+    # 下一轮复盘据此判断纪律是否真的被执行（口径与假阳性修正见 HAND_POLL_RES 注释；
+    # #1386 起只计有轮询证据的调用，同一会话 ≥2 个 CI 端点命令按反复调用计）。
+    session_repeat = len(hand_poll_commands) >= 2
+    hand_polls = sum(
+        len(hand_poll_kinds(command, session_repeat=session_repeat))
+        for command in hand_poll_commands
+    )
     out.append(
         f"- hand-written CI polling: {hand_polls} (wait-ci calls: {patterns.get('wait-ci', 0)})"
     )
