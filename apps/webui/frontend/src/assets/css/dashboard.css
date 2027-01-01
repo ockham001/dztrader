@@ -95,18 +95,24 @@
    `--border-neutral-l1`（浅色 1.15:1、深色 1.31:1，均高于门禁的可区分下限 1.10）。
    本文件里所有「用背景 token 当边框」的站点一并收编（顶栏/侧栏头另见 layout.css
    与 Sidebar.vue 的同批改动）。 */
+/* #1368：底线改由单元格自绘 inset box-shadow（画在盒内、随单元格 paint 与 sticky 移动），
+   冻结列同时不再声明 will-change 合成层 —— 合成层在分数像素（125% / 150% 缩放）下按层取整
+   会吃掉隔行的 1px border-bottom。1px 透明 border 只占盒模型（表头高 28px / 数据行 35px 不变），
+   可见线全部由 box-shadow 画出；三表面板作用域共享本规则，线色 token 不变（--border-neutral-l1）。
+   冻结列规则（下方 #1231 段）不重声明 border-bottom / box-shadow：与普通单元格同一条底线。 */
 .dashboard-panel .ds-table thead th {
   background: var(--bg-card);
-  border-bottom: 1px solid var(--border-neutral-l1);
+  border-bottom: 1px solid transparent;
+  box-shadow: inset 0 -1px 0 var(--border-neutral-l1);
 }
 .dashboard-panel .ds-table tbody td {
   background: var(--bg-card);
-  border-bottom: 1px solid var(--border-neutral-l1);
+  border-bottom: 1px solid transparent;
+  box-shadow: inset 0 -1px 0 var(--border-neutral-l1);
 }
 .dashboard-panel .ds-table th.frozen,
 .dashboard-panel .ds-table td.frozen {
   background: var(--bg-card);
-  border-bottom: 1px solid var(--border-neutral-l1);
 }
 .dashboard-panel .auto-scroll {
   background: var(--bg-card);
@@ -190,17 +196,18 @@
   line-height: var(--body-xs-line-height);
   letter-spacing: var(--body-xs-letter-spacing);
   /* #1304：仅仪表盘面板作用域切 separate；collapse 模型下边框归表格网格，sticky 表头 / 冻结列
-     滚动时单元格的 border-bottom 随网格线消失。separate 下每格自己持有 1px 底线，表头 / 冻结列
-     移动时仍可见；border-spacing: 0 保持表头高 / 行高 / 列宽 / 表宽不变。全局 `.ds-table` 仍为
-     collapse（components.css），不迁移全站表格。 */
+     滚动时单元格底线随网格线消失。separate 下每格自己持有 1px 底线，且 #1368 起由单元格自绘
+     inset box-shadow（见上方「面板内表格背景/边框覆盖」段），表头 / 冻结列移动时仍可见；
+     border-spacing: 0 保持表头高 / 行高 / 列宽 / 表宽不变。全局 `.ds-table` 仍为 collapse
+     （components.css），不迁移全站表格。 */
   border-collapse: separate;
   border-spacing: 0;
   width: 100%;
 }
 
 /* 表头 — body-xs-strong（仅面板内） */
-/* 不在此设 background / border-bottom：两者都由上方「面板内表格背景/边框覆盖」段
-   统一给（bg-card + bg-base-secondary）。原先这里是无前缀的 .ds-table thead th，
+/* 不在此设 background / border-bottom / 自绘底线：它们都由上方「面板内表格背景/边框覆盖」段
+   统一给（bg-card + inset box-shadow）。原先这里是无前缀的 .ds-table thead th，
    靠上方 .dashboard-panel .ds-table thead th（特异性更高）压住才没生效；收进面板
    作用域后两者同特异性，后出现的这条会覆盖掉上方规则 —— 表头背景与分割线颜色改由
    这里决定（#347 实测：分割线 #F5F5F5 → #E5E5E5）。同一属性只能保留一处定义。 */
@@ -221,10 +228,10 @@
 }
 
 /* 紧凑行间距 — 持仓/委托表（仅面板内）
-   不在此设 border-bottom：原始代码里 .dashboard-panel .ds-table tbody td（特异性更高）
-   的 bg-base-secondary 边框胜出。收进面板作用域后两者同特异性，若这里再写
-   border-neutral-l1 就会把分割线颜色换掉（#347 视觉回归）。分割线颜色统一由
-   上方「面板内表格背景/边框覆盖」段决定。 */
+   不在此设 border-bottom / 自绘底线：原始代码里 .dashboard-panel .ds-table tbody td
+   （特异性更高）的边框胜出。收进面板作用域后两者同特异性，若这里再写
+   border-neutral-l1 就会把分割线颜色换掉（#347 视觉回归）。底线统一由上方
+   「面板内表格背景/边框覆盖」段决定（#1368 起为 inset box-shadow）。 */
 .dashboard-panel .ds-table--dense tbody td {
   padding: var(--spacer-6) var(--spacer-10);
   white-space: nowrap;
@@ -262,13 +269,16 @@
      #1232 三表共享的 24px 水平内边距与 TableTextCell `maxWidth = width − 24` 同源，第二列
      left 才能与首列无缝衔接；
    - 层叠契约：thead 行 z-index 3 > 冻结 td z-index 2 > 普通 td；冻结表头格在表头上下文内
-     z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）。 */
+     z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）；
+   - #1368：不得再声明 `will-change` / `transform` / `filter` / `contain` 等合成层触发属性——
+     分数像素（125% / 150% 缩放）下合成层按层取整会吃掉隔行的 1px 底线；底线由上方
+     「面板内表格背景/边框覆盖」段的 inset box-shadow 自绘（随单元格 paint 与 sticky 移动），
+     此处不重声明 border-bottom / box-shadow，冻结列与非冻结列共用同一条规则。 */
 .dashboard-panel .ds-table th.frozen,
 .dashboard-panel .ds-table td.frozen {
   position: sticky;
   left: var(--frozen-column-offset, 0);
   z-index: 2;
-  will-change: transform;
   flex-shrink: 0;
   box-sizing: border-box;
   min-width: -moz-max-content;

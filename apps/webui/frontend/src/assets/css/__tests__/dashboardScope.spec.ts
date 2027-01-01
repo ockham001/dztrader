@@ -741,8 +741,9 @@ describe('#1232 委托 / 资金表固定首列与显示统一（CSS 规则文本
 })
 
 // #1304：仪表盘表格边框模型（父 spec #1302）。仅仪表盘面板作用域切 separate + border-spacing: 0，
-// 全局 `.ds-table` 保持 collapse；表头底线由单元格自身 border-bottom 承担，表头 / 行高 / 列宽 /
-// 表宽规则不新增改动。jsdom 无布局引擎，像素级验收按 AC 在真实浏览器进行（`⏳`）。
+// 全局 `.ds-table` 保持 collapse；1px 底线留在单元格盒模型里，表头 / 行高 / 列宽 / 表宽规则不新增
+// 改动（底线着色自 #1368 起改由单元格自绘 inset box-shadow 承担，见下方 #1368 段）。
+// jsdom 无布局引擎，像素级验收按 AC 在真实浏览器进行（`⏳`）。
 describe('#1304 仪表盘表格边框模型（CSS 规则文本）', () => {
   it('仪表盘面板作用域表格：border-collapse: separate + border-spacing: 0', () => {
     const decls = declarationsBySelector('.dashboard-panel .ds-table')
@@ -770,21 +771,105 @@ describe('#1304 仪表盘表格边框模型（CSS 规则文本）', () => {
     expect(spacings).toEqual(['.dashboard-panel .ds-table: 0'])
   })
 
-  it('表头 / 单元格 / 冻结列边框仍由自身 border-bottom 承担（separate 下随 sticky 表头与冻结列移动）', () => {
+  it('表头 / 单元格 / 冻结列的 1px 底线仍留在盒模型（separate 下随 sticky 表头与冻结列移动），着色由 #1368 自绘承担', () => {
     expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('border-bottom'))
-      .toBe('1px solid var(--border-neutral-l1)')
+      .toBe('1px solid transparent')
     expect(declarationsBySelector('.dashboard-panel .ds-table tbody td').get('border-bottom'))
-      .toBe('1px solid var(--border-neutral-l1)')
-    // 冻结列规则自带同一条 border-bottom（th / td 共用一条合并选择器）
+      .toBe('1px solid transparent')
+    // 冻结列不再重声明 border-bottom：从共享规则继承同一条 1px 底线（#1368）
     expect(declarationsBySelector('.dashboard-panel .ds-table th.frozen').get('border-bottom'))
-      .toBe('1px solid var(--border-neutral-l1)')
+      .toBeUndefined()
     // 几何不变量保持：表头高 28px、首列 / 三表 24px 内边距不改
     expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('height')).toBe('28px')
     expect(declarationsBySelector('.dashboard-panel .ds-table thead th').get('padding'))
       .toBe('0 var(--spacer-10)')
-    // 表头 sticky 仍在（底线可见依赖 separate 下 border 随表头单元格移动）
+    // 表头 sticky 仍在（底线可见依赖 separate 下单元格 paint 随 sticky 表头 / 冻结列移动）
     expect(declarationsBySelector('.dashboard-panel__thead').get('position')).toBe('sticky')
     expect(declarationsBySelector('.dashboard-panel__thead').get('top')).toBe('0')
+  })
+})
+
+// #1368：仪表盘三表冻结列网格线（父 spec #1366 问题 1）。持仓表冻结前两列、委托 / 资金固定首列
+// 共用 sticky 规则；旧规则里的 `will-change: transform` 让每个冻结单元格各自成为合成层，在分数像素
+// （125% / 150% 缩放）下 1px 底线被层取整吃掉（隔行消失）。修复走主流 CSS：去掉合成层触发属性 +
+// separate 模型下由单元格用 inset box-shadow 自绘底线（阴影画在盒内、随单元格 paint 与 sticky 移动），
+// 三表共享同一条面板作用域规则；不引第三方表格库、不做 JS 贴线、网格线颜色 token 不变。
+// jsdom 无布局引擎，缩放 / 滚动像素验收按 AC 在真实浏览器进行（`⏳`）。
+describe('#1368 仪表盘三表冻结列网格线连续（CSS 规则文本）', () => {
+  const GRIDLINE_SHADOW = 'inset 0 -1px 0 var(--border-neutral-l1)'
+  /** 触发独立合成层 / 分数像素取整的属性（冻结列不得声明） */
+  const COMPOSITING_PROPS = new Set([
+    'will-change',
+    'transform',
+    'translate',
+    'scale',
+    'rotate',
+    'filter',
+    'backdrop-filter',
+    'perspective',
+    'contain',
+    'content-visibility',
+    'backface-visibility',
+    'opacity',
+  ])
+
+  it('冻结列不再形成独立合成层：.frozen 规则无 will-change / transform / filter / contain 等属性，dashboard.css 无 will-change', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const offenders: string[] = []
+    root.walkRules((rule) => {
+      if (!rule.selectors.some((item) => /\.frozen\b/.test(item.trim()))) return
+      rule.walkDecls((decl) => {
+        const prop = decl.prop.trim()
+        if (!COMPOSITING_PROPS.has(prop)) return
+        offenders.push(`${rule.selector.trim()} { ${prop}: ${decl.value.trim()} }`)
+      })
+    })
+    expect(offenders, `冻结列仍声明合成层触发属性（分数像素下会吃掉 1px 底线）：\n${offenders.join('\n')}`)
+      .toEqual([])
+    expect(SOURCE).not.toMatch(/will-change\s*:/)
+  })
+
+  it('单元格自绘连续底线：表头 / 单元格共用一条 inset box-shadow，冻结列不另写底线；1px 仍留在盒模型', () => {
+    for (const selector of [
+      '.dashboard-panel .ds-table thead th',
+      '.dashboard-panel .ds-table tbody td',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('box-shadow')).toBe(GRIDLINE_SHADOW)
+      // 1px 仍由透明 border 占位（表头高 28px、数据行 35px 不变），可见线只由盒内阴影画
+      expect(decls.get('border-bottom')).toBe('1px solid transparent')
+    }
+    // 冻结列规则不重声明 border-bottom / box-shadow：同一底线从共享规则继承
+    for (const selector of [
+      '.dashboard-panel .ds-table th.frozen',
+      '.dashboard-panel .ds-table td.frozen',
+    ]) {
+      const decls = declarationsBySelector(selector)
+      expect(decls.get('border-bottom')).toBeUndefined()
+      expect(decls.get('box-shadow')).toBeUndefined()
+    }
+  })
+
+  it('三表共用同一条面板作用域规则：表格 box-shadow 只在共享选择器出现，无面板特例 / 行状态特例，颜色 token 不变', () => {
+    const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
+    const gridlines: { selector: string; value: string }[] = []
+    root.walkDecls('box-shadow', (decl) => {
+      const rule = decl.parent as Rule
+      for (const selector of rule.selectors.map((item) => item.trim())) {
+        if (!/\.ds-table/.test(selector)) continue
+        gridlines.push({ selector, value: decl.value.trim() })
+      }
+    })
+    expect(gridlines.map((entry) => entry.selector).sort()).toEqual([
+      '.dashboard-panel .ds-table tbody td',
+      '.dashboard-panel .ds-table thead th',
+    ])
+    // 线色 token 不变：--border-neutral-l1（不硬编码色值，不换背景 token / 其它边框 token）
+    expect(gridlines.every((entry) => entry.value === GRIDLINE_SHADOW)).toBe(true)
+    // 三个面板（position / fund / orders）共用 .dashboard-panel 作用域，不出现任一单表面板特例
+    expect(gridlines.some((entry) => /dashboard-panel--/.test(entry.selector))).toBe(false)
+    // 空表 / 单行 / 多行同一规则：底线不挂在 :last-child / :first-child / tr+tr 等行状态上
+    expect(gridlines.every((entry) => !/:(last|first|only|nth)-child|\+\s*tr/.test(entry.selector))).toBe(true)
   })
 })
 
