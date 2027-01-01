@@ -149,8 +149,8 @@ _HAND_POLL_ALWAYS_KINDS = frozenset({"gh api actions/runs"})
 # （`--log-failed` 同样算）。在剥掉引号文本后再判定，避免引文误命中。
 _HAND_POLL_LOOP_RE = re.compile(r"\b(?:for|while)\b")
 _HAND_POLL_SLEEP_RE = re.compile(r"\bsleep\b")
-_HAND_POLL_WATCH_RE = re.compile(r"(?<![\w-])--watch\b")
-_HAND_POLL_LOG_RE = re.compile(r"(?<![\w-])--log(?:-failed)?\b")
+_HAND_POLL_WATCH_RE = re.compile(r"(?<![\w-])--watch(?![\w-])")
+_HAND_POLL_LOG_RE = re.compile(r"(?<![\w-])--log(?:-failed)?(?![\w-])")
 _QUOTED_TEXT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 
 

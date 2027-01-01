@@ -175,7 +175,7 @@ done < <(find "$BASE" -maxdepth 2 -path '*/session-*/session.v4.jsonl.zstd' -pri
 
 **注意**：`.cache/` 不在版本控制内，跨会话保留但可随时被 `rm -rf`；需要长期保留的结论写进 issue/ADR，不写进 `.cache/`。
 
-### 4.2 digest 里的「预期红」与只读噪声（#424 AC5，口径 #676 收窄）
+### 4.2 digest 里的「预期红」与只读噪声（#424 AC5，口径 #676 / #1386 收窄）
 
 `## masked failures` 只收**交付面**的实红（`isError` 为 false、但输出里有 `rc=[1-9]` / `FAILED` / `FAIL:` / 行首 `error:`）。四类不算：
 

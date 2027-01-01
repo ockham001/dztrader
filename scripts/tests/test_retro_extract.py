@@ -432,11 +432,22 @@ class HandPollMetricTest(unittest.TestCase):
             ["gh run view"],
         )
         self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --log-failed"),
+            ["gh run view"],
+        )
+        self.assertEqual(
             retro_extract.hand_poll_kinds(
-                "gh run view 1 --json status; gh run view 2 --json status"
+                "while true; do gh run view 1 --json status; done"
             ),
+            ["gh run view"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --json status; gh run view 2 --json status"),
             ["gh run view", "gh run view"],
         )
+        # 前缀相似旗标不是轮询证据（`--log-file` / `--watch-extra`）。
+        self.assertEqual(retro_extract.hand_poll_kinds("gh run view 1 --log-file"), [])
+        self.assertEqual(retro_extract.hand_poll_kinds("gh run view 1 --watch-extra"), [])
 
     def test_one_shot_snapshots_do_not_count_as_polling(self) -> None:
         self.assertEqual(
@@ -667,17 +678,24 @@ class ExtractMaskedFailuresTest(SessionLogTestBase):
     def test_hand_written_ci_polling_counts_session_repeats(self) -> None:
         # 同一会话内 ≥2 个 CI 端点命令（同命令 ≥2 次亦然）按反复调用计入。
         one_shot = "gh run view 53091155865 --json headSha"
-        session = self._write_session(
-            [
-                {"type": "session", "data": {}},
-                self._call("c1", "bash", one_shot),
-                self._result("c1", "abc\n"),
-                self._call("c2", "bash", one_shot),
-                self._result("c2", "def\n"),
-            ]
-        )
-        digest = retro_extract.extract(session)
-        self.assertIn("- hand-written CI polling: 2 (wait-ci calls: 0)", digest, digest)
+        for commands in (
+            (one_shot, one_shot),
+            (one_shot, "gh run list --branch main --limit 5"),
+        ):
+            with self.subTest(commands=commands):
+                session = self._write_session(
+                    [
+                        {"type": "session", "data": {}},
+                        self._call("c1", "bash", commands[0]),
+                        self._result("c1", "abc\n"),
+                        self._call("c2", "bash", commands[1]),
+                        self._result("c2", "def\n"),
+                    ]
+                )
+                digest = retro_extract.extract(session)
+                self.assertIn(
+                    "- hand-written CI polling: 2 (wait-ci calls: 0)", digest, digest
+                )
 
 
 def _event(kind: str, time_ms: int, **data) -> dict:
