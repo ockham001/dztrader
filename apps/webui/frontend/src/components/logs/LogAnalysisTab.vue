@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -76,14 +76,38 @@ const statCards = computed(() => {
   ]
 })
 
-const chartOption = computed(() => {
-  const levels = ['info', 'warning', 'error', 'critical']
-  const colors: Record<string, string> = {
-    info: '#15A877',
-    warning: '#FEA900',
-    error: '#E8463A',
+/**
+ * 设计 token → 实际颜色值（#1372）。
+ * ECharts 用 Canvas 渲染，不能解析 `var(--token)`（zrender 只认具体颜色值，遇到
+ * `var(...)` 会静默回退默认色）；从根元素读当前主题下 token 的计算值，token 仍是
+ * 唯一来源（与 SysmonHistoryChart 同型做法）。主题切换时重解析，避免图表保留旧主题色。
+ */
+function resolveThemeToken(token: string): string {
+  if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') return 'transparent'
+  const value = getComputedStyle(document.documentElement).getPropertyValue(token).trim()
+  return value || 'transparent'
+}
+
+function currentChartColors(): Record<string, string> {
+  return {
+    info: resolveThemeToken('--status-success-default'),
+    warning: resolveThemeToken('--status-alert-default'),
+    error: resolveThemeToken('--status-error-default'),
+    // critical 的色板归 #1373（日志色板统一）；#1372 只把旧状态色 hex 收编为 token
     critical: '#b000ff',
   }
+}
+
+const chartColors = ref<Record<string, string>>(currentChartColors())
+const refreshChartColors = (): void => {
+  chartColors.value = currentChartColors()
+}
+let chartThemeClassObserver: MutationObserver | undefined
+let chartThemeMedia: MediaQueryList | undefined
+
+const chartOption = computed(() => {
+  const levels = ['info', 'warning', 'error', 'critical']
+  const colors = chartColors.value
 
   const xData = store.timeline.map(b => b.ts)
   const series = levels.map(lvl => ({
@@ -141,9 +165,23 @@ async function handleBucketChange(value: string | number): Promise<void> {
 }
 
 onMounted(() => {
+  refreshChartColors()
+  if (typeof MutationObserver === 'function') {
+    chartThemeClassObserver = new MutationObserver(refreshChartColors)
+    chartThemeClassObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  }
+  if (typeof window.matchMedia === 'function') {
+    chartThemeMedia = window.matchMedia('(prefers-color-scheme: dark)')
+    chartThemeMedia.addEventListener('change', refreshChartColors)
+  }
   if (store.selectedFile) {
     store.loadAnalysisData()
   }
+})
+
+onUnmounted(() => {
+  chartThemeClassObserver?.disconnect()
+  chartThemeMedia?.removeEventListener('change', refreshChartColors)
 })
 
 watch(() => store.selectedFile, (newFile) => {

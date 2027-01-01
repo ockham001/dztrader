@@ -605,7 +605,7 @@ pre {
        offset 取**正**（环在控件外）：勾选态 .ds-check__box 的填充是 --bg-brand，
        开关打开时 track 也是 --bg-brand（中性墨色）；环色 --border-focus 与 --bg-brand
        浅/深同值，环压在选中底上只有 1:1，低于 WCAG 1.4.11 的 3:1；环画在外面时
-       观测底是页面/卡片（14–18:1），见 focusRing.spec.ts 的 offset 断言。 */
+       观测底是页面/卡片/三级底（16.24–18.90:1 浅、11.57–17.45:1 深），见 focusRing.spec.ts 的 offset 断言。 */
     .ds-switch input:focus-visible + .ds-switch__track,
     .ds-check input:focus-visible + .ds-check__box,
     .ds-radio input:focus-visible + .ds-radio__dot {
@@ -894,7 +894,7 @@ pre {
     }
     .ds-conn-banner--reconnecting {
         background: var(--status-alert-surface-l1);
-        color: var(--status-alert-default);
+        color: var(--status-alert-on-surface);
     }
     .ds-conn-banner--failed {
         background: var(--status-error-surface-l1);

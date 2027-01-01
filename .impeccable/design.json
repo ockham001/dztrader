@@ -250,7 +250,7 @@
       "name": "Primary Button",
       "kind": "button",
       "refersTo": "button-primary",
-      "description": "The confirmation action. Inverted ink, not brand violet.",
+      "description": "The confirmation action. Inverted ink (--bg-invert), token-distinct from the brand identity fill; carries no brand meaning.",
       "html": "<button class=\"ds-btn ds-btn--primary\">保存更改</button>",
       "css": ".ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:var(--spacer-6); height:28px; padding:0 var(--spacer-12); border-radius:var(--radius-8); border:1px solid transparent; cursor:pointer; user-select:none; white-space:nowrap; font-family:var(--body-base-strong-font-family); font-size:var(--body-base-strong-font-size); line-height:var(--body-base-strong-line-height); font-weight:var(--body-base-strong-font-weight); letter-spacing:var(--body-base-strong-letter-spacing); transition:background .12s ease, color .12s ease, border-color .12s ease, opacity .12s ease; } .ds-btn--primary { background:var(--bg-invert); color:var(--bg-base-default); border-color:var(--bg-invert); } .ds-btn--primary:hover { background:var(--bg-invert-hover); border-color:var(--bg-invert-hover); } .ds-btn--primary:active { background:var(--bg-invert-active); border-color:var(--bg-invert-active); } .ds-btn--primary[disabled] { background:var(--bg-invert-disabled); color:var(--text-oninvert-disabled); border-color:transparent; cursor:not-allowed; }"
     },

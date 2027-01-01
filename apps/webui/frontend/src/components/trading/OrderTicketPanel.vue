@@ -789,9 +789,9 @@ function onFormKeydown(event: KeyboardEvent): void {
 .order-ticket__submit {
   width: 100%;
   height: var(--spacer-40);
-  /* 20px + 600 = WCAG 大字号（18.66px bold 起），红/绿实心底上的白字按 3:1 口径达标
-     （--color-rise 4.09:1、--color-fall 3.46:1）；正文档 4.5:1 会要求重设涨跌色相，
-     那属于涨跌色专项，不在本票。 */
+  /* #1372：文字随主题翻色（--text-onaccent：浅 #FFFFFF / 深 #151517），红/绿实心底
+     两主题均过 4.5:1（浅 rise 5.04 / fall 4.96，深 rise 5.89 / fall 6.72；
+     20px + 600 的 WCAG 大字号口径 3:1 也满足）。 */
   font-size: var(--body-lg-font-size);
   line-height: var(--body-lg-line-height);
   font-weight: var(--font-weight-strong);

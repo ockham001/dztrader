@@ -102,13 +102,13 @@
    结论是「外环 + 修掉裁切源」，不是「内环规避裁切」：
 
    1. **内环（负 offset）不可接受**：环落在元素自己的填充色上。实测本仓的填充控件——
-      浅色 `.ds-btn--primary`（--bg-invert #262626）上 ink 环只有 **1.18:1**、深色同款
-      **1.00:1**（完全消失）、`.ds-btn--brand` 2.66:1、勾选态 `.ds-check__box` 2.66:1、
-      深色勾选态开关 2.42:1。这比本票要修的原始缺陷（12%/18% 灰边框 1.16–1.57:1）还差，
+      `.ds-btn--primary`（--bg-invert / --bg-brand，浅 #0F1115 / 深 #F9FAFB）与勾选态
+      `.ds-check__box`、开关选中态（同为 --bg-brand 中性墨色）上，环与填充**同值 1:1**
+      （完全消失）。这比本票要修的原始缺陷（12%/18% 灰边框 1.16–1.57:1）还差，
       等于把问题从「边框太淡」换成「焦点环贴着色块看不见」。负 offset 的唯一好处是躲开
       祖先裁切——用错的代价换来的好处不值得。
-   2. **外环的观测底是页面**（--bg-base-default / --bg-card / 三级底），实测 14.23–17.93:1
-      （浅）与 8.23–14.23:1（深），全程远超 4.5:1；被 `tokenContrast.spec.ts` 的
+   2. **外环的观测底是页面**（--bg-base-default / --bg-card / 三级底），实测 16.24–18.90:1
+      （浅）与 11.57–17.45:1（深），全程远超 4.5:1；被 `tokenContrast.spec.ts` 的
       `focus-ring-on-*` 三条钉住。
    3. **外环的唯一失败面是 `overflow` 祖先裁切**，本仓只有两处需要处理，两处都在
       Playwright 逐页 Tab 扫描里定位到、修复后复扫确认：
@@ -472,7 +472,7 @@ body {
 }
 /* Status colors only on percentage values */
 .topbar__resource--normal .res-value { color: var(--status-success-default); }
-.topbar__resource--warn .res-value { color: var(--status-alert-default); }
+.topbar__resource--warn .res-value { color: var(--status-alert-on-surface); }
 .topbar__resource--danger .res-value { color: var(--status-error-default); }
 /* Service status icons (MD/TD/STG) — same color scheme */
 .topbar__resource--svc .res-icon { display: inline-flex; align-items: center; }

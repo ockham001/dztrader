@@ -253,6 +253,9 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
   { id: 'tag-warning', usage: '警告标签（.ds-tag--warning：开发中/演示）', fg: '--status-warning-on-surface', bg: '--status-warning-surface-l1', base: '--bg-card', min: 4.5 },
   { id: 'tag-danger', usage: '危险标签（.ds-tag--danger：废单/已停止）', fg: '--status-error-on-surface', bg: '--status-error-surface-l1', base: '--bg-card', min: 4.5 },
   { id: 'tag-partial', usage: '「部分成交」标签（面板内 .ds-tag--alert，蓝色，历史类名）', fg: '--status-primary-on-surface', bg: '--status-primary-surface-l1', base: '--bg-card', min: 4.5 },
+  // #1372：alert 族补齐 -on-surface 文字档（此前直接拿 -default 当文字色，浊底上仅 ~2.3:1）；
+  // 消费方：.ds-conn-banner--reconnecting / 顶栏 warn 数值 / 面板告警条 / 行情源自动登录 off 文案。
+  { id: 'alert-label', usage: 'alert 状态文字 on alert 浊底（.ds-conn-banner--reconnecting 等）', fg: '--status-alert-on-surface', bg: '--status-alert-surface-l1', base: '--bg-card', min: 4.5 },
   // #354：中性委托标签（无 ds-tag-- 修饰）的白叠底。原先这是 dashboard.css 里的裸写
   // `rgba(255,255,255,.08)`，按 #354 的纯 token 化要求收敛为 `--tag-muted-surface`（同值）。
   // 按 development-checklist A3「新增会承载文字的 token 要在 CONTRAST_PAIRS 加一行」，
@@ -271,6 +274,10 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
   // 要求「除既有 4 项外视觉零变化」、票面亦明确「不改涨跌色语义方向」，故先登记为已知项。
   { id: 'rise-on-card', usage: '涨（红）文字 on 卡片', fg: '--color-rise', bg: '--bg-card', base: '--bg-card', min: 4.5 },
   { id: 'fall-on-card', usage: '跌（绿）文字 on 卡片', fg: '--color-fall', bg: '--bg-card', base: '--bg-card', min: 4.5 },
+  // #1372：下单单向提交按钮的实心涨跌底 + 随主题翻色的文字（--text-onaccent）。
+  // 深色 fall #4AB071 上白字只有 2.71:1，故 --text-onaccent 深色取近黑 #151517。
+  { id: 'order-ticket-buy-label', usage: '下单买入提交按钮文字 on --color-rise', fg: '--text-onaccent', bg: '--color-rise', base: '--bg-base-default', min: 4.5 },
+  { id: 'order-ticket-sell-label', usage: '下单卖出提交按钮文字 on --color-fall', fg: '--text-onaccent', bg: '--color-fall', base: '--bg-base-default', min: 4.5 },
 
   // 非文字分隔线：口径不是 WCAG 1.4.11 的 3:1（那会让整族 border token 变红，等于重做
   // 边框系统，不在本波范围），而是「必须与背景可区分」≥1.10 —— 1.00 等于线消失。
