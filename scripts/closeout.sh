@@ -34,8 +34,9 @@
 #   ./scripts/closeout.sh --selftest                                      # 临时仓库 + 假 gh/git
 #
 # 可选参数:
-#   --title <text>              PR 标题（默认由 issue 标题派生 `<type>(#<n>): <subject>`；
-#                               无法派生时拒绝并打印候选，要求显式传 --title。有效上限
+#   --title <text>              PR 标题（默认由 issue 标题派生，三种形态：`<type>(#<n>): <subject>`、
+#                               `<type>: <subject>`、`<type>(<scope>): <subject>`（丢弃 scope，类型取
+#                               标题第一段）；无法派生时拒绝并打印候选，要求显式传 --title。有效上限
 #                               = 72 − len(" (#<PR>)")：3 位号 = 65、4 位号 = 64，#881）
 #   --pr-body-file <path>       PR 正文（建新 PR 时必填；已有 PR 可省略）
 #   --close-comment-file <path> 关闭评论草稿（只在输出里给出路径，不读内容）
@@ -110,12 +111,14 @@ resolve_python() {
     printf '%s\n' "$py"
 }
 
-# PR 标题派生（#863）：issue 标题 → PR 标题。两种形态，作用域一律换成本票号：
+# PR 标题派生（#863 / #1403）：issue 标题 → PR 标题。三种形态，作用域一律换成本票号：
 #   真实形态 `<type>(#<母票>): <主题>` → `<type>(#<本票>): <主题>`（本仓子票的实际形态）
 #   旧形态   `<type>: <主题>`          → `<type>(#<本票>): <主题>`（与 #863 之前逐字节一致）
+#   scope 形态 `<type>(<scope>): <主题>` → `<type>(#<本票>): <主题>`（#1403：丢弃组件 scope，
+#             如 `fix(webui):` / `docs(agents):`；scope 不以 `#` 开头，类型仍取标题第一段）
 # 类型只取标题里已有的第一段，**不按分支名猜**（`--title` 场景下分支名可能与票类型不同）；
 # 类型是否在白名单里由 check_commit_subject.py 判（单一真相源，这里不复制一份白名单）。
-# 两形态都不匹配时返回 1，由调用方打印候选并拒绝——**不再兜底拼 `chore(#N): <原标题>`**
+# 三形态都不匹配时返回 1，由调用方打印候选并拒绝——**不再兜底拼 `chore(#N): <原标题>`**
 # （那会产出 `chore(#N): feat(#M): ...` 双前缀，读者无法判断哪个类型是真的）。
 _derive_pr_title() {
     local issue="$1" title="$2"
@@ -125,6 +128,10 @@ _derive_pr_title() {
     fi
     if [[ "$title" =~ ^([a-z][a-z0-9_-]*):\ (.+)$ ]]; then
         printf '%s(#%s): %s\n' "${BASH_REMATCH[1]}" "$issue" "${BASH_REMATCH[2]}"
+        return 0
+    fi
+    if [[ "$title" =~ ^([a-z][a-z0-9_-]*)\(([^()#][^()]*)\):\ (.+)$ ]]; then
+        printf '%s(#%s): %s\n' "${BASH_REMATCH[1]}" "$issue" "${BASH_REMATCH[3]}"
         return 0
     fi
     return 1
@@ -444,7 +451,7 @@ FAKE_GIT
         fails=$((fails + 1))
     fi
 
-    # ---- #863：PR 标题派生的三种形态（真实 / 旧 / 无法解析）-------------------
+    # ---- #863 / #1403：PR 标题派生的形态（真实 / 旧 / scope / 无法解析）-------
     SE_ISSUE_JSON="issue-auto.json"
     _se_write_markers
     # 真实形态。标题类型 refactor 与分支类型 chore 不同 → 类型取自标题，不按分支名猜。
@@ -458,6 +465,20 @@ FAKE_GIT
     _se_case "旧形态 issue 标题 → 派生 PR 标题" 0 1 1 1 "${PR_ARGS[@]}"
     _se_assert_title "旧形态派生 = refactor(#999): 纯旧形态" "refactor(#999): 纯旧形态"
 
+    # #1403：组件 scope 形态 `<type>(<scope>): <subject>` → `<type>(#本票): <subject>`，
+    # 丢弃 scope（scope 不以 # 开头）；类型仍只取标题第一段，不按分支名猜。
+    _se_write_markers
+    SE_ISSUE_TITLE="fix(webui): 等待捕获超时空响应"
+    _se_case "scope 形态 fix(webui) → 派生 PR 标题" 0 1 1 1 "${PR_ARGS[@]}"
+    _se_assert_title "fix(webui) 派生 = fix(#999): 等待捕获超时空响应" \
+        "fix(#999): 等待捕获超时空响应"
+
+    _se_write_markers
+    SE_ISSUE_TITLE="docs(agents): 编排口径"
+    _se_case "scope 形态 docs(agents) → 派生 PR 标题" 0 1 1 1 "${PR_ARGS[@]}"
+    _se_assert_title "docs(agents) 派生 = docs(#999): 编排口径" \
+        "docs(#999): 编排口径"
+
     # 无法解析：不再静默兜底成 `chore(#N): <原标题>`，而是打印候选后拒绝（exit 1）、不 push。
     _se_write_markers
     SE_ISSUE_TITLE="自由文本标题（无类型前缀）"
@@ -469,11 +490,11 @@ FAKE_GIT
         echo "selftest FAIL [无法派生时必须打印候选标题与 --title 提示]" >&2
         fails=$((fails + 1))
     fi
-    # 候选的第二个分支：标题有类型段但形态不合规（作用域不是票号）→ 候选按第一段类型重组，
-    # 锁住 `_candidate_pr_title` 的分组下标（BASH_REMATCH[4]）。
+    # 候选的第二个分支：标题有类型段但形态不合规（scope 以 # 开头却不是纯票号）→ 拒绝，
+    # 候选按第一段类型重组，锁住 `_candidate_pr_title` 的分组下标（BASH_REMATCH[4]）。
     _se_write_markers
-    SE_ISSUE_TITLE="feat(ui): 任意主题"
-    _se_case "作用域形态不合规 → 拒绝且候选按第一段重组" 1 0 0 0 "${PR_ARGS[@]}"
+    SE_ISSUE_TITLE="feat(#12x): 任意主题"
+    _se_case "非法 scope feat(#12x) → 拒绝且候选按第一段重组" 1 0 0 0 "${PR_ARGS[@]}"
     if grep -q -- "候选：feat(#999): 任意主题" "$tmp/err"; then
         echo "selftest ok [无法派生时的候选按第一段类型重组]"
     else
@@ -604,6 +625,20 @@ FAKE_GIT
         echo "selftest FAIL [新建 PR 路径未按预计 PR 号给出上限/缩短标题]: $(tail -5 "$tmp/err")" >&2
         fails=$((fails + 1))
     fi
+    # #1403：scope 形态派生后的标题同样走 squash 校验——派生结果超长仍拒绝，保留
+    # SQUASH_SUGGESTION 与 --title 出路（#1388 的 67 字符 case 仍须显式 --title）。
+    PAD="$(printf 'x%.0s' $(seq 1 60))"
+    SE_ISSUE_TITLE="fix(webui): $PAD"
+    _se_write_markers
+    _se_case "scope 形态派生后超长（预计 #1000）→ 拒绝且不 push" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q "缩短后的标题：" "$tmp/err" &&
+        grep -q -- "改为：--title \"" "$tmp/err"; then
+        echo "selftest ok [派生后超长保留 SQUASH_SUGGESTION 与 --title 出路]"
+    else
+        echo "selftest FAIL [派生后超长必须给出缩短标题与 --title 出路]: $(tail -10 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    SE_ISSUE_TITLE=""
     # 有更大的已有 PR 时，预测号跟着往上走（#1002 → 预计 #1003，仍是 4 位）
     SE_LATEST_PR="1002"
     _se_write_markers
@@ -948,7 +983,7 @@ else
             CANDIDATE_PR_TITLE="$(_candidate_pr_title "$ISSUE" "$ISSUE_TITLE")"
             refuse "step 3/6 (PR title derivation)" \
                 "issue #$ISSUE 的标题无法派生 PR 标题：$ISSUE_TITLE" \
-                "期望形态 '<type>(#<n>): <subject>' 或 '<type>: <subject>'（类型取标题第一段，作用域用本票号）。" \
+                "期望形态 '<type>(#<n>): <subject>'、'<type>: <subject>' 或 '<type>(<scope>): <subject>'（scope 丢弃，类型取标题第一段，作用域用本票号）。" \
                 "候选：$CANDIDATE_PR_TITLE" \
                 "显式指定：--title \"$CANDIDATE_PR_TITLE\"（或把 issue 标题改成上述形态之一）" \
                 "nothing was pushed, no PR was created"
