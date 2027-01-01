@@ -27,6 +27,7 @@
  */
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -53,6 +54,12 @@ struct TdListParams {
     /// 可选历史交易日 "YYYYMMDD"（契约 rest §2.9.2）；`nullopt` = 缺省（当前交易日 /
     /// 各账户锚点日），给定时进入历史直查模式（不与在线集合求交、可查已删除账户）。
     std::optional<std::string> date;
+    /// 可选行排序列（契约 rest §2.9.2）：空 = 缺省默认行序（分页行为与游标坐标不变）；
+    /// 非空 = 端点白名单内的列名（`ext.<key>` 亦在此）。仅委托 / 成交 / 转账流水消费；
+    /// 持仓 / 资金由 `td_parse_list_params` 解析时恒为空（忽略本参数）。
+    std::string sort;
+    /// 有效排序方向（契约 rest §2.9.2）：`true` = desc；缺省 asc，仅在 `sort` 非空时生效。
+    bool sort_desc = false;
 };
 
 /// 严格校验交易日文本（契约 rest §2.9.1/§2.9.2）：必须是 8 位数字且是真实日历日
@@ -72,6 +79,16 @@ bool td_parse_date_param(std::string_view text, std::optional<std::string>* date
 /// @param param 按 key 取原始 query 值（缺省返回空串）
 std::optional<TdListParams> td_parse_list_params(
     const std::function<std::string(std::string_view)>& param);
+
+/// 解析列表 query 并校验 `sort` / `dir`（契约 rest §2.9.2；仅委托 / 成交 / 转账流水使用）。
+///
+/// 在 `td_parse_list_params` 同一份基础校验之上追加：
+/// - `sort`：trim 后空串 = 缺省；非空必须通过 `sort_key_valid`（端点白名单），否则 nullopt；
+/// - `dir`：trim 后空串 = 缺省 asc；非空必须是 `asc` / `desc`（**即使未给 sort 也校验**），
+///   否则 nullopt；合法 `dir` 但 `sort` 缺省时被忽略（不影响默认序与游标作用域）。
+std::optional<TdListParams> td_parse_list_params_with_sort(
+    const std::function<std::string(std::string_view)>& param,
+    const std::function<bool(std::string_view)>& sort_key_valid);
 
 /// `accounts` 逗号参数解码（契约 rest §2.9.2）：每项去首尾空白、空项跳过、排序去重。
 ///
@@ -105,6 +122,16 @@ uint64_t td_cursor_scope(std::string_view endpoint,
                          const std::vector<std::string>& accounts,
                          std::string_view trading_day);
 
+/// 含有效排序 `(sort, dir)` 的游标作用域指纹（契约 rest §2.9.2）：端点 + accounts +
+/// 日期口径 + 有效排序。`sort` 为空时与 3 参 `td_cursor_scope` **逐字节一致**（默认游标
+/// 作用域不变）；给出 `sort` 时把规范化后的 `sort` 与 `dir`（`"asc"` / `"desc"`）追加进
+/// 指纹输入，因此跨排序 / 跨方向带旧 cursor 必被拒（→ 400）。
+uint64_t td_cursor_scope_sorted(std::string_view endpoint,
+                                const std::vector<std::string>& accounts,
+                                std::string_view trading_day,
+                                std::string_view sort,
+                                bool sort_desc);
+
 /// 历史模式（请求带 `date`）的游标作用域 token：`"h\x1f" + date`。
 ///
 /// 加前缀的唯一理由是让 `date == 当前交易日` 时历史游标与实时游标仍属于不同作用域——
@@ -123,6 +150,92 @@ int32_t td_time_anchor(int32_t time);
 
 /// 同源的 SQL 表达式：`((<alias>.time + 21600) % 86400)`。禁止在 SQL 文本里再写字面量。
 std::string td_time_anchor_sql(std::string_view alias);
+
+/// 显式时间排序键 SQL（契约 rest §2.9.2）：交易日内秒锚点
+/// `CASE WHEN <alias>.time < 0 THEN -1 ELSE ((<alias>.time + 21600) % 86400) END`。
+/// 与默认序的时间锚（`td_time_anchor_sql`）不同源：默认序行为不变。
+std::string td_time_intraday_sql(std::string_view alias);
+
+/// 枚举定义序排序键 SQL（契约 rest §2.9.2/§2.9.3）：返回整数 rank（1..N，Unknown / 未知
+/// 取值一律归末位）。`column_sql` 为列引用（如 `o.direction`）；DB 存储为枚举底层值的
+/// 十进制文本（列 TEXT 亲和、写入绑定 int）。
+std::string td_direction_rank_sql(std::string_view column_sql);
+std::string td_position_effect_rank_sql(std::string_view column_sql);
+std::string td_price_type_rank_sql(std::string_view column_sql);
+std::string td_order_status_rank_sql(std::string_view column_sql);
+
+/// 游标坐标里的排序键值（契约 rest §2.9.2，可空）：整数 / 实数 / 文本 / 空值（NULL）。
+struct TdSortValue {
+    enum class Kind : uint8_t { Null, Integer, Real, Text };
+    Kind kind = Kind::Null;
+    int64_t integer = 0;
+    double real = 0.0;
+    std::string text;
+
+    static TdSortValue null_value();
+    static TdSortValue integer_value(int64_t value);
+    static TdSortValue real_value(double value);
+    static TdSortValue text_value(std::string value);
+};
+
+/// 排序坐标系（契约 rest §2.9.2）：排序键值 + 业务唯一键（tie-break 各段，恒升序）。
+struct TdSortCoord {
+    TdSortValue key;
+    std::vector<TdSortValue> ties;
+};
+
+/// 单字段编码：`n`（空值）/ `i<十进制>` / `r<16 位小写 hex 的 double 位型>` / `t<hex>`。
+std::string td_sort_value_encode(const TdSortValue& value);
+
+/// 单字段严格解码（形状 / 数值非法返回 nullopt）。
+std::optional<TdSortValue> td_sort_value_decode(std::string_view field);
+
+/// 排序游标坐标文本 = `s1|字段(key)|字段(tie_0)|...`（字段含 `|` 由编码排除）。
+std::string td_encode_sort_coord(const TdSortValue& key, const std::vector<TdSortValue>& ties);
+
+/// 解码并按 `tie_count` 校验字段数（= tie_count + 1）；形状 / 数值非法返回 nullopt。
+std::optional<TdSortCoord> td_decode_sort_coord(std::string_view text, std::size_t tie_count);
+
+/// 从 SELECT 行指定列读取排序键值（按 SQLite 存储类型：NULL / INTEGER / FLOAT / TEXT）。
+TdSortValue td_read_sort_value(sqlite3_stmt* stmt, int column_index);
+
+/// 续页条件 SQL 的绑定值（与 `td_sort_continuation_sql` 的占位符顺序一致）。
+struct TdSqlBindValue {
+    enum class Kind : uint8_t { Null, Integer, Real, Text };
+    Kind kind = Kind::Null;
+    int64_t integer = 0;
+    double real = 0.0;
+    std::string text;
+};
+
+TdSqlBindValue td_sql_bind_text(std::string value);
+TdSqlBindValue td_sql_bind_integer(int64_t value);
+
+/// 把 `TdSqlBindValue` 绑定到 `stmt` 的第 `index` 个参数。
+void td_bind_sql_value(sqlite3_stmt* stmt, int index, const TdSqlBindValue& value);
+
+/// 生成「排序键 + 业务唯一键」续页条件（契约 rest §2.9.2：下一页从坐标之后继续，禁用
+/// OFFSET）。比较序与 `ORDER BY <key_sql> <dir>, <tie...> ASC` 一致（SQLite 默认 NULL 序：
+/// asc 空值最前、desc 空值最后；tie-break 恒升序）：
+/// - asc 非空坐标：`(key IS NOT NULL AND key > v) OR (key = v AND tie_gt)`（空值行已越过）
+/// - asc 空值坐标：`(key IS NOT NULL) OR (key IS NULL AND tie_gt)`
+/// - desc 非空坐标：`(key IS NULL) OR (key < v) OR (key = v AND tie_gt)`（空值行在尾段，
+///   必须并入 `key IS NULL`，否则翻页会漏掉空值行）
+/// - desc 空值坐标：`(key IS NULL AND tie_gt)`
+///
+/// @param key_sql 排序键 SQL 表达式
+/// @param sort_desc 排序方向
+/// @param key_value 游标排序键值（`Null` = 空值坐标）
+/// @param tie_gt_sql 业务唯一键「严格大于」条件（含自身 `?` 占位符）
+/// @param tie_binds 与 `tie_gt_sql` 占位符对应的绑定值
+/// @param binds 输出：本条件全部绑定值（键值在前、tie 值在后，按 SQL 占位符顺序）
+/// @return SQL 条件（含外层括号，可直接接 ` AND `）
+std::string td_sort_continuation_sql(std::string_view key_sql,
+                                     bool sort_desc,
+                                     const TdSortValue& key_value,
+                                     std::string_view tie_gt_sql,
+                                     const std::vector<TdSqlBindValue>& tie_binds,
+                                     std::vector<TdSqlBindValue>* binds);
 
 /// 列表响应信封（契约 rest §2.9.2）：`available/trading_day/online_accounts/items/next_cursor`。
 /// 委托/成交/持仓/资金/转账流水共用同一形状，唯一真相源是契约 §2.9.2。

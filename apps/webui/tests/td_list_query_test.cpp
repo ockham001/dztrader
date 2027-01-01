@@ -12,6 +12,8 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -73,6 +75,12 @@ TEST(TdListParamsTest, CursorIsTrimmedButKeptOpaque) {
     const auto parsed = td_parse_list_params(params({{"cursor", "  abc123  "}}));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->cursor, "abc123");
+}
+
+TEST(TdListParamsTest, SharedDefaultParserIgnoresSortAndDirForPositionsAndFunds) {
+    // 持仓 / 资金不在服务端排序范围（契约 rest §2.9.2）：共享默认解析器不校验 sort/dir。
+    const auto parsed = td_parse_list_params(params({{"sort", "bogus"}, {"dir", "up"}}));
+    ASSERT_TRUE(parsed.has_value());
 }
 
 // ===== 历史交易日参数（契约 rest §2.9.1/§2.9.2）=====
@@ -259,6 +267,126 @@ TEST(TdListEnvelopeTest, NullTradingDayWhenNoOnlineAccounts) {
     EXPECT_TRUE(body["trading_day"].is_null());
     EXPECT_TRUE(body["items"].empty());
     EXPECT_TRUE(body["next_cursor"].is_null());
+}
+
+// ===== 有效排序 (sort, dir) 作用域 / 排序坐标 / 显式时间键（契约 rest §2.9.2，#1370）=====
+
+TEST(TdSortScopeTest, EmptySortScopeMatchesThreeArgScopeByteForByte) {
+    const std::vector<std::string> accounts = {"ACC1", "ACC2"};
+    const uint64_t legacy = td_cursor_scope("GET /api/td/orders", accounts, "20261009");
+    EXPECT_EQ(td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "", false),
+              legacy);
+    // 合法 dir 但 sort 缺省被忽略：方向不改变默认作用域。
+    EXPECT_EQ(td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "", true), legacy);
+    // 历史日期口径 token 同样等价。
+    const std::string history = td_history_scope_token("20261008");
+    EXPECT_EQ(td_cursor_scope_sorted("GET /api/td/trades", accounts, history, "", false),
+              td_cursor_scope("GET /api/td/trades", accounts, history));
+}
+
+TEST(TdSortScopeTest, SortAndDirectionChangeScopeFingerprint) {
+    const std::vector<std::string> accounts = {"ACC1"};
+    const uint64_t base =
+        td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "", false);
+    const uint64_t price_asc =
+        td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "price", false);
+    const uint64_t price_desc =
+        td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "price", true);
+    const uint64_t volume_asc =
+        td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "volume", false);
+    EXPECT_NE(price_asc, base);
+    EXPECT_NE(price_desc, base);
+    EXPECT_NE(price_asc, price_desc);
+    EXPECT_NE(price_asc, volume_asc);
+    EXPECT_EQ(price_asc,
+              td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261009", "price", false));
+    // 端点 / accounts / 日期口径仍参与指纹（排序相同也不互通）。
+    EXPECT_NE(price_asc,
+              td_cursor_scope_sorted("GET /api/td/trades", accounts, "20261009", "price", false));
+    EXPECT_NE(price_asc, td_cursor_scope_sorted("GET /api/td/orders", {"ACC1", "ACC2"}, "20261009",
+                                                "price", false));
+    EXPECT_NE(price_asc,
+              td_cursor_scope_sorted("GET /api/td/orders", accounts, "20261010", "price", false));
+}
+
+TEST(TdTimeIntradayTest, SqlExpressionUsesIntradaySecondsAndMinusOne) {
+    // 显式时间排序键与默认时间锚不同源：负值按 -1，否则 ((time + 21600) % 86400)。
+    const std::string sql = td_time_intraday_sql("t");
+    EXPECT_NE(sql.find("t.time"), std::string::npos);
+    EXPECT_NE(sql.find("21600"), std::string::npos);
+    EXPECT_NE(sql.find("86400"), std::string::npos);
+    EXPECT_NE(sql.find("-1"), std::string::npos);
+    EXPECT_FALSE(sql.empty());
+    EXPECT_EQ(td_time_intraday_sql("t"), td_time_intraday_sql("t"));
+}
+
+TEST(TdSortValueTest, EncodesAndDecodesEachKindRoundTrip) {
+    const std::vector<TdSortValue> values = {
+        TdSortValue::null_value(),
+        TdSortValue::integer_value(0),
+        TdSortValue::integer_value(-42),
+        TdSortValue::integer_value(std::numeric_limits<int64_t>::min()),
+        TdSortValue::integer_value(std::numeric_limits<int64_t>::max()),
+        TdSortValue::real_value(0.0),
+        TdSortValue::real_value(-0.0),
+        TdSortValue::real_value(0.1),
+        TdSortValue::real_value(3512.5),
+        TdSortValue::real_value(1.0 / 3.0),
+        TdSortValue::text_value(""),
+        TdSortValue::text_value("ACC1"),
+        TdSortValue::text_value("含|分隔符\x1f字节"),
+    };
+    for (const TdSortValue& value : values) {
+        const std::string encoded = td_sort_value_encode(value);
+        EXPECT_EQ(encoded.find('|'), std::string::npos) << encoded;
+        const std::optional<TdSortValue> decoded = td_sort_value_decode(encoded);
+        ASSERT_TRUE(decoded.has_value()) << encoded;
+        EXPECT_EQ(decoded->kind, value.kind) << encoded;
+        // 位型 / 文本 / 整数精确往返（重编码必须逐字节一致）。
+        EXPECT_EQ(td_sort_value_encode(*decoded), encoded) << encoded;
+    }
+    EXPECT_NE(td_sort_value_encode(TdSortValue::real_value(0.0)),
+              td_sort_value_encode(TdSortValue::real_value(-0.0)));
+}
+
+TEST(TdSortCoordTest, RoundTripsNullableKeyAndTiesAndRejectsMalformedCoords) {
+    const TdSortValue key = TdSortValue::real_value(2.5);
+    const std::vector<TdSortValue> ties = {TdSortValue::text_value("ACC1"),
+                                           TdSortValue::text_value("K|1")};
+    const std::string encoded = td_encode_sort_coord(key, ties);
+    const std::optional<TdSortCoord> decoded = td_decode_sort_coord(encoded, /*tie_count=*/2);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->key.kind, TdSortValue::Kind::Real);
+    EXPECT_EQ(decoded->key.real, 2.5);
+    ASSERT_EQ(decoded->ties.size(), 2U);
+    EXPECT_EQ(decoded->ties[0].text, "ACC1");
+    EXPECT_EQ(decoded->ties[1].text, "K|1");
+
+    const std::string null_coord =
+        td_encode_sort_coord(TdSortValue::null_value(), {TdSortValue::text_value("ACC1")});
+    const std::optional<TdSortCoord> decoded_null = td_decode_sort_coord(null_coord, 1);
+    ASSERT_TRUE(decoded_null.has_value());
+    EXPECT_EQ(decoded_null->key.kind, TdSortValue::Kind::Null);
+    ASSERT_EQ(decoded_null->ties.size(), 1U);
+    EXPECT_EQ(decoded_null->ties[0].text, "ACC1");
+
+    // 损坏 / 形状不符 / 数值非法的坐标一律拒绝。
+    EXPECT_FALSE(td_decode_sort_coord(encoded, 1).has_value());
+    EXPECT_FALSE(td_decode_sort_coord(encoded, 3).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("v1|x", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|q", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|n|t", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|i", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|i01", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|i+1", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|i-0", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|i99999999999999999999", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|r1234", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|rzzzzzzzzzzzzzzzz", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|r7ff8000000000000", 0).has_value());  // NaN
+    EXPECT_FALSE(td_decode_sort_coord("s1|t4", 0).has_value());
+    EXPECT_FALSE(td_decode_sort_coord("s1|tzz", 0).has_value());
 }
 
 }  // namespace

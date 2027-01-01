@@ -69,6 +69,47 @@ std::optional<TradesCursor> decode_trades_coord(std::string_view text) {
         .anchor = anchor, .account_id = *account, .exchange_id = *exchange, .trade_id = *trade};
 }
 
+/// 成交行排序白名单 → SQL 排序键表达式（契约 rest §2.9.2）；未命中返回 nullopt。
+std::optional<std::string> trades_sort_sql(std::string_view sort) {
+    if (sort == "date") {
+        return "t.date";
+    }
+    if (sort == "account_id") {
+        return "t.account_id";
+    }
+    if (sort == "trade_id") {
+        return "t.trade_id";
+    }
+    if (sort == "order_id") {
+        return "t.order_id";
+    }
+    if (sort == "strategy_id") {
+        return "t.strategy_id";
+    }
+    if (sort == "instrument_id") {
+        return "t.instrument_id";
+    }
+    if (sort == "exchange_id") {
+        return "t.exchange_id";
+    }
+    if (sort == "direction") {
+        return td_direction_rank_sql("t.direction");
+    }
+    if (sort == "position_effect") {
+        return td_position_effect_rank_sql("t.position_effect");
+    }
+    if (sort == "price") {
+        return "t.price";
+    }
+    if (sort == "volume") {
+        return "t.volume";
+    }
+    if (sort == "time") {
+        return td_time_intraday_sql("t");
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 TdTradesQuery::TdTradesQuery(TdDbPaths db_paths, int busy_timeout_ms)
@@ -77,8 +118,10 @@ TdTradesQuery::TdTradesQuery(TdDbPaths db_paths, int busy_timeout_ms)
 
 std::optional<TdTradesQuery::Params> TdTradesQuery::parse(
     const std::function<std::string(std::string_view)>& param) {
-    // 参数校验是委托/成交共用的同一份实现（`td_list_query.h`）。
-    return td_parse_list_params(param);
+    // 基础参数校验共用同一份实现（`td_list_query.h`）；排序白名单因端点而异
+    // （契约 rest §2.9.2）。
+    return td_parse_list_params_with_sort(
+        param, [](std::string_view sort) { return trades_sort_sql(sort).has_value(); });
 }
 
 std::optional<nlohmann::json> TdTradesQuery::execute(
@@ -88,6 +131,17 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     // 历史模式（请求带 `date`，契约 rest §2.9.1/§2.9.2、两新端点见 §2.9.16）：按该交易日
     // 直查交易库，**不与在线集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
     const bool history = params.date.has_value();
+    // 有效排序（契约 rest §2.9.2）：sort 缺省 = 既有默认序（SQL / 绑定 / 游标坐标完全不变）；
+    // 给出时按白名单列排序，tie-break 恒为 (account_id, exchange_id, trade_id) 升序。
+    const bool sorted = !params.sort.empty();
+    std::string sort_expr;
+    if (sorted) {
+        std::optional<std::string> expr = trades_sort_sql(params.sort);
+        if (!expr.has_value()) {
+            return std::nullopt;  // parse 已校验白名单；防御直接构造的 Params
+        }
+        sort_expr = std::move(*expr);
+    }
     // 账户范围 = 实时：请求过滤 ∩ 在线集合；历史：请求过滤本身（空 = 不限账户，
     // 非空 = 只按这些账户过滤——未知账户自然无行，不报错，契约 rest §2.9.1/§2.9.2）。
     std::vector<std::string> scope_accounts;
@@ -103,13 +157,17 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 端点日期口径。历史模式 token 带
     // `h\x1f` 前缀，实时模式仍是当前交易日文本 → 跨模式 / 跨日期游标一律 400。校验在
     // 「空列表」早退之前——作用域不符 / 非法游标不静默返回空页。
+    // 作用域指纹含有效排序 (sort, dir)：sort 缺省时与既有指纹逐字节一致（默认游标不变）。
     const std::optional<uint64_t> scope =
-        history ? std::optional<uint64_t>(td_cursor_scope(kTradesEndpoint, params.accounts,
-                                                          td_history_scope_token(*params.date)))
-                : (trading_day.has_value() ? std::optional<uint64_t>(td_cursor_scope(
-                                                 kTradesEndpoint, params.accounts, *trading_day))
+        history ? std::optional<uint64_t>(td_cursor_scope_sorted(
+                      kTradesEndpoint, params.accounts, td_history_scope_token(*params.date),
+                      params.sort, params.sort_desc))
+                : (trading_day.has_value() ? std::optional<uint64_t>(td_cursor_scope_sorted(
+                                                 kTradesEndpoint, params.accounts, *trading_day,
+                                                 params.sort, params.sort_desc))
                                            : std::nullopt);
     std::optional<TradesCursor> cursor;
+    std::optional<TdSortCoord> sort_cursor;
     if (!params.cursor.empty()) {
         if (!scope.has_value()) {
             return std::nullopt;  // 无当前交易日 = 无有效游标作用域
@@ -118,9 +176,18 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         if (!coord.has_value()) {
             return std::nullopt;
         }
-        cursor = decode_trades_coord(*coord);
-        if (!cursor.has_value()) {
-            return std::nullopt;
+        if (sorted) {
+            sort_cursor = td_decode_sort_coord(*coord, /*tie_count=*/3);
+            if (!sort_cursor.has_value() || sort_cursor->ties[0].kind != TdSortValue::Kind::Text ||
+                sort_cursor->ties[1].kind != TdSortValue::Kind::Text ||
+                sort_cursor->ties[2].kind != TdSortValue::Kind::Text) {
+                return std::nullopt;
+            }
+        } else {
+            cursor = decode_trades_coord(*coord);
+            if (!cursor.has_value()) {
+                return std::nullopt;
+            }
         }
     }
 
@@ -140,12 +207,17 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
 
     // 主查询：交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段）。
     // 成交行**没有** avg_price/avg_price_decimals（契约 rest §2.9.3 成交行字段表）。
+    // 排序给定时才追加排序列（既有 13 列下标不变；默认路径 SQL 完全不变）。
+    constexpr int kSortValueColumn = 13;
     std::string sql =
         "SELECT t.account_id, t.date, t.trade_id, t.order_id, t.strategy_id,"
         " t.instrument_id, t.exchange_id, t.direction, t.position_effect, t.price,"
-        " t.volume, t.time, t.seq"
-        " FROM trades t"
-        " WHERE t.date = ?";
+        " t.volume, t.time, t.seq";
+    if (sorted) {
+        sql += ", " + sort_expr;
+    }
+    sql += " FROM trades t";
+    sql += " WHERE t.date = ?";
     if (!scope_accounts.empty()) {
         // 实时模式恒非空（上面已早退）；历史模式空 = 该日全部账户（含已删除）。
         sql += " AND t.account_id IN (";
@@ -155,18 +227,39 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         sql += ")";
     }
     const std::string anchor_sql = td_time_anchor_sql("t");
-    if (cursor.has_value()) {
-        // 游标坐标 = 与 sort_key 同源的 (时间锚, account_id, exchange_id, trade_id) 降序元组，
-        // 下一页取「更旧」的行（严格小于）。禁用 OFFSET（契约 rest §2.9.2）。
+    std::vector<TdSqlBindValue> sorted_cursor_binds;
+    if (sorted) {
+        // 排序键 + 业务唯一键 (account_id, exchange_id, trade_id) 升序 tie-break；续页条件与
+        // ORDER BY 同源（契约 rest §2.9.2，禁止 OFFSET）。
+        if (sort_cursor.has_value()) {
+            const std::vector<TdSqlBindValue> tie_binds = {
+                td_sql_bind_text(sort_cursor->ties[0].text),
+                td_sql_bind_text(sort_cursor->ties[0].text),
+                td_sql_bind_text(sort_cursor->ties[1].text),
+                td_sql_bind_text(sort_cursor->ties[1].text),
+                td_sql_bind_text(sort_cursor->ties[2].text)};
+            sql += " AND " + td_sort_continuation_sql(
+                                 sort_expr, params.sort_desc, sort_cursor->key,
+                                 "(t.account_id > ? OR (t.account_id = ? AND (t.exchange_id > ? OR"
+                                 " (t.exchange_id = ? AND t.trade_id > ?))))",
+                                 tie_binds, &sorted_cursor_binds);
+        }
+        sql += " ORDER BY " + sort_expr + (params.sort_desc ? " DESC" : " ASC") +
+               ", t.account_id ASC, t.exchange_id ASC, t.trade_id ASC LIMIT ?";
+    } else {
+        if (cursor.has_value()) {
+            // 游标坐标 = 与 sort_key 同源的 (时间锚, account_id, exchange_id, trade_id)
+            // 降序元组，下一页取「更旧」的行（严格小于）。禁用 OFFSET（契约 rest §2.9.2）。
+            sql += std::format(
+                " AND ({} < ? OR ({} = ? AND (t.account_id < ? OR (t.account_id = ? AND"
+                " (t.exchange_id < ? OR (t.exchange_id = ? AND t.trade_id < ?))))))",
+                anchor_sql, anchor_sql);
+        }
         sql += std::format(
-            " AND ({} < ? OR ({} = ? AND (t.account_id < ? OR (t.account_id = ? AND"
-            " (t.exchange_id < ? OR (t.exchange_id = ? AND t.trade_id < ?))))))",
-            anchor_sql, anchor_sql);
+            " ORDER BY {} DESC, t.account_id DESC, t.exchange_id DESC, t.trade_id DESC"
+            " LIMIT ?",
+            anchor_sql);
     }
-    sql += std::format(
-        " ORDER BY {} DESC, t.account_id DESC, t.exchange_id DESC, t.trade_id DESC"
-        " LIMIT ?",
-        anchor_sql);
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -184,7 +277,11 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     for (const auto& account : scope_accounts) {
         sqlite3_bind_text(stmt, bind_index++, account.c_str(), -1, SQLITE_TRANSIENT);
     }
-    if (cursor.has_value()) {
+    if (sorted) {
+        for (const TdSqlBindValue& bind : sorted_cursor_binds) {
+            td_bind_sql_value(stmt, bind_index++, bind);
+        }
+    } else if (cursor.has_value()) {
         sqlite3_bind_int(stmt, bind_index++, cursor->anchor);
         sqlite3_bind_int(stmt, bind_index++, cursor->anchor);
         sqlite3_bind_text(stmt, bind_index++, cursor->account_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -200,6 +297,7 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     rows.reserve(static_cast<size_t>(params.limit));
     bool has_more = false;
     TradesCursor last{};
+    TdSortCoord last_sort_coord{};
     int step = SQLITE_OK;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
         if (rows.size() == static_cast<size_t>(params.limit)) {
@@ -221,11 +319,20 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         row.time = sqlite3_column_int(stmt, 11);
         row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 12));
 
+        const TdSortValue sort_value =
+            sorted ? td_read_sort_value(stmt, kSortValueColumn) : TdSortValue::null_value();
         rows.push_back(std::move(row));
-        last.anchor = td_time_anchor(rows.back().time);
-        last.account_id = rows.back().account_id;
-        last.exchange_id = rows.back().exchange_id;
-        last.trade_id = rows.back().trade_id;
+        if (sorted) {
+            last_sort_coord = TdSortCoord{sort_value,
+                                          {TdSortValue::text_value(rows.back().account_id),
+                                           TdSortValue::text_value(rows.back().exchange_id),
+                                           TdSortValue::text_value(rows.back().trade_id)}};
+        } else {
+            last.anchor = td_time_anchor(rows.back().time);
+            last.account_id = rows.back().account_id;
+            last.exchange_id = rows.back().exchange_id;
+            last.trade_id = rows.back().trade_id;
+        }
     }
     sqlite3_finalize(stmt);
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
@@ -245,7 +352,12 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
 
     body["items"] = std::move(items);
     if (has_more) {
-        body["next_cursor"] = td_encode_cursor(*scope, encode_trades_coord(last));
+        if (sorted) {
+            body["next_cursor"] = td_encode_cursor(
+                *scope, td_encode_sort_coord(last_sort_coord.key, last_sort_coord.ties));
+        } else {
+            body["next_cursor"] = td_encode_cursor(*scope, encode_trades_coord(last));
+        }
     }
     return body;
 }

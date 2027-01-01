@@ -200,3 +200,53 @@ describe('mergeTdRows · 有界窗口截断（ADR 0043 决策 7）', () => {
     expect(mergeTdRows(existing, [row(99)], 5, numKey)).toHaveLength(5)
   })
 })
+
+// ===== #1370：preserveOrder（游标分页表服务端排序保持响应源顺序；缺省 false 行为不变）=====
+describe('mergeTdRows · preserveOrder（#1370：服务端排序保持源顺序）', () => {
+  it('existing 为空：按 incoming 顺序返回（不按 sort_key 重排）', () => {
+    const incoming = [row(3, { sort_key: 'a' }), row(1, { sort_key: 'c' }), row(2, { sort_key: 'b' })]
+    const merged = mergeTdRows([], incoming, 100, numKey, true)
+    expect(merged.map(r => r.id)).toEqual([3, 1, 2])
+  })
+
+  it('追加下一页：existing 保持原顺序，新行按 incoming 顺序追加（即使 sort_key 更大）', () => {
+    const existing = [row(5, { sort_key: 'a' }), row(4, { sort_key: 'b' })]
+    const incoming = [row(1, { sort_key: 'z' }), row(2, { sort_key: 'y' })]
+    const merged = mergeTdRows(existing, incoming, 100, numKey, true)
+    expect(merged.map(r => r.id)).toEqual([5, 4, 1, 2])
+  })
+
+  it('去重 seq 大者胜且已存在行保位；新键按 incoming 顺序追加', () => {
+    const existing = [row(1, { seq: 10, tag: 'old' }), row(2, { seq: 10 })]
+    const incoming = [
+      row(3, { seq: 5 }), // 新键：按 incoming 顺序追加
+      row(1, { seq: 20, tag: 'new' }), // 已有键 seq 更大：覆盖但保位（仍在首位）
+      row(2, { seq: 5, tag: 'older' }), // 已有键 seq 更小：保留旧行
+    ]
+    const merged = mergeTdRows(existing, incoming, 100, numKey, true)
+    expect(merged.map(r => r.id)).toEqual([1, 2, 3])
+    expect(merged[0].tag).toBe('new')
+    expect(merged[0].seq).toBe(20)
+    expect(merged[1].seq).toBe(10)
+    expect(merged[1].tag).toBe('t2')
+  })
+
+  it('容量截断保留前 capacity 行（不按 sort_key 淘汰）：existing 原序头部 + incoming 追加尾部', () => {
+    const existing = [row(4, { sort_key: 'a' }), row(3, { sort_key: 'b' }), row(2, { sort_key: 'c' })]
+    const incoming = [row(1, { sort_key: 'z' })]
+    const merged = mergeTdRows(existing, incoming, 3, numKey, true)
+    expect(merged.map(r => r.id)).toEqual([4, 3, 2])
+    // 同输入在默认模式按 sort_key 降序：[1, 2, 3]（保留排序头部而非源顺序头部）
+    expect(mergeTdRows(existing, incoming, 3, numKey).map(r => r.id)).toEqual([1, 2, 3])
+  })
+
+  it('缺省 preserveOrder=false：保持既有按 sort_key 降序语义（默认调用不变）', () => {
+    const merged = mergeTdRows(
+      [row(1, { sort_key: 'a' }), row(2, { sort_key: 'c' })],
+      [row(3, { sort_key: 'b' })],
+      100,
+      numKey,
+    )
+    expect(merged.map(r => r.id)).toEqual([2, 3, 1])
+  })
+})

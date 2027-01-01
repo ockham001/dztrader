@@ -71,6 +71,65 @@ describe('tdApi 交易数据端点（契约 rest §2.9）', () => {
     expect(fetchMock.mock.calls[0][0]).not.toContain('date=')
   })
 
+  // ===== #1370：行排序 query 参数（sort / dir，契约 rest §2.9.2）
+
+  it('sort + dir 编码在 accounts 之后（委托 / 成交 / 转账流水共用；其他参数顺序不变）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getOrders({
+      limit: 200,
+      date: '20261008',
+      accounts: [' acc_b ', 'acc_a'],
+      sort: 'price',
+      dir: 'desc',
+    })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/orders?limit=200&date=20261008&accounts=acc_b%2Cacc_a&sort=price&dir=desc')
+  })
+
+  it('getTrades / getTransfers 同样编码 sort + dir（ext.<key> 原样保留）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getTrades({ limit: 200, cursor: 'c1', date: '20261008', sort: 'trade_id', dir: 'asc' })
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/trades?limit=200&cursor=c1&date=20261008&sort=trade_id&dir=asc')
+
+    await tdApi.getTransfers({
+      limit: 200,
+      date: '20261008',
+      accounts: ['acc_a'],
+      sort: 'ext.bank_account',
+      dir: 'desc',
+    })
+    expect(fetchMock.mock.calls[1][0])
+      .toBe('/api/td/transfers?limit=200&date=20261008&accounts=acc_a&sort=ext.bank_account&dir=desc')
+  })
+
+  it('只给 sort 缺省 dir：只写 sort、不写 dir；只给 dir 无 sort：不写 dir', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getOrders({ limit: 200, sort: 'price' })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders?limit=200&sort=price')
+    expect(fetchMock.mock.calls[0][0]).not.toContain('dir=')
+
+    await tdApi.getTrades({ limit: 200, dir: 'desc' })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/td/trades?limit=200')
+  })
+
+  it('无 sort（含空串）不出现 sort / dir：默认 URL 与现状完全相同', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getOrders({ limit: 200, date: '20261008', accounts: ['acc_a'] })
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/orders?limit=200&date=20261008&accounts=acc_a')
+    expect(fetchMock.mock.calls[0][0]).not.toContain('sort=')
+    expect(fetchMock.mock.calls[0][0]).not.toContain('dir=')
+
+    await tdApi.getTransfers({ limit: 200, sort: '', dir: 'asc' })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/td/transfers?limit=200')
+  })
+
   it('getPositions 打 /api/td/positions（不是委托/成交端点）', async () => {
     const fetchMock = stubFetch()
 

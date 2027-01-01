@@ -141,6 +141,13 @@ export interface TdListStoreConfig<Row extends TdListRow> {
   capacity: number
   /** 查询作用域（#737）：历史实例注入；缺省 = 实时口径（信封 online_accounts + 当前交易日） */
   scope?: Ref<TdListScope>
+  /**
+   * REST 页合并是否保留源顺序（#1370 游标分页表服务端排序）：为 true 时 `loadFirstPage` /
+   * `loadMore` 不按 `sort_key` 重排（existing 行保位，新行按 incoming 顺序追加；仍按 keyOf 去重、
+   * seq 大者胜与容量截断取前 capacity 行）。缺省 false = 既有 `sort_key` 降序语义逐字节不变。
+   * 仅约束 REST 首页 / 翻页合并；WS `ingest` 合并仍按 `sort_key`（历史排序页不消费 WS）。
+   */
+  preserveOrder?: () => boolean
 }
 
 /** 有界列表 store 的公开面（委托与成交 store 都是它的包装） */
@@ -331,8 +338,11 @@ export function tdDegradedText(reason: TdDegradedReason | null): string {
  * 有界列表合并（委托与成交的**唯一实现**，契约 webui-ws §5 第 8/9 条 + ADR 0043 决策 7）。
  *
  * 1. 业务键（`keyOf`）去重：同键只在 `seq` **更大**时覆盖（重复/乱序无害）；
- * 2. 新行按 `sort_key` 字符串降序插入——一次排序而非逐行 splice（10Hz 批量合并下更省）；
- * 3. 结果按 `capacity` 截断，丢弃 `sort_key` 最小的行（= 最旧，列表尾部）。
+ * 2. 缺省（`preserveOrder=false`）：按 `sort_key` 字符串降序重排——一次排序而非逐行 splice
+ *    （10Hz 批量合并下更省）；`preserveOrder=true`（#1370 游标分页表服务端排序）：**保留源顺序**
+ *    ——existing 行保持原位（同键 seq 大者胜覆盖仍保位）、新行按 incoming 顺序追加；
+ * 3. 结果按 `capacity` 截断：缺省丢弃 `sort_key` 最小的行（= 最旧，列表尾部）；`preserveOrder=true`
+ *    保留前 `capacity` 行（= 服务端返回的头部，不按 sort_key 淘汰）。
  *
  * 业务键的组成是委托与成交**唯一**的合并差异（委托 = order_id，成交 =
  * account|date|exchange|trade_id），因此它只出现在 `keyOf` 里，合并算法本身只有这一份。
@@ -348,6 +358,7 @@ export function mergeTdRows<Row extends TdListRow>(
   incoming: readonly Row[],
   capacity: number,
   keyOf: (row: Row) => string | number,
+  preserveOrder = false,
 ): Row[] {
   if (incoming.length === 0) return existing.slice()
   const byKey = new Map<string | number, Row>()
@@ -359,15 +370,17 @@ export function mergeTdRows<Row extends TdListRow>(
     if (!current || row.seq > current.seq) byKey.set(key, row)
   }
   const merged = Array.from(byKey.values())
-  merged.sort((a, b) => {
-    // 字符串降序（首项最大）
-    if (a.sort_key !== b.sort_key) return a.sort_key > b.sort_key ? -1 : 1
-    // 同 sort_key：按业务键降序兜底，保证顺序稳定可测
-    const keyA = keyOf(a)
-    const keyB = keyOf(b)
-    if (typeof keyA === 'number' && typeof keyB === 'number') return keyB - keyA
-    return String(keyA) > String(keyB) ? -1 : String(keyA) < String(keyB) ? 1 : 0
-  })
+  if (!preserveOrder) {
+    merged.sort((a, b) => {
+      // 字符串降序（首项最大）
+      if (a.sort_key !== b.sort_key) return a.sort_key > b.sort_key ? -1 : 1
+      // 同 sort_key：按业务键降序兜底，保证顺序稳定可测
+      const keyA = keyOf(a)
+      const keyB = keyOf(b)
+      if (typeof keyA === 'number' && typeof keyB === 'number') return keyB - keyA
+      return String(keyA) > String(keyB) ? -1 : String(keyA) < String(keyB) ? 1 : 0
+    })
+  }
   return merged.length > capacity ? merged.slice(0, capacity) : merged
 }
 
@@ -381,6 +394,8 @@ export function createTdListStore<Row extends TdListRow>(
   config: TdListStoreConfig<Row>,
 ): TdListStoreApi<Row> {
   const { fetch, eventType, keyOf, capacity, scope } = config
+  /** REST 排序页的源顺序开关（#1370）；缺省恒 false = 既有 sort_key 降序合并 */
+  const preserveSourceOrder = config.preserveOrder ?? ((): boolean => false)
 
   // === 列表数据 ===
   /** 有界窗口内的行（按 sort_key 字符串降序：索引 0 最新） */
@@ -675,7 +690,7 @@ export function createTdListStore<Row extends TdListRow>(
       // #749：清除之前发出的响应里该账户的行不写回（不递增 scopeEpoch，靠快照比对兜底）。
       const incoming = dropClearedRows(
         seed.length > 0 ? [...response.items, ...seed] : response.items, clearSeqAtRequest)
-      rows.value = mergeTdRows(rows.value, incoming, capacity, keyOf)
+      rows.value = mergeTdRows(rows.value, incoming, capacity, keyOf, preserveSourceOrder())
       rebuildMaxSeq()
     } catch (e) {
       if (disposed || epoch !== scopeEpoch) return
@@ -723,7 +738,8 @@ export function createTdListStore<Row extends TdListRow>(
       if (!filterTouched) accountFilter.value = new Set(optionIds.value)
       nextCursor.value = response.next_cursor
       rows.value = mergeTdRows(
-        rows.value, dropClearedRows(response.items, clearSeqAtRequest), capacity, keyOf)
+        rows.value, dropClearedRows(response.items, clearSeqAtRequest), capacity, keyOf,
+        preserveSourceOrder())
       rebuildMaxSeq()
     } catch (e) {
       if (disposed || epoch !== scopeEpoch) return
@@ -817,6 +833,7 @@ export function createTdListStore<Row extends TdListRow>(
       if (seen === undefined || row.seq > seen) maxSeqByAccount.set(row.account_id, row.seq)
     }
 
+    // WS 合并保持默认 `sort_key` 降序语义（#1370 的 preserveOrder 只作用于 REST 首页 / 翻页合并）
     const merged = mergeTdRows(rows.value, accepted, capacity, keyOf)
     // 容量判据：原有行 + 新增业务键 > 合并后行数 = 有行被淘汰（老数据滑出窗口，向上滚动需重拉）
     if (rows.value.length + added > merged.length) windowTruncated.value = true

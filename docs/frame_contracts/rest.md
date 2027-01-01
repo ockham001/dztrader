@@ -257,18 +257,18 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 | cursor | string | 可选；上一页返回的 next_cursor。与查询作用域（端点 + accounts + 该端点的日期口径 + 有效排序 (sort, dir)）绑定；作用域或排序变化必须从首页开始；资金端点忽略本参数；非法或作用域不符 → 400 bad request |
 | accounts | string | 可选；逗号分隔账户过滤。空串等价缺省；每项去首尾空白、空项跳过、重复忽略；未知/越界账户忽略（不报错） |
 | date | string | 可选；交易日 `"YYYYMMDD"`。空串等价缺省；缺省 = 当前交易日（委托 / 成交 / 转账流水）/ 各账户锚点日（持仓 / 资金）；指定时改为该交易日历史直查（§2.9.1）。非法格式或非日历日期 → 400 `{"error":"bad request"}`；资金端点同样适用（历史直查时仍忽略 limit/cursor） |
-| sort | string | 可选；仅 `GET /api/td/orders` / `GET /api/td/trades` / `GET /api/td/transfers`（随 #1370 落地；持仓 / 资金端点忽略本参数）。排序列名白名单（明列见下「行排序」）；`sort` 缺省 = 既有默认行序（分页行为与既有游标坐标完全不变）；未知列 / 内部派生字段 / 非法值 → 400 `{"error":"bad request"}`（无 `code`，与 §2.11.3 参数错误同口径） |
-| dir | string | 可选；`asc` / `desc`，缺省 `asc`，仅在给出 `sort` 时生效（持仓 / 资金端点忽略本参数）；非法值 → 400 `{"error":"bad request"}`（无 `code`） |
+| sort | string | 可选；仅 `GET /api/td/orders` / `GET /api/td/trades` / `GET /api/td/transfers`（#1370 已落地；持仓 / 资金端点忽略本参数）。排序列名白名单（明列见下「行排序」）；`sort` 缺省 / 空串 = 既有默认行序（分页行为与既有游标坐标完全不变）；未知列 / 内部派生字段 / 非法值 → 400 `{"error":"bad request"}`（无 `code`，与 §2.11.3 参数错误同口径） |
+| dir | string | 可选；`asc` / `desc`，缺省 `asc`，仅在给出 `sort` 时生效（合法 `dir` 无 `sort` 被忽略；持仓 / 资金端点忽略本参数）；非法值（含未给 `sort` 时）→ 400 `{"error":"bad request"}`（无 `code`） |
 
 - 查询作用域 = 端点 + accounts + 该端点的日期口径 + **有效排序 `(sort, dir)`**：日期口径 = **请求的 `date`（若给出）**；未给出时 = 缺省口径（委托/成交/转账流水为当前交易日；持仓/资金为各账户锚点日集合）；有效排序 = 给出的 `sort` 与 `dir`（`sort` 缺省时 = 默认序）。作用域变化（含排序变化）必须丢弃 cursor 从首页重拉；跨 `date` 的游标 → 400（与缺省口径同日也不互通：实时模式与历史模式的游标不通用）；排序变化 / 跨排序带旧 `cursor` → 400 bad request；转账流水在无当前交易日时带 `cursor` → 400。
 - **行排序（`sort` / `dir`，仅 `GET /api/td/orders`、`GET /api/td/trades`、`GET /api/td/transfers`；持仓 / 资金不分页、不在服务端排序范围）**：
   - 排序语义：`sort` 缺省 = 既有默认行序（分页行为与既有游标坐标完全不变）；给出 `sort` = `ORDER BY <sort 列键> <dir>, <业务唯一键> ASC`——沿用数据浏览器「末尾恒追加业务键升序作稳定 tie-break」口径（§2.11.3）。业务唯一键：委托 `order_id`；成交 `account_id` + `exchange_id` + `trade_id`；转账流水沿用其既有稳定业务键（`account_id` + 平台内部派生稳定业务键）。
   - `sort` 白名单（明列）：
-    - 委托（`GET /api/td/orders`）：`account_id`、`order_id`、`strategy_id`、`instrument_id`、`exchange_id`、`direction`、`position_effect`、`price_type`、`status`、`price`、`volume`、`volume_traded`、`remark`、`time`、`avg_price`；
-    - 成交（`GET /api/td/trades`）：`account_id`、`trade_id`、`order_id`、`strategy_id`、`instrument_id`、`exchange_id`、`direction`、`position_effect`、`price`、`volume`、`time`；
+    - 委托（`GET /api/td/orders`）：`date`、`account_id`、`order_id`、`strategy_id`、`instrument_id`、`exchange_id`、`direction`、`position_effect`、`price_type`、`status`、`price`、`volume`、`volume_traded`、`remark`、`time`、`avg_price`；
+    - 成交（`GET /api/td/trades`）：`date`、`account_id`、`trade_id`、`order_id`、`strategy_id`、`instrument_id`、`exchange_id`、`direction`、`position_effect`、`price`、`volume`、`time`；
     - 转账流水（`GET /api/td/transfers`）：`account_id`、`time`、`direction`、`amount`、`status`，以及 `ext.<key>`（`<key>` = §2.9.20 列出的 27 个 `ext` 键；数字键按数值、其余按文本）。
-    - 内部 / 派生字段（`sort_key`、`seq`、`price_decimals`、`avg_price_decimals`、`date`）不接受；工具 / 操作列不在白名单。未知列 / 非法 `dir` / 非法 `sort` → 400 `{"error":"bad request"}`（无 `code`）。
-  - 比较序：数值按数值；文本按 UTF-8 字节序（SQLite 默认二进制序）；枚举按其**定义序** = §2.9.3 枚举取值表的列示顺序（`Unknown` 最后）/ §2.9.20 字段表的取值顺序（`unknown` 最后）。转账 `ext.<key>` 缺失 / 空串按空值参与排序（升序排最前、降序排最后）。
+    - 内部 / 派生字段（`sort_key`、`seq`、`price_decimals`、`avg_price_decimals`）不接受；工具 / 操作列不在白名单。未知列 / 非法 `dir` / 非法 `sort` → 400 `{"error":"bad request"}`（无 `code`）。
+  - 比较序：数值按数值；文本按 UTF-8 字节序（SQLite 默认二进制序）；枚举按其**定义序** = §2.9.3 枚举取值表的列示顺序（`Unknown` 最后）/ §2.9.20 字段表的取值顺序（`unknown` 最后）。转账 `ext.<key>` 缺失 / 空串 / `ext` 非法 JSON 或非对象按空值参与排序（升序排最前、降序排最后）；委托 `avg_price` 在未成交（`volume_traded=0`）时按空值参与排序（升序最前、降序最后）；`date` 按 `YYYYMMDD` 文本比较（单交易日作用域内恒等，仍按业务唯一键升序稳定排序）。
   - 时间列：`time` 的排序键统一为交易日 + 交易日内秒 `((time + 21600) % 86400)`——委托 / 成交先交易日、再交易日内秒（列表作用域单交易日时等价）；转账流水只按交易日内秒锚点；`time=-1`（缺失 / 非法）按 `-1` 参与排序；显示格式不变（HH:MM:SS），不得按显示字符串排序。
   - 游标：给出 `sort` 时游标坐标 = (排序键, 业务唯一键)（方向与 `ORDER BY` 一致，tie-break 固定升序），下一页从该坐标之后继续；游标作用域 = 端点 + accounts + 日期口径 + 有效排序 `(sort, dir)`；排序变化 / 跨排序带旧 `cursor` → 400 bad request；翻页不得重复或遗漏；`next_cursor` 仍为不透明字符串。
 - 分页**禁止 OFFSET 深翻页**；各端点在未给出 `sort` 时（默认序）的游标坐标固定如下：
@@ -2025,7 +2025,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 - 账户筛选变化必须丢弃 cursor 从首页重拉；`available:false` 时展示统一降级提示（不得显示 0 冒充数据），按退避重试。
 - **精度降级不是功能降级**（§2.9.8）：可用响应带 `market_reason` 时列表照常渲染，只展示一条轻提示说明价格小数位走兜底；不得把它当成降级/错误态、不得清空列表、不得退避重试（契约 webui-ws §5 第 13 条）。
 - **交易数据页列与导出**（#848 / #854；#1229）：委托 / 成交 / 持仓 / 资金 / 转账流水五表的账户列 = 「账户名称」+「账户 ID」两列——名称列沿用既有口径（在线账户取账户注册表展示名，历史账户取历史端点 `account_name`；未起名时回落 `account_id`，不得出现空单元格），ID 列展示行内 `account_id`（可复制）；五表在任何宽度（含 `<768`）都默认显示「账户名称」与「账户 ID」两列——**取消窄屏默认隐藏账户 ID 列**（五表账户 ID 列不再声明 `hiddenBelow`）；列显隐仍只经「列」设置对话框控制且**只影响渲染**。CSV 与制表符导出**始终按全部列**（含被「列」设置隐藏的列），列顺序跟随当前生效列顺序。交易日只在页面顶部选择器显示，各 tab 区块内不重复显示「交易日 YYYY-MM-DD」；转账流水 tab 不重复显示交易日列。**交易数据页「转账流水」tab**（#935，§2.9.20）：在 `TAB_DEFS` 唯一出口追加（不新增一级导航 / 路由 / 仪表盘面板），按页面选中交易日 + 账户筛选纯 REST 直查 `GET /api/td/transfers`（不注册任何 WS handler）；列 = 公共字段（时间、账户名称 / 账户 ID、方向、金额、状态）+ 常见 CTP 明细（银行账号、平台流水号、银行流水号、期货流水号、错误信息等，来自 `ext`），界面与导出不含密码字段；加载中 / 空 / 失败 / `available:false` 降级态与既有数据页一致且互斥（降级不得当作空表）；交易日 / 账户筛选变化丢弃旧游标从首页重拉；游标分页与 §2.9.20 一致。
-- **行排序**（八张数据密集表：仪表盘持仓 / 委托 / 资金 + 交易数据页委托 / 成交 / 持仓 / 资金 / 转账流水；#1369 已落地共享实现与四张全量加载表——仪表盘持仓 / 资金、交易数据页持仓 / 资金；游标分页表随 #1370、仪表盘委托表随 #1371 落地）：按某列值改变数据行顺序的视图行为，与列顺序 / 列定制是两回事。
+- **行排序**（八张数据密集表：仪表盘持仓 / 委托 / 资金 + 交易数据页委托 / 成交 / 持仓 / 资金 / 转账流水；#1369 已落地共享实现与四张全量加载表——仪表盘持仓 / 资金、交易数据页持仓 / 资金；#1370 已落地游标分页表——交易数据页委托 / 成交 / 转账流水（服务端 sort/dir + 游标坐标）；仪表盘委托表随 #1371 落地）：按某列值改变数据行顺序的视图行为，与列顺序 / 列定制是两回事。
   - **列头三态**：点击可排序列头循环「升序 → 降序 → 取消回默认」；当前排序列与方向有可见指示及 `aria-sort`；列头点击区与列宽拖拽手柄分离（点排序不误拖列宽、拖列宽不误触排序）；不可排序列（工具列 / 操作列）无排序入口；固定核心列（持仓合约代码 / 持仓差值 / 账户净仓 / 策略净仓、委托合约、资金账户）可参与行排序，但仍不进列设置、不可隐藏 / 不可调整列顺序。
   - **默认与取消**：默认行序与分页行为不变（未开启排序时与现状完全一致，含各表分页行为）；取消排序回到默认顺序；排序只改行序，不改列顺序 / 显隐 / 列宽。
   - **持久化**：排序状态按页面标识 + 用户存本机（与列宽同类的本地存储；不上行、不跨设备、不进 §2.13 服务端偏好）；刷新 / 重开页面保留。

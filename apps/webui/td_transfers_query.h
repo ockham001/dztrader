@@ -11,9 +11,10 @@
  *
  * **只读交易库**：不打开行情库、不 JOIN、不出现 `market_reason`（契约 rest §2.9.20）。
  *
- * 排序（契约 rest §2.9.20）：18:00 时间锚降序，同一锚点依次按 `account_id`、
- * `serial_key` 的 UTF-8 字节序降序；游标续页条件与排序同源（严格小于坐标元组），
- * 禁止 OFFSET。`serial_key` 是平台内部派生业务键，不对外返回。
+ * 默认排序（未给 `sort`，契约 rest §2.9.20）：18:00 时间锚降序，同一锚点依次按
+ * `account_id`、`serial_key` 的 UTF-8 字节序降序；给出 `sort` / `dir` 时按契约 rest §2.9.2
+ * 的行排序（`ORDER BY <排序键> <dir>, account_id ASC, serial_key ASC`）。游标续页条件与排序
+ * 同源，禁止 OFFSET。`serial_key` 是平台内部派生业务键，不对外返回。
  *
  * 账户范围：`accounts` 缺省 = **全部账户**（含离线 / 已删除账户），任何模式都**不与**
  * 在线集合 / 仪表盘账户范围求交（契约 rest §2.9.20）。
@@ -47,14 +48,15 @@ public:
     /// @param busy_timeout_ms 只读连接的等锁上限（契约 rest §2.9：200ms）
     explicit TdTransfersQuery(TdDbPaths db_paths, int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
-    /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`。
+    /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`
+    /// （`sort` 不在转账流水白名单或非法 `dir` 同样拒收；白名单见契约 rest §2.9.2/§2.9.20）。
     static std::optional<Params> parse(const std::function<std::string(std::string_view)>& param);
 
     /// 执行查询并返回响应体（信封与委托/成交列表同形，契约 rest §2.9.2/§2.9.20）。
     /// @param online_accounts 实时在线（Ready）账户集合（只填信封 `online_accounts`，
     ///        **不参与**行范围求交）
     /// @param trading_day 当前交易日 "YYYYMMDD"（无在线账户 = nullopt）
-    /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（应回 400）
+    /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（含排序 / 方向变化，应回 400）
     std::optional<nlohmann::json> execute(const Params& params,
                                           const std::vector<std::string>& online_accounts,
                                           const std::optional<std::string>& trading_day) const;

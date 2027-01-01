@@ -67,13 +67,14 @@ public:
     explicit TdOrdersQuery(TdDbPaths db_paths, int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
     /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`
-    /// （limit 越界/非整数、cursor/accounts 无法解码）。
+    /// （limit 越界/非整数、cursor/accounts 无法解码、`sort` 不在委托白名单、非法 `dir`）。
+    /// 委托白名单见契约 rest §2.9.2（含 `date`；内部 / 派生字段拒收）。
     static std::optional<Params> parse(const std::function<std::string(std::string_view)>& param);
 
     /// 执行查询并返回响应体。
     /// @param online_accounts 在线（Ready）账户集合，用于 accounts 求交
     /// @param trading_day 当前交易日 "YYYYMMDD"（无在线账户 = nullopt）
-    /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（应回 400）
+    /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（含排序 / 方向变化，应回 400）
     std::optional<nlohmann::json> execute(const Params& params,
                                           const std::vector<std::string>& online_accounts,
                                           const std::optional<std::string>& trading_day) const;

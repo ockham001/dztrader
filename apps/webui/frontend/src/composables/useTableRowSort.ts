@@ -1,9 +1,10 @@
 /**
  * 行排序共享实现（#1369；spec #1366；契约 rest §4「行排序」；DESIGN.md `Tables > Row sorting`）。
  *
- * 一套**列头 UI（`components/shared/SortableColumnHeader.vue`）+ 状态**服务所有全量加载表
- * （本票先接四张：仪表盘持仓 / 资金、交易数据页持仓 / 资金；游标分页表 #1370 与仪表盘委托
- * #1371 复用同一份实现）。职责边界：
+ * 一套**列头 UI（`components/shared/SortableColumnHeader.vue`）+ 状态**服务所有接入行排序的表
+ * （#1369 先接四张全量加载表：仪表盘持仓 / 资金、交易数据页持仓 / 资金；游标分页表 #1370 以
+ * `serverSorted` 服务端排序模式复用三态 / 持久化 / aria-sort，游标分页的 sort/dir 查询与游标
+ * 重置由各 tab 负责；仪表盘委托 #1371 复用同一份实现）。职责边界：
  *
  * ## 三态与默认序
  *
@@ -11,6 +12,14 @@
  * 数组本身，不重排）。排序只改数据行顺序——列顺序 / 显隐 / 列宽仍归 `useTableColumnState`，
  * 本模块不碰它，也不把它写进列状态对象。不可排序列（工具列 / 操作列）不在 `sortableKeys`
  * 里：`toggleSort` 忽略、`ariaSortOf` 返回 `undefined`（模板不渲染 `aria-sort`）。
+ *
+ * ## 服务端排序模式（`serverSorted`，#1370）
+ *
+ * 游标分页表（交易数据页委托 / 成交 / 转账流水）无法只对已加载窗口做本地排序（会给出错误的
+ * 全局排序）：排序由服务端 `sort`/`dir` 承担。`serverSorted: true` 时本模块仍维护三态 / 本机
+ * 按用户持久化 / 归一化 / `isSortable` / `directionOf` / `ariaSortOf`，但 `sortedRows` **原样
+ * 返回源行数组**（不做本地重排、不拷贝），`valueOf` / `tieBreakOf` 可不传。默认 `false` 时
+ * 既有全量加载表行为逐字节不变。
  *
  * ## 比较语义（与 rest §2.9.2 / §4 同源）
  *
@@ -276,8 +285,8 @@ export function createTableRowSortAdapter(
   return createLocalPageMapAdapter<TableRowSortState>(TABLE_ROW_SORT_STORAGE_KEY, scopedStorage)
 }
 
-/** `useTableRowSort` 的输入 */
-export interface UseTableRowSortOptions<TRow> {
+/** `useTableRowSort` 的公共输入（不含本地排序键函数） */
+export interface UseTableRowSortBaseOptions<TRow> {
   /** 页面标识（页面 + tab），与该表的列状态 pageId 同值；持久化按它分条 */
   pageId: string
   /**
@@ -287,13 +296,42 @@ export interface UseTableRowSortOptions<TRow> {
   sortableKeys: MaybeRefOrGetter<readonly string[]>
   /** 源行数组（各表**默认顺序**的当前行；排序关闭时原样返回它，不做拷贝） */
   rows: MaybeRefOrGetter<readonly TRow[]>
-  /** 行 + 列 key → 排序键 */
-  valueOf: (row: TRow, key: string) => TableRowSortValue
-  /** 行 → 业务唯一键（同值 tie-break，恒升序；各表按 rest §4 口径传入） */
-  tieBreakOf: (row: TRow) => string
   /** 持久化适配器；缺省 = 按用户命名空间的本地适配器 */
   adapter?: TableRowSortAdapter
 }
+
+/**
+ * `useTableRowSort` 的输入（#1370 起为判别联合，两种模式二选一）：
+ *
+ * - **本地排序**（#1369 全量加载表）：必须提供 `valueOf` / `tieBreakOf`，按当前值本地重排
+ *   （`serverSorted` 缺省 false；显式给 true 也可，但此时不调用它们）；
+ * - **服务端排序**（#1370 游标分页表）：`serverSorted: true`，**不需要**（也不声明）`valueOf` /
+ *   `tieBreakOf`——服务端已按 `sort`/`dir` 排好序，`sortedRows` 原样返回源行数组。
+ *
+ * （不把 `valueOf` 声明为可选字段：TS 会把对象字面量的 `Object.prototype.valueOf` 拿来比对
+ * 可选方法导致误报；用联合分支让服务端模式彻底不出现该键。）
+ */
+export type UseTableRowSortOptions<TRow> =
+  | (UseTableRowSortBaseOptions<TRow> & {
+    /** 行 + 列 key → 排序键（本地排序用） */
+    valueOf: (row: TRow, key: string) => TableRowSortValue
+    /** 行 → 业务唯一键（同值 tie-break，恒升序；各表按 rest §4 口径传入） */
+    tieBreakOf: (row: TRow) => string
+    /**
+     * 服务端排序模式（#1370 游标分页表）：缺省 false = 本地排序（#1369 四张全量加载表）；
+     * 为 true 时 `sortedRows` 原样返回源行数组（服务端已按 `sort`/`dir` 排好序），三态 / 持久化 /
+     * `normalizeRowSort` / `isSortable` / `directionOf` / `ariaSortOf` 照旧。
+     */
+    serverSorted?: boolean
+  })
+  | (UseTableRowSortBaseOptions<TRow> & {
+  /**
+   * 服务端排序模式（#1370 游标分页表）：缺省 false = 本地排序（#1369 四张全量加载表）；
+   * 为 true 时 `sortedRows` 原样返回源行数组（服务端已按 `sort`/`dir` 排好序），三态 / 持久化 /
+   * `normalizeRowSort` / `isSortable` / `directionOf` / `ariaSortOf` 照旧；不需要 `valueOf` / `tieBreakOf`。
+   */
+  serverSorted: true
+})
 
 /** `useTableRowSort` 的公开面 */
 export interface TableRowSortController<TRow> {
@@ -305,7 +343,8 @@ export interface TableRowSortController<TRow> {
   sortDir: ComputedRef<RowSortDirection | null>
   /**
    * 当前显示行序：未排序时**原样返回源行数组**（默认行序 / 分页行为不变）；
-   * 已排序时返回按当前值排序的新数组（WS 更新 / 数据变化即实时重排）。
+   * 已排序时返回按当前值排序的新数组（WS 更新 / 数据变化即实时重排）；`serverSorted: true`
+   * 时恒原样返回源行数组（服务端已排好序，不做本地重排）。
    */
   sortedRows: ComputedRef<readonly TRow[]>
   /** 三态循环切换一列；不可排序列 / 空 key 为 no-op */
@@ -383,6 +422,10 @@ export function useTableRowSort<TRow>(
     const current = state.value
     const source = toValue(options.rows)
     if (current === null) return source
+    // 服务端排序模式（#1370）：sortedRows 原样返回源行数组（服务端已按 sort/dir 返回）
+    if (options.serverSorted === true) return source
+    // 服务端分支不声明 valueOf / tieBreakOf（联合类型判别）；缺省二者时防御式原样返回
+    if (!('valueOf' in options) || !('tieBreakOf' in options)) return source
     return sortTableRows(source, current, options.valueOf, options.tieBreakOf)
   })
 

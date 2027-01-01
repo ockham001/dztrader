@@ -879,5 +879,513 @@ TEST_F(TdTransfersQueryTest, DoesNotReadMarketDbAndNeverEmitsMarketReason) {
     ASSERT_EQ((*body)["items"].size(), 1U);
 }
 
+// ===== 行排序 sort / dir（契约 rest §2.9.2/§2.9.20）=====
+
+TEST_F(TdTransfersQueryTest, SortWhitelistAcceptsColumnsAndAllTwentySevenExtKeys) {
+    create_db();
+    const std::vector<std::string> columns = {"account_id", "time", "direction", "amount",
+                                              "status"};
+    for (const auto& key : columns) {
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", key}})).has_value()) << key;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", " " + key + " "}})).has_value())
+            << key;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", key}, {"dir", "asc"}})).has_value())
+            << key;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", key}, {"dir", "desc"}})).has_value())
+            << key;
+    }
+    const std::vector<std::string> ext_keys = {
+        "plate_serial",     "trade_date",         "trading_day",       "trade_time",
+        "trade_code",       "session_id",         "bank_id",           "bank_branch_id",
+        "bank_acc_type",    "bank_account",       "bank_serial",       "broker_id",
+        "broker_branch_id", "future_acc_type",    "investor_id",       "future_serial",
+        "id_card_type",     "identified_card_no", "currency_id",       "trade_amount",
+        "cust_fee",         "broker_fee",         "availability_flag", "operator_code",
+        "bank_new_account", "error_id",           "error_msg"};
+    ASSERT_EQ(ext_keys.size(), 27U);
+    for (const auto& key : ext_keys) {
+        const std::string sort = "ext." + key;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", sort}})).has_value()) << sort;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", " " + sort + " "}})).has_value())
+            << sort;
+        EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", sort}, {"dir", "desc"}})).has_value())
+            << sort;
+    }
+}
+
+TEST_F(TdTransfersQueryTest, UnknownExtOrInternalFieldsAreBadRequest) {
+    create_db();
+    for (const char* key : {"serial_key", "gateway", "date", "seq", "sort_key", "ext", "ext.",
+                            "ext.password", "ext.unknown", "ext.PlateSerial", "ext.plate_serial2",
+                            "plate_serial", "Amount", "ext.bank_account.extra"}) {
+        EXPECT_FALSE(TdTransfersQuery::parse(params({{"sort", key}})).has_value()) << key;
+    }
+}
+
+TEST_F(TdTransfersQueryTest, InvalidDirIsBadRequestEvenWithoutSort) {
+    create_db();
+    for (const char* dir : {"ascx", "ASC", "Asc", "descending", "up", "0", " asc x"}) {
+        EXPECT_FALSE(TdTransfersQuery::parse(params({{"dir", dir}})).has_value()) << dir;
+        EXPECT_FALSE(
+            TdTransfersQuery::parse(params({{"sort", "amount"}, {"dir", dir}})).has_value())
+            << dir;
+    }
+    EXPECT_TRUE(TdTransfersQuery::parse(params({{"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", ""}, {"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdTransfersQuery::parse(params({{"sort", "   "}, {"dir", " desc "}})).has_value());
+}
+
+TEST_F(TdTransfersQueryTest, DirWithoutSortKeepsDefaultOrderAndCursor) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = std::format("K{}", i + 1);
+        seed.time = 32400 + i;
+        insert_transfer(seed);
+    }
+    const auto base = run({{"limit", "1"}});
+    ASSERT_TRUE(base.has_value());
+    const auto with_dir = run({{"limit", "1"}, {"dir", "desc"}});
+    ASSERT_TRUE(with_dir.has_value());
+    const auto empty_sort = run({{"limit", "1"}, {"sort", ""}, {"dir", "desc"}});
+    ASSERT_TRUE(empty_sort.has_value());
+    const auto blank_sort = run({{"limit", "1"}, {"sort", "   "}, {"dir", "desc"}});
+    ASSERT_TRUE(blank_sort.has_value());
+    EXPECT_EQ(*with_dir, *base);
+    EXPECT_EQ(*empty_sort, *base);
+    EXPECT_EQ(*blank_sort, *base);
+}
+
+TEST_F(TdTransfersQueryTest, SortByAmountUsesNumericOrderWithAccountAndSerialTieBreakAscending) {
+    create_db();
+    struct Row {
+        std::string account_id;
+        std::string serial_key;
+        std::string tag;
+        double amount;
+    };
+    for (const Row& row : {Row{"ACC1", "K1", "K1", 5.0}, Row{"ACC1", "K2", "K2", 5.0},
+                           Row{"ACC2", "K1", "ACC2K1", 5.0}, Row{"ACC1", "K3", "K3", 2.0},
+                           Row{"ACC2", "K2", "ACC2K2", 10.0}}) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.account_id = row.account_id;
+        seed.serial_key = row.serial_key;
+        seed.amount = row.amount;
+        seed.time = 32400;
+        seed.ext = nlohmann::json{{"bank_serial", row.tag}}.dump();
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "amount"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 金额数值序；同值 tie-break = (account_id, serial_key) 恒升序。
+    EXPECT_EQ(tags_of(*asc), (std::vector<std::string>{"K3", "K1", "K2", "ACC2K1", "ACC2K2"}));
+    const auto desc = run({{"sort", "amount"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc), (std::vector<std::string>{"ACC2K2", "K1", "K2", "ACC2K1", "K3"}));
+    // 缺省 dir = asc
+    const auto default_dir = run({{"sort", "amount"}});
+    ASSERT_TRUE(default_dir.has_value());
+    EXPECT_EQ(*default_dir, *asc);
+}
+
+TEST_F(TdTransfersQueryTest, SortByAccountIdUsesUtf8ByteOrder) {
+    create_db();
+    for (const char* account : {"ACC1", "ACC10", "ACC2"}) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.account_id = account;
+        seed.serial_key = "K1";
+        seed.time = 32400;
+        seed.ext = nlohmann::json{{"bank_serial", account}}.dump();
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "account_id"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(tags_of(*asc), (std::vector<std::string>{"ACC1", "ACC10", "ACC2"}));
+    const auto desc = run({{"sort", "account_id"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc), (std::vector<std::string>{"ACC2", "ACC10", "ACC1"}));
+}
+
+TEST_F(TdTransfersQueryTest, SortByDirectionUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    struct Row {
+        std::string serial_key;
+        std::string direction;
+    };
+    for (const Row& row : {Row{"K1", "in"}, Row{"K2", "out"}, Row{"K3", "unknown"},
+                           Row{"K4", "weird"}, Row{"K5", "in"}, Row{"K6", "out"}}) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = row.serial_key;
+        seed.direction = row.direction;
+        seed.time = 32400;
+        seed.ext = nlohmann::json{{"bank_serial", row.serial_key}}.dump();
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "direction"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 定义序 in -> out -> unknown/其它；同 rank 按 (account_id, serial_key) 升序。
+    EXPECT_EQ(tags_of(*asc), (std::vector<std::string>{"K1", "K5", "K2", "K6", "K3", "K4"}));
+    const auto desc = run({{"sort", "direction"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc), (std::vector<std::string>{"K3", "K4", "K2", "K6", "K1", "K5"}));
+}
+
+TEST_F(TdTransfersQueryTest, SortByStatusUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    struct Row {
+        std::string serial_key;
+        std::string status;
+    };
+    for (const Row& row : {Row{"K1", "valid"}, Row{"K2", "reversed"}, Row{"K3", "unconfirmed"},
+                           Row{"K4", "unknown"}, Row{"K5", "weird"}, Row{"K6", "valid"}}) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = row.serial_key;
+        seed.status = row.status;
+        seed.time = 32400;
+        seed.ext = nlohmann::json{{"bank_serial", row.serial_key}}.dump();
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "status"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(tags_of(*asc), (std::vector<std::string>{"K1", "K6", "K2", "K3", "K4", "K5"}));
+    const auto desc = run({{"sort", "status"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc), (std::vector<std::string>{"K4", "K5", "K3", "K2", "K1", "K6"}));
+}
+
+TEST_F(TdTransfersQueryTest, SortByTimeUsesIntradaySecondsWithMinusOneFirstAndNightBeforeMidnight) {
+    create_db();
+    const std::vector<std::pair<std::string, int>> rows = {
+        {"K1", 32400}, {"K2", 75600}, {"K3", 3600}, {"K4", -1}};
+    for (const auto& [serial_key, time] : rows) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = serial_key;
+        seed.time = time;
+        seed.ext = nlohmann::json{{"bank_serial", serial_key}}.dump();
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "time"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(tags_of(*asc), (std::vector<std::string>{"K4", "K2", "K3", "K1"}));
+    const auto desc = run({{"sort", "time"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc), (std::vector<std::string>{"K1", "K3", "K2", "K4"}));
+}
+
+TEST_F(TdTransfersQueryTest, EveryExtWhitelistKeySortsByItsDeclaredType) {
+    create_db();
+    const std::vector<std::string> numeric_keys = {"plate_serial", "session_id", "future_serial",
+                                                   "trade_amount", "cust_fee",   "broker_fee",
+                                                   "error_id"};
+    const std::vector<std::string> text_keys = {
+        "trade_date",        "trading_day",    "trade_time",         "trade_code",
+        "bank_id",           "bank_branch_id", "bank_acc_type",      "bank_account",
+        "bank_serial",       "broker_id",      "broker_branch_id",   "future_acc_type",
+        "investor_id",       "id_card_type",   "identified_card_no", "currency_id",
+        "availability_flag", "operator_code",  "bank_new_account",   "error_msg"};
+    ASSERT_EQ(numeric_keys.size() + text_keys.size(), 27U);
+    const auto check_key = [this](const std::string& key, nlohmann::json low, nlohmann::json high) {
+        {
+            sqlite3* db = open();
+            ASSERT_NE(db, nullptr);
+            EXPECT_EQ(SQLITE_OK, exec_sql(db, "DELETE FROM transfer_serials"));
+            sqlite3_close(db);
+        }
+        for (const std::pair<std::string, nlohmann::json>& row :
+             {std::pair<std::string, nlohmann::json>{"K1", high},
+              std::pair<std::string, nlohmann::json>{"K2", low}}) {
+            dztrader::test::TdTransferSerialRowSeed seed;
+            seed.serial_key = row.first;
+            seed.time = 32400;
+            nlohmann::json ext = nlohmann::json::object();
+            ext[key] = row.second;
+            seed.ext = ext.dump();
+            insert_transfer(seed);
+        }
+        const auto asc = run({{"sort", "ext." + key}, {"dir", "asc"}});
+        ASSERT_TRUE(asc.has_value()) << key;
+        ASSERT_EQ((*asc)["items"].size(), 2U) << key;
+        EXPECT_EQ((*asc)["items"][0]["ext"][key], low) << key;
+        EXPECT_EQ((*asc)["items"][1]["ext"][key], high) << key;
+        const auto desc = run({{"sort", "ext." + key}, {"dir", "desc"}});
+        ASSERT_TRUE(desc.has_value()) << key;
+        ASSERT_EQ((*desc)["items"].size(), 2U) << key;
+        EXPECT_EQ((*desc)["items"][0]["ext"][key], high) << key;
+        EXPECT_EQ((*desc)["items"][1]["ext"][key], low) << key;
+    };
+    for (const auto& key : numeric_keys) {
+        check_key(key, 2, 10);
+    }
+    for (const auto& key : text_keys) {
+        check_key(key, "a", "b");
+    }
+}
+
+TEST_F(TdTransfersQueryTest, ExtSortTreatsMissingEmptyNullAndMalformedJsonAsNullValues) {
+    create_db();
+    struct Row {
+        std::string serial_key;
+        std::string ext;
+    };
+    const std::vector<Row> rows = {
+        {"K1", R"({"plate_serial":10,"bank_serial":"K1"})"},
+        {"K2", R"({"plate_serial":2,"bank_serial":"K2"})"},
+        {"K3", R"({"bank_serial":"K3"})"},
+        {"K4", R"({"plate_serial":"","bank_serial":"K4"})"},
+        {"K5", "not json"},
+        {"K6", R"({"plate_serial":null,"bank_serial":"K6"})"},
+        {"K7", R"({"plate_serial":2,"bank_serial":"K7"})"},
+        {"K8", "[1,2,3]"},
+    };
+    for (const Row& row : rows) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = row.serial_key;
+        seed.time = 32400;
+        seed.ext = row.ext;
+        insert_transfer(seed);
+    }
+    const auto tags_of = [](const nlohmann::json& body) {
+        std::vector<std::string> tags;
+        for (const auto& item : body["items"]) {
+            tags.push_back(item["ext"].value("bank_serial", ""));
+        }
+        return tags;
+    };
+    const auto asc = run({{"sort", "ext.plate_serial"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    ASSERT_EQ((*asc)["items"].size(), 8U);
+    // 缺键 / 空串 / null / 非法 JSON / 非对象 → 空值；升序空值最前，tie = (account, serial) 升序。
+    EXPECT_EQ(tags_of(*asc),
+              (std::vector<std::string>{"K3", "K4", "", "K6", "", "K2", "K7", "K1"}));
+    const auto desc = run({{"sort", "ext.plate_serial"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(tags_of(*desc),
+              (std::vector<std::string>{"K1", "K2", "K7", "K3", "K4", "", "K6", ""}));
+
+    // 行 JSON 的 ext 不随排序改变。
+    const auto base = run({});
+    ASSERT_TRUE(base.has_value());
+    std::map<std::string, nlohmann::json> base_ext;
+    for (const auto& item : (*base)["items"]) {
+        const std::string tag = item["ext"].value("bank_serial", "");
+        if (!tag.empty()) {
+            base_ext[tag] = item["ext"];
+        }
+    }
+    for (const auto& item : (*asc)["items"]) {
+        const std::string tag = item["ext"].value("bank_serial", "");
+        if (!tag.empty()) {
+            EXPECT_EQ(item["ext"], base_ext[tag]) << tag;
+        }
+    }
+}
+
+TEST_F(TdTransfersQueryTest, ExtTextKeyUsesUtf8ByteOrderAndEmptyStringIsNull) {
+    create_db();
+    struct Row {
+        std::string serial_key;
+        std::string ext;
+    };
+    const std::vector<Row> rows = {
+        {"K1", R"({"bank_serial":"B2"})"},
+        {"K2", R"({"bank_serial":"B10"})"},
+        {"K3", R"({"bank_serial":""})"},
+        {"K4", "{}"},
+    };
+    for (const Row& row : rows) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = row.serial_key;
+        seed.time = 32400;
+        seed.ext = row.ext;
+        insert_transfer(seed);
+    }
+    const auto values_of = [](const nlohmann::json& body) {
+        std::vector<std::string> values;
+        for (const auto& item : body["items"]) {
+            values.push_back(item["ext"].value("bank_serial", "<missing>"));
+        }
+        return values;
+    };
+    const auto asc = run({{"sort", "ext.bank_serial"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(values_of(*asc), (std::vector<std::string>{"", "<missing>", "B10", "B2"}));
+    const auto desc = run({{"sort", "ext.bank_serial"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(values_of(*desc), (std::vector<std::string>{"B2", "B10", "", "<missing>"}));
+}
+
+TEST_F(TdTransfersQueryTest, SortPaginationAscDescIsLosslessWithExtNullsTiesAndMalformedJson) {
+    create_db();
+    struct Row {
+        std::string serial_key;
+        std::string ext;
+    };
+    const std::vector<Row> rows = {
+        {"K1", R"({"plate_serial":10,"bank_serial":"K1"})"},
+        {"K2", R"({"plate_serial":2,"bank_serial":"K2"})"},
+        {"K3", R"({"plate_serial":2,"bank_serial":"K3"})"},
+        {"K4", R"({"bank_serial":"K4"})"},
+        {"K5", R"({"plate_serial":"","bank_serial":"K5"})"},
+        {"K6", "not json"},
+        {"K7", R"({"plate_serial":10,"bank_serial":"K7"})"},
+        {"K8", R"({"plate_serial":2,"bank_serial":"K8"})"},
+    };
+    for (const Row& row : rows) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = row.serial_key;
+        seed.time = 32400;
+        seed.ext = row.ext;
+        insert_transfer(seed);
+    }
+    const auto collect = [this](std::map<std::string, std::string> raw) {
+        std::vector<std::string> tags;
+        std::optional<std::string> cursor;
+        int pages = 0;
+        while (true) {
+            raw["limit"] = "2";
+            if (cursor.has_value()) {
+                raw["cursor"] = *cursor;
+            }
+            const auto body = run(raw);
+            if (!body.has_value()) {
+                ADD_FAILURE() << "page failed";
+                break;
+            }
+            for (const auto& item : (*body)["items"]) {
+                tags.push_back(item["ext"].value("bank_serial", ""));
+            }
+            ++pages;
+            if ((*body)["next_cursor"].is_null()) {
+                break;
+            }
+            cursor = (*body)["next_cursor"].get<std::string>();
+            if (pages > 20) {
+                ADD_FAILURE() << "runaway pagination";
+                break;
+            }
+        }
+        EXPECT_EQ(pages, 4) << "8 rows with limit 2 must take 4 pages";
+        return tags;
+    };
+    const auto asc = collect({{"sort", "ext.plate_serial"}, {"dir", "asc"}});
+    EXPECT_EQ(asc, (std::vector<std::string>{"K4", "K5", "", "K2", "K3", "K8", "K1", "K7"}));
+    const auto desc = collect({{"sort", "ext.plate_serial"}, {"dir", "desc"}});
+    EXPECT_EQ(desc, (std::vector<std::string>{"K1", "K7", "K2", "K3", "K8", "K4", "K5", ""}));
+}
+
+TEST_F(TdTransfersQueryTest, CursorScopeIncludesSortAndDirection) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.serial_key = std::format("K{}", i + 1);
+        seed.amount = 10.0 * (i + 1);
+        seed.time = 32400 + i;
+        insert_transfer(seed);
+    }
+    const auto first = run({{"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_FALSE((*first)["next_cursor"].is_null());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    EXPECT_TRUE(
+        run({{"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "amount"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "time"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "ext.plate_serial"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}})
+            .has_value());
+    EXPECT_FALSE(run({{"limit", "1"}, {"cursor", cursor}}).has_value());
+
+    const auto default_first = run({{"limit", "1"}});
+    ASSERT_TRUE(default_first.has_value());
+    const auto default_cursor = (*default_first)["next_cursor"].get<std::string>();
+    EXPECT_FALSE(
+        run({{"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", default_cursor}})
+            .has_value());
+
+    const auto implicit_asc = run({{"sort", "amount"}, {"limit", "1"}});
+    ASSERT_TRUE(implicit_asc.has_value());
+    const auto implicit_cursor = (*implicit_asc)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(
+        run({{"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "amount"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+}
+
+TEST_F(TdTransfersQueryTest, HistoricalModeSortScopeIncludesDateAndSort) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.date = "20261008";
+        seed.serial_key = std::format("K{}", i + 1);
+        seed.amount = 10.0 * (i + 1);
+        seed.time = 32400 + i;
+        insert_transfer(seed);
+    }
+    const auto first =
+        run({{"date", "20261008"}, {"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(run({{"date", "20261008"},
+                     {"sort", "amount"},
+                     {"dir", "asc"},
+                     {"limit", "1"},
+                     {"cursor", cursor}})
+                    .has_value());
+    EXPECT_FALSE(run({{"date", "20261008"},
+                      {"sort", "amount"},
+                      {"dir", "desc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(run({{"date", "20261009"},
+                      {"sort", "amount"},
+                      {"dir", "asc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "amount"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+}
+
 }  // namespace
 }  // namespace dztrader::webui

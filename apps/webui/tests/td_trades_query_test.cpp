@@ -756,5 +756,410 @@ TEST_F(TdTradesQueryTest, HistoricalCursorIsRejectedAcrossDates) {
     EXPECT_FALSE(run({{"limit", "2"}, {"cursor", cursor}}).has_value());
 }
 
+// ===== 行排序 sort / dir（契约 rest §2.9.2/§2.9.6）=====
+
+TEST_F(TdTradesQueryTest, SortWhitelistAcceptsAllContractColumnsIncludingDate) {
+    create_db();
+    for (const char* key :
+         {"date", "account_id", "trade_id", "order_id", "strategy_id", "instrument_id",
+          "exchange_id", "direction", "position_effect", "price", "volume", "time"}) {
+        EXPECT_TRUE(TdTradesQuery::parse(params({{"sort", key}})).has_value()) << key;
+        EXPECT_TRUE(
+            TdTradesQuery::parse(params({{"sort", std::string(" ") + key + " "}})).has_value())
+            << key;
+        EXPECT_TRUE(TdTradesQuery::parse(params({{"sort", key}, {"dir", "asc"}})).has_value())
+            << key;
+        EXPECT_TRUE(TdTradesQuery::parse(params({{"sort", key}, {"dir", "desc"}})).has_value())
+            << key;
+    }
+}
+
+TEST_F(TdTradesQueryTest, UnknownOrDerivedSortKeysAreBadRequest) {
+    create_db();
+    for (const char* key : {"sort_key", "seq", "price_decimals", "avg_price", "avg_price_decimals",
+                            "remark", "volume_traded", "price_type", "status", "bogus", "Price",
+                            "TRADE_ID", "gateway", "ext"}) {
+        EXPECT_FALSE(TdTradesQuery::parse(params({{"sort", key}})).has_value()) << key;
+    }
+}
+
+TEST_F(TdTradesQueryTest, InvalidDirIsBadRequestEvenWithoutSort) {
+    create_db();
+    for (const char* dir : {"ascx", "ASC", "Asc", "descending", "up", "0", " asc x"}) {
+        EXPECT_FALSE(TdTradesQuery::parse(params({{"dir", dir}})).has_value()) << dir;
+        EXPECT_FALSE(TdTradesQuery::parse(params({{"sort", "price"}, {"dir", dir}})).has_value())
+            << dir;
+    }
+    EXPECT_TRUE(TdTradesQuery::parse(params({{"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdTradesQuery::parse(params({{"sort", ""}, {"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdTradesQuery::parse(params({{"sort", "   "}, {"dir", " desc "}})).has_value());
+}
+
+TEST_F(TdTradesQueryTest, DirWithoutSortKeepsDefaultOrderAndCursor) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = std::format("T{}", i + 1);
+        seed.time = 32400 + i;
+        insert_trade(seed);
+    }
+    const auto base = run({{"limit", "1"}});
+    ASSERT_TRUE(base.has_value());
+    const auto with_dir = run({{"limit", "1"}, {"dir", "desc"}});
+    ASSERT_TRUE(with_dir.has_value());
+    const auto empty_sort = run({{"limit", "1"}, {"sort", ""}, {"dir", "desc"}});
+    ASSERT_TRUE(empty_sort.has_value());
+    const auto blank_sort = run({{"limit", "1"}, {"sort", "   "}, {"dir", "desc"}});
+    ASSERT_TRUE(blank_sort.has_value());
+    EXPECT_EQ(*with_dir, *base);
+    EXPECT_EQ(*empty_sort, *base);
+    EXPECT_EQ(*blank_sort, *base);
+}
+
+TEST_F(TdTradesQueryTest, SortByPriceUsesNumericOrderWithTradeIdTieBreakAscending) {
+    create_db();
+    const std::vector<std::pair<std::string, double>> rows = {
+        {"T1", 20.0}, {"T2", 2.0}, {"T3", 2.0}, {"T4", 10.0}};
+    for (const auto& [trade_id, price] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.price = price;
+        seed.time = 32400;  // 同秒：默认序 = 业务键降序
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "price"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<std::string>{"T2", "T3", "T4", "T1"}));
+    const auto desc = run({{"sort", "price"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    // tie-break 恒升序（与排序方向无关）：同价 T2 在 T3 前。
+    EXPECT_EQ(ids_of(*desc), (std::vector<std::string>{"T1", "T4", "T2", "T3"}));
+    // 缺省 dir = asc
+    const auto default_dir = run({{"sort", "price"}});
+    ASSERT_TRUE(default_dir.has_value());
+    EXPECT_EQ(*default_dir, *asc);
+}
+
+TEST_F(TdTradesQueryTest, TieBreakUsesAccountExchangeTradeIdAscendingRegardlessOfDirection) {
+    create_db();
+    struct Row {
+        std::string account_id;
+        std::string exchange_id;
+        std::string trade_id;
+    };
+    for (const Row& row : {Row{"ACC1", "SHFE", "T1"}, Row{"ACC1", "SHFE", "T2"},
+                           Row{"ACC2", "SHFE", "T1"}, Row{"ACC1", "CFFEX", "T1"}}) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.account_id = row.account_id;
+        seed.exchange_id = row.exchange_id;
+        seed.trade_id = row.trade_id;
+        seed.price = 5.0;
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto keys_of = [](const nlohmann::json& body) {
+        std::vector<std::string> keys;
+        for (const auto& item : body["items"]) {
+            keys.push_back(item["account_id"].get<std::string>() + "|" +
+                           item["exchange_id"].get<std::string>() + "|" +
+                           item["trade_id"].get<std::string>());
+        }
+        return keys;
+    };
+    const std::vector<std::string> expected = {"ACC1|CFFEX|T1", "ACC1|SHFE|T1", "ACC1|SHFE|T2",
+                                               "ACC2|SHFE|T1"};
+    const auto asc = run({{"sort", "price"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(keys_of(*asc), expected);
+    const auto desc = run({{"sort", "price"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(keys_of(*desc), expected);
+}
+
+TEST_F(TdTradesQueryTest, SortByOrderIdAndVolumeUseNumericComparison) {
+    create_db();
+    const std::vector<std::pair<std::string, int64_t>> rows = {{"T1", 2}, {"T2", 10}, {"T3", 1}};
+    for (const auto& [trade_id, order_id] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.order_id = order_id;
+        seed.volume = static_cast<int>(order_id);
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto by_order = run({{"sort", "order_id"}, {"dir", "asc"}});
+    ASSERT_TRUE(by_order.has_value());
+    EXPECT_EQ(ids_of(*by_order), (std::vector<std::string>{"T3", "T1", "T2"}));
+    const auto by_order_desc = run({{"sort", "order_id"}, {"dir", "desc"}});
+    ASSERT_TRUE(by_order_desc.has_value());
+    EXPECT_EQ(ids_of(*by_order_desc), (std::vector<std::string>{"T2", "T1", "T3"}));
+    const auto by_volume = run({{"sort", "volume"}, {"dir", "asc"}});
+    ASSERT_TRUE(by_volume.has_value());
+    EXPECT_EQ(ids_of(*by_volume), (std::vector<std::string>{"T3", "T1", "T2"}));
+}
+
+TEST_F(TdTradesQueryTest, SortByTradeIdTextUsesUtf8ByteOrder) {
+    create_db();
+    for (const char* trade_id : {"T2", "T10", "T1"}) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "trade_id"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 字节序：T1 < T10 < T2（不是数值/自然序）
+    EXPECT_EQ(ids_of(*asc), (std::vector<std::string>{"T1", "T10", "T2"}));
+    const auto desc = run({{"sort", "trade_id"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<std::string>{"T2", "T10", "T1"}));
+}
+
+TEST_F(TdTradesQueryTest, SortByDirectionUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    const std::vector<std::pair<std::string, int>> rows = {{"T1", 1},    {"T2", -1}, {"T3", 0},
+                                                           {"T4", -128}, {"T5", 99}, {"T6", 1}};
+    for (const auto& [trade_id, direction] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.direction = direction;
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "direction"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<std::string>{"T1", "T6", "T2", "T3", "T4", "T5"}));
+    const auto desc = run({{"sort", "direction"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<std::string>{"T4", "T5", "T3", "T2", "T1", "T6"}));
+}
+
+TEST_F(TdTradesQueryTest, SortByPositionEffectUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    const std::vector<std::pair<std::string, int>> rows = {
+        {"T1", 0}, {"T2", 1}, {"T3", 2}, {"T4", 3}, {"T5", 4}, {"T6", -128}, {"T7", 77}};
+    for (const auto& [trade_id, position_effect] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.position_effect = position_effect;
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "position_effect"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<std::string>{"T1", "T2", "T3", "T4", "T5", "T6", "T7"}));
+    const auto desc = run({{"sort", "position_effect"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<std::string>{"T6", "T7", "T5", "T4", "T3", "T2", "T1"}));
+}
+
+TEST_F(TdTradesQueryTest, SortByTimeUsesIntradaySecondsWithMinusOneFirstAndNightBeforeMidnight) {
+    create_db();
+    const std::vector<std::pair<std::string, int>> rows = {
+        {"T1", 32400}, {"T2", 75600}, {"T3", 3600}, {"T4", -1}};
+    for (const auto& [trade_id, time] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.time = time;
+        insert_trade(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<std::string> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["trade_id"].get<std::string>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "time"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<std::string>{"T4", "T2", "T3", "T1"}));
+    const auto desc = run({{"sort", "time"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<std::string>{"T1", "T3", "T2", "T4"}));
+}
+
+TEST_F(TdTradesQueryTest, SortPaginationAscDescIsLosslessWithTies) {
+    create_db();
+    const std::vector<std::pair<std::string, double>> rows = {
+        {"T1", 5.0}, {"T2", 5.0}, {"T3", 2.0}, {"T4", 10.0}, {"T5", 2.0}, {"T6", 7.0}};
+    for (const auto& [trade_id, price] : rows) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = trade_id;
+        seed.price = price;
+        seed.time = 32400;
+        insert_trade(seed);
+    }
+    const auto collect = [this](std::map<std::string, std::string> raw) {
+        std::vector<std::string> ids;
+        std::optional<std::string> cursor;
+        int pages = 0;
+        while (true) {
+            raw["limit"] = "2";
+            if (cursor.has_value()) {
+                raw["cursor"] = *cursor;
+            }
+            const auto body = run(raw);
+            if (!body.has_value()) {
+                ADD_FAILURE() << "page failed";
+                break;
+            }
+            for (const auto& item : (*body)["items"]) {
+                ids.push_back(item["trade_id"].get<std::string>());
+            }
+            ++pages;
+            if ((*body)["next_cursor"].is_null()) {
+                break;
+            }
+            cursor = (*body)["next_cursor"].get<std::string>();
+            if (pages > 20) {
+                ADD_FAILURE() << "runaway pagination";
+                break;
+            }
+        }
+        EXPECT_EQ(pages, 3) << "6 rows with limit 2 must take 3 pages";
+        return ids;
+    };
+    const auto asc = collect({{"sort", "price"}, {"dir", "asc"}});
+    EXPECT_EQ(asc, (std::vector<std::string>{"T3", "T5", "T1", "T2", "T6", "T4"}));
+    const auto desc = collect({{"sort", "price"}, {"dir", "desc"}});
+    EXPECT_EQ(desc, (std::vector<std::string>{"T4", "T6", "T1", "T2", "T3", "T5"}));
+}
+
+TEST_F(TdTradesQueryTest, CursorScopeIncludesSortAndDirection) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = std::format("T{}", i + 1);
+        seed.price = 10.0 + i;
+        seed.volume = 3 - i;
+        seed.time = 32400 + i;
+        insert_trade(seed);
+    }
+    const auto first = run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_FALSE((*first)["next_cursor"].is_null());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    EXPECT_TRUE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "volume"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(run({{"limit", "1"}, {"cursor", cursor}}).has_value());
+
+    const auto default_first = run({{"limit", "1"}});
+    ASSERT_TRUE(default_first.has_value());
+    const auto default_cursor = (*default_first)["next_cursor"].get<std::string>();
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", default_cursor}})
+            .has_value());
+
+    const auto implicit_asc = run({{"sort", "price"}, {"limit", "1"}});
+    ASSERT_TRUE(implicit_asc.has_value());
+    const auto implicit_cursor = (*implicit_asc)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+}
+
+TEST_F(TdTradesQueryTest, HistoricalModeSortScopeIncludesDateAndSort) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.date = "20261008";
+        seed.trade_id = std::format("T{}", i + 1);
+        seed.price = 10.0 + i;
+        seed.time = 32400 + i;
+        insert_trade(seed);
+    }
+    const auto first =
+        run({{"date", "20261008"}, {"sort", "price"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(run({{"date", "20261008"},
+                     {"sort", "price"},
+                     {"dir", "asc"},
+                     {"limit", "1"},
+                     {"cursor", cursor}})
+                    .has_value());
+    EXPECT_FALSE(run({{"date", "20261008"},
+                      {"sort", "price"},
+                      {"dir", "desc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(run({{"date", "20261009"},
+                      {"sort", "price"},
+                      {"dir", "asc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+}
+
+TEST_F(TdTradesQueryTest, SortKeyIsIndependentOfSortAndDirection) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.trade_id = std::format("T{}", i + 1);
+        seed.price = 10.0 + i;
+        seed.time = 32400 + i;
+        insert_trade(seed);
+    }
+    const auto base = run({});
+    ASSERT_TRUE(base.has_value());
+    const auto sorted = run({{"sort", "price"}, {"dir", "desc"}});
+    ASSERT_TRUE(sorted.has_value());
+    std::map<std::string, std::string> expected;
+    for (const auto& item : (*base)["items"]) {
+        expected[item["trade_id"].get<std::string>()] = item["sort_key"].get<std::string>();
+    }
+    ASSERT_EQ(expected.size(), 3U);
+    for (const auto& item : (*sorted)["items"]) {
+        EXPECT_EQ(item["sort_key"].get<std::string>(),
+                  expected[item["trade_id"].get<std::string>()]);
+    }
+}
+
 }  // namespace
 }  // namespace dztrader::webui

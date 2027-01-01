@@ -28,6 +28,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
+import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
@@ -35,6 +36,7 @@ import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import TdAccountCell from '@/components/trading/TdAccountCell.vue'
 import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import SortableColumnHeader from '@/components/shared/SortableColumnHeader.vue'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { createTdTransfersListStore } from '@/composables/tdTransfersListStore'
 import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
@@ -75,6 +77,8 @@ import {
 } from '@/composables/columnWidthEngine'
 import { useTableColumnState } from '@/composables/useTableColumnState'
 import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
+import { useTableRowSort } from '@/composables/useTableRowSort'
+import type { TableRowSortController } from '@/composables/useTableRowSort'
 import type { TdTransferSerialRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交/持仓/资金/结算单 tab 同形） */
@@ -92,10 +96,15 @@ const props = defineProps<{
  */
 const scope = ref<TdListScope>({ date: props.date, accounts: props.accountOptions })
 const store = reactive(createTdTransfersListStore({
+  // 排序（#1370）：闭包在请求时读取当前 rowSort（setup 完成后才首次 fetch）；取消排序时
+  // sortQuery() 为空对象，请求形状回默认序（不带 sort/dir）
   fetch: (query: TdListQuery) =>
-    tdApi.getTransfers(query) as Promise<TdListResponse<TdTransferSerialRow>>,
+    tdApi.getTransfers({ ...query, ...sortQuery() }) as Promise<TdListResponse<TdTransferSerialRow>>,
   scope,
 }))
+
+/** 虚拟滚动实例：排序切换时回到顶部（#1370） */
+const scroller = ref<RecycleScrollerExposed<TdTransferSerialRow> | null>(null)
 
 /**
  * 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：模板里按 `account_id` 现查
@@ -232,6 +241,44 @@ const EXPORT_CELLS: Record<string, (row: TdTransferSerialRow) => string> = {
 /** 列状态页面标识（页面 + tab）：持久化分条的第一级，六个 tab 与数据查询页互不串台 */
 const COLUMN_STATE_PAGE_ID = 'trading-data:transfers'
 
+/**
+ * 行排序（#1370）：13 个数据列全部可排，行首选择列是工具列（不在 COLUMNS 里、无排序入口）。
+ * 游标分页表走服务端 `sort`/`dir`：排序状态 / 三态 / 本机按用户持久化 / aria-sort 复用
+ * `useTableRowSort`（`serverSorted: true` → `sortedRows` 原样返回 store 行，不做本地重排）；
+ * 列 key → 服务端白名单字段的映射见 {@link SORT_FIELDS}；只改行序，不改列顺序 / 显隐 / 列宽。
+ */
+const rowSort: TableRowSortController<TdTransferSerialRow> = useTableRowSort<TdTransferSerialRow>({
+  pageId: COLUMN_STATE_PAGE_ID,
+  sortableKeys: COLUMNS.map(column => column.key),
+  rows: () => store.rows,
+  serverSorted: true,
+})
+
+/** 列 key → 服务端 `sort` 白名单字段（#1370 拍板；账户名称 / 账户 ID 都映射 account_id，ext 明细映射 ext.<key>） */
+const SORT_FIELDS: Record<string, string> = {
+  time: 'time',
+  account: 'account_id',
+  accountId: 'account_id',
+  direction: 'direction',
+  amount: 'amount',
+  status: 'status',
+  bankAccount: 'ext.bank_account',
+  plateSerial: 'ext.plate_serial',
+  bankSerial: 'ext.bank_serial',
+  futureSerial: 'ext.future_serial',
+  errorMsg: 'ext.error_msg',
+  tradeCode: 'ext.trade_code',
+  currency: 'ext.currency_id',
+}
+
+/** 当前生效排序 → 请求 query 注入（无排序返回空对象，不出现 sort / dir 键） */
+function sortQuery(): { sort?: string; dir?: 'asc' | 'desc' } {
+  const key = rowSort.sortKey.value
+  if (key === null) return {}
+  const field = SORT_FIELDS[key]
+  return field ? { sort: field, dir: rowSort.sortDir.value ?? 'asc' } : {}
+}
+
 const columnState = useTableColumnState<TdListColumn, TdTransferSerialRow>({
   pageId: COLUMN_STATE_PAGE_ID,
   columns: COLUMNS,
@@ -339,6 +386,20 @@ watch(
   ([date, accounts]) => {
     clearSelection()
     void store.setScope({ date, accounts }, { reload: true })
+  },
+)
+
+/**
+ * 排序切换（升序 / 降序 / 取消）= 新的服务端查询作用域（#1370）：清已选行、虚拟列表回顶、
+ * 丢游标清旧行从首页重查（新请求不带 cursor、带新 sort/dir；取消时请求不带 sort/dir）。
+ * 非 immediate：首次进入带持久化排序的首页请求由 onMounted 的 store.init() 自动携带当前排序。
+ */
+watch(
+  () => [rowSort.sortKey.value, rowSort.sortDir.value] as const,
+  () => {
+    clearSelection()
+    scroller.value?.scrollToItem(0)
+    void store.resetAndReload()
   },
 )
 
@@ -451,10 +512,11 @@ watch(filterAccountOptions, options => {
         data-test="td-transfers-grid-scroll"
         :class="{ 'td-transfers__scroll--compact': (store.loading && store.rows.length === 0) || store.isEmpty }"
       >
-        <div class="td-transfers__grid">
-          <div class="td-transfers__header" data-test="td-transfers-header">
-            <!-- 行首选择列：固定 24px 工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置 -->
-            <span class="td-transfer__col td-transfer__col--select">
+        <div class="td-transfers__grid" role="table">
+          <div class="td-transfers__header" data-test="td-transfers-header" role="row">
+            <!-- 行首选择列：固定 24px 工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；
+                 工具列不可排（无排序入口、无 aria-sort） -->
+            <span class="td-transfer__col td-transfer__col--select" role="columnheader">
               <input
                 type="checkbox"
                 :checked="allSelected"
@@ -472,8 +534,14 @@ watch(filterAccountOptions, options => {
               :class="column.className"
               :style="columnStyleOf(column)"
               :title="column.label"
-            >{{ column.label }}
-              <ColumnResizeHandle
+              role="columnheader"
+              :aria-sort="rowSort.ariaSortOf(column.key)"
+            ><SortableColumnHeader
+              :label="column.label"
+              :direction="rowSort.directionOf(column.key)"
+              :test-id="`td-transfers-sort-${column.key}`"
+              @sort="rowSort.toggleSort(column.key)"
+            /><ColumnResizeHandle
                 :label="column.label"
                 :width="columnWidthOf(column)"
                 :min="COLUMN_WIDTH_OVERRIDE_MIN"
@@ -485,8 +553,9 @@ watch(filterAccountOptions, options => {
               /></span>
           </div>
 
-          <div v-if="store.rows.length > 0" class="td-transfers__body">
+          <div v-if="store.rows.length > 0" class="td-transfers__body" role="rowgroup">
             <RecycleScroller
+              ref="scroller"
               class="td-transfers__scroller"
               :items="store.rows"
               :item-size="ROW_HEIGHT"
@@ -495,8 +564,8 @@ watch(filterAccountOptions, options => {
               @update="handleUpdate"
             >
               <template #default="{ item }">
-                <div class="td-transfer" :data-transfer-key="transferKey(item)">
-                  <span class="td-transfer__col td-transfer__col--select">
+                <div class="td-transfer" :data-transfer-key="transferKey(item)" role="row">
+                  <span class="td-transfer__col td-transfer__col--select" role="cell">
                     <input
                       type="checkbox"
                       :checked="selectedKeys.has(transferKey(item))"
@@ -505,25 +574,28 @@ watch(filterAccountOptions, options => {
                       @change="toggleRowSelection(item)"
                     >
                   </span>
-                  <span class="td-transfer__col td-transfer__col--time" :style="cellStyle('time')" :title="transferCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
-                  <TdAccountCell
-                    class="td-transfer__col td-transfer__col--account"
-                    :style="cellStyle('account')"
-                    :name="tdAccounts.displayName(item.account_id)"
-                    :account-id="item.account_id"
-                    @open="accountDetail = $event"
-                  />
-                  <span class="td-transfer__col td-transfer__col--account-id" :style="cellStyle('accountId')" :title="transferCellTitle(item, 'accountId')">{{ item.account_id }}</span>
-                  <span class="td-transfer__col td-transfer__col--direction" :style="cellStyle('direction')" :title="transferCellTitle(item, 'direction')">{{ tdTransferDirectionText(item.direction) }}</span>
-                  <span class="td-transfer__col td-transfer__col--amount" :style="cellStyle('amount')" :title="transferCellTitle(item, 'amount')">{{ formatTdMoney(item.amount) }}</span>
-                  <span class="td-transfer__col td-transfer__col--status" :style="cellStyle('status')" :title="transferCellTitle(item, 'status')">{{ tdTransferStatusText(item.status) }}</span>
-                  <span class="td-transfer__col td-transfer__col--bank-account" :style="cellStyle('bankAccount')" :title="transferCellTitle(item, 'bankAccount')">{{ tdTransferSerialExtText(item, 'bank_account') }}</span>
-                  <span class="td-transfer__col td-transfer__col--plate-serial" :style="cellStyle('plateSerial')" :title="transferCellTitle(item, 'plateSerial')">{{ tdTransferSerialExtText(item, 'plate_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--bank-serial" :style="cellStyle('bankSerial')" :title="transferCellTitle(item, 'bankSerial')">{{ tdTransferSerialExtText(item, 'bank_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--future-serial" :style="cellStyle('futureSerial')" :title="transferCellTitle(item, 'futureSerial')">{{ tdTransferSerialExtText(item, 'future_serial') }}</span>
-                  <span class="td-transfer__col td-transfer__col--error-msg" :style="cellStyle('errorMsg')" :title="transferCellTitle(item, 'errorMsg')">{{ tdTransferSerialExtText(item, 'error_msg') }}</span>
-                  <span class="td-transfer__col td-transfer__col--trade-code" :style="cellStyle('tradeCode')" :title="transferCellTitle(item, 'tradeCode')">{{ tdTransferSerialExtText(item, 'trade_code') }}</span>
-                  <span class="td-transfer__col td-transfer__col--currency" :style="cellStyle('currency')" :title="transferCellTitle(item, 'currency')">{{ tdTransferSerialExtText(item, 'currency_id') }}</span>
+                  <span class="td-transfer__col td-transfer__col--time" role="cell" :style="cellStyle('time')" :title="transferCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
+                  <!-- 账户名称列：TdAccountCell 根是原生 button，cell 语义用 display: contents 容器包一层 -->
+                  <span class="td-transfer__cell-role" role="cell">
+                    <TdAccountCell
+                      class="td-transfer__col td-transfer__col--account"
+                      :style="cellStyle('account')"
+                      :name="tdAccounts.displayName(item.account_id)"
+                      :account-id="item.account_id"
+                      @open="accountDetail = $event"
+                    />
+                  </span>
+                  <span class="td-transfer__col td-transfer__col--account-id" role="cell" :style="cellStyle('accountId')" :title="transferCellTitle(item, 'accountId')">{{ item.account_id }}</span>
+                  <span class="td-transfer__col td-transfer__col--direction" role="cell" :style="cellStyle('direction')" :title="transferCellTitle(item, 'direction')">{{ tdTransferDirectionText(item.direction) }}</span>
+                  <span class="td-transfer__col td-transfer__col--amount" role="cell" :style="cellStyle('amount')" :title="transferCellTitle(item, 'amount')">{{ formatTdMoney(item.amount) }}</span>
+                  <span class="td-transfer__col td-transfer__col--status" role="cell" :style="cellStyle('status')" :title="transferCellTitle(item, 'status')">{{ tdTransferStatusText(item.status) }}</span>
+                  <span class="td-transfer__col td-transfer__col--bank-account" role="cell" :style="cellStyle('bankAccount')" :title="transferCellTitle(item, 'bankAccount')">{{ tdTransferSerialExtText(item, 'bank_account') }}</span>
+                  <span class="td-transfer__col td-transfer__col--plate-serial" role="cell" :style="cellStyle('plateSerial')" :title="transferCellTitle(item, 'plateSerial')">{{ tdTransferSerialExtText(item, 'plate_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--bank-serial" role="cell" :style="cellStyle('bankSerial')" :title="transferCellTitle(item, 'bankSerial')">{{ tdTransferSerialExtText(item, 'bank_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--future-serial" role="cell" :style="cellStyle('futureSerial')" :title="transferCellTitle(item, 'futureSerial')">{{ tdTransferSerialExtText(item, 'future_serial') }}</span>
+                  <span class="td-transfer__col td-transfer__col--error-msg" role="cell" :style="cellStyle('errorMsg')" :title="transferCellTitle(item, 'errorMsg')">{{ tdTransferSerialExtText(item, 'error_msg') }}</span>
+                  <span class="td-transfer__col td-transfer__col--trade-code" role="cell" :style="cellStyle('tradeCode')" :title="transferCellTitle(item, 'tradeCode')">{{ tdTransferSerialExtText(item, 'trade_code') }}</span>
+                  <span class="td-transfer__col td-transfer__col--currency" role="cell" :style="cellStyle('currency')" :title="transferCellTitle(item, 'currency')">{{ tdTransferSerialExtText(item, 'currency_id') }}</span>
                 </div>
               </template>
             </RecycleScroller>
@@ -782,6 +854,10 @@ watch(filterAccountOptions, options => {
   position: relative;
   padding-right: var(--spacer-6);
 }
+
+/* 账户名称单元格的 role=cell 容器（#1370）：TdAccountCell 根是原生 button，cell 语义需要
+   独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */
+.td-transfer__cell-role { display: contents; }
 
 .td-transfer__col--time { color: var(--text-secondary); }
 .td-transfer__col--amount { text-align: right; }

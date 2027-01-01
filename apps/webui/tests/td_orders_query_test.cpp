@@ -898,5 +898,474 @@ TEST_F(TdOrdersQueryTest, HistoricalCursorPaginatesAndIsRejectedAcrossDates) {
     EXPECT_FALSE(run({{"limit", "2"}, {"cursor", cursor}}).has_value());
 }
 
+// ===== 行排序 sort / dir（契约 rest §2.9.2/§2.9.6）=====
+
+TEST_F(TdOrdersQueryTest, SortWhitelistAcceptsAllContractColumnsIncludingDate) {
+    create_db();
+    for (const char* key : {"date", "account_id", "order_id", "strategy_id", "instrument_id",
+                            "exchange_id", "direction", "position_effect", "price_type", "status",
+                            "price", "volume", "volume_traded", "remark", "time", "avg_price"}) {
+        EXPECT_TRUE(TdOrdersQuery::parse(params({{"sort", key}})).has_value()) << key;
+        EXPECT_TRUE(
+            TdOrdersQuery::parse(params({{"sort", std::string(" ") + key + " "}})).has_value())
+            << key;
+        EXPECT_TRUE(TdOrdersQuery::parse(params({{"sort", key}, {"dir", "asc"}})).has_value())
+            << key;
+        EXPECT_TRUE(TdOrdersQuery::parse(params({{"sort", key}, {"dir", "desc"}})).has_value())
+            << key;
+    }
+}
+
+TEST_F(TdOrdersQueryTest, UnknownOrDerivedSortKeysAreBadRequest) {
+    create_db();
+    for (const char* key : {"sort_key", "seq", "price_decimals", "avg_price_decimals", "bogus",
+                            "Price", "ORDER_ID", "gateway", "ext", "order_id,"}) {
+        EXPECT_FALSE(TdOrdersQuery::parse(params({{"sort", key}})).has_value()) << key;
+    }
+}
+
+TEST_F(TdOrdersQueryTest, InvalidDirIsBadRequestEvenWithoutSort) {
+    create_db();
+    for (const char* dir : {"ascx", "ASC", "Asc", "descending", "up", "0", " asc x"}) {
+        EXPECT_FALSE(TdOrdersQuery::parse(params({{"dir", dir}})).has_value()) << dir;
+        EXPECT_FALSE(TdOrdersQuery::parse(params({{"sort", "price"}, {"dir", dir}})).has_value())
+            << dir;
+    }
+    // 合法 dir 给缺省 sort：忽略，不报错；空 sort/dir 等价缺省。
+    EXPECT_TRUE(TdOrdersQuery::parse(params({{"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdOrdersQuery::parse(params({{"sort", ""}, {"dir", "desc"}})).has_value());
+    EXPECT_TRUE(TdOrdersQuery::parse(params({{"sort", "   "}, {"dir", " desc "}})).has_value());
+}
+
+TEST_F(TdOrdersQueryTest, DirWithoutSortKeepsDefaultOrderAndCursor) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        OrderSeed seed;
+        seed.order_id = 1 + i;
+        seed.time = 32400 + i;
+        insert_order(seed);
+    }
+    const auto base = run({{"limit", "1"}});
+    ASSERT_TRUE(base.has_value());
+    const auto with_dir = run({{"limit", "1"}, {"dir", "desc"}});
+    ASSERT_TRUE(with_dir.has_value());
+    const auto empty_sort = run({{"limit", "1"}, {"sort", ""}, {"dir", "desc"}});
+    ASSERT_TRUE(empty_sort.has_value());
+    const auto blank_sort = run({{"limit", "1"}, {"sort", "   "}, {"dir", "desc"}});
+    ASSERT_TRUE(blank_sort.has_value());
+    EXPECT_EQ(*with_dir, *base);
+    EXPECT_EQ(*empty_sort, *base);
+    EXPECT_EQ(*blank_sort, *base);
+}
+
+TEST_F(TdOrdersQueryTest, SortByPriceUsesNumericOrderWithOrderIdTieBreakAscending) {
+    create_db();
+    const std::vector<std::pair<int64_t, double>> rows = {{1, 20.0}, {2, 2.0}, {3, 2.0}, {4, 10.0}};
+    for (const auto& [order_id, price] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.price = price;
+        seed.time = 32400;  // 同秒：默认序 = order_id 降序
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "price"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{2, 3, 4, 1}));
+    const auto desc = run({{"sort", "price"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{1, 4, 2, 3}));
+    // 缺省 dir = asc
+    const auto default_dir = run({{"sort", "price"}});
+    ASSERT_TRUE(default_dir.has_value());
+    EXPECT_EQ(*default_dir, *asc);
+}
+
+TEST_F(TdOrdersQueryTest, SortByOrderIdAndVolumeUseNumericComparison) {
+    create_db();
+    for (const int id : {2, 10, 1}) {
+        OrderSeed seed;
+        seed.order_id = id;
+        seed.volume = id;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto by_order = run({{"sort", "order_id"}, {"dir", "asc"}});
+    ASSERT_TRUE(by_order.has_value());
+    EXPECT_EQ(ids_of(*by_order), (std::vector<int64_t>{1, 2, 10}));
+    const auto desc = run({{"sort", "order_id"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{10, 2, 1}));
+    const auto by_volume = run({{"sort", "volume"}, {"dir", "asc"}});
+    ASSERT_TRUE(by_volume.has_value());
+    EXPECT_EQ(ids_of(*by_volume), (std::vector<int64_t>{1, 2, 10}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByTextColumnsUsesUtf8ByteOrder) {
+    create_db();
+    struct Row {
+        int64_t order_id;
+        std::string account_id;
+        std::string remark;
+    };
+    for (const Row& row : {Row{30, "ACC1", "b"}, Row{10, "ACC10", "a"}, Row{20, "ACC2", "ab"}}) {
+        OrderSeed seed;
+        seed.order_id = row.order_id;
+        seed.account_id = row.account_id;
+        seed.remark = row.remark;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const std::vector<std::string> online = {"ACC1", "ACC10", "ACC2"};
+    const auto by_account = run({{"sort", "account_id"}, {"dir", "asc"}}, online);
+    ASSERT_TRUE(by_account.has_value());
+    EXPECT_EQ(ids_of(*by_account), (std::vector<int64_t>{30, 10, 20}));
+    const auto by_account_desc = run({{"sort", "account_id"}, {"dir", "desc"}}, online);
+    ASSERT_TRUE(by_account_desc.has_value());
+    EXPECT_EQ(ids_of(*by_account_desc), (std::vector<int64_t>{20, 10, 30}));
+    const auto by_remark = run({{"sort", "remark"}, {"dir", "asc"}}, online);
+    ASSERT_TRUE(by_remark.has_value());
+    EXPECT_EQ(ids_of(*by_remark), (std::vector<int64_t>{10, 20, 30}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByDirectionUsesDefinitionOrderWithUnknownAndAbnormalLast) {
+    create_db();
+    const std::vector<std::pair<int64_t, int>> rows = {{1, 1},    {2, -1}, {3, 0},
+                                                       {4, -128}, {5, 99}, {6, 1}};
+    for (const auto& [order_id, direction] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.direction = direction;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "direction"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 定义序 Long(1) -> Short(-1) -> Net(0) -> Unknown/其它；同 rank 按 order_id ASC。
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{1, 6, 2, 3, 4, 5}));
+    const auto desc = run({{"sort", "direction"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{4, 5, 3, 2, 1, 6}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByPositionEffectUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    const std::vector<std::pair<int64_t, int>> rows = {{1, 0}, {2, 1},    {3, 2}, {4, 3},
+                                                       {5, 4}, {6, -128}, {7, 77}};
+    for (const auto& [order_id, position_effect] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.position_effect = position_effect;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "position_effect"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7}));
+    const auto desc = run({{"sort", "position_effect"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{6, 7, 5, 4, 3, 2, 1}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByPriceTypeUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    const std::vector<std::pair<int64_t, int>> rows = {{1, 0}, {2, 1}, {3, 2},    {4, 3},
+                                                       {5, 4}, {6, 5}, {7, -128}, {8, 88}};
+    for (const auto& [order_id, price_type] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.price_type = price_type;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "price_type"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8}));
+    const auto desc = run({{"sort", "price_type"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{7, 8, 6, 5, 4, 3, 2, 1}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByStatusUsesDefinitionOrderWithUnknownLast) {
+    create_db();
+    const std::vector<std::pair<int64_t, int>> rows = {{1, 1}, {2, 2}, {3, 3},    {4, 4}, {5, 5},
+                                                       {6, 6}, {7, 7}, {8, -128}, {9, 55}};
+    for (const auto& [order_id, status] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.status = status;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "status"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    const auto desc = run({{"sort", "status"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{8, 9, 7, 6, 5, 4, 3, 2, 1}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByTimeUsesIntradaySecondsWithMinusOneFirstAndNightBeforeMidnight) {
+    create_db();
+    const std::vector<std::pair<int64_t, int>> rows = {{1, 32400}, {2, 75600}, {3, 3600}, {4, -1}};
+    for (const auto& [order_id, time] : rows) {
+        OrderSeed seed;
+        seed.order_id = order_id;
+        seed.time = time;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "time"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 交易日内秒：-1 < 21:00(10800) < 次日 01:00(25200) < 09:00(54000)
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{4, 2, 3, 1}));
+    const auto desc = run({{"sort", "time"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{1, 3, 2, 4}));
+}
+
+TEST_F(TdOrdersQueryTest, SortByAvgPriceTreatsUntradedAsNull) {
+    create_db();
+    struct Row {
+        int64_t order_id;
+        int volume_traded;
+        double avg_price;
+    };
+    for (const Row& row : {Row{1, 0, 0.0}, Row{2, 1, 10.5}, Row{3, 2, 2.25}, Row{4, 0, 99.0}}) {
+        OrderSeed seed;
+        seed.order_id = row.order_id;
+        seed.volume_traded = row.volume_traded;
+        seed.avg_price = row.avg_price;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto ids_of = [](const nlohmann::json& body) {
+        std::vector<int64_t> ids;
+        for (const auto& item : body["items"]) {
+            ids.push_back(item["order_id"].get<int64_t>());
+        }
+        return ids;
+    };
+    const auto asc = run({{"sort", "avg_price"}, {"dir", "asc"}});
+    ASSERT_TRUE(asc.has_value());
+    // 空值（volume_traded=0）升序最前；同为空值按 order_id ASC。
+    EXPECT_EQ(ids_of(*asc), (std::vector<int64_t>{1, 4, 3, 2}));
+    const auto desc = run({{"sort", "avg_price"}, {"dir", "desc"}});
+    ASSERT_TRUE(desc.has_value());
+    // 空值降序最后。
+    EXPECT_EQ(ids_of(*desc), (std::vector<int64_t>{2, 3, 1, 4}));
+}
+
+TEST_F(TdOrdersQueryTest, SortPaginationAscDescIsLosslessWithTiesAndNullSortKeys) {
+    create_db();
+    struct Row {
+        int64_t order_id;
+        int volume_traded;
+        double avg_price;
+    };
+    for (const Row& row : {Row{1, 0, 9.0}, Row{2, 1, 2.5}, Row{3, 1, 2.5}, Row{4, 2, 10.0},
+                           Row{5, 0, 1.0}, Row{6, 1, 2.5}, Row{7, 0, 3.0}}) {
+        OrderSeed seed;
+        seed.order_id = row.order_id;
+        seed.volume_traded = row.volume_traded;
+        seed.avg_price = row.avg_price;
+        seed.time = 32400;
+        insert_order(seed);
+    }
+    const auto collect = [this](std::map<std::string, std::string> raw) {
+        std::vector<int64_t> ids;
+        std::optional<std::string> cursor;
+        int pages = 0;
+        while (true) {
+            raw["limit"] = "2";
+            if (cursor.has_value()) {
+                raw["cursor"] = *cursor;
+            }
+            const auto body = run(raw);
+            if (!body.has_value()) {
+                ADD_FAILURE() << "page failed";
+                break;
+            }
+            for (const auto& item : (*body)["items"]) {
+                ids.push_back(item["order_id"].get<int64_t>());
+            }
+            ++pages;
+            if ((*body)["next_cursor"].is_null()) {
+                break;
+            }
+            cursor = (*body)["next_cursor"].get<std::string>();
+            if (pages > 20) {
+                ADD_FAILURE() << "runaway pagination";
+                break;
+            }
+        }
+        EXPECT_EQ(pages, 4) << "7 rows with limit 2 must take 4 pages";
+        return ids;
+    };
+    const auto asc = collect({{"sort", "avg_price"}, {"dir", "asc"}});
+    EXPECT_EQ(asc, (std::vector<int64_t>{1, 5, 7, 2, 3, 6, 4}));
+    const auto desc = collect({{"sort", "avg_price"}, {"dir", "desc"}});
+    EXPECT_EQ(desc, (std::vector<int64_t>{4, 2, 3, 6, 1, 5, 7}));
+}
+
+TEST_F(TdOrdersQueryTest, CursorScopeIncludesSortAndDirection) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        OrderSeed seed;
+        seed.order_id = 100 + i;
+        seed.price = 10.0 + i;
+        seed.volume = 3 - i;
+        seed.time = 32400 + i;
+        insert_order(seed);
+    }
+    const auto first = run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_FALSE((*first)["next_cursor"].is_null());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    // 同作用域 → 续页正常
+    EXPECT_TRUE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    // 跨方向 / 跨排序 / 排序游标拿到默认端点 / 默认游标拿到排序请求 → 全部 400（nullopt）。
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(
+        run({{"sort", "volume"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(run({{"limit", "1"}, {"cursor", cursor}}).has_value());
+
+    const auto default_first = run({{"limit", "1"}});
+    ASSERT_TRUE(default_first.has_value());
+    ASSERT_FALSE((*default_first)["next_cursor"].is_null());
+    const auto default_cursor = (*default_first)["next_cursor"].get<std::string>();
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", default_cursor}})
+            .has_value());
+
+    // sort 给出但 dir 缺省 = asc：与显式 dir=asc 同作用域；与 desc 不同作用域。
+    const auto implicit_asc = run({{"sort", "price"}, {"limit", "1"}});
+    ASSERT_TRUE(implicit_asc.has_value());
+    ASSERT_FALSE((*implicit_asc)["next_cursor"].is_null());
+    const auto implicit_cursor = (*implicit_asc)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "desc"}, {"limit", "1"}, {"cursor", implicit_cursor}})
+            .has_value());
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalModeSortScopeIncludesDateAndSort) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        OrderSeed seed;
+        seed.date = "20261008";
+        seed.order_id = 100 + i;
+        seed.price = 10.0 + i;
+        seed.time = 32400 + i;
+        insert_order(seed);
+    }
+    const auto first =
+        run({{"date", "20261008"}, {"sort", "price"}, {"dir", "asc"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+    EXPECT_TRUE(run({{"date", "20261008"},
+                     {"sort", "price"},
+                     {"dir", "asc"},
+                     {"limit", "1"},
+                     {"cursor", cursor}})
+                    .has_value());
+    EXPECT_FALSE(run({{"date", "20261008"},
+                      {"sort", "price"},
+                      {"dir", "desc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(run({{"date", "20261009"},
+                      {"sort", "price"},
+                      {"dir", "asc"},
+                      {"limit", "1"},
+                      {"cursor", cursor}})
+                     .has_value());
+    EXPECT_FALSE(
+        run({{"sort", "price"}, {"dir", "asc"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+}
+
+TEST_F(TdOrdersQueryTest, SortKeyIsIndependentOfSortAndDirection) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        OrderSeed seed;
+        seed.order_id = 100 + i;
+        seed.price = 10.0 + i;
+        seed.time = 32400 + i;
+        insert_order(seed);
+    }
+    const auto base = run({});
+    ASSERT_TRUE(base.has_value());
+    const auto sorted = run({{"sort", "price"}, {"dir", "desc"}});
+    ASSERT_TRUE(sorted.has_value());
+    std::map<int64_t, std::string> expected;
+    for (const auto& item : (*base)["items"]) {
+        expected[item["order_id"].get<int64_t>()] = item["sort_key"].get<std::string>();
+    }
+    ASSERT_EQ(expected.size(), 3U);
+    for (const auto& item : (*sorted)["items"]) {
+        EXPECT_EQ(item["sort_key"].get<std::string>(), expected[item["order_id"].get<int64_t>()]);
+    }
+}
+
 }  // namespace
 }  // namespace dztrader::webui

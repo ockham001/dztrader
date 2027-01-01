@@ -6,14 +6,18 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include <dztrader/types.h>
 
 #include "td_account_registry.h"
 #include "td_history_query.h"
@@ -160,6 +164,41 @@ std::optional<TdListParams> td_parse_list_params(
     return params;
 }
 
+std::optional<TdListParams> td_parse_list_params_with_sort(
+    const std::function<std::string(std::string_view)>& param,
+    const std::function<bool(std::string_view)>& sort_key_valid) {
+    std::optional<TdListParams> params = td_parse_list_params(param);
+    if (!params.has_value()) {
+        return std::nullopt;
+    }
+    // 契约 rest §2.9.2：dir 空串 = 缺省 asc；非空必须是 asc/desc（即使未给 sort 也 400）。
+    const std::string dir_text = trim(param("dir"));
+    bool sort_desc = false;
+    if (!dir_text.empty()) {
+        if (dir_text == "asc") {
+            sort_desc = false;
+        } else if (dir_text == "desc") {
+            sort_desc = true;
+        } else {
+            return std::nullopt;
+        }
+    }
+    // sort 空串 = 缺省（等价未给）；非空必须在端点白名单内。
+    const std::string sort_text = trim(param("sort"));
+    if (!sort_text.empty()) {
+        if (!sort_key_valid || !sort_key_valid(sort_text)) {
+            return std::nullopt;
+        }
+        params->sort = sort_text;
+        params->sort_desc = sort_desc;
+    } else {
+        // 合法 dir 但 sort 缺省：被忽略（不影响默认序与游标作用域）。
+        params->sort.clear();
+        params->sort_desc = false;
+    }
+    return params;
+}
+
 std::vector<std::string> td_parse_accounts(std::string_view text) {
     // accounts：逗号分隔，去首尾空白、空项跳过、重复忽略（契约 rest §2.9.2）。
     std::vector<std::string> accounts;
@@ -242,6 +281,30 @@ uint64_t td_cursor_scope(std::string_view endpoint,
     return fnv1a(text);
 }
 
+uint64_t td_cursor_scope_sorted(std::string_view endpoint,
+                                const std::vector<std::string>& accounts,
+                                std::string_view trading_day,
+                                std::string_view sort,
+                                bool sort_desc) {
+    // 契约 rest §2.9.2：sort 缺省时作用域指纹必须与 3 参 td_cursor_scope 逐字节一致
+    // （既有默认游标 / 测试不变）；给出 sort 时把规范化后的 (sort, dir) 追加进指纹输入。
+    if (sort.empty()) {
+        return td_cursor_scope(endpoint, accounts, trading_day);
+    }
+    std::string text(endpoint);
+    for (const auto& account : accounts) {
+        text += '\x1f';
+        text += account;
+    }
+    text += '\x1e';
+    text += trading_day;
+    text += '\x1e';
+    text += sort;
+    text += '\x1f';
+    text += sort_desc ? "desc" : "asc";
+    return fnv1a(text);
+}
+
 int32_t td_time_anchor(int32_t time) {
     // 时间锚：(time + 18:00) mod 24h；对负数取模做安全归一（脏数据不得让排序崩）。
     int32_t normalized = time % kSecondsPerDay;
@@ -253,6 +316,302 @@ int32_t td_time_anchor(int32_t time) {
 
 std::string td_time_anchor_sql(std::string_view alias) {
     return std::format("(({}.time + {}) % {})", alias, kSortAnchorOffsetSec, kSecondsPerDay);
+}
+
+std::string td_time_intraday_sql(std::string_view alias) {
+    // 契约 rest §2.9.2：显式时间排序键 = 交易日内秒锚点；`time=-1`（缺失 / 非法）按 -1 参与。
+    return std::format("(CASE WHEN {}.time < 0 THEN -1 ELSE (({}.time + {}) % {}) END)", alias,
+                       alias, kSortAnchorOffsetSec, kSecondsPerDay);
+}
+
+std::string td_direction_rank_sql(std::string_view column_sql) {
+    // 契约 rest §2.9.3 定义序：Long -> Short -> Net -> Unknown（其它 / 异常取值归末位）。
+    return std::format(
+        "(CASE CAST({} AS TEXT) WHEN '{}' THEN 1 WHEN '{}' THEN 2 WHEN '{}' THEN 3 ELSE 4 END)",
+        column_sql, static_cast<int>(dztrader::Direction::Long),
+        static_cast<int>(dztrader::Direction::Short), static_cast<int>(dztrader::Direction::Net));
+}
+
+std::string td_position_effect_rank_sql(std::string_view column_sql) {
+    // 契约 rest §2.9.3 定义序：Auto -> Open -> Close -> CloseToday -> CloseYesterday -> Unknown。
+    return std::format(
+        "(CASE CAST({} AS TEXT) WHEN '{}' THEN 1 WHEN '{}' THEN 2 WHEN '{}' THEN 3"
+        " WHEN '{}' THEN 4 WHEN '{}' THEN 5 ELSE 6 END)",
+        column_sql, static_cast<int>(dztrader::PositionEffect::Auto),
+        static_cast<int>(dztrader::PositionEffect::Open),
+        static_cast<int>(dztrader::PositionEffect::Close),
+        static_cast<int>(dztrader::PositionEffect::CloseToday),
+        static_cast<int>(dztrader::PositionEffect::CloseYesterday));
+}
+
+std::string td_price_type_rank_sql(std::string_view column_sql) {
+    // 契约 rest §2.9.3 定义序：Limit -> Market -> Stop -> Fak -> Fok -> Rfq -> Unknown。
+    return std::format(
+        "(CASE CAST({} AS TEXT) WHEN '{}' THEN 1 WHEN '{}' THEN 2 WHEN '{}' THEN 3"
+        " WHEN '{}' THEN 4 WHEN '{}' THEN 5 WHEN '{}' THEN 6 ELSE 7 END)",
+        column_sql, static_cast<int>(dztrader::PriceType::Limit),
+        static_cast<int>(dztrader::PriceType::Market), static_cast<int>(dztrader::PriceType::Stop),
+        static_cast<int>(dztrader::PriceType::Fak), static_cast<int>(dztrader::PriceType::Fok),
+        static_cast<int>(dztrader::PriceType::Rfq));
+}
+
+std::string td_order_status_rank_sql(std::string_view column_sql) {
+    // 契约 rest §2.9.3 定义序：Submitting -> ... -> PartTradedCancelled -> Unknown。
+    return std::format(
+        "(CASE CAST({} AS TEXT) WHEN '{}' THEN 1 WHEN '{}' THEN 2 WHEN '{}' THEN 3"
+        " WHEN '{}' THEN 4 WHEN '{}' THEN 5 WHEN '{}' THEN 6 WHEN '{}' THEN 7 ELSE 8 END)",
+        column_sql, static_cast<int>(dztrader::OrderStatus::Submitting),
+        static_cast<int>(dztrader::OrderStatus::NotTraded),
+        static_cast<int>(dztrader::OrderStatus::PartTraded),
+        static_cast<int>(dztrader::OrderStatus::AllTraded),
+        static_cast<int>(dztrader::OrderStatus::Cancelled),
+        static_cast<int>(dztrader::OrderStatus::Rejected),
+        static_cast<int>(dztrader::OrderStatus::PartTradedCancelled));
+}
+
+TdSortValue TdSortValue::null_value() { return TdSortValue{}; }
+
+TdSortValue TdSortValue::integer_value(int64_t value) {
+    TdSortValue out;
+    out.kind = Kind::Integer;
+    out.integer = value;
+    return out;
+}
+
+TdSortValue TdSortValue::real_value(double value) {
+    TdSortValue out;
+    out.kind = Kind::Real;
+    out.real = value;
+    return out;
+}
+
+TdSortValue TdSortValue::text_value(std::string value) {
+    TdSortValue out;
+    out.kind = Kind::Text;
+    out.text = std::move(value);
+    return out;
+}
+
+std::string td_sort_value_encode(const TdSortValue& value) {
+    switch (value.kind) {
+        case TdSortValue::Kind::Null:
+            return "n";
+        case TdSortValue::Kind::Integer:
+            return std::format("i{}", value.integer);
+        case TdSortValue::Kind::Real:
+            // double 位型 hex：精确往返，不受十进制格式化精度影响。
+            return std::format("r{:016x}", std::bit_cast<uint64_t>(value.real));
+        case TdSortValue::Kind::Text:
+            // hex 字符序 = 字节序；编码后不含 `|`，定界安全。
+            return "t" + td_hex_encode(value.text);
+    }
+    return "n";
+}
+
+std::optional<TdSortValue> td_sort_value_decode(std::string_view field) {
+    if (field == "n") {
+        return TdSortValue::null_value();
+    }
+    if (field.empty()) {
+        return std::nullopt;
+    }
+    const char tag = field[0];
+    const std::string_view payload = field.substr(1);
+    if (tag == 'i') {
+        if (payload.empty()) {
+            return std::nullopt;
+        }
+        int64_t value = 0;
+        const auto result = std::from_chars(payload.data(), payload.data() + payload.size(), value);
+        if (result.ec != std::errc{} || result.ptr != payload.data() + payload.size()) {
+            return std::nullopt;
+        }
+        // 规范十进制（不接受前导零 / "+" / "-0"）。
+        if (std::to_string(value) != payload) {
+            return std::nullopt;
+        }
+        return TdSortValue::integer_value(value);
+    }
+    if (tag == 'r') {
+        if (payload.size() != 16) {
+            return std::nullopt;
+        }
+        for (const char ch : payload) {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                return std::nullopt;
+            }
+        }
+        uint64_t bits = 0;
+        const auto result = std::from_chars(payload.data(), payload.data() + 16, bits, 16);
+        if (result.ec != std::errc{} || result.ptr != payload.data() + 16) {
+            return std::nullopt;
+        }
+        const double value = std::bit_cast<double>(bits);
+        if (std::isnan(value)) {
+            return std::nullopt;
+        }
+        return TdSortValue::real_value(value);
+    }
+    if (tag == 't') {
+        const std::optional<std::string> decoded = td_hex_decode(payload);
+        if (!decoded.has_value()) {
+            return std::nullopt;
+        }
+        return TdSortValue::text_value(*decoded);
+    }
+    return std::nullopt;
+}
+
+std::string td_encode_sort_coord(const TdSortValue& key, const std::vector<TdSortValue>& ties) {
+    std::string out = "s1|";
+    out += td_sort_value_encode(key);
+    for (const auto& tie : ties) {
+        out += '|';
+        out += td_sort_value_encode(tie);
+    }
+    return out;
+}
+
+std::optional<TdSortCoord> td_decode_sort_coord(std::string_view text, std::size_t tie_count) {
+    constexpr std::string_view kPrefix = "s1|";
+    if (text.substr(0, kPrefix.size()) != kPrefix) {
+        return std::nullopt;
+    }
+    const std::string_view rest = text.substr(kPrefix.size());
+    // 字段编码只含标记 / 十进制数字 / hex，绝不含 `|`，可按 `|` 定界切分。
+    std::vector<std::string_view> fields;
+    std::size_t begin = 0;
+    while (true) {
+        const std::size_t separator = rest.find('|', begin);
+        const std::size_t end = separator == std::string_view::npos ? rest.size() : separator;
+        fields.push_back(rest.substr(begin, end - begin));
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        begin = separator + 1;
+    }
+    if (fields.size() != tie_count + 1) {
+        return std::nullopt;
+    }
+    std::optional<TdSortValue> key = td_sort_value_decode(fields[0]);
+    if (!key.has_value()) {
+        return std::nullopt;
+    }
+    TdSortCoord coord;
+    coord.key = *key;
+    coord.ties.reserve(tie_count);
+    for (std::size_t i = 1; i < fields.size(); ++i) {
+        std::optional<TdSortValue> tie = td_sort_value_decode(fields[i]);
+        if (!tie.has_value()) {
+            return std::nullopt;
+        }
+        coord.ties.push_back(std::move(*tie));
+    }
+    return coord;
+}
+
+TdSortValue td_read_sort_value(sqlite3_stmt* stmt, int column_index) {
+    switch (sqlite3_column_type(stmt, column_index)) {
+        case SQLITE_INTEGER:
+            return TdSortValue::integer_value(sqlite3_column_int64(stmt, column_index));
+        case SQLITE_FLOAT:
+            return TdSortValue::real_value(sqlite3_column_double(stmt, column_index));
+        case SQLITE_TEXT:
+            return TdSortValue::text_value(td_column_text(stmt, column_index));
+        case SQLITE_NULL:
+        default:
+            return TdSortValue::null_value();
+    }
+}
+
+TdSqlBindValue td_sql_bind_text(std::string value) {
+    TdSqlBindValue out;
+    out.kind = TdSqlBindValue::Kind::Text;
+    out.text = std::move(value);
+    return out;
+}
+
+TdSqlBindValue td_sql_bind_integer(int64_t value) {
+    TdSqlBindValue out;
+    out.kind = TdSqlBindValue::Kind::Integer;
+    out.integer = value;
+    return out;
+}
+
+void td_bind_sql_value(sqlite3_stmt* stmt, int index, const TdSqlBindValue& value) {
+    switch (value.kind) {
+        case TdSqlBindValue::Kind::Integer:
+            sqlite3_bind_int64(stmt, index, value.integer);
+            break;
+        case TdSqlBindValue::Kind::Real:
+            sqlite3_bind_double(stmt, index, value.real);
+            break;
+        case TdSqlBindValue::Kind::Text:
+            sqlite3_bind_text(stmt, index, value.text.c_str(), -1, SQLITE_TRANSIENT);
+            break;
+        case TdSqlBindValue::Kind::Null:
+            sqlite3_bind_null(stmt, index);
+            break;
+    }
+}
+
+std::string td_sort_continuation_sql(std::string_view key_sql,
+                                     bool sort_desc,
+                                     const TdSortValue& key_value,
+                                     std::string_view tie_gt_sql,
+                                     const std::vector<TdSqlBindValue>& tie_binds,
+                                     std::vector<TdSqlBindValue>* binds) {
+    const auto append_key_binds = [binds, &key_value]() {
+        if (binds == nullptr) {
+            return;
+        }
+        switch (key_value.kind) {
+            case TdSortValue::Kind::Integer:
+                binds->push_back(td_sql_bind_integer(key_value.integer));
+                break;
+            case TdSortValue::Kind::Real: {
+                TdSqlBindValue value;
+                value.kind = TdSqlBindValue::Kind::Real;
+                value.real = key_value.real;
+                binds->push_back(std::move(value));
+                break;
+            }
+            case TdSortValue::Kind::Text:
+                binds->push_back(td_sql_bind_text(key_value.text));
+                break;
+            case TdSortValue::Kind::Null:
+                break;
+        }
+    };
+    const std::string key = "(" + std::string(key_sql) + ")";
+    const std::string tie_gt(tie_gt_sql);
+    std::string condition;
+    const bool has_key = key_value.kind != TdSortValue::Kind::Null;
+    if (!sort_desc) {
+        if (has_key) {
+            // asc 非空坐标：空值行在最前，已越过 → 显式 key IS NOT NULL 排除 NULL 三值逻辑。
+            condition = "(" + key + " IS NOT NULL AND " + key + " > ?) OR (" + key + " = ? AND (" +
+                        tie_gt + "))";
+            append_key_binds();
+            append_key_binds();
+        } else {
+            condition = "(" + key + " IS NOT NULL) OR (" + key + " IS NULL AND (" + tie_gt + "))";
+        }
+    } else {
+        if (has_key) {
+            // desc 非空坐标：空值行在末尾（尚未越过），必须并入 key IS NULL 分支。
+            condition = "(" + key + " IS NULL) OR (" + key + " < ?) OR (" + key + " = ? AND (" +
+                        tie_gt + "))";
+            append_key_binds();
+            append_key_binds();
+        } else {
+            condition = "(" + key + " IS NULL AND (" + tie_gt + "))";
+        }
+    }
+    if (binds != nullptr) {
+        binds->insert(binds->end(), tie_binds.begin(), tie_binds.end());
+    }
+    return "(" + condition + ")";
 }
 
 nlohmann::json td_list_envelope(const std::optional<std::string>& trading_day,
