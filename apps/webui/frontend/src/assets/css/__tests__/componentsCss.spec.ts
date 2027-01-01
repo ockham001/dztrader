@@ -503,3 +503,86 @@ describe('#1369 共享列头排序按钮：指示器预留宽与仪表盘表头�
     }
   })
 })
+
+// #1372：控件选中态统一中性墨色（ADR 0062 决策 1 + spec #1366）——开关打开态不再用成功绿，
+// 勾选/单选/滑块一律消费 --bg-brand（#1372 起为中性墨色）。断言仍锚定具体选择器的规则体：
+// 开关底色改回 status-success、或滑块/勾选态退回其他色 token，都会变红。
+describe('#1372 控件选中态中性墨色', () => {
+  const BRAND = 'var(--bg-brand)'
+
+  it('开关选中态底色与边框都是 --bg-brand，且不再消费 --status-success-default', () => {
+    const selector = '.ds-switch:has(input:checked)'
+    const rules = rulesDeclaring(selector, 'background')
+    expect(rules.length, `缺少 ${selector} 规则`).toBeGreaterThan(0)
+    const rule = rules[rules.length - 1]
+    expect(decl(rule, 'background')).toBe(BRAND)
+    expect(decl(rule, 'border-color')).toBe(BRAND)
+    // 全文件口径：任何 .ds-switch 且含 :checked 的规则都不得再引用成功绿（防止另加一条覆盖）
+    const offenders: string[] = []
+    let checkedSwitchRules = 0
+    root.walkRules((r) => {
+      for (const raw of r.selectors ?? []) {
+        const sel = raw.trim()
+        if (!/^\.ds-switch\b/.test(sel) || !sel.includes(':checked')) continue
+        checkedSwitchRules++
+        r.walkDecls((d) => {
+          if (d.value.includes('--status-success-default')) offenders.push(`${sel} { ${d.prop}: ${d.value} }`)
+        })
+      }
+    })
+    expect(checkedSwitchRules, '没有扫到任何 .ds-switch 选中态规则，扫描逻辑已失效').toBeGreaterThan(0)
+    expect(offenders).toEqual([])
+  })
+
+  it('开关滑块：基础态 --special-white，选中态 --bg-base-default', () => {
+    const base = rulesWithSelector('.ds-switch__thumb').filter((r) => decl(r, 'background') !== undefined)
+    expect(base.length, '缺少 .ds-switch__thumb 基础规则').toBeGreaterThan(0)
+    expect(decl(base[base.length - 1], 'background')).toBe('var(--special-white)')
+    const checkedSel = '.ds-switch:has(input:checked) .ds-switch__thumb'
+    const checked = rulesWithSelector(checkedSel).filter((r) => decl(r, 'background') !== undefined)
+    expect(checked.length, `缺少 ${checkedSel} 规则`).toBeGreaterThan(0)
+    expect(decl(checked[checked.length - 1], 'background')).toBe('var(--bg-base-default)')
+  })
+
+  it('checkbox 选中与半选态底色/边框都是 --bg-brand', () => {
+    for (const selector of [
+      '.ds-check input:checked + .ds-check__box',
+      '.ds-check input:indeterminate + .ds-check__box',
+    ]) {
+      const rules = rulesDeclaring(selector, 'background')
+      expect(rules.length, `${selector} 规则不存在`).toBeGreaterThan(0)
+      const rule = rules[rules.length - 1]
+      expect(decl(rule, 'background'), `${selector} 的 background`).toBe(BRAND)
+      expect(decl(rule, 'border-color'), `${selector} 的 border-color`).toBe(BRAND)
+    }
+  })
+
+  it('radio 选中态：外圈边框与内点都是 --bg-brand', () => {
+    const checkedSel = '.ds-radio input:checked + .ds-radio__dot'
+    const checked = rulesWithSelector(checkedSel).filter((r) => decl(r, 'border-color') !== undefined)
+    expect(checked.length, `缺少 ${checkedSel} 规则`).toBeGreaterThan(0)
+    expect(decl(checked[checked.length - 1], 'border-color')).toBe(BRAND)
+    const dot = rulesWithSelector('.ds-radio__dot::after').filter((r) => decl(r, 'background') !== undefined)
+    expect(dot.length, '缺少 .ds-radio__dot::after 规则').toBeGreaterThan(0)
+    expect(decl(dot[dot.length - 1], 'background')).toBe(BRAND)
+  })
+
+  it('slider 进度与滑块（webkit / moz）都消费 --bg-brand', () => {
+    for (const selector of [
+      '.ds-slider--progress::-moz-range-progress',
+      '.ds-slider::-webkit-slider-thumb',
+      '.ds-slider::-moz-range-thumb',
+    ]) {
+      const rules = rulesDeclaring(selector, 'background')
+      expect(rules.length, `${selector} 规则不存在`).toBeGreaterThan(0)
+      expect(decl(rules[rules.length - 1], 'background'), `${selector} 的 background`).toBe(BRAND)
+    }
+  })
+
+  it('components/layout/dashboard 三个组件样式文件不再残留旧品牌紫', () => {
+    for (const name of ['components.css', 'layout.css', 'dashboard.css']) {
+      const css = readFileSync(join(CSS_DIR, name), 'utf8')
+      expect(css, `${name} 仍含旧品牌紫（#1372 已去色相化）`).not.toMatch(/#(?:5B4FEE|4238D0|4B3FE3)\b/i)
+    }
+  })
+})

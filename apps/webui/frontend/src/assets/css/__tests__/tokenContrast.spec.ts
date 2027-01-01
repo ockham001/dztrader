@@ -343,59 +343,8 @@ interface KnownViolation {
 }
 
 const KNOWN_VIOLATIONS: Record<string, KnownViolation> = {
-  // #349 已修并删除的登记（留档，便于回溯基线收缩过什么）：
-  //   dark/primary-button-disabled-label 1.00 → 拆出 --text-oninvert-disabled（浅 3.34 / 深 3.48）
-  //   light/row-separator-on-card 1.00、dark/… 1.08 → 分隔线改用 --border-neutral-l1（1.15/1.31）
-  //   light/tag-{success,warning,danger} 2.52/2.46/3.08、dark/tag-{success,danger} 4.43/3.70
-  //     → 拆出 --status-*-on-surface（浅 5.18–5.62，深 4.82–6.54）
-  // 品牌标签：修法在 --bg-brand-popup 的透明度上，不属 #349「只改状态族」的范围，
-  // 登记为已知项等后续票；若 #349 顺手修好，删掉这条登记即可。
-  'dark/tag-brand': {
-    ratio: 3.33,
-    ticket: null,
-    why: '深色段 #6a6fff on rgba(106,111,255,0.18) 合成底；修法在 --bg-brand-popup，不属 #349 状态标签族范围',
-  },
-  // --- 涨跌色（#349 收编进 token；色值本身未改，见 CONTRAST_PAIRS 处说明）---
-  // 达标需重设涨跌色相（浅色要压暗到 6:1 才能两底色都过），那会把「红涨绿跌」的观感
-  // 改掉 —— 属全站色彩重设计，不在 #349（纯 token 化 + 4 条缺陷）范围。基线可收缩：
-  // 将来若做涨跌色重设，删掉这三条即可。
-  'light/rise-on-card': { ratio: 3.75, ticket: null, why: '#d4543e on #F5F5F5；承载表格数字，需 4.5:1' },
-  'light/fall-on-card': { ratio: 3.17, ticket: null, why: '#2a9d5c on #F5F5F5；同上' },
-  'dark/rise-on-card': { ratio: 3.99, ticket: null, why: '#d4543e on #202020；同上' },
-
-  // --- 三级文字（#324 第 16 条已拍板「记录现状不拆 token」）---
-  // 影响全站 136 处，须独立专项；本波只把它变成机器可见的已知项，不在 #349 修复范围。
-  'light/tertiary-on-card': {
-    ratio: 4.35,
-    ticket: 324,
-    why: '#324 第 16 条已拍板：tertiary 影响全站 136 处，须独立专项（浅色差 0.15）',
-  },
-  'dark/tertiary-on-base': {
-    ratio: 3.78,
-    ticket: 324,
-    why: '#324 第 16 条已拍板：tertiary 影响全站 136 处，须独立专项',
-  },
-  'dark/tertiary-on-card': {
-    ratio: 3.44,
-    ticket: 324,
-    why: '#324 第 16 条已拍板：tertiary 影响全站 136 处，须独立专项',
-  },
-
-  // --- 中性委托标签底（#354 新增 token）---
-  // `--tag-muted-surface` = rgba(255,255,255,.08)，与它替代的裸写**逐字同值**，所以这两条
-  // 是既有缺陷被搬进 token 表后「现形」，不是 #354 引入的回归（#354 是纯 token 化，AC3
-  // 要求视觉零变化）。根因与上面的 tertiary 族同源：`--text-tertiary` 在浅色差 0.12、
-  // 深色差 1.79，修法（压暗 tertiary 或改白叠底）都会动观感，归 #324 专项。
-  'light/tag-muted-on-card': {
-    ratio: 4.38,
-    ticket: 324,
-    why: '白 8% 叠在 #F5F5F5 上承载 #737373；与 tertiary 族同源，须随 #324 一并收敛',
-  },
-  'dark/tag-muted-on-card': {
-    ratio: 2.71,
-    ticket: 324,
-    why: '白 8% 叠在 #202020 上承载 #737373；深色差 1.79，同上',
-  },
+  // #1372 清空：ADR 0062 新基线（DSH 中性脊、新状态色、涨跌色随主题）让此前 9 条欠账全部达标。
+  // 基线只能收缩：新增不达标项仍会让下面的「基线完全一致」用例变红。
 }
 
 const keyOf = (v: { theme: ThemeName; id: string }): string => `${v.theme}/${v.id}`
@@ -405,7 +354,9 @@ describe('#348 检查 1：token 对对比度', () => {
     expect(lightTokens.size).toBeGreaterThan(60)
     expect(darkTokens.size).toBeGreaterThan(50)
     expect(systemTokens.size).toBeGreaterThan(50)
-    expect(designTokens.size).toBeGreaterThan(300)
+    // #1372 删除了 status / brand 色阶 / 涨跌色等旧 token，design-tokens 从 ~430 降到 253；
+    // 阈值随实际规模下调，仍足以拦住「扫描根收窄 / 解析空转」。
+    expect(designTokens.size).toBeGreaterThan(200)
     // 显式钉住本 spec 依赖的两个文件确实在扫描集里
     expect(cssFiles).toContain(themePath)
     expect(cssFiles).toContain(designTokensPath)
@@ -599,11 +550,8 @@ const RUNTIME_INJECTED: Record<string, string> = {
  */
 const KNOWN_DANGLING: Record<string, { files: string[]; ticket: number | null; why: string }> = {
   // #348 AC3 点名的 4 处（issue 正文逐个列出）。行号不稳定，基线以**文件**为粒度。
-  '--brand-primary': {
-    files: ['components/layout/Sidebar.vue'],
-    ticket: null,
-    why: '#349 未覆盖（原登记号已失效，改派待定）：「关于」弹窗 48px 标题色，无 fallback → 颜色退化为继承值（应改 --text-brand）',
-  },
+  // #1372 已修并删除的登记：`--brand-primary`（components/layout/Sidebar.vue 的「关于」
+  //   弹窗 48px 标题色 → 改走 `--text-brand`，悬空引用消失）。
   // #332 已修并删除的登记：
   //   --bg-base-primary（FrontendTable 输入框 focus 背景；从未定义 → 改走 --bg-base-default）
   //   --border-focus-l1（focus 边框色；从未定义、fallback 落到绿色 --status-success-default
@@ -820,8 +768,9 @@ describe('#348 检查 2：token 引用完整性', () => {
 
   it('AC3：取证点名、且至今未修的悬空引用全部在基线内', () => {
     // #332 修掉了其中 2 处（--bg-base-primary / --border-focus-l1，见 KNOWN_DANGLING 的
-    // 「已修并删除」段）。基线只会收缩：这里只 pin 剩下 2 处，修掉任何一处都要回来删。
-    const required = ['--brand-primary', '--icon-quaternary']
+    // 「已修并删除」段）；#1372 修掉了 `--brand-primary`（Sidebar 的「关于」标题改走
+    // --text-brand）。基线只会收缩：这里只 pin 剩下 1 处，修掉它要回来删。
+    const required = ['--icon-quaternary']
     const actual = danglingRefs(varRefs, definedTokens, RUNTIME_INJECTED)
     const missing = required.filter((token) => !actual.has(token))
     expect(missing, `未被检出：${missing.join(', ')}`).toEqual([])

@@ -267,3 +267,47 @@ describe('#198 主题 token 回归', () => {
     expect(lightOf().get(token), `${token} 在 :root 段缺失`).toBeTruthy()
   })
 })
+
+// #1372：ADR 0062 新配色基线——品牌身份去色相化、涨跌色随主题、状态五族三段齐全。
+// 三段对称等既有不变量由上面的用例守着；这里钉住新基线的具体取值，防止色值回退。
+describe('#1372 新配色基线（ADR 0062）', () => {
+  it('品牌身份去色相化：--bg-brand 浅 #0F1115 / 深 #F9FAFB，前景随底翻转', () => {
+    const light = lightOf()
+    const dark = darkOf()
+    const system = systemOf()
+    expect(light.get('--bg-brand')).toBe('#0F1115')
+    expect(dark.get('--bg-brand')).toBe('#F9FAFB')
+    expect(system.get('--bg-brand')).toBe('#F9FAFB')
+    expect(light.get('--text-onbrand')).toBe('#FFFFFF')
+    expect(dark.get('--text-onbrand')).toBe('#151517')
+    expect(system.get('--text-onbrand')).toBe('#151517')
+  })
+
+  it('涨跌色随主题：浅升 #C3432E / 浅跌 #048145，深升 #ED6A53 / 深跌 #4AB071', () => {
+    const light = lightOf()
+    const dark = darkOf()
+    const system = systemOf()
+    expect(light.get('--color-rise')).toBe('#C3432E')
+    expect(light.get('--color-fall')).toBe('#048145')
+    expect(dark.get('--color-rise')).toBe('#ED6A53')
+    expect(dark.get('--color-fall')).toBe('#4AB071')
+    expect(system.get('--color-rise')).toBe('#ED6A53')
+    expect(system.get('--color-fall')).toBe('#4AB071')
+  })
+
+  it('状态五族在三段主题里齐全（五个 -default 都存在）', () => {
+    const segments: Array<[string, Map<string, string>]> = [
+      ['light', lightOf()],
+      ['dark', darkOf()],
+      ['system', systemOf()],
+    ]
+    for (const [theme, tokens] of segments) {
+      for (const family of ['success', 'alert', 'warning', 'error', 'primary']) {
+        expect(
+          tokens.get(`--status-${family}-default`),
+          `${theme} 段缺 --status-${family}-default`,
+        ).toBeTruthy()
+      }
+    }
+  })
+})

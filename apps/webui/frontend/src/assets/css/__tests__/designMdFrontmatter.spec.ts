@@ -89,6 +89,14 @@ function themeScopes(css: string): { light: string; dark: string } {
   return { light: css.slice(0, darkRule.index), dark: css.slice(darkRule.index) }
 }
 
+/** 切出 system 主题段（theme.css 的 `@media (prefers-color-scheme: dark)` 块）。 */
+function themeSystemScope(css: string): string {
+  // 锚行首：theme.css 头注释里也出现 `@media(prefers-color-scheme:dark){…}` 的说明文字。
+  const media = /^@media\s*\(prefers-color-scheme:\s*dark\)\s*\{/m.exec(css)
+  if (!media) throw new Error('theme.css 找不到 system 主题段媒体查询')
+  return css.slice(media.index)
+}
+
 
 /**
  * 解析 token 值里的 `var(--x)` 别名链（token 常写成 `var(--font-family-default)` 这样）。
@@ -116,10 +124,12 @@ function normColor(v: string | undefined): string {
 const COLOR_TO_TOKEN: Record<string, { token: string; scope: 'light' | 'dark' | 'both' | 'tokens-dark' }> = {
   'ink-strongest': { token: 'text-default', scope: 'light' },
   'ink-secondary': { token: 'text-secondary', scope: 'light' },
-  'ink-tertiary': { token: 'text-tertiary', scope: 'both' },
+  'ink-tertiary': { token: 'text-tertiary', scope: 'light' },
   'ink-disabled': { token: 'text-disabled', scope: 'light' },
   'ink-strongest-dark': { token: 'text-default', scope: 'dark' },
   'ink-secondary-dark': { token: 'text-secondary', scope: 'dark' },
+  'ink-tertiary-dark': { token: 'text-tertiary', scope: 'dark' },
+  'ink-disabled-dark': { token: 'text-disabled', scope: 'dark' },
   'paper-base': { token: 'bg-base-default', scope: 'light' },
   'paper-secondary': { token: 'bg-base-secondary', scope: 'light' },
   'paper-tertiary': { token: 'bg-base-tertiary', scope: 'light' },
@@ -138,16 +148,25 @@ const COLOR_TO_TOKEN: Record<string, { token: string; scope: 'light' | 'dark' | 
   'surface-panel-dark': { token: 'bg-card', scope: 'dark' },
   'on-invert-light': { token: 'bg-base-default', scope: 'light' },
   'on-invert-dark': { token: 'bg-base-default', scope: 'dark' },
-  'brand-violet': { token: 'bg-brand', scope: 'light' },
-  'brand-violet-hover': { token: 'bg-brand-hover', scope: 'light' },
-  'brand-violet-active': { token: 'bg-brand-active', scope: 'light' },
-  'rise-crimson': { token: 'color-rise', scope: 'both' },
-  'fall-jade': { token: 'color-fall', scope: 'both' },
+  // #1372：品牌身份去色相化（ADR 0062 决策 1），浅/深各一组中性墨色。
+  'brand-neutral': { token: 'bg-brand', scope: 'light' },
+  'brand-neutral-hover': { token: 'bg-brand-hover', scope: 'light' },
+  'brand-neutral-active': { token: 'bg-brand-active', scope: 'light' },
+  'brand-neutral-dark': { token: 'bg-brand', scope: 'dark' },
+  'brand-neutral-hover-dark': { token: 'bg-brand-hover', scope: 'dark' },
+  'brand-neutral-active-dark': { token: 'bg-brand-active', scope: 'dark' },
+  // #1372：涨跌色随主题（ADR 0062 决策 3），浅/深各一套；三元组都在 theme.css 三段里。
+  'rise-crimson': { token: 'color-rise', scope: 'light' },
+  'rise-crimson-dark': { token: 'color-rise', scope: 'dark' },
+  'fall-jade': { token: 'color-fall', scope: 'light' },
+  'fall-jade-dark': { token: 'color-fall', scope: 'dark' },
   'status-success': { token: 'status-success-default', scope: 'both' },
   'status-alert': { token: 'status-alert-default', scope: 'both' },
   'status-warning': { token: 'status-warning-default', scope: 'both' },
-  'status-error': { token: 'status-error-default', scope: 'both' },
-  'status-primary': { token: 'status-primary-default', scope: 'both' },
+  'status-error': { token: 'status-error-default', scope: 'light' },
+  'status-error-dark': { token: 'status-error-default', scope: 'dark' },
+  'status-primary': { token: 'status-primary-default', scope: 'light' },
+  'status-primary-dark': { token: 'status-primary-default', scope: 'dark' },
   // #332：键盘焦点环颜色，随主题翻转（浅 ink-strongest / 深 darkest-paper 上的 ink）
   'focus-ring': { token: 'border-focus', scope: 'light' },
   'focus-ring-dark': { token: 'border-focus', scope: 'dark' },
@@ -168,7 +187,7 @@ const COMPONENT_BINDING: Record<
   // 绑错（如 8 写成 12）不会让任何页面报错，只会让新界面的圆角与既有系统不一致。
   'button-primary': { backgroundColor: 'invert-light', textColor: 'on-invert-light', rounded: '8' },
   'button-secondary': { backgroundColor: 'overlay-l1', textColor: 'ink-strongest', rounded: '8' },
-  'button-brand': { backgroundColor: 'brand-violet', textColor: 'paper-base', rounded: '8' },
+  'button-brand': { backgroundColor: 'brand-neutral', textColor: 'paper-base', rounded: '8' },
   'button-danger': { backgroundColor: 'status-error', textColor: 'paper-base', rounded: '8' },
   input: { backgroundColor: 'overlay-l1', textColor: 'ink-strongest', rounded: '8' },
   card: { backgroundColor: 'surface-card-light', textColor: 'ink-strongest', rounded: '12' },
@@ -275,6 +294,7 @@ const designMd = readFileSync(DESIGN_MD, 'utf8')
 const designTokensCss = readFileSync(DESIGN_TOKENS_CSS, 'utf8')
 const themeCss = readFileSync(THEME_CSS, 'utf8')
 const scopes = themeScopes(themeCss)
+const systemScope = themeSystemScope(themeCss)
 const fm = parseFrontmatter(designMd)
 const colors = fm.data.colors as Record<string, string>
 const components = fm.data.components as Record<string, Record<string, string>>
@@ -544,31 +564,49 @@ describe('DESIGN.md frontmatter 与 token 源真实一致（#356）', () => {
     expect(normColor(colors['surface-panel-dark'])).toBe(normColor(darkCard))
   })
 
-  it('状态色族数量为 5（success/alert/warning/error/primary）', () => {
+  it('状态色族数量为 5（success/alert/warning/error/primary），三段主题都定义', () => {
     for (const f of ['success', 'alert', 'warning', 'error', 'primary']) {
       expect(
-        cssToken(designTokensCss, `status-${f}-default`),
-        `design-tokens.css 缺 --status-${f}-default`,
+        cssToken(scopes.light, `status-${f}-default`),
+        `theme.css :root 缺 --status-${f}-default`,
+      ).toBeTruthy()
+      expect(
+        cssToken(scopes.dark, `status-${f}-default`),
+        `theme.css .dark 缺 --status-${f}-default`,
+      ).toBeTruthy()
+      expect(
+        cssToken(systemScope, `status-${f}-default`),
+        `theme.css system 段缺 --status-${f}-default`,
       ).toBeTruthy()
     }
-    const all = [...designTokensCss.matchAll(/--status-([a-z]+)-default:/g)].map((m) => m[1])
+    const all = [...scopes.light.matchAll(/--status-([a-z]+)-default:/g)].map((m) => m[1])
     expect(new Set(all).size, `实际 status 族：${[...new Set(all)].join(', ')}`).toBe(5)
   })
 
-  it('涨跌色红涨绿跌（--color-rise 偏红、--color-fall 偏绿）', () => {
-    const rise = cssToken(designTokensCss, 'color-rise')
-    const fall = cssToken(designTokensCss, 'color-fall')
-    expect(rise).toBeTruthy()
-    expect(fall).toBeTruthy()
+  it('涨跌色红涨绿跌（theme.css 浅/深两套：红升绿跌，浅深各自指定值）', () => {
     const rgb = (h: string) => {
       const s = h.replace('#', '')
       return [0, 2, 4].map((i) => parseInt(s.slice(i, i + 2), 16))
     }
-    const [rr, rg, rb] = rgb(rise!)
-    expect(rr, `--color-rise=${rise} 必须是红色系（红涨）`).toBeGreaterThan(rg + 30)
-    expect(rr).toBeGreaterThan(rb + 30)
-    const [fr, fg] = rgb(fall!)
-    expect(fg, `--color-fall=${fall} 必须是绿色系（绿跌）`).toBeGreaterThan(fr + 30)
+    const checkHues = (theme: string, rise: string | undefined, fall: string | undefined) => {
+      expect(rise, `${theme} 缺 --color-rise`).toBeTruthy()
+      expect(fall, `${theme} 缺 --color-fall`).toBeTruthy()
+      const [rr, rg, rb] = rgb(rise!)
+      expect(rr, `${theme} --color-rise=${rise} 必须是红色系（红涨）`).toBeGreaterThan(rg + 30)
+      expect(rr).toBeGreaterThan(rb + 30)
+      const [fr, fg] = rgb(fall!)
+      expect(fg, `${theme} --color-fall=${fall} 必须是绿色系（绿跌）`).toBeGreaterThan(fr + 30)
+    }
+    const lightRise = cssToken(scopes.light, 'color-rise')
+    const lightFall = cssToken(scopes.light, 'color-fall')
+    const darkRise = cssToken(scopes.dark, 'color-rise')
+    const darkFall = cssToken(scopes.dark, 'color-fall')
+    checkHues('light', lightRise, lightFall)
+    checkHues('dark', darkRise, darkFall)
+    expect(normColor(lightRise)).toBe('#C3432E')
+    expect(normColor(lightFall)).toBe('#048145')
+    expect(normColor(darkRise)).toBe('#ED6A53')
+    expect(normColor(darkFall)).toBe('#4AB071')
   })
 
   it('spacing / rounded 的值与 token 文件逐值相等（不只校验存在）', () => {
