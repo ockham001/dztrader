@@ -790,11 +790,12 @@ describe('#1304 仪表盘表格边框模型（CSS 规则文本）', () => {
 })
 
 // #1368：仪表盘三表冻结列网格线（父 spec #1366 问题 1）。持仓表冻结前两列、委托 / 资金固定首列
-// 共用 sticky 规则；旧规则里的 `will-change: transform` 让每个冻结单元格各自成为合成层，在分数像素
-// （125% / 150% 缩放）下 1px 底线被层取整吃掉（隔行消失）。修复走主流 CSS：去掉合成层触发属性 +
-// separate 模型下由单元格用 inset box-shadow 自绘底线（阴影画在盒内、随单元格 paint 与 sticky 移动），
-// 三表共享同一条面板作用域规则；不引第三方表格库、不做 JS 贴线、网格线颜色 token 不变。
-// jsdom 无布局引擎，缩放 / 滚动像素验收按 AC 在真实浏览器进行（`⏳`）。
+// 共用 sticky 规则；旧规则里的 `will-change: transform` 会让每个冻结单元格各自成为合成层——假定成因
+// （待 ⏳ 真机 100% / 125% / 150% 缩放验收确认）：分数像素下 1px 底线被层取整吃掉（隔行消失）。
+// 修复走主流 CSS：去掉合成层触发属性 + separate 模型下由单元格用 inset box-shadow 自绘底线
+// （阴影画在盒内、随单元格 paint 与 sticky 移动），三表共享同一条面板作用域规则；不引第三方表格库、
+// 不做 JS 贴线、网格线颜色 token 不变。jsdom 无布局引擎，缩放 / 滚动像素验收按 AC 在真实浏览器
+// 进行（`⏳`）。
 describe('#1368 仪表盘三表冻结列网格线连续（CSS 规则文本）', () => {
   const GRIDLINE_SHADOW = 'inset 0 -1px 0 var(--border-neutral-l1)'
   /** 触发独立合成层 / 分数像素取整的属性（冻结列不得声明） */
@@ -813,20 +814,27 @@ describe('#1368 仪表盘三表冻结列网格线连续（CSS 规则文本）', 
     'opacity',
   ])
 
-  it('冻结列不再形成独立合成层：.frozen 规则无 will-change / transform / filter / contain 等属性，dashboard.css 无 will-change', () => {
+  it('冻结列不再形成独立合成层：表格单元格 / 冻结列规则无 will-change / transform / filter / contain 等属性，dashboard.css 无 will-change 声明', () => {
     const root = postcss.parse(SOURCE, { from: DASHBOARD_CSS })
     const offenders: string[] = []
+    const willChanges: string[] = []
     root.walkRules((rule) => {
-      if (!rule.selectors.some((item) => /\.frozen\b/.test(item.trim()))) return
+      const touchesTableCells = rule.selectors.some((item) => {
+        const selector = item.trim()
+        return /\.frozen\b/.test(selector)
+          || (/\.ds-table\b/.test(selector) && /(^|[\s>+~])(th|td)\b/.test(selector))
+      })
       rule.walkDecls((decl) => {
-        const prop = decl.prop.trim()
-        if (!COMPOSITING_PROPS.has(prop)) return
+        // 属性名大小写不敏感（CSS 规范）：统一小写后再判定，避免 WILL-CHANGE 漏判
+        const prop = decl.prop.trim().toLowerCase()
+        if (prop === 'will-change') willChanges.push(`${rule.selector.trim()} { ${prop}: ${decl.value.trim()} }`)
+        if (!touchesTableCells || !COMPOSITING_PROPS.has(prop)) return
         offenders.push(`${rule.selector.trim()} { ${prop}: ${decl.value.trim()} }`)
       })
     })
-    expect(offenders, `冻结列仍声明合成层触发属性（分数像素下会吃掉 1px 底线）：\n${offenders.join('\n')}`)
+    expect(offenders, `表格单元格 / 冻结列仍声明合成层触发属性（分数像素下会吃掉 1px 底线）：\n${offenders.join('\n')}`)
       .toEqual([])
-    expect(SOURCE).not.toMatch(/will-change\s*:/)
+    expect(willChanges, `dashboard.css 出现 will-change 声明：\n${willChanges.join('\n')}`).toEqual([])
   })
 
   it('单元格自绘连续底线：表头 / 单元格共用一条 inset box-shadow，冻结列不另写底线；1px 仍留在盒模型', () => {

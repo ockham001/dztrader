@@ -96,10 +96,11 @@
    本文件里所有「用背景 token 当边框」的站点一并收编（顶栏/侧栏头另见 layout.css
    与 Sidebar.vue 的同批改动）。 */
 /* #1368：底线改由单元格自绘 inset box-shadow（画在盒内、随单元格 paint 与 sticky 移动），
-   冻结列同时不再声明 will-change 合成层 —— 合成层在分数像素（125% / 150% 缩放）下按层取整
-   会吃掉隔行的 1px border-bottom。1px 透明 border 只占盒模型（表头高 28px / 数据行 35px 不变），
-   可见线全部由 box-shadow 画出；三表面板作用域共享本规则，线色 token 不变（--border-neutral-l1）。
-   冻结列规则（下方 #1231 段）不重声明 border-bottom / box-shadow：与普通单元格同一条底线。 */
+   冻结列同时不再声明 will-change 合成层。假定成因（待 ⏳ 真机 100% / 125% / 150% 缩放验收确认）：
+   合成层在分数像素下按层取整会吃掉隔行的 1px border-bottom。1px 透明 border 只占盒模型
+   （表头高 28px / 数据行 35px 不变），可见线全部由 box-shadow 画出；三表面板作用域共享本规则，
+   线色 token 不变（--border-neutral-l1）。冻结列规则（下方 #1231 段）不重声明 border-bottom /
+   box-shadow：与普通单元格同一条底线。 */
 .dashboard-panel .ds-table thead th {
   background: var(--bg-card);
   border-bottom: 1px solid transparent;
@@ -271,9 +272,10 @@
    - 层叠契约：thead 行 z-index 3 > 冻结 td z-index 2 > 普通 td；冻结表头格在表头上下文内
      z-index 4 最高（见下方 .dashboard-panel__thead 与 thead th.frozen 规则）；
    - #1368：不得再声明 `will-change` / `transform` / `filter` / `contain` 等合成层触发属性——
-     分数像素（125% / 150% 缩放）下合成层按层取整会吃掉隔行的 1px 底线；底线由上方
-     「面板内表格背景/边框覆盖」段的 inset box-shadow 自绘（随单元格 paint 与 sticky 移动），
-     此处不重声明 border-bottom / box-shadow，冻结列与非冻结列共用同一条规则。 */
+     假定成因（待 ⏳ 真机 100% / 125% / 150% 缩放验收确认）：分数像素下合成层按层取整会吃掉
+     隔行的 1px 底线；底线由上方「面板内表格背景/边框覆盖」段的 inset box-shadow 自绘
+     （随单元格 paint 与 sticky 移动），此处不重声明 border-bottom / box-shadow，冻结列与
+     非冻结列共用同一条规则。 */
 .dashboard-panel .ds-table th.frozen,
 .dashboard-panel .ds-table td.frozen {
   position: sticky;
