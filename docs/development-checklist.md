@@ -39,6 +39,7 @@
 - [ ] `./scripts/preflight.sh` 全绿（**步骤清单的唯一真相源是脚本自身的 `run_step` 行，`./scripts/preflight.sh --help` 直接打印；此处不逐项手抄，#289 AC7**——CI linux job 复用同脚本的 C 段（`--c-only`））；首次需先 `./scripts/build.sh` 生成 `node_modules`
 - [ ] `./scripts/build.sh --config release` 通过（agent 侧用 `./scripts/gate.sh build --config release`：同 build tree 串行 + ccache 环境 + 真实退出码；管道用法见 [ticket-closeout](agents/ticket-closeout.md) §2）
 - [ ] `./scripts/test.sh` 全绿（后台 fast 门禁；含冒烟 smoke）；穷举/基准按需 `--label slow` / `--label perf`（Windows `-Label`）；agent 侧 `./scripts/gate.sh test`；**票内并行 / 构建树中间态时用 `--target`（build）/ `--test-name`（test）定向迭代，全量 build/test 等写作用域收敛后再跑**（见 [ticket-closeout](agents/ticket-closeout.md) §2）；**代码票收尾整轮用 `./scripts/gate.sh closing`（build→test→preflight 首败即停），纯文档/脚本票仍 `./scripts/gate.sh preflight --c-only`**
+- [ ] 需要只读语法预检时：单个/若干 TU 用 `python3 scripts/check_syntax.py <files>`（不是门禁步骤、不替代 build/test/preflight；用法与退出码见脚本头注释）
 - [ ] `git status` 干净，每票 1–2 个提交（实现 + 审查收敛；信息中文，`fix:/feat:/refactor:/docs:/test:/chore:/perf:/style:/build:/ci:` 前缀）
 - [ ] 契约/生成物有改动时 CI 的 Freshness 步骤绿
 - [ ] **UI/进程实测起栈后立即 `--stop`**（#316 AC7）：只用了 `./scripts/run-dev.sh`（含 `--no-build`）起过 dev 栈，就别让它挂在后台跑完整条收尾路径——#302 的 digest 里最长作业是 **11,992s（3.3h）** 的 dev 栈，比该票真实 CI（1,374s）大一个量级，让「长作业」成本被误记成等待成本。报告里引用的长作业要能**指名归属**（起栈 / 门禁 / CI），>1h 的作业在交付里说明原因。

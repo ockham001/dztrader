@@ -80,6 +80,8 @@
 ./scripts/gate.sh test --tail 8 --test-name <regex>
 ```
 
+单个/若干 TU 的只读语法检查用 `python3 scripts/check_syntax.py <files>`（支持仓库相对路径与裸文件名，复用 `compile_commands.json` 的真实编译参数；用法与退出码见脚本头注释）——**不是门禁步骤、不替代 build/test/preflight**，放行证据仍只认整轮门禁。
+
 `gate.sh` 只解析自己的 `--tail N`，其余参数原样透传：`build.sh` 支持 `-t|--target`（→ `cmake --build --target`）、`test.sh` 支持 `-t|--test-name <regex>`（→ `ctest -R`）与 `--list`（→ `ctest -N`，只读列出用例名，不取构建锁）。**票内并行期间用 `--target` / `--test-name` 迭代；所有写作用域完成后才跑全量 build/test**——build 树中间态（他人在途文件未收敛）下的全量构建会因别人的半成品而红，纯浪费（#243/#244/#245 门禁墙钟 13–23 min，其中多轮全量 build 落在写作用域未完成期间）。`--target` / `--test-name` 都**可重复**，重复值累积后一次透传（#281；修复前是覆盖式赋值，只留最后一个且退出码 0，造成门禁假绿）。**唯一例外是 `--list`**：它直通 `ctest -N`，不落 gate 日志、不写 `last-status`（它不是门禁判定）。
 
 **局部 build/test 不构成放行证据（#712）**：凡是把验证面缩小、或一步不跑的参数，都**不写**分命令槽（`.cache/gate/last-status-<cmd>`）与兼容视图 `last-status`，并打一行 `gate record NOT recorded` 说明：
