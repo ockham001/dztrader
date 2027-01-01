@@ -421,6 +421,60 @@ protected:
         return matched;
     }
 
+    /// 运行期查询失败通知（#1383）：准备期把运行期查询返回码置 -1 后，银行事件置脏的
+    /// 资金刷新 / 转账流水查询重试耗尽会各发一条 ERROR 通知帧（《帧契约：TD 数据同步》）。
+    /// 它们不是银行回调自身输出，通知语义断言与 frames_ 计数前必须先等其稳定并剔除。
+    static constexpr std::string_view kRuntimeFundFailureNotifyPrefix = "资金刷新失败";
+    static constexpr std::string_view kRuntimeTransferSerialFailureNotifyPrefix =
+        "转账流水查询失败";
+
+    [[nodiscard]] static bool is_runtime_query_failure_notify(const nlohmann::json& notify) {
+        const std::string message = notify.value("message", std::string());
+        return message.rfind(kRuntimeFundFailureNotifyPrefix, 0) == 0 ||
+               message.rfind(kRuntimeTransferSerialFailureNotifyPrefix, 0) == 0;
+    }
+
+    /// 银行回调业务通知（剔除准备期运行期查询失败通知）：银行事件语义断言只看这些帧。
+    [[nodiscard]] std::vector<nlohmann::json> business_notify_ui_frames() {
+        std::vector<nlohmann::json> out;
+        for (const auto& notify : notify_ui_frames()) {
+            if (!is_runtime_query_failure_notify(notify)) {
+                out.push_back(notify);
+            }
+        }
+        return out;
+    }
+
+    /// 已落帧的运行期查询失败通知条数（资金刷新 / 转账流水各一条，5 分钟限频）。
+    [[nodiscard]] std::size_t runtime_query_failure_notify_count() {
+        std::size_t count = 0;
+        for (const auto& notify : notify_ui_frames()) {
+            if (is_runtime_query_failure_notify(notify)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /// 可观察判据（docs/agents/flaky-tests.md 规则 4）：置 -1 后银行事件置脏的两条运行期
+    /// 查询都重试耗尽并落帧即视为稳定；帧计数断言前等待它，不靠固定 sleep / 放大窗口。
+    void settle_runtime_query_failure_notifies() {
+        ASSERT_TRUE(wait_until([this] {
+            bool fund = false;
+            bool transfer_serial = false;
+            for (const auto& notify : notify_ui_frames()) {
+                const std::string message = notify.value("message", std::string());
+                if (message.rfind(kRuntimeFundFailureNotifyPrefix, 0) == 0) {
+                    fund = true;
+                }
+                if (message.rfind(kRuntimeTransferSerialFailureNotifyPrefix, 0) == 0) {
+                    transfer_serial = true;
+                }
+            }
+            return fund && transfer_serial;
+        })) << "runtime query failure notifies must settle before frame count assertions";
+    }
+
     /// 模拟前置断线 → 自动重连并走真实 TdSpi 回调把登录链重新推进到 Ready。
     bool reconnect_after_front_disconnect() {
         backend().inject_front_disconnected(0);
@@ -3051,32 +3105,39 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     backend().inject_rtn_from_bank_to_future_by_bank(
         make_bank_event_transfer_field("202001", 1000.0, 801));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 1u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 1u;
+    }));
 
     // 银行发起出金（202002）成功 → INFO。
     backend().inject_rtn_from_future_to_bank_by_bank(make_bank_event_transfer_field(
         "202002", 250.5, 802, 0, {}, THOST_FTDC_TRFS_Normal, "10:10:01"));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 2u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 2u;
+    }));
 
     // 银行发起入金失败（ErrorID != 0）→ ERROR；ErrorMsg 回显两密码需脱敏。
     backend().inject_rtn_from_bank_to_future_by_bank(make_bank_event_transfer_field(
         "202001", 700.0, 803, 45, "bankpass futurepass rejected", THOST_FTDC_TRFS_Normal,
         "10:10:02", "bankpass", "futurepass"));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 3u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 3u;
+    }));
 
     // 银行发起出金已被冲正（ErrorID == 0 且 TransferStatus == '1'）→ WARNING。
     backend().inject_rtn_from_future_to_bank_by_bank(make_bank_event_transfer_field(
         "202002", 800.0, 804, 0, {}, THOST_FTDC_TRFS_Repealed, "10:10:03"));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 4u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 4u;
+    }));
 
-    const auto notifies = notify_ui_frames();
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    const auto notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 4u);
     const auto check_notify = [&notifies, notify_before](std::size_t index,
                                                          const std::string& level,
@@ -3105,7 +3166,7 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     EXPECT_NE(logs.find("****** ****** rejected"), std::string::npos);
 
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 4u)
+    EXPECT_EQ(frames_.size(), frames_before + 4u + failure_frames)
         << "bank initiated callbacks must only emit one NOTIFY_UI frame each";
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
@@ -3143,10 +3204,14 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
     backend().inject_rtn_repeal_from_future_to_bank_by_future_manual(
         make_bank_event_repeal_field("202002", 600.0, 206, 43, "rejected"));
     ASSERT_EQ(deliver_pending_callbacks(), 6u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 6u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 6u;
+    }));
 
-    const auto notifies = notify_ui_frames();
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    const auto notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 6u);
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"warning", "交易账户 acc1 入金 1000.00 元已被冲正"},
@@ -3177,7 +3242,7 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
     EXPECT_NE(logs.find("****** ****** rejected"), std::string::npos);
 
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 6u)
+    EXPECT_EQ(frames_.size(), frames_before + 6u + failure_frames)
         << "repeal result callbacks must only emit one NOTIFY_UI frame each";
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
@@ -3208,10 +3273,14 @@ TEST_F(TdApiAssemblyTest, BankManualRepealErrorCallbacksNotifyRedactedWithFallba
     // 3) req_repeal 空 + rsp_info 缺失：error_id 兜底 1，正文省略金额。
     backend().inject_err_rtn_repeal_bank_to_future_by_future_manual(std::nullopt, std::nullopt);
     ASSERT_EQ(deliver_pending_callbacks(), 3u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 3u; }));
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 3u;
+    }));
 
-    const auto notifies = notify_ui_frames();
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    const auto notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 3u);
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"error", "交易账户 acc1 入金 500.00 元手工冲正失败：****** ****** rejected"},
@@ -3238,7 +3307,7 @@ TEST_F(TdApiAssemblyTest, BankManualRepealErrorCallbacksNotifyRedactedWithFallba
     EXPECT_NE(logs.find("****** ****** rejected"), std::string::npos);
 
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 3u)
+    EXPECT_EQ(frames_.size(), frames_before + 3u + failure_frames)
         << "manual repeal error callbacks must only emit one NOTIFY_UI frame each";
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
@@ -3272,9 +3341,13 @@ TEST_F(TdApiAssemblyTest, BankCallbackNullPointersDoNotCrash) {
     CThostFtdcRspInfoField info = make_rsp_info(77, "null req manual");
     spi_ptr->OnErrRtnRepealBankToFutureByFutureManual(nullptr, nullptr);
     spi_ptr->OnErrRtnRepealFutureToBankByFutureManual(nullptr, &info);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 2u; }));
-    auto notifies = notify_ui_frames();
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 2u;
+    }));
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    auto notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 2u);
     EXPECT_EQ(notifies[notify_before].value("level", std::string()), "error");
     EXPECT_EQ(notifies[notify_before].value("popup", true), false);
@@ -3287,7 +3360,9 @@ TEST_F(TdApiAssemblyTest, BankCallbackNullPointersDoNotCrash) {
     EXPECT_EQ(notifies[notify_before + 1u].value("message", std::string()),
               "交易账户 acc1 出金 手工冲正失败：null req manual");
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 2u) << "null OnRtn* must not emit any frame";
+    EXPECT_EQ(frames_.size(), frames_before + 2u + failure_frames)
+        << "null OnRtn* must not emit any frame (only the 2 manual-repeal notifies + settled "
+           "runtime query failure notifies)";
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RTN), 0u);
     EXPECT_EQ(count_frames(dztrader::FRAME_TD_TRANSFER_RSP), 0u);
 
@@ -3295,9 +3370,10 @@ TEST_F(TdApiAssemblyTest, BankCallbackNullPointersDoNotCrash) {
     backend().inject_rtn_from_bank_to_future_by_bank(
         make_bank_event_transfer_field("202001", 321.0, 701));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 3u; }));
-    notifies = notify_ui_frames();
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 3u;
+    }));
+    notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 3u);
     EXPECT_EQ(notifies.back().value("level", std::string()), "info");
     EXPECT_EQ(notifies.back().value("popup", true), false);
@@ -3305,7 +3381,9 @@ TEST_F(TdApiAssemblyTest, BankCallbackNullPointersDoNotCrash) {
     EXPECT_EQ(notifies.back().value("message", std::string()),
               "交易账户 acc1 银行发起入金 321.00 元成功");
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 3u);
+    EXPECT_EQ(frames_.size(), frames_before + 3u + failure_frames);
+    EXPECT_EQ(runtime_query_failure_notify_count(), failure_frames)
+        << "re-armed runtime queries must stay rate-limited after the first failure notify";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before);
     EXPECT_EQ(latest_td_state(), "Ready");
     shutdown_via_frame_and_join();
@@ -3327,9 +3405,13 @@ TEST_F(TdApiAssemblyTest, BankCallbacksDoNotClearPendingTransfer) {
     backend().inject_rtn_repeal_from_bank_to_future_by_bank(
         make_bank_event_repeal_field("202001", 10000.0, 902));
     ASSERT_EQ(deliver_pending_callbacks(), 2u);
-    ASSERT_TRUE(wait_until(
-        [this, notify_before] { return notify_ui_frames().size() == notify_before + 2u; }));
-    const auto event_notifies = notify_ui_frames();
+    ASSERT_TRUE(wait_until([this, notify_before] {
+        return business_notify_ui_frames().size() == notify_before + 2u;
+    }));
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    const auto event_notifies = business_notify_ui_frames();
     ASSERT_EQ(event_notifies.size(), notify_before + 2u);
     EXPECT_EQ(event_notifies[notify_before].value("level", std::string()), "info");
     EXPECT_EQ(event_notifies[notify_before + 1u].value("level", std::string()), "warning");
@@ -3349,7 +3431,7 @@ TEST_F(TdApiAssemblyTest, BankCallbacksDoNotClearPendingTransfer) {
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
     ASSERT_TRUE(wait_until([this, notify_before] {
         return transfer_rtn_frames().size() == 1u &&
-               notify_ui_frames().size() == notify_before + 3u;
+               business_notify_ui_frames().size() == notify_before + 3u;
     }));
     const auto rtns = transfer_rtn_frames();
     ASSERT_EQ(rtns.size(), 1u);
@@ -3357,8 +3439,10 @@ TEST_F(TdApiAssemblyTest, BankCallbacksDoNotClearPendingTransfer) {
     EXPECT_EQ(rtns[0].value("request_id", 0), 900);
     EXPECT_EQ(rtns[0].value("trade_code", std::string()), "202001");
     EXPECT_DOUBLE_EQ(rtns[0].value("trade_amount", 0.0), 10000.0);
-    EXPECT_EQ(notify_ui_frames().back().value("message", std::string()),
+    EXPECT_EQ(business_notify_ui_frames().back().value("message", std::string()),
               "交易账户 acc1 入金 10000.00 元成功");
+    EXPECT_EQ(runtime_query_failure_notify_count(), failure_frames)
+        << "re-armed runtime queries must stay rate-limited after the first failure notify";
     EXPECT_TRUE(transfer_rsp_frames().empty());
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before);
     EXPECT_EQ(latest_td_state(), "Ready");
@@ -3385,10 +3469,13 @@ TEST_F(TdApiAssemblyTest, BankEventDedupSuppressesDuplicateAndDistinctFieldsNoti
     backend().inject_rtn_from_bank_to_future_by_bank(second);  // 不同流水号/金额/时间
     ASSERT_EQ(deliver_pending_callbacks(), 3u);
     ASSERT_TRUE(wait_until([this, notify_before, &log_sink] {
-        return notify_ui_frames().size() == notify_before + 2u &&
+        return business_notify_ui_frames().size() == notify_before + 2u &&
                log_sink.text().find("td bank transfer rtn duplicated") != std::string::npos;
     }));
-    const auto notifies = notify_ui_frames();
+    settle_runtime_query_failure_notifies();
+    const auto failure_frames = runtime_query_failure_notify_count();
+    ASSERT_EQ(failure_frames, 2u) << "one settled runtime query failure notify per dirty kind";
+    const auto notifies = business_notify_ui_frames();
     ASSERT_EQ(notifies.size(), notify_before + 2u)
         << "duplicate business key must be dropped before dirty/notify";
     for (std::size_t i = notify_before; i < notifies.size(); ++i) {
@@ -3401,7 +3488,7 @@ TEST_F(TdApiAssemblyTest, BankEventDedupSuppressesDuplicateAndDistinctFieldsNoti
     EXPECT_EQ(notifies[notify_before + 1u].value("message", std::string()),
               "交易账户 acc1 银行发起入金 456.78 元成功");
     drain_frames();
-    EXPECT_EQ(frames_.size(), frames_before + 2u);
+    EXPECT_EQ(frames_.size(), frames_before + 2u + failure_frames);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before);
     EXPECT_EQ(latest_td_state(), "Ready");
     shutdown_via_frame_and_join();
