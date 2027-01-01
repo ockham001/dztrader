@@ -36,10 +36,12 @@ CMake glob 测试 target（issue #1142）：`file(GLOB ... tests/*_test.cpp)` + 
 
 符号检查扩展（issue #1360）：除裸 snake_case 外，反引号里带调用/模板后缀的 snake_case
 （`round_trip<T>(value)` / `foo(arg)` 取函数名查存在性）与带下划线的全大写宏
-（`DZ_DECLARE_ALIGNED_STRUCT`）同样要求代码里存在；`PREFIX_*` 通配宏族（如 `DZ_FRAME_*`）
-要求代码 token 里有任一 `PREFIX_` 前缀 token。活跃文档集合纳入根 `CONTRIBUTING.md` 与
-受版本控制的 `.opencode/skills/**/*.md`；非代码名词全部显式进 SYMBOL_ALLOWLIST（逐条
-理由注释），不放宽真实缺失符号检查。
+（`DZ_DECLARE_ALIGNED_STRUCT`，也含 `MACRO(arg)` 调用形）同样要求代码里存在；
+`PREFIX_*` 通配宏族（如 `DZ_FRAME_*`）要求代码 token 里有任一 `PREFIX_` 前缀 token。
+边界：带命名空间的限定名（`dztrader::FRAME_*`）与单段通配（`FRAME_*`）不匹配，
+`pending-symbol` 只认 snake_case（大写宏不能用待实现标记豁免）。活跃文档集合纳入根
+`CONTRIBUTING.md` 与受版本控制的 `.opencode/skills/**/*.md`；非代码名词全部显式进
+SYMBOL_ALLOWLIST（逐条理由注释），不放宽真实缺失符号检查。
 """
 
 import glob
@@ -69,9 +71,13 @@ BACKTICK_SYMBOL_RE = re.compile(r"`([a-z][a-z0-9_]{3,})`")
 # 取组 1（函数名）查存在性；旧的 BACKTICK_SYMBOL_RE 只认裸标识符，带后缀的形态匹配不到。
 BACKTICK_CALL_SYMBOL_RE = re.compile(
     r"`([a-z][a-z0-9_]{3,})(?:<[^<>`]*>(?:\([^()]*\))?|\([^()]*\))`")
-# 反引号里带下划线的全大写宏（issue #1360）：`DZ_DECLARE_ALIGNED_STRUCT`、`DZ_FRAME_*`。
-# 以 `_*` 结尾的通配宏族取组 1 作前缀：base 在白名单，或代码 token 里有任一 `base_` 前缀。
-BACKTICK_MACRO_RE = re.compile(r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:_\*)?`")
+# 反引号里带下划线的全大写宏（issue #1360）：`DZ_DECLARE_ALIGNED_STRUCT`、`DZ_FRAME_*`，
+# 以及带调用/模板后缀的宏形（`DZ_ASSERT_SHM_LAYOUT(Type, {...})`）。以 `_*` 结尾的通配宏族
+# 取组 1 作前缀：base 在白名单，或代码 token 里有任一 `base_` 前缀。边界：带命名空间的
+# 限定名（`dztrader::FRAME_*`）与单段通配（`FRAME_*`）不匹配；`pending-symbol` 只认
+# snake_case（大写宏不可用待实现标记豁免）。
+BACKTICK_MACRO_RE = re.compile(
+    r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:_\*|(?:<[^<>`]*>)?\([^()]*\))?`")
 # 契约先行（issue #260）：docs/frame_contracts/ 下可用显式标记声明「计划符号」——契约
 # 先写、实现后落的名字此时还不在代码里。一个标记声明一个符号，且只豁免本文件内同名
 # 反引号符号的缺失错误；符号一旦实现（出现在代码 token 索引里）标注即失效，必须移除。
@@ -112,10 +118,11 @@ CMAKE_NAME_WE_RE = re.compile(
     r"\bget_filename_component\s*\(\s*([A-Za-z0-9_]+)\s+\$\{([A-Za-z0-9_]+)\}\s+"
     r"NAME_WE\s*\)", re.IGNORECASE)
 CMAKE_DZ_ADD_TEST_RE = re.compile(r"\bdz_add_test\s*\(\s*([^\s)]+)", re.IGNORECASE)
-# 显式白名单：文档有意引用、但代码里查不到的「环境/工单/计划/外部工具」名词。
-# 判据与 check_backticked_paths 一致——只有「环境里能查到，或明确是计划/外部名词」才豁免。
-# 默认**不豁免**已实现后又删掉的符号（那正是要抓的漂移）；唯一例外是文档把历史符号
-# 当作示例明确引用（见 watch_path），此时注释必须写明「历史示例」。
+# 显式白名单：文档有意引用、但代码里查不到的非代码名词——环境/工单/计划/外部工具，以及
+# 帧名短称、已移除帧的历史记录（#1360）。判据与 check_backticked_paths 一致——只有
+# 「环境里能查到，或明确是计划/外部名词」才豁免；新增项逐条行内注释写理由。
+# 默认**不豁免**已实现后又删掉的符号（那正是要抓的漂移）；例外是文档把历史符号当作
+# 示例/历史记录有意引用（见 watch_path），此时注释必须写明理由。
 # 注意：本文件自身不参与 token 索引（见 code_token_index），否则白名单字面量会自我豁免。
 SYMBOL_ALLOWLIST = {
     # CMake targets / 构建产物 / npm scripts（在 CMakePresets.json 或 package.json 里可查）
@@ -1098,10 +1105,11 @@ def selftest():
         symbols_doc = os.path.join(tmp, "docs", "components", "symbols.md")
         with open(symbols_doc, "w", encoding="utf-8") as fh:
             fh.write("\n".join([
-                "`DZ_KEEP_MACRO` / `DZ_FAMILY_*` / `live_helper(arg)` / "
-                "`live_helper<T>(arg)` 存在 → 通过。",
+                "`DZ_KEEP_MACRO` / `DZ_KEEP_MACRO(flag)` / `DZ_FAMILY_*` / "
+                "`live_helper(arg)` / `live_helper<T>(arg)` 存在 → 通过。",
                 "`GM_TOK` 与 `get_instruments(...)` 白名单（宏 + 调用形）→ 通过。",
-                "`DZ_DELETED_MACRO` / `DZ_GONE_*` / `round_trip<T>(value)` 缺失 → 必须报。",
+                "`DZ_DELETED_MACRO` / `DZ_CALL_GHOST(arg)` / `DZ_GONE_*` / "
+                "`round_trip<T>(value)` 缺失 → 必须报。",
                 "```",
                 "`DZ_FENCED_GHOST` 在代码块里 → 忽略。",
                 "```",
@@ -1110,12 +1118,13 @@ def selftest():
         sym_errors = check_backticked_symbols(["docs/components/symbols.md"], tmp)
         reported = [e.split("backticked symbol not found in code -> ")[-1]
                     for e in sym_errors]
-        if (len(sym_errors) != 3
+        if (len(sym_errors) != 4
                 or any("backticked symbol not found in code -> " not in e
                        for e in sym_errors)
-                or sorted(reported) != ["DZ_DELETED_MACRO", "DZ_GONE_*", "round_trip"]):
+                or sorted(reported) != ["DZ_CALL_GHOST", "DZ_DELETED_MACRO", "DZ_GONE_*",
+                                        "round_trip"]):
             print("selftest FAIL: macro/call/template check must flag exactly "
-                  "DZ_DELETED_MACRO, DZ_GONE_*, round_trip; got:", sym_errors)
+                  "DZ_CALL_GHOST, DZ_DELETED_MACRO, DZ_GONE_*, round_trip; got:", sym_errors)
             return 1
 
         # CONTRIBUTING.md 纳入活跃文档集合（#1360）：存在/白名单通过，缺失必须报。
