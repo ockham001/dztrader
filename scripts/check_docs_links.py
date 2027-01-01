@@ -85,11 +85,14 @@ PENDING_SYMBOL_PREFIX_RE = re.compile(r"<!--\s*pending-symbol")
 PENDING_SYMBOL_RE = re.compile(
     r"<!--\s*pending-symbol\s*:\s*([a-z][a-z0-9_]{3,})\s*\(#(\d+)\)\s*-->")
 # 代码 token 索引的扫描范围（环境里可查的产物如 build/、node_modules/ 不扫；
-# third_party 是 vendored 外部代码，扫进来会掩盖本仓符号缺失）。
+# third_party 是 vendored 外部代码，扫进来会掩盖本仓符号缺失）。`.in` 是 CMake
+# configure_file 模板（version.h.in）——生成头里的常量名（如 VERSION_PRERELEASE）须从
+# 模板索引，否则干净检出（无忽略的生成头）下会把 README 的引用误报成缺失符号（CI）。
 SYMBOL_SCAN_ROOTS = ("libs", "apps", "strategies", "scripts", "cmake", ".github")
 SYMBOL_SCAN_ROOT_FILES = ("CMakeLists.txt", "CMakePresets.json", "conanfile.py", "package.json")
-SYMBOL_SCAN_SUFFIXES = (".h", ".hpp", ".cpp", ".cc", ".c", ".py", ".sh", ".ps1", ".js", ".ts",
-                        ".tsx", ".mjs", ".cmake", ".json", ".yml", ".yaml", ".toml", ".txt")
+SYMBOL_SCAN_SUFFIXES = (".h", ".hpp", ".in", ".cpp", ".cc", ".c", ".py", ".sh", ".ps1",
+                        ".js", ".ts", ".tsx", ".mjs", ".cmake", ".json", ".yml", ".yaml",
+                        ".toml", ".txt")
 SYMBOL_SCAN_SKIP_DIRS = {"node_modules", "dist", "build", "install", ".cache", ".git",
                          "third_party", ".worktrees", ".agents"}
 # 源码注释契约引用检查（issue #221）的扫描范围与注释语法：C 系语言有 // 与 /* */
@@ -1102,11 +1105,16 @@ def selftest():
                   encoding="utf-8") as fh:
             fh.write("#define DZ_KEEP_MACRO 1\n#define DZ_FAMILY_ONE 1\n"
                      "void live_helper();\n")
+        # CMake configure_file 模板（version.h.in 同类）里的生成常量名也必须入索引，
+        # 否则干净检出（无生成的 version.h）下会误报 README 的 `VERSION_PRERELEASE`。
+        with open(os.path.join(tmp, "libs", "demo", "generated.h.in"), "w",
+                  encoding="utf-8") as fh:
+            fh.write('inline constexpr char DZ_GENERATED_MACRO[] = "@VALUE@";\n')
         symbols_doc = os.path.join(tmp, "docs", "components", "symbols.md")
         with open(symbols_doc, "w", encoding="utf-8") as fh:
             fh.write("\n".join([
-                "`DZ_KEEP_MACRO` / `DZ_KEEP_MACRO(flag)` / `DZ_FAMILY_*` / "
-                "`live_helper(arg)` / `live_helper<T>(arg)` 存在 → 通过。",
+                "`DZ_KEEP_MACRO` / `DZ_KEEP_MACRO(flag)` / `DZ_GENERATED_MACRO` / "
+                "`DZ_FAMILY_*` / `live_helper(arg)` / `live_helper<T>(arg)` 存在 → 通过。",
                 "`GM_TOK` 与 `get_instruments(...)` 白名单（宏 + 调用形）→ 通过。",
                 "`DZ_DELETED_MACRO` / `DZ_CALL_GHOST(arg)` / `DZ_GONE_*` / "
                 "`round_trip<T>(value)` 缺失 → 必须报。",
