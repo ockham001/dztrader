@@ -1975,7 +1975,7 @@ describe('DashboardView', () => {
         localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify(states))
       }
 
-      it('委托「合约」为固定核心首列：不进对话框、不可隐藏 / 排序、始终冻结，表头 / 字体与持仓合约代码列一致，状态图标留在格内', async () => {
+      it('委托「合约」为固定核心首列：不进对话框、不可隐藏 / 调整列顺序、始终冻结，表头 / 字体与持仓合约代码列一致，状态图标留在格内', async () => {
         vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
         const w = await mountWithRows()
         const row = w.get('[data-test="dashboard-order-row"]')
@@ -2005,7 +2005,7 @@ describe('DashboardView', () => {
         expect(coreCell.find('.order-status-icon').text()).toBe('◷')
         expect(coreCell.text()).toContain('rb2601')
 
-        // 不进列设置对话框：不可隐藏 / 排序（新 key 与旧 key 都不出现）
+        // 不进列设置对话框：不可隐藏 / 调整列顺序（新 key 与旧 key 都不出现）
         await openSettings(w, 'orders')
         expect(dialogColumnKeys()).toEqual(ORDERS_KEYS_ADMIN)
         expect(dialogColumnLabels()).toEqual(ORDERS_LABELS_ADMIN)
@@ -2534,7 +2534,7 @@ describe('DashboardView', () => {
           expect((bodyDom().get(`[data-test="td-column-visible-${key}"]`).element as HTMLInputElement).checked)
             .toBe(false)
         }
-        // 固定核心列与管理员「操作」列不进对话框、不可隐藏 / 排序
+        // 固定核心列与管理员「操作」列不进对话框、不可隐藏 / 调整列顺序
         expect(dialogColumnKeys()).not.toContain('contract')
         expect(dialogColumnKeys()).not.toContain('action')
         for (const label of ['合约代码', '持仓差值', '账户净仓', '策略净仓', '操作']) {
@@ -3483,7 +3483,7 @@ describe('DashboardView', () => {
         vi.mocked(userPreferencesApi.put).mockClear()
         // 初始无覆盖：重置列宽按钮禁用
         expect(bodyDom().get('[data-test="td-column-reset-widths"]').attributes('disabled')).toBeDefined()
-        // 核心列不进对话框 / 不可隐藏 / 不可排序
+        // 核心列不进对话框 / 不可隐藏 / 不可调整列顺序
         expect(dialogColumnKeys()).toEqual([...POSITION_COLUMN_KEYS])
         for (const key of CORE_KEYS) {
           expect(dialogColumnKeys()).not.toContain(key)

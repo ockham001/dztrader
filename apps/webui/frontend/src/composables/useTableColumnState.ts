@@ -44,7 +44,7 @@
  * 持仓表的 4 个固定核心列（合约代码 / 持仓差值 / 账户净仓 / 策略净仓）通过 `fixedCoreColumns`
  * 纳入同一状态对象的 `widths`：自适应宽度、拖拽 / 键盘覆盖、单列 / 全部重置都走共享列宽引擎，
  * 宽度覆盖只存浏览器本地（同一 `dztrader:table-column-state:v1:<user_id>` 页条状态对象，不上行）。
- * 它们**不进入** `order` / `visible` / 列设置：不可隐藏 / 排序，`orderedColumns` / `visibleColumns` /
+ * 它们**不进入** `order` / `visible` / 列设置：不可隐藏 / 调整列顺序（可参与行排序），`orderedColumns` / `visibleColumns` /
  * `visibleKeys` 仍只含可调列 `columns`。`fixedWidth` 是另一套语义（固定窄宽、禁拖拽、丢弃覆盖），
  * 不要用它表达固定核心列；#1232 的委托 / 资金表复用同一机制（配合 `frozenColumns.ts` 偏移 helper）。
  *
@@ -421,7 +421,7 @@ export interface UseTableColumnStateOptions<T extends TableColumnLike, TRow = un
    */
   columns: MaybeRefOrGetter<readonly T[]>
   /**
-   * 固定核心列（#1231）：不进入 order / visible / 列设置、不可隐藏或排序，但纳入共享列宽引擎
+   * 固定核心列（#1231）：不进入 order / visible / 列设置、不可隐藏或调整列顺序（可参与行排序），但纳入共享列宽引擎
    * （自适应宽度按核心 + 可调全部列测量，拖拽 / 键盘覆盖写同一状态对象的 widths，只存本地不上行）。
    *
    * 缺省 = 无固定核心列。同 key 时以可调列 `columns` 为准。#1232 委托 / 资金表复用同一机制。

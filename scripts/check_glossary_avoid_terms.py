@@ -12,12 +12,16 @@
 `_避免_` 词表：其中大量词是通用技术名词或短语，在正常
 文本里有合法用法，全量启用会制造海量误报与绕过性改写。`ENFORCED` 词表只收语义无歧义、
 出现即应改的高信号避免词；**词表增补是人工决定**，每条都对应 `GLOSSARY.md` 的词条
-（假 CTP 库 / 测试后端），维护时对照词条的 `_避免_` 行取舍，不在这里抄全量词表。
+（假 CTP 库 / 测试后端 / 固定核心列），维护时对照词条的 `_避免_` 行取舍，不在这里抄全量词表。
 
 ## 词表与扫描面（#1081）
 
-- **全仓词表 `ENFORCED`**（`假 CTP 库` / `测试后端` 词条的 `_避免_` 旧称，4 词）：扫描全部
-  tracked 文本文件，口径同 #915，**未削弱**。
+- **全仓词表 `ENFORCED`**（`假 CTP 库` / `测试后端` / `固定核心列` 词条的 `_避免_` 旧称，8 词）：
+  扫描全部 tracked 文本文件，口径同 #915，**未削弱**。其中「固定核心列」旧口径（#1385）为
+  `不可隐藏 / 排序`、`不可隐藏/排序`、`不可隐藏或排序`、`不可隐藏 / 不可排序` 四个变体，建议词
+  指向新口径「不可隐藏 / 不可调整列顺序（列顺序）；可参与行排序」；合法新口径
+  `不可隐藏 / 调整列顺序`、`不可隐藏、不可调整列顺序`、`不可隐藏或调整列顺序` 与「不可排序列
+  （工具列 / 操作列）无排序入口」「管理员操作列无行排序入口」不含这些旧口径短语，不误报。
 - **代码路径限定词表 `CODE_PATH_ENFORCED`**（`策略名` -> `策略 ID`，来自 `GLOSSARY.md`
   「策略」词条 `_避免_` 行）：**只扫代码路径** `apps/`、`libs/`、`strategies/` 下的
   tracked 文本文件。选择限定扫描面而不是「全仓 + 文件级豁免」的理由：`GLOSSARY.md`
@@ -52,9 +56,11 @@
 - 不做语义/上下文判断：合法引用（例如解释「为什么不用某个旧称」）同样命中，也没有
   文件级豁免标记——确有需要时按 `ENFORCED` 的人工流程调整词表，不留静默绕过口。
 - 只检查当前 tracked 文件；未 `git add` 的新文件与 `.cache/` 等未跟踪文件不扫。
-- 只匹配 `ENFORCED` 显式词表：`GLOSSARY.md` 「假 CTP 库」/「测试后端」词条 `_避免_`
-  行里未进 `ENFORCED` 的词（如 `模拟柜台` / `模拟器` / `mock server`——其中 `模拟柜台`
-  当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法）不拦，仍靠人工核对。
+- 只匹配 `ENFORCED` 显式词表：`GLOSSARY.md` 「假 CTP 库」/「测试后端」/「固定核心列」词条
+  `_避免_` 行里未进 `ENFORCED` 的词（如 `模拟柜台` / `模拟器` / `mock server`——其中
+  `模拟柜台` 当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法）不拦，仍靠人工核对。
+- 固定核心列旧口径按**字面子串**命中，不做上下文判断；`不可隐藏` 单独出现（冻结 / 列设置
+  说明里的合法用法）不命中；合法新口径 `不可隐藏 / 调整列顺序` 等不命中。
 - `CODE_PATH_ENFORCED` 的「策略名」只扫代码路径：`docs/`、`GLOSSARY.md`、`scripts/` 中
   的合法否定性表述或引用不报；其它 `_避免_` 词同样不自动展开，仍靠人工核对。
 
@@ -89,9 +95,13 @@ EXCLUDED_PREFIXES = ("third_party/",)
 # 代码路径限定词表的生效前缀（#1081）：只有这些路径参与额外词表扫描。
 CODE_PATH_PREFIXES = ("apps/", "libs/", "strategies/")
 
+# 固定核心列旧口径（#1385）统一建议词：列顺序不可调整（不可隐藏 / 不可调整列顺序）、
+# 固定核心列可参与行排序；四个旧口径变体共用它。
+FIXED_CORE_COLUMN_OLD_WORDING_SUGGESTION = "不可隐藏 / 不可调整列顺序（列顺序）；可参与行排序"
+
 # 显式高信号避免词表：term -> 建议词（GLOSSARY.md 词条 `**<建议词>**`）。
-# 增补是**人工决定**：先对照 GLOSSARY.md 词条（「假 CTP 库」/「测试后端」）的 `_避免_`
-# 行确认语义无歧义，再确认全仓没有中性/合法用法；不要自动展开 `_避免_` 全量清单。
+# 增补是**人工决定**：先对照 GLOSSARY.md 词条（「假 CTP 库」/「测试后端」/「固定核心列」）
+# 的 `_避免_` 行确认语义无歧义，再确认全仓没有中性/合法用法；不要自动展开 `_避免_` 全量清单。
 # 刻意未收录「模拟柜台」「模拟器」「mock server」：#906 试点 seed 只提这 4 个，且
 # 「模拟柜台」当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法。
 # 本文件必然写出这些词的字面量（词表定义 + selftest 夹具），故扫描时自排除；复核全仓
@@ -101,6 +111,10 @@ ENFORCED: dict[str, str] = {
     "mock 库": "假 CTP 库",
     "stub 库": "假 CTP 库",
     "假柜台": "测试后端",
+    "不可隐藏 / 排序": FIXED_CORE_COLUMN_OLD_WORDING_SUGGESTION,
+    "不可隐藏/排序": FIXED_CORE_COLUMN_OLD_WORDING_SUGGESTION,
+    "不可隐藏或排序": FIXED_CORE_COLUMN_OLD_WORDING_SUGGESTION,
+    "不可隐藏 / 不可排序": FIXED_CORE_COLUMN_OLD_WORDING_SUGGESTION,
 }
 
 # 代码路径限定词表（#1081）：term -> 建议词（GLOSSARY.md「策略」词条 `_避免_` 行的
@@ -233,6 +247,7 @@ def selftest() -> int:
     解码失败与检查器自身被排除 ⑦ 非 GLOSSARY 文件里以 `_避免_` 开头的行不豁免。
     ⑧ 代码路径 `apps/`/`libs/`/`strategies/` 命中「策略名」报红并输出 `策略 ID`
     ⑨ 建议词「策略 ID」不误报 ⑩ `策略名` 在 docs/ADR/GLOSSARY/scripts 不报。
+    ⑪ 固定核心列旧口径四变体命中报红并输出统一建议词 ⑫ 新口径与 `_避免_` 行不误报。
     失败项逐条打印后 exit 1。
     """
     failures: list[str] = []
@@ -406,6 +421,53 @@ def selftest() -> int:
         expected_stdout=["OK: 7 tracked text file(s) scanned, 0 avoided-term hits"],
     )
 
+    # ⑪ 固定核心列旧口径短语（#1385）：四个显式变体各命中一次，输出逐字
+    #    `file:line: term -> suggestion`，按 file/line 稳定排序。
+    fixed_core_suggestion = "不可隐藏 / 不可调整列顺序（列顺序）；可参与行排序"
+    check(
+        "fixed-core-column old wording hits red",
+        {
+            "docs/old.md": (
+                "固定核心列不可隐藏 / 排序\n"
+                "不进列设置、不可隐藏或排序\n"
+                "不进对话框、不可隐藏 / 不可排序\n"
+                "无空格写法不可隐藏/排序\n"
+            ),
+        },
+        expected_rc=1,
+        expected_stdout=[
+            f"docs/old.md:1: 不可隐藏 / 排序 -> {fixed_core_suggestion}",
+            f"docs/old.md:2: 不可隐藏或排序 -> {fixed_core_suggestion}",
+            f"docs/old.md:3: 不可隐藏 / 不可排序 -> {fixed_core_suggestion}",
+            f"docs/old.md:4: 不可隐藏/排序 -> {fixed_core_suggestion}",
+        ],
+    )
+
+    # ⑫ 合法新口径不误报：不可隐藏 / 不可调整列顺序（列顺序）、不可隐藏、不可调整列顺序、
+    #    不可排序列（工具列 / 操作列）无排序入口、管理员操作列无行排序入口，以及
+    #    GLOSSARY 固定核心列词条 `_避免_` 行（含旧口径字面量）均不进命中。
+    check(
+        "fixed-core-column new wording and _避免_ line clean",
+        {
+            GLOSSARY_REL_PATH: (
+                "**固定核心列**：\n"
+                "不进入列设置、不可隐藏 / 不可调整列顺序（列顺序）的列；固定核心列可参与行排序。\n"
+                "不可隐藏、不可调整列顺序。\n"
+                "不可隐藏 / 调整列顺序（列顺序）。\n"
+                "不可隐藏或调整列顺序。\n"
+                "_避免_：核心列、固定列、冻结列、不可隐藏 / 排序、不可隐藏/排序、"
+                "不可隐藏或排序、不可隐藏 / 不可排序\n"
+            ),
+            "docs/guide.md": (
+                "不可排序列（工具列 / 操作列）无排序入口\n"
+                "管理员操作列无行排序入口\n"
+                "固定核心列可参与行排序，但仍不进入列设置、不可隐藏 / 调整列顺序\n"
+            ),
+        },
+        expected_rc=0,
+        expected_stdout=["OK: 2 tracked text file(s) scanned, 0 avoided-term hits"],
+    )
+
     if failures:
         for failure in failures:
             print(f"selftest FAIL: {failure}")
@@ -415,7 +477,8 @@ def selftest() -> int:
         "non-_避免_ line still reported / suggestions and normal words clean / "
         "zero-hit green / third_party+binary+self excluded / "
         "non-GLOSSARY _避免_ line reported / 策略名 code-path hits / "
-        "策略 ID suggestion clean / 策略名 docs+ADR+scripts scope exempt)"
+        "策略 ID suggestion clean / 策略名 docs+ADR+scripts scope exempt / "
+        "固定核心列旧口径 hits / 固定核心列新口径 clean)"
     )
     return 0
 
