@@ -158,11 +158,21 @@ export function defaultTableColumnStateStorage(): TableColumnStateStorage | null
   }
 }
 
+/**
+ * 本地「页面 → 状态」分条存储的最小读写面（#1369 从列状态适配器抽出，行排序适配器复用）。
+ * 语义：单个 localStorage 键下按页面标识分条；`read(pageId)` 返回该页原始值（无 / 坏 → null）；
+ * `write(pageId, state)` 写前重读、只替换当前页面，写 `null` 删除该页条目，映射清空时删整键。
+ */
+export interface LocalPageMapAdapter<TPageState> {
+  read(pageId: string): unknown
+  write(pageId: string, state: TPageState | null): void
+}
+
 /** 读取「页面 → 状态」映射；坏 JSON / 非对象按空映射处理（持久化数据不可信） */
-function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown> {
+function loadPageMap(storage: TableColumnStateStorage, storageKey: string): Record<string, unknown> {
   let raw: string | null
   try {
-    raw = storage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)
+    raw = storage.getItem(storageKey)
   } catch {
     return {}
   }
@@ -178,36 +188,50 @@ function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown>
 }
 
 /**
- * 生产适配器：单个 localStorage 键下按页面标识分条，**写前重读、只替换当前页面**。
+ * 通用本地页条适配器（#1369 抽出，唯一实现）：`storageKey` 下按页面标识分条，
+ * **写前重读、只替换当前页面**。
  *
- * 写前重读是必须的：交易数据页用 `v-show` 同时挂载各 tab（五张列定制表各有自己的列状态），
- * 每个实例都持有载入时的快照；若直接把内存快照整份写回，后保存的实例会覆盖另一个 tab 刚
- * 写入的列状态——表现为「改了委托表的顺序，持仓表的状态被清空」（列宽模块 #793 踩过同型）。
+ * 写前重读是必须的：交易数据页用 `v-show` 同时挂载各 tab（五张列定制表各有自己的列状态与
+ * 各自的行排序），每个实例都持有载入时的快照；若直接把内存快照整份写回，后保存的实例会
+ * 覆盖另一个 tab 刚写入的状态——表现为「改了委托表的顺序，持仓表的状态被清空」（列宽模块
+ * #793 踩过同型）。列状态（`createTableColumnStateAdapter`）与行排序
+ * （`useTableRowSort` 的 `createTableRowSortAdapter`）都只给存储键 + 用户命名空间包装，
+ * 读写语义共用这一份实现，不各写一份 `loadMap` / `write`。
  */
-export function createTableColumnStateAdapter(
-  options: TableColumnStateAdapterOptions = {},
-): TableColumnStateAdapter {
-  const storage = options.storage === undefined ? defaultTableColumnStateStorage() : options.storage
-
+export function createLocalPageMapAdapter<TPageState>(
+  storageKey: string,
+  storage: TableColumnStateStorage | null,
+): LocalPageMapAdapter<TPageState> {
   return {
     read(pageId) {
       if (storage === null) return null
-      const map = loadStateMap(storage)
+      const map = loadPageMap(storage, storageKey)
       return Object.prototype.hasOwnProperty.call(map, pageId) ? map[pageId] : null
     },
     write(pageId, state) {
       if (storage === null) return
-      const map = loadStateMap(storage)
+      const map = loadPageMap(storage, storageKey)
       if (state === null) delete map[pageId]
       else map[pageId] = state
       try {
-        if (Object.keys(map).length === 0) storage.removeItem(TABLE_COLUMN_STATE_STORAGE_KEY)
-        else storage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify(map))
+        if (Object.keys(map).length === 0) storage.removeItem(storageKey)
+        else storage.setItem(storageKey, JSON.stringify(map))
       } catch {
         // 持久化是尽力而为：本次会话的内存状态已更新（隐私模式 / 配额满）
       }
     },
   }
+}
+
+/**
+ * 生产适配器（列状态）：单个 localStorage 键下按页面标识分条，写前重读、只替换当前页面。
+ * 读写语义在 {@link createLocalPageMapAdapter}（与行排序共用同一份实现）。
+ */
+export function createTableColumnStateAdapter(
+  options: TableColumnStateAdapterOptions = {},
+): TableColumnStateAdapter {
+  const storage = options.storage === undefined ? defaultTableColumnStateStorage() : options.storage
+  return createLocalPageMapAdapter<TableColumnState>(TABLE_COLUMN_STATE_STORAGE_KEY, storage)
 }
 
 /** 字符串数组字段的防御式读取：非数组 / 混入非字符串 = 整段字段不可信（null），字符串去重 */

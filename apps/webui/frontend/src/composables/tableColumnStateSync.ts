@@ -55,15 +55,16 @@ export function tableColumnStateStorageKey(userId?: number | string | null): str
 }
 
 /** 缺省用户 id 来源：auth store 的 `user.id`（未登录 / 未恢复时为空） */
-function defaultGetUserId(): () => number | string | null | undefined {
+export function defaultGetUserId(): () => number | string | null | undefined {
   return () => useAuthStore().user?.id ?? null
 }
 
 /**
- * 按用户命名空间的 storage 包装（同步适配器与纯本地适配器共用的唯一实现）：
+ * 按用户命名空间的 storage 包装（同步适配器与纯本地适配器共用的唯一实现；
+ * #1369 起行排序的本地适配器也复用这一份命名空间逻辑）：
  * 对适配器读写的那个键追加 `:<user_id>`，未识别用户不追加；`null` 原样返回（不持久化）。
  */
-function createUserScopedStorage(
+export function createUserScopedStorage(
   storage: TableColumnStateStorage | null,
   getUserId: () => number | string | null | undefined,
 ): TableColumnStateStorage | null {

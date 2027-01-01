@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss, { type Rule } from 'postcss'
+import { SORT_HEADER_EXTRA_WIDTH } from '@/composables/useTableRowSort'
 
 // #379：三个自绘表单控件的 <input> 曾用 `display: none` 隐藏，等于把控件连同无障碍树
 // 一起摘掉 —— CDP 实测 `input.focus()` 后 activeElement 退回 BODY、`getClientRects()` 为 0、
@@ -468,5 +469,37 @@ describe('#850 开关：sm 变体与触摸目标', () => {
       })
       && ['width', 'height', 'min-width', 'min-height'].some((prop) => decl(rule, prop) !== undefined))
     expect(distorted, 'coarse 下直接改 .ds-switch 宽高会把胶囊拉变形，应扩伪元素命中区').toEqual([])
+  })
+})
+
+describe('#1369 共享列头排序按钮：指示器预留宽与仪表盘表头测量同源', () => {
+  const tokens = readFileSync(join(CSS_DIR, 'design-tokens.css'), 'utf8')
+
+  it('.ds-sort-header 右内边距用 --spacer-10（12px），与 SORT_HEADER_EXTRA_WIDTH 同值', () => {
+    // 仪表盘引擎默认宽 = max(表头宽 + extraHeaderWidth, 值) + 24；按钮 min-content =
+    // 表头宽 + 按钮右内边距 + th 水平内边距 24。三者不同源时浏览器会撑宽表头
+    // （实证 #1369 布局探针：按钮右内边距 18 → 渲染宽比声明宽多 6px，冻结偏移错位）。
+    const rules = rulesWithSelector('.ds-sort-header')
+    expect(rules.length, '缺少 .ds-sort-header 规则').toBeGreaterThan(0)
+    const header = rules[rules.length - 1]
+    expect(decl(header, 'padding')).toBe('0 var(--spacer-10) 0 0')
+    expect(decl(header, 'width')).toBe('100%')
+    // token 真值 = 12px（不是按名字猜的 10px），与 composable 的常量一致
+    const spacer = /--spacer-10:\s*([^;]+);/.exec(tokens)
+    expect(spacer?.[1].trim(), 'design-tokens.css 缺少 --spacer-10').toBe('12px')
+    // 动态 import 常量做交叉校验：CSS 右内边距 == 仪表盘 extraHeaderWidth（单位 px）
+    expect(SORT_HEADER_EXTRA_WIDTH).toBe(12)
+  })
+
+  it('指示器绝对定位在按钮右缘（不参与文本宽），且不是 18px 的 --spacer-16', () => {
+    const indicator = rulesWithSelector('.ds-sort-header__indicator')
+    expect(indicator.length, '缺少 .ds-sort-header__indicator 规则').toBeGreaterThan(0)
+    const rule = indicator[indicator.length - 1]
+    expect(decl(rule, 'position')).toBe('absolute')
+    expect(decl(rule, 'right')).toBe('0')
+    // 防回归：按钮右内边距不得改回 --spacer-16（18px）
+    for (const r of rulesWithSelector('.ds-sort-header')) {
+      expect(decl(r, 'padding') ?? '').not.toContain('--spacer-16')
+    }
   })
 })

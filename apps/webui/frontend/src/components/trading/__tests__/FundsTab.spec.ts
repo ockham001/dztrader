@@ -19,10 +19,18 @@ import type { DownloadStub } from './exportTestHelpers'
 import { createStyleRuleBody } from './styleRuleBody'
 import { installViewport } from '@/test-utils/viewportStub'
 import { useToastStore } from '@/stores/toast'
+import { userPreferencesApi } from '@/api/preferences'
+import { useAuthStore } from '@/stores/auth'
 import type { TdTradingAccountRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
   tdApi: { getTradingAccounts: vi.fn(), refreshAllTradingAccounts: vi.fn() },
+}))
+
+// #1369：行排序只存本机（不写远端偏好）；登录用户下列状态同步适配器会订阅偏好端点，
+// 这里顶掉它，避免用例触发真实 fetch（行排序用例不关心列状态远端同步）。
+vi.mock('@/api/preferences', () => ({
+  userPreferencesApi: { get: vi.fn(), put: vi.fn() },
 }))
 
 // FundsTab 从 PositionsTab 复用筛选适配器（同一份实现，见 PositionsTab.vue 的普通 script
@@ -42,6 +50,9 @@ vi.mock('vue-virtual-scroller', () => ({
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'
+
+// #1369：行排序本地存储键的字面值（独立于实现常量做 oracle）
+const ROW_SORT_STORAGE_KEY = 'dztrader:table-row-sort:v1'
 /** 当前交易日（「今天」判定来源；资金刷新按钮门控） */
 const TODAY = '20261009'
 
@@ -212,7 +223,8 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     // 本用例仅防御服务端形状异常（或未来实时口径复用本组件），**不是**历史语义断言。
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
       fund(),
-      emptyFund('acc_b'),
+      // has_data:false：即便服务端异常给了非空字段，整行仍按「无资金记录」参与排序（与显示占位同源）
+      { ...emptyFund('acc_b'), date: SELECTED_DAY, balance: 700, deposit: 10000, withdraw: 0 },
     ]))
     const wrapper = mount(FundsTab, { props: props() })
     await flushPromises()
@@ -1063,6 +1075,565 @@ describe('FundsTab 共享列宽引擎（内容自适应 / 截断 title / 双击�
     expect(wrapper.findAll('.td-funds__header [data-test^="td-funds-resize-"]')).toHaveLength(10)
     // 固定宽来自源码规则（jsdom 不注入 scoped style）
     expect(styleRuleBody('.td-fund__col--select')).toContain('flex: 0 0 24px')
+    wrapper.unmount()
+  })
+})
+
+// ===== #1369：行排序（共享实现 useTableRowSort + SortableColumnHeader）=====
+describe('FundsTab 行排序（#1369，共享实现 useTableRowSort）', () => {
+  /** 资金列声明顺序（10 个可见数据列，全部可排） */
+  const FUND_KEYS = [
+    'date', 'account', 'accountId', 'balance', 'available', 'frozen',
+    'margin', 'commission', 'withdraw', 'flow',
+  ]
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+    stubPreferences()
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 列状态远端同步端点：登录用户下挂载会订阅一次 GET，这里给一个稳定的空投影 */
+  function stubPreferences(): void {
+    vi.mocked(userPreferencesApi.get).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+    vi.mocked(userPreferencesApi.put).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+  }
+
+  /** 登录用户：行排序本地键按 `dztrader:table-row-sort:v1:<user_id>` 分条 */
+  function signInAs(id: number): void {
+    useAuthStore().user = {
+      id,
+      username: `user${id}`,
+      display_name: `User ${id}`,
+      email: `user${id}@example.test`,
+      role: 'user',
+      status: 'online',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+  }
+
+  async function mountFunds(
+    rows: TdTradingAccountRow[],
+    overrides: Record<string, unknown> = {},
+  ): Promise<ReturnType<typeof mount>> {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse(rows))
+    const wrapper = mount(FundsTab, { props: props(overrides) })
+    await flushPromises()
+    return wrapper
+  }
+
+  /** 表头数据列格（`role="columnheader"`）：由该列排序按钮反查 */
+  function headerCellOf(wrapper: ReturnType<typeof mount>, key: string): HTMLElement {
+    const button = wrapper.get(`[data-test="td-funds-sort-${key}"]`).element
+    const cell = button.closest('[role="columnheader"]')
+    expect(cell, `缺少 ${key} 的列头`).not.toBeNull()
+    return cell as HTMLElement
+  }
+
+  function headerWidthOf(wrapper: ReturnType<typeof mount>, key: string): string {
+    return headerCellOf(wrapper, key).style.width
+  }
+
+  function indicatorOf(wrapper: ReturnType<typeof mount>, key: string): string {
+    return wrapper.get(`[data-test="td-funds-sort-${key}"] .ds-sort-header__indicator`).text()
+  }
+
+  async function clickSort(wrapper: ReturnType<typeof mount>, key: string): Promise<void> {
+    await wrapper.get(`[data-test="td-funds-sort-${key}"]`).trigger('click')
+  }
+
+  /** 当前渲染行序（资金行业务键 = account_id） */
+  function rowAccounts(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.td-fund').map(row => row.attributes('data-account-id') ?? '')
+  }
+
+  /** 表头当前的生效顺序（用列宽手柄的 data-test 读出列 key） */
+  function headerKeys(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.td-funds__header [data-test^="td-funds-resize-"]')
+      .map(handle => (handle.attributes('data-test') ?? '').replace('td-funds-resize-', ''))
+  }
+
+  /** 列状态存储里资金表的那一条 */
+  function storedFundsColumnState(): Record<string, unknown> | undefined {
+    const map = JSON.parse(
+      localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}',
+    ) as Record<string, Record<string, unknown>>
+    return map['trading-data:funds']
+  }
+
+  it('表头结构：10 个数据列都有共享排序按钮、role=columnheader 且 aria-sort=none；行首选择列无排序入口、无 aria-sort', async () => {
+    const wrapper = await mountFunds([fund()])
+    const header = wrapper.get('.td-funds__header')
+    expect(header.attributes('role')).toBe('row')
+    // ARIA table 上下文完整：table > row(rowgroup) > cell/columnheader（aria-sort 需合法父级）
+    expect(wrapper.get('.td-funds__grid').attributes('role')).toBe('table')
+    expect(wrapper.get('.td-funds__body').attributes('role')).toBe('rowgroup')
+
+    // 行首选择列是工具列：有 role=columnheader，但不可排（无 aria-sort、无排序按钮）
+    const select = header.get('.td-fund__col--select')
+    expect(select.attributes('role')).toBe('columnheader')
+    expect(select.attributes('aria-sort')).toBeUndefined()
+    expect(select.find('.ds-sort-header').exists()).toBe(false)
+    expect(select.findAll('button')).toHaveLength(0)
+
+    const columns: ReadonlyArray<readonly [string, string]> = [
+      ['date', '日期'],
+      ['account', '账户名称'],
+      ['accountId', '账户 ID'],
+      ['balance', '权益'],
+      ['available', '可用'],
+      ['frozen', '冻结'],
+      ['margin', '保证金'],
+      ['commission', '手续费'],
+      ['withdraw', '可取'],
+      ['flow', '出入金'],
+    ]
+    const dataHeaders = header.findAll('.td-fund__col--head')
+    expect(dataHeaders).toHaveLength(columns.length)
+    for (const [index, [key, label]] of columns.entries()) {
+      const cell = dataHeaders[index]!
+      expect(cell.attributes('role')).toBe('columnheader')
+      expect(cell.attributes('aria-sort')).toBe('none')
+      const sortButton = cell.get(`[data-test="td-funds-sort-${key}"]`)
+      expect(sortButton.element.tagName).toBe('BUTTON')
+      expect(sortButton.classes()).toContain('ds-sort-header')
+      expect(sortButton.attributes('type')).toBe('button')
+      expect(sortButton.attributes('title')).toBe('点击排序：升序 → 降序 → 默认')
+      expect(sortButton.get('.ds-sort-header__label').text()).toBe(label)
+      expect(sortButton.get('.ds-sort-header__indicator').text()).toBe('')
+      // 列宽手柄与排序按钮同级：手柄不在按钮内，二者直接挂在列头格下
+      const resizer = cell.get(`[data-test="td-funds-resize-${key}"]`)
+      expect(resizer.classes()).toContain('ds-col-resizer')
+      expect(sortButton.find('.ds-col-resizer').exists()).toBe(false)
+      expect(sortButton.element.parentElement).toBe(cell.element)
+      expect(resizer.element.parentElement).toBe(cell.element)
+    }
+    // 整个表头只有 10 个排序按钮（选择列没有）
+    expect(header.findAll('button.ds-sort-header')).toHaveLength(10)
+    // 数据行 / 单元格同样补齐 table 语义；账户名称单元格的 cell 容器不吞掉 TdAccountCell 的按钮语义
+    const dataRows = wrapper.findAll('.td-fund')
+    expect(dataRows.length).toBeGreaterThan(0)
+    for (const row of dataRows) {
+      expect(row.attributes('role')).toBe('row')
+      expect(row.findAll('[role="cell"]')).toHaveLength(11)
+      const accountWrap = row.get('.td-fund__cell-role')
+      expect(accountWrap.attributes('role')).toBe('cell')
+      expect(accountWrap.get('button.td-account-cell').attributes('role')).toBeUndefined()
+      expect(accountWrap.get('.td-fund__col--account').element).toBe(
+        accountWrap.get('button.td-account-cell').element)
+    }
+    wrapper.unmount()
+  })
+
+  it('三态循环：升序 → 降序 → 取消回默认行序；指示器与 aria-sort 同步；切另一列从升序开始且前序列回 none', async () => {
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', balance: 500, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 1000, seq: 2 }),
+      fund({ account_id: 'acc_c', balance: 900, seq: 3 }),
+    ])
+    // 默认行序 = 服务端返回顺序：acc_a、acc_b、acc_c
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(wrapper, 'balance')).toBe('')
+
+    // 第一次点击：权益数值升序（500 → 900 → 1,000），▲
+    await clickSort(wrapper, 'balance')
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'balance')).toBe('▲')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+    expect(headerCellOf(wrapper, 'accountId').getAttribute('aria-sort')).toBe('none')
+
+    // 第二次点击：降序（1,000 → 900 → 500），▼
+    await clickSort(wrapper, 'balance')
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('descending')
+    expect(indicatorOf(wrapper, 'balance')).toBe('▼')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_c', 'acc_a'])
+
+    // 第三次点击：取消回默认行序，指示器清空、aria-sort 回 none
+    await clickSort(wrapper, 'balance')
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(wrapper, 'balance')).toBe('')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+    // 点另一列（账户 ID）：从该列升序开始；原排序列回 none 且指示器清空
+    await clickSort(wrapper, 'balance')
+    await clickSort(wrapper, 'accountId')
+    expect(headerCellOf(wrapper, 'accountId').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'accountId')).toBe('▲')
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(wrapper, 'balance')).toBe('')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    wrapper.unmount()
+  })
+
+  it('点击区与列宽手柄分离：点排序按钮不改列宽/不触发拖拽；在手柄上 mousedown/click 不改排序', async () => {
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', date: '20261009', balance: 500, seq: 1 }),
+      fund({ account_id: 'acc_b', date: '20261001', balance: 900, seq: 2 }),
+    ])
+    const widthBefore = headerWidthOf(wrapper, 'date')
+    expect(widthBefore).toMatch(/^\d+px$/)
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b'])
+
+    // 点日期列排序按钮：只排序，宽度不变、不进入拖拽态、不写列状态存储
+    await clickSort(wrapper, 'date')
+    expect(headerCellOf(wrapper, 'date').getAttribute('aria-sort')).toBe('ascending')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a'])
+    expect(headerWidthOf(wrapper, 'date')).toBe(widthBefore)
+    expect(wrapper.classes()).not.toContain('td-funds--resizing')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+
+    // 在列宽手柄上 mousedown / click：不触发排序（aria-sort 与行序不变、宽度不变）
+    const resizer = wrapper.get('[data-test="td-funds-resize-date"]')
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 200, button: 0, bubbles: true }))
+    resizer.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    await nextTick()
+    expect(headerCellOf(wrapper, 'date').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'date')).toBe('▲')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a'])
+    expect(headerWidthOf(wrapper, 'date')).toBe(widthBefore)
+    wrapper.unmount()
+  })
+
+  it('金额按数值而非显示字符串：balance 900 在 1,000.00 之前；六个金额列分别取对应行内字段（withdraw 取 withdraw_quota）', async () => {
+    const wrapper = await mountFunds([
+      fund({
+        account_id: 'acc_a', balance: 1000, available: 300, frozen: 20,
+        margin: 500, commission: 3, withdraw_quota: 2000, seq: 1,
+      }),
+      fund({
+        account_id: 'acc_b', balance: 900, available: 100, frozen: 30,
+        margin: 400, commission: 1, withdraw_quota: 100, seq: 2,
+      }),
+      fund({
+        account_id: 'acc_c', balance: 100, available: 200, frozen: 10,
+        margin: 600, commission: 2, withdraw_quota: 900, seq: 3,
+      }),
+    ])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+    // 显示文本：'1,000.00' 的字符串序在 '900.00' 前，数值序才是 100 → 900 → 1000
+    expect(wrapper.findAll('.td-fund').map(row => row.findAll('.td-fund__col--money')[0]!.text()))
+      .toEqual(['100.00', '900.00', '1,000.00'])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+    const amountCases: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['available', ['acc_b', 'acc_c', 'acc_a']], // 100 → 200 → 300
+      ['frozen', ['acc_c', 'acc_a', 'acc_b']], // 10 → 20 → 30
+      ['margin', ['acc_b', 'acc_a', 'acc_c']], // 400 → 500 → 600
+      ['commission', ['acc_b', 'acc_c', 'acc_a']], // 1 → 2 → 3
+      ['withdraw', ['acc_b', 'acc_c', 'acc_a']], // withdraw_quota：100 → 900 → 2000（不是 withdraw=0）
+    ]
+    for (const [key, expected] of amountCases) {
+      await clickSort(wrapper, key)
+      expect(rowAccounts(wrapper), key).toEqual([...expected])
+      expect(headerCellOf(wrapper, key).getAttribute('aria-sort')).toBe('ascending')
+    }
+    wrapper.unmount()
+  })
+
+  it('空值最小：has_data:false / null 的金额、日期、出入金按空值（升序最前、降序最后）；flow 按显示文本', async () => {
+    const wrapper = await mountFunds([
+      fund({
+        account_id: 'acc_a', date: SELECTED_DAY, balance: 900,
+        deposit: 10000, withdraw: 0, seq: 1,
+      }),
+      emptyFund('acc_b'),
+      fund({
+        account_id: 'acc_c', date: null, balance: null,
+        deposit: 100, withdraw: 0, seq: 3,
+      }),
+    ])
+    // 默认行序 = 服务端返回顺序
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+    // 权益：acc_b（has_data:false → null）、acc_c（has_data:true 但字段 null）都按空值；
+    // 空值同值按 tie-break account_id 升序（acc_b < acc_c）
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_c', 'acc_a'])
+    expect(wrapper.findAll('.td-fund').map(row => row.findAll('.td-fund__col--money')[0]!.text()))
+      .toEqual(['—', '—', '900.00'])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+    // 日期：has_data:false / date:null 按空值；降序空值最后
+    await clickSort(wrapper, 'date')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_c', 'acc_a'])
+    expect(wrapper.findAll('.td-fund .td-fund__col--date').map(cell => cell.text()))
+      .toEqual(['—', '—', '2026-10-09'])
+    await clickSort(wrapper, 'date')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+
+    // 出入金：按显示文本 `入 +{deposit} / 出 -{withdraw}` 排序；无记录行空值最前
+    // '入 +10,000.00 / 出 -0' < '入 +100.00 / 出 -0'（',' U+002C < '0' U+0030）——与 deposit 数值序相反
+    await clickSort(wrapper, 'flow')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a', 'acc_c'])
+    expect(wrapper.findAll('.td-fund .td-fund__col--flow').map(cell => cell.text())).toEqual([
+      '—',
+      '入 +10,000.00 / 出 -0',
+      '入 +100.00 / 出 -0',
+    ])
+    await clickSort(wrapper, 'flow')
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_a', 'acc_b'])
+    wrapper.unmount()
+  })
+
+  it('账户名称列按展示文本排序（accountMeta 名称，空名回落 account_id；码点序）；账户 ID 列按原值', async () => {
+    const accountMeta = [
+      meta({ account_id: 'acc_a', account_name: '甲账户' }),
+      meta({ account_id: 'acc_b', account_name: '乙账户' }),
+      meta({ account_id: 'acc_c', account_name: '' }),
+    ]
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', seq: 1 }),
+      fund({ account_id: 'acc_b', seq: 2 }),
+      fund({ account_id: 'acc_c', seq: 3 }),
+    ], { accountMeta, accountOptions: ['acc_a', 'acc_b', 'acc_c'] })
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    await clickSort(wrapper, 'account')
+    // 展示名码点序：'acc_c'(U+0061) < '乙账户'(U+4E59) < '甲账户'(U+7532)
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+    expect(wrapper.findAll('.td-fund .td-fund__col--account').map(cell => cell.text()))
+      .toEqual(['acc_c', '乙账户', '甲账户'])
+    await clickSort(wrapper, 'account')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    // 账户 ID 列按行内原值（与展示名序不同）
+    await clickSort(wrapper, 'accountId')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    await clickSort(wrapper, 'accountId')
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+    wrapper.unmount()
+  })
+
+  it('稳定 tie-break 恒升序：同值行按 account_id 升序（升序/降序一致）', async () => {
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', balance: 100, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 100, seq: 2 }),
+      fund({ account_id: 'acc_c', balance: 200, seq: 3 }),
+      fund({ account_id: 'acc_d', balance: 100, seq: 4 }),
+    ])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_d', 'acc_c'])
+    await clickSort(wrapper, 'balance')
+    // 降序：200 在前；同值 100 的分组仍按 tie-break account_id 升序（不反转）
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_a', 'acc_b', 'acc_d'])
+    wrapper.unmount()
+  })
+
+  it('持久化：登录用户按 dztrader:table-row-sort:v1:<user_id> 记录；重挂载恢复排序/行序/指示器/aria-sort', async () => {
+    signInAs(7)
+    const rows = [
+      fund({ account_id: 'acc_a', balance: 500, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 1000, seq: 2 }),
+      fund({ account_id: 'acc_c', balance: 900, seq: 3 }),
+    ]
+    const first = await mountFunds(rows)
+    await clickSort(first, 'balance')
+    expect(headerCellOf(first, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(first, 'balance')).toBe('▲')
+    expect(rowAccounts(first)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
+      '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
+    expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+    // 排序不写列状态存储
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
+    first.unmount()
+
+    // 重新挂载（刷新 / 重开页面等价）：恢复排序列、方向、行序、指示器与 aria-sort
+    const second = await mountFunds(rows)
+    expect(headerCellOf(second, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(second, 'balance')).toBe('▲')
+    expect(rowAccounts(second)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
+    second.unmount()
+  })
+
+  it('匿名持久化到无后缀键；trading-data:positions 与 trading-data:funds 互不串台；换用户读不到上一用户排序', async () => {
+    // 预置另一个页面（持仓）的匿名排序：资金表读取时不得串台
+    localStorage.setItem(ROW_SORT_STORAGE_KEY, JSON.stringify({
+      'trading-data:positions': { key: 'volume', dir: 'desc' },
+    }))
+    const rows = [
+      fund({ account_id: 'acc_a', balance: 500, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 1000, seq: 2 }),
+      fund({ account_id: 'acc_c', balance: 900, seq: 3 }),
+    ]
+    const anonymous = await mountFunds(rows)
+    expect(headerCellOf(anonymous, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(rowAccounts(anonymous)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    await clickSort(anonymous, 'balance')
+    expect(rowAccounts(anonymous)).toEqual(['acc_a', 'acc_c', 'acc_b'])
+    expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY)!)).toEqual({
+      'trading-data:positions': { key: 'volume', dir: 'desc' },
+      'trading-data:funds': { key: 'balance', dir: 'asc' },
+    })
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+    anonymous.unmount()
+
+    // 登录用户 7：读不到匿名排序（按用户命名空间分条），回默认行序
+    signInAs(7)
+    const user7 = await mountFunds(rows)
+    expect(headerCellOf(user7, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(rowAccounts(user7)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    await clickSort(user7, 'balance')
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
+      '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
+    user7.unmount()
+
+    // 换用户 8：读不到用户 7 的排序；用户 7 与匿名存储保持原样
+    signInAs(8)
+    const user8 = await mountFunds(rows)
+    expect(headerCellOf(user8, 'balance').getAttribute('aria-sort')).toBe('none')
+    expect(indicatorOf(user8, 'balance')).toBe('')
+    expect(rowAccounts(user8)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:8`)).toBeNull()
+    expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:7`)).toBe(
+      '{"trading-data:funds":{"key":"balance","dir":"asc"}}')
+    expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY)!)).toEqual({
+      'trading-data:positions': { key: 'volume', dir: 'desc' },
+      'trading-data:funds': { key: 'balance', dir: 'asc' },
+    })
+    user8.unmount()
+  })
+
+  it('未排序默认行序 = 服务端返回顺序；排序只改行序：列顺序/显隐/列宽与列状态对象完全不变，取消回默认', async () => {
+    const seedOrder = [
+      'date', 'account', 'accountId', 'balance', 'available', 'frozen',
+      'margin', 'flow', 'withdraw', 'commission',
+    ]
+    const seedVisible = seedOrder.filter(key => key !== 'commission')
+    const rawBefore = JSON.stringify({
+      'trading-data:funds': {
+        version: TABLE_COLUMN_STATE_VERSION,
+        order: seedOrder,
+        visible: seedVisible,
+        widths: { balance: 200, flow: 120 },
+      },
+    })
+    localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, rawBefore)
+
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_c', balance: 900, seq: 1 }),
+      fund({ account_id: 'acc_a', balance: 100, seq: 2 }),
+      fund({ account_id: 'acc_b', balance: 500, seq: 3 }),
+    ])
+    // 默认行序 = 服务端返回顺序（不是按 account_id / balance 预先排好的）；
+    // 表头按已存列状态（手续费隐藏、出入金在可取前）
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_a', 'acc_b'])
+    expect(headerKeys(wrapper)).toEqual(seedVisible)
+    expect(headerWidthOf(wrapper, 'balance')).toBe('200px')
+    expect(headerWidthOf(wrapper, 'flow')).toBe('120px')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+
+    // 按权益升序：只改行序；表头列顺序 / 每列宽度 / 列状态存储原样不动
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    expect(headerKeys(wrapper)).toEqual(seedVisible)
+    expect(headerWidthOf(wrapper, 'balance')).toBe('200px')
+    expect(headerWidthOf(wrapper, 'flow')).toBe('120px')
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+
+    // 降序 → 取消排序：回默认行序；列状态仍不被排序触碰
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_b', 'acc_a'])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_c', 'acc_a', 'acc_b'])
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBe(rawBefore)
+    expect(Object.keys(JSON.parse(rawBefore)['trading-data:funds']).sort()).toEqual([
+      'order', 'version', 'visible', 'widths',
+    ])
+    wrapper.unmount()
+  })
+
+  it('列定制兼容：隐藏当前排序列后排序状态保留且行序仍按该列；调整列顺序不污染排序；列状态对象无排序字段', async () => {
+    const sortedOrder = ['acc_a', 'acc_c', 'acc_b']
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', balance: 500, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 1000, seq: 2 }),
+      fund({ account_id: 'acc_c', balance: 900, seq: 3 }),
+    ])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(sortedOrder)
+
+    // 通过列设置隐藏当前排序列 balance：表头排序入口随列消失，但排序状态保留、行序不变
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    await bodyDom().get('[data-test="td-column-visible-balance"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('[data-test="td-funds-sort-balance"]').exists()).toBe(false)
+    expect(headerKeys(wrapper)).not.toContain('balance')
+    expect(rowAccounts(wrapper)).toEqual(sortedOrder)
+    expect(storedFundsColumnState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: FUND_KEYS,
+    })
+    expect(storedFundsColumnState()!.visible).not.toContain('balance')
+
+    // 勾回 balance：列头排序状态（指示器 + aria-sort）恢复，行序仍按 balance
+    await bodyDom().get('[data-test="td-column-visible-balance"]').trigger('change')
+    await nextTick()
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'balance')).toBe('▲')
+    expect(rowAccounts(wrapper)).toEqual(sortedOrder)
+
+    // 调整列顺序（可取上移）：不影响排序与行序
+    await bodyDom().get('[data-test="td-column-up-withdraw"]').trigger('click')
+    await nextTick()
+    expect(rowAccounts(wrapper)).toEqual(sortedOrder)
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    // 列状态对象仍只有列定制四字段（排序不写列状态、不污染对象）
+    const stored = storedFundsColumnState()!
+    expect(Object.keys(stored).sort()).toEqual(['order', 'version', 'visible', 'widths'])
+    expect(stored).not.toHaveProperty('sort')
+    expect(stored).not.toHaveProperty('sortKey')
+    await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+    wrapper.unmount()
+  })
+
+  it('拖拽 / 重置列宽不改变排序：aria-sort、指示器与行序保持不变', async () => {
+    const wrapper = await mountFunds([
+      fund({ account_id: 'acc_a', balance: 1000, seq: 1 }),
+      fund({ account_id: 'acc_b', balance: 500, seq: 2 }),
+    ])
+    await clickSort(wrapper, 'balance')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a'])
+
+    const widthBefore = Number.parseFloat(headerWidthOf(wrapper, 'date'))
+    const resizer = wrapper.get('[data-test="td-funds-resize-date"]')
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(Number.parseFloat(headerWidthOf(wrapper, 'date'))).toBe(widthBefore + 60)
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a'])
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'balance')).toBe('▲')
+
+    await wrapper.get('[data-test="td-funds-resize-date"]').trigger('dblclick')
+    expect(rowAccounts(wrapper)).toEqual(['acc_b', 'acc_a'])
+    expect(headerCellOf(wrapper, 'balance').getAttribute('aria-sort')).toBe('ascending')
+    expect(indicatorOf(wrapper, 'balance')).toBe('▲')
     wrapper.unmount()
   })
 })
