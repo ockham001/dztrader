@@ -35,9 +35,9 @@
 #
 # 可选参数:
 #   --title <text>              PR 标题（默认由 issue 标题派生，三种形态：`<type>(#<n>): <subject>`、
-#                               `<type>: <subject>`、`<type>(<scope>): <subject>`（丢弃 scope，类型取
-#                               标题第一段）；无法派生时拒绝并打印候选，要求显式传 --title。有效上限
-#                               = 72 − len(" (#<PR>)")：3 位号 = 65、4 位号 = 64，#881）
+#                               `<type>: <subject>`、`<type>(<scope>): <subject>`（scope 不以 `#` 开头；
+#                               丢弃 scope，类型取标题第一段）；无法派生时拒绝并打印候选，要求显式传
+#                               --title。有效上限 = 72 − len(" (#<PR>)")：3 位号 = 65、4 位号 = 64，#881）
 #   --pr-body-file <path>       PR 正文（建新 PR 时必填；已有 PR 可省略）
 #   --close-comment-file <path> 关闭评论草稿（只在输出里给出路径，不读内容）
 #   --base <ref>                PR base（默认 main）
@@ -334,7 +334,7 @@ FAKE_GIT
     SE_CREATED_PR=""
     SE_ALLOW_AUTO_MERGE="true"
     SE_FAKE_GH_MERGE_RC=""
-    SE_ISSUE_TITLE="" # 空 = 默认 `chore: selftest issue`（旧形态，唯一一直能被正确派生的形态）
+    SE_ISSUE_TITLE="" # 空 = 默认 `chore: selftest issue`（旧形态，三种可派生形态之一）
 
     _se_run() {
         _se_clear
@@ -983,7 +983,7 @@ else
             CANDIDATE_PR_TITLE="$(_candidate_pr_title "$ISSUE" "$ISSUE_TITLE")"
             refuse "step 3/6 (PR title derivation)" \
                 "issue #$ISSUE 的标题无法派生 PR 标题：$ISSUE_TITLE" \
-                "期望形态 '<type>(#<n>): <subject>'、'<type>: <subject>' 或 '<type>(<scope>): <subject>'（scope 丢弃，类型取标题第一段，作用域用本票号）。" \
+                "期望形态 '<type>(#<n>): <subject>'、'<type>: <subject>' 或 '<type>(<scope>): <subject>'（scope 不以 '#' 开头，丢弃 scope，类型取标题第一段，作用域用本票号）。" \
                 "候选：$CANDIDATE_PR_TITLE" \
                 "显式指定：--title \"$CANDIDATE_PR_TITLE\"（或把 issue 标题改成上述形态之一）" \
                 "nothing was pushed, no PR was created"
