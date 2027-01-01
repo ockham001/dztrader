@@ -564,7 +564,7 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
 .source-card__info-meta { font-size: var(--font-size-10); color: var(--text-tertiary); white-space: nowrap; }
 /* 自动登录状态配色（原模板三元 :style，两条声明都是静态值，仅选中哪条由实例状态决定） */
 .source-card__info-meta--auto-on { color: var(--status-success-default); }
-.source-card__info-meta--auto-off { color: var(--status-alert-default); }
+.source-card__info-meta--auto-off { color: var(--status-alert-on-surface); }
 .source-card__info-sub { font-size: var(--font-size-10); white-space: nowrap; }
 .source-card__info-sub--ok { color: var(--text-tertiary); }
 .source-card__info-sub--warn { color: var(--status-error-default); }

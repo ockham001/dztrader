@@ -1585,7 +1585,7 @@ onUnmounted(() => {
 }
 
 .status-dot--offline {
-  background: var(--brand-grey-500);
+  background: var(--text-tertiary);
 }
 
 .status-dot--disabled {

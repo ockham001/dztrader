@@ -4,75 +4,54 @@
   "title": "Design System: DZTrader",
   "extensions": {
     "colorMeta": {
-      "brand-violet": {
+      "brand-neutral": {
         "role": "primary",
-        "displayName": "Brand Violet",
-        "canonical": "#4B3FE3",
-        "tonalRamp": [
-          "#1A1759",
-          "#2C2290",
-          "#3F31C6",
-          "#4B3FE3",
-          "#6A6FFF",
-          "#8894FF",
-          "#AAB7FF",
-          "#CFD8FF"
-        ]
+        "displayName": "Brand Neutral",
+        "canonical": "#0F1115",
+        "darkValue": "#F9FAFB",
+        "note": "Neutral identity — contrast, not hue (ADR 0062). Hover #43454A light / #EBEEF2 dark; active #353638 light / #CFD3D6 dark."
       },
       "rise-crimson": {
         "role": "secondary",
         "displayName": "Rise Crimson",
-        "canonical": "#D4543E",
-        "tonalRamp": [
-          "#4D150E",
-          "#7A2418",
-          "#A63725",
-          "#D4543E",
-          "#E07361",
-          "#EA9384",
-          "#F2B5AA",
-          "#FAD8D2"
-        ]
+        "canonical": "#C3432E",
+        "darkValue": "#ED6A53"
       },
       "fall-jade": {
         "role": "secondary",
         "displayName": "Fall Jade",
-        "canonical": "#2A9D5C",
-        "tonalRamp": [
-          "#06301A",
-          "#0B4D2B",
-          "#15703E",
-          "#2A9D5C",
-          "#4FBA80",
-          "#7CCDA1",
-          "#ABDFC2",
-          "#D6F0E1"
-        ]
+        "canonical": "#048145",
+        "darkValue": "#4AB071"
       },
       "status-success": {
         "role": "tertiary",
         "displayName": "Success",
-        "canonical": "#15A877"
+        "canonical": "#22C55E",
+        "darkValue": "#22C55E"
       },
       "status-alert": {
         "role": "tertiary",
         "displayName": "Alert",
-        "canonical": "#FEA900"
+        "canonical": "#F59E0B",
+        "darkValue": "#F59E0B"
       },
       "status-warning": {
         "role": "tertiary",
         "displayName": "Warning",
-        "canonical": "#E27900"
+        "canonical": "#DD8629",
+        "darkValue": "#DD8629"
       },
       "status-error": {
         "role": "tertiary",
         "displayName": "Error",
-        "canonical": "#E8463A"
+        "canonical": "#EC1313",
+        "darkValue": "#F25A5A"
       },
       "status-primary": {
         "role": "tertiary",
         "displayName": "Process",
-        "canonical": "#2F74FF"
+        "canonical": "#4176E6",
+        "darkValue": "#7AAAFF"
       },
       "contract-gold": {
         "role": "unused",
@@ -83,44 +62,44 @@
       "ink-strongest": {
         "role": "neutral",
         "displayName": "Ink Strongest",
-        "canonical": "#171717",
-        "darkValue": "#E5E5E5"
+        "canonical": "#0F1115",
+        "darkValue": "#F9FAFB"
       },
       "ink-secondary": {
         "role": "neutral",
         "displayName": "Ink Secondary",
-        "canonical": "#404040",
-        "darkValue": "#A1A1A1"
+        "canonical": "#43454A",
+        "darkValue": "#CFD3D8"
       },
       "ink-tertiary": {
         "role": "neutral",
         "displayName": "Ink Tertiary",
-        "canonical": "#737373",
-        "darkValue": "#737373"
+        "canonical": "#61666B",
+        "darkValue": "#ADB2B8"
       },
       "ink-disabled": {
         "role": "neutral",
         "displayName": "Ink Disabled",
-        "canonical": "#A1A1A1",
-        "darkValue": "#525252"
+        "canonical": "#81858C",
+        "darkValue": "#81858C"
       },
       "paper-base": {
         "role": "neutral",
         "displayName": "Paper Base",
         "canonical": "#FFFFFF",
-        "darkValue": "#171717"
+        "darkValue": "#151517"
       },
       "paper-secondary": {
         "role": "neutral",
         "displayName": "Paper Secondary",
-        "canonical": "#F5F5F5",
-        "darkValue": "#262626"
+        "canonical": "#F5F7FA",
+        "darkValue": "#232324"
       },
       "paper-tertiary": {
         "role": "neutral",
         "displayName": "Paper Tertiary",
-        "canonical": "#E5E5E5",
-        "darkValue": "#404040"
+        "canonical": "#EBEEF2",
+        "darkValue": "#353638"
       }
     },
     "typographyMeta": {
@@ -271,7 +250,7 @@
       "name": "Primary Button",
       "kind": "button",
       "refersTo": "button-primary",
-      "description": "The confirmation action. Inverted ink, not brand violet.",
+      "description": "The confirmation action. Inverted ink (--bg-invert), token-distinct from the brand identity fill; carries no brand meaning.",
       "html": "<button class=\"ds-btn ds-btn--primary\">保存更改</button>",
       "css": ".ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:var(--spacer-6); height:28px; padding:0 var(--spacer-12); border-radius:var(--radius-8); border:1px solid transparent; cursor:pointer; user-select:none; white-space:nowrap; font-family:var(--body-base-strong-font-family); font-size:var(--body-base-strong-font-size); line-height:var(--body-base-strong-line-height); font-weight:var(--body-base-strong-font-weight); letter-spacing:var(--body-base-strong-letter-spacing); transition:background .12s ease, color .12s ease, border-color .12s ease, opacity .12s ease; } .ds-btn--primary { background:var(--bg-invert); color:var(--bg-base-default); border-color:var(--bg-invert); } .ds-btn--primary:hover { background:var(--bg-invert-hover); border-color:var(--bg-invert-hover); } .ds-btn--primary:active { background:var(--bg-invert-active); border-color:var(--bg-invert-active); } .ds-btn--primary[disabled] { background:var(--bg-invert-disabled); color:var(--text-oninvert-disabled); border-color:transparent; cursor:not-allowed; }"
     },
@@ -287,7 +266,7 @@
       "name": "Brand Button",
       "kind": "button",
       "refersTo": "button-brand",
-      "description": "Violet fill, reserved for the login submit at most.",
+      "description": "Neutral identity fill (near-black on light, near-white on dark) — contrast, not hue; reserved for the login submit at most.",
       "html": "<button class=\"ds-btn ds-btn--brand ds-btn--lg\">登录</button>",
       "css": ".ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:var(--spacer-6); height:28px; padding:0 var(--spacer-12); border-radius:var(--radius-8); border:1px solid transparent; cursor:pointer; font-family:var(--body-base-strong-font-family); font-size:var(--body-base-strong-font-size); font-weight:var(--body-base-strong-font-weight); transition:background .12s ease, border-color .12s ease; } .ds-btn--lg { height:32px; padding:0 var(--spacer-16); border-radius:var(--radius-8); font-size:var(--body-base-font-size); } .ds-btn--brand { background:var(--bg-brand); color:var(--text-onbrand); border-color:var(--bg-brand); } .ds-btn--brand:hover { background:var(--bg-brand-hover); border-color:var(--bg-brand-hover); } .ds-btn--brand:active { background:var(--bg-brand-active); border-color:var(--bg-brand-active); }"
     },
@@ -378,12 +357,12 @@
     "rules": [
       {
         "name": "The One Job Rule",
-        "body": "Every chromatic family has exactly one meaning. Violet is identity, crimson/jade is direction, the five status hues are process state. Gold is reserved for main-contract instruments but is currently unassigned — no component consumes it. Nothing decorative is ever allowed to borrow a family — the moment amber can mean \"attention\" *or* \"accent\", the amber cell stops working.",
+        "body": "Every chromatic family has exactly one meaning. Crimson/jade is direction, the five status hues are process state; identity is carried by contrast, not hue (ADR 0062) and never spends a family on decoration. Gold is reserved for main-contract instruments but is currently unassigned — no component consumes it. Nothing decorative is ever allowed to borrow a family — the moment amber can mean \"attention\" *or* \"accent\", the amber cell stops working.",
         "section": "colors"
       },
       {
         "name": "The Achromatic Chrome Rule",
-        "body": "Backgrounds, borders, text, icons, and every ordinary control are grey. If a surface needs to feel important, it gets weight or position — not hue.",
+        "body": "Backgrounds, borders, text, icons, and every ordinary control are grey. If a surface needs to feel important, it gets weight or position — not hue. **File-type icons are the one chromatic exception:** they may use hue — Material Icon Theme's coloured file icons (#1374) — to express file type identification, never status; BIN / LOG / registered text badges and all monochrome UI icons (navigation, buttons, toolbars) stay as they are. Control checked / on states (switch, checkbox, radio, slider) are neutral ink, not a hue — a switch's on state is no longer green. Apart from rise/fall, the five status hues and these file-type icons, no interface chrome carries colour.",
         "section": "colors"
       },
       {
@@ -430,10 +409,12 @@
       "Do pair a status -surface ground with its matching -on-surface label; the pairs are contrast-tested.",
       "Do separate with a hairline or a tonal step — pick one.",
       "Do specify light and dark together; both are first-class and a token added to one must be added to all three theme blocks.",
-      "Do reference tokens (var(--x)) for every colour, spacing, and radius value."
+      "Do reference tokens (var(--x)) for every colour, spacing, and radius value.",
+      "Do give anything that floats over dense content its own ground and depth (--bg-elevated + --shadow-overlay) instead of borrowing the page colour it covers.",
+      "Do spend colour only on rise/fall, the five status hues and file-type icons; keep all other chrome — including checked and on control states — neutral ink."
     ],
     "donts": [
-      "Don't use brand violet for ordinary buttons, switches, or tags — it is identity, not affordance.",
+      "Don't use the brand neutral identity fill for ordinary buttons, switches, or tags — it is identity, not affordance.",
       "Don't flip rise/fall to the Western convention. Red is up.",
       "Don't add an icon or hue to a surface that is merely important; use weight or position.",
       "Don't enlarge type past 32px inside the app shell to signal importance.",
@@ -441,7 +422,10 @@
       "Don't add a shadow to something that does not float and cannot be dismissed.",
       "Don't write literal hex, px, or radius values in component code; a lint rule fails the build.",
       "Don't introduce a breakpoint outside the whitelisted five.",
-      "Don't use the generic disabled ink on an inverted or coloured ground — use the paired disabled token."
+      "Don't use the generic disabled ink on an inverted or coloured ground — use the paired disabled token.",
+      "Don't fill a toast with a status -surface tint, or force its border to a status hue to mean \"won't auto-dismiss\" — severity lives in the icon, and duration is not a visual property.",
+      "Don't animate a countdown bar in a notification; sustained motion in the periphery is a cost, and one line must not encode two facts.",
+      "Don't turn a control's checked or on state green; checked / on is neutral ink."
     ]
   }
 }

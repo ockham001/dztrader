@@ -562,10 +562,10 @@ pre {
     .ds-textarea.is-error { border-color: var(--status-error-default); }
     .ds-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress { background: var(--bg-overlay-l3); }
-    .ds-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
+    .ds-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-brand); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
     .ds-slider::-moz-range-track { height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress::-moz-range-progress { height: 4px; background: var(--bg-brand); border-radius: var(--radius-full); }
-    .ds-slider::-moz-range-thumb { width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
+    .ds-slider::-moz-range-thumb { width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-brand); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
     /* position: relative 是 .ds-check/.ds-radio input 的定位容器（见下方「可访问性隐藏」）：
        否则 1×1 的绝对定位盒会挂到最近的 positioned 祖先上，可能撑出滚动条或布局偏移 */
     .ds-check, .ds-radio { position: relative; display: inline-flex; align-items: center; gap: var(--spacer-8); min-height: 40px; font-size: var(--body-base-font-size); color: var(--text-default); cursor: pointer; user-select: none; }
@@ -602,10 +602,10 @@ pre {
        但 track 自身没有圆角，环会画成**直角框**，与胶囊形的轨道不协调，
        故焦点态单独给它补 --radius-full（track 无背景/边框，这条只在画环时可见）。
 
-       offset 取**正**（环在控件外）：勾选态 .ds-check__box 的填充是 --bg-brand、
-       开关打开时 track 是 --status-success-default，ink 色的环压在这些色块上只有
-       2.66:1 / 2.42:1（浅/深），低于 WCAG 1.4.11 的 3:1；环画在外面时观测底是
-       页面/卡片（14–18:1）。真机复核确认了这两个比值，见 focusRing.spec.ts 的 offset 断言。 */
+       offset 取**正**（环在控件外）：勾选态 .ds-check__box 的填充是 --bg-brand，
+       开关打开时 track 也是 --bg-brand（中性墨色）；环色 --border-focus 与 --bg-brand
+       浅/深同值，环压在选中底上只有 1:1，低于 WCAG 1.4.11 的 3:1；环画在外面时
+       观测底是页面/卡片/三级底（16.24–18.90:1 浅、11.57–17.45:1 深），见 focusRing.spec.ts 的 offset 断言。 */
     .ds-switch input:focus-visible + .ds-switch__track,
     .ds-check input:focus-visible + .ds-check__box,
     .ds-radio input:focus-visible + .ds-radio__dot {
@@ -636,9 +636,9 @@ pre {
     }
     .ds-switch { position: relative; display: inline-flex; width: 36px; height: 20px; background: var(--bg-overlay-l3); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-full); cursor: pointer; transition: background .15s, border-color .15s; }
     .ds-switch__track { position: relative; width: 100%; height: 100%; }
-    .ds-switch__thumb { position: absolute; top: 50%; left: 1px; width: 16px; height: 16px; box-sizing: border-box; background: var(--bg-base-default); border-radius: var(--radius-full); transform: translateY(-50%); transition: left .15s, background .15s; }
-    .ds-switch:has(input:checked) .ds-switch__thumb { left: 17px; background: var(--special-white); }
-    .ds-switch:has(input:checked) { background: var(--status-success-default); border-color: var(--status-success-default); }
+    .ds-switch__thumb { position: absolute; top: 50%; left: 1px; width: 16px; height: 16px; box-sizing: border-box; background: var(--special-white); border-radius: var(--radius-full); transform: translateY(-50%); transition: left .15s, background .15s; }
+    .ds-switch:has(input:checked) .ds-switch__thumb { left: 17px; background: var(--bg-base-default); }
+    .ds-switch:has(input:checked) { background: var(--bg-brand); border-color: var(--bg-brand); }
     /* #850：卡片内小尺寸变体（28×16）：只覆盖尺寸与勾选位移，语义色 / 等待态 / 禁用态
        与标准尺寸共用同一套规则。勾选位移按「内容宽 26 − 滑块 12 − 右侧留白 1」= 13px。 */
     .ds-switch--sm { width: 28px; height: 16px; }
@@ -894,7 +894,7 @@ pre {
     }
     .ds-conn-banner--reconnecting {
         background: var(--status-alert-surface-l1);
-        color: var(--status-alert-default);
+        color: var(--status-alert-on-surface);
     }
     .ds-conn-banner--failed {
         background: var(--status-error-surface-l1);

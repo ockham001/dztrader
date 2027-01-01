@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
 import LogAnalysisTab from '../LogAnalysisTab.vue'
@@ -236,5 +238,21 @@ describe('LogAnalysisTab · 既有交互回归（#1180 接入列宽后）', () =
     expect(w.text()).toContain('暂无错误聚合数据')
     expect(w.text()).toContain('暂无时间轴数据')
     w.unmount()
+  })
+})
+
+// #1372：图表色不再硬编码旧状态色 hex（与同页 statCards 的 --status-* token 不一致）；
+// ECharts Canvas 不认 var()，故从根元素解析当前主题的 token 计算值。
+describe('LogAnalysisTab · 图表颜色走 CSS token（#1372）', () => {
+  it('不再残留旧状态色 hex，改为从 --status-* token 解析', () => {
+    const src = readFileSync(join(__dirname, '../LogAnalysisTab.vue'), 'utf8')
+    expect(src, '仍硬编码旧状态色 hex').not.toMatch(/#(?:15A877|FEA900|E8463A)\b/i)
+    for (const token of [
+      '--status-success-default',
+      '--status-alert-default',
+      '--status-error-default',
+    ]) {
+      expect(src, `图表色未消费 ${token}`).toContain(`resolveThemeToken('${token}')`)
+    }
   })
 })

@@ -86,8 +86,8 @@ WebUI 存在的理由**不是**提供交易终端——**不做行情展示、�
 ## Brand Commitments
 
 - 产品名 **DZTrader**（`<title>` 与侧边栏品牌字均为此写法）
-- 品牌标识 `apps/webui/frontend/public/icons/builtin/DZ-Bolt.svg`（紫色圆角底 + 白色块状 T）—— 既有资产，不重新设计
-- 品牌色为紫色基底 `--bg-brand`，配套 `--brand-50` … `--brand-700` 色阶。用途被现有规则限定：**品牌标识、登录按钮、admin 角色徽章**；不用于普通按钮、开关、通用标签
+- 品牌标识 `apps/webui/frontend/public/icons/builtin/DZ-Bolt.svg`（单色：近白圆角底 + 近黑块状 T）—— 几何不变，沿用既有资产
+- 品牌色为中性单色 `--bg-brand`（浅 `#0F1115` / 深 `#F9FAFB`；无 violet、无 `--brand-*` 色阶）。用途被现有规则限定：**品牌标识、登录按钮、admin 角色徽章**；不用于普通按钮、开关、通用标签
 - 界面语言为**简体中文**；日志与异常文本按仓库约定为英文、小写开头
 
 ## Evidence on Hand

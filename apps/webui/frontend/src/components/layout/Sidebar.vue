@@ -651,7 +651,7 @@ function openAbout(): void {
 .sidebar-about-title {
   font-size: var(--font-size-48);
   font-weight: 700;
-  color: var(--brand-primary);
+  color: var(--text-brand);
 }
 
 .sidebar-about-subtitle {

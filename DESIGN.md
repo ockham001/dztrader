@@ -2,42 +2,51 @@
 name: DZTrader
 description: Quant trading operations console — dense, quiet, status-first
 colors:
-  ink-strongest: "#171717"
-  ink-secondary: "#404040"
-  ink-tertiary: "#737373"
-  ink-disabled: "#A1A1A1"
+  ink-strongest: "#0F1115"
+  ink-secondary: "#43454A"
+  ink-tertiary: "#61666B"
+  ink-disabled: "#81858C"
   paper-base: "#FFFFFF"
-  paper-secondary: "#F5F5F5"
-  paper-tertiary: "#E5E5E5"
-  ink-strongest-dark: "#E5E5E5"
-  ink-secondary-dark: "#A1A1A1"
-  paper-base-dark: "#171717"
-  paper-secondary-dark: "#262626"
-  paper-tertiary-dark: "#404040"
-  brand-violet: "#4B3FE3"
-  brand-violet-hover: "#6A6FFF"
-  brand-violet-active: "#3F31C6"
-  invert-light: "#262626"
-  invert-dark: "#E5E5E5"
-  overlay-l1: "rgba(115, 115, 115, 0.08)"
-  overlay-l2: "rgba(115, 115, 115, 0.12)"
-  overlay-l1-dark: "#d4d4d40a"
-  overlay-l2-dark: "#d4d4d40f"
+  paper-secondary: "#F5F7FA"
+  paper-tertiary: "#EBEEF2"
+  ink-strongest-dark: "#F9FAFB"
+  ink-secondary-dark: "#CFD3D8"
+  ink-tertiary-dark: "#ADB2B8"
+  ink-disabled-dark: "#81858C"
+  paper-base-dark: "#151517"
+  paper-secondary-dark: "#232324"
+  paper-tertiary-dark: "#353638"
+  brand-neutral: "#0F1115"
+  brand-neutral-hover: "#43454A"
+  brand-neutral-active: "#353638"
+  brand-neutral-dark: "#F9FAFB"
+  brand-neutral-hover-dark: "#EBEEF2"
+  brand-neutral-active-dark: "#CFD3D6"
+  invert-light: "#0F1115"
+  invert-dark: "#F9FAFB"
+  overlay-l1: "rgba(97, 102, 107, 0.08)"
+  overlay-l2: "rgba(97, 102, 107, 0.12)"
+  overlay-l1-dark: "#EBEEF20A"
+  overlay-l2-dark: "#EBEEF20F"
   on-invert-light: "#FFFFFF"
-  on-invert-dark: "#171717"
-  surface-card-light: "#F5F5F5"
-  surface-card-dark: "#262626"
-  surface-panel-light: "#F5F5F5"
-  surface-panel-dark: "#202020"
-  rise-crimson: "#D4543E"
-  fall-jade: "#2A9D5C"
-  status-success: "#15A877"
-  status-alert: "#FEA900"
-  status-warning: "#E27900"
-  status-error: "#E8463A"
-  status-primary: "#2F74FF"
-  focus-ring: "#171717"
-  focus-ring-dark: "#E5E5E5"
+  on-invert-dark: "#151517"
+  surface-card-light: "#F5F7FA"
+  surface-card-dark: "#232324"
+  surface-panel-light: "#F9FAFB"
+  surface-panel-dark: "#1B1B1C"
+  rise-crimson: "#C3432E"
+  rise-crimson-dark: "#ED6A53"
+  fall-jade: "#048145"
+  fall-jade-dark: "#4AB071"
+  status-success: "#22C55E"
+  status-alert: "#F59E0B"
+  status-warning: "#DD8629"
+  status-error: "#EC1313"
+  status-error-dark: "#F25A5A"
+  status-primary: "#4176E6"
+  status-primary-dark: "#7AAAFF"
+  focus-ring: "#0F1115"
+  focus-ring-dark: "#F9FAFB"
   contract-gold: "#B8860B"
   contract-gold-dark: "#D4A017"
 typography:
@@ -146,7 +155,7 @@ components:
     padding: "0 14px"
     height: "28px"
   button-brand:
-    backgroundColor: "{colors.brand-violet}"
+    backgroundColor: "{colors.brand-neutral}"
     textColor: "{colors.paper-base}"
     rounded: "{rounded.8}"
     padding: "0 14px"
@@ -205,32 +214,30 @@ Color is spent carefully and only on state. The chrome is achromatic on purpose 
 
 ## Colors
 
-A near-achromatic grey spine. Under ADR 0062 (Accepted; restarted for implementation by #1372), brand identity is also achromatic — `--bg-brand` takes DSH's `brand-primary` neutral pair — so the chromatic families allowed to speak are rise/fall (direction), the five status hues (process state), and the file-type icon exception (type recognition, not state — see The Achromatic Chrome Rule). A fourth family, contract gold, exists in the token file but has no consumers — see below.
-
-**Implementation status (#1372).** This section records the target rules of ADR 0062 without changing the ADR text. Token values, the single-colour logo asset, the YAML frontmatter of this file and the frontmatter test expectations still mirror the pre-#1372 `design-tokens.css` / `theme.css`; #1372 lands the token and asset changes and syncs the frontmatter together. Until then, read the frontmatter as the current token mirror, not as the target palette.
+A near-achromatic grey spine with DSH's slight cool-grey offset. Under ADR 0062 (landed in #1372), brand identity is also achromatic — `--bg-brand` takes DSH's `brand-primary` neutral pair — so the chromatic families allowed to speak are rise/fall (direction), the five status hues (process state), and the file-type icon exception (type recognition, not state — see The Achromatic Chrome Rule). A fourth family, contract gold, exists in the token file but has no consumers — see below.
 
 ### Primary
 
-- **Brand — neutral identity (ADR 0062 decision 1; target state; implementation ticket #1372, not yet landed):** `--bg-brand` = DSH `brand-primary`: light `#0F1115` / dark `#F9FAFB`; the foreground flips with the ground (light `#FFFFFF` / dark `#151517`). Identity is carried by contrast, not hue. The brand mark, the login submit button and the solid `admin` role badge use it; ordinary buttons, switches and tags never do (they use the ink scale, and control checked/on states are neutral ink too — see Switches). **Brand Violet (#4B3FE3) is retired**; its tokens remain in the pre-#1372 token file and frontmatter only until #1372 removes them. This restriction is what keeps the identity legible as a signal rather than as wallpaper.
-- **Logo (ADR 0062 decision 2; target state; implementation ticket #1372, not yet landed):** single-colour `DZ-Bolt.svg` — near-white ground with a near-black T. Geometry is unchanged (rounded square + block T); the violet gradient is removed.
+- **Brand — neutral identity (ADR 0062 decision 1; landed in #1372):** `--bg-brand` = DSH `brand-primary`: light `#0F1115` / dark `#F9FAFB`; the foreground flips with the ground (light `#FFFFFF` / dark `#151517`). Identity is carried by contrast, not hue. The brand mark, the login submit button and the solid `admin` role badge use it; ordinary buttons, switches and tags never use it *for identity* — checkboxes, radios, sliders and switches borrow the same neutral value for their checked/on ink without carrying brand meaning (see Switches). Brand Violet (#4B3FE3) is retired: no `--brand-*` scale remains in the token files. This restriction is what keeps the identity legible as a signal rather than as wallpaper.
+- **Logo (ADR 0062 decision 2; landed in #1372):** single-colour `DZ-Bolt.svg` — near-white ground with a near-black T. Geometry is unchanged (rounded square + block T); the violet gradient is removed.
 
 ### Secondary
 
-- **Rise / Fall (ADR 0062 decision 3; target state; implementation ticket #1372, not yet landed):** Direction of change. **Red is up, green is down** — Chinese futures convention, the inverse of the Western default. This is a domain invariant, not a palette preference, and the hue is unchanged; only lightness follows the theme: light rise `#C3432E` / fall `#048145`, dark rise `#ED6A53` / fall `#4AB071`. The pre-#1372 values (`#D4543E` / `#2A9D5C`, identical in both themes) are replaced by these theme-specific pairs. Applied to position deltas, trade side, and P&L; never to decoration.
-- **Status hues** (five families) — Success, Alert, Warning, Error, Primary: Process and connection state. #1372 aligns these to DSH's green / amber / red semantic-alias layer as part of ADR 0062 decision 1; the exact values are set by #1372 under the token/contrast gate (ADR 0062 gives no hexes for them, so none are invented here — the pre-#1372 `status-*` values live in `design-tokens.css`). Each ships a three-step surface ramp (`-surface-l1/l2/l3`) for tag and badge backgrounds, plus a separate `-on-surface` text step that darkens in light mode and lightens in dark mode so the label clears 4.5:1 on top of its own tinted ground. Note the ramps are not uniform: primary and success step 12/18/36% alpha, warning and error 12/16/36%, alert 14/20/36%.
+- **Rise / Fall (ADR 0062 decision 3; landed in #1372):** Direction of change. **Red is up, green is down** — Chinese futures convention, the inverse of the Western default. This is a domain invariant, not a palette preference, and the hue is unchanged; only lightness follows the theme: light rise `#C3432E` / fall `#048145`, dark rise `#ED6A53` / fall `#4AB071` (`--color-rise` / `--color-fall`, defined in all three theme blocks). Applied to position deltas, trade side, and P&L; never to decoration.
+- **Status hues** (five families) — Success, Alert, Warning, Error, Primary: Process and connection state, aligned to DSH's green / amber / red semantic-alias layer and the DeepSeek blue link family (ADR 0062 decision 1; landed in #1372). Default values (light / dark): success `#22C55E` / `#22C55E`, alert `#F59E0B` / `#F59E0B`, warning `#DD8629` / `#DD8629`, error `#EC1313` / `#F25A5A`, primary `#4176E6` / `#7AAAFF`. Each ships a three-step surface ramp (`-surface-l1/l2/l3`) for tag and badge backgrounds, plus a separate `-on-surface` text step that darkens in light mode and lightens in dark mode so the label clears 4.5:1 on top of its own tinted ground: light `#233C2C` / `#27241F` / `#27241F` / `#570C0C` / `#1D4FC4`, dark `#4ED17E` / `#F7AD31` / `#F7AD31` / `#F87171` / `#7FB0FF` (success / alert / warning / error / primary). Note the ramps are not uniform: primary and success step 12/18/36% alpha, warning and error 12/16/36%, alert 14/20/36%.
 - **Contract Gold** (`#B8860B` light / `#D4A017` dark): **Unused.** The token pair `--bg-contract-main` / `--text-on-contract-main` is defined with the stated intent of a main-contract badge, but no component consumes it and no such badge exists in the codebase. Recorded here so it is not mistaken for a live semantic color.
 
 ### Neutral
 
-Under #1372 the neutral spine takes on DSH's slight cool-grey offset (`neutral-bluish` rather than pure neutral). Three deliberate deviations from DSH are kept (ADR 0062 decision 4): (1) the light-mode text ramp shifts down one step (primary 1000 / secondary 750 / tertiary 700) so tertiary clears the 4.5:1 gate; (2) `--text-disabled` takes the `label-tertiary` step, not DSH's `label-dimmed`; (3) dark `--bg-card` takes `neutral-900`, not DSH's `card-fill` (`neutral-850`). The hexes quoted in the bullets below (and mirrored in the frontmatter) are the pre-#1372 baseline and are replaced together by #1372's token change.
+Under #1372 the neutral spine takes on DSH's slight cool-grey offset (`neutral-bluish` rather than pure neutral). Three deliberate deviations from DSH are kept (ADR 0062 decision 4): (1) the light-mode text ramp shifts down one step (primary 1000 / secondary 750 / tertiary 700) so tertiary clears the 4.5:1 gate; (2) `--text-disabled` takes the `label-tertiary` step, not DSH's `label-dimmed`; (3) dark `--bg-card` takes `neutral-900`, not DSH's `card-fill` (`neutral-850`).
 
-- **Ink Scale** (pre-#1372 baseline) — Strongest `#171717`, Secondary `#404040`, Tertiary `#737373`, Disabled `#A1A1A1` (light) and the inverse‑weighted set `#E5E5E5` / `#A1A1A1` / `#737373` / `#525252` (dark).
-- **Paper Scale** (pre-#1372 baseline) — Base `#FFFFFF`, Secondary `#F5F5F5`, Tertiary `#E5E5E5` (light); Base `#171717`, Secondary `#262626`, Tertiary `#404040` (dark).
+- **Ink Scale** — Strongest `#0F1115`, Secondary `#43454A`, Tertiary `#61666B`, Disabled `#81858C` (light) and the inverse‑weighted set `#F9FAFB` / `#CFD3D8` / `#ADB2B8` / `#81858C` (dark).
+- **Paper Scale** — Base `#FFFFFF`, Secondary `#F5F7FA`, Tertiary `#EBEEF2` (light); Base `#151517`, Secondary `#232324`, Tertiary `#353638` (dark).
 - **Overlay steps** — Four alpha levels (`l1` 8% → `l4` 20%) of a mid-grey, used for hover grounds, hover states, scrims, and input fills. They compose over any background, so one token works on both paper levels.
 
 ### Named Rules
 
-**The One Job Rule.** Every chromatic family has exactly one meaning. Violet is identity, crimson/jade is direction, the five status hues are process state. Gold is reserved for main-contract instruments but is currently unassigned — no component consumes it. Nothing decorative is ever allowed to borrow a family — the moment amber can mean "attention" *or* "accent", the amber cell stops working. **Liveness signals** (e.g. the resource monitor's host-strip pulse dot) answer one question — *is the sender still advancing data?* — judged by data age, not by WebSocket connection state and not by metric health; they may use success (data flowing) / warning (sender stopped). This is a *different fact* from metric health even though it shares the same hue family — never interchange the two meanings (see `GLOSSARY.md`「存活信号」). `-default` 6px graphic contrast on light surfaces is a known limitation tracked in #434 (redundant signal: the same fact is always in text). The ADR 0062 restart (#1372) moves identity off hue: brand violet is retired and identity is carried by contrast. File-type icons are the one further chromatic exception (see The Achromatic Chrome Rule) and still mean only what type of file it is — never status.
+**The One Job Rule.** Every chromatic family has exactly one meaning. Crimson/jade is direction, the five status hues are process state; identity is carried by contrast, not hue (ADR 0062) and never spends a family on decoration. Gold is reserved for main-contract instruments but is currently unassigned — no component consumes it. Nothing decorative is ever allowed to borrow a family — the moment amber can mean "attention" *or* "accent", the amber cell stops working. **Liveness signals** (e.g. the resource monitor's host-strip pulse dot) answer one question — *is the sender still advancing data?* — judged by data age, not by WebSocket connection state and not by metric health; they may use success (data flowing) / warning (sender stopped). This is a *different fact* from metric health even though it shares the same hue family — never interchange the two meanings (see `GLOSSARY.md`「存活信号」). `-default` 6px graphic contrast on light surfaces is a known limitation tracked in #434 (redundant signal: the same fact is always in text). File-type icons are the one further chromatic exception (see The Achromatic Chrome Rule) and still mean only what type of file it is — never status.
 
 **The Achromatic Chrome Rule.** Backgrounds, borders, text, icons, and every ordinary control are grey. If a surface needs to feel important, it gets weight or position — not hue. **File-type icons are the one chromatic exception:** they may use hue — Material Icon Theme's coloured file icons (#1374) — to express file type identification, never status; BIN / LOG / registered text badges and all monochrome UI icons (navigation, buttons, toolbars) stay as they are. Control checked / on states (switch, checkbox, radio, slider) are neutral ink, not a hue — a switch's on state is no longer green. Apart from rise/fall, the five status hues and these file-type icons, no interface chrome carries colour.
 
@@ -319,13 +326,13 @@ Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
 ```
 
 - **`:focus-visible`, never `:focus`.** `:focus-visible` is what keeps mouse clicks on buttons and links from drawing a ring (measured: after clicking any button, `outline-style` stays `none`). `:focus` remains free for *non-ring* feedback — a field's border stepping to a darker border token — which is exactly the difference the two pseudo-classes are for. Note that text inputs, textareas and selects match `:focus-visible` even on a mouse click: the spec defines it that way because a clicked text field always needs its caret visible, and the UA draws a ring there too on a page with no author styles. Clicking into a field showing its ring is baseline browser behaviour, not a regression.
-- **2px solid ink, not a tinted border.** `--border-focus` is the ink-strongest colour (`#171717` light / `#e5e5e5` dark), not a border token: the 12%/18% greys used for hairlines score 1.16–1.57:1 against paper, far below the 3:1 WCAG 1.4.11 asks of non-text indicators. The ring is held to the text minimum (4.5:1) instead, and is contrast-tested in `tokenContrast.spec.ts` (`focus-ring-on-*`).
+- **2px solid ink, not a tinted border.** `--border-focus` is the ink-strongest colour (`#0F1115` light / `#F9FAFB` dark), not a border token: the 12%/18% greys used for hairlines score 1.16–1.57:1 against paper, far below the 3:1 WCAG 1.4.11 asks of non-text indicators. The ring is held to the text minimum (4.5:1) instead, and is contrast-tested in `tokenContrast.spec.ts` (`focus-ring-on-*`).
 - **`outline`, not `box-shadow` or `border`.** Outline takes no space in the box model, so drawing it cannot move layout, and it follows the element's radius (Chrome 94+).
-- **`outline-offset: 2px` — the ring sits *outside* the box.** The offset buys a gutter of paper between the control and its ring, so the ring reads as a ring rather than as a second border. It also decides *what the ring is seen against*: the ring's background becomes the page, which is why the 4.5:1 minimum holds everywhere. Drawing it *inside* was tried and rejected — inward, the ring lies on the control's own fill, measuring 1.18:1 on `.ds-btn--primary` in light and 1.00:1 in dark (it vanishes), 2.66:1 on a checked `.ds-check__box` and 2.42:1 on a dark checked switch. That is worse than the hairline-border defect this system replaces.
+- **`outline-offset: 2px` — the ring sits *outside* the box.** The offset buys a gutter of paper between the control and its ring, so the ring reads as a ring rather than as a second border. It also decides *what the ring is seen against*: the ring's background becomes the page, which is why the 4.5:1 minimum holds everywhere. Drawing it *inside* was tried and rejected — inward, the ring lies on the control's own fill and vanishes: `.ds-btn--primary` / `.ds-btn--brand`, a checked `.ds-check__box` and the switch's on state all resolve to the same neutral value as the ring (`#0F1115` light / `#F9FAFB` dark, 1:1). That is worse than the hairline-border defect this system replaces.
 - **Outward rings get clipped by `overflow` ancestors, so the clip sites are fixed, not the ring.** A full tab sweep (9 pages × light/dark, 654 focus stops) found 46 clipped stops before the fixes and 14 after — every remaining one is *inside* a scroll content area, which is scroll semantics (content scrolled out of view is not visible), not a ring defect. The two real sites: `.sidebar-nav-scroll` gets padding equal to the ring's overhang with an equal negative margin (layout-neutral, measured identical content box), and the two topbar icon buttons inset their ring because they sit 1.5px from the viewport top.
 - **Two places draw their own copy, and they use the same tokens:** the self-drawn check/radio/switch controls paint the ring on their *visual box* via the adjacent-sibling selector (the real `<input>` is a 1×1 clipped proxy), and `.ds-input` paints it on its wrapper via `:has(input:focus-visible)` (with a `:focus-within` fallback behind `@supports`). Neither invents a colour.
 - **Never `outline: none` without a replacement.** `dz/focus-ring` (stylelint, error) fails any rule that kills the ring unless it carries `/* dz-focus-ring-ok: <reason> */`. The only standing exemption is `.ds-input input`, whose ring lives on the wrapper one line above.
-- **Inset is the exception, and it is pinned.** Four selectors invert the offset, in two kinds. (1) Two topbar icon buttons (`outline-offset: calc(-1 * var(--spacer-2))`): they sit 1.5px from the viewport top, so an outward ring's upper arc falls under the workspace's `overflow: hidden` and renders as an open `[`. Inset costs them nothing because their background is transparent, so the ring still reads against the topbar's paper ground (17.93:1 light / 14.23:1 dark). (2) Two table row selectors — the order rows in the dashboard panel (`dashboard.css`) and in the trading-data tab (`OrdersTab.vue`), both `outline-offset: -2px`: rows sit inside table/virtual-scroller `overflow: hidden` containers, so an outward ring is clipped into an open bracket. They are content rows on the table's own ground, not dark-filled controls, so the ring still reads against the page (14.23–17.93:1 light / 8.23–14.23:1 dark). In both kinds only the **offset** is redeclared — colour and width still come from the one global rule. `focusRing.spec.ts` pins the list selector by selector — adding another inset ring, for instance on a dark-filled control, fails the suite.
+- **Inset is the exception, and it is pinned.** Four selectors invert the offset, in two kinds. (1) Two topbar icon buttons (`outline-offset: calc(-1 * var(--spacer-2))`): they sit 1.5px from the viewport top, so an outward ring's upper arc falls under the workspace's `overflow: hidden` and renders as an open `[`. Inset costs them nothing because their background is transparent, so the ring still reads against the topbar's paper ground (18.90:1 light / 17.45:1 dark). (2) Two table row selectors — the order rows in the dashboard panel (`dashboard.css`) and in the trading-data tab (`OrdersTab.vue`), both `outline-offset: -2px`: rows sit inside table/virtual-scroller `overflow: hidden` containers, so an outward ring is clipped into an open bracket. They are content rows on the table's own ground, not dark-filled controls, so the ring still reads against the page (16.24–18.90:1 light / 11.57–17.45:1 dark). In both kinds only the **offset** is redeclared — colour and width still come from the one global rule. `focusRing.spec.ts` pins the list selector by selector — adding another inset ring, for instance on a dark-filled control, fails the suite.
 - **Focusable containers** that are only reachable programmatically (`<main tabindex="-1">`, modal focus traps) keep the global ring. `.app-shell__main` alone overrides `outline-offset` to `-2px` so that focusing the whole `<main>` hugs the viewport edge instead of framing the entire page; it changes only the offset — colour and width still come from the one global rule.
 
 ### Named Rules
@@ -339,10 +346,10 @@ Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
 ### Buttons
 
 - **Shape:** 8px radius, three fixed heights — 24px (`--sm`), 28px (`--md`, the default), 32px (`--lg`). Horizontal padding 10/14/18px by size. Never sized by content.
-- **Primary:** Inverted ink — dark fill on light mode, light fill on dark mode. This is the confirmation action. Notably *not* brand violet.
+- **Primary:** Inverted ink — dark fill on light mode, light fill on dark mode, via `--bg-invert`. This is the confirmation action. It is token-distinct from the brand identity fill (`--bg-brand`), though after ADR 0062 both resolve to the same neutral extremes; the primary button carries no brand meaning.
 - **Secondary:** Overlay-l1 ground with a hairline border; hover steps to l2.
 - **Tertiary / Ghost:** Transparent until hover, then overlay-l2.
-- **Brand:** Neutral identity fill — `--bg-brand` (DSH `brand-primary`: near-black light `#0F1115` / near-white dark `#F9FAFB`) with a foreground that flips with the ground; used once per screen at most (the login submit). Brand violet is retired (#1372).
+- **Brand:** Neutral identity fill — `--bg-brand` (DSH `brand-primary`: near-black light `#0F1115` / near-white dark `#F9FAFB`) with a foreground that flips with the ground (`--text-onbrand`: light `#FFFFFF` / dark `#151517`); used once per screen at most (the login submit). It carries identity, not affordance (ADR 0062; landed in #1372).
 - **Danger / Danger Subtle / Warning:** Status-error and status-warning fills, or their `-surface` tint for the subtle variant.
 - **Hover / Focus:** Background and border-color transitions at 120ms. No transform, no shadow growth.
 - **Disabled:** Primary swaps to `--text-oninvert-disabled`, a dedicated token that exists specifically because the generic disabled grey is the same value as the disabled ground in dark mode and produced invisible text.
@@ -350,12 +357,12 @@ Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
 ### Chips / Tags
 
 - **Style:** 22px tall, 8px radius, overlay-l2 ground with a hairline border, 12px label.
-- **State:** The tinted variants (`--success`, `--warning`, `--danger`, `--brand`) swap the ground to a status `-surface` ramp and the label to the matching `-on-surface` step; after #1372 the `brand` variant is neutral identity (grey-white), not violet (ADR 0062). The neutral variant uses a white overlay rather than grey in both themes.
+- **State:** The tinted variants (`--success`, `--warning`, `--danger`, `--brand`) swap the ground to a status `-surface` ramp and the label to the matching `-on-surface` step; the `brand` variant is neutral identity (`--bg-brand-popup` / `--text-brand`), not a hue (ADR 0062). The neutral variant uses a white overlay rather than grey in both themes.
 
 ### Cards / Panels
 
 - **Corner Style:** 12px.
-- **Background:** `--bg-base-secondary` for cards; dashboard panels use `--bg-card`, which differs from it (light `#F5F5F5` vs `#F5F5F5` — same; dark `#202020` vs `#262626` — panels are *darker* than cards).
+- **Background:** `--bg-base-secondary` for cards; dashboard panels use `--bg-card`, which differs from it (light panel `#F9FAFB` vs card `#F5F7FA` — panels are *lighter* than cards; dark panel `#1B1B1C` vs card `#232324` — panels are *darker* than cards).
 - **Shadow Strategy:** See Elevation — edge shadow on panels, none on static cards.
 - **Border:** 1px hairline.
 - **Internal Padding:** 24px for cards. Panels draw per-region padding from {0, 1, 4, 6, 10, 14, 18}px; the header row is `padding: var(--spacer-8) var(--spacer-16)` — which resolves to **10px / 18px**, not 8/16 — followed by a hairline separator.
@@ -438,7 +445,7 @@ File-type icons are the one chromatic exception in the chrome (see The Achromati
 ### Notifications (toasts)
 
 - **Nature:** A bottom-right stack that never blocks input — `z-index: 9999`, pointer events only on the cards themselves. Entries with `duration = 0` are *persistent* (no auto-dismiss) but are **visually identical** to transient ones: how long a card stays is not a visual property (ADR 0060 决策 3). Two independent capacity quotas (ADR 0063): up to 3 transient cards (extra ones queue), and up to 3 persistent cards (a fourth closes the oldest — persistent cards only leave on manual close, so queueing them would mean never showing them).
-- **Surface:** `--bg-elevated` (opaque; light `#FFFFFF`, dark `#2A2A2A` — a step above `--bg-base-secondary`), 1px `--border-neutral-l2`, `--shadow-overlay`, `--radius-12` (the container step of the 8-and-12 rule).
+- **Surface:** `--bg-elevated` (opaque; light `#FFFFFF`, dark `#2C2C2E` — a step above `--bg-base-secondary`), 1px `--border-neutral-l2`, `--shadow-overlay`, `--radius-12` (the container step of the 8-and-12 rule).
 - **Geometry:** `min(360px, calc(100vw - 2 * var(--spacer-20)))` wide at every level, so a stack reads as one object rather than a pile of differently sized fragments; 24px from the right and bottom edges; 10px between cards; 12px padding (14px on the icon edge); 16px icon; 20px close button.
 - **Severity is the icon, never the skin:** success `check`, info `info`, warning `warning_line`, error `Error`, tinted with the matching `--status-*-default`. Body, border, and text are identical at all four levels. A tinted variant per level would be four components pretending to be one, and a hue that carries meaning only as a ground disappears in greyscale — the icon's shape survives.
 - **No countdown bar:** a coloured edge that encodes both severity and remaining time does two jobs badly (The One Job Rule), and it was the only continuously moving element on the page. Auto-dismiss timing is conveyed by hover/focus pausing the timer, not by a shrinking line.
@@ -483,7 +490,7 @@ The binary write control for "this group is on or off" (`SyncSwitch`). It is a c
 
 - **Sizes:** 36×20 standard; 28×16 `sm` for card-internal controls (`size="sm"`) — the standard switch is too heavy inside a card header. Never sized by content. The thumb is 16px / 12px and travels to the far end of the track when on.
 - **Semantics — non-optimistic, always:** the caller does not flip the value when the click arrives. The click emits the *requested* value, the thumb stays where it was, and a pending spinner replaces it until the server confirms — only then does the authoritative state arrive through `modelValue`. A failed write leaves the switch in its old position; the rollback is the absence of a change, never a second animation. Never turn this into an optimistic toggle: a switch that moves first and returns later makes the operator believe a write happened.
-- **State colours (neutral ink; ADR 0062 + spec #1366, target state; implementation ticket #1372, not yet landed):** off is `--bg-overlay-l3` ground with a `--border-neutral-l1` border; on sets both to **neutral ink** — the success green (`--status-success-default`) is retired for the switch's on state. The neutral ink is the same DSH `brand-primary` value `--bg-brand` carries after #1372; #1372 owns the exact token. The thumb is `--bg-base-default`, stepping to `--special-white` when on. Pending swaps the filled thumb for a 2px ring (trimmed `--bg-overlay-l3` with a `--icon-secondary` top edge, spinning) and disables pointer events — the ground keeps the last **confirmed** state, so "waiting" never reads as "changed". The non-optimistic waiting semantics are preserved unchanged: a click does not flip the value, a spinner shows while waiting, only server confirmation flips it, and a failure or timeout leaves the old state.
+- **State colours (neutral ink; ADR 0062 + spec #1366, landed in #1372):** off is `--bg-overlay-l3` ground with a `--border-neutral-l1` border; on sets both to **neutral ink** — `--bg-brand` (light `#0F1115` / dark `#F9FAFB`); the success green (`--status-success-default`) is no longer the switch's on state. The thumb is `--special-white` when off and `--bg-base-default` when on. Pending swaps the filled thumb for a 2px ring (trimmed `--bg-overlay-l3` with a `--icon-secondary` top edge, spinning) and disables pointer events — the ground keeps the last **confirmed** state, so "waiting" never reads as "changed". The non-optimistic waiting semantics are preserved unchanged: a click does not flip the value, a spinner shows while waiting, only server confirmation flips it, and a failure or timeout leaves the old state.
 - **Never the only indication:** the switch is a pure graphic, so the surrounding interface owns the words. New call sites must render the state as text beside it (`已启用` / `未启用`) and pass `label` so the `<input>` gets an accessible name; colour alone is not a state report. A couple of older call sites (the monitor view's 显示全部网卡 switch, user management's 登录失败锁定) still lean on the switch alone for state — a known gap to close when those surfaces are next touched, not the pattern to copy.
 - **Disabled:** `cursor: not-allowed` plus 0.5 opacity on the whole label, and the `disabled` attribute on the `<input>` so assistive technology reports it. A read-only (non-admin) switch must carry a visible reason — a disabled switch with no explanation is the same defect as a disabled button with no explanation.
 - **Focus and touch:** the focus ring is drawn on `.ds-switch__track` (the 1×1 clipped input cannot show one) with the global ring tokens and a 2px offset — an *outer* ring, because the on-state neutral-ink track and the ink ring fall below 3:1. Under `pointer: coarse` the control keeps its visual size and gains a transparent 44×44 hit area; stretching the capsule with `min-height` would deform it.
@@ -601,7 +608,7 @@ The dialog's second action — "cancel and re-report at a new price" — is the 
 - **Do** spend colour only on rise/fall, the five status hues and file-type icons; keep all other chrome — including checked and on control states — neutral ink.
 
 ### Don't:
-- **Don't** use brand violet for ordinary buttons, switches, or tags — it is identity, not affordance.
+- **Don't** use the brand neutral identity fill for ordinary buttons, switches, or tags — it is identity, not affordance.
 - **Don't** flip rise/fall to the Western convention. Red is up.
 - **Don't** add an icon or hue to a surface that is merely important; use weight or position.
 - **Don't** enlarge type past 32px inside the app shell to signal importance.

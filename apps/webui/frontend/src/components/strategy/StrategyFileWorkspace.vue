@@ -1966,7 +1966,7 @@ onBeforeUnmount(() => {
 }
 
 .strategy-file-workspace__tab-item.is-active {
-  border-bottom-color: var(--brand-500);
+  border-bottom-color: var(--border-brand);
   background: var(--bg-base-secondary);
 }
 
