@@ -28,7 +28,7 @@ ls "$BASE"        # 每个目录一个会话（含主会话与子代理会话）
 ```
 
 - **worktree 内不要按 `pwd -P` 推导**：worktree 的 `pwd -P` 是 `.agents/worktrees/<branch>`，推出的 `--data-projects-dztrader-.agents-worktrees-<branch>--` 通常不存在，`--session` 会报 `session file not found`（#1386 实测）；会话日志仍在主仓 cwd 的 `--data-projects-dztrader--` 下。用上面的主仓根公式（代码块里的 `git rev-parse --git-common-dir` 父目录）或直接给主仓绝对路径；若确有以 worktree cwd 启动的会话，`~/.dsh/sessions/` 下会另有一份 worktree 键目录，用 `ls ~/.dsh/sessions | grep <worktree 关键词>` 确认。
-- **`--session <主仓会话文件>` 在 worktree 里可直接用，`--map --children <SID>` 也不依赖 cwd**：`retro_extract.py` 的会话根依次尝试 cwd、`git-common-dir` 的父目录、`--show-toplevel`（worktree 内通常落到主仓根），`--map` / `--latest` / `--all` 直接可跑；`--session` 只认传入的路径、不会回退，故传主仓会话文件绝对路径（`$BASE/session-<id>/session.v4.jsonl.zstd` 或 `$BASE/<uuid>/session.v4.jsonl.zstd`，目录形态见下）。**不会自动回退的只有手拼的 `BASE` 与 `--session` 路径**——worktree 内一律用上面的主仓根公式或主仓绝对路径。
+- **`--session <主仓会话文件>` 在 worktree 里可直接用；`--map --children <SID>` 在 worktree 键目录不存在时自动回退主仓根**：`retro_extract.py` 的会话根依次尝试 cwd、`git-common-dir` 的父目录、`--show-toplevel`，取首个有 `session-*` 的目录（worktree 内 cwd 键目录通常不存在，故落到主仓根；若上文所述 worktree 键目录存在，则以 cwd 的键目录为准）；`--map` / `--latest` / `--all` 走这个回退；`--session` 只认传入的路径、不会回退，故传主仓会话文件绝对路径（`$BASE/session-<id>/session.v4.jsonl.zstd` 或 `$BASE/<uuid>/session.v4.jsonl.zstd`，目录形态见下）。**不会自动回退的只有手拼的 `BASE` 与 `--session` 路径**——worktree 内一律用上面的主仓根公式或主仓绝对路径。
 - **按主仓根现场推导，不要手抄旧路径**：仓库目录换过 cwd，旧 cwd 的会话目录（如 `--home-ockham-projects-dztrader--`）可能仍在磁盘上、与新目录并存；按旧绝对路径手抄不会报错，只会静默读到旧会话、漏掉当前目录的新会话。
 - 同一 cwd 的会话共享一个父目录，**目录名两种形态并存，但前缀不是判据**——判据是 `session` 首事件的顶层字段（`origin` / `parentSession` / `delegationDepth`，见 §2；数量随会话增长而漂移，这里不写死）：
 
@@ -156,7 +156,7 @@ python3 scripts/retro_extract.py --session "$BASE/session-<session-id>/session.v
 
 **数据判据（下次别把 span 当耗时）**：会话的 `span = max(time) − min(time)` 包含轮间空档与人工应答，**不等于审查/执行耗时**——107 个带时间盒子会话的实测里，span 相对首轮墙钟会高估 **2.4×**。判据是**首轮墙钟**（`turn 1` 的 `turn_wall`）或 `--decompose` 的四分类，不是日志首尾差。
 
-读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）；**同一规则覆盖所有 >200 行的 `docs/` 文档**（`docs/agents/flaky-tests.md` 已约 73 KB 且无编号节，按标题 `规则` / `登记表` 切）：
+读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）；**同一规则覆盖所有 >200 行的 `docs/` 文档，以及体积大 / 长行多的文档**（`docs/agents/flaky-tests.md` 仅 95 行但约 73 KB 且无编号节，按标题 `规则` / `登记表` 切）：
 
 ```bash
 python3 scripts/contract_slice.py sysmon §2.9              # 切一节（默认不含子节）
