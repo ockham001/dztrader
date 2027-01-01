@@ -133,32 +133,36 @@ class MaskedFailureLineTest(unittest.TestCase):
             "FAILED",
         )
 
-    def test_hand_poll_metric_counts_only_real_gh_calls(self) -> None:
+    def test_hand_poll_endpoint_detection_counts_only_real_gh_calls(self) -> None:
         # #676：旧口径把 URL、引文、复盘分析命令都算成轮询（#656 报 19 实为 5，#659 报 1 实为 0）。
+        # #1386 起「是否算轮询」由 HandPollMetricTest 与端到端夹具判，这里只锁端点原样识别
+        # （`command patterns` 的原始统计口径不变）。
         self.assertEqual(
-            retro_extract.hand_poll_kinds("cd repo && gh run list --branch main --limit 5"),
+            retro_extract.hand_poll_endpoint_kinds("cd repo && gh run list --branch main --limit 5"),
             ["gh run list"],
         )
         self.assertEqual(
-            retro_extract.hand_poll_kinds("gh pr checks 672"), ["gh pr checks"]
+            retro_extract.hand_poll_endpoint_kinds("gh pr checks 672"), ["gh pr checks"]
         )
         self.assertEqual(
-            retro_extract.hand_poll_kinds(
+            retro_extract.hand_poll_endpoint_kinds(
                 "gh api repos/o/r/actions/runs/47771334860/jobs --jq '.[]'"
             ),
             ["gh api actions/runs"],
         )
         # URL / 引文 / description 里的字样不算。
         self.assertEqual(
-            retro_extract.hand_poll_kinds(
+            retro_extract.hand_poll_endpoint_kinds(
                 'echo "https://github.com/ockham001/dztrader/actions/runs/47771334860/job/1"'
             ),
             [],
         )
         self.assertEqual(
-            retro_extract.hand_poll_kinds('grep -n "gh run view" AGENTS.md'), []
+            retro_extract.hand_poll_endpoint_kinds('grep -n "gh run view" AGENTS.md'), []
         )
-        self.assertEqual(retro_extract.hand_poll_kinds("cat docs/agents/retro-evidence.md"), [])
+        self.assertEqual(
+            retro_extract.hand_poll_endpoint_kinds("cat docs/agents/retro-evidence.md"), []
+        )
 
     def test_selftest_command_is_not_a_failure(self) -> None:
         # #413 digest 3/3 条都是 `review_marker.py --selftest` 的预期拒绝输出。
@@ -382,6 +386,95 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
                 self.assertFalse(retro_extract.is_read_only_command(command))
 
 
+class HandPollMetricTest(unittest.TestCase):
+    """手写 CI 轮询口径（#618/#676/#1386）：一次性元数据查询不计，真实轮询仍计。"""
+
+    def test_one_shot_run_view_metadata_is_not_polling(self) -> None:
+        # #1386：本会话那条一次性 `gh run view <id> --json ...` 不是等 CI 的轮询。
+        command = (
+            "gh run view 53091155865 --json "
+            "headSha,headBranch,displayTitle,event,createdAt,conclusion --jq '.headSha'"
+        )
+        self.assertEqual(retro_extract.hand_poll_kinds(command), [])
+        # #676 的端点识别仍保留它（command patterns 里的原始统计不变）。
+        self.assertEqual(
+            retro_extract.hand_poll_endpoint_kinds(command), ["gh run view"]
+        )
+
+    def test_real_polling_forms_are_still_counted(self) -> None:
+        # issue #1386 列出的四种「仍计」形态。
+        cases = (
+            (
+                "for i in 1 2 3; do gh run view 123 --json status; done",
+                ["gh run view"],
+            ),
+            ("gh run view 123 --log", ["gh run view"]),
+            (
+                "for i in 1 2 3; do gh pr checks 42; done",
+                ["gh pr checks"],
+            ),
+            (
+                "gh api repos/o/r/actions/runs/1/jobs --jq '.[]'",
+                ["gh api actions/runs"],
+            ),
+        )
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(retro_extract.hand_poll_kinds(command), expected)
+
+    def test_polling_evidence_forms(self) -> None:
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --json status; sleep 15"),
+            ["gh run view"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --watch --json status"),
+            ["gh run view"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --log-failed"),
+            ["gh run view"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds(
+                "while true; do gh run view 1 --json status; done"
+            ),
+            ["gh run view"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh run view 1 --json status; gh run view 2 --json status"),
+            ["gh run view", "gh run view"],
+        )
+        # 前缀相似旗标不是轮询证据（`--log-file` / `--watch-extra`）。
+        self.assertEqual(retro_extract.hand_poll_kinds("gh run view 1 --log-file"), [])
+        self.assertEqual(retro_extract.hand_poll_kinds("gh run view 1 --watch-extra"), [])
+
+    def test_one_shot_snapshots_do_not_count_as_polling(self) -> None:
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("cd repo && gh run list --branch main --limit 5"),
+            [],
+        )
+        self.assertEqual(retro_extract.hand_poll_kinds("gh pr checks 672"), [])
+        # URL / 引文 / description 里的字样不算。
+        self.assertEqual(
+            retro_extract.hand_poll_kinds(
+                'echo "https://github.com/ockham001/dztrader/actions/runs/47771334860/job/1"'
+            ),
+            [],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds('grep -n "gh run view" AGENTS.md'), []
+        )
+        self.assertEqual(retro_extract.hand_poll_kinds("cat docs/agents/retro-evidence.md"), [])
+
+    def test_session_repeat_promotes_one_shot_queries(self) -> None:
+        command = "gh run view 53091155865 --json status"
+        self.assertEqual(
+            retro_extract.hand_poll_kinds(command, session_repeat=True),
+            ["gh run view"],
+        )
+
+
 class SessionLogTestBase(unittest.TestCase):
     """把事件列表压成 `session.v4.jsonl.zstd` 的公共夹具（需要 zstd CLI）。"""
 
@@ -514,9 +607,8 @@ class ExtractMaskedFailuresTest(SessionLogTestBase):
         self.assertIn("FAILED new_code_test", masked)
 
     def test_hand_written_ci_polling_is_counted_against_wait_ci(self) -> None:
-        # #618：「等 CI 只允许 wait-ci.sh」需要可量化指标。手写轮询形态按查询端点计
-        # （`actions/runs` / `gh run view` / `gh run list` / `gh pr checks`），与 wait-ci
-        # 次数并排打印，比值就是下一轮复盘的判据。
+        # #618：「等 CI 只允许 wait-ci.sh」需要可量化指标。本会话有 4 个 CI 端点命令
+        # （含 sleep 与同会话反复调用），按 #1386 口径全部计入；与 wait-ci 次数并排打印。
         session = self._write_session(
             [
                 {"type": "session", "data": {}},
@@ -538,6 +630,72 @@ class ExtractMaskedFailuresTest(SessionLogTestBase):
             digest,
             digest,
         )
+
+    def test_hand_written_ci_polling_excludes_one_shot_metadata_query(self) -> None:
+        # #1386：一次性 `gh run view <id> --json ...` 元数据查询不进轮询计数；
+        # command patterns 仍保留端点原始计数（digest 其它小节不变）。
+        session = self._write_session(
+            [
+                {"type": "session", "data": {}},
+                self._call(
+                    "c1",
+                    "bash",
+                    "gh run view 53091155865 --json "
+                    "headSha,headBranch,displayTitle,event,createdAt,conclusion "
+                    "--jq '.headSha'",
+                ),
+                self._result("c1", "abc123\n"),
+                self._call("c2", "bash", "./scripts/wait-ci.sh --pr 619 --status"),
+                self._result("c2", "wait-ci: PR #619 checks all pass\n"),
+            ]
+        )
+        digest = retro_extract.extract(session)
+        self.assertIn("- hand-written CI polling: 0 (wait-ci calls: 1)", digest, digest)
+        self.assertIn("'gh run view': 1", digest, digest)
+
+    def test_hand_written_ci_polling_counts_real_polling_forms(self) -> None:
+        # issue #1386 的四种「仍计」形态各自在单命令会话里独立命中（不靠会话重复兜底）。
+        commands = (
+            "for i in 1 2 3; do gh run view 123 --json status; done",
+            "gh run view 123 --log",
+            "for i in 1 2 3; do gh pr checks 42; done",
+            "gh api repos/o/r/actions/runs/1/jobs --jq '.[]'",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                session = self._write_session(
+                    [
+                        {"type": "session", "data": {}},
+                        self._call("c1", "bash", command),
+                        self._result("c1", "ok\n"),
+                    ]
+                )
+                digest = retro_extract.extract(session)
+                self.assertIn(
+                    "- hand-written CI polling: 1 (wait-ci calls: 0)", digest, digest
+                )
+
+    def test_hand_written_ci_polling_counts_session_repeats(self) -> None:
+        # 同一会话内 ≥2 个 CI 端点命令（同命令 ≥2 次亦然）按反复调用计入。
+        one_shot = "gh run view 53091155865 --json headSha"
+        for commands in (
+            (one_shot, one_shot),
+            (one_shot, "gh run list --branch main --limit 5"),
+        ):
+            with self.subTest(commands=commands):
+                session = self._write_session(
+                    [
+                        {"type": "session", "data": {}},
+                        self._call("c1", "bash", commands[0]),
+                        self._result("c1", "abc\n"),
+                        self._call("c2", "bash", commands[1]),
+                        self._result("c2", "def\n"),
+                    ]
+                )
+                digest = retro_extract.extract(session)
+                self.assertIn(
+                    "- hand-written CI polling: 2 (wait-ci calls: 0)", digest, digest
+                )
 
 
 def _event(kind: str, time_ms: int, **data) -> dict:
