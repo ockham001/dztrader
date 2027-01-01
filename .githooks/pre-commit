@@ -8,7 +8,7 @@
 #      没有构建树，见下方 #711 段；自动发现取根副本与 build/*/*/*/compile_commands.json
 #      中 mtime 最新的一份，见 scripts/check_include_hygiene.py 的 find_compile_commands()）
 #   - apps/、libs/ 或 strategies/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
-#   - docs/、根文档，或代码扫描根（apps/、libs/、strategies/、scripts/、cmake/、.github/
+#   - docs/、根文档与 .opencode/skills/，或代码扫描根（apps/、libs/、strategies/、scripts/、cmake/、.github/
 #     与根构建/配置文件 CMakeLists.txt / CMakePresets.json / conanfile.py / package.json，
 #     以 scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES 为准；
 #     含 staged 删除的代码路径；`git mv` 移出扫描根经 --no-renames 按删除路径触发）：
@@ -170,7 +170,8 @@ for f in "${staged[@]}"; do
         strategies/*) need_log=1 ;;
     esac
     case "$f" in
-        docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
+        docs/*|.opencode/skills/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|\
+        THIRD_PARTY_NOTICES.md) need_docs=1 ;;
         *) if is_docs_scan_path "$f"; then need_docs=1; fi ;;
     esac
     case "$f" in

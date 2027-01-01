@@ -21,9 +21,9 @@ description: 改帧号/帧头布局/JSON payload schema/WS 或 REST 协议/跨�
 1. 读 `docs/frame_contracts/general.md`（总则）与相关主题契约；确认改动落在哪几份契约。
 2. 修改契约文档：按 general §11.1 模板与 §11.2 锚点规则；引用一律《帧契约：\<主题\>》§N。
 3. 按 general §11.3 六项同步清单逐项落地（细节以 §11.3 为准，本节不复制）：
-   platform 头文件类型与校验 → 帧号/帧头登记 → dzweb 领域服务 → 前端 → 单测 + `frame_types` 测试 → WS/REST 契约映射表。
+   platform 头文件类型与校验 → 帧号/帧头登记 → dzweb 领域服务 → 前端 → 单测 + `frame_types_test` 测试 → WS/REST 契约映射表。
 4. 新增主题契约时，更新 `docs/frame_contracts/README.md` 目录地图。
-5. 跑测试：`./scripts/test.sh`（至少覆盖 `frame_types` 与相关模块）。
+5. 跑测试：`./scripts/test.sh`（至少覆盖 `frame_types_test` 与相关模块）。
 6. 契约与实现随同小步提交；提交信息写明契约面。
 
 ## 完成判据
