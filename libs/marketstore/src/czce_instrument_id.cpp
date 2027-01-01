@@ -20,7 +20,7 @@
  * （#820/#821）复用同一份规则（ADR 0082 决策 1）。
  *
  * 哨兵与空值语义统一走 `instruments_internal`（与写端编码 / 导入应用共用一份实现，
- * 不另写第三套）：日期列在库里是 TEXT 哨兵、`InstrumentRecord` 里是 `DzDate` 天数。
+ * 不另写第三套）：日期列在库里是 TEXT 哨兵、`InstrumentRecord` 里是 `dztrader::Date` 天数。
  */
 #include <dztrader/marketstore/czce_instrument_id.h>
 
@@ -30,7 +30,7 @@
 #include <string>
 #include <string_view>
 
-#include <dztrader/date_time/date.h>  // Date（从 DzDate 天数取到期年）
+#include <dztrader/date_time/date.h>  // Date（从 dztrader::Date 天数取到期年）
 
 #include "instruments_internal.h"  // is_empty_date_days / kLastTradeDateNaDays / kNotDelistedNaDays
 
@@ -137,7 +137,7 @@ struct ExpiryCheck {
 /// 按契约 §5.1 第 1 条判定「已到期 + 冻结窗口」，并给出改写用的到期年。
 ///
 /// @param last_trade_date 参与判定的最后交易日（期货 = 自身；期权 = 标的，由调用方解析）
-/// @param import_date_days 导入执行日（`DzDate` 天数；「已到期」= 严格早于该日）
+/// @param import_date_days 导入执行日（`dztrader::Date` 天数；「已到期」= 严格早于该日）
 ExpiryCheck check_expiry(std::int32_t last_trade_date, std::int32_t import_date_days) noexcept {
     // 两个「无到期日 / 未退市」哨兵都不算「已到期」，必不改写、原样接受：`9999-12-31` 是
     // 平台 B 类「无限制」哨兵（契约 §4.1），`2038-01-01` 是提供商侧的「未退市」哨兵

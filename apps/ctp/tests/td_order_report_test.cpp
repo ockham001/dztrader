@@ -34,9 +34,10 @@
 #include <string>
 #include <vector>
 
-#include <dztrader/core/core_struct.h>  // DzOrderReq
-#include <dztrader/shm/frame_view.h>    // shm::FrameView
-#include <dztrader/struct.h>            // DzOrderReport / DzTradeReport / DzPositionInfo
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq
+#include <dztrader/platform/strategy_identity.h>
+#include <dztrader/shm/frame_view.h>  // shm::FrameView
+#include <dztrader/structs.h>  // dztrader::OrderReport / dztrader::TradeReport / dztrader::PositionInfo
 
 #include "td_scenario_fixture.h"
 
@@ -163,11 +164,11 @@ protected:
     }
 
     /// 一条合法的限价单（IF2506 / 3900）。
-    static DzOrderReq make_req(DzDirection direction,
-                               DzPositionEffect effect,
-                               DzOrderId order_id,
-                               int32_t volume = 1) {
-        DzOrderReq r{};
+    static dztrader::OrderReq make_req(dztrader::Direction direction,
+                                       dztrader::PositionEffect effect,
+                                       dztrader::OrderId order_id,
+                                       int32_t volume = 1) {
+        dztrader::OrderReq r{};
         r.order_id = order_id;
         std::strcpy(r.strategy_id, "strat1");
         std::strcpy(r.account_id, "acc1");
@@ -175,7 +176,7 @@ protected:
         r.price = 3900.0;
         r.volume = volume;
         r.direction = direction;
-        r.price_type = DZ_PRICE_LIMIT;
+        r.price_type = dztrader::PriceType::Limit;
         r.position_effect = effect;
         return r;
     }
@@ -186,34 +187,34 @@ protected:
 
     Frames take_frames() { return dztrader::test::read_frames(*reader_); }
 
-    static std::vector<DzOrderReport> order_reports_of(const Frames& frames) {
-        std::vector<DzOrderReport> out;
+    static std::vector<dztrader::OrderReport> order_reports_of(const Frames& frames) {
+        std::vector<dztrader::OrderReport> out;
         for (const auto& frame : frames) {
             const shm::FrameView view{frame.get()};
-            if (view.type() == DZ_FRAME_ORDER_REPORT) {
-                out.push_back(view.payload<DzOrderReport>());
+            if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+                out.push_back(view.payload<dztrader::OrderReport>());
             }
         }
         return out;
     }
 
-    static std::vector<DzTradeReport> trade_reports_of(const Frames& frames) {
-        std::vector<DzTradeReport> out;
+    static std::vector<dztrader::TradeReport> trade_reports_of(const Frames& frames) {
+        std::vector<dztrader::TradeReport> out;
         for (const auto& frame : frames) {
             const shm::FrameView view{frame.get()};
-            if (view.type() == DZ_FRAME_TRADE_REPORT) {
-                out.push_back(view.payload<DzTradeReport>());
+            if (view.type() == dztrader::FRAME_TRADE_REPORT) {
+                out.push_back(view.payload<dztrader::TradeReport>());
             }
         }
         return out;
     }
 
-    static std::vector<DzPositionInfo> position_reports_of(const Frames& frames) {
-        std::vector<DzPositionInfo> out;
+    static std::vector<dztrader::PositionInfo> position_reports_of(const Frames& frames) {
+        std::vector<dztrader::PositionInfo> out;
         for (const auto& frame : frames) {
             const shm::FrameView view{frame.get()};
-            if (view.type() == DZ_FRAME_POSITION_INFO) {
-                out.push_back(view.payload<DzPositionInfo>());
+            if (view.type() == dztrader::FRAME_POSITION_INFO) {
+                out.push_back(view.payload<dztrader::PositionInfo>());
             }
         }
         return out;
@@ -229,7 +230,8 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
     ready_with_login();
     backend().push_step(FakeRequestKind::kOrderInsert,
                         FakeStep::reject(30, "close today position insufficient"));
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 201));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 201));
 
     ASSERT_EQ(backend().order_insert_requests.size(), 1u)
         << "the order must reach the fake counter before it can be rejected";
@@ -255,7 +257,7 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup) << "CTP order rejections must always pop up (ADR 0093 decision 1)";
     EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
                              " 错误码 30：close today position insufficient")
@@ -265,12 +267,16 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 201);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 0);
-    EXPECT_EQ(scalar_int("SELECT direction FROM orders"), DZ_DIRECTION_SHORT);
-    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"), DZ_POSITION_EFFECT_CLOSE_TODAY);
-    EXPECT_EQ(scalar_int("SELECT price_type FROM orders"), DZ_PRICE_LIMIT);
+    EXPECT_EQ(scalar_int("SELECT direction FROM orders"),
+              static_cast<int>(dztrader::Direction::Short));
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
+              static_cast<int>(dztrader::PositionEffect::CloseToday));
+    EXPECT_EQ(scalar_int("SELECT price_type FROM orders"),
+              static_cast<int>(dztrader::PriceType::Limit));
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), "strat1");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM orders"), "CFFEX");
     EXPECT_EQ(scalar_text("SELECT remark FROM orders"), "close today position insufficient");
@@ -289,12 +295,13 @@ TEST_F(TdOrderReportTest, SyncOrderInsertRejectReleasesPreFreezeAndPersistsRejec
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 201);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(std::string(orders.front().instrument_id), "IF2506");
     EXPECT_EQ(orders.front().volume, 1);
     EXPECT_EQ(orders.front().volume_traded, 0);
     EXPECT_STREQ(orders.front().strategy_id, "strat1");
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value()) << "the pre-freeze / release must push POSITION_INFO";
     EXPECT_EQ(pos->frozen_volume, 0) << "the rejected leg must release its pre-freeze";
 }
@@ -305,37 +312,37 @@ TEST_F(TdOrderReportTest, AllOrderInsertRejectsPopUpIncludingInsufficientMoneyAn
 
     backend().push_step(FakeRequestKind::kOrderInsert,
                         FakeStep::reject(31, "CTP:insufficient money"));
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 301));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 301));
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
     backend().push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(16, "exchange rejected"));
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 302));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 302));
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
 
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message.find("下单被拒"), 0u) << notifications_[0].message;
     EXPECT_NE(notifications_[0].message.find("31"), std::string::npos) << notifications_[0].message;
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(notifications_[1].popup) << "ordinary rejections must pop up too";
     EXPECT_EQ(notifications_[1].message.find("下单被拒"), 0u) << notifications_[1].message;
     EXPECT_NE(notifications_[1].message.find("16"), std::string::npos) << notifications_[1].message;
 
-    EXPECT_EQ(
-        scalar_int("SELECT COUNT(*) FROM orders WHERE status=" + std::to_string(DZ_ORDER_REJECTED)),
-        2);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status=" +
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
+              2);
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=301"),
               31);
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=302"),
               16);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=301 AND status=" +
-                         std::to_string(DZ_ORDER_REJECTED)),
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
               1);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=302 AND status=" +
-                         std::to_string(DZ_ORDER_REJECTED)),
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
               1);
 }
 
@@ -343,7 +350,8 @@ TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoStaysSilentButStillWrites
     // 报单录入路径缺 rsp_info 的既有失败口径不变（error_id=-1、error_msg="rsp_info is null"，
     // 写拒单行并释放预冻结），但按 ADR 0093 / 契约 notify-ui 不得产生通知。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 221));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 221));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
@@ -362,7 +370,8 @@ TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoStaysSilentButStillWrites
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 221);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), -1);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders"),
               "rsp_info is null");
@@ -373,9 +382,10 @@ TEST_F(TdOrderReportTest, SyncOrderRejectMissingRspInfoStaysSilentButStillWrites
     const Frames frames = take_frames();
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(orders.front().order_id, 221);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->frozen_volume, 0);
 }
@@ -384,7 +394,8 @@ TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesNotifyUnknownRefAndMissingInp
     // ErrorID=0 静默；未知 OrderRef / 缺 input_order 仍通知（popup=true），但不写委托行、
     // 不释放既有冻结。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 222));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 222));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -418,7 +429,7 @@ TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesNotifyUnknownRefAndMissingInp
 
     ASSERT_EQ(notifications_.size(), 2u) << "only ErrorID=0 stays silent";
     for (const auto& n : notifications_) {
-        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
         EXPECT_TRUE(n.popup);
         EXPECT_EQ(n.message.find("下单被拒：账户 acc1"), 0u) << n.message;
     }
@@ -435,8 +446,8 @@ TEST_F(TdOrderReportTest, SyncOrderRejectBoundariesNotifyUnknownRefAndMissingInp
         << "unlocated rejections must not release the live order's pre-freeze";
     const Frames frames = take_frames();
     EXPECT_TRUE(order_reports_of(frames).empty());
-    EXPECT_FALSE(
-        dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG).has_value())
+    EXPECT_FALSE(dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long)
+                     .has_value())
         << "unlocated rejections must not push POSITION_INFO";
 }
 
@@ -445,7 +456,8 @@ TEST_F(TdOrderReportTest, OrderRejectUniqueOrderRefFallbackWritesRejectedRowAndR
     // 释放预冻结；两条报单拒单路径都要走同一份回落。
     ready_with_login();
 
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 223));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 223));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -465,14 +477,15 @@ TEST_F(TdOrderReportTest, OrderRejectUniqueOrderRefFallbackWritesRejectedRowAndR
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
                              " 错误码 30：fallback unique");
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 223);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30);
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
         << "a uniquely matched rejection must release the pre-freeze";
@@ -480,8 +493,9 @@ TEST_F(TdOrderReportTest, OrderRejectUniqueOrderRefFallbackWritesRejectedRowAndR
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 223);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->frozen_volume, 0);
 }
@@ -490,7 +504,8 @@ TEST_F(TdOrderReportTest, OrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLoc
     // 跨会话同名 OrderRef 对应两个不同 order_id → 唯一反查拒绝猜测：只发通知，不写委托回报、
     // 不落库、不释放预冻结。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 225));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 225));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -521,7 +536,7 @@ TEST_F(TdOrderReportTest, OrderRejectAmbiguousOrderRefNotifiesWithoutTouchingLoc
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
                              " 错误码 30：ambiguous");
@@ -538,7 +553,8 @@ TEST_F(TdOrderReportTest,
     // 补齐 ErrRtn 路径的唯一匹配回落成功分支（与 Rsp 路径对称）：当前会话坐标 miss 后
     // 跨会话唯一反查命中，照旧写 REJECTED 行、落库、释放预冻结。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 224));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 224));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -556,14 +572,15 @@ TEST_F(TdOrderReportTest,
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
                              " 错误码 30：err fallback unique");
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 224);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30);
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
         << "a uniquely matched rejection must release the pre-freeze";
@@ -571,8 +588,9 @@ TEST_F(TdOrderReportTest,
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 224);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->frozen_volume, 0);
 }
@@ -581,7 +599,8 @@ TEST_F(TdOrderReportTest, RspOrderRejectAmbiguousOrderRefNotifiesWithoutTouching
     // 补齐 Rsp 路径的多义定位失败分支（与 ErrRtn 路径对称）：跨会话同名 OrderRef 对应两个
     // 不同 order_id → 只发通知，不写委托回报、不落库、不释放预冻结。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 226));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 226));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -610,7 +629,7 @@ TEST_F(TdOrderReportTest, RspOrderRejectAmbiguousOrderRefNotifiesWithoutTouching
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, std::string("下单被拒：账户 acc1 合约 IF2506 订单引用 ") + kFirstOrderRef +
                              " 错误码 30：rsp ambiguous");
@@ -628,7 +647,7 @@ TEST_F(TdOrderReportTest, RspOrderRejectAmbiguousOrderRefNotifiesWithoutTouching
 
 TEST_F(TdOrderReportTest, SyncCancelRejectNotifiesWithoutChangingOrder) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 211));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 211));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     backend().inject_rtn_order(order_report_for_input(backend().order_insert_requests.back().field,
                                                       THOST_FTDC_OST_NoTradeQueueing, 0,
@@ -659,7 +678,7 @@ TEST_F(TdOrderReportTest, SyncCancelRejectNotifiesWithoutChangingOrder) {
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(n.popup);
     EXPECT_EQ(n.message.find("撤单被拒"), 0u) << n.message;
     EXPECT_NE(n.message.find("25"), std::string::npos) << n.message;
@@ -668,7 +687,8 @@ TEST_F(TdOrderReportTest, SyncCancelRejectNotifiesWithoutChangingOrder) {
     // 撤单被拒不写委托回报：订单行状态 / seq 不变，也不新增任何行。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 211);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(current_seq(211), seq_before) << "a cancel rejection must not rewrite the order row";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trades"), 0);
     EXPECT_TRUE(take_frames().empty()) << "a cancel rejection must not push a report frame";
@@ -714,7 +734,7 @@ TEST_F(TdOrderReportTest, SyncCancelRejectWithoutActionFieldStillNotifies) {
     ASSERT_EQ(notifications_.size(), 1u);
     {
         const auto& n = notifications_.front();
-        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
         EXPECT_FALSE(n.popup);
         EXPECT_EQ(n.message.find("撤单被拒"), 0u) << n.message;
         EXPECT_NE(n.message.find("错误码 25"), std::string::npos) << n.message;
@@ -735,7 +755,7 @@ TEST_F(TdOrderReportTest, SyncCancelRejectWithoutActionFieldStillNotifies) {
     flush_order_reports();
 
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message.find("撤单被拒"), 0u) << notifications_[1].message;
     EXPECT_NE(notifications_[1].message.find("000009999999"), std::string::npos)
@@ -751,7 +771,8 @@ TEST_F(TdOrderReportTest, SyncCancelRejectWithoutActionFieldStillNotifies) {
 TEST_F(TdOrderReportTest, ErrRtnOrderInsertFromScriptRejectsAndReleasesPreFreeze) {
     ready_with_login();
     backend().push_step(FakeRequestKind::kOrderInsert, FakeStep::err_rtn(16, "exchange rejected"));
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 231));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 231));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
@@ -761,7 +782,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertFromScriptRejectsAndReleasesPreFreeze
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message.find("下单被拒"), 0u) << n.message;
     EXPECT_NE(n.message.find("16"), std::string::npos) << n.message;
@@ -769,7 +790,8 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertFromScriptRejectsAndReleasesPreFreeze
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 231);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 16);
     EXPECT_EQ(scalar_text("SELECT remark FROM orders"), "exchange rejected");
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 0)
@@ -779,15 +801,16 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertFromScriptRejectsAndReleasesPreFreeze
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 231);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->frozen_volume, 0);
 }
 
 TEST_F(TdOrderReportTest, ErrRtnOrderInsertInjectedHandlesInputOrderAndRspInfo) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 232));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 232));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     (void)take_frames();
@@ -801,13 +824,14 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertInjectedHandlesInputOrderAndRspInfo) 
     flush_order_reports();
 
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_EQ(notifications_.front().message.find("下单被拒"), 0u)
         << notifications_.front().message;
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 232);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 16);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders"),
               "exchange rejected");
@@ -817,7 +841,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertInjectedHandlesInputOrderAndRspInfo) 
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 232);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(std::string(orders.front().instrument_id), "IF2506");
 }
 
@@ -825,7 +849,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesNotifyErrorOnlyAndNeverCrea
     // rsp_info 缺失 / ErrorID=0 静默；缺 input_order / 未知 OrderRef 仍通知（popup=true），
     // 但不写委托回报、不把未知 OrderRef 当外部单。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 233));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 233));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     (void)take_frames();
@@ -861,7 +885,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesNotifyErrorOnlyAndNeverCrea
 
     ASSERT_EQ(notifications_.size(), 2u) << "no-rsp / ErrorID=0 are silent; the other two notify";
     for (const auto& n : notifications_) {
-        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
         EXPECT_TRUE(n.popup);
         EXPECT_EQ(n.message.find("下单被拒：账户 acc1"), 0u) << n.message;
     }
@@ -877,7 +901,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderInsertBoundariesNotifyErrorOnlyAndNeverCrea
 
 TEST_F(TdOrderReportTest, ErrRtnOrderActionFromScriptNotifiesAndLeavesOrderUntouched) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 241));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 241));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     backend().inject_rtn_order(order_report_for_input(backend().order_insert_requests.back().field,
                                                       THOST_FTDC_OST_NoTradeQueueing, 0,
@@ -899,14 +923,15 @@ TEST_F(TdOrderReportTest, ErrRtnOrderActionFromScriptNotifiesAndLeavesOrderUntou
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(n.popup);
     EXPECT_EQ(n.message.find("撤单被拒"), 0u) << n.message;
     EXPECT_NE(n.message.find("26"), std::string::npos) << n.message;
     EXPECT_NE(n.message.find("cancel err rtn"), std::string::npos) << n.message;
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=241"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=241"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(current_seq(241), seq_before);
     EXPECT_TRUE(take_frames().empty());
 }
@@ -929,7 +954,7 @@ TEST_F(TdOrderReportTest, ErrRtnOrderActionInjectedNotifiesAndZeroErrorStaysSile
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(n.popup);
     EXPECT_EQ(n.message.find("撤单被拒"), 0u) << n.message;
     EXPECT_NE(n.message.find("000000000077"), std::string::npos) << n.message;
@@ -1049,8 +1074,9 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     // 下单拒单（OnRspOrderInsert / OnErrRtnOrderInsert）照旧写 Rejected 行、释放预冻结、
     // 分配 seq、推帧并落库，但不发通知。
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY, 202));
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 203));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::CloseToday, 202));
+    session_->place_order(make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 203));
     ASSERT_EQ(backend().order_insert_requests.size(), 2u);
     const CThostFtdcInputOrderField sent_sync = backend().order_insert_requests[0].field;
     const CThostFtdcInputOrderField sent_async = backend().order_insert_requests[1].field;
@@ -1063,8 +1089,10 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     flush_order_reports();
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
-    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"), DZ_ORDER_NOT_TRADED);
-    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_NOT_TRADED);
+    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
+    ASSERT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1);
     const int64_t seq_before_sync = current_seq(202);
     const int64_t seq_before_async = current_seq(203);
@@ -1141,8 +1169,10 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
     EXPECT_TRUE(notifications_.empty()) << "non-Ready reject must not produce NOTIFY_UI";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"), DZ_ORDER_REJECTED);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=202"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=202"),
               30);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders WHERE order_id=202"),
@@ -1155,9 +1185,10 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     const auto sync_orders = order_reports_of(sync_frames);
     ASSERT_EQ(sync_orders.size(), 1u);
     EXPECT_EQ(sync_orders.front().order_id, 202);
-    EXPECT_EQ(sync_orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(sync_orders.front().status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(sync_orders.front().seq, static_cast<uint64_t>(seq_after_sync));
-    const auto pos = dztrader::test::last_position_frame(sync_frames, "IF2506", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(sync_frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->frozen_volume, 0);
 
@@ -1173,7 +1204,8 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     EXPECT_EQ(session_->state(), TdState::QueryingSettlement);
     EXPECT_TRUE(notifications_.empty()) << "non-Ready reject must not produce NOTIFY_UI";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=203"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders WHERE order_id=203"),
               16);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders WHERE order_id=203"),
@@ -1184,7 +1216,7 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
     const auto async_orders = order_reports_of(async_frames);
     ASSERT_EQ(async_orders.size(), 1u);
     EXPECT_EQ(async_orders.front().order_id, 203);
-    EXPECT_EQ(async_orders.front().status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(async_orders.front().status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(async_orders.front().seq, static_cast<uint64_t>(seq_after_async));
 }
 
@@ -1194,7 +1226,8 @@ TEST_F(TdOrderReportTest, LoginReplayRejectStillWritesRowReleasesFreezeButSkipsN
 
 TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllTraded) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 251, 2));
+    session_->place_order(
+        make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 251, 2));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     EXPECT_STREQ(sent.OrderRef, kFirstOrderRef);
@@ -1207,7 +1240,8 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 251);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 0);
     EXPECT_EQ(scalar_int("SELECT time FROM orders"), 34245);
@@ -1222,7 +1256,7 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
         const auto orders = order_reports_of(frames);
         ASSERT_EQ(orders.size(), 1u);
         EXPECT_EQ(orders.front().order_id, 251);
-        EXPECT_EQ(orders.front().status, DZ_ORDER_NOT_TRADED);
+        EXPECT_EQ(orders.front().status, dztrader::OrderStatus::NotTraded);
         EXPECT_EQ(orders.front().volume, 2);
         EXPECT_EQ(orders.front().volume_traded, 0);
         EXPECT_EQ(std::string(orders.front().instrument_id), "IF2506");
@@ -1237,7 +1271,8 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
     flush_order_reports();
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 1);
     const int64_t seq_after_partial = current_seq(251);
     EXPECT_GT(seq_after_partial, seq_after_rest);
@@ -1245,7 +1280,7 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
         const Frames frames = take_frames();
         const auto orders = order_reports_of(frames);
         ASSERT_EQ(orders.size(), 1u);
-        EXPECT_EQ(orders.front().status, DZ_ORDER_PART_TRADED);
+        EXPECT_EQ(orders.front().status, dztrader::OrderStatus::PartTraded);
         EXPECT_EQ(orders.front().volume_traded, 1);
         EXPECT_EQ(orders.front().seq, static_cast<uint64_t>(seq_after_partial));
     }
@@ -1257,7 +1292,8 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
     flush_order_reports();
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 2);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders"), 0.0);
@@ -1266,7 +1302,7 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
         const Frames frames = take_frames();
         const auto orders = order_reports_of(frames);
         ASSERT_EQ(orders.size(), 1u);
-        EXPECT_EQ(orders.front().status, DZ_ORDER_ALL_TRADED);
+        EXPECT_EQ(orders.front().status, dztrader::OrderStatus::AllTraded);
         EXPECT_EQ(orders.front().volume_traded, 2);
         EXPECT_EQ(orders.front().seq, static_cast<uint64_t>(current_seq(251)));
     }
@@ -1275,7 +1311,8 @@ TEST_F(TdOrderReportTest, RtnOrderLifecycleProgressesNotTradedToPartTradedToAllT
 
 TEST_F(TdOrderReportTest, PartialFillThenCancelEndsPartTradedCancelledAndReleasesFreeze) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 252, 2));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::Close, 252, 2));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -1288,7 +1325,8 @@ TEST_F(TdOrderReportTest, PartialFillThenCancelEndsPartTradedCancelledAndRelease
                                                       "    900252", "09:30:45"));
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
         << "a partially filled close leg only freezes its remaining quantity";
@@ -1301,7 +1339,8 @@ TEST_F(TdOrderReportTest, PartialFillThenCancelEndsPartTradedCancelledAndRelease
     flush_order_reports();
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_PART_TRADED_CANCELLED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::PartTradedCancelled));
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.volume_canceled') FROM orders"), 1)
@@ -1315,16 +1354,18 @@ TEST_F(TdOrderReportTest, PartialFillThenCancelEndsPartTradedCancelledAndRelease
     const Frames frames = take_frames();
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_PART_TRADED_CANCELLED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::PartTradedCancelled);
     EXPECT_EQ(orders.front().volume_traded, 1);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value()) << "the released freeze must be pushed as POSITION_INFO";
     EXPECT_EQ(pos->frozen_volume, 0);
 }
 
 TEST_F(TdOrderReportTest, UnknownOrderStatusDoesNotBecomeRejectedOrCancelledAndKeepsFreeze) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 261, 1));
+    session_->place_order(
+        make_req(dztrader::Direction::Short, dztrader::PositionEffect::Close, 261, 1));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     flush_persist();
@@ -1338,7 +1379,7 @@ TEST_F(TdOrderReportTest, UnknownOrderStatusDoesNotBecomeRejectedOrCancelledAndK
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Error);
     EXPECT_FALSE(n.popup) << "unknown enums are a persistent condition, not a blocking toast";
     EXPECT_NE(n.message.find("未知委托状态"), std::string::npos) << n.message;
     EXPECT_NE(n.message.find("90"), std::string::npos) << n.message;
@@ -1348,9 +1389,12 @@ TEST_F(TdOrderReportTest, UnknownOrderStatusDoesNotBecomeRejectedOrCancelledAndK
     // 单 leg 的 UNKNOWN 非终态 → 父单聚合为 NOT_TRADED（既不是 REJECTED 也不是 CANCELLED）。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 261);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
-    EXPECT_NE(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
-    EXPECT_NE(scalar_int("SELECT status FROM orders"), DZ_ORDER_CANCELLED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
+    EXPECT_NE(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
+    EXPECT_NE(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Cancelled));
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
         << "an unreadable status is non-terminal and must keep the active close order's freeze";
 
@@ -1358,13 +1402,14 @@ TEST_F(TdOrderReportTest, UnknownOrderStatusDoesNotBecomeRejectedOrCancelledAndK
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 261);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::NotTraded);
     EXPECT_STREQ(orders.front().strategy_id, "strat1");
 }
 
 TEST_F(TdOrderReportTest, CounterUnknownStatusMapsToSubmitting) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 262, 1));
+    session_->place_order(
+        make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 262, 1));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     (void)take_frames();
@@ -1378,14 +1423,15 @@ TEST_F(TdOrderReportTest, CounterUnknownStatusMapsToSubmitting) {
     EXPECT_EQ(session_->unknown_enum_counts().order_status, 0u);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), 262);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_SUBMITTING);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Submitting));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 0);
 
     const Frames frames = take_frames();
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u);
     EXPECT_EQ(orders.front().order_id, 262);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_SUBMITTING);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::Submitting);
     EXPECT_STREQ(orders.front().strategy_id, "strat1");
     EXPECT_EQ(orders.front().seq, static_cast<uint64_t>(current_seq(262)));
 }
@@ -1396,7 +1442,8 @@ TEST_F(TdOrderReportTest, CounterUnknownStatusMapsToSubmitting) {
 
 TEST_F(TdOrderReportTest, RtnTradePersistsUpdatesAvgAndPositionAndDeduplicatesTradeId) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 253, 2));
+    session_->place_order(
+        make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 253, 2));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     backend().inject_rtn_order(
@@ -1404,7 +1451,8 @@ TEST_F(TdOrderReportTest, RtnTradePersistsUpdatesAvgAndPositionAndDeduplicatesTr
     ASSERT_EQ(pump_all(), 1u);
     flush_order_reports();
     (void)take_frames();
-    ASSERT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
+    ASSERT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
 
     const CThostFtdcTradeField trade = trade_field(sent.OrderRef, "    900253", "T9001", 1, 3900.0);
     backend().inject_rtn_trade(trade);
@@ -1417,8 +1465,10 @@ TEST_F(TdOrderReportTest, RtnTradePersistsUpdatesAvgAndPositionAndDeduplicatesTr
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), "strat1");
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM trades"), "IF2506");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM trades"), "CFFEX");
-    EXPECT_EQ(scalar_int("SELECT direction FROM trades"), DZ_DIRECTION_LONG);
-    EXPECT_EQ(scalar_int("SELECT position_effect FROM trades"), DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(scalar_int("SELECT direction FROM trades"),
+              static_cast<int>(dztrader::Direction::Long));
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM trades"),
+              static_cast<int>(dztrader::PositionEffect::Open));
     EXPECT_DOUBLE_EQ(scalar_double("SELECT price FROM trades"), 3900.0);
     EXPECT_EQ(scalar_int("SELECT volume FROM trades"), 1);
     EXPECT_EQ(scalar_int("SELECT time FROM trades"), 36000);
@@ -1445,15 +1495,15 @@ TEST_F(TdOrderReportTest, RtnTradePersistsUpdatesAvgAndPositionAndDeduplicatesTr
     EXPECT_STREQ(trades.front().strategy_id, "strat1");
     EXPECT_DOUBLE_EQ(trades.front().price, 3900.0);
     EXPECT_EQ(trades.front().volume, 1);
-    EXPECT_EQ(trades.front().direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(trades.front().position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(trades.front().direction, dztrader::Direction::Long);
+    EXPECT_EQ(trades.front().position_effect, dztrader::PositionEffect::Open);
 
     const auto orders = order_reports_of(frames);
     ASSERT_EQ(orders.size(), 1u)
         << "a trade that changes the average must refresh the order with exactly one ORDER_REPORT";
     EXPECT_EQ(orders.front().order_id, 253);
     EXPECT_DOUBLE_EQ(orders.front().avg_price, 3900.0);
-    EXPECT_EQ(orders.front().status, DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(orders.front().status, dztrader::OrderStatus::NotTraded);
     EXPECT_LT(trades.front().seq, orders.front().seq)
         << "the trade frame must be written before its avg-refresh order frame";
 
@@ -1481,7 +1531,8 @@ TEST_F(TdOrderReportTest, RtnTradePersistsUpdatesAvgAndPositionAndDeduplicatesTr
 
 TEST_F(TdOrderReportTest, TradeBeforeOrderReportMatchesUniqueOrderRefThenOrderCarriesAvg) {
     ready_with_login();
-    session_->place_order(make_req(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 254, 2));
+    session_->place_order(
+        make_req(dztrader::Direction::Long, dztrader::PositionEffect::Open, 254, 2));
     ASSERT_EQ(backend().order_insert_requests.size(), 1u);
     const CThostFtdcInputOrderField sent = backend().order_insert_requests.back().field;
     (void)take_frames();
@@ -1497,7 +1548,8 @@ TEST_F(TdOrderReportTest, TradeBeforeOrderReportMatchesUniqueOrderRefThenOrderCa
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), "strat1");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id='/external'"), 0);
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=254"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=254"), DZ_ORDER_SUBMITTING)
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=254"),
+              static_cast<int>(dztrader::OrderStatus::Submitting))
         << "the seeded parent has not received its first counter order report yet";
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=254"), 3910.0);
     (void)take_frames();
@@ -1509,7 +1561,8 @@ TEST_F(TdOrderReportTest, TradeBeforeOrderReportMatchesUniqueOrderRefThenOrderCa
     flush_order_reports();
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=254"), DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id=254"),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders WHERE order_id=254"), 1);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=254"), 3910.0);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_sys_id') FROM orders"), "    900254");
@@ -1518,7 +1571,7 @@ TEST_F(TdOrderReportTest, TradeBeforeOrderReportMatchesUniqueOrderRefThenOrderCa
         const auto orders = order_reports_of(frames);
         ASSERT_EQ(orders.size(), 1u);
         EXPECT_EQ(orders.front().order_id, 254);
-        EXPECT_EQ(orders.front().status, DZ_ORDER_PART_TRADED);
+        EXPECT_EQ(orders.front().status, dztrader::OrderStatus::PartTraded);
         EXPECT_DOUBLE_EQ(orders.front().avg_price, 3910.0);
     }
 
@@ -1554,12 +1607,16 @@ TEST_F(TdOrderReportTest, ExternalRtnOrderCreatesExternalRowAndCancelUsesReportS
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     const int64_t external_order_id = scalar_int("SELECT order_id FROM orders");
     EXPECT_GT(external_order_id, 0);
-    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"),
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM orders"), "IF2506");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM orders"), "CFFEX");
-    EXPECT_EQ(scalar_int("SELECT direction FROM orders"), DZ_DIRECTION_LONG);
-    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"), DZ_POSITION_EFFECT_OPEN);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT direction FROM orders"),
+              static_cast<int>(dztrader::Direction::Long));
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
+              static_cast<int>(dztrader::PositionEffect::Open));
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 0);
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_ref') FROM orders"), "000000000777");
@@ -1573,9 +1630,9 @@ TEST_F(TdOrderReportTest, ExternalRtnOrderCreatesExternalRowAndCancelUsesReportS
         ASSERT_EQ(orders.size(), 1u);
         EXPECT_EQ(orders.front().order_id, external_order_id);
         EXPECT_EQ(orders.front().seq, static_cast<uint64_t>(scalar_int("SELECT seq FROM orders")));
-        EXPECT_STREQ(orders.front().strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+        EXPECT_STREQ(orders.front().strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
         EXPECT_STREQ(orders.front().instrument_id, "IF2506");
-        EXPECT_EQ(orders.front().status, DZ_ORDER_NOT_TRADED);
+        EXPECT_EQ(orders.front().status, dztrader::OrderStatus::NotTraded);
         EXPECT_EQ(orders.front().volume, 1);
     }
 
@@ -1604,7 +1661,8 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnNot
     flush_order_reports();
     const int64_t external_order_id = scalar_int("SELECT order_id FROM orders");
     ASSERT_GT(external_order_id, 0);
-    ASSERT_EQ(scalar_text("SELECT strategy_id FROM orders"), DZ_STRATEGY_ID_EXTERNAL);
+    ASSERT_EQ(scalar_text("SELECT strategy_id FROM orders"),
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
     (void)take_frames();
 
     backend().inject_rtn_trade(
@@ -1614,7 +1672,8 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnNot
 
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM trades"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM trades"), external_order_id);
-    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"),
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM trades"), "IF2506");
     EXPECT_EQ(scalar_text("SELECT trade_id FROM trades"), "T9201");
     {
@@ -1622,7 +1681,7 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnNot
         const auto trades = trade_reports_of(frames);
         ASSERT_EQ(trades.size(), 1u);
         EXPECT_EQ(trades.front().order_id, external_order_id);
-        EXPECT_STREQ(trades.front().strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+        EXPECT_STREQ(trades.front().strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
         EXPECT_EQ(std::string(trades.front().trade_id), "T9201");
     }
 
@@ -1647,7 +1706,7 @@ TEST_F(TdOrderReportTest, ExternalTradeBelongsToExternalOrderAndUnknownErrRtnNot
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message,
               "下单被拒：账户 acc1 合约 IF2506 订单引用 000009999999 错误码 16：exchange rejected");
@@ -1676,7 +1735,7 @@ TEST_F(TdOrderReportTest, CrossDayRtnOrderIsDroppedNotifiesAndRequestsLogoutOnce
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(n.popup) << "forced logout is destructive: it must pop up";
     EXPECT_NE(n.message.find("不一致"), std::string::npos) << n.message;
     EXPECT_TRUE(session_->take_cross_day_logout_request());
@@ -1701,7 +1760,7 @@ TEST_F(TdOrderReportTest, CrossDayRtnTradeIsDroppedNotifiesAndRequestsLogoutOnce
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(n.popup) << "forced logout is destructive: it must pop up";
     EXPECT_NE(n.message.find("不一致"), std::string::npos) << n.message;
     EXPECT_TRUE(session_->take_cross_day_logout_request());

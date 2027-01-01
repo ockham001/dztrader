@@ -108,13 +108,14 @@ std::shared_ptr<spdlog::logger> g_forward_logger;
 
 void set_default_logger(const LoggerSetup& config) {
     if (config.logger_name.empty()) {
-        throw Exception(DZ_EC_INVALID_PARAM, "logger_name must not be empty");
+        throw Exception(dztrader::ErrorCode::InvalidParam, "logger_name must not be empty");
     }
     if (config.logger_name.find_first_of("/\\:") != std::string::npos) {
-        throw Exception(DZ_EC_INVALID_PARAM, "logger_name must not contain path separator");
+        throw Exception(dztrader::ErrorCode::InvalidParam,
+                        "logger_name must not contain path separator");
     }
     if (config.log_dir.empty()) {
-        throw Exception(DZ_EC_INVALID_PARAM, "log_dir must not be empty");
+        throw Exception(dztrader::ErrorCode::InvalidParam, "log_dir must not be empty");
     }
 
     const auto& name = config.logger_name;
@@ -122,8 +123,9 @@ void set_default_logger(const LoggerSetup& config) {
 
     std::error_code ec;
     if (!std::filesystem::create_directories(log_dir, ec) && ec) {
-        throw Exception(DZ_EC_SYSTEM, "failed to create log directory: path={} err={}",
-                        log_dir.string(), dztrader::to_utf8_from_system(ec.message()));
+        throw Exception(dztrader::ErrorCode::System,
+                        "failed to create log directory: path={} err={}", log_dir.string(),
+                        dztrader::to_utf8_from_system(ec.message()));
     }
 
     std::vector<std::shared_ptr<spdlog::sinks::sink>> sinks;

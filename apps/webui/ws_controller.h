@@ -88,8 +88,8 @@ public:
                       const std::string& type,
                       const nlohmann::json& payload);
 
-    /// 转发一条策略输出（DZ_FRAME_OUTPUT_UI，契约 webui-ws §2.3）：ts 取当前 UTC epoch 毫秒，
-    /// 只发给订阅该策略的连接（strategy_output，direction="out"）。
+    /// 转发一条策略输出（dztrader::FRAME_OUTPUT_UI，契约 webui-ws §2.3）：ts 取当前 UTC epoch
+    /// 毫秒， 只发给订阅该策略的连接（strategy_output，direction="out"）。
     void forward_strategy_output(const std::string& strategy_id, const std::string& content);
 
     /// 回显一条已受理的控制台输入（契约 rest §2.14「控制台输入」/ webui-ws §2.3）：

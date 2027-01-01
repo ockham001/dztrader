@@ -22,7 +22,8 @@ public:
 
     void upsert(std::span<const Row> rows) { session_->upsert(name_, rows); }
     uint64_t remove(const Filter& filter) { return session_->remove(name_, filter); }
-    [[nodiscard]] ResultSet find(const Filter& filter = {}, const FindOptions& options = {}) const {
+    [[nodiscard]] QueryResult find(const Filter& filter = {},
+                                   const FindOptions& options = {}) const {
         return session_->find(name_, filter, options);
     }
     /// 保留 sort，忽略 offset/limit，取首行
@@ -31,20 +32,20 @@ public:
         FindOptions one = options;
         one.offset = 0;
         one.limit = 1;
-        ResultSet result = session_->find(name_, filter, one);
+        QueryResult result = session_->find(name_, filter, one);
         if (result.empty()) {
             return std::nullopt;
         }
         return result.rows().front();
     }
-    [[nodiscard]] ResultSet aggregate(const Aggregation& aggregation) const {
+    [[nodiscard]] QueryResult aggregate(const Aggregation& aggregation) const {
         return session_->aggregate(name_, aggregation);
     }
     [[nodiscard]] uint64_t count(const Filter& filter = {}) const {
         Aggregation aggregation;
         aggregation.op = AggregateOp::Count;
         aggregation.filter = filter;
-        ResultSet result = session_->aggregate(name_, aggregation);
+        QueryResult result = session_->aggregate(name_, aggregation);
         if (result.empty() || result.rows().front().size() == 0) {
             return 0;
         }

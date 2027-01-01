@@ -1,16 +1,16 @@
 # 帧契约：账户登录状态
 
-本文件覆盖 `DZ_FRAME_ACCOUNT_STATUS` 与 `DZ_FRAME_TD_QUERY_ACCOUNT_STATUS` 两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_ACCOUNT_STATUS` 与 `dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS` 两个帧。总则见《帧契约：通用规则》。
 
-两帧均为 **basic 广播帧**（仅 `DzFrameHeader`，无扩展头，无 `instance_id`），走事件通道（总则 §4.1），身份在 payload。帧头无 `instance_id` 的帧不得依赖帧头路由（总则 §5）。
+两帧均为 **basic 广播帧**（仅 `dztrader::FrameHeader`，无扩展头，无 `instance_id`），走事件通道（总则 §4.1），身份在 payload。帧头无 `instance_id` 的帧不得依赖帧头路由（总则 §5）。
 
-类型层真相源：`libs/strategy_api/include/dztrader/struct.h`（`DzAccountStatus`）、`libs/strategy_api/include/dztrader/data_type.h`（`DzAccountState` 三态枚举及 `DZ_ACCOUNT_*` 宏）、`libs/core/include/dztrader/core/core_struct.h`（`DzAccountStatusReq`）。
+类型层真相源：`libs/strategy_api/include/dztrader/structs.h`（`dztrader::AccountStatus`）、`libs/strategy_api/include/dztrader/types.h`（`dztrader::AccountState` 三态枚举）、`libs/core/include/dztrader/core/core_struct.h`（`dztrader::AccountStatusReq`）。
 
 **实现注记**：字段名 `date`（原 `trading_day`）已随 #243 落地；日切强制重推已随 #253 落地（td 去重缓存扩为「三态 + `date`」，同态但交易日变化必推）。dzweb 不再做交易记录镜像重建（改为在线账户集合 + `data_changed`）。
 
 四端职责：
 
-| 端 | `DZ_FRAME_ACCOUNT_STATUS`（推送） | `DZ_FRAME_TD_QUERY_ACCOUNT_STATUS`（查询） |
+| 端 | `dztrader::FRAME_ACCOUNT_STATUS`（推送） | `dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS`（查询） |
 |---|---|---|
 | td 网关 | 写端（权威） | 读端（权威应答） |
 | master | 写端（平台兜底 / td 退出代推）+ 读端（建镜像） | 读端（兜底应答） |
@@ -19,15 +19,15 @@
 
 ---
 
-## DZ_FRAME_ACCOUNT_STATUS
+## dztrader::FRAME_ACCOUNT_STATUS
 
 **语义**：账户登录状态推送（td 内部细状态聚合为三态）
 **数据流**：形态 5（总则 §4.2）——basic 广播帧（身份在 payload `account_id` + `gateway_name`）；写端 = td 网关（权威回报）与 master（平台兜底应答 / td 退出代推）；读端 = 策略 SDK（全量透传 → `on_account_status`）、master（建镜像）与 dzweb（维护在线账户集合与日切感知，见《帧契约：TD 数据同步》§8）
-**Payload**：struct `DzAccountStatus`（104B，真相源：`libs/strategy_api/include/dztrader/struct.h`，非 JSON；字段表不重复）
+**Payload**：struct `dztrader::AccountStatus`（104B，真相源：`libs/strategy_api/include/dztrader/structs.h`，非 JSON；字段表不重复）
 
-**三态**（`DzAccountState`，真相源 `libs/strategy_api/include/dztrader/data_type.h`）：
+**三态**（`dztrader::AccountState`，真相源 `libs/strategy_api/include/dztrader/types.h`）：
 
-`DZ_ACCOUNT_OFFLINE(0)` / `DZ_ACCOUNT_LOGGING_IN(1)` / `DZ_ACCOUNT_READY(2)`
+`dztrader::AccountState::Offline(0)` / `dztrader::AccountState::LoggingIn(1)` / `dztrader::AccountState::Ready(2)`
 
 映射（真相源：`apps/ctp/td/td_state.h` 的 `account_state_of`）：
 
@@ -54,7 +54,7 @@
 
 **字段语义**：
 
-- `date`：距纪元天数（`DzDate`，语义 = 会话交易日，不是自然日）；Ready 时 = 登录返回交易日，Offline 与 LoggingIn 时 = 0（非法/缺失交易日回落 0）
+- `date`：距纪元天数（`dztrader::Date`，语义 = 会话交易日，不是自然日）；Ready 时 = 登录返回交易日，Offline 与 LoggingIn 时 = `dztrader::Date::INVALID`（0；非法/缺失交易日回落 0）
 - `gateway_name`：报告该账户状态的网关进程名（如 `dztd_ctp`）；**空串 ⇔ 该帧由平台（master）生成**（查询兜底应答与 td 退出代推两类，均属非权威兜底），非空 ⇔ td 网关权威回报——消费方据此区分权威回报 / 非权威兜底（ADR 0058）。策略侧只读用法与能力边界见"约束"
 
 **约束**：
@@ -65,19 +65,19 @@
 - master 兜底与 td 权威应答可能重复，消费方幂等取最新
 - 竞态窗口：td 启动快照未到时 master 可能假阴性 Offline（td 快照到达自愈）；td 崩溃到 master 补推之间策略可能已下单（Offline 仅通知，不改变订单路径）。td 退出后 `TD_QUERY_ACCOUNT_STATUS` 查询由 master 兜底回 Offline（`gateway_name` = ""，平台生成帧；td 退出代推帧同样为空串）——不存在静默窗口
 
-**镜像**：不进 dzweb 交易记录镜像；master 维护内存镜像 `网关名→账户集` = **运行中网关当前管理的账户集**（非空 `gateway_name` 且非 Offline 帧加入镜像；Offline 帧从镜像移除——td 断开 / 删账户 / 退出前自推的 Offline 均使账户退出镜像；`gateway_name` 为空的平台生成帧整帧不入镜像，因此 master 兜底应答与 td 退出代推自身的回声都不会污染镜像）。td 退出（崩溃/停止/移除）推 Offline 后清镜像（新语义：已退出的 td 不再"管理"任何账户，保留镜像会抑制 DZ_FRAME_TD_QUERY_ACCOUNT_STATUS 兜底、dead-td 下策略静默挂死）；重启后 td 快照（LoggingIn/Ready 帧）重建镜像。
+**镜像**：不进 dzweb 交易记录镜像；master 维护内存镜像 `网关名→账户集` = **运行中网关当前管理的账户集**（非空 `gateway_name` 且非 Offline 帧加入镜像；Offline 帧从镜像移除——td 断开 / 删账户 / 退出前自推的 Offline 均使账户退出镜像；`gateway_name` 为空的平台生成帧整帧不入镜像，因此 master 兜底应答与 td 退出代推自身的回声都不会污染镜像）。td 退出（崩溃/停止/移除）推 Offline 后清镜像（新语义：已退出的 td 不再"管理"任何账户，保留镜像会抑制 dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS 兜底、dead-td 下策略静默挂死）；重启后 td 快照（LoggingIn/Ready 帧）重建镜像。
 
 dzweb 消费本帧维护**在线账户集合**（Ready = 在线；Offline/LoggingIn 下线）：Ready/Offline 翻转、日切与在线集合变化时广播 `data_changed`（`scope="td"`）让前端清空重拉；dzweb 不保留交易记录镜像，记录由 REST 直查交易库（语义见《帧契约：TD 数据同步》§8）。
 
 ---
 
-## DZ_FRAME_TD_QUERY_ACCOUNT_STATUS
+## dztrader::FRAME_TD_QUERY_ACCOUNT_STATUS
 
 **语义**：账户状态查询请求（策略 SDK `dz_query_account_status` 写入）
 **数据流**：形态 5（总则 §4.2）——basic 广播帧；写端 = 策略 SDK；读端 = td 网关（权威应答）+ master（兜底应答）；dzweb 不消费
-**Payload**：struct `DzAccountStatusReq`（32B，真相源：`libs/core/include/dztrader/core/core_struct.h`；`account_id` 空串 = 所有账户）
+**Payload**：struct `dztrader::AccountStatusReq`（32B，真相源：`libs/core/include/dztrader/core/core_struct.h`；`account_id` 空串 = 所有账户）
 
-**触发场景**：策略主动查询（唯一触发；无 RTN 配对——应答即 `DZ_FRAME_ACCOUNT_STATUS` 帧，fire-and-forget）
+**触发场景**：策略主动查询（唯一触发；无 RTN 配对——应答即 `dztrader::FRAME_ACCOUNT_STATUS` 帧，fire-and-forget）
 
 **应答规则**：
 
@@ -90,4 +90,4 @@ dzweb 消费本帧维护**在线账户集合**（Ready = 在线；Offline/Loggin
 - 空 `account_id`（全量查询）master 恒不兜底：master 无账户全集，盲回会制造假阴性；全量查询由各 td 权威应答覆盖
 - 无应答超时兜底由策略用 `dz_schedule_after` 自行实现（SDK 不做超时机制）
 
-**镜像**：不进任何镜像（查询帧；应答帧的镜像语义见 `DZ_FRAME_ACCOUNT_STATUS`）
+**镜像**：不进任何镜像（查询帧；应答帧的镜像语义见 `dztrader::FRAME_ACCOUNT_STATUS`）

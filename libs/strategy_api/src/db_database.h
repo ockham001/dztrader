@@ -1,6 +1,6 @@
 /**
  * @file db_database.h
- * @brief DzDatabase 不透明句柄实现体 + 交易库查询内部实现
+ * @brief dztrader::Database 不透明句柄实现体 + 交易库查询内部实现
  *
  * api.cpp 的 C 接口 (`dz_db_*`) 仅做 ABI 包装: 参数校验 + 异常转 LastError,
  * 查询构造 (类型化 Filter/Aggregation + Session) 全部落在此文件。
@@ -19,36 +19,39 @@
 #include <unordered_map>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
+#include <dztrader/date_time/date.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include "result_set_impl.h"
 
 /**
- * @brief 数据库句柄实现体（api.h 的 DzDatabase 为不透明指针）
+ * @brief 数据库句柄实现体（api.h 的 dztrader::Database 为不透明指针）
  *
  * 句柄 = **每域一个连接槽**（ADR 0074 决策 1）：交易域（`trade.db`）与行情域
  * （`market.db`）各自独立，**第一次通过句柄访问某域时才打开对应库**；`dz_db_close`
  * 销毁句柄即释放它已打开的全部库。
  *
- * 槽内用 `shared_ptr` 持有的是**入口**（`db::Database`，文档保证线程安全、进程内共享）与
+ * 槽内用 `shared_ptr` 持有的是**入口**（`db::DatabaseBackend`，文档保证线程安全、进程内共享）与
  * **该域独占的 Session**（`db::Session` 非线程安全、"一线程一 Session"）。句柄之间不共享
  * 连接，关闭一个不影响另一个仍在用的句柄。
  *
  * 公开面唯一打开入口（`dz_db_open()`）返回的即是本结构：空句柄（两个槽都空，不打开任何库），
  * 此后按域懒打开。
  */
-struct DzDatabase {
+namespace dztrader {
+
+struct Database {
     /// 单域连接槽：打开前两个指针都为空。
     struct Domain {
-        std::shared_ptr<dztrader::db::Database> database;
+        std::shared_ptr<dztrader::db::DatabaseBackend> database;
         std::shared_ptr<dztrader::db::Session> session;
         /// 首次打开失败后的记忆（逐句柄——ADR 0074 Consequences「懒打开的失败是逐句柄
         /// 的」）：同一句柄对同域的后续访问直接返回同一错误、不再重试；要重试请关闭句柄
         /// 后重新打开。
         struct Failure {
-            DzErrorCode code = DZ_EC_DB_OPEN_FAILED;
+            dztrader::ErrorCode code = dztrader::ErrorCode::DbOpenFailed;
             std::string message;
         };
         std::optional<Failure> failure;
@@ -58,6 +61,8 @@ struct DzDatabase {
     Domain market;  ///< 行情域（`<DZTRADER_HOME>/db/market.db`）
 };
 
+}  // namespace dztrader
+
 namespace dztrader::strategy_api_internal {
 
 /// 一次查询的完整结果 (columns + rows), 由 api.cpp 装入 VectorResultSet。
@@ -66,8 +71,9 @@ struct DbQueryResult {
     std::vector<Row> rows;
 };
 
-/// 后端无关查询结果 (db::ResultSet) -> SDK 内部结果; 列类型映射 db::ValueType -> DzColumnType
-DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
+/// 后端无关查询结果 (db::QueryResult) -> SDK 内部结果; 列类型映射 db::ValueType ->
+/// dztrader::ColumnType
+DbQueryResult to_db_query_result(dztrader::db::QueryResult result);
 
 /**
  * @brief 只读打开交易库（显式 SQLite 路径；仅 SDK 内部 ingest 使用）
@@ -79,7 +85,7 @@ DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
  * @param path 库文件路径
  * @return 非空句柄; 失败 (文件不存在/非库/权限) 抛异常 (调用方转 LastError)
  */
-std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
+std::unique_ptr<dztrader::Database> db_open_readonly(const std::string& path);
 
 /**
  * @brief 空句柄（不打开任何库；`dz_db_open` 的实现体）
@@ -89,7 +95,7 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
  *
  * @return 非空句柄所有权（失败抛异常）
  */
-std::unique_ptr<DzDatabase> db_open_handle();
+std::unique_ptr<dztrader::Database> db_open_handle();
 
 /**
  * @brief 取该句柄的**交易域**只读 Session（懒打开）
@@ -97,10 +103,11 @@ std::unique_ptr<DzDatabase> db_open_handle();
  * 首次调用才打开 `<DZTRADER_HOME>/db/trade.db`，白名单只注册交易域表
  * （`db::td_schemas()`，ADR 0074 决策 2；当前六张，含 #933 的 `transfer_serials`）。
  *
- * 打开失败按其错误码抛异常（典型 `DZ_EC_DB_OPEN_FAILED`），并**逐句柄记住失败**：同一句柄
- * 对交易域的后续访问不再重试（见 `DzDatabase::Domain::Failure`）。
+ * 打开失败按其错误码抛异常（典型
+ * `dztrader::ErrorCode::DbOpenFailed`），并**逐句柄记住失败**：同一句柄
+ * 对交易域的后续访问不再重试（见 `dztrader::Database::Domain::Failure`）。
  */
-dztrader::db::Session& trade_session(DzDatabase& handle);
+dztrader::db::Session& trade_session(dztrader::Database& handle);
 
 /**
  * @brief 取该句柄的**行情域**只读 Session（懒打开）
@@ -112,7 +119,7 @@ dztrader::db::Session& trade_session(DzDatabase& handle);
  * 每个句柄各持一条行情连接（与交易域同一条「一线程一会话」约定）：句柄非线程安全共享，
  * 多线程各持一个句柄即可。
  */
-dztrader::db::Session& market_session(DzDatabase& handle);
+dztrader::db::Session& market_session(dztrader::Database& handle);
 
 /**
  * @brief 交易库固定路径（`<DZTRADER_HOME>/db/trade.db`, ADR 0041）
@@ -136,15 +143,15 @@ inline constexpr std::chrono::milliseconds kIngestFailureBackoffMs{1000};
  * @brief ingest 库句柄缓存获取结果 (FIX-5/FIX-7: 热路径复用 + WP3b 退避)
  */
 struct IngestDbAcquire {
-    DzDatabase* db = nullptr;  ///< 非空 = 可复用句柄 (缓存持有, 调用方不得 close)
-    bool report = false;       ///< true = 本次失败应输出诊断 (同一路径只置一次, FIX-3)
-    std::string error;         ///< 失败原因 (report = true 时非空; 退避跳过时为空)
+    dztrader::Database* db = nullptr;  ///< 非空 = 可复用句柄 (缓存持有, 调用方不得 close)
+    bool report = false;               ///< true = 本次失败应输出诊断 (同一路径只置一次, FIX-3)
+    std::string error;                 ///< 失败原因 (report = true 时非空; 退避跳过时为空)
 };
 
 /**
  * @brief 取进程内缓存的 ingest 只读句柄 (不抛异常)
  *
- * 缓存键 = 库文件路径: 命中则复用同一 `DzDatabase` (内部已持一个只读 Session)。
+ * 缓存键 = 库文件路径: 命中则复用同一 `dztrader::Database` (内部已持一个只读 Session)。
  * `dz_next_event` → gap 回补重试窗口内每次调用都会请求库，不复用等于反复打开同一个
  * SQLite 文件。
  *
@@ -189,7 +196,7 @@ void reset_ingest_cache_for_test();
  *
  * @return account_id -> "YYYYMMDD"; 无快照行的账户不在表中 (锚点日 = null)
  */
-std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db);
+std::unordered_map<std::string, std::string> account_anchor_days(dztrader::Database* db);
 
 /**
  * @brief 按账户/合约/交易日查询委托或成交（同构: account_id + instrument_id + date）
@@ -197,20 +204,20 @@ std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db)
  * @param table "orders" / "trades"
  * @param account_id 空串 = 不限定账户
  * @param instrument_id 空串 = 不限定合约
- * @param date 具体交易日（距纪元天数）; `DZ_DATE_NA` = 账户锚点日
+ * @param date 具体交易日（距纪元天数）; `dztrader::Date::INVALID.days_since_epoch()` = 账户锚点日
  *
- * `date = DZ_DATE_NA` 时：指定账户 → 该账户锚点日；不指定账户 → 每账户**各自**锚点日
- * （无快照行的账户不出行）。锚点日由 {@link account_anchor_days} 取得。
+ * `date = dztrader::Date::INVALID.days_since_epoch()` 时：指定账户 → 该账户锚点日；不指定账户 →
+ * 每账户**各自**锚点日 （无快照行的账户不出行）。锚点日由 {@link account_anchor_days} 取得。
  *
  * 返回列 = `tdstore` schema 声明序中的**业务列 + `seq`**（不含平台内部列
  * `gateway` / `ext`，ADR 0044 决策 2；列序与列名单源 = `tdstore::schema_catalog.h`）。
  * 行序 = seq 升序。空串条件表示不限定。异常抛给调用方。
  */
-DbQueryResult db_query_order_trade(DzDatabase* db,
+DbQueryResult db_query_order_trade(dztrader::Database* db,
                                    const std::string& account_id,
                                    const std::string& instrument_id,
                                    const std::string& table,
-                                   DzDate date);
+                                   dztrader::Date date);
 
 /**
  * @brief 按账户/合约/交易日查询持仓（`positions` 表）
@@ -218,10 +225,10 @@ DbQueryResult db_query_order_trade(DzDatabase* db,
  * 列 = positions 表业务列 + `seq`（无 `gateway`/`ext`）；`date` 语义同
  * {@link db_query_order_trade}。行序 = seq 升序。
  */
-DbQueryResult db_query_position(DzDatabase* db,
+DbQueryResult db_query_position(dztrader::Database* db,
                                 const std::string& account_id,
                                 const std::string& instrument_id,
-                                DzDate date);
+                                dztrader::Date date);
 
 /**
  * @brief 按账户/交易日查询资金（`trading_accounts` 表）
@@ -230,7 +237,9 @@ DbQueryResult db_query_position(DzDatabase* db,
  * {@link db_query_order_trade}。空串 account_id 表示不限定（全部账户各自的锚点日）。
  * 行序 = seq 升序。
  */
-DbQueryResult db_query_trading_account(DzDatabase* db, const std::string& account_id, DzDate date);
+DbQueryResult db_query_trading_account(dztrader::Database* db,
+                                       const std::string& account_id,
+                                       dztrader::Date date);
 
 /**
  * @brief 按账户 + seq 区间查询资源表 (回补用)
@@ -241,7 +250,7 @@ DbQueryResult db_query_trading_account(DzDatabase* db, const std::string& accoun
  * 行序 = seq 升序。未知资源抛异常。返回列 = 声明全列（内部解码按列名取用，
  * 不受 C API 业务列投影影响）。
  */
-DbQueryResult db_query_seq_range(DzDatabase* db,
+DbQueryResult db_query_seq_range(dztrader::Database* db,
                                  const std::string& resource,
                                  const std::string& account_id,
                                  uint64_t from,
@@ -253,7 +262,7 @@ DbQueryResult db_query_seq_range(DzDatabase* db,
  * @param resource "order"/"trade"/"position"/"trading_account" (仅 seq 表)
  * @return account_id -> MAX(seq)。表缺失/查询失败抛异常 (调用方逐表容错)。
  */
-std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase* db,
+std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(dztrader::Database* db,
                                                                       const std::string& resource);
 
 /**
@@ -261,7 +270,7 @@ std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase
  * @param resource 同 db_query_max_seq_by_account
  * @return 该账户 MAX(seq); 无行返回 0。表缺失/查询失败抛异常。
  */
-uint64_t db_query_account_max_seq(DzDatabase* db,
+uint64_t db_query_account_max_seq(dztrader::Database* db,
                                   const std::string& resource,
                                   const std::string& account_id);
 

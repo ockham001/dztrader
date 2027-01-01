@@ -125,8 +125,9 @@ std::optional<nlohmann::json> MdStateMachine::on_connect_timeout() {
     // 连接超时后无可用 API 实例，直接回 Idle（调用方负责 Release）
     set_state(MdState::Idle);
     SPDLOG_WARN("connect timeout | state=Idle");
-    return nlohmann::json{
-        {"level", DZ_NOTIFY_WARN}, {"message", "行情连接超时：" + detail}, {"popup", false}};
+    return nlohmann::json{{"level", dztrader::NotifyLevel::Warn},
+                          {"message", "行情连接超时：" + detail},
+                          {"popup", false}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_disconnect() {
@@ -134,7 +135,8 @@ std::optional<nlohmann::json> MdStateMachine::on_disconnect() {
         return std::nullopt;
     }
     set_state(MdState::Idle);
-    return nlohmann::json{{"level", DZ_NOTIFY_INFO}, {"message", "行情已断开"}, {"popup", false}};
+    return nlohmann::json{
+        {"level", dztrader::NotifyLevel::Info}, {"message", "行情已断开"}, {"popup", false}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_front_connected() {
@@ -144,7 +146,8 @@ std::optional<nlohmann::json> MdStateMachine::on_front_connected() {
         return std::nullopt;
     }
     set_state(MdState::Connected);
-    return nlohmann::json{{"level", DZ_NOTIFY_INFO}, {"message", "行情连接成功"}, {"popup", false}};
+    return nlohmann::json{
+        {"level", dztrader::NotifyLevel::Info}, {"message", "行情连接成功"}, {"popup", false}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_front_disconnected(int reason) {
@@ -153,7 +156,7 @@ std::optional<nlohmann::json> MdStateMachine::on_front_disconnected(int reason) 
         return std::nullopt;
     }
     set_state(MdState::Disconnected);
-    return nlohmann::json{{"level", DZ_NOTIFY_WARN},
+    return nlohmann::json{{"level", dztrader::NotifyLevel::Warn},
                           {"message", "行情断开：" + disconnect_reason_label(reason)},
                           {"popup", false}};
 }
@@ -184,7 +187,8 @@ std::optional<nlohmann::json> MdStateMachine::on_login_success(const std::string
     set_state(MdState::LoggedIn);
     SPDLOG_INFO("login success | sys_version={} trading_day={} login_time={}", sys_version,
                 trading_day, login_time);
-    return nlohmann::json{{"level", DZ_NOTIFY_INFO}, {"message", "行情登录成功"}, {"popup", false}};
+    return nlohmann::json{
+        {"level", dztrader::NotifyLevel::Info}, {"message", "行情登录成功"}, {"popup", false}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_login_failed(MdFailureCode code,
@@ -205,8 +209,9 @@ std::optional<nlohmann::json> MdStateMachine::on_login_failed(MdFailureCode code
     const std::string prefix =
         code == MdFailureCode::LoginTimeout ? "行情登录超时：" : "行情登录失败：";
     const std::string detail = message.empty() ? std::format("错误码 {}", error_id) : message;
-    return nlohmann::json{
-        {"level", DZ_NOTIFY_ERROR}, {"message", prefix + detail}, {"popup", /*popup=*/true}};
+    return nlohmann::json{{"level", dztrader::NotifyLevel::Error},
+                          {"message", prefix + detail},
+                          {"popup", /*popup=*/true}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_server_logout() {
@@ -217,8 +222,9 @@ std::optional<nlohmann::json> MdStateMachine::on_server_logout() {
     }
     set_state(MdState::Connected);
     SPDLOG_WARN("server logout | state=LoggedIn");
-    return nlohmann::json{
-        {"level", DZ_NOTIFY_WARN}, {"message", "行情被服务器登出"}, {"popup", /*popup=*/true}};
+    return nlohmann::json{{"level", dztrader::NotifyLevel::Warn},
+                          {"message", "行情被服务器登出"},
+                          {"popup", /*popup=*/true}};
 }
 
 void MdStateMachine::set_state(MdState new_state) {

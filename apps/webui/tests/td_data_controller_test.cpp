@@ -27,7 +27,7 @@
 #include <drogon/HttpResponse.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -135,14 +135,14 @@ protected:
     /// 一条委托（真 schema；status/volume/seq 可指定）。列清单来自共享夹具。
     void insert_order_row(const std::string& account_id,
                           int64_t order_id,
-                          int status,
+                          dztrader::OrderStatus status,
                           int volume,
                           int volume_traded,
                           uint64_t seq) {
         dztrader::test::TdOrderRowSeed seed;
         seed.account_id = account_id;
         seed.order_id = order_id;
-        seed.status = status;
+        seed.status = static_cast<int>(status);
         seed.volume = volume;
         seed.volume_traded = volume_traded;
         seed.seq = seq;
@@ -319,15 +319,15 @@ protected:
     }
 
     void ready(const std::string& account_id, int32_t date) {
-        DzAccountStatus status{};
+        dztrader::AccountStatus status{};
         dztrader::copy_string(status.account_id, account_id.c_str(), true);
-        status.state = DZ_ACCOUNT_READY;
-        status.date = date;
-        alignas(8) std::byte frame[sizeof(DzFrameHeader) + sizeof(DzAccountStatus)];
-        auto* header = reinterpret_cast<DzFrameHeader*>(frame);
+        status.state = dztrader::AccountState::Ready;
+        status.date = dztrader::Date{date};
+        alignas(8) std::byte frame[sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatus)];
+        auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame);
         header->frame_size = static_cast<uint32_t>(sizeof(frame));
-        header->frame_type = DZ_FRAME_ACCOUNT_STATUS;
-        std::memcpy(frame + sizeof(DzFrameHeader), &status, sizeof(status));
+        header->frame_type = dztrader::FRAME_ACCOUNT_STATUS;
+        std::memcpy(frame + sizeof(dztrader::FrameHeader), &status, sizeof(status));
         router_.dispatch(shm::FrameView(frame));
     }
 
@@ -573,9 +573,9 @@ TEST_F(TdDataControllerTest, DegradesInsteadOf5xxWhenNotWired) {
 TEST_F(TdDataControllerTest, StatsReturnsEnvelopeWithFourCounters) {
     create_db();
     // 三笔：未成交 5 手 / 全成 3 手 / 撤单 4 手。
-    insert_order_row("ACC1", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
-    insert_order_row("ACC1", 2, DZ_ORDER_ALL_TRADED, 3, 3, 12);
-    insert_order_row("ACC1", 3, DZ_ORDER_CANCELLED, 4, 0, 13);
+    insert_order_row("ACC1", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
+    insert_order_row("ACC1", 2, dztrader::OrderStatus::AllTraded, 3, 3, 12);
+    insert_order_row("ACC1", 3, dztrader::OrderStatus::Cancelled, 4, 0, 13);
     inject_stats_query();
     ready("ACC1", day_epoch(2026, 10, 9));
 
@@ -601,8 +601,8 @@ TEST_F(TdDataControllerTest, StatsReturnsEnvelopeWithFourCounters) {
 
 TEST_F(TdDataControllerTest, StatsIgnoresAllQueryParameters) {
     create_db();
-    insert_order_row("ACC1", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
-    insert_order_row("ACC2", 2, DZ_ORDER_NOT_TRADED, 2, 0, 12);
+    insert_order_row("ACC1", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
+    insert_order_row("ACC2", 2, dztrader::OrderStatus::NotTraded, 2, 0, 12);
     inject_stats_query();
     ready("ACC1", day_epoch(2026, 10, 9));
     ready("ACC2", day_epoch(2026, 10, 9));
@@ -651,21 +651,21 @@ TEST_F(TdDataControllerTest, StatsReturnsNotReadyWhenDomainNotWired) {
 
 TEST_F(TdDataControllerTest, StatsReflectsOfflineAndStaysReadyWithZeroCounters) {
     create_db();
-    insert_order_row("ACC1", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
+    insert_order_row("ACC1", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
     inject_stats_query();
     ready("ACC1", day_epoch(2026, 10, 9));
     EXPECT_EQ(body_of(invoke_stats())["stats"]["total_orders"].get<int64_t>(), 1);
 
     // 账户下线 → 在线集合变化触发重算：口径变空，但计数器仍 ready（不降级）。
-    DzAccountStatus status{};
+    dztrader::AccountStatus status{};
     dztrader::copy_string(status.account_id, "ACC1", true);
-    status.state = DZ_ACCOUNT_OFFLINE;
-    status.date = 0;
-    alignas(8) std::byte frame[sizeof(DzFrameHeader) + sizeof(DzAccountStatus)];
-    auto* header = reinterpret_cast<DzFrameHeader*>(frame);
+    status.state = dztrader::AccountState::Offline;
+    status.date = dztrader::Date::INVALID;
+    alignas(8) std::byte frame[sizeof(dztrader::FrameHeader) + sizeof(dztrader::AccountStatus)];
+    auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame);
     header->frame_size = static_cast<uint32_t>(sizeof(frame));
-    header->frame_type = DZ_FRAME_ACCOUNT_STATUS;
-    std::memcpy(frame + sizeof(DzFrameHeader), &status, sizeof(status));
+    header->frame_type = dztrader::FRAME_ACCOUNT_STATUS;
+    std::memcpy(frame + sizeof(dztrader::FrameHeader), &status, sizeof(status));
     router_.dispatch(shm::FrameView(frame));
 
     const auto body = body_of(invoke_stats());
@@ -1134,7 +1134,7 @@ TEST_F(TdDataControllerTest, RiskStatsCoexistsWithParentOrderStats) {
     // /api/td/stats 的 total_orders 按父单计（这里 1 笔），合规统计按柜台报文计（这里 3 笔）。
     // 两个端点在同一个 dzweb 里并存、互不覆盖。
     create_db();
-    insert_order_row("ACC1", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);  // 默认日期 20261009
+    insert_order_row("ACC1", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);  // 默认日期 20261009
     inject_stats_query();
     ready("ACC1", day_epoch(2026, 10, 9));
     feed_status("ACC1", "20261009", counters(/*order=*/3, /*cancel=*/2));

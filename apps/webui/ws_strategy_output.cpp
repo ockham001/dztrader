@@ -36,7 +36,7 @@ nlohmann::json build_unsubscribed(const std::string& strategy_id, const char* re
 }  // namespace
 
 std::optional<StrategyOutputFrame> parse_output_ui_frame(const shm::FrameView& view) {
-    // 帧布局首字段为 DzFrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
+    // 帧布局首字段为 dztrader::FrameHeader，&view.header() 即帧首地址；共享校验按原始帧字节读取。
     const auto check =
         io::check_ext_inst_frame(reinterpret_cast<const std::byte*>(&view.header()), true);
     const uint32_t frame_size = view.frame_size();

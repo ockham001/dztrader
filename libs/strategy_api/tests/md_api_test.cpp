@@ -58,7 +58,7 @@ class MdApiTest : public ::testing::Test {
 protected:
     std::string home_;
     std::filesystem::path shm_dir_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     /// dz_init 后创建, 定位其后: 可观察 SDK 写出的全部帧 (Reader 无默认构造, 用 optional)
     std::optional<Reader> probe_;
 
@@ -85,7 +85,7 @@ protected:
 
     /// 用独立 writer 模拟 master 写含 instance_id 的广播帧。
     /// 必须在 dz_init 之后调用 (策略事件 reader 定位在 init 时写位置)。
-    void emit_inst_frame(DzFrameType type, const std::string& instance) {
+    void emit_inst_frame(dztrader::FrameType type, const std::string& instance) {
         auto meta = ChannelMeta::open_only(
             dztrader::shm::channel_name(dztrader::CHANNEL_NAME_EVENT), shm_dir_);
         MultiWriter writer =
@@ -96,7 +96,7 @@ protected:
 
     /// 模拟行情进程写 NOTIFY_MD_STARTED 广播帧。
     void emit_md_started(const std::string& source) {
-        emit_inst_frame(DZ_FRAME_NOTIFY_MD_STARTED, source);
+        emit_inst_frame(dztrader::FRAME_NOTIFY_MD_STARTED, source);
     }
 
     /// 模拟行情进程向 test_md 通道写一帧行情数据 (验证策略侧 md reader 仍打开)。
@@ -104,9 +104,9 @@ protected:
         auto meta = ChannelMeta::open_only("test_md", shm_dir_);
         MultiWriter writer = MultiWriter::create(std::make_shared<ChannelMeta>(std::move(meta)),
                                                  "md_test_md_writer");
-        DzTick tick{};
+        dztrader::Tick tick{};
         dztrader::copy_string(tick.instrument_id, "IF2506", true);
-        ASSERT_TRUE(writer.write_frame(DZ_FRAME_TICK, tick));
+        ASSERT_TRUE(writer.write_frame(dztrader::FRAME_TICK, tick));
         writer.notify_subscribers();
     }
 
@@ -126,7 +126,7 @@ protected:
                 return std::nullopt;
             }
             const auto view = FrameView(frame);
-            if (view.type() != DZ_FRAME_REQUEST_MD_SUBSCRIBE) {
+            if (view.type() != dztrader::FRAME_REQUEST_MD_SUBSCRIBE) {
                 continue;
             }
             EXPECT_EQ(std::string_view(view.ext_inst_id()), "test_md")
@@ -167,13 +167,13 @@ protected:
 TEST_F(MdApiInitEnvTest, InitWithoutMdSourceFailsWithNotConfigured) {
     dztrader::env::unset("DZTRADER_MD_SOURCE");
     EXPECT_EQ(dz_init(), nullptr);
-    EXPECT_EQ(dz_errcode(), DZ_EC_MD_SOURCE_NOT_CONFIGURED);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::MdSourceNotConfigured));
 }
 
 TEST_F(MdApiInitEnvTest, InitWithEmptyMdSourceFailsWithNotConfigured) {
     dztrader::env::set("DZTRADER_MD_SOURCE", "");
     EXPECT_EQ(dz_init(), nullptr);
-    EXPECT_EQ(dz_errcode(), DZ_EC_MD_SOURCE_NOT_CONFIGURED);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::MdSourceNotConfigured));
 }
 
 // ── dz_subscribe / dz_unsubscribe 事务语义与期望集合 ──
@@ -218,14 +218,14 @@ TEST_F(MdApiTest, SubscribeDedupsInstruments) {
 
 TEST_F(MdApiTest, SubscribeNullInstrumentsRejected) {
     EXPECT_FALSE(dz_subscribe(ctx_, nullptr, 1, true));
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
 }
 
 TEST_F(MdApiTest, SubscribeZeroCountRejected) {
     // api.h: NULL 或 count=0 均为无效调用 (数组非空也必须拒绝)
     const char* const insts[] = {"IF2506"};
     EXPECT_FALSE(dz_subscribe(ctx_, insts, 0, true));
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
     EXPECT_EQ(read_next_subscribe(), std::nullopt);  // 拒绝时不得写帧
 }
 
@@ -233,7 +233,7 @@ TEST_F(MdApiTest, SubscribeAllNullArrayRejected) {
     // 数组非 NULL 但元素全为 nullptr: 去重后无有效合约 -> 无效调用
     const char* const insts[] = {nullptr, nullptr};
     EXPECT_FALSE(dz_subscribe(ctx_, insts, 2, true));
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
     EXPECT_EQ(read_next_subscribe(), std::nullopt);
 }
 
@@ -254,7 +254,7 @@ TEST_F(MdApiTest, UnsubscribeZeroCountMeansAll) {
 TEST_F(MdApiTest, UnsubscribeAllNullArrayRejected) {
     const char* const insts[] = {nullptr, nullptr};
     EXPECT_FALSE(dz_unsubscribe(ctx_, insts, 2));
-    EXPECT_EQ(dz_errcode(), DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(dz_errcode(), static_cast<int32_t>(dztrader::ErrorCode::InvalidParam));
     EXPECT_EQ(read_next_subscribe(), std::nullopt);
 }
 
@@ -331,7 +331,7 @@ TEST_F(MdApiTest, NotifyMdStoppedInterceptedAndStartStillResubscribes) {
     ASSERT_TRUE(dz_subscribe(ctx_, insts, 2, true));
     drain_non_subscribe();
 
-    emit_inst_frame(DZ_FRAME_NOTIFY_MD_STOPPED, "test_md");
+    emit_inst_frame(dztrader::FRAME_NOTIFY_MD_STOPPED, "test_md");
     EXPECT_EQ(dz_next_event(ctx_), nullptr);         // 用户拿不到停止通知
     EXPECT_EQ(read_next_subscribe(), std::nullopt);  // 停止通知本身不产生订阅帧
 
@@ -339,7 +339,7 @@ TEST_F(MdApiTest, NotifyMdStoppedInterceptedAndStartStillResubscribes) {
     emit_md_tick();
     const void* md_frame = dz_next_md(ctx_);
     ASSERT_NE(md_frame, nullptr) << "md reader must stay open after NOTIFY_MD_STOPPED";
-    EXPECT_EQ(FrameView(static_cast<const std::byte*>(md_frame)).type(), DZ_FRAME_TICK);
+    EXPECT_EQ(FrameView(static_cast<const std::byte*>(md_frame)).type(), dztrader::FRAME_TICK);
 
     // 行情服务重启: STARTED 仍能补订阅期望集合
     emit_md_started("test_md");

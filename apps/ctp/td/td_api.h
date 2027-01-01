@@ -22,7 +22,7 @@
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_events.h"
 #include "common/trading_calendar.h"
@@ -100,7 +100,7 @@ public:
     ~TdApi();
 
     /// 主循环入口。首次调用时执行初始化 (started_ 标志), 之后循环处理帧/事件/定时器,
-    /// 直到收到 DZ_FRAME_SHUTDOWN / 外部信号 / 异常。阻塞调用。
+    /// 直到收到 dztrader::FRAME_SHUTDOWN / 外部信号 / 异常。阻塞调用。
     void run();
 
     /// 设置 td 配置, 必须在 run() 前调用
@@ -153,11 +153,12 @@ private:
     /// 按 account_id 直接断开 (TD_DISCONNECT 帧路径 + 自动调度共用)。
     /// find_session -> disconnect() -> erase。无 session 时 no-op。
     void disconnect_account_by_id(const std::string& account_id);
-    /// 处理 TD_ORDER_REQ 帧 (契约 td-order: basic 广播帧): 解析 payload DzOrderReq,
+    /// 处理 TD_ORDER_REQ 帧 (契约 td-order: basic 广播帧): 解析 payload dztrader::OrderReq,
     /// 按 account_id 归属过滤后 find_session + place_order
     void on_order_req(const shm::FrameView& view);
-    /// 处理 TD_ORDER_CANCEL_REQ 帧 (契约 td-order: basic 广播帧): 解析 payload DzOrderCancelReq
-    /// (order_id + account_id), 按 account_id 归属过滤后 find_session + cancel_order
+    /// 处理 TD_ORDER_CANCEL_REQ 帧 (契约 td-order: basic 广播帧): 解析 payload
+    /// dztrader::OrderCancelReq (order_id + account_id), 按 account_id 归属过滤后 find_session +
+    /// cancel_order
     void on_cancel_req(const shm::FrameView& view);
     /// 处理 TD_REFRESH_REQ 帧（契约 td-refresh: JSON ext 帧、无 instance_id）：
     /// 按 payload `account_id` 归属过滤，对 Ready 会话置脏一次（不保证立即发送）。
@@ -194,7 +195,8 @@ private:
     AccountSession* find_session(const std::string& account_id);
 
     // === 状态/健康度 ===
-    /// 推送指定账户的当前状态到 SHM (DZ_FRAME_RTN_TD_STATUS + RTN_PROGRESS, payload 为 TdStatus)
+    /// 推送指定账户的当前状态到 SHM (dztrader::FRAME_TD_RTN_STATUS + RTN_PROGRESS, payload 为
+    /// TdStatus)
     /// @param publish_progress 是否同时推 RTN_PROGRESS。默认 true；只有「合规计数变化、
     ///   状态字段没变」时由 {@link publish_changed_states} 传 false —— 进度帧重复推是纯浪费。
     void update_status(const std::string& account_id, bool publish_progress = true);
@@ -222,7 +224,7 @@ private:
     /// (契约场景 3)。date 为空串或 state!=READY 时帧内 date=0。
     /// force=true = 权威全量重推, 绕过去重 — snapshot/query 应答路径用 (spec §3.1 重启快照自愈)。
     void write_account_status(const std::string& account_id,
-                              DzAccountState state,
+                              dztrader::AccountState state,
                               const std::string& date,
                               bool force = false);
     /// 对 config_.accounts 全量重推 (无 session=Offline; spec §3.1 配置加载即推)
@@ -236,7 +238,7 @@ private:
     void report_state();
     /// 上报完整快照: 推 RTN_TD_CONFIG (脱敏) + RTN_LOG_CONFIG + 每个 session 的 RTN_TD_STATUS。
     /// 注意: tdctp 不上报 SHM 配置 (事件通道由 master 管理)。
-    /// 由 run() 启动时和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发
+    /// 由 run() 启动时和 dztrader::FRAME_QUERY_FULL_SNAPSHOT 帧触发
     void report_full_snapshot();
     /// 上报当前 td 配置 (脱敏): 推 RTN_TD_CONFIG
     void report_config();
@@ -285,10 +287,10 @@ private:
     void try_recover_login();
 
     // === 事件通道预加载 (实现在 td_api_scheduled.cpp, 与 md_api_scheduled.cpp 组织一致) ===
-    /// 事件通道预加载: 收到 DZ_FRAME_PRELOAD_EVENT_SHM 广播后随机延迟 0-5s 执行三件套
-    void schedule_event_shm_preload(const DzShmPreload& params);
+    /// 事件通道预加载: 收到 dztrader::FRAME_PRELOAD_EVENT_SHM 广播后随机延迟 0-5s 执行三件套
+    void schedule_event_shm_preload(const dztrader::ShmPreload& params);
     /// 事件通道预加载定时器回调: 对 reader_ + event_writer_ 执行三件套
-    void on_event_shm_timer(const DzShmPreload& params);
+    void on_event_shm_timer(const dztrader::ShmPreload& params);
 
     // === 成员变量 ===
     std::string name_;                              ///< 网关名 (= exe_stem)
@@ -381,7 +383,8 @@ void TdApi::dispatch(TdEvent& event, void (AccountSession::*handler)(const T&)) 
         (session->*handler)(*rsp);
     } catch (const dztrader::Exception& e) {
         SPDLOG_ERROR("dispatch failed | type={} account={} code={} error=\"{}\"",
-                     magic_enum::enum_name(event.type), rsp->account_id, e.code(), e.what());
+                     magic_enum::enum_name(event.type), rsp->account_id,
+                     static_cast<int32_t>(e.code()), e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("dispatch failed | type={} account={} error=\"{}\"",
                      magic_enum::enum_name(event.type), rsp->account_id, e.what());
@@ -410,8 +413,8 @@ void TdApi::dispatch(TdEvent& event, void (AccountSession::*handler)(const T&)) 
                      rsp->account_id);
     }
     // Task 6 (spec §4.2 "最后一条重推"): Ready 翻转后、同 handler 返回周期内重推
-    // 追加流最后一条 (原 seq 直接写帧). 与 DZ_FRAME_ACCOUNT_STATUS Ready 广播同周期, 顺序确定:
-    // 先广播 Ready (消费端拿到 DB 已稳定标记), 再重推触发帧 (带 seq 的保证到达帧).
+    // 追加流最后一条 (原 seq 直接写帧). 与 dztrader::FRAME_ACCOUNT_STATUS Ready 广播同周期,
+    // 顺序确定: 先广播 Ready (消费端拿到 DB 已稳定标记), 再重推触发帧 (带 seq 的保证到达帧).
     if (before != TdState::Ready && after == TdState::Ready) {
         session->repush_last_records();
     }

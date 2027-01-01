@@ -57,8 +57,9 @@
 #include <nlohmann/json.hpp>
 
 #include <dztrader/core/timer_queue.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -175,7 +176,7 @@ protected:
                           const std::string& order_ref,
                           const std::string& order_sys_id,
                           const nlohmann::json& extra_ext = nlohmann::json::object(),
-                          int8_t status = DZ_ORDER_NOT_TRADED,
+                          dztrader::OrderStatus status = dztrader::OrderStatus::NotTraded,
                           int32_t volume = 1,
                           const char* strategy_id = "strat1",
                           int32_t volume_traded = 0) {
@@ -197,7 +198,7 @@ protected:
         s.bind(4, strategy_id);
         s.bind(5, "IF2506");
         s.bind(6, "CFFEX");
-        s.bind(7, static_cast<int>(DZ_DIRECTION_LONG));
+        s.bind(7, static_cast<int>(dztrader::Direction::Long));
         s.bind(8, static_cast<int>(status));
         s.bind(9, volume);
         s.bind(10, volume_traded);  // #810: 重放去重比 volume_traded, 建模已部分成交的行要用
@@ -210,9 +211,9 @@ protected:
     /// 一条 leg 的落库事实（`orders.ext.legs` 数组元素）。
     struct TestLeg {
         std::string order_ref;
-        std::string order_sys_id;                 ///< 空 = 回报未到（方式 A 不可用）
-        int8_t status = DZ_ORDER_NOT_TRADED;      ///< 柜台状态
-        int8_t effect = DZ_POSITION_EFFECT_OPEN;  ///< 该 leg 的真实开平
+        std::string order_sys_id;  ///< 空 = 回报未到（方式 A 不可用）
+        dztrader::OrderStatus status = dztrader::OrderStatus::NotTraded;   ///< 柜台状态
+        dztrader::PositionEffect effect = dztrader::PositionEffect::Open;  ///< 该 leg 的真实开平
         int32_t volume = 1;
         int32_t volume_traded = 0;
         int32_t volume_canceled = 0;
@@ -237,7 +238,7 @@ protected:
             if (leg.volume_canceled != 0) {
                 item[kOrderLegExtVolumeCanceled] = leg.volume_canceled;
             }
-            if (leg.status != DZ_ORDER_SUBMITTING) {
+            if (leg.status != dztrader::OrderStatus::Submitting) {
                 // 已回报 leg 的柜台时间（重启后重放去重按 leg 比这几个字段）
                 item[kOrderLegExtTime] = 34245;
                 item[kOrderLegExtInsertTime] = kReportEpoch;
@@ -248,7 +249,7 @@ protected:
         }
         ext[kOrderExtLegs] = std::move(arr);
         insert_day_order(order_id, legs.front().order_ref, legs.front().order_sys_id, ext,
-                         DZ_ORDER_NOT_TRADED, parent_volume);
+                         dztrader::OrderStatus::NotTraded, parent_volume);
     }
 
     /// 模拟进程重启后的登录日装载：新建只读连接 → 生产 `load_trading_day_baseline` → Ready。
@@ -277,18 +278,18 @@ protected:
     static std::vector<TestLeg> three_active_legs() {
         return {TestLeg{.order_ref = "000000000201",
                         .order_sys_id = "    900201",
-                        .status = DZ_ORDER_NOT_TRADED,
-                        .effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                        .status = dztrader::OrderStatus::NotTraded,
+                        .effect = dztrader::PositionEffect::CloseYesterday,
                         .volume = 2},
                 TestLeg{.order_ref = "000000000202",
                         .order_sys_id = "    900202",
-                        .status = DZ_ORDER_NOT_TRADED,
-                        .effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                        .status = dztrader::OrderStatus::NotTraded,
+                        .effect = dztrader::PositionEffect::CloseToday,
                         .volume = 1},
                 TestLeg{.order_ref = "000000000203",
                         .order_sys_id = "    900203",
-                        .status = DZ_ORDER_NOT_TRADED,
-                        .effect = DZ_POSITION_EFFECT_OPEN,
+                        .status = dztrader::OrderStatus::NotTraded,
+                        .effect = dztrader::PositionEffect::Open,
                         .volume = 2}};
     }
 
@@ -766,8 +767,9 @@ TEST_F(TdCancelOrderTest, ExternalRestartDayLoadRebuildsLocatorAndCancelStillWor
     // 外部单的当日委托行带定位字段（策略列 `/external`）：重启后登录日装载同样重建映射与
     // 撤单上下文（#788），重启前的挂单仍可撤 —— 与本地单同一路径。
     insert_day_order(/*order_id=*/301, "000000000301", "    900301",
-                     /*extra_ext=*/nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED,
-                     /*volume=*/1, /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+                     /*extra_ext=*/nlohmann::json::object(),
+                     /*status=*/dztrader::OrderStatus::NotTraded,
+                     /*volume=*/1, /*strategy_id=*/dztrader::platform::STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
@@ -860,9 +862,9 @@ TEST_F(TdCancelOrderTest, RestartCancelSkipsTerminalLegs) {
     // 已终态 leg 跳过（正常路径，不是错误），也不占柜台撤单流控：
     // leg1 全成、leg2 已撤、leg3 仍在飞 → 只对 leg3 发一次。
     auto legs = three_active_legs();
-    legs[0].status = DZ_ORDER_ALL_TRADED;
+    legs[0].status = dztrader::OrderStatus::AllTraded;
     legs[0].volume_traded = 2;
-    legs[1].status = DZ_ORDER_CANCELLED;
+    legs[1].status = dztrader::OrderStatus::Cancelled;
     legs[1].volume_canceled = 1;
     insert_multi_leg_day_order(/*order_id=*/202, legs);
     load_day_for_restart();
@@ -875,7 +877,7 @@ TEST_F(TdCancelOrderTest, RestartCancelSkipsTerminalLegs) {
 TEST_F(TdCancelOrderTest, RestartCancelReturnsNothingToCancelWhenAllLegsTerminal) {
     auto legs = three_active_legs();
     for (TestLeg& leg : legs) {
-        leg.status = DZ_ORDER_ALL_TRADED;
+        leg.status = dztrader::OrderStatus::AllTraded;
         leg.volume_traded = leg.volume;
     }
     insert_multi_leg_day_order(/*order_id=*/203, legs);
@@ -890,7 +892,7 @@ TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
     // 该 leg 本地构造失败。其余两条照常撤，返回值必须区分「部分发出」而非 bool false。
     auto legs = three_active_legs();
     legs[2].order_sys_id.clear();
-    legs[2].status = DZ_ORDER_SUBMITTING;
+    legs[2].status = dztrader::OrderStatus::Submitting;
     insert_multi_leg_day_order(/*order_id=*/204, legs);
     load_day_for_restart();
 
@@ -924,22 +926,22 @@ TEST_F(TdCancelOrderTest, BatchCancelCoversPartiallyTradedAndSkipsTerminalParent
     insert_multi_leg_day_order(600, {
                                         TestLeg{.order_ref = "000000000601",
                                                 .order_sys_id = "    900601",
-                                                .status = DZ_ORDER_PART_TRADED,
-                                                .effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                                .status = dztrader::OrderStatus::PartTraded,
+                                                .effect = dztrader::PositionEffect::CloseYesterday,
                                                 .volume = 3,
                                                 .volume_traded = 1},
                                         TestLeg{.order_ref = "000000000602",
                                                 .order_sys_id = "    900602",
-                                                .status = DZ_ORDER_CANCELLED,
-                                                .effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                                .status = dztrader::OrderStatus::Cancelled,
+                                                .effect = dztrader::PositionEffect::CloseToday,
                                                 .volume = 2,
                                                 .volume_canceled = 1},
                                     });
     insert_multi_leg_day_order(601, {
                                         TestLeg{.order_ref = "000000000611",
                                                 .order_sys_id = "    900611",
-                                                .status = DZ_ORDER_ALL_TRADED,
-                                                .effect = DZ_POSITION_EFFECT_OPEN,
+                                                .status = dztrader::OrderStatus::AllTraded,
+                                                .effect = dztrader::PositionEffect::Open,
                                                 .volume = 1,
                                                 .volume_traded = 1},
                                     });
@@ -967,7 +969,7 @@ TEST_F(TdCancelOrderTest, BatchCancelSendsEveryActiveLegOfMultiLegParent) {
     // AC：多 leg 父单批量撤单时撤掉全部未终态 leg（与 #583 的 leg 粒度定位协同）。
     // 3 leg 中 1 条终态 → 只发 2 条，且两条定位各不同（否则又退回「只撤 1 个 leg」）。
     auto legs = three_active_legs();
-    legs[0].status = DZ_ORDER_ALL_TRADED;
+    legs[0].status = dztrader::OrderStatus::AllTraded;
     legs[0].volume_traded = 2;
     insert_multi_leg_day_order(/*order_id=*/203, legs);
     load_day_for_restart();
@@ -992,8 +994,8 @@ TEST_F(TdCancelOrderTest, BatchCancelFiltersByInstrument) {
     // AC：按账户与**按合约**两种范围都可用。批量撤单的范围 = 账户 + 可选合约过滤。
     insert_multi_leg_day_order(210, {TestLeg{.order_ref = "000000000210",
                                              .order_sys_id = "    900210",
-                                             .status = DZ_ORDER_NOT_TRADED,
-                                             .effect = DZ_POSITION_EFFECT_OPEN,
+                                             .status = dztrader::OrderStatus::NotTraded,
+                                             .effect = dztrader::PositionEffect::Open,
                                              .volume = 1}});
     load_day_for_restart();
     sent().clear();
@@ -1015,8 +1017,9 @@ TEST_F(TdCancelOrderTest, BatchCancelFiltersByInstrument) {
 TEST_F(TdCancelOrderTest, BatchCancelCoversExternalOrdersWithLocator) {
     // #788: 批量撤单不再按来源排除外部单 —— 范围与能力只看定位信息（与单笔撤单同一判据）。
     insert_day_order(/*order_id=*/401, "000000000401", "    900401",
-                     /*extra_ext=*/nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED,
-                     /*volume=*/1, /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+                     /*extra_ext=*/nlohmann::json::object(),
+                     /*status=*/dztrader::OrderStatus::NotTraded,
+                     /*volume=*/1, /*strategy_id=*/dztrader::platform::STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
     sent().clear();
 
@@ -1037,8 +1040,9 @@ TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) 
     // 必须计 `failed` 而不是 `skipped`：「不是本平台下的单」不等于「已结束，无需撤」，
     // 用户看到的应是需要排查的失败，而不是被静默吞掉。
     insert_day_order(/*order_id=*/402, /*order_ref=*/"", /*order_sys_id=*/"",
-                     nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
-                     /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+                     nlohmann::json::object(), /*status=*/dztrader::OrderStatus::NotTraded,
+                     /*volume=*/1,
+                     /*strategy_id=*/dztrader::platform::STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
     sent().clear();
 
@@ -1059,7 +1063,8 @@ TEST_F(TdCancelOrderTest, BatchCancelSkipsTerminalParentWithoutLocator) {
     // `skipped`（「确实没有可撤的东西」），而不是 `failed`（会让用户去排查一件不存在的事，
     // 也违反契约 td-order「批量撤单」的 `skipped` 判据「本地拒单从未发出」）。
     insert_day_order(/*order_id=*/403, /*order_ref=*/"", /*order_sys_id=*/"",
-                     nlohmann::json::object(), /*status=*/DZ_ORDER_REJECTED, /*volume=*/1);
+                     nlohmann::json::object(), /*status=*/dztrader::OrderStatus::Rejected,
+                     /*volume=*/1);
     load_day_for_restart();
     sent().clear();
 
@@ -1095,8 +1100,8 @@ TEST_F(TdCancelOrderTest, BatchCancelStillWorksWhileTradingPaused) {
     // 这条 AC 在单笔撤单上已由 place_order 目标覆盖；批量入口是另一条路径，必须单独钉。
     insert_multi_leg_day_order(220, {TestLeg{.order_ref = "000000000220",
                                              .order_sys_id = "    900220",
-                                             .status = DZ_ORDER_NOT_TRADED,
-                                             .effect = DZ_POSITION_EFFECT_OPEN,
+                                             .status = dztrader::OrderStatus::NotTraded,
+                                             .effect = dztrader::PositionEffect::Open,
                                              .volume = 1}});
     load_day_for_restart();
     sent().clear();
@@ -1132,7 +1137,7 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
     const auto frames = dztrader::test::read_frames(*reader_);
     int order_frames = 0;
     for (const auto& frame : frames) {
-        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+        if (shm::FrameView{frame.get()}.type() == dztrader::FRAME_ORDER_REPORT) {
             ++order_frames;
         }
     }
@@ -1151,8 +1156,8 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     // 重放被去重基准吞掉（不推帧 / 不落库 / 不分配 seq），库内归属仍是 `/external`。
     insert_day_order(/*order_id=*/501, "000000000501", "    900501",
                      /*extra_ext=*/{{kOrderExtUpdateTime, kReportEpoch}},
-                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
-                     /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+                     /*status=*/dztrader::OrderStatus::NotTraded, /*volume=*/1,
+                     /*strategy_id=*/dztrader::platform::STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
 
@@ -1165,7 +1170,7 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
 
     int order_frames = 0;
     for (const auto& frame : dztrader::test::read_frames(*reader_)) {
-        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+        if (shm::FrameView{frame.get()}.type() == dztrader::FRAME_ORDER_REPORT) {
             ++order_frames;
         }
     }
@@ -1176,7 +1181,7 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     db.exec("PRAGMA busy_timeout=5000");
     SQLite::Statement q(db, "SELECT strategy_id FROM orders WHERE order_id = 501");
     ASSERT_TRUE(q.executeStep());
-    EXPECT_EQ(q.getColumn(0).getString(), DZ_STRATEGY_ID_EXTERNAL)
+    EXPECT_EQ(q.getColumn(0).getString(), dztrader::platform::STRATEGY_ID_EXTERNAL)
         << "attribution must not be rewritten by a replayed report";
 }
 
@@ -1211,14 +1216,16 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
                      {{kOrderExtUpdateTime, kReportEpoch},
                       {kOrderLegExtFrontId, 1},
                       {kOrderLegExtSessionId, 1234}},
-                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1, /*strategy_id=*/"strat1",
+                     /*status=*/dztrader::OrderStatus::NotTraded, /*volume=*/1,
+                     /*strategy_id=*/"strat1",
                      /*volume_traded=*/0);
     insert_day_order(kOrderIdB, kRef, kSysIdB,
                      /*extra_ext=*/
                      {{kOrderExtUpdateTime, kReportEpoch},
                       {kOrderLegExtFrontId, 1},
                       {kOrderLegExtSessionId, 5678}},
-                     /*status=*/DZ_ORDER_PART_TRADED, /*volume=*/1, /*strategy_id=*/"strat1",
+                     /*status=*/dztrader::OrderStatus::PartTraded, /*volume=*/1,
+                     /*strategy_id=*/"strat1",
                      /*volume_traded=*/1);
 
     load_day_for_restart();
@@ -1255,7 +1262,7 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     //     要么它的对比集与基准不等（错配的直接证据）。
     int order_frames = 0;
     for (const auto& frame : dztrader::test::read_frames(*reader_)) {
-        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+        if (shm::FrameView{frame.get()}.type() == dztrader::FRAME_ORDER_REPORT) {
             ++order_frames;
         }
     }
@@ -1319,11 +1326,12 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     int forwarded = 0;
     for (const auto& frame : dztrader::test::read_frames(*reader_)) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+        if (view.type() != dztrader::FRAME_ORDER_REPORT) {
             continue;
         }
         ++forwarded;
-        EXPECT_EQ(view.payload<DzOrderReport>().order_id, static_cast<DzOrderId>(kOrderIdA))
+        EXPECT_EQ(view.payload<dztrader::OrderReport>().order_id,
+                  static_cast<dztrader::OrderId>(kOrderIdA))
             << "a genuinely-changed replay must be forwarded under its OWN order_id";
     }
     EXPECT_EQ(forwarded, 1)
@@ -1362,7 +1370,7 @@ TEST_F(TdCancelOrderTest, ZeroSessionReportFallsBackInsteadOfInventingAnExternal
                      {{kOrderExtUpdateTime, kReportEpoch},
                       {kOrderLegExtFrontId, 1},
                       {kOrderLegExtSessionId, 1234}},
-                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1);
+                     /*status=*/dztrader::OrderStatus::NotTraded, /*volume=*/1);
     load_day_for_restart();
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
 

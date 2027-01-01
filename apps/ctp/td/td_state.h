@@ -10,7 +10,7 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <dztrader/core/json_enum.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 #include "td/td_compliance_stats.h"  // ComplianceCounters（状态帧 ext.compliance）
 
@@ -211,15 +211,15 @@ nlohmann::json td_status_payload_for(const TdStatus& status,
 /// 与登录成功合并为一条、不再单独发送（返回值被刻意丢弃）；失败链则用 `*_failed_message()`
 /// 拼具体场景（见 `push_notification`）。
 struct TdNotification {
-    DzNotifyLevel level = DZ_NOTIFY_INFO;  ///< INFO/WARN/ERROR
-    bool popup = false;                    ///< 是否出常驻 toast（ADR 0080：唯一的呈现面判据）
-    std::string message;                   ///< 中文消息
+    dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;  ///< INFO/WARN/ERROR
+    bool popup = false;   ///< 是否出常驻 toast（ADR 0080：唯一的呈现面判据）
+    std::string message;  ///< 中文消息
 };
 
 /// TdState → 策略可见三态聚合映射 (spec §2.1)。
 /// Ready 与 TdHealth::Up 同一判定点; 内部状态演进不得破坏此映射的稳定性。
 /// 失败态属「会话未就绪」: 与它停住的那一段同类, 归 LoggingIn (契约 account-status)。
-DzAccountState account_state_of(TdState state) noexcept;
+dztrader::AccountState account_state_of(TdState state) noexcept;
 
 /// CTP 交易网关的状态机。
 /// 不依赖 CTP SDK 或共享内存, 可完全独立测试。

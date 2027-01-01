@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -48,12 +49,12 @@ static_assert(!single_session(200, 100).valid());
 
 // 交易日内秒换算是 constexpr 的；18:00 / 00:00 / 23:59:59 边界在此定型。
 static_assert(TradingTime::ANCHOR_CLOCK_SEC == 64800);
-static_assert(TradingTime::from_clock(64800) == 0);  // 18:00 是交易日起点
-static_assert(TradingTime::to_clock(0) == 64800);
-static_assert(TradingTime::from_clock(0) == 21600);  // 00:00
-static_assert(TradingTime::to_clock(21600) == 0);
-static_assert(TradingTime::from_clock(86399) == 21599);  // 23:59:59
-static_assert(TradingTime::to_clock(21599) == 86399);
+static_assert(TradingTime::from_clock(Time{64800}) == 0);  // 18:00 是交易日起点
+static_assert(TradingTime::to_clock(0) == Time{64800});
+static_assert(TradingTime::from_clock(Time{0}) == 21600);  // 00:00
+static_assert(TradingTime::to_clock(21600) == Time{0});
+static_assert(TradingTime::from_clock(Time{86399}) == 21599);  // 23:59:59
+static_assert(TradingTime::to_clock(21599) == Time{86399});
 
 // 公开头只依赖标准库与 SDK 公开 POD：Bar 是定长 POD。
 static_assert(std::is_trivially_copyable_v<Bar>);
@@ -63,27 +64,27 @@ static_assert(std::is_standard_layout_v<Bar>);
 
 TEST(TradingTimeTest, BoundariesRoundTrip) {
     // 18:00：交易日切换点
-    EXPECT_EQ(TradingTime::from_clock(18 * 3600), 0);
-    EXPECT_EQ(TradingTime::to_clock(0), 18 * 3600);
+    EXPECT_EQ(TradingTime::from_clock(Time{18 * 3600}), 0);
+    EXPECT_EQ(TradingTime::to_clock(0), (Time{18 * 3600}));
 
     // 00:00：夜盘跨过自然日午夜
-    EXPECT_EQ(TradingTime::from_clock(0), 6 * 3600);
-    EXPECT_EQ(TradingTime::to_clock(6 * 3600), 0);
+    EXPECT_EQ(TradingTime::from_clock(Time{0}), 6 * 3600);
+    EXPECT_EQ(TradingTime::to_clock(6 * 3600), (Time{0}));
 
     // 23:59:59：交易日最后一个墙钟秒
-    EXPECT_EQ(TradingTime::from_clock(86399), 21599);
-    EXPECT_EQ(TradingTime::to_clock(21599), 86399);
+    EXPECT_EQ(TradingTime::from_clock(Time{86399}), 21599);
+    EXPECT_EQ(TradingTime::to_clock(21599), (Time{86399}));
 
     // 09:00 / 15:00：日盘小节端点
-    EXPECT_EQ(TradingTime::from_clock(9 * 3600), TSEC_09_00);
-    EXPECT_EQ(TradingTime::from_clock(15 * 3600), TSEC_15_00);
-    EXPECT_EQ(TradingTime::to_clock(TSEC_09_00), 9 * 3600);
-    EXPECT_EQ(TradingTime::to_clock(TSEC_15_00), 15 * 3600);
+    EXPECT_EQ(TradingTime::from_clock(Time{9 * 3600}), TSEC_09_00);
+    EXPECT_EQ(TradingTime::from_clock(Time{15 * 3600}), TSEC_15_00);
+    EXPECT_EQ(TradingTime::to_clock(TSEC_09_00), (Time{9 * 3600}));
+    EXPECT_EQ(TradingTime::to_clock(TSEC_15_00), (Time{15 * 3600}));
 }
 
 TEST(TradingTimeTest, ClockToTradingSecRoundTripAllSeconds) {
     for (int32_t clock = 0; clock < SECS_PER_DAY; ++clock) {
-        ASSERT_EQ(TradingTime::to_clock(TradingTime::from_clock(clock)), clock)
+        ASSERT_EQ(TradingTime::to_clock(TradingTime::from_clock(Time{clock})), (Time{clock}))
             << "clock=" << clock;
     }
 }
@@ -109,39 +110,39 @@ TEST(BarTest, DailyBarEndsAtZeroAndStartsAtAnchor) {
     bar.begin_sec = 0;
     bar.period_sec = 0;
     EXPECT_EQ(bar.standard_end_sec(), 0);
-    EXPECT_EQ(bar.begin_clock(), TradingTime::ANCHOR_CLOCK_SEC);
+    EXPECT_EQ(bar.begin_clock(), (Time{TradingTime::ANCHOR_CLOCK_SEC}));
 }
 
 TEST(BarTest, BeginClockMapsTradingSecToWallClock) {
     Bar bar{};
 
     bar.begin_sec = 0;  // 18:00
-    EXPECT_EQ(bar.begin_clock(), 64800);
+    EXPECT_EQ(bar.begin_clock(), (Time{64800}));
 
     bar.begin_sec = 6 * 3600;  // 00:00
-    EXPECT_EQ(bar.begin_clock(), 0);
+    EXPECT_EQ(bar.begin_clock(), (Time{0}));
 
     bar.begin_sec = TSEC_09_00;  // 09:00
-    EXPECT_EQ(bar.begin_clock(), 9 * 3600);
+    EXPECT_EQ(bar.begin_clock(), (Time{9 * 3600}));
 
     bar.begin_sec = 21599;  // 23:59:59
-    EXPECT_EQ(bar.begin_clock(), 86399);
+    EXPECT_EQ(bar.begin_clock(), (Time{86399}));
 
     bar.begin_sec = 86399;  // 17:59:59（交易日终点前 1 秒）
-    EXPECT_EQ(bar.begin_clock(), 64800 - 1);
+    EXPECT_EQ(bar.begin_clock(), (Time{64800 - 1}));
 }
 
 TEST(BarTest, LastTickClockMapsTradingSecToWallClock) {
     Bar bar{};
 
     bar.last_tick_sec = 21599;  // 23:59:59
-    EXPECT_EQ(bar.last_tick_clock(), 86399);
+    EXPECT_EQ(bar.last_tick_clock(), (Time{86399}));
 
     bar.last_tick_sec = 0;  // 18:00
-    EXPECT_EQ(bar.last_tick_clock(), 64800);
+    EXPECT_EQ(bar.last_tick_clock(), (Time{64800}));
 
     bar.last_tick_sec = TSEC_09_00;  // 09:00
-    EXPECT_EQ(bar.last_tick_clock(), 9 * 3600);
+    EXPECT_EQ(bar.last_tick_clock(), (Time{9 * 3600}));
 }
 
 TEST(TradingSessionTableTest, SingleSessionIsValid) { EXPECT_TRUE(DAY_SESSION.valid()); }

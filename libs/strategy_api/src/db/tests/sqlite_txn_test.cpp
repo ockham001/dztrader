@@ -11,13 +11,13 @@ using namespace dztrader::db;
 namespace {
 
 template <typename Call>
-DzErrorCode code_of(Call&& call) {
+dztrader::ErrorCode code_of(Call&& call) {
     try {
         call();
     } catch (const dztrader::Exception& e) {
         return e.code();
     }
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
 // 集合名避开 td 旧迁移表 orders（其 v1..v5 建表含 order_ref/exchange_id 等额外 NOT NULL 列）
@@ -46,7 +46,7 @@ class SqliteTxnTest : public ::testing::Test {
 protected:
     void SetUp() override {
         path_ = dztrader::test::unique_temp_path("dz_sqlite_txn", "db");
-        database_ = Database::open(
+        database_ = DatabaseBackend::open(
             Config{.backend = "sqlite", .options = {{"path", path_.string()}}}, orders_schema());
         database_->migrate();
         session_ = database_->session();
@@ -58,7 +58,7 @@ protected:
     }
 
     std::filesystem::path path_;
-    std::unique_ptr<Database> database_;
+    std::unique_ptr<DatabaseBackend> database_;
     std::unique_ptr<Session> session_;
 };
 
@@ -88,7 +88,8 @@ TEST_F(SqliteTxnTest, BatchUpsertRollsBackOnSecondRowWidthMismatch) {
                                         int64_t{2}, std::string("cu"),
                                         std::monostate{}}};  // 6 != 7
     const Row rows[] = {first, second};
-    EXPECT_EQ(code_of([&] { session_->upsert("session_orders", rows); }), DZ_EC_DB_WRITE_FAILED);
+    EXPECT_EQ(code_of([&] { session_->upsert("session_orders", rows); }),
+              dztrader::ErrorCode::DbWriteFailed);
     EXPECT_EQ(session_->find("session_orders").size(), 0u);
 }
 
@@ -111,19 +112,19 @@ TEST_F(SqliteTxnTest, NestedScopeRejected) {
 TEST_F(SqliteTxnTest, BeginTransactionBusyIsWrappedAndKeepsScopeFree) {
     auto locker = database_->session();
     auto lock_txn = locker->begin_transaction();  // 持 WAL 写锁
-    auto no_wait_db =
-        Database::open(Config{.backend = "sqlite",
-                              .options = {{"path", path_.string()}, {"busy_timeout_ms", "0"}}},
-                       orders_schema());
+    auto no_wait_db = DatabaseBackend::open(
+        Config{.backend = "sqlite",
+               .options = {{"path", path_.string()}, {"busy_timeout_ms", "0"}}},
+        orders_schema());
     auto victim = no_wait_db->session();
 
-    DzErrorCode code = DZ_EC_OK;
+    dztrader::ErrorCode code = dztrader::ErrorCode::Ok;
     try {
         (void)victim->begin_transaction();  // BEGIN IMMEDIATE 立即 BUSY
     } catch (const dztrader::Exception& e) {
         code = e.code();
     }
-    EXPECT_EQ(code, DZ_EC_DB_TRANSACTION_FAILED);
+    EXPECT_EQ(code, dztrader::ErrorCode::DbTransactionFailed);
 
     lock_txn->rollback();
     auto retry = victim->begin_transaction();  // BEGIN 失败未卡死 scope_
@@ -136,11 +137,12 @@ TEST_F(SqliteTxnTest, SnapshotSeesStableViewAndRejectsWrites) {
     auto snapshot = session_->begin_snapshot();
     const Row late = make_order("a", 2, "cu", 20);
     EXPECT_EQ(code_of([&] { session_->upsert("session_orders", std::span<const Row>(&late, 1)); }),
-              DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
     // 快照内的 remove 与 begin_transaction 同样必须拒绝
     EXPECT_EQ(code_of([&] { (void)session_->remove("session_orders", {}); }),
-              DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }), DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }),
+              dztrader::ErrorCode::PermissionDenied);
     auto writer = database_->session();
     writer->upsert("session_orders", std::span<const Row>(&late, 1));
     const auto result = session_->find("session_orders");
@@ -153,8 +155,10 @@ TEST_F(SqliteTxnTest, ReadOnlySessionRejectsWrites) {
     auto ro = database_->session(/*read_only=*/true);
     const Row row = make_order("a", 1, "cu", 1);
     EXPECT_EQ(code_of([&] { ro->upsert("session_orders", std::span<const Row>(&row, 1)); }),
-              DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)ro->remove("session_orders", {}); }), DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)ro->begin_transaction(); }), DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)ro->remove("session_orders", {}); }),
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)ro->begin_transaction(); }),
+              dztrader::ErrorCode::PermissionDenied);
     EXPECT_NO_THROW((void)ro->find("session_orders"));
 }

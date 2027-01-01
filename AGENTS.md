@@ -99,7 +99,7 @@
 
 这 7 条是**代码的前置条件**，无法从代码或 git 历史推导。改动前必须理解，违反会产出"能编译、测试也过、运行时静默出错"的东西。
 
-1. **一个策略一个进程**，提供 c / c++ 接口（Python 绑定规划中，尚未实现）
+1. **一个策略一个进程**，提供 `dz_*` C ABI 函数与 C++20 策略接口（公开类型层为 `dztrader` 命名空间；纯 C 编译支持已撤销，ADR 0101；Python 绑定规划中，尚未实现）
 2. **一个行情源一个进程**
 3. **一个交易接口一个进程**，同接口多账户同进程
 4. **主进程**负责启停子进程、管理共享内存
@@ -138,8 +138,8 @@
 
 - 文件名 snake_case；头 `.h`，源 `.cpp`
 - 头文件保护 `DZTRADER_<路径>_<文件名>_H_`
-- C 接口（`dz` 前缀，`DZ_API` 导出）：函数 `dz_`+snake_case；typedef/struct `Dz`+PascalCase；宏/常量 `DZ_`+UPPER_SNAKE_CASE
-- C++（`dztrader` 命名空间内）：类/结构体/枚举类型名/模板参数 PascalCase；函数与变量 snake_case；**class 成员 snake_case + `_`**；常量 UPPER_SNAKE_CASE；unscoped 枚举值 = 类型前缀+PascalCase，`enum class` 枚举值 PascalCase
+- C ABI（`dz` 前缀，`DZ_API` 导出）：只保留 `dz_`+snake_case 函数（唯一跨语言锚点；参数/返回用原始标量，枚举退为底层整数；ADR 0101 决策 2）；不再有 `Dz*`/`DZ_*` 类型或常量名（旧名已删、无别名；仅 `DZ_API`、include guard `DZTRADER_*`、断言宏保留）
+- C++（`dztrader` 命名空间内）：类/结构体/枚举类型名/模板参数 PascalCase；闭集枚举 `enum class :` 原底层宽度、枚举值 PascalCase（帧类型例外：`FrameType` 保持 `int16_t` 别名 + `FRAME_*` 常量，ADR 0101 决策 4）；函数与变量 snake_case；**class 成员 snake_case + `_`**；常量 UPPER_SNAKE_CASE；公开头文件 `types.h` / `structs.h` / `error_code.h` / `api.h` / `version.h`（ADR 0101 决策 5）；shm/帧结构体普通 `struct alignas(8)` + `DZ_ASSERT_SHM_LAYOUT`、纯数据无成员函数
 - Internal 命名空间：翻译单元内部用匿名命名空间；需跨 TU 共享时用 `<文件名>_internal`（≤3 级）—— **不要自造 `helpers` / `detail` 之类**
 - **头文件引用**：项目内部、以及策略接口的**源文件** → `#include <dztrader/common.h>`；策略接口的**头文件** → `#include "common.h"`
 
@@ -150,12 +150,12 @@
 - 格式：`prose | k=v k=v`。key 全小写下划线分隔；值含空格/等号/引号用双引号（`error="disk full"`）；ID/数字/枚举不加引号（`order_id=12345`）。**自由文本 key 由 `check_log_format.py` 的 R6 强制**（`error`/`err`/`detail`/`msg`/`exception`/`what`/`text` 一律 `k="{}"`），扫描面含 `apps/` + `libs/` + `strategies/`（#215）；`reason`/`name`/`path`/`value`/`message` 等两类用法混用的 key 不在机械规则内，需人工判断（边界与证据见脚本 `FREE_TEXT_KEYS` 注释，#266/#215）
 - **禁止单引号包裹占位符**：错 `"user '{}' fail"`，对 `"user fail | user={}"`
 - **禁止多行 `===` banner**，必须合并为单行 `prose | k=v`。**禁止中文**（含函数名、变量名）
-- 非性能路径用异常，日志作为最终输出。`Exception ──catch──→ LastError::set()`（C 接口边界，**无日志**）/ `──→ spdlog`（平台代码，无 LastError）
+- 非性能路径用异常，日志作为最终输出。`Exception ──catch──→ LastError::set()`（`dz_*` C ABI 边界，**无日志**）/ `──→ spdlog`（平台代码，无 LastError）
 - 提交前跑 `./scripts/gate.sh preflight`（**覆盖清单的唯一真相源是脚本自身的 `run_step` 行：`./scripts/preflight.sh --help` 直接打印全部步骤名与数量**——查清单直调原脚本，经 gate 会被 tail 截断；文档不逐项手抄，#289 AC7；与 CI 同源）；**纯文档/脚本票加 `--c-only`**（与 CI 的 `ci_scope.py` fast 路径同口径：跳过前端五件套（实测 ~85–100s，见 §一.4）；#492 纯文档票跑了 5 次 full preflight）；不要直调 `preflight.sh` 跑门禁再接 `| tail`（管道吞退出码，#495 实测假绿）；日志违规用 `// NOLINT(log-format)` 豁免
 
 ### 跨平台
 
-仅 64 位，Windows x86_64 / MSVC 与 Linux x86_64 / GCC。策略接口（C API）不在此限制内。
+仅 64 位，Windows x86_64 / MSVC 与 Linux x86_64 / GCC。策略接口同样受此平台限制（公开头只由 C++20 编译器消费，ADR 0101 撤销原「C API 不在此限制内」例外）。
 
 非上述组合**必须 `#error`，禁止静默回退**（`((void)0)` 之类）。完整 `#if` 模板见 `docs/agents/build-appendix.md`。
 

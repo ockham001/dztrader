@@ -11,7 +11,7 @@
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/strategy_io.h>
 #include <dztrader/shm/channel_meta.h>
@@ -89,7 +89,7 @@ protected:
     }
 
     void write_io_frame(shm::MultiWriter& writer,
-                        DzFrameType type,
+                        dztrader::FrameType type,
                         std::string_view strategy_id,
                         std::string_view payload) {
         ASSERT_TRUE(platform::write_ext_inst_raw(writer, type, strategy_id,
@@ -98,7 +98,7 @@ protected:
     }
 
     void write_short_io_frame(shm::MultiWriter& writer) {
-        std::byte* raw = writer.open_frame(DZ_FRAME_UI_INPUT, 0);
+        std::byte* raw = writer.open_frame(dztrader::FRAME_UI_INPUT, 0);
         ASSERT_NE(raw, nullptr);
         writer.close_frame();
         writer.notify_subscribers();
@@ -109,15 +109,16 @@ protected:
                             const char* instance_id,
                             bool terminate,
                             uint32_t declared_data_size) {
-        std::byte* raw = writer.open_frame(DZ_FRAME_UI_INPUT, payload_bytes);
+        std::byte* raw = writer.open_frame(dztrader::FRAME_UI_INPUT, payload_bytes);
         ASSERT_NE(raw, nullptr);
-        auto* ext = reinterpret_cast<DzExtInstFrameHeader*>(raw);
+        auto* ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(raw);
         if (terminate && instance_id != nullptr) {
-            std::memset(ext->instance_id, 0, sizeof(DzInstanceId));
-            const std::size_t len = std::min(std::strlen(instance_id), sizeof(DzInstanceId) - 1);
+            std::memset(ext->instance_id, 0, sizeof(dztrader::InstanceId));
+            const std::size_t len =
+                std::min(std::strlen(instance_id), sizeof(dztrader::InstanceId) - 1);
             std::memcpy(ext->instance_id, instance_id, len);
         } else {
-            std::memset(ext->instance_id, 'x', sizeof(DzInstanceId));
+            std::memset(ext->instance_id, 'x', sizeof(dztrader::InstanceId));
         }
         ext->data_size = declared_data_size;
         writer.close_frame();
@@ -140,7 +141,8 @@ shm::Reader create_reader(const std::string& name) {
     return shm::Reader::create(shm::channel_name("dzevent"), dztrader::paths::shm(), name);
 }
 
-std::vector<nlohmann::json> collect_no_instance_json_frames(shm::Reader& reader, DzFrameType type) {
+std::vector<nlohmann::json> collect_no_instance_json_frames(shm::Reader& reader,
+                                                            dztrader::FrameType type) {
     std::vector<nlohmann::json> frames;
     while (const auto* frame = reader.next_frame()) {
         shm::FrameView view(frame);
@@ -154,7 +156,7 @@ std::vector<nlohmann::json> collect_no_instance_json_frames(shm::Reader& reader,
 }
 
 struct CapturedConsoleFrame {
-    DzFrameType type;
+    dztrader::FrameType type;
     nlohmann::json payload;
 };
 
@@ -162,8 +164,9 @@ std::vector<CapturedConsoleFrame> collect_console_frames(shm::Reader& reader) {
     std::vector<CapturedConsoleFrame> frames;
     while (const auto* frame = reader.next_frame()) {
         shm::FrameView view(frame);
-        const DzFrameType type = view.type();
-        if (type != DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG && type != DZ_FRAME_NOTIFY_UI) {
+        const dztrader::FrameType type = view.type();
+        if (type != dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG &&
+            type != dztrader::FRAME_NOTIFY_UI) {
             continue;
         }
         const auto* data = reinterpret_cast<const char*>(view.ext_payload());
@@ -173,11 +176,12 @@ std::vector<CapturedConsoleFrame> collect_console_frames(shm::Reader& reader) {
 }
 
 void write_set_console_config(shm::MultiWriter& writer, const nlohmann::json& payload) {
-    ASSERT_TRUE(platform::write_ext_json(writer, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, payload));
+    ASSERT_TRUE(
+        platform::write_ext_json(writer, dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG, payload));
 }
 
 void write_raw_set_console_config(shm::MultiWriter& writer, std::string_view raw) {
-    ASSERT_TRUE(platform::write_ext_raw(writer, DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG,
+    ASSERT_TRUE(platform::write_ext_raw(writer, dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG,
                                         reinterpret_cast<const std::byte*>(raw.data()),
                                         static_cast<uint32_t>(raw.size())));
 }
@@ -193,8 +197,8 @@ TEST_F(StrategyIoPipelineTest, OutputAndInputFramesPersistDirectionStrategyIdAnd
     auto producer = create_writer("ui_producer");
 
     const int64_t before_ms = now_epoch_ms();
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_alpha", "alpha output");
-    write_io_frame(producer, DZ_FRAME_UI_INPUT, "stg_beta", "beta input");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_alpha", "alpha output");
+    write_io_frame(producer, dztrader::FRAME_UI_INPUT, "stg_beta", "beta input");
     mgr_->drain_event_channel();
     const int64_t after_ms = now_epoch_ms();
     ASSERT_TRUE(wait_until([this]() { return writer_->written_count() >= 2; }));
@@ -231,7 +235,7 @@ TEST_F(StrategyIoPipelineTest, FramePayloadUsesDataSizeSanitizesUtf8AndKeepsEmbe
     payload += "中文😀";
     payload += "TAIL";  // 内嵌 NUL 之后的尾巴必须按 data_size 保留
 
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_utf8", payload);
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_utf8", payload);
     mgr_->drain_event_channel();
     ASSERT_TRUE(wait_until([this]() { return writer_->written_count() >= 1; }));
 
@@ -258,7 +262,7 @@ TEST_F(StrategyIoPipelineTest, LargePayloadIsNotTruncated) {
     std::string payload(1024 * 1024, 'a');
     payload.replace(0, 5, "HEAD!");
     payload.replace(payload.size() - 5, 5, "!TAIL");
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_large", payload);
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_large", payload);
     mgr_->drain_event_channel();
     ASSERT_TRUE(wait_until([this]() { return writer_->written_count() >= 1; }));
 
@@ -275,18 +279,19 @@ TEST_F(StrategyIoPipelineTest, MalformedFramesAreDroppedAndValidFrameStillWorks)
     auto producer = create_writer("malformed_producer");
 
     write_short_io_frame(producer);  // 仅帧头，不足扩展头
-    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(DzExtInstFrameHeader)), "stg_alpha",
-                       true, 512);  // data_size 越出帧尾
-    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(DzExtInstFrameHeader)), nullptr,
-                       false,
+    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(dztrader::ExtInstFrameHeader)),
+                       "stg_alpha", true, 512);  // data_size 越出帧尾
+    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(dztrader::ExtInstFrameHeader)),
+                       nullptr, false,
                        0);  // instance_id 无 NUL 终止
-    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(DzExtInstFrameHeader)), "", true,
+    write_raw_io_frame(producer, static_cast<uint32_t>(sizeof(dztrader::ExtInstFrameHeader)), "",
+                       true,
                        0);  // 空 instance_id
     mgr_->drain_event_channel();
     EXPECT_EQ(writer_->written_count(), 0u);
 
     // 畸形帧被丢弃后，合法帧仍正常落库
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_alpha", "valid");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_alpha", "valid");
     mgr_->drain_event_channel();
     ASSERT_TRUE(wait_until([this]() { return writer_->written_count() == 1; }));
     const StrategyIoQueryResult result = query("stg_alpha");
@@ -309,7 +314,7 @@ TEST_F(StrategyIoPipelineTest, HandleFrameDoesNotBlockWhenWriterSinkIsBlocked) {
     writer_->enqueue(platform::StrategyIoRecord{
         .strategy_id = "stg_gate", .direction = "out", .ts = 1, .content = "gate"});
     ASSERT_TRUE(gate_->wait_entered());
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_block", "payload");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_block", "payload");
     std::atomic<bool> drained{false};
     std::thread drainer([this, &drained]() {
         mgr_->drain_event_channel();
@@ -333,9 +338,9 @@ TEST_F(StrategyIoPipelineTest, ReleaseAllDrainsFinalEventsFlushesWriterAndKeepsL
     auto producer = create_writer("release_all_producer");
 
     // 写帧后不手动 drain：release_all 必须先最终排空再限时 flush，最后一批不丢
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_last", "out-1");
-    write_io_frame(producer, DZ_FRAME_UI_INPUT, "stg_last", "in-2");
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_last", "out-3");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_last", "out-1");
+    write_io_frame(producer, dztrader::FRAME_UI_INPUT, "stg_last", "in-2");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_last", "out-3");
 
     mgr_->release_all();
     mgr_.reset();
@@ -355,8 +360,8 @@ TEST_F(StrategyIoPipelineTest, ShmManagerWithoutWriterIgnoresStrategyIoFrames) {
     create_shm_manager();  // 未注入 writer = 策略库降级启动
     auto producer = create_writer("no_writer_producer");
 
-    write_io_frame(producer, DZ_FRAME_OUTPUT_UI, "stg_alpha", "ignored-out");
-    write_io_frame(producer, DZ_FRAME_UI_INPUT, "stg_alpha", "ignored-in");
+    write_io_frame(producer, dztrader::FRAME_OUTPUT_UI, "stg_alpha", "ignored-out");
+    write_io_frame(producer, dztrader::FRAME_UI_INPUT, "stg_alpha", "ignored-in");
     EXPECT_NO_THROW(mgr_->drain_event_channel());
     EXPECT_NO_THROW(mgr_->release_all());
     mgr_.reset();
@@ -389,7 +394,8 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigAppliesPersistsAndNextCle
     write_set_console_config(producer, updated);
     mgr_->drain_event_channel();
 
-    const auto rtns = collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    const auto rtns =
+        collect_no_instance_json_frames(reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
     ASSERT_EQ(rtns.size(), 1u);
     EXPECT_EQ(rtns[0], updated);
 
@@ -434,7 +440,8 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigClampsCleanupIntervalBelo
     write_set_console_config(producer, requested);
     mgr_->drain_event_channel();
 
-    const auto rtns = collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    const auto rtns =
+        collect_no_instance_json_frames(reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
     ASSERT_EQ(rtns.size(), 1u);
     EXPECT_EQ(rtns[0], effective);  // RTN 回全量生效值（含钳制后的 60）
     {
@@ -447,8 +454,8 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigClampsCleanupIntervalBelo
 
     shm::Reader snapshot_reader = create_reader("console_clamp_snapshot_reader");
     mgr_->report_full_snapshot();
-    const auto snapshot_rtns =
-        collect_no_instance_json_frames(snapshot_reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    const auto snapshot_rtns = collect_no_instance_json_frames(
+        snapshot_reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
     ASSERT_EQ(snapshot_rtns.size(), 1u);
     EXPECT_EQ(snapshot_rtns[0], effective);
 }
@@ -488,10 +495,10 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigRejectsInvalidPayloadsKee
         int rtn_count = 0;
         int notify_count = 0;
         for (const auto& captured : frames) {
-            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+            if (captured.type == dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
                 EXPECT_EQ(captured.payload, valid) << label;
                 ++rtn_count;
-            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+            } else if (captured.type == dztrader::FRAME_NOTIFY_UI) {
                 EXPECT_EQ(captured.payload["level"], "error") << label;
                 ++notify_count;
             }
@@ -509,10 +516,10 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigRejectsInvalidPayloadsKee
         int rtn_count = 0;
         int notify_count = 0;
         for (const auto& captured : frames) {
-            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+            if (captured.type == dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
                 EXPECT_EQ(captured.payload, valid);
                 ++rtn_count;
-            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+            } else if (captured.type == dztrader::FRAME_NOTIFY_UI) {
                 EXPECT_EQ(captured.payload["level"], "error");
                 ++notify_count;
             }
@@ -555,10 +562,10 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigPersistFailureKeepsOldVal
         int rtn_count = 0;
         int notify_count = 0;
         for (const auto& captured : frames) {
-            if (captured.type == DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
+            if (captured.type == dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG) {
                 EXPECT_EQ(captured.payload, kDefaultConsoleJson);
                 ++rtn_count;
-            } else if (captured.type == DZ_FRAME_NOTIFY_UI) {
+            } else if (captured.type == dztrader::FRAME_NOTIFY_UI) {
                 EXPECT_EQ(captured.payload["level"], "error");
                 ++notify_count;
             }
@@ -575,8 +582,8 @@ TEST_F(StrategyIoPipelineTest, SetStrategyConsoleConfigPersistFailureKeepsOldVal
     // 内存生效值仍是旧值：快照推送回默认值（而非被拒绝的 updated）
     shm::Reader snapshot_reader = create_reader("persist_fail_snapshot_reader");
     mgr_->report_full_snapshot();
-    const auto snapshot_rtns =
-        collect_no_instance_json_frames(snapshot_reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+    const auto snapshot_rtns = collect_no_instance_json_frames(
+        snapshot_reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
     ASSERT_EQ(snapshot_rtns.size(), 1u);
     EXPECT_EQ(snapshot_rtns[0], kDefaultConsoleJson);
 }
@@ -590,7 +597,7 @@ TEST_F(StrategyIoPipelineTest, FullSnapshotPushesStrategyConsoleConfigOncePerCal
         shm::Reader reader = create_reader("snapshot_startup_reader");
         mgr_->report_full_snapshot();
         const auto rtns =
-            collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+            collect_no_instance_json_frames(reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
         ASSERT_EQ(rtns.size(), 1u);
         EXPECT_EQ(rtns[0], kDefaultConsoleJson);
     }
@@ -598,10 +605,10 @@ TEST_F(StrategyIoPipelineTest, FullSnapshotPushesStrategyConsoleConfigOncePerCal
     // QUERY_FULL_SNAPSHOT 帧路径恰好一条
     {
         shm::Reader reader = create_reader("snapshot_query_reader");
-        ASSERT_TRUE(platform::write_ext_raw(producer, DZ_FRAME_QUERY_FULL_SNAPSHOT));
+        ASSERT_TRUE(platform::write_ext_raw(producer, dztrader::FRAME_QUERY_FULL_SNAPSHOT));
         mgr_->drain_event_channel();
         const auto rtns =
-            collect_no_instance_json_frames(reader, DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
+            collect_no_instance_json_frames(reader, dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG);
         ASSERT_EQ(rtns.size(), 1u);
         EXPECT_EQ(rtns[0], kDefaultConsoleJson);
     }

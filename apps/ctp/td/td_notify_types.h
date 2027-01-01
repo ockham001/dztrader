@@ -4,7 +4,7 @@
 #include <functional>
 #include <string>
 
-#include <dztrader/data_type.h>  // DzNotifyLevel
+#include <dztrader/types.h>  // dztrader::NotifyLevel
 
 namespace dztrader::ctp {
 
@@ -20,7 +20,8 @@ namespace dztrader::ctp {
 /// `AccountSession` 时传入的 lambda 捕获 `account_id`，再作为 `NotifyUi::notify` 的第 4 实参
 /// 写进 payload（契约 notify-ui 可选字段，参与 dzweb 折叠指纹——ADR 0080 决策 7）。
 /// 进程级回调（PersistWriter 的持久化失败）不带该维度，与账户无关。
-using TdNotifyFn = std::function<void(DzNotifyLevel level, const std::string& message, bool popup)>;
+using TdNotifyFn =
+    std::function<void(dztrader::NotifyLevel level, const std::string& message, bool popup)>;
 
 }  // namespace dztrader::ctp
 

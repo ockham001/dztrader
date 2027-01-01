@@ -30,7 +30,7 @@ const db::ResourceSchema& orders_schema() {
 
 struct CaughtError {
     bool caught = false;
-    DzErrorCode code = DZ_EC_OK;
+    dztrader::ErrorCode code = dztrader::ErrorCode::Ok;
     std::string message;
 };
 
@@ -154,7 +154,7 @@ TEST(SqlCompilerTest, CompileFilterUnknownFieldRejected) {
             internal::compile_filter(conditions, orders_schema(), internal::kSqliteDialect));
     });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(error.message, "unknown field | field=nope collection=orders");
 }
 
@@ -165,7 +165,7 @@ TEST(SqlCompilerTest, CompileFilterMissingValueRejected) {
             internal::compile_filter(conditions, orders_schema(), internal::kSqliteDialect));
     });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(error.message, "filter condition missing value | field=seq");
 }
 
@@ -250,7 +250,7 @@ TEST(SqlCompilerTest, BuildSelectSqlUnknownSortFieldRejected) {
             internal::build_select_sql(orders_schema(), {}, sort, 0, -1, internal::kSqliteDialect));
     });
     EXPECT_TRUE(error.caught);
-    EXPECT_EQ(error.code, DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(error.code, dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(error.message, "unknown field | field=nope collection=orders");
 }
 
@@ -307,7 +307,7 @@ TEST(SqlCompilerTest, BuildAggregateSqlUnknownFieldRejected) {
                                                         internal::kSqliteDialect));
     });
     EXPECT_TRUE(group_error.caught);
-    EXPECT_EQ(group_error.code, DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(group_error.code, dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(group_error.message, "unknown field | field=nope collection=orders");
 
     const CaughtError field_error = catch_error([&] {
@@ -315,7 +315,7 @@ TEST(SqlCompilerTest, BuildAggregateSqlUnknownFieldRejected) {
             orders_schema(), db::AggregateOp::Max, "nope", {}, {}, {}, internal::kSqliteDialect));
     });
     EXPECT_TRUE(field_error.caught);
-    EXPECT_EQ(field_error.code, DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(field_error.code, dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(field_error.message, "unknown field | field=nope collection=orders");
 }
 

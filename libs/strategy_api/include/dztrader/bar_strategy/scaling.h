@@ -25,7 +25,7 @@
 #ifndef DZTRADER_BAR_STRATEGY_SCALING_H_
 #define DZTRADER_BAR_STRATEGY_SCALING_H_
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 #include <cmath>
 #include <limits>
@@ -101,7 +101,7 @@ inline constexpr double LARGE_VOLUME_MAX =
  * 输入保证非负、有限（调用方对 `|P| × scale` 做过守卫）。越界饱和到 `LARGE_VOLUME_MAX`：
  * `static_cast<LargeVolume>(double)` 在 double 超出 int64 范围时是 UB，而 `|P|` 本身可以
  * 是 `int64`、`scale` 又由配置给出——不能假设乘积一定可表示。饱和值随后在发单出口被按
- * `DzVolume` 上限拒绝，不会变成一张错误手数的单。
+ * `dztrader::Volume` 上限拒绝，不会变成一张错误手数的单。
  *
  * `Nearest` 用 `floor(m + 0.5)` 而不是 `std::round`：本函数只处理非负幅值，两者等价，但
  * `floor(m + 0.5)` 对 .5 的进位方向是显式的（四舍五入 = 向大），不依赖 `std::round` 的

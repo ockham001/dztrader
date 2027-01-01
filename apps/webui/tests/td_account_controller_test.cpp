@@ -319,7 +319,7 @@ TEST_F(TdAccountControllerTest, CreateRejectsMissingOrNonStringAccountId) {
 
 TEST_F(TdAccountControllerTest, CreateRejectsAccountIdLongerThan31Bytes) {
     prime_gateway("dztd_ctp");
-    const std::string too_long(32, 'x');  // DzAccountId 容量 32，可用 31
+    const std::string too_long(32, 'x');  // dztrader::AccountId 容量 32，可用 31
     auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", too_long)));
     expect_error(resp, drogon::k400BadRequest, "invalid_account_id");
 }
@@ -449,7 +449,7 @@ TEST_F(TdAccountControllerTest, CreateAcceptsUnregisteredStgDemoWithoutPrefixRej
     use_ready_shm(shm);
     auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", "stg_demo")));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("params").at("account_id").get<std::string>(), "stg_demo");
 }
@@ -474,7 +474,7 @@ TEST_F(TdAccountControllerTest, CreateAcceptsChineseAccountNameAndForwardsIt) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
     // dzweb 只校验、不改写：account_name 原值随 AddAccount params 透传给目标网关。
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("params").at("account_name").get<std::string>(), "我的主账户");
 }
@@ -589,7 +589,7 @@ TEST_F(TdAccountControllerTest, CreateDispatchesAddAccountFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found) << "expect TD_REQ_MODIFY_CONFIG frame to dztd_ctp";
     EXPECT_EQ(cap.payload.at("op").get<std::string>(), "AddAccount");
     // params = 账户配置对象原样透传（dzweb 不解析 ext，契约 rest §2.9.7 预检 6）
@@ -629,7 +629,7 @@ TEST_F(TdAccountControllerTest, UpdateResolvesGatewayFromRegistry) {
                        std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp_2");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp_2");
     ASSERT_TRUE(cap.found) << "frame must go to the gateway resolved from the registry";
     EXPECT_EQ(cap.payload.at("op").get<std::string>(), "UpdateAccount");
 }
@@ -673,7 +673,7 @@ TEST_F(TdAccountControllerTest, UpdateInjectsAccountIdAndDispatchesEmptyObject) 
     auto resp = invoke(&TdAccountCtrl::update, admin_req("{}"), std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("op").get<std::string>(), "UpdateAccount");
     const nlohmann::json expected = {{"account_id", "acc_a"}};
@@ -691,7 +691,7 @@ TEST_F(TdAccountControllerTest, UpdatePassesThroughFieldsAndExtWithoutValidation
     auto resp = invoke(&TdAccountCtrl::update, admin_req(body), std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     const auto& params = cap.payload.at("params");
     EXPECT_EQ(params.at("account_id").get<std::string>(), "acc_a");
@@ -710,7 +710,7 @@ TEST_F(TdAccountControllerTest, UpdateRenamesAccountByName) {
                        std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("op").get<std::string>(), "UpdateAccount");
     const nlohmann::json expected = {{"account_name", "新名字"}, {"account_id", "acc_a"}};
@@ -775,7 +775,7 @@ TEST_F(TdAccountControllerTest, UpdateClearsNameWithEmptyString) {
     auto resp =
         invoke(&TdAccountCtrl::update, admin_req(R"({"account_name":""})"), std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("params").at("account_name").get<std::string>(), "");
 }
@@ -823,7 +823,7 @@ TEST_F(TdAccountControllerTest, DeleteDispatchesRemoveAccountFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     ASSERT_TRUE(cap.found);
     EXPECT_EQ(cap.payload.at("op").get<std::string>(), "RemoveAccount");
     const nlohmann::json expected = {{"account_id", "acc_a"}};
@@ -864,7 +864,7 @@ TEST_F(TdAccountControllerTest, PrecheckFailureWritesNoFrame) {
     EXPECT_EQ(invoke(&TdAccountCtrl::update, admin_req("{}"), std::string("nope"))->getStatusCode(),
               drogon::k404NotFound);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
     EXPECT_FALSE(cap.found) << "rejected requests must not write any frame";
 }
 
@@ -917,7 +917,7 @@ TEST_F(TdAccountControllerTest, LoginPrecheckFailureWritesNoFrame) {
 
     EXPECT_EQ(invoke(&TdAccountCtrl::login, admin_req(), std::string("nope"))->getStatusCode(),
               drogon::k404NotFound);
-    EXPECT_FALSE(shm.capture_inst_frame(DZ_FRAME_TD_CONNECT, "dztd_ctp").found);
+    EXPECT_FALSE(shm.capture_inst_frame(dztrader::FRAME_TD_CONNECT, "dztd_ctp").found);
 }
 
 TEST_F(TdAccountControllerTest, LoginDispatchesConnectFrame) {
@@ -930,7 +930,7 @@ TEST_F(TdAccountControllerTest, LoginDispatchesConnectFrame) {
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_CONNECT, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_CONNECT, "dztd_ctp");
     ASSERT_TRUE(cap.found) << "expect TD_CONNECT frame to dztd_ctp";
     EXPECT_EQ(cap.payload, (nlohmann::json{{"account_id", "acc_a"}}));
 }
@@ -944,7 +944,7 @@ TEST_F(TdAccountControllerTest, LogoutDispatchesDisconnectFrame) {
     auto resp = invoke(&TdAccountCtrl::logout, admin_req(), std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
-    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_DISCONNECT, "dztd_ctp");
+    const auto cap = shm.capture_inst_frame(dztrader::FRAME_TD_DISCONNECT, "dztd_ctp");
     ASSERT_TRUE(cap.found) << "expect TD_DISCONNECT frame to dztd_ctp";
     EXPECT_EQ(cap.payload, (nlohmann::json{{"account_id", "acc_a"}}));
 }

@@ -20,7 +20,7 @@
 #include "bar_test_data.h"
 
 #include <dztrader/bar/types.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -41,7 +41,7 @@ enum class DiffDrop : uint8_t {
 
 /// @brief 流中的一笔 tick + 其期望归宿
 struct DiffTick {
-    DzTick tick{};                     ///< 行情快照
+    dztrader::Tick tick{};             ///< 行情快照
     DiffDrop expect = DiffDrop::None;  ///< 期望归宿（None = 应被接受）
 };
 
@@ -53,12 +53,12 @@ struct DiffStream {
     uint64_t bad_volume = 0;      ///< expect == BadVolume 的 tick 数
 
     /// @brief 只取 expect == None 的 tick（喂给 oracle 的干净子序列）
-    [[nodiscard]] std::vector<DzTick> accepted_ticks() const;
+    [[nodiscard]] std::vector<dztrader::Tick> accepted_ticks() const;
 };
 
 /// @brief 干净子序列：按流中原顺序保留 expect == None 的 tick
-inline std::vector<DzTick> DiffStream::accepted_ticks() const {
-    std::vector<DzTick> accepted;
+inline std::vector<dztrader::Tick> DiffStream::accepted_ticks() const {
+    std::vector<dztrader::Tick> accepted;
     accepted.reserve(ticks.size());
     for (const DiffTick& item : ticks) {
         if (item.expect == DiffDrop::None) {
@@ -75,10 +75,10 @@ inline constexpr int32_t MAX_TSEC = 86399;
 
 /// @brief 单日价格与累计量额游走状态
 struct WalkState {
-    double price = 100.0;             ///< 最新价（恒正、有限）
-    int64_t cum_volume = 0;           ///< 当日累计成交量
-    double cum_turnover = 0.0;        ///< 当日累计成交额
-    DzLargeVolume open_interest = 0;  ///< 持仓量
+    double price = 100.0;                     ///< 最新价（恒正、有限）
+    int64_t cum_volume = 0;                   ///< 当日累计成交量
+    double cum_turnover = 0.0;                ///< 当日累计成交额
+    dztrader::LargeVolume open_interest = 0;  ///< 持仓量
 };
 
 /// @brief [lo, hi] 内均匀分布随机整数（lo >= hi 时直接返回 lo）
@@ -90,10 +90,10 @@ inline int32_t random_int(std::mt19937& rng, int32_t lo, int32_t hi) {
     return dist(rng);
 }
 
-/// @brief 当日累计成交量收窄到 DzVolume 域（测试规模下不会触顶）
-inline DzVolume clamp_volume(int64_t volume) {
-    constexpr int64_t MAX_VOLUME = std::numeric_limits<DzVolume>::max();
-    return static_cast<DzVolume>(std::min(volume, MAX_VOLUME));
+/// @brief 当日累计成交量收窄到 dztrader::Volume 域（测试规模下不会触顶）
+inline dztrader::Volume clamp_volume(int64_t volume) {
+    constexpr int64_t MAX_VOLUME = std::numeric_limits<dztrader::Volume>::max();
+    return static_cast<dztrader::Volume>(std::min(volume, MAX_VOLUME));
 }
 
 /// @brief 休息时段（首小节之前、相邻小节之间、末小节之后）的闭区间
@@ -103,11 +103,11 @@ struct RestGap {
 };
 
 /// @brief 汇总交易小节表里的全部休息时段（按时间升序）
-inline std::vector<RestGap> rest_gaps(const dztrader::bar::TradingSessionTable& table) {
+inline std::vector<RestGap> rest_gaps(const dztrader::TradingSessionTable& table) {
     std::vector<RestGap> gaps;
     int32_t cursor = 0;
     for (int32_t i = 0; i < table.session_count; ++i) {
-        const dztrader::bar::TradingSession& session = table.sessions[i];
+        const dztrader::TradingSession& session = table.sessions[i];
         if (session.begin_sec > cursor) {
             gaps.push_back(RestGap{cursor, session.begin_sec - 1});
         }
@@ -120,9 +120,9 @@ inline std::vector<RestGap> rest_gaps(const dztrader::bar::TradingSessionTable& 
 }
 
 /// @brief tsec 所属交易小节下标（不在任何小节内返回 -1）
-inline int32_t session_index_at(int32_t tsec, const dztrader::bar::TradingSessionTable& table) {
+inline int32_t session_index_at(int32_t tsec, const dztrader::TradingSessionTable& table) {
     for (int32_t i = 0; i < table.session_count; ++i) {
-        const dztrader::bar::TradingSession& session = table.sessions[i];
+        const dztrader::TradingSession& session = table.sessions[i];
         if (tsec >= session.begin_sec && tsec <= session.end_sec) {
             return i;
         }
@@ -131,10 +131,10 @@ inline int32_t session_index_at(int32_t tsec, const dztrader::bar::TradingSessio
 }
 
 /// @brief tsec 是否落在某个 Open 竞价窗口内（端点含）
-inline bool in_open_auction(int32_t tsec, const dztrader::bar::TradingSessionTable& table) {
+inline bool in_open_auction(int32_t tsec, const dztrader::TradingSessionTable& table) {
     for (int32_t i = 0; i < table.auction_count; ++i) {
-        const dztrader::bar::AuctionWindow& window = table.auctions[i];
-        if (window.kind == dztrader::bar::AuctionKind::Open && tsec >= window.begin_sec &&
+        const dztrader::AuctionWindow& window = table.auctions[i];
+        if (window.kind == dztrader::AuctionKind::Open && tsec >= window.begin_sec &&
             tsec <= window.end_sec) {
             return true;
         }
@@ -162,7 +162,7 @@ inline WalkState start_day(std::mt19937& rng) {
     state.price = 100.0 + static_cast<double>(random_int(rng, 0, 1000)) * 0.1;
     state.cum_volume = static_cast<int64_t>(random_int(rng, 1000, 2000));
     state.cum_turnover = state.price * static_cast<double>(state.cum_volume);
-    state.open_interest = static_cast<DzLargeVolume>(random_int(rng, 0, 1000));
+    state.open_interest = static_cast<dztrader::LargeVolume>(random_int(rng, 0, 1000));
     return state;
 }
 
@@ -175,38 +175,37 @@ inline WalkState start_day(std::mt19937& rng) {
  * @param date 交易日
  * @return expect == None 的干净 tick
  */
-inline DiffTick clean_tick(WalkState& state, std::mt19937& rng, int32_t tsec, DzDate date) {
+inline DiffTick clean_tick(WalkState& state, std::mt19937& rng, int32_t tsec, dztrader::Date date) {
     state.price += static_cast<double>(random_int(rng, -20, 20)) * 0.05;
     state.price = std::max(state.price, 1.0);
     state.price = std::min(state.price, 1.0e6);
     const int32_t volume_delta = random_int(rng, 0, 500);
     state.cum_volume += static_cast<int64_t>(volume_delta);
     state.cum_turnover += state.price * static_cast<double>(volume_delta + 1);
-    state.open_interest += static_cast<DzLargeVolume>(random_int(rng, 0, 2));
-    DzTick tick =
+    state.open_interest += static_cast<dztrader::LargeVolume>(random_int(rng, 0, 2));
+    dztrader::Tick tick =
         make_tick(dztrader::bar::TradingTime::to_clock(tsec), state.price,
                   clamp_volume(state.cum_volume), state.cum_turnover, state.open_interest, date);
     return DiffTick{tick, DiffDrop::None};
 }
 
 /// @brief 按固定步长推进一笔干净 tick（边界流用，无随机）
-inline DiffTick deterministic_tick(WalkState& state, int32_t tsec, DzDate date) {
+inline DiffTick deterministic_tick(WalkState& state, int32_t tsec, dztrader::Date date) {
     state.price += 0.5;
     state.cum_volume += 10;
     state.cum_turnover += state.price * 10.0;
     state.open_interest += 1;
-    DzTick tick =
+    dztrader::Tick tick =
         make_tick(dztrader::bar::TradingTime::to_clock(tsec), state.price,
                   clamp_volume(state.cum_volume), state.cum_turnover, state.open_interest, date);
     return DiffTick{tick, DiffDrop::None};
 }
 
 /// @brief 上一笔已接受 tick 所在 Open 竞价窗口的归属小节下标（不在窗口内返回 -1）
-inline int32_t open_auction_session_at(int32_t tsec,
-                                       const dztrader::bar::TradingSessionTable& table) {
+inline int32_t open_auction_session_at(int32_t tsec, const dztrader::TradingSessionTable& table) {
     for (int32_t i = 0; i < table.auction_count; ++i) {
-        const dztrader::bar::AuctionWindow& window = table.auctions[i];
-        if (window.kind == dztrader::bar::AuctionKind::Open && tsec >= window.begin_sec &&
+        const dztrader::AuctionWindow& window = table.auctions[i];
+        if (window.kind == dztrader::AuctionKind::Open && tsec >= window.begin_sec &&
             tsec <= window.end_sec) {
             return window.session_index;
         }
@@ -228,7 +227,7 @@ inline int32_t open_auction_session_at(int32_t tsec,
  * @return true = 已注入；false = 当前位置没有可行的小节内更早时刻（跳过本次注入）
  */
 inline bool inject_out_of_order(std::mt19937& rng,
-                                const dztrader::bar::TradingSessionTable& table,
+                                const dztrader::TradingSessionTable& table,
                                 const DiffTick& previous,
                                 DiffStream& stream) {
     const int32_t previous_tsec = dztrader::bar::TradingTime::from_clock(previous.tick.time);
@@ -239,7 +238,7 @@ inline bool inject_out_of_order(std::mt19937& rng,
     int32_t high = previous_tsec - 1;
     const int32_t owner = session_index_at(previous_tsec, table);
     if (owner >= 0) {
-        const dztrader::bar::TradingSession& session = table.sessions[owner];
+        const dztrader::TradingSession& session = table.sessions[owner];
         if (previous_tsec > session.begin_sec) {
             low = session.begin_sec;
         } else {
@@ -267,7 +266,7 @@ inline bool inject_out_of_order(std::mt19937& rng,
         if (in_open_auction(tsec, table)) {
             continue;  // 契约要求注入 tick 仍落在小节内
         }
-        DzTick tick = previous.tick;
+        dztrader::Tick tick = previous.tick;
         tick.time = dztrader::bar::TradingTime::to_clock(tsec);
         tick.date = previous.tick.date;
         stream.ticks.push_back(DiffTick{tick, DiffDrop::OutOfOrder});
@@ -292,9 +291,9 @@ inline bool inject_bad_volume(std::mt19937& rng, const DiffTick& previous, DiffS
     if (previous.tick.volume < 2) {
         return false;
     }
-    DzTick tick = previous.tick;
+    dztrader::Tick tick = previous.tick;
     const int32_t drop = random_int(rng, 1, previous.tick.volume);
-    tick.volume = static_cast<DzVolume>(previous.tick.volume - drop);
+    tick.volume = static_cast<dztrader::Volume>(previous.tick.volume - drop);
     tick.turnover = previous.tick.turnover - 1.0;
     stream.ticks.push_back(DiffTick{tick, DiffDrop::BadVolume});
     ++stream.bad_volume;
@@ -315,7 +314,7 @@ inline bool inject_bad_volume(std::mt19937& rng, const DiffTick& previous, DiffS
  * @return true = 已注入；false = 没有满足条件的休息时刻（跳过）
  */
 inline bool inject_out_of_session(std::mt19937& rng,
-                                  const dztrader::bar::TradingSessionTable& table,
+                                  const dztrader::TradingSessionTable& table,
                                   const DiffTick& previous,
                                   const DiffTick* next_same_day,
                                   DiffStream& stream) {
@@ -343,7 +342,7 @@ inline bool inject_out_of_session(std::mt19937& rng,
             if (session_index_at(tsec, table) >= 0 || in_open_auction(tsec, table)) {
                 continue;
             }
-            DzTick tick = previous.tick;
+            dztrader::Tick tick = previous.tick;
             tick.time = dztrader::bar::TradingTime::to_clock(tsec);
             tick.date = previous.tick.date;
             stream.ticks.push_back(DiffTick{tick, DiffDrop::OutOfSession});
@@ -370,16 +369,16 @@ inline bool daily_inject_out_of_order(std::mt19937& rng,
                                       const DiffTick& previous,
                                       bool prefer_date_reversal,
                                       DiffStream& stream) {
-    DzTick tick = previous.tick;
+    dztrader::Tick tick = previous.tick;
     const int32_t previous_tsec = dztrader::bar::TradingTime::from_clock(previous.tick.time);
     const bool can_rewind_time = previous_tsec > 0;
-    const bool can_rewind_date = previous.tick.date > 1;
+    const bool can_rewind_date = previous.tick.date.days_since_epoch() > 1;
     if (prefer_date_reversal && can_rewind_date) {
-        tick.date = previous.tick.date - 1;
+        tick.date = previous.tick.date.add_days(-1);
     } else if (can_rewind_time) {
         tick.time = dztrader::bar::TradingTime::to_clock(random_int(rng, 0, previous_tsec - 1));
     } else if (can_rewind_date) {
-        tick.date = previous.tick.date - 1;
+        tick.date = previous.tick.date.add_days(-1);
     } else {
         return false;
     }
@@ -395,9 +394,9 @@ inline bool daily_inject_bad_volume(std::mt19937& rng,
     if (previous.tick.volume < 2) {
         return false;
     }
-    DzTick tick = previous.tick;
+    dztrader::Tick tick = previous.tick;
     const int32_t drop = random_int(rng, 1, previous.tick.volume);
-    tick.volume = static_cast<DzVolume>(previous.tick.volume - drop);
+    tick.volume = static_cast<dztrader::Volume>(previous.tick.volume - drop);
     tick.turnover = previous.tick.turnover - 1.0;
     stream.ticks.push_back(DiffTick{tick, DiffDrop::BadVolume});
     ++stream.bad_volume;
@@ -408,8 +407,8 @@ inline bool daily_inject_bad_volume(std::mt19937& rng,
 inline bool daily_inject_out_of_session(uint32_t sequence,
                                         const DiffTick& previous,
                                         DiffStream& stream) {
-    DzTick tick = previous.tick;
-    tick.time = (sequence % 2U == 0U) ? -1 : 86400;
+    dztrader::Tick tick = previous.tick;
+    tick.time = dztrader::Time{(sequence % 2U == 0U) ? -1 : 86400};
     stream.ticks.push_back(DiffTick{tick, DiffDrop::OutOfSession});
     ++stream.out_of_session;
     return true;
@@ -442,16 +441,16 @@ inline double daily_next_price(std::mt19937& rng, double price) {
 /// @param ticks_per_session 每个交易日每个小节的 tick 数
 /// @return 干净 tick 流
 inline DiffStream make_random_clean_stream(uint32_t seed,
-                                           const dztrader::bar::TradingSessionTable& table,
+                                           const dztrader::TradingSessionTable& table,
                                            int32_t trading_day_count,
                                            std::size_t ticks_per_session) {
     DiffStream stream;
     std::mt19937 rng(seed);
     for (int32_t day = 0; day < trading_day_count; ++day) {
-        const DzDate date = TRADING_DAY + day;
+        const dztrader::Date date = TRADING_DAY.add_days(day);
         bar_diff_streams_internal::WalkState state = bar_diff_streams_internal::start_day(rng);
         for (int32_t i = 0; i < table.session_count; ++i) {
-            const dztrader::bar::TradingSession& session = table.sessions[i];
+            const dztrader::TradingSession& session = table.sessions[i];
             // 当日首小节的 begin 秒留给边界流：随机流从 begin+1 起，使守卫流的 OutOfOrder
             // 注入在任何参数组合下都能找到同小节内更早的时刻（否则 tps=1 时可能无解）。
             const int32_t begin_sec = (i == 0 && session.begin_sec < session.end_sec)
@@ -488,7 +487,7 @@ inline DiffStream make_random_clean_stream(uint32_t seed,
 /// @param ticks_per_session 每个交易日每个小节的干净 tick 数
 /// @return 带守卫 tick 的流
 inline DiffStream make_random_guarded_stream(uint32_t seed,
-                                             const dztrader::bar::TradingSessionTable& table,
+                                             const dztrader::TradingSessionTable& table,
                                              int32_t trading_day_count,
                                              std::size_t ticks_per_session) {
     const DiffStream clean =
@@ -562,18 +561,18 @@ inline DiffStream make_random_guarded_stream(uint32_t seed,
 /// @param ticks_per_session 每个交易日每个小节的普通 tick 数
 /// @return 干净 tick 流
 inline DiffStream make_auction_clean_stream(uint32_t seed,
-                                            const dztrader::bar::TradingSessionTable& table,
+                                            const dztrader::TradingSessionTable& table,
                                             int32_t trading_day_count,
                                             std::size_t ticks_per_session) {
     DiffStream stream;
     std::mt19937 rng(seed);
     for (int32_t day = 0; day < trading_day_count; ++day) {
-        const DzDate date = TRADING_DAY + day;
+        const dztrader::Date date = TRADING_DAY.add_days(day);
         std::vector<int32_t> times;
         for (int32_t i = 0; i < table.session_count; ++i) {
             for (int32_t a = 0; a < table.auction_count; ++a) {
-                const dztrader::bar::AuctionWindow& window = table.auctions[a];
-                if (window.kind != dztrader::bar::AuctionKind::Open || window.session_index != i) {
+                const dztrader::AuctionWindow& window = table.auctions[a];
+                if (window.kind != dztrader::AuctionKind::Open || window.session_index != i) {
                     continue;
                 }
                 times.push_back(window.begin_sec);
@@ -603,18 +602,18 @@ inline DiffStream make_auction_clean_stream(uint32_t seed,
 /// @param table 交易小节表（只使用 sessions，忽略竞价窗口）
 /// @param trading_day_count 交易日数量（<= 0 时返回空流）
 /// @return 干净 tick 流
-inline DiffStream make_edge_clean_stream(const dztrader::bar::TradingSessionTable& table,
+inline DiffStream make_edge_clean_stream(const dztrader::TradingSessionTable& table,
                                          int32_t trading_day_count) {
     DiffStream stream;
     for (int32_t day = 0; day < trading_day_count; ++day) {
-        const DzDate date = TRADING_DAY + day;
+        const dztrader::Date date = TRADING_DAY.add_days(day);
         bar_diff_streams_internal::WalkState state;
         state.price = 100.0 + static_cast<double>(day);
         state.cum_volume = 1000;
         state.cum_turnover = state.price * 1000.0;
         state.open_interest = 0;
         for (int32_t i = 0; i < table.session_count; ++i) {
-            const dztrader::bar::TradingSession& session = table.sessions[i];
+            const dztrader::TradingSession& session = table.sessions[i];
             const DiffTick base =
                 bar_diff_streams_internal::deterministic_tick(state, session.begin_sec, date);
             stream.ticks.push_back(base);
@@ -639,7 +638,7 @@ inline DiffStream make_edge_clean_stream(const dztrader::bar::TradingSessionTabl
 
 /// @brief 日线随机干净流：每日累计 OHLC 自洽、时间从 0 附近开始、量额当日累计单调
 ///
-/// 每个交易日 date = TRADING_DAY + day，交易日之间时间重新从 0 附近开始；当日 open 固定，
+/// 每个交易日 date = TRADING_DAY.add_days(day)，交易日之间时间重新从 0 附近开始；当日 open 固定，
 /// high 单调不减且 >= max(open, last)，low 单调不增且 <= min(open, last)，last_price 正数
 /// 游走；volume/turnover 当日累计单调不减。全部 tick 的 expect 为 None。
 ///
@@ -653,7 +652,7 @@ inline DiffStream make_daily_random_stream(uint32_t seed,
     DiffStream stream;
     std::mt19937 rng(seed);
     for (int32_t day = 0; day < trading_day_count; ++day) {
-        const DzDate date = TRADING_DAY + day;
+        const dztrader::Date date = TRADING_DAY.add_days(day);
         const double open_price =
             100.0 + static_cast<double>(bar_diff_streams_internal::random_int(rng, 0, 1000)) * 0.1;
         double last_price = open_price;
@@ -662,8 +661,8 @@ inline DiffStream make_daily_random_stream(uint32_t seed,
         int64_t cum_volume =
             static_cast<int64_t>(bar_diff_streams_internal::random_int(rng, 500, 1500));
         double cum_turnover = open_price * static_cast<double>(cum_volume);
-        DzLargeVolume open_interest =
-            static_cast<DzLargeVolume>(bar_diff_streams_internal::random_int(rng, 0, 1000));
+        dztrader::LargeVolume open_interest =
+            static_cast<dztrader::LargeVolume>(bar_diff_streams_internal::random_int(rng, 0, 1000));
         int32_t tsec = bar_diff_streams_internal::random_int(rng, 0, 3600);
         for (std::size_t i = 0; i < ticks_per_day; ++i) {
             if (i > 0) {
@@ -676,12 +675,12 @@ inline DiffStream make_daily_random_stream(uint32_t seed,
             const int32_t volume_delta = bar_diff_streams_internal::random_int(rng, 0, 500);
             cum_volume += static_cast<int64_t>(volume_delta);
             cum_turnover += last_price * static_cast<double>(volume_delta + 1);
-            open_interest +=
-                static_cast<DzLargeVolume>(bar_diff_streams_internal::random_int(rng, 0, 2));
-            DzTick tick = make_daily_tick(dztrader::bar::TradingTime::to_clock(tsec), open_price,
-                                          highest_price, lowest_price, last_price,
-                                          bar_diff_streams_internal::clamp_volume(cum_volume),
-                                          cum_turnover, open_interest, date);
+            open_interest += static_cast<dztrader::LargeVolume>(
+                bar_diff_streams_internal::random_int(rng, 0, 2));
+            dztrader::Tick tick = make_daily_tick(
+                dztrader::bar::TradingTime::to_clock(tsec), open_price, highest_price, lowest_price,
+                last_price, bar_diff_streams_internal::clamp_volume(cum_volume), cum_turnover,
+                open_interest, date);
             stream.ticks.push_back(DiffTick{tick, DiffDrop::None});
         }
     }

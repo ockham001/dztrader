@@ -4,7 +4,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
@@ -53,13 +53,13 @@ void create_md_channel(const std::filesystem::path& shm_dir) {
     (void)ChannelMeta::open_or_create(cfg);
 }
 
-// dz_init 构造 DzContext: 打开 dzevent 通道 writer/reader + stg.* 信号量 +
+// dz_init 构造 dztrader::Context: 打开 dzevent 通道 writer/reader + stg.* 信号量 +
 // order_id 元数据 + 必选行情 reader。测试直接经其 writer 写帧, 不依赖任何进程间协调。
 class NotifyUiTest : public ::testing::Test {
 protected:
     std::string home_;
     std::filesystem::path shm_dir_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     /// dz_init 后创建, 定位其后: NOTIFY_UI 帧在新语义下被 dz_next_event 拦截,
     /// 故用独立 probe reader 观察 SDK 写帧 (Reader 无默认构造, 用 optional)
     std::optional<Reader> probe_;
@@ -95,7 +95,7 @@ protected:
             return {};
         }
         const auto view = dztrader::shm::FrameView(frame);
-        EXPECT_EQ(view.type(), DZ_FRAME_NOTIFY_UI);
+        EXPECT_EQ(view.type(), dztrader::FRAME_NOTIFY_UI);
         const auto* data = reinterpret_cast<const char*>(view.ext_payload());
         return nlohmann::json::parse(data, data + view.ext_payload_size());
     }
@@ -103,7 +103,7 @@ protected:
 
 TEST_F(NotifyUiTest, InfoLevelSerializedAsString) {
     const auto before = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    ASSERT_TRUE(dz_notify_ui(ctx_, DZ_NOTIFY_INFO, "msg", false));
+    ASSERT_TRUE(dz_notify_ui(ctx_, static_cast<int8_t>(dztrader::NotifyLevel::Info), "msg", false));
     const auto payload = read_notify_payload();
     EXPECT_EQ(payload["level"], "info");
     EXPECT_EQ(payload["source"], dz_strategy_id(ctx_));
@@ -119,28 +119,29 @@ TEST_F(NotifyUiTest, InfoLevelSerializedAsString) {
 }
 
 TEST_F(NotifyUiTest, WarnLevelSerializedAsString) {
-    ASSERT_TRUE(dz_notify_ui(ctx_, DZ_NOTIFY_WARN, "msg", false));
+    ASSERT_TRUE(dz_notify_ui(ctx_, static_cast<int8_t>(dztrader::NotifyLevel::Warn), "msg", false));
     const auto payload = read_notify_payload();
     EXPECT_EQ(payload["level"], "warning");
 }
 
-// 回归: level 曾是整数 (DZ_NOTIFY_ERROR=4), 契约 notify-ui 规定为字符串 "error",
+// 回归: level 曾是整数 (dztrader::NotifyLevel::Error=4), 契约 notify-ui 规定为字符串 "error",
 // 数值会被 dzweb 按 info 处理导致错误通知降级。
 TEST_F(NotifyUiTest, ErrorLevelSerializedAsString) {
-    ASSERT_TRUE(dz_notify_ui(ctx_, DZ_NOTIFY_ERROR, "msg", true));
+    ASSERT_TRUE(dz_notify_ui(ctx_, static_cast<int8_t>(dztrader::NotifyLevel::Error), "msg", true));
     const auto payload = read_notify_payload();
     EXPECT_EQ(payload["level"], "error");
     EXPECT_EQ(payload["popup"], true);
 }
 
 TEST_F(NotifyUiTest, InvalidLevelRejected) {
-    EXPECT_FALSE(dz_notify_ui(ctx_, static_cast<DzNotifyLevel>(99), "msg", false));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_FALSE(dz_notify_ui(ctx_, static_cast<int8_t>(99), "msg", false));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
 }
 
 TEST_F(NotifyUiTest, NullMessageRejected) {
-    EXPECT_FALSE(dz_notify_ui(ctx_, DZ_NOTIFY_INFO, nullptr, false));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_FALSE(
+        dz_notify_ui(ctx_, static_cast<int8_t>(dztrader::NotifyLevel::Info), nullptr, false));
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
 }
 
 }  // namespace

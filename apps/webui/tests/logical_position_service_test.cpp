@@ -1,8 +1,8 @@
 /**
  * @file logical_position_service_test.cpp
  * @brief 策略逻辑持仓本地镜像与启动全量同步屏障的单元测试（#1124，契约 strategy
- *        「策略逻辑持仓镜像与同步」/「DZ_FRAME_SET_LOGICAL_POSITION」/
- *        「DZ_FRAME_RTN_LOGICAL_POSITIONS」）。
+ *        「策略逻辑持仓镜像与同步」/「dztrader::FRAME_SET_LOGICAL_POSITION」/
+ *        「dztrader::FRAME_RTN_LOGICAL_POSITIONS」）。
  *
  * 覆盖：basic 帧解码（短帧拒绝、定长字段有界读取）、共享纯逻辑语义与聚合、
  * 启动同步屏障（缓冲 / 全量替换 + 按序重放 / 重复全量忽略 / 非法全量不破坏状态 /
@@ -17,7 +17,7 @@
 #include <dztrader/platform/logical_position.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -40,9 +40,9 @@
 namespace dztrader::webui {
 namespace {
 
-using EntryKey = std::tuple<std::string, std::string, std::string, DzLargeVolume>;
-using AggregateKey = std::tuple<std::string, std::string, DzLargeVolume>;
-using SnapshotRow = std::tuple<std::string, std::string, std::string, DzLargeVolume>;
+using EntryKey = std::tuple<std::string, std::string, std::string, dztrader::LargeVolume>;
+using AggregateKey = std::tuple<std::string, std::string, dztrader::LargeVolume>;
+using SnapshotRow = std::tuple<std::string, std::string, std::string, dztrader::LargeVolume>;
 
 /// 可控假重试调度器：记录每次安排的延迟，由用例决定何时「到点」。
 class FakeScheduler {
@@ -111,11 +111,11 @@ void write_field(char (&field)[N], std::string_view text) {
     std::memcpy(field, text.data(), len);
 }
 
-DzLogicalPosition make_pos(std::string_view strategy_id,
-                           std::string_view account_id,
-                           std::string_view instrument_id,
-                           DzLargeVolume net_volume) {
-    DzLogicalPosition pos{};
+dztrader::LogicalPosition make_pos(std::string_view strategy_id,
+                                   std::string_view account_id,
+                                   std::string_view instrument_id,
+                                   dztrader::LargeVolume net_volume) {
+    dztrader::LogicalPosition pos{};
     write_field(pos.account_id, account_id);
     write_field(pos.instrument_id, instrument_id);
     write_field(pos.strategy_id, strategy_id);
@@ -123,38 +123,42 @@ DzLogicalPosition make_pos(std::string_view strategy_id,
     return pos;
 }
 
-std::vector<std::byte> make_basic_frame(const DzLogicalPosition& pos,
-                                        std::uint32_t frame_size = static_cast<std::uint32_t>(
-                                            sizeof(DzFrameHeader) + sizeof(DzLogicalPosition))) {
-    std::vector<std::byte> bytes(sizeof(DzFrameHeader) + sizeof(DzLogicalPosition), std::byte{0});
-    DzFrameHeader header{};
+std::vector<std::byte> make_basic_frame(
+    const dztrader::LogicalPosition& pos,
+    std::uint32_t frame_size = static_cast<std::uint32_t>(sizeof(dztrader::FrameHeader) +
+                                                          sizeof(dztrader::LogicalPosition))) {
+    std::vector<std::byte> bytes(sizeof(dztrader::FrameHeader) + sizeof(dztrader::LogicalPosition),
+                                 std::byte{0});
+    dztrader::FrameHeader header{};
     header.frame_size = frame_size;
-    header.frame_type = DZ_FRAME_SET_LOGICAL_POSITION;
+    header.frame_type = dztrader::FRAME_SET_LOGICAL_POSITION;
     std::memcpy(bytes.data(), &header, sizeof(header));
-    std::memcpy(bytes.data() + sizeof(DzFrameHeader), &pos, sizeof(pos));
+    std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader), &pos, sizeof(pos));
     return bytes;
 }
 
-std::vector<std::byte> make_ext_raw_frame(DzFrameType type, std::string_view payload) {
+std::vector<std::byte> make_ext_raw_frame(dztrader::FrameType type, std::string_view payload) {
     const auto unpadded = static_cast<std::uint32_t>(payload.size());
     const std::uint32_t padded = (unpadded + 7u) & ~7u;
-    const std::size_t total = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) + padded;
+    const std::size_t total =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) + padded;
     std::vector<std::byte> bytes(total, std::byte{0});
-    DzFrameHeader header{};
+    dztrader::FrameHeader header{};
     header.frame_size = static_cast<std::uint32_t>(total);
     header.frame_type = type;
     std::memcpy(bytes.data(), &header, sizeof(header));
-    DzExtFrameHeader ext{};
+    dztrader::ExtFrameHeader ext{};
     ext.data_size = unpadded;
-    std::memcpy(bytes.data() + sizeof(DzFrameHeader), &ext, sizeof(ext));
+    std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader), &ext, sizeof(ext));
     if (!payload.empty()) {
-        std::memcpy(bytes.data() + sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader), payload.data(),
-                    payload.size());
+        std::memcpy(bytes.data() + sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader),
+                    payload.data(), payload.size());
     }
     return bytes;
 }
 
-std::vector<std::byte> make_ext_json_frame(DzFrameType type, const nlohmann::json& payload) {
+std::vector<std::byte> make_ext_json_frame(dztrader::FrameType type,
+                                           const nlohmann::json& payload) {
     return make_ext_raw_frame(type, payload.dump());
 }
 
@@ -196,7 +200,7 @@ void set_position(LogicalPositionService& service,
                   std::string strategy_id,
                   std::string account_id,
                   std::string instrument_id,
-                  DzLargeVolume net_volume) {
+                  dztrader::LargeVolume net_volume) {
     service.on_set_logical_position(platform::LogicalPositionEntry{
         std::move(strategy_id), std::move(account_id), std::move(instrument_id), net_volume});
 }
@@ -215,15 +219,16 @@ TEST(LogicalPositionServiceTest, DecodesBasicFrameFields) {
 
 TEST(LogicalPositionServiceTest, RejectsShortBasicFrame) {
     const auto pos = make_pos("stg_alpha", "acc_1", "rb2601", 1);
-    const auto short_payload = make_basic_frame(
-        pos, static_cast<std::uint32_t>(sizeof(DzFrameHeader) + sizeof(DzLogicalPosition) - 8));
+    const auto short_payload =
+        make_basic_frame(pos, static_cast<std::uint32_t>(sizeof(dztrader::FrameHeader) +
+                                                         sizeof(dztrader::LogicalPosition) - 8));
     EXPECT_FALSE(parse_logical_position_frame(shm::FrameView(short_payload.data())).has_value());
-    const auto header_only = make_basic_frame(pos, sizeof(DzFrameHeader));
+    const auto header_only = make_basic_frame(pos, sizeof(dztrader::FrameHeader));
     EXPECT_FALSE(parse_logical_position_frame(shm::FrameView(header_only.data())).has_value());
 }
 
 TEST(LogicalPositionServiceTest, ReadsFixedFieldsBoundedWithoutNul) {
-    DzLogicalPosition pos{};
+    dztrader::LogicalPosition pos{};
     std::memset(pos.account_id, 'A', sizeof(pos.account_id));
     std::memset(pos.instrument_id, 'B', sizeof(pos.instrument_id));
     write_field(pos.strategy_id, "stg_b");
@@ -632,7 +637,7 @@ TEST(LogicalPositionServiceTest, RoutesBasicFrameAndSnapshotThroughFrameRouter) 
     EXPECT_EQ(service->size(), 0u);
 
     const auto snapshot_frame =
-        make_ext_json_frame(DZ_FRAME_RTN_LOGICAL_POSITIONS,
+        make_ext_json_frame(dztrader::FRAME_RTN_LOGICAL_POSITIONS,
                             snapshot_payload({SnapshotRow{"stg_b", "acc_2", "ag2601", -4}}));
     router.dispatch(shm::FrameView(snapshot_frame.data()));
     ASSERT_TRUE(service->ready());
@@ -655,22 +660,23 @@ TEST(LogicalPositionServiceTest, DropsShortInvalidAndMalformedFramesThroughRoute
     FrameRouter router([](std::function<void()> f) { f(); });
     register_logical_position_routes(router, service);
 
-    const auto short_frame = make_basic_frame(
-        make_pos("stg_a", "acc_1", "rb2601", 2),
-        static_cast<std::uint32_t>(sizeof(DzFrameHeader) + sizeof(DzLogicalPosition) - 8));
+    const auto short_frame =
+        make_basic_frame(make_pos("stg_a", "acc_1", "rb2601", 2),
+                         static_cast<std::uint32_t>(sizeof(dztrader::FrameHeader) +
+                                                    sizeof(dztrader::LogicalPosition) - 8));
     EXPECT_NO_THROW(router.dispatch(shm::FrameView(short_frame.data())));
 
     const auto bad_strategy_frame = make_basic_frame(make_pos("bad id!", "acc_1", "rb2601", 2));
     EXPECT_NO_THROW(router.dispatch(shm::FrameView(bad_strategy_frame.data())));
 
     const auto malformed_json_frame =
-        make_ext_raw_frame(DZ_FRAME_RTN_LOGICAL_POSITIONS, R"({"positions": [)");
+        make_ext_raw_frame(dztrader::FRAME_RTN_LOGICAL_POSITIONS, R"({"positions": [)");
     EXPECT_NO_THROW(router.dispatch(shm::FrameView(malformed_json_frame.data())));
     EXPECT_FALSE(service->ready());
     EXPECT_EQ(service->size(), 0u);
 
     const auto valid_snapshot =
-        make_ext_json_frame(DZ_FRAME_RTN_LOGICAL_POSITIONS, snapshot_payload({}));
+        make_ext_json_frame(dztrader::FRAME_RTN_LOGICAL_POSITIONS, snapshot_payload({}));
     router.dispatch(shm::FrameView(valid_snapshot.data()));
     ASSERT_TRUE(service->ready());
     EXPECT_EQ(service->size(), 0u);
@@ -694,9 +700,10 @@ TEST(LogicalPositionServiceTest, PostsDecodedSetFrameToRouterPoster) {
     FrameRouter router([&posted](std::function<void()> f) { posted.push_back(std::move(f)); });
     register_logical_position_routes(router, service);
 
-    const auto short_frame = make_basic_frame(
-        make_pos("stg_a", "acc_1", "rb2601", 2),
-        static_cast<std::uint32_t>(sizeof(DzFrameHeader) + sizeof(DzLogicalPosition) - 8));
+    const auto short_frame =
+        make_basic_frame(make_pos("stg_a", "acc_1", "rb2601", 2),
+                         static_cast<std::uint32_t>(sizeof(dztrader::FrameHeader) +
+                                                    sizeof(dztrader::LogicalPosition) - 8));
     router.dispatch(shm::FrameView(short_frame.data()));
     EXPECT_TRUE(posted.empty());
 

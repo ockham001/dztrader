@@ -35,7 +35,7 @@ Reader Reader::create(std::shared_ptr<ChannelMeta> meta, const std::string& read
 
     auto page_opt = page_pool.get_page(current_page_id);
     if (!page_opt) {
-        throw Exception(DZ_EC_SHM_OPEN_FAILED, "reader create: failed to get page {}",
+        throw Exception(dztrader::ErrorCode::ShmOpenFailed, "reader create: failed to get page {}",
                         current_page_id);
     }
 
@@ -61,14 +61,15 @@ const std::byte* Reader::next_frame() noexcept {
     uint64_t page_id = current_page_id_;
     uint64_t rpos = read_pos_;
 
-    while (page_size_ - offset < sizeof(DzFrameHeader)) {
+    while (page_size_ - offset < sizeof(dztrader::FrameHeader)) {
         const uint64_t skip = page_size_ - offset;
         rpos += skip;
         page_id++;
         offset = 0;
         auto new_page = page_pool_.get_page(page_id);
         if (!new_page) {
-            LastError::set(DZ_EC_SHM_READ_INVALID, "next_frame: failed to get page {}", page_id);
+            LastError::set(dztrader::ErrorCode::ShmReadInvalid, "next_frame: failed to get page {}",
+                           page_id);
             return nullptr;
         }
         page_ = std::move(new_page.value());
@@ -77,27 +78,27 @@ const std::byte* Reader::next_frame() noexcept {
         read_pos_ = rpos;
     }
 
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(page_.data() + offset);
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(page_.data() + offset);
 
-    while (hdr->frame_type == DZ_FRAME_INVALID_FILL) {
+    while (hdr->frame_type == dztrader::FRAME_INVALID_FILL) {
         const uint32_t frame_sz = hdr->frame_size;
-        if (frame_sz < sizeof(DzFrameHeader) || frame_sz > page_size_) {
-            LastError::set(DZ_EC_SHM_FRAME_INVALID, "next_frame: invalid fill frame size {}",
-                           frame_sz);
+        if (frame_sz < sizeof(dztrader::FrameHeader) || frame_sz > page_size_) {
+            LastError::set(dztrader::ErrorCode::ShmFrameInvalid,
+                           "next_frame: invalid fill frame size {}", frame_sz);
             return nullptr;
         }
 
         offset += frame_sz;
         rpos += frame_sz;
 
-        if (page_size_ - offset < sizeof(DzFrameHeader)) {
+        if (page_size_ - offset < sizeof(dztrader::FrameHeader)) {
             rpos += (page_size_ - offset);
             page_id++;
             offset = 0;
             auto new_page = page_pool_.get_page(page_id);
             if (!new_page) {
-                LastError::set(DZ_EC_SHM_READ_INVALID, "next_frame: failed to get page {}",
-                               page_id);
+                LastError::set(dztrader::ErrorCode::ShmReadInvalid,
+                               "next_frame: failed to get page {}", page_id);
                 return nullptr;
             }
             page_ = std::move(new_page.value());
@@ -106,7 +107,7 @@ const std::byte* Reader::next_frame() noexcept {
             read_pos_ = rpos;
         }
 
-        hdr = reinterpret_cast<DzFrameHeader*>(page_.data() + offset);
+        hdr = reinterpret_cast<dztrader::FrameHeader*>(page_.data() + offset);
     }
 
     offset_in_page_ = offset + hdr->frame_size;

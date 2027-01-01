@@ -12,14 +12,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/process_mutex.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -135,7 +135,7 @@ inline int channel_writer_write(const std::string& channel_name, const std::stri
         auto writer = SingleWriter::create(meta, "gw.helper");
 
         constexpr uint32_t data_size = 56;
-        auto* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        auto* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         if (!payload) {
             return 1;
         }
@@ -168,7 +168,7 @@ inline int channel_writer_open_frame(const std::string& channel_name,
         auto writer = MultiWriter::create(meta, "gw.helper");
 
         constexpr uint32_t data_size = 56;
-        auto* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+        auto* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
         if (!payload) {
             return 1;
         }
@@ -218,7 +218,7 @@ inline int channel_writer_continuous_cross(const std::string& channel_name,
         constexpr uint32_t data_size = 56;
         constexpr int num_frames = 80000;  // ~5 page-crosses on a 1MB page
         for (int i = 0; i < num_frames; ++i) {
-            auto* payload = writer.open_frame(DZ_FRAME_TICK, data_size);
+            auto* payload = writer.open_frame(dztrader::FRAME_TICK, data_size);
             if (!payload) {
                 return 1;
             }

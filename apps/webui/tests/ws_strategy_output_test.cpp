@@ -1,6 +1,6 @@
 /**
  * @file ws_strategy_output_test.cpp
- * @brief 策略输出订阅（契约 webui-ws §2.3/§2.4/§3、契约 strategy DZ_FRAME_OUTPUT_UI）。
+ * @brief 策略输出订阅（契约 webui-ws §2.3/§2.4/§3、契约 strategy dztrader::FRAME_OUTPUT_UI）。
  *
  * 覆盖：
  * - StrategyOutputSubscriptionManager：subscribe 校验/ack/error、单连接单订阅与切换、
@@ -25,10 +25,10 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/WebSocketConnection.h>
 #include <dztrader/core/core_data_type.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <trantor/net/InetAddress.h>
@@ -520,22 +520,24 @@ struct RawFrame {
     std::size_t size = 0;
 };
 
-/// 手工构造对齐的 DZ_FRAME_OUTPUT_UI 原始帧字节缓冲区（80B 头 + payload）。
+/// 手工构造对齐的 dztrader::FRAME_OUTPUT_UI 原始帧字节缓冲区（80B 头 + payload）。
 RawFrame build_output_ui_frame(std::string instance_id,
                                std::string payload,
                                std::optional<uint32_t> frame_size = std::nullopt,
                                std::optional<uint32_t> data_size = std::nullopt) {
-    const std::size_t min_size = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    const std::size_t min_size =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader);
     const std::size_t total = min_size + payload.size();
     auto bytes = std::make_unique<std::byte[]>(total);
     std::memset(bytes.get(), 0, total);
 
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(bytes.get());
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(bytes.get());
     hdr->frame_size = frame_size.value_or(static_cast<uint32_t>(total));
-    hdr->frame_type = DZ_FRAME_OUTPUT_UI;
+    hdr->frame_type = dztrader::FRAME_OUTPUT_UI;
 
-    auto* ext = reinterpret_cast<DzExtInstFrameHeader*>(bytes.get() + sizeof(DzFrameHeader));
-    const std::size_t id_len = std::min(instance_id.size(), sizeof(DzInstanceId));
+    auto* ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(bytes.get() +
+                                                                sizeof(dztrader::FrameHeader));
+    const std::size_t id_len = std::min(instance_id.size(), sizeof(dztrader::InstanceId));
     std::memcpy(ext->instance_id, instance_id.data(), id_len);
     ext->data_size = data_size.value_or(static_cast<uint32_t>(payload.size()));
     if (!payload.empty()) {
@@ -576,7 +578,8 @@ TEST(ParseOutputUiFrameTest, KeepsFullContentWithoutTruncation) {
 }
 
 TEST(ParseOutputUiFrameTest, RejectsMalformedFrames) {
-    const std::size_t min_size = sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader);
+    const std::size_t min_size =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader);
 
     // frame_size 过小（< 头长度）
     {
@@ -962,7 +965,7 @@ TEST_F(StrategyOutputControllerTest, ConsoleInputEchoEndToEndToSubscribedAdminsO
     std::string frame_content;
     while (const auto* raw = shm.reader->next_frame()) {
         const shm::FrameView view(raw);
-        if (view.type() != DZ_FRAME_UI_INPUT) {
+        if (view.type() != dztrader::FRAME_UI_INPUT) {
             continue;
         }
         frame_found = true;

@@ -28,8 +28,8 @@
 #include <dztrader/bar/types.h>
 #include <dztrader/bar_strategy/position.h>
 #include <dztrader/date_time/date_time.h>
-#include <dztrader/error.h>
-#include <dztrader/struct.h>
+#include <dztrader/error_code.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <array>
@@ -67,10 +67,10 @@ inline constexpr std::int32_t DEFAULT_ROLLBACK_CLOCK_MS = 18 * 60 * 60 * 1000;
  *
  * @return 合法的退化表（`TradingSessionTable::valid()` 为 true）
  */
-[[nodiscard]] inline bar::TradingSessionTable degraded_trading_session_table() noexcept {
-    bar::TradingSessionTable table{};
+[[nodiscard]] inline TradingSessionTable degraded_trading_session_table() noexcept {
+    TradingSessionTable table{};
     table.session_count = 1;
-    table.sessions[0] = bar::TradingSession{.begin_sec = 0, .end_sec = bar::MAX_TRADING_SEC};
+    table.sessions[0] = TradingSession{.begin_sec = 0, .end_sec = bar::MAX_TRADING_SEC};
     table.auction_count = 0;
     return table;
 }
@@ -84,8 +84,7 @@ inline constexpr std::int32_t DEFAULT_ROLLBACK_CLOCK_MS = 18 * 60 * 60 * 1000;
  * @param table 待判定的表
  * @return true = 内置退化口径
  */
-[[nodiscard]] inline bool is_degraded_session_table(
-    const bar::TradingSessionTable& table) noexcept {
+[[nodiscard]] inline bool is_degraded_session_table(const TradingSessionTable& table) noexcept {
     return table.session_count == 1 && table.auction_count == 0 &&
            table.sessions[0].begin_sec == 0 && table.sessions[0].end_sec == bar::MAX_TRADING_SEC;
 }
@@ -140,9 +139,9 @@ inline constexpr std::int32_t REPLAY_HARD_WARN_SECONDS = 300;
  * @return 4 个合成 tick（价格/时刻/累计量额/OI 均已填好；`instrument_id` 留空——builder
  *         不读该字段，调用方已按实例绑定合约）
  */
-[[nodiscard]] inline std::array<DzTick, REPLAY_TICKS_PER_BAR> make_replay_ticks(
+[[nodiscard]] inline std::array<dztrader::Tick, REPLAY_TICKS_PER_BAR> make_replay_ticks(
     const bar::Bar& bar) noexcept {
-    std::array<DzTick, REPLAY_TICKS_PER_BAR> ticks{};
+    std::array<dztrader::Tick, REPLAY_TICKS_PER_BAR> ticks{};
 
     // 价格顺序：上涨与平盘都先探低点再探高点；下跌先探高点。首笔必须在 H/L 之前播开，
     // 否则 open 会被后续极值覆盖（builder 的 begin_bar 用首笔价格播种 O=H=L=C）。
@@ -174,13 +173,13 @@ inline constexpr std::int32_t REPLAY_HARD_WARN_SECONDS = 300;
     const double base_turnover = bar.cum_turnover - bar.turnover;
     for (std::int32_t i = 0; i < REPLAY_TICKS_PER_BAR; ++i) {
         const std::int32_t step = i + 1;
-        DzTick& tick = ticks[static_cast<std::size_t>(i)];
+        dztrader::Tick& tick = ticks[static_cast<std::size_t>(i)];
         tick.date = bar.date;
         tick.time =
             bar::TradingTime::to_clock(bar.begin_sec + offsets[static_cast<std::size_t>(i)]);
         tick.last_price = prices[static_cast<std::size_t>(i)];
         // 第 4 个 tick 的累计必须精确等于归档值：`volume * 4 / 4` 是整数运算，无舍入。
-        tick.volume = static_cast<DzVolume>(base_volume + bar.volume * step / 4);
+        tick.volume = static_cast<dztrader::Volume>(base_volume + bar.volume * step / 4);
         tick.turnover = base_turnover + bar.turnover * static_cast<double>(step) / 4.0;
         tick.open_interest = bar.open_interest;
     }
@@ -216,11 +215,11 @@ inline constexpr std::int32_t REPLAY_HARD_WARN_SECONDS = 300;
  * 配置裁剪：根数模式取最近 N 根，起始日期模式取该日期之后的全部。
  */
 struct HistoryQuery {
-    std::string_view instrument_id;           ///< 合约代码（平台唯一键）
-    std::int32_t period_sec = 60;             ///< bar 周期（来自配置）
-    std::int32_t max_lookback = 0;            ///< 可读深度（仅用于诊断/回推起始日期）
-    std::optional<std::int32_t> warmup_bars;  ///< 预热根数（与 warmup_from 二选一）
-    std::optional<DzDate> warmup_from;        ///< 预热起始交易日（含；距纪元天数）
+    std::string_view instrument_id;             ///< 合约代码（平台唯一键）
+    std::int32_t period_sec = 60;               ///< bar 周期（来自配置）
+    std::int32_t max_lookback = 0;              ///< 可读深度（仅用于诊断/回推起始日期）
+    std::optional<std::int32_t> warmup_bars;    ///< 预热根数（与 warmup_from 二选一）
+    std::optional<dztrader::Date> warmup_from;  ///< 预热起始交易日（含；距纪元天数）
 };
 
 /// @brief 历史加载结局：三者必须区分（见 {@link HistoryQueryResult}）
@@ -246,7 +245,7 @@ using HistoryBarLoader = std::function<HistoryQueryResult(const HistoryQuery&)>;
  * @brief 默认历史 bar 来源：`dz_db_query_bar` + 列名解码（归档域 #4 落地前恒 Unavailable）
  *
  * 归档域（tick/bar 历史存储与查询）尚未落地：`dz_db_query_bar` 恒返回 NULL 且
- * `dz_errcode()` 为 `DZ_EC_NOT_IMPLEMENTED`（[ADR
+ * `dz_errcode()` 为 `dztrader::ErrorCode::NotImplemented`（[ADR
  * 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 1 之后保留的声明、[ADR
  * 0019](../adr/0019-strategy-sdk-db-backend-scope.md) 的未实现语义）。 因此**v1 的默认实现必然走到
  * Unavailable**：历史是增强项，按「无历史」降级冷启动，不是错误。
@@ -264,7 +263,7 @@ using HistoryBarLoader = std::function<HistoryQueryResult(const HistoryQuery&)>;
  * @param query 查询参数
  * @return 加载结果（`bars` 已按 `warmup_bars` 裁剪为最近 N 根）
  */
-[[nodiscard]] inline HistoryQueryResult query_archive_history(DzDatabase* db,
+[[nodiscard]] inline HistoryQueryResult query_archive_history(dztrader::Database* db,
                                                               const HistoryQuery& query);
 
 // ============================================================
@@ -312,7 +311,7 @@ using InstrumentMetadataLoader = std::function<MetadataResult(std::string_view)>
  * @param instrument_id 合约代码
  * @return 元数据结果
  */
-[[nodiscard]] inline MetadataResult load_archive_metadata(DzDatabase* db,
+[[nodiscard]] inline MetadataResult load_archive_metadata(dztrader::Database* db,
                                                           std::string_view instrument_id);
 
 // ============================================================
@@ -349,17 +348,17 @@ enum class SessionTableStatus : std::uint8_t {
 /// 它会被日志站点作为 `detail="…"` 的值包裹。
 struct SessionTableResult {
     SessionTableStatus status = SessionTableStatus::SourceUnavailable;
-    bar::TradingSessionTable table = degraded_trading_session_table();
+    TradingSessionTable table = degraded_trading_session_table();
     std::string message;  ///< 诊断消息（非 `Loaded` 时非空）
 };
 
 /// @brief 交易小节表来源（内部接缝；空 = 使用 {@link load_trading_session_table}）
 ///
-/// 收 `DzDatabase*` 与另外两个默认实现同形（ADR 0074 决策 3）：默认实现要经句柄的行情域
+/// 收 `dztrader::Database*` 与另外两个默认实现同形（ADR 0074 决策 3）：默认实现要经句柄的行情域
 /// 连接读行情库（#650 起两个「行情元数据只读」查询都收句柄），注入的 fake 可以忽略它。
 /// `db == nullptr` = 调用方没有可用句柄，默认实现按 `SourceUnavailable` 降级。
 using TradingSessionLoader = std::function<SessionTableResult(
-    DzDatabase* db, std::string_view product_id, std::string_view exchange_id)>;
+    dztrader::Database* db, std::string_view product_id, std::string_view exchange_id)>;
 
 /**
  * @brief 默认交易小节表来源：`dz_db_query_trading_sessions`（行情库，ADR 0018 决策 2/3）
@@ -380,7 +379,7 @@ using TradingSessionLoader = std::function<SessionTableResult(
  * @param exchange_id 交易所代码（空 = 跳过交易所级查找）
  * @return 加载结果（`Loaded` 时 `table` 合法；否则 `table` = 内置退化表）
  */
-[[nodiscard]] inline SessionTableResult load_trading_session_table(DzDatabase* db,
+[[nodiscard]] inline SessionTableResult load_trading_session_table(dztrader::Database* db,
                                                                    std::string_view product_id,
                                                                    std::string_view exchange_id);
 
@@ -394,10 +393,9 @@ using TradingSessionLoader = std::function<SessionTableResult(
  * @param table 要注入的小节表（调用方保证生命周期：按值拷贝，无悬垂）
  * @return 恒返回固定表的 loader
  */
-[[nodiscard]] inline TradingSessionLoader make_fixed_session_loader(
-    bar::TradingSessionTable table) {
+[[nodiscard]] inline TradingSessionLoader make_fixed_session_loader(TradingSessionTable table) {
     const bool valid = table.valid();
-    return [table, valid](DzDatabase*, std::string_view, std::string_view) {
+    return [table, valid](dztrader::Database*, std::string_view, std::string_view) {
         SessionTableResult result;
         if (!valid) {
             result.status = SessionTableStatus::Invalid;
@@ -446,7 +444,7 @@ struct FrameworkDependencies {
  * @return 依赖聚合（`history` / `metadata` 为空 → 默认归档实现）
  */
 [[nodiscard]] inline FrameworkDependencies make_dependencies(
-    const bar::TradingSessionTable& session_table, std::int32_t rollback_clock_ms) {
+    const TradingSessionTable& session_table, std::int32_t rollback_clock_ms) {
     FrameworkDependencies dependencies;
     if (!is_degraded_session_table(session_table)) {
         dependencies.session = make_fixed_session_loader(session_table);
@@ -464,10 +462,10 @@ namespace dependencies_internal {
 /// @brief 默认历史查询在 `bars` 模式下回推起始日期时多给的天数（吸收周末/节假日）
 inline constexpr std::int32_t HISTORY_QUERY_BACKOFF_MARGIN_DAYS = 5;
 
-/// @brief 结果集关闭守卫（`DzResultSet` 是 C 句柄，异常路径也必须关）
+/// @brief 结果集关闭守卫（`dztrader::ResultSet` 是 C 句柄，异常路径也必须关）
 class ResultSetGuard {
 public:
-    explicit ResultSetGuard(DzResultSet* results) noexcept
+    explicit ResultSetGuard(dztrader::ResultSet* results) noexcept
         : results_(results) {}
     ~ResultSetGuard() {
         if (results_ != nullptr) {
@@ -480,11 +478,11 @@ public:
     ResultSetGuard& operator=(ResultSetGuard&&) = delete;
 
 private:
-    DzResultSet* results_ = nullptr;
+    dztrader::ResultSet* results_ = nullptr;
 };
 
 /// @brief 按列名查列索引（不存在返回 nullopt；不依赖结果集的列序）
-[[nodiscard]] inline std::optional<std::uint32_t> find_column(DzResultSet* results,
+[[nodiscard]] inline std::optional<std::uint32_t> find_column(dztrader::ResultSet* results,
                                                               std::string_view name) {
     const std::uint32_t count = dz_resultset_column_count(results);
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -497,23 +495,25 @@ private:
 }
 
 /// @brief 读一列为 double（INT64 列自动宽化；类型不符时返回 0，由调用方按字段校验拒掉）
-[[nodiscard]] inline double column_double(DzResultSet* results, std::uint32_t index) {
-    if (dz_resultset_column_type(results, index) == DZ_COL_TYPE_INT64) {
+[[nodiscard]] inline double column_double(dztrader::ResultSet* results, std::uint32_t index) {
+    if (dz_resultset_column_type(results, index) ==
+        static_cast<std::int8_t>(dztrader::ColumnType::Int64)) {
         return static_cast<double>(dz_resultset_get_int64(results, index));
     }
     return dz_resultset_get_float64(results, index);
 }
 
 /// @brief 读一列为 int64（FLOAT64 列自动收窄，用于归档 bar 的整数字段）
-[[nodiscard]] inline std::int64_t column_int64(DzResultSet* results, std::uint32_t index) {
-    if (dz_resultset_column_type(results, index) == DZ_COL_TYPE_FLOAT64) {
+[[nodiscard]] inline std::int64_t column_int64(dztrader::ResultSet* results, std::uint32_t index) {
+    if (dz_resultset_column_type(results, index) ==
+        static_cast<std::int8_t>(dztrader::ColumnType::Float64)) {
         return static_cast<std::int64_t>(dz_resultset_get_float64(results, index));
     }
     return dz_resultset_get_int64(results, index);
 }
 
 /// @brief 读一列为 string（NULL/缺列返回空串）
-[[nodiscard]] inline std::string column_string(DzResultSet* results, std::uint32_t index) {
+[[nodiscard]] inline std::string column_string(dztrader::ResultSet* results, std::uint32_t index) {
     const char* value = dz_resultset_get_string(results, index);
     return value == nullptr ? std::string{} : std::string{value};
 }
@@ -537,7 +537,7 @@ struct BarColumns {
 };
 
 /// @brief 解析必需列；缺任一返回 nullopt（调用方转 Failed + schema 诊断）
-[[nodiscard]] inline std::optional<BarColumns> resolve_bar_columns(DzResultSet* results) {
+[[nodiscard]] inline std::optional<BarColumns> resolve_bar_columns(dztrader::ResultSet* results) {
     BarColumns columns;
     struct Required {
         std::string_view name;
@@ -574,7 +574,7 @@ struct BarColumns {
 /**
  * @brief 默认合约元数据来源实现（见 {@link load_archive_metadata} 的契约说明）
  */
-[[nodiscard]] inline MetadataResult load_archive_metadata(DzDatabase* db,
+[[nodiscard]] inline MetadataResult load_archive_metadata(dztrader::Database* db,
                                                           std::string_view instrument_id) {
     MetadataResult result;
     if (db == nullptr) {
@@ -583,7 +583,7 @@ struct BarColumns {
         return result;
     }
     const std::string id(instrument_id);
-    DzResultSet* results = dz_db_query_instruments(
+    dztrader::ResultSet* results = dz_db_query_instruments(
         db, id.c_str(), "instrument_id,exchange_id,contract_size,price_tick,product_id");
     if (results == nullptr) {
         result.status = MetadataStatus::SourceUnavailable;
@@ -639,7 +639,7 @@ struct BarColumns {
 /**
  * @brief 默认历史 bar 来源实现（见 {@link query_archive_history} 的契约说明）
  */
-[[nodiscard]] inline HistoryQueryResult query_archive_history(DzDatabase* db,
+[[nodiscard]] inline HistoryQueryResult query_archive_history(dztrader::Database* db,
                                                               const HistoryQuery& query) {
     HistoryQueryResult result;
     if (db == nullptr) {
@@ -649,7 +649,7 @@ struct BarColumns {
     }
     // 起始日期：`warmup_from` 直接用；`bars` 模式按每日 bar 数下限回推（多给几天余量吸收
     // 周末/节假日，查询后再裁剪到最近 N 根）；两者都没有时按 0 = 不限定（理论不可达）。
-    DzDate start_date = 0;
+    dztrader::Date start_date = dztrader::Date::INVALID;
     if (query.warmup_from.has_value()) {
         start_date = *query.warmup_from;
     } else if (query.warmup_bars.value_or(0) > 0) {
@@ -658,15 +658,15 @@ struct BarColumns {
         const std::int64_t days =
             (seconds + 86399) / 86400 + dependencies_internal::HISTORY_QUERY_BACKOFF_MARGIN_DAYS;
         const Date today = DateTime::local_now().date();
-        start_date =
-            static_cast<DzDate>(today.days_since_epoch() - static_cast<std::int32_t>(days));
+        start_date = dztrader::Date{today.days_since_epoch() - static_cast<std::int32_t>(days)};
     }
     const std::string id(query.instrument_id);
-    DzResultSet* results =
-        dz_db_query_bar(db, id.c_str(), query.period_sec, DZ_ADJUST_NONE, start_date, 0);
+    dztrader::ResultSet* results = dz_db_query_bar(
+        db, id.c_str(), query.period_sec, static_cast<std::int8_t>(dztrader::AdjustType::None),
+        start_date.days_since_epoch(), 0);
     if (results == nullptr) {
         const std::int32_t code = dz_errcode();
-        if (code == DZ_EC_NOT_IMPLEMENTED) {
+        if (code == static_cast<std::int32_t>(dztrader::ErrorCode::NotImplemented)) {
             // 归档域未实现是 v1 的**正常状态**：按「无历史」降级，调用方打 WARN 后冷启动。
             // 消息原样沿用 SDK 的 `dz_errmsg()`（错误措辞归 SDK 契约），不再往里拼 k=v——
             // 外层诊断已有 `status=source_unavailable`，内嵌第二个 status 只会让日志解析歧义。
@@ -696,7 +696,8 @@ struct BarColumns {
     }
     while (dz_resultset_next(results)) {
         bar::Bar bar{};
-        bar.date = static_cast<DzDate>(dependencies_internal::column_int64(results, columns->date));
+        bar.date = dztrader::Date{
+            static_cast<std::int32_t>(dependencies_internal::column_int64(results, columns->date))};
         bar.begin_sec = static_cast<std::int32_t>(
             dependencies_internal::column_int64(results, columns->begin_sec));
         bar.period_sec = columns->period_sec.has_value()
@@ -743,24 +744,24 @@ struct BarColumns {
 /**
  * @brief 把 C API 的定长表搬成框架 POD（字段语义相同，只做容器层拷贝）
  *
- * C API 已经完成墙钟秒→交易日内秒的换算与结构校验（`bar::TradingSessionTable::valid()`），
+ * C API 已经完成墙钟秒→交易日内秒的换算与结构校验（`TradingSessionTable::valid()`），
  * 这里不再二次解释，只拷 `count` 与有效项，避免两份换算逻辑。
  */
-[[nodiscard]] inline bar::TradingSessionTable session_table_from_c(
-    const DzTradingSessionTable& raw) noexcept {
-    bar::TradingSessionTable table;
+[[nodiscard]] inline TradingSessionTable session_table_from_c(
+    const dztrader::TradingSessionTable& raw) noexcept {
+    TradingSessionTable table;
     table.session_count = raw.session_count;
     for (std::int32_t i = 0; i < raw.session_count; ++i) {
-        table.sessions[i] = bar::TradingSession{
+        table.sessions[i] = TradingSession{
             .begin_sec = raw.sessions[i].begin_sec,
             .end_sec = raw.sessions[i].end_sec,
         };
     }
     table.auction_count = raw.auction_count;
     for (std::int32_t i = 0; i < raw.auction_count; ++i) {
-        table.auctions[i] = bar::AuctionWindow{
-            .kind = raw.auctions[i].kind == DZ_AUCTION_OPEN ? bar::AuctionKind::Open
-                                                            : bar::AuctionKind::Close,
+        table.auctions[i] = AuctionWindow{
+            .kind = raw.auctions[i].kind == dztrader::AuctionKind::Open ? AuctionKind::Open
+                                                                        : AuctionKind::Close,
             .session_index = raw.auctions[i].session_index,
             .begin_sec = raw.auctions[i].begin_sec,
             .end_sec = raw.auctions[i].end_sec,
@@ -773,9 +774,9 @@ struct BarColumns {
  * @brief 默认交易小节表来源（见 {@link load_trading_session_table} 的契约说明）
  *
  * 只经 SDK 公开 C API 取数：framework 是 header-only，策略可执行文件只链接 SDK 动态库，
- * 因此这里必须经句柄参数走 C API（#650 起该查询与合约查询同形，收 `DzDatabase*`）。
+ * 因此这里必须经句柄参数走 C API（#650 起该查询与合约查询同形，收 `dztrader::Database*`）。
  */
-[[nodiscard]] inline SessionTableResult load_trading_session_table(DzDatabase* db,
+[[nodiscard]] inline SessionTableResult load_trading_session_table(dztrader::Database* db,
                                                                    std::string_view product_id,
                                                                    std::string_view exchange_id) {
     SessionTableResult result;
@@ -787,21 +788,21 @@ struct BarColumns {
         result.message = "database handle unavailable";
         return result;
     }
-    DzTradingSessionTable raw{};
+    dztrader::TradingSessionTable raw{};
     const std::int32_t status =
         dz_db_query_trading_sessions(db, product_id.empty() ? nullptr : product.c_str(),
                                      exchange_id.empty() ? nullptr : exchange.c_str(), &raw);
-    switch (status) {
-        case DZ_TRADING_SESSION_LOADED:
+    switch (static_cast<dztrader::TradingSessionQueryStatus>(status)) {
+        case dztrader::TradingSessionQueryStatus::Loaded:
             result.status = SessionTableStatus::Loaded;
             result.table = session_table_from_c(raw);
             return result;
-        case DZ_TRADING_SESSION_MISSING:
+        case dztrader::TradingSessionQueryStatus::Missing:
             result.status = SessionTableStatus::Missing;
             result.message =
                 "no trading session table for product " + product + " or exchange " + exchange;
             return result;
-        case DZ_TRADING_SESSION_INVALID:
+        case dztrader::TradingSessionQueryStatus::Invalid:
             result.status = SessionTableStatus::Invalid;
             result.message =
                 "trading session table invalid for product " + product + " or exchange " + exchange;

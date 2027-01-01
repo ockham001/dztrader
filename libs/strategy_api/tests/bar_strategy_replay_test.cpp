@@ -35,7 +35,7 @@ using dztrader::bar_strategy_internal::REPLAY_TICKS_PER_BAR;
 
 /// @brief 一根归档 bar 的构造参数（测试按字段名给，避免一大串位置参数传错）
 struct ArchiveBarSpec {
-    DzDate date = TRADING_DAY;
+    dztrader::Date date = TRADING_DAY;
     int32_t begin_sec = TSEC_09_00;
     int32_t period_sec = 60;
     double open = 0;
@@ -44,7 +44,7 @@ struct ArchiveBarSpec {
     double close = 0;
     std::int64_t volume = 0;
     double turnover = 0;
-    DzLargeVolume open_interest = 0;
+    dztrader::LargeVolume open_interest = 0;
     std::int64_t cum_volume = 0;
     double cum_turnover = 0;
     bool is_final = true;
@@ -94,7 +94,7 @@ void expect_replay_bar_equal(const Bar& actual, const Bar& expected) {
 
 /// @brief 把一根归档 bar 的 4 个合成 tick 喂进真实 builder（回放路径的最小复刻）
 void feed_replay_bar(const Bar& bar, IntradayBarBuilder<RecordingSink>& builder) {
-    for (const DzTick& tick : make_replay_ticks(bar)) {
+    for (const dztrader::Tick& tick : make_replay_ticks(bar)) {
         builder.on_tick(tick);
     }
 }
@@ -106,9 +106,10 @@ void feed_replay_bar(const Bar& bar, IntradayBarBuilder<RecordingSink>& builder)
  * 一根虚构的「下一根」把 target 关掉，再看 close 事件里交出的 bar。
  */
 void close_current_bar(const Bar& current, IntradayBarBuilder<RecordingSink>& builder) {
-    const int32_t next_clock = TradingTime::to_clock(current.begin_sec + current.period_sec + 1);
+    const dztrader::Time next_clock =
+        TradingTime::to_clock(current.begin_sec + current.period_sec + 1);
     builder.on_tick(make_tick(next_clock, current.close,
-                              static_cast<DzVolume>(current.cum_volume + 1),
+                              static_cast<dztrader::Volume>(current.cum_volume + 1),
                               current.cum_turnover + 1.0, current.open_interest, current.date));
 }
 
@@ -340,7 +341,7 @@ TEST(BarStrategyReplayTest, CrossDayReplayResetsDailyCumulativeBasis) {
         .cum_turnover = 1000000.0,
     });
     const Bar day2_first = make_archive_bar(ArchiveBarSpec{
-        .date = TRADING_DAY + 1,
+        .date = TRADING_DAY.add_days(1),
         .begin_sec = TSEC_09_00,
         .open = 201.0,
         .high = 203.0,
@@ -427,9 +428,9 @@ TEST(BarStrategyReplayTest, AuctionOnlyBarIsRebuiltWithArchivedLastTickSec) {
 
 /// @brief 一次分桶用例：输入 tick + 按 ADR 0031/0032 口径**手写**的期望结论
 struct BucketCase {
-    DzTime clock;                     ///< 墙钟秒
+    dztrader::Time clock;             ///< 墙钟秒
     double price;                     ///< 价格（合法即可）
-    DzVolume cum_volume;              ///< 当日累计成交量（单调）
+    dztrader::Volume cum_volume;      ///< 当日累计成交量（单调）
     double cum_turnover;              ///< 当日累计成交额（单调）
     bool expected_in_session;         ///< 期望：命中交易小节或 Open 竞价窗口
     std::int32_t expected_begin_sec;  ///< 期望：目标桶起点（out_of_session 时无意义）
@@ -496,7 +497,7 @@ TEST(BarStrategyReplayTest, BucketContractForDegradedTable) {
     expect_bucket_contract(table, 60,
                            {
                                // 18:00:00（tsec 0）→ 桶 0
-                               BucketCase{.clock = 64800,
+                               BucketCase{.clock = dztrader::Time{64800},
                                           .price = 100.0,
                                           .cum_volume = 1,
                                           .cum_turnover = 100.0,
@@ -504,7 +505,7 @@ TEST(BarStrategyReplayTest, BucketContractForDegradedTable) {
                                           .expected_begin_sec = 0,
                                           .expected_open_auction = false},
                                // 18:00:59（tsec 59）→ 同桶 0
-                               BucketCase{.clock = 64859,
+                               BucketCase{.clock = dztrader::Time{64859},
                                           .price = 101.0,
                                           .cum_volume = 2,
                                           .cum_turnover = 201.0,
@@ -512,7 +513,7 @@ TEST(BarStrategyReplayTest, BucketContractForDegradedTable) {
                                           .expected_begin_sec = 0,
                                           .expected_open_auction = false},
                                // 18:01:00（tsec 60）→ 桶 60
-                               BucketCase{.clock = 64860,
+                               BucketCase{.clock = dztrader::Time{64860},
                                           .price = 102.0,
                                           .cum_volume = 3,
                                           .cum_turnover = 303.0,
@@ -528,7 +529,7 @@ TEST(BarStrategyReplayTest, BucketContractForMultiSessionTable) {
     expect_bucket_contract(table, 60,
                            {
                                // 09:00:00 → 09:00 桶
-                               BucketCase{.clock = 9 * 3600,
+                               BucketCase{.clock = dztrader::Time{9 * 3600},
                                           .price = 100.0,
                                           .cum_volume = 1,
                                           .cum_turnover = 100.0,
@@ -536,7 +537,7 @@ TEST(BarStrategyReplayTest, BucketContractForMultiSessionTable) {
                                           .expected_begin_sec = TSEC_09_00,
                                           .expected_open_auction = false},
                                // 09:59:00 → 09:59 桶
-                               BucketCase{.clock = 9 * 3600 + 59 * 60,
+                               BucketCase{.clock = dztrader::Time{9 * 3600 + 59 * 60},
                                           .price = 101.0,
                                           .cum_volume = 2,
                                           .cum_turnover = 201.0,
@@ -544,7 +545,7 @@ TEST(BarStrategyReplayTest, BucketContractForMultiSessionTable) {
                                           .expected_begin_sec = TSEC_09_00 + 59 * 60,
                                           .expected_open_auction = false},
                                // 10:15:00 小节末端 → 归 10:14 桶（不是 10:15 桶）
-                               BucketCase{.clock = 10 * 3600 + 15 * 60,
+                               BucketCase{.clock = dztrader::Time{10 * 3600 + 15 * 60},
                                           .price = 102.0,
                                           .cum_volume = 3,
                                           .cum_turnover = 303.0,
@@ -552,7 +553,7 @@ TEST(BarStrategyReplayTest, BucketContractForMultiSessionTable) {
                                           .expected_begin_sec = TSEC_10_15 - 60,
                                           .expected_open_auction = false},
                                // 10:20:00 早盘休息中 → out_of_session
-                               BucketCase{.clock = 10 * 3600 + 20 * 60,
+                               BucketCase{.clock = dztrader::Time{10 * 3600 + 20 * 60},
                                           .price = 103.0,
                                           .cum_volume = 4,
                                           .cum_turnover = 404.0,
@@ -560,7 +561,7 @@ TEST(BarStrategyReplayTest, BucketContractForMultiSessionTable) {
                                           .expected_begin_sec = 0,
                                           .expected_open_auction = false},
                                // 10:30:00 第二小节开始 → 10:30 桶
-                               BucketCase{.clock = 10 * 3600 + 30 * 60,
+                               BucketCase{.clock = dztrader::Time{10 * 3600 + 30 * 60},
                                           .price = 104.0,
                                           .cum_volume = 5,
                                           .cum_turnover = 505.0,
@@ -576,7 +577,7 @@ TEST(BarStrategyReplayTest, BucketContractForOpenAuctionTable) {
     expect_bucket_contract(table, 60,
                            {
                                // 08:59:30 竞价窗口内 → 目标桶 09:00、相位 true
-                               BucketCase{.clock = 9 * 3600 - 30,
+                               BucketCase{.clock = dztrader::Time{9 * 3600 - 30},
                                           .price = 100.0,
                                           .cum_volume = 1,
                                           .cum_turnover = 100.0,
@@ -584,7 +585,7 @@ TEST(BarStrategyReplayTest, BucketContractForOpenAuctionTable) {
                                           .expected_begin_sec = TSEC_09_00,
                                           .expected_open_auction = true},
                                // 08:59:59 竞价窗口末尾 → 同桶、相位 true
-                               BucketCase{.clock = 9 * 3600 - 1,
+                               BucketCase{.clock = dztrader::Time{9 * 3600 - 1},
                                           .price = 101.0,
                                           .cum_volume = 2,
                                           .cum_turnover = 201.0,
@@ -592,7 +593,7 @@ TEST(BarStrategyReplayTest, BucketContractForOpenAuctionTable) {
                                           .expected_begin_sec = TSEC_09_00,
                                           .expected_open_auction = true},
                                // 09:00:00 连续交易首笔 → 同桶、相位 false
-                               BucketCase{.clock = 9 * 3600,
+                               BucketCase{.clock = dztrader::Time{9 * 3600},
                                           .price = 102.0,
                                           .cum_volume = 3,
                                           .cum_turnover = 303.0,
@@ -600,7 +601,7 @@ TEST(BarStrategyReplayTest, BucketContractForOpenAuctionTable) {
                                           .expected_begin_sec = TSEC_09_00,
                                           .expected_open_auction = false},
                                // 09:01:00 → 09:01 桶
-                               BucketCase{.clock = 9 * 3600 + 60,
+                               BucketCase{.clock = dztrader::Time{9 * 3600 + 60},
                                           .price = 103.0,
                                           .cum_volume = 4,
                                           .cum_turnover = 404.0,
@@ -615,7 +616,7 @@ TEST(BarStrategyReplayTest, AuctionWindowTakesPriorityOverSession) {
     const TradingSessionTable table = overlapping_auction_session_table();
     // 11:00:00 落在早盘小节（09:00–11:30）内，同时是午盘（13:00）开盘竞价窗口
     // → 目标桶 = floor(13:00 / 60s) = 13:00，而不是 11:00
-    const int32_t tsec = TradingTime::from_clock(11 * 3600);
+    const int32_t tsec = TradingTime::from_clock(dztrader::Time{11 * 3600});
     const TickBucket bucket = resolve_tick_bucket(tsec, table, 60);
     ASSERT_TRUE(bucket.in_session);
     EXPECT_TRUE(bucket.open_auction);

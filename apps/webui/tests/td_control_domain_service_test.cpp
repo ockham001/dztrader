@@ -174,7 +174,7 @@ TEST_F(TdControlDomainServiceTest, ConnectOkWritesConnectFrameAndAck) {
     EXPECT_EQ(replies[0]["payload"]["account_id"], "acc_a");
     EXPECT_EQ(replies[0]["payload"]["ok"], true);
 
-    const auto frame = fx.capture_inst_frame(DZ_FRAME_TD_CONNECT, "dztd_ctp");
+    const auto frame = fx.capture_inst_frame(dztrader::FRAME_TD_CONNECT, "dztd_ctp");
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.payload, (nlohmann::json{{"account_id", "acc_a"}}));
 }
@@ -192,7 +192,7 @@ TEST_F(TdControlDomainServiceTest, DisconnectOkWritesDisconnectFrameAndAck) {
     EXPECT_EQ(replies[0]["payload"]["account_id"], "acc_a");
     EXPECT_EQ(replies[0]["payload"]["ok"], true);
 
-    const auto frame = fx.capture_inst_frame(DZ_FRAME_TD_DISCONNECT, "dztd_ctp");
+    const auto frame = fx.capture_inst_frame(dztrader::FRAME_TD_DISCONNECT, "dztd_ctp");
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.payload, (nlohmann::json{{"account_id", "acc_a"}}));
 }

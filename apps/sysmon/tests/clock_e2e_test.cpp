@@ -274,8 +274,8 @@ protected:
 
     bool send_set_config(const nlohmann::json& patch) {
         (void)writer_->refresh_subscribers();
-        if (!platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_SYSMON_CONFIG, kInstanceName,
-                                               patch)) {
+        if (!platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_SET_SYSMON_CONFIG,
+                                               kInstanceName, patch)) {
             return false;
         }
         writer_->notify_subscribers();
@@ -286,19 +286,20 @@ protected:
     /// 定向 `instance_id=dzsysmon`、无 RTN。`write_ext_inst_raw` 内部已唤醒订阅者。
     bool send_query_clock() {
         (void)writer_->refresh_subscribers();
-        return platform::write_ext_inst_raw(*writer_, DZ_FRAME_QUERY_SYSMON_CLOCK, kInstanceName);
+        return platform::write_ext_inst_raw(*writer_, dztrader::FRAME_QUERY_SYSMON_CLOCK,
+                                            kInstanceName);
     }
 
     static nlohmann::json payload_of(const shm::FrameView& view) {
-        const bool broadcast =
-            view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT || view.type() == DZ_FRAME_NOTIFY_UI;
+        const bool broadcast = view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                               view.type() == dztrader::FRAME_NOTIFY_UI;
         const auto size = broadcast ? view.ext_payload_size() : view.ext_inst_payload_size();
         const auto* data = broadcast ? view.ext_payload() : view.ext_inst_payload();
         return nlohmann::json::parse(reinterpret_cast<const char*>(data),
                                      reinterpret_cast<const char*>(data) + size);
     }
 
-    std::optional<nlohmann::json> wait_for_frame(DzFrameType type,
+    std::optional<nlohmann::json> wait_for_frame(dztrader::FrameType type,
                                                  std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
             if (it->first == type) {
@@ -314,9 +315,9 @@ protected:
                 if (view.type() == type) {
                     return payload_of(view);
                 }
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -329,7 +330,7 @@ protected:
         const std::function<bool(const nlohmann::json&)>& predicate,
         std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->first == DZ_FRAME_RTN_SYSMON_SNAPSHOT) {
+            if (it->first == dztrader::FRAME_RTN_SYSMON_SNAPSHOT) {
                 if (predicate(it->second)) {
                     auto payload = it->second;
                     pending_.erase(it);
@@ -344,15 +345,15 @@ protected:
         while (std::chrono::steady_clock::now() < deadline) {
             while (const auto* raw = reader_->next_frame()) {
                 const shm::FrameView view(raw);
-                if (view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT) {
                     auto payload = payload_of(view);
                     if (predicate(payload)) {
                         return payload;
                     }
                     continue;
                 }
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -434,7 +435,7 @@ protected:
     std::unique_ptr<shm::MultiWriter> writer_;
     boost::asio::io_context io_;
     std::unique_ptr<process_v2::process> child_;
-    std::vector<std::pair<DzFrameType, nlohmann::json>> pending_;
+    std::vector<std::pair<dztrader::FrameType, nlohmann::json>> pending_;
 };
 
 // AC1 / AC2 数据面：启动后立即探测一次，结果（聚合值 + 每台明细）进快照并立即推送。
@@ -444,7 +445,7 @@ TEST_F(ClockE2ETest, StartupProbeFillsClockDomainAndPushesSnapshot) {
     write_config({"fake-ok", "fake-timeout"}, {});
     start_child();
 
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value()) << "runner did not push the startup snapshot";
     // 帧序：启动首帧在首轮探测**之前**推送——clock 域是「尚未探测」域内空态。
     ASSERT_FALSE((*startup)["clock"].is_null());
@@ -546,7 +547,7 @@ TEST_F(ClockE2ETest, ProbeInFlightDoesNotBlockMeasureTicks) {
     write_config({"fake-ok-slow"}, {}, /*clock_enabled=*/true, /*push_interval_sec=*/1,
                  /*measure_interval_ms=*/200);
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     // 探测完成前至少两帧周期快照：计量样本在**推进**（契约 sysmon §2.7：异步探测不占用
@@ -610,7 +611,7 @@ TEST_F(ClockE2ETest, RuntimeProbeTimesRescheduleAndFire) {
     // 运行期改探测时刻：目标是「下一个整分钟」（TZ 秒级偏移生效时约 8s，否则最长 60s）。
     const std::string target = next_local_minute(/*min_seconds_ahead=*/4).first;
     ASSERT_TRUE(send_set_config({{"clock", {{"probe_times", {target}}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
 
     const auto fired = wait_for_snapshot(
         [first_probe_ms](const nlohmann::json& payload) {
@@ -643,7 +644,7 @@ TEST_F(ClockE2ETest, DisablingClockStopsTimerAndClearsDomain) {
     // 先排一个即将到点的定时探测，再关闭域：该等待必须被取消。
     const auto [target, boundary_deadline] = next_local_minute(/*min_seconds_ahead=*/4);
     ASSERT_TRUE(send_set_config({{"clock", {{"probe_times", {target}}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
     ASSERT_TRUE(send_set_config(
         {{"clock", {{"enabled", false}}}, {"realtime", {{"push_interval_sec", 1}}}}));
 
@@ -783,7 +784,7 @@ TEST_F(ClockE2ETest, ManualTriggerIgnoredWhenClockDisabled) {
     write_config({"fake-ok"}, {}, /*clock_enabled=*/false, /*push_interval_sec=*/1,
                  /*measure_interval_ms=*/1000, /*manual_min_interval_sec=*/10);
     start_child();
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value()) << "runner did not push the startup snapshot";
     ASSERT_TRUE((*startup)["clock"].is_null());
 
@@ -826,7 +827,7 @@ TEST_F(ClockE2ETest, OffsetOverErrorThresholdLogsErrorAndSendsPopup) {
 
     // `NOTIFY_UI` 是 error 级别且要求弹窗（契约 notify-ui：`level=error` + `popup=true`
     // 必须打断）。
-    const auto notification = wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s);
+    const auto notification = wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s);
     ASSERT_TRUE(notification.has_value())
         << "error-tier offset must raise a NOTIFY_UI popup (contract sysmon §2.8 / ADR 0047)";
     EXPECT_EQ(notification->at("source"), kInstanceName);
@@ -875,7 +876,7 @@ TEST_F(ClockE2ETest, OffsetOverWarnThresholdLogsWarningWithoutPopup) {
     EXPECT_NE(log.find("offset_ms=" + expected_offset + " warn_ms=100 error_ms=1000"),
               std::string::npos);
     // warn 档绝不弹窗：ADR 0047 明确 warn 与同步服务检测不进打断通道。
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 3s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 3s).has_value())
         << "warn-tier offset must not pop up (ADR 0047)";
 }
 
@@ -906,7 +907,7 @@ TEST_F(ClockE2ETest, BoundOverAlarmLogsWarningWithoutPopupAndKeepsOffsetJudgment
     // 偏差在阈值以内：**没有** `clock_offset` 的越限记录（质量判据不改偏差判定）。
     EXPECT_EQ(log.find("subject=clock_offset"), std::string::npos);
     // 质量提示永远不弹窗（契约 §2.8）。
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 3s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 3s).has_value())
         << "measurement quality degradation must not pop up (contract sysmon §2.8)";
 }
 
@@ -923,7 +924,7 @@ TEST_F(ClockE2ETest, ManualRoundIsAlsoJudged) {
     ASSERT_TRUE(startup.has_value()) << "startup probe did not complete";
     const int64_t first_probe_ms = startup->at("clock").at("last_probe_unix_ms").get<int64_t>();
     // 启动轮已弹窗一次（进入 error 档）。
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s).has_value())
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s).has_value())
         << "startup error-tier episode must raise one popup";
     EXPECT_EQ(probe_finished_log_lines(), 1U);
 
@@ -931,7 +932,7 @@ TEST_F(ClockE2ETest, ManualRoundIsAlsoJudged) {
     // （契约 §3.1：只有 clock 域由关转开才立即探测），因此下一轮只可能是下面手动触发的。
     ASSERT_TRUE(send_set_config({{"clock", {{"offset_warn_ms", 1600}, {"offset_error_ms", 2000}}},
                                  {"realtime", {{"push_interval_sec", 300}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
     // 改阈值后仍无新探测完成（判定没有凭空发生）。
     EXPECT_EQ(probe_finished_log_lines(), 1U);
 
@@ -948,7 +949,7 @@ TEST_F(ClockE2ETest, ManualRoundIsAlsoJudged) {
     EXPECT_EQ(wait_for_log("clock offset threshold recovered", 1, 2s), 1U)
         << "the manual round must be judged with the current thresholds (contract sysmon §2.8)";
     // 恢复不弹窗；弹窗只在进入 / 升级时发生。
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 2s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 2s).has_value())
         << "recovery must not pop up (contract sysmon §2.8)";
 }
 
@@ -966,7 +967,7 @@ TEST_F(ClockE2ETest, SameErrorEpisodeDoesNotRepeatPopup) {
     ASSERT_TRUE(startup.has_value()) << "startup probe did not complete";
     const int64_t first_probe_ms = startup->at("clock").at("last_probe_unix_ms").get<int64_t>();
     // 进入 error 档：一条弹窗。
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s).has_value())
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s).has_value())
         << "startup error-tier episode must raise one popup";
     // 进入记录只有一条（活动期起点）。
     EXPECT_EQ(wait_for_log("clock offset threshold exceeded", 1, 2s), 1U);
@@ -988,7 +989,7 @@ TEST_F(ClockE2ETest, SameErrorEpisodeDoesNotRepeatPopup) {
         << "the same error episode must not log a second entry";
     EXPECT_EQ(log_occurrences("clock offset threshold recovered"), 0U)
         << "the same error episode must not recover";
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 2s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 2s).has_value())
         << "the same error episode must not pop up again (contract sysmon §2.8: no cooldown "
            "needed)";
 }
@@ -1013,13 +1014,13 @@ TEST_F(ClockE2ETest, DisablingActiveEpisodeClearsStateSilently) {
         10s);
     ASSERT_TRUE(startup.has_value()) << "startup probe did not complete";
     // 前提：确实处于 error 活动期（进入日志 + 弹窗都在）。
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s).has_value());
     EXPECT_EQ(wait_for_log("clock offset threshold exceeded", 1, 2s), 1U);
     EXPECT_EQ(wait_for_log("clock offset threshold recovered", 0, 0s), 0U);
 
     // 关闭域（活动期仍在）：判定状态必须被静默清除、**不写**恢复日志。
     ASSERT_TRUE(send_set_config({{"clock", {{"enabled", false}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
     // 等一帧域为 null 的快照作为同步点，确认关闭已生效。
     ASSERT_TRUE(wait_for_snapshot(
                     [](const nlohmann::json& payload) { return payload["clock"].is_null(); }, 5s)
@@ -1031,7 +1032,7 @@ TEST_F(ClockE2ETest, DisablingActiveEpisodeClearsStateSilently) {
     // 重开域：立即首探（偏差仍约 −1500ms → 越 error 线）。若旧活动期没被清除，这一轮
     // 会判成 ongoing（无弹窗）；清除后必须是**全新**的进入（再弹一次窗）。
     ASSERT_TRUE(send_set_config({{"clock", {{"enabled", true}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
     const auto reopened = wait_for_snapshot(
         [](const nlohmann::json& payload) {
             return !payload["clock"].is_null() &&
@@ -1040,7 +1041,7 @@ TEST_F(ClockE2ETest, DisablingActiveEpisodeClearsStateSilently) {
         10s);
     ASSERT_TRUE(reopened.has_value()) << "re-enabling must probe immediately (contract §3.1)";
     // 全新活动期 → 再弹一次窗（证明旧活动期确实被清掉了，而不是"接着旧的 ongoing"）。
-    EXPECT_TRUE(wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s).has_value())
+    EXPECT_TRUE(wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s).has_value())
         << "re-enabling after a silent clear must start a fresh episode (and pop up again)";
     // 进入记录累计两条（关闭前 1 + 重开后 1），且**始终没有**恢复记录。
     EXPECT_EQ(wait_for_log("clock offset threshold exceeded", 2, 2s), 2U);

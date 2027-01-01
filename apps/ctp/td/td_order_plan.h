@@ -29,8 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <dztrader/core/core_struct.h>  // DzOrderReq
-#include <dztrader/data_type.h>         // DzDirection/DzPositionEffect/DzVolume
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq
+#include <dztrader/types.h>  // dztrader::Direction/dztrader::PositionEffect/dztrader::Volume
 
 namespace dztrader::ctp {
 
@@ -46,10 +46,11 @@ class PositionHolding;
 /// 只带拆单决策需要的字段。柜台身份（`OrderRef` / `RequestID`）、冻结与落库由发单层按 leg
 /// 逐笔分配 —— ADR 0067 决策 3：每个 leg 独立持有全部柜台身份，不共用。
 struct PlannedLeg {
-    DzDirection direction = DZ_DIRECTION_UNKNOWN;  ///< 买卖方向（leg 继承请求方向）
-    DzPositionEffect position_effect = DZ_POSITION_EFFECT_UNKNOWN;  ///< 该 leg 的真实开平
-    DzVolume volume = 0;                                            ///< 该 leg 手数
-    double price = 0.0;  ///< 该 leg 价格（市价单时柜台忽略此字段）
+    dztrader::Direction direction = dztrader::Direction::Unknown;  ///< 买卖方向（leg 继承请求方向）
+    dztrader::PositionEffect position_effect =
+        dztrader::PositionEffect::Unknown;  ///< 该 leg 的真实开平
+    dztrader::Volume volume = 0;            ///< 该 leg 手数
+    double price = 0.0;                     ///< 该 leg 价格（市价单时柜台忽略此字段）
 };
 
 /// 规划失败原因（**原因面**：调用方据此生成 ORDER_REPORT.remark / 日志，不按列号猜文案）。
@@ -72,15 +73,16 @@ enum class PlanError : std::uint8_t {
     /// 请求本身不可规划（开平 / 方向不是合法枚举，或手数 <= 0）—— 入口统一拒单，显式开平
     /// 与 AUTO 全部路径都覆盖，且 **绝不兜底成任何默认值**。
     UnsupportedRequest = 4,
-    /// 组合/套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计（ADR 0049 决策 6），可用量恒为 0，
-    /// AUTO 会得出「全部开仓」的错误结论；且套利指令的开平标志是两位格式，与单腿语义不同。
+    /// 组合/套利合约（`dztrader::ProductClass::Spread`）：不参与持仓统计（ADR 0049 决策
+    /// 6），可用量恒为 0， AUTO
+    /// 会得出「全部开仓」的错误结论；且套利指令的开平标志是两位格式，与单腿语义不同。
     AutoRejectedSpread = 5,
-    /// 期权合约（`DZ_PRODUCT_OPTION`）：合约乘数与保证金模型不同于期货，`split_today_yd` 的
-    /// 判定未在该维度验证。
+    /// 期权合约（`dztrader::ProductClass::Option`）：合约乘数与保证金模型不同于期货，`split_today_yd`
+    /// 的 判定未在该维度验证。
     AutoRejectedOption = 6,
     /// TAS 合约（CTP `ProductClass == '7'`）：报单字段组合与普通合约不同，未经验证前不自动拆。
     AutoRejectedTas = 7,
-    /// 未识别产品类型（`DZ_PRODUCT_UNKNOWN`，含 CTP EFP/MI 等本平台未映射的类型）——
+    /// 未识别产品类型（`dztrader::ProductClass::Unknown`，含 CTP EFP/MI 等本平台未映射的类型）——
     /// **不猜**：猜错的方向是把平仓变成开仓，凭空放大敞口。
     AutoRejectedUnknownProduct = 8,
 };
@@ -110,12 +112,12 @@ struct OrderPlan {
 // ============================================================================
 
 /// AUTO 开平顺序表（ADR 0069 决策 1–4）。定长：最大表 = 平今 + 平昨 + 开仓，热路径不分配。
-/// 元素只允许 `DZ_POSITION_EFFECT_OPEN` / `DZ_POSITION_EFFECT_CLOSE_TODAY` /
-/// `DZ_POSITION_EFFECT_CLOSE_YESTDAY`。
+/// 元素只允许 `dztrader::PositionEffect::Open` / `dztrader::PositionEffect::CloseToday` /
+/// `dztrader::PositionEffect::CloseYesterday`。
 struct AutoSequence {
     static constexpr std::size_t kMaxElements = 3;
 
-    std::array<DzPositionEffect, kMaxElements> elements{};
+    std::array<dztrader::PositionEffect, kMaxElements> elements{};
     std::uint8_t size = 0;  ///< 有效元素个数；0 = 未配置
 };
 
@@ -143,15 +145,15 @@ struct AutoSequence {
         return false;
     }
     // 必须以开仓结尾（ADR 0069 决策 3 的用户口径：「必须非空且以 Open 结尾」）
-    if (sequence.elements[sequence.size - 1] != DZ_POSITION_EFFECT_OPEN) {
+    if (sequence.elements[sequence.size - 1] != dztrader::PositionEffect::Open) {
         return false;
     }
     // 开仓之前只允许平今 / 平昨，且不允许重复；`开仓` 出现在非末尾在这里必然被判非法
     // （非末尾元素不是平仓元素）。
     for (std::size_t i = 0; i + 1 < sequence.size; ++i) {
-        const DzPositionEffect effect = sequence.elements[i];
-        if (effect != DZ_POSITION_EFFECT_CLOSE_TODAY &&
-            effect != DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
+        const dztrader::PositionEffect effect = sequence.elements[i];
+        if (effect != dztrader::PositionEffect::CloseToday &&
+            effect != dztrader::PositionEffect::CloseYesterday) {
             return false;
         }
         for (std::size_t j = 0; j < i; ++j) {
@@ -187,11 +189,11 @@ struct OrderPlanContext {
     /// 默认 **false**：调用方忘了填时按「不支持今昨拆分」处理（fail-closed，不猜成支持的）。
     bool split_today_yd = false;
 
-    /// 产品类型（`DzProductClass`）。AUTO 只对**期货**生效；组合/套利、期权、TAS、未识别一律
-    /// 拒单（ADR 0069 决策 11 的 fail-closed 白名单），且各自一条原因（见 `PlanError`）。
-    /// 默认 `DZ_PRODUCT_UNKNOWN` 与之同向：调用方没填 = 不猜成期货，宁可拒单也不把平仓猜成
-    /// 开仓。
-    std::int8_t product_class = DZ_PRODUCT_UNKNOWN;
+    /// 产品类型（`dztrader::ProductClass`）。AUTO
+    /// 只对**期货**生效；组合/套利、期权、TAS、未识别一律 拒单（ADR 0069 决策 11 的 fail-closed
+    /// 白名单），且各自一条原因（见 `PlanError`）。 默认 `dztrader::ProductClass::Unknown`
+    /// 与之同向：调用方没填 = 不猜成期货，宁可拒单也不把平仓猜成 开仓。
+    std::int8_t product_class = static_cast<std::int8_t>(dztrader::ProductClass::Unknown);
 };
 
 // ============================================================================
@@ -213,7 +215,7 @@ struct OrderPlanContext {
 ///
 /// @return 失败时 `plan_error != None` 且 `leg_count == 0`；成功时 `plan_error == None` 且
 ///   `leg_count >= 1`（AUTO 最多 3 个）。
-[[nodiscard]] OrderPlan plan_order(const DzOrderReq& req,
+[[nodiscard]] OrderPlan plan_order(const dztrader::OrderReq& req,
                                    const PositionHolding* holding,
                                    const OrderPlanRules& rules,
                                    const OrderPlanContext& ctx = {}) noexcept;

@@ -1,7 +1,7 @@
 /**
  * @file strategy_identity_env_test.cpp
  * @brief 策略身份环境变量契约（契约 strategy 身份边界）：
- *        DzContext 优先读 DZTRADER_STRATEGY_ID / DZTRADER_STRATEGY_HOME；
+ *        dztrader::Context 优先读 DZTRADER_STRATEGY_ID / DZTRADER_STRATEGY_HOME；
  *        缺省回落可执行文件 stem / 可执行文件目录（既有 C++ 策略行为不变）。
  */
 
@@ -12,7 +12,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 
 #include <cstdint>
@@ -91,8 +91,8 @@ protected:
         }
     }
 
-    DzContext* init_with_identity(const std::optional<std::string>& id,
-                                  const std::optional<std::string>& strategy_home) {
+    dztrader::Context* init_with_identity(const std::optional<std::string>& id,
+                                          const std::optional<std::string>& strategy_home) {
         if (id) {
             dztrader::env::set("DZTRADER_STRATEGY_ID", *id);
         } else {
@@ -109,7 +109,7 @@ protected:
 
     std::string home_;
     std::filesystem::path shm_dir_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
     std::optional<std::string> orig_home_;
     std::optional<std::string> orig_md_source_;
     std::optional<std::string> orig_id_;
@@ -118,7 +118,7 @@ protected:
 
 TEST_F(StrategyIdentityEnvTest, EnvOverridesStrategyIdAndHome) {
     const auto custom_home = std::filesystem::path(home_) / "custom_strategy_home";
-    DzContext* ctx = init_with_identity("stg_py_env", custom_home.string());
+    dztrader::Context* ctx = init_with_identity("stg_py_env", custom_home.string());
     ASSERT_NE(ctx, nullptr) << "dz_init failed: " << dz_errmsg();
     EXPECT_STREQ(dz_strategy_id(ctx), "stg_py_env");
     constexpr char kSep = static_cast<char>(std::filesystem::path::preferred_separator);
@@ -126,7 +126,7 @@ TEST_F(StrategyIdentityEnvTest, EnvOverridesStrategyIdAndHome) {
 }
 
 TEST_F(StrategyIdentityEnvTest, FallbackToExeStemAndExeDirWithoutEnv) {
-    DzContext* ctx = init_with_identity(std::nullopt, std::nullopt);
+    dztrader::Context* ctx = init_with_identity(std::nullopt, std::nullopt);
     ASSERT_NE(ctx, nullptr) << "dz_init failed: " << dz_errmsg();
     EXPECT_STREQ(dz_strategy_id(ctx), dztrader::this_process::exe_stem().c_str());
     std::string expected_home = dztrader::this_process::exe_dir().string();
@@ -138,7 +138,7 @@ TEST_F(StrategyIdentityEnvTest, FallbackToExeStemAndExeDirWithoutEnv) {
 }
 
 TEST_F(StrategyIdentityEnvTest, EmptyEnvValuesFallBackToExeIdentity) {
-    DzContext* ctx = init_with_identity("", "");
+    dztrader::Context* ctx = init_with_identity("", "");
     ASSERT_NE(ctx, nullptr) << "dz_init failed: " << dz_errmsg();
     EXPECT_STREQ(dz_strategy_id(ctx), dztrader::this_process::exe_stem().c_str());
     std::string expected_home = dztrader::this_process::exe_dir().string();
@@ -153,7 +153,7 @@ TEST_F(StrategyIdentityEnvTest, HomeEnvTrailingSeparatorNotDuplicated) {
     constexpr char kSep = static_cast<char>(std::filesystem::path::preferred_separator);
     const std::string custom_home =
         (std::filesystem::path(home_) / "custom_home_with_sep").string() + kSep;
-    DzContext* ctx = init_with_identity("stg_py_home", custom_home);
+    dztrader::Context* ctx = init_with_identity("stg_py_home", custom_home);
     ASSERT_NE(ctx, nullptr) << "dz_init failed: " << dz_errmsg();
     EXPECT_STREQ(dz_strategy_id(ctx), "stg_py_home");
     EXPECT_EQ(std::string(dz_strategy_home(ctx)), custom_home);

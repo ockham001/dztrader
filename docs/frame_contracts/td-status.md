@@ -1,8 +1,8 @@
 # 帧契约：交易网关状态
 
-本文件覆盖 `DZ_FRAME_TD_RTN_STATUS` 一个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_TD_RTN_STATUS` 一个帧。总则见《帧契约：通用规则》。
 
-帧使用 `DzExtInstFrameHeader` 扩展头，**账户级帧**：`instance_id` = **账户 ID**（如 `"00001"`，柜台真实投资者代码，总则 §5），不携带网关名（[ADR 0056](../adr/0056-td-account-identity-investor-code-and-display-name.md)）。仅 RTN 推送，无 SET、无持久化、无文件 IO；交易网关在状态或状态字段变化时主动推送。
+帧使用 `dztrader::ExtInstFrameHeader` 扩展头，**账户级帧**：`instance_id` = **账户 ID**（如 `"00001"`，柜台真实投资者代码，总则 §5），不携带网关名（[ADR 0056](../adr/0056-td-account-identity-investor-code-and-display-name.md)）。仅 RTN 推送，无 SET、无持久化、无文件 IO；交易网关在状态或状态字段变化时主动推送。
 
 与《帧契约：账户登录状态》的分工：`ACCOUNT_STATUS` 面向策略/master 的三态聚合（Offline/LoggingIn/Ready）；本帧面向 UI 的细状态（17 态 + 登录信息 + 进度 + 最近一次失败 + 结算单未确认标记），按账户上报。
 
@@ -260,7 +260,7 @@ JSON 示例：
 
 ---
 
-## 3. DZ_FRAME_TD_RTN_STATUS
+## 3. dztrader::FRAME_TD_RTN_STATUS
 
 **语义**：交易网关上报账户级细状态（全量）
 **数据流**：形态 4（总则 §4.2）——交易网关（帧头 `instance_id` = 账户 ID）→ dzweb；无前端入口；镜像（key = `instance_id` = 账户 ID）→ WS（映射见契约 webui-ws，随实现票同步）

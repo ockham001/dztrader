@@ -9,7 +9,7 @@ namespace {
 class FakeSession final : public Session {
 public:
     mutable std::vector<std::string> calls;
-    ResultSet next_result;
+    QueryResult next_result;
     Filter last_filter;
     FindOptions last_options;
     Aggregation last_aggregation;
@@ -24,15 +24,15 @@ public:
         last_filter = filter;
         return 2;
     }
-    ResultSet find(std::string_view collection,
-                   const Filter& filter,
-                   const FindOptions& options) override {
+    QueryResult find(std::string_view collection,
+                     const Filter& filter,
+                     const FindOptions& options) override {
         calls.emplace_back("find:" + std::string(collection));
         last_filter = filter;
         last_options = options;
         return next_result;
     }
-    ResultSet aggregate(std::string_view collection, const Aggregation& aggregation) override {
+    QueryResult aggregate(std::string_view collection, const Aggregation& aggregation) override {
         calls.emplace_back("aggregate:" + std::string(collection));
         last_aggregation = aggregation;
         return next_result;
@@ -67,7 +67,7 @@ TEST(DbCollectionTest, ForwardsOperations) {
 
 TEST(DbCollectionTest, FindOneKeepsSortIgnoresPaging) {
     FakeSession session;
-    session.next_result = ResultSet(
+    session.next_result = QueryResult(
         std::vector<Column>{{"seq", ValueType::Int64}},
         std::vector<Row>{Row{std::vector<Value>{int64_t{5}}}, Row{std::vector<Value>{int64_t{9}}}});
     Collection orders(session, "orders");
@@ -95,8 +95,8 @@ TEST(DbCollectionTest, FindOneEmptyResultReturnsNullopt) {
 
 TEST(DbCollectionTest, CountUsesAggregate) {
     FakeSession session;
-    session.next_result = ResultSet(std::vector<Column>{{"count", ValueType::Int64}},
-                                    std::vector<Row>{Row{std::vector<Value>{int64_t{7}}}});
+    session.next_result = QueryResult(std::vector<Column>{{"count", ValueType::Int64}},
+                                      std::vector<Row>{Row{std::vector<Value>{int64_t{7}}}});
     Collection orders(session, "orders");
 
     EXPECT_EQ(orders.count(filters::eq("account_id", std::string("a"))), 7u);

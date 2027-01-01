@@ -129,10 +129,10 @@ inline void seed_td_registry_account(webui::TdAccountRegistry& registry,
 
 /// 账户 Ready（在线集合来源，契约 rest §2.9.1）。
 inline void mark_td_account_ready(webui::TdDomainService& domain, const std::string& account_id) {
-    DzAccountStatus status{};
+    dztrader::AccountStatus status{};
     dztrader::copy_string(status.account_id, account_id.c_str(), true);
-    status.state = DZ_ACCOUNT_READY;
-    status.date = 20735;  // 任意有效交易日；守卫只看 state
+    status.state = dztrader::AccountState::Ready;
+    status.date = dztrader::Date{20735};  // 任意有效交易日；守卫只看 state
     domain.on_account_status(status);
 }
 

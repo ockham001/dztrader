@@ -46,7 +46,7 @@
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "tools/live_frame_build.h"
 
@@ -139,10 +139,10 @@ int cmd_place(int argc, char** argv) {
     // order_id 必须来自全平台共享计数器（生产同源）；本地自造会与库里既有行撞号。
     auto order_meta = dztrader::shm::OrderIdMeta::open_or_create(dztrader::CHANNEL_NAME_ORDER_ID,
                                                                  dztrader::paths::shm());
-    const DzOrderId order_id = order_meta.generate();
+    const dztrader::OrderId order_id = order_meta.generate();
 
-    const DzOrderReq req = dztrader::ctp::live::build_order_req(in, order_id);
-    if (!ew->writer.write_frame(DZ_FRAME_TD_ORDER_REQ, req)) {
+    const dztrader::OrderReq req = dztrader::ctp::live::build_order_req(in, order_id);
+    if (!ew->writer.write_frame(dztrader::FRAME_TD_ORDER_REQ, req)) {
         std::fprintf(stderr, "error: write order frame failed\n");
         return kExitWriteFailed;
     }
@@ -162,13 +162,13 @@ int cmd_cancel(int argc, char** argv) {
     if (!ew.has_value()) {
         return kExitNoChannel;
     }
-    const auto order_id = static_cast<DzOrderId>(std::atoll(argv[3]));
+    const auto order_id = static_cast<dztrader::OrderId>(std::atoll(argv[3]));
     if (order_id < 0) {
         std::fprintf(stderr, "error: order_id must be non-negative\n");
         return kExitUsage;
     }
-    const DzOrderCancelReq req = dztrader::ctp::live::build_cancel_req(argv[2], order_id);
-    if (!ew->writer.write_frame(DZ_FRAME_TD_ORDER_CANCEL_REQ, req)) {
+    const dztrader::OrderCancelReq req = dztrader::ctp::live::build_cancel_req(argv[2], order_id);
+    if (!ew->writer.write_frame(dztrader::FRAME_TD_ORDER_CANCEL_REQ, req)) {
         std::fprintf(stderr, "error: write cancel frame failed\n");
         return kExitWriteFailed;
     }
@@ -233,15 +233,15 @@ int cmd_account_ready(int argc, char** argv) {
     if (!ew.has_value()) {
         return kExitNoChannel;
     }
-    const DzAccountStatus status = dztrader::ctp::live::build_account_ready(
-        account_id, static_cast<DzDate>(*date), gateway_name);
-    if (!ew->writer.write_frame(DZ_FRAME_ACCOUNT_STATUS, status)) {
+    const dztrader::AccountStatus status = dztrader::ctp::live::build_account_ready(
+        account_id, static_cast<dztrader::Date>(*date), gateway_name);
+    if (!ew->writer.write_frame(dztrader::FRAME_ACCOUNT_STATUS, status)) {
         std::fprintf(stderr, "error: write account-ready frame failed\n");
         return kExitWriteFailed;
     }
     ew->writer.notify_subscribers();
     std::printf("account_ready account=%s date=%s epoch=%d gateway=%s\n", status.account_id,
-                day.c_str(), static_cast<int>(status.date), status.gateway_name);
+                day.c_str(), status.date.days_since_epoch(), status.gateway_name);
     return 0;
 }
 

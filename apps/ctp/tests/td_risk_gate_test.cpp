@@ -25,13 +25,15 @@ using namespace dztrader::ctp;
 
 namespace {
 
-/// 辅助: 构造一个最小可用的 DzOrderReq（合法限价开仓多单）。
-DzOrderReq make_req(double price, DzVolume volume, DzPriceType price_type = DZ_PRICE_LIMIT) {
-    DzOrderReq r{};
+/// 辅助: 构造一个最小可用的 dztrader::OrderReq（合法限价开仓多单）。
+dztrader::OrderReq make_req(double price,
+                            dztrader::Volume volume,
+                            dztrader::PriceType price_type = dztrader::PriceType::Limit) {
+    dztrader::OrderReq r{};
     r.price = price;
     r.volume = volume;
     r.price_type = price_type;
-    r.direction = DZ_DIRECTION_LONG;
+    r.direction = dztrader::Direction::Long;
     return r;
 }
 
@@ -74,8 +76,8 @@ TEST(RiskOrderCheckTest, EnabledWithNoThresholdsPassesEverything) {
     // 一笔巨量且价格未配置 tick 的委托也必须放行。若实现者把「没配置」映射成非零默认，
     // 这条立刻红——那正是上线即对所有账户拒单的形态。
     RiskContext ctx = empty_rules();
-    EXPECT_FALSE(
-        check_order_risk(make_req(1e9, std::numeric_limits<DzVolume>::max()), ctx).has_value());
+    EXPECT_FALSE(check_order_risk(make_req(1e9, std::numeric_limits<dztrader::Volume>::max()), ctx)
+                     .has_value());
 }
 
 // ============================================================================
@@ -202,12 +204,13 @@ TEST(RiskOrderCheckTest, MaxOrderVolumeFromInstrumentLimitUsesLimitField) {
     RiskContext ctx = empty_rules();
     ctx.max_limit_order_volume = 500;
     ctx.max_market_order_volume = 600;
-    EXPECT_FALSE(check_order_risk(make_req(100.0, 500, DZ_PRICE_LIMIT), ctx).has_value());
-    const auto r = check_order_risk(make_req(100.0, 501, DZ_PRICE_LIMIT), ctx);
+    EXPECT_FALSE(
+        check_order_risk(make_req(100.0, 500, dztrader::PriceType::Limit), ctx).has_value());
+    const auto r = check_order_risk(make_req(100.0, 501, dztrader::PriceType::Limit), ctx);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->rule_name, "max_order_volume");
 
-    for (DzPriceType pt : {DZ_PRICE_FAK, DZ_PRICE_FOK}) {
+    for (dztrader::PriceType pt : {dztrader::PriceType::Fak, dztrader::PriceType::Fok}) {
         EXPECT_FALSE(check_order_risk(make_req(100.0, 500, pt), ctx).has_value())
             << "price_type=" << static_cast<int>(pt);
         EXPECT_TRUE(check_order_risk(make_req(100.0, 501, pt), ctx).has_value())
@@ -221,8 +224,9 @@ TEST(RiskOrderCheckTest, MaxOrderVolumeFromInstrumentLimitUsesMarketField) {
     RiskContext ctx = empty_rules();
     ctx.max_limit_order_volume = 500;
     ctx.max_market_order_volume = 600;
-    EXPECT_FALSE(check_order_risk(make_req(0.0, 600, DZ_PRICE_MARKET), ctx).has_value());
-    const auto r = check_order_risk(make_req(0.0, 601, DZ_PRICE_MARKET), ctx);
+    EXPECT_FALSE(
+        check_order_risk(make_req(0.0, 600, dztrader::PriceType::Market), ctx).has_value());
+    const auto r = check_order_risk(make_req(0.0, 601, dztrader::PriceType::Market), ctx);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->rule_name, "max_order_volume");
 }
@@ -250,7 +254,8 @@ TEST(RiskOrderCheckTest, MaxOrderVolumeZeroSourcesSkipCheck) {
     ctx.max_limit_order_volume = 0;
     ctx.max_market_order_volume = 0;
     EXPECT_FALSE(check_order_risk(make_req(100.0, 999999), ctx).has_value());
-    EXPECT_FALSE(check_order_risk(make_req(0.0, 999999, DZ_PRICE_MARKET), ctx).has_value());
+    EXPECT_FALSE(
+        check_order_risk(make_req(0.0, 999999, dztrader::PriceType::Market), ctx).has_value());
 }
 
 TEST(RiskOrderCheckTest, MaxOrderVolumeNegativeInstrumentFieldSkipsCheck) {
@@ -310,11 +315,12 @@ TEST(RiskOrderCheckTest, MaxOrderValueSkipsMarketOrders) {
     RiskContext ctx = empty_rules();
     ctx.max_order_value = 1.0;
     ctx.volume_multiple = 300.0;
-    EXPECT_FALSE(check_order_risk(make_req(3900.0, 100, DZ_PRICE_MARKET), ctx).has_value())
+    EXPECT_FALSE(
+        check_order_risk(make_req(3900.0, 100, dztrader::PriceType::Market), ctx).has_value())
         << "a market order has no pre-trade amount; the volume rule is its backstop";
     // 但市价单的手数上限仍生效（同一上下文里把手数上限配上）
     ctx.max_market_order_volume = 10;
-    const auto r = check_order_risk(make_req(3900.0, 11, DZ_PRICE_MARKET), ctx);
+    const auto r = check_order_risk(make_req(3900.0, 11, dztrader::PriceType::Market), ctx);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->rule_name, "max_order_volume");
 }
@@ -351,7 +357,7 @@ TEST(RiskOrderCheckTest, RuleNamesAreDistinct) {
     EXPECT_NE(tick->rule_name, volume->rule_name);
     EXPECT_NE(tick->rule_name, value->rule_name);
     EXPECT_NE(volume->rule_name, value->rule_name);
-    for (const RiskReject* r : {&*tick, &*volume, &*value}) {
+    for (const RiskRejectInfo* r : {&*tick, &*volume, &*value}) {
         EXPECT_FALSE(r->reason.empty()) << "rule=" << r->rule_name;
     }
 }

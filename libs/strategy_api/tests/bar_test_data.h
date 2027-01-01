@@ -2,7 +2,7 @@
 #define DZTRADER_STRATEGY_API_TESTS_BAR_TEST_DATA_H_
 
 #include <dztrader/bar/types.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -38,16 +38,16 @@ inline constexpr int32_t TSEC_11_00 = 61200;
 inline constexpr int32_t TSEC_13_30 = 70200;
 
 /// @brief tick→bar 测试默认交易日
-inline constexpr DzDate TRADING_DAY = 20000;
+inline constexpr dztrader::Date TRADING_DAY{20000};
 
 /// @brief 构造一笔 tick→bar 测试用行情快照
-inline DzTick make_tick(DzTime clock,
-                        double last_price,
-                        DzVolume volume,
-                        double turnover,
-                        DzLargeVolume open_interest,
-                        DzDate date = TRADING_DAY) {
-    DzTick tick{};
+inline dztrader::Tick make_tick(dztrader::Time clock,
+                                double last_price,
+                                dztrader::Volume volume,
+                                double turnover,
+                                dztrader::LargeVolume open_interest,
+                                dztrader::Date date = TRADING_DAY) {
+    dztrader::Tick tick{};
     tick.date = date;
     tick.time = clock;
     tick.last_price = last_price;
@@ -57,21 +57,48 @@ inline DzTick make_tick(DzTime clock,
     return tick;
 }
 
+/// @brief 测试工厂便捷重载：墙钟秒数（0..86399）显式构造成 `dztrader::Time`
+///
+/// 公开头已去掉 `int32_t` 的隐式转换（ADR 0101 决策 10）；测试里大量字面量墙钟秒
+/// （`9 * 3600 + 30`）经此重载统一在构造点显式 `Time{...}`，不改变任何行为。
+inline dztrader::Tick make_tick(int32_t clock_secs,
+                                double last_price,
+                                dztrader::Volume volume,
+                                double turnover,
+                                dztrader::LargeVolume open_interest,
+                                dztrader::Date date = TRADING_DAY) {
+    return make_tick(dztrader::Time{clock_secs}, last_price, volume, turnover, open_interest, date);
+}
+
 /// @brief 构造一笔日线测试用行情快照（当日累计 OHLC 由调用方给出）
-inline DzTick make_daily_tick(DzTime clock,
-                              double open_price,
-                              double highest_price,
-                              double lowest_price,
-                              double last_price,
-                              DzVolume volume,
-                              double turnover,
-                              DzLargeVolume open_interest,
-                              DzDate date = TRADING_DAY) {
-    DzTick tick = make_tick(clock, last_price, volume, turnover, open_interest, date);
+inline dztrader::Tick make_daily_tick(dztrader::Time clock,
+                                      double open_price,
+                                      double highest_price,
+                                      double lowest_price,
+                                      double last_price,
+                                      dztrader::Volume volume,
+                                      double turnover,
+                                      dztrader::LargeVolume open_interest,
+                                      dztrader::Date date = TRADING_DAY) {
+    dztrader::Tick tick = make_tick(clock, last_price, volume, turnover, open_interest, date);
     tick.open_price = open_price;
     tick.highest_price = highest_price;
     tick.lowest_price = lowest_price;
     return tick;
+}
+
+/// @brief 测试工厂便捷重载：墙钟秒数（0..86399）显式构造成 `dztrader::Time`
+inline dztrader::Tick make_daily_tick(int32_t clock_secs,
+                                      double open_price,
+                                      double highest_price,
+                                      double lowest_price,
+                                      double last_price,
+                                      dztrader::Volume volume,
+                                      double turnover,
+                                      dztrader::LargeVolume open_interest,
+                                      dztrader::Date date = TRADING_DAY) {
+    return make_daily_tick(dztrader::Time{clock_secs}, open_price, highest_price, lowest_price,
+                           last_price, volume, turnover, open_interest, date);
 }
 
 /// @brief 一次 bar 事件的通知类型
@@ -154,10 +181,10 @@ inline const dztrader::bar::Bar* last_event_bar(const RecordingSink& sink, Event
 }
 
 /// @brief 单小节当日盘表（09:00–15:00），tick→bar 测试的公共合法表
-inline constexpr dztrader::bar::TradingSessionTable day_session_table() {
-    dztrader::bar::TradingSessionTable table{};
+inline constexpr dztrader::TradingSessionTable day_session_table() {
+    dztrader::TradingSessionTable table{};
     table.session_count = 1;
-    table.sessions[0] = dztrader::bar::TradingSession{TSEC_09_00, TSEC_15_00};
+    table.sessions[0] = dztrader::TradingSession{TSEC_09_00, TSEC_15_00};
     return table;
 }
 
@@ -165,12 +192,12 @@ inline constexpr dztrader::bar::TradingSessionTable day_session_table() {
 ///
 /// 早盘休息 10:15–10:30 落在 1 小时桶 10:00–11:00 内部，用于验证「跨休息拼根」：
 /// 休息前后的 tick 进入同一根 1 小时 bar，不按小节切根。
-inline constexpr dztrader::bar::TradingSessionTable day_break_session_table() {
-    dztrader::bar::TradingSessionTable table{};
+inline constexpr dztrader::TradingSessionTable day_break_session_table() {
+    dztrader::TradingSessionTable table{};
     table.session_count = 3;
-    table.sessions[0] = dztrader::bar::TradingSession{TSEC_09_00, TSEC_10_15};
-    table.sessions[1] = dztrader::bar::TradingSession{TSEC_10_30, TSEC_11_30};
-    table.sessions[2] = dztrader::bar::TradingSession{TSEC_13_30, TSEC_15_00};
+    table.sessions[0] = dztrader::TradingSession{TSEC_09_00, TSEC_10_15};
+    table.sessions[1] = dztrader::TradingSession{TSEC_10_30, TSEC_11_30};
+    table.sessions[2] = dztrader::TradingSession{TSEC_13_30, TSEC_15_00};
     return table;
 }
 
@@ -178,21 +205,21 @@ inline constexpr dztrader::bar::TradingSessionTable day_break_session_table() {
 ///
 /// 夜盘跨午夜且早于日盘（18:00 锚点下夜盘 tsec 更小），两个日盘小节之间存在
 /// 11:30–13:00 的休息时段。
-inline constexpr dztrader::bar::TradingSessionTable commodity_session_table() {
-    dztrader::bar::TradingSessionTable table{};
+inline constexpr dztrader::TradingSessionTable commodity_session_table() {
+    dztrader::TradingSessionTable table{};
     table.session_count = 3;
-    table.sessions[0] = dztrader::bar::TradingSession{TSEC_21_00, TSEC_02_30};
-    table.sessions[1] = dztrader::bar::TradingSession{TSEC_09_30, TSEC_11_30};
-    table.sessions[2] = dztrader::bar::TradingSession{TSEC_13_00, TSEC_15_00};
+    table.sessions[0] = dztrader::TradingSession{TSEC_21_00, TSEC_02_30};
+    table.sessions[1] = dztrader::TradingSession{TSEC_09_30, TSEC_11_30};
+    table.sessions[2] = dztrader::TradingSession{TSEC_13_00, TSEC_15_00};
     return table;
 }
 
 /// @brief 单小节日盘表 + 开盘竞价窗口 08:59:00–08:59:59（目标小节 0 的首桶 09:00）
-inline constexpr dztrader::bar::TradingSessionTable day_auction_session_table() {
-    dztrader::bar::TradingSessionTable table = day_session_table();
+inline constexpr dztrader::TradingSessionTable day_auction_session_table() {
+    dztrader::TradingSessionTable table = day_session_table();
     table.auction_count = 1;
-    table.auctions[0] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Open, 0,
-                                                     TSEC_09_00 - 60, TSEC_09_00 - 1};
+    table.auctions[0] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Open, 0, TSEC_09_00 - 60, TSEC_09_00 - 1};
     return table;
 }
 
@@ -200,28 +227,28 @@ inline constexpr dztrader::bar::TradingSessionTable day_auction_session_table() 
 ///        夜盘开盘 20:59:30–20:59:59（30 秒，归 21:00 首桶）、
 ///        早盘开盘 09:28:30–09:29:59（90 秒，归 09:30 首桶）、
 ///        午盘收盘 14:58:00–15:00:00（120 秒，按普通 tick 处理、含小节末端）
-inline constexpr dztrader::bar::TradingSessionTable commodity_auction_session_table() {
-    dztrader::bar::TradingSessionTable table = commodity_session_table();
+inline constexpr dztrader::TradingSessionTable commodity_auction_session_table() {
+    dztrader::TradingSessionTable table = commodity_session_table();
     table.auction_count = 3;
-    table.auctions[0] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Open, 0,
-                                                     TSEC_21_00 - 30, TSEC_21_00 - 1};
-    table.auctions[1] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Open, 1,
-                                                     TSEC_09_30 - 90, TSEC_09_30 - 1};
-    table.auctions[2] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Close, 2,
-                                                     TSEC_15_00 - 120, TSEC_15_00};
+    table.auctions[0] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Open, 0, TSEC_21_00 - 30, TSEC_21_00 - 1};
+    table.auctions[1] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Open, 1, TSEC_09_30 - 90, TSEC_09_30 - 1};
+    table.auctions[2] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Close, 2, TSEC_15_00 - 120, TSEC_15_00};
     return table;
 }
 
 /// @brief 竞价窗口与前一小节重叠的表：11:00–11:29 是午盘（13:00）开盘竞价窗口，
 ///        同时落在早盘小节 09:00–11:30 内，用于验证「窗口命中优先于 session 判定」
-inline constexpr dztrader::bar::TradingSessionTable overlapping_auction_session_table() {
-    dztrader::bar::TradingSessionTable table{};
+inline constexpr dztrader::TradingSessionTable overlapping_auction_session_table() {
+    dztrader::TradingSessionTable table{};
     table.session_count = 2;
-    table.sessions[0] = dztrader::bar::TradingSession{TSEC_09_00, TSEC_11_30};
-    table.sessions[1] = dztrader::bar::TradingSession{TSEC_13_00, TSEC_15_00};
+    table.sessions[0] = dztrader::TradingSession{TSEC_09_00, TSEC_11_30};
+    table.sessions[1] = dztrader::TradingSession{TSEC_13_00, TSEC_15_00};
     table.auction_count = 1;
-    table.auctions[0] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Open, 1,
-                                                     TSEC_11_00, TSEC_11_30 - 60};
+    table.auctions[0] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Open, 1, TSEC_11_00, TSEC_11_30 - 60};
     return table;
 }
 
@@ -229,11 +256,11 @@ inline constexpr dztrader::bar::TradingSessionTable overlapping_auction_session_
 ///
 /// 粗周期（1 小时）下该窗口的目标桶 floor(10:30 / 1h) = 10:00，与 10:00–10:15 小节
 /// 的 tick 同桶（拼根），用于验证「目标桶已有场内 tick 时不覆盖已公开 O/H/L」。
-inline constexpr dztrader::bar::TradingSessionTable day_break_auction_session_table() {
-    dztrader::bar::TradingSessionTable table = day_break_session_table();
+inline constexpr dztrader::TradingSessionTable day_break_auction_session_table() {
+    dztrader::TradingSessionTable table = day_break_session_table();
     table.auction_count = 1;
-    table.auctions[0] = dztrader::bar::AuctionWindow{dztrader::bar::AuctionKind::Open, 1,
-                                                     TSEC_10_15 + 60, TSEC_10_15 + 119};
+    table.auctions[0] =
+        dztrader::AuctionWindow{dztrader::AuctionKind::Open, 1, TSEC_10_15 + 60, TSEC_10_15 + 119};
     return table;
 }
 

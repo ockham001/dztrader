@@ -250,7 +250,7 @@ protected:
         CapturedRequest out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_BANK_BALANCE_REQ) {
+            if (view.type() != dztrader::FRAME_TD_BANK_BALANCE_REQ) {
                 continue;
             }
             const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
@@ -287,8 +287,9 @@ protected:
             ADD_FAILURE() << "no bank balance frame was captured";
             return 0;
         }
-        // 无 instance_id 的 JSON ext 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-        EXPECT_EQ(frame.frame_size, sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+        // 无 instance_id 的 JSON ext 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+        EXPECT_EQ(frame.frame_size, sizeof(dztrader::FrameHeader) +
+                                        sizeof(dztrader::ExtFrameHeader) +
                                         static_cast<std::size_t>((frame.payload_size + 7u) & ~7u));
         EXPECT_EQ(frame.payload.value("account_id", ""), "acc_a");
         EXPECT_EQ(frame.payload.value("request_id", 0), request_id);
@@ -607,7 +608,7 @@ TEST_F(TdBankBalanceControllerTest, ConcurrentSecondQueryReturns409BusyWithoutFr
     EXPECT_EQ(*domain_->bank_balance_pending_request_id("acc_a"), first_id);
 
     // 不匹配 request_id 的 RSP 不释放该账户在途（仍忙）。
-    platform::DzBankBalanceRsp mismatched;
+    platform::BankBalanceRsp mismatched;
     mismatched.request_id = first_id + 1000;
     mismatched.account_id = "acc_a";
     mismatched.error_id = 1;
@@ -620,7 +621,7 @@ TEST_F(TdBankBalanceControllerTest, ConcurrentSecondQueryReturns409BusyWithoutFr
     EXPECT_FALSE(capture_request_frame().found);
 
     // 其它账户的 RSP 不释放该账户在途。
-    platform::DzBankBalanceRsp other_account;
+    platform::BankBalanceRsp other_account;
     other_account.request_id = 0;
     other_account.account_id = "acc_b";
     other_account.error_id = 1;
@@ -630,7 +631,7 @@ TEST_F(TdBankBalanceControllerTest, ConcurrentSecondQueryReturns409BusyWithoutFr
     ASSERT_TRUE(domain_->bank_balance_pending_request_id("acc_a").has_value());
 
     // 匹配 request_id 的 RSP 释放在途 → 可再次查询并写帧。
-    platform::DzBankBalanceRsp matched;
+    platform::BankBalanceRsp matched;
     matched.request_id = first_id;
     matched.account_id = "acc_a";
     matched.error_id = 0;
@@ -655,7 +656,7 @@ TEST_F(TdBankBalanceControllerTest, RspRequestIdZeroDoesNotReleaseAccountPending
 
     // request_id=0 是 td 无法唯一关联的结果：原样转发但不释放该账户在途占用
     // （否则会提前放开 busy，而 td 侧在途仍保留到 10 秒超时）。
-    platform::DzBankBalanceRsp rsp;
+    platform::BankBalanceRsp rsp;
     rsp.request_id = 0;
     rsp.account_id = "acc_a";
     rsp.error_id = 1;
@@ -674,7 +675,7 @@ TEST_F(TdBankBalanceControllerTest, RspRequestIdZeroDoesNotReleaseAccountPending
     EXPECT_FALSE(capture_request_frame().found);
 
     // 匹配 request_id 的结果才释放占用；随后可重新查询。
-    platform::DzBankBalanceRsp matched;
+    platform::BankBalanceRsp matched;
     matched.request_id = first_id;
     matched.account_id = "acc_a";
     matched.error_id = 0;

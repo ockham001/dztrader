@@ -202,7 +202,7 @@ protected:
             return;
         }
         (void)writer_->refresh_subscribers();
-        (void)platform::write_ext_inst_json(*writer_, DZ_FRAME_SHUTDOWN,
+        (void)platform::write_ext_inst_json(*writer_, dztrader::FRAME_SHUTDOWN,
                                             platform::SYSMON_INSTANCE_NAME, nlohmann::json{});
         writer_->notify_subscribers();
 
@@ -360,7 +360,7 @@ TEST_F(HistoryE2ETest, DisabledHistoryDoesNotCreateDatabase) {
     while (std::chrono::steady_clock::now() < deadline && !saw_snapshot) {
         while (const auto* raw = reader_->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT) {
+            if (view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT) {
                 saw_snapshot = true;
                 break;
             }

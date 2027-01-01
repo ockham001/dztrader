@@ -16,7 +16,7 @@
 
 策略接口是底层，头文件零内部依赖。所有内部模块头文件依赖策略接口层。
 源码依赖方向相反：策略接口.cpp依赖core/shm/db/trading。
-策略接口的公开头文件零第三方（ADR 0020，经 [ADR 0026](adr/0026-strategy-sdk-nlohmann-json.md) 修订）：C 层以纯 C（C11）可编译为目标；C++ 层唯一允许的编译期第三方依赖是**内置的 nlohmann/json 单头**——策略代码只经 `dztrader/json.h` 取用（默认用 SDK 内置单头、定义 `DZTRADER_JSON_EXTERNAL` 时改用外部 `<nlohmann/json.hpp>`），聚合头 `<dztrader.h>` **不**引入它；C 层纯 C 兼容与 C 编译器检查随 #7 落地。
+策略接口的公开头文件零第三方（ADR 0020，经 [ADR 0026](adr/0026-strategy-sdk-nlohmann-json.md) 修订）：公开头只由 C++20 编译器消费，撤销原「C 层纯 C（C11）可编译」承诺（ADR 0101 决策 1，纯 C 编译支持已撤销）；唯一允许的编译期第三方依赖是**内置的 nlohmann/json 单头**——策略代码只经 `dztrader/json.h` 取用（默认用 SDK 内置单头、定义 `DZTRADER_JSON_EXTERNAL` 时改用外部 `<nlohmann/json.hpp>`），聚合头 `<dztrader.h>` **不**引入它。
 
 ## 静态库策略
 
@@ -96,25 +96,26 @@ md(N-1个,单进程写,自旋锁仅订阅者列表)：写帧→原子更新next_
 策略用单个信号量，dz_wait()唤醒后轮询各通道next_write_pos判断来源
 通道命名：event=`dzevent`（`CHANNEL_NAME_EVENT`），md=`<行情源名>`（与行情进程名一致）
 订阅：策略经 `dz_subscribe`/`dz_unsubscribe` 直发行情进程（`REQUEST_MD_SUBSCRIBE`，`instance_id`=行情进程名，契约 md-subscription），不再经 master 转发
-行情源：公开策略 SDK 单行情源，内嵌 `DzContext`（`dz_next_md(ctx)`）。源名由 master 经策略配置 `md_source` 注入环境变量 `DZTRADER_MD_SOURCE`，`dz_init` 必选（缺失/为空返回 NULL + `DZ_EC_MD_SOURCE_NOT_CONFIGURED`）；无 `DzMdSource` 句柄与 create/destroy API。订阅期望集合由 SDK 维护，md 重启后 `dz_next_event` 内部自动补订阅（不重开 reader）；策略 reader 与进程同生命周期，master 在 spawn 前预注册、退出后清理（`REQUEST_MD_READER_REGISTER`–`RTN_MD_READER_UNREGISTER` 四帧保留给手工/外部进程）
+行情源：公开策略 SDK 单行情源，内嵌 `dztrader::Context`（`dz_next_md(ctx)`）。源名由 master 经策略配置 `md_source` 注入环境变量 `DZTRADER_MD_SOURCE`，`dz_init` 必选（缺失/为空返回 NULL + `dztrader::ErrorCode::MdSourceNotConfigured`）；无 `DzMdSource` 句柄与 create/destroy API。订阅期望集合由 SDK 维护，md 重启后 `dz_next_event` 内部自动补订阅（不重开 reader）；策略 reader 与进程同生命周期，master 在 spawn 前预注册、退出后清理（`REQUEST_MD_READER_REGISTER`–`RTN_MD_READER_UNREGISTER` 四帧保留给手工/外部进程）
 
-事件/定时器：`dz_next_event` 拦截平台内部帧（preload 随机延迟预加载、订阅者刷新、md 重启补订阅等由 SDK 内部消费），仅放行 TD 回报（委托/成交/持仓/资金/账户状态）/用户输入/SHUTDOWN 帧，风控拒绝/出入金/改密帧直接丢弃；单次调用最多连续消费 32 条内部帧防饿死 `dz_next_md`。`dz_wait` 无定时器时无限阻塞、有定时器时等待至最近到期（对齐 dzmd_ctp 主循环）。定时器 API `dz_schedule_after/every/at/daily/cancel/cancel_all`（纯 C），触发帧 `DZ_FRAME_SCHEDULE` 本地合成经 `dz_next_event` 返回（不写共享内存）；内部 preload 随机延迟与用户定时器共用单 `TimerHeap`，内部 ID 用户不可见（防误删）。`dz_wait_for`/`dz_preload_event`/`dz_preload_md`/`dz_on_md_started` 已移除。
+事件/定时器：`dz_next_event` 拦截平台内部帧（preload 随机延迟预加载、订阅者刷新、md 重启补订阅等由 SDK 内部消费），仅放行 TD 回报（委托/成交/持仓/资金/账户状态）/用户输入/SHUTDOWN 帧，风控拒绝/出入金/改密帧直接丢弃；单次调用最多连续消费 32 条内部帧防饿死 `dz_next_md`。`dz_wait` 无定时器时无限阻塞、有定时器时等待至最近到期（对齐 dzmd_ctp 主循环）。定时器 API `dz_schedule_after/every/at/daily/cancel/cancel_all`（`dz_*` C ABI），触发帧 `dztrader::FRAME_SCHEDULE` 本地合成经 `dz_next_event` 返回（不写共享内存）；内部 preload 随机延迟与用户定时器共用单 `TimerHeap`，内部 ID 用户不可见（防误删）。`dz_wait_for`/`dz_preload_event`/`dz_preload_md`/`dz_on_md_started` 已移除。
 
 ## 策略接口约束
 
-- C 接口(`dz_` 前缀, `DZ_API` 导出)二进制兼容；C++ 为 header-only 引擎(`run_strategy`/`StrategyBase`，
+- C ABI 函数（`dz_` 前缀，`DZ_API` 导出，导出符号仅 `dz_*`）保持函数名/导出符号/调用约定不变；公开类型层为
+  C++20（`dztrader` 命名空间、`enum class`、`Date`/`Time`，头文件 `types.h`/`structs.h`/`error_code.h`；ADR 0101），
+  公开头只由 C++20 编译器消费、不保留纯 C 编译入口；C++ 为 header-only 引擎(`run_strategy`/`StrategyBase`，
   `dztrader/strategy_engine.h`)，不产生独立二进制接口
 - 公开面（头文件/导出符号/运行时依赖闭包）不暴露任何第三方是 ADR 0020 的不变量（经
-  [ADR 0026](adr/0026-strategy-sdk-nlohmann-json.md) 修订：C++ 层允许唯一编译期第三方 nlohmann/json，
-  以 SDK 内置单头随头文件目录分发，不算"外部第三方依赖"）；头文件与运行时依赖闭包已达成，
-  C 层纯 C（C11）可编译与导出符号仅 `dz_*` 待 #7 落地
+  [ADR 0026](adr/0026-strategy-sdk-nlohmann-json.md) 修订：公开头允许唯一编译期第三方 nlohmann/json，
+  以 SDK 内置单头随头文件目录分发，不算"外部第三方依赖"）；头文件与运行时依赖闭包、导出符号仅 `dz_*` 已达成
 - 不提供日志,提供 `dz_strategy_home()` 返回策略 exe 所在目录
-- 实盘/回测不放进 C 接口,回测通过回放进程往 shm 写历史数据
+- 实盘/回测不放进 C ABI 接口,回测通过回放进程往 shm 写历史数据
 - **实时行情只推 tick**: 不提供 bar 推送、引擎内不做 K 线聚合；K 线由策略进程与数据存储进程共用的
   bar 合成组件生成（[ADR 0031](adr/0031-tick-bar-synthesis-component.md)；公开数据模型、日内容 builder、
   多小节/夜盘匹配、多周期/1 小时跨休息拼根、数据口径与坏数据守卫、交易日切换、集合竞价窗口、
   续接/重置与日线 builder 已实现（#83–#91），消费方接入待后续）。历史 K 线查询属归档域，未实现
-- 策略生命周期：SDK 对 SHUTDOWN 做内部清理后放行，C 策略自行识别退出；C++ 引擎自动调 `on_stop`
+- 策略生命周期：SDK 对 SHUTDOWN 做内部清理后放行，直接调用 `dz_*` 的策略自行识别退出；C++ 引擎自动调 `on_stop`
   并结束主循环，另支持策略自主退出(should_exit/exit_code)
 - 驱动: 事件驱动(默认)+硬轮询(后期)
 

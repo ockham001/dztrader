@@ -47,7 +47,7 @@ inline bool is_ctp_connection_op(CtpMdConfigOp op) {
 
 // ===== 数据结构 =====
 
-/// SET payload 结构（契约 md-config DZ_FRAME_SET_MD_CONFIG）
+/// SET payload 结构（契约 md-config dztrader::FRAME_SET_MD_CONFIG）
 /// op/params 均为必填：缺任一字段即解码失败，禁止回退默认值
 /// （缺 op 回退默认值会被静默当作 AddBroker）
 struct CtpMdConfigOpReq {

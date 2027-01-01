@@ -193,7 +193,7 @@ private:
 /// - auto_login：RTN_AUTO_LOGIN；
 /// - MD 状态变化：RTN_MD_STATUS / RTN_PROGRESS（登录就绪与失败态）；
 /// - TD 状态变化：TD_RTN_CONFIG（启用账户集合）/ TD_RTN_STATUS（账户细状态）。
-[[nodiscard]] bool is_system_alerts_trigger_frame(DzFrameType type);
+[[nodiscard]] bool is_system_alerts_trigger_frame(dztrader::FrameType type);
 
 /// 在 `FrameRouter` 上挂评估触发观察者（`FrameRouter::add_observer`）：
 /// 不替换/不覆盖既有每帧唯一 handler（单 handler 帧路由不变），仅追加只读观察者；

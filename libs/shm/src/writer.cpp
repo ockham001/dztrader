@@ -39,7 +39,7 @@ Writer<WriteLock> Writer<WriteLock>::create(std::shared_ptr<ChannelMeta> meta,
 
     auto page_opt = page_pool.get_page(current_page_id);
     if (!page_opt) {
-        throw Exception(DZ_EC_SHM_OPEN_FAILED, "writer create: failed to get page {}",
+        throw Exception(dztrader::ErrorCode::ShmOpenFailed, "writer create: failed to get page {}",
                         current_page_id);
     }
 
@@ -66,13 +66,14 @@ Writer<WriteLock> Writer<WriteLock>::create(const std::string& channel_name,
 }
 
 template <AllowedWriteLock WriteLock>
-std::byte* Writer<WriteLock>::open_frame(DzFrameType frame_type, uint32_t data_size) noexcept {
+std::byte* Writer<WriteLock>::open_frame(dztrader::FrameType frame_type,
+                                         uint32_t data_size) noexcept {
     write_lock_.lock();
 
-    pending_size_ = data_size + sizeof(DzFrameHeader);
+    pending_size_ = data_size + sizeof(dztrader::FrameHeader);
     if (pending_size_ % 8 != 0) {
-        LastError::set(DZ_EC_SHM_ALIGN_ERROR, "write: frame size {} not 8-byte aligned",
-                       pending_size_);
+        LastError::set(dztrader::ErrorCode::ShmAlignError,
+                       "write: frame size {} not 8-byte aligned", pending_size_);
         pending_size_ = 0;
         write_lock_.unlock();
         return nullptr;
@@ -80,8 +81,8 @@ std::byte* Writer<WriteLock>::open_frame(DzFrameType frame_type, uint32_t data_s
 
     // 单帧不得超过单页大小: 跨页写入会导致 page_.data() 之外内存越界
     if (pending_size_ > page_size_) {
-        LastError::set(DZ_EC_SHM_OPEN_FAILED, "write: frame size {} exceeds page size {}",
-                       pending_size_, page_size_);
+        LastError::set(dztrader::ErrorCode::ShmOpenFailed,
+                       "write: frame size {} exceeds page size {}", pending_size_, page_size_);
         pending_size_ = 0;
         write_lock_.unlock();
         return nullptr;
@@ -103,7 +104,7 @@ std::byte* Writer<WriteLock>::open_frame(DzFrameType frame_type, uint32_t data_s
         if (pending_page_id_ != page_.page_id()) {
             auto cur_page = page_pool_.get_page(pending_page_id_);
             if (!cur_page) {
-                LastError::set(DZ_EC_SHM_OPEN_FAILED, "write: failed to get page {}",
+                LastError::set(dztrader::ErrorCode::ShmOpenFailed, "write: failed to get page {}",
                                pending_page_id_);
                 pending_size_ = 0;
                 write_lock_.unlock();
@@ -116,14 +117,15 @@ std::byte* Writer<WriteLock>::open_frame(DzFrameType frame_type, uint32_t data_s
     uint64_t remaining = page_size_ - pending_offset_;
 
     if (pending_size_ > remaining) {
-        if (remaining >= sizeof(DzFrameHeader)) {
+        if (remaining >= sizeof(dztrader::FrameHeader)) {
             write_padding(page_.data() + pending_offset_, remaining);
         }
         pending_page_id_++;
         pending_offset_ = 0;
         auto new_page = page_pool_.get_page(pending_page_id_);
         if (!new_page) {
-            LastError::set(DZ_EC_SHM_OPEN_FAILED, "write: failed to get page {}", pending_page_id_);
+            LastError::set(dztrader::ErrorCode::ShmOpenFailed, "write: failed to get page {}",
+                           pending_page_id_);
             pending_size_ = 0;
             write_lock_.unlock();
             return nullptr;
@@ -131,10 +133,10 @@ std::byte* Writer<WriteLock>::open_frame(DzFrameType frame_type, uint32_t data_s
         page_ = std::move(new_page.value());
     }
 
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(page_.data() + pending_offset_);
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(page_.data() + pending_offset_);
     hdr->frame_type = frame_type;
     hdr->frame_size = static_cast<uint32_t>(pending_size_);
-    return page_.data() + pending_offset_ + sizeof(DzFrameHeader);
+    return page_.data() + pending_offset_ + sizeof(dztrader::FrameHeader);
 }
 
 template <AllowedWriteLock WriteLock>

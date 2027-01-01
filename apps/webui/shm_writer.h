@@ -6,9 +6,9 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <dztrader/core/core_struct.h>          // DzOrderReq / DzOrderCancelReq（basic 帧 payload）
-#include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq（JSON ext 帧 payload）
-#include <dztrader/platform/td_account_ops.h>   // DzPasswordUpdateReq（JSON ext 帧 payload）
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq / dztrader::OrderCancelReq（basic 帧 payload）
+#include <dztrader/platform/td_batch_cancel.h>  // dztrader::platform::BatchCancelReq（JSON ext 帧 payload）
+#include <dztrader/platform/td_account_ops.h>  // dztrader::platform::PasswordUpdateReq（JSON ext 帧 payload）
 #include <dztrader/shm/writer.h>
 #include <dztrader/platform/process.h>
 
@@ -39,19 +39,19 @@ public:
     /// 写入 md_disconnect 控制帧。返回 true = 已写入事件通道
     bool write_md_disconnect(const std::string& source);
 
-    /// 写 `DZ_FRAME_UI_INPUT` 帧（契约 strategy DZ_FRAME_UI_INPUT / rest §2.14「控制台输入」）：
-    /// ext_inst 帧，`instance_id`=策略 ID，payload=content 原样字节（`data_size=content.size()`），
-    /// 内容不解析、不按换行拆分、不截断。
-    /// 返回 true = 已写入并唤醒事件通道（调用方映射 503，写失败不回显）
+    /// 写 `dztrader::FRAME_UI_INPUT` 帧（契约 strategy dztrader::FRAME_UI_INPUT / rest
+    /// §2.14「控制台输入」）： ext_inst 帧，`instance_id`=策略 ID，payload=content
+    /// 原样字节（`data_size=content.size()`）， 内容不解析、不按换行拆分、不截断。 返回 true =
+    /// 已写入并唤醒事件通道（调用方映射 503，写失败不回显）
     bool write_ui_input(const std::string& strategy_id, const std::string& content);
 
-    /// 控制台输入（`DZ_FRAME_UI_INPUT`）单页可写 payload 上限（契约 strategy「页大小约束与
+    /// 控制台输入（`dztrader::FRAME_UI_INPUT`）单页可写 payload 上限（契约 strategy「页大小约束与
     /// 单页截断」/ rest §2.14「控制台输入」）：就绪 writer 按 `event_writer_->page_size()` 经
     /// `io::strategy_io_max_payload` 计算（`min(1 MiB, 页大小 − 帧头开销)`）；未就绪返回硬上限
     /// `io::kStrategyIoPayloadHardCap`（供 REST 在 writer 未就绪前判 400 `input_too_long`）。
     std::size_t max_ui_input_payload() const;
 
-    /// 发送 REQUEST_PROCESS_CONTROL 帧 DZ_FRAME_REQUEST_PROCESS_CONTROL, 无 instance_id)
+    /// 发送 REQUEST_PROCESS_CONTROL 帧 dztrader::FRAME_REQUEST_PROCESS_CONTROL, 无 instance_id)
     /// action: platform::ProcessAction 枚举 (Start/Stop/Remove)
     /// target: 进程名 (如 "dzmd_ctp")
     /// config: 配置 patch, 仅 action=Start 有效 (如 {"display_name": ...}); nullopt 表示不携带
@@ -60,19 +60,19 @@ public:
                                const std::string& target,
                                std::optional<nlohmann::json> config = std::nullopt);
 
-    /// 发送 SET_PROCESS_CONFIG 帧 DZ_FRAME_SET_PROCESS_CONFIG, 无 instance_id)
+    /// 发送 SET_PROCESS_CONFIG 帧 dztrader::FRAME_SET_PROCESS_CONFIG, 无 instance_id)
     /// target: 进程名 (如 "dzmd_ctp") 或策略 ID
     /// config: 配置 patch (RFC 7386 语义: 出现字段覆盖, 缺失字段保留)
     /// 返回 true = 已写入并唤醒事件通道 (不表示已生效; 生效信号 = RTN_PROCESS_CONFIG)
     bool write_set_process_config(const std::string& target, const nlohmann::json& config);
 
-    /// 发送 REQUEST_STRATEGY_REGISTER 帧 DZ_FRAME_REQUEST_STRATEGY_REGISTER, 无 instance_id
+    /// 发送 REQUEST_STRATEGY_REGISTER 帧 dztrader::FRAME_REQUEST_STRATEGY_REGISTER, 无 instance_id
     /// (契约 process / rest §2.14): payload `{"request_id": id, "strategy": <原始策略条目对象>}`
     /// 返回 true = 已写入事件通道 (不表示注册成功; 结果 = 异步 RTN_STRATEGY_REGISTER)
     bool write_strategy_register_req(int64_t request_id, const nlohmann::json& strategy);
 
-    /// 发送 SET_STRATEGY_CONSOLE_CONFIG 帧 DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG, 无 instance_id
-    /// (契约 process / rest §2.14): payload 为全量四字段对象
+    /// 发送 SET_STRATEGY_CONSOLE_CONFIG 帧 dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG, 无
+    /// instance_id (契约 process / rest §2.14): payload 为全量四字段对象
     /// `{max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec}`。
     /// 返回 true = 已写入事件通道 (不表示已生效; 生效信号 = RTN_STRATEGY_CONSOLE_CONFIG
     /// → WS strategy_console_config)
@@ -132,56 +132,57 @@ public:
     /// 返回 true = 已写入事件通道
     bool write_td_disconnect(const std::string& gateway, const std::string& account_id);
 
-    /// 写 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）：JSON ext 帧、**无 instance_id**
+    /// 写 `dztrader::FRAME_TD_REFRESH_REQ`（契约 td-refresh）：JSON ext 帧、**无 instance_id**
     /// （事件通道广播，td 按 payload `account_id` 过滤）；payload `{account_id, request_id}`。
     /// 返回 true = 已写入事件通道（不表示查询已完成；生效信号 = 新 `TRADING_ACCOUNT` 帧）。
     bool write_td_refresh_req(const std::string& account_id, int64_t request_id);
 
-    /// 写下单请求帧 `DZ_FRAME_TD_ORDER_REQ`（契约 td-order / rest §2.9.12）：basic 帧、
+    /// 写下单请求帧 `dztrader::FRAME_TD_ORDER_REQ`（契约 td-order / rest §2.9.12）：basic 帧、
     /// **无 instance_id**（事件通道广播，td 网关按 payload `account_id` 归属过滤）。
     /// req 由调用方填满（含已分配的 `order_id`）；本方法只负责写帧 + 唤醒订阅者。
     /// 返回 true = 已写入事件通道（不表示柜台已接受；结果 = 异步 `ORDER_REPORT`）。
-    bool write_td_order_req(const DzOrderReq& req);
+    bool write_td_order_req(const dztrader::OrderReq& req);
 
-    /// 写撤单请求帧 `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order / rest §2.9.13）：basic 帧、
+    /// 写撤单请求帧 `dztrader::FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order / rest §2.9.13）：basic
+    /// 帧、
     /// **无 instance_id**（事件通道广播，td 网关按 payload `account_id` 归属过滤）。
     /// req 只含**既有**平台 `order_id` + `account_id`；本方法不分配编号、不查委托。
     /// 返回 true = 已写入事件通道（不表示柜台已接受撤单；结果 = 异步 `ORDER_REPORT` 转已撤，
     /// 无独立确认帧）。
-    bool write_td_order_cancel_req(const DzOrderCancelReq& req);
+    bool write_td_order_cancel_req(const dztrader::OrderCancelReq& req);
 
-    /// 写批量撤单请求帧 `DZ_FRAME_TD_BATCH_CANCEL_REQ`（契约 td-order「批量撤单」/ rest
+    /// 写批量撤单请求帧 `dztrader::FRAME_TD_BATCH_CANCEL_REQ`（契约 td-order「批量撤单」/ rest
     /// §2.9.15）：JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id`
     /// 归属过滤）。`request_id` 由调用方生成（关联 RSP 键）。
-    /// 返回 true = 已写入事件通道（不表示撤单已受理；计数经 `DZ_FRAME_TD_BATCH_CANCEL_RSP`
+    /// 返回 true = 已写入事件通道（不表示撤单已受理；计数经 `dztrader::FRAME_TD_BATCH_CANCEL_RSP`
     /// 异步回来，见 `BatchCancelService`）。
-    bool write_td_batch_cancel_req(const platform::DzBatchCancelReq& req);
+    bool write_td_batch_cancel_req(const platform::BatchCancelReq& req);
 
-    /// 写改密请求帧 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops / rest §2.9.18）：
-    /// JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id` 归属过滤）。
-    /// `request_id` 由调用方分配（关联异步 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP`）。
-    /// 敏感字段（旧/新密码）只经本帧在 SHM 内明文传输：本方法及日志**不输出密码值与整
-    /// payload**；失败/异常记 ERROR 返回 false。
-    /// 返回 true = 已写入事件通道（不表示柜台已受理；结果 = 异步 RSP）。
-    bool write_td_password_update_req(const platform::DzPasswordUpdateReq& req);
+    /// 写改密请求帧 `dztrader::FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops / rest
+    /// §2.9.18）： JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id`
+    /// 归属过滤）。 `request_id` 由调用方分配（关联异步
+    /// `dztrader::FRAME_TD_PASSWORD_UPDATE_RSP`）。 敏感字段（旧/新密码）只经本帧在 SHM
+    /// 内明文传输：本方法及日志**不输出密码值与整 payload**；失败/异常记 ERROR 返回 false。 返回
+    /// true = 已写入事件通道（不表示柜台已受理；结果 = 异步 RSP）。
+    bool write_td_password_update_req(const platform::PasswordUpdateReq& req);
 
-    /// 写转账请求帧 `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops / rest §2.9.19）：
+    /// 写转账请求帧 `dztrader::FRAME_TD_TRANSFER_REQ`（契约 td-account-ops / rest §2.9.19）：
     /// JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id` 归属过滤）。
-    /// `request_id` 由调用方分配（关联异步 `DZ_FRAME_TD_TRANSFER_RSP` /
-    /// `DZ_FRAME_TD_TRANSFER_RTN`）。
+    /// `request_id` 由调用方分配（关联异步 `dztrader::FRAME_TD_TRANSFER_RSP` /
+    /// `dztrader::FRAME_TD_TRANSFER_RTN`）。
     /// 敏感字段（bank_password / future_password）只经本帧在 SHM 内明文传输：本方法及
     /// 日志**不输出密码值与整 payload**；失败/异常记 ERROR 返回 false。
     /// 返回 true = 已写入事件通道（不表示银行已受理；结果 = 异步 RSP/RTN）。
-    bool write_td_transfer_req(const platform::DzTransferReq& req);
+    bool write_td_transfer_req(const platform::TransferReq& req);
 
-    /// 写银行余额查询请求帧 `DZ_FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops /
+    /// 写银行余额查询请求帧 `dztrader::FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops /
     /// rest §2.9.21）：JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload
     /// `account_id` 归属过滤）。`request_id` 由调用方分配（关联异步
-    /// `DZ_FRAME_TD_BANK_BALANCE_RSP`）。
+    /// `dztrader::FRAME_TD_BANK_BALANCE_RSP`）。
     /// 敏感字段（bank_password / future_password）只经本帧在 SHM 内明文传输：本方法及
     /// 日志**不输出密码值与整 payload**；失败/异常记 ERROR 返回 false。
     /// 返回 true = 已写入事件通道（不表示柜台已受理；结果 = 异步 RSP）。
-    bool write_td_bank_balance_req(const platform::DzBankBalanceReq& req);
+    bool write_td_bank_balance_req(const platform::BankBalanceReq& req);
 
     bool is_ready() const { return event_writer_ != nullptr; }
 

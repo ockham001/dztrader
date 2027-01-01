@@ -19,7 +19,7 @@
 
 namespace dztrader::ctp {
 
-/// 网关实例名有效字节上限：`DzInstanceId` 容量 64 字节（含结尾 NUL）→ 63 字节。
+/// 网关实例名有效字节上限：`dztrader::InstanceId` 容量 64 字节（含结尾 NUL）→ 63 字节。
 inline constexpr std::size_t kGatewayInstanceNameMaxBytes = 63;
 
 /// 前缀之后第一段接口标识（当前 CTP 接口类型；《帧契约：md-config》《帧契约：td-config》

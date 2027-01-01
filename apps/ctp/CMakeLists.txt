@@ -473,7 +473,7 @@ foreach(testfile ${TD_CTP_TESTS})
     if(testname STREQUAL "td_account_session_pure_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_account_session_pure.cpp)
     endif()
-    # td_report_filter_test 需要 td_report_filter.cpp (OrderRecord/TradeRecord 组合 DzOrderReport)
+    # td_report_filter_test 需要 td_report_filter.cpp (OrderRecord/TradeRecord 组合 dztrader::OrderReport)
     # + td_account_session_pure.cpp（#581 起 leg 去重键复用 `normalize_order_ref`，与 OrderRefMap
     # 共享同一实现——两份实现必然漂移，本票收敛动作的一部分）
     if(testname STREQUAL "td_report_filter_test")
@@ -634,9 +634,10 @@ dz_add_test(dzctp_td_live_frame_build_test
     LABELS fast)
 target_sources(dzctp_td_live_frame_build_test PRIVATE tools/live_frame_build.cpp)
 target_include_directories(dzctp_td_live_frame_build_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-# 只链实际用到的: 纯函数 + gtest。不复制 glob 循环里的 spdlog/nlohmann/magic_enum，
-# 也不需要 -Wno-missing-field-initializers（本文件无指定初始化器）。
-target_link_libraries(dzctp_td_live_frame_build_test PRIVATE dzcore GTest::gtest)
+# 只链实际用到的: 纯函数 + gtest + platform 头文件（策略保留标识常量）。不复制 glob
+# 循环里的 spdlog/nlohmann/magic_enum，也不需要 -Wno-missing-field-initializers
+# （本文件无指定初始化器）。
+target_link_libraries(dzctp_td_live_frame_build_test PRIVATE dzcore dzplatform_headers GTest::gtest)
 
 # 网关实例身份/命名校验纯函数单测（#1280）：无需 SHM / CTP / DZTRADER_HOME 环境。
 dz_add_test(dzctp_gateway_identity_test

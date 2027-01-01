@@ -9,7 +9,7 @@
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include "td_schema.h"
 #include <dztrader/tdstore/trade_db.h>
 
@@ -61,7 +61,7 @@ class IngestWiringTest : public ::testing::Test {
 protected:
     std::string home_;
     std::filesystem::path db_path_;
-    DzContext* ctx_ = nullptr;
+    dztrader::Context* ctx_ = nullptr;
 
     void SetUp() override {
         // 释放上一用例缓存的 ingest 只读句柄; Windows 上未关闭的句柄会让下面的 remove_all
@@ -118,7 +118,7 @@ protected:
 
     /// basic struct 帧 (任意对齐 struct payload)
     template <typename T>
-    void emit_struct(DzFrameType type, const T& payload) {
+    void emit_struct(dztrader::FrameType type, const T& payload) {
         MultiWriter writer = MultiWriter::create(open_event_meta(), "ingest_wiring_writer");
         ASSERT_TRUE(writer.write_frame(type, payload));
         writer.notify_subscribers();
@@ -127,11 +127,11 @@ protected:
 
 // W 过滤: seq ≤ W (快照已含) 的帧被拦截, 不返回策略用户。
 TEST_F(IngestWiringTest, WatermarkFilterSkipsSnapshotFrames) {
-    DzOrderReport rpt{};
+    dztrader::OrderReport rpt{};
     dztrader::copy_string(rpt.account_id, "CTP001", true);
     dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
     rpt.seq = 5;  // ≤ W=5
-    emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // 快照已含: 拦截
 }
 
@@ -162,31 +162,31 @@ TEST_F(IngestWiringTest, GapTriggersBackfillReplay) {
     }
 
     // 首帧 seq=8 (缺口 6,7) 触发断档
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 回补帧先行: seq 6, 7 (FIFO, 按 seq 序)
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
     EXPECT_STREQ(
         "IF2603",
-        FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().instrument_id);
+        FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().instrument_id);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 触发帧 seq=8 在回补行之后 (同键旧状态不得覆盖新状态)
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 派发完: 通道空 -> nullptr
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
@@ -221,17 +221,17 @@ TEST_F(IngestWiringTest, BackfillReplayFiltersByStrategy) {
         ins.exec();
     }
 
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 回补帧 (6,7) 均非本策略: 被定向过滤, 直接返回触发帧
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
 
@@ -241,128 +241,126 @@ TEST_F(IngestWiringTest, TradeDedupWiredInDispatch) {
     const char* own = dz_strategy_id(ctx_);
     // 首笔成交: seq=6 (W=5) 应用并通过
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
-        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1).days_since_epoch();
+        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_TRADE_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_TRADE_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradeReport>().seq);
 
     // 同 trade_id 重复帧: seq=7 且 seq>W, admit(seq) 放行, 但 admit_trade 二道防线拦截
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
-        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1).days_since_epoch();
+        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1);
         rpt.seq = 7;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // 二道防线拦截: 不返回策略用户
 
     // 新 trade_id: seq=8 正常放行
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T2", true);
-        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1).days_since_epoch();
+        rpt.date = dztrader::Date::from_year_month_day(2026, 9, 1);
         rpt.seq = 8;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradeReport>().seq);
 }
 
 // 评审发现 1 (wiring): ACCOUNT_STATUS (2018) 携带 `date` 时触发 on_trading_day_changed —
 // 日切后同 (account, trade_id) 在新交易日的成交不再被旧日段拦截。
 TEST_F(IngestWiringTest, AccountStatusTradingDayChangeClearsTradeDedup) {
     const char* own = dz_strategy_id(ctx_);
-    auto day_dz = [](int y, int m, int d) {
-        return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
-    };
+    auto day_dz = [](int y, int m, int d) { return dztrader::Date::from_year_month_day(y, m, d); };
     // 首笔成交: 2026-09-01, seq=6
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
         rpt.date = day_dz(2026, 9, 1);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
 
     // 同日重复: seq=7 被二道防线拦截
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
         rpt.date = day_dz(2026, 9, 1);
         rpt.seq = 7;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
     // 2018 ACCOUNT_STATUS 携带新交易日 2026-09-02: 触发 on_trading_day_changed, 清旧日段。
-    // DZ_FRAME_ACCOUNT_STATUS 仍全量放行给策略用户 (on_account_status 回调), 故返回该帧。
+    // dztrader::FRAME_ACCOUNT_STATUS 仍全量放行给策略用户 (on_account_status 回调), 故返回该帧。
     {
-        DzAccountStatus st{};
+        dztrader::AccountStatus st{};
         dztrader::copy_string(st.account_id, "CTP001", true);
         st.date = day_dz(2026, 9, 2);
-        st.state = DZ_ACCOUNT_READY;
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, st);
+        st.state = dztrader::AccountState::Ready;
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, st);
     }
     const void* stf = dz_next_event(ctx_);
     ASSERT_NE(stf, nullptr);
-    EXPECT_EQ(DZ_FRAME_ACCOUNT_STATUS, FrameView(static_cast<const std::byte*>(stf)).type());
+    EXPECT_EQ(dztrader::FRAME_ACCOUNT_STATUS, FrameView(static_cast<const std::byte*>(stf)).type());
 
     // 可区分场景: ACCOUNT_STATUS 后首笔成交仍用旧日 date (2026-09-01) 且同 trade_id。
     // 接线生效 (on_trading_day_changed 已清旧段) → 放行; 若删掉接线, admit_trade 命中
     // 旧段 T1 → 拦截, 本断言失败 (旧用例用新日 date, admit_trade 自清即可通过, 不可区分)。
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
         rpt.date = day_dz(2026, 9, 1);
         rpt.seq = 8;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradeReport>().seq);
 
     // 新交易日同 trade_id: 放行 (seq=9); 新日段去重仍生效 (同键 seq=10 拦截)
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
         rpt.date = day_dz(2026, 9, 2);
         rpt.seq = 9;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
+    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradeReport>().seq);
 
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T1", true);
         rpt.date = day_dz(2026, 9, 2);
         rpt.seq = 10;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
@@ -373,36 +371,36 @@ TEST_F(IngestWiringTest, TradeDedupAccountedPerStrategy) {
     const char* own = dz_strategy_id(ctx_);
     // 本策略成交 seq=6
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T9", true);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
     // 他策略同 trade_id seq=7: is_own_report 拦截, 去重段不入账
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, "other", true);
         dztrader::copy_string(rpt.trade_id, "T9", true);
         rpt.seq = 7;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
     // 本策略新成交 seq=8: 不受他策略影响 (若 admit_trade 在定向之前执行, 此处会被误拦)
     {
-        DzTradeReport rpt{};
+        dztrader::TradeReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, own, true);
         dztrader::copy_string(rpt.trade_id, "T9", true);
         rpt.seq = 8;
-        emit_struct(DZ_FRAME_TRADE_REPORT, rpt);
+        emit_struct(dztrader::FRAME_TRADE_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradeReport>().seq);
 }
 
 // 评审发现 2 (回补帧 time=0): 交易库 time 列即当日秒; orders/trades 回补直接
@@ -466,29 +464,29 @@ TEST_F(IngestWiringTest, BackfillFillsOrderAndTradeTime) {
     }
 
     // 首帧 seq=8 触发断档 (缺口 6,7)
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 回补 FIFO: 先 orders (表序), seq 6, 7
     {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_ORDER_REPORT, view.type());
-        const DzOrderReport& o6 = view.payload<DzOrderReport>();
+        EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, view.type());
+        const dztrader::OrderReport& o6 = view.payload<dztrader::OrderReport>();
         EXPECT_EQ(6u, o6.seq);
-        EXPECT_EQ(9 * 3600 + 15 * 60 + 5, o6.time);  // time 列直存当日秒
+        EXPECT_EQ((dztrader::Time{9 * 3600 + 15 * 60 + 5}), o6.time);  // time 列直存当日秒
     }
     {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        const DzOrderReport& o7 = view.payload<DzOrderReport>();
+        const dztrader::OrderReport& o7 = view.payload<dztrader::OrderReport>();
         EXPECT_EQ(7u, o7.seq);
-        EXPECT_EQ(11 * 3600 + 30 * 60 + 45, o7.time);  // time 列直存当日秒
+        EXPECT_EQ((dztrader::Time{11 * 3600 + 30 * 60 + 45}), o7.time);  // time 列直存当日秒
     }
 
     // trades 回补
@@ -496,18 +494,18 @@ TEST_F(IngestWiringTest, BackfillFillsOrderAndTradeTime) {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_TRADE_REPORT, view.type());
-        const DzTradeReport& t1 = view.payload<DzTradeReport>();
+        EXPECT_EQ(dztrader::FRAME_TRADE_REPORT, view.type());
+        const dztrader::TradeReport& t1 = view.payload<dztrader::TradeReport>();
         EXPECT_EQ(6u, t1.seq);
-        EXPECT_EQ(10 * 3600 + 1 * 60 + 2, t1.time);  // time 列直存当日秒
+        EXPECT_EQ((dztrader::Time{10 * 3600 + 1 * 60 + 2}), t1.time);  // time 列直存当日秒
     }
     {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        const DzTradeReport& t2 = view.payload<DzTradeReport>();
+        const dztrader::TradeReport& t2 = view.payload<dztrader::TradeReport>();
         EXPECT_EQ(7u, t2.seq);
-        EXPECT_EQ(12 * 3600 + 3 * 60 + 4, t2.time);
+        EXPECT_EQ((dztrader::Time{12 * 3600 + 3 * 60 + 4}), t2.time);
     }
 
     // 触发帧 seq=8 在全部回补行之后
@@ -515,8 +513,8 @@ TEST_F(IngestWiringTest, BackfillFillsOrderAndTradeTime) {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_ORDER_REPORT, view.type());
-        EXPECT_EQ(8u, view.payload<DzOrderReport>().seq);
+        EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, view.type());
+        EXPECT_EQ(8u, view.payload<dztrader::OrderReport>().seq);
     }
 
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
@@ -548,11 +546,11 @@ TEST_F(IngestWiringTest, BackfillBufferOverflowInterceptsTrigger) {
     }
 
     // 首帧 seq=606 (gap 6..605, orders 600 行) 触发; 600 帧 > 512 槽溢出。
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 606;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 溢出拦截: 触发帧的 dispatch 在首次 dz_next_event 内发生 (handle_gap 入 512 帧后
     // 返回 false 吞掉触发帧, 该次调用返回 nullptr); 其后调用派发 512 回补帧。
@@ -573,19 +571,19 @@ TEST_F(IngestWiringTest, BackfillBufferOverflowInterceptsTrigger) {
 TEST_F(IngestWiringTest, ResetReAdmitNotFilteredByWatermark) {
     // 账户 CTP001 W=5 (SetUp 预置). 先应用 seq=6,7 建立 last_applied=7
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 7;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
 
@@ -612,26 +610,26 @@ TEST_F(IngestWiringTest, ResetReAdmitNotFilteredByWatermark) {
             ins.reset();
         }
     }
-    DzOrderReport rpt{};
+    dztrader::OrderReport rpt{};
     dztrader::copy_string(rpt.account_id, "CTP001", true);
     dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
     rpt.seq = 3;  // < last_applied=7 -> detect_reset 触发
-    emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
 
     // rebuild_watermark: DB 重建后 W=2; reset_account(CTP001, 2). 新帧 seq=3 > W=2 应用
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(3u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(3u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 新水位取值钉住: seq=2 (== 重建后 DB MAX) 必须被拦截。
     // 若 rebuild_watermark 退化为 0, seq=2 会作为 gap [1,1] 触发回补 (返回 seq=1 而非 nullptr)。
     {
-        DzOrderReport at_watermark{};
+        dztrader::OrderReport at_watermark{};
         dztrader::copy_string(at_watermark.account_id, "CTP001", true);
         dztrader::copy_string(at_watermark.strategy_id, dz_strategy_id(ctx_), true);
         at_watermark.seq = 2;
-        emit_struct(DZ_FRAME_ORDER_REPORT, at_watermark);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, at_watermark);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
@@ -659,23 +657,23 @@ TEST_F(IngestWiringTest, BackfillToleratesMissingTable) {
         ins.exec();
     }
 
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 7;  // gap [6,6]
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // orders 回补 seq=6 正常送达 (positions 表缺失被跳过, 不阻断覆盖判定),
     // 触发帧 seq=7 在其后
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
 
@@ -705,23 +703,23 @@ TEST_F(IngestWiringTest, BackfillDispatchesPositionAndTradingAccount) {
     }
 
     // 首帧 seq=8 触发断档 (缺口 6,7)
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
-    // 回补: positions 行 → DZ_FRAME_POSITION_INFO (帧 DZ_FRAME_POSITION_INFO)
+    // 回补: positions 行 → dztrader::FRAME_POSITION_INFO (帧 dztrader::FRAME_POSITION_INFO)
     {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_POSITION_INFO, view.type());
-        const DzPositionInfo& pos = view.payload<DzPositionInfo>();
+        EXPECT_EQ(dztrader::FRAME_POSITION_INFO, view.type());
+        const dztrader::PositionInfo& pos = view.payload<dztrader::PositionInfo>();
         EXPECT_STREQ("CTP001", pos.account_id);
         EXPECT_STREQ("IF2603", pos.instrument_id);
         EXPECT_STREQ("CFFEX", pos.exchange_id);
-        EXPECT_EQ(DZ_DIRECTION_LONG, pos.direction);
+        EXPECT_EQ(dztrader::Direction::Long, pos.direction);
         EXPECT_EQ(3u, pos.volume);
         EXPECT_EQ(1u, pos.frozen_volume);
         EXPECT_EQ(3u, pos.today_volume);
@@ -730,13 +728,14 @@ TEST_F(IngestWiringTest, BackfillDispatchesPositionAndTradingAccount) {
         EXPECT_EQ(6u, pos.seq);
     }
 
-    // 回补: trading_accounts 行 → DZ_FRAME_TRADING_ACCOUNT (帧 DZ_FRAME_TRADING_ACCOUNT)
+    // 回补: trading_accounts 行 → dztrader::FRAME_TRADING_ACCOUNT (帧
+    // dztrader::FRAME_TRADING_ACCOUNT)
     {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_TRADING_ACCOUNT, view.type());
-        const DzTradingAccount& acct = view.payload<DzTradingAccount>();
+        EXPECT_EQ(dztrader::FRAME_TRADING_ACCOUNT, view.type());
+        const dztrader::TradingAccount& acct = view.payload<dztrader::TradingAccount>();
         EXPECT_STREQ("CTP001", acct.account_id);
         EXPECT_DOUBLE_EQ(100000.5, acct.balance);
         EXPECT_DOUBLE_EQ(90000.25, acct.available);
@@ -754,8 +753,8 @@ TEST_F(IngestWiringTest, BackfillDispatchesPositionAndTradingAccount) {
         const void* f = dz_next_event(ctx_);
         ASSERT_NE(f, nullptr);
         const auto view = FrameView(static_cast<const std::byte*>(f));
-        EXPECT_EQ(DZ_FRAME_ORDER_REPORT, view.type());
-        EXPECT_EQ(8u, view.payload<DzOrderReport>().seq);
+        EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, view.type());
+        EXPECT_EQ(8u, view.payload<dztrader::OrderReport>().seq);
     }
 
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
@@ -766,11 +765,11 @@ TEST_F(IngestWiringTest, BackfillDispatchesPositionAndTradingAccount) {
 // 覆盖 → 回补帧先行、暂存触发帧随后 (终检发现 B: 按 seq 序派发, 回补行最小在前)。
 TEST_F(IngestWiringTest, GapBackfillRetriesUntilRowsCommitted) {
     // gap 区间 6,7 无行 (persist 未提交)
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 首次调用: 回补不足, 触发帧被拦截 (宁缺勿乱)
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
@@ -806,18 +805,18 @@ TEST_F(IngestWiringTest, GapBackfillRetriesUntilRowsCommitted) {
     // 触发帧经 replay 缓冲在其后, 避免同键旧状态覆盖新状态)
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
@@ -825,11 +824,11 @@ TEST_F(IngestWiringTest, GapBackfillRetriesUntilRowsCommitted) {
 // 终检发现 3: 重试耗尽放行 — gap 区间行永不提交 (td 崩溃丢失) 时, 重试达上限
 // (kGapRetryMax=10) 后放行暂存触发帧 + 不派发任何回补帧 (按"崩溃丢失"语义)。
 TEST_F(IngestWiringTest, GapBackfillRetryExhaustedReleasesTrigger) {
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 首次调用: 回补不足, 触发帧拦截 (attempts=1); 其后每次调用重试一次
     // (attempts 2..10), 第 10 次耗尽 → 触发帧经 replay 缓冲补发 (该次调用返回)。
@@ -841,7 +840,8 @@ TEST_F(IngestWiringTest, GapBackfillRetryExhaustedReleasesTrigger) {
         f = dz_next_event(ctx_);
         if (f != nullptr) {
             ++drained;
-            first_seq = FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq;
+            first_seq =
+                FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq;
         }
     }
     ASSERT_NE(f, nullptr);     // 耗尽后触发帧确实放行 (不永久卡死)
@@ -850,48 +850,50 @@ TEST_F(IngestWiringTest, GapBackfillRetryExhaustedReleasesTrigger) {
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
 
-// 评审发现 4: DZ_FRAME_POSITION_INFO/DZ_FRAME_TRADING_ACCOUNT 帧 (POSITION_INFO / TRADING_ACCOUNT)
-// 过 gate — W 过滤拦截 seq ≤ W 的帧, seq > W 放行 (全量放行语义, 不经 strategy_id 定向)。 seq
-// 取值与 DB 快照连续 (W=5, 首帧 6): 避免合成空洞触发回补重试 (见发现 3 测试)。
+// 评审发现 4: dztrader::FRAME_POSITION_INFO/dztrader::FRAME_TRADING_ACCOUNT 帧 (POSITION_INFO /
+// TRADING_ACCOUNT) 过 gate — W 过滤拦截 seq ≤ W 的帧, seq > W 放行 (全量放行语义, 不经 strategy_id
+// 定向)。 seq 取值与 DB 快照连续 (W=5, 首帧 6): 避免合成空洞触发回补重试 (见发现 3 测试)。
 TEST_F(IngestWiringTest, PositionAndTradingAccountGoThroughGate) {  // seq ≤ W=5: 拦截
     {
-        DzPositionInfo p{};
+        dztrader::PositionInfo p{};
         dztrader::copy_string(p.account_id, "CTP001", true);
         p.seq = 5;
-        emit_struct(DZ_FRAME_POSITION_INFO, p);
+        emit_struct(dztrader::FRAME_POSITION_INFO, p);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
     // seq > W: 放行 (首帧 6 == W+1, 无断档)
     {
-        DzPositionInfo p{};
+        dztrader::PositionInfo p{};
         dztrader::copy_string(p.account_id, "CTP001", true);
         p.seq = 6;
-        emit_struct(DZ_FRAME_POSITION_INFO, p);
+        emit_struct(dztrader::FRAME_POSITION_INFO, p);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzPositionInfo>().seq);
+    EXPECT_EQ(dztrader::FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::PositionInfo>().seq);
 
     // TRADING_ACCOUNT 同语义: seq=6 被 last_applied 防重拦截 (不触发倒退重置),
     // seq=7 > last_applied 放行
     {
-        DzTradingAccount ta{};
+        dztrader::TradingAccount ta{};
         dztrader::copy_string(ta.account_id, "CTP001", true);
         ta.seq = 6;
-        emit_struct(DZ_FRAME_TRADING_ACCOUNT, ta);
+        emit_struct(dztrader::FRAME_TRADING_ACCOUNT, ta);
     }
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
     {
-        DzTradingAccount ta{};
+        dztrader::TradingAccount ta{};
         dztrader::copy_string(ta.account_id, "CTP001", true);
         ta.seq = 7;
-        emit_struct(DZ_FRAME_TRADING_ACCOUNT, ta);
+        emit_struct(dztrader::FRAME_TRADING_ACCOUNT, ta);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_TRADING_ACCOUNT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradingAccount>().seq);
+    EXPECT_EQ(dztrader::FRAME_TRADING_ACCOUNT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(7u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::TradingAccount>().seq);
 }
 
 // 终检发现 B【Critical】回补交付序: 重试窗口期间到达的后续帧 (seq > 触发帧) 必须
@@ -934,29 +936,29 @@ TEST_F(IngestWiringTest, GapRetryStagesSubsequentFramesThenDeliversInSeqOrder) {
     };
 
     // 首次回补必须不足 → 先不插 6,7 (gap 起始时行未提交)
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.order_id = 100;
-    trigger.status = DZ_ORDER_PART_TRADED;
+    trigger.status = dztrader::OrderStatus::PartTraded;
     trigger.volume = 5;
     trigger.volume_traded = 3;
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 首次调用: 回补不足, 触发帧拦截 (宁缺勿乱)
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
     // 重试在途: 后续帧 seq=9 (order 100 FILLED, 同键) 到达 → 必须暂存 (不直接放行)
-    DzOrderReport later{};
+    dztrader::OrderReport later{};
     dztrader::copy_string(later.account_id, "CTP001", true);
     dztrader::copy_string(later.strategy_id, dz_strategy_id(ctx_), true);
     later.order_id = 100;
-    later.status = DZ_ORDER_ALL_TRADED;
+    later.status = dztrader::OrderStatus::AllTraded;
     later.volume = 5;
     later.volume_traded = 5;
     later.seq = 9;
-    emit_struct(DZ_FRAME_ORDER_REPORT, later);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, later);
     // 后续帧被拦截暂存: 不得先于回补帧返回 (旧代码此处放行 seq=9)
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
@@ -967,46 +969,48 @@ TEST_F(IngestWiringTest, GapRetryStagesSubsequentFramesThenDeliversInSeqOrder) {
     // 触发帧/后续帧经 replay 缓冲, 在回补行之后; 旧代码"触发帧先返回"已被替换)。
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
-    EXPECT_EQ(101, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().order_id);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
+    EXPECT_EQ(
+        101, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().order_id);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
-    EXPECT_EQ(100, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().order_id);
+    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
+    EXPECT_EQ(
+        100, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().order_id);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     // 暂存帧 seq=9 最后派发 → 同键 order 100 终态 = FILLED (不回退)
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
-    EXPECT_EQ(DZ_ORDER_ALL_TRADED,
-              FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().status);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
+    EXPECT_EQ(dztrader::OrderStatus::AllTraded,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().status);
 
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
 
-// 终检发现 B 回归: 重试期间到达的 DZ_FRAME_POSITION_INFO/DZ_FRAME_TRADING_ACCOUNT 绝对态帧同样暂存
-// (次序无关紧要但统一处理), 不直接放行。
+// 终检发现 B 回归: 重试期间到达的 dztrader::FRAME_POSITION_INFO/dztrader::FRAME_TRADING_ACCOUNT
+// 绝对态帧同样暂存 (次序无关紧要但统一处理), 不直接放行。
 TEST_F(IngestWiringTest, GapRetryStagesPositionFrameDuringRetry) {
     // gap 6,7 无行 (首次回补不足)
-    DzPositionInfo trigger{};
+    dztrader::PositionInfo trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_POSITION_INFO, trigger);
+    emit_struct(dztrader::FRAME_POSITION_INFO, trigger);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // 触发帧拦截
 
-    // 重试在途: DZ_FRAME_POSITION_INFO 后续帧 seq=9 → 暂存 (不直接放行)
-    DzPositionInfo later{};
+    // 重试在途: dztrader::FRAME_POSITION_INFO 后续帧 seq=9 → 暂存 (不直接放行)
+    dztrader::PositionInfo later{};
     dztrader::copy_string(later.account_id, "CTP001", true);
     later.seq = 9;
-    emit_struct(DZ_FRAME_POSITION_INFO, later);
+    emit_struct(dztrader::FRAME_POSITION_INFO, later);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // 暂存拦截
 
     // 覆盖: 行 6,7 提交 → 回补(6,7) → 触发帧(8) → 暂存(9)
@@ -1029,22 +1033,26 @@ TEST_F(IngestWiringTest, GapRetryStagesPositionFrameDuringRetry) {
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzPositionInfo>().seq);
+    EXPECT_EQ(dztrader::FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::PositionInfo>().seq);
     // 回补 7
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(7u, FrameView(static_cast<const std::byte*>(f)).payload<DzPositionInfo>().seq);
+    EXPECT_EQ(7u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::PositionInfo>().seq);
     // 触发帧 8 (回补行之后)
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzPositionInfo>().seq);
-    // 暂存 DZ_FRAME_POSITION_INFO 帧 seq=9
+    EXPECT_EQ(dztrader::FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::PositionInfo>().seq);
+    // 暂存 dztrader::FRAME_POSITION_INFO 帧 seq=9
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<DzPositionInfo>().seq);
+    EXPECT_EQ(dztrader::FRAME_POSITION_INFO, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(9u,
+              FrameView(static_cast<const std::byte*>(f)).payload<dztrader::PositionInfo>().seq);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }
 
@@ -1052,34 +1060,32 @@ TEST_F(IngestWiringTest, GapRetryStagesPositionFrameDuringRetry) {
 // td 重启复用 seq (PositionRebuild 删行压低 DB MAX) 时, 复用 seq 帧不再被旧
 // last_applied 拦截 (自愈, 与 dzweb 2018 重建对齐)。
 TEST_F(IngestWiringTest, AccountStatusFlipToReadyResetsGateForReusedSeq) {
-    auto day_dz = [](int y, int m, int d) {
-        return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
-    };
+    auto day_dz = [](int y, int m, int d) { return dztrader::Date::from_year_month_day(y, m, d); };
     // 建立在线基准: CTP001 已应用 seq=6,7 (last_applied=7, W=5)
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 6;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.seq = 7;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
 
     // Offline (td 断连/重启) → Ready (重登收尾完成): 触发 gate 重置
     {
-        DzAccountStatus offline{};
+        dztrader::AccountStatus offline{};
         dztrader::copy_string(offline.account_id, "CTP001", true);
-        offline.state = DZ_ACCOUNT_OFFLINE;
-        offline.date = 0;
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, offline);
+        offline.state = dztrader::AccountState::Offline;
+        offline.date = dztrader::Date::INVALID;
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, offline);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));  // 2018 全量放行
 
@@ -1107,67 +1113,65 @@ TEST_F(IngestWiringTest, AccountStatusFlipToReadyResetsGateForReusedSeq) {
 
     // Ready: Offline→Ready 翻转 → reset_account(rebuild_watermark=2), last_applied 复位
     {
-        DzAccountStatus ready{};
+        dztrader::AccountStatus ready{};
         dztrader::copy_string(ready.account_id, "CTP001", true);
-        ready.state = DZ_ACCOUNT_READY;
+        ready.state = dztrader::AccountState::Ready;
         ready.date = day_dz(2026, 9, 1);
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, ready);
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, ready);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));  // 2018 全量放行
 
     // td 复用 seq=3 的新帧 (seq=3 ≤ 旧 last_applied=7, 但 > 新 W=2): 必须放行
     // (无修复时被旧 last_applied 拦截 → 新事件丢失, 策略无自愈)
     {
-        DzOrderReport rpt{};
+        dztrader::OrderReport rpt{};
         dztrader::copy_string(rpt.account_id, "CTP001", true);
         dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
         rpt.order_id = 900;
-        rpt.status = DZ_ORDER_ALL_TRADED;
+        rpt.status = dztrader::OrderStatus::AllTraded;
         rpt.volume = 2;
         rpt.volume_traded = 2;
         rpt.seq = 3;
-        emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(3u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(3u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 }
 
 // 契约 (td-data-sync §SDK ACCOUNT_STATUS Offline→Ready): 翻转须 reset_account +
 // 清该账户 gap_retry — 旧 regime 的触发帧/暂存帧在新水位下无意义, 不得在重置后补发
 // (否则旧状态覆盖新状态)。
 TEST_F(IngestWiringTest, AccountStatusReadyFlipCancelsPendingGapRetry) {
-    auto day_dz = [](int y, int m, int d) {
-        return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
-    };
+    auto day_dz = [](int y, int m, int d) { return dztrader::Date::from_year_month_day(y, m, d); };
     // gap [6,7] 未提交 → 触发帧 seq=8 拦截, gap_retry 挂起
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.seq = 8;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 
-    // Offline → Ready 翻转 (DZ_FRAME_ACCOUNT_STATUS 不参与 TD ingest, 全量放行)
+    // Offline → Ready 翻转 (dztrader::FRAME_ACCOUNT_STATUS 不参与 TD ingest, 全量放行)
     {
-        DzAccountStatus offline{};
+        dztrader::AccountStatus offline{};
         dztrader::copy_string(offline.account_id, "CTP001", true);
-        offline.state = DZ_ACCOUNT_OFFLINE;
-        offline.date = 0;
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, offline);
+        offline.state = dztrader::AccountState::Offline;
+        offline.date = dztrader::Date::INVALID;
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, offline);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
     {
-        DzAccountStatus ready{};
+        dztrader::AccountStatus ready{};
         dztrader::copy_string(ready.account_id, "CTP001", true);
-        ready.state = DZ_ACCOUNT_READY;
+        ready.state = dztrader::AccountState::Ready;
         ready.date = day_dz(2026, 9, 1);
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, ready);
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, ready);
     }
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ACCOUNT_STATUS, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(dztrader::FRAME_ACCOUNT_STATUS, FrameView(static_cast<const std::byte*>(f)).type());
 
     // 重试状态已被清 (直接断言 + 行为双保险): 行为侧反复推进也不得释放旧触发帧
     // (未取消时重试计数到 kGapRetryMax=10 即放行 seq=8; 12 次调用覆盖该上限)。
@@ -1178,35 +1182,35 @@ TEST_F(IngestWiringTest, AccountStatusReadyFlipCancelsPendingGapRetry) {
 
     // 新 regime 仍正常: 重置后 W 重查 = 5, seq=6 放行
     {
-        DzOrderReport fresh{};
+        dztrader::OrderReport fresh{};
         dztrader::copy_string(fresh.account_id, "CTP001", true);
         dztrader::copy_string(fresh.strategy_id, dz_strategy_id(ctx_), true);
         fresh.seq = 6;
-        emit_struct(DZ_FRAME_ORDER_REPORT, fresh);
+        emit_struct(dztrader::FRAME_ORDER_REPORT, fresh);
     }
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 }
 
 // 暂存上限 512: 超出丢弃 (宁缺勿乱)。集成路径受 kGapRetryMax=10 限制, 重试耗尽前
 // 不可能堆到 512 条后续帧, 故直接验证状态机上限与末条丢弃语义。
 TEST(GapRetryState, StageCapsAt512AndDropsOverflow) {
-    DzContext::GapRetryState rt;
-    std::array<std::byte, sizeof(DzOrderReport)> payload{};
+    dztrader::Context::GapRetryState rt;
+    std::array<std::byte, sizeof(dztrader::OrderReport)> payload{};
     const auto size = static_cast<uint32_t>(payload.size());
-    for (size_t i = 0; i < DzContext::GapRetryState::kMaxStaged; ++i) {
+    for (size_t i = 0; i < dztrader::Context::GapRetryState::kMaxStaged; ++i) {
         payload[0] = static_cast<std::byte>(i & 0xFF);  // 各帧可区分: 钉住"末条"是哪条
-        ASSERT_TRUE(rt.stage(DZ_FRAME_ORDER_REPORT, payload.data(), size)) << "i=" << i;
+        ASSERT_TRUE(rt.stage(dztrader::FRAME_ORDER_REPORT, payload.data(), size)) << "i=" << i;
     }
-    EXPECT_EQ(DzContext::GapRetryState::kMaxStaged, rt.staged_frames.size());
+    EXPECT_EQ(dztrader::Context::GapRetryState::kMaxStaged, rt.staged_frames.size());
     EXPECT_EQ(std::byte{0x00}, rt.staged_frames.front().payload[0]);
     EXPECT_EQ(std::byte{0xFF}, rt.staged_frames.back().payload[0]);  // 第 512 条 (i=511)
 
     payload[0] = std::byte{0xAA};
-    EXPECT_FALSE(rt.stage(DZ_FRAME_ORDER_REPORT, payload.data(), size));  // 第 513 条丢弃
-    EXPECT_EQ(DzContext::GapRetryState::kMaxStaged, rt.staged_frames.size());
+    EXPECT_FALSE(rt.stage(dztrader::FRAME_ORDER_REPORT, payload.data(), size));  // 第 513 条丢弃
+    EXPECT_EQ(dztrader::Context::GapRetryState::kMaxStaged, rt.staged_frames.size());
     EXPECT_EQ(std::byte{0xFF}, rt.staged_frames.back().payload[0]);  // 末条未被覆盖成 0xAA
 }
 
@@ -1215,20 +1219,20 @@ TEST(GapRetryState, StageCapsAt512AndDropsOverflow) {
 TEST_F(IngestWiringTest, FirstReadyDoesNotResetGate) {
     // 直接 2018 Ready (无前序 Offline): 不得触发 reset_account
     {
-        DzAccountStatus ready{};
+        dztrader::AccountStatus ready{};
         dztrader::copy_string(ready.account_id, "CTP001", true);
-        ready.state = DZ_ACCOUNT_READY;
-        ready.date = dztrader::Date::from_year_month_day(2026, 9, 1).days_since_epoch();
-        emit_struct(DZ_FRAME_ACCOUNT_STATUS, ready);
+        ready.state = dztrader::AccountState::Ready;
+        ready.date = dztrader::Date::from_year_month_day(2026, 9, 1);
+        emit_struct(dztrader::FRAME_ACCOUNT_STATUS, ready);
     }
     ASSERT_NE(nullptr, dz_next_event(ctx_));
 
     // W=5 快照帧 seq=5 仍被过滤 (若误重置为 W=2 会把 seq=5 准入 → 镜像/回调重复)
-    DzOrderReport rpt{};
+    dztrader::OrderReport rpt{};
     dztrader::copy_string(rpt.account_id, "CTP001", true);
     dztrader::copy_string(rpt.strategy_id, dz_strategy_id(ctx_), true);
     rpt.seq = 5;
-    emit_struct(DZ_FRAME_ORDER_REPORT, rpt);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, rpt);
     EXPECT_EQ(nullptr, dz_next_event(ctx_));  // 仍按 W=5 过滤
 }
 
@@ -1279,30 +1283,30 @@ TEST_F(IngestWiringTest, GapCoverageToleratesDeletedPositionRow) {
     // 首帧 seq=9 (> W+1=6): gap [6,8] span=3。现存行 = orders 6,8 = 2 < 3。
     // 旧判定: 2 < 3 → 未覆盖 → 重试 10 次耗尽 → 触发帧放行 + orders 6,8 不回补 (缺条)。
     // 新判定: 该账户 MAX(seq)=8 ≥ 上界 8 → 覆盖 → orders 6,8 回补 + 触发帧 9 放行。
-    DzOrderReport trigger{};
+    dztrader::OrderReport trigger{};
     dztrader::copy_string(trigger.account_id, "CTP001", true);
     dztrader::copy_string(trigger.strategy_id, dz_strategy_id(ctx_), true);
     trigger.order_id = 900;
-    trigger.status = DZ_ORDER_ALL_TRADED;
+    trigger.status = dztrader::OrderStatus::AllTraded;
     trigger.seq = 9;
-    emit_struct(DZ_FRAME_ORDER_REPORT, trigger);
+    emit_struct(dztrader::FRAME_ORDER_REPORT, trigger);
 
     // 覆盖成功 (首查即覆盖, handle_gap 放行路径): 回补行 (orders 6,8) 先返回,
     // 触发帧 9 随后 (同 GapTriggersBackfillReplay 语义)。
     const void* f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(6u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     f = dz_next_event(ctx_);
     ASSERT_NE(f, nullptr);
-    EXPECT_EQ(DZ_FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
-    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<DzOrderReport>().seq);
+    EXPECT_EQ(dztrader::FRAME_ORDER_REPORT, FrameView(static_cast<const std::byte*>(f)).type());
+    EXPECT_EQ(9u, FrameView(static_cast<const std::byte*>(f)).payload<dztrader::OrderReport>().seq);
 
     EXPECT_EQ(nullptr, dz_next_event(ctx_));
 }

@@ -7,9 +7,9 @@
  * （require_non_empty_instance_id），以及 payload 含非法 UTF-8 字节时校验层原样透传
  * （UTF-8 清洗由 platform::sanitize_utf8_replace 单独负责，不在本校验层）。
  */
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/io/ext_inst_frame.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <gtest/gtest.h>
 
@@ -41,19 +41,20 @@ RawFrame build_ext_inst_frame(std::string_view instance_id,
     RawFrame frame;
     frame.bytes.assign(total, std::byte{0});
 
-    auto* hdr = reinterpret_cast<DzFrameHeader*>(frame.bytes.data());
+    auto* hdr = reinterpret_cast<dztrader::FrameHeader*>(frame.bytes.data());
     hdr->frame_size = frame_size.value_or(static_cast<uint32_t>(total));
-    hdr->frame_type = DZ_FRAME_UI_INPUT;
+    hdr->frame_type = dztrader::FRAME_UI_INPUT;
 
-    auto* ext = reinterpret_cast<DzExtInstFrameHeader*>(frame.bytes.data() + sizeof(DzFrameHeader));
+    auto* ext = reinterpret_cast<dztrader::ExtInstFrameHeader*>(frame.bytes.data() +
+                                                                sizeof(dztrader::FrameHeader));
     if (terminate_instance_id) {
-        const std::size_t id_len = std::min(instance_id.size(), sizeof(DzInstanceId) - 1);
+        const std::size_t id_len = std::min(instance_id.size(), sizeof(dztrader::InstanceId) - 1);
         if (id_len > 0) {
             std::memcpy(ext->instance_id, instance_id.data(), id_len);
         }
         ext->instance_id[id_len] = '\0';
     } else {
-        std::memset(ext->instance_id, 'x', sizeof(DzInstanceId));
+        std::memset(ext->instance_id, 'x', sizeof(dztrader::InstanceId));
     }
     ext->data_size = data_size.value_or(static_cast<uint32_t>(payload.size()));
     if (!payload.empty()) {
@@ -124,9 +125,9 @@ TEST(ExtInstFrameTest, RejectsFrameShorterThanExtOverhead) {
     // 仅帧头（无扩展头空间）
     {
         auto frame = build_ext_inst_frame("stg", "");
-        frame.bytes.resize(sizeof(DzFrameHeader));
-        reinterpret_cast<DzFrameHeader*>(frame.bytes.data())->frame_size =
-            static_cast<uint32_t>(sizeof(DzFrameHeader));
+        frame.bytes.resize(sizeof(dztrader::FrameHeader));
+        reinterpret_cast<dztrader::FrameHeader*>(frame.bytes.data())->frame_size =
+            static_cast<uint32_t>(sizeof(dztrader::FrameHeader));
         const auto check = check_ext_inst_frame(frame.bytes.data(), false);
         EXPECT_EQ(check.status, ExtInstFrameStatus::FrameTooShort);
     }
@@ -147,7 +148,7 @@ TEST(ExtInstFrameTest, RejectsInstanceIdWithoutTerminator) {
     for (const bool require_non_empty : {true, false}) {
         const auto check = check_ext_inst_frame(frame.bytes.data(), require_non_empty);
         EXPECT_EQ(check.status, ExtInstFrameStatus::InstanceIdNotTerminated);
-        EXPECT_EQ(check.instance_id_length, sizeof(DzInstanceId));
+        EXPECT_EQ(check.instance_id_length, sizeof(dztrader::InstanceId));
         EXPECT_NE(check.instance_id, nullptr);
         EXPECT_EQ(check.payload, nullptr);
     }

@@ -40,8 +40,8 @@
 #include <optional>
 #include <string>
 
-#include <dztrader/core/core_struct.h>  // DzOrderReq
-#include <dztrader/data_type.h>         // DzPriceType/DzVolume
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq
+#include <dztrader/types.h>             // dztrader::PriceType/dztrader::Volume
 
 namespace dztrader::ctp {
 
@@ -71,28 +71,29 @@ struct RiskContext {
     std::int32_t max_market_order_volume = 0;
 };
 
-/// 风控拒绝信息（与 SHM 帧的 `platform::DzRiskReject` 区分：此处用 `std::string` 便于日志）。
-/// `reason` 是**用户可读原因**（进 `ORDER_REPORT.remark` 与 `DZ_FRAME_TD_RISK_REJECT.reason`）。
-struct RiskReject {
+/// 风控拒绝信息（与 SHM 帧的 `platform::RiskReject` 区分：此处用 `std::string` 便于日志）。
+/// `reason` 是**用户可读原因**（进 `ORDER_REPORT.remark` 与
+/// `dztrader::FRAME_TD_RISK_REJECT.reason`）。
+struct RiskRejectInfo {
     std::string rule_name;  ///< 机读规则名（`price_tick` / `max_order_volume` / `max_order_value`）
     std::string reason;     ///< 用户可读原因（中文，与既有本地拒单文案同形）
 };
 
-/// 下单指令检查。通过返回 `nullopt`，拒绝返回 {@link RiskReject}。
+/// 下单指令检查。通过返回 `nullopt`，拒绝返回 {@link RiskRejectInfo}。
 ///
 /// 检查顺序 = 合规文档的条款顺序（tick → 手数 → 金额）；多规则同时违规时只报第一条，
 /// 因为拒单只发生一次、调用方只会展示一条原因。判据是「**超过**」而非「达到」：
 /// 恰好等于上限合法（交易所上限的语义是 ≤）。
 ///
-/// **检查对象是调用方提交的这笔委托**（`DzOrderReq.volume`），在 AUTO 拆 leg **之前**判定：
+/// **检查对象是调用方提交的这笔委托**（`dztrader::OrderReq.volume`），在 AUTO 拆 leg **之前**判定：
 /// 因此 AUTO 父单按父单手数检查（比逐 leg 更严；leg 量恒 ≤ 父单量，不存在「逐 leg 合法但
 /// 父单超限」被放过的情形）。这与「风控失败是策略、正确性失败是 bug」的分工一致——宁可
 /// 对拆单前的意图限流，也不让拆单后的报文绕过配置阈值。
 ///
 /// @note `noexcept`：热路径不抛异常。拒单文案含 `std::to_string`，仅在内存耗尽时终止进程
 ///   （与既有本地拒单路径同形态）。
-[[nodiscard]] std::optional<RiskReject> check_order_risk(const DzOrderReq& req,
-                                                         const RiskContext& ctx) noexcept;
+[[nodiscard]] std::optional<RiskRejectInfo> check_order_risk(const dztrader::OrderReq& req,
+                                                             const RiskContext& ctx) noexcept;
 
 }  // namespace dztrader::ctp
 

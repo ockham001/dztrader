@@ -5,7 +5,7 @@
 
 #include <dztrader/core/exception.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <filesystem>
 #include <string>
@@ -17,13 +17,13 @@ using namespace dztrader::db;
 namespace {
 
 template <typename Call>
-DzErrorCode code_of(Call&& call) {
+dztrader::ErrorCode code_of(Call&& call) {
     try {
         call();
     } catch (const dztrader::Exception& e) {
         return e.code();
     }
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
 std::string raw_string(const std::filesystem::path& path, const std::string& sql) {
@@ -58,7 +58,7 @@ class SqliteSessionTest : public ::testing::Test {
 protected:
     void SetUp() override {
         path_ = dztrader::test::unique_temp_path("dz_sqlite_session", "db");
-        database_ = Database::open(
+        database_ = DatabaseBackend::open(
             Config{.backend = "sqlite", .options = {{"path", path_.string()}}}, orders_schema());
         database_->migrate();
         session_ = database_->session();
@@ -70,7 +70,7 @@ protected:
     }
 
     std::filesystem::path path_;
-    std::unique_ptr<Database> database_;
+    std::unique_ptr<DatabaseBackend> database_;
     std::unique_ptr<Session> session_;
 };
 
@@ -150,7 +150,8 @@ TEST_F(SqliteSessionTest, InAndRangeFilters) {
 }
 
 TEST_F(SqliteSessionTest, UnknownCollectionMapsToQueryFailed) {
-    EXPECT_EQ(code_of([&] { (void)session_->find("no_such_collection"); }), DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(code_of([&] { (void)session_->find("no_such_collection"); }),
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 TEST_F(SqliteSessionTest, UnknownAggregateFieldMapsToQueryFailed) {
@@ -158,7 +159,7 @@ TEST_F(SqliteSessionTest, UnknownAggregateFieldMapsToQueryFailed) {
     aggregation.op = AggregateOp::Max;
     aggregation.field = "missing";
     EXPECT_EQ(code_of([&] { (void)session_->aggregate("session_orders", aggregation); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 TEST_F(SqliteSessionTest, UnknownGroupByFieldMapsToQueryFailed) {
@@ -166,7 +167,7 @@ TEST_F(SqliteSessionTest, UnknownGroupByFieldMapsToQueryFailed) {
     aggregation.op = AggregateOp::Count;
     aggregation.group_by = {"missing"};
     EXPECT_EQ(code_of([&] { (void)session_->aggregate("session_orders", aggregation); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 TEST_F(SqliteSessionTest, RealDeclaredColumnStoresIntegerAsReal) {
@@ -201,7 +202,7 @@ TEST(SqliteSessionStorageTypeTest, ReadsIntegerStorageInRealDeclaredColumn) {
             "    price INTEGER,"  // 与 schema 声明的 Float64 不同 -> INTEGER 存储
             "    seq INTEGER NOT NULL)");
     }
-    auto database = Database::open(
+    auto database = DatabaseBackend::open(
         Config{.backend = "sqlite", .options = {{"path", path.string()}}}, orders_schema());
     database->migrate();  // 表已存在: create_missing_collections 跳过建表
     auto session = database->session();

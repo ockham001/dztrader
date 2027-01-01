@@ -33,7 +33,7 @@ TEST_F(OrderIdMetaTest, OpenOrCreateInitializesOrderId) {
 }
 
 TEST_F(OrderIdMetaTest, OpenExistingPreservesOrderId) {
-    DzOrderId val = 0;
+    dztrader::OrderId val = 0;
     {
         auto meta = OrderIdMeta::open_or_create(name_, shm_dir_);
         (void)meta.generate();
@@ -51,9 +51,9 @@ TEST_F(OrderIdMetaTest, OpenExistingPreservesOrderId) {
 
 TEST_F(OrderIdMetaTest, GenerateIsMonotonic) {
     auto meta = OrderIdMeta::open_or_create(name_, shm_dir_);
-    DzOrderId prev = meta.generate();
+    dztrader::OrderId prev = meta.generate();
     for (int i = 0; i < 100; ++i) {
-        DzOrderId cur = meta.generate();
+        dztrader::OrderId cur = meta.generate();
         EXPECT_GT(cur, prev);
         prev = cur;
     }

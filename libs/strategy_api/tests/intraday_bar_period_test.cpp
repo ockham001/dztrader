@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -18,31 +19,31 @@ namespace {
 /// 覆盖：同桶多笔、09:04:59/10:14:59 等非整分钟时间点、10:00–10:15 与 10:30–11:00
 /// 两段、10:15/11:30/15:00 小节末端、13:30 午盘恢复。输入时刻用墙钟秒构造，期望边界
 /// 用交易日内秒常量手工推导，两侧不共享编码，避免断言与被测实现同义反复。
-std::vector<DzTick> matrix_tick_stream() {
-    constexpr DzTime clocks[] = {
-        9 * 3600,                  // 09:00:00
-        9 * 3600 + 3 * 60,         // 09:03:00
-        9 * 3600 + 4 * 60 + 59,    // 09:04:59
-        9 * 3600 + 15 * 60,        // 09:15:00
-        10 * 3600,                 // 10:00:00
-        10 * 3600 + 14 * 60 + 59,  // 10:14:59
-        10 * 3600 + 15 * 60,       // 10:15:00（早盘小节末端）
-        10 * 3600 + 30 * 60,       // 10:30:00（休息后恢复）
-        10 * 3600 + 45 * 60,       // 10:45:00
-        10 * 3600 + 59 * 60 + 59,  // 10:59:59
-        11 * 3600,                 // 11:00:00
-        11 * 3600 + 30 * 60,       // 11:30:00（早盘小节末端）
-        13 * 3600 + 30 * 60,       // 13:30:00（午盘恢复）
-        15 * 3600,                 // 15:00:00（日盘小节末端）
+std::vector<dztrader::Tick> matrix_tick_stream() {
+    constexpr dztrader::Time clocks[] = {
+        dztrader::Time{9 * 3600},                  // 09:00:00
+        dztrader::Time{9 * 3600 + 3 * 60},         // 09:03:00
+        dztrader::Time{9 * 3600 + 4 * 60 + 59},    // 09:04:59
+        dztrader::Time{9 * 3600 + 15 * 60},        // 09:15:00
+        dztrader::Time{10 * 3600},                 // 10:00:00
+        dztrader::Time{10 * 3600 + 14 * 60 + 59},  // 10:14:59
+        dztrader::Time{10 * 3600 + 15 * 60},       // 10:15:00（早盘小节末端）
+        dztrader::Time{10 * 3600 + 30 * 60},       // 10:30:00（休息后恢复）
+        dztrader::Time{10 * 3600 + 45 * 60},       // 10:45:00
+        dztrader::Time{10 * 3600 + 59 * 60 + 59},  // 10:59:59
+        dztrader::Time{11 * 3600},                 // 11:00:00
+        dztrader::Time{11 * 3600 + 30 * 60},       // 11:30:00（早盘小节末端）
+        dztrader::Time{13 * 3600 + 30 * 60},       // 13:30:00（午盘恢复）
+        dztrader::Time{15 * 3600},                 // 15:00:00（日盘小节末端）
     };
-    std::vector<DzTick> ticks;
+    std::vector<dztrader::Tick> ticks;
     ticks.reserve(std::size(clocks));
     int index = 0;
-    for (const DzTime clock : clocks) {
+    for (const dztrader::Time clock : clocks) {
         const int64_t volume = 10 * static_cast<int64_t>(index + 1);  // 当日累计成交量
-        ticks.push_back(make_tick(clock, 100.0 + static_cast<double>(index),
-                                  static_cast<DzVolume>(volume), static_cast<double>(volume),
-                                  static_cast<DzLargeVolume>(index + 1)));
+        ticks.push_back(make_tick(
+            clock, 100.0 + static_cast<double>(index), static_cast<dztrader::Volume>(volume),
+            static_cast<double>(volume), static_cast<dztrader::LargeVolume>(index + 1)));
         ++index;
     }
     return ticks;
@@ -97,13 +98,13 @@ std::vector<PeriodCase> period_cases() {
 /// @brief 多周期矩阵：1/3/5/15/60 分钟对同一 tick 流逐根断言 begin_sec 与 bar 数量
 TEST(IntradayBarPeriodMatrixTest, SameTickStreamProducesPeriodSpecificBoundaries) {
     const TradingSessionTable table = day_break_session_table();
-    const std::vector<DzTick> ticks = matrix_tick_stream();
+    const std::vector<dztrader::Tick> ticks = matrix_tick_stream();
 
     for (const PeriodCase& test_case : period_cases()) {
         SCOPED_TRACE(::testing::Message() << "period_sec=" << test_case.period_sec);
         RecordingSink sink;
         IntradayBarBuilder<RecordingSink> builder(table, test_case.period_sec, sink);
-        for (const DzTick& tick : ticks) {
+        for (const dztrader::Tick& tick : ticks) {
             builder.on_tick(tick);
         }
 
@@ -153,7 +154,7 @@ TEST_F(IntradayBarHourBreakTest, TicksOnBothSidesOfMorningBreakShareOneStitchedB
     ASSERT_TRUE(builder_.has_current_bar());
     const Bar& bar = builder_.current_bar();
     EXPECT_EQ(bar.begin_sec, TSEC_10_00);
-    EXPECT_EQ(bar.begin_clock(), 10 * 3600);  // 自然整点
+    EXPECT_EQ(bar.begin_clock(), (dztrader::Time{10 * 3600}));  // 自然整点
     EXPECT_EQ(bar.last_tick_sec, TSEC_11_00 - 1);
     EXPECT_EQ(bar.period_sec, 3600);
     EXPECT_DOUBLE_EQ(bar.open, 100.0);   // 第一段首笔
@@ -192,18 +193,18 @@ TEST(IntradayBarHourAlignmentTest, OneHourBarsAlignToNaturalWallClockHoursAcross
     RecordingSink sink;
     IntradayBarBuilder<RecordingSink> builder(table, 3600, sink);
 
-    constexpr DzTime clocks[] = {
-        21 * 3600 + 30 * 60,       // 21:30 夜盘
-        21 * 3600 + 59 * 60 + 59,  // 21:59:59
-        22 * 3600,                 // 22:00
-        23 * 3600 + 59 * 60 + 59,  // 23:59:59
-        0,                         // 次日 00:00
-        30 * 60,                   // 次日 00:30
-        2 * 3600 + 30 * 60,        // 次日 02:30（夜盘小节末端）
-        9 * 3600 + 30 * 60,        // 09:30（早盘小节开始）
-        10 * 3600 + 59 * 60 + 59,  // 10:59:59
+    constexpr dztrader::Time clocks[] = {
+        dztrader::Time{21 * 3600 + 30 * 60},       // 21:30 夜盘
+        dztrader::Time{21 * 3600 + 59 * 60 + 59},  // 21:59:59
+        dztrader::Time{22 * 3600},                 // 22:00
+        dztrader::Time{23 * 3600 + 59 * 60 + 59},  // 23:59:59
+        dztrader::Time{0},                         // 次日 00:00
+        dztrader::Time{30 * 60},                   // 次日 00:30
+        dztrader::Time{2 * 3600 + 30 * 60},        // 次日 02:30（夜盘小节末端）
+        dztrader::Time{9 * 3600 + 30 * 60},        // 09:30（早盘小节开始）
+        dztrader::Time{10 * 3600 + 59 * 60 + 59},  // 10:59:59
     };
-    for (const DzTime clock : clocks) {
+    for (const dztrader::Time clock : clocks) {
         builder.on_tick(make_tick(clock, 100.0, 1, 100.0, 1));
     }
 
@@ -217,8 +218,10 @@ TEST(IntradayBarHourAlignmentTest, OneHourBarsAlignToNaturalWallClockHoursAcross
         TSEC_09_00,             // 09:00（09:30 小节开始落在 09:00–10:00 桶内）
         TSEC_10_00,
     };
-    const DzTime expected_begin_clock[] = {
-        21 * 3600, 22 * 3600, 23 * 3600, 0, 2 * 3600, 9 * 3600, 10 * 3600,
+    const dztrader::Time expected_begin_clock[] = {
+        dztrader::Time{21 * 3600}, dztrader::Time{22 * 3600}, dztrader::Time{23 * 3600},
+        dztrader::Time{0},         dztrader::Time{2 * 3600},  dztrader::Time{9 * 3600},
+        dztrader::Time{10 * 3600},
     };
     ASSERT_EQ(bars.size(), std::size(expected_begin_clock));
     EXPECT_EQ(begin_secs(bars), expected_begin_sec);
@@ -246,8 +249,9 @@ TEST(IntradayBarAnchorGridTest, NonMinutePeriodStartsOnTradingDayAnchorGrid) {
     const std::vector<int32_t> expected_begin_sec = {TSEC_09_00, TSEC_09_00 + 1000};
     EXPECT_EQ(begin_secs(bars), expected_begin_sec);
     ASSERT_EQ(bars.size(), 2U);
-    EXPECT_EQ(bars[0].begin_clock(), 9 * 3600);                 // 18:00 锚点网格上 09:00:00
-    EXPECT_EQ(bars[1].begin_clock(), 9 * 3600 + 16 * 60 + 40);  // 09:16:40 边界 tick 归新 bar
+    EXPECT_EQ(bars[0].begin_clock(), (dztrader::Time{9 * 3600}));  // 18:00 锚点网格上 09:00:00
+    EXPECT_EQ(bars[1].begin_clock(),
+              (dztrader::Time{9 * 3600 + 16 * 60 + 40}));  // 09:16:40 边界 tick 归新 bar
     EXPECT_EQ(count_events(sink, EventKind::Close), 1);
     EXPECT_EQ(count_events(sink, EventKind::Update), 4);
 }

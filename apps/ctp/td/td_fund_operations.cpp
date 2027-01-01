@@ -202,7 +202,7 @@ void FundOperations::reset_state() {
 }
 
 // === 出入金（契约 td-account-ops「出入金」/ #932） ===
-std::string FundOperations::request_transfer(const platform::DzTransferReq& req) {
+std::string FundOperations::request_transfer(const platform::TransferReq& req) {
     if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
         // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
         SPDLOG_WARN(
@@ -271,7 +271,7 @@ std::string FundOperations::request_transfer(const platform::DzTransferReq& req)
     return {};
 }
 
-std::string FundOperations::request_bank_balance(const platform::DzBankBalanceReq& req) {
+std::string FundOperations::request_bank_balance(const platform::BankBalanceReq& req) {
     if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
         // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
         SPDLOG_WARN("td bank balance rejected | reason=not_ready account={} request_id={}",
@@ -394,7 +394,7 @@ void FundOperations::emit_transfer_failure(int32_t platform_request_id,
                                            double trade_amount,
                                            int error_id,
                                            const std::string& error_msg) {
-    platform::DzTransferRsp rec;
+    platform::TransferRsp rec;
     rec.account_id = account_id_;
     rec.request_id = platform_request_id;
     rec.trade_code = std::string(trade_code);
@@ -404,7 +404,7 @@ void FundOperations::emit_transfer_failure(int32_t platform_request_id,
     rec.transfer_status.clear();
     // RSP 无 CTP TradeTime：契约 time=-1 表示缺失/非法（0 会被误读为午夜）。
     rec.time = -1;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RSP, rec)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_TRANSFER_RSP, rec)) {
         SPDLOG_ERROR("td transfer rsp write failed | account={} trade_code={} request_id={}",
                      account_id_, trade_code, platform_request_id);
     }
@@ -414,7 +414,7 @@ void FundOperations::emit_transfer_failure(int32_t platform_request_id,
     if (notify_) {
         try {
             const std::string reason = result_failure_reason(error_msg, error_id);
-            notify_(DZ_NOTIFY_ERROR,
+            notify_(dztrader::NotifyLevel::Error,
                     transfer_failed_message(display_name(), trade_code, trade_amount, reason),
                     /*popup=*/false);
         } catch (const std::exception& e) {
@@ -569,7 +569,7 @@ void FundOperations::handle_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     }
     const std::string transfer_status =
         rt.TransferStatus == '\0' ? std::string() : std::string(1, rt.TransferStatus);
-    const int32_t time = parse_ctp_time(rt.TradeTime);
+    const int32_t time = parse_ctp_time(rt.TradeTime).seconds_since_midnight();
     // 去重键的 request_id 分量用解析出的平台编号（未关联/歧义时为 0），不得用 CTP 原始回显。
     if (transfer_result_is_duplicate(platform_request_id, trade_code, trade_amount, error_id,
                                      transfer_status, time)) {
@@ -580,7 +580,7 @@ void FundOperations::handle_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     }
     erase_transfer_pending(matched_ctp_id);
 
-    platform::DzTransferRsp rec;
+    platform::TransferRsp rec;
     rec.account_id = account_id_;
     rec.request_id = platform_request_id;
     rec.trade_code = trade_code;
@@ -589,7 +589,7 @@ void FundOperations::handle_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     rec.trade_amount = trade_amount;
     rec.transfer_status = transfer_status;
     rec.time = time;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RTN, rec)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_TRANSFER_RTN, rec)) {
         SPDLOG_ERROR("td transfer rtn write failed | account={} trade_code={} request_id={}",
                      account_id_, trade_code, platform_request_id);
     }
@@ -602,15 +602,15 @@ void FundOperations::handle_transfer_rtn(const CThostFtdcRspTransferField& rt) {
         try {
             if (error_id != 0) {
                 const std::string reason = result_failure_reason(error_msg, error_id);
-                notify_(DZ_NOTIFY_ERROR,
+                notify_(dztrader::NotifyLevel::Error,
                         transfer_failed_message(display_name(), trade_code, trade_amount, reason),
                         /*popup=*/false);
             } else if (transfer_status == "1") {
-                notify_(DZ_NOTIFY_WARN,
+                notify_(dztrader::NotifyLevel::Warn,
                         transfer_reversed_message(display_name(), trade_code, trade_amount),
                         /*popup=*/false);
             } else {
-                notify_(DZ_NOTIFY_INFO,
+                notify_(dztrader::NotifyLevel::Info,
                         transfer_success_message(display_name(), trade_code, trade_amount),
                         /*popup=*/false);
             }
@@ -637,7 +637,7 @@ bool FundOperations::bank_event_is_duplicate(const std::string& key) {
     return !bank_event_settled_.insert(key);
 }
 
-void FundOperations::notify_bank_event(DzNotifyLevel level,
+void FundOperations::notify_bank_event(dztrader::NotifyLevel level,
                                        const std::string& message,
                                        std::string_view event_name) {
     if (!notify_) {
@@ -676,7 +676,7 @@ void FundOperations::on_bank_transfer_rtn(std::string_view event_name,
     query_dirty_.transfer_serials = true;
     if (error_id != 0) {
         const std::string reason = result_failure_reason(error_msg, error_id);
-        notify_bank_event(DZ_NOTIFY_ERROR,
+        notify_bank_event(dztrader::NotifyLevel::Error,
                           bank_transfer_initiated_failed_message(
                               display_name(), direction_trade_code, trade_amount, reason),
                           event_name);
@@ -688,7 +688,7 @@ void FundOperations::on_bank_transfer_rtn(std::string_view event_name,
         return;
     }
     if (transfer_status == "1") {
-        notify_bank_event(DZ_NOTIFY_WARN,
+        notify_bank_event(dztrader::NotifyLevel::Warn,
                           bank_transfer_initiated_reversed_message(
                               display_name(), direction_trade_code, trade_amount),
                           event_name);
@@ -699,7 +699,7 @@ void FundOperations::on_bank_transfer_rtn(std::string_view event_name,
         return;
     }
     notify_bank_event(
-        DZ_NOTIFY_INFO,
+        dztrader::NotifyLevel::Info,
         bank_transfer_initiated_message(display_name(), direction_trade_code, trade_amount),
         event_name);
     SPDLOG_INFO(
@@ -726,7 +726,7 @@ void FundOperations::on_bank_repeal_rtn(std::string_view event_name,
     query_dirty_.transfer_serials = true;
     if (error_id != 0) {
         const std::string reason = result_failure_reason(error_msg, error_id);
-        notify_bank_event(DZ_NOTIFY_ERROR,
+        notify_bank_event(dztrader::NotifyLevel::Error,
                           transfer_repeal_failed_message(display_name(), direction_trade_code,
                                                          trade_amount, reason),
                           event_name);
@@ -736,7 +736,7 @@ void FundOperations::on_bank_repeal_rtn(std::string_view event_name,
             account_id_, event_name, trade_code, trade_amount, error_id, error_msg);
         return;
     }
-    notify_bank_event(DZ_NOTIFY_WARN,
+    notify_bank_event(dztrader::NotifyLevel::Warn,
                       transfer_reversed_message(display_name(), direction_trade_code, trade_amount),
                       event_name);
     SPDLOG_INFO("td bank repeal rtn | account={} event={} trade_code={} amount={} error_id={}",
@@ -772,7 +772,7 @@ void FundOperations::on_bank_manual_repeal_err(
     query_dirty_.transfer_serials = true;
     const std::string reason = result_failure_reason(error_msg, error_id);
     notify_bank_event(
-        DZ_NOTIFY_ERROR,
+        dztrader::NotifyLevel::Error,
         transfer_manual_repeal_failed_message(display_name(), direction_trade_code, amount, reason),
         event_name);
     SPDLOG_WARN(
@@ -870,7 +870,7 @@ void FundOperations::emit_bank_balance_rsp(int32_t platform_request_id,
                                            std::optional<double> bank_use_amount,
                                            std::optional<double> bank_fetch_amount,
                                            int32_t time) {
-    platform::DzBankBalanceRsp rec;
+    platform::BankBalanceRsp rec;
     rec.request_id = platform_request_id;
     rec.account_id = account_id_;
     rec.bank_id = std::string(bank_id);
@@ -881,7 +881,7 @@ void FundOperations::emit_bank_balance_rsp(int32_t platform_request_id,
     rec.error_id = error_id;
     rec.error_msg = error_msg;
     rec.time = time;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BANK_BALANCE_RSP, rec)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_BANK_BALANCE_RSP, rec)) {
         SPDLOG_ERROR("td bank balance rsp write failed | account={} request_id={} error_id={}",
                      account_id_, platform_request_id, error_id);
     }
@@ -978,7 +978,7 @@ void FundOperations::handle_rtn_bank_balance(const CThostFtdcNotifyQueryAccountF
         bank_use_amount = notify.BankUseAmount;
         bank_fetch_amount = notify.BankFetchAmount;
     }
-    const int32_t time = parse_ctp_time(notify.TradeTime);
+    const int32_t time = parse_ctp_time(notify.TradeTime).seconds_since_midnight();
     if (bank_balance_result_is_duplicate(platform_request_id, bank_id, bank_account, error_id,
                                          bank_use_amount, bank_fetch_amount, time)) {
         SPDLOG_INFO("td bank balance rtn duplicated | account={} request_id={} error_id={}",
@@ -1051,7 +1051,7 @@ void FundOperations::handle_err_rtn_bank_balance(
 
 // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
 
-std::string FundOperations::request_password_update(const platform::DzPasswordUpdateReq& req) {
+std::string FundOperations::request_password_update(const platform::PasswordUpdateReq& req) {
     if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
         // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
         SPDLOG_WARN(
@@ -1117,14 +1117,14 @@ void FundOperations::handle_password_update_result(const PendingPasswordUpdate& 
         error_id == 0
             ? std::string()
             : redact_password_update_secrets(error_msg, pending.old_password, pending.new_password);
-    platform::DzPasswordUpdateRsp rec;
+    platform::PasswordUpdateRsp rec;
     rec.account_id = account_id_;
     rec.password_type = pending.password_type;
     rec.error_id = error_id;
     rec.error_msg = safe_error_msg;
     rec.time = 0;  // CTP 无时间字段，恒 0（契约 td-account-ops）
     rec.request_id = pending.platform_request_id;
-    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rec)) {
+    if (!platform::write_ext_json(event_writer_, dztrader::FRAME_TD_PASSWORD_UPDATE_RSP, rec)) {
         SPDLOG_ERROR(
             "td password update rsp write failed | account={} password_type={} request_id={}",
             account_id_, pending.password_type, pending.platform_request_id);
@@ -1153,14 +1153,16 @@ void FundOperations::handle_password_update_result(const PendingPasswordUpdate& 
             if (!success) {
                 const std::string reason = result_failure_reason(rec.error_msg, error_id);
                 notify_(
-                    DZ_NOTIFY_ERROR,
+                    dztrader::NotifyLevel::Error,
                     password_update_failed_message(display_name(), pending.password_type, reason),
                     /*popup=*/false);
             } else if (pending.password_type == "U") {
-                notify_(DZ_NOTIFY_INFO, user_password_update_success_message(display_name()),
+                notify_(dztrader::NotifyLevel::Info,
+                        user_password_update_success_message(display_name()),
                         /*popup=*/false);
             } else {
-                notify_(DZ_NOTIFY_INFO, trading_password_update_success_message(display_name()),
+                notify_(dztrader::NotifyLevel::Info,
+                        trading_password_update_success_message(display_name()),
                         /*popup=*/false);
             }
         } catch (const std::exception& e) {

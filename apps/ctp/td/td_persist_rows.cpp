@@ -46,7 +46,7 @@ std::string build_order_ext(const OrderRecord& r) {
     }
     // #580: 父单语义与 leg 真实开平不同时（仅 AUTO 父单）才写这条。显式标志两者相同，
     // 多写一个键是纯冗余——未写（= 0 = AUTO 哨兵）时读端回落到 base.position_effect。
-    if (r.leg_position_effect != DZ_POSITION_EFFECT_AUTO) {
+    if (r.leg_position_effect != static_cast<int8_t>(dztrader::PositionEffect::Auto)) {
         ext[kOrderExtLegPositionEffect] = static_cast<int>(r.leg_position_effect);
     }
     // #583 / ADR 0067 决策 4: 多 leg 父单把**全部 leg** 写进数组（单值键只够主 leg）。
@@ -133,7 +133,7 @@ void bind_order(SQLite::Statement& stmt, const OrderRecord& r, std::string_view 
     stmt.bind(":volume", static_cast<int64_t>(r.base.volume));
     stmt.bind(":volume_traded", static_cast<int64_t>(r.base.volume_traded));
     stmt.bind(":remark", std::string(r.base.remark));
-    stmt.bind(":time", static_cast<int64_t>(r.base.time));
+    stmt.bind(":time", static_cast<int64_t>(r.base.time.seconds_since_midnight()));
     stmt.bind(":avg_price", r.base.avg_price);
     stmt.bind(":seq", static_cast<int64_t>(r.base.seq));
     stmt.bind(":gateway", std::string(gateway));
@@ -153,14 +153,14 @@ void bind_trade(SQLite::Statement& stmt, const TradeRecord& r, std::string_view 
     stmt.bind(":position_effect", static_cast<int64_t>(r.base.position_effect));
     stmt.bind(":price", r.base.price);
     stmt.bind(":volume", static_cast<int64_t>(r.base.volume));
-    stmt.bind(":time", static_cast<int64_t>(r.base.time));
+    stmt.bind(":time", static_cast<int64_t>(r.base.time.seconds_since_midnight()));
     stmt.bind(":seq", static_cast<int64_t>(r.base.seq));
     stmt.bind(":gateway", std::string(gateway));
     stmt.bind(":ext", build_trade_ext(r));  // #802: 成交结算三字段（空值不写键）
 }
 
 void bind_position(SQLite::Statement& stmt,
-                   const DzPositionInfo& r,
+                   const dztrader::PositionInfo& r,
                    std::string_view date,
                    std::string_view gateway) {
     stmt.bind(":account_id", std::string(r.account_id));
@@ -180,7 +180,7 @@ void bind_position(SQLite::Statement& stmt,
 }
 
 void bind_trading_account(SQLite::Statement& stmt,
-                          const DzTradingAccount& r,
+                          const dztrader::TradingAccount& r,
                           std::string_view date,
                           std::string_view gateway) {
     stmt.bind(":account_id", std::string(r.account_id));

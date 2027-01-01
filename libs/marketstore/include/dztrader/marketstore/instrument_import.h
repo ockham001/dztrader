@@ -138,7 +138,7 @@ struct InstrumentImportSummary {
 /// @param provider_gateway 提供商标识（`dzdp_<provider>`）：新增行与覆盖模式的 `gateway` 取值。
 ///        调用方必须传非空值——空值会让**本批所有会被写入的行**（新增 / 值有变化的更新）
 ///        按 `field_invalid`（字段 `gateway`）拒行；无变化的存量行不写库，也就不参与该校验
-/// @param import_date_days 导入执行日（`DzDate` 天数）：郑商所规范化「已到期」判定使用
+/// @param import_date_days 导入执行日（`dztrader::Date` 天数）：郑商所规范化「已到期」判定使用
 [[nodiscard]] InstrumentImportSummary plan_instrument_import(
     SQLite::Database& market_db,
     std::span<const InstrumentRecord> staged_rows,
@@ -162,7 +162,7 @@ struct InstrumentImportSummary {
     std::int32_t import_date_days);
 
 /// 读一行既有合约（未找到返回 `std::nullopt`）；列 → 字段的映射与暂存行读取共用同一份
-/// 表示层约定（B 类日期 TEXT `YYYY-MM-DD` ↔ `DzDate`、C 类 NULL ↔ 空/0）。
+/// 表示层约定（B 类日期 TEXT `YYYY-MM-DD` ↔ `dztrader::Date`、C 类 NULL ↔ 空/0）。
 [[nodiscard]] std::optional<InstrumentRecord> load_instrument(SQLite::Database& market_db,
                                                               std::string_view instrument_id);
 
@@ -174,7 +174,8 @@ struct InstrumentImportSummary {
 [[nodiscard]] std::vector<InstrumentRecord> load_import_staging_rows(sqlite3* platform_db,
                                                                      std::int64_t batch_id);
 
-/// 当前 UTC 日期（`DzDate` 天数）：调用方传给 `plan` / `apply` 的 `import_date_days` 默认值。
+/// 当前 UTC 日期（`dztrader::Date` 天数）：调用方传给 `plan` / `apply` 的 `import_date_days`
+/// 默认值。
 [[nodiscard]] std::int32_t instrument_import_today_days() noexcept;
 
 }  // namespace dztrader::marketstore

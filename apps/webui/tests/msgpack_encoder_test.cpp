@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 #include <msgpack.hpp>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -10,10 +10,10 @@
 using dztrader::webui::encode_tick_msgpack;
 
 TEST(MsgpackEncoderTest, EncodesTickWithFields) {
-    DzTick tick{};
+    dztrader::Tick tick{};
     std::strncpy(tick.instrument_id, "rb2510", sizeof(tick.instrument_id));
-    tick.date = 20000;
-    tick.time = 33000;
+    tick.date = dztrader::Date{20000};
+    tick.time = dztrader::Time{33000};
     tick.last_price = 3500.5;
     tick.volume = 100000;
     tick.subseconds = 500000;
@@ -79,7 +79,7 @@ TEST(MsgpackEncoderTest, EncodesTickWithFields) {
 }
 
 TEST(MsgpackEncoderTest, EncodesBoundaryValuesAndFullLengthInstrumentId) {
-    DzTick tick{};
+    dztrader::Tick tick{};
     // 满长 88 字节且无 NUL：fixed_to_string 必须读满 size，不得越界找 NUL
     const std::string full_id(88, 'X');
     std::memcpy(tick.instrument_id, full_id.data(), full_id.size());
@@ -133,7 +133,7 @@ TEST(MsgpackEncoderTest, EncodesBoundaryValuesAndFullLengthInstrumentId) {
 }
 
 TEST(MsgpackEncoderTest, PreservesNonAsciiInstrumentId) {
-    DzTick tick{};
+    dztrader::Tick tick{};
     const std::string id = "沪深300";
     std::memcpy(tick.instrument_id, id.data(), id.size());  // 其余字节为 0
     const std::string packed = encode_tick_msgpack(tick, 7);
@@ -143,7 +143,7 @@ TEST(MsgpackEncoderTest, PreservesNonAsciiInstrumentId) {
 }
 
 TEST(MsgpackEncoderTest, StripsTrailingNullsFromInstrumentId) {
-    DzTick tick{};
+    dztrader::Tick tick{};
     std::strncpy(tick.instrument_id, "IF2506", sizeof(tick.instrument_id));
     std::string packed = encode_tick_msgpack(tick, 1);
     const msgpack::object_handle oh = msgpack::unpack(packed.data(), packed.size());

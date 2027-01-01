@@ -30,8 +30,8 @@ struct TdTradeRowSeed {
     std::string strategy_id = "stg1";
     std::string instrument_id = "rb2601";
     std::string exchange_id = "SHFE";
-    int direction = 1;        ///< DzDirection（1 = Long）
-    int position_effect = 1;  ///< DzPositionEffect（1 = Open）
+    int direction = 1;        ///< dztrader::Direction（1 = Long）
+    int position_effect = 1;  ///< dztrader::PositionEffect（1 = Open）
     double price = 3500.0;
     int volume = 1;
     int time = 32400;  ///< 距午夜秒数

@@ -1,6 +1,6 @@
 #include "process_config.h"
 
-#include <dztrader/core/core_data_type.h>  // DZ_FRAME_RTN_PROCESS_CONFIG
+#include <dztrader/core/core_data_type.h>  // dztrader::FRAME_RTN_PROCESS_CONFIG
 
 #include <spdlog/spdlog.h>
 
@@ -125,7 +125,7 @@ void ProcessConfigStore::rtn_process_config() {
     // 始终全量镜像（契约 process），无 error 字段，无 instance_id（契约 process）
     try {
         const auto str = nlohmann::json(cfg_map_).dump();
-        if (!event_writer_.write_ext_frame(DZ_FRAME_RTN_PROCESS_CONFIG,
+        if (!event_writer_.write_ext_frame(dztrader::FRAME_RTN_PROCESS_CONFIG,
                                            reinterpret_cast<const std::byte*>(str.data()),
                                            static_cast<uint32_t>(str.size()))) {
             SPDLOG_ERROR("process config rtn write failed");

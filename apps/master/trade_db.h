@@ -7,17 +7,17 @@
 
 #include <cstdint>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/tdstore/trade_db.h>
 
 namespace dztrader::master {
 
 /// master 启动期交易库初始化结果（日志用；失败抛异常由调用方降级）
 struct TradeDbStartupResult {
-    tdstore::TradeDbInitReport init;   ///< 建库/重建报告
-    std::int64_t db_max_order_id = 0;  ///< 库内 orders MAX(order_id)
-    DzOrderId counter_before = 0;      ///< 播种前共享计数器值
-    DzOrderId counter_after = 0;       ///< 播种后共享计数器值
+    tdstore::TradeDbInitReport init;       ///< 建库/重建报告
+    std::int64_t db_max_order_id = 0;      ///< 库内 orders MAX(order_id)
+    dztrader::OrderId counter_before = 0;  ///< 播种前共享计数器值
+    dztrader::OrderId counter_after = 0;   ///< 播种后共享计数器值
 };
 
 /// 建库/重建 trade.db 并按库内 MAX(order_id) 播种共享 shm 计数器（幂等）。

@@ -6,7 +6,8 @@
 
 #include <ThostFtdcMdApi.h>
 
-#include <dztrader/data_type.h>
+#include <dztrader/date_time/date.h>
+#include <dztrader/types.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/spin_lock.h>
 #include <dztrader/shm/writer.h>
@@ -27,7 +28,7 @@ namespace dztrader::ctp {
 /// - 主线程消费事件队列, 并周期性调用 refresh_subscribers/prefetch_*/close_old_pages
 /// - 跨线程共享资源:
 ///   * md_writer_        : SPI 线程写, 主线程维护, 由 thread_lock_ 互斥保护
-///   * days_since_epoch_  : 仅 SPI 线程读写, 无需加锁 (依赖 CTP 单线程模型)
+///   * trading_day_      : 仅 SPI 线程读写, 无需加锁 (依赖 CTP 单线程模型)
 ///   * event_queue_       : 构造后不可变; push 由 SPI 线程独占 (单生产者)
 class MdSpi : public CThostFtdcMdSpi {
 public:
@@ -100,10 +101,10 @@ private:
     /// 内部 NullLock, 实际互斥完全依赖外部 thread_lock_。
     shm::SingleWriter md_writer_;
 
-    /// 当前交易日距纪元天数。仅 SPI 线程读写 (OnRspUserLogin 写,
+    /// 当前交易日。仅 SPI 线程读写 (OnRspUserLogin 写,
     /// OnRspUserLogout/OnRtnDepthMarketData 读)。 依赖 CTP MD API 单线程回调模型,
-    /// 无需加锁。主线程禁止直接读取。 初始值为 INT32_MIN 哨兵, 登录成功后更新为有效值。
-    DzDate days_since_epoch_ = std::numeric_limits<DzDate>::min();
+    /// 无需加锁。主线程禁止直接读取。 初始值为 Date::INVALID, 登录成功后更新为有效值。
+    dztrader::Date trading_day_ = dztrader::Date::INVALID;
 
     /// 事件队列 (SPSC, 构造后不可变)。SPI 线程单生产者 push, 主线程单消费者 pop/wait。
     MdSpscQueuePtr event_queue_;

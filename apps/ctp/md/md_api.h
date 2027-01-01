@@ -107,7 +107,7 @@ public:
     ~MdApi();
 
     /// 主循环入口。首次调用时执行初始化 (started_ 标志), 之后循环处理帧/事件/定时器,
-    /// 直到收到 DZ_FRAME_SHUTDOWN 或异常。阻塞调用。
+    /// 直到收到 dztrader::FRAME_SHUTDOWN 或异常。阻塞调用。
     void run();
 
     /// 设置 --recover 标志: 启动时若在会话区间内则立即补登
@@ -132,22 +132,23 @@ private:
     bool is_addressed_to_me(const shm::FrameView& view) const {
         return strcmp(view.ext_inst_id(), name_.c_str()) == 0;
     }
-    /// 处理 DZ_FRAME_SET_LOG_CONFIG (decode -> set_log_config -> rtn)
+    /// 处理 dztrader::FRAME_SET_LOG_CONFIG (decode -> set_log_config -> rtn)
     void handle_set_log_config(const shm::FrameView& view);
-    /// 处理 DZ_FRAME_SET_MD_SHM_CONFIG (decode -> set_shm_config -> rtn -> 重排维护定时器)
+    /// 处理 dztrader::FRAME_SET_MD_SHM_CONFIG (decode -> set_shm_config -> rtn -> 重排维护定时器)
     void handle_set_md_shm_config(const shm::FrameView& view);
-    /// 处理 DZ_FRAME_SET_AUTO_LOGIN (decode -> set_auto_login -> rtn, 失败 notify_ui + rtn 旧值)
+    /// 处理 dztrader::FRAME_SET_AUTO_LOGIN (decode -> set_auto_login -> rtn, 失败 notify_ui + rtn
+    /// 旧值)
     void handle_set_auto_login(const shm::FrameView& view);
-    /// 处理 DZ_FRAME_SET_MD_CONFIG (decode -> apply_config_change, 失败 catch+上报)
+    /// 处理 dztrader::FRAME_SET_MD_CONFIG (decode -> apply_config_change, 失败 catch+上报)
     void handle_set_md_config(const shm::FrameView& view);
-    /// 处理 DZ_FRAME_QUERY_MD_SUBSCRIPTIONS (两种模式: unsuccessful / instruments 列表)
+    /// 处理 dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS (两种模式: unsuccessful / instruments 列表)
     void handle_query_md_subscriptions(const shm::FrameView& view);
-    /// 处理 DZ_FRAME_REQUEST_MD_SUBSCRIBE (Subscribe/Unsubscribe/UnsubscribeAll)
+    /// 处理 dztrader::FRAME_REQUEST_MD_SUBSCRIBE (Subscribe/Unsubscribe/UnsubscribeAll)
     void handle_subscribe_req(const shm::FrameView& view);
-    /// 事件通道预加载: 收到 DZ_FRAME_PRELOAD_EVENT_SHM 广播后随机延迟 0-5s 执行三件套
-    void schedule_event_shm_preload(const DzShmPreload& params);
+    /// 事件通道预加载: 收到 dztrader::FRAME_PRELOAD_EVENT_SHM 广播后随机延迟 0-5s 执行三件套
+    void schedule_event_shm_preload(const dztrader::ShmPreload& params);
     /// 事件通道预加载定时器回调: 对 reader_ + event_writer_ 执行三件套
-    void on_event_shm_timer(const DzShmPreload& params);
+    void on_event_shm_timer(const dztrader::ShmPreload& params);
 
     /// 行情数据通道自管理: 排定周期定时器
     void schedule_md_shm_maintenance();
@@ -157,12 +158,12 @@ private:
     /// 行情数据通道维护定时器回调: 对 spi_ 执行三件套 + 通知
     void on_md_shm_timer();
 
-    /// 广播行情数据通道预加载参数 (通过事件通道发 DZ_FRAME_PRELOAD_MD_SHM 帧, 带本进程 instance_id)
-    /// 订阅了本行情源的进程收到后预加载对应 md 通道的 reader
-    void broadcast_md_preload(const DzShmPreload& params);
+    /// 广播行情数据通道预加载参数 (通过事件通道发 dztrader::FRAME_PRELOAD_MD_SHM 帧, 带本进程
+    /// instance_id) 订阅了本行情源的进程收到后预加载对应 md 通道的 reader
+    void broadcast_md_preload(const dztrader::ShmPreload& params);
     /// 取消登录超时定时器 (若挂起), 并置 0。幂等。
     void cancel_login_timer();
-    /// 处理 DZ_FRAME_SHUTDOWN 帧: 设置 running_=false, 让 run() 退出
+    /// 处理 dztrader::FRAME_SHUTDOWN 帧: 设置 running_=false, 让 run() 退出
     void handle_shutdown();
     /// 推送网关状态 (RTN_MD_STATUS): 契约 md-status 全量字段（含 last_error 失败原因）
     /// 内部先同步订阅统计 (set_subscription_stats)，再构造 JSON 发送。
@@ -195,7 +196,7 @@ private:
 
     /// 上报完整快照: 推 RTN_MD_CONFIG (脱敏) + RTN_LOG_CONFIG
     /// + RTN_MD_SHM_CONFIG + RTN_MD_STATUS + RTN_PROGRESS。
-    /// 由 run() 启动时和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发
+    /// 由 run() 启动时和 dztrader::FRAME_QUERY_FULL_SNAPSHOT 帧触发
     void report_full_snapshot();
 
     /// 上报当前配置到 UI (RTN_MD_CONFIG)。
@@ -203,11 +204,11 @@ private:
     /// NOTIFY_UI 传达。
     void report_config();
 
-    /// 上报当前日志配置: 推 DZ_FRAME_RTN_LOG_CONFIG
+    /// 上报当前日志配置: 推 dztrader::FRAME_RTN_LOG_CONFIG
     void report_log_config();
-    /// 上报当前 SHM 通道配置: 推 DZ_FRAME_RTN_MD_SHM_CONFIG
+    /// 上报当前 SHM 通道配置: 推 dztrader::FRAME_RTN_MD_SHM_CONFIG
     void report_md_shm_config();
-    /// 上报当前自动登录/登出排程: 推 DZ_FRAME_RTN_AUTO_LOGIN
+    /// 上报当前自动登录/登出排程: 推 dztrader::FRAME_RTN_AUTO_LOGIN
     void report_auto_login();
 
     /// 在 ctp_md_config_.config().brokers 中查找 current_broker_name 对应的 broker。
@@ -229,7 +230,8 @@ private:
             (this->*handler)(*rsp);
         } catch (const dztrader::Exception& e) {
             SPDLOG_ERROR("dispatch failed | type={} code={} error=\"{}\"",
-                         magic_enum::enum_name(event.type), e.code(), e.what());
+                         magic_enum::enum_name(event.type), static_cast<int32_t>(e.code()),
+                         e.what());
         } catch (const std::exception& e) {
             SPDLOG_ERROR("dispatch failed | type={} error=\"{}\"",
                          magic_enum::enum_name(event.type), e.what());

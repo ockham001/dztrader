@@ -20,7 +20,7 @@
 
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "shm_frame_reader.h"
 #include "td_scenario_fixture.h"
@@ -36,11 +36,11 @@ using test::TdScenarioFixture;
 
 class TdBankBalanceTest : public TdScenarioFixture {
 protected:
-    platform::DzBankBalanceReq make_req(int32_t request_id,
-                                        const std::string& bank_id = "1",
-                                        const std::string& bank_account = "6222020300112233",
-                                        const std::string& currency_id = "CNY") const {
-        platform::DzBankBalanceReq req;
+    platform::BankBalanceReq make_req(int32_t request_id,
+                                      const std::string& bank_id = "1",
+                                      const std::string& bank_account = "6222020300112233",
+                                      const std::string& currency_id = "CNY") const {
+        platform::BankBalanceReq req;
         req.request_id = request_id;
         req.account_id = "acc1";
         req.bank_id = bank_id;
@@ -92,7 +92,7 @@ protected:
         std::vector<nlohmann::json> out;
         for (const auto& frame : frames_) {
             const shm::FrameView view{frame.get()};
-            if (view.type() != DZ_FRAME_TD_BANK_BALANCE_RSP) {
+            if (view.type() != dztrader::FRAME_TD_BANK_BALANCE_RSP) {
                 continue;
             }
             const auto* data = view.ext_payload();

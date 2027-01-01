@@ -8,7 +8,7 @@
 #include <dztrader/platform/process.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -216,14 +216,15 @@ void LogicalPositionService::after_sync_cleanup() {
 
 std::optional<platform::LogicalPositionEntry> parse_logical_position_frame(
     const shm::FrameView& view) {
-    constexpr std::size_t kMinFrameSize = sizeof(DzFrameHeader) + sizeof(DzLogicalPosition);
+    constexpr std::size_t kMinFrameSize =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::LogicalPosition);
     if (view.frame_size() < kMinFrameSize) {
         SPDLOG_WARN("logical position frame rejected | reason=short_payload frame_size={}",
                     view.frame_size());
         return std::nullopt;
     }
-    DzLogicalPosition pos;
-    std::memcpy(&pos, &view.payload<DzLogicalPosition>(), sizeof(pos));
+    dztrader::LogicalPosition pos;
+    std::memcpy(&pos, &view.payload<dztrader::LogicalPosition>(), sizeof(pos));
     platform::LogicalPositionEntry entry;
     entry.strategy_id = bounded_field(pos.strategy_id, sizeof(pos.strategy_id));
     entry.account_id = bounded_field(pos.account_id, sizeof(pos.account_id));
@@ -239,7 +240,7 @@ void register_logical_position_routes(FrameRouter& router,
     }
     const auto poster = router.poster();
     router.register_raw(
-        DZ_FRAME_SET_LOGICAL_POSITION, [service, poster](const shm::FrameView& view) {
+        dztrader::FRAME_SET_LOGICAL_POSITION, [service, poster](const shm::FrameView& view) {
             try {
                 auto entry = parse_logical_position_frame(view);
                 if (!entry.has_value()) {
@@ -253,7 +254,7 @@ void register_logical_position_routes(FrameRouter& router,
             }
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_LOGICAL_POSITIONS, false,
+        dztrader::FRAME_RTN_LOGICAL_POSITIONS, false,
         [service](const std::string&, const nlohmann::json& payload) {
             service->on_rtn_logical_positions(payload);
         });

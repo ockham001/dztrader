@@ -12,7 +12,7 @@
 
 namespace db_test {
 
-using Factory = std::function<std::unique_ptr<dztrader::db::Database>(
+using Factory = std::function<std::unique_ptr<dztrader::db::DatabaseBackend>(
     const std::filesystem::path&, std::span<const dztrader::db::ResourceSchema>)>;
 
 /// 用例收尾钩子：sqlite 为空表示按 path 删文件；mysql 用 path.stem() 推导库名并 DROP

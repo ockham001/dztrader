@@ -27,7 +27,7 @@
 #include <dztrader/core/core_struct.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/order_id_meta.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -180,17 +180,19 @@ protected:
     /// 从真通道读第一帧 `TD_ORDER_REQ` 并解码 payload（basic 帧，无 instance_id）。
     struct CapturedOrder {
         bool found = false;
-        DzOrderReq payload{};
+        dztrader::OrderReq payload{};
     };
     CapturedOrder capture_order_frame() {
         CapturedOrder out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_ORDER_REQ) {
+            if (view.type() != dztrader::FRAME_TD_ORDER_REQ) {
                 continue;
             }
-            EXPECT_GE(view.frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderReq));
-            std::memcpy(&out.payload, &view.payload<DzOrderReq>(), sizeof(DzOrderReq));
+            EXPECT_GE(view.frame_size(),
+                      sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderReq));
+            std::memcpy(&out.payload, &view.payload<dztrader::OrderReq>(),
+                        sizeof(dztrader::OrderReq));
             out.found = true;
             break;
         }
@@ -212,21 +214,21 @@ TEST_F(TdPlaceOrderControllerTest, DispatchesOrderFrameAndReturnsOrderId) {
     const auto body = parse_body(resp);
     EXPECT_TRUE(body.at("ok").get<bool>());
     ASSERT_TRUE(body.contains("order_id"));
-    const auto order_id = body.at("order_id").get<DzOrderId>();
+    const auto order_id = body.at("order_id").get<dztrader::OrderId>();
 
-    // 契约 td-order：basic 帧，payload = DzOrderReq，字段与请求一致。
+    // 契约 td-order：basic 帧，payload = dztrader::OrderReq，字段与请求一致。
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.payload.order_id, order_id);
     EXPECT_STREQ(frame.payload.account_id, "acc_a");
     EXPECT_STREQ(frame.payload.instrument_id, "rb2601");
-    EXPECT_EQ(frame.payload.direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(frame.payload.position_effect, DZ_POSITION_EFFECT_OPEN);
-    EXPECT_EQ(frame.payload.price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(frame.payload.direction, dztrader::Direction::Long);
+    EXPECT_EQ(frame.payload.position_effect, dztrader::PositionEffect::Open);
+    EXPECT_EQ(frame.payload.price_type, dztrader::PriceType::Limit);
     EXPECT_DOUBLE_EQ(frame.payload.price, 3512.5);
     EXPECT_EQ(frame.payload.volume, 2);
     // 缺省策略标识 → 保留值 /manual（契约 rest §2.9.12）
-    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(frame.payload.strategy_id, dztrader::platform::STRATEGY_ID_MANUAL);
     // 备注不映射（产品明确不要备注字段）
     EXPECT_STREQ(frame.payload.remark, "");
 }
@@ -258,7 +260,7 @@ TEST_F(TdPlaceOrderControllerTest, EmptyStrategyIdNormalizesToExternalForHistori
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
-    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_STREQ(frame.payload.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 // ============================================================================
@@ -277,12 +279,12 @@ TEST_F(TdPlaceOrderControllerTest, ExplicitManualStrategyIdIsAcceptedAsReservedV
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
-    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(frame.payload.strategy_id, dztrader::platform::STRATEGY_ID_MANUAL);
 }
 
 TEST_F(TdPlaceOrderControllerTest, LegalUnregisteredStrategyIdsAreWrittenVerbatim) {
     prime_ready_account();
-    const std::string max_length_id(63, 'a');  // DzStrategyId 容量 64 → 63 字节合法
+    const std::string max_length_id(63, 'a');  // dztrader::StrategyId 容量 64 → 63 字节合法
     const std::string cases[] = {"stg_demo", "Alpha-2", "stg.demo-2", max_length_id, "stg.foo"};
     for (const auto& strategy_id : cases) {
         SCOPED_TRACE("strategy_id=" + strategy_id);
@@ -493,8 +495,8 @@ TEST_F(TdPlaceOrderControllerTest, ShortAndCloseVariantsMapToFrameEnums) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
-    EXPECT_EQ(frame.payload.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(frame.payload.position_effect, DZ_POSITION_EFFECT_CLOSE_TODAY);
+    EXPECT_EQ(frame.payload.direction, dztrader::Direction::Short);
+    EXPECT_EQ(frame.payload.position_effect, dztrader::PositionEffect::CloseToday);
 }
 
 // 契约 rest §2.9.12 预检 4：order_id 来自跨进程共享计数器（不是本地自增）。
@@ -509,17 +511,19 @@ TEST_F(TdPlaceOrderControllerTest, OrderIdComesFromSharedCounter) {
 
     ASSERT_NE(resp, nullptr);
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
-    const auto order_id = parse_body(resp).at("order_id").get<DzOrderId>();
+    const auto order_id = parse_body(resp).at("order_id").get<dztrader::OrderId>();
     EXPECT_GE(order_id, 10001);
 }
 
 TEST_F(TdPlaceOrderControllerTest, ConsecutiveOrdersGetDistinctAscendingIds) {
     prime_ready_account();
 
-    const auto first =
-        parse_body(invoke(req_with_body("admin", valid_body()))).at("order_id").get<DzOrderId>();
-    const auto second =
-        parse_body(invoke(req_with_body("admin", valid_body()))).at("order_id").get<DzOrderId>();
+    const auto first = parse_body(invoke(req_with_body("admin", valid_body())))
+                           .at("order_id")
+                           .get<dztrader::OrderId>();
+    const auto second = parse_body(invoke(req_with_body("admin", valid_body())))
+                            .at("order_id")
+                            .get<dztrader::OrderId>();
 
     EXPECT_LT(first, second);
 }
@@ -651,12 +655,12 @@ TEST_F(TdPlaceOrderControllerTest, NonFinitePriceReturns400) {
 
 TEST_F(TdPlaceOrderControllerTest, OverlongStringsReturn400WithoutTruncation) {
     prime_ready_account();
-    // 超出 DzInstrumentId（88）/ DzAccountId（32）容量 → 400 不带 code，
+    // 超出 dztrader::InstrumentId（88）/ dztrader::AccountId（32）容量 → 400 不带 code，
     // **不得静默截断**（截断会静默改掉合约或账户）。
     // strategy_id 超长（>63）走 invalid_strategy_id 语义错误，见下条用例。
     const std::pair<const char*, std::string> cases[] = {
-        {"instrument_id", std::string(sizeof(DzInstrumentId), 'x')},
-        {"account_id", std::string(sizeof(DzAccountId), 'x')},
+        {"instrument_id", std::string(sizeof(dztrader::InstrumentId), 'x')},
+        {"account_id", std::string(sizeof(dztrader::AccountId), 'x')},
     };
     for (const auto& [field, value] : cases) {
         SCOPED_TRACE(std::string("field=") + field);
@@ -675,7 +679,7 @@ TEST_F(TdPlaceOrderControllerTest, OverlongStringsReturn400WithoutTruncation) {
 TEST_F(TdPlaceOrderControllerTest, OverlongStrategyIdReturnsInvalidStrategyId) {
     prime_ready_account();
     auto body = valid_body();
-    body["strategy_id"] = std::string(sizeof(DzStrategyId), 'a');  // 64 字节
+    body["strategy_id"] = std::string(sizeof(dztrader::StrategyId), 'a');  // 64 字节
     expect_invalid_strategy_id(body);
 }
 

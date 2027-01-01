@@ -9,10 +9,10 @@
  *      库何时打开由 `market_session()` 决定——首次访问行情域时懒打开，打开失败逐句柄记住
  *      （重试要新开句柄或重启进程）。**没有进程级缓存**：一个线程的失败不会让其它线程
  *      永久降级，这是 #650 删掉旧 `PlatformDbCache` 的原因；
- *   2. **换算**：DB 存墙钟秒（`0..86399`）→ SDK `bar::TradingSession` 的交易日内秒
+ *   2. **换算**：DB 存墙钟秒（`0..86399`）→ SDK `dztrader::TradingSession` 的交易日内秒
  *      （18:00 锚点，`bar::TradingTime::from_clock`，全仓唯一换算函数）；
  *   3. **校验并整形**：按交易日内秒排序、推导竞价窗口的 `session_index`、用
- *      `bar::TradingSessionTable::valid()` 判非法数据（非法 → `INVALID` 降级，不 crash）。
+ *      `dztrader::TradingSessionTable::valid()` 判非法数据（非法 → `INVALID` 降级，不 crash）。
  *
  * 三级查找（ADR 0071 决策 6）也在这里：品种级 `key_type='product'` 优先，未命中再按
  * 交易所级 `key_type='exchange'` 兜底。查找落在读端而非存储层，是因为只有读端拿得到
@@ -24,12 +24,11 @@
 #include <dztrader/bar/types.h>
 #include <dztrader/core/last_error.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/trading_sessions.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,15 +40,11 @@
 namespace dztrader {
 namespace {
 
-// POD 与 C++ 表容量必须一致：C API 结构体是 ABI，容量改了这里直接编译失败。
-static_assert(DZ_MAX_TRADING_SESSIONS == bar::TradingSessionTable::MAX_SESSIONS);
-static_assert(DZ_MAX_AUCTION_WINDOWS == bar::TradingSessionTable::MAX_AUCTIONS);
-// 三处容量定义必须一致：marketstore 的种子/读取结构、C ABI POD、SDK bar POD。
-// 改任一处而漏改其它处会静默截断（种子行数超出 POD 容量时数据被丢，而不是报错）。
-static_assert(marketstore::kMaxSessions == DZ_MAX_TRADING_SESSIONS);
-static_assert(marketstore::kMaxAuctionWindows == DZ_MAX_AUCTION_WINDOWS);
-static_assert(DZ_AUCTION_OPEN == static_cast<std::int32_t>(bar::AuctionKind::Open));
-static_assert(DZ_AUCTION_CLOSE == static_cast<std::int32_t>(bar::AuctionKind::Close));
+// 两处容量定义必须一致：marketstore 的种子/读取结构、SDK 公开表 POD（C ABI 与 bar
+// 组件共用同一类型）。 改任一处而漏改其它处会静默截断（种子行数超出 POD
+// 容量时数据被丢，而不是报错）。
+static_assert(marketstore::kMaxSessions == dztrader::TradingSessionTable::MAX_SESSIONS);
+static_assert(marketstore::kMaxAuctionWindows == dztrader::TradingSessionTable::MAX_AUCTIONS);
 
 constexpr std::int32_t kMaxTradingSec = bar::MAX_TRADING_SEC;
 
@@ -85,10 +80,10 @@ bool key_exists(db::Session& session, std::string_view key, std::string_view key
 }
 
 /// 按列名取列下标（**不按位置**：声明序变化时位置取值会静默读错列，列名不会）。
-std::size_t require_column(const db::ResultSet& result, std::string_view name) {
+std::size_t require_column(const db::QueryResult& result, std::string_view name) {
     const std::optional<std::size_t> index = result.column_index(name);
     if (!index.has_value()) {
-        throw Exception(DZ_EC_INTERNAL, "market session column missing | column={}",
+        throw Exception(dztrader::ErrorCode::Internal, "market session column missing | column={}",
                         std::string(name));
     }
     return *index;
@@ -98,7 +93,7 @@ std::size_t require_column(const db::ResultSet& result, std::string_view name) {
 void load_key_rows(db::Session& session, std::string_view key, SessionRows* rows) {
     db::Filter segment_filter;
     segment_filter.add(db::filters::eq("key", std::string(key)));
-    const db::ResultSet segments = session.find(
+    const db::QueryResult segments = session.find(
         std::string(marketstore::kTradingSessionSegmentsTable), segment_filter,
         db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}, .offset = 0, .limit = -1});
     const std::size_t segment_begin = require_column(segments, "begin_sec");
@@ -113,7 +108,7 @@ void load_key_rows(db::Session& session, std::string_view key, SessionRows* rows
 
     db::Filter auction_filter;
     auction_filter.add(db::filters::eq("key", std::string(key)));
-    const db::ResultSet auctions = session.find(
+    const db::QueryResult auctions = session.find(
         std::string(marketstore::kAuctionWindowsTable), auction_filter,
         db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}, .offset = 0, .limit = -1});
     const std::size_t kind = require_column(auctions, "kind");
@@ -160,7 +155,7 @@ bool convert_clock_sec(std::int32_t clock_sec, std::int32_t* tsec) noexcept {
     if (clock_sec < 0 || clock_sec > kMaxTradingSec) {
         return false;
     }
-    *tsec = bar::TradingTime::from_clock(clock_sec);
+    *tsec = bar::TradingTime::from_clock(Time{clock_sec});
     return true;
 }
 
@@ -171,23 +166,21 @@ bool convert_clock_sec(std::int32_t clock_sec, std::int32_t* tsec) noexcept {
  * `TradingSessionTable::valid()`（单一真相源），本函数只补它看不到的两件事：DB 原始值域与
  * 竞价窗口的 `session_index` 归属推导。
  */
-bool build_session_table(const SessionRows& raw,
-                         bar::TradingSessionTable* table,
-                         std::string* error) {
+bool build_session_table(const SessionRows& raw, TradingSessionTable* table, std::string* error) {
     if (raw.sessions.empty()) {
         *error = "trading session table has no segments | reason=empty";
         return false;
     }
-    if (raw.sessions.size() > static_cast<std::size_t>(bar::TradingSessionTable::MAX_SESSIONS) ||
-        raw.auctions.size() > static_cast<std::size_t>(bar::TradingSessionTable::MAX_AUCTIONS)) {
+    if (raw.sessions.size() > static_cast<std::size_t>(TradingSessionTable::MAX_SESSIONS) ||
+        raw.auctions.size() > static_cast<std::size_t>(TradingSessionTable::MAX_AUCTIONS)) {
         *error = "trading session table over capacity | reason=too_many_rows";
         return false;
     }
 
-    std::vector<bar::TradingSession> sessions;
+    std::vector<TradingSession> sessions;
     sessions.reserve(raw.sessions.size());
     for (const SegmentRow& row : raw.sessions) {
-        bar::TradingSession session{};
+        TradingSession session{};
         if (!convert_clock_sec(row.begin_sec, &session.begin_sec) ||
             !convert_clock_sec(row.end_sec, &session.end_sec)) {
             *error = "trading session segment out of range | reason=bad_sec";
@@ -202,12 +195,12 @@ bool build_session_table(const SessionRows& raw,
         sessions.push_back(session);
     }
     std::sort(sessions.begin(), sessions.end(),
-              [](const bar::TradingSession& lhs, const bar::TradingSession& rhs) {
+              [](const TradingSession& lhs, const TradingSession& rhs) {
                   return lhs.begin_sec < rhs.begin_sec;
               });
 
     struct RawAuction {
-        bar::AuctionKind kind = bar::AuctionKind::Open;
+        AuctionKind kind = AuctionKind::Open;
         std::int32_t begin_sec = 0;
         std::int32_t end_sec = 0;
         std::int32_t session_index = -1;
@@ -217,9 +210,9 @@ bool build_session_table(const SessionRows& raw,
     for (const AuctionRow& row : raw.auctions) {
         RawAuction auction;
         if (row.kind == marketstore::kAuctionKindOpen) {
-            auction.kind = bar::AuctionKind::Open;
+            auction.kind = AuctionKind::Open;
         } else if (row.kind == marketstore::kAuctionKindClose) {
-            auction.kind = bar::AuctionKind::Close;
+            auction.kind = AuctionKind::Close;
         } else {
             *error = "auction window kind invalid | reason=unknown_kind";
             return false;
@@ -243,7 +236,7 @@ bool build_session_table(const SessionRows& raw,
     //   Open  = 结束时间之后的第一张小节（竞价 tick 归其后小节首根，ADR 0031 决策 5）；
     //   Close = 完全包住窗口的那张小节（收盘竞价按小节内普通 tick 处理，ADR 0032 决策 5）。
     for (RawAuction& auction : auctions) {
-        if (auction.kind == bar::AuctionKind::Open) {
+        if (auction.kind == AuctionKind::Open) {
             for (std::size_t i = 0; i < sessions.size(); ++i) {
                 if (sessions[i].begin_sec > auction.end_sec) {
                     auction.session_index = static_cast<std::int32_t>(i);
@@ -265,14 +258,14 @@ bool build_session_table(const SessionRows& raw,
         }
     }
 
-    bar::TradingSessionTable built{};
+    TradingSessionTable built{};
     built.session_count = static_cast<std::int32_t>(sessions.size());
     for (std::size_t i = 0; i < sessions.size(); ++i) {
         built.sessions[i] = sessions[i];
     }
     built.auction_count = static_cast<std::int32_t>(auctions.size());
     for (std::size_t i = 0; i < auctions.size(); ++i) {
-        built.auctions[i] = bar::AuctionWindow{
+        built.auctions[i] = AuctionWindow{
             .kind = auctions[i].kind,
             .session_index = auctions[i].session_index,
             .begin_sec = auctions[i].begin_sec,
@@ -288,7 +281,7 @@ bool build_session_table(const SessionRows& raw,
     return true;
 }
 
-void fill_c_table(const bar::TradingSessionTable& table, DzTradingSessionTable* out) {
+void fill_c_table(const TradingSessionTable& table, dztrader::TradingSessionTable* out) {
     out->session_count = table.session_count;
     for (std::int32_t i = 0; i < table.session_count; ++i) {
         out->sessions[i].begin_sec = table.sessions[i].begin_sec;
@@ -296,7 +289,7 @@ void fill_c_table(const bar::TradingSessionTable& table, DzTradingSessionTable* 
     }
     out->auction_count = table.auction_count;
     for (std::int32_t i = 0; i < table.auction_count; ++i) {
-        out->auctions[i].kind = static_cast<std::int32_t>(table.auctions[i].kind);
+        out->auctions[i].kind = table.auctions[i].kind;
         out->auctions[i].session_index = table.auctions[i].session_index;
         out->auctions[i].begin_sec = table.auctions[i].begin_sec;
         out->auctions[i].end_sec = table.auctions[i].end_sec;
@@ -307,21 +300,21 @@ void fill_c_table(const bar::TradingSessionTable& table, DzTradingSessionTable* 
 
 namespace strategy_api_internal {
 
-std::int32_t query_trading_sessions(DzDatabase* db,
+std::int32_t query_trading_sessions(dztrader::Database* db,
                                     const char* product_id,
                                     const char* exchange_id,
-                                    DzTradingSessionTable* out) {
+                                    dztrader::TradingSessionTable* out) {
     if (out == nullptr) {
-        LastError::set(DZ_EC_INVALID_PARAM, "trading session output table is null");
-        return DZ_TRADING_SESSION_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam, "trading session output table is null");
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid);
     }
     // 契约：`out` 在**所有**结局下都被清零（含句柄为空的参数错误路径）——清零前必须先确认
     // `out` 本身非空，因此只把句柄校验放到清零之后。
-    std::memset(out, 0, sizeof(*out));
+    *out = TradingSessionTable{};
     if (db == nullptr) {
         // 参数错误（调用方编码错），不是数据源不可用：与 `dz_db_query_instruments` 同口径。
-        LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
-        return DZ_TRADING_SESSION_INVALID;
+        LastError::set(dztrader::ErrorCode::InvalidParam, "db handle is null");
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid);
     }
 
     SessionRows rows;
@@ -331,39 +324,39 @@ std::int32_t query_trading_sessions(DzDatabase* db,
         rows = lookup_session_rows(market_session(*db), product_id != nullptr ? product_id : "",
                                    exchange_id != nullptr ? exchange_id : "");
     } catch (const Exception& e) {
-        if (e.code() == DZ_EC_INTERNAL) {
+        if (e.code() == dztrader::ErrorCode::Internal) {
             // 内部不变量破了（声明的列在库结果里找不到 = 代码与 schema 漂移）。这不是部署
             // 降级，报成 SOURCE_UNAVAILABLE 会让人去查库；按数据错误上报，让 selftest/QA 抓到。
-            LastError::set(DZ_EC_DB_QUERY_FAILED, "trading session schema drift | error=\"{}\"",
-                           e.what());
-            return DZ_TRADING_SESSION_INVALID;
+            LastError::set(dztrader::ErrorCode::DbQueryFailed,
+                           "trading session schema drift | error=\"{}\"", e.what());
+            return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid);
         }
         LastError::set(e.code(), "{}", e.what());
-        return DZ_TRADING_SESSION_SOURCE_UNAVAILABLE;
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable);
     } catch (const std::exception& e) {
-        LastError::set(DZ_EC_DB_QUERY_FAILED, "trading session query failed | error=\"{}\"",
-                       e.what());
-        return DZ_TRADING_SESSION_SOURCE_UNAVAILABLE;
+        LastError::set(dztrader::ErrorCode::DbQueryFailed,
+                       "trading session query failed | error=\"{}\"", e.what());
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable);
     }
 
     if (!rows.loaded) {
         // 「查无此 key」不是失败（调用方按退化表降级），但把 detail 放进 LastError，
         // 让直接使用本 C API 的调用方也能看到走的是哪个查找键。
-        LastError::set(DZ_EC_NOT_FOUND, "no trading session row | product={} exchange={}",
-                       product_id != nullptr ? product_id : "",
-                       exchange_id != nullptr ? exchange_id : "");
-        return DZ_TRADING_SESSION_MISSING;
+        LastError::set(
+            dztrader::ErrorCode::NotFound, "no trading session row | product={} exchange={}",
+            product_id != nullptr ? product_id : "", exchange_id != nullptr ? exchange_id : "");
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Missing);
     }
 
-    bar::TradingSessionTable table;
+    TradingSessionTable table;
     std::string error;
     if (!build_session_table(rows, &table, &error)) {
-        LastError::set(DZ_EC_DB_QUERY_FAILED, "{}", error);
-        return DZ_TRADING_SESSION_INVALID;
+        LastError::set(dztrader::ErrorCode::DbQueryFailed, "{}", error);
+        return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Invalid);
     }
     fill_c_table(table, out);
     LastError::clear();
-    return DZ_TRADING_SESSION_LOADED;
+    return static_cast<std::int32_t>(dztrader::TradingSessionQueryStatus::Loaded);
 }
 
 }  // namespace strategy_api_internal

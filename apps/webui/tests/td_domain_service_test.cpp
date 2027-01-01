@@ -25,7 +25,7 @@
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/platform/td_batch_cancel.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -96,26 +96,30 @@ protected:
     /// 构造一帧 struct payload 交给 router 分发（register_raw 语义：监听线程同步解析，
     /// 拷贝字段后投递 IO 线程 — 测试用同步 poster 等价执行）。
     template <typename Payload>
-    static void feed_frame(FrameRouter& router, DzFrameType type, const Payload& payload) {
-        alignas(8) std::byte frame[sizeof(DzFrameHeader) + sizeof(Payload)];
-        auto* header = reinterpret_cast<DzFrameHeader*>(frame);
-        header->frame_size = static_cast<uint32_t>(sizeof(DzFrameHeader) + sizeof(Payload));
+    static void feed_frame(FrameRouter& router, dztrader::FrameType type, const Payload& payload) {
+        alignas(8) std::byte frame[sizeof(dztrader::FrameHeader) + sizeof(Payload)];
+        auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame);
+        header->frame_size = static_cast<uint32_t>(sizeof(dztrader::FrameHeader) + sizeof(Payload));
         header->frame_type = type;
-        std::memcpy(frame + sizeof(DzFrameHeader), &payload, sizeof(Payload));
+        std::memcpy(frame + sizeof(dztrader::FrameHeader), &payload, sizeof(Payload));
         router.dispatch(shm::FrameView(frame));
     }
 
     /// 构造一帧 JSON ext（无 instance_id）交给 router 分发：与 `platform::write_ext_json`
-    /// 的布局一致（DzFrameHeader + DzExtFrameHeader + JSON payload）。
+    /// 的布局一致（dztrader::FrameHeader + dztrader::ExtFrameHeader + JSON payload）。
     template <typename Payload>
-    static void feed_ext_json_frame(FrameRouter& router, DzFrameType type, const Payload& payload) {
+    static void feed_ext_json_frame(FrameRouter& router,
+                                    dztrader::FrameType type,
+                                    const Payload& payload) {
         const std::string json = nlohmann::json(payload).dump();
-        const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+        const std::size_t ext_header_size =
+            sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader);
         std::vector<std::byte> frame(ext_header_size + json.size());
-        auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+        auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame.data());
         header->frame_size = static_cast<uint32_t>(frame.size());
         header->frame_type = type;
-        auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+        auto* ext = reinterpret_cast<dztrader::ExtFrameHeader*>(frame.data() +
+                                                                sizeof(dztrader::FrameHeader));
         ext->data_size = static_cast<uint32_t>(json.size());
         std::memcpy(frame.data() + ext_header_size, json.data(), json.size());
         router.dispatch(shm::FrameView(frame.data()));
@@ -126,114 +130,114 @@ protected:
     }
 
     void ready(const std::string& account, int32_t date) {
-        DzAccountStatus status{};
+        dztrader::AccountStatus status{};
         dztrader::copy_string(status.account_id, account.c_str(), true);
-        status.state = DZ_ACCOUNT_READY;
-        status.date = date;
-        feed_frame(router_, DZ_FRAME_ACCOUNT_STATUS, status);
+        status.state = dztrader::AccountState::Ready;
+        status.date = dztrader::Date{date};
+        feed_frame(router_, dztrader::FRAME_ACCOUNT_STATUS, status);
     }
 
     void offline(const std::string& account) {
-        DzAccountStatus status{};
+        dztrader::AccountStatus status{};
         dztrader::copy_string(status.account_id, account.c_str(), true);
-        status.state = DZ_ACCOUNT_OFFLINE;
-        status.date = 0;
-        feed_frame(router_, DZ_FRAME_ACCOUNT_STATUS, status);
+        status.state = dztrader::AccountState::Offline;
+        status.date = dztrader::Date::INVALID;
+        feed_frame(router_, dztrader::FRAME_ACCOUNT_STATUS, status);
     }
 
     void logging_in(const std::string& account) {
-        DzAccountStatus status{};
+        dztrader::AccountStatus status{};
         dztrader::copy_string(status.account_id, account.c_str(), true);
-        status.state = DZ_ACCOUNT_LOGGING_IN;
-        status.date = 0;
-        feed_frame(router_, DZ_FRAME_ACCOUNT_STATUS, status);
+        status.state = dztrader::AccountState::LoggingIn;
+        status.date = dztrader::Date::INVALID;
+        feed_frame(router_, dztrader::FRAME_ACCOUNT_STATUS, status);
     }
 
-    static DzOrderReport make_order(const std::string& account,
-                                    int64_t order_id,
-                                    int32_t date,
-                                    int32_t time,
-                                    uint64_t seq,
-                                    const std::string& instrument = "rb2601") {
-        DzOrderReport report{};
+    static dztrader::OrderReport make_order(const std::string& account,
+                                            int64_t order_id,
+                                            int32_t date,
+                                            int32_t time,
+                                            uint64_t seq,
+                                            const std::string& instrument = "rb2601") {
+        dztrader::OrderReport report{};
         dztrader::copy_string(report.account_id, account.c_str(), true);
         dztrader::copy_string(report.instrument_id, instrument.c_str(), true);
         dztrader::copy_string(report.exchange_id, "SHFE", true);
         dztrader::copy_string(report.strategy_id, "stg1", true);
         report.order_id = order_id;
-        report.direction = DZ_DIRECTION_LONG;
-        report.position_effect = DZ_POSITION_EFFECT_OPEN;
-        report.price_type = DZ_PRICE_LIMIT;
-        report.status = DZ_ORDER_NOT_TRADED;
+        report.direction = dztrader::Direction::Long;
+        report.position_effect = dztrader::PositionEffect::Open;
+        report.price_type = dztrader::PriceType::Limit;
+        report.status = dztrader::OrderStatus::NotTraded;
         report.price = 3500.0;
         report.volume = 1;
         report.volume_traded = 0;
-        report.date = date;
-        report.time = time;
+        report.date = dztrader::Date{date};
+        report.time = dztrader::Time{time};
         report.seq = seq;
         return report;
     }
 
-    void feed_order(const DzOrderReport& report) {
-        feed_frame(router_, DZ_FRAME_ORDER_REPORT, report);
+    void feed_order(const dztrader::OrderReport& report) {
+        feed_frame(router_, dztrader::FRAME_ORDER_REPORT, report);
     }
 
-    static DzTradeReport make_trade(const std::string& account,
-                                    const std::string& trade_id,
-                                    int64_t order_id,
-                                    int32_t date,
-                                    int32_t time,
-                                    uint64_t seq,
-                                    const std::string& instrument = "rb2601") {
-        DzTradeReport report{};
+    static dztrader::TradeReport make_trade(const std::string& account,
+                                            const std::string& trade_id,
+                                            int64_t order_id,
+                                            int32_t date,
+                                            int32_t time,
+                                            uint64_t seq,
+                                            const std::string& instrument = "rb2601") {
+        dztrader::TradeReport report{};
         dztrader::copy_string(report.account_id, account.c_str(), true);
         dztrader::copy_string(report.trade_id, trade_id.c_str(), true);
         dztrader::copy_string(report.instrument_id, instrument.c_str(), true);
         dztrader::copy_string(report.exchange_id, "SHFE", true);
         dztrader::copy_string(report.strategy_id, "stg1", true);
         report.order_id = order_id;
-        report.direction = DZ_DIRECTION_LONG;
-        report.position_effect = DZ_POSITION_EFFECT_OPEN;
+        report.direction = dztrader::Direction::Long;
+        report.position_effect = dztrader::PositionEffect::Open;
         report.price = 3512.3;
         report.volume = 1;
-        report.date = date;
-        report.time = time;
+        report.date = dztrader::Date{date};
+        report.time = dztrader::Time{time};
         report.seq = seq;
         return report;
     }
 
-    void feed_trade(const DzTradeReport& report) {
-        feed_frame(router_, DZ_FRAME_TRADE_REPORT, report);
+    void feed_trade(const dztrader::TradeReport& report) {
+        feed_frame(router_, dztrader::FRAME_TRADE_REPORT, report);
     }
 
-    static DzPositionInfo make_position(const std::string& account,
-                                        const std::string& instrument,
-                                        int32_t date,
-                                        uint64_t seq) {
-        DzPositionInfo info{};
+    static dztrader::PositionInfo make_position(const std::string& account,
+                                                const std::string& instrument,
+                                                int32_t date,
+                                                uint64_t seq) {
+        dztrader::PositionInfo info{};
         dztrader::copy_string(info.account_id, account.c_str(), true);
         dztrader::copy_string(info.instrument_id, instrument.c_str(), true);
         dztrader::copy_string(info.exchange_id, "SHFE", true);
-        info.direction = DZ_DIRECTION_LONG;
+        info.direction = dztrader::Direction::Long;
         info.volume = 2;
         info.frozen_volume = 1;
         info.today_volume = 1;
         info.yd_volume = 1;
         info.price = 3512.35;
         info.open_price = 3510.0;
-        info.date = date;
+        info.date = dztrader::Date{date};
         info.seq = seq;
         return info;
     }
 
-    void feed_position(const DzPositionInfo& info) {
-        feed_frame(router_, DZ_FRAME_POSITION_INFO, info);
+    void feed_position(const dztrader::PositionInfo& info) {
+        feed_frame(router_, dztrader::FRAME_POSITION_INFO, info);
     }
 
-    static DzTradingAccount make_trading_account(const std::string& account,
-                                                 int32_t date,
-                                                 uint64_t seq) {
-        DzTradingAccount fund{};
+    static dztrader::TradingAccount make_trading_account(const std::string& account,
+                                                         int32_t date,
+                                                         uint64_t seq) {
+        dztrader::TradingAccount fund{};
         dztrader::copy_string(fund.account_id, account.c_str(), true);
         fund.balance = 1000000.0;
         fund.available = 850000.5;
@@ -243,13 +247,13 @@ protected:
         fund.withdraw_quota = 800000.0;
         fund.deposit = 50000.0;
         fund.withdraw = 300.5;
-        fund.date = date;
+        fund.date = dztrader::Date{date};
         fund.seq = seq;
         return fund;
     }
 
-    void feed_trading_account(const DzTradingAccount& fund) {
-        feed_frame(router_, DZ_FRAME_TRADING_ACCOUNT, fund);
+    void feed_trading_account(const dztrader::TradingAccount& fund) {
+        feed_frame(router_, dztrader::FRAME_TRADING_ACCOUNT, fund);
     }
 
     /// 建行情库并写入一条合约 price_tick（#644：精度派生只查行情库）。
@@ -292,7 +296,7 @@ protected:
     void insert_order_row(const std::string& account_id,
                           const std::string& date,
                           int64_t order_id,
-                          int status,
+                          dztrader::OrderStatus status,
                           int volume,
                           int volume_traded,
                           uint64_t seq) {
@@ -300,7 +304,7 @@ protected:
         seed.account_id = account_id;
         seed.date = date;
         seed.order_id = order_id;
-        seed.status = status;
+        seed.status = static_cast<int>(status);
         seed.volume = volume;
         seed.volume_traded = volume_traded;
         seed.seq = seq;
@@ -341,15 +345,15 @@ protected:
     }
 
     /// 一条 ORDER_REPORT（状态/量可指定）。
-    static DzOrderReport make_order_with(int64_t order_id,
-                                         int status,
-                                         int volume,
-                                         int volume_traded,
-                                         uint64_t seq,
-                                         int32_t date,
-                                         const std::string& account = "ACC1") {
-        DzOrderReport report = make_order(account, order_id, date, 32400, seq);
-        report.status = static_cast<DzOrderStatus>(status);
+    static dztrader::OrderReport make_order_with(int64_t order_id,
+                                                 dztrader::OrderStatus status,
+                                                 int volume,
+                                                 int volume_traded,
+                                                 uint64_t seq,
+                                                 int32_t date,
+                                                 const std::string& account = "ACC1") {
+        dztrader::OrderReport report = make_order(account, order_id, date, 32400, seq);
+        report.status = status;
         report.volume = volume;
         report.volume_traded = volume_traded;
         return report;
@@ -550,7 +554,7 @@ TEST_F(TdDomainServiceTest, PositionInfoJoinsTheSharedRecentRing) {
 TEST_F(TdDomainServiceTest, PositionInfoPriceDecimalsFallBackWhenDatabaseUnavailable) {
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
-    DzPositionInfo info = make_position("ACC1", "rb2601", day_epoch(2026, 10, 9), 1);
+    dztrader::PositionInfo info = make_position("ACC1", "rb2601", day_epoch(2026, 10, 9), 1);
     info.price = 3512.35;  // 合约查不到 → 用价格小数位兜底（契约 rest §2.9.6）
     feed_position(info);
     const auto* message = find_broadcast("td_position_info");
@@ -562,7 +566,7 @@ TEST_F(TdDomainServiceTest, PriceDecimalsFallBackToPriceDigitsWhenDatabaseUnavai
     // 未设 provider（库不可用）→ 契约 rest §2.9.6 兜底：用该行价格的小数位
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
-    DzOrderReport report = make_order("ACC1", 1, day_epoch(2026, 10, 9), 32400, 1);
+    dztrader::OrderReport report = make_order("ACC1", 1, day_epoch(2026, 10, 9), 32400, 1);
     report.price = 3512.55;  // 2 位
     feed_order(report);
     const auto* message = find_broadcast("td_order_report");
@@ -695,7 +699,7 @@ TEST_F(TdDomainServiceTest, StatsIsNotReadyWithoutInjectedQuery) {
 
 TEST_F(TdDomainServiceTest, InjectedStatsQueryRecomputesImmediatelyOnStartup) {
     const std::string path = create_stats_db();
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
     inject_stats_query(path);
 
     // 注入即重算（启动触发点）：此时无在线账户 → 全 0 且 ready。
@@ -707,9 +711,9 @@ TEST_F(TdDomainServiceTest, InjectedStatsQueryRecomputesImmediatelyOnStartup) {
 
 TEST_F(TdDomainServiceTest, ReadyTriggersRecomputeReflectingDatabaseRows) {
     const std::string path = create_stats_db();
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
-    insert_order_row("ACC1", "20261009", 2, DZ_ORDER_ALL_TRADED, 3, 3, 12);
-    insert_order_row("ACC1", "20261009", 3, DZ_ORDER_CANCELLED, 4, 0, 13);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
+    insert_order_row("ACC1", "20261009", 2, dztrader::OrderStatus::AllTraded, 3, 3, 12);
+    insert_order_row("ACC1", "20261009", 3, dztrader::OrderStatus::Cancelled, 4, 0, 13);
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
 
@@ -724,7 +728,7 @@ TEST_F(TdDomainServiceTest, ReadyTriggersRecomputeReflectingDatabaseRows) {
 
 TEST_F(TdDomainServiceTest, RepeatedReadyResyncsBecauseTdRestartSkipsOffline) {
     const std::string path = create_stats_db();
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     expect_stats(1, 5, 1, 5);
@@ -732,7 +736,7 @@ TEST_F(TdDomainServiceTest, RepeatedReadyResyncsBecauseTdRestartSkipsOffline) {
     // td 崩溃重启来不及推 Offline，重登后直接再来一条**同账户同日** Ready：
     // 账户本就在线、日切也没发生，但这次 Ready 是重同步点——期间可能有别的终端
     // 或重启前未落库的委托已进库，计数器必须重算到最新，而不是等下一次触发点。
-    insert_order_row("ACC1", "20261009", 2, DZ_ORDER_ALL_TRADED, 3, 3, 12);
+    insert_order_row("ACC1", "20261009", 2, dztrader::OrderStatus::AllTraded, 3, 3, 12);
     ready("ACC1", day_epoch(2026, 10, 9));
 
     // 手算：total 2 笔 / 8 手；未成交仍 1 笔 / 5 手。
@@ -741,8 +745,8 @@ TEST_F(TdDomainServiceTest, RepeatedReadyResyncsBecauseTdRestartSkipsOffline) {
 
 TEST_F(TdDomainServiceTest, OfflineTriggersRecomputeAndCounterFallsBackToZero) {
     const std::string path = create_stats_db();
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
-    insert_order_row("ACC2", "20261009", 2, DZ_ORDER_NOT_TRADED, 2, 0, 12);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
+    insert_order_row("ACC2", "20261009", 2, dztrader::OrderStatus::NotTraded, 2, 0, 12);
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     ready("ACC2", day_epoch(2026, 10, 9));
@@ -763,9 +767,9 @@ TEST_F(TdDomainServiceTest, OfflineTriggersRecomputeAndCounterFallsBackToZero) {
 TEST_F(TdDomainServiceTest, TradingDayChangeDoesNotCarryOverPreviousDayRows) {
     const std::string path = create_stats_db();
     // 旧交易日两笔、新交易日一笔。
-    insert_order_row("ACC1", "20261008", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
-    insert_order_row("ACC1", "20261008", 2, DZ_ORDER_ALL_TRADED, 3, 3, 12);
-    insert_order_row("ACC1", "20261009", 3, DZ_ORDER_NOT_TRADED, 2, 0, 13);
+    insert_order_row("ACC1", "20261008", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
+    insert_order_row("ACC1", "20261008", 2, dztrader::OrderStatus::AllTraded, 3, 3, 12);
+    insert_order_row("ACC1", "20261009", 3, dztrader::OrderStatus::NotTraded, 2, 0, 13);
     inject_stats_query(path);
 
     ready("ACC1", day_epoch(2026, 10, 8));
@@ -784,15 +788,18 @@ TEST_F(TdDomainServiceTest, OrderReportIncrementCountsNewOrderAndReachesStatsBod
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     // 重算后水位 = 0（库为空）→ seq 1 的帧走增量。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 1, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 1, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 1, 5);
 
     // 部分成交 → 未成交剩余量 5 → 3，total 不变。
-    feed_order(make_order_with(1, DZ_ORDER_PART_TRADED, 5, 2, 2, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::PartTraded, 5, 2, 2, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 1, 3);
 
     // 全成 → 退出未成交集合。
-    feed_order(make_order_with(1, DZ_ORDER_ALL_TRADED, 5, 5, 3, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::AllTraded, 5, 5, 3, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 0, 0);
 }
 
@@ -802,13 +809,16 @@ TEST_F(TdDomainServiceTest, AveragePriceRefreshFrameForTerminalOrderDoesNotDoubl
     ready("ACC1", day_epoch(2026, 10, 9));
 
     // 新委托 → 终态（全成）。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 1, day_epoch(2026, 10, 9)));
-    feed_order(make_order_with(1, DZ_ORDER_ALL_TRADED, 5, 5, 2, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 1, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::AllTraded, 5, 5, 2, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 0, 0);
 
     // td 在成交均价变化时以**新 seq** 刷新同一委托并再推一帧（契约 td-data-sync §3）：
     // 该 order_id 已在 `max_order_id` 水位内 ⇒ 不得计成第二笔（#410 的真实多计）。
-    feed_order(make_order_with(1, DZ_ORDER_ALL_TRADED, 5, 5, 3, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::AllTraded, 5, 5, 3, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 0, 0);
 }
 
@@ -817,10 +827,13 @@ TEST_F(TdDomainServiceTest, OrderReportCancelAndRejectAreCountedInTotalOnly) {
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
 
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 4, 0, 1, day_epoch(2026, 10, 9)));
-    feed_order(make_order_with(1, DZ_ORDER_CANCELLED, 4, 0, 2, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 4, 0, 1, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::Cancelled, 4, 0, 2, day_epoch(2026, 10, 9)));
     // 新委托直接废单（本地拒单）：计 total，不进未成交。
-    feed_order(make_order_with(2, DZ_ORDER_REJECTED, 3, 0, 3, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(2, dztrader::OrderStatus::Rejected, 3, 0, 3, day_epoch(2026, 10, 9)));
 
     expect_stats(2, 7, 0, 0);
 }
@@ -828,21 +841,24 @@ TEST_F(TdDomainServiceTest, OrderReportCancelAndRejectAreCountedInTotalOnly) {
 TEST_F(TdDomainServiceTest, ReplayedOrderReportAtOrBelowWatermarkIsNotCountedAgain) {
     const std::string path = create_stats_db();
     // 库里已有一笔 seq=11 的委托 => 重算后水位 = 11。
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     expect_stats(1, 5, 1, 5);
 
     // 登录「重推最后一条」用原 seq 重发同一帧：seq <= 水位 → 跳过，不重复计数。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 11, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 11, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 1, 5);
 
     // 更旧的 seq 同样跳过。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 7, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 7, day_epoch(2026, 10, 9)));
     expect_stats(1, 5, 1, 5);
 
     // seq > 水位的新事件正常增量。
-    feed_order(make_order_with(2, DZ_ORDER_NOT_TRADED, 2, 0, 12, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(2, dztrader::OrderStatus::NotTraded, 2, 0, 12, day_epoch(2026, 10, 9)));
     expect_stats(2, 7, 2, 7);
 }
 
@@ -851,7 +867,8 @@ TEST_F(TdDomainServiceTest, OrderReportFromOfflineAccountDoesNotTouchStats) {
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     // ACC2 不在线：帧既不转发也不计统计。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 1, day_epoch(2026, 10, 9), "ACC2"));
+    feed_order(make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 1, day_epoch(2026, 10, 9),
+                               "ACC2"));
     expect_stats(0, 0, 0, 0);
 }
 
@@ -876,10 +893,14 @@ TEST_F(TdDomainServiceTest, OrderReportIncrementAndReconcileAgreeOnSameData) {
     ready("ACC1", day_epoch(2026, 10, 9));
 
     // 增量路径：三帧（新单 / 部分成交 / 撤单）。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 1, day_epoch(2026, 10, 9)));
-    feed_order(make_order_with(1, DZ_ORDER_PART_TRADED, 5, 2, 2, day_epoch(2026, 10, 9)));
-    feed_order(make_order_with(1, DZ_ORDER_CANCELLED, 5, 2, 3, day_epoch(2026, 10, 9)));
-    feed_order(make_order_with(2, DZ_ORDER_NOT_TRADED, 4, 0, 4, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 1, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::PartTraded, 5, 2, 2, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::Cancelled, 5, 2, 3, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(2, dztrader::OrderStatus::NotTraded, 4, 0, 4, day_epoch(2026, 10, 9)));
     const StatsValues from_increment = stats_values();
     // 手算：total 2 笔 / 9 手；未成交 1 笔 / 4 手（1 号已撤）。
     EXPECT_EQ(from_increment.total_orders, 2);
@@ -888,8 +909,8 @@ TEST_F(TdDomainServiceTest, OrderReportIncrementAndReconcileAgreeOnSameData) {
     EXPECT_EQ(from_increment.unfilled_volume, 4);
 
     // 把同样的事实写进库（模拟 persist 追上），再全量重算：两条路径必须同值。
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_CANCELLED, 5, 2, 3);
-    insert_order_row("ACC1", "20261009", 2, DZ_ORDER_NOT_TRADED, 4, 0, 4);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::Cancelled, 5, 2, 3);
+    insert_order_row("ACC1", "20261009", 2, dztrader::OrderStatus::NotTraded, 4, 0, 4);
     service_->reconcile_stats();
     expect_stats(2, 9, 1, 4);
 }
@@ -898,7 +919,7 @@ TEST_F(TdDomainServiceTest, OrderReportIncrementAndReconcileAgreeOnSameData) {
 
 TEST_F(TdDomainServiceTest, ReconcileKeepsCounterWhenDatabaseBecomesUnreadable) {
     const std::string path = create_stats_db();
-    insert_order_row("ACC1", "20261009", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);
+    insert_order_row("ACC1", "20261009", 1, dztrader::OrderStatus::NotTraded, 5, 0, 11);
     inject_stats_query(path);
     ready("ACC1", day_epoch(2026, 10, 9));
     expect_stats(1, 5, 1, 5);
@@ -917,7 +938,8 @@ TEST_F(TdDomainServiceTest, StatsReconcileDoesNotDisturbOrdersListOrWsForwarding
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
     // WS 转发逻辑与 #246 完全不变：ORDER_REPORT 仍照常广播。
-    feed_order(make_order_with(1, DZ_ORDER_NOT_TRADED, 5, 0, 1, day_epoch(2026, 10, 9)));
+    feed_order(
+        make_order_with(1, dztrader::OrderStatus::NotTraded, 5, 0, 1, day_epoch(2026, 10, 9)));
     ASSERT_NE(find_broadcast("td_order_report"), nullptr);
     // 统计重算不影响在线集合 / 交易日。
     EXPECT_EQ(service_->online_accounts(), std::vector<std::string>{"ACC1"});
@@ -932,9 +954,9 @@ TEST_F(TdDomainServiceTest, TradeReportForOnlineAccountIsBroadcastAsRowPayload) 
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
 
-    DzTradeReport report =
+    dztrader::TradeReport report =
         make_trade("ACC1", "00000000001", 10231, day_epoch(2026, 10, 9), 32405, 1843);
-    report.direction = DZ_DIRECTION_SHORT;
+    report.direction = dztrader::Direction::Short;
     report.price = 3512.3;
     report.volume = 2;
     feed_trade(report);
@@ -1131,14 +1153,14 @@ TEST_F(TdDomainServiceTest, TradingAccountRingCapacityIsSharedWithOtherTradeEven
 // ============================================================================
 
 TEST_F(TdDomainServiceTest, BatchCancelRspFrameSettlesPendingRequest) {
-    // 构造一条真实的 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（JSON ext 帧：DzFrameHeader +
-    // DzExtFrameHeader + JSON payload），与 `platform::write_ext_json` 的布局一致。
+    // 构造一条真实的 `dztrader::FRAME_TD_BATCH_CANCEL_RSP`（JSON ext 帧：dztrader::FrameHeader +
+    // dztrader::ExtFrameHeader + JSON payload），与 `platform::write_ext_json` 的布局一致。
     // 先分配编号再构造帧：`request_id` 必须与在途登记的键一致，否则回调永远不会兑现
     // （这正是本用例要证伪的那类接线错误）。
     const int64_t request_id = service_->batch_cancel_service().allocate_request_id();
     ASSERT_GT(request_id, 0);
 
-    dztrader::platform::DzBatchCancelRsp rsp;
+    dztrader::platform::BatchCancelRsp rsp;
     rsp.request_id = request_id;
     rsp.account_id = "ACC1";
     rsp.instrument_id = "rb2601";
@@ -1147,12 +1169,14 @@ TEST_F(TdDomainServiceTest, BatchCancelRspFrameSettlesPendingRequest) {
     rsp.skipped = 2;
 
     const std::string payload = nlohmann::json(rsp).dump();
-    const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+    const std::size_t ext_header_size =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader);
     std::vector<std::byte> frame(ext_header_size + payload.size());
-    auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+    auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame.data());
     header->frame_size = static_cast<uint32_t>(frame.size());
-    header->frame_type = DZ_FRAME_TD_BATCH_CANCEL_RSP;
-    auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+    header->frame_type = dztrader::FRAME_TD_BATCH_CANCEL_RSP;
+    auto* ext =
+        reinterpret_cast<dztrader::ExtFrameHeader*>(frame.data() + sizeof(dztrader::FrameHeader));
     ext->data_size = static_cast<uint32_t>(payload.size());
     std::memcpy(frame.data() + ext_header_size, payload.data(), payload.size());
 
@@ -1178,16 +1202,18 @@ TEST_F(TdDomainServiceTest, BatchCancelRspFrameSettlesPendingRequest) {
 TEST_F(TdDomainServiceTest, BatchCancelReqFrameIsIgnoredByDomainService) {
     // REQ 帧是 dzweb **发出**的，域服务不消费它。若误注册会导致「自己发的请求把自己兑现」，
     // 这条钉住「只注册 RSP」。
-    dztrader::platform::DzBatchCancelReq req;
+    dztrader::platform::BatchCancelReq req;
     req.account_id = "ACC1";
     req.request_id = 7;
     const std::string payload = nlohmann::json(req).dump();
-    const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+    const std::size_t ext_header_size =
+        sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader);
     std::vector<std::byte> frame(ext_header_size + payload.size());
-    auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+    auto* header = reinterpret_cast<dztrader::FrameHeader*>(frame.data());
     header->frame_size = static_cast<uint32_t>(frame.size());
-    header->frame_type = DZ_FRAME_TD_BATCH_CANCEL_REQ;
-    auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+    header->frame_type = dztrader::FRAME_TD_BATCH_CANCEL_REQ;
+    auto* ext =
+        reinterpret_cast<dztrader::ExtFrameHeader*>(frame.data() + sizeof(dztrader::FrameHeader));
     ext->data_size = static_cast<uint32_t>(payload.size());
     std::memcpy(frame.data() + ext_header_size, payload.data(), payload.size());
 
@@ -1221,7 +1247,7 @@ TEST_F(TdDomainServiceTest, PasswordUpdateRspFrameIsForwardedAsWsBroadcast) {
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzPasswordUpdateRsp rsp;
+    platform::PasswordUpdateRsp rsp;
     rsp.account_id = "ACC1";
     rsp.password_type = "A";
     rsp.error_id = 3;
@@ -1229,7 +1255,7 @@ TEST_F(TdDomainServiceTest, PasswordUpdateRspFrameIsForwardedAsWsBroadcast) {
     rsp.time = 0;
     rsp.request_id = 42;
 
-    feed_ext_json_frame(router_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rsp);
+    feed_ext_json_frame(router_, dztrader::FRAME_TD_PASSWORD_UPDATE_RSP, rsp);
 
     ASSERT_EQ(ws_.messages.size(), 1U);
     const auto& msg = ws_.messages[0];
@@ -1260,7 +1286,7 @@ TEST_F(TdDomainServiceTest, PasswordUpdateReqFrameIsIgnoredByDomainService) {
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzPasswordUpdateReq req;
+    platform::PasswordUpdateReq req;
     req.account_id = "ACC1";
     req.password_type = "U";
     req.old_password = "old-secret-value";
@@ -1268,7 +1294,7 @@ TEST_F(TdDomainServiceTest, PasswordUpdateReqFrameIsIgnoredByDomainService) {
     req.currency_id = "";
     req.request_id = 7;
 
-    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req));
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, dztrader::FRAME_TD_PASSWORD_UPDATE_REQ, req));
 
     EXPECT_TRUE(ws_.messages.empty());
     EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
@@ -1292,7 +1318,7 @@ TEST_F(TdDomainServiceTest, TransferRspFrameIsForwardedAsWsBroadcast) {
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzTransferRsp rsp;
+    platform::TransferRsp rsp;
     rsp.account_id = "ACC1";
     rsp.request_id = 42;
     rsp.trade_code = "202002";
@@ -1302,7 +1328,7 @@ TEST_F(TdDomainServiceTest, TransferRspFrameIsForwardedAsWsBroadcast) {
     rsp.transfer_status = "1";
     rsp.time = 3600;
 
-    feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_RSP, rsp);
+    feed_ext_json_frame(router_, dztrader::FRAME_TD_TRANSFER_RSP, rsp);
 
     ASSERT_EQ(ws_.messages.size(), 1U);
     const auto& msg = ws_.messages[0];
@@ -1336,7 +1362,7 @@ TEST_F(TdDomainServiceTest, TransferRtnFrameIsForwardedAsWsBroadcastIncludingReq
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzTransferRsp rtn;
+    platform::TransferRsp rtn;
     rtn.account_id = "UNKNOWN";
     rtn.request_id = 0;
     rtn.trade_code = "202001";
@@ -1346,7 +1372,7 @@ TEST_F(TdDomainServiceTest, TransferRtnFrameIsForwardedAsWsBroadcastIncludingReq
     rtn.transfer_status = "0";
     rtn.time = -1;
 
-    feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_RTN, rtn);
+    feed_ext_json_frame(router_, dztrader::FRAME_TD_TRANSFER_RTN, rtn);
 
     ASSERT_EQ(ws_.messages.size(), 1U);
     const auto& msg = ws_.messages[0];
@@ -1370,7 +1396,7 @@ TEST_F(TdDomainServiceTest, TransferReqFrameIsIgnoredByDomainService) {
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzTransferReq req;
+    platform::TransferReq req;
     req.account_id = "ACC1";
     req.trade_code = "202001";
     req.bank_id = "001";
@@ -1382,7 +1408,7 @@ TEST_F(TdDomainServiceTest, TransferReqFrameIsIgnoredByDomainService) {
     req.cust_type = 0;
     req.request_id = 7;
 
-    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_REQ, req));
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, dztrader::FRAME_TD_TRANSFER_REQ, req));
 
     EXPECT_TRUE(ws_.messages.empty());
     EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
@@ -1403,7 +1429,7 @@ TEST_F(TdDomainServiceTest, BankBalanceRspFrameIsForwardedAsWsBroadcast) {
     ws_.messages.clear();
     ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 42));
 
-    platform::DzBankBalanceRsp rsp;
+    platform::BankBalanceRsp rsp;
     rsp.request_id = 42;
     rsp.account_id = "ACC1";
     rsp.bank_id = "001";
@@ -1415,7 +1441,7 @@ TEST_F(TdDomainServiceTest, BankBalanceRspFrameIsForwardedAsWsBroadcast) {
     rsp.error_msg = "";
     rsp.time = 3600;
 
-    feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp);
+    feed_ext_json_frame(router_, dztrader::FRAME_TD_BANK_BALANCE_RSP, rsp);
 
     // 收到匹配 request_id 的 RSP → 清除该账户在途占用。
     EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
@@ -1454,7 +1480,7 @@ TEST_F(TdDomainServiceTest, BankBalanceRspFailureWithNullAmountsIsForwardedVerba
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzBankBalanceRsp rsp;
+    platform::BankBalanceRsp rsp;
     rsp.request_id = 0;
     rsp.account_id = "UNKNOWN";
     rsp.bank_id = "001";
@@ -1466,7 +1492,7 @@ TEST_F(TdDomainServiceTest, BankBalanceRspFailureWithNullAmountsIsForwardedVerba
     rsp.error_msg = "ctp rejected";
     rsp.time = -1;
 
-    feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp);
+    feed_ext_json_frame(router_, dztrader::FRAME_TD_BANK_BALANCE_RSP, rsp);
 
     ASSERT_EQ(ws_.messages.size(), 1U);
     const auto& msg = ws_.messages[0];
@@ -1495,7 +1521,7 @@ TEST_F(TdDomainServiceTest, BankBalanceReqFrameIsIgnoredByDomainService) {
     const std::size_t scopes_before = notifier_.scopes.size();
     ws_.messages.clear();
 
-    platform::DzBankBalanceReq req;
+    platform::BankBalanceReq req;
     req.request_id = 7;
     req.account_id = "ACC1";
     req.bank_id = "001";
@@ -1505,7 +1531,7 @@ TEST_F(TdDomainServiceTest, BankBalanceReqFrameIsIgnoredByDomainService) {
     req.currency_id = "CNY";
     req.cust_type = 0;
 
-    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_REQ, req));
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, dztrader::FRAME_TD_BANK_BALANCE_REQ, req));
 
     EXPECT_TRUE(ws_.messages.empty());
     EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
@@ -1526,7 +1552,7 @@ TEST_F(TdDomainServiceTest, BankBalancePendingIsPerAccountAndClearedByMatchingRs
     EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC2"), 9);
 
     // 不匹配的 request_id：仍广播，但不清在途。
-    platform::DzBankBalanceRsp mismatched;
+    platform::BankBalanceRsp mismatched;
     mismatched.request_id = 99;
     mismatched.account_id = "ACC1";
     mismatched.error_id = 1;
@@ -1539,7 +1565,7 @@ TEST_F(TdDomainServiceTest, BankBalancePendingIsPerAccountAndClearedByMatchingRs
     ASSERT_EQ(ws_.messages.size(), 1U);
 
     // 匹配的 request_id：只清 ACC1。
-    platform::DzBankBalanceRsp matched;
+    platform::BankBalanceRsp matched;
     matched.request_id = 7;
     matched.account_id = "ACC1";
     matched.error_id = 0;
@@ -1550,7 +1576,7 @@ TEST_F(TdDomainServiceTest, BankBalancePendingIsPerAccountAndClearedByMatchingRs
     ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC2").has_value());
 
     // request_id=0（td 无法唯一关联）：原样广播，但不按账户误清 ACC2 的在途占用。
-    platform::DzBankBalanceRsp zero_id;
+    platform::BankBalanceRsp zero_id;
     zero_id.request_id = 0;
     zero_id.account_id = "ACC2";
     zero_id.error_id = 1;
@@ -1563,7 +1589,7 @@ TEST_F(TdDomainServiceTest, BankBalancePendingIsPerAccountAndClearedByMatchingRs
     EXPECT_EQ(ws_.messages.size(), 3U);
 
     // 随后匹配 ACC2 的 request_id：清 ACC2。
-    platform::DzBankBalanceRsp matched_acc2;
+    platform::BankBalanceRsp matched_acc2;
     matched_acc2.request_id = 9;
     matched_acc2.account_id = "ACC2";
     matched_acc2.error_id = 0;
@@ -1609,7 +1635,7 @@ TEST_F(TdDomainServiceTest, BankBalanceTimeoutClearsPendingAndStaleTimerIsIgnore
     // RSP 已清后旧定时器触发不得误清后续新请求。
     ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 7));
     ASSERT_EQ(scheduled.size(), 3U);
-    platform::DzBankBalanceRsp rsp;
+    platform::BankBalanceRsp rsp;
     rsp.request_id = 7;
     rsp.account_id = "ACC1";
     service_->on_bank_balance_rsp(rsp);

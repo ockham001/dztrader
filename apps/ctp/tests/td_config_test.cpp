@@ -770,8 +770,8 @@ TEST_F(TdConfigTest, RulesTiersSurviveSaveAndLoad) {
     dztrader::test::TdConfigSeed seed;
 
     // 全局层：只配顺序表，阈值留空（= 继承，即默认 0 = 不检查）。
-    seed.global_rules.auto_sequence =
-        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN};
+    seed.global_rules.auto_sequence = std::vector<dztrader::PositionEffect>{
+        dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::Open};
 
     // 品种层：只配手数上限（其余继承全局）。
     seed.product_rules["IF"].max_order_volume = 5;
@@ -784,9 +784,9 @@ TEST_F(TdConfigTest, RulesTiersSurviveSaveAndLoad) {
     ASSERT_EQ(validate(cfg), std::nullopt);
 
     ASSERT_TRUE(cfg.ext.rules.auto_sequence.has_value());
-    EXPECT_EQ(
-        *cfg.ext.rules.auto_sequence,
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(*cfg.ext.rules.auto_sequence,
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
     EXPECT_FALSE(cfg.ext.rules.max_order_volume.has_value());
 
     ASSERT_EQ(cfg.product_rules.count("IF"), 1u);
@@ -839,7 +839,8 @@ TEST_F(TdConfigTest, LoadRejectsUnknownAutoSequenceElement) {
 TEST_F(TdConfigTest, SafeJsonIncludesRulesWithoutNulls) {
     TdConfig cfg;
     cfg.accounts.push_back(make_valid_account("00001"));
-    cfg.ext.rules.auto_sequence = std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN};
+    cfg.ext.rules.auto_sequence =
+        std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::Open};
     cfg.product_rules["IF"].max_order_volume = 5;
 
     const nlohmann::json j = cfg.to_safe_json();

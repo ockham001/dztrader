@@ -20,7 +20,8 @@ FlushBarrierResult run_flush_barrier(const FlushWaitFn& wait_flushed,
     SPDLOG_ERROR("persist flush timeout during login, proceeding to ready | account={}",
                  account_id);
     if (notify) {
-        notify(DZ_NOTIFY_ERROR, "登录收尾：交易数据保存超时，已继续进入就绪（数据可能稍后补齐）",
+        notify(dztrader::NotifyLevel::Error,
+               "登录收尾：交易数据保存超时，已继续进入就绪（数据可能稍后补齐）",
                /*popup=*/true);
     }
     return FlushBarrierResult::TimedOut;

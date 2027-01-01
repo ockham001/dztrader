@@ -11,7 +11,7 @@
  *   #include <dztrader/bar.h>
  *
  *   // 交易小节：09:00–15:00（交易日内秒坐标）
- *   dztrader::bar::TradingSessionTable table{};
+ *   dztrader::TradingSessionTable table{};
  *   table.session_count = 1;
  *   table.sessions[0] = {54000, 75600};
  *

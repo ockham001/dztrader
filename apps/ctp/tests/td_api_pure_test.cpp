@@ -733,9 +733,9 @@ TEST(ApplyConfigOpTest, SetExtPatchesGlobalRules) {
                                  {{"auto_sequence", nlohmann::json::array({"CloseToday", "Open"})},
                                   {"max_order_volume", 7}}}}}}));
     ASSERT_TRUE(cfg.ext.rules.auto_sequence.has_value());
-    EXPECT_EQ(
-        *cfg.ext.rules.auto_sequence,
-        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(*cfg.ext.rules.auto_sequence,
+              (std::vector<dztrader::PositionEffect>{dztrader::PositionEffect::CloseToday,
+                                                     dztrader::PositionEffect::Open}));
     EXPECT_EQ(*cfg.ext.rules.max_order_volume, 7);
 
     // 字段级补丁：只写一个字段时其余字段保留（缺失 = 保留旧值）。

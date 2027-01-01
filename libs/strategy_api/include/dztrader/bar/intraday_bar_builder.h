@@ -6,7 +6,7 @@
 #define DZTRADER_BAR_INTRADAY_BAR_BUILDER_H_
 
 #include <dztrader/bar/types.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <cmath>
 #include <cstdint>
@@ -118,14 +118,14 @@ public:
      *
      * @param tick 行情快照（调用方保证属于本实例绑定的合约）
      */
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         tick_received_ = true;
-        if (tick.time < 0 || tick.time > MAX_CLOCK_SEC) {
+        if (!tick.time.is_valid()) {
             ++stats_.out_of_session;
             return;
         }
         const int32_t tsec = TradingTime::from_clock(tick.time);
-        if (tick.date <= 0) {
+        if (!tick.date.is_valid()) {
             ++stats_.out_of_order;
             return;
         }
@@ -239,9 +239,6 @@ public:
     }
 
 private:
-    /// @brief 一日内的最大墙钟秒数（23:59:59）；time 越界计入 out_of_session
-    static constexpr DzTime MAX_CLOCK_SEC = MAX_TRADING_SEC;
-
     /// @brief 交易日内秒上限（23:59:59）；restore 校验用，与墙钟秒同域
     static constexpr int32_t MAX_TSEC = MAX_TRADING_SEC;
 
@@ -269,7 +266,7 @@ private:
      * @param begin_sec 本笔 tick 的目标桶起点（交易日内秒）
      * @return true = 可以开新 bar；false = 应丢弃并计 out_of_order
      */
-    [[nodiscard]] bool restored_final_accepts(const DzTick& tick,
+    [[nodiscard]] bool restored_final_accepts(const dztrader::Tick& tick,
                                               int32_t begin_sec) const noexcept {
         return !restored_final_ || tick.date > restored_final_bar_.date ||
                begin_sec > restored_final_bar_.begin_sec;
@@ -284,7 +281,7 @@ private:
      * @param tick 行情快照（价格/时间守卫已通过）
      * @return true = 累计量额没有倒退，可接受
      */
-    [[nodiscard]] bool cumulative_basis_ok(const DzTick& tick) const noexcept {
+    [[nodiscard]] bool cumulative_basis_ok(const dztrader::Tick& tick) const noexcept {
         const bool same_day_basis = has_day_basis() && tick.date == day_basis_date();
         const int64_t basis_volume = same_day_basis ? day_basis_cum_volume() : 0;
         const double basis_turnover = same_day_basis ? day_basis_cum_turnover() : 0.0;
@@ -297,7 +294,7 @@ private:
     [[nodiscard]] bool has_day_basis() const noexcept { return has_bar_ || restored_final_; }
 
     /// @brief 累计量额基准所属交易日（以 has_day_basis() 为 true 为前提）
-    [[nodiscard]] DzDate day_basis_date() const noexcept {
+    [[nodiscard]] dztrader::Date day_basis_date() const noexcept {
         return has_bar_ ? bar_.date : restored_final_bar_.date;
     }
 
@@ -327,8 +324,9 @@ private:
                 "restore period mismatch | builder_period_sec=" + std::to_string(period_sec_) +
                 " bar_period_sec=" + std::to_string(bar.period_sec));
         }
-        if (bar.date <= 0) {
-            throw std::invalid_argument("restore invalid date | date=" + std::to_string(bar.date));
+        if (!bar.date.is_valid()) {
+            throw std::invalid_argument("restore invalid date | date=" +
+                                        std::to_string(bar.date.days_since_epoch()));
         }
         if (bar.begin_sec < 0 || bar.begin_sec > MAX_TSEC || bar.begin_sec % period_sec_ != 0) {
             throw std::invalid_argument(
@@ -426,7 +424,7 @@ private:
      * @param tsec 交易日内秒
      * @param begin_sec 目标桶起点（Open 窗口归属小节的首桶，交易日内秒）
      */
-    void on_open_auction_tick(const DzTick& tick, int32_t tsec, int32_t begin_sec) {
+    void on_open_auction_tick(const dztrader::Tick& tick, int32_t tsec, int32_t begin_sec) {
         if (advance_bar(tick, begin_sec, tsec, true)) {
             if (bar_auction_only_) {
                 // 目标桶 bar 只由竞价 tick 建立：按旧口径逐笔覆盖 O=H=L=C
@@ -453,7 +451,7 @@ private:
      * @return true = 同桶，调用方需更新当前 bar；false = 已建立新根（无当前 bar 时只 open，
      *         换桶/换日时先 close 再 open），本笔 tick 已并入新根，调用方无需再更新
      */
-    bool advance_bar(const DzTick& tick, int32_t begin_sec, int32_t tsec, bool is_auction) {
+    bool advance_bar(const dztrader::Tick& tick, int32_t begin_sec, int32_t tsec, bool is_auction) {
         if (!has_bar_) {
             begin_bar(tick, begin_sec, tsec, is_auction);
             return false;
@@ -485,7 +483,7 @@ private:
      * @param is_auction 本笔 tick 是否处于 Open 竞价窗口：决定 open 事件相位与竞价
      *                   O=H=L=C 覆盖口径
      */
-    void begin_bar(const DzTick& tick, int32_t begin_sec, int32_t tsec, bool is_auction) {
+    void begin_bar(const dztrader::Tick& tick, int32_t begin_sec, int32_t tsec, bool is_auction) {
         const bool same_day = has_day_basis() && tick.date == day_basis_date();
         bar_start_cum_volume_ = same_day ? day_basis_cum_volume() : 0;
         bar_start_cum_turnover_ = same_day ? day_basis_cum_turnover() : 0.0;
@@ -509,7 +507,7 @@ private:
     }
 
     /// @brief 用本笔 tick 更新形成中 bar 的 H/L/C、量额差、持仓量与最后 tick 时间
-    void update_bar(const DzTick& tick, int32_t tsec) {
+    void update_bar(const dztrader::Tick& tick, int32_t tsec) {
         if (tick.last_price > bar_.high) {
             bar_.high = tick.last_price;
         }
@@ -521,7 +519,7 @@ private:
     }
 
     /// @brief 竞价 tick 按旧口径逐笔覆盖 O=H=L=C，量额/OI/最后 tick 时间同普通 tick
-    void update_auction_bar(const DzTick& tick, int32_t tsec) {
+    void update_auction_bar(const dztrader::Tick& tick, int32_t tsec) {
         bar_.open = tick.last_price;
         bar_.high = tick.last_price;
         bar_.low = tick.last_price;
@@ -530,7 +528,7 @@ private:
     }
 
     /// @brief 更新量额差分、累计字段、持仓量与最后 tick 时间（普通/竞价 tick 共用）
-    void update_bar_market_data(const DzTick& tick, int32_t tsec) {
+    void update_bar_market_data(const dztrader::Tick& tick, int32_t tsec) {
         bar_.last_tick_sec = tsec;
         bar_.volume = static_cast<int64_t>(tick.volume) - bar_start_cum_volume_;
         bar_.turnover = tick.turnover - bar_start_cum_turnover_;

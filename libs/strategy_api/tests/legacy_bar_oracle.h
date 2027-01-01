@@ -36,7 +36,7 @@
  *    由 oracle 自行推导，其余三项按本仓 Bar 语义填充后逐字段比较。
  */
 #include <dztrader/bar/types.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -88,9 +88,9 @@ struct LegacyMinuteEntry {
 };
 
 /// @brief 交易日内秒 → 旧版查表键 `"HH:MM"`（墙钟小时:分钟）
-[[nodiscard]] inline std::string legacy_minute_key(DzTime clock) {
-    const int32_t hour = clock / 3600;
-    const int32_t minute = (clock % 3600) / 60;
+[[nodiscard]] inline std::string legacy_minute_key(dztrader::Time clock) {
+    const int32_t hour = clock.hour();
+    const int32_t minute = clock.minute();
     // 24 小时制 "HH:MM" 最多 5 字符；缓冲留足余量让编译器无法报截断
     char buffer[16] = {};
     std::snprintf(buffer, sizeof(buffer), "%02d:%02d", hour, minute);
@@ -119,8 +119,8 @@ struct LegacyMinuteEntry {
     constexpr int32_t SLOT_MIN15 = static_cast<int32_t>(LegacyPeriodSlot::Min15);
     constexpr int32_t SLOT_HOUR1 = static_cast<int32_t>(LegacyPeriodSlot::Hour1);
     /// 旧版两段循环的墙钟区间：[18:00, 23:59:59) 与 [00:00, 17:59:59)
-    constexpr DzTime LOOP_START[2] = {bar::TradingTime::ANCHOR_CLOCK_SEC, 0};
-    constexpr DzTime LOOP_END[2] = {23 * 3600 + 59 * 60 + 59, 17 * 3600 + 59 * 60 + 59};
+    constexpr int32_t LOOP_START[2] = {bar::TradingTime::ANCHOR_CLOCK_SEC, 0};
+    constexpr int32_t LOOP_END[2] = {23 * 3600 + 59 * 60 + 59, 17 * 3600 + 59 * 60 + 59};
 
     std::unordered_map<std::string, LegacyMinuteEntry> grid;
     grid.reserve(1440);
@@ -130,9 +130,9 @@ struct LegacyMinuteEntry {
         int32_t count_min3 = 3;
         int32_t count_min5 = 5;
         int32_t count_min15 = 15;
-        int32_t begin_min3 = 0;
-        int32_t begin_min5 = 0;
-        int32_t begin_min15 = 0;
+        dztrader::Time begin_min3{};
+        dztrader::Time begin_min5{};
+        dztrader::Time begin_min15{};
         int32_t id_min3 = 0;
         int32_t id_min5 = 0;
         int32_t id_min15 = 0;
@@ -140,10 +140,10 @@ struct LegacyMinuteEntry {
         int32_t id_hour1 = 0;
         int32_t last_hour = 9999;
         // 旧版 while (t < end) 逐分钟推进：步数由区间长度推出（第一段 360 个分钟键、第二段 1080）
-        const int32_t minutes_per_loop =
-            static_cast<int32_t>((LOOP_END[loop] - LOOP_START[loop]) / 60) + 1;
+        const int32_t minutes_per_loop = (LOOP_END[loop] - LOOP_START[loop]) / 60 + 1;
         for (int32_t step = 0; step < minutes_per_loop; ++step) {
-            const DzTime clock = LOOP_START[loop] + static_cast<DzTime>(step) * 60;
+            const int32_t clock_secs = LOOP_START[loop] + step * 60;
+            const dztrader::Time clock{clock_secs};
             if (count_min3 < 2) {
                 ++count_min3;
             } else {
@@ -165,7 +165,7 @@ struct LegacyMinuteEntry {
                 begin_min15 = clock;
                 id_min15 = value;
             }
-            const int32_t hour = clock / 3600;
+            const int32_t hour = clock_secs / 3600;
             if (hour != last_hour) {
                 last_hour = hour;
                 begin_hour1 = hour * 3600;
@@ -181,7 +181,7 @@ struct LegacyMinuteEntry {
             entry.id[SLOT_MIN5] = id_min5;
             entry.begin_sec[SLOT_MIN15] = bar::TradingTime::from_clock(begin_min15);
             entry.id[SLOT_MIN15] = id_min15;
-            entry.begin_sec[SLOT_HOUR1] = bar::TradingTime::from_clock(begin_hour1);
+            entry.begin_sec[SLOT_HOUR1] = bar::TradingTime::from_clock(dztrader::Time{begin_hour1});
             entry.id[SLOT_HOUR1] = id_hour1;
             grid[legacy_minute_key(clock)] = entry;
             ++value;
@@ -206,11 +206,11 @@ struct LegacyMinuteEntry {
  *         分钟或映射目标不在小节表内）
  */
 [[nodiscard]] inline std::unordered_map<std::string, LegacyMinuteEntry> create_legacy_lookup(
-    const bar::TradingSessionTable& table) {
+    const TradingSessionTable& table) {
     const auto std_grid = create_legacy_std_grid();
     std::unordered_map<std::string, LegacyMinuteEntry> lookup;
     for (int32_t i = 0; i < table.session_count; ++i) {
-        const bar::TradingSession& session = table.sessions[i];
+        const TradingSession& session = table.sessions[i];
         // 旧版以 "HH:MM" 字符串为键，小节端点不整分钟时无法表达（不能静默截断到分钟）
         if (session.begin_sec % 60 != 0 || session.end_sec % 60 != 0) {
             throw std::invalid_argument(
@@ -239,8 +239,8 @@ struct LegacyMinuteEntry {
         lookup[legacy_minute_key_from_tsec(session.end_sec)] = last_entry;
     }
     for (int32_t i = 0; i < table.auction_count; ++i) {
-        const bar::AuctionWindow& auction = table.auctions[i];
-        if (auction.kind != bar::AuctionKind::Open) {
+        const AuctionWindow& auction = table.auctions[i];
+        if (auction.kind != AuctionKind::Open) {
             continue;  // Close 窗口按普通 tick 处理（白名单第 1 条）
         }
         if (auction.begin_sec / 60 != auction.end_sec / 60) {
@@ -272,7 +272,7 @@ struct LegacyMinuteEntry {
  * @param reason 不可表达时的原因（可为 nullptr）
  * @return true = 可表达
  */
-[[nodiscard]] inline bool legacy_table_compatible(const bar::TradingSessionTable& table,
+[[nodiscard]] inline bool legacy_table_compatible(const TradingSessionTable& table,
                                                   std::string* reason = nullptr) {
     const auto fail = [reason](const std::string& message) {
         if (reason != nullptr) {
@@ -284,7 +284,7 @@ struct LegacyMinuteEntry {
         return fail("table is not valid");
     }
     for (int32_t i = 0; i < table.session_count; ++i) {
-        const bar::TradingSession& session = table.sessions[i];
+        const TradingSession& session = table.sessions[i];
         // 旧版以 HH:MM 字符串为键，只能表达整分钟对齐的小节（见文件头白名单第 2 条）
         if (session.begin_sec % 60 != 0 || session.end_sec % 60 != 0) {
             return fail(
@@ -293,8 +293,8 @@ struct LegacyMinuteEntry {
         }
     }
     for (int32_t i = 0; i < table.auction_count; ++i) {
-        const bar::AuctionWindow& auction = table.auctions[i];
-        if (auction.kind != bar::AuctionKind::Open) {
+        const AuctionWindow& auction = table.auctions[i];
+        if (auction.kind != AuctionKind::Open) {
             continue;
         }
         if (auction.begin_sec / 60 != auction.end_sec / 60) {
@@ -303,14 +303,14 @@ struct LegacyMinuteEntry {
                         " end_sec=" + std::to_string(auction.end_sec));
         }
         for (int32_t s = 0; s < table.session_count; ++s) {
-            const bar::TradingSession& session = table.sessions[s];
+            const TradingSession& session = table.sessions[s];
             if (auction.begin_sec >= session.begin_sec && auction.begin_sec <= session.end_sec) {
                 return fail("open auction window overlaps a session");
             }
         }
         bool target_found = false;
         for (int32_t s = 0; s < table.session_count; ++s) {
-            const bar::TradingSession& session = table.sessions[s];
+            const TradingSession& session = table.sessions[s];
             if (auction.begin_sec + 60 >= session.begin_sec &&
                 auction.begin_sec + 60 <= session.end_sec) {
                 target_found = true;
@@ -343,7 +343,7 @@ public:
      * @param period_sec 周期秒数（只接受旧版预计算档位 60/180/300/900/3600）
      * @throws std::invalid_argument 周期不是旧版档位，或表不可表达
      */
-    LegacyBarOracle(const bar::TradingSessionTable& table, int32_t period_sec)
+    LegacyBarOracle(const TradingSessionTable& table, int32_t period_sec)
         : lookup_(create_legacy_lookup(table)),
           period_sec_(period_sec),
           slot_(legacy_period_slot(period_sec)) {
@@ -358,7 +358,7 @@ public:
      * @brief 喂入一笔 tick（旧版查表 + 状态机）
      * @param tick 行情快照
      */
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         const auto found = lookup_.find(legacy_minute_key(tick.time));
         if (found == lookup_.end()) {
             return;  // 旧版 dispatcher 查不到时间键即丢弃
@@ -410,7 +410,7 @@ private:
      * 累计量额基准：同一交易日的新桶沿用上一笔已接受 tick 的累计值（旧版 `bov = 旧 bar.eov`），
      * 交易日变化重置为 0（旧版 `bov = 0`）。
      */
-    void begin_bar(const DzTick& tick, int32_t begin_sec, int32_t bucket_id) {
+    void begin_bar(const dztrader::Tick& tick, int32_t begin_sec, int32_t bucket_id) {
         const bool same_day_basis = has_accepted_tick_ && tick.date == accepted_day_;
         const int64_t start_cum_volume = same_day_basis ? accepted_cum_volume_ : 0;
         const double start_cum_turnover = same_day_basis ? accepted_cum_turnover_ : 0.0;
@@ -432,7 +432,7 @@ private:
     }
 
     /// @brief 同桶普通 tick：H/L 取极值、C 取最新价
-    void update_bar(const DzTick& tick) {
+    void update_bar(const dztrader::Tick& tick) {
         if (tick.last_price > bar_.high) {
             bar_.high = tick.last_price;
         }
@@ -444,7 +444,7 @@ private:
     }
 
     /// @brief 同桶竞价 tick：旧版按 O=H=L=C=last_price 逐笔覆盖
-    void update_auction_bar(const DzTick& tick) {
+    void update_auction_bar(const dztrader::Tick& tick) {
         bar_.open = tick.last_price;
         bar_.high = tick.last_price;
         bar_.low = tick.last_price;
@@ -453,7 +453,7 @@ private:
     }
 
     /// @brief 更新量额差分、累计字段、持仓量与最后 tick 时间（普通/竞价共用）
-    void update_market_data(const DzTick& tick) {
+    void update_market_data(const dztrader::Tick& tick) {
         const int64_t cum_volume = static_cast<int64_t>(tick.volume);
         bar_.last_tick_sec = bar::TradingTime::from_clock(tick.time);
         bar_.volume = cum_volume - bar_start_cum_volume_;
@@ -484,7 +484,7 @@ private:
     double bar_start_cum_turnover_ = 0.0;                        ///< 本 bar 起始累计成交额基准
     bool has_bar_ = false;                                       ///< 是否已有形成中 bar
     bool has_accepted_tick_ = false;                             ///< 是否已接受过 tick
-    DzDate accepted_day_ = 0;                                    ///< 最后一笔已接受 tick 的交易日
+    dztrader::Date accepted_day_{0};                             ///< 最后一笔已接受 tick 的交易日
     int64_t accepted_cum_volume_ = 0;     ///< 最后一笔已接受 tick 的累计成交量
     double accepted_cum_turnover_ = 0.0;  ///< 最后一笔已接受 tick 的累计成交额
 };
@@ -509,7 +509,7 @@ public:
      * @brief 喂入一笔 tick
      * @param tick 行情快照
      */
-    void on_tick(const DzTick& tick) {
+    void on_tick(const dztrader::Tick& tick) {
         if (!has_bar_) {
             begin_bar(tick);
             return;
@@ -537,7 +537,7 @@ public:
 
 private:
     /// @brief 用本笔 tick 开新日线（当日累计字段直接映射，起点基准恒为 0）
-    void begin_bar(const DzTick& tick) {
+    void begin_bar(const dztrader::Tick& tick) {
         bar_ = bar::Bar{};
         bar_.date = tick.date;
         bar_.begin_sec = 0;
@@ -548,7 +548,7 @@ private:
     }
 
     /// @brief 用本笔 tick 的当日累计字段更新日线全部行情字段
-    void update_bar(const DzTick& tick) {
+    void update_bar(const dztrader::Tick& tick) {
         bar_.open = tick.open_price;
         bar_.high = tick.highest_price;
         bar_.low = tick.lowest_price;

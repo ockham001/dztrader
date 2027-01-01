@@ -35,7 +35,7 @@ namespace dztrader::io {
 /// 策略 I/O 变长帧 payload 硬上限（契约 strategy「页大小约束与单页截断」：1 MiB）
 inline constexpr uint64_t kStrategyIoPayloadHardCap = 1024 * 1024;
 
-/// 帧头开销：`DzFrameHeader`(8) + `DzExtInstFrameHeader`(72) = 80
+/// 帧头开销：`dztrader::FrameHeader`(8) + `dztrader::ExtInstFrameHeader`(72) = 80
 inline constexpr uint64_t kStrategyIoFrameOverhead = kExtInstFrameOverhead;
 
 /**

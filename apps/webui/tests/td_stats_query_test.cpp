@@ -18,7 +18,7 @@
 #include "td_trade_row_writer.h"
 #include "test_temp_dir.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -172,7 +172,7 @@ TEST_F(TdStatsQueryTest, AllTradedScenarioCountsTowardTotalOnly) {
     create_db();
     OrderSeed seed;
     seed.order_id = 1;
-    seed.status = DZ_ORDER_ALL_TRADED;
+    seed.status = static_cast<int>(dztrader::OrderStatus::AllTraded);
     seed.volume = 3;
     seed.volume_traded = 3;
     insert_order(seed);
@@ -188,7 +188,7 @@ TEST_F(TdStatsQueryTest, PartTradedThenCancelledScenarioCountsTotalAndNoUnfilled
     create_db();
     OrderSeed seed;
     seed.order_id = 1;
-    seed.status = DZ_ORDER_CANCELLED;
+    seed.status = static_cast<int>(dztrader::OrderStatus::Cancelled);
     seed.volume = 5;
     seed.volume_traded = 2;  // 部分成交后撤单：仍计入 total，未成交退出集合
     insert_order(seed);
@@ -203,17 +203,17 @@ TEST_F(TdStatsQueryTest, RejectedAndCancelledOrdersCountTowardTotal) {
     create_db();
     OrderSeed rejected;
     rejected.order_id = 1;
-    rejected.status = DZ_ORDER_REJECTED;
+    rejected.status = static_cast<int>(dztrader::OrderStatus::Rejected);
     rejected.volume = 4;
     insert_order(rejected);
     OrderSeed cancelled;
     cancelled.order_id = 2;
-    cancelled.status = DZ_ORDER_CANCELLED;
+    cancelled.status = static_cast<int>(dztrader::OrderStatus::Cancelled);
     cancelled.volume = 2;
     insert_order(cancelled);
     OrderSeed unfilled;
     unfilled.order_id = 3;
-    unfilled.status = DZ_ORDER_NOT_TRADED;
+    unfilled.status = static_cast<int>(dztrader::OrderStatus::NotTraded);
     unfilled.volume = 6;
     unfilled.volume_traded = 0;
     insert_order(unfilled);
@@ -230,17 +230,17 @@ TEST_F(TdStatsQueryTest, UnfilledVolumeIsRemainingVolumeAcrossMixedStates) {
     create_db();
     OrderSeed submitting;
     submitting.order_id = 1;
-    submitting.status = DZ_ORDER_SUBMITTING;
+    submitting.status = static_cast<int>(dztrader::OrderStatus::Submitting);
     submitting.volume = 2;
     insert_order(submitting);
     OrderSeed not_traded;
     not_traded.order_id = 2;
-    not_traded.status = DZ_ORDER_NOT_TRADED;
+    not_traded.status = static_cast<int>(dztrader::OrderStatus::NotTraded);
     not_traded.volume = 5;
     insert_order(not_traded);
     OrderSeed part;
     part.order_id = 3;
-    part.status = DZ_ORDER_PART_TRADED;
+    part.status = static_cast<int>(dztrader::OrderStatus::PartTraded);
     part.volume = 8;
     part.volume_traded = 3;
     insert_order(part);
@@ -256,9 +256,12 @@ TEST_F(TdStatsQueryTest, UnfilledVolumeIsRemainingVolumeAcrossMixedStates) {
 TEST_F(TdStatsQueryTest, TotalOrdersEqualsOrderListRowCountForSameScope) {
     create_db();
     // 六笔覆盖全部状态 + 两个账户 + 一笔非当前交易日（不应计入）。
-    const std::vector<int> statuses = {DZ_ORDER_SUBMITTING,  DZ_ORDER_NOT_TRADED,
-                                       DZ_ORDER_PART_TRADED, DZ_ORDER_ALL_TRADED,
-                                       DZ_ORDER_CANCELLED,   DZ_ORDER_REJECTED};
+    const std::vector<int> statuses = {static_cast<int>(dztrader::OrderStatus::Submitting),
+                                       static_cast<int>(dztrader::OrderStatus::NotTraded),
+                                       static_cast<int>(dztrader::OrderStatus::PartTraded),
+                                       static_cast<int>(dztrader::OrderStatus::AllTraded),
+                                       static_cast<int>(dztrader::OrderStatus::Cancelled),
+                                       static_cast<int>(dztrader::OrderStatus::Rejected)};
     int64_t order_id = 1;
     for (const int status : statuses) {
         OrderSeed seed;
@@ -266,7 +269,7 @@ TEST_F(TdStatsQueryTest, TotalOrdersEqualsOrderListRowCountForSameScope) {
         seed.order_id = order_id;
         seed.status = status;
         seed.volume = static_cast<int>(order_id) + 1;
-        seed.volume_traded = status == DZ_ORDER_PART_TRADED ? 1 : 0;
+        seed.volume_traded = status == static_cast<int>(dztrader::OrderStatus::PartTraded) ? 1 : 0;
         insert_order(seed);
         ++order_id;
     }
@@ -325,13 +328,13 @@ TEST_F(TdStatsQueryTest, ActiveSeedsCarryOnlyUnfilledStatuses) {
     OrderSeed part;
     part.account_id = "ACC2";
     part.order_id = 9;
-    part.status = DZ_ORDER_PART_TRADED;
+    part.status = static_cast<int>(dztrader::OrderStatus::PartTraded);
     part.volume = 7;
     part.volume_traded = 2;
     insert_order(part);
     OrderSeed cancelled;
     cancelled.order_id = 10;
-    cancelled.status = DZ_ORDER_CANCELLED;
+    cancelled.status = static_cast<int>(dztrader::OrderStatus::Cancelled);
     insert_order(cancelled);
 
     const auto snapshot = recompute();
@@ -340,7 +343,7 @@ TEST_F(TdStatsQueryTest, ActiveSeedsCarryOnlyUnfilledStatuses) {
     const TdStatsActiveOrder& seed = snapshot->active[0];
     EXPECT_EQ(seed.account_id, "ACC2");
     EXPECT_EQ(seed.order_id, 9);
-    EXPECT_EQ(seed.status, DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(seed.status, static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(seed.volume, 7);
     EXPECT_EQ(seed.volume_traded, 2);
 }

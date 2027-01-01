@@ -1,6 +1,6 @@
 #include "test_util.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/shm_config.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_codec.h>
@@ -79,7 +79,7 @@ protected:
         nlohmann::json last;
         while (auto* frame = reader_->next_frame()) {
             FrameView view(frame);
-            if (view.type() == DZ_FRAME_RTN_EVENT_SHM_CONFIG) {
+            if (view.type() == dztrader::FRAME_RTN_EVENT_SHM_CONFIG) {
                 const auto* data = reinterpret_cast<const char*>(view.ext_payload());
                 last = nlohmann::json::parse(data, data + view.ext_payload_size());
             }
@@ -93,7 +93,7 @@ protected:
         out_instance_id.clear();
         while (auto* frame = reader_->next_frame()) {
             FrameView view(frame);
-            if (view.type() == DZ_FRAME_RTN_MD_SHM_CONFIG) {
+            if (view.type() == dztrader::FRAME_RTN_MD_SHM_CONFIG) {
                 const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
                 last = nlohmann::json::parse(data, data + view.ext_inst_payload_size());
                 out_instance_id = view.ext_inst_id();

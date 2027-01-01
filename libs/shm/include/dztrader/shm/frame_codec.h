@@ -23,7 +23,7 @@ T decode_ext_json(const FrameView& view) {
 
 template <AllowedWriteLock WriteLock, typename T>
 bool write_ext_inst_json(Writer<WriteLock>& writer,
-                         DzFrameType frame_type,
+                         dztrader::FrameType frame_type,
                          std::string_view instance_id,
                          const T& obj) {
     const auto json_str = nlohmann::json(obj).dump();
@@ -33,7 +33,7 @@ bool write_ext_inst_json(Writer<WriteLock>& writer,
 }
 
 template <AllowedWriteLock WriteLock, typename T>
-bool write_ext_json(Writer<WriteLock>& writer, DzFrameType frame_type, const T& obj) {
+bool write_ext_json(Writer<WriteLock>& writer, dztrader::FrameType frame_type, const T& obj) {
     const auto json_str = nlohmann::json(obj).dump();
     return writer.write_ext_frame(frame_type, reinterpret_cast<const std::byte*>(json_str.c_str()),
                                   static_cast<uint32_t>(json_str.size()));

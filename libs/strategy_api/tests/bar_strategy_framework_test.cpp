@@ -63,7 +63,7 @@ constexpr std::string_view kInstrumentA = "rb2601";
 constexpr std::string_view kInstrumentB = "rb2605";
 
 /// 交易日（任意正数；builder 只要求 > 0 且不倒退）
-constexpr DzDate kTradingDay = 20000;
+constexpr dztrader::Date kTradingDay{20000};
 
 /// 用户序列的声明初值（#158：静默填窗期框架逐根写入，回调期首根回调时历史位应全是它）
 constexpr double kUserSeriesInitD = 7.5;
@@ -72,7 +72,7 @@ constexpr std::int64_t kUserSeriesInitI = 11;
 /// 门禁用例的显式可读深度（= `MAX_LOOKBACK_MIN`）：静态填窗只要 32 根 bar
 constexpr std::int32_t kTestMaxLookback = dztrader::series_internal::MAX_LOOKBACK_MIN;
 
-/// `DzVolume` 上限（手数越界拒单的用例：两次 `buy` 这个值，第二笔差量必然越界）
+/// `dztrader::Volume` 上限（手数越界拒单的用例：两次 `buy` 这个值，第二笔差量必然越界）
 constexpr dztrader::Volume kVolumeMax = std::numeric_limits<dztrader::Volume>::max();
 /// 两笔 `kVolumeMax` 的意图后应有的逻辑持仓（拒单不回流，逻辑账照常推进）
 constexpr dztrader::LargeVolume kTwiceVolumeMax =
@@ -138,24 +138,24 @@ struct ObservedEvent {
     std::vector<std::int64_t> user_i_history;   ///< 用户 int64 序列 `[0] … [size-1]`
     // #159：Tier 1 查询快照。每次回调抄一份，让「意图 → 台账」的接线可以在真实帧通道上
     // 被观测——包括「同一回调里 buy() 之后立刻读」与「close 时极值已含刚收 bar」。
-    std::int32_t market_position = 0;             ///< `ctx.market_position()`
-    dztrader::LargeVolume current_contracts = 0;  ///< `ctx.current_contracts()`
-    double avg_entry_price = 0;                   ///< `ctx.avg_entry_price()`
-    std::int32_t current_entries = 0;             ///< `ctx.current_entries()`
-    dztrader::LargeVolume max_contracts = 0;      ///< `ctx.max_contracts()`
-    std::int32_t max_entries = 0;                 ///< `ctx.max_entries()`
-    double entry_price = 0;                       ///< `ctx.entry_price()`
-    DzDate entry_date = DZ_DATE_NA;               ///< `ctx.entry_date()`
-    DzTime entry_time = 0;                        ///< `ctx.entry_time()`
-    double last_entry_price = 0;                  ///< `ctx.last_entry_price()`
-    double exit_price = 0;                        ///< `ctx.exit_price()`
-    std::int64_t bars_since_entry = -1;           ///< `ctx.bars_since_entry()`
-    std::int64_t bars_since_last_entry = -1;      ///< `ctx.bars_since_last_entry()`
-    std::int64_t bars_since_exit = -1;            ///< `ctx.bars_since_exit()`
-    double position_profit = 0;                   ///< `ctx.position_profit()`
-    double contract_profit = 0;                   ///< `ctx.contract_profit()`
-    double max_position_profit = 0;               ///< `ctx.max_position_profit()`
-    double max_position_loss = 0;                 ///< `ctx.max_position_loss()`
+    std::int32_t market_position = 0;                     ///< `ctx.market_position()`
+    dztrader::LargeVolume current_contracts = 0;          ///< `ctx.current_contracts()`
+    double avg_entry_price = 0;                           ///< `ctx.avg_entry_price()`
+    std::int32_t current_entries = 0;                     ///< `ctx.current_entries()`
+    dztrader::LargeVolume max_contracts = 0;              ///< `ctx.max_contracts()`
+    std::int32_t max_entries = 0;                         ///< `ctx.max_entries()`
+    double entry_price = 0;                               ///< `ctx.entry_price()`
+    dztrader::Date entry_date = dztrader::Date::INVALID;  ///< `ctx.entry_date()`
+    dztrader::Time entry_time{0};                         ///< `ctx.entry_time()`
+    double last_entry_price = 0;                          ///< `ctx.last_entry_price()`
+    double exit_price = 0;                                ///< `ctx.exit_price()`
+    std::int64_t bars_since_entry = -1;                   ///< `ctx.bars_since_entry()`
+    std::int64_t bars_since_last_entry = -1;              ///< `ctx.bars_since_last_entry()`
+    std::int64_t bars_since_exit = -1;                    ///< `ctx.bars_since_exit()`
+    double position_profit = 0;                           ///< `ctx.position_profit()`
+    double contract_profit = 0;                           ///< `ctx.contract_profit()`
+    double max_position_profit = 0;                       ///< `ctx.max_position_profit()`
+    double max_position_loss = 0;                         ///< `ctx.max_position_loss()`
     // #162：每次回调读一次参数（「`param set` 之后 B 重读到新值」的唯一可观测证据）
     double param_fast = -1;  ///< `ctx.param<double>("fast", -1)`
     std::string param_mode;  ///< `ctx.param<std::string>("mode", "<unset>")`
@@ -899,37 +899,46 @@ std::string describe_events(const std::vector<ObservedEvent>& events) {
     return text;
 }
 
-DzTick make_tick_on(std::string_view instrument,
-                    DzDate date,
-                    int32_t clock_sec,
-                    double price,
-                    int32_t cum_volume,
-                    double cum_turnover);
+dztrader::Tick make_tick_on(std::string_view instrument,
+                            dztrader::Date date,
+                            dztrader::Time clock,
+                            double price,
+                            int32_t cum_volume,
+                            double cum_turnover);
 
 /// @brief 构造一笔 tick（累计量额按调用方给的值，必须单调不减）
-DzTick make_tick(std::string_view instrument,
-                 int32_t clock_sec,
-                 double price,
-                 int32_t cum_volume,
-                 double cum_turnover) {
-    return make_tick_on(instrument, kTradingDay, clock_sec, price, cum_volume, cum_turnover);
+dztrader::Tick make_tick(std::string_view instrument,
+                         dztrader::Time clock,
+                         double price,
+                         int32_t cum_volume,
+                         double cum_turnover) {
+    return make_tick_on(instrument, kTradingDay, clock, price, cum_volume, cum_turnover);
+}
+
+/// @brief 构造一笔 tick 的便捷重载：墙钟秒数显式构造成 `dztrader::Time`
+dztrader::Tick make_tick(std::string_view instrument,
+                         int32_t clock_sec,
+                         double price,
+                         int32_t cum_volume,
+                         double cum_turnover) {
+    return make_tick(instrument, dztrader::Time{clock_sec}, price, cum_volume, cum_turnover);
 }
 
 /// @brief 构造一笔指定交易日的 tick（跨日脚本用）
-DzTick make_tick_on(std::string_view instrument,
-                    DzDate date,
-                    int32_t clock_sec,
-                    double price,
-                    int32_t cum_volume,
-                    double cum_turnover) {
-    DzTick tick{};
+dztrader::Tick make_tick_on(std::string_view instrument,
+                            dztrader::Date date,
+                            dztrader::Time clock,
+                            double price,
+                            int32_t cum_volume,
+                            double cum_turnover) {
+    dztrader::Tick tick{};
     const std::size_t copy_len = instrument.size() < sizeof(tick.instrument_id) - 1
                                      ? instrument.size()
                                      : sizeof(tick.instrument_id) - 1;
     std::memcpy(tick.instrument_id, instrument.data(), copy_len);
     tick.instrument_id[copy_len] = '\0';
     tick.date = date;
-    tick.time = clock_sec;
+    tick.time = clock;
     tick.last_price = price;
     tick.volume = cum_volume;
     tick.turnover = cum_turnover;
@@ -971,7 +980,7 @@ std::vector<dztrader::bar::Bar> make_archive_history(
         bar.close = (i % 2 == 0) ? bar.open + 1.0 : bar.open - 0.5;
         bar.volume = 10;
         bar.turnover = bar.close * 10.0;
-        bar.open_interest = 1000 + static_cast<DzLargeVolume>(i);
+        bar.open_interest = 1000 + static_cast<dztrader::LargeVolume>(i);
         cum_volume += bar.volume;
         cum_turnover += bar.turnover;
         bar.cum_volume = cum_volume;
@@ -999,7 +1008,8 @@ using dztrader::strategy_api::test::TSEC_09_00;
 constexpr std::int32_t kAuctionBeginSec = TSEC_09_00 - 60;
 
 /// @brief 日盘静默填窗的起始墙钟秒（09:00；`warm_up` 按墙钟秒步进）
-constexpr std::int32_t kDaySessionWarmupClock = dztrader::bar::TradingTime::to_clock(TSEC_09_00);
+constexpr std::int32_t kDaySessionWarmupClock =
+    dztrader::bar::TradingTime::to_clock(TSEC_09_00).seconds_since_midnight();
 
 /**
  * @brief 框架集成测试夹具：临时 home + 真实通道 + 确定性配置
@@ -1111,11 +1121,11 @@ protected:
     }
 
     /// @brief 写一帧 tick（无 gtest 断言：可在任意线程调用）
-    bool write_tick(const DzTick& tick) {
+    bool write_tick(const dztrader::Tick& tick) {
         try {
             dztrader::shm::MultiWriter writer =
                 dztrader::shm::MultiWriter::create(open_md_meta(), "bar_framework_test_md_writer");
-            return writer.write_frame(DZ_FRAME_TICK, tick);
+            return writer.write_frame(dztrader::FRAME_TICK, tick);
         } catch (...) {
             return false;
         }
@@ -1123,7 +1133,7 @@ protected:
 
     /// @brief 写一条定向本策略的 UI_INPUT 帧（#162；命令文本，无 NUL 结尾也合法）
     ///
-    /// 与 SHUTDOWN 同一条 event 通道、同一套 `ext_inst` 布局；`DZ_FRAME_UI_INPUT` 的 payload
+    /// 与 SHUTDOWN 同一条 event 通道、同一套 `ext_inst` 布局；`dztrader::FRAME_UI_INPUT` 的 payload
     /// 是 UTF-8 文本、**不以 NUL 结尾**（长度由 `data_size` 给出），因此这里按字节数写、
     /// 不依赖 `strlen`。
     bool write_ui_input(std::string_view command) {
@@ -1131,7 +1141,7 @@ protected:
             dztrader::shm::MultiWriter writer =
                 dztrader::shm::MultiWriter::create(open_event_meta(), "bar_framework_test_writer");
             const bool written =
-                writer.write_ext_inst_frame(DZ_FRAME_UI_INPUT, strategy_id_.c_str(),
+                writer.write_ext_inst_frame(dztrader::FRAME_UI_INPUT, strategy_id_.c_str(),
                                             reinterpret_cast<const std::byte*>(command.data()),
                                             static_cast<std::uint32_t>(command.size()));
             writer.notify_subscribers();
@@ -1161,7 +1171,8 @@ protected:
         try {
             dztrader::shm::MultiWriter writer =
                 dztrader::shm::MultiWriter::create(open_event_meta(), "bar_framework_test_writer");
-            (void)writer.write_ext_inst_frame(DZ_FRAME_SHUTDOWN, strategy_id_.c_str(), nullptr, 0);
+            (void)writer.write_ext_inst_frame(dztrader::FRAME_SHUTDOWN, strategy_id_.c_str(),
+                                              nullptr, 0);
             writer.notify_subscribers();
         } catch (...) {
         }
@@ -1192,7 +1203,7 @@ protected:
      * @brief 在线程里启动策略，并把 18:00 回卷时刻换到「若干秒后」（#158 定时器路径用例）
      *
      * 18:00 真实定时器要等一天，Seam A 集成测试因此经内部接缝注入一个近未来时刻：定时器
-     * 仍走完整的 `dz_schedule_daily` → `DZ_FRAME_SCHEDULE` → `on_schedule` 链路，只是触发
+     * 仍走完整的 `dz_schedule_daily` → `dztrader::FRAME_SCHEDULE` → `on_schedule` 链路，只是触发
      * 时刻可控。B 观察到的值必须与推进前兜底路径完全一致。
      *
      * @param seconds_from_now 相对「现在」的秒数（1–3 秒，留足启动与断言时间）
@@ -1332,8 +1343,8 @@ protected:
                             std::int32_t day_offset,
                             std::int32_t tsec,
                             double price,
-                            DzVolume volume) {
-        return write_tick(make_tick_on(instrument, kTradingDay + day_offset,
+                            dztrader::Volume volume) {
+        return write_tick(make_tick_on(instrument, kTradingDay.add_days(day_offset),
                                        dztrader::bar::TradingTime::to_clock(tsec), price, volume,
                                        price * static_cast<double>(volume)));
     }
@@ -1350,17 +1361,17 @@ protected:
      * 累计量额**不跨日重置**：跨日后 builder 以 0 为基准比较，继续单调递增天然合法。
      */
     struct BarScriptCursor {
-        DzDate date = kTradingDay;      ///< 当前交易日
-        std::int32_t tsec = 21600;      ///< 当前交易日内秒（21600 = 墙钟 0:00）
-        std::int32_t cum_volume = 10;   ///< 累计成交量（单调不减）
-        double price = 100.0;           ///< 本根 bar 的价格（每根 +1）
-        std::int32_t bars_emitted = 0;  ///< 已产出 bar 数
+        dztrader::Date date = kTradingDay;  ///< 当前交易日
+        std::int32_t tsec = 21600;          ///< 当前交易日内秒（21600 = 墙钟 0:00）
+        std::int32_t cum_volume = 10;       ///< 累计成交量（单调不减）
+        double price = 100.0;               ///< 本根 bar 的价格（每根 +1）
+        std::int32_t bars_emitted = 0;      ///< 已产出 bar 数
     };
 
     /// @brief 按 900 秒步进推进一步游标并写出该 bar 的 tick
     void emit_900_second_bar(std::string_view instrument, BarScriptCursor& cursor) {
         const double turnover = cursor.price * static_cast<double>(cursor.cum_volume);
-        const int32_t clock_sec = dztrader::bar::TradingTime::to_clock(cursor.tsec);
+        const dztrader::Time clock_sec = dztrader::bar::TradingTime::to_clock(cursor.tsec);
         EXPECT_TRUE(write_tick(make_tick_on(instrument, cursor.date, clock_sec, cursor.price,
                                             cursor.cum_volume, turnover)));
         ++cursor.bars_emitted;
@@ -1369,7 +1380,7 @@ protected:
         cursor.tsec += 900;
         if (cursor.tsec >= 86400) {
             cursor.tsec -= 86400;
-            ++cursor.date;
+            cursor.date = cursor.date.add_days(1);
         }
     }
 
@@ -1407,18 +1418,18 @@ protected:
 
     // ---- 订单帧 / 上报帧 probe（#160：SDK 写出的帧在通道里，用独立 reader 观察）----
 
-    /// @brief 本用例观测到的订单帧（`DZ_FRAME_TD_ORDER_REQ` 的 payload）
+    /// @brief 本用例观测到的订单帧（`dztrader::FRAME_TD_ORDER_REQ` 的 payload）
     struct ObservedOrder {
-        std::string account_id;                             ///< 挂靠账户
-        std::string instrument_id;                          ///< 合约代码
-        DzDirection direction = DZ_DIRECTION_NET;           ///< 方向
-        DzPriceType price_type = DZ_PRICE_LIMIT;            ///< 价格类型
-        DzPositionEffect effect = DZ_POSITION_EFFECT_AUTO;  ///< 开平
-        double price = 0;                                   ///< 委托价
-        dztrader::Volume volume = 0;                        ///< 委托手数
+        std::string account_id;                                            ///< 挂靠账户
+        std::string instrument_id;                                         ///< 合约代码
+        dztrader::Direction direction = dztrader::Direction::Net;          ///< 方向
+        dztrader::PriceType price_type = dztrader::PriceType::Limit;       ///< 价格类型
+        dztrader::PositionEffect effect = dztrader::PositionEffect::Auto;  ///< 开平
+        double price = 0;                                                  ///< 委托价
+        dztrader::Volume volume = 0;                                       ///< 委托手数
     };
 
-    /// @brief 本用例观测到的上报帧（`DZ_FRAME_SET_LOGICAL_POSITION` 的 payload）
+    /// @brief 本用例观测到的上报帧（`dztrader::FRAME_SET_LOGICAL_POSITION` 的 payload）
     struct ObservedPositionReport {
         std::string account_id;                ///< 挂靠账户
         std::string instrument_id;             ///< 合约代码
@@ -1460,8 +1471,8 @@ protected:
         }
         while (const std::byte* frame = probe_->next_frame()) {
             const dztrader::shm::FrameView view(frame);
-            if (view.type() == DZ_FRAME_TD_ORDER_REQ) {
-                const auto& req = view.payload<DzOrderReq>();
+            if (view.type() == dztrader::FRAME_TD_ORDER_REQ) {
+                const auto& req = view.payload<dztrader::OrderReq>();
                 ObservedOrder order;
                 order.account_id = req.account_id;
                 order.instrument_id = req.instrument_id;
@@ -1471,19 +1482,19 @@ protected:
                 order.price = req.price;
                 order.volume = req.volume;
                 orders_.push_back(std::move(order));
-            } else if (view.type() == DZ_FRAME_SET_LOGICAL_POSITION) {
-                const auto& pos = view.payload<DzLogicalPosition>();
+            } else if (view.type() == dztrader::FRAME_SET_LOGICAL_POSITION) {
+                const auto& pos = view.payload<dztrader::LogicalPosition>();
                 ObservedPositionReport report;
                 report.account_id = pos.account_id;
                 report.instrument_id = pos.instrument_id;
                 report.net_volume = pos.net_volume;
                 reports_.push_back(std::move(report));
-            } else if (view.type() == DZ_FRAME_OUTPUT_UI) {
+            } else if (view.type() == dztrader::FRAME_OUTPUT_UI) {
                 // #162：OUTPUT_UI 是变长 ext_inst 帧（instance_id = 策略 ID，payload = UTF-8 文本）
                 const auto size = static_cast<std::size_t>(view.ext_inst_payload_size());
                 ui_outputs_.emplace_back(reinterpret_cast<const char*>(view.ext_inst_payload()),
                                          size);
-            } else if (view.type() == DZ_FRAME_NOTIFY_UI) {
+            } else if (view.type() == dztrader::FRAME_NOTIFY_UI) {
                 // #162：dz_notify_ui 写 JSON payload（source/level/message/timestamp/popup）
                 const auto size = static_cast<std::size_t>(view.ext_payload_size());
                 ui_notifications_.emplace_back(reinterpret_cast<const char*>(view.ext_payload()),
@@ -1546,11 +1557,11 @@ protected:
         std::string instrument_id;
         std::int32_t period_sec = 0;
         std::optional<std::int32_t> warmup_bars;
-        std::optional<DzDate> warmup_from;
+        std::optional<dztrader::Date> warmup_from;
     };
 
     /// @brief 注入的交易小节/竞价窗口表（默认退化表；#163 的竞价用例换成含 Open 窗口的表）
-    dztrader::bar::TradingSessionTable injected_session_table_ =
+    dztrader::TradingSessionTable injected_session_table_ =
         dztrader::degraded_trading_session_table();
 
     /// @brief 假历史 bar 源：instrument → 归档 bar（升序）；缺省 = Unavailable
@@ -1699,7 +1710,7 @@ protected:
 // ============================================================
 
 TEST(BarStrategyDegradedSessionTable, CoversWholeTradingDayWithoutAuctionWindows) {
-    const dztrader::bar::TradingSessionTable table = dztrader::degraded_trading_session_table();
+    const dztrader::TradingSessionTable table = dztrader::degraded_trading_session_table();
     ASSERT_TRUE(table.valid());
     ASSERT_EQ(table.session_count, 1);
     EXPECT_EQ(table.sessions[0].begin_sec, 0);
@@ -2146,7 +2157,7 @@ TEST_F(BarStrategyFrameworkTest, LastBarIsNotClosedWithoutALaterTick) {
  *   回调期推进 120 根必然把 `end` 推满，`advance_bar` 内联搬移。
  * - **轮 2（定时器）**：同一份 tick 脚本 + **显式大余量 192**（`buffer_bars=224`，152 根内
  *   绝不触发兜底）+ 把回卷时刻换到 2 秒后。本轮每次回卷都只能来自
- *   `DZ_FRAME_SCHEDULE` → `on_schedule` → `relocate_live_instruments`。
+ *   `dztrader::FRAME_SCHEDULE` → `on_schedule` → `relocate_live_instruments`。
  *
  * 两种触发的**布局变换是同一个 `InstrumentContext::relocate()`**；本用例断言 B 观察到的
  * 回调序列、`bar_index`、窗口长度、以及与 `price` 序列相关的每根历史值、两条用户序列的
@@ -2188,7 +2199,7 @@ TEST_F(BarStrategyFrameworkTest, RelocationPathsAreInvisibleToStrategy) {
     // 这里是全文件**唯一**必须按流逝时间等待的地方：回卷对 B 完全不可见（纯布局），
     // 没有可轮询的观测量，而触发源就是墙钟定时器。因此按注入的触发时刻算绝对截止时间
     // （`start + 2s` 布置，留 1s 余量），而不是睡满一个拍脑袋的固定时长；期间持续唤醒
-    // 策略线程，让它尽早消费 DZ_FRAME_SCHEDULE。
+    // 策略线程，让它尽早消费 dztrader::FRAME_SCHEDULE。
     feed_900_second_callback_stage(kInstrumentA, timer_cursor, kCallbackBars / 2);
     const auto timer_deadline = std::chrono::steady_clock::now() + kRollbackWait;
     while (std::chrono::steady_clock::now() < timer_deadline) {
@@ -2692,7 +2703,8 @@ TEST_F(BarStrategyFrameworkTest, IntentLedgerIsWiredIntoRealCallbacks) {
     EXPECT_EQ(open_fill->bars_since_entry, 1) << "one bar after the entry bar";
     // 进场时间 = **该 bar 的标准结束时间**（begin_sec + period_sec），不是 tick 时间。
     // tick 脚本把 tick 落在桶起点（clock = 起点），所以若实现误取 tick 时间，这里会差 60s。
-    const std::int32_t fill_tsec = dztrader::bar::TradingTime::from_clock(warmed_up_clock(-1));
+    const std::int32_t fill_tsec =
+        dztrader::bar::TradingTime::from_clock(dztrader::Time{warmed_up_clock(-1)});
     const std::int32_t fill_begin = fill_tsec - fill_tsec % 60;
     EXPECT_EQ(open_fill->entry_date, kTradingDay);
     EXPECT_EQ(open_fill->entry_time, dztrader::bar::TradingTime::to_clock(fill_begin + 60))
@@ -2862,25 +2874,25 @@ TEST_F(BarStrategyFrameworkTest, AttachedAccountsMirrorAndReverseWithSingleDelta
     // 建多：账户手数 = L_i(P=+3)，scale 1.0 → 3、scale 0.5 → 2（1.5 四舍五入）
     EXPECT_EQ(buy1.account_id, "CTP001");
     EXPECT_EQ(buy1.instrument_id, kInstrumentA);
-    EXPECT_EQ(buy1.direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(buy1.direction, dztrader::Direction::Long);
     EXPECT_EQ(buy1.volume, 3);
     EXPECT_DOUBLE_EQ(buy1.price, fill_price);
-    EXPECT_EQ(buy1.effect, DZ_POSITION_EFFECT_AUTO) << "effect is always AUTO";
+    EXPECT_EQ(buy1.effect, dztrader::PositionEffect::Auto) << "effect is always AUTO";
 
     EXPECT_EQ(buy2.account_id, "CTP002");
-    EXPECT_EQ(buy2.direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(buy2.direction, dztrader::Direction::Long);
     EXPECT_EQ(buy2.volume, 2) << "L = 0.5 * 3 = 1.5 rounds to 2";
     EXPECT_DOUBLE_EQ(buy2.price, fill_price);
 
     // 反手：每账户**一张**卖单，手数 = L(-3) - L(+3) 的幅值（6 与 4），不是「先平 3 再开 3」
     EXPECT_EQ(sell1.account_id, "CTP001");
-    EXPECT_EQ(sell1.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(sell1.direction, dztrader::Direction::Short);
     EXPECT_EQ(sell1.volume, 6) << "a reversal is a single delta order (-3 - 3 = -6)";
     EXPECT_DOUBLE_EQ(sell1.price, reverse_price);
-    EXPECT_EQ(sell1.effect, DZ_POSITION_EFFECT_AUTO);
+    EXPECT_EQ(sell1.effect, dztrader::PositionEffect::Auto);
 
     EXPECT_EQ(sell2.account_id, "CTP002");
-    EXPECT_EQ(sell2.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(sell2.direction, dztrader::Direction::Short);
     EXPECT_EQ(sell2.volume, 4) << "L(-3) - L(+3) = -2 - 2 = -4";
     EXPECT_DOUBLE_EQ(sell2.price, reverse_price);
 
@@ -3239,8 +3251,8 @@ TEST_F(BarStrategyFrameworkTest, OrderPriceIsClampedToLimitAndDiagnosed) {
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
 
     // 回调期第一笔 tick 带涨跌停：price 落在涨停价以下的正常价位，涨跌停分别是 110/90
-    DzTick tick = make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
-                            warmed_up_volume(0), warmed_up_price(0) * warmed_up_volume(0));
+    dztrader::Tick tick = make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
+                                    warmed_up_volume(0), warmed_up_price(0) * warmed_up_volume(0));
     tick.upper_limit_price = kUpperLimit;
     tick.lower_limit_price = 90.0;
     ASSERT_TRUE(write_tick(tick));
@@ -3451,7 +3463,7 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksAreDroppedAgainstFinalTail) {
 
     const dztrader::bar::Bar& anchor = history.back();
     const int32_t last_tick_sec = anchor.begin_sec + 30;
-    const auto cum_volume_after = static_cast<DzVolume>(anchor.cum_volume + 1);
+    const auto cum_volume_after = static_cast<dztrader::Volume>(anchor.cum_volume + 1);
 
     testing::internal::CaptureStderr();
     start_strategy_with_injected_dependencies();
@@ -3462,10 +3474,10 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksAreDroppedAgainstFinalTail) {
                   anchor.close, cum_volume_after, anchor.cum_turnover + 1.0)));
     ASSERT_TRUE(write_tick(make_tick(
         kInstrumentA, dztrader::bar::TradingTime::to_clock(last_tick_sec), anchor.close + 0.5,
-        static_cast<DzVolume>(cum_volume_after + 1), anchor.cum_turnover + 2.0)));
+        static_cast<dztrader::Volume>(cum_volume_after + 1), anchor.cum_turnover + 2.0)));
     ASSERT_TRUE(write_tick(
         make_tick(kInstrumentA, dztrader::bar::TradingTime::to_clock(anchor.begin_sec + 60 + 30),
-                  anchor.close + 1.0, static_cast<DzVolume>(cum_volume_after + 2),
+                  anchor.close + 1.0, static_cast<dztrader::Volume>(cum_volume_after + 2),
                   anchor.cum_turnover + 3.0)));
     release_history_loader();
 
@@ -3516,7 +3528,7 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksContinueFormingTailWithoutDuplicat
     history_barrier_enabled_ = true;
 
     const dztrader::bar::Bar& anchor = history.back();
-    const auto cum_volume_after = static_cast<DzVolume>(anchor.cum_volume + 1);
+    const auto cum_volume_after = static_cast<dztrader::Volume>(anchor.cum_volume + 1);
 
     testing::internal::CaptureStderr();
     start_strategy_with_injected_dependencies();
@@ -3527,11 +3539,11 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksContinueFormingTailWithoutDuplicat
                   anchor.close, cum_volume_after, anchor.cum_turnover + 1.0)));
     ASSERT_TRUE(write_tick(
         make_tick(kInstrumentA, dztrader::bar::TradingTime::to_clock(anchor.begin_sec + 40),
-                  anchor.close + 2.0, static_cast<DzVolume>(cum_volume_after + 1),
+                  anchor.close + 2.0, static_cast<dztrader::Volume>(cum_volume_after + 1),
                   anchor.cum_turnover + 2.0)));
     ASSERT_TRUE(write_tick(
         make_tick(kInstrumentA, dztrader::bar::TradingTime::to_clock(anchor.begin_sec + 60 + 30),
-                  anchor.close + 1.0, static_cast<DzVolume>(cum_volume_after + 2),
+                  anchor.close + 1.0, static_cast<dztrader::Volume>(cum_volume_after + 2),
                   anchor.cum_turnover + 3.0)));
     release_history_loader();
 
@@ -3712,8 +3724,7 @@ TEST_F(BarStrategyFrameworkTest, WarmupFromModeForwardsStartDateToSource) {
     ASSERT_EQ(history_queries_.size(), 1U);
     EXPECT_FALSE(history_queries_[0].warmup_bars.has_value());
     ASSERT_TRUE(history_queries_[0].warmup_from.has_value());
-    EXPECT_EQ(*history_queries_[0].warmup_from,
-              static_cast<DzDate>(dztrader::Date::from_string("2026-01-05").days_since_epoch()));
+    EXPECT_EQ(*history_queries_[0].warmup_from, dztrader::Date::from_string("2026-01-05"));
     EXPECT_NE(stderr_text.find("replayed_bars=8"), std::string::npos) << stderr_text;
     // `from` 模式的回放计划也要按日期跨度估算（起始日在过去 → 根数 > 0），否则成本 WARN 失效
     EXPECT_EQ(stderr_text.find("warmup_bars=0"), std::string::npos) << stderr_text;
@@ -3782,12 +3793,12 @@ TEST_F(BarStrategyFrameworkTest, InsufficientHistoryFillsRemainderFromLive) {
     const std::int32_t first_begin =
         kHistoryFirstBeginSec + static_cast<std::int32_t>(available) * 60;
     double price = 300.0;
-    DzVolume cum_volume = static_cast<DzVolume>(history.back().cum_volume);
+    dztrader::Volume cum_volume = static_cast<dztrader::Volume>(history.back().cum_volume);
     double cum_turnover = history.back().cum_turnover;
     // 补 22 根静默 bar 后窗口才装满，再补 1 根新桶的 tick 才会触发 close(31)
     for (std::int32_t index = 0; index <= kTestMaxLookback - static_cast<std::int32_t>(available);
          ++index) {
-        cum_volume = static_cast<DzVolume>(cum_volume + 10);
+        cum_volume = static_cast<dztrader::Volume>(cum_volume + 10);
         cum_turnover += price * 10.0;
         ASSERT_TRUE(write_tick(make_tick(
             kInstrumentA, dztrader::bar::TradingTime::to_clock(first_begin + index * 60 + 30),
@@ -3862,7 +3873,7 @@ TEST_F(BarStrategyFrameworkTest, InjectedMetadataRecoversTier1AndPriceAlignment)
     ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_TRUE(write_tick(make_tick(
         kInstrumentA, dztrader::bar::TradingTime::to_clock(anchor.begin_sec + 60 + 30), 4500.3,
-        static_cast<DzVolume>(anchor.cum_volume + 10), anchor.cum_turnover + 45003.0)));
+        static_cast<dztrader::Volume>(anchor.cum_volume + 10), anchor.cum_turnover + 45003.0)));
     ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 4 * 4 + 1));
     stop_strategy();
     const std::string stderr_text = testing::internal::GetCapturedStderr();
@@ -3873,7 +3884,7 @@ TEST_F(BarStrategyFrameworkTest, InjectedMetadataRecoversTier1AndPriceAlignment)
     EXPECT_EQ(stderr_text.find("instrument metadata unavailable |"), std::string::npos)
         << stderr_text;
     ASSERT_EQ(orders_.size(), 1U);
-    EXPECT_EQ(orders_[0].direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders_[0].direction, dztrader::Direction::Long);
     EXPECT_DOUBLE_EQ(orders_[0].price, 4500.0) << "order price must be aligned to the price tick";
     // 回放期 2 手 + live 加 1 手：差量成交 1 手
     EXPECT_EQ(orders_[0].volume, 1);
@@ -4199,7 +4210,7 @@ TEST_F(BarStrategyFrameworkTest, RejectedWritebackLeavesMemoryAndDiskUnchanged) 
     // 写盘失败，会多一张 `-3` 的平仓单；若它先发单再写盘，同样会多一张。
     ASSERT_EQ(orders_.size(), 1U) << "a rejected command must not place orders; got "
                                   << orders_.size();
-    EXPECT_EQ(orders_[0].direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders_[0].direction, dztrader::Direction::Long);
     EXPECT_EQ(orders_[0].volume, 3);
     // 上报同样只有建仓那一条（净 3），没有清零上报
     const auto intent_only = intent_reports(1);
@@ -4240,8 +4251,9 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncSubmitsClosingOrderThenDestroy
     ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     // 先喂一笔 tick 让 tick 快照有效（同步单要取对手价/最新价）。给一个明确的盘口。
-    DzTick quoting = make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
-                               warmed_up_volume(0), warmed_up_price(0) * warmed_up_volume(0));
+    dztrader::Tick quoting =
+        make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0), warmed_up_volume(0),
+                  warmed_up_price(0) * warmed_up_volume(0));
     quoting.bid_price[0] = 4999.5;
     quoting.ask_price[0] = 5000.5;
     quoting.last_price = 5000.0;
@@ -4273,11 +4285,11 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncSubmitsClosingOrderThenDestroy
     const ObservedOrder& close_order = orders_[1];
     EXPECT_EQ(close_order.account_id, "CTP001");
     EXPECT_EQ(close_order.instrument_id, kInstrumentA);
-    EXPECT_EQ(close_order.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(close_order.direction, dztrader::Direction::Short);
     EXPECT_EQ(close_order.volume, 4);
     EXPECT_DOUBLE_EQ(close_order.price, 4999.5)
         << "a sell sync order must take bid1 (the opponent price)";
-    EXPECT_EQ(close_order.effect, DZ_POSITION_EFFECT_AUTO);
+    EXPECT_EQ(close_order.effect, dztrader::PositionEffect::Auto);
 
     // 2) 清零上报
     bool saw_zero = false;
@@ -4363,8 +4375,9 @@ TEST_F(BarStrategyFrameworkTest, AccountCommandsSubmitOnlyCommandInducedDeltas) 
     ASSERT_TRUE(wait_for_events(1));
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     // 有盘口才能取对手价
-    DzTick quoting = make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
-                               warmed_up_volume(0), warmed_up_price(0) * warmed_up_volume(0));
+    dztrader::Tick quoting =
+        make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0), warmed_up_volume(0),
+                  warmed_up_price(0) * warmed_up_volume(0));
     quoting.bid_price[0] = 4999.5;
     quoting.ask_price[0] = 5000.5;
     quoting.last_price = 5000.0;
@@ -4390,12 +4403,12 @@ TEST_F(BarStrategyFrameworkTest, AccountCommandsSubmitOnlyCommandInducedDeltas) 
     // 只有两笔意图之外的订单帧：set 的差量 2 手买、del 的平仓 4 手卖
     ASSERT_EQ(orders_.size(), 2U) << "nosync add must not order; got " << orders_.size();
     EXPECT_EQ(orders_[0].account_id, "CTP002");
-    EXPECT_EQ(orders_[0].direction, DZ_DIRECTION_LONG);
+    EXPECT_EQ(orders_[0].direction, dztrader::Direction::Long);
     EXPECT_EQ(orders_[0].volume, 2) << "set: L(1.0) - L(0.5) = 4 - 2";
     EXPECT_DOUBLE_EQ(orders_[0].price, 5000.5) << "a buy sync order must take ask1";
 
     EXPECT_EQ(orders_[1].account_id, "CTP002");
-    EXPECT_EQ(orders_[1].direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(orders_[1].direction, dztrader::Direction::Short);
     EXPECT_EQ(orders_[1].volume, 4) << "del: -L = -4";
     EXPECT_DOUBLE_EQ(orders_[1].price, 4999.5) << "a sell sync order must take bid1";
 }
@@ -4403,8 +4416,9 @@ TEST_F(BarStrategyFrameworkTest, AccountCommandsSubmitOnlyCommandInducedDeltas) 
 /**
  * **`market` 只影响同步单价格方式**（AC「`market` 只影响同步单价格方式」）。
  *
- * 带 `market` 时走市价单（`price_type == DZ_PRICE_MARKET`、价格 0），而不是对手价限价单。
- * 同时验证 `market` 对 `sync` 之外的路径没有副作用：不带 `sync` 的 `market` 不发单。
+ * 带 `market` 时走市价单（`price_type == dztrader::PriceType::Market`、价格
+ * 0），而不是对手价限价单。 同时验证 `market` 对 `sync` 之外的路径没有副作用：不带 `sync` 的
+ * `market` 不发单。
  */
 TEST_F(BarStrategyFrameworkTest, MarketKeywordSwitchesSyncOrderToMarketPriceType) {
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
@@ -4441,11 +4455,11 @@ TEST_F(BarStrategyFrameworkTest, MarketKeywordSwitchesSyncOrderToMarketPriceType
     ASSERT_EQ(orders_.size(), 2U) << "entry order + one sync+market order; got " << orders_.size();
     EXPECT_EQ(orders_[0].account_id, "CTP001")
         << "the entry intent still goes to the attached account";
-    EXPECT_EQ(orders_[0].price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(orders_[0].price_type, dztrader::PriceType::Limit);
 
     const ObservedOrder& market_order = orders_[1];
     EXPECT_EQ(market_order.account_id, "CTP003");
-    EXPECT_EQ(market_order.price_type, DZ_PRICE_MARKET);
+    EXPECT_EQ(market_order.price_type, dztrader::PriceType::Market);
     EXPECT_DOUBLE_EQ(market_order.price, 0.0) << "a market order carries no limit price";
     EXPECT_EQ(market_order.volume, 3) << "P = 3, scale 1.0 -> L = 3";
 }
@@ -4768,7 +4782,7 @@ TEST_F(BarStrategyFrameworkTest, AccountScaleAboveMaxIsRejectedWithoutChangingMa
  *
  * 这是 AC 里唯一没有其它用例覆盖的一半：写帧彻底失败（shm 页满）在测试里无法确定性触发，但
  * 「单没发出去而逻辑账照常推进」这条**性质**有一条可复现的入口——账户差量手数超出
- * `DzVolume` 上限时 `order_volume()` 返回 `nullopt`，单被拒（`order rejected | …
+ * `dztrader::Volume` 上限时 `order_volume()` 返回 `nullopt`，单被拒（`order rejected | …
  * reason=volume_out_of_range`），而 `PositionState` 已经按 B 的意图推进。
  *
  * 构造：B 两次 `buy(INT32_MAX)`。第一次差量恰好等于上限、发单成功；第二次差量约为上限的
@@ -4776,7 +4790,7 @@ TEST_F(BarStrategyFrameworkTest, AccountScaleAboveMaxIsRejectedWithoutChangingMa
  */
 TEST_F(BarStrategyFrameworkTest, RejectedOrderStillAdvancesTheLogicalLedger) {
     // 挂靠比率 2.0 + `max_scale` 2.0：一笔 `buy(INT32_MAX)` 的目标 L = 2×INT32_MAX，差量因此
-    // **超过** `DzVolume` 上限 → `order_volume()` 返回 nullopt → 单被拒。这是「单没发出去」
+    // **超过** `dztrader::Volume` 上限 → `order_volume()` 返回 nullopt → 单被拒。这是「单没发出去」
     // 在测试里唯一可确定性复现的入口（写帧失败依赖 shm 页满，无法构造）。
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
                  R"([{"account_id": "CTP001", "scale": 2.0}])", "  \"max_scale\": 2.0,\n");
@@ -5088,9 +5102,9 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
     for (const ObservedOrder& order : orders_) {
         EXPECT_EQ(order.account_id, "CTP001");
         EXPECT_EQ(order.instrument_id, std::string(kInstrumentA));
-        EXPECT_EQ(order.direction, DZ_DIRECTION_LONG);
-        EXPECT_EQ(order.price_type, DZ_PRICE_LIMIT);
-        EXPECT_EQ(order.effect, DZ_POSITION_EFFECT_AUTO);
+        EXPECT_EQ(order.direction, dztrader::Direction::Long);
+        EXPECT_EQ(order.price_type, dztrader::PriceType::Limit);
+        EXPECT_EQ(order.effect, dztrader::PositionEffect::Auto);
         EXPECT_EQ(order.volume, 2);
     }
 }
@@ -5255,7 +5269,7 @@ TEST_F(BarStrategyFrameworkTest, AuctionPhaseIsSuppressedDuringReplay) {
     // last_tick = 08:59:59（合成 tick 全部落在 Open 窗口内，builder 相位为 true）。
     std::vector<dztrader::bar::Bar> history = make_archive_history(kTestMaxLookback, TSEC_09_00);
     dztrader::bar::Bar auction{};
-    auction.date = kTradingDay + 1;
+    auction.date = kTradingDay.add_days(1);
     auction.begin_sec = TSEC_09_00;
     auction.last_tick_sec = TSEC_09_00 - 1;
     auction.period_sec = 60;
@@ -5272,7 +5286,7 @@ TEST_F(BarStrategyFrameworkTest, AuctionPhaseIsSuppressedDuringReplay) {
     history.push_back(auction);
     // 竞价 bar 之后的普通 bar（关闭竞价 bar，并覆盖「回放里普通 bar 也是 false」）
     dztrader::bar::Bar after_auction{};
-    after_auction.date = kTradingDay + 1;
+    after_auction.date = kTradingDay.add_days(1);
     after_auction.begin_sec = TSEC_09_00 + 60;
     after_auction.last_tick_sec = TSEC_09_00 + 119;
     after_auction.period_sec = 60;
@@ -5297,7 +5311,8 @@ TEST_F(BarStrategyFrameworkTest, AuctionPhaseIsSuppressedDuringReplay) {
         dztrader::strategy_api::test::RecordingSink control_sink;
         dztrader::bar::IntradayBarBuilder<dztrader::strategy_api::test::RecordingSink>
             control_builder(day_auction_session_table(), 60, control_sink);
-        for (const DzTick& tick : dztrader::bar_strategy_internal::make_replay_ticks(auction)) {
+        for (const dztrader::Tick& tick :
+             dztrader::bar_strategy_internal::make_replay_ticks(auction)) {
             control_builder.on_tick(tick);
         }
         ASSERT_FALSE(control_sink.events.empty());
@@ -5627,19 +5642,19 @@ TEST_F(BarStrategyFrameworkTest, E2eAcceptanceDualMaStop) {
     ASSERT_EQ(orders_.size(), 6U) << "2 accounts × 3 intents; got " << orders_.size();
     struct ExpectedOrder {
         const char* account;
-        DzDirection direction;
+        dztrader::Direction direction;
         dztrader::Volume volume;
         double price;
     };
     const ExpectedOrder expected_orders[] = {
-        {"CTP001", DZ_DIRECTION_LONG, 2, kEntryPrice},
-        {"CTP002", DZ_DIRECTION_LONG, 1, kEntryPrice},
+        {"CTP001", dztrader::Direction::Long, 2, kEntryPrice},
+        {"CTP002", dztrader::Direction::Long, 1, kEntryPrice},
         // 反手：CTP001 qty = −2 −(+2) = −4；CTP002 qty = −1 −(+1) = −2——**各一张**卖单
-        {"CTP001", DZ_DIRECTION_SHORT, 4, kReversalPrice},
-        {"CTP002", DZ_DIRECTION_SHORT, 2, kReversalPrice},
+        {"CTP001", dztrader::Direction::Short, 4, kReversalPrice},
+        {"CTP002", dztrader::Direction::Short, 2, kReversalPrice},
         // 止损全平：CTP001 买回 2 手；CTP002 买回 1 手
-        {"CTP001", DZ_DIRECTION_LONG, 2, kStopClosePrice},
-        {"CTP002", DZ_DIRECTION_LONG, 1, kStopClosePrice},
+        {"CTP001", dztrader::Direction::Long, 2, kStopClosePrice},
+        {"CTP002", dztrader::Direction::Long, 1, kStopClosePrice},
     };
     for (std::size_t index = 0; index < orders_.size(); ++index) {
         SCOPED_TRACE(::testing::Message() << "order index=" << index);
@@ -5650,8 +5665,8 @@ TEST_F(BarStrategyFrameworkTest, E2eAcceptanceDualMaStop) {
         EXPECT_EQ(order.volume, expected_orders[index].volume);
         EXPECT_DOUBLE_EQ(order.price, expected_orders[index].price)
             << "the order price is the aligned intent limit price";
-        EXPECT_EQ(order.price_type, DZ_PRICE_LIMIT);
-        EXPECT_EQ(order.effect, DZ_POSITION_EFFECT_AUTO) << "every strategy intent is AUTO";
+        EXPECT_EQ(order.price_type, dztrader::PriceType::Limit);
+        EXPECT_EQ(order.effect, dztrader::PositionEffect::Auto) << "every strategy intent is AUTO";
     }
 
     // ── AC2-d：上报帧（基线 2 条 + 每笔意图每账户一条，net_volume 精确等于 L_i）──
@@ -5728,7 +5743,7 @@ TEST_F(BarStrategyFrameworkTest, E2eAccountCommandSyncSemantics) {
     std::int32_t previous_volume = cumulative_volume;
     cumulative_volume = warmed_up_volume(0);
     cumulative_turnover += 104.0 * static_cast<double>(cumulative_volume - previous_volume);
-    DzTick quoting =
+    dztrader::Tick quoting =
         make_tick(kInstrumentA, warmed_up_clock(0), 104.0, cumulative_volume, cumulative_turnover);
     quoting.bid_price[0] = kBid1;
     quoting.ask_price[0] = kAsk1;
@@ -5836,17 +5851,17 @@ TEST_F(BarStrategyFrameworkTest, E2eAccountCommandSyncSemantics) {
     ASSERT_EQ(orders_.size(), 3U) << "only sync commands may place orders; got " << orders_.size();
     struct ExpectedSyncOrder {
         const char* account;
-        DzDirection direction;
+        dztrader::Direction direction;
         dztrader::Volume volume;
         double price;
     };
     const ExpectedSyncOrder expected_orders[] = {
         // add CTP004 1.0 sync：买 2 手 @ 卖一
-        {"CTP004", DZ_DIRECTION_LONG, 2, kAsk1},
+        {"CTP004", dztrader::Direction::Long, 2, kAsk1},
         // set CTP003 scale 1.0 sync：L 1 → 2，差量买 1 手 @ 卖一
-        {"CTP003", DZ_DIRECTION_LONG, 1, kAsk1},
+        {"CTP003", dztrader::Direction::Long, 1, kAsk1},
         // del CTP003 sync：qty = −L = −2，卖 2 手 @ 买一
-        {"CTP003", DZ_DIRECTION_SHORT, 2, kBid1},
+        {"CTP003", dztrader::Direction::Short, 2, kBid1},
     };
     for (std::size_t index = 0; index < orders_.size(); ++index) {
         SCOPED_TRACE(::testing::Message() << "sync order index=" << index);
@@ -5857,8 +5872,8 @@ TEST_F(BarStrategyFrameworkTest, E2eAccountCommandSyncSemantics) {
         EXPECT_EQ(order.volume, expected_orders[index].volume);
         EXPECT_DOUBLE_EQ(order.price, expected_orders[index].price)
             << "a sync order prices at the opponent side (buy = ask1, sell = bid1)";
-        EXPECT_EQ(order.price_type, DZ_PRICE_LIMIT);
-        EXPECT_EQ(order.effect, DZ_POSITION_EFFECT_AUTO);
+        EXPECT_EQ(order.price_type, dztrader::PriceType::Limit);
+        EXPECT_EQ(order.effect, dztrader::PositionEffect::Auto);
     }
 }
 

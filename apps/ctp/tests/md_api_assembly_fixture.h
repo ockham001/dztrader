@@ -49,7 +49,7 @@
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "fake_ctp/fake_md_api.h"
 #include "fake_ctp/fake_md_backend.h"
@@ -401,36 +401,38 @@ protected:
 
     bool write_request_md_connect() {
         refresh_event_subscribers();
-        return platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_REQUEST_MD_CONNECT,
+        return platform::write_ext_inst_raw(*event_writer_, dztrader::FRAME_REQUEST_MD_CONNECT,
                                             gateway_name_);
     }
 
     bool write_request_md_disconnect() {
         refresh_event_subscribers();
-        return platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_REQUEST_MD_DISCONNECT,
+        return platform::write_ext_inst_raw(*event_writer_, dztrader::FRAME_REQUEST_MD_DISCONNECT,
                                             gateway_name_);
     }
 
     bool write_subscribe_req(const SubscribeReq& req) {
         refresh_event_subscribers();
-        return platform::write_ext_inst_json_obj(*event_writer_, DZ_FRAME_REQUEST_MD_SUBSCRIBE,
+        return platform::write_ext_inst_json_obj(*event_writer_,
+                                                 dztrader::FRAME_REQUEST_MD_SUBSCRIBE,
                                                  gateway_name_, nlohmann::json(req));
     }
 
     bool write_query_md_subscriptions(const nlohmann::json& query) {
         refresh_event_subscribers();
-        return platform::write_ext_inst_json_obj(*event_writer_, DZ_FRAME_QUERY_MD_SUBSCRIPTIONS,
-                                                 gateway_name_, query);
+        return platform::write_ext_inst_json_obj(
+            *event_writer_, dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS, gateway_name_, query);
     }
 
     bool write_query_full_snapshot() {
         refresh_event_subscribers();
-        return platform::write_ext_raw(*event_writer_, DZ_FRAME_QUERY_FULL_SNAPSHOT);
+        return platform::write_ext_raw(*event_writer_, dztrader::FRAME_QUERY_FULL_SNAPSHOT);
     }
 
     bool write_shutdown() {
         refresh_event_subscribers();
-        return platform::write_ext_inst_raw(*event_writer_, DZ_FRAME_SHUTDOWN, gateway_name_);
+        return platform::write_ext_inst_raw(*event_writer_, dztrader::FRAME_SHUTDOWN,
+                                            gateway_name_);
     }
 
     // === 后端快照 / 控制访问（加锁，跨线程安全）===
@@ -611,7 +613,7 @@ protected:
         }
     }
 
-    std::size_t count_frames(DzFrameType type) {
+    std::size_t count_frames(dztrader::FrameType type) {
         drain_frames();
         std::size_t count = 0;
         for (const auto& frame : frames_) {
@@ -622,7 +624,7 @@ protected:
         return count;
     }
 
-    bool has_ext_inst_frame(DzFrameType type, const std::string& instance_id) {
+    bool has_ext_inst_frame(dztrader::FrameType type, const std::string& instance_id) {
         drain_frames();
         for (const auto& frame : frames_) {
             const shm::FrameView view{frame.get()};
@@ -633,7 +635,7 @@ protected:
         return false;
     }
 
-    std::vector<nlohmann::json> ext_inst_json_frames(DzFrameType type) {
+    std::vector<nlohmann::json> ext_inst_json_frames(dztrader::FrameType type) {
         drain_frames();
         std::vector<nlohmann::json> out;
         for (const auto& frame : frames_) {
@@ -658,7 +660,7 @@ protected:
         std::vector<nlohmann::json> out;
         for (const auto& frame : frames_) {
             const shm::FrameView view{frame.get()};
-            if (view.type() != DZ_FRAME_NOTIFY_UI) {
+            if (view.type() != dztrader::FRAME_NOTIFY_UI) {
                 continue;
             }
             const auto* data = view.ext_payload();
@@ -686,7 +688,7 @@ protected:
     }
 
     /// 最新一条指定 ext-inst JSON 帧；无则 null。
-    nlohmann::json latest_ext_inst_json(DzFrameType type) {
+    nlohmann::json latest_ext_inst_json(dztrader::FrameType type) {
         auto list = ext_inst_json_frames(type);
         if (list.empty()) {
             return nlohmann::json();
@@ -694,8 +696,10 @@ protected:
         return std::move(list.back());
     }
 
-    nlohmann::json latest_md_status() { return latest_ext_inst_json(DZ_FRAME_RTN_MD_STATUS); }
-    nlohmann::json latest_progress() { return latest_ext_inst_json(DZ_FRAME_RTN_PROGRESS); }
+    nlohmann::json latest_md_status() {
+        return latest_ext_inst_json(dztrader::FRAME_RTN_MD_STATUS);
+    }
+    nlohmann::json latest_progress() { return latest_ext_inst_json(dztrader::FRAME_RTN_PROGRESS); }
 
     bool is_logged_in() {
         const auto progress = latest_progress();
@@ -708,17 +712,17 @@ protected:
         return progress.is_object() && progress.value("current", -1) == 0;
     }
 
-    /// 读取 md 通道新写入的 `DZ_FRAME_TICK`（不依赖事件通道）。
-    std::vector<DzTick> read_tick_frames() {
-        std::vector<DzTick> ticks;
+    /// 读取 md 通道新写入的 `dztrader::FRAME_TICK`（不依赖事件通道）。
+    std::vector<dztrader::Tick> read_tick_frames() {
+        std::vector<dztrader::Tick> ticks;
         if (!md_reader_.has_value()) {
             return ticks;
         }
         auto raw = dztrader::test::read_frames(*md_reader_);
         for (const auto& frame : raw) {
             const shm::FrameView view{frame.get()};
-            if (view.type() == DZ_FRAME_TICK) {
-                ticks.push_back(view.payload<DzTick>());
+            if (view.type() == dztrader::FRAME_TICK) {
+                ticks.push_back(view.payload<dztrader::Tick>());
             }
         }
         return ticks;

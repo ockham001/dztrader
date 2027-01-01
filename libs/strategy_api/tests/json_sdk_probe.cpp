@@ -45,14 +45,14 @@
 #include <dztrader/bar_strategy/params.h>
 #include <dztrader/bar_strategy/position.h>
 #include <dztrader/bar_strategy/scaling.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/date_time/dt_common.h>
 #include <dztrader/date_time/dt_formatter.h>
 #include <dztrader/date_time/dt_parser.h>
 #include <dztrader/date_time/time.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/io/atomic_file.h>
 #include <dztrader/io/ext_inst_frame.h>
 #include <dztrader/io/strategy_io_limit.h>
@@ -61,7 +61,7 @@
 #include <dztrader/series_internal.h>
 #include <dztrader/strategy_base.h>
 #include <dztrader/strategy_engine.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <dztrader/version.h>
 
 #include <cstdio>
@@ -184,10 +184,10 @@ int main() {
         if (!dztrader::is_degraded_session_table(table)) {
             return fail("degraded_table_not_recognized");
         }
-        dztrader::bar::TradingSessionTable real{};
+        dztrader::TradingSessionTable real{};
         real.session_count = 2;
-        real.sessions[0] = dztrader::bar::TradingSession{.begin_sec = 64800, .end_sec = 71999};
-        real.sessions[1] = dztrader::bar::TradingSession{.begin_sec = 72000, .end_sec = 86399};
+        real.sessions[0] = dztrader::TradingSession{.begin_sec = 64800, .end_sec = 71999};
+        real.sessions[1] = dztrader::TradingSession{.begin_sec = 72000, .end_sec = 86399};
         real.auction_count = 0;
         if (dztrader::is_degraded_session_table(real)) {
             return fail("real_table_misread_as_degraded");

@@ -74,9 +74,9 @@ protected:
     void TearDown() override { std::filesystem::remove(path_); }
 
     void migrate(const ResourceSchema& schema) {
-        auto database =
-            Database::open(Config{.backend = "sqlite", .options = {{"path", path_.string()}}},
-                           std::span<const ResourceSchema>(&schema, 1));
+        auto database = DatabaseBackend::open(
+            Config{.backend = "sqlite", .options = {{"path", path_.string()}}},
+            std::span<const ResourceSchema>(&schema, 1));
         database->migrate();
     }
 };

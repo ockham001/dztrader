@@ -357,12 +357,12 @@ void ShmConfigBase::set_shm_config(const nlohmann::json& patch) {
 namespace dztrader::platform {
 
 void EventShmConfig::send_rtn(const nlohmann::json& cfg) {
-    // 事件通道无 instance_id 帧 (DzExtFrameHeader)
+    // 事件通道无 instance_id 帧 (dztrader::ExtFrameHeader)
     // 内联"写帧 + notify"(detail::write_ext_json 模板版未
     // notify,且为不改动共享头,此处自包含)
     try {
         const auto str = cfg.dump();
-        if (!writer_.write_ext_frame(DZ_FRAME_RTN_EVENT_SHM_CONFIG,
+        if (!writer_.write_ext_frame(dztrader::FRAME_RTN_EVENT_SHM_CONFIG,
                                      reinterpret_cast<const std::byte*>(str.data()),
                                      static_cast<uint32_t>(str.size()))) {
             spdlog::error("event shm config rtn write failed");

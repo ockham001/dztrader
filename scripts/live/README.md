@@ -33,7 +33,7 @@ $B/dz_live_cli cancel 116949 <order_id>
 ### 隔离验证栈：注入账户 Ready（`account-ready`）
 
 隔离验证栈默认 `auto_login.enabled=false`，td 网关不会登录真实柜台，dzweb 的在线账户集合为空
-（页面看不到持仓 / 委托 / 资金）。用 `account-ready` 写一条 `DZ_FRAME_ACCOUNT_STATUS`（state=Ready）帧，
+（页面看不到持仓 / 委托 / 资金）。用 `account-ready` 写一条 `dztrader::FRAME_ACCOUNT_STATUS`（state=Ready）帧，
 让 dzweb 的账户状态广播可见：
 
 ```bash

@@ -7,8 +7,8 @@
 #include <vector>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/data_type.h>  // DZ_OPTION_*
-#include <dztrader/error.h>
+#include <dztrader/types.h>  // dztrader::OptionType
+#include <dztrader/error_code.h>
 #include <dztrader/marketstore/instruments.h>
 
 #include "td_schema.h"
@@ -17,12 +17,12 @@ namespace dztrader::strategy_api_internal {
 
 namespace {
 
-/// C 类：`DzOptionType`（1 / -1）-> `call` / `put`；非期权 -> NULL。
+/// C 类：`dztrader::OptionType`（1 / -1）-> `call` / `put`；非期权 -> NULL。
 dztrader::db::Value option_type_value(int32_t option_type) {
     switch (option_type) {
-        case DZ_OPTION_CALL:
+        case static_cast<int32_t>(dztrader::OptionType::Call):
             return std::string("call");
-        case DZ_OPTION_PUT:
+        case static_cast<int32_t>(dztrader::OptionType::Put):
             return std::string("put");
         default:
             return null_value();
@@ -108,9 +108,9 @@ const std::vector<std::string>& instrument_promised_fields() {
     return kFields;
 }
 
-dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
-                                          std::string_view instrument_id,
-                                          std::span<const std::string> fields) {
+dztrader::db::QueryResult query_instruments(dztrader::db::Session& session,
+                                            std::string_view instrument_id,
+                                            std::span<const std::string> fields) {
     const dztrader::db::ResourceSchema& schema = dztrader::db::td_instruments_schema();
 
     std::vector<const dztrader::db::FieldSchema*> selected;
@@ -124,13 +124,13 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
         for (const std::string& name : fields) {
             const dztrader::db::FieldSchema* field = find_instrument_field(name);
             if (field == nullptr) {
-                throw Exception(DZ_EC_INVALID_PARAM, "unknown field: {}", name);
+                throw Exception(dztrader::ErrorCode::InvalidParam, "unknown field: {}", name);
             }
             const bool duplicated =
                 std::any_of(selected.begin(), selected.end(),
                             [&name](const auto* existing) { return existing->name == name; });
             if (duplicated) {
-                throw Exception(DZ_EC_INVALID_PARAM, "duplicate field: {}", name);
+                throw Exception(dztrader::ErrorCode::InvalidParam, "duplicate field: {}", name);
             }
             selected.push_back(field);
         }
@@ -140,7 +140,7 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
     if (!instrument_id.empty()) {
         filter.add(dztrader::db::filters::eq("instrument_id", instrument_id));
     }
-    const dztrader::db::ResultSet all = session.find(
+    const dztrader::db::QueryResult all = session.find(
         "instruments", filter,
         dztrader::db::FindOptions{.sort = {{"instrument_id", dztrader::db::SortOrder::Ascending}}});
 
@@ -151,7 +151,8 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
     for (const dztrader::db::FieldSchema* field : selected) {
         const std::optional<size_t> index = all.column_index(field->name);
         if (!index.has_value()) {
-            throw Exception(DZ_EC_INTERNAL, "instrument column missing | field={}", field->name);
+            throw Exception(dztrader::ErrorCode::Internal, "instrument column missing | field={}",
+                            field->name);
         }
         columns.push_back(dztrader::db::Column{std::string(field->name), field->type});
         indexes.push_back(*index);
@@ -167,7 +168,7 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
         }
         rows.emplace_back(std::move(values));
     }
-    return dztrader::db::ResultSet(std::move(columns), std::move(rows));
+    return dztrader::db::QueryResult(std::move(columns), std::move(rows));
 }
 
 }  // namespace dztrader::strategy_api_internal

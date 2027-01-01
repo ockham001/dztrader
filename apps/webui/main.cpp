@@ -3,7 +3,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/log/log.h>
 #include <dztrader/platform/log_config.h>
 #include <dztrader/shm/channel_meta.h>
@@ -727,24 +727,26 @@ int main(int argc, char* argv[]) {
         std::make_shared<dztrader::webui::DataImportCtrl>(repo, data_import_service));
 
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_LOG_CONFIG, true, [log_domain](const std::string& s, const nlohmann::json& p) {
+        dztrader::FRAME_RTN_LOG_CONFIG, true,
+        [log_domain](const std::string& s, const nlohmann::json& p) {
             log_domain->on_rtn_log_config(s, p);
         });
-    router.register_raw(DZ_FRAME_SHUTDOWN, [control_domain](const dztrader::shm::FrameView& v) {
-        control_domain->on_shutdown(std::string(v.ext_inst_id()));
-    });
-    router.register_raw(DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER,
+    router.register_raw(dztrader::FRAME_SHUTDOWN,
+                        [control_domain](const dztrader::shm::FrameView& v) {
+                            control_domain->on_shutdown(std::string(v.ext_inst_id()));
+                        });
+    router.register_raw(dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER,
                         [control_domain](const dztrader::shm::FrameView&) {
                             control_domain->on_update_subscribers();
                         });
     // 事件通道预加载广播: 监听线程解析 payload 后随机延迟执行
     // (reader 半边就地 / writer 半边投递 IO 线程, 见 event_preloader.h)
-    router.register_raw(DZ_FRAME_PRELOAD_EVENT_SHM,
+    router.register_raw(dztrader::FRAME_PRELOAD_EVENT_SHM,
                         [monitor = event_monitor.get()](const dztrader::shm::FrameView& v) {
-                            monitor->schedule_event_shm_preload(v.payload<DzShmPreload>());
+                            monitor->schedule_event_shm_preload(v.payload<dztrader::ShmPreload>());
                         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_PROCESS_STATUS, false,
+        dztrader::FRAME_RTN_PROCESS_STATUS, false,
         [process_domain, td_account_mirror_cleanup, ws_ctrl, logical_position_service](
             const std::string&, const nlohmann::json& p) {
             process_domain->on_rtn_process_status(p);
@@ -760,7 +762,7 @@ int main(int argc, char* argv[]) {
             }
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_PROCESS_CONFIG, false,
+        dztrader::FRAME_RTN_PROCESS_CONFIG, false,
         [process_domain, td_account_registry, td_account_mirror_cleanup, ws_ctrl,
          logical_position_service](const std::string&, const nlohmann::json& p) {
             process_domain->on_rtn_process_config(p);
@@ -794,86 +796,87 @@ int main(int argc, char* argv[]) {
             }
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_CONFIG, true,
+        dztrader::FRAME_RTN_MD_CONFIG, true,
         [md_config_domain](const std::string& s, const nlohmann::json& p) {
             md_config_domain->on_rtn_md_config(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_STATUS, true,
+        dztrader::FRAME_RTN_MD_STATUS, true,
         [md_status_domain](const std::string& s, const nlohmann::json& p) {
             md_status_domain->on_rtn_md_status(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_SUBSCRIPTIONS, true,
+        dztrader::FRAME_RTN_MD_SUBSCRIPTIONS, true,
         [subscription_domain](const std::string& s, const nlohmann::json& p) {
             subscription_domain->on_rtn_md_subscriptions(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_NOTIFY_UI, false, [notify_domain](const std::string&, const nlohmann::json& p) {
+        dztrader::FRAME_NOTIFY_UI, false,
+        [notify_domain](const std::string&, const nlohmann::json& p) {
             notify_domain->on_notify_ui(p);
         });
     // P2 补缺 4 帧：Shm/AutoLogin/Progress 领域服务（Task 1 定义，has_instance_id 与写端帧头一致）
-    router.register_json<nlohmann::json>(DZ_FRAME_RTN_EVENT_SHM_CONFIG, false,
+    router.register_json<nlohmann::json>(dztrader::FRAME_RTN_EVENT_SHM_CONFIG, false,
                                          [shm_domain](const std::string&, const nlohmann::json& p) {
                                              shm_domain->on_rtn_event_shm_config(p);
                                          });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_MD_SHM_CONFIG, true,
+        dztrader::FRAME_RTN_MD_SHM_CONFIG, true,
         [shm_domain](const std::string& s, const nlohmann::json& p) {
             shm_domain->on_rtn_md_shm_config(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_AUTO_LOGIN, true,
+        dztrader::FRAME_RTN_AUTO_LOGIN, true,
         [auto_login_domain](const std::string& s, const nlohmann::json& p) {
             auto_login_domain->on_rtn_auto_login(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_PROGRESS, true,
+        dztrader::FRAME_RTN_PROGRESS, true,
         [progress_domain](const std::string& s, const nlohmann::json& p) {
             progress_domain->on_rtn_progress(s, p);
         });
     // 系统监控：快照帧无 instance_id（发送方固定 dzsysmon），配置帧定向
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_SYSMON_SNAPSHOT, false,
+        dztrader::FRAME_RTN_SYSMON_SNAPSHOT, false,
         [sysmon_domain](const std::string&, const nlohmann::json& p) {
             sysmon_domain->on_rtn_sysmon_snapshot(p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_SYSMON_CONFIG, true,
+        dztrader::FRAME_RTN_SYSMON_CONFIG, true,
         [sysmon_domain](const std::string& s, const nlohmann::json& p) {
             sysmon_domain->on_rtn_sysmon_config(s, p);
         });
     // 交易网关配置 / 账户级细状态（契约 td-config §4、td-status §3）：镜像 + WS 广播
     router.register_json<nlohmann::json>(
-        DZ_FRAME_TD_RTN_CONFIG, true,
+        dztrader::FRAME_TD_RTN_CONFIG, true,
         [td_config_domain](const std::string& s, const nlohmann::json& p) {
             td_config_domain->on_rtn_td_config(s, p);
         });
     router.register_json<nlohmann::json>(
-        DZ_FRAME_TD_RTN_STATUS, true,
+        dztrader::FRAME_TD_RTN_STATUS, true,
         [td_status_domain](const std::string& s, const nlohmann::json& p) {
             td_status_domain->on_rtn_td_status(s, p);
         });
     // 策略注册结果（契约 process RTN_STRATEGY_REGISTER / rest §2.14 / webui-ws §2.3）：
     // 无 instance_id JSON ext 帧；按 request_id 定向发给发起注册的用户（不广播）。
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_STRATEGY_REGISTER, false,
+        dztrader::FRAME_RTN_STRATEGY_REGISTER, false,
         [strategy_domain](const std::string&, const nlohmann::json& p) {
             strategy_domain->on_rtn_strategy_register(p);
         });
     // 策略控制台保留配置（契约 process / webui-ws §2.1/§2.2）：无 instance_id JSON ext 帧，
     // 全量四字段对象整体覆盖镜像域 dztraderd.strategy_console_config 并广播所有连接。
     router.register_json<nlohmann::json>(
-        DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG, false,
+        dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG, false,
         [strategy_console_domain](const std::string&, const nlohmann::json& p) {
             strategy_console_domain->on_rtn_strategy_console_config(p);
         });
-    // 策略输出帧（契约 strategy DZ_FRAME_OUTPUT_UI / webui-ws §2.3/§3）：register_raw handler
-    // 在监听线程同步执行（FrameView 仅此有效）——校验并拷贝 strategy_id/content 后经
+    // 策略输出帧（契约 strategy dztrader::FRAME_OUTPUT_UI / webui-ws §2.3/§3）：register_raw
+    // handler 在监听线程同步执行（FrameView 仅此有效）——校验并拷贝 strategy_id/content 后经
     // router.poster() 投递到 IO 线程（getIOLoop(0)，与 WS/REST 同线程串行），再定向转发给
     // 订阅该策略的连接；严禁捕获 FrameView 引用（投递后 SHM 写入位置移动、指针失效）。
     const auto output_ui_poster = router.poster();
-    router.register_raw(DZ_FRAME_OUTPUT_UI,
+    router.register_raw(dztrader::FRAME_OUTPUT_UI,
                         [poster = output_ui_poster, ws_ctrl](const dztrader::shm::FrameView& v) {
                             auto frame = dztrader::webui::parse_output_ui_frame(v);
                             if (!frame.has_value()) {

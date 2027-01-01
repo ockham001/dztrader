@@ -18,8 +18,8 @@ namespace dztrader::paths {
  * 未设置则回退到系统用户主目录下的 `.dztrader`。
  * 首次调用时自动创建所有子目录。
  *
- * @throws Exception DZTRADER_HOME 非空且为相对路径（DZ_EC_INVALID_PARAM）；
- *         目录创建失败（DZ_EC_SYSTEM）；无法确定系统用户主目录。
+ * @throws Exception DZTRADER_HOME 非空且为相对路径（dztrader::ErrorCode::InvalidParam）；
+ *         目录创建失败（dztrader::ErrorCode::System）；无法确定系统用户主目录。
  */
 const std::filesystem::path& home();
 

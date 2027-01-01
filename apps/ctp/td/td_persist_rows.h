@@ -25,15 +25,15 @@ void bind_order(SQLite::Statement& stmt, const OrderRecord& record, std::string_
 /// TradeRecord -> trades upsert 参数（去重键 account_id + date + exchange_id + trade_id）。
 void bind_trade(SQLite::Statement& stmt, const TradeRecord& record, std::string_view gateway);
 
-/// DzPositionInfo -> positions upsert 参数（date = "YYYYMMDD" 交易日；ext 暂空 "{}"）。
+/// dztrader::PositionInfo -> positions upsert 参数（date = "YYYYMMDD" 交易日；ext 暂空 "{}"）。
 void bind_position(SQLite::Statement& stmt,
-                   const DzPositionInfo& record,
+                   const dztrader::PositionInfo& record,
                    std::string_view date,
                    std::string_view gateway);
 
-/// DzTradingAccount -> trading_accounts upsert 参数（PK account_id + date）。
+/// dztrader::TradingAccount -> trading_accounts upsert 参数（PK account_id + date）。
 void bind_trading_account(SQLite::Statement& stmt,
-                          const DzTradingAccount& record,
+                          const dztrader::TradingAccount& record,
                           std::string_view date,
                           std::string_view gateway);
 

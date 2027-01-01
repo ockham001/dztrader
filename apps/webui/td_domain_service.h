@@ -35,7 +35,7 @@
 
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/platform/td_batch_cancel.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -110,49 +110,49 @@ public:
     nlohmann::json stats_body() const;
 
     /// 帧 handler 的公开入口（供 register_raw 与单测直接调用；两处走同一实现）。
-    void on_account_status(const DzAccountStatus& status);
-    void on_order_report(const DzOrderReport& report);
-    void on_trade_report(const DzTradeReport& report);
-    void on_position_info(const DzPositionInfo& info);
-    void on_trading_account(const DzTradingAccount& account);
+    void on_account_status(const dztrader::AccountStatus& status);
+    void on_order_report(const dztrader::OrderReport& report);
+    void on_trade_report(const dztrader::TradeReport& report);
+    void on_position_info(const dztrader::PositionInfo& info);
+    void on_trading_account(const dztrader::TradingAccount& account);
 
-    /// 批量撤单 RSP（`DZ_FRAME_TD_BATCH_CANCEL_RSP`，契约 td-order「批量撤单」）：
+    /// 批量撤单 RSP（`dztrader::FRAME_TD_BATCH_CANCEL_RSP`，契约 td-order「批量撤单」）：
     /// 转交 {@link batch_cancel_service} 兑现对应的在途 REST 请求。本服务不持有计数——
     /// 计数是**一次请求-响应**的载体，不是账户级状态（与统计计数器相反）。
-    void on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp);
+    void on_batch_cancel_rsp(const dztrader::platform::BatchCancelRsp& rsp);
 
     /// 批量撤单请求-响应关联服务（REST 端点登记在途请求、本服务兑现）。
     /// 返回引用而不是 shared_ptr：两者都由 `main` 装配且同生命周期，所有权在装配处。
     BatchCancelService& batch_cancel_service() noexcept { return batch_cancel_; }
 
-    /// 改密 RSP（`DZ_FRAME_TD_PASSWORD_UPDATE_RSP`，契约 td-account-ops / rest §2.9.18）：
+    /// 改密 RSP（`dztrader::FRAME_TD_PASSWORD_UPDATE_RSP`，契约 td-account-ops / rest §2.9.18）：
     /// 原样转发 WS `td_password_update_rsp`（payload = PasswordUpdateRsp 对象）。
     /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot、不触发 `data_changed`、不碰在线
     /// 集合与统计计数器，也**不做在线账户过滤**（账户离线时结果同样应送达发起改密的前端，
     /// 由前端按 `request_id` 关联）。
-    void on_password_update_rsp(const dztrader::platform::DzPasswordUpdateRsp& rsp);
+    void on_password_update_rsp(const dztrader::platform::PasswordUpdateRsp& rsp);
 
-    /// 转账 RSP（`DZ_FRAME_TD_TRANSFER_RSP`，契约 td-account-ops / rest §2.9.19）：
+    /// 转账 RSP（`dztrader::FRAME_TD_TRANSFER_RSP`，契约 td-account-ops / rest §2.9.19）：
     /// 原样转发 WS `td_transfer_rsp`（payload = TransferRsp 对象）。
     /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot、不触发 `data_changed`、不碰在线
     /// 集合/统计/镜像，也不按在线账户过滤。RSP 仅承载失败（`error_id != 0`；成功不写 RSP）；
     /// `request_id=0` 原样转发（前端按 0 忽略、不改 pending）。
-    void on_transfer_rsp(const dztrader::platform::DzTransferRsp& rsp);
+    void on_transfer_rsp(const dztrader::platform::TransferRsp& rsp);
 
-    /// 转账 RTN（`DZ_FRAME_TD_TRANSFER_RTN`，契约 td-account-ops / rest §2.9.19）：
+    /// 转账 RTN（`dztrader::FRAME_TD_TRANSFER_RTN`，契约 td-account-ops / rest §2.9.19）：
     /// 原样转发 WS `td_transfer_rtn`（payload = TransferRsp 对象）。
     /// 帧转发而非镜像域（同 {@link on_transfer_rsp}）；RTN 是银行权威最终结果，
     /// `request_id=0` 原样转发（前端按 0 忽略、不改 pending）。
-    void on_transfer_rtn(const dztrader::platform::DzTransferRsp& rsp);
+    void on_transfer_rtn(const dztrader::platform::TransferRsp& rsp);
 
-    /// 银行余额查询 RSP（`DZ_FRAME_TD_BANK_BALANCE_RSP`，契约 td-account-ops / rest
+    /// 银行余额查询 RSP（`dztrader::FRAME_TD_BANK_BALANCE_RSP`，契约 td-account-ops / rest
     /// §2.9.21）：先清理该账户在途占用（仅当 pending 存在且 `rsp.request_id` 与在途值匹配；
     /// `request_id=0` 无法关联时不清占用），再原样转发 WS `td_bank_balance_rsp`
     /// （payload = BankBalanceRsp 对象）。
     /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot/`td_recent`、不触发
     /// `data_changed`、不碰在线集合与统计；不做在线账户过滤。`request_id=0` 原样转发
     /// （前端忽略；dzweb 在途占用只由匹配结果或 10 秒超时清除）。仅在 IO 线程调用（无锁）。
-    void on_bank_balance_rsp(const dztrader::platform::DzBankBalanceRsp& rsp);
+    void on_bank_balance_rsp(const dztrader::platform::BankBalanceRsp& rsp);
 
     /// 银行余额查询超时调度器：`(延迟毫秒, 回调)`。生产实现投到 IO 线程的
     /// `trantor::EventLoop::runAfter`（见 `main.cpp` 装配），测试注入假实现。
@@ -224,7 +224,7 @@ private:
     TdStatsCounter stats_;
     bool stats_ready_ = false;
 
-    /// account_id -> 会话交易日（`DzDate` 距纪元天数；契约 account-status）。
+    /// account_id -> 会话交易日（`dztrader::Date` 距纪元天数；契约 account-status）。
     std::map<std::string, int32_t> online_date_;
     /// account_id -> 最近事件环（从旧到新）。
     std::map<std::string, std::deque<nlohmann::json>> recent_;

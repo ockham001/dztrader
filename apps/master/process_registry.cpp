@@ -4,7 +4,7 @@
 #include <dztrader/core/exception.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/process/exe_scanner.h>
 
 #include <spdlog/spdlog.h>
@@ -121,14 +121,16 @@ void ProcessRegistry::update_entry(std::string_view name, const nlohmann::json& 
 
 void ProcessRegistry::register_strategy(ProcessEntry entry) {
     if (find(entry.name)) {
-        throw Exception(DZ_EC_ALREADY_EXISTS, "strategy already registered | name={}", entry.name);
+        throw Exception(dztrader::ErrorCode::AlreadyExists, "strategy already registered | name={}",
+                        entry.name);
     }
     entries_.push_back(std::move(entry));
 }
 
 void ProcessRegistry::register_gateway(ProcessEntry entry) {
     if (find(entry.name)) {
-        throw Exception(DZ_EC_ALREADY_EXISTS, "gateway already registered | name={}", entry.name);
+        throw Exception(dztrader::ErrorCode::AlreadyExists, "gateway already registered | name={}",
+                        entry.name);
     }
     entries_.push_back(std::move(entry));
 }

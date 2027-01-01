@@ -168,7 +168,7 @@ namespace {
 
 /// 通知记录器: 断言级别/文本/popup 次数.
 struct NotifyRecord {
-    DzNotifyLevel level = 0;
+    dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;
     std::string message;
     bool popup = false;
 };
@@ -176,7 +176,7 @@ struct NotifyRecord {
 class NotifyRecorder {
 public:
     FlushNotifyFn callback() {
-        return [this](DzNotifyLevel level, const std::string& message, bool popup) {
+        return [this](dztrader::NotifyLevel level, const std::string& message, bool popup) {
             records_.push_back(NotifyRecord{level, message, popup});
         };
     }
@@ -198,7 +198,7 @@ TEST(LoginFlushBarrier, TimeoutReturnsTimedOutAndEmitsErrorOnce) {
     ASSERT_EQ(recorder.records().size(), 1u);
     const auto& rec = recorder.records().front();
     // 白名单行为不变：级别 ERROR + popup=true（ADR 0042 §5 / ADR 0080 决策 3）。
-    EXPECT_EQ(rec.level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(rec.level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(rec.popup);
     // 正文是**中文纯 prose**（进常驻 toast，review-checklist §2.6）：不得内嵌日志
     // `| k=v`，也不再重复账户号——账户维度由会话的 notify 回调写进 payload（ADR 0080

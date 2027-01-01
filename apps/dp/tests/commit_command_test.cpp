@@ -38,6 +38,7 @@
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
 #include <dztrader/marketstore/market_version.h>
+#include <dztrader/types.h>
 
 #include <nlohmann/json.hpp>
 
@@ -53,7 +54,7 @@ namespace {
 namespace gm = dztrader::dp::gm;
 namespace ms = dztrader::marketstore;
 
-/// 导入执行日（`DzDate` 天数）：固定值，避免郑商所「已到期」判定随日历漂移。
+/// 导入执行日（`dztrader::Date` 天数）：固定值，避免郑商所「已到期」判定随日历漂移。
 constexpr std::int32_t kImportDateDays = dztrader::Date{2026, 12, 12}.days_since_epoch();
 
 /// 每个用例独立的真实临时库（platform.db 按需创建；market.db 由生产建库门面建好）。
@@ -565,7 +566,7 @@ TEST(CommitCommandTest, CzceNormalizationAppliedOnCommit) {
     option.instrument_name = "白糖看跌期权";
     option.contract_size = 10.0;
     option.price_tick = 1.0;
-    option.option_type = DZ_OPTION_PUT;
+    option.option_type = static_cast<std::int32_t>(dztrader::OptionType::Put);
     option.option_strike = 6100.0;
     option.underlying_id = "SR707";
     option.list_date = dztrader::Date{2026, 12, 1}.days_since_epoch();

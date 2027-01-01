@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include <dztrader/platform/strategy_identity.h>
+
 #include "td/td_persist_records.h"
 #include "td/td_parent_order.h"
 #include "td/td_report_filter.h"
@@ -34,7 +36,7 @@ namespace {
 /// 构造一条**leg 回报行**（status / 成交量 / 撤单量 / 柜台时间 / order_ref）。
 OrderRecord make_leg(int64_t order_id,
                      const char* order_ref,
-                     DzOrderStatus status,
+                     dztrader::OrderStatus status,
                      int32_t vol_traded,
                      int32_t vol_canceled,
                      int64_t update_time,
@@ -46,7 +48,7 @@ OrderRecord make_leg(int64_t order_id,
     r.base.volume_traded = vol_traded;
     r.volume_canceled = vol_canceled;
     r.update_time = update_time;
-    r.base.date = 20260901;
+    r.base.date = dztrader::Date{20260901};
     std::strcpy(r.trading_day, "20260901");
     std::strcpy(r.base.account_id, "acc1");
     std::strcpy(r.order_ref, order_ref);
@@ -58,9 +60,9 @@ OrderRecord make_parent(int64_t order_id, int32_t volume) {
     OrderRecord r{};
     r.base.order_id = order_id;
     r.base.volume = volume;
-    r.base.direction = DZ_DIRECTION_SHORT;
-    r.base.position_effect = DZ_POSITION_EFFECT_AUTO;
-    r.base.date = 20260901;
+    r.base.direction = dztrader::Direction::Short;
+    r.base.position_effect = dztrader::PositionEffect::Auto;
+    r.base.date = dztrader::Date{20260901};
     std::strcpy(r.trading_day, "20260901");
     std::strcpy(r.base.account_id, "acc1");
     std::strcpy(r.base.instrument_id, "rb2510");
@@ -86,21 +88,22 @@ TradeRecord make_trade(const char* trading_day,
 ReportFilter make_three_leg_parent() {
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, /*volume=*/5));
-    f.add_planned_leg(7,
-                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
-                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                               .volume = 2});
-    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
-                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                                  .volume = 3});
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                    .position_effect = dztrader::PositionEffect::CloseYesterday,
+                                    .volume = 2});
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
+                                    .position_effect = dztrader::PositionEffect::CloseToday,
+                                    .volume = 3});
     return f;
 }
 
 /// `orders.ext.legs` 数组的一个元素（#583 登录日装载的输入形态）。
 OrderLegRecord make_leg_ext_row(const char* order_ref,
                                 const char* order_sys_id,
-                                DzPositionEffect effect,
-                                DzOrderStatus status,
+                                dztrader::PositionEffect effect,
+                                dztrader::OrderStatus status,
                                 int32_t volume,
                                 int32_t volume_traded,
                                 int32_t volume_canceled,
@@ -122,18 +125,18 @@ OrderLegRecord make_leg_ext_row(const char* order_ref,
 /// 一条带 `ext.legs` 数组的多 leg 父单聚合行（装载输入）。
 OrderRecord make_loaded_multi_leg_parent() {
     OrderRecord parent = make_parent(7, /*volume=*/5);
-    parent.base.status = DZ_ORDER_PART_TRADED;
+    parent.base.status = dztrader::OrderStatus::PartTraded;
     parent.base.volume_traded = 2;
-    parent.base.time = 34245;
+    parent.base.time = dztrader::Time{34245};
     parent.update_time = 1000;
     std::strcpy(parent.order_ref, "000000000001");
     std::strcpy(parent.external_order_id, "    900001");
     parent.legs.push_back(make_leg_ext_row("000000000001", "    900001",
-                                           DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_ORDER_ALL_TRADED, 2,
-                                           2, 0, 1000));
+                                           dztrader::PositionEffect::CloseYesterday,
+                                           dztrader::OrderStatus::AllTraded, 2, 2, 0, 1000));
     parent.legs.push_back(make_leg_ext_row("000000000002", "    900002",
-                                           DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_ORDER_NOT_TRADED, 3,
-                                           0, 0, 900));
+                                           dztrader::PositionEffect::CloseToday,
+                                           dztrader::OrderStatus::NotTraded, 3, 0, 0, 900));
     return parent;
 }
 
@@ -143,7 +146,7 @@ OrderRecord make_loaded_multi_leg_parent() {
 
 TEST(ReportFilterLegDedup, IdenticalLegReportSkipped) {
     auto f = make_three_leg_parent();
-    auto rec = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2);
+    auto rec = make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 2);
     EXPECT_EQ(Verdict::kForward, f.check_order(rec));  // 首报必转发
     f.accept_leg_report(rec, 1);
     EXPECT_EQ(Verdict::kSkip, f.check_order(rec));  // 同一 leg 完全相等 → 吞
@@ -154,7 +157,7 @@ TEST(ReportFilterLegDedup, UnreportedPlannedLegFirstReportForwards) {
     // 若这里退化成拿父单聚合行去比对（聚合行字段是 N leg 的聚合结果，永远不等于单 leg），
     // 去重就完全失效；若反过来判成 kSkip，这条 leg 的成交永远丢失。
     auto f = make_three_leg_parent();
-    auto rec = make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3);
+    auto rec = make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 3);
     EXPECT_EQ(Verdict::kForward, f.check_order(rec));
 }
 
@@ -164,8 +167,9 @@ TEST(ReportFilterLegDedup, LaterLegWithEarlierUpdateTimeIsNotSwallowed) {
     // `update_time` 回退而 kSkip，吞掉这条真实回报。按 leg 比对后：另一条 leg 不在本 leg 的
     // 基准里 → kForward。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 1);
-    auto later = make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 2000, 2), 1);
+    auto later = make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 3);
     EXPECT_EQ(Verdict::kForward, f.check_order(later))
         << "a leg whose UpdateTime is earlier than another leg's must still be forwarded";
 }
@@ -173,8 +177,9 @@ TEST(ReportFilterLegDedup, LaterLegWithEarlierUpdateTimeIsNotSwallowed) {
 TEST(ReportFilterLegDedup, SameLegOutdatedUpdateTimeIsDefensivelySkipped) {
     // 过期防御只在**同一 leg 内**成立：同一 leg 的旧数据（时间回退且字段不等）仍然吞掉。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 2000, 2), 1);
-    auto stale = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::PartTraded, 1, 0, 2000, 2), 1);
+    auto stale = make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 2);
     bool warn = false;
     EXPECT_EQ(Verdict::kSkip, f.check_order(stale, &warn));
     EXPECT_TRUE(warn);
@@ -183,8 +188,9 @@ TEST(ReportFilterLegDedup, SameLegOutdatedUpdateTimeIsDefensivelySkipped) {
 TEST(ReportFilterLegDedup, SameLegSameSecondStatusFlipForwards) {
     // 同秒状态翻转必须转发（对比集含 status）。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 1000, 2), 1);
-    auto flipped = make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::PartTraded, 1, 0, 1000, 2), 1);
+    auto flipped = make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2);
     EXPECT_EQ(Verdict::kForward, f.check_order(flipped));
 }
 
@@ -194,9 +200,10 @@ TEST(ReportFilterLegDedup, OrderRefIsNormalizedToCtpPaddedForm) {
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, 5));
     f.add_planned_leg(
-        7, ReportFilter::PlannedLeg{
-               .order_ref = "1", .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY, .volume = 5});
-    auto padded = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 5);
+        7, ReportFilter::PlannedLeg{.order_ref = "1",
+                                    .position_effect = dztrader::PositionEffect::CloseYesterday,
+                                    .volume = 5});
+    auto padded = make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 5);
     EXPECT_EQ(Verdict::kForward, f.check_order(padded));
     f.accept_leg_report(padded, 1);
     // 同一 leg 的重复回报（补零格式）现在必须被吞 —— 证明两条路径认的是同一个槽。
@@ -214,9 +221,10 @@ TEST(ReportFilterAggregate, PlannedButUnreportedLegsKeepParentInFlight) {
     // **本票最关键的聚合用例**：3 leg 只回了第 1 个且它全成（2 手 = 它的计划量）。
     // 父单**不能**因此判「全部成交」——另外 3 手还在飞。期望 `PART_TRADED`（有成交、非终态）。
     auto f = make_three_leg_parent();
-    const OrderRecord& parent =
-        f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
-    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    const OrderRecord& parent = f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
+    EXPECT_EQ(static_cast<int>(parent.base.status),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(parent.base.volume_traded, 2);
     // 父单 `volume` 保持原始委托量 5（不是 Σ leg 量）。
     EXPECT_EQ(parent.base.volume, 5);
@@ -226,20 +234,23 @@ TEST(ReportFilterAggregate, AllLegsTerminalPartialFillIsPartTradedCancelled) {
     // 票面 P1「混合结局」：leg1 全成 2 手、leg2 撤单（`3 手`计划量、成交 0）。
     // Σ成交 2 < Σ leg 委托量 5，且 Σ成交 > 0 → `PART_TRADED_CANCELLED`。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
-    const OrderRecord& parent =
-        f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_CANCELLED, 0, 3, 1100, 3), 2);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
+    const OrderRecord& parent = f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::Cancelled, 0, 3, 1100, 3), 2);
     EXPECT_EQ(static_cast<int>(parent.base.status),
-              static_cast<int>(DZ_ORDER_PART_TRADED_CANCELLED));
+              static_cast<int>(dztrader::OrderStatus::PartTradedCancelled));
     EXPECT_EQ(parent.base.volume_traded, 2);
 }
 
 TEST(ReportFilterAggregate, AllLegsFilledIsAllTraded) {
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
-    const OrderRecord& parent =
-        f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1100, 3), 2);
-    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
+    const OrderRecord& parent = f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::AllTraded, 3, 0, 1100, 3), 2);
+    EXPECT_EQ(static_cast<int>(parent.base.status),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_EQ(parent.base.volume_traded, 5);
 }
 
@@ -248,53 +259,61 @@ TEST(ReportFilterAggregate, DroppedPlannedLegDoesNotCountTowardsLegVolume) {
     // （ADR 0067 决策 6 第一条硬规则：用 Σ leg 量而不是父单量，否则会错判成「部分成交后终止」）。
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, /*volume=*/5));
-    f.add_planned_leg(7,
-                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
-                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                               .volume = 2});
-    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
-                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                                  .volume = 3});
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                    .position_effect = dztrader::PositionEffect::CloseYesterday,
+                                    .volume = 2});
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
+                                    .position_effect = dztrader::PositionEffect::CloseToday,
+                                    .volume = 3});
     f.drop_planned_leg(7, "000000000002");  // 第二个 leg 发单失败
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
     const OrderRecord* parent = f.find_order(7);
     ASSERT_NE(parent, nullptr);
-    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    EXPECT_EQ(static_cast<int>(parent->base.status),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
 }
 
 TEST(ReportFilterAggregate, TerminalParentAbsorbsLateLegReport) {
     // 父单已进终态，后续 leg 回报不得把它拉回非终态（列表不能来回跳）。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
-    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1100, 3), 2);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::AllTraded, 3, 0, 1100, 3), 2);
     ASSERT_EQ(static_cast<int>(f.find_order(7)->base.status),
-              static_cast<int>(DZ_ORDER_ALL_TRADED));
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     // 迟到回报说某 leg 还在飞。
-    const OrderRecord& parent =
-        f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_SUBMITTING, 0, 0, 1200, 2), 3);
-    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    const OrderRecord& parent = f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::Submitting, 0, 0, 1200, 2), 3);
+    EXPECT_EQ(static_cast<int>(parent.base.status),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
 }
 
 TEST(ReportFilterAggregate, LocalRejectWritesRejectedWithoutLegFusion) {
     // 本地拒单（无 leg）直接写 `REJECTED`，不经过聚合函数（ADR 0067 决策 6）。
     ReportFilter f{"acc1"};
     OrderRecord rejected = make_parent(7, 5);
-    rejected.base.status = DZ_ORDER_REJECTED;
+    rejected.base.status = dztrader::OrderStatus::Rejected;
     std::strcpy(rejected.base.remark, "风控拒绝: 手数超限");
     const OrderRecord& row = f.accept_local_reject(rejected, 1);
-    EXPECT_EQ(static_cast<int>(row.base.status), static_cast<int>(DZ_ORDER_REJECTED));
+    EXPECT_EQ(static_cast<int>(row.base.status), static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(row.volume_canceled, 5);  // 全量未成交
-    EXPECT_EQ(static_cast<int>(f.find_order(7)->base.status), static_cast<int>(DZ_ORDER_REJECTED));
+    EXPECT_EQ(static_cast<int>(f.find_order(7)->base.status),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
 }
 
 TEST(ReportFilterAggregate, UntrackedLegReportCreatesSingleLegSlot) {
     // 没有任何计划集的回报（外部单 / 重启后动态补上的 leg）：动态建单 leg 槽，仍参与聚合。
     ReportFilter f{"acc1"};
-    const OrderRecord& parent =
-        f.accept_leg_report(make_leg(9, "000000000077", DZ_ORDER_ALL_TRADED, 1, 0, 1000, 1), 1);
+    const OrderRecord& parent = f.accept_leg_report(
+        make_leg(9, "000000000077", dztrader::OrderStatus::AllTraded, 1, 0, 1000, 1), 1);
     EXPECT_EQ(parent.base.order_id, 9);
     EXPECT_EQ(parent.base.volume, 1);  // 槽的计划量取回报量
-    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    EXPECT_EQ(static_cast<int>(parent.base.status),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
 }
 
 TEST(ReportFilterAggregate, EmptyOrderRefReportsShareSingleParentSlot) {
@@ -302,17 +321,18 @@ TEST(ReportFilterAggregate, EmptyOrderRefReportsShareSingleParentSlot) {
     // 回报必须复用同一个槽并登记去重键，否则每条都 push 新槽——父单聚合重复累计、去重永远
     // 查不到基准。
     ReportFilter f{"acc1"};
-    const OrderRecord first =
-        make_leg(7, /*order_ref=*/"", DZ_ORDER_PART_TRADED, /*vol_traded=*/1, /*vol_canceled=*/0,
-                 /*update_time=*/1000, /*volume=*/5);
-    const OrderRecord second =
-        make_leg(7, /*order_ref=*/"", DZ_ORDER_ALL_TRADED, /*vol_traded=*/5, /*vol_canceled=*/0,
-                 /*update_time=*/1100, /*volume=*/5);
+    const OrderRecord first = make_leg(7, /*order_ref=*/"", dztrader::OrderStatus::PartTraded,
+                                       /*vol_traded=*/1, /*vol_canceled=*/0,
+                                       /*update_time=*/1000, /*volume=*/5);
+    const OrderRecord second = make_leg(7, /*order_ref=*/"", dztrader::OrderStatus::AllTraded,
+                                        /*vol_traded=*/5, /*vol_canceled=*/0,
+                                        /*update_time=*/1100, /*volume=*/5);
 
     // 首条之前不在基准 → 转发；接受后命中 `p:<order_id>` 基准 → 吞。
     EXPECT_EQ(Verdict::kForward, f.check_order(first));
     const OrderRecord& after_first = f.accept_leg_report(first, /*seq=*/1);
-    EXPECT_EQ(static_cast<int>(after_first.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(static_cast<int>(after_first.base.status),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(after_first.base.volume_traded, 1);
     ASSERT_NE(f.find_order(7), nullptr);
     ASSERT_EQ(f.find_order(7)->legs.size(), 1u) << "one empty-ref slot per parent";
@@ -321,16 +341,17 @@ TEST(ReportFilterAggregate, EmptyOrderRefReportsShareSingleParentSlot) {
     // 字段不同的新记录 → 转发；接受后复用同一槽，父单成交量为最新 leg 值（5，不是 1+5）。
     EXPECT_EQ(Verdict::kForward, f.check_order(second));
     const OrderRecord& after_second = f.accept_leg_report(second, /*seq=*/2);
-    EXPECT_EQ(static_cast<int>(after_second.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    EXPECT_EQ(static_cast<int>(after_second.base.status),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
     EXPECT_EQ(after_second.base.volume_traded, 5);
     ASSERT_NE(f.find_order(7), nullptr);
     EXPECT_EQ(f.find_order(7)->legs.size(), 1u) << "a second empty-ref report must reuse the slot";
     EXPECT_EQ(Verdict::kSkip, f.check_order(second));
 
     // 同槽的 update_time 回退防御仍生效（字段不等且时间更早 → kSkip + outdated_warn）。
-    const OrderRecord stale =
-        make_leg(7, /*order_ref=*/"", DZ_ORDER_PART_TRADED, /*vol_traded=*/1, /*vol_canceled=*/0,
-                 /*update_time=*/900, /*volume=*/5);
+    const OrderRecord stale = make_leg(7, /*order_ref=*/"", dztrader::OrderStatus::PartTraded,
+                                       /*vol_traded=*/1, /*vol_canceled=*/0,
+                                       /*update_time=*/900, /*volume=*/5);
     bool outdated_warn = false;
     EXPECT_EQ(Verdict::kSkip, f.check_order(stale, &outdated_warn));
     EXPECT_TRUE(outdated_warn);
@@ -345,8 +366,10 @@ TEST(ReportFilterActiveOrders, ReturnsLegRowsNotParentRows) {
     // 不是 1 条父单行。父单行的 `order_ref` 只是主 leg 的，用它重建会丢掉 N-1 个 leg
     // 的冻结与撤单坐标（ADR 0067 决策 3/4）。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
-    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1100, 3), 2);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 1100, 3), 2);
     auto active = f.active_orders(20260901);
     ASSERT_EQ(active.size(), 1u) << "only the not-traded leg is still active";
     EXPECT_STREQ(active[0].order_ref, "000000000002");
@@ -360,7 +383,8 @@ TEST(ReportFilterActiveOrders, IncludesPlannedButUnreportedLegsWithSubmittingSta
     std::set<std::string> refs;
     for (const auto& o : active) {
         refs.insert(o.order_ref);
-        EXPECT_EQ(static_cast<int>(o.base.status), static_cast<int>(DZ_ORDER_SUBMITTING));
+        EXPECT_EQ(static_cast<int>(o.base.status),
+                  static_cast<int>(dztrader::OrderStatus::Submitting));
     }
     EXPECT_EQ(refs, (std::set<std::string>{"000000000001", "000000000002"}));
 }
@@ -368,10 +392,12 @@ TEST(ReportFilterActiveOrders, IncludesPlannedButUnreportedLegsWithSubmittingSta
 TEST(ReportFilterActiveOrders, ExcludesTerminalLegsAndOtherDays) {
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, 5));
-    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
-                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE,
-                                                  .volume = 5});
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 1000, 5), 1);
+    f.add_planned_leg(7,
+                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                               .position_effect = dztrader::PositionEffect::Close,
+                                               .volume = 5});
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 5, 0, 1000, 5), 1);
     EXPECT_TRUE(f.active_orders(20260901).empty());
     EXPECT_TRUE(f.active_orders(20260902).empty());
 }
@@ -382,16 +408,18 @@ TEST(ReportFilterActiveOrders, ExcludesTerminalLegsAndOtherDays) {
 
 TEST(ReportFilterFindOrder, ReturnsParentAggregateNotLeg) {
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2), 1);
     const OrderRecord* parent = f.find_order(7);
     ASSERT_NE(parent, nullptr);
     // 父单语义：原始委托量 + Σ leg 成交 + 聚合状态。
     EXPECT_EQ(parent->base.volume, 5);
     EXPECT_EQ(parent->base.volume_traded, 2);
-    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(static_cast<int>(parent->base.status),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     // 父单 `position_effect` 保留 AUTO（策略可见面，ADR 0069 Consequences）。
     EXPECT_EQ(static_cast<int>(parent->base.position_effect),
-              static_cast<int>(DZ_POSITION_EFFECT_AUTO));
+              static_cast<int>(dztrader::PositionEffect::Auto));
 }
 
 TEST(ReportFilterFindOrder, MissingParentReturnsNull) {
@@ -407,7 +435,7 @@ TEST(ReportFilterFindOrder, AvgRefreshKeepsDedupBaseline) {
     // 刷新行只换均价 + seq：对比集 {update_time, volume_traded, volume_canceled, status} 不变，
     // 重放同一业务记录仍 kSkip（去重基准没被均价刷新破坏）。
     auto f = make_three_leg_parent();
-    auto rec = make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 1000, 2);
+    auto rec = make_leg(7, "000000000001", dztrader::OrderStatus::PartTraded, 1, 0, 1000, 2);
     f.accept_leg_report(rec, 1);
     const OrderRecord* refreshed = f.update_parent_avg(7, /*avg_price=*/3901.5, /*seq=*/77);
     ASSERT_NE(refreshed, nullptr);
@@ -437,13 +465,15 @@ TEST(ReportFilterLatest, LatestOrderKeepsMaxSeqIncludingAvgRefreshFrames) {
     // 均价刷新帧带新 seq 但柜台时间不变——它**必须**能被当作最新（否则重推会漏掉
     // 「只换了派生列」的那一行，消费端 seq 落后）。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 200);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 2000, 2), 200);
     EXPECT_EQ(f.find_latest_order()->seq, 200u);
     (void)f.update_parent_avg(7, 3900.0, /*seq=*/201);
     ASSERT_NE(nullptr, f.find_latest_order());
     EXPECT_EQ(f.find_latest_order()->seq, 201u) << "an avg-refresh frame carries the newest seq";
     // 后续 leg 回报带来更大的 seq → 取代。
-    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3), 202);
+    f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 3), 202);
     EXPECT_EQ(f.find_latest_order()->seq, 202u);
 }
 
@@ -451,13 +481,15 @@ TEST(ReportFilterLatest, LowerSeqWriteDoesNotReplaceLatestFrame) {
     // 低 seq 后写不覆盖最新帧：先写入 seq=200，再以更低 seq 做 leg 回报 / 均价刷新，
     // 最新帧仍保留 seq=200 的内容；父单聚合行本身按对应操作更新。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 200);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 2000, 2), 200);
     ASSERT_NE(nullptr, f.find_latest_order());
     EXPECT_EQ(f.find_latest_order()->seq, 200u);
     EXPECT_EQ(f.find_latest_order()->volume_traded, 0);
 
     // 更低 seq 的 leg 回报：父单行更新（leg2 成交 3 手），最新帧不被覆盖。
-    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 2100, 3), 150);
+    f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::AllTraded, 3, 0, 2100, 3), 150);
     const OrderRecord* parent = f.find_order(7);
     ASSERT_NE(nullptr, parent);
     EXPECT_EQ(parent->base.seq, 150u) << "the parent row itself is updated by the write";
@@ -492,19 +524,21 @@ TEST(ReportFilterLatest, SameSeqLaterWriteOverridesLatestFrame) {
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, 2));
     f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
-                                                  .position_effect = DZ_POSITION_EFFECT_OPEN,
+                                                  .position_effect = dztrader::PositionEffect::Open,
                                                   .volume = 2});
     f.seed_parent(make_parent(8, 4));
     f.add_planned_leg(8, ReportFilter::PlannedLeg{.order_ref = "000000000002",
-                                                  .position_effect = DZ_POSITION_EFFECT_OPEN,
+                                                  .position_effect = dztrader::PositionEffect::Open,
                                                   .volume = 4});
 
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2), 50);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 2), 50);
     ASSERT_NE(nullptr, f.find_latest_order());
     EXPECT_EQ(f.find_latest_order()->order_id, 7);
     EXPECT_EQ(f.find_latest_order()->seq, 50u);
 
-    f.accept_leg_report(make_leg(8, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1100, 4), 50);
+    f.accept_leg_report(
+        make_leg(8, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 1100, 4), 50);
     ASSERT_NE(nullptr, f.find_latest_order());
     EXPECT_EQ(f.find_latest_order()->seq, 50u);
     EXPECT_EQ(f.find_latest_order()->order_id, 8)
@@ -522,7 +556,8 @@ TEST(ReportFilterLatest, SameSeqLaterWriteOverridesLatestFrame) {
 TEST(ReportFilterLatest, WritebackParentSeqRestoresRealSeqOnRowAndLatestFrame) {
     // 生产路径以 seq=0 占位接受父单：flush 分配真实 seq 后回写，父单行与最新帧都拿到真实 seq。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 0);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 2000, 2), 0);
     ASSERT_NE(nullptr, f.find_order(7));
     EXPECT_EQ(f.find_order(7)->base.seq, 0u);
     ASSERT_NE(nullptr, f.find_latest_order());
@@ -542,7 +577,8 @@ TEST(ReportFilterLatest, WritebackParentSeqUnknownParentIsNoop) {
     EXPECT_EQ(nullptr, f.find_latest_order());
 
     // 已有最新帧时回写不存在的父单也不得改写它。
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2), 42);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 1000, 2), 42);
     f.writeback_parent_seq(999, 100);
     EXPECT_EQ(nullptr, f.find_order(999));
     ASSERT_NE(nullptr, f.find_latest_order());
@@ -553,8 +589,10 @@ TEST(ReportFilterLatest, WritebackParentSeqUnknownParentIsNoop) {
 TEST(ReportFilterLatest, WritebackParentSeqLowerThanLatestIsMonotonic) {
     // 回写更低 seq：父单行本身写回该 seq，但最新帧仍受单调规则保护，不被拉回。
     auto f = make_three_leg_parent();
-    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 0);
-    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 2100, 3), 500);
+    f.accept_leg_report(
+        make_leg(7, "000000000001", dztrader::OrderStatus::NotTraded, 0, 0, 2000, 2), 0);
+    f.accept_leg_report(
+        make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 2100, 3), 500);
     ASSERT_NE(nullptr, f.find_order(7));
     EXPECT_EQ(f.find_order(7)->base.seq, 500u);
     ASSERT_NE(nullptr, f.find_latest_order());
@@ -600,7 +638,7 @@ TEST(ReportFilterTrade, CrossDayAndCrossExchangeSameTradeIdForward) {
 // ============================================================================
 
 TEST(ReportFilterLoad, ReplayingLoadedRowIsSkipped) {
-    auto row = make_leg(1, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 2000, 5);
+    auto row = make_leg(1, "000000000001", dztrader::OrderStatus::AllTraded, 5, 0, 2000, 5);
     auto f = ReportFilter::load({row}, {make_trade("20260901", "T001")});
     EXPECT_EQ(Verdict::kSkip, f.check_order(row));
     EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001")));
@@ -615,7 +653,8 @@ TEST(ReportFilterLoad, RebuildsEveryLegSlotFromLegArray) {
     // 父单聚合行原样保留（装载不重新融合：已落库的聚合状态就是基准）。
     const OrderRecord* parent = f.find_order(7);
     ASSERT_NE(parent, nullptr);
-    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(static_cast<int>(parent->base.status),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(parent->base.volume, 5) << "the parent row keeps the original order volume";
 
     // 冻结重建（apply_position_query 的输入）：按 leg 逐条，已终态的 leg 不出现。
@@ -623,7 +662,7 @@ TEST(ReportFilterLoad, RebuildsEveryLegSlotFromLegArray) {
     ASSERT_EQ(active.size(), 1u) << "the terminal leg must be excluded, the live leg kept";
     EXPECT_STREQ(active[0].order_ref, "000000000002");
     EXPECT_EQ(static_cast<int>(active[0].leg_effect()),
-              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_TODAY));
+              static_cast<int>(dztrader::PositionEffect::CloseToday));
     EXPECT_EQ(active[0].base.volume, 3);
 
     // 撤单候选（cancel_order 的输入）：只剩未终态 leg。
@@ -634,14 +673,16 @@ TEST(ReportFilterLoad, RebuildsEveryLegSlotFromLegArray) {
 
     // 重放同一批 leg 回报 → 全 kSkip（基准含**每 leg** 的 update_time / 成交量 / 状态）。
     EXPECT_EQ(Verdict::kSkip,
-              f.check_order(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2)));
-    EXPECT_EQ(Verdict::kSkip,
-              f.check_order(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 900, 3)));
+              f.check_order(
+                  make_leg(7, "000000000001", dztrader::OrderStatus::AllTraded, 2, 0, 1000, 2)));
+    EXPECT_EQ(
+        Verdict::kSkip,
+        f.check_order(make_leg(7, "000000000002", dztrader::OrderStatus::NotTraded, 0, 0, 900, 3)));
 }
 
 TEST(ReportFilterLoad, LegacyRowWithoutLegArrayStillRestoresPrimaryLeg) {
     // 老版本写端的行（没有 legs 数组）：回落单值键，行为与 #553 一致。
-    auto row = make_leg(1, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 2000, 5);
+    auto row = make_leg(1, "000000000001", dztrader::OrderStatus::AllTraded, 5, 0, 2000, 5);
     auto f = ReportFilter::load({row}, {});
     const auto refs = f.active_leg_refs(1);
     ASSERT_TRUE(refs.has_value());
@@ -689,20 +730,21 @@ TEST(ReportFilterSeedParent, ReseedPreservesDerivedFacts) {
     // 时间/备注等派生事实必须原样保留 —— 整行覆盖会把聚合进度与落库所需的派生字段清掉。
     ReportFilter f{"acc1"};
     f.seed_parent(make_parent(7, /*volume=*/5));
-    f.add_planned_leg(7,
-                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
-                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                               .volume = 5});
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                    .position_effect = dztrader::PositionEffect::CloseYesterday,
+                                    .volume = 5});
 
-    OrderRecord leg = make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, /*vol_traded=*/2,
-                               /*vol_canceled=*/1, /*update_time=*/1100, /*volume=*/5);
+    OrderRecord leg =
+        make_leg(7, "000000000001", dztrader::OrderStatus::PartTraded, /*vol_traded=*/2,
+                 /*vol_canceled=*/1, /*update_time=*/1100, /*volume=*/5);
     leg.insert_time = 900;
-    leg.base.time = 34245;
+    leg.base.time = dztrader::Time{34245};
     std::strcpy(leg.base.remark, "partial fill");
     std::strcpy(leg.external_order_id, "    900001");
     leg.front_id = 3;
     leg.session_id = 4;
-    leg.leg_position_effect = static_cast<int8_t>(DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    leg.leg_position_effect = static_cast<int8_t>(dztrader::PositionEffect::CloseYesterday);
     leg.error_id = 42;
     std::strcpy(leg.error_msg, "counter reject");
     f.accept_leg_report(leg, /*seq=*/321);
@@ -713,7 +755,8 @@ TEST(ReportFilterSeedParent, ReseedPreservesDerivedFacts) {
     ASSERT_NE(before_ptr, nullptr);
     const OrderRecord before = *before_ptr;
     // 构造自检：派生事实确实由回报/聚合写入了父单行（避免「两边都是零值」的恒真比较）。
-    ASSERT_EQ(static_cast<int>(before.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    ASSERT_EQ(static_cast<int>(before.base.status),
+              static_cast<int>(dztrader::OrderStatus::PartTraded));
     ASSERT_EQ(before.base.volume_traded, 2);
     ASSERT_DOUBLE_EQ(before.base.avg_price, 3901.5);
     ASSERT_EQ(before.base.seq, 456u);
@@ -725,10 +768,10 @@ TEST(ReportFilterSeedParent, ReseedPreservesDerivedFacts) {
     ASSERT_EQ(before.front_id, 3);
     ASSERT_EQ(before.session_id, 4);
     ASSERT_EQ(static_cast<int>(before.leg_position_effect),
-              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY));
+              static_cast<int>(dztrader::PositionEffect::CloseYesterday));
     ASSERT_EQ(before.error_id, 42);
     ASSERT_STREQ(before.error_msg, "counter reject");
-    ASSERT_EQ(before.base.time, 34245);
+    ASSERT_EQ(before.base.time, dztrader::Time{34245});
     ASSERT_STREQ(before.base.remark, "partial fill");
     ASSERT_EQ(before.legs.size(), 1u);
 
@@ -767,7 +810,7 @@ TEST(ReportFilterSeedParent, ReseedPreservesLocalRejectWithoutLegSlots) {
     // 派生事实冲掉（旧实现按 legs.empty() 回落新 seed 的 status）。
     ReportFilter f{"acc1"};
     OrderRecord rejected = make_parent(8, /*volume=*/5);
-    rejected.base.status = DZ_ORDER_REJECTED;
+    rejected.base.status = dztrader::OrderStatus::Rejected;
     rejected.volume_canceled = 5;
     rejected.error_id = 77;
     std::strcpy(rejected.error_msg, "risk reject");
@@ -780,7 +823,8 @@ TEST(ReportFilterSeedParent, ReseedPreservesLocalRejectWithoutLegSlots) {
 
     const OrderRecord* row = f.find_order(8);
     ASSERT_NE(row, nullptr);
-    EXPECT_EQ(static_cast<int>(row->base.status), static_cast<int>(DZ_ORDER_REJECTED));
+    EXPECT_EQ(static_cast<int>(row->base.status),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(row->base.volume_traded, 0);
     EXPECT_EQ(row->volume_canceled, 5);
     EXPECT_EQ(row->error_id, 77);
@@ -795,7 +839,8 @@ TEST(ReportFilterLocalReject, KeepsLegDetailArrayForReplayIdentification) {
     auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
     ASSERT_NE(f.find_order(7), nullptr);
     ASSERT_EQ(f.find_order(7)->legs.size(), 2u);
-    OrderRecord reject = make_leg(7, /*order_ref=*/"", DZ_ORDER_REJECTED, 0, 0, 1100, 5);
+    OrderRecord reject =
+        make_leg(7, /*order_ref=*/"", dztrader::OrderStatus::Rejected, 0, 0, 1100, 5);
     f.accept_local_reject(reject, /*seq=*/5);
     EXPECT_EQ(f.find_order(7)->legs.size(), 2u);
 }
@@ -817,7 +862,7 @@ TEST(ReportFilterActiveLegRefs, ParentWithoutLegsReturnsEmptyVector) {
 
 TEST(ReportFilterActiveLegRefs, AllTerminalLegsReturnsEmptyVector) {
     auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
-    auto rec1 = make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1500, 3);
+    auto rec1 = make_leg(7, "000000000002", dztrader::OrderStatus::AllTraded, 3, 0, 1500, 3);
     f.accept_leg_report(rec1, /*seq=*/1);
     const auto refs = f.active_leg_refs(7);
     ASSERT_TRUE(refs.has_value());
@@ -840,7 +885,8 @@ TEST(ReportFilterBatchScope, IncludesTerminalParentsSoTheyCanBeCountedAsSkipped)
     // 终态判定归调用方（`cancel_parent_legs` 返回 candidates==0）。
     // 父单 7：一条终态 + 一条未终态；父单 9：唯一 leg 全成。
     auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
-    auto terminal_parent = make_leg(9, "000000000009", DZ_ORDER_ALL_TRADED, 10, 0, 2000, 10);
+    auto terminal_parent =
+        make_leg(9, "000000000009", dztrader::OrderStatus::AllTraded, 10, 0, 2000, 10);
     f.accept_leg_report(terminal_parent, /*seq=*/1);
 
     const auto ids =
@@ -864,12 +910,15 @@ TEST(ReportFilterBatchScope, IncludesParentsRegardlessOfLegState) {
         f.seed_parent(parent);
         const std::string ref = std::to_string(id);
         f.add_planned_leg(
-            id, ReportFilter::PlannedLeg{
-                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 10});
+            id,
+            ReportFilter::PlannedLeg{
+                .order_ref = ref, .position_effect = dztrader::PositionEffect::Open, .volume = 10});
     }
     // 11 = 部分成交（可撤）；12 = 全成（终态）。
-    f.accept_leg_report(make_leg(11, "11", DZ_ORDER_PART_TRADED, 4, 0, 3000, 10), /*seq=*/1);
-    f.accept_leg_report(make_leg(12, "12", DZ_ORDER_ALL_TRADED, 10, 0, 3000, 10), /*seq=*/2);
+    f.accept_leg_report(make_leg(11, "11", dztrader::OrderStatus::PartTraded, 4, 0, 3000, 10),
+                        /*seq=*/1);
+    f.accept_leg_report(make_leg(12, "12", dztrader::OrderStatus::AllTraded, 10, 0, 3000, 10),
+                        /*seq=*/2);
 
     const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
     ASSERT_EQ(ids.size(), 2u) << "leg state must not filter the scope";
@@ -886,8 +935,9 @@ TEST(ReportFilterBatchScope, FiltersByInstrument) {
         f.seed_parent(parent);
         const std::string ref = std::to_string(id);
         f.add_planned_leg(
-            id, ReportFilter::PlannedLeg{
-                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 3});
+            id,
+            ReportFilter::PlannedLeg{
+                .order_ref = ref, .position_effect = dztrader::PositionEffect::Open, .volume = 3});
     }
     const auto all = f.parents_in_batch_cancel_scope(20260901, "");
     EXPECT_EQ(all.size(), 2u);
@@ -907,7 +957,7 @@ TEST(ReportFilterBatchScope, ExcludesOtherTradingDays) {
     f.seed_parent(parent);
     f.add_planned_leg(
         31, ReportFilter::PlannedLeg{
-                .order_ref = "31", .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 2});
+                .order_ref = "31", .position_effect = dztrader::PositionEffect::Open, .volume = 2});
 
     EXPECT_EQ(f.parents_in_batch_cancel_scope(20260901, "").size(), 1u);
     EXPECT_TRUE(f.parents_in_batch_cancel_scope(20260902, "").empty())
@@ -920,11 +970,11 @@ TEST(ReportFilterBatchScope, IncludesExternalOrders) {
     // 上下文分类（有定位 → accepted / failed，没有 → failed，绝不静默跳过）。
     auto f = ReportFilter::load({}, {});
     OrderRecord parent = make_parent(41, /*volume=*/2);
-    std::strcpy(parent.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
+    std::strcpy(parent.base.strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL);
     f.seed_parent(parent);
     f.add_planned_leg(
         41, ReportFilter::PlannedLeg{
-                .order_ref = "41", .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 2});
+                .order_ref = "41", .position_effect = dztrader::PositionEffect::Open, .volume = 2});
 
     const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
     ASSERT_EQ(ids.size(), 1u)
@@ -940,8 +990,9 @@ TEST(ReportFilterBatchScope, IsSortedForStableLogs) {
         f.seed_parent(parent);
         const std::string ref = std::to_string(id);
         f.add_planned_leg(
-            id, ReportFilter::PlannedLeg{
-                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 1});
+            id,
+            ReportFilter::PlannedLeg{
+                .order_ref = ref, .position_effect = dztrader::PositionEffect::Open, .volume = 1});
     }
     const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
     ASSERT_EQ(ids.size(), 3u);

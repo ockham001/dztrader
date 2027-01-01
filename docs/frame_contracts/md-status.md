@@ -1,8 +1,8 @@
 # 帧契约：行情网关状态
 
-本文件覆盖 `DZ_FRAME_RTN_MD_STATUS` 一个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_RTN_MD_STATUS` 一个帧。总则见《帧契约：通用规则》。
 
-帧使用 `DzExtInstFrameHeader` 扩展头，`instance_id` 为来源行情进程名（如 `"dzmd_ctp"`）。
+帧使用 `dztrader::ExtInstFrameHeader` 扩展头，`instance_id` 为来源行情进程名（如 `"dzmd_ctp"`）。
 
 仅 RTN 推送，无 SET、无持久化、无文件 IO。行情进程在网关元信息或订阅统计变化时主动推送。
 
@@ -92,7 +92,7 @@ JSON 示例：
 
 ---
 
-### DZ_FRAME_RTN_MD_STATUS
+### dztrader::FRAME_RTN_MD_STATUS
 
 **语义**：行情进程上报当前网关状态（全量）
 **数据流**：形态 4（总则 §4.2）——行情进程（帧头 `instance_id` = 来源）→ dzweb；无前端入口；镜像 `md_status` 域 → WS 消息 `md_rtn_status`

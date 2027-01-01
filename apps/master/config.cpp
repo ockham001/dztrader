@@ -3,7 +3,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/json_section.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/strategy_identity.h>
 #include <dztrader/platform/strategy_register.h>

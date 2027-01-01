@@ -8,7 +8,7 @@
 
 **进程与账户模型**：一个策略进程 = 一个策略 = 一个**逻辑账户**（纯虚拟台账，不落地、不参与订单路由）；实体账户 0..N 个按挂靠比率（`scale`）动态挂靠，策略逻辑看不见任何实体账户（[ADR 0028](../adr/0028-strategy-process-logical-account.md)）。实例 = 品种；账户不是实例维度——多个账户共享同一份逻辑持仓，各自按比率镜像。
 
-**v1 范围**：单进程、单行情源、0..N 个挂靠账户（运行期增删改、默认不同步）、多品种、单周期（1/3/5/15 分钟）、限价单 + `DZ_POSITION_EFFECT_AUTO`（td 侧解析见 issue #82；未修复前实盘单会被拒，属已知限制，不阻塞框架开发）、品种动态增删、逻辑持仓（净持仓口径）、Tier 1 持仓/进出场状态查询、**历史预热**（回放期虚拟成交、用于重启续仓；`dz_db_query_bar` 接口已存在但归档域未实现、当前返回空并自动降级为冷启动）、**真实交易小节/集合竞价表**（行情库 `market.db`，品种级优先、交易所级默认兜底，§5.5）、1us 性能目标（口径与实测见 §10）。
+**v1 范围**：单进程、单行情源、0..N 个挂靠账户（运行期增删改、默认不同步）、多品种、单周期（1/3/5/15 分钟）、限价单 + `dztrader::PositionEffect::Auto`（td 侧解析见 issue #82；未修复前实盘单会被拒，属已知限制，不阻塞框架开发）、品种动态增删、逻辑持仓（净持仓口径）、Tier 1 持仓/进出场状态查询、**历史预热**（回放期虚拟成交、用于重启续仓；`dz_db_query_bar` 接口已存在但归档域未实现、当前返回空并自动降级为冷启动）、**真实交易小节/集合竞价表**（行情库 `market.db`，品种级优先、交易所级默认兜底，§5.5）、1us 性能目标（口径与实测见 §10）。
 
 **v1 不做**：账户的登录/凭据/交易接口管理（属于平台 td 配置）、框架内一键同步/账户级头寸监控（平台/WebUI 后续能力）、跨账户策略组/统一启停/参数同步、归档域历史数据实现（回放续仓依赖它）、Tier 2 交易统计、`Portfolio_*`、信号索引函数、`long*/short*` 分向系列、回测引擎、Python 绑定、1 小时/1 日周期、多周期、跨品种数据（Data0..N）、B 侧定时器回调（`on_schedule`）、撤单/委托管理/算法下单、参数寻优、品种加载次线程化、交易小节继承规则（期权继承标的 / 套利取腿 / 月均价剥 `_f` 后缀——在 K 线生成侧按品种键构造，见 §5.5）。
 
@@ -17,7 +17,7 @@
 1. **交易小节表数据源不可用时的降级口径**（§5.5）：数据源正常时按真实小节切 K 线（三条历史偏差已由 #627 消除）；行情库 `market.db` 缺失/旧库无表或该品种两级 key 都查不到时，按内置单 24h 退化表继续并打印已知限制诊断——此时才回到三条旧口径差异（竞价 tick 按普通 tick、小节末端整点 tick 生成 1-tick bar、无交易时段过滤）。
 2. **冷启动要等约 `max_lookback` 根 live bar**（§5.2）：1 分钟周期默认 1440 根，按 24h 保守估算约 2.4 个交易日——真实小节表已由 #627 落地，但 `max_lookback` / `reserve_bars` 的自动值仍按 24h 估算，改用真实小节 bar 数的自动值优化（约 1 个交易日）尚未实现，故今天冷启动仍约 2.4 个交易日；此前 B 收不到任何 bar 回调（只有 `on_init`）；归档域落地后由预热回放缩短（默认回放 10,000 根）。
 3. **历史回放/重启续仓依赖归档域（#4）**（§5.3、§14 第 19 条）：`dz_db_query_bar` 当前是 stub，v1 生产路径实际恒冷启动、逻辑持仓从 0 开始；回放深度即恢复范围，持仓周期超出 `warmup` 时恢复不完整。
-4. **td 的 AUTO 开平解析未实现（issue #82）**（§6、§14 第 18 条）：委托 effect 恒 `DZ_POSITION_EFFECT_AUTO`，td 未修复前实盘单会被拒；框架逻辑账照常推进，实盘/逻辑偏差由账户级一键同步处理。
+4. **td 的 AUTO 开平解析未实现（issue #82）**（§6、§14 第 18 条）：委托 effect 恒 `dztrader::PositionEffect::Auto`，td 未修复前实盘单会被拒；框架逻辑账照常推进，实盘/逻辑偏差由账户级一键同步处理。
 5. **B 无 `Date`/`Time`/报价查询**（§12、§14 第 22 条）：时间只能靠 `ctx.bar_index()` 计数或 Tier 1 的进出场日期/时间；`Q_BidPrice`/`Q_AskPrice` 等报价查询不提供。
 6. **无撤单/委托管理/算法下单**（§6、§13、§14 第 12/24 条）：v1 不跟踪 `ORDER_REPORT`、不撤单、不确认成交，td 拒单只能从 td 日志排查。
 7. **逻辑账不感知成交与账户实际持仓**（§6/§6.2）：交易意图即时虚拟成交（TB 虚拟账户口径），成交/委托/持仓/资金回报全部忽略；实际与逻辑的偏差由操作员一键同步处理（平台/WebUI 能力，v1 未实现）。
@@ -31,7 +31,7 @@
 - 一个策略 = 一个可执行文件 `stg_<id>` = 一个进程 = 一个逻辑账户；实体账户 0..N 个挂在进程内（既有「一个策略一个进程」不变量不变）。
 - 一个进程只有一种用户策略类型 `Strategy`（B）；框架管理器 `BarStrategyManager<Strategy>`（A）对引擎而言是唯一的策略对象，入口 `run_bar_strategy<Strategy>()`（无参数：配置路径由 `dz_strategy_home()` + `dz_strategy_id()` 推导，§7）内部以 A 调用既有 `run_strategy`。**入口形态**：无参（v1 不新增运行期覆盖项）；`dz_strategy_home()` / `dz_strategy_id()` 优先读主进程注入的 `DZTRADER_STRATEGY_HOME` / `DZTRADER_STRATEGY_ID`，缺省回落 exe 目录 / exe stem，部署目录只读时的覆盖需求由该环境变量注入解决（§14 第 15 条）。
 - **代码落点**：公开入口 `dztrader/bar_strategy.h`（`run_bar_strategy<Strategy>()` + `BarStrategy` concept）；管理器 `dztrader/bar_strategy/manager.h`（A 的引擎回调、tick 分发、事件适配器、`BarEventSink` / `InstrumentNode`）；品种上下文 `dztrader/bar_strategy/context.h`（`InstrumentContext` / `InstrumentInit` / `PriceArrays`）；虚拟台账 `dztrader/bar_strategy/position.h`（`PositionState` / `InstrumentSpec` / `apply_intent`）；挂靠缩放 `dztrader/bar_strategy/scaling.h`（`AttachedAccount` / `ScalingConfig` / `logical_position`）；执行原语 `dztrader/bar_strategy/execution.h`（`TickSnapshot` / `resolve_order_price` / `order_volume`）；命令文法 `dztrader/bar_strategy/command.h`；参数仓 `dztrader/bar_strategy/params.h`（§9）；三个内部依赖缝 `dztrader/bar_strategy/dependencies.h`（`FrameworkDependencies` / `HistoryBarLoader` / `InstrumentMetadataLoader`；§5.3/§5.5）。**A 不实现** `on_trade_report` / `on_order_report` / `on_position_info` / `on_trading_account`（v1 回报全部忽略，引擎按编译期探测跳过）。
-- A 实现引擎侧回调（`on_start` / `on_tick` / `on_schedule` / `on_ui_input` / `on_stop` 等）：`on_start` 里取得 `DzContext*`、读取并校验配置（含挂靠账户表）、注册 A 内部的每日 18:00 回卷定时器（§4.4）；`on_tick` 里把 tick 转交该品种的 builder（bar 边界由 ADR 0031 组件负责，§5.4）并分发实例；`on_ui_input` 里解析 `instrument *` / `account *` / `param *` / `status` / `quit` 命令；`on_schedule` 里只处理自己的定时器 ID，不转发给 B。**成交/委托/持仓/资金回报 v1 全部忽略**（不建成交台账、不跟踪委托；逻辑账只由 B 的交易意图推进）。
+- A 实现引擎侧回调（`on_start` / `on_tick` / `on_schedule` / `on_ui_input` / `on_stop` 等）：`on_start` 里取得 `dztrader::Context*`、读取并校验配置（含挂靠账户表）、注册 A 内部的每日 18:00 回卷定时器（§4.4）；`on_tick` 里把 tick 转交该品种的 builder（bar 边界由 ADR 0031 组件负责，§5.4）并分发实例；`on_ui_input` 里解析 `instrument *` / `account *` / `param *` / `status` / `quit` 命令；`on_schedule` 里只处理自己的定时器 ID，不转发给 B。**成交/委托/持仓/资金回报 v1 全部忽略**（不建成交台账、不跟踪委托；逻辑账只由 B 的交易意图推进）。
 - A 为配置里的每个品种创建一个 B 实例（`instruments` 列表）；品种可按 `instrument add/del` 动态增删；进程故障域独立。
 - 账户表由 A 持有（账户标识 + 挂靠比率），运行期可增删改（§8）；策略逻辑不可见账户身份，也不提供 `ctx.account_id()`。0 个账户时策略照常运行（只记逻辑台账、不发实盘单）。
 - A 在 `on_start` 开始即对配置里的全部品种调 `dz_subscribe`（订阅先于历史查询，保证切换窗口的 tick 不丢）；运行期 `instrument add/del` 同步增/减订阅。回放与 live 的续接规则见 §5.3。
@@ -53,7 +53,7 @@ B 回调（A 调用）：on_init → [静默填窗 → 历史回放（有数据�
 ```cpp
 namespace dztrader {
 
-// 类型别名 Volume / LargeVolume 由 data_type.h 的 C++ 段提供（ADR 0029），此处不重复声明
+// 类型别名 Volume / LargeVolume 由 dztrader/types.h 提供（ADR 0029），此处不重复声明
 
 struct WindowState {                        // 每品种一个：价格序列与用户序列共用的窗口几何（纯 POD）
     std::int32_t end = 0;                   // 写入位置 = 窗口右开边界：窗口 = [end - size, end)
@@ -133,10 +133,10 @@ struct PositionState {                      // 策略虚拟持仓 + Tier 1 状�
     LargeVolume max_contracts = 0;          // 历史最大持仓手数（|P| 峰值，≥0）
     std::int32_t max_entries = 0;           // 历史最大建仓次数（≥0）
     // 当前持仓的首次建仓 / 最近加仓 / 最近平仓
-    // 无参考的日期用 DZ_DATE_NA（= 0）而不是 {}，与 SDK 的「无效日期」约定一致
-    double entry_price = 0;  DzDate entry_date = DZ_DATE_NA;  DzTime entry_time = 0;
-    double last_entry_price = 0;  DzDate last_entry_date = DZ_DATE_NA;  DzTime last_entry_time = 0;
-    double exit_price = 0;  DzDate exit_date = DZ_DATE_NA;  DzTime exit_time = 0;
+    // 无参考的日期用 dztrader::Date::INVALID（= 0），与 SDK 的「无效日期」约定一致
+    double entry_price = 0;  dztrader::Date entry_date = dztrader::Date::INVALID;  dztrader::Time entry_time{0};
+    double last_entry_price = 0;  dztrader::Date last_entry_date = dztrader::Date::INVALID;  dztrader::Time last_entry_time{0};
+    double exit_price = 0;  dztrader::Date exit_date = dztrader::Date::INVALID;  dztrader::Time exit_time{0};
     std::int64_t entry_bar = -1, last_entry_bar = -1, exit_bar = -1;  // bar 序号（bars_since_* 用）
     double max_position_profit = 0;         // 当前持仓期间浮盈极值（bar 收盘更新）
     double max_position_loss = 0;           // 当前持仓期间浮亏极值（bar 收盘更新）
@@ -192,7 +192,7 @@ struct InstrumentInit {                     // ctx 构造参数聚合（按依�
     std::int32_t max_lookback = 0;
     std::int32_t buffer_bars = 0;
     InstrumentSpec spec;                    // 合约属性
-    DzContext* dz = nullptr;                // 引擎会话句柄（nullptr 仅测试缝的虚拟台账模式）
+    dztrader::Context* dz = nullptr;                // 引擎会话句柄（nullptr 仅测试缝的虚拟台账模式）
     const AccountTable* accounts = nullptr; // A 的挂靠账户表（只读；nullptr = 0 个账户）
     const ParamStore* params = nullptr;     // 进程级参数（nullptr = 0 个参数）
     ScalingConfig scaling;                  // 按值拷贝：启动后不可变
@@ -229,14 +229,14 @@ public:
     LargeVolume max_contracts() const noexcept;              // 本实例历史最大持仓手数（≥0）
     std::int32_t max_entries() const noexcept;               // 本实例历史最大建仓次数（≥0）
     double entry_price() const noexcept;
-    DzDate entry_date() const noexcept;
-    DzTime entry_time() const noexcept;
+    dztrader::Date entry_date() const noexcept;
+    dztrader::Time entry_time() const noexcept;
     double last_entry_price() const noexcept;
-    DzDate last_entry_date() const noexcept;
-    DzTime last_entry_time() const noexcept;
+    dztrader::Date last_entry_date() const noexcept;
+    dztrader::Time last_entry_time() const noexcept;
     double exit_price() const noexcept;
-    DzDate exit_date() const noexcept;
-    DzTime exit_time() const noexcept;
+    dztrader::Date exit_date() const noexcept;
+    dztrader::Time exit_time() const noexcept;
     std::int64_t bars_since_entry() const noexcept;          // 无参考值返回 -1
     std::int64_t bars_since_last_entry() const noexcept;
     std::int64_t bars_since_exit() const noexcept;
@@ -258,11 +258,11 @@ private:
     TickSnapshot tick_;                     // 最近一笔已接受 tick（价格夹取 + 同步单对手价）
     ScalingConfig scaling_;                 // 缩放配置副本（启动后不可变；按值持有，避免再一层解引用）
     const ParamStore* params_ = nullptr;    // 指向 manager 的参数存储（地址稳定）
-    DzContext* dz_ = nullptr;               // 引擎会话句柄（on_start 注入，进程内不变）
+    dztrader::Context* dz_ = nullptr;               // 引擎会话句柄（on_start 注入，进程内不变）
     const AccountTable* accounts_ = nullptr; // A 的挂靠账户表只读指针（A 只在两次回调之间修改）
     std::string instrument_id_;             // 合约代码（平台唯一键；注意区分 symbol/name）
-    DzDate current_date_ = DZ_DATE_NA;      // 当前 bar 的记账时间戳（Tier 1 进出场时间来源）
-    DzTime current_time_ = 0;               // 当前 bar 的标准结束时间（墙钟秒）
+    dztrader::Date current_date_ = dztrader::Date::INVALID;      // 当前 bar 的记账时间戳（Tier 1 进出场时间来源）
+    dztrader::Time current_time_{0};               // 当前 bar 的标准结束时间（墙钟秒）
     bool in_on_init_ = false;               // 是否在 on_init 作用域内（make_series 的调用时机门禁）
     bool is_auction_ = false;               // 本次回调的竞价相位（触发 tick 是否在竞价窗口）
     bool callback_stage_entered_ = false;   // 已交付过至少一次 B 回调（参数通知门禁）
@@ -307,7 +307,7 @@ struct InstrumentNode {                    // std::map 节点内就地构造；c
         bar::Bar last_bar{};               // 回放的最后一根归档 bar
     };
     InstrumentNode(BarStrategyManager<Strategy>& manager, const InstrumentInit& init,
-                   const bar::TradingSessionTable& table, std::int32_t period_sec);
+                   const dztrader::TradingSessionTable& table, std::int32_t period_sec);
     InstrumentContext ctx;                 // 品种数据 + B 的 API 面
     BarEventSink<Strategy> sink;           // A 内部：builder 事件 → 窗口推进 + B 回调（§5.4）
     bar::IntradayBarBuilder<BarEventSink<Strategy>> builder;  // tick→bar 唯一实现（ADR 0031）
@@ -322,14 +322,14 @@ struct InstrumentNode {                    // std::map 节点内就地构造；c
 template <class Strategy>
 class BarStrategyManager {                    // A：引擎侧唯一策略对象
     // 依赖在前、持有者在后：instruments_ 最后声明 → 最先析构，节点不会看到已销毁的 params_/accounts_
-    DzContext* dz_ = nullptr;                // 引擎会话句柄（on_start 取得，注入各 ctx）
-    DzTimerId rollback_timer_ = DZ_TIMER_INVALID;  // 18:00 回卷定时器 id（无效 = 注册失败）
+    dztrader::Context* dz_ = nullptr;                // 引擎会话句柄（on_start 取得，注入各 ctx）
+    dztrader::TimerId rollback_timer_ = dztrader::TIMER_INVALID;  // 18:00 回卷定时器 id（无效 = 注册失败）
     std::unique_ptr<ConfigStore> store_;     // 配置写回（命令层原子写盘）
     EffectiveConfig effective_;              // 启动快照（构建实例/诊断用；缩放配置在 effective_.scaling）
     // …… 依赖聚合 / 归档库句柄 / 启动诊断计数（略）……
     ParamStore params_;                      // 进程级参数（v1 所有品种相同）
     AccountTable accounts_;                  // 挂靠账户表（启动读配置，运行期命令修改）
-    const DzTick* current_tick_ = nullptr;   // 本次 on_tick 正在分发的 tick（事件入口刷新快照）
+    const dztrader::Tick* current_tick_ = nullptr;   // 本次 on_tick 正在分发的 tick（事件入口刷新快照）
     bool startup_failed_ = false;            // 启动失败：请求引擎立即退出
     std::int32_t startup_exit_code_ = 0;     // 启动失败时的进程退出码（quit 置 0）
     bool quit_requested_ = false;            // 收到 quit：请求引擎自主退出（正常码）
@@ -352,7 +352,7 @@ private:
 
 **为什么品种数据与策略上下文合成一个对象**：初稿的 `InstrumentData` / `InstrumentContext` 拆分与 `data_` 指针是为「多账户共享同一份品种数据」而设；采用「单逻辑账户 + 挂靠账户」后每品种恰好一个 B 实例，数据只有一个读者、生命周期与上下文完全重合，指针已不承担任何隔离/共享职责，只剩「指向哪里、何时失效」的不变式。合并后价格数组、用户序列、`bar_index`、合约属性、逻辑持仓都在同一个对象里：B 只见 public 的只读视图/查询/交易意图，A 通过 friend 直接读写内部；地址稳定照旧由有序关联容器的节点提供（`try_emplace` 就地构造，对象显式不可拷贝/移动）。**热路径与拆分版等价**——视图本来就自持 `base_`/`window_` 指针，`ctx.close[0]` 不经过 ctx 之外的任何中转，合并只删代码与生命周期面，不增加间接。
 
-**A 与 ctx 的边界：ctx 自包含执行，没有反向指针**：ctx 是不带模板参数的公开类型（6 个回调签名不暴露 `Strategy`）。下单与记账所需的输入全部在 ctx 本地——`DzContext*`、合约属性（`InstrumentSpec`）、虚拟持仓（`PositionState`）、最近 tick（`TickSnapshot`）、缩放配置副本（`ScalingConfig`）、进程级 `ParamStore` 只读指针，以及 **A 的挂靠账户表只读指针**（账户表是纯数据，A 只在两次回调之间修改，不构成反向控制）。因此 `ctx.buy()` 在 ctx 内完成「逻辑持仓差量 → 每账户手数 → 价格处理 → SDK 调用」与逻辑持仓上报，**不需要 `BarStrategyManager<Strategy>` 指针、虚接口或执行器层**。成交/委托/持仓/资金回报 v1 全部忽略（不建成交台账、不回流逻辑持仓）。账户生命周期命令、回放完成后的批量上报、账户表维护属于 A。未来的委托管理/算法下单属于 A 的后续执行层（§14），同样不需要在下单路径上持有 A 指针。
+**A 与 ctx 的边界：ctx 自包含执行，没有反向指针**：ctx 是不带模板参数的公开类型（6 个回调签名不暴露 `Strategy`）。下单与记账所需的输入全部在 ctx 本地——`dztrader::Context*`、合约属性（`InstrumentSpec`）、虚拟持仓（`PositionState`）、最近 tick（`TickSnapshot`）、缩放配置副本（`ScalingConfig`）、进程级 `ParamStore` 只读指针，以及 **A 的挂靠账户表只读指针**（账户表是纯数据，A 只在两次回调之间修改，不构成反向控制）。因此 `ctx.buy()` 在 ctx 内完成「逻辑持仓差量 → 每账户手数 → 价格处理 → SDK 调用」与逻辑持仓上报，**不需要 `BarStrategyManager<Strategy>` 指针、虚接口或执行器层**。成交/委托/持仓/资金回报 v1 全部忽略（不建成交台账、不回流逻辑持仓）。账户生命周期命令、回放完成后的批量上报、账户表维护属于 A。未来的委托管理/算法下单属于 A 的后续执行层（§14），同样不需要在下单路径上持有 A 指针。
 
 **WindowState 是什么、不是什么**：每条序列的数据就是一条连续 `T` 数组（`unique_ptr<T[]>`），**物理长度 `buffer_bars = max_lookback + reserve_bars`**，语义等价于每根 bar `push_back` + 写满后 `erase(begin)`，但不增长、不 realloc。读接口分两套口径：`[0]` / `[n]` 是 TB 口径（往回数），`size()` / `max_lookback()` / `span()` 是 STL 口径（`span` 为时间正序，可直接 range-for 或喂算法）。**不是环形缓冲区**：没有取模下标、没有双段拼接，窗口始终物理连续；窗口在数组内滑动，物理缓冲用尽时把窗口整体搬回数组头部（回卷）。`max_lookback` 是**可读历史上限**（= 配置 `max_lookback`），`buffer_bars` 是**物理元素数**（多出的 `reserve_bars` 是回卷余量，B 不可见）。`WindowState` 不是容器，只是这组数组共享的窗口几何，且是**纯 POD**——推进与回卷逻辑在 A 里，B 接触不到。视图只存 `(数组指针, window 指针)`、构造一次后永不更新：A 推进一次 window，所有视图（价格 + 用户序列）同时看到新 bar。
 
@@ -368,11 +368,11 @@ private:
 | `ScalingConfig` | A 成员 + ctx 按值拷贝 | 无指针 | 天然安全（启动后不可变）|
 | `TickSnapshot` / `PositionState` | ctx 内部值成员 | 无外部指针 | 安全（随 ctx 节点稳定）|
 
-`DzContext*` 由引擎在 `on_start` 交给 A、进程内不变，各 ctx 复制该指针；ctx 不持有指向 `BarStrategyManager` 的任何引用；挂靠账户表由 A 持有，ctx 只持只读指针（表的增删改只发生在两次回调之间，事件循环单线程，无并发问题）。类型按生命周期二分：**值语义**（`InstrumentSpec` / `ScalingConfig` / `PositionState` / `TickSnapshot`，随 ctx 持有或按值拷贝）与**指针语义**（`DzContext*` / `ParamStore*` / `AccountTable*`，生命周期由 A 保证且 A 在 ctx 之后析构）。
+`dztrader::Context*` 由引擎在 `on_start` 交给 A、进程内不变，各 ctx 复制该指针；ctx 不持有指向 `BarStrategyManager` 的任何引用；挂靠账户表由 A 持有，ctx 只持只读指针（表的增删改只发生在两次回调之间，事件循环单线程，无并发问题）。类型按生命周期二分：**值语义**（`InstrumentSpec` / `ScalingConfig` / `PositionState` / `TickSnapshot`，随 ctx 持有或按值拷贝）与**指针语义**（`dztrader::Context*` / `ParamStore*` / `AccountTable*`，生命周期由 A 保证且 A 在 ctx 之后析构）。
 
 约束：
 - `InstrumentNode` 由 A 在 `std::map` 节点内就地构造（`try_emplace` 就地装配 ctx、sink、builder 与 B）：ctx 的 `dz_` / `accounts_` / `params_` / `scaling_` / `spec_` / 窗口几何在构造时注入，公开价格视图绑定自身 `window_` 与 `price_`；sink 持本节点地址与 A 指针，builder 持 sink 引用（构造顺序 ctx → sink → builder → B，节点地址稳定）。
-- **两类状态分清**：值语义状态（`ScalingConfig` / `PositionState` / `TickSnapshot` / `InstrumentSpec`）随 ctx 持有或按值拷贝，没有生命周期指针问题；指针语义状态（`ParamStore` / `AccountTable` / `DzContext`）由 A 持有，A 在 `instruments_` 之前声明（析构顺序保证节点先销毁）。
+- **两类状态分清**：值语义状态（`ScalingConfig` / `PositionState` / `TickSnapshot` / `InstrumentSpec`）随 ctx 持有或按值拷贝，没有生命周期指针问题；指针语义状态（`ParamStore` / `AccountTable` / `dztrader::Context`）由 A 持有，A 在 `instruments_` 之前声明（析构顺序保证节点先销毁）。
 - **执行门禁只有两个开关**：`live_`（`on_init` 期、历史回放期与缓冲 tick 续接期 false——`execute_intent` 只做虚拟成交，不发单、不上报）与 `failed_`（实例失败——不再回调、拒单）；两者都在 ctx 内，避免 A 与 ctx 对执行阶段的判断漂移。`enter_live()` 在 `on_start` 的预热回放与缓冲 tick 续接之后把全部实例置 true 并做一次全量上报，因此 `live_ == false` 的区间是 `on_init` + 历史回放/静默填窗 + 续接期（回调门禁保证静默期本来就不调 B；续接期的 tick 是实时 tick，B 照常收回调、意图只虚拟成交），ctx 侧无需感知阶段。
 - `InstrumentContext` 不可拷贝、不可移动（视图与 `Series` 自持指针，搬移即失效）；`Strategy` 只要求可默认构造（节点内构造），不再有 move 约束（公开入口 `run_bar_strategy` 还要求至少实现一个回调，见 §5 开头的 `BarStrategy` concept）。
 - B 不得保存 `InstrumentContext*`（每次回调都传入，保存没有收益且 `instrument del` 后失效）；`make_series` 仅限 `on_init`。
@@ -456,7 +456,7 @@ bar   写入位置   end  size   窗口 [end-size, end)   窗口内容（最旧�
 
 > **实测**：上面 60–130µs 的估算是**乐观上界**——它隐含约 48–105GB/s 的有效 memmove 带宽。`bench_relocate` 直接测同口径场景（50 品种 × 11 数组 × `max_lookback=1440` ≈ 6.3MB）得到 p50 0.56ms / p99 0.62ms（有效 ≈11.3GB/s）：memmove 的读+写流量翻倍、6.34MB 工作集基本吃掉 L2 并超出 L3 有效带宽。**单品种**（v1 常态，500 根）实测 0.97µs/次，无问题；**多品种 + 大 `max_lookback`** 部署前需按实际配置复测，必要时走 §10 备选 B「镜像环形」升级路径或限制单进程品种数 / `max_lookback`。完整数据见 [build-appendix 2026-10-29 基线记录](../agents/build-appendix.md#性能基准)。
 
-> **两条路径共用同一个 `InstrumentContext::relocate()`**——① 定时器：`on_start` 末尾 `dz_schedule_daily(18:00)` 注册，`on_schedule(const DzScheduleEvent&)` 只在 `ev.timer_id == rollback_timer_` 时对全部存活实例回卷（B 自己的定时器帧原样忽略，A 不代 B 处理）；`on_stop` 先 `dz_schedule_cancel` 收回所有权。② 兜底：`advance_bar` 在 `end >= buffer_bars` 时就地搬。回卷时刻经管理器构造参数注入（默认 18:00），内部接缝 `bar_strategy_internal::run_bar_strategy_with(session_table, rollback_clock_ms)` 供 Seam A 在秒级内走通定时器路径；生产入口 `run_bar_strategy()` 恒用 18:00。
+> **两条路径共用同一个 `InstrumentContext::relocate()`**——① 定时器：`on_start` 末尾 `dz_schedule_daily(18:00)` 注册，`on_schedule(const dztrader::ScheduleEvent&)` 只在 `ev.timer_id == rollback_timer_` 时对全部存活实例回卷（B 自己的定时器帧原样忽略，A 不代 B 处理）；`on_stop` 先 `dz_schedule_cancel` 收回所有权。② 兜底：`advance_bar` 在 `end >= buffer_bars` 时就地搬。回卷时刻经管理器构造参数注入（默认 18:00），内部接缝 `bar_strategy_internal::run_bar_strategy_with(session_table, rollback_clock_ms)` 供 Seam A 在秒级内走通定时器路径；生产入口 `run_bar_strategy()` 恒用 18:00。
 > 定时器注册失败不阻断启动（退回兜底路径），打一行 `daily rollback timer unavailable | ... fallback=inline_before_advance`；正常触发打一行 `daily rollback | instrument_count=… clock_ms=…`（回卷对 B 不可见，这行是运维侧唯一证据）。
 
 ### 4.5 容量配比与内存
@@ -542,7 +542,7 @@ bar   写入位置   end  size   窗口 [end-size, end)   窗口内容（最旧�
 
 回放有两个作用：warmup 收敛指标，以及在进程重启后**恢复逻辑持仓**（ADR 0030）。
 
-> **代码落点**：A 侧编排在 `bar_strategy/manager.h`（`on_start` → `create_instances`（查元数据）→ `warmup_history_replay` → `drain_buffered_ticks` → `enter_live`），回放原语在 `bar_strategy/dependencies.h`（`make_replay_ticks` / `estimate_replay_seconds`）。**历史 bar 的自洽性（升序、OHLC/量额自洽、`last_tick_sec` 归属本桶、竞价-only bar 的 `O=H=L=C`）是归档域 #4 的数据契约，框架不做清洗**——数据源还是 stub 时写一套不可达的校验等于没有测试的假防线；归档域落地时在 #4 内实现并测试。归档域本身仍未实现（#4）：默认历史源 `query_archive_history` 把 `dz_db_query_bar` 的 `DZ_EC_NOT_IMPLEMENTED` 映射为 `Unavailable`，因此 **v1 生产路径实际恒为冷启动**；回放路径由注入的假历史源在测试里完整覆盖（Seam B）。
+> **代码落点**：A 侧编排在 `bar_strategy/manager.h`（`on_start` → `create_instances`（查元数据）→ `warmup_history_replay` → `drain_buffered_ticks` → `enter_live`），回放原语在 `bar_strategy/dependencies.h`（`make_replay_ticks` / `estimate_replay_seconds`）。**历史 bar 的自洽性（升序、OHLC/量额自洽、`last_tick_sec` 归属本桶、竞价-only bar 的 `O=H=L=C`）是归档域 #4 的数据契约，框架不做清洗**——数据源还是 stub 时写一套不可达的校验等于没有测试的假防线；归档域落地时在 #4 内实现并测试。归档域本身仍未实现（#4）：默认历史源 `query_archive_history` 把 `dz_db_query_bar` 的 `dztrader::ErrorCode::NotImplemented` 映射为 `Unavailable`，因此 **v1 生产路径实际恒为冷启动**；回放路径由注入的假历史源在测试里完整覆盖（Seam B）。
 
 **启动衔接（订阅 → 查询 → 回放 → 续接）**：
 
@@ -557,7 +557,7 @@ bar   写入位置   end  size   窗口 [end-size, end)   窗口内容（最旧�
 - 历史最后一根**已完成（final）**：丢弃 `begin_sec <= B`，保留 `> B`（下一根 bar 从 live 开始）；
 - 历史最后一根**未完成（forming）**：丢弃 `begin_sec < B`，保留 `== B` 并继续更新同一根 bar（不触发 close/open），保留 `> B` 按新 bar 推进。
 - final/forming 由 bar 数据源的 **`is_final` 字段**给出（定义见 [ADR 0031](../adr/0031-tick-bar-synthesis-component.md)）；归档域数据源须提供该字段（#4），缺失时按「最后一根视为 forming」实现并记 WARN。
-- `begin_sec` 跳跃只记 INFO：无成交的品种本来就不生成 bar；`DzTick` 无 seq，无法区分“没成交”与“丢 tick”。
+- `begin_sec` 跳跃只记 INFO：无成交的品种本来就不生成 bar；`dztrader::Tick` 无 seq，无法区分“没成交”与“丢 tick”。
 
 **回放成交口径**：与实时逻辑账完全一致——B 的意图按传入限价**即时虚拟成交**（不按 bar 触碰、不做部分成交/拒单模拟），回放只是在合成 tick 上重放 B 的逻辑账。因此恢复对**bar 边界决策**保真；bar 内按 tick 决策的策略在 4 合成 tick/bar 下可能与实盘分叉（限制，写入迁移表）。
 
@@ -574,7 +574,7 @@ bar   写入位置   end  size   窗口 [end-size, end)   窗口内容（最旧�
 - 每根回放 bar 的事件序列与实盘同构：`on_bar_close(上一根) → 推进 → on_bar_open → on_bar_update ×4`；回放期间窗口同样保持 `size == max_lookback`（静默填窗已把窗口填满）。回放事件序由 Seam B 集成测试逐根断言，回放产出的 bar 与归档 bar 逐字段一致由纯单元测试锁定（`bar_strategy_replay_test.cpp`）。
 - **单一 tick→bar 路径**：静默填窗、回放、live 都走同一个 `IntradayBarBuilder`（§5.4）——回放/静默填窗把归档 bar 拆成合成 tick 逐笔喂入，没有「直接写最终 OHLC」的旁路，否则会出现两套 bar 语义；合成 tick 的 OHLC/量额/持仓构造必须让 builder 产出的 `Bar` 与归档 bar 一致（单元测试锁定）。
 - **每个品种的锚点** = 该品种窗口开始接收 bar 的第一根（进程启动时加载历史的最早一根）；回放从锚点开始，按品种顺序推进，各品种锚点独立，不需要跨实例拼接或视图重绑。启动路径与 `instrument add` 的运行期锚点都由此确定（后者复用 `replay_instrument_history`，锚点 = 该品种本次加载历史的最早一根；续接过滤只记录**尾部** B）。
-- **数据源不可用/出错**：`dz_db_query_bar` 返回 NULL 且错误码为 `DZ_EC_NOT_IMPLEMENTED`（v1 现状）→ 默认历史源返回 `Unavailable`，A 打印 `historical bars unavailable | instrument=… status=source_unavailable error="…" fallback=cold_start` 并按冷启动继续（不是错误）；其它查询错误 → `status=query_failed`、同样 WARN + 冷启动（历史是增强项，不阻断启动）。`warmup` 在无历史时被忽略并打上述 WARN；schema 与解码不匹配（必需列缺失）返回 `Failed`，属于归档域落地时必须同步修的接缝。
+- **数据源不可用/出错**：`dz_db_query_bar` 返回 NULL 且错误码为 `dztrader::ErrorCode::NotImplemented`（v1 现状）→ 默认历史源返回 `Unavailable`，A 打印 `historical bars unavailable | instrument=… status=source_unavailable error="…" fallback=cold_start` 并按冷启动继续（不是错误）；其它查询错误 → `status=query_failed`、同样 WARN + 冷启动（历史是增强项，不阻断启动）。`warmup` 在无历史时被忽略并打上述 WARN；schema 与解码不匹配（必需列缺失）返回 `Failed`，属于归档域落地时必须同步修的接缝。
 - **可用历史不足 `max_lookback` 根**（`warmup.from` 太近或归档起始较晚）：先静默填入可用部分，余下从 live bar 继续静默填窗到窗口满再回调，不视为错误；实现打印 `warmup history insufficient | instrument=… available_bars=… max_lookback=… fallback=live_fill`。历史 bar 数据源的缺口/拼接契约归归档域（#4）；回放侧对 `begin_sec` 跳跃只打 INFO（`warmup history gaps | … gap_count=…`）。
 - **启动回放阻塞事件派发**：回放发生在 `on_start` 内，期间不派发 SHUTDOWN/UI_INPUT/定时器帧；master Stop 超时默认 3s 强杀。启动成本上限与 WARN 见本节末尾；需要停止时接受“直接重来”（无遗留状态）。
 - **回放期成交是虚拟的**（ADR 0030）：`live_ == false` 期间意图只更新逻辑台账、不落单、不逐笔上报；`enter_live()` 的调用点已挪到回放与续接之后，进入 live 时一次性上报各账户逻辑持仓（Seam B 断言回放期零订单帧、启动恰一条上报帧且携带恢复后的持仓）。停机期间的真实成交在启动时不可见（SDK ingest 水位过滤），逻辑与实际的差异由操作员一键同步处理。**回放深度就是恢复范围**——持仓周期超出 `warmup` 窗口时恢复不完整（TB 图表同款限制）。
@@ -583,7 +583,7 @@ bar   写入位置   end  size   窗口 [end-size, end)   窗口内容（最旧�
 
 ### 5.4 bar 边界与 builder 接线
 
-bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesis-component.md)）实现：A 内**每品种一个 `bar::IntradayBarBuilder`**（连同事件适配器作为 `InstrumentNode` 的成员，§3），A 不自行判断边界、不维护形成中 bar 聚合值，`ctx` 只在事件里被动接收结果。口径见 ADR 0031：`DzTick.date` 为真实交易日；`begin_sec` = 18:00 锚点整数网格桶起点；内部边界 tick 归新 bar、小节末端 tick 归前一根；开盘竞价窗口的 tick 归后一小节首桶、窗口内正常回调（相位由 `ctx.is_auction()` 标识，[ADR 0032](../adr/0032-auction-window-strategy-events.md)）；无成交的桶不生成 bar；乱序/非交易时段 tick 丢弃并计数；日线用 tick 当日累计字段。
+bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesis-component.md)）实现：A 内**每品种一个 `bar::IntradayBarBuilder`**（连同事件适配器作为 `InstrumentNode` 的成员，§3），A 不自行判断边界、不维护形成中 bar 聚合值，`ctx` 只在事件里被动接收结果。口径见 ADR 0031：`dztrader::Tick.date` 为真实交易日；`begin_sec` = 18:00 锚点整数网格桶起点；内部边界 tick 归新 bar、小节末端 tick 归前一根；开盘竞价窗口的 tick 归后一小节首桶、窗口内正常回调（相位由 `ctx.is_auction()` 标识，[ADR 0032](../adr/0032-auction-window-strategy-events.md)）；无成交的桶不生成 bar；乱序/非交易时段 tick 丢弃并计数；日线用 tick 当日累计字段。
 
 - **事件适配器（A 内部，B 不可见）**：把 builder 的三个 sink 回调翻成框架动作，动作顺序即回调顺序——
   - `on_bar_close(prev, is_auction)`：把 `is_auction` 写进 ctx → `B.on_bar_close(ctx)`（窗口尚未推进，`[0]` 仍是被关闭的上一根）；
@@ -668,10 +668,10 @@ ctx.buy_to_cover(volume, price); // 买方向：平空（只减不增）；volum
 **执行（ctx 内完成）**：
 
 - 逻辑持仓变化 `P_old → P_new` 后，对每个挂靠账户算 `qty_i = L_i(P_new) − L_i(P_old)`；`qty_i == 0` 跳过。
-- 方向 = `sign(qty_i)`，`position_effect = DZ_POSITION_EFFECT_AUTO`（开平/锁仓/今昨由 td 按账户解析，平台专项 issue #82）。本框架固定 AUTO；特定策略/品种若需显式 `OPEN`/`CLOSE_TODAY` 等标准开平指令，走平台标准下单接口，不属于 BarStrategy（ADR 0028 决策 8）。
-- 价格 = B 传入的限价：`price_tick` 对齐（买向下取整、卖向上取整，不向不利方向偷价；发生调整时记诊断）；实盘涨跌停：买价高于涨停 → 按涨停价挂，卖价低于跌停 → 按跌停价挂（不拒单）；价格非法（NaN/≤0）或数量非法（负数、或 `|qty_i|` 超出 `DzVolume` 范围）才拒单并诊断。
+- 方向 = `sign(qty_i)`，`position_effect = dztrader::PositionEffect::Auto`（开平/锁仓/今昨由 td 按账户解析，平台专项 issue #82）。本框架固定 AUTO；特定策略/品种若需显式 `OPEN`/`CLOSE_TODAY` 等标准开平指令，走平台标准下单接口，不属于 BarStrategy（ADR 0028 决策 8）。
+- 价格 = B 传入的限价：`price_tick` 对齐（买向下取整、卖向上取整，不向不利方向偷价；发生调整时记诊断）；实盘涨跌停：买价高于涨停 → 按涨停价挂，卖价低于跌停 → 按跌停价挂（不拒单）；价格非法（NaN/≤0）或数量非法（负数、或 `|qty_i|` 超出 `dztrader::Volume` 范围）才拒单并诊断。
   涨跌停来自 tick 本身；tick 对齐在 `InstrumentSpec::price_tick > 0` 时生效，元数据源不可用时按契约跳过对齐、不拒单。
-- 调 `dz_place_order(dz_, account_id, instrument_id, direction, DZ_PRICE_LIMIT, price, |qty_i|, AUTO)`；**A 不参与下单、不记录订单路由表**。
+- 调 `dz_place_order(dz_, account_id, instrument_id, direction, dztrader::PriceType::Limit, price, |qty_i|, AUTO)`；**A 不参与下单、不记录订单路由表**。
 - 每账户手数**不保证**等于「策略手数 × scale」，保证的是持仓比例（`L` 的差量，取整误差不随逐单累积）；反手/全平同样按差量发**一张** AUTO 单，不由框架拆平/开（td 按账户持仓解析，issue #82）；不做基于实际持仓的「超出可平量丢弃」——逻辑账层只按 §6 规则钳制到逻辑持仓，实际可平量不足由 td/交易所拒绝，偏差走一键同步。
 - **不看实际持仓**：实际仓位不足时单子可能被 td/交易所拒绝；拒单不改变逻辑账，实盘与逻辑的偏差由操作员一键同步处理（§6.2）。
 
@@ -708,7 +708,7 @@ ctx.buy_to_cover(volume, price); // 买方向：平空（只减不增）；volum
 
 口径补充：`volume_multiple` 来自 `InstrumentSpec`（必需字段 > 0，缺失则实例创建失败；**行情库 `market.db` 不可用时**仍为 0、盈亏与极值恒为 0 并由启动诊断声明，见 §6）；盈亏单位是钱（不是价格点）；`entry/last_entry/exit` 的日期时间取对应 bar 的标准结束时间（`begin_sec + period_sec`）。与 TB 的差异：`max_contracts` 是本实例历史峰值（TB 的 `MaxContracts`/`MaxContractsHeld` 区分当前持仓期与历史），状态一律由虚拟成交驱动、与真实成交无关。`current_contracts` 返回非负手数（TB 同口径），内部 `PositionState.net_volume` 仍有符号。
 
-返回值类型：`market_position` / `current_entries` / `max_entries` 为 `std::int32_t`（计数类 ≥0）；`current_contracts` / `max_contracts` 为 `LargeVolume`；`bars_since_*` 为 `std::int64_t`（与 `bar_index` 同宽，不做差值窄化；无参考值返回 -1）；价格/盈亏为 `double`；进出场日期/时间为 `DzDate` / `DzTime`。
+返回值类型：`market_position` / `current_entries` / `max_entries` 为 `std::int32_t`（计数类 ≥0）；`current_contracts` / `max_contracts` 为 `LargeVolume`；`bars_since_*` 为 `std::int64_t`（与 `bar_index` 同宽，不做差值窄化；无参考值返回 -1）；价格/盈亏为 `double`；进出场日期/时间为 `dztrader::Date` / `dztrader::Time`。
 
 Tier 2 交易统计（`ctx.stats()`：GrossProfit/GrossLoss/NetProfit/PercentProfit/NumWin|Los|EvenTrades/LargestWin|LosTrade/MaxConsecWinners|Losers/TotalTrades/ExitSize/TotalBars*/AvgBars*）后置到 M5，成交漏斗保留 trade-close 钩子，后续为纯加法。
 
@@ -926,9 +926,9 @@ status | quit
 
 ## 8. 动态管理
 
-> **代码落点**：入口只有一个——`BarStrategyManager::on_ui_input` 接 `DZ_FRAME_UI_INPUT`，文法解析在 `dztrader/bar_strategy/command.h`（`command_internal::parse_command` / `CommandKind` / `Command`，纯函数、只依赖标准库），命令实现在 `bar_strategy/manager.h`（`execute_command` 分派到 12 个 `run_instrument_*` / `run_account_*` / `run_param_*` / `run_status` / `run_quit` 实现）。执行原语复用既有 ctx 出口：`bar_strategy/execution.h` 的 `resolve_sync_price()`（对手价 / 最新价回退 / 市价）与 `TickSnapshot` 的 `last_price` / `bid_price` / `ask_price`；`bar_strategy/context.h` 的 `submit_sync_order()` / `submit_sync_close_orders()` / `publish_zero_all_accounts()` / `publish_account_wildcard_zero()` / `logical_position_for()` / `logical_position_with_scale()`——同步单仍走**唯一**的 `submit_order` 出口（限价路径照常 tick 对齐 + 涨跌停夹取），清零上报仍走**唯一**的 `publish_position` 出口。**没有帧号、帧结构、导出符号变化**。命令的 wire 入口、权限、落库与展示归平台侧控制台（#1010–#1013），框架只负责解析与执行。
+> **代码落点**：入口只有一个——`BarStrategyManager::on_ui_input` 接 `dztrader::FRAME_UI_INPUT`，文法解析在 `dztrader/bar_strategy/command.h`（`command_internal::parse_command` / `CommandKind` / `Command`，纯函数、只依赖标准库），命令实现在 `bar_strategy/manager.h`（`execute_command` 分派到 12 个 `run_instrument_*` / `run_account_*` / `run_param_*` / `run_status` / `run_quit` 实现）。执行原语复用既有 ctx 出口：`bar_strategy/execution.h` 的 `resolve_sync_price()`（对手价 / 最新价回退 / 市价）与 `TickSnapshot` 的 `last_price` / `bid_price` / `ask_price`；`bar_strategy/context.h` 的 `submit_sync_order()` / `submit_sync_close_orders()` / `publish_zero_all_accounts()` / `publish_account_wildcard_zero()` / `logical_position_for()` / `logical_position_with_scale()`——同步单仍走**唯一**的 `submit_order` 出口（限价路径照常 tick 对齐 + 涨跌停夹取），清零上报仍走**唯一**的 `publish_position` 出口。**没有帧号、帧结构、导出符号变化**。命令的 wire 入口、权限、落库与展示归平台侧控制台（#1010–#1013），框架只负责解析与执行。
 
-- **启动**：读配置并校验（`period_sec`/`instruments`/`accounts`/`max_scale`/取整策略）→ 立即 `dz_subscribe` 全部品种（§5.3 步骤 1）→ 查合约元数据（每品种一次；`Missing`/`Invalid` 只跳过该品种）→ 对每个品种建 `InstrumentNode`（ctx 注入 `DzContext*`/账户表只读指针/`ParamStore*`，价格数组按 `buffer_bars` 一次分配、B 于 `on_init` 创建用户序列，此时 `bar_index == -1`、窗口为空）→ 逐品种加载历史（`dz_db_query_bar`）并静默填窗 + 回放（§5.3；回放期虚拟成交）→ 排空缓冲 tick 续接 live → 全部完成后一次性上报各账户逻辑持仓 → 进入 live。历史不可用（归档域未实现）时按冷启动：静默填窗从 live 开始，逻辑持仓为 0。
+- **启动**：读配置并校验（`period_sec`/`instruments`/`accounts`/`max_scale`/取整策略）→ 立即 `dz_subscribe` 全部品种（§5.3 步骤 1）→ 查合约元数据（每品种一次；`Missing`/`Invalid` 只跳过该品种）→ 对每个品种建 `InstrumentNode`（ctx 注入 `dztrader::Context*`/账户表只读指针/`ParamStore*`，价格数组按 `buffer_bars` 一次分配、B 于 `on_init` 创建用户序列，此时 `bar_index == -1`、窗口为空）→ 逐品种加载历史（`dz_db_query_bar`）并静默填窗 + 回放（§5.3；回放期虚拟成交）→ 排空缓冲 tick 续接 live → 全部完成后一次性上报各账户逻辑持仓 → 进入 live。历史不可用（归档域未实现）时按冷启动：静默填窗从 live 开始，逻辑持仓为 0。
 - **instrument add `<id>`**：查合约元数据（必需字段缺失则该命令失败、进程继续）→ 订阅该品种（`dz_subscribe`，追加）→ 建 `InstrumentNode`（`on_init`）→ 该品种自己的锚点 = 本次加载历史的最早一根；有历史则静默填窗 + 回放，无历史则冷启动静默填窗 → 补报该品种各账户逻辑持仓 → 进入 live。
 - **instrument del `<id>`**：默认 `nosync`（只销毁实例并清逻辑持仓）；带 `sync` 时先按 §6.2 对各账户发该品种的差额单（`qty = −L_i(old)`；不确认成交、不判断逻辑持仓）→ 退订该品种 → 销毁实例（`on_destroy`）→ 调 `dz_set_logical_position` 逐账户清零上报 → 移除 `InstrumentNode`。
 - **account add `<id> <scale>`**：校验（id 非空且未挂靠、`scale ∈ (0, max_scale]`）→ 写回配置 → 入账户表 → 上报该账户各品种逻辑持仓 → 可选 `sync` 发同步单（§6.2）。
@@ -953,7 +953,7 @@ status | quit
 （`instrument_id == ""` 的契约语义），上报帧的 `instrument_id` 因此为空串。
   - **`account set` 的幂等性**：`scale` 未变时不发单、不上报、返回 `changed=0`（操作员重放同一
     命令是常态，报错会让脚本化运维很难写）。
-  - **命令结果的输出通道**：成功结果与错误行都写 `dz_output_ui`（`DZ_FRAME_OUTPUT_UI`）；
+  - **命令结果的输出通道**：成功结果与错误行都写 `dz_output_ui`（`dztrader::FRAME_OUTPUT_UI`）；
     `quit` 与关键错误（如 `instrument add` 元数据缺失）**额外** `dz_notify_ui`（WARN/ERROR，
     不出 toast，只进消息中心）。语法错误不推通知——那是操作员当场可改的。超长结果由 SDK 按单页上限截断
 （`api.h` 的 `dz_output_ui` 口径），命令层不自行分片。
@@ -1150,7 +1150,7 @@ status | quit
 2. 策略组编排：跨进程统一启停、参数同步、UI 分组与汇总；v1 靠部署模板/脚本。
 3. 归档域历史数据（#4）：结果集 schema/时间标注对齐 `(date, begin_sec)` 与 ADR 0031 的 Bar 字段、`dz_db_query_bar` 的生产实现；**bar 数据源须提供 `is_final`**（[ADR 0031](../adr/0031-tick-bar-synthesis-component.md)），并支持大 `warmup.bars`（最高 1,000 万根）的分页/LIMIT（随归档 spec）。框架侧已给出**暂定解码契约**（`bar_strategy/dependencies.h` 的 `query_archive_history`：结果集列名 = `bar::Bar` 字段名，`last_tick_sec` / `period_sec` / `is_final` 缺列时有默认），归档域 spec 定稿时须与本解码同步；stub 现状下该解码分支不可达。
 4. 交易小节表（ADR 0018 决策 2/3）：数据源已由 #627 落地（§5.5）；剩余优化是 `max_lookback` / `reserve_bars` 自动值改用真实 session bar 数（内存降到约四成、冷启动从约 2.4 个交易日缩短到 1 个交易日）；session 收盘与空 bar 口径已在 ADR 0031 定稿。
-5. 回卷触发：v1 用 SDK `dz_schedule_daily(18:00)` 定时器（《帧契约：策略》§DZ_FRAME_SCHEDULE）；当前帧体系没有“交易日切换”系统帧，若将来新增则改接该帧（不自行造帧）。
+5. 回卷触发：v1 用 SDK `dz_schedule_daily(18:00)` 定时器（《帧契约：策略》§dztrader::FRAME_SCHEDULE）；当前帧体系没有“交易日切换”系统帧，若将来新增则改接该帧（不自行造帧）。
 6. 秒级以下周期 / 单实例多周期：改用镜像环形（§10 B 方案），接口与语义不变；触发条件见 §10。
 7. 对齐与分配优化：`bench_relocate` 实测后若 partial-line 影响显著再考虑（当前结论是不做）；若改为 arena/矩阵布局，行步长禁止取 4096 的整数倍。
 8. B 侧定时器（`on_schedule` 转发 + `ctx.schedule_*` 封装）：v1 只允许 A 内部使用 SDK 定时器。
@@ -1160,7 +1160,7 @@ status | quit
 12. 撤单/委托管理/算法下单（A 的后续执行层；从回报流自建订单簿，不需要 ctx→A 反向指针；若需 A 代理下单另立 ADR）。
 13. 参数元数据与寻优。
 14. 品种加载次线程化（预留：数据与上下文可整块移交线程，无 ThreadLocal 隐藏状态）。
-15. 配置目录可写性：**已由主进程注入 `DZTRADER_STRATEGY_HOME` 解决**（取策略条目 `work_dir`，缺省入口目录，带尾分隔符；SDK `DzContext()` 优先读该环境变量，缺省回落 exe 目录）；部署目录只读时在策略条目登记可写 `work_dir` 即可。
+15. 配置目录可写性：**已由主进程注入 `DZTRADER_STRATEGY_HOME` 解决**（取策略条目 `work_dir`，缺省入口目录，带尾分隔符；SDK `dztrader::Context()` 优先读该环境变量，缺省回落 exe 目录）；部署目录只读时在策略条目登记可写 `work_dir` 即可。
 16. UI_INPUT/OUTPUT_UI 字符串命令协议与 dzweb 控制台入口：框架侧解析/执行/字符串结果**已落地**（§7/§8）；主进程落库、dzweb 入口/权限/实时订阅/输入回显/结果展示已由 #1010–#1013 落地（契约 strategy / rest §2.14 / webui-ws）；请求关联仅注册结果的 `request_id`（#1006 / `strategy_register_result`，契约 webui-ws）。本项关闭。
 17. Tier 1 记账口径：**已定稿**（§6.1：盈亏乘 `volume_multiple`、极值在 bar 收盘前更新并在平仓后归零、`entries` 按开仓段计数、`bars_since_*` 边界、`current_contracts` 非负）；实现按此落测试 oracle。
 18. td AUTO 开平解析（issue #82）：v1 直接发 AUTO，td 未修复前实盘单被拒属**已知限制**（框架逻辑账照常推进，实盘/逻辑偏差由操作员一键同步处理）；#82 是实盘联调前置，不阻塞框架开发与合并。实现 td 侧时需新 ADR supersede [ADR 0008](../adr/0008-td-position-model.md) 决策 5。

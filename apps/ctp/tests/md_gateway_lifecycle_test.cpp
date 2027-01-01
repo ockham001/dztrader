@@ -1,7 +1,7 @@
 // md_gateway_lifecycle_test: dzmd_ctp 启动快照 / 全量快照 / 关停场景（#1129）。
 //
 // 覆盖：run() 启动即上报的六帧 + NOTIFY_MD_STARTED、QUERY_FULL_SNAPSHOT 再触发全量快照、
-// 配置帧脱敏与字段形状、DZ_FRAME_SHUTDOWN 优雅退出（释放 API）以及 external shutdown flag
+// 配置帧脱敏与字段形状、dztrader::FRAME_SHUTDOWN 优雅退出（释放 API）以及 external shutdown flag
 // 信号兜底路径。
 
 #include <gtest/gtest.h>
@@ -19,13 +19,13 @@ using test::MdApiAssemblyFixture;
 class MdGatewayLifecycleTest : public MdApiAssemblyFixture {
 protected:
     bool has_startup_snapshot() {
-        return count_frames(DZ_FRAME_RTN_MD_CONFIG) >= 1 &&
-               count_frames(DZ_FRAME_RTN_LOG_CONFIG) >= 1 &&
-               count_frames(DZ_FRAME_RTN_MD_SHM_CONFIG) >= 1 &&
-               count_frames(DZ_FRAME_RTN_AUTO_LOGIN) >= 1 &&
-               count_frames(DZ_FRAME_RTN_MD_STATUS) >= 1 &&
-               count_frames(DZ_FRAME_RTN_PROGRESS) >= 1 &&
-               has_ext_inst_frame(DZ_FRAME_NOTIFY_MD_STARTED, gateway_name());
+        return count_frames(dztrader::FRAME_RTN_MD_CONFIG) >= 1 &&
+               count_frames(dztrader::FRAME_RTN_LOG_CONFIG) >= 1 &&
+               count_frames(dztrader::FRAME_RTN_MD_SHM_CONFIG) >= 1 &&
+               count_frames(dztrader::FRAME_RTN_AUTO_LOGIN) >= 1 &&
+               count_frames(dztrader::FRAME_RTN_MD_STATUS) >= 1 &&
+               count_frames(dztrader::FRAME_RTN_PROGRESS) >= 1 &&
+               has_ext_inst_frame(dztrader::FRAME_NOTIFY_MD_STARTED, gateway_name());
     }
 };
 
@@ -33,7 +33,7 @@ TEST_F(MdGatewayLifecycleTest, StartupSnapshotEmitsAllRequiredFrames) {
     start_gateway();
     ASSERT_TRUE(wait_until([this] { return has_startup_snapshot(); }));
 
-    const auto md_config = latest_ext_inst_json(DZ_FRAME_RTN_MD_CONFIG);
+    const auto md_config = latest_ext_inst_json(dztrader::FRAME_RTN_MD_CONFIG);
     ASSERT_TRUE(md_config.is_object());
     EXPECT_FALSE(md_config.contains("error"));
     ASSERT_TRUE(md_config.contains("brokers"));
@@ -45,17 +45,17 @@ TEST_F(MdGatewayLifecycleTest, StartupSnapshotEmitsAllRequiredFrames) {
     EXPECT_EQ(md_config.value("current_broker_name", std::string{}), "simnow");
     EXPECT_EQ(md_config.value("subscribe_batch_size", -1), 2);
 
-    const auto log_config = latest_ext_inst_json(DZ_FRAME_RTN_LOG_CONFIG);
+    const auto log_config = latest_ext_inst_json(dztrader::FRAME_RTN_LOG_CONFIG);
     ASSERT_TRUE(log_config.is_object());
     EXPECT_FALSE(log_config.contains("error"));
     EXPECT_EQ(log_config.value("level", std::string{}), "debug");
     EXPECT_EQ(log_config.value("flush_on", std::string{}), "info");
 
-    const auto md_shm_config = latest_ext_inst_json(DZ_FRAME_RTN_MD_SHM_CONFIG);
+    const auto md_shm_config = latest_ext_inst_json(dztrader::FRAME_RTN_MD_SHM_CONFIG);
     ASSERT_TRUE(md_shm_config.is_object());
     EXPECT_FALSE(md_shm_config.contains("error"));
 
-    const auto auto_login = latest_ext_inst_json(DZ_FRAME_RTN_AUTO_LOGIN);
+    const auto auto_login = latest_ext_inst_json(dztrader::FRAME_RTN_AUTO_LOGIN);
     ASSERT_TRUE(auto_login.is_object());
     EXPECT_FALSE(auto_login.contains("error"));
     EXPECT_FALSE(auto_login.value("enabled", true));
@@ -81,31 +81,31 @@ TEST_F(MdGatewayLifecycleTest, StartupSnapshotEmitsAllRequiredFrames) {
 TEST_F(MdGatewayLifecycleTest, QueryFullSnapshotReemitsAllSnapshotFrames) {
     start_gateway();
     ASSERT_TRUE(wait_until([this] { return has_startup_snapshot(); }));
-    const std::size_t before_md_config = count_frames(DZ_FRAME_RTN_MD_CONFIG);
-    const std::size_t before_log_config = count_frames(DZ_FRAME_RTN_LOG_CONFIG);
-    const std::size_t before_md_shm_config = count_frames(DZ_FRAME_RTN_MD_SHM_CONFIG);
-    const std::size_t before_auto_login = count_frames(DZ_FRAME_RTN_AUTO_LOGIN);
-    const std::size_t before_md_status = count_frames(DZ_FRAME_RTN_MD_STATUS);
-    const std::size_t before_progress = count_frames(DZ_FRAME_RTN_PROGRESS);
+    const std::size_t before_md_config = count_frames(dztrader::FRAME_RTN_MD_CONFIG);
+    const std::size_t before_log_config = count_frames(dztrader::FRAME_RTN_LOG_CONFIG);
+    const std::size_t before_md_shm_config = count_frames(dztrader::FRAME_RTN_MD_SHM_CONFIG);
+    const std::size_t before_auto_login = count_frames(dztrader::FRAME_RTN_AUTO_LOGIN);
+    const std::size_t before_md_status = count_frames(dztrader::FRAME_RTN_MD_STATUS);
+    const std::size_t before_progress = count_frames(dztrader::FRAME_RTN_PROGRESS);
 
     ASSERT_TRUE(write_query_full_snapshot());
     ASSERT_TRUE(wait_until([this, before_md_config, before_log_config, before_md_shm_config,
                             before_auto_login, before_md_status, before_progress] {
-        return count_frames(DZ_FRAME_RTN_MD_CONFIG) >= before_md_config + 1 &&
-               count_frames(DZ_FRAME_RTN_LOG_CONFIG) >= before_log_config + 1 &&
-               count_frames(DZ_FRAME_RTN_MD_SHM_CONFIG) >= before_md_shm_config + 1 &&
-               count_frames(DZ_FRAME_RTN_AUTO_LOGIN) >= before_auto_login + 1 &&
-               count_frames(DZ_FRAME_RTN_MD_STATUS) >= before_md_status + 1 &&
-               count_frames(DZ_FRAME_RTN_PROGRESS) >= before_progress + 1;
+        return count_frames(dztrader::FRAME_RTN_MD_CONFIG) >= before_md_config + 1 &&
+               count_frames(dztrader::FRAME_RTN_LOG_CONFIG) >= before_log_config + 1 &&
+               count_frames(dztrader::FRAME_RTN_MD_SHM_CONFIG) >= before_md_shm_config + 1 &&
+               count_frames(dztrader::FRAME_RTN_AUTO_LOGIN) >= before_auto_login + 1 &&
+               count_frames(dztrader::FRAME_RTN_MD_STATUS) >= before_md_status + 1 &&
+               count_frames(dztrader::FRAME_RTN_PROGRESS) >= before_progress + 1;
     }));
 
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_MD_CONFIG), before_md_config + 1);
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_LOG_CONFIG), before_log_config + 1);
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_MD_SHM_CONFIG), before_md_shm_config + 1);
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_AUTO_LOGIN), before_auto_login + 1);
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_MD_STATUS), before_md_status + 1);
-    EXPECT_EQ(count_frames(DZ_FRAME_RTN_PROGRESS), before_progress + 1);
-    const auto md_config = latest_ext_inst_json(DZ_FRAME_RTN_MD_CONFIG);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_MD_CONFIG), before_md_config + 1);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_LOG_CONFIG), before_log_config + 1);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_MD_SHM_CONFIG), before_md_shm_config + 1);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_AUTO_LOGIN), before_auto_login + 1);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_MD_STATUS), before_md_status + 1);
+    EXPECT_EQ(count_frames(dztrader::FRAME_RTN_PROGRESS), before_progress + 1);
+    const auto md_config = latest_ext_inst_json(dztrader::FRAME_RTN_MD_CONFIG);
     ASSERT_TRUE(md_config.is_object());
     ASSERT_EQ(md_config["brokers"].size(), 1u);
     EXPECT_EQ(md_config["brokers"][0].value("password", std::string{}), "****");

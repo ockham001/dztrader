@@ -66,7 +66,7 @@ bool BatchCancelService::begin(int64_t request_id,
     return true;
 }
 
-void BatchCancelService::complete(const dztrader::platform::DzBatchCancelRsp& rsp) {
+void BatchCancelService::complete(const dztrader::platform::BatchCancelRsp& rsp) {
     BatchCancelOutcome outcome;
     if (rsp.error_id != 0) {
         outcome.kind = BatchCancelOutcome::Kind::Failed;

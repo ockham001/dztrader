@@ -7,8 +7,6 @@
 #include <ostream>
 #include <type_traits>
 
-#include <dztrader/data_type.h>
-
 #include "./dt_common.h"
 #include "./dt_formatter.h"
 #include "./dt_parser.h"
@@ -16,40 +14,44 @@
 namespace dztrader {
 
 /**
- * @brief 日内时间：距午夜秒数（墙钟秒，0..86399）
+ * @brief 日内时间：距午夜秒数（墙钟秒，0..86399；4 字节、4 对齐，trivially copyable）
  *
- * 与 shm 侧的纯 C 类型 `DzTime`（`int32_t`，距午夜秒数）**逐位一致**且双向隐式互转，
- * 因此「从 shm 读出直接赋值」「算好时间直接写回 shm 字段」「和 C 层的值直接比较」全部
- * 零摩擦；互转在 `-O2` 下是纯寄存器搬运（ADR 0075 决策 2、9）。
+ * shm/公开结构体字段直接使用本类型（ADR 0101 决策 9）；与旧 `int32_t` 布局逐位兼容，
+ * 零运行时开销（ADR 0075 决策 2、9）。写 shm 字段直接赋值，读裸 `int32_t` / 传 C ABI 用
+ * `seconds_since_midnight()` 显式取值。
  *
  * 精度口径：**秒**。亚秒能力属于通用日期时间库 `DateTime`，不在本基本类型上
  * （ADR 0075 决策 1、6）。`Time` 与 `Date` 互相不可转换、不可比较（类型安全，ADR 0075
  * 决策 3）。
  *
- * 裸 `DzTime` 构造**不校验且 noexcept**：shm 边界必须能承载任意位模式（如
- * `parse_ctp_time` 的哨兵 `-1`），校验职责归唯一命名工厂 `from_seconds_since_midnight()`
- * （ADR 0075 决策 8）。
+ * 与 `int32_t` 之间**没有隐式转换**（ADR 0101 决策 10）：构造用 `Time{n}`（explicit，
+ * **不校验且 noexcept**——shm 边界必须能承载任意位模式，如 `Time::INVALID = -1`），
+ * 校验职责归唯一命名工厂 `from_seconds_since_midnight()`（ADR 0075 决策 8）。
  *
- * @warning 已知残留风险（无法用类型系统消灭，见 ADR 0075 Consequences）：
- *          `std::chrono::milliseconds{t}` 会把秒值静默当毫秒；`if (t)`、`int i = t;` 合法
- *          ——双向隐式的固有代价。
+ * `Time{}` 是 00:00:00（**有效**）；`Time::INVALID`（值 -1）是既有线上哨兵：`parse_ctp_time`
+ * 失败、`OrderReport`/`TradeReport.time`（`Time` 字段）等 `Time` 类型站点依赖它
+ * （ADR 0101 决策 10）。另有保持 `int32_t` 与 -1 契约的站点（转账/余额响应 JSON 的 `time`、
+ * `TransferSerialRecord.time`、REST 行、DB 列），它们不写 `Time` 类型；bar 守卫与
+ * `td_order_manager` 实时水位门按同一哨兵判定（`!is_valid()`）。
  */
 class Time {
     using Parser = details::DateTimeParser;
 
 public:
+    /// @brief 默认构造 = 00:00:00（值 0，**有效**时刻）
     constexpr Time() = default;
 
-    /// @brief shm -> C++ 隐式构造：不校验、noexcept（承载 shm 哨兵；校验入口见
-    /// from_seconds_since_midnight）
+    /// @brief 无效时间：值 -1（既有线上哨兵）
     ///
-    /// 形参类型就是 `DzTime`，语义无歧义：这是「默认赋值 / 函数传参 / 写回 shm 字段」零摩擦
-    /// 的唯一实现方式（ADR 0075 决策 2）。
-    constexpr Time(DzTime secs_since_midnight) noexcept
-        : secs_(secs_since_midnight) {}
+    /// 类内只声明、类外定义 `inline constexpr Time Time::INVALID{-1};`（自类型在类内不完整，
+    /// 不能类内初始化）；可在常量表达式使用、零运行时开销（ADR 0101 决策 10）。
+    static const Time INVALID;
 
-    /// @brief C++ -> shm 隐式转换（零开销，ADR 0075 决策 2）
-    constexpr operator DzTime() const noexcept { return secs_; }
+    /// @brief 由距午夜秒数显式构造：**不校验**、noexcept（承载 shm 哨兵；校验入口见
+    /// from_seconds_since_midnight）
+    /// @param secs_since_midnight 距午夜秒数（可为任意位模式，含 -1）
+    explicit constexpr Time(int32_t secs_since_midnight) noexcept
+        : secs_(secs_since_midnight) {}
 
     /// @brief 时/分/秒构造（不校验，如需校验用 from_hh_mm_ss）
     constexpr Time(int32_t h, int32_t m, int32_t s = 0) noexcept
@@ -91,6 +93,11 @@ public:
 
     /// @brief 距午夜秒数（命名与 DateTime 的同名访问器一致）
     [[nodiscard]] constexpr int32_t seconds_since_midnight() const noexcept { return secs_; }
+
+    /// @brief 有效判据：0..86399（`Time::INVALID` = -1 与越界值无效）
+    [[nodiscard]] constexpr bool is_valid() const noexcept {
+        return secs_ >= 0 && secs_ < SECS_PER_DAY;
+    }
 
     [[nodiscard]] constexpr int32_t minutes_since_midnight() const noexcept {
         return secs_ / SECS_PER_MIN;
@@ -183,7 +190,7 @@ public:
         const std::chrono::hh_mm_ss<std::chrono::duration<Rep, Period>>& hms) {
         const int32_t secs_since_midnight = static_cast<int32_t>(
             std::chrono::duration_cast<std::chrono::seconds>(hms.to_duration()).count());
-        if (!is_valid(secs_since_midnight)) [[unlikely]] {
+        if (!is_valid_secs(secs_since_midnight)) [[unlikely]] {
             throw std::invalid_argument("invalid time");
         }
         return Time{secs_since_midnight};
@@ -191,26 +198,16 @@ public:
 
     /// @brief 唯一带校验的秒值填充入口（越界抛 std::invalid_argument）
     static constexpr Time from_seconds_since_midnight(int32_t secs) {
-        if (is_valid(secs)) [[likely]] {
+        if (is_valid_secs(secs)) [[likely]] {
             return Time{secs};
         } else [[unlikely]] {
             throw std::invalid_argument("invalid time");
         }
     }
 
+    // 比较只允许同类型（无隐式 int 转换；与 Date 互不可比较，ADR 0101 决策 10）
     friend constexpr bool operator==(const Time&, const Time&) = default;
     friend constexpr auto operator<=>(const Time&, const Time&) = default;
-
-    // 与 DzTime 的混合比较：恰好两个重载即可覆盖全部 7 个比较运算符 × 两个方向（14 种
-    // 形态）——反向 `dz < t` 由 `<=>` 的重写规则自动反转，不需要额外声明（ADR 0075 决策 3）。
-    // 双向隐式下若没有这两个，`t == dz` 会在内建 `int == int` 与 `Time == Time` 之间二义。
-    friend constexpr bool operator==(const Time& lhs, DzTime rhs) noexcept {
-        return lhs.secs_ == rhs;
-    }
-
-    friend constexpr std::strong_ordering operator<=>(const Time& lhs, DzTime rhs) noexcept {
-        return lhs.secs_ <=> rhs;
-    }
 
     template <details::WholeSecondDuration DurationType>
     constexpr Time operator+(const DurationType& duration) const noexcept {
@@ -243,10 +240,9 @@ public:
         return std::chrono::duration_cast<DurationType>(std::chrono::seconds{secs_ - rhs.secs_});
     }
 
-    // 从严护栏（ADR 0075 决策 4、5）：双向隐式下 `t + 5` 会静默退化成内建 `int` 加法、
-    // 绕过日内回卷；秒精度类型加毫秒只能靠静默取整。这些路径全部用 concept 约束的 delete
-    // 模板封死——一条声明覆盖全部非 duration 类型，比逐个具体重载更彻底（后者要 20+ 条
-    // 声明，且 `int64_t` / `uint32_t` 实参仍会漏）。
+    // 从严护栏（ADR 0075 决策 4、5；ADR 0101 决策 10 去掉隐式转换后仍保留）：`t + 5`、
+    // `t + 毫秒` 这类路径全部用 concept 约束的 delete 模板封死——一条声明覆盖全部非 duration
+    // 类型，比逐个具体重载更彻底。
     //
     // 例外两处：
     // 1) `Time - Time` 是合法差值（返回 duration，见上方 operator-）。`Time` 出现左右任一侧
@@ -314,12 +310,9 @@ public:
         requires(!details::ChronoDuration<T>)
     friend Time operator^(const T&, const Time&) = delete;
 
-    // 一元运算同样会经 `operator DzTime` 静默退化成内建 `int` 运算，且比二元更隐蔽：
-    // `Time a = -t;` 先取 `-34200` 再隐式构造回 `Time`，得到一个**越界**的 `Time`（违反
-    // 本类型的 0..86399 不变量，把 ADR 0075 决策 8「只有 shm 承载坏位模式」的前提破掉）。
-    // 只封接受 Time 自身的那一版，`-std::chrono::seconds{5}` 等真实 duration 取负不受影响。
-    // `!t` 有意保留：真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
-    // 这是本仓对该残留风险的唯一详述处，`Date` 与两个测试文件只引用不重述。
+    // 一元运算护栏：只封接受 Time 自身的那一版，`-std::chrono::seconds{5}` 等真实 duration
+    // 取负不受影响。去掉隐式 int 转换后 `!t` / `Time a = -t;` 均已自然编译失败（无
+    // operator bool 与隐式构造）。
     friend Time operator-(const Time&) = delete;
     friend Time operator+(const Time&) = delete;
     friend Time operator~(const Time&) = delete;
@@ -332,7 +325,7 @@ private:
                static_cast<uint32_t>(m) < MINS_PER_HOUR && static_cast<uint32_t>(s) < SECS_PER_MIN;
     }
 
-    static constexpr bool is_valid(int32_t secs_since_midnight) noexcept {
+    static constexpr bool is_valid_secs(int32_t secs_since_midnight) noexcept {
         return secs_since_midnight >= 0 && secs_since_midnight < SECS_PER_DAY;
     }
 
@@ -349,17 +342,21 @@ private:
     static constexpr int32_t MINS_PER_HOUR =
         std::ratio_divide<std::chrono::hours::period, std::chrono::minutes::period>::num;
 
-    int32_t secs_ = 0;  ///< 距离午夜以来的秒数（语义同 DzTime）
+    int32_t secs_ = 0;  ///< 距离午夜以来的秒数（0..86399；INVALID 为 -1）
 };
+
+// 类外定义类型化常量（ADR 0101 决策 10；与类内 static const 声明匹配）
+inline constexpr Time Time::INVALID{-1};
 
 // 「无运行时开销」的机器证明（ADR 0075 决策 9）：将来谁给 Time 加成员或虚函数，
 // 这里立刻编译失败，而不是在 shm 热路径上悄悄退化。
-static_assert(sizeof(Time) == sizeof(DzTime), "time must have the same size as dztime");
-static_assert(alignof(Time) == alignof(DzTime), "time must have the same alignment as dztime");
+static_assert(sizeof(Time) == 4, "time must be 4 bytes");
+static_assert(alignof(Time) == 4, "time must be 4-byte aligned");
 static_assert(std::is_trivially_copyable_v<Time>, "time must be trivially copyable");
 static_assert(std::is_standard_layout_v<Time>, "time must be standard layout");
-static_assert(std::is_convertible_v<DzTime, Time>, "dztime must convert to time implicitly");
-static_assert(std::is_convertible_v<Time, DzTime>, "time must convert to dztime implicitly");
+// 去掉隐式转换（ADR 0101 决策 10）：双向都不允许隐式互转
+static_assert(!std::is_convertible_v<int32_t, Time>, "int32_t must not convert to time implicitly");
+static_assert(!std::is_convertible_v<Time, int32_t>, "time must not convert to int32_t implicitly");
 
 }  // namespace dztrader
 

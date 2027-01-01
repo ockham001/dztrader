@@ -1,8 +1,8 @@
 # 帧契约：进度推送
 
-本文件覆盖 `DZ_FRAME_RTN_PROGRESS` 一个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_RTN_PROGRESS` 一个帧。总则见《帧契约：通用规则》。
 
-帧使用 `DzExtInstFrameHeader` 扩展头，`instance_id` 标识来源逻辑实例。本帧**同时服务两种级别**（总则 §5）：
+帧使用 `dztrader::ExtInstFrameHeader` 扩展头，`instance_id` 标识来源逻辑实例。本帧**同时服务两种级别**（总则 §5）：
 
 - **进程级**：`instance_id` = 进程名（行情网关 `dzmd_ctp` 等）；
 - **账户级**：`instance_id` = **账户 ID**（交易网关的账户级登录进度，如 `"00001"`）。**不使用 `网关名:账户ID` 复合键**——网关名是运行期可变的进程实例名，不能作账户身份（[ADR 0056](../adr/0056-td-account-identity-investor-code-and-display-name.md)）。
@@ -74,7 +74,7 @@ JSON 示例：
 
 ---
 
-## DZ_FRAME_RTN_PROGRESS
+## dztrader::FRAME_RTN_PROGRESS
 
 **语义**：推送当前进度状态
 **数据流**：形态 4（总则 §4.2）——进程或交易账户（帧头 `instance_id` = 来源：进程级为进程名，TD 账户级为账户 ID）→ dzweb；无前端入口；镜像 `progress` 域 → WS 消息 `progress`

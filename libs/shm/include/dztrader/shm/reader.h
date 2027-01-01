@@ -5,13 +5,13 @@
 #include <cstdint>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/last_error.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/page.h>
 #include <dztrader/shm/page_pool.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <memory>
 
 namespace dztrader::shm {

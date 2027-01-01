@@ -178,7 +178,7 @@ describe('parseTicketPrice / parseTicketVolume（提交前解析）', () => {
     expect(parseTicketVolume(' 3 ')).toBe(3)
   })
 
-  it(`手数拒绝空串、0、负数、小数、指数、非数字、超过 DzVolume 上限（${VOLUME_MAX}）`, () => {
+  it(`手数拒绝空串、0、负数、小数、指数、非数字、超过 Volume 上限（${VOLUME_MAX}）`, () => {
     for (const raw of ['', ' ', '0', '-1', '1.5', '1e3', 'abc', String(VOLUME_MAX + 1)]) {
       expect(parseTicketVolume(raw), `raw=${JSON.stringify(raw)}`).toBeNull()
     }

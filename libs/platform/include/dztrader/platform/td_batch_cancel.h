@@ -3,8 +3,8 @@
 
 /**
  * @file td_batch_cancel.h
- * @brief 批量撤单 payload（帧 `DZ_FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`，契约 td-order
- *        「批量撤单」）：两帧均为无 `instance_id` 的 `DzExtFrameHeader` JSON ext 帧，
+ * @brief 批量撤单 payload（帧 `dztrader::FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`，契约 td-order
+ *        「批量撤单」）：两帧均为无 `instance_id` 的 `dztrader::ExtFrameHeader` JSON ext 帧，
  *        事件通道广播，接收方按 payload `account_id` 过滤。
  *
  * 为什么需要 RSP（而不是像手工撤单那样纯 fire-and-forget）：合规文档 5.5.2 条的留证物要求
@@ -32,7 +32,7 @@ namespace dztrader::platform {
 /// **范围按条件而非勾选**（合规文档 5.5.2 条 / 契约 td-order「批量撤单」）：不给 `order_id`
 /// 数组——前端若要按勾选撤，
 /// 循环调既有的单笔撤单端点（契约 rest §2.9.13）即可，不必让批量端点变成两个语义。
-struct DzBatchCancelReq {
+struct BatchCancelReq {
     /// 目标交易账户 ID（必填）：路由键 + 撤单范围（该账户的全部可撤委托）
     std::string account_id;
     /// 合约过滤（选填）：非空 = 只撤该合约的委托；空串 = 该账户全部可撤委托
@@ -40,7 +40,7 @@ struct DzBatchCancelReq {
     /// 请求追踪 ID（必填，dzweb 生成；td 原样回传，关联 RSP）
     int64_t request_id = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzBatchCancelReq,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(BatchCancelReq,
                                                 account_id,
                                                 instrument_id,
                                                 request_id)
@@ -58,7 +58,7 @@ struct DzBatchCancelReq {
 /// 因此恒有 `matched == accepted + skipped + failed`，四个计数自洽可验。`leg_failed` 是
 /// leg 级的失败明细，与 `failed` 不互斥：某父单 2 个 leg 中 1 个发出、1 个失败 → 计入
 /// `accepted`，同时 `leg_failed = 1`。
-struct DzBatchCancelRsp {
+struct BatchCancelRsp {
     /// 原样回传请求的追踪 ID
     int64_t request_id = 0;
     /// 目标交易账户 ID（原样回传，便于多账户并发时区分）
@@ -89,7 +89,7 @@ struct DzBatchCancelRsp {
     /// （契约 rest §2.9.15 的 502 只带通用 `error` 文案）。
     std::string error_msg;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzBatchCancelRsp,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(BatchCancelRsp,
                                                 request_id,
                                                 account_id,
                                                 instrument_id,

@@ -1,7 +1,9 @@
 #include "c_interop_probe.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/time.h>
+#include <dztrader/date_time/date.h>
+#include <dztrader/structs.h>
 
 #include <bit>
 #include <chrono>
@@ -96,16 +98,32 @@ struct CanSubAssignDuration<D, std::void_t<decltype(std::declval<Time&>() -= std
 }  // namespace
 
 // ============================================================
-// 布局与零开销（ADR 0075 决策 9，#658 AC）
+// 布局与零开销（ADR 0075 决策 9、ADR 0101 决策 9/10）
 // ============================================================
-static_assert(sizeof(Time) == sizeof(DzTime), "time must stay bit-identical to dztime");
-static_assert(alignof(Time) == alignof(DzTime), "time alignment must match dztime");
+static_assert(sizeof(Time) == 4, "time must stay 4 bytes (bit-identical to the wire int32_t)");
+static_assert(alignof(Time) == 4, "time must stay 4-byte aligned");
 static_assert(std::is_trivially_copyable_v<Time>, "time must be trivially copyable");
 static_assert(std::is_standard_layout_v<Time>, "time must be standard layout");
-static_assert(std::is_convertible_v<DzTime, Time>, "dztime -> time must be implicit");
-static_assert(std::is_convertible_v<Time, DzTime>, "time -> dztime must be implicit");
-static_assert(std::is_nothrow_constructible_v<Time, DzTime>,
-              "bare dztime construction must stay noexcept (shm sentinel)");
+// 去掉隐式转换（ADR 0101 决策 10）：与 int32_t 双向都不允许隐式互转、无 operator int32_t。
+static_assert(!std::is_convertible_v<int32_t, Time>, "int32_t -> time must not be implicit");
+static_assert(!std::is_convertible_v<Time, int32_t>, "time -> int32_t must not be implicit");
+static_assert(std::is_constructible_v<Time, int32_t>, "time must keep explicit int32_t ctor");
+static_assert(!CanStaticCastToInt32<Time>::value, "time must not expose operator int32_t");
+static_assert(std::is_nothrow_constructible_v<Time, int32_t>,
+              "bare time construction must stay noexcept (shm sentinel)");
+// `Time` 与 `Date` 互不可转换、互不可比较（ADR 0075 决策 3）。
+static_assert(!std::is_convertible_v<Time, Date>);
+static_assert(!std::is_convertible_v<Date, Time>);
+static_assert(!CanEq<Time, Date>::value);
+static_assert(!CanEq<Date, Time>::value);
+// `Time` 与裸 int 不再可比（ADR 0101 决策 10）。
+static_assert(!CanEq<Time, int>::value);
+static_assert(!CanEq<int, Time>::value);
+static_assert(!CanLt<Time, int>::value);
+// `Time` 进入公开 shm 结构体字段（ADR 0101 决策 9）。
+static_assert(std::is_same_v<decltype(dztrader::Tick::time), Time>);
+static_assert(std::is_same_v<decltype(dztrader::OrderReport::time), Time>);
+static_assert(std::is_same_v<decltype(dztrader::TradeReport::time), Time>);
 
 // ============================================================
 // 互转 / 混合比较 / 从严护栏的编译期断言
@@ -320,42 +338,64 @@ TEST_F(TimeTest, ComparisonOperators) {
     EXPECT_GE(a, a);
 }
 
-TEST_F(TimeTest, ImplicitConversionBothDirections) {
+TEST_F(TimeTest, ExplicitConstructionAndAccessors) {
     const Time t{9, 30, 15};
-    const DzTime dz = t;  // C++ -> C 隐式
-    EXPECT_EQ(dz, 34215);
-    const Time back = dz;  // C -> C++ 隐式
+    const int32_t secs = t.seconds_since_midnight();
+    EXPECT_EQ(secs, 34215);
+    const Time back{secs};  // 显式构造（explicit，不校验）
     EXPECT_EQ(back, t);
-    // 函数传参两个方向都无需 cast，且形参类型显式钉住（见 round_trip 注释）
-    EXPECT_EQ(round_trip<Time>(dz), t);
-    EXPECT_EQ(round_trip<DzTime>(t), 34215);
+    static_assert(std::is_constructible_v<Time, int32_t>);
+    static_assert(!std::is_convertible_v<int32_t, Time>);
+    SUCCEED();
 }
 
-TEST_F(TimeTest, WritesIntoShmFieldWithoutCast) {
-    // MimicTickC 是共享探针头里「shm 帧字段位置」的唯一模型（`DzTick` 的 (date, time, …)
-    // 前缀），与 date_test 的同名用例复用同一份布局事实。
-    MimicTickC holder;
-    holder.time = Time{21, 0, 0};  // 直接写进 DzTime 字段
-    EXPECT_EQ(holder.time, 75600);
-    const Time read_back = holder.time;  // 从 DzTime 字段直接读
+TEST_F(TimeTest, InvalidValueAndIsValidBoundary) {
+    static_assert(Time::INVALID.seconds_since_midnight() == -1);
+    EXPECT_EQ(Time::INVALID.seconds_since_midnight(), -1);
+    EXPECT_FALSE(Time::INVALID.is_valid());
+    // `Time{}` 是 00:00:00（有效时刻）；`Time{-1}` 是 Time::INVALID。
+    EXPECT_EQ(Time{}.seconds_since_midnight(), 0);
+    EXPECT_TRUE(Time{}.is_valid());
+    EXPECT_TRUE((Time{0}).is_valid());
+    EXPECT_TRUE((Time{86399}).is_valid());
+    EXPECT_FALSE((Time{-1}).is_valid());
+    EXPECT_EQ((Time{-1}), Time::INVALID);
+    EXPECT_FALSE((Time{-2}).is_valid());
+    EXPECT_FALSE((Time{86400}).is_valid());
+    // is_valid() 边界：0..86399 两端逐点核对
+    for (const int32_t secs : {-2, -1, 0, 1, 86398, 86399, 86400, 86401}) {
+        EXPECT_EQ((Time{secs}).is_valid(), secs >= 0 && secs <= 86399) << "secs=" << secs;
+    }
+}
+
+TEST_F(TimeTest, WritesIntoShmFieldWithExplicitValue) {
+    // shm 字段现在就是 `Time`（ADR 0101 决策 9）：直接赋值同类型，不再经旧 C 别名互转。
+    // MimicTickCpp 是共享探针头里「shm 帧字段位置」的类型化模型（`dztrader::Tick` 的
+    // (date, time, …) 前缀），与 date_test 的同名用例复用同一份布局事实。
+    dztrader::Tick tick{};
+    tick.time = Time{21, 0, 0};
+    EXPECT_EQ(tick.time, night_session_);
+    EXPECT_EQ(tick.time.seconds_since_midnight(), 75600);
+    MimicTickCpp holder{};
+    holder.time = tick.time;
+    EXPECT_EQ(holder.time, tick.time);
+    const Time read_back = holder.time;
     EXPECT_EQ(read_back, night_session_);
-    EXPECT_EQ(holder.time, read_back);  // 与裸 C 值直接比较
+    // 与线上裸字逐位一致：bit_cast<int32_t> == seconds_since_midnight()
+    EXPECT_EQ(std::bit_cast<int32_t>(read_back), read_back.seconds_since_midnight());
 }
 
-TEST_F(TimeTest, MixedComparisonAllForms) {
-    // 先钉住「混合比较存在」这件事本身：删掉任一 friend 重载或配套的重写规则，
-    // 下面某条 EXPECT 会变成「取内建 int 比较」或直接不编译（ADR 0075 决策 3）。
-    static_assert(CanEq<Time, DzTime>::value);
-    static_assert(CanEq<DzTime, Time>::value);
-    static_assert(CanLt<Time, DzTime>::value);
-    static_assert(CanLt<DzTime, Time>::value);
-    static_assert(CanSpaceship<Time, DzTime>::value);
-    static_assert(CanSpaceship<DzTime, Time>::value);
+TEST_F(TimeTest, ComparisonOperatorsAndSpaceship) {
+    // 先钉住「同类型比较存在」这件事本身（ADR 0075 决策 3）；Time 与裸 int 不可比
+    // （ADR 0101 决策 10，见文件顶部 static_assert）。
+    static_assert(CanEq<Time, Time>::value);
+    static_assert(CanLt<Time, Time>::value);
+    static_assert(CanSpaceship<Time, Time>::value);
 
     const Time t{9, 30, 15};
-    const DzTime same = 34215;
-    const DzTime later = 34216;
-    const DzTime earlier = 34214;
+    const Time same = t;
+    const Time later = t.add_seconds(1);
+    const Time earlier = t.add_seconds(-1);
 
     // 12 种形态：== != < <= > >= × 两个方向（<=> 另行断言，见下）
     EXPECT_TRUE(t == same);
@@ -381,12 +421,15 @@ TEST_F(TimeTest, MixedComparisonAllForms) {
 
 TEST_F(TimeTest, BitCastRoundTripIsLossless) {
     const Time t{9, 30, 15};
-    const DzTime bits = std::bit_cast<DzTime>(t);
+    const int32_t bits = std::bit_cast<int32_t>(t);
     EXPECT_EQ(bits, 34215);
     EXPECT_EQ(std::bit_cast<Time>(bits), t);
+    // Time::INVALID（-1）是既有线上哨兵：位模式 -1 往返
+    EXPECT_EQ(std::bit_cast<int32_t>(Time::INVALID), -1);
+    EXPECT_EQ(std::bit_cast<Time>(-1), Time::INVALID);
     const Time sentinel{-1};
-    EXPECT_EQ(std::bit_cast<DzTime>(sentinel), -1);
-    EXPECT_EQ(std::bit_cast<Time>(std::bit_cast<DzTime>(sentinel)).seconds_since_midnight(), -1);
+    EXPECT_EQ(std::bit_cast<int32_t>(sentinel), -1);
+    EXPECT_EQ(std::bit_cast<Time>(std::bit_cast<int32_t>(sentinel)).seconds_since_midnight(), -1);
 }
 
 TEST_F(TimeTest, FromHhMmSsValid) {
@@ -627,15 +670,14 @@ TEST_F(TimeTest, BareIntegerArithmeticIsRejected) {
 }
 
 // ---------------------------------------------------------------------------
-// 一元运算同样会经 `operator DzTime` 静默退化成内建 int 运算，且比二元更隐蔽：
-// `Time a = -t;` 先取负再隐式构造回 Time，得到**越界**值（违反 0..86399 不变量）。
-// `!t` 有意保留——真值化是固有残留风险，权威说明见 time.h 同名护栏。
+// ADR 0101 决策 10 去掉隐式整数转换后，`-t` / `+t` / `~t` / `!t` 全部编译失败（无
+// operator int32_t 与 operator bool）；删模板护栏仍在（ADR 0075 决策 4）。
 // ---------------------------------------------------------------------------
 TEST_F(TimeTest, UnaryOperatorsAreRejected) {
     static_assert(!CanUnaryMinus<Time>::value);
     static_assert(!CanUnaryPlus<Time>::value);
     static_assert(!CanComplement<Time>::value);
-    static_assert(CanLogicalNot<Time>::value);
+    static_assert(!CanLogicalNot<Time>::value);
     // 真实 duration 的取负不受影响（日内回卷靠它实现）
     static_assert(CanUnaryMinus<std::chrono::seconds>::value);
     static_assert(CanUnaryMinus<std::chrono::hours>::value);

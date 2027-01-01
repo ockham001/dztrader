@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -232,13 +233,13 @@ TEST(IntradayBarLifecycleSinkTest, NullBarSinkBehavesLikeSinkWithoutCallbacks) {
     EmptySink empty_sink;
     IntradayBarBuilder<EmptySink> empty_builder(table, 60, empty_sink);
 
-    const DzTick ticks[] = {
+    const dztrader::Tick ticks[] = {
         make_tick(9 * 3600, 100.5, 10, 1005.0, 7),
         make_tick(9 * 3600 + 10, 103.0, 14, 1442.0, 9),
         make_tick(9 * 3600 + 60, 101.0, 20, 2020.0, 8),
         make_tick(9 * 3600 + 120, 99.0, 23, 2277.0, 6),
     };
-    for (const DzTick& tick : ticks) {
+    for (const dztrader::Tick& tick : ticks) {
         default_builder.on_tick(tick);
         empty_builder.on_tick(tick);
         ASSERT_TRUE(default_builder.has_current_bar());

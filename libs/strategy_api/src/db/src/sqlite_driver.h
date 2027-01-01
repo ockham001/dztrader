@@ -1,6 +1,6 @@
 /**
  * @file sqlite_driver.h
- * @brief SQLite 驱动（Database/Session/Transaction/Snapshot 实现）
+ * @brief SQLite 驱动（DatabaseBackend/Session/Transaction/Snapshot 实现）
  */
 #ifndef DZTRADER_DB_SRC_SQLITE_DRIVER_H_
 #define DZTRADER_DB_SRC_SQLITE_DRIVER_H_
@@ -20,11 +20,11 @@
 namespace dztrader::db {
 
 /// 驱动工厂（ADR 0016 注册缝）：backend 名已在查找时确定，仅建库不打开连接；
-/// options 缺 "path" 或为空抛 DZ_EC_DB_OPEN_FAILED
-[[nodiscard]] std::unique_ptr<Database> open_sqlite(const Config& config,
-                                                    std::span<const ResourceSchema> schemas);
+/// options 缺 "path" 或为空抛 dztrader::ErrorCode::DbOpenFailed
+[[nodiscard]] std::unique_ptr<DatabaseBackend> open_sqlite(const Config& config,
+                                                           std::span<const ResourceSchema> schemas);
 
-class SqliteDatabaseImpl final : public Database {
+class SqliteDatabaseImpl final : public DatabaseBackend {
 public:
     SqliteDatabaseImpl(std::string path,
                        std::map<std::string, std::string, std::less<>> options,
@@ -47,7 +47,7 @@ private:
     std::unordered_map<std::string_view, const ResourceSchema*> schema_by_name_;
 };
 
-/// SQLite 会话：schema 类型化读写；不得晚于其 Database 析构
+/// SQLite 会话：schema 类型化读写；不得晚于其 DatabaseBackend 析构
 class SqliteSession final : public Session {
 public:
     SqliteSession(const SqliteDatabaseImpl* owner,
@@ -56,11 +56,11 @@ public:
 
     void upsert(std::string_view collection, std::span<const Row> rows) override;
     uint64_t remove(std::string_view collection, const Filter& filter) override;
-    [[nodiscard]] ResultSet find(std::string_view collection,
-                                 const Filter& filter,
-                                 const FindOptions& options) override;
-    [[nodiscard]] ResultSet aggregate(std::string_view collection,
-                                      const Aggregation& aggregation) override;
+    [[nodiscard]] QueryResult find(std::string_view collection,
+                                   const Filter& filter,
+                                   const FindOptions& options) override;
+    [[nodiscard]] QueryResult aggregate(std::string_view collection,
+                                        const Aggregation& aggregation) override;
     [[nodiscard]] std::unique_ptr<Transaction> begin_transaction() override;
     [[nodiscard]] std::unique_ptr<Snapshot> begin_snapshot() override;
 

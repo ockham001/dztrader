@@ -242,7 +242,7 @@ protected:
         CapturedRequest out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_TRANSFER_REQ) {
+            if (view.type() != dztrader::FRAME_TD_TRANSFER_REQ) {
                 continue;
             }
             const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
@@ -281,8 +281,9 @@ protected:
             ADD_FAILURE() << "no transfer frame was captured";
             return 0;
         }
-        // 无 instance_id 的 JSON ext 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-        EXPECT_EQ(frame.frame_size, sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+        // 无 instance_id 的 JSON ext 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+        EXPECT_EQ(frame.frame_size, sizeof(dztrader::FrameHeader) +
+                                        sizeof(dztrader::ExtFrameHeader) +
                                         static_cast<std::size_t>((frame.payload_size + 7u) & ~7u));
         EXPECT_EQ(frame.payload.value("account_id", ""), "acc_a");
         EXPECT_EQ(frame.payload.value("trade_code", ""), expected_trade_code);

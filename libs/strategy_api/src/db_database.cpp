@@ -14,7 +14,7 @@
 
 #include <dztrader/core/exception.h>
 #include <dztrader/core/path.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include "td_schema.h"
 #include "trading_day.h"
@@ -27,9 +27,9 @@ namespace {
 ///
 /// 交易域（`db_open_readonly` / `trade_session`）与行情域（`market_session`）共用同一份
 /// 连接配置——策略值只在这里写一次，避免各域各自抄参数。
-std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
-                                                  std::span<const db::ResourceSchema> schemas) {
-    return db::Database::open(
+std::shared_ptr<db::DatabaseBackend> open_readonly_entry(
+    const std::string& path, std::span<const db::ResourceSchema> schemas) {
+    return db::DatabaseBackend::open(
         db::Config{.backend = "sqlite", .options = {{"path", path}, {"busy_timeout_ms", "5000"}}},
         schemas);
 }
@@ -47,7 +47,7 @@ std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
 ///
 /// @param path_of 该域库路径解析器（只在真正要打开时求值一次）
 template <typename PathFn>
-db::Session& require_domain_session(DzDatabase::Domain& domain,
+db::Session& require_domain_session(dztrader::Database::Domain& domain,
                                     std::string_view domain_name,
                                     PathFn&& path_of,
                                     std::span<const db::ResourceSchema> schemas) {
@@ -63,7 +63,7 @@ db::Session& require_domain_session(DzDatabase::Domain& domain,
         domain.session = domain.database->session(/*read_only=*/true);
         return *domain.session;
     } catch (const Exception& e) {
-        domain.failure = DzDatabase::Domain::Failure{
+        domain.failure = dztrader::Database::Domain::Failure{
             .code = e.code(),
             .message = std::format("{} database unavailable | path={} error=\"{}\"", domain_name,
                                    path, e.what()),
@@ -72,20 +72,20 @@ db::Session& require_domain_session(DzDatabase::Domain& domain,
     }
 }
 
-DzColumnType db_value_type_to_dz(db::ValueType type) {
+dztrader::ColumnType db_value_type_to_dz(db::ValueType type) {
     switch (type) {
         case db::ValueType::Bool:
-            return DZ_COL_TYPE_BOOL;
+            return dztrader::ColumnType::Bool;
         case db::ValueType::Int64:
-            return DZ_COL_TYPE_INT64;
+            return dztrader::ColumnType::Int64;
         case db::ValueType::Float64:
-            return DZ_COL_TYPE_FLOAT64;
+            return dztrader::ColumnType::Float64;
         case db::ValueType::String:
-            return DZ_COL_TYPE_STRING;
+            return dztrader::ColumnType::String;
         case db::ValueType::Null:
-            return DZ_COL_TYPE_NULL;
+            return dztrader::ColumnType::Null;
     }
-    return DZ_COL_TYPE_NULL;
+    return dztrader::ColumnType::Null;
 }
 
 /// 水位/回补 resource 名 -> collection 名（C API 既有词表）
@@ -94,7 +94,7 @@ const char* resource_collection(const std::string& resource) {
     if (resource == "trade") return "trades";
     if (resource == "position") return "positions";
     if (resource == "trading_account") return "trading_accounts";
-    throw Exception(DZ_EC_INVALID_PARAM, "unknown resource: resource={}", resource);
+    throw Exception(dztrader::ErrorCode::InvalidParam, "unknown resource: resource={}", resource);
 }
 
 /// 按 collection 名取 td schema 声明（声明单源 = `tdstore::schema_catalog.h` 的投影）
@@ -104,7 +104,7 @@ const db::ResourceSchema& require_td_schema(std::string_view table) {
             return schema;
         }
     }
-    throw Exception(DZ_EC_INVALID_PARAM, "unknown table: table={}", table);
+    throw Exception(dztrader::ErrorCode::InvalidParam, "unknown table: table={}", table);
 }
 
 /// 全列结果 -> 业务列 + `seq`（排除声明为平台内部的列）。
@@ -112,7 +112,7 @@ const db::ResourceSchema& require_td_schema(std::string_view table) {
 /// `db::strategy_visible_column_names` 读出），本层不维护第二份清单。
 DbQueryResult project_business_columns(std::string_view table,
                                        const db::ResourceSchema& schema,
-                                       db::ResultSet all) {
+                                       db::QueryResult all) {
     const std::vector<std::string> visible = db::strategy_visible_column_names(table);
     std::vector<size_t> keep;
     keep.reserve(visible.size());
@@ -127,8 +127,8 @@ DbQueryResult project_business_columns(std::string_view table,
             }
         }
         if (field == nullptr) {
-            throw Exception(DZ_EC_INTERNAL, "visible column missing from projection | field={}",
-                            name);
+            throw Exception(dztrader::ErrorCode::Internal,
+                            "visible column missing from projection | field={}", name);
         }
         out.columns.push_back(ColumnMeta{db_value_type_to_dz(field->type), name});
         if (all.columns().empty()) {
@@ -136,8 +136,8 @@ DbQueryResult project_business_columns(std::string_view table,
         }
         const std::optional<size_t> index = all.column_index(field->name);
         if (!index.has_value()) {
-            throw Exception(DZ_EC_INTERNAL, "declared column missing from result | field={}",
-                            field->name);
+            throw Exception(dztrader::ErrorCode::Internal,
+                            "declared column missing from result | field={}", field->name);
         }
         keep.push_back(*index);
     }
@@ -160,7 +160,7 @@ DbQueryResult project_business_columns(std::string_view table,
 struct IngestDbCache {
     std::mutex mutex;
     std::optional<std::string> path;  ///< 当前句柄对应的库路径
-    std::unique_ptr<DzDatabase> handle;
+    std::unique_ptr<dztrader::Database> handle;
     std::optional<std::string> failed_path;  ///< 最近打开失败的库路径
     bool failure_reported = false;
     std::optional<std::chrono::steady_clock::time_point> retry_not_before;
@@ -174,10 +174,11 @@ IngestDbCache& ingest_db_cache() {
 }
 
 /// 只用 schema 业务键做过滤（`date` 列是 TEXT `YYYYMMDD`，与锚点日同表示）
-void add_date_filter(db::Filter* filter, DzDate date) {
+void add_date_filter(db::Filter* filter, dztrader::Date date) {
     const std::string day = format_trading_day(date);
     if (day.empty()) {
-        throw Exception(DZ_EC_INVALID_PARAM, "invalid trading day: date={}", date);
+        throw Exception(dztrader::ErrorCode::InvalidParam, "invalid trading day: date={}",
+                        date.days_since_epoch());
     }
     filter->add(db::filters::eq("date", day));
 }
@@ -191,8 +192,8 @@ void add_date_filter(db::Filter* filter, DzDate date) {
 /// `idx_*_account_date`），只物化真正要返回的行。
 ///
 /// 无任何锚点行（全部账户都没有快照）时返回列元信息为空的哨兵结果，由投影补列。
-db::ResultSet find_by_per_account_anchor(
-    DzDatabase* db,
+db::QueryResult find_by_per_account_anchor(
+    dztrader::Database* db,
     std::string_view table,
     const db::Filter& base_filter,
     const std::unordered_map<std::string, std::string>& anchors) {
@@ -206,7 +207,7 @@ db::ResultSet find_by_per_account_anchor(
         db::Filter filter = base_filter;
         filter.add(db::filters::eq("date", day));
         filter.add(db::filters::in("account_id", accounts));
-        const db::ResultSet part = trade_session(*db).find(
+        const db::QueryResult part = trade_session(*db).find(
             table, filter, db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}});
         if (columns.empty()) {
             columns.assign(part.columns().begin(), part.columns().end());
@@ -214,7 +215,7 @@ db::ResultSet find_by_per_account_anchor(
         rows.insert(rows.end(), part.rows().begin(), part.rows().end());
     }
     // 分组内已按 seq 升序；跨组归并成全局 seq 升序（C API 既有行序承诺）
-    if (const auto seq_index = db::ResultSet(columns, {}).column_index("seq");
+    if (const auto seq_index = db::QueryResult(columns, {}).column_index("seq");
         seq_index.has_value()) {
         std::stable_sort(rows.begin(), rows.end(),
                          [&seq_index](const db::Row& lhs, const db::Row& rhs) {
@@ -226,15 +227,15 @@ db::ResultSet find_by_per_account_anchor(
                              return *l < *r;
                          });
     }
-    return db::ResultSet(std::move(columns), std::move(rows));
+    return db::QueryResult(std::move(columns), std::move(rows));
 }
 
 /// 四种 C API 查询的公共实现：条件 + 交易日 + 业务列投影
-DbQueryResult db_query_by_day(DzDatabase* db,
+DbQueryResult db_query_by_day(dztrader::Database* db,
                               const std::string& table,
                               const std::string& account_id,
                               const std::string& instrument_id,
-                              DzDate date) {
+                              dztrader::Date date) {
     const db::ResourceSchema& schema = require_td_schema(table);
     db::Filter filter;
     if (!account_id.empty()) {
@@ -243,7 +244,7 @@ DbQueryResult db_query_by_day(DzDatabase* db,
     if (!instrument_id.empty()) {
         filter.add(db::filters::eq("instrument_id", instrument_id));
     }
-    if (date != DZ_DATE_NA) {
+    if (date != dztrader::Date::INVALID) {
         add_date_filter(&filter, date);
         return project_business_columns(
             table, schema,
@@ -258,7 +259,7 @@ DbQueryResult db_query_by_day(DzDatabase* db,
         if (anchor == anchors.end()) {
             // 该账户无任何快照行 → 锚点日 null → 空结果（列元信息仍按声明填充）
             return project_business_columns(
-                table, schema, db::ResultSet(std::vector<db::Column>(), std::vector<db::Row>()));
+                table, schema, db::QueryResult(std::vector<db::Column>(), std::vector<db::Row>()));
         }
         filter.add(db::filters::eq("date", anchor->second));
         return project_business_columns(
@@ -275,22 +276,24 @@ DbQueryResult db_query_by_day(DzDatabase* db,
 
 std::string trade_db_path() { return paths::trade_db().string(); }
 
-std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
-    std::shared_ptr<db::Database> database = open_readonly_entry(path, db::td_schemas());
+std::unique_ptr<dztrader::Database> db_open_readonly(const std::string& path) {
+    std::shared_ptr<db::DatabaseBackend> database = open_readonly_entry(path, db::td_schemas());
     std::shared_ptr<db::Session> session = database->session(/*read_only=*/true);
-    auto handle = std::make_unique<DzDatabase>();
+    auto handle = std::make_unique<dztrader::Database>();
     handle->trade.database = std::move(database);
     handle->trade.session = std::move(session);
     return handle;
 }
 
-std::unique_ptr<DzDatabase> db_open_handle() { return std::make_unique<DzDatabase>(); }
+std::unique_ptr<dztrader::Database> db_open_handle() {
+    return std::make_unique<dztrader::Database>();
+}
 
-db::Session& trade_session(DzDatabase& handle) {
+db::Session& trade_session(dztrader::Database& handle) {
     return require_domain_session(handle.trade, "trade", trade_db_path, db::td_schemas());
 }
 
-db::Session& market_session(DzDatabase& handle) {
+db::Session& market_session(dztrader::Database& handle) {
     return require_domain_session(
         handle.market, "market", [] { return paths::market_db().string(); }, db::market_schemas());
 }
@@ -380,7 +383,7 @@ uint64_t ingest_open_attempts_for_test() {
     return cache.open_attempts;
 }
 
-std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db) {
+std::unordered_map<std::string, std::string> account_anchor_days(dztrader::Database* db) {
     std::unordered_map<std::string, std::string> anchors;
     // 锚点日 = 两张**快照表**的 MAX(date)（ADR 0046）：orders/trades 是追加流，登录重放
     // 会先于持仓查询落库，把它们算进锚点会让"持仓查询失败当天"的锚点误推进到当日。
@@ -389,7 +392,7 @@ std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db)
         aggregation.op = db::AggregateOp::Max;
         aggregation.field = "date";
         aggregation.group_by = {"account_id"};
-        const db::ResultSet result = trade_session(*db).aggregate(table, aggregation);
+        const db::QueryResult result = trade_session(*db).aggregate(table, aggregation);
         for (const db::Row& row : result.rows()) {
             if (row.size() != 2 || std::holds_alternative<std::monostate>(row.values()[1])) {
                 continue;
@@ -408,7 +411,7 @@ std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db)
     return anchors;
 }
 
-DbQueryResult to_db_query_result(db::ResultSet result) {
+DbQueryResult to_db_query_result(db::QueryResult result) {
     DbQueryResult out;
     out.columns.reserve(result.columns().size());
     for (const auto& column : result.columns()) {
@@ -421,26 +424,28 @@ DbQueryResult to_db_query_result(db::ResultSet result) {
     return out;
 }
 
-DbQueryResult db_query_order_trade(DzDatabase* db,
+DbQueryResult db_query_order_trade(dztrader::Database* db,
                                    const std::string& account_id,
                                    const std::string& instrument_id,
                                    const std::string& table,
-                                   DzDate date) {
+                                   dztrader::Date date) {
     return db_query_by_day(db, table, account_id, instrument_id, date);
 }
 
-DbQueryResult db_query_position(DzDatabase* db,
+DbQueryResult db_query_position(dztrader::Database* db,
                                 const std::string& account_id,
                                 const std::string& instrument_id,
-                                DzDate date) {
+                                dztrader::Date date) {
     return db_query_by_day(db, "positions", account_id, instrument_id, date);
 }
 
-DbQueryResult db_query_trading_account(DzDatabase* db, const std::string& account_id, DzDate date) {
+DbQueryResult db_query_trading_account(dztrader::Database* db,
+                                       const std::string& account_id,
+                                       dztrader::Date date) {
     return db_query_by_day(db, "trading_accounts", account_id, "", date);
 }
 
-DbQueryResult db_query_seq_range(DzDatabase* db,
+DbQueryResult db_query_seq_range(dztrader::Database* db,
                                  const std::string& resource,
                                  const std::string& account_id,
                                  uint64_t from,
@@ -453,13 +458,13 @@ DbQueryResult db_query_seq_range(DzDatabase* db,
                                 db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
 }
 
-std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase* db,
+std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(dztrader::Database* db,
                                                                       const std::string& resource) {
     db::Aggregation aggregation;
     aggregation.op = db::AggregateOp::Max;
     aggregation.field = "seq";
     aggregation.group_by = {"account_id"};
-    const db::ResultSet result =
+    const db::QueryResult result =
         trade_session(*db).aggregate(resource_collection(resource), aggregation);
     std::unordered_map<std::string, uint64_t> out;
     for (const auto& row : result.rows()) {
@@ -472,14 +477,14 @@ std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase
     return out;
 }
 
-uint64_t db_query_account_max_seq(DzDatabase* db,
+uint64_t db_query_account_max_seq(dztrader::Database* db,
                                   const std::string& resource,
                                   const std::string& account_id) {
     db::Aggregation aggregation;
     aggregation.op = db::AggregateOp::Max;
     aggregation.field = "seq";
     aggregation.filter = db::filters::eq("account_id", account_id);
-    const db::ResultSet result =
+    const db::QueryResult result =
         trade_session(*db).aggregate(resource_collection(resource), aggregation);
     if (result.empty() || result.rows().front().size() == 0) return 0;
     const auto& value = result.rows().front().values()[0];

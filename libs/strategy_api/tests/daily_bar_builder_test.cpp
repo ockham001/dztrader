@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -44,10 +45,10 @@ TEST(DailyBarBuilderTest, FirstTickFormsFormingDailyBar) {
     EXPECT_EQ(bar.date, TRADING_DAY);
     EXPECT_EQ(bar.begin_sec, 0);   // 18:00 标记
     EXPECT_EQ(bar.period_sec, 0);  // 日线无周期
-    EXPECT_EQ(bar.begin_clock(), 18 * 3600);
+    EXPECT_EQ(bar.begin_clock(), (dztrader::Time{18 * 3600}));
     EXPECT_EQ(bar.standard_end_sec(), 0);  // 日线以 date 判断结束
     EXPECT_EQ(bar.last_tick_sec, TSEC_09_00);
-    EXPECT_EQ(bar.last_tick_clock(), 9 * 3600);
+    EXPECT_EQ(bar.last_tick_clock(), (dztrader::Time{9 * 3600}));
     EXPECT_DOUBLE_EQ(bar.open, 100.0);
     EXPECT_DOUBLE_EQ(bar.high, 102.0);
     EXPECT_DOUBLE_EQ(bar.low, 99.0);
@@ -134,8 +135,8 @@ TEST(DailyBarBuilderTest, TradingDayChangeClosesOldThenOpensNew) {
     RecordingSink sink;
     DailyBarBuilder<RecordingSink> builder(sink);
     builder.on_tick(make_daily_tick(15 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(1)));
 
     ASSERT_EQ(sink.events.size(), 5U);
     EXPECT_EQ(sink.events[0].kind, EventKind::Open);
@@ -161,7 +162,7 @@ TEST(DailyBarBuilderTest, TradingDayChangeClosesOldThenOpensNew) {
     // 新日线量额以 0 为基准，直接取新交易日首笔 tick 的当日累计字段
     ASSERT_TRUE(builder.has_current_bar());
     const Bar& current = builder.current_bar();
-    EXPECT_EQ(current.date, TRADING_DAY + 1);
+    EXPECT_EQ(current.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(current.begin_sec, 0);
     EXPECT_EQ(current.period_sec, 0);
     EXPECT_EQ(current.last_tick_sec, TSEC_09_00);
@@ -182,18 +183,18 @@ TEST(DailyBarBuilderTest, SkippedTradingDaysProduceNoEmptyBars) {
     RecordingSink sink;
     DailyBarBuilder<RecordingSink> builder(sink);
     builder.on_tick(make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 3));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(3)));
 
     ASSERT_EQ(sink.events.size(), 5U);
     EXPECT_EQ(count_events(sink, EventKind::Close), 1);
     EXPECT_EQ(count_events(sink, EventKind::Open), 2);
     for (const BarEvent& event : sink.events) {
-        EXPECT_TRUE(event.bar.date == TRADING_DAY || event.bar.date == TRADING_DAY + 3)
+        EXPECT_TRUE(event.bar.date == TRADING_DAY || event.bar.date == TRADING_DAY.add_days(3))
             << "empty trading day must not produce a bar, date=" << event.bar.date;
     }
     ASSERT_TRUE(builder.has_current_bar());
-    EXPECT_EQ(builder.current_bar().date, TRADING_DAY + 3);
+    EXPECT_EQ(builder.current_bar().date, TRADING_DAY.add_days(3));
 }
 
 /// @brief 交易日变大时即便墙钟时间更早也开新日线（新交易日重新计时，不算乱序）
@@ -201,15 +202,15 @@ TEST(DailyBarBuilderTest, ForwardTradingDayWithEarlierClockStartsNewBar) {
     RecordingSink sink;
     DailyBarBuilder<RecordingSink> builder(sink);
     builder.on_tick(make_daily_tick(15 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(1)));
 
     const BarBuilderStats stats = builder.stats();
     EXPECT_EQ(stats.out_of_session, 0U);
     EXPECT_EQ(stats.out_of_order, 0U);
     EXPECT_EQ(stats.bad_volume, 0U);
     ASSERT_TRUE(builder.has_current_bar());
-    EXPECT_EQ(builder.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder.current_bar().last_tick_sec, TSEC_09_00);
 }
 
@@ -236,11 +237,11 @@ TEST(DailyBarBuilderSinkTest, SinkWithMissingCallbacksStillCompilesAndUpdates) {
     DailyBarBuilder<UpdateOnlySink> builder(sink);
     builder.on_tick(make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
     builder.on_tick(make_daily_tick(10 * 3600, 100.0, 103.0, 98.0, 102.0, 1200, 122400.0, 8));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(1)));
 
     EXPECT_EQ(sink.update_count, 3);
-    EXPECT_EQ(sink.last_update.date, TRADING_DAY + 1);
+    EXPECT_EQ(sink.last_update.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(sink.last_update.volume, 200);
     EXPECT_FALSE(sink.last_update.is_final);
 }
@@ -250,8 +251,8 @@ TEST(DailyBarBuilderSinkTest, SinkCallbacksCarryIsAuctionFalse) {
     RecordingSink sink;
     DailyBarBuilder<RecordingSink> builder(sink);
     builder.on_tick(make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(1)));
 
     ASSERT_EQ(sink.events.size(), 5U);  // open + update + close + open + update
     for (const BarEvent& event : sink.events) {
@@ -264,11 +265,11 @@ TEST(DailyBarBuilderSinkTest, SinkWithNoCallbacksStillCompiles) {
     EmptySink sink;
     DailyBarBuilder<EmptySink> builder(sink);
     builder.on_tick(make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
-    builder.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1));
+    builder.on_tick(make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3,
+                                    TRADING_DAY.add_days(1)));
 
     ASSERT_TRUE(builder.has_current_bar());
-    EXPECT_EQ(builder.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder.current_bar().volume, 200);
     EXPECT_FALSE(builder.current_bar().is_final);
 }
@@ -280,12 +281,12 @@ TEST(DailyBarBuilderSinkTest, NullBarSinkBehavesLikeSinkWithoutCallbacks) {
     EmptySink empty_sink;
     DailyBarBuilder<EmptySink> empty_builder(empty_sink);
 
-    const DzTick ticks[] = {
+    const dztrader::Tick ticks[] = {
         make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7),
         make_daily_tick(10 * 3600, 100.0, 103.0, 98.0, 102.0, 1200, 122400.0, 8),
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY + 1),
+        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 200, 10100.0, 3, TRADING_DAY.add_days(1)),
     };
-    for (const DzTick& tick : ticks) {
+    for (const dztrader::Tick& tick : ticks) {
         default_builder.on_tick(tick);
         empty_builder.on_tick(tick);
         ASSERT_TRUE(default_builder.has_current_bar());
@@ -295,7 +296,7 @@ TEST(DailyBarBuilderSinkTest, NullBarSinkBehavesLikeSinkWithoutCallbacks) {
 
     // 默认 Sink 路径的数据也要有独立断言（避免只做两个 builder 的同义比较）
     const Bar& bar = default_builder.current_bar();
-    EXPECT_EQ(bar.date, TRADING_DAY + 1);
+    EXPECT_EQ(bar.date, TRADING_DAY.add_days(1));
     EXPECT_EQ(bar.begin_sec, 0);
     EXPECT_EQ(bar.period_sec, 0);
     EXPECT_EQ(bar.volume, 200);

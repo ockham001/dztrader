@@ -97,10 +97,10 @@ domain 清单与挂载实例：
 | td_trading_account | `TRADING_ACCOUNT` | 契约 rest §2.9.4 的资金行 | 空（account_id 在 payload 内） | td-data-sync |
 | `td_rtn_config` | `RTN_TD_CONFIG` | 原 payload 整体透传（脱敏配置，契约 td-config §2.4） | **网关进程名**（如 `dztd_ctp`；镜像 domain `td_config` 的 key） | td-config |
 | `td_rtn_status` | `RTN_TD_STATUS` | 原 payload 整体透传（账户级细状态，契约 td-status §2.1） | **账户 ID**（如 `00001`；镜像 domain `td_status` 的 key） | td-status |
-| `td_password_update_rsp` | `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` | 契约 td-account-ops 的 `PasswordUpdateRsp` 对象原样透传（`account_id`/`password_type`/`error_id`/`error_msg`/`time`/`request_id`；**不含任何密码字段**）；仅按 `request_id` 关联改密请求，不进 `td_recent`、不触发 `data_changed` | 空（`account_id` 在 payload 内） | td-account-ops |
-| `td_transfer_rsp` | `DZ_FRAME_TD_TRANSFER_RSP` | 契约 td-account-ops 的 `TransferRsp` 对象原样透传（`account_id`/`request_id`/`trade_code`/`error_id`/`error_msg`/`trade_amount`/`transfer_status`/`time`；无 `bank_balance`、无任何密码字段）；只在 `error_id != 0` 时到达（即时失败/拒绝） | 空（`account_id` 在 payload 内） | td-account-ops |
-| `td_transfer_rtn` | `DZ_FRAME_TD_TRANSFER_RTN` | 同上 `TransferRsp` 对象原样透传；银行最终结果（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正），`request_id` 无法唯一关联时为 0 | 空 | td-account-ops |
-| `td_bank_balance_rsp` | `DZ_FRAME_TD_BANK_BALANCE_RSP` | 契约 td-account-ops 的 `DzBankBalanceRsp` 对象原样透传（10 字段：`request_id`/`account_id`/`bank_id`/`bank_account`/`currency_id`/`bank_use_amount`/`bank_fetch_amount`/`error_id`/`error_msg`/`time`；两金额 number 或 null；**不含任何密码字段**）；单次定音（成功来自 OnRtn 金额，失败 `error_id != 0`）；`request_id` 无法唯一关联时为 0 | 空（`account_id` 在 payload 内） | td-account-ops |
+| `td_password_update_rsp` | `dztrader::FRAME_TD_PASSWORD_UPDATE_RSP` | 契约 td-account-ops 的 `PasswordUpdateRsp` 对象原样透传（`account_id`/`password_type`/`error_id`/`error_msg`/`time`/`request_id`；**不含任何密码字段**）；仅按 `request_id` 关联改密请求，不进 `td_recent`、不触发 `data_changed` | 空（`account_id` 在 payload 内） | td-account-ops |
+| `td_transfer_rsp` | `dztrader::FRAME_TD_TRANSFER_RSP` | 契约 td-account-ops 的 `TransferRsp` 对象原样透传（`account_id`/`request_id`/`trade_code`/`error_id`/`error_msg`/`trade_amount`/`transfer_status`/`time`；无 `bank_balance`、无任何密码字段）；只在 `error_id != 0` 时到达（即时失败/拒绝） | 空（`account_id` 在 payload 内） | td-account-ops |
+| `td_transfer_rtn` | `dztrader::FRAME_TD_TRANSFER_RTN` | 同上 `TransferRsp` 对象原样透传；银行最终结果（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正），`request_id` 无法唯一关联时为 0 | 空 | td-account-ops |
+| `td_bank_balance_rsp` | `dztrader::FRAME_TD_BANK_BALANCE_RSP` | 契约 td-account-ops 的 `dztrader::platform::BankBalanceRsp` 对象原样透传（10 字段：`request_id`/`account_id`/`bank_id`/`bank_account`/`currency_id`/`bank_use_amount`/`bank_fetch_amount`/`error_id`/`error_msg`/`time`；两金额 number 或 null；**不含任何密码字段**）；单次定音（成功来自 OnRtn 金额，失败 `error_id != 0`）；`request_id` 无法唯一关联时为 0 | 空（`account_id` 在 payload 内） | td-account-ops |
 
 - 未被 `process_config` 注册的进程：`process_status` 镜像不写入，但广播仍无条件发出（前端可感知未知进程状态）。
 - `md_shm_config` 前端已有消费（展示与编辑，pending 由本消息清除）；`event_shm_config` 前端已消费（系统设置页展示，编辑 pending 由本消息清除，入口契约 rest §2.7 `PUT /api/settings/event-shm-config`）。
@@ -155,7 +155,7 @@ domain 清单与挂载实例：
 - **payload 即行对象**：消息载荷（`data`）= 契约 rest §2.9.3 与契约 rest §2.9.4 定义的同一行 schema（含 seq、price_decimals、sort_key 等派生字段）；`instance_id` 为空（account_id 在 payload 内）。
 - **转发与容量**：转发条件、在线账户过滤、Offline 清环与每账户补发容量见《帧契约：TD 数据同步》§8；dzweb 不维护记录镜像，前端记录基线由 REST 拉取（契约 rest §2.9）。
 - **合并**：前端按业务键去重、同键 seq 大者胜（§5）；委托/成交按 sort_key 降序插入，持仓/资金按业务键覆盖。
-- **手动刷新**：资金刷新（标题行「刷新全部在线账户」逐账户发起，契约 rest §2.9.11 / §5 第 15 条）**不产生新消息**——td 处理 `DZ_FRAME_TD_REFRESH_REQ` 后照常推 `TRADING_ACCOUNT` 帧；前端按同账户新 `seq` 清除该账户 pending（§5）。
+- **手动刷新**：资金刷新（标题行「刷新全部在线账户」逐账户发起，契约 rest §2.9.11 / §5 第 15 条）**不产生新消息**——td 处理 `dztrader::FRAME_TD_REFRESH_REQ` 后照常推 `TRADING_ACCOUNT` 帧；前端按同账户新 `seq` 清除该账户 pending（§5）。
 
 **td_recent（建连补发）**：
 

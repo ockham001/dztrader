@@ -2273,7 +2273,7 @@ void handle_strategy_register() {
     try {
         register_strategy();
     } catch (const Exception& e) {
-        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        const bool duplicate = e.code() == ErrorCode::AlreadyExists;
         (void)duplicate;
     }
 }
@@ -2292,7 +2292,7 @@ void handle_strategy_register() {
     try {
         register_strategy();
     } catch (const Exception& e) {
-        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;
+        const bool duplicate = e.code() == ErrorCode::AlreadyExists;
         (void)duplicate;
     }
 }

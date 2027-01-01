@@ -15,7 +15,7 @@
 
 #include <dztrader/core/core_struct.h>
 #include <dztrader/core/string_util.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/strategy_identity.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/platform/td_account_ops.h>
@@ -35,10 +35,10 @@ namespace {
 struct TdPlaceOrderInput {
     std::string account_id;
     std::string instrument_id;
-    DzDirection direction = DZ_DIRECTION_LONG;
-    DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;
+    dztrader::Direction direction = dztrader::Direction::Long;
+    dztrader::PositionEffect position_effect = dztrader::PositionEffect::Open;
     double price = 0.0;
-    DzVolume volume = 0;
+    dztrader::Volume volume = 0;
     std::string strategy_id;  ///< 缺省 /manual、空串 /external（#801）；非保留值已通过命名规则校验
 };
 
@@ -57,25 +57,25 @@ struct TdPlaceOrderParseResult {
     TdPlaceOrderParseError error = TdPlaceOrderParseError::BadRequest;
 };
 
-/// 契约 §2.9.3 的 PascalCase 出账方向 → `DzDirection`。
+/// 契约 §2.9.3 的 PascalCase 出账方向 → `dztrader::Direction`。
 /// 只接受 `Long` / `Short`：`Net` 是持仓侧内部标签、`Unknown` 是回报侧状态，都不能出账
 /// （td 网关同样本地拒单，这里提前到 REST 层给出明确 400 而不是写一帧注定被拒的数据）。
-std::optional<DzDirection> parse_order_direction(std::string_view text) {
-    if (text == "Long") return DZ_DIRECTION_LONG;
-    if (text == "Short") return DZ_DIRECTION_SHORT;
+std::optional<dztrader::Direction> parse_order_direction(std::string_view text) {
+    if (text == "Long") return dztrader::Direction::Long;
+    if (text == "Short") return dztrader::Direction::Short;
     return std::nullopt;
 }
 
-/// 契约 §2.9.3 的 PascalCase 开平标志 → `DzPositionEffect`。
+/// 契约 §2.9.3 的 PascalCase 开平标志 → `dztrader::PositionEffect`。
 /// 只接受四个真实开平：`Auto` 与 `Unknown` 不是本端点的合法出账取值。
 /// **注意与本注释的上一版区别**：td 网关自 #580 起**支持** AUTO（策略经 `TD_ORDER_REQ` 帧发
 /// `Auto` 时由 td 按 AUTO 顺序表解析，ADR 0069）。这里仍拒绝它，是因为**运维态手工单 v1 只出
 /// 显式开平**（ADR 0066 的端点范围），不是 td 能力缺失——别据此认为 AUTO 仍是死路径。
-std::optional<DzPositionEffect> parse_order_position_effect(std::string_view text) {
-    if (text == "Open") return DZ_POSITION_EFFECT_OPEN;
-    if (text == "Close") return DZ_POSITION_EFFECT_CLOSE;
-    if (text == "CloseToday") return DZ_POSITION_EFFECT_CLOSE_TODAY;
-    if (text == "CloseYesterday") return DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+std::optional<dztrader::PositionEffect> parse_order_position_effect(std::string_view text) {
+    if (text == "Open") return dztrader::PositionEffect::Open;
+    if (text == "Close") return dztrader::PositionEffect::Close;
+    if (text == "CloseToday") return dztrader::PositionEffect::CloseToday;
+    if (text == "CloseYesterday") return dztrader::PositionEffect::CloseYesterday;
     return std::nullopt;
 }
 
@@ -97,8 +97,9 @@ std::optional<std::string> read_bounded_string(const nlohmann::json& body,
 
 /// 契约 rest §2.9.12 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → 400 `bad request`
 /// （不带 code）；`strategy_id` 语义非法 → 400 `invalid_strategy_id`（ADR 0100）。
-/// `strategy_id` 选填：缺省 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；显式空串 →
-/// 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报，#801/#786）；非空值
+/// `strategy_id` 选填：缺省 → 保留值
+/// `/manual`（`dztrader::platform::STRATEGY_ID_MANUAL`）；显式空串 → 保留值
+/// `/external`（`dztrader::platform::STRATEGY_ID_EXTERNAL`，历史空归属行改价重报，#801/#786）；非空值
 /// 只允许精确 `/manual` 作为保留值，其余 `/` 开头一律 `InvalidStrategyId`，非保留值必须通过
 /// `platform::validate_strategy_id`（1–63 字节 / 字符 / 分段 / Windows 设备名 / 系统保留名）。
 /// 大小写匹配与规范化不在这里做（需要进程镜像；见 {@link match_registered_strategy_id}）。
@@ -107,9 +108,10 @@ TdPlaceOrderParseResult parse_place_order_body(const nlohmann::json& body) {
         return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
     TdPlaceOrderInput input;
-    const auto account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+    const auto account_id =
+        read_bounded_string(body, "account_id", sizeof(dztrader::AccountId) - 1);
     const auto instrument_id =
-        read_bounded_string(body, "instrument_id", sizeof(DzInstrumentId) - 1);
+        read_bounded_string(body, "instrument_id", sizeof(dztrader::InstrumentId) - 1);
     if (!account_id.has_value() || !instrument_id.has_value()) {
         return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
@@ -140,7 +142,7 @@ TdPlaceOrderParseResult parse_place_order_body(const nlohmann::json& body) {
         return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
 
-    // volume：正整数（0 手与负数手都是废单），且不超过 `DzVolume` 上限。
+    // volume：正整数（0 手与负数手都是废单），且不超过 `dztrader::Volume` 上限。
     // 接受数学意义上的整数（`2` 与 `2.0` 都收，`2.5` 拒）——契约说的是「正整数」，
     // 不是「JSON 整数类型」；按类型拒会让 `2.0` 这种等价写法得到莫名其妙的 400。
     const auto volume_it = body.find("volume");
@@ -150,10 +152,10 @@ TdPlaceOrderParseResult parse_place_order_body(const nlohmann::json& body) {
     const double volume_value = volume_it->get<double>();
     if (!std::isfinite(volume_value) || volume_value <= 0.0 ||
         std::floor(volume_value) != volume_value ||
-        volume_value > static_cast<double>(std::numeric_limits<DzVolume>::max())) {
+        volume_value > static_cast<double>(std::numeric_limits<dztrader::Volume>::max())) {
         return {std::nullopt, TdPlaceOrderParseError::BadRequest};
     }
-    input.volume = static_cast<DzVolume>(volume_value);
+    input.volume = static_cast<dztrader::Volume>(volume_value);
 
     // strategy_id（契约 rest §2.9.12「`strategy_id` 规则」/ ADR 0100）：
     // - **缺省** → 保留值 `/manual`（手工单默认归属）；
@@ -166,16 +168,16 @@ TdPlaceOrderParseResult parse_place_order_body(const nlohmann::json& body) {
     //   400 `invalid_strategy_id`（语义错误，不是形状错误）。
     const auto strategy_it = body.find("strategy_id");
     if (strategy_it == body.end()) {
-        input.strategy_id = DZ_STRATEGY_ID_MANUAL;
+        input.strategy_id = dztrader::platform::STRATEGY_ID_MANUAL;
     } else {
         if (!strategy_it->is_string()) {
             return {std::nullopt, TdPlaceOrderParseError::BadRequest};
         }
         std::string value = strategy_it->get<std::string>();
         if (value.empty()) {
-            input.strategy_id = DZ_STRATEGY_ID_EXTERNAL;
-        } else if (value == DZ_STRATEGY_ID_MANUAL) {
-            input.strategy_id = DZ_STRATEGY_ID_MANUAL;
+            input.strategy_id = dztrader::platform::STRATEGY_ID_EXTERNAL;
+        } else if (value == dztrader::platform::STRATEGY_ID_MANUAL) {
+            input.strategy_id = dztrader::platform::STRATEGY_ID_MANUAL;
         } else if (value.front() == '/') {
             return {std::nullopt, TdPlaceOrderParseError::InvalidStrategyId};
         } else if (platform::validate_strategy_id(value).has_value()) {
@@ -220,14 +222,14 @@ std::optional<std::string> match_registered_strategy_id(const ProcessMirror* pro
     return matched;
 }
 
-/// 契约 rest §2.9.13 路径参数 `order_id`：平台委托编号，必须是正整数（值域 `DzOrderId` =
+/// 契约 rest §2.9.13 路径参数 `order_id`：平台委托编号，必须是正整数（值域 `dztrader::OrderId` =
 /// int64）。只接受纯十进制数字——符号 / 空白 / 小数 / 前后缀都是「请求无法解释」→ 400；
 /// 与 §2.9.12 请求体的校验口径一致（不合法不带 `code`）。
-std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
+std::optional<dztrader::OrderId> parse_order_id_path(std::string_view text) {
     if (text.empty()) {
         return std::nullopt;
     }
-    DzOrderId value = 0;
+    dztrader::OrderId value = 0;
     const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc{} || ptr != text.data() + text.size() || value <= 0) {
         return std::nullopt;
@@ -1053,8 +1055,8 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     // 注册表规范 ID 覆盖（帧与日志都用规范化后的 ID）；未命中 / 镜像不可用保持原样。
     // 保留值 `/manual`、`/external` 不做匹配。
     TdPlaceOrderInput input = *parsed.input;
-    if (input.strategy_id != DZ_STRATEGY_ID_MANUAL &&
-        input.strategy_id != DZ_STRATEGY_ID_EXTERNAL) {
+    if (input.strategy_id != dztrader::platform::STRATEGY_ID_MANUAL &&
+        input.strategy_id != dztrader::platform::STRATEGY_ID_EXTERNAL) {
         if (const auto canonical =
                 match_registered_strategy_id(process_mirror_.get(), input.strategy_id);
             canonical.has_value()) {
@@ -1082,11 +1084,11 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
         return;
     }
-    const DzOrderId order_id = order_id_meta_->generate();
+    const dztrader::OrderId order_id = order_id_meta_->generate();
 
-    // 帧 payload：契约 td-order 的 DzOrderReq。仅发限价单（v1 只做限价，ADR 0066），
+    // 帧 payload：契约 td-order 的 dztrader::OrderReq。仅发限价单（v1 只做限价，ADR 0066），
     // remark 留空（产品明确不要备注字段）。
-    DzOrderReq order_req{};
+    dztrader::OrderReq order_req{};
     order_req.order_id = order_id;
     copy_string(order_req.strategy_id, input.strategy_id.c_str(), true);
     copy_string(order_req.account_id, input.account_id.c_str(), true);
@@ -1095,7 +1097,7 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     order_req.price = input.price;
     order_req.volume = input.volume;
     order_req.direction = input.direction;
-    order_req.price_type = DZ_PRICE_LIMIT;
+    order_req.price_type = dztrader::PriceType::Limit;
     order_req.position_effect = input.position_effect;
 
     // 预检 6：写帧失败 → 503（不带 code）。order_id 已消耗，不回收——计数器只增不减
@@ -1131,7 +1133,8 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
         try {
             const auto body = nlohmann::json::parse(req->getBody());
             if (body.is_object()) {
-                account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+                account_id =
+                    read_bounded_string(body, "account_id", sizeof(dztrader::AccountId) - 1);
             }
         } catch (const std::exception&) {
             // 非法 JSON → account_id 保持 nullopt（400）
@@ -1154,9 +1157,9 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
         callback(err);
         return;
     }
-    // 帧 payload：契约 td-order 的 DzOrderCancelReq（既有 order_id + 路由 account_id）。
+    // 帧 payload：契约 td-order 的 dztrader::OrderCancelReq（既有 order_id + 路由 account_id）。
     // **不分配新编号**、不查库、不校验委托存在与归属（契约 rest §2.9.13）。
-    DzOrderCancelReq cancel_req{};
+    dztrader::OrderCancelReq cancel_req{};
     cancel_req.order_id = *order_id;
     copy_string(cancel_req.account_id, account_id->c_str(), true);
 
@@ -1195,7 +1198,8 @@ void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    const auto account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+    const auto account_id =
+        read_bounded_string(body, "account_id", sizeof(dztrader::AccountId) - 1);
     if (!account_id.has_value()) {
         SPDLOG_WARN("td batch cancel rejected: bad request body");
         callback(error_response(drogon::k400BadRequest, "bad request"));
@@ -1209,7 +1213,7 @@ void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
             return;
         }
         instrument_id = it->get<std::string>();
-        if (instrument_id.size() > sizeof(DzInstrumentId) - 1) {
+        if (instrument_id.size() > sizeof(dztrader::InstrumentId) - 1) {
             callback(error_response(drogon::k400BadRequest, "bad request"));
             return;
         }
@@ -1269,7 +1273,7 @@ void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
         return;
     }
 
-    platform::DzBatchCancelReq batch_req;
+    platform::BatchCancelReq batch_req;
     batch_req.account_id = *account_id;
     batch_req.instrument_id = instrument_id;
     batch_req.request_id = request_id;
@@ -1328,7 +1332,7 @@ void TdCtrl::change_password(const drogon::HttpRequestPtr& req,
     // 预检 5：分配正整数 request_id（dzweb 侧唯一分配点）并写帧。request_id 只关联本次
     // 请求-响应，不做全局持久化；写帧失败时不回收（空洞无害）。
     const int32_t request_id = domain_->allocate_request_id();
-    platform::DzPasswordUpdateReq password_req;
+    platform::PasswordUpdateReq password_req;
     password_req.account_id = input->account_id;
     password_req.password_type = input->password_type;
     password_req.old_password = input->old_password;
@@ -1390,7 +1394,7 @@ void TdCtrl::transfer(const drogon::HttpRequestPtr& req,
     // 预检 5：分配正整数 request_id（dzweb 侧唯一分配点）并写帧。request_id 只关联本次
     // 请求-响应，不做全局持久化；写帧失败时不回收（空洞无害）。
     const int32_t request_id = domain_->allocate_request_id();
-    platform::DzTransferReq transfer_req;
+    platform::TransferReq transfer_req;
     transfer_req.account_id = input->account_id;
     transfer_req.trade_code = input->trade_code;
     transfer_req.bank_id = input->bank_id;
@@ -1464,7 +1468,7 @@ void TdCtrl::bank_balance(const drogon::HttpRequestPtr& req,
         return;
     }
     // 预检 6：写帧；失败立即释放该账户在途占用并 503（不带 code）。
-    platform::DzBankBalanceReq bank_req;
+    platform::BankBalanceReq bank_req;
     bank_req.request_id = request_id;
     bank_req.account_id = input->account_id;
     bank_req.bank_id = input->bank_id;

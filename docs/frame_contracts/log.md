@@ -1,14 +1,14 @@
 # 帧契约：日志
 
-本文件覆盖 `DZ_FRAME_SET_LOG_CONFIG`、`DZ_FRAME_FLUSH_LOG`、`DZ_FRAME_RTN_LOG_CONFIG` 三个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_SET_LOG_CONFIG`、`dztrader::FRAME_FLUSH_LOG`、`dztrader::FRAME_RTN_LOG_CONFIG` 三个帧。总则见《帧契约：通用规则》。
 
-三个帧均使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = 目标/来源逻辑实例（各进程使用进程名，见总则 §5）。
+三个帧均使用 `dztrader::ExtInstFrameHeader` 扩展头，`instance_id` = 目标/来源逻辑实例（各进程使用进程名，见总则 §5）。
 
 类型层真相源：`libs/platform/include/dztrader/platform/log_config.h`（`LogConfig`，校验/规范化/持久化唯一真相源）。
 
 ---
 
-## DZ_FRAME_SET_LOG_CONFIG
+## dztrader::FRAME_SET_LOG_CONFIG
 
 **语义**：设置目标实例日志配置，RFC 7386 JSON Merge Patch 增量更新
 **数据流**：形态 1（总则 §4.2）——dzweb → 指定实例（帧头 `instance_id` 匹配者）；前端入口 `POST /api/logs/level`（契约 rest）；响应帧 `RTN_LOG_CONFIG` → 镜像 `log_config` 域 → WS 消息 `log_config`。目标为 dzweb 自身时为形态 2 短路：直调本进程处理（等价语义），回推路径不变
@@ -34,7 +34,7 @@
 
 ---
 
-## DZ_FRAME_FLUSH_LOG
+## dztrader::FRAME_FLUSH_LOG
 
 **语义**：触发目标实例立即 flush 日志缓冲
 **数据流**：形态 3（总则 §4.2）——dzweb → 指定实例（帧头 `instance_id` 匹配者）；前端入口 `POST /api/logs/flush`（契约 rest）。目标为 dzweb 自身时为形态 2 短路（直接 flush，无回推）
@@ -45,7 +45,7 @@
 
 ---
 
-## DZ_FRAME_RTN_LOG_CONFIG
+## dztrader::FRAME_RTN_LOG_CONFIG
 
 **语义**：上报当前日志配置
 **数据流**：形态 4（总则 §4.2）——各进程（帧头 `instance_id` = 来源）→ dzweb；无前端入口；镜像 `log_config` 域 → WS 消息 `log_config`

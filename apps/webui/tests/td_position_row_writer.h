@@ -31,7 +31,7 @@ struct TdPositionRowSeed {
     std::string date = "20261009";  ///< 交易日 TEXT "YYYYMMDD"
     std::string instrument_id = "rb2601";
     std::string exchange_id = "SHFE";
-    int direction = 1;  ///< DzDirection（1 = Long）
+    int direction = 1;  ///< dztrader::Direction（1 = Long）
     /// 方向文本覆盖：非空时按 TEXT 绑定（历史 / 手工方向行测试，如 `"Long"` / `"Unknown"` /
     /// `"Bogus"`）；空时按 `direction` 整数绑定（TD 写入形态）。
     std::string direction_text = {};

@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -53,14 +54,15 @@ protected:
 
 /// @brief time 超出 0..86399：丢弃并计入 out_of_session，不建立 bar、不回调
 TEST_F(DailyBarGuardTest, InvalidTimeIsDroppedAndCountedAsOutOfSession) {
-    const DzTime invalid_times[] = {-1,
-                                    -86400,
-                                    86400,
-                                    90000,
-                                    std::numeric_limits<DzTime>::min(),
-                                    std::numeric_limits<DzTime>::max()};
-    for (const DzTime invalid_time : invalid_times) {
-        SCOPED_TRACE(::testing::Message() << "time=" << invalid_time);
+    const dztrader::Time invalid_times[] = {dztrader::Time{-1},
+                                            dztrader::Time{-86400},
+                                            dztrader::Time{86400},
+                                            dztrader::Time{90000},
+                                            dztrader::Time{std::numeric_limits<int32_t>::min()},
+                                            dztrader::Time{std::numeric_limits<int32_t>::max()}};
+    for (const dztrader::Time invalid_time : invalid_times) {
+        // 非合法 Time 的格式化会抛（second()=-1 不在 0-59）；trace 直接打印线上秒数。
+        SCOPED_TRACE(::testing::Message() << "time=" << invalid_time.seconds_since_midnight());
         builder_.on_tick(
             make_daily_tick(invalid_time, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7));
         EXPECT_FALSE(builder_.has_current_bar());
@@ -103,9 +105,10 @@ TEST_F(DailyBarGuardTest, InvalidPriceBeforeFirstBarLeavesNoBar) {
 
 /// @brief 交易日非正：丢弃并计入 out_of_order，不建立 bar
 TEST_F(DailyBarGuardTest, NonPositiveTradingDayIsDroppedAsOutOfOrder) {
-    builder_.on_tick(make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7, 0));
     builder_.on_tick(
-        make_daily_tick(9 * 3600 + 10, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7, -3));
+        make_daily_tick(9 * 3600, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7, dztrader::Date{0}));
+    builder_.on_tick(make_daily_tick(9 * 3600 + 10, 100.0, 102.0, 99.0, 101.0, 1000, 101000.0, 7,
+                                     dztrader::Date{-3}));
 
     EXPECT_FALSE(builder_.has_current_bar());
     expect_stats(0, 2, 0);
@@ -116,8 +119,8 @@ TEST_F(DailyBarGuardTest, NonPositiveTradingDayIsDroppedAsOutOfOrder) {
 TEST_F(DailyBarGuardTest, RegressedTradingDayIsDroppedAsOutOfOrder) {
     const Bar reference = accepted_reference_bar();
 
-    builder_.on_tick(
-        make_daily_tick(11 * 3600, 90.0, 91.0, 89.0, 90.5, 1800, 187200.0, 10, TRADING_DAY - 1));
+    builder_.on_tick(make_daily_tick(11 * 3600, 90.0, 91.0, 89.0, 90.5, 1800, 187200.0, 10,
+                                     TRADING_DAY.add_days(-1)));
     expect_stats(0, 1, 0);
     ASSERT_TRUE(builder_.has_current_bar());
     expect_bar_equal(builder_.current_bar(), reference);
@@ -277,10 +280,10 @@ TEST_F(DailyBarGuardTest, ForwardTradingDayResetsCumulativeBasis) {
 
     // 新交易日、量额远小于旧日累计：若错误沿用旧日基准会被误判为 bad_volume
     builder_.on_tick(
-        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY + 1));
+        make_daily_tick(9 * 3600, 50.0, 51.0, 49.0, 50.5, 5, 505.0, 3, TRADING_DAY.add_days(1)));
     expect_stats(0, 0, 0);
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
     EXPECT_EQ(builder_.current_bar().volume, 5);
     EXPECT_DOUBLE_EQ(builder_.current_bar().turnover, 505.0);
     EXPECT_EQ(builder_.current_bar().cum_volume, 5);

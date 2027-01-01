@@ -26,10 +26,10 @@ struct TdOrderRecord {
     std::string strategy_id;
     std::string instrument_id;
     std::string exchange_id;
-    int direction = 0;        ///< DzDirection（-1/0/1）
-    int position_effect = 0;  ///< DzPositionEffect
-    int price_type = 0;       ///< DzPriceType
-    int status = 0;           ///< DzOrderStatus
+    int direction = 0;        ///< dztrader::Direction（-1/0/1）
+    int position_effect = 0;  ///< dztrader::PositionEffect
+    int price_type = 0;       ///< dztrader::PriceType
+    int status = 0;           ///< dztrader::OrderStatus
     double price = 0.0;
     int volume = 0;
     int volume_traded = 0;
@@ -48,8 +48,8 @@ struct TdTradeRecord {
     std::string strategy_id;
     std::string instrument_id;
     std::string exchange_id;
-    int direction = 0;        ///< DzDirection（-1/0/1）
-    int position_effect = 0;  ///< DzPositionEffect
+    int direction = 0;        ///< dztrader::Direction（-1/0/1）
+    int position_effect = 0;  ///< dztrader::PositionEffect
     double price = 0.0;
     int volume = 0;
     int time = 0;  ///< 距午夜秒数 0–86399
@@ -66,7 +66,7 @@ struct TdPositionRecord {
     std::string date;  ///< 该账户锚点日 "YYYYMMDD"（不是全局当前交易日）
     std::string instrument_id;
     std::string exchange_id;
-    int direction = 0;  ///< DzDirection（-1/0/1）
+    int direction = 0;  ///< dztrader::Direction（-1/0/1）
     int volume = 0;     ///< 总持仓（含今仓与昨仓）
     int frozen_volume = 0;
     int today_volume = 0;

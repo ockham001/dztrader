@@ -175,7 +175,7 @@ public:
     ///   1. event_writer_.prefetch_pages(check_pages) - master 自己写的页预热
     ///   2. event_writer_.prefetch_for_bytes(check_bytes) - 按字节预热
     ///   3. cleaner_->cleanup() + md 通道 cleanup - 清理旧页
-    ///   4. 广播 DZ_FRAME_PRELOAD_EVENT_SHM (通知子进程预加载 event 通道)
+    ///   4. 广播 dztrader::FRAME_PRELOAD_EVENT_SHM (通知子进程预加载 event 通道)
     void start_event_shm_maintenance(boost::asio::io_context& ioc);
 
     /// 重新调度 event 通道维护任务 (check_interval_min 变化时调用)
@@ -219,8 +219,8 @@ public:
     /// 推送当前策略控制台保留配置 (RTN_STRATEGY_CONSOLE_CONFIG, 无 instance_id)
     void report_strategy_console_config();
 
-    /// 推送全量策略逻辑持仓镜像 (DZ_FRAME_RTN_LOGICAL_POSITIONS, 无 instance_id, JSON ext 帧,
-    /// 契约 strategy「策略逻辑持仓镜像与同步」): 仅非零条目, 按 (strategy_id, account_id,
+    /// 推送全量策略逻辑持仓镜像 (dztrader::FRAME_RTN_LOGICAL_POSITIONS, 无 instance_id, JSON ext
+    /// 帧, 契约 strategy「策略逻辑持仓镜像与同步」): 仅非零条目, 按 (strategy_id, account_id,
     /// instrument_id) 升序, 空镜像 {"positions":[]}。启动初始化与 QUERY_FULL_SNAPSHOT 响应
     /// 经 report_full_snapshot() 调用; 不随 SET_LOGICAL_POSITION 增量逐条写出 (master 不重播)。
     void report_logical_positions();
@@ -233,12 +233,12 @@ public:
     /// 上报完整快照: 推送 master 自己的配置 (RTN_LOG_CONFIG + RTN_EVENT_SHM_CONFIG
     /// + RTN_STRATEGY_CONSOLE_CONFIG + RTN_LOGICAL_POSITIONS)
     /// + 遍历 supervisor_ 推送所有子进程的 ProcessStatus。
-    /// 由 main.cpp 启动时和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发。
+    /// 由 main.cpp 启动时和 dztrader::FRAME_QUERY_FULL_SNAPSHOT 帧触发。
     /// 与 mdctp 的 report_full_snapshot() 形成命名一致性。
     void report_full_snapshot();
 
-    /// 写 PROCESS_STATUS 扩展帧 DZ_FRAME_RTN_PROCESS_STATUS, 无 instance_id) 到 event channel +
-    /// notify subscribers。 master 在子进程状态变化时调用
+    /// 写 PROCESS_STATUS 扩展帧 dztrader::FRAME_RTN_PROCESS_STATUS, 无 instance_id) 到 event
+    /// channel + notify subscribers。 master 在子进程状态变化时调用
     /// (launch_child/on_child_exit/stop_single_child)。
     void write_process_status(const platform::ProcessStatus& status);
 
@@ -289,15 +289,15 @@ public:
     void remove_reader(std::string_view name);
 
     // ===== 行情通道读者注册（帧
-    // DZ_FRAME_REQUEST_MD_READER_REGISTER/DZ_FRAME_REQUEST_MD_READER_UNREGISTER,
+    // dztrader::FRAME_REQUEST_MD_READER_REGISTER/dztrader::FRAME_REQUEST_MD_READER_UNREGISTER,
     // 任意已注册进程发起, master 持权） =====
-    /// 处理 DZ_FRAME_REQUEST_MD_READER_REGISTER：校验 subscriber 为已注册进程
+    /// 处理 dztrader::FRAME_REQUEST_MD_READER_REGISTER：校验 subscriber 为已注册进程
     /// （任意类别，不限策略，契约 shm）与通道三条件（已配置 / 行情进程运行 /
     /// 已就绪），通过后 add_reader + 广播 UPDATE + 回 RTN_MD_READER_REGISTER(1015)
     /// 成功；失败回 RTN ok=false 且 message 必填。
     void handle_md_reader_register(const shm::FrameView& view);
 
-    /// 处理 DZ_FRAME_REQUEST_MD_READER_UNREGISTER：同身份校验，remove_reader
+    /// 处理 dztrader::FRAME_REQUEST_MD_READER_UNREGISTER：同身份校验，remove_reader
     /// （幂等）+ 广播 UPDATE + 回 RTN_MD_READER_UNREGISTER(1016)；
     /// 通道不存在/已关闭时幂等成功。
     void handle_md_reader_unregister(const shm::FrameView& view);
@@ -331,14 +331,14 @@ private:
     void handle_process_stop(const platform::ProcessControlReq& req);
     void handle_process_remove(const platform::ProcessControlReq& req);
     void handle_set_process_config(const shm::FrameView& view);
-    /// DZ_FRAME_REQUEST_STRATEGY_REGISTER 处理（无 instance_id，第一层）。
+    /// dztrader::FRAME_REQUEST_STRATEGY_REGISTER 处理（无 instance_id，第一层）。
     /// 校验策略条目、重名检查、registry+store 注册、按序推配置/状态/结果帧；
     /// 失败只回 RTN_STRATEGY_REGISTER ok=false，无其他副作用。
     void handle_strategy_register(const shm::FrameView& view);
-    /// DZ_FRAME_OUTPUT_UI / DZ_FRAME_UI_INPUT 处理（第一层，按扩展头 data_size 取载荷；
-    /// 校验边界后整段 UTF-8 清洗并纯内存入队，不在此线程执行 SQLite）。
+    /// dztrader::FRAME_OUTPUT_UI / dztrader::FRAME_UI_INPUT 处理（第一层，按扩展头 data_size
+    /// 取载荷； 校验边界后整段 UTF-8 清洗并纯内存入队，不在此线程执行 SQLite）。
     void handle_strategy_io_frame(const shm::FrameView& view);
-    /// DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG 处理（无 instance_id，第一层）：
+    /// dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG 处理（无 instance_id，第一层）：
     /// 校验全量四字段 → 原子持久化 → 更新内存 + 重排清理定时器 → 回全量新值；
     /// 非法/持久化失败 → 旧值保留 + 日志 + NOTIFY_UI 错误 + 回全量旧值。
     void handle_set_strategy_console_config(const shm::FrameView& view);
@@ -352,16 +352,16 @@ private:
     // ===== 账户状态镜像 (契约 account-status: master 兜底职责) =====
     void handle_account_status(const std::byte* frame);
     void handle_query_account_status(const std::byte* frame);
-    /// DZ_FRAME_SET_LOGICAL_POSITION 处理 (basic 帧, 无 instance_id, 第一层):
+    /// dztrader::FRAME_SET_LOGICAL_POSITION 处理 (basic 帧, 无 instance_id, 第一层):
     /// 校验长度与 strategy_id, 按共享纯逻辑更新策略逻辑持仓镜像; 不写任何重播增量帧
     /// (契约 strategy「策略逻辑持仓镜像与同步」)。
     void handle_logical_position_frame(const std::byte* frame);
-    /// DZ_FRAME_ACCOUNT_STATUS payload -> 独立缓冲 (帧指针在下一次 next_frame 后失效, 不外借)
-    /// td 网关名 -> 该网关管理的账户集 (DZ_FRAME_ACCOUNT_STATUS 非空 gateway_name 帧喂入;
-    /// gateway_name="" = 平台生成帧 (查询兜底/退出代推), 整帧不入镜像)
+    /// dztrader::FRAME_ACCOUNT_STATUS payload -> 独立缓冲 (帧指针在下一次 next_frame 后失效,
+    /// 不外借) td 网关名 -> 该网关管理的账户集 (dztrader::FRAME_ACCOUNT_STATUS 非空 gateway_name
+    /// 帧喂入; gateway_name="" = 平台生成帧 (查询兜底/退出代推), 整帧不入镜像)
     std::unordered_map<std::string, std::set<std::string>> td_account_mirror_;
 
-    /// master 策略逻辑持仓镜像 (唯一权威, 供 DZ_FRAME_RTN_LOGICAL_POSITIONS 全量回帧;
+    /// master 策略逻辑持仓镜像 (唯一权威, 供 dztrader::FRAME_RTN_LOGICAL_POSITIONS 全量回帧;
     /// 不持久化、无心跳; 策略进程停止/崩溃/移除时按策略清除全部条目)
     platform::LogicalPositionStore logical_positions_;
 

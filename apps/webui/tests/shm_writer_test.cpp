@@ -4,7 +4,7 @@
 
 #include <dztrader/core/this_process.h>
 #include <dztrader/core/core_struct.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/platform/process.h>
@@ -85,7 +85,7 @@ protected:
     }
 
     /// 取下一帧并断言类型；FrameView 在 reader_ 存活期间有效
-    std::optional<shm::FrameView> next_frame_view(DzFrameType expected_type) {
+    std::optional<shm::FrameView> next_frame_view(dztrader::FrameType expected_type) {
         auto* frame = reader_->next_frame();
         if (frame == nullptr) {
             ADD_FAILURE() << "no frame written";
@@ -122,19 +122,19 @@ TEST_F(WebuiShmWriterTest, WriteSetEventShmConfig) {
     };
     shm_writer_->write_set_event_shm_config(patch);
 
-    auto view = next_frame_view(DZ_FRAME_SET_EVENT_SHM_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_SET_EVENT_SHM_CONFIG);
     ASSERT_TRUE(view.has_value());
     EXPECT_EQ(parse_payload(*view), patch);
-    // 无 instance_id 帧: 使用 8B DzExtFrameHeader (而非 72B DzExtInstFrameHeader)。
+    // 无 instance_id 帧: 使用 8B dztrader::ExtFrameHeader (而非 72B dztrader::ExtInstFrameHeader)。
     // 注: 不能对 DzExtFrame 调用 ext_inst_id() 判空——它会按 72B 头解读 data_size+payload,
     //     恒非空; 正确判定是按帧大小区分两种扩展头布局
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                                       ((view->ext_payload_size() + 7) & ~7u));
 }
 
 TEST_F(WebuiShmWriterTest, WriteMdConnect) {
     ASSERT_TRUE(shm_writer_->write_md_connect("dzmd_ctp"));
-    auto view = next_frame_view(DZ_FRAME_REQUEST_MD_CONNECT);
+    auto view = next_frame_view(dztrader::FRAME_REQUEST_MD_CONNECT);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzmd_ctp");
     EXPECT_EQ(view->ext_inst_payload_size(), 0u);
@@ -142,7 +142,7 @@ TEST_F(WebuiShmWriterTest, WriteMdConnect) {
 
 TEST_F(WebuiShmWriterTest, WriteMdDisconnect) {
     ASSERT_TRUE(shm_writer_->write_md_disconnect("dzmd_ctp"));
-    auto view = next_frame_view(DZ_FRAME_REQUEST_MD_DISCONNECT);
+    auto view = next_frame_view(dztrader::FRAME_REQUEST_MD_DISCONNECT);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzmd_ctp");
     EXPECT_EQ(view->ext_inst_payload_size(), 0u);
@@ -156,7 +156,7 @@ TEST_F(WebuiShmWriterTest, WriteUiInputWritesExtInstFrameWithRawPayload) {
     content += "\xE4\xBD\xA0\xE5\xA5\xBD";  // UTF-8 "你好"
     ASSERT_TRUE(shm_writer_->write_ui_input("stg_demo", content));
 
-    auto view = next_frame_view(DZ_FRAME_UI_INPUT);
+    auto view = next_frame_view(dztrader::FRAME_UI_INPUT);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "stg_demo");
     EXPECT_EQ(view->ext_inst_header().data_size, static_cast<uint32_t>(content.size()));
@@ -165,7 +165,7 @@ TEST_F(WebuiShmWriterTest, WriteUiInputWritesExtInstFrameWithRawPayload) {
     EXPECT_EQ(std::string(payload, view->ext_inst_payload_size()), content);
     // ext_inst 帧布局：帧头 + 72B ext_inst 头 + 8 字节对齐 payload
     EXPECT_EQ(static_cast<std::size_t>(view->frame_size()),
-              sizeof(DzFrameHeader) + sizeof(DzExtInstFrameHeader) +
+              sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtInstFrameHeader) +
                   ((content.size() + 7) & ~std::size_t{7}));
 }
 
@@ -184,7 +184,7 @@ TEST_F(WebuiShmWriterTest, WriteUiInputEmptyStrategyIdReturnsFalseAndWritesNothi
 TEST_F(WebuiShmWriterTest, WriteProcessControl) {
     ASSERT_TRUE(shm_writer_->write_process_control(platform::ProcessAction::Start, "dzmd_ctp",
                                                    nlohmann::json{{"display_name", "CTP"}}));
-    auto view = next_frame_view(DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    auto view = next_frame_view(dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     ASSERT_TRUE(view.has_value());
     const auto req = parse_payload(*view).get<platform::ProcessControlReq>();
     EXPECT_EQ(req.action, platform::ProcessAction::Start);
@@ -195,7 +195,7 @@ TEST_F(WebuiShmWriterTest, WriteProcessControl) {
 
 TEST_F(WebuiShmWriterTest, WriteSetProcessConfig) {
     shm_writer_->write_set_process_config("dzmd_ctp", nlohmann::json{{"log_level", "debug"}});
-    auto view = next_frame_view(DZ_FRAME_SET_PROCESS_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_SET_PROCESS_CONFIG);
     ASSERT_TRUE(view.has_value());
     const auto req = parse_payload(*view).get<platform::SetProcessConfigReq>();
     EXPECT_EQ(req.target, "dzmd_ctp");
@@ -204,17 +204,17 @@ TEST_F(WebuiShmWriterTest, WriteSetProcessConfig) {
 
 TEST_F(WebuiShmWriterTest, WriteQueryAll) {
     shm_writer_->write_query_all();
-    auto view = next_frame_view(DZ_FRAME_QUERY_FULL_SNAPSHOT);
+    auto view = next_frame_view(dztrader::FRAME_QUERY_FULL_SNAPSHOT);
     ASSERT_TRUE(view.has_value());
     EXPECT_EQ(view->ext_payload_size(), 0u);
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader));
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader));
 }
 
 TEST_F(WebuiShmWriterTest, WriteMdSetConfig) {
     const nlohmann::json payload = {{"op", "set"},
                                     {"params", {{"brokers", nlohmann::json::array({"ctp"})}}}};
     shm_writer_->write_md_set_config("dzmd_ctp", payload);
-    auto view = next_frame_view(DZ_FRAME_SET_MD_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_SET_MD_CONFIG);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzmd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), payload);
@@ -225,7 +225,7 @@ TEST_F(WebuiShmWriterTest, WriteSetAutoLogin) {
         {"enabled", true},
         {"schedules", nlohmann::json::array({{{"time", "08:45"}, {"action", "login"}}})}};
     shm_writer_->write_set_auto_login("dzmd_ctp", payload);
-    auto view = next_frame_view(DZ_FRAME_SET_AUTO_LOGIN);
+    auto view = next_frame_view(dztrader::FRAME_SET_AUTO_LOGIN);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzmd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), payload);
@@ -235,7 +235,7 @@ TEST_F(WebuiShmWriterTest, WriteSetMdShmConfig) {
     const nlohmann::json payload = {{"page_size_mb", 2},
                                     {"preload_points", {{"08:45", {{"pages", 1}, {"bytes", 0}}}}}};
     shm_writer_->write_set_md_shm_config("dzmd_ctp", payload);
-    auto view = next_frame_view(DZ_FRAME_SET_MD_SHM_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_SET_MD_SHM_CONFIG);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzmd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), payload);
@@ -245,7 +245,7 @@ TEST_F(WebuiShmWriterTest, WriteSetSysmonConfig) {
     // 契约 sysmon §3：SET_SYSMON_CONFIG 定向到固定实例 dzsysmon，payload 为 merge patch 透传
     const nlohmann::json payload = {{"network", {{"hide_virtual", false}}}};
     shm_writer_->write_set_sysmon_config(payload);
-    auto view = next_frame_view(DZ_FRAME_SET_SYSMON_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_SET_SYSMON_CONFIG);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzsysmon");
     EXPECT_EQ(parse_inst_payload(*view), payload);
@@ -260,7 +260,7 @@ TEST_F(WebuiShmWriterTest, WriteSetSysmonConfigNullWriterWritesNothing) {
 TEST_F(WebuiShmWriterTest, WriteQuerySysmonClock) {
     // 契约 sysmon §1.1：形态 3 单向下行动作帧——定向到固定实例 dzsysmon、空 payload、无 RTN
     shm_writer_->write_query_sysmon_clock();
-    auto view = next_frame_view(DZ_FRAME_QUERY_SYSMON_CLOCK);
+    auto view = next_frame_view(dztrader::FRAME_QUERY_SYSMON_CLOCK);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dzsysmon");
     EXPECT_EQ(view->ext_inst_payload_size(), 0U);
@@ -277,7 +277,7 @@ TEST_F(WebuiShmWriterTest, WriteTdModifyConfig) {
     const nlohmann::json payload = {{"op", "AddAccount"},
                                     {"params", {{"account_id", "acc_a"}, {"enabled", true}}}};
     EXPECT_TRUE(shm_writer_->write_td_modify_config("dztd_ctp", payload));
-    auto view = next_frame_view(DZ_FRAME_TD_REQ_MODIFY_CONFIG);
+    auto view = next_frame_view(dztrader::FRAME_TD_REQ_MODIFY_CONFIG);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dztd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), payload);
@@ -297,7 +297,7 @@ TEST_F(WebuiShmWriterTest, WriteTdModifyConfigNullWriterReturnsFalse) {
 TEST_F(WebuiShmWriterTest, WriteTdConnectWritesAccountPayload) {
     // 契约 td-connection：定向到网关进程（instance_id = 网关名），账户身份在 payload。
     EXPECT_TRUE(shm_writer_->write_td_connect("dztd_ctp", "acc_a"));
-    auto view = next_frame_view(DZ_FRAME_TD_CONNECT);
+    auto view = next_frame_view(dztrader::FRAME_TD_CONNECT);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dztd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), (nlohmann::json{{"account_id", "acc_a"}}));
@@ -305,7 +305,7 @@ TEST_F(WebuiShmWriterTest, WriteTdConnectWritesAccountPayload) {
 
 TEST_F(WebuiShmWriterTest, WriteTdDisconnectWritesAccountPayload) {
     EXPECT_TRUE(shm_writer_->write_td_disconnect("dztd_ctp", "acc_a"));
-    auto view = next_frame_view(DZ_FRAME_TD_DISCONNECT);
+    auto view = next_frame_view(dztrader::FRAME_TD_DISCONNECT);
     ASSERT_TRUE(view.has_value());
     EXPECT_STREQ(view->ext_inst_id(), "dztd_ctp");
     EXPECT_EQ(parse_inst_payload(*view), (nlohmann::json{{"account_id", "acc_a"}}));
@@ -314,11 +314,11 @@ TEST_F(WebuiShmWriterTest, WriteTdDisconnectWritesAccountPayload) {
 TEST_F(WebuiShmWriterTest, WriteTdRefreshReqWritesJsonExtFrame) {
     // 契约 td-refresh：JSON ext 帧、无 instance_id，payload {account_id, request_id}。
     ASSERT_TRUE(shm_writer_->write_td_refresh_req("acc_a", 0));
-    auto view = next_frame_view(DZ_FRAME_TD_REFRESH_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_REFRESH_REQ);
     ASSERT_TRUE(view.has_value());
     EXPECT_EQ(parse_payload(*view), (nlohmann::json{{"account_id", "acc_a"}, {"request_id", 0}}));
-    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+    // 无 instance_id 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                                       ((view->ext_payload_size() + 7) & ~7u));
 }
 
@@ -344,65 +344,65 @@ TEST_F(WebuiShmWriterTest, WriteTdSessionNullWriterReturnsFalse) {
 }
 
 TEST_F(WebuiShmWriterTest, WriteTdOrderReqWritesBasicFramePayload) {
-    // 契约 td-order / rest §2.9.12：basic 帧（无 instance_id），payload = DzOrderReq。
-    DzOrderReq req{};
+    // 契约 td-order / rest §2.9.12：basic 帧（无 instance_id），payload = dztrader::OrderReq。
+    dztrader::OrderReq req{};
     req.order_id = 4242;
-    dztrader::copy_string(req.strategy_id, DZ_STRATEGY_ID_MANUAL, true);
+    dztrader::copy_string(req.strategy_id, dztrader::platform::STRATEGY_ID_MANUAL, true);
     dztrader::copy_string(req.account_id, "acc_a", true);
     dztrader::copy_string(req.instrument_id, "rb2601", true);
     req.price = 3512.5;
     req.volume = 2;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_CLOSE;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Close;
 
     ASSERT_TRUE(shm_writer_->write_td_order_req(req));
 
-    auto view = next_frame_view(DZ_FRAME_TD_ORDER_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_ORDER_REQ);
     ASSERT_TRUE(view.has_value());
-    // basic 帧：帧长恰为头 + 结构体（无 DzExtInstFrameHeader），payload 逐字段一致
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderReq));
-    const auto& payload = view->payload<DzOrderReq>();
+    // basic 帧：帧长恰为头 + 结构体（无 dztrader::ExtInstFrameHeader），payload 逐字段一致
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderReq));
+    const auto& payload = view->payload<dztrader::OrderReq>();
     EXPECT_EQ(payload.order_id, 4242);
-    EXPECT_STREQ(payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(payload.strategy_id, dztrader::platform::STRATEGY_ID_MANUAL);
     EXPECT_STREQ(payload.account_id, "acc_a");
     EXPECT_STREQ(payload.instrument_id, "rb2601");
     EXPECT_DOUBLE_EQ(payload.price, 3512.5);
     EXPECT_EQ(payload.volume, 2);
-    EXPECT_EQ(payload.direction, DZ_DIRECTION_SHORT);
-    EXPECT_EQ(payload.price_type, DZ_PRICE_LIMIT);
-    EXPECT_EQ(payload.position_effect, DZ_POSITION_EFFECT_CLOSE);
+    EXPECT_EQ(payload.direction, dztrader::Direction::Short);
+    EXPECT_EQ(payload.price_type, dztrader::PriceType::Limit);
+    EXPECT_EQ(payload.position_effect, dztrader::PositionEffect::Close);
 }
 
 TEST_F(WebuiShmWriterTest, WriteTdOrderReqNullWriterReturnsFalseAndWritesNothing) {
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     req.order_id = 1;
     EXPECT_FALSE(writer.write_td_order_req(req));
     EXPECT_EQ(reader_->next_frame(), nullptr);
 }
 
 TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqWritesBasicFramePayload) {
-    // 契约 td-order / rest §2.9.13：basic 帧（无 instance_id），payload = DzOrderCancelReq
+    // 契约 td-order / rest §2.9.13：basic 帧（无 instance_id），payload = dztrader::OrderCancelReq
     // （既有 order_id + 路由 account_id，不分配新编号）。
-    DzOrderCancelReq req{};
+    dztrader::OrderCancelReq req{};
     req.order_id = 4242;
     dztrader::copy_string(req.account_id, "acc_a", true);
 
     ASSERT_TRUE(shm_writer_->write_td_order_cancel_req(req));
 
-    auto view = next_frame_view(DZ_FRAME_TD_ORDER_CANCEL_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_ORDER_CANCEL_REQ);
     ASSERT_TRUE(view.has_value());
-    // basic 帧：帧长恰为头 + 结构体（无 DzExtInstFrameHeader），payload 逐字段一致
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderCancelReq));
-    const auto& payload = view->payload<DzOrderCancelReq>();
+    // basic 帧：帧长恰为头 + 结构体（无 dztrader::ExtInstFrameHeader），payload 逐字段一致
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderCancelReq));
+    const auto& payload = view->payload<dztrader::OrderCancelReq>();
     EXPECT_EQ(payload.order_id, 4242);
     EXPECT_STREQ(payload.account_id, "acc_a");
 }
 
 TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqNullWriterReturnsFalseAndWritesNothing) {
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
-    DzOrderCancelReq req{};
+    dztrader::OrderCancelReq req{};
     req.order_id = 1;
     EXPECT_FALSE(writer.write_td_order_cancel_req(req));
     EXPECT_EQ(reader_->next_frame(), nullptr);
@@ -411,7 +411,7 @@ TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqNullWriterReturnsFalseAndWritesN
 TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqWritesJsonExtFrame) {
     // 契约 td-account-ops / rest §2.9.18：JSON ext 帧、无 instance_id，payload =
     // PasswordUpdateReq（含 SHM 内明文传输的旧/新密码与 request_id）。
-    platform::DzPasswordUpdateReq req;
+    platform::PasswordUpdateReq req;
     req.account_id = "00001";
     req.password_type = "A";
     req.old_password = "old-secret-value";
@@ -421,10 +421,10 @@ TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqWritesJsonExtFrame) {
 
     ASSERT_TRUE(shm_writer_->write_td_password_update_req(req));
 
-    auto view = next_frame_view(DZ_FRAME_TD_PASSWORD_UPDATE_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_PASSWORD_UPDATE_REQ);
     ASSERT_TRUE(view.has_value());
-    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+    // 无 instance_id 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                                       ((view->ext_payload_size() + 7) & ~7u));
     const nlohmann::json payload = parse_payload(*view);
     // SHM 内密码明文是契约允许的；断言帧内容但**不把密码值写进失败消息/日志**——
@@ -448,7 +448,7 @@ TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqWritesJsonExtFrame) {
 TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqNullWriterReturnsFalse) {
     // 未就绪 writer（底层 MultiWriter 为空）：返回 false，且不写任何帧。
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
-    platform::DzPasswordUpdateReq req;
+    platform::PasswordUpdateReq req;
     req.account_id = "00001";
     req.password_type = "U";
     req.old_password = "old-secret-value";
@@ -462,7 +462,7 @@ TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqNullWriterReturnsFalse) {
 TEST_F(WebuiShmWriterTest, WriteTdTransferReqWritesJsonExtFrame) {
     // 契约 td-account-ops / rest §2.9.19：JSON ext 帧、无 instance_id，payload =
     // TransferReq（含 SHM 内明文传输的 bank_password / future_password 与 request_id）。
-    platform::DzTransferReq req;
+    platform::TransferReq req;
     req.account_id = "00001";
     req.trade_code = "202001";
     req.bank_id = "001";
@@ -476,10 +476,10 @@ TEST_F(WebuiShmWriterTest, WriteTdTransferReqWritesJsonExtFrame) {
 
     ASSERT_TRUE(shm_writer_->write_td_transfer_req(req));
 
-    auto view = next_frame_view(DZ_FRAME_TD_TRANSFER_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_TRANSFER_REQ);
     ASSERT_TRUE(view.has_value());
-    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+    // 无 instance_id 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                                       ((view->ext_payload_size() + 7) & ~7u));
     const nlohmann::json payload = parse_payload(*view);
     // SHM 内密码明文是契约允许的；断言帧内容但**不把密码值写进失败消息/日志**——
@@ -512,7 +512,7 @@ TEST_F(WebuiShmWriterTest, WriteTdTransferReqWritesJsonExtFrame) {
 TEST_F(WebuiShmWriterTest, WriteTdTransferReqNullWriterReturnsFalse) {
     // 未就绪 writer（底层 MultiWriter 为空）：返回 false，且不写任何帧。
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
-    platform::DzTransferReq req;
+    platform::TransferReq req;
     req.account_id = "00001";
     req.trade_code = "202001";
     req.bank_id = "001";
@@ -531,7 +531,7 @@ TEST_F(WebuiShmWriterTest, WriteTdTransferReqNullWriterReturnsFalse) {
 TEST_F(WebuiShmWriterTest, WriteTdBankBalanceReqWritesJsonExtFrame) {
     // 契约 td-account-ops / rest §2.9.21：JSON ext 帧、无 instance_id，payload =
     // BankBalanceReq（八字段；两密码只在 SHM 内明文传输，无金额/方向/币种之外的多余字段）。
-    platform::DzBankBalanceReq req;
+    platform::BankBalanceReq req;
     req.request_id = 42;
     req.account_id = "00001";
     req.bank_id = "001";
@@ -543,10 +543,10 @@ TEST_F(WebuiShmWriterTest, WriteTdBankBalanceReqWritesJsonExtFrame) {
 
     ASSERT_TRUE(shm_writer_->write_td_bank_balance_req(req));
 
-    auto view = next_frame_view(DZ_FRAME_TD_BANK_BALANCE_REQ);
+    auto view = next_frame_view(dztrader::FRAME_TD_BANK_BALANCE_REQ);
     ASSERT_TRUE(view.has_value());
-    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
-    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+    // 无 instance_id 帧：8B dztrader::ExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                                       ((view->ext_payload_size() + 7) & ~7u));
     const nlohmann::json payload = parse_payload(*view);
     // SHM 内密码明文是契约允许的；断言帧内容但**不把密码值写进失败消息/日志**——
@@ -579,7 +579,7 @@ TEST_F(WebuiShmWriterTest, WriteTdBankBalanceReqWritesJsonExtFrame) {
 TEST_F(WebuiShmWriterTest, WriteTdBankBalanceReqNullWriterReturnsFalse) {
     // 未就绪 writer（底层 MultiWriter 为空）：返回 false，且不写任何帧。
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
-    platform::DzBankBalanceReq req;
+    platform::BankBalanceReq req;
     req.request_id = 1;
     req.account_id = "00001";
     req.bank_id = "001";

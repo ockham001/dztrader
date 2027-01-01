@@ -58,7 +58,7 @@ void EventMonitor::stop() {
     }
 }
 
-void EventMonitor::schedule_event_shm_preload(const DzShmPreload& params) {
+void EventMonitor::schedule_event_shm_preload(const dztrader::ShmPreload& params) {
     // api-only 模式(通道缺失)无可维护对象, 直接跳过
     if (!reader_) {
         return;

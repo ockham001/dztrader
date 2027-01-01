@@ -91,9 +91,10 @@ ReportFilter ReportFilter::load(const std::vector<OrderRecord>& orders,
             for (const OrderLegRecord& leg_ext : o.legs) {
                 // 数组元素里的 effect 永远是真实开平；AUTO 视为损坏数据，回落父单语义。
                 f.add_leg_slot(parent, std::string(leg_ext.order_ref),
-                               leg_ext.position_effect == DZ_POSITION_EFFECT_AUTO
-                                   ? static_cast<DzPositionEffect>(o.base.position_effect)
-                                   : static_cast<DzPositionEffect>(leg_ext.position_effect),
+                               static_cast<dztrader::PositionEffect>(leg_ext.position_effect) ==
+                                       dztrader::PositionEffect::Auto
+                                   ? o.base.position_effect
+                                   : static_cast<dztrader::PositionEffect>(leg_ext.position_effect),
                                leg_ext.volume, leg_row_from_ext(o, leg_ext),
                                /*has_report=*/true);
             }
@@ -129,8 +130,8 @@ OrderRecord ReportFilter::leg_row_from_ext(const OrderRecord& parent, const Orde
     row.leg_position_effect = leg.position_effect;
     row.base.volume = leg.volume;
     row.base.volume_traded = leg.volume_traded;
-    row.base.status = leg.status;
-    row.base.time = static_cast<DzTime>(leg.time);
+    row.base.status = static_cast<dztrader::OrderStatus>(leg.status);
+    row.base.time = dztrader::Time{static_cast<int32_t>(leg.time)};
     // 聚合行的派生列不属于 leg 事实：均价归父单（`OrderTradeAvgTracker` 重建），
     // seq 由调用方分配。
     row.base.avg_price = 0.0;
@@ -143,7 +144,7 @@ OrderRecord ReportFilter::leg_row_from_ext(const OrderRecord& parent, const Orde
 
 void ReportFilter::add_leg_slot(ParentEntry& parent,
                                 const std::string& order_ref,
-                                DzPositionEffect position_effect,
+                                dztrader::PositionEffect position_effect,
                                 int32_t planned_volume,
                                 const OrderRecord& report,
                                 bool has_report) {
@@ -221,14 +222,14 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     // 保留全部聚合与回报派生事实。整行覆盖会把已经聚合出来的进度、主 leg 定位、错误与
     // 时间等事实清掉——即使父单还没有 leg 槽（如本地拒单父单）也不能把 status/volume_traded
     // 冲掉。
-    const DzOrderStatus kept_status = entry.row.base.status;
-    const DzVolume kept_traded = entry.row.base.volume_traded;
+    const dztrader::OrderStatus kept_status = entry.row.base.status;
+    const dztrader::Volume kept_traded = entry.row.base.volume_traded;
     const uint64_t kept_seq = entry.row.base.seq;
     const double kept_avg = entry.row.base.avg_price;
     const int64_t kept_update_time = entry.row.update_time;
     const int64_t kept_insert_time = entry.row.insert_time;
     const std::int32_t kept_canceled = entry.row.volume_canceled;
-    const DzTime kept_time = entry.row.base.time;
+    const dztrader::Time kept_time = entry.row.base.time;
     const std::string kept_order_ref(entry.row.order_ref);
     const std::string kept_external_order_id(entry.row.external_order_id);
     const std::int32_t kept_front_id = entry.row.front_id;
@@ -363,13 +364,13 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
         } else {
             // 计划中但尚未回报：按「提交中、零成交」参与聚合。这条是父单聚合的正确性关键——
             // 少了它，3 leg 里只回第 1 个且全成时父单会立刻 ALL_TRADED。
-            state.status = DZ_ORDER_SUBMITTING;
+            state.status = dztrader::OrderStatus::Submitting;
             state.volume_traded = 0;
         }
         states.push_back(state);
     }
     parent.row.base.status = aggregate_parent_status(parent.row.base.status, states);
-    parent.row.base.volume_traded = static_cast<DzVolume>(sum_leg_volume_traded(states));
+    parent.row.base.volume_traded = static_cast<dztrader::Volume>(sum_leg_volume_traded(states));
 
     // 父单行的**主 leg 柜台标识**（`order_ref` / `order_sys_id`，落 `orders.ext` 的既有单值键）。
     //
@@ -406,7 +407,7 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
     // 多 leg 时一个标量装不下 N 个 leg 的开平 —— 此时取主 leg（`orders.ext.order_ref`
     // 单值键所指的那条，即第一个已回报的 leg）。**完整的 per-leg 开平在 `orders.ext.legs`
     // 数组中**（#583），本单值键只是老读端的兼容回落。
-    parent.row.leg_position_effect = DZ_POSITION_EFFECT_AUTO;
+    parent.row.leg_position_effect = static_cast<int8_t>(dztrader::PositionEffect::Auto);
     for (const LegSlot& slot : parent.legs) {
         if (slot.has_report) {
             parent.row.leg_position_effect = static_cast<std::int8_t>(slot.report.leg_effect());
@@ -457,13 +458,13 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
             copy_into(leg.external_order_id, std::string(slot.report.external_order_id));
             // 存**真实开平**（不是父单语义）：重启后的冻结重建按 leg 开平判定。
             leg.position_effect = static_cast<int8_t>(slot.report.leg_effect());
-            leg.status = slot.report.base.status;
+            leg.status = static_cast<int8_t>(slot.report.base.status);
             // 回报的实发量优先（柜台可能部分接受），与聚合的 Σ leg 委托量同源。
             leg.volume =
                 slot.report.base.volume > 0 ? slot.report.base.volume : slot.planned_volume;
             leg.volume_traded = slot.report.base.volume_traded;
             leg.volume_canceled = slot.report.volume_canceled;
-            leg.time = slot.report.base.time;
+            leg.time = slot.report.base.time.seconds_since_midnight();
             leg.insert_time = slot.report.insert_time;
             leg.update_time = slot.report.update_time;
             // #810: 该 leg 的柜台会话坐标（重启后映射键的会话维度来源）。
@@ -473,7 +474,7 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
             // 计划中但尚未回报：落 `SUBMITTING` + 计划量 —— 重启后它同样要占冻结、可撤
             // （方式 B 需要会话三元组；重启后三元组失效，但 CTP 重放很快会补上回报）。
             leg.position_effect = static_cast<int8_t>(slot.position_effect);
-            leg.status = DZ_ORDER_SUBMITTING;
+            leg.status = static_cast<int8_t>(dztrader::OrderStatus::Submitting);
             leg.volume = slot.planned_volume;
         }
         parent.row.legs.push_back(leg);
@@ -521,9 +522,9 @@ const OrderRecord& ReportFilter::accept_leg_report(const OrderRecord& rec, uint6
     if (parent.row.base.account_id[0] == '\0') {
         // `base` 里的定长 char 数组逐字段拷贝；`volume`/`volume_traded`/`status`/`avg_price`/
         // `seq` 由本类维护，不从这里拿。
-        const DzOrderStatus kept_status = parent.row.base.status;
-        const DzVolume kept_volume = parent.row.base.volume;
-        const DzVolume kept_traded = parent.row.base.volume_traded;
+        const dztrader::OrderStatus kept_status = parent.row.base.status;
+        const dztrader::Volume kept_volume = parent.row.base.volume;
+        const dztrader::Volume kept_traded = parent.row.base.volume_traded;
         const double kept_avg = parent.row.base.avg_price;
         const uint64_t kept_seq = parent.row.base.seq;
         parent.row.base = rec.base;
@@ -628,11 +629,11 @@ void ReportFilter::note_latest_parent(const OrderRecord& row) {
     has_order_ = true;
 }
 
-const DzOrderReport* ReportFilter::find_latest_order() const noexcept {
+const dztrader::OrderReport* ReportFilter::find_latest_order() const noexcept {
     return has_order_ ? &latest_order_ : nullptr;
 }
 
-const DzTradeReport* ReportFilter::find_latest_trade() const noexcept {
+const dztrader::TradeReport* ReportFilter::find_latest_trade() const noexcept {
     return has_trade_ ? &latest_trade_ : nullptr;
 }
 
@@ -644,7 +645,7 @@ std::vector<OrderRecord> ReportFilter::active_orders(int32_t trading_day) const 
                 continue;
             }
             OrderRecord leg = slot.has_report ? slot.report : synthesize_leg_row(entry, slot);
-            if (leg.base.date != trading_day) {
+            if (leg.base.date != dztrader::Date{trading_day}) {
                 continue;
             }
             result.push_back(std::move(leg));
@@ -659,7 +660,7 @@ std::vector<int64_t> ReportFilter::parents_in_batch_cancel_scope(
     for (const auto& [id, entry] : parents_) {
         // 父单级先过合约与交易日：两条都是父单聚合行的字段（leg 骨架取自父单，因此不必
         // 逐 leg 比）。交易日不符的行是跨日残留，不属于本日批量撤单的范围。
-        if (entry.row.base.date != trading_day) {
+        if (entry.row.base.date != dztrader::Date{trading_day}) {
             continue;
         }
         if (!instrument_id.empty() && instrument_id != entry.row.base.instrument_id) {
@@ -724,7 +725,7 @@ OrderRecord ReportFilter::synthesize_leg_row(const ParentEntry& parent, const Le
     row.leg_position_effect = static_cast<std::int8_t>(slot.position_effect);
     row.base.volume = slot.planned_volume;
     row.base.volume_traded = 0;
-    row.base.status = DZ_ORDER_SUBMITTING;
+    row.base.status = dztrader::OrderStatus::Submitting;
     row.base.avg_price = 0.0;
     row.base.seq = 0;
     row.volume_canceled = 0;

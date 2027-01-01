@@ -38,7 +38,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
 #include <dztrader/platform/process.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -167,17 +167,19 @@ protected:
     /// 从真通道读第一帧 `TD_ORDER_CANCEL_REQ` 并解码 payload（basic 帧，无 instance_id）。
     struct CapturedCancel {
         bool found = false;
-        DzOrderCancelReq payload{};
+        dztrader::OrderCancelReq payload{};
     };
     CapturedCancel capture_cancel_frame() {
         CapturedCancel out;
         while (const auto* raw = shm_.reader->next_frame()) {
             const shm::FrameView view(raw);
-            if (view.type() != DZ_FRAME_TD_ORDER_CANCEL_REQ) {
+            if (view.type() != dztrader::FRAME_TD_ORDER_CANCEL_REQ) {
                 continue;
             }
-            EXPECT_GE(view.frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderCancelReq));
-            std::memcpy(&out.payload, &view.payload<DzOrderCancelReq>(), sizeof(DzOrderCancelReq));
+            EXPECT_GE(view.frame_size(),
+                      sizeof(dztrader::FrameHeader) + sizeof(dztrader::OrderCancelReq));
+            std::memcpy(&out.payload, &view.payload<dztrader::OrderCancelReq>(),
+                        sizeof(dztrader::OrderCancelReq));
             out.found = true;
             break;
         }
@@ -198,7 +200,8 @@ TEST_F(TdCancelOrderControllerTest, DispatchesCancelFrameAndReturnsOk) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_TRUE(parse_body(resp).at("ok").get<bool>());
 
-    // 契约 td-order：basic 帧，payload = DzOrderCancelReq（既有 order_id + 路由 account_id）。
+    // 契约 td-order：basic 帧，payload = dztrader::OrderCancelReq（既有 order_id + 路由
+    // account_id）。
     const auto frame = capture_cancel_frame();
     ASSERT_TRUE(frame.found);
     EXPECT_EQ(frame.payload.order_id, 4242);
@@ -290,10 +293,10 @@ TEST_F(TdCancelOrderControllerTest, NonObjectBodyReturns400) {
 TEST_F(TdCancelOrderControllerTest, MissingOrEmptyAccountIdReturns400) {
     prime_ready_account();
     const nlohmann::json bodies[] = {
-        nlohmann::json::object(),                                               // 缺 account_id
-        nlohmann::json{{"account_id", ""}},                                     // 空串
-        nlohmann::json{{"account_id", 42}},                                     // 类型不符
-        nlohmann::json{{"account_id", std::string(sizeof(DzAccountId), 'x')}},  // 超长
+        nlohmann::json::object(),            // 缺 account_id
+        nlohmann::json{{"account_id", ""}},  // 空串
+        nlohmann::json{{"account_id", 42}},  // 类型不符
+        nlohmann::json{{"account_id", std::string(sizeof(dztrader::AccountId), 'x')}},  // 超长
     };
     for (const auto& body : bodies) {
         auto resp = invoke(req_with_body("admin", body), "4242");

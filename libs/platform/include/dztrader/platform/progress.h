@@ -10,7 +10,7 @@
 
 namespace dztrader::platform {
 
-/// 进度推送器。绑定 source + writer，封装 DZ_FRAME_RTN_PROGRESS 帧。
+/// 进度推送器。绑定 source + writer，封装 dztrader::FRAME_RTN_PROGRESS 帧。
 ///
 /// 与 LogConfig/AutoLoginConfig 一致：内部持有 json 镜像，rtn 推送全量镜像。
 /// 与 LogConfig/AutoLoginConfig 的差异：无 SET、无持久化、无文件 IO（纯推送）。
@@ -61,7 +61,7 @@ public:
 
     /// 推送 RTN_PROGRESS 帧（始终全量当前镜像）。
     /// rtn 的时机和次数完全由外部控制，类内部不自动调用本方法。
-    void rtn() { write_ext_inst_json_obj(writer_, DZ_FRAME_RTN_PROGRESS, source_, cfg_); }
+    void rtn() { write_ext_inst_json_obj(writer_, dztrader::FRAME_RTN_PROGRESS, source_, cfg_); }
 
     /// 只读访问当前配置镜像（快照上报时判断是否有活跃进度用）。
     const nlohmann::json& config() const noexcept { return cfg_; }

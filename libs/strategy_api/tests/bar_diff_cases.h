@@ -62,7 +62,7 @@ inline void expect_stats_match(const dztrader::bar::BarBuilderStats& stats,
  * @param period_sec 周期秒数
  * @param scale 规模参数
  */
-inline void run_intraday_clean_case(const dztrader::bar::TradingSessionTable& table,
+inline void run_intraday_clean_case(const dztrader::TradingSessionTable& table,
                                     int32_t period_sec,
                                     const DiffScale& scale) {
     const std::string scenario = "intraday_clean seed=" + std::to_string(scale.seed) +
@@ -77,13 +77,13 @@ inline void run_intraday_clean_case(const dztrader::bar::TradingSessionTable& ta
         << "clean stream must be fully accepted | scenario=" << scenario;
     ASSERT_EQ(stream.bad_volume, 0U)
         << "clean stream must be fully accepted | scenario=" << scenario;
-    const std::vector<DzTick> ticks = stream.accepted_ticks();
+    const std::vector<dztrader::Tick> ticks = stream.accepted_ticks();
     ASSERT_FALSE(ticks.empty()) << "clean stream is empty | scenario=" << scenario;
 
     LegacyBarOracle oracle(table, period_sec);
     RecordingSink sink;
     dztrader::bar::IntradayBarBuilder<RecordingSink> builder(table, period_sec, sink);
-    for (const DzTick& tick : ticks) {
+    for (const dztrader::Tick& tick : ticks) {
         oracle.on_tick(tick);
         builder.on_tick(tick);
     }
@@ -97,7 +97,7 @@ inline void run_intraday_clean_case(const dztrader::bar::TradingSessionTable& ta
  * 守卫 tick 只喂 builder；oracle 只收 `None` 的 tick。三类计数同时断言 > 0（防生成器退化后
  * 守卫断言空转）且与 builder.stats() 精确相等。
  */
-inline void run_intraday_guarded_case(const dztrader::bar::TradingSessionTable& table,
+inline void run_intraday_guarded_case(const dztrader::TradingSessionTable& table,
                                       int32_t period_sec,
                                       const DiffScale& scale) {
     const std::string scenario = "intraday_guarded seed=" + std::to_string(scale.seed) +
@@ -131,7 +131,7 @@ inline void run_intraday_guarded_case(const dztrader::bar::TradingSessionTable& 
  * @param period_sec 周期秒数
  * @param scale 规模参数
  */
-inline void run_intraday_auction_case(const dztrader::bar::TradingSessionTable& table,
+inline void run_intraday_auction_case(const dztrader::TradingSessionTable& table,
                                       int32_t period_sec,
                                       const DiffScale& scale) {
     const std::string scenario =
@@ -146,13 +146,13 @@ inline void run_intraday_auction_case(const dztrader::bar::TradingSessionTable& 
         << "auction stream must be fully accepted | scenario=" << scenario;
     ASSERT_EQ(stream.bad_volume, 0U)
         << "auction stream must be fully accepted | scenario=" << scenario;
-    const std::vector<DzTick> ticks = stream.accepted_ticks();
+    const std::vector<dztrader::Tick> ticks = stream.accepted_ticks();
     ASSERT_FALSE(ticks.empty()) << "auction stream is empty | scenario=" << scenario;
 
     LegacyBarOracle oracle(table, period_sec);
     RecordingSink sink;
     dztrader::bar::IntradayBarBuilder<RecordingSink> builder(table, period_sec, sink);
-    for (const DzTick& tick : ticks) {
+    for (const dztrader::Tick& tick : ticks) {
         oracle.on_tick(tick);
         builder.on_tick(tick);
     }
@@ -165,7 +165,7 @@ inline void run_intraday_auction_case(const dztrader::bar::TradingSessionTable& 
  * @param table 交易小节表
  * @param period_sec 周期秒数
  */
-inline void run_intraday_edge_case(const dztrader::bar::TradingSessionTable& table,
+inline void run_intraday_edge_case(const dztrader::TradingSessionTable& table,
                                    int32_t period_sec,
                                    int32_t trading_days) {
     const std::string scenario = "intraday_edge sessions=" + std::to_string(table.session_count) +
@@ -201,13 +201,13 @@ inline void run_daily_clean_case(const DiffScale& scale) {
         << "clean daily stream must be fully accepted | scenario=" << scenario;
     ASSERT_EQ(stream.bad_volume, 0U)
         << "clean daily stream must be fully accepted | scenario=" << scenario;
-    const std::vector<DzTick> ticks = stream.accepted_ticks();
+    const std::vector<dztrader::Tick> ticks = stream.accepted_ticks();
     ASSERT_FALSE(ticks.empty()) << "clean daily stream is empty | scenario=" << scenario;
 
     LegacyDailyBarOracle oracle;
     RecordingSink sink;
     dztrader::bar::DailyBarBuilder<RecordingSink> builder(sink);
-    for (const DzTick& tick : ticks) {
+    for (const dztrader::Tick& tick : ticks) {
         oracle.on_tick(tick);
         builder.on_tick(tick);
     }
@@ -246,13 +246,13 @@ inline void run_daily_guarded_case(const DiffScale& scale) {
 
 /// @brief 人工混合场景流的一笔 tick（字面量表的一行；expect != None 的 tick 不喂 oracle）
 struct HandTick {
-    DzDate day;                        ///< 交易日
-    DzTime clock;                      ///< 墙钟秒
-    double price;                      ///< last_price
-    DzVolume volume;                   ///< 当日累计成交量
-    double turnover;                   ///< 当日累计成交额
-    DzLargeVolume open_interest;       ///< 持仓量
-    DiffDrop expect = DiffDrop::None;  ///< 期望归宿
+    dztrader::Date day;                   ///< 交易日
+    dztrader::Time clock;                 ///< 墙钟秒
+    double price;                         ///< last_price
+    dztrader::Volume volume;              ///< 当日累计成交量
+    double turnover;                      ///< 当日累计成交额
+    dztrader::LargeVolume open_interest;  ///< 持仓量
+    DiffDrop expect = DiffDrop::None;     ///< 期望归宿
 };
 
 /**
@@ -269,24 +269,24 @@ struct HandTick {
  * 返回值同时给出期望丢弃计数（与 builder.stats() 精确比对）。
  */
 inline DiffStream make_handcrafted_stream() {
-    constexpr DzDate DAY1 = TRADING_DAY;
-    constexpr DzDate DAY2 = TRADING_DAY + 1;
-    constexpr DzTime CLOCK_20_59_10 = 20 * 3600 + 59 * 60 + 10;
-    constexpr DzTime CLOCK_20_59_40 = 20 * 3600 + 59 * 60 + 40;
-    constexpr DzTime CLOCK_21_00_00 = 21 * 3600;
-    constexpr DzTime CLOCK_21_04_59 = 21 * 3600 + 4 * 60 + 59;
-    constexpr DzTime CLOCK_22_00_00 = 22 * 3600;
-    constexpr DzTime CLOCK_23_00_00 = 23 * 3600;
-    constexpr DzTime CLOCK_02_30_00 = 2 * 3600 + 30 * 60;
-    constexpr DzTime CLOCK_09_29_20 = 9 * 3600 + 29 * 60 + 20;
-    constexpr DzTime CLOCK_09_30_00 = 9 * 3600 + 30 * 60;
-    constexpr DzTime CLOCK_10_00_00 = 10 * 3600;
-    constexpr DzTime CLOCK_10_15_00 = 10 * 3600 + 15 * 60;
-    constexpr DzTime CLOCK_12_00_00 = 12 * 3600;
-    constexpr DzTime CLOCK_13_00_00 = 13 * 3600;
-    constexpr DzTime CLOCK_15_00_00 = 15 * 3600;
+    constexpr dztrader::Date DAY1 = TRADING_DAY;
+    constexpr dztrader::Date DAY2 = TRADING_DAY.add_days(1);
+    constexpr dztrader::Time CLOCK_20_59_10{20 * 3600 + 59 * 60 + 10};
+    constexpr dztrader::Time CLOCK_20_59_40{20 * 3600 + 59 * 60 + 40};
+    constexpr dztrader::Time CLOCK_21_00_00{21 * 3600};
+    constexpr dztrader::Time CLOCK_21_04_59{21 * 3600 + 4 * 60 + 59};
+    constexpr dztrader::Time CLOCK_22_00_00{22 * 3600};
+    constexpr dztrader::Time CLOCK_23_00_00{23 * 3600};
+    constexpr dztrader::Time CLOCK_02_30_00{2 * 3600 + 30 * 60};
+    constexpr dztrader::Time CLOCK_09_29_20{9 * 3600 + 29 * 60 + 20};
+    constexpr dztrader::Time CLOCK_09_30_00{9 * 3600 + 30 * 60};
+    constexpr dztrader::Time CLOCK_10_00_00{10 * 3600};
+    constexpr dztrader::Time CLOCK_10_15_00{10 * 3600 + 15 * 60};
+    constexpr dztrader::Time CLOCK_12_00_00{12 * 3600};
+    constexpr dztrader::Time CLOCK_13_00_00{13 * 3600};
+    constexpr dztrader::Time CLOCK_15_00_00{15 * 3600};
     /// DAY2 的乱序 tick：比前一笔（23:00）更早的 22:00
-    constexpr DzTime CLOCK_OOO_22_00_00 = 22 * 3600;
+    constexpr dztrader::Time CLOCK_OOO_22_00_00{22 * 3600};
 
     const std::array<HandTick, 20> hand_ticks = {{
         // DAY1 夜盘开盘竞价（窗口 20:59:00–20:59:59）——竞价场景
@@ -345,8 +345,7 @@ inline DiffStream make_handcrafted_stream() {
  * @param table 含可表达 Open 竞价窗口的多小节表
  * @param period_sec 周期秒数
  */
-inline void run_handcrafted_case(const dztrader::bar::TradingSessionTable& table,
-                                 int32_t period_sec) {
+inline void run_handcrafted_case(const dztrader::TradingSessionTable& table, int32_t period_sec) {
     const DiffStream stream = make_handcrafted_stream();
     // 六类人工场景必须都在流里出现，否则用例退化为「只测干净路径」
     ASSERT_GT(stream.out_of_session, 0U) << "handcrafted stream lost out_of_session cases";

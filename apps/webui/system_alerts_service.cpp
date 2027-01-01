@@ -538,22 +538,22 @@ void SystemAlertsService::evaluate_now() {
     dispatch_level_transition(options_, "stg", evaluation.stg, now_sec, previous_stg_level_);
 }
 
-bool is_system_alerts_trigger_frame(DzFrameType type) {
+bool is_system_alerts_trigger_frame(dztrader::FrameType type) {
     switch (type) {
-        case DZ_FRAME_ORDER_REPORT:
-        case DZ_FRAME_TRADE_REPORT:
-        case DZ_FRAME_POSITION_INFO:
-        case DZ_FRAME_TRADING_ACCOUNT:
-        case DZ_FRAME_ACCOUNT_STATUS:
-        case DZ_FRAME_SET_LOGICAL_POSITION:
-        case DZ_FRAME_RTN_LOGICAL_POSITIONS:
-        case DZ_FRAME_RTN_PROCESS_CONFIG:
-        case DZ_FRAME_RTN_PROCESS_STATUS:
-        case DZ_FRAME_RTN_AUTO_LOGIN:
-        case DZ_FRAME_RTN_MD_STATUS:
-        case DZ_FRAME_RTN_PROGRESS:
-        case DZ_FRAME_TD_RTN_CONFIG:
-        case DZ_FRAME_TD_RTN_STATUS:
+        case dztrader::FRAME_ORDER_REPORT:
+        case dztrader::FRAME_TRADE_REPORT:
+        case dztrader::FRAME_POSITION_INFO:
+        case dztrader::FRAME_TRADING_ACCOUNT:
+        case dztrader::FRAME_ACCOUNT_STATUS:
+        case dztrader::FRAME_SET_LOGICAL_POSITION:
+        case dztrader::FRAME_RTN_LOGICAL_POSITIONS:
+        case dztrader::FRAME_RTN_PROCESS_CONFIG:
+        case dztrader::FRAME_RTN_PROCESS_STATUS:
+        case dztrader::FRAME_RTN_AUTO_LOGIN:
+        case dztrader::FRAME_RTN_MD_STATUS:
+        case dztrader::FRAME_RTN_PROGRESS:
+        case dztrader::FRAME_TD_RTN_CONFIG:
+        case dztrader::FRAME_TD_RTN_STATUS:
             return true;
         default:
             return false;
@@ -565,7 +565,7 @@ void register_system_alerts_triggers(FrameRouter& router,
     if (!service) {
         return;
     }
-    router.add_observer([poster = router.poster(), service](DzFrameType type) {
+    router.add_observer([poster = router.poster(), service](dztrader::FrameType type) {
         if (!is_system_alerts_trigger_frame(type)) {
             return;
         }

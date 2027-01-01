@@ -41,8 +41,8 @@ std::int64_t normalize_price_ticks(double price, double price_tick) noexcept {
 }
 
 ComplianceOrderKey make_compliance_key(std::string_view instrument_id,
-                                       DzDirection direction,
-                                       DzVolume volume,
+                                       dztrader::Direction direction,
+                                       dztrader::Volume volume,
                                        double price,
                                        double price_tick) {
     return ComplianceOrderKey{
@@ -128,7 +128,7 @@ std::vector<ComplianceAlert> ComplianceStats::on_order_sent(const ComplianceOrde
     return check_crossings();
 }
 
-std::vector<ComplianceAlert> ComplianceStats::on_cancel_sent(DzOrderId order_id,
+std::vector<ComplianceAlert> ComplianceStats::on_cancel_sent(dztrader::OrderId order_id,
                                                              std::int32_t legs_sent) {
     if (legs_sent <= 0) {
         return {};  // 没有报文出去：不是「撤单笔数」，也不做重复判定
@@ -148,7 +148,7 @@ std::vector<ComplianceAlert> ComplianceStats::on_cancel_sent(DzOrderId order_id,
     return check_crossings();
 }
 
-void ComplianceStats::remember_cancel_key(DzOrderId order_id, ComplianceOrderKey key) {
+void ComplianceStats::remember_cancel_key(dztrader::OrderId order_id, ComplianceOrderKey key) {
     cancel_key_by_order_[order_id] = std::move(key);
 }
 

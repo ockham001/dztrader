@@ -1,8 +1,8 @@
 # 帧契约：自动登录/登出排程
 
-本文件覆盖 `DZ_FRAME_SET_AUTO_LOGIN`、`DZ_FRAME_RTN_AUTO_LOGIN` 两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_SET_AUTO_LOGIN`、`dztrader::FRAME_RTN_AUTO_LOGIN` 两个帧。总则见《帧契约：通用规则》。
 
-两帧均使用 `DzExtInstFrameHeader` 扩展头：SET 的 `instance_id` 为目标网关进程名，RTN 的 `instance_id` 为来源网关进程名（如 `"dzmd_ctp"`）。
+两帧均使用 `dztrader::ExtInstFrameHeader` 扩展头：SET 的 `instance_id` 为目标网关进程名，RTN 的 `instance_id` 为来源网关进程名（如 `"dzmd_ctp"`）。
 
 类型层真相源：`libs/platform/include/dztrader/platform/auto_login.h`（`AutoLoginConfig`，校验/合并/持久化唯一真相源）。
 
@@ -47,7 +47,7 @@
 
 ---
 
-## DZ_FRAME_SET_AUTO_LOGIN
+## dztrader::FRAME_SET_AUTO_LOGIN
 
 **语义**：设置目标网关的自动登录/登出排程（RFC 7386 增量更新）
 **数据流**：形态 1（总则 §4.2）——dzweb → 目标网关（帧头 `instance_id` = 目标行情进程名）；前端入口 `PUT /api/market-sources/{id}/auto-login`（契约 rest）；响应帧 `RTN_AUTO_LOGIN` → 镜像 `auto_login` 域 → WS 消息 `auto_login`
@@ -75,7 +75,7 @@
 
 ---
 
-## DZ_FRAME_RTN_AUTO_LOGIN
+## dztrader::FRAME_RTN_AUTO_LOGIN
 
 **语义**：上报当前自动登录/登出排程
 **数据流**：形态 4（总则 §4.2）——目标网关（帧头 `instance_id` = 来源）→ dzweb；无前端入口；镜像 `auto_login` 域 → WS 消息 `auto_login`（dzweb 读取先校验，非法忽略）

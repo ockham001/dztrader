@@ -5,7 +5,7 @@
 
 #include <dztrader/core/exception.h>
 #include <dztrader/db/types.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <string>
 #include <vector>
@@ -21,13 +21,13 @@ namespace {
 using db::ValueType;
 
 template <typename Call>
-DzErrorCode code_of(Call&& call) {
+dztrader::ErrorCode code_of(Call&& call) {
     try {
         call();
     } catch (const dztrader::Exception& e) {
         return e.code();
     }
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
 db::ResourceSchema probe_schema() {
@@ -50,7 +50,7 @@ TEST(MysqlSqlTest, ColumnTypeMapping) {
     EXPECT_EQ(internal_ns::mysql_column_type(ValueType::String, "c", "t"),
               "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
     EXPECT_EQ(code_of([&] { (void)internal_ns::mysql_column_type(ValueType::Null, "c", "t"); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(MysqlSqlTest, CreateTableText) {
@@ -142,18 +142,18 @@ TEST(MysqlSqlTest, CreateTableHasNoTrailingCommaInAllShapes) {
 TEST(MysqlSqlTest, CreateTableRejectsBadSchema) {
     db::ResourceSchema no_fields{.name = "t", .fields = {}, .indexes = {}};
     EXPECT_EQ(code_of([&] { (void)internal_ns::build_mysql_create_table_sql(no_fields); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 
     db::ResourceSchema unknown_index_field = probe_schema();
     unknown_index_field.indexes = {{"idx_bad", {"missing"}, false}};
     EXPECT_EQ(
         code_of([&] { (void)internal_ns::build_mysql_create_table_sql(unknown_index_field); }),
-        DZ_EC_INVALID_PARAM);
+        dztrader::ErrorCode::InvalidParam);
 
     db::ResourceSchema empty_index = probe_schema();
     empty_index.indexes = {{"idx_empty", {}, false}};
     EXPECT_EQ(code_of([&] { (void)internal_ns::build_mysql_create_table_sql(empty_index); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(MysqlSqlTest, UpsertSkipsAutoIncrement) {
@@ -175,7 +175,7 @@ TEST(MysqlSqlTest, UpsertSelfAssignWhenOnlyAutoIncrement) {
 TEST(MysqlSqlTest, UpsertRejectsEmptyFields) {
     const db::ResourceSchema no_fields{.name = "t", .fields = {}, .indexes = {}};
     EXPECT_EQ(code_of([&] { (void)internal_ns::build_mysql_upsert_sql(no_fields); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(MysqlSqlTest, VersionTableShape) {
@@ -233,7 +233,7 @@ TEST(MysqlSqlTest, CompilerRejectsUnknownFilterField) {
     EXPECT_EQ(code_of([&] {
                   (void)internal_ns::compile_filter(conditions, schema, internal_ns::kMysqlDialect);
               }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 #endif  // DZ_WITH_MYSQL

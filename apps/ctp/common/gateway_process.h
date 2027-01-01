@@ -132,7 +132,7 @@ int run_gateway_process(int argc,
     while (true) {
         try {
             api->run();
-            // run 返回后: 若是信号触发的退出则正常结束, 否则 (收到 DZ_FRAME_SHUTDOWN) 也结束
+            // run 返回后: 若是信号触发的退出则正常结束, 否则 (收到 dztrader::FRAME_SHUTDOWN) 也结束
             if (shutdown_flag->load(std::memory_order_relaxed)) {
                 SPDLOG_INFO("shutdown requested by signal");
             }

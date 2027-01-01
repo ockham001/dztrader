@@ -228,8 +228,8 @@ protected:
     bool send_set_config(const nlohmann::json& patch) {
         // 每次发送前刷新订阅者缓存：dzsysmon 可能在上一帧之后才注册完成。
         (void)writer_->refresh_subscribers();
-        const bool ok = platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_SYSMON_CONFIG,
-                                                          platform::SYSMON_INSTANCE_NAME, patch);
+        const bool ok = platform::write_ext_inst_json_obj(
+            *writer_, dztrader::FRAME_SET_SYSMON_CONFIG, platform::SYSMON_INSTANCE_NAME, patch);
         if (!ok) {
             return false;
         }
@@ -239,8 +239,8 @@ protected:
 
     /// 从帧视图取 payload（快照 / NOTIFY_UI 为无 instance_id 帧，配置帧带 instance_id）。
     static nlohmann::json payload_of(const shm::FrameView& view) {
-        const bool broadcast =
-            view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT || view.type() == DZ_FRAME_NOTIFY_UI;
+        const bool broadcast = view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                               view.type() == dztrader::FRAME_NOTIFY_UI;
         const auto size = broadcast ? view.ext_payload_size() : view.ext_inst_payload_size();
         const auto* data = broadcast ? view.ext_payload() : view.ext_inst_payload();
         return nlohmann::json::parse(reinterpret_cast<const char*>(data),
@@ -251,7 +251,7 @@ protected:
     ///
     /// 保留是必需的：一次 SET 会先写 RTN_SYSMON_CONFIG 再写 RTN_SYSMON_SNAPSHOT，
     /// 若等待快照时直接丢弃配置帧，后面就再也读不到它（reader 是单向游标）。
-    std::optional<nlohmann::json> wait_for_frame(DzFrameType type,
+    std::optional<nlohmann::json> wait_for_frame(dztrader::FrameType type,
                                                  std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
             if (it->first == type) {
@@ -270,9 +270,9 @@ protected:
                 // 只缓存本用例关心的 JSON 帧：通道上还有其它二进制/控制帧，parse 会抛。
                 // NOTIFY_UI 必须缓存：失败路径先发通知、后回推配置，等配置时丢弃通知
                 // 会让后续等待通知永远超时。
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -289,7 +289,7 @@ protected:
         const std::function<bool(const nlohmann::json&)>& predicate,
         std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->first == DZ_FRAME_RTN_SYSMON_SNAPSHOT) {
+            if (it->first == dztrader::FRAME_RTN_SYSMON_SNAPSHOT) {
                 if (predicate(it->second)) {
                     auto payload = it->second;
                     pending_.erase(it);
@@ -304,15 +304,15 @@ protected:
         while (std::chrono::steady_clock::now() < deadline) {
             while (const auto* raw = reader_->next_frame()) {
                 const shm::FrameView view(raw);
-                if (view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT) {
                     auto payload = payload_of(view);
                     if (predicate(payload)) {
                         return payload;
                     }
                     continue;
                 }
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -347,14 +347,14 @@ protected:
     boost::asio::io_context io_;
     std::unique_ptr<process_v2::process> child_;
     /// 已读到但本次等待不需要的帧（按到达顺序保留，供后续 wait_for_frame 消费）。
-    std::vector<std::pair<DzFrameType, nlohmann::json>> pending_;
+    std::vector<std::pair<dztrader::FrameType, nlohmann::json>> pending_;
 };
 
 // 契约 sysmon §3.1.1：一次 patch 覆盖七个段，全部生效；未提及字段保持默认；
 // 成功后立即推送的快照已体现新配置（§4 触发 4）。
 TEST_F(ConfigE2ETest, SetConfigAppliesAllSectionsAndPushesImmediateSnapshot) {
     start_child();
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value()) << "dzsysmon did not push the startup snapshot";
     pending_.clear();  // 丢弃启动期残留帧（旧值会满足后续断言）
 
@@ -390,7 +390,7 @@ TEST_F(ConfigE2ETest, SetConfigAppliesAllSectionsAndPushesImmediateSnapshot) {
     };
     ASSERT_TRUE(send_set_config(patch));
 
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value()) << "SET must roll the effective config back to the client";
     // 七个段的新值全部生效。
     EXPECT_EQ((*config)["sampling"]["measure_interval_ms"], 500);
@@ -416,7 +416,7 @@ TEST_F(ConfigE2ETest, SetConfigAppliesAllSectionsAndPushesImmediateSnapshot) {
 
     // SET 成功后立即推送的快照必须已体现新配置。推送间隔为 2s（刚从 300s 重排），
     // 因此 1.5s 内到达的快照只能是 §4 触发 4 的立即推送，不是周期推送。
-    const auto snapshot = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 1500ms);
+    const auto snapshot = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 1500ms);
     ASSERT_TRUE(snapshot.has_value())
         << "SET_SYSMON_CONFIG did not trigger an immediate snapshot push (contract sysmon §4 "
            "trigger 4)";
@@ -441,19 +441,19 @@ TEST_F(ConfigE2ETest, SetConfigAppliesAllSectionsAndPushesImmediateSnapshot) {
 // 契约 sysmon §3.1.1 第 2 步：推送间隔运行期修改后立即重排，不等旧周期（300s）结束。
 TEST_F(ConfigE2ETest, PushIntervalChangeReschedulesTimerImmediately) {
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     // 启动间隔 300s：SET 之后 5s 内出现的任何快照都只能来自重排/立即推送。
     ASSERT_TRUE(send_set_config({{"realtime", {{"push_interval_sec", 1}}}}));
 
-    const auto immediate = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
+    const auto immediate = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s);
     ASSERT_TRUE(immediate.has_value())
         << "SET did not trigger an immediate snapshot push (contract sysmon §4 trigger 4)";
 
     // 第二帧必须是重排后的 1s 周期推送：若定时器仍等旧 300s，这里 5s 内不可能有帧。
     // 上界取 5s 而不是紧贴 1s：CI 负载下定时器抖动空间很大，5s 已足以证明"没有等 300s"。
-    const auto periodic = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5000ms);
+    const auto periodic = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5000ms);
     ASSERT_TRUE(periodic.has_value())
         << "push timer was not rescheduled to the new interval immediately (contract sysmon "
            "§3.1.1 step 2)";
@@ -473,7 +473,7 @@ TEST_F(ConfigE2ETest, MeasureIntervalChangeReschedulesTimerImmediately) {
     write_config(/*history_enabled=*/true, /*push_interval_sec=*/1,
                  /*measure_interval_ms=*/60000);
     start_child();
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value());
     EXPECT_EQ((*startup)["sampling"]["last_sample_unix_ms"].get<int64_t>(), 0)
         << "startup measure interval is 60s: the first successful sample must not exist yet";
@@ -481,7 +481,7 @@ TEST_F(ConfigE2ETest, MeasureIntervalChangeReschedulesTimerImmediately) {
 
     ASSERT_TRUE(send_set_config({{"sampling", {{"measure_interval_ms", 100}}}}));
     // SET 会立即推一帧（契约 §4 触发 4）：它本身可能还没等到重排后的第一个 tick。
-    const auto immediate = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
+    const auto immediate = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s);
     ASSERT_TRUE(immediate.has_value());
 
     const auto ticking = wait_for_snapshot(
@@ -499,7 +499,7 @@ TEST_F(ConfigE2ETest, MeasureIntervalChangeReschedulesTimerImmediately) {
 // 实时链路其余部分照常（快照继续按周期到达）。
 TEST_F(ConfigE2ETest, DisabledGroupKeepsRealtimeStreamAndReportsDisabledByConfig) {
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     // 计量 200ms、推送 1s：关闭 memory 组后最多一个推送周期即可在周期快照上看到效果。
@@ -523,7 +523,7 @@ TEST_F(ConfigE2ETest, DisabledGroupKeepsRealtimeStreamAndReportsDisabledByConfig
     EXPECT_EQ(platform::SysmonSnapshot::validate(*snapshot), std::nullopt);
 
     // 实时链路正常：关闭一类指标后快照仍按周期（1s）继续推送。
-    const auto next = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 2500ms);
+    const auto next = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 2500ms);
     ASSERT_TRUE(next.has_value()) << "realtime snapshot stream stopped after disabling a group";
     EXPECT_EQ(next->at("availability").at("metrics").at("memory").value("available", true), false);
 }
@@ -535,7 +535,7 @@ TEST_F(ConfigE2ETest, HistoryEnableDisableAtRuntimeKeepsRealtime) {
     // 启动时历史关闭（本用例的起点，见 history_e2e 的启动期用例互补）。
     write_config(/*history_enabled=*/false);
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
     ASSERT_FALSE(std::filesystem::exists(history_db()))
         << "history.enabled=false must not create the history database";
@@ -545,13 +545,13 @@ TEST_F(ConfigE2ETest, HistoryEnableDisableAtRuntimeKeepsRealtime) {
         send_set_config({{"history", {{"enabled", true}}},
                          {"sampling", {{"measure_interval_ms", 200}, {"record_interval_sec", 1}}},
                          {"realtime", {{"push_interval_sec", kLongPushIntervalSec}}}}));
-    const auto enabled = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto enabled = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(enabled.has_value()) << "SET history.enabled=true did not roll back the config";
     EXPECT_EQ((*enabled)["history"]["enabled"], true);
     EXPECT_EQ((*enabled)["sampling"]["record_interval_sec"], 1);
     EXPECT_EQ((*enabled)["sampling"]["measure_interval_ms"], 200);
     // 消费掉本次 SET 的立即快照，保证后续等待不会命中"开启前"的残留帧。
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s).has_value());
 
     ASSERT_TRUE(wait_for_file(history_db(), 10s))
         << "history.enabled=true at runtime did not create the history database";
@@ -569,12 +569,12 @@ TEST_F(ConfigE2ETest, HistoryEnableDisableAtRuntimeKeepsRealtime) {
 
     // ---- 运行期关闭：RTN 回推 false，库文件保留（不删除已有数据），实时推送照常 ----
     ASSERT_TRUE(send_set_config({{"history", {{"enabled", false}}}}));
-    const auto disabled = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto disabled = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(disabled.has_value()) << "SET history.enabled=false did not roll back the config";
     EXPECT_EQ((*disabled)["history"]["enabled"], false);
     // 关闭历史不影响实时链路：SET 成功后仍会立即推送一帧快照（推送间隔是 300s，
     // 因此 5s 内到达只能来自触发 4）。
-    const auto snapshot = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
+    const auto snapshot = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s);
     ASSERT_TRUE(snapshot.has_value())
         << "realtime snapshot push stopped after disabling history at runtime";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*snapshot), std::nullopt);
@@ -591,7 +591,7 @@ TEST_F(ConfigE2ETest, CpuGroupDisabledAtStartupReportsDisabledByConfig) {
                  /*cpu_enabled=*/false);
     start_child();
 
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value());
     EXPECT_EQ(platform::SysmonSnapshot::validate(*startup), std::nullopt);
     const auto& metrics = (*startup)["availability"]["metrics"];
@@ -649,14 +649,14 @@ TEST_F(ConfigE2ETest, CpuGroupDisabledAtStartupReportsDisabledByConfig) {
 TEST_F(ConfigE2ETest, RuntimeHistoryDisableFlushesOpenWindow) {
     write_config(/*history_enabled=*/false, kLongPushIntervalSec, /*measure_interval_ms=*/200);
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     ASSERT_TRUE(send_set_config(
         {{"history", {{"enabled", true}}},
          {"sampling", {{"record_interval_sec", 3600}, {"measure_interval_ms", 200}}},
          {"realtime", {{"push_interval_sec", 1}}}}));
-    const auto enabled = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto enabled = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(enabled.has_value());
     EXPECT_EQ((*enabled)["history"]["enabled"], true);
     ASSERT_TRUE(wait_for_file(history_db(), 10s));
@@ -670,7 +670,7 @@ TEST_F(ConfigE2ETest, RuntimeHistoryDisableFlushesOpenWindow) {
     ASSERT_TRUE(ticking.has_value()) << "measure ticks did not produce samples before disable";
 
     ASSERT_TRUE(send_set_config({{"history", {{"enabled", false}}}}));
-    const auto disabled = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto disabled = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(disabled.has_value());
     EXPECT_EQ((*disabled)["history"]["enabled"], false);
 
@@ -697,26 +697,26 @@ TEST_F(ConfigE2ETest, RuntimeHistoryEnableFailureNotifiesAndKeepsRealtime) {
     write_config(/*history_enabled=*/false);
     std::filesystem::create_directories(history_db());
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     ASSERT_TRUE(send_set_config({{"history", {{"enabled", true}}}}));
 
     // 配置保持 true（持久化成功 = 意图成立；失败是运行期降级，不伪造回滚）。
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value());
     EXPECT_EQ((*config)["history"]["enabled"], true);
 
     // 错误通知（四件套之一）：error 级 + **不弹窗**（ADR 0080 决策 2 起 popup 默认 false：
     // 运行期历史降级只需进消息中心，不必打断盯盘）。通知本身仍必发。
-    const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s);
+    const auto notify = wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s);
     ASSERT_TRUE(notify.has_value()) << "history open failure must notify the ui";
     EXPECT_EQ(notify->value("source", std::string()), "dzsysmon");
     EXPECT_EQ(notify->value("level", std::string()), "error");
     EXPECT_FALSE(notify->value("popup", true));
 
     // 实时链路继续：SET 成功后仍立即推送一帧合法快照。
-    const auto snapshot = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
+    const auto snapshot = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s);
     ASSERT_TRUE(snapshot.has_value())
         << "realtime snapshot push stopped after a runtime history open failure";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*snapshot), std::nullopt);
@@ -728,7 +728,7 @@ TEST_F(ConfigE2ETest, RuntimeHistoryEnableFailureNotifiesAndKeepsRealtime) {
     ASSERT_FALSE(remove_ec) << "failed to remove injected blocking directory";
     pending_.clear();
     ASSERT_TRUE(send_set_config({{"thresholds", {{"memory_used_pct", 91.0}}}}));
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s).has_value());
     ASSERT_TRUE(wait_for_file(history_db(), 5s))
         << "a later SET did not retry opening the history database";
     EXPECT_TRUE(std::filesystem::is_regular_file(history_db()))
@@ -744,7 +744,7 @@ TEST_F(ConfigE2ETest, RuntimeHistoryEnableFailureNotifiesAndKeepsRealtime) {
 TEST_F(ConfigE2ETest, ClockGroupDisableAndReEnableAtRuntime) {
     enable_clock_domain();
     start_child();
-    const auto startup = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto startup = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(startup.has_value());
     pending_.clear();
 
@@ -800,13 +800,13 @@ TEST_F(ConfigE2ETest, ClockGroupDisableAndReEnableAtRuntime) {
 TEST_F(ConfigE2ETest, ClockSectionEnabledIsOrOfTwoSwitches) {
     enable_clock_domain();
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     pending_.clear();
 
     // 只关 clock 段（groups.clock 仍为 true）→ 域同样为 null。
     ASSERT_TRUE(send_set_config(
         {{"clock", {{"enabled", false}}}, {"realtime", {{"push_interval_sec", 1}}}}));
-    const auto section_off = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto section_off = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(section_off.has_value());
     EXPECT_EQ((*section_off)["clock"]["enabled"], false);
     // 两层入口各自如实回推：groups.clock 仍是 true（没有被镜像同步成 false）。
@@ -832,7 +832,7 @@ TEST_F(ConfigE2ETest, ClockSectionEnabledIsOrOfTwoSwitches) {
 // 必须走四件套——失败**不**触发立即快照，回推的配置是**旧值**（运行期改不动）。
 TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     // 丢弃启动期残留帧：启动推送的配置帧也是默认值，会让「回滚」断言被旧帧满足。
     pending_.clear();
 
@@ -857,7 +857,7 @@ TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
         //
         // 等待预算取 15s：预算只是**上限**（条件等待命中即早退，正常路径不增加墙钟），
         // 而 CI / 与构建并行的机器上帧推送可能被调度延迟数秒（#335 的 flaky 取证）。
-        const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 15s);
+        const auto notify = wait_for_frame(dztrader::FRAME_NOTIFY_UI, 15s);
         ASSERT_TRUE(notify.has_value()) << "rejected SET must notify the ui: " << item.label;
         EXPECT_EQ(notify->value("level", std::string()), "error") << item.label;
         EXPECT_FALSE(notify->value("popup", true)) << item.label;
@@ -873,7 +873,7 @@ TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
         // 也不是契约默认时刻）。夹具默认关闭 clock 域（`clock.enabled=false`）——#299 起
         // 启用即启动首探，关闭它是本文件不测探测的用例避免访问网络的方式；探测本身由
         // `clock_e2e_test` 用注入替身覆盖。
-        const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 15s);
+        const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 15s);
         ASSERT_TRUE(config.has_value()) << item.label;
         EXPECT_TRUE((*config)["clock"]["probe_times"].empty()) << item.label;
         EXPECT_EQ((*config)["clock"]["offset_warn_ms"], 100) << item.label;
@@ -881,7 +881,7 @@ TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
         // 失败路径不推快照（契约 §4 触发 4 明确「成功后」）。这是**负向**断言，窗口本身
         // 是语义的一部分（只能靠等待观察「什么都没发生」），故保持 2s；若命中则打印载荷，
         // 便于区分「真推了快照」与「无关的迟到快照被误判」（#335 的取证要求）。
-        const auto unexpected_snapshot = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 2s);
+        const auto unexpected_snapshot = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 2s);
         EXPECT_FALSE(unexpected_snapshot.has_value())
             << "a rejected SET must not trigger an immediate snapshot push: " << item.label
             << " snapshot="
@@ -891,7 +891,7 @@ TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
 
     // 合法 patch 仍然生效（证明上面的拒绝来自校验，不是整段不可写）。
     ASSERT_TRUE(send_set_config({{"clock", {{"probe_times", {"06:15", "22:45"}}}}}));
-    const auto applied = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 15s);
+    const auto applied = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 15s);
     ASSERT_TRUE(applied.has_value());
     EXPECT_EQ((*applied)["clock"]["probe_times"], (nlohmann::json::array({"06:15", "22:45"})))
         << applied->dump();

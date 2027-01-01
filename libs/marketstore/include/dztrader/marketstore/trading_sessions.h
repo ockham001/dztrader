@@ -40,7 +40,7 @@
  *   符合 ADR 0018「用户可直接改库」；夜盘跨午夜的段按源数据拆成两行（`23:59:59` /
  *   `00:00:00`），因此单行 `begin_sec` 可能大于 `end_sec` 只出现在「一整段跨午夜」的写法，
  *   种子不产生这种行。
- * - **SDK 的 `bar::TradingSession` POD 用交易日内秒**（18:00 锚点，
+ * - **SDK 的 `dztrader::TradingSession` POD 用交易日内秒**（18:00 锚点，
  *   `dztrader::bar::TradingTime::from_clock` 换算）：换算只在 SDK 加载器一处发生，
  *   本库不依赖 SDK 头。
  *
@@ -94,7 +94,7 @@ inline constexpr std::string_view kAuctionKindOpen = "open";
 inline constexpr std::string_view kAuctionKindClose = "close";
 /// @}
 
-/// @brief 单个容量上限（= SDK `bar::TradingSessionTable` 的容量；SDK 侧用 static_assert 钉住）
+/// @brief 单个容量上限（= SDK `dztrader::TradingSessionTable` 的容量；SDK 侧用 static_assert 钉住）
 inline constexpr std::int32_t kMaxSessions = 8;
 inline constexpr std::int32_t kMaxAuctionWindows = 8;
 

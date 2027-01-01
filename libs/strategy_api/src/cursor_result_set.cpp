@@ -15,8 +15,8 @@ int32_t CursorResultSet::status() const { return status_; }
 
 uint32_t CursorResultSet::column_count() const { return static_cast<uint32_t>(columns_.size()); }
 
-DzColumnType CursorResultSet::column_type(uint32_t index) const {
-    if (index >= columns_.size()) return DZ_COL_TYPE_NULL;
+dztrader::ColumnType CursorResultSet::column_type(uint32_t index) const {
+    if (index >= columns_.size()) return dztrader::ColumnType::Null;
     return columns_[index].type;
 }
 

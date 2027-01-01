@@ -57,7 +57,7 @@ public:
           process_mirror_(process_mirror),
           writer_(writer) {}
 
-    /// C2S td_connect：守卫后写 DZ_FRAME_TD_CONNECT；回 td_connect_ack{account_id, ok}
+    /// C2S td_connect：守卫后写 dztrader::FRAME_TD_CONNECT；回 td_connect_ack{account_id, ok}
     /// （契约 webui-ws §3/§2.4、契约 td-connection）
     void handle_td_connect(bool is_admin,
                            const std::string& account_id,
@@ -66,7 +66,7 @@ public:
         handle_session_action(is_admin, account_id, seq, /*is_connect=*/true, reply);
     }
 
-    /// C2S td_disconnect：同守卫后写 DZ_FRAME_TD_DISCONNECT；回 td_disconnect_ack
+    /// C2S td_disconnect：同守卫后写 dztrader::FRAME_TD_DISCONNECT；回 td_disconnect_ack
     void handle_td_disconnect(bool is_admin,
                               const std::string& account_id,
                               uint64_t seq,

@@ -6,8 +6,8 @@
 
 namespace dztrader::strategy_api_internal {
 
-std::string format_trading_day(DzDate days) {
-    if (days <= DZ_DATE_NA) {
+std::string format_trading_day(dztrader::Date days) {
+    if (!days.is_valid()) {
         return "";
     }
     try {
@@ -18,17 +18,17 @@ std::string format_trading_day(DzDate days) {
     }
 }
 
-DzDate parse_trading_day(std::string_view text) noexcept {
+dztrader::Date parse_trading_day(std::string_view text) noexcept {
     if (text.size() != 8) {
-        return DZ_DATE_NA;
+        return dztrader::Date::INVALID;
     }
     try {
         const int32_t year = std::stoi(std::string(text.substr(0, 4)));
         const int32_t month = std::stoi(std::string(text.substr(4, 2)));
         const int32_t day = std::stoi(std::string(text.substr(6, 2)));
-        return dztrader::Date::from_year_month_day(year, month, day).days_since_epoch();
+        return dztrader::Date::from_year_month_day(year, month, day);
     } catch (...) {
-        return DZ_DATE_NA;
+        return dztrader::Date::INVALID;
     }
 }
 

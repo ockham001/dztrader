@@ -32,7 +32,7 @@
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_account_session_pure.h"
 #include "td/td_ctp_mapping.h"
@@ -91,7 +91,7 @@ public:
         return it != holdings_.end() ? &it->second : nullptr;
     }
 
-    /// 该合约是否为套利 / 组合合约 (product_class == DZ_PRODUCT_SPREAD).
+    /// 该合约是否为套利 / 组合合约 (product_class == dztrader::ProductClass::Spread).
     /// 组合合约不参与持仓统计 (ADR 0049 决策 6): 持仓查询行 / 成交 / 委托冻结一律跳过;
     /// 合约表未命中 (未加载) 返回 false —— 按普通合约处理, 不猜.
     bool is_spread_instrument(const std::string& instrument_id) const;
@@ -102,7 +102,7 @@ public:
 
     /// 成交回报驱动持仓增量（原 on_rtn_trade 的持仓分支）：
     /// 确保持仓 → `apply_trade` → 两侧变更按方向推帧。
-    void apply_trade(const DzTradeReport& trade);
+    void apply_trade(const dztrader::TradeReport& trade);
 
     /// 对每个 PositionHolding 执行跨日迁移 (today->yd, 清挂单冻结), 变化侧按增量规则推帧/落库
     /// (原 set_trading_day 的 holdings 循环).
@@ -215,7 +215,8 @@ private:
     struct PositionDetailRow {
         std::string instrument_id;
         int8_t direction = 0;
-        int32_t open_date = 0;  // DzDate；解析失败时为 DZ_DATE_NA
+        int32_t open_date =
+            0;  // dztrader::Date；解析失败时为 dztrader::Date::INVALID.days_since_epoch()
         std::string trade_id;
         char hedge_flag = '\0';
         char trade_type = '\0';
@@ -257,11 +258,13 @@ private:
     static PositionPricePair bucket_price_pair(const PositionQueryBucket& bucket,
                                                double volume_multiple) noexcept;
 
-    /// 用 PositionHolding 单方向状态填充 DzPositionInfo (account/trading_day/seq).
-    void fill_position_info(DzPositionInfo& pos, const PositionHolding& h, DzDirection dir);
+    /// 用 PositionHolding 单方向状态填充 dztrader::PositionInfo (account/trading_day/seq).
+    void fill_position_info(dztrader::PositionInfo& pos,
+                            const PositionHolding& h,
+                            dztrader::Direction dir);
 
-    /// 推 DZ_FRAME_POSITION_INFO (2002): 分配 seq + 更新方向 seq + 可选持久化单行 upsert.
-    void push_position(PositionHolding& h, DzDirection dir, bool persist = true);
+    /// 推 dztrader::FRAME_POSITION_INFO (2002): 分配 seq + 更新方向 seq + 可选持久化单行 upsert.
+    void push_position(PositionHolding& h, dztrader::Direction dir, bool persist = true);
 
     /// is_last 收口: 应用本轮查询累加器 (diff 推帧/零帧/活动委托重灌/PositionRebuild).
     void apply_position_query(const ReportFilter& report_filter);
@@ -357,7 +360,7 @@ private:
     /// 每请求 token: 超时定时器只对其对应的查询生效 (防误清新查询的 in_flight).
     uint64_t position_query_token_ = 0;
     /// 本轮持仓查询明细组 (is_last 时由累加器物化, 供 PositionRebuild 重灌, spec §3.2).
-    std::vector<DzPositionInfo> position_query_group_;
+    std::vector<dztrader::PositionInfo> position_query_group_;
     /// 登录基准查询阶段（聚合 / 明细 / 空闲）。
     PositionQueryStage position_query_stage_ = PositionQueryStage::kIdle;
     /// 本轮聚合快照已 is_last 封口（迟到/重复聚合分片不得改写）。

@@ -74,8 +74,8 @@ struct ShmFixture {
         dztrader::shm::test::cleanup_channel(channel_name, shm_dir);
     }
     // 排空 reader，返回最后一帧类型
-    DzFrameType last_type() {
-        auto last = static_cast<DzFrameType>(-1);
+    dztrader::FrameType last_type() {
+        auto last = static_cast<dztrader::FrameType>(-1);
         while (const auto* f = reader->next_frame()) {
             last = shm::FrameView(f).type();
         }
@@ -85,14 +85,14 @@ struct ShmFixture {
     /// 最后一帧的完整读取结果：type + instance_id + JSON payload
     /// （type-only 断言会放过"写空帧/错帧"，出方向用例必须逐字段锁定）。
     struct Frame {
-        DzFrameType type = static_cast<DzFrameType>(-1);
+        dztrader::FrameType type = static_cast<dztrader::FrameType>(-1);
         std::string instance_id;    ///< 仅 has_inst_id=true 时填充
         uint32_t payload_size = 0;  ///< 扩展 payload 字节数
         nlohmann::json payload;     ///< 仅 payload_size>0 时解析
     };
 
-    /// 排空 reader，返回最后一帧。@param has_inst_id true=DzExtInstFrameHeader
-    /// （SET/FLUSH/md_control 定向帧），false=DzExtFrameHeader（NOTIFY_UI 等广播帧）。
+    /// 排空 reader，返回最后一帧。@param has_inst_id true=dztrader::ExtInstFrameHeader
+    /// （SET/FLUSH/md_control 定向帧），false=dztrader::ExtFrameHeader（NOTIFY_UI 等广播帧）。
     Frame last_frame(bool has_inst_id) {
         Frame out;
         while (const auto* f = reader->next_frame()) {
@@ -131,7 +131,7 @@ TEST(LogDomainServiceTest, SelfTargetDirectCallsLogConfig) {
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
     const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(),
-                                          DZ_FRAME_SET_LOG_CONFIG, {{"level", "error"}});
+                                          dztrader::FRAME_SET_LOG_CONFIG, {{"level", "error"}});
     EXPECT_EQ(r, LogControlResult::Ok);
     EXPECT_EQ(self_log.current().at("level"), "error");
     // publish 回推：镜像 + WS 广播（type=log_config, instance=target）
@@ -154,7 +154,7 @@ TEST(LogDomainServiceTest, SelfTargetInvalidLevelPublishesOld) {
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
     const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(),
-                                          DZ_FRAME_SET_LOG_CONFIG, {{"level", "NOPE"}});
+                                          dztrader::FRAME_SET_LOG_CONFIG, {{"level", "NOPE"}});
     EXPECT_EQ(r, LogControlResult::WriteFailed);
     EXPECT_EQ(self_log.current().at("level"), "debug");  // 未变
     // 回推旧值
@@ -174,7 +174,7 @@ TEST(LogDomainServiceTest, SelfTargetSetFailureNotifiesUi) {
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, &*fx.writer);
     const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(),
-                                          DZ_FRAME_SET_LOG_CONFIG, {{"level", "error"}});
+                                          dztrader::FRAME_SET_LOG_CONFIG, {{"level", "error"}});
     EXPECT_EQ(r, LogControlResult::WriteFailed);
     EXPECT_EQ(self_log.current().at("level"), "debug");  // 回滚
     // publish 回推旧值
@@ -184,7 +184,7 @@ TEST(LogDomainServiceTest, SelfTargetSetFailureNotifiesUi) {
     // 逐字段锁定。ADR 0080 决策 2 起 `popup` 默认 false（只进消息中心、不出 toast）：
     // 自身日志配置写失败不是需要打断盯盘的事件，因此这里断言 **false**（通知仍必发）。
     const auto frame = fx.last_frame(/*has_inst_id=*/false);
-    EXPECT_EQ(frame.type, DZ_FRAME_NOTIFY_UI);
+    EXPECT_EQ(frame.type, dztrader::FRAME_NOTIFY_UI);
     EXPECT_EQ(frame.payload["source"], dztrader::this_process::exe_stem());
     EXPECT_EQ(frame.payload["level"], "error");
     EXPECT_FALSE(frame.payload["popup"].get<bool>())
@@ -204,14 +204,14 @@ TEST(LogDomainServiceTest, OtherTargetWritesShmFrame) {
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, &*fx.writer);
     const auto r =
-        svc.handle_log_control("dzmd_ctp", DZ_FRAME_SET_LOG_CONFIG, {{"level", "debug"}});
+        svc.handle_log_control("dzmd_ctp", dztrader::FRAME_SET_LOG_CONFIG, {{"level", "debug"}});
     EXPECT_EQ(r, LogControlResult::Ok);
     EXPECT_EQ(self_log.current().at("level"), "debug");  // 自身不被改写
     EXPECT_TRUE(mirror.instance("dzweb").empty());       // 其他进程分支不 publish
     EXPECT_TRUE(ws.messages.empty());
     // 帧内容逐字段锁定: instance_id=目标, payload=增量 patch (level 未被丢弃)
     const auto frame = fx.last_frame(/*has_inst_id=*/true);
-    EXPECT_EQ(frame.type, DZ_FRAME_SET_LOG_CONFIG);
+    EXPECT_EQ(frame.type, dztrader::FRAME_SET_LOG_CONFIG);
     EXPECT_EQ(frame.instance_id, "dzmd_ctp");
     EXPECT_EQ(frame.payload["level"], "debug");
     std::filesystem::remove(cfg_path);
@@ -227,7 +227,8 @@ TEST(LogDomainServiceTest, OtherTargetNoWriterFails) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
-    const auto r = svc.handle_log_control("dzmd_ctp", DZ_FRAME_SET_LOG_CONFIG, {{"level", "info"}});
+    const auto r =
+        svc.handle_log_control("dzmd_ctp", dztrader::FRAME_SET_LOG_CONFIG, {{"level", "info"}});
     EXPECT_EQ(r, LogControlResult::WriteFailed);
     EXPECT_TRUE(ws.messages.empty());
     std::filesystem::remove(cfg_path);
@@ -244,10 +245,11 @@ TEST(LogDomainServiceTest, FlushOtherTargetWritesFrame) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, &*fx.writer);
-    const auto r = svc.handle_log_control("dzmd_ctp", DZ_FRAME_FLUSH_LOG, nlohmann::json::object());
+    const auto r =
+        svc.handle_log_control("dzmd_ctp", dztrader::FRAME_FLUSH_LOG, nlohmann::json::object());
     EXPECT_EQ(r, LogControlResult::Ok);
     const auto frame = fx.last_frame(/*has_inst_id=*/true);
-    EXPECT_EQ(frame.type, DZ_FRAME_FLUSH_LOG);
+    EXPECT_EQ(frame.type, dztrader::FRAME_FLUSH_LOG);
     EXPECT_EQ(frame.instance_id, "dzmd_ctp");
     EXPECT_EQ(frame.payload_size, 0u);  // 契约 log: FLUSH payload 为空
     std::filesystem::remove(cfg_path);
@@ -264,11 +266,11 @@ TEST(LogDomainServiceTest, FlushSelfTargetShortPathNoFrame) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, &*fx.writer);
-    const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(), DZ_FRAME_FLUSH_LOG,
-                                          nlohmann::json::object());
+    const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(),
+                                          dztrader::FRAME_FLUSH_LOG, nlohmann::json::object());
     EXPECT_EQ(r, LogControlResult::Ok);
-    EXPECT_EQ(fx.last_type(), static_cast<DzFrameType>(-1));  // 即使 writer 可用也不写帧
-    EXPECT_TRUE(ws.messages.empty());                         // 动作帧无回推
+    EXPECT_EQ(fx.last_type(), static_cast<dztrader::FrameType>(-1));  // 即使 writer 可用也不写帧
+    EXPECT_TRUE(ws.messages.empty());                                 // 动作帧无回推
     std::filesystem::remove(cfg_path);
 }
 
@@ -282,8 +284,8 @@ TEST(LogDomainServiceTest, FlushSelfTargetWithoutWriterStillOk) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
-    const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(), DZ_FRAME_FLUSH_LOG,
-                                          nlohmann::json::object());
+    const auto r = svc.handle_log_control(dztrader::this_process::exe_stem(),
+                                          dztrader::FRAME_FLUSH_LOG, nlohmann::json::object());
     EXPECT_EQ(r, LogControlResult::Ok);
     EXPECT_TRUE(ws.messages.empty());
     std::filesystem::remove(cfg_path);
@@ -299,7 +301,8 @@ TEST(LogDomainServiceTest, FlushOtherTargetNoWriterFails) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
-    const auto r = svc.handle_log_control("dzmd_ctp", DZ_FRAME_FLUSH_LOG, nlohmann::json::object());
+    const auto r =
+        svc.handle_log_control("dzmd_ctp", dztrader::FRAME_FLUSH_LOG, nlohmann::json::object());
     EXPECT_EQ(r, LogControlResult::WriteFailed);
     EXPECT_TRUE(ws.messages.empty());
     std::filesystem::remove(cfg_path);
@@ -314,7 +317,7 @@ TEST(LogDomainServiceTest, NonLogControlFrameReturnsNotHandled) {
     MirrorStore mirror;
     FakeBroadcaster ws;
     LogDomainService svc(mirror, ws, self_log, nullptr);
-    const auto r = svc.handle_log_control("x", DZ_FRAME_NOTIFY_UI, nlohmann::json::object());
+    const auto r = svc.handle_log_control("x", dztrader::FRAME_NOTIFY_UI, nlohmann::json::object());
     EXPECT_EQ(r, LogControlResult::NotHandled);
     std::filesystem::remove(cfg_path);
 }
@@ -633,7 +636,7 @@ TEST(MdControlDomainServiceTest, MdConnectNonAdminRepliesErrorNoFrame) {
     EXPECT_EQ(replies[0]["type"], "error");
     EXPECT_EQ(replies[0]["seq"], 42);
     EXPECT_EQ(replies[0]["payload"]["message"], "admin required");
-    EXPECT_EQ(fx.last_type(), static_cast<DzFrameType>(-1));  // 未写任何帧
+    EXPECT_EQ(fx.last_type(), static_cast<dztrader::FrameType>(-1));  // 未写任何帧
 }
 
 // md_connect 守卫失败（进程镜像非 Running）：回 error，不写帧
@@ -650,10 +653,10 @@ TEST(MdControlDomainServiceTest, MdConnectProcessNotRunningRepliesError) {
     ASSERT_EQ(replies.size(), 1u);
     EXPECT_EQ(replies[0]["type"], "error");
     EXPECT_EQ(replies[0]["payload"]["message"], "process not running: dzmd_ctp");
-    EXPECT_EQ(fx.last_type(), static_cast<DzFrameType>(-1));
+    EXPECT_EQ(fx.last_type(), static_cast<dztrader::FrameType>(-1));
 }
 
-// md_connect 守卫通过：写 DZ_FRAME_REQUEST_MD_CONNECT 帧 + 回 md_connect_ack{source, ok}
+// md_connect 守卫通过：写 dztrader::FRAME_REQUEST_MD_CONNECT 帧 + 回 md_connect_ack{source, ok}
 TEST(MdControlDomainServiceTest, MdConnectOkWritesRequestFrame) {
     ShmFixture fx;
     MirrorStore store;
@@ -674,13 +677,13 @@ TEST(MdControlDomainServiceTest, MdConnectOkWritesRequestFrame) {
     EXPECT_EQ(replies[0]["payload"]["source"], "dzmd_ctp");
     EXPECT_EQ(replies[0]["payload"]["ok"], true);
     const auto frame = fx.last_frame(/*has_inst_id=*/true);
-    EXPECT_EQ(frame.type, DZ_FRAME_REQUEST_MD_CONNECT);
+    EXPECT_EQ(frame.type, dztrader::FRAME_REQUEST_MD_CONNECT);
     EXPECT_EQ(frame.instance_id,
               "dzmd_ctp");  // 契约 md-subscription: 定向帧 instance_id = 目标行情进程名
     EXPECT_EQ(frame.payload_size, 0u);
 }
 
-// md_disconnect 守卫通过：写 DZ_FRAME_REQUEST_MD_DISCONNECT + 回 md_disconnect_ack
+// md_disconnect 守卫通过：写 dztrader::FRAME_REQUEST_MD_DISCONNECT + 回 md_disconnect_ack
 TEST(MdControlDomainServiceTest, MdDisconnectOkWritesDisconnectFrame) {
     ShmFixture fx;
     MirrorStore store;
@@ -699,7 +702,7 @@ TEST(MdControlDomainServiceTest, MdDisconnectOkWritesDisconnectFrame) {
     EXPECT_EQ(replies[0]["type"], "md_disconnect_ack");
     EXPECT_EQ(replies[0]["payload"]["ok"], true);
     const auto frame = fx.last_frame(/*has_inst_id=*/true);
-    EXPECT_EQ(frame.type, DZ_FRAME_REQUEST_MD_DISCONNECT);
+    EXPECT_EQ(frame.type, dztrader::FRAME_REQUEST_MD_DISCONNECT);
     EXPECT_EQ(frame.instance_id, "dzmd_ctp");
     EXPECT_EQ(frame.payload_size, 0u);
 }
@@ -719,7 +722,7 @@ TEST(MdControlDomainServiceTest, MdDisconnectNoWriterRepliesError) {
     EXPECT_EQ(replies[0]["payload"]["message"], "invalid source or writer not ready");
 }
 
-// query_md_subscriptions 正常：写 DZ_FRAME_QUERY_MD_SUBSCRIPTIONS + 回 ack（无需 admin）
+// query_md_subscriptions 正常：写 dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS + 回 ack（无需 admin）
 TEST(MdControlDomainServiceTest, QuerySubscriptionsOkWritesQueryFrame) {
     ShmFixture fx;
     MirrorStore store;
@@ -736,7 +739,7 @@ TEST(MdControlDomainServiceTest, QuerySubscriptionsOkWritesQueryFrame) {
     EXPECT_EQ(replies[0]["seq"], 5);
     EXPECT_EQ(replies[0]["payload"]["ok"], true);
     const auto frame = fx.last_frame(/*has_inst_id=*/true);
-    EXPECT_EQ(frame.type, DZ_FRAME_QUERY_MD_SUBSCRIPTIONS);
+    EXPECT_EQ(frame.type, dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS);
     EXPECT_EQ(frame.instance_id, "dzmd_ctp");
     EXPECT_EQ(frame.payload["query"], "unsuccessful");
     EXPECT_FALSE(frame.payload.contains(
@@ -757,7 +760,7 @@ TEST(MdControlDomainServiceTest, QuerySubscriptionsMissingPayloadRepliesError) {
     ASSERT_EQ(replies.size(), 1u);
     EXPECT_EQ(replies[0]["type"], "error");
     EXPECT_EQ(replies[0]["payload"]["message"], "missing query or instruments");
-    EXPECT_EQ(fx.last_type(), static_cast<DzFrameType>(-1));
+    EXPECT_EQ(fx.last_type(), static_cast<dztrader::FrameType>(-1));
 }
 
 // query_md_subscriptions writer 缺失：回 error（API-only 无事件通道）

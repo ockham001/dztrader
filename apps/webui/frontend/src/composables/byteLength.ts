@@ -16,7 +16,7 @@
  * 用同一 API）；不手写 UTF-8 编码表——那是另一个必然会漂移的实现。
  */
 
-/** 账户 ID 上限 = `sizeof(DzAccountId) - 1`（契约 rest §2.9.7 / §2.9.12、契约 td-config §2.2） */
+/** 账户 ID 上限 = `sizeof(AccountId) - 1`（契约 rest §2.9.7 / §2.9.12、契约 td-config §2.2） */
 export const ACCOUNT_ID_MAX_BYTES = 31
 
 /** UTF-8 字节数：长度上限是**字节**不是字符，必须按字节拦 */

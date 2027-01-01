@@ -26,23 +26,23 @@ namespace dztrader::test {
 /// **新增无 instance_id 帧在此处登记**：把帧名加入下面的 false 列表，三处调用方
 /// 自动同步。依据《帧契约：general》§3 义务：新增帧时写端与全部接收方必须一致
 /// 登记。
-inline bool frame_has_instance_id(DzFrameType type) {
+inline bool frame_has_instance_id(dztrader::FrameType type) {
     switch (type) {
-        case DZ_FRAME_PRELOAD_EVENT_SHM:
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
-        case DZ_FRAME_SET_EVENT_SHM_CONFIG:
-        case DZ_FRAME_RTN_EVENT_SHM_CONFIG:
-        case DZ_FRAME_QUERY_FULL_SNAPSHOT:
-        case DZ_FRAME_NOTIFY_UI:
-        case DZ_FRAME_REQUEST_PROCESS_CONTROL:
-        case DZ_FRAME_RTN_PROCESS_STATUS:
-        case DZ_FRAME_SET_PROCESS_CONFIG:
-        case DZ_FRAME_RTN_PROCESS_CONFIG:
-        case DZ_FRAME_REQUEST_STRATEGY_REGISTER:
-        case DZ_FRAME_RTN_STRATEGY_REGISTER:
-        case DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG:
-        case DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
-        case DZ_FRAME_RTN_LOGICAL_POSITIONS:
+        case dztrader::FRAME_PRELOAD_EVENT_SHM:
+        case dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
+        case dztrader::FRAME_SET_EVENT_SHM_CONFIG:
+        case dztrader::FRAME_RTN_EVENT_SHM_CONFIG:
+        case dztrader::FRAME_QUERY_FULL_SNAPSHOT:
+        case dztrader::FRAME_NOTIFY_UI:
+        case dztrader::FRAME_REQUEST_PROCESS_CONTROL:
+        case dztrader::FRAME_RTN_PROCESS_STATUS:
+        case dztrader::FRAME_SET_PROCESS_CONFIG:
+        case dztrader::FRAME_RTN_PROCESS_CONFIG:
+        case dztrader::FRAME_REQUEST_STRATEGY_REGISTER:
+        case dztrader::FRAME_RTN_STRATEGY_REGISTER:
+        case dztrader::FRAME_SET_STRATEGY_CONSOLE_CONFIG:
+        case dztrader::FRAME_RTN_STRATEGY_CONSOLE_CONFIG:
+        case dztrader::FRAME_RTN_LOGICAL_POSITIONS:
             return false;
         default:
             return true;

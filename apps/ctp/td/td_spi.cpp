@@ -94,13 +94,13 @@ void TdSpi::OnRspUserLogin(CThostFtdcRspUserLoginField* pRspUserLogin,
         std::optional<std::string> parse_err;
         if (pRspInfo && pRspUserLogin && pRspInfo->ErrorID == 0) {
             // 解析 TradingDay "YYYYMMDD" 为距纪元天数
-            int32_t parsed = parse_ctp_date(pRspUserLogin->TradingDay);
-            if (parsed == DZ_DATE_NA) {
+            const dztrader::Date parsed = parse_ctp_date(pRspUserLogin->TradingDay);
+            if (parsed == dztrader::Date::INVALID) {
                 parse_err = std::format("invalid TradingDay: {}", pRspUserLogin->TradingDay);
                 SPDLOG_WARN("td trading day parse failed | account={} trading_day=\"{}\"",
                             account_id_, pRspUserLogin->TradingDay);
             } else {
-                days = parsed;
+                days = parsed.days_since_epoch();
                 SPDLOG_INFO("td login ok | account={} trading_day={} order_ref_max=\"{}\"",
                             account_id_, pRspUserLogin->TradingDay, pRspUserLogin->MaxOrderRef);
             }

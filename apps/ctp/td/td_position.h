@@ -8,9 +8,9 @@
 #include <vector>
 
 #include <dztrader/core/exchange.h>  // Exchange / parse_exchange_id 的注册表真相源
-#include <dztrader/data_type.h>      // DzDirection/DzPositionEffect/DzOrderStatus
-#include <dztrader/order_status.h>   // is_terminal_order_status（终态判定单一真相源）
-#include <dztrader/struct.h>         // DzTradeReport
+#include <dztrader/types.h>  // dztrader::Direction/dztrader::PositionEffect/dztrader::OrderStatus
+#include <dztrader/order_status.h>  // is_terminal_order_status（终态判定单一真相源）
+#include <dztrader/structs.h>       // dztrader::TradeReport
 
 namespace dztrader::ctp {
 
@@ -103,9 +103,9 @@ struct SideChange {
 struct ActiveOrderUpdate {
     std::string instrument_id;  // 必需: 防止跨合约冻结污染
     std::string order_ref;
-    DzDirection direction = DZ_DIRECTION_NET;  // 卖→平多, 买→平空
-    DzPositionEffect effect = DZ_POSITION_EFFECT_OPEN;
-    DzOrderStatus status = DZ_ORDER_SUBMITTING;
+    dztrader::Direction direction = dztrader::Direction::Net;  // 卖→平多, 买→平空
+    dztrader::PositionEffect effect = dztrader::PositionEffect::Open;
+    dztrader::OrderStatus status = dztrader::OrderStatus::Submitting;
     int64_t volume = 0;
     int64_t volume_traded = 0;
 };
@@ -137,16 +137,17 @@ public:
 
     /// 查询快照按方向覆盖持仓 (volume/yd 为绝对量, yd 夹取到 [0, volume])；
     /// 今/昨两桶的两套均价分别给值。查询缩量后立即夹取冻结, 避免推送 frozen > volume.
-    SideChange apply_query_side(DzDirection dir, const PositionSideSnapshot& snapshot);
+    SideChange apply_query_side(dztrader::Direction dir, const PositionSideSnapshot& snapshot);
 
     /// 逐笔批次快照（登录持仓明细对账成功后）按方向覆盖持仓：今/昨两桶直接采用给定批次
     /// （队头 = 最早开仓），总量由批次求和派生。调用方保证批次已与聚合快照对账一致。
-    SideChange apply_query_side_lots(DzDirection dir, const PositionSideLots& lots_snapshot);
+    SideChange apply_query_side_lots(dztrader::Direction dir,
+                                     const PositionSideLots& lots_snapshot);
 
     /// 成交回报驱动持仓增量. OPEN 按成交价追加今仓成本批次并更新两套均价;
     /// 平仓递减对应方向今昨：SHFE/INE 按平今/平昨标志；其余交易所的任意平仓标志都按
     /// 先开先平（昨仓先于今仓，昨仓耗尽后溢至今仓），并从桶内批次队头扣减成本.
-    SideChange apply_trade(const DzTradeReport& trade);
+    SideChange apply_trade(const dztrader::TradeReport& trade);
 
     /// 单笔活动委托单更新 (发单/成交推进/撤单). 终态或 OPEN 则移除冻结.
     SideChange apply_order(const ActiveOrderUpdate& order);
@@ -182,13 +183,13 @@ public:
     void clear() noexcept;
 
     /// 设置方向持仓的最近变更序号.
-    void set_seq(DzDirection dir, uint64_t seq) noexcept;
+    void set_seq(dztrader::Direction dir, uint64_t seq) noexcept;
 
     // --- 查询接口 ---
     const std::string& instrument_id() const noexcept { return instrument_id_; }
     const std::string& exchange_id() const noexcept { return exchange_id_; }
     Exchange exchange() const noexcept { return exchange_; }
-    const PositionSide& side(DzDirection dir) const noexcept;
+    const PositionSide& side(dztrader::Direction dir) const noexcept;
 
     int64_t long_available_today() const noexcept;
     int64_t short_available_today() const noexcept;
@@ -210,14 +211,14 @@ public:
 
 private:
     struct ActiveOrder {
-        DzDirection direction = DZ_DIRECTION_NET;
-        DzPositionEffect effect = DZ_POSITION_EFFECT_OPEN;
+        dztrader::Direction direction = dztrader::Direction::Net;
+        dztrader::PositionEffect effect = dztrader::PositionEffect::Open;
         int64_t volume = 0;
         int64_t traded = 0;
     };
 
-    PositionSide& mutable_side(DzDirection dir) noexcept;
-    PositionSideLots& mutable_lots(DzDirection dir) noexcept;
+    PositionSide& mutable_side(dztrader::Direction dir) noexcept;
+    PositionSideLots& mutable_lots(dztrader::Direction dir) noexcept;
     void recompute_frozen() noexcept;
 
     std::string instrument_id_;

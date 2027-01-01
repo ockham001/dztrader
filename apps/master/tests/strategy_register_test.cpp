@@ -58,8 +58,8 @@ std::string read_file_bytes(const std::filesystem::path& p) {
 class StrategyRegister : public ::testing::Test {
 protected:
     struct FrameBatch {
-        std::vector<DzFrameType> order;
-        std::map<DzFrameType, std::vector<nlohmann::json>> frames;
+        std::vector<dztrader::FrameType> order;
+        std::map<dztrader::FrameType, std::vector<nlohmann::json>> frames;
     };
 
     static void write_file(const std::filesystem::path& path,
@@ -175,9 +175,9 @@ protected:
             }
             shm::FrameView view(frame);
             // 跳过本测试自己注入的请求帧（reader 与请求 writer 同通道可见回环帧）
-            if (view.type() == DZ_FRAME_REQUEST_STRATEGY_REGISTER ||
-                view.type() == DZ_FRAME_SET_PROCESS_CONFIG ||
-                view.type() == DZ_FRAME_REQUEST_PROCESS_CONTROL) {
+            if (view.type() == dztrader::FRAME_REQUEST_STRATEGY_REGISTER ||
+                view.type() == dztrader::FRAME_SET_PROCESS_CONFIG ||
+                view.type() == dztrader::FRAME_REQUEST_PROCESS_CONTROL) {
                 continue;
             }
             batch.order.push_back(view.type());
@@ -203,7 +203,8 @@ protected:
     FrameBatch send_register_json(const nlohmann::json& payload) {
         auto reader = create_reader();
         auto writer = create_writer();
-        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_REQUEST_STRATEGY_REGISTER, payload));
+        EXPECT_TRUE(
+            platform::write_ext_json(writer, dztrader::FRAME_REQUEST_STRATEGY_REGISTER, payload));
         drain_events();
         return drain_all(reader);
     }
@@ -211,7 +212,7 @@ protected:
     FrameBatch send_register_raw(const std::string& raw) {
         auto reader = create_reader();
         auto writer = create_writer();
-        EXPECT_TRUE(writer.write_ext_frame(DZ_FRAME_REQUEST_STRATEGY_REGISTER,
+        EXPECT_TRUE(writer.write_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER,
                                            reinterpret_cast<const std::byte*>(raw.data()),
                                            static_cast<uint32_t>(raw.size())));
         writer.notify_subscribers();
@@ -223,7 +224,7 @@ protected:
         auto reader = create_reader();
         auto writer = create_writer();
         platform::SetProcessConfigReq req{.target = target, .config = patch};
-        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_SET_PROCESS_CONFIG, req));
+        EXPECT_TRUE(platform::write_ext_json(writer, dztrader::FRAME_SET_PROCESS_CONFIG, req));
         drain_events();
         return drain_all(reader);
     }
@@ -235,7 +236,7 @@ protected:
         auto writer = create_writer();
         platform::ProcessControlReq req{
             .action = action, .target = target, .config = std::move(config)};
-        EXPECT_TRUE(platform::write_ext_json(writer, DZ_FRAME_REQUEST_PROCESS_CONTROL, req));
+        EXPECT_TRUE(platform::write_ext_json(writer, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req));
         drain_events();
         return drain_all(reader);
     }
@@ -275,7 +276,7 @@ protected:
     /// 注册成功并排空其配置/状态/结果帧（供 SET 用例准备策略条目）。
     void register_python_strategy(const std::string& name, int64_t request_id) {
         const auto batch = send_register_json(python_registration(name, request_id));
-        auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+        auto it = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
         ASSERT_NE(it, batch.frames.end());
         ASSERT_EQ(it->second.back().value("ok", false), true);
     }
@@ -290,7 +291,7 @@ protected:
         const auto batch = send_register_json(payload);
         ASSERT_EQ(batch.frames.size(), 1u)
             << "failure must reply exactly one frame, got order=" << batch.order.size();
-        const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+        const auto it = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
         ASSERT_NE(it, batch.frames.end());
         ASSERT_EQ(it->second.size(), 1u);
         const auto& resp = it->second.back();
@@ -301,8 +302,8 @@ protected:
         ASSERT_TRUE(resp.contains("error"));
         ASSERT_TRUE(resp["error"].is_string());
         EXPECT_FALSE(resp["error"].get<std::string>().empty());
-        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
-        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+        EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+        EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), batch.frames.end());
         EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
         EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
         if (!strategy_name.empty()) {
@@ -330,8 +331,9 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
     const auto payload = native_registration("stg_demo", 42);
     const auto batch = send_register_json(payload);
     ASSERT_EQ(batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS,
-                                        DZ_FRAME_RTN_STRATEGY_REGISTER}));
+              (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                dztrader::FRAME_RTN_PROCESS_STATUS,
+                                                dztrader::FRAME_RTN_STRATEGY_REGISTER}));
 
     const std::string exe_str = (strategies_dir_ / "stg_demo").string();
     const std::string work_dir_str = strategies_dir_.string();
@@ -342,7 +344,7 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
         {"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}};
 
     // 帧 1: RTN_PROCESS_CONFIG 全量含新条目，字段补齐/可选字段正确、无 display_name/name
-    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, batch.frames.end());
     const auto& map = cit->second.back();
     ASSERT_TRUE(map.contains("stg_demo"));
@@ -368,7 +370,7 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
     EXPECT_TRUE(map.contains("dztd_ctp"));
 
     // 帧 2: RTN_PROCESS_STATUS（Stopped/pid=0/无 event/display_name 空）
-    const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    const auto sit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(sit, batch.frames.end());
     const auto& status = sit->second.back();
     EXPECT_EQ(status["name"], "stg_demo");
@@ -379,7 +381,7 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
     EXPECT_TRUE(!status.contains("message") || status["message"] == "");
 
     // 帧 3: RTN_STRATEGY_REGISTER 成功，ok=true 不得带 code/error
-    const auto rit = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto rit = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(rit, batch.frames.end());
     const auto& resp = rit->second.back();
     EXPECT_EQ(resp["request_id"], 42);
@@ -453,9 +455,10 @@ TEST_F(StrategyRegister, RegistersNativeStrategyWithDefaultsAndOrderedFrames) {
 TEST_F(StrategyRegister, RegistersPythonStrategyWithExplicitInterpreter) {
     const auto batch = send_register_json(python_registration("stg_py", 43));
     ASSERT_EQ(batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS,
-                                        DZ_FRAME_RTN_STRATEGY_REGISTER}));
-    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+              (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                dztrader::FRAME_RTN_PROCESS_STATUS,
+                                                dztrader::FRAME_RTN_STRATEGY_REGISTER}));
+    const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, batch.frames.end());
     const auto& cfg = cit->second.back().at("stg_py");
     EXPECT_EQ(cfg["kind"], "python");
@@ -467,7 +470,7 @@ TEST_F(StrategyRegister, RegistersPythonStrategyWithExplicitInterpreter) {
     EXPECT_EQ(cfg["enabled"], false);
     EXPECT_EQ(cfg["work_dir"], strategies_dir_.string());
     EXPECT_FALSE(cfg.contains("display_name"));
-    const auto rit = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto rit = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(rit, batch.frames.end());
     EXPECT_EQ(rit->second.back()["ok"], true);
     EXPECT_EQ(rit->second.back()["request_id"], 43);
@@ -507,15 +510,15 @@ TEST_F(StrategyRegister, DuplicateNameRejectedAsStrategyExists) {
     const nlohmann::json payload = python_registration("stg_py", 51);
     const auto batch = send_register_json(payload);
     ASSERT_EQ(batch.frames.size(), 1u);
-    const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto it = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(it, batch.frames.end());
     const auto& resp = it->second.back();
     EXPECT_EQ(resp["request_id"], 51);
     EXPECT_EQ(resp["ok"], false);
     EXPECT_EQ(resp["code"], "strategy_exists");
     EXPECT_TRUE(resp.contains("error") && resp["error"].is_string());
-    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
-    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), batch.frames.end());
     EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
     EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
     // 原条目保持不变
@@ -530,7 +533,7 @@ TEST_F(StrategyRegister, DuplicateNameRejectedAsStrategyExists) {
 // 忽略 ASCII 大小写重名 -> strategy_exists（先注册 Stg_Demo，再请求 stg_demo）；无副作用
 TEST_F(StrategyRegister, DuplicateNameCaseInsensitiveRejectedAsStrategyExists) {
     const auto first = send_register_json(native_registration("Stg_Demo", 52));
-    const auto fit = first.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto fit = first.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(fit, first.frames.end());
     EXPECT_EQ(fit->second.back()["ok"], true);
     ASSERT_NE(supervisor_->find_registry_entry("Stg_Demo"), nullptr);
@@ -539,14 +542,14 @@ TEST_F(StrategyRegister, DuplicateNameCaseInsensitiveRejectedAsStrategyExists) {
 
     const auto second = send_register_json(native_registration("stg_demo", 53));
     ASSERT_EQ(second.frames.size(), 1u);
-    const auto it = second.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto it = second.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(it, second.frames.end());
     const auto& resp = it->second.back();
     EXPECT_EQ(resp["request_id"], 53);
     EXPECT_EQ(resp["ok"], false);
     EXPECT_EQ(resp["code"], "strategy_exists");
-    EXPECT_EQ(second.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), second.frames.end());
-    EXPECT_EQ(second.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), second.frames.end());
+    EXPECT_EQ(second.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG), second.frames.end());
+    EXPECT_EQ(second.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), second.frames.end());
     EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
     EXPECT_EQ(supervisor_->registry_entries().size(), registry_before);
     EXPECT_EQ(supervisor_->find_registry_entry("stg_demo"), nullptr);
@@ -723,7 +726,7 @@ TEST_F(StrategyRegister, PersistFailureRollsBackAndRepliesConfigPersistFailed) {
 
     const auto batch = send_register_json(native_registration("stg_fail", 130));
     ASSERT_EQ(batch.frames.size(), 1u) << "persist failure must only reply result frame";
-    const auto it = batch.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto it = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(it, batch.frames.end());
     const auto& resp = it->second.back();
     EXPECT_EQ(resp["request_id"], 130);
@@ -739,7 +742,7 @@ TEST_F(StrategyRegister, PersistFailureRollsBackAndRepliesConfigPersistFailed) {
     // 移除阻塞后重试成功，证明回滚无残留 ghost 条目
     std::filesystem::remove_all(blocker);
     const auto retry = send_register_json(native_registration("stg_fail", 131));
-    const auto rit = retry.frames.find(DZ_FRAME_RTN_STRATEGY_REGISTER);
+    const auto rit = retry.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
     ASSERT_NE(rit, retry.frames.end());
     EXPECT_EQ(rit->second.back()["ok"], true);
     ASSERT_NE(supervisor_->find_registry_entry("stg_fail"), nullptr);
@@ -765,13 +768,13 @@ TEST_F(StrategyRegister, SetProcessConfigRejectsInvalidStrategyBusinessFields) {
     };
     for (const auto& patch : bad_patches) {
         const auto batch = send_set_process_config("stg_py", patch);
-        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end())
+        EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), batch.frames.end())
             << patch.dump();
-        const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
         ASSERT_NE(cit, batch.frames.end()) << patch.dump();
         ASSERT_TRUE(cit->second.back().contains("stg_py")) << patch.dump();
         EXPECT_EQ(cit->second.back()["stg_py"].dump(), mirror_before) << patch.dump();
-        const auto nit = batch.frames.find(DZ_FRAME_NOTIFY_UI);
+        const auto nit = batch.frames.find(dztrader::FRAME_NOTIFY_UI);
         ASSERT_NE(nit, batch.frames.end()) << patch.dump();
         EXPECT_EQ(nit->second.back()["level"], "error") << patch.dump();
         const std::string message = nit->second.back().value("message", std::string());
@@ -802,9 +805,9 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
         {"config_path", new_config_path},
     };
     const auto batch = send_set_process_config("stg_py", patch);
-    EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), batch.frames.end());
-    EXPECT_EQ(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end());
-    const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_NOTIFY_UI), batch.frames.end());
+    const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, batch.frames.end());
     const auto& full = cit->second.back().at("stg_py");
     EXPECT_EQ(full["args"], nlohmann::json::array({"--fast", "--verbose"}));
@@ -856,7 +859,7 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
 // Stopped+StopSucceeded， pending 清空；随后 md ready 不再 spawn、不再推 Running。
 TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     const auto reg_batch = send_register_json(native_registration("stg_life", 200));
-    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    ASSERT_EQ(reg_batch.frames.at(dztrader::FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
     const auto initial_disk = read_config_json();
     ASSERT_TRUE(initial_disk.contains("strategy") && initial_disk["strategy"].is_array());
     bool initial_found = false;
@@ -879,11 +882,12 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     // status Starting+StartSucceeded
     auto start_batch = send_process_control(platform::ProcessAction::Start, "stg_life");
     ASSERT_EQ(start_batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    const auto& start_cfg = start_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back();
+              (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                dztrader::FRAME_RTN_PROCESS_STATUS}));
+    const auto& start_cfg = start_batch.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back();
     ASSERT_TRUE(start_cfg.contains("stg_life"));
     EXPECT_EQ(start_cfg["stg_life"]["enabled"], true);
-    const auto& start_st = start_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    const auto& start_st = start_batch.frames.at(dztrader::FRAME_RTN_PROCESS_STATUS).back();
     EXPECT_EQ(start_st["name"], "stg_life");
     EXPECT_EQ(start_st["state"], "Starting");
     EXPECT_EQ(start_st["event"], "StartSucceeded");
@@ -910,20 +914,24 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     // 已 enabled=true 再 Start：仍按受理推 CONFIG + 状态帧（Starting+StartSucceeded）
     auto again_batch = send_process_control(platform::ProcessAction::Start, "stg_life");
     ASSERT_EQ(again_batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    EXPECT_EQ(again_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
-              true);
-    const auto& again_st = again_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+              (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                dztrader::FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(
+        again_batch.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
+        true);
+    const auto& again_st = again_batch.frames.at(dztrader::FRAME_RTN_PROCESS_STATUS).back();
     EXPECT_EQ(again_st["state"], "Starting");
     EXPECT_EQ(again_st["event"], "StartSucceeded");
 
     // Stop pending：CONFIG(enabled=false) + STATUS(Stopped+StopSucceeded)，pending 清空
     auto stop_batch = send_process_control(platform::ProcessAction::Stop, "stg_life");
     ASSERT_EQ(stop_batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    EXPECT_EQ(stop_batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
-              false);
-    const auto& stop_st = stop_batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+              (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                dztrader::FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(
+        stop_batch.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back()["stg_life"]["enabled"],
+        false);
+    const auto& stop_st = stop_batch.frames.at(dztrader::FRAME_RTN_PROCESS_STATUS).back();
     EXPECT_EQ(stop_st["name"], "stg_life");
     EXPECT_EQ(stop_st["state"], "Stopped");
     EXPECT_EQ(stop_st["event"], "StopSucceeded");
@@ -947,18 +955,19 @@ TEST_F(StrategyRegister, StrategyStartStopPersistsEnabledAndClearsPending) {
     auto ready_reader = create_reader();
     auto ready_writer = create_writer();
     shm_mgr_->create_md_channel("dzmd_ctp");
-    platform::write_ext_inst_raw(ready_writer, DZ_FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
+    platform::write_ext_inst_raw(ready_writer, dztrader::FRAME_NOTIFY_MD_STARTED, "dzmd_ctp");
     ready_writer.notify_subscribers();
     drain_events();
     auto ready_batch = drain_all(ready_reader);
-    EXPECT_EQ(ready_batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS), ready_batch.frames.end());
+    EXPECT_EQ(ready_batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS),
+              ready_batch.frames.end());
     EXPECT_EQ(supervisor_->find_child("stg_life"), nullptr);
 }
 
 // Start 携带非法 config：配置与 enabled=true 一起失败（旧 CONFIG + StartFailed，不启动）
 TEST_F(StrategyRegister, StrategyStartInvalidConfigKeepsEnabledAndRepliesOldConfig) {
     const auto reg_batch = send_register_json(native_registration("stg_cfg", 210));
-    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    ASSERT_EQ(reg_batch.frames.at(dztrader::FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
     const std::string file_before = read_file_bytes(cfg_path_);
     const auto* mirror_before_opt = shm_mgr_->process_config_store().find("stg_cfg");
     ASSERT_NE(mirror_before_opt, nullptr);
@@ -971,23 +980,23 @@ TEST_F(StrategyRegister, StrategyStartInvalidConfigKeepsEnabledAndRepliesOldConf
     };
     for (const auto& patch : bad_patches) {
         const auto batch = send_process_control(platform::ProcessAction::Start, "stg_cfg", patch);
-        const auto cit = batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
         ASSERT_NE(cit, batch.frames.end()) << patch.dump();
         ASSERT_TRUE(cit->second.back().contains("stg_cfg"));
         EXPECT_EQ(cit->second.back()["stg_cfg"].dump(), mirror_before) << patch.dump();
         EXPECT_EQ(cit->second.back()["stg_cfg"]["enabled"], false) << patch.dump();
-        const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        const auto sit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(sit, batch.frames.end()) << patch.dump();
         const auto& st = sit->second.back();
         EXPECT_EQ(st["name"], "stg_cfg") << patch.dump();
         EXPECT_EQ(st["state"], "Crashed") << patch.dump();
         EXPECT_EQ(st["event"], "StartFailed") << patch.dump();
-        ASSERT_NE(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end()) << patch.dump();
+        ASSERT_NE(batch.frames.find(dztrader::FRAME_NOTIFY_UI), batch.frames.end()) << patch.dump();
         // 帧序：CONFIG 先于 STATUS
         const auto cfg_pos =
-            std::find(batch.order.begin(), batch.order.end(), DZ_FRAME_RTN_PROCESS_CONFIG);
+            std::find(batch.order.begin(), batch.order.end(), dztrader::FRAME_RTN_PROCESS_CONFIG);
         const auto st_pos =
-            std::find(batch.order.begin(), batch.order.end(), DZ_FRAME_RTN_PROCESS_STATUS);
+            std::find(batch.order.begin(), batch.order.end(), dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(cfg_pos, batch.order.end());
         ASSERT_NE(st_pos, batch.order.end());
         EXPECT_LT(cfg_pos, st_pos) << patch.dump();
@@ -1007,18 +1016,18 @@ TEST_F(StrategyRegister, StrategyStartInvalidConfigKeepsEnabledAndRepliesOldConf
 // Start 携带合法 config：配置与 enabled=true 一起生效（CONFIG 含 patch 后全量 + enabled=true）
 TEST_F(StrategyRegister, StrategyStartWithConfigAppliesConfigAndEnabledTogether) {
     const auto reg_batch = send_register_json(native_registration("stg_cfg2", 220));
-    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    ASSERT_EQ(reg_batch.frames.at(dztrader::FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
     const auto batch = send_process_control(
         platform::ProcessAction::Start, "stg_cfg2",
         nlohmann::json{{"args", nlohmann::json::array({"--fast", "--verbose"})}});
-    ASSERT_EQ(batch.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    const auto& full = batch.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back().at("stg_cfg2");
+    ASSERT_EQ(batch.order, (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                             dztrader::FRAME_RTN_PROCESS_STATUS}));
+    const auto& full = batch.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back().at("stg_cfg2");
     EXPECT_EQ(full["args"], nlohmann::json::array({"--fast", "--verbose"}));
     EXPECT_EQ(full["enabled"], true);
     EXPECT_EQ(full["category"], "strategy");
     EXPECT_EQ(full["md_source"], "dzmd_ctp");
-    const auto& st = batch.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    const auto& st = batch.frames.at(dztrader::FRAME_RTN_PROCESS_STATUS).back();
     EXPECT_EQ(st["state"], "Starting");
     EXPECT_EQ(st["event"], "StartSucceeded");
     const auto* reg = supervisor_->find_registry_entry("stg_cfg2");
@@ -1042,35 +1051,37 @@ TEST_F(StrategyRegister, StrategyStartWithConfigAppliesConfigAndEnabledTogether)
 
     // 清理：Stop 清 pending
     const auto stop = send_process_control(platform::ProcessAction::Stop, "stg_cfg2");
-    ASSERT_EQ(stop.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    EXPECT_EQ(stop.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_cfg2"]["enabled"], false);
+    ASSERT_EQ(stop.order, (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                            dztrader::FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(stop.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back()["stg_cfg2"]["enabled"],
+              false);
 }
 
 // Stop 目标不存在 -> StopFailed（不改 enabled、不推 CONFIG）；
 // Stop 持久化失败 -> 旧 CONFIG + StopFailed，enabled/pending/磁盘不变
 TEST_F(StrategyRegister, StrategyStopFailureKeepsEnabledAndRepliesFailed) {
     const auto reg_batch = send_register_json(native_registration("stg_stop", 230));
-    ASSERT_EQ(reg_batch.frames.at(DZ_FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
+    ASSERT_EQ(reg_batch.frames.at(dztrader::FRAME_RTN_STRATEGY_REGISTER).back()["ok"], true);
 
     // 未注册目标 Stop：StopFailed + NOTIFY_UI，无 CONFIG 帧
     {
         const auto batch = send_process_control(platform::ProcessAction::Stop, "no_such_stg");
-        EXPECT_EQ(batch.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
-        const auto sit = batch.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+        EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG), batch.frames.end());
+        const auto sit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
         ASSERT_NE(sit, batch.frames.end());
         const auto& st = sit->second.back();
         EXPECT_EQ(st["name"], "no_such_stg");
         EXPECT_EQ(st["event"], "StopFailed");
-        ASSERT_NE(batch.frames.find(DZ_FRAME_NOTIFY_UI), batch.frames.end());
-        EXPECT_EQ(batch.frames.at(DZ_FRAME_NOTIFY_UI).back()["level"], "error");
+        ASSERT_NE(batch.frames.find(dztrader::FRAME_NOTIFY_UI), batch.frames.end());
+        EXPECT_EQ(batch.frames.at(dztrader::FRAME_NOTIFY_UI).back()["level"], "error");
     }
 
     // 先合法 Start -> enabled=true 且进入 pending
     const auto start = send_process_control(platform::ProcessAction::Start, "stg_stop");
-    ASSERT_EQ(start.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    EXPECT_EQ(start.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"], true);
+    ASSERT_EQ(start.order, (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                             dztrader::FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(start.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"],
+              true);
     ASSERT_NE(supervisor_->find_registry_entry("stg_stop"), nullptr);
     EXPECT_TRUE(supervisor_->find_registry_entry("stg_stop")->enabled);
     std::string pending_msg;
@@ -1081,15 +1092,15 @@ TEST_F(StrategyRegister, StrategyStopFailureKeepsEnabledAndRepliesFailed) {
     const auto blocker = std::filesystem::path(cfg_path_.string() + ".tmp");
     std::filesystem::create_directories(blocker);
     const auto failed = send_process_control(platform::ProcessAction::Stop, "stg_stop");
-    const auto cit = failed.frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    const auto cit = failed.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
     ASSERT_NE(cit, failed.frames.end());
     EXPECT_EQ(cit->second.back()["stg_stop"]["enabled"], true);  // 旧值
-    const auto sit = failed.frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    const auto sit = failed.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS);
     ASSERT_NE(sit, failed.frames.end());
     const auto& st = sit->second.back();
     EXPECT_EQ(st["name"], "stg_stop");
     EXPECT_EQ(st["event"], "StopFailed");
-    ASSERT_NE(failed.frames.find(DZ_FRAME_NOTIFY_UI), failed.frames.end());
+    ASSERT_NE(failed.frames.find(dztrader::FRAME_NOTIFY_UI), failed.frames.end());
     EXPECT_EQ(read_file_bytes(cfg_path_), file_before);
     ASSERT_NE(supervisor_->find_registry_entry("stg_stop"), nullptr);
     EXPECT_TRUE(supervisor_->find_registry_entry("stg_stop")->enabled);
@@ -1102,10 +1113,11 @@ TEST_F(StrategyRegister, StrategyStopFailureKeepsEnabledAndRepliesFailed) {
     // 移除阻塞后重试 Stop 成功：CONFIG(enabled=false) + Stopped+StopSucceeded
     std::filesystem::remove_all(blocker);
     const auto ok = send_process_control(platform::ProcessAction::Stop, "stg_stop");
-    ASSERT_EQ(ok.order,
-              (std::vector<DzFrameType>{DZ_FRAME_RTN_PROCESS_CONFIG, DZ_FRAME_RTN_PROCESS_STATUS}));
-    EXPECT_EQ(ok.frames.at(DZ_FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"], false);
-    const auto& ok_st = ok.frames.at(DZ_FRAME_RTN_PROCESS_STATUS).back();
+    ASSERT_EQ(ok.order, (std::vector<dztrader::FrameType>{dztrader::FRAME_RTN_PROCESS_CONFIG,
+                                                          dztrader::FRAME_RTN_PROCESS_STATUS}));
+    EXPECT_EQ(ok.frames.at(dztrader::FRAME_RTN_PROCESS_CONFIG).back()["stg_stop"]["enabled"],
+              false);
+    const auto& ok_st = ok.frames.at(dztrader::FRAME_RTN_PROCESS_STATUS).back();
     EXPECT_EQ(ok_st["state"], "Stopped");
     EXPECT_EQ(ok_st["event"], "StopSucceeded");
     EXPECT_FALSE(supervisor_->is_pending_strategy("stg_stop", pending_msg));

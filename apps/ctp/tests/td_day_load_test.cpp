@@ -19,6 +19,7 @@
 
 #include <dztrader/core/core_struct.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/tdstore/trade_db.h>
 
 #include "td/td_day_load.h"
@@ -66,14 +67,14 @@ void insert_order(SQLite::Database& db,
                   int64_t order_id,
                   const char* order_ref,
                   int64_t seq,
-                  int8_t status,
+                  dztrader::OrderStatus status,
                   int32_t vol_traded,
                   int32_t vol_canceled,
                   int64_t update_time,
-                  int8_t direction,
+                  dztrader::Direction direction,
                   const nlohmann::json& extra_ext = nlohmann::json::object(),
                   double avg_price = 0.0,
-                  DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN) {
+                  dztrader::PositionEffect position_effect = dztrader::PositionEffect::Open) {
     nlohmann::json ext = extra_ext;
     ext["order_ref"] = order_ref;
     if (vol_canceled != 0) {
@@ -136,7 +137,7 @@ void insert_position(SQLite::Database& db,
                      const char* day,
                      const char* instrument,
                      int64_t seq,
-                     int8_t direction) {
+                     dztrader::Direction direction) {
     SQLite::Statement s(
         db,
         "INSERT OR REPLACE INTO positions (account_id, date, instrument_id, exchange_id,"
@@ -182,8 +183,8 @@ void insert_taccount(SQLite::Database& db, const std::string& acct, const char* 
 /// `order_sys_id` 留空、计数器留 0。
 nlohmann::json make_leg_ext(const char* order_ref,
                             const char* order_sys_id,
-                            DzPositionEffect effect,
-                            DzOrderStatus status,
+                            dztrader::PositionEffect effect,
+                            dztrader::OrderStatus status,
                             int32_t volume,
                             int32_t volume_traded) {
     nlohmann::json leg = nlohmann::json::object();
@@ -195,7 +196,7 @@ nlohmann::json make_leg_ext(const char* order_ref,
     leg[kOrderLegExtStatus] = static_cast<int>(status);
     leg[kOrderLegExtVolume] = volume;
     leg[kOrderLegExtVolumeTraded] = volume_traded;
-    if (status != DZ_ORDER_SUBMITTING) {
+    if (status != dztrader::OrderStatus::Submitting) {
         // 已回报的 leg 带柜台时间（重启后重放去重按 leg 比这几个字段）。
         leg[kOrderLegExtTime] = 34245;
         leg[kOrderLegExtInsertTime] = 1720000000;
@@ -212,10 +213,10 @@ nlohmann::json make_leg_ext(const char* order_ref,
 TEST_F(TdDayLoadTest, QueryMaxSeqOrdersIsMax) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 20, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 20,
+                     dztrader::OrderStatus::AllTraded, 5, 0, 1000, dztrader::Direction::Long);
         insert_trade(db, "acc1", "20260901", "T001", 9, 1);
-        insert_position(db, "acc1", "20260901", "IF2506", 12, DZ_DIRECTION_LONG);
+        insert_position(db, "acc1", "20260901", "IF2506", 12, dztrader::Direction::Long);
         insert_taccount(db, "acc1", "20260901", 3);
     }
     auto ro = open_ro();
@@ -226,10 +227,10 @@ TEST_F(TdDayLoadTest, QueryMaxSeqOrdersIsMax) {
 TEST_F(TdDayLoadTest, QueryMaxSeqTradesIsMax) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         insert_trade(db, "acc1", "20260901", "T001", 20, 1);
-        insert_position(db, "acc1", "20260901", "IF2506", 12, DZ_DIRECTION_LONG);
+        insert_position(db, "acc1", "20260901", "IF2506", 12, dztrader::Direction::Long);
         insert_taccount(db, "acc1", "20260901", 3);
     }
     auto ro = open_ro();
@@ -239,10 +240,10 @@ TEST_F(TdDayLoadTest, QueryMaxSeqTradesIsMax) {
 TEST_F(TdDayLoadTest, QueryMaxSeqPositionsIsMax) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         insert_trade(db, "acc1", "20260901", "T001", 9, 1);
-        insert_position(db, "acc1", "20260901", "IF2506", 20, DZ_DIRECTION_LONG);
+        insert_position(db, "acc1", "20260901", "IF2506", 20, dztrader::Direction::Long);
         insert_taccount(db, "acc1", "20260901", 3);
     }
     auto ro = open_ro();
@@ -252,10 +253,10 @@ TEST_F(TdDayLoadTest, QueryMaxSeqPositionsIsMax) {
 TEST_F(TdDayLoadTest, QueryMaxSeqTradingAccountsIsMax) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         insert_trade(db, "acc1", "20260901", "T001", 9, 1);
-        insert_position(db, "acc1", "20260901", "IF2506", 12, DZ_DIRECTION_LONG);
+        insert_position(db, "acc1", "20260901", "IF2506", 12, dztrader::Direction::Long);
         insert_taccount(db, "acc1", "20260901", 20);
     }
     auto ro = open_ro();
@@ -270,8 +271,8 @@ TEST_F(TdDayLoadTest, QueryMaxSeqTradingAccountsIsMax) {
 TEST_F(TdDayLoadTest, QueryMaxSeqThrowsOnMissingTable) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 5, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         db.exec("DROP TABLE trading_accounts");
     }
     auto ro = open_ro();
@@ -297,8 +298,8 @@ TEST_F(TdDayLoadTest, QueryMaxSeqThrowsOnCorruptDatabase) {
 TEST_F(TdDayLoadTest, DayLoadWaitsOutExclusiveLockWindow) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 7, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 7, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         db.exec("PRAGMA journal_mode=delete");
     }
     auto locker = open_rw();
@@ -329,16 +330,18 @@ TEST_F(TdDayLoadTest, DayLoadWaitsOutExclusiveLockWindow) {
 TEST_F(TdDayLoadTest, LoadTradingDayOnlyCurrentDay) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 11, DZ_ORDER_NOT_TRADED, 0, 0, 1000,
-                     DZ_DIRECTION_LONG);
-        insert_order(db, "acc1", "20260901", 2, "000000000002", 13, DZ_ORDER_ALL_TRADED, 5, 0, 2000,
-                     DZ_DIRECTION_SHORT);
-        insert_order(db, "acc1", "20260831", 3, "000000000003", 5, DZ_ORDER_ALL_TRADED, 5, 0, 900,
-                     DZ_DIRECTION_LONG);  // 历史日
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 11,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Long);
+        insert_order(db, "acc1", "20260901", 2, "000000000002", 13,
+                     dztrader::OrderStatus::AllTraded, 5, 0, 2000, dztrader::Direction::Short);
+        insert_order(db, "acc1", "20260831", 3, "000000000003", 5, dztrader::OrderStatus::AllTraded,
+                     5, 0, 900,
+                     dztrader::Direction::Long);  // 历史日
         insert_trade(db, "acc1", "20260901", "T001", 12, 1);
         insert_trade(db, "acc1", "20260831", "T002", 6, 3);  // 历史日
-        insert_order(db, "other", "20260901", 9, "000000000009", 99, DZ_ORDER_ALL_TRADED, 5, 0,
-                     9000, DZ_DIRECTION_LONG);  // 其他账户
+        insert_order(db, "other", "20260901", 9, "000000000009", 99,
+                     dztrader::OrderStatus::AllTraded, 5, 0, 9000,
+                     dztrader::Direction::Long);  // 其他账户
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -360,12 +363,13 @@ TEST_F(TdDayLoadTest, LoadTradingDayOnlyCurrentDay) {
 TEST_F(TdDayLoadTest, StartSeqIsFourTableMaxAcrossDays) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 30, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
-        insert_order(db, "acc1", "20260831", 2, "000000000002", 50, DZ_ORDER_ALL_TRADED, 5, 0, 900,
-                     DZ_DIRECTION_LONG);  // 历史日更大 seq
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 30,
+                     dztrader::OrderStatus::AllTraded, 5, 0, 1000, dztrader::Direction::Long);
+        insert_order(db, "acc1", "20260831", 2, "000000000002", 50,
+                     dztrader::OrderStatus::AllTraded, 5, 0, 900,
+                     dztrader::Direction::Long);  // 历史日更大 seq
         insert_trade(db, "acc1", "20260830", "T009", 55, 2);
-        insert_position(db, "acc1", "20260901", "IF2506", 40, DZ_DIRECTION_LONG);
+        insert_position(db, "acc1", "20260901", "IF2506", 40, dztrader::Direction::Long);
         insert_taccount(db, "acc1", "20260901", 45);
     }
     auto ro = open_ro();
@@ -385,8 +389,8 @@ TEST_F(TdDayLoadTest, LoadRestoresOrderExt) {
         ext["order_sys_id"] = "123456";
         ext["error_id"] = 31;
         ext["error_msg"] = "ctp rejects";
-        insert_order(db, "acc1", "20260901", 1, "000000000123", 8, DZ_ORDER_REJECTED, 0, 2, 1234,
-                     DZ_DIRECTION_LONG, ext);
+        insert_order(db, "acc1", "20260901", 1, "000000000123", 8, dztrader::OrderStatus::Rejected,
+                     0, 2, 1234, dztrader::Direction::Long, ext);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -404,16 +408,16 @@ TEST_F(TdDayLoadTest, LoadRestoresOrderExt) {
 TEST_F(TdDayLoadTest, DirectionReadAsInt) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 1, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
-        insert_order(db, "acc1", "20260901", 2, "000000000002", 2, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_SHORT);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 1, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
+        insert_order(db, "acc1", "20260901", 2, "000000000002", 2, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Short);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
     ASSERT_EQ(day.orders.size(), 2u);
-    EXPECT_EQ(day.orders[0].base.direction, 1);
-    EXPECT_EQ(day.orders[1].base.direction, -1);
+    EXPECT_EQ(day.orders[0].base.direction, dztrader::Direction::Long);
+    EXPECT_EQ(day.orders[1].base.direction, dztrader::Direction::Short);
 }
 
 // ============================================================================
@@ -424,8 +428,8 @@ TEST_F(TdDayLoadTest, DirectionReadAsInt) {
 TEST_F(TdDayLoadTest, SeqAllocatorSeedsFromDbMaxAndIsMonotonic) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 7, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 7, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
         insert_trade(db, "acc1", "20260901", "T001", 9, 1);
     }
     auto ro = open_ro();
@@ -473,8 +477,8 @@ TEST_F(TdDayLoadTest, SeqAllocatorStartsAtOneForEmptyAccountInLiveDb) {
 TEST_F(TdDayLoadTest, SeqAllocatorAbsorbsSessionProgress) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 3, DZ_ORDER_ALL_TRADED, 5, 0, 1000,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 3, dztrader::OrderStatus::AllTraded,
+                     5, 0, 1000, dztrader::Direction::Long);
     }
     auto ro = open_ro();
     AccountSeqAllocator alloc;
@@ -486,8 +490,8 @@ TEST_F(TdDayLoadTest, SeqAllocatorAbsorbsSessionProgress) {
     {
         auto db = open_rw();
         for (int i = 5; i <= 9; ++i) {
-            insert_order(db, "acc1", "20260901", i, "000000000005", i, DZ_ORDER_ALL_TRADED, 5, 0,
-                         1000, DZ_DIRECTION_LONG);
+            insert_order(db, "acc1", "20260901", i, "000000000005", i,
+                         dztrader::OrderStatus::AllTraded, 5, 0, 1000, dztrader::Direction::Long);
         }
     }
     EXPECT_EQ(alloc.next("acc1"), 10u);  // 吸收 DB MAX=9, 不撞号
@@ -499,14 +503,14 @@ TEST_F(TdDayLoadTest, SeqAllocatorAbsorbsSessionProgress) {
 // ============================================================================
 
 TEST_F(TdDayLoadTest, BuildNoSessionRejectFields) {
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     req.order_id = 12345;
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "IF2506");
-    req.direction = DZ_DIRECTION_LONG;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_OPEN;
+    req.direction = dztrader::Direction::Long;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Open;
     req.price = 3900.5;
     req.volume = 2;
 
@@ -517,16 +521,16 @@ TEST_F(TdDayLoadTest, BuildNoSessionRejectFields) {
     EXPECT_STREQ(rec.base.strategy_id, "strat1");
     EXPECT_STREQ(rec.base.account_id, "acc1");
     EXPECT_STREQ(rec.base.instrument_id, "IF2506");
-    EXPECT_EQ(rec.base.direction, DZ_DIRECTION_LONG);
-    EXPECT_EQ(rec.base.price_type, DZ_PRICE_LIMIT);
-    EXPECT_EQ(rec.base.position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(rec.base.direction, dztrader::Direction::Long);
+    EXPECT_EQ(rec.base.price_type, dztrader::PriceType::Limit);
+    EXPECT_EQ(rec.base.position_effect, dztrader::PositionEffect::Open);
     EXPECT_EQ(rec.base.price, 3900.5);
     EXPECT_EQ(rec.base.volume, 2);
     EXPECT_EQ(rec.base.volume_traded, 0);
-    EXPECT_EQ(rec.base.status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(rec.base.status, dztrader::OrderStatus::Rejected);
     EXPECT_STREQ(rec.base.remark, "账户未连接");
-    EXPECT_EQ(rec.base.date, day);
-    EXPECT_EQ(rec.base.time, 9 * 3600 + 30 * 60 + 5);
+    EXPECT_EQ(rec.base.date, dztrader::Date{day});
+    EXPECT_EQ(rec.base.time, dztrader::Time{9 * 3600 + 30 * 60 + 5});
     EXPECT_STREQ(rec.trading_day, "20260901");
     EXPECT_EQ(rec.volume_canceled, 2);
     EXPECT_EQ(rec.error_id, -1);                // 本地拒单
@@ -549,7 +553,7 @@ TEST_F(TdDayLoadTest, TradeRecordOnlySchemaV1Fields) {
     EXPECT_STREQ(day.trades[0].trading_day, "20260901");
 }
 
-// format_day_text: DzDate -> "YYYYMMDD" 文本; 0/非法回落 "00000000"
+// format_day_text: dztrader::Date -> "YYYYMMDD" 文本; 0/非法回落 "00000000"
 // (登录日装载的 date 过滤值, 与拒单行 trading_day 列共用同一实现).
 TEST_F(TdDayLoadTest, FormatDayText) {
     EXPECT_EQ(format_day_text(dztrader::Date::from_year_month_day(2026, 9, 1).days_since_epoch()),
@@ -659,7 +663,7 @@ TEST(TdDayLoadOrderRecordWithAvgTest, OnlyAvgPriceChanges) {
     base.base.seq = 42;
     base.base.volume = 5;
     base.base.volume_traded = 2;
-    base.base.status = DZ_ORDER_PART_TRADED;
+    base.base.status = dztrader::OrderStatus::PartTraded;
     base.base.avg_price = 0.0;
     base.update_time = 1000;
     base.volume_canceled = 1;
@@ -673,7 +677,7 @@ TEST(TdDayLoadOrderRecordWithAvgTest, OnlyAvgPriceChanges) {
     EXPECT_EQ(out.update_time, 1000);
     EXPECT_EQ(out.volume_canceled, 1);
     EXPECT_EQ(out.base.volume_traded, 2);
-    EXPECT_EQ(out.base.status, DZ_ORDER_PART_TRADED);
+    EXPECT_EQ(out.base.status, dztrader::OrderStatus::PartTraded);
     EXPECT_EQ(out.base.order_id, 7);
     EXPECT_STREQ(out.trading_day, "20260901");
     EXPECT_STREQ(out.order_ref, "000000000042");
@@ -691,13 +695,15 @@ TEST_F(TdDayLoadTest, DayLoadRebuildsOrderAvgFromTrades) {
     {
         auto db = open_rw();
         // order 1: DB avg_price 是旧值 (昨日的 3900), 当日两笔成交 → 应被聚合均价覆盖
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 11, DZ_ORDER_PART_TRADED, 4, 0,
-                     1000, DZ_DIRECTION_LONG, nlohmann::json::object(), 3900.0);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 11,
+                     dztrader::OrderStatus::PartTraded, 4, 0, 1000, dztrader::Direction::Long,
+                     nlohmann::json::object(), 3900.0);
         insert_trade(db, "acc1", "20260901", "T001", 12, 1, 3900.0, 1);
         insert_trade(db, "acc1", "20260901", "T002", 13, 1, 3903.0, 3);
         // order 2: 当日无成交 (跨日 GFD 单) → 保留 DB 值, 不被清零
-        insert_order(db, "acc1", "20260901", 2, "000000000002", 14, DZ_ORDER_NOT_TRADED, 0, 0, 2000,
-                     DZ_DIRECTION_LONG, nlohmann::json::object(), 3888.5);
+        insert_order(db, "acc1", "20260901", 2, "000000000002", 14,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 2000, dztrader::Direction::Long,
+                     nlohmann::json::object(), 3888.5);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -719,8 +725,9 @@ TEST_F(TdDayLoadTest, DayLoadRebuildsOrderAvgFromTrades) {
 TEST_F(TdDayLoadTest, DayLoadIgnoresHistoryDayTradesForAvg) {
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 1, "000000000001", 11, DZ_ORDER_PART_TRADED, 4, 0,
-                     1000, DZ_DIRECTION_LONG, nlohmann::json::object(), 3900.0);
+        insert_order(db, "acc1", "20260901", 1, "000000000001", 11,
+                     dztrader::OrderStatus::PartTraded, 4, 0, 1000, dztrader::Direction::Long,
+                     nlohmann::json::object(), 3900.0);
         insert_trade(db, "acc1", "20260831", "T900", 9, 1, 3800.0, 5);  // 历史日成交
     }
     auto ro = open_ro();
@@ -783,17 +790,17 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
         // 已回报的本地挂单: order_ref 与 OrderSysID 都在 ext 里 (OrderSysID 按回报原样)
         nlohmann::json ext = nlohmann::json::object();
         ext["order_sys_id"] = "    900011";
-        insert_order(db, "acc1", "20260901", 11, "000000000011", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_LONG, ext);
+        insert_order(db, "acc1", "20260901", 11, "000000000011", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Long, ext);
         // 刚提交就重启的本地单: 回报未到, ext 里没有 OrderSysID, 只有 order_ref
-        insert_order(db, "acc1", "20260901", 12, "000000000012", 11, DZ_ORDER_SUBMITTING, 0, 0, 0,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 12, "000000000012", 11,
+                     dztrader::OrderStatus::Submitting, 0, 0, 0, dztrader::Direction::Long);
         // 外部单: 策略标识 /external, 不属于本系统发出的委托
-        insert_order(db, "acc1", "20260901", 13, "000000000013", 12, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 13, "000000000013", 12,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Long);
         SQLite::Statement s(
             db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=13");
-        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.bind(1, dztrader::platform::STRATEGY_ID_EXTERNAL);
         s.exec();
         // 本地单的策略标识同样在列里: 重建撤单映射时一并带回 (重放回报的 strategy_id 回填依赖它)
         SQLite::Statement s2(
@@ -825,7 +832,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     EXPECT_TRUE(pending->order_sys_id.empty());
 
     // order_ref -> order_id: CTP 重放旧委托时复用原 order_id
-    const DzOrderId* by_ref = map.find_by_order_ref("000000000011");
+    const dztrader::OrderId* by_ref = map.find_by_order_ref("000000000011");
     ASSERT_NE(by_ref, nullptr);
     EXPECT_EQ(*by_ref, 11);
     // 策略标识随映射重建: 重启后重放回报仍能按策略归因 (不落成空串)
@@ -835,7 +842,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
 
     // 外部单同样参与重建（#788）：能力判定只看定位字段，与来源无关。策略列 `/external`
     // 也从库里还原（重放回报的归属回填依赖它）。
-    const DzOrderId* ext_by_ref = map.find_by_order_ref("000000000013");
+    const dztrader::OrderId* ext_by_ref = map.find_by_order_ref("000000000013");
     ASSERT_NE(ext_by_ref, nullptr);
     EXPECT_EQ(*ext_by_ref, 13);
     const std::vector<CancelContext>* ext_contexts = map.find_cancel_contexts(13);
@@ -844,7 +851,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     EXPECT_EQ(ext_contexts->front().order_ref, "000000000013");
     const std::string* ext_strategy = map.find_strategy(13);
     ASSERT_NE(ext_strategy, nullptr);
-    EXPECT_EQ(*ext_strategy, DZ_STRATEGY_ID_EXTERNAL)
+    EXPECT_EQ(*ext_strategy, dztrader::platform::STRATEGY_ID_EXTERNAL)
         << "the DB attribution must survive the rebuild (replay reports keep it)";
 }
 
@@ -854,11 +861,11 @@ TEST_F(TdDayLoadTest, RebuildSkipsRowsWithoutLocationFields) {
     // 与来源（是不是 `/external`）无关。
     {
         auto db = open_rw();
-        insert_order(db, "acc1", "20260901", 14, /*order_ref=*/"", 10, DZ_ORDER_NOT_TRADED, 0, 0, 0,
-                     DZ_DIRECTION_LONG);
+        insert_order(db, "acc1", "20260901", 14, /*order_ref=*/"", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 0, dztrader::Direction::Long);
         SQLite::Statement s(
             db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=14");
-        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.bind(1, dztrader::platform::STRATEGY_ID_EXTERNAL);
         s.exec();
     }
     auto ro = open_ro();
@@ -891,17 +898,17 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
         // 单值键表示主 leg（第 1 条），legs 数组存全部 3 条。
         nlohmann::json ext = nlohmann::json::object();
         ext[kOrderExtOrderSysId] = "    900101";
-        ext["leg_position_effect"] = static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+        ext["leg_position_effect"] = static_cast<int>(dztrader::PositionEffect::CloseYesterday);
         ext[kOrderExtLegs] = nlohmann::json::array(
-            {make_leg_ext("000000000101", "    900101", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                          DZ_ORDER_NOT_TRADED, 2, 0),
-             make_leg_ext("000000000102", "    900102", DZ_POSITION_EFFECT_CLOSE_TODAY,
-                          DZ_ORDER_NOT_TRADED, 1, 0),
-             make_leg_ext("000000000103", "    900103", DZ_POSITION_EFFECT_OPEN,
-                          DZ_ORDER_NOT_TRADED, 2, 0)});
-        insert_order(db, "acc1", "20260901", 101, "000000000101", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_SHORT, ext, /*avg_price=*/0.0,
-                     DZ_POSITION_EFFECT_AUTO);
+            {make_leg_ext("000000000101", "    900101", dztrader::PositionEffect::CloseYesterday,
+                          dztrader::OrderStatus::NotTraded, 2, 0),
+             make_leg_ext("000000000102", "    900102", dztrader::PositionEffect::CloseToday,
+                          dztrader::OrderStatus::NotTraded, 1, 0),
+             make_leg_ext("000000000103", "    900103", dztrader::PositionEffect::Open,
+                          dztrader::OrderStatus::NotTraded, 2, 0)});
+        insert_order(db, "acc1", "20260901", 101, "000000000101", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Short,
+                     ext, /*avg_price=*/0.0, dztrader::PositionEffect::Auto);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -929,7 +936,7 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
     // 逐 leg 的 order_ref -> order_id 映射同样恢复：CTP 重放这 3 条 leg 时
     // 全部命中本地父单，不会被当成外部单。
     for (int i = 0; i < 3; ++i) {
-        const DzOrderId* by_ref = map.find_by_order_ref(refs[i]);
+        const dztrader::OrderId* by_ref = map.find_by_order_ref(refs[i]);
         ASSERT_NE(by_ref, nullptr) << refs[i];
         EXPECT_EQ(*by_ref, 101);
     }
@@ -943,15 +950,16 @@ TEST_F(TdDayLoadTest, RebuildRestoresExternalMultiLegCancelLocators) {
         nlohmann::json ext = nlohmann::json::object();
         ext[kOrderExtOrderSysId] = "    900701";
         ext[kOrderExtLegs] = nlohmann::json::array(
-            {make_leg_ext("000000000701", "    900701", DZ_POSITION_EFFECT_OPEN,
-                          DZ_ORDER_NOT_TRADED, 1, 0),
-             make_leg_ext("000000000702", "    900702", DZ_POSITION_EFFECT_OPEN,
-                          DZ_ORDER_NOT_TRADED, 1, 0)});
-        insert_order(db, "acc1", "20260901", 701, "000000000701", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_LONG, ext);
+            {make_leg_ext("000000000701", "    900701", dztrader::PositionEffect::Open,
+                          dztrader::OrderStatus::NotTraded, 1, 0),
+             make_leg_ext("000000000702", "    900702", dztrader::PositionEffect::Open,
+                          dztrader::OrderStatus::NotTraded, 1, 0)});
+        insert_order(db, "acc1", "20260901", 701, "000000000701", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Long,
+                     ext);
         SQLite::Statement s(
             db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=701");
-        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.bind(1, dztrader::platform::STRATEGY_ID_EXTERNAL);
         s.exec();
     }
     auto ro = open_ro();
@@ -970,13 +978,13 @@ TEST_F(TdDayLoadTest, RebuildRestoresExternalMultiLegCancelLocators) {
     EXPECT_EQ((*contexts)[1].order_ref, "000000000702");
     EXPECT_EQ((*contexts)[1].order_sys_id, "    900702");
     for (const char* ref : {"000000000701", "000000000702"}) {
-        const DzOrderId* by_ref = map.find_by_order_ref(ref);
+        const dztrader::OrderId* by_ref = map.find_by_order_ref(ref);
         ASSERT_NE(by_ref, nullptr) << ref;
         EXPECT_EQ(*by_ref, 701);
     }
     const std::string* strategy = map.find_strategy(701);
     ASSERT_NE(strategy, nullptr);
-    EXPECT_EQ(*strategy, DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_EQ(*strategy, dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdDayLoadTest, RebuildSkipsLegWithoutLocatorContext) {
@@ -987,12 +995,14 @@ TEST_F(TdDayLoadTest, RebuildSkipsLegWithoutLocatorContext) {
         nlohmann::json ext = nlohmann::json::object();
         ext[kOrderExtOrderSysId] = "    900801";
         ext[kOrderExtLegs] = nlohmann::json::array(
-            {make_leg_ext("000000000801", "    900801", DZ_POSITION_EFFECT_OPEN,
-                          DZ_ORDER_NOT_TRADED, 1, 0),
+            {make_leg_ext("000000000801", "    900801", dztrader::PositionEffect::Open,
+                          dztrader::OrderStatus::NotTraded, 1, 0),
              // 第二条 leg 没有任何柜台坐标（写端损坏 / 混版残留的形态）。
-             make_leg_ext("", "", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
-        insert_order(db, "acc1", "20260901", 801, "000000000801", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_LONG, ext);
+             make_leg_ext("", "", dztrader::PositionEffect::Open, dztrader::OrderStatus::NotTraded,
+                          1, 0)});
+        insert_order(db, "acc1", "20260901", 801, "000000000801", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Long,
+                     ext);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -1016,10 +1026,12 @@ TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {
         auto db = open_rw();
         nlohmann::json ext = nlohmann::json::object();
         ext[kOrderExtOrderSysId] = "    900105";
-        ext[kOrderExtLegs] = nlohmann::json::array({make_leg_ext(
-            "000000000106", "    900106", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
-        insert_order(db, "acc1", "20260901", 105, "000000000105", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_LONG, ext);
+        ext[kOrderExtLegs] = nlohmann::json::array(
+            {make_leg_ext("000000000106", "    900106", dztrader::PositionEffect::Open,
+                          dztrader::OrderStatus::NotTraded, 1, 0)});
+        insert_order(db, "acc1", "20260901", 105, "000000000105", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Long,
+                     ext);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -1046,8 +1058,9 @@ TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
         ext[kOrderExtOrderSysId] = "    900201";
         ext["future_top_level_key"] = {{"nested", true}, {"count", 3}};
         nlohmann::json legs = nlohmann::json::array();
-        legs.push_back(make_leg_ext("000000000201", "    900201", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                    DZ_ORDER_NOT_TRADED, 2, 0));
+        legs.push_back(make_leg_ext("000000000201", "    900201",
+                                    dztrader::PositionEffect::CloseYesterday,
+                                    dztrader::OrderStatus::NotTraded, 2, 0));
         // 坏元素：不是对象 → 跳过
         legs.push_back("not-an-object");
         // 坏元素：字段类型不符 → 对应字段取零值，元素本身仍可恢复（order_ref 有效）
@@ -1058,15 +1071,16 @@ TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
         bad["future_leg_key"] = 7;    // 未知键 → 忽略
         legs.push_back(bad);
         ext[kOrderExtLegs] = legs;
-        insert_order(db, "acc1", "20260901", 201, "000000000201", 10, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_SHORT, ext, /*avg_price=*/0.0,
-                     DZ_POSITION_EFFECT_AUTO);
+        insert_order(db, "acc1", "20260901", 201, "000000000201", 10,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Short,
+                     ext, /*avg_price=*/0.0, dztrader::PositionEffect::Auto);
         // 另一行：legs 键存在但**不是数组**（旧写端 / 损坏数据）→ 忽略，回落单值键。
         nlohmann::json bad_shape = nlohmann::json::object();
         bad_shape[kOrderExtOrderSysId] = "    900202";
         bad_shape[kOrderExtLegs] = "broken";
-        insert_order(db, "acc1", "20260901", 202, "000000000202", 11, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1720000100, DZ_DIRECTION_LONG, bad_shape);
+        insert_order(db, "acc1", "20260901", 202, "000000000202", 11,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1720000100, dztrader::Direction::Long,
+                     bad_shape);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -1079,7 +1093,7 @@ TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
     EXPECT_EQ(std::string(day.orders[0].legs[1].external_order_id), "")
         << "wrong-typed order_sys_id is ignored (zero value), not fatal";
     EXPECT_EQ(static_cast<int>(day.orders[0].legs[1].position_effect),
-              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+              static_cast<int>(dztrader::PositionEffect::Auto))
         << "wrong-typed effect falls back to the zero value";
     // 坏形状行：legs 不是数组 → 空数组，回落单值键重建（不崩）。
     EXPECT_TRUE(day.orders[1].legs.empty());
@@ -1103,65 +1117,68 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
     std::strcpy(multi.base.instrument_id, "IF2506");
     std::strcpy(multi.base.exchange_id, "CFFEX");
     multi.base.order_id = 301;
-    multi.base.direction = DZ_DIRECTION_SHORT;
-    multi.base.position_effect = DZ_POSITION_EFFECT_AUTO;
-    multi.base.status = DZ_ORDER_PART_TRADED;
+    multi.base.direction = dztrader::Direction::Short;
+    multi.base.position_effect = dztrader::PositionEffect::Auto;
+    multi.base.status = dztrader::OrderStatus::PartTraded;
     multi.base.volume = 5;
     multi.base.volume_traded = 1;
-    multi.base.date = 20260901;
-    multi.base.time = 34245;
+    multi.base.date = dztrader::Date{20260901};
+    multi.base.time = dztrader::Time{34245};
     multi.base.seq = 10;
     std::strcpy(multi.trading_day, "20260901");
     std::strcpy(multi.order_ref, "000000000301");
     std::strcpy(multi.external_order_id, "    900301");
-    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000301",
-                                        .external_order_id = "    900301",
-                                        .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        .status = DZ_ORDER_ALL_TRADED,
-                                        .volume = 2,
-                                        .volume_traded = 1,
-                                        .volume_canceled = 0,
-                                        .time = 34245,
-                                        .insert_time = 1720000000,
-                                        .update_time = 1720000100,
-                                        // #810: 各 leg 各带自己的会话坐标。**必须是不同的值**——
-                                        // 全设 0 时写端不写键、读端缺键取 0，用例在「leg 会话键
-                                        // 完全失效」时依然全绿（新字段被空跑覆盖）。
-                                        .front_id = 1,
-                                        .session_id = 1234});
-    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000302",
-                                        .external_order_id = "    900302",
-                                        .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                        .status = DZ_ORDER_NOT_TRADED,
-                                        .volume = 1,
-                                        .volume_traded = 0,
-                                        .volume_canceled = 0,
-                                        .time = 34246,
-                                        .insert_time = 1720000001,
-                                        .update_time = 1720000101,
-                                        .front_id = 1,
-                                        .session_id = 5678});  // 换了会话（重连）
-    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000303",
-                                        .external_order_id = "",
-                                        .position_effect = DZ_POSITION_EFFECT_OPEN,
-                                        .status = DZ_ORDER_SUBMITTING,
-                                        .volume = 2,
-                                        .volume_traded = 0,
-                                        .volume_canceled = 0,
-                                        .time = 0,
-                                        .insert_time = 0,
-                                        .update_time = 0,
-                                        // 未回报的 leg：柜台还没分配会话坐标 → 0（不写键）。
-                                        // 与「回报到达后回填」的真值形态一致。
-                                        .front_id = 0,
-                                        .session_id = 0});
+    multi.legs.push_back(OrderLegRecord{
+        .order_ref = "000000000301",
+        .external_order_id = "    900301",
+        .position_effect = static_cast<int8_t>(dztrader::PositionEffect::CloseYesterday),
+        .status = static_cast<int8_t>(dztrader::OrderStatus::AllTraded),
+        .volume = 2,
+        .volume_traded = 1,
+        .volume_canceled = 0,
+        .time = 34245,
+        .insert_time = 1720000000,
+        .update_time = 1720000100,
+        // #810: 各 leg 各带自己的会话坐标。**必须是不同的值**——
+        // 全设 0 时写端不写键、读端缺键取 0，用例在「leg 会话键
+        // 完全失效」时依然全绿（新字段被空跑覆盖）。
+        .front_id = 1,
+        .session_id = 1234});
+    multi.legs.push_back(
+        OrderLegRecord{.order_ref = "000000000302",
+                       .external_order_id = "    900302",
+                       .position_effect = static_cast<int8_t>(dztrader::PositionEffect::CloseToday),
+                       .status = static_cast<int8_t>(dztrader::OrderStatus::NotTraded),
+                       .volume = 1,
+                       .volume_traded = 0,
+                       .volume_canceled = 0,
+                       .time = 34246,
+                       .insert_time = 1720000001,
+                       .update_time = 1720000101,
+                       .front_id = 1,
+                       .session_id = 5678});  // 换了会话（重连）
+    multi.legs.push_back(
+        OrderLegRecord{.order_ref = "000000000303",
+                       .external_order_id = "",
+                       .position_effect = static_cast<int8_t>(dztrader::PositionEffect::Open),
+                       .status = static_cast<int8_t>(dztrader::OrderStatus::Submitting),
+                       .volume = 2,
+                       .volume_traded = 0,
+                       .volume_canceled = 0,
+                       .time = 0,
+                       .insert_time = 0,
+                       .update_time = 0,
+                       // 未回报的 leg：柜台还没分配会话坐标 → 0（不写键）。
+                       // 与「回报到达后回填」的真值形态一致。
+                       .front_id = 0,
+                       .session_id = 0});
     // 单 leg 父单：写端不落数组（单值键已完整表达），读端回落到单值键。
     OrderRecord single{};
     single.base = multi.base;
     single.base.order_id = 302;
     single.base.volume = 1;
     single.base.volume_traded = 0;
-    single.base.status = DZ_ORDER_NOT_TRADED;
+    single.base.status = dztrader::OrderStatus::NotTraded;
     std::strcpy(single.trading_day, "20260901");
     std::strcpy(single.order_ref, "000000000302");
     std::strcpy(single.external_order_id, "    900302");
@@ -1184,13 +1201,15 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
         EXPECT_EQ(restored.legs[0].order_ref, std::string("000000000301"));
         EXPECT_EQ(restored.legs[0].external_order_id, std::string("    900301"));
         EXPECT_EQ(static_cast<int>(restored.legs[0].position_effect),
-                  static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY));
-        EXPECT_EQ(static_cast<int>(restored.legs[0].status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+                  static_cast<int>(dztrader::PositionEffect::CloseYesterday));
+        EXPECT_EQ(static_cast<int>(restored.legs[0].status),
+                  static_cast<int>(dztrader::OrderStatus::AllTraded));
         EXPECT_EQ(restored.legs[0].volume, 2);
         EXPECT_EQ(restored.legs[0].volume_traded, 1);
         EXPECT_EQ(restored.legs[0].update_time, 1720000100);
         EXPECT_EQ(restored.legs[2].order_ref, std::string("000000000303"));
-        EXPECT_EQ(static_cast<int>(restored.legs[2].status), static_cast<int>(DZ_ORDER_SUBMITTING))
+        EXPECT_EQ(static_cast<int>(restored.legs[2].status),
+                  static_cast<int>(dztrader::OrderStatus::Submitting))
             << "a planned leg must survive the round trip (restart replay identification)";
         // #810: leg 各自的会话坐标必须往返一致。多 leg 父单重启后是按 leg 建映射键的
         // （`rebuild_order_mappings` 取 leg 自己的坐标），这两条钉住写读两端口径一致 ——
@@ -1243,10 +1262,10 @@ TEST_F(TdDayLoadTest, OrderExtRoundTripsSessionCoordinates) {
     std::strcpy(with_session.base.instrument_id, "IF2506");
     std::strcpy(with_session.base.exchange_id, "CFFEX");
     with_session.base.order_id = 401;
-    with_session.base.direction = DZ_DIRECTION_LONG;
-    with_session.base.status = DZ_ORDER_NOT_TRADED;
+    with_session.base.direction = dztrader::Direction::Long;
+    with_session.base.status = dztrader::OrderStatus::NotTraded;
     with_session.base.volume = 1;
-    with_session.base.date = 20260901;
+    with_session.base.date = dztrader::Date{20260901};
     with_session.base.seq = 10;
     std::strcpy(with_session.trading_day, "20260901");
     std::strcpy(with_session.order_ref, "000000000401");
@@ -1305,10 +1324,10 @@ TEST_F(TdDayLoadTest, RebuildRestoresSessionDimensionForKeyedByBothSessions) {
     std::strcpy(session_a.base.instrument_id, "IF2506");
     std::strcpy(session_a.base.exchange_id, "CFFEX");
     session_a.base.order_id = 1;
-    session_a.base.direction = DZ_DIRECTION_LONG;
-    session_a.base.status = DZ_ORDER_NOT_TRADED;
+    session_a.base.direction = dztrader::Direction::Long;
+    session_a.base.status = dztrader::OrderStatus::NotTraded;
     session_a.base.volume = 1;
-    session_a.base.date = 20260901;
+    session_a.base.date = dztrader::Date{20260901};
     session_a.base.seq = 10;
     std::strcpy(session_a.trading_day, "20260901");
     std::strcpy(session_a.order_ref, "000000000003");
@@ -1327,11 +1346,11 @@ TEST_F(TdDayLoadTest, RebuildRestoresSessionDimensionForKeyedByBothSessions) {
     OrderRefMap map;
     rebuild_order_mappings(map, rows);
 
-    const DzOrderId* from_a = map.find_by_order_ref(
+    const dztrader::OrderId* from_a = map.find_by_order_ref(
         OrderRefMap::SessionKey{.front_id = 1, .session_id = 1234}, "000000000003");
     ASSERT_NE(from_a, nullptr) << "session A's row must be rebuilt under its own session key";
     EXPECT_EQ(*from_a, 1) << "a single-key map returns 4 here (last write wins)";
-    const DzOrderId* from_b = map.find_by_order_ref(
+    const dztrader::OrderId* from_b = map.find_by_order_ref(
         OrderRefMap::SessionKey{.front_id = 1, .session_id = 5678}, "000000000003");
     ASSERT_NE(from_b, nullptr) << "session B's row must be reachable on its own";
     EXPECT_EQ(*from_b, 4);
@@ -1355,10 +1374,10 @@ TEST_F(TdDayLoadTest, LegacyRowsRebuildIntoUnknownSessionAndStayReachableByFallb
     std::strcpy(legacy.base.instrument_id, "IF2506");
     std::strcpy(legacy.base.exchange_id, "CFFEX");
     legacy.base.order_id = 601;
-    legacy.base.direction = DZ_DIRECTION_LONG;
-    legacy.base.status = DZ_ORDER_NOT_TRADED;
+    legacy.base.direction = dztrader::Direction::Long;
+    legacy.base.status = dztrader::OrderStatus::NotTraded;
     legacy.base.volume = 1;
-    legacy.base.date = 20260901;
+    legacy.base.date = dztrader::Date{20260901};
     legacy.base.seq = 10;
     std::strcpy(legacy.trading_day, "20260901");
     std::strcpy(legacy.order_ref, "000000000601");
@@ -1369,12 +1388,12 @@ TEST_F(TdDayLoadTest, LegacyRowsRebuildIntoUnknownSessionAndStayReachableByFallb
     OrderRefMap map;
     rebuild_order_mappings(map, rows);
 
-    const DzOrderId* unknown = map.find_by_order_ref("000000000601");
+    const dztrader::OrderId* unknown = map.find_by_order_ref("000000000601");
     ASSERT_NE(unknown, nullptr) << "a legacy row still enters the session-unknown bucket";
     EXPECT_EQ(*unknown, 601);
     // 带**真实会话坐标**的回报（7/42 与历史行毫无关系）经回退仍命中 —— 单键实现也命中，
     // 因此这条断言的作用是「改带会话维度后没有把 #553 的兜底断掉」，是回归保护不是新能力。
-    const DzOrderId* by_fallback = map.find_by_order_ref(
+    const dztrader::OrderId* by_fallback = map.find_by_order_ref(
         OrderRefMap::SessionKey{.front_id = 7, .session_id = 42}, "000000000601");
     ASSERT_NE(by_fallback, nullptr)
         << "the unknown-session bucket must remain a fallback for real-session reports (#553)";
@@ -1394,13 +1413,14 @@ TEST_F(TdDayLoadTest, RebuildRestoresParentAutoEffectForRestartReplay) {
     {
         auto db = open_rw();
         // 一笔 AUTO 父单（策略当初传的就是 AUTO），柜台 leg 实际是平昨。
-        insert_order(db, "acc1", "20260901", 51, "000000000051", 20, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
-                     DZ_POSITION_EFFECT_AUTO);
+        insert_order(db, "acc1", "20260901", 51, "000000000051", 20,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Short,
+                     nlohmann::json::object(), /*avg_price=*/0.0, dztrader::PositionEffect::Auto);
         // 一笔显式平昨父单：不登记（两者本来相同）。
-        insert_order(db, "acc1", "20260901", 52, "000000000052", 21, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
-                     DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+        insert_order(db, "acc1", "20260901", 52, "000000000052", 21,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Short,
+                     nlohmann::json::object(), /*avg_price=*/0.0,
+                     dztrader::PositionEffect::CloseYesterday);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -1409,10 +1429,10 @@ TEST_F(TdDayLoadTest, RebuildRestoresParentAutoEffectForRestartReplay) {
     OrderRefMap map;
     rebuild_order_mappings(map, day.orders);
 
-    const DzPositionEffect* auto_effect = map.find_parent_effect(51);
+    const dztrader::PositionEffect* auto_effect = map.find_parent_effect(51);
     ASSERT_NE(auto_effect, nullptr)
         << "an AUTO parent must keep its effect across a restart, else replay rewrites it";
-    EXPECT_EQ(*auto_effect, DZ_POSITION_EFFECT_AUTO);
+    EXPECT_EQ(*auto_effect, dztrader::PositionEffect::Auto);
     EXPECT_EQ(map.find_parent_effect(52), nullptr)
         << "explicit offsets must not gain a parent-effect entry (report value already correct)";
 }
@@ -1427,13 +1447,15 @@ TEST_F(TdDayLoadTest, RebuildRestoresLegOffsetForFreezeReconstruction) {
     {
         auto db = open_rw();
         // AUTO 父单，leg 实际平昨。
-        insert_order(db, "acc1", "20260901", 61, "000000000061", 30, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_SHORT, {{"leg_position_effect", 4}},
-                     /*avg_price=*/0.0, DZ_POSITION_EFFECT_AUTO);
+        insert_order(db, "acc1", "20260901", 61, "000000000061", 30,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Short,
+                     {{"leg_position_effect", 4}},
+                     /*avg_price=*/0.0, dztrader::PositionEffect::Auto);
         // 显式平昨父单：两者相同，不写 leg_position_effect。
-        insert_order(db, "acc1", "20260901", 62, "000000000062", 31, DZ_ORDER_NOT_TRADED, 0, 0,
-                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
-                     DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+        insert_order(db, "acc1", "20260901", 62, "000000000062", 31,
+                     dztrader::OrderStatus::NotTraded, 0, 0, 1000, dztrader::Direction::Short,
+                     nlohmann::json::object(), /*avg_price=*/0.0,
+                     dztrader::PositionEffect::CloseYesterday);
     }
     auto ro = open_ro();
     auto day = load_trading_day(ro, "acc1", "20260901");
@@ -1441,15 +1463,15 @@ TEST_F(TdDayLoadTest, RebuildRestoresLegOffsetForFreezeReconstruction) {
 
     // AUTO 父单：对外仍是 AUTO，内部 leg 开平是 CloseYesterday。
     const auto& auto_parent = day.orders[0];
-    EXPECT_EQ(auto_parent.base.position_effect, DZ_POSITION_EFFECT_AUTO)
+    EXPECT_EQ(auto_parent.base.position_effect, dztrader::PositionEffect::Auto)
         << "the persisted column keeps the parent semantics";
-    EXPECT_EQ(auto_parent.leg_effect(), DZ_POSITION_EFFECT_CLOSE_YESTDAY)
+    EXPECT_EQ(auto_parent.leg_effect(), dztrader::PositionEffect::CloseYesterday)
         << "the leg's real offset must survive the restart (freeze reconstruction reads it)";
 
     // 显式父单：未写 leg 开平 → `leg_effect()` 回落到列值，两者一致。
     const auto& explicit_parent = day.orders[1];
-    EXPECT_EQ(explicit_parent.base.position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
-    EXPECT_EQ(explicit_parent.leg_effect(), DZ_POSITION_EFFECT_CLOSE_YESTDAY)
+    EXPECT_EQ(explicit_parent.base.position_effect, dztrader::PositionEffect::CloseYesterday);
+    EXPECT_EQ(explicit_parent.leg_effect(), dztrader::PositionEffect::CloseYesterday)
         << "an explicit parent's leg effect falls back to the column (same value)";
 }
 

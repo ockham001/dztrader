@@ -1,11 +1,12 @@
 /**
  * @file db_query_date_test.cpp
  * @brief `dz_db_query_{order,trade,position,trading_account}` 的 `date` 参数 /
- *        `DZ_DATE_NA` 锚点日 / 返回列集合（业务列 + `seq`）
+ *        `dztrader::Date::INVALID.days_since_epoch()` 锚点日 / 返回列集合（业务列 + `seq`）
  *
  * 契约锚点：
- * - ADR 0044 决策 2：四个查询增加 `DzDate date`；`DZ_DATE_NA` = 账户锚点日；
- *   返回业务列 + `seq`，不返回 `gateway` / `ext`。
+ * - ADR 0044 决策 2：四个查询增加 `dztrader::Date
+ * date`；`dztrader::Date::INVALID.days_since_epoch()` = 账户锚点日； 返回业务列 + `seq`，不返回
+ * `gateway` / `ext`。
  * - ADR 0046：锚点日 = 该账户 `positions` 与 `trading_accounts` **两张快照表**的
  *   `MAX(date)`（不含 orders/trades 追加流表）。
  *
@@ -15,7 +16,7 @@
 
 #include <dztrader/api.h>
 #include <dztrader/date_time/date_time.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/tdstore/trade_db.h>
 
 #include <SQLiteCpp/Database.h>
@@ -32,8 +33,9 @@
 
 namespace {
 
-/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数 (DzDate)
-DzDate day(int y, int m, int d) {
+/// 交易日字面量助手: `day(2026, 9, 1)` = 距纪元天数（C ABI 的 `int32_t date` 参数与 DB 的
+/// `int32_t` 日期列；`Date` 到线上整数的换算在此显式完成）
+int32_t day(int y, int m, int d) {
     return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
 }
 
@@ -47,7 +49,7 @@ class DbQueryDateTest : public ::testing::Test {
 protected:
     std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string db_path_;
-    DzDatabase* db_ = nullptr;
+    dztrader::Database* db_ = nullptr;
 
     void SetUp() override {
         home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_db_query_date");
@@ -159,7 +161,7 @@ protected:
     }
 
     /// 结果集全部列名
-    static std::vector<std::string> column_names(DzResultSet* rs) {
+    static std::vector<std::string> column_names(dztrader::ResultSet* rs) {
         std::vector<std::string> names;
         const uint32_t count = dz_resultset_column_count(rs);
         names.reserve(count);
@@ -170,7 +172,7 @@ protected:
     }
 
     /// 取某列索引; 不存在返回列数 (越界哨兵)
-    static uint32_t column_index(DzResultSet* rs, const char* column) {
+    static uint32_t column_index(dztrader::ResultSet* rs, const char* column) {
         for (uint32_t i = 0; i < dz_resultset_column_count(rs); ++i) {
             if (column == std::string(dz_resultset_column_name(rs, i))) {
                 return i;
@@ -182,7 +184,7 @@ protected:
     /// 一次性读完整结果集的指定列（行序 = 结果行序）。
     /// 列不存在时返回 lead 哨兵值 `<missing:name>`，使"列为空"与"列不存在"可区分
     /// （否则投影丢了 date 列时 `EXPECT_TRUE(values.empty())` 会假通过）。
-    static std::vector<std::string> column_values(DzResultSet* rs, const char* column) {
+    static std::vector<std::string> column_values(dztrader::ResultSet* rs, const char* column) {
         const uint32_t index = column_index(rs, column);
         std::vector<std::string> values;
         if (index == dz_resultset_column_count(rs)) {
@@ -196,7 +198,7 @@ protected:
     }
 
     /// 读完整结果集的 (account_id, date) 两列
-    static std::vector<std::pair<std::string, std::string>> account_dates(DzResultSet* rs) {
+    static std::vector<std::pair<std::string, std::string>> account_dates(dztrader::ResultSet* rs) {
         const uint32_t account = column_index(rs, "account_id");
         const uint32_t date = column_index(rs, "date");
         std::vector<std::pair<std::string, std::string>> rows;
@@ -216,7 +218,7 @@ protected:
 TEST_F(DbQueryDateTest, ReturnsBusinessColumnsPlusSeqOnly) {
     struct Case {
         const char* name;
-        DzResultSet* rs;
+        dztrader::ResultSet* rs;
         std::vector<std::string> expected;
     };
     std::vector<Case> cases{
@@ -254,7 +256,7 @@ TEST_F(DbQueryDateTest, ReturnsBusinessColumnsPlusSeqOnly) {
 
 // AC: 显式 `date` 只返回该交易日行（多日表下"全量语义"不再成立）。
 TEST_F(DbQueryDateTest, ExplicitDateFiltersToThatTradingDay) {
-    DzResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 2));
+    dztrader::ResultSet* rs = dz_db_query_order(db_, "A", nullptr, day(2026, 9, 2));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(std::vector<std::string>({"20260902"}), column_values(rs, "date"));
     dz_resultset_close(rs);
@@ -272,24 +274,26 @@ TEST_F(DbQueryDateTest, ExplicitDateFiltersToThatTradingDay) {
     dz_resultset_close(rs);
 }
 
-// AC: `DZ_DATE_NA` + 指定账户 = 该账户锚点日（两张快照表 MAX(date)）。
-// A 快照两日都有 → 锚点为 20260902。
+// AC: `dztrader::Date::INVALID.days_since_epoch()` + 指定账户 = 该账户锚点日（两张快照表
+// MAX(date)）。 A 快照两日都有 → 锚点为 20260902。
 TEST_F(DbQueryDateTest, DateNaWithAccountUsesThatAccountAnchorDay) {
-    DzResultSet* rs = dz_db_query_position(db_, "A", nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs =
+        dz_db_query_position(db_, "A", nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(std::vector<std::string>({"20260902"}), column_values(rs, "date"));
     dz_resultset_close(rs);
 
-    rs = dz_db_query_trading_account(db_, "A", DZ_DATE_NA);
+    rs = dz_db_query_trading_account(db_, "A", dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(std::vector<std::string>({"20260902"}), column_values(rs, "date"));
     dz_resultset_close(rs);
 }
 
-// AC: `DZ_DATE_NA` + 空 `account_id` = **每账户各自**锚点日过滤
+// AC: `dztrader::Date::INVALID.days_since_epoch()` + 空 `account_id` = **每账户各自**锚点日过滤
 // （A → 20260902、B → 20260901；两个账户各回其锚点日的行）。
 TEST_F(DbQueryDateTest, DateNaWithoutAccountUsesPerAccountAnchorDay) {
-    DzResultSet* rs = dz_db_query_position(db_, nullptr, nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs =
+        dz_db_query_position(db_, nullptr, nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     // 行序 = seq 升序: A(seq=2) 在 B(seq=3) 之前; 两账户各回自己的锚点日
     const std::vector<std::pair<std::string, std::string>> expected = {{"A", "20260902"},
@@ -297,7 +301,7 @@ TEST_F(DbQueryDateTest, DateNaWithoutAccountUsesPerAccountAnchorDay) {
     EXPECT_EQ(expected, account_dates(rs));
     dz_resultset_close(rs);
 
-    rs = dz_db_query_trading_account(db_, nullptr, DZ_DATE_NA);
+    rs = dz_db_query_trading_account(db_, nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(expected, account_dates(rs));
     dz_resultset_close(rs);
@@ -306,39 +310,44 @@ TEST_F(DbQueryDateTest, DateNaWithoutAccountUsesPerAccountAnchorDay) {
 // ADR 0046 核心区分点: 锚点日**不含** orders/trades 追加流表。
 // B 的委托已推进到 20260902，但快照表只到 20260901 → B 的锚点日仍是 20260901。
 TEST_F(DbQueryDateTest, AnchorDayIgnoresAppendStreamTables) {
-    DzResultSet* rs = dz_db_query_position(db_, "B", nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs =
+        dz_db_query_position(db_, "B", nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     // 快照表只到 20260901 → B 的锚点日仍是 20260901 (追加流不动锚点)
     EXPECT_EQ(std::vector<std::string>({"20260901"}), column_values(rs, "date"));
     dz_resultset_close(rs);
 
-    // 委托 `DZ_DATE_NA` 也按锚点日过滤（不是该账户委托的最新 date）：
-    // B 的委托有 20260901/20260902 两行，锚点 20260901 → 只回 1 行。
-    rs = dz_db_query_order(db_, "B", nullptr, DZ_DATE_NA);
+    // 委托 `dztrader::Date::INVALID.days_since_epoch()` 也按锚点日过滤（不是该账户委托的最新
+    // date）： B 的委托有 20260901/20260902 两行，锚点 20260901 → 只回 1 行。
+    rs = dz_db_query_order(db_, "B", nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(std::vector<std::string>({"20260901"}), column_values(rs, "date"));
     dz_resultset_close(rs);
 }
 
-// AC: 无数据账户的 `DZ_DATE_NA`（锚点日 = null）→ 空结果集，不是错误。
+// AC: 无数据账户的 `dztrader::Date::INVALID.days_since_epoch()`（锚点日 = null）→
+// 空结果集，不是错误。
 TEST_F(DbQueryDateTest, DateNaForAccountWithoutSnapshotReturnsEmpty) {
-    DzResultSet* rs = dz_db_query_position(db_, "NO_SUCH_ACCOUNT", nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs = dz_db_query_position(db_, "NO_SUCH_ACCOUNT", nullptr,
+                                                   dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_EQ(0, dz_resultset_status(rs));
     EXPECT_TRUE(column_values(rs, "date").empty());
     EXPECT_FALSE(column_names(rs).empty()) << "column meta must still be filled";
     dz_resultset_close(rs);
 
-    rs = dz_db_query_trading_account(db_, "NO_SUCH_ACCOUNT", DZ_DATE_NA);
+    rs = dz_db_query_trading_account(db_, "NO_SUCH_ACCOUNT",
+                                     dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     EXPECT_TRUE(account_dates(rs).empty());
     dz_resultset_close(rs);
 }
 
-// `date` 只能是有效交易日或 DZ_DATE_NA: 非法值（负/非 0 的 epoch day 0 之外的坏值）
-// 由上层日期类型保证; 这里锁定 DZ_DATE_NA 与真实日可用, 且返回值与 `seq` 一致。
+// `date` 只能是有效交易日或 dztrader::Date::INVALID.days_since_epoch(): 非法值（负/非 0 的 epoch
+// day 0 之外的坏值） 由上层日期类型保证; 这里锁定 dztrader::Date::INVALID.days_since_epoch()
+// 与真实日可用, 且返回值与 `seq` 一致。
 TEST_F(DbQueryDateTest, DateAndSeqValuesAreConsistent) {
-    DzResultSet* rs = dz_db_query_trade(db_, "A", nullptr, day(2026, 9, 2));
+    dztrader::ResultSet* rs = dz_db_query_trade(db_, "A", nullptr, day(2026, 9, 2));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     // trades 列序: 12=seq、2=trade_id、1=date
     ASSERT_TRUE(dz_resultset_next(rs));
@@ -349,25 +358,28 @@ TEST_F(DbQueryDateTest, DateAndSeqValuesAreConsistent) {
     dz_resultset_close(rs);
 }
 
-// 非法 `date`（既不是 DZ_DATE_NA 也不是有效 epoch day）→ NULL + DZ_EC_INVALID_PARAM。
-// 覆盖 `add_date_filter` 的错误路径（development-checklist D3: 每个公开 API 的错误路径）。
+// 非法 `date`（既不是 dztrader::Date::INVALID.days_since_epoch() 也不是有效 epoch day）→ NULL +
+// dztrader::ErrorCode::InvalidParam。 覆盖 `add_date_filter` 的错误路径（development-checklist D3:
+// 每个公开 API 的错误路径）。
 TEST_F(DbQueryDateTest, InvalidDateRejected) {
     EXPECT_EQ(nullptr, dz_db_query_order(db_, "A", nullptr, -1));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
     EXPECT_EQ(nullptr, dz_db_query_position(db_, "A", nullptr, -1));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
     EXPECT_EQ(nullptr, dz_db_query_trading_account(db_, "A", -1));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
     EXPECT_EQ(nullptr, dz_db_query_trade(db_, "A", nullptr, -1));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+    EXPECT_EQ(static_cast<int32_t>(dztrader::ErrorCode::InvalidParam), dz_errcode());
 }
 
-// `DZ_DATE_NA` + 空账户: 无快照行的账户必须被丢弃（不因"无锚点"而混入其它账户的行）。
-// A/B 有锚点行, GHOST 只有追加流(orders)行 → 结果只含 A、B 两行且日期各为其锚点日。
+// `dztrader::Date::INVALID.days_since_epoch()` + 空账户:
+// 无快照行的账户必须被丢弃（不因"无锚点"而混入其它账户的行）。 A/B 有锚点行, GHOST
+// 只有追加流(orders)行 → 结果只含 A、B 两行且日期各为其锚点日。
 TEST_F(DbQueryDateTest, DateNaEmptyAccountDropsAccountsWithoutSnapshot) {
     SQLite::Database raw(db_path_, SQLite::OPEN_READWRITE);
     insert_order(raw, "GHOST", "20260901", 9001, 50);  // 只有追加流, 无快照
-    DzResultSet* rs = dz_db_query_position(db_, nullptr, nullptr, DZ_DATE_NA);
+    dztrader::ResultSet* rs =
+        dz_db_query_position(db_, nullptr, nullptr, dztrader::Date::INVALID.days_since_epoch());
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     const std::vector<std::pair<std::string, std::string>> expected = {{"A", "20260902"},
                                                                        {"B", "20260901"}};

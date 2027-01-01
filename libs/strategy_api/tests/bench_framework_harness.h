@@ -47,8 +47,8 @@
 
 #include <dztrader/bar_strategy.h>
 #include <dztrader/bar_strategy/dependencies.h>
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -79,9 +79,9 @@ inline constexpr std::string_view kInstrumentId = "rb2601";
 /// @brief 基准统一使用的挂靠账户（单挂靠账户口径）
 inline constexpr std::string_view kAccountId = "sim";
 /// @brief 假回卷定时器 ID（`dz_schedule_daily` 桩返回它，基准据此驱动 `on_schedule`）
-inline constexpr DzTimerId kRollbackTimerId = 42;
+inline constexpr dztrader::TimerId kRollbackTimerId = 42;
 /// @brief 基准历史与 live 流共用的首交易日（任意正值；builder 只要求 > 0 且不倒退）
-inline constexpr DzDate kFirstTradingDay = 20000;
+inline constexpr dztrader::Date kFirstTradingDay{20000};
 /// @brief 合约乘数（Tier 1 盈亏换算；与真实 rb 相同量级）
 inline constexpr double kVolumeMultiple = 10.0;
 /// @brief 最小变动价位（下单价格对齐；非 0 才会走对齐分支）
@@ -98,8 +98,8 @@ inline int g_fake_session_storage = 0;
  * @brief 假会话指针（非空 → 框架走实盘 fanout 分支；桩保证不解引用）
  * @return 稳定的非空句柄
  */
-[[nodiscard]] inline DzContext* fake_session() noexcept {
-    return reinterpret_cast<DzContext*>(&g_fake_session_storage);
+[[nodiscard]] inline dztrader::Context* fake_session() noexcept {
+    return reinterpret_cast<dztrader::Context*>(&g_fake_session_storage);
 }
 
 /// @brief SDK 桩的调用计数（兼作路径身份自检：订阅/回卷/订单/上报必须真的发生过）
@@ -127,102 +127,101 @@ inline std::string g_strategy_id;
 // inline 保证本头若被同一可执行文件包含多次也不会重复定义。
 extern "C" {
 
-inline const char* dz_strategy_home(DzContext*) {
+inline const char* dz_strategy_home(dztrader::Context*) {
     return dztrader::strategy_api::bench_framework::g_strategy_home.c_str();
 }
 
-inline const char* dz_strategy_id(DzContext*) {
+inline const char* dz_strategy_id(dztrader::Context*) {
     return dztrader::strategy_api::bench_framework::g_strategy_id.c_str();
 }
 
-inline bool dz_subscribe(DzContext*, const char* const[], uint32_t, bool) {
+inline bool dz_subscribe(dztrader::Context*, const char* const[], uint32_t, bool) {
     ++dztrader::strategy_api::bench_framework::g_sdk.subscribe_calls;
     return true;
 }
 
-inline bool dz_unsubscribe(DzContext*, const char* const[], uint32_t) { return true; }
+inline bool dz_unsubscribe(dztrader::Context*, const char* const[], uint32_t) { return true; }
 
-inline DzTimerId dz_schedule_daily(DzContext*, int32_t) {
+inline dztrader::TimerId dz_schedule_daily(dztrader::Context*, int32_t) {
     ++dztrader::strategy_api::bench_framework::g_sdk.schedule_calls;
     return dztrader::strategy_api::bench_framework::kRollbackTimerId;
 }
 
-inline bool dz_schedule_cancel(DzContext*, DzTimerId) { return true; }
+inline bool dz_schedule_cancel(dztrader::Context*, dztrader::TimerId) { return true; }
 
-inline const void* dz_next_md(DzContext*) {
+inline const dztrader::FrameHeader* dz_next_md(dztrader::Context*) {
     return nullptr;  // 无缓冲 tick：drain 循环立刻结束
 }
 
-inline DzOrderId dz_place_order(DzContext*,
-                                const char*,
-                                const char*,
-                                DzDirection,
-                                DzPriceType,
-                                double,
-                                DzVolume,
-                                DzPositionEffect) {
+inline dztrader::OrderId dz_place_order(
+    dztrader::Context*, const char*, const char*, int8_t, int8_t, double, int32_t, int8_t) {
     ++dztrader::strategy_api::bench_framework::g_sdk.orders;
-    return static_cast<DzOrderId>(dztrader::strategy_api::bench_framework::g_sdk.orders);
+    return static_cast<dztrader::OrderId>(dztrader::strategy_api::bench_framework::g_sdk.orders);
 }
 
-inline bool dz_set_logical_position(DzContext*, const char*, const char*, DzLargeVolume) {
+inline bool dz_set_logical_position(dztrader::Context*,
+                                    const char*,
+                                    const char*,
+                                    dztrader::LargeVolume) {
     ++dztrader::strategy_api::bench_framework::g_sdk.position_publishes;
     return true;
 }
 
-inline bool dz_output_ui(DzContext*, const char*) { return true; }
+inline bool dz_output_ui(dztrader::Context*, const char*) { return true; }
 
-inline bool dz_notify_ui(DzContext*, DzNotifyLevel, const char*, bool) { return true; }
+inline bool dz_notify_ui(dztrader::Context*, int8_t, const char*, bool) { return true; }
 
 inline const char* dz_errmsg(void) { return ""; }
 
 inline int32_t dz_errcode(void) { return 0; }
 
-inline DzDatabase* dz_db_open(void) {
+inline dztrader::Database* dz_db_open(void) {
     return nullptr;  // 归档库不可用：历史/元数据由注入的假来源提供
 }
 
-inline bool dz_db_close(DzDatabase*) { return true; }
+inline bool dz_db_close(dztrader::Database*) { return true; }
 
-inline DzResultSet* dz_db_query_bar(
-    DzDatabase*, const char*, int32_t, DzAdjustType, DzDate, DzDate) {
+inline dztrader::ResultSet* dz_db_query_bar(
+    dztrader::Database*, const char*, int32_t, int8_t, int32_t, int32_t) {
     return nullptr;
 }
 
-inline DzResultSet* dz_db_query_instruments(DzDatabase*, const char*, const char*) {
+inline dztrader::ResultSet* dz_db_query_instruments(dztrader::Database*, const char*, const char*) {
     return nullptr;
 }
 
 // 行情库交易小节（#627/#650）：基准不碰真实行情库 → 恒按「数据源不可用」降级到退化表，
 /// 与无行情库的部署同口径（基准只在 SDK/C API 边界打桩，不读真实库）。
-inline int32_t dz_db_query_trading_sessions(DzDatabase*,
+inline int32_t dz_db_query_trading_sessions(dztrader::Database*,
                                             const char*,
                                             const char*,
-                                            DzTradingSessionTable*) {
-    return DZ_TRADING_SESSION_SOURCE_UNAVAILABLE;
+                                            dztrader::TradingSessionTable*) {
+    return static_cast<int32_t>(dztrader::TradingSessionQueryStatus::SourceUnavailable);
 }
 
-inline bool dz_resultset_next(DzResultSet*) { return false; }
+inline bool dz_resultset_next(dztrader::ResultSet*) { return false; }
 
-inline DzColumnType dz_resultset_column_type(DzResultSet*, uint32_t) { return DZ_COL_TYPE_INT64; }
+inline int8_t dz_resultset_column_type(dztrader::ResultSet*, uint32_t) {
+    return static_cast<int8_t>(dztrader::ColumnType::Int64);
+}
 
-inline bool dz_resultset_is_null(DzResultSet*, uint32_t) { return true; }
+inline bool dz_resultset_is_null(dztrader::ResultSet*, uint32_t) { return true; }
 
-inline int64_t dz_resultset_get_int64(DzResultSet*, uint32_t) { return 0; }
+inline int64_t dz_resultset_get_int64(dztrader::ResultSet*, uint32_t) { return 0; }
 
-inline double dz_resultset_get_float64(DzResultSet*, uint32_t) { return 0.0; }
+inline double dz_resultset_get_float64(dztrader::ResultSet*, uint32_t) { return 0.0; }
 
-inline const char* dz_resultset_get_string(DzResultSet*, uint32_t) { return ""; }
+inline const char* dz_resultset_get_string(dztrader::ResultSet*, uint32_t) { return ""; }
 
-inline bool dz_resultset_get_bool(DzResultSet*, uint32_t) { return false; }
+inline bool dz_resultset_get_bool(dztrader::ResultSet*, uint32_t) { return false; }
 
-inline void dz_resultset_close(DzResultSet*) {}
+inline void dz_resultset_close(dztrader::ResultSet*) {}
 
-inline int32_t dz_resultset_status(DzResultSet*) { return 0; }
+inline int32_t dz_resultset_status(dztrader::ResultSet*) { return 0; }
 
-inline uint32_t dz_resultset_column_count(DzResultSet*) { return 0; }
+inline uint32_t dz_resultset_column_count(dztrader::ResultSet*) { return 0; }
 
-inline const char* dz_resultset_column_name(DzResultSet*, uint32_t) { return ""; }
+inline const char* dz_resultset_column_name(dztrader::ResultSet*, uint32_t) { return ""; }
 
 }  // extern "C"
 
@@ -351,7 +350,7 @@ private:
             cum_turnover = 0.0;
         }
         bar::Bar one{};
-        one.date = kFirstTradingDay + static_cast<DzDate>(i / bars_per_day);
+        one.date = kFirstTradingDay.add_days(static_cast<std::int32_t>(i / bars_per_day));
         one.begin_sec = index * bar_sec;
         one.last_tick_sec = one.begin_sec + bar_sec - 1;
         one.period_sec = bar_sec;
@@ -363,7 +362,7 @@ private:
         one.low = std::min(one.open, one.close) - 0.5;
         one.volume = 10;
         one.turnover = one.close * 10.0;
-        one.open_interest = 1000 + static_cast<DzLargeVolume>(i);
+        one.open_interest = 1000 + static_cast<dztrader::LargeVolume>(i);
         cum_volume += one.volume;
         cum_turnover += one.turnover;
         one.cum_volume = cum_volume;
@@ -575,15 +574,18 @@ private:
 /// @param cum_volume 当日累计成交量
 /// @param cum_turnover 当日累计成交额
 /// @return 行情快照
-[[nodiscard]] inline DzTick make_tick(
-    DzDate day, DzTime clock_sec, double price, std::int64_t cum_volume, double cum_turnover) {
-    DzTick tick{};
+[[nodiscard]] inline dztrader::Tick make_tick(dztrader::Date day,
+                                              dztrader::Time clock_sec,
+                                              double price,
+                                              std::int64_t cum_volume,
+                                              double cum_turnover) {
+    dztrader::Tick tick{};
     std::memcpy(tick.instrument_id, kInstrumentId.data(), kInstrumentId.size());
     tick.instrument_id[kInstrumentId.size()] = '\0';
     tick.date = day;
     tick.time = clock_sec;
     tick.last_price = price;
-    tick.volume = static_cast<DzVolume>(cum_volume);
+    tick.volume = static_cast<dztrader::Volume>(cum_volume);
     tick.turnover = cum_turnover;
     tick.open_interest = 1000;
     return tick;
@@ -609,7 +611,7 @@ public:
     /// @param first_tsec 起始交易日内秒（下一笔 tick 前会先加步长）
     /// @param first_cum_volume 起始当日累计成交量（同交易日内续接历史末根）
     /// @param first_cum_turnover 起始当日累计成交额
-    TickStream(DzDate first_day,
+    TickStream(dztrader::Date first_day,
                std::int32_t first_tsec,
                std::int64_t first_cum_volume = 0,
                double first_cum_turnover = 0.0)
@@ -624,11 +626,11 @@ public:
      * @param price_phase 价格相位（调用方决定价格轨迹；映射到 2000..2050 附近的锯齿）
      * @return 行情快照
      */
-    [[nodiscard]] DzTick next(std::int32_t step_sec, std::int64_t price_phase) {
+    [[nodiscard]] dztrader::Tick next(std::int32_t step_sec, std::int64_t price_phase) {
         tsec_ += step_sec;
         while (tsec_ >= 86400) {
             tsec_ -= 86400;
-            ++day_;
+            day_ = day_.add_days(1);
             cum_volume_ = 0;
             cum_turnover_ = 0.0;
         }
@@ -640,10 +642,10 @@ public:
     }
 
 private:
-    DzDate day_ = kFirstTradingDay;  ///< 当前交易日
-    std::int32_t tsec_ = 0;          ///< 当前交易日内秒（18:00 锚点）
-    std::int64_t cum_volume_ = 0;    ///< 当日累计成交量
-    double cum_turnover_ = 0.0;      ///< 当日累计成交额
+    dztrader::Date day_ = kFirstTradingDay;  ///< 当前交易日
+    std::int32_t tsec_ = 0;                  ///< 当前交易日内秒（18:00 锚点）
+    std::int64_t cum_volume_ = 0;            ///< 当日累计成交量
+    double cum_turnover_ = 0.0;              ///< 当日累计成交额
 };
 
 /**

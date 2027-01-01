@@ -55,7 +55,7 @@
 
 #include <dztrader/core/core_struct.h>
 #include <dztrader/shm/frame_view.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td_scenario_fixture.h"
 
@@ -153,15 +153,16 @@ CThostFtdcTradeField make_trade_field(std::string_view trading_day,
 }
 
 /// 一条合法的限价开仓多单请求（缺省 = 默认合约 IF2506）。
-DzOrderReq make_order_req(DzOrderId order_id,
-                          std::string_view strategy_id = "strat1",
-                          std::string_view account_id = "acc1",
-                          std::string_view instrument_id = "IF2506",
-                          double price = 3900.0,
-                          DzVolume volume = 1,
-                          DzDirection direction = DZ_DIRECTION_LONG,
-                          DzPositionEffect effect = DZ_POSITION_EFFECT_OPEN) {
-    DzOrderReq req{};
+dztrader::OrderReq make_order_req(
+    dztrader::OrderId order_id,
+    std::string_view strategy_id = "strat1",
+    std::string_view account_id = "acc1",
+    std::string_view instrument_id = "IF2506",
+    double price = 3900.0,
+    dztrader::Volume volume = 1,
+    dztrader::Direction direction = dztrader::Direction::Long,
+    dztrader::PositionEffect effect = dztrader::PositionEffect::Open) {
+    dztrader::OrderReq req{};
     req.order_id = order_id;
     set_text(req.strategy_id, strategy_id);
     set_text(req.account_id, account_id);
@@ -169,7 +170,7 @@ DzOrderReq make_order_req(DzOrderId order_id,
     req.price = price;
     req.volume = volume;
     req.direction = direction;
-    req.price_type = DZ_PRICE_LIMIT;
+    req.price_type = dztrader::PriceType::Limit;
     req.position_effect = effect;
     return req;
 }
@@ -221,7 +222,7 @@ protected:
     // === 失败态断言辅助 ===
 
     static void expect_notification(const Notification& notification,
-                                    DzNotifyLevel level,
+                                    dztrader::NotifyLevel level,
                                     bool popup,
                                     std::string_view message_substring) {
         EXPECT_EQ(notification.level, level);
@@ -271,9 +272,9 @@ TEST_F(TdSessionLifecycleTest, ReadyDisconnectThenReconnectRebuildsLoginChain) {
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 2u);
 
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[1].message, "账户 acc1 登录成功");
 
     flush_persist();
@@ -395,7 +396,7 @@ TEST_F(TdSessionLifecycleTest, DisconnectNotifiesLogoutAndReleasesApi) {
     EXPECT_EQ(backend().user_login_requests.size(), 1u) << "disconnect must not send a request";
 
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message, "账户 acc1 已登出");
 
@@ -428,7 +429,7 @@ TEST_F(TdSessionLifecycleTest, LoginFailedDisconnectThenReconnectReachesReady) {
     EXPECT_EQ(failed_error->code, "login_rejected");
     EXPECT_EQ(failed_error->error_id, 3);
     ASSERT_EQ(notifications_.size(), 1u);
-    expect_notification(notifications_[0], DZ_NOTIFY_ERROR, true,
+    expect_notification(notifications_[0], dztrader::NotifyLevel::Error, true,
                         "交易登录失败（CTP:wrong password）");
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     EXPECT_TRUE(backend().settlement_confirm_requests.empty());
@@ -455,7 +456,8 @@ TEST_F(TdSessionLifecycleTest, LoginFailedDisconnectThenReconnectReachesReady) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Info, false,
+                        "账户 acc1 登录成功");
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -474,7 +476,8 @@ TEST_F(TdSessionLifecycleTest, AuthFailedDisconnectThenReconnectReachesReady) {
     EXPECT_EQ(failed_error->code, "auth_rejected");
     EXPECT_EQ(failed_error->error_id, 3);
     ASSERT_EQ(notifications_.size(), 1u);
-    expect_notification(notifications_[0], DZ_NOTIFY_ERROR, true, "认证失败（CTP:auth rejected）");
+    expect_notification(notifications_[0], dztrader::NotifyLevel::Error, true,
+                        "认证失败（CTP:auth rejected）");
     EXPECT_TRUE(backend().user_login_requests.empty());
     EXPECT_TRUE(timer_queue_.empty());
 
@@ -497,7 +500,8 @@ TEST_F(TdSessionLifecycleTest, AuthFailedDisconnectThenReconnectReachesReady) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Info, false,
+                        "账户 acc1 登录成功");
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -565,7 +569,8 @@ TEST_F(TdSessionLifecycleTest, OpenWithAuthCodeReauthenticatesOnReconnect) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 2u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 2u);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Info, false,
+                        "账户 acc1 登录成功");
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -647,18 +652,20 @@ TEST_F(TdSessionLifecycleTest, NewTradingDayReloginRebuildsNewDayRowsAndResetsCo
     const auto frames = dztrader::test::read_frames(*reader_);
     for (const auto& raw : frames) {
         const shm::FrameView view{raw.get()};
-        if (view.type() == DZ_FRAME_POSITION_INFO) {
-            const DzPositionInfo& pos = view.payload<DzPositionInfo>();
-            if (pos.date == next_day && std::string(pos.instrument_id) == "IF2506" &&
-                pos.direction == DZ_DIRECTION_LONG) {
+        if (view.type() == dztrader::FRAME_POSITION_INFO) {
+            const dztrader::PositionInfo& pos = view.payload<dztrader::PositionInfo>();
+            if (pos.date == dztrader::Date{next_day} &&
+                std::string(pos.instrument_id) == "IF2506" &&
+                pos.direction == dztrader::Direction::Long) {
                 saw_new_day_position = true;
                 EXPECT_EQ(pos.volume, 2);
                 EXPECT_EQ(pos.today_volume, 0);
                 EXPECT_EQ(pos.yd_volume, 2);
             }
-        } else if (view.type() == DZ_FRAME_TRADING_ACCOUNT) {
-            const DzTradingAccount& account = view.payload<DzTradingAccount>();
-            if (account.date == next_day && std::string(account.account_id) == "acc1") {
+        } else if (view.type() == dztrader::FRAME_TRADING_ACCOUNT) {
+            const dztrader::TradingAccount& account = view.payload<dztrader::TradingAccount>();
+            if (account.date == dztrader::Date{next_day} &&
+                std::string(account.account_id) == "acc1") {
                 saw_new_day_funds = true;
             }
         }
@@ -697,10 +704,10 @@ TEST_F(TdSessionLifecycleTest, LiveTradingDaySwitchMovesHoldingsToYesterdayAndRe
     const auto frames = dztrader::test::read_frames(*reader_);
     for (const auto& raw : frames) {
         const shm::FrameView view{raw.get()};
-        if (view.type() != DZ_FRAME_POSITION_INFO) continue;
-        const DzPositionInfo& pos = view.payload<DzPositionInfo>();
-        if (pos.date == next_day && std::string(pos.instrument_id) == "IF2506" &&
-            pos.direction == DZ_DIRECTION_LONG) {
+        if (view.type() != dztrader::FRAME_POSITION_INFO) continue;
+        const dztrader::PositionInfo& pos = view.payload<dztrader::PositionInfo>();
+        if (pos.date == dztrader::Date{next_day} && std::string(pos.instrument_id) == "IF2506" &&
+            pos.direction == dztrader::Direction::Long) {
             saw_new_day_position = true;
             EXPECT_EQ(pos.volume, 2);
             EXPECT_EQ(pos.today_volume, 0);
@@ -719,7 +726,7 @@ TEST_F(TdSessionLifecycleTest, ReadyCrossDayRtnOrderIsDiscardedAndRequestsLogout
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::Ready);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_.back(), DZ_NOTIFY_ERROR, true,
+    expect_notification(notifications_.back(), dztrader::NotifyLevel::Error, true,
                         "回报交易日与会话交易日不一致");
     EXPECT_EQ(notifications_.back().message,
               "回报交易日与会话交易日不一致（会话 20261009 / 回报 20261012），已主动登出，"
@@ -753,7 +760,7 @@ TEST_F(TdSessionLifecycleTest, ReadyCrossDayRtnTradeIsDiscardedAndRequestsLogout
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::Ready);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_.back(), DZ_NOTIFY_ERROR, true,
+    expect_notification(notifications_.back(), dztrader::NotifyLevel::Error, true,
                         "回报交易日与会话交易日不一致");
     EXPECT_EQ(notifications_.back().message,
               "回报交易日与会话交易日不一致（会话 20261009 / 回报 20261012），已主动登出，"
@@ -787,7 +794,7 @@ TEST_F(TdSessionLifecycleTest, CrossDayReportInLoadingInstrumentsIsRejectedAndNo
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::LoadingInstruments);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_.back(), DZ_NOTIFY_ERROR, true,
+    expect_notification(notifications_.back(), dztrader::NotifyLevel::Error, true,
                         "回报交易日与会话交易日不一致");
     backend().inject_rtn_order(make_order_field("20261012", "000000000002", 1, 1, "    900022"));
     ASSERT_TRUE(pump_one());
@@ -859,7 +866,8 @@ TEST_F(TdSessionLifecycleTest, EmptyReportTradingDayOnOrderIsRejectedWithEmptyRe
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::Ready);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_.back(), DZ_NOTIFY_ERROR, true, "回报未携带交易日");
+    expect_notification(notifications_.back(), dztrader::NotifyLevel::Error, true,
+                        "回报未携带交易日");
     EXPECT_EQ(
         notifications_.back().message,
         "回报未携带交易日，无法确认属于当前会话交易日，已主动登出，账户将保持离线到下次自动登录");
@@ -880,7 +888,8 @@ TEST_F(TdSessionLifecycleTest, UnparsableReportTradingDayOnTradeIsRejectedWithRe
     ASSERT_TRUE(pump_one());
     EXPECT_EQ(session_->state(), TdState::Ready);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_.back(), DZ_NOTIFY_ERROR, true, "回报交易日无法解析");
+    expect_notification(notifications_.back(), dztrader::NotifyLevel::Error, true,
+                        "回报交易日无法解析");
     EXPECT_EQ(
         notifications_.back().message,
         "回报交易日无法解析（原始值 \"2026100X\"），已主动登出，账户将保持离线到下次自动登录");
@@ -896,7 +905,7 @@ TEST_F(TdSessionLifecycleTest, UnparsableReportTradingDayOnTradeIsRejectedWithRe
 TEST_F(TdSessionLifecycleTest, SessionUnknownReportTradingDayOnBareSessionIsRejectedWithReason) {
     // 未调用 set_trading_day 的额外会话：trading_day_ 为 0（不可用）→ SessionUnknown。
     std::vector<Notification> notes2;
-    std::vector<DzAccountState> states2;
+    std::vector<dztrader::AccountState> states2;
     auto second = make_harness("acc2", &notes2, &states2);
     ASSERT_EQ(second->session().trading_day_for_test(), 0);
     ASSERT_EQ(second->session().state(), TdState::Idle);
@@ -906,7 +915,7 @@ TEST_F(TdSessionLifecycleTest, SessionUnknownReportTradingDayOnBareSessionIsReje
     ASSERT_TRUE(second->pump_one());
     EXPECT_EQ(second->session().state(), TdState::Idle);
     ASSERT_EQ(notes2.size(), 1u);
-    EXPECT_EQ(notes2[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notes2[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notes2[0].popup);
     EXPECT_EQ(notes2[0].message,
               "会话交易日未建立时收到回报，已主动登出，账户将保持离线到下次自动登录");
@@ -925,7 +934,7 @@ TEST_F(TdSessionLifecycleTest, SessionUnknownReportTradingDayOnBareSessionIsReje
 
 TEST_F(TdSessionLifecycleTest, TwoSessionsLoginIndependentlyAndIsolateStorage) {
     std::vector<Notification> notes2;
-    std::vector<DzAccountState> states2;
+    std::vector<dztrader::AccountState> states2;
     auto second = make_harness("acc2", &notes2, &states2);
 
     login_main_to_ready();
@@ -1015,7 +1024,7 @@ TEST_F(TdSessionLifecycleTest, FailedSessionDoesNotAffectReadySession) {
     EXPECT_TRUE(second->backend().trading_account_query_requests.empty());
     EXPECT_TRUE(second->backend().settlement_info_query_requests.empty());
     ASSERT_EQ(notes2.size(), 1u);
-    EXPECT_EQ(notes2[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notes2[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notes2[0].popup);
     EXPECT_NE(notes2[0].message.find("认证失败（CTP:auth rejected）"), std::string::npos);
 
@@ -1077,7 +1086,7 @@ TEST_F(TdSessionLifecycleTest, SharedTimerQueueAuthTimeoutIsolation) {
     EXPECT_EQ(second_error->code, "auth_timeout");
     EXPECT_EQ(second_error->message, "10 秒内未收到柜台的认证响应");
     ASSERT_EQ(notes2.size(), 1u);
-    EXPECT_EQ(notes2[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notes2[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notes2[0].popup);
     EXPECT_NE(notes2[0].message.find("认证超时（10 秒内未收到柜台的认证响应）"), std::string::npos);
     EXPECT_EQ(session_->state(), TdState::LoggingIn)
@@ -1322,11 +1331,11 @@ TEST_F(TdSessionLifecycleTest, ConnectTimeoutClosesToIdleWithOfflineState) {
     EXPECT_EQ(last_error->error_id, 0);
     EXPECT_EQ(last_error->message, "30 秒内未连接上前置");
     ASSERT_EQ(notifications_.size(), 1u);
-    expect_notification(notifications_[0], DZ_NOTIFY_ERROR, true, "交易连接超时");
+    expect_notification(notifications_[0], dztrader::NotifyLevel::Error, true, "交易连接超时");
     EXPECT_EQ(notifications_[0].message,
               "交易连接超时（30 秒内未连接上前置），账户保持在未登录，可直接重新登录");
     ASSERT_EQ(pushed_account_states_.size(), 1u);
-    EXPECT_EQ(pushed_account_states_[0], DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(pushed_account_states_[0], dztrader::AccountState::Offline);
     EXPECT_TRUE(backend().authenticate_requests.empty());
     EXPECT_TRUE(backend().user_login_requests.empty());
 }
@@ -1363,7 +1372,8 @@ TEST_F(TdSessionLifecycleTest, TradingAccountWatchdogCancelledByDisconnectAndRec
     ASSERT_EQ(backend().trading_account_query_requests.size(), 2u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Info, false,
+                        "账户 acc1 登录成功");
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1' "
@@ -1406,7 +1416,8 @@ TEST_F(TdSessionLifecycleTest, SettlementQueryWatchdogCancelledByDisconnect) {
     expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 2u);
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Info, false,
+                        "账户 acc1 登录成功");
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements WHERE account_id='acc1'"), 1);
@@ -1472,7 +1483,7 @@ TEST_F(TdSessionLifecycleTest, PositionQueryTimeoutWindowAndRetryExhaustion) {
     EXPECT_EQ(last_error->message, "柜台返回错误，错误码 31：position failed");
     EXPECT_TRUE(timer_queue_.empty()) << "no timer may remain after the retry budget is exhausted";
     ASSERT_EQ(notifications_.size(), 2u);
-    expect_notification(notifications_[1], DZ_NOTIFY_ERROR, true,
+    expect_notification(notifications_[1], dztrader::NotifyLevel::Error, true,
                         "持仓查询失败（柜台返回错误，错误码 31：position failed）");
     EXPECT_TRUE(backend().trading_account_query_requests.empty());
     EXPECT_EQ(backend().position_query_requests.size(), 1u)

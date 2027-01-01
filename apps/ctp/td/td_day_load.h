@@ -11,7 +11,7 @@
 
 #include <SQLiteCpp/Database.h>
 
-#include <dztrader/core/core_struct.h>  // DzOrderReq
+#include <dztrader/core/core_struct.h>  // dztrader::OrderReq
 
 #include "td/td_account_session_pure.h"  // OrderRefMap / CancelContext (撤单定位重建)
 #include "td/td_persist_records.h"       // OrderRecord / TradeRecord
@@ -64,7 +64,7 @@ struct DayLoadData {
 /// 该账户四表 orders/trades/positions/trading_accounts 的 MAX(seq)；空账户 0。
 uint64_t query_max_seq(SQLite::Database& db, const std::string& account_id);
 
-/// DzDate（距纪元天数）-> "YYYYMMDD" 文本（登录日装载的 date 列过滤值 / 拒单行 date 列）。
+/// dztrader::Date（距纪元天数）-> "YYYYMMDD" 文本（登录日装载的 date 列过滤值 / 拒单行 date 列）。
 /// 0 或非法值回落 "00000000"。
 std::string format_day_text(int32_t day);
 
@@ -142,7 +142,7 @@ private:
 
 /// 无会话拒单记录：date = 本地自然日（无会话交易日可用——已知限制，写入组件文档），
 /// time = 当前本地秒（0..86399），seq 由调用方分配。
-OrderRecord build_no_session_reject(const DzOrderReq& req,
+OrderRecord build_no_session_reject(const dztrader::OrderReq& req,
                                     int32_t date,
                                     int32_t time,
                                     std::string_view reason);

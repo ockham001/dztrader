@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include <dztrader/struct.h>  // DzOrderReport/DzTradeReport
+#include <dztrader/structs.h>  // dztrader::OrderReport/dztrader::TradeReport
 
 namespace dztrader::ctp {
 
@@ -41,9 +41,9 @@ inline constexpr char kOrderExtLegs[] = "legs";
 inline constexpr char kOrderLegExtOrderRef[] = "order_ref";
 /// leg 数组元素键：柜台 `OrderSysID`（方式 A 撤单定位；未回报的 leg 为空）。
 inline constexpr char kOrderLegExtOrderSysId[] = "order_sys_id";
-/// leg 数组元素键：该 leg 的**真实开平**（INT，`DzPositionEffect`；永不写 AUTO）。
+/// leg 数组元素键：该 leg 的**真实开平**（INT，`dztrader::PositionEffect`；永不写 AUTO）。
 inline constexpr char kOrderLegExtPositionEffect[] = "effect";
-/// leg 数组元素键：该 leg 的**柜台状态**（INT，`DzOrderStatus`）。
+/// leg 数组元素键：该 leg 的**柜台状态**（INT，`dztrader::OrderStatus`）。
 ///
 /// 为什么必须持久化：① 撤单要跳过已终态 leg（否则白占柜台撤单流控，还会收到柜台拒绝）；
 /// ② 重启后的冻结重建只种入**非终态** leg（终态 leg 不该继续占冻结）。
@@ -122,14 +122,15 @@ inline constexpr char kTradeExtSequenceNo[] = "sequence_no";  ///< CTP SequenceN
 struct OrderLegRecord {
     char order_ref[13];          ///< CTP OrderRef（12 位 + null；leg 身份）
     char external_order_id[21];  ///< CTP OrderSysID（20 位 + null；未回报时为空）
-    int8_t position_effect = DZ_POSITION_EFFECT_AUTO;  ///< 该 leg 的真实开平（永不为 AUTO）
-    int8_t status = DZ_ORDER_SUBMITTING;               ///< 该 leg 的柜台状态
-    int32_t volume = 0;                                ///< 该 leg 的委托量
-    int32_t volume_traded = 0;                         ///< 该 leg 的成交量
-    int32_t volume_canceled = 0;                       ///< 该 leg 的已撤量
-    int64_t time = 0;                                  ///< 柜台报单时间（当日秒数 0..86399）
-    int64_t insert_time = 0;                           ///< 建单时刻（epoch seconds）
-    int64_t update_time = 0;                           ///< 最后状态变化时刻（epoch seconds）
+    int8_t position_effect =
+        static_cast<int8_t>(dztrader::PositionEffect::Auto);  ///< 该 leg 的真实开平（永不为 AUTO）
+    int8_t status = static_cast<int8_t>(dztrader::OrderStatus::Submitting);  ///< 该 leg 的柜台状态
+    int32_t volume = 0;                                                      ///< 该 leg 的委托量
+    int32_t volume_traded = 0;                                               ///< 该 leg 的成交量
+    int32_t volume_canceled = 0;                                             ///< 该 leg 的已撤量
+    int64_t time = 0;         ///< 柜台报单时间（当日秒数 0..86399）
+    int64_t insert_time = 0;  ///< 建单时刻（epoch seconds）
+    int64_t update_time = 0;  ///< 最后状态变化时刻（epoch seconds）
     /// @name 柜台会话坐标（#810；ext 键名见 `kOrderLegExtFrontId` / `kOrderLegExtSessionId`）
     ///
     /// CTP `OrderRef` 的唯一性作用域是 (FrontID, SessionID)，`OrderRefMap` 的键必须带上
@@ -144,17 +145,17 @@ struct OrderLegRecord {
 
 // ============================================================================
 // SQL-ready 值拷贝记录: 复用 strategy_api 结构体 + 组合扩展 SQL 特有字段
-// 设计: strategy_api 的 DzOrderReport/DzTradeReport 等是 SHM 帧格式, 缺少
+// 设计: strategy_api 的 dztrader::OrderReport/dztrader::TradeReport 等是 SHM 帧格式, 缺少
 // CTP 特有字段 (order_ref/external_order_id/error_msg 等). 用组合方式扩展,
 // 避免字段重复定义, 便于 SHM 帧与 SQL 记录互转.
 // 合约记录 (InstrumentRecord) 由 libs/marketstore 提供 (行情库规范记录; #646 前在 tdstore).
 // ============================================================================
 
 /// 委托记录 (对应 orders 表, 去重 key = account_id + order_id).
-/// DzOrderReport 是 SHM 帧格式, 缺少 CTP 特有字段.
+/// dztrader::OrderReport 是 SHM 帧格式, 缺少 CTP 特有字段.
 struct OrderRecord {
-    DzOrderReport base;          ///< SHM 帧字段 (order_id/strategy_id/instrument_id/...)
-    char trading_day[9];         ///< "YYYYMMDD" 文本 (交易库 date 列, base.date 是 DzDate)
+    dztrader::OrderReport base;  ///< SHM 帧字段 (order_id/strategy_id/instrument_id/...)
+    char trading_day[9];         ///< "YYYYMMDD" 文本 (交易库 date 列, base.date 是 dztrader::Date)
     char order_ref[13];          ///< CTP OrderRef (12 位 + null；父单**主 leg**)
     char external_order_id[21];  ///< CTP OrderSysID (20 位 + null；父单**主 leg**)
     /// 父单拆单后该 leg 的**真实开平**（#580 / ADR 0069 Consequences）。
@@ -204,18 +205,19 @@ struct OrderRecord {
     std::vector<OrderLegRecord> legs;
 
     /// 该 leg 的真实开平（未持久化 leg 开平时回落到父单语义，即显式标志场景）。
-    [[nodiscard]] DzPositionEffect leg_effect() const noexcept {
-        return leg_position_effect == DZ_POSITION_EFFECT_AUTO
+    [[nodiscard]] dztrader::PositionEffect leg_effect() const noexcept {
+        return static_cast<dztrader::PositionEffect>(leg_position_effect) ==
+                       dztrader::PositionEffect::Auto
                    ? base.position_effect
-                   : static_cast<DzPositionEffect>(leg_position_effect);
+                   : static_cast<dztrader::PositionEffect>(leg_position_effect);
     }
 };
 
 /// 成交记录 (对应 trades 表, 去重 key = account_id + date + exchange_id + trade_id).
 /// 字段与交易库列一一对应 (ADR 0041); 无对应列的派生字段一律不存这里.
 struct TradeRecord {
-    DzTradeReport base;   ///< SHM 帧字段
-    char trading_day[9];  ///< "YYYYMMDD" 文本 (交易库 date 列)
+    dztrader::TradeReport base;  ///< SHM 帧字段
+    char trading_day[9];         ///< "YYYYMMDD" 文本 (交易库 date 列)
 
     /// @name 成交结算三字段（#802；ext 键名见上方 `kTradeExt*` 常量）
     /// CTP `CThostFtdcTradeField` 的三个结算定位字段原值（均为 `int`；`0` = 柜台未给）。

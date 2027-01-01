@@ -43,6 +43,7 @@
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/strategy_identity.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -73,7 +74,7 @@ namespace {
 // 本文件共用的风控检查夹具（#584）
 // ============================================================================
 
-/// 解出 `DZ_FRAME_TD_RISK_REJECT` 的 JSON payload（契约 td-risk-reject）。
+/// 解出 `dztrader::FRAME_TD_RISK_REJECT` 的 JSON payload（契约 td-risk-reject）。
 /// **本文件唯一的解码入口**：fixture 与 `risk_rule_names` 共用——两处各写一遍解析，
 /// 帧格式变化时改一处漏一处（review-checklist §2.4 的「同一事实两处定义」）。
 nlohmann::json risk_reject_json(const shm::FrameView& view) {
@@ -111,7 +112,7 @@ std::vector<std::string> risk_rule_names(const std::vector<std::unique_ptr<std::
     std::vector<std::string> names;
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_TD_RISK_REJECT) {
+        if (view.type() != dztrader::FRAME_TD_RISK_REJECT) {
             continue;
         }
         names.push_back(risk_reject_json(view)["rule_name"].get<std::string>());
@@ -143,7 +144,7 @@ protected:
 
     /// notify_ui 收到的通知（校验 level 与 popup）。
     struct Notification {
-        DzNotifyLevel level = DZ_NOTIFY_INFO;
+        dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;
         std::string message;
         bool popup = true;
     };
@@ -193,7 +194,7 @@ protected:
         harness_ = std::make_unique<test::TestHarness>(
             "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
-            [this](DzNotifyLevel level, const std::string& message, bool popup) {
+            [this](dztrader::NotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
             });
         ASSERT_NE(harness_->fake_api(), nullptr)
@@ -266,11 +267,12 @@ protected:
     }
 
     /// 一条委托请求（缺省 = 一条完全合法的限价开仓多单）。
-    static DzOrderReq make_req(DzPriceType price_type = DZ_PRICE_LIMIT,
-                               DzDirection direction = DZ_DIRECTION_LONG,
-                               DzPositionEffect effect = DZ_POSITION_EFFECT_OPEN,
-                               DzOrderId order_id = 42) {
-        DzOrderReq r{};
+    static dztrader::OrderReq make_req(
+        dztrader::PriceType price_type = dztrader::PriceType::Limit,
+        dztrader::Direction direction = dztrader::Direction::Long,
+        dztrader::PositionEffect effect = dztrader::PositionEffect::Open,
+        dztrader::OrderId order_id = 42) {
+        dztrader::OrderReq r{};
         r.order_id = order_id;
         std::strcpy(r.strategy_id, "strat1");
         std::strcpy(r.account_id, "acc1");
@@ -285,13 +287,13 @@ protected:
 
     /// 一条针对指定合约/价格/量的委托（#582 的用例全在 `rb2701` 上按 3500 报价，
     /// 默认的 `make_req` 是 `IF2506`/3900）。平仓方向默认卖（平多头）。
-    static DzOrderReq make_order(const char* instrument,
-                                 DzDirection direction,
-                                 DzPositionEffect effect,
-                                 DzOrderId order_id,
-                                 DzVolume volume,
-                                 double price = 3500.0) {
-        DzOrderReq r{};
+    static dztrader::OrderReq make_order(const char* instrument,
+                                         dztrader::Direction direction,
+                                         dztrader::PositionEffect effect,
+                                         dztrader::OrderId order_id,
+                                         dztrader::Volume volume,
+                                         double price = 3500.0) {
+        dztrader::OrderReq r{};
         r.order_id = order_id;
         std::strcpy(r.strategy_id, "strat1");
         std::strcpy(r.account_id, "acc1");
@@ -299,7 +301,7 @@ protected:
         r.price = price;
         r.volume = volume;
         r.direction = direction;
-        r.price_type = DZ_PRICE_LIMIT;
+        r.price_type = dztrader::PriceType::Limit;
         r.position_effect = effect;
         return r;
     }
@@ -391,9 +393,10 @@ protected:
     /// 之所以要「先回报再撤」：方式 A 的 OrderSysID 只有回报才有（place_order 登记的是
     /// 方式 B 的会话字段，本夹具 front/session 恒 0），缺了它撤单会本地失败 ——
     /// 那样断言就退化成恒真。
-    void expect_attribution_pinned_and_cancellable(const char* strategy_id, DzOrderId order_id) {
-        DzOrderReq req =
-            make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, order_id);
+    void expect_attribution_pinned_and_cancellable(const char* strategy_id,
+                                                   dztrader::OrderId order_id) {
+        dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                          dztrader::PositionEffect::Open, order_id);
         std::strcpy(req.strategy_id, strategy_id);
         session_->place_order(req);
         ASSERT_EQ(sent_orders().size(), 1u) << "the order must be sent before its report";
@@ -403,11 +406,11 @@ protected:
 
         // ① 增量帧（首次推送）的归属逐字保持：保留值不是「外部单归一」的产物，
         //    而是 place_order 传入值经映射回填——不依赖刷新。
-        std::vector<DzOrderReport> frames;
+        std::vector<dztrader::OrderReport> frames;
         for (const auto& frame : read_frames()) {
             const shm::FrameView view(frame.get());
-            if (view.type() == DZ_FRAME_ORDER_REPORT) {
-                frames.push_back(view.payload<DzOrderReport>());
+            if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+                frames.push_back(view.payload<dztrader::OrderReport>());
             }
         }
         ASSERT_EQ(frames.size(), 1u);
@@ -484,7 +487,7 @@ protected:
         ASSERT_EQ(notifications_.size(), 1u)
             << "each order failure path must produce exactly one NOTIFY_UI notification";
         const Notification& n = notifications_.front();
-        EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+        EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
         EXPECT_EQ(n.popup, expected_popup);
         for (const std::string& fragment : fragments) {
             EXPECT_NE(n.message.find(fragment), std::string::npos)
@@ -501,8 +504,9 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeIsRejectedLocally) {
     // 风控显式打开（而非依赖「没注入快照 = 风控关」）：不支持的枚举必须**先于**风控拒单，
     // 因此本用例任何一次迭代都不许出现 RISK_REJECT 帧（下面的 EXPECT_EQ(view.type(), ...) 钉住）。
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    for (DzPriceType pt :
-         {DZ_PRICE_STOP, DZ_PRICE_RFQ, DZ_PRICE_UNKNOWN, static_cast<DzPriceType>(99)}) {
+    for (dztrader::PriceType pt :
+         {dztrader::PriceType::Stop, dztrader::PriceType::Rfq, dztrader::PriceType::Unknown,
+          static_cast<dztrader::PriceType>(99)}) {
         notifications_.clear();
         session_->place_order(make_req(pt));
         flush_persist();
@@ -513,13 +517,14 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeIsRejectedLocally) {
             const shm::FrameView view(frame.get());
             // 只允许出现「拒单回报」；出现 TD_RISK_REJECT 说明校验被排到了风控之后，
             // 出现非 REJECTED 的 ORDER_REPORT 说明有单被当成正常委托写了出去。
-            EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-            const auto& rpt = view.payload<DzOrderReport>();
-            EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+            EXPECT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+            const auto& rpt = view.payload<dztrader::OrderReport>();
+            EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
             EXPECT_EQ(rpt.order_id, 42);
         }
         EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-        EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED)
+        EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+                  static_cast<int>(dztrader::OrderStatus::Rejected))
             << "an order with an unsupported price type must never be persisted as a live order";
         // 本地拒单的 error_id=-1 落在 ext JSON（ADR 0041 §1：柜台差异不进列）。
         EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), -1)
@@ -534,12 +539,13 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
     // **#580 起 AUTO 不在此列**：它是合法出账值（由规划层解析成实际开平）。若把 AUTO 留在
     // 这里，这条用例会因为「会话未就绪」而照样绿（拒单原因不同），即 §1.1 判定的失效形态。
     // AUTO 通过枚举闸门由 `AutoOrderIsNoLongerRejectedAndSendsOneLeg` 正向覆盖。
-    const std::vector<std::pair<DzPositionEffect, DzOrderId>> cases = {
-        {DZ_POSITION_EFFECT_UNKNOWN, 100},
-        {static_cast<DzPositionEffect>(99), 102},
+    const std::vector<std::pair<dztrader::PositionEffect, dztrader::OrderId>> cases = {
+        {dztrader::PositionEffect::Unknown, 100},
+        {static_cast<dztrader::PositionEffect>(99), 102},
     };
     for (const auto& [pe, order_id] : cases) {
-        session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, pe, order_id));
+        session_->place_order(
+            make_req(dztrader::PriceType::Limit, dztrader::Direction::Long, pe, order_id));
         flush_persist();
     }
 
@@ -547,34 +553,35 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
     ASSERT_FALSE(frames.empty());
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
+        EXPECT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        EXPECT_EQ(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected);
     }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status <> " +
-                         std::to_string(DZ_ORDER_REJECTED)),
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
               0);
 }
 
 TEST_F(TdPlaceOrderValidationTest, UnknownDirectionIsRejectedLocally) {
     // UNKNOWN = 柜台数据坏了: 方向读不懂的单绝不能发往交易所.
     // 显式常量理由同 UnsupportedPositionEffectIsRejectedLocally.
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_UNKNOWN, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Unknown,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/201));
-    session_->place_order(make_req(DZ_PRICE_LIMIT, static_cast<DzDirection>(99),
-                                   DZ_POSITION_EFFECT_OPEN, /*order_id=*/202));
+    session_->place_order(make_req(dztrader::PriceType::Limit, static_cast<dztrader::Direction>(99),
+                                   dztrader::PositionEffect::Open, /*order_id=*/202));
     flush_persist();
 
     const auto frames = read_frames();
     ASSERT_FALSE(frames.empty());
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
+        EXPECT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        EXPECT_EQ(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected);
     }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status <> " +
-                         std::to_string(DZ_ORDER_REJECTED)),
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
               0);
 }
 
@@ -582,7 +589,8 @@ TEST_F(TdPlaceOrderValidationTest, NetDirectionIsRejectedLocally) {
     // NET 不是「数据坏了」, 而是**语义上不是报单方向**: 内部持仓侧标签 (td_position.h 的
     // ActiveOrderUpdate.direction 默认值) 被误当成报单方向传进来时同样必须本地拒单,
     // 但理由与 UNKNOWN 不同, 故与上面的用例分开 (issue #367 审查 F5).
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_NET, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Net,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/203));
     flush_persist();
 
@@ -590,8 +598,8 @@ TEST_F(TdPlaceOrderValidationTest, NetDirectionIsRejectedLocally) {
     ASSERT_FALSE(frames.empty());
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
+        EXPECT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        EXPECT_EQ(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected);
     }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE remark LIKE '不支持的方向%'"), 1)
@@ -601,18 +609,19 @@ TEST_F(TdPlaceOrderValidationTest, NetDirectionIsRejectedLocally) {
 TEST_F(TdPlaceOrderValidationTest, ValidEnumsPassTheEnumerationGate) {
     // 合法的价格类型/开平/方向必须穿过枚举校验，落到下一条防线（此处 = 未就绪拒单）。
     // 若枚举校验把合法值也拒了，这里拿到的就会是「不支持的价格类型」而不是「未就绪」。
-    const std::vector<std::pair<DzPriceType, DzPositionEffect>> combos = {
-        {DZ_PRICE_LIMIT, DZ_POSITION_EFFECT_OPEN},
-        {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_CLOSE},
-        {DZ_PRICE_FAK, DZ_POSITION_EFFECT_CLOSE_TODAY},
-        {DZ_PRICE_FOK, DZ_POSITION_EFFECT_CLOSE_YESTDAY},
+    const std::vector<std::pair<dztrader::PriceType, dztrader::PositionEffect>> combos = {
+        {dztrader::PriceType::Limit, dztrader::PositionEffect::Open},
+        {dztrader::PriceType::Market, dztrader::PositionEffect::Close},
+        {dztrader::PriceType::Fak, dztrader::PositionEffect::CloseToday},
+        {dztrader::PriceType::Fok, dztrader::PositionEffect::CloseYesterday},
         // #580: AUTO 也是合法出账值，必须同样穿到就绪检查（此前它在这一层就被拒，
         // 这条组合是本票把「AUTO 不再被枚举闸门拦下」钉在下游的唯一纯闸门判据）。
-        {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_AUTO},
+        {dztrader::PriceType::Market, dztrader::PositionEffect::Auto},
     };
     for (size_t i = 0; i < combos.size(); ++i) {
-        session_->place_order(make_req(combos[i].first, DZ_DIRECTION_SHORT, combos[i].second,
-                                       /*order_id=*/300 + static_cast<DzOrderId>(i)));
+        session_->place_order(make_req(combos[i].first, dztrader::Direction::Short,
+                                       combos[i].second,
+                                       /*order_id=*/300 + static_cast<dztrader::OrderId>(i)));
     }
     flush_persist();
 
@@ -649,7 +658,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownPositionDirectionKeepsLastKnownSnapsho
     // 关键断言：未知方向既不能当多头写进来，也不能因为「这一行被丢掉」而让整轮查询看起来
     // 像该合约已平仓——那会把已知持仓清零成幽灵空仓（ADR 0045 决策 3）。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions"), 1);
-    EXPECT_EQ(scalar_int("SELECT direction FROM positions"), DZ_DIRECTION_LONG);
+    EXPECT_EQ(scalar_int("SELECT direction FROM positions"),
+              static_cast<int>(dztrader::Direction::Long));
     EXPECT_EQ(scalar_int("SELECT volume FROM positions WHERE instrument_id='IF2506'"), 2)
         << "an unparseable row must not turn a known position into a phantom flat one";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE instrument_id='rb2510'"), 0);
@@ -661,7 +671,7 @@ TEST_F(TdPlaceOrderValidationTest, UnknownPositionDirectionKeepsLastKnownSnapsho
     EXPECT_EQ(session_->unknown_enum_counts().total(), 1u);
     bool saw_notify = false;
     for (const auto& n : notifications_) {
-        if (n.level == DZ_NOTIFY_ERROR && !n.popup) {
+        if (n.level == dztrader::NotifyLevel::Error && !n.popup) {
             saw_notify = true;
         }
     }
@@ -679,7 +689,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownPositionDirectionKeepsLastKnownSnapsho
 }
 
 TEST_F(TdPlaceOrderValidationTest, UnknownOrderStatusKeepsOrderActiveAndFrozen) {
-    // CTP 回报里出现未知状态：落成 DZ_ORDER_UNKNOWN 并计数，绝不改成 REJECTED/CANCELLED
+    // CTP 回报里出现未知状态：落成 dztrader::OrderStatus::Unknown 并计数，绝不改成
+    // REJECTED/CANCELLED
     // （那会谎称「这笔单没成立」，而它可能正挂在交易所）；且不得被当作终态而释放冻结。
     // 先建好持仓基准（多头 2 手，今 1）：一张平多 1 手的挂单会冻结 long 1 手。
     session_->on_rsp_qry_investor_position(
@@ -713,7 +724,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownOrderStatusKeepsOrderActiveAndFrozen) 
     // 的 UNKNOWN：`aggregate_parent_status(SUBMITTING, {UNKNOWN})` = NOT_TRADED
     // （「有 leg 回话了但一个都没成交」）。这是聚合语义的正确结果——父单状态是 N 个 leg 的
     // 合成，不是某个 leg 的原样搬运。下面的冻结断言才是本用例的真正判据。
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::NotTraded));
     EXPECT_EQ(session_->unknown_enum_counts().order_status, 1u);
     // 未知状态不是终态：该结论是「冻结不释放」的判据，两侧都断言才算钉住。
     // 这句只钉**常量语义**——它读一个纯谓词，不会因为会话行为写错而红（只有人改
@@ -721,7 +733,7 @@ TEST_F(TdPlaceOrderValidationTest, UnknownOrderStatusKeepsOrderActiveAndFrozen) 
     // 谓词若把 UNKNOWN 算成终态，那条断言会回 0。保留本句的理由是补上谓词对 UNKNOWN 的
     // 直接覆盖（`td_position_test.cpp` 的 TerminalStatusTest.Classify 没列 UNKNOWN），
     // 两条一起看才既钉谓词又钉行为。
-    EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_UNKNOWN))
+    EXPECT_FALSE(is_terminal_order_status(dztrader::OrderStatus::Unknown))
         << "unknown status must never be terminal, otherwise the frozen position is released";
     // 活动委托仍在 -> 平多 1 手仍冻结 long（若被当终态处理，这里会回 0 = 凭空释放冻结）。
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"), 1)
@@ -769,9 +781,9 @@ TEST_F(TdPlaceOrderValidationTest, LoginFailureOutsideLoggingInPushesNoNotificat
 
 TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughFakeApi) {
     enter_ready_with_instrument();
-    const DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY,
-                 /*order_id=*/501);
+    const dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                                            dztrader::PositionEffect::CloseToday,
+                                            /*order_id=*/501);
     session_->place_order(req);
     flush_persist();
 
@@ -800,15 +812,16 @@ TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughFakeApi) {
 
 TEST_F(TdPlaceOrderValidationTest, EachExplicitOffsetIsSentAsItsOwnLeg) {
     enter_ready_with_instrument();
-    const std::vector<std::pair<DzPositionEffect, char>> cases = {
-        {DZ_POSITION_EFFECT_OPEN, THOST_FTDC_OF_Open},
-        {DZ_POSITION_EFFECT_CLOSE, THOST_FTDC_OF_Close},
-        {DZ_POSITION_EFFECT_CLOSE_TODAY, THOST_FTDC_OF_CloseToday},
-        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, THOST_FTDC_OF_CloseYesterday},
+    const std::vector<std::pair<dztrader::PositionEffect, char>> cases = {
+        {dztrader::PositionEffect::Open, THOST_FTDC_OF_Open},
+        {dztrader::PositionEffect::Close, THOST_FTDC_OF_Close},
+        {dztrader::PositionEffect::CloseToday, THOST_FTDC_OF_CloseToday},
+        {dztrader::PositionEffect::CloseYesterday, THOST_FTDC_OF_CloseYesterday},
     };
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, cases[i].first,
-                                       /*order_id=*/510 + static_cast<DzOrderId>(i)));
+        session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                                       cases[i].first,
+                                       /*order_id=*/510 + static_cast<dztrader::OrderId>(i)));
     }
     flush_persist();
 
@@ -833,8 +846,8 @@ TEST_F(TdPlaceOrderValidationTest, EachExplicitOffsetIsSentAsItsOwnLeg) {
 
 TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMapping) {
     enter_ready_with_instrument();
-    const DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/540);
+    const dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                            dztrader::PositionEffect::Open, /*order_id=*/540);
     session_->place_order(req);
     ASSERT_EQ(sent_orders().size(), 1u);
 
@@ -854,11 +867,11 @@ TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMappi
     int order_frames = 0;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+        if (view.type() != dztrader::FRAME_ORDER_REPORT) {
             continue;
         }
         ++order_frames;
-        EXPECT_STREQ(view.payload<DzOrderReport>().strategy_id, "strat1")
+        EXPECT_STREQ(view.payload<dztrader::OrderReport>().strategy_id, "strat1")
             << "a local order's frame attribution must stay the back-filled strategy name";
     }
     EXPECT_GT(order_frames, 0) << "the local order report must have been pushed";
@@ -880,19 +893,20 @@ TEST_F(TdPlaceOrderValidationTest, ExternalOrderReportNormalizesStrategyIdAtFram
     flush_persist();
 
     // ① 增量帧（首次加载的 WS 推送）的 strategy_id 即为保留值。
-    std::vector<DzOrderReport> frames;
+    std::vector<dztrader::OrderReport> frames;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() == DZ_FRAME_ORDER_REPORT) {
-            frames.push_back(view.payload<DzOrderReport>());
+        if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+            frames.push_back(view.payload<dztrader::OrderReport>());
         }
     }
     ASSERT_EQ(frames.size(), 1u) << "one external order report must push exactly one frame";
-    EXPECT_STREQ(frames.front().strategy_id, DZ_STRATEGY_ID_EXTERNAL)
+    EXPECT_STREQ(frames.front().strategy_id, dztrader::platform::STRATEGY_ID_EXTERNAL)
         << "the incremental frame must already carry the reserved attribution (no refresh needed)";
 
     // ② 落库取同一个值：落库绑定原样保存帧构造写好的归属（两侧同源，落库侧不做二次改写）。
-    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"),
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFrameConstruction) {
@@ -907,17 +921,19 @@ TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFram
     int trade_frames = 0;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_TRADE_REPORT) {
+        if (view.type() != dztrader::FRAME_TRADE_REPORT) {
             continue;
         }
         ++trade_frames;
-        EXPECT_STREQ(view.payload<DzTradeReport>().strategy_id, DZ_STRATEGY_ID_EXTERNAL)
+        EXPECT_STREQ(view.payload<dztrader::TradeReport>().strategy_id,
+                     dztrader::platform::STRATEGY_ID_EXTERNAL)
             << "an external trade frame must carry the reserved attribution on first push";
     }
     EXPECT_EQ(trade_frames, 1);
     // 外部单成交的归属同样在帧构造处写成保留值——帧与库同值，落库绑定原样保存。
     // 历史空串行不迁移、不追改（只影响新写入的行）。
-    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), DZ_STRATEGY_ID_EXTERNAL);
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"),
+              dztrader::platform::STRATEGY_ID_EXTERNAL);
 }
 
 // ============================================================================
@@ -932,13 +948,15 @@ TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFram
 TEST_F(TdPlaceOrderValidationTest, ExternalAttributionOrderIsReportedAndCancellable) {
     // AC2：`/external` 归属的（重定价）新单同样可撤，归属不被改写（#787 的归一保持不变）。
     enter_ready_with_instrument();
-    expect_attribution_pinned_and_cancellable(DZ_STRATEGY_ID_EXTERNAL, /*order_id=*/788);
+    expect_attribution_pinned_and_cancellable(dztrader::platform::STRATEGY_ID_EXTERNAL,
+                                              /*order_id=*/788);
 }
 
 TEST_F(TdPlaceOrderValidationTest, ManualAttributionOrderIsReportedAndCancellable) {
     // AC3：`/manual` 归属（手工单重定价）同样透传且可撤。
     enter_ready_with_instrument();
-    expect_attribution_pinned_and_cancellable(DZ_STRATEGY_ID_MANUAL, /*order_id=*/789);
+    expect_attribution_pinned_and_cancellable(dztrader::platform::STRATEGY_ID_MANUAL,
+                                              /*order_id=*/789);
 }
 
 TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
@@ -947,8 +965,8 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
     // -1 = 网络失败：请求是否已到柜台不确定（不是「确定没发出去」的本地拒绝），所以映射必须
     // 回滚 —— 迟到的柜台回报要按外部单处理，绝不能错认成本地这笔已拒的委托。
     backend().order_insert_return_code = -1;
-    const DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, /*order_id=*/520);
+    const dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                                            dztrader::PositionEffect::Open, /*order_id=*/520);
     notifications_.clear();
     session_->place_order(req);
     ASSERT_EQ(sent_orders().size(), 1u) << "the request was attempted; only the send result failed";
@@ -960,10 +978,10 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
     bool saw_reject = false;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        const auto& rpt = view.payload<DzOrderReport>();
+        ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<dztrader::OrderReport>();
         if (rpt.order_id == req.order_id) {
-            ASSERT_EQ(rpt.status, DZ_ORDER_REJECTED);
+            ASSERT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
             EXPECT_EQ(std::string(rpt.remark).rfind("CTP 下单失败", 0), 0u);
             saw_reject = true;
         }
@@ -972,7 +990,7 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
 
     // 回滚证据（可证伪）：映射未清理时，迟到的回报会被归到 order_id=520 / strategy=strat1。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '" +
-                         std::string(DZ_STRATEGY_ID_EXTERNAL) + "'"),
+                         std::string(dztrader::platform::STRATEGY_ID_EXTERNAL) + "'"),
               1)
         << "a report for a send-failed order_ref must be treated as an external order";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id = " +
@@ -1001,32 +1019,34 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) 
     //
     // #907: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
     // 而不是夹具里经工厂注入了假 CTP 库的会话——夹具会话有 api_ 会把这条路径绕过去。
-    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
-                        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
-                        [this](DzNotifyLevel level, const std::string& message, bool popup) {
-                            notifications_.push_back(Notification{level, message, popup});
-                        });
+    AccountSession bare(
+        "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
+        [this](dztrader::NotifyLevel level, const std::string& message, bool popup) {
+            notifications_.push_back(Notification{level, message, popup});
+        });
     bare.set_trading_day(kDay);
     bare.on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2));
     bare.enter_ready_for_test();
-    const DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/530);
+    const dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                            dztrader::PositionEffect::Open, /*order_id=*/530);
     notifications_.clear();
     bare.place_order(req);
     flush_persist();
 
     // 裸会话不挂假后端，没有请求记录面可断言；判据是不崩溃 + 下方拒单行与回报帧。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_text("SELECT remark FROM orders"), "交易接口未初始化")
         << "the null-api guard must reject with its own reason, not crash or mislabel";
 
     const auto frames = read_frames();
     ASSERT_EQ(frames.size(), 1u);
     const shm::FrameView view(frames.front().get());
-    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-    const auto& rpt = view.payload<DzOrderReport>();
-    EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+    ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+    const auto& rpt = view.payload<dztrader::OrderReport>();
+    EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(std::string(rpt.remark), "交易接口未初始化");
 
     // #1310 / ADR 0098：`api_` 未初始化（本地状态校验类）也补齐一条 WARN、不弹窗通知。
@@ -1044,8 +1064,8 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     // 风控显式打开且阈值必然违规（手数 2 > 上限 1）：未就绪必须**先于**风控拒单。
     // 顺序若反了，remark 会变成「风控拒绝: ...」并写 RISK_REJECT 帧——下面两条断言即红。
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true, /*max_order_volume=*/1));
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/601);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/601);
     req.volume = 2;
     session_->place_order(req);
     flush_persist();
@@ -1056,13 +1076,13 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     ASSERT_FALSE(frames.empty()) << "rejection must surface as a report frame";
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        if (view.type() == DZ_FRAME_TD_RISK_REJECT) {
+        if (view.type() == dztrader::FRAME_TD_RISK_REJECT) {
             saw_risk_reject_frame = true;
             continue;
         }
-        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        const auto& rpt = view.payload<DzOrderReport>();
-        EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+        ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<dztrader::OrderReport>();
+        EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
         const std::string remark = rpt.remark;
         EXPECT_EQ(remark.rfind("交易未就绪", 0), 0u) << "actual remark: " << remark;
         EXPECT_EQ(remark.find("风控"), std::string::npos)
@@ -1079,21 +1099,22 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
 // - **开关来自拍平结果**：快照的 `account_risk_enabled`（= 账户级 `risk_control_enabled`，
 //   由 `TdApi::make_rules_snapshot` 传入）决定 `ResolvedRules::risk_enabled`，`place_order`
 //   从这里取有效值。测试不碰任何"第二个开关"——旧 `RiskGate::set_enabled` 已随接线删除。
-// - **拒单看原因面 + 确实没发出去**（ADR 0070 决策 5 的双重证据）：`DZ_FRAME_TD_RISK_REJECT`
+// - **拒单看原因面 + 确实没发出去**（ADR 0070 决策 5 的双重证据）：`dztrader::FRAME_TD_RISK_REJECT`
 //   的 `rule_name`、`ORDER_REPORT.remark` 前缀「风控拒绝: 」、落库行状态、假 CTP 后端零报单
 //   记录，四者一起断言。「后端没有报单记录」单项是弱断言——未就绪/未知合约/枚举非法/规划失败
 //   同样满足它。
 // ============================================================================
 
 TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
-    // 风控拦截类用例的断言口径（#576 AC）：一律断言原因面（`DZ_FRAME_TD_RISK_REJECT.rule_name`
+    // 风控拦截类用例的断言口径（#576
+    // AC）：一律断言原因面（`dztrader::FRAME_TD_RISK_REJECT.rule_name`
     // + `ORDER_REPORT.remark`），并同时证明委托确实没发出去（ADR 0070 决策 5 的留证物要求）。
     // 打开风控 + tick=0.3：3900.05 不在整数倍网格上，触发 price_tick 规则。
     enter_ready_with_instrument(/*price_tick=*/0.3);
     session_->set_account_display_name("测试账户");
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/610);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/610);
     req.price = 3900.05;
     notifications_.clear();
     session_->place_order(req);
@@ -1108,21 +1129,21 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     bool saw_reject_report = false;
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        if (view.type() == DZ_FRAME_TD_RISK_REJECT) {
+        if (view.type() == dztrader::FRAME_TD_RISK_REJECT) {
             const nlohmann::json payload = risk_reject_json(view);
             EXPECT_EQ(payload["account_id"], "acc1");
             continue;
         }
-        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        const auto& rpt = view.payload<DzOrderReport>();
-        EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+        ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<dztrader::OrderReport>();
+        EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
         EXPECT_EQ(std::string(rpt.remark).rfind("风控拒绝: ", 0), 0u) << "actual: " << rpt.remark;
         saw_reject_report = true;
     }
     EXPECT_TRUE(saw_reject_report) << "the strategy must also see the order rejected";
     // 落库的拒单行带同一原因（UI 委托列表的证据面）。
     EXPECT_EQ(scalar_int("SELECT status FROM orders WHERE order_id = 610"),
-              static_cast<int>(DZ_ORDER_REJECTED));
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_text("SELECT remark FROM orders WHERE order_id = 610").rfind("风控拒绝: ", 0),
               0u);
 
@@ -1140,8 +1161,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskDisabledSkipsEveryInterceptionRule) {
     // 风控关闭时必须原样发出去，且不得写 RISK_REJECT 帧。
     enter_ready_with_instrument(/*price_tick=*/0.3);
     session_->set_trading_rules(risk_snapshot(/*enabled=*/false));
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/611);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/611);
     req.price = 3900.05;
     session_->place_order(req);
     flush_persist();
@@ -1156,8 +1177,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskDisabledSkipsEveryInterceptionRule) {
         << "a disabled risk gate must not write a risk-reject frame";
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+        ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        EXPECT_NE(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected)
             << "with the switch off the order must not be locally rejected";
     }
 }
@@ -1166,8 +1187,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksVolumeAboveInstrumentMax) {
     // 合规 §5.4.1 测试点 3：手数超柜台 `MaxLimitOrderVolume`（夹具里 IF2506 = 500）。
     enter_ready_with_instrument();  // tick=0.2, MaxLimitOrderVolume=500
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/612);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/612);
     req.volume = 501;
     session_->place_order(req);
     flush_persist();
@@ -1183,8 +1204,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksConfiguredThresholds) {
     // 配置手数上限 2 → 3 手被拒；配置金额上限 1e6 → 2 手 × 3900 × 300 = 234 万被拒。
     enter_ready_with_instrument();  // volume_multiple=300
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true, /*max_order_volume=*/2));
-    DzOrderReq over_volume =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/613);
+    dztrader::OrderReq over_volume = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                              dztrader::PositionEffect::Open, /*order_id=*/613);
     over_volume.volume = 3;
     session_->place_order(over_volume);
     flush_persist();
@@ -1197,8 +1218,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksConfiguredThresholds) {
     // 换成金额阈值：手数 2（不超上限）但金额 234 万 > 100 万。
     session_->set_trading_rules(
         risk_snapshot(/*enabled=*/true, /*max_order_volume=*/0, /*max_order_value=*/1'000'000.0));
-    DzOrderReq over_value =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/614);
+    dztrader::OrderReq over_value = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                             dztrader::PositionEffect::Open, /*order_id=*/614);
     over_value.volume = 2;
     session_->place_order(over_value);
     flush_persist();
@@ -1215,8 +1236,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskDoesNotInterceptVolumeBelowMinOrderVolume
     // （最小手数是交易所会自己校验的合法委托约束，不是合规文档要求的指令检查项）。
     enter_ready_with_instrument();
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/615));
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open, /*order_id=*/615));
     flush_persist();
 
     ASSERT_EQ(sent_orders().size(), 1u) << "the minimum lot size must not be intercepted locally";
@@ -1230,8 +1251,8 @@ TEST_F(TdPlaceOrderValidationTest, UnconfiguredThresholdsProduceNoRejection) {
     session_->on_rsp_qry_instrument(instrument_row_without_volume_limits("IF2506"));
     session_->enter_ready_for_test();
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/616);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/616);
     req.volume = 999'999;
     session_->place_order(req);
     flush_persist();
@@ -1247,8 +1268,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskSwitchTakesEffectOnNextOrderAfterSnapshot
     // （配置变更 → `refit_trading_rules` → `set_trading_rules` 是生产同款路径。）
     enter_ready_with_instrument();
     session_->set_trading_rules(risk_snapshot(/*enabled=*/false));
-    DzOrderReq first =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/617);
+    dztrader::OrderReq first = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                        dztrader::PositionEffect::Open, /*order_id=*/617);
     first.volume = 3;
     session_->place_order(first);
     flush_persist();
@@ -1256,8 +1277,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskSwitchTakesEffectOnNextOrderAfterSnapshot
     (void)read_frames();  // 丢弃第一笔的帧，下面只看第二笔产生的帧
 
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true, /*max_order_volume=*/2));
-    DzOrderReq second =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/618);
+    dztrader::OrderReq second = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                         dztrader::PositionEffect::Open, /*order_id=*/618);
     second.volume = 3;
     session_->place_order(second);
     flush_persist();
@@ -1275,8 +1296,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsUnknownInstrumentDefense) {
     enter_ready_with_instrument();
     for (bool risk_enabled : {false, true}) {
         session_->set_trading_rules(risk_snapshot(risk_enabled));
-        DzOrderReq req =
-            make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/619);
+        dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                          dztrader::PositionEffect::Open, /*order_id=*/619);
         std::strcpy(req.instrument_id, "AG9999");  // 未装载的合约
         session_->place_order(req);
         flush_persist();
@@ -1288,9 +1309,9 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsUnknownInstrumentDefense) {
         bool saw_unknown = false;
         for (const auto& frame : frames) {
             const shm::FrameView view(frame.get());
-            ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-            const auto& rpt = view.payload<DzOrderReport>();
-            EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+            ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+            const auto& rpt = view.payload<dztrader::OrderReport>();
+            EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
             EXPECT_EQ(std::string(rpt.remark).rfind("未知合约: ", 0), 0u)
                 << "actual: " << rpt.remark;
             saw_unknown = true;
@@ -1308,13 +1329,13 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
     enter_ready_with_instrument();
     TradingRulesLayer global;
     // 「开仓不在末尾」= 非法表（ADR 0069 决策 2 的四条规则之一）。
-    global.auto_sequence =
-        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE_TODAY};
+    global.auto_sequence = std::vector<dztrader::PositionEffect>{
+        dztrader::PositionEffect::Open, dztrader::PositionEffect::CloseToday};
     session_->set_trading_rules(std::make_shared<const TradingRulesSnapshot>(
         global, TradingRulesLayerMap{}, TradingRulesLayerMap{}, /*account_risk_enabled=*/false));
 
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/620));
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Auto, /*order_id=*/620));
     flush_persist();
 
     EXPECT_TRUE(sent_orders().empty());
@@ -1324,9 +1345,9 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
     bool saw_plan_reject = false;
     for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
-        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-        const auto& rpt = view.payload<DzOrderReport>();
-        EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+        ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<dztrader::OrderReport>();
+        EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
         EXPECT_NE(std::string(rpt.remark).find("AUTO 顺序表非法"), std::string::npos)
             << "actual: " << rpt.remark;
         saw_plan_reject = true;
@@ -1349,7 +1370,8 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectsNewOrderLocally) {
     enter_ready_with_instrument();
     session_->set_trading_paused(true);
 
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/601));
     flush_persist();
 
@@ -1362,15 +1384,16 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectsNewOrderLocally) {
     const auto frames = read_frames();
     ASSERT_EQ(frames.size(), 1u) << "exactly one reject report, no other frame";
     const shm::FrameView view(frames.front().get());
-    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-    const auto& rpt = view.payload<DzOrderReport>();
-    EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+    ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+    const auto& rpt = view.payload<dztrader::OrderReport>();
+    EXPECT_EQ(rpt.status, dztrader::OrderStatus::Rejected);
     EXPECT_EQ(rpt.order_id, 601);
     EXPECT_NE(std::string(rpt.remark).find("暂停"), std::string::npos)
         << "the reject reason must say the account is paused, got: " << rpt.remark;
     // 暂停不是风控拦截：不得写 RISK_REJECT（那是拦截规则的举证面，ADR 0070 决策 8）。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
 }
 
 TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
@@ -1381,7 +1404,8 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
     // 判据：暂停后先下一单（被拒），再对一笔**已发出**的委托撤单，撤单必须仍然发出去。
     // 为了让「已发出的委托」存在，先在未暂停时下一单，再暂停，再撤。
     enter_ready_with_instrument();
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/602));
     flush_persist();
     ASSERT_EQ(sent_orders().size(), 1u) << "the first order must go out before pausing";
@@ -1390,7 +1414,8 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
     ASSERT_TRUE(session_->trading_paused());
 
     // 暂停状态下的新报单：被拒（与上一个用例同判据，这里只是建立前提）。
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/603));
     flush_persist();
     EXPECT_EQ(sent_orders().size(), 1u) << "the paused order must not be sent";
@@ -1423,13 +1448,15 @@ TEST_F(TdPlaceOrderValidationTest, TradingResumeAllowsOrderAgain) {
     // 暂停是可逆的（「盘中可改」的另一半）：恢复后下一笔立即生效，不需要重登。
     enter_ready_with_instrument();
     session_->set_trading_paused(true);
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/604));
     flush_persist();
     EXPECT_TRUE(sent_orders().empty());
 
     session_->set_trading_paused(false);
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/605));
     flush_persist();
     ASSERT_EQ(sent_orders().size(), 1u) << "orders must go out again after resuming";
@@ -1444,14 +1471,16 @@ TEST_F(TdPlaceOrderValidationTest, SessionStartsUnpausedAndOnlyRejectsAfterPausi
     // 对「配置里找不到该账户」返回暂停，见 td_api_pure_test。
     ASSERT_FALSE(session_->trading_paused());
     enter_ready_with_instrument();
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/606));
     flush_persist();
     ASSERT_EQ(sent_orders().size(), 1u) << "an unpaused session must send normally";
 
     // 显式暂停后才拒（与 TradingPausedRejectsNewOrderLocally 同判据，此处只需确认状态切换生效）。
     session_->set_trading_paused(true);
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/607));
     flush_persist();
     EXPECT_EQ(sent_orders().size(), 1u) << "the paused order must not be sent";
@@ -1471,12 +1500,12 @@ namespace {
 /// 构造一份带 AUTO 顺序表（以及可选风控阈值）的规则快照。
 /// 顺序表走全局层；产品类型/今昨能力由合约表（`instrument_row`）提供。
 std::shared_ptr<const TradingRulesSnapshot> snapshot_with_auto_sequence(
-    std::initializer_list<DzPositionEffect> effects,
+    std::initializer_list<dztrader::PositionEffect> effects,
     std::int32_t global_max_volume = 0,
     bool risk_enabled = false) {
     TradingRulesLayer global;
     global.max_order_volume = global_max_volume;
-    global.auto_sequence = std::vector<DzPositionEffect>(effects);
+    global.auto_sequence = std::vector<dztrader::PositionEffect>(effects);
     return std::make_shared<const TradingRulesSnapshot>(global, TradingRulesLayerMap{},
                                                         TradingRulesLayerMap{},
                                                         /*account_risk_enabled=*/risk_enabled);
@@ -1488,12 +1517,12 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
     // AC1：策略发 AUTO 不再收到「AUTO 开平未实现」。判据不能只看「没有 Rejected 帧」——
     // 必须同时断言假 CTP 后端真的记录到报单（否则「什么也没发生」也会通过）。
     enter_ready_with_instrument();  // CFFEX + IF2506：非今昨拆分合约
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
 
-    const DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/701);
+    const dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                            dztrader::PositionEffect::Auto, /*order_id=*/701);
     session_->place_order(req);
     flush_persist();
 
@@ -1506,8 +1535,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
     // 不得同时写一条拒单回报。
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() == DZ_FRAME_ORDER_REPORT) {
-            EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+        if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+            EXPECT_NE(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected)
                 << "an AUTO order must not be rejected locally any more";
         }
     }
@@ -1517,16 +1546,16 @@ TEST_F(TdPlaceOrderValidationTest, AutoClosesPositionOnNonSplitInstrumentAsPlain
     // AC3 之一：非 SHFE 塌缩 → leg 开平是 `Close`（ADR 0069 决策 7）。
     // 持仓 5 手（今 2 昨 3），卖 5 手 AUTO → 只需一笔平仓。
     enter_ready_with_instrument();  // IF2506 / CFFEX
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 建持仓基准（多头 5：今 2 昨 3）。
     session_->on_rsp_qry_investor_position(
         position_row("IF2506", 5, 3, 5.0 * 300.0 * 3900.0, THOST_FTDC_PD_Long, /*is_last=*/true));
     flush_persist();
 
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO, /*order_id=*/702);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                                      dztrader::PositionEffect::Auto, /*order_id=*/702);
     req.volume = 5;
     session_->place_order(req);
     flush_persist();
@@ -1543,24 +1572,24 @@ TEST_F(TdPlaceOrderValidationTest, AutoClosesYesterdayFirstOnShfeWithDefaultSequ
     // 改成先平今的实现会让它红。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 704;
     req.price = 3500.0;
     req.volume = 3;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     flush_persist();
 
@@ -1589,16 +1618,16 @@ TEST_F(TdPlaceOrderValidationTest, AutoDefaultsToFactorySequenceWhenNothingConfi
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 705;
     req.price = 3500.0;
     req.volume = 2;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     flush_persist();
 
@@ -1613,24 +1642,24 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     // Consequences）。判据用 SHM 帧 + 落库两路（契约字段，不是内部成员）。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 706;
     req.price = 3500.0;
     req.volume = 3;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     // 柜台回报按 leg 的 OrderRef 回来（真实回报链，不是伪造）：状态推到部分成交。
     ASSERT_EQ(sent_orders().size(), 1u);
@@ -1647,13 +1676,13 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     int report_count = 0;
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+        if (view.type() != dztrader::FRAME_ORDER_REPORT) {
             continue;  // 持仓基准查询会同时写 POSITION_INFO 帧，与本 AC 无关
         }
-        const auto& payload = view.payload<DzOrderReport>();
+        const auto& payload = view.payload<dztrader::OrderReport>();
         ++report_count;
         EXPECT_EQ(payload.order_id, req.order_id) << "the strategy must see the parent order id";
-        EXPECT_EQ(payload.position_effect, DZ_POSITION_EFFECT_AUTO)
+        EXPECT_EQ(payload.position_effect, dztrader::PositionEffect::Auto)
             << "the parent keeps the caller's AUTO; the leg effect is td-internal (ADR 0069)";
         EXPECT_EQ(payload.volume, 3) << "parent volume is the original order volume";
         // AC6 的另一半：`volume_traded` 是 Σ leg 成交。单 leg 下它等于该 leg 的成交量，
@@ -1668,7 +1697,7 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id);
     EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
-              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+              static_cast<int>(dztrader::PositionEffect::Auto))
         << "the persisted parent row must keep AUTO, not the resolved leg effect";
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 3);
 }
@@ -1678,17 +1707,17 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsWhenRulesNeverInjected) {
     // 会话未调用 set_trading_rules → `InstrumentBrief::resolved_rules == nullptr` → 规划层
     // 按空顺序表 fail-closed（`InvalidRules`），报文一笔都不发。
     enter_ready_with_instrument();
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/707));
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Auto, /*order_id=*/707));
     flush_persist();
 
     EXPECT_TRUE(sent_orders().empty()) << "without flattened rules AUTO must fail closed";
     const auto frames = read_frames();
     ASSERT_FALSE(frames.empty());
     const shm::FrameView view(frames.front().get());
-    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-    EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
-    EXPECT_NE(std::string(view.payload<DzOrderReport>().remark).find("AUTO 顺序表非法"),
+    ASSERT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+    EXPECT_EQ(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected);
+    EXPECT_NE(std::string(view.payload<dztrader::OrderReport>().remark).find("AUTO 顺序表非法"),
               std::string::npos);
 }
 
@@ -1701,25 +1730,25 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     // 会话级 FrontID/SessionID（方式 B 撤单定位）：生产由登录响应写入，本夹具没有柜台。
     // 不注入的话「刚提交、回报未到就撤单」只能走不到方式 B，多 leg 撤单的会话内路径不可测。
     session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 708;
     req.price = 3500.0;
     req.volume = 5;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     flush_persist();
 
@@ -1768,7 +1797,7 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     // 重点是「两条 leg 合并成一条父单行」；这里同一轮喂两条 leg，正好是合并的正例。
     int order_frames = 0;
     for (const auto& frame : read_frames()) {
-        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
+        if (shm::FrameView(frame.get()).type() == dztrader::FRAME_ORDER_REPORT) {
             ++order_frames;
         }
     }
@@ -1794,24 +1823,24 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
     //   REST/WS 里显示 00:00:00（契约 rest §2.9.3 规定 `time` 是报单时间）。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 714;
     req.price = 3500.0;
     req.volume = 3;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     ASSERT_EQ(sent_orders().size(), 1u);
 
@@ -1834,9 +1863,9 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
     //    这里用「帧 seq == DB seq」直接钉住，而不是各自独立断言非零。
     int64_t frame_seq = 0;
     for (const auto& frame : read_frames()) {
-        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
-            frame_seq =
-                static_cast<int64_t>(shm::FrameView(frame.get()).payload<DzOrderReport>().seq);
+        if (shm::FrameView(frame.get()).type() == dztrader::FRAME_ORDER_REPORT) {
+            frame_seq = static_cast<int64_t>(
+                shm::FrameView(frame.get()).payload<dztrader::OrderReport>().seq);
         }
     }
     ASSERT_NE(frame_seq, 0) << "the parent report must have been pushed";
@@ -1850,21 +1879,21 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow)
     // 拒单、以及事后归因的**唯一**持久化载体）。改前直接 persist leg 行时是有值的。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(snapshot_with_auto_sequence({DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence({dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 0, 0, 0.0, THOST_FTDC_PD_Long,
                                                         /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 715;
     req.price = 3500.0;
     req.volume = 1;
-    req.direction = DZ_DIRECTION_LONG;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Long;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     ASSERT_EQ(sent_orders().size(), 1u);
 
@@ -1880,7 +1909,8 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow)
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::Rejected));
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30)
         << "the counter's error id must survive the parent aggregation";
     EXPECT_NE(
@@ -1898,30 +1928,31 @@ TEST_F(TdPlaceOrderValidationTest, MarketAutoOrderSendsEveryLegAsMarket) {
     // 规划测试自己在注释里也把这条判据指到这里。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 今 2 昨 3、卖 10 → 3 个 leg。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 713;
     req.price = 0.0;  // 市价单不带价
     req.volume = 10;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_MARKET;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Market;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     flush_persist();
 
     ASSERT_EQ(sent_orders().size(), 3u) << "a market AUTO order is split by the same rules";
-    // 每一笔都是市价（`AnyPrice` 是 `to_input_order_field` 对 `DZ_PRICE_MARKET` 的映射结果）。
+    // 每一笔都是市价（`AnyPrice` 是 `to_input_order_field` 对 `dztrader::PriceType::Market`
+    // 的映射结果）。
     for (std::size_t i = 0; i < sent_orders().size(); ++i) {
         SCOPED_TRACE(i);
         EXPECT_EQ(sent_orders()[i].field.OrderPriceType, THOST_FTDC_OPT_AnyPrice)
@@ -1943,9 +1974,9 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->set_account_display_name("测试账户");
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5（3 leg）。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
@@ -1955,16 +1986,16 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     // 第 1 条成功、第 2 条失败（第 3 条根本不会被尝试）。假 CTP 后端按 FIFO 取返回码。
     backend().order_insert_return_codes = {0, -1};
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 712;
     req.price = 3500.0;
     req.volume = 10;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     notifications_.clear();
     session_->place_order(req);
     session_->flush_pending_order_reports_for_test();
@@ -1973,10 +2004,10 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     EXPECT_EQ(sent_orders().size(), 2u) << "the third leg must not be attempted after a failure";
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+        if (view.type() != dztrader::FRAME_ORDER_REPORT) {
             continue;
         }
-        EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+        EXPECT_NE(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected)
             << "a partially sent parent must not be reported as rejected wholesale";
     }
 
@@ -1988,7 +2019,8 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED)
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded))
         << "unsent legs must be dropped from the planned set, or the parent never reaches "
            "all-traded";
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 10)
@@ -2009,25 +2041,25 @@ TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
     // （各自 OrderRef / RequestID），但映射到同一个 `order_id`，策略侧只看得到一条。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 711;
     req.price = 3500.0;
     req.volume = 10;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     flush_persist();
 
@@ -2062,12 +2094,13 @@ TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id);
     EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 10) << "parent volume is the original order";
     EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 10) << "Σ leg fills";
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded));
 
     // 只推一帧（ADR 0067 决策 8）：三条 leg 在同一处理轮次内全部聚合完成。
     int order_frames = 0;
     for (const auto& frame : read_frames()) {
-        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
+        if (shm::FrameView(frame.get()).type() == dztrader::FRAME_ORDER_REPORT) {
             ++order_frames;
         }
     }
@@ -2083,9 +2116,9 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->set_account_display_name("测试账户");
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
@@ -2095,16 +2128,16 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     // 第 1 条成功、第 2 条失败（假 CTP 后端按 FIFO 取返回码）。
     backend().order_insert_return_codes = {0, -1};
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 710;
     req.price = 3500.0;
     req.volume = 5;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     notifications_.clear();
     session_->place_order(req);
     session_->flush_pending_order_reports_for_test();
@@ -2115,10 +2148,10 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     // ② **不得**出现整笔 REJECTED 的回报：委托在柜台上已经部分成立。
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+        if (view.type() != dztrader::FRAME_ORDER_REPORT) {
             continue;
         }
-        EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+        EXPECT_NE(view.payload<dztrader::OrderReport>().status, dztrader::OrderStatus::Rejected)
             << "a partially sent parent must not be reported as rejected wholesale";
     }
     // ③ 第 1 条 leg 的映射仍在（它的回报还要被正确归到本父单）。
@@ -2132,7 +2165,8 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id='strat1'"), 1)
         << "the successfully sent leg must stay attributed to this strategy";
     // ④ 满成判据用 Σ leg 委托量（失败那条已移出计划集）：仅剩的 leg 全成 → 父单全部成交。
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED)
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"),
+              static_cast<int>(dztrader::OrderStatus::AllTraded))
         << "a dropped (send-failed) leg must not count towards the sum of leg volume";
 
     // #1310 / ADR 0098：2 leg 的部分发送失败同样补齐一条 NOTIFY_UI（popup=true）。
@@ -2155,25 +2189,25 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     // 判据：SHFE 昨仓 5、AUTO 卖 3 → 回报未成交但已挂单 → `frozen_volume` 必须是 3。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0);
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 709;
     req.price = 3500.0;
     req.volume = 3;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
     // 柜台回报：已挂单、尚未成交。leg 的真实开平是 CloseYesterday（默认顺序表首元素）。
     ASSERT_EQ(sent_orders().size(), 1u);
@@ -2194,10 +2228,10 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     // 这里断言「打开重建所需的那份数据确实存在」，而不是重跑一次同会话查询——后者被
     // `position_rebuild_consumed_` 门挡住，不会真的重建（写了也是恒真断言）。
     EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.leg_position_effect') FROM orders"),
-              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY))
+              static_cast<int>(dztrader::PositionEffect::CloseYesterday))
         << "the leg's real offset (CloseYesterday) must persist in orders.ext";
     EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
-              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+              static_cast<int>(dztrader::PositionEffect::Auto))
         << "the column keeps the parent semantics (AUTO) for the strategy/frontend";
 
     // 第 2528 行（重建冻结）本身的会话级用例不放在这里：`apply_position_query` 由
@@ -2367,7 +2401,7 @@ TEST_F(TdPlaceOrderValidationTest, FlattenedRulesAreAttachedWhenInstrumentsLoad)
     // 未配置顺序表 → 出厂默认（ADR 0069 决策 4），且已随指针带到热路径。
     EXPECT_EQ(if_brief->resolved_rules->order_plan_rules.auto_sequence.size, 3u);
     EXPECT_EQ(if_brief->resolved_rules->order_plan_rules.auto_sequence.elements[0],
-              DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+              dztrader::PositionEffect::CloseYesterday);
 }
 
 TEST_F(TdPlaceOrderValidationTest, SessionWithoutRulesLeavesPointerNull) {
@@ -2444,7 +2478,7 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
 // #582: 本地预冻结——发单即冻结、回报校正、失败回滚、重连恢复
 //
 // 判据口径（为什么断言 `POSITION_INFO` 帧而不读 `PositionHolding`）：
-// 冻结量是**契约字段**（`DzPositionInfo.frozen_volume`），策略与前端只通过帧感知它。
+// 冻结量是**契约字段**（`dztrader::PositionInfo.frozen_volume`），策略与前端只通过帧感知它。
 // 读持仓对象只能证明内部变量变了，证明不了「这条行为可被观察」——而票面 AC2 要求的正是
 // 「冻结生效后推 POSITION_INFO，`frozen_volume` 可经帧读出」。所以下面的用例全部经帧断言，
 // 只有「重连后重建」这一类帧上无法区分（重建前后都是同一个枚举值）时才回落到 DB 行的
@@ -2467,14 +2501,16 @@ TEST_F(TdPlaceOrderValidationTest, CloseOrderFreezesPositionBeforeAnyReportArriv
     (void)read_frames();  // 丢掉基准查询产生的帧，下面只看发单之后的
 
     // 卖平多 2 手（SHFE → 平昨）
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/801,
                                      /*volume=*/2));
 
     ASSERT_EQ(sent_orders().size(), 1u) << "the leg must have been sent";
     // **一笔回报都没喂**。若冻结依赖回报，这里读不到任何持仓帧。
     const auto frames = read_frames();
-    const auto frozen = dztrader::test::last_position_frame(frames, "rb2701", DZ_DIRECTION_LONG);
+    const auto frozen =
+        dztrader::test::last_position_frame(frames, "rb2701", dztrader::Direction::Long);
     ASSERT_TRUE(frozen.has_value())
         << "the freeze must be pushed as POSITION_INFO without waiting for the counter report";
     EXPECT_EQ(frozen->frozen_volume, 2) << "frozen_volume must already include the in-flight leg";
@@ -2496,26 +2532,27 @@ TEST_F(TdPlaceOrderValidationTest, SecondCloseOrderSeesTheFirstOrdersFreeze) {
     // 行为）。所以断言「第二笔的平仓 leg 量 == 5」即可证伪。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 15, 15, 15.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long,
                                                         /*is_last=*/true, /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    const DzOrderReq first =
-        make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, /*order_id=*/811,
+    const dztrader::OrderReq first =
+        make_order("rb2701", dztrader::Direction::Short, dztrader::PositionEffect::CloseYesterday,
+                   /*order_id=*/811,
                    /*volume=*/10);
     session_->place_order(first);
     ASSERT_EQ(sent_orders().size(), 1u) << "the first close must be sent";
     EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 10);
 
     // 第二笔：**没有回报进来**，只有第一笔的本地预冻结。
-    DzOrderReq second = first;
+    dztrader::OrderReq second = first;
     second.order_id = 812;
     second.volume = 10;
-    second.position_effect = DZ_POSITION_EFFECT_AUTO;
+    second.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(second);
 
     // 第一笔平昨 10 + 第二笔：可用量只剩 5 → 平昨 5 + 开 5（两 leg）。
@@ -2541,7 +2578,8 @@ TEST_F(TdPlaceOrderValidationTest, ReportCorrectsPreFreezeAndReleasesTheRemainde
     flush_persist();
     (void)read_frames();
 
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/821,
                                      /*volume=*/5));
     ASSERT_EQ(sent_orders().size(), 1u);
@@ -2585,7 +2623,8 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
     (void)read_frames();
 
     backend().order_insert_return_code = -1;  // 网络失败
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/831,
                                      /*volume=*/3));
     ASSERT_EQ(sent_orders().size(), 1u) << "the send was attempted (and failed)";
@@ -2600,10 +2639,11 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
     // —— 残余冻结 3 也照样是 5，这个断言区分不了「释放了」与「没释放」。
     backend().order_insert_return_code = 0;
     sent_orders().clear();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::Auto,
                                      /*order_id=*/832, /*volume=*/5));
     ASSERT_EQ(sent_orders().size(), 1u)
         << "with no residue all 5 lots are closable in a single leg (residue 3 would leave 2 "
@@ -2624,7 +2664,8 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectionReleasesPreFreeze) {
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/841,
                                      /*volume=*/4));
     ASSERT_EQ(sent_orders().size(), 1u);
@@ -2667,7 +2708,8 @@ TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
     flush_persist();
 
     for (int i = 0; i < 3; ++i) {
-        session_->place_order(make_order("rb2701", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+        session_->place_order(make_order("rb2701", dztrader::Direction::Long,
+                                         dztrader::PositionEffect::Open,
                                          /*order_id=*/851 + i, /*volume=*/1));
     }
     flush_persist();
@@ -2678,10 +2720,11 @@ TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
     // 平仓仍能用满 5 手可用量。**用 AUTO** 才有判别力：显式标志的量恒等于请求量
     // （ADR 0069 决策 12），拿它断言 `VolumeTotalOriginal == 5` 在「开仓误冻了 3」的
     // 实现下同样成立。AUTO 会按真实可用量拆 leg，误冻时这里变成「平昨 2 + 开 3」两 leg。
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::Auto,
                                      /*order_id=*/860, /*volume=*/5));
     ASSERT_EQ(sent_orders().size(), 4u)
         << "if the three open legs had frozen anything, this close would need two legs";
@@ -2699,17 +2742,18 @@ TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentB
     // 表尾开仓量随之变大 —— 下面三个报文量期望会同时翻。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                     DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::CloseYesterday,
+         dztrader::PositionEffect::Open}));
     // 今 3、昨 3（总持仓 6）。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq today_close = make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT,
-                                      DZ_POSITION_EFFECT_CLOSE_TODAY, /*order_id=*/870);
+    dztrader::OrderReq today_close =
+        make_req(dztrader::PriceType::Limit, dztrader::Direction::Short,
+                 dztrader::PositionEffect::CloseToday, /*order_id=*/870);
     std::strcpy(today_close.instrument_id, "rb2701");
     today_close.volume = 2;
     session_->place_order(today_close);
@@ -2722,7 +2766,8 @@ TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentB
     // 顺序表 = 平今 → 平昨 → 开仓，所以期望「平今 1 + 平昨 3」两 leg，无开仓 leg。
     // 若平今的冻结侵占昨仓桶，平昨 leg 会变小并多出一条开仓 leg。
     sent_orders().clear();
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::Auto,
                                      /*order_id=*/871, /*volume=*/4));
     ASSERT_EQ(sent_orders().size(), 2u)
         << "today's freeze must leave yesterday's bucket untouched (two legs, no open leg)";
@@ -2752,7 +2797,7 @@ TEST_F(TdPlaceOrderValidationTest, PreFreezeIsNotAppliedOnSpreadInstruments) {
     spread_seed.exchange_id = "SHFE";
     spread_seed.product_id = "SP";
     spread_seed.price_tick = 1.0;
-    spread_seed.product_class = THOST_FTDC_PC_Combination;  // -> DZ_PRODUCT_SPREAD
+    spread_seed.product_class = THOST_FTDC_PC_Combination;  // -> dztrader::ProductClass::Spread
     session_->on_rsp_qry_instrument(dztrader::ctp::test::make_instrument_row(spread_seed));
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
@@ -2765,11 +2810,12 @@ TEST_F(TdPlaceOrderValidationTest, PreFreezeIsNotAppliedOnSpreadInstruments) {
     (void)read_frames();
 
     // 组合合约发一笔平仓单：**不得**产生该合约的 POSITION_INFO。
-    session_->place_order(make_order("SP a123&b456", DZ_DIRECTION_SHORT,
-                                     DZ_POSITION_EFFECT_CLOSE_YESTDAY, /*order_id=*/880,
+    session_->place_order(make_order("SP a123&b456", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday, /*order_id=*/880,
                                      /*volume=*/2));
     // 对照合约发一笔：**必须**产生 POSITION_INFO（证明帧读取器与写入路径都正常）。
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/881,
                                      /*volume=*/2));
     const auto frames = read_frames();
@@ -2778,10 +2824,10 @@ TEST_F(TdPlaceOrderValidationTest, PreFreezeIsNotAppliedOnSpreadInstruments) {
     int control_frames = 0;
     for (const auto& frame : frames) {
         const shm::FrameView view{frame.get()};
-        if (view.type() != DZ_FRAME_POSITION_INFO) {
+        if (view.type() != dztrader::FRAME_POSITION_INFO) {
             continue;
         }
-        const std::string instrument = view.payload<DzPositionInfo>().instrument_id;
+        const std::string instrument = view.payload<dztrader::PositionInfo>().instrument_id;
         if (instrument == "SP a123&b456") {
             ++spread_frames;
         } else if (instrument == "rb2701") {
@@ -2821,7 +2867,8 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::CloseYesterday,
                                      /*order_id=*/891,
                                      /*volume=*/3));  // 发单成功、**回报未到**
     flush_persist();
@@ -2894,25 +2941,25 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceOrderCountIsPerLegAndRunsWithRiskDi
     session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open}));
     // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
     session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    DzOrderReq req{};
+    dztrader::OrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
     std::strcpy(req.account_id, "acc1");
     std::strcpy(req.instrument_id, "rb2701");
     req.order_id = 811;
     req.price = 3500.0;
     req.volume = 5;
-    req.direction = DZ_DIRECTION_SHORT;
-    req.price_type = DZ_PRICE_LIMIT;
-    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    req.direction = dztrader::Direction::Short;
+    req.price_type = dztrader::PriceType::Limit;
+    req.position_effect = dztrader::PositionEffect::Auto;
     session_->place_order(req);
 
     ASSERT_EQ(sent_orders().size(), 2u) << "premise: the AUTO plan must be two legs";
@@ -2929,8 +2976,8 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceDoesNotCountLegsThatFailedToSend) {
     // 否则「报单笔数」会把本地失败也算进去，与柜台实际收到的笔数不一致。
     enter_ready_with_instrument();
     backend().order_insert_return_code = -3;  // CTP 本地拒绝（流控/通道异常）
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/941, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/941, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 0)
         << "a leg that never reached the counter is not an order message";
     backend().order_insert_return_code = 0;
@@ -2945,10 +2992,10 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceDuplicateOrderCountsOnlyWhenRiskEna
     notifications_.clear();
 
     // 四元组全等的两笔开仓单（不同父单）→ 第二笔算重复开仓 1。
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/901, 1));
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/902, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/901, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/902, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 2);
     EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1);
     ASSERT_FALSE(notifications_.empty()) << "duplicate-count threshold must warn via NOTIFY_UI";
@@ -2959,8 +3006,8 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceDuplicateOrderCountsOnlyWhenRiskEna
     // 也不再产生阈值预警（预警随开关，ADR 0070 决策 2）。
     const std::size_t notifications_before_disable = notifications_.size();
     session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/903, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/903, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 3);
     EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1)
         << "duplicate detection must stay behind the switch";
@@ -2975,39 +3022,39 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceThresholdWarnsViaNotifyUiAndDoesNot
     enter_ready_with_instrument();
     notifications_.clear();
 
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/911, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/911, 1));
     EXPECT_TRUE(notifications_.empty()) << "1 < 2, no crossing yet";
 
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/912, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/912, 1));
     ASSERT_EQ(sent_orders().size(), 2u) << "warning must not reject the crossing order";
     ASSERT_FALSE(notifications_.empty()) << "crossing the threshold must produce a UI notification";
     const auto& alert = notifications_.back();
-    EXPECT_EQ(alert.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(alert.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(alert.popup) << "验收要求可截图的「对接警示」→ 必须弹窗";
     EXPECT_NE(alert.message.find("报单笔数"), std::string::npos);
 
     // 同一次越限只弹一次（继续增长不再刷屏）。
     const std::size_t after_crossing = notifications_.size();
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/913, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/913, 1));
     EXPECT_EQ(notifications_.size(), after_crossing);
 
-    // 预警**不写** DZ_FRAME_TD_RISK_REJECT（它承载「拦截」语义，混用会让下游误读成单被拒）。
+    // 预警**不写** dztrader::FRAME_TD_RISK_REJECT（它承载「拦截」语义，混用会让下游误读成单被拒）。
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
-        EXPECT_NE(view.type(), DZ_FRAME_TD_RISK_REJECT)
+        EXPECT_NE(view.type(), dztrader::FRAME_TD_RISK_REJECT)
             << "threshold warnings must use the notify channel, not the risk-reject frame";
     }
 }
 
 TEST_F(TdPlaceOrderValidationTest, ComplianceCountersResetOnTradingDayRolloverOnly) {
     enter_ready_with_instrument();
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/921, 1));
-    session_->place_order(
-        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/922, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/921, 1));
+    session_->place_order(make_order("IF2506", dztrader::Direction::Long,
+                                     dztrader::PositionEffect::Open, /*order_id=*/922, 1));
     ASSERT_EQ(session_->compliance_counters().order_count, 2);
 
     // 同一会话内再次收到同一交易日（例如 SPI 重连后重走登录链）不得清零：当天真实笔数就是
@@ -3027,31 +3074,33 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     session_->enter_ready_for_test();
     session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
     session_->set_trading_rules(snapshot_with_auto_sequence(
-        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open},
         /*global_max_volume=*/0, /*risk_enabled=*/true));
     session_->on_rsp_qry_investor_position(position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0,
                                                         THOST_FTDC_PD_Long, /*is_last=*/true,
                                                         /*exchange_id=*/"SHFE"));
     flush_persist();
 
-    auto send_auto_sell = [this](DzOrderId order_id) {
-        DzOrderReq req{};
+    auto send_auto_sell = [this](dztrader::OrderId order_id) {
+        dztrader::OrderReq req{};
         std::strcpy(req.strategy_id, "strat1");
         std::strcpy(req.account_id, "acc1");
         std::strcpy(req.instrument_id, "rb2701");
         req.order_id = order_id;
         req.price = 3500.0;
         req.volume = 5;
-        req.direction = DZ_DIRECTION_SHORT;
-        req.price_type = DZ_PRICE_LIMIT;
-        req.position_effect = DZ_POSITION_EFFECT_AUTO;
+        req.direction = dztrader::Direction::Short;
+        req.price_type = dztrader::PriceType::Limit;
+        req.position_effect = dztrader::PositionEffect::Auto;
         session_->place_order(req);
     };
     send_auto_sell(/*order_id=*/931);
     // 第二笔用显式开仓（1 个 leg）而不是 AUTO：第一笔的预冻结占掉了可平昨仓，再拆 AUTO 会
     // 只发出 1 个 leg、把「按 leg 计」的断言变成与冻结时序耦合。四元组（合约/方向/数量/
     // 价格）与第一笔父单相同 → 撤单判定键相同（重复撤单的判据）。
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::Open,
                                      /*order_id=*/932, /*volume=*/5, /*price=*/3500.0));
 
     // 撤第一笔：2 个 leg → 撤单笔数 +2；重复撤单按父单判一次（首次，不重复）。
@@ -3067,10 +3116,12 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     // 监测不随开关（ADR 0070 决策 2）：关掉风控后再下一笔并撤掉，撤单笔数照样增长，
     // 重复撤单不再增长（它在开关后面）。
     session_->set_trading_rules(snapshot_with_auto_sequence(
-        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
+        {dztrader::PositionEffect::CloseYesterday, dztrader::PositionEffect::CloseToday,
+         dztrader::PositionEffect::Open},
         /*global_max_volume=*/0, /*risk_enabled=*/false));
     session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
-    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_order("rb2701", dztrader::Direction::Short,
+                                     dztrader::PositionEffect::Open,
                                      /*order_id=*/933, /*volume=*/5, /*price=*/3500.0));
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/933));
     EXPECT_EQ(session_->compliance_counters().cancel_count, 4);
@@ -3088,8 +3139,9 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
 
 TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeEmitsWarnNotificationWithoutPopup) {
     session_->set_account_display_name("测试账户");
-    for (DzPriceType pt :
-         {DZ_PRICE_STOP, DZ_PRICE_RFQ, DZ_PRICE_UNKNOWN, static_cast<DzPriceType>(99)}) {
+    for (dztrader::PriceType pt :
+         {dztrader::PriceType::Stop, dztrader::PriceType::Rfq, dztrader::PriceType::Unknown,
+          static_cast<dztrader::PriceType>(99)}) {
         notifications_.clear();
         session_->place_order(make_req(pt));
         expect_single_warn_notification(
@@ -3101,8 +3153,8 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeEmitsWarnNotificationWith
 TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectEmitsWarnNotificationWithoutPopup) {
     session_->set_account_display_name("测试账户");
     notifications_.clear();
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_UNKNOWN, /*order_id=*/100));
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Unknown, /*order_id=*/100));
     expect_single_warn_notification(
         /*expected_popup=*/false,
         {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 100", "不支持的开平标志"});
@@ -3111,7 +3163,8 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectEmitsWarnNotificatio
 TEST_F(TdPlaceOrderValidationTest, UnsupportedDirectionEmitsWarnNotificationWithoutPopup) {
     session_->set_account_display_name("测试账户");
     notifications_.clear();
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_UNKNOWN, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Unknown,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/201));
     expect_single_warn_notification(
         /*expected_popup=*/false,
@@ -3122,7 +3175,8 @@ TEST_F(TdPlaceOrderValidationTest, NotReadyRejectionEmitsWarnNotificationWithout
     ASSERT_EQ(session_->state(), TdState::Idle);
     session_->set_account_display_name("测试账户");
     notifications_.clear();
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/631));
     expect_single_warn_notification(
         /*expected_popup=*/false,
@@ -3140,7 +3194,8 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectionEmitsWarnNotificationWi
     session_->set_account_display_name("测试账户");
     session_->set_trading_paused(true);
     notifications_.clear();
-    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Open,
                                    /*order_id=*/632));
     expect_single_warn_notification(
         /*expected_popup=*/false,
@@ -3151,8 +3206,8 @@ TEST_F(TdPlaceOrderValidationTest, UnknownInstrumentRejectionEmitsWarnNotificati
     enter_ready_with_instrument();
     session_->set_account_display_name("测试账户");
     notifications_.clear();
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/633);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Open, /*order_id=*/633);
     std::strcpy(req.instrument_id, "AG9999");
     session_->place_order(req);
     expect_single_warn_notification(
@@ -3164,13 +3219,13 @@ TEST_F(TdPlaceOrderValidationTest, InvalidAutoRulesPlanFailureEmitsWarnNotificat
     enter_ready_with_instrument();
     session_->set_account_display_name("测试账户");
     TradingRulesLayer global;
-    global.auto_sequence =
-        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE_TODAY};
+    global.auto_sequence = std::vector<dztrader::PositionEffect>{
+        dztrader::PositionEffect::Open, dztrader::PositionEffect::CloseToday};
     session_->set_trading_rules(std::make_shared<const TradingRulesSnapshot>(
         global, TradingRulesLayerMap{}, TradingRulesLayerMap{}, /*account_risk_enabled=*/false));
     notifications_.clear();
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/634));
+    session_->place_order(make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                   dztrader::PositionEffect::Auto, /*order_id=*/634));
     expect_single_warn_notification(/*expected_popup=*/false,
                                     {"下单失败", "测试账户", "acc1", "合约 IF2506", "订单号 634",
                                      "下单规划失败", "AUTO 顺序表非法"});
@@ -3187,8 +3242,8 @@ TEST_F(TdPlaceOrderValidationTest, OptionAutoPlanFailureEmitsWarnNotificationWit
     session_->enter_ready_for_test();
     session_->set_account_display_name("测试账户");
     notifications_.clear();
-    DzOrderReq req =
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/635);
+    dztrader::OrderReq req = make_req(dztrader::PriceType::Limit, dztrader::Direction::Long,
+                                      dztrader::PositionEffect::Auto, /*order_id=*/635);
     std::strcpy(req.instrument_id, "IO2609");
     session_->place_order(req);
     expect_single_warn_notification(/*expected_popup=*/false,

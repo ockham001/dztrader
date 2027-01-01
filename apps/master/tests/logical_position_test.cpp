@@ -1,7 +1,7 @@
 /**
  * @file logical_position_test.cpp
  * @brief master 策略逻辑持仓镜像测试 (#1123 / 契约 strategy「策略逻辑持仓镜像与同步」):
- *        事件通道消费 SET_LOGICAL_POSITION、全量回帧 DZ_FRAME_RTN_LOGICAL_POSITIONS、
+ *        事件通道消费 SET_LOGICAL_POSITION、全量回帧 dztrader::FRAME_RTN_LOGICAL_POSITIONS、
  *        策略生命周期（正常退出/崩溃/移除）清空。
  */
 
@@ -55,7 +55,7 @@ ShmGlobalConfig make_default_shm_global() { return {.meta_file_size = 1 * 1024 *
 class LogicalPosition : public ::testing::Test {
 protected:
     struct FrameScan {
-        std::vector<DzFrameType> types;
+        std::vector<dztrader::FrameType> types;
         std::vector<nlohmann::json> logical_positions;
     };
 
@@ -171,13 +171,13 @@ protected:
                                           const std::string& strategy_id,
                                           const std::string& account_id,
                                           const std::string& instrument_id,
-                                          DzLargeVolume net_volume) {
-        DzLogicalPosition pos{};
+                                          dztrader::LargeVolume net_volume) {
+        dztrader::LogicalPosition pos{};
         dztrader::copy_string(pos.account_id, account_id.c_str(), true);
         dztrader::copy_string(pos.instrument_id, instrument_id.c_str(), true);
         dztrader::copy_string(pos.strategy_id, strategy_id.c_str(), true);
         pos.net_volume = net_volume;
-        EXPECT_TRUE(platform::write_struct(writer, DZ_FRAME_SET_LOGICAL_POSITION, pos));
+        EXPECT_TRUE(platform::write_struct(writer, dztrader::FRAME_SET_LOGICAL_POSITION, pos));
     }
 
     /// 写 SET_LOGICAL_POSITION 帧（含 notify）并驱动 master 消费。
@@ -185,7 +185,7 @@ protected:
                                     const std::string& strategy_id,
                                     const std::string& account_id,
                                     const std::string& instrument_id,
-                                    DzLargeVolume net_volume) {
+                                    dztrader::LargeVolume net_volume) {
         write_set_logical_position_frame(writer, strategy_id, account_id, instrument_id,
                                          net_volume);
         drain_events();
@@ -193,7 +193,7 @@ protected:
 
     /// 写短 payload 的 SET_LOGICAL_POSITION 帧（header + 8 字节 < header + struct）。
     void write_short_logical_position_frame(shm::MultiWriter& writer) {
-        std::byte* raw = writer.open_frame(DZ_FRAME_SET_LOGICAL_POSITION, 8);
+        std::byte* raw = writer.open_frame(dztrader::FRAME_SET_LOGICAL_POSITION, 8);
         EXPECT_NE(raw, nullptr);
         writer.close_frame();
         writer.notify_subscribers();
@@ -201,7 +201,7 @@ protected:
     }
 
     void write_query_full_snapshot(shm::MultiWriter& writer) {
-        ASSERT_TRUE(writer.write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0));
+        ASSERT_TRUE(writer.write_ext_frame(dztrader::FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0));
         writer.notify_subscribers();
         drain_events();
     }
@@ -209,11 +209,11 @@ protected:
     void write_remove(shm::MultiWriter& writer, const std::string& name) {
         platform::ProcessControlReq req{
             .action = platform::ProcessAction::Remove, .target = name, .config = std::nullopt};
-        ASSERT_TRUE(platform::write_ext_json(writer, DZ_FRAME_REQUEST_PROCESS_CONTROL, req));
+        ASSERT_TRUE(platform::write_ext_json(writer, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req));
         drain_events();
     }
 
-    /// 排空 reader 全部帧：收集帧类型序列与所有 DZ_FRAME_RTN_LOGICAL_POSITIONS JSON 载荷。
+    /// 排空 reader 全部帧：收集帧类型序列与所有 dztrader::FRAME_RTN_LOGICAL_POSITIONS JSON 载荷。
     FrameScan scan_frames(shm::Reader& reader) {
         FrameScan scan;
         for (int i = 0; i < 512; ++i) {
@@ -223,14 +223,15 @@ protected:
             }
             shm::FrameView view(frame);
             scan.types.push_back(view.type());
-            if (view.type() != DZ_FRAME_RTN_LOGICAL_POSITIONS) {
+            if (view.type() != dztrader::FRAME_RTN_LOGICAL_POSITIONS) {
                 continue;
             }
-            // 写端布局：无 instance_id 的 JSON ext 帧（DzFrameHeader + DzExtFrameHeader +
-            // 8 字节对齐 payload），不是 72B 的 DzExtInstFrameHeader 布局；同时核 master
-            // 测试侧帧头分类登记为 false（frame_test_support.h）。
+            // 写端布局：无 instance_id 的 JSON ext 帧（dztrader::FrameHeader +
+            // dztrader::ExtFrameHeader + 8 字节对齐 payload），不是 72B 的
+            // dztrader::ExtInstFrameHeader 布局；同时核 master 测试侧帧头分类登记为
+            // false（frame_test_support.h）。
             EXPECT_EQ(view.frame_size(),
-                      sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+                      sizeof(dztrader::FrameHeader) + sizeof(dztrader::ExtFrameHeader) +
                           static_cast<uint32_t>((view.ext_payload_size() + 7u) & ~7u));
             EXPECT_FALSE(dztrader::test::frame_has_instance_id(view.type()));
             EXPECT_GT(view.ext_payload_size(), 0u);
@@ -244,17 +245,19 @@ protected:
         return scan;
     }
 
-    static std::size_t count_frames(const std::vector<DzFrameType>& types, DzFrameType type) {
+    static std::size_t count_frames(const std::vector<dztrader::FrameType>& types,
+                                    dztrader::FrameType type) {
         return static_cast<std::size_t>(std::count(types.begin(), types.end(), type));
     }
 
-    /// 直接调 report_full_snapshot()：断言恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS，返回其 JSON。
+    /// 直接调 report_full_snapshot()：断言恰好一条 dztrader::FRAME_RTN_LOGICAL_POSITIONS，返回其
+    /// JSON。
     nlohmann::json report_snapshot_positions() {
         auto reader = create_reader();
         shm_mgr_->report_full_snapshot();
         auto scan = scan_frames(reader);
         EXPECT_EQ(scan.logical_positions.size(), 1u)
-            << "report_full_snapshot must emit exactly one DZ_FRAME_RTN_LOGICAL_POSITIONS";
+            << "report_full_snapshot must emit exactly one dztrader::FRAME_RTN_LOGICAL_POSITIONS";
         if (scan.logical_positions.size() != 1u) {
             return nlohmann::json::object();
         }
@@ -264,7 +267,7 @@ protected:
     static nlohmann::json position_entry(const std::string& strategy_id,
                                          const std::string& account_id,
                                          const std::string& instrument_id,
-                                         DzLargeVolume net_volume) {
+                                         dztrader::LargeVolume net_volume) {
         return nlohmann::json{{"strategy_id", strategy_id},
                               {"account_id", account_id},
                               {"instrument_id", instrument_id},
@@ -284,13 +287,13 @@ protected:
 };
 
 // 1. 消费 + 镜像 + 排序 + 快照（QUERY 与直调一致）；增量不重播、快照响应无
-//    DZ_FRAME_SET_LOGICAL_POSITION。
+//    dztrader::FRAME_SET_LOGICAL_POSITION。
 TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) {
     create_manager_stack();
     auto writer = create_writer();
 
     // 增量帧先写入通道（master 尚未消费），再建 reader：若 master 消费时写出任何
-    // 重播增量（DZ_FRAME_SET_LOGICAL_POSITION）或全量帧（DZ_FRAME_RTN_LOGICAL_POSITIONS），
+    // 重播增量（dztrader::FRAME_SET_LOGICAL_POSITION）或全量帧（dztrader::FRAME_RTN_LOGICAL_POSITIONS），
     // reader 都会看到。
     write_set_logical_position_frame(writer, "stg_b", "ACC1", "rb2601", 5);
     write_set_logical_position_frame(writer, "stg_a", "ACC1", "rb2601", 2);
@@ -304,11 +307,11 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
     auto reader = create_reader();
     drain_events();
 
-    // 不重播：消费增量期间 reader 不得出现 DZ_FRAME_SET_LOGICAL_POSITION 或
-    // DZ_FRAME_RTN_LOGICAL_POSITIONS
+    // 不重播：消费增量期间 reader 不得出现 dztrader::FRAME_SET_LOGICAL_POSITION 或
+    // dztrader::FRAME_RTN_LOGICAL_POSITIONS
     const auto incremental = scan_frames(reader);
-    EXPECT_EQ(count_frames(incremental.types, DZ_FRAME_SET_LOGICAL_POSITION), 0u);
-    EXPECT_EQ(count_frames(incremental.types, DZ_FRAME_RTN_LOGICAL_POSITIONS), 0u);
+    EXPECT_EQ(count_frames(incremental.types, dztrader::FRAME_SET_LOGICAL_POSITION), 0u);
+    EXPECT_EQ(count_frames(incremental.types, dztrader::FRAME_RTN_LOGICAL_POSITIONS), 0u);
 
     const nlohmann::json expected = {
         {"positions", nlohmann::json::array({position_entry("stg_a", "ACC1", "ag2601", 1),
@@ -317,11 +320,11 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
                                              position_entry("stg_b", "ACC1", "rb2601", 5),
                                              position_entry("stg_b", "ACC2", "rb2601", 7)})}};
 
-    // QUERY_FULL_SNAPSHOT 响应：恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS，
-    // 精确等于期望（排序/非零/字段映射），无 DZ_FRAME_SET_LOGICAL_POSITION
+    // QUERY_FULL_SNAPSHOT 响应：恰好一条 dztrader::FRAME_RTN_LOGICAL_POSITIONS，
+    // 精确等于期望（排序/非零/字段映射），无 dztrader::FRAME_SET_LOGICAL_POSITION
     write_query_full_snapshot(writer);
     const auto snapshot = scan_frames(reader);
-    EXPECT_EQ(count_frames(snapshot.types, DZ_FRAME_SET_LOGICAL_POSITION), 0u);
+    EXPECT_EQ(count_frames(snapshot.types, dztrader::FRAME_SET_LOGICAL_POSITION), 0u);
     ASSERT_EQ(snapshot.logical_positions.size(), 1u);
     EXPECT_EQ(snapshot.logical_positions.back(), expected);
 
@@ -329,7 +332,7 @@ TEST_F(LogicalPosition, ConsumesSetFramesMirrorsSortedSnapshotAndDoesNotReplay) 
     EXPECT_EQ(report_snapshot_positions(), expected);
 }
 
-// 2. 空镜像：report_full_snapshot() 恰好一条 DZ_FRAME_RTN_LOGICAL_POSITIONS 且为
+// 2. 空镜像：report_full_snapshot() 恰好一条 dztrader::FRAME_RTN_LOGICAL_POSITIONS 且为
 //    {"positions":[]}（JSON ext 无 instance_id）。
 TEST_F(LogicalPosition, EmptyMirrorSnapshotEmitsEmptyPositions) {
     create_manager_stack();

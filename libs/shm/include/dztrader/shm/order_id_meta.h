@@ -13,11 +13,11 @@
 #include <dztrader/shm/process_mutex.h>
 #include <filesystem>
 #include <memory>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 namespace dztrader::shm {
 
-using ShmAtomicOrderId = boost::ipc_atomic<DzOrderId>;
+using ShmAtomicOrderId = boost::ipc_atomic<dztrader::OrderId>;
 
 namespace order_id_meta_internal {
 class OrderIdMetaImpl;
@@ -34,19 +34,19 @@ public:
     OrderIdMeta(const OrderIdMeta&) = delete;
     OrderIdMeta& operator=(const OrderIdMeta&) = delete;
 
-    [[nodiscard]] DzOrderId generate() noexcept {
+    [[nodiscard]] dztrader::OrderId generate() noexcept {
         return id_->fetch_add(1, boost::memory_order_relaxed);
     }
 
-    [[nodiscard]] DzOrderId current() const noexcept {
+    [[nodiscard]] dztrader::OrderId current() const noexcept {
         return id_->load(boost::memory_order_relaxed);
     }
 
     /// 确保计数器至少达到 value (fetch_max 语义, 单调不减).
     /// 用途: master 启动建库后按交易库 MAX(order_id)+1 播种共享计数器 (ADR 0041 §6);
     /// 重复/并发调用幂等。返回调用前的值 (仅日志参考, 无需强制使用).
-    DzOrderId ensure_at_least(DzOrderId value) noexcept {
-        DzOrderId prev = id_->load(boost::memory_order_relaxed);
+    dztrader::OrderId ensure_at_least(dztrader::OrderId value) noexcept {
+        dztrader::OrderId prev = id_->load(boost::memory_order_relaxed);
         while (prev < value) {
             if (id_->compare_exchange_weak(prev, value, boost::memory_order_relaxed)) {
                 return prev;

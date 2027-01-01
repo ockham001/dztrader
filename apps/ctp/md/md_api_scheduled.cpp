@@ -6,8 +6,8 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <dztrader/core/random.h>
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 #include <dztrader/date_time/date_time.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/log/log.h>
@@ -18,11 +18,11 @@ namespace dztrader::ctp {
 using namespace dztrader::shm;
 
 // md_api_scheduled.cpp: 定时任务
-// - 事件通道 SHM 预加载 (被动, 由 DZ_FRAME_PRELOAD_EVENT_SHM 触发)
+// - 事件通道 SHM 预加载 (被动, 由 dztrader::FRAME_PRELOAD_EVENT_SHM 触发)
 // - 行情数据通道 SHM 维护 (主动, 周期定时器)
 // - 自动调度 (登录/登出, 对齐分钟 25 秒)
 
-void MdApi::schedule_event_shm_preload(const DzShmPreload& params) {
+void MdApi::schedule_event_shm_preload(const dztrader::ShmPreload& params) {
     // 随机延迟 0-5 秒, 避免多进程同时文件 I/O
     auto delay_ms = core::random_jitter(0, 5000);
     SPDLOG_DEBUG("event shm preload scheduled | delay={}ms pages={} bytes={}", delay_ms.count(),
@@ -31,7 +31,7 @@ void MdApi::schedule_event_shm_preload(const DzShmPreload& params) {
                                         [this, params]() { on_event_shm_timer(params); });
 }
 
-void MdApi::on_event_shm_timer(const DzShmPreload& params) {
+void MdApi::on_event_shm_timer(const dztrader::ShmPreload& params) {
     try {
         // 事件通道 reader_ 维护
         if (params.pages > 0) {
@@ -75,7 +75,7 @@ void MdApi::maintain_md_shm(uint32_t pages, uint64_t bytes) {
         spi_.prefetch_for_bytes(bytes);
     }
     spi_.close_old_pages();
-    DzShmPreload params{};
+    dztrader::ShmPreload params{};
     params.pages = pages;
     params.bytes = bytes;
     params.reserved = 0;
@@ -95,10 +95,10 @@ void MdApi::on_md_shm_timer() {
     }
 }
 
-void MdApi::broadcast_md_preload(const DzShmPreload& params) {
+void MdApi::broadcast_md_preload(const dztrader::ShmPreload& params) {
     // 带 instance_id 的广播帧: 订阅了本行情源 (name_) 的进程收到后预加载对应 md 通道
     const auto* raw = reinterpret_cast<const std::byte*>(&params);
-    platform::write_ext_inst_raw(event_writer_, DZ_FRAME_PRELOAD_MD_SHM, name_, raw,
+    platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_PRELOAD_MD_SHM, name_, raw,
                                  static_cast<uint32_t>(sizeof(params)));
     SPDLOG_DEBUG("md shm preload broadcast | instance={} pages={} bytes={}", name_, params.pages,
                  params.bytes);

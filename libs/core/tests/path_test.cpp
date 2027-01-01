@@ -5,7 +5,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/path.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <filesystem>
 #include <optional>
@@ -90,7 +90,7 @@ TEST_F(PathsTest, RelativeHomeIsNormalized) {
         (void)paths::home();
         FAIL() << "relative DZTRADER_HOME must not resolve";
     } catch (const dztrader::Exception& e) {
-        EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
+        EXPECT_EQ(e.code(), dztrader::ErrorCode::InvalidParam);
         EXPECT_NE(std::string(e.what()).find("absolute"), std::string::npos);
     }
 }

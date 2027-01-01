@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 class IntradayBarBuilderTest : public ::testing::Test {
@@ -74,10 +75,10 @@ TEST_F(IntradayBarBuilderTest, SameBucketTicksAccumulateVolumeTurnoverAndOpenInt
 }
 
 TEST_F(IntradayBarBuilderTest, TradingDayComesFromTick) {
-    builder_.on_tick(make_tick(9 * 3600, 100.5, 1, 100.5, 1, TRADING_DAY + 1));
+    builder_.on_tick(make_tick(9 * 3600, 100.5, 1, 100.5, 1, TRADING_DAY.add_days(1)));
 
     ASSERT_TRUE(builder_.has_current_bar());
-    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY + 1);
+    EXPECT_EQ(builder_.current_bar().date, TRADING_DAY.add_days(1));
 }
 
 TEST(IntradayBarBuilderGridTest, BeginSecIsFlooredToPeriodGrid) {
@@ -111,8 +112,9 @@ TEST(IntradayBarBuilderGridTest, BeginSecIsFlooredToPeriodGrid) {
         const Bar& bar = builder.current_bar();
         EXPECT_EQ(bar.begin_sec, grid_case.begin_sec);
         EXPECT_EQ(bar.period_sec, grid_case.period_sec);
-        EXPECT_EQ(bar.begin_clock(), grid_case.clock - grid_case.clock % grid_case.period_sec);
-        EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(grid_case.clock));
+        EXPECT_EQ(bar.begin_clock(),
+                  (dztrader::Time{grid_case.clock - grid_case.clock % grid_case.period_sec}));
+        EXPECT_EQ(bar.last_tick_sec, TradingTime::from_clock(dztrader::Time{grid_case.clock}));
     }
 }
 
@@ -151,5 +153,5 @@ TEST(IntradayBarBuilderConstructorTest, AcceptsValidMultiSessionTableWithAuction
     const int32_t clock = 9 * 3600 + 1800;  // 09:30
     builder.on_tick(make_tick(clock, 100.0, 1, 100.0, 1));
     ASSERT_TRUE(builder.has_current_bar());
-    EXPECT_EQ(builder.current_bar().begin_sec, TradingTime::from_clock(clock));
+    EXPECT_EQ(builder.current_bar().begin_sec, TradingTime::from_clock(dztrader::Time{clock}));
 }

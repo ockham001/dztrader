@@ -21,7 +21,7 @@ namespace dztrader::platform {
 // T → JSON → 含 instance_id 帧（无 error 字段）。返回 true = 写入 + 唤醒订阅者成功。
 template <typename T>
 bool write_ext_inst_json(shm::MultiWriter& w,
-                         DzFrameType type,
+                         dztrader::FrameType type,
                          std::string_view instance_id,
                          const T& obj) {
     try {
@@ -42,7 +42,7 @@ bool write_ext_inst_json(shm::MultiWriter& w,
 
 // T → JSON → 无 instance_id 帧。返回 true = 写入 + 唤醒订阅者成功。
 template <typename T>
-bool write_ext_json(shm::MultiWriter& w, DzFrameType type, const T& obj) {
+bool write_ext_json(shm::MultiWriter& w, dztrader::FrameType type, const T& obj) {
     try {
         if (!shm::write_ext_json(w, type, obj)) {
             spdlog::error("frame write failed: type={}", static_cast<int>(type));
@@ -61,7 +61,7 @@ bool write_ext_json(shm::MultiWriter& w, DzFrameType type, const T& obj) {
 // T → JSON → 含 instance_id 帧（可选 error 字段）。返回 true = 写入 + 唤醒订阅者成功。
 template <typename T>
 bool write_ext_inst_json_opt_error(shm::MultiWriter& w,
-                                   DzFrameType type,
+                                   dztrader::FrameType type,
                                    std::string_view instance_id,
                                    const T& obj,
                                    std::optional<std::string> error) {
@@ -88,7 +88,7 @@ bool write_ext_inst_json_opt_error(shm::MultiWriter& w,
 // 已构造的 json 对象 → 含 instance_id 帧（可选 error，CTP 帧用）。
 // 返回 true = 写入 + 唤醒订阅者成功。
 inline bool write_ext_inst_json_obj(shm::MultiWriter& w,
-                                    DzFrameType type,
+                                    dztrader::FrameType type,
                                     std::string_view instance_id,
                                     const nlohmann::json& payload,
                                     std::optional<std::string> error = std::nullopt) {
@@ -115,7 +115,7 @@ inline bool write_ext_inst_json_obj(shm::MultiWriter& w,
 // 空/二进制 payload → 含 instance_id 帧（控制信号用，默认空 payload）。
 // 返回 true = 写入 + 唤醒订阅者成功。
 inline bool write_ext_inst_raw(shm::MultiWriter& w,
-                               DzFrameType type,
+                               dztrader::FrameType type,
                                std::string_view instance_id,
                                const std::byte* data = nullptr,
                                uint32_t size = 0) {
@@ -129,7 +129,7 @@ inline bool write_ext_inst_raw(shm::MultiWriter& w,
 
 // 空/二进制 payload → 无 instance_id 帧。返回 true = 写入 + 唤醒订阅者成功。
 inline bool write_ext_raw(shm::MultiWriter& w,
-                          DzFrameType type,
+                          dztrader::FrameType type,
                           const std::byte* data = nullptr,
                           uint32_t size = 0) {
     if (!w.write_ext_frame(type, data, size)) {
@@ -143,7 +143,7 @@ inline bool write_ext_raw(shm::MultiWriter& w,
 // 定长结构体 → 无 instance_id 帧（走 Writer::write_frame<T>）。
 // 返回 true = 写入 + 唤醒订阅者成功。
 template <typename T>
-bool write_struct(shm::MultiWriter& w, DzFrameType type, const T& payload) {
+bool write_struct(shm::MultiWriter& w, dztrader::FrameType type, const T& payload) {
     if (!w.write_frame(type, payload)) {
         spdlog::error("struct frame write failed: type={} size={}", static_cast<int>(type),
                       sizeof(T));

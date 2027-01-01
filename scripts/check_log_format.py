@@ -31,7 +31,7 @@ prose** —— 它是异常兜底日志格式串的 prose 部分；第二实参 
 其它调用字面量不会被误取。
 
 **UI 通知正文只禁一件事**（R7，见下）：`notify_ui_*.{error,warn,info,notify}` 的正文是
-`DZ_FRAME_NOTIFY_UI` 的 `message`，直接进消息中心 / 常驻 toast，是给用户读的一句话
+`FRAME_NOTIFY_UI` 的 `message`，直接进消息中心 / 常驻 toast，是给用户读的一句话
 （`docs/agents/review-checklist.md` §2.6）。它**不走** R1–R6：UI 文案允许中文、允许句号，
 按日志文本规范检查只会产出误报。唯一禁止的是**内嵌 `| k=v` 日志字段**——那会让用户读到
 一行日志而不是一句人话（#543，#539 M5 的同型存量）。
@@ -105,7 +105,7 @@ CALL_RES = (SPDLOG_CALL_RE, *OTHER_CALL_RES)
 #
 # 匹配 `notify_ui_` 成员与 `notify_ui_` 指针两种形态（`.error(` / `->error(`）。
 # 四个便捷出口 `error/warn/info/notify` 的**第 1 实参**是正文；通用出口 `notify()`
-# 的第 1 实参是**级别**、第 2 实参才是正文（`notify(DZ_NOTIFY_ERROR, "…", false)`），
+# 的第 1 实参是**级别**、第 2 实参才是正文（`notify(NotifyLevel::Error, "…", false)`），
 # 所以它要取第 2 实参——用 `NOTIFY_UI_LEVEL_FIRST_METHODS` 标记这一类。
 NOTIFY_UI_CALL_RE = re.compile(
     r'\bnotify_ui_\s*(?:\.|->)\s*(?P<method>error|warn|info|notify)\s*\('
@@ -449,7 +449,7 @@ def _message_argument(span: str, method: str) -> str:
     双实参形态（#543 复审实测：`notify_ui_.error(err_msg, false)` 曾整类漏检）。
 
     通用出口 `notify(level, msg, popup)` 的正文在**第 2 实参**（第 1 个是级别枚举）；
-    按第 1 实参判会把 `DZ_NOTIFY_ERROR` 当正文，正文反而从不被检查（复审 finding：
+    按第 1 实参判会把 `NotifyLevel::Error` 当正文，正文反而从不被检查（复审 finding：
     这一度让 `notify()` 形态整个掉出 R7 覆盖）。
     """
     args = _split_arguments(span)

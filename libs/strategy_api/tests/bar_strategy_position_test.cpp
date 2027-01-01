@@ -28,7 +28,7 @@
 #include <dztrader/bar_strategy/context.h>
 #include <dztrader/bar_strategy/context_internal.h>
 #include <dztrader/bar_strategy/position.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 
 #include <cmath>
 #include <cstdint>
@@ -52,9 +52,9 @@ using dztrader::position_internal::Intent;
 /// 测试用合约乘数（10 = 常见的 10 吨/手；让「乘不乘乘数」在断言里一眼可辨）
 constexpr double kVolumeMultiple = 10.0;
 /// 测试用交易日（任意正数）
-constexpr DzDate kTradingDay = 20000;
+constexpr dztrader::Date kTradingDay{20000};
 /// 测试用 bar 标准结束时间（墙钟 09:01:00）
-constexpr DzTime kBarEndTime = 9 * 3600 + 60;
+constexpr dztrader::Time kBarEndTime{9 * 3600 + 60};
 
 /**
  * @brief 造一个脱离引擎的 ctx（0 个挂靠账户、无通道、无配置）
@@ -89,8 +89,8 @@ std::unique_ptr<InstrumentContext> make_ctx(const char* instrument_id = "rb2601"
 struct Ledger {
     PositionState state;
     std::int64_t bar_index = 0;
-    DzDate date = kTradingDay;
-    DzTime time = kBarEndTime;
+    dztrader::Date date = kTradingDay;
+    dztrader::Time time = kBarEndTime;
     double price = 100.0;
 
     dztrader::position_internal::LedgerOutcome apply(Intent intent,
@@ -315,8 +315,8 @@ TEST(IntentTableTest, ReversalSplitsIntoCloseLegThenOpenLeg) {
 
     // 第二根 bar 反手到 -3 @110：平掉 2 多（exit 段）再开 3 空（entry 段）
     ledger.bar_index = 1;
-    ledger.date = kTradingDay + 1;
-    ledger.time = kBarEndTime + 60;
+    ledger.date = kTradingDay.add_days(1);
+    ledger.time = kBarEndTime.add_seconds(60);
     const auto outcome = ledger.apply(Intent::SellShort, 3, 110.0);
     ASSERT_TRUE(outcome.applied());
 
@@ -325,13 +325,13 @@ TEST(IntentTableTest, ReversalSplitsIntoCloseLegThenOpenLeg) {
     EXPECT_DOUBLE_EQ(ledger.state.avg_entry_price, 110.0);
     EXPECT_EQ(ledger.state.current_entries, 1);
     EXPECT_DOUBLE_EQ(ledger.state.entry_price, 110.0);
-    EXPECT_EQ(ledger.state.entry_date, kTradingDay + 1);
-    EXPECT_EQ(ledger.state.entry_time, kBarEndTime + 60);
+    EXPECT_EQ(ledger.state.entry_date, kTradingDay.add_days(1));
+    EXPECT_EQ(ledger.state.entry_time, kBarEndTime.add_seconds(60));
     EXPECT_EQ(ledger.state.entry_bar, 1);
     // 平仓段：exit_* 记的是**本次**反手的平仓价与时间
     EXPECT_DOUBLE_EQ(ledger.state.exit_price, 110.0);
-    EXPECT_EQ(ledger.state.exit_date, kTradingDay + 1);
-    EXPECT_EQ(ledger.state.exit_time, kBarEndTime + 60);
+    EXPECT_EQ(ledger.state.exit_date, kTradingDay.add_days(1));
+    EXPECT_EQ(ledger.state.exit_time, kBarEndTime.add_seconds(60));
     EXPECT_EQ(ledger.state.exit_bar, 1);
     // 历史峰值取两个方向的 |P| 较大者
     EXPECT_EQ(ledger.state.max_contracts, 3);
@@ -480,7 +480,7 @@ TEST(Tier1Test, EntryAndExitStampsUseTheBarStandardEndTime) {
 
     // 第二根：跨交易日、900 秒周期 → 标准结束时间 = 300 + 900 = 1200s（tsec）
     dztrader::bar::Bar second{};
-    second.date = kTradingDay + 1;
+    second.date = kTradingDay.add_days(1);
     second.begin_sec = 300;
     second.period_sec = 900;
     second.close = 95.0;
@@ -492,13 +492,13 @@ TEST(Tier1Test, EntryAndExitStampsUseTheBarStandardEndTime) {
     ctx->sell(1, 91.25);  // 部分平仓
     EXPECT_DOUBLE_EQ(ctx->entry_price(), 88.5) << "entry price is the first entry";
     EXPECT_DOUBLE_EQ(ctx->exit_price(), 91.25);
-    EXPECT_EQ(ctx->exit_date(), kTradingDay + 1);
+    EXPECT_EQ(ctx->exit_date(), kTradingDay.add_days(1));
     EXPECT_EQ(ctx->exit_time(), dztrader::bar::TradingTime::to_clock(1200));
     EXPECT_EQ(ctx->bars_since_exit(), 0) << "closed on this bar = 0";
 
     // 第三根：加仓更新 last_entry_*，不动 entry_*
     dztrader::bar::Bar third{};
-    third.date = kTradingDay + 1;
+    third.date = kTradingDay.add_days(1);
     third.begin_sec = 1200;
     third.period_sec = 900;
     third.close = 95.0;

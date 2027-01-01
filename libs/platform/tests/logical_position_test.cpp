@@ -22,8 +22,8 @@
 namespace dztrader::platform {
 namespace {
 
-using EntryTuple = std::tuple<std::string, std::string, std::string, DzLargeVolume>;
-using AggregateTuple = std::tuple<std::string, std::string, DzLargeVolume>;
+using EntryTuple = std::tuple<std::string, std::string, std::string, dztrader::LargeVolume>;
+using AggregateTuple = std::tuple<std::string, std::string, dztrader::LargeVolume>;
 
 std::vector<EntryTuple> entry_tuples(const std::vector<LogicalPositionEntry>& entries) {
     std::vector<EntryTuple> result;

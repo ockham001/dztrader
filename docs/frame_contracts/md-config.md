@@ -1,6 +1,6 @@
 # 帧契约：行情网关配置
 
-本文件覆盖 `DZ_FRAME_SET_MD_CONFIG`、`DZ_FRAME_RTN_MD_CONFIG` 两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_SET_MD_CONFIG`、`dztrader::FRAME_RTN_MD_CONFIG` 两个帧。总则见《帧契约：通用规则》。
 
 本契约仅覆盖**行情网关特有配置**（经纪商、前置地址、订阅参数）。通用配置由各自独立契约覆盖：
 - 日志 → 契约 log
@@ -8,7 +8,7 @@
 - 进程管理 → 契约 process
 - 自动登录/登出排程 → 契约 auto-login
 
-两帧均使用 `DzExtInstFrameHeader` 扩展头：SET 的 `instance_id` 为目标行情进程名，RTN 的 `instance_id` 为来源行情进程名（如 `"dzmd_ctp"`）。
+两帧均使用 `dztrader::ExtInstFrameHeader` 扩展头：SET 的 `instance_id` 为目标行情进程名，RTN 的 `instance_id` 为来源行情进程名（如 `"dzmd_ctp"`）。
 
 类型层真相源：`libs/platform/include/dztrader/platform/ctp_md_config.h`（`CtpMdConfig`/`CtpMdConfigOp` 等，校验/应用/脱敏唯一真相源）。
 
@@ -102,7 +102,7 @@ MD 网关配置（全量结构，RTN payload 用）。
 
 ---
 
-### DZ_FRAME_SET_MD_CONFIG
+### dztrader::FRAME_SET_MD_CONFIG
 
 **语义**：请求目标行情进程执行配置操作（op-based 增量更新）
 **数据流**：形态 1（总则 §4.2）——dzweb → 目标行情进程（帧头 `instance_id` = 行情进程名）；dzweb 透传不解析（接口类型识别见上）；前端入口 brokers CRUD：`POST|PUT|DELETE /api/market-sources/{id}/brokers*`、`PUT .../current-broker`（契约 rest）；响应帧 `RTN_MD_CONFIG` → 镜像 `md_config` 域 → WS 消息 `md_rtn_config`
@@ -132,7 +132,7 @@ MD 网关配置（全量结构，RTN payload 用）。
 
 ---
 
-### DZ_FRAME_RTN_MD_CONFIG
+### dztrader::FRAME_RTN_MD_CONFIG
 
 **语义**：行情进程上报当前配置（全量，脱敏）
 **数据流**：形态 4（总则 §4.2）——行情进程（帧头 `instance_id` = 来源）→ dzweb；无前端入口；镜像 `md_config` 域 → WS 消息 `md_rtn_config`

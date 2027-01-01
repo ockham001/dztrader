@@ -661,12 +661,12 @@ TEST(SysmonSnapshotValidateTest, RejectsClockDaemonViolations) {
 // 帧编解码：写入无 instance_id 快照帧 → 读出 → 解析 → 校验通过。
 TEST_F(SysmonFrameTest, SnapshotFrameRoundTrip) {
     const auto snap = make_snapshot();
-    ASSERT_TRUE(write_ext_json(*writer_, DZ_FRAME_RTN_SYSMON_SNAPSHOT, snap));
+    ASSERT_TRUE(write_ext_json(*writer_, dztrader::FRAME_RTN_SYSMON_SNAPSHOT, snap));
 
     const auto* raw = reader_->next_frame();
     ASSERT_NE(raw, nullptr);
     const FrameView view(raw);
-    EXPECT_EQ(view.type(), DZ_FRAME_RTN_SYSMON_SNAPSHOT);
+    EXPECT_EQ(view.type(), dztrader::FRAME_RTN_SYSMON_SNAPSHOT);
     const auto payload = nlohmann::json::parse(
         reinterpret_cast<const char*>(view.ext_payload()),
         reinterpret_cast<const char*>(view.ext_payload()) + view.ext_payload_size());
@@ -678,12 +678,13 @@ TEST_F(SysmonFrameTest, SnapshotFrameRoundTrip) {
 TEST_F(SysmonFrameTest, ConfigFrameRoundTrip) {
     const auto cfg = SysmonConfig::default_config();
     const auto payload = nlohmann::json(cfg);
-    ASSERT_TRUE(write_ext_inst_json_obj(*writer_, DZ_FRAME_RTN_SYSMON_CONFIG, "dzsysmon", payload));
+    ASSERT_TRUE(
+        write_ext_inst_json_obj(*writer_, dztrader::FRAME_RTN_SYSMON_CONFIG, "dzsysmon", payload));
 
     const auto* raw = reader_->next_frame();
     ASSERT_NE(raw, nullptr);
     const FrameView view(raw);
-    EXPECT_EQ(view.type(), DZ_FRAME_RTN_SYSMON_CONFIG);
+    EXPECT_EQ(view.type(), dztrader::FRAME_RTN_SYSMON_CONFIG);
     EXPECT_EQ(std::string(view.ext_inst_id()), "dzsysmon");
     const auto decoded = nlohmann::json::parse(
         reinterpret_cast<const char*>(view.ext_inst_payload()),

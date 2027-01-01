@@ -10,7 +10,7 @@
 #include <string>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 namespace dztrader::db::internal {
 
@@ -20,8 +20,8 @@ namespace {
 const FieldSchema& require_field(const ResourceSchema& schema, std::string_view name) {
     const FieldSchema* field = find_field(schema, name);
     if (field == nullptr) {
-        throw Exception(DZ_EC_DB_QUERY_FAILED, "unknown field | field={} collection={}", name,
-                        schema.name);
+        throw Exception(dztrader::ErrorCode::DbQueryFailed,
+                        "unknown field | field={} collection={}", name, schema.name);
     }
     return *field;
 }
@@ -133,8 +133,8 @@ CompiledFilter compile_filter(std::span<const Condition> conditions,
             continue;
         }
         if (condition.values.empty()) {
-            throw Exception(DZ_EC_INVALID_PARAM, "filter condition missing value | field={}",
-                            condition.field);
+            throw Exception(dztrader::ErrorCode::InvalidParam,
+                            "filter condition missing value | field={}", condition.field);
         }
         compiled.where += quote_ident(dialect, field.name);
         compiled.where += " ";

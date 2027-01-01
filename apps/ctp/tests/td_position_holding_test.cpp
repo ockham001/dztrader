@@ -8,13 +8,13 @@ using namespace dztrader::ctp;
 
 namespace {
 
-/// 辅助: 构造一个 DzTradeReport
-DzTradeReport make_trade(DzDirection dir,
-                         DzPositionEffect off,
-                         int32_t volume,
-                         double price = 3900.0,
-                         const char* trade_id = "T001") {
-    DzTradeReport t{};
+/// 辅助: 构造一个 dztrader::TradeReport
+dztrader::TradeReport make_trade(dztrader::Direction dir,
+                                 dztrader::PositionEffect off,
+                                 int32_t volume,
+                                 double price = 3900.0,
+                                 const char* trade_id = "T001") {
+    dztrader::TradeReport t{};
     std::strcpy(t.instrument_id, "IF2506");
     std::strcpy(t.exchange_id, "CFFEX");
     std::strcpy(t.account_id, "acc1");
@@ -28,11 +28,11 @@ DzTradeReport make_trade(DzDirection dir,
 
 /// 辅助: 构造一个活动委托更新 (平仓类挂单)
 ActiveOrderUpdate make_close_order(const char* ref,
-                                   DzDirection dir,
-                                   DzPositionEffect effect,
+                                   dztrader::Direction dir,
+                                   dztrader::PositionEffect effect,
                                    int32_t volume,
                                    int32_t traded = 0,
-                                   DzOrderStatus status = DZ_ORDER_NOT_TRADED,
+                                   dztrader::OrderStatus status = dztrader::OrderStatus::NotTraded,
                                    const char* instrument = "IF2506") {
     ActiveOrderUpdate o{};
     o.instrument_id = instrument;
@@ -46,7 +46,7 @@ ActiveOrderUpdate make_close_order(const char* ref,
 }
 
 /// 辅助: 按方向种入绝对持仓快照 (volume 总量, yd 昨仓)
-void seed_side(PositionHolding& h, DzDirection dir, int64_t volume, int64_t yd) {
+void seed_side(PositionHolding& h, dztrader::Direction dir, int64_t volume, int64_t yd) {
     PositionSideSnapshot snapshot;
     snapshot.volume = volume;
     snapshot.yd_volume = yd;
@@ -99,7 +99,7 @@ TEST_F(PositionHoldingTest, InitialStateIsZero) {
 }
 
 TEST_F(PositionHoldingTest, QueryLongToday) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
+    seed_side(h, dztrader::Direction::Long, 5, 0);
     EXPECT_EQ(h.long_today(), 5);
     EXPECT_EQ(h.long_yesterday(), 0);
     EXPECT_EQ(h.short_today(), 0);
@@ -107,7 +107,7 @@ TEST_F(PositionHoldingTest, QueryLongToday) {
 }
 
 TEST_F(PositionHoldingTest, QueryLongYesterday) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 5);
+    seed_side(h, dztrader::Direction::Long, 5, 5);
     EXPECT_EQ(h.long_today(), 0);
     EXPECT_EQ(h.long_yesterday(), 5);
     EXPECT_EQ(h.short_today(), 0);
@@ -115,7 +115,7 @@ TEST_F(PositionHoldingTest, QueryLongYesterday) {
 }
 
 TEST_F(PositionHoldingTest, QueryShortToday) {
-    seed_side(h, DZ_DIRECTION_SHORT, 3, 0);
+    seed_side(h, dztrader::Direction::Short, 3, 0);
     EXPECT_EQ(h.long_today(), 0);
     EXPECT_EQ(h.long_yesterday(), 0);
     EXPECT_EQ(h.short_today(), 3);
@@ -123,15 +123,15 @@ TEST_F(PositionHoldingTest, QueryShortToday) {
 }
 
 TEST_F(PositionHoldingTest, QueryShortYesterday) {
-    seed_side(h, DZ_DIRECTION_SHORT, 3, 3);
+    seed_side(h, dztrader::Direction::Short, 3, 3);
     EXPECT_EQ(h.short_today(), 0);
     EXPECT_EQ(h.short_yesterday(), 3);
 }
 
 TEST_F(PositionHoldingTest, QueryBothSidesAccumulate) {
     // 旧明细按方向汇总: 多 8 今 + 2 昨, 空 4 今
-    seed_side(h, DZ_DIRECTION_LONG, 10, 2);
-    seed_side(h, DZ_DIRECTION_SHORT, 4, 0);
+    seed_side(h, dztrader::Direction::Long, 10, 2);
+    seed_side(h, dztrader::Direction::Short, 4, 0);
     EXPECT_EQ(h.long_today(), 8);      // 10 - 2
     EXPECT_EQ(h.long_yesterday(), 2);  // 2
     EXPECT_EQ(h.short_today(), 4);     // 4
@@ -139,17 +139,18 @@ TEST_F(PositionHoldingTest, QueryBothSidesAccumulate) {
 }
 
 TEST_F(PositionHoldingTest, QueryReseedReplacesAbsolute) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
+    seed_side(h, dztrader::Direction::Long, 5, 0);
     EXPECT_EQ(h.long_today(), 5);
     // 同方向二次查询为绝对态覆盖 (非累加)
-    seed_side(h, DZ_DIRECTION_LONG, 10, 0);
+    seed_side(h, dztrader::Direction::Long, 10, 0);
     EXPECT_EQ(h.long_today(), 10);  // 不是 15, 是替换
 }
 
 TEST_F(PositionHoldingTest, ClearResetsAll) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
-    seed_side(h, DZ_DIRECTION_SHORT, 3, 3);
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2));
+    seed_side(h, dztrader::Direction::Long, 5, 0);
+    seed_side(h, dztrader::Direction::Short, 3, 3);
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close, 2));
 
     h.clear();
 
@@ -166,24 +167,25 @@ TEST_F(PositionHoldingTest, ClearResetsAll) {
 // ============================================================================
 
 TEST_F(PositionHoldingTest, TradeOpenAddsLongToday) {
-    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 5));
+    h.apply_trade(make_trade(dztrader::Direction::Long, dztrader::PositionEffect::Open, 5));
     EXPECT_EQ(h.long_today(), 5);
     EXPECT_EQ(h.long_yesterday(), 0);
 }
 
 TEST_F(PositionHoldingTest, TradeOpenAddsShortToday) {
-    h.apply_trade(make_trade(DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, 3));
+    h.apply_trade(make_trade(dztrader::Direction::Short, dztrader::PositionEffect::Open, 3));
     EXPECT_EQ(h.short_today(), 3);
     EXPECT_EQ(h.short_yesterday(), 0);
 }
 
 TEST_F(PositionHoldingTest, TradeOpenDoesNotAffectFrozen) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5));
+    seed_side(h, dztrader::Direction::Long, 5, 0);
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close, 5));
     EXPECT_EQ(h.long_frozen(), 5);
 
     // 开仓不影响 frozen
-    h.apply_trade(make_trade(DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 10));
+    h.apply_trade(make_trade(dztrader::Direction::Long, dztrader::PositionEffect::Open, 10));
     EXPECT_EQ(h.long_frozen(), 5);  // 不变
     EXPECT_EQ(h.long_today(), 15);  // 5 + 10
 }
@@ -193,42 +195,47 @@ TEST_F(PositionHoldingTest, TradeOpenDoesNotAffectFrozen) {
 // ============================================================================
 
 TEST_F(PositionHoldingTest, FrozenIncrementOnCloseSent) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
+    seed_side(h, dztrader::Direction::Long, 5, 0);
     // 平多 (卖出平仓): long_frozen += 5
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5));
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close, 5));
     EXPECT_EQ(h.long_frozen(), 5);
     EXPECT_EQ(h.short_frozen(), 0);
 }
 
 TEST_F(PositionHoldingTest, FrozenIncrementOnShortCloseSent) {
-    seed_side(h, DZ_DIRECTION_SHORT, 3, 0);
+    seed_side(h, dztrader::Direction::Short, 3, 0);
     // 平空 (买入平仓): short_frozen += 3
-    h.apply_order(make_close_order("1", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_CLOSE, 3));
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Long, dztrader::PositionEffect::Close, 3));
     EXPECT_EQ(h.short_frozen(), 3);
     EXPECT_EQ(h.long_frozen(), 0);
 }
 
 TEST_F(PositionHoldingTest, FrozenDecrementOnCancel) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5));
+    seed_side(h, dztrader::Direction::Long, 5, 0);
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close, 5));
     EXPECT_EQ(h.long_frozen(), 5);
 
     // 撤单: 终态移除, frozen -= 5
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 5, 0,
-                                   DZ_ORDER_CANCELLED));
+    h.apply_order(make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close,
+                                   5, 0, dztrader::OrderStatus::Cancelled));
     EXPECT_EQ(h.long_frozen(), 0);
 }
 
 TEST_F(PositionHoldingTest, FrozenIgnoredForOpen) {
     // 开仓不影响 frozen
-    h.apply_order(make_close_order("1", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 5));
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Long, dztrader::PositionEffect::Open, 5));
     EXPECT_EQ(h.long_frozen(), 0);
     EXPECT_EQ(h.short_frozen(), 0);
 }
 
 TEST_F(PositionHoldingTest, AvailableTodayExcludesFrozen) {
-    seed_side(h, DZ_DIRECTION_LONG, 10, 0);
-    h.apply_order(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 3));
+    seed_side(h, dztrader::Direction::Long, 10, 0);
+    h.apply_order(
+        make_close_order("1", dztrader::Direction::Short, dztrader::PositionEffect::Close, 3));
     EXPECT_EQ(h.long_today(), 10);
     EXPECT_EQ(h.long_frozen(), 3);
     EXPECT_EQ(h.long_available_today(), 7);  // 10 - 3
@@ -239,7 +246,7 @@ TEST_F(PositionHoldingTest, AvailableTodayExcludesFrozen) {
 // ============================================================================
 
 TEST_F(PositionHoldingTest, DaySwitchMovesTodayToYesterday) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
+    seed_side(h, dztrader::Direction::Long, 5, 0);
     EXPECT_EQ(h.long_today(), 5);
 
     // 日切: 今仓转昨仓, 冻结清空
@@ -257,11 +264,11 @@ TEST_F(PositionHoldingTest, DaySwitchMovesTodayToYesterday) {
 // ============================================================================
 
 TEST_F(PositionHoldingTest, PreFreezeFreezesCloseLegWithoutAnyReport) {
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 昨仓 5
+    seed_side(h, dztrader::Direction::Long, /*volume=*/5, /*yd=*/5);  // 昨仓 5
     // 发单成功、回报未到：状态恒 Submitting、成交恒 0。
-    ActiveOrderUpdate leg =
-        make_close_order("42", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, 3,
-                         /*traded=*/0, DZ_ORDER_SUBMITTING);
+    ActiveOrderUpdate leg = make_close_order("42", dztrader::Direction::Short,
+                                             dztrader::PositionEffect::CloseYesterday, 3,
+                                             /*traded=*/0, dztrader::OrderStatus::Submitting);
     h.apply_pre_freeze(leg);
     EXPECT_EQ(h.long_frozen_yesterday(), 3) << "卖平多 → 冻多头的昨仓桶";
     EXPECT_EQ(h.long_frozen_today(), 0);
@@ -271,13 +278,15 @@ TEST_F(PositionHoldingTest, PreFreezeFreezesCloseLegWithoutAnyReport) {
 TEST_F(PositionHoldingTest, PreFreezeThenReportOverwritesSameRecord) {
     // 回报到达时用**同一条记录**校正：预冻结 5 → 回报部分成交 2（非终态）→ 剩 3。
     // 两处若用了不同的 order_ref 形态（"42" vs "000000000042"），这里会看到冻结 5 + 3 = 8。
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 昨仓 5
-    h.apply_pre_freeze(make_close_order("42", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        5, 0, DZ_ORDER_SUBMITTING));
+    seed_side(h, dztrader::Direction::Long, /*volume=*/5, /*yd=*/5);  // 昨仓 5
+    h.apply_pre_freeze(make_close_order("42", dztrader::Direction::Short,
+                                        dztrader::PositionEffect::CloseYesterday, 5, 0,
+                                        dztrader::OrderStatus::Submitting));
     ASSERT_EQ(h.long_frozen_yesterday(), 5);
 
-    h.apply_order(make_close_order("42", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, 5,
-                                   /*traded=*/2, DZ_ORDER_PART_TRADED));
+    h.apply_order(make_close_order("42", dztrader::Direction::Short,
+                                   dztrader::PositionEffect::CloseYesterday, 5,
+                                   /*traded=*/2, dztrader::OrderStatus::PartTraded));
     EXPECT_EQ(h.long_frozen_yesterday(), 3)
         << "the counter report must correct the pre-freeze in place, not stack a second record";
 }
@@ -285,32 +294,38 @@ TEST_F(PositionHoldingTest, PreFreezeThenReportOverwritesSameRecord) {
 TEST_F(PositionHoldingTest, PreFreezeIsIdempotentAndNeverClearsProgress) {
     // 预冻结不覆盖已有同键记录：那条记录可能已带真实成交量（回报先到、预冻结后到）。
     // 覆盖会把 traded 清零 → 剩余量变大 → 多冻（挡住后续下单）。
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 昨仓 5
-    h.apply_order(make_close_order("42", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, 5,
-                                   /*traded=*/2, DZ_ORDER_PART_TRADED));
+    seed_side(h, dztrader::Direction::Long, /*volume=*/5, /*yd=*/5);  // 昨仓 5
+    h.apply_order(make_close_order("42", dztrader::Direction::Short,
+                                   dztrader::PositionEffect::CloseYesterday, 5,
+                                   /*traded=*/2, dztrader::OrderStatus::PartTraded));
     ASSERT_EQ(h.long_frozen_yesterday(), 3);
 
-    h.apply_pre_freeze(make_close_order("42", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        5, 0, DZ_ORDER_SUBMITTING));
+    h.apply_pre_freeze(make_close_order("42", dztrader::Direction::Short,
+                                        dztrader::PositionEffect::CloseYesterday, 5, 0,
+                                        dztrader::OrderStatus::Submitting));
     EXPECT_EQ(h.long_frozen_yesterday(), 3)
         << "a late pre-freeze must not reset the traded volume of a live leg";
 }
 
 TEST_F(PositionHoldingTest, PreFreezeIsSkippedForOpenAndUnknownOffsets) {
-    seed_side(h, DZ_DIRECTION_LONG, 5, 0);
-    h.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, 5));
-    h.apply_pre_freeze(make_close_order("2", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_UNKNOWN, 5));
+    seed_side(h, dztrader::Direction::Long, 5, 0);
+    h.apply_pre_freeze(
+        make_close_order("1", dztrader::Direction::Long, dztrader::PositionEffect::Open, 5));
+    h.apply_pre_freeze(
+        make_close_order("2", dztrader::Direction::Short, dztrader::PositionEffect::Unknown, 5));
     EXPECT_EQ(h.long_frozen(), 0) << "opens and unreadable offsets must never freeze";
     EXPECT_EQ(h.short_frozen(), 0);
 }
 
 TEST_F(PositionHoldingTest, ReleaseFreezeRemovesOnlyItsOwnLeg) {
     // 多 leg 拆单：释放一条不得动同父单其它 leg 的冻结（它们已真实发出）。
-    seed_side(h, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/10);  // 昨仓 10
-    h.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        3, 0, DZ_ORDER_SUBMITTING));
-    h.apply_pre_freeze(make_close_order("2", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                        4, 0, DZ_ORDER_SUBMITTING));
+    seed_side(h, dztrader::Direction::Long, /*volume=*/10, /*yd=*/10);  // 昨仓 10
+    h.apply_pre_freeze(make_close_order("1", dztrader::Direction::Short,
+                                        dztrader::PositionEffect::CloseYesterday, 3, 0,
+                                        dztrader::OrderStatus::Submitting));
+    h.apply_pre_freeze(make_close_order("2", dztrader::Direction::Short,
+                                        dztrader::PositionEffect::CloseYesterday, 4, 0,
+                                        dztrader::OrderStatus::Submitting));
     ASSERT_EQ(h.long_frozen_yesterday(), 7);
 
     h.release_freeze("1");  // 第 1 条发单失败
@@ -325,9 +340,10 @@ TEST_F(PositionHoldingTest, PreFreezeKeepsTodayAndYesterdayBucketsIndependent) {
     // SHFE 的 `CloseToday` 只冻今仓，绝不侵占昨仓。今仓取 0 / 昨仓 5 做判别性构造：
     // 通用 Close 会冻 2 手昨仓，而 `CloseToday` 无今仓可冻，结果必须为 0。
     PositionHolding shfe{"rb2510", "SHFE"};
-    seed_side(shfe, DZ_DIRECTION_LONG, /*volume=*/5, /*yd=*/5);  // 今 0 / 昨 5
-    shfe.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY,
-                                           2, 0, DZ_ORDER_SUBMITTING, "rb2510"));
+    seed_side(shfe, dztrader::Direction::Long, /*volume=*/5, /*yd=*/5);  // 今 0 / 昨 5
+    shfe.apply_pre_freeze(make_close_order("1", dztrader::Direction::Short,
+                                           dztrader::PositionEffect::CloseToday, 2, 0,
+                                           dztrader::OrderStatus::Submitting, "rb2510"));
     EXPECT_EQ(shfe.long_frozen_today(), 0)
         << "今仓为 0 时可冻量也是 0（夹取后 frozen_td 不得凭空为正）";
     EXPECT_EQ(shfe.long_frozen_yesterday(), 0)
@@ -339,10 +355,10 @@ TEST_F(PositionHoldingTest, PreFreezeKeepsTodayAndYesterdayBucketsIndependent) {
 TEST_F(PositionHoldingTest, PreFreezeCloseYesterdayWithNoTodayNeverBleedsIntoToday) {
     // SHFE 的平昨只冻昨仓。今 5 / 昨 5，冻 `CloseYesterday` 2 → 只有昨仓动。
     PositionHolding shfe{"rb2510", "SHFE"};
-    seed_side(shfe, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
-    shfe.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT,
-                                           DZ_POSITION_EFFECT_CLOSE_YESTDAY, 2, 0,
-                                           DZ_ORDER_SUBMITTING, "rb2510"));
+    seed_side(shfe, dztrader::Direction::Long, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
+    shfe.apply_pre_freeze(make_close_order("1", dztrader::Direction::Short,
+                                           dztrader::PositionEffect::CloseYesterday, 2, 0,
+                                           dztrader::OrderStatus::Submitting, "rb2510"));
     EXPECT_EQ(shfe.long_frozen_today(), 0) << "平昨 must not touch today's bucket";
     EXPECT_EQ(shfe.long_frozen_yesterday(), 2);
     EXPECT_EQ(shfe.long_available_today(), 5) << "today stays fully available";
@@ -353,9 +369,10 @@ TEST_F(PositionHoldingTest, NonSplitGenericCloseFreezeTakesYesterdayFirst) {
     // 非 SHFE/INE 的平仓按先开先平扣减：冻结也先占昨仓。今 5 / 昨 5，冻通用 Close 2 →
     // 昨仓冻 2、今仓不动；改回今→昨会在此红。
     PositionHolding dce{"jm2701", "DCE"};
-    seed_side(dce, DZ_DIRECTION_LONG, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
-    dce.apply_pre_freeze(make_close_order("1", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE, 2, 0,
-                                          DZ_ORDER_SUBMITTING, "jm2701"));
+    seed_side(dce, dztrader::Direction::Long, /*volume=*/10, /*yd=*/5);  // 今 5 / 昨 5
+    dce.apply_pre_freeze(make_close_order("1", dztrader::Direction::Short,
+                                          dztrader::PositionEffect::Close, 2, 0,
+                                          dztrader::OrderStatus::Submitting, "jm2701"));
     EXPECT_EQ(dce.long_frozen_today(), 0);
     EXPECT_EQ(dce.long_frozen_yesterday(), 2);
     EXPECT_EQ(dce.long_available_today(), 5);

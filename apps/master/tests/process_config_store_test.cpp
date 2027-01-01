@@ -3,7 +3,7 @@
 
 #include "process_config.h"
 
-#include <dztrader/core/core_data_type.h>  // DZ_FRAME_RTN_PROCESS_CONFIG (帧宏所在头)
+#include <dztrader/core/core_data_type.h>  // dztrader::FRAME_RTN_PROCESS_CONFIG (帧宏所在头)
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
@@ -104,7 +104,7 @@ protected:
         std::optional<nlohmann::json> last;
         while (auto* frame = reader_->next_frame()) {
             shm::FrameView view(frame);
-            if (view.type() == DZ_FRAME_RTN_PROCESS_CONFIG) {
+            if (view.type() == dztrader::FRAME_RTN_PROCESS_CONFIG) {
                 const auto* data = reinterpret_cast<const char*>(view.ext_payload());
                 last = nlohmann::json::parse(data, data + view.ext_payload_size());
             }

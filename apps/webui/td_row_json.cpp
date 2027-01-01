@@ -2,7 +2,7 @@
 
 #include "td_list_query.h"
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -25,14 +25,14 @@ namespace {
 /// 未知取值（DB 被手工改写等）一律输出 `Unknown`，不冒充任何真实取值——
 /// 契约明文「未知值必须原样显示为未知，不得映射到其他值」。
 std::string direction_text(int value) {
-    switch (value) {
-        case DZ_DIRECTION_LONG:
+    switch (static_cast<dztrader::Direction>(value)) {
+        case dztrader::Direction::Long:
             return "Long";
-        case DZ_DIRECTION_NET:
+        case dztrader::Direction::Net:
             return "Net";
-        case DZ_DIRECTION_SHORT:
+        case dztrader::Direction::Short:
             return "Short";
-        case DZ_DIRECTION_UNKNOWN:
+        case dztrader::Direction::Unknown:
             return "Unknown";
         default:
             SPDLOG_DEBUG("unknown td direction | value={}", value);
@@ -41,18 +41,18 @@ std::string direction_text(int value) {
 }
 
 std::string position_effect_text(int value) {
-    switch (value) {
-        case DZ_POSITION_EFFECT_AUTO:
+    switch (static_cast<dztrader::PositionEffect>(value)) {
+        case dztrader::PositionEffect::Auto:
             return "Auto";
-        case DZ_POSITION_EFFECT_OPEN:
+        case dztrader::PositionEffect::Open:
             return "Open";
-        case DZ_POSITION_EFFECT_CLOSE:
+        case dztrader::PositionEffect::Close:
             return "Close";
-        case DZ_POSITION_EFFECT_CLOSE_TODAY:
+        case dztrader::PositionEffect::CloseToday:
             return "CloseToday";
-        case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
+        case dztrader::PositionEffect::CloseYesterday:
             return "CloseYesterday";
-        case DZ_POSITION_EFFECT_UNKNOWN:
+        case dztrader::PositionEffect::Unknown:
             return "Unknown";
         default:
             SPDLOG_DEBUG("unknown td position effect | value={}", value);
@@ -61,20 +61,20 @@ std::string position_effect_text(int value) {
 }
 
 std::string price_type_text(int value) {
-    switch (value) {
-        case DZ_PRICE_LIMIT:
+    switch (static_cast<dztrader::PriceType>(value)) {
+        case dztrader::PriceType::Limit:
             return "Limit";
-        case DZ_PRICE_MARKET:
+        case dztrader::PriceType::Market:
             return "Market";
-        case DZ_PRICE_STOP:
+        case dztrader::PriceType::Stop:
             return "Stop";
-        case DZ_PRICE_FAK:
+        case dztrader::PriceType::Fak:
             return "Fak";
-        case DZ_PRICE_FOK:
+        case dztrader::PriceType::Fok:
             return "Fok";
-        case DZ_PRICE_RFQ:
+        case dztrader::PriceType::Rfq:
             return "Rfq";
-        case DZ_PRICE_UNKNOWN:
+        case dztrader::PriceType::Unknown:
             return "Unknown";
         default:
             SPDLOG_DEBUG("unknown td price type | value={}", value);
@@ -83,23 +83,23 @@ std::string price_type_text(int value) {
 }
 
 std::string status_text(int value) {
-    switch (value) {
-        case DZ_ORDER_SUBMITTING:
+    switch (static_cast<dztrader::OrderStatus>(value)) {
+        case dztrader::OrderStatus::Submitting:
             return "Submitting";
-        case DZ_ORDER_NOT_TRADED:
+        case dztrader::OrderStatus::NotTraded:
             return "NotTraded";
-        case DZ_ORDER_PART_TRADED:
+        case dztrader::OrderStatus::PartTraded:
             return "PartTraded";
-        case DZ_ORDER_ALL_TRADED:
+        case dztrader::OrderStatus::AllTraded:
             return "AllTraded";
-        case DZ_ORDER_CANCELLED:
+        case dztrader::OrderStatus::Cancelled:
             return "Cancelled";
-        case DZ_ORDER_REJECTED:
+        case dztrader::OrderStatus::Rejected:
             return "Rejected";
-        case DZ_ORDER_PART_TRADED_CANCELLED:
+        case dztrader::OrderStatus::PartTradedCancelled:
             // #581 / ADR 0067 决策 6：父单部分成交后全部 leg 终止的聚合终态。
             return "PartTradedCancelled";
-        case DZ_ORDER_UNKNOWN:
+        case dztrader::OrderStatus::Unknown:
             return "Unknown";
         default:
             SPDLOG_DEBUG("unknown td order status | value={}", value);

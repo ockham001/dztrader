@@ -12,7 +12,7 @@
  * 每个 case 的 tick 块分成三段：`setup`（建立初始 bar，不计时）→ `timed`（全部是被测路径的
  * tick，连续）→ `teardown`（收尾动作，不计时）。块在计时循环**之外**
  * 生成一次，循环里反复用「新鲜 builder + 同一块」重放：这样测的是组件自身开销，不会混入
- * 每次重建 tick 数组的冷内存与分配成本（早期版本把 296 字节 `DzTick` 按值穿过 visitor 逐笔
+ * 每次重建 tick 数组的冷内存与分配成本（早期版本把 296 字节 `dztrader::Tick` 按值穿过 visitor 逐笔
  * 拷贝、并每轮重建整块，update 路径被量成约 46ns/tick；修正后同一组件约 13ns/tick）。
  *
  * 计时区间只包含 `timed` 段，且 `timed` 段内**全部** tick 都属于被测路径，故分母就是路径
@@ -49,7 +49,7 @@
  */
 
 #include <dztrader/bar.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include <algorithm>
 #include <array>
@@ -72,18 +72,18 @@ namespace {
 // 与 #164 的五个框架基准共用；本文件只保留 tick→bar 组件特有的路径与自检。
 using namespace dztrader::strategy_api::bench_support;
 
-using dztrader::bar::AuctionKind;
-using dztrader::bar::AuctionWindow;
+using dztrader::AuctionKind;
+using dztrader::AuctionWindow;
+using dztrader::TradingSession;
+using dztrader::TradingSessionTable;
 using dztrader::bar::Bar;
 using dztrader::bar::BarBuilderStats;
 using dztrader::bar::IntradayBarBuilder;
 using dztrader::bar::NullBarSink;
-using dztrader::bar::TradingSession;
-using dztrader::bar::TradingSessionTable;
 using dztrader::bar::TradingTime;
 
 /// @brief 首个交易日（距纪元天数；tick.date 非正会被组件丢弃）
-constexpr DzDate FIRST_DAY = 20000;
+constexpr dztrader::Date FIRST_DAY{20000};
 /// @brief 09:00 的交易日内秒
 constexpr int32_t TSEC_09_00 = 54000;
 /// @brief 09:30 的交易日内秒（竞价 case 的日盘小节开始）
@@ -126,18 +126,18 @@ struct Case {
 
 /// @brief 一笔 tick 由日程独立推出的期望状态（仅自检读，计时区间不读）
 struct Expectation {
-    DzDate date;        ///< 期望的当前 bar 交易日
-    int32_t begin_sec;  ///< 期望的当前 bar 桶起点（交易日内秒）
-    int32_t tsec;       ///< 期望的 last_tick_sec
+    dztrader::Date date;  ///< 期望的当前 bar 交易日
+    int32_t begin_sec;    ///< 期望的当前 bar 桶起点（交易日内秒）
+    int32_t tsec;         ///< 期望的 last_tick_sec
 };
 
 /// @brief 一个可重放的 tick 块：setup → timed（全部被测路径）→ teardown
 struct Block {
-    std::vector<DzTick> setup;                 ///< 建立初始 bar 的 tick（不计时）
+    std::vector<dztrader::Tick> setup;         ///< 建立初始 bar 的 tick（不计时）
     std::vector<Expectation> setup_expect;     ///< 与 setup 一一对应
-    std::vector<DzTick> timed;                 ///< 被测路径的 tick（连续，计时区间只含此段）
+    std::vector<dztrader::Tick> timed;         ///< 被测路径的 tick（连续，计时区间只含此段）
     std::vector<Expectation> timed_expect;     ///< 与 timed 一一对应
-    std::vector<DzTick> teardown;              ///< 收尾 tick（不计时，使状态可重复）
+    std::vector<dztrader::Tick> teardown;      ///< 收尾 tick（不计时，使状态可重复）
     std::vector<Expectation> teardown_expect;  ///< 与 teardown 一一对应
 
     /// @brief 被测路径的 tick 数（= 每次重放的采样数）
@@ -160,17 +160,17 @@ public:
      * @param day 交易日
      * @return 行情快照
      */
-    DzTick next(DzTime clock, DzDate day) {
+    dztrader::Tick next(dztrader::Time clock, dztrader::Date day) {
         ++index_;
         cum_volume_ += 1;
         cum_turnover_ += last_price_;
-        DzTick tick{};
+        dztrader::Tick tick{};
         tick.date = day;
         tick.time = clock;
         tick.last_price = last_price_;
-        tick.volume = static_cast<DzVolume>(cum_volume_);
+        tick.volume = static_cast<dztrader::Volume>(cum_volume_);
         tick.turnover = cum_turnover_;
-        tick.open_interest = static_cast<DzLargeVolume>(1000 + index_ % 50);
+        tick.open_interest = static_cast<dztrader::LargeVolume>(1000 + index_ % 50);
         last_price_ = 100.0 + static_cast<double>(index_ % 97) * 0.01;
         return tick;
     }
@@ -268,7 +268,7 @@ Block build_block(const Case& the_case) {
                 Expectation{FIRST_DAY, (TSEC_09_00 / PERIOD_SEC) * PERIOD_SEC, TSEC_09_00});
             for (int32_t d = 1; d <= TIMED_DAYS; ++d) {
                 gen.new_day();
-                const DzDate day = FIRST_DAY + d;
+                const dztrader::Date day = FIRST_DAY.add_days(d);
                 block.timed.push_back(gen.next(TradingTime::to_clock(TSEC_09_00), day));
                 block.timed_expect.push_back(
                     Expectation{day, (TSEC_09_00 / PERIOD_SEC) * PERIOD_SEC, TSEC_09_00});
@@ -337,7 +337,7 @@ void print_stats(const char* name, const BarBuilderStats& stats) {
  * @return 不一致笔数（0 = 日程与组件一致）
  */
 int64_t check_segment(IntradayBarBuilder<NullBarSink>& builder,
-                      const std::vector<DzTick>& ticks,
+                      const std::vector<dztrader::Tick>& ticks,
                       const std::vector<Expectation>& expected,
                       const char* label) {
     int64_t mismatches = 0;
@@ -353,8 +353,8 @@ int64_t check_segment(IntradayBarBuilder<NullBarSink>& builder,
             const Bar& bar = builder.current_bar();
             if (bar.date != want.date) {
                 field = "date";
-                actual = bar.date;
-                wanted = want.date;
+                actual = bar.date.days_since_epoch();
+                wanted = want.date.days_since_epoch();
             } else if (bar.begin_sec != want.begin_sec) {
                 field = "begin_sec";
                 actual = bar.begin_sec;
@@ -505,7 +505,7 @@ void run_batch_pass(const Case& the_case, const Block& block, int64_t reps, Pass
     for (int64_t rep = 0; rep < reps; ++rep) {
         NullBarSink sink;
         IntradayBarBuilder<NullBarSink> builder(the_case.table, the_case.period_sec, sink);
-        for (const DzTick& tick : block.setup) {
+        for (const dztrader::Tick& tick : block.setup) {
             builder.on_tick(tick);
         }
         // 独立计时源：与 TSC 量同一段、但不依赖 TSC 频率标定。steady_clock 的读取必须落在
@@ -516,7 +516,7 @@ void run_batch_pass(const Case& the_case, const Block& block, int64_t reps, Pass
         // wall_mean 系统性偏低。
         const auto wall_begin = std::chrono::steady_clock::now();
         const uint64_t timed_begin = tsc_now();
-        for (const DzTick& tick : block.timed) {
+        for (const dztrader::Tick& tick : block.timed) {
             builder.on_tick(tick);
         }
         const uint64_t timed_end = tsc_now();
@@ -524,7 +524,7 @@ void run_batch_pass(const Case& the_case, const Block& block, int64_t reps, Pass
         tally.cycles.push_back(timed_end - timed_begin);
         wall_ns += std::chrono::duration<double, std::nano>(wall_end - wall_begin).count();
         tally.ticks += block.timed_count();
-        for (const DzTick& tick : block.teardown) {
+        for (const dztrader::Tick& tick : block.teardown) {
             builder.on_tick(tick);
         }
         mix_fingerprint(tally.fingerprint, builder);
@@ -548,7 +548,7 @@ void run_per_tick_pass(
         const bool warming = rep < warmup_reps;
         NullBarSink sink;
         IntradayBarBuilder<NullBarSink> builder(the_case.table, the_case.period_sec, sink);
-        for (const DzTick& tick : block.setup) {
+        for (const dztrader::Tick& tick : block.setup) {
             builder.on_tick(tick);
         }
         for (std::size_t i = 0; i < block.timed.size(); ++i) {
@@ -560,7 +560,7 @@ void run_per_tick_pass(
                 ++tally.ticks;
             }
         }
-        for (const DzTick& tick : block.teardown) {
+        for (const dztrader::Tick& tick : block.teardown) {
             builder.on_tick(tick);
         }
         if (!warming) {
@@ -604,7 +604,8 @@ void print_header(double tsc_ghz,
                 TSC_CALIBRATION_MS);
     std::printf("timer overhead | empty_region samples=%lld p50=%.2fns p99=%.2fns max=%.2fns\n",
                 static_cast<long long>(overhead.count), overhead.p50, overhead.p99, overhead.max);
-    std::printf("stream: sizeof(DzTick)=%zuB | timed ticks per rep: ", sizeof(DzTick));
+    std::printf("stream: sizeof(dztrader::Tick)=%zuB | timed ticks per rep: ",
+                sizeof(dztrader::Tick));
     for (std::size_t i = 0; i < results.size(); ++i) {
         std::printf("%s=%lld", results[i].name, static_cast<long long>(blocks[i].timed_count()));
         if (i + 1 != results.size()) {
@@ -725,11 +726,11 @@ bool run_case(const Case& the_case,
         CountingSink setup_sink;
         IntradayBarBuilder<CountingSink> setup_builder(the_case.table, the_case.period_sec,
                                                        setup_sink);
-        for (const DzTick& tick : block.setup) {
+        for (const dztrader::Tick& tick : block.setup) {
             setup_builder.on_tick(tick);
         }
         const CountingSink setup_events = setup_sink;
-        for (const DzTick& tick : block.timed) {
+        for (const dztrader::Tick& tick : block.timed) {
             setup_builder.on_tick(tick);
         }
         const int64_t opens = setup_sink.opens - setup_events.opens;

@@ -9,10 +9,10 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
-#include <dztrader/core/core_data_type.h>  // DZ_NOTIFY_ERROR
-#include <dztrader/data_type.h>
+#include <dztrader/core/core_data_type.h>  // dztrader::NotifyLevel::Error
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_config_commit.h"
 
@@ -352,10 +352,11 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
 void TdApi::report_config() {
     // 上报当前 td 配置 (脱敏: 账户 ext.password -> "****"), 推 RTN_TD_CONFIG
     try {
-        platform::write_ext_inst_json_obj(event_writer_, DZ_FRAME_TD_RTN_CONFIG, name_,
+        platform::write_ext_inst_json_obj(event_writer_, dztrader::FRAME_TD_RTN_CONFIG, name_,
                                           config_.to_safe_json());
     } catch (const dztrader::Exception& e) {
-        SPDLOG_ERROR("rtn_td_config failed | err_code={} msg=\"{}\"", e.code(), e.what());
+        SPDLOG_ERROR("rtn_td_config failed | err_code={} msg=\"{}\"",
+                     static_cast<int32_t>(e.code()), e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("rtn_td_config failed | error=\"{}\"", e.what());
     }
@@ -373,7 +374,7 @@ void TdApi::report_auto_login() {
 
 void TdApi::report_full_snapshot() {
     // 设计 §5.9: 上报完整快照, 让 dzweb 冷启动时填充镜像
-    // 由 run() 启动和 DZ_FRAME_QUERY_FULL_SNAPSHOT 帧触发
+    // 由 run() 启动和 dztrader::FRAME_QUERY_FULL_SNAPSHOT 帧触发
     // 顺序: RTN_TD_CONFIG (脱敏) + RTN_LOG_CONFIG + RTN_AUTO_LOGIN + per-session RTN_TD_STATUS +
     // RTN_PROGRESS 注意: tdctp 不上报 SHM 配置 (事件通道由 master 管理) per-session RTN_TD_STATUS
     // 由 report_state() 转发

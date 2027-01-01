@@ -4,7 +4,7 @@
  *
  * 上限单源在公开头 <dztrader/io/strategy_io_limit.h>（契约 strategy「页大小约束与单页截断」）：
  * 本文件只保留 dz_output_ui 的兼容名与写路径，不重复实现计算式。变长帧总大小
- * （DzFrameHeader + DzExtInstFrameHeader + padded payload）不得超过单页大小
+ * （dztrader::FrameHeader + dztrader::ExtInstFrameHeader + padded payload）不得超过单页大小
  * （shm Writer::open_frame 硬约束）。
  */
 #ifndef DZTRADER_STRATEGY_API_OUTPUT_LIMIT_H_
@@ -14,14 +14,14 @@
 
 #include <dztrader/io/strategy_io_limit.h>
 
-struct DzContext;  ///< api.h 不透明句柄（实现见 strategy_context.h）
-
 namespace dztrader {
+
+struct Context;  ///< api.h 不透明句柄（实现见 strategy_context.h）
 
 /// dz_output_ui payload 硬上限（兼容名，委托 <dztrader/io/strategy_io_limit.h> 单源常量）
 inline constexpr uint64_t kOutputUiHardCap = io::kStrategyIoPayloadHardCap;
 
-/// 帧头开销: DzFrameHeader(8) + DzExtInstFrameHeader(72)（兼容名，委托单源常量）
+/// 帧头开销: dztrader::FrameHeader(8) + dztrader::ExtInstFrameHeader(72)（兼容名，委托单源常量）
 inline constexpr uint64_t kOutputUiFrameOverhead = io::kStrategyIoFrameOverhead;
 
 /**
@@ -39,7 +39,7 @@ inline uint64_t output_ui_max_payload(uint64_t page_size) noexcept {
  *
  * 生产入口 dz_output_ui 传入 event_writer.page_size()。独立成函数是因为
  * 真实通道页容量下限为 1MB（shm ChannelMeta::validate_config），
- * cap == 0 的 DZ_EC_BUFFER_TOO_SMALL 分支经公开入口不可达，只能在注入
+ * cap == 0 的 dztrader::ErrorCode::BufferTooSmall 分支经公开入口不可达，只能在注入
  * 页容量时验证。
  *
  * @param ctx 策略上下文（仅用 strategy_id 与 event_writer）
@@ -47,7 +47,7 @@ inline uint64_t output_ui_max_payload(uint64_t page_size) noexcept {
  * @param page_size 事件通道单页字节数
  * @return true 已写出并通知订阅者；false 已设置 LastError
  */
-bool output_ui_write(DzContext* ctx, const char* data, uint64_t page_size);
+bool output_ui_write(dztrader::Context* ctx, const char* data, uint64_t page_size);
 
 }  // namespace dztrader
 

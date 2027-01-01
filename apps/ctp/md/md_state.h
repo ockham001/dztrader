@@ -13,7 +13,7 @@
 
 #include <dztrader/core/json_enum.h>
 #include <dztrader/core/core_struct.h>
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/subscription_manager.h>  // SubState, SubscriptionDetail, etc.
 
 namespace dztrader::ctp {

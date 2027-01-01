@@ -66,7 +66,7 @@
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/date_time/date.h>
-#include <dztrader/platform/td_account_ops.h>  // DzTransferReq (#932 运行期资金刷新用例)
+#include <dztrader/platform/td_account_ops.h>  // dztrader::platform::TransferReq (#932 运行期资金刷新用例)
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/order_id_meta.h>
@@ -74,7 +74,7 @@
 #include <dztrader/shm/writer.h>
 #include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "fake_ctp/fake_ctp_backend.h"
 #include "td/td_account_session.h"
@@ -111,7 +111,7 @@ protected:
 
     /// notify_ 收到的通知 (基准查询失败弹窗的唯一出口; 校验 level / popup / 文案).
     struct Notification {
-        DzNotifyLevel level = DZ_NOTIFY_INFO;
+        dztrader::NotifyLevel level = dztrader::NotifyLevel::Info;
         std::string message;
         bool popup = false;
     };
@@ -119,7 +119,7 @@ protected:
 
     /// account_state_cb 收到过的三态推送 (连接超时是唯一走这条直调路径的状态转移;
     /// 其余状态转移由 TdApi 主循环 sweep 推, 不经本回调)。
-    std::vector<DzAccountState> pushed_account_states_;
+    std::vector<dztrader::AccountState> pushed_account_states_;
 
     /// 会话 + 假 CTP API / 测试后端装配（#906 / ADR 0085）。
     /// 声明在 notifications_ / pushed_account_states_ 之后：成员逆序析构时 harness_（及其
@@ -135,9 +135,9 @@ protected:
     std::unique_ptr<test::TestHarness> make_harness(const std::string& account_id = "acc1") {
         return std::make_unique<test::TestHarness>(
             account_id, *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
-            [this](DzAccountState state) { pushed_account_states_.push_back(state); },
+            [this](dztrader::AccountState state) { pushed_account_states_.push_back(state); },
             /*seq_allocator=*/nullptr,
-            [this](DzNotifyLevel level, const std::string& message, bool popup) {
+            [this](dztrader::NotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
             });
     }
@@ -210,7 +210,7 @@ protected:
             << "TestHarness must hold the fake CTP API created by the constructor factory";
         session_ = &harness_->session();
         session_->set_read_db_provider([this]() -> SQLite::Database* { return read_db_.get(); });
-        // 交易日固定，避免断言随真实当天漂移（会话用它填 DzPositionInfo.date）。
+        // 交易日固定，避免断言随真实当天漂移（会话用它填 dztrader::PositionInfo.date）。
         session_->set_trading_day(kDay);
         // 帧读取器必须在任何写帧动作之前创建（见成员注释）。
         reader_.emplace(
@@ -787,7 +787,7 @@ protected:
     /// #932 新语义：OnRsp 必须命中在途才写失败 RSP 并置脏资金刷新（旧 helper 直接喂
     /// 无在途 OnRsp 会被丢弃）。
     TransferInFlight send_transfer_request(int32_t platform_request_id, double amount) {
-        platform::DzTransferReq req;
+        platform::TransferReq req;
         req.account_id = "acc1";
         req.trade_code = "202002";
         req.bank_id = "1";
@@ -1032,7 +1032,8 @@ TEST_F(TdPositionLifecycleTest, DceGenericCloseSequenceKeepsTodayBucket) {
     // 双均价（ADR 0092）：两次平仓都按先开先平扣成本，最后剩 13 手昨仓 @1539 +
     // 1 手今仓 @1536 → 均价 = 21543 / 14；旧实现平仓不改价会停在 1538.8。
     const auto frames = dztrader::test::read_frames(*reader_);
-    const auto pos = dztrader::test::last_position_frame(frames, "jm2701", DZ_DIRECTION_SHORT);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "jm2701", dztrader::Direction::Short);
     ASSERT_TRUE(pos.has_value());
     const double expected = 21543.0 / 14.0;
     EXPECT_DOUBLE_EQ(pos->price, expected);
@@ -1080,7 +1081,8 @@ TEST_F(TdPositionLifecycleTest, QueryMixedRowSplitsPositionAndOpenCostBySettleme
               3820);
 
     const auto frames = dztrader::test::read_frames(*reader_);
-    const auto pos = dztrader::test::last_position_frame(frames, "IF2506", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "IF2506", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_DOUBLE_EQ(pos->price, 3860.0);
     EXPECT_DOUBLE_EQ(pos->open_price, 3820.0);
@@ -1105,7 +1107,8 @@ TEST_F(TdPositionLifecycleTest, QueryShfeRowsKeepEachBucketsPositionAndOpenPrice
               3325);
 
     const auto frames = dztrader::test::read_frames(*reader_);
-    const auto pos = dztrader::test::last_position_frame(frames, "rb2510", DZ_DIRECTION_LONG);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "rb2510", dztrader::Direction::Long);
     ASSERT_TRUE(pos.has_value());
     EXPECT_DOUBLE_EQ(pos->price, 3425.0);
     EXPECT_DOUBLE_EQ(pos->open_price, 3325.0);
@@ -1131,7 +1134,8 @@ TEST_F(TdPositionLifecycleTest, PositionDetailPerLotLotsMatchKuaiqiAfterShfePart
     apply_cu2701_close_sequence();
     {
         const auto frames = dztrader::test::read_frames(*reader_);
-        const auto pos = dztrader::test::last_position_frame(frames, "cu2701", DZ_DIRECTION_SHORT);
+        const auto pos =
+            dztrader::test::last_position_frame(frames, "cu2701", dztrader::Direction::Short);
         ASSERT_TRUE(pos.has_value());
         EXPECT_EQ(pos->volume, 4);
         EXPECT_EQ(pos->today_volume, 1);
@@ -1149,7 +1153,8 @@ TEST_F(TdPositionLifecycleTest, PositionDetailPerLotLotsMatchKuaiqiAfterShfePart
     session_->on_rtn_trade(trade_row("cu2701", "T105", 1, 95700.0, "SHFE", THOST_FTDC_D_Sell));
     flush_persist();
     const auto frames = dztrader::test::read_frames(*reader_);
-    const auto pos = dztrader::test::last_position_frame(frames, "cu2701", DZ_DIRECTION_SHORT);
+    const auto pos =
+        dztrader::test::last_position_frame(frames, "cu2701", dztrader::Direction::Short);
     ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->volume, 5);
     EXPECT_EQ(pos->today_volume, 2);
@@ -1545,7 +1550,7 @@ TEST_F(TdPositionLifecycleTest, BaselineQueryFailureRetriesThenStopsWithErrorNot
     // 耗尽后: 一次 ERROR + popup 通知, 正文 = position_query_failed_message(code, reason, lockout)
     // (#790; 文案的逐字锁定在 td_account_session_pure_test, 这里只钉会话把该文案推给了 UI)。
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_EQ(notifications_.front().message,
               position_query_failed_message(TdFailureCode::PositionRejected,
@@ -1731,7 +1736,7 @@ TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
     const int position_request_id = backend().position_query_requests.back().request_id;
     ASSERT_GT(position_request_id, 0) << "premise: the position query must be in flight";
     ASSERT_EQ(notifications_.size(), 1u) << "premise: only the instruments-loaded INFO";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Info);
 
     OnTdRspErrorField rsp_error{};
     CThostFtdcRspInfoField info{};
@@ -1755,7 +1760,7 @@ TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
 // ============================================================================
 
 TEST_F(TdPositionLifecycleTest, SpreadPositionRowIsSkippedWhileLegRowIsKept) {
-    // 组合合约（CTP ProductClass='3' -> DZ_PRODUCT_SPREAD）的持仓行不入库、不推帧；
+    // 组合合约（CTP ProductClass='3' -> dztrader::ProductClass::Spread）的持仓行不入库、不推帧；
     // 单腿合约是普通期货合约，照常入库/推帧。这正是「盘后自动组合」在库里表现为
     // 「持仓比柜台少一行」的原因（DEBUG 日志留证）。
     register_instrument("SP m2501&m2505", "DCE", THOST_FTDC_PC_Combination);
@@ -1898,7 +1903,7 @@ TEST_F(TdPositionLifecycleTest, CrossDayTradeIsDiscardedAndRequestsLogout) {
     flush_persist();
 
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_[0].popup) << "forced logout is destructive: it must pop up";
     EXPECT_NE(notifications_[0].message.find("不一致"), std::string::npos)
         << notifications_[0].message;
@@ -1916,7 +1921,7 @@ TEST_F(TdPositionLifecycleTest, CrossDayOrderIsDiscardedAndRequestsLogout) {
     flush_persist();
 
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(session_->take_cross_day_logout_request());
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
     EXPECT_TRUE(read_frame_instruments().orders.empty()) << "rejected report must not be pushed";
@@ -2097,7 +2102,7 @@ TEST_F(TdPositionLifecycleTest, RuntimeFundRefreshFailureBacksOffAndNotifiesThro
     exhaust_one_round(100);
     EXPECT_EQ(sent_fund_queries().size(), 4u);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[0].level, dztrader::NotifyLevel::Error);
     EXPECT_FALSE(notifications_[0].popup) << "运行期刷新失败不得弹窗";
 
     // 5 分钟限频窗口内再次耗尽：不再通知（日志留证）。
@@ -2445,7 +2450,7 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmSendRejectionStopsAtFailedStage
     EXPECT_EQ(last_error->code, "settlement_rejected");
     EXPECT_EQ(last_error->error_id, 0) << "a send rejection is not a counter verdict";
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected settlement confirm send must be visible";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("发送结算单确认请求失败"), std::string::npos)
         << notifications_.front().message;
@@ -2479,7 +2484,7 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmFailureResponseStopsAtFailedSta
     EXPECT_EQ(last_error->code, "settlement_rejected");
     EXPECT_EQ(last_error->error_id, 3);
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     // 只比平台无关前缀，理由同 SettlementConfirmErrorResponseKeepsErrorCode（Windows 的
     // GBK→UTF-8 转换会把测试里的 UTF-8 中文字节变成 mojibake；Linux 不会）。
@@ -2544,7 +2549,7 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
         << "a counter rejection is not a timeout: the code must say rejected";
     EXPECT_EQ(last_error->error_id, 7) << "the counter error id must be preserved";
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
         << notifications_.front().message;
@@ -2654,7 +2659,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureStopsAtFailedStageAndNotif
     EXPECT_EQ(last_error->code, "instruments_rejected");
     EXPECT_EQ(last_error->error_id, 7);
     ASSERT_EQ(notifications_.size(), 1u) << "an instruments load failure must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("合约加载失败（柜台拒绝，错误码 7："),
               std::string::npos)
@@ -2794,7 +2799,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQuerySendRejectionStopsAtFailedStageAn
     EXPECT_EQ(last_error->code, "instruments_rejected");
     EXPECT_EQ(last_error->error_id, 0) << "a send rejection is not a counter verdict";
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected instrument query must be visible";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("发送合约查询请求失败（返回码 -2）"),
               std::string::npos)
@@ -2837,7 +2842,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQueryFlowControlStillArmsTheLoadWatchd
     ASSERT_TRUE(last_error.has_value());
     EXPECT_EQ(last_error->code, "instruments_timeout");
     ASSERT_EQ(notifications_.size(), 1u) << "the watchdog timeout must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
 }
 
@@ -2890,7 +2895,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentQueryErrorResponseStopsAtFailedStageAn
     EXPECT_EQ(last_error->code, "instruments_rejected");
     EXPECT_EQ(last_error->error_id, 7);
     ASSERT_EQ(notifications_.size(), 1u) << "an instrument error response must be visible";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("柜台返回错误，错误码 7："), std::string::npos)
         << notifications_.front().message;
@@ -2916,7 +2921,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadTimeoutFiresThroughTimerQueueAndN
     ASSERT_TRUE(last_error.has_value());
     EXPECT_EQ(last_error->code, "instruments_timeout");
     ASSERT_EQ(notifications_.size(), 1u) << "the instruments load timeout must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     // 正文里的秒数随实际配置 (测试缩成 0 秒), 证明文案拿的是同一个时长源.
     EXPECT_NE(notifications_.front().message.find("查询 0 秒未收到最后一批响应"), std::string::npos)
@@ -2955,9 +2960,10 @@ TEST_F(TdPositionLifecycleTest, NotifyThrowIsCaughtAndStateStillTransfers) {
     // notifications_ 不可抛.
     // #790: 超时路径不再通知 (两次超时 = 继续登录), 因此用**发送被拒**出口触发通知,
     // 该出口仍经 notify_settlement_confirm_failed → 弹窗 → notify_ 抛异常。
-    auto throwing_harness = make_bare_harness(
-        "acc_throw",
-        [](DzNotifyLevel, const std::string&, bool) { throw std::runtime_error("notify boom"); });
+    auto throwing_harness =
+        make_bare_harness("acc_throw", [](dztrader::NotifyLevel, const std::string&, bool) {
+            throw std::runtime_error("notify boom");
+        });
     AccountSession& throwing = throwing_harness->session();
     throwing.set_trading_day(kDay);
     throwing_harness->backend().settlement_confirm_return_code = -1;
@@ -3019,7 +3025,7 @@ TEST_F(TdPositionLifecycleTest, AuthRejectedStopsAtAuthFailedAndNotifies) {
     // 通知不再被丢弃 (AC: 各推出一条 ERROR 级通知)
     ASSERT_EQ(notifications_.size(), 1u)
         << "an auth rejection must reach the user (the whole point of #489)";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     // 文案逐字锁定在 td_account_session_pure_test; 这里钉会话确实推了这一条.
     EXPECT_NE(notifications_.front().message.find("认证失败（CTP:auth rejected）"),
@@ -3077,7 +3083,7 @@ TEST_F(TdPositionLifecycleTest, AuthTimeoutStopsAtAuthFailedAndNotifies) {
     EXPECT_EQ(last_error->error_id, 0) << "a timeout has no CTP error id";
     EXPECT_EQ(last_error->message, "10 秒内未收到柜台的认证响应");
     ASSERT_EQ(notifications_.size(), 1u) << "an auth timeout must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("认证超时（10 秒内未收到柜台的认证响应）"),
               std::string::npos)
@@ -3098,7 +3104,7 @@ TEST_F(TdPositionLifecycleTest, AuthTimeoutThroughRealTimerQueueFiresTheQueuedCa
     EXPECT_EQ(session_->state(), TdState::AuthFailed)
         << "the queued callback itself must move the state to the failure stage";
     ASSERT_EQ(notifications_.size(), 1u) << "the queued callback itself must notify";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     const auto& last_error = session_->state_machine().status().last_error;
     ASSERT_TRUE(last_error.has_value());
@@ -3241,7 +3247,7 @@ TEST_F(TdPositionLifecycleTest, LoginRejectedStopsAtLoginFailedAndNotifies) {
     EXPECT_EQ(last_error->error_id, 3);
     EXPECT_EQ(last_error->message, "CTP:wrong password");
     ASSERT_EQ(notifications_.size(), 1u) << "a login rejection must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("（CTP:wrong password）"), std::string::npos)
         << notifications_.front().message;
@@ -3318,7 +3324,7 @@ TEST_F(TdPositionLifecycleTest, LoginSendRejectedStopsAtLoginFailedAndNotifies) 
     EXPECT_EQ(last_error->error_id, 0) << "a send ret code is not a CTP error id";
     EXPECT_NE(last_error->message.find("返回码 -3"), std::string::npos) << last_error->message;
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected send must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(timer_queue_.empty())
         << "no login watchdog may be armed for a send that never went out";
 }
@@ -3340,7 +3346,7 @@ TEST_F(TdPositionLifecycleTest, LoginTimeoutStopsAtLoginFailedAndNotifies) {
     EXPECT_EQ(last_error->error_id, 0) << "a timeout has no CTP error id";
     EXPECT_EQ(last_error->message, "10 秒内未收到柜台的登录响应");
     ASSERT_EQ(notifications_.size(), 1u) << "a login timeout must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_NE(notifications_.front().message.find("交易登录超时（10 秒内未收到柜台的登录响应）"),
               std::string::npos)
         << notifications_.front().message;
@@ -3359,7 +3365,7 @@ TEST_F(TdPositionLifecycleTest, LoginTimeoutThroughRealTimerQueueFiresTheQueuedC
     EXPECT_EQ(session_->state(), TdState::LoginFailed)
         << "the queued callback itself must move the state to the failure stage";
     ASSERT_EQ(notifications_.size(), 1u) << "the queued callback itself must notify";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     const auto& last_error = session_->state_machine().status().last_error;
     ASSERT_TRUE(last_error.has_value());
     EXPECT_EQ(last_error->code, "login_timeout");
@@ -3440,7 +3446,7 @@ TEST_F(TdPositionLifecycleTest, LoginFailedDoesNotRollBackToAuthenticated) {
     EXPECT_NE(session_->state(), TdState::Authenticated);
     EXPECT_EQ(session_->state_machine().status().progress_current, 5)
         << "progress must stay at the failed stage, not fall back to 4";
-    EXPECT_EQ(account_state_of(session_->state()), DZ_ACCOUNT_LOGGING_IN)
+    EXPECT_EQ(account_state_of(session_->state()), dztrader::AccountState::LoggingIn)
         << "a failure stage belongs to 'logging in' for the strategy-facing triple state";
 }
 
@@ -3520,13 +3526,13 @@ TEST_F(TdPositionLifecycleTest, ConnectTimeoutStaysIdleAndWritesConnectTimeoutCo
     // 例外本身: 不进失败态, 回 Idle (Offline 三态, 唯一允许直接发起登录的端点)
     EXPECT_EQ(session_->state(), TdState::Idle);
     EXPECT_EQ(session_->state_machine().status().progress_current, 0);
-    EXPECT_EQ(account_state_of(session_->state()), DZ_ACCOUNT_OFFLINE)
+    EXPECT_EQ(account_state_of(session_->state()), dztrader::AccountState::Offline)
         << "a failure stage here would report 'logging in' for a front that never connected";
     // 三态推送必须真的发出: 连接超时是唯一不经 TdApi dispatch 的直调点, 少了这一次
     // 策略侧/master 的 ACCOUNT_STATUS 就停在 LoggingIn (契约 account-status)。
     ASSERT_EQ(pushed_account_states_.size(), 1u)
         << "the connect timeout must push the triple state itself";
-    EXPECT_EQ(pushed_account_states_.front(), DZ_ACCOUNT_OFFLINE);
+    EXPECT_EQ(pushed_account_states_.front(), dztrader::AccountState::Offline);
     // 原因只能从 last_error 读
     const auto& last_error = session_->state_machine().status().last_error;
     ASSERT_TRUE(last_error.has_value());
@@ -3536,7 +3542,7 @@ TEST_F(TdPositionLifecycleTest, ConnectTimeoutStaysIdleAndWritesConnectTimeoutCo
     // 通知照推, 且正文说「可直接重新登录」而不是链内失败那句「本次登录不再重试,
     // 下一个登录时刻自动恢复」—— 连接超时回未登录, 用户可以直接重发, 不必等排程。
     ASSERT_EQ(notifications_.size(), 1u) << "a connect timeout must reach the user";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Error);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("交易连接超时（30 秒内未连接上前置）"),
               std::string::npos)
@@ -3624,7 +3630,7 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     // 登录成功 = 第一条消息，且此刻只有这一条。
     ASSERT_EQ(session_->state(), TdState::Confirming);
     ASSERT_EQ(notifications_.size(), 1u) << "login success must be exactly one message";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_.front().message, "账户 主力账户 登录成功")
         << "display name must be account_name (trimmed) when set";
     EXPECT_FALSE(notifications_.front().popup)
@@ -3659,7 +3665,7 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
 
     // 合约查询收口 INFO：N = 内存合约表条数（本用例 1 条）；不承诺「已写入」。
     ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].level, dztrader::NotifyLevel::Info);
     EXPECT_EQ(notifications_[1].message, "账户 主力账户 查询到 1 个合约");
     EXPECT_EQ(notifications_[1].message.find("已写入"), std::string::npos)
         << notifications_[1].message;
@@ -3709,7 +3715,7 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     EXPECT_EQ(notifications_.size(), 2u)
         << "the ready transition must not emit a second, near-duplicate INFO";
     for (const auto& note : notifications_) {
-        EXPECT_EQ(note.level, DZ_NOTIFY_INFO);
+        EXPECT_EQ(note.level, dztrader::NotifyLevel::Info);
         EXPECT_FALSE(note.popup);
         EXPECT_EQ(note.message.find("交易就绪"), std::string::npos) << note.message;
     }
@@ -3818,7 +3824,7 @@ TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWit
     // 除此之外不得有任何 ERROR。
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& note = notifications_.back();
-    EXPECT_EQ(note.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(note.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(note.popup);
     EXPECT_EQ(note.message, "结算单查询失败，不影响登录");
     // 查询失败不落库。
@@ -3861,7 +3867,7 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     // #792：合约收口 INFO 需要 `sync_instruments=true`，本链未开 → 只有结算单 WARN。
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_.back().level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(notifications_.back().popup);
     EXPECT_EQ(notifications_.back().message, "结算单查询失败，不影响登录");
     // #933：Ready 翻转排定转账流水首查 wake；结算单看门狗自身必须已撤掉
@@ -3879,7 +3885,7 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 // ============================================================================
 // AC(#1171 / ADR 0093): 柜台/交易所下单拒单一律通知 + 常驻 toast（4 路接线）
 //
-// #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI；ADR 0093 起下单拒单一律 WARNING +
+// #522 把 CTP 拒单接入 dztrader::FRAME_NOTIFY_UI；ADR 0093 起下单拒单一律 WARNING +
 // popup=true（消息中心 + 常驻 toast），不按错误码/文本区分；撤单被拒维持 popup=false
 // 只进消息中心。下单被拒正文以「下单被拒：」开头，纯 prose，含账户展示名、可得的合约与
 // 订单引用、CTP ErrorID 与 ErrorMsg 原文；撤单被拒正文保持「撤单被拒：{OrderRef} 错误码…」。
@@ -3942,7 +3948,7 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesWithDisplayNameAndPop
 
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected order must reach the message center";
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN) << "a single rejection is not a system failure";
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn) << "a single rejection is not a system failure";
     EXPECT_TRUE(n.popup) << "CTP order rejections must always pop up (ADR 0093 decision 1)";
     // 正文带账户展示名、合约、订单引用与 CTP 原始码/原文（纯 prose，无日志 k=v）。
     EXPECT_EQ(n.message,
@@ -3952,9 +3958,9 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesWithDisplayNameAndPop
         << "notification body must be prose, not a log line: " << n.message;
 
     // 拒单仍要落成 REJECTED 委托（通知是**附加**通道，不是替代写路径）。
-    EXPECT_EQ(
-        scalar_int("SELECT COUNT(*) FROM orders WHERE status=" + std::to_string(DZ_ORDER_REJECTED)),
-        1);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status=" +
+                         std::to_string(static_cast<int>(dztrader::OrderStatus::Rejected))),
+              1);
 }
 
 TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesWithFallbackNameAndPopup) {
@@ -3974,7 +3980,7 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesWithFallbackNam
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     // 未设置展示名 → 回落账户 ID。
     EXPECT_EQ(n.message,
@@ -3997,7 +4003,7 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesWithoutPopup) {
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(n.popup);
     EXPECT_NE(n.message.find("撤单被拒"), std::string::npos) << n.message;
     EXPECT_NE(n.message.find("25"), std::string::npos) << n.message;
@@ -4019,7 +4025,7 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesWithoutPopup) {
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_FALSE(n.popup);
     EXPECT_NE(n.message.find("撤单被拒"), std::string::npos) << n.message;
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
@@ -4037,7 +4043,7 @@ TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionStillNotifiesWithoutOrde
 
     ASSERT_EQ(notifications_.size(), 1u) << "an unmapped OrderRef must still notify";
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message,
               "下单被拒：账户 acc1 合约 cu2412 订单引用 000000009999 错误码 30："
@@ -4060,7 +4066,7 @@ TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectAlsoPopsUp) {
     flush_persist();
 
     ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_.front().level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(notifications_.front().popup)
         << "ordinary rejections must pop up too (no error-code classification, ADR 0093)";
     EXPECT_EQ(notifications_.front().message,
@@ -4079,7 +4085,7 @@ TEST_F(TdPositionLifecycleTest, OrderInsertRejectWithoutInputOrderStillNotifies)
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, "下单被拒：账户 acc1 错误码 50：missing input order");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
@@ -4095,7 +4101,7 @@ TEST_F(TdPositionLifecycleTest, ErrRtnOrderInsertRejectWithoutInputOrderStillNot
 
     ASSERT_EQ(notifications_.size(), 1u);
     const auto& n = notifications_.front();
-    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(n.level, dztrader::NotifyLevel::Warn);
     EXPECT_TRUE(n.popup);
     EXPECT_EQ(n.message, "下单被拒：账户 acc1 错误码 51：missing input order");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
@@ -4139,14 +4145,14 @@ TEST_F(TdPositionLifecycleTest, RestartDayLoadRebuildsFreezeForEveryLeg) {
     {
         nlohmann::json legs = nlohmann::json::array();
         for (const auto& [ref, sys_id, effect, volume] :
-             std::vector<std::tuple<const char*, const char*, DzPositionEffect, int32_t>>{
-                 {"000000000401", "    900401", DZ_POSITION_EFFECT_CLOSE, 3},
-                 {"000000000402", "    900402", DZ_POSITION_EFFECT_CLOSE, 2}}) {
+             std::vector<std::tuple<const char*, const char*, dztrader::PositionEffect, int32_t>>{
+                 {"000000000401", "    900401", dztrader::PositionEffect::Close, 3},
+                 {"000000000402", "    900402", dztrader::PositionEffect::Close, 2}}) {
             nlohmann::json leg = nlohmann::json::object();
             leg[kOrderLegExtOrderRef] = ref;
             leg[kOrderLegExtOrderSysId] = sys_id;
             leg[kOrderLegExtPositionEffect] = static_cast<int>(effect);
-            leg[kOrderLegExtStatus] = static_cast<int>(DZ_ORDER_NOT_TRADED);
+            leg[kOrderLegExtStatus] = static_cast<int>(dztrader::OrderStatus::NotTraded);
             leg[kOrderLegExtVolume] = volume;
             leg[kOrderLegExtVolumeTraded] = 0;
             legs.push_back(std::move(leg));
@@ -4168,8 +4174,8 @@ TEST_F(TdPositionLifecycleTest, RestartDayLoadRebuildsFreezeForEveryLeg) {
         s.bind(4, "strat1");
         s.bind(5, "IF2506");
         s.bind(6, "CFFEX");
-        s.bind(7, static_cast<int>(DZ_DIRECTION_SHORT));  // 平多
-        s.bind(8, static_cast<int>(DZ_ORDER_NOT_TRADED));
+        s.bind(7, static_cast<int>(dztrader::Direction::Short));  // 平多
+        s.bind(8, static_cast<int>(dztrader::OrderStatus::NotTraded));
         s.bind(9, 5);  // 父单原始委托量
         s.bind(10, 0);
         s.bind(11, static_cast<int64_t>(1));
@@ -4778,11 +4784,11 @@ TEST_F(TdPositionLifecycleTest, LoginReplayFlushesOrderBeforeReadyAndRepushUsesR
 
     // (a) 返回 Ready 时 ORDER_REPORT 帧已经写出且 seq > 0（不额外调 flush_pending_..._for_test）。
     const auto login_frames = dztrader::test::read_frames(*reader_);
-    std::optional<DzOrderReport> order_frame;
+    std::optional<dztrader::OrderReport> order_frame;
     for (const auto& frame : login_frames) {
         const shm::FrameView view{frame.get()};
-        if (view.type() == DZ_FRAME_ORDER_REPORT) {
-            order_frame = view.payload<DzOrderReport>();
+        if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+            order_frame = view.payload<dztrader::OrderReport>();
         }
     }
     ASSERT_TRUE(order_frame.has_value())
@@ -4799,11 +4805,11 @@ TEST_F(TdPositionLifecycleTest, LoginReplayFlushesOrderBeforeReadyAndRepushUsesR
     // (c) 登录末尾重推拿到的委托帧 seq == DB seq 且 > 0（旧实现为 0 / 无 DB 行）。
     session_->repush_last_records();
     const auto repush_frames = dztrader::test::read_frames(*reader_);
-    std::optional<DzOrderReport> repushed_order;
+    std::optional<dztrader::OrderReport> repushed_order;
     for (const auto& frame : repush_frames) {
         const shm::FrameView view{frame.get()};
-        if (view.type() == DZ_FRAME_ORDER_REPORT) {
-            repushed_order = view.payload<DzOrderReport>();
+        if (view.type() == dztrader::FRAME_ORDER_REPORT) {
+            repushed_order = view.payload<dztrader::OrderReport>();
         }
     }
     ASSERT_TRUE(repushed_order.has_value())
@@ -4817,8 +4823,8 @@ TEST_F(TdPositionLifecycleTest, CrossDayNotifyThrowIsCaughtAndLogoutStillRequest
     // 跨日登出通知改走安全通知出口：notify_ 抛异常只记日志，不穿透两个回报 handler，
     // 且登出请求仍被置位（两 handler 各自触发一次，中间取走标志）。
     int notify_attempts = 0;
-    auto throwing_harness =
-        make_bare_harness("acc_throw", [&notify_attempts](DzNotifyLevel, const std::string&, bool) {
+    auto throwing_harness = make_bare_harness(
+        "acc_throw", [&notify_attempts](dztrader::NotifyLevel, const std::string&, bool) {
             ++notify_attempts;
             throw std::runtime_error("notify boom");
         });

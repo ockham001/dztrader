@@ -19,7 +19,7 @@ namespace dztrader::db::internal {
 /// 版本表名（与 SQLite 侧 schema_version 同名同形状：version 主键 + applied_at 文本）
 inline constexpr std::string_view kMysqlSchemaVersionTable = "schema_version";
 
-/// ValueType -> MySQL 列类型文本；ValueType::Null 不支持（抛 DZ_EC_INVALID_PARAM）
+/// ValueType -> MySQL 列类型文本；ValueType::Null 不支持（抛 dztrader::ErrorCode::InvalidParam）
 [[nodiscard]] std::string_view mysql_column_type(ValueType type,
                                                  std::string_view column,
                                                  std::string_view collection);

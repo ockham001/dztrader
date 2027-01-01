@@ -3,7 +3,7 @@
 
 #include <gtest/gtest.h>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/notify_ui.h>
 #include <dztrader/shm/channel_meta.h>
@@ -71,7 +71,7 @@ nlohmann::json next_notify_payload(Reader& reader) {
         return {};
     }
     auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_NOTIFY_UI);
+    EXPECT_EQ(view.type(), dztrader::FRAME_NOTIFY_UI);
     // 无 instance_id 帧: 用 ext_payload 解析
     return nlohmann::json::parse(
         reinterpret_cast<const char*>(view.ext_payload()),
@@ -99,7 +99,7 @@ TEST_F(PlatformFrameWriterTest, NotifyUiPopupDefaultsToFalseForAllLevels) {
     notifier.error("e");
     notifier.warn("w");
     notifier.info("i");
-    notifier.notify(DZ_NOTIFY_INFO, "n");
+    notifier.notify(dztrader::NotifyLevel::Info, "n");
 
     for (const char* expected_message : {"e", "w", "i", "n"}) {
         const auto payload = next_notify_payload(*reader_);
@@ -131,26 +131,26 @@ TEST_F(PlatformFrameWriterTest, NotifyUiAccountIdEmittedWhenProvided) {
 
 // 测试 write_request_shutdown：空 payload 控制帧
 TEST_F(PlatformFrameWriterTest, WriteRequestShutdown) {
-    dztrader::platform::write_ext_inst_raw(*writer_, DZ_FRAME_SHUTDOWN, "dzmd_ctp");
+    dztrader::platform::write_ext_inst_raw(*writer_, dztrader::FRAME_SHUTDOWN, "dzmd_ctp");
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
     auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_SHUTDOWN);
+    EXPECT_EQ(view.type(), dztrader::FRAME_SHUTDOWN);
     EXPECT_STREQ(view.ext_inst_id(), "dzmd_ctp");  // 契约 process: 定向帧 instance_id = 目标进程名
 }
 
 // 测试 write_td_order_rpt：定长结构体帧
 TEST_F(PlatformFrameWriterTest, WriteTdOrderRpt) {
-    DzOrderReport rpt{};
+    dztrader::OrderReport rpt{};
     rpt.order_id = 12345;
-    dztrader::platform::write_struct(*writer_, DZ_FRAME_ORDER_REPORT, rpt);
+    dztrader::platform::write_struct(*writer_, dztrader::FRAME_ORDER_REPORT, rpt);
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
     auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
-    EXPECT_EQ(view.payload<DzOrderReport>().order_id, 12345u);
+    EXPECT_EQ(view.type(), dztrader::FRAME_ORDER_REPORT);
+    EXPECT_EQ(view.payload<dztrader::OrderReport>().order_id, 12345u);
 }
 
 // 测试 write_set_md_config：JSON obj 帧（fixture 用契约示例 op+params）
@@ -162,12 +162,13 @@ TEST_F(PlatformFrameWriterTest, WriteSetMdConfig) {
                             {"account_id", "00001"},
                             {"password", "123456"},
                             {"product_info", ""}}}};
-    dztrader::platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_MD_CONFIG, "dzmd_ctp", req);
+    dztrader::platform::write_ext_inst_json_obj(*writer_, dztrader::FRAME_SET_MD_CONFIG, "dzmd_ctp",
+                                                req);
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
     auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_SET_MD_CONFIG);
+    EXPECT_EQ(view.type(), dztrader::FRAME_SET_MD_CONFIG);
     EXPECT_STREQ(view.ext_inst_id(), "dzmd_ctp");
     const auto* data = reinterpret_cast<const char*>(view.ext_inst_payload());
     auto payload = nlohmann::json::parse(data, data + view.ext_inst_payload_size());
@@ -187,11 +188,11 @@ TEST_F(PlatformFrameWriterTest, WriteExtJsonNotifiesSubscriber) {
     ASSERT_TRUE(writer_->refresh_subscribers());
 
     nlohmann::json req = {{"action", "Start"}, {"target", "dzmd_ctp"}};
-    dztrader::platform::write_ext_json(*writer_, DZ_FRAME_REQUEST_PROCESS_CONTROL, req);
+    dztrader::platform::write_ext_json(*writer_, dztrader::FRAME_REQUEST_PROCESS_CONTROL, req);
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
-    EXPECT_EQ(dztrader::shm::FrameView(frame).type(), DZ_FRAME_REQUEST_PROCESS_CONTROL);
+    EXPECT_EQ(dztrader::shm::FrameView(frame).type(), dztrader::FRAME_REQUEST_PROCESS_CONTROL);
     // 修复前 notify 缺失, 此处 wait_for 超时返回 false
     EXPECT_TRUE(sem.wait_for(1000));
 }
@@ -205,11 +206,12 @@ TEST_F(PlatformFrameWriterTest, WriteExtInstJsonNotifiesSubscriber) {
     ASSERT_TRUE(writer_->refresh_subscribers());
 
     nlohmann::json req = {{"enabled", true}};
-    dztrader::platform::write_ext_inst_json(*writer_, DZ_FRAME_SET_AUTO_LOGIN, "dzmd_ctp", req);
+    dztrader::platform::write_ext_inst_json(*writer_, dztrader::FRAME_SET_AUTO_LOGIN, "dzmd_ctp",
+                                            req);
 
     auto* frame = reader_->next_frame();
     ASSERT_NE(frame, nullptr);
-    EXPECT_EQ(dztrader::shm::FrameView(frame).type(), DZ_FRAME_SET_AUTO_LOGIN);
+    EXPECT_EQ(dztrader::shm::FrameView(frame).type(), dztrader::FRAME_SET_AUTO_LOGIN);
     EXPECT_TRUE(sem.wait_for(1000));
 }
 

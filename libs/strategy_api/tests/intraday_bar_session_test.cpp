@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 /// @brief 多小节与夜盘：交易时段判定、休息/非交易时段丢弃、小节末端归属
@@ -151,18 +152,20 @@ TEST_F(IntradayBarSessionTest, NonTradingTimeTicksAreDroppedBeforeFirstBar) {
 
 TEST_F(IntradayBarSessionTest, SessionEndTickBelongsToPreviousBar) {
     struct SessionEndCase {
-        DzTime clock;      ///< 小节末端墙钟秒
-        int32_t end_tsec;  ///< 小节末端交易日内秒
+        dztrader::Time clock;  ///< 小节末端墙钟秒
+        int32_t end_tsec;      ///< 小节末端交易日内秒
     };
     const SessionEndCase cases[] = {
-        {15 * 3600, TSEC_15_00},           // 日盘 15:00:00 收盘
-        {2 * 3600 + 30 * 60, TSEC_02_30},  // 夜盘 02:30:00 收盘（下一小节为 09:30 早盘）
+        {dztrader::Time{15 * 3600}, TSEC_15_00},  // 日盘 15:00:00 收盘
+        {dztrader::Time{2 * 3600 + 30 * 60},
+         TSEC_02_30},  // 夜盘 02:30:00 收盘（下一小节为 09:30 早盘）
     };
     for (const SessionEndCase& session_end : cases) {
         SCOPED_TRACE(::testing::Message() << "clock=" << session_end.clock);
         RecordingSink sink;
         IntradayBarBuilder<RecordingSink> builder(table_, 60, sink);
-        builder.on_tick(make_tick(session_end.clock - 30, 100.0, 10, 1000.0, 7));  // 末端前 30 秒
+        builder.on_tick(
+            make_tick(session_end.clock.add_seconds(-30), 100.0, 10, 1000.0, 7));  // 末端前 30 秒
         builder.on_tick(make_tick(session_end.clock, 101.0, 12, 1212.0, 8));       // 小节末端
 
         EXPECT_EQ(builder.stats().out_of_session, 0U);
@@ -177,7 +180,8 @@ TEST_F(IntradayBarSessionTest, SessionEndTickBelongsToPreviousBar) {
         EXPECT_EQ(bar.volume, 12);  // 首笔 tick 的 bar 量额基准为 0
         EXPECT_FALSE(bar.is_final);
 
-        builder.on_tick(make_tick(session_end.clock + 1, 102.0, 13, 1326.0, 9));  // 末端后 1 秒
+        builder.on_tick(
+            make_tick(session_end.clock.add_seconds(1), 102.0, 13, 1326.0, 9));  // 末端后 1 秒
         EXPECT_EQ(builder.stats().out_of_session, 1U);
         EXPECT_EQ(count_events(sink, EventKind::Update), 2);
         EXPECT_EQ(builder.current_bar().last_tick_sec, session_end.end_tsec);

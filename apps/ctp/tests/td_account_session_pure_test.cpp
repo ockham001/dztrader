@@ -27,7 +27,7 @@ TEST(OrderRefMapTest, InsertAndFindByOrderRef) {
     OrderRefMap m;
     m.insert_by_order_ref("1", 100);
     EXPECT_EQ(m.size(), 1u);
-    const DzOrderId* p = m.find_by_order_ref("1");
+    const dztrader::OrderId* p = m.find_by_order_ref("1");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 100);
 }
@@ -64,7 +64,7 @@ TEST(OrderRefMapTest, NormalizeOrderRefInsertShortFindPadded) {
     m.insert_by_order_ref("1", 100);
     EXPECT_EQ(m.size(), 1u);
     // on_rtn_order 用 CTP 12 位补零格式查表, 应能找到
-    const DzOrderId* p = m.find_by_order_ref("000000000001");
+    const dztrader::OrderId* p = m.find_by_order_ref("000000000001");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 100);
     // 反向也成立
@@ -101,7 +101,7 @@ TEST(OrderRefMapTest, NonNumericOrderRefPassedThrough) {
     OrderRefMap m;
     m.insert_by_order_ref("EXT-1", 400);
     EXPECT_EQ(m.size(), 1u);
-    const DzOrderId* p = m.find_by_order_ref("EXT-1");
+    const dztrader::OrderId* p = m.find_by_order_ref("EXT-1");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 400);
     // 非数字串不会被当成数字补零后匹配
@@ -116,7 +116,7 @@ TEST(OrderRefMapTest, ThirteenDigitOrderRefNotTruncated) {
     OrderRefMap m;
     const std::string ref = "1234567890123";
     m.insert_by_order_ref(ref, 500);
-    const DzOrderId* p = m.find_by_order_ref(ref);
+    const dztrader::OrderId* p = m.find_by_order_ref(ref);
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 500);
     EXPECT_EQ(m.size(), 1u);
@@ -127,7 +127,7 @@ TEST(OrderRefMapTest, OrderRefBeyondStollRangePassedThrough) {
     OrderRefMap m;
     const std::string ref = "99999999999999999999";
     m.insert_by_order_ref(ref, 600);
-    const DzOrderId* p = m.find_by_order_ref(ref);
+    const dztrader::OrderId* p = m.find_by_order_ref(ref);
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 600);
     m.erase_by_order_ref(OrderRefMap::unknown_session(), ref);
@@ -163,10 +163,10 @@ TEST(OrderRefMapTest, SameOrderRefDifferentSessionsDoNotOverwrite) {
     m.insert_by_order_ref(session_a, "1", 100);
     m.insert_by_order_ref(session_b, "1", 200);
 
-    const DzOrderId* from_a = m.find_by_order_ref(session_a, "1");
+    const dztrader::OrderId* from_a = m.find_by_order_ref(session_a, "1");
     ASSERT_NE(from_a, nullptr) << "session A's entry must survive session B's insert";
     EXPECT_EQ(*from_a, 100);
-    const DzOrderId* from_b = m.find_by_order_ref(session_b, "1");
+    const dztrader::OrderId* from_b = m.find_by_order_ref(session_b, "1");
     ASSERT_NE(from_b, nullptr) << "session B's entry must be reachable on its own";
     EXPECT_EQ(*from_b, 200)
         << "a single-key map returns 100 here: the second insert overwrote the first";
@@ -183,20 +183,20 @@ TEST(OrderRefMapTest, ExactSessionBeatsSessionUnknownFallback) {
     m.insert_by_order_ref(exact, "2", 100);
     m.insert_by_order_ref("2", 999);  // 单参重载 = 两维皆 0 的会话未知档
 
-    const DzOrderId* hit = m.find_by_order_ref(exact, "2");
+    const dztrader::OrderId* hit = m.find_by_order_ref(exact, "2");
     ASSERT_NE(hit, nullptr);
     EXPECT_EQ(*hit, 100) << "the exact session entry must win over the unknown-session one";
 
     // 别的会话没有自己的条目 → 回落到未知档。这就是重启后 CTP 重放旧委托仍能命中原
     // order_id 的路径（#553 能力不得退化）。
-    const DzOrderId* fallback =
+    const dztrader::OrderId* fallback =
         m.find_by_order_ref(OrderRefMap::SessionKey{.front_id = 9, .session_id = 9999}, "2");
     ASSERT_NE(fallback, nullptr) << "an unrelated session must still reach the wildcard entry";
     EXPECT_EQ(*fallback, 999);
 
     // 无会话重载**只**查未知档（历史路径）：它看不到精确档的条目，否则「有没有会话坐标」
     // 这条区分就白设了。
-    const DzOrderId* by_ref_only = m.find_by_order_ref("2");
+    const dztrader::OrderId* by_ref_only = m.find_by_order_ref("2");
     ASSERT_NE(by_ref_only, nullptr);
     EXPECT_EQ(*by_ref_only, 999) << "the session-less overload must not see exact-session entries";
     // 精确档与未知档是两个键，互不覆盖 —— 单键实现下 size() 恒为 1。
@@ -222,7 +222,7 @@ TEST(OrderRefMapTest, CrossSessionReplayHitsItsOwnOrderId) {
     struct Case {
         OrderRefMap::SessionKey session;
         const char* ref;
-        DzOrderId want;
+        dztrader::OrderId want;
     };
     const Case cases[] = {
         {session_a, "000000000003", 1}, {session_a, "000000000004", 2},
@@ -232,7 +232,7 @@ TEST(OrderRefMapTest, CrossSessionReplayHitsItsOwnOrderId) {
     for (const Case& c : cases) {
         SCOPED_TRACE(
             std::format("session={}/{} ref={}", c.session.front_id, c.session.session_id, c.ref));
-        const DzOrderId* got = m.find_by_order_ref(c.session, c.ref);
+        const dztrader::OrderId* got = m.find_by_order_ref(c.session, c.ref);
         ASSERT_NE(got, nullptr) << "every session keeps its own ref " << c.ref;
         EXPECT_EQ(*got, c.want);
     }
@@ -251,7 +251,7 @@ TEST(OrderRefMapTest, CrossSessionReplayHitsItsOwnOrderId) {
     EXPECT_EQ(m.find_by_order_ref_unique("000000000003"), nullptr)
         << "two distinct order_ids for one ref is ambiguous, never pick one";
     // ref 5 只在会话 A 出现 → 唯一候选可以命中。
-    const DzOrderId* unique = m.find_by_order_ref_unique("000000000005");
+    const dztrader::OrderId* unique = m.find_by_order_ref_unique("000000000005");
     ASSERT_NE(unique, nullptr);
     EXPECT_EQ(*unique, 3);
 }
@@ -276,11 +276,11 @@ TEST(OrderRefMapTest, EraseByOrderRefIsScopedToItsSession) {
     EXPECT_EQ(m.size(), 2u) << "only the current session's entry for ref 7 may be removed";
     EXPECT_EQ(m.find_by_order_ref(session_b, "7"), nullptr)
         << "the failed leg's own registration must be gone";
-    const DzOrderId* peer = m.find_by_order_ref(session_a, "7");
+    const dztrader::OrderId* peer = m.find_by_order_ref(session_a, "7");
     ASSERT_NE(peer, nullptr) << "the peer session's legitimate order must survive the rollback";
     EXPECT_EQ(*peer, 100);
     // 判据是「(会话, 归一化 order_ref) 相等」而不是前缀匹配：ref 8 必须原样留着。
-    const DzOrderId* other = m.find_by_order_ref(session_b, "8");
+    const dztrader::OrderId* other = m.find_by_order_ref(session_b, "8");
     ASSERT_NE(other, nullptr) << "erasing ref 7 must not touch ref 8";
     EXPECT_EQ(*other, 300);
 }
@@ -307,10 +307,10 @@ TEST(OrderRefMapTest, OrderSysIdIndexLocatesAcrossSessions) {
     m.insert_order_sys_id("    004114", 100);
     m.insert_order_sys_id("    004121", 200);
 
-    const DzOrderId* a = m.find_by_order_sys_id("    004114");
+    const dztrader::OrderId* a = m.find_by_order_sys_id("    004114");
     ASSERT_NE(a, nullptr) << "session A's trade must resolve through its own counter id";
     EXPECT_EQ(*a, 100);
-    const DzOrderId* b = m.find_by_order_sys_id("    004121");
+    const dztrader::OrderId* b = m.find_by_order_sys_id("    004121");
     ASSERT_NE(b, nullptr) << "session B's trade must resolve through its own counter id";
     EXPECT_EQ(*b, 200);
     // 空串不是身份：未回报的 leg 都空，登记进去会让所有 leg 抢同一个键。
@@ -336,7 +336,7 @@ TEST(OrderRefMapTest, UniqueOrderRefFallbackRefusesWhenTwoSessionsDisagree) {
                                 "000000000005", 300);
     same_id.insert_by_order_ref(OrderRefMap::SessionKey{.front_id = 1, .session_id = 5678},
                                 "000000000005", 300);
-    const DzOrderId* same = same_id.find_by_order_ref_unique("000000000005");
+    const dztrader::OrderId* same = same_id.find_by_order_ref_unique("000000000005");
     ASSERT_NE(same, nullptr) << "the same order_id under several sessions is not ambiguous";
     EXPECT_EQ(*same, 300);
     // 未登记 → nullptr（调用方据此落外部单路径）。
@@ -344,7 +344,7 @@ TEST(OrderRefMapTest, UniqueOrderRefFallbackRefusesWhenTwoSessionsDisagree) {
 }
 
 // ============================================================================
-// strategy_id 映射 (DzOrderId -> 裸策略 ID, 回报回填用)
+// strategy_id 映射 (dztrader::OrderId -> 裸策略 ID, 回报回填用)
 // ============================================================================
 
 TEST(OrderRefMapTest, StrategyInsertAndFind) {
@@ -561,15 +561,15 @@ TEST(OrderRefMapTest, ClearAlsoClearsCancelContext) {
 
 TEST(OrderRefMapTest, ParentEffectRoundTripsForAutoOnly) {
     OrderRefMap m;
-    m.insert_parent_effect(100, DZ_POSITION_EFFECT_AUTO);
-    const DzPositionEffect* found = m.find_parent_effect(100);
+    m.insert_parent_effect(100, dztrader::PositionEffect::Auto);
+    const dztrader::PositionEffect* found = m.find_parent_effect(100);
     ASSERT_NE(found, nullptr) << "AUTO must be remembered as the parent effect";
-    EXPECT_EQ(*found, DZ_POSITION_EFFECT_AUTO);
+    EXPECT_EQ(*found, dztrader::PositionEffect::Auto);
 
     // 显式标志不登记：查不到 = 消费方保留回报原值（两条路径都正确）。
-    for (DzPositionEffect explicit_effect :
-         {DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE, DZ_POSITION_EFFECT_CLOSE_TODAY,
-          DZ_POSITION_EFFECT_CLOSE_YESTDAY}) {
+    for (dztrader::PositionEffect explicit_effect :
+         {dztrader::PositionEffect::Open, dztrader::PositionEffect::Close,
+          dztrader::PositionEffect::CloseToday, dztrader::PositionEffect::CloseYesterday}) {
         SCOPED_TRACE(static_cast<int>(explicit_effect));
         m.insert_parent_effect(200, explicit_effect);
         EXPECT_EQ(m.find_parent_effect(200), nullptr)
@@ -581,16 +581,16 @@ TEST(OrderRefMapTest, ParentEffectReRegistrationCanDowngradeToExplicit) {
     // 同一个 order_id 先当 AUTO 登记、后被显式标志覆盖：AUTO 条目必须被清掉，否则
     // 一条显式平仓回报会被错误地改写成 AUTO（真相表只剩一份，不能叠加）。
     OrderRefMap m;
-    m.insert_parent_effect(300, DZ_POSITION_EFFECT_AUTO);
+    m.insert_parent_effect(300, dztrader::PositionEffect::Auto);
     ASSERT_NE(m.find_parent_effect(300), nullptr);
-    m.insert_parent_effect(300, DZ_POSITION_EFFECT_CLOSE);
+    m.insert_parent_effect(300, dztrader::PositionEffect::Close);
     EXPECT_EQ(m.find_parent_effect(300), nullptr)
         << "re-registering as an explicit offset must drop the AUTO entry";
 }
 
 TEST(OrderRefMapTest, ClearAlsoClearsParentEffect) {
     OrderRefMap m;
-    m.insert_parent_effect(100, DZ_POSITION_EFFECT_AUTO);
+    m.insert_parent_effect(100, dztrader::PositionEffect::Auto);
     m.clear();
     EXPECT_EQ(m.find_parent_effect(100), nullptr);
 }
@@ -696,14 +696,14 @@ TEST(TradingDayUsableTest, AcceptsRealTradingDay) {
 }
 
 TEST(TradingDayUsableTest, RejectsParseFailureSentinel) {
-    // TdSpi::OnRspUserLogin 在 parse_ctp_date 返回 DZ_DATE_NA 时保留的哨兵.
-    // 判为不可用 = 调用方按登录失败处置 (对齐 md 的 LoginParseError), 不进 LoggedIn.
+    // TdSpi::OnRspUserLogin 在 parse_ctp_date 返回 dztrader::Date::INVALID.days_since_epoch()
+    // 时保留的哨兵. 判为不可用 = 调用方按登录失败处置 (对齐 md 的 LoginParseError), 不进 LoggedIn.
     EXPECT_FALSE(trading_day_usable(std::numeric_limits<int32_t>::min()));
 }
 
 TEST(TradingDayUsableTest, RejectsEpochDayCollidingWithNa) {
-    // 0 = DZ_DATE_NA; "19700101" 解析结果与哨兵重合, 业务上不存在 1970 年的真实交易日,
-    // 同样判为不可用 —— 否则登录会把整会话数据锚在纪元日.
+    // 0 = dztrader::Date::INVALID.days_since_epoch(); "19700101" 解析结果与哨兵重合, 业务上不存在
+    // 1970 年的真实交易日, 同样判为不可用 —— 否则登录会把整会话数据锚在纪元日.
     EXPECT_FALSE(trading_day_usable(0));
     EXPECT_FALSE(trading_day_usable(-1));
 }
@@ -1104,8 +1104,9 @@ TEST(ReportTradingDayVerdictTest, UnparsableForMalformedDay) {
 }
 
 TEST(ReportTradingDayVerdictTest, SessionUnknownTakesPrecedence) {
-    // 会话交易日未建立 (0 = DZ_DATE_NA, 负数 / INT32_MIN 哨兵): 无法自证, 先于报文内容判死.
-    // 即便报文本身合法/空, 结论都是 SessionUnknown (会话状态异常是更可操作的证据).
+    // 会话交易日未建立 (0 = dztrader::Date::INVALID.days_since_epoch(), 负数 / INT32_MIN 哨兵):
+    // 无法自证, 先于报文内容判死. 即便报文本身合法/空, 结论都是 SessionUnknown
+    // (会话状态异常是更可操作的证据).
     for (int32_t unknown : {0, -1, std::numeric_limits<int32_t>::min()}) {
         EXPECT_EQ(judge_report_trading_day(unknown, "20261009"),
                   ReportTradingDayVerdict::SessionUnknown);

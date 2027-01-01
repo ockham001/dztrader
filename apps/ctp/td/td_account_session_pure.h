@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <dztrader/data_type.h>  // DzOrderId
+#include <dztrader/types.h>  // dztrader::OrderId
 
 #include "td/td_state.h"  // TdFailureCode (认证失败码, 通知正文按它区分措辞)
 
@@ -62,7 +62,7 @@ struct CancelContext {
 /// 非数字 / 空串**原样返回**（外部单的 OrderRef 可能是任意字符串，强制补零会造出假键）。
 [[nodiscard]] std::string normalize_order_ref(const std::string& order_ref);
 
-/// order_ref -> DzOrderId 映射表 (设计 §9.3)
+/// order_ref -> dztrader::OrderId 映射表 (设计 §9.3)
 ///
 /// 线程模型: 仅主线程访问, 无锁
 /// 生命周期: 进程生命周期内累积, 不清空 (设计 §9.4 RESTART 重传去重)
@@ -95,20 +95,20 @@ public:
     /// 类内 `constexpr` 成员的初值，GCC 要求该初始化器在类结束前完整可用，会直接编译失败。）
     [[nodiscard]] static SessionKey unknown_session() noexcept { return SessionKey{}; }
 
-    /// 按 `order_ref` 查 DzOrderId, 未找到返回 nullptr（**只查**会话未知档）。
+    /// 按 `order_ref` 查 dztrader::OrderId, 未找到返回 nullptr（**只查**会话未知档）。
     ///
     /// 生产识别路径一律用带 `SessionKey` 的重载（回报自带会话字段，不带就分辨不出跨会话
     /// 同号）；本重载服务于测试与 `seed_order_ref_for_test` 注入。
-    const DzOrderId* find_by_order_ref(const std::string& order_ref) const;
+    const dztrader::OrderId* find_by_order_ref(const std::string& order_ref) const;
 
-    /// 按 `(会话, order_ref)` 查 DzOrderId；**先精确、后会话未知**。
+    /// 按 `(会话, order_ref)` 查 dztrader::OrderId；**先精确、后会话未知**。
     ///
     /// 供回报侧使用：回报自带 `FrontID`/`SessionID`，用它们构成精确键才有跨会话分辨力。
     /// 顺序是固定的：精确档永远压过未知档，因此新会话的同号委托不会被重启装载出来的旧条目
     /// 抢走（#810 要消的正是它）；而**旧会话的回放**（盘内重连后 CTP 重放上一会话的委托）在
     /// 历史行（无会话坐标）落未知档时，仍然命中同一个 `order_id`（#553 能力不退化）。
-    const DzOrderId* find_by_order_ref(const SessionKey& session,
-                                       const std::string& order_ref) const;
+    const dztrader::OrderId* find_by_order_ref(const SessionKey& session,
+                                               const std::string& order_ref) const;
 
     /// 按 `(会话, order_ref)` 登记（精确档）。
     ///
@@ -116,12 +116,12 @@ public:
     /// 登记进「会话未知」档（登录日装载的路径：库里的行没有会话坐标）。
     void insert_by_order_ref(const SessionKey& session,
                              const std::string& order_ref,
-                             DzOrderId order_id);
+                             dztrader::OrderId order_id);
 
     /// 按 `order_ref` 登记进**会话未知**档（等价于传 `unknown_session()`）。
     ///
     /// 唯一的非测试调用方是 `seed_order_ref_for_test`（测试注入口）；生产登记一律带会话。
-    void insert_by_order_ref(const std::string& order_ref, DzOrderId order_id);
+    void insert_by_order_ref(const std::string& order_ref, dztrader::OrderId order_id);
 
     /// 按 `(会话, order_ref)` 精确删除；`session` 为两维皆 0 时只删会话未知档。
     ///
@@ -131,17 +131,17 @@ public:
     /// 在重放时双双 miss 就被判成外部单，正是 #810 要消的错误。
     void erase_by_order_ref(const SessionKey& session, const std::string& order_ref);
 
-    /// 登记 `OrderSysID -> DzOrderId`（柜台分配的委托编号，**跨会话唯一**）。
+    /// 登记 `OrderSysID -> dztrader::OrderId`（柜台分配的委托编号，**跨会话唯一**）。
     ///
     /// 存在的唯一理由：`CThostFtdcTradeField` **没有** `FrontID`/`SessionID` 字段，成交回报
     /// 无法用 `(会话, OrderRef)` 定位。改按会话建键之后，若成交只能靠 `OrderRef` 查，盘内重连
     /// 后「上一会话发出、仍在飞的委托」的成交就查不到自己的 `order_id`（会被当成外部单，
     /// 归属写成 `/external` 且挂到新 id 上）。`OrderSysID` 是交易所侧的唯一编号，与会话无关，
     /// 正是这条路径需要的判据。空串不登记（回报未到时没有编号）。
-    void insert_order_sys_id(const std::string& order_sys_id, DzOrderId order_id);
+    void insert_order_sys_id(const std::string& order_sys_id, dztrader::OrderId order_id);
 
-    /// 按 `OrderSysID` 反查 `DzOrderId`；未登记 / 空串返回 nullptr。
-    const DzOrderId* find_by_order_sys_id(const std::string& order_sys_id) const;
+    /// 按 `OrderSysID` 反查 `dztrader::OrderId`；未登记 / 空串返回 nullptr。
+    const dztrader::OrderId* find_by_order_sys_id(const std::string& order_sys_id) const;
 
     /// 跨**全部会话**按 `OrderRef` 反查，仅在该 ref 只对应**唯一一个** `order_id` 时命中。
     ///
@@ -157,19 +157,19 @@ public:
     /// 因此不在 30μs 核心路径的常驻面（AGENTS §二.7）。若后续实测发现它在高频成交下可观测：
     /// 收敛方向是把「唯一性」做成 O(1) 维护的结构（`ref -> 首个 order_id` + `ref -> 冲突标记`，
     /// 在 `insert_by_order_ref` 时增量维护），而不是继续扫表。
-    const DzOrderId* find_by_order_ref_unique(const std::string& order_ref) const;
+    const dztrader::OrderId* find_by_order_ref_unique(const std::string& order_ref) const;
 
-    /// 按 DzOrderId 查该父单**全部 leg** 的撤单上下文 (登记顺序 = 发单顺序); 未登记返回
+    /// 按 dztrader::OrderId 查该父单**全部 leg** 的撤单上下文 (登记顺序 = 发单顺序); 未登记返回
     /// nullptr。
     ///
     /// 返回整个 vector 而不是单条：AUTO 拆单后一个父单有 N 条 leg，撤单要对每个未终态
     /// leg 各发一次请求（#583）。空 vector 不会出现 —— 条目只在登记 leg 时创建。
-    const std::vector<CancelContext>* find_cancel_contexts(DzOrderId order_id) const;
-    /// 按 DzOrderId + `OrderRef` 查**单条 leg** 的撤单上下文; 未找到返回 nullptr。
+    const std::vector<CancelContext>* find_cancel_contexts(dztrader::OrderId order_id) const;
+    /// 按 dztrader::OrderId + `OrderRef` 查**单条 leg** 的撤单上下文; 未找到返回 nullptr。
     ///
     /// `order_ref` 内部归一化为 12 位补零形态后匹配（与 `ref_to_id_` 同口径），调用方传
     /// `"1"` 或 `"000000000001"` 均可。
-    const CancelContext* find_cancel_context(DzOrderId order_id,
+    const CancelContext* find_cancel_context(dztrader::OrderId order_id,
                                              const std::string& order_ref) const;
 
     /// C4/#583: 登记**一条 leg** 的撤单上下文 (place_order 每条 leg 发送成功后 /
@@ -177,22 +177,22 @@ public:
     ///
     /// 键 = (父单 `order_id`, 归一化 `order_ref`)：同父单可挂 N 条 leg，互不覆盖；
     /// 同一 `order_ref` 重复登记只更新该 leg（重连重发同一 leg 的场景）。
-    void insert_cancel_context(DzOrderId order_id, const CancelContext& ctx);
+    void insert_cancel_context(dztrader::OrderId order_id, const CancelContext& ctx);
     /// C4/#583: 用柜台回报里的定位字段更新**该 leg** 的 CancelContext (on_rtn_order 调用)。
     ///
     /// 按回报的 `OrderRef` 找到对应 leg；找不到（该 leg 未登记）时 no-op。外部单与本地单同
     /// 路径（#788）：首条回报由 `insert_cancel_context` 登记，后续回报经本函数刷新。
     /// 只覆盖非空串 / 非 0 字段: CTP 早期回报可能缺字段, 空值不得擦掉已登记的有效值.
-    void update_cancel_context(DzOrderId order_id, const CancelContext& from_report);
+    void update_cancel_context(dztrader::OrderId order_id, const CancelContext& from_report);
 
-    /// 登记 DzOrderId -> 裸策略 ID (place_order 时记录, 回报回填 strategy_id 用)
-    void insert_strategy(DzOrderId order_id, const std::string& strategy_id);
-    /// 按 DzOrderId 查策略 ID, 未登记返回 nullptr（外部单首条回报不登记策略；
+    /// 登记 dztrader::OrderId -> 裸策略 ID (place_order 时记录, 回报回填 strategy_id 用)
+    void insert_strategy(dztrader::OrderId order_id, const std::string& strategy_id);
+    /// 按 dztrader::OrderId 查策略 ID, 未登记返回 nullptr（外部单首条回报不登记策略；
     /// 登录日装载恢复的行会带 `/external`）。
-    const std::string* find_strategy(DzOrderId order_id) const;
-    void erase_strategy(DzOrderId order_id);
+    const std::string* find_strategy(dztrader::OrderId order_id) const;
+    void erase_strategy(dztrader::OrderId order_id);
 
-    /// 登记 DzOrderId -> **调用方传入的**开平标志（#580 父单语义，ADR 0069 Consequences）。
+    /// 登记 dztrader::OrderId -> **调用方传入的**开平标志（#580 父单语义，ADR 0069 Consequences）。
     ///
     /// 为什么需要单独一张表：柜台回报（`to_order_record` / `map_input_order_enums`）只能看到
     /// 那个 leg 的真实开平（`Open` / `CloseYesterday` / ...），而策略侧看到的是**父单**——
@@ -202,11 +202,11 @@ public:
     ///
     /// **只在 `position_effect == AUTO` 时登记**：显式标志的父单与 leg 开平本来就相同，
     /// 多存一份只会让「哪份是真相」产生歧义。
-    void insert_parent_effect(DzOrderId order_id, DzPositionEffect effect);
-    /// 按 DzOrderId 查调用方传入的开平标志；未登记（显式标志 / 外部单）返回 nullptr。
-    const DzPositionEffect* find_parent_effect(DzOrderId order_id) const;
+    void insert_parent_effect(dztrader::OrderId order_id, dztrader::PositionEffect effect);
+    /// 按 dztrader::OrderId 查调用方传入的开平标志；未登记（显式标志 / 外部单）返回 nullptr。
+    const dztrader::PositionEffect* find_parent_effect(dztrader::OrderId order_id) const;
     /// 撤掉父单开平登记（发单失败回滚用，与 insert_parent_effect 对称）。
-    void erase_parent_effect(DzOrderId order_id);
+    void erase_parent_effect(dztrader::OrderId order_id);
 
     /// 已登记条目数（按 `(会话, OrderRef)` 计）。
     ///
@@ -247,29 +247,30 @@ private:
         }
     };
 
-    /// `(会话, 归一化 OrderRef)` -> DzOrderId。**同一 `OrderRef` 在不同会话下是不同条目**
+    /// `(会话, 归一化 OrderRef)` -> dztrader::OrderId。**同一 `OrderRef` 在不同会话下是不同条目**
     /// （#810）。会话两维都为 0 的条目是「会话未知」档，只在精确档未命中时被查
     /// （`resolve_by_order_ref` 是这条顺序的唯一实现）。
-    std::unordered_map<RefKey, DzOrderId, RefKeyHash> ref_to_id_;
+    std::unordered_map<RefKey, dztrader::OrderId, RefKeyHash> ref_to_id_;
 
-    /// `OrderSysID` -> DzOrderId，供没有会话字段的成交回报定位（见 `insert_order_sys_id`）。
+    /// `OrderSysID` -> dztrader::OrderId，供没有会话字段的成交回报定位（见
+    /// `insert_order_sys_id`）。
     ///
     /// 生命周期与 `ref_to_id_` 一致：进程内累积、只在 `clear()` 时清空。发单失败回滚**不碰**
     /// 它——回滚的 leg 从未被柜台受理，也就没有 `OrderSysID` 可登。
-    std::unordered_map<std::string, DzOrderId> sys_id_to_id_;
+    std::unordered_map<std::string, dztrader::OrderId> sys_id_to_id_;
 
     /// 解析顺序的唯一实现：精确 → 会话未知 → 未命中。
-    const DzOrderId* resolve_by_order_ref(const SessionKey& session,
-                                          const std::string& order_ref) const;
+    const dztrader::OrderId* resolve_by_order_ref(const SessionKey& session,
+                                                  const std::string& order_ref) const;
 
-    /// C4/#583: DzOrderId -> 该父单**全部 leg** 的 CancelContext (按登记顺序).
+    /// C4/#583: dztrader::OrderId -> 该父单**全部 leg** 的 CancelContext (按登记顺序).
     /// 父单一槽装不下 N 条 leg: 单槽版本下 AUTO 拆 3 leg 只留得下最后一笔的定位,
     /// 撤单只能撤 1 个 leg（#583 修的就是它）。
-    std::unordered_map<DzOrderId, std::vector<CancelContext>> id_to_ctx_;
-    /// DzOrderId -> 裸策略 ID (回报回填 strategy_id; 未登记时无条目)
-    std::unordered_map<DzOrderId, std::string> id_to_strategy_;
-    /// DzOrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）
-    std::unordered_map<DzOrderId, DzPositionEffect> id_to_parent_effect_;
+    std::unordered_map<dztrader::OrderId, std::vector<CancelContext>> id_to_ctx_;
+    /// dztrader::OrderId -> 裸策略 ID (回报回填 strategy_id; 未登记时无条目)
+    std::unordered_map<dztrader::OrderId, std::string> id_to_strategy_;
+    /// dztrader::OrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）
+    std::unordered_map<dztrader::OrderId, dztrader::PositionEffect> id_to_parent_effect_;
 };
 
 /// OnRspError 路由结果 (ADR 0055 / #457): 通用错误按在途查询的 nRequestID 归位。
@@ -377,9 +378,10 @@ bool replay_external_only_alarm(bool in_replay,
 /// 无效日期、日切感知 (status 帧 date 变化) 失真 —— 与 md 的 LoginParseError 同口径:
 /// 判为登录失败, 不进 LoggedIn。
 /// @param days_since_epoch OnTdRspUserLoginField::days_since_epoch (SPI 线程解析结果)
-/// @return true = 有效交易日 (正数 DzDate); false = 解析失败或哨兵, 调用方应按登录失败处置。
-///   注意排除的不只是 INT32_MIN 哨兵: 0 (DZ_DATE_NA, 与 "19700101" 的解析结果重合)
-///   与全部负数同样判不可用, 因此实现是 `> 0` 而非仅比哨兵。
+/// @return true = 有效交易日 (正数 dztrader::Date); false = 解析失败或哨兵,
+/// 调用方应按登录失败处置。
+///   注意排除的不只是 INT32_MIN 哨兵: 0 (dztrader::Date::INVALID.days_since_epoch(), 与 "19700101"
+///   的解析结果重合) 与全部负数同样判不可用, 因此实现是 `> 0` 而非仅比哨兵。
 bool trading_day_usable(int32_t days_since_epoch) noexcept;
 
 /// 登录失败通知正文 (纯构造便于断言, #407 / #495 / #808).
@@ -785,7 +787,7 @@ private:
 [[nodiscard]] std::string order_failed_message(std::string_view display_name,
                                                std::string_view account_id,
                                                std::string_view instrument_id,
-                                               DzOrderId order_id,
+                                               dztrader::OrderId order_id,
                                                std::string_view order_ref,
                                                std::string_view reason);
 
@@ -811,7 +813,7 @@ enum class ReportTradingDayVerdict : uint8_t {
 ///
 /// 「无法解析」也判死而不是退回会话交易日: 日期字段变成垃圾说明数据模型已变, 此时继续用
 /// 会话交易日给记录盖日期, 比多登出一次更危险 (issue #423 拍板: 空串/非法/不相等一律登出).
-/// @param session_day 当前会话交易日 (DzDate 距纪元天数; 哨兵 / <=0 视为未建立)
+/// @param session_day 当前会话交易日 (dztrader::Date 距纪元天数; 哨兵 / <=0 视为未建立)
 /// @param report_day CTP 回报自带的 TradingDay (8 位 "YYYYMMDD"; 允许空 / nullptr)
 ReportTradingDayVerdict judge_report_trading_day(int32_t session_day,
                                                  const char* report_day) noexcept;
@@ -827,7 +829,7 @@ const char* report_trading_day_reason(ReportTradingDayVerdict verdict) noexcept;
 /// 登出是 WebUI 已有入口 (#409), 登出后由自动调度在下一个 `login_time` 重新登录
 /// (契约 td-data-sync §7 的代价口径).
 /// @param verdict judge_report_trading_day 的判定值 (只接受非 Match)
-/// @param session_day 会话交易日 (DzDate 距纪元天数; <=0 时文案不引用具体日期)
+/// @param session_day 会话交易日 (dztrader::Date 距纪元天数; <=0 时文案不引用具体日期)
 /// @param report_day 回报自带原始 TradingDay (可空)
 std::string cross_day_logout_message(ReportTradingDayVerdict verdict,
                                      int32_t session_day,

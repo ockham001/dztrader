@@ -216,7 +216,7 @@ export const tdApi = {
       `/api/td/trading_accounts${toTradingAccountsQueryString(query)}`),
   /**
    * 手动刷新单账户资金快照（契约 rest §2.9.11 / 契约 td-refresh）：写端点，
-   * fire-and-forget——200 `{ok:true}` 只表示 dzweb 已把 `DZ_FRAME_TD_REFRESH_REQ` 写入事件通道，
+   * fire-and-forget——200 `{ok:true}` 只表示 dzweb 已把 `FRAME_TD_REFRESH_REQ` 写入事件通道，
    * **不表示查询已完成**；生效信号 = 同账户 `td_trading_account` 新 `seq`（契约 webui-ws §5 第 15 条）。
    * 预检失败由服务端返回 404/409/503（带 `code` 的机器码；当前前端提示服务端 `error` 文案，
    * `code` 供后续按码定制提示，二者都在响应体里）。
@@ -226,7 +226,7 @@ export const tdApi = {
       `/api/td/trading_accounts/${encodeURIComponent(accountId)}/refresh`, {}),
   /**
    * 手动刷新**全部在线账户**资金快照（#738，契约 rest §2.9.11）：写端点，fire-and-forget——
-   * 200 响应只表示 dzweb 已把每个在线（Ready）账户的 `DZ_FRAME_TD_REFRESH_REQ` 写入事件通道，
+   * 200 响应只表示 dzweb 已把每个在线（Ready）账户的 `FRAME_TD_REFRESH_REQ` 写入事件通道，
    * **不表示查询已完成**（离线账户跳过，不报错）。响应计数见 {@link TdRefreshAllResponse}。
    *
    * 前端调用义务（契约 §2.9.11 约束段）：**不聚合 pending、不自动重拉**——生效信号是各账户
@@ -237,7 +237,7 @@ export const tdApi = {
     api.post<TdRefreshAllResponse>('/api/td/trading_accounts/refresh_all', {}),
   /**
    * 手工下单（契约 rest §2.9.12，admin）：写端点，fire-and-forget——200 `{ok:true, order_id}`
-   * 只表示 dzweb 已把 `DZ_FRAME_TD_ORDER_REQ` 写入事件通道，**不代表柜台已接受**。
+   * 只表示 dzweb 已把 `FRAME_TD_ORDER_REQ` 写入事件通道，**不代表柜台已接受**。
    * 生效信号 = 同 `order_id` 的 WS `td_order_report`（契约 webui-ws §5 第 17 条：
    * 前端据此 `order_id` 设 pending，回报到达或超时后退出等待，超时不得判定为失败）。
    *
@@ -252,7 +252,7 @@ export const tdApi = {
     api.post<TdPlaceOrderResponse>('/api/td/orders', body),
   /**
    * 手工撤单（契约 rest §2.9.13，admin）：写端点，fire-and-forget——200 `{ok:true}` 只表示
-   * dzweb 已把 `DZ_FRAME_TD_ORDER_CANCEL_REQ` 写入事件通道，**不代表柜台已接受撤单**。
+   * dzweb 已把 `FRAME_TD_ORDER_CANCEL_REQ` 写入事件通道，**不代表柜台已接受撤单**。
    *
    * 与下单端点（§2.9.12）的三处差异：
    * - `order_id` 走**路径**，是**既有**平台编号（撤单不分配新编号）；
@@ -390,7 +390,7 @@ export const tdApi = {
     api.del<TdWriteOkResponse>(`/api/td/accounts/${encodeURIComponent(accountId)}`),
 
   /**
-   * 修改交易账户密码（契约 rest §2.9.18，admin）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`，
+   * 修改交易账户密码（契约 rest §2.9.18，admin）：写 `FRAME_TD_PASSWORD_UPDATE_REQ`，
    * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台结果；柜台结果经 WS
    * `td_password_update_rsp` 按 `account_id + request_id` 异步到达（契约 webui-ws §2.2/§5 第 21 条）。
    *
@@ -404,7 +404,7 @@ export const tdApi = {
       `/api/td/accounts/${encodeURIComponent(accountId)}/password`, body),
 
   /**
-   * 交易账户出入金（#932，契约 rest §2.9.19，admin）：写 `DZ_FRAME_TD_TRANSFER_REQ`，
+   * 交易账户出入金（#932，契约 rest §2.9.19，admin）：写 `FRAME_TD_TRANSFER_REQ`，
    * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
    * `td_transfer_rsp`（即时失败/拒绝，仅 `error_id != 0`）与 `td_transfer_rtn`（银行最终结果）
    * 按 `account_id + request_id` 异步到达（契约 webui-ws §2.2/§5 第 22 条）。
@@ -418,7 +418,7 @@ export const tdApi = {
       `/api/td/accounts/${encodeURIComponent(accountId)}/transfer`, body),
 
   /**
-   * 查询银行余额（#934，契约 rest §2.9.21，admin）：写 `DZ_FRAME_TD_BANK_BALANCE_REQ`，
+   * 查询银行余额（#934，契约 rest §2.9.21，admin）：写 `FRAME_TD_BANK_BALANCE_REQ`，
    * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
    * `td_bank_balance_rsp` 按 `account_id + request_id` 异步到达（契约 webui-ws §5）。
    * 每账户同时仅允许一笔在途，已有在途返回 409 `bank_balance_busy`。

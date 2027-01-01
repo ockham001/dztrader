@@ -1,10 +1,11 @@
 #ifndef DZTRADER_PLATFORM_TD_ACCOUNT_OPS_H_
 #define DZTRADER_PLATFORM_TD_ACCOUNT_OPS_H_
 
-// 出入金、改密与银行余额查询 payload（帧 DZ_FRAME_TD_TRANSFER_REQ / DZ_FRAME_TD_TRANSFER_RSP /
-// DZ_FRAME_TD_TRANSFER_RTN / DZ_FRAME_TD_PASSWORD_UPDATE_REQ / DZ_FRAME_TD_PASSWORD_UPDATE_RSP /
-// DZ_FRAME_TD_BANK_BALANCE_REQ / DZ_FRAME_TD_BANK_BALANCE_RSP，契约 td-account-ops）:
-// 七帧均为无 instance_id 的 DzExtFrameHeader JSON ext 帧，事件通道广播，接收方按 payload
+// 出入金、改密与银行余额查询 payload（帧 dztrader::FRAME_TD_TRANSFER_REQ /
+// dztrader::FRAME_TD_TRANSFER_RSP / dztrader::FRAME_TD_TRANSFER_RTN /
+// dztrader::FRAME_TD_PASSWORD_UPDATE_REQ / dztrader::FRAME_TD_PASSWORD_UPDATE_RSP /
+// dztrader::FRAME_TD_BANK_BALANCE_REQ / dztrader::FRAME_TD_BANK_BALANCE_RSP，契约 td-account-ops）:
+// 七帧均为无 instance_id 的 dztrader::ExtFrameHeader JSON ext 帧，事件通道广播，接收方按 payload
 // account_id 过滤。
 //
 // 字段 schema 的真相源是契约 td-account-ops；改动必须同步契约与
@@ -27,7 +28,7 @@ namespace dztrader::platform {
 /// `trade_code` 只允许 `"202001"`（入金，银行→期货）与 `"202002"`（出金，期货→银行）；
 /// 旧 `"204002"`（银行余额查询）已从转账协议删除（ADR 0087 决策 3；独立余额查询帧在
 /// #934 落地）。`request_id` 为 dzweb 分配的正整数（int32），RSP/RTN 原样回填。
-struct DzTransferReq {
+struct TransferReq {
     /// 目标交易账户 ID（必填）
     std::string account_id;
     /// CTP 交易代码（必填）: "202001"=银行→期货, "202002"=期货→银行
@@ -49,7 +50,7 @@ struct DzTransferReq {
     /// 请求追踪 ID（必填，正整数；RSP/RTN 原样回填）
     int32_t request_id = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzTransferReq,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(TransferReq,
                                                 account_id,
                                                 trade_code,
                                                 bank_id,
@@ -62,14 +63,14 @@ struct DzTransferReq {
                                                 request_id)
 };
 
-/// 出入金响应：DZ_FRAME_TD_TRANSFER_RSP（即时失败/拒绝通道，OnRsp/OnErrRtn/td 本地拒绝）
-/// 与 DZ_FRAME_TD_TRANSFER_RTN（OnRtn 银行权威最终结果）共用本 schema。
+/// 出入金响应：dztrader::FRAME_TD_TRANSFER_RSP（即时失败/拒绝通道，OnRsp/OnErrRtn/td 本地拒绝）
+/// 与 dztrader::FRAME_TD_TRANSFER_RTN（OnRtn 银行权威最终结果）共用本 schema。
 ///
 /// 语义（ADR 0087 决策 1）：RSP 只在 `error_id != 0` 时写（成功不写 RSP）；RTN 是银行最终
 /// 结果，`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，其余 `error_id == 0`
 /// 视为成功。旧 `bank_balance` 字段已删除（ADR 0087 决策 3；银行余额查询另立独立帧）。
 /// `request_id` 回填请求的平台编号；无法唯一关联时为 0（不误清前端 pending）。
-struct DzTransferRsp {
+struct TransferRsp {
     /// 目标交易账户 ID
     std::string account_id;
     /// 原样回填请求的平台追踪 ID（正整数；无法关联时为 0）
@@ -87,7 +88,7 @@ struct DzTransferRsp {
     /// 距午夜秒数；-1=CTP TradeTime 缺失/非法，0=午夜
     int32_t time = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzTransferRsp,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(TransferRsp,
                                                 account_id,
                                                 request_id,
                                                 trade_code,
@@ -103,7 +104,7 @@ struct DzTransferRsp {
 /// 契约 td-account-ops：`currency_id` 在 `password_type="A"` 时必填非空、在 `"U"` 时忽略
 /// （可缺省或空串）；`request_id` 为调用方追踪 ID（正整数），RSP 按 CTP `nRequestID`
 /// 映射回填同一值。敏感字段（旧/新密码）只经本帧在 SHM 内明文传输，禁止落日志/通知/WS/REST。
-struct DzPasswordUpdateReq {
+struct PasswordUpdateReq {
     /// 目标交易账户 ID（必填）
     std::string account_id;
     /// "U"=登录密码，"A"=资金密码（必填）
@@ -117,7 +118,7 @@ struct DzPasswordUpdateReq {
     /// 调用方追踪 ID（正整数；RSP 原样回填）
     int32_t request_id = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzPasswordUpdateReq,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(PasswordUpdateReq,
                                                 account_id,
                                                 password_type,
                                                 old_password,
@@ -128,7 +129,7 @@ struct DzPasswordUpdateReq {
 
 /// 修改密码响应（td → dzweb）；无异步 RTN，本 RSP 是改密结果的单次定音
 /// （`error_id==0` 成功、非 0 失败）；任何密码字段都不出现在 RSP 中（契约安全约束）。
-struct DzPasswordUpdateRsp {
+struct PasswordUpdateRsp {
     /// 目标交易账户 ID
     std::string account_id;
     /// 原样回传："U"=登录密码，"A"=资金密码
@@ -143,15 +144,16 @@ struct DzPasswordUpdateRsp {
     int32_t request_id = 0;
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
-        DzPasswordUpdateRsp, account_id, password_type, error_id, error_msg, time, request_id)
+        PasswordUpdateRsp, account_id, password_type, error_id, error_msg, time, request_id)
 };
 
-/// 银行余额查询请求（dzweb → td；帧 `DZ_FRAME_TD_BANK_BALANCE_REQ` = 1046，契约 td-account-ops）。
+/// 银行余额查询请求（dzweb → td；帧 `dztrader::FRAME_TD_BANK_BALANCE_REQ` = 1046，契约
+/// td-account-ops）。
 ///
 /// JSON key 顺序 = 字段声明顺序（GoldenJson 锁定）。`bank_password` / `future_password`
 /// 为敏感字段，只在 SHM 帧内明文传输；各进程禁止落日志 / REST / WS 回显。
 /// `currency_id` 可缺省，缺省/空串按 `"CNY"`；`cust_type` 可选（0=个人缺省，1=机构）。
-struct DzBankBalanceReq {
+struct BankBalanceReq {
     /// 请求追踪 ID（必填，正整数 1..INT32_MAX；RSP 原样回填）
     int32_t request_id = 0;
     /// 目标交易账户 ID（必填）
@@ -169,7 +171,7 @@ struct DzBankBalanceReq {
     /// 0=个人，1=机构
     int32_t cust_type = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzBankBalanceReq,
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(BankBalanceReq,
                                                 request_id,
                                                 account_id,
                                                 bank_id,
@@ -180,13 +182,13 @@ struct DzBankBalanceReq {
                                                 cust_type)
 };
 
-/// 银行余额查询响应（td → dzweb；帧 `DZ_FRAME_TD_BANK_BALANCE_RSP` = 1047）。
+/// 银行余额查询响应（td → dzweb；帧 `dztrader::FRAME_TD_BANK_BALANCE_RSP` = 1047）。
 ///
 /// 单次定音：同一请求只写一次本帧（成功来自 `OnRtnQueryBankBalanceByFuture` 的银行可用/可取
 /// 金额；`OnRsp*`/`OnErrRtn*` 错误与本地发送失败写非 0 `error_id` 的失败结果）。成功时
 /// `error_id == 0` 且两金额为数值；失败时两金额为 null 并给 `error_id`/`error_msg`。
 /// 任何密码字段都不出现在本结构中（契约安全约束）；`request_id` 无法唯一关联时为 0。
-struct DzBankBalanceRsp {
+struct BankBalanceRsp {
     /// 原样回填请求的平台追踪 ID（正整数；无法关联时为 0，不误清前端 pending）
     int32_t request_id = 0;
     /// 目标交易账户 ID
@@ -212,7 +214,7 @@ struct DzBankBalanceRsp {
 // 手写序列化（同 sysmon.h SysmonVolumeInfo 先例）：两金额字段为 number 或 null，
 // 不得省略；缺失字段/整体 null 解码回退默认值（与其它 WITH_DEFAULT 结构同口径），
 // 类型不符仍抛 type_error（handler 必须显式校验必填字段）。
-inline void to_json(nlohmann::json& j, const DzBankBalanceRsp& v) {
+inline void to_json(nlohmann::json& j, const BankBalanceRsp& v) {
     j = nlohmann::json{
         {"request_id", v.request_id},
         {"account_id", v.account_id},
@@ -229,8 +231,8 @@ inline void to_json(nlohmann::json& j, const DzBankBalanceRsp& v) {
     };
 }
 
-inline void from_json(const nlohmann::json& j, DzBankBalanceRsp& v) {
-    const DzBankBalanceRsp d{};
+inline void from_json(const nlohmann::json& j, BankBalanceRsp& v) {
+    const BankBalanceRsp d{};
     v.request_id = j.value("request_id", d.request_id);
     v.account_id = j.value("account_id", d.account_id);
     v.bank_id = j.value("bank_id", d.bank_id);

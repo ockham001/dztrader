@@ -4,12 +4,12 @@
 /**
  * @file logical_position_service.h
  * @brief 策略逻辑持仓本地镜像与启动全量同步屏障（#1124，契约 strategy
- *        「策略逻辑持仓镜像与同步」/「DZ_FRAME_SET_LOGICAL_POSITION」/
- *        「DZ_FRAME_RTN_LOGICAL_POSITIONS」）。
+ *        「策略逻辑持仓镜像与同步」/「dztrader::FRAME_SET_LOGICAL_POSITION」/
+ *        「dztrader::FRAME_RTN_LOGICAL_POSITIONS」）。
  *
  * dzweb 在事件监听中直接消费原始 `SET_LOGICAL_POSITION` basic 帧（与 master 共用
  * `platform::LogicalPositionStore` 纯逻辑状态机，不经 master 重播），按监听线程顺序
- * 投递 IO 线程应用；启动后先进入同步态，在收到 `DZ_FRAME_RTN_LOGICAL_POSITIONS`
+ * 投递 IO 线程应用；启动后先进入同步态，在收到 `dztrader::FRAME_RTN_LOGICAL_POSITIONS`
  * 全量帧前把增量按到达顺序缓冲而不生效，收到全量帧后整体替换镜像 + 按序重放 +
  * 退出同步态；等待超时每 5 秒重试既有 `QUERY_FULL_SNAPSHOT` 并继续缓冲。
  *
@@ -77,16 +77,16 @@ public:
     /// 未同步时按到达顺序缓冲，已同步时直接应用（覆盖/删除/通配清零由共享纯逻辑决定）。
     void on_set_logical_position(const platform::LogicalPositionEntry& entry);
 
-    /// 处理 `DZ_FRAME_RTN_LOGICAL_POSITIONS` 全量载荷：已同步则幂等忽略；未同步时
+    /// 处理 `dztrader::FRAME_RTN_LOGICAL_POSITIONS` 全量载荷：已同步则幂等忽略；未同步时
     /// 严格解析 → 整体替换镜像 → 按到达顺序重放缓冲 → 退出同步态 → 同步后清理。
     /// 非法载荷记 WARN 丢弃，不改变镜像/缓冲与未就绪状态。
     void on_rtn_logical_positions(const nlohmann::json& payload);
 
-    /// 处理 `DZ_FRAME_RTN_PROCESS_STATUS`：策略状态非 Running 时清除该策略全部条目；
+    /// 处理 `dztrader::FRAME_RTN_PROCESS_STATUS`：策略状态非 Running 时清除该策略全部条目；
     /// 解析失败记 WARN 忽略，Running 不动。不按 process_config 是否已知 gate。
     void on_process_status(const nlohmann::json& payload);
 
-    /// 处理 `DZ_FRAME_RTN_PROCESS_CONFIG` 全量配置映射：自行维护上一份策略 ID 集合；
+    /// 处理 `dztrader::FRAME_RTN_PROCESS_CONFIG` 全量配置映射：自行维护上一份策略 ID 集合；
     /// 条目从策略集消失时已同步立即清除、未同步记入待清理集合（同步后清理）；
     /// 重新出现的 ID 从待清理集合移除。
     void on_process_config(const nlohmann::json& full_map);
@@ -122,16 +122,16 @@ private:
     std::uint64_t generation_ = 0;
 };
 
-/// 解析 `DZ_FRAME_SET_LOGICAL_POSITION` 的 basic 帧（值拷贝，不保留 `FrameView`）。
-/// `frame_size < sizeof(DzFrameHeader) + sizeof(DzLogicalPosition)` 时记 WARN 并返回
-/// nullopt；定长 char 字段按有界读取语义（以 NUL 或容量为界，不越界读相邻字段）。
+/// 解析 `dztrader::FRAME_SET_LOGICAL_POSITION` 的 basic 帧（值拷贝，不保留 `FrameView`）。
+/// `frame_size < sizeof(dztrader::FrameHeader) + sizeof(dztrader::LogicalPosition)` 时记 WARN
+/// 并返回 nullopt；定长 char 字段按有界读取语义（以 NUL 或容量为界，不越界读相邻字段）。
 std::optional<platform::LogicalPositionEntry> parse_logical_position_frame(
     const shm::FrameView& view);
 
 /// 注册逻辑持仓两帧路由（须在事件监听启动前调用）：
-/// - `DZ_FRAME_SET_LOGICAL_POSITION`：`register_raw`，监听线程解析后经 `router.poster()`
+/// - `dztrader::FRAME_SET_LOGICAL_POSITION`：`register_raw`，监听线程解析后经 `router.poster()`
 ///   投递 IO 线程应用；
-/// - `DZ_FRAME_RTN_LOGICAL_POSITIONS`：`register_json<nlohmann::json>`，无 instance_id。
+/// - `dztrader::FRAME_RTN_LOGICAL_POSITIONS`：`register_json<nlohmann::json>`，无 instance_id。
 void register_logical_position_routes(FrameRouter& router,
                                       std::shared_ptr<LogicalPositionService> service);
 

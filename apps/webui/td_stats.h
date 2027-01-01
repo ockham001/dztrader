@@ -56,7 +56,7 @@ struct TdStatsValues {
 struct TdStatsActiveOrder {
     std::string account_id;
     int64_t order_id = 0;
-    int status = 0;  ///< DzOrderStatus
+    int status = 0;  ///< dztrader::OrderStatus
     int volume = 0;
     int volume_traded = 0;
 };
@@ -81,7 +81,7 @@ bool td_status_unfilled(int status);
 ///
 /// 与 {@link td_status_unfilled} **同源**（同一张表），不是第二份定义：本函数返回的
 /// 每个元素都让 `td_status_unfilled` 为真，反之为假——`td_stats_test.cpp` 穷举
-/// `DzOrderStatus` 全部取值断言二者等价。
+/// `dztrader::OrderStatus` 全部取值断言二者等价。
 std::span<const int> td_unfilled_statuses();
 
 /// dzweb 内存统计计数器（只在 IO 线程使用，无锁）。

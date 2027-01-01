@@ -11,8 +11,8 @@
 
 #include <spdlog/spdlog.h>
 
-#include <dztrader/data_type.h>
-#include <dztrader/struct.h>
+#include <dztrader/types.h>
+#include <dztrader/structs.h>
 #include <dztrader/core/this_process.h>
 #include <dztrader/log/log.h>
 #include <dztrader/core/string_util.h>
@@ -100,7 +100,7 @@ void MdApi::run() {
         // 广播服务启动事件: 通知策略/数据存储进程本行情服务已就绪, 可重订阅
         // (空 payload, 靠帧头 instance_id 标识本 dzmd_ctp 实例)
         try {
-            platform::write_ext_inst_raw(event_writer_, DZ_FRAME_NOTIFY_MD_STARTED, name_);
+            platform::write_ext_inst_raw(event_writer_, dztrader::FRAME_NOTIFY_MD_STARTED, name_);
             SPDLOG_INFO("service started broadcast | instance={}", name_);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("broadcast service_started failed | error=\"{}\"", e.what());
@@ -142,7 +142,7 @@ void MdApi::run() {
             }
         }
         if (!running_) {
-            break;  // 收到 DZ_FRAME_SHUTDOWN, 不阻塞等待
+            break;  // 收到 dztrader::FRAME_SHUTDOWN, 不阻塞等待
         }
         // 触发所有已到期的定时器(批次延迟、补订检查等)
         timer_queue_.tick();
@@ -357,75 +357,75 @@ void MdApi::handle_frame_inner(const std::byte* frame) {
 
     switch (view.type()) {
         // --- 广播帧: 不检查 instance_id ---
-        case DZ_FRAME_PRELOAD_EVENT_SHM: {
-            // 广播帧: 携带 DzShmPreload payload (pages/bytes), 随机延迟后预加载 event 通道
-            const auto& params = view.payload<DzShmPreload>();
+        case dztrader::FRAME_PRELOAD_EVENT_SHM: {
+            // 广播帧: 携带 dztrader::ShmPreload payload (pages/bytes), 随机延迟后预加载 event 通道
+            const auto& params = view.payload<dztrader::ShmPreload>();
             schedule_event_shm_preload(params);
             break;
         }
-        case DZ_FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
+        case dztrader::FRAME_UPDATE_SHM_EVENT_SUBSCRIBER:
             // 广播: 所有进程刷新 event writer 缓存
             event_writer_.refresh_subscribers();
             SPDLOG_INFO("event channel subscribers refreshed (broadcast)");
             break;
-        case DZ_FRAME_QUERY_FULL_SNAPSHOT:
+        case dztrader::FRAME_QUERY_FULL_SNAPSHOT:
             report_full_snapshot();
             break;
 
         // --- 定向帧: 帧头 ext_inst_id == name_ ---
-        case DZ_FRAME_SET_LOG_CONFIG:
+        case dztrader::FRAME_SET_LOG_CONFIG:
             if (is_addressed_to_me(view)) {
                 handle_set_log_config(view);
             }
             break;
-        case DZ_FRAME_FLUSH_LOG:
+        case dztrader::FRAME_FLUSH_LOG:
             if (is_addressed_to_me(view)) {
                 spdlog::default_logger()->flush();
                 SPDLOG_INFO("log flushed by request");
             }
             break;
-        case DZ_FRAME_SET_MD_SHM_CONFIG:
+        case dztrader::FRAME_SET_MD_SHM_CONFIG:
             if (is_addressed_to_me(view)) {
                 handle_set_md_shm_config(view);
             }
             break;
-        case DZ_FRAME_SET_AUTO_LOGIN:
+        case dztrader::FRAME_SET_AUTO_LOGIN:
             if (is_addressed_to_me(view)) {
                 handle_set_auto_login(view);
             }
             break;
-        case DZ_FRAME_REQUEST_MD_CONNECT:
+        case dztrader::FRAME_REQUEST_MD_CONNECT:
             if (is_addressed_to_me(view)) {
                 connect(true);  // 用户请求: 前置条件不满足时给 UI 反馈
             }
             break;
-        case DZ_FRAME_REQUEST_MD_DISCONNECT:
+        case dztrader::FRAME_REQUEST_MD_DISCONNECT:
             if (is_addressed_to_me(view)) {
                 disconnect();
             }
             break;
-        case DZ_FRAME_QUERY_MD_SUBSCRIPTIONS:
+        case dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS:
             if (is_addressed_to_me(view)) {
                 handle_query_md_subscriptions(view);
             }
             break;
-        case DZ_FRAME_SET_MD_CONFIG:
+        case dztrader::FRAME_SET_MD_CONFIG:
             if (is_addressed_to_me(view)) {
                 handle_set_md_config(view);
             }
             break;
-        case DZ_FRAME_REQUEST_MD_SUBSCRIBE:
+        case dztrader::FRAME_REQUEST_MD_SUBSCRIBE:
             if (is_addressed_to_me(view)) {
                 handle_subscribe_req(view);
             }
             break;
-        case DZ_FRAME_SHUTDOWN:
+        case dztrader::FRAME_SHUTDOWN:
             // 定向: 帧头 instance_id 已由前置网关确保 == name_
             if (is_addressed_to_me(view)) {
                 handle_shutdown();
             }
             break;
-        case DZ_FRAME_UPDATE_SHM_MD_SUBSCRIBER:
+        case dztrader::FRAME_UPDATE_SHM_MD_SUBSCRIBER:
             // 定向: 帧头 instance_id == name_, 刷新行情通道 writer
             // spi_.refresh_subscribers() 内部加自旋锁, 与 SPI 线程的 OnRtnDepthMarketData 互斥
             if (is_addressed_to_me(view)) {
@@ -457,9 +457,10 @@ void MdApi::report_md_status() {
                                           sub_manager_.subscribed_count());
     try {
         auto j = build_md_status_payload(state_machine_.status());
-        platform::write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_MD_STATUS, name_, j);
+        platform::write_ext_inst_json_obj(event_writer_, dztrader::FRAME_RTN_MD_STATUS, name_, j);
     } catch (const Exception& e) {
-        SPDLOG_ERROR("report_md_status failed | err_code={} msg=\"{}\"", e.code(), e.what());
+        SPDLOG_ERROR("report_md_status failed | err_code={} msg=\"{}\"",
+                     static_cast<int32_t>(e.code()), e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("report_md_status failed | error=\"{}\"", e.what());
     }
@@ -471,15 +472,16 @@ void MdApi::report_progress() {
         progress_reporter_.set(s.progress_min, s.progress_max, s.progress_current, s.progress_desc);
         progress_reporter_.rtn();
     } catch (const Exception& e) {
-        SPDLOG_ERROR("report_progress failed | err_code={} msg=\"{}\"", e.code(), e.what());
+        SPDLOG_ERROR("report_progress failed | err_code={} msg=\"{}\"",
+                     static_cast<int32_t>(e.code()), e.what());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("report_progress failed | error=\"{}\"", e.what());
     }
 }
 
 void MdApi::notify_ui(const nlohmann::json& field) {
-    notify_ui_.notify(field.value("level", DZ_NOTIFY_INFO), field.value("message", std::string{}),
-                      field.value("popup", false));
+    notify_ui_.notify(field.value("level", dztrader::NotifyLevel::Info),
+                      field.value("message", std::string{}), field.value("popup", false));
 }
 
 void MdApi::report_log_config() { log_config_.rtn_log_config(event_writer_); }

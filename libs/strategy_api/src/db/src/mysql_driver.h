@@ -1,8 +1,8 @@
 /**
  * @file mysql_driver.h
- * @brief MySQL 驱动（Boost.MySQL 同步 API）：Database/Session/Transaction/Snapshot 实现
+ * @brief MySQL 驱动（Boost.MySQL 同步 API）：DatabaseBackend/Session/Transaction/Snapshot 实现
  *
- * ADR 0016：语义与 sqlite 驱动对齐；Database 不持有连接，session() 时每次新建一条连接
+ * ADR 0016：语义与 sqlite 驱动对齐；DatabaseBackend 不持有连接，session() 时每次新建一条连接
  * （会话一线程一个、非线程安全）。Boost.MySQL 头只在 mysql_driver.cpp 内可见，
  * 本头保持轻量（内置驱动注册只依赖 open_mysql 声明）。
  */
@@ -55,21 +55,21 @@ struct MysqlOptions {
     std::chrono::milliseconds read_timeout{0};   ///< 0 = 不限时
     std::chrono::milliseconds write_timeout{0};  ///< 0 = 不限时
     MysqlSslMode ssl_mode = MysqlSslMode::Preferred;
-    /// 期望的 schema 版本；仅 migrate() 需要，缺失时 migrate 抛 DZ_EC_INVALID_PARAM
+    /// 期望的 schema 版本；仅 migrate() 需要，缺失时 migrate 抛 dztrader::ErrorCode::InvalidParam
     std::optional<std::int64_t> schema_version;
 };
 
-/// 解析 Config.options；数值/枚举非法抛 Exception(DZ_EC_INVALID_PARAM)；未知键忽略
+/// 解析 Config.options；数值/枚举非法抛 Exception(dztrader::ErrorCode::InvalidParam)；未知键忽略
 [[nodiscard]] MysqlOptions parse_mysql_options(
     const std::map<std::string, std::string, std::less<>>& options);
 
 }  // namespace internal
 
 /// MySQL 驱动入口（builtin_drivers.cpp 在 DZ_WITH_MYSQL 下注册为 "mysql"）
-[[nodiscard]] std::unique_ptr<Database> open_mysql(const Config& config,
-                                                   std::span<const ResourceSchema> schemas);
+[[nodiscard]] std::unique_ptr<DatabaseBackend> open_mysql(const Config& config,
+                                                          std::span<const ResourceSchema> schemas);
 
-class MysqlDatabaseImpl final : public Database {
+class MysqlDatabaseImpl final : public DatabaseBackend {
 public:
     MysqlDatabaseImpl(internal::MysqlOptions options, std::span<const ResourceSchema> schemas);
 
@@ -86,7 +86,7 @@ private:
     std::unordered_map<std::string_view, const ResourceSchema*> schema_by_name_;
 };
 
-/// MySQL 会话：schema 类型化读写；不得晚于其 Database 析构
+/// MySQL 会话：schema 类型化读写；不得晚于其 DatabaseBackend 析构
 class MysqlSession final : public Session {
 public:
     MysqlSession(const MysqlDatabaseImpl* owner,
@@ -96,11 +96,11 @@ public:
 
     void upsert(std::string_view collection, std::span<const Row> rows) override;
     uint64_t remove(std::string_view collection, const Filter& filter) override;
-    [[nodiscard]] ResultSet find(std::string_view collection,
-                                 const Filter& filter,
-                                 const FindOptions& options) override;
-    [[nodiscard]] ResultSet aggregate(std::string_view collection,
-                                      const Aggregation& aggregation) override;
+    [[nodiscard]] QueryResult find(std::string_view collection,
+                                   const Filter& filter,
+                                   const FindOptions& options) override;
+    [[nodiscard]] QueryResult aggregate(std::string_view collection,
+                                        const Aggregation& aggregation) override;
     [[nodiscard]] std::unique_ptr<Transaction> begin_transaction() override;
     [[nodiscard]] std::unique_ptr<Snapshot> begin_snapshot() override;
 

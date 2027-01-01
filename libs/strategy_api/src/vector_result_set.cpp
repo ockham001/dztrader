@@ -27,8 +27,8 @@ int32_t VectorResultSet::status() const { return status_; }
 
 uint32_t VectorResultSet::column_count() const { return static_cast<uint32_t>(columns_.size()); }
 
-DzColumnType VectorResultSet::column_type(uint32_t index) const {
-    if (index >= columns_.size()) return DZ_COL_TYPE_NULL;
+dztrader::ColumnType VectorResultSet::column_type(uint32_t index) const {
+    if (index >= columns_.size()) return dztrader::ColumnType::Null;
     return columns_[index].type;
 }
 

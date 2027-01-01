@@ -210,8 +210,8 @@ protected:
     bool send_set_config(const nlohmann::json& patch) {
         // 每次发送前刷新订阅者缓存：dzsysmon 可能在上一帧之后才注册完成。
         (void)writer_->refresh_subscribers();
-        const bool ok = platform::write_ext_inst_json_obj(*writer_, DZ_FRAME_SET_SYSMON_CONFIG,
-                                                          "dzsysmon", patch);
+        const bool ok = platform::write_ext_inst_json_obj(
+            *writer_, dztrader::FRAME_SET_SYSMON_CONFIG, "dzsysmon", patch);
         if (!ok) {
             return false;
         }
@@ -221,8 +221,8 @@ protected:
 
     /// 从帧视图按帧头类型取 payload（快照 / NOTIFY_UI 无 instance_id，配置帧有）。
     static nlohmann::json payload_of(const shm::FrameView& view) {
-        const bool broadcast =
-            view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT || view.type() == DZ_FRAME_NOTIFY_UI;
+        const bool broadcast = view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                               view.type() == dztrader::FRAME_NOTIFY_UI;
         const auto size = broadcast ? view.ext_payload_size() : view.ext_inst_payload_size();
         const auto* data = broadcast ? view.ext_payload() : view.ext_inst_payload();
         return nlohmann::json::parse(reinterpret_cast<const char*>(data),
@@ -234,7 +234,7 @@ protected:
     /// 保留是必需的：一次 SET 会先写 RTN_SYSMON_CONFIG 再写 RTN_SYSMON_SNAPSHOT，
     /// 若等待快照时直接丢弃配置帧，后面就再也读不到它（reader 是单向游标）。
     /// NOTIFY_UI 同理：失败路径先发通知、后回推配置，等配置时丢弃通知会让后续等待永远超时。
-    std::optional<nlohmann::json> wait_for_frame(DzFrameType type,
+    std::optional<nlohmann::json> wait_for_frame(dztrader::FrameType type,
                                                  std::chrono::milliseconds timeout) {
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
             if (it->first == type) {
@@ -252,9 +252,9 @@ protected:
                 }
                 // 只缓存本用例关心的 JSON 帧：通道上还有其它二进制/控制帧（如
                 // PRELOAD_EVENT_SHM 等），对它们 parse 会抛。
-                if (view.type() == DZ_FRAME_RTN_SYSMON_CONFIG ||
-                    view.type() == DZ_FRAME_RTN_SYSMON_SNAPSHOT ||
-                    view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (view.type() == dztrader::FRAME_RTN_SYSMON_CONFIG ||
+                    view.type() == dztrader::FRAME_RTN_SYSMON_SNAPSHOT ||
+                    view.type() == dztrader::FRAME_NOTIFY_UI) {
                     pending_.emplace_back(view.type(), payload_of(view));
                 }
             }
@@ -272,7 +272,7 @@ protected:
     boost::asio::io_context io_;
     std::unique_ptr<process_v2::process> child_;
     /// 已读到但本次等待不需要的帧（按到达顺序保留，供后续 wait_for_frame 消费）。
-    std::vector<std::pair<DzFrameType, nlohmann::json>> pending_;
+    std::vector<std::pair<dztrader::FrameType, nlohmann::json>> pending_;
 };
 
 // 契约 sysmon §4 触发 4：SET_SYSMON_CONFIG 成功后立即推送一帧快照。
@@ -282,7 +282,7 @@ TEST_F(NetworkConfigE2ETest, SetConfigPushesSnapshotImmediately) {
     start_child();
 
     // 等启动首帧（触发 1），确认进程已完成初始化并能写出快照帧。
-    const auto first = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s);
+    const auto first = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s);
     ASSERT_TRUE(first.has_value()) << "dzsysmon did not push the startup snapshot";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*first), std::nullopt);
 
@@ -295,14 +295,14 @@ TEST_F(NetworkConfigE2ETest, SetConfigPushesSnapshotImmediately) {
 
     // 立即推送的快照应在数秒内到达（周期推送是 300s，不可能这么快）。
     // 注意：实现先写 RTN_SYSMON_CONFIG 再写快照，等待顺序不影响结果（不匹配的帧会被保留）。
-    const auto after_set = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
+    const auto after_set = wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 5s);
     ASSERT_TRUE(after_set.has_value())
         << "SET_SYSMON_CONFIG did not trigger an immediate snapshot push (contract sysmon §4 "
            "trigger 4)";
     EXPECT_EQ(platform::SysmonSnapshot::validate(*after_set), std::nullopt);
 
     // 生效证据：RTN_SYSMON_CONFIG 已回推新的 hide_virtual。
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value()) << "SET must roll the effective config back to the client";
     EXPECT_EQ((*config)["network"]["hide_virtual"], false);
 
@@ -341,7 +341,7 @@ TEST_F(NetworkConfigE2ETest, SetConfigPushesSnapshotImmediately) {
 // 且失败**不**触发 §4 触发 4 的立即快照。
 TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapshot) {
     start_child();
-    ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
+    ASSERT_TRUE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
     // 丢弃启动期残留帧：否则下面的 RTN_SYSMON_CONFIG 会命中启动推送的旧配置帧
     // （其 hide_virtual=true 恰好等于回滚期望值），断言被旧帧满足 = 证据无效。
     pending_.clear();
@@ -352,7 +352,7 @@ TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapsho
     // 四件套之一：error 级通知 + **不弹窗**（ADR 0080 决策 2 起 popup 默认 false）。
     // 资源越限「只写日志、不弹窗」（ADR 0034）与配置失败现在同属「不打断盯盘」一侧，
     // 区别只剩通知本身必发（消息中心必达面）。
-    const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s);
+    const auto notify = wait_for_frame(dztrader::FRAME_NOTIFY_UI, 5s);
     ASSERT_TRUE(notify.has_value()) << "a rejected SET must notify the ui";
     EXPECT_EQ(notify->value("source", std::string()), "dzsysmon");
     EXPECT_EQ(notify->value("level", std::string()), "error");
@@ -363,12 +363,12 @@ TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapsho
     // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | error="..."` 那行日志。
     EXPECT_EQ(body.find(" | "), std::string::npos) << "config failure body must be prose: " << body;
 
-    const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
+    const auto config = wait_for_frame(dztrader::FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value()) << "failure path must still push the effective config";
     // 回滚旧值：仍为 true。
     EXPECT_EQ((*config)["network"]["hide_virtual"], true);
     // 失败路径不推快照（契约 §4 触发 4 明确「成功后」）。
-    EXPECT_FALSE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 2s).has_value())
+    EXPECT_FALSE(wait_for_frame(dztrader::FRAME_RTN_SYSMON_SNAPSHOT, 2s).has_value())
         << "a rejected SET must not trigger an immediate snapshot push";
 }
 

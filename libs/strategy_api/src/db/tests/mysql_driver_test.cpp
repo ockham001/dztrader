@@ -1,14 +1,15 @@
 // MySQL 驱动集成测试：连接/DDL 形状/版本表/upsert 幂等/事务/快照/聚合/只读/类型归一化/错误码
 // 服务器未配置（DZ_TEST_MYSQL_HOST 为空）时用例 GTEST_SKIP；配置后必须全部通过。
-// 已知跨后端差异（Lead Q2 裁定）：非有限 double 只在 MySQL 侧拒绝绑定（DZ_EC_INVALID_PARAM），
-// sqlite 侧仍静默接受（NaN -> NULL），故一致性套件不做 NaN 的共同断言。
+// 已知跨后端差异（Lead Q2 裁定）：非有限 double 只在 MySQL
+// 侧拒绝绑定（dztrader::ErrorCode::InvalidParam）， sqlite 侧仍静默接受（NaN ->
+// NULL），故一致性套件不做 NaN 的共同断言。
 #if defined(DZ_WITH_MYSQL) && DZ_WITH_MYSQL
 
 #include <gtest/gtest.h>
 
 #include <dztrader/core/exception.h>
 #include <dztrader/db/database.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <chrono>
 #include <cmath>
@@ -60,13 +61,13 @@ void upsert_one(db::Session& session, db::Row row) {
 }
 
 template <typename Call>
-DzErrorCode code_of(Call&& call) {
+dztrader::ErrorCode code_of(Call&& call) {
     try {
         call();
     } catch (const dztrader::Exception& e) {
         return e.code();
     }
-    return DZ_EC_OK;
+    return dztrader::ErrorCode::Ok;
 }
 
 }  // namespace
@@ -94,8 +95,8 @@ protected:
               const std::map<std::string, std::string, std::less<>>& extra = {}) {
         std::map<std::string, std::string, std::less<>> options = extra;
         options["schema_version"] = version;
-        database_ =
-            db::Database::open(mysql_env::config_for(database_name_, options), probe_schemas());
+        database_ = db::DatabaseBackend::open(mysql_env::config_for(database_name_, options),
+                                              probe_schemas());
     }
 
     /// 打开 + 迁移 + 建会话
@@ -106,7 +107,7 @@ protected:
     }
 
     std::string database_name_;
-    std::unique_ptr<db::Database> database_;
+    std::unique_ptr<db::DatabaseBackend> database_;
     std::unique_ptr<db::Session> session_;
 };
 
@@ -158,16 +159,16 @@ TEST(MysqlOptionsTest, ParsesAllKeys) {
 TEST(MysqlOptionsTest, RejectsInvalidValues) {
     for (const std::string port : {"0", "65536", "abc", "-1"}) {
         EXPECT_EQ(code_of([&] { (void)internal_ns::parse_mysql_options({{"port", port}}); }),
-                  DZ_EC_INVALID_PARAM)
+                  dztrader::ErrorCode::InvalidParam)
             << "port=" << port;
     }
     EXPECT_EQ(
         code_of([&] { (void)internal_ns::parse_mysql_options({{"connect_timeout_ms", "-5"}}); }),
-        DZ_EC_INVALID_PARAM);
+        dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(code_of([&] { (void)internal_ns::parse_mysql_options({{"schema_version", "abc"}}); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(code_of([&] { (void)internal_ns::parse_mysql_options({{"ssl_mode", "bogus"}}); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 }
 
 // ---------------------------------------------------------------- 连接与 DDL
@@ -231,16 +232,16 @@ TEST_F(MysqlDriverTest, MigrateRejectsVersionSkew) {
     open("3");
     database_->migrate();
     // 库落后于代码：不静默按新 schema 跑
-    auto older = db::Database::open(
+    auto older = db::DatabaseBackend::open(
         mysql_env::config_for(database_name_, {{"schema_version", "2"}}), probe_schemas());
-    EXPECT_EQ(code_of([&] { older->migrate(); }), DZ_EC_DB_MIGRATE_FAILED);
+    EXPECT_EQ(code_of([&] { older->migrate(); }), dztrader::ErrorCode::DbMigrateFailed);
     // 库比代码新
-    auto newer = db::Database::open(
+    auto newer = db::DatabaseBackend::open(
         mysql_env::config_for(database_name_, {{"schema_version", "4"}}), probe_schemas());
-    EXPECT_EQ(code_of([&] { newer->migrate(); }), DZ_EC_DB_MIGRATE_FAILED);
+    EXPECT_EQ(code_of([&] { newer->migrate(); }), dztrader::ErrorCode::DbMigrateFailed);
     // 同版本幂等通过
-    auto same = db::Database::open(mysql_env::config_for(database_name_, {{"schema_version", "3"}}),
-                                   probe_schemas());
+    auto same = db::DatabaseBackend::open(
+        mysql_env::config_for(database_name_, {{"schema_version", "3"}}), probe_schemas());
     EXPECT_NO_THROW(same->migrate());
 }
 
@@ -250,49 +251,52 @@ TEST_F(MysqlDriverTest, MigrateRejectsVersionSkew) {
 TEST(MysqlNoServerTest, MigrateRequiresExplicitSchemaVersion) {
     const db::Config no_version{.backend = "mysql",
                                 .options = {{"host", "127.0.0.1"}, {"database", "dz_no_server"}}};
-    auto database = db::Database::open(no_version, probe_schemas());
-    EXPECT_EQ(code_of([&] { database->migrate(); }), DZ_EC_INVALID_PARAM);
+    auto database = db::DatabaseBackend::open(no_version, probe_schemas());
+    EXPECT_EQ(code_of([&] { database->migrate(); }), dztrader::ErrorCode::InvalidParam);
 
     const db::Config bad_version{
         .backend = "mysql",
         .options = {
             {"host", "127.0.0.1"}, {"database", "dz_no_server"}, {"schema_version", "abc"}}};
-    EXPECT_EQ(code_of([&] { (void)db::Database::open(bad_version, probe_schemas()); }),
-              DZ_EC_INVALID_PARAM);
+    EXPECT_EQ(code_of([&] { (void)db::DatabaseBackend::open(bad_version, probe_schemas()); }),
+              dztrader::ErrorCode::InvalidParam);
 }
 
 TEST(MysqlNoServerTest, ConnectFailuresMapToOpenFailed) {
-    // 127.0.0.1:1 无监听（拒绝连接）：session() 建连即失败，映射为 DZ_EC_DB_OPEN_FAILED
+    // 127.0.0.1:1 无监听（拒绝连接）：session() 建连即失败，映射为
+    // dztrader::ErrorCode::DbOpenFailed
     const db::Config refused{.backend = "mysql",
                              .options = {{"host", "127.0.0.1"},
                                          {"port", "1"},
                                          {"connect_timeout_ms", "1000"},
                                          {"schema_version", "1"}}};
-    auto database = db::Database::open(refused, probe_schemas());
-    EXPECT_EQ(code_of([&] { (void)database->session(); }), DZ_EC_DB_OPEN_FAILED);
+    auto database = db::DatabaseBackend::open(refused, probe_schemas());
+    EXPECT_EQ(code_of([&] { (void)database->session(); }), dztrader::ErrorCode::DbOpenFailed);
 }
 
 // ---------------------------------------------------------------- 连接与 DDL
 
 TEST_F(MysqlDriverTest, ConnectFailuresWithServerMapToOpenFailed) {
-    auto wrong_password = db::Database::open(
+    auto wrong_password = db::DatabaseBackend::open(
         mysql_env::config_for(database_name_,
                               {{"password", "definitely-wrong"}, {"schema_version", "1"}}),
         probe_schemas());
-    EXPECT_EQ(code_of([&] { (void)wrong_password->session(); }), DZ_EC_DB_OPEN_FAILED);
+    EXPECT_EQ(code_of([&] { (void)wrong_password->session(); }), dztrader::ErrorCode::DbOpenFailed);
 
-    auto missing_database =
-        db::Database::open(mysql_env::config_for(mysql_env::unique_database_name("dz_missing"),
-                                                 {{"schema_version", "1"}}),
-                           probe_schemas());
-    EXPECT_EQ(code_of([&] { (void)missing_database->session(); }), DZ_EC_DB_OPEN_FAILED);
+    auto missing_database = db::DatabaseBackend::open(
+        mysql_env::config_for(mysql_env::unique_database_name("dz_missing"),
+                              {{"schema_version", "1"}}),
+        probe_schemas());
+    EXPECT_EQ(code_of([&] { (void)missing_database->session(); }),
+              dztrader::ErrorCode::DbOpenFailed);
 }
 
 TEST_F(MysqlDriverTest, UnregisteredCollectionMapsToQueryFailed) {
     open_migrated();
-    EXPECT_EQ(code_of([&] { (void)session_->find("no_such_collection"); }), DZ_EC_DB_QUERY_FAILED);
+    EXPECT_EQ(code_of([&] { (void)session_->find("no_such_collection"); }),
+              dztrader::ErrorCode::DbQueryFailed);
     EXPECT_EQ(code_of([&] { (void)session_->find(kCollection, db::filters::eq("missing", 1)); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 // ---------------------------------------------------------------- 读写语义
@@ -362,7 +366,8 @@ TEST_F(MysqlDriverTest, UpsertBatchIsAtomicAndEmptySpanIsNoOp) {
     // 第二行字段数不足：首行已执行，必须由驱动自开事务整体回滚
     const db::Row short_row{std::vector<db::Value>{std::monostate{}, std::string("b")}};
     const db::Row batch[] = {valid, short_row};
-    EXPECT_EQ(code_of([&] { session_->upsert(kCollection, batch); }), DZ_EC_DB_WRITE_FAILED);
+    EXPECT_EQ(code_of([&] { session_->upsert(kCollection, batch); }),
+              dztrader::ErrorCode::DbWriteFailed);
     EXPECT_EQ(mysql_env::scalar(database_name_, "SELECT COUNT(*) FROM mysql_probe"),
               std::optional<std::string>("0"))
         << "second row failure must roll back the first row";
@@ -400,13 +405,14 @@ TEST_F(MysqlDriverTest, TransactionCommitRollbackAndNestedRejection) {
     {
         auto txn = session_->begin_transaction();
         EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }),
-                  DZ_EC_DB_TRANSACTION_FAILED)
+                  dztrader::ErrorCode::DbTransactionFailed)
             << "事务作用域内再开事务";
         txn->rollback();
     }
     {
         auto snapshot = session_->begin_snapshot();
-        EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }), DZ_EC_PERMISSION_DENIED)
+        EXPECT_EQ(code_of([&] { (void)session_->begin_transaction(); }),
+                  dztrader::ErrorCode::PermissionDenied)
             << "快照作用域内再开事务（对齐 sqlite 的不对称现状）";
     }
 }
@@ -417,7 +423,7 @@ TEST_F(MysqlDriverTest, SnapshotIsolationAcrossSessions) {
     auto snapshot = session_->begin_snapshot();
     EXPECT_EQ(
         code_of([&] { upsert_one(*session_, make_row("b", 2, 1.0, true, std::monostate{})); }),
-        DZ_EC_PERMISSION_DENIED)
+        dztrader::ErrorCode::PermissionDenied)
         << "快照作用域内禁止写";
     auto writer = database_->session();
     upsert_one(*writer, make_row("b", 2, 1.0, true, std::monostate{}));
@@ -433,10 +439,11 @@ TEST_F(MysqlDriverTest, ReadOnlySessionRejectsWrites) {
     auto read_only = database_->session(/*read_only=*/true);
     EXPECT_EQ(
         code_of([&] { upsert_one(*read_only, make_row("b", 2, 1.0, true, std::monostate{})); }),
-        DZ_EC_PERMISSION_DENIED);
+        dztrader::ErrorCode::PermissionDenied);
     EXPECT_EQ(code_of([&] { (void)read_only->remove(kCollection, db::Filter{}); }),
-              DZ_EC_PERMISSION_DENIED);
-    EXPECT_EQ(code_of([&] { (void)read_only->begin_transaction(); }), DZ_EC_PERMISSION_DENIED);
+              dztrader::ErrorCode::PermissionDenied);
+    EXPECT_EQ(code_of([&] { (void)read_only->begin_transaction(); }),
+              dztrader::ErrorCode::PermissionDenied);
     EXPECT_NO_THROW((void)read_only->find(kCollection));
     EXPECT_NO_THROW((void)read_only->begin_snapshot());
 }
@@ -462,11 +469,11 @@ TEST_F(MysqlDriverTest, NonIntegerStringForIntColumnIsRejected) {
     EXPECT_EQ(code_of([&] {
                   (void)session_->find(kCollection, db::filters::eq("seq", std::string("abc")));
               }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(code_of([&] {
                   (void)session_->find(kCollection, db::filters::eq("seq", std::string("1.5")));
               }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
 }
 
 TEST_F(MysqlDriverTest, BoolColumnAcceptsIntegerNormalization) {
@@ -488,13 +495,13 @@ TEST_F(MysqlDriverTest, NonFiniteDoubleIsRejected) {
     const double inf = std::numeric_limits<double>::infinity();
     EXPECT_EQ(
         code_of([&] { upsert_one(*session_, make_row("a", 1, nan, true, std::monostate{})); }),
-        DZ_EC_INVALID_PARAM);
+        dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(
         code_of([&] { upsert_one(*session_, make_row("b", 2, inf, true, std::monostate{})); }),
-        DZ_EC_INVALID_PARAM);
+        dztrader::ErrorCode::InvalidParam);
     // 归一化前统一检查：非有限 double 绑到 String 列同样拒绝
     EXPECT_EQ(code_of([&] { upsert_one(*session_, make_row("c", 3, 1.0, true, nan)); }),
-              DZ_EC_INVALID_PARAM);
+              dztrader::ErrorCode::InvalidParam);
     EXPECT_EQ(mysql_env::scalar(database_name_, "SELECT COUNT(*) FROM mysql_probe"),
               std::optional<std::string>("0"));
 }
@@ -503,7 +510,7 @@ TEST_F(MysqlDriverTest, StrictModeRejectsOverlongString) {
     open_migrated();
     const std::string overlong(300, 'x');  // VARCHAR(255) 超长
     EXPECT_EQ(code_of([&] { upsert_one(*session_, make_row("a", 1, 1.0, true, overlong)); }),
-              DZ_EC_DB_WRITE_FAILED)
+              dztrader::ErrorCode::DbWriteFailed)
         << "STRICT_ALL_TABLES 下必须响亮失败，不得静默截断";
     EXPECT_EQ(mysql_env::scalar(database_name_, "SELECT COUNT(*) FROM mysql_probe"),
               std::optional<std::string>("0"));
@@ -517,14 +524,14 @@ TEST_F(MysqlDriverTest, WriteTimeoutFiresOnLockWait) {
     auto blocker_txn = blocker->begin_transaction();
     upsert_one(*blocker, make_row("a", 1, 1.0, true, std::monostate{}));  // 持有唯一键行锁
 
-    auto waiting_database = db::Database::open(
+    auto waiting_database = db::DatabaseBackend::open(
         mysql_env::config_for(database_name_,
                               {{"schema_version", "1"}, {"write_timeout_ms", "500"}}),
         probe_schemas());
     auto waiting = waiting_database->session();
     const auto started = std::chrono::steady_clock::now();
     EXPECT_EQ(code_of([&] { upsert_one(*waiting, make_row("a", 1, 2.0, true, std::monostate{})); }),
-              DZ_EC_DB_WRITE_FAILED);
+              dztrader::ErrorCode::DbWriteFailed);
     const auto elapsed = std::chrono::steady_clock::now() - started;
     EXPECT_LT(elapsed, std::chrono::seconds(5)) << "write_timeout_ms 未生效：行锁等待未被截止";
     blocker_txn->rollback();
@@ -607,11 +614,11 @@ TEST_F(MysqlDriverTest, UnregisteredAggregateFieldMapsToQueryFailed) {
     aggregation.op = AggregateOp::Max;
     aggregation.field = "missing";
     EXPECT_EQ(code_of([&] { (void)session_->aggregate(kCollection, aggregation); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
     aggregation.field = "seq";
     aggregation.group_by = {"missing"};
     EXPECT_EQ(code_of([&] { (void)session_->aggregate(kCollection, aggregation); }),
-              DZ_EC_DB_QUERY_FAILED);
+              dztrader::ErrorCode::DbQueryFailed);
 }
 
 #endif  // DZ_WITH_MYSQL

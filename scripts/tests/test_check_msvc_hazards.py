@@ -144,7 +144,7 @@ class MsvcHazardR9Test(unittest.TestCase):
         "    try {\n"
         "        register_strategy();\n"
         "    } catch (const Exception& e) {\n"
-        "        const bool duplicate = e.code() == DZ_EC_ALREADY_EXISTS;\n"
+        "        const bool duplicate = e.code() == ErrorCode::AlreadyExists;\n"
         "        (void)duplicate;\n"
         "    }\n"
         "}\n"

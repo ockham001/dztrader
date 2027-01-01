@@ -48,7 +48,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | POST `/api/auth/change-password` | 修改本人密码。请求体 `{ old_password, new_password }`：`old_password` 必填并校验（错误 → 400 `code=invalid_old_password`），`new_password` 受最小长度 12 约束（→ 400 `code=password_too_weak`）。成功后本账户 `token_version` 自增（既有访问令牌 / WS / 刷新令牌全部失效，含当前会话）并清除 `must_change_password`；响应 `{"ok":true}` 后前端须引导重新登录 |
 | POST `/api/auth/refresh` | 免 Bearer（全局 JWT advice 跳过路径）。用刷新令牌换新访问令牌并轮换刷新令牌；请求 / 响应与错误见下文「刷新端点」；失败 401 `{"error":"invalid refresh token","code":"invalid_refresh_token"}` |
 | POST `/api/auth/logout` | 免 Bearer（全局 JWT advice 跳过路径）。有效刷新令牌时使该用户全部访问令牌与刷新令牌失效并踢其 WS 连接；幂等 200 `{"ok":true}`；请求 / 响应与错误见下文「登出端点」 |
-| GET `/api/system/info` | 免认证。dzweb 进程自述：`{"process_name": <exe 文件名不含扩展名>, "version": <SemVer 版本串>}`。`process_name` 供前端比对 logger 名以禁用自我日志 tail（支持重命名 `dzweb.exe` 部署）；`version` 为工程版本（根 `CMakeLists.txt` 的 `project(VERSION)`，经 `version.h` 的 `DZ_VERSION_STRING` 生成，含 pre-release 后缀），供「关于」页显示，前端不得另存硬编码版本。仅新增只读字段，无帧往返 |
+| GET `/api/system/info` | 免认证。dzweb 进程自述：`{"process_name": <exe 文件名不含扩展名>, "version": <SemVer 版本串>}`。`process_name` 供前端比对 logger 名以禁用自我日志 tail（支持重命名 `dzweb.exe` 部署）；`version` 为工程版本（根 `CMakeLists.txt` 的 `project(VERSION)`，经 `version.h` 的 `dztrader::VERSION_STRING` 生成，含 pre-release 后缀），供「关于」页显示，前端不得另存硬编码版本。仅新增只读字段，无帧往返 |
 
 **刷新端点**（`POST /api/auth/refresh`，免 Bearer，全局 JWT advice 跳过路径；§1「访问令牌与刷新令牌」）：
 
@@ -165,7 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 | GET `/api/sysmon/snapshot` | 当前系统监控快照（任意已认证用户）；镜像尚未就绪（dzsysmon 未上报）时回 `503 {"error":"sysmon snapshot not available"}` | 读取镜像 `sysmon_snapshot` 域（固定实例 `dzsysmon`，契约 sysmon §5）；由 `RTN_SYSMON_SNAPSHOT` 更新 |
 | GET `/api/sysmon/config` | 当前生效的系统监控配置（任意已认证用户）；镜像尚未就绪时回 `503 {"error":"sysmon config not available"}`。只读镜像，不产生帧往返 | 读取镜像 `sysmon_config` 域（固定实例 `dzsysmon`，契约 sysmon §5）；由 `RTN_SYSMON_CONFIG` 更新 |
 | PUT `/api/sysmon/config` | 运行期修改系统监控配置（admin）：body 为 RFC 7386 merge patch（任意位置 `null` 由 dzsysmon 判为非法）。响应仅表示"已写事件通道"（`{"ok":true,"message":"dispatched"}`）；`shm` 未就绪时 `503 {"error":"shm not available"}` | → `SET_SYSMON_CONFIG`（`instance_id=dzsysmon`，契约 sysmon §3）；生效信号：WS `sysmon_config`（`RTN_SYSMON_CONFIG` 全量回推，含失败时回推旧值）。监控页「配置」区下发差异 patch，pending 以 WS 回推清除 |
-| POST `/api/sysmon/clock/probe` | 手动触发一次时钟探测（admin）：响应仅表示"已写事件通道"（`{"ok":true,"message":"dispatched"}`）；`shm` 未就绪时 `503 {"error":"shm not available"}`；非 admin `403 {"error":"admin required"}`。限流窗口内或探测在飞时 dzsysmon 直接忽略（只记日志，无错误响应） | → `DZ_FRAME_QUERY_SYSMON_CLOCK`（`instance_id=dzsysmon`，契约 sysmon §1.1，形态 3 无 RTN）；生效信号：WS `sysmon_snapshot`（`RTN_SYSMON_SNAPSHOT` 的 `clock` 域更新；无独立 RTN 帧、镜像域或 WS 消息名） |
+| POST `/api/sysmon/clock/probe` | 手动触发一次时钟探测（admin）：响应仅表示"已写事件通道"（`{"ok":true,"message":"dispatched"}`）；`shm` 未就绪时 `503 {"error":"shm not available"}`；非 admin `403 {"error":"admin required"}`。限流窗口内或探测在飞时 dzsysmon 直接忽略（只记日志，无错误响应） | → `dztrader::FRAME_QUERY_SYSMON_CLOCK`（`instance_id=dzsysmon`，契约 sysmon §1.1，形态 3 无 RTN）；生效信号：WS `sysmon_snapshot`（`RTN_SYSMON_SNAPSHOT` 的 `clock` 域更新；无独立 RTN 帧、镜像域或 WS 消息名） |
 | GET `/api/sysmon/history` | 历史曲线查询（任意已认证用户）：按指标、时间范围与粒度返回 min / max / avg / last 包络及历史标记。历史库缺失、schema 版本不符或文件损坏时回 `200` + `{"available":false,"reason":...}`（**不**返回伪造或半截数据，也**不**当作 5xx）；参数非法回 `400 {"error":"bad request"}` | 只读打开历史库 `$DZTRADER_HOME/db/sysmon.db`（《帧契约：系统监控》§6.1）；**不走帧、不读镜像** |
 
 ### 2.9 交易数据
@@ -184,11 +184,11 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 | GET `/api/td/history/days` | 交易库中有数据的交易日列表（降序；历史页日期选择器用，§2.9.16） | 直查交易库 |
 | GET `/api/td/history/accounts` | 交易库中出现过的账户列表（含 `deleted` 与展示名；历史页账户筛选用，§2.9.16） | 直查交易库 + dzweb 账户注册表（§2.9.9） |
 | GET `/api/td/settlement_statements` | 结算单原文（历史视图；`account_id` 必填、`date` 缺省 = 该账户最近有记录的交易日；原文文本直出、无解析，§2.9.17） | 直查交易库（原文文本；不读行情库） |
-| POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
-| POST `/api/td/trading_accounts/refresh_all` | 手动刷新**全部在线账户**资金快照（任意已认证用户；fire-and-forget，离线账户跳过） | → 每个在线账户各一帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account`；响应 `{ok, requested, skipped[, failed]}`（§2.9.11） |
-| POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
-| POST `/api/td/orders/batch_cancel` | **批量撤单**（admin；按账户/可选按合约，**同步等待计数**） | → `DZ_FRAME_TD_BATCH_CANCEL_REQ`，等 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（契约 td-order「批量撤单」）；返回 `{matched, accepted, skipped, failed, leg_failed}`，见 §2.9.15 |
+| POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `dztrader::FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
+| POST `/api/td/trading_accounts/refresh_all` | 手动刷新**全部在线账户**资金快照（任意已认证用户；fire-and-forget，离线账户跳过） | → 每个在线账户各一帧 `dztrader::FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account`；响应 `{ok, requested, skipped[, failed]}`（§2.9.11） |
+| POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `dztrader::FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `dztrader::FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
+| POST `/api/td/orders/batch_cancel` | **批量撤单**（admin；按账户/可选按合约，**同步等待计数**） | → `dztrader::FRAME_TD_BATCH_CANCEL_REQ`，等 `dztrader::FRAME_TD_BATCH_CANCEL_RSP`（契约 td-order「批量撤单」）；返回 `{matched, accepted, skipped, failed, leg_failed}`，见 §2.9.15 |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
 | GET `/api/td/risk/stats` | 当日合规计数（在线账户 + 当前交易日；报单 / 撤单 / 三类重复） | dzweb 镜像的 td 状态帧 `ext.compliance`（契约 td-status §2.3，§2.9.14） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
@@ -197,8 +197,8 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 | DELETE `/api/td/accounts/{account_id}` | 删除交易账户配置（admin；不删除交易数据） | → `TD_REQ_MODIFY_CONFIG{RemoveAccount}` |
 | POST `/api/td/accounts/{account_id}/login` | 登录交易账户（admin；建立会话并重走登录链） | → `TD_CONNECT`（契约 td-connection）；生效信号 = `progress` / `td_rtn_status` |
 | POST `/api/td/accounts/{account_id}/logout` | 登出交易账户（admin；任意状态可发 = 强制中断） | → `TD_DISCONNECT`（契约 td-connection）；生效信号同上 |
-| POST `/api/td/accounts/{account_id}/transfer` | 出入金（入金/出金，admin；fire-and-forget，返回 `request_id`） | → `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）；结果 = WS `td_transfer_rsp`（即时失败）/ `td_transfer_rtn`（银行最终结果），见 §2.9.19 |
-| POST `/api/td/accounts/{account_id}/bank-balance` | 银行余额查询（admin；fire-and-forget，返回 `request_id`；每账户单在途） | → `DZ_FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops）；结果 = WS `td_bank_balance_rsp`，见 §2.9.21 |
+| POST `/api/td/accounts/{account_id}/transfer` | 出入金（入金/出金，admin；fire-and-forget，返回 `request_id`） | → `dztrader::FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）；结果 = WS `td_transfer_rsp`（即时失败）/ `td_transfer_rtn`（银行最终结果），见 §2.9.19 |
+| POST `/api/td/accounts/{account_id}/bank-balance` | 银行余额查询（admin；fire-and-forget，返回 `request_id`；每账户单在途） | → `dztrader::FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops）；结果 = WS `td_bank_balance_rsp`，见 §2.9.21 |
 
 > WS 交易事件（契约 webui-ws §2.5）只承载增量，记录基线一律由本节端点拉取。
 
@@ -224,7 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 - **权限**：全部已认证用户可读全部账户（账户级过滤后续，ADR 0045）；账户配置写端点仅 admin（§2.9.7）。
 - **空语义**：items 空数组 = 无数据（不是错误）；缺省口径下资金无记录行 → has_data:false 且资金字段全为 null；持仓 volume=0 的行不返回（绝对态清零帧的库内残留，不是持仓事实）。**历史直查（指定 `date`）下资金只返回该日有记录的行，不生成 `has_data:false` 占位行**。
 - **新鲜度**：交易库是已提交数据（异步持久化，ADR 0042）。WS 交易事件可能先于库提交到达，同一记录按 `seq` 合并（契约 webui-ws §5）；REST 稍后可见属预期，不是丢数据。
-- **交易日表示与命名**：帧/DB 内部交易日为 `DzDate`（距纪元天数）或 DB TEXT，REST/WS JSON 一律输出 `"YYYYMMDD"` 字符串（ADR 0041 决策 4 表示层约定）。记录行键名统一为 `date`（记录自身交易日）；信封键名 trading_day 表达**列表作用域的当前交易日**，是 ADR 0041 决策 4「REST/WS 键统一 date」的**登记例外**（非记录字段；改名需新 ADR/契约修订）。委托/成交/统计记录的 `date` 恒等于 trading_day，持仓/资金行 `date` 取该账户锚点日。**历史直查（指定 `date`）时**：四类记录行 `date` 恒等于请求的 `date`，信封 `trading_day` = 请求日（缺省路径的 `trading_day` 语义不变）。
+- **交易日表示与命名**：帧/DB 内部交易日为 `dztrader::Date`（距纪元天数）或 DB TEXT，REST/WS JSON 一律输出 `"YYYYMMDD"` 字符串（ADR 0041 决策 4 表示层约定）。记录行键名统一为 `date`（记录自身交易日）；信封键名 trading_day 表达**列表作用域的当前交易日**，是 ADR 0041 决策 4「REST/WS 键统一 date」的**登记例外**（非记录字段；改名需新 ADR/契约修订）。委托/成交/统计记录的 `date` 恒等于 trading_day，持仓/资金行 `date` 取该账户锚点日。**历史直查（指定 `date`）时**：四类记录行 `date` 恒等于请求的 `date`，信封 `trading_day` = 请求日（缺省路径的 `trading_day` 语义不变）。
 
 #### 2.9.2 响应信封与游标分页
 
@@ -520,7 +520,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 2. 目标网关（POST 来自 body 的 `gateway`；PUT/DELETE 来自注册表解析结果）必须是已注册的交易网关进程（进程配置中的 `dztd_*`）；否则 400 `{"error":"invalid gateway","code":"invalid_gateway"}`。
 3. 目标网关当前必须为 Running（`process_status`，契约 process）；否则 409 `{"error":"td gateway not running","code":"gateway_not_running"}`。
 4. **通用层字段校验**（POST 与 PUT 都做，规则真相源：契约 td-config §2.2 / §7）：
-   - `account_id` 非空、≤ 31 字节（`DzAccountId` 容量）、ASCII 可见字符 `0x21`–`0x7E`（禁空格 / 禁 `:` / 禁 `/` / 禁 `\` / 禁 `.` / 禁控制字符；后三者因 td 网关以它作 CTP 流文件目录名，ADR 0057）、**不得等于任何已注册进程名**（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_*`/`dztd_*`/`stg.*`）——否则 400 `{"error":"invalid account id","code":"invalid_account_id"}`。
+   - `account_id` 非空、≤ 31 字节（`dztrader::AccountId` 容量）、ASCII 可见字符 `0x21`–`0x7E`（禁空格 / 禁 `:` / 禁 `/` / 禁 `\` / 禁 `.` / 禁控制字符；后三者因 td 网关以它作 CTP 流文件目录名，ADR 0057）、**不得等于任何已注册进程名**（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_*`/`dztd_*`/`stg.*`）——否则 400 `{"error":"invalid account id","code":"invalid_account_id"}`。
    - `account_name`（提供且非空时）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符；否则 400 `{"error":"invalid account name","code":"invalid_account_name"}`。
 5. POST 唯一性：`account_id` 已在账户注册表中（**任何**网关，含已禁用/离线账户）→ 409 `{"error":"account already exists","code":"account_exists"}`。`account_name` 与任何已登记账户的 `account_id` 或 `account_name` 冲突（**展平判定**；留空的名字按 `account_id` 参与判定，NFC 规范化后字节比较）→ 409 `{"error":"account name already exists","code":"account_name_exists"}`。
 6. PUT / DELETE：`account_id` 由账户注册表解析网关（`account_id → gateway`）；注册表无该账户 → 404 `{"error":"account not found","code":"account_not_found"}`。PUT 改名的 `account_name` 唯一性同第 5 条（排除自身）。
@@ -630,7 +630,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.11 资金刷新
 
-写端点，请求交易网关对账户做一次 CTP 资金查询（`DZ_FRAME_TD_REFRESH_REQ`，契约 td-refresh）。与 §2.9.10 同属「写帧 + 生效信号」的 fire-and-forget 形态：响应只表示已写入事件通道。两个入口：单账户（路径参数）与**全部在线账户**（无路径参数，离线账户跳过、不报错）。
+写端点，请求交易网关对账户做一次 CTP 资金查询（`dztrader::FRAME_TD_REFRESH_REQ`，契约 td-refresh）。与 §2.9.10 同属「写帧 + 生效信号」的 fire-and-forget 形态：响应只表示已写入事件通道。两个入口：单账户（路径参数）与**全部在线账户**（无路径参数，离线账户跳过、不报错）。
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
@@ -670,35 +670,35 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.12 手工下单
 
-写端点，把一笔**运维态手工单**（契约 td-order 的 `DZ_FRAME_TD_ORDER_REQ`）写入事件通道，由目标交易网关按 payload `account_id` 归属自取并发往柜台。与 §2.9.10/§2.9.11 同属「写帧 + 异步生效」形态：响应只表示已写入事件通道，**不等待柜台结果**。
+写端点，把一笔**运维态手工单**（契约 td-order 的 `dztrader::FRAME_TD_ORDER_REQ`）写入事件通道，由目标交易网关按 payload `account_id` 归属自取并发往柜台。与 §2.9.10/§2.9.11 同属「写帧 + 异步生效」形态：响应只表示已写入事件通道，**不等待柜台结果**。
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
-| POST `/api/td/orders` | 手工下单（admin），返回平台分配的 `order_id` | → `TD_ORDER_REQ`（basic 帧，payload `DzOrderReq`，契约 td-order）；生效信号 = WS `td_order_report`（同 `order_id`，契约 webui-ws §2.5），pending 清除见 webui-ws §5 第 17 条 |
+| POST `/api/td/orders` | 手工下单（admin），返回平台分配的 `order_id` | → `TD_ORDER_REQ`（basic 帧，payload `dztrader::OrderReq`，契约 td-order）；生效信号 = WS `td_order_report`（同 `order_id`，契约 webui-ws §2.5），pending 清除见 webui-ws §5 第 17 条 |
 
 **请求体**（JSON object，字段缺失/类型不符/取值不在枚举集合 → 400 `{"error":"bad request"}`，不带 `code`）：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
-| instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`DzInstrumentId` 容量 − 1）；按平台 `instrument_id` 身份规则（契约 instrument §5）：国内期货所不加后缀、其余为 `<原生代码>.<交易所id>`。柜台原生代码 CTP 上限 80 字节；注册表内非国内期货所的后缀使加后缀形态落 ≤85 字节（80 + `.` + 交易所 id ≤4），87 字节上限保持；超过 87 的 ID 在 td 写端即被拒行（不截断），不会进库（复核结论随 #626）。合法性由柜台裁决，见「约束」 |
+| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`dztrader::AccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
+| instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`dztrader::InstrumentId` 容量 − 1）；按平台 `instrument_id` 身份规则（契约 instrument §5）：国内期货所不加后缀、其余为 `<原生代码>.<交易所id>`。柜台原生代码 CTP 上限 80 字节；注册表内非国内期货所的后缀使加后缀形态落 ≤85 字节（80 + `.` + 交易所 id ≤4），87 字节上限保持；超过 87 的 ID 在 td 写端即被拒行（不截断），不会进库（复核结论随 #626）。合法性由柜台裁决，见「约束」 |
 | direction | string | 是 | `Long` / `Short`（§2.9.3 枚举名前两个；`Net` / `Unknown` 不是合法出账方向） |
 | position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**本端点不接受** `Auto` / `Unknown`）：运维态手工单 v1 只出显式开平（ADR 0066）。**AUTO 在 td 网关侧已支持**——策略经 `TD_ORDER_REQ` 帧发 `Auto` 时由 td 按 AUTO 顺序表解析；**AUTO 特有**的本地拒单条件是合约被 fail-closed 覆盖（组合/套利、期权、TAS、未识别产品类型）或顺序表配置非法，未就绪 / 未知合约 / 未识别枚举 / 规划失败等**通用**本地拒单条件见同节「拒单的两条路径」（解析规则与代价见契约 td-order「AUTO 开平解析与父单拆单」、ADR 0069）；本端点不开放它属端点范围，不是 td 能力缺失 |
 | price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |
-| volume | number | 是 | 手数，正整数（≤ `DzVolume` 上限） |
-| strategy_id | string | 否 | 策略标识 = 订单**归属**。**缺省**（字段缺失）→ 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；**显式空串** → 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`），仅作历史透传（#787 之前落库、无归属字段的历史行与历史 `/external` 行的改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单，下单板空值归一为 `/manual`）。手输非空值：只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值；非保留值须通过策略 ID 命名规则；按 ASCII 小写匹配已注册策略并规范化为注册表规范 ID，未匹配但合法则原样归属；非法 → 400 `invalid_strategy_id`。改价重报历史 `/external` 行以显式空串携带（服务端归一为 `/external`），不发送字面 `/external`（见 §4 改价、契约 webui-ws §5 第 19 条）。完整规则见下「`strategy_id` 规则」（ADR 0100） |
+| volume | number | 是 | 手数，正整数（≤ `dztrader::Volume` 上限） |
+| strategy_id | string | 否 | 策略标识 = 订单**归属**。**缺省**（字段缺失）→ 保留值 `/manual`（`dztrader::platform::STRATEGY_ID_MANUAL`）；**显式空串** → 保留值 `/external`（`dztrader::platform::STRATEGY_ID_EXTERNAL`），仅作历史透传（#787 之前落库、无归属字段的历史行与历史 `/external` 行的改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单，下单板空值归一为 `/manual`）。手输非空值：只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值；非保留值须通过策略 ID 命名规则；按 ASCII 小写匹配已注册策略并规范化为注册表规范 ID，未匹配但合法则原样归属；非法 → 400 `invalid_strategy_id`。改价重报历史 `/external` 行以显式空串携带（服务端归一为 `/external`），不发送字面 `/external`（见 §4 改价、契约 webui-ws §5 第 19 条）。完整规则见下「`strategy_id` 规则」（ADR 0100） |
 
 字段超长**一律 400，不静默截断**（截断会静默改掉订单归属或合约，属于把错误数据当正确数据）。
 
 **`strategy_id` 规则**（ADR 0100；#1309 已落地；前后端同规则、后端权威）：
 
 - **缺省 / 显式空串**：字段缺失 → `/manual`；显式空串 → `/external`（历史透传：历史空归属行与历史 `/external` 行的改价重报以显式空串携带、归一为 `/external`，不来自下单板；下单板空值归一为 `/manual`）。历史 `/external`、`/sync` 等行展示与导出原样保留，不提供历史策略候选；`/sync` 目前无生产者（契约 td-order），其历史行不具该透传通道，重报按手输规则拒绝（400 `invalid_strategy_id`，不改写归属）。
-- **保留值与合法性**：手输值只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值。非保留值必须通过策略 ID 命名规则（与注册同源，唯一真相源为契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界）：1–63 字节（`DzStrategyId` 容量 − 1）；仅 ASCII 字母 / 数字 / `_` / `-` / `.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头 / 结尾与连续 `..`；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名 / 前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，单一平台登记表，`stg.` 开头按普通合法策略 ID 处理）。
+- **保留值与合法性**：手输值只允许 `/manual` 作为保留值，拒绝 `/external`、`/sync` 及其他任何 `/` 开头值。非保留值必须通过策略 ID 命名规则（与注册同源，唯一真相源为契约 process `dztrader::FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界）：1–63 字节（`dztrader::StrategyId` 容量 − 1）；仅 ASCII 字母 / 数字 / `_` / `-` / `.`；`.` 为分段符，每段以字母或数字开头和结尾、中间可含 `[A-Za-z0-9_-]`；禁止 `.` 开头 / 结尾与连续 `..`；第一段不得是 Windows 设备名（`con`/`prn`/`aux`/`nul`/`com1`–`com9`/`lpt1`–`lpt9`）；不得等于或命中系统保留进程名 / 前缀（`dztraderd`/`dzweb`/`dzsysmon`/`dzmd_`/`dztd_`，单一平台登记表，`stg.` 开头按普通合法策略 ID 处理）。
 - **大小写匹配与规范化**：非保留输入先按 ASCII 小写（仅 A–Z 折叠）在已注册策略集合中查找；命中唯一策略则以注册表规范 ID 写入订单请求 / 帧 / 落库 / 回报（如输入 Demo_0、注册表为 demo_0 → 落为 demo_0）；未命中且语法合法则允许原样作为归属（下单板即时提示「未匹配到已注册策略，将按原样归属」，§4）；不得因大小写命中而接受非法字符。
 - **错误**：`strategy_id` 非 string 属请求体形状错误（400 `bad request` 不带 `code`）；类型正确但值非法（保留值 / 非法字符或结构 / 超长 / Windows 设备名 / 系统保留名或前缀）→ 400 `{"error":"invalid strategy id","code":"invalid_strategy_id"}`（预检校验，不写帧）；与 `POST /api/strategies` 的 `invalid_strategy_id` 同码同规则（§2.14 错误表）。
 - **身份分层不变**：已注册策略全局唯一性查重继续按 ASCII 小写不敏感；运行态查询、帧 `instance_id`、SDK 回报过滤继续精确字节比较；历史行不回改，不追溯修改历史订单归属。
 
-`price_type` **不接受客户端指定**：本端点只发限价单（`DZ_PRICE_LIMIT`）。市价单不在运维态手工单范围内（ADR 0066），需要时另立端点。
+`price_type` **不接受客户端指定**：本端点只发限价单（`dztrader::PriceType::Limit`）。市价单不在运维态手工单范围内（ADR 0066），需要时另立端点。
 
 **预检**（失败时不写帧）：
 
@@ -720,7 +720,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 - **柜台 / 交易所拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，只要 `ErrorID != 0`，如「平今仓位不足」）→ **账户处于 `Ready` 时**写 `NOTIFY_UI`（`WARNING`、`popup=true`：消息中心 + 常驻 toast；既有链路，契约 notify-ui / ADR 0093）；登录链未 `Ready` 期间（含断线重连重放）不产生 `NOTIFY_UI`，只留日志与委托回报处理（契约 notify-ui 账户阶段门 / ADR 0093 Amend #1226 / Amend #1225）。定位成功时沿用既有 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）。通知正文为纯 prose、以 `下单被拒：` 开头，含账户展示名（缺失回落账户 ID）、可得的合约与订单引用、`错误码 {ErrorID}：{ErrorMsg 原文}`（不做错误码分类 / 翻译）。定位不到本地委托（含 `OrderRef` 唯一匹配失败）或 `input_order` 缺失时在 `Ready` 后**仍发通知**但不写委托行；未 `Ready` 时零通知且同样不造委托行；`rsp_info` 缺失或 `ErrorID == 0` 静默；内部告警（如 `order_ref not found`、`no input_order`）只写日志。
 - **网关本地拒单**（`place_order` 出账前校验：不支持的枚举、未就绪、未知合约、暂停交易、字段不支持、风控、AUTO 顺序表非法或合约被 fail-closed 覆盖、规划 / 映射失败、无会话等）→ 至少产生一条 `NOTIFY_UI`（ADR 0098 决策 3；#1310 实现），带可得定位字段（账户展示名 / 账户 ID、合约、订单引用 / 订单编号、错误码 / 原因）；`ReqOrderInsert` 返回非 0（整笔与部分 leg）、部分 leg 发送 / 映射失败、风控拦截（接线既有 `TD_RISK_REJECT` 或统一出口，一条不重复）同属补齐范围。本地输入 / 状态校验类默认 `popup=false` 只进消息中心；最终没发出 / 被拒或发送失败类可按 notify-ui popup 原则 `popup=true`。定位不到本地委托时**不伪造 `ORDER_REPORT` 委托行、不伪造订单**。`ORDER_REPORT` 仍是数据面：能定位时照旧推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）。
 - **撤单被拒**（`on_rsp_order_action` / `on_err_rtn_order_action`，`ErrorID != 0`）→ 账户 `Ready` 时保持既有 `popup=false`，只进消息中心、不弹 toast（见 §2.9.13）；未 `Ready` 时只留日志、不产生通知（ADR 0093 Amend #1226）。
-- **前端不从回报派生 toast**：`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态；前端不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生「委托被拒」本地 toast，也不得从 `remark` 现拼提示（ADR 0098 决策 1）。`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里），前端仍不标注「柜台拒绝 / 网关拒绝」；拒单的数据事实以委托行 `status=Rejected` + `remark` 为准，用户可见失败提示来自 `NOTIFY_UI`。非 `Ready` 期间被抑制的拒单仍可能推委托行而无通知，因此不得用「消息中心没有通知」推断无拒单。
+- **前端不从回报派生 toast**：`ORDER_REPORT` 是数据面，只更新委托状态与关闭下单板等待态；前端不得由 `ORDER_REPORT(Rejected)` 的 `remark` 派生「委托被拒」本地 toast，也不得从 `remark` 现拼提示（ADR 0098 决策 1）。`dztrader::OrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里），前端仍不标注「柜台拒绝 / 网关拒绝」；拒单的数据事实以委托行 `status=Rejected` + `remark` 为准，用户可见失败提示来自 `NOTIFY_UI`。非 `Ready` 期间被抑制的拒单仍可能推委托行而无通知，因此不得用「消息中心没有通知」推断无拒单。
 
 **约束**：
 
@@ -735,19 +735,19 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.13 手工撤单
 
-写端点，把一笔**运维态手工撤单**（契约 td-order 的 `DZ_FRAME_TD_ORDER_CANCEL_REQ`）写入事件通道，由目标交易网关按 payload `account_id` 归属自取并发往柜台。与 §2.9.11/§2.9.12 同属「写帧 + 异步生效」形态：响应只表示已写入事件通道，**不等待柜台结果**。
+写端点，把一笔**运维态手工撤单**（契约 td-order 的 `dztrader::FRAME_TD_ORDER_CANCEL_REQ`）写入事件通道，由目标交易网关按 payload `account_id` 归属自取并发往柜台。与 §2.9.11/§2.9.12 同属「写帧 + 异步生效」形态：响应只表示已写入事件通道，**不等待柜台结果**。
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态**离开可撤集合**——正常是转 `Cancelled`，在途成交则转 `AllTraded`；契约 webui-ws §5 第 18 条），见契约 td-data-sync §7「撤单」 |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `dztrader::OrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态**离开可撤集合**——正常是转 `Cancelled`，在途成交则转 `AllTraded`；契约 webui-ws §5 第 18 条），见契约 td-data-sync §7「撤单」 |
 
-**路径参数**：`order_id` = 平台委托编号，正整数（值域 `DzOrderId` = int64）；非整数 / 非正 / 超值域 → 400 `{"error":"bad request"}`（不带 `code`）。
+**路径参数**：`order_id` = 平台委托编号，正整数（值域 `dztrader::OrderId` = int64）；非整数 / 非正 / 超值域 → 400 `{"error":"bad request"}`（不带 `code`）。
 
 **请求体**（JSON object，字段缺失/类型不符 → 400 `{"error":"bad request"}`，不带 `code`）：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| account_id | string | 是 | 目标账户（撤单帧的路由与归属键），非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
+| account_id | string | 是 | 目标账户（撤单帧的路由与归属键），非空且 ≤ 31 字节（`dztrader::AccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
 
 `account_id` 只用于路由与预检，**不与委托归属交叉校验**（见「不可撤 / 未知委托编号」）。字段超长一律 400，不静默截断。
 
@@ -829,15 +829,15 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 - **账户口径**：与 §2.9.5 一致——只含在线（`Ready`）账户、当前交易日。状态帧的 `date` 与当前交易日不一致（上一交易日残留帧）的账户不计入；未收到过状态帧、或老网关没有 `ext.compliance` 字段的账户**不出现在 `accounts` 里**（不用 0 冒充数据），`totals` 只统计真实上报的账户。
 - **降级**：dzweb 的 `TdDomainService` / `TdStatusDomainService` 未装配 → `200 {"available":false,"reason":"not_ready"}`；不返回 5xx（§2.9.8 精神），也不返回伪造或半截数据。
-- **阈值与预警不在本端点**：阈值是账户配置（契约 td-config §2.2 的 `compliance_thresholds`，经 §2.9.7 写入），超限预警走 `NOTIFY_UI` 弹窗（契约 notify-ui），**不产生** `ORDER_REPORT` / `DZ_FRAME_TD_RISK_REJECT`（ADR 0070 决策 8）。
+- **阈值与预警不在本端点**：阈值是账户配置（契约 td-config §2.2 的 `compliance_thresholds`，经 §2.9.7 写入），超限预警走 `NOTIFY_UI` 弹窗（契约 notify-ui），**不产生** `ORDER_REPORT` / `dztrader::FRAME_TD_RISK_REJECT`（ADR 0070 决策 8）。
 
 #### 2.9.15 批量撤单
 
-写端点，撤掉某账户（可选只撤某合约）下的**全部可撤委托**（合规文档 5.5.2 条；UI 留证物入口见 [ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 4）。与 §2.9.11–§2.9.13 的 fire-and-forget 形态**不同**：本端点**同步等待** td 网关的计数响应（`DZ_FRAME_TD_BATCH_CANCEL_RSP`），因为留证物要求「已受理 n 笔 / 已跳过 m 笔」（契约 td-order「批量撤单」）。
+写端点，撤掉某账户（可选只撤某合约）下的**全部可撤委托**（合规文档 5.5.2 条；UI 留证物入口见 [ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 4）。与 §2.9.11–§2.9.13 的 fire-and-forget 形态**不同**：本端点**同步等待** td 网关的计数响应（`dztrader::FRAME_TD_BATCH_CANCEL_RSP`），因为留证物要求「已受理 n 笔 / 已跳过 m 笔」（契约 td-order「批量撤单」）。
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
-| POST `/api/td/orders/batch_cancel` | 批量撤单（admin） | → `DZ_FRAME_TD_BATCH_CANCEL_REQ`，等 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（同 `request_id`）；委托状态变化仍由 WS `td_order_report` 异步体现 |
+| POST `/api/td/orders/batch_cancel` | 批量撤单（admin） | → `dztrader::FRAME_TD_BATCH_CANCEL_REQ`，等 `dztrader::FRAME_TD_BATCH_CANCEL_RSP`（同 `request_id`）；委托状态变化仍由 WS `td_order_report` 异步体现 |
 
 **为什么是独立路径而不是 `/api/td/orders/{order_id}/cancel` 的批量版**：路径 `{order_id}` 段在本端点没有对应物——范围是**条件**（账户 + 可选合约），不是编号集合。把它做成 `POST /api/td/orders/batch_cancel` 而不是 `POST /api/td/orders?action=batch_cancel`，是因为后者会让「同一路径两种语义」的判别落到 query 上，而 REST 层的路由与预检全按路径分支。
 
@@ -845,8 +845,8 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
-| instrument_id | string | 否 | 合约过滤。提供时须为字符串且 ≤ 87 字节（`DzInstrumentId` 容量 − 1；超长 → 400，不静默截断）；**缺省 / 空串 / `null` = 该账户全部可撤委托**（空串是合法的「不过滤」值，不是「必填但可以为空」的自相矛盾） |
+| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`dztrader::AccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
+| instrument_id | string | 否 | 合约过滤。提供时须为字符串且 ≤ 87 字节（`dztrader::InstrumentId` 容量 − 1；超长 → 400，不静默截断）；**缺省 / 空串 / `null` = 该账户全部可撤委托**（空串是合法的「不过滤」值，不是「必填但可以为空」的自相矛盾） |
 
 **预检**（失败时不写帧，与 §2.9.12/§2.9.13 同一套）：
 
@@ -974,7 +974,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.18 交易账户改密
 
-写端点（**仅 admin**）：请求交易网关修改交易登录密码（`password_type="U"`）或资金密码（`password_type="A"`）→ 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；柜台结果经 WS `td_password_update_rsp` 异步到达（契约 webui-ws §2.2 / §5 第 21 条），并由 td 另发一条 `NOTIFY_UI` 进消息中心（契约 notify-ui）。
+写端点（**仅 admin**）：请求交易网关修改交易登录密码（`password_type="U"`）或资金密码（`password_type="A"`）→ 写 `dztrader::FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；柜台结果经 WS `td_password_update_rsp` 异步到达（契约 webui-ws §2.2 / §5 第 21 条），并由 td 另发一条 `NOTIFY_UI` 进消息中心（契约 notify-ui）。
 
 `POST /api/td/accounts/{account_id}/password`
 
@@ -1015,7 +1015,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.19 交易账户出入金
 
-写端点（**仅 admin**）：请求交易网关发起入金（银行→期货）或出金（期货→银行）→ 写 `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；柜台/银行结果经 WS `td_transfer_rsp`（即时失败/拒绝，仅 `error_id != 0`）与 `td_transfer_rtn`（银行最终结果）异步到达（契约 webui-ws §2.2 / §5 第 22 条），并由 td 对每次最终结果另发一条 `NOTIFY_UI` 进消息中心（契约 notify-ui）。
+写端点（**仅 admin**）：请求交易网关发起入金（银行→期货）或出金（期货→银行）→ 写 `dztrader::FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；柜台/银行结果经 WS `td_transfer_rsp`（即时失败/拒绝，仅 `error_id != 0`）与 `td_transfer_rtn`（银行最终结果）异步到达（契约 webui-ws §2.2 / §5 第 22 条），并由 td 对每次最终结果另发一条 `NOTIFY_UI` 进消息中心（契约 notify-ui）。
 
 `POST /api/td/accounts/{account_id}/transfer`
 
@@ -1123,7 +1123,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 #### 2.9.21 银行余额查询
 
-写端点（**仅 admin**）：在入金 / 出金表单内按当前银行字段查询银行可用 / 可取金额 → 写 `DZ_FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；查询结果经 WS `td_bank_balance_rsp` 异步到达（契约 webui-ws §2.2 / §5 第 23 条）。**结果不落库、不进消息中心、不触发资金刷新**。
+写端点（**仅 admin**）：在入金 / 出金表单内按当前银行字段查询银行可用 / 可取金额 → 写 `dztrader::FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；查询结果经 WS `td_bank_balance_rsp` 异步到达（契约 webui-ws §2.2 / §5 第 23 条）。**结果不落库、不进消息中心、不触发资金刷新**。
 
 `POST /api/td/accounts/{account_id}/bank-balance`
 
@@ -1147,16 +1147,16 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 3. 装配：`td domain` 未装配 → 503 `{"error":"td domain unavailable"}`（不带 `code`）。
 4. **账户在线守卫**（与 §2.9.18 / §2.9.19 同一实现，契约 `td_session_guard.h`）：注册表降级 → 503 `{"error":"account registry unavailable"}`；账户未登记 → 404 `{"error":"account not found","code":"account_not_found"}`；目标网关非 Running → 409 `{"error":"td gateway not running","code":"gateway_not_running"}`；账户不在线（非 Ready）→ 409 `{"error":"account offline","code":"account_offline"}`；写通道不可用 → 503 `{"error":"shm writer not available"}`。**暂停交易（`trading_paused`）不阻止银行余额查询**。
 5. **每账户单在途**：该账户已有在途查询 → 409 `{"error":"bank balance query in progress","code":"bank_balance_busy"}`。
-6. 分配正整数 `request_id`（dzweb 进程内唯一，返回调用方并写入帧）→ 写 `DZ_FRAME_TD_BANK_BALANCE_REQ`；写帧失败 → 503 `{"error":"shm write failed"}`（不带 `code`）并**立即释放**该账户在途占用。
+6. 分配正整数 `request_id`（dzweb 进程内唯一，返回调用方并写入帧）→ 写 `dztrader::FRAME_TD_BANK_BALANCE_REQ`；写帧失败 → 503 `{"error":"shm write failed"}`（不带 `code`）并**立即释放**该账户在途占用。
 
 **响应**：
 
 - 成功：200 `{"ok":true,"request_id":<正整数>}`——只表示已写入事件通道，不等待柜台结果、不读数据库。
-- 结果由 WS `td_bank_balance_rsp`（payload = `DzBankBalanceRsp` 10 字段）表达：成功 `error_id==0` 且 `bank_use_amount` / `bank_fetch_amount` 为数值、`time` 为查询时间（`-1` 显示 `—`）；失败 `error_id!=0`（CTP 错误码或 td 本地失败 1），两金额为 null，`time` 取 OnRtn 的解析值、无 CTP 时间字段时（OnRsp 错误 / OnErrRtn / 本地失败）为 `-1`。`error_msg` 非空时优先展示，缺失时前端用带错误码的中文兜底；10 秒未收到结果只显示「结果未确认」且**不自动重试**；请求超时按「结果不明」处理，不得断言失败或自动重试（§1 客户端超时规则）。
+- 结果由 WS `td_bank_balance_rsp`（payload = `dztrader::platform::BankBalanceRsp` 10 字段）表达：成功 `error_id==0` 且 `bank_use_amount` / `bank_fetch_amount` 为数值、`time` 为查询时间（`-1` 显示 `—`）；失败 `error_id!=0`（CTP 错误码或 td 本地失败 1），两金额为 null，`time` 取 OnRtn 的解析值、无 CTP 时间字段时（OnRsp 错误 / OnErrRtn / 本地失败）为 `-1`。`error_msg` 非空时优先展示，缺失时前端用带错误码的中文兜底；10 秒未收到结果只显示「结果未确认」且**不自动重试**；请求超时按「结果不明」处理，不得断言失败或自动重试（§1 客户端超时规则）。
 
 **约束**：
 
-- **每账户单在途 + 10 秒超时清理**：dzweb 维护每账户至多一笔在途（`account_id → request_id`）；仅当收到该账户的 `DZ_FRAME_TD_BANK_BALANCE_RSP` 且 `request_id` 与在途值匹配时清除占用（`request_id=0` 的无法关联结果原样转发前端忽略、**不清在途**——td 侧在途仍保留到自身 10 秒超时），或由 10 秒超时定时器清除（超时无帧、只清占用）；前端 10 秒未确认后可重新查询（旧查询仍在服务端在途时可能收到 409 `bank_balance_busy`，展示原因后可重试）。
+- **每账户单在途 + 10 秒超时清理**：dzweb 维护每账户至多一笔在途（`account_id → request_id`）；仅当收到该账户的 `dztrader::FRAME_TD_BANK_BALANCE_RSP` 且 `request_id` 与在途值匹配时清除占用（`request_id=0` 的无法关联结果原样转发前端忽略、**不清在途**——td 侧在途仍保留到自身 10 秒超时），或由 10 秒超时定时器清除（超时无帧、只清占用）；前端 10 秒未确认后可重新查询（旧查询仍在服务端在途时可能收到 409 `bank_balance_busy`，展示原因后可重试）。
 - **结果不落库、不进消息中心、不触发资金刷新**：不写 `trade.db` / `platform.db`、不进资金表、不发 `NOTIFY_UI`；查询结果只经 WS 返回，不构成记录基线。
 - **密码安全**：`bank_password` / `future_password` 只在 SHM 帧内明文传输（契约 td-account-ops 安全约束）；HTTP 响应、日志、WS 消息、通知与本地存储不得出现密码明文；日志只记 `account_id` / `request_id` / `error_id` 等非敏感字段。
 - 真实柜台余额字段（`BankUseAmount` / `BankFetchAmount` 语义）、币种、权限与返回时序归 #930 的 `⏳` 真机验证项，不由单元测试/假 CTP 测试证明。
@@ -1714,7 +1714,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_username ON refresh_tokens(usernam
 
 ### 2.14 策略与策略控制台
 
-策略是可管理的独立对象：策略 ID 唯一并直接用于展示与帧身份（不写 `display_name`），**由入口文件名派生**（规则以契约 process `DZ_FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界为唯一真相源），术语见 `GLOSSARY.md`；策略条目字段、期望运行态 `enabled` 与生命周期语义见契约 process。本节定义 REST 入口、响应形状、校验与错误表；WS 消息语义见契约 webui-ws，真相源归属见 §3，前端义务（含状态文案映射）见 §4。
+策略是可管理的独立对象：策略 ID 唯一并直接用于展示与帧身份（不写 `display_name`），**由入口文件名派生**（规则以契约 process `dztrader::FRAME_REQUEST_STRATEGY_REGISTER` 与契约 strategy §身份边界为唯一真相源），术语见 `GLOSSARY.md`；策略条目字段、期望运行态 `enabled` 与生命周期语义见契约 process。本节定义 REST 入口、响应形状、校验与错误表；WS 消息语义见契约 webui-ws，真相源归属见 §3，前端义务（含状态文案映射）见 §4。
 
 **权限**：策略列表与状态（`GET /api/strategies`）对所有登录用户开放（读）；策略内容（入口源码、配置、简介、日志、控制台历史与实时输出）、策略文件工作区（全部文件浏览 / 预览 / 下载 / 编辑 / 上传 / 新建 / 移动 / 删除 / 恢复 / 审计查询）与输入、订阅、保留配置写操作全部仅 admin（服务端校验，非前端隐藏）；写操作仅 admin；`GET /api/strategy-console/config` 登录用户可读。非 admin 访问本节 admin 端点回 403 `{"error":"admin required","code":"admin_required"}`（§1）。所有带 `{id}` 的路径端点限定策略类别：目标不存在或不是策略条目（如网关 / 内部进程条目）一律 404 `{"error":"strategy not found","code":"strategy_not_found"}`。
 

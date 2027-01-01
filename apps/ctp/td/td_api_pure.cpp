@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-#include <dztrader/data_type.h>
+#include <dztrader/types.h>
 #include <dztrader/date_time/date_time.h>
 
 namespace dztrader::ctp {
@@ -332,8 +332,9 @@ bool parse_td_password_update_req(std::string_view payload,
         return fail("payload_not_object");
     }
 
-    // 平台 `DzPasswordUpdateReq` 的 from_json 是 WITH_DEFAULT（缺失字段回退默认值）：此处先
-    // 显式检查必填键的存在性与 JSON 类型（不依赖解码错误把缺失字段当默认值通过），成功后再由
+    // 平台 `dztrader::platform::PasswordUpdateReq` 的 from_json 是
+    // WITH_DEFAULT（缺失字段回退默认值）：此处先 显式检查必填键的存在性与 JSON
+    // 类型（不依赖解码错误把缺失字段当默认值通过），成功后再由
     // 平台类型解码完成字段/键集合的唯一映射，最后在解码结果上做值域校验。
     const auto find_string = [&j](const char* key) -> const nlohmann::json* {
         const auto it = j.find(key);
@@ -381,9 +382,9 @@ bool parse_td_password_update_req(std::string_view payload,
     if (password_type == "U") {
         decoded.erase("currency_id");
     }
-    platform::DzPasswordUpdateReq req;
+    platform::PasswordUpdateReq req;
     try {
-        req = decoded.get<platform::DzPasswordUpdateReq>();
+        req = decoded.get<platform::PasswordUpdateReq>();
     } catch (const std::exception&) {
         // 必填字段类型已逐一预检；此分支仅作防御，不回显字段值。
         return fail("invalid_json");
@@ -542,9 +543,9 @@ bool parse_td_transfer_req(std::string_view payload, TdTransferReq* out, std::st
         return fail("invalid_json");
     }
 
-    platform::DzTransferReq req;
+    platform::TransferReq req;
     try {
-        req = j.get<platform::DzTransferReq>();
+        req = j.get<platform::TransferReq>();
     } catch (const std::exception&) {
         // 必填字段类型已逐一预检；此分支仅作防御，不回显字段值。
         return fail("invalid_json");
@@ -662,9 +663,9 @@ bool parse_td_bank_balance_req(std::string_view payload,
         return fail("invalid_json");
     }
 
-    platform::DzBankBalanceReq req;
+    platform::BankBalanceReq req;
     try {
-        req = j.get<platform::DzBankBalanceReq>();
+        req = j.get<platform::BankBalanceReq>();
     } catch (const std::exception&) {
         // 必填字段类型已逐一预检；此分支仅作防御，不回显字段值。
         return fail("invalid_json");
@@ -750,9 +751,13 @@ bool account_query_matches(const std::vector<std::string>& configured, const std
 // 2018 三态去重判定 (契约 account-status 场景 2/3): 与 write_account_status 的内联条件一致,
 // 抽出纯函数供突变测试 (audit C-F1)。同态且同交易日不推; 同态但交易日变化 (日切) 必推
 // (契约场景 3); Offline 恒推。
-bool should_push_account_status(
-    DzAccountState last, int32_t last_date, DzAccountState next, int32_t next_date, bool force) {
-    return force || last != next || last_date != next_date || next == DZ_ACCOUNT_OFFLINE;
+bool should_push_account_status(dztrader::AccountState last,
+                                int32_t last_date,
+                                dztrader::AccountState next,
+                                int32_t next_date,
+                                bool force) {
+    return force || last != next || last_date != next_date ||
+           next == dztrader::AccountState::Offline;
 }
 
 // "YYYYMMDD" -> 距纪元天数; 空串/非法回落 0 (契约: 非 Ready 或缺失交易日 = 0)。
@@ -768,9 +773,9 @@ int32_t epoch_day_from_yyyymmdd(const std::string& yyyymmdd) {
     }
 }
 
-int32_t account_status_date(DzAccountState state, const std::string& date) {
+int32_t account_status_date(dztrader::AccountState state, const std::string& date) {
     // 契约 account-status: Ready 时 = 登录返回交易日, Offline/LoggingIn 恒 0
-    if (state != DZ_ACCOUNT_READY || date.empty()) {
+    if (state != dztrader::AccountState::Ready || date.empty()) {
         return 0;
     }
     return epoch_day_from_yyyymmdd(date);

@@ -53,6 +53,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader::bar;
+using namespace dztrader;
 using namespace dztrader::strategy_api::test;
 
 namespace {
@@ -242,8 +243,8 @@ TEST(DifferentialAcceptanceTest, HandcraftedStreamCoversAllSixScenarioKinds) {
     std::size_t auction_ticks = 0;
     std::size_t same_second_dups = 0;
     std::size_t distinct_days = 0;
-    DzDate last_day = 0;
-    DzTime previous_clock = 0;
+    dztrader::Date last_day{0};
+    dztrader::Time previous_clock{0};
     bool has_previous = false;
     for (const DiffTick& item : stream.ticks) {
         if (item.expect != DiffDrop::None) {

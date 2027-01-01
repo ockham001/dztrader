@@ -35,7 +35,7 @@
 
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
-#include <dztrader/struct.h>
+#include <dztrader/structs.h>
 
 #include "td/td_account_session_pure.h"
 #include "td/td_compliance_stats.h"
@@ -150,23 +150,23 @@ public:
     /// -> 撤单定位登记). 预冻结 / 释放经传入的 `position_book` 发起。
     /// 失败 (非 Ready / 未知合约 / 枚举非法 / 风控拒绝 / instrument 未就绪 / 规划失败 /
     /// CTP 返回非 0) 记日志, 不抛异常.
-    void place_order(const DzOrderReq& req, PositionBook& position_book);
+    void place_order(const dztrader::OrderReq& req, PositionBook& position_book);
 
     /// **撤单发送的唯一实现**（`cancel_order` 与 `cancel_orders_batch` 共用）。
     ///
     /// @param order_id 目标父单
     /// @return 发送统计；`NothingToCancel` 语义（无候选 / 无执行环境）由调用方按
     ///   `candidates == 0` 与执行环境自行判定——本函数只报事实，不翻译成三态
-    CancelSendResult cancel_parent_legs(DzOrderId order_id);
+    CancelSendResult cancel_parent_legs(dztrader::OrderId order_id);
 
     /// 合规计数（#585 / ADR 0070 决策 3）：撤单笔数按**实际发出的报文**（leg）计，
     /// 重复撤单按父单判一次。
-    void record_cancel_sent(DzOrderId order_id, const CancelSendResult& result);
+    void record_cancel_sent(dztrader::OrderId order_id, const CancelSendResult& result);
 
     /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
     /// `ReqOrderAction`（契约 td-order「撤单定位语义」）。
     /// @return {@link CancelOutcome}：全部发出 / 部分发出 / 无可撤。
-    CancelOutcome cancel_order(DzOrderId order_id);
+    CancelOutcome cancel_order(dztrader::OrderId order_id);
 
     /// **批量撤单**（#586 / 合规文档 5.5.2 条 / 契约 td-order「批量撤单」）：按条件（账户 +
     /// 可选合约）撤掉一批父单，并回报父单粒度的计数。
@@ -270,15 +270,15 @@ public:
 
     // === 测试接缝转发（AccountSession inline 入口调用；行为与原实现逐字等价） ===
     /// 把一条 `order_ref → order_id` 登记进 `order_ref_map_`。
-    void seed_order_ref(const std::string& order_ref, DzOrderId order_id) {
+    void seed_order_ref(const std::string& order_ref, dztrader::OrderId order_id) {
         order_ref_map_.insert_by_order_ref(order_ref, order_id);
     }
     /// 把一条 leg 的撤单定位上下文登记进 `order_ref_map_`。
-    void seed_cancel_context(DzOrderId order_id, const CancelContext& ctx) {
+    void seed_cancel_context(dztrader::OrderId order_id, const CancelContext& ctx) {
         order_ref_map_.insert_cancel_context(order_id, ctx);
     }
     /// 该父单已登记的 leg 撤单上下文 `OrderRef` 列表（登记顺序）。
-    [[nodiscard]] std::vector<std::string> cancel_leg_refs(DzOrderId order_id) const {
+    [[nodiscard]] std::vector<std::string> cancel_leg_refs(dztrader::OrderId order_id) const {
         const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
         std::vector<std::string> refs;
         if (contexts != nullptr) {
@@ -333,7 +333,7 @@ private:
 
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
     ///
-    /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
+    /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`dztrader::FRAME_TD_RISK_REJECT` 承载「拦截」语义，
     /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
     /// `popup = true`：验收要求「对接警示」可截图（常驻 toast），非 toast 的通知只有消息
     /// 中心可见——ADR 0070 / TZQX-0004 的验收形态依赖它，属 ADR 0080 白名单之外的既有强制项。
@@ -375,11 +375,11 @@ private:
     /// @param popup 是否出常驻 toast（false = 只进消息中心）
     void notify_order_failed(const std::string& message, bool popup);
 
-    /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
-    void write_order_rpt(const DzOrderReport& rpt);
+    /// 推 dztrader::OrderReport 到 SHM (dztrader::FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
+    void write_order_rpt(const dztrader::OrderReport& rpt);
 
-    /// 推 DzTradeReport 到 SHM (DZ_FRAME_TRADE_REPORT, 通用字段).
-    void write_trade_rpt(const DzTradeReport& rpt);
+    /// 推 dztrader::TradeReport 到 SHM (dztrader::FRAME_TRADE_REPORT, 通用字段).
+    void write_trade_rpt(const dztrader::TradeReport& rpt);
 
     /// C3: 推拒绝订单回报到 SHM (status=REJECTED), 让策略进程感知拒单.
     /// 落帧 / 落库完成（或异常兜底）后经 `notify_order_failed` 补发恰好一条 `NOTIFY_UI`
@@ -390,13 +390,13 @@ private:
     /// @param order_ref 通知正文的订单引用（可得时填；不写入 remark / 落库）
     /// @param notification_reason 通知正文的用户可读原因（空 = 复用 reason；remark 保留
     ///   机读形态时用它换成不含英文状态枚举 / key=value 的自然句，见 notify-ui 文案规范）
-    void reject_order(const DzOrderReq& req,
+    void reject_order(const dztrader::OrderReq& req,
                       const std::string& reason,
                       bool popup,
                       std::string_view order_ref = {},
                       std::string_view notification_reason = {});
 
-    /// C3: 推风控拒绝帧到 SHM (DZ_FRAME_TD_RISK_REJECT, 设计 §8.2)
+    /// C3: 推风控拒绝帧到 SHM (dztrader::FRAME_TD_RISK_REJECT, 设计 §8.2)
     void write_risk_reject(const std::string& account_id,
                            const std::string& rule_name,
                            const std::string& reason);
@@ -404,20 +404,20 @@ private:
     // === place_order 阶段辅助（#968：行为等价拆分，热路径不新增查找/拷贝/间接调用） ===
     /// 出账前枚举闸门（价格类型 → 开平 → 方向）。不合法时按原顺序记 WARN + reject_order，
     /// 返回 true = 已拒单（调用方 return）。必须排在就绪检查之前。
-    [[nodiscard]] bool reject_unsupported_order_enums(const DzOrderReq& req);
+    [[nodiscard]] bool reject_unsupported_order_enums(const dztrader::OrderReq& req);
     /// 父单骨架 + 全部计划 leg 的预登记（任何 `ReqOrderInsert` 之前完成）。
     /// @param first_order_ref 首条 leg 使用的 order_ref 基数（`order_ref_ + 1`）
-    void seed_order_plan(const DzOrderReq& req,
+    void seed_order_plan(const dztrader::OrderReq& req,
                          const std::string& exchange_id,
                          const OrderPlan& plan,
                          int64_t first_order_ref);
     /// 冷路径：丢弃计划集中 [from_index, leg_count) 的 leg 槽（映射失败 / 发送失败共用）。
-    void drop_planned_legs_from(DzOrderId order_id,
+    void drop_planned_legs_from(dztrader::OrderId order_id,
                                 int64_t first_order_ref,
                                 std::size_t from_index,
                                 std::size_t leg_count);
     /// 冷路径：父单级映射回滚（`strategy_id` 与父单开平语义的父单级登记）。
-    void rollback_parent_mappings(DzOrderId order_id);
+    void rollback_parent_mappings(dztrader::OrderId order_id);
 
     /// 上报一条回报里的未知枚举: 每个种类计一次数 + ERROR 日志 + notify_ui (popup=false)
     /// (issue #367 上报口径). 只计数与通知, **不触发任何查询** (ADR 0049: 持仓无周期查询,

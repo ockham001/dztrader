@@ -1,8 +1,8 @@
 # 帧契约：行情连接与订阅
 
-本文件覆盖 `DZ_FRAME_REQUEST_MD_CONNECT`、`DZ_FRAME_REQUEST_MD_DISCONNECT`、`DZ_FRAME_REQUEST_MD_SUBSCRIBE`、`DZ_FRAME_QUERY_MD_SUBSCRIPTIONS`、`DZ_FRAME_RTN_MD_SUBSCRIPTIONS`、`DZ_FRAME_NOTIFY_MD_STARTED`、`DZ_FRAME_NOTIFY_MD_STOPPED` 七个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `dztrader::FRAME_REQUEST_MD_CONNECT`、`dztrader::FRAME_REQUEST_MD_DISCONNECT`、`dztrader::FRAME_REQUEST_MD_SUBSCRIBE`、`dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS`、`dztrader::FRAME_RTN_MD_SUBSCRIPTIONS`、`dztrader::FRAME_NOTIFY_MD_STARTED`、`dztrader::FRAME_NOTIFY_MD_STOPPED` 七个帧。总则见《帧契约：通用规则》。
 
-全部帧使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = 行情进程名（定向帧为目标进程，广播帧为来源进程）。
+全部帧使用 `dztrader::ExtInstFrameHeader` 扩展头，`instance_id` = 行情进程名（定向帧为目标进程，广播帧为来源进程）。
 
 类型层真相源：
 - 订阅状态管理与查询：`libs/platform/include/dztrader/platform/subscription_manager.h`（`SubState`/`SubscriptionDetail`/`RtnMdSubscriptionsRsp`/`SUBSCRIPTION_QUERY_MAX`）
@@ -42,7 +42,7 @@
 
 ---
 
-## DZ_FRAME_REQUEST_MD_CONNECT / DZ_FRAME_REQUEST_MD_DISCONNECT
+## dztrader::FRAME_REQUEST_MD_CONNECT / dztrader::FRAME_REQUEST_MD_DISCONNECT
 
 **语义**：请求指定行情进程建立 / 断开连接（登录 / 登出）
 **数据流**：形态 3（总则 §4.2）——UI → dzweb → 目标行情进程（帧头 `instance_id` = 行情进程名）；前端入口 `POST /api/market-sources/{id}/login|logout`（契约 rest）或 WS `md_connect`/`md_disconnect`（契约 webui-ws，两路等效）；无 RTN，结果经该进程 `RTN_PROGRESS` 与 `RTN_MD_STATUS.last_error`（失败原因，契约 md-status）体现（ack 仅表示已写通道）
@@ -57,7 +57,7 @@
 
 ---
 
-## DZ_FRAME_REQUEST_MD_SUBSCRIBE
+## dztrader::FRAME_REQUEST_MD_SUBSCRIBE
 
 **语义**：请求目标行情进程对某订阅者执行订阅/退订操作
 **数据流**：形态 5（总则 §4.2）——订阅方进程（策略/数据存储等）→ 目标 md 进程（帧头 `instance_id` = 行情进程名，订阅者身份在 payload `instance_id`）；无前端入口（策略侧 API 已封装）；无 RTN，结果经订阅状态查询间接体现
@@ -77,7 +77,7 @@
 
 ---
 
-## DZ_FRAME_QUERY_MD_SUBSCRIPTIONS
+## dztrader::FRAME_QUERY_MD_SUBSCRIPTIONS
 
 **语义**：查询目标行情进程的订阅详情
 **数据流**：形态 1（总则 §4.2）——dzweb → 目标 md 进程（帧头 `instance_id` = 行情进程名）；前端入口 WS `query_md_subscriptions`（契约 webui-ws；REST 未提供）；响应帧 `RTN_MD_SUBSCRIPTIONS` → 不进镜像 → WS 消息 `md_rtn_subscriptions`
@@ -102,7 +102,7 @@
 
 ---
 
-## DZ_FRAME_RTN_MD_SUBSCRIPTIONS
+## dztrader::FRAME_RTN_MD_SUBSCRIPTIONS
 
 **语义**：行情进程推送订阅详情查询结果
 **数据流**：形态 4"不进镜像"变体（总则 §4.2）——md 进程（帧头 `instance_id` = 行情进程名）→ dzweb 注入 `source` 后透传 → 前端；无独立前端入口（仅由查询触发）
@@ -145,13 +145,13 @@
 
 ## 行情服务生命周期通知
 
-两个帧（`DZ_FRAME_NOTIFY_MD_STARTED` / `DZ_FRAME_NOTIFY_MD_STOPPED`）为行情服务的后台生命周期广播，均为**形态 5（总则 §4.2）**：流向订阅进程，供其维护行情通道的接入/断开接入；无前端入口、无 RTN、不进镜像。均为空 payload，`instance_id` = 行情进程名。
+两个帧（`dztrader::FRAME_NOTIFY_MD_STARTED` / `dztrader::FRAME_NOTIFY_MD_STOPPED`）为行情服务的后台生命周期广播，均为**形态 5（总则 §4.2）**：流向订阅进程，供其维护行情通道的接入/断开接入；无前端入口、无 RTN、不进镜像。均为空 payload，`instance_id` = 行情进程名。
 
 > 与 UI 状态的关系：本组帧仅服务后台订阅进程，前端 UI 不消费。前端判断行情进程的运行/停止状态以《帧契约：进程》的 `RTN_PROCESS_STATUS` / `RTN_PROCESS_CONFIG` 为准；判断登录/健康细粒度状态以 `RTN_PROGRESS`（契约 progress）为准。
 
-> 普通策略 SDK 语义：策略进程收到 `NOTIFY_MD_STARTED` 后由 SDK 自动按期望订阅集合全量补订阅（期望集合由 SDK 维护；不重开 reader、不重新接入），`instance_id` 非本策略绑定源时忽略；收到 `NOTIFY_MD_STOPPED` 由策略 SDK 拦截忽略（reader 保持打开）。策略读者生命周期与进程同长，md 停止/删除时不关闭——由 master 在 spawn 前预注册、退出后清理，不再依赖 DZ_FRAME_REQUEST_MD_READER_REGISTER/DZ_FRAME_REQUEST_MD_READER_UNREGISTER 帧做运行时握手（DZ_FRAME_REQUEST_MD_READER_REGISTER–DZ_FRAME_RTN_MD_READER_UNREGISTER 保留供手工/外部进程接入）。
+> 普通策略 SDK 语义：策略进程收到 `NOTIFY_MD_STARTED` 后由 SDK 自动按期望订阅集合全量补订阅（期望集合由 SDK 维护；不重开 reader、不重新接入），`instance_id` 非本策略绑定源时忽略；收到 `NOTIFY_MD_STOPPED` 由策略 SDK 拦截忽略（reader 保持打开）。策略读者生命周期与进程同长，md 停止/删除时不关闭——由 master 在 spawn 前预注册、退出后清理，不再依赖 dztrader::FRAME_REQUEST_MD_READER_REGISTER/dztrader::FRAME_REQUEST_MD_READER_UNREGISTER 帧做运行时握手（dztrader::FRAME_REQUEST_MD_READER_REGISTER–dztrader::FRAME_RTN_MD_READER_UNREGISTER 保留供手工/外部进程接入）。
 
-### DZ_FRAME_NOTIFY_MD_STARTED
+### dztrader::FRAME_NOTIFY_MD_STARTED
 
 **语义**：某行情服务已启动就绪，可对其行情通道发起订阅
 **数据流**：形态 5——md → 广播（`instance_id` = 行情进程名）
@@ -159,7 +159,7 @@
 
 **约束**：仅后台进程消费。此前接入过该通道的非策略进程据此重新接入该通道并重新订阅合约；普通策略进程由 SDK 自动补订阅（见上）。master 收到后置位通道就绪并回调 supervisor 启动该源 pending 策略。dzweb / 前端不处理。
 
-### DZ_FRAME_NOTIFY_MD_STOPPED
+### dztrader::FRAME_NOTIFY_MD_STOPPED
 
 **语义**：某行情服务已停止，应断开接入对应行情通道
 **数据流**：形态 5——master → 广播（`instance_id` = 被停止的行情进程名；进程退出无法自行广播，由 master 代发）

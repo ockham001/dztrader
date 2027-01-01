@@ -38,21 +38,21 @@ void PersistCoordinator::persist_trade(const TradeRecord& r) {
     writers_.trade.enqueue(PersistTask{PersistTask::Kind::Trade, r});
 }
 
-void PersistCoordinator::persist_position(const DzPositionInfo& pos) {
+void PersistCoordinator::persist_position(const dztrader::PositionInfo& pos) {
     writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                                       .data = std::vector<DzPositionInfo>{pos},
+                                       .data = std::vector<dztrader::PositionInfo>{pos},
                                        .account_id = account_id_,
                                        .trading_day = trading_day_});
 }
 
-void PersistCoordinator::persist_position_rebuild(std::vector<DzPositionInfo> positions) {
+void PersistCoordinator::persist_position_rebuild(std::vector<dztrader::PositionInfo> positions) {
     writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
                                        .data = std::move(positions),
                                        .account_id = account_id_,
                                        .trading_day = trading_day_});
 }
 
-void PersistCoordinator::persist_trading_account(const DzTradingAccount& acct) {
+void PersistCoordinator::persist_trading_account(const dztrader::TradingAccount& acct) {
     writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
                                        .data = acct,
                                        .account_id = account_id_,

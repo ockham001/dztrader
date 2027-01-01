@@ -64,22 +64,22 @@ namespace dztrader::webui {
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，`POST /api/td/trading_accounts/refresh_all`（同节）则对全部
-/// 在线账户逐个下发、离线账户跳过；两者都经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`
+/// 在线账户逐个下发、离线账户跳过；两者都经 `ShmWriter` 写 `dztrader::FRAME_TD_REFRESH_REQ`
 /// （fire-and-forget）；
 /// `POST /api/td/orders`（§2.9.12，仅 admin）同一套账户在线预检，再从跨进程共享计数器取
-/// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）；
+/// `order_id` 并经 `ShmWriter` 写 `dztrader::FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）；
 /// `POST /api/td/orders/{order_id}/cancel`（§2.9.13，仅 admin）同一套账户在线预检，写
-/// `DZ_FRAME_TD_ORDER_CANCEL_REQ`（basic 帧，复用既有 `order_id`，不分配编号）。
+/// `dztrader::FRAME_TD_ORDER_CANCEL_REQ`（basic 帧，复用既有 `order_id`，不分配编号）。
 /// `POST /api/td/accounts/{account_id}/password`（§2.9.18，仅 admin）同一套账户在线预检，
-/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`
+/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `dztrader::FRAME_TD_PASSWORD_UPDATE_REQ`
 /// （JSON ext 帧，契约 td-account-ops；结果经 WS `td_password_update_rsp` 异步到达）。
 /// `POST /api/td/accounts/{account_id}/transfer`（§2.9.19，仅 admin）同一套账户在线预检，
-/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_TRANSFER_REQ`
+/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `dztrader::FRAME_TD_TRANSFER_REQ`
 /// （JSON ext 帧，契约 td-account-ops；结果经 WS `td_transfer_rsp` / `td_transfer_rtn`
 /// 异步到达）。
 /// `POST /api/td/accounts/{account_id}/bank-balance`（§2.9.21，仅 admin）同一套账户在线预检，
 /// 每账户单在途（已有在途 → 409 `bank_balance_busy`），分配正整数 `request_id` 并经
-/// `ShmWriter` 写 `DZ_FRAME_TD_BANK_BALANCE_REQ`（JSON ext 帧，契约 td-account-ops；结果经
+/// `ShmWriter` 写 `dztrader::FRAME_TD_BANK_BALANCE_REQ`（JSON ext 帧，契约 td-account-ops；结果经
 /// WS `td_bank_balance_rsp` 异步到达；在途占用由 RSP 或 10 秒超时清除）。
 ///
 /// 线程：drogon 固定单 IO 线程且查询为同步只读 + 200ms busy_timeout（§2.9），
@@ -256,7 +256,7 @@ public:
                                    std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11）：
-    /// 手动刷新单账户资金快照（任意已认证用户，非 admin）→ `DZ_FRAME_TD_REFRESH_REQ`。
+    /// 手动刷新单账户资金快照（任意已认证用户，非 admin）→ `dztrader::FRAME_TD_REFRESH_REQ`。
     /// 预检：注册表解析（404）→ 网关已注册且 Running（409）→ 账户在线 Ready（409）
     /// → 写通道（503）；预检失败不写帧。200 `{"ok":true}` 只表示已写入事件通道。
     void refresh_trading_account(const drogon::HttpRequestPtr& req,
@@ -265,7 +265,7 @@ public:
 
     /// POST `/api/td/trading_accounts/refresh_all`（契约 rest §2.9.11）：手动刷新**全部在线
     /// （Ready）账户**的资金快照（任意已认证用户，非 admin）→ 每个在线账户各写一帧
-    /// `DZ_FRAME_TD_REFRESH_REQ`（payload 带该账户 `account_id`，`request_id` 固定 0，
+    /// `dztrader::FRAME_TD_REFRESH_REQ`（payload 带该账户 `account_id`，`request_id` 固定 0，
     /// fire-and-forget）。
     ///
     /// 预检：domain 装配（503 `td domain unavailable`）→ 写通道不可用（未装配或未就绪）→
@@ -284,8 +284,9 @@ public:
     /// POST `/api/td/orders`（契约 rest §2.9.12）：手工下单（**仅 admin**），只发限价单。
     /// body `{account_id, instrument_id, direction, position_effect, price, volume,
     /// strategy_id?}`。`strategy_id` 规则见契约 rest §2.9.12「`strategy_id` 规则」与
-    /// ADR 0100：缺省 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；显式空串 → 保留值
-    /// `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报原样透传，#801）；
+    /// ADR 0100：缺省 → 保留值 `/manual`（`dztrader::platform::STRATEGY_ID_MANUAL`）；显式空串 →
+    /// 保留值
+    /// `/external`（`dztrader::platform::STRATEGY_ID_EXTERNAL`，历史空归属行改价重报原样透传，#801）；
     /// 非空输入只允许精确 `/manual` 作为保留值（大小写敏感，拒绝 `/external`、`/sync`
     /// 及其他任何 `/` 开头值），其余必须通过共享策略 ID 命名规则
     /// （`platform::validate_strategy_id`：1–63 字节 / 字符 / 分段 / Windows 设备名 /
@@ -323,7 +324,7 @@ public:
     /// 缺省/空串 = 该账户全部可撤委托。
     ///
     /// **与相邻写端点的形态差异**（重要）：本端点**同步等待** td 的计数响应
-    /// （`DZ_FRAME_TD_BATCH_CANCEL_RSP`），不是 fire-and-forget。原因是留证物要求
+    /// （`dztrader::FRAME_TD_BATCH_CANCEL_RSP`），不是 fire-and-forget。原因是留证物要求
     /// 「已受理 n 笔 / 已跳过 m 笔」，而「跳过」的判据只在 td 进程内（leg 终态的唯一真相源）。
     /// 因此在途登记 + 超时兜底在 `BatchCancelService`（经 `domain_` 取）。
     ///
@@ -335,7 +336,7 @@ public:
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/accounts/{account_id}/password`（契约 rest §2.9.18）：交易账户改密
-    /// （**仅 admin**），写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。
+    /// （**仅 admin**），写 `dztrader::FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。
     ///
     /// 请求体 `{password_type, old_password, new_password, currency_id?}`：
     /// - `password_type` ∈ {`"U"`, `"A"`}；`old_password`/`new_password` 必填、非空且
@@ -355,7 +356,7 @@ public:
                          const std::string& account_id);
 
     /// POST `/api/td/accounts/{account_id}/transfer`（契约 rest §2.9.19）：交易账户出入金
-    /// （**仅 admin**），写 `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）。
+    /// （**仅 admin**），写 `dztrader::FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）。
     ///
     /// 请求体 `{direction, amount, bank_id, bank_account, bank_password, future_password,
     /// currency_id?, cust_type?}`：
@@ -379,7 +380,8 @@ public:
                   const std::string& account_id);
 
     /// POST `/api/td/accounts/{account_id}/bank-balance`（契约 rest §2.9.21）：交易账户
-    /// 银行余额查询（**仅 admin**），写 `DZ_FRAME_TD_BANK_BALANCE_REQ`（契约 td-account-ops）。
+    /// 银行余额查询（**仅 admin**），写 `dztrader::FRAME_TD_BANK_BALANCE_REQ`（契约
+    /// td-account-ops）。
     ///
     /// 请求体 `{bank_id, bank_account, bank_password, future_password, currency_id?,
     /// cust_type?}`（无金额/方向字段）：

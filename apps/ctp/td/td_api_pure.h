@@ -6,8 +6,8 @@
 #include <string_view>
 #include <vector>
 
-#include <dztrader/data_type.h>                // DzAccountState
-#include <dztrader/platform/td_account_ops.h>  // DzPasswordUpdateReq（契约唯一类型源）
+#include <dztrader/types.h>                    // dztrader::AccountState
+#include <dztrader/platform/td_account_ops.h>  // dztrader::platform::PasswordUpdateReq（契约唯一类型源）
 
 #include "common/trading_calendar.h"  // AutoLoginSchedView (自动调度决策入参)
 #include "td/td_config.h"
@@ -81,8 +81,11 @@ bool account_query_matches(const std::vector<std::string>& configured, const std
 /// 同态但 `date` 变化 (日切) 必推; Offline 恒推 (删账户/崩溃兜底语义)。
 /// `last_date`/`next_date` 是帧内交易日 (已由 account_status_date 归一化: 非 Ready 恒 0)。
 /// force (快照/查询应答) 绕过去重。
-bool should_push_account_status(
-    DzAccountState last, int32_t last_date, DzAccountState next, int32_t next_date, bool force);
+bool should_push_account_status(dztrader::AccountState last,
+                                int32_t last_date,
+                                dztrader::AccountState next,
+                                int32_t next_date,
+                                bool force);
 
 /// "YYYYMMDD" -> 距纪元天数; 空串/非法回落 0 (契约: 非 Ready 或缺失交易日 = 0)。
 /// Date::from_string 抛异常在此消化。
@@ -90,9 +93,9 @@ int32_t epoch_day_from_yyyymmdd(const std::string& yyyymmdd);
 
 /// 契约 account-status: 帧内 `date` 仅 Ready 时为登录返回交易日, 其余状态恒 0。
 /// 非法/缺失交易日回落 0。
-int32_t account_status_date(DzAccountState state, const std::string& date);
+int32_t account_status_date(dztrader::AccountState state, const std::string& date);
 
-/// DZ_FRAME_TD_REFRESH_REQ payload（契约 td-refresh）：调用方追踪字段 request_id 原样记录。
+/// dztrader::FRAME_TD_REFRESH_REQ payload（契约 td-refresh）：调用方追踪字段 request_id 原样记录。
 struct TdRefreshReq {
     std::string account_id;  ///< 目标账户（非空）
     int64_t request_id = 0;  ///< 调用方追踪 ID（可选，缺失 = 0；非整数视为非法帧）
@@ -103,13 +106,13 @@ struct TdRefreshReq {
 /// invalid_account_id / invalid_request_id），调用方整帧忽略并记 WARN。
 bool parse_td_refresh_req(std::string_view payload, TdRefreshReq* out, std::string* error);
 
-/// DZ_FRAME_TD_PASSWORD_UPDATE_REQ payload（契约 td-account-ops「修改密码」/ #931）。
+/// dztrader::FRAME_TD_PASSWORD_UPDATE_REQ payload（契约 td-account-ops「修改密码」/ #931）。
 ///
-/// 字段与 JSON 键集合的**唯一真相源**是平台头 `platform::DzPasswordUpdateReq`（与批量撤单
+/// 字段与 JSON 键集合的**唯一真相源**是平台头 `platform::PasswordUpdateReq`（与批量撤单
 /// 直接复用平台类型的口径一致）；本别名仅保留 td 侧既有符号名，不重复定义字段。
 /// 密码字段为敏感值，只供 CTP 请求构造、会话内存回写与失败原因脱敏，不得出现在日志 /
 /// 通知 / RSP / 错误原因中。解析校验见 `parse_td_password_update_req`。
-using TdPasswordUpdateReq = platform::DzPasswordUpdateReq;
+using TdPasswordUpdateReq = platform::PasswordUpdateReq;
 
 /// 解析并校验 TD_PASSWORD_UPDATE_REQ JSON payload（契约 td-account-ops「校验」）。
 ///
@@ -123,12 +126,12 @@ bool parse_td_password_update_req(std::string_view payload,
                                   TdPasswordUpdateReq* out,
                                   std::string* error);
 
-/// DZ_FRAME_TD_TRANSFER_REQ payload（契约 td-account-ops「出入金请求」/ #932）。
+/// dztrader::FRAME_TD_TRANSFER_REQ payload（契约 td-account-ops「出入金请求」/ #932）。
 ///
-/// 字段与 JSON 键集合的唯一真相源是平台头 `platform::DzTransferReq`；本别名仅保留 td
+/// 字段与 JSON 键集合的唯一真相源是平台头 `platform::TransferReq`；本别名仅保留 td
 /// 侧既有符号名。`bank_password` / `future_password` 为敏感值，不得出现在日志 / 通知 /
 /// RSP / 错误原因中。解析校验见 `parse_td_transfer_req`。
-using TdTransferReq = platform::DzTransferReq;
+using TdTransferReq = platform::TransferReq;
 
 /// 解析并校验 TD_TRANSFER_REQ JSON payload（契约 td-account-ops「出入金请求」）。
 ///
@@ -142,12 +145,12 @@ using TdTransferReq = platform::DzTransferReq;
 /// `*out`）。
 bool parse_td_transfer_req(std::string_view payload, TdTransferReq* out, std::string* error);
 
-/// DZ_FRAME_TD_BANK_BALANCE_REQ payload（契约 td-account-ops「银行余额查询」/ #934）。
+/// dztrader::FRAME_TD_BANK_BALANCE_REQ payload（契约 td-account-ops「银行余额查询」/ #934）。
 ///
-/// 字段与 JSON 键集合的唯一真相源是平台头 `platform::DzBankBalanceReq`；本别名仅保留 td
+/// 字段与 JSON 键集合的唯一真相源是平台头 `platform::BankBalanceReq`；本别名仅保留 td
 /// 侧既有符号名。`bank_password` / `future_password` 为敏感值，不得出现在日志 / RSP /
 /// 错误原因中。解析校验见 `parse_td_bank_balance_req`。
-using TdBankBalanceReq = platform::DzBankBalanceReq;
+using TdBankBalanceReq = platform::BankBalanceReq;
 
 /// 解析并校验 TD_BANK_BALANCE_REQ JSON payload（契约 td-account-ops「银行余额查询」）。
 ///
@@ -163,8 +166,8 @@ bool parse_td_bank_balance_req(std::string_view payload, TdBankBalanceReq* out, 
 /// 账户上次推送的状态缓存 (三态去重口径: 状态 + 帧内交易日)。
 /// 同态但交易日变化 (日切) 必须重推 (契约场景 3), 故缓存不能只存状态。
 struct AccountStatusCache {
-    DzAccountState state = DZ_ACCOUNT_OFFLINE;  ///< 上次推送的三态
-    int32_t date = 0;                           ///< 上次推送的帧内交易日 (account_status_date)
+    dztrader::AccountState state = dztrader::AccountState::Offline;  ///< 上次推送的三态
+    int32_t date = 0;  ///< 上次推送的帧内交易日 (account_status_date)
 };
 
 // ============================================================================

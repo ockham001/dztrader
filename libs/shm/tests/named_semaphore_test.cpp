@@ -2,7 +2,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -109,10 +109,10 @@ TEST_F(NamedSemaphoreTest, UsesMonotonicClockMatchesPlatform) {
 TEST_F(NamedSemaphoreTest, ConstructorThrowsForInvalidName) {
 #ifdef _WIN32
     const std::string invalid_name = "bad\\name";
-    constexpr auto expected_code = DZ_EC_SHM_SEM_CREATE_FAILED;
+    constexpr auto expected_code = dztrader::ErrorCode::ShmSemCreateFailed;
 #else
     const std::string invalid_name = "/";
-    constexpr auto expected_code = DZ_EC_SHM_SEM_OPEN_FAILED;
+    constexpr auto expected_code = dztrader::ErrorCode::ShmSemOpenFailed;
 #endif
 
     try {

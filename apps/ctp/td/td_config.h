@@ -87,7 +87,7 @@ inline bool requires_idle(TdConfigOp op, const nlohmann::json& params) {
     return false;  // 兜底
 }
 
-/// op-based 配置请求 (DZ_FRAME_TD_REQ_MODIFY_CONFIG 帧 payload)。
+/// op-based 配置请求 (dztrader::FRAME_TD_REQ_MODIFY_CONFIG 帧 payload)。
 struct TdConfigOpReq {
     TdConfigOp op;
     nlohmann::json params;

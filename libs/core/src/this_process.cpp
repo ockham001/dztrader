@@ -10,7 +10,7 @@
 #include <dztrader/core/encoding.h>
 #include <dztrader/core/exception.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/error.h>
+#include <dztrader/error_code.h>
 
 #include <filesystem>
 #include <stdexcept>
@@ -36,7 +36,8 @@ std::filesystem::path compute_exe_path() {
         buf.resize(buf_size);
         const DWORD len = GetModuleFileNameW(nullptr, buf.data(), buf_size);
         if (len == 0) {
-            throw Exception(DZ_EC_SYSTEM, std::string("msg=\"GetModuleFileNameW failed\""));
+            throw Exception(dztrader::ErrorCode::System,
+                            std::string("msg=\"GetModuleFileNameW failed\""));
         }
         if (len < buf_size) {
             buf.resize(len);
@@ -45,7 +46,8 @@ std::filesystem::path compute_exe_path() {
         // len == buf_size：路径被截断或恰好填满缓冲区，扩大缓冲区重试
         buf_size *= 2;
         if (buf_size > 32768) {
-            throw Exception(DZ_EC_SYSTEM, std::string("msg=\"exe path exceeds 32768 characters\""));
+            throw Exception(dztrader::ErrorCode::System,
+                            std::string("msg=\"exe path exceeds 32768 characters\""));
         }
     }
 #else
@@ -53,7 +55,7 @@ std::filesystem::path compute_exe_path() {
     std::error_code ec;
     auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (ec) {
-        throw Exception(DZ_EC_SYSTEM,
+        throw Exception(dztrader::ErrorCode::System,
                         std::string("msg=\"read_symlink /proc/self/exe failed\" err=\"") +
                             dztrader::to_utf8_from_system(ec.message()) + "\"");
     }
