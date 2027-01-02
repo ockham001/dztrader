@@ -33,6 +33,13 @@ namespace dztrader::webui {
 ///   派生；重名预检按 ASCII 小写比较）后分配 request_id、写 `REQUEST_STRATEGY_REGISTER`
 ///   （帧 payload 不含 `name`/`kind`），返回 202 `{"request_id": <int>}`（结果经
 ///   `RTN_STRATEGY_REGISTER` → WS `strategy_register_result` 发给发起用户）；
+/// - `GET /api/strategies/path-browse?path=<绝对路径>`（admin；issue #1379，契约 rest §2.14
+///   「路径浏览」/ ADR 0102）：只读路径浏览（任意绝对路径列目录、无黑名单 / 白名单、不写
+///   审计、不走帧）；非 admin 403 `admin_required`；`path` 非绝对 / 含 NUL / 指向非目录
+///   400 `invalid_path`；不存在 / 不可访问 404 `file_not_found`；仅 OS 权限不足 403
+///   `file_forbidden`；其它读目录失败 500 `{"error":"path browse failed"}`（无 code）；
+///   缺省 POSIX 从 `/` 起、Windows 返回 `path:null` + `entries:[]` 由 `roots` 选盘；
+///   条目含隐藏项、无过滤、按 `name` 升序，符号链接按目标类型归类、悬空链接不列出。
 /// - `PATCH /api/strategies/{id}`（admin）：拒绝不可改字段后写 `SET_PROCESS_CONFIG`
 ///   （target=策略 ID，config=patch），返回 200 `{"ok":true}`（仅表示已写通道）。
 /// - `POST /api/strategies/{id}/start|stop` 与 `DELETE /api/strategies/{id}`（admin）：
@@ -101,6 +108,7 @@ public:
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(StrategyCtrl::list, "/api/strategies", drogon::Get);
+    ADD_METHOD_TO(StrategyCtrl::browse_path, "/api/strategies/path-browse", drogon::Get);
     ADD_METHOD_TO(StrategyCtrl::create, "/api/strategies", drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::patch, "/api/strategies/{1}", drogon::Patch);
     ADD_METHOD_TO(StrategyCtrl::start, "/api/strategies/{1}/start", drogon::Post);
@@ -155,6 +163,8 @@ public:
 
     void list(const drogon::HttpRequestPtr& req,
               std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+    void browse_path(const drogon::HttpRequestPtr& req,
+                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
     void create(const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& callback);
     void patch(const drogon::HttpRequestPtr& req,

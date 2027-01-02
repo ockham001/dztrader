@@ -488,6 +488,17 @@ protected:
         return invoke(&StrategyCtrl::console_input, admin ? admin_req(body) : user_req(body), id);
     }
 
+    /// 路径浏览请求：admin/user 身份 + 可选设置 path query（空串 = 显式空值）。
+    drogon::HttpRequestPtr browse_req(bool admin,
+                                      const std::string& path = "",
+                                      bool set_path = true) {
+        auto req = admin ? admin_req() : user_req();
+        if (set_path) {
+            req->setParameter("path", path);
+        }
+        return req;
+    }
+
     drogon::HttpResponsePtr call_workspace_save(const std::string& id,
                                                 const std::string& body,
                                                 bool admin = true) {
@@ -943,6 +954,63 @@ TEST_F(StrategyControllerTest, CreateSuccessReturns202AndWritesRequestFrame) {
     EXPECT_EQ(sent_[0].second, (nlohmann::json{{"request_id", request_id}, {"ok", true}}));
 }
 
+TEST_F(StrategyControllerTest, CreateAllowsArbitraryPathFieldsAndPreservesValues) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    prime_md_source();
+    const std::string exe = make_file("stg_demo", true);
+    const std::string configs_dir = dztrader::paths::configs().string();
+    const std::string readme_path = (dztrader::paths::configs() / "dztraderd.json").string();
+    const nlohmann::json body = {
+        {"exe", exe},         {"md_source", "dzmd_ctp"},    {"work_dir", ".."},
+        {"config_path", exe}, {"readme_path", readme_path}, {"logs_dir", configs_dir}};
+
+    auto resp = invoke(&StrategyCtrl::create, admin_req(body.dump()));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k202Accepted) << resp->getBody();
+    const auto resp_body = parse_body(resp);
+    ASSERT_TRUE(resp_body.contains("request_id"));
+    const int64_t request_id = resp_body.at("request_id").get<int64_t>();
+    EXPECT_GT(request_id, 0);
+
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER);
+    ASSERT_TRUE(cap.found) << "POST must write REQUEST_STRATEGY_REGISTER";
+    ASSERT_EQ(cap.payload.size(), 2u);
+    EXPECT_EQ(cap.payload.at("request_id").get<int64_t>(), request_id);
+    EXPECT_EQ(cap.payload.at("strategy"), body);
+    EXPECT_EQ(cap.payload.at("strategy").at("config_path").get<std::string>(), exe);
+    EXPECT_EQ(cap.payload.at("strategy").at("readme_path").get<std::string>(), readme_path);
+    EXPECT_EQ(cap.payload.at("strategy").at("logs_dir").get<std::string>(), configs_dir);
+    EXPECT_EQ(cap.payload.at("strategy").at("work_dir").get<std::string>(), "..");
+}
+
+TEST_F(StrategyControllerTest, CreateOptionalPathFieldsMustBeNonEmptyStrings) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    prime_md_source();
+    const std::string exe = make_file("stg_demo", true);
+
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        auto empty_body = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}};
+        empty_body[field] = "";
+        auto empty_resp = invoke(&StrategyCtrl::create, admin_req(empty_body.dump()));
+        expect_code(empty_resp, drogon::k400BadRequest, "invalid strategy entry",
+                    "invalid_strategy_entry");
+        auto type_body = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}};
+        type_body[field] = 7;
+        auto type_resp = invoke(&StrategyCtrl::create, admin_req(type_body.dump()));
+        expect_code(type_resp, drogon::k400BadRequest, "invalid strategy entry",
+                    "invalid_strategy_entry");
+    }
+    // work_dir 仍只要求非空字符串。
+    auto work_empty = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}, {"work_dir", ""}};
+    expect_code(invoke(&StrategyCtrl::create, admin_req(work_empty.dump())), drogon::k400BadRequest,
+                "invalid strategy entry", "invalid_strategy_entry");
+    auto work_type = nlohmann::json{{"exe", exe}, {"md_source", "dzmd_ctp"}, {"work_dir", 7}};
+    expect_code(invoke(&StrategyCtrl::create, admin_req(work_type.dump())), drogon::k400BadRequest,
+                "invalid strategy entry", "invalid_strategy_entry");
+    EXPECT_FALSE(shm.capture_ext_frame(dztrader::FRAME_REQUEST_STRATEGY_REGISTER).found);
+}
+
 TEST_F(StrategyControllerTest, CreateWriterNotReadyReturns503WithoutCodeAndNoPending) {
     prime_md_source();
     const std::string exe = make_file("stg_demo", true);
@@ -1085,6 +1153,28 @@ TEST_F(StrategyControllerTest, PatchSuccessReturns200AndWritesSetProcessConfig) 
     EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
     EXPECT_EQ(cap.payload.at("config"), patch);
     EXPECT_FALSE(cap.payload.contains("instance_id"));
+}
+
+TEST_F(StrategyControllerTest, PatchAllowsArbitraryPathFieldsWithoutContentValidation) {
+    ReadyShmFixture shm;
+    use_ready_shm(shm);
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    const nlohmann::json patch = {
+        {"work_dir", ".."},
+        {"config_path", exe},
+        {"readme_path", (dztrader::paths::configs() / "webui.json").string()},
+        {"logs_dir", dztrader::paths::configs().string()}};
+    auto resp = invoke(&StrategyCtrl::patch, admin_req(patch.dump()), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK) << resp->getBody();
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}}));
+
+    auto cap = shm.capture_ext_frame(dztrader::FRAME_SET_PROCESS_CONFIG);
+    ASSERT_TRUE(cap.found) << "PATCH must write SET_PROCESS_CONFIG";
+    EXPECT_EQ(cap.payload.at("target").get<std::string>(), "stg_demo");
+    EXPECT_EQ(cap.payload.at("config"), patch);
 }
 
 TEST_F(StrategyControllerTest, PatchWriterNotReadyReturns503WithoutCode) {
@@ -1246,6 +1336,203 @@ TEST_F(StrategyControllerTest, RemoveSuccessReturns200AndWritesRemoveFrame) {
     EXPECT_FALSE(cap.payload.contains("config"));
     EXPECT_FALSE(cap.payload.contains("instance_id"));
 }
+
+// ============================================================================
+// GET /api/strategies/path-browse（admin；契约 rest §2.14「路径浏览」/ ADR 0102）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, BrowsePathAsNonAdminReturns403AdminRequired) {
+    // 先判 admin：无论 path 缺失 / 非法 / 指向普通文件，非 admin 一律 403。
+    expect_code(invoke(&StrategyCtrl::browse_path, browse_req(false, "", false)),
+                drogon::k403Forbidden, "admin required", "admin_required");
+    expect_code(invoke(&StrategyCtrl::browse_path, browse_req(false, "relative/dir")),
+                drogon::k403Forbidden, "admin required", "admin_required");
+    const std::string file = make_file_with_content("browse_plain.txt", "x");
+    expect_code(invoke(&StrategyCtrl::browse_path, browse_req(false, file)), drogon::k403Forbidden,
+                "admin required", "admin_required");
+}
+
+TEST_F(StrategyControllerTest, BrowsePathDefaultStartIsRootOnPosixOrDriveRootsOnWindows) {
+    auto resp = invoke(&StrategyCtrl::browse_path, browse_req(true, "", false));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK) << resp->getBody();
+    const auto body = parse_body(resp);
+    ASSERT_TRUE(body.is_object());
+    EXPECT_EQ(body.size(), 4u);
+#if defined(_WIN32)
+    EXPECT_TRUE(body.at("path").is_null());
+    EXPECT_TRUE(body.at("parent").is_null());
+    ASSERT_TRUE(body.at("roots").is_array());
+    EXPECT_FALSE(body.at("roots").empty());
+    EXPECT_TRUE(body.at("entries").is_array());
+    EXPECT_TRUE(body.at("entries").empty());
+#else
+    EXPECT_EQ(body.at("path").get<std::string>(), "/");
+    EXPECT_TRUE(body.at("parent").is_null());
+    EXPECT_EQ(body.at("roots"), nlohmann::json::array({"/"}));
+    EXPECT_TRUE(body.at("entries").is_array());
+    // 显式空串与缺省同口径（POSIX 从 / 起）。
+    auto empty_resp = invoke(&StrategyCtrl::browse_path, browse_req(true, ""));
+    ASSERT_EQ(empty_resp->getStatusCode(), drogon::k200OK) << empty_resp->getBody();
+    const auto empty_body = parse_body(empty_resp);
+    EXPECT_EQ(empty_body.at("path").get<std::string>(), "/");
+    EXPECT_TRUE(empty_body.at("parent").is_null());
+    EXPECT_EQ(empty_body.at("roots"), nlohmann::json::array({"/"}));
+#endif
+}
+
+TEST_F(StrategyControllerTest, BrowsePathListsAllEntriesSortedWithKinds) {
+    const auto root = dir_ / "browse_root";
+    const auto sub = root / "alpha_dir";
+    std::filesystem::create_directories(sub);
+    make_file_with_content("browse_root/beta.txt", "beta");
+    make_file_with_content("browse_root/.hidden", "hidden");
+    make_file_with_content("browse_root/alpha_dir/nested.txt", "nested");
+#if !defined(_WIN32)
+    // 符号链接按目标类型归类；悬空链接不列出。
+    std::filesystem::create_symlink(root / "beta.txt", root / "link_file");
+    std::filesystem::create_symlink(sub, root / "link_dir");
+    std::filesystem::create_symlink(root / "missing_target", root / "dangling_link");
+#endif
+
+    auto resp = invoke(&StrategyCtrl::browse_path, browse_req(true, root.string()));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK) << resp->getBody();
+    const auto body = parse_body(resp);
+    const auto expected_root = root.lexically_normal();
+    EXPECT_EQ(body.at("path").get<std::string>(), expected_root.string());
+    EXPECT_EQ(body.at("parent").get<std::string>(), expected_root.parent_path().string());
+#if !defined(_WIN32)
+    EXPECT_EQ(body.at("roots"), nlohmann::json::array({"/"}));
+#else
+    EXPECT_TRUE(body.at("roots").is_array());
+#endif
+
+    struct ExpectedEntry {
+        std::string name;
+        std::string kind;
+    };
+    std::vector<ExpectedEntry> expected = {
+        {".hidden", "file"}, {"alpha_dir", "dir"}, {"beta.txt", "file"}};
+#if !defined(_WIN32)
+    expected.push_back({"link_dir", "dir"});
+    expected.push_back({"link_file", "file"});
+#endif
+    const auto entries = body.at("entries");
+    ASSERT_TRUE(entries.is_array());
+    ASSERT_EQ(entries.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(entries[i].at("name").get<std::string>(), expected[i].name);
+        EXPECT_EQ(entries[i].at("kind").get<std::string>(), expected[i].kind);
+        EXPECT_EQ(entries[i].size(), 3u);
+        const auto entry_path = std::filesystem::path(entries[i].at("path").get<std::string>());
+        EXPECT_TRUE(entry_path.is_absolute());
+        EXPECT_EQ(entry_path, expected_root / expected[i].name);
+    }
+
+    // 尾分隔符与 .. 规范化：path/parent 去尾分隔符。
+    auto normalized_resp =
+        invoke(&StrategyCtrl::browse_path, browse_req(true, root.string() + "/alpha_dir/../"));
+    ASSERT_EQ(normalized_resp->getStatusCode(), drogon::k200OK) << normalized_resp->getBody();
+    const auto normalized_body = parse_body(normalized_resp);
+    EXPECT_EQ(normalized_body.at("path").get<std::string>(), expected_root.string());
+    EXPECT_EQ(normalized_body.at("parent").get<std::string>(),
+              expected_root.parent_path().string());
+}
+
+TEST_F(StrategyControllerTest, BrowsePathHasNoBlacklistForSystemConfigAndDataDirs) {
+    const auto root = dir_ / "browse_sys";
+    std::filesystem::create_directories(root / "configs" / "nested");
+    std::filesystem::create_directories(root / "db");
+    std::filesystem::create_directories(root / "shm");
+    std::filesystem::create_directories(root / "logs");
+    std::filesystem::create_directories(root / "cache");
+    std::filesystem::create_directories(root / "flow");
+    make_file_with_content("browse_sys/configs/dztraderd.json", "{}");
+    make_file_with_content("browse_sys/configs/webui.json", "{}");
+    make_file_with_content("browse_sys/logs/run.log", "log\n");
+
+    auto top = invoke(&StrategyCtrl::browse_path, browse_req(true, root.string()));
+    ASSERT_EQ(top->getStatusCode(), drogon::k200OK) << top->getBody();
+    const auto top_body = parse_body(top);
+    std::vector<std::string> top_names;
+    for (const auto& entry : top_body.at("entries")) {
+        top_names.push_back(entry.at("name").get<std::string>());
+    }
+    for (const char* name : {"cache", "configs", "db", "flow", "logs", "shm"}) {
+        EXPECT_NE(std::find(top_names.begin(), top_names.end(), name), top_names.end()) << name;
+    }
+
+    // 系统配置目录及其 dztraderd.json / webui.json 均可列。
+    auto cfg = invoke(&StrategyCtrl::browse_path, browse_req(true, (root / "configs").string()));
+    ASSERT_EQ(cfg->getStatusCode(), drogon::k200OK) << cfg->getBody();
+    const auto cfg_body = parse_body(cfg);
+    std::vector<std::string> cfg_names;
+    for (const auto& entry : cfg_body.at("entries")) {
+        cfg_names.push_back(entry.at("name").get<std::string>());
+    }
+    for (const char* name : {"dztraderd.json", "nested", "webui.json"}) {
+        EXPECT_NE(std::find(cfg_names.begin(), cfg_names.end(), name), cfg_names.end()) << name;
+    }
+
+    auto logs = invoke(&StrategyCtrl::browse_path, browse_req(true, (root / "logs").string()));
+    ASSERT_EQ(logs->getStatusCode(), drogon::k200OK) << logs->getBody();
+    const auto logs_body = parse_body(logs);
+    const auto log_entries = logs_body.at("entries");
+    ASSERT_EQ(log_entries.size(), 1u);
+    EXPECT_EQ(log_entries[0].at("name").get<std::string>(), "run.log");
+    EXPECT_EQ(log_entries[0].at("kind").get<std::string>(), "file");
+}
+
+TEST_F(StrategyControllerTest, BrowsePathRejectsNonAbsoluteNulAndFileTargets) {
+    const std::string file = make_file_with_content("browse_target.txt", "x");
+
+    auto relative = invoke(&StrategyCtrl::browse_path, browse_req(true, "relative/dir"));
+    expect_code(relative, drogon::k400BadRequest, "invalid path", "invalid_path");
+
+    auto plain = invoke(&StrategyCtrl::browse_path, browse_req(true, file));
+    expect_code(plain, drogon::k400BadRequest, "invalid path", "invalid_path");
+
+    auto nul_req = admin_req();
+    std::string nul_path = dir_.string();
+    nul_path.push_back('\0');
+    nul_path += "x";
+    nul_req->setParameter("path", nul_path);
+    auto nul = invoke(&StrategyCtrl::browse_path, nul_req);
+    expect_code(nul, drogon::k400BadRequest, "invalid path", "invalid_path");
+
+    auto missing =
+        invoke(&StrategyCtrl::browse_path, browse_req(true, (dir_ / "browse_missing").string()));
+    expect_code(missing, drogon::k404NotFound, "file not found", "file_not_found");
+
+    // 中间成分为普通文件（父路径不是目录）-> 404 file_not_found。
+    auto not_dir = invoke(&StrategyCtrl::browse_path, browse_req(true, file + "/child"));
+    expect_code(not_dir, drogon::k404NotFound, "file not found", "file_not_found");
+}
+
+#if !defined(_WIN32)
+TEST_F(StrategyControllerTest, BrowsePathPermissionDeniedReturns403FileForbidden) {
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "permission denied case is not observable as root";
+    }
+    const auto denied = dir_ / "browse_denied";
+    std::filesystem::create_directories(denied);
+    std::filesystem::permissions(denied, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace);
+    auto resp = invoke(&StrategyCtrl::browse_path, browse_req(true, denied.string()));
+    std::filesystem::permissions(denied,
+                                 std::filesystem::perms::owner_all |
+                                     std::filesystem::perms::group_all |
+                                     std::filesystem::perms::others_all,
+                                 std::filesystem::perm_options::replace);
+    expect_code(resp, drogon::k403Forbidden, "file forbidden", "file_forbidden");
+}
+
+TEST_F(StrategyControllerTest, BrowsePathSymlinkLoopReturns500WithoutCode) {
+    const auto loop_link = dir_ / "browse_loop";
+    std::filesystem::create_symlink(loop_link, loop_link);
+    auto resp = invoke(&StrategyCtrl::browse_path, browse_req(true, loop_link.string()));
+    expect_no_code(resp, drogon::k500InternalServerError, "path browse failed");
+}
+#endif
 
 // ============================================================================
 // WsController::send_to_user（契约 webui-ws §2.3 strategy_register_result 定向发送）

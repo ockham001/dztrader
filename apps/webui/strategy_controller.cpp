@@ -874,6 +874,56 @@ struct StrategyFileAuditContext {
     }
 };
 
+/// 路径浏览端点路径规范化（契约 rest §2.14「路径浏览」/ ADR 0102）：词法规整并丢弃多余
+/// 尾分隔符；根 / 盘符根 / UNC 根保持原样，符号链接成分原样保留。
+std::filesystem::path normalize_browse_path(const std::filesystem::path& raw) {
+    auto normalized = raw.lexically_normal();
+    if (normalized == normalized.root_path() || !normalized.filename().empty()) {
+        return normalized;
+    }
+    auto parent = normalized.parent_path();
+    if (parent.empty()) {
+        return normalized;
+    }
+    return parent;
+}
+
+/// 路径浏览错误分类（契约 rest §2.14「路径浏览错误码表」）：仅 OS 权限不足 → 403
+/// file_forbidden（不是路径黑名单）；不存在 / 父路径非目录 → 404 file_not_found；
+/// 其它读目录失败 → 500 path browse failed（无 code）。
+enum class BrowseFsErrorKind { None, PermissionDenied, NotFound, Failed };
+
+BrowseFsErrorKind classify_browse_fs_error(const std::error_code& ec) {
+    if (!ec) {
+        return BrowseFsErrorKind::None;
+    }
+    if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted) {
+        return BrowseFsErrorKind::PermissionDenied;
+    }
+    if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
+        return BrowseFsErrorKind::NotFound;
+    }
+    return BrowseFsErrorKind::Failed;
+}
+
+/// 路径浏览 roots：POSIX `["/"]`；Windows 枚举本机存在的盘符根（字母升序，支持切盘）。
+nlohmann::json browse_path_roots() {
+    nlohmann::json roots = nlohmann::json::array();
+#if defined(_WIN32)
+    for (char letter = 'A'; letter <= 'Z'; ++letter) {
+        const std::string root = std::string(1, letter) + ":\\";
+        std::error_code ec;
+        const auto status = std::filesystem::status(std::filesystem::path(root), ec);
+        if (!ec && std::filesystem::is_directory(status)) {
+            roots.push_back(root);
+        }
+    }
+#else
+    roots.push_back("/");
+#endif
+    return roots;
+}
+
 }  // namespace
 
 StrategyCtrl::StrategyCtrl(
@@ -1074,6 +1124,127 @@ void StrategyCtrl::list(const drogon::HttpRequestPtr& req,
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/strategies/path-browse（admin；契约 rest §2.14「路径浏览」/ ADR 0102）
+// ---------------------------------------------------------------------------
+void StrategyCtrl::browse_path(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto browse_error = [](BrowseFsErrorKind kind) -> drogon::HttpResponsePtr {
+        switch (kind) {
+            case BrowseFsErrorKind::PermissionDenied:
+                return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
+            case BrowseFsErrorKind::NotFound:
+                return error_with_code(drogon::k404NotFound, "file not found", "file_not_found");
+            case BrowseFsErrorKind::None:
+            case BrowseFsErrorKind::Failed:
+            default:
+                return error_response(drogon::k500InternalServerError, "path browse failed");
+        }
+    };
+
+    const std::string raw_path = req->getParameter("path");
+    nlohmann::json roots = browse_path_roots();
+    std::string effective_path;
+#if defined(_WIN32)
+    if (raw_path.empty()) {
+        // Windows 缺省不进入某盘：path / parent 为 null、entries 为空，由 roots 选盘。
+        callback(
+            json_response(drogon::k200OK, nlohmann::json{{"path", nullptr},
+                                                         {"parent", nullptr},
+                                                         {"roots", std::move(roots)},
+                                                         {"entries", nlohmann::json::array()}}));
+        return;
+    }
+    effective_path = raw_path;
+#else
+    effective_path = raw_path.empty() ? std::string("/") : raw_path;
+#endif
+    if (effective_path.find('\0') != std::string::npos) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+        return;
+    }
+    const std::filesystem::path requested(effective_path);
+    if (!requested.is_absolute()) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+        return;
+    }
+    const auto current = normalize_browse_path(requested);
+
+    std::error_code ec;
+    const auto status = std::filesystem::status(current, ec);
+    if (ec) {
+        SPDLOG_WARN("strategy path browse failed | path=\"{}\" error=\"{}\"", effective_path,
+                    ec.message());
+        callback(browse_error(classify_browse_fs_error(ec)));
+        return;
+    }
+    if (!std::filesystem::exists(status)) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    if (!std::filesystem::is_directory(status)) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path"));
+        return;
+    }
+
+    std::filesystem::directory_iterator it(current, ec);
+    if (ec) {
+        SPDLOG_WARN("strategy path browse failed | path=\"{}\" error=\"{}\"", effective_path,
+                    ec.message());
+        callback(browse_error(classify_browse_fs_error(ec)));
+        return;
+    }
+    struct BrowseEntry {
+        std::string name;
+        std::filesystem::path path;
+        std::string kind;
+    };
+    std::vector<BrowseEntry> entries;
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+        const auto& entry = *it;
+        const std::string name = entry.path().filename().string();
+        std::error_code entry_ec;
+        const auto entry_status = entry.status(entry_ec);  // 跟随符号链接，按目标类型归类
+        const bool resolvable = !entry_ec && std::filesystem::exists(entry_status);
+        if (resolvable && std::filesystem::is_directory(entry_status)) {
+            entries.push_back(BrowseEntry{name, current / name, "dir"});
+        } else if (resolvable && std::filesystem::is_regular_file(entry_status)) {
+            entries.push_back(BrowseEntry{name, current / name, "file"});
+        }
+        // 悬空链接 / 不可达目标 / 非 file / dir 节点不列出
+        it.increment(ec);
+        if (ec) {
+            break;
+        }
+    }
+    if (ec) {
+        SPDLOG_WARN("strategy path browse failed | path=\"{}\" error=\"{}\"", effective_path,
+                    ec.message());
+        callback(browse_error(classify_browse_fs_error(ec)));
+        return;
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const BrowseEntry& lhs, const BrowseEntry& rhs) { return lhs.name < rhs.name; });
+    nlohmann::json json_entries = nlohmann::json::array();
+    for (const auto& entry : entries) {
+        json_entries.push_back(nlohmann::json{
+            {"name", entry.name}, {"path", entry.path.string()}, {"kind", entry.kind}});
+    }
+    nlohmann::json parent = nullptr;
+    if (current != current.root_path() && !current.parent_path().empty()) {
+        parent = current.parent_path().string();
+    }
+    callback(json_response(drogon::k200OK, nlohmann::json{{"path", current.string()},
+                                                          {"parent", std::move(parent)},
+                                                          {"roots", std::move(roots)},
+                                                          {"entries", std::move(json_entries)}}));
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/strategies（admin；契约 rest §2.14）
 // ---------------------------------------------------------------------------
 void StrategyCtrl::create(const drogon::HttpRequestPtr& req,
@@ -1097,7 +1268,6 @@ void StrategyCtrl::create(const drogon::HttpRequestPtr& req,
     // 镜像预检（md_source 已注册 = process_config 存在、非策略条目、名称以 dzmd_ 开头）；
     // 业务规则唯一真相源 = platform::validate_strategy_register_entry。
     platform::StrategyEntryContext ctx;
-    ctx.configs_dir = dztrader::paths::configs();
     ctx.md_source_registered = [mirror = process_mirror_](const std::string& source) {
         if (!source.starts_with("dzmd_") || !mirror) {
             return false;

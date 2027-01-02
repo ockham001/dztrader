@@ -34,6 +34,7 @@ vi.mock('@/api/strategies', () => ({
     stop: vi.fn(),
     remove: vi.fn(),
     file: vi.fn(),
+    pathBrowse: vi.fn(),
     saveConfig: vi.fn(),
     logs: vi.fn(),
     logContent: vi.fn(),
@@ -46,6 +47,14 @@ const ModalStub = {
   props: ['open', 'title'],
   emits: ['close'],
   template: '<div v-if="open" class="modal-stub"><slot /><slot name="footer" /></div>',
+}
+
+// 路径选择器可控 stub（#1379）：StrategyView 只接线 props / select / close；
+// 选择器自身行为由 PathPicker.spec.ts 用真实组件覆盖。
+const PathPickerStub = {
+  props: ['open', 'mode', 'initialPath', 'title'],
+  emits: ['select', 'close'],
+  template: '<div v-if="open" class="path-picker-stub"></div>',
 }
 
 function makeItem(name: string, overrides: Partial<StrategyItem> = {}): StrategyItem {
@@ -139,7 +148,7 @@ function setUser(admin: boolean): void {
 
 async function mountView(admin = true): Promise<VueWrapper> {
   setUser(admin)
-  const w = mount(StrategyView, { global: { stubs: { Modal: ModalStub } } })
+  const w = mount(StrategyView, { global: { stubs: { Modal: ModalStub, PathPicker: PathPickerStub } } })
   await flushPromises()
   return w
 }
@@ -282,7 +291,7 @@ describe('StrategyView · 列表、状态与权限（#1006，契约 rest §2.14 
       new Promise<StrategyItem[]>((resolve) => { resolveList = resolve }),
     )
     setUser(true)
-    const w = mount(StrategyView, { global: { stubs: { Modal: ModalStub } } })
+    const w = mount(StrategyView, { global: { stubs: { Modal: ModalStub, PathPicker: PathPickerStub } } })
     await nextTick()
     expect(w.find('[data-test="strategy-loading"]').exists()).toBe(true)
     expect(w.find('[data-test="strategy-loading"]').attributes('role')).toBe('status')
@@ -2008,5 +2017,252 @@ describe('StrategyView · 原生表格列宽（#1179，共享列宽引擎）', (
     expect(headerStyles(readonly)).toEqual(['116px', '160px', '168px', '64px', '100px'])
     expect(readonly.findAll('[data-test="strategy-table"] [role="separator"]')).toHaveLength(5)
     readonly.unmount()
+  })
+})
+
+// 策略表单 6 个路径字段的「浏览」按钮（#1379，契约 rest §2.14「路径浏览」/ §4「路径选择器与路径字段浏览」；
+// DESIGN Strategy management form「Path browsing」；ADR 0102）：
+// 入口 / Python / 配置 / 简介选文件，工作目录 / 日志目录选目录；编辑态入口路径只读且
+// 浏览按钮随之禁用并给出可见原因；选中只回填输入框（不提交），输入框保持可手改。
+describe('StrategyView · 路径字段浏览按钮（#1379，契约 rest §2.14 / §4）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(strategiesApi.list).mockResolvedValue(baseList())
+    seedProcessMirror()
+  })
+
+  async function openAdd(w: VueWrapper): Promise<void> {
+    await w.find('[data-test="strategy-add-btn"]').trigger('click')
+    await nextTick()
+  }
+
+  async function openEdit(w: VueWrapper, name: string): Promise<void> {
+    await row(w, name).find('[data-test="strategy-edit-btn"]').trigger('click')
+    await nextTick()
+  }
+
+  function picker(w: VueWrapper) {
+    return w.findComponent(PathPickerStub)
+  }
+
+  it('添加表单：原生入口渲染 5 个浏览按钮（无 Python 行）；.py 入口渲染 6 个，文案中文带 aria-label', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    const five = [
+      'add-exe-browse', 'add-work-dir-browse', 'add-config-path-browse',
+      'add-readme-path-browse', 'add-logs-dir-browse',
+    ]
+    for (const id of five) {
+      const btn = w.find(`[data-test="${id}"]`)
+      expect(btn.exists(), id).toBe(true)
+      expect(btn.text(), id).toBe('浏览')
+      expect(btn.attributes('aria-label'), id).toBeTruthy()
+      expect(btn.attributes('disabled'), id).toBeUndefined()
+    }
+    expect(w.find('[data-test="add-python-browse"]').exists()).toBe(false)
+
+    await control(w, '入口路径 *').setValue('/data/stg_demo.py')
+    await nextTick()
+    const pyBtn = w.find('[data-test="add-python-browse"]')
+    expect(pyBtn.exists()).toBe(true)
+    expect(pyBtn.text()).toBe('浏览')
+    expect(w.findAll('[data-test$="-browse"]')).toHaveLength(6)
+    w.unmount()
+  })
+
+  it('添加表单：各浏览按钮以正确 mode / initialPath 打开选择器，close 关闭', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_demo.py')
+    await nextTick()
+    const rest: Array<[string, string]> = [
+      ['Python 解释器', '/usr/bin/python3'],
+      ['工作目录', '/data/work'],
+      ['配置文件路径', '/data/cfg.json'],
+      ['简介文件路径', '/data/README.md'],
+      ['日志目录', '/data/logs'],
+    ]
+    for (const [label, value] of rest) {
+      await control(w, label).setValue(value)
+    }
+    const expected: Array<[string, 'file' | 'dir', string]> = [
+      ['add-exe-browse', 'file', '/data/stg_demo.py'],
+      ['add-work-dir-browse', 'dir', '/data/work'],
+      ['add-python-browse', 'file', '/usr/bin/python3'],
+      ['add-config-path-browse', 'file', '/data/cfg.json'],
+      ['add-readme-path-browse', 'file', '/data/README.md'],
+      ['add-logs-dir-browse', 'dir', '/data/logs'],
+    ]
+    for (const [testid, mode, value] of expected) {
+      await w.find(`[data-test="${testid}"]`).trigger('click')
+      await nextTick()
+      const p = picker(w)
+      expect(p.props('open'), testid).toBe(true)
+      expect(p.props('mode'), testid).toBe(mode)
+      expect(p.props('initialPath'), testid).toBe(value)
+      expect(w.find('[data-test="strategy-path-picker"]').exists(), testid).toBe(true)
+      p.vm.$emit('close')
+      await nextTick()
+      expect(p.props('open'), testid).toBe(false)
+    }
+    w.unmount()
+  })
+
+  it('添加表单：选择器 select 只回填对应输入框（不调用 create），输入框仍可手改', async () => {
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_demo.py')
+    await nextTick()
+    const fields: Array<[string, string, string]> = [
+      // 选中入口仍保持 .py 后缀：Python 解释器行不因切换入口而消失，6 个字段都能在同一流程验证
+      ['add-exe-browse', '入口路径 *', '/srv/picked-exe.py'],
+      ['add-work-dir-browse', '工作目录', '/srv/picked-work'],
+      ['add-python-browse', 'Python 解释器', '/srv/picked-python'],
+      ['add-config-path-browse', '配置文件路径', '/srv/picked-config.json'],
+      ['add-readme-path-browse', '简介文件路径', '/srv/picked-README.md'],
+      ['add-logs-dir-browse', '日志目录', '/srv/picked-logs'],
+    ]
+    for (const [testid, label, picked] of fields) {
+      await w.find(`[data-test="${testid}"]`).trigger('click')
+      await nextTick()
+      const p = picker(w)
+      p.vm.$emit('select', picked)
+      p.vm.$emit('close')
+      await nextTick()
+      expect((control(w, label).element as HTMLInputElement).value, label).toBe(picked)
+    }
+    expect(strategiesApi.create).not.toHaveBeenCalled()
+
+    // 输入框保持可手改
+    await control(w, '工作目录').setValue('/manual/typed')
+    expect((control(w, '工作目录').element as HTMLInputElement).value).toBe('/manual/typed')
+    expect(strategiesApi.create).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('编辑表单：入口路径浏览按钮禁用并给出可见原因；其余字段可用且 mode / 初始值正确', async () => {
+    const w = await mountView(true)
+    await openEdit(w, 'stg_beta')
+    const exeBtn = w.find('[data-test="edit-exe-browse"]')
+    expect(exeBtn.exists()).toBe(true)
+    expect(exeBtn.attributes('disabled')).toBeDefined()
+    expect(exeBtn.attributes('title')).toBe('编辑态入口路径不可修改')
+    const reason = w.find('[data-test="edit-exe-browse-reason"]')
+    expect(reason.exists()).toBe(true)
+    expect(reason.text()).toBe('编辑态入口路径不可修改')
+    expect(reason.attributes('id')).toBeTruthy()
+    expect(exeBtn.attributes('aria-describedby')).toBe(reason.attributes('id'))
+    // 原生条目不渲染 Python 行
+    expect(w.find('[data-test="edit-python-browse"]').exists()).toBe(false)
+
+    const fields: Array<[string, 'file' | 'dir', string]> = [
+      ['edit-work-dir-browse', 'dir', '/data'],
+      ['edit-config-path-browse', 'file', '/data/cfg.json'],
+      ['edit-readme-path-browse', 'file', '/data/README.md'],
+      ['edit-logs-dir-browse', 'dir', '/data/logs'],
+    ]
+    for (const [testid, mode, value] of fields) {
+      const btn = w.find(`[data-test="${testid}"]`)
+      expect(btn.exists(), testid).toBe(true)
+      expect(btn.attributes('disabled'), testid).toBeUndefined()
+      await btn.trigger('click')
+      await nextTick()
+      const p = picker(w)
+      expect(p.props('open'), testid).toBe(true)
+      expect(p.props('mode'), testid).toBe(mode)
+      expect(p.props('initialPath'), testid).toBe(value)
+      p.vm.$emit('close')
+      await nextTick()
+    }
+    w.unmount()
+
+    const w2 = await mountView(true)
+    await openEdit(w2, 'custom_alpha')
+    const pyBtn = w2.find('[data-test="edit-python-browse"]')
+    expect(pyBtn.exists()).toBe(true)
+    await pyBtn.trigger('click')
+    await nextTick()
+    expect(picker(w2).props('mode')).toBe('file')
+    expect(picker(w2).props('initialPath')).toBe('/usr/bin/python3')
+    w2.unmount()
+  })
+
+  it('编辑表单：选择器 select 只回填 editForm 对应字段（不调用 patch），输入框仍可手改', async () => {
+    const w = await mountView(true)
+    await openEdit(w, 'stg_beta')
+    const fields: Array<[string, string, string]> = [
+      ['edit-work-dir-browse', '工作目录', '/srv/edited-work'],
+      ['edit-config-path-browse', '配置文件路径', '/srv/edited-cfg.json'],
+      ['edit-readme-path-browse', '简介文件路径', '/srv/edited-README.md'],
+      ['edit-logs-dir-browse', '日志目录', '/srv/edited-logs'],
+    ]
+    for (const [testid, label, picked] of fields) {
+      await w.find(`[data-test="${testid}"]`).trigger('click')
+      await nextTick()
+      const p = picker(w)
+      p.vm.$emit('select', picked)
+      p.vm.$emit('close')
+      await nextTick()
+      expect((control(w, label).element as HTMLInputElement).value, label).toBe(picked)
+    }
+    expect(strategiesApi.patch).not.toHaveBeenCalled()
+
+    await control(w, '配置文件路径').setValue('/manual/cfg.toml')
+    expect((control(w, '配置文件路径').element as HTMLInputElement).value).toBe('/manual/cfg.toml')
+    expect(strategiesApi.patch).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('添加表单：提交中与等待态（addLocked）浏览按钮全部禁用且不打开选择器', async () => {
+    let resolveCreate!: (v: { request_id: number }) => void
+    vi.mocked(strategiesApi.create).mockReturnValueOnce(
+      new Promise((resolve) => { resolveCreate = resolve }),
+    )
+    const w = await mountView(true)
+    await openAdd(w)
+    await control(w, '入口路径 *').setValue('/data/stg_demo.py')
+    await nextTick()
+    await control(w, '行情源 *').setValue('dzmd_ctp')
+    await w.find('[data-test="add-submit"]').trigger('click')
+    await nextTick()
+    const ids = [
+      'add-exe-browse', 'add-work-dir-browse', 'add-python-browse',
+      'add-config-path-browse', 'add-readme-path-browse', 'add-logs-dir-browse',
+    ]
+    for (const id of ids) {
+      expect(w.find(`[data-test="${id}"]`).attributes('disabled'), `提交中 ${id}`).toBeDefined()
+    }
+    resolveCreate({ request_id: 97 })
+    await flushPromises()
+    expect(w.find('[data-test="register-waiting"]').exists()).toBe(true)
+    for (const id of ids) {
+      expect(w.find(`[data-test="${id}"]`).attributes('disabled'), `等待态 ${id}`).toBeDefined()
+    }
+    await w.find('[data-test="add-exe-browse"]').trigger('click')
+    await nextTick()
+    expect(picker(w).props('open')).toBe(false)
+    w.unmount()
+  })
+
+  it('编辑表单：提交中（editLocked）浏览按钮全部禁用', async () => {
+    let resolvePatch!: (v: { ok: true }) => void
+    vi.mocked(strategiesApi.patch).mockReturnValueOnce(
+      new Promise((resolve) => { resolvePatch = resolve }),
+    )
+    const w = await mountView(true)
+    await openEdit(w, 'stg_beta')
+    await control(w, '行情源 *').setValue('dzmd_xtp')
+    await w.find('[data-test="edit-submit"]').trigger('click')
+    await nextTick()
+    for (const id of [
+      'edit-exe-browse', 'edit-work-dir-browse', 'edit-config-path-browse',
+      'edit-readme-path-browse', 'edit-logs-dir-browse',
+    ]) {
+      expect(w.find(`[data-test="${id}"]`).attributes('disabled'), id).toBeDefined()
+    }
+    resolvePatch({ ok: true })
+    await flushPromises()
+    w.unmount()
   })
 })

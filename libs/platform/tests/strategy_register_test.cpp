@@ -1,5 +1,6 @@
-// 策略注册条目业务校验（#1006 / 契约 process）：策略 ID、条目形状、入口与解释器、
-// md_source 已注册、可选路径边界，以及 SET_PROCESS_CONFIG 策略业务校验。
+// 策略注册条目业务校验（#1006 / 契约 process；路径内容校验放开见 ADR 0102）：策略 ID、
+// 条目形状、入口与解释器、md_source 已注册、可选路径仅要求非空，以及 SET_PROCESS_CONFIG
+// 策略业务校验。
 #include <dztrader/platform/strategy_identity.h>
 #include <dztrader/platform/strategy_register.h>
 #include <dztrader/types.h>
@@ -62,7 +63,6 @@ protected:
         context.md_source_registered = [md_registered](const std::string&) {
             return md_registered;
         };
-        context.configs_dir = base_ / "configs";
         return context;
     }
 
@@ -474,31 +474,65 @@ TEST_F(StrategyRegisterValidationTest, MdSourceMustBeRegistered) {
     EXPECT_EQ(r2.code, "invalid_strategy_entry");
 }
 
-TEST_F(StrategyRegisterValidationTest, OptionalPathsMustNotPointToConfigOrEntry) {
+TEST_F(StrategyRegisterValidationTest, OptionalPathsRequireOnlyNonEmptyStrings) {
+    // ADR 0102：可选路径只要求非空字符串，不做路径内容校验（不拒绝 ..、入口 exe、系统配置）。
     auto e = minimal_entry();
     e["config_path"] = exe_.string();
-    auto r = validate_strategy_register_entry(e, ctx());
-    EXPECT_EQ(r.code, "invalid_strategy_entry");
-
-    e = minimal_entry();
     e["readme_path"] = (base_ / "configs" / "dztraderd.json").string();
-    r = validate_strategy_register_entry(e, ctx());
-    EXPECT_EQ(r.code, "invalid_strategy_entry");
+    e["logs_dir"] = (base_ / "configs").string();
+    e["work_dir"] = "..";
+    auto r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.full_config.at("config_path").get<std::string>(), exe_.string());
+    EXPECT_EQ(r.full_config.at("readme_path").get<std::string>(),
+              (base_ / "configs" / "dztraderd.json").string());
+    EXPECT_EQ(r.full_config.at("logs_dir").get<std::string>(), (base_ / "configs").string());
+    EXPECT_EQ(r.full_config.at("work_dir").get<std::string>(), "..");
 
+    // 相对路径 / 含 .. 成分 / 指向 webui.json 全部接受，原样保留在 full_config。
     e = minimal_entry();
-    e["logs_dir"] = (base_ / "configs" / "logs").string();
-    r = validate_strategy_register_entry(e, ctx());
-    EXPECT_EQ(r.code, "invalid_strategy_entry");
-
-    e = minimal_entry();
-    e["config_path"] = "config.json";  // 相对 work_dir，不含 .. 成分，合法
-    e["readme_path"] = "docs/README.md";
-    r = validate_strategy_register_entry(e, ctx());
-    EXPECT_TRUE(r.ok()) << r.error;
-    EXPECT_EQ(r.full_config.at("config_path").get<std::string>(), "config.json");
-
-    // 含 .. 成分的登记路径即使规范化后不越界也拒绝
+    e["config_path"] = "config.json";
     e["readme_path"] = "docs/../README.md";
+    e["logs_dir"] = "logs";
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.full_config.at("config_path").get<std::string>(), "config.json");
+    EXPECT_EQ(r.full_config.at("readme_path").get<std::string>(), "docs/../README.md");
+    EXPECT_EQ(r.full_config.at("logs_dir").get<std::string>(), "logs");
+    e["readme_path"] = (base_ / "configs" / "webui.json").string();
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.full_config.at("readme_path").get<std::string>(),
+              (base_ / "configs" / "webui.json").string());
+
+    // work_dir 任意非空内容（相对 / 绝对）接受。
+    e = minimal_entry();
+    e["work_dir"] = "relative/work";
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.full_config.at("work_dir").get<std::string>(), "relative/work");
+    e["work_dir"] = base_.string();
+    r = validate_strategy_register_entry(e, ctx());
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.full_config.at("work_dir").get<std::string>(), base_.string());
+
+    // 可选路径出现时必须是非空字符串（空串 / 非字符串 → invalid_strategy_entry）。
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        e = minimal_entry();
+        e[field] = "";
+        r = validate_strategy_register_entry(e, ctx());
+        EXPECT_EQ(r.code, "invalid_strategy_entry") << field;
+        e[field] = 7;
+        r = validate_strategy_register_entry(e, ctx());
+        EXPECT_EQ(r.code, "invalid_strategy_entry") << field;
+    }
+    // work_dir 空串 / 非字符串仍拒绝。
+    e = minimal_entry();
+    e["work_dir"] = "";
+    r = validate_strategy_register_entry(e, ctx());
+    EXPECT_EQ(r.code, "invalid_strategy_entry");
+    e = minimal_entry();
+    e["work_dir"] = 7;
     r = validate_strategy_register_entry(e, ctx());
     EXPECT_EQ(r.code, "invalid_strategy_entry");
 }
@@ -623,20 +657,28 @@ TEST_F(StrategyRegisterValidationTest, PatchBusinessValidationSharesRules) {
     r = validate_strategy_patch_business(merged_python, nlohmann::json{{"python", ""}}, ctx());
     EXPECT_FALSE(r.has_value());
 
+    // 路径内容不再校验（ADR 0102）：config_path 指向 webui.json / 入口 exe 均通过。
     r = validate_strategy_patch_business(
         current, nlohmann::json{{"config_path", (base_ / "configs" / "webui.json").string()}},
         ctx());
-    EXPECT_TRUE(r.has_value());
+    EXPECT_FALSE(r.has_value());
+    r = validate_strategy_patch_business(current,
+                                         nlohmann::json{{"work_dir", ".."},
+                                                        {"config_path", exe_.string()},
+                                                        {"readme_path", "docs/../README.md"},
+                                                        {"logs_dir", (base_ / "configs").string()}},
+                                         ctx());
+    EXPECT_FALSE(r.has_value());
     r = validate_strategy_patch_business(current, nlohmann::json{{"config_path", ""}}, ctx());
     EXPECT_FALSE(r.has_value());
 
-    // 单独改 work_dir：既有相对路径改基准后落入系统配置目录 → 拒绝；仍合法 → 通过。
+    // 单独改 work_dir：既有相对 config_path 改基准后落入系统配置目录 → 路径内容不再校验，通过。
     nlohmann::json merged_rel = current;
     merged_rel["config_path"] = "sub/config.json";
     merged_rel["work_dir"] = (base_ / "configs").string();
     r = validate_strategy_patch_business(
         merged_rel, nlohmann::json{{"work_dir", (base_ / "configs").string()}}, ctx());
-    EXPECT_TRUE(r.has_value());
+    EXPECT_FALSE(r.has_value());
     merged_rel["work_dir"] = (base_ / "strat").string();
     r = validate_strategy_patch_business(
         merged_rel, nlohmann::json{{"work_dir", (base_ / "strat").string()}}, ctx());

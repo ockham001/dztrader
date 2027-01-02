@@ -676,18 +676,47 @@ TEST_F(StrategyRegister, PythonNotExecutableRejected) {
     }
 }
 
-// config_path/readme_path/logs_dir 指向入口文件/系统配置/系统配置目录
-TEST_F(StrategyRegister, OptionalPathsValidationRejected) {
+// 可选路径只要求非空字符串（ADR 0102）：指向入口文件/系统配置/系统配置目录的路径均接受并持久化
+TEST_F(StrategyRegister, OptionalPathsAcceptedWithoutContentValidation) {
     const std::string entry_path = (strategies_dir_ / "stg_bad_path").string();
     const std::string sys_config = (dztrader::paths::configs() / "dztraderd.json").string();
     const std::string sys_config_dir = (dztrader::paths::configs() / "sub").string();
-    int64_t rid = 110;
-    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
-        for (const std::string& target : {entry_path, sys_config, sys_config_dir}) {
-            auto payload = native_registration("stg_bad_path", rid++);
-            payload["strategy"][field] = target;
-            expect_register_failure(payload, "invalid_strategy_entry", "stg_bad_path");
+    auto payload = native_registration("stg_bad_path", 110);
+    payload["strategy"]["config_path"] = entry_path;
+    payload["strategy"]["readme_path"] = sys_config;
+    payload["strategy"]["logs_dir"] = sys_config_dir;
+    payload["strategy"]["work_dir"] = "..";
+    const auto batch = send_register_json(payload);
+    const auto it = batch.frames.find(dztrader::FRAME_RTN_STRATEGY_REGISTER);
+    ASSERT_NE(it, batch.frames.end());
+    EXPECT_EQ(it->second.back().value("ok", false), true);
+    const auto* reg = supervisor_->find_registry_entry("stg_bad_path");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->work_dir, std::filesystem::path(".."));
+    EXPECT_EQ(reg->config_path, entry_path);
+    EXPECT_EQ(reg->readme_path, sys_config);
+    EXPECT_EQ(reg->logs_dir, sys_config_dir);
+
+    bool found = false;
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("exe", std::string()) != entry_path) {
+            continue;
         }
+        found = true;
+        EXPECT_EQ(item.value("work_dir", std::string()), "..");
+        EXPECT_EQ(item.value("config_path", std::string()), entry_path);
+        EXPECT_EQ(item.value("readme_path", std::string()), sys_config);
+        EXPECT_EQ(item.value("logs_dir", std::string()), sys_config_dir);
+    }
+    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+
+    // 可选路径仍须非空字符串：空串仍触发 invalid_strategy_entry。
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        auto empty = native_registration("stg_fail", 111);
+        empty["strategy"][field] = "";
+        expect_register_failure(empty, "invalid_strategy_entry", "stg_fail");
     }
 }
 
@@ -764,7 +793,6 @@ TEST_F(StrategyRegister, SetProcessConfigRejectsInvalidStrategyBusinessFields) {
     const std::vector<nlohmann::json> bad_patches = {
         nlohmann::json{{"md_source", "dzmd_unknown"}},
         nlohmann::json{{"python", (bin_dir_ / "python_noexec_dir").string()}},
-        nlohmann::json{{"config_path", (dztrader::paths::configs() / "webui.json").string()}},
     };
     for (const auto& patch : bad_patches) {
         const auto batch = send_set_process_config("stg_py", patch);
@@ -849,6 +877,52 @@ TEST_F(StrategyRegister, SetProcessConfigPersistsLegalStrategyPatch) {
         EXPECT_FALSE(item.contains("display_name"));
         EXPECT_FALSE(item.contains("name"));
         EXPECT_FALSE(item.contains("kind"));
+    }
+    EXPECT_TRUE(found);
+}
+
+// SET_PROCESS_CONFIG 路径字段只要求非空（ADR 0102）：任意路径内容被接受并持久化
+TEST_F(StrategyRegister, SetProcessConfigAllowsArbitraryPathContent) {
+    register_python_strategy("stg_py", 151);
+    const std::string entry_path = (strategies_dir_ / "stg_py.py").string();
+    const std::string sys_config = (dztrader::paths::configs() / "webui.json").string();
+    const std::string sys_config_dir = (dztrader::paths::configs() / "sub").string();
+    const nlohmann::json patch = {
+        {"work_dir", ".."},
+        {"config_path", entry_path},
+        {"readme_path", sys_config},
+        {"logs_dir", sys_config_dir},
+    };
+    const auto batch = send_set_process_config("stg_py", patch);
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_RTN_PROCESS_STATUS), batch.frames.end());
+    EXPECT_EQ(batch.frames.find(dztrader::FRAME_NOTIFY_UI), batch.frames.end());
+    const auto cit = batch.frames.find(dztrader::FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, batch.frames.end());
+    const auto& full = cit->second.back().at("stg_py");
+    EXPECT_EQ(full["work_dir"], "..");
+    EXPECT_EQ(full["config_path"], entry_path);
+    EXPECT_EQ(full["readme_path"], sys_config);
+    EXPECT_EQ(full["logs_dir"], sys_config_dir);
+    const auto* reg = supervisor_->find_registry_entry("stg_py");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->work_dir, std::filesystem::path(".."));
+    EXPECT_EQ(reg->config_path, entry_path);
+    EXPECT_EQ(reg->readme_path, sys_config);
+    EXPECT_EQ(reg->logs_dir, sys_config_dir);
+    EXPECT_EQ(supervisor_->find_child("stg_py"), nullptr);
+
+    const auto disk = read_config_json();
+    ASSERT_TRUE(disk.contains("strategy") && disk["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : disk["strategy"]) {
+        if (item.value("exe", std::string()) != entry_path) {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item.value("work_dir", std::string()), "..");
+        EXPECT_EQ(item.value("config_path", std::string()), entry_path);
+        EXPECT_EQ(item.value("readme_path", std::string()), sys_config);
+        EXPECT_EQ(item.value("logs_dir", std::string()), sys_config_dir);
     }
     EXPECT_TRUE(found);
 }

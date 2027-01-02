@@ -682,6 +682,33 @@ export interface StrategyPatchBody {
   logs_dir?: string
 }
 
+/**
+ * 路径浏览条目类型（#1379，契约 rest §2.14「路径浏览」/ ADR 0102）：
+ * `file` = 普通文件；`dir` = 目录（符号链接按目标类型归类）。
+ */
+export type StrategyPathBrowseEntryKind = 'file' | 'dir'
+
+/** 路径浏览条目（契约 rest §2.14「路径浏览」）：`path` 为绝对路径 */
+export interface StrategyPathBrowseEntry {
+  name: string
+  path: string
+  kind: StrategyPathBrowseEntryKind
+}
+
+/**
+ * `GET /api/strategies/path-browse?path=<绝对路径>` 响应（#1379，契约 rest §2.14「路径浏览」）：
+ * - `path`：当前目录绝对路径；Windows 缺省起点（未选盘）为 null；
+ * - `parent`：上级绝对路径；根 / 盘符根 / `path:null` 时为 null；
+ * - `roots`：POSIX `["/"]`；Windows 本机存在的盘符根（如 `C:\`，字母升序）；
+ * - `entries`：目录全部条目（含隐藏项、无过滤 / 黑名单），按 `name` 升序。
+ */
+export interface StrategyPathBrowseResponse {
+  path: string | null
+  parent: string | null
+  roots: string[]
+  entries: StrategyPathBrowseEntry[]
+}
+
 /** `GET /api/strategies/{id}/file?kind=...` 的只读文件类别（契约 rest §2.14） */
 export type StrategyFileKind = 'entry_source' | 'config' | 'readme'
 
