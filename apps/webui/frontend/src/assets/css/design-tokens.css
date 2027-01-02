@@ -328,17 +328,20 @@
   --text-on-contract-main: #FFFFFF;
 
   /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) ===
-     参照 VSCode Light+ 官方主题配色，仅用于 LogViewerTab.vue 的 v-html 高亮。
+     参照 GitHub Light Default 官方主题配色（primer/github-vscode-theme, MIT），
+     仅用于 LogViewerTab.vue 的 v-html 高亮；深色段（GitHub Dark Default）在
+     theme.css 的 .dark / system dark 两块。
      删除时同步删除 theme.css 中 .dark / system dark 块的同名 token，
      以及 LogViewerTab.vue 中所有 :deep(.log-*) CSS 规则。
      ---------------------------------------------------------- */
-  --log-kv-key:     #001080;  /* variable.other  —— kv 的 key 部分 */
-  --log-number:     #098658;  /* constant.numeric —— 数字 */
-  --log-string:     #A31515;  /* string           —— 双引号/单引号字符串 */
-  --log-hex:        #0000FF;  /* constant.language —— 0x 内存地址/指针 */
-  --log-date:       #008000;  /* comment          —— message 内嵌 ISO 日期时间 */
-  --log-url:        #8B008B;  /* macro/control    —— 协议 URL */
-  --log-exception:  #267F99;  /* entity.name.type —— *Exception 类型名 */
+  --log-kv-key:     #0550AE;  /* constant / propertyName —— kv 的 key 部分 */
+  --log-number:     #0550AE;  /* constant / number       —— 数字 */
+  --log-string:     #0A3069;  /* string                  —— 双引号/单引号字符串 */
+  --log-hex:        #0550AE;  /* constant / constant.language —— 0x 内存地址/指针 */
+  --log-date:       #6E7781;  /* comment                 —— message 内嵌 ISO 日期时间 */
+  --log-url:        #0A3069;  /* string / url            —— 协议 URL */
+  --log-exception:  #953800;  /* variable / typeName     —— *Exception 类型名 */
+  --log-critical:   #82071E;  /* invalid                 —— critical 级别（标签/图表） */
   /* === END LOG VIEWER HIGHLIGHT TOKENS === */
 }
 .dark {

@@ -803,3 +803,53 @@ describe('LogViewerTab 重连 tail 补齐与恢复源注册（#1236）', () => {
     w.unmount()
   })
 })
+
+// #1373：critical 级别色从裸 #b000ff 收编为 --log-critical（GitHub 日志色板），
+// 行内标签的 color 必须由 LEVEL_COLORS/levelColor 注入 token 引用，不再写死值。
+describe('LogViewerTab · 级别标签消费 --log-* 色板（#1373）', () => {
+  const mkLine = (over: Partial<LogLine> = {}): LogLine => ({
+    n: 1,
+    ts: '2026-12-13T10:00:00.000000000+08:00',
+    level: 'critical',
+    logger: 'dzweb',
+    func: 'f',
+    file: 'a.cpp',
+    line: 10,
+    pid: '1',
+    tid: '2',
+    msg: 'fatal',
+    raw: 'raw',
+    parsed: true,
+    ...over,
+  })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    wsMocks.state.ref!.value = 'connected'
+    wsMocks.subscribeLog.mockClear()
+    wsMocks.unsubscribeLog.mockClear()
+  })
+
+  it('critical 行 .log-level-tag 的内联 color 是 var(--log-critical)；info 行仍是 --status-success-default', async () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/a.log'
+    store.lines = [
+      mkLine({ n: 1, level: 'critical', msg: 'fatal' }),
+      mkLine({ n: 2, level: 'info', msg: 'ok' }),
+    ]
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    await nextTick()
+
+    const tags = w.findAll('.log-level-tag')
+    expect(tags).toHaveLength(2)
+    expect(tags[0].attributes('style'), 'critical 标签色未走 --log-critical').toContain(
+      'color: var(--log-critical)',
+    )
+    expect(tags[0].attributes('style'), '仍硬编码 #b000ff').not.toMatch(/#b000ff/i)
+    expect(tags[1].attributes('style'), 'info 标签色回归为 --status-success-default').toContain(
+      'color: var(--status-success-default)',
+    )
+    w.unmount()
+  })
+})

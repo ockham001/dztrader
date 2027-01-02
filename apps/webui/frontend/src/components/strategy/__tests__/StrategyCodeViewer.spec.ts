@@ -6,6 +6,8 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { EditorView } from 'codemirror'
 import { EditorState } from '@codemirror/state'
+import { highlightingFor } from '@codemirror/language'
+import { tags } from '@lezer/highlight'
 import StrategyCodeViewer from '../StrategyCodeViewer.vue'
 
 const languageMocks = vi.hoisted(() => ({
@@ -27,6 +29,17 @@ async function settle(): Promise<void> {
   await flushPromises()
   await nextTick()
   await flushPromises()
+}
+
+async function settleTheme(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await settle()
+}
+
+function keywordClass(view: EditorView): string {
+  const cls = highlightingFor(view.state, [tags.keyword])
+  expect(cls, 'keyword 应有高亮样式 class').toBeTruthy()
+  return cls ?? ''
 }
 
 describe('StrategyCodeViewer（#1313，真实 CodeMirror 6 只读挂载）', () => {
@@ -54,6 +67,7 @@ describe('StrategyCodeViewer（#1313，真实 CodeMirror 6 只读挂载）', () 
   afterEach(() => {
     while (wrappers.length) wrappers.pop()!.unmount()
     document.body.innerHTML = ''
+    document.documentElement.classList.remove('dark', 'light')
   })
 
   it('只读：EditorState.readOnly=true 且 EditorView.editable=false；渲染内容 / aria-label / 语言按需加载', async () => {
@@ -107,5 +121,47 @@ describe('StrategyCodeViewer（#1313，真实 CodeMirror 6 只读挂载）', () 
     const view = editorView(w)
     expect(view.state.facet(EditorState.readOnly)).toBe(true)
     expect(view.state.facet(EditorView.editable)).toBe(false)
+  })
+
+  it('#1373：GitHub Light/Dark 高亮随 html.dark 切换；选区主题注入；unmount 断开主题观察', async () => {
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect')
+    try {
+      const w = mountViewer()
+      await settle()
+      const view = editorView(w)
+
+      // 浅色：GitHub Light keyword 色；选区主题的 var() 引用已注入
+      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
+      const lightKeyword = keywordClass(view)
+      const styles = Array.from(document.head.querySelectorAll('style'))
+        .map((style) => style.textContent ?? '')
+        .join('\n')
+      expect(styles).toContain('var(--selection-bg)')
+      expect(styles).toContain('var(--selection-fg)')
+
+      // 切到深色：darkTheme flag 与 keyword 高亮样式都切换
+      document.documentElement.classList.add('dark')
+      await settleTheme()
+      expect(view.state.facet(EditorView.darkTheme)).toBe(true)
+      const darkKeyword = keywordClass(view)
+      expect(darkKeyword).not.toBe(lightKeyword)
+
+      // 移除 dark 回到浅色
+      document.documentElement.classList.remove('dark')
+      await settleTheme()
+      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
+      expect(keywordClass(view)).toBe(lightKeyword)
+
+      // unmount 断开 MutationObserver，之后 class 变化不再触发 dispatch
+      const dispatchSpy = vi.spyOn(view, 'dispatch')
+      w.unmount()
+      wrappers.pop()
+      expect(disconnectSpy).toHaveBeenCalled()
+      document.documentElement.classList.add('dark')
+      await settleTheme()
+      expect(dispatchSpy).not.toHaveBeenCalled()
+    } finally {
+      disconnectSpy.mockRestore()
+    }
   })
 })

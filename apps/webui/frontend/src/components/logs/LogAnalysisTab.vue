@@ -93,8 +93,8 @@ function currentChartColors(): Record<string, string> {
     info: resolveThemeToken('--status-success-default'),
     warning: resolveThemeToken('--status-alert-default'),
     error: resolveThemeToken('--status-error-default'),
-    // critical 的色板归 #1373（日志色板统一）；#1372 只把旧状态色 hex 收编为 token
-    critical: '#b000ff',
+    // #1373：critical 已收编进 GitHub 日志色板 invalid（不再裸紫色值）
+    critical: resolveThemeToken('--log-critical'),
   }
 }
 

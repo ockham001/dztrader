@@ -104,6 +104,13 @@
   --text-brand: #0F1115;
   --text-brand-hover: #353638;
 
+  /* #1373：文本选中方案 B（灰阶，见 DESIGN.md「Text selection」）。
+     --selection-bg 随主题翻转（浅 #D4D4D4 / 深 #43454A）；--selection-fg 是「选区不额外
+     改字色」的别名（= --text-default），三段同值重复写（别名目标 --text-default 在三段
+     都有字面值，深色下随之翻转）。 */
+  --selection-bg: #D4D4D4;
+  --selection-fg: var(--text-default);
+
   /* 状态色五族（ADR 0062 决策 1：对齐 DSH green / amber / red 语义别名层；随主题，三段各自定义）。
      每族含 solid -default/-hover/-active、透明 -surface-l1/l2/l3（标签/徽章底）、
      以及 -on-surface 文字档（在自身浊底上 ≥4.5:1；#349 拆出，详见 DESIGN.md Colors）。 */
@@ -234,6 +241,10 @@
   --text-brand: #F9FAFB;
   --text-brand-hover: #EBEEF2;
 
+  /* #1373：选中底色/字色（方案 B 灰阶；字色别名跟随深色 --text-default #F9FAFB） */
+  --selection-bg: #43454A;
+  --selection-fg: var(--text-default);
+
   /* 状态色五族（深色；与 :root 同 token 集合，值按 DSH 深色语义别名） */
   --status-primary-default: #7AAAFF;
   --status-primary-hover: #B7C8FE;
@@ -299,14 +310,15 @@
      #353638 三级底上 11.57:1 —— 都是「开箱即达标」，不需要为深色另调色） */
   --border-focus: #F9FAFB;
 
-  /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — Dark+ 主题配色 === */
-  --log-kv-key:     #9CDCFE;  /* variable.other */
-  --log-number:     #B5CEA8;  /* constant.numeric */
-  --log-string:     #CE9178;  /* string */
-  --log-hex:        #569CD6;  /* constant.language */
-  --log-date:       #6A9955;  /* comment */
-  --log-url:        #C586C0;  /* macro/control */
-  --log-exception:  #4EC9B0;  /* entity.name.type */
+  /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — GitHub Dark Default（primer/github-vscode-theme, MIT） === */
+  --log-kv-key:     #79C0FF;  /* constant / propertyName */
+  --log-number:     #79C0FF;  /* constant / number */
+  --log-string:     #A5D6FF;  /* string */
+  --log-hex:        #79C0FF;  /* constant / constant.language */
+  --log-date:       #8B949E;  /* comment */
+  --log-url:        #A5D6FF;  /* string / url */
+  --log-exception:  #FFA657;  /* variable / typeName */
+  --log-critical:   #FFA198;  /* invalid */
   /* === END LOG VIEWER HIGHLIGHT TOKENS === */
 }
 
@@ -353,6 +365,10 @@
     --text-white: #FFFFFF;
     --text-brand: #F9FAFB;
     --text-brand-hover: #EBEEF2;
+
+    /* #1373：选中底色/字色（system 深色与 .dark 同值，三段各自独立） */
+    --selection-bg: #43454A;
+    --selection-fg: var(--text-default);
 
     --status-primary-default: #7AAAFF;
     --status-primary-hover: #B7C8FE;
@@ -415,14 +431,15 @@
     /* #332：system 深色与 .dark 同值（同一个主题，不画两种环） */
     --border-focus: #F9FAFB;
 
-    /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — Dark+ 主题配色 === */
-    --log-kv-key:     #9CDCFE;
-    --log-number:     #B5CEA8;
-    --log-string:     #CE9178;
-    --log-hex:        #569CD6;
-    --log-date:       #6A9955;
-    --log-url:        #C586C0;
-    --log-exception:  #4EC9B0;
+    /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — GitHub Dark Default（primer/github-vscode-theme, MIT） === */
+    --log-kv-key:     #79C0FF;  /* constant / propertyName */
+    --log-number:     #79C0FF;  /* constant / number */
+    --log-string:     #A5D6FF;  /* string */
+    --log-hex:        #79C0FF;  /* constant / constant.language */
+    --log-date:       #8B949E;  /* comment */
+    --log-url:        #A5D6FF;  /* string / url */
+    --log-exception:  #FFA657;  /* variable / typeName */
+    --log-critical:   #FFA198;  /* invalid */
     /* === END LOG VIEWER HIGHLIGHT TOKENS === */
   }
 }

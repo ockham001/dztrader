@@ -32,6 +32,12 @@
 * { scrollbar-width: thin; scrollbar-color: transparent transparent; }
 *:hover { scrollbar-color: var(--border-neutral-l2) transparent; }
 
+/* ===== Global text selection (#1373, scheme B) ===== */
+/* 灰阶选区：浅 #D4D4D4 / 深 #43454A（token 在 theme.css 三段）。覆盖普通文本与通用
+   input/textarea；.ds-input / .ds-textarea 另有下文专用规则。禁选区域规则
+   （dashboard.css / OrderTicketPanel.vue / FloatingWindow.vue / topbar）有意保持不动。 */
+::selection { background: var(--selection-bg); color: var(--selection-fg); }
+
 .icon,
 .icon-img {
   display: inline-block;
@@ -455,7 +461,10 @@ pre {
     @supports not selector(:has(*)) {
       .ds-input:focus-within { outline: var(--border-width-focus) solid var(--border-focus); outline-offset: var(--spacer-2); }
     }
-    .ds-input input::selection { background: var(--bg-base-tertiary); color: var(--text-default); }
+    /* #1373：文本选中方案 B（灰阶）——.ds-input 内层 input 与裸 input.ds-input 都消费
+       同一对 --selection-* token（旧 --bg-base-tertiary 在浅色下几乎不可见）。 */
+    .ds-input input::selection { background: var(--selection-bg); color: var(--selection-fg); }
+    input.ds-input::selection { background: var(--selection-bg); color: var(--selection-fg); }
     .ds-input input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
     .ds-input input[type="number"]::-webkit-outer-spin-button,
     .ds-input input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
@@ -560,6 +569,7 @@ pre {
     .ds-textarea { width: 100%; min-height: 96px; padding: var(--spacer-8) var(--spacer-12); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); color: var(--text-default); font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); resize: none; }
     .ds-textarea:focus { border-color: var(--border-contrast); background: var(--bg-base-default); }
     .ds-textarea.is-error { border-color: var(--status-error-default); }
+    .ds-textarea::selection { background: var(--selection-bg); color: var(--selection-fg); }
     .ds-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress { background: var(--bg-overlay-l3); }
     .ds-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-brand); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
